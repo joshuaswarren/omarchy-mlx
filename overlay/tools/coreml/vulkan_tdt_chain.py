@@ -261,7 +261,7 @@ _ACC_UPDATES
     // strict >, smaller index wins ties, first NaN wins.
 _AV_ARRAY
     for (uint row = 0u; row < ROWSU; ++row) {
-        float v = (j < 8198u)
+        float v = (j < 8193u)
                   ? float(float16_t(av[row]) + joint[640u * 8198u + j])
                   : -3.0e38f;
         uint ix = j;
@@ -285,7 +285,8 @@ _AV_ARRAY
             pidx_t[row * NGRPS + g] = int(ix);
         }
         if (g == 32u && t >= 1u && t <= 5u) {
-            s_val[256u - 8u + t] = av[row];
+            s_val[256u - 8u + t] =
+                float(float16_t(av[row]) + joint[640u * 8198u + j]);
             s_idx[256u - 8u + t] = j;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
