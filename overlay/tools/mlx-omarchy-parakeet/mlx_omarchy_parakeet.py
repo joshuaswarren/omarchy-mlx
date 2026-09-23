@@ -508,19 +508,44 @@ def _run_pipeline(args, pin, lock, cache_dir, fixture, audio_sha, worker,
         lambda: load_decoder(cache_dir / "decoder.mlpackage"),
     )
     fused_packed = pack_step_weights(decoder, cache_dir / "joint.mlpackage")
+    import numpy as np
+
+    from coreml.vulkan_decoder_step import _JOINT_OUT, _VOCAB, _WINDOW_SLOTS
+
     counts = {"decoder_calls": 0, "joint_calls": 0}
     decoder_ns = 0
     joint_ns = 0
     frame_holder = [0]
+    valid_frames = int(encoder_hidden.shape[1])
     fused = {"frame": None, "state": None, "tok": None, "dur": None}
+    # Speculative joint window: the decoder step's submit also evaluates the
+    # joint head for the next `spec_frames` frames against the new state,
+    # so frame-entry joints (blank runs, max-symbol roll-over) resolve from
+    # already-synced logits without another submit.
+    spec = {"base": None, "state": None, "host": None}
+    spec_frames = _WINDOW_SLOTS
+
+    def _spec_decision(frame_index, decoder_state):
+        host = spec["host"]
+        if host is None or spec["state"] is not decoder_state:
+            return None
+        offset = frame_index - spec["base"]
+        if not 0 <= offset < host.shape[0]:
+            return None
+        row = host[offset]
+        return JointDecision(
+            int(np.argmax(row[:_VOCAB])),
+            int(np.argmax(row[_VOCAB:_JOINT_OUT])),
+        )
 
     def decoder_callback(token_id, current_hidden, current_cell):
         nonlocal decoder_ns
         counts["decoder_calls"] += 1
         started = time.monotonic_ns()
-        state_out, tok, dur, _, _ = run_step(
+        state_out, tok, dur, _, _, window = run_step(
             fused_packed, current_hidden, current_cell, token_id,
             encoder_hidden, frame_holder[0],
+            spec_frames=spec_frames, spec_valid=valid_frames,
         )
         mx.eval(state_out)
         decoder_ns += time.monotonic_ns() - started
@@ -529,6 +554,12 @@ def _run_pipeline(args, pin, lock, cache_dir, fixture, audio_sha, worker,
         fused["state"] = dec_state
         fused["tok"] = tok
         fused["dur"] = dur
+        spec["base"] = frame_holder[0] + 1
+        spec["state"] = dec_state
+        # Materialize the window on the host now: the per-row slice in
+        # _spec_decision would otherwise be a lazy GPU copy paying its own
+        # dispatch + submit per frame-entry joint.
+        spec["host"] = np.asarray(window) if window is not None else None
         return DecoderStep(
             dec_state,
             state_out[640:1920].reshape(2, 1, 640),
@@ -543,12 +574,20 @@ def _run_pipeline(args, pin, lock, cache_dir, fixture, audio_sha, worker,
         if fused["frame"] == frame_index and fused["state"] is decoder_state:
             joint_ns += time.monotonic_ns() - started
             return JointDecision(fused["tok"], fused["dur"])
-        state_out, tok, dur, _, _ = run_step(
+        decision = _spec_decision(frame_index, decoder_state)
+        if decision is not None:
+            joint_ns += time.monotonic_ns() - started
+            return decision
+        state_out, tok, dur, _, _, window = run_step(
             fused_packed, None, None, 0, encoder_hidden, frame_index,
             skip_lstm=True, dec_in=decoder_state,
+            spec_frames=spec_frames, spec_valid=valid_frames,
         )
         mx.eval(state_out)
         joint_ns += time.monotonic_ns() - started
+        spec["base"] = frame_index + 1
+        spec["state"] = decoder_state
+        spec["host"] = np.asarray(window) if window is not None else None
         return JointDecision(tok, dur)
 
     def stage_tdt():
