@@ -1,7 +1,8 @@
 # Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 # SPDX-License-Identifier: MIT
-"""Routing tests for the Parakeet TDT decode dispatch (gpu-loop default)."""
+"""Routing tests for the Parakeet TDT decode dispatch (host-loop default)."""
 
+import os
 import sys
 import types
 import unittest
@@ -87,7 +88,7 @@ class TdtDecodeRoutingTest(unittest.TestCase):
             run_joint=backend.run_joint,
         )
 
-    def test_gpu_loop_is_the_default_path(self):
+    def test_gpu_loop_opt_out_runs_the_loop(self):
         looped = _loop_output()
         module = _loop_module(lambda **kwargs: looped)
         with mock.patch.dict("sys.modules", {"coreml.vulkan_tdt_loop": module}):
@@ -96,6 +97,39 @@ class TdtDecodeRoutingTest(unittest.TestCase):
         self.assertIsNone(output.fallback_reason)
         self.assertEqual(output.token_ids, [7, 9])
         self.assertEqual(output.durations, [0, 2])
+
+    def test_host_loop_is_the_default_path(self):
+        env_patcher = mock.patch.dict(os.environ, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        os.environ.pop("MLX_OMARCHY_TDT_HOST", None)
+        looped = _loop_output()  # must never run: no opt-out requested
+        module = _loop_module(lambda **kwargs: looped)
+        with mock.patch.dict("sys.modules", {"coreml.vulkan_tdt_loop": module}):
+            output = self._host_decode()
+        self.assertEqual(output.decode_path, "host")
+        self.assertIsNone(output.fallback_reason)
+        self.assertEqual(output.token_ids, [10, 11])
+
+    def test_default_without_callbacks_uses_gpu_loop(self):
+        env_patcher = mock.patch.dict(os.environ, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        os.environ.pop("MLX_OMARCHY_TDT_HOST", None)
+        looped = _loop_output()
+        module = _loop_module(lambda **kwargs: looped)
+        with mock.patch.dict("sys.modules", {"coreml.vulkan_tdt_loop": module}):
+            output = tdt_decode(
+                packed=object(),
+                encoder=object(),
+                valid_frames=3,
+                config=CONFIG,
+                initial_hidden="h",
+                initial_cell="c",
+            )
+        self.assertEqual(output.decode_path, "gpu-loop")
+        self.assertIsNone(output.fallback_reason)
+        self.assertEqual(output.token_ids, [7, 9])
 
     def test_loop_launch_failure_falls_back_to_host(self):
         def explode(**kwargs):
