@@ -127,6 +127,9 @@ def _call(kernel, inputs, output_shapes, output_dtypes, grid, threadgroup):
     )
 
 
+# Evidence-only: the runtime windowing kernel applies preemphasis inline
+# (fewer pipelines). This standalone kernel exists so capture-stages
+# qualification can still materialize the pinned macOS "preemph" stage.
 @cache
 def _preemphasis_kernel(mx=None):
     mx = mx or _mlx()
@@ -148,24 +151,12 @@ def _preemphasis_kernel(mx=None):
     )
 
 
-def _preemphasize(waveform):
-    mx = _mlx()
-    return _call(
-        _preemphasis_kernel(mx),
-        [waveform],
-        [(CHUNK_SAMPLES,)],
-        [mx.float32],
-        (CHUNK_SAMPLES, 1, 1),
-        (256, 1, 1),
-    )[0]
-
-
 @cache
 def _frames_kernel(mx=None):
     mx = mx or _mlx()
     return mx.fast.metal_kernel(
-        name="parakeet_frames_f32",
-        input_names=["preemph", "hann"],
+        name="parakeet_frames_preemph_f32",
+        input_names=["waveform", "hann"],
         output_names=["frames"],
         header=_FMA_HEADER,
         source="""
@@ -177,8 +168,16 @@ def _frames_kernel(mx=None):
                 uint window_index = fft_index - 56u;
                 int pre_index = int(frame * 160u + window_index) - 256;
                 if (pre_index >= 0 && pre_index < 480000) {
-                    precise float input_value = preemph[uint(pre_index)];
-                    value = mul32(input_value, hann[window_index]);
+                    uint length = uint(waveform_shape[0]);
+                    precise float current = uint(pre_index) < length
+                        ? waveform[pre_index] : 0.0f;
+                    precise float previous =
+                        (pre_index > 0 && uint(pre_index - 1) < length)
+                            ? waveform[uint(pre_index - 1)] : 0.0f;
+                    precise float product = mul32(0.97f, previous);
+                    precise float emphasized = pre_index == 0
+                        ? current : sub32(current, product);
+                    value = mul32(emphasized, hann[window_index]);
                 }
             }
             frames[index] = value;
@@ -187,11 +186,11 @@ def _frames_kernel(mx=None):
     )
 
 
-def _frame(preemph, hann):
+def _frames(waveform, hann):
     mx = _mlx()
     return _call(
         _frames_kernel(mx),
-        [preemph, hann],
+        [waveform, hann],
         [(N_FRAMES, N_FFT)],
         [mx.float32],
         (N_FRAMES * N_FFT, 1, 1),
@@ -853,35 +852,19 @@ def _dft_frames(frames):
 
 
 @cache
-def _magnitude_kernel(mx=None):
+def _power_kernel(mx=None):
     mx = mx or _mlx()
     return mx.fast.metal_kernel(
-        name="parakeet_magnitude_f32",
+        name="parakeet_power_f32",
         input_names=["dft_real", "dft_imag"],
-        output_names=["magnitude"],
+        output_names=["power"],
         header=_SQRT_HEADER,
         source="""
             uint i = thread_position_in_grid.x;
             precise float re2 = mul32(dft_real[i], dft_real[i]);
             precise float im2 = mul32(dft_imag[i], dft_imag[i]);
-            magnitude[i] = sqrt32(add32(re2, im2));
-        """,
-        compile_options={"math_mode": "safe"},
-    )
-
-
-@cache
-def _power_kernel(mx=None):
-    mx = mx or _mlx()
-    return mx.fast.metal_kernel(
-        name="parakeet_power_f32",
-        input_names=["magnitude"],
-        output_names=["power"],
-        header=_FMA_HEADER,
-        source="""
-            uint i = thread_position_in_grid.x;
-            precise float value = magnitude[i];
-            power[i] = mul32(value, value);
+            precise float magnitude = sqrt32(add32(re2, im2));
+            power[i] = mul32(magnitude, magnitude);
         """,
         compile_options={"math_mode": "safe"},
     )
@@ -890,17 +873,9 @@ def _power_kernel(mx=None):
 def _power(dft_real, dft_imag):
     mx = _mlx()
     size = dft_real.shape[0] * N_BINS
-    magnitude = _call(
-        _magnitude_kernel(mx),
-        [dft_real, dft_imag],
-        [dft_real.shape],
-        [mx.float32],
-        (size, 1, 1),
-        (256, 1, 1),
-    )[0]
     return _call(
         _power_kernel(mx),
-        [magnitude],
+        [dft_real, dft_imag],
         [dft_real.shape],
         [mx.float32],
         (size, 1, 1),
@@ -1107,8 +1082,7 @@ def extract_chunk_features(waveform, *, capture_stages: bool = False) -> VulkanM
     mx = _mlx()
     _validate_waveform(waveform, mx)
     constants = _constant_arrays(mx)
-    preemph = _preemphasize(waveform)
-    frames = _frame(preemph, constants.hann)
+    frames = _frames(waveform, constants.hann)
     dft_real, dft_imag = _dft_frames(frames)
     power = _power(dft_real, dft_imag)
     melproj, logmel = _mel_project(power, constants.filterbank)
@@ -1118,6 +1092,8 @@ def extract_chunk_features(waveform, *, capture_stages: bool = False) -> VulkanM
     encoder_mask = mask[:ENCODER_FRAMES].reshape(1, ENCODER_FRAMES)
     stages = {}
     if capture_stages:
+        preemph = _preemphasize(waveform)
+        mx.eval(preemph)
         stages = {
             "preemph": preemph,
             "hann": constants.hann,
@@ -1173,7 +1149,9 @@ def _qualification_status(comparisons, stage_names, expected_stage_names, deltas
     )
     gpu_execution = {
         "gpu_primitive_dispatches": deltas["gpu_primitive_dispatches"] > 0,
-        "vk_compute_dispatches": deltas["vk_compute_dispatches"] == 8,
+        # 6 runtime kernels (preemph folded into frames, magnitude into
+        # power) + 1 evidence-only preemph dispatch in capture mode.
+        "vk_compute_dispatches": deltas["vk_compute_dispatches"] == 7,
         "vk_submissions": deltas["vk_submissions"] > 0,
     }
     return {
