@@ -135,7 +135,9 @@ class TdtDecodeRoutingTest(unittest.TestCase):
         self.assertEqual(len(ran), 1)
 
     def test_chain_env_off_uses_host_loop(self):
-        with mock.patch.dict("os.environ", {"MLX_OMARCHY_TDT_CHAIN": "0"}):
+        with mock.patch.dict("os.environ", {"MLX_OMARCHY_TDT_CHAIN": "0"},
+                             clear=False):
+            os.environ.pop("MLX_OMARCHY_TDT_HOST", None)
             output = self._host_decode()
         self.assertEqual(output.decode_path, "host")
         self.assertIsNone(output.fallback_reason)
@@ -158,7 +160,9 @@ class TdtDecodeRoutingTest(unittest.TestCase):
         module = _chain_module(explode)
         with mock.patch.dict("sys.modules",
                              {"coreml.vulkan_tdt_chain": module}):
-            output = self._host_decode()
+            with mock.patch.dict("os.environ", {}, clear=False):
+                os.environ.pop("MLX_OMARCHY_TDT_HOST", None)
+                output = self._host_decode()
         self.assertEqual(output.decode_path, "host")
         self.assertIn("gpu chain launch failed", output.fallback_reason)
         self.assertIn("slot budget exhausted", output.fallback_reason)

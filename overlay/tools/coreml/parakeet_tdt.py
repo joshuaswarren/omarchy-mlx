@@ -217,8 +217,6 @@ def tdt_decode(
     the reason.
     """
 
-    import mlx.core as mx
-
     _validate(valid_frames, config)
     raw = os.environ.get(_TDT_HOST_ENV)
     explicit_gpu = (raw is not None and not force_host
@@ -250,15 +248,14 @@ def tdt_decode(
         from .vulkan_tdt_chain import run_tdt_chain
 
         try:
-            with mx.stream(mx.gpu):
-                chain = run_tdt_chain(
-                    packed=packed,
-                    encoder=encoder,
-                    valid_frames=valid_frames,
-                    config=config,
-                    initial_hidden=initial_hidden,
-                    initial_cell=initial_cell,
-                )
+            chain = run_tdt_chain(
+                packed=packed,
+                encoder=encoder,
+                valid_frames=valid_frames,
+                config=config,
+                initial_hidden=initial_hidden,
+                initial_cell=initial_cell,
+            )
         except Exception as exc:  # launch-time capability failures
             chain_failure = f"gpu chain launch failed: {exc}"
         else:
