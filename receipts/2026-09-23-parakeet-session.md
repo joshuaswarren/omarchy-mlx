@@ -100,25 +100,54 @@ batch_open 0.2, close 0.1, reused true.
    ~0 ms, i.e. the time is GPU wait inside `mx.eval`). The driver-side
    fix belongs to the mesa disk-cache lane.
 
-## ane_exec program-4 flake (characterization, repro pending)
+## ane_exec program-4 flake (characterization; bounded repro attempt negative)
 
 MelShaderCache run 1, ~23:00 CDT 2026-09-22: first whole-encoder exec in a
 fresh worker ~10 min after M1Finish's heavy Qwen ANE corpus ended on the
 same device. `resident submit whole-encoder failed: job status=1 ...
 elapsed_ms=1227 detail=ane_exec failed for program 4`; worker stderr
-empty; immediate retry 3/3 clean in equally fresh workers; my 10 golden
-runs today (including first-execs minutes after the corpus) all passed.
-Shape: intermittent first-exec failure after heavy ANE load + idle,
-device/firmware state, not client state. Repro attempt (idle-then-submit
-pocket) is queued with QwenFuseHw's window; the failure is loud (run
-fails, never silent), and the resident client's no-retry safety model
-stays as is - any retry policy is a design decision for Main, not this
-lane.
+empty; immediate retry 3/3 clean in equally fresh workers. Shape:
+intermittent first-exec failure after heavy ANE load + idle,
+device/firmware state, not client state. Bounded repro attempt 2026-09-23
+00:00 CDT (`/var/tmp/pk-pocket.log`): after QwenFuseHw's heavy parity
+smoke + a 7-minute idle, a fresh-worker first exec passed cleanly -
+exec 141.9 ms, identical to the immediate control (REPRO2 141.7) - so the
+flake did not reproduce under the matched shape. Not reproduced across 15
+golden first-execs today. The failure mode is loud (run fails, never
+silent) and the resident client's no-retry safety model stays as is - any
+retry policy is a design decision for Main, not this lane.
 
-## Install status
+## Install (landed)
 
-Win criteria met (golden bit-exact on every arm, repeat + fresh-open
-wins). Install into the shared `/var/tmp/v072-venv-fused` is deliberately
-held until QwenFuseHw's window ends (their parity runs use that venv);
-rollback wheel `ff890352…` kept at `/var/tmp/pk-rollback-b1/dist/` and
-the candidate venv `/var/tmp/pk-sess-venv` stays until the install lands.
+Candidate wheel `bf8793f` (sha256 `51e24c0c…`) installed into
+`/var/tmp/v072-venv-fused` 2026-09-22 23:53 CDT with the whole-encoder
+bundle preserved and restored sha-identical
+(`WHOLE_BUNDLE_RESTORED_IDENTICAL`, `/var/tmp/pk-pocket.log`). Golden
+smoke on the installed path: 2/2 match, transcript `db501a8c…`, 104
+emissions, all checks:
+
+| pass | pass shape | total ms | encoder ms | open ms | exec ms | tdt ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| INSTALL 1 | fresh process, one-time channel derive on this path | 1557.7 | 986.9 | 841.7 | 143.9 | 305.7 |
+| INSTALL 2 | same process, reused session | 567.3 | 142.8 | 0.0 | 141.9 | 304.7 |
+
+INSTALL 2 is the reuse end state on an idle machine: the encoder stage
+equals the bare exec (141.9 ms) - worker spawn, register, device program
+load and teardown are all gone from the per-call path.
+
+Rollback: `8e050c6` wheel, sha256 `ff890352…`, kept at
+`/var/tmp/pk-rollback-b1/dist/`; the pre-change wheel is reproducible from
+`/var/tmp/integ-e2e-8e050c6.bundle` as well. Candidate venv
+`/var/tmp/pk-sess-venv` retained until QwenFuseHw's contract runs finish.
+
+## Machine-state caveat for the stage table
+
+Host-side stages (tdt_decode, mel_frontend, detokenize) swing up to ~2x
+with background machine load: tdt_decode ranged 304.7-613.9 ms across
+today's arms while the ANE-side exec stayed rock-steady at ~141 ms. The
+A/B arms were measured minutes apart under similar load, so the contrast
+(open/teardown removal, channel-cache hit) stands; absolute tdt/mel
+numbers from contended windows should not be compared across hours. The
+TDT profile (575 ms in `run_step`) was taken in a contended window and
+cProfile-inflated; its hotspot conclusion (device dispatch+sync bound,
+Python overhead ~15-20 ms) is unchanged.
