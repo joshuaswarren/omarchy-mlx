@@ -714,6 +714,32 @@ def _manifest_operation(manifest_path: Path) -> str | None:
     return op if isinstance(op, str) else None
 
 
+def _pin_declares_whole_bundle() -> bool:
+    """True iff the runtime pin read from the share tree names the
+    whole-encoder bundle. Used to decide whether a missing bundle is a
+    silent-fallback case or a deliberate opt-out (MLX_OMARCHY_WHOLE_ENCODER=0).
+    """
+    pin_candidates = [
+        # installed wheel layout
+        Path(__file__).resolve().parents[1] / "share" / "mlx-omarchy" /
+        "parakeet-1" / "parakeet-runtime-pin.json",
+        # source-tree layout
+        Path(__file__).resolve().parents[2] / "mlx-omarchy-parakeet" /
+        "share" / "mlx-omarchy" / "parakeet-1" / "parakeet-runtime-pin.json",
+    ]
+    for pin_path in pin_candidates:
+        if not pin_path.is_file():
+            continue
+        try:
+            pin = json.loads(pin_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        bundles = pin.get("assets", {}).get("bundles", {}) if isinstance(pin, dict) else {}
+        if isinstance(bundles, dict) and "parakeet-encoder-whole" in bundles:
+            return True
+    return False
+
+
 def _discover_whole_bundle() -> Path | None:
     """Locate the whole-program encoder bundle, cheapest source first.
 
@@ -750,6 +776,25 @@ def _discover_whole_bundle() -> Path | None:
         for manifest_path in sorted(root.rglob("manifest.json")):
             if _manifest_operation(manifest_path) == WHOLE_ENCODER_OP:
                 return manifest_path.parent
+    # Fail loud: when the runtime pin declares the whole-encoder bundle
+    # as a required asset, a missing discovery is no longer a quiet
+    # fallback to the split-island path -- the installed wheel was
+    # shipped incomplete. Force the operator to either supply the bundle
+    # or set MLX_OMARCHY_WHOLE_ENCODER=0 to opt out of the whole path
+    # deliberately. A nil discovery with no opt-out here would silently
+    # take the 705-1050 ms split-island path, which is the original bug.
+    if _pin_declares_whole_bundle() and os.environ.get(
+        "MLX_OMARCHY_WHOLE_ENCODER", "1"
+    ).strip().lower() not in ("", "0", "off", "false", "no"):
+        searched = ", ".join(str(r) for r in roots if r.is_dir()) or "(no share root found)"
+        raise EncoderRunError(
+            "the runtime pin declares parakeet-encoder-whole but the bundle "
+            "directory was not discoverable; refusing to silently fall back "
+            "to the split-island encoder path. Searched: " + searched +
+            ". Fix: install the bundle with scripts/install-integrated.sh, "
+            "set MLX_OMARCHY_WHOLE_ENCODER_BUNDLE=/path/to/dir, or set "
+            "MLX_OMARCHY_WHOLE_ENCODER=0 to opt out of the whole path."
+        )
     return None
 
 
