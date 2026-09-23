@@ -151,6 +151,7 @@ def main() -> int:
         )
         ms = (time.perf_counter() - t0) * 1e3
         _ = np.asarray(got.hidden)  # sync
+        print(f"    chain slots_used={got.slots_used}")
         return got, ms
 
     got, chain_ms = chain_pass()
@@ -166,12 +167,19 @@ def main() -> int:
     for name, ok in checks.items():
         print(f"check {name}: {'PASS' if ok else 'FAIL'}")
     if not all(checks.values()):
-        print("MISMATCH detail:",
-              {"ref_first10": ref.token_ids[:10],
-               "got_first10": got.token_ids[:10],
-               "ref_len": len(ref.token_ids), "got_len": len(got.token_ids),
-               "ref_frames_first10": ref.frame_indices[:10],
-               "got_frames_first10": got.frame_indices[:10]})
+        n = min(len(ref.token_ids), len(got.token_ids))
+        div = next((i for i in range(n)
+                    if (ref.token_ids[i], ref.frame_indices[i],
+                        ref.durations[i])
+                    != (got.token_ids[i], got.frame_indices[i],
+                        got.durations[i])), n)
+        print(f"MISMATCH: divergence at emission {div} of ref={len(ref.token_ids)} got={len(got.token_ids)}")
+        lo = max(0, div - 3)
+        for i in range(lo, min(n, div + 3)):
+            print(f"  [{i}] ref=({ref.token_ids[i]},{ref.frame_indices[i]},{ref.durations[i]})"
+                  f" got=({got.token_ids[i]},{got.frame_indices[i]},{got.durations[i]})")
+        print("REF tail:", list(zip(ref.token_ids[-5:], ref.frame_indices[-5:], ref.durations[-5:])))
+        print("GOT tail:", list(zip(got.token_ids[-5:], got.frame_indices[-5:], got.durations[-5:])))
         return 1
 
     best_chain = chain_ms

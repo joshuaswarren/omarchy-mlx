@@ -568,6 +568,7 @@ class TdtChainOutput:
     hidden: object
     cell: object
     final_frame: int
+    slots_used: int = 0
     decode_path: str = "gpu-chain"
 
 
@@ -630,6 +631,13 @@ def _window_kernel():
         source=_build_window(),
         compile_options={"math_mode": "safe"},
     )
+
+
+@cache
+def _sid_array(slot: int):
+    import mlx.core as mx
+
+    return mx.array(np.array([slot], np.int32))
 
 
 @cache
@@ -708,7 +716,7 @@ def run_tdt_chain(
             end = min(slot + slots_per_chunk, total_slots)
             for i in range(slot, end):
                 ctl_i = ctl_rows[i]
-                sid = mx.array(np.array([i], np.int32))
+                sid = _sid_array(i)
                 bsum0, = _chains_kernel(0)(
                     inputs=[packed.embedding, packed.weights, h_state,
                             h_state, ctl_i],
@@ -802,4 +810,5 @@ def run_tdt_chain(
         hidden=hidden,
         cell=cell,
         final_frame=int(row[_C_FRAME]),
+        slots_used=slot,
     )
