@@ -11,8 +11,10 @@ on disk.
 
 `transcribe` runs the pinned reference end to end on the installed
 runtime: FLAC decode, Vulkan mel frontend, ANE island encoder through
-the shipped worker and strict libane, GPU-resident greedy TDT decode,
-detokenization. The installed asset hashes and the frozen acceptance
+the shipped worker and strict libane, greedy TDT decode (host control
+loop by default; ``MLX_OMARCHY_TDT_HOST`` set to a false value opts
+into the one-dispatch GPU loop), detokenization. The installed asset
+hashes and the frozen acceptance
 pins live in ``share/mlx-omarchy/parakeet-1/parakeet-runtime-pin.json``;
 any mismatch, missing capability, or divergent output is an explicit
 refusal — there is no CPU or GPU-only encoder fallback.
