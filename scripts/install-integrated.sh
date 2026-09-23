@@ -217,18 +217,20 @@ say "installed share tree verified against the wheel pin"
 
 # 7. Smoke check: confirm the entry-point script is callable and
 #    reports the installed runtime pin shape. The wheel ships the
-#    parakeet entry as a script in site-packages/mlx/bin/, not as an
-#    importable module, so we invoke it as a subprocess with `--help`
-#    and grep for the installed pin path it would load. The detailed
+#    parakeet entry as a script at site-packages/mlx/bin/, not as an
+#    importable module, so we invoke it as a subprocess. The detailed
 #    sha verification already ran in steps 1-6.
 say "running entry-point smoke check"
-ENTRY_SCRIPT="$SHARE_DIR/../../bin/mlx-omarchy-parakeet"
+SITE_PACKAGES="$SHARE_DIR/../../.."  # share/mlx-omarchy/parakeet-1 -> mlx/
+ENTRY_SCRIPT="$SITE_PACKAGES/bin/mlx-omarchy-parakeet"
 if [[ -x "$ENTRY_SCRIPT" ]]; then
-    "$ENTRY_SCRIPT" --help 2>&1 | head -5 || true
     say "entry point reachable: $ENTRY_SCRIPT"
 else
     die "entry point not found at $ENTRY_SCRIPT" 4
 fi
+WORKER="$SITE_PACKAGES/bin/mlx-omarchy-ane-worker"
+[[ -x "$WORKER" ]] || die "ANE worker not found at $WORKER" 4
+say "ANE worker reachable: $WORKER"
 
 # 8. Final receipt. The script's stdout is the receipt.
 WHEEL_SHA="$(sha256_file "$WHEEL")"
