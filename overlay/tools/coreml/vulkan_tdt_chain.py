@@ -88,18 +88,13 @@ _G_DUR0 = 4  # five duration classes
 _G_CAP = 9
 _G_CAP3 = 10
 
-# Workgroup-uniform guards.  ``step_live`` gates the LSTM/projector step
-# (skipped on joint-only and finished slots); ``loop_live`` gates the joint
-# window and control walk (they must run on joint-only slots too).
-_GUARDS = """
-    bool step_live() {
-        return (ctl[_C_RUN] != 0) && (ctl[_C_DONE] == 0)
-               && (ctl[_C_SKIP] == 0);
-    }
-    bool loop_live() {
-        return (ctl[_C_RUN] != 0) && (ctl[_C_DONE] == 0);
-    }
-"""
+# Workgroup-uniform guards, inlined (the translator emits the source into
+# one function, so helper definitions are a syntax error).  ``step_live``
+# gates the LSTM/projector step (skipped on joint-only and finished
+# slots); ``loop_live`` gates the joint window and control walk (they run
+# on joint-only slots too).
+_STEP_LIVE = "bool step_live = (ctl[_C_RUN] != 0) && (ctl[_C_DONE] == 0) && (ctl[_C_SKIP] == 0);"
+_LOOP_LIVE = "bool loop_live = (ctl[_C_RUN] != 0) && (ctl[_C_DONE] == 0);"
 
 _CHAINS_BODY = """
     uint g = threadgroup_position_in_grid.x;
@@ -107,7 +102,7 @@ _CHAINS_BODY = """
     uint idx = g * _CHANTHREADSu + t;
     int token_id = ctl[_C_TOKEN];
     threadgroup float16_t sh_a[1280];
-    if (!step_live()) {
+    if (!step_live) {
         bsum[idx] = float16_t(0.0f);
         return;
     }
@@ -141,7 +136,7 @@ _CHAINS_BODY = """
 _FOLD_BODY = """
     uint t = thread_index_in_threadgroup.x;
     float16_t pr[4];
-    if (!step_live()) {
+    if (!step_live) {
         h1_out[t] = 0.0f;
         c1_out[t] = 0.0f;
         return;
@@ -178,7 +173,7 @@ _FOLD_PROJ_BODY = """
     uint lane = t;
     float16_t pr[4];
     threadgroup float sh_h1[640];
-    if (!step_live()) {
+    if (!step_live) {
         h_state[lane] = h_state_in[lane];
         h_state[640u + lane] = h_state_in[640u + lane];
         c_state[lane] = c_state_in[lane];
@@ -232,7 +227,7 @@ _WINDOW_BODY = """
     threadgroup float s_val[256];
     threadgroup uint s_idx[256];
     threadgroup float16_t sh_relu[ROWS6];
-    if (!loop_live()) {
+    if (!loop_live) {
         return;
     }
     int base = ctl[_C_FRAME];
@@ -362,6 +357,7 @@ _CONTROL_BODY = """
     int last = ctl[_C_LAST];
     if (ctl[_C_SKIP] == 0 && run != 0 && done == 0) { last = sid[0]; }
 
+    bool loop_live = (ctl[_C_RUN] != 0) && (ctl[_C_DONE] == 0);
     threadgroup float s_val[64];
     threadgroup uint s_idx[64];
     threadgroup int s_tok[ROWSC];
@@ -369,7 +365,7 @@ _CONTROL_BODY = """
     for (uint i = t; i < cfg[_G_CAP3]; i += 1024u) {
         emissions_next[i] = emissions_in[i];
     }
-    if (loop_live()) {
+    if (loop_live) {
         // reduce the window's 33 per-workgroup token partials per row,
         // then carry the duration partial (workgroup 32) unchanged
         for (uint row = 0u; row < ROWSU; ++row) {
@@ -474,7 +470,7 @@ def _subst(template: str, **repl: str) -> str:
 
 def _build_chains(layer: int) -> str:
     return _subst(
-        _GUARDS + _CHAINS_BODY,
+        _STEP_LIVE + _CHAINS_BODY,
         _CHANTHREADS=str(_CHAIN_THREADS),
         _LAYER=str(layer),
         _C_TOKEN=str(_C_TOKEN),
@@ -486,14 +482,14 @@ def _build_chains(layer: int) -> str:
 
 def _build_fold() -> str:
     return _subst(
-        _GUARDS + _FOLD_BODY,
+        _STEP_LIVE + _FOLD_BODY,
         _C_RUN=str(_C_RUN), _C_DONE=str(_C_DONE), _C_SKIP=str(_C_SKIP),
     )
 
 
 def _build_fold_proj() -> str:
     return _subst(
-        _GUARDS + _FOLD_PROJ_BODY,
+        _STEP_LIVE + _FOLD_PROJ_BODY,
         _C_RUN=str(_C_RUN), _C_DONE=str(_C_DONE), _C_SKIP=str(_C_SKIP),
     )
 
@@ -511,7 +507,7 @@ def _build_window() -> str:
         f"    av[{slot}] = acc{slot};" for slot in range(_WINDOW_ROWS)
     )
     return _subst(
-        _GUARDS + _WINDOW_BODY,
+        _LOOP_LIVE + _WINDOW_BODY,
         ROWS6=str(_WINDOW_ROWS * 640),
         ROWSU=f"{_WINDOW_ROWS}u",
         AVN=str(_WINDOW_ROWS),
