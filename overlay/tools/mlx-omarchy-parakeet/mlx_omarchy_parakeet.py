@@ -385,21 +385,26 @@ def _transcribe(args) -> int:
             f"executes the pinned reference only"
         )
 
-    out = Path(args.out) if args.out else (
-        default_cache_root() / "transcriptions"
-        / time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    )
-    out.mkdir(parents=True, exist_ok=True)
+    repeat = max(1, int(getattr(args, "repeat", 1) or 1))
+    passed = True
+    for index in range(repeat):
+        out = Path(args.out) if args.out else (
+            default_cache_root() / "transcriptions"
+            / time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        )
+        if repeat > 1:
+            out = out.with_name(f"{out.name}-r{index + 1}")
+        out.mkdir(parents=True, exist_ok=True)
 
-    scratch_root = Path(tempfile.mkdtemp(prefix="parakeet-transcribe-",
-                                         dir=default_cache_root()))
-    passed = False
-    try:
-        passed = _run_pipeline(args, pin, lock, cache_dir, fixture, audio_sha,
-                               worker, share, scratch_root, out)
-    finally:
-        if not args.keep_scratch:
-            shutil.rmtree(scratch_root, ignore_errors=True)
+        scratch_root = Path(tempfile.mkdtemp(prefix="parakeet-transcribe-",
+                                             dir=default_cache_root()))
+        try:
+            if not _run_pipeline(args, pin, lock, cache_dir, fixture,
+                                 audio_sha, worker, share, scratch_root, out):
+                passed = False
+        finally:
+            if not args.keep_scratch:
+                shutil.rmtree(scratch_root, ignore_errors=True)
     return 0 if passed else 1
 
 
@@ -701,6 +706,18 @@ def _run_pipeline(args, pin, lock, cache_dir, fixture, audio_sha, worker,
             "submissions": island.submissions,
             "worker_starts": island.worker_starts,
             "timeouts": island.timeouts,
+            # Session lifecycle, reported separately from per-call submit
+            # latency: open covers worker spawn + bundle register + device
+            # program load (0 when this pass reused the process-level
+            # session), batch_open is this pass's ensure cost, close the
+            # batch-scope release. Submit latency stays in exec_ms/log.
+            "session": {
+                "shared": island.share_session,
+                "reused": island.session_reused,
+                "open_ms": round(island.session_open_ns / 1e6, 3),
+                "batch_open_ms": round(island.batch_open_ns / 1e6, 3),
+                "close_ms": round(island.session_close_ns / 1e6, 3),
+            },
             "input_bytes": island.input_bytes,
             "output_bytes": island.output_bytes,
             "exec_ns": island.exec_ns,
@@ -778,6 +795,11 @@ def main(argv=None) -> int:
     transcribe.add_argument(
         "--deadline-ms", type=int, default=20000,
         help="per-submit ANE worker deadline in ms (default: 20000)",
+    )
+    transcribe.add_argument(
+        "--repeat", type=int, default=1,
+        help="transcriptions in this process; run 2+ reuses the resident "
+             "session and reports startup separately (default: 1)",
     )
     transcribe.add_argument(
         "--keep-scratch", action="store_true",
