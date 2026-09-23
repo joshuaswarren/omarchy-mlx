@@ -247,10 +247,15 @@ _WINDOW_BODY = """
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 _ACC_DECLS
+    uint nrows = (ctl[_C_COUNT] == 0u) ? ROWSU : 1u;
     if (j < 8198u) {
-        for (uint k = 0u; k < 640u; ++k) {
-            precise float w = float(joint[k * 8198u + j]);
+        if (nrows == ROWSU) {
+            for (uint k = 0u; k < 640u; ++k) {
+                precise float w = float(joint[k * 8198u + j]);
 _ACC_UPDATES
+            }
+        } else {
+_ACC_UPDATES_1
         }
     }
     // Per-row argmax partials over the FINAL logits (one fp16 rounding +
@@ -260,7 +265,7 @@ _ACC_UPDATES
     // workgroup 32 and reduce there.  The comparator is np.argmax's:
     // strict >, smaller index wins ties, first NaN wins.
 _AV_ARRAY
-    for (uint row = 0u; row < ROWSU; ++row) {
+    for (uint row = 0u; row < nrows; ++row) {
         float v = (j < 8193u)
                   ? float(float16_t(av[row]) + joint[640u * 8198u + j])
                   : -3.0e38f;
@@ -506,6 +511,10 @@ def _build_window() -> str:
         f" + float(sh_relu[{slot}u * 640u + k]) * w;"
         for slot in range(_WINDOW_ROWS)
     )
+    acc_updates_1 = (
+        "            precise float w1r = float(joint[k * 8198u + j]);\n"
+        "            acc0 = acc0 + float(sh_relu[k]) * w1r;"
+    )
     av_array = "    float av[" + str(_WINDOW_ROWS) + "];\n" + "\n".join(
         f"    av[{slot}] = acc{slot};" for slot in range(_WINDOW_ROWS)
     )
@@ -518,11 +527,13 @@ def _build_window() -> str:
         NGRPS=str(_NGROUPS),
         NGRPSu=f"{_NGROUPS}u",
         _ACC_DECLS=acc_decls,
+        _ACC_UPDATES_1=acc_updates_1,
         _ACC_UPDATES=acc_updates,
         _AV_ARRAY=av_array,
         _C_FRAME=str(_C_FRAME),
         _G_VALID=str(_G_VALID),
         _C_RUN=str(_C_RUN), _C_DONE=str(_C_DONE), _C_SKIP=str(_C_SKIP),
+        _C_COUNT=str(_C_COUNT),
     )
 
 
