@@ -253,15 +253,17 @@ _ACC_DECLS
 _ACC_UPDATES
         }
     }
-    // Per-row argmax partials: token columns j < 8193 reduce inside the
-    // workgroup (sentinel for threads without a token column); the five
-    // duration columns live in workgroup 32 and reduce there.  The
-    // comparator is np.argmax's: strict >, smaller index wins ties, first
-    // NaN wins.
-    float av[AVN];
+    // Per-row argmax partials over the FINAL logits (one fp16 rounding +
+    // fp16 bias per element, exactly the landed joint output): token
+    // columns j < 8193 reduce inside the workgroup (sentinel for threads
+    // without a token column); the five duration columns live in
+    // workgroup 32 and reduce there.  The comparator is np.argmax's:
+    // strict >, smaller index wins ties, first NaN wins.
 _AV_ARRAY
     for (uint row = 0u; row < ROWSU; ++row) {
-        float v = (j < 8193u) ? av[row] : -3.0e38f;
+        float v = (j < 8198u)
+                  ? float(float16_t(av[row]) + joint[640u * 8198u + j])
+                  : -3.0e38f;
         uint ix = j;
         s_val[t] = v; s_idx[t] = ix;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -503,7 +505,7 @@ def _build_window() -> str:
         f" + float(sh_relu[{slot}u * 640u + k]) * w;"
         for slot in range(_WINDOW_ROWS)
     )
-    av_array = "\n".join(
+    av_array = "    float av[" + str(_WINDOW_ROWS) + "];\n" + "\n".join(
         f"    av[{slot}] = acc{slot};" for slot in range(_WINDOW_ROWS)
     )
     return _subst(
