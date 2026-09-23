@@ -57,6 +57,7 @@ Bit-exactness contract (identical element order to the landed path):
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cache
 
 import numpy as np
 
@@ -64,6 +65,7 @@ from .vulkan_decoder_step import _CHAIN_GROUPS, _CHAIN_THREADS, _EXACT_FMA16
 
 _WINDOW_ROWS = 7  # row 0 = emission joint, rows 1..6 = frame-entry spec
 _JOINT_OUT = 8198
+_NGROUPS = 33  # window workgroups: ceil(8198 / 256)
 
 # Control word layout (int32, one row per slot).
 _C_FRAME = 0
@@ -227,6 +229,8 @@ _WINDOW_BODY = """
     uint g = threadgroup_position_in_grid.x;
     uint t = thread_index_in_threadgroup.x;
     uint j = g * 256u + t;
+    threadgroup float s_val[256];
+    threadgroup uint s_idx[256];
     threadgroup float16_t sh_relu[ROWS6];
     if (!loop_live()) {
         return;
@@ -247,15 +251,66 @@ _WINDOW_BODY = """
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (j < 8198u) {
 _ACC_DECLS
+    if (j < 8198u) {
         for (uint k = 0u; k < 640u; ++k) {
             precise float w = float(joint[k * 8198u + j]);
 _ACC_UPDATES
         }
-_WRITES
+    }
+    // Per-row argmax partials: token columns j < 8193 reduce inside the
+    // workgroup (sentinel for threads without a token column); the five
+    // duration columns live in workgroup 32 and reduce there.  The
+    // comparator is np.argmax's: strict >, smaller index wins ties, first
+    // NaN wins.
+    float av[AVN];
+_AV_ARRAY
+    for (uint row = 0u; row < ROWSU; ++row) {
+        float v = (j < 8193u) ? av[row] : -3.0e38f;
+        uint ix = j;
+        s_val[t] = v; s_idx[t] = ix;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint stride = 128u; stride >= 1u; stride >>= 1u) {
+            if (t < stride) {
+                float v2 = s_val[t + stride];
+                uint ix2 = s_idx[t + stride];
+                bool take;
+                if (v2 != v2) { take = (v != v) ? (ix2 < ix) : true; }
+                else if (v != v) { take = false; }
+                else { take = (v2 > v) || (v2 == v && ix2 < ix); }
+                if (take) { v = v2; ix = ix2; }
+                s_val[t] = v; s_idx[t] = ix;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (t == 0u) {
+            pval_t[row * NGRPS + g] = v;
+            pidx_t[row * NGRPS + g] = int(ix);
+        }
+        if (g == 32u && t >= 1u && t <= 5u) {
+            s_val[256u - 8u + t] = av[row];
+            s_idx[256u - 8u + t] = j;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (g == 32u && t == 0u) {
+            float dv = s_val[248u + 1u];
+            uint di = s_idx[248u + 1u];
+            for (uint i = 2u; i <= 5u; ++i) {
+                float v2 = s_val[248u + i];
+                uint ix2 = s_idx[248u + i];
+                bool take;
+                if (v2 != v2) { take = (dv == dv) ? false : (ix2 < di); }
+                else if (dv != dv) { take = true; }
+                else { take = (v2 > dv) || (v2 == dv && ix2 < di); }
+                if (take) { dv = v2; di = ix2; }
+            }
+            pval_d[row] = dv;
+            pidx_d[row] = int(di) - 8193;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 """
+
 
 _REDUCE = """
         s_val[t] = bv; s_idx[t] = bi;
@@ -307,30 +362,46 @@ _CONTROL_BODY = """
     int last = ctl[_C_LAST];
     if (ctl[_C_SKIP] == 0 && run != 0 && done == 0) { last = sid[0]; }
 
-    threadgroup float s_val[1024];
-    threadgroup uint s_idx[1024];
+    threadgroup float s_val[64];
+    threadgroup uint s_idx[64];
     threadgroup int s_tok[ROWSC];
     threadgroup int s_duri[ROWSC];
     for (uint i = t; i < cfg[_G_CAP3]; i += 1024u) {
         emissions_next[i] = emissions_in[i];
     }
     if (loop_live()) {
+        // reduce the window's 33 per-workgroup token partials per row,
+        // then carry the duration partial (workgroup 32) unchanged
         for (uint row = 0u; row < ROWSU; ++row) {
-            float bv = 0.0f;
-            uint bi = 0u;
-            for (uint j = t; j < 8193u; j += 1024u) {
-                float v = logits[row * 8198u + j];
-                if ((j == t) || ((v != v) && (bv == bv)) || (v > bv)) {
-                    bv = v; bi = j;
-                }
+            float v = -3.0e38f;
+            uint ix = 0u;
+            if (t < NGRPSu) {
+                v = pval_t[row * NGRPS + t];
+                ix = uint(pidx_t[row * NGRPS + t]);
             }
-_REDUCE
+            s_val[t] = v; s_idx[t] = ix;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (t == 0u) {
+                float v0 = -3.0e38f; uint i0 = 0u;
+                bool have = false;
+                for (uint i = 0u; i < NGRPSu; ++i) {
+                    float v2 = s_val[i]; uint ix2 = s_idx[i];
+                    bool take;
+                    if (v2 != v2) { take = (!have) ? true : (ix2 < i0); }
+                    else if (!have) { take = true; }
+                    else { take = (v2 > v0) || (v2 == v0 && ix2 < i0); }
+                    if (take) { v0 = v2; i0 = ix2; have = true; }
+                }
+                s_tok[row] = int(i0);
+                s_duri[row] = int(pidx_d[row]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     } else {
         if (t == 0u) {
             for (uint row = 0u; row < ROWSU; ++row) {
                 s_tok[row] = 0;
-                s_duri[row] = -1;
+                s_duri[row] = 0;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -430,23 +501,20 @@ def _build_window() -> str:
         f" + float(sh_relu[{slot}u * 640u + k]) * w;"
         for slot in range(_WINDOW_ROWS)
     )
-    writes = "\n".join(
-        f"        if (base + {slot} < valid) {{"
-        f"\n            logits[{slot}u * 8198u + j] ="
-        f" float(float16_t(acc{slot}) + joint[640u * 8198u + j]);"
-        f"\n        }} else {{"
-        f"\n            logits[{slot}u * 8198u + j] = 0.0f;"
-        f"\n        }}"
-        for slot in range(_WINDOW_ROWS)
+    av_array = "\n".join(
+        f"    av[{slot}] = acc{slot};" for slot in range(_WINDOW_ROWS)
     )
     return _subst(
         _GUARDS + _WINDOW_BODY,
         ROWS6=str(_WINDOW_ROWS * 640),
         ROWSU=f"{_WINDOW_ROWS}u",
+        AVN=str(_WINDOW_ROWS),
         ROWSC=str(_WINDOW_ROWS),
+        NGRPS=str(_NGROUPS),
+        NGRPSu=f"{_NGROUPS}u",
         _ACC_DECLS=acc_decls,
         _ACC_UPDATES=acc_updates,
-        _WRITES=writes,
+        _AV_ARRAY=av_array,
         _C_FRAME=str(_C_FRAME),
         _G_VALID=str(_G_VALID),
         _C_RUN=str(_C_RUN), _C_DONE=str(_C_DONE), _C_SKIP=str(_C_SKIP),
@@ -459,7 +527,10 @@ def _build_control() -> str:
         _REDUCE=_REDUCE,
         ROWS6=str(_WINDOW_ROWS * 640),
         ROWSU=f"{_WINDOW_ROWS}u",
+        AVN=str(_WINDOW_ROWS),
         ROWSC=str(_WINDOW_ROWS),
+        NGRPS=str(_NGROUPS),
+        NGRPSu=f"{_NGROUPS}u",
         _C_FRAME=str(_C_FRAME), _C_SYM=str(_C_SYM), _C_COUNT=str(_C_COUNT),
         _C_ERR=str(_C_ERR), _C_SKIP=str(_C_SKIP), _C_TOKEN=str(_C_TOKEN),
         _C_DONE=str(_C_DONE), _C_RUN=str(_C_RUN), _C_LAST=str(_C_LAST),
@@ -536,7 +607,7 @@ def _window_kernel():
     return mx.fast.metal_kernel(
         name="parakeet_tdt_chain_window",
         input_names=["pj16_in", "encoder", "joint", "ctl", "cfg"],
-        output_names=["logits"],
+        output_names=["pval_t", "pidx_t", "pval_d", "pidx_d"],
         header="",
         source=_build_window(),
         compile_options={"math_mode": "safe"},
@@ -548,7 +619,8 @@ def _control_kernel():
     mx = _mx()
     return mx.fast.metal_kernel(
         name="parakeet_tdt_chain_control",
-        input_names=["logits", "emissions_in", "ctl", "cfg", "sid"],
+        input_names=["pval_t", "pidx_t", "pidx_d", "emissions_in", "ctl",
+                     "cfg", "sid"],
         output_names=["ctl_next", "emissions_next"],
         header="",
         source=_build_control(),
@@ -653,15 +725,19 @@ def run_tdt_chain(
                     grid=(640, 1, 1), threadgroup=(640, 1, 1),
                     stream=mx.gpu,
                 )
-                logits, = _window_kernel()(
+                pval_t, pidx_t, pval_d, pidx_d = _window_kernel()(
                     inputs=[pj16, enc_flat, packed.joint, ctl_i, cfg_dev],
-                    output_shapes=[(_WINDOW_ROWS, _JOINT_OUT)],
-                    output_dtypes=[mx.float32],
-                    grid=(33 * 256, 1, 1), threadgroup=(256, 1, 1),
+                    output_shapes=[(_WINDOW_ROWS * _NGROUPS,),
+                                   (_WINDOW_ROWS * _NGROUPS,),
+                                   (_WINDOW_ROWS,), (_WINDOW_ROWS,)],
+                    output_dtypes=[mx.float32, mx.int32, mx.float32,
+                                   mx.int32],
+                    grid=(_NGROUPS * 256, 1, 1), threadgroup=(256, 1, 1),
                     stream=mx.gpu,
                 )
                 ctl_next, emissions_next = _control_kernel()(
-                    inputs=[logits, emissions, ctl_i, cfg_dev, sid],
+                    inputs=[pval_t, pidx_t, pidx_d, emissions, ctl_i,
+                            cfg_dev, sid],
                     output_shapes=[(_CTRL_WORDS,), (cap3,)],
                     output_dtypes=[mx.int32, mx.int32],
                     grid=(1024, 1, 1), threadgroup=(1024, 1, 1),
