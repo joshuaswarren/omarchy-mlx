@@ -172,6 +172,15 @@ def greedy_tdt_decode(
 
 _TDT_HOST_ENV = "MLX_OMARCHY_TDT_HOST"
 _TDT_HOST_FALSE = {"", "0", "false", "no"}
+_TDT_CHAIN_ENV = "MLX_OMARCHY_TDT_CHAIN"
+_TDT_CHAIN_OFF = {"", "0", "false", "no"}
+
+
+def _chain_disabled() -> bool:
+    """Escape hatch: MLX_OMARCHY_TDT_CHAIN=0/false/no/empty forces the
+    legacy host-control path."""
+    raw = os.environ.get(_TDT_CHAIN_ENV)
+    return raw is not None and raw.strip().lower() in _TDT_CHAIN_OFF
 
 
 def tdt_loop_blockers() -> list[str]:
@@ -194,16 +203,18 @@ def tdt_decode(
     run_joint: Callable[[int, Any], JointDecision] | None = None,
     force_host: bool = False,
 ) -> TdtOutput:
-    """Greedy TDT decode via the host control loop, GPU loop on opt-out.
+    """Greedy TDT decode: device chain by default, host loop fallback.
 
-    The default path is the host control loop (``greedy_tdt_decode``).
-    ``MLX_OMARCHY_TDT_HOST`` set to a false value (``0``/``false``/``no``/
-    empty) opts into the GPU megakernel (``vulkan_tdt_loop.run_tdt_loop``,
-    one dispatch, no per-emission host sync) when the device is capable
-    (see ``tdt_loop_blockers``); a truthy value or ``force_host``
-    (``--tdt-host``) forces the host loop and records the reason on the
-    returned ``TdtOutput``, which also carries the reason whenever the
-    GPU loop is blocked or fails to launch.
+    The default path is the device-chained decode
+    (``vulkan_tdt_chain.run_tdt_chain``, chunked submissions, no
+    per-emission host sync).  ``MLX_OMARCHY_TDT_CHAIN`` set to a false
+    value (``0``/``false``/``no``/empty), or ``force_host``
+    (``--tdt-host``), skips it: with ``MLX_OMARCHY_TDT_HOST`` set to a
+    false value the GPU megakernel (``vulkan_tdt_loop.run_tdt_loop``)
+    serves instead, and otherwise the host control loop
+    (``greedy_tdt_decode``) runs.  The returned ``TdtOutput`` records the
+    active path and, whenever the chain is skipped or fails to launch,
+    the reason.
     """
 
     _validate(valid_frames, config)
@@ -231,6 +242,36 @@ def tdt_decode(
             decode_path="host",
             fallback_reason=reason,
         )
+
+    chain_failure = None
+    if not force_host and not _chain_disabled():
+        from .vulkan_tdt_chain import run_tdt_chain
+
+        try:
+            chain = run_tdt_chain(
+                packed=packed,
+                encoder=encoder,
+                valid_frames=valid_frames,
+                config=config,
+                initial_hidden=initial_hidden,
+                initial_cell=initial_cell,
+            )
+        except Exception as exc:  # launch-time capability failures
+            chain_failure = f"gpu chain launch failed: {exc}"
+        else:
+            return TdtOutput(
+                token_ids=chain.token_ids,
+                frame_indices=chain.frame_indices,
+                durations=chain.durations,
+                hidden=chain.hidden,
+                cell=chain.cell,
+                decode_path="gpu-chain",
+            )
+    if chain_failure is not None and not explicit_gpu:
+        try:
+            return run_host(chain_failure)
+        except TdtControlError:
+            pass
 
     reason: str | None
     if not explicit_gpu:
