@@ -125,10 +125,26 @@ _CHAINS_BODY = """
     uint block = gb % 10u;
     float16_t bc = float16_t(0.0f);
     uint k = block * 128u;
-    for (uint j = 0u; j < 128u; ++j) {
-        bc = exact_fma16(bc, sh_a[k],
-                         weights[uint(_LAYER) * 3276800u + k * 2560u + n]);
-        ++k;
+    uint wbase = uint(_LAYER) * 3276800u + k * 2560u + n;
+    // Loads are independent of the bc chain: prefetch four weight elements
+    // ahead so the DRAM stream stays in flight.  The exact_fma16 adds keep
+    // their ascending-k order, so the result is bit-identical.
+    float16_t w0 = weights[wbase];
+    float16_t w1 = weights[wbase + 2560u];
+    float16_t w2 = weights[wbase + 5120u];
+    float16_t w3 = weights[wbase + 7680u];
+    for (uint j = 0u; j < 128u; j += 4u) {
+        float16_t w4 = weights[wbase + 10240u];
+        float16_t w5 = weights[wbase + 12800u];
+        float16_t w6 = weights[wbase + 15360u];
+        float16_t w7 = weights[wbase + 17920u];
+        bc = exact_fma16(bc, sh_a[k], w0);
+        bc = exact_fma16(bc, sh_a[k + 1u], w1);
+        bc = exact_fma16(bc, sh_a[k + 2u], w2);
+        bc = exact_fma16(bc, sh_a[k + 3u], w3);
+        w0 = w4; w1 = w5; w2 = w6; w3 = w7;
+        wbase += 10240u;
+        k += 4u;
     }
     bsum[idx] = bc;
 """
