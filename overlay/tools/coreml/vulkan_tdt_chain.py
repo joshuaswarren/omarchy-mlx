@@ -379,7 +379,7 @@ _CONTROL_BODY = """
                 v = pval_t[row * NGRPS + t];
                 ix = uint(pidx_t[row * NGRPS + t]);
             }
-            s_val[t] = v; s_idx[t] = ix;
+            if (t < 64u) { s_val[t] = v; s_idx[t] = ix; }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (t == 0u) {
                 float v0 = -3.0e38f; uint i0 = 0u;
