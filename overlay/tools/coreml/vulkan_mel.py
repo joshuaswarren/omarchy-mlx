@@ -151,6 +151,18 @@ def _preemphasis_kernel(mx=None):
     )
 
 
+def _preemphasize(waveform):
+    mx = _mlx()
+    return _call(
+        _preemphasis_kernel(mx),
+        [waveform],
+        [(CHUNK_SAMPLES,)],
+        [mx.float32],
+        (CHUNK_SAMPLES, 1, 1),
+        (256, 1, 1),
+    )[0]
+
+
 @cache
 def _frames_kernel(mx=None):
     mx = mx or _mlx()
