@@ -660,7 +660,8 @@ def run_tdt_chain(
     cfg[_G_NDUR] = len(durs)
     for i, d in enumerate(durs):
         cfg[_G_DUR0 + i] = d
-    cfg[_G_CAP3] = cap
+    cfg[_G_CAP] = cap
+    cfg[_G_CAP3] = cap * 3
     cfg_dev = mx.array(cfg)
 
     ctl0 = np.zeros((_CTRL_WORDS,), np.int32)
