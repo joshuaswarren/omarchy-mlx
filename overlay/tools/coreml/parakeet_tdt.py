@@ -172,6 +172,14 @@ def greedy_tdt_decode(
 
 _TDT_HOST_ENV = "MLX_OMARCHY_TDT_HOST"
 _TDT_HOST_FALSE = {"", "0", "false", "no"}
+_TDT_CHAIN_ENV = "MLX_OMARCHY_TDT_CHAIN"
+_TDT_CHAIN_TRUE = {"1", "true", "yes", "on"}
+
+
+def _chain_requested() -> bool:
+    """Device-chained decode opt-in (MLX_OMARCHY_TDT_CHAIN=1)."""
+    raw = os.environ.get(_TDT_CHAIN_ENV)
+    return raw is not None and raw.strip().lower() in _TDT_CHAIN_TRUE
 
 
 def tdt_loop_blockers() -> list[str]:
