@@ -354,15 +354,12 @@ def main() -> None:
     ms = timed(run_fold, reps=5)
     print(f"F fold-shape (1x640):             {ms / 50 * 1000:7.1f} us/dispatch")
 
-    for label, maker, cols, groups in (
-        ("W scalar 7r 33x256", k_window_scalar(7, 256), 7 * 8198, 33),
-        ("W packed 7r 17x256", k_window_packed(7, 256), 7 * _WCOLS, 17),
+    for label, k, src, cols, groups in (
+        ("W scalar 7r 33x256", k_window_scalar(7, 256), joint, 7 * 8198, 33),
+        ("W scalar 1r 33x256", k_window_scalar(1, 256), joint, 1 * 8198, 33),
     ):
-        k = maker
-
-        def run(k=k, cols=cols, groups=groups):
+        def run(k=k, src=src, cols=cols, groups=groups):
             outs = []
-            src = packed if "packed" in k.name else joint
             for _ in range(50):
                 (o,) = k(inputs=[src, pj, enc], output_shapes=[(cols,)],
                          output_dtypes=[mx.float32],
@@ -376,6 +373,65 @@ def main() -> None:
                   f"  ({10.496 / (ms / 50):6.2f} GB/s-equiv)")
         except Exception as exc:
             print(f"F {label}: FAILED {exc}")
+
+    # ---- H: order-preserving load hoisting (the bit-exact unroll):
+    # loads are independent so they can run ahead; the fp32 adds stay in
+    # ascending k order, so the result is bit-identical to the plain chain.
+    K_JOINT_HOIST = mx.fast.metal_kernel(
+        name="bench_joint_hoist4",
+        input_names=["joint", "pj", "enc"],
+        output_names=["out"],
+        header="",
+        source="""
+    uint g = threadgroup_position_in_grid.x;
+    uint t = thread_index_in_threadgroup.x;
+    uint j = g * 256u + t;
+    threadgroup float16_t sh_relu[640];
+    for (uint i = t; i < 640u; i += 256u) {
+        float16_t rlv = float16_t(enc[i]) + pj[i];
+        sh_relu[i] = (rlv > float16_t(0.0f)) ? rlv : float16_t(0.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (j < 8198u) {
+        precise float acc = 0.0f;
+        uint k = 0u;
+        for (uint kb = 0u; kb < 160u; ++kb) {
+            precise float w0 = float(joint[k * 8198u + j]);
+            precise float w1 = float(joint[(k+1u) * 8198u + j]);
+            precise float w2 = float(joint[(k+2u) * 8198u + j]);
+            precise float w3 = float(joint[(k+3u) * 8198u + j]);
+            precise float r0 = float(sh_relu[k]);
+            precise float r1 = float(sh_relu[k+1u]);
+            precise float r2 = float(sh_relu[k+2u]);
+            precise float r3 = float(sh_relu[k+3u]);
+            acc = acc + r0 * w0;
+            acc = acc + r1 * w1;
+            acc = acc + r2 * w2;
+            acc = acc + r3 * w3;
+            k += 4u;
+        }
+        out[j] = float(float16_t(acc));
+    }
+    """,
+        compile_options={"math_mode": "safe"},
+    )
+
+    def run_hoist():
+        outs = []
+        for _ in range(50):
+            (o,) = K_JOINT_HOIST(inputs=[joint, pj, enc],
+                                 output_shapes=[(8198,)],
+                                 output_dtypes=[mx.float32],
+                                 grid=(33 * 256, 1, 1),
+                                 threadgroup=(256, 1, 1), stream=mx.gpu)
+            outs.append(o)
+        mx.eval(*outs)
+    try:
+        ms = timed(run_hoist, reps=5)
+        print(f"H joint 1r hoist4 33x256: {ms / 50 * 1000:7.1f} us/dispatch"
+              f"  ({10.496 / (ms / 50):6.2f} GB/s-equiv)")
+    except Exception as exc:
+        print(f"H joint hoist: FAILED {exc}")
 
     # ---- G: argmax+control shape (1x1024 scanning 7x8198)
     logits = mx.array(rng.standard_normal((7, 8198)).astype(np.float32))

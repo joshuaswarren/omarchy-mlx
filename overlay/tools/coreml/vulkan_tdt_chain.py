@@ -420,6 +420,13 @@ _CONTROL_BODY = """
                 if (tok == cfg[_G_BLANK]) {
                     int hop = (d > 1) ? d : 1;
                     frame += hop;
+                    if (count != 0) {
+                        // state changes at every frame entry once a token
+                        // has been emitted (input_token != blank): the
+                        // next slot must re-step, rows are stale
+                        sym = 0;
+                        break;
+                    }
                     r += hop;
                     adv = 1;
                     sym = 0;
@@ -434,7 +441,6 @@ _CONTROL_BODY = """
                 sym++;
                 if (d > 0) {
                     frame += d;
-                    adv = 1;
                     sym = 0;
                     break;
                 }
