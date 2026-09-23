@@ -512,8 +512,10 @@ def _build_window() -> str:
         for slot in range(_WINDOW_ROWS)
     )
     acc_updates_1 = (
-        "            precise float w1r = float(joint[k * 8198u + j]);\n"
-        "            acc0 = acc0 + float(sh_relu[k]) * w1r;"
+        "            for (uint k = 0u; k < 640u; ++k) {\n"
+        "                precise float w1r = float(joint[k * 8198u + j]);\n"
+        "                acc0 = acc0 + float(sh_relu[k]) * w1r;\n"
+        "            }"
     )
     av_array = "    float av[" + str(_WINDOW_ROWS) + "];\n" + "\n".join(
         f"    av[{slot}] = acc{slot};" for slot in range(_WINDOW_ROWS)
