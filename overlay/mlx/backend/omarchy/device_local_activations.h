@@ -122,10 +122,21 @@ struct QmmWideCaps {
   uint32_t subgroup_operations{0};
   uint32_t max_workgroup_invocations{0};
   uint32_t max_workgroup_size_x{0};
+  // True when the device can legally pin requiredSubgroupSize = 32 on a
+  // 512-lane workgroup (the family's widest): a subgroup-64 part (RADV
+  // wave64) then runs the same 32-lane kernels through the pin in
+  // ComputeRuntime::create_pipeline.
+  bool subgroup_size_32_wide_admitted{false};
+  // caps.subgroup_pin32_max_wg: largest workgroup lane-count
+  // this device can run pinned at requiredSubgroupSize = 32, 0 when it
+  // cannot pin 32 at all. Admits the 32-lane geometries on parts whose
+  // native subgroup is not 32 (RADV 64, ANV 16) at each kernel's own
+  // workgroup bound, below the 512-wide admission check.
+  uint32_t subgroup_pin32_max_wg{0};
 };
 
 inline bool supports_qmm_2x16(const QmmWideCaps& caps) {
-  return caps.subgroup_size == 32u &&
+  return (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted) &&
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
       caps.max_workgroup_invocations >= 512u &&
       caps.max_workgroup_size_x >= 512u;
@@ -148,7 +159,13 @@ inline bool select_qmm_wide_2x16(
   if (device_name.find("G13G") != std::string_view::npos ||
       device_name.find("G13C") != std::string_view::npos ||
       device_name.find("G14C") != std::string_view::npos) {
-    return false;
+// M3-04 (Main 2:05 PM row): runtime override so G15* testers can screen this
+  // lever on one wheel; defaults unchanged.
+  if (const char* _m3env = std::getenv("MLX_OMARCHY_SELECT_QMM_WIDE_2X16_DEFAULT")) {
+    if (_m3env[0] == '0') return false;
+    if (_m3env[0] == '1') return true;
+  }
+      return false;
   }
   if (physical_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
     return vram_activations_enabled && supports_qmm_2x16(caps);
@@ -158,13 +175,16 @@ inline bool select_qmm_wide_2x16(
 
 // Pure capability check for the 2x8w2 Qmm decode workgroup geometry
 // (SLOTS_PER_GROUP=8, 32-lane subgroups -> 256 threads along local_size_x).
-// The kernels assume subgroupSize == 32 (see shaders/qmm_vec.comp), so a
-// device reporting subgroup_size == 64 can never take this path today: it
-// would need a kernel variant that pins requiredSubgroupSize = 32, which
-// does not exist yet. The probe keeps such parts safely on the wider/2x4
-// checks instead of compiling a wrong-sum kernel.
+// The kernels assume subgroupSize == 32 (see shaders/qmm_vec.comp): a
+// device reporting a different native size (64 on RADV, 16 on ANV)
+// takes this path only when the hardware report admitted a
+// requiredSubgroupSize = 32 pin for the 256-lane workgroup — either the
+// DEC-18 wide admission (512) or the exact 256 bound
+// (subgroup_pin32_max_wg) — which ComputeRuntime::create_pipeline then
+// sets on every QMV/norm pipeline.
 inline bool supports_qmm_2x8w2(const QmmWideCaps& caps) {
-  return caps.subgroup_size == 32u &&
+  return (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+          caps.subgroup_pin32_max_wg >= 256u) &&
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
       caps.max_workgroup_invocations >= 256u &&
       caps.max_workgroup_size_x >= 256u;
@@ -175,7 +195,13 @@ inline bool supports_qmm_2x8w2(const QmmWideCaps& caps) {
 // 16 cols/WG, hoisted uvec2 loads across Word, Multi, 1-pass interleaved
 // SwiGLU, ResNorm, and OutgateResNorm).
 inline bool select_qmm_apple_2x8w2(std::string_view device_name) {
-  return device_name.find("G13G") != std::string_view::npos ||
+// M3-04 (Main 2:05 PM row): runtime override so G15* testers can screen this
+  // lever on one wheel; defaults unchanged.
+  if (const char* _m3env = std::getenv("MLX_OMARCHY_SELECT_QMM_APPLE_2X8W2_DEFAULT")) {
+    if (_m3env[0] == '0') return false;
+    if (_m3env[0] == '1') return true;
+  }
+    return device_name.find("G13G") != std::string_view::npos ||
       device_name.find("G13C") != std::string_view::npos ||
       device_name.find("G14C") != std::string_view::npos;
 }
