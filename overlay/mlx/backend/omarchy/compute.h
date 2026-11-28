@@ -1077,6 +1077,8 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeSplitP1VR8BF16Hd128,
   SdpaDecodeSplitP2BF16Hd128,
   SdpaDecodeSplitP1VBk64R4BF16Hd128,
+  // SDPA_QROPE build of the 64-key value-phase pass 1 (same .comp, -DSDPA_QROPE=1): the Q RMS norm + rotation folded into the Q load.
+  SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope,
   SdpaDecodeSplitP2Bk64BF16Hd128,
   // Single-dispatch value-phase split-K with the pass-2 merge folded into the last block's workgroup (sdpa_decode_split_p1m.comp, head width 128).
   SdpaDecodeSplitP1MR4BF16Hd128,

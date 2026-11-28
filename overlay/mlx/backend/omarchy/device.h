@@ -1620,6 +1620,20 @@ inline uint32_t sdpa_online_rope_max_keys(
   return 0u;
 }
 
+// Q-only rope fold into the 64-key value-phase split-K pass 1
+// (sdpa_decode_split_p1v_bk64.comp -DSDPA_QROPE): the query's rope_rms_norm
+// runs inside the attention dispatch, deleting the rope dispatch and the Q
+// round-trip once per layer. The fold needs the split route and is bound by
+// the bk64 window at dispatch time; the plan-level default just names the
+// parts the fold was measured on. G14C (Apple M2 Max) is the M2D-4 target.
+// MLX_OMARCHY_SDPA_SPLIT_QROPE=0/1 overrides at plan scan time. Pure.
+inline bool sdpa_split_qrope_default(
+    const std::string& device_name,
+    uint32_t k_len) {
+  return device_name.find("G14C") != std::string::npos &&
+      sdpa_split_bk64_default(device_name, k_len);
+}
+
 inline bool sdpa_online_rope_default(
     const std::string& device_name,
     uint32_t k_len,
