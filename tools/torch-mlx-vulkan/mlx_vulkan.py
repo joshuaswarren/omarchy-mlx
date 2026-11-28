@@ -3045,17 +3045,13 @@ def _one_hot(a, num_classes=-1):
         return _raise("one_hot num_classes")
     return (mx.equal(a[..., None],
                      mx.arange(num_classes))).astype(mx.int64)
-def _scatter(a, dim, index, src, add=False):
-    # aten.scatter(input, dim, index, src) writes src into input at the
-    # indexed positions along dim; scatter_add accumulates instead. The
-    # .value overloads pass a Scalar in place of src.
-    #
-    # torch walks the index positions in row-major order: a later write to
-    # an already-written position wins (scatter) and scatter_add adds onto
-    # the value the earlier writes left. put_along_axis leaves that order
-    # undefined, so under duplicate indices it diverges from torch — the
-    # writes go one position at a time here, in torch's order. 2-D only;
-    # higher ranks defer to CPU rather than guess.
+def _scatter_ordered(a, dim, index, src, add=False):
+    # aten.scatter/scatter_add under duplicate index positions: torch walks
+    # the index in row-major order, so a later write to an already-written
+    # position wins (scatter) and scatter_add adds onto the value the
+    # earlier writes left. put_along_axis leaves that order undefined, so
+    # the writes go one position at a time here, in torch's order. 2-D
+    # only; the Q-57 impls call this only on the duplicate path.
     a = _mx(a)
     if a.ndim != 2:
         return _raise(f"scatter rank {a.ndim}")
@@ -3094,6 +3090,98 @@ def _frac(a):
     # NOT x - floor(x) which would give +0.7).
     a = _mx(a)
     return a - mx.trunc(a)
+
+def _scatter_dup_count(idx, dim, self_shape):
+    # The omarchy Vulkan backend has no atomic scatter: duplicate OUTPUT
+    # positions (two index elements hitting one output element) need
+    # read-modify-write accumulation that put_along_axis cannot express.
+    # Raw index values legitimately repeat across the other dims, so the
+    # check runs on the flat output coordinate each element writes: every
+    # non-scattered axis keeps its own coordinate, the scattered axis takes
+    # the index value. The happy path is duplicate-free; duplicates are
+    # the deferred atomic path (Q-57) and refuse with a clear message
+    # instead of silently last-write-wins.
+    idx = _mx(idx)
+    if idx.size <= 1:
+        return
+    d = idx.ndim
+    out_strides = [int(np.prod(self_shape[i + 1:])) for i in range(d)]
+    out_flat = mx.reshape(idx, (-1,)).astype(mx.int32) * out_strides[dim]
+    positions = mx.arange(idx.size)
+    for i in range(d):
+        if i == dim:
+            continue
+        per = int(np.prod(idx.shape[i + 1:]))
+        c_i = (positions // per) % idx.shape[i]
+        out_flat = out_flat + c_i.astype(mx.int32) * out_strides[i]
+    srt = mx.sort(out_flat)
+    return int(mx.sum((srt[1:] == srt[:-1]).astype(mx.int32)))
+
+
+def _scatter(self, dim, index, src):
+    # aten.scatter(input, dim, index, src): out[index[...]] = src[...]
+    # along dim; index and src share a shape (src may be a scalar).
+    # Overwrite mode needs no accumulation, so put_along_axis is exact -
+    # mlx sizes the axis extent from indices/values and broadcasts the
+    # rest against the input.
+    t = _mx(self)
+    if dim < 0:
+        dim += t.ndim
+    idx = _mx(index)
+    if _scatter_dup_count(idx, dim, t.shape):
+        if t.ndim == 2:
+            return _scatter_ordered(t, dim, idx, src)
+        return _raise("scatter along a dim with duplicate indices (the "
+                      "atomic scatter path) is deferred: the omarchy "
+                      "Vulkan backend has no atomics; reduce the indices "
+                      "to be unique")
+    s = mx.array(_mx(src)).astype(t.dtype)
+    if s.ndim == 0:
+        s = mx.broadcast_to(s, idx.shape)
+    ib = mx.broadcast_to(idx.astype(mx.int32), s.shape)
+    return mx.put_along_axis(t, ib, s, axis=dim)
+
+
+def _scatter_reduce(self, dim, index, src, reduce, include_self=True):
+    # aten.scatter_reduce: out[index[...]] = reduce(out[index[...]], src[...])
+    # with include_self picking whether the original input element joins the
+    # reduction. With unique indices each output element is touched once, so
+    # the reduction is a gather-apply-put - no atomics, deterministic, and
+    # bit-identical to the single-contributor torch result. Duplicate
+    # indices are the deferred atomic path (Q-57) and refuse.
+    t = _mx(self)
+    if dim < 0:
+        dim += t.ndim
+    idx = _mx(index)
+    if _scatter_dup_count(idx, dim, t.shape):
+        if reduce == "sum" and include_self and t.ndim == 2:
+            return _scatter_ordered(t, dim, idx, src, add=True)
+        return _raise("scatter_reduce under duplicate indices (the "
+                      "atomic path) is deferred: the omarchy Vulkan "
+                      "backend has no atomics; reduce the indices to be "
+                      "unique")
+    s = mx.array(_mx(src)).astype(t.dtype)
+    if s.ndim == 0:
+        s = mx.broadcast_to(s, idx.shape)
+    ib = mx.broadcast_to(idx.astype(mx.int32), s.shape)
+    old = mx.take_along_axis(t, ib, axis=dim)
+    if reduce == "sum":
+        base = old if include_self else mx.zeros_like(old)
+        vals = base + s
+    elif reduce == "prod":
+        base = old if include_self else mx.ones_like(old)
+        vals = base * s
+    elif reduce == "mean":
+        # unique indices give every output element exactly one contributor:
+        # include_self means {old, s}, else just {s}.
+        vals = (old + s) / 2 if include_self else s
+    elif reduce == "amax":
+        vals = mx.maximum(old, s) if include_self else s
+    elif reduce == "amin":
+        vals = mx.minimum(old, s) if include_self else s
+    else:
+        _raise("scatter_reduce reduce=%s is deferred (Q-57)" % reduce)
+    return mx.put_along_axis(t, ib, vals.astype(t.dtype), axis=dim)
 
 
 def _sort(a, dim=-1, descending=False, stable=None):
@@ -3975,70 +4063,6 @@ def _pad_sequence(seqs, batch_first=False, padding_value=0.0):
                            [(0, tmax - x.shape[0])] + [(0, 0)] * (x.ndim - 1),
                            constant_values=v) for x in xs])
     return out if batch_first else mx.swapaxes(out, 0, 1)
-def _scatter_unique_check(idx, dim):
-    # The omarchy Vulkan backend has no atomic scatter: duplicate indices
-    # (two index elements hitting one output element) need read-modify-write
-    # accumulation that put_along_axis cannot express. The happy path is
-    # duplicate-free; duplicates are the deferred atomic path (Q-57) and
-    # refuse with a clear message instead of silently last-write-wins.
-    n = idx.shape[dim] if idx.ndim else 1
-    flat = mx.sort(mx.reshape(idx, (-1,)).astype(mx.int32))
-    dups = mx.sum((flat[1:] == flat[:-1]).astype(mx.int32))
-    if int(dups) > 0 and n > 1:
-        _raise("scatter along a dim with duplicate indices (the atomic "
-               "scatter path) is deferred: the omarchy Vulkan backend has "
-               "no atomics; reduce the indices to be unique")
-
-
-def _scatter(self, dim, index, src):
-    # aten.scatter(input, dim, index, src): out[index[...]] = src[...]
-    # along dim; index and src share a shape (src may be a scalar).
-    # Overwrite mode needs no accumulation, so put_along_axis is exact -
-    # mlx sizes the axis extent from indices/values and broadcasts the
-    # rest against the input.
-    t = _mx(self)
-    if dim < 0:
-        dim += t.ndim
-    _scatter_unique_check(index, dim)
-    s = _mx(src).astype(t.dtype)
-    if s.ndim == 0:
-        s = mx.broadcast_to(s, index.shape)
-    ib = mx.broadcast_to(index.astype(mx.int32), s.shape)
-    return mx.put_along_axis(t, ib, s, axis=dim)
-
-
-def _scatter_reduce(self, dim, index, src, reduce, include_self=True):
-    # aten.scatter_reduce: out[index[...]] = reduce(out[index[...]], src[...])
-    # with include_self picking whether the original input element joins the
-    # reduction. With unique indices each output element is touched once, so
-    # the reduction is a gather-apply-put - no atomics, deterministic, and
-    # bit-identical to the single-contributor torch result. Duplicate
-    # indices are the deferred atomic path (Q-57) and refuse.
-    t = _mx(self)
-    if dim < 0:
-        dim += t.ndim
-    _scatter_unique_check(index, dim)
-    s = _mx(src).astype(t.dtype)
-    if s.ndim == 0:
-        s = mx.broadcast_to(s, index.shape)
-    ib = mx.broadcast_to(index.astype(mx.int32), s.shape)
-    old = mx.take_along_axis(t, ib, axis=dim)
-    if reduce == "sum":
-        base = old if include_self else mx.zeros_like(old)
-        vals = base + s
-    elif reduce == "prod":
-        base = old if include_self else mx.ones_like(old)
-        vals = base * s
-    elif reduce == "mean":
-        base = old if include_self else mx.zeros_like(old)
-        vals = (base + s) / 2
-    elif reduce == "amax":
-        vals = mx.maximum(old, s) if include_self else s
-    elif reduce == "amin":
-        vals = mx.minimum(old, s) if include_self else s
-    else:
-        _raise("scatter_reduce reduce=%s is deferred (Q-57)" % reduce)
-    return mx.put_along_axis(t, ib, vals.astype(t.dtype), axis=dim)
 
 
 def _l2_clamped(a, dim, eps):
@@ -5252,10 +5276,9 @@ _FUNC_SPECS = {
     "pixel_unshuffle": _pixel_unshuffle,
     "one_hot": _one_hot,
     # the scatter family (Q-62).
-    "scatter": lambda a, dim, i, src: _scatter(a, dim, i, src),
     "scatter_": lambda a, dim, i, src: _scatter(a, dim, i, src),
-    "scatter_add": lambda a, dim, i, src: _scatter(a, dim, i, src, add=True),
-    "scatter_add_": lambda a, dim, i, src: _scatter(a, dim, i, src, add=True),
+    "scatter_add_": lambda a, dim, i, src: _scatter_reduce(
+        a, dim, i, src, "sum", True),
     "scaled_dot_product_attention": _sdpa,
     "_scaled_dot_product_efficient_attention": _sdpa_eff,
     "_efficient_attention_forward": _sdpa_eff_fwd,

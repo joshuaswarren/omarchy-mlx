@@ -2933,6 +2933,19 @@ def test_scatter_family():
                                     mx.array(dup_src.numpy())))
     ref = torch.scatter_add(base[:1], 1, dup, dup_src)
     assert np.allclose(got, ref.numpy(), atol=1e-5), got
+    # scatter_reduce: every reduce mode on unique indices, both
+    # include_self values — mean/include_self=False pins the s/2 bug.
+    uidx = torch.tensor([[0, 1, 2], [1, 2, 3], [0, 2, 3]])
+    for reduce in ("sum", "prod", "mean", "amax", "amin"):
+        for include_self in (True, False):
+            got = np.array(T["scatter_reduce"](
+                mx.array(base.numpy()), 1, mx.array(uidx.numpy()),
+                mx.array(src.numpy()), reduce, include_self))
+            ref = torch.scatter_reduce(
+                base, 1, uidx, src, reduce=reduce,
+                include_self=include_self)
+            assert np.allclose(got, ref.numpy(), atol=1e-5), (
+                reduce, include_self, got, ref)
     print("test_scatter_family PASS")
 
 
@@ -4436,66 +4449,6 @@ def test_nan_inf_sign_family():
 
 
 
-def test_scatter_family():
-    # Q-57: aten.scatter / scatter_add / scatter_reduce along a dim,
-    # unique-index happy path (deterministic gather-apply-put, no
-    # atomics), include_self both ways, fp32 + bf16 opmath, and the
-    # duplicate-index refusal (the deferred atomic path).
-    idx = torch.tensor([[0, 2], [1, 3]])
-    idx_scalar_src = torch.tensor([1, 0, 3, 2])
-    src = torch.tensor([[10.0, 20.0], [30.0, 40.0]])
-    x32 = torch.tensor([[1.0, 1.0, 1.0, 1.0], [2.0, 2.0, 2.0, 2.0]])
-    xb = x32.bfloat16()
-    cases = [
-        (torch.ops.aten.scatter.Src, (x32, 1, idx, src), None, "scatter"),
-        (torch.ops.aten.scatter_add, (x32, 1, idx, src), None, "scatter_add"),
-        (torch.ops.aten.scatter_reduce, (x32, 1, idx, src, "sum", True),
-         None, "scatter_reduce"),
-        (torch.ops.aten.scatter_reduce, (x32, 1, idx, src, "sum", False),
-         None, "scatter_reduce"),
-        (torch.ops.aten.scatter_reduce, (x32, 1, idx, src, "prod", True),
-         None, "scatter_reduce"),
-        (torch.ops.aten.scatter_reduce, (x32, 1, idx, src, "mean", True),
-         None, "scatter_reduce"),
-        (torch.ops.aten.scatter_reduce, (x32, 1, idx, src, "amax", False),
-         None, "scatter_reduce"),
-        (torch.ops.aten.scatter_reduce, (x32, 1, idx, src, "amin", True),
-         None, "scatter_reduce"),
-    ]
-    for target, ins, kw, name in cases:
-        ref = target(*ins)
-        g = torch.fx.Graph()
-        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
-        n = g.call_function(target, tuple(phs))
-        g.output(n)
-        gm = torch.fx.GraphModule(torch.nn.Module(), g)
-        run, stats = mlx_vulkan.make_executor(gm)
-        out = run(*ins)
-        assert stats["cpu"] == [], (stats, str(target))
-        got = out.float().numpy()
-        refn = ref.float().numpy()
-        assert np.allclose(got, refn, atol=2e-2), (target, got, refn)
-        if name == "scatter":
-            # bf16 parity on the overwrite mode (dtype fidelity contract).
-            refb = target(xb, 1, idx, src.bfloat16())
-            g2 = torch.fx.Graph()
-            p2 = [g2.placeholder(f"q{i}") for i in range(4)]
-            g2.output(g2.call_function(target, tuple(p2)))
-            run2, stats2 = mlx_vulkan.make_executor(
-                torch.fx.GraphModule(torch.nn.Module(), g2))
-            out2 = run2(xb, 1, idx, src.bfloat16())
-            assert stats2["cpu"] == [], stats2
-            assert np.allclose(out2.float().numpy(),
-                               refb.float().numpy(), atol=2e-2), \
-                (out2.float().numpy(), refb.float().numpy())
-    # The deferred atomic path refuses by name instead of mis-lowering.
-    dup = torch.tensor([[0, 0]])
-    try:
-        mlx_vulkan._FUNC_SPECS["scatter_add"](x32.numpy(), 1, dup, src)
-        raise SystemExit("duplicate-index scatter_add did not refuse")
-    except RuntimeError as exc:
-        assert "duplicate" in str(exc) or "deferred" in str(exc), exc
-    print("test_scatter_family PASS")
 
 if __name__ == "__main__":
     test_q71_dtype_guard()
