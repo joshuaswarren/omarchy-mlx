@@ -2359,6 +2359,67 @@ def _isin(elements, test_elements, assume_unique=False, invert=False):
     return mx.logical_not(hit) if invert else hit
 
 
+def _ldl_core(a):
+    # unpivoted LDL: returns (L strict-lower columns stacked, d vector).
+    # Sequential over n (small dense SPD workloads); vectorized over batch.
+    x = _mx(a).astype(mx.float32)
+    if x.ndim < 2 or x.shape[-1] != x.shape[-2]:
+        return _raise("linalg_ldl: non-square")
+    n = x.shape[-1]
+    cols, ds = [], []
+    for j in range(n):
+        d = x[..., j, j]
+        for k in range(j):
+            d = d - cols[k][..., j] * cols[k][..., j] * ds[k]
+        ds.append(d)
+        tail = x[..., j + 1:, j]
+        for k in range(j):
+            tail = tail - cols[k][..., j + 1:] * cols[k][..., j, None] * ds[k][..., None]
+        safe = mx.where(d == 0, mx.ones_like(d), d)
+        col = mx.concatenate(
+            [mx.zeros((*x.shape[:-2], j + 1), dtype=x.dtype),
+             tail / safe[..., None]], axis=-1)
+        cols.append(col)
+    return mx.stack(cols, axis=-1), mx.stack(ds, axis=-1)
+
+
+def _ldl_factor(a, hermitian=False):
+    L, d = _ldl_core(a)
+    n = a.shape[-1]
+    LD = mx.tril(L, -1) + mx.eye(n, dtype=L.dtype) * d[..., None, :]
+    piv = mx.broadcast_to(
+        mx.arange(1, n + 1, dtype=mx.int32), (*a.shape[:-2], n))
+    return LD, piv
+
+
+def _ldl_factor_ex(a, hermitian=False, check_errors=False):
+    L, d = _ldl_core(a)
+    n = a.shape[-1]
+    LD = mx.tril(L, -1) + mx.eye(n, dtype=L.dtype) * d[..., None, :]
+    piv = mx.broadcast_to(
+        mx.arange(1, n + 1, dtype=mx.int32), (*a.shape[:-2], n))
+    # info = first zero pivot position (1-based), like LAPACK.
+    zer = (d == 0)
+    info = (mx.any(zer, axis=-1).astype(mx.int32)
+            * (mx.argmax(zer.astype(mx.int32), axis=-1) + 1)).astype(mx.int32)
+    if check_errors and bool(np.array(mx.any(info != 0))):
+        return _raise("linalg_ldl_factor_ex: singular")
+    return LD, piv, info
+
+
+def _ldl_solve(LD, pivots, B, hermitian=False):
+    # pivots are the identity permutation for the unpivoted factorization.
+    ld = _mx(LD).astype(mx.float32)
+    n = ld.shape[-1]
+    L = mx.tril(ld, -1) + mx.eye(n, dtype=ld.dtype)
+    d = mx.diagonal(ld, axis1=-2, axis2=-1)
+    y = mx.linalg.solve_triangular(L, _mx(B).astype(mx.float32))
+    z = y / d[..., None]
+    return mx.linalg.solve_triangular(
+        mx.swapaxes(L, -1, -2), z, upper=True).astype(_mx(B).dtype)
+
+
+
 _FUNC_SPECS = {
     "linear": _linear,
     "matmul": lambda a, b: mx.matmul(_mx(a), _mx(b)).astype(_mx(a).dtype),
@@ -2467,6 +2528,9 @@ _FUNC_SPECS = {
     "max_pool2d": lambda a, kernel_size, stride=None, padding=0, dilation=1, ceil_mode=False, return_indices=False: _max_pool2d(a, kernel_size, stride, padding, dilation, ceil_mode, return_indices),
     "max_pool2d_with_indices": lambda a, kernel_size, stride=None, padding=0, dilation=1, ceil_mode=False: _max_pool2d(a, kernel_size, stride, padding, dilation, ceil_mode, return_indices=True),
     "max_pool2d_with_indices_backward": _max_pool2d_bwd,
+    "linalg_ldl_factor": _ldl_factor,
+    "linalg_ldl_factor_ex": _ldl_factor_ex,
+    "linalg_ldl_solve": _ldl_solve,
     "avg_pool2d": _avg_pool2d,
     "avg_pool2d_backward": _avg_pool2d_backward,
     "adaptive_avg_pool2d": _adaptive_avg_pool2d,
