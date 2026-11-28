@@ -1485,6 +1485,10 @@ enum class ComputeKernel : uint16_t {
   // half's zeros). Planner pairs two same-shape same-eps RMSNorm nodes;
   // the GDN per-head q/k norms ([1,16,128]) are the driver.
   FastRmsNormPair128BF16,
+  // Appended to keep profile kernel ids stable: G14C D=2560 upfront 8-load
+  // ResNormVec R2S20W2Fast (640 threads / 20 subgroups / 40 cols/WG = 64 WGs,
+  // exact 1-uvec4/thread epilogue on lanes 0..319).
+  QmmVecQ4ResNormBF16R2S20W2VecUpFast,
   Count,
 };
 

@@ -11346,7 +11346,7 @@ bool dispatch_quantized_gemv_group(
         if (multi_r2s16_trim3_active && all_n64 && (total_n % 2048u) == 0u &&
             encoder.device().capabilities().max_compute_work_group_invocations >= 1024u &&
             encoder.device().capabilities().max_compute_work_group_size[0] >= 1024u &&
-            omarchy::qmm_g13c_multi_3m_r2s32_default_part(qmm_dev_name)) {
+            omarchy::qmm_g13c_multi_3m_r2s32_default_part(qmm_dev_name, total_n)) {
           multi_r2s32_trim3_active = true;
         } else if (members.size() == 4u && !any_epi_or_view) {
           bool any_sum_win = false;
@@ -12074,11 +12074,22 @@ bool dispatch_quantized_gemv_group(
             (members[0].epilogue->offset() & 15u) == 0u &&
             (res_norm->weight.offset() & 15u) == 0u &&
             (res_norm->out.offset() & 15u) == 0u &&
-            omarchy::qmm_fast_only_default_part(
-                encoder.device().capabilities().device_name)) {
+            (omarchy::qmm_fast_only_default_part(
+                 encoder.device().capabilities().device_name) ||
+             (encoder.device().capabilities().device_name.find("G14C") !=
+                  std::string::npos &&
+              omarchy::qmm_g14c_fast_only_default_part(
+                  encoder.device().capabilities().device_name)))) {
+          const auto& rn_caps = encoder.device().capabilities();
           if (params.shape[0] == 2560u &&
+              rn_caps.max_compute_work_group_invocations >= 640u &&
+              rn_caps.max_compute_work_group_size[0] >= 640u &&
+              omarchy::qmm_resnorm_d2560_r2s20_up_default_part(
+                  rn_caps.device_name)) {
+            rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S20W2VecUpFast;
+          } else if (params.shape[0] == 2560u &&
               omarchy::qmm_resnorm_d2560_r2s10_default_part(
-                  encoder.device().capabilities().device_name)) {
+                  rn_caps.device_name)) {
             rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast;
           } else {
             rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S8W2VecFast;
@@ -12088,9 +12099,11 @@ bool dispatch_quantized_gemv_group(
           }
         }
         const uint32_t rn_groups =
-            (rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast)
-                ? (params.shape[0] / 20u)
-                : total_groups;
+            (rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S20W2VecUpFast)
+                ? (params.shape[0] / 40u)
+                : ((rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast)
+                       ? (params.shape[0] / 20u)
+                       : total_groups);
         encoder.dispatch_compute(
             rn_k,
             rn_bindings,
