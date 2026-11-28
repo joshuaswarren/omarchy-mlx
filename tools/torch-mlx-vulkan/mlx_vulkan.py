@@ -965,6 +965,94 @@ def _tanh_backward(g, out):
     return (g32 * (1.0 - o32 * o32)).astype(d)
 
 
+def _fft_scale(norm, n, forward):
+    # aten normalization: 0 none (inverse unscaled), 1 ortho (1/sqrt(n)
+    # both ways), 2 by-N (inverse 1/n). mx ifftn already applies 1/n, so
+    # start from the UNNORMALIZED inverse and multiply.
+    if forward:
+        return {0: 1.0, 1: 1.0 / math.sqrt(n), 2: 1.0 / n}[norm]
+    return {0: float(n), 1: math.sqrt(n), 2: 1.0}[norm]
+
+
+def _fft_c2c(x, dim, normalization, forward):
+    x = _mx(x)
+    axes = tuple(int(d) % x.ndim for d in dim)
+    n = int(np.prod([x.shape[d] for d in axes]))
+    r = mx.fft.fftn(x, axes=axes) if forward else mx.fft.ifftn(x, axes=axes)
+    return r * _fft_scale(int(normalization), n, bool(forward))
+
+
+def _fft_r2c(x, dim, normalization, onesided):
+    x = _mx(x)
+    axes = tuple(int(d) % x.ndim for d in dim)
+    n = int(np.prod([x.shape[d] for d in axes]))
+    r = mx.fft.rfftn(x, axes=axes) if onesided else mx.fft.fftn(x, axes=axes)
+    return r * _fft_scale(int(normalization), n, True)
+
+
+def _fft_c2r(x, dim, normalization, last_dim_size):
+    x = _mx(x)
+    axes = tuple(int(d) % x.ndim for d in dim)
+    if axes[-1] != x.ndim - 1:
+        return _raise("_fft_c2r non-trailing dim")
+    n = int(np.prod([x.shape[d] for d in axes[:-1]])) * int(last_dim_size)
+    r = mx.fft.irfftn(x, s=[int(last_dim_size)], axes=axes)
+    return r * _fft_scale(int(normalization), n, False)
+
+
+def _linalg_det(a):
+    x = _mx(a)
+    lu, piv = mx.linalg.lu_factor(mx.swapaxes(x, -1, -2))
+    return mx.linalg.det(x), lu, (piv + 1).astype(mx.int32)
+
+
+def _linalg_slogdet(a):
+    x = _mx(a)
+    sign, logabs = mx.linalg.slogdet(x)
+    lu, piv = mx.linalg.lu_factor(mx.swapaxes(x, -1, -2))
+    return sign, logabs, lu, (piv + 1).astype(mx.int32)
+
+
+def _linalg_solve_ex(a, b, left=True, check_errors=False):
+    x, y = _mx(a), _mx(b)
+    r = mx.linalg.solve(x, y) if left else \
+        mx.swapaxes(mx.linalg.solve(mx.swapaxes(x, -1, -2),
+                                    mx.swapaxes(y, -1, -2)), -1, -2)
+    lu, piv = mx.linalg.lu_factor(x)
+    info = mx.zeros(x.shape[:-2], dtype=mx.int32)
+    return r, lu, (piv + 1).astype(mx.int32), info
+
+
+def _linalg_eigh(a, UPLO="L", compute_v=True):
+    w, v = mx.linalg.eigh(_mx(a), UPLO=UPLO)
+    if not compute_v:
+        v = mx.zeros((0,), dtype=v.dtype)
+    return w, v
+
+
+def _linalg_svd(a, full_matrices=False, compute_uv=True, driver=None):
+    x = _mx(a)
+    if full_matrices:
+        return _raise("_linalg_svd full_matrices")
+    u, sv, vh = mx.linalg.svd(x, compute_uv=compute_uv)
+    if not compute_uv:
+        e = mx.zeros((0,), dtype=u.dtype)
+        return e, sv, e
+    k = sv.shape[-1]
+    return u[..., :k], sv, vh
+
+
+def _fused_rms_norm(x, normalized_shape, w, eps):
+    x = _mx(x)
+    nd = len(normalized_shape)
+    rstd = mx.rsqrt(mx.mean(x * x, axis=tuple(range(-nd, 0)))[..., None]
+                    + (float(eps) if eps is not None else 0.0))
+    out = x * rstd
+    if w is not None:
+        out = out * _mx(w)
+    return out, rstd
+
+
 def _nll_loss_backward(gout, a, target, weight, reduction, ignore_index, tw):
     if weight is not None:
         return _raise("nll_loss_backward weight")
@@ -3110,6 +3198,8 @@ def _signbit(a):
 def _copysign(a, b):
     # aten.copysign: |a| with b's sign bit — b=-0.0 and -NaN flip it.
     a, b = _mx(a), _mx(b)
+    if not isinstance(b, mx.array):
+        b = mx.array(b)
     dt = a.dtype if a.dtype in _SIGNED else mx.float32
     idt, mag, sgn = _SIGNED[dt]
     a = a.astype(dt)
@@ -3333,8 +3423,103 @@ def _isin(elements, test_elements, assume_unique=False, invert=False):
     any() over the last axis. assume_unique is a perf hint only; membership
     is the same set either way. bool out, same shape as elements."""
     hit = mx.any(mx.equal(mx.expand_dims(_mx(elements), -1),
-                          mx.flatten(_mx(test_elements))), axis=-1)
+                          mx.flatten(mx.array(_mx(test_elements)))), axis=-1)
     return mx.logical_not(hit) if invert else hit
+
+
+
+def _isreal(a):
+    # no complex dtypes reach the backend, so every element is real.
+    a = _mx(a)
+    return mx.ones(a.shape, dtype=mx.bool_)
+
+
+def _isclose(a, b, rtol=1e-05, atol=1e-08, equal_nan=False):
+    a, b = _mx(a), _mx(b)
+    # torch semantics: equal values are close (covers inf==inf where a-b=nan)
+    res = (a == b) | (mx.abs(a - b) <= atol + rtol * mx.abs(b))
+    if equal_nan:
+        res = res | (mx.isnan(a) & mx.isnan(b))
+    return res
+
+
+def _allclose(a, b, rtol=1e-05, atol=1e-08, equal_nan=False):
+    return mx.all(_isclose(a, b, rtol, atol, equal_nan))
+
+
+_FINF_MAX = {mx.float16: 65504.0, mx.bfloat16: 3.3895313892515355e38,
+             mx.float32: 3.4028234663852886e38, mx.float64: 1.7976931348623157e308}
+
+
+def _nan_to_num(a, nan=None, posinf=None, neginf=None):
+    # aten defaults: nan=0, posinf/neginf=+-largest finite of the dtype.
+    a = _mx(a)
+    if not mx.issubdtype(a.dtype, mx.floating):
+        return a
+    fmax = _FINF_MAX[a.dtype]
+    r = mx.where(mx.isnan(a), 0.0 if nan is None else float(nan), a)
+    r = mx.where(r == float("inf"),
+                 fmax if posinf is None else float(posinf), r)
+    r = mx.where(r == float("-inf"),
+                 -fmax if neginf is None else float(neginf), r)
+    return r
+def _poly_rec(x, n, p1, step):
+    # aten special_* polynomial family: P_0 = 1, P_1 = p1(x),
+    # P_k = step(x, P_{k-1}, P_{k-2}, k). The degree n is a broadcast
+    # per-element tensor: elements hold at their own k (non-integer n
+    # floors, negative n returns 0).
+    x, n = mx.broadcast_arrays(_mx(x), _mx(n))
+    n = mx.where(n < 0, mx.ceil(n), mx.floor(n))  # torch truncs the degree
+    kmax = int(np.array(mx.max(n)))
+    p0 = mx.ones_like(x)
+    p1v = p1(x)
+    ans = mx.where(n == 0, p0, mx.where(n < 0, mx.zeros_like(x), p1v))
+    for k in range(2, kmax + 1):
+        pk = step(x, p1v, p0, k)
+        ans = mx.where(n >= k, pk, ans)
+        p0, p1v = p1v, pk
+    return ans
+
+
+def _cheb_t(x, n):
+    return _poly_rec(x, n, lambda v: v, lambda v, a, b, k: 2 * v * a - b)
+
+
+def _cheb_u(x, n):
+    return _poly_rec(x, n, lambda v: 2 * v, lambda v, a, b, k: 2 * v * a - b)
+
+
+def _cheb_v(x, n):
+    return _poly_rec(x, n, lambda v: 2 * v - 1, lambda v, a, b, k: 2 * v * a - b)
+
+
+def _cheb_w(x, n):
+    return _poly_rec(x, n, lambda v: 2 * v + 1, lambda v, a, b, k: 2 * v * a - b)
+
+
+def _hermite_h(x, n):
+    return _poly_rec(x, n, lambda v: 2 * v,
+                     lambda v, a, b, k: 2 * v * a - 2 * (k - 1) * b)
+
+
+def _hermite_he(x, n):
+    return _poly_rec(x, n, lambda v: v,
+                     lambda v, a, b, k: v * a - (k - 1) * b)
+
+
+def _laguerre(x, n):
+    return _poly_rec(x, n, lambda v: 1 - v,
+                     lambda v, a, b, k: ((2 * k - 1 - v) * a - (k - 1) * b) / k)
+
+
+def _legendre(x, n):
+    return _poly_rec(x, n, lambda v: v,
+                     lambda v, a, b, k: ((2 * k - 1) * v * a - (k - 1) * b) / k)
+
+
+def _sph_j0(x):
+    x = _mx(x)
+    return mx.where(x == 0, mx.ones_like(x), mx.sin(x) / x)
 
 
 _FUNC_SPECS = {
@@ -3459,6 +3644,11 @@ _FUNC_SPECS = {
     "max": lambda a, d=None, keepdim=False, *k: (mx.max(a, axis=d, keepdims=keepdim), mx.argmax(a, axis=d, keepdims=keepdim)) if d is not None else mx.max(a),
     "min": lambda a, d=None, keepdim=False, *k: (mx.min(a, axis=d, keepdims=keepdim), mx.argmin(a, axis=d, keepdims=keepdim)) if d is not None else mx.min(a),
     "where": lambda c, a, b: mx.where(_mx(c), _mx(a), _mx(b)),
+    "isreal": _isreal,
+    "isclose": _isclose,
+    "allclose": _allclose,
+    "nan_to_num": _nan_to_num,
+    "nan_to_num_": _nan_to_num,
     "zeros": lambda *a, **k: mx.zeros(_shape_of(a, k), dtype=_q71_dt(k)),
     "zeros_like": lambda a, **k: mx.zeros(a.shape, dtype=_q71_dt(k, _mx(a).dtype)),
     "ones": lambda *a, **k: mx.ones(_shape_of(a, k), dtype=_q71_dt(k)),
@@ -3513,6 +3703,16 @@ _FUNC_SPECS = {
     "tanh_backward": _tanh_backward,
     "nll_loss_forward": _nll_loss_forward,
     "nll_loss_backward": _nll_loss_backward,
+    "_fft_c2c": _fft_c2c,
+    "_fft_r2c": _fft_r2c,
+    "_fft_c2r": _fft_c2r,
+    "_linalg_det": _linalg_det,
+    "_linalg_slogdet": _linalg_slogdet,
+    "_linalg_solve_ex": _linalg_solve_ex,
+    "_linalg_eigh": _linalg_eigh,
+    "_linalg_eigvals": lambda a, **k: mx.linalg.eigvals(_mx(a)),
+    "_linalg_svd": _linalg_svd,
+    "_fused_rms_norm": _fused_rms_norm,
     "gelu_backward": _gelu_backward,
     "group_norm": _group_norm,
     "interpolate": _interpolate,
@@ -3643,6 +3843,19 @@ _FUNC_SPECS = {
     "xlogy": _xlogy, "xlog1py": _xlog1py,
     # aten registers torch.special.xlog1py as special_xlog1py
     "special_xlog1py": _xlog1py,
+    "special_chebyshev_polynomial_t": _cheb_t,
+    "special_chebyshev_polynomial_u": _cheb_u,
+    "special_chebyshev_polynomial_v": _cheb_v,
+    "special_chebyshev_polynomial_w": _cheb_w,
+    "special_shifted_chebyshev_polynomial_t": lambda x, n: _cheb_t(2 * _mx(x) - 1, n),
+    "special_shifted_chebyshev_polynomial_u": lambda x, n: _cheb_u(2 * _mx(x) - 1, n),
+    "special_shifted_chebyshev_polynomial_v": lambda x, n: _cheb_v(2 * _mx(x) - 1, n),
+    "special_shifted_chebyshev_polynomial_w": lambda x, n: _cheb_w(2 * _mx(x) - 1, n),
+    "special_hermite_polynomial_h": _hermite_h,
+    "special_hermite_polynomial_he": _hermite_he,
+    "special_laguerre_polynomial_l": _laguerre,
+    "special_legendre_polynomial_p": _legendre,
+    "special_spherical_bessel_j0": _sph_j0,
     "sinh": _sinh, "cosh": _cosh,
     "asinh": _asinh, "acosh": _acosh, "atanh": mx.atanh,
     "acos": mx.acos, "asin": mx.asin, "atan": mx.atan, "atan2": _atan2,
@@ -3786,6 +3999,46 @@ _FUNC_SPECS = {
     "_local_scalar_dense": _local_scalar_dense,
     "Float": _float_scalar,
 }
+
+
+def _cast_back(upd, dst):
+    # In-place comparison contract: the bool result casts into the
+    # destination dtype unconditionally (float dest gets 0.0/1.0), and
+    # the broadcast result may not grow the destination shape.
+    dst = _mx(dst)
+    if tuple(upd.shape) != tuple(dst.shape):
+        _raise(f"in-place result shape {tuple(upd.shape)} vs dest {tuple(dst.shape)}")
+    return upd.astype(dst.dtype)
+
+
+# aten `foo_` in-place aliases for ops already lowered above. The value
+# is the base op under torch's in-place cast-back contract; the build
+# loop's _INPLACE_SPECS branch models the mutation by writing the result
+# back into env[n.args[0]] (and any same-storage placeholder alias).
+_INPLACE_SPECS = {
+    "addbmm_": lambda a, *r, **k: _inplace_result(_FUNC_SPECS["addbmm"](a, *r, **k), a),
+    "addcdiv_": lambda a, *r, **k: _inplace_result(_FUNC_SPECS["addcdiv"](a, *r, **k), a),
+    "addcmul_": lambda a, *r, **k: _inplace_result(_FUNC_SPECS["addcmul"](a, *r, **k), a),
+    "addmm_": lambda a, *r, **k: _inplace_result(_FUNC_SPECS["addmm"](a, *r, **k), a),
+    "addmv_": lambda a, *r, **k: _inplace_result(_FUNC_SPECS["addmv"](a, *r, **k), a),
+    "baddbmm_": lambda a, *r, **k: _inplace_result(_FUNC_SPECS["baddbmm"](a, *r, **k), a),
+    "cos_": lambda a: _inplace_result(mx.cos(a), a),
+    "cumsum_": lambda a, dim, dtype=None: _inplace_result(mx.cumsum(a, axis=dim), a),
+    "div_": lambda a, b, *k: _inplace_result(_ar(_mx(a) / _mx(b)), a),
+    "floor_divide_": lambda a, b, *k: _inplace_result(mx.floor_divide(_mx(a), _mx(b)), a),
+    "gelu_": lambda a, approximate="none": _inplace_result(_FUNC_SPECS["gelu"](a, approximate), a),
+    "mish_": lambda a: _inplace_result(_mish(a), a),
+    "ne_": lambda a, b: _cast_back(mx.not_equal(_mx(a), _mx(b)), a),
+    "negative_": lambda a: _inplace_result(mx.negative(a), a),
+    "silu_": lambda a: _inplace_result(a * mx.sigmoid(a), a),
+    "sin_": lambda a: _inplace_result(mx.sin(a), a),
+    "tril_": lambda a, diagonal=0: _inplace_result(mx.tril(a, diagonal), a),
+    "triu_": lambda a, diagonal=0: _inplace_result(mx.triu(a, diagonal), a),
+    "true_divide_": lambda a, b, *k: _inplace_result(_ar(_mx(a) / _mx(b)), a),
+    "unsqueeze_": lambda a, dim: mx.expand_dims(a, axis=dim),
+}
+_FUNC_SPECS.update(_INPLACE_SPECS)
+
 
 def _raise(name):
     raise NotImplementedError(name)
@@ -3931,6 +4184,9 @@ _ALWAYS_LOWER = {"max_pool2d", "max_pool2d_with_indices",
 # aten.* OpOverload name table (same lowerings, keyed by opname)
 ATEN_TABLE = {name: f for name, f in _FUNC_SPECS.items()}
 ATEN_TABLE["aten.rsub.Scalar"] = _FUNC_SPECS["rsub"]
+ATEN_TABLE["aten.copysign.Scalar"] = _FUNC_SPECS["copysign"]
+ATEN_TABLE["aten.copysign_.Scalar"] = _FUNC_SPECS["copysign_"]
+ATEN_TABLE["aten.isin.Tensor_Scalar"] = _FUNC_SPECS["isin"]
 ATEN_TABLE["_native_batch_norm_legit"] = _FUNC_SPECS["native_batch_norm"]
 # aten.embedding is (weight, indices): F.embedding is (input, weight).
 ATEN_TABLE["embedding"] = _embedding_any
@@ -4608,7 +4864,8 @@ def make_compiled_executor(gm, dt=None, return_all_outputs=False):
     # cache placeholders only count as mutated state when the graph actually
     # mutates them in place; HF concat-style cache (cat -> new outputs) must not
     # replay step-1 state on later calls.
-    _mutfns = ("index_copy_", "add_", "sub_", "mul_", "div_", "copy_", "scatter_", "index_put_", "bitwise_and_")
+    _mutfns = ("index_copy_", "add_", "sub_", "mul_", "div_", "copy_",
+               "scatter_", "index_put_", "bitwise_and_") + tuple(_INPLACE_SPECS)
     if not any(
             n.op == "call_method" and _opname(n) in _mutfns
             and getattr(n.args[0], "op", None)
@@ -4787,6 +5044,14 @@ def make_compiled_executor(gm, dt=None, return_all_outputs=False):
                 upd = _inplace_result(
                     _bitwise_or_logical(env[n.args[0]], args[1], mx.bitwise_and, mx.logical_and),
                     env[n.args[0]])
+                env[n.args[0]] = upd
+                _ph = _ph_of(n.args[0])
+                if _ph is not None and _ph is not n.args[0]:
+                    env[_ph] = upd        # same-storage alias of a state ph
+                env[n] = upd
+                continue
+            if name in _INPLACE_SPECS and isinstance(n.args[0], torch.fx.Node):
+                upd = _INPLACE_SPECS[name](*args, **kwargs)
                 env[n.args[0]] = upd
                 _ph = _ph_of(n.args[0])
                 if _ph is not None and _ph is not n.args[0]:
