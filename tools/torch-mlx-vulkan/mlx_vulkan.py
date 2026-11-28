@@ -1014,13 +1014,43 @@ def _nll_loss_forward(a, target, weight=None, reduction=1, ignore_index=-100):
     if weight is not None:
         return _raise("nll_loss weight")
     a, t = _mx(a), _mx(target).astype(mx.int32)
-    n = a.shape[0]
-    lp = a[mx.arange(n), t]
+    # gather class scores along dim 1; covers both nll_loss (N,C) and
+    # nll_loss2d (N,C,...) since the target keeps the non-class dims
+    lp = mx.take_along_axis(a, mx.expand_dims(t, 1), axis=1).squeeze(1)
     m = t != ignore_index
     tw = mx.sum(m.astype(mx.float32))
     if reduction == 0:
-        return (mx.where(m, -lp, 0.0), tw)
+        return (mx.where(m, -lp, 0.0), tw * 0.0)
     return (-mx.sum(mx.where(m, lp, 0.0)) / (tw if reduction == 1 else 1.0), tw)
+
+
+def _log_sigmoid_forward(a):
+    # aten returns (log_sigmoid(x), exp(-|x|)); the buffer feeds backward.
+    a = _mx(a)
+    out = mx.minimum(a, 0.0) - mx.log1p(mx.exp(-mx.abs(a)))
+    return out, mx.exp(-mx.abs(a))
+
+
+def _mlm_forward(a, target, reduction):
+    # aten.multilabel_margin_loss_forward: loss[n] = (1/C) * sum over
+    # target slots t and non-target classes i of relu(1-(x[t]-x[i]));
+    # second output is the per-class target indicator.
+    a, t = _mx(a), _mx(target).astype(mx.int32)
+    C = a.shape[-1]
+    cls = mx.arange(C)
+    is_tgt = mx.any(t[..., None] == cls, axis=-2).astype(a.dtype)
+    tk = mx.where(t < 0, mx.zeros_like(t), t)
+    xt = mx.take_along_axis(a, tk, axis=-1)          # (..., S)
+    diff = mx.maximum(0.0, 1.0 - (xt[..., None] - a[..., None, :]))
+    mask = (t >= 0)[..., None] * (1.0 - is_tgt)[..., None, :]
+    per = mx.sum(diff * mask, axis=(-2, -1)) / C
+    if reduction == 0:
+        out = per
+    elif reduction == 2:
+        out = mx.sum(per)
+    else:
+        out = mx.mean(per)
+    return out, is_tgt
 
 
 def _gelu_backward(g, a, approximate="none"):
@@ -1362,6 +1392,31 @@ def _topk(a, k, dim=-1, largest=True, sorted=True):
     vals = mx.take_along_axis(at, idx, axis=-1)
     inv = [perm.index(i) for i in range(a.ndim)]
     return (mx.transpose(vals, axes=inv), mx.transpose(idx, axes=inv).astype(mx.int64))
+
+def _median(a, dim=None, keepdim=False):
+    """torch.median parity: the lower middle value along dim (torch takes
+    the lower of the two middle slots at even n) and its index in the
+    original tensor. Sort + argsort, then the (n-1)//2 slot."""
+    a = _mx(a)
+    if dim is None:
+        s = mx.sort(mx.reshape(a, (-1,)))
+        return s[(s.shape[0] - 1) // 2]
+    dim %= a.ndim
+    # integral sorts run on an explicit CPU stream (no int64 argsort
+    # kernel in the omarchy backend); see _mode
+    if mx.issubdtype(a.dtype, mx.integer):
+        with mx.stream(mx.cpu):
+            idx = mx.argsort(a, axis=dim)
+    else:
+        idx = mx.argsort(a, axis=dim)
+    m = (a.shape[dim] - 1) // 2
+    sel = mx.take(idx, mx.array([m]), axis=dim)
+    vals = mx.take_along_axis(a, sel, axis=dim)
+    if not keepdim:
+        vals = mx.squeeze(vals, axis=dim)
+        sel = mx.squeeze(sel, axis=dim)
+    return (vals.astype(a.dtype), sel.astype(mx.int64))
+
 
 def _mode(a, dim=-1, keepdim=False):
     """torch.mode parity: (values, indices) of the row-wise most frequent
@@ -2023,6 +2078,54 @@ def _avg_pool2d_backward(grad_output, a, kernel_size, stride=None, padding=0,
     return acc[:, :, ph:ph + h, pw:pw + w]
 
 
+def _fold_out(in_sz, k, s, p, dil):
+    # torch unfold/fold output-size formula (plain floor; no ceil_mode or
+    # drop-start rule - a window beginning inside the pad still counts)
+    return max((in_sz + 2 * p - dil * (k - 1) - 1) // s + 1, 0)
+
+
+def _im2col(a, kernel_size, dilation, padding, stride):
+    # aten.im2col (F.unfold): (N,C,H,W) -> (N, C*kh*kw, oh*ow); each column is
+    # the (c, i, j)-row-major flattened window at its strided position.
+    x = _mx(a)
+    if x.ndim != 4:
+        return _raise("im2col non-4D input")
+    kh, kw = _pool_hw(kernel_size)
+    dh, dw = _pool_hw(dilation)
+    ph, pw = _pool_hw(padding)
+    sh, sw = _pool_hw(stride)
+    n, c, h, w = x.shape
+    oh = _fold_out(h, kh, sh, ph, dh)
+    ow = _fold_out(w, kw, sw, pw, dw)
+    xp = mx.pad(x, ((0, 0), (0, 0), (ph, ph), (pw, pw)))
+    win = _pool_windows(xp, oh, ow, kh, kw, sh, sw, dh, dw)
+    return mx.reshape(mx.transpose(win, (0, 1, 4, 2, 3)),
+                      (n, c * kh * kw, oh * ow))
+
+
+def _col2im(a, output_size, kernel_size, dilation, padding, stride):
+    # aten.col2im (F.fold): (N, C*kh*kw, L) -> (N,C,H,W); overlapping window
+    # contributions sum. L must equal the oh*ow implied by output_size.
+    x = _mx(a)
+    if x.ndim != 3:
+        return _raise("col2im non-3D input")
+    h, w = _pool_hw(output_size)
+    kh, kw = _pool_hw(kernel_size)
+    dh, dw = _pool_hw(dilation)
+    ph, pw = _pool_hw(padding)
+    sh, sw = _pool_hw(stride)
+    oh = _fold_out(h, kh, sh, ph, dh)
+    ow = _fold_out(w, kw, sw, pw, dw)
+    n, ck, l = x.shape
+    if ck % (kh * kw) != 0 or l != oh * ow:
+        return _raise("col2im column/length mismatch")
+    c = ck // (kh * kw)
+    # (N, C*K, oh*ow) -> (N,C,K,oh,ow) -> (N,C,oh,ow,K)
+    win = mx.transpose(mx.reshape(x, (n, c, kh * kw, oh, ow)), (0, 1, 3, 4, 2))
+    acc = _pool_scatter(win, h + 2 * ph, w + 2 * pw, kh, kw, sh, sw, dh, dw)
+    return acc[:, :, ph:ph + h, pw:pw + w]
+
+
 def _adaptive_avg_pool2d(a, output_size):
     x = _mx(a)
     n, c, h, w = x.shape
@@ -2337,6 +2440,53 @@ def _celu(a, alpha=1.0):
     a, f = _opmath_f32(a)
     out = mx.maximum(f, 0.0) + mx.minimum(alpha * (mx.exp(f / alpha) - 1.0), 0.0)
     return out.astype(a.dtype)
+
+
+def _elu_backward(g, alpha, scale, input_scale, is_result, sor):
+    # aten.elu_backward(g, alpha, scale, input_scale, is_result, self_or_result)
+    a, f = _opmath_f32(g)
+    s = _mx(sor).astype(f.dtype)
+    if is_result:
+        out = mx.where(s <= 0.0, f * input_scale * (s + alpha * scale), f * scale)
+    else:
+        out = mx.where(s <= 0.0, f * input_scale * alpha * scale * mx.exp(s * input_scale), f * scale)
+    return out.astype(a.dtype)
+
+
+def _hardswish_backward(g, a):
+    # aten.hardswish_backward(g, x): 0 for x < -3, g*(x/3 + 0.5) for -3 <= x <= 3, g for x > 3
+    g_o, g_f = _opmath_f32(g)
+    x = _mx(a).astype(g_f.dtype)
+    out = mx.where(
+        x < -3.0,
+        mx.zeros_like(g_f),
+        mx.where(x <= 3.0, g_f * (x / 3.0 + 0.5), g_f),
+    )
+    return out.astype(g_o.dtype)
+
+
+def _sigmoid_backward(g, out):
+    # aten.sigmoid_backward(g, output): g * output * (1 - output)
+    g_o, g_f = _opmath_f32(g)
+    o = _mx(out).astype(g_f.dtype)
+    return (g_f * o * (1.0 - o)).astype(g_o.dtype)
+
+
+def _hardsigmoid_backward(g, a):
+    # aten.hardsigmoid_backward(g, x): g/6 for -3 < x < 3, else 0
+    g_o, g_f = _opmath_f32(g)
+    x = _mx(a).astype(g_f.dtype)
+    out = mx.where((x > -3.0) & (x < 3.0), g_f / 6.0, mx.zeros_like(g_f))
+    return out.astype(g_o.dtype)
+
+
+def _softplus_backward(g, a, beta=1, threshold=20):
+    # aten.softplus_backward(g, x, beta, threshold):
+    # g when x*beta > threshold, else g * sigmoid(x*beta)
+    g_o, g_f = _opmath_f32(g)
+    z = _mx(a).astype(g_f.dtype) * beta
+    out = mx.where(z > threshold, g_f, g_f * mx.sigmoid(z))
+    return out.astype(g_o.dtype)
 
 
 def _mish(a, inplace=False):
@@ -4053,6 +4203,8 @@ _FUNC_SPECS = {
     "native_batch_norm_backward": _bn_backward,
     "native_group_norm": _gn_native,
     "conv2d": _conv2d,
+    "im2col": _im2col,
+    "col2im": _col2im,
     "max_pool2d": lambda a, kernel_size, stride=None, padding=0, dilation=1, ceil_mode=False, return_indices=False: _max_pool2d(a, kernel_size, stride, padding, dilation, ceil_mode, return_indices),
     "max_pool2d_with_indices": lambda a, kernel_size, stride=None, padding=0, dilation=1, ceil_mode=False: _max_pool2d(a, kernel_size, stride, padding, dilation, ceil_mode, return_indices=True),
     "max_pool2d_with_indices_backward": _max_pool2d_bwd,
@@ -4071,6 +4223,7 @@ _FUNC_SPECS = {
     "select_backward": _select_backward,
     "tanh_backward": _tanh_backward,
     "nll_loss_forward": _nll_loss_forward,
+    "nll_loss2d_forward": _nll_loss_forward,
     "nll_loss_backward": _nll_loss_backward,
     "_embedding_bag": lambda w, i, o, scale_grad_by_freq=False, mode=0,
                              sparse=False, per_sample_weights=None,
@@ -4113,6 +4266,8 @@ _FUNC_SPECS = {
     "_linalg_eigvals": lambda a, **k: mx.linalg.eigvals(_mx(a)),
     "_linalg_svd": _linalg_svd,
     "_fused_rms_norm": _fused_rms_norm,
+    "log_sigmoid_forward": _log_sigmoid_forward,
+    "multilabel_margin_loss_forward": _mlm_forward,
     "gelu_backward": _gelu_backward,
     "group_norm": _group_norm,
     "interpolate": _interpolate,
@@ -4186,6 +4341,11 @@ _FUNC_SPECS = {
     "_embedding_bag_per_sample_weights_backward": _embedding_bag_psw_backward,
     "slice_backward": _slice_backward,
     "silu_backward": _silu_backward,
+    "sigmoid_backward": _sigmoid_backward,
+    "elu_backward": _elu_backward,
+    "hardswish_backward": _hardswish_backward,
+    "hardsigmoid_backward": _hardsigmoid_backward,
+    "softplus_backward": _softplus_backward,
     "silu": lambda a, inplace=False: a * mx.sigmoid(a),
     "relu": lambda a, inplace=False: mx.maximum(a, 0.0),
     "softplus": _softplus,
@@ -4271,6 +4431,7 @@ _FUNC_SPECS = {
     "multinomial": _multinomial,
     "histc": _histc,
     "histogram": _histogram,
+    "median": _median,
     "mode": _mode,
     "kthvalue": _kthvalue,
     "take": lambda a, i, dim=None: mx.take(a, _mx(i).astype(mx.int32), axis=dim),
