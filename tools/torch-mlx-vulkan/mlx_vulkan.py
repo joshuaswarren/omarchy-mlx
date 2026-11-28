@@ -1296,6 +1296,10 @@ def _quantile(a, q, interpolation: str = "linear"):
     x = _mx(a)
     if x.ndim != 1:
         raise ValueError("quantile() input tensor must be 1-D")
+    if not mx.issubdtype(x.dtype, mx.floating):
+        # torch raises "input tensor must be either float or double
+        # dtype"; defer so the CPU op raises the real error.
+        return _raise("quantile() input tensor must be either float or double dtype")
     if bool(mx.isnan(x).any().item()):
         raise ValueError("quantile() input tensor must not contain NaN")
     if interpolation != "linear":
@@ -1304,7 +1308,8 @@ def _quantile(a, q, interpolation: str = "linear"):
     n = xs.shape[0]
     if n == 0:
         raise ValueError("quantile() input tensor must contain at least one element")
-    qs = mx.reshape(mx.array(q), (-1,)).astype(mx.float32)
+    qarr = mx.array(q)
+    qs = mx.reshape(qarr, (-1,)).astype(mx.float32)
     if bool(mx.any((qs < 0) | (qs > 1)).item()):
         raise ValueError("quantiles must be in the range [0, 1]")
     pos = qs * float(n - 1)
@@ -1313,7 +1318,7 @@ def _quantile(a, q, interpolation: str = "linear"):
     frac = pos - lo.astype(mx.float32)
     lo_v = mx.take_along_axis(xs, lo, axis=0)
     hi_v = mx.take_along_axis(xs, hi, axis=0)
-    return lo_v + (hi_v - lo_v) * frac
+    return mx.reshape(lo_v + (hi_v - lo_v) * frac, qarr.shape)
 
 
 def _nanquantile(a, q, interpolation: str = "linear"):

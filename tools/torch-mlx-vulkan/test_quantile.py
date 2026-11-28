@@ -65,6 +65,7 @@ def test_quantile_scalar_q_and_edges():
         gm = torch.fx.GraphModule(torch.nn.Module(), g)
         run, stats = mlx_vulkan.make_executor(gm)
         out = run(xg, qg)
+        assert tuple(out.shape) == tuple(ref.shape), (q, out.shape, ref.shape)
         assert torch.allclose(out.float(), ref, atol=1e-5), (q, out, ref)
 
 
