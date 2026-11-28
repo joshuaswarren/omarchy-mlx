@@ -2933,6 +2933,19 @@ def test_scatter_family():
                                     mx.array(dup_src.numpy())))
     ref = torch.scatter_add(base[:1], 1, dup, dup_src)
     assert np.allclose(got, ref.numpy(), atol=1e-5), got
+    # scatter_reduce: every reduce mode on unique indices, both
+    # include_self values — mean/include_self=False pins the s/2 bug.
+    uidx = torch.tensor([[0, 1, 2], [1, 2, 3], [0, 2, 3]])
+    for reduce in ("sum", "prod", "mean", "amax", "amin"):
+        for include_self in (True, False):
+            got = np.array(T["scatter_reduce"](
+                mx.array(base.numpy()), 1, mx.array(uidx.numpy()),
+                mx.array(src.numpy()), reduce, include_self))
+            ref = torch.scatter_reduce(
+                base, 1, uidx, src, reduce=reduce,
+                include_self=include_self)
+            assert np.allclose(got, ref.numpy(), atol=1e-5), (
+                reduce, include_self, got, ref)
     print("test_scatter_family PASS")
 
 
@@ -4435,6 +4448,8 @@ def test_nan_inf_sign_family():
 
 
 
+
+
 if __name__ == "__main__":
     test_q71_dtype_guard()
     test_special_gamma_family()
@@ -4483,6 +4498,7 @@ if __name__ == "__main__":
     test_mv_addmv()
     test_xlogy_xlog1py()
     test_softplus_mish()
+    test_scatter_family()
     test_elu_selu_celu()
     test_log1p_expm1_logaddexp()
     test_sign_copysign_extras()
