@@ -1009,6 +1009,70 @@ def _igamma(a, x):
 
 def _igammac(a, x):
     return _igamma_core(a, x)[1]
+def _gradient_dim(a, d, h, edge_order):
+    # Uniform-spacing gradient along dim d: central differences in the
+    # interior, first-order one-sided ends at edge_order 1, second-order
+    # three-point ends at edge_order 2 (aten.gradient semantics).
+    n = a.shape[d]
+    if n <= edge_order:
+        return _raise("gradient dim size")
+    interior = (mx.take(a, mx.arange(2, n), axis=d)
+                - mx.take(a, mx.arange(0, n - 2), axis=d)) / (2.0 * h)
+    if edge_order == 1:
+        lo = (mx.take(a, mx.array([1]), axis=d)
+              - mx.take(a, mx.array([0]), axis=d)) / h
+        hi = (mx.take(a, mx.array([n - 1]), axis=d)
+              - mx.take(a, mx.array([n - 2]), axis=d)) / h
+    else:
+        f0 = mx.take(a, mx.array([0]), axis=d)
+        f1 = mx.take(a, mx.array([1]), axis=d)
+        f2 = mx.take(a, mx.array([2]), axis=d)
+        lo = (-3.0 * f0 + 4.0 * f1 - f2) / (2.0 * h)
+        f0 = mx.take(a, mx.array([n - 3]), axis=d)
+        f1 = mx.take(a, mx.array([n - 2]), axis=d)
+        f2 = mx.take(a, mx.array([n - 1]), axis=d)
+        hi = (3.0 * f2 - 4.0 * f1 + f0) / (2.0 * h)
+    return mx.concatenate([lo, interior, hi], axis=d)
+
+
+def _gradient(a, spacing=None, dim=None, edge_order=1):
+    # Covers gradient.array/.scalarint/.scalararray/.scalarrayint:
+    # spacing may be a single Scalar (all dims), a per-dim Scalar list,
+    # or None (=1); dim is an int, int list, or None (=all dims).
+    a = _mx(a)
+    edge_order = int(edge_order)
+    if edge_order not in (1, 2):
+        return _raise("gradient edge_order")
+    nd = a.ndim
+    if nd == 0:
+        return _raise("gradient scalar input")
+    if dim is None:
+        dims = list(range(nd))
+    elif isinstance(dim, int):
+        dims = [dim]
+    else:
+        dims = [int(d) for d in dim]
+    normed = []
+    for d in dims:
+        if not (-nd <= d < nd):
+            # aten raises IndexError out of range; defer so torch's
+            # error semantics survive instead of silently wrapping.
+            return _raise("gradient dim range")
+        dn = d % nd
+        if dn in normed:
+            return _raise("gradient dim duplicate")
+        normed.append(dn)
+    dims = normed
+    if spacing is None:
+        hs = [1.0] * len(dims)
+    elif isinstance(spacing, (list, tuple)):
+        hs = [float(h) for h in spacing]
+    else:
+        hs = [float(spacing)] * len(dims)
+    if len(hs) != len(dims):
+        return _raise("gradient spacing/dim length")
+    return tuple(
+        _gradient_dim(a, d, h, edge_order) for d, h in zip(dims, hs))
 def _heaviside(a, values):
     # aten.heaviside: 0 where a<0, 1 where a>0, values where a==0.
     a, v = _mx(a), _mx(values)
@@ -1145,6 +1209,7 @@ _FUNC_SPECS = {
     "igammac_": _igammac,
     "special_expm1": lambda a: mx.expm1(_mx(a)),
     "special_exp2": lambda a: mx.power(2.0, _mx(a)),
+    "gradient": _gradient,
     "heaviside": _heaviside,
     "heaviside_": _heaviside,
     "copysign": _copysign,
