@@ -1479,6 +1479,8 @@ enum class ComputeKernel : uint16_t {
   // Appended to keep profile kernel ids stable: 128-lane variant of
   // FastRmsNormAppleBF16 (NORM_WG=128), env-selected for the WG screen.
   FastRmsNormAppleBF16WG128,
+  QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M,
+  QmmVecQ4SwigluBF16R2S19W2Fast,
   Count,
 };
 

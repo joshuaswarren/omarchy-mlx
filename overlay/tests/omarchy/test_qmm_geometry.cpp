@@ -130,6 +130,22 @@ int scenario(const std::string& name, const std::string& out) {
     outs.push_back(oa);
     outs.push_back(ob);
     outs.push_back(oc);
+  } else if (name == "gdn4m") {
+    auto x = make_x(2048, rng);
+    auto a = make_lin(2048, 2048, rng);
+    auto b = make_lin(1024, 2048, rng);
+    auto c = make_lin(32, 2048, rng);
+    auto d = make_lin(32, 2048, rng);
+    eval(x, a.w, a.s, a.b, b.w, b.s, b.b, c.w, c.s, c.b, d.w, d.s, d.b);
+    auto oa = qmm(x, a);
+    auto ob = qmm(x, b);
+    auto oc = qmm(x, c);
+    auto od = qmm(x, d);
+    eval(oa, ob, oc, od);
+    outs.push_back(oa);
+    outs.push_back(ob);
+    outs.push_back(oc);
+    outs.push_back(od);
   } else if (name == "lm_s16") {
     auto x = make_x(4096, rng);
     auto a = make_lin(65536, 4096, rng);
@@ -500,15 +516,19 @@ int main(int argc, char** argv) {
         mlx::core::omarchy::qmm_resnorm_vec4_default("Apple M1 Max (G13C C0)", 2560u) ||
         mlx::core::omarchy::qmm_resnorm_vec4_default("Apple M1 Max (G13C C0)", 2048u) ||
         !mlx::core::omarchy::qmm_resnorm_vec4_default("Apple M2 Max (G14C B1)", 2048u) ||
+        !mlx::core::omarchy::qmm_resnorm_vec4_default("Apple M2 Max (G14C B1)", 4096u) ||
+        mlx::core::omarchy::qmm_resnorm_vec4_default("Apple M2 Max (G14C B1)", 2560u) ||
         mlx::core::omarchy::qmm_resnorm_vec4_default("llvmpipe (LLVM 15.0.6, 256 bits)", 4096u)) {
-      std::cout << "FAIL: qmm_resnorm_vec4_default width-aware G13C check\n";
+      std::cout << "FAIL: qmm_resnorm_vec4_default width-aware G13C/G14C check\n";
       ++failures;
     }
     if (!mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M1 Max (G13C C0)", 4096u) ||
         mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M1 Max (G13C C0)", 2560u) ||
         mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M1 (G13G B1)", 4096u) ||
-        !mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M2 Max (G14C B1)", 2048u)) {
-      std::cout << "FAIL: qmm_resnorm_r2s32_default width-aware G13C check\n";
+        !mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M2 Max (G14C B1)", 2048u) ||
+        !mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M2 Max (G14C B1)", 4096u) ||
+        mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M2 Max (G14C B1)", 2560u)) {
+      std::cout << "FAIL: qmm_resnorm_r2s32_default width-aware G13C/G14C check\n";
       ++failures;
     }
     if (!mlx::core::omarchy::qmm_resnorm_d4096_midsb_default_part("Apple M1 Max (G13C C0)") ||
@@ -531,19 +551,20 @@ int main(int argc, char** argv) {
     unsetenv("MLX_OMARCHY_RESNORM_D4096_MIDSB");
     unsetenv("MLX_OMARCHY_RESNORM_D2560_R2S10");
     if (!mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M1 Max (G13C C0)") ||
-        mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M2 Max (G14C B1)") ||
+        !mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M2 Max (G14C B1)") ||
         mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M1 (G13G B1)") ||
         mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: qmm_resnorm_d2560_r2s10_default_part part check\n";
       ++failures;
     }
     setenv("MLX_OMARCHY_RESNORM_D2560_R2S10", "0", 1);
-    if (mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M1 Max (G13C C0)")) {
+    if (mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M1 Max (G13C C0)") ||
+        mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M2 Max (G14C B1)")) {
       std::cout << "FAIL: qmm_resnorm_d2560_r2s10_default_part =0 override\n";
       ++failures;
     }
     setenv("MLX_OMARCHY_RESNORM_D2560_R2S10", "1", 1);
-    if (!mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M2 Max (G14C B1)")) {
+    if (!mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M1 (G13G B1)")) {
       std::cout << "FAIL: qmm_resnorm_d2560_r2s10_default_part =1 override\n";
       ++failures;
     }
@@ -567,6 +588,44 @@ int main(int argc, char** argv) {
       ++failures;
     }
     unsetenv("MLX_OMARCHY_MULTI_3M_R2S32");
+    unsetenv("MLX_OMARCHY_MULTI_4M_R2S15");
+    if (!mlx::core::omarchy::qmm_g13c_multi_4m_r2s15_default_part("Apple M1 Max (G13C C0)") ||
+        mlx::core::omarchy::qmm_g13c_multi_4m_r2s15_default_part("Apple M2 Max (G14C B1)") ||
+        mlx::core::omarchy::qmm_g13c_multi_4m_r2s15_default_part("Apple M1 (G13G B1)") ||
+        mlx::core::omarchy::qmm_g13c_multi_4m_r2s15_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
+      std::cout << "FAIL: qmm_g13c_multi_4m_r2s15_default_part part check\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_MULTI_4M_R2S15", "0", 1);
+    if (mlx::core::omarchy::qmm_g13c_multi_4m_r2s15_default_part("Apple M1 Max (G13C C0)")) {
+      std::cout << "FAIL: qmm_g13c_multi_4m_r2s15_default_part =0 override\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_MULTI_4M_R2S15", "1", 1);
+    if (!mlx::core::omarchy::qmm_g13c_multi_4m_r2s15_default_part("Apple M2 Max (G14C B1)")) {
+      std::cout << "FAIL: qmm_g13c_multi_4m_r2s15_default_part =1 override\n";
+      ++failures;
+    }
+    unsetenv("MLX_OMARCHY_MULTI_4M_R2S15");
+    unsetenv("MLX_OMARCHY_SWIGLU_R2S19");
+    if (!mlx::core::omarchy::qmm_swiglu_r2s19_default_part("Apple M1 Max (G13C C0)", 9728u) ||
+        mlx::core::omarchy::qmm_swiglu_r2s19_default_part("Apple M1 Max (G13C C0)", 12288u) ||
+        mlx::core::omarchy::qmm_swiglu_r2s19_default_part("Apple M2 Max (G14C B1)", 9728u) ||
+        mlx::core::omarchy::qmm_swiglu_r2s19_default_part("Apple M1 (G13G B1)", 9728u)) {
+      std::cout << "FAIL: qmm_swiglu_r2s19_default_part part check\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_SWIGLU_R2S19", "0", 1);
+    if (mlx::core::omarchy::qmm_swiglu_r2s19_default_part("Apple M1 Max (G13C C0)", 9728u)) {
+      std::cout << "FAIL: qmm_swiglu_r2s19_default_part =0 override\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_SWIGLU_R2S19", "1", 1);
+    if (!mlx::core::omarchy::qmm_swiglu_r2s19_default_part("Apple M2 Max (G14C B1)", 4096u)) {
+      std::cout << "FAIL: qmm_swiglu_r2s19_default_part =1 override\n";
+      ++failures;
+    }
+    unsetenv("MLX_OMARCHY_SWIGLU_R2S19");
     unsetenv("MLX_OMARCHY_SWIGLU_R2S16");
     if (!mlx::core::omarchy::qmm_swiglu_r2s16_default_part("Apple M1 Max (G13C C0)", 12288u) ||
         !mlx::core::omarchy::qmm_swiglu_r2s16_default_part("Apple M1 Max (G13C C0)", 6144u) ||
@@ -1157,6 +1216,54 @@ int main(int argc, char** argv) {
         ++failures;
       } else {
         std::cout << "ok: multi_3m_r2s32_up_fast_3m identical\n";
+      }
+    }
+    // G13C 4-member plain Multi R2S15W2UpfrontFast4M (480t, 30 cols/WG, 17
+    // bindings) must be 0-ULP bit-identical to Multi R2S16W2UpfrontFast.
+    {
+      std::string base = "/tmp/w7p-geom-base.bin";
+      std::string other = "/tmp/w7p-geom-other.bin";
+      setenv("MLX_OMARCHY_QMM_GEOM", "2x8w2", 1);
+      setenv("MLX_OMARCHY_MULTI_R2S16", "1", 1);
+      setenv("MLX_OMARCHY_MULTI_4M_R2S15", "0", 1);
+      int rc1 = run_child("gdn4m", base.c_str());
+      setenv("MLX_OMARCHY_MULTI_4M_R2S15", "1", 1);
+      int rc2 = run_child("gdn4m", other.c_str());
+      unsetenv("MLX_OMARCHY_MULTI_4M_R2S15");
+      unsetenv("MLX_OMARCHY_MULTI_R2S16");
+      unsetenv("MLX_OMARCHY_QMM_GEOM");
+      if (rc1 != 0 || rc2 != 0 || fnv(base) != fnv(other)) {
+        std::cout << "FAIL: multi_4m_r2s15_up_fast_4m differed from R2S16W2 (rc "
+                  << rc1 << "/" << rc2 << ")\n";
+        ++failures;
+      } else {
+        std::cout << "ok: multi_4m_r2s15_up_fast_4m identical\n";
+      }
+    }
+    // G13C SwiGLU R2S19W2Fast (608t, 38 cols/WG) must be 0-ULP bit-identical
+    // to SwiGLU R2S8W2Fast.
+    {
+      std::string base = "/tmp/w7p-geom-base.bin";
+      std::string other = "/tmp/w7p-geom-other.bin";
+      setenv("MLX_OMARCHY_QMM_GEOM", "2x8w2", 1);
+      setenv("MLX_OMARCHY_SWIGLU_R1", "0", 1);
+      setenv("MLX_OMARCHY_QMM_FAST_ONLY", "1", 1);
+      setenv("MLX_OMARCHY_SWIGLU_R2S16", "0", 1);
+      setenv("MLX_OMARCHY_SWIGLU_R2S19", "0", 1);
+      int rc1 = run_child("swiglu", base.c_str());
+      setenv("MLX_OMARCHY_SWIGLU_R2S19", "1", 1);
+      int rc2 = run_child("swiglu", other.c_str());
+      unsetenv("MLX_OMARCHY_SWIGLU_R2S19");
+      unsetenv("MLX_OMARCHY_SWIGLU_R2S16");
+      unsetenv("MLX_OMARCHY_QMM_FAST_ONLY");
+      unsetenv("MLX_OMARCHY_SWIGLU_R1");
+      unsetenv("MLX_OMARCHY_QMM_GEOM");
+      if (rc1 != 0 || rc2 != 0 || fnv(base) != fnv(other)) {
+        std::cout << "FAIL: swiglu_g13c_r2s19_fast differed from R2S8W2Fast (rc "
+                  << rc1 << "/" << rc2 << ")\n";
+        ++failures;
+      } else {
+        std::cout << "ok: swiglu_g13c_r2s19_fast identical\n";
       }
     }
   }

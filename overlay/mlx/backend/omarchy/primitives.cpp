@@ -11260,6 +11260,14 @@ bool dispatch_quantized_gemv_group(
           omarchy::qmm_swiglu_r2s16_default_part(qmm_dev_name, sw_n)) {
         swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R2S16W2Fast;
         swiglu_cols = 32u;
+      } else if (
+          (sw_n % 8u) == 0u &&
+          encoder.device().hardware_capabilities().subgroup_size == 32u &&
+          encoder.device().capabilities().max_compute_work_group_invocations >= 608u &&
+          encoder.device().capabilities().max_compute_work_group_size[0] >= 608u &&
+          omarchy::qmm_swiglu_r2s19_default_part(qmm_dev_name, sw_n)) {
+        swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R2S19W2Fast;
+        swiglu_cols = 38u;
       }
     }
   }
@@ -11302,6 +11310,7 @@ bool dispatch_quantized_gemv_group(
   bool multi_r2s16_active = false;
   bool multi_r2s16_trim3_active = false;
   bool multi_r2s32_trim3_active = false;
+  bool multi_r2s15_trim4_active = false;
   bool multi_r2s8_trim3_active = false;
   if (!res_norm_active && !dedicated_swiglu_active && !swiglu_out &&
       !token_route && outgate == nullptr && dtype == bfloat16 &&
@@ -11339,6 +11348,24 @@ bool dispatch_quantized_gemv_group(
             encoder.device().capabilities().max_compute_work_group_size[0] >= 1024u &&
             omarchy::qmm_g13c_multi_3m_r2s32_default_part(qmm_dev_name)) {
           multi_r2s32_trim3_active = true;
+        } else if (members.size() == 4u && !any_epi_or_view) {
+          bool any_sum_win = false;
+          uint64_t g32 = 0u;
+          uint64_t g30 = 0u;
+          for (const auto& m : members) {
+            if (m.sum_window) {
+              any_sum_win = true;
+            }
+            const auto mn = static_cast<uint64_t>(m.node.inputs()[1].shape(0));
+            g32 += (mn + 31u) / 32u;
+            g30 += (mn + 29u) / 30u;
+          }
+          const uint64_t w32 = ((g32 + 31u) / 32u) * 32u;
+          const uint64_t w30 = ((g30 + 31u) / 32u) * 30u;
+          if (!any_sum_win && w30 < w32 &&
+              omarchy::qmm_g13c_multi_4m_r2s15_default_part(qmm_dev_name)) {
+            multi_r2s15_trim4_active = true;
+          }
         }
       } else if (members.size() <= 3u && !any_epi_or_view) {
         const char* up_env = omarchy::env_str("MLX_OMARCHY_Q4_UPFRONT");
@@ -11366,7 +11393,7 @@ bool dispatch_quantized_gemv_group(
       ? swiglu_cols
       : ((!token_route && outgate == nullptr && dtype == bfloat16 &&
           subgroup_ready)
-             ? (multi_r2s32_trim3_active ? 64u : multi_r2s16_active ? 32u : geom.columns)
+             ? (multi_r2s32_trim3_active ? 64u : multi_r2s15_trim4_active ? 30u : multi_r2s16_active ? 32u : geom.columns)
              : 8u);
   for (size_t i = 0; i < members.size(); ++i) {
     const array& node = members[i].node;
@@ -12047,8 +12074,12 @@ bool dispatch_quantized_gemv_group(
             (members[0].epilogue->offset() & 15u) == 0u &&
             (res_norm->weight.offset() & 15u) == 0u &&
             (res_norm->out.offset() & 15u) == 0u &&
-            omarchy::qmm_fast_only_default_part(
-                encoder.device().capabilities().device_name)) {
+            (omarchy::qmm_fast_only_default_part(
+                 encoder.device().capabilities().device_name) ||
+             (encoder.device().capabilities().device_name.find("G14C") !=
+                  std::string::npos &&
+              omarchy::qmm_g14c_fast_only_default_part(
+                  encoder.device().capabilities().device_name)))) {
           if (params.shape[0] == 2560u &&
               omarchy::qmm_resnorm_d2560_r2s10_default_part(
                   encoder.device().capabilities().device_name)) {
@@ -12127,6 +12158,26 @@ bool dispatch_quantized_gemv_group(
     encoder.dispatch_compute(
         sw_k,
         sw_bindings,
+        params,
+        total_groups,
+        1u,
+        1u);
+    return true;
+  }
+  if (multi_r2s15_trim4_active) {
+    std::array<ComputeBinding, 17> bindings4m{};
+    bindings4m[0] = binding(x);
+    for (uint32_t i = 0; i < 4u; ++i) {
+      const uint32_t base = 1u + i * 4u;
+      const auto& member = members[i];
+      bindings4m[base] = binding(member.node.inputs()[1]);
+      bindings4m[base + 1] = binding(member.node.inputs()[2]);
+      bindings4m[base + 2] = binding(member.node.inputs()[3]);
+      bindings4m[base + 3] = binding(member.node);
+    }
+    encoder.dispatch_compute(
+        ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M,
+        bindings4m,
         params,
         total_groups,
         1u,
