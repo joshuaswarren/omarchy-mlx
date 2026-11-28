@@ -969,7 +969,6 @@ _FUNC_SPECS = {
     "im2col": _im2col,
     "col2im": _col2im,
     "conv2d": _conv2d,
-    "im2col": _im2col,
     "nan_to_num": _nan_to_num,
     "nansum": _nansum,
     "nanmean": _nanmean,
