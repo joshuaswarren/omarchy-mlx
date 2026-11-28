@@ -1026,6 +1026,54 @@ inline bool qmm_resnorm_d2560_r2s10_default_part(
       device_name.find("G14C") != std::string::npos;
 }
 
+// G14C-gated 608-thread (19 subgroups, 38 cols/WG) upfront 8-load D=2560
+// ResNormVec kernel (QmmVecQ4ResNormBF16R2S19W2VecUpFast): yields 68 WGs
+// (fitting G14C's exact 2-wave ceiling of 68 WGs while trimming critical-path
+// per-wave row work from 40 to 38 cols/WG vs R2S20; 0-ULP bit-identical).
+// Default on G14C; MLX_OMARCHY_RESNORM_D2560_R2S19=0/1 overrides. Pure.
+inline bool qmm_resnorm_d2560_r2s19_up_default_part(
+    const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D2560_R2S19")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G14C") != std::string::npos;
+}
+
+inline constexpr uint32_t qmm_resnorm_d2560_r2s19_groups(uint32_t width) {
+  return (width + 37u) / 38u;
+}
+
+// G14C-gated 992-thread (31 subgroups, 62 cols/WG) 3-member plain Multi GEMV
+// (QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M): yields 101 WGs on Qwen3-4B
+// QKV (4096+1024+1024=6144), staying inside G14C's 3-wave ceiling (<=102 WGs)
+// while trimming per-wave work vs R2S32 (96 WGs x 64 cols). 0-ULP bit-identical.
+// Default on G14C for total_n == 6144; MLX_OMARCHY_MULTI_3M_R2S31=0/1 overrides. Pure.
+inline bool qmm_g14c_multi_3m_r2s31_default_part(
+    const std::string& device_name,
+    uint64_t total_n = 6144u) {
+  if (const char* env = std::getenv("MLX_OMARCHY_MULTI_3M_R2S31")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G14C") != std::string::npos && total_n == 6144u;
+}
+
+// G14C-gated 992-thread (31 subgroups, 62 cols/WG) D=4096 ResNormVec4 kernel
+// with 512-thread 1-uvec4/thread RMSNorm epilogue (QmmVecQ4ResNormVec4BF16R2S31W2FastD4096T512):
+// yields 67 WGs (fitting G14C's 2-wave ceiling <=68 WGs) and doubles epilogue
+// parallelism vs the 256-thread R2S32 D=4096 path. 0-ULP bit-identical.
+// Default on G14C; MLX_OMARCHY_RESNORM_D4096_R2S31=0/1 overrides. Pure.
+inline bool qmm_g14c_resnorm_d4096_r2s31_t512_default_part(
+    const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D4096_R2S31")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G14C") != std::string::npos;
+}
+
+inline constexpr uint32_t qmm_r2s31_groups(uint32_t width) {
+  return (width + 61u) / 62u;
+}
+
 // G14C-gated 640-thread (20 subgroups, 40 cols/WG) upfront 8-load D=2560
 // ResNormVec kernel (QmmVecQ4ResNormBF16R2S20W2VecUpFast): yields 64 WGs
 // (halving x reads and ticket atomics vs R2S10 while preserving 1-wave 8-load
