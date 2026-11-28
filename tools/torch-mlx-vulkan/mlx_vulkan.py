@@ -967,6 +967,94 @@ def _tanh_backward(g, out):
     return (g32 * (1.0 - o32 * o32)).astype(d)
 
 
+def _fft_scale(norm, n, forward):
+    # aten normalization: 0 none (inverse unscaled), 1 ortho (1/sqrt(n)
+    # both ways), 2 by-N (inverse 1/n). mx ifftn already applies 1/n, so
+    # start from the UNNORMALIZED inverse and multiply.
+    if forward:
+        return {0: 1.0, 1: 1.0 / math.sqrt(n), 2: 1.0 / n}[norm]
+    return {0: float(n), 1: math.sqrt(n), 2: 1.0}[norm]
+
+
+def _fft_c2c(x, dim, normalization, forward):
+    x = _mx(x)
+    axes = tuple(int(d) % x.ndim for d in dim)
+    n = int(np.prod([x.shape[d] for d in axes]))
+    r = mx.fft.fftn(x, axes=axes) if forward else mx.fft.ifftn(x, axes=axes)
+    return r * _fft_scale(int(normalization), n, bool(forward))
+
+
+def _fft_r2c(x, dim, normalization, onesided):
+    x = _mx(x)
+    axes = tuple(int(d) % x.ndim for d in dim)
+    n = int(np.prod([x.shape[d] for d in axes]))
+    r = mx.fft.rfftn(x, axes=axes) if onesided else mx.fft.fftn(x, axes=axes)
+    return r * _fft_scale(int(normalization), n, True)
+
+
+def _fft_c2r(x, dim, normalization, last_dim_size):
+    x = _mx(x)
+    axes = tuple(int(d) % x.ndim for d in dim)
+    if axes[-1] != x.ndim - 1:
+        return _raise("_fft_c2r non-trailing dim")
+    n = int(np.prod([x.shape[d] for d in axes[:-1]])) * int(last_dim_size)
+    r = mx.fft.irfftn(x, s=[int(last_dim_size)], axes=axes)
+    return r * _fft_scale(int(normalization), n, False)
+
+
+def _linalg_det(a):
+    x = _mx(a)
+    lu, piv = mx.linalg.lu_factor(mx.swapaxes(x, -1, -2))
+    return mx.linalg.det(x), lu, (piv + 1).astype(mx.int32)
+
+
+def _linalg_slogdet(a):
+    x = _mx(a)
+    sign, logabs = mx.linalg.slogdet(x)
+    lu, piv = mx.linalg.lu_factor(mx.swapaxes(x, -1, -2))
+    return sign, logabs, lu, (piv + 1).astype(mx.int32)
+
+
+def _linalg_solve_ex(a, b, left=True, check_errors=False):
+    x, y = _mx(a), _mx(b)
+    r = mx.linalg.solve(x, y) if left else \
+        mx.swapaxes(mx.linalg.solve(mx.swapaxes(x, -1, -2),
+                                    mx.swapaxes(y, -1, -2)), -1, -2)
+    lu, piv = mx.linalg.lu_factor(x)
+    info = mx.zeros(x.shape[:-2], dtype=mx.int32)
+    return r, lu, (piv + 1).astype(mx.int32), info
+
+
+def _linalg_eigh(a, UPLO="L", compute_v=True):
+    w, v = mx.linalg.eigh(_mx(a), UPLO=UPLO)
+    if not compute_v:
+        v = mx.zeros((0,), dtype=v.dtype)
+    return w, v
+
+
+def _linalg_svd(a, full_matrices=False, compute_uv=True, driver=None):
+    x = _mx(a)
+    if full_matrices:
+        return _raise("_linalg_svd full_matrices")
+    u, sv, vh = mx.linalg.svd(x, compute_uv=compute_uv)
+    if not compute_uv:
+        e = mx.zeros((0,), dtype=u.dtype)
+        return e, sv, e
+    k = sv.shape[-1]
+    return u[..., :k], sv, vh
+
+
+def _fused_rms_norm(x, normalized_shape, w, eps):
+    x = _mx(x)
+    nd = len(normalized_shape)
+    rstd = mx.rsqrt(mx.mean(x * x, axis=tuple(range(-nd, 0)))[..., None]
+                    + (float(eps) if eps is not None else 0.0))
+    out = x * rstd
+    if w is not None:
+        out = out * _mx(w)
+    return out, rstd
+
+
 def _nll_loss_backward(gout, a, target, weight, reduction, ignore_index, tw):
     if weight is not None:
         return _raise("nll_loss_backward weight")
@@ -3659,6 +3747,16 @@ _FUNC_SPECS = {
     "tanh_backward": _tanh_backward,
     "nll_loss_forward": _nll_loss_forward,
     "nll_loss_backward": _nll_loss_backward,
+    "_fft_c2c": _fft_c2c,
+    "_fft_r2c": _fft_r2c,
+    "_fft_c2r": _fft_c2r,
+    "_linalg_det": _linalg_det,
+    "_linalg_slogdet": _linalg_slogdet,
+    "_linalg_solve_ex": _linalg_solve_ex,
+    "_linalg_eigh": _linalg_eigh,
+    "_linalg_eigvals": lambda a, **k: mx.linalg.eigvals(_mx(a)),
+    "_linalg_svd": _linalg_svd,
+    "_fused_rms_norm": _fused_rms_norm,
     "gelu_backward": _gelu_backward,
     "group_norm": _group_norm,
     "interpolate": _interpolate,
