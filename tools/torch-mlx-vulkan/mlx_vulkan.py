@@ -1123,8 +1123,8 @@ def _quantile(a, q, interpolation: str = "linear"):
     lo = mx.floor(pos).astype(mx.int32)
     hi = mx.minimum(lo + 1, mx.full(lo.shape, n - 1, mx.int32))
     frac = pos - lo.astype(mx.float32)
-    lo_v = mx.take_along_axis(xs, lo[None], axis=0)[0]
-    hi_v = mx.take_along_axis(xs, hi[None], axis=0)[0]
+    lo_v = xs[lo]
+    hi_v = xs[hi]
     return lo_v + (hi_v - lo_v) * frac
 
 
@@ -1132,7 +1132,7 @@ def _nanquantile(a, q, interpolation: str = "linear"):
     """aten.nanquantile parity: aten.quantile over the non-NaN entries."""
     x = _mx(a)
     keep = ~mx.isnan(x)
-    return _quantile(mx.take_along_axis(x, mx.nonzero(keep)[0].astype(mx.int32), axis=0)[0],
+    return _quantile(mx.take_along_axis(x, mx.nonzero(keep)[0].astype(mx.int32), axis=0),
                      q, interpolation=interpolation)
 
 
