@@ -859,12 +859,21 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // 80000 keeps one decode step in one submit (decode p50 10.61 ms) while
   // holding all-submissions (incl. ctx=2048 prefill) at p99 32.05 ms / max
   // 32.09 ms (under 33.3 ms; 200000 reached 63.72 ms).
-  // The 13-inch M1 takes 20000 under the tail rule of the G13S/G14G/G17P
-  // rows (receipts/2026-11-21-g13g-batch-work-20000): Qwen3-4B submission
-  // p99 24.1 ms (40000 reached 45.5 ms), decode +4.0% (2B) and +1.3% (4B)
-  // against 8000, tokens identical.
+  // The 13-inch M1 (G13G) takes 35000
+  // (receipts/2026-11-27-g13g-batch-work-35000.md): 20000 split every
+  // Qwen3.8-2B decode token across 2 submits; 35000 keeps 2B@512 and
+  // 2B@2048 decode in 1 submit/tok while holding Qwen3-4B decode p99
+  // at 20.58 ms (ctx=512) and 23.05 ms (ctx=2048), well under 33 ms,
+  // with bit-identical greedy ids.
   CHECK(omarchy::calibrated_batch_work("Apple M1 Max (G13C)") == 80000);
-  CHECK(omarchy::calibrated_batch_work("Apple M1 (G13G B1)") == 20000);
+  CHECK(omarchy::calibrated_batch_work("Apple M1 (G13G B1)") == 35000);
+  CHECK(omarchy::calibrated_batch_work("Apple M1 (G13G)") == 35000);
+  CHECK(omarchy::calibrated_prefill_batch_work("Apple M1 (G13G B1)") == 20000);
+  CHECK(omarchy::calibrated_prefill_batch_work("Apple M1 (G13G)") == 20000);
+  // Boards without a separate prefill cap reuse their decode budget.
+  CHECK(omarchy::calibrated_prefill_batch_work("Apple M1 Max (G13C)") == 80000);
+  CHECK(omarchy::calibrated_prefill_batch_work("Apple M2 Max (G14C)") == 200000);
+  CHECK(omarchy::calibrated_prefill_batch_work("llvmpipe (LLVM 19.1.0, 256 bits)") == 0);
 
   // receipts/2026-11-13-batch-work-g13s-g14g-g16s-g17p (tail/ rework): the
   // largest swept budget that keeps the Qwen3-4B submission p50 at or under
@@ -948,6 +957,9 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
                            : row.board == "G18G" ? UINT64_MAX
                                                  : 40000));
     }
+    if (row.prefill_budget > 0) {
+      CHECK(row.prefill_budget <= row.budget);
+    }
   }
 }
 
@@ -982,19 +994,43 @@ TEST_CASE("work budget resolves per device name, not per process") {
   // budgets however many devices ran before them: the first caller must
   // not pin the value for the process (issue 207).
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)") == 80000);
-  CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)") == 20000);
+  CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)") == 35000);
   CHECK(omarchy::batch_work_budget("Apple M6 (G18G B1)") == UINT64_MAX);
   CHECK(omarchy::batch_work_budget("Apple M3 Pro (G15S B1)") == 15000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)") == 15000);
 
   // A third name between repeats: a one-entry cache that returns its
   // stored value without re-keying on the name would surface a stale
-  // 80000 or 20000 here.
+  // 80000 or 35000 here.
   CHECK(omarchy::batch_work_budget("Apple M2 Max (G14C)") == 200000);
 
   // A repeat call for the same name resolves to the same value.
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)") == 80000);
-  CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)") == 20000);
+  CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)") == 35000);
+
+  // G13G applies its tighter 20000 prefill cap once a batch records a prefill
+  // kernel, while keeping 35000 for single-submit decode and leaving sibling
+  // boards unchanged.
+  CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false) == 35000);
+  CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", true) == 20000);
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true) == 80000);
+  CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)", true) == 5000);
+
+  // Prefill kernel classifier separates multi-token prefill/tiled-matrix
+  // kernels from 1-token decode kernels.
+  CHECK(omarchy::is_prefill_work_kernel_name("QmmPrefillCoopmatBF16X32FullN"));
+  CHECK(omarchy::is_prefill_work_kernel_name("QmmPrefillFmaF16"));
+  CHECK(omarchy::is_prefill_work_kernel_name("SdpaCausalFlashCoopmatBF16"));
+  CHECK(omarchy::is_prefill_work_kernel_name("GatedDeltaPrefillCoopmatBF16"));
+  CHECK(omarchy::is_prefill_work_kernel_name("QmmBF16"));
+  CHECK(omarchy::is_prefill_work_kernel_name("MatmulBF16Coopmat"));
+  CHECK(omarchy::is_prefill_work_kernel_name("MatmulDirectF16Nn"));
+  CHECK_FALSE(omarchy::is_prefill_work_kernel_name("QmmVecQ4WordSubgroupBF16"));
+  CHECK_FALSE(omarchy::is_prefill_work_kernel_name("QmmVecGreedyWordBF16"));
+  CHECK_FALSE(omarchy::is_prefill_work_kernel_name("SdpaDecodeOnlineRopeSg32BF16Hd128G13C"));
+  CHECK_FALSE(omarchy::is_prefill_work_kernel_name("GatedDeltaDecodeConvNormBF16Sg32"));
+  CHECK_FALSE(omarchy::is_prefill_work_kernel_name("MatmulVecBF16"));
+  CHECK_FALSE(omarchy::is_prefill_work_kernel_name("FastRmsNormBF16"));
 
   // An unknown board keeps the conservative fallback, again per call.
   CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)") == 5000);
@@ -4101,4 +4137,102 @@ TEST_CASE("wave levels stay linear for nodes sharing buffers without hazards") {
   CHECK(level[7] == 0u);
   CHECK(level[8] == 1u);
   CHECK(level[9] == 2u);
+}
+
+TEST_CASE("boundary decision consumes the carried tracker (M2D-6)") {
+  using omarchy::BoundaryDecision;
+  using omarchy::DependencyTracker;
+  using omarchy::TrackedRange;
+  // The scheduler treats VkBuffer as an opaque key: fake handles suffice.
+  auto buf = [](uintptr_t v) {
+    return reinterpret_cast<VkBuffer>(v);
+  };
+  auto rng = [](VkBuffer b, uint64_t off, uint64_t end) {
+    return TrackedRange{b, static_cast<VkDeviceSize>(off),
+                        static_cast<VkDeviceSize>(end)};
+  };
+  VkBuffer b = buf(0x1000);
+  VkBuffer c = buf(0x2000);
+
+  // T1: a closed batch that wrote b[0,64) + a fresh head reading
+  // disjoint c[0,64) skips the boundary barrier.
+  {
+    DependencyTracker carried;
+    carried.add_write(rng(b, 0, 64));
+    TrackedRange head_read{rng(c, 0, 64)};
+    CHECK(omarchy::boundary_decision(carried, {&head_read, 1}, {}, false) ==
+          BoundaryDecision::Skip);
+  }
+
+  // T2: the same closed batch + a head reading b[0,64) emits the
+  // boundary barrier; WAR and WAW heads emit it too.
+  {
+    DependencyTracker carried;
+    carried.add_write(rng(b, 0, 64));
+    TrackedRange raw{rng(b, 0, 64)};
+    CHECK(omarchy::boundary_decision(carried, {&raw, 1}, {}, false) ==
+          BoundaryDecision::Barrier);
+    DependencyTracker carried2;
+    carried2.add_read(rng(b, 0, 64));
+    TrackedRange war{rng(b, 0, 64)};
+    CHECK(omarchy::boundary_decision(carried2, {}, {&war, 1}, false) ==
+          BoundaryDecision::Barrier);
+    TrackedRange waw{rng(b, 32, 96)};
+    CHECK(omarchy::boundary_decision(carried, {}, {&waw, 1}, false) ==
+          BoundaryDecision::Barrier);
+  }
+
+  // T3: the carried set after a SKIP still holds the closed batch's
+  // ranges plus the head's, so a later node overlapping either is
+  // caught by the mid-batch check.
+  {
+    DependencyTracker carried;
+    carried.add_write(rng(b, 0, 64));
+    TrackedRange head_read{rng(c, 0, 64)};
+    REQUIRE(omarchy::boundary_decision(carried, {&head_read, 1}, {}, false) ==
+            BoundaryDecision::Skip);
+    carried.add_read(head_read);
+    TrackedRange probe_b{rng(b, 0, 64)};
+    TrackedRange probe_c{rng(c, 0, 64)};
+    CHECK(carried.needs_barrier({&probe_b, 1}, {}));
+    CHECK(carried.needs_barrier({}, {&probe_c, 1}));
+  }
+
+  // T4: the carried set after a real boundary BARRIER is cleared down
+  // to the head's ranges: earlier closed-batch ranges no longer hit.
+  {
+    DependencyTracker carried;
+    carried.add_write(rng(b, 0, 64));
+    TrackedRange head_read{rng(b, 0, 64)};
+    REQUIRE(omarchy::boundary_decision(carried, {&head_read, 1}, {}, false) ==
+            BoundaryDecision::Barrier);
+    carried.clear();
+    carried.add_read(head_read);
+    TrackedRange closed_b{rng(b, 128, 192)};
+    TrackedRange war_b{rng(b, 0, 64)};
+    CHECK_FALSE(carried.needs_barrier({&closed_b, 1}, {}));
+    CHECK(carried.needs_barrier({}, {&war_b, 1}));
+  }
+
+  // T5: tracked_accesses() counts every add, resets on clear, and the
+  // budget crossing forces the boundary barrier even for disjoint head
+  // ranges.
+  {
+    DependencyTracker carried;
+    CHECK(carried.tracked_accesses() == 0u);
+    carried.add_write(rng(b, 0, 64));
+    carried.add_read(rng(c, 0, 64));
+    CHECK(carried.tracked_accesses() == 2u);
+    carried.clear();
+    CHECK(carried.tracked_accesses() == 0u);
+    for (uint32_t i = 0; i < omarchy::kBoundaryTrackerAccessBudget; ++i) {
+      carried.add_write(rng(b, i * 8, i * 8 + 8));
+    }
+    CHECK(carried.tracked_accesses() >= omarchy::kBoundaryTrackerAccessBudget);
+    TrackedRange disjoint{rng(c, 0, 64)};
+    CHECK(omarchy::boundary_decision(carried, {&disjoint, 1}, {}, true) ==
+          BoundaryDecision::Barrier);
+    CHECK(omarchy::boundary_decision(carried, {&disjoint, 1}, {}, false) ==
+          BoundaryDecision::Skip);
+  }
 }

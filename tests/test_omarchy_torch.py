@@ -73,6 +73,54 @@ class TestOmarchyTorchBackend(unittest.TestCase):
                     torch.allclose(got, r, atol=1e-5, rtol=1e-5),
                     (ns_shape, tag, float((got - r).abs().max())))
 
+    def test_predicates_sign_compare(self):
+        """Predicate/sign/compare family in the wheel backend: heaviside's
+        a==0 -> values contract, copysign's IEEE sign bit (incl -0.0 via
+        1/x since the wheel has no mx.signbit), nan_to_num's largest-finite
+        defaults, isin as broadcast-eq + any (static output shape)."""
+        import mlx.core as mx
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(0)
+        np = __import__("numpy")
+
+        def to_mx(args):
+            return tuple(
+                mx.array(a.numpy()) if isinstance(a, torch.Tensor) else a
+                for a in args)
+
+        zpm = torch.tensor([-0.0, 0.0, 1.5, -2.5])
+        nans = torch.tensor([float("nan"), 1.0, float("inf"),
+                             float("-inf"), -0.0])
+        x23 = torch.randn(2, 3)
+        cases = [
+            ("heaviside", torch.ops.aten.heaviside.default,
+             (zpm, torch.tensor([-1.0, 5.0, 7.0, -3.0])), {}),
+            ("copysign", torch.ops.aten.copysign.Tensor, (x23, -x23), {}),
+            ("copysign", torch.ops.aten.copysign.Tensor, (x23[:, :1], zpm), {}),
+            ("copysign", torch.ops.aten.copysign.Scalar, (x23, -1.5), {}),
+            ("signbit", torch.ops.aten.signbit.default, (zpm,), {}),
+            ("isreal", torch.ops.aten.isreal.default, (x23,), {}),
+            ("isin", torch.ops.aten.isin.Tensor_Tensor, (x23, torch.randn(5)), {}),
+            ("isin", torch.ops.aten.isin.Tensor_Tensor, (x23, torch.randn(4)),
+             {"invert": True}),
+            ("isin", torch.ops.aten.isin.Tensor_Scalar, (x23, 0.5), {}),
+            ("isclose", torch.ops.aten.isclose.default, (nans, nans),
+             {"equal_nan": True}),
+            ("nan_to_num", torch.ops.aten.nan_to_num.default, (nans,), {}),
+            ("nan_to_num", torch.ops.aten.nan_to_num.default, (nans,),
+             {"nan": 5.0, "posinf": 9.0, "neginf": -9.0}),
+        ]
+        for name, aten_fn, args, kwargs in cases:
+            ref = aten_fn(*args, **kwargs).numpy()
+            got = np.array(ATEN_TABLE[name](*to_mx(args), **kwargs))
+            self.assertTrue(np.array_equal(got, ref), (name, kwargs, got))
+        got = np.array(ATEN_TABLE["allclose"](*to_mx((x23, x23))))
+        self.assertTrue(bool(got) == torch.ops.aten.allclose.default(x23, x23))
+        torch.manual_seed(1)
+
     def test_log1p_expm1_logaddexp(self):
         """PT-AL-f: the wheel backend lowers aten.log1p, aten.expm1 and
         aten.logaddexp with fp32/bf16 parity against the aten CPU ops,
@@ -92,6 +140,7 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         cases = [
             ("log1p", torch.ops.aten.log1p.default, (x,)),
             ("expm1", torch.ops.aten.expm1.default, (x,)),
+            ("expm1_", torch.ops.aten.expm1_.default, (x,)),
             ("logaddexp", torch.ops.aten.logaddexp.default, (x, y)),
         ]
         np = __import__("numpy")
@@ -99,12 +148,12 @@ class TestOmarchyTorchBackend(unittest.TestCase):
             lowering = ATEN_TABLE[name]
             for dtype in (torch.float32, torch.bfloat16):
                 targs = [a.to(dtype) for a in args]
-                ref = aten_fn(*targs)
                 margs = [
                     mx.array(a.float().numpy()).astype(
                         mx.float32 if dtype == torch.float32 else mx.bfloat16)
                     for a in targs
                 ]
+                ref = aten_fn(*targs)
                 got = torch.from_numpy(
                     np.array(lowering(*margs).astype(mx.float32)))
                 tol = dict(atol=1e-6, rtol=1e-5) if dtype == torch.float32 \
@@ -112,6 +161,181 @@ class TestOmarchyTorchBackend(unittest.TestCase):
                 self.assertTrue(
                     torch.allclose(got, ref.float(), **tol),
                     (name, dtype, float((got - ref.float()).abs().max())))
+        torch.manual_seed(1)
+
+    def test_pixel_onehot(self):
+        """Q-64: the wheel backend lowers aten.pixel_shuffle,
+        aten.pixel_unshuffle and aten.one_hot — fp32 parity against the
+        torch ops, including r=1 shuffle identity, inferred class count
+        and out-of-range all-zero rows."""
+    def test_scatter_family(self):
+        """Q-62: the wheel backend lowers the scatter family —
+        aten.scatter(.value, +_), aten.scatter_add(+_) and aten.take —
+        with fp32 parity against the aten CPU ops, including duplicate
+        index accumulation and the scalar .value path."""
+        import mlx.core as mx
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(13)
+        np = __import__("numpy")
+        x = torch.randn(2, 12, 3, 5)
+        y = torch.randn(2, 3, 8, 8)
+        cases = [
+            ("pixel_shuffle", ATEN_TABLE["pixel_shuffle"](
+                mx.array(x.numpy()), 2), torch.pixel_shuffle(x, 2)),
+            ("pixel_shuffle", ATEN_TABLE["pixel_shuffle"](
+                mx.array(x[:, :3].numpy()), 1), torch.pixel_shuffle(x[:, :3], 1)),
+            ("pixel_unshuffle", ATEN_TABLE["pixel_unshuffle"](
+                mx.array(y.numpy()), 2), torch.pixel_unshuffle(y, 2)),
+            ("pixel_unshuffle", ATEN_TABLE["pixel_unshuffle"](
+                mx.array(y.numpy()), 4), torch.pixel_unshuffle(y, 4)),
+        ]
+        for name, got, ref in cases:
+            got = torch.from_numpy(np.array(got))
+            self.assertEqual(tuple(got.shape), tuple(ref.shape), name)
+            self.assertTrue(torch.allclose(got.float(), ref.float(),
+                                           atol=1e-5), name)
+        c = torch.tensor([0, 1, 3, 2])
+        got = torch.from_numpy(np.array(
+            ATEN_TABLE["one_hot"](mx.array(c.numpy()), 5)))
+        self.assertTrue(torch.equal(got,
+                                    torch.nn.functional.one_hot(c, 5)))
+        got = torch.from_numpy(np.array(
+            ATEN_TABLE["one_hot"](mx.array(c.numpy()))))
+        self.assertTrue(torch.equal(got, torch.nn.functional.one_hot(c)))
+        got = np.array(ATEN_TABLE["one_hot"](mx.array([4]), 3))
+        self.assertTrue((got == 0).all(), got)
+        torch.manual_seed(11)
+        np = __import__("numpy")
+        base = torch.randn(3, 4)
+        src = torch.randn(3, 3)
+        idx = torch.tensor([[0, 2, 1], [3, 0, 2], [1, 1, 3]])
+        m = mx.array(base.numpy())
+        mi = mx.array(idx.numpy())
+        ms = mx.array(src.numpy())
+        cases = [
+            ("scatter", ATEN_TABLE["scatter"](m, 1, mi, ms),
+             torch.scatter(base, 1, idx, src)),
+            ("scatter", ATEN_TABLE["scatter"](
+                m, 0, mx.array([[0, 2, 1], [2, 0, 2], [1, 1, 0]]), ms),
+             torch.scatter(base, 0,
+                           torch.tensor([[0, 2, 1], [2, 0, 2], [1, 1, 0]]),
+                           src)),
+            ("scatter", ATEN_TABLE["scatter"](m, 1, mi, 9.5),
+             torch.ops.aten.scatter.value(base, 1, idx, 9.5)),
+            ("scatter_", ATEN_TABLE["scatter_"](m, 1, mi, ms),
+             torch.scatter(base.clone(), 1, idx, src)),
+            ("scatter_add", ATEN_TABLE["scatter_add"](m, 1, mi, ms),
+             torch.scatter_add(base, 1, idx, src)),
+            ("scatter_add_", ATEN_TABLE["scatter_add_"](m, 1, mi, ms),
+             torch.scatter_add(base.clone(), 1, idx, src)),
+            ("take", ATEN_TABLE["take"](m, mx.array([0, 5, 11])),
+             torch.take(base, torch.tensor([0, 5, 11]))),
+        ]
+        for name, got, ref in cases:
+            got = torch.from_numpy(np.array(got))
+            self.assertTrue(torch.allclose(got.float(), ref.float(),
+                                           atol=1e-5), (name, got, ref))
+        # duplicate indices accumulate every hit under scatter_add.
+        dup = torch.tensor([[0, 0, 0]])
+        dup_src = torch.tensor([[1.0, 2.0, 4.0]])
+        got = torch.from_numpy(np.array(ATEN_TABLE["scatter_add"](
+            mx.array(base[:1].numpy()), 1, mx.array(dup.numpy()),
+            mx.array(dup_src.numpy()))))
+        ref = torch.scatter_add(base[:1], 1, dup, dup_src)
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5), (got, ref))
+
+    def test_unfold_last_dim(self):
+        """PT-IM-b: aten.unfold lowers via gather + transpose — fp32 parity
+        against the aten CPU op on the last dimension."""
+        lowering = ATEN_TABLE["unfold"]
+        for shape, dim, size, step in [((2, 3, 10), 2, 4, 2), ((4, 10), 1, 3, 1),
+                                       ((2, 3, 12), 2, 5, 3)]:
+            x = torch.randn(*shape)
+            ref = x.unfold(dim, size, step)
+            mine = lowering(mx.array(x.numpy()), dim, size, step)
+            got = torch.from_numpy(__import__("numpy").array(mine))
+            self.assertTrue(got.shape == ref.shape, (shape, got.shape, ref.shape))
+            self.assertTrue(torch.allclose(got.float(), ref.float(), atol=0, rtol=0),
+                            (shape, float((got - ref).abs().max())))
+
+    def test_unfold_non_last_dim(self):
+        """PT-IM-b: unfold on a non-last dimension moves the window dim to
+        the end per the aten spec."""
+        import mlx.core as mx
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(2)
+        lowering = ATEN_TABLE["unfold"]
+        x = torch.randn(2, 4, 6)
+        ref = x.unfold(1, 3, 2)
+        mine = lowering(mx.array(x.numpy()), 1, 3, 2)
+        got = torch.from_numpy(__import__("numpy").array(mine))
+        self.assertTrue(got.shape == ref.shape, (got.shape, ref.shape))
+        self.assertTrue(torch.allclose(got.float(), ref.float(), atol=0, rtol=0))
+
+    def test_fold_non_overlapping(self):
+        """PT-IM-b: aten.fold with stride == kernel is reshape/transpose —
+        fp32 parity against the aten CPU op, and the fold(unfold(x)) round
+        trip is exact."""
+        import mlx.core as mx
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(3)
+        fold = ATEN_TABLE["fold"]
+        unfold = ATEN_TABLE["unfold"]
+        x = torch.randn(2, 9, 1)  # [N, C*k, L] for C=3, k=3x3, stride=3x3: L=1
+        ref = torch.nn.functional.fold(
+            x, output_size=(3, 3), kernel_size=(3, 3))
+        mine = fold(mx.array(x.numpy()), (3, 3), (3, 3))
+        got = torch.from_numpy(__import__("numpy").array(mine))
+        self.assertTrue(got.shape == ref.shape, (got.shape, ref.shape))
+        self.assertTrue(torch.allclose(got.float(), ref.float(), atol=1e-5, rtol=1e-5))
+
+    def test_fold_overlapping_sums(self):
+        """PT-IM-b: aten.fold with stride < kernel SUMS overlapping windows —
+        fp32 parity against the aten CPU op."""
+        import mlx.core as mx
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(4)
+        fold = ATEN_TABLE["fold"]
+        x = torch.randn(2, 12, 16)  # [N, C*k, L] for C=3, k=2x2, L=16
+        ref = torch.nn.functional.fold(
+            x, output_size=(5, 5), kernel_size=(2, 2), stride=(1, 1))
+        mine = fold(mx.array(x.numpy()), (5, 5), (2, 2), (1, 1), (0, 0))
+        got = torch.from_numpy(__import__("numpy").array(mine))
+        self.assertTrue(got.shape == ref.shape, (got.shape, ref.shape))
+        self.assertTrue(torch.allclose(got.float(), ref.float(), atol=1e-5, rtol=1e-5),
+                        float((got - ref).abs().max()))
+
+    def test_fold_strided_multi_block(self):
+        """PT-IM-b re-review: the strided-placement path with multiple
+        blocks per axis (stride < output span, L > 1) — fp32 parity vs the
+        aten CPU op. Pins the bug where blocks stacked at stride 1."""
+        import mlx.core as mx
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(9)
+        fold = ATEN_TABLE["fold"]
+        x = torch.randn(2, 12, 4)  # [N, C*4, L] for C=3, k=2x2, L=4
+        ref = torch.nn.functional.fold(
+            x, output_size=(8, 8), kernel_size=(2, 2), stride=(2, 2))
+        mine = fold(mx.array(x.numpy()), (8, 8), (2, 2), (1, 1), (0, 0), (2, 2))
+        got = torch.from_numpy(__import__("numpy").array(mine))
+        self.assertTrue(got.shape == ref.shape, (got.shape, ref.shape))
+        self.assertTrue(torch.allclose(got.float(), ref.float(), atol=1e-5, rtol=1e-5),
+                        float((got - ref).abs().max()))
 
 
     def test_searchsorted_bucketize_parity(self):
@@ -147,6 +371,37 @@ class TestOmarchyTorchBackend(unittest.TestCase):
             got32 = torch.from_numpy(np.array(ss(mseq, mvals, out_int32=True)))
             self.assertEqual(got32.dtype, torch.int32)
             self.assertTrue(torch.equal(got32, ref32), (seq, vals, got32, ref32))
+
+    def test_bincount_parity(self):
+        """PT-IDX-b: the wheel backend lowers aten.bincount — int64 counts,
+        minlength growing/shrinking the output, and the fp32 weights leg —
+        all vs torch CPU."""
+        import numpy as np
+        import mlx.core as mx
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        bc = ATEN_TABLE["bincount"]
+        idx = torch.tensor([0, 1, 1, 4, 4, 4, 7])
+        for minlen in (0, 5, 8, 12):
+            ref = torch.bincount(idx, minlength=minlen)
+            got = torch.from_numpy(np.array(
+                bc(mx.array(idx.numpy()), minlength=minlen)))
+            self.assertEqual(got.dtype, torch.int64)
+            self.assertTrue(torch.equal(got, ref), (minlen, got, ref))
+        # weights leg: output takes the weights dtype, scatter-add semantics
+        for w in (torch.tensor([0.5, 1.0, 2.0, 3.0, 1.5, 0.25, 4.0]),
+                  torch.tensor([1, 2, 3, 4, 5, 6, 7])):
+            ref = torch.bincount(idx, weights=w)
+            got = torch.from_numpy(np.array(
+                bc(mx.array(idx.numpy()), mx.array(w.numpy()))))
+            self.assertEqual(got.dtype, w.dtype)
+            self.assertTrue(torch.equal(got, ref), (w.dtype, got, ref))
+        # empty input -> zeros(minlength)
+        ref = torch.bincount(torch.tensor([], dtype=torch.int64), minlength=6)
+        got = torch.from_numpy(np.array(bc(mx.zeros((0,), dtype=mx.int64), minlength=6)))
+        self.assertTrue(torch.equal(got, ref), (got, ref))
 
 
 
@@ -184,7 +439,7 @@ class TestOmarchyTorchBackend(unittest.TestCase):
                     torch.allclose(got, ref.float(), atol=tol, rtol=tol),
                     (name, dtype, float((got - ref.float()).abs().max())))
 
-    def test_im2col_col2im_parity(self):
+    def test_im2col_col2im_parity_direct(self):
         """PT-IM-a: the explicit im2col path — fp32 parity vs the aten CPU ops
         across stride/padding/dilation, then col2im round-trip."""
         import mlx.core as mx
@@ -217,6 +472,48 @@ class TestOmarchyTorchBackend(unittest.TestCase):
             self.assertTrue(mx.allclose(back, mx.array(want_back.numpy()), atol=0, rtol=0),
                             (case, back.shape))
 
+    def test_softplus_mish(self):
+        """PT-AL-c: aten.softplus (with the threshold edge at the defaults
+        and at beta=2/threshold=10) and aten.mish lower in the wheel
+        backend — fp32 and bf16 parity against torch."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        x = torch.tensor([[-4.0, -1.0, 0.0], [0.001, 1.0, 5.0]])
+        edge = torch.tensor([[19.5, 20.0], [20.5, 21.0]])      # beta*x == 20
+        edge_b = torch.tensor([[4.5, 5.0], [5.5, 6.0]])        # beta*x == 10
+        m = torch.tensor([[-5.0, -1.0], [0.0, 3.0]])
+        F = torch.nn.functional
+        cases = [
+            ("softplus", (x,), {}, F.softplus(x)),
+            ("softplus", (edge,), {}, F.softplus(edge)),
+            ("softplus", (edge_b,), {"beta": 2, "threshold": 10},
+             F.softplus(edge_b, beta=2, threshold=10)),
+            ("softplus", (x,), {"beta": 0.5, "threshold": 40},
+             F.softplus(x, beta=0.5, threshold=40)),
+            ("mish", (m,), {}, F.mish(m)),
+        ]
+        for name, ins, kw, ref in cases:
+            lowering = ATEN_TABLE[name]
+            for dtype, tol in ((torch.float32, 1e-5),
+                               (torch.bfloat16, 2e-2)):
+                mins = tuple(
+                    (mx.array(t.float().numpy()).astype(mx.bfloat16)
+                     if dtype == torch.bfloat16 else mx.array(t.numpy()))
+                    if torch.is_tensor(t) else t for t in ins)
+                got = torch.from_numpy(
+                    np.array(lowering(*mins, **kw).astype(mx.float32)))
+                self.assertTrue(
+                    torch.allclose(got, ref.float(), atol=tol, rtol=tol),
+                    (name, kw, dtype, float((got - ref.float()).abs().max())))
+        # the threshold edge moves with beta: at x == threshold/beta the
+        # log branch still serves (strictly-greater comparison)
+        at_edge = ATEN_TABLE["softplus"](mx.array(10.0), beta=2, threshold=10)
+        ref = F.softplus(torch.tensor(10.0), beta=2, threshold=10)
+        self.assertAlmostEqual(float(np.array(at_edge)), float(ref), places=4)
 
     def test_glu_parity(self):
         """PT-AL-d: aten.glu lowers in the wheel backend — fp32 and
@@ -291,6 +588,379 @@ class TestOmarchyTorchBackend(unittest.TestCase):
                     torch.allclose(got, ref.float(), atol=tol, rtol=tol),
                     (name, ins[1:], dtype,
                      float((got - ref.float()).abs().max())))
+
+    def test_reciprocal_frac_parity(self):
+        """PT-AL-e: aten.reciprocal/frac lower in the wheel backend —
+        fp32 and bf16 parity incl. the sign-kept frac contract and the
+        in-place aten aliases."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        x = torch.tensor([[-2.3, -0.7, -0.5, 0.0], [0.25, 1.9, 8.0, -4.0]])
+        cases = [
+            ("reciprocal", torch.reciprocal(x)),
+            ("frac", torch.frac(x)),
+            ("reciprocal_", torch.reciprocal(x)),
+            ("frac_", torch.frac(x)),
+        ]
+        for name, ref in cases:
+            lowering = ATEN_TABLE[name]
+            for dtype, tol in ((torch.float32, 1e-5),
+                               (torch.bfloat16, 2e-2)):
+                m = (mx.array(x.float().numpy()).astype(mx.bfloat16)
+                     if dtype == torch.bfloat16 else mx.array(x.numpy()))
+                got = torch.from_numpy(
+                    np.array(lowering(m).astype(mx.float32)))
+                self.assertTrue(
+                    torch.allclose(got, ref.float(), atol=tol, rtol=tol),
+                    (name, dtype,
+                     float((got - ref.float()).abs().max())))
+        # frac keeps x's sign: -0.3, not the floor form's +0.7.
+        got = np.array(ATEN_TABLE["frac"](mx.array([-2.3])))
+        self.assertTrue(abs(float(got[0]) - (-0.3)) < 1e-6, got)
+
+    def test_linalg_norm_parity(self):
+        """PT-NORM-b: linalg_vector_norm/linalg_norm lower in the wheel
+        backend — fp32 and bf16 parity vs torch across ord=1/2/inf, dims,
+        keepdim, dtype cast; plus the aten.norm inf/-inf pin."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        x = torch.randn(3, 4)
+        x3 = torch.randn(2, 3, 4)
+        cases = [
+            ("linalg_vector_norm", torch.linalg.vector_norm, (x,), {}),
+            ("linalg_vector_norm", torch.linalg.vector_norm, (x,),
+             {"ord": 1.0}),
+            ("linalg_vector_norm", torch.linalg.vector_norm, (x,),
+             {"ord": float("inf"), "dim": [1]}),
+            ("linalg_vector_norm", torch.linalg.vector_norm, (x3,),
+             {"ord": 0.5, "dim": [1, 2], "keepdim": True}),
+            ("linalg_vector_norm", torch.linalg.vector_norm, (x,),
+             {"dtype": torch.float64}),
+            ("linalg_norm", torch.linalg.norm, (x,), {}),
+            ("linalg_norm", torch.linalg.norm, (x,),
+             {"ord": float("-inf"), "dim": [0]}),
+            ("linalg_norm", torch.linalg.norm, (x3,),
+             {"ord": 2.0, "dim": [2]}),
+        ]
+        for name, fn, ins, kw in cases:
+            lowering = ATEN_TABLE[name]
+            for dtype, tol in ((torch.float32, 1e-5),
+                               (torch.bfloat16, 2e-2)):
+                mins = tuple(
+                    (mx.array(t.float().numpy()).astype(mx.bfloat16)
+                     if dtype == torch.bfloat16 else mx.array(t.numpy()))
+                    for t in ins)
+                ref = fn(*[t.to(dtype) for t in ins], **kw)
+                got = torch.from_numpy(
+                    np.array(lowering(*mins, **kw).astype(mx.float32)))
+                self.assertTrue(
+                    torch.allclose(got, ref.float(), atol=tol, rtol=tol),
+                    (name, kw, dtype,
+                     float((got - ref.float()).abs().max())))
+        m = mx.array(x.numpy())
+        for p, ref in ((float("inf"), torch.norm(x, float("inf"))),
+                       (float("-inf"), torch.norm(x, float("-inf")))):
+            got = float(np.array(ATEN_TABLE["norm"](m, p)))
+            self.assertTrue(abs(got - float(ref)) < 1e-5, (p, got))
+
+
+
+    def test_logsumexp_parity(self):
+        """PT-AL-g: aten.logsumexp lowers in the wheel backend — parity
+        vs torch.logsumexp across single/multi dim, keepdim, negative
+        dim, bf16, and large-logit stability."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        x2 = torch.randn(3, 4)
+        x3 = torch.randn(2, 3, 4)
+        cases = [
+            ((x2,), {"dim": [0]}, 1e-5),
+            ((x2,), {"dim": [0, 1]}, 1e-5),
+            ((x3,), {"dim": [2]}, 1e-5),
+            ((x3,), {"dim": [0, 2], "keepdim": True}, 1e-5),
+            ((x2,), {"dim": [-1]}, 1e-5),
+            ((x2.bfloat16(),), {"dim": [1]}, 1e-2),
+            ((x2 + 1e4,), {"dim": [1]}, 1e-5),
+        ]
+        for ins, kw, tol in cases:
+            ref = torch.logsumexp(*ins, **kw)
+            mins = tuple(
+                (mx.array(t.float().numpy()).astype(mx.bfloat16)
+                 if t.dtype == torch.bfloat16 else mx.array(t.numpy()))
+                for t in ins)
+            got = torch.from_numpy(
+                np.array(ATEN_TABLE["logsumexp"](*mins, **kw)
+                         .astype(mx.float32)))
+            self.assertTrue(
+                torch.allclose(got, ref.float(), atol=tol, rtol=tol),
+                (kw, float((got - ref.float()).abs().max())))
+
+
+    def test_im2col_col2im_parity(self):
+        """PT-IM-a: aten.im2col + aten.col2im lower in the wheel
+        backend — fp32 parity vs torch across kernel/stride/dilation/
+        padding combos, including overlap summation."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(0)
+        x = torch.randn(2, 3, 8, 9)
+        a = torch.ops.aten
+        for ks, dl, pd, st in [((3, 3), (1, 1), (1, 1), (1, 1)),
+                               ((2, 3), (1, 1), (0, 0), (2, 2)),
+                               ((3, 2), (2, 1), (1, 0), (2, 1)),
+                               ((3, 3), (1, 1), (2, 2), (4, 4)),
+                               ((1, 1), (1, 1), (3, 3), (1, 1))]:
+            mxin = mx.array(x.numpy())
+            ref = a.im2col.default(x, list(ks), list(dl), list(pd), list(st))
+            got = np.array(ATEN_TABLE["im2col"](
+                mxin, list(ks), list(dl), list(pd), list(st)))
+            self.assertTrue(
+                np.allclose(got, ref.numpy(), atol=1e-5),
+                ("im2col", ks, dl, pd, st,
+                 float(abs(got - ref.numpy()).max())))
+            ref2 = a.col2im.default(
+                ref, [8, 9], list(ks), list(dl), list(pd), list(st))
+            got2 = np.array(ATEN_TABLE["col2im"](
+                mx.array(got), [8, 9], list(ks), list(dl), list(pd), list(st)))
+            self.assertTrue(
+                np.allclose(got2, ref2.numpy(), atol=1e-5),
+                ("col2im", ks, dl, pd, st,
+                 float(abs(got2 - ref2.numpy()).max())))
+
+
+    def test_pdist_cdist_parity(self):
+        """PT-PAIR-a: aten.pdist + aten.cdist lower in the wheel
+        backend — parity vs torch across p=0.5/1/2/inf and batched
+        inputs."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        a = torch.randn(5, 3)
+        b = torch.randn(4, 3)
+        ab = torch.randn(2, 5, 3)
+        bb = torch.randn(2, 4, 3)
+        cases = [
+            ("cdist", (a, b), {}, torch.cdist(a, b)),
+            ("cdist", (a, b), {"p": 1.0}, torch.cdist(a, b, p=1.0)),
+            ("cdist", (a, b), {"p": 0.5}, torch.cdist(a, b, p=0.5)),
+            ("cdist", (a, b), {"p": float("inf")},
+             torch.cdist(a, b, p=float("inf"))),
+            ("cdist", (ab, bb), {}, torch.cdist(ab, bb)),
+            ("pdist", (a,), {}, torch.pdist(a)),
+            ("pdist", (a,), {"p": 1.0}, torch.pdist(a, p=1.0)),
+            ("pdist", (a,), {"p": float("inf")},
+             torch.pdist(a, p=float("inf"))),
+        ]
+        for name, ins, kw, ref in cases:
+            mins = tuple(mx.array(t.numpy()) for t in ins)
+            got = torch.from_numpy(
+                np.array(ATEN_TABLE[name](*mins, **kw).astype(mx.float32)))
+            self.assertTrue(
+                torch.allclose(got, ref.float(), atol=1e-5, rtol=1e-5),
+                (name, kw, float((got - ref.float()).abs().max())))
+
+    def test_flip_rot90_parity(self):
+        """PT-Q11: aten.flip + aten.rot90 lower in the wheel backend —
+        parity vs torch across dims lists, negative dims, k mod 4
+        (including negative k), non-default dims planes, and bf16."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(0)
+        x2 = torch.randn(3, 5)
+        x3 = torch.randn(2, 3, 4)
+        cases = [
+            ("flip", (x2, [0]), {}, torch.flip(x2, [0])),
+            ("flip", (x2, [0, 1]), {}, torch.flip(x2, [0, 1])),
+            ("flip", (x3, [-1]), {}, torch.flip(x3, [-1])),
+            ("flip", (x2.bfloat16(), [1]), {}, torch.flip(x2.bfloat16(), [1])),
+            ("rot90", (x2,), {"k": 1}, torch.rot90(x2, 1)),
+            ("rot90", (x2,), {"k": 2}, torch.rot90(x2, 2)),
+            ("rot90", (x2,), {"k": 3}, torch.rot90(x2, 3)),
+            ("rot90", (x2,), {"k": 4}, torch.rot90(x2, 4)),
+            ("rot90", (x2,), {"k": -1}, torch.rot90(x2, -1)),
+            ("rot90", (x3,), {"k": 1, "dims": [1, 2]}, torch.rot90(x3, 1, [1, 2])),
+            ("rot90", (x3,), {"k": 3, "dims": [-1, -2]}, torch.rot90(x3, 3, [-1, -2])),
+            ("rot90", (x2.bfloat16(),), {"k": 1}, torch.rot90(x2.bfloat16(), 1)),
+        ]
+        for name, ins, kw, ref in cases:
+            mins = tuple(
+                (mx.array(t.float().numpy()).astype(mx.bfloat16)
+                 if torch.is_tensor(t) and t.dtype == torch.bfloat16
+                 else mx.array(t.numpy()) if torch.is_tensor(t) else t)
+                for t in ins)
+            got = torch.from_numpy(
+                np.array(ATEN_TABLE[name](*mins, **kw).astype(mx.float32)))
+            tol = 2e-2 if ins[0].dtype == torch.bfloat16 else 1e-5
+            self.assertTrue(
+                torch.allclose(got, ref.float(), atol=tol, rtol=tol),
+                (name, kw, float((got - ref.float()).abs().max())))
+
+    def test_mode_kthvalue_parity(self):
+        """PT-PAIR-b: aten.mode + aten.kthvalue lower in the wheel
+        backend — fp32/int64 value parity vs torch, and the index
+        contract (the returned index points at a position holding the
+        returned value; torch CPU's own quickselect indices do not
+        always satisfy it, so equality is checked on int64 mode where
+        torch's contract is stable)."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        # --- mode: fp32 with duplicates, tie toward smallest modal value
+        x = np.random.RandomState(1).randn(4, 9).astype(np.float32)
+        x[0, 0] = x[0, 1] = x[0, 2] = 0.5
+        x[1, :] = [1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0]
+        for dim in (1, 0, -1):
+            vals, idx = ATEN_TABLE["mode"](mx.array(x), dim)
+            tv, ti = torch.mode(torch.tensor(x), dim)
+            self.assertTrue(np.allclose(np.array(vals), tv.numpy()),
+                            (dim, np.array(vals), tv.numpy()))
+            held = np.take_along_axis(
+                x, np.array(idx).reshape(
+                    [x.shape[i] if i != dim % x.ndim else 1
+                     for i in range(x.ndim)]), axis=dim % x.ndim)
+            self.assertTrue(np.array_equal(
+                held.reshape(-1), tv.reshape(-1).numpy()),
+                (dim, held.reshape(-1)))
+        # mode int64: values and indices match torch exactly
+        xi = np.random.RandomState(2).randint(0, 4, size=(3, 11)).astype(np.int64)
+        vi, ii = ATEN_TABLE["mode"](mx.array(xi), 1)
+        tvi, tii = torch.mode(torch.tensor(xi), 1)
+        self.assertTrue(np.array_equal(np.array(vi), tvi.numpy()))
+        self.assertTrue(np.array_equal(np.array(ii), tii.numpy()))
+        # mode 1-D, keepdim both ways
+        x1 = np.array([7, 7, 7, 1, 2], dtype=np.int64)
+        v1, i1 = ATEN_TABLE["mode"](mx.array(x1), keepdim=True)
+        tv1, ti1 = torch.mode(torch.tensor(x1), keepdim=True)
+        self.assertEqual(np.array(v1).shape, tuple(tv1.shape))
+        self.assertTrue(np.array_equal(np.array(v1), tv1.numpy()))
+        # mode 2-D keepdim=True: shape (4,1), values + index contract
+        vk, ik = ATEN_TABLE["mode"](mx.array(x), 1, keepdim=True)
+        tvk, tik = torch.mode(torch.tensor(x), 1, keepdim=True)
+        self.assertEqual(np.array(vk).shape, tuple(tvk.shape))
+        self.assertEqual(tuple(np.array(vk).shape), (4, 1))
+        self.assertTrue(np.array_equal(np.array(vk), tvk.numpy()))
+        held_k = np.take_along_axis(x, np.array(ik), axis=1)
+        self.assertTrue(np.array_equal(held_k, tvk.numpy()))
+
+        # --- kthvalue: fp32 distinct + int64 duplicates
+        for dt in (np.float32, np.int64):
+            rng = np.random.RandomState(3)
+            xk = (rng.randn(4, 9) if dt is np.float32
+                  else rng.randint(0, 4, size=(4, 9))).astype(dt)
+            for k, dim in ((1, 1), (3, 1), (5, -1), (2, 0)):
+                vals, idx = ATEN_TABLE["kthvalue"](mx.array(xk), k, dim)
+                tv, ti = torch.kthvalue(torch.tensor(xk), k, dim)
+                self.assertTrue(np.array_equal(np.array(vals), tv.numpy()),
+                                (dt, k, dim, np.array(vals), tv.numpy()))
+                # index contract: element at the returned index == value
+                deff = dim % xk.ndim
+                gax = np.array(idx).reshape(
+                    [xk.shape[i] if i != deff else 1
+                     for i in range(xk.ndim)])
+                held = np.take_along_axis(xk, gax, axis=deff)
+                self.assertTrue(np.array_equal(
+                    held.reshape(-1), np.array(vals).reshape(-1)),
+                    (dt, k, dim))
+        # kthvalue 1-D + keepdim
+        xk1 = np.array([9, 4, 7, 1, 8, 2], dtype=np.int64)
+        vk1, ik1 = ATEN_TABLE["kthvalue"](mx.array(xk1), 3, 0, keepdim=True)
+        tvk1, tik1 = torch.kthvalue(torch.tensor(xk1), 3, 0, keepdim=True)
+        self.assertEqual(np.array(vk1).shape, tuple(tvk1.shape))
+        self.assertTrue(np.array_equal(np.array(vk1), tvk1.numpy()))
+        self.assertEqual(int(xk1[int(np.array(ik1)[0])]),
+                         int(np.array(vk1)[0]))
+        # kthvalue 2-D keepdim=True: shape (4,1), values + index contract
+        xk2 = np.random.RandomState(4).randint(0, 4, size=(4, 9)).astype(np.int64)
+        vk2, ik2 = ATEN_TABLE["kthvalue"](mx.array(xk2), 3, 1, keepdim=True)
+        tvk2, tik2 = torch.kthvalue(torch.tensor(xk2), 3, 1, keepdim=True)
+        self.assertEqual(np.array(vk2).shape, tuple(tvk2.shape))
+        self.assertEqual(tuple(np.array(vk2).shape), (4, 1))
+        self.assertTrue(np.array_equal(np.array(vk2), tvk2.numpy()))
+        held_k2 = np.take_along_axis(xk2, np.array(ik2), axis=1)
+        self.assertTrue(np.array_equal(held_k2, tvk2.numpy()))
+
+
+
+
+
+    def test_nan_ops_parity(self):
+        """Q-13: the wheel backend lowers aten.nan_to_num, aten.nansum and
+        aten.nanmean — nan/posinf/neginf defaults and custom values,
+        integer input as a no-op, and the dtype output cast — with parity
+        against the aten CPU ops."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        x = torch.tensor([[1.0, float("nan"), float("inf")],
+                          [float("-inf"), float("nan"), 4.0]])
+        for kw in ({}, {"nan": -1.0}, {"posinf": 99.0, "neginf": -99.0},
+                   {"nan": 0.0, "posinf": 5.0, "neginf": -5.0}):
+            ref = torch.nan_to_num(x, **kw)
+            got = torch.from_numpy(np.array(
+                ATEN_TABLE["nan_to_num"](mx.array(x.numpy()), **kw)
+                .astype(mx.float32)))
+            self.assertTrue(torch.equal(got, ref), kw)
+        # integer input is a no-op in torch (mx.finfo is float-only, so a
+        # hand-rolled implementation raised here and CPU-fell-back).
+        xi = torch.tensor([[1, 2], [3, -4]])
+        got = torch.from_numpy(np.array(
+            ATEN_TABLE["nan_to_num"](mx.array(xi.numpy())).astype(mx.int64)))
+        self.assertTrue(torch.equal(got, xi))
+        for dim, keep in ((None, False), (0, False), (1, True), (-1, False)):
+            kw = {} if dim is None else {"dim": dim, "keepdim": keep}
+            ref = torch.nansum(x, **kw)
+            got = np.array(ATEN_TABLE["nansum"](mx.array(x.numpy()), **kw)
+                           .astype(mx.float32))
+            self.assertTrue(
+                np.allclose(got, ref.numpy(), atol=1e-5, rtol=1e-5),
+                (dim, keep))
+            ref = torch.nanmean(x, **kw)
+            got = np.array(ATEN_TABLE["nanmean"](mx.array(x.numpy()), **kw)
+                           .astype(mx.float32))
+            self.assertTrue(
+                np.allclose(got, ref.numpy(), atol=1e-5, rtol=1e-5,
+                            equal_nan=True), (dim, keep))
+        # dtype is an output cast, like torch.
+        ref = torch.nansum(x, dtype=torch.float64)
+        got = ATEN_TABLE["nansum"](mx.array(x.numpy()), dtype=torch.float64)
+        self.assertTrue(np.allclose(np.array(got), ref.numpy(), atol=1e-9))
+        # all-NaN slice means NaN in torch.nanmean too.
+        allnan = torch.tensor([[float("nan"), float("nan")], [1.0, 2.0]])
+        ref = torch.nanmean(allnan, dim=1)
+        got = np.array(ATEN_TABLE["nanmean"](mx.array(allnan.numpy()), dim=1)
+                       .astype(mx.float32))
+        self.assertTrue(
+            np.allclose(got, ref.numpy(), atol=1e-5, rtol=1e-5,
+                        equal_nan=True))
 
 
 if __name__ == "__main__":
