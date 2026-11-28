@@ -150,6 +150,86 @@ def _ln_backward(gout, x, normalized_shape, mean, rstd, weight, bias, output_mas
             dw if (weight is not None and mask[1]) else z,
             db if (bias is not None and mask[2]) else z)
 
+
+
+def _unfold(x, dim, size, step):
+    """aten.unfold: gather size-window slices along dim at `step` intervals;
+    the aten view replaces dim d with n_windows and appends size last:
+    (s0..s_{d-1}, n_windows, s_{d+1}.., size)."""
+    d = dim if dim >= 0 else dim + x.ndim
+    length = x.shape[d]
+    if length < size:
+        raise RuntimeError(
+            f"unfold: requested size {size} exceeds dimension {d} length {length}")
+    if step <= 0:
+        raise RuntimeError(
+            f"unfold: step must be positive, got {step}")
+    n_windows = (length - size) // step + 1
+    idx = (mx.arange(n_windows) * step)[:, None] + mx.arange(size)[None, :]
+    idx = mx.asarray(idx, mx.int32)
+    gathered = mx.take(x, mx.reshape(idx, (-1,)), axis=d)
+    shape = list(x.shape)
+    gathered = mx.reshape(
+        gathered, shape[:d] + [n_windows, size] + shape[d + 1:])
+    # the aten view replaces dim d with n_windows and appends size last
+    nd = gathered.ndim
+    axes = [k for k in range(nd) if k != d + 1] + [d + 1]
+    return mx.transpose(gathered, axes)
+
+
+def _fold(x, output_size, kernel_size, dilation=(1, 1), padding=(0, 0), stride=(1, 1)):
+    """aten.fold (col2im): sum overlapping window elements back into the
+    output. Per kernel offset, zero-stuff the block to the strided layout
+    (concatenate/reshape, dense ops only) and dense read-modify-write the
+    clipped shifted window — exact for any stride/dilation/padding,
+    overlaps sum across kernel offsets."""
+    kh, kw = (kernel_size if isinstance(kernel_size, (list, tuple))
+              else (kernel_size, kernel_size))
+    dh, dw = (dilation if isinstance(dilation, (list, tuple))
+              else (dilation, dilation))
+    ph, pw = (padding if isinstance(padding, (list, tuple))
+              else (padding, padding))
+    sh, sw = (stride if isinstance(stride, (list, tuple))
+              else (stride, stride))
+    oh, ow = (output_size if isinstance(output_size, (list, tuple))
+              else (output_size, output_size))
+    n = x.shape[0]
+    c = x.shape[1] // (kh * kw)
+    irows = (oh + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+    icols = (ow + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+    x = mx.reshape(x, (n, c, kh, kw, irows, icols))
+    canvas = mx.zeros((n, c, oh, ow), x.dtype)
+    for i in range(kh):
+        for j in range(kw):
+            grid = x[:, :, i, j]
+            r = i * dh - ph
+            cl = j * dw - pw
+            # zero-stuff the grid to the strided layout: grid dims are
+            # (irows, icols); the stuffed slice window is in canvas coords
+            gc = mx.reshape(grid, (n, c, irows, icols, 1))
+            if sw > 1:
+                gc = mx.concatenate(
+                    [gc, mx.zeros((n, c, irows, icols, sw - 1), dtype=gc.dtype)],
+                    axis=4)
+            gc = mx.reshape(gc, (n, c, irows, icols * sw))
+            gr = mx.reshape(gc, (n, c, irows, 1, icols * sw))
+            if sh > 1:
+                gr = mx.concatenate(
+                    [gr, mx.zeros((n, c, irows, sh - 1, icols * sw), dtype=gr.dtype)],
+                    axis=3)
+            dense = mx.reshape(gr, (n, c, irows * sh, icols * sw))
+            r0, c0 = max(r, 0), max(cl, 0)
+            r1, c1 = min(r + irows * sh, oh), min(cl + icols * sw, ow)
+            if r1 <= r0 or c1 <= c0:
+                continue
+            cur = canvas[:, :, r0:r1, c0:c1]
+            vals = dense[:, :, r0 - r:r1 - r, c0 - cl:c1 - cl]
+            canvas = mx.slice_update(canvas, cur + vals,
+                                     mx.array((0, 0, r0, c0)),
+                                     mx.array((0, 1, 2, 3)))
+    return canvas
+
+
 def _expand(a, *s, **k):
     if len(s) == 1 and isinstance(s[0], (list, tuple)):
         s = tuple(s[0])
@@ -316,6 +396,100 @@ def _glu(a, dim=-1):
     f = a.astype(mx.float32) if a.dtype in (mx.bfloat16, mx.float16) else a
     lo, hi = mx.split(f, 2, axis=dim % a.ndim)
     return (lo * mx.sigmoid(hi)).astype(a.dtype)
+
+def _pixel_shuffle(a, upscale_factor):
+    # aten.pixel_shuffle(input, r): (N, C*r*r, H, W) -> (N, C, H*r, W*r)
+    # by moving the r*r channel blocks into the spatial dims.
+    a = _mx(a)
+    if a.ndim < 3 or upscale_factor <= 0:
+        return _raise("pixel_shuffle")
+    r = upscale_factor
+    n = a.shape[-3] // (r * r)
+    if a.shape[-3] != n * r * r:
+        return _raise("pixel_shuffle channels")
+    lead = a.shape[:-3]
+    h, w = a.shape[-2:]
+    x = mx.reshape(a, lead + (n, r, r, h, w))
+    # permute to (..., n, h, r, w, r) — move the two r dims out in order.
+    d = x.ndim
+    order = list(range(d - 5)) + [d - 5, d - 2, d - 4, d - 1, d - 3]
+    x = mx.transpose(x, axes=order)
+    return mx.reshape(x, lead + (n, h * r, w * r))
+
+
+def _pixel_unshuffle(a, downscale_factor):
+    # aten.pixel_unshuffle(input, r): (N, C, H, W) -> (N, C*r*r, H/r, W/r)
+    if a.ndim < 3 or downscale_factor <= 0:
+        return _raise("pixel_unshuffle")
+    r = downscale_factor
+    h, w = a.shape[-2:]
+    if h % r or w % r:
+        return _raise("pixel_unshuffle size")
+    lead = a.shape[:-3]
+    c = a.shape[-3]
+    x = mx.reshape(a, lead + (c, h // r, r, w // r, r))
+    d = x.ndim
+    order = list(range(d - 5)) + [d - 5, d - 3, d - 1, d - 4, d - 2]
+    x = mx.transpose(x, axes=order)
+    return mx.reshape(x, lead + (c * r * r, h // r, w // r))
+
+
+def _one_hot(a, num_classes=-1):
+    # aten.one_hot(self, num_classes=-1): int64 input -> one-hot rows of
+    # num_classes (or max+1 when -1); out-of-range classes stay all-zero.
+    a = _mx(a)
+    if num_classes == -1:
+        if a.size == 0:
+            return _raise("one_hot empty")
+        num_classes = int(np.array(mx.max(a)).item()) + 1
+    if num_classes <= 0:
+        return _raise("one_hot num_classes")
+    return (mx.equal(a[..., None],
+                     mx.arange(num_classes))).astype(mx.int64)
+def _scatter(a, dim, index, src, add=False):
+    # aten.scatter(input, dim, index, src) writes src into input at the
+    # indexed positions along dim; scatter_add accumulates instead. The
+    # .value overloads pass a Scalar in place of src.
+    #
+    # torch walks the index positions in row-major order: a later write to
+    # an already-written position wins (scatter) and scatter_add adds onto
+    # the value the earlier writes left. put_along_axis leaves that order
+    # undefined, so under duplicate indices it diverges from torch — the
+    # writes go one position at a time here, in torch's order. 2-D only;
+    # higher ranks defer to CPU rather than guess.
+    a = _mx(a)
+    if a.ndim != 2:
+        return _raise(f"scatter rank {a.ndim}")
+    idx = _mx(index).astype(mx.int32)
+    idx_np = np.array(idx)
+    dim = dim % a.ndim
+    scalar_src = not hasattr(src, "shape")
+    if scalar_src:
+        src_mx = mx.full(idx.shape, src, dtype=a.dtype)
+    else:
+        src_mx = _mx(src)
+    rows, cols = a.shape
+    row_grid = mx.arange(rows)[:, None]
+    col_grid = mx.arange(cols)[None, :]
+    cur = a
+    for pos in np.ndindex(idx_np.shape):
+        i, j = int(pos[0]), int(pos[1])
+        trow = int(idx_np[i, j]) if dim == 0 else i
+        tcol = j if dim == 0 else int(idx_np[i, j])
+        val = src_mx[i, j]
+        mask = (row_grid == trow) & (col_grid == tcol)
+        if add:
+            held = mx.take(mx.flatten(cur), mx.array(trow * cols + tcol))
+            cur = mx.where(mask, held + val.astype(cur.dtype), cur)
+        else:
+            cur = mx.where(mask, val.astype(cur.dtype), cur)
+    return cur.astype(a.dtype)
+
+
+def _take(a, index):
+    # aten.take(input, index): flatten first, then gather.
+    return mx.take(mx.flatten(_mx(a)), _mx(index).astype(mx.int32))
+
 def _frac(a):
     # aten.frac(input): x - trunc(x); the sign keeps with x (-2.3 -> -0.3,
     # NOT x - floor(x) which would give +0.7).
@@ -406,6 +580,31 @@ def _pdist(a, p=2.0):
     return mx.flatten(d)[mx.argsort(key)[:m]]
 
 
+def _flip(a, dims):
+    # aten.flip(self, int[] dims): reverse along each listed dim — a
+    # negative-step slice is the same view torch returns (PT-Q11).
+    m = _mx(a)
+    for d in dims:
+        m = _slice(m, int(d) % m.ndim, None, None, -1)
+    return m
+
+
+def _rot90(a, k=1, dims=(0, 1)):
+    # aten.rot90(self, int k=1, int[] dims=[0,1]): k quarter-turns in the
+    # dims plane — the ATen decompositions flip(dims[1])+transpose / flip
+    # both / flip(dims[0])+transpose (PT-Q11).
+    m = _mx(a)
+    d0, d1 = int(dims[0]) % m.ndim, int(dims[1]) % m.ndim
+    kk = int(k) % 4
+    if kk == 0:
+        return m
+    if kk == 1:
+        return mx.swapaxes(_flip(m, (d1,)), d0, d1)
+    if kk == 2:
+        return _flip(m, (d0, d1))
+    return mx.swapaxes(_flip(m, (d0,)), d0, d1)
+
+
 _FUNC_SPECS = {
     "matmul": mx.matmul, "bmm": mx.matmul, "mm": mx.matmul,
     "addmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m1, m2),
@@ -457,6 +656,8 @@ _FUNC_SPECS = {
     "_to_copy": lambda a, **k_: a, "size": lambda a, d=None: a.shape[d] if d is not None else a.shape,
     "native_layer_norm": _ln_native,
     "native_layer_norm_backward": _ln_backward,
+    "unfold": _unfold,
+    "fold": _fold,
     "dropout": lambda a, p=0.5, training=False, *k: a,
     "conv2d": _conv2d,
     "group_norm": _group_norm,
@@ -484,6 +685,16 @@ _FUNC_SPECS = {
     "softshrink": lambda a, lambd=0.5, *k: mx.where(mx.greater(a, lambd), a - lambd, mx.where(mx.less(a, -lambd), a + lambd, mx.zeros_like(a))),
     "tanhshrink": lambda a: a - mx.tanh(a),
     "softsign": lambda a: a / (1.0 + mx.abs(a)),
+    # the shape/index extras (Q-64).
+    "pixel_shuffle": _pixel_shuffle,
+    "pixel_unshuffle": _pixel_unshuffle,
+    "one_hot": _one_hot,
+    # the scatter family (Q-62).
+    "scatter": lambda a, dim, i, src: _scatter(a, dim, i, src),
+    "scatter_": lambda a, dim, i, src: _scatter(a, dim, i, src),
+    "scatter_add": lambda a, dim, i, src: _scatter(a, dim, i, src, add=True),
+    "scatter_add_": lambda a, dim, i, src: _scatter(a, dim, i, src, add=True),
+    "take": _take,
     "scaled_dot_product_attention": _sdpa,
     "eq": lambda a, b: mx.equal(_mx(a), _mx(b)),
     "ne": lambda a, b: mx.not_equal(_mx(a), _mx(b)),
@@ -507,6 +718,7 @@ _FUNC_SPECS = {
     "movedim": lambda a, src, dst: mx.moveaxis(a, src, dst),
     "moveaxis": lambda a, src, dst: mx.moveaxis(a, src, dst),
     "swapaxes": lambda a, d0, d1: mx.swapaxes(a, d0, d1),
+    "flip": _flip, "rot90": _rot90,
     "abs": mx.abs, "sign": mx.sign,
     "maximum": mx.maximum, "minimum": mx.minimum, "fmax": mx.maximum, "fmin": mx.minimum,
     "floor": mx.floor, "ceil": mx.ceil, "round": mx.round, "floor_divide": mx.floor_divide,
