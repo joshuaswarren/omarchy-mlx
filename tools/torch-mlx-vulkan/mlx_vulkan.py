@@ -1371,6 +1371,56 @@ def _diagonal(a, offset: int = 0, dim1: int = 0, dim2: int = 1):
     return mx.diagonal(x, offset=offset, axis1=d1, axis2=d2)
 
 
+def _quantile(a, q, interpolation: str = "linear"):
+    """aten.quantile parity on a small 1-D input: sort + gather + lerp.
+
+    q is a scalar or 1-D sequence of quantiles in [0, 1]; the result is a
+    1-D float tensor with one entry per q (keep_size=False, the default).
+    """
+    x = _mx(a)
+    if x.ndim != 1:
+        raise ValueError("quantile() input tensor must be 1-D")
+    if not mx.issubdtype(x.dtype, mx.floating):
+        # torch raises "input tensor must be either float or double
+        # dtype"; defer so the CPU op raises the real error.
+        return _raise("quantile() input tensor must be either float or double dtype")
+    if bool(mx.isnan(x).any().item()):
+        raise ValueError("quantile() input tensor must not contain NaN")
+    if interpolation != "linear":
+        raise ValueError("quantile() only supports the linear interpolation")
+    xs = mx.sort(mx.astype(x, mx.float32))
+    n = xs.shape[0]
+    if n == 0:
+        raise ValueError("quantile() input tensor must contain at least one element")
+    qarr = mx.array(q)
+    qs = mx.reshape(qarr, (-1,)).astype(mx.float32)
+    if bool(mx.any((qs < 0) | (qs > 1)).item()):
+        raise ValueError("quantiles must be in the range [0, 1]")
+    pos = qs * float(n - 1)
+    lo = mx.floor(pos).astype(mx.int32)
+    hi = mx.minimum(lo + 1, mx.full(lo.shape, n - 1, mx.int32))
+    frac = pos - lo.astype(mx.float32)
+    lo_v = mx.take_along_axis(xs, lo, axis=0)
+    hi_v = mx.take_along_axis(xs, hi, axis=0)
+    return mx.reshape(lo_v + (hi_v - lo_v) * frac, qarr.shape)
+
+
+def _nanquantile(a, q, interpolation: str = "linear"):
+    """aten.nanquantile parity: aten.quantile over the non-NaN entries."""
+    x = _mx(a)
+    keep = ~mx.isnan(x)
+    n_keep = int(mx.sum(keep.astype(mx.int32)).item())
+    if n_keep == 0:
+        raise ValueError("nanquantile() input tensor must contain at least one non-NaN element")
+    # stable compress: sort positions by (dropped-first, position) so the
+    # kept entries come out in original order in the first n_keep slots
+    order = mx.argsort((1 - keep.astype(mx.int32)) * x.shape[0] + mx.arange(x.shape[0]))
+    compressed = mx.take_along_axis(x, order[:n_keep], axis=0)
+    return _quantile(compressed, q, interpolation=interpolation)
+
+
+
+
 def _trace(a):
     """aten.trace parity: sum of the main-diagonal via the batched diagonal."""
     x = _mx(a)
@@ -4426,6 +4476,8 @@ _FUNC_SPECS = {
     "topk": _topk,
     "diagonal": _diagonal,
     "trace": _trace,
+    "quantile": _quantile,
+    "nanquantile": _nanquantile,
     "multinomial": _multinomial,
     "histc": _histc,
     "histogram": _histogram,
@@ -4721,7 +4773,7 @@ _SAMPLERS = {"uniform", "normal", "cauchy", "exponential", "geometric",
 # cheap elementwise binops whose sampled forms can arrive with scalar-only
 # args (aten.mul.default(2, 3) style — no mx input to trip has_mx)
 _ALWAYS_LOWER = {"max_pool2d", "max_pool2d_with_indices",
-                 "diagonal", "trace",
+                 "quantile", "nanquantile", "diagonal", "trace",
                  "max_pool2d_with_indices_backward", "avg_pool2d",
                  "avg_pool2d_backward", "adaptive_avg_pool2d",
                  "_adaptive_avg_pool2d", "adaptive_avg_pool2d_backward",
