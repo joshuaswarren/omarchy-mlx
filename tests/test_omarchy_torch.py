@@ -813,7 +813,8 @@ class TestOmarchyTorchBackend(unittest.TestCase):
             got = torch.from_numpy(np.array(
                 ATEN_TABLE["special_zeta"](*mins, **kw).astype(mx.float32)))
             self.assertTrue(
-                torch.allclose(got, ref.float(), atol=2e-4, rtol=2e-4),
+                torch.allclose(got, ref.float(), atol=2e-4, rtol=2e-4,
+                               equal_nan=True),
                 (kw, float((got - ref.float()).abs().max())))
     def test_mode_kthvalue_parity(self):
         """PT-PAIR-b: aten.mode + aten.kthvalue lower in the wheel

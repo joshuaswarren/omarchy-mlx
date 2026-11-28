@@ -847,13 +847,13 @@ def _zeta(s, x):
     total = mx.sum(
         mx.power(xb[..., None] + ks, -mx.array(sb)[..., None]), axis=-1)
     N = xb + 50.0
-    return (total
-            + mx.power(N, 1.0 - sb) / (sb - 1.0)
-            + 0.5 * mx.power(N, -sb)
-            + sb / 12.0 * mx.power(N, -sb - 1.0)
-            - sb * (sb + 1.0) * (sb + 2.0) / 720.0 * mx.power(N, -sb - 3.0)
-            + sb * (sb + 1.0) * (sb + 2.0) * (sb + 3.0) * (sb + 4.0)
-            / 30240.0 * mx.power(N, -sb - 5.0))
+    out = (total
+           + mx.power(N, 1.0 - sb) / (sb - 1.0)
+           + 0.5 * mx.power(N, -sb)
+           + sb / 12.0 * mx.power(N, -sb - 1.0)
+           - sb * (sb + 1.0) * (sb + 2.0) / 720.0 * mx.power(N, -sb - 3.0)
+           + sb * (sb + 1.0) * (sb + 2.0) * (sb + 3.0) * (sb + 4.0)
+           / 30240.0 * mx.power(N, -sb - 5.0))
     # torch's CPU zeta only covers s > 1 with x > 0: s < 1 -> nan,
     # x <= 0 -> inf (the s == 1 pole already falls out of 1/(s-1) as inf)
     out = mx.where(mx.array(sb) < 1, mx.array(float("nan")), out)
