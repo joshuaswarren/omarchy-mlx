@@ -12074,8 +12074,12 @@ bool dispatch_quantized_gemv_group(
             (members[0].epilogue->offset() & 15u) == 0u &&
             (res_norm->weight.offset() & 15u) == 0u &&
             (res_norm->out.offset() & 15u) == 0u &&
-            omarchy::qmm_fast_only_default_part(
-                encoder.device().capabilities().device_name)) {
+            (omarchy::qmm_fast_only_default_part(
+                 encoder.device().capabilities().device_name) ||
+             (encoder.device().capabilities().device_name.find("G14C") !=
+                  std::string::npos &&
+              omarchy::qmm_g14c_fast_only_default_part(
+                  encoder.device().capabilities().device_name)))) {
           if (params.shape[0] == 2560u &&
               omarchy::qmm_resnorm_d2560_r2s10_default_part(
                   encoder.device().capabilities().device_name)) {
