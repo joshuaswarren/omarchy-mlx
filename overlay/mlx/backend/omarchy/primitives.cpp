@@ -8968,7 +8968,7 @@ void dispatch_qmm_tile(
               std::min(chunk_m_groups, omarchy::kMaxComputeGroupCountX),
               1u);
           if (begin + count < n_groups) {
-            encoder.commit();
+            encoder.commit("group_chunk_budget");
           }
         }
       });
@@ -9783,6 +9783,15 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                 encoder.device().capabilities().device_name)) {
           vec_kernel =
               omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2Fast;
+          if (batch == 1u && params.matrix_n >= 65536u &&
+              params.matrix_k >= 4096u &&
+              caps.max_compute_work_group_invocations >= 512u &&
+              caps.max_compute_work_group_size[0] >= 512u &&
+              omarchy::qmm_lm_r2s16_midsb_default_part(caps.device_name)) {
+            vec_kernel = omarchy::ComputeKernel::
+                QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1;
+            qmm_groups = (params.matrix_n + 31u) / 32u;
+          }
         }
       }
     }
@@ -11240,6 +11249,26 @@ bool dispatch_quantized_gemv_group(
         swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R1S8W2;
         swiglu_cols = 8u;
       }
+    } else if (
+        swiglu_kernel == ComputeKernel::QmmVecQ4SwigluBF16R2S8W2 &&
+        (k % 512 == 0) &&
+        encoder.device().capabilities().max_compute_work_group_invocations >= 512u &&
+        encoder.device().capabilities().max_compute_work_group_size[0] >= 512u) {
+      const uint32_t sw_n =
+          static_cast<uint32_t>(members[0].node.shape(-1));
+      if ((sw_n % 8u) == 0u &&
+          omarchy::qmm_swiglu_r2s16_default_part(qmm_dev_name, sw_n)) {
+        swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R2S16W2Fast;
+        swiglu_cols = 32u;
+      } else if (
+          (sw_n % 8u) == 0u &&
+          encoder.device().hardware_capabilities().subgroup_size == 32u &&
+          encoder.device().capabilities().max_compute_work_group_invocations >= 608u &&
+          encoder.device().capabilities().max_compute_work_group_size[0] >= 608u &&
+          omarchy::qmm_swiglu_r2s19_default_part(qmm_dev_name, sw_n)) {
+        swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R2S19W2Fast;
+        swiglu_cols = 38u;
+      }
     }
   }
   ComputeKernel resnorm_kernel = geom.resnorm;
@@ -11280,6 +11309,9 @@ bool dispatch_quantized_gemv_group(
   // resnorm epilogue kernels.
   bool multi_r2s16_active = false;
   bool multi_r2s16_trim3_active = false;
+  bool multi_r2s31_trim3_active = false;
+  bool multi_r2s32_trim3_active = false;
+  bool multi_r2s15_trim4_active = false;
   bool multi_r2s8_trim3_active = false;
   if (!res_norm_active && !dedicated_swiglu_active && !swiglu_out &&
       !token_route && outgate == nullptr && dtype == bfloat16 &&
@@ -11287,6 +11319,8 @@ bool dispatch_quantized_gemv_group(
       geom.multi == ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2 &&
       k % 512 == 0) {
     bool all_n8 = true;
+    bool all_n64 = true;
+    uint64_t total_n = 0u;
     bool any_epi_or_view = false;
     for (const auto& m : members) {
       if (m.epilogue || m.out_view) {
@@ -11295,8 +11329,14 @@ bool dispatch_quantized_gemv_group(
       if (m.node.inputs().size() != 4 || m.node.inputs()[1].ndim() != 2 ||
           (m.node.inputs()[1].shape(0) % 8) != 0) {
         all_n8 = false;
+        all_n64 = false;
         break;
       }
+      const auto mn = static_cast<uint64_t>(m.node.inputs()[1].shape(0));
+      if ((mn % 64u) != 0u) {
+        all_n64 = false;
+      }
+      total_n += mn;
     }
     if (all_n8) {
       if (encoder.device().capabilities().max_compute_work_group_invocations >= 512u &&
@@ -11304,6 +11344,37 @@ bool dispatch_quantized_gemv_group(
           omarchy::qmm_g14c_multi_r2s16_default_part(qmm_dev_name)) {
         multi_r2s16_active = true;
         multi_r2s16_trim3_active = members.size() <= 3u && !any_epi_or_view;
+        if (multi_r2s16_trim3_active && all_n64 && (total_n % 2048u) == 0u &&
+            encoder.device().hardware_capabilities().subgroup_size == 32u &&
+            encoder.device().capabilities().max_compute_work_group_invocations >= 992u &&
+            encoder.device().capabilities().max_compute_work_group_size[0] >= 992u &&
+            omarchy::qmm_g14c_multi_3m_r2s31_default_part(qmm_dev_name, total_n)) {
+          multi_r2s31_trim3_active = true;
+        } else if (multi_r2s16_trim3_active && all_n64 && (total_n % 2048u) == 0u &&
+            encoder.device().hardware_capabilities().subgroup_size == 32u &&
+            encoder.device().capabilities().max_compute_work_group_invocations >= 1024u &&
+            encoder.device().capabilities().max_compute_work_group_size[0] >= 1024u &&
+            omarchy::qmm_g13c_multi_3m_r2s32_default_part(qmm_dev_name, total_n)) {
+          multi_r2s32_trim3_active = true;
+        } else if (members.size() == 4u && !any_epi_or_view) {
+          bool any_sum_win = false;
+          uint64_t g32 = 0u;
+          uint64_t g30 = 0u;
+          for (const auto& m : members) {
+            if (m.sum_window) {
+              any_sum_win = true;
+            }
+            const auto mn = static_cast<uint64_t>(m.node.inputs()[1].shape(0));
+            g32 += (mn + 31u) / 32u;
+            g30 += (mn + 29u) / 30u;
+          }
+          const uint64_t w32 = ((g32 + 31u) / 32u) * 32u;
+          const uint64_t w30 = ((g30 + 31u) / 32u) * 30u;
+          if (!any_sum_win && w30 < w32 &&
+              omarchy::qmm_g13c_multi_4m_r2s15_default_part(qmm_dev_name)) {
+            multi_r2s15_trim4_active = true;
+          }
+        }
       } else if (members.size() <= 3u && !any_epi_or_view) {
         const char* up_env = omarchy::env_str("MLX_OMARCHY_Q4_UPFRONT");
         const bool up_want =
@@ -11330,7 +11401,7 @@ bool dispatch_quantized_gemv_group(
       ? swiglu_cols
       : ((!token_route && outgate == nullptr && dtype == bfloat16 &&
           subgroup_ready)
-             ? (multi_r2s16_active ? 32u : geom.columns)
+             ? (multi_r2s31_trim3_active ? 62u : multi_r2s32_trim3_active ? 64u : multi_r2s15_trim4_active ? 30u : multi_r2s16_active ? 32u : geom.columns)
              : 8u);
   for (size_t i = 0; i < members.size(); ++i) {
     const array& node = members[i].node;
@@ -11931,9 +12002,22 @@ bool dispatch_quantized_gemv_group(
               (spec_env == nullptr || spec_env[0] == '\0' ||
                std::strcmp(spec_env, "0") != 0);
           if (spec_allow) {
-            resnorm_kernel = (params.shape[0] == 2048u)
-                ? ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD2048
-                : ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096;
+            const auto& rn4_caps = encoder.device().capabilities();
+            if (params.shape[0] == 2048u) {
+              resnorm_kernel =
+                  ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD2048;
+            } else if (
+                encoder.device().hardware_capabilities().subgroup_size == 32u &&
+                rn4_caps.max_compute_work_group_invocations >= 992u &&
+                rn4_caps.max_compute_work_group_size[0] >= 992u &&
+                omarchy::qmm_g14c_resnorm_d4096_r2s31_t512_default_part(
+                    rn4_caps.device_name)) {
+              resnorm_kernel =
+                  ComputeKernel::QmmVecQ4ResNormVec4BF16R2S31W2FastD4096T512;
+            } else {
+              resnorm_kernel =
+                  ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096;
+            }
           } else {
             resnorm_kernel = ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2Fast;
           }
@@ -11974,11 +12058,16 @@ bool dispatch_quantized_gemv_group(
           }
         }
       }
+      const uint32_t rn4_groups =
+          (resnorm_kernel ==
+           ComputeKernel::QmmVecQ4ResNormVec4BF16R2S31W2FastD4096T512)
+              ? omarchy::qmm_r2s31_groups(params.shape[0])
+              : total_groups;
       encoder.dispatch_compute(
           resnorm_kernel,
           rn_bindings,
           params,
-          total_groups,
+          rn4_groups,
           1u,
           1u);
     } else {
@@ -12011,18 +12100,51 @@ bool dispatch_quantized_gemv_group(
             (members[0].epilogue->offset() & 15u) == 0u &&
             (res_norm->weight.offset() & 15u) == 0u &&
             (res_norm->out.offset() & 15u) == 0u &&
-            omarchy::qmm_fast_only_default_part(
-                encoder.device().capabilities().device_name)) {
-          rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S8W2VecFast;
+            (omarchy::qmm_fast_only_default_part(
+                 encoder.device().capabilities().device_name) ||
+             (encoder.device().capabilities().device_name.find("G14C") !=
+                  std::string::npos &&
+              omarchy::qmm_g14c_fast_only_default_part(
+                  encoder.device().capabilities().device_name)))) {
+          const auto& rn_caps = encoder.device().capabilities();
+          if (params.shape[0] == 2560u &&
+              encoder.device().hardware_capabilities().subgroup_size == 32u &&
+              rn_caps.max_compute_work_group_invocations >= 608u &&
+              rn_caps.max_compute_work_group_size[0] >= 608u &&
+              omarchy::qmm_resnorm_d2560_r2s19_up_default_part(
+                  rn_caps.device_name)) {
+            rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S19W2VecUpFast;
+          } else if (params.shape[0] == 2560u &&
+              encoder.device().hardware_capabilities().subgroup_size == 32u &&
+              rn_caps.max_compute_work_group_invocations >= 640u &&
+              rn_caps.max_compute_work_group_size[0] >= 640u &&
+              omarchy::qmm_resnorm_d2560_r2s20_up_default_part(
+                  rn_caps.device_name)) {
+            rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S20W2VecUpFast;
+          } else if (params.shape[0] == 2560u &&
+              omarchy::qmm_resnorm_d2560_r2s10_default_part(
+                  rn_caps.device_name)) {
+            rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast;
+          } else {
+            rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S8W2VecFast;
+          }
           if (res_norm->dead_qmm_out) {
             params.flags |= 0x1000000u;
           }
         }
+        const uint32_t rn_groups =
+            (rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S19W2VecUpFast)
+                ? omarchy::qmm_resnorm_d2560_r2s19_groups(params.shape[0])
+                : ((rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S20W2VecUpFast)
+                       ? (params.shape[0] / 40u)
+                       : ((rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast)
+                              ? (params.shape[0] / 20u)
+                              : total_groups));
         encoder.dispatch_compute(
             rn_k,
             rn_bindings,
             params,
-            total_groups,
+            rn_groups,
             1u,
             1u);
       } else {
@@ -12087,6 +12209,26 @@ bool dispatch_quantized_gemv_group(
         1u);
     return true;
   }
+  if (multi_r2s15_trim4_active) {
+    std::array<ComputeBinding, 17> bindings4m{};
+    bindings4m[0] = binding(x);
+    for (uint32_t i = 0; i < 4u; ++i) {
+      const uint32_t base = 1u + i * 4u;
+      const auto& member = members[i];
+      bindings4m[base] = binding(member.node.inputs()[1]);
+      bindings4m[base + 1] = binding(member.node.inputs()[2]);
+      bindings4m[base + 2] = binding(member.node.inputs()[3]);
+      bindings4m[base + 3] = binding(member.node);
+    }
+    encoder.dispatch_compute(
+        ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M,
+        bindings4m,
+        params,
+        total_groups,
+        1u,
+        1u);
+    return true;
+  }
   if (multi_r2s16_trim3_active || multi_r2s8_trim3_active) {
     std::array<ComputeBinding, 16> bindings3m{};
     bindings3m[0] = binding(x);
@@ -12109,9 +12251,15 @@ bool dispatch_quantized_gemv_group(
       }
     }
     encoder.dispatch_compute(
-        multi_r2s16_trim3_active
-            ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M
-            : ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast3M,
+        multi_r2s31_trim3_active
+            ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M
+            : (multi_r2s32_trim3_active
+                   ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M
+                   : (multi_r2s16_trim3_active
+                          ? ComputeKernel::
+                                QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M
+                          : ComputeKernel::
+                                QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast3M)),
         bindings3m,
         params,
         total_groups,
@@ -20898,7 +21046,7 @@ void ScaledDotProductAttention::eval_gpu(
       // dispatch_qmm_tile): the tiles then stay in one submission.
       if (!encoder.in_tape_recording && open_macs >= kFlashSubmitMacs &&
           tile + 1 < q_tiles) {
-        encoder.commit();
+        encoder.commit("flash_submit_macs");
         open_macs = 0.0;
       }
     }
