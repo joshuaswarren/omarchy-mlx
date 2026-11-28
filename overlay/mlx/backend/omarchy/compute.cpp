@@ -339,6 +339,9 @@
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s32w2.h"
 #include "qmm_vec_q4_resnorm_bf16_r2s8w2_vec.h"
 #include "qmm_vec_q4_resnorm_bf16_r2s8w2_vec_fast.h"
+#include "qmm_vec_q4_resnorm_bf16_r2s10w2_vec_fast.h"
+#include "qmm_vec_q4_resnorm_bf16_r2s20w2_vec_up_fast.h"
+#include "qmm_vec_q4_resnorm_bf16_r2s19w2_vec_up_fast.h"
 #include "qmm_vec_q4_outgate_resnorm_bf16.h"
 #include "qmm_vec_q4_outgate_resnorm_bf16_r2s8w2.h"
 #include "qmm_vec_q4_multi_token4_subgroup_bf16.h"
@@ -800,6 +803,11 @@
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s8w2_up_fast_3m.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s16w2_up_fast.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s16w2_up_fast_3m.h"
+#include "qmm_vec_q4_multi_subgroup_bf16_r2s32w2_up_fast_3m.h"
+#include "qmm_vec_q4_multi_subgroup_bf16_r2s31w2_up_fast_3m.h"
+#include "qmm_vec_q4_resnorm_vec4_bf16_r2s31w2_fast_d4096_t512.h"
+#include "qmm_vec_q4_multi_subgroup_bf16_r2s15w2_up_fast_4m.h"
+#include "qmm_vec_q4_swiglu_bf16_r2s19w2_fast.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s16w2_fast.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s16w2_fast_d2048.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s16w2_fast_d4096.h"
@@ -2552,6 +2560,18 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_resnorm_bf16_r2s8w2_vec_fast,
           qmm_vec_q4_resnorm_bf16_r2s8w2_vec_fast_size};
+    case ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast:
+      return {
+          qmm_vec_q4_resnorm_bf16_r2s10w2_vec_fast,
+          qmm_vec_q4_resnorm_bf16_r2s10w2_vec_fast_size};
+    case ComputeKernel::QmmVecQ4ResNormBF16R2S20W2VecUpFast:
+      return {
+          qmm_vec_q4_resnorm_bf16_r2s20w2_vec_up_fast,
+          qmm_vec_q4_resnorm_bf16_r2s20w2_vec_up_fast_size};
+    case ComputeKernel::QmmVecQ4ResNormBF16R2S19W2VecUpFast:
+      return {
+          qmm_vec_q4_resnorm_bf16_r2s19w2_vec_up_fast,
+          qmm_vec_q4_resnorm_bf16_r2s19w2_vec_up_fast_size};
     case ComputeKernel::QmmVecQ4OutgateResNormBF16R2S8W2:
       return {
           qmm_vec_q4_outgate_resnorm_bf16_r2s8w2,
@@ -2695,6 +2715,26 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_multi_subgroup_bf16_r2s16w2_up_fast_3m,
           qmm_vec_q4_multi_subgroup_bf16_r2s16w2_up_fast_3m_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M:
+      return {
+          qmm_vec_q4_multi_subgroup_bf16_r2s32w2_up_fast_3m,
+          qmm_vec_q4_multi_subgroup_bf16_r2s32w2_up_fast_3m_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M:
+      return {
+          qmm_vec_q4_multi_subgroup_bf16_r2s31w2_up_fast_3m,
+          qmm_vec_q4_multi_subgroup_bf16_r2s31w2_up_fast_3m_size};
+    case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S31W2FastD4096T512:
+      return {
+          qmm_vec_q4_resnorm_vec4_bf16_r2s31w2_fast_d4096_t512,
+          qmm_vec_q4_resnorm_vec4_bf16_r2s31w2_fast_d4096_t512_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M:
+      return {
+          qmm_vec_q4_multi_subgroup_bf16_r2s15w2_up_fast_4m,
+          qmm_vec_q4_multi_subgroup_bf16_r2s15w2_up_fast_4m_size};
+    case ComputeKernel::QmmVecQ4SwigluBF16R2S19W2Fast:
+      return {
+          qmm_vec_q4_swiglu_bf16_r2s19w2_fast,
+          qmm_vec_q4_swiglu_bf16_r2s19w2_fast_size};
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd256Fast:
       return {
           sdpa_decode_online_rope_sg32_bf16_hd256_fast,
@@ -2956,6 +2996,21 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherDequantNormBF16:
       return 256u;
 
+    // 320-lane workgroups (SLOTS_PER_GROUP=10).
+    case ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast:
+      return 320u;
+
+    // 608/640-lane workgroups (SLOTS_PER_GROUP=19/20).
+    case ComputeKernel::QmmVecQ4ResNormBF16R2S19W2VecUpFast:
+      return 608u;
+    case ComputeKernel::QmmVecQ4ResNormBF16R2S20W2VecUpFast:
+      return 640u;
+
+    // 992-lane workgroups (SLOTS_PER_GROUP=31).
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M:
+    case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S31W2FastD4096T512:
+      return 992u;
+
     // 512-lane workgroups (SLOTS_PER_GROUP=16).
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1:
@@ -2983,6 +3038,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2Fast:
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD2048:
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096:
+    case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096Midsb:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M:
     // Decode-native f16 and two-pass P2 builds (1024-lane workgroups)
     // plus the online-decode SDPA 32-subgroup family (SUBGROUPS=32).
     case ComputeKernel::SdpaDecodeNativeF16:
@@ -3011,6 +3068,12 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatedDeltaDecodeConvNormBF16Sg32Fast:
     case ComputeKernel::GatedDeltaDecodeConvNormBaBF16Sg32:
       return 1024u;
+
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M:
+      return 480u;
+
+    case ComputeKernel::QmmVecQ4SwigluBF16R2S19W2Fast:
+      return 608u;
 
     default:
       return 0u;
