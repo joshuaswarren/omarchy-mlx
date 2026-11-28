@@ -18196,6 +18196,17 @@ void RMSNorm::eval_gpu(
         apple_norm_enabled(
             encoder.device(), row_length, x.size() / row_length)) {
       kernel = omarchy::ComputeKernel::FastRmsNormAppleBF16;
+      // M2D-1 screens: the 128-lane build (same reduction tree, four
+      // subgroups) is opt-in for the 128- vs 256-thread screen;
+      // MLX_OMARCHY_NORM_VECIO=0 forces the per-element IO path (the
+      // packed uvec4/word paths are bit-identical by construction).
+      if (omarchy::env_flag("MLX_OMARCHY_NORM_WG128")) {
+        kernel = omarchy::ComputeKernel::FastRmsNormAppleBF16WG128;
+      }
+      if (omarchy::env_str("MLX_OMARCHY_NORM_VECIO") != nullptr &&
+          !omarchy::env_flag("MLX_OMARCHY_NORM_VECIO")) {
+        params.flags |= 1u;
+      }
     }
   }
   encoder.dispatch_compute(

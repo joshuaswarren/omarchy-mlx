@@ -713,6 +713,7 @@
 #include "fast_rms_norm_f16.h"
 #include "fast_rms_norm_bf16.h"
 #include "fast_rms_norm_apple_bf16.h"
+#include "fast_rms_norm_apple_bf16_wg128.h"
 #include "fast_add_norm_apple_bf16.h"
 #include "fast_layer_norm_f32.h"
 #include "fast_layer_norm_f16.h"
@@ -1383,6 +1384,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {fast_rms_norm_bf16, fast_rms_norm_bf16_size};
     case ComputeKernel::FastRmsNormAppleBF16:
       return {fast_rms_norm_apple_bf16, fast_rms_norm_apple_bf16_size};
+    case ComputeKernel::FastRmsNormAppleBF16WG128:
+      return {fast_rms_norm_apple_bf16_wg128, fast_rms_norm_apple_bf16_wg128_size};
     case ComputeKernel::FastLayerNormF32:
       return {fast_layer_norm_f32, fast_layer_norm_f32_size};
     case ComputeKernel::FastLayerNormF16:
@@ -2894,6 +2897,9 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::MatmulDirectBF16C16Nt:
     case ComputeKernel::MatmulDirectBF16C16Tn:
     case ComputeKernel::MatmulDirectBF16C16Tt:
+    // 128-lane Apple RMSNorm variant (NORM_WG=128): four 32-lane
+    // subgroups, same reduction tree as the 256-lane build.
+    case ComputeKernel::FastRmsNormAppleBF16WG128:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and
