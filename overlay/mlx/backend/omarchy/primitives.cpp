@@ -12056,7 +12056,18 @@ bool dispatch_quantized_gemv_group(
           if (params.shape[0] == 2560u &&
               omarchy::qmm_resnorm_d2560_r2s10_default_part(
                   encoder.device().capabilities().device_name)) {
-            rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast;
+            const char* up_s = omarchy::env_str("MLX_OMARCHY_G14C_RESNORM_D2560_UP");
+            if (up_s && std::strcmp(up_s, "10") == 0) {
+              rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecUpFast;
+            } else if (up_s && std::strcmp(up_s, "16") == 0) {
+              rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S16W2VecUpFast;
+            } else if (up_s && std::strcmp(up_s, "20") == 0) {
+              rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S20W2VecUpFast;
+            } else if (up_s && std::strcmp(up_s, "32") == 0) {
+              rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S32W2VecUpFast;
+            } else {
+              rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast;
+            }
           } else {
             rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S8W2VecFast;
           }
@@ -12064,10 +12075,17 @@ bool dispatch_quantized_gemv_group(
             params.flags |= 0x1000000u;
           }
         }
-        const uint32_t rn_groups =
-            (rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast)
-                ? (params.shape[0] / 20u)
-                : total_groups;
+        uint32_t rn_groups = total_groups;
+        if (rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast ||
+            rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecUpFast) {
+          rn_groups = params.shape[0] / 20u;
+        } else if (rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S16W2VecUpFast) {
+          rn_groups = params.shape[0] / 32u;
+        } else if (rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S20W2VecUpFast) {
+          rn_groups = params.shape[0] / 40u;
+        } else if (rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S32W2VecUpFast) {
+          rn_groups = params.shape[0] / 64u;
+        }
         encoder.dispatch_compute(
             rn_k,
             rn_bindings,
