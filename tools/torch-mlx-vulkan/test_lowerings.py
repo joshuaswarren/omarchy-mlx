@@ -4479,6 +4479,31 @@ def test_set_extras():
                    {"include_self": inc}, x, torch.tensor([1, 1, 0]),
                    torch.randn(3, 4))
 
+    # int64 legs: torch keeps the dtype — mean floor-divides, amin/amax
+    # seed touched slots from the dtype bound (not +/-inf).
+    xi = torch.tensor([[10, 20, 30], [40, 50, 60]], dtype=torch.int64)
+    si = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int64)
+    zi = torch.tensor([[-10, -20, -30], [-40, -50, -60]], dtype=torch.int64)
+    wi = torch.tensor([[-1, -2, -3], [-5, -5, -5]], dtype=torch.int64)
+    for inc in (True, False):
+        run_fx(A.index_reduce.default, (None, 0, None, None, "mean"),
+               {"include_self": inc}, xi, torch.tensor([0, 0]), si)
+        run_fx(A.index_reduce_.default, (None, 0, None, None, "mean"),
+               {"include_self": inc}, xi, torch.tensor([0, 0]), si)
+    run_fx(A.index_reduce.default, (None, 0, None, None, "mean"),
+           {"include_self": False}, zi, torch.tensor([0, 0]), wi)
+    for red in ("amin", "amax"):
+        run_fx(A.index_reduce.default, (None, 0, None, None, red),
+               {"include_self": False}, xi, torch.tensor([0, 0]), si)
+        run_fx(A.index_reduce_.default, (None, 0, None, None, red),
+               {"include_self": False}, xi, torch.tensor([0, 0]), si)
+    out = mlx_vulkan._index_reduce(xi, 0, torch.tensor([0, 0]), si,
+                                   "mean", True)
+    assert out.dtype == mlx_vulkan.mx.int64, out.dtype
+    ref = xi.index_reduce(0, torch.tensor([0, 0]), si, "mean",
+                          include_self=True)
+    assert np.array_equal(np.array(out), ref.numpy()), (out, ref)
+
     nanx = torch.tensor([[1.0, float("nan")], [float("nan"), 4.0]])
     run_fx(A.nansum.default, (None,), {}, nanx)
     run_fx(A.nansum.default, (None, [1]), {"keepdim": True}, nanx)

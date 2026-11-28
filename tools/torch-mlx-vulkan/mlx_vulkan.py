@@ -5069,17 +5069,32 @@ def _index_reduce(self, dim, index, src, reduce, include_self=True):
         out = out.at[lin].multiply(vals)
     elif reduce in ("amax", "amin"):
         if not include_self:
-            bound = -float("inf") if reduce == "amax" else float("inf")
-            out = out.at[lin].multiply(mx.zeros(lin.shape[0], dtype=out.dtype))
-            out = out.at[lin].add(mx.full(lin.shape[0], bound, dtype=out.dtype))
+            if _is_integral_dtype(out.dtype):
+                bound = (mx.iinfo(out.dtype).min if reduce == "amax"
+                         else mx.iinfo(out.dtype).max)
+            else:
+                bound = -float("inf") if reduce == "amax" else float("inf")
+            touched = mx.zeros(out.shape, dtype=out.dtype).at[lin].add(
+                mx.ones(lin.shape[0], dtype=out.dtype)) > 0
+            out = mx.where(touched,
+                           mx.full(out.shape, bound, dtype=out.dtype), out)
         out = out.at[lin].maximum(vals) if reduce == "amax" else out.at[lin].minimum(vals)
     elif reduce == "mean":
         cnt = mx.zeros(out.shape, dtype=out.dtype).at[lin].add(mx.ones(lin.shape[0]))
         if include_self:
-            out = out.at[lin].add(vals) / mx.maximum(cnt + 1, 1)
+            num = out.at[lin].add(vals)
+            den = mx.maximum(cnt + 1, 1)
+            res = num // den if _is_integral_dtype(out.dtype) \
+                else num.astype(mx.float32) / den
+            out = res.astype(out.dtype) if res.dtype != out.dtype else res
         else:
-            sm = mx.zeros(out.shape, dtype=out.dtype).at[lin].add(vals)
-            out = mx.where(cnt > 0, sm / mx.maximum(cnt, 1), out)
+            num = mx.zeros(out.shape, dtype=out.dtype).at[lin].add(vals)
+            den = mx.maximum(cnt, 1)
+            res = num // den if _is_integral_dtype(out.dtype) \
+                else num.astype(mx.float32) / den
+            if res.dtype != out.dtype:
+                res = res.astype(out.dtype)
+            out = mx.where(cnt > 0, res, out)
     else:
         return _raise(f"index_reduce {reduce}")
     return mx.moveaxis(out.reshape(rows, n_d).reshape(tm.shape), -1, d)
