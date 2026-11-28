@@ -4281,6 +4281,63 @@ def test_upsample():
             np.abs(got.float().numpy() - ref.float().numpy()).max())
     print("test_upsample PASS")
 
+def test_special_gamma_family():
+    # w7W pt-27: composed special functions. lgamma uses the Lanczos g=7
+    # approximation + reflection; digamma reflects negative args, recurs
+    # to w>=6 and applies the asymptotic series; erfcx switches to its
+    # asymptotic series where f32 erf saturates. Edge cases match aten:
+    # lgamma/digamma poles at nonpositive integers, entr's -inf/zero/pos
+    # split, and erfc/ndtr are thin erf compositions.
+    torch.manual_seed(0)
+    S = torch.ops.aten
+    x = torch.randn(4, 6) * 2
+    xneg = -torch.rand(5) * 8 - 0.3  # negative non-integers
+    cases = [
+        (S.erfc.default, (x,), {}, "erfc", 1e-5),
+        (S.erfc.default, (x * 3,), {}, "erfc", 1e-5),
+        (S.erfinv.default, (torch.rand(8) * 1.8 - 0.9,), {}, "erfinv", 1e-5),
+        (S.lgamma.default, (torch.rand(8) * 20 + 0.6,), {}, "lgamma", 1e-4),
+        (S.lgamma.default, (xneg,), {}, "lgamma", 1e-4),
+        (S.lgamma.default, (torch.tensor([-2., -1., 0., 1., 5.]),), {},
+         "lgamma", 1e-4),
+        (S.digamma.default, (torch.rand(8) * 20 + 0.05,), {}, "digamma", 5e-4),
+        (S.digamma.default, (xneg,), {}, "digamma", 5e-3),
+        (S.digamma.default, (torch.tensor([0., 1., 2.]),), {}, "digamma", 5e-4),
+        (S.mvlgamma.default, (torch.rand(6) * 10 + 3,), {"p": 2},
+         "mvlgamma", 1e-4),
+        (S.mvlgamma.default, (torch.rand(6) * 10 + 4,), {"p": 4},
+         "mvlgamma", 1e-4),
+        (S.special_entr.default,
+         (torch.tensor([-1., 0., 0.5, 1., 2.]),), {}, "special_entr", 1e-5),
+        (S.special_ndtr.default, (x,), {}, "special_ndtr", 1e-5),
+        (S.special_ndtr.default, (x * 4,), {}, "special_ndtr", 1e-5),
+        (S.special_erfcx.default, (torch.randn(8) * 2,), {},
+         "special_erfcx", 1e-4),
+        (S.special_erfcx.default, (torch.rand(8) * 10 + 4,), {},
+         "special_erfcx", 1e-4),
+    ]
+    for target, ins, kwargs, fam, tol in cases:
+        ref = target(*[a.clone() for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target))
+        got = torch.as_tensor(out)
+        refn = ref.float().numpy()
+        gotn = got.float().numpy()
+        ok = np.isclose(gotn, refn, atol=tol, rtol=tol)
+        both_inf = np.isinf(gotn) & np.isinf(refn) & (np.sign(gotn) == np.sign(refn))
+        both_nan = np.isnan(gotn) & np.isnan(refn)
+        assert np.all(ok | both_inf | both_nan), (
+            str(target), kwargs, got, ref)
+    print("test_special_gamma_family PASS")
+
+
 def test_forward_losses():
     # w7W pt-26: forward-loss extras. nll_loss2d_forward is the N-d
     # (N,C,...) form of nll_loss and returns (loss, total_weight);
@@ -4336,9 +4393,51 @@ def test_forward_losses():
                                atol=1e-5), (str(target), kwargs, got, ref_t)
     print("test_forward_losses PASS")
 
+def test_nan_inf_sign_family():
+    # Q-17b: isnan/isinf/isposinf/isneginf/sign/sgn — NaN/inf/-0.0 semantics
+    # per aten: sign(0)=0, sign(-0.0)=-0.0, sign(NaN)=NaN, isinf family
+    # exact on +-inf, sgn identical to sign on real inputs.
+    import mlx.core as mx
+
+    vals = [0.0, -0.0, float("nan"), float("inf"), float("-inf"), 1.5, -2.5]
+    x = torch.tensor(vals)
+    cases = [
+        ("isnan", torch.isnan, mx.isnan),
+        ("isinf", torch.isinf, mx.isinf),
+        ("isposinf", torch.ops.aten.isposinf.default, mx.isposinf),
+        ("isneginf", torch.ops.aten.isneginf.default, mx.isneginf),
+        ("sign", torch.sign, mx.sign),
+        ("sgn", torch.sgn, mx.sign),
+    ]
+    for name, t_op, mx_op in cases:
+        got = mlx_vulkan.ATEN_TABLE[name](mx.array(vals))
+        ref = t_op(x)
+        if name in ("sign", "sgn"):
+            # torch CPU quirk on this build: sign(NaN)=0.0, but the row's
+            # aten contract is sign(NaN)=NaN; compare on the finite subset
+            # and pin the NaN point separately below.
+            keep = ~torch.isnan(x)  # input-NaN positions: torch-build quirk
+            assert np.array_equal(_np(got)[keep.numpy()], ref.numpy()[keep.numpy()]), (name,)
+        else:
+            assert np.array_equal(_np(got), ref.numpy()), (name, _np(got), ref.numpy())
+    # point semantics per the row's aten contract
+    got_sign = mlx_vulkan.ATEN_TABLE["sign"](mx.array(vals))
+    sv = [_np(got_sign)[i] for i in range(len(vals))]
+    assert sv[0] == 0.0 and sv[1] == 0.0, (sv[0], sv[1])
+    assert str(sv[2]) == "nan", sv[2]
+    assert sv[3] == 1.0 and sv[4] == -1.0, (sv[3], sv[4])
+    # int input: sign returns int tensor, sgn likewise
+    xi = torch.tensor([-3, 0, 5])
+    gi = mlx_vulkan.ATEN_TABLE["sign"](mx.array(xi))
+    assert np.array_equal(_np(gi), torch.sign(xi).numpy())
+    print("test_nan_inf_sign_family PASS")
+
+
+
 
 if __name__ == "__main__":
     test_q71_dtype_guard()
+    test_special_gamma_family()
     test_forward_losses()
     test_topk()
     test_multinomial()
@@ -4395,15 +4494,64 @@ if __name__ == "__main__":
     test_cosine_similarity()
     test_pdist_cdist()
     test_flip_rot90()
+    test_special_gamma_family()
     test_forward_losses()
     test_mode()
     test_kthvalue()
     test_squeeze_inplace()
     test_clamp_bounds()
     test_piecewise_activations()
+    test_special_gamma_family()
     test_forward_losses()
     print("ALL PASS")
 
+def test_gradient():
+    # Q-71: aten.gradient returns Tensor[] -- uniform scalar spacing or a
+    # per-dim spacing list, dim=int/list/None (=all dims), edge_order 1
+    # (one-sided ends) and 2 (three-point ends). All dims must stay on
+    # mlx with zero CPU fallback.
+    torch.manual_seed(0)
+    x2 = torch.randn(4, 6)
+    x3 = torch.randn(3, 5, 7)
+    cases = [
+        (torch.ops.aten.gradient.array, (x2,), {"dim": [0]}, "gradient"),
+        (torch.ops.aten.gradient.array, (x2,), {"dim": [0, 1]}, "gradient"),
+        (torch.ops.aten.gradient.array, (x2,), {"dim": [0, 1],
+         "edge_order": 2}, "gradient"),
+        (torch.ops.aten.gradient.array, (x3,), {"dim": [0, 1, 2]}, "gradient"),
+        (torch.ops.aten.gradient.scalarint, (x2,),
+         {"spacing": 2.0, "dim": 1}, "gradient"),
+        (torch.ops.aten.gradient.scalarint, (x3,),
+         {"spacing": 0.5, "dim": -1, "edge_order": 2}, "gradient"),
+        (torch.ops.aten.gradient.scalararray, (x2,),
+         {"spacing": 0.25, "dim": [0, 1]}, "gradient"),
+        (torch.ops.aten.gradient.scalarrayint, (x2,),
+         {"spacing": [2.0, 0.5]}, "gradient"),
+        (torch.ops.aten.gradient.scalararray, (x3,),
+         {"spacing": 4.0, "dim": [2, 0], "edge_order": 2}, "gradient"),
+        (torch.ops.aten.gradient.array,
+         (torch.randn(2, 8),), {"dim": [1]}, "gradient"),
+        (torch.ops.aten.gradient.array,
+         (torch.randn(3, 8),), {"dim": [1], "edge_order": 2}, "gradient"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        outs = list(out) if isinstance(out, (list, tuple)) else [out]
+        assert len(outs) == len(ref), (str(target), kwargs, len(ref))
+        for got, want in zip(outs, ref):
+            got = torch.as_tensor(got)
+            assert np.allclose(got.float().numpy(), want.float().numpy(),
+                               atol=1e-5, rtol=1e-5), (
+                str(target), kwargs, got, want)
+    print("test_gradient PASS")
 def test_embedding_bag_misc_family():
     # PT-AL-eb: _embedding_bag modes, _addmm_activation, _prelu_kernel,
     # _convolution adapter.
@@ -4466,6 +4614,257 @@ def test_embedding_bag_misc_family():
 
 
 
+
+def test_rsub_tensor():
+    # PT-Q17: aten.rsub.Tensor (tensor - alpha * tensor) through the table.
+    import mlx.core as mx
+
+    a = torch.randn(3, 4)
+    b = torch.randn(3, 4)
+    for alpha in (1.0, 2.5):
+        got = mlx_vulkan.ATEN_TABLE["aten.rsub.Tensor"](
+            mx.array(a), mx.array(b), alpha=alpha)
+        ref = torch.ops.aten.rsub.Tensor(a, b, alpha=alpha)
+        assert np.allclose(_np(got), ref.numpy()), (alpha, _np(got), ref.numpy())
+    print("test_rsub_tensor PASS")
+
+
+def test_index_add():
+    # PT-Q56: aten.index_add - accumulate-add at the matched dim slots;
+    # duplicate indices SUM (not last-write), negative wrap, alpha scales.
+    x = torch.zeros(5, dtype=torch.float32)
+    idx = torch.tensor([1, 3, 1])
+    vals = torch.tensor([1.0, 2.0, 4.0])
+    m = mlx_vulkan.ATEN_TABLE["aten.index_add"](mx.array(x), 0, idx, vals)
+    r = torch.ops.aten.index_add(x, 0, idx, vals)
+    assert np.allclose(_np(m), r.numpy()), (_np(m), r.numpy())
+    assert _np(m)[1] == 5.0 and _np(m)[3] == 2.0, "duplicates must sum"
+    assert _np(m)[0] == 0.0 and _np(m)[2] == 0.0
+    # int64: bit-exact accumulation (order-free for ints)
+    xi = torch.zeros(5, dtype=torch.int64)
+    vi = torch.tensor([10, 20, 40], dtype=torch.int64)
+    mi = mlx_vulkan.ATEN_TABLE["aten.index_add"](mx.array(xi), 0, idx, vi)
+    ri = torch.ops.aten.index_add(xi, 0, idx, vi)
+    assert np.array_equal(_np(mi), ri.numpy()), (_np(mi), ri.numpy())
+    # dim=1 on 2-D, negative wrap, alpha
+    x2 = torch.zeros(2, 3)
+    i2 = torch.tensor([2, 0])
+    s2 = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    m2 = mlx_vulkan.ATEN_TABLE["aten.index_add"](mx.array(x2), 1, i2, s2, alpha=2.0)
+    r2 = torch.ops.aten.index_add(x2, 1, i2, s2, alpha=2.0)
+    assert np.allclose(_np(m2), r2.numpy()), (_np(m2), r2.numpy())
+    assert _np(m2)[0, 2] == 2.0 and _np(m2)[0, 0] == 4.0
+    assert _np(m2)[1, 2] == 6.0 and _np(m2)[1, 0] == 8.0
+    # torch's index_add refuses negative indices (no wrap): defer likewise
+    # (correctly-shaped source so the pin hits the negative path)
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_add"](mx.array(x2), 1,
+                                                torch.tensor([-1]),
+                                                torch.ones(2, 1))
+        raise AssertionError("negative index_add must defer")
+    except NotImplementedError:
+        pass
+    # float index tensors defer (torch requires int32/int64; the int32
+    # cast would silently truncate)
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_add"](mx.array(x), 0,
+                                                torch.tensor([0.9]),
+                                                torch.tensor([1.0]))
+        raise AssertionError("float index must defer")
+    except NotImplementedError:
+        pass
+    # dtype-mismatched source defers (torch requires same scalar type)
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_add"](mx.array(xi), 0, idx,
+                                                torch.ones(3,
+                                                           dtype=torch.float32))
+        raise AssertionError("dtype-mismatched source must defer")
+    except NotImplementedError:
+        pass
+    # int64 accumulation is exact above 2**24 (scatter path, not f32 matmul)
+    big = torch.zeros(5, dtype=torch.int64)
+    vb = torch.tensor([2**25 + 1, 2**25 + 3, 7], dtype=torch.int64)
+    mb = mlx_vulkan.ATEN_TABLE["aten.index_add"](mx.array(big), 0, idx, vb)
+    rb = torch.ops.aten.index_add(big, 0, idx, vb)
+    assert np.array_equal(_np(mb), rb.numpy()), (_np(mb), rb.numpy())
+    # out-of-range refuses (zero CPU fallback on the happy path only)
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_add"](mx.array(x), 0,
+                                                torch.tensor([9]), vals[:1])
+        raise AssertionError("out of range must refuse")
+    except NotImplementedError:
+        pass
+    # functional index_add must not clobber the input placeholder in the
+    # compiled executor (only the _ variant writes back)
+    g = torch.fx.Graph()
+    px = g.placeholder("x")
+    pi = g.placeholder("i")
+    ps = g.placeholder("s")
+    n = g.call_function(torch.ops.aten.index_add.default,
+                        (px, 0, pi, ps))
+    g.output((px, n))
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run, stats = mlx_vulkan.make_executor(gm)
+    tin = torch.zeros(4)
+    outs = run(tin, torch.tensor([1, 2]), torch.tensor([5.0, 7.0]))
+    assert np.array_equal(_np(outs[0]), np.zeros(4)), _np(outs[0])
+    assert np.array_equal(_np(outs[1]),
+                          torch.index_add(tin, 0, torch.tensor([1, 2]),
+                                          torch.tensor([5.0, 7.0])).numpy())
+    print("test_index_add PASS")
+
+
+def test_index_copy():
+    # PT-Q56: aten.index_copy - the dim-scoped assignment; the last-write
+    # slot rule keeps duplicate indices deterministic (torch leaves them
+    # undefined, so the tests use distinct indices).
+    x = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    idx = torch.tensor([1, 0])
+    src = torch.tensor([[10.0, 11.0, 12.0], [20.0, 21.0, 22.0]])
+    m = mlx_vulkan.ATEN_TABLE["aten.index_copy"](mx.array(x), 0, idx, src)
+    r = torch.ops.aten.index_copy(x, 0, idx, src)
+    assert np.array_equal(_np(m), r.numpy()), (_np(m), r.numpy())
+    assert _np(m)[0, 0] == 20.0 and _np(m)[1, 0] == 10.0
+    # dim=1
+    m2 = mlx_vulkan.ATEN_TABLE["aten.index_copy"](mx.array(x), 1,
+                                                  torch.tensor([2]),
+                                                  torch.tensor([[9.0], [8.0]]))
+    r2 = torch.ops.aten.index_copy(x, 1, torch.tensor([2]),
+                                   torch.tensor([[9.0], [8.0]]))
+    assert np.array_equal(_np(m2), r2.numpy()), (_np(m2), r2.numpy())
+    # shape mismatch refuses
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_copy"](mx.array(x), 0, idx,
+                                                 src[:1])
+        raise AssertionError("shape mismatch must refuse")
+    except NotImplementedError:
+        pass
+    print("test_index_copy PASS")
+
+
+def test_index_fill():
+    # PT-Q56: aten.index_fill - broadcast a scalar (or 0-dim tensor) into
+    # the indexed dim slots.
+    x = torch.ones(4, 2)
+    idx = torch.tensor([1, 3])
+    m = mlx_vulkan.ATEN_TABLE["aten.index_fill.int"](mx.array(x), 0, idx, 7.0)
+    r = torch.ops.aten.index_fill(x, 0, idx, 7.0)
+    assert np.array_equal(_np(m), r.numpy()), (_np(m), r.numpy())
+    assert _np(m)[1].tolist() == [7.0, 7.0] and _np(m)[0].tolist() == [1.0, 1.0]
+    # 0-dim tensor value
+    t = torch.tensor(5.0)
+    m2 = mlx_vulkan.ATEN_TABLE["aten.index_fill.int"](mx.array(x), 0, idx, t)
+    r2 = torch.ops.aten.index_fill(x, 0, idx, t)
+    assert np.array_equal(_np(m2), r2.numpy()), (_np(m2), r2.numpy())
+    # dim=1
+    m3 = mlx_vulkan.ATEN_TABLE["aten.index_fill.int"](mx.array(x), 1,
+                                                  torch.tensor([0]), 3.0)
+    r3 = torch.ops.aten.index_fill(x, 1, torch.tensor([0]), 3.0)
+    assert np.array_equal(_np(m3), r3.numpy()), (_np(m3), r3.numpy())
+    # negative wrap
+    m4 = mlx_vulkan.ATEN_TABLE["aten.index_fill.int"](mx.array(x), 0,
+                                                  torch.tensor([-1]), 9.0)
+    r4 = torch.ops.aten.index_fill(x, 0, torch.tensor([3]), 9.0)
+    assert np.array_equal(_np(m4), r4.numpy()), (_np(m4), r4.numpy())
+    print("test_index_fill PASS")
+
+
+def test_index_put():
+    # PT-Q17: aten.index_put accumulate=False; accumulate=True defers to the
+    # executor's torch fallback (no atomic scatter primitive in the backend).
+    import mlx.core as mx
+
+    x = torch.arange(6, dtype=torch.float32)
+    idx = torch.tensor([1, 4])
+    vals = torch.tensor([10.0, 20.0])
+    m1 = mlx_vulkan.ATEN_TABLE["aten.index_put"](mx.array(x), (idx,), vals)
+    r1 = torch.ops.aten.index_put(x, (idx,), vals)
+    assert np.array_equal(_np(m1), r1.numpy()), (_np(m1), r1.numpy())
+    x2 = torch.zeros(3, 5)
+    i0 = torch.tensor([0, 2])
+    i1 = torch.tensor([1, 4])
+    m2 = mlx_vulkan.ATEN_TABLE["aten.index_put"](mx.array(x2), (i0, i1), torch.tensor([9.0, 8.0]))
+    r2 = torch.ops.aten.index_put(x2, (i0, i1), torch.tensor([9.0, 8.0]))
+    assert np.array_equal(_np(m2), r2.numpy()), (_np(m2), r2.numpy())
+    m3 = mlx_vulkan.ATEN_TABLE["aten.index_put"](mx.array(x), (idx,), torch.tensor(7.0))
+    r3 = torch.ops.aten.index_put(x, (idx,), torch.tensor(7.0))
+    assert np.array_equal(_np(m3), r3.numpy()), (_np(m3), r3.numpy())
+    # int64 self with int64 values: exact dtype match, matching torch
+    xi = torch.arange(6, dtype=torch.int64)
+    mi = mlx_vulkan.ATEN_TABLE["aten.index_put"](mx.array(xi), (idx,), torch.tensor([10, 20]))
+    ri = torch.ops.aten.index_put(xi, (torch.tensor([1, 4]),), torch.tensor([10, 20]))
+    assert np.array_equal(_np(mi), ri.numpy()), (_np(mi), ri.numpy())
+    # accumulate=True defers: NotImplementedError -> the executor's torch fallback
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_put"](mx.array(x), (idx,), vals, True)
+        raise AssertionError("accumulate=True must defer, not compute")
+    except NotImplementedError:
+        pass
+
+    # duplicate indices keep the last write, not the sum
+    dup = torch.tensor([2, 2, 2])
+    md = mlx_vulkan.ATEN_TABLE["aten.index_put"](
+        mx.array(torch.arange(5, dtype=torch.float32)), (dup,),
+        torch.tensor([1.0, 2.0, 7.0]))
+    rd = torch.ops.aten.index_put(
+        torch.arange(5, dtype=torch.float32), (dup,),
+        torch.tensor([1.0, 2.0, 7.0]))
+    assert np.array_equal(_np(md), rd.numpy()), (_np(md), rd.numpy())
+    # negative indices wrap like torch
+    neg = torch.tensor([-1])
+    mn = mlx_vulkan.ATEN_TABLE["aten.index_put"](
+        mx.array(torch.arange(5, dtype=torch.float32)), (neg,),
+        torch.tensor([9.0]))
+    rn = torch.ops.aten.index_put(
+        torch.arange(5, dtype=torch.float32), (neg,), torch.tensor([9.0]))
+    assert np.array_equal(_np(mn), rn.numpy()), (_np(mn), rn.numpy())
+    # fewer index tensors than dims: every trailing slice updates, and
+    # values broadcast to bshape + the trailing shape
+    i0 = torch.tensor([0, 2])
+    mp = mlx_vulkan.ATEN_TABLE["aten.index_put"](
+        mx.array(torch.zeros(3, 4)), (i0,),
+        torch.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]))
+    rp = torch.ops.aten.index_put(
+        torch.zeros(3, 4), (i0,),
+        torch.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]))
+    assert np.array_equal(_np(mp), rp.numpy()), (_np(mp), rp.numpy())
+    ms = mlx_vulkan.ATEN_TABLE["aten.index_put"](
+        mx.array(torch.zeros(3, 4)), (i0,), torch.tensor(9.0))
+    rs = torch.ops.aten.index_put(
+        torch.zeros(3, 4), (i0,), torch.tensor(9.0))
+    assert np.array_equal(_np(ms), rs.numpy()), (_np(ms), rs.numpy())
+    # out of range defers like accumulate (torch raises IndexError on
+    # the fallback path; a silent drop would be wrong)
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_put"](
+            mx.array(torch.arange(5, dtype=torch.float32)),
+            (torch.tensor([9]),), torch.tensor([1.0]))
+        raise AssertionError("out-of-range must defer, not silently drop")
+    except NotImplementedError:
+        pass
+    # bool index tensors are masks in aten, not 0/1 integers - defer
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_put"](
+            mx.array(torch.arange(5, dtype=torch.float32)),
+            (torch.tensor([True, False, True, False, False]),),
+            torch.tensor([1.0, 1.0]))
+        raise AssertionError("bool mask indices must defer")
+    except NotImplementedError:
+        pass
+    # index_put_ through the executor writes the mutation back
+    g = torch.fx.Graph()
+    pa = g.placeholder("a")
+    n = g.call_function(torch.ops.aten.index_put_.default,
+                        (pa, (torch.tensor([0, 2]),),
+                         torch.tensor([5.0, 6.0])), {})
+    g.output(n)
+    run = mlx_vulkan.make_compiled_executor(
+        torch.fx.GraphModule(torch.nn.Module(), g), dt=mx.float32)
+    o = run(torch.zeros(4))[0]
+    rw = torch.zeros(4)
+    rw.index_put_((torch.tensor([0, 2]),), torch.tensor([5.0, 6.0]))
+    assert np.allclose(_np(o), rw.numpy()), (_np(o), rw.numpy())
+    print("test_index_put PASS")
 def test_linalg_fft_internal_family():
     # PT-AL-li: internal _linalg_* / _fft_* / _fused_rms_norm wrappers.
     torch.manual_seed(0)
@@ -4661,6 +5060,11 @@ if __name__ == "__main__":
     test_squeeze_inplace()
     test_clamp_bounds()
     test_piecewise_activations()
+    test_rsub_tensor()
+    test_index_put()
+    test_index_add()
+    test_index_copy()
+    test_index_fill()
     test_predicates_sign_compare()
     test_special_polys()
     test_inplace_sweep()
@@ -4673,9 +5077,12 @@ if __name__ == "__main__":
     test_pad_family()
     test_pixel_onehot()
     test_scatter_family()
+    test_gradient()
+    test_nan_inf_sign_family()
     test_embedding_bag_misc_family()
     test_linalg_fft_internal_family()
     test_linalg_residue()
     print("ALL PASS")
+
 
 
