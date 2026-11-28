@@ -4324,7 +4324,8 @@ def _bessel_y0(a):
     lo = _y_series(x, 0)
     hi = _bessel_y_asym(x, 0)
     out = mx.where(x <= 8, lo, hi)
-    return mx.where(x > 0, out, mx.full_like(out, float("nan"))).astype(d)
+    return mx.where(x == 0, mx.full_like(out, float("-inf")),
+                    mx.where(x > 0, out, mx.full_like(out, float("nan")))).astype(d)
 
 
 def _bessel_y1(a):
@@ -4343,7 +4344,8 @@ def _bessel_y1(a):
         - s / math.pi
     hi = _bessel_y_asym(x, 1)
     out = mx.where(x <= 9, lo, hi)
-    return mx.where(x > 0, out, mx.full_like(out, float("nan"))).astype(d)
+    return mx.where(x == 0, mx.full_like(out, float("-inf")),
+                    mx.where(x > 0, out, mx.full_like(out, float("nan")))).astype(d)
 
 
 def _erfcx_cf(x, nterms=40):
@@ -4473,7 +4475,8 @@ def _k0(a):
     lo = -mx.log(x / 2) * _i0(x) + _poly(x * x / 4, _K0_LO)
     hi = mx.exp(-x) * _poly(2 / x, _K0_HI) / mx.sqrt(x)
     out = mx.where(x <= 2, lo, hi)
-    return mx.where(x > 0, out, mx.full_like(out, float("nan"))).astype(d)
+    return mx.where(x == 0, mx.full_like(out, float("inf")),
+                    mx.where(x > 0, out, mx.full_like(out, float("nan")))).astype(d)
 
 
 def _k1(a):
@@ -4482,7 +4485,8 @@ def _k1(a):
     lo = mx.log(x / 2) * _i1(x) + _poly(x * x / 4, _K1_LO) / x
     hi = mx.exp(-x) * _poly(2 / x, _K1_HI) / mx.sqrt(x)
     out = mx.where(x <= 2, lo, hi)
-    return mx.where(x > 0, out, mx.full_like(out, float("nan"))).astype(d)
+    return mx.where(x == 0, mx.full_like(out, float("inf")),
+                    mx.where(x > 0, out, mx.full_like(out, float("nan")))).astype(d)
 
 
 def _sk0(a):
@@ -4492,7 +4496,8 @@ def _sk0(a):
     lo = mx.exp(x) * (-mx.log(x / 2) * _i0(x) + _poly(x * x / 4, _K0_LO))
     hi = _poly(2 / x, _K0_HI) / mx.sqrt(x)
     out = mx.where(x <= 2, lo, hi)
-    return mx.where(x > 0, out, mx.full_like(out, float("nan"))).astype(d)
+    return mx.where(x == 0, mx.full_like(out, float("inf")),
+                    mx.where(x > 0, out, mx.full_like(out, float("nan")))).astype(d)
 
 
 def _sk1(a):
@@ -4501,7 +4506,8 @@ def _sk1(a):
     lo = mx.exp(x) * (mx.log(x / 2) * _i1(x) + _poly(x * x / 4, _K1_LO) / x)
     hi = _poly(2 / x, _K1_HI) / mx.sqrt(x)
     out = mx.where(x <= 2, lo, hi)
-    return mx.where(x > 0, out, mx.full_like(out, float("nan"))).astype(d)
+    return mx.where(x == 0, mx.full_like(out, float("inf")),
+                    mx.where(x > 0, out, mx.full_like(out, float("nan")))).astype(d)
 
 
 def _gs_pad_idx(i, n, mode, ac):
