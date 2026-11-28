@@ -4328,7 +4328,10 @@ def _isin(elements, test_elements, assume_unique=False, invert=False):
     by broadcast compare — elements[..., None] vs the flattened test set,
     any() over the last axis. assume_unique is a perf hint only; membership
     is the same set either way. bool out, same shape as elements."""
-    hit = mx.any(mx.equal(mx.expand_dims(_mx(elements), -1),
+    e = _mx(elements)
+    if not isinstance(e, mx.array):  # the Scalar_Tensor overload's scalar
+        e = mx.array(e)
+    hit = mx.any(mx.equal(mx.expand_dims(e, -1),
                           mx.flatten(mx.array(_mx(test_elements)))), axis=-1)
     return mx.logical_not(hit) if invert else hit
 
@@ -5949,6 +5952,7 @@ ATEN_TABLE["aten.index_fill_.Tensor"] = _FUNC_SPECS["index_fill_"]
 ATEN_TABLE["aten.copysign.Scalar"] = _FUNC_SPECS["copysign"]
 ATEN_TABLE["aten.copysign_.Scalar"] = _FUNC_SPECS["copysign_"]
 ATEN_TABLE["aten.isin.Tensor_Scalar"] = _FUNC_SPECS["isin"]
+ATEN_TABLE["aten.isin.Scalar_Tensor"] = _FUNC_SPECS["isin"]
 ATEN_TABLE["_native_batch_norm_legit"] = _FUNC_SPECS["native_batch_norm"]
 # aten.embedding is (weight, indices): F.embedding is (input, weight).
 ATEN_TABLE["embedding"] = _embedding_any
