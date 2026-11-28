@@ -1546,6 +1546,25 @@ def _multinomial(probs, num_samples, replacement=False, **kw):
         return mx.random.categorical(lp, num_samples=num_samples).astype(mx.int64)
     return mx.argsort(-(lp + mx.random.gumbel(p.shape)), axis=-1)[..., :num_samples].astype(mx.int64)
 
+def _searchsorted(s, v, out_int32, right):
+    """aten.searchsorted / aten.bucketize body. mx requires the sorted
+    sequence 1-D; a batched (B, N) sequence walks its rows and stacks, which
+    reproduces torch's batched semantics exactly (torch parity test
+    test_searchsorted_bucketize)."""
+    side = "right" if right else "left"
+    if s.ndim == 1:
+        out = mx.searchsorted(s, v, side=side)
+    else:
+        if v.ndim < 2:
+            return _raise("searchsorted batched sequence needs batched values")
+        if s.shape[0] != v.shape[0]:
+            return _raise("searchsorted batch mismatch")
+        out = mx.stack(
+            [mx.searchsorted(s[b], v[b], side=side) for b in range(s.shape[0])]
+        )
+    return out.astype(mx.int32 if out_int32 else mx.int64)
+
+
 def _bincount(a, weights=None, minlength=0):
     """aten.bincount: out[i] = count (or sum of weights) of positions where
     a == i. Output length = max(minlength, max(a) + 1); int64 out unless
@@ -2622,6 +2641,21 @@ _FUNC_SPECS = {
     "isin": _isin,
     "in1d": _isin,
     "bincount": _bincount,
+    # PT-IDX-a: positional-encoding / quantization index lookups.
+    # aten.searchsorted(sorted_sequence, values, *, out_int32=False, right=False):
+    # mx.searchsorted matches torch's semantics (side left/right) and accepts
+    # N-D values against a 1-D sorted sequence; torch returns int64 by default,
+    # mx returns int32 (the omarchy backend's index dtype), so astype
+    # reproduces out_int32=False unless the caller asked int32. mx requires
+    # the sorted sequence 1-D, so a batched (B, N) sequence walks its rows.
+    "searchsorted": lambda s, v, *, out_int32=False, right=False, **k: _searchsorted(
+        _mx(s), _mx(v), out_int32, right),
+    # aten.bucketize(input, boundaries, *, out_int32=False, right=False):
+    # torch.bucketize(v, b, right=R) == torch.searchsorted(b, v, right=R)
+    # (the same right convention: right=False keeps equal values left of the
+    # boundary), so both share the path above with the args swapped.
+    "bucketize": lambda v, b, *, out_int32=False, right=False, **k: _searchsorted(
+        _mx(b), _mx(v), out_int32, right),
     "tril": lambda a, k=0: mx.tril(a, k), "triu": lambda a, k=0: mx.triu(a, k),
     "pad": lambda a, p, mode="constant", value=0: mx.pad(a, _pad_width(a, p)),
     "tile": lambda a, d: mx.tile(a, tuple(d)),
