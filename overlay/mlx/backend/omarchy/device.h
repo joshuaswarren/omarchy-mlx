@@ -998,6 +998,34 @@ inline bool qmm_resnorm_d4096_midsb_default_part(
   return device_name.find("G13C") != std::string::npos;
 }
 
+// G13C-gated D=2560 ResNormVec R2S10W2 fast-only mid-loop scale/bias variant
+// (QmmVecQ4ResNormBF16R2S10W2VecFast): 320 threads (10 subgroups, 20 cols/WG)
+// yields 128 WGs (4.00 exact waves on 32 cores, -20% x reads & ticket atomics)
+// and an exact 1-uvec4/thread zero-shmem RMSNorm epilogue for D=2560 (n_v4=320)
+// with zero sv1/wv1 tail registers.
+// Default on G13C; MLX_OMARCHY_RESNORM_D2560_R2S10=0/1 overrides. Pure.
+inline bool qmm_resnorm_d2560_r2s10_default_part(
+    const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D2560_R2S10")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G13C") != std::string::npos;
+}
+
+// G13C-gated 1024-thread (64 cols/WG) 3-member plain Multi GEMV
+// (QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M): enabled strictly when every
+// member has N % 64 == 0 and total_n % 2048 == 0 (64 cols/WG x 32 cores = exact
+// full waves, e.g. Qwen3-4B QKV 4096+1024+1024=6144 at 96 WGs = 3.00 waves,
+// halving X L1 reads vs R2S16W2 while keeping 4-member GDN on R2S16W2).
+// Default on G13C; MLX_OMARCHY_MULTI_3M_R2S32=0/1 overrides. Pure.
+inline bool qmm_g13c_multi_3m_r2s32_default_part(
+    const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_MULTI_3M_R2S32")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G13C") != std::string::npos;
+}
+
 // G13C-gated 512-thread (32 cols/WG) dedicated SwiGLU decode kernel
 // (QmmVecQ4SwigluBF16R2S16W2Fast): enabled strictly when N is a multiple of
 // 1024 (32 cols/WG x 32 cores = exact full waves with zero tail-wave cliff,
