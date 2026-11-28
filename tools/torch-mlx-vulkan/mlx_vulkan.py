@@ -2359,6 +2359,120 @@ def _isin(elements, test_elements, assume_unique=False, invert=False):
     return mx.logical_not(hit) if invert else hit
 
 
+def _orthopoly(x, n, kind):
+    # orthogonal polynomial eval via three-term recurrence; n broadcasts
+    # against x and may differ elementwise — run to max(n) and select.
+    x = _mx(x).astype(mx.float32)
+    ni = _mx(n).astype(mx.int32)
+    if ni.size == 1:
+        ni = mx.broadcast_to(ni, x.shape)
+    else:
+        x, ni = mx.broadcast_arrays(x, ni)
+    maxn = int(np.array(mx.max(ni)))
+    out = None
+    if kind == "chebt":
+        pm1, p0 = mx.ones_like(x), x
+        rec = lambda k, b, a: 2 * x * b - a
+    elif kind == "chebu":
+        pm1, p0 = mx.ones_like(x), 2 * x
+        rec = lambda k, b, a: 2 * x * b - a
+    elif kind == "hermite":
+        pm1, p0 = mx.ones_like(x), 2 * x
+        rec = lambda k, b, a: 2 * x * b - 2 * (k - 1) * a
+    elif kind == "laguerre":
+        pm1, p0 = mx.ones_like(x), 1 - x
+        rec = lambda k, b, a: ((2 * k - 1 - x) * b - (k - 1) * a) / k
+    elif kind == "legendre":
+        pm1, p0 = mx.ones_like(x), x
+        rec = lambda k, b, a: ((2 * k - 1) * x * b - (k - 1) * a) / k
+    else:
+        return _raise("orthopoly kind")
+    out = mx.where(ni == 0, pm1, p0)
+    for k in range(2, maxn + 1):
+        pm1, p0 = p0, rec(k, p0, pm1)
+        out = mx.where(ni == k, p0, out)
+    return out
+
+
+def _poly_n(n_):
+    return lambda x, n: _orthopoly(x, n, n_)
+
+
+def _shifted_chebt(x, n):
+    return _orthopoly(2 * _mx(x) - 1, n, "chebt")
+
+
+def _spherical_j0(a):
+    x = _mx(a).astype(mx.float32)
+    return mx.where(x == 0, mx.ones_like(x),
+                    mx.sin(x) / x).astype(_mx(a).dtype)
+
+
+def _logit(a, eps=None):
+    x = _mx(a).astype(mx.float32)
+    if eps is not None:
+        x = mx.minimum(mx.maximum(x, float(eps)), 1.0 - float(eps))
+    return mx.log(x / (1 - x)).astype(_mx(a).dtype)
+
+
+def _xlogy(x, y):
+    xf, yf = _mx(x).astype(mx.float32), _mx(y).astype(mx.float32)
+    return mx.where(xf == 0, mx.zeros_like(xf),
+                    xf * mx.log(yf)).astype(_mx(x).dtype)
+
+
+def _entr(a):
+    x = _mx(a).astype(mx.float32)
+    return mx.where(x > 0, -x * mx.log(x),
+                    mx.where(x == 0, mx.zeros_like(x),
+                             mx.full_like(x, float("-inf")))).astype(_mx(a).dtype)
+
+
+_LANCZOS_G = 7
+_LANCZOS_C = [0.99999999999980993, 676.5203681218851, -1259.1392167224028,
+              771.32342877765313, -176.61502916214059, 12.507343278686905,
+              -0.13857109526572012, 9.9843695780195716e-6,
+              1.5056327351493116e-7]
+
+
+def _gammaln(a):
+    # Lanczos g=7; reflection for x < 0.5.
+    d = _mx(a).dtype
+    x = _mx(a).astype(mx.float32)
+    z = mx.where(x < 0.5, 1 - x, x)
+    t = z - 1
+    s = mx.full_like(t, _LANCZOS_C[0])
+    for i, c in enumerate(_LANCZOS_C[1:], 1):
+        s = s + c / (t + i)
+    tt = t + _LANCZOS_G + 0.5
+    lg = 0.5 * math.log(2 * math.pi) + (t + 0.5) * mx.log(tt) - tt + mx.log(s)
+    return mx.where(x < 0.5,
+                    math.log(math.pi) - mx.log(mx.sin(math.pi * x)) - lg,
+                    lg).astype(d)
+
+
+def _digamma(a):
+    # recurrence up to x>=8, then the asymptotic series; reflection for x<0.
+    d = _mx(a).dtype
+    x = _mx(a).astype(mx.float32)
+    xr = mx.where(x < 0, 1 - x, x)
+    acc = mx.zeros_like(xr)
+    for _ in range(8):
+        add = mx.where(xr < 8, -1 / mx.where(xr < 8, xr, 1.0), 0.0)
+        acc = acc + add
+        xr = xr + mx.where(xr < 8, 1.0, 0.0)
+    inv = 1 / xr
+    inv2 = inv * inv
+    psi = (mx.log(xr) - 0.5 * inv
+           - inv2 * (1.0 / 12 - inv2 * (1.0 / 120 - inv2 * (1.0 / 252
+           - inv2 * (1.0 / 240 - inv2 * (1.0 / 132))))))
+    out = psi + acc
+    return mx.where(x < 0,
+                    out - math.pi * mx.cos(math.pi * x) / mx.sin(math.pi * x),
+                    out).astype(d)
+
+
+
 _FUNC_SPECS = {
     "linear": _linear,
     "matmul": lambda a, b: mx.matmul(_mx(a), _mx(b)).astype(_mx(a).dtype),
@@ -2468,6 +2582,21 @@ _FUNC_SPECS = {
     "max_pool2d_with_indices": lambda a, kernel_size, stride=None, padding=0, dilation=1, ceil_mode=False: _max_pool2d(a, kernel_size, stride, padding, dilation, ceil_mode, return_indices=True),
     "max_pool2d_with_indices_backward": _max_pool2d_bwd,
     "avg_pool2d": _avg_pool2d,
+    "special_chebyshev_polynomial_t": _poly_n("chebt"),
+    "special_chebyshev_polynomial_u": _poly_n("chebu"),
+    "special_hermite_polynomial_h": _poly_n("hermite"),
+    "special_laguerre_polynomial_l": _poly_n("laguerre"),
+    "special_legendre_polynomial_p": _poly_n("legendre"),
+    "special_shifted_chebyshev_polynomial_t": _shifted_chebt,
+    "special_spherical_bessel_j0": _spherical_j0,
+    "special_logit": _logit,
+    "special_xlogy": _xlogy,
+    "special_entr": _entr,
+    "special_ndtr": lambda a: (0.5 * (1 + mx.erf(_mx(a).astype(mx.float32) / math.sqrt(2)))).astype(_mx(a).dtype),
+    "special_exp2": lambda a: mx.exp(_mx(a).astype(mx.float32) * math.log(2)).astype(_mx(a).dtype),
+    "special_expm1": mx.expm1,
+    "special_gammaln": _gammaln,
+    "special_digamma": _digamma,
     "avg_pool2d_backward": _avg_pool2d_backward,
     "adaptive_avg_pool2d": _adaptive_avg_pool2d,
     "_adaptive_avg_pool2d": _adaptive_avg_pool2d,
