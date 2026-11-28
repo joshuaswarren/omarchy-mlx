@@ -2680,6 +2680,50 @@ def test_elu_selu_celu():
     print("test_elu_selu_celu PASS")
 
 
+def test_pixel_onehot():
+    # Q-64: shape/index extras.
+    # aten.pixel_shuffle moves r*r channel blocks into the spatial dims;
+    # pixel_unshuffle is the inverse. one_hot emits int64 class rows with
+    # num_classes defaulting to max+1.
+    rng = np.random.RandomState(13)
+    for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 2e-2)):
+        x = torch.tensor(rng.randn(2, 12, 3, 5).astype(np.float32)).to(dtype)
+        y = torch.tensor(rng.randn(2, 3, 8, 8).astype(np.float32)).to(dtype)
+        cases = [
+            (torch.ops.aten.pixel_shuffle.default, (x, 2), {},
+             torch.pixel_shuffle(x, 2), "pixel_shuffle"),
+            (torch.ops.aten.pixel_shuffle.default, (x[:, :3], 1), {},
+             torch.pixel_shuffle(x[:, :3], 1), "pixel_shuffle"),
+            (torch.ops.aten.pixel_unshuffle.default, (y, 2), {},
+             torch.pixel_unshuffle(y, 2), "pixel_unshuffle"),
+            (torch.ops.aten.pixel_unshuffle.default, (y, 4), {},
+             torch.pixel_unshuffle(y, 4), "pixel_unshuffle"),
+        ]
+        for target, ins, kw, ref, name in cases:
+            g = torch.fx.Graph()
+            phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+            n = g.call_function(target, tuple(phs), kw)
+            g.output(n)
+            gm = torch.fx.GraphModule(torch.nn.Module(), g)
+            run, stats = mlx_vulkan.make_executor(gm)
+            out = run(*ins)
+            assert stats["cpu"] == [], (stats, str(target))
+            assert np.allclose(out.float().numpy(), ref.float().numpy(),
+                               atol=tol), (str(target), dtype)
+    # one_hot at the table: explicit classes, inferred classes, and the
+    # out-of-range all-zero row.
+    c = torch.tensor([0, 1, 3, 2])
+    T = mlx_vulkan.ATEN_TABLE
+    got = np.array(T["one_hot"](mx.array(c.numpy()), 5))
+    ref = torch.nn.functional.one_hot(c, 5)
+    assert np.array_equal(got, ref.numpy()), got
+    got = np.array(T["one_hot"](mx.array(c.numpy())))
+    ref = torch.nn.functional.one_hot(c)
+    assert np.array_equal(got, ref.numpy()), got
+    got = np.array(T["one_hot"](mx.array([4]), 3))
+    assert (got == 0).all(), got
+    print("test_pixel_onehot PASS")
+
 def test_scatter_family():
     # Q-62: the scatter family.
     # aten.scatter(input, dim, index, src) writes src along dim; the
@@ -2740,6 +2784,8 @@ def test_scatter_family():
     ref = torch.scatter_add(base[:1], 1, dup, dup_src)
     assert np.allclose(got, ref.numpy(), atol=1e-5), got
     print("test_scatter_family PASS")
+
+
 
 
 def test_cosine_similarity():
@@ -3141,6 +3187,102 @@ def test_flip_rot90():
     print("test_flip_rot90 PASS")
 
 
+def test_pad_family():
+    # PT-AL-pads: aten pad family — constant_pad_nd (with negative crop
+    # arms), the mode-dispatching aten.pad, reflection/replication pads,
+    # and pad_sequence. reflection/replication lower as index maps so the
+    # aten negative-pad arms stay exact.
+    torch.manual_seed(0)
+    x34 = torch.randn(3, 4)
+    x35 = torch.randn(3, 5)
+    x235 = torch.randn(2, 3, 5)
+    x2345 = torch.randn(2, 3, 4, 5)
+    seqs = [torch.randn(3, 2), torch.randn(5, 2), torch.randn(1, 2)]
+    cases = [
+        (torch.ops.aten.constant_pad_nd.default, (x34,), {"pad": [1, 1]}, "constant_pad_nd"),
+        (torch.ops.aten.constant_pad_nd.default, (x34,), {"pad": [1, 1, 2, 0]}, "constant_pad_nd"),
+        (torch.ops.aten.constant_pad_nd.default, (x34,), {"pad": [-1, -1]}, "constant_pad_nd"),
+        (torch.ops.aten.constant_pad_nd.default, (x34,), {"pad": [-2, 3, -1, 1]}, "constant_pad_nd"),
+        (torch.ops.aten.constant_pad_nd.default, (x34,), {"pad": [1, 1], "value": 2.5}, "constant_pad_nd"),
+        (torch.ops.aten.constant_pad_nd.default, (torch.arange(6).reshape(2, 3),), {"pad": [1, 0], "value": -7}, "constant_pad_nd"),
+        (torch.ops.aten.constant_pad_nd.default, (x34.bfloat16(),), {"pad": [0, 1, 1, 0], "value": 1.5}, "constant_pad_nd"),
+        (torch.ops.aten.pad.default, (x34,), {"pad": [1, 1]}, "pad"),
+        (torch.ops.aten.pad.default, (x34,), {"pad": [1, 1], "value": 3.0}, "pad"),
+        (torch.ops.aten.pad.default, (x34,), {"pad": [1, 1], "mode": "reflect"}, "pad"),
+        (torch.ops.aten.pad.default, (x34,), {"pad": [1, 2], "mode": "replicate"}, "pad"),
+        (torch.ops.aten.pad.default, (x34,), {"pad": [2, 0], "mode": "circular"}, "pad"),
+        (torch.ops.aten.pad.default, (x34,), {"pad": [-1, 1], "mode": "reflect"}, "pad"),
+        (torch.ops.aten.reflection_pad1d.default, (x35,), {"padding": [1, 1]}, "reflection_pad"),
+        (torch.ops.aten.reflection_pad1d.default, (x235,), {"padding": [2, 1]}, "reflection_pad"),
+        (torch.ops.aten.reflection_pad1d.default, (x35,), {"padding": [-1, 4]}, "reflection_pad"),
+        (torch.ops.aten.reflection_pad1d.default, (x35,), {"padding": [4, -1]}, "reflection_pad"),
+        (torch.ops.aten.reflection_pad2d.default, (x2345,), {"padding": [1, 1, 2, 0]}, "reflection_pad"),
+        (torch.ops.aten.reflection_pad2d.default, (x2345[0],), {"padding": [0, 2, 1, 1]}, "reflection_pad"),
+        (torch.ops.aten.reflection_pad3d.default, (x2345,), {"padding": [1, 0, 1, 1, 0, 1]}, "reflection_pad"),
+        (torch.ops.aten.replication_pad1d.default, (x35,), {"padding": [1, 1]}, "replication_pad"),
+        (torch.ops.aten.replication_pad1d.default, (x35,), {"padding": [7, 0]}, "replication_pad"),
+        (torch.ops.aten.replication_pad1d.default, (x35,), {"padding": [-1, 4]}, "replication_pad"),
+        (torch.ops.aten.replication_pad2d.default, (x2345,), {"padding": [2, 0, 1, 1]}, "replication_pad"),
+        (torch.ops.aten.replication_pad3d.default, (x2345,), {"padding": [0, 1, 0, 1, 1, 0]}, "replication_pad"),
+        (torch.ops.aten.pad_sequence.default, (seqs,), {}, "pad_sequence"),
+        (torch.ops.aten.pad_sequence.default, (seqs,), {"batch_first": True}, "pad_sequence"),
+        (torch.ops.aten.pad_sequence.default, (seqs,), {"padding_value": -3.0}, "pad_sequence"),
+        (torch.ops.aten.pad_sequence.default, ([torch.arange(3), torch.arange(1)],), {}, "pad_sequence"),
+        (torch.ops.aten.pad_sequence.default, ([torch.ones(2, dtype=torch.int32), torch.ones(4, dtype=torch.float64)],), {}, "pad_sequence"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() if isinstance(a, torch.Tensor) else [s.clone() for s in a] for a in ins], **kwargs)
+        flat = []
+        for a in ins:
+            flat += a if isinstance(a, list) else [a]
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(flat))]
+        args = []
+        pos = 0
+        for a in ins:
+            if isinstance(a, list):
+                args.append(phs[pos:pos + len(a)])
+                pos += len(a)
+            else:
+                args.append(phs[pos])
+                pos += 1
+        n = g.call_function(target, tuple(args), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*flat)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        # _torch widens bf16 -> f32 at the output boundary (numpy has no
+        # bf16 buffer); only assert dtype parity on representable kinds.
+        if ref.dtype != torch.bfloat16:
+            assert got.dtype == ref.dtype, (str(target), kwargs, got.dtype, ref.dtype)
+        tol = 2e-2 if flat[0].dtype == torch.bfloat16 else 1e-5
+        assert np.allclose(got.float().numpy(), ref.float().numpy(), atol=tol), (
+            str(target), kwargs, got, ref)
+    # expected-fail guards: aten rejects these; the lowering must refuse
+    # to the CPU fallback (same error) rather than compute wrong values.
+    for target, ins, kwargs in [
+        (torch.ops.aten.constant_pad_nd.default, (x34,), {"pad": [1]}),
+        (torch.ops.aten.constant_pad_nd.default, (x34,), {"pad": [1, 1, 1, 1, 1, 1]}),
+        (torch.ops.aten.reflection_pad1d.default, (x35,), {"padding": [5, 5]}),
+        (torch.ops.aten.reflection_pad1d.default, (torch.randn(5),), {"padding": [1, 1]}),
+    ]:
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        raised = False
+        try:
+            run(*ins)
+        except Exception:
+            raised = True
+        assert raised, (str(target), kwargs)
+    print("test_pad_family PASS")
+
 
 
 def test_special_polys():
@@ -3293,6 +3435,8 @@ if __name__ == "__main__":
     test_clamp_bounds()
     test_piecewise_activations()
     test_special_polys()
+    test_pad_family()
+    test_pixel_onehot()
     test_scatter_family()
     print("ALL PASS")
 
