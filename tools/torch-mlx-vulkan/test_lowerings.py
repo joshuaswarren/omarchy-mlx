@@ -4094,8 +4094,15 @@ def test_special_zeta():
         assert stats["cpu"] == [], (stats, str(target), kwargs)
         got = torch.as_tensor(out)
         assert np.allclose(got.float().numpy(), ref.float().numpy(),
-                           atol=2e-4, rtol=2e-4), (
+                           atol=2e-4, rtol=2e-4, equal_nan=True), (
             str(target), kwargs, got, ref)
+    # torch's CPU zeta only covers s > 1 with x > 0 — the impl must mirror
+    # the nan/inf domain edges, not the true Hurwitz values
+    z = mlx_vulkan._zeta
+    g = _np(z(mx.array([0.5, -2.0]), mx.array([1.0, 3.0])))
+    assert np.isnan(g).all(), g
+    g = _np(z(mx.array([2.0]), mx.array([-1.0])))
+    assert np.isinf(g[0]) and g[0] > 0, g
     print("test_special_zeta PASS")
 
 
