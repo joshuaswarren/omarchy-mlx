@@ -1469,6 +1469,15 @@ enum class ComputeKernel : uint16_t {
   // specialization (64 WGs = 2 full waves on 32 cores; 0-ULP bit-identical).
   // Appended to keep profile kernel ids stable.
   QmmVecQ4ResNormVec4BF16R2S32W2FastD4096Midsb,
+  QmmVecQ4SwigluBF16R2S16W2Fast,
+  QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1,
+  // Appended to keep profile kernel ids stable: G13C D=2560 ResNormVec R2S10W2Fast
+  // (320 threads / 10 subgroups / 20 cols/WG = 128 WGs, exact 1-uvec4/thread epilogue).
+  QmmVecQ4ResNormBF16R2S10W2VecFast,
+  // Appended to keep profile kernel ids stable: G13C 1024-thread 3-member plain Multi GEMV.
+  QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M,
+  QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M,
+  QmmVecQ4SwigluBF16R2S19W2Fast,
   Count,
 };
 
