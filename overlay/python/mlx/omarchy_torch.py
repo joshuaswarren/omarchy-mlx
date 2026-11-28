@@ -290,6 +290,44 @@ def _conv2d(a, w, b=None, stride=1, padding=0, dilation=1, groups=1):
         y = y + _mx(b).reshape(1, 1, 1, -1)
     return y.transpose(0, 3, 1, 2)
 
+def _roll(a, shifts, dims=None, **k):
+    """aten.roll: wrap-around shift, no wrap in the flat view - per-dim
+    numpy-style slicing on a doubled axis pair."""
+    x = _mx(a)
+    n = x.ndim
+    if dims is None:
+        # torch requires scalar shifts when dims is None and refuses a
+        # tuple ("shifts and dimensions must align"); match that refusal
+        if isinstance(shifts, (list, tuple)):
+            raise ValueError("roll: shifts and dimensions must align "
+                             "(scalar shifts required when dims is None)")
+        shape = x.shape
+        x = _roll(x.reshape(1, -1), shifts, 1).reshape(shape)
+        return x
+    dims = [dims] if isinstance(dims, int) else list(dims)
+    scalar = not isinstance(shifts, (list, tuple))
+    shifts = [shifts] if scalar else list(shifts)
+    # torch requires len(shifts) == len(dims) (a scalar counts as one) and
+    # refuses otherwise; match it instead of broadcasting
+    if len(shifts) != len(dims):
+        raise ValueError("roll: shifts and dimensions must align")
+    if scalar and len(dims) > 1:
+        raise ValueError("roll: shifts and dimensions must align")
+    for d, sh in zip(dims, shifts):
+        size = x.shape[d]
+        if size == 0:
+            continue
+        sh = sh % size
+        if sh == 0:
+            continue
+        # explicit per-axis slices: ... would hit the trailing axes instead
+        head_sl = [slice(None)] * n
+        tail_sl = [slice(None)] * n
+        head_sl[d] = slice(0, size - sh)
+        tail_sl[d] = slice(size - sh, size)
+        x = mx.concatenate([x[tuple(tail_sl)], x[tuple(head_sl)]], axis=d)
+    return x
+
 def _group_norm(a, num_groups, w=None, b=None, eps=1e-5):
     # torch NCHW; mlx 0.32 has no fast.group_norm - normalize per group.
     x = _mx(a)
@@ -647,7 +685,7 @@ _FUNC_SPECS = {
         b, a, out_int32=out_int32, right=right),
     "cumsum": lambda a, dim, dtype=None: mx.cumsum(a, axis=dim),
     "std": lambda a, dim=None, correction=None, keepdim=False: mx.std(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim),
-    "roll": lambda a, shifts, dims=None: mx.roll(a, shifts, axis=dims),
+    "roll": _roll,
     "log_softmax": lambda a, dim=-1, **k: a - mx.log(mx.sum(mx.exp(a), axis=dim, keepdims=True)),
     "normalize": lambda x, p=2, dim=1, eps=1e-12: x / mx.maximum(mx.sum(mx.power(mx.abs(x), p), axis=dim, keepdims=True), eps),
     "norm": _pnorm,
