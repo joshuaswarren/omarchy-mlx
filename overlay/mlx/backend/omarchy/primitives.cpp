@@ -13298,20 +13298,27 @@ bool dispatch_norm_norm_pair(
       (w2.size() != 1 && w2.size() != row_length)) {
     return false;
   }
-  // Dense row-contiguous INPUTS only (the #944 review contract): the
-  // raw std430 bindings read the flat row layout; a transposed or
-  // broadcast input would corrupt the outputs or read out of bounds.
-  // Output arrays are unallocated at this point, so their flags are
-  // meaningless here. The ordinary path handles any layout, so refuse
-  // and let it run.
-  if (!whole_dense(first_in[0], first_in[0].size()) ||
-      !whole_dense(second_in[0], second_in[0].size()) ||
-      !whole_dense(w1, w1.size()) || !whole_dense(w2, w2.size()) ||
-      !input_ready(first_in[0], stream) ||
+  // Row-contiguous inputs only: the raw std430 bindings read the flat
+  // row layout at the element offset, so a contiguous view passes at
+  // its offset like the solo dispatch, and ensure_dense materializes a
+  // dense temp for anything strided or broadcast. Output arrays are
+  // unallocated at this point, so their flags are meaningless here.
+  if (!input_ready(first_in[0], stream) ||
       !input_ready(second_in[0], stream) ||
       !input_ready(w1, stream) || !input_ready(w2, stream)) {
     return false;
   }
+  std::optional<array> x1_temp, x2_temp, w1_temp, w2_temp;
+  const array& x1 = ensure_dense(
+      first_in[0], first_in[0].flags().row_contiguous, x1_temp, encoder,
+      stream);
+  const array& x2 = ensure_dense(
+      second_in[0], second_in[0].flags().row_contiguous, x2_temp, encoder,
+      stream);
+  const array& w1d = ensure_dense(
+      w1, w1.flags().row_contiguous, w1_temp, encoder, stream);
+  const array& w2d = ensure_dense(
+      w2, w2.flags().row_contiguous, w2_temp, encoder, stream);
   const std::string tag = "rms_norm_pair128";
   first.set_data(allocate_omarchy(first.nbytes()));
   second.set_data(allocate_omarchy(second.nbytes()));
@@ -13320,23 +13327,21 @@ bool dispatch_norm_norm_pair(
   params.reduce_size = checked_u32(row_length, tag, second);
   params.output_size = checked_u32(rows, tag, second);
   params.alpha = first_eps;
-  params.lhs_offset =
-      checked_item_offset(first_in[0], first_in[0].size(), tag, second);
-  params.rhs_offset = checked_item_offset(w1, w1.size(), tag, second);
+  params.lhs_offset = checked_item_offset(x1, x1.size(), tag, second);
+  params.rhs_offset = checked_item_offset(w1d, w1d.size(), tag, second);
   params.output_offset =
       checked_item_offset(first, first.size(), tag, second);
-  params.lhs_size = checked_u32(w1.size(), tag, second);
-  params.rhs_size = checked_u32(w2.size(), tag, second);
-  params.aux_offset =
-      checked_item_offset(second_in[0], second_in[0].size(), tag, second);
-  params.matrix_m = checked_item_offset(w2, w2.size(), tag, second);
+  params.lhs_size = checked_u32(w1d.size(), tag, second);
+  params.rhs_size = checked_u32(w2d.size(), tag, second);
+  params.aux_offset = checked_item_offset(x2, x2.size(), tag, second);
+  params.matrix_m = checked_item_offset(w2d, w2d.size(), tag, second);
   params.matrix_n =
       checked_item_offset(second, second.size(), tag, second);
   std::array<omarchy::ComputeBinding, 6> bindings{
-      binding(first_in[0]),
-      binding(w1),
-      binding(second_in[0]),
-      binding(w2),
+      binding(x1),
+      binding(w1d),
+      binding(x2),
+      binding(w2d),
       binding(first),
       binding(second)};
   encoder.dispatch_compute(
