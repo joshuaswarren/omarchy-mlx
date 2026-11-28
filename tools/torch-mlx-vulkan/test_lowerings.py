@@ -4528,7 +4528,7 @@ def test_special_stats_residue():
         (torch.ops.aten.special_log1p.default, (x23,), {}, "special_log1p"),
         (torch.ops.aten.special_round.default, (x23 * 10,), {}, "special_round"),
         (torch.ops.aten.special_sinc.default, (x23,), {}, "special_sinc"),
-        (torch.ops.aten.chain_matmul.default, ([x23, x45[:3], x45[:5, :4]],), {}, "chain_matmul"),
+        (torch.ops.aten.chain_matmul.default, ([x23, x45[:3], x45.t()],), {}, "chain_matmul"),
         (torch.ops.aten.ravel.default, (x23,), {}, "ravel"),
         (torch.ops.aten.linalg_vander.default, (x23[0],), {}, "linalg_vander"),
         (torch.ops.aten.linalg_vander.default, (x23[0],), {"N": 5}, "linalg_vander"),
