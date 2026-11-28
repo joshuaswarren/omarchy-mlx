@@ -361,8 +361,11 @@ def _split_sizes(a, sizes, dim):
     return tuple(mx.split(a, idx, axis=dim))
 
 def _split_even(a, split_size, dim):
-    nsec = -(-a.shape[dim] // split_size)
-    return tuple(mx.split(a, nsec, axis=dim))
+    # torch split(x, ss): pieces of length ss, last piece shorter when
+    # sz % ss — explicit sizes, not mx.split's equal-only sections.
+    sz = a.shape[dim]
+    return _split_sizes(a, [split_size] * (sz // split_size)
+                        + ([sz % split_size] if sz % split_size else []), dim)
 
 def _chunk(a, chunks, dim):
     sz = a.shape[dim]
@@ -962,6 +965,94 @@ def _tanh_backward(g, out):
     return (g32 * (1.0 - o32 * o32)).astype(d)
 
 
+def _fft_scale(norm, n, forward):
+    # aten normalization: 0 none (inverse unscaled), 1 ortho (1/sqrt(n)
+    # both ways), 2 by-N (inverse 1/n). mx ifftn already applies 1/n, so
+    # start from the UNNORMALIZED inverse and multiply.
+    if forward:
+        return {0: 1.0, 1: 1.0 / math.sqrt(n), 2: 1.0 / n}[norm]
+    return {0: float(n), 1: math.sqrt(n), 2: 1.0}[norm]
+
+
+def _fft_c2c(x, dim, normalization, forward):
+    x = _mx(x)
+    axes = tuple(int(d) % x.ndim for d in dim)
+    n = int(np.prod([x.shape[d] for d in axes]))
+    r = mx.fft.fftn(x, axes=axes) if forward else mx.fft.ifftn(x, axes=axes)
+    return r * _fft_scale(int(normalization), n, bool(forward))
+
+
+def _fft_r2c(x, dim, normalization, onesided):
+    x = _mx(x)
+    axes = tuple(int(d) % x.ndim for d in dim)
+    n = int(np.prod([x.shape[d] for d in axes]))
+    r = mx.fft.rfftn(x, axes=axes) if onesided else mx.fft.fftn(x, axes=axes)
+    return r * _fft_scale(int(normalization), n, True)
+
+
+def _fft_c2r(x, dim, normalization, last_dim_size):
+    x = _mx(x)
+    axes = tuple(int(d) % x.ndim for d in dim)
+    if axes[-1] != x.ndim - 1:
+        return _raise("_fft_c2r non-trailing dim")
+    n = int(np.prod([x.shape[d] for d in axes[:-1]])) * int(last_dim_size)
+    r = mx.fft.irfftn(x, s=[int(last_dim_size)], axes=axes)
+    return r * _fft_scale(int(normalization), n, False)
+
+
+def _linalg_det(a):
+    x = _mx(a)
+    lu, piv = mx.linalg.lu_factor(mx.swapaxes(x, -1, -2))
+    return mx.linalg.det(x), lu, (piv + 1).astype(mx.int32)
+
+
+def _linalg_slogdet(a):
+    x = _mx(a)
+    sign, logabs = mx.linalg.slogdet(x)
+    lu, piv = mx.linalg.lu_factor(mx.swapaxes(x, -1, -2))
+    return sign, logabs, lu, (piv + 1).astype(mx.int32)
+
+
+def _linalg_solve_ex(a, b, left=True, check_errors=False):
+    x, y = _mx(a), _mx(b)
+    r = mx.linalg.solve(x, y) if left else \
+        mx.swapaxes(mx.linalg.solve(mx.swapaxes(x, -1, -2),
+                                    mx.swapaxes(y, -1, -2)), -1, -2)
+    lu, piv = mx.linalg.lu_factor(x)
+    info = mx.zeros(x.shape[:-2], dtype=mx.int32)
+    return r, lu, (piv + 1).astype(mx.int32), info
+
+
+def _linalg_eigh(a, UPLO="L", compute_v=True):
+    w, v = mx.linalg.eigh(_mx(a), UPLO=UPLO)
+    if not compute_v:
+        v = mx.zeros((0,), dtype=v.dtype)
+    return w, v
+
+
+def _linalg_svd(a, full_matrices=False, compute_uv=True, driver=None):
+    x = _mx(a)
+    if full_matrices:
+        return _raise("_linalg_svd full_matrices")
+    u, sv, vh = mx.linalg.svd(x, compute_uv=compute_uv)
+    if not compute_uv:
+        e = mx.zeros((0,), dtype=u.dtype)
+        return e, sv, e
+    k = sv.shape[-1]
+    return u[..., :k], sv, vh
+
+
+def _fused_rms_norm(x, normalized_shape, w, eps):
+    x = _mx(x)
+    nd = len(normalized_shape)
+    rstd = mx.rsqrt(mx.mean(x * x, axis=tuple(range(-nd, 0)))[..., None]
+                    + (float(eps) if eps is not None else 0.0))
+    out = x * rstd
+    if w is not None:
+        out = out * _mx(w)
+    return out, rstd
+
+
 def _nll_loss_backward(gout, a, target, weight, reduction, ignore_index, tw):
     if weight is not None:
         return _raise("nll_loss_backward weight")
@@ -1228,7 +1319,7 @@ def _topk(a, k, dim=-1, largest=True, sorted=True):
     dim = (dim if dim is not None else -1) % a.ndim
     perm = [i for i in range(a.ndim) if i != dim] + [dim]
     at = mx.transpose(a, axes=perm)
-    idx = mx.argsort(-at if largest else at, axis=-1)[..., :k]
+    idx = mx.argsort(-at if largest else at, axis=-1)[..., :k].astype(mx.int32)
     vals = mx.take_along_axis(at, idx, axis=-1)
     inv = [perm.index(i) for i in range(a.ndim)]
     return (mx.transpose(vals, axes=inv), mx.transpose(idx, axes=inv).astype(mx.int64))
@@ -1248,10 +1339,10 @@ def _mode(a, dim=-1, keepdim=False):
     # first); float sorts dispatch on the device stream as usual
     if mx.issubdtype(at.dtype, mx.integer):
         with mx.stream(mx.cpu):
-            idx = mx.argsort(at, axis=-1)
+            idx = mx.argsort(at, axis=-1).astype(mx.int32)
             v = mx.take_along_axis(at, idx, axis=-1)
     else:
-        idx = mx.argsort(at, axis=-1)
+        idx = mx.argsort(at, axis=-1).astype(mx.int32)
         v = mx.take_along_axis(at, idx, axis=-1)
     eq = mx.expand_dims(v, -1) == mx.expand_dims(v, -2)
     counts = mx.sum(eq, axis=-1)
@@ -1262,7 +1353,7 @@ def _mode(a, dim=-1, keepdim=False):
     fm = mx.argmax(counts, axis=-1)
     maxc = mx.max(counts, axis=-1)
     pos = fm + maxc - 1
-    pos_ax = mx.expand_dims(pos, -1) if pos.ndim < v.ndim else pos
+    pos_ax = (mx.expand_dims(pos, -1) if pos.ndim < v.ndim else pos).astype(mx.int32)
     vals = mx.take_along_axis(v, pos_ax, axis=-1)
     index = mx.take_along_axis(idx, pos_ax, axis=-1)
     inv = [perm.index(i) for i in range(a.ndim)]
@@ -1290,9 +1381,9 @@ def _kthvalue(a, k, dim=-1, keepdim=False):
     # in the omarchy backend); see _mode
     if mx.issubdtype(at.dtype, mx.integer):
         with mx.stream(mx.cpu):
-            idx = mx.argsort(at, axis=-1)
+            idx = mx.argsort(at, axis=-1).astype(mx.int32)
     else:
-        idx = mx.argsort(at, axis=-1)
+        idx = mx.argsort(at, axis=-1).astype(mx.int32)
     # sel is itself the original position of the k-th smallest (a slot value
     # of the argsort output); taking idx at sel would double-indirect
     sel = idx[..., k - 1: k]
@@ -1464,6 +1555,50 @@ def _atan2(y, x):
     return mx.where(x_neg0 & (y == 0), fix, r)
 
 
+def _hypot(a, b):
+    # Scaled form: hi * sqrt(1 + (lo/hi)^2) never squares a large input,
+    # so 1e200-scale values do not overflow (aten.hypot contract). The
+    # where keeps hypot(0, 0) = 0 instead of 0/0 NaN; the isinf mask
+    # keeps hypot(inf, inf) = inf instead of the inf/inf NaN.
+    a, b = mx.abs(_mx(a)), mx.abs(_mx(b))
+    hi, lo = mx.maximum(a, b), mx.minimum(a, b)
+    scaled = mx.where(hi == 0, hi, hi * mx.sqrt(1.0 + (lo / hi) ** 2))
+    return mx.where(mx.isinf(hi), hi, scaled)
+
+
+def _logaddexp2(a, b):
+    # Base-2 logaddexp: max + log2(1 + 2^-|a-b|). Asymmetric infinities
+    # fall out exactly (logaddexp2(inf, -inf) = inf), and any infinite
+    # max is already the answer - equal +infs would otherwise NaN on
+    # |inf - inf|, equal -infs are -inf either way.
+    a, b = _mx(a), _mx(b)
+    m = mx.maximum(a, b)
+    return mx.where(mx.isinf(m), m,
+                    m + mx.log1p(mx.exp2(-mx.abs(a - b))) / mx.log(2.0))
+
+
+def _logcumsumexp(a, dim=-1):
+    # Stable cumulative logsumexp: shift by the row max over the finite
+    # prefix, then map the all--inf row (max = -inf makes x - m NaN)
+    # back to -inf. aten ends the prefix at the first non-finite entry:
+    # +inf gives +inf from there on, NaN gives NaN - neither poisons
+    # the positions before it.
+    x = _mx(a)
+    if mx.issubdtype(x.dtype, mx.floating):
+        pos = mx.isposinf(x)
+        nan = mx.isnan(x)
+    else:
+        pos = nan = mx.zeros(x.shape, mx.bool_)
+    xf = mx.where(pos | nan, mx.array(float("-inf"), x.dtype), x)
+    m = mx.stop_gradient(mx.max(xf, axis=dim, keepdims=True))
+    c = mx.log(mx.cumsum(mx.exp(xf - m), axis=dim)) + m
+    c = mx.where(mx.isnan(c), m, c)
+    seen_pos = mx.cummax(pos.astype(mx.int32), dim) > 0
+    seen_nan = mx.cummax(nan.astype(mx.int32), dim) > 0
+    c = mx.where(seen_pos, mx.array(float("inf"), c.dtype), c)
+    return mx.where(seen_nan, mx.array(float("nan"), c.dtype), c)
+
+
 def _astype(v, dt):
     v = _mx(v)
     return v.astype(dt) if isinstance(v, mx.array) else v
@@ -1519,6 +1654,16 @@ def _addcdiv(a, t1, t2, value=1, **k):
             / _astype(t2, cd)).astype(dt)
 
 
+def _cumsum(a, dim, dtype=None):
+    # aten.cumsum(x, dim, dtype=): per the torch docs the input is cast
+    # to dtype BEFORE the operation (same contract as the reductions).
+    a = _mx(a)
+    if dtype is not None:
+        if dtype not in _MX_DT:
+            return _raise(f"cumsum dtype {dtype}")
+        a = a.astype(_MX_DT[dtype])
+    return mx.cumsum(a, axis=dim)
+
 def _arange(*a, **k):
     # torch.arange(end) | (start, end[, step]); dynamo may pass everything
     # as kwargs (start/end/step/dtype/device) — fold them into positional.
@@ -1531,7 +1676,7 @@ def _arange(*a, **k):
         if len(args) == 1:
             args.insert(0, 0)
         args.append(k["step"])
-    dtype = _MX_DT.get(k.get("dtype"))
+    dtype = _q71_dt(k)
     if dtype is None and all(type(v) is int for v in args):
         dtype = mx.int64   # torch.arange defaults to int64 for integral args
     return mx.arange(*args, dtype=dtype)
@@ -2171,6 +2316,100 @@ def _glu(a, dim=-1):
         return _raise("glu")
     lo, hi = mx.split(f, 2, axis=dim % a.ndim)
     return (lo * mx.sigmoid(hi)).astype(a.dtype)
+
+def _pixel_shuffle(a, upscale_factor):
+    # aten.pixel_shuffle(input, r): (N, C*r*r, H, W) -> (N, C, H*r, W*r)
+    # by moving the r*r channel blocks into the spatial dims.
+    a = _mx(a)
+    if a.ndim < 3 or upscale_factor <= 0:
+        return _raise("pixel_shuffle")
+    r = upscale_factor
+    n = a.shape[-3] // (r * r)
+    if a.shape[-3] != n * r * r:
+        return _raise("pixel_shuffle channels")
+    lead = a.shape[:-3]
+    h, w = a.shape[-2:]
+    x = mx.reshape(a, lead + (n, r, r, h, w))
+    # permute to (..., n, h, r, w, r) — move the two r dims out in order.
+    d = x.ndim
+    order = list(range(d - 5)) + [d - 5, d - 2, d - 4, d - 1, d - 3]
+    x = mx.transpose(x, axes=order)
+    return mx.reshape(x, lead + (n, h * r, w * r))
+
+
+def _pixel_unshuffle(a, downscale_factor):
+    # aten.pixel_unshuffle(input, r): (N, C, H, W) -> (N, C*r*r, H/r, W/r)
+    if a.ndim < 3 or downscale_factor <= 0:
+        return _raise("pixel_unshuffle")
+    r = downscale_factor
+    h, w = a.shape[-2:]
+    if h % r or w % r:
+        return _raise("pixel_unshuffle size")
+    lead = a.shape[:-3]
+    c = a.shape[-3]
+    x = mx.reshape(a, lead + (c, h // r, r, w // r, r))
+    d = x.ndim
+    order = list(range(d - 5)) + [d - 5, d - 3, d - 1, d - 4, d - 2]
+    x = mx.transpose(x, axes=order)
+    return mx.reshape(x, lead + (c * r * r, h // r, w // r))
+
+
+def _one_hot(a, num_classes=-1):
+    # aten.one_hot(self, num_classes=-1): int64 input -> one-hot rows of
+    # num_classes (or max+1 when -1); out-of-range classes stay all-zero.
+    a = _mx(a)
+    if num_classes == -1:
+        if a.size == 0:
+            return _raise("one_hot empty")
+        num_classes = int(np.array(mx.max(a)).item()) + 1
+    if num_classes <= 0:
+        return _raise("one_hot num_classes")
+    return (mx.equal(a[..., None],
+                     mx.arange(num_classes))).astype(mx.int64)
+def _scatter(a, dim, index, src, add=False):
+    # aten.scatter(input, dim, index, src) writes src into input at the
+    # indexed positions along dim; scatter_add accumulates instead. The
+    # .value overloads pass a Scalar in place of src.
+    #
+    # torch walks the index positions in row-major order: a later write to
+    # an already-written position wins (scatter) and scatter_add adds onto
+    # the value the earlier writes left. put_along_axis leaves that order
+    # undefined, so under duplicate indices it diverges from torch — the
+    # writes go one position at a time here, in torch's order. 2-D only;
+    # higher ranks defer to CPU rather than guess.
+    a = _mx(a)
+    if a.ndim != 2:
+        return _raise(f"scatter rank {a.ndim}")
+    idx = _mx(index).astype(mx.int32)
+    idx_np = np.array(idx)
+    dim = dim % a.ndim
+    scalar_src = not hasattr(src, "shape")
+    if scalar_src:
+        src_mx = mx.full(idx.shape, src, dtype=a.dtype)
+    else:
+        src_mx = _mx(src)
+    rows, cols = a.shape
+    row_grid = mx.arange(rows)[:, None]
+    col_grid = mx.arange(cols)[None, :]
+    cur = a
+    for pos in np.ndindex(idx_np.shape):
+        i, j = int(pos[0]), int(pos[1])
+        trow = int(idx_np[i, j]) if dim == 0 else i
+        tcol = j if dim == 0 else int(idx_np[i, j])
+        val = src_mx[i, j]
+        mask = (row_grid == trow) & (col_grid == tcol)
+        if add:
+            held = mx.take(mx.flatten(cur), mx.array(trow * cols + tcol))
+            cur = mx.where(mask, held + val.astype(cur.dtype), cur)
+        else:
+            cur = mx.where(mask, val.astype(cur.dtype), cur)
+    return cur.astype(a.dtype)
+
+
+def _take(a, index):
+    # aten.take(input, index): flatten first, then gather.
+    return mx.take(mx.flatten(_mx(a)), _mx(index).astype(mx.int32))
+
 def _frac(a):
     # aten.frac(input): x - trunc(x); the sign keeps with x (-2.3 -> -0.3,
     # NOT x - floor(x) which would give +0.7).
@@ -2178,8 +2417,979 @@ def _frac(a):
     return a - mx.trunc(a)
 
 
+def _sort(a, dim=-1, descending=False, stable=None):
+    a = _mx(a)
+    if descending:
+        # negating keeps equal-element order semantics of torch's unstable sort
+        idx = mx.argsort(-a, axis=dim)
+    else:
+        idx = mx.argsort(a, axis=dim)
+    v = mx.take_along_axis(a, idx, axis=dim)
+    return (v, idx.astype(mx.int64))
+
+
+def _median_dim(a, dim, keepdim=False):
+    # torch takes the LOWER middle element and reports its source index
+    a = _mx(a)
+    n = a.shape[dim]
+    idx = mx.argsort(a, axis=dim)
+    k = (n - 1) // 2
+    sl = [slice(None)] * a.ndim
+    sl[dim] = slice(k, k + 1)
+    mid_idx = idx[tuple(sl)]
+    mid_val = mx.take_along_axis(a, mid_idx, axis=dim)
+    if not keepdim:
+        mid_idx = mx.squeeze(mid_idx, axis=dim)
+        mid_val = mx.squeeze(mid_val, axis=dim)
+    return (mid_val, mid_idx.astype(mx.int64))
+
+
+def _median_flat(a):
+    a = _mx(a).reshape(-1)
+    s = mx.sort(a)
+    return s[(a.size - 1) // 2]
+
+
+def _median(a, dim=None, keepdim=False):
+    if dim is None:
+        return _median_flat(a)
+    return _median_dim(a, dim, keepdim)
+
+
+def _nanmedian(a, dim=None, keepdim=False):
+    # NaN excluded: sort with NaN pinned to +inf, pick (cnt-1)//2 per slice
+    a = _mx(a)
+    if dim is None:
+        flat = a.reshape(-1)
+        fin = mx.where(mx.isnan(flat), mx.array(float("inf"), flat.dtype), flat)
+        cnt = int(np.array(mx.sum(~mx.isnan(flat))))
+        if cnt == 0:
+            return mx.array(float("nan"), flat.dtype)
+        s = mx.sort(fin)
+        return s[(cnt - 1) // 2]
+    n = a.shape[dim]
+    fin = mx.where(mx.isnan(a), mx.array(float("inf"), a.dtype), a)
+    idx = mx.argsort(fin, axis=dim)
+    vals = mx.take_along_axis(fin, idx, axis=dim)
+    cnt = mx.sum(~mx.isnan(a), axis=dim, keepdims=True)
+    k = mx.maximum((cnt - 1) // 2, 0)
+    mid_val = mx.take_along_axis(vals, k, axis=dim)
+    mid_val = mx.where(cnt == 0, mx.array(float("nan"), a.dtype), mid_val)
+    mid_idx = mx.take_along_axis(idx, k, axis=dim)
+    if not keepdim:
+        mid_val = mx.squeeze(mid_val, axis=dim)
+        mid_idx = mx.squeeze(mid_idx, axis=dim)
+    return (mid_val, mid_idx.astype(mx.int64))
+
+
+def _aminmax(a, dim=None, keepdim=False):
+    a = _mx(a)
+    if dim is None:
+        return (mx.min(a), mx.max(a))
+    return (mx.min(a, axis=dim, keepdims=keepdim),
+            mx.max(a, axis=dim, keepdims=keepdim))
+
+
+def _cummaxmin(a, dim, which):
+    # indices = last j <= i where a[j] equals the running extreme (ties go late)
+    a = _mx(a)
+    am = mx.moveaxis(a, dim, -1)
+    n = am.shape[-1]
+    v = mx.cummax(am, axis=-1) if which == "max" else mx.cummin(am, axis=-1)
+    j = mx.arange(n)
+    le = j[None, :] <= j[:, None]                      # (i, j)
+    eq = (am[..., None, :] == v[..., :, None]) & le
+    idx = mx.max(mx.where(eq, j[None, :], -1), axis=-1)
+    return (mx.moveaxis(v, -1, dim),
+            mx.moveaxis(idx, -1, dim).astype(mx.int64))
+
+
+def _searchsorted(seq, self_, out_int32=False, right=False, side=None, sorter=None):
+    seq, v = _mx(seq), _mx(self_)
+    if sorter is not None:
+        seq = mx.take(seq, _mx(sorter).astype(mx.int64))
+    idx = mx.searchsorted(seq, v, side=side or ("right" if right else "left"))
+    return idx.astype(mx.int32 if out_int32 else mx.int64)
+
+
+def _bucketize(a, boundaries, out_int32=False, right=False):
+    idx = mx.searchsorted(_mx(boundaries), _mx(a),
+                          side="right" if right else "left")
+    return idx.astype(mx.int32 if out_int32 else mx.int64)
+
+
+def _unique_consecutive(a, return_inverse=False, return_counts=False, dim=None):
+    a = _mx(a)
+    if dim is None:
+        a = a.reshape(-1)
+        ax = 0
+    else:
+        ax = dim % a.ndim
+    am = mx.moveaxis(a, ax, 0)
+    n = am.shape[0]
+    keep = mx.concatenate([
+        mx.ones((1,), dtype=mx.bool_),
+        mx.any(am[1:] != am[:-1], axis=tuple(range(1, am.ndim))),
+    ])
+    cnt_arr = mx.sum(keep.astype(mx.int32))
+    # kept positions, in order: stable argsort of ~keep puts kept first
+    order = mx.argsort((~keep).astype(mx.int32))
+    kept = order[:int(np.array(cnt_arr))]
+    out = mx.take(am, kept, axis=0)
+    out = mx.moveaxis(out, 0, ax)
+    inv = (mx.cumsum(keep.astype(mx.int32), axis=0) - 1).astype(mx.int64)
+    ends = mx.concatenate([kept[1:], mx.array([n], dtype=kept.dtype)])
+    counts = (ends - kept).astype(mx.int64)
+    return (out, inv, counts)  # aten always populates all three
+def _linalg_qr(a, mode="reduced"):
+    a = _mx(a)
+    q, r = mx.linalg.qr(a)
+    if mode == "r":
+        return (mx.zeros((0,), dtype=a.dtype), r)
+    if mode == "complete" and a.shape[-2] > a.shape[-1]:
+        return _raise("qr complete")  # mx.qr is reduced-only
+    return (q, r)
+
+
+def _linalg_lu(a, pivot=True):
+    # mx.lu returns a permutation vector with LU = A[p]; aten wants the
+    # P matrix with PA = LU -> P = I[p].
+    if not pivot:
+        return _raise("lu pivot=False")  # mx always pivots; CPU aten raises too
+    a = _mx(a)
+    p, l, u = mx.linalg.lu(a)
+    return (mx.eye(a.shape[-2], dtype=a.dtype)[p], l, u)
+
+
+def _linalg_lu_factor_ex(a, pivot=True, check_errors=False):
+    if not pivot:
+        return _raise("lu_factor pivot=False")
+    lu, piv = mx.linalg.lu_factor(_mx(a))
+    info = mx.zeros(piv.shape[:-1], dtype=mx.int32)
+    return (lu, piv + 1, info)  # aten pivots are 1-based
+
+
+def _first_bad_info(bad):
+    # aten info contract: 1-based index of the first failing pivot per
+    # matrix, 0 when the whole batch decomposed cleanly.
+    idx = mx.argmax(bad.astype(mx.int32), axis=-1) + 1
+    return mx.where(mx.any(bad, axis=-1), idx, mx.zeros_like(idx)).astype(mx.int32)
+
+
+def _lu_sing_mask(a):
+    # an exact-zero U pivot marks a singular input, per batch element.
+    lu, _piv = mx.linalg.lu_factor(_mx(a))
+    return mx.diagonal(lu, axis1=-2, axis2=-1) == 0
+
+
+def _linalg_inv(a):
+    a = _mx(a)
+    if bool(np.array(mx.any(_lu_sing_mask(a))).item()):
+        return _raise("linalg_inv singular")  # torch raises _LinAlgError
+    return mx.linalg.inv(a)
+
+
+def _linalg_inv_ex(a, check_errors=False):
+    a = _mx(a)
+    return (mx.linalg.inv(a), _first_bad_info(_lu_sing_mask(a)))
+
+
+def _linalg_solve_tri(a, b, upper, left=True, unitriangular=False):
+    a, b = _mx(a), _mx(b)
+    if unitriangular:
+        # diagonal forced to 1: A' = A + (1 - diag(A)) * I
+        a = a + (1 - mx.diagonal(a, axis1=-2, axis2=-1))[..., None] * mx.eye(a.shape[-1], dtype=a.dtype)
+    if not left:
+        # X A = B  <=>  A^T X^T = B^T
+        return mx.swapaxes(mx.linalg.solve_triangular(
+            mx.swapaxes(a, -1, -2), mx.swapaxes(b, -1, -2),
+            upper=not upper), -1, -2)
+    return mx.linalg.solve_triangular(a, b, upper=upper)
+
+
+def _matrix_exp(a):
+    # scaling & squaring on the Taylor series: scale to ||A||_inf < ~0.5
+    a = _mx(a)
+    n = a.shape[-1]
+    infn = float(np.array(mx.max(mx.sum(mx.abs(a), axis=-1))))
+    s = max(0, int(np.ceil(np.log2(infn / 0.4))) if infn > 0.4 else 0)
+    x = a / float(2 ** s)
+    e = mx.eye(n, dtype=a.dtype)
+    term = mx.eye(n, dtype=a.dtype)
+    for k in range(1, 18):
+        term = term @ x / k
+        e = e + term
+    for _ in range(s):
+        e = e @ e
+    return e
+
+
+def _chol_bad(l):
+    # a non-positive or NaN factor diagonal marks a non-PD input; the
+    # first bad position is aten's info (1-based, via _first_bad_info).
+    return ~(mx.diagonal(l, axis1=-2, axis2=-1) > 0)
+
+
+def _linalg_cholesky(a, upper=False):
+    l = mx.linalg.cholesky(_mx(a), upper=upper)
+    if bool(np.array(mx.any(_chol_bad(l))).item()):
+        return _raise("linalg_cholesky not positive-definite")
+    return l
+
+
+def _linalg_cholesky_ex(a, upper=False, check_errors=False):
+    l = mx.linalg.cholesky(_mx(a), upper=upper)
+    return (l, _first_bad_info(_chol_bad(l)))
+
+
+def _linalg_solve(A, B, left=True):
+    A = _mx(A)
+    if bool(np.array(mx.any(_lu_sing_mask(A))).item()):
+        return _raise("linalg_solve singular")
+    if left:
+        return mx.linalg.solve(A, _mx(B))
+    return mx.swapaxes(mx.linalg.solve(
+        mx.swapaxes(A, -1, -2), mx.swapaxes(_mx(B), -1, -2)), -1, -2)
+
+
+def _linalg_solve_ex(A, B, left=True, check_errors=False):
+    A = _mx(A)
+    if left:
+        x = mx.linalg.solve(A, _mx(B))
+    else:
+        x = mx.swapaxes(mx.linalg.solve(
+            mx.swapaxes(A, -1, -2), mx.swapaxes(_mx(B), -1, -2)), -1, -2)
+    return (x, _first_bad_info(_lu_sing_mask(A)))
+
+
+def _svd(a, some=True, compute_uv=True):
+    a = _mx(a)
+    u, s, vh = mx.linalg.svd(a, compute_uv=compute_uv)
+    if not compute_uv:
+        return (u, s, vh)
+    m, n = a.shape[-2], a.shape[-1]
+    if some:
+        u = u[..., :min(m, n)]
+        vh = vh[..., :min(m, n), :]
+    return (u, s, vh)
+
+
+def _lu_unpack(lu_data, lu_piv, unpack_data=True, unpack_pivots=True):
+    lu, piv = _mx(lu_data), _mx(lu_piv).astype(mx.int32)
+    if lu.ndim > 2 or piv.ndim > 1:
+        return _raise("lu_unpack batched")  # pivot replay is unbatched only
+    m, n = lu.shape[-2], lu.shape[-1]
+    k = min(m, n)
+    l = mx.eye(m, k, dtype=lu.dtype) + mx.tril(lu[..., :m, :k], -1)
+    u = mx.triu(lu[..., :k, :n])
+    pmat = mx.eye(m, dtype=lu.dtype)
+    if unpack_pivots:
+        perm = mx.arange(m)
+        for i in range(piv.shape[-1]):
+            pi = piv[i] - 1
+            at_i = mx.take(perm, pi)
+            at_pi = perm[i]
+            perm = mx.where(mx.arange(m) == i, at_i,
+                            mx.where(mx.arange(m) == pi, at_pi, perm))
+        # torch's P is the inverse of the applied-swaps matrix (A = P L U)
+        pmat = mx.swapaxes(mx.eye(m, dtype=lu.dtype)[perm], -1, -2)
+    return (pmat, l, u)
+
+
+def _triangular_solve(b, a, upper=True, transpose=False, unitriangular=False):
+    a = _mx(a)
+    aa = mx.swapaxes(a, -1, -2) if transpose else a
+    return (_linalg_solve_tri(aa, _mx(b), upper if not transpose else not upper,
+                              True, unitriangular), a)
+
+
+def _cholesky_solve(b, c, upper=False):
+    # A = LL^T (or U^T U): two triangular solves.
+    c = _mx(c)
+    if upper:
+        y = mx.linalg.solve_triangular(mx.swapaxes(c, -1, -2), _mx(b), upper=False)
+        return mx.linalg.solve_triangular(c, y, upper=True)
+    y = mx.linalg.solve_triangular(c, _mx(b), upper=False)
+    return mx.linalg.solve_triangular(mx.swapaxes(c, -1, -2), y, upper=True)
+
+
+def _renorm(a, p, dim, maxnorm):
+    # aten norm is over all axes EXCEPT dim (each index of dim bounds a slice)
+    a = _mx(a)
+    axes = tuple(i for i in range(a.ndim) if i != dim % a.ndim)
+    d = mx.sum(mx.abs(a) ** float(p), axis=axes, keepdims=True) ** (1.0 / float(p))
+    scale = mx.minimum(mx.array(1.0, dtype=a.dtype), float(maxnorm) / (d + 1e-7))
+    return a * scale
+
+
+def _pinv(a, rcond, hermitian=False):
+    a = _mx(a)
+    m, n = a.shape[-2], a.shape[-1]
+    if hermitian:
+        w, v = mx.linalg.eigh(a)
+        tol = float(rcond) * mx.max(mx.abs(w), axis=-1, keepdims=True)
+        iw = mx.where(mx.abs(w) > tol, 1.0 / w, mx.zeros_like(w))
+        return (v * iw[..., None, :]) @ mx.swapaxes(v, -1, -2)
+    u, s, vh = mx.linalg.svd(a)
+    k = min(m, n)
+    tol = float(rcond) * mx.max(s, axis=-1, keepdims=True)
+    is_ = mx.where(s > tol, 1.0 / s, mx.zeros_like(s))
+    # pinv = V S+ U^T with the thin k-slices of the full factors
+    vk = mx.swapaxes(vh[..., :k, :], -1, -2)
+    uk = u[..., :k]
+    return (vk * is_[..., None, :]) @ mx.swapaxes(uk, -1, -2)
+
+
+def _matrix_power(a, n):
+    a = _mx(a)
+    if n == 0:
+        return mx.broadcast_to(mx.eye(a.shape[-1], dtype=a.dtype), a.shape)
+    if n < 0:
+        a, n = _linalg_inv(a), -n
+    out = mx.broadcast_to(mx.eye(a.shape[-1], dtype=a.dtype), a.shape)
+    while n:
+        if n & 1:
+            out = out @ a
+        a = a @ a
+        n >>= 1
+    return out
+
+
+def _hh_full(r, t):
+    # Q = H_1 ... H_k, H_i = I - tau_i v_i v_i^T with v_i = e_i + R[i+1:, i]
+    m, n = r.shape[-2], r.shape[-1]
+    q = mx.eye(m, dtype=r.dtype)
+    for i in range(min(m, n)):
+        v = mx.concatenate([mx.zeros((i,), dtype=r.dtype),
+                            mx.ones((1,), dtype=r.dtype),
+                            r[i + 1:, i]])
+        q = q - t[i] * (q @ v)[:, None] * v[None, :]
+    return q
+
+
+def _householder(input_, tau):
+    r = _mx(input_)
+    if r.ndim != 2:
+        return _raise("householder_product batched")
+    return _hh_full(r, _mx(tau))[:, :r.shape[-1]]  # aten returns the thin Q
+
+
+def _ormqr(input_, input2, input3, left=True, transpose=False):
+    # aten arg order: (reflectors, tau, other) — out is op(Q) @ other.
+    r, t = _mx(input_), _mx(input2)
+    if r.ndim != 2:
+        return _raise("ormqr batched")
+    q = _hh_full(r, t)
+    if transpose:
+        q = mx.swapaxes(q, -1, -2)
+    return (q @ _mx(input3)) if left else (_mx(input3) @ q)
+
+
+def _lu_solve(b, lu_data, lu_piv):
+    lu, piv = _mx(lu_data), _mx(lu_piv).astype(mx.int32)
+    if lu.ndim > 2 or piv.ndim > 1 or lu.shape[-2] != lu.shape[-1]:
+        return _raise("lu_solve non-square/batched")
+    m = lu.shape[-2]
+    perm = mx.arange(m)
+    for i in range(piv.shape[-1]):
+        pi = piv[i] - 1
+        at_i = mx.take(perm, pi)
+        at_pi = perm[i]
+        perm = mx.where(mx.arange(m) == i, at_i,
+                        mx.where(mx.arange(m) == pi, at_pi, perm))
+    y = mx.take(_mx(b), perm, axis=-2)  # P b
+    z = mx.linalg.solve_triangular(
+        mx.tril(lu[..., :m, :], -1) + mx.eye(m, dtype=lu.dtype), y, upper=False)
+    return mx.linalg.solve_triangular(mx.triu(lu), z, upper=True)
+
+
+def _matrix_rank(a, tol, hermitian=False):
+    a = _mx(a)
+    s = mx.linalg.eigvalsh(a) if hermitian else mx.linalg.svd(a)[1]
+    s = mx.abs(s)
+    return mx.sum(s > _mx(tol), axis=-1).astype(mx.int64)
+
+
+def _eigh_uplo(a, UPLO="L"):
+    a = _mx(a)
+    if UPLO != "L":
+        a = mx.swapaxes(a, -1, -2)
+    return mx.linalg.eigh(a)
+
+
+def _eigvalsh_uplo(a, UPLO="L"):
+    return _eigh_uplo(a, UPLO)[0]
+def _loss_reduce(l, reduction):
+    # plain element losses: mean divides by numel even when weighted.
+    if reduction == "none":
+        return l
+    if reduction == "sum":
+        return mx.sum(l)
+    return mx.mean(l)
+
+
+def _bce(x, t, weight=None, reduction="mean"):
+    x, t = _mx(x), _mx(t)
+    l = -(t * mx.log(x) + (1 - t) * mx.log(1 - x))
+    if weight is not None:
+        l = l * _mx(weight)
+    return _loss_reduce(l, _red(reduction, None, None))
+
+
+def _bce_logits(x, t, weight=None, pos_weight=None, reduction="mean"):
+    # -t*pw*logσ(x) - (1-t)*logσ(-x); logσ(v) = -log1p(e^{-v})
+    x, t = _mx(x), _mx(t)
+    lsg = lambda v: -mx.log1p(mx.exp(-v))
+    pw = _mx(pos_weight) if pos_weight is not None else 1.0
+    l = -(pw * t * lsg(x) + (1 - t) * lsg(-x))
+    if weight is not None:
+        l = l * _mx(weight)
+    return _loss_reduce(l, _red(reduction, None, None))
+
+
+def _huber(x, t, delta, reduction):
+    d = mx.abs(_mx(x) - _mx(t))
+    l = mx.where(d < delta, 0.5 * d * d, delta * (d - 0.5 * delta))
+    return _loss_reduce(l, _red(reduction, None, None))
+
+
+def _smooth_l1(x, t, beta, reduction):
+    d = mx.abs(_mx(x) - _mx(t))
+    l = mx.where(d < beta, 0.5 * d * d / beta, d - 0.5 * beta)
+    return _loss_reduce(l, _red(reduction, None, None))
+
+
+def _hinge_emb(x, t, margin, reduction):
+    x, t = _mx(x), _mx(t)
+    l = mx.where(t == 1, x, mx.maximum(margin - x, 0.0))
+    return _loss_reduce(l, _red(reduction, None, None))
+
+
+def _margin_rank(x1, x2, t, margin, reduction):
+    l = mx.maximum(margin - _mx(t) * (_mx(x1) - _mx(x2)), 0.0)
+    return _loss_reduce(l, _red(reduction, None, None))
+
+
+def _multi_margin(x, t, p, margin, weight, reduction):
+    # row-wise: sum_{j != t} relu(margin - x_t + x_j)^p / C, times w[t].
+    x, t = _mx(x), _mx(t).astype(mx.int32)
+    C = x.shape[-1]
+    xt = mx.take_along_axis(x, t[..., None], axis=-1)
+    l = mx.maximum(margin - xt + x, 0.0) ** float(p)
+    l = l * (t[..., None] != mx.arange(C)).astype(l.dtype)
+    l = mx.sum(l, axis=-1) / C
+    if weight is not None:
+        l = l * _mx(weight)[t]
+    return _loss_reduce(l, _red(reduction, None, None))
+
+
+def _pairwise_dist(x1, x2, p, eps, keepdim):
+    d = mx.abs(_mx(x1) - _mx(x2))
+    l = mx.sum(d ** float(p), axis=1, keepdims=keepdim) ** (1.0 / float(p))
+    return mx.maximum(l, eps)
+
+
+def _dist(x, y, p):
+    d = mx.abs(_mx(x) - _mx(y))
+    p = float(p)
+    if p == 0:
+        return mx.sum((d != 0).astype(mx.int64))
+    if p == float("inf"):
+        return mx.max(d)
+    if p == float("-inf"):
+        return mx.min(d)
+    return mx.sum(d ** p) ** (1.0 / p)
+
+
+def _cos_emb_loss(x1, x2, t, margin, reduction):
+    x1, x2, t = _mx(x1), _mx(x2), _mx(t)
+    cos = mx.sum(x1 * x2, axis=1) / (
+        _l2_clamped(x1, 1, 1e-12) * _l2_clamped(x2, 1, 1e-12))
+    l = mx.where(t == 1, 1 - cos, mx.maximum(cos - margin, 0.0))
+    return _loss_reduce(l, _red(reduction, None, None))
+def _diag_embed(a, offset=0, dim1=-2, dim2=-1):
+    # aten: the last dim walks the diagonal; dim1/dim2 name the two new
+    # axes in the output's (ndim+1)-space; input's remaining dims fill
+    # the leftover positions in order.
+    a = _mx(a)
+    nd = a.ndim + 1
+    d1, d2 = dim1 % nd, dim2 % nd
+    if d1 == d2:
+        return _raise("diag_embed same dims")
+    n = a.shape[-1] + abs(offset)
+    e = ((mx.arange(n)[None, :] - mx.arange(n)[:, None]) == offset).astype(a.dtype)
+    # entry (i,j) on the offset diagonal reads a[..., i + min(0,offset)]
+    ki = mx.clip(mx.arange(n) + min(0, offset), 0, a.shape[-1] - 1)
+    res = mx.take(a, ki, axis=-1)[..., :, None] * e
+    perm = []
+    ri = iter(range(nd - 2))
+    for p in range(nd):
+        perm.append(nd - 2 if p == d1 else nd - 1 if p == d2 else next(ri))
+    return mx.transpose(res, perm)
+
+
+def _block_diag(ts):
+    # aten: 0-d -> 1x1 cell, 1-d -> a single 1xn row (NOT a diagonal),
+    # 2-d -> the block as-is. Compose as padded blocks summed.
+    mats = []
+    for t in ts:
+        t = _mx(t)
+        if t.ndim == 0:
+            t = mx.reshape(t, (1, 1))
+        elif t.ndim == 1:
+            t = t[None, :]
+        elif t.ndim > 2:
+            return _raise("block_diag ndim>2")
+        mats.append(t)
+    dt = mats[0].dtype
+    mats = [m.astype(dt) for m in mats]
+    R = sum(m.shape[0] for m in mats)
+    C = sum(m.shape[1] for m in mats)
+    acc = mx.zeros((R, C), dtype=dt)
+    ro = co = 0
+    for m in mats:
+        acc = acc + mx.pad(m, [(ro, R - ro - m.shape[0]),
+                               (co, C - co - m.shape[1])])
+        ro += m.shape[0]
+        co += m.shape[1]
+    return acc
+
+
+def _tri_indices(row, col, offset, dtype, lower):
+    # static-shape producer: row/col are python ints at lower time, so
+    # the index grid is computed eagerly.
+    r, c = np.meshgrid(np.arange(row), np.arange(col), indexing="ij")
+    m = (c - r <= offset) if lower else (c - r >= offset)
+    idx = np.stack([r[m], c[m]])
+    mdt = _MX_DT.get(dtype, mx.int64) if dtype is not None else mx.int64
+    return mx.array(idx).astype(mdt)
+
+
+def _pixel_shuffle(a, upscale_factor):
+    # (N, C*r^2, H, W) -> (N, C, H*r, W*r); channels decompose (c, rh, rw).
+    a = _mx(a)
+    r = int(upscale_factor)
+    n, c, h, w = a.shape
+    a = mx.reshape(a, (n, c // (r * r), r, r, h, w))
+    a = mx.transpose(a, (0, 1, 4, 2, 5, 3))
+    return mx.reshape(a, (n, c // (r * r), h * r, w * r))
+
+
+def _pixel_unshuffle(a, downscale_factor):
+    a = _mx(a)
+    r = int(downscale_factor)
+    n, c, h, w = a.shape
+    a = mx.reshape(a, (n, c, h // r, r, w // r, r))
+    a = mx.transpose(a, (0, 1, 3, 5, 2, 4))
+    return mx.reshape(a, (n, c * r * r, h // r, w // r))
+
+
+def _channel_shuffle(a, groups):
+    a = _mx(a)
+    g = int(groups)
+    n, c = a.shape[0], a.shape[1]
+    sh = [n, g, c // g] + list(a.shape[2:])
+    a = mx.reshape(a, sh)
+    a = mx.transpose(a, [0, 2, 1] + list(range(3, a.ndim)))
+    return mx.reshape(a, [n, c] + list(a.shape[3:]))
+def _bcast_axis(v, axis, ndim):
+    sh = [1] * ndim
+    sh[axis] = v.shape[0]
+    return mx.reshape(v, sh)
+
+
+def _area_positions(mscale, out, align, n):
+    # aten area_pixel_compute_source_index: align_corners maps corners,
+    # else half-pixel centers. mscale is the in/out ratio — 1/scale_factor
+    # when the caller supplied scales. Positions are unclamped floats.
+    i = mx.arange(out)
+    if align:
+        return i * ((n - 1) / (out - 1)) if out > 1 else mx.zeros((out,), dtype=mx.float32)
+    return (i + 0.5) * mscale - 0.5
+
+
+def _cubic_w(d):
+    # Keys cubic convolution kernel, a = -0.75 (aten's bicubic).
+    a = -0.75
+    d = mx.abs(d)
+    w1 = (a + 2) * d ** 3 - (a + 3) * d ** 2 + 1
+    w2 = a * d ** 3 - 5 * a * d ** 2 + 8 * a * d - 4 * a
+    return mx.where(d <= 1, w1, w2)
+
+
+def _interp_axis(a, axis, out, mode, align, mscale):
+    n = a.shape[axis]
+    if mode == "nearest":
+        idx = mx.floor(mx.arange(out) * mscale).astype(mx.int32)
+        return mx.take(a, mx.clip(idx, 0, n - 1), axis=axis)
+    raw = _area_positions(mscale, out, align, n)
+    # aten clamps the position for linear modes but not for cubic —
+    # cubic keeps an out-of-range fraction and clamps only its taps.
+    pos = raw if mode == "bicubic" else mx.clip(raw, 0.0, float(n - 1))
+    i0 = mx.floor(pos)
+    t = pos - i0
+    i0i = i0.astype(mx.int32)
+    if mode == "bicubic":
+        ws = [_cubic_w(t + 1), _cubic_w(t), _cubic_w(1 - t), _cubic_w(2 - t)]
+        acc = None
+        for k in range(4):
+            ik = mx.clip(i0i + (k - 1), 0, n - 1)
+            term = mx.take(a, ik, axis=axis) * _bcast_axis(ws[k], axis, a.ndim)
+            acc = term if acc is None else acc + term
+        return acc
+    i1i = mx.clip(i0i + 1, 0, n - 1)
+    i0i = mx.clip(i0i, 0, n - 1)
+    w = _bcast_axis(t, axis, a.ndim)
+    return mx.take(a, i0i, axis=axis) * (1 - w) + mx.take(a, i1i, axis=axis) * w
+
+
+_SCALE_KEYS = {1: ("scales",), 2: ("scales_h", "scales_w"),
+               3: ("scales_d", "scales_h", "scales_w")}
+
+
+def _up(a, k, mode, align, output_size, args, kw):
+    # shared resolver: .default overloads carry per-axis scales_<dhw>
+    # (or `scales` for 1d); .vec carries scale_factors. Positional extras
+    # disambiguate by type: lists are scale_factors, scalars per-axis.
+    a = _mx(a)
+    keys = _SCALE_KEYS[k]
+    named = [kw.get(key) for key in keys]
+    sf = list(kw["scale_factors"]) if kw.get("scale_factors") is not None else None
+    extra = list(args)
+    for v in extra:
+        if isinstance(v, (list, tuple)) or isinstance(v, mx.array) and v.ndim:
+            sf = list(v)
+        else:
+            for j in range(k):
+                if named[j] is None:
+                    named[j] = v
+                    break
+    if sf is None:
+        sf = [s for s in named if s is not None] if any(
+            s is not None for s in named) else None
+        sf = sf if sf is not None and len(sf) == k else None
+    # aten: output_size fixes the shape; a given scale_factor (per axis,
+    # scalar, or list) instead drives the source-index mapping as 1/sf.
+    if output_size is not None:
+        out = [int(s) for s in output_size]
+        if len(out) != k:
+            return _raise("upsample output_size")
+    elif sf is not None:
+        out = [max(int(np.floor(a.shape[a.ndim - k + j] * float(sf[j]))), 1)
+               for j in range(k)]
+    else:
+        return _raise("upsample size/scales")
+    msc = [1.0 / float(sf[j]) if sf is not None else
+           a.shape[a.ndim - k + j] / out[j] for j in range(k)]
+    a, f = _opmath_f32(a)
+    for j in range(k):
+        f = _interp_axis(f, a.ndim - k + j, out[j], mode, align, msc[j])
+    return f.astype(a.dtype)
+def _split_spec(args, kw):
+    # the split family's overloads name their spec arg differently:
+    # sections / indices / tensor_indices_or_sections / split_size /
+    # split_sizes; positional works for all.
+    if args:
+        return args[0]
+    for k in ("sections", "indices", "tensor_indices_or_sections",
+              "split_size", "split_sizes"):
+        if kw.get(k) is not None:
+            return kw[k]
+    return None
+
+
+def _tensor_split(a, *args, dim=0, **kw):
+    # aten.tensor_split: int -> nearly equal sections (first r get one
+    # extra); index list -> split at those boundaries; a tensor arg is
+    # sections when 0-dim, indices when 1-dim.
+    a = _mx(a)
+    spec = _split_spec(args, kw)
+    if len(args) > 1:
+        dim = args[1]
+    if isinstance(spec, mx.array):
+        spec = int(spec) if spec.ndim == 0 else np.array(spec).tolist()
+    if isinstance(spec, torch.Tensor):
+        spec = int(spec) if spec.ndim == 0 else spec.tolist()
+    dim %= a.ndim
+    n = a.shape[dim]
+    if isinstance(spec, int):
+        if spec <= 0:
+            return _raise("tensor_split sections <= 0")
+        q, r = divmod(n, spec)
+        return _split_sizes(a, [q + 1] * r + [q] * (spec - r), dim)
+    return _split_sizes(a, [j - i for i, j in
+                            zip([0] + list(spec), list(spec) + [n])], dim)
+
+
+def _axis_split(a, spec, dim):
+    # hsplit/vsplit/dsplit: int sections must divide evenly (unlike
+    # tensor_split); index list splits at boundaries.
+    a = _mx(a)
+    if isinstance(spec, mx.array):
+        spec = np.array(spec).tolist()
+    if isinstance(spec, torch.Tensor):
+        spec = spec.tolist()
+    dim %= a.ndim
+    n = a.shape[dim]
+    if isinstance(spec, int):
+        if spec <= 0 or n % spec:
+            return _raise("axis_split uneven")
+        return _split_even(a, n // spec, dim)
+    return _split_sizes(a, [j - i for i, j in
+                            zip([0] + list(spec), list(spec) + [n])], dim)
+
+
+def _hsplit(a, *args, **kw):
+    return _axis_split(a, _split_spec(args, kw), 0 if a.ndim == 1 else 1)
+
+
+def _vsplit(a, *args, **kw):
+    return _axis_split(a, _split_spec(args, kw), 0)
+
+
+def _dsplit(a, *args, **kw):
+    return _axis_split(a, _split_spec(args, kw), 2)
+
+
+def _unsafe_split(a, *args, **kw):
+    # unsafe_split / unsafe_split_with_sizes / split_with_sizes_copy:
+    # int -> even run-length split; list -> explicit boundaries.
+    dim = kw.get("dim", args[1] if len(args) > 1 else 0)
+    spec = _split_spec(args, kw)
+    a = _mx(a)
+    return (_split_even(a, spec, dim) if isinstance(spec, int)
+            else _split_sizes(a, spec, dim))
+
+
+def _view_copy(a, size=None, dtype=None):
+    # aten.view_copy(.dtype): the .dtype overload is Tensor.view(dtype) —
+    # a bitcast that rescales the last dim by the element-size ratio,
+    # which mx.view implements directly. f64 has no mx storage dtype.
+    a = _mx(a)
+    dt = dtype if isinstance(dtype, torch.dtype) else size
+    if isinstance(dt, torch.dtype):
+        mdt = _MX_DT.get(dt)
+        if mdt is None or dt == torch.float64:
+            return _raise("view_copy dtype")
+        return mx.view(a, mdt)
+    if size is None:
+        return _raise("view_copy")
+    return _reshape(a, size)
+
+
+def _copy_(a, src=None, non_blocking=False, other=None):
+    # aten.copy_: src broadcast into self's shape, cast to self's dtype;
+    # the .Tensor overload names it `other`.
+    a = _mx(a)
+    s = _mx(src if src is not None else other)
+    if not isinstance(s, mx.array):
+        s = mx.array(s)
+    return mx.broadcast_to(s, a.shape).astype(a.dtype)
+
+
+def _nonzero_static(a, size, fill_value=-1):
+    # aten.nonzero_static: (size, ndim) coords of nonzero elements,
+    # fill_value-padded; truncates when size < count. mx has no
+    # data-dependent shape, but the capped size makes it static: sort
+    # flat nonzero positions to the front, decompose into coords.
+    a = _mx(a)
+    n = int(np.prod(a.shape)) if a.shape else 1
+    flat = mx.reshape(a, (n,))
+    pos = mx.where(flat != 0, mx.arange(n, dtype=mx.int64),
+                   mx.full((n,), n, dtype=mx.int64))
+    # sorted pos values ARE the flat nonzero indices (ascending), the
+    # n-sentinel entries land at the tail and become fill rows.
+    idx = mx.sort(pos)[:int(size)]
+    cols = []
+    for d in range(a.ndim):
+        stride = int(np.prod(a.shape[d + 1:])) if d + 1 < a.ndim else 1
+        c = (idx // stride) % a.shape[d]
+        cols.append(mx.where(idx >= n, fill_value, c))
+    return mx.stack(cols, axis=-1) if cols else mx.zeros((int(size), 0),
+                                                        dtype=mx.int64)
+
+
+def _empty_strided(size, stride=None, dtype=None, **kw):
+    # strides are a torch storage concept; mx arrays are always
+    # contiguous, so the stride arg is honored trivially by the layout.
+    return mx.empty(tuple(size),
+                    dtype=_MX_DT.get(dtype, mx.float32) if dtype else mx.float32)
+
+def _const_pad(a, pad, value=0.0):
+    # aten.constant_pad_nd: pad is (l, r) pairs ordered last-dim-first.
+    # A negative amount crops that edge before the fill — aten allows it.
+    a = _mx(a)
+    if len(pad) % 2 or len(pad) > 2 * a.ndim:
+        return _raise("constant_pad_nd pad length")
+    pairs = list(_pad_width(a, pad))
+    for ax in range(a.ndim):
+        l, r = pairs[ax]
+        if l < 0 or r < 0:
+            lo, hi = max(-l, 0), a.shape[ax] + min(r, 0)
+            if hi <= lo:
+                return _raise("constant_pad_nd empty")
+            a = a[tuple(slice(lo, hi) if i == ax else slice(None)
+                        for i in range(a.ndim))]
+            pairs[ax] = (max(l, 0), max(r, 0))
+    return mx.pad(a, tuple(pairs), mode="constant",
+                  constant_values=mx.array(value).astype(a.dtype))
+
+
+def _edge_pad(a, pad, kind):
+    # reflection (mirror, edge excluded), replication (edge clamp) and
+    # circular (mod wrap) pads as index maps — unlike a plain mx.pad this
+    # keeps aten's negative-pad arms, and reflect's multi-mirror fold is
+    # exact. aten bounds: last npad dims padded, ndim - npad in {1, 2},
+    # reflect side < dim.
+    a = _mx(a)
+    npad = len(pad) // 2
+    if len(pad) % 2 or a.ndim - npad not in (1, 2):
+        return _raise(f"{kind}_pad dims")
+    for i in range(npad):
+        ax = a.ndim - 1 - i
+        l, r = int(pad[2 * i]), int(pad[2 * i + 1])
+        n = a.shape[ax]
+        out = n + l + r
+        if n <= 0 or out <= 0:
+            return _raise(f"{kind}_pad size")
+        if kind == "reflect":
+            if l >= n or r >= n:
+                return _raise("reflect pad >= dim")
+            if n <= 1:
+                if l or r:
+                    return _raise("reflect pad len-1 dim")
+                continue
+            p = 2 * (n - 1)
+            jm = (mx.arange(out) - l) % p
+            idx = mx.where(jm < n, jm, p - jm)
+        elif kind == "edge":
+            idx = mx.clip(mx.arange(out) - l, 0, n - 1)
+        else:  # circular
+            idx = (mx.arange(out) - l) % n
+        a = mx.take(a, idx.astype(mx.int32), axis=ax)
+    return a
+
+
+def _pad(a, pad, mode="constant", value=None):
+    if mode == "constant":
+        return _const_pad(a, pad, 0.0 if value is None else value)
+    kind = {"reflect": "reflect", "replicate": "edge",
+            "circular": "circular"}.get(mode)
+    if kind is None:
+        return _raise(f"pad mode {mode}")
+    return _edge_pad(a, pad, kind)
+
+
+def _pad_sequence(seqs, batch_first=False, padding_value=0.0):
+    # aten.pad_sequence: every seq cast into seqs[0]'s dtype (no promotion),
+    # stacked to (B, T_max, ...) then transposed unless batch_first.
+    xs = [_mx(x) for x in seqs]
+    if not xs:
+        return _raise("pad_sequence empty")
+    rest = xs[0].shape[1:]
+    if xs[0].ndim == 0 or any(x.ndim != xs[0].ndim or x.shape[1:] != rest
+                              for x in xs):
+        return _raise("pad_sequence shape")
+    tmax = max(x.shape[0] for x in xs)
+    v = mx.array(padding_value).astype(xs[0].dtype)
+    out = mx.stack([mx.pad(x.astype(xs[0].dtype),
+                           [(0, tmax - x.shape[0])] + [(0, 0)] * (x.ndim - 1),
+                           constant_values=v) for x in xs])
+    return out if batch_first else mx.swapaxes(out, 0, 1)
+
+
 def _l2_clamped(a, dim, eps):
     return mx.maximum(mx.sqrt(mx.sum(mx.square(_mx(a)), axis=dim)), eps)
+
+
+# sign-magnitude int views for the IEEE families: (int view dtype,
+# magnitude mask, sign mask)
+_SIGNED = {mx.float32: (mx.int32, 0x7fffffff, -0x80000000),
+           mx.float64: (mx.int64, 0x7fffffffffffffff, -0x8000000000000000),
+           mx.float16: (mx.int16, 0x7fff, -0x8000),
+           mx.bfloat16: (mx.int16, 0x7fff, -0x8000)}
+
+
+def _signbit(a):
+    # aten.signbit: the literal sign bit — -0.0 and negative NaN are True.
+    a = _mx(a)
+    if a.dtype in _SIGNED:
+        return mx.less(a.view(_SIGNED[a.dtype][0]), 0)
+    return mx.less(a, 0)
+
+
+def _copysign(a, b):
+    # aten.copysign: |a| with b's sign bit — b=-0.0 and -NaN flip it.
+    a, b = _mx(a), _mx(b)
+    if not isinstance(b, mx.array):
+        b = mx.array(b)
+    dt = a.dtype if a.dtype in _SIGNED else mx.float32
+    idt, mag, sgn = _SIGNED[dt]
+    a = a.astype(dt)
+    bs = b.astype(dt) if b.dtype in _SIGNED else b.astype(mx.float32).astype(dt)
+    ai, bi = a.view(idt), bs.view(idt)
+    out = mx.bitwise_or(mx.bitwise_and(ai, mx.array(mag, idt)),
+                        mx.bitwise_and(bi, mx.array(sgn, idt)))
+    return out.view(dt)
+
+
+def _heaviside(a, values):
+    # aten.heaviside(input, values): 0 for x<0, values for x==0, 1 for x>0.
+    a, f = _opmath_f32(a)
+    v = _opmath_f32(_mx(values))[1]
+    out = mx.where(mx.greater(f, 0), mx.ones_like(f),
+                   mx.where(f == 0, v, mx.zeros_like(f)))
+    return out.astype(a.dtype)
+
+
+def _frexp(a):
+    # aten.frexp: (mantissa m in (-1,-0.5] U {0} U [0.5,1), int32 exponent e)
+    # with x = m * 2^e. Subnormals are scaled up by 2^25 first so log2 and
+    # the division stay in the normal range.
+    a, f = _opmath_f32(a)
+    ax = mx.abs(f)
+    tiny = mx.logical_and(mx.less(ax, 1.1754943508222875e-38),
+                          mx.greater(ax, 0))
+    fs = mx.where(tiny, f * 33554432.0, f)          # 2^25
+    e2 = mx.floor(mx.log2(mx.abs(fs))) + 1
+    m = fs / mx.power(2.0, e2)
+    e = e2 - mx.where(tiny, 25.0, 0.0)
+    zero = f == 0
+    return (mx.where(zero, f, m).astype(a.dtype),
+            mx.where(zero, mx.zeros_like(e), e).astype(mx.int32))
+
+
+def _ldexp(a, i):
+    # aten.ldexp(x, exp): x * 2^exp.
+    a, f = _opmath_f32(a)
+    return (f * mx.power(2.0, _mx(i).astype(mx.float32))).astype(a.dtype)
+
+
+def _nextafter(a, b):
+    # aten.nextafter: the next representable value toward b, via the
+    # sign-magnitude int view. Moving toward +inf increments the magnitude
+    # of a nonnegative value and decrements a negative one (and mirror);
+    # a zero seeds the smallest subnormal of b's sign; a==b keeps a.
+    a, b = _mx(a), _mx(b)
+    dt = a.dtype if a.dtype in _SIGNED else mx.float32
+    a = a.astype(dt)
+    bs = b.astype(dt)
+    idt, mag, sgn = _SIGNED[dt]
+    ai, bi = a.view(idt), bs.view(idt)
+    magn = mx.bitwise_and(ai, mx.array(mag, idt))
+    neg = mx.less(ai, 0)
+    toward_up = mx.greater(bs, a)
+    step = mx.where(toward_up,
+                    mx.where(neg, -1, 1),
+                    mx.where(neg, 1, -1))
+    walked = mx.bitwise_or(mx.bitwise_and(ai, mx.array(sgn, idt)),
+                           magn + step)
+    seed = mx.where(mx.less(bi, 0), mx.array(sgn + 1, idt),
+                    mx.array(1, idt))
+    out = mx.where(magn == 0, seed, walked)
+    nan = mx.logical_or(mx.isnan(a), mx.isnan(bs))
+    out = mx.where(mx.logical_or(a == bs, nan), ai, out)
+    return out.view(dt)
 
 
 def _linalg_norm(a, ord=None, dim=None, keepdim=False, dtype=None):
@@ -2262,7 +3472,7 @@ def _pdist(a, p=2.0):
     sel = flat % n > flat // n
     key = mx.logical_not(sel).astype(mx.int32) * (n * n) + flat
     m = n * (n - 1) // 2
-    return mx.flatten(d)[mx.argsort(key)[:m]]
+    return mx.flatten(d)[mx.argsort(key)[:m].astype(mx.int32)]
 
 
 def _repeat_interleave(*args, dim=None, output_size=None):
@@ -2336,8 +3546,103 @@ def _isin(elements, test_elements, assume_unique=False, invert=False):
     any() over the last axis. assume_unique is a perf hint only; membership
     is the same set either way. bool out, same shape as elements."""
     hit = mx.any(mx.equal(mx.expand_dims(_mx(elements), -1),
-                          mx.flatten(_mx(test_elements))), axis=-1)
+                          mx.flatten(mx.array(_mx(test_elements)))), axis=-1)
     return mx.logical_not(hit) if invert else hit
+
+
+
+def _isreal(a):
+    # no complex dtypes reach the backend, so every element is real.
+    a = _mx(a)
+    return mx.ones(a.shape, dtype=mx.bool_)
+
+
+def _isclose(a, b, rtol=1e-05, atol=1e-08, equal_nan=False):
+    a, b = _mx(a), _mx(b)
+    # torch semantics: equal values are close (covers inf==inf where a-b=nan)
+    res = (a == b) | (mx.abs(a - b) <= atol + rtol * mx.abs(b))
+    if equal_nan:
+        res = res | (mx.isnan(a) & mx.isnan(b))
+    return res
+
+
+def _allclose(a, b, rtol=1e-05, atol=1e-08, equal_nan=False):
+    return mx.all(_isclose(a, b, rtol, atol, equal_nan))
+
+
+_FINF_MAX = {mx.float16: 65504.0, mx.bfloat16: 3.3895313892515355e38,
+             mx.float32: 3.4028234663852886e38, mx.float64: 1.7976931348623157e308}
+
+
+def _nan_to_num(a, nan=None, posinf=None, neginf=None):
+    # aten defaults: nan=0, posinf/neginf=+-largest finite of the dtype.
+    a = _mx(a)
+    if not mx.issubdtype(a.dtype, mx.floating):
+        return a
+    fmax = _FINF_MAX[a.dtype]
+    r = mx.where(mx.isnan(a), 0.0 if nan is None else float(nan), a)
+    r = mx.where(r == float("inf"),
+                 fmax if posinf is None else float(posinf), r)
+    r = mx.where(r == float("-inf"),
+                 -fmax if neginf is None else float(neginf), r)
+    return r
+def _poly_rec(x, n, p1, step):
+    # aten special_* polynomial family: P_0 = 1, P_1 = p1(x),
+    # P_k = step(x, P_{k-1}, P_{k-2}, k). The degree n is a broadcast
+    # per-element tensor: elements hold at their own k (non-integer n
+    # floors, negative n returns 0).
+    x, n = mx.broadcast_arrays(_mx(x), _mx(n))
+    n = mx.where(n < 0, mx.ceil(n), mx.floor(n))  # torch truncs the degree
+    kmax = int(np.array(mx.max(n)))
+    p0 = mx.ones_like(x)
+    p1v = p1(x)
+    ans = mx.where(n == 0, p0, mx.where(n < 0, mx.zeros_like(x), p1v))
+    for k in range(2, kmax + 1):
+        pk = step(x, p1v, p0, k)
+        ans = mx.where(n >= k, pk, ans)
+        p0, p1v = p1v, pk
+    return ans
+
+
+def _cheb_t(x, n):
+    return _poly_rec(x, n, lambda v: v, lambda v, a, b, k: 2 * v * a - b)
+
+
+def _cheb_u(x, n):
+    return _poly_rec(x, n, lambda v: 2 * v, lambda v, a, b, k: 2 * v * a - b)
+
+
+def _cheb_v(x, n):
+    return _poly_rec(x, n, lambda v: 2 * v - 1, lambda v, a, b, k: 2 * v * a - b)
+
+
+def _cheb_w(x, n):
+    return _poly_rec(x, n, lambda v: 2 * v + 1, lambda v, a, b, k: 2 * v * a - b)
+
+
+def _hermite_h(x, n):
+    return _poly_rec(x, n, lambda v: 2 * v,
+                     lambda v, a, b, k: 2 * v * a - 2 * (k - 1) * b)
+
+
+def _hermite_he(x, n):
+    return _poly_rec(x, n, lambda v: v,
+                     lambda v, a, b, k: v * a - (k - 1) * b)
+
+
+def _laguerre(x, n):
+    return _poly_rec(x, n, lambda v: 1 - v,
+                     lambda v, a, b, k: ((2 * k - 1 - v) * a - (k - 1) * b) / k)
+
+
+def _legendre(x, n):
+    return _poly_rec(x, n, lambda v: v,
+                     lambda v, a, b, k: ((2 * k - 1) * v * a - (k - 1) * b) / k)
+
+
+def _sph_j0(x):
+    x = _mx(x)
+    return mx.where(x == 0, mx.ones_like(x), mx.sin(x) / x)
 
 
 _FUNC_SPECS = {
@@ -2391,7 +3696,59 @@ _FUNC_SPECS = {
     "split": lambda a, ss, dim=0: _split_even(a, ss, dim) if isinstance(ss, int) else _split_sizes(a, ss, dim),
     "split_with_sizes": lambda a, ss, dim=0: _split_sizes(a, ss, dim),
     "chunk": _chunk, "unbind": lambda a, dim=0: _unbind(a, dim),
+    # functionalization *_copy ops are value-semantics on mx — the
+    # view result is already materialized.
+    "diagonal": lambda a, offset=0, dim1=0, dim2=1: mx.diagonal(_mx(a), offset=offset, axis1=dim1, axis2=dim2),
+    "diagonal_copy": lambda a, offset=0, dim1=0, dim2=1: mx.diagonal(_mx(a), offset=offset, axis1=dim1, axis2=dim2),
+    "narrow_copy": lambda a, dim, start, length: _slice(a, dim, start, start + length, 1),
+    "view_copy": _view_copy,
+    "permute_copy": lambda a, dims: mx.transpose(a, axes=tuple(dims)),
+    "transpose_copy": lambda a, dim0, dim1: mx.transpose(a, axes=_perm_swap(a, dim0, dim1)),
+    "t_copy": lambda a: a if a.ndim < 2 else mx.transpose(a, axes=(-1, -2)),
+    "squeeze_copy": _squeeze,
+    "unsqueeze_copy": lambda a, dim: mx.expand_dims(a, axis=dim),
+    "expand_copy": lambda a, size, implicit=False: _expand(a, size),
+    "unbind_copy": lambda a, dim=0: _unbind(a, dim),
+    "split_with_sizes_copy": _unsafe_split,
+    "alias_copy": lambda a: a,
+    "copy_": _copy_,
+    "broadcast_tensors": lambda tensors: tuple(mx.broadcast_arrays(*[_mx(t) for t in tensors])),
+    "tensor_split": _tensor_split,
+    "unsafe_split": _unsafe_split,
+    "unsafe_split_with_sizes": _unsafe_split,
+    "unsafe_chunk": _chunk,
+    "hsplit": _hsplit,
+    "vsplit": _vsplit,
+    "dsplit": _dsplit,
+    "unflatten": lambda a, dim, sizes: mx.reshape(_mx(a), a.shape[:dim % a.ndim] + tuple(sizes) + a.shape[dim % a.ndim + 1:]),
+    "swapdims": lambda a, dim0, dim1: mx.transpose(a, axes=_perm_swap(a, dim0, dim1)),
+    "adjoint": lambda a: mx.swapaxes(_mx(a), -2, -1),
+    "mT": lambda a: mx.swapaxes(_mx(a), -2, -1),
+    "t_": lambda a: a if a.ndim < 2 else mx.transpose(a, axes=(-1, -2)),
+    "transpose_": lambda a, dim0, dim1: mx.transpose(a, axes=_perm_swap(a, dim0, dim1)),
+    "nonzero_static": _nonzero_static,
+    "empty_strided": _empty_strided,
+    "empty_permuted": lambda size, physical_layout=None, dtype=None, **kw: _empty_strided(size, None, dtype, **kw),
+    "new_empty_strided": lambda a, size, stride=None, dtype=None, **kw: mx.empty(tuple(size), dtype=_MX_DT.get(dtype, a.dtype) if dtype else a.dtype),
     "meshgrid": _meshgrid,
+    # shape-op extras (piece 10): diag family, block_diag, the two index
+    # producers, and the reshape-only shuffles.
+    "diag": lambda a, diagonal=0: mx.diag(_mx(a), diagonal),
+    "diag_embed": _diag_embed,
+    "block_diag": _block_diag,
+    "tril_indices": lambda row, col, offset=0, dtype=None, **kw: _tri_indices(row, col, offset, dtype, True),
+    "triu_indices": lambda row, col, offset=0, dtype=None, **kw: _tri_indices(row, col, offset, dtype, False),
+    "pixel_shuffle": _pixel_shuffle,
+    "pixel_unshuffle": _pixel_unshuffle,
+    "channel_shuffle": _channel_shuffle,
+    # upsample family: separable index-map composition (no mx.interpolate).
+    "upsample_nearest1d": lambda a, output_size=None, *args, **kw: _up(a, 1, "nearest", False, output_size, args, kw),
+    "upsample_nearest2d": lambda a, output_size=None, *args, **kw: _up(a, 2, "nearest", False, output_size, args, kw),
+    "upsample_nearest3d": lambda a, output_size=None, *args, **kw: _up(a, 3, "nearest", False, output_size, args, kw),
+    "upsample_linear1d": lambda a, output_size=None, align_corners=False, *args, **kw: _up(a, 1, "linear", align_corners, output_size, args, kw),
+    "upsample_bilinear2d": lambda a, output_size=None, align_corners=False, *args, **kw: _up(a, 2, "linear", align_corners, output_size, args, kw),
+    "upsample_trilinear3d": lambda a, output_size=None, align_corners=False, *args, **kw: _up(a, 3, "linear", align_corners, output_size, args, kw),
+    "upsample_bicubic2d": lambda a, output_size=None, align_corners=False, *args, **kw: _up(a, 2, "bicubic", align_corners, output_size, args, kw),
     # torch's norm=None means "backward", same as mx's default
     "fft_fft": lambda a, n=None, dim=-1, norm=None: mx.fft.fft(_mx(a), n, axis=dim, norm=norm or "backward"),
     "fft_ifft": lambda a, n=None, dim=-1, norm=None: mx.fft.ifft(_mx(a), n, axis=dim, norm=norm or "backward"),
@@ -2410,12 +3767,17 @@ _FUNC_SPECS = {
     "max": lambda a, d=None, keepdim=False, *k: (mx.max(a, axis=d, keepdims=keepdim), mx.argmax(a, axis=d, keepdims=keepdim)) if d is not None else mx.max(a),
     "min": lambda a, d=None, keepdim=False, *k: (mx.min(a, axis=d, keepdims=keepdim), mx.argmin(a, axis=d, keepdims=keepdim)) if d is not None else mx.min(a),
     "where": lambda c, a, b: mx.where(_mx(c), _mx(a), _mx(b)),
-    "zeros": lambda *a, **k: mx.zeros(_shape_of(a, k), dtype=_MX_DT.get(k.get("dtype"))),
-    "zeros_like": lambda a, **k: mx.zeros(a.shape, dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
-    "ones": lambda *a, **k: mx.ones(_shape_of(a, k), dtype=_MX_DT.get(k.get("dtype"))),
-    "ones_like": lambda a, **k: mx.ones(a.shape, dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
-    "full": lambda s, v, **k: mx.full(tuple(s), v, dtype=_MX_DT.get(k.get("dtype"))),
-    "full_like": lambda a, v, **k: mx.full(a.shape, v, dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
+    "isreal": _isreal,
+    "isclose": _isclose,
+    "allclose": _allclose,
+    "nan_to_num": _nan_to_num,
+    "nan_to_num_": _nan_to_num,
+    "zeros": lambda *a, **k: mx.zeros(_shape_of(a, k), dtype=_q71_dt(k)),
+    "zeros_like": lambda a, **k: mx.zeros(a.shape, dtype=_q71_dt(k, _mx(a).dtype)),
+    "ones": lambda *a, **k: mx.ones(_shape_of(a, k), dtype=_q71_dt(k)),
+    "ones_like": lambda a, **k: mx.ones(a.shape, dtype=_q71_dt(k, _mx(a).dtype)),
+    "full": lambda s, v, **k: mx.full(tuple(s), v, dtype=_q71_dt(k)),
+    "full_like": lambda a, v, **k: mx.full(a.shape, v, dtype=_q71_dt(k, _mx(a).dtype)),
     "tril": lambda a, d=0: mx.tril(a, d) if hasattr(mx, "tril") else _raise("tril"),
     "getitem": lambda t, i: t[_coerce_index(i)],
     "detach": lambda a, *a_, **k_: a, "clone": lambda a, *a_, **k_: a.clone() if isinstance(a, torch.Tensor) else a, "contiguous": lambda a, *a_, **k_: a,
@@ -2476,6 +3838,16 @@ _FUNC_SPECS = {
     "diagonal_backward": _diagonal_backward,
     "masked_scatter_backward": _masked_scatter_backward,
     "native_dropout_backward": _native_dropout_backward,
+    "_fft_c2c": _fft_c2c,
+    "_fft_r2c": _fft_r2c,
+    "_fft_c2r": _fft_c2r,
+    "_linalg_det": _linalg_det,
+    "_linalg_slogdet": _linalg_slogdet,
+    "_linalg_solve_ex": _linalg_solve_ex,
+    "_linalg_eigh": _linalg_eigh,
+    "_linalg_eigvals": lambda a, **k: mx.linalg.eigvals(_mx(a)),
+    "_linalg_svd": _linalg_svd,
+    "_fused_rms_norm": _fused_rms_norm,
     "gelu_backward": _gelu_backward,
     "group_norm": _group_norm,
     "interpolate": _interpolate,
@@ -2487,6 +3859,59 @@ _FUNC_SPECS = {
     "nll_loss": lambda logp, target, weight=None, size_average=None, ignore_index=-100, reduce=None, reduction="mean", *a_, **k_: (
         _nll(logp, target, weight, ignore_index, _red(reduction, size_average, reduce))),
     "mse_loss": lambda a, b, size_average=None, reduce=None, reduction="mean": _mxnn.losses.mse_loss(a, b, reduction=_red(reduction, size_average, reduce)),
+    # linalg extras (piece 14): thin-wraps around mx.linalg plus composed
+    # ops (lu_unpack pivot replay, matrix_exp scaling-squaring, pinv with
+    # explicit rcond, unitriangular diag forcing).
+    "linalg_qr": _linalg_qr,
+    "linalg_eig": lambda a: mx.linalg.eig(_mx(a)),
+    "linalg_lu": _linalg_lu,
+    "linalg_lu_factor_ex": _linalg_lu_factor_ex,
+    "linalg_inv_ex": _linalg_inv_ex,
+    "linalg_solve_triangular": _linalg_solve_tri,
+    "linalg_matrix_exp": _matrix_exp,
+    "linalg_cross": lambda a, b, dim=-1: mx.linalg.cross(_mx(a), _mx(b), axis=dim),
+    "linalg_cholesky_ex": _linalg_cholesky_ex,
+    "svd": _svd,
+    "lu_unpack": _lu_unpack,
+    "triangular_solve": _triangular_solve,
+    "cholesky_solve": _cholesky_solve,
+    "cholesky_inverse": lambda a, upper=False: mx.linalg.cholesky_inv(_mx(a), upper=upper),
+    "trace": lambda a: mx.sum(mx.diagonal(_mx(a), axis1=-2, axis2=-1), axis=-1),
+    "renorm": _renorm,
+    "linalg_pinv": _pinv,
+    "linalg_eigvals": lambda a: mx.linalg.eigvals(_mx(a)),
+    "linalg_eigvalsh": _eigvalsh_uplo,
+    "linalg_eigh": _eigh_uplo,
+    "linalg_slogdet": lambda a: mx.linalg.slogdet(_mx(a)),
+    "matrix_power": _matrix_power,
+    "matrix_exp": _matrix_exp,
+    "linalg_solve": _linalg_solve,
+    "linalg_solve_ex": _linalg_solve_ex,
+    "linalg_det": lambda a: mx.linalg.det(_mx(a)),
+    "det": lambda a: mx.linalg.det(_mx(a)),
+    "linalg_inv": _linalg_inv,
+    "linalg_cholesky": _linalg_cholesky,
+    "linalg_householder_product": _householder,
+    "ormqr": _ormqr,
+    "lu_solve": _lu_solve,
+    "linalg_matrix_rank": _matrix_rank,
+    "matrix_rank": lambda a, symmetric=False: _matrix_rank(
+        a, max(a.shape[-2:]) * 2.220446049250313e-16 *
+        float(np.array(mx.max(mx.abs(mx.linalg.svd(_mx(a))[1])))),
+        hermitian=symmetric),
+    # loss extras (piece 11): mean divides by numel even when weighted;
+    # _loss_reduce holds that contract.
+    "binary_cross_entropy": _bce,
+    "binary_cross_entropy_with_logits": _bce_logits,
+    "huber_loss": lambda a, b, reduction=1, delta=1.0: _huber(a, b, delta, reduction),
+    "smooth_l1_loss": lambda a, b, reduction=1, beta=1.0: _smooth_l1(a, b, beta, reduction),
+    "soft_margin_loss": lambda a, b, reduction=1: _loss_reduce(mx.log1p(mx.exp(-_mx(b) * _mx(a))), _red(reduction, None, None)),
+    "hinge_embedding_loss": lambda a, b, margin=1.0, reduction=1: _hinge_emb(a, b, margin, reduction),
+    "margin_ranking_loss": lambda a, b, t, margin=0.0, reduction=1: _margin_rank(a, b, t, margin, reduction),
+    "multi_margin_loss": lambda a, t, p=1, margin=1.0, weight=None, reduction=1: _multi_margin(a, t, p, margin, weight, reduction),
+    "cosine_embedding_loss": lambda a, b, t, margin=0.0, reduction=1: _cos_emb_loss(a, b, t, margin, reduction),
+    "pairwise_distance": lambda a, b, p=2.0, eps=1e-6, keepdim=False: _pairwise_dist(a, b, p, eps, keepdim),
+    "dist": _dist,
     "native_layer_norm_backward": _ln_backward,
     "_scaled_dot_product_flash_attention_for_cpu": _sdpa_flash_cpu,
     "_scaled_dot_product_flash_attention_for_cpu_backward": _sdpa_flash_cpu_bwd,
@@ -2519,6 +3944,16 @@ _FUNC_SPECS = {
     "elu": lambda a, alpha=1.0, scale=1.0, input_scale=1.0, inplace=False: scale * mx.where(mx.greater(a, 0), a, alpha * mx.expm1(input_scale * a)),
     "selu": lambda a, inplace=False: 1.0507009873554805 * mx.where(mx.greater(a, 0), a, 1.6732632423543772 * mx.expm1(a)),
     "celu": lambda a, alpha=1.0, inplace=False: mx.where(mx.greater(a, 0), a, alpha * mx.expm1(a / alpha)),
+    # the shape/index extras (Q-64).
+    "pixel_shuffle": _pixel_shuffle,
+    "pixel_unshuffle": _pixel_unshuffle,
+    "one_hot": _one_hot,
+    # the scatter family (Q-62).
+    "scatter": lambda a, dim, i, src: _scatter(a, dim, i, src),
+    "scatter_": lambda a, dim, i, src: _scatter(a, dim, i, src),
+    "scatter_add": lambda a, dim, i, src: _scatter(a, dim, i, src, add=True),
+    "scatter_add_": lambda a, dim, i, src: _scatter(a, dim, i, src, add=True),
+    "take": _take,
     "scaled_dot_product_attention": _sdpa,
     "_scaled_dot_product_efficient_attention": _sdpa_eff,
     "_efficient_attention_forward": _sdpa_eff_fwd,
@@ -2532,9 +3967,30 @@ _FUNC_SPECS = {
     # must match so traced graphs lower them too.
     "expm1": mx.expm1, "expm1_": mx.expm1,
     "logaddexp": lambda a, b: mx.logaddexp(_mx(a), _mx(b)),
+    # Q-16: the logaddexp family beyond the wheel's logaddexp. hypot uses
+    # the scaled form so 1e200-scale inputs do not overflow the squares;
+    # logcumsumexp shifts by the row max and maps the all--inf row's NaN
+    # back to -inf (aten semantics); logaddexp2 is base-2 logaddexp via
+    # max + log2(1 + 2^-|a-b|), exact at inf/-inf asymmetry.
+    "hypot": _hypot, "hypot_": _hypot,
+    "logaddexp2": _logaddexp2,
+    "logcumsumexp": _logcumsumexp,
     "xlogy": _xlogy, "xlog1py": _xlog1py,
     # aten registers torch.special.xlog1py as special_xlog1py
     "special_xlog1py": _xlog1py,
+    "special_chebyshev_polynomial_t": _cheb_t,
+    "special_chebyshev_polynomial_u": _cheb_u,
+    "special_chebyshev_polynomial_v": _cheb_v,
+    "special_chebyshev_polynomial_w": _cheb_w,
+    "special_shifted_chebyshev_polynomial_t": lambda x, n: _cheb_t(2 * _mx(x) - 1, n),
+    "special_shifted_chebyshev_polynomial_u": lambda x, n: _cheb_u(2 * _mx(x) - 1, n),
+    "special_shifted_chebyshev_polynomial_v": lambda x, n: _cheb_v(2 * _mx(x) - 1, n),
+    "special_shifted_chebyshev_polynomial_w": lambda x, n: _cheb_w(2 * _mx(x) - 1, n),
+    "special_hermite_polynomial_h": _hermite_h,
+    "special_hermite_polynomial_he": _hermite_he,
+    "special_laguerre_polynomial_l": _laguerre,
+    "special_legendre_polynomial_p": _legendre,
+    "special_spherical_bessel_j0": _sph_j0,
     "sinh": _sinh, "cosh": _cosh,
     "asinh": _asinh, "acosh": _acosh, "atanh": mx.atanh,
     "acos": mx.acos, "asin": mx.asin, "atan": mx.atan, "atan2": _atan2,
@@ -2557,7 +4013,15 @@ _FUNC_SPECS = {
     "in1d": _isin,
     "bincount": _bincount,
     "tril": lambda a, k=0: mx.tril(a, k), "triu": lambda a, k=0: mx.triu(a, k),
-    "pad": lambda a, p, mode="constant", value=0: mx.pad(a, _pad_width(a, p)),
+    "pad": _pad,
+    "constant_pad_nd": _const_pad,
+    "reflection_pad1d": lambda a, padding: _edge_pad(a, padding, "reflect"),
+    "reflection_pad2d": lambda a, padding: _edge_pad(a, padding, "reflect"),
+    "reflection_pad3d": lambda a, padding: _edge_pad(a, padding, "reflect"),
+    "replication_pad1d": lambda a, padding: _edge_pad(a, padding, "edge"),
+    "replication_pad2d": lambda a, padding: _edge_pad(a, padding, "edge"),
+    "replication_pad3d": lambda a, padding: _edge_pad(a, padding, "edge"),
+    "pad_sequence": _pad_sequence,
     "tile": lambda a, d: mx.tile(a, tuple(d)),
     "repeat": lambda a, *d: mx.tile(a, tuple(d[0]) if len(d) == 1 and isinstance(d[0], (list, tuple)) else tuple(d)),
     # PT-AL-i: aten.repeat_interleave (self_int / self_Tensor / .Tensor
@@ -2590,6 +4054,20 @@ _FUNC_SPECS = {
     "logical_or": lambda a, b: mx.logical_or(_mx(a), _mx(b)),
     "logical_not": lambda a: mx.logical_not(a),
     "invert": lambda a: mx.logical_not(a),
+    # PT-AL-j: sign/copysign family — signbit/copysign/nextafter read the
+    # IEEE sign-magnitude int view so -0.0 and -NaN keep aten semantics;
+    # frexp normalizes subnormals through a 2^25 scale; heaviside takes
+    # the values arg at x==0.
+    "sgn": mx.sign, "sgn_": mx.sign,
+    "signbit": _signbit,
+    "heaviside": _heaviside, "heaviside_": _heaviside,
+    "copysign": _copysign, "copysign_": _copysign,
+    "frexp": _frexp,
+    "ldexp": _ldexp,
+    "nextafter": _nextafter, "nextafter_": _nextafter,
+    "positive": lambda a: _mx(a),
+    "fix": lambda a: mx.trunc(_mx(a)),
+    "absolute": mx.abs, "absolute_": mx.abs,
     "clamp": lambda a, min=None, max=None: mx.clip(a, _mx(min) if min is not None else -float("inf"), _mx(max) if max is not None else float("inf")),
     "clamp_": lambda a, min=None, max=None: mx.clip(a, _mx(min) if min is not None else -float("inf"), _mx(max) if max is not None else float("inf")),
     "clip": lambda a, min=None, max=None: mx.clip(a, _mx(min) if min is not None else -float("inf"), _mx(max) if max is not None else float("inf")),
@@ -2602,7 +4080,21 @@ _FUNC_SPECS = {
     "sub_.Tensor": _sub_inplace,
     "masked_fill": lambda a, m, v: mx.where(_mx(m).astype(mx.bool_), v, a),
     "masked_fill_": lambda a, m, v: mx.where(_mx(m).astype(mx.bool_), v, a),
-    "cumsum": lambda a, dim, dtype=None: mx.cumsum(a, axis=dim),
+    # order-stats / set family (piece 15)
+    "sort": _sort,
+    "median": _median,
+    "median.dim": _median,
+    "nanmedian": _nanmedian,
+    "nanmedian.dim": _nanmedian,
+    "aminmax": _aminmax,
+    "cummax": lambda a, dim: _cummaxmin(a, dim, "max"),
+    "cummin": lambda a, dim: _cummaxmin(a, dim, "min"),
+    "cumprod": lambda a, dim, dtype=None: mx.cumprod(_mx(a), axis=dim),
+    "logcumsumexp": lambda a, dim: mx.logcumsumexp(_mx(a), axis=dim),
+    "searchsorted": _searchsorted,
+    "bucketize": _bucketize,
+    "unique_consecutive": _unique_consecutive,
+    "cumsum": _cumsum,
     "std": _std, "var": _var, "var_mean": _var_mean, "std_mean": _std_mean,
     "roll": _roll,
     "log_softmax": lambda a, dim=-1, dtype=None, **k: _log_softmax_fwd(a, dim, dtype=dtype),
@@ -2628,9 +4120,9 @@ _FUNC_SPECS = {
     "empty_like": lambda a, **k: mx.zeros(a.shape, dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
     "new_zeros": lambda a, s, **k: mx.zeros(tuple(s), dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
     "new_ones": lambda a, s, **k: mx.ones(tuple(s), dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
-    "new_empty": lambda a, s, **k: mx.zeros(tuple(s), dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
-    "new_full": lambda a, s, v, **k: mx.full(tuple(s), v, dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
-    "scalar_tensor": lambda v, **k: mx.array(v, _MX_DT.get(k.get("dtype"), mx.int64 if type(v) is int else None)),
+    "new_empty": lambda a, s, **k: mx.zeros(tuple(s), dtype=_q71_dt(k, _mx(a).dtype)),
+    "new_full": lambda a, s, v, **k: mx.full(tuple(s), v, dtype=_q71_dt(k, _mx(a).dtype)),
+    "scalar_tensor": lambda v, **k: mx.array(v, _q71_dt(k, mx.int64 if type(v) is int else None)),
     "tensor": lambda d, **k: _mx(d) if isinstance(d, torch.Tensor) else mx.array(np.array(_torch(d)) if isinstance(d, (list, tuple)) else d),
     "as_tensor": lambda d, **k: _mx(d),
     "einsum_fn": mx.einsum,
@@ -2638,8 +4130,59 @@ _FUNC_SPECS = {
     "Float": _float_scalar,
 }
 
+
+def _cast_back(upd, dst):
+    # In-place comparison contract: the bool result casts into the
+    # destination dtype unconditionally (float dest gets 0.0/1.0), and
+    # the broadcast result may not grow the destination shape.
+    dst = _mx(dst)
+    if tuple(upd.shape) != tuple(dst.shape):
+        _raise(f"in-place result shape {tuple(upd.shape)} vs dest {tuple(dst.shape)}")
+    return upd.astype(dst.dtype)
+
+
+# aten `foo_` in-place aliases for ops already lowered above. The value
+# is the base op under torch's in-place cast-back contract; the build
+# loop's _INPLACE_SPECS branch models the mutation by writing the result
+# back into env[n.args[0]] (and any same-storage placeholder alias).
+_INPLACE_SPECS = {
+    "addbmm_": lambda a, *r, **k: _inplace_result(_FUNC_SPECS["addbmm"](a, *r, **k), a),
+    "addcdiv_": lambda a, *r, **k: _inplace_result(_FUNC_SPECS["addcdiv"](a, *r, **k), a),
+    "addcmul_": lambda a, *r, **k: _inplace_result(_FUNC_SPECS["addcmul"](a, *r, **k), a),
+    "addmm_": lambda a, *r, **k: _inplace_result(_FUNC_SPECS["addmm"](a, *r, **k), a),
+    "addmv_": lambda a, *r, **k: _inplace_result(_FUNC_SPECS["addmv"](a, *r, **k), a),
+    "baddbmm_": lambda a, *r, **k: _inplace_result(_FUNC_SPECS["baddbmm"](a, *r, **k), a),
+    "cos_": lambda a: _inplace_result(mx.cos(a), a),
+    "cumsum_": lambda a, dim, dtype=None: _inplace_result(mx.cumsum(a, axis=dim), a),
+    "div_": lambda a, b, *k: _inplace_result(_ar(_mx(a) / _mx(b)), a),
+    "floor_divide_": lambda a, b, *k: _inplace_result(mx.floor_divide(_mx(a), _mx(b)), a),
+    "gelu_": lambda a, approximate="none": _inplace_result(_FUNC_SPECS["gelu"](a, approximate), a),
+    "mish_": lambda a: _inplace_result(_mish(a), a),
+    "ne_": lambda a, b: _cast_back(mx.not_equal(_mx(a), _mx(b)), a),
+    "negative_": lambda a: _inplace_result(mx.negative(a), a),
+    "silu_": lambda a: _inplace_result(a * mx.sigmoid(a), a),
+    "sin_": lambda a: _inplace_result(mx.sin(a), a),
+    "tril_": lambda a, diagonal=0: _inplace_result(mx.tril(a, diagonal), a),
+    "triu_": lambda a, diagonal=0: _inplace_result(mx.triu(a, diagonal), a),
+    "true_divide_": lambda a, b, *k: _inplace_result(_ar(_mx(a) / _mx(b)), a),
+    "unsqueeze_": lambda a, dim: mx.expand_dims(a, axis=dim),
+}
+_FUNC_SPECS.update(_INPLACE_SPECS)
+
+
 def _raise(name):
     raise NotImplementedError(name)
+
+def _q71_dt(k, default=None):
+    # Producer dtype kwarg: torch dtypes must map through _MX_DT; an
+    # unknown dtype raises by name instead of silently falling back to
+    # the default (Q-71 sweep contract, same shape as the reductions).
+    tdtype = k.get("dtype")
+    if tdtype is None:
+        return default
+    if tdtype not in _MX_DT:
+        return _raise(f"dtype {tdtype}")
+    return _MX_DT[tdtype]
 
 FUNC_TABLE = {}
 _FN_SOURCES = [torch, F, torch.special, operator]
@@ -2733,7 +4276,9 @@ for _fn, _low in FUNC_TABLE.items():
 _PRODUCERS = {"arange", "zeros", "ones", "full", "empty", "eye", "linspace",
               "tensor", "zeros_like", "ones_like", "full_like", "empty_like",
               "rand", "randn", "randint", "randperm", "new_zeros", "new_ones",
-              "new_empty", "new_full", "scalar_tensor"}
+              "new_empty", "new_full", "scalar_tensor",
+              "tril_indices", "triu_indices",
+              "empty_strided", "empty_permuted"}
 
 # sampling ops: mx.compile would trace an mx.random draw once and replay
 # it, and mx.random cannot honor torch's RNG contract anyway — the family
@@ -2763,6 +4308,9 @@ _ALWAYS_LOWER = {"max_pool2d", "max_pool2d_with_indices",
 # aten.* OpOverload name table (same lowerings, keyed by opname)
 ATEN_TABLE = {name: f for name, f in _FUNC_SPECS.items()}
 ATEN_TABLE["aten.rsub.Scalar"] = _FUNC_SPECS["rsub"]
+ATEN_TABLE["aten.copysign.Scalar"] = _FUNC_SPECS["copysign"]
+ATEN_TABLE["aten.copysign_.Scalar"] = _FUNC_SPECS["copysign_"]
+ATEN_TABLE["aten.isin.Tensor_Scalar"] = _FUNC_SPECS["isin"]
 ATEN_TABLE["_native_batch_norm_legit"] = _FUNC_SPECS["native_batch_norm"]
 # aten.embedding is (weight, indices): F.embedding is (input, weight).
 ATEN_TABLE["embedding"] = _embedding_any
@@ -3092,8 +4640,7 @@ except Exception as e:
     log.warning("mlx_vulkan_train backend unavailable: %s", e)
 
 
-# ================= compiled executor (v2) =================
-# Whole-graph lazy lowering wrapped in mx.compile. Cache mutations
+# ================= compiled executor (v2) ==========# Whole-graph lazy lowering wrapped in mx.compile. Cache mutations
 # (index_copy_/add_ on StaticCache buffers) are modeled functionally: updated
 # tensors become extra outputs fed back as inputs next call, so HF's buffers
 # only seed state once. RMSNorm chains fuse to mx.fast.rms_norm; the sdpa FX
@@ -3441,7 +4988,8 @@ def make_compiled_executor(gm, dt=None, return_all_outputs=False):
     # cache placeholders only count as mutated state when the graph actually
     # mutates them in place; HF concat-style cache (cat -> new outputs) must not
     # replay step-1 state on later calls.
-    _mutfns = ("index_copy_", "add_", "sub_", "mul_", "div_", "copy_", "scatter_", "index_put_", "bitwise_and_")
+    _mutfns = ("index_copy_", "add_", "sub_", "mul_", "div_", "copy_",
+               "scatter_", "index_put_", "bitwise_and_") + tuple(_INPLACE_SPECS)
     if not any(
             n.op == "call_method" and _opname(n) in _mutfns
             and getattr(n.args[0], "op", None)
@@ -3570,7 +5118,7 @@ def make_compiled_executor(gm, dt=None, return_all_outputs=False):
                     dim += src.ndim
                 sh = [1] * src.ndim
                 sh[dim] = idx.shape[0] if idx.ndim else 1
-                ib = mx.broadcast_to(idx.reshape(sh), src.shape)
+                ib = mx.broadcast_to(idx.reshape(sh).astype(mx.int32), src.shape)
                 upd = mx.put_along_axis(t, ib, src.astype(t.dtype), axis=dim)
                 env[n.args[0]] = upd      # model in-place mutation
                 _ph = _ph_of(n.args[0])
@@ -3620,6 +5168,14 @@ def make_compiled_executor(gm, dt=None, return_all_outputs=False):
                 upd = _inplace_result(
                     _bitwise_or_logical(env[n.args[0]], args[1], mx.bitwise_and, mx.logical_and),
                     env[n.args[0]])
+                env[n.args[0]] = upd
+                _ph = _ph_of(n.args[0])
+                if _ph is not None and _ph is not n.args[0]:
+                    env[_ph] = upd        # same-storage alias of a state ph
+                env[n] = upd
+                continue
+            if name in _INPLACE_SPECS and isinstance(n.args[0], torch.fx.Node):
+                upd = _INPLACE_SPECS[name](*args, **kwargs)
                 env[n.args[0]] = upd
                 _ph = _ph_of(n.args[0])
                 if _ph is not None and _ph is not n.args[0]:
