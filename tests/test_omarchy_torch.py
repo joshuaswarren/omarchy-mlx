@@ -124,7 +124,6 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         import torch
 
         from mlx.omarchy_torch import ATEN_TABLE
-
         x = torch.tensor([[-6.0, -2.0, -0.25, 0.0], [0.5, 1.0, 4.0, -0.001]])
         w1 = torch.tensor([0.2])
         wc = torch.tensor([0.1, 0.3])
@@ -169,6 +168,89 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         # threshold at x == threshold yields `value`, not x.
         got = np.array(ATEN_TABLE["threshold"](mx.zeros((2,)), 0.0, -3.0))
         self.assertTrue((got == -3.0).all(), got)
+
+    def test_pixel_onehot(self):
+        """Q-64: the wheel backend lowers aten.pixel_shuffle,
+        aten.pixel_unshuffle and aten.one_hot — fp32 parity against the
+        torch ops, including r=1 shuffle identity, inferred class count
+        and out-of-range all-zero rows."""
+    def test_scatter_family(self):
+        """Q-62: the wheel backend lowers the scatter family —
+        aten.scatter(.value, +_), aten.scatter_add(+_) and aten.take —
+        with fp32 parity against the aten CPU ops, including duplicate
+        index accumulation and the scalar .value path."""
+        import mlx.core as mx
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+        torch.manual_seed(13)
+        np = __import__("numpy")
+        x = torch.randn(2, 12, 3, 5)
+        y = torch.randn(2, 3, 8, 8)
+        cases = [
+            ("pixel_shuffle", ATEN_TABLE["pixel_shuffle"](
+                mx.array(x.numpy()), 2), torch.pixel_shuffle(x, 2)),
+            ("pixel_shuffle", ATEN_TABLE["pixel_shuffle"](
+                mx.array(x[:, :3].numpy()), 1), torch.pixel_shuffle(x[:, :3], 1)),
+            ("pixel_unshuffle", ATEN_TABLE["pixel_unshuffle"](
+                mx.array(y.numpy()), 2), torch.pixel_unshuffle(y, 2)),
+            ("pixel_unshuffle", ATEN_TABLE["pixel_unshuffle"](
+                mx.array(y.numpy()), 4), torch.pixel_unshuffle(y, 4)),
+        ]
+        for name, got, ref in cases:
+            got = torch.from_numpy(np.array(got))
+            self.assertEqual(tuple(got.shape), tuple(ref.shape), name)
+            self.assertTrue(torch.allclose(got.float(), ref.float(),
+                                           atol=1e-5), name)
+        c = torch.tensor([0, 1, 3, 2])
+        got = torch.from_numpy(np.array(
+            ATEN_TABLE["one_hot"](mx.array(c.numpy()), 5)))
+        self.assertTrue(torch.equal(got,
+                                    torch.nn.functional.one_hot(c, 5)))
+        got = torch.from_numpy(np.array(
+            ATEN_TABLE["one_hot"](mx.array(c.numpy()))))
+        self.assertTrue(torch.equal(got, torch.nn.functional.one_hot(c)))
+        got = np.array(ATEN_TABLE["one_hot"](mx.array([4]), 3))
+        self.assertTrue((got == 0).all(), got)
+        torch.manual_seed(11)
+        np = __import__("numpy")
+        base = torch.randn(3, 4)
+        src = torch.randn(3, 3)
+        idx = torch.tensor([[0, 2, 1], [3, 0, 2], [1, 1, 3]])
+        m = mx.array(base.numpy())
+        mi = mx.array(idx.numpy())
+        ms = mx.array(src.numpy())
+        cases = [
+            ("scatter", ATEN_TABLE["scatter"](m, 1, mi, ms),
+             torch.scatter(base, 1, idx, src)),
+            ("scatter", ATEN_TABLE["scatter"](
+                m, 0, mx.array([[0, 2, 1], [2, 0, 2], [1, 1, 0]]), ms),
+             torch.scatter(base, 0,
+                           torch.tensor([[0, 2, 1], [2, 0, 2], [1, 1, 0]]),
+                           src)),
+            ("scatter", ATEN_TABLE["scatter"](m, 1, mi, 9.5),
+             torch.ops.aten.scatter.value(base, 1, idx, 9.5)),
+            ("scatter_", ATEN_TABLE["scatter_"](m, 1, mi, ms),
+             torch.scatter(base.clone(), 1, idx, src)),
+            ("scatter_add", ATEN_TABLE["scatter_add"](m, 1, mi, ms),
+             torch.scatter_add(base, 1, idx, src)),
+            ("scatter_add_", ATEN_TABLE["scatter_add_"](m, 1, mi, ms),
+             torch.scatter_add(base.clone(), 1, idx, src)),
+            ("take", ATEN_TABLE["take"](m, mx.array([0, 5, 11])),
+             torch.take(base, torch.tensor([0, 5, 11]))),
+        ]
+        for name, got, ref in cases:
+            got = torch.from_numpy(np.array(got))
+            self.assertTrue(torch.allclose(got.float(), ref.float(),
+                                           atol=1e-5), (name, got, ref))
+        # duplicate indices accumulate every hit under scatter_add.
+        dup = torch.tensor([[0, 0, 0]])
+        dup_src = torch.tensor([[1.0, 2.0, 4.0]])
+        got = torch.from_numpy(np.array(ATEN_TABLE["scatter_add"](
+            mx.array(base[:1].numpy()), 1, mx.array(dup.numpy()),
+            mx.array(dup_src.numpy()))))
+        ref = torch.scatter_add(base[:1], 1, dup, dup_src)
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5), (got, ref))
 
     def test_unfold_last_dim(self):
         """PT-IM-b: aten.unfold lowers via gather + transpose — fp32 parity
