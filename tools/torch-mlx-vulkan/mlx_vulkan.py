@@ -3815,22 +3815,30 @@ def _ldl_core(a):
 def _frexp(a):
     # aten.frexp -> (mantissa in [0.5,1), exponent). Bit-level on float32:
     # e = biased_exp - 126, mantissa bits grafted onto exponent 126.
-    # Subnormals are pre-scaled by 2^24 and the exponent corrected.
+    # Subnormals normalize in the integer domain: a float multiply of the
+    # subnormal input flushes to zero, so the top set bit p of the mantissa
+    # field comes from an exact float32 cast (mant < 2^23) instead.
     a = _mx(a)
     if a.dtype != mx.float32:
         return _raise("frexp dtype")
-    aabs = mx.abs(a)
-    sub = (aabs > 0) & (aabs < 1.1754943508222875e-38)
-    av = mx.where(sub, a * 16777216.0, a)
-    u = av.view(mx.uint32)
+    u = a.view(mx.uint32)
     sign = u // 2147483648
     ebits = (u // 8388608) % 256
     mant = u % 8388608
-    mb = (sign * 2147483648 + 1056964608 + mant).astype(mx.uint32)
-    e = ebits.astype(mx.int32) - 126 - mx.where(sub, 24, 0)
+    sub = (ebits == 0) & (mant != 0)
+    p = ((mant.astype(mx.float32).view(mx.uint32) // 8388608) % 256
+         ).astype(mx.int32) - 127
+    two_p = ((p + 127) * 8388608).astype(mx.uint32).view(mx.float32)
+    mant_low = mant - two_p.astype(mx.uint32)
+    two_sh = ((150 - p) * 8388608).astype(mx.uint32).view(mx.float32)
+    mant_n = (mant_low * two_sh.astype(mx.uint32)) % 8388608
+    mb = (sign * 2147483648 + 1056964608
+          + mx.where(sub, mant_n, mant)).astype(mx.uint32)
     normal = (ebits > 0) & (ebits < 255)
-    m = mx.where(normal, mb.view(mx.float32), a)
-    return m, mx.where(normal, e, 0).astype(mx.int32)
+    keep = normal | sub
+    e = mx.where(normal, ebits.astype(mx.int32) - 126, p - 148)
+    m = mx.where(keep, mb.view(mx.float32), a)
+    return m, mx.where(keep, e, 0).astype(mx.int32)
 
 
 def _bitwise_not(a):
