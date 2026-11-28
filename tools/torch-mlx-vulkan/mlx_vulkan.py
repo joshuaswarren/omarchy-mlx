@@ -2102,6 +2102,100 @@ def _glu(a, dim=-1):
         return _raise("glu")
     lo, hi = mx.split(f, 2, axis=dim % a.ndim)
     return (lo * mx.sigmoid(hi)).astype(a.dtype)
+
+def _pixel_shuffle(a, upscale_factor):
+    # aten.pixel_shuffle(input, r): (N, C*r*r, H, W) -> (N, C, H*r, W*r)
+    # by moving the r*r channel blocks into the spatial dims.
+    a = _mx(a)
+    if a.ndim < 3 or upscale_factor <= 0:
+        return _raise("pixel_shuffle")
+    r = upscale_factor
+    n = a.shape[-3] // (r * r)
+    if a.shape[-3] != n * r * r:
+        return _raise("pixel_shuffle channels")
+    lead = a.shape[:-3]
+    h, w = a.shape[-2:]
+    x = mx.reshape(a, lead + (n, r, r, h, w))
+    # permute to (..., n, h, r, w, r) — move the two r dims out in order.
+    d = x.ndim
+    order = list(range(d - 5)) + [d - 5, d - 2, d - 4, d - 1, d - 3]
+    x = mx.transpose(x, axes=order)
+    return mx.reshape(x, lead + (n, h * r, w * r))
+
+
+def _pixel_unshuffle(a, downscale_factor):
+    # aten.pixel_unshuffle(input, r): (N, C, H, W) -> (N, C*r*r, H/r, W/r)
+    if a.ndim < 3 or downscale_factor <= 0:
+        return _raise("pixel_unshuffle")
+    r = downscale_factor
+    h, w = a.shape[-2:]
+    if h % r or w % r:
+        return _raise("pixel_unshuffle size")
+    lead = a.shape[:-3]
+    c = a.shape[-3]
+    x = mx.reshape(a, lead + (c, h // r, r, w // r, r))
+    d = x.ndim
+    order = list(range(d - 5)) + [d - 5, d - 3, d - 1, d - 4, d - 2]
+    x = mx.transpose(x, axes=order)
+    return mx.reshape(x, lead + (c * r * r, h // r, w // r))
+
+
+def _one_hot(a, num_classes=-1):
+    # aten.one_hot(self, num_classes=-1): int64 input -> one-hot rows of
+    # num_classes (or max+1 when -1); out-of-range classes stay all-zero.
+    a = _mx(a)
+    if num_classes == -1:
+        if a.size == 0:
+            return _raise("one_hot empty")
+        num_classes = int(np.array(mx.max(a)).item()) + 1
+    if num_classes <= 0:
+        return _raise("one_hot num_classes")
+    return (mx.equal(a[..., None],
+                     mx.arange(num_classes))).astype(mx.int64)
+def _scatter(a, dim, index, src, add=False):
+    # aten.scatter(input, dim, index, src) writes src into input at the
+    # indexed positions along dim; scatter_add accumulates instead. The
+    # .value overloads pass a Scalar in place of src.
+    #
+    # torch walks the index positions in row-major order: a later write to
+    # an already-written position wins (scatter) and scatter_add adds onto
+    # the value the earlier writes left. put_along_axis leaves that order
+    # undefined, so under duplicate indices it diverges from torch — the
+    # writes go one position at a time here, in torch's order. 2-D only;
+    # higher ranks defer to CPU rather than guess.
+    a = _mx(a)
+    if a.ndim != 2:
+        return _raise(f"scatter rank {a.ndim}")
+    idx = _mx(index).astype(mx.int32)
+    idx_np = np.array(idx)
+    dim = dim % a.ndim
+    scalar_src = not hasattr(src, "shape")
+    if scalar_src:
+        src_mx = mx.full(idx.shape, src, dtype=a.dtype)
+    else:
+        src_mx = _mx(src)
+    rows, cols = a.shape
+    row_grid = mx.arange(rows)[:, None]
+    col_grid = mx.arange(cols)[None, :]
+    cur = a
+    for pos in np.ndindex(idx_np.shape):
+        i, j = int(pos[0]), int(pos[1])
+        trow = int(idx_np[i, j]) if dim == 0 else i
+        tcol = j if dim == 0 else int(idx_np[i, j])
+        val = src_mx[i, j]
+        mask = (row_grid == trow) & (col_grid == tcol)
+        if add:
+            held = mx.take(mx.flatten(cur), mx.array(trow * cols + tcol))
+            cur = mx.where(mask, held + val.astype(cur.dtype), cur)
+        else:
+            cur = mx.where(mask, val.astype(cur.dtype), cur)
+    return cur.astype(a.dtype)
+
+
+def _take(a, index):
+    # aten.take(input, index): flatten first, then gather.
+    return mx.take(mx.flatten(_mx(a)), _mx(index).astype(mx.int32))
+
 def _frac(a):
     # aten.frac(input): x - trunc(x); the sign keeps with x (-2.3 -> -0.3,
     # NOT x - floor(x) which would give +0.7).
@@ -2202,6 +2296,87 @@ def _up(a, k, mode, align, output_size, args, kw):
     for j in range(k):
         f = _interp_axis(f, a.ndim - k + j, out[j], mode, align, msc[j])
     return f.astype(a.dtype)
+def _const_pad(a, pad, value=0.0):
+    # aten.constant_pad_nd: pad is (l, r) pairs ordered last-dim-first.
+    # A negative amount crops that edge before the fill — aten allows it.
+    a = _mx(a)
+    if len(pad) % 2 or len(pad) > 2 * a.ndim:
+        return _raise("constant_pad_nd pad length")
+    pairs = list(_pad_width(a, pad))
+    for ax in range(a.ndim):
+        l, r = pairs[ax]
+        if l < 0 or r < 0:
+            lo, hi = max(-l, 0), a.shape[ax] + min(r, 0)
+            if hi <= lo:
+                return _raise("constant_pad_nd empty")
+            a = a[tuple(slice(lo, hi) if i == ax else slice(None)
+                        for i in range(a.ndim))]
+            pairs[ax] = (max(l, 0), max(r, 0))
+    return mx.pad(a, tuple(pairs), mode="constant",
+                  constant_values=mx.array(value).astype(a.dtype))
+
+
+def _edge_pad(a, pad, kind):
+    # reflection (mirror, edge excluded), replication (edge clamp) and
+    # circular (mod wrap) pads as index maps — unlike a plain mx.pad this
+    # keeps aten's negative-pad arms, and reflect's multi-mirror fold is
+    # exact. aten bounds: last npad dims padded, ndim - npad in {1, 2},
+    # reflect side < dim.
+    a = _mx(a)
+    npad = len(pad) // 2
+    if len(pad) % 2 or a.ndim - npad not in (1, 2):
+        return _raise(f"{kind}_pad dims")
+    for i in range(npad):
+        ax = a.ndim - 1 - i
+        l, r = int(pad[2 * i]), int(pad[2 * i + 1])
+        n = a.shape[ax]
+        out = n + l + r
+        if n <= 0 or out <= 0:
+            return _raise(f"{kind}_pad size")
+        if kind == "reflect":
+            if l >= n or r >= n:
+                return _raise("reflect pad >= dim")
+            if n <= 1:
+                if l or r:
+                    return _raise("reflect pad len-1 dim")
+                continue
+            p = 2 * (n - 1)
+            jm = (mx.arange(out) - l) % p
+            idx = mx.where(jm < n, jm, p - jm)
+        elif kind == "edge":
+            idx = mx.clip(mx.arange(out) - l, 0, n - 1)
+        else:  # circular
+            idx = (mx.arange(out) - l) % n
+        a = mx.take(a, idx.astype(mx.int32), axis=ax)
+    return a
+
+
+def _pad(a, pad, mode="constant", value=None):
+    if mode == "constant":
+        return _const_pad(a, pad, 0.0 if value is None else value)
+    kind = {"reflect": "reflect", "replicate": "edge",
+            "circular": "circular"}.get(mode)
+    if kind is None:
+        return _raise(f"pad mode {mode}")
+    return _edge_pad(a, pad, kind)
+
+
+def _pad_sequence(seqs, batch_first=False, padding_value=0.0):
+    # aten.pad_sequence: every seq cast into seqs[0]'s dtype (no promotion),
+    # stacked to (B, T_max, ...) then transposed unless batch_first.
+    xs = [_mx(x) for x in seqs]
+    if not xs:
+        return _raise("pad_sequence empty")
+    rest = xs[0].shape[1:]
+    if xs[0].ndim == 0 or any(x.ndim != xs[0].ndim or x.shape[1:] != rest
+                              for x in xs):
+        return _raise("pad_sequence shape")
+    tmax = max(x.shape[0] for x in xs)
+    v = mx.array(padding_value).astype(xs[0].dtype)
+    out = mx.stack([mx.pad(x.astype(xs[0].dtype),
+                           [(0, tmax - x.shape[0])] + [(0, 0)] * (x.ndim - 1),
+                           constant_values=v) for x in xs])
+    return out if batch_first else mx.swapaxes(out, 0, 1)
 
 
 def _l2_clamped(a, dim, eps):
@@ -2629,6 +2804,16 @@ _FUNC_SPECS = {
     "elu": lambda a, alpha=1.0, scale=1.0, input_scale=1.0, inplace=False: scale * mx.where(mx.greater(a, 0), a, alpha * mx.expm1(input_scale * a)),
     "selu": lambda a, inplace=False: 1.0507009873554805 * mx.where(mx.greater(a, 0), a, 1.6732632423543772 * mx.expm1(a)),
     "celu": lambda a, alpha=1.0, inplace=False: mx.where(mx.greater(a, 0), a, alpha * mx.expm1(a / alpha)),
+    # the shape/index extras (Q-64).
+    "pixel_shuffle": _pixel_shuffle,
+    "pixel_unshuffle": _pixel_unshuffle,
+    "one_hot": _one_hot,
+    # the scatter family (Q-62).
+    "scatter": lambda a, dim, i, src: _scatter(a, dim, i, src),
+    "scatter_": lambda a, dim, i, src: _scatter(a, dim, i, src),
+    "scatter_add": lambda a, dim, i, src: _scatter(a, dim, i, src, add=True),
+    "scatter_add_": lambda a, dim, i, src: _scatter(a, dim, i, src, add=True),
+    "take": _take,
     "scaled_dot_product_attention": _sdpa,
     "_scaled_dot_product_efficient_attention": _sdpa_eff,
     "_efficient_attention_forward": _sdpa_eff_fwd,
@@ -2675,7 +2860,15 @@ _FUNC_SPECS = {
     "in1d": _isin,
     "bincount": _bincount,
     "tril": lambda a, k=0: mx.tril(a, k), "triu": lambda a, k=0: mx.triu(a, k),
-    "pad": lambda a, p, mode="constant", value=0: mx.pad(a, _pad_width(a, p)),
+    "pad": _pad,
+    "constant_pad_nd": _const_pad,
+    "reflection_pad1d": lambda a, padding: _edge_pad(a, padding, "reflect"),
+    "reflection_pad2d": lambda a, padding: _edge_pad(a, padding, "reflect"),
+    "reflection_pad3d": lambda a, padding: _edge_pad(a, padding, "reflect"),
+    "replication_pad1d": lambda a, padding: _edge_pad(a, padding, "edge"),
+    "replication_pad2d": lambda a, padding: _edge_pad(a, padding, "edge"),
+    "replication_pad3d": lambda a, padding: _edge_pad(a, padding, "edge"),
+    "pad_sequence": _pad_sequence,
     "tile": lambda a, d: mx.tile(a, tuple(d)),
     "repeat": lambda a, *d: mx.tile(a, tuple(d[0]) if len(d) == 1 and isinstance(d[0], (list, tuple)) else tuple(d)),
     # PT-AL-i: aten.repeat_interleave (self_int / self_Tensor / .Tensor
@@ -3235,8 +3428,7 @@ except Exception as e:
     log.warning("mlx_vulkan_train backend unavailable: %s", e)
 
 
-# ================= compiled executor (v2) =================
-# Whole-graph lazy lowering wrapped in mx.compile. Cache mutations
+# ================= compiled executor (v2) ==========# Whole-graph lazy lowering wrapped in mx.compile. Cache mutations
 # (index_copy_/add_ on StaticCache buffers) are modeled functionally: updated
 # tensors become extra outputs fed back as inputs next call, so HF's buffers
 # only seed state once. RMSNorm chains fuse to mx.fast.rms_norm; the sdpa FX
