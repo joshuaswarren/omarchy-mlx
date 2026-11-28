@@ -4276,6 +4276,47 @@ def test_linalg_fft_internal_family():
 
 
 
+def test_searchsorted_bucketize():
+    rng = np.random.RandomState(11)
+    sorted_ = np.sort(rng.randn(16).astype(np.float32))
+    s = torch.tensor(sorted_)
+    vals = torch.tensor(rng.randn(24).astype(np.float32))
+
+    def fx_run(target, ins, kw):
+        ref = target(*ins, **kw)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{j}") for j in range(len(ins))]
+        n = g.call_function(target, tuple(phs), kw)
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target))
+        o = torch.as_tensor(out)
+        assert str(o.dtype).split(".")[-1] == str(ref.dtype).split(".")[-1], \
+            (str(target), kw, str(o.dtype), str(ref.dtype))
+        assert np.array_equal(o.numpy(), ref.numpy()), \
+            (str(target), kw, o.numpy()[:12], ref.numpy()[:12])
+
+    # int64/fp32 parity, both sides, both out_int32 settings.
+    for right in (False, True):
+        for o32 in (False, True):
+            fx_run(torch.searchsorted, (s, vals),
+                   {"right": right, "out_int32": o32})
+    # 2-D sorted rows along dim=-1 (batched boundaries).
+    s2 = torch.tensor(np.sort(rng.randn(3, 16).astype(np.float32), axis=1))
+    v2 = torch.tensor(rng.randn(3, 8).astype(np.float32))
+    for right in (False, True):
+        fx_run(torch.searchsorted, (s2, v2), {"right": right})
+    # bucketize: torch.bucketize(v, b, right=R) == searchsorted(b, v, right=R).
+    b = torch.tensor(np.sort(rng.randn(12).astype(np.float32)))
+    for right in (False, True):
+        for o32 in (False, True):
+            fx_run(torch.bucketize, (vals, b),
+                   {"right": right, "out_int32": o32})
+    print("test_searchsorted_bucketize PASS")
+
+
 if __name__ == "__main__":
     test_q71_dtype_guard()
     test_topk()
@@ -4358,42 +4399,3 @@ if __name__ == "__main__":
 
 
 
-def test_searchsorted_bucketize():
-    rng = np.random.RandomState(11)
-    sorted_ = np.sort(rng.randn(16).astype(np.float32))
-    s = torch.tensor(sorted_)
-    vals = torch.tensor(rng.randn(24).astype(np.float32))
-
-    def fx_run(target, ins, kw):
-        ref = target(*ins, **kw)
-        g = torch.fx.Graph()
-        phs = [g.placeholder(f"p{j}") for j in range(len(ins))]
-        n = g.call_function(target, tuple(phs), kw)
-        g.output(n)
-        gm = torch.fx.GraphModule(torch.nn.Module(), g)
-        run, stats = mlx_vulkan.make_executor(gm)
-        out = run(*ins)
-        assert stats["cpu"] == [], (stats, str(target))
-        o = torch.as_tensor(out)
-        assert str(o.dtype).split(".")[-1] == str(ref.dtype).split(".")[-1], \
-            (str(target), kw, str(o.dtype), str(ref.dtype))
-        assert np.array_equal(o.numpy(), ref.numpy()), \
-            (str(target), kw, o.numpy()[:12], ref.numpy()[:12])
-
-    # int64/fp32 parity, both sides, both out_int32 settings.
-    for right in (False, True):
-        for o32 in (False, True):
-            fx_run(torch.searchsorted, (s, vals),
-                   {"right": right, "out_int32": o32})
-    # 2-D sorted rows along dim=-1 (batched boundaries).
-    s2 = torch.tensor(np.sort(rng.randn(3, 16).astype(np.float32), axis=1))
-    v2 = torch.tensor(rng.randn(3, 8).astype(np.float32))
-    for right in (False, True):
-        fx_run(torch.searchsorted, (s2, v2), {"right": right})
-    # bucketize: torch.bucketize(v, b, right=R) == searchsorted(b, v, right=R).
-    b = torch.tensor(np.sort(rng.randn(12).astype(np.float32)))
-    for right in (False, True):
-        for o32 in (False, True):
-            fx_run(torch.bucketize, (vals, b),
-                   {"right": right, "out_int32": o32})
-    print("test_searchsorted_bucketize PASS")

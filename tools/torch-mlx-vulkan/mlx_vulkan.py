@@ -1799,23 +1799,6 @@ def _multinomial(probs, num_samples, replacement=False, **kw):
         return mx.random.categorical(lp, num_samples=num_samples).astype(mx.int64)
     return mx.argsort(-(lp + mx.random.gumbel(p.shape)), axis=-1)[..., :num_samples].astype(mx.int64)
 
-def _searchsorted(s, v, out_int32, right):
-    """aten.searchsorted / aten.bucketize body. mx requires the sorted
-    sequence 1-D; a batched (B, N) sequence walks its rows and stacks, which
-    reproduces torch's batched semantics exactly (torch parity test
-    test_searchsorted_bucketize)."""
-    side = "right" if right else "left"
-    if s.ndim == 1:
-        out = mx.searchsorted(s, v, side=side)
-    else:
-        if v.ndim < 2:
-            return _raise("searchsorted batched sequence needs batched values")
-        if s.shape[0] != v.shape[0]:
-            return _raise("searchsorted batch mismatch")
-        out = mx.stack(
-            [mx.searchsorted(s[b], v[b], side=side) for b in range(s.shape[0])]
-        )
-    return out.astype(mx.int32 if out_int32 else mx.int64)
 
 
 def _bincount(a, weights=None, minlength=0):
