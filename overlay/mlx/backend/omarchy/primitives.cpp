@@ -12034,16 +12034,26 @@ bool dispatch_quantized_gemv_group(
             (res_norm->out.offset() & 15u) == 0u &&
             omarchy::qmm_fast_only_default_part(
                 encoder.device().capabilities().device_name)) {
-          rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S8W2VecFast;
+          if (params.shape[0] == 2560u &&
+              omarchy::qmm_resnorm_d2560_r2s10_default_part(
+                  encoder.device().capabilities().device_name)) {
+            rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast;
+          } else {
+            rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S8W2VecFast;
+          }
           if (res_norm->dead_qmm_out) {
             params.flags |= 0x1000000u;
           }
         }
+        const uint32_t rn_groups =
+            (rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast)
+                ? (params.shape[0] / 20u)
+                : total_groups;
         encoder.dispatch_compute(
             rn_k,
             rn_bindings,
             params,
-            total_groups,
+            rn_groups,
             1u,
             1u);
       } else {
