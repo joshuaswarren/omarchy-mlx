@@ -4132,6 +4132,68 @@ def test_upsample():
     print("test_upsample PASS")
 
 
+def test_embedding_bag_misc_family():
+    # PT-AL-eb: _embedding_bag modes, _addmm_activation, _prelu_kernel,
+    # _convolution adapter.
+    torch.manual_seed(0)
+    a = torch.ops.aten
+    w = torch.randn(10, 4)
+    idx = torch.tensor([1, 2, 3, 4, 5])
+    off = torch.tensor([0, 2, 5])
+    b = torch.randn(3, 3); m1 = torch.randn(3, 4); m2 = torch.randn(4, 3)
+    xp = torch.randn(2, 3); pw = torch.randn(3)
+    xin = torch.randn(1, 3, 5, 5); wt = torch.randn(4, 3, 3, 3)
+    cases = [
+        (a._embedding_bag.default, (w, idx, off), {}, "_embedding_bag"),
+        (a._embedding_bag.default, (w, idx, off), {"mode": 1}, "_embedding_bag"),
+        (a._embedding_bag.default, (w, idx, off), {"mode": 2}, "_embedding_bag"),
+        (a._embedding_bag.default, (w, idx, torch.tensor([0, 2])),
+         {"include_last_offset": True}, "_embedding_bag"),
+        (a._embedding_bag.default, (w, idx, off),
+         {"per_sample_weights": torch.rand(5)}, "_embedding_bag"),
+        (a._embedding_bag.default, (w, idx, off), {"padding_idx": 3},
+         "_embedding_bag"),
+        (a._embedding_bag_forward_only.default, (w, idx, off), {"mode": 2},
+         "_embedding_bag_forward_only"),
+        (a._addmm_activation.default, (b, m1, m2),
+         {"use_gelu": True}, "_addmm_activation"),
+        (a._addmm_activation.default, (b, m1, m2),
+         {"use_gelu": False}, "_addmm_activation"),
+        (a._prelu_kernel.default, (xp, pw), {}, "_prelu_kernel"),
+        (a._prelu_kernel_backward.default,
+         (torch.randn(2, 3), xp, pw), {}, "_prelu_kernel_backward"),
+        (a._convolution.default,
+         (xin, wt, None, [1, 1], [0, 0], [1, 1], False, [0, 0], 1,
+          False, False, True, True), {}, "_convolution"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*ins, **kwargs)
+        g = torch.fx.Graph()
+        args, j = [], 0
+        for v in ins:
+            if isinstance(v, torch.Tensor):
+                args.append(g.placeholder(f"p{j}")); j += 1
+            else:
+                args.append(v)
+        n = g.call_function(target, tuple(args), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        t_ins = tuple(t for t in ins if isinstance(t, torch.Tensor))
+        out = run(*t_ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        refs = list(ref) if isinstance(ref, (tuple, list)) else [ref]
+        outs = list(out) if isinstance(out, (tuple, list)) else [out]
+        assert len(outs) == len(refs), (str(target), kwargs)
+        for i, (o, r) in enumerate(zip(outs, refs)):
+            got = torch.as_tensor(np.array(o))
+            assert np.allclose(got.float().numpy(), r.float().numpy(),
+                               atol=1e-5), (str(target), kwargs, i, got, r)
+    print("test_embedding_bag_misc_family PASS")
+
+
+
 def test_linalg_fft_internal_family():
     # PT-AL-li: internal _linalg_* / _fft_* / _fused_rms_norm wrappers.
     torch.manual_seed(0)
@@ -4337,6 +4399,7 @@ if __name__ == "__main__":
     test_pad_family()
     test_pixel_onehot()
     test_scatter_family()
+    test_embedding_bag_misc_family()
     test_linalg_fft_internal_family()
     test_linalg_residue()
     print("ALL PASS")
