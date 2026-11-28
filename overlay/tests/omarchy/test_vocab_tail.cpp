@@ -956,13 +956,14 @@ TEST_CASE("sdpa g13c fast default: the part rule and env override") {
   unsetenv("MLX_OMARCHY_SDPA_G13C_FAST");
   CHECK(omarchy::sdpa_g13c_fast_default_part("Apple M1 Max (G13C C0)"));
   CHECK(omarchy::sdpa_g13c_fast_default_part("Apple M1 (G13G B1)"));
-  CHECK_FALSE(omarchy::sdpa_g13c_fast_default_part("Apple M2 Max (G14C B1)"));
+  CHECK(omarchy::sdpa_g13c_fast_default_part("Apple M2 Max (G14C B1)"));
   CHECK_FALSE(omarchy::sdpa_g13c_fast_default_part("Apple M4 (G16G B0)"));
   setenv("MLX_OMARCHY_SDPA_G13C_FAST", "0", 1);
   CHECK_FALSE(omarchy::sdpa_g13c_fast_default_part("Apple M1 Max (G13C C0)"));
   CHECK_FALSE(omarchy::sdpa_g13c_fast_default_part("Apple M1 (G13G B1)"));
+  CHECK_FALSE(omarchy::sdpa_g13c_fast_default_part("Apple M2 Max (G14C B1)"));
   setenv("MLX_OMARCHY_SDPA_G13C_FAST", "1", 1);
-  CHECK(omarchy::sdpa_g13c_fast_default_part("Apple M2 Max (G14C B1)"));
+  CHECK(omarchy::sdpa_g13c_fast_default_part("Apple M4 (G16G B0)"));
   unsetenv("MLX_OMARCHY_SDPA_G13C_FAST");
 }
 TEST_CASE("vocab tail: chunked ArgMax keeps the normalized BF16 greedy token") {
