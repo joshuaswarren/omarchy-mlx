@@ -112,8 +112,6 @@ shared float rounded[ROW_CAP];
 #if ROPE_NORM_THREADS == 64
 shared float trig_cos[128];
 shared float trig_sin[128];
-shared uint trig_key;
-shared uint trig_valid;
 #endif
 
 float rope_load(uint abs_index, bool q_side) {
@@ -129,15 +127,6 @@ float weight_load(uint abs_index, bool q_side) {
   uint bits = ((abs_index & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
   return uintBitsToFloat(bits << 16u);
 }
-
-#if ROPE_NORM_THREADS == 64
-// W64: element index thread*2 lands in word index thread once the base is
-// even; an odd base still resolves to at most two adjacent words. No
-// half-word selects: the shifts below are by whole-word positions only.
-float rope_load_elem(uint abs_index, bool q_side) {
-  return rope_load(abs_index, q_side);
-}
-#endif
 
 void rope_store(uint word_index, uint value, bool q_side) {
   if (q_side) {
@@ -176,11 +165,12 @@ void main() {
   // grid-stride loop (the fast_norm.comp pattern). Every thread takes
   // the same trip count, so the barriers below stay uniform.
 #if ROPE_NORM_THREADS == 64
-  if (gl_LocalInvocationIndex == 0u) {
-    trig_key = 0u;
-    trig_valid = 0u;
-  }
-  barrier();
+  // Per-thread register for the position the shared trig table currently
+  // holds. The position is uniform across the workgroup, so a private key
+  // tracks the same history on every thread — no shared key to race on.
+  // have_trig covers the legal pk == 0 position (t = 0, offset = 0).
+  uint my_trig_key = 0u;
+  bool have_trig = false;
 #endif
   for (uint row = gl_WorkGroupID.x; row < params.count;
        row += gl_NumWorkGroups.x) {
@@ -253,9 +243,12 @@ void main() {
   float sq0 = 0.0;
   float sq1 = 0.0;
   {
-    uint abs0 = in_offset + in_base + 2u * thread;
-    uint w0 = q_side ? in_q.values[abs0 >> 1u] : in_k.values[abs0 >> 1u];
     if (2u * thread < row_length) {
+      // w0 only loads inside the row-length guard: on D < 128 rows an
+      // unguarded read would walk past this row's elements (and past the
+      // buffer end on the last row).
+      uint abs0 = in_offset + in_base + 2u * thread;
+      uint w0 = q_side ? in_q.values[abs0 >> 1u] : in_k.values[abs0 >> 1u];
       float e0 = uintBitsToFloat(
           (((abs0 & 1u) == 0u) ? (w0 & 0xFFFFu) : (w0 >> 16u)) << 16u);
       sq0 = e0 * e0;
@@ -310,13 +303,30 @@ void main() {
   {
     // Same re-load contract as the scalar path: fresh word reads after the
     // divide barrier so NIR cannot contract (value * norm) * weight into an
-    // ffma across the squared registers.
+    // ffma across the squared registers. The reads sit inside the
+    // row-length guard: on D < 128 rows an unguarded read would walk past
+    // this row's elements (and past the buffer end on the last row).
+    // row_length is host-guarded even, so 2t < row_length keeps 2t+1
+    // in-range and the odd-base second-word read stays inside the row.
     uint abs0 = in_offset + in_base + 2u * thread;
-    uint w0 = q_side ? in_q.values[abs0 >> 1u] : in_k.values[abs0 >> 1u];
-    uint w1 = ((abs0 & 1u) == 0u)
-        ? w0
-        : (q_side ? in_q.values[(abs0 >> 1u) + 1u]
-                  : in_k.values[(abs0 >> 1u) + 1u]);
+    uint wabs0 = weight_offset + 2u * thread;
+    uint w0 = 0u;
+    uint w1 = 0u;
+    uint ww0 = 0u;
+    uint ww1 = 0u;
+    if (2u * thread < row_length) {
+      w0 = q_side ? in_q.values[abs0 >> 1u] : in_k.values[abs0 >> 1u];
+      w1 = ((abs0 & 1u) == 0u)
+          ? w0
+          : (q_side ? in_q.values[(abs0 >> 1u) + 1u]
+                    : in_k.values[(abs0 >> 1u) + 1u]);
+      ww0 = q_side ? weight_q.values[wabs0 >> 1u]
+                   : weight_k.values[wabs0 >> 1u];
+      ww1 = ((wabs0 & 1u) == 0u)
+          ? ww0
+          : (q_side ? weight_q.values[(wabs0 >> 1u) + 1u]
+                    : weight_k.values[(wabs0 >> 1u) + 1u]);
+    }
     precise float v0 = (2u * thread < row_length)
         ? uintBitsToFloat(
               (((abs0 & 1u) == 0u) ? (w0 & 0xFFFFu) : (w0 >> 16u)) << 16u)
@@ -325,13 +335,6 @@ void main() {
         ? uintBitsToFloat(
               (((abs0 & 1u) == 0u) ? (w1 >> 16u) : (w1 & 0xFFFFu)) << 16u)
         : 0.0;
-    uint wabs0 = weight_offset + 2u * thread;
-    uint ww0 = q_side ? weight_q.values[wabs0 >> 1u]
-                      : weight_k.values[wabs0 >> 1u];
-    uint ww1 = ((wabs0 & 1u) == 0u)
-        ? ww0
-        : (q_side ? weight_q.values[(wabs0 >> 1u) + 1u]
-                  : weight_k.values[(wabs0 >> 1u) + 1u]);
     precise float wt0 = (2u * thread < row_length)
         ? uintBitsToFloat(
               (((wabs0 & 1u) == 0u) ? (ww0 & 0xFFFFu) : (ww0 >> 16u)) << 16u)
@@ -392,16 +395,14 @@ void main() {
         offset_data.values[params.aux_offset + b * params.matrix_m]);
     float pos_v = params.alpha * (float(t) + off_v);
     uint pk = floatBitsToUint(pos_v);
-    if (trig_valid == 0u || pk != trig_key) {
+    if (!have_trig || pk != my_trig_key) {
       if (thread < half_dims) {
         float inv = exp(-float(thread) * params.beta);
         trig_cos[thread] = rope_round(omarchy_trig_cos(pos_v * inv));
         trig_sin[thread] = rope_round(omarchy_trig_sin(pos_v * inv));
       }
-      if (gl_LocalInvocationIndex == 0u) {
-        trig_key = pk;
-        trig_valid = 1u;
-      }
+      my_trig_key = pk;
+      have_trig = true;
     }
     barrier();
   }
