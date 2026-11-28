@@ -1482,6 +1482,15 @@ enum class ComputeKernel : uint16_t {
   QmmPrefillCoopmat16BF16SG4K64,
   QmmPrefillCoopmat16BF16SG8K32,
   QmmPrefillCoopmat16BF16SG8K64,
+  QmmVecQ4SwigluBF16R2S16W2Fast,
+  QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1,
+  // Appended to keep profile kernel ids stable: G13C D=2560 ResNormVec R2S10W2Fast
+  // (320 threads / 10 subgroups / 20 cols/WG = 128 WGs, exact 1-uvec4/thread epilogue).
+  QmmVecQ4ResNormBF16R2S10W2VecFast,
+  // Appended to keep profile kernel ids stable: G13C 1024-thread 3-member plain Multi GEMV.
+  QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M,
+  QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M,
+  QmmVecQ4SwigluBF16R2S19W2Fast,
   Count,
 };
 
@@ -1495,6 +1504,13 @@ struct ComputeBinding {
   // the batch drains would be recycled or destroyed while the queued
   // commands still reference it.
   const void* owner{nullptr};
+  // Dependency-tracked byte window [tracked_offset, tracked_end). A zero
+  // tracked_end keeps the bound [offset, offset+range) window.
+  // binding(array) narrows it to the view's own element span so disjoint
+  // views of one allocation do not collide in the tracker; the
+  // descriptor still covers the allocation.
+  VkDeviceSize tracked_offset{0};
+  VkDeviceSize tracked_end{0};
 };
 
 struct ComputeParams {
@@ -1562,7 +1578,8 @@ class ComputeRuntime {
       bool subgroup_size_16_admitted,
       bool subgroup_size_32_admitted,
       bool subgroup_size_64_admitted,
-      bool subgroup_size_32_wide_admitted);
+      bool subgroup_size_32_wide_admitted,
+      uint32_t subgroup_size_32_admitted_max_wg);
   ~ComputeRuntime();
 
   ComputeRuntime(const ComputeRuntime&) = delete;
@@ -1637,6 +1654,7 @@ class ComputeRuntime {
   bool subgroup_size_32_admitted_{false};
   bool subgroup_size_64_admitted_{false};
   bool subgroup_size_32_wide_admitted_{false};
+  uint32_t subgroup_size_32_admitted_max_wg_{0};
   bool push_descriptors_{false};
 
   VkDevice device_;
