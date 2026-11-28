@@ -20307,7 +20307,12 @@ void ScaledDotProductAttention::eval_gpu(
         // 64-key blocks (twice the workgroups, half the K-load chain per thread; sdpa_decode_split_p1v_bk64.comp): MLX_OMARCHY_SDPA_SPLIT_BK64, any non-empty value other than "0" selects it,
         // unset or empty follows omarchy::sdpa_split_bk64_default. Value-phase variant with four query heads per key-value head only.
         const int bk64_env = decode_path_override("MLX_OMARCHY_SDPA_SPLIT_BK64");
-        const bool bk64 = pv && split_group == 4u && (bk64_env > 0 || (bk64_env < 0 && omarchy::sdpa_split_bk64_default(decode_caps.device_name, static_cast<uint32_t>(k_len))));
+        // The kernel loads Q through the same 16-byte path as K (one uvec4 per
+        // 8 dims), so the query element offset and head stride must be
+        // multiples of 8.
+        const bool bk64_q_aligned =
+            split_params.lhs_offset % 8u == 0u && q.strides()[1] % 8 == 0;
+        const bool bk64 = pv && split_group == 4u && bk64_q_aligned && (bk64_env > 0 || (bk64_env < 0 && omarchy::sdpa_split_bk64_default(decode_caps.device_name, static_cast<uint32_t>(k_len))));
         uint32_t split_block_keys = bk64 ? 64u : 128u;
         // Width 256 (the Qwen3.5 and Qwen3.8 full-attention layers): the value-phase variant has its own rule, omarchy::sdpa_split_pv_wide
         // (unset follows the per-chip default, "0" keeps the old pass 1, any other value selects the variant).
