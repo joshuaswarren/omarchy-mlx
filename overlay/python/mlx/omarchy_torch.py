@@ -867,13 +867,25 @@ def _gradient(a, spacing=None, dim=None, edge_order=1):
     if edge_order not in (1, 2):
         return _raise("gradient edge_order")
     nd = a.ndim
+    if nd == 0:
+        return _raise("gradient scalar input")
     if dim is None:
         dims = list(range(nd))
     elif isinstance(dim, int):
         dims = [dim]
     else:
-        dims = list(dim)
-    dims = [d % nd for d in dims]
+        dims = [int(d) for d in dim]
+    normed = []
+    for d in dims:
+        if not (-nd <= d < nd):
+            # aten raises IndexError out of range; defer so torch's
+            # error semantics survive instead of silently wrapping.
+            return _raise("gradient dim range")
+        dn = d % nd
+        if dn in normed:
+            return _raise("gradient dim duplicate")
+        normed.append(dn)
+    dims = normed
     if spacing is None:
         hs = [1.0] * len(dims)
     elif isinstance(spacing, (list, tuple)):
