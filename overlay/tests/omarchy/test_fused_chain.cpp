@@ -3367,8 +3367,8 @@ TEST_CASE("sdpa online rope norm: bit-exact output and k_cache with two fewer di
   CHECK(!omarchy::sdpa_online_rope_default("Apple M1 Max (G13C C0)", 4097u, 256, true));
   CHECK(!omarchy::sdpa_online_rope_default("Apple M1 Max (G13C C0)", 512u, 256, false));
   CHECK(omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 512u, 128, false));
-  CHECK(omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 1024u, 128, false));
-  CHECK(!omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 1025u, 128, false));
+  CHECK(omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 8448u, 128, false));
+  CHECK(!omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 8449u, 128, false));
   CHECK(omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 512u, 256, true));
   CHECK(omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 4096u, 256, true));
   CHECK(!omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 4097u, 256, true));
