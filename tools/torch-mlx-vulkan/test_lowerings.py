@@ -3186,6 +3186,73 @@ def test_flip_rot90():
             str(target), kwargs, got, ref)
     print("test_flip_rot90 PASS")
 
+def test_shape_ops_extras():
+    # PT-AL-shp: diag family, block_diag, index producers, shuffles.
+    torch.manual_seed(0)
+    x33 = torch.randn(3, 3)
+    x23 = torch.randn(2, 3)
+    cases = [
+        (torch.ops.aten.diag.default, (x33,), {}, "diag"),
+        (torch.ops.aten.diag.default, (x33,), {"diagonal": 1}, "diag"),
+        (torch.ops.aten.diag.default, (x33,), {"diagonal": -1}, "diag"),
+        (torch.ops.aten.diag.default, (torch.randn(4),), {}, "diag"),
+        (torch.ops.aten.diag.default, (torch.randn(4),), {"diagonal": 2}, "diag"),
+        (torch.ops.aten.diag_embed.default, (x23,), {}, "diag_embed"),
+        (torch.ops.aten.diag_embed.default, (x23,), {"offset": 1}, "diag_embed"),
+        (torch.ops.aten.diag_embed.default, (x23,), {"offset": -2, "dim1": 0, "dim2": 1}, "diag_embed"),
+        (torch.ops.aten.diag_embed.default, (torch.randn(4),), {"offset": -1, "dim1": 1, "dim2": 0}, "diag_embed"),
+        (torch.ops.aten.block_diag.default, ([x23, torch.randn(1, 2)],), {}, "block_diag"),
+        (torch.ops.aten.block_diag.default, ([torch.tensor([1., 2.]), torch.tensor(3.), x33],), {}, "block_diag"),
+        (torch.ops.aten.pixel_shuffle.default, (torch.randn(1, 8, 3, 4),), {"upscale_factor": 2}, "pixel_shuffle"),
+        (torch.ops.aten.pixel_shuffle.default, (torch.randn(2, 9, 2, 2),), {"upscale_factor": 3}, "pixel_shuffle"),
+        (torch.ops.aten.pixel_unshuffle.default, (torch.randn(1, 2, 6, 8),), {"downscale_factor": 2}, "pixel_unshuffle"),
+        (torch.ops.aten.channel_shuffle.default, (torch.randn(1, 12, 2, 2),), {"groups": 4}, "channel_shuffle"),
+        (torch.ops.aten.channel_shuffle.default, (torch.randn(2, 6, 1, 3),), {"groups": 3}, "channel_shuffle"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() if isinstance(a, torch.Tensor) else
+                       [t.clone() for t in a] for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs, args = [], []
+        for a in ins:
+            if isinstance(a, (list, tuple)):
+                args.append(tuple(g.placeholder(f"p{len(phs) + i}")
+                                  for i, _ in enumerate(a)))
+                phs.extend(args[-1])
+            else:
+                phs.append(g.placeholder(f"p{len(phs)}"))
+                args.append(phs[-1])
+        n = g.call_function(target, tuple(args), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        flat = [t for a in ins for t in (a if isinstance(a, (list, tuple)) else (a,))]
+        out = run(*flat)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        assert np.allclose(got.float().numpy(), ref.float().numpy(), atol=1e-5), (
+            str(target), kwargs)
+    # producers: zero tensor inputs
+    for target, kwargs, fam in [
+        (torch.ops.aten.tril_indices.default, {"row": 4, "col": 3}, "tril_indices"),
+        (torch.ops.aten.tril_indices.default, {"row": 3, "col": 5, "offset": -1}, "tril_indices"),
+        (torch.ops.aten.triu_indices.default, {"row": 4, "col": 4, "offset": 1}, "triu_indices"),
+        (torch.ops.aten.triu_indices.default, {"row": 2, "col": 5, "offset": -1}, "triu_indices"),
+    ]:
+        ref = target(**kwargs)
+        g = torch.fx.Graph()
+        n = g.call_function(target, (), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run()
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        assert np.array_equal(np.array(out), ref.numpy()), (str(target), kwargs)
+    print("test_shape_ops_extras PASS")
+
+
 def test_view_copy_extras():
     # PT-AL-view: aten view/copy extras — the functionalization *_copy
     # family (value semantics on mx), the unsafe/split-with-sizes split
@@ -3538,6 +3605,58 @@ def test_reduction_variants():
     print("test_reduction_variants PASS")
 
 
+def test_upsample():
+    # PT-AL-up: aten upsample family — nearest via floor index maps,
+    # linear/bilinear/trilinear as separable two-tap gathers, bicubic
+    # via the Keys kernel (a = -0.75). Both .default output_size and
+    # .vec scale_factors paths.
+    torch.manual_seed(0)
+    x1 = torch.randn(1, 2, 6)
+    x2 = torch.randn(1, 2, 6, 6)
+    x3 = torch.randn(1, 2, 4, 5, 6)
+    cases = [
+        (torch.ops.aten.upsample_nearest1d.default, (x1,), {"output_size": [12]}, "upsample_nearest"),
+        (torch.ops.aten.upsample_nearest1d.default, (x1,), {"output_size": [4]}, "upsample_nearest"),
+        (torch.ops.aten.upsample_nearest1d.vec, (x1,), {"output_size": None, "scale_factors": [2.5]}, "upsample_nearest"),
+        (torch.ops.aten.upsample_nearest2d.default, (x2,), {"output_size": [12, 9]}, "upsample_nearest"),
+        (torch.ops.aten.upsample_nearest2d.default, (x2,), {"output_size": [3, 3]}, "upsample_nearest"),
+        (torch.ops.aten.upsample_nearest2d.default, (x2,), {"output_size": [12, 9], "scales_h": 2.0, "scales_w": 1.5}, "upsample_nearest"),
+        (torch.ops.aten.upsample_nearest2d.vec, (x2,), {"output_size": None, "scale_factors": [2.0, 0.5]}, "upsample_nearest"),
+        (torch.ops.aten.upsample_nearest3d.default, (x3,), {"output_size": [8, 10, 3]}, "upsample_nearest"),
+        (torch.ops.aten.upsample_linear1d.default, (x1,), {"output_size": [12], "align_corners": False}, "upsample_linear"),
+        (torch.ops.aten.upsample_linear1d.default, (x1,), {"output_size": [12], "align_corners": True}, "upsample_linear"),
+        (torch.ops.aten.upsample_linear1d.default, (x1,), {"output_size": [4], "align_corners": False}, "upsample_linear"),
+        (torch.ops.aten.upsample_linear1d.vec, (x1,), {"output_size": None, "align_corners": False, "scale_factors": [2.0]}, "upsample_linear"),
+        (torch.ops.aten.upsample_bilinear2d.default, (x2,), {"output_size": [12, 12], "align_corners": False}, "upsample_bilinear"),
+        (torch.ops.aten.upsample_bilinear2d.default, (x2,), {"output_size": [12, 12], "align_corners": True}, "upsample_bilinear"),
+        (torch.ops.aten.upsample_bilinear2d.default, (x2,), {"output_size": [4, 4], "align_corners": False}, "upsample_bilinear"),
+        (torch.ops.aten.upsample_bilinear2d.default, (x2,), {"output_size": [7, 5], "align_corners": False, "scales_h": 1.0, "scales_w": 1.0}, "upsample_bilinear"),
+        (torch.ops.aten.upsample_bilinear2d.vec, (x2,), {"output_size": None, "align_corners": False, "scale_factors": [2.0, 2.0]}, "upsample_bilinear"),
+        (torch.ops.aten.upsample_trilinear3d.default, (x3,), {"output_size": [8, 10, 12], "align_corners": False}, "upsample_trilinear"),
+        (torch.ops.aten.upsample_trilinear3d.default, (x3,), {"output_size": [8, 10, 12], "align_corners": True}, "upsample_trilinear"),
+        (torch.ops.aten.upsample_bicubic2d.default, (x2,), {"output_size": [12, 12], "align_corners": False}, "upsample_bicubic"),
+        (torch.ops.aten.upsample_bicubic2d.default, (x2,), {"output_size": [12, 12], "align_corners": True}, "upsample_bicubic"),
+        (torch.ops.aten.upsample_bicubic2d.default, (x2,), {"output_size": [4, 4], "align_corners": False}, "upsample_bicubic"),
+        (torch.ops.aten.upsample_nearest2d.default, (x2.bfloat16(),), {"output_size": [8, 8]}, "upsample_nearest"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        tol = 3e-2 if ins[0].dtype == torch.bfloat16 else 1e-4
+        assert np.allclose(got.float().numpy(), ref.float().numpy(), atol=tol), (
+            str(target), kwargs,
+            np.abs(got.float().numpy() - ref.float().numpy()).max())
+    print("test_upsample PASS")
+
 if __name__ == "__main__":
     test_q71_dtype_guard()
     test_topk()
@@ -3600,6 +3719,8 @@ if __name__ == "__main__":
     test_squeeze_inplace()
     test_clamp_bounds()
     test_piecewise_activations()
+    test_shape_ops_extras()
+    test_upsample()
     test_view_copy_extras()
     test_pad_family()
     test_pixel_onehot()

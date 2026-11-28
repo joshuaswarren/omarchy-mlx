@@ -2305,6 +2305,184 @@ def _frac(a):
     return a - mx.trunc(a)
 
 
+def _diag_embed(a, offset=0, dim1=-2, dim2=-1):
+    # aten: the last dim walks the diagonal; dim1/dim2 name the two new
+    # axes in the output's (ndim+1)-space; input's remaining dims fill
+    # the leftover positions in order.
+    a = _mx(a)
+    nd = a.ndim + 1
+    d1, d2 = dim1 % nd, dim2 % nd
+    if d1 == d2:
+        return _raise("diag_embed same dims")
+    n = a.shape[-1] + abs(offset)
+    e = ((mx.arange(n)[None, :] - mx.arange(n)[:, None]) == offset).astype(a.dtype)
+    # entry (i,j) on the offset diagonal reads a[..., i + min(0,offset)]
+    ki = mx.clip(mx.arange(n) + min(0, offset), 0, a.shape[-1] - 1)
+    res = mx.take(a, ki, axis=-1)[..., :, None] * e
+    perm = []
+    ri = iter(range(nd - 2))
+    for p in range(nd):
+        perm.append(nd - 2 if p == d1 else nd - 1 if p == d2 else next(ri))
+    return mx.transpose(res, perm)
+
+
+def _block_diag(ts):
+    # aten: 0-d -> 1x1 cell, 1-d -> a single 1xn row (NOT a diagonal),
+    # 2-d -> the block as-is. Compose as padded blocks summed.
+    mats = []
+    for t in ts:
+        t = _mx(t)
+        if t.ndim == 0:
+            t = mx.reshape(t, (1, 1))
+        elif t.ndim == 1:
+            t = t[None, :]
+        elif t.ndim > 2:
+            return _raise("block_diag ndim>2")
+        mats.append(t)
+    dt = mats[0].dtype
+    mats = [m.astype(dt) for m in mats]
+    R = sum(m.shape[0] for m in mats)
+    C = sum(m.shape[1] for m in mats)
+    acc = mx.zeros((R, C), dtype=dt)
+    ro = co = 0
+    for m in mats:
+        acc = acc + mx.pad(m, [(ro, R - ro - m.shape[0]),
+                               (co, C - co - m.shape[1])])
+        ro += m.shape[0]
+        co += m.shape[1]
+    return acc
+
+
+def _tri_indices(row, col, offset, dtype, lower):
+    # static-shape producer: row/col are python ints at lower time, so
+    # the index grid is computed eagerly.
+    r, c = np.meshgrid(np.arange(row), np.arange(col), indexing="ij")
+    m = (c - r <= offset) if lower else (c - r >= offset)
+    idx = np.stack([r[m], c[m]])
+    mdt = _MX_DT.get(dtype, mx.int64) if dtype is not None else mx.int64
+    return mx.array(idx).astype(mdt)
+
+
+def _pixel_shuffle(a, upscale_factor):
+    # (N, C*r^2, H, W) -> (N, C, H*r, W*r); channels decompose (c, rh, rw).
+    a = _mx(a)
+    r = int(upscale_factor)
+    n, c, h, w = a.shape
+    a = mx.reshape(a, (n, c // (r * r), r, r, h, w))
+    a = mx.transpose(a, (0, 1, 4, 2, 5, 3))
+    return mx.reshape(a, (n, c // (r * r), h * r, w * r))
+
+
+def _pixel_unshuffle(a, downscale_factor):
+    a = _mx(a)
+    r = int(downscale_factor)
+    n, c, h, w = a.shape
+    a = mx.reshape(a, (n, c, h // r, r, w // r, r))
+    a = mx.transpose(a, (0, 1, 3, 5, 2, 4))
+    return mx.reshape(a, (n, c * r * r, h // r, w // r))
+
+
+def _channel_shuffle(a, groups):
+    a = _mx(a)
+    g = int(groups)
+    n, c = a.shape[0], a.shape[1]
+    sh = [n, g, c // g] + list(a.shape[2:])
+    a = mx.reshape(a, sh)
+    a = mx.transpose(a, [0, 2, 1] + list(range(3, a.ndim)))
+    return mx.reshape(a, [n, c] + list(a.shape[3:]))
+def _bcast_axis(v, axis, ndim):
+    sh = [1] * ndim
+    sh[axis] = v.shape[0]
+    return mx.reshape(v, sh)
+
+
+def _area_positions(mscale, out, align, n):
+    # aten area_pixel_compute_source_index: align_corners maps corners,
+    # else half-pixel centers. mscale is the in/out ratio — 1/scale_factor
+    # when the caller supplied scales. Positions are unclamped floats.
+    i = mx.arange(out)
+    if align:
+        return i * ((n - 1) / (out - 1)) if out > 1 else mx.zeros((out,), dtype=mx.float32)
+    return (i + 0.5) * mscale - 0.5
+
+
+def _cubic_w(d):
+    # Keys cubic convolution kernel, a = -0.75 (aten's bicubic).
+    a = -0.75
+    d = mx.abs(d)
+    w1 = (a + 2) * d ** 3 - (a + 3) * d ** 2 + 1
+    w2 = a * d ** 3 - 5 * a * d ** 2 + 8 * a * d - 4 * a
+    return mx.where(d <= 1, w1, w2)
+
+
+def _interp_axis(a, axis, out, mode, align, mscale):
+    n = a.shape[axis]
+    if mode == "nearest":
+        idx = mx.floor(mx.arange(out) * mscale).astype(mx.int32)
+        return mx.take(a, mx.clip(idx, 0, n - 1), axis=axis)
+    raw = _area_positions(mscale, out, align, n)
+    # aten clamps the position for linear modes but not for cubic —
+    # cubic keeps an out-of-range fraction and clamps only its taps.
+    pos = raw if mode == "bicubic" else mx.clip(raw, 0.0, float(n - 1))
+    i0 = mx.floor(pos)
+    t = pos - i0
+    i0i = i0.astype(mx.int32)
+    if mode == "bicubic":
+        ws = [_cubic_w(t + 1), _cubic_w(t), _cubic_w(1 - t), _cubic_w(2 - t)]
+        acc = None
+        for k in range(4):
+            ik = mx.clip(i0i + (k - 1), 0, n - 1)
+            term = mx.take(a, ik, axis=axis) * _bcast_axis(ws[k], axis, a.ndim)
+            acc = term if acc is None else acc + term
+        return acc
+    i1i = mx.clip(i0i + 1, 0, n - 1)
+    i0i = mx.clip(i0i, 0, n - 1)
+    w = _bcast_axis(t, axis, a.ndim)
+    return mx.take(a, i0i, axis=axis) * (1 - w) + mx.take(a, i1i, axis=axis) * w
+
+
+_SCALE_KEYS = {1: ("scales",), 2: ("scales_h", "scales_w"),
+               3: ("scales_d", "scales_h", "scales_w")}
+
+
+def _up(a, k, mode, align, output_size, args, kw):
+    # shared resolver: .default overloads carry per-axis scales_<dhw>
+    # (or `scales` for 1d); .vec carries scale_factors. Positional extras
+    # disambiguate by type: lists are scale_factors, scalars per-axis.
+    a = _mx(a)
+    keys = _SCALE_KEYS[k]
+    named = [kw.get(key) for key in keys]
+    sf = list(kw["scale_factors"]) if kw.get("scale_factors") is not None else None
+    extra = list(args)
+    for v in extra:
+        if isinstance(v, (list, tuple)) or isinstance(v, mx.array) and v.ndim:
+            sf = list(v)
+        else:
+            for j in range(k):
+                if named[j] is None:
+                    named[j] = v
+                    break
+    if sf is None:
+        sf = [s for s in named if s is not None] if any(
+            s is not None for s in named) else None
+        sf = sf if sf is not None and len(sf) == k else None
+    # aten: output_size fixes the shape; a given scale_factor (per axis,
+    # scalar, or list) instead drives the source-index mapping as 1/sf.
+    if output_size is not None:
+        out = [int(s) for s in output_size]
+        if len(out) != k:
+            return _raise("upsample output_size")
+    elif sf is not None:
+        out = [max(int(np.floor(a.shape[a.ndim - k + j] * float(sf[j]))), 1)
+               for j in range(k)]
+    else:
+        return _raise("upsample size/scales")
+    msc = [1.0 / float(sf[j]) if sf is not None else
+           a.shape[a.ndim - k + j] / out[j] for j in range(k)]
+    a, f = _opmath_f32(a)
+    for j in range(k):
+        f = _interp_axis(f, a.ndim - k + j, out[j], mode, align, msc[j])
+    return f.astype(a.dtype)
 def _split_spec(args, kw):
     # the split family's overloads name their spec arg differently:
     # sections / indices / tensor_indices_or_sections / split_size /
@@ -2854,6 +3032,24 @@ _FUNC_SPECS = {
     "empty_permuted": lambda size, physical_layout=None, dtype=None, **kw: _empty_strided(size, None, dtype, **kw),
     "new_empty_strided": lambda a, size, stride=None, dtype=None, **kw: mx.empty(tuple(size), dtype=_MX_DT.get(dtype, a.dtype) if dtype else a.dtype),
     "meshgrid": _meshgrid,
+    # shape-op extras (piece 10): diag family, block_diag, the two index
+    # producers, and the reshape-only shuffles.
+    "diag": lambda a, diagonal=0: mx.diag(_mx(a), diagonal),
+    "diag_embed": _diag_embed,
+    "block_diag": _block_diag,
+    "tril_indices": lambda row, col, offset=0, dtype=None, **kw: _tri_indices(row, col, offset, dtype, True),
+    "triu_indices": lambda row, col, offset=0, dtype=None, **kw: _tri_indices(row, col, offset, dtype, False),
+    "pixel_shuffle": _pixel_shuffle,
+    "pixel_unshuffle": _pixel_unshuffle,
+    "channel_shuffle": _channel_shuffle,
+    # upsample family: separable index-map composition (no mx.interpolate).
+    "upsample_nearest1d": lambda a, output_size=None, *args, **kw: _up(a, 1, "nearest", False, output_size, args, kw),
+    "upsample_nearest2d": lambda a, output_size=None, *args, **kw: _up(a, 2, "nearest", False, output_size, args, kw),
+    "upsample_nearest3d": lambda a, output_size=None, *args, **kw: _up(a, 3, "nearest", False, output_size, args, kw),
+    "upsample_linear1d": lambda a, output_size=None, align_corners=False, *args, **kw: _up(a, 1, "linear", align_corners, output_size, args, kw),
+    "upsample_bilinear2d": lambda a, output_size=None, align_corners=False, *args, **kw: _up(a, 2, "linear", align_corners, output_size, args, kw),
+    "upsample_trilinear3d": lambda a, output_size=None, align_corners=False, *args, **kw: _up(a, 3, "linear", align_corners, output_size, args, kw),
+    "upsample_bicubic2d": lambda a, output_size=None, align_corners=False, *args, **kw: _up(a, 2, "bicubic", align_corners, output_size, args, kw),
     # torch's norm=None means "backward", same as mx's default
     "fft_fft": lambda a, n=None, dim=-1, norm=None: mx.fft.fft(_mx(a), n, axis=dim, norm=norm or "backward"),
     "fft_ifft": lambda a, n=None, dim=-1, norm=None: mx.fft.ifft(_mx(a), n, axis=dim, norm=norm or "backward"),
@@ -3237,6 +3433,7 @@ _PRODUCERS = {"arange", "zeros", "ones", "full", "empty", "eye", "linspace",
               "tensor", "zeros_like", "ones_like", "full_like", "empty_like",
               "rand", "randn", "randint", "randperm", "new_zeros", "new_ones",
               "new_empty", "new_full", "scalar_tensor",
+              "tril_indices", "triu_indices",
               "empty_strided", "empty_permuted"}
 
 # sampling ops: mx.compile would trace an mx.random draw once and replay
@@ -3596,8 +3793,7 @@ except Exception as e:
     log.warning("mlx_vulkan_train backend unavailable: %s", e)
 
 
-# ================= compiled executor (v2) =================
-# Whole-graph lazy lowering wrapped in mx.compile. Cache mutations
+# ================= compiled executor (v2) ==========# Whole-graph lazy lowering wrapped in mx.compile. Cache mutations
 # (index_copy_/add_ on StaticCache buffers) are modeled functionally: updated
 # tensors become extra outputs fed back as inputs next call, so HF's buffers
 # only seed state once. RMSNorm chains fuse to mx.fast.rms_norm; the sdpa FX
