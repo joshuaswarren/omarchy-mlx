@@ -4842,7 +4842,10 @@ def _ndtri(a):
     hi = _poly(r - 5.0, _NDTRI_E) / _poly(r - 5.0, _NDTRI_F)
     sgn = mx.where(q < 0, -1.0, 1.0)
     tail = sgn * mx.where(r <= 5, lo, hi)
-    return mx.where(mx.abs(q) <= 0.425, mid, tail).astype(d)
+    out = mx.where(mx.abs(q) <= 0.425, mid, tail)
+    out = mx.where(p == 0, mx.full_like(out, float("-inf")),
+                   mx.where(p == 1, mx.full_like(out, float("inf")), out))
+    return out.astype(d)
 _I0_LO = [1.0, 3.5156229, 3.0899424, 1.2067492, 0.2659732, 0.0360768,
           0.0045813]
 _I0_HI = [0.39894228, 0.01328592, 0.00225319, -0.00157565, 0.00916281,
