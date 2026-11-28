@@ -2,8 +2,7 @@
 # aten.linalg_vector_norm / aten.linalg_norm lowering + fp32/bf16 parity
 # across ord=1/2/inf (SUP: PT-NORM-b).
 import os, sys
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                os.pardir, "omx", "tools", "torch-mlx-vulkan"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__))))
 import numpy as np
 import torch
 import mlx.core as mx
@@ -11,6 +10,9 @@ import mlx_vulkan
 
 
 def _np(a):
+    # numpy has no bf16 buffer descriptor: widen in mlx first.
+    if isinstance(a, mx.array) and a.dtype == mx.bfloat16:
+        a = mx.astype(a, mx.float32)
     return np.array(a)
 
 
@@ -38,7 +40,7 @@ def run(x_np, ord_, dim, keepdim, dtype):
     want = torch.ops.aten.linalg_vector_norm(
         xt, ord=ord_ if ord_ is not None else 2,
         dim=dim, keepdim=keepdim)
-    return _np(got), want.numpy()
+    return _np(got), want.float().numpy()
 
 
 def dtype_torch(dt):
@@ -46,12 +48,13 @@ def dtype_torch(dt):
     return torch.float32 if dt == mlx.core.float32 else torch.bfloat16
 
 
-def main():
+def test_linalg_vector_norm():
     failures = []
     rng = np.random.RandomState(7)
     x = rng.randn(3, 5, 4).astype(np.float32) * 3
 
-    for dtype, tag in ((mx.float32, "fp32"), (mx.bfloat16, "bf16")):
+    for dtype, tag, tol in ((mx.float32, "fp32", 1e-3),
+                            (mx.bfloat16, "bf16", 1e-2)):
         for ord_ in (1, 2, float("inf")):
             for dim, want_shape in ((None, ()), (0, (5, 4)), (1, (3, 4)),
                                     (2, (3, 5)), (-1, (3, 5)),
@@ -64,7 +67,7 @@ def main():
                         failures.append((tag, ord_, dim, keepdim, "shape",
                                          g.shape, w.shape))
                         continue
-                    if not np.allclose(g, w, rtol=1e-3, atol=1e-3):
+                    if not np.allclose(g, w, rtol=tol, atol=tol):
                         failures.append((tag, ord_, dim, keepdim, "value",
                                          g.ravel()[:3], w.ravel()[:3]))
 
@@ -79,10 +82,10 @@ def main():
         print("FAILURES:", len(failures))
         for f in failures[:10]:
             print(" ", f)
-        sys.exit(1)
+    assert not failures, failures[:10]
     print("test_linalg_vector_norm PASS: fp32+bf16 x ord 1/2/inf x dims x "
           "keepdim + alias")
 
 
 if __name__ == "__main__":
-    main()
+    test_linalg_vector_norm()

@@ -56,7 +56,7 @@ def test_reverse_via_flip():
     rng = np.random.RandomState(9)
     x = rng.randn(5, 6).astype(np.float32) + 0.5
     # reverse cumulative sum via flip+scan (the flip+scan technique)
-    got = mx.flip(mx.cumsum(mx.flip(mx.array(x)), axis=1), axis=1)
+    got = mx.flip(mlx_vulkan._FUNC_SPECS["cumsum"](mx.flip(mx.array(x), axis=1), 1), axis=1)
     want = np.flip(np.cumsum(np.flip(x, 1), 1), 1)
     assert np.allclose(_np(got), want, rtol=1e-4)
     print("test_reverse_via_flip PASS")

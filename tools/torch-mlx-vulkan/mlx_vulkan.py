@@ -1116,7 +1116,8 @@ def _quantile(a, q, interpolation: str = "linear"):
     n = xs.shape[0]
     if n == 0:
         raise ValueError("quantile() input tensor must contain at least one element")
-    qs = _mx(q if isinstance(q, (list, tuple)) else [q]).astype(mx.float32)
+    qs = _mx(q)
+    qs = qs.astype(mx.float32) if isinstance(qs, mx.array) else mx.array(qs, mx.float32)
     if bool(mx.any((qs < 0) | (qs > 1)).item()):
         raise ValueError("quantiles must be in the range [0, 1]")
     pos = qs * float(n - 1)
@@ -1131,8 +1132,20 @@ def _quantile(a, q, interpolation: str = "linear"):
 def _nanquantile(a, q, interpolation: str = "linear"):
     """aten.nanquantile parity: aten.quantile over the non-NaN entries."""
     x = _mx(a)
+    if x.ndim != 1:
+        raise ValueError("nanquantile() input tensor must be 1-D")
+    n = x.shape[0]
     keep = ~mx.isnan(x)
-    return _quantile(mx.take_along_axis(x, mx.nonzero(keep)[0].astype(mx.int32), axis=0),
+    k = int(mx.count_nonzero(keep).item())
+    if k == 0:
+        qx = _mx(q)
+        shape = qx.shape if isinstance(qx, mx.array) else mx.array(qx).shape
+        return mx.full(shape, float("nan"))
+    # mx has no compress/nonzero: the masked argsort puts the k finite
+    # positions first.
+    order = mx.argsort(mx.where(keep, mx.arange(n, dtype=mx.int32),
+                                mx.full((n,), n, mx.int32)), axis=0)
+    return _quantile(mx.take_along_axis(x, order[:k], axis=0),
                      q, interpolation=interpolation)
 
 
