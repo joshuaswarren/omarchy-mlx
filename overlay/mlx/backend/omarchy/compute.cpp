@@ -802,6 +802,8 @@
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s16w2_up_fast.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s16w2_up_fast_3m.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s32w2_up_fast_3m.h"
+#include "qmm_vec_q4_multi_subgroup_bf16_r2s15w2_up_fast_4m.h"
+#include "qmm_vec_q4_swiglu_bf16_r2s19w2_fast.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s16w2_fast.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s16w2_fast_d2048.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s16w2_fast_d4096.h"
@@ -2705,6 +2707,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_multi_subgroup_bf16_r2s32w2_up_fast_3m,
           qmm_vec_q4_multi_subgroup_bf16_r2s32w2_up_fast_3m_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M:
+      return {
+          qmm_vec_q4_multi_subgroup_bf16_r2s15w2_up_fast_4m,
+          qmm_vec_q4_multi_subgroup_bf16_r2s15w2_up_fast_4m_size};
+    case ComputeKernel::QmmVecQ4SwigluBF16R2S19W2Fast:
+      return {
+          qmm_vec_q4_swiglu_bf16_r2s19w2_fast,
+          qmm_vec_q4_swiglu_bf16_r2s19w2_fast_size};
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd256Fast:
       return {
           sdpa_decode_online_rope_sg32_bf16_hd256_fast,
@@ -3027,6 +3037,12 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatedDeltaDecodeConvNormBF16Sg32Fast:
     case ComputeKernel::GatedDeltaDecodeConvNormBaBF16Sg32:
       return 1024u;
+
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M:
+      return 480u;
+
+    case ComputeKernel::QmmVecQ4SwigluBF16R2S19W2Fast:
+      return 608u;
 
     default:
       return 0u;
