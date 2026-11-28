@@ -396,6 +396,100 @@ def _glu(a, dim=-1):
     f = a.astype(mx.float32) if a.dtype in (mx.bfloat16, mx.float16) else a
     lo, hi = mx.split(f, 2, axis=dim % a.ndim)
     return (lo * mx.sigmoid(hi)).astype(a.dtype)
+
+def _pixel_shuffle(a, upscale_factor):
+    # aten.pixel_shuffle(input, r): (N, C*r*r, H, W) -> (N, C, H*r, W*r)
+    # by moving the r*r channel blocks into the spatial dims.
+    a = _mx(a)
+    if a.ndim < 3 or upscale_factor <= 0:
+        return _raise("pixel_shuffle")
+    r = upscale_factor
+    n = a.shape[-3] // (r * r)
+    if a.shape[-3] != n * r * r:
+        return _raise("pixel_shuffle channels")
+    lead = a.shape[:-3]
+    h, w = a.shape[-2:]
+    x = mx.reshape(a, lead + (n, r, r, h, w))
+    # permute to (..., n, h, r, w, r) — move the two r dims out in order.
+    d = x.ndim
+    order = list(range(d - 5)) + [d - 5, d - 2, d - 4, d - 1, d - 3]
+    x = mx.transpose(x, axes=order)
+    return mx.reshape(x, lead + (n, h * r, w * r))
+
+
+def _pixel_unshuffle(a, downscale_factor):
+    # aten.pixel_unshuffle(input, r): (N, C, H, W) -> (N, C*r*r, H/r, W/r)
+    if a.ndim < 3 or downscale_factor <= 0:
+        return _raise("pixel_unshuffle")
+    r = downscale_factor
+    h, w = a.shape[-2:]
+    if h % r or w % r:
+        return _raise("pixel_unshuffle size")
+    lead = a.shape[:-3]
+    c = a.shape[-3]
+    x = mx.reshape(a, lead + (c, h // r, r, w // r, r))
+    d = x.ndim
+    order = list(range(d - 5)) + [d - 5, d - 3, d - 1, d - 4, d - 2]
+    x = mx.transpose(x, axes=order)
+    return mx.reshape(x, lead + (c * r * r, h // r, w // r))
+
+
+def _one_hot(a, num_classes=-1):
+    # aten.one_hot(self, num_classes=-1): int64 input -> one-hot rows of
+    # num_classes (or max+1 when -1); out-of-range classes stay all-zero.
+    a = _mx(a)
+    if num_classes == -1:
+        if a.size == 0:
+            return _raise("one_hot empty")
+        num_classes = int(np.array(mx.max(a)).item()) + 1
+    if num_classes <= 0:
+        return _raise("one_hot num_classes")
+    return (mx.equal(a[..., None],
+                     mx.arange(num_classes))).astype(mx.int64)
+def _scatter(a, dim, index, src, add=False):
+    # aten.scatter(input, dim, index, src) writes src into input at the
+    # indexed positions along dim; scatter_add accumulates instead. The
+    # .value overloads pass a Scalar in place of src.
+    #
+    # torch walks the index positions in row-major order: a later write to
+    # an already-written position wins (scatter) and scatter_add adds onto
+    # the value the earlier writes left. put_along_axis leaves that order
+    # undefined, so under duplicate indices it diverges from torch — the
+    # writes go one position at a time here, in torch's order. 2-D only;
+    # higher ranks defer to CPU rather than guess.
+    a = _mx(a)
+    if a.ndim != 2:
+        return _raise(f"scatter rank {a.ndim}")
+    idx = _mx(index).astype(mx.int32)
+    idx_np = np.array(idx)
+    dim = dim % a.ndim
+    scalar_src = not hasattr(src, "shape")
+    if scalar_src:
+        src_mx = mx.full(idx.shape, src, dtype=a.dtype)
+    else:
+        src_mx = _mx(src)
+    rows, cols = a.shape
+    row_grid = mx.arange(rows)[:, None]
+    col_grid = mx.arange(cols)[None, :]
+    cur = a
+    for pos in np.ndindex(idx_np.shape):
+        i, j = int(pos[0]), int(pos[1])
+        trow = int(idx_np[i, j]) if dim == 0 else i
+        tcol = j if dim == 0 else int(idx_np[i, j])
+        val = src_mx[i, j]
+        mask = (row_grid == trow) & (col_grid == tcol)
+        if add:
+            held = mx.take(mx.flatten(cur), mx.array(trow * cols + tcol))
+            cur = mx.where(mask, held + val.astype(cur.dtype), cur)
+        else:
+            cur = mx.where(mask, val.astype(cur.dtype), cur)
+    return cur.astype(a.dtype)
+
+
+def _take(a, index):
+    # aten.take(input, index): flatten first, then gather.
+    return mx.take(mx.flatten(_mx(a)), _mx(index).astype(mx.int32))
+
 def _frac(a):
     # aten.frac(input): x - trunc(x); the sign keeps with x (-2.3 -> -0.3,
     # NOT x - floor(x) which would give +0.7).
@@ -511,6 +605,76 @@ def _rot90(a, k=1, dims=(0, 1)):
     return mx.swapaxes(_flip(m, (d0,)), d0, d1)
 
 
+
+def _heaviside(a, values):
+    # aten.heaviside: 0 where a<0, 1 where a>0, values where a==0.
+    a, v = _mx(a), _mx(values)
+    return mx.where(a > 0, mx.ones_like(a),
+                    mx.where(a < 0, mx.zeros_like(a), v))
+
+
+def _signbit(a):
+    # no mx.signbit in the wheel: negative, or zero with 1/x == -inf.
+    a = _mx(a)
+    if not mx.issubdtype(a.dtype, mx.floating):
+        return a < 0
+    return (a < 0) | ((a == 0) & (1.0 / a < 0))
+
+
+def _copysign(a, b):
+    # aten.copysign: |a| with the sign bit of b (so -0.0 flips too).
+    a = _mx(a)
+    b = _mx(b)
+    b = b if isinstance(b, mx.array) else mx.array(b)
+    return mx.where(_signbit(b), -mx.abs(a), mx.abs(a))
+
+
+def _isreal(a):
+    # no complex dtypes reach the backend, so every element is real.
+    a = _mx(a)
+    return mx.ones(a.shape, dtype=mx.bool_)
+
+
+def _isin(elements, test_elements, assume_unique=False, invert=False):
+    # mask shape is data-independent; assume_unique only affects internals.
+    e, t = _mx(elements), _mx(test_elements)
+    if not isinstance(t, mx.array) or t.ndim == 0:
+        mask = e == t
+    else:
+        mask = mx.any(
+            e.reshape((-1, 1)) == t.reshape((1, -1)), axis=1).reshape(e.shape)
+    return mx.logical_not(mask) if invert else mask
+
+
+def _isclose(a, b, rtol=1e-05, atol=1e-08, equal_nan=False):
+    a, b = _mx(a), _mx(b)
+    res = mx.abs(a - b) <= atol + rtol * mx.abs(b)
+    if equal_nan:
+        res = res | (mx.isnan(a) & mx.isnan(b))
+    return res
+
+
+def _allclose(a, b, rtol=1e-05, atol=1e-08, equal_nan=False):
+    return mx.all(_isclose(a, b, rtol, atol, equal_nan))
+
+
+_FINF_MAX = {mx.float16: 65504.0, mx.bfloat16: 3.3895313892515355e38,
+             mx.float32: 3.4028234663852886e38, mx.float64: 1.7976931348623157e308}
+
+
+def _nan_to_num(a, nan=None, posinf=None, neginf=None):
+    # aten defaults: nan=0, posinf/neginf=+-largest finite of the dtype.
+    a = _mx(a)
+    if not mx.issubdtype(a.dtype, mx.floating):
+        return a
+    fmax = _FINF_MAX[a.dtype]
+    r = mx.where(mx.isnan(a), 0.0 if nan is None else float(nan), a)
+    r = mx.where(r == float("inf"),
+                 fmax if posinf is None else float(posinf), r)
+    r = mx.where(r == float("-inf"),
+                 -fmax if neginf is None else float(neginf), r)
+    return r
+
 _FUNC_SPECS = {
     "matmul": mx.matmul, "bmm": mx.matmul, "mm": mx.matmul,
     "addmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m1, m2),
@@ -549,6 +713,17 @@ _FUNC_SPECS = {
     "max": lambda a, d=None, keepdim=False, *k: (mx.max(a, axis=d, keepdims=keepdim), mx.argmax(a, axis=d, keepdims=keepdim)) if d is not None else mx.max(a),
     "min": lambda a, d=None, keepdim=False, *k: (mx.min(a, axis=d, keepdims=keepdim), mx.argmin(a, axis=d, keepdims=keepdim)) if d is not None else mx.min(a),
     "where": lambda c, a, b: mx.where(_mx(c), _mx(a), _mx(b)),
+    "heaviside": _heaviside,
+    "heaviside_": _heaviside,
+    "copysign": _copysign,
+    "copysign_": _copysign,
+    "signbit": _signbit,
+    "isreal": _isreal,
+    "isin": _isin,
+    "isclose": _isclose,
+    "allclose": _allclose,
+    "nan_to_num": _nan_to_num,
+    "nan_to_num_": _nan_to_num,
     "zeros": lambda *a, **k: mx.zeros(_shape_of(a, k), dtype=_MX_DT.get(k.get("dtype"))),
     "zeros_like": lambda a, **k: mx.zeros(a.shape, dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
     "ones": lambda *a, **k: mx.ones(_shape_of(a, k), dtype=_MX_DT.get(k.get("dtype"))),
@@ -591,6 +766,16 @@ _FUNC_SPECS = {
     "softshrink": lambda a, lambd=0.5, *k: mx.where(mx.greater(a, lambd), a - lambd, mx.where(mx.less(a, -lambd), a + lambd, mx.zeros_like(a))),
     "tanhshrink": lambda a: a - mx.tanh(a),
     "softsign": lambda a: a / (1.0 + mx.abs(a)),
+    # the shape/index extras (Q-64).
+    "pixel_shuffle": _pixel_shuffle,
+    "pixel_unshuffle": _pixel_unshuffle,
+    "one_hot": _one_hot,
+    # the scatter family (Q-62).
+    "scatter": lambda a, dim, i, src: _scatter(a, dim, i, src),
+    "scatter_": lambda a, dim, i, src: _scatter(a, dim, i, src),
+    "scatter_add": lambda a, dim, i, src: _scatter(a, dim, i, src, add=True),
+    "scatter_add_": lambda a, dim, i, src: _scatter(a, dim, i, src, add=True),
+    "take": _take,
     "scaled_dot_product_attention": _sdpa,
     "eq": lambda a, b: mx.equal(_mx(a), _mx(b)),
     "ne": lambda a, b: mx.not_equal(_mx(a), _mx(b)),
