@@ -2359,6 +2359,137 @@ def _isin(elements, test_elements, assume_unique=False, invert=False):
     return mx.logical_not(hit) if invert else hit
 
 
+def _gs_pad_idx(i, n, mode, ac):
+    # integer index -> (mapped index, keep) under padding mode:
+    # zeros (0): out-of-range corners contribute nothing; border (1): clamp;
+    # reflection (2): mirror — align_corners reflects about the end pixel
+    # centers (triangle on [0,n-1]); non-ac reflects about the outer pixel
+    # edges, so index -1 -> 0 and index n -> n-1 (period 2n).
+    if mode == 0:
+        return i, (i >= 0) & (i < n)
+    if mode == 1:
+        return mx.clip(i, 0, n - 1), mx.ones(i.shape, dtype=mx.bool_)
+    if n <= 1:
+        return mx.zeros_like(i), mx.ones(i.shape, dtype=mx.bool_)
+    if ac:
+        p = 2 * (n - 1)
+        r = mx.abs(mx.remainder(i + n - 1, p) - (n - 1))
+    else:
+        m = mx.remainder(i, 2 * n)
+        r = mx.where(m < n, m, 2 * n - 1 - m)
+    return r.astype(mx.int32), mx.ones(i.shape, dtype=mx.bool_)
+
+
+def _grid_sampler_nd_backward(gout, x, grid, interp, pad, ac, out_mask):
+    # aten.grid_sampler_{2d,3d}_backward: bilinear (0) and nearest (1).
+    # Grid coords are normalized [-1,1]; the last grid component indexes x.
+    if interp not in (0, 1):
+        return _raise("grid_sampler backward: bicubic")
+    g, xx, gr = _mx(gout).astype(mx.float32), _mx(x).astype(mx.float32), _mx(grid)
+    nd = gr.shape[-1]
+    sp = xx.shape[2:]                                # (H,W) or (D,H,W)
+    out_shape = gr.shape[1:-1]
+    nch, hwo = xx.shape[:2], int(np.prod(out_shape))
+    # per axis a: normalized coord, then pixel coord
+    cs = []
+    for a in range(nd):
+        c = _mx(gr)[..., a].astype(mx.float32)
+        n = sp[nd - 1 - a]
+        cs.append((c + 1) * (n - 1) / 2 if ac else ((c + 1) * n - 1) / 2)
+    g_flat = mx.reshape(g, (nch[0], nch[1], hwo))
+    ggi = mx.reshape(mx.zeros_like(xx), (-1,))
+    hw = int(np.prod(sp))
+    bc = (mx.arange(nch[0], dtype=mx.int32)[:, None] * nch[1]
+          + mx.arange(nch[1], dtype=mx.int32)[None, :])[:, :, None]
+    ch_off = bc * hw
+    gg = mx.zeros_like(gr)
+    if interp == 1:
+        lins, keeps = [], []
+        for a in range(nd):
+            r = mx.floor(cs[a] + 0.5).astype(mx.int32)
+            m, k = _gs_pad_idx(r, sp[nd - 1 - a], pad, ac)
+            lins.append(m)
+            keeps.append(k)
+        keep = keeps[0]
+        for k_ in keeps[1:]:
+            keep = mx.logical_and(keep, k_)
+        lin = lins[nd - 1]
+        for d in range(1, nd):
+            lin = lin * sp[d] + lins[nd - 1 - d]
+        idx = (mx.reshape(lin, (nch[0], hwo))[:, None, :] + ch_off).reshape(-1)
+        src = mx.where(mx.reshape(keep, (nch[0], 1, hwo)), g_flat, 0.0).reshape(-1)
+        gi = ggi.at[idx].add(src)
+    else:
+        fs = [mx.floor(c) for c in cs]
+        ds = [c - f for c, f in zip(cs, fs)]
+        cv = []
+        for corner in range(2 ** nd):
+            lins, keeps, ws = [], [], []
+            for a in range(nd):
+                hi = (corner >> (nd - 1 - a)) & 1
+                m, k = _gs_pad_idx((fs[a] + hi).astype(mx.int32), sp[nd - 1 - a], pad, ac)
+                lins.append(m)
+                keeps.append(k)
+                ws.append(ds[a] if hi else 1 - ds[a])
+            keep = keeps[0]
+            for k_ in keeps[1:]:
+                keep = mx.logical_and(keep, k_)
+            lin = lins[nd - 1]
+            for d in range(1, nd):
+                lin = lin * sp[d] + lins[nd - 1 - d]
+            wprod = ws[0]
+            for w_ in ws[1:]:
+                wprod = wprod * w_
+            idx2 = mx.reshape(lin, (nch[0], hwo))[:, None, :] + ch_off
+            src = mx.where(mx.reshape(keep, (nch[0], 1, hwo)), g_flat * mx.reshape(wprod, (nch[0], 1, hwo)), 0.0).reshape(-1)
+            ggi = ggi.at[idx2.reshape(-1)].add(src)
+            # corner value (zero where out of bounds) for the grid grad
+            v = mx.take_along_axis(
+                mx.reshape(xx, (nch[0] * nch[1], -1)),
+                mx.broadcast_to(mx.reshape(lin, (nch[0], 1, hwo)),
+                                (nch[0], nch[1], hwo)).reshape(-1, hwo),
+                axis=-1)
+            v = mx.where(mx.broadcast_to(mx.reshape(keep, (nch[0], 1, hwo)),
+                                       (nch[0], nch[1], hwo)).reshape(-1, hwo),
+                         v, 0.0)
+            cv.append((v, keep))
+        dg = []
+        for a in range(nd):
+            tot = mx.zeros((nch[0] * nch[1], hwo), dtype=mx.float32)
+            for corner in range(2 ** nd):
+                sign = 1.0 if (corner >> (nd - 1 - a)) & 1 else -1.0
+                wprod = mx.ones(out_shape, dtype=mx.float32)
+                for b_ in range(nd):
+                    if b_ == a:
+                        continue
+                    hi2 = (corner >> (nd - 1 - b_)) & 1
+                    wprod = wprod * (ds[b_] if hi2 else 1 - ds[b_])
+                v, keep = cv[corner]
+                tot = tot + sign * v * mx.broadcast_to(
+                    mx.reshape(wprod, (nch[0], 1, hwo)),
+                    (nch[0], nch[1], hwo)).reshape(-1, hwo)
+            n = sp[nd - 1 - a]
+            scale = (n - 1) / 2 if ac else n / 2
+            dg.append(mx.reshape(
+                mx.sum(mx.reshape(tot * mx.reshape(g_flat, (-1, hwo)),
+                                  (nch[0], nch[1], hwo)), axis=1) * scale,
+                (nch[0],) + tuple(out_shape)))
+        gi = ggi
+        gg = mx.stack([dg[a] for a in range(nd)], axis=-1)
+    gi = mx.reshape(gi, xx.shape).astype(_mx(x).dtype)
+    gg = gg.astype(_mx(grid).dtype)
+    mask = list(out_mask) if out_mask is not None else [True, True]
+    return (gi if mask[0] else None, gg if mask[1] else None)
+
+
+def _grid_sampler_2d_backward(gout, x, grid, interp, pad, ac, out_mask):
+    return _grid_sampler_nd_backward(gout, x, grid, interp, pad, ac, out_mask)
+
+
+def _grid_sampler_3d_backward(gout, x, grid, interp, pad, ac, out_mask):
+    return _grid_sampler_nd_backward(gout, x, grid, interp, pad, ac, out_mask)
+
+
 _FUNC_SPECS = {
     "linear": _linear,
     "matmul": lambda a, b: mx.matmul(_mx(a), _mx(b)).astype(_mx(a).dtype),
@@ -2468,6 +2599,8 @@ _FUNC_SPECS = {
     "max_pool2d_with_indices": lambda a, kernel_size, stride=None, padding=0, dilation=1, ceil_mode=False: _max_pool2d(a, kernel_size, stride, padding, dilation, ceil_mode, return_indices=True),
     "max_pool2d_with_indices_backward": _max_pool2d_bwd,
     "avg_pool2d": _avg_pool2d,
+    "grid_sampler_2d_backward": _grid_sampler_2d_backward,
+    "grid_sampler_3d_backward": _grid_sampler_3d_backward,
     "avg_pool2d_backward": _avg_pool2d_backward,
     "adaptive_avg_pool2d": _adaptive_avg_pool2d,
     "_adaptive_avg_pool2d": _adaptive_avg_pool2d,
