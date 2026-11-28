@@ -1474,6 +1474,8 @@ enum class ComputeKernel : uint16_t {
   // Appended to keep profile kernel ids stable: G13C D=2560 ResNormVec R2S10W2Fast
   // (320 threads / 10 subgroups / 20 cols/WG = 128 WGs, exact 1-uvec4/thread epilogue).
   QmmVecQ4ResNormBF16R2S10W2VecFast,
+  // Appended to keep profile kernel ids stable: G13C 1024-thread 3-member plain Multi GEMV.
+  QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M,
   Count,
 };
 
