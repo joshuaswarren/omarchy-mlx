@@ -2359,6 +2359,110 @@ def _isin(elements, test_elements, assume_unique=False, invert=False):
     return mx.logical_not(hit) if invert else hit
 
 
+def _poly(t, cs):
+    # Horner over a python coefficient list (ascending powers).
+    out = mx.zeros_like(t) + cs[-1]
+    for c in reversed(cs[:-1]):
+        out = out * t + c
+    return out
+
+
+_I0_LO = [1.0, 3.5156229, 3.0899424, 1.2067492, 0.2659732, 0.0360768,
+          0.0045813]
+_I0_HI = [0.39894228, 0.01328592, 0.00225319, -0.00157565, 0.00916281,
+          -0.02057706, 0.02635537, -0.01647633, 0.00392377]
+_I1_LO = [0.5, 0.87890594, 0.51498869, 0.15084934, 0.02658733,
+          0.00301532, 0.00032411]
+_I1_HI = [0.39894228, -0.03988024, -0.00362018, 0.00163801, -0.01031555,
+          0.02282967, -0.02895312, 0.01787654, -0.00420059]
+_K0_LO = [-0.57721566, 0.42278420, 0.23069756, 0.03488590, 0.00262698,
+          0.00010750, 0.00000740]
+_K0_HI = [1.25331414, -0.07832358, 0.02189568, -0.01062446, 0.00587872,
+          -0.00251540, 0.00053208]
+_K1_LO = [1.0, 0.15443144, -0.67278579, -0.18156897, -0.01919402,
+          -0.00110404, -0.00004686]
+_K1_HI = [1.25331414, 0.23498619, -0.03655620, 0.01504268, -0.00780353,
+          0.00325614, -0.00068245]
+
+
+def _i0(a):
+    # Cephes i0: |x|<3.75 even polynomial in (x/3.75)^2; else the
+    # e^|x|/sqrt|x| asymptotic in 3.75/|x|.
+    x = mx.abs(_mx(a).astype(mx.float32))
+    lo = _poly((x / 3.75) ** 2, _I0_LO)
+    hi = mx.exp(x) * _poly(3.75 / x, _I0_HI) / mx.sqrt(x)
+    return mx.where(x < 3.75, lo, hi).astype(_mx(a).dtype)
+
+
+def _i1(a):
+    # Cephes i1: odd function — |x|<3.75 x*poly((x/3.75)^2); else
+    # sign(x)*e^|x|/sqrt|x| poly(3.75/|x|).
+    d = _mx(a).dtype
+    x = mx.abs(_mx(a).astype(mx.float32))
+    sgn = mx.sign(_mx(a).astype(mx.float32))
+    lo = _mx(a).astype(mx.float32) * _poly((x / 3.75) ** 2, _I1_LO)
+    hi = sgn * mx.exp(x) * _poly(3.75 / x, _I1_HI) / mx.sqrt(x)
+    return mx.where(x < 3.75, lo, hi).astype(d)
+
+
+def _i0e(a):
+    # exponentially-scaled i0 — compute the asymptotic directly so large
+    # |x| never overflows exp.
+    d = _mx(a).dtype
+    x = mx.abs(_mx(a).astype(mx.float32))
+    lo = _poly((x / 3.75) ** 2, _I0_LO) * mx.exp(-x)
+    hi = _poly(3.75 / x, _I0_HI) / mx.sqrt(x)
+    return mx.where(x < 3.75, lo, hi).astype(d)
+
+
+def _i1e(a):
+    d = _mx(a).dtype
+    f = _mx(a).astype(mx.float32)
+    x = mx.abs(f)
+    lo = f * _poly((x / 3.75) ** 2, _I1_LO) * mx.exp(-x)
+    hi = mx.sign(f) * _poly(3.75 / x, _I1_HI) / mx.sqrt(x)
+    return mx.where(x < 3.75, lo, hi).astype(d)
+
+
+def _k0(a):
+    # Cephes k0: x<=2 -ln(x/2)*i0 + poly(x^2/4); else e^-x/sqrt(x) poly.
+    d = _mx(a).dtype
+    x = _mx(a).astype(mx.float32)
+    lo = -mx.log(x / 2) * _i0(x) + _poly(x * x / 4, _K0_LO)
+    hi = mx.exp(-x) * _poly(2 / x, _K0_HI) / mx.sqrt(x)
+    out = mx.where(x <= 2, lo, hi)
+    return mx.where(x > 0, out, mx.full_like(out, float("nan"))).astype(d)
+
+
+def _k1(a):
+    d = _mx(a).dtype
+    x = _mx(a).astype(mx.float32)
+    lo = mx.log(x / 2) * _i1(x) + _poly(x * x / 4, _K1_LO) / x
+    hi = mx.exp(-x) * _poly(2 / x, _K1_HI) / mx.sqrt(x)
+    out = mx.where(x <= 2, lo, hi)
+    return mx.where(x > 0, out, mx.full_like(out, float("nan"))).astype(d)
+
+
+def _sk0(a):
+    # e^x * k0 in stable form: asymptotic branch has no exp at all.
+    d = _mx(a).dtype
+    x = _mx(a).astype(mx.float32)
+    lo = mx.exp(x) * (-mx.log(x / 2) * _i0(x) + _poly(x * x / 4, _K0_LO))
+    hi = _poly(2 / x, _K0_HI) / mx.sqrt(x)
+    out = mx.where(x <= 2, lo, hi)
+    return mx.where(x > 0, out, mx.full_like(out, float("nan"))).astype(d)
+
+
+def _sk1(a):
+    d = _mx(a).dtype
+    x = _mx(a).astype(mx.float32)
+    lo = mx.exp(x) * (mx.log(x / 2) * _i1(x) + _poly(x * x / 4, _K1_LO) / x)
+    hi = _poly(2 / x, _K1_HI) / mx.sqrt(x)
+    out = mx.where(x <= 2, lo, hi)
+    return mx.where(x > 0, out, mx.full_like(out, float("nan"))).astype(d)
+
+
+
 _FUNC_SPECS = {
     "linear": _linear,
     "matmul": lambda a, b: mx.matmul(_mx(a), _mx(b)).astype(_mx(a).dtype),
@@ -2468,6 +2572,12 @@ _FUNC_SPECS = {
     "max_pool2d_with_indices": lambda a, kernel_size, stride=None, padding=0, dilation=1, ceil_mode=False: _max_pool2d(a, kernel_size, stride, padding, dilation, ceil_mode, return_indices=True),
     "max_pool2d_with_indices_backward": _max_pool2d_bwd,
     "avg_pool2d": _avg_pool2d,
+    "special_i0": _i0, "special_modified_bessel_i0": _i0,
+    "special_i1": _i1, "special_modified_bessel_i1": _i1,
+    "special_i0e": _i0e, "special_i1e": _i1e,
+    "special_modified_bessel_k0": _k0, "special_modified_bessel_k1": _k1,
+    "special_scaled_modified_bessel_k0": _sk0,
+    "special_scaled_modified_bessel_k1": _sk1,
     "avg_pool2d_backward": _avg_pool2d_backward,
     "adaptive_avg_pool2d": _adaptive_avg_pool2d,
     "_adaptive_avg_pool2d": _adaptive_avg_pool2d,
