@@ -2588,7 +2588,7 @@ def _fold_out(in_sz, k, s, p, dil):
     # drop-start rule - a window beginning inside the pad still counts)
     return max((in_sz + 2 * p - dil * (k - 1) - 1) // s + 1, 0)
 
-def _im2col(a, kernel_size, dilation, padding, stride):
+def _im2col(a, kernel_size, dilation=1, padding=0, stride=1):
     # aten.im2col (F.unfold): (N,C,H,W) -> (N, C*kh*kw, oh*ow); each column is
     # the (c, i, j)-row-major flattened window at its strided position.
     x = _mx(a)
@@ -2606,7 +2606,7 @@ def _im2col(a, kernel_size, dilation, padding, stride):
     return mx.reshape(mx.transpose(win, (0, 1, 4, 2, 3)),
                       (n, c * kh * kw, oh * ow))
 
-def _col2im(a, output_size, kernel_size, dilation, padding, stride):
+def _col2im(a, output_size, kernel_size, dilation=1, padding=0, stride=1):
     # aten.col2im (F.fold): (N, C*kh*kw, L) -> (N,C,H,W); overlapping window
     # contributions sum. L must equal the oh*ow implied by output_size.
     x = _mx(a)

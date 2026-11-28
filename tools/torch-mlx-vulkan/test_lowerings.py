@@ -4437,13 +4437,14 @@ def test_nan_inf_sign_family():
 
 def test_fold_unfold():
     """PT-IM-b: aten.unfold (Tensor.unfold sliding windows) + the
-    im2col/col2im pair (F.unfold/F.fold, ViT patch embedding) lower with
+    im2col/col2im pair (torch.nn.functional.unfold/torch.nn.functional.fold, ViT patch embedding) lower with
     fp32 parity vs torch CPU."""
     rng = np.random.RandomState(7)
 
     def fx_fn(target, ins, kwargs, method=None):
         g = torch.fx.Graph()
-        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        phs = [g.placeholder(f"p{i}")
+               for i in range(1 if method is not None else len(ins))]
         if method is not None:
             n = g.call_method(method, (phs[0],) + tuple(ins[1:]), kwargs)
         else:
@@ -4475,7 +4476,7 @@ def test_fold_unfold():
             check(f"unfold{d},{s},{st}", out, ref, stats)
     print("unfold PASS")
 
-    # aten.im2col / F.unfold: ViT patch-embedding cells — non-overlapping
+    # aten.im2col / torch.nn.functional.unfold: ViT patch-embedding cells — non-overlapping
     # kernel==stride, overlapping, padding, dilation, asymmetric params.
     for shape, ks, dl, pd, st in [
         ((1, 3, 8, 8), 2, 1, 0, 2),    # ViT patchify
@@ -4486,8 +4487,8 @@ def test_fold_unfold():
         ((1, 2, 8, 8), (2, 3), 1, (1, 0), (2, 1)),  # asymmetric
     ]:
         xx = torch.tensor(rng.randn(*shape).astype(np.float32))
-        ref = F.unfold(xx, ks, dilation=dl, padding=pd, stride=st)
-        run, stats = fx_fn(F.unfold, (xx,), {"kernel_size": ks, "dilation": dl,
+        ref = torch.nn.functional.unfold(xx, ks, dilation=dl, padding=pd, stride=st)
+        run, stats = fx_fn(torch.nn.functional.unfold, (xx,), {"kernel_size": ks, "dilation": dl,
                                              "padding": pd, "stride": st})
         check(f"im2col{shape}", run(xx), ref, stats)
         run, stats = fx_fn(torch.ops.aten.im2col, (xx,), {"kernel_size": [ks] * 2 if isinstance(ks, int) else list(ks),
@@ -4496,7 +4497,7 @@ def test_fold_unfold():
         check(f"aten.im2col{shape}", run(xx), ref, stats)
     print("im2col PASS")
 
-    # aten.col2im / F.fold: the accumulating inverse — overlap sums land on
+    # aten.col2im / torch.nn.functional.fold: the accumulating inverse — overlap sums land on
     # a strided output grid.
     for osz, ks, dl, pd, st in [
         ((8, 8), 2, 1, 0, 2),
@@ -4511,8 +4512,8 @@ def test_fold_unfold():
                           - (dd[i] if len(dd) > 1 else dd[0]) * (kk[i] - 1) - 1)
                          // (ss[i] if len(ss) > 1 else ss[0]) + 1 for i in range(2)]))
         xx = torch.tensor(rng.randn(1, 2 * int(np.prod(kk)), L).astype(np.float32))
-        ref = F.fold(xx, osz, ks, dilation=dl, padding=pd, stride=st)
-        run, stats = fx_fn(F.fold, (xx,), {"output_size": list(osz), "kernel_size": ks,
+        ref = torch.nn.functional.fold(xx, osz, ks, dilation=dl, padding=pd, stride=st)
+        run, stats = fx_fn(torch.nn.functional.fold, (xx,), {"output_size": list(osz), "kernel_size": ks,
                                           "dilation": dl, "padding": pd, "stride": st})
         check(f"col2im{osz}", run(xx), ref, stats)
         run, stats = fx_fn(torch.ops.aten.col2im, (xx,),
@@ -4524,10 +4525,10 @@ def test_fold_unfold():
 
     # round-trip: fold(unfold(x)) == x * hit-count (same mx pipeline both ways)
     xx = torch.tensor(rng.randn(1, 2, 8, 8).astype(np.float32))
-    ref = F.fold(F.unfold(xx, 3, padding=1), (8, 8), 3, padding=1)
-    run, stats = fx_fn(F.unfold, (xx,), {"kernel_size": 3, "padding": 1})
+    ref = torch.nn.functional.fold(torch.nn.functional.unfold(xx, 3, padding=1), (8, 8), 3, padding=1)
+    run, stats = fx_fn(torch.nn.functional.unfold, (xx,), {"kernel_size": 3, "padding": 1})
     cols = torch.as_tensor(run(xx))
-    run, stats = fx_fn(F.fold, (cols,), {"output_size": [8, 8], "kernel_size": 3, "padding": 1})
+    run, stats = fx_fn(torch.nn.functional.fold, (cols,), {"output_size": [8, 8], "kernel_size": 3, "padding": 1})
     check("roundtrip", run(cols), ref, stats)
     print("test_fold_unfold PASS")
 
