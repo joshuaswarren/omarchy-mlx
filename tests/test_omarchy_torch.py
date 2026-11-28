@@ -136,8 +136,11 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         cases = [
             ("scatter", ATEN_TABLE["scatter"](m, 1, mi, ms),
              torch.scatter(base, 1, idx, src)),
-            ("scatter", ATEN_TABLE["scatter"](m, 0, mi.t(), ms.t()),
-             torch.scatter(base, 0, idx.t(), src.t())),
+            ("scatter", ATEN_TABLE["scatter"](
+                m, 0, mx.array([[0, 2, 1], [2, 0, 2], [1, 1, 0]]), ms),
+             torch.scatter(base, 0,
+                           torch.tensor([[0, 2, 1], [2, 0, 2], [1, 1, 0]]),
+                           src)),
             ("scatter", ATEN_TABLE["scatter"](m, 1, mi, 9.5),
              torch.ops.aten.scatter.value(base, 1, idx, 9.5)),
             ("scatter_", ATEN_TABLE["scatter_"](m, 1, mi, ms),
