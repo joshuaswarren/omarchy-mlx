@@ -4523,7 +4523,7 @@ def test_specials_hard():
          (torch.linspace(0.02, 0.98, 9),), {}, "ndtri"),
         (torch.ops.aten.i0.default,
          (torch.linspace(-20.0, 20.0, 9),), {}, "i0"),
-        (torch.ops.aten.i1.default,
+        (torch.ops.aten.special_i1.default,
          (torch.linspace(-20.0, 20.0, 9),), {}, "i1"),
         (torch.ops.aten.special_i0e.default,
          (torch.linspace(-50.0, 50.0, 9),), {}, "i0e"),
@@ -4580,6 +4580,30 @@ def test_specials_hard():
         got = torch.as_tensor(out)
         assert np.allclose(got.float().numpy(), ref.float().numpy(),
                            atol=2e-4, rtol=2e-4), (
+            str(target), kwargs, got, ref)
+    # poles: non-positive integers of digamma/lgamma and the mvlgamma
+    # pole through them must match aten exactly (inf propagates, nan==nan).
+    pole_cases = [
+        (torch.ops.aten.digamma.default, (),
+         (torch.tensor([0.0, -1.0, -2.0, 0.5]),), {}),
+        (torch.ops.aten.lgamma.default, (),
+         (torch.tensor([0.0, -1.0, -2.0, 0.5]),), {}),
+        (torch.ops.aten.mvlgamma.default, (),
+         (torch.tensor([-1.0, 2.0]),), {"p": 2}),
+    ]
+    for target, pre, ins, kwargs in pole_cases:
+        ref = target(*pre, *[a.clone() for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(pre) + tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        assert np.allclose(got.float().numpy(), ref.float().numpy(),
+                           atol=2e-4, rtol=2e-4, equal_nan=True), (
             str(target), kwargs, got, ref)
     print("test_specials_hard PASS")
 

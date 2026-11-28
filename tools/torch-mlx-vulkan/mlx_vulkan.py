@@ -4402,7 +4402,13 @@ def _digamma(a):
     a = _mx(a)
     res = _digamma_pos(mx.where(a < 0, 1.0 - a, a))
     # reflection: psi(x) = psi(1-x) - pi*cot(pi*x)
-    return mx.where(a < 0, res - math.pi * mx.cos(math.pi * a) / mx.sin(math.pi * a), res)
+    out = mx.where(a < 0, res - math.pi * mx.cos(math.pi * a) / mx.sin(math.pi * a), res)
+    # poles at non-positive integers: aten gives -inf at 0, nan at
+    # negative integers; fp32 sin(pi*x) residue would leave finite
+    # garbage without the explicit gate.
+    pole = (a <= 0) & (a == mx.floor(a))
+    out = mx.where(pole & (a == 0), -mx.inf, out)
+    return mx.where(pole & (a < 0), mx.nan, out)
 
 
 def _lgamma_pos(x):
@@ -4423,10 +4429,13 @@ def _lgamma(a):
     res = _lgamma_pos(mx.where(a < 0, 1.0 - a, a))
     # reflection: lg(x) = ln(pi) - ln|sin(pi*x)| - lg(1-x); poles of the
     # gamma fall out as +inf where sin(pi*x)=0.
-    return mx.where(
+    out = mx.where(
         a < 0,
         math.log(math.pi) - mx.log(mx.abs(mx.sin(math.pi * a))) - res,
         res)
+    # fp32 sin(pi*x) is only approximately zero at integer poles, so gate
+    # non-positive integers to +inf explicitly (aten semantics).
+    return mx.where((a <= 0) & (a == mx.floor(a)), mx.inf, out)
 
 
 def _mvlgamma(a, p):
