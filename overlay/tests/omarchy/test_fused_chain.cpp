@@ -3627,6 +3627,78 @@ TEST_CASE("fused add+rmsnorm pair matches composed path bit-exactly") {
   unsetenv("MLX_OMARCHY_ADD_NORM_FUSE");
 }
 
+TEST_CASE("fused rmsnorm+rmsnorm pair128 matches solo dispatches bit-exactly") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // Shapes: the GDN per-head q/k norm pair ([1,16,128]) is the driver;
+  // a 2-row 64-wide and a 4-row 128-wide exercise the row loop and a
+  // narrower half-workgroup.
+  for (Shape shape : {Shape{1, 16, 128}, Shape{2, 64}, Shape{4, 128}}) {
+    // Materialize the inputs once per shape so the off and on arms
+    // consume the identical tensors (w8E review of #944).
+    array q = astype(
+        random::normal(shape, float32, std::nullopt, stream), bfloat16,
+        stream);
+    array k = astype(
+        random::normal(shape, float32, std::nullopt, stream), bfloat16,
+        stream);
+    array wq = astype(
+        random::normal(Shape{shape.back()}, float32, std::nullopt, stream),
+        bfloat16, stream);
+    array wk = astype(
+        random::normal(Shape{shape.back()}, float32, std::nullopt, stream),
+        bfloat16, stream);
+    eval({q, k, wq, wk});
+    sync_stream(stream);
+    auto forward = [&]() {
+      array qn = fast::rms_norm(q, wq, 1e-6f, stream);
+      array kn = fast::rms_norm(k, wk, 1e-6f, stream);
+      // One downstream consumer keeps both outputs live on the tape.
+      return std::vector<array>{qn, kn, add(qn, kn, stream)};
+    };
+    auto run = [&]() {
+      auto outs = forward();
+      eval(outs);
+      sync_stream(stream);
+      return outs;
+    };
+
+    setenv("MLX_OMARCHY_NORM_PAIR128", "0", 1);
+    auto baseline = run();
+    uint64_t before = counters().vk_compute_dispatches.load();
+    auto off_again = forward();
+    eval(off_again);
+    sync_stream(stream);
+    uint64_t per_node =
+        counters().vk_compute_dispatches.load() - before;
+
+    setenv("MLX_OMARCHY_NORM_PAIR128", "1", 1);
+    auto candidate = run();
+    before = counters().vk_compute_dispatches.load();
+    auto on_again = forward();
+    eval(on_again);
+    sync_stream(stream);
+    uint64_t fused = counters().vk_compute_dispatches.load() - before;
+
+    INFO("shape ", shape, " per_node ", per_node, " fused ", fused);
+    if (fused < per_node) {
+      // The fold fired: exactly one dispatch saved per pair. On devices
+      // or layouts the dispatch refuses, the counts match and this
+      // branch is skipped; bit-exactness below holds either way.
+      CHECK_EQ(fused, per_node - 1);
+    }
+    for (size_t i = 0; i < baseline.size(); ++i) {
+      INFO("output ", i);
+      expect_bit_exact(baseline[i], candidate[i], stream);
+    }
+  }
+  unsetenv("MLX_OMARCHY_NORM_PAIR128");
+}
+
 TEST_CASE("add+norm fold refuses non-contiguous addends, composed matches") {
   if (!compute_available()) {
     return;

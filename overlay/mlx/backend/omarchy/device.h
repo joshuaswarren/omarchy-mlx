@@ -1839,6 +1839,16 @@ inline bool gemv_balanced_qkv_part(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos;
 }
 
+// Paired 128-half-workgroup RMSNorm (RMSNorm + RMSNorm fold into
+// FastRmsNormPair128BF16): bit-identical to the two solo dispatches and
+// strictly fewer launches, so the only question is launch-vs-work
+// balance, which the G14C paired ABBA measured (DEC-29). Other parts
+// keep the solo dispatches until their own ABBA lands.
+// MLX_OMARCHY_NORM_PAIR128=1/0 overrides on any part. Pure.
+inline bool norm_pair128_default_part(const std::string& device_name) {
+  return device_name.find("G14C") != std::string::npos;
+}
+
 // The 128-wide subgroup norm at the fused rope+norm dispatch
 // (FastRopeNormAppleBF16) defaults on only where its paired ABBA
 // landed. The rope site is the one 128 consumer the shared shape guard

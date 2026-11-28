@@ -13242,6 +13242,111 @@ bool dispatch_add_norm_pair(
   return true;
 }
 
+// Paired RMSNorm dispatch (DEC-29): nodes = two same-shape same-eps
+// bf16 RMSNorm nodes with row_length <= 128. One
+// FastRmsNormPair128BF16 workgroup normalizes row r of nodes[0] on
+// lanes 0-127 and row r of nodes[1] on lanes 128-255 — bit-identical to
+// the two FastRmsNormBF16 dispatches it replaces (see the shader).
+// Contract mirrors the plan-time guards; any refusal leaves both
+// arrays unallocated so their ordinary primitives run unchanged.
+bool dispatch_norm_norm_pair(
+    std::array<array, 2>& nodes,
+    const Stream& stream) {
+  auto& encoder = get_command_encoder(stream);
+  const auto& caps = encoder.device().capabilities();
+  if (encoder.device().compute().binding_limit() < 6 ||
+      !caps.storage_buffer_16bit_access) {
+    return false;
+  }
+  array& first = nodes[0];
+  array& second = nodes[1];
+  if (first.dtype() != bfloat16 || second.dtype() != bfloat16 ||
+      first.shape() != second.shape() ||
+      first.primitive().stream() != second.primitive().stream() ||
+      first.ndim() == 0) {
+    return false;
+  }
+  const auto& first_in = first.inputs();
+  const auto& second_in = second.inputs();
+  if (first_in.size() != 2 || second_in.size() != 2) {
+    return false;
+  }
+  const float first_eps =
+      static_cast<const mlx::core::fast::RMSNorm&>(first.primitive())
+          .state()
+          .second;
+  const float second_eps =
+      static_cast<const mlx::core::fast::RMSNorm&>(second.primitive())
+          .state()
+          .second;
+  if (first_eps != second_eps) {
+    return false;
+  }
+  const size_t row_length = first.shape(-1);
+  if (row_length == 0 || row_length > 128 ||
+      first.size() % row_length != 0) {
+    return false;
+  }
+  const size_t rows = first.size() / row_length;
+  if (rows == 0) {
+    return false;
+  }
+  const array& w1 = first_in[1];
+  const array& w2 = second_in[1];
+  if (w1.dtype() != bfloat16 || w2.dtype() != bfloat16 ||
+      (w1.size() != 1 && w1.size() != row_length) ||
+      (w2.size() != 1 && w2.size() != row_length)) {
+    return false;
+  }
+  // Dense row-contiguous INPUTS only (the #944 review contract): the
+  // raw std430 bindings read the flat row layout; a transposed or
+  // broadcast input would corrupt the outputs or read out of bounds.
+  // Output arrays are unallocated at this point, so their flags are
+  // meaningless here. The ordinary path handles any layout, so refuse
+  // and let it run.
+  if (!whole_dense(first_in[0], first_in[0].size()) ||
+      !whole_dense(second_in[0], second_in[0].size()) ||
+      !whole_dense(w1, w1.size()) || !whole_dense(w2, w2.size()) ||
+      !input_ready(first_in[0], stream) ||
+      !input_ready(second_in[0], stream) ||
+      !input_ready(w1, stream) || !input_ready(w2, stream)) {
+    return false;
+  }
+  const std::string tag = "rms_norm_pair128";
+  first.set_data(allocate_omarchy(first.nbytes()));
+  second.set_data(allocate_omarchy(second.nbytes()));
+  omarchy::ComputeParams params;
+  params.count = checked_u32(first.size(), tag, second);
+  params.reduce_size = checked_u32(row_length, tag, second);
+  params.output_size = checked_u32(rows, tag, second);
+  params.alpha = first_eps;
+  params.lhs_offset =
+      checked_item_offset(first_in[0], first_in[0].size(), tag, second);
+  params.rhs_offset = checked_item_offset(w1, w1.size(), tag, second);
+  params.output_offset =
+      checked_item_offset(first, first.size(), tag, second);
+  params.lhs_size = checked_u32(w1.size(), tag, second);
+  params.rhs_size = checked_u32(w2.size(), tag, second);
+  params.aux_offset =
+      checked_item_offset(second_in[0], second_in[0].size(), tag, second);
+  params.matrix_m = checked_item_offset(w2, w2.size(), tag, second);
+  params.matrix_n =
+      checked_item_offset(second, second.size(), tag, second);
+  std::array<omarchy::ComputeBinding, 6> bindings{
+      binding(first_in[0]),
+      binding(w1),
+      binding(second_in[0]),
+      binding(w2),
+      binding(first),
+      binding(second)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::FastRmsNormPair128BF16,
+      bindings,
+      params,
+      std::min(params.output_size, omarchy::kMaxComputeGroupCountX));
+  return true;
+}
+
 SliceUpdatePairDispatch dispatch_slice_update_pair(
     std::array<array, 2>& nodes,
     const Stream& stream) {

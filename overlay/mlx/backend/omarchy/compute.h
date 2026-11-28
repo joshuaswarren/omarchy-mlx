@@ -1478,6 +1478,13 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M,
   QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M,
   QmmVecQ4SwigluBF16R2S19W2Fast,
+  // Paired bf16 RMSNorm for row_length <= 128: lanes 0-127 normalize
+  // one row of tensor A, lanes 128-255 the same row of tensor B, in one
+  // dispatch bit-identical to two FastRmsNormBF16 calls (the solo
+  // kernel's stride-128 shared-tree step only ever adds the other
+  // half's zeros). Planner pairs two same-shape same-eps RMSNorm nodes;
+  // the GDN per-head q/k norms ([1,16,128]) are the driver.
+  FastRmsNormPair128BF16,
   Count,
 };
 
