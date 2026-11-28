@@ -3956,11 +3956,8 @@ def _heaviside(a, values):
     return out.astype(a.dtype)
 
 
-def _frexp(a):
-    # aten.frexp: (mantissa m in (-1,-0.5] U {0} U [0.5,1), int32 exponent e)
-    # with x = m * 2^e. Subnormals are scaled up by 2^25 first so log2 and
-    # the division stay in the normal range.
-    a, f = _opmath_f32(a)
+def _frexp_f64(a, f):
+    # Non-f32 fallback: float math stays exact (no f32 subnormal flush).
     ax = mx.abs(f)
     tiny = mx.logical_and(mx.less(ax, 1.1754943508222875e-38),
                           mx.greater(ax, 0))
@@ -4322,10 +4319,10 @@ def _frexp(a):
     # Subnormals normalize in the integer domain: a float multiply of the
     # subnormal input flushes to zero, so the top set bit p of the mantissa
     # field comes from an exact float32 cast (mant < 2^23) instead.
-    a = _mx(a)
-    if a.dtype != mx.float32:
-        return _raise("frexp dtype")
-    u = a.view(mx.uint32)
+    a, f = _opmath_f32(a)
+    if f.dtype != mx.float32:
+        return _frexp_f64(a, f)
+    u = f.view(mx.uint32)
     sign = u // 2147483648
     ebits = (u // 8388608) % 256
     mant = u % 8388608
@@ -4341,8 +4338,8 @@ def _frexp(a):
     normal = (ebits > 0) & (ebits < 255)
     keep = normal | sub
     e = mx.where(normal, ebits.astype(mx.int32) - 126, p - 148)
-    m = mx.where(keep, mb.view(mx.float32), a)
-    return m, mx.where(keep, e, 0).astype(mx.int32)
+    m = mx.where(keep, mb.view(mx.float32), f)
+    return m.astype(a.dtype), mx.where(keep, e, 0).astype(mx.int32)
 
 
 def _bitwise_not(a):
