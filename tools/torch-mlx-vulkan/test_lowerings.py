@@ -636,6 +636,108 @@ def test_gelu_backward():
     print("test_gelu_backward PASS")
 
 
+def test_activation_backwards():
+    # Q-63: the backward nodes aot_autograd emits for the covered activation
+    # forwards — aten.elu_backward, hardswish_backward, sigmoid_backward,
+    # hardsigmoid_backward, softplus_backward. mean.dim/sum backwards
+    # decompose to unsqueeze/expand/div (already lowered); leaky_relu and
+    # hardtanh forwards are not lowered, so their backwards are out of scope.
+    rng = np.random.RandomState(7)
+    # wide spread crossing every piecewise boundary (+-3, 0, threshold 20)
+    x = rng.randn(4, 12).astype(np.float32) * 8.0
+    x[0, :4] = [-3.0, -2.999, 3.0, 2.999]
+    dy = rng.randn(4, 12).astype(np.float32)
+
+    def autograd_grad(fn, x, dy):
+        tx = torch.tensor(x, requires_grad=True)
+        fn(tx).backward(torch.tensor(dy))
+        return tx.grad.numpy()
+
+    # elu_backward: aot saves the elu result (is_result=True)
+    ref = autograd_grad(torch.nn.functional.elu, x, dy)
+    got = mlx_vulkan.ATEN_TABLE["elu_backward"](
+        mx.array(dy), 1.0, 1.0, 1.0, True, mx.array(torch.nn.functional.elu(torch.tensor(x)).numpy()))
+    assert np.abs(_np(got) - ref).max() < 1e-5
+    # is_result=False: self_or_result is the input (non-default scales too)
+    ref = torch.ops.aten.elu_backward.default(
+        torch.tensor(dy), 1.7, 1.3, 1.1, False, torch.tensor(x)).numpy()
+    got = mlx_vulkan.ATEN_TABLE["elu_backward"](
+        mx.array(dy), 1.7, 1.3, 1.1, False, mx.array(x))
+    assert np.abs(_np(got) - ref).max() < 1e-5
+    # celu routes through the same node with input_scale=1/alpha (aot emits
+    # alpha=0.5, input_scale=2.0, is_result=False, primal input)
+    ref = autograd_grad(lambda t: torch.nn.functional.celu(t, alpha=0.5), x, dy)
+    got = mlx_vulkan.ATEN_TABLE["elu_backward"](
+        mx.array(dy), 0.5, 1, 2.0, False, mx.array(x))
+    assert np.abs(_np(got) - ref).max() < 1e-4
+
+    # hardswish_backward: inclusive boundaries at +-3
+    ref = autograd_grad(torch.nn.functional.hardswish, x, dy)
+    got = mlx_vulkan.ATEN_TABLE["hardswish_backward"](mx.array(dy), mx.array(x))
+    assert np.abs(_np(got) - ref).max() < 1e-5
+
+    # sigmoid_backward: takes the saved forward output
+    ref = autograd_grad(torch.sigmoid, x, dy)
+    got = mlx_vulkan.ATEN_TABLE["sigmoid_backward"](
+        mx.array(dy), mx.array(torch.sigmoid(torch.tensor(x)).numpy()))
+    assert np.abs(_np(got) - ref).max() < 1e-6
+
+    # hardsigmoid_backward: strict bounds (grad 0 exactly at +-3)
+    ref = autograd_grad(torch.nn.functional.hardsigmoid, x, dy)
+    got = mlx_vulkan.ATEN_TABLE["hardsigmoid_backward"](mx.array(dy), mx.array(x))
+    assert np.abs(_np(got) - ref).max() < 1e-6
+
+    # softplus_backward: default beta/threshold plus a non-default beta
+    ref = autograd_grad(torch.nn.functional.softplus, x, dy)
+    got = mlx_vulkan.ATEN_TABLE["softplus_backward"](mx.array(dy), mx.array(x), 1, 20)
+    assert np.abs(_np(got) - ref).max() < 1e-5
+    ref = autograd_grad(lambda t: torch.nn.functional.softplus(t, beta=4.0), x, dy)
+    got = mlx_vulkan.ATEN_TABLE["softplus_backward"](mx.array(dy), mx.array(x), 4.0, 20)
+    assert np.abs(_np(got) - ref).max() < 1e-4
+
+    # bf16 opmath: sigmoid_backward must round once after fp32 math
+    xb = torch.tensor(x, dtype=torch.bfloat16)
+    ob = torch.sigmoid(xb)
+    gb = torch.tensor(dy, dtype=torch.bfloat16)
+    ref = torch.ops.aten.sigmoid_backward.default(gb, ob)
+    mine = mlx_vulkan.ATEN_TABLE["sigmoid_backward"](
+        mx.array(gb.float().numpy()).astype(mx.bfloat16),
+        mx.array(ob.float().numpy()).astype(mx.bfloat16))
+    assert mine.dtype == mx.bfloat16
+    d = float((torch.from_numpy(np.array(mine.astype(mx.float32))) - ref.float()).abs().max())
+    assert d < 0.02, f"bf16 sigmoid_backward: {d:.3e}"
+
+    # executor dispatch: each node lands in stats["mlx"], never stats["cpu"].
+    # Scalar args are baked as literals (as aot emits them); only tensors are
+    # placeholders.
+    cases = [
+        (torch.ops.aten.elu_backward.default, ("g", 1.0, 1, 1.0, False, "x"), "elu_backward"),
+        (torch.ops.aten.hardswish_backward.default, ("g", "x"), "hardswish_backward"),
+        (torch.ops.aten.sigmoid_backward.default, ("g", "x"), "sigmoid_backward"),
+        (torch.ops.aten.hardsigmoid_backward.default, ("g", "x"), "hardsigmoid_backward"),
+        (torch.ops.aten.softplus_backward.default, ("g", "x", 1, 20), "softplus_backward"),
+    ]
+    for op, spec, name in cases:
+        gfx = torch.fx.Graph()
+        ph = {}
+        args = []
+        for a in spec:
+            if isinstance(a, str):
+                if a not in ph:
+                    ph[a] = gfx.placeholder(a)
+                args.append(ph[a])
+            else:
+                args.append(a)
+        gfx.output(gfx.call_function(op, tuple(args)))
+        gm = torch.fx.GraphModule(torch.nn.Module(), gfx)
+        run, stats = mlx_vulkan.make_executor(gm)
+        inputs = {"g": torch.tensor(dy), "x": torch.tensor(x)}
+        run(*[inputs[k] for k in ph])
+        assert name in stats["mlx"], (name, stats)
+        assert name not in stats["cpu"], (name, stats)
+    print("test_activation_backwards PASS")
+
+
 def test_tanh_backward():
     # PT-U4: aten.tanh_backward.default (PAR-41 census rank 29, 275 receipts).
     # The aten signature is tanh_backward(grad_output, OUTPUT) — the forward
@@ -2434,6 +2536,54 @@ def test_meshgrid():
     print("test_meshgrid PASS")
 
 
+def test_im2col_col2im():
+    # PT-IM-a: aten.im2col / aten.col2im lower via reshape+transpose over the
+    # strided window field; fp32 parity vs torch CPU across kernel, stride,
+    # dilation and padding, including a pad-start window and overlap summing.
+    torch.manual_seed(0)
+    x = torch.randn(2, 3, 8, 9)
+
+    def fx_aten(target, args, kw):
+        ref = target(*args, **kw)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i, a in enumerate(args)
+               if isinstance(a, torch.Tensor)]
+        call_args = tuple(
+            phs.pop(0) if isinstance(a, torch.Tensor) else a for a in args)
+        n = g.call_function(target, call_args, kw)
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        ins = [a for a in args if isinstance(a, torch.Tensor)]
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target))
+        assert tuple(out.shape) == tuple(ref.shape), (out.shape, ref.shape)
+        got = out.float().numpy() if hasattr(out, "float") else _np(out)
+        assert np.allclose(got, ref.float().numpy(), atol=1e-5), (
+            str(target), float(abs(got - ref.float().numpy()).max()))
+
+    a = torch.ops.aten
+    for ks, dl, pd, st in [((3, 3), (1, 1), (1, 1), (1, 1)),
+                           ((2, 3), (1, 1), (0, 0), (2, 2)),
+                           ((3, 2), (2, 1), (1, 0), (2, 1)),
+                           ((3, 3), (1, 1), (2, 2), (4, 4)),
+                           ((1, 1), (1, 1), (3, 3), (1, 1))]:
+        fx_aten(a.im2col.default, (x, list(ks), list(dl), list(pd), list(st)), {})
+        oh = max((8 + 2 * pd[0] - dl[0] * (ks[0] - 1) - 1) // st[0] + 1, 0)
+        ow = max((9 + 2 * pd[1] - dl[1] * (ks[1] - 1) - 1) // st[1] + 1, 0)
+        cols = torch.ops.aten.im2col.default(
+            x, list(ks), list(dl), list(pd), list(st))
+        assert cols.shape[2] == oh * ow
+        fx_aten(a.col2im.default,
+                (cols, [8, 9], list(ks), list(dl), list(pd), list(st)), {})
+
+    # overlap: stride<kernel sums window contributions (round-trip not identity)
+    cols = a.im2col.default(x, [3, 3], [1, 1], [1, 1], [1, 1])
+    fx_aten(a.col2im.default, (cols, [8, 9], [3, 3], [1, 1], [1, 1], [1, 1]), {})
+    print("test_im2col_col2im PASS")
+
+
+
 def test_where_masked_fill():
     # PT-AA: aten.where.self (PAR-41 census rank 25, 900 uses, already
     # lowered) and aten.masked_fill.Tensor/Scalar/_ (registered but no
@@ -4131,6 +4281,190 @@ def test_upsample():
             np.abs(got.float().numpy() - ref.float().numpy()).max())
     print("test_upsample PASS")
 
+def test_forward_losses():
+    # w7W pt-26: forward-loss extras. nll_loss2d_forward is the N-d
+    # (N,C,...) form of nll_loss and returns (loss, total_weight);
+    # log_sigmoid_forward returns (log_sigmoid(x), exp(-|x|) buffer);
+    # multilabel_margin_loss_forward returns (loss, is_target) where
+    # loss[n] = (1/C) * sum over target slots t and non-target classes i
+    # of relu(1 - (x[t] - x[i])).
+    torch.manual_seed(0)
+    S = torch.ops.aten
+    x4 = torch.randn(2, 3, 4, 4)
+    t4 = torch.randint(0, 3, (2, 4, 4))
+    t4[0, 0, 0] = -100
+    xl = torch.randn(6)
+    xm = torch.randn(3, 5)
+    tm = torch.tensor([[0, 2, -1, -1, -1], [1, 3, 4, -1, -1],
+                       [2, -1, -1, -1, -1]])
+    x2 = torch.randn(4, 3)
+    t2 = torch.randint(0, 3, (4,))
+    cases = [
+        (S.nll_loss2d_forward.default, (x4, t4),
+         {"weight": None, "reduction": 1, "ignore_index": -100}, "nll_loss2d"),
+        (S.nll_loss2d_forward.default, (x4, t4),
+         {"weight": None, "reduction": 2, "ignore_index": -100}, "nll_loss2d"),
+        (S.nll_loss2d_forward.default, (x4, t4),
+         {"weight": None, "reduction": 0, "ignore_index": -100}, "nll_loss2d"),
+        (S.log_sigmoid_forward.default, (xl,), {}, "log_sigmoid_forward"),
+        (S.multilabel_margin_loss_forward.default, (xm, tm),
+         {"reduction": 0}, "multilabel_margin"),
+        (S.multilabel_margin_loss_forward.default, (xm, tm),
+         {"reduction": 1}, "multilabel_margin"),
+        (S.multilabel_margin_loss_forward.default, (xm, tm),
+         {"reduction": 2}, "multilabel_margin"),
+        # the 2-D form still routes through the same shared helper
+        (S.nll_loss_forward.default, (x2, t2),
+         {"weight": None, "reduction": 1, "ignore_index": -100}, "nll_loss"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target))
+        outs = out if isinstance(out, (tuple, list)) else (out,)
+        refs = ref if isinstance(ref, (tuple, list)) else (ref,)
+        for got_t, ref_t in zip(outs, refs):
+            got = torch.as_tensor(got_t)
+            assert np.allclose(got.float().numpy(), ref_t.float().numpy(),
+                               atol=1e-5), (str(target), kwargs, got, ref_t)
+    print("test_forward_losses PASS")
+
+
+if __name__ == "__main__":
+    test_q71_dtype_guard()
+    test_forward_losses()
+    test_topk()
+    test_multinomial()
+    test_bincount()
+    test_bincount_lowering()
+    test_convolution_backward()
+    test_threshold_backward()
+    test_t()
+    test_embedding_dense_backward()
+    test_bn_legit_functional()
+    test_scalar_tensor_factory_lowering()
+    test_arange()
+    test_mul()
+    test_remainder()
+    test_pcache_skips_static_weights()
+    test_compiled_executor_nonarray_outputs()
+    test_gelu_backward()
+    test_tanh_backward()
+    test_comparisons()
+    test_linear()
+    test_dispatch_registered()
+    test_numel()
+    test_slice()
+    test_fft()
+    test_rfft()
+    test_fft2()
+    test_transpose_expand()
+    test_cat_clone()
+    test_sum()
+    test_reductions()
+    test_bitwise_and_()
+    test_arc_trig()
+    test_addcmul_addcdiv()
+    test_sub_div()
+    test_hyperbolic()
+    test_random_family()
+    test_sum_aot_dim_input()
+    test_bmm_matmul()
+    test_blas_accum()
+    test_meshgrid()
+    test_group_norm()
+    test_where_masked_fill()
+    test_mv_addmv()
+    test_xlogy_xlog1py()
+    test_softplus_mish()
+    test_elu_selu_celu()
+    test_log1p_expm1_logaddexp()
+    test_sign_copysign_extras()
+    test_logsumexp()
+    test_glu()
+    test_reciprocal_frac()
+    test_frac_reciprocal_rsqrt()
+    test_linalg_norm()
+    test_cosine_similarity()
+    test_pdist_cdist()
+    test_flip_rot90()
+    test_forward_losses()
+    test_mode()
+    test_kthvalue()
+    test_squeeze_inplace()
+    test_clamp_bounds()
+    test_piecewise_activations()
+    test_forward_losses()
+    print("ALL PASS")
+
+def test_embedding_bag_misc_family():
+    # PT-AL-eb: _embedding_bag modes, _addmm_activation, _prelu_kernel,
+    # _convolution adapter.
+    torch.manual_seed(0)
+    a = torch.ops.aten
+    w = torch.randn(10, 4)
+    idx = torch.tensor([1, 2, 3, 4, 5])
+    off = torch.tensor([0, 2, 5])
+    b = torch.randn(3, 3); m1 = torch.randn(3, 4); m2 = torch.randn(4, 3)
+    xp = torch.randn(2, 3); pw = torch.randn(3)
+    xin = torch.randn(1, 3, 5, 5); wt = torch.randn(4, 3, 3, 3)
+    cases = [
+        (a._embedding_bag.default, (w, idx, off), {}, "_embedding_bag"),
+        (a._embedding_bag.default, (w, idx, off), {"mode": 1}, "_embedding_bag"),
+        (a._embedding_bag.default, (w, idx, off), {"mode": 2}, "_embedding_bag"),
+        (a._embedding_bag.default, (w, idx, torch.tensor([0, 2])),
+         {"include_last_offset": True}, "_embedding_bag"),
+        (a._embedding_bag.default, (w, idx, off),
+         {"per_sample_weights": torch.rand(5)}, "_embedding_bag"),
+        (a._embedding_bag.default, (w, idx, off), {"padding_idx": 3},
+         "_embedding_bag"),
+        (a._embedding_bag_forward_only.default, (w, idx, off), {"mode": 2},
+         "_embedding_bag_forward_only"),
+        (a._addmm_activation.default, (b, m1, m2),
+         {"use_gelu": True}, "_addmm_activation"),
+        (a._addmm_activation.default, (b, m1, m2),
+         {"use_gelu": False}, "_addmm_activation"),
+        (a._prelu_kernel.default, (xp, pw), {}, "_prelu_kernel"),
+        (a._prelu_kernel_backward.default,
+         (torch.randn(2, 3), xp, pw), {}, "_prelu_kernel_backward"),
+        (a._convolution.default,
+         (xin, wt, None, [1, 1], [0, 0], [1, 1], False, [0, 0], 1,
+          False, False, True, True), {}, "_convolution"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*ins, **kwargs)
+        g = torch.fx.Graph()
+        args, j = [], 0
+        for v in ins:
+            if isinstance(v, torch.Tensor):
+                args.append(g.placeholder(f"p{j}")); j += 1
+            else:
+                args.append(v)
+        n = g.call_function(target, tuple(args), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        t_ins = tuple(t for t in ins if isinstance(t, torch.Tensor))
+        out = run(*t_ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        refs = list(ref) if isinstance(ref, (tuple, list)) else [ref]
+        outs = list(out) if isinstance(out, (tuple, list)) else [out]
+        assert len(outs) == len(refs), (str(target), kwargs)
+        for i, (o, r) in enumerate(zip(outs, refs)):
+            got = torch.as_tensor(np.array(o))
+            assert np.allclose(got.float().numpy(), r.float().numpy(),
+                               atol=1e-5), (str(target), kwargs, i, got, r)
+    print("test_embedding_bag_misc_family PASS")
+
+
 
 def test_linalg_fft_internal_family():
     # PT-AL-li: internal _linalg_* / _fft_* / _fused_rms_norm wrappers.
@@ -4212,6 +4546,8 @@ def test_linalg_fft_internal_family():
     print("test_linalg_fft_internal_family PASS")
 
 
+
+
 if __name__ == "__main__":
     test_q71_dtype_guard()
     test_topk()
@@ -4230,6 +4566,7 @@ if __name__ == "__main__":
     test_pcache_skips_static_weights()
     test_compiled_executor_nonarray_outputs()
     test_gelu_backward()
+    test_activation_backwards()
     test_tanh_backward()
     test_comparisons()
     test_linear()
@@ -4252,6 +4589,7 @@ if __name__ == "__main__":
     test_sum_aot_dim_input()
     test_bmm_matmul()
     test_blas_accum()
+    test_im2col_col2im()
     test_meshgrid()
     test_group_norm()
     test_where_masked_fill()
@@ -4286,6 +4624,7 @@ if __name__ == "__main__":
     test_pad_family()
     test_pixel_onehot()
     test_scatter_family()
+    test_embedding_bag_misc_family()
     test_linalg_fft_internal_family()
     print("ALL PASS")
 
