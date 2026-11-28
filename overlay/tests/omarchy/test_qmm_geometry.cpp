@@ -500,15 +500,19 @@ int main(int argc, char** argv) {
         mlx::core::omarchy::qmm_resnorm_vec4_default("Apple M1 Max (G13C C0)", 2560u) ||
         mlx::core::omarchy::qmm_resnorm_vec4_default("Apple M1 Max (G13C C0)", 2048u) ||
         !mlx::core::omarchy::qmm_resnorm_vec4_default("Apple M2 Max (G14C B1)", 2048u) ||
+        !mlx::core::omarchy::qmm_resnorm_vec4_default("Apple M2 Max (G14C B1)", 4096u) ||
+        mlx::core::omarchy::qmm_resnorm_vec4_default("Apple M2 Max (G14C B1)", 2560u) ||
         mlx::core::omarchy::qmm_resnorm_vec4_default("llvmpipe (LLVM 15.0.6, 256 bits)", 4096u)) {
-      std::cout << "FAIL: qmm_resnorm_vec4_default width-aware G13C check\n";
+      std::cout << "FAIL: qmm_resnorm_vec4_default width-aware G13C/G14C check\n";
       ++failures;
     }
     if (!mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M1 Max (G13C C0)", 4096u) ||
         mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M1 Max (G13C C0)", 2560u) ||
         mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M1 (G13G B1)", 4096u) ||
-        !mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M2 Max (G14C B1)", 2048u)) {
-      std::cout << "FAIL: qmm_resnorm_r2s32_default width-aware G13C check\n";
+        !mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M2 Max (G14C B1)", 2048u) ||
+        !mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M2 Max (G14C B1)", 4096u) ||
+        mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M2 Max (G14C B1)", 2560u)) {
+      std::cout << "FAIL: qmm_resnorm_r2s32_default width-aware G13C/G14C check\n";
       ++failures;
     }
     if (!mlx::core::omarchy::qmm_resnorm_d4096_midsb_default_part("Apple M1 Max (G13C C0)") ||
