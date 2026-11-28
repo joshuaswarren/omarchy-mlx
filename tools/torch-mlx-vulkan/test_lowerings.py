@@ -3362,6 +3362,40 @@ def test_linalg_extras():
           torch.ops.aten.linalg_pinv(sym, 1e-7, True), tol=1e-4, name="pinv herm")
     close(run_aten(torch.ops.aten.linalg_matrix_rank.default, (a34,), {"tol": 0.1}),
           torch.ops.aten.linalg_matrix_rank(a34, 0.1), name="matrix_rank")
+
+    # --- failure contracts: singular / non-PD inputs (torch raises or
+    # reports info>0; the lowering must not return silent garbage) ------
+    sing = torch.tensor([[1., 2.], [2., 4.]])
+    for target, args in [
+        (torch.ops.aten.linalg_inv.default, (sing,)),
+        (torch.ops.aten.linalg_cholesky.default,
+         (torch.tensor([[1., 2.], [2., 1.]]),)),
+        (torch.ops.aten.linalg_solve.default, (sing, torch.eye(2))),
+    ]:
+        try:
+            run_aten(target, args)
+            assert False, f"{target} on bad input did not raise"
+        except AssertionError:
+            raise
+        except Exception:
+            pass  # torch's LinAlgError/RuntimeError via the CPU fallback
+    for target, args, want in [
+        (torch.ops.aten.linalg_inv_ex.default, (sing,), 2),
+        (torch.ops.aten.linalg_cholesky_ex.default,
+         (torch.tensor([[1., 2.], [2., 1.]]),), 2),
+        (torch.ops.aten.linalg_solve_ex.default, (sing, torch.eye(2)), 2),
+    ]:
+        _out, info = run_aten(target, args)
+        ti = target(*args)[-1]
+        assert int(np.array(info)) == want == int(ti), (target, np.array(info), ti)
+    # per-matrix rcond cutoff in pinv (batch with very different scales)
+    bpin = torch.stack([torch.diag(torch.tensor([1., 1e-3])),
+                        torch.diag(torch.tensor([1e3, 1.]))])
+    close(run_aten(torch.ops.aten.linalg_pinv.default, (bpin,), {"rcond": 1e-2}),
+          torch.ops.aten.linalg_pinv(bpin, 1e-2), name="pinv batched rcond")
+    close(run_aten(torch.ops.aten.linalg_pinv.default, (bpin,),
+                   {"rcond": 1e-2, "hermitian": True}),
+          torch.ops.aten.linalg_pinv(bpin, 1e-2, True), name="pinv batched herm")
     print("test_linalg_extras PASS")
 def test_loss_extras():
     # PT-AL-loss: elementwise/margin losses; mean divides by numel even

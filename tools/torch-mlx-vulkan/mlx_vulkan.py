@@ -2234,9 +2234,29 @@ def _linalg_lu_factor_ex(a, pivot=True, check_errors=False):
     return (lu, piv + 1, info)  # aten pivots are 1-based
 
 
+def _first_bad_info(bad):
+    # aten info contract: 1-based index of the first failing pivot per
+    # matrix, 0 when the whole batch decomposed cleanly.
+    idx = mx.argmax(bad.astype(mx.int32), axis=-1) + 1
+    return mx.where(mx.any(bad, axis=-1), idx, mx.zeros_like(idx)).astype(mx.int32)
+
+
+def _lu_sing_mask(a):
+    # an exact-zero U pivot marks a singular input, per batch element.
+    lu, _piv = mx.linalg.lu_factor(_mx(a))
+    return mx.diagonal(lu, axis1=-2, axis2=-1) == 0
+
+
+def _linalg_inv(a):
+    a = _mx(a)
+    if bool(np.array(mx.any(_lu_sing_mask(a))).item()):
+        return _raise("linalg_inv singular")  # torch raises _LinAlgError
+    return mx.linalg.inv(a)
+
+
 def _linalg_inv_ex(a, check_errors=False):
     a = _mx(a)
-    return (mx.linalg.inv(a), mx.zeros(a.shape[:-2], dtype=mx.int32))
+    return (mx.linalg.inv(a), _first_bad_info(_lu_sing_mask(a)))
 
 
 def _linalg_solve_tri(a, b, upper, left=True, unitriangular=False):
@@ -2269,10 +2289,42 @@ def _matrix_exp(a):
     return e
 
 
+def _chol_bad(l):
+    # a non-positive or NaN factor diagonal marks a non-PD input; the
+    # first bad position is aten's info (1-based, via _first_bad_info).
+    return ~(mx.diagonal(l, axis1=-2, axis2=-1) > 0)
+
+
+def _linalg_cholesky(a, upper=False):
+    l = mx.linalg.cholesky(_mx(a), upper=upper)
+    if bool(np.array(mx.any(_chol_bad(l))).item()):
+        return _raise("linalg_cholesky not positive-definite")
+    return l
+
+
 def _linalg_cholesky_ex(a, upper=False, check_errors=False):
-    a = _mx(a)
-    return (mx.linalg.cholesky(a, upper=upper),
-            mx.zeros(a.shape[:-2], dtype=mx.int32))
+    l = mx.linalg.cholesky(_mx(a), upper=upper)
+    return (l, _first_bad_info(_chol_bad(l)))
+
+
+def _linalg_solve(A, B, left=True):
+    A = _mx(A)
+    if bool(np.array(mx.any(_lu_sing_mask(A))).item()):
+        return _raise("linalg_solve singular")
+    if left:
+        return mx.linalg.solve(A, _mx(B))
+    return mx.swapaxes(mx.linalg.solve(
+        mx.swapaxes(A, -1, -2), mx.swapaxes(_mx(B), -1, -2)), -1, -2)
+
+
+def _linalg_solve_ex(A, B, left=True, check_errors=False):
+    A = _mx(A)
+    if left:
+        x = mx.linalg.solve(A, _mx(B))
+    else:
+        x = mx.swapaxes(mx.linalg.solve(
+            mx.swapaxes(A, -1, -2), mx.swapaxes(_mx(B), -1, -2)), -1, -2)
+    return (x, _first_bad_info(_lu_sing_mask(A)))
 
 
 def _svd(a, some=True, compute_uv=True):
@@ -2340,12 +2392,12 @@ def _pinv(a, rcond, hermitian=False):
     m, n = a.shape[-2], a.shape[-1]
     if hermitian:
         w, v = mx.linalg.eigh(a)
-        tol = float(rcond) * mx.max(mx.abs(w))
+        tol = float(rcond) * mx.max(mx.abs(w), axis=-1, keepdims=True)
         iw = mx.where(mx.abs(w) > tol, 1.0 / w, mx.zeros_like(w))
         return (v * iw[..., None, :]) @ mx.swapaxes(v, -1, -2)
     u, s, vh = mx.linalg.svd(a)
     k = min(m, n)
-    tol = float(rcond) * mx.max(s)
+    tol = float(rcond) * mx.max(s, axis=-1, keepdims=True)
     is_ = mx.where(s > tol, 1.0 / s, mx.zeros_like(s))
     # pinv = V S+ U^T with the thin k-slices of the full factors
     vk = mx.swapaxes(vh[..., :k, :], -1, -2)
@@ -2358,7 +2410,7 @@ def _matrix_power(a, n):
     if n == 0:
         return mx.broadcast_to(mx.eye(a.shape[-1], dtype=a.dtype), a.shape)
     if n < 0:
-        a, n = mx.linalg.inv(a), -n
+        a, n = _linalg_inv(a), -n
     out = mx.broadcast_to(mx.eye(a.shape[-1], dtype=a.dtype), a.shape)
     while n:
         if n & 1:
@@ -3374,19 +3426,12 @@ _FUNC_SPECS = {
     "linalg_slogdet": lambda a: mx.linalg.slogdet(_mx(a)),
     "matrix_power": _matrix_power,
     "matrix_exp": _matrix_exp,
-    "linalg_solve": lambda A, B, left=True: (
-        mx.linalg.solve(_mx(A), _mx(B)) if left else mx.swapaxes(
-            mx.linalg.solve(mx.swapaxes(_mx(A), -1, -2),
-                            mx.swapaxes(_mx(B), -1, -2)), -1, -2)),
-    "linalg_solve_ex": lambda A, B, left=True, check_errors=False: (
-        mx.linalg.solve(_mx(A), _mx(B)) if left else mx.swapaxes(
-            mx.linalg.solve(mx.swapaxes(_mx(A), -1, -2),
-                            mx.swapaxes(_mx(B), -1, -2)), -1, -2),
-        mx.zeros(_mx(A).shape[:-2], dtype=mx.int32)),
+    "linalg_solve": _linalg_solve,
+    "linalg_solve_ex": _linalg_solve_ex,
     "linalg_det": lambda a: mx.linalg.det(_mx(a)),
     "det": lambda a: mx.linalg.det(_mx(a)),
-    "linalg_inv": lambda a: mx.linalg.inv(_mx(a)),
-    "linalg_cholesky": lambda a, upper=False: mx.linalg.cholesky(_mx(a), upper=upper),
+    "linalg_inv": _linalg_inv,
+    "linalg_cholesky": _linalg_cholesky,
     "linalg_householder_product": _householder,
     "ormqr": _ormqr,
     "lu_solve": _lu_solve,
