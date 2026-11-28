@@ -961,10 +961,10 @@ inline bool qmm_resnorm_vec4_default(const std::string& device_name) {
 // row_length == 2048 or 4096 (where the specialized D2048/D4096 kernels run
 // 32/64 WGs cleanly on 38 cores), keeping D=2560 (Qwen3-4B, which would
 // otherwise launch 40 WGs = 38+2 tail wave on the generic kernel) on
-// R2S8W2VecFast (+10.01% at ctx=512, +8.34% at ctx=2048, bit-exact).
-// G13C enables ResNormVec4 R2S32W2 strictly at row_length == 4096 (64 WGs =
-// 2.00 full waves on 32 cores), keeping D=2560 and D=2048 on R2S8W2VecFast.
-// Pure.
+// geom.resnorm (QmmVecQ4ResNormBF16R2S8W2, 160 WGs: +10.01% at ctx=512, +8.34%
+// at ctx=2048, bit-exact). G13C enables ResNormVec4 R2S32W2 strictly at
+// row_length == 4096 (64 WGs = 2.00 full waves on 32 cores), keeping D=2560
+// and D=2048 on R2S8W2VecFast. Pure.
 inline bool qmm_resnorm_vec4_default(
     const std::string& device_name,
     uint32_t row_length) {
