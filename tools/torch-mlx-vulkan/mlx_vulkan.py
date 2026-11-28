@@ -1284,6 +1284,70 @@ def _fused_rms_norm(x, normalized_shape, w, eps):
     if w is not None:
         out = out * _mx(w)
     return out, rstd
+def _unfold_impl(a, dim, size, step):
+    a = _mx(a)
+    dim = dim % a.ndim
+    n = a.shape[dim]
+    nwin = (n - size) // step + 1
+    if nwin <= 0:
+        return _raise("unfold range")
+    y = mx.moveaxis(a, dim, -1)
+    idx = (mx.arange(nwin)[:, None] * step + mx.arange(size)[None, :])
+    g = mx.take(y, idx.reshape(-1), axis=-1).reshape(*y.shape[:-1], nwin, size)
+    # window count axis belongs at the unfolded dim position, size last
+    g = mx.moveaxis(g, -2, dim if dim < g.ndim - 2 else -2)
+    return g
+
+def _masked_select(a, mask):
+    x, m = _mx(a), _mx(mask)
+    m = mx.broadcast_to(m.astype(mx.int32), x.shape)
+    flat = mx.arange(x.size)
+    key = (1 - m.reshape(-1)) * x.size + flat
+    k = int(mx.sum(m.reshape(-1)).item())
+    sel = mx.argsort(key)[:k]
+    return x.reshape(-1)[sel]
+
+def _nonzero(a):
+    x = _mx(a)
+    flat = mx.arange(x.size)
+    keep = (x.reshape(-1) != 0).astype(mx.int32)
+    key = (1 - keep) * x.size + flat
+    k = int(mx.sum(keep).item())
+    sel = mx.argsort(key)[:k]
+    if x.ndim == 1:
+        return sel.reshape(-1, 1)
+    strides = []
+    acc = 1
+    for d in reversed(x.shape[1:]):
+        acc *= d
+        strides.append(acc)
+    strides.append(1)
+    strides = strides[-x.ndim:] if len(strides) > x.ndim else strides
+    cols = [sel]
+    rem = sel
+    out_cols = []
+    acc = x.size
+    for d in x.shape:
+        acc //= d
+        out_cols.append(rem // acc)
+        rem = rem % acc
+    return mx.stack(out_cols, axis=1)
+
+def _nonzero_numpy(a):
+    x = _mx(a)
+    flat = mx.arange(x.size)
+    keep = (x.reshape(-1) != 0).astype(mx.int32)
+    key = (1 - keep) * x.size + flat
+    k = int(mx.sum(keep).item())
+    sel = mx.argsort(key)[:k]
+    rem = sel
+    acc = x.size
+    cols = []
+    for d in x.shape:
+        acc //= d
+        cols.append(rem // acc)
+        rem = rem % acc
+    return cols
 
 
 def _nll_loss_backward(gout, a, target, weight, reduction, ignore_index, tw):
@@ -4831,6 +4895,23 @@ _FUNC_SPECS = {
     "_fused_rms_norm": _fused_rms_norm,
     "log_sigmoid_forward": _log_sigmoid_forward,
     "multilabel_margin_loss_forward": _mlm_forward,
+    "unfold": lambda a, dimension, size, step, **k:
+        _unfold_impl(a, int(dimension), int(size), int(step)),
+    "unfold_copy": lambda a, dimension, size, step, **k:
+        _unfold_impl(a, int(dimension), int(size), int(step)),
+    "copy": lambda a, src, non_blocking=False, **k:
+        _mx(src).astype(_mx(a).dtype),
+    "to_dense": lambda a, dtype=None, **k:
+        _mx(a) if dtype is None else _mx(a).astype(dtype),
+    "zero": lambda a, **k: mx.zeros_like(_mx(a)),
+    "trunc": lambda a, **k: mx.trunc(_mx(a)),
+    "masked_select": _masked_select,
+    "nonzero": _nonzero,
+    "nonzero_numpy": _nonzero_numpy,
+    "view_as_real": lambda a, **k:
+        mx.stack([_mx(a).real, _mx(a).imag], axis=-1),
+    "view_as_complex": lambda a, **k:
+        _mx(a)[..., 0] + _mx(a)[..., 1] * 1j,
     "gelu_backward": _gelu_backward,
     "group_norm": _group_norm,
     "interpolate": _interpolate,
