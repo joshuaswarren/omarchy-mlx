@@ -296,6 +296,30 @@ layout(set = 0, binding = B + 4, std430) QMM_VEC_SUM_ACCESS buffer Sum##I { \
 QMM_VEC_MULTI_WEIGHT_3M(0, 1)
 QMM_VEC_MULTI_WEIGHT_3M(1, 6)
 QMM_VEC_MULTI_WEIGHT_3M(2, 11)
+#elif defined(QMM_MULTI_4M_PLAIN)
+#if defined(QMM_VEC_TOKENS)
+#error "QMM_MULTI_4M_PLAIN is only supported for single-token QMM_VEC_MULTI"
+#endif
+// 4-member plain trimmed multi-weight layout (17 bindings: x + 4x4).
+// Host guarantees members.size() == 4, !any_epilogue, !any_out_view,
+// !any_sum_window, !swiglu.
+#define QMM_VEC_MULTI_WEIGHT_4M(I, B) \
+layout(set = 0, binding = B, std430) readonly buffer InputW##I { \
+  WVEC_T values[]; \
+} input_w##I; \
+layout(set = 0, binding = B + 1, std430) readonly buffer Scales##I { \
+  STORAGE_TYPE values[]; \
+} scales##I; \
+layout(set = 0, binding = B + 2, std430) readonly buffer Biases##I { \
+  STORAGE_TYPE values[]; \
+} biases##I; \
+layout(set = 0, binding = B + 3, std430) QMM_VEC_OUTPUT_ACCESS buffer Output##I { \
+  STORAGE_TYPE values[]; \
+} output##I;
+QMM_VEC_MULTI_WEIGHT_4M(0, 1)
+QMM_VEC_MULTI_WEIGHT_4M(1, 5)
+QMM_VEC_MULTI_WEIGHT_4M(2, 9)
+QMM_VEC_MULTI_WEIGHT_4M(3, 13)
 #else
 #define QMM_VEC_MULTI_WEIGHT(I, B) \
 layout(set = 0, binding = B, std430) readonly buffer InputW##I { \
@@ -492,7 +516,9 @@ layout(set = 0, binding = 12, std430) writeonly buffer OutgateMul {
 } outgate_mul;
 #endif
 shared uint s_resnorm_is_last;
-#if defined(QMM_RESNORM_D2560_S10)
+#if defined(QMM_RESNORM_D4096_512T)
+shared float s_resnorm_partial[16u];
+#elif defined(QMM_RESNORM_D2560_S10)
 shared float s_resnorm_partial[10u];
 #else
 shared float s_resnorm_partial[8u];
@@ -1524,6 +1550,10 @@ uint q6_at(uint e, uint c0, uint c1, uint c2) {
         (column % params.matrix_m); \
     sum##I.values[sum_column] = STORE_VALUE(rounded); \
   } \
+}
+#elif defined(QMM_MULTI_4M_PLAIN)
+#define Q4_MULTI_STORE(I, rounded) { \
+  output##I.values[column] = STORE_VALUE(rounded); \
 }
 #else
 #define Q4_MULTI_STORE(I, rounded) { \
@@ -2583,7 +2613,9 @@ void main() {
   // once from coherent sum0_v4, keeps the packed bf16 bits in registers across
   // the reduction barriers (eliminating the second coherent read), loads
   // norm_weight_v4 once, and writes norm_output_v4 as 128-bit uvec4 stores.
-  // Bit-identical to fast_norm_apple.comp; barriers are workgroup-uniform.
+  // Bit-identical to fast_norm_apple.comp on the 256-thread path; when
+  // QMM_RESNORM_D4096_512T is enabled, uses its own 16-subgroup (512t x 8-elem)
+  // reduction tree (cf. fast_norm_apple.comp:15-16). Barriers are workgroup-uniform.
 #if defined(QMM_RESNORM_D2048)
   if (row_length == 2048u &&
       params.lhs_size != 1u && (params.rhs_offset & 7u) == 0u) {
@@ -2654,6 +2686,55 @@ void main() {
       }
       return;
     } else {
+#if defined(QMM_RESNORM_D4096_512T)
+      {
+        // G13C-gated 16-subgroup (512-thread) contiguous 1-uvec4/thread RMSNorm
+        // epilogue for D=4096 (n_v4 == 512): doubles epilogue parallelism and
+        // drops sv1/wv1/o1 registers + stride-2 loads vs the 256-thread path.
+        uvec4 sv0 = uvec4(0u);
+        uvec4 wv0 = uvec4(0u);
+        if (lane < 512u) {
+          sv0 = sum0_v4.values[lane];
+          wv0 = norm_weight_v4.values[nw_base + lane];
+          float a0 = uintBitsToFloat((sv0.x & 0xFFFFu) << 16u);
+          float a1 = uintBitsToFloat(sv0.x & 0xFFFF0000u);
+          float a2 = uintBitsToFloat((sv0.y & 0xFFFFu) << 16u);
+          float a3 = uintBitsToFloat(sv0.y & 0xFFFF0000u);
+          float a4 = uintBitsToFloat((sv0.z & 0xFFFFu) << 16u);
+          float a5 = uintBitsToFloat(sv0.z & 0xFFFF0000u);
+          float a6 = uintBitsToFloat((sv0.w & 0xFFFFu) << 16u);
+          float a7 = uintBitsToFloat(sv0.w & 0xFFFF0000u);
+          reg_sq += a0 * a0; reg_sq += a1 * a1; reg_sq += a2 * a2; reg_sq += a3 * a3;
+          reg_sq += a4 * a4; reg_sq += a5 * a5; reg_sq += a6 * a6; reg_sq += a7 * a7;
+          float sub_partial = subgroupAdd(reg_sq);
+          if (sub_lane == 0u) {
+            s_resnorm_partial[sub_id] = sub_partial;
+          }
+        }
+        barrier();
+        if (lane < 512u) {
+          float v = (sub_lane < 16u) ? s_resnorm_partial[sub_lane] : 0.0;
+          float total_sq = subgroupAdd(v);
+          float mean_square = total_sq / 4096.0;
+          float norm = inversesqrt(mean_square + eps);
+          #define RN4S16_PACK_PAIR(sv_w, wv_w, out_u) { \
+            precise float _nw0 = norm * uintBitsToFloat(((wv_w) & 0xFFFFu) << 16u); \
+            precise float _nw1 = norm * uintBitsToFloat((wv_w) & 0xFFFF0000u); \
+            precise float _r0 = uintBitsToFloat(((sv_w) & 0xFFFFu) << 16u) * _nw0; \
+            precise float _r1 = uintBitsToFloat((sv_w) & 0xFFFF0000u) * _nw1; \
+            (out_u) = uint(STORE_VALUE(_r0)) | (uint(STORE_VALUE(_r1)) << 16u); \
+          }
+          uvec4 o0;
+          RN4S16_PACK_PAIR(sv0.x, wv0.x, o0.x)
+          RN4S16_PACK_PAIR(sv0.y, wv0.y, o0.y)
+          RN4S16_PACK_PAIR(sv0.z, wv0.z, o0.z)
+          RN4S16_PACK_PAIR(sv0.w, wv0.w, o0.w)
+          #undef RN4S16_PACK_PAIR
+          norm_output_v4.values[lane] = o0;
+        }
+        return;
+      }
+#endif
       uvec4 sv0 = uvec4(0u);
       uvec4 sv1 = uvec4(0u);
 #ifdef QMM_RESNORM_EPI_HOIST
