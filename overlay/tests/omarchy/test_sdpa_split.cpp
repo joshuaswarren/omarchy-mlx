@@ -783,8 +783,8 @@ TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and
   CHECK(!omarchy::sdpa_online_default("Apple M1 (G13G B1)", 2305u, 128));
   CHECK(!omarchy::sdpa_online_default("Apple M1 (G13G B1)", 512u, 256));
   CHECK(omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 512u, 128));
-  CHECK(omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 1024u, 128));
-  CHECK(!omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 1025u, 128));
+  CHECK(omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 8448u, 128));
+  CHECK(!omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 8449u, 128));
   CHECK(omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 512u, 256));
   CHECK(omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 1024u, 256));
   CHECK(!omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 1025u, 256));
