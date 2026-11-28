@@ -1356,12 +1356,14 @@ def _index_put(self, indices, values, accumulate=False):
     return out_flat.reshape(a.shape).astype(a.dtype)
 
 
-def _index_dim_ctx(self, dim, index, source=None):
+def _index_dim_ctx(self, dim, index, source=None, wrap_neg=False):
     """Shared contract for the dim-scoped index siblings (index_add /
     index_copy / index_fill): one 1-D index tensor along a resolved dim,
-    negative indices wrap, out-of-range refuses, source rank/shape match
-    self with dim sized to index.numel(). Returns (a, dim, idx, n,
-    outer, inner). Raises via _raise (the executor's torch fallback)."""
+    out-of-range refuses, source rank/shape/dtype match self with dim
+    sized to index.numel(). wrap_neg marks the ops whose torch contract
+    wraps negatives (index_fill); index_add/index_copy refuse them.
+    Returns (a, dim, idx, n, outer, inner). Raises via _raise (the
+    executor's torch fallback)."""
     a = _mx(self)
     if a.ndim == 0:
         return _raise("aten.index op: 0-dim self")
@@ -1380,17 +1382,25 @@ def _index_dim_ctx(self, dim, index, source=None):
         dim += a.ndim
     if not 0 <= dim < a.ndim:
         return _raise("aten.index op: dim out of range")
-    idx = _mx(index[0]).reshape(-1).astype(mx.int32)
+    idx = _mx(index[0]).reshape(-1)
+    if not mx.issubdtype(idx.dtype, mx.integer):
+        # float indices would truncate silently in the int32 cast; torch
+        # requires int32/int64 index dtypes
+        return _raise("aten.index op: non-integral index dtype")
+    idx = idx.astype(mx.int32)
     n = int(idx.shape[0])
     if source is not None:
         src = _mx(source)
+        if isinstance(src, mx.array) and src.dtype != a.dtype:
+            return _raise("aten.index op: source dtype must match self")
         if src.ndim != a.ndim:
             return _raise("aten.index op: source rank must match self")
         want = tuple(a.shape[:dim]) + (n,) + tuple(a.shape[dim + 1:])
         if tuple(src.shape) != want:
             return _raise(
                 f"aten.index op: source shape {tuple(src.shape)} != {want}")
-    idx = idx + a.shape[dim] * (idx < 0)  # negative indices wrap, like torch
+    if wrap_neg:
+        idx = idx + a.shape[dim] * (idx < 0)  # index_fill wraps, like torch
     if bool(((idx < 0) | (idx >= a.shape[dim])).any().item()):
         return _raise("aten.index op: index out of range")
     outer = int(np.prod(a.shape[:dim])) if dim else 1
@@ -1417,13 +1427,19 @@ def _index_add(self, dim, index, source, alpha=1):
     vals = src.reshape(outer, n, inner).astype(rt)
     if alpha != 1:
         vals = vals * alpha
+    if _is_integral_dtype(rt):
+        # exact integer accumulation: scatter-add in the value dtype
+        # (the f32 matmul drops low bits above 2**24)
+        flat = a.astype(rt).reshape(-1)
+        lin = (mx.arange(outer)[:, None, None] * (a.shape[dim] * inner)
+               + idx[None, :, None] * inner
+               + mx.arange(inner)[None, None, :]).reshape(-1)
+        out = flat.at[lin].add(vals.reshape(-1))
+        return out.reshape(a.shape).astype(a.dtype)
     # slots x n mask @ n x inner = the per-slot accumulated contribution
     # (each match contributes exactly once; the sum is order-free up to
     # the matmul's own reduction order)
     mask = (idx[None, :] == mx.arange(a.shape[dim], dtype=mx.int32)[:, None])
-    # the batched matmul runs in float32: exact for integral values
-    # through 2**24, which every realistic index_add carries; float
-    # dtypes keep their own promotion through rt above
     contrib = (mask.astype(mx.float32)[None, :, :]
                @ vals.astype(mx.float32)).astype(vals.dtype)
     return (a.astype(rt) + contrib.reshape(a.shape)).astype(a.dtype)
@@ -1448,7 +1464,8 @@ def _index_copy(self, dim, index, source):
 def _index_fill(self, dim, index, value):
     """aten.index_fill(self, dim, index, value): broadcast a scalar (or
     0-dim tensor) into the indexed dim slots, everything else unchanged."""
-    a, dim, idx, _n, outer, inner = _index_dim_ctx(self, dim, index)
+    a, dim, idx, _n, outer, inner = _index_dim_ctx(self, dim, index,
+                                                   wrap_neg=True)
     if isinstance(value, (tuple, list)) or (
             hasattr(value, "ndim") and getattr(_mx(value), "size", 1) != 1):
         return _raise("aten.index_fill: value must be a scalar")
@@ -4135,7 +4152,6 @@ ATEN_TABLE = {name: f for name, f in _FUNC_SPECS.items()}
 ATEN_TABLE["aten.rsub.Scalar"] = _FUNC_SPECS["rsub"]
 ATEN_TABLE["aten.rsub.Tensor"] = _FUNC_SPECS["rsub"]
 ATEN_TABLE["aten.index_put"] = _FUNC_SPECS["index_put"]
-ATEN_TABLE["aten.index_put.Tensor"] = _FUNC_SPECS["index_put"]
 ATEN_TABLE["aten.index_put_"] = _FUNC_SPECS["index_put_"]
 ATEN_TABLE["aten.index_add"] = _FUNC_SPECS["index_add"]
 ATEN_TABLE["aten.index_add_"] = _FUNC_SPECS["index_add_"]

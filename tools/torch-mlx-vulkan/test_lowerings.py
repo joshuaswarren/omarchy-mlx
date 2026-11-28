@@ -4058,13 +4058,37 @@ def test_index_add():
     assert _np(m2)[0, 2] == 2.0 and _np(m2)[0, 0] == 4.0
     assert _np(m2)[1, 2] == 6.0 and _np(m2)[1, 0] == 8.0
     # torch's index_add refuses negative indices (no wrap): defer likewise
+    # (correctly-shaped source so the pin hits the negative path)
     try:
         mlx_vulkan.ATEN_TABLE["aten.index_add"](mx.array(x2), 1,
                                                 torch.tensor([-1]),
-                                                torch.tensor([[1.0]]))
+                                                torch.ones(2, 1))
         raise AssertionError("negative index_add must defer")
     except NotImplementedError:
         pass
+    # float index tensors defer (torch requires int32/int64; the int32
+    # cast would silently truncate)
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_add"](mx.array(x), 0,
+                                                torch.tensor([0.9]),
+                                                torch.tensor([1.0]))
+        raise AssertionError("float index must defer")
+    except NotImplementedError:
+        pass
+    # dtype-mismatched source defers (torch requires same scalar type)
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_add"](mx.array(xi), 0, idx,
+                                                torch.ones(3,
+                                                           dtype=torch.float32))
+        raise AssertionError("dtype-mismatched source must defer")
+    except NotImplementedError:
+        pass
+    # int64 accumulation is exact above 2**24 (scatter path, not f32 matmul)
+    big = torch.zeros(5, dtype=torch.int64)
+    vb = torch.tensor([2**25 + 1, 2**25 + 3, 7], dtype=torch.int64)
+    mb = mlx_vulkan.ATEN_TABLE["aten.index_add"](mx.array(big), 0, idx, vb)
+    rb = torch.ops.aten.index_add(big, 0, idx, vb)
+    assert np.array_equal(_np(mb), rb.numpy()), (_np(mb), rb.numpy())
     # out-of-range refuses (zero CPU fallback on the happy path only)
     try:
         mlx_vulkan.ATEN_TABLE["aten.index_add"](mx.array(x), 0,
