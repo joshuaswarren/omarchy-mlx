@@ -545,6 +545,84 @@ def _embedding_dense_backward(go, idx, num_weights, padding_idx,
     return out
 
 
+def _ebag_dense_backward(go, idx, o2b, bs, mi, num_weights,
+                         scale_grad_by_freq, mode, psw, pidx):
+    # aten._embedding_bag_dense_backward: scatter grad rows back to weight
+    # rows. sum/mean: each index position j adds its bag's row of go
+    # (scaled by 1/bag_size for mean, by per_sample_weights when given);
+    # max: mi is (bags, dim) argmax weight rows, go[b,c] -> grad[mi[b,c], c].
+    g = _mx(go).astype(mx.float32)
+    nw, dim = int(num_weights), g.shape[-1]
+    if mode == 2:
+        m = _mx(mi).astype(mx.int32)
+        cols = mx.arange(dim, dtype=mx.int32).reshape(1, -1)
+        flat = mx.zeros((nw * dim,), dtype=mx.float32).at[
+            (m * dim + cols).reshape(-1)].add(g.reshape(-1))
+        out = flat.reshape(nw, dim)
+    else:
+        ii = _mx(idx).astype(mx.int32).reshape(-1)
+        b = _mx(o2b).astype(mx.int32).reshape(-1)
+        contrib = g[b]
+        if mode == 1:
+            contrib = contrib / mx.maximum(
+                _mx(bs).astype(mx.float32)[b], 1.0)[:, None]
+        if psw is not None:
+            contrib = contrib * _mx(psw).astype(mx.float32).reshape(-1)[:, None]
+        out = mx.zeros((nw, dim), dtype=mx.float32).at[ii].add(contrib)
+        if scale_grad_by_freq:
+            c = mx.zeros((nw,), dtype=mx.int32).at[ii].add(
+                mx.ones(ii.shape, dtype=mx.int32))
+            out = out / mx.maximum(c.astype(mx.float32), 1.0)[:, None]
+    if pidx >= 0:
+        out = mx.where((mx.arange(nw) != pidx)[:, None], out, 0.0)
+    return out.astype(_mx(go).dtype)
+
+
+def _embedding_bag_dense_backward(go, idx, o2b, bs, mi, num_weights,
+                                  scale_grad_by_freq, mode, psw,
+                                  padding_idx=-1):
+    return _ebag_dense_backward(go, idx, o2b, bs, mi, num_weights,
+                                scale_grad_by_freq, mode, psw,
+                                padding_idx)
+
+
+def _embedding_bag_backward(go, idx, off, o2b, bs, mi, num_weights,
+                            scale_grad_by_freq, mode, sparse, psw,
+                            padding_idx=-1):
+    if sparse:
+        return _raise("sparse embedding_bag backward")
+    o = _mx(o2b)
+    if o.size != _mx(idx).size and mode != 2:
+        # forward returned no offset2bag (mode sum without padding_idx):
+        # recompute bag ids from offsets. Positions past the last offset
+        # boundary were dropped by the forward — send them to a sink bag
+        # appended as an extra all-zero row of go so they contribute nothing.
+        j = mx.arange(_mx(idx).size)
+        b = mx.sum((j[None, :] >= _mx(off).astype(mx.int32)[:, None]).astype(
+            mx.int32), axis=0) - 1
+        g = _mx(go)
+        sink = g.shape[0]
+        o2b = mx.where(b < sink, b, sink)
+        go = mx.concatenate(
+            [g, mx.zeros((1, g.shape[-1]), dtype=g.dtype)], axis=0)
+    return _ebag_dense_backward(go, idx, o2b, bs, mi, num_weights,
+                                scale_grad_by_freq, mode, psw,
+                                padding_idx)
+
+
+def _embedding_bag_psw_backward(go, w, idx, off, o2b, mode, padding_idx=-1):
+    # grad wrt per_sample_weights[j] = <go[o2b[j]], w[idx[j]]>.
+    if mode != 0:
+        return _raise("per_sample_weights backward only in sum mode")
+    g, wd = _mx(go).astype(mx.float32), _mx(w).astype(mx.float32)
+    b = _mx(o2b).astype(mx.int32).reshape(-1)
+    ii = _mx(idx).astype(mx.int32).reshape(-1)
+    out = mx.sum(g[b] * wd[ii], axis=-1)
+    if padding_idx >= 0:
+        out = mx.where(ii == padding_idx, 0.0, out)
+    return out.astype(_mx(w).dtype)
+
+
 def _sdpa_bias(q, k, is_causal=False, attn_mask=None, causal_off=0):
     # additive scores bias shared by the flash-cpu/efficient lowerings: an
     # explicit attn_mask wins over is_causal; bool masks mean keep/drop.
@@ -3781,6 +3859,9 @@ _FUNC_SPECS = {
     "_scaled_dot_product_flash_attention_for_cpu": _sdpa_flash_cpu,
     "_scaled_dot_product_flash_attention_for_cpu_backward": _sdpa_flash_cpu_bwd,
     "embedding_dense_backward": _embedding_dense_backward,
+    "_embedding_bag_dense_backward": _embedding_bag_dense_backward,
+    "_embedding_bag_backward": _embedding_bag_backward,
+    "_embedding_bag_per_sample_weights_backward": _embedding_bag_psw_backward,
     "slice_backward": _slice_backward,
     "silu_backward": _silu_backward,
     "silu": lambda a, inplace=False: a * mx.sigmoid(a),
