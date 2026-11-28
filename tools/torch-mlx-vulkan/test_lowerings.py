@@ -4062,6 +4062,21 @@ def test_index_put():
         raise AssertionError("accumulate=True must defer, not compute")
     except NotImplementedError:
         pass
+    # float index tensor defers (torch refuses non-integral indices; the
+    # int32 cast would silently truncate 0.9 -> 0)
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_put"](
+            mx.array(x), (torch.tensor([0.9]),), torch.tensor([1.0]))
+        raise AssertionError("float index must defer, not compute")
+    except NotImplementedError:
+        pass
+    # float values into an int64 self defers (torch requires dtype match)
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_put"](
+            mx.array(xi), (idx,), torch.tensor([1.5, 2.5]))
+        raise AssertionError("float values into int self must defer")
+    except NotImplementedError:
+        pass
 
     # duplicate indices keep the last write, not the sum
     dup = torch.tensor([2, 2, 2])
