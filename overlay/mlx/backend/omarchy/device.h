@@ -1026,6 +1026,22 @@ inline bool qmm_g13c_multi_3m_r2s32_default_part(
   return device_name.find("G13C") != std::string::npos;
 }
 
+// G13C-gated 480-thread (30 cols/WG) 17-binding 4-member plain Multi decode
+// kernel (QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M): strips unused
+// addend/sum/outgate/view bindings and CFG for 4-member plain groups whose
+// 30-col wave-column cost beats 32-col R2S16W2 on 32 cores (e.g. Qwen3.5-9B
+// GDN [8192,4096,32,32]: 415 WGs = 13 waves x 30 cols = 390 vs 386 WGs = 13
+// waves x 32 cols = 416, eliminating the 2-WG / 30-idle-core tail wave).
+// 0-ULP bit-identical. Default on G13C; MLX_OMARCHY_MULTI_4M_R2S15=0/1 overrides.
+// Pure.
+inline bool qmm_g13c_multi_4m_r2s15_default_part(
+    const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_MULTI_4M_R2S15")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G13C") != std::string::npos;
+}
+
 // G13C-gated 512-thread (32 cols/WG) dedicated SwiGLU decode kernel
 // (QmmVecQ4SwigluBF16R2S16W2Fast): enabled strictly when N is a multiple of
 // 1024 (32 cols/WG x 32 cores = exact full waves with zero tail-wave cliff,
@@ -1040,6 +1056,21 @@ inline bool qmm_swiglu_r2s16_default_part(
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G13C") != std::string::npos && (n % 1024u) == 0u;
+}
+
+// G13C-gated 608-thread (38 cols/WG) dedicated SwiGLU decode kernel
+// (QmmVecQ4SwigluBF16R2S19W2Fast): enabled strictly when N is a multiple of
+// 1216 (38 cols/WG x 32 cores = exact full waves, matching Qwen3-4B N=9728 at
+// 256 WGs = 8.00 waves and cutting X L1 reads 2.375x vs R2S8W2Fast).
+// 0-ULP bit-identical. Default on G13C for N % 1216 == 0;
+// MLX_OMARCHY_SWIGLU_R2S19=0/1 overrides. Pure.
+inline bool qmm_swiglu_r2s19_default_part(
+    const std::string& device_name,
+    uint32_t n) {
+  if (const char* env = std::getenv("MLX_OMARCHY_SWIGLU_R2S19")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G13C") != std::string::npos && (n % 1216u) == 0u;
 }
 
 // G13C-gated 512-thread (32 cols/WG) large-vocab lm_head Q4 word decode kernel
