@@ -2042,15 +2042,6 @@ def _cummin(a, dim, **k):
     return _cum_scan_extremum(a, dim, mx.cummin, False)
 
 
-def _trace(a):
-    """aten.trace parity: sum of the main-diagonal via the batched diagonal."""
-    x = _mx(a)
-    if x.ndim < 2:
-        raise ValueError("trace() requires a tensor with at least 2 dimensions")
-    if x.ndim > 2:
-        # torch.trace is not batched: only the last two dims form the matrix
-        raise ValueError("trace(): expected a matrix")
-    return mx.sum(mx.diagonal(x, offset=0, axis1=0, axis2=1), axis=-1)
 
 def _topk(a, k, dim=-1, largest=True, sorted=True):
     """torch.topk parity: returns (values, indices) sorted along dim."""
@@ -4880,6 +4871,16 @@ def _block_diag(ts):
         co += m.shape[1]
     return acc
 
+def _trace(a):
+    """aten.trace parity: sum of the main-diagonal via the batched diagonal."""
+    x = _mx(a)
+    if x.ndim < 2:
+        raise ValueError("trace() requires a tensor with at least 2 dimensions")
+    if x.ndim > 2:
+        # torch.trace is not batched: only the last two dims form the matrix
+        raise ValueError("trace(): expected a matrix")
+    return mx.sum(mx.diagonal(x, offset=0, axis1=0, axis2=1), axis=-1)
+
 def _tri_indices(row, col, offset, dtype, lower):
     # static-shape producer: row/col are python ints at lower time, so
     # the index grid is computed eagerly.
@@ -5201,6 +5202,25 @@ def _pad_sequence(seqs, batch_first=False, padding_value=0.0):
                            constant_values=v) for x in xs])
     return out if batch_first else mx.swapaxes(out, 0, 1)
 
+def _fliplr(a):
+    # aten fliplr = self.flip({1}), requires ndim >= 2.
+    a = _mx(a)
+    if a.ndim < 2:
+        return _raise("fliplr dims")
+    return mx.flip(a, axis=1)
+
+def _flipud(a):
+    # aten flipud = self.flip({0}), requires ndim >= 1.
+    a = _mx(a)
+    if a.ndim < 1:
+        return _raise("flipud dims")
+    return mx.flip(a, axis=0)
+
+def _fmod(a, b):
+    # torch.fmod is the C trunc remainder (sign follows the dividend),
+    # not Python floor-mod.
+    a, b = _mx(a), _mx(b)
+    return a - mx.trunc(a / b) * b
 def _l2_clamped(a, dim, eps):
     return mx.maximum(mx.sqrt(mx.sum(mx.square(_mx(a)), axis=dim)), eps)
 
@@ -7231,6 +7251,13 @@ _FUNC_SPECS = {
     "scatter_": lambda a, dim, i, src: _scatter(a, dim, i, src),
     "scatter_add_": lambda a, dim, i, src: _scatter_reduce(
         a, dim, i, src, "sum", True),
+    # the diag/trace index family + elementwise residue (Q-65 slot):
+    # diag/trace/tri_indices/elu/selu/celu/hypot/sinc/scatter_add ship on
+    # main already; this slice adds only lerp, fmod, fliplr, flipud.
+    "lerp": lambda a, b, weight=1.0: _mx(a) + _mx(weight) * (_mx(b) - _mx(a)),
+    "fmod": _fmod,
+    "fliplr": _fliplr,
+    "flipud": _flipud,
     "scaled_dot_product_attention": _sdpa,
     "_scaled_dot_product_efficient_attention": _sdpa_eff,
     "_efficient_attention_forward": _sdpa_eff_fwd,
