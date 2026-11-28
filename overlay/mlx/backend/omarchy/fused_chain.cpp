@@ -1554,6 +1554,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_ONLINE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_FUSED_TRIO"));
   mix_env(omarchy::env_str("MLX_OMARCHY_ROPE_NORM_PAIR"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_NORM_PAIR128"));
   mix_env(omarchy::env_str("MLX_OMARCHY_PROLOGUE_FOLD"));
   mix_env(std::getenv("MLX_OMARCHY_PROLOGUE_NORM"));
 }
