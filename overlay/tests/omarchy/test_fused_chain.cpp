@@ -3685,11 +3685,16 @@ TEST_CASE("fused rmsnorm+rmsnorm pair128 matches solo dispatches bit-exactly") {
     uint64_t fused = counters().vk_compute_dispatches.load() - before;
 
     INFO("shape ", shape, " per_node ", per_node, " fused ", fused);
-    if (fused < per_node) {
-      // The fold fired: exactly one dispatch saved per pair. On devices
-      // or layouts the dispatch refuses, the counts match and this
-      // branch is skipped; bit-exactness below holds either way.
+    if (omarchy::norm_norm_pair_enabled(
+            omarchy::get_command_encoder(stream)
+                .device()
+                .capabilities()
+                .device_name)) {
+      // The device admits the fold and this tape has no other anchor
+      // op: the pair must dispatch, saving exactly one dispatch.
       CHECK_EQ(fused, per_node - 1);
+    } else {
+      CHECK_EQ(fused, per_node);
     }
     for (size_t i = 0; i < baseline.size(); ++i) {
       INFO("output ", i);

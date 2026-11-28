@@ -3067,7 +3067,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   // Prescan gate: every pass below needs an anchor primitive
   // (QuantizedMatmul or Matmul for GEMV groups, SliceUpdate for cache
   // pairs, Sigmoid for swiglu/out-gate plans, fast::RoPE for trio
-  // plans, fast::Quantize for embedding prologue folds). Tapes with none
+  // plans, fast::Quantize for embedding prologue folds, fast::RMSNorm for
+  // norm-norm pairs). Tapes with none
   // of these can fire no plan, so skip the node/use maps and all pattern
   // passes. Set MLX_OMARCHY_NO_FUSION_GATE to restore the unconditional scan.
   if (omarchy::env_str("MLX_OMARCHY_NO_FUSION_GATE") == nullptr) {
@@ -3078,7 +3079,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           is_op(&node, typeid(SliceUpdate)) ||
           is_op(&node, typeid(Sigmoid)) ||
           is_op(&node, typeid(fast::RoPE)) ||
-          is_op(&node, typeid(fast::Quantize))) {
+          is_op(&node, typeid(fast::Quantize)) ||
+          is_op(&node, typeid(fast::RMSNorm))) {
         anchor = true;
         break;
       }
