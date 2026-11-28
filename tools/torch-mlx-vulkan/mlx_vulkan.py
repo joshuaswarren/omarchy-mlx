@@ -3995,7 +3995,6 @@ _FUNC_SPECS = {
     "xlogy": _xlogy, "xlog1py": _xlog1py,
     # aten registers torch.special.xlog1py as special_xlog1py
     "special_xlog1py": _xlog1py,
-<<<<<<< HEAD
     "erfc": lambda a: 1.0 - mx.erf(_mx(a)),
     "erfinv": lambda a: mx.erfinv(_mx(a)),
     "lgamma": _lgamma,
@@ -4004,7 +4003,6 @@ _FUNC_SPECS = {
     "special_entr": _entr,
     "special_ndtr": lambda a: 0.5 * (1.0 + mx.erf(_mx(a) / math.sqrt(2.0))),
     "special_erfcx": _erfcx,
-=======
     "special_chebyshev_polynomial_t": _cheb_t,
     "special_chebyshev_polynomial_u": _cheb_u,
     "special_chebyshev_polynomial_v": _cheb_v,
@@ -4018,7 +4016,6 @@ _FUNC_SPECS = {
     "special_laguerre_polynomial_l": _laguerre,
     "special_legendre_polynomial_p": _legendre,
     "special_spherical_bessel_j0": _sph_j0,
->>>>>>> origin/main
     "sinh": _sinh, "cosh": _cosh,
     "asinh": _asinh, "acosh": _acosh, "atanh": mx.atanh,
     "acos": mx.acos, "asin": mx.asin, "atan": mx.atan, "atan2": _atan2,
