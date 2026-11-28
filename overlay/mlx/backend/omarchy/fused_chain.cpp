@@ -988,6 +988,7 @@ struct EagerFusionState {
     prologue_norm_skip_roles.prepare(tape_size);
     gdn_ba_skip_roles.prepare(tape_size);
     gdn_ba_roles.prepare(tape_size);
+    norm_norm_roles.prepare(tape_size);
   }
 
   // Called when the scope ends and the state returns to the pool: drops
@@ -1001,6 +1002,7 @@ struct EagerFusionState {
     slice_update_pairs.clear();
     rope_pairs.clear();
     add_norm_pairs.clear();
+    norm_norm_pairs.clear();
     rope_norms.clear();
     prologue_folds.clear();
     gdn_ba_folds.clear();
