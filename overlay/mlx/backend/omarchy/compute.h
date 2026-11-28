@@ -1478,6 +1478,10 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M,
   QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M,
   QmmVecQ4SwigluBF16R2S19W2Fast,
+  // Appended to keep profile kernel ids stable: G14C D=2560 upfront 8-load
+  // ResNormVec R2S20W2Fast (640 threads / 20 subgroups / 40 cols/WG = 64 WGs,
+  // exact 1-uvec4/thread epilogue on lanes 0..319).
+  QmmVecQ4ResNormBF16R2S20W2VecUpFast,
   // Paired bf16 RMSNorm for row_length <= 128: lanes 0-127 normalize
   // one row of tensor A, lanes 128-255 the same row of tensor B, in one
   // dispatch bit-identical to two FastRmsNormBF16 calls (the solo
@@ -1485,10 +1489,6 @@ enum class ComputeKernel : uint16_t {
   // half's zeros). Planner pairs two same-shape same-eps RMSNorm nodes;
   // the GDN per-head q/k norms ([1,16,128]) are the driver.
   FastRmsNormPair128BF16,
-  // Appended to keep profile kernel ids stable: G14C D=2560 upfront 8-load
-  // ResNormVec R2S20W2Fast (640 threads / 20 subgroups / 40 cols/WG = 64 WGs,
-  // exact 1-uvec4/thread epilogue on lanes 0..319).
-  QmmVecQ4ResNormBF16R2S20W2VecUpFast,
   Count,
 };
 
