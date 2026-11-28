@@ -4096,6 +4096,23 @@ def test_index_add():
         raise AssertionError("out of range must refuse")
     except NotImplementedError:
         pass
+    # functional index_add must not clobber the input placeholder in the
+    # compiled executor (only the _ variant writes back)
+    g = torch.fx.Graph()
+    px = g.placeholder("x")
+    pi = g.placeholder("i")
+    ps = g.placeholder("s")
+    n = g.call_function(torch.ops.aten.index_add.default,
+                        (px, 0, pi, ps))
+    g.output((px, n))
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run, stats = mlx_vulkan.make_executor(gm)
+    tin = torch.zeros(4)
+    outs = run(tin, torch.tensor([1, 2]), torch.tensor([5.0, 7.0]))
+    assert np.array_equal(_np(outs[0]), np.zeros(4)), _np(outs[0])
+    assert np.array_equal(_np(outs[1]),
+                          torch.index_add(tin, 0, torch.tensor([1, 2]),
+                                          torch.tensor([5.0, 7.0])).numpy())
     print("test_index_add PASS")
 
 

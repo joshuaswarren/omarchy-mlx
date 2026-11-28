@@ -4991,19 +4991,21 @@ def make_compiled_executor(gm, dt=None, return_all_outputs=False):
                 t, dim, idx, src = args[0], args[1], args[2], args[3]
                 alpha = kwargs.get("alpha", args[4] if len(args) > 4 else 1)
                 upd = _index_add(t, dim, idx, src, alpha)
-                env[n.args[0]] = upd      # model in-place mutation
-                _ph = _ph_of(n.args[0])
-                if _ph is not None and _ph is not n.args[0]:
-                    env[_ph] = upd        # same-storage alias of a state ph
+                if name.endswith("_"):
+                    env[n.args[0]] = upd      # model in-place mutation
+                    _ph = _ph_of(n.args[0])
+                    if _ph is not None and _ph is not n.args[0]:
+                        env[_ph] = upd        # same-storage alias of a state ph
                 env[n] = upd
                 continue
             if name in ("index_fill_", "index_fill"):
                 t, dim, idx, val = args[0], args[1], args[2], args[3]
                 upd = _index_fill(t, dim, idx, val)
-                env[n.args[0]] = upd      # model in-place mutation
-                _ph = _ph_of(n.args[0])
-                if _ph is not None and _ph is not n.args[0]:
-                    env[_ph] = upd        # same-storage alias of a state ph
+                if name.endswith("_"):
+                    env[n.args[0]] = upd      # model in-place mutation
+                    _ph = _ph_of(n.args[0])
+                    if _ph is not None and _ph is not n.args[0]:
+                        env[_ph] = upd        # same-storage alias of a state ph
                 env[n] = upd
                 continue
             if name == "add_":
