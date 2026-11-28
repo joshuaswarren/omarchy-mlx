@@ -9783,6 +9783,15 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                 encoder.device().capabilities().device_name)) {
           vec_kernel =
               omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2Fast;
+          if (batch == 1u && params.matrix_n >= 65536u &&
+              params.matrix_k >= 4096u &&
+              caps.max_compute_work_group_invocations >= 512u &&
+              caps.max_compute_work_group_size[0] >= 512u &&
+              omarchy::qmm_lm_r2s16_midsb_default_part(caps.device_name)) {
+            vec_kernel = omarchy::ComputeKernel::
+                QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1;
+            qmm_groups = (params.matrix_n + 31u) / 32u;
+          }
         }
       }
     }
@@ -11240,6 +11249,18 @@ bool dispatch_quantized_gemv_group(
         swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R1S8W2;
         swiglu_cols = 8u;
       }
+    } else if (
+        swiglu_kernel == ComputeKernel::QmmVecQ4SwigluBF16R2S8W2 &&
+        (k % 512 == 0) &&
+        encoder.device().capabilities().max_compute_work_group_invocations >= 512u &&
+        encoder.device().capabilities().max_compute_work_group_size[0] >= 512u) {
+      const uint32_t sw_n =
+          static_cast<uint32_t>(members[0].node.shape(-1));
+      if ((sw_n % 8u) == 0u &&
+          omarchy::qmm_swiglu_r2s16_default_part(qmm_dev_name, sw_n)) {
+        swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R2S16W2Fast;
+        swiglu_cols = 32u;
+      }
     }
   }
   ComputeKernel resnorm_kernel = geom.resnorm;
@@ -12013,16 +12034,26 @@ bool dispatch_quantized_gemv_group(
             (res_norm->out.offset() & 15u) == 0u &&
             omarchy::qmm_fast_only_default_part(
                 encoder.device().capabilities().device_name)) {
-          rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S8W2VecFast;
+          if (params.shape[0] == 2560u &&
+              omarchy::qmm_resnorm_d2560_r2s10_default_part(
+                  encoder.device().capabilities().device_name)) {
+            rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast;
+          } else {
+            rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S8W2VecFast;
+          }
           if (res_norm->dead_qmm_out) {
             params.flags |= 0x1000000u;
           }
         }
+        const uint32_t rn_groups =
+            (rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast)
+                ? (params.shape[0] / 20u)
+                : total_groups;
         encoder.dispatch_compute(
             rn_k,
             rn_bindings,
             params,
-            total_groups,
+            rn_groups,
             1u,
             1u);
       } else {
