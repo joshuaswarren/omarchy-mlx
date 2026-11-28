@@ -290,6 +290,46 @@ def _conv2d(a, w, b=None, stride=1, padding=0, dilation=1, groups=1):
         y = y + _mx(b).reshape(1, 1, 1, -1)
     return y.transpose(0, 3, 1, 2)
 
+def _nan_to_num(a, nan=0.0, posinf=None, neginf=None, **k):
+    """aten.nan_to_num: mx.nan_to_num carries the same nan/posinf/neginf
+    keyword contract (posinf/neginf default to the dtype's finfo bounds on
+    floats) and is a no-op on integer input, like torch; the hand-rolled
+    finfo form used to raise on integer dtypes."""
+    return mx.nan_to_num(_mx(a), nan=nan, posinf=posinf, neginf=neginf)
+
+
+def _nansum(a, dim=None, keepdim=False, dtype=None, **k):
+    """aten.nansum: NaN cells count as 0 in the reduction (mx.sum over the
+    nan_to_num result), then optional dim/keepdim like torch; dtype is an
+    output cast (unknown torch dtypes raise for the CPU fallback)."""
+    x = _mx(a)
+    x = mx.where(mx.isnan(x), mx.array(0.0, dtype=x.dtype), x)
+    out = x.sum() if dim is None else x.sum(axis=dim, keepdims=bool(keepdim))
+    if dtype is not None:
+        if dtype not in _MX_DT:
+            return _raise("nansum dtype")
+        out = out.astype(_MX_DT[dtype])
+    return out
+
+
+def _nanmean(a, dim=None, keepdim=False, dtype=None, **k):
+    """aten.nanmean: mean over the non-NaN cells only - the nansum divided
+    by the per-slice NaN count, so all-NaN slices give NaN like torch;
+    dtype is an output cast (unknown torch dtypes raise for the CPU
+    fallback)."""
+    x = _mx(a)
+    mask = mx.isnan(x)
+    zeroed = mx.where(mask, mx.array(0.0, dtype=x.dtype), x)
+    good = (~mask).sum() if dim is None else (~mask).sum(axis=dim, keepdims=bool(keepdim))
+    total = zeroed.sum() if dim is None else zeroed.sum(axis=dim, keepdims=bool(keepdim))
+    out = total / good
+    if dtype is not None:
+        if dtype not in _MX_DT:
+            return _raise("nanmean dtype")
+        out = out.astype(_MX_DT[dtype])
+    return out
+
+
 def _group_norm(a, num_groups, w=None, b=None, eps=1e-5):
     # torch NCHW; mlx 0.32 has no fast.group_norm - normalize per group.
     x = _mx(a)
@@ -339,6 +379,25 @@ def _searchsorted(sorted_seq, values, out_int32=False, right=False,
     v = values if isinstance(values, mx.array) else mx.array(values)
     r = mx.searchsorted(_mx(sorted_seq), v, side=s)
     return r.astype(mx.int32 if out_int32 else mx.int64)
+
+def _bincount(input, weights=None, minlength=0, **k):
+    # aten.bincount: 1-D non-negative ints -> counts of length
+    # max(minlength, input.max()+1); empty input -> zeros(minlength).
+    # No weights -> int64; weights -> the weights dtype.
+    idx = _mx(input)
+    if idx.ndim != 1:
+        _raise("bincount ndim")
+    n = int(minlength)
+    if idx.size:
+        lo = int(mx.min(idx).item())
+        if lo < 0:
+            _raise("bincount negative")
+        n = max(n, int(mx.max(idx).item()) + 1)
+    w = _mx(weights) if weights is not None else None
+    out = mx.zeros((n,), dtype=w.dtype if w is not None else mx.int64)
+    if idx.size:
+        out = out.at[idx].add(w if w is not None else mx.ones(idx.shape, dtype=out.dtype))
+    return out
 
 # ---------------- lowering tables ----------------
 
@@ -424,6 +483,27 @@ def _celu(a, alpha=1.0):
     f = a.astype(mx.float32) if a.dtype in (mx.bfloat16, mx.float16) else a
     out = mx.maximum(f, 0.0) + mx.minimum(alpha * (mx.exp(f / alpha) - 1.0), 0.0)
     return out.astype(a.dtype)
+
+
+def _softplus(a, beta=1, threshold=20):
+    # aten.softplus(input, beta=1, threshold=20):
+    #   log1p(exp(beta*x)) / beta, and the linear x when beta*x > threshold
+    #   (strictly greater — the equality point keeps the log branch). The
+    #   linear tail also keeps exp(beta*x) finite for large inputs.
+    a = _mx(a)
+    f = a.astype(mx.float32) if a.dtype in (mx.bfloat16, mx.float16) else a
+    bx = f * beta
+    out = mx.where(bx > threshold, f, mx.log1p(mx.exp(bx)) / beta)
+    return out.astype(a.dtype)
+
+
+def _mish(a, inplace=False):
+    # aten.mish(input): x * tanh(softplus(x)) under softplus' defaults
+    # (beta=1, threshold=20).
+    a = _mx(a)
+    f = a.astype(mx.float32) if a.dtype in (mx.bfloat16, mx.float16) else a
+    sp = mx.where(f > 20, f, mx.log1p(mx.exp(f)))
+    return (f * mx.tanh(sp)).astype(a.dtype)
 
 
 def _glu(a, dim=-1):
@@ -642,6 +722,152 @@ def _rot90(a, k=1, dims=(0, 1)):
     if kk == 2:
         return _flip(m, (d0, d1))
     return mx.swapaxes(_flip(m, (d0,)), d0, d1)
+def _mode(a, dim=-1, keepdim=False):
+    """torch.mode parity: (values, indices) of the row-wise most frequent
+    value, ties resolving to the smallest such value (torch CPU behavior),
+    indices first-occurrence. Sort + per-row equality count: the count of
+    each sorted position's value, argmax picks the first maximum, which in
+    an ascending sort is the smallest modal value."""
+    a = _mx(a)
+    dim = (dim if dim is not None else -1) % a.ndim
+    perm = [i for i in range(a.ndim) if i != dim] + [dim]
+    at = mx.transpose(a, axes=perm)
+    # the omarchy backend has no int64/integral argsort kernel: integral
+    # sorts run on an explicit CPU stream (small ranking widths, correctness
+    # first); float sorts dispatch on the device stream as usual
+    if mx.issubdtype(at.dtype, mx.integer):
+        with mx.stream(mx.cpu):
+            idx = mx.argsort(at, axis=-1)
+            v = mx.take_along_axis(at, idx, axis=-1)
+    else:
+        idx = mx.argsort(at, axis=-1)
+        v = mx.take_along_axis(at, idx, axis=-1)
+    eq = mx.expand_dims(v, -1) == mx.expand_dims(v, -2)
+    counts = mx.sum(eq, axis=-1)
+    # torch.mode picks the smallest modal value and its index is that
+    # value's last (rightmost) occurrence. Deterministic tie handling without
+    # relying on argmax tie order: maximize count, break ties toward the
+    # larger sorted slot (key = count * (n+1) - slot).
+    fm = mx.argmax(counts, axis=-1)
+    maxc = mx.max(counts, axis=-1)
+    pos = fm + maxc - 1
+    pos_ax = mx.expand_dims(pos, -1) if pos.ndim < v.ndim else pos
+    vals = mx.take_along_axis(v, pos_ax, axis=-1)
+    index = mx.take_along_axis(idx, pos_ax, axis=-1)
+    inv = [perm.index(i) for i in range(a.ndim)]
+    vals = mx.transpose(vals, axes=inv)
+    index = mx.transpose(index, axes=inv)
+    # keepdim is the natural shape: the size-1 axis already sits at dim
+    if not keepdim:
+        vals = mx.squeeze(vals, dim)
+        index = mx.squeeze(index, dim)
+    return (vals.astype(a.dtype), index.astype(mx.int64))
+
+
+def _kthvalue(a, k, dim=-1, keepdim=False):
+    """torch.kthvalue parity: the k-th smallest value along dim plus its
+    index. Sort + index: the ascending sort's k-1 slot. torch CPU's own
+    kthvalue index is a quickselect artifact that need not point at the
+    returned value (verified: value -2.136 at index 2, torch's index 7 holds
+    -1.24); this lowering guarantees the index points at a position holding
+    the returned value."""
+    a = _mx(a)
+    dim = (dim if dim is not None else -1) % a.ndim
+    perm = [i for i in range(a.ndim) if i != dim] + [dim]
+    at = mx.transpose(a, axes=perm)
+    # integral sorts run on an explicit CPU stream (no int64 argsort kernel
+    # in the omarchy backend); see _mode
+    if mx.issubdtype(at.dtype, mx.integer):
+        with mx.stream(mx.cpu):
+            idx = mx.argsort(at, axis=-1)
+    else:
+        idx = mx.argsort(at, axis=-1)
+    # sel is itself the original position of the k-th smallest (a slot value
+    # of the argsort output); taking idx at sel would double-indirect
+    sel = idx[..., k - 1: k]
+    vals = mx.take_along_axis(at, sel, axis=-1)
+    sel_idx = sel
+    inv = [perm.index(i) for i in range(a.ndim)]
+    vals = mx.transpose(vals, axes=inv)
+    sel_idx = mx.transpose(sel_idx, axes=inv)
+    # keepdim is the natural shape: the size-1 axis already sits at dim
+    if not keepdim:
+        vals = mx.squeeze(vals, dim)
+        sel_idx = mx.squeeze(sel_idx, dim)
+    return (vals.astype(a.dtype), sel_idx.astype(mx.int64))
+
+def _im_hw(v):
+    t = tuple(v) if isinstance(v, (list, tuple)) else (v, v)
+    return (int(t[0]), int(t[1]))
+
+
+def _im_fold_out(in_sz, k, s, p, dil):
+    # torch unfold/fold output-size formula (plain floor)
+    return max((in_sz + 2 * p - dil * (k - 1) - 1) // s + 1, 0)
+
+
+def _im_windows(xp, oh, ow, kh, kw, sh, sw, dh, dw):
+    # (N,C,Hp,Wp) -> (N,C,oh,ow,kh*kw) row-major window offsets
+    cols = [xp[:, :, i * dh: i * dh + (oh - 1) * sh + 1: sh,
+               j * dw: j * dw + (ow - 1) * sw + 1: sw]
+            for i in range(kh) for j in range(kw)]
+    return mx.stack(cols, axis=-1)
+
+
+def _im_unstride(g, oh, ow, sh, sw):
+    # (N,C,oh,ow) -> (N,C,(oh-1)*sh+1,(ow-1)*sw+1): values at strided spots
+    n, c = g.shape[0], g.shape[1]
+    g = mx.pad(mx.reshape(g, (n, c, oh, ow, 1)),
+               ((0, 0), (0, 0), (0, 0), (0, 0), (0, sw - 1)))
+    g = mx.reshape(g, (n, c, oh, ow * sw))
+    g = mx.pad(mx.reshape(g, (n, c, oh, 1, ow * sw)),
+               ((0, 0), (0, 0), (0, 0), (0, sh - 1), (0, 0)))
+    g = mx.reshape(g, (n, c, oh * sh, ow * sw))
+    return g[:, :, : (oh - 1) * sh + 1, : (ow - 1) * sw + 1]
+
+
+def _im2col(a, kernel_size, dilation, padding, stride):
+    x = _mx(a)
+    if x.ndim != 4:
+        _raise("im2col non-4D input")
+    kh, kw = _im_hw(kernel_size)
+    dh, dw = _im_hw(dilation)
+    ph, pw = _im_hw(padding)
+    sh, sw = _im_hw(stride)
+    n, c, h, w = x.shape
+    oh = _im_fold_out(h, kh, sh, ph, dh)
+    ow = _im_fold_out(w, kw, sw, pw, dw)
+    xp = mx.pad(x, ((0, 0), (0, 0), (ph, ph), (pw, pw)))
+    win = _im_windows(xp, oh, ow, kh, kw, sh, sw, dh, dw)
+    return mx.reshape(mx.transpose(win, (0, 1, 4, 2, 3)),
+                      (n, c * kh * kw, oh * ow))
+
+
+def _col2im(a, output_size, kernel_size, dilation, padding, stride):
+    x = _mx(a)
+    if x.ndim != 3:
+        _raise("col2im non-3D input")
+    h, w = _im_hw(output_size)
+    kh, kw = _im_hw(kernel_size)
+    dh, dw = _im_hw(dilation)
+    ph, pw = _im_hw(padding)
+    sh, sw = _im_hw(stride)
+    oh = _im_fold_out(h, kh, sh, ph, dh)
+    ow = _im_fold_out(w, kw, sw, pw, dw)
+    n, ck, l = x.shape
+    if ck % (kh * kw) != 0 or l != oh * ow:
+        _raise("col2im column/length mismatch")
+    c = ck // (kh * kw)
+    win = mx.transpose(mx.reshape(x, (n, c, kh * kw, oh, ow)), (0, 1, 3, 4, 2))
+    hp, wp = h + 2 * ph, w + 2 * pw
+    acc = mx.zeros((n, c, hp, wp), dtype=x.dtype)
+    for i in range(kh):
+        for j in range(kw):
+            g = _im_unstride(win[..., i * kw + j], oh, ow, sh, sw)
+            g = mx.pad(g, ((0, 0), (0, 0), (i * dh, hp), (j * dw, wp)))
+            acc = acc + g[:, :, :hp, :wp]
+    return acc[:, :, ph:ph + h, pw:pw + w]
+
 
 
 
@@ -779,7 +1005,12 @@ _FUNC_SPECS = {
     "unfold": _unfold,
     "fold": _fold,
     "dropout": lambda a, p=0.5, training=False, *k: a,
+    "im2col": _im2col,
+    "col2im": _col2im,
     "conv2d": _conv2d,
+    "nan_to_num": _nan_to_num,
+    "nansum": _nansum,
+    "nanmean": _nanmean,
     "group_norm": _group_norm,
     "interpolate": _interpolate,
     "softmax": lambda a, dim=-1, dtype=None, **k: mx.softmax(a, axis=dim),
@@ -787,6 +1018,9 @@ _FUNC_SPECS = {
     "gelu": lambda a, approximate="none": a * mx.sigmoid(1.702 * a) if approximate == "tanh" else 0.5 * a * (1.0 + mx.erf(a / math.sqrt(2.0))),
     "silu": lambda a, inplace=False: a * mx.sigmoid(a),
     "relu": lambda a, inplace=False: mx.maximum(a, 0.0),
+    # softplus (T5, GDN gate) and mish (EfficientNet), PT-AL-c
+    "softplus": _softplus,
+    "mish": _mish,
     # the elu family (ViT, Conformer, speech models), PT-AL-a
     "elu": _elu,
     "elu_": _elu,
@@ -866,6 +1100,9 @@ _FUNC_SPECS = {
     "rsub": lambda a, b: _mx(b) - _mx(a),
     "masked_fill": lambda a, m, v: mx.where(_bool_mask(m, "aten.masked_fill"), v, a),
     "masked_fill_": lambda a, m, v: mx.where(_bool_mask(m, "aten.masked_fill_"), v, a),
+    # PT-IDX-b: aten.bincount (embedding-gradient accumulation) — scatter-add
+    # into a zeros(minlength..max+1) buffer via array.at[].add.
+    "bincount": _bincount,
     "searchsorted": _searchsorted,
     "bucketize": lambda a, b, out_int32=False, right=False: _searchsorted(
         b, a, out_int32=out_int32, right=right),
@@ -881,6 +1118,9 @@ _FUNC_SPECS = {
     # pairwise distances used in metric learning (PT-PAIR-a)
     "cdist": lambda a, b, p=2.0, compute_mode=None: _cdist(a, b, p, compute_mode),
     "pdist": lambda a, p=2.0: _pdist(a, p),
+    # order statistics used in quantile and ranking (PT-PAIR-b)
+    "mode": _mode,
+    "kthvalue": _kthvalue,
     "rms_norm": lambda a, ns, w=None, eps=None: mx.fast.rms_norm(a, _mx(w) if w is not None else None, eps if eps is not None else 1e-6),
     "embedding": lambda w, idx, *a_, **k_: _mx(w)[_int_index(idx, "aten.embedding")],
     "all": lambda a, dim=None, keepdim=False: mx.all(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim),
