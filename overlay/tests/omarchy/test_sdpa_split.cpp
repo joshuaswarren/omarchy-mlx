@@ -373,7 +373,7 @@ TEST_CASE("split-K decode SDPA: misaligned K views keep the fused route and the 
 TEST_CASE("split-K decode SDPA default: the part rule and its key thresholds") {
   CHECK(omarchy::sdpa_split_min_keys("Apple M1 (G13G B1)") == 128);
   CHECK(omarchy::sdpa_split_min_keys("Apple M1 Max (G13C C0)") == 256);
-  CHECK(omarchy::sdpa_split_min_keys("Apple M2 Max (G14C B1)") == 128);
+  CHECK(omarchy::sdpa_split_min_keys("Apple M2 Max (G14C B1)") == 768);
   CHECK(omarchy::sdpa_split_min_keys("") == 320);
   CHECK(omarchy::sdpa_split_min_keys("Apple M1 Pro (G13S C0)") == 192);
   CHECK(omarchy::sdpa_split_min_keys("Apple M2 (G14G B0)") == 192);
@@ -394,8 +394,8 @@ TEST_CASE("split-K decode SDPA default: the part rule and its key thresholds") {
   CHECK(omarchy::sdpa_split_min_keys("Apple M2 Ultra (G14D B1)") == 320);
   CHECK(omarchy::sdpa_split_default("Apple M1 Ultra (G13D B1)", 4096));
   CHECK(omarchy::sdpa_split_default("Apple M2 Ultra (G14D B1)", 4096));
-  CHECK_FALSE(omarchy::sdpa_split_default("Apple M2 Max (G14C B1)", 127));
-  CHECK(omarchy::sdpa_split_default("Apple M2 Max (G14C B1)", 128));
+  CHECK_FALSE(omarchy::sdpa_split_default("Apple M2 Max (G14C B1)", 767));
+  CHECK(omarchy::sdpa_split_default("Apple M2 Max (G14C B1)", 768));
   CHECK_FALSE(omarchy::sdpa_split_default("Apple M1 Max (G13C C0)", 255));
   CHECK(omarchy::sdpa_split_default("Apple M1 Max (G13C C0)", 256));
   CHECK_FALSE(omarchy::sdpa_split_default("Apple M1 (G13G B1)", 127));
