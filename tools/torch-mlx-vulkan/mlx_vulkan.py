@@ -1652,6 +1652,187 @@ def _rsub(a, b, alpha=1, **k):
     return _mx(b) - _mx(a) * alpha
 
 
+
+def _index_put(self, indices, values, accumulate=False):
+    """aten.index_put(self, indices, values, accumulate=False): advanced-
+    indexing assignment on a copy, for the standard case where the index
+    tensors enumerate the leading len(indices) dimensions. values
+    broadcast to bshape + a.shape[len(indices):], duplicate indices keep
+    the last write, and negative indices wrap - all like torch.
+    accumulate=True defers: the backend has no atomic scatter primitive
+    (the executor falls back to torch CPU, which is torch's own
+    accumulate semantics)."""
+    if accumulate:
+        return _raise("aten.index_put accumulate=True: no atomic scatter primitive")
+    a = _mx(self)
+    if not isinstance(indices, (tuple, list)):
+        indices = (indices,)
+    n_adv = len(indices)
+    if a.ndim < n_adv:
+        return _raise("aten.index_put: more index tensors than dims")
+    if any(t is None for t in indices):
+        return _raise("aten.index_put: None index entries")
+    # aten reads bool index tensors as masks (masked positions), not as
+    # 0/1 integers - defer rather than write the wrong positions.
+    if any(mx.issubdtype(_mx(t).dtype, mx.bool_) for t in indices):
+        return _raise("aten.index_put: bool mask indices")
+    idx_ts = []
+    for i, t in enumerate(indices):
+        tt = _mx(t).astype(mx.int32)
+        dim_sz = a.shape[i]
+        tt = tt + dim_sz * (tt < 0)  # negative indices wrap, like torch
+        if bool(((tt < 0) | (tt >= dim_sz)).any().item()):
+            return _raise("aten.index_put: index out of range")
+        idx_ts.append(tt)
+    # torch advanced-index rules: broadcast the index tensors to one shape
+    bshape = np.broadcast_shapes(*[tuple(t.shape) for t in idx_ts])
+    idx_ts = [mx.broadcast_to(t, bshape) for t in idx_ts]
+    trailing = int(np.prod(a.shape[n_adv:])) if a.ndim > n_adv else 1
+    # group-linear position inside the leading n_adv dims (row-major)
+    lin = mx.zeros(bshape, mx.int32)
+    stride = 1
+    for i in range(n_adv - 1, -1, -1):
+        lin = lin + idx_ts[i] * stride
+        stride *= a.shape[i]
+    lin_flat = lin.reshape(-1)
+    nb = int(lin_flat.shape[0])
+    flat = a.reshape(-1)
+    pos = mx.arange(int(flat.shape[0]), dtype=mx.int32)
+    grp, tail = pos // trailing, pos % trailing
+    # last write wins: the largest matching index slot per output element
+    # (one numel x bshape compare - fine at lowering-graph scale, O(n*B)
+    # memory if both are large)
+    sel = mx.max((grp[:, None] == lin_flat[None, :]).astype(mx.int32)
+                 * (mx.arange(nb, dtype=mx.int32) + 1)[None, :], axis=1)
+    vshape = tuple(bshape) + tuple(a.shape[n_adv:])
+    vals_b = mx.broadcast_to(_mx(values), vshape).astype(a.dtype).reshape(-1)
+    upd = mx.take(vals_b, mx.maximum((sel - 1) * trailing + tail, 0))
+    out_flat = mx.where(sel > 0, upd, flat)
+    return out_flat.reshape(a.shape).astype(a.dtype)
+
+
+def _index_dim_ctx(self, dim, index, source=None, wrap_neg=False):
+    """Shared contract for the dim-scoped index siblings (index_add /
+    index_copy / index_fill): one 1-D index tensor along a resolved dim,
+    out-of-range refuses, source rank/shape/dtype match self with dim
+    sized to index.numel(). wrap_neg marks the ops whose torch contract
+    wraps negatives (index_fill); index_add/index_copy refuse them.
+    Returns (a, dim, idx, n, outer, inner). Raises via _raise (the
+    executor's torch fallback)."""
+    a = _mx(self)
+    if a.ndim == 0:
+        return _raise("aten.index op: 0-dim self")
+    if not isinstance(index, (tuple, list)):
+        index = (index,)
+    if len(index) != 1 or getattr(index[0], "ndim", 1) > 1:
+        return _raise("aten.index op: index must be one 1-D tensor")
+    if dim is None:
+        return _raise("aten.index op: dim required")
+    if isinstance(dim, (tuple, list)) or hasattr(dim, "ndim"):
+        if getattr(dim, "numel", lambda: 1)() != 1 and getattr(
+                dim, "size", lambda: [1])()[0] != 1:
+            return _raise("aten.index op: dim tensor must be 0-dim/1-elem")
+        dim = int(_mx(dim).reshape(-1)[0].item())
+    if dim < 0:
+        dim += a.ndim
+    if not 0 <= dim < a.ndim:
+        return _raise("aten.index op: dim out of range")
+    idx = _mx(index[0]).reshape(-1)
+    if not mx.issubdtype(idx.dtype, mx.integer):
+        # float indices would truncate silently in the int32 cast; torch
+        # requires int32/int64 index dtypes
+        return _raise("aten.index op: non-integral index dtype")
+    idx = idx.astype(mx.int32)
+    n = int(idx.shape[0])
+    if source is not None:
+        src = _mx(source)
+        if isinstance(src, mx.array) and src.dtype != a.dtype:
+            return _raise("aten.index op: source dtype must match self")
+        if src.ndim != a.ndim:
+            return _raise("aten.index op: source rank must match self")
+        want = tuple(a.shape[:dim]) + (n,) + tuple(a.shape[dim + 1:])
+        if tuple(src.shape) != want:
+            return _raise(
+                f"aten.index op: source shape {tuple(src.shape)} != {want}")
+    if wrap_neg:
+        idx = idx + a.shape[dim] * (idx < 0)  # index_fill wraps, like torch
+    if bool(((idx < 0) | (idx >= a.shape[dim])).any().item()):
+        return _raise("aten.index op: index out of range")
+    outer = int(np.prod(a.shape[:dim])) if dim else 1
+    inner = int(np.prod(a.shape[dim + 1:])) if dim < a.ndim - 1 else 1
+    return a, dim, idx, n, outer, inner
+
+
+def _index_add(self, dim, index, source, alpha=1):
+    """aten.index_add(self, dim, index, source, alpha=1): source values
+    accumulate-add at the indexed dim slots - duplicates SUM (torch's
+    accumulate semantics), unlike index_put's last-write-wins. Same
+    compare-matrix composition as index_put at lowering-graph scale,
+    folded through a matmul so every matching slot contributes exactly
+    once per output element."""
+    a, dim, idx, n, outer, inner = _index_dim_ctx(self, dim, index, source)
+    if bool((idx < 0).any().item()):
+        # torch's index_add does not wrap negatives (index out of range)
+        return _raise("aten.index_add: negative indices (torch refuses)")
+    src = _mx(source)
+    rt = mx.result_type(a.dtype, src.dtype)
+    if isinstance(alpha, float) and _is_integral_dtype(rt):
+        return _raise(
+            "aten.index_add: a floating alpha with integral operands")
+    vals = src.reshape(outer, n, inner).astype(rt)
+    if alpha != 1:
+        vals = vals * alpha
+    if _is_integral_dtype(rt):
+        # exact integer accumulation: scatter-add in the value dtype
+        # (the f32 matmul drops low bits above 2**24)
+        flat = a.astype(rt).reshape(-1)
+        lin = (mx.arange(outer)[:, None, None] * (a.shape[dim] * inner)
+               + idx[None, :, None] * inner
+               + mx.arange(inner)[None, None, :]).reshape(-1)
+        out = flat.at[lin].add(vals.reshape(-1))
+        return out.reshape(a.shape).astype(a.dtype)
+    # slots x n mask @ n x inner = the per-slot accumulated contribution
+    # (each match contributes exactly once; the sum is order-free up to
+    # the matmul's own reduction order)
+    mask = (idx[None, :] == mx.arange(a.shape[dim], dtype=mx.int32)[:, None])
+    contrib = (mask.astype(mx.float32)[None, :, :]
+               @ vals.astype(mx.float32)).astype(vals.dtype)
+    return (a.astype(rt) + contrib.reshape(a.shape)).astype(a.dtype)
+
+
+def _index_copy(self, dim, index, source):
+    """aten.index_copy(self, dim, index, source): assign source rows at
+    the indexed dim slots. Torch leaves duplicate indices undefined; the
+    same last-write-wins slot rule as index_put picks the largest
+    matching slot per position deterministically."""
+    a, dim, idx, n, outer, inner = _index_dim_ctx(self, dim, index, source)
+    vals = _mx(source).reshape(outer, n, inner).astype(a.dtype)
+    slots = mx.arange(a.shape[dim], dtype=mx.int32)
+    sel = mx.max((idx[None, :] == slots[:, None]).astype(mx.int32)
+                 * (mx.arange(n, dtype=mx.int32) + 1)[None, :], axis=1)
+    chosen = mx.take(vals, mx.maximum(sel - 1, 0), axis=1)
+    base = a.reshape(outer, a.shape[dim], inner)
+    upd = mx.where((sel > 0)[None, :, None], chosen, base)
+    return upd.reshape(a.shape).astype(a.dtype)
+
+
+def _index_fill(self, dim, index, value):
+    """aten.index_fill(self, dim, index, value): broadcast a scalar (or
+    0-dim tensor) into the indexed dim slots, everything else unchanged."""
+    a, dim, idx, _n, outer, inner = _index_dim_ctx(self, dim, index,
+                                                   wrap_neg=True)
+    if isinstance(value, (tuple, list)) or (
+            hasattr(value, "ndim") and getattr(_mx(value), "size", 1) != 1):
+        return _raise("aten.index_fill: value must be a scalar")
+    slots = mx.arange(a.shape[dim], dtype=mx.int32)
+    hit = (idx[None, :] == slots[:, None]).any(axis=1)
+    base = a.reshape(outer, a.shape[dim], inner)
+    v = mx.array(value if not hasattr(value, "ndim") else _mx(value).item(),
+                 dtype=a.dtype)
+    upd = mx.where(hit[None, :, None], v, base)
+    return upd.reshape(a.shape).astype(a.dtype)
+
+
 def _alpha_arith(a, b, alpha, sign):
     # aten.add/sub (self, other, *, alpha=1): self +/- alpha*other. Torch
     # rejects sub on bool operands and a floating alpha when the promoted
@@ -4484,6 +4665,14 @@ _FUNC_SPECS = {
     "median": _median,
     "mode": _mode,
     "kthvalue": _kthvalue,
+    "index_put": _index_put,
+    "index_put_": _index_put,
+    "index_add": _index_add,
+    "index_add_": _index_add,
+    "index_copy": _index_copy,
+    "index_copy_": _index_copy,
+    "index_fill": _index_fill,
+    "index_fill_": _index_fill,
     "take": lambda a, i, dim=None: mx.take(a, _mx(i).astype(mx.int32), axis=dim),
     "index_select": lambda a, dim, i: mx.take(a, _mx(i).astype(mx.int32), axis=dim),
     "gather": lambda a, dim, i: mx.take_along_axis(a, _mx(i).astype(mx.int32), axis=dim),
@@ -4654,6 +4843,7 @@ _FUNC_SPECS.update(_INPLACE_SPECS)
 def _raise(name):
     raise NotImplementedError(name)
 
+
 def _q71_dt(k, default=None):
     # Producer dtype kwarg: torch dtypes must map through _MX_DT; an
     # unknown dtype raises by name instead of silently falling back to
@@ -4790,6 +4980,18 @@ _ALWAYS_LOWER = {"max_pool2d", "max_pool2d_with_indices",
 # aten.* OpOverload name table (same lowerings, keyed by opname)
 ATEN_TABLE = {name: f for name, f in _FUNC_SPECS.items()}
 ATEN_TABLE["aten.rsub.Scalar"] = _FUNC_SPECS["rsub"]
+ATEN_TABLE["aten.rsub.Tensor"] = _FUNC_SPECS["rsub"]
+ATEN_TABLE["aten.index_put"] = _FUNC_SPECS["index_put"]
+ATEN_TABLE["aten.index_put_"] = _FUNC_SPECS["index_put_"]
+ATEN_TABLE["aten.index_add"] = _FUNC_SPECS["index_add"]
+ATEN_TABLE["aten.index_add_"] = _FUNC_SPECS["index_add_"]
+ATEN_TABLE["aten.index_add.Tensor"] = _FUNC_SPECS["index_add"]
+ATEN_TABLE["aten.index_copy"] = _FUNC_SPECS["index_copy"]
+ATEN_TABLE["aten.index_copy_"] = _FUNC_SPECS["index_copy_"]
+ATEN_TABLE["aten.index_fill.int"] = _FUNC_SPECS["index_fill"]
+ATEN_TABLE["aten.index_fill_.int"] = _FUNC_SPECS["index_fill_"]
+ATEN_TABLE["aten.index_fill.Tensor"] = _FUNC_SPECS["index_fill"]
+ATEN_TABLE["aten.index_fill_.Tensor"] = _FUNC_SPECS["index_fill_"]
 ATEN_TABLE["aten.copysign.Scalar"] = _FUNC_SPECS["copysign"]
 ATEN_TABLE["aten.copysign_.Scalar"] = _FUNC_SPECS["copysign_"]
 ATEN_TABLE["aten.isin.Tensor_Scalar"] = _FUNC_SPECS["isin"]
@@ -5594,6 +5796,16 @@ def make_compiled_executor(gm, dt=None, return_all_outputs=False):
                     continue
                 args = _dqall(args)
                 kwargs = {k: _dqall(v) for k, v in kwargs.items()}
+            if name == "index_put_":
+                upd = _index_put(args[0], args[1], args[2],
+                                 kwargs.get("accumulate",
+                                            args[3] if len(args) > 3 else False))
+                env[n.args[0]] = upd      # model in-place mutation
+                _ph = _ph_of(n.args[0])
+                if _ph is not None and _ph is not n.args[0]:
+                    env[_ph] = upd        # same-storage alias of a state ph
+                env[n] = upd
+                continue
             if name == "index_copy_":
                 t, dim, idx, src = args[0], args[1], args[2], args[3]
                 if dim < 0:
@@ -5606,6 +5818,27 @@ def make_compiled_executor(gm, dt=None, return_all_outputs=False):
                 _ph = _ph_of(n.args[0])
                 if _ph is not None and _ph is not n.args[0]:
                     env[_ph] = upd        # same-storage alias of a state ph
+                env[n] = upd
+                continue
+            if name in ("index_add_", "index_add"):
+                t, dim, idx, src = args[0], args[1], args[2], args[3]
+                alpha = kwargs.get("alpha", args[4] if len(args) > 4 else 1)
+                upd = _index_add(t, dim, idx, src, alpha)
+                if name.endswith("_"):
+                    env[n.args[0]] = upd      # model in-place mutation
+                    _ph = _ph_of(n.args[0])
+                    if _ph is not None and _ph is not n.args[0]:
+                        env[_ph] = upd        # same-storage alias of a state ph
+                env[n] = upd
+                continue
+            if name in ("index_fill_", "index_fill"):
+                t, dim, idx, val = args[0], args[1], args[2], args[3]
+                upd = _index_fill(t, dim, idx, val)
+                if name.endswith("_"):
+                    env[n.args[0]] = upd      # model in-place mutation
+                    _ph = _ph_of(n.args[0])
+                    if _ph is not None and _ph is not n.args[0]:
+                        env[_ph] = upd        # same-storage alias of a state ph
                 env[n] = upd
                 continue
             if name == "add_":
