@@ -1043,6 +1043,57 @@ def _tanh_backward(g, out):
     return (g32 * (1.0 - o32 * o32)).astype(d)
 
 
+def _embedding_bag_fwd(w, indices, offsets, scale_grad_by_freq, mode,
+                       sparse, per_sample_weights, include_last_offset,
+                       padding_idx, forward_only):
+    w, idx = _mx(w), _mx(indices)
+    offs = [int(o) for o in _mx(offsets).tolist()] if hasattr(
+        _mx(offsets), "tolist") else [int(o) for o in offsets]
+    nb = len(offs) - 1 if include_last_offset else len(offs)
+    nnz = idx.shape[0]
+    emb = w[idx.astype(mx.int32)]                       # (nnz, D)
+    if per_sample_weights is not None:
+        emb = emb * _mx(per_sample_weights).astype(emb.dtype)[:, None]
+    drop = (idx.astype(mx.int32) == int(padding_idx)) if padding_idx >= 0 \
+        else mx.zeros((nnz,), dtype=mx.bool_)
+    # bag id per sample position j: number of end boundaries <= j
+    pos = mx.arange(nnz)
+    bounds = offs[1:] if include_last_offset else offs[1:] + [idx.shape[0]]
+    bag = mx.sum((pos[None, :] >= mx.array(bounds)[:, None]).astype(mx.int32),
+                 axis=0)
+    valid = bag < nb
+    bag = mx.minimum(bag, nb - 1)
+    drop = mx.logical_or(drop, mx.logical_not(valid))
+    emb = mx.where(drop[:, None], mx.zeros_like(emb), emb)
+    oh = mx.equal(bag[:, None], mx.arange(nb)[None, :]).astype(emb.dtype)
+    cnt = mx.sum(oh * mx.logical_not(drop)[:, None].astype(emb.dtype), axis=0)
+    if mode == 0:
+        out = oh.T @ emb
+        out = mx.where(cnt[:, None] > 0, out, mx.zeros_like(out))
+        o2b = bag if padding_idx >= 0 else mx.zeros((0,), dtype=mx.int32)
+        return out, o2b, \
+            mx.zeros((nb,), dtype=mx.int32), mx.zeros((nb,), dtype=mx.int32)
+    if mode == 1:
+        out = (oh.T @ emb) / mx.maximum(cnt[:, None], 1.0)
+        out = mx.where(cnt[:, None] > 0, out, mx.zeros_like(out))
+        return out, bag, cnt.astype(mx.int32), cnt.astype(mx.int32)
+    # mode 2: per-dim max over bag, -inf outside / dropped
+    big = mx.array(-3.0e38, dtype=emb.dtype)
+    masked = mx.where((oh * mx.logical_not(drop)[:, None])[:, :, None]
+                      .astype(mx.bool_), emb[:, None, :], big)
+    out = mx.max(masked, axis=0)
+    out = mx.where(cnt[:, None] > 0, out, mx.zeros_like(out))
+    argp = mx.argmax(masked, axis=0)                    # (nb, D) positions
+    mi = idx.astype(mx.int32)[argp]
+    mi = mx.where(cnt[:, None] > 0, mi, mx.zeros_like(mi))
+    return out, bag, cnt.astype(mx.int32), mi
+
+
+def _prelu_kernel_bw(go, a, w):
+    x = _mx(a)
+    return (_mx(go) * mx.where(x > 0, mx.ones_like(x),
+                               _mx(w).astype(x.dtype)),
+            _mx(go) * x * (x < 0).astype(x.dtype))
 def _fft_scale(norm, n, forward):
     # aten normalization: 0 none (inverse unscaled), 1 ortho (1/sqrt(n)
     # both ways), 2 by-N (inverse 1/n). mx ifftn already applies 1/n, so
@@ -1091,13 +1142,16 @@ def _linalg_slogdet(a):
     return sign, logabs, lu, (piv + 1).astype(mx.int32)
 
 
-def _linalg_solve_ex(a, b, left=True, check_errors=False):
+def _linalg_solve_ex_internal(a, b, left=True, check_errors=False):
+    # aten._linalg_solve_ex contract: (result, LU, pivots, info).
     x, y = _mx(a), _mx(b)
     r = mx.linalg.solve(x, y) if left else \
         mx.swapaxes(mx.linalg.solve(mx.swapaxes(x, -1, -2),
                                     mx.swapaxes(y, -1, -2)), -1, -2)
     lu, piv = mx.linalg.lu_factor(x)
-    info = mx.zeros(x.shape[:-2], dtype=mx.int32)
+    info = _first_bad_info(mx.diagonal(lu, axis1=-2, axis2=-1) == 0)
+    if check_errors and bool(np.array(mx.any(info != 0)).item()):
+        return _raise("_linalg_solve_ex singular")
     return r, lu, (piv + 1).astype(mx.int32), info
 
 
@@ -1266,6 +1320,36 @@ def _interpolate(a, size=None, scale_factor=None, mode="nearest",
     yi = (mx.arange(th) * (h / th)).astype(mx.int32)
     xi = (mx.arange(tw) * (w / tw)).astype(mx.int32)
     return x[:, yi][:, :, xi].transpose(0, 3, 1, 2)
+
+
+def _diagonal(a, offset: int = 0, dim1: int = 0, dim2: int = 1):
+    """aten.diagonal parity: mx.diagonal with torch's axis order kept.
+
+    torch.diagonal reads dim1/dim2 directly (no transposition), returns the
+    diagonal as the LAST axis with the leading axes in the original order.
+    Negative offsets index below the main diagonal, matching torch.
+    """
+    x = _mx(a)
+    nd = x.ndim
+    if nd == 0:
+        raise ValueError("diagonal() requires a tensor with at least 1 dimension")
+    d1, d2 = dim1 % nd, dim2 % nd
+    if d1 == d2:
+        raise ValueError("diagonal(): dim1 and dim2 cannot be equal")
+    # mx.diagonal follows numpy's contract, which is also torch's: the
+    # remaining axes keep their order and the diagonal is appended last.
+    return mx.diagonal(x, offset=offset, axis1=d1, axis2=d2)
+
+
+def _trace(a):
+    """aten.trace parity: sum of the main-diagonal via the batched diagonal."""
+    x = _mx(a)
+    if x.ndim < 2:
+        raise ValueError("trace() requires a tensor with at least 2 dimensions")
+    if x.ndim > 2:
+        # torch.trace is not batched: only the last two dims form the matrix
+        raise ValueError("trace(): expected a matrix")
+    return mx.sum(mx.diagonal(x, offset=0, axis1=0, axis2=1), axis=-1)
 
 
 def _topk(a, k, dim=-1, largest=True, sorted=True):
@@ -2920,7 +3004,7 @@ def _tri_indices(row, col, offset, dtype, lower):
     return mx.array(idx).astype(mdt)
 
 
-def _pixel_shuffle(a, upscale_factor):
+def _pixel_shuffle_nchw(a, upscale_factor):
     # (N, C*r^2, H, W) -> (N, C, H*r, W*r); channels decompose (c, rh, rw).
     a = _mx(a)
     r = int(upscale_factor)
@@ -2930,7 +3014,7 @@ def _pixel_shuffle(a, upscale_factor):
     return mx.reshape(a, (n, c // (r * r), h * r, w * r))
 
 
-def _pixel_unshuffle(a, downscale_factor):
+def _pixel_unshuffle_nchw(a, downscale_factor):
     a = _mx(a)
     r = int(downscale_factor)
     n, c, h, w = a.shape
@@ -3819,12 +3903,43 @@ _FUNC_SPECS = {
     "tanh_backward": _tanh_backward,
     "nll_loss_forward": _nll_loss_forward,
     "nll_loss_backward": _nll_loss_backward,
+    "_embedding_bag": lambda w, i, o, scale_grad_by_freq=False, mode=0,
+                             sparse=False, per_sample_weights=None,
+                             include_last_offset=False, padding_idx=-1, **k:
+        _embedding_bag_fwd(w, i, o, scale_grad_by_freq, mode, sparse,
+                           per_sample_weights, include_last_offset,
+                           padding_idx, False),
+    "_embedding_bag_forward_only": lambda w, i, o, scale_grad_by_freq=False,
+                                          mode=0, sparse=False,
+                                          per_sample_weights=None,
+                                          include_last_offset=False,
+                                          padding_idx=-1, **k:
+        _embedding_bag_fwd(w, i, o, scale_grad_by_freq, mode, sparse,
+                           per_sample_weights, include_last_offset,
+                           padding_idx, True),
+    "_addmm_activation": lambda bias, m1, m2, beta=1, alpha=1,
+                                use_gelu=False, **k:
+        (mx.maximum(beta * _mx(bias) + alpha * _mx(m1) @ _mx(m2),
+                    mx.zeros(1))
+         if not use_gelu else
+         0.5 * (beta * _mx(bias) + alpha * _mx(m1) @ _mx(m2)) *
+         (1.0 + mx.erf((beta * _mx(bias) + alpha * _mx(m1) @ _mx(m2))
+                       / math.sqrt(2.0)))),
+    "_prelu_kernel": lambda a, w, **k:
+        mx.where(_mx(a) > 0, _mx(a), _mx(a) * _mx(w).astype(_mx(a).dtype)),
+    "_prelu_kernel_backward": _prelu_kernel_bw,
+    "_convolution": lambda x, w, b, stride, padding, dilation, transposed,
+                           output_padding, groups, benchmark=False,
+                           deterministic=False, cudnn_enabled=True,
+                           allow_tf32=True, **k:
+        _convolution(x, w, b, stride, padding, dilation, transposed,
+                     output_padding, groups),
     "_fft_c2c": _fft_c2c,
     "_fft_r2c": _fft_r2c,
     "_fft_c2r": _fft_c2r,
     "_linalg_det": _linalg_det,
     "_linalg_slogdet": _linalg_slogdet,
-    "_linalg_solve_ex": _linalg_solve_ex,
+    "_linalg_solve_ex": _linalg_solve_ex_internal,
     "_linalg_eigh": _linalg_eigh,
     "_linalg_eigvals": lambda a, **k: mx.linalg.eigvals(_mx(a)),
     "_linalg_svd": _linalg_svd,
@@ -3982,6 +4097,8 @@ _FUNC_SPECS = {
     "argmax": lambda a, dim=None, keepdim=False: mx.argmax(a, axis=dim, keepdims=keepdim),
     "argmin": lambda a, dim=None, keepdim=False: mx.argmin(a, axis=dim, keepdims=keepdim),
     "topk": _topk,
+    "diagonal": _diagonal,
+    "trace": _trace,
     "multinomial": _multinomial,
     "histc": _histc,
     "histogram": _histogram,
@@ -4276,6 +4393,7 @@ _SAMPLERS = {"uniform", "normal", "cauchy", "exponential", "geometric",
 # cheap elementwise binops whose sampled forms can arrive with scalar-only
 # args (aten.mul.default(2, 3) style — no mx input to trip has_mx)
 _ALWAYS_LOWER = {"max_pool2d", "max_pool2d_with_indices",
+                 "diagonal", "trace",
                  "max_pool2d_with_indices_backward", "avg_pool2d",
                  "avg_pool2d_backward", "adaptive_avg_pool2d",
                  "_adaptive_avg_pool2d", "adaptive_avg_pool2d_backward",
