@@ -1374,17 +1374,121 @@ def _fused_rms_norm(x, normalized_shape, w, eps):
 
 
 def _nll_loss_backward(gout, a, target, weight, reduction, ignore_index, tw):
-    if weight is not None:
-        return _raise("nll_loss_backward weight")
+    # nll_loss_backward / nll_loss2d_backward: x (N,C,*), target (N,*).
+    # Per-position grad = -gout*w[target] (/ total_weight for mean),
+    # scattered into the target channel; ignore_index positions are 0.
     a, t = _mx(a), _mx(target).astype(mx.int32)
-    n = a.shape[0]
-    m = (t != ignore_index).astype(a.dtype)
-    if reduction == 1:
-        g = -_mx(gout) * m / mx.maximum(_mx(tw).astype(a.dtype), 1e-12)
+    C = a.shape[1]
+    m = t != ignore_index
+    # aten device-asserts on targets outside [0, C) that are not
+    # ignore_index; a silent all-false mask would zero that gradient row.
+    bad = m & ((t < 0) | (t >= C))
+    if bool(np.array(mx.any(bad)).item()):
+        return _raise("nll_loss_backward target out of range")
+    tc = mx.where(m, t, mx.zeros_like(t))
+    if weight is not None:
+        wsel = _mx(weight)[tc]
     else:
-        g = -_mx(gout).reshape(-1)[:n] * m
-    onehot = mx.equal(t.reshape(n, 1), mx.arange(a.shape[1]).reshape(1, -1))
-    return mx.where(onehot, g.reshape(n, 1), mx.zeros_like(a))
+        wsel = mx.ones_like(tc).astype(a.dtype)
+    g = -_mx(gout) * wsel
+    g = mx.where(m, g, mx.zeros_like(g))
+    if reduction == 1:
+        g = g / mx.maximum(_mx(tw).astype(a.dtype), 1e-12)
+    if g.ndim < a.ndim:
+        g = mx.expand_dims(g, 1)
+    shp = (1, C) + (1,) * (a.ndim - 2)
+    onehot = mx.equal(mx.expand_dims(tc, 1),
+                      mx.arange(C).reshape(shp))
+    return mx.where(onehot & mx.expand_dims(m, 1), g, mx.zeros_like(a))
+
+
+def _glu_backward(g, a, dim):
+    # GLU splits a into (x, y) halves along dim: da = g*σ(y),
+    # db = g*x*σ(y)*(1-σ(y)).
+    g, a = _mx(g), _mx(a)
+    n = a.shape[dim] // 2
+    x = mx.take(a, mx.arange(n), axis=dim)
+    y = mx.take(a, n + mx.arange(n), axis=dim)
+    sy = mx.sigmoid(y)
+    return mx.concatenate([g * sy, g * x * sy * (1 - sy)], axis=dim)
+
+
+def _hardtanh_backward(g, x, min_val, max_val):
+    g, x = _mx(g), _mx(x)
+    ok = (x > min_val) & (x < max_val)
+    return mx.where(ok, g, mx.zeros_like(g))
+
+
+def _leaky_relu_backward(g, x, negative_slope, self_is_result):
+    g, x = _mx(g), _mx(x)
+    return mx.where(x > 0, g, g * negative_slope)
+
+
+def _logit_backward(g, x, eps):
+    xo, x = _opmath_f32(x)
+    d = _mx(g) / (x * (1.0 - x))
+    if eps is not None:
+        lo, hi = eps, 1.0 - eps
+        d = mx.where((x >= lo) & (x <= hi), d, mx.zeros_like(d))
+    return d.astype(xo.dtype)
+
+
+def _log_sigmoid_backward(g, x, buffer):
+    # grad = g * σ(-x); buffer is e^{-|x|} from the forward.
+    g, x, b = _mx(g), _mx(x), _mx(buffer)
+    sig = mx.where(x >= 0, b / (1 + b), 1 / (1 + b))
+    return g * sig
+
+
+def _mish_backward(g, x):
+    # d/dx x*tanh(softplus(x)) = tanh(sp) + x*σ(x)*(1-tanh(sp)^2).
+    xo, xf = _opmath_f32(x)
+    sp = mx.logaddexp(xf, mx.zeros_like(xf))
+    tsp = mx.tanh(sp)
+    sx = mx.sigmoid(xf)
+    return (_mx(g) * (tsp + xf * sx * (1 - tsp * tsp))).astype(xo.dtype)
+
+
+def _red_scale(g, a, reduction):
+    # elementwise loss backward: mean divides g by numel(a).
+    if reduction == 1:
+        return _mx(g) / float(a.size)
+    return _mx(g)
+
+
+def _mse_loss_backward(g, a, t, reduction):
+    a, t = _mx(a), _mx(t)
+    return _red_scale(g, a, reduction) * 2.0 * (a - t)
+
+
+def _smooth_l1_loss_backward(g, a, t, reduction, beta):
+    a, t = _mx(a), _mx(t)
+    d = a - t
+    ad = mx.abs(d)
+    dl = mx.where(ad < beta, d / beta, mx.sign(d))
+    return _red_scale(g, a, reduction) * dl
+
+
+def _soft_margin_loss_backward(g, a, t, reduction):
+    a, t = _mx(a), _mx(t)
+    dl = -t / (1.0 + mx.exp(t * a))
+    return _red_scale(g, a, reduction) * dl
+
+
+def _huber_loss_backward(g, a, t, reduction, delta):
+    a, t = _mx(a), _mx(t)
+    d = a - t
+    dl = mx.clip(d, -delta, delta)
+    return _red_scale(g, a, reduction) * dl
+
+
+def _bce_backward(g, a, t, weight, reduction):
+    ao, a = _opmath_f32(a)
+    t = _opmath_f32(t)[1]
+    d = (a - t) / (a * (1.0 - a))
+    if weight is not None:
+        d = d * _mx(weight)
+    return (_red_scale(g, a, reduction) * d).astype(ao.dtype)
 
 
 def _bn_no_update(x, w, b, rm, rv, momentum, eps):
@@ -4348,6 +4452,50 @@ def _isin(elements, test_elements, assume_unique=False, invert=False):
     return mx.logical_not(hit) if invert else hit
 
 
+def _hfft_norm_scale(s, norm):
+    prod = math.prod(s) if s else 1
+    return {"forward": 1.0 / prod, "ortho": prod ** -0.5}.get(norm or "backward", 1.0)
+
+
+def _hfftn(a, s=None, dim=None, norm=None):
+    # hfft over the axes in dim: irfft of conj(input), unnormalized raw
+    # sum, then the aten norm scale over the product of output sizes.
+    a = _mx(a)
+    if dim is None:
+        dim = tuple(range(a.ndim)) if s is None else tuple(range(a.ndim - len(s), a.ndim))
+    dim = tuple(d % a.ndim for d in dim)
+    if s is None:
+        # only the last transformed dim carries the half spectrum
+        s = tuple(a.shape[d] for d in dim[:-1]) + (2 * (a.shape[dim[-1]] - 1),)
+    s = tuple(int(v) for v in s)
+    return mx.fft.irfftn(mx.conj(a), s=s, axes=dim, norm="forward") * _hfft_norm_scale(s, norm)
+
+
+def _ihfftn(a, s=None, dim=None, norm=None):
+    # ihfft: conj of the raw-sum rfft of conj(input); backward norm
+    # divides by the product of the (full) fft sizes.
+    a = _mx(a)
+    if dim is None:
+        dim = tuple(range(a.ndim)) if s is None else tuple(range(a.ndim - len(s), a.ndim))
+    dim = tuple(d % a.ndim for d in dim)
+    if s is None:
+        s = tuple(a.shape[d] for d in dim)
+    s = tuple(int(v) for v in s)
+    raw = mx.conj(mx.fft.rfftn(mx.conj(a), s=s, axes=dim, norm="backward"))
+    fac = {"backward": 1.0 / math.prod(s), "ortho": math.prod(s) ** -0.5}.get(norm or "backward", 1.0)
+    return raw * fac
+
+
+def _istft(a, n_fft, hop_length=None, win_length=None, window=None,
+           center=True, normalized=False, onesided=None, length=None,
+           return_complex=False):
+    out = mx.fft.istft(_mx(a), n_fft=int(n_fft), hop_length=hop_length,
+                       win_length=win_length,
+                       window=None if window is None else _mx(window),
+                       center=center,
+                       norm="ortho" if normalized else "backward",
+                       onesided=onesided, length=length)
+    return out if return_complex else mx.real(out)
 def _poly(t, cs):
     # Horner over a python coefficient list (ascending powers).
     out = mx.zeros_like(t) + cs[-1]
@@ -4885,6 +5033,102 @@ def _sph_j0(x):
     x = _mx(x)
     return mx.where(x == 0, mx.ones_like(x), mx.sin(x) / x)
 
+def _em_tail(z, m, nr=8):
+    # Euler-Maclaurin tail for sum_{k>=0} (z+k)^{-m-1}: z^{-m}/m +
+    # z^{-m-1}/2 + sum_r B_{2r} (m+1)_{2r-1}/(2r)! z^{-m-2r}.
+    b2r = [1 / 6, -1 / 30, 1 / 42, -1 / 30, 5 / 66, -691 / 2730,
+           7 / 6, -3617 / 510]
+    out = z ** (-m) / m + z ** (-m - 1) / 2
+    rise = m + 1.0
+    for r in range(1, nr + 1):
+        coef = b2r[r - 1] * rise / math.factorial(2 * r)
+        out = out + coef * z ** (-m - 2 * r)
+        rise = rise * (m + 2 * r) * (m + 2 * r + 1)
+    return out
+
+def _polygamma(n, a):
+    # (-1)^{n+1} n! [ sum_{k<N} (x+k)^{-n-1} + EM tail at x+N ].
+    # n == 0 is digamma: psi(x) = ln z - 1/(2z) - sum_r B_{2r}/(2r z^{2r}).
+    d = _mx(a).dtype
+    x = _mx(a).astype(mx.float32)
+    n = int(n)
+    if n == 0:
+        nsh = 24
+        ks = mx.arange(nsh, dtype=mx.float32)
+        s = (x[..., None] + ks) ** (-1.0)
+        z = x + nsh
+        out = mx.log(z) - 1 / (2 * z) - s.sum(-1)
+        for r, b in ((1, 1 / 6), (2, -1 / 30), (3, 1 / 42), (4, -1 / 30),
+                     (5, 5 / 66), (6, -691 / 2730)):
+            out = out - b / (2 * r) * z ** (-2 * r)
+        return out.astype(d)
+    nsh = 24
+    ks = mx.arange(nsh, dtype=mx.float32)
+    s = (x[..., None] + ks) ** (-n - 1.0)
+    out = s.sum(-1) + _em_tail(x + nsh, float(n))
+    out = out * ((-1) ** (n + 1)) * math.factorial(n)
+    return out.astype(d)
+
+def _zeta(a, q):
+    # Hurwitz zeta(x, q) via Euler-Maclaurin: sum_{k<N} (q+k)^{-x} plus
+    # the same EM tail with s = x in place of m+1 -> m = x-1.
+    d = _mx(a).dtype
+    x, qq = mx.broadcast_arrays(_mx(a).astype(mx.float32),
+                                _mx(q).astype(mx.float32))
+    nsh = 24
+    ks = mx.arange(nsh, dtype=mx.float32)
+    s = ((qq[..., None] + ks) ** (-x[..., None])).sum(-1)
+    return (s + _em_tail(qq + nsh, x - 1.0)).astype(d)
+
+def _multigammaln(a, p):
+    d = _mx(a).dtype
+    x = _mx(a).astype(mx.float32)
+    out = x * (p * (p - 1) / 4.0) * 0.0 \
+        + (p * (p - 1) / 4.0) * math.log(math.pi)
+    for j in range(1, int(p) + 1):
+        out = out + _lgamma(x + (1 - j) / 2.0)
+    return out.astype(d)
+
+def _gammainc_pair(a, x):
+    # Returns (P, Q) regularized incomplete gamma, float32.
+    a, x = mx.broadcast_arrays(_mx(a).astype(mx.float32),
+                               _mx(x).astype(mx.float32))
+    g = mx.exp(-x + a * mx.log(mx.maximum(x, 1e-38)) - _lgamma(a))
+    # series for x < a+1: P = g * sum_k x^k / (a)_{k+1}
+    ap = a
+    term = 1.0 / a
+    psum = mx.zeros_like(a) + term
+    for _ in range(200):
+        ap = ap + 1
+        term = term * x / ap
+        psum = psum + term
+    p = mx.minimum(mx.maximum(g * psum, 0.0), 1.0)
+    # Lentz CF for x >= a+1: Q = g / h, h = x+1-a + 1(1-a)/(x+3-a+...)
+    tiny = 1e-30
+    f = mx.full_like(a, tiny)
+    c = mx.full_like(a, 1.0 / tiny)
+    dd = 1.0 / (x + 1 - a)
+    h = dd
+    for i in range(1, 200):
+        an = -i * (i - a)
+        b = x + 2 * i + 1 - a
+        dd = b + an * dd
+        dd = mx.where(mx.abs(dd) < tiny, tiny, dd)
+        c = b + an / c
+        c = mx.where(mx.abs(c) < tiny, tiny, c)
+        dd = 1.0 / dd
+        h = h * dd * c
+    qq = mx.minimum(mx.maximum(g * h, 0.0), 1.0)
+    sel = x < a + 1
+    return (mx.where(sel, p, 1 - qq), mx.where(sel, 1 - p, qq))
+
+def _gammainc(a, x):
+    d = _mx(a).dtype
+    return _gammainc_pair(a, x)[0].astype(d)
+
+def _gammaincc(a, x):
+    d = _mx(a).dtype
+    return _gammainc_pair(a, x)[1].astype(d)
 
 _FUNC_SPECS = {
     "linear": _linear,
@@ -4996,6 +5240,11 @@ _FUNC_SPECS = {
     # PT-AU-c: 2-D transforms (vision, spectrogram models)
     "fft_fft2": lambda a, s=None, dim=(-2, -1), norm=None: mx.fft.fft2(_mx(a), s, axes=dim, norm=norm or "backward"),
     "fft_ifft2": lambda a, s=None, dim=(-2, -1), norm=None: mx.fft.ifft2(_mx(a), s, axes=dim, norm=norm or "backward"),
+    "fft_hfft2": lambda a, s=None, dim=(-2, -1), norm=None: _hfftn(a, s, dim, norm),
+    "fft_hfftn": _hfftn,
+    "fft_ihfft2": lambda a, s=None, dim=(-2, -1), norm=None: _ihfftn(a, s, dim, norm),
+    "fft_ihfftn": _ihfftn,
+    "istft": _istft,
     "select": lambda a, dim, i: _slice(a, dim, i % a.shape[dim % a.ndim], i % a.shape[dim % a.ndim] + 1, 1)[tuple(0 if d == dim % a.ndim else slice(None) for d in range(a.ndim))],
     "slice": _slice, "narrow": lambda a, dim, s, n: _slice(a, dim, s, s + n, 1),
     "mean": _mean, "sum": _sum,
@@ -5106,6 +5355,9 @@ _FUNC_SPECS = {
         [scales_d, scales_h, scales_w] if scales_d is not None else None),
     "_upsample_bilinear2d_aa": _upsample_bilinear2d_aa,
     "_upsample_bicubic2d_aa": _upsample_bicubic2d_aa_v,
+    "special_zeta": _zeta, "special_polygamma": _polygamma,
+    "special_multigammaln": _multigammaln,
+    "special_gammainc": _gammainc, "special_gammaincc": _gammaincc,
     "avg_pool2d_backward": _avg_pool2d_backward,
     "adaptive_avg_pool2d": _adaptive_avg_pool2d,
     "_adaptive_avg_pool2d": _adaptive_avg_pool2d,
@@ -5182,6 +5434,19 @@ _FUNC_SPECS = {
     "_fused_rms_norm": _fused_rms_norm,
     "log_sigmoid_forward": _log_sigmoid_forward,
     "multilabel_margin_loss_forward": _mlm_forward,
+    "nll_loss2d_backward": _nll_loss_backward,
+    # PT-AL-bw: elementwise/loss backward family.
+    "glu_backward": _glu_backward,
+    "hardtanh_backward": _hardtanh_backward,
+    "leaky_relu_backward": _leaky_relu_backward,
+    "logit_backward": _logit_backward,
+    "log_sigmoid_backward": _log_sigmoid_backward,
+    "mish_backward": _mish_backward,
+    "mse_loss_backward": _mse_loss_backward,
+    "smooth_l1_loss_backward": _smooth_l1_loss_backward,
+    "soft_margin_loss_backward": _soft_margin_loss_backward,
+    "huber_loss_backward": _huber_loss_backward,
+    "binary_cross_entropy_backward": _bce_backward,
     "gelu_backward": _gelu_backward,
     "group_norm": _group_norm,
     "interpolate": _interpolate,
