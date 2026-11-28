@@ -39,6 +39,41 @@ struct TrackedRange {
   VkDeviceSize end;
 };
 
+// The byte window [lo, hi) of one allocation that a view can name: the
+// view's storage offset plus the element span its shape and strides
+// describe. data_size is the logical item count and understates a strided
+// footprint (a concat column slice over a wider parent), so the span
+// derives from strides: first = sum(min(0, (shape-1)*stride)), last =
+// sum(max(0, (shape-1)*stride)) items. Returns {0, 0} for a degenerate or
+// empty view; the caller keeps the bound descriptor range as the
+// conservative tracked window then.
+inline std::pair<VkDeviceSize, VkDeviceSize> view_hazard_window(
+    int64_t offset_bytes,
+    int ndim,
+    const int32_t* shape,
+    const int64_t* strides,
+    int64_t itemsize,
+    VkDeviceSize allocation_bytes) {
+  int64_t first = 0;
+  int64_t last = 0;
+  for (int ax = 0; ax < ndim; ++ax) {
+    if (shape[ax] <= 0) {
+      return {0, 0};
+    }
+    const int64_t span = static_cast<int64_t>(shape[ax] - 1) * strides[ax];
+    first += std::min<int64_t>(0, span);
+    last += std::max<int64_t>(0, span);
+  }
+  const int64_t lo = offset_bytes + first * itemsize;
+  const int64_t hi = offset_bytes + (last + 1) * itemsize;
+  const VkDeviceSize begin =
+      static_cast<VkDeviceSize>(std::max<int64_t>(0, lo));
+  const VkDeviceSize end = static_cast<VkDeviceSize>(
+      std::min<int64_t>(static_cast<int64_t>(allocation_bytes), hi));
+  return end > begin ? std::pair{begin, end}
+                     : std::pair<VkDeviceSize, VkDeviceSize>{0, 0};
+}
+
 // Open-addressed buffer -> dense slot index. Insert-only, linear probe,
 // bulk clear: the table is a flat array of entries (no per-entry node, no
 // bucket walk through pointers), so find() costs one cache line walk. Slot
@@ -225,6 +260,7 @@ class DependencyTracker {
       sets_.emplace_back();
     }
     sets_[s].reads.add(r.offset, r.end);
+    ++tracked_accesses_;
   }
 
   void add_write(const TrackedRange& w) {
@@ -233,6 +269,7 @@ class DependencyTracker {
       sets_.emplace_back();
     }
     sets_[s].writes.add(w.offset, w.end);
+    ++tracked_accesses_;
   }
 
   // Forget everything: a full barrier orders all earlier work. A table
@@ -250,11 +287,19 @@ class DependencyTracker {
         s.writes.clear();
       }
     }
+    tracked_accesses_ = 0;
   }
 
   // Slot-table capacity, for tests of the release rule.
   size_t bucket_count() const {
     return slots_.capacity();
+  }
+
+  // Range accesses recorded since the last clear(). The submission
+  // boundary carries the table forward, so this bounds how much carried
+  // state the next batch head scans before the fallback barrier fires.
+  uint32_t tracked_accesses() const {
+    return tracked_accesses_;
   }
 
  private:
@@ -272,7 +317,33 @@ class DependencyTracker {
 
   BufferSlots slots_;
   std::vector<Sets> sets_;
+  uint32_t tracked_accesses_{0};
 };
+
+// When the carried tracker recorded this many accesses, the next batch
+// head emits a real boundary barrier and the table clears: the amortized
+// fallback bounds carried-state memory and scan cost, correctness
+// unchanged. Phase 2 of docs/research/m2d6-boundary-barrier-design.md
+// (the M2D-6 submission-boundary carry).
+inline constexpr uint32_t kBoundaryTrackerAccessBudget = 4096;
+
+enum class BoundaryDecision : uint8_t { Skip, Barrier };
+
+// The submission-boundary decision on the carried tracker: an overlap
+// with surviving ranges, or the access-budget fallback, emits a real
+// barrier; provably disjoint head ranges skip it and ride the
+// submission's in-order wait. budget_forced is the encoder's flag set
+// when tracked_accesses() crossed kBoundaryTrackerAccessBudget at the
+// boundary.
+inline BoundaryDecision boundary_decision(
+    const DependencyTracker& carried,
+    std::span<const TrackedRange> reads,
+    std::span<const TrackedRange> writes,
+    bool budget_forced) {
+  return (budget_forced || carried.needs_barrier(reads, writes))
+             ? BoundaryDecision::Barrier
+             : BoundaryDecision::Skip;
+}
 
 // One buffered node's access sets for wave scheduling: the byte ranges a
 // node reads and writes (SPIR-V reflected readonly/writeonly split).
