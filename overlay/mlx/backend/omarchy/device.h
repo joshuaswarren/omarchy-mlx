@@ -1841,12 +1841,14 @@ inline bool gemv_balanced_qkv_part(const std::string& device_name) {
 
 // Paired 128-half-workgroup RMSNorm (RMSNorm + RMSNorm fold into
 // FastRmsNormPair128BF16): bit-identical to the two solo dispatches and
-// strictly fewer launches, so the only question is launch-vs-work
-// balance, which the G14C paired ABBA measured (DEC-29). Other parts
-// keep the solo dispatches until their own ABBA lands.
-// MLX_OMARCHY_NORM_PAIR128=1/0 overrides on any part. Pure.
-inline bool norm_pair128_default_part(const std::string& device_name) {
-  return device_name.find("G14C") != std::string::npos;
+// strictly fewer launches (457 -> 439 dispatches/token on the 2B decode
+// tape), so the only question is launch-vs-work balance. The G14C
+// paired ABBA measured it neutral-to-negative (DEC-29): -0.52%/-0.31%
+// on 2B, +0.20%/-0.05% on 4B — the saved launches were not the
+// bottleneck, so no part defaults it on. Parts admit it via their own
+// ABBA; MLX_OMARCHY_NORM_PAIR128=1/0 overrides on any part. Pure.
+inline bool norm_pair128_default_part(const std::string&) {
+  return false;
 }
 
 // The 128-wide subgroup norm at the fused rope+norm dispatch
