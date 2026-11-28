@@ -4901,6 +4901,102 @@ def _sph_j0(x):
     x = _mx(x)
     return mx.where(x == 0, mx.ones_like(x), mx.sin(x) / x)
 
+def _em_tail(z, m, nr=8):
+    # Euler-Maclaurin tail for sum_{k>=0} (z+k)^{-m-1}: z^{-m}/m +
+    # z^{-m-1}/2 + sum_r B_{2r} (m+1)_{2r-1}/(2r)! z^{-m-2r}.
+    b2r = [1 / 6, -1 / 30, 1 / 42, -1 / 30, 5 / 66, -691 / 2730,
+           7 / 6, -3617 / 510]
+    out = z ** (-m) / m + z ** (-m - 1) / 2
+    rise = m + 1.0
+    for r in range(1, nr + 1):
+        coef = b2r[r - 1] * rise / math.factorial(2 * r)
+        out = out + coef * z ** (-m - 2 * r)
+        rise = rise * (m + 2 * r) * (m + 2 * r + 1)
+    return out
+
+def _polygamma(n, a):
+    # (-1)^{n+1} n! [ sum_{k<N} (x+k)^{-n-1} + EM tail at x+N ].
+    # n == 0 is digamma: psi(x) = ln z - 1/(2z) - sum_r B_{2r}/(2r z^{2r}).
+    d = _mx(a).dtype
+    x = _mx(a).astype(mx.float32)
+    n = int(n)
+    if n == 0:
+        nsh = 24
+        ks = mx.arange(nsh, dtype=mx.float32)
+        s = (x[..., None] + ks) ** (-1.0)
+        z = x + nsh
+        out = mx.log(z) - 1 / (2 * z) - s.sum(-1)
+        for r, b in ((1, 1 / 6), (2, -1 / 30), (3, 1 / 42), (4, -1 / 30),
+                     (5, 5 / 66), (6, -691 / 2730)):
+            out = out - b / (2 * r) * z ** (-2 * r)
+        return out.astype(d)
+    nsh = 24
+    ks = mx.arange(nsh, dtype=mx.float32)
+    s = (x[..., None] + ks) ** (-n - 1.0)
+    out = s.sum(-1) + _em_tail(x + nsh, float(n))
+    out = out * ((-1) ** (n + 1)) * math.factorial(n)
+    return out.astype(d)
+
+def _zeta(a, q):
+    # Hurwitz zeta(x, q) via Euler-Maclaurin: sum_{k<N} (q+k)^{-x} plus
+    # the same EM tail with s = x in place of m+1 -> m = x-1.
+    d = _mx(a).dtype
+    x, qq = mx.broadcast_arrays(_mx(a).astype(mx.float32),
+                                _mx(q).astype(mx.float32))
+    nsh = 24
+    ks = mx.arange(nsh, dtype=mx.float32)
+    s = ((qq[..., None] + ks) ** (-x[..., None])).sum(-1)
+    return (s + _em_tail(qq + nsh, x - 1.0)).astype(d)
+
+def _multigammaln(a, p):
+    d = _mx(a).dtype
+    x = _mx(a).astype(mx.float32)
+    out = x * (p * (p - 1) / 4.0) * 0.0 \
+        + (p * (p - 1) / 4.0) * math.log(math.pi)
+    for j in range(1, int(p) + 1):
+        out = out + _lgamma(x + (1 - j) / 2.0)
+    return out.astype(d)
+
+def _gammainc_pair(a, x):
+    # Returns (P, Q) regularized incomplete gamma, float32.
+    a, x = mx.broadcast_arrays(_mx(a).astype(mx.float32),
+                               _mx(x).astype(mx.float32))
+    g = mx.exp(-x + a * mx.log(mx.maximum(x, 1e-38)) - _lgamma(a))
+    # series for x < a+1: P = g * sum_k x^k / (a)_{k+1}
+    ap = a
+    term = 1.0 / a
+    psum = mx.zeros_like(a) + term
+    for _ in range(200):
+        ap = ap + 1
+        term = term * x / ap
+        psum = psum + term
+    p = mx.minimum(mx.maximum(g * psum, 0.0), 1.0)
+    # Lentz CF for x >= a+1: Q = g / h, h = x+1-a + 1(1-a)/(x+3-a+...)
+    tiny = 1e-30
+    f = mx.full_like(a, tiny)
+    c = mx.full_like(a, 1.0 / tiny)
+    dd = 1.0 / (x + 1 - a)
+    h = dd
+    for i in range(1, 200):
+        an = -i * (i - a)
+        b = x + 2 * i + 1 - a
+        dd = b + an * dd
+        dd = mx.where(mx.abs(dd) < tiny, tiny, dd)
+        c = b + an / c
+        c = mx.where(mx.abs(c) < tiny, tiny, c)
+        dd = 1.0 / dd
+        h = h * dd * c
+    qq = mx.minimum(mx.maximum(g * h, 0.0), 1.0)
+    sel = x < a + 1
+    return (mx.where(sel, p, 1 - qq), mx.where(sel, 1 - p, qq))
+
+def _gammainc(a, x):
+    d = _mx(a).dtype
+    return _gammainc_pair(a, x)[0].astype(d)
+
+def _gammaincc(a, x):
+    d = _mx(a).dtype
+    return _gammainc_pair(a, x)[1].astype(d)
 
 _FUNC_SPECS = {
     "linear": _linear,
@@ -5104,6 +5200,9 @@ _FUNC_SPECS = {
         [scales_d, scales_h, scales_w] if scales_d is not None else None),
     "_upsample_bilinear2d_aa": _upsample_bilinear2d_aa,
     "_upsample_bicubic2d_aa": _upsample_bicubic2d_aa_v,
+    "special_zeta": _zeta, "special_polygamma": _polygamma,
+    "special_multigammaln": _multigammaln,
+    "special_gammainc": _gammainc, "special_gammaincc": _gammaincc,
     "avg_pool2d_backward": _avg_pool2d_backward,
     "adaptive_avg_pool2d": _adaptive_avg_pool2d,
     "_adaptive_avg_pool2d": _adaptive_avg_pool2d,
