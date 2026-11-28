@@ -682,6 +682,31 @@ def test_nll_loss2d_backward():
                              torch.tensor(9.0)))
 
 
+def test_backward_edge_gates():
+    """Review pins: nll_loss_backward defers on a target outside [0, C)
+    that is not ignore_index (aten device-asserts), and logit_backward's
+    eps gate is inclusive at the boundary (g/(eps(1-eps)), not 0)."""
+    a = torch.ops.aten
+    x = mx.zeros((2, 5))
+    try:
+        mlx_vulkan._nll_loss_backward(mx.ones((2,)), x,
+                                      mx.array([3, 7]), None, 0, -100,
+                                      mx.array(1.0))
+        raise AssertionError("out-of-range target did not defer")
+    except NotImplementedError:
+        pass
+    out = mlx_vulkan._nll_loss_backward(mx.ones((2,)), x,
+                                        mx.array([3, -100]), None, 0, -100,
+                                        mx.array(1.0))
+    assert tuple(out.shape) == (2, 5), out.shape
+    eps = 0.1
+    xt = torch.tensor([eps, 1.0 - eps, 0.5])
+    ref = a.logit_backward(torch.tensor([1.0]), xt, eps)
+    got = mlx_vulkan._logit_backward(mx.array([1.0]),
+                                     mx.array([eps, 1.0 - eps, 0.5]), eps)
+    _cmp("logit_backward_eps_boundary", got, ref)
+
+
 if __name__ == "__main__":
     test_native_layer_norm_backward()
     test_embedding_dense_backward()
@@ -705,6 +730,7 @@ if __name__ == "__main__":
     test_pad_view_backward_family()
     test_elementwise_loss_backward_family()
     test_nll_loss2d_backward()
+    test_backward_edge_gates()
     print("ALL PASS")
 
 

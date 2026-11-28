@@ -1293,6 +1293,11 @@ def _nll_loss_backward(gout, a, target, weight, reduction, ignore_index, tw):
     a, t = _mx(a), _mx(target).astype(mx.int32)
     C = a.shape[1]
     m = t != ignore_index
+    # aten device-asserts on targets outside [0, C) that are not
+    # ignore_index; a silent all-false mask would zero that gradient row.
+    bad = m & ((t < 0) | (t >= C))
+    if bool(np.array(mx.any(bad)).item()):
+        return _raise("nll_loss_backward target out of range")
     tc = mx.where(m, t, mx.zeros_like(t))
     if weight is not None:
         wsel = _mx(weight)[tc]
@@ -1337,7 +1342,7 @@ def _logit_backward(g, x, eps):
     d = _mx(g) / (x * (1.0 - x))
     if eps is not None:
         lo, hi = eps, 1.0 - eps
-        d = mx.where((x > lo) & (x < hi), d, mx.zeros_like(d))
+        d = mx.where((x >= lo) & (x <= hi), d, mx.zeros_like(d))
     return d.astype(xo.dtype)
 
 
