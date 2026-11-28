@@ -569,21 +569,43 @@ int main(int argc, char** argv) {
       ++failures;
     }
     unsetenv("MLX_OMARCHY_RESNORM_D2560_R2S10");
+    unsetenv("MLX_OMARCHY_RESNORM_D2560_R2S20");
+    if (mlx::core::omarchy::qmm_resnorm_d2560_r2s20_up_default_part("Apple M1 Max (G13C C0)") ||
+        !mlx::core::omarchy::qmm_resnorm_d2560_r2s20_up_default_part("Apple M2 Max (G14C B1)") ||
+        mlx::core::omarchy::qmm_resnorm_d2560_r2s20_up_default_part("Apple M1 (G13G B1)") ||
+        mlx::core::omarchy::qmm_resnorm_d2560_r2s20_up_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
+      std::cout << "FAIL: qmm_resnorm_d2560_r2s20_up_default_part part check\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_RESNORM_D2560_R2S20", "0", 1);
+    if (mlx::core::omarchy::qmm_resnorm_d2560_r2s20_up_default_part("Apple M2 Max (G14C B1)")) {
+      std::cout << "FAIL: qmm_resnorm_d2560_r2s20_up_default_part =0 override\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_RESNORM_D2560_R2S20", "1", 1);
+    if (!mlx::core::omarchy::qmm_resnorm_d2560_r2s20_up_default_part("Apple M1 Max (G13C C0)")) {
+      std::cout << "FAIL: qmm_resnorm_d2560_r2s20_up_default_part =1 override\n";
+      ++failures;
+    }
+    unsetenv("MLX_OMARCHY_RESNORM_D2560_R2S20");
     unsetenv("MLX_OMARCHY_MULTI_3M_R2S32");
-    if (!mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M1 Max (G13C C0)") ||
-        mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M2 Max (G14C B1)") ||
-        mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M1 (G13G B1)") ||
-        mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
+    if (!mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M1 Max (G13C C0)", 6144u) ||
+        !mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M1 Max (G13C C0)", 10240u) ||
+        !mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M2 Max (G14C B1)", 6144u) ||
+        mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M2 Max (G14C B1)", 10240u) ||
+        mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M1 (G13G B1)", 6144u) ||
+        mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("llvmpipe (LLVM 15.0.6, 256 bits)", 6144u)) {
       std::cout << "FAIL: qmm_g13c_multi_3m_r2s32_default_part part check\n";
       ++failures;
     }
     setenv("MLX_OMARCHY_MULTI_3M_R2S32", "0", 1);
-    if (mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M1 Max (G13C C0)")) {
+    if (mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M1 Max (G13C C0)") ||
+        mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M2 Max (G14C B1)")) {
       std::cout << "FAIL: qmm_g13c_multi_3m_r2s32_default_part =0 override\n";
       ++failures;
     }
     setenv("MLX_OMARCHY_MULTI_3M_R2S32", "1", 1);
-    if (!mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M2 Max (G14C B1)")) {
+    if (!mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M1 (G13G B1)")) {
       std::cout << "FAIL: qmm_g13c_multi_3m_r2s32_default_part =1 override\n";
       ++failures;
     }
