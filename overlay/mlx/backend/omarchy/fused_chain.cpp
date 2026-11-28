@@ -5039,9 +5039,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       const array& w = node.inputs()[1];
       if (w.dtype() != bfloat16 ||
-          (w.size() != 1 && w.size() != row_length) ||
-          node.inputs()[0].primitive().stream() !=
-              node.primitive().stream()) {
+          (w.size() != 1 && w.size() != row_length)) {
         continue;
       }
       const Device* d = stream_device(node);
