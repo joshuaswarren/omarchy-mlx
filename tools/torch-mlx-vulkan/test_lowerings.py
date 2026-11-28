@@ -5179,7 +5179,7 @@ if __name__ == "__main__":
     test_embedding_bag_misc_family()
     test_linalg_fft_internal_family()
     test_fft_residue()
-    test_set_extras() (torch-mlx-vulkan: lower the set/index extras family)
+    test_set_extras()
     print("ALL PASS")
 
 
