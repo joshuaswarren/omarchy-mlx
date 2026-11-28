@@ -957,12 +957,20 @@ inline bool qmm_resnorm_vec4_default(const std::string& device_name) {
       device_name.find("G13G") != std::string::npos;
 }
 
-// Width-aware overload: G13C enables ResNormVec4 R2S32W2 strictly at
-// row_length == 4096 (64 WGs = 2.00 full waves on 32 cores), keeping
-// D=2560 (Qwen3-4B) and D=2048 on R2S8W2VecFast. Pure.
+// Width-aware overload: G14C enables ResNormVec4 R2S32W2 strictly at
+// row_length == 2048 or 4096 (where the specialized D2048/D4096 kernels run
+// 32/64 WGs cleanly on 38 cores), keeping D=2560 (Qwen3-4B, which would
+// otherwise launch 40 WGs = 38+2 tail wave on the generic kernel) on
+// R2S8W2VecFast (+10.01% at ctx=512, +8.34% at ctx=2048, bit-exact).
+// G13C enables ResNormVec4 R2S32W2 strictly at row_length == 4096 (64 WGs =
+// 2.00 full waves on 32 cores), keeping D=2560 and D=2048 on R2S8W2VecFast.
+// Pure.
 inline bool qmm_resnorm_vec4_default(
     const std::string& device_name,
     uint32_t row_length) {
+  if (device_name.find("G14C") != std::string::npos) {
+    return row_length == 2048u || row_length == 4096u;
+  }
   return qmm_resnorm_vec4_default(device_name) ||
       (device_name.find("G13C") != std::string::npos && row_length == 4096u);
 }
@@ -976,11 +984,15 @@ inline bool qmm_resnorm_r2s32_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos;
 }
 
-// Width-aware overload: G13C pairs R2S32W2 strictly with row_length == 4096
-// (64 WGs = 2.00 full waves on 32 cores). Pure.
+// Width-aware overload: G14C pairs R2S32W2 strictly with row_length == 2048 or
+// 4096; G13C pairs R2S32W2 strictly with row_length == 4096 (64 WGs = 2.00
+// full waves on 32 cores). Pure.
 inline bool qmm_resnorm_r2s32_default(
     const std::string& device_name,
     uint32_t row_length) {
+  if (device_name.find("G14C") != std::string::npos) {
+    return row_length == 2048u || row_length == 4096u;
+  }
   return qmm_resnorm_r2s32_default(device_name) ||
       (device_name.find("G13C") != std::string::npos && row_length == 4096u);
 }
@@ -1143,19 +1155,22 @@ inline bool qmm_g14c_multi_r2s16_default_part(const std::string& device_name) {
          device_name.find("G13C") != std::string::npos;
 }
 
-// G13C-gated HD=128 SdpaOnlineRope fast path (parallel Phase-A sg 2..3 RoPE
+// HD=128 SdpaOnlineRope fast path (parallel Phase-A sg 2..3 RoPE
 // trig + 2-barrier subgroupShuffleDown K pack via disjoint s_q[128] + preloaded
 // epilogue with single 1/denom). Bit-identical (0 ULP) to the default HD=128
 // kernel. Default on for G13C (Apple M1 Max, Qwen3-4B 4-bit decode,
 // DEFER_TOKENS=0: #1055 +1.27% / -0.132 ms/tok + #1059 +0.39% / -0.039 ms/tok
-// 5/5 pairs at ctx=512 and +0.36% / -0.040 ms/tok 3/3 pairs at ctx=2048) and
-// G13G (Apple M1); MLX_OMARCHY_SDPA_G13C_FAST=1/0 overrides on any part. Pure.
+// 5/5 pairs at ctx=512 and +0.36% / -0.040 ms/tok 3/3 pairs at ctx=2048),
+// G13G (Apple M1), and G14C (Apple M2 Max, Qwen3-4B ctx=512 +1.42% over
+// Split-K with sdpa_split_min_keys=768, bit-exact);
+// MLX_OMARCHY_SDPA_G13C_FAST=1/0 overrides on any part. Pure.
 inline bool sdpa_g13c_fast_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_SDPA_G13C_FAST")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G13C") != std::string::npos ||
-      device_name.find("G13G") != std::string::npos;
+      device_name.find("G13G") != std::string::npos ||
+      device_name.find("G14C") != std::string::npos;
 }
 
 // G14C-gated HD=256 non-split SdpaOnlineRope fast path (parallel Phase-A
@@ -1408,8 +1423,10 @@ inline uint32_t sdpa_split_min_keys(const std::string& device_name) {
   // (+9.32%, 5/5, k_len ~264..328), bit-identical tokens; ctx below 256 unmeasured,
   // so the threshold sits at the measured boundary.
   if (device_name.find("G13C") != std::string::npos) return 256;
-  // G14C: 5-pair ABBA Qwen3-4B decode (64-key value-phase split vs default) wins at ctx 128 (+1.10%), 192 (+3.02%), and 256 (+7.99%), bit-identical tokens.
-  if (device_name.find("G14C") != std::string::npos) return 128;
+  // G14C: with SdpaDecodeOnlineRopeSg32BF16Hd128G13C enabled, non-split beats
+  // Split-K on Qwen3-4B through ctx=512 (+1.42%, bit-exact) while Split-K
+  // crosses over at ctx=768 (98.86 vs 98.73 tok/s) and dominates ctx=2048.
+  if (device_name.find("G14C") != std::string::npos) return 768;
   if (device_name.find("G17C") != std::string::npos) return 320;  // initial M5 placeholder pending M5 calibration
   if (device_name.find("G13S") != std::string::npos) return 192;
   if (device_name.find("G14G") != std::string::npos) return 192;
