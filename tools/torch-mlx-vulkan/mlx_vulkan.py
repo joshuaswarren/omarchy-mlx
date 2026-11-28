@@ -1229,6 +1229,10 @@ def _prod(a, dim=None, keepdim=False, dtype=None, **k):
         if dtype not in _MX_DT:
             return _raise(f"prod dtype {dtype}")
         a = a.astype(_MX_DT[dtype])  # aten casts the INPUT before reducing
+    elif _is_integral_dtype(a.dtype):
+        # torch.prod promotes integral/bool inputs to int64 when dtype is
+        # unset; without it the product also wraps at 2**31.
+        a = a.astype(mx.int64)
     if a.ndim == 0:
         return a
     axis = tuple(dim) if isinstance(dim, (list, tuple)) else dim
@@ -1254,7 +1258,13 @@ def _nanmedian(a, dim=None, keepdim=False):
             with mx.stream(mx.cpu):
                 idx = mx.argsort(flat, axis=-1)
         else:
-            idx = mx.argsort(flat, axis=-1)
+            # (isnan, value) lexsort: a masked NaN and a real +inf tie on
+            # the sort key, and a plain argsort can put the NaN first.
+            # argsort is stable, so ordering by isnan first keeps real
+            # +inf ahead of the masked tail inside the tie block.
+            i1 = mx.argsort(flat_nan.astype(mx.int32), axis=-1)
+            i2 = mx.argsort(mx.take_along_axis(flat, i1, axis=-1), axis=-1)
+            idx = mx.take_along_axis(i1, i2, axis=-1)
         v = mx.take_along_axis(a.reshape(-1), idx, axis=-1)
         m = mx.sum(mx.logical_not(flat_nan).astype(mx.int32))
         # all-NaN input: sel clamps to 0 and every position holds NaN anyway
@@ -1270,7 +1280,10 @@ def _nanmedian(a, dim=None, keepdim=False):
         with mx.stream(mx.cpu):
             idx = mx.argsort(aft, axis=-1)
     else:
-        idx = mx.argsort(aft, axis=-1)
+        isnant0 = mx.transpose(isnan, axes=perm)
+        i1 = mx.argsort(isnant0.astype(mx.int32), axis=-1)
+        i2 = mx.argsort(mx.take_along_axis(aft, i1, axis=-1), axis=-1)
+        idx = mx.take_along_axis(i1, i2, axis=-1)
     v = mx.take_along_axis(at, idx, axis=-1)
     isnant = mx.transpose(isnan, axes=perm)
     m = mx.sum(mx.logical_not(isnant).astype(mx.int32), axis=-1, keepdims=True)

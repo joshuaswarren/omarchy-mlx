@@ -3561,6 +3561,19 @@ def test_reduction_variants():
         close(torch.as_tensor(out).float().numpy(), ref.float().numpy(),
               f"{target} {kw}")
 
+    # integral prod promotes to int64 like torch; without the cast the
+    # product wraps at 2**31
+    pi = torch.tensor([100000, 100000], dtype=torch.int32)
+    ref, out = run_one(torch.ops.aten.prod.default, (pi,), {})
+    assert ref.dtype == torch.int64 and torch.as_tensor(out).dtype == ref.dtype
+    assert ref.item() == 10000000000 and torch.as_tensor(out).item() == ref.item()
+
+    # masked-NaN vs real +inf tie: the (isnan, value) lexsort keeps real
+    # +inf ahead of the masked tail, so the median picks inf like torch
+    ref, out = run_one(torch.ops.aten.nanmedian.default,
+                       (torch.tensor([np.nan, np.inf]),), {})
+    assert _np(out).item() == ref.item() == np.inf
+
     # aminmax returns the (min, max) pair through the executor
     for kw in [{}, {"dim": 1}, {"dim": 0, "keepdim": True}]:
         ref, out = run_one(torch.ops.aten.aminmax.default, (torch.tensor(x32),), kw)
@@ -3597,7 +3610,17 @@ def test_reduction_variants():
                           atol=1e-6, equal_nan=True).all(), \
             (dim, keepdim, held, v_full)
 
-    # int64 nanmedian: no NaN path, still a correct lower-middle median
+    # nanmedian.dim on NaN/+inf rows: real +inf beats the masked NaN
+    xninf = np.array([[np.nan, np.inf, 1.0], [np.inf, np.nan, np.inf]])
+    ref = torch.nanmedian(torch.tensor(xninf), 1)
+    vals, idx = mlx_vulkan._nanmedian(mx.array(xninf), dim=1)
+    assert np.array_equal(_np(vals), ref.values.numpy()), (_np(vals), ref.values)
+    held = np.take_along_axis(xninf, _np(idx)[:, None], axis=1)
+    assert np.isclose(held[:, 0], _np(vals), atol=1e-6, equal_nan=True).all()
+
+    # int64 nanmedian: no NaN path, still a correct lower-middle median.
+    # (the integral sort runs on an explicit CPU stream in the lowering;
+    # it bypasses this call so the executor stat check does not see it)
     xi = rng.randint(0, 9, size=(3, 8)).astype(np.int64)
     ref = torch.nanmedian(torch.tensor(xi), 1)
     vals, idx = mlx_vulkan._nanmedian(mx.array(xi), dim=1)
