@@ -1098,6 +1098,36 @@ def _interpolate(a, size=None, scale_factor=None, mode="nearest",
     return x[:, yi][:, :, xi].transpose(0, 3, 1, 2)
 
 
+def _diagonal(a, offset: int = 0, dim1: int = 0, dim2: int = 1):
+    """aten.diagonal parity: mx.diagonal with torch's axis order kept.
+
+    torch.diagonal reads dim1/dim2 directly (no transposition), returns the
+    diagonal as the LAST axis with the leading axes in the original order.
+    Negative offsets index below the main diagonal, matching torch.
+    """
+    x = _mx(a)
+    nd = x.ndim
+    if nd == 0:
+        raise ValueError("diagonal() requires a tensor with at least 1 dimension")
+    d1, d2 = dim1 % nd, dim2 % nd
+    if d1 == d2:
+        raise ValueError("diagonal(): dim1 and dim2 cannot be equal")
+    # mx.diagonal follows numpy's contract, which is also torch's: the
+    # remaining axes keep their order and the diagonal is appended last.
+    return mx.diagonal(x, offset=offset, axis1=d1, axis2=d2)
+
+
+def _trace(a):
+    """aten.trace parity: sum of the main-diagonal via the batched diagonal."""
+    x = _mx(a)
+    if x.ndim < 2:
+        raise ValueError("trace() requires a tensor with at least 2 dimensions")
+    if x.ndim > 2:
+        # torch.trace is not batched: only the last two dims form the matrix
+        raise ValueError("trace(): expected a matrix")
+    return mx.sum(mx.diagonal(x, offset=0, axis1=0, axis2=1), axis=-1)
+
+
 def _topk(a, k, dim=-1, largest=True, sorted=True):
     """torch.topk parity: returns (values, indices) sorted along dim."""
     a = _mx(a)
@@ -2332,6 +2362,8 @@ _FUNC_SPECS = {
     "argmax": lambda a, dim=None, keepdim=False: mx.argmax(a, axis=dim, keepdims=keepdim),
     "argmin": lambda a, dim=None, keepdim=False: mx.argmin(a, axis=dim, keepdims=keepdim),
     "topk": _topk,
+    "diagonal": _diagonal,
+    "trace": _trace,
     "multinomial": _multinomial,
     "histc": _histc,
     "histogram": _histogram,
@@ -2530,6 +2562,7 @@ _SAMPLERS = {"uniform", "normal", "cauchy", "exponential", "geometric",
 # cheap elementwise binops whose sampled forms can arrive with scalar-only
 # args (aten.mul.default(2, 3) style — no mx input to trip has_mx)
 _ALWAYS_LOWER = {"max_pool2d", "max_pool2d_with_indices",
+                 "diagonal", "trace",
                  "max_pool2d_with_indices_backward", "avg_pool2d",
                  "avg_pool2d_backward", "adaptive_avg_pool2d",
                  "_adaptive_avg_pool2d", "adaptive_avg_pool2d_backward",
