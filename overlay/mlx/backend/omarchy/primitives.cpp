@@ -20349,11 +20349,15 @@ void ScaledDotProductAttention::eval_gpu(
         const uint32_t split_rows = split_rows_route ? static_cast<uint32_t>(q_len) : 1u;
         omarchy::ComputeKernel split_p2 = split_wide ? omarchy::ComputeKernel::SdpaDecodeSplitP2BF16Hd256
             : bk64 ? omarchy::ComputeKernel::SdpaDecodeSplitP2Bk64BF16Hd128 : omarchy::ComputeKernel::SdpaDecodeSplitP2BF16Hd128;
-        // Opt-in coalesced-K+V split-K pass 1 (MLX_OMARCHY_SDPA_SPLIT_P1KV=32|64|128).
-        const int p1kv_bk = []() -> int {
+        // Coalesced-K+V split-K pass 1 (MLX_OMARCHY_SDPA_SPLIT_P1KV=32|64|128,
+        // otherwise omarchy::sdpa_split_p1kv_default).
+        const int p1kv_bk = [&]() -> int {
           const char* raw = std::getenv("MLX_OMARCHY_SDPA_SPLIT_P1KV");
           if (raw == nullptr || raw[0] == '\0') {
-            return 0;
+            return static_cast<int>(omarchy::sdpa_split_p1kv_default(
+                decode_caps.device_name,
+                static_cast<int>(head_dim),
+                static_cast<uint32_t>(k_len)));
           }
           return std::atoi(raw);
         }();

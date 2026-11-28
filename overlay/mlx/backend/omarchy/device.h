@@ -1529,6 +1529,33 @@ inline bool sdpa_split_merge_default(const std::string& device_name, uint32_t k_
   return max_keys != 0 && k_len <= max_keys;
 }
 
+// Coalesced-K+V split-K pass 1 (shaders/sdpa_decode_split_p1kv_bk*.comp):
+// default block width in keys for a part/head-width at a cache length. 0 keeps
+// the opt-in route behind MLX_OMARCHY_SDPA_SPLIT_P1KV=32|64|128.
+//
+// G14C (Apple M2 Max, 38 GPU cores), measured 2026-11-28 on 99d11dc:
+// op-level chain bench (36 back-to-back single-query decode SDPAs per call,
+// ONLINE=0, median of 24 reps, bf16) makes p1kv64 look strong on HD=256
+// (-36%..-45% at keys 1024..4096) and p1kv32/64 look good on HD=128 at
+// 512..768 keys — but the whole-model decode ABBA does not reproduce it:
+// Qwen3.8-2B 4-bit ctx 2048 with the p1kv64 default on scored -0.68%
+// (204.32 vs 205.70 tok/s, 1/5, bit-identical greedy ids) while the same
+// wheel with the route forced off ties the baseline wheel (+0.07%, 1/3).
+// The chain's hot-KV reuse flatters the coalesced read; model decode reads
+// each layer's cache cold. So the measured window is empty and the route
+// stays opt-in.
+// The single-dispatch merge prototype measured +56%..+61% slower at ctx 512
+// and 2048 (70.8/109.4 us vs ~44/70), so sdpa_split_merge_max_keys stays 0.
+inline uint32_t sdpa_split_p1kv_default(
+    const std::string& device_name,
+    int head_dim,
+    uint32_t k_len) {
+  (void)device_name;
+  (void)head_dim;
+  (void)k_len;
+  return 0;
+}
+
 // Single-dispatch online-softmax bf16 decode SDPA for head width 128 or 256
 // (shaders/sdpa_decode_online.comp -DSUBGROUPS=32|16, coalesced uvec2/uvec4
 // K+V loads, zero scratch/atomics/pass-2). Largest cache length, in keys, up
