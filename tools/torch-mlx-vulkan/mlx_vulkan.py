@@ -3896,14 +3896,14 @@ def _igamma_core(a, x):
         s = s + t
     P = s * mx.exp(-x + a * mx.log(x) - _lgamma(a))
     b = x + 1.0 - a
-    c = mx.full(a.shape, 1e300)
-    d = 1.0 / mx.where(b == 0, 1e300, b)
+    c = mx.full(a.shape, 1e30)
+    d = 1.0 / mx.where(mx.abs(b) < 1e-30, 1e-30, b)
     h = d
     for i in range(1, 100):
         an = -i * (i - a)
         b = b + 2.0
-        d = 1.0 / mx.where(an * d + b == 0, 1e300, an * d + b)
-        c = mx.where(b / c == 0, 1e300, b / c)
+        d = 1.0 / mx.where(mx.abs(an * d + b) < 1e-30, 1e-30, an * d + b)
+        c = mx.where(mx.abs(b + an / c) < 1e-30, 1e-30, b + an / c)
         h = h * d * c
     Q = h * mx.exp(-x + a * mx.log(x) - _lgamma(a))
     small = x < a + 1.0
