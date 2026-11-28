@@ -3005,7 +3005,7 @@ void print_fold_timing(
   std::fprintf(
       stderr,
       "[fold-time] plan tape=%zu us=%.0f gemv=%zu dense=%zu swiglu-roles=%zu "
-      "rope-pairs=%zu rope-norms=%zu prologues=%zu slice-pairs=%zu "
+      "rope-pairs=%zu rope-norms=%zu norm-norms=%zu prologues=%zu slice-pairs=%zu "
       "sdpa-folds=%zu rope-epis=%zu cache=%s\n",
       tape_size,
       plan_us,
@@ -3014,6 +3014,7 @@ void print_fold_timing(
       state.roles.size(),
       state.rope_pairs.size(),
       state.rope_norms.size(),
+      state.norm_norm_pairs.size(),
       state.prologue_folds.size(),
       state.slice_update_pairs.size(),
       state.sdpa_transpose_folds.size(),
@@ -5050,6 +5051,11 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       norm_nodes.push_back(&node);
     }
+    static const bool nn_trace =
+        std::getenv("MLX_OMARCHY_NORM_PAIR_TRACE") != nullptr;
+    if (nn_trace && !norm_nodes.empty()) {
+      std::fprintf(stderr, "[nn-pair] tape eligible=%zu\n", norm_nodes.size());
+    }
     size_t i = 1;
     while (i < norm_nodes.size()) {
       const array& first = *norm_nodes[i - 1];
@@ -5064,6 +5070,17 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           first.primitive().stream() != second.primitive().stream() ||
           first_in.id() == second_in.id() || first.id() == second_in.id() ||
           second.id() == first_in.id()) {
+        static const bool nn_trace =
+            std::getenv("MLX_OMARCHY_NORM_PAIR_TRACE") != nullptr;
+        if (nn_trace) {
+          std::fprintf(
+              stderr,
+              "[nn-pair] refuse eps(%d) shape(%d) stream(%d) ids(%d%d%d)\n",
+              first_eps != second_eps, first.shape() != second.shape(),
+              first.primitive().stream() != second.primitive().stream(),
+              first_in.id() == second_in.id(), first.id() == second_in.id(),
+              second.id() == first_in.id());
+        }
         i += 1;
         continue;
       }
@@ -6676,6 +6693,11 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     }
     bool fired = dispatch_norm_norm_pair(pair.nodes, stream);
     pair.state = fired ? NormNormPair::State::done : NormNormPair::State::failed;
+    static const bool nn_trace =
+        std::getenv("MLX_OMARCHY_NORM_PAIR_TRACE") != nullptr;
+    if (nn_trace) {
+      std::fprintf(stderr, "[nn-pair] dispatch fired=%d\n", fired ? 1 : 0);
+    }
     return pair.state == NormNormPair::State::done;
   }
   if (auto rope_pair = eager_state->rope_pair_roles.find(node.id());
