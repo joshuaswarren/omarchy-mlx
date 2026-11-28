@@ -12002,11 +12002,16 @@ bool dispatch_quantized_gemv_group(
               (spec_env == nullptr || spec_env[0] == '\0' ||
                std::strcmp(spec_env, "0") != 0);
           if (spec_allow) {
+            const auto& rn4_caps = encoder.device().capabilities();
             if (params.shape[0] == 2048u) {
               resnorm_kernel =
                   ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD2048;
-            } else if (omarchy::qmm_g14c_resnorm_d4096_r2s31_t512_default_part(
-                           encoder.device().capabilities().device_name)) {
+            } else if (
+                encoder.device().hardware_capabilities().subgroup_size == 32u &&
+                rn4_caps.max_compute_work_group_invocations >= 992u &&
+                rn4_caps.max_compute_work_group_size[0] >= 992u &&
+                omarchy::qmm_g14c_resnorm_d4096_r2s31_t512_default_part(
+                    rn4_caps.device_name)) {
               resnorm_kernel =
                   ComputeKernel::QmmVecQ4ResNormVec4BF16R2S31W2FastD4096T512;
             } else {
@@ -12056,7 +12061,7 @@ bool dispatch_quantized_gemv_group(
       const uint32_t rn4_groups =
           (resnorm_kernel ==
            ComputeKernel::QmmVecQ4ResNormVec4BF16R2S31W2FastD4096T512)
-              ? ((params.shape[0] + 61u) / 62u)
+              ? omarchy::qmm_r2s31_groups(params.shape[0])
               : total_groups;
       encoder.dispatch_compute(
           resnorm_kernel,
@@ -12129,7 +12134,7 @@ bool dispatch_quantized_gemv_group(
         }
         const uint32_t rn_groups =
             (rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S19W2VecUpFast)
-                ? ((params.shape[0] + 37u) / 38u)
+                ? omarchy::qmm_resnorm_d2560_r2s19_groups(params.shape[0])
                 : ((rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S20W2VecUpFast)
                        ? (params.shape[0] / 40u)
                        : ((rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast)

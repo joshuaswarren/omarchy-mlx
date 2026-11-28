@@ -1039,6 +1039,10 @@ inline bool qmm_resnorm_d2560_r2s19_up_default_part(
   return device_name.find("G14C") != std::string::npos;
 }
 
+inline constexpr uint32_t qmm_resnorm_d2560_r2s19_groups(uint32_t width) {
+  return (width + 37u) / 38u;
+}
+
 // G14C-gated 992-thread (31 subgroups, 62 cols/WG) 3-member plain Multi GEMV
 // (QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M): yields 101 WGs on Qwen3-4B
 // QKV (4096+1024+1024=6144), staying inside G14C's 3-wave ceiling (<=102 WGs)
@@ -1064,6 +1068,10 @@ inline bool qmm_g14c_resnorm_d4096_r2s31_t512_default_part(
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G14C") != std::string::npos;
+}
+
+inline constexpr uint32_t qmm_r2s31_groups(uint32_t width) {
+  return (width + 61u) / 62u;
 }
 
 // G14C-gated 640-thread (20 subgroups, 40 cols/WG) upfront 8-load D=2560

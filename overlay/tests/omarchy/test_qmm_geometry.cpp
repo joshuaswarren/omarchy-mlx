@@ -644,6 +644,14 @@ int main(int argc, char** argv) {
       ++failures;
     }
     unsetenv("MLX_OMARCHY_RESNORM_D4096_R2S31");
+    if (mlx::core::omarchy::qmm_resnorm_d2560_r2s19_groups(2560u) != 68u ||
+        mlx::core::omarchy::qmm_r2s31_groups(4096u) != 67u ||
+        mlx::core::omarchy::qmm_r2s31_groups(1024u) != 17u ||
+        (mlx::core::omarchy::qmm_r2s31_groups(4096u) +
+         2u * mlx::core::omarchy::qmm_r2s31_groups(1024u)) != 101u) {
+      std::cout << "FAIL: G14C wave-packed group count arithmetic\n";
+      ++failures;
+    }
     unsetenv("MLX_OMARCHY_MULTI_3M_R2S32");
     if (!mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M1 Max (G13C C0)", 6144u) ||
         !mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M1 Max (G13C C0)", 10240u) ||
