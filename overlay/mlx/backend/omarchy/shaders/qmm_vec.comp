@@ -296,6 +296,30 @@ layout(set = 0, binding = B + 4, std430) QMM_VEC_SUM_ACCESS buffer Sum##I { \
 QMM_VEC_MULTI_WEIGHT_3M(0, 1)
 QMM_VEC_MULTI_WEIGHT_3M(1, 6)
 QMM_VEC_MULTI_WEIGHT_3M(2, 11)
+#elif defined(QMM_MULTI_4M_PLAIN)
+#if defined(QMM_VEC_TOKENS)
+#error "QMM_MULTI_4M_PLAIN is only supported for single-token QMM_VEC_MULTI"
+#endif
+// 4-member plain trimmed multi-weight layout (17 bindings: x + 4x4).
+// Host guarantees members.size() == 4, !any_epilogue, !any_out_view,
+// !any_sum_window, !swiglu.
+#define QMM_VEC_MULTI_WEIGHT_4M(I, B) \
+layout(set = 0, binding = B, std430) readonly buffer InputW##I { \
+  WVEC_T values[]; \
+} input_w##I; \
+layout(set = 0, binding = B + 1, std430) readonly buffer Scales##I { \
+  STORAGE_TYPE values[]; \
+} scales##I; \
+layout(set = 0, binding = B + 2, std430) readonly buffer Biases##I { \
+  STORAGE_TYPE values[]; \
+} biases##I; \
+layout(set = 0, binding = B + 3, std430) QMM_VEC_OUTPUT_ACCESS buffer Output##I { \
+  STORAGE_TYPE values[]; \
+} output##I;
+QMM_VEC_MULTI_WEIGHT_4M(0, 1)
+QMM_VEC_MULTI_WEIGHT_4M(1, 5)
+QMM_VEC_MULTI_WEIGHT_4M(2, 9)
+QMM_VEC_MULTI_WEIGHT_4M(3, 13)
 #else
 #define QMM_VEC_MULTI_WEIGHT(I, B) \
 layout(set = 0, binding = B, std430) readonly buffer InputW##I { \
@@ -1527,6 +1551,10 @@ uint q6_at(uint e, uint c0, uint c1, uint c2) {
     sum##I.values[sum_column] = STORE_VALUE(rounded); \
   } \
 }
+#elif defined(QMM_MULTI_4M_PLAIN)
+#define Q4_MULTI_STORE(I, rounded) { \
+  output##I.values[column] = STORE_VALUE(rounded); \
+}
 #else
 #define Q4_MULTI_STORE(I, rounded) { \
   bool dual_i = ((params.flags & (1048576u << I)) != 0u) && \
@@ -2585,7 +2613,9 @@ void main() {
   // once from coherent sum0_v4, keeps the packed bf16 bits in registers across
   // the reduction barriers (eliminating the second coherent read), loads
   // norm_weight_v4 once, and writes norm_output_v4 as 128-bit uvec4 stores.
-  // Bit-identical to fast_norm_apple.comp; barriers are workgroup-uniform.
+  // Bit-identical to fast_norm_apple.comp on the 256-thread path; when
+  // QMM_RESNORM_D4096_512T is enabled, uses its own 16-subgroup (512t x 8-elem)
+  // reduction tree (cf. fast_norm_apple.comp:15-16). Barriers are workgroup-uniform.
 #if defined(QMM_RESNORM_D2048)
   if (row_length == 2048u &&
       params.lhs_size != 1u && (params.rhs_offset & 7u) == 0u) {
