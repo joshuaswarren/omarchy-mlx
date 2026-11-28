@@ -134,6 +134,12 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         lerp/hypot/sinc/fmod, fliplr/flipud and tril/triu_indices with
         parity against the aten CPU ops. diag extract is closed-form flat
         indexing; fmod keeps the C trunc-remainder sign contract."""
+        import mlx.core as mx
+        import torch
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(0)
+        np = __import__("numpy")
 
         def ref_of(fn, args, kwargs):
             return fn(*args, **kwargs).float().numpy()
@@ -142,6 +148,7 @@ class TestOmarchyTorchBackend(unittest.TestCase):
             return np.array(ATEN_TABLE[name](*margs, **kwargs).astype(mx.float32))
 
         v = torch.randn(4)
+        x23 = torch.randn(2, 3)
         x235 = torch.randn(2, 3, 5)
         mv = mx.array(v.numpy())
         m23 = mx.array(x23.numpy())
