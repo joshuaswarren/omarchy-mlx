@@ -1015,13 +1015,15 @@ inline bool qmm_resnorm_d4096_midsb_default_part(
 // yields 128 WGs (4.00 exact waves on 32 cores, -20% x reads & ticket atomics)
 // and an exact 1-uvec4/thread zero-shmem RMSNorm epilogue for D=2560 (n_v4=320)
 // with zero sv1/wv1 tail registers.
-// Default on G13C; MLX_OMARCHY_RESNORM_D2560_R2S10=0/1 overrides. Pure.
+// Default on G13C and G14C; MLX_OMARCHY_RESNORM_D2560_R2S10=0/1 overrides.
+// Pure.
 inline bool qmm_resnorm_d2560_r2s10_default_part(
     const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D2560_R2S10")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G13C") != std::string::npos;
+  return device_name.find("G13C") != std::string::npos ||
+      device_name.find("G14C") != std::string::npos;
 }
 
 // G13C-gated 1024-thread (64 cols/WG) 3-member plain Multi GEMV
@@ -1145,13 +1147,16 @@ inline bool gdn_g18g_composed_default(const std::string& device_name) {
 // Default on for G13C (Apple M1 Max, Qwen3-4B 4-bit decode, DEFER_TOKENS=0:
 // +1.14% / -0.118 ms/tok at ctx=512 5/5 pairs and +1.36% / -0.155 ms/tok at
 // ctx=2048 3/3 pairs, 0-ULP parity and identical greedy tokens;
-// receipts/2026-11-26-g13c-resnorm-vec.md); MLX_OMARCHY_RESNORM_VEC=1/0
-// overrides on any qualifying 2x8w2 part. Pure.
+// receipts/2026-11-26-g13c-resnorm-vec.md) and G14C (Apple M2 Max, Qwen3-4B
+// D=2560 paired with R2S10W2VecFast: +5.20% at ctx=512 and +4.59% at ctx=2048
+// on top of the D=2560 ResNormVec4 skip, bit-exact greedy tokens);
+// MLX_OMARCHY_RESNORM_VEC=1/0 overrides on any qualifying 2x8w2 part. Pure.
 inline bool resnorm_vec_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_VEC")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G13C") != std::string::npos;
+  return device_name.find("G13C") != std::string::npos ||
+      device_name.find("G14C") != std::string::npos;
 }
 
 // Fast-tile-only R2S8W2 Q4 decode variants (K % 512 == 0, N % 8 == 0, even
@@ -1623,8 +1628,11 @@ inline bool sdpa_split_merge_default(const std::string& device_name, uint32_t k_
 // bit-identical greedy token IDs; capped at 2304 keys to leave ctx 4096 on
 // split-K. HD=256 on G13G stays 0 until calibrated.
 // G14C (Apple M2 Max, 38 GPU cores, 48 MB SLC):
-//   HD=128 (Qwen3-4B 4-bit): +8.55% (80.26 -> 86.84 tok/s, 5/5 wins,
-//   bit-identical ids) at ctx 512; default cap 1024 until ctx 2048 is measured.
+//   HD=128 (Qwen3-4B 4-bit): 1-dispatch online-softmax (with G13CB4) beats
+//   split-K from ctx 512 through ctx 8192 (+11.14% at 1024, +9.55% at 2048,
+//   +5.69% at 4096, +13.62% at 6144, +5.63% at 8192, all disjoint wins,
+//   bit-identical ids); default cap 8448 covers 8K context plus 256-token
+//   generation headroom.
 //   HD=256 (Qwen3.5-2B 4-bit, 8 query heads): +2.58% at ctx 128 and +3.34%
 //   at ctx 512 (5/5 wins, bit-identical ids), turning -1.02% at ctx 2048;
 //   default cap 1024 keeps ctx 128..1024 on 1-dispatch and ctx 2048+ on
@@ -1640,7 +1648,9 @@ inline uint32_t sdpa_online_max_keys(
     return head_dim == 128 ? 2304u : 0u;
   }
   if (device_name.find("G14C") != std::string::npos) {
-    return (head_dim == 128 || head_dim == 256) ? 1024u : 0u;
+    if (head_dim == 128) return 8448u;
+    if (head_dim == 256) return 1024u;
+    return 0u;
   }
   return 0u;
 }
@@ -1666,12 +1676,14 @@ inline bool sdpa_online_default(
 //
 // G14C (Apple M2 Max, 38 GPU cores): 5-pair ABBA (MLX_OMARCHY_DEFER_TOKENS=0,
 // bit-identical greedy token IDs):
-// - HD=128 (Qwen3-4B 4-bit, ctx 512): +1.47% (88.59 -> 89.89 tok/s, 5/5);
-//   capped at 1024 keys to match sdpa_online_max_keys().
+// - HD=128 (Qwen3-4B 4-bit): +1.47% at ctx 512, and with G13CB4 wins across
+//   ctx 1024..8192 (+11.14% at 1024, +9.55% at 2048, +5.69% at 4096, +13.62%
+//   at 6144, +5.63% at 8192); capped at 8448 keys to match
+//   sdpa_online_max_keys().
 // - HD=256 with fused output-gate epilogue (Qwen3.8-2B 4-bit ctx 512: +1.39%,
 //   150.87 -> 152.69 tok/s, 5/5; Qwen3.5-9B 4-bit ctx 512: +0.51%,
 //   53.35 -> 53.62 tok/s, 5/5); plain HD=256 without outgate measured -0.34%
-//   (1/5) so HD=256 defaults on only when paired with outgate, capped at 1024.
+//   (1/5) so HD=256 defaults on only when paired with outgate, capped at 4096.
 inline uint32_t sdpa_online_rope_max_keys(
     const std::string& device_name,
     int head_dim = 128,
@@ -1690,7 +1702,7 @@ inline uint32_t sdpa_online_rope_max_keys(
     if (head_dim == 256 && has_outgate) return 4096u;
   }
   if (device_name.find("G14C") != std::string::npos) {
-    if (head_dim == 128) return 1024u;
+    if (head_dim == 128) return 8448u;
     if (head_dim == 256 && has_outgate) return 4096u;
   }
   return 0u;
