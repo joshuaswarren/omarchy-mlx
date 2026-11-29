@@ -1078,14 +1078,6 @@ def _digamma(a):
     out = mx.where(a == 0, mx.array(-math.inf), out)
     return mx.where((a < 0) & (a == mx.floor(a)), mx.array(math.nan), out)
 
-def _erfcx(a):
-    # exp(x^2)*erfc(x): direct form underflows once f32 erf saturates
-    # (x ~ 3.9), so large x uses the asymptotic series.
-    a = _mx(a).astype(mx.float32)
-    t2 = 1.0 / (a * a)
-    asymp = (1.0 / (a * math.sqrt(math.pi))) * (
-        1 - t2 * (0.5 - t2 * (0.75 - t2 * (1.875 - t2 * 6.5625))))
-    return mx.where(a >= 3.5, asymp, mx.exp(a * a) * (1.0 - mx.erf(a)))
 
 def _entr(a):
     a = _mx(a)
@@ -6180,6 +6172,65 @@ def _igamma(a, x):
 def _igammac(a, x):
     return _igamma_core(a, x)[1]
 
+def _erfc(a):
+    return 1.0 - mx.erf(_mx(a))
+
+
+def _ndtr(a):
+    return 0.5 * (1.0 + mx.erf(_mx(a) / math.sqrt(2.0)))
+
+
+def _log_ndtr(a):
+    # far-left tail: Phi(x) underflows fp32, so log(Phi) needs the
+    # asymptotic form -x^2/2 - log(-x*sqrt(2*pi)).
+    a = _mx(a)
+    direct = mx.log(_ndtr(a))
+    asym = -0.5 * a * a - mx.log(-a * math.sqrt(2.0 * math.pi))
+    return mx.where(a < -10.0, asym, direct)
+
+
+def _entr(a):
+    a = _mx(a)
+    return mx.where(a > 0, -a * mx.log(a),
+                    mx.where(a == 0, 0.0, float("-inf")))
+
+
+def _sinc_pi(a):
+    a = _mx(a)
+    px = a * math.pi
+    return mx.where(a == 0, mx.ones_like(a), mx.sin(px) / px)
+
+
+def _chain_matmul(mats):
+    ms = [_mx(m) for m in mats]
+    r = ms[0]
+    for m in ms[1:]:
+        r = r @ m
+    return r
+
+
+def _cov(a, correction=1, fweights=None, aweights=None):
+    if fweights is not None or aweights is not None:
+        return _raise("cov weights")
+    a = _mx(a)
+    xc = a - mx.mean(a, axis=-1, keepdims=True)
+    n = a.shape[-1]
+    return (xc @ mx.transpose(xc)) / (n - int(correction))
+
+
+def _corrcoef(a):
+    a = _mx(a)
+    if a.ndim < 2:
+        return mx.array(1.0)
+    c = _cov(a)
+    d = mx.sqrt(mx.diagonal(c))
+    return c / (d.reshape((-1, 1)) * d.reshape((1, -1)))
+
+
+def _vander_like(x, N=None):
+    x = _mx(x)
+    n = x.shape[-1] if N is None else int(N)
+    return mx.power(x.reshape((-1, 1)), (n - 1 - mx.arange(n)).reshape((1, -1)))
 def _gradient_dim(a, d, h, edge_order):
     # Uniform-spacing gradient along dim d: central differences in the
     # interior, first-order one-sided ends at edge_order 1, second-order
@@ -6832,6 +6883,19 @@ _FUNC_SPECS = {
     "igamma_": _igamma,
     "igammac": _igammac,
     "igammac_": _igammac,
+    "erfc_": _erfc,
+    "special_erf": lambda a: mx.erf(_mx(a)),
+    "special_erfc": _erfc,
+    "special_expit": lambda a: mx.sigmoid(_mx(a)),
+    "entr": _entr,
+    "special_log1p": lambda a: mx.log1p(_mx(a)),
+    "special_round": lambda a: mx.round(_mx(a)),
+    "special_sinc": _sinc_pi,
+    "chain_matmul": _chain_matmul,
+    "ravel": lambda a: _mx(a).reshape(-1),
+    "linalg_vander": lambda a, N=None: _vander_like(a, N),
+    "cov": _cov,
+    "corrcoef": _corrcoef,
     "gradient": _gradient,
     "isreal": _isreal,
     "isclose": _isclose,
@@ -7854,7 +7918,7 @@ def make_executor(gm):
         it = iter(runtime_inputs)
         for node in gm.graph.nodes:
             if node.op == "placeholder":
-                env[node] = _mx(next(it))
+                env[node] = _deep_mx(next(it))
                 continue
             if _nprof:
                 _t0 = _nt.perf_counter()
