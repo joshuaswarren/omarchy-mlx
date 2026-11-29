@@ -1764,12 +1764,9 @@ inline bool sdpa_split_merge_default(const std::string& device_name, uint32_t k_
 // The single-dispatch merge prototype measured +56%..+61% slower at ctx 512
 // and 2048 (70.8/109.4 us vs ~44/70), so sdpa_split_merge_max_keys stays 0.
 inline uint32_t sdpa_split_p1kv_default(
-    const std::string& device_name,
-    int head_dim,
-    uint32_t k_len) {
-  (void)device_name;
-  (void)head_dim;
-  (void)k_len;
+    const std::string&,
+    int,
+    uint32_t) {
   return 0;
 }
 
