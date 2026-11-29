@@ -666,15 +666,21 @@ def _tri_indices(row, col, offset, upper):
 
 def _fmod(a, b):
     # torch.fmod is the C trunc remainder (sign follows the dividend),
-    # not Python floor-mod.
+    # not Python floor-mod. An infinite divisor yields the dividend in
+    # torch (a/b = +-0, so the correction term vanishes); the naive
+    # a - b*trunc(a/b) computes b*0 = NaN on the GPU float path, so gate it.
     a, b = _mx(a), _mx(b)
-    return a - mx.trunc(a / b) * b
+    r = a - mx.trunc(a / b) * b
+    return mx.where(mx.isinf(b), a, r)
 
 def _remainder(a, b):
     # torch.remainder is the floor remainder (sign follows the divisor,
-    # rounding the quotient toward -inf); MLX's remainder matches.
+    # rounding the quotient toward -inf); MLX's remainder matches. Same
+    # infinite-divisor gate as _fmod: torch returns the dividend, while the
+    # GPU float_modulo (a - b*trunc(a/b)) NaNs on inf*0.
     a, b = _mx(a), _mx(b)
-    return mx.remainder(a, b)
+    r = mx.remainder(a, b)
+    return mx.where(mx.isinf(b), a, r)
 
 def _glu(a, dim=-1):
     # aten.glu(input, dim=-1): halves along dim, a * sigmoid(b). A scalar

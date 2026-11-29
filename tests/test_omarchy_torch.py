@@ -289,6 +289,23 @@ class TestOmarchyTorchBackend(unittest.TestCase):
             ref = aten_fn(*targs).numpy()
             got = np.array(ATEN_TABLE[name](*margs).astype(mx.float32))
             self.assertTrue(np.array_equal(got, ref), (name, got, ref))
+        # Infinite divisors: torch returns the dividend (finite x mod +-inf
+        # = x); the GPU float_modulo path NaNs there without the gate.
+        # A -0.0 divisor is NaN in torch - the parity pins that too.
+        inf = float("inf")
+        xi = torch.tensor([-7.0, 3.5, 5.0, -6.0])
+        di = torch.tensor([inf, -inf, inf, -inf])
+        zdi = torch.tensor([-0.0, 0.0, -0.0, 0.0])
+        mx_xi = mx.array(xi.numpy())
+        for name in ("fmod", "remainder"):
+            aten_fn = {
+                "fmod": torch.ops.aten.fmod.Tensor,
+                "remainder": torch.ops.aten.remainder.Tensor,
+            }[name]
+            for divisor in (di, zdi):
+                ref = aten_fn(xi, divisor).numpy()
+                got = np.array(ATEN_TABLE[name](mx_xi, mx.array(divisor.numpy())).astype(mx.float32))
+                self.assertTrue(np.array_equal(got, ref, equal_nan=True), (name, got, ref))
         # lerp extrapolates past end for weight > 1: exact linear contract.
         start = mx.array([0.0, 1.0])
         end = mx.array([2.0, 3.0])
