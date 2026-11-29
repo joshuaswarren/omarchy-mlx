@@ -14,6 +14,7 @@ M=/home/joshuawarren/.cache/huggingface/hub/models--mlx-community--Qwen3-4B-Inst
 DRIVER=/home/joshuawarren/scratch/sc11-m2/sc11-driver.py
 D=$BASE/out
 mkdir -p "$D"
+rm -f "$D"/win-*.ndjson "$D"/err-*.log
 
 echo "== m2d4 build $(date -u +%FT%TZ) sha=$SHA"
 # A prior attempt's work dir already has the overlay patches applied;
@@ -63,7 +64,7 @@ for arm in ("0", "1"):
     for f in sorted(glob.glob(os.path.join(d, f"win-c{ctx}-f{arm}-*.ndjson"))):
         rs = [json.loads(l) for l in open(f)]
         rows += [(r["t1"]-r["t0"])/1e6 for r in rs[1:]]
-        for r in rs:
+        for r in rs[1:]:
             h.update(str(r["tok"]).encode())
     arms[arm] = (statistics.median(rows) if rows else float("nan"), h.hexdigest()[:16])
 a, b = arms["0"], arms["1"]
