@@ -1077,6 +1077,8 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeSplitP1VR8BF16Hd128,
   SdpaDecodeSplitP2BF16Hd128,
   SdpaDecodeSplitP1VBk64R4BF16Hd128,
+  // SDPA_QROPE build of the 64-key value-phase pass 1 (same .comp, -DSDPA_QROPE=1): the Q RMS norm + rotation folded into the Q load.
+  SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope,
   SdpaDecodeSplitP2Bk64BF16Hd128,
   // Single-dispatch value-phase split-K with the pass-2 merge folded into the last block's workgroup (sdpa_decode_split_p1m.comp, head width 128).
   SdpaDecodeSplitP1MR4BF16Hd128,
@@ -1489,12 +1491,30 @@ enum class ComputeKernel : uint16_t {
   // half's zeros). Planner pairs two same-shape same-eps RMSNorm nodes;
   // the GDN per-head q/k norms ([1,16,128]) are the driver.
   FastRmsNormPair128BF16,
+  // Appended to keep profile kernel ids stable: 128-lane variant of
+  // FastRmsNormAppleBF16 (NORM_WG=128), env-selected for the WG screen.
+  FastRmsNormAppleBF16WG128,
   // Appended to keep profile kernel ids stable: G14C 34-WG/wave-packed QMM
   // decode builds (68 WGs D=2560 ResNormVec R2S19, 101 WGs 3M Multi R2S31,
   // and 67 WGs D=4096 ResNormVec4 R2S31 with 512-thread epilogue).
   QmmVecQ4ResNormBF16R2S19W2VecUpFast,
   QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M,
   QmmVecQ4ResNormVec4BF16R2S31W2FastD4096T512,
+  // Appended to keep profile kernel ids stable: ragged-M shift-back twins of
+  // the SG4/SG8 K64 FullM prefill builds (matrix_m >= rows, M % rows != 0).
+  QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftM,
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM,
+  // Appended to keep profile kernel ids stable: hoisted partial-tail twins
+  // of SdpaCausalFlashCoopmatBF16 for ragged k_len % 8 != 0.
+  SdpaCausalFlashCoopmatBF16Tail,
+  SdpaCausalFlashCoopmatBF16Qchunk8Tail,
+  SdpaCausalFlashCoopmatBF16Qchunk8Heads2Tail,
+  // M2D-3: 64-thread two-elements-per-thread rope+norm pair build for
+  // D <= 128 rows (the decode 4B shape). Word-granular IO drops the scalar
+  // half-word selects, the tree starts at stride 64 with the same
+  // association, and a shared per-position cos/sin table replaces the
+  // per-head recompute. Appended to keep profile kernel ids stable.
+  FastRopeNormPairBF16W64,
   Count,
 };
 

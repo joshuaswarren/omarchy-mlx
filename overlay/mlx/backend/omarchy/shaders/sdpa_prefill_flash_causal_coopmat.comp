@@ -47,6 +47,14 @@
 #ifndef KV_HEADS
 #define KV_HEADS 1
 #endif
+#ifndef TAIL_K
+#define TAIL_K 0
+#endif
+#if TAIL_K
+#define LOOP_LAST_KEY loop_last_key
+#else
+#define LOOP_LAST_KEY last_key
+#endif
 
 const uint MAT = 8u;
 const uint SGS = 4u;                    // subgroups per workgroup
@@ -231,13 +239,26 @@ void main() {
   }
 #endif
   const uint last_key = row0 + SG_ROWS - 1u + koff;
+#if TAIL_K
+  const uint full_k_end = lk & ~7u;
+  const uint loop_last_key = min(last_key, full_k_end - 1u);
+#endif
 #if KV_HEADS > 1
   // Workgroup-uniform trip count so every lane hits sync_wg in the same tiles.
   const uint wg_base = (gl_NumWorkGroups.x - 1u - gl_WorkGroupID.x) * WG_ROWS;
   const uint wg_last_row = min(wg_base + WG_ROWS - 1u, lq - 1u);
+#if TAIL_K
+  const uint wg_loop_last = min(wg_last_row + koff, full_k_end - 1u);
+  const uint tiles = wg_loop_last / KT + 1u;
+#else
   const uint tiles = (wg_last_row + koff) / KT + 1u;
+#endif
+#else
+#if TAIL_K
+  const uint tiles = loop_last_key / KT + 1u;
 #else
   const uint tiles = last_key / KT + 1u;
+#endif
 #endif
   const uint sbase = sub * uint(ROWP);
 
@@ -275,7 +296,7 @@ void main() {
         }
       }
       for (uint c = 0u; c < KB; ++c) {
-        if (k0 + c * MAT <= last_key) {
+        if (k0 + c * MAT <= LOOP_LAST_KEY) {
           for (uint s = 0u; s < QA_N; ++s) {
             coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> kb;
             coopMatLoad(kb, k, k_base + (k0 + c * MAT) * ks + (qoff + s) * MAT, ks, gl_CooperativeMatrixLayoutColumnMajor);
@@ -315,7 +336,7 @@ void main() {
     }
 #endif
     for (uint c = 0u; c < KB; ++c) {
-      if (k0 + c * MAT <= last_key) {
+      if (k0 + c * MAT <= LOOP_LAST_KEY) {
         for (uint s = 0u; s < DT; ++s) {
 #if KV_HEADS > 1
           for (uint p = 0u; p < uint(ROWP); ++p) {
@@ -348,7 +369,11 @@ void main() {
 
     for (uint p = 0u; p < uint(ROWP); ++p) {
       const uint tile_base = (sbase + p) * (MAT * KT) + r * KT + jb;
+      #if TAIL_K
+      const uint visible = min(row0 + p * MAT + r + koff, full_k_end - 1u);
+#else
       const uint visible = row0 + p * MAT + r + koff;
+#endif
       float s[8];
       float mt = NEGINF;
       for (uint e = 0u; e < 8u; ++e) {
@@ -380,7 +405,11 @@ void main() {
 #if KV_HEADS > 1
     for (uint p = 0u; p < uint(ROWP); ++p) {
       const uint tile_base = (sbase + p) * (MAT * KT) + r * KT + jb;
+      #if TAIL_K
+      const uint visible = min(row0 + p * MAT + r + koff, full_k_end - 1u);
+#else
       const uint visible = row0 + p * MAT + r + koff;
+#endif
       float s[8];
       float mt = NEGINF;
       for (uint e = 0u; e < 8u; ++e) {
@@ -427,7 +456,7 @@ void main() {
 #endif
     }
     for (uint c = 0u; c < KB; ++c) {
-      if (k0 + c * MAT <= last_key) {
+      if (k0 + c * MAT <= LOOP_LAST_KEY) {
         coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> pa[ROWP];
         coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> pb[ROWP];
         for (uint p = 0u; p < uint(ROWP); ++p) {
@@ -461,6 +490,194 @@ void main() {
     }  // sg_live
 #endif
   }
+
+#if TAIL_K
+  // Hoisted partial final 8-key block [full_k_end .. lk - 1] (1..7 keys).
+  // Compiled only in TAIL_K=1 twins dispatched when k_len % 8 != 0, leaving
+  // aligned k_len % 8 == 0 SPIR-V completely untouched. Reuses s_p (stride 8)
+  // for K/V staging with zero extra shared memory.
+#if KV_HEADS > 1
+  if (sg_live && last_key >= full_k_end) {
+#else
+  if (last_key >= full_k_end) {
+#endif
+    const uint st_base = sbase * (MAT * KT);
+    ACCT sc_t[ROWP];
+    for (uint p = 0u; p < uint(ROWP); ++p) {
+      sc_t[p] = ACCT(0.0);
+    }
+#if KV_HEADS > 1
+    ACCT sc_t1[ROWP];
+    for (uint p = 0u; p < uint(ROWP); ++p) {
+      sc_t1[p] = ACCT(0.0);
+    }
+#endif
+    for (uint s = 0u; s < DT; ++s) {
+      for (uint i = 0u; i < 2u; ++i) {
+        const uint idx = lane + i * 32u;
+        const uint kl = idx >> 3u;
+        const uint dl = idx & 7u;
+        s_p[st_base + idx] = (full_k_end + kl < lk)
+            ? k[k_base + (full_k_end + kl) * ks + s * MAT + dl]
+            : bfloat16_t(0.0);
+      }
+      sync_subgroup();
+      coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> kb;
+      coopMatLoad(kb, s_p, st_base, MAT, gl_CooperativeMatrixLayoutColumnMajor);
+      for (uint p = 0u; p < uint(ROWP); ++p) {
+#if Q_CHUNK
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> qt;
+        coopMatLoad(qt, q, q_base + (row0 + p * MAT) * qs + s * MAT, qs, gl_CooperativeMatrixLayoutRowMajor);
+        sc_t[p] = coopMatMulAdd(qt, kb, sc_t[p]);
+#if KV_HEADS > 1
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> qt1;
+        coopMatLoad(qt1, q, q_base1 + (row0 + p * MAT) * qs + s * MAT, qs, gl_CooperativeMatrixLayoutRowMajor);
+        sc_t1[p] = coopMatMulAdd(qt1, kb, sc_t1[p]);
+#endif
+#else
+        sc_t[p] = coopMatMulAdd(qa[p][s], kb, sc_t[p]);
+#if KV_HEADS > 1
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> qt1;
+        coopMatLoad(qt1, q, q_base1 + (row0 + p * MAT) * qs + s * MAT, qs, gl_CooperativeMatrixLayoutRowMajor);
+        sc_t1[p] = coopMatMulAdd(qt1, kb, sc_t1[p]);
+#endif
+#endif
+      }
+      sync_subgroup();
+    }
+    for (uint p = 0u; p < uint(ROWP); ++p) {
+      ACCT scaled = sc_t[p] * params.alpha;
+      coopMatStore(scaled, s_s, (sbase + p) * (MAT * KT), KT, gl_CooperativeMatrixLayoutRowMajor);
+#if KV_HEADS > 1
+      ACCT scaled1 = sc_t1[p] * params.alpha;
+      coopMatStore(scaled1, s_s1, (sbase + p) * (MAT * KT), KT, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+    }
+    sync_subgroup();
+
+    for (uint p = 0u; p < uint(ROWP); ++p) {
+      const uint tile_base = (sbase + p) * (MAT * KT) + r * KT + jb;
+      const uint visible = row0 + p * MAT + r + koff;
+      float s[8];
+      float mt = NEGINF;
+      for (uint e = 0u; e < 8u; ++e) {
+        s[e] = (jb == 0u && full_k_end + e <= visible) ? s_s[tile_base + e] : NEGINF;
+        mt = max(mt, s[e]);
+      }
+      mt = max(mt, subgroupShuffleXor(mt, 1u));
+      mt = max(mt, subgroupShuffleXor(mt, 2u));
+      const float m_new = max(m_run[p], mt);
+      const float corr = (m_new == m_run[p]) ? 1.0 : exp(m_run[p] - m_new);
+      float sum = 0.0;
+      for (uint e = 0u; e < 8u; ++e) {
+        const float pe = exp(s[e] - m_new);
+        const uint hi = bf16_bits(pe);
+        const float p_hi = uintBitsToFloat(hi << 16u);
+        const uint lo = bf16_bits(pe - p_hi);
+        if (jb == 0u) {
+          s_p[tile_base + e] = uintBitsToBFloat16EXT(uint16_t(hi));
+          s_pl[tile_base + e] = uintBitsToBFloat16EXT(uint16_t(lo));
+        }
+        sum += p_hi + uintBitsToFloat(lo << 16u);
+      }
+      sum += subgroupShuffleXor(sum, 1u);
+      sum += subgroupShuffleXor(sum, 2u);
+      l_run[p] = l_run[p] * corr + sum;
+      m_run[p] = m_new;
+      const uint cbase = (sbase + p) * (MAT * MAT) + r * MAT + (lane & 3u) * 2u;
+      s_c[cbase] = corr;
+      s_c[cbase + 1u] = corr;
+    }
+#if KV_HEADS > 1
+    for (uint p = 0u; p < uint(ROWP); ++p) {
+      const uint tile_base = (sbase + p) * (MAT * KT) + r * KT + jb;
+      const uint visible = row0 + p * MAT + r + koff;
+      float s[8];
+      float mt = NEGINF;
+      for (uint e = 0u; e < 8u; ++e) {
+        s[e] = (jb == 0u && full_k_end + e <= visible) ? s_s1[tile_base + e] : NEGINF;
+        mt = max(mt, s[e]);
+      }
+      mt = max(mt, subgroupShuffleXor(mt, 1u));
+      mt = max(mt, subgroupShuffleXor(mt, 2u));
+      const float m_new = max(m_run1[p], mt);
+      const float corr = (m_new == m_run1[p]) ? 1.0 : exp(m_run1[p] - m_new);
+      float sum = 0.0;
+      for (uint e = 0u; e < 8u; ++e) {
+        const float pe = exp(s[e] - m_new);
+        const uint hi = bf16_bits(pe);
+        const float p_hi = uintBitsToFloat(hi << 16u);
+        const uint lo = bf16_bits(pe - p_hi);
+        if (jb == 0u) {
+          s_p1[tile_base + e] = uintBitsToBFloat16EXT(uint16_t(hi));
+          s_pl1[tile_base + e] = uintBitsToBFloat16EXT(uint16_t(lo));
+        }
+        sum += p_hi + uintBitsToFloat(lo << 16u);
+      }
+      sum += subgroupShuffleXor(sum, 1u);
+      sum += subgroupShuffleXor(sum, 2u);
+      l_run1[p] = l_run1[p] * corr + sum;
+      m_run1[p] = m_new;
+      const uint cbase = (sbase + p) * (MAT * MAT) + r * MAT + (lane & 3u) * 2u;
+      s_c1[cbase] = corr;
+      s_c1[cbase + 1u] = corr;
+    }
+#endif
+    sync_subgroup();
+
+    for (uint p = 0u; p < uint(ROWP); ++p) {
+      ACCT cm;
+      coopMatLoad(cm, s_c, (sbase + p) * (MAT * MAT), MAT, gl_CooperativeMatrixLayoutRowMajor);
+      for (uint d = 0u; d < DT; ++d) {
+        acc[p][d] = acc[p][d] * cm;
+      }
+#if KV_HEADS > 1
+      ACCT cm1;
+      coopMatLoad(cm1, s_c1, (sbase + p) * (MAT * MAT), MAT, gl_CooperativeMatrixLayoutRowMajor);
+      for (uint d = 0u; d < DT; ++d) {
+        acc1[p][d] = acc1[p][d] * cm1;
+      }
+#endif
+    }
+    coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> pa[ROWP];
+    coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> pb[ROWP];
+    for (uint p = 0u; p < uint(ROWP); ++p) {
+      coopMatLoad(pa[p], s_p, (sbase + p) * (MAT * KT), KT, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(pb[p], s_pl, (sbase + p) * (MAT * KT), KT, gl_CooperativeMatrixLayoutRowMajor);
+    }
+#if KV_HEADS > 1
+    coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> pa1[ROWP];
+    coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> pb1[ROWP];
+    for (uint p = 0u; p < uint(ROWP); ++p) {
+      coopMatLoad(pa1[p], s_p1, (sbase + p) * (MAT * KT), KT, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(pb1[p], s_pl1, (sbase + p) * (MAT * KT), KT, gl_CooperativeMatrixLayoutRowMajor);
+    }
+#endif
+    sync_subgroup();
+    for (uint d = 0u; d < DT; ++d) {
+      for (uint i = 0u; i < 2u; ++i) {
+        const uint idx = lane + i * 32u;
+        const uint kl = idx >> 3u;
+        const uint dl = idx & 7u;
+        s_p[st_base + idx] = (full_k_end + kl < lk)
+            ? v[v_base + (full_k_end + kl) * vs + d * MAT + dl]
+            : bfloat16_t(0.0);
+      }
+      sync_subgroup();
+      coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> vb;
+      coopMatLoad(vb, s_p, st_base, MAT, gl_CooperativeMatrixLayoutRowMajor);
+      for (uint p = 0u; p < uint(ROWP); ++p) {
+        acc[p][d] = coopMatMulAdd(pa[p], vb, acc[p][d]);
+        acc[p][d] = coopMatMulAdd(pb[p], vb, acc[p][d]);
+#if KV_HEADS > 1
+        acc1[p][d] = coopMatMulAdd(pa1[p], vb, acc1[p][d]);
+        acc1[p][d] = coopMatMulAdd(pb1[p], vb, acc1[p][d]);
+#endif
+      }
+      sync_subgroup();
+    }
+  }
+#endif
 
 #if KV_HEADS > 1
   if (sg_live) {

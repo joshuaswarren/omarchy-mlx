@@ -290,6 +290,48 @@ def _conv2d(a, w, b=None, stride=1, padding=0, dilation=1, groups=1):
         y = y + _mx(b).reshape(1, 1, 1, -1)
     return y.transpose(0, 3, 1, 2)
 
+def _roll(a, shifts, dims=None, **k):
+    """aten.roll: wrap-around shift, no wrap in the flat view - per-dim
+    numpy-style slicing on a doubled axis pair."""
+    x = _mx(a)
+    n = x.ndim
+    if dims is None:
+        # torch flattens when dims is None and takes a scalar or a
+        # one-element shifts tuple; a longer tuple is refused ("shifts
+        # and dimensions must align") - match that refusal
+        if isinstance(shifts, (list, tuple)):
+            if len(shifts) != 1:
+                raise ValueError("roll: shifts and dimensions must align "
+                                 "(scalar shifts required when dims is None)")
+            shifts = shifts[0]
+        shape = x.shape
+        x = _roll(x.reshape(1, -1), shifts, 1).reshape(shape)
+        return x
+    dims = [dims] if isinstance(dims, int) else list(dims)
+    scalar = not isinstance(shifts, (list, tuple))
+    shifts = [shifts] if scalar else list(shifts)
+    # torch requires len(shifts) == len(dims) (a scalar counts as one) and
+    # refuses otherwise; match it instead of broadcasting
+    if len(shifts) != len(dims):
+        raise ValueError("roll: shifts and dimensions must align")
+    if scalar and len(dims) > 1:
+        raise ValueError("roll: shifts and dimensions must align")
+    for d, sh in zip(dims, shifts):
+        size = x.shape[d]
+        if size == 0:
+            continue
+        sh = sh % size
+        if sh == 0:
+            continue
+        # explicit per-axis slices: ... would hit the trailing axes instead
+        head_sl = [slice(None)] * n
+        tail_sl = [slice(None)] * n
+        head_sl[d] = slice(0, size - sh)
+        tail_sl[d] = slice(size - sh, size)
+        x = mx.concatenate([x[tuple(tail_sl)], x[tuple(head_sl)]], axis=d)
+    return x
+
+
 def _nan_to_num(a, nan=0.0, posinf=None, neginf=None, **k):
     """aten.nan_to_num: mx.nan_to_num carries the same nan/posinf/neginf
     keyword contract (posinf/neginf default to the dtype's finfo bounds on
@@ -328,7 +370,6 @@ def _nanmean(a, dim=None, keepdim=False, dtype=None, **k):
             return _raise("nanmean dtype")
         out = out.astype(_MX_DT[dtype])
     return out
-
 
 def _group_norm(a, num_groups, w=None, b=None, eps=1e-5):
     # torch NCHW; mlx 0.32 has no fast.group_norm - normalize per group.
@@ -421,6 +462,45 @@ def _coerce_index(v):
     return v
 
 
+def _has_bool_index(idx):
+    # aten reads a bool index tensor as a mask (masked positions), never as
+    # 0/1 integers - and the backend's gather path treats a bool array as
+    # 0/1 silently, so every index-family site defers on bool rather than
+    # read or write wrong positions.
+    if isinstance(idx, (tuple, list)):
+        return any(_has_bool_index(v) for v in idx)
+    if isinstance(idx, mx.array):
+        return mx.issubdtype(idx.dtype, mx.bool_)
+    if isinstance(idx, torch.Tensor):
+        return idx.dtype == torch.bool
+    return False
+
+
+def _int_index(i, name):
+    # an int-typed index for take/gather/index_select-family ops: defer a
+    # bool tensor instead of casting a mask to 0/1.
+    if _has_bool_index(i):
+        return _raise(f"{name}: a bool index tensor is a mask in aten, not an int index")
+    return _mx(i).astype(mx.int32)
+
+
+def _bool_mask(m, name):
+    # masked_fill's mask is bool by contract; a non-bool arg defers to the
+    # fallback rather than silently astype (aten raises on non-bool masks).
+    mm = _mx(m)
+    if not mx.issubdtype(mm.dtype, mx.bool_):
+        return _raise(f"{name}: mask must be a bool tensor")
+    return mm
+
+
+def _aten_index(a, idx):
+    # aten.index(self, indices): a bool entry is a mask; the backend's tuple
+    # gather would read it as 0/1 positions, so defer.
+    if _has_bool_index(idx):
+        return _raise("aten.index: a bool index tensor is a mask in aten, not an int index")
+    return a[tuple(_mx(i) if isinstance(i, (torch.Tensor, list)) else i
+                   for i in (idx if isinstance(idx, (list, tuple)) else (idx,)))]
+
 def _elu(a, alpha=1.0, scale=1.0, input_scale=1.0):
     # aten.elu(input, alpha=1, scale=1, input_scale=1):
     #   scale*x when x > 0, else alpha*scale*(exp(input_scale*x) - 1);
@@ -477,6 +557,66 @@ def _glu(a, dim=-1):
     lo, hi = mx.split(f, 2, axis=dim % a.ndim)
     return (lo * mx.sigmoid(hi)).astype(a.dtype)
 
+def _dir_stack(t, kind):
+    # aten.hstack/vstack/dstack/column_stack/row_stack take Tensor[] and
+    # concatenate on a fixed axis with promotion: vstack pads 1-D inputs to
+    # (1,N), dstack pads 1-D to (1,N,1) and 2-D to (M,N,1), column_stack
+    # pads 1-D to (N,1), and hstack concatenates on axis 0 for all-1-D
+    # input, else axis 1. row_stack is vstack under a second name.
+    xs = [_mx(x) for x in t]
+    if kind == "hstack":
+        axis = 0 if all(x.ndim <= 1 for x in xs) else 1
+    elif kind == "vstack":
+        xs = [mx.reshape(x, (1, -1)) if x.ndim == 1 else x for x in xs]
+        axis = 0
+    elif kind == "dstack":
+        xs = [mx.reshape(x, (1, x.shape[0], 1)) if x.ndim == 1 else
+              mx.reshape(x, (x.shape[0], x.shape[1], 1)) if x.ndim == 2 else x
+              for x in xs]
+        axis = 2
+    else:  # column_stack
+        xs = [mx.reshape(x, (-1, 1)) if x.ndim == 1 else x for x in xs]
+        axis = 1
+    return _cat_impl(xs, axis)
+
+
+def _dir_split(a, indices_or_sections, kind):
+    # aten.hsplit/vsplit/dsplit split on a fixed axis (hsplit axis 1 for
+    # ndim >= 2, else axis 0; vsplit axis 0 with ndim >= 2; dsplit axis 2
+    # with ndim >= 3) by a section count or a list of split indices — an
+    # int is a section count, a list is split points, not sizes.
+    a = _mx(a)
+    if kind == "hsplit":
+        axis = 1 if a.ndim >= 2 else 0
+    elif kind == "vsplit":
+        if a.ndim < 2:
+            return _raise("vsplit")
+        axis = 0
+    else:
+        if a.ndim < 3:
+            return _raise("dsplit")
+        axis = 2
+    return tuple(mx.split(a, indices_or_sections, axis=axis))
+
+
+def _unflatten(a, dim, sizes):
+    # aten.unflatten(input, dim, sizes): reshape one dim to `sizes`; at most
+    # one -1 entry is allowed and infers from the dim size.
+    a = _mx(a)
+    dim = dim % a.ndim
+    sizes = list(sizes)
+    if sizes.count(-1) > 1:
+        return _raise("unflatten -1")
+    if -1 in sizes:
+        known = 1
+        for s in sizes:
+            if s != -1:
+                known *= s
+        if a.shape[dim] % known:
+            return _raise("unflatten size")
+        sizes[sizes.index(-1)] = a.shape[dim] // known
+    shape = list(a.shape[:dim]) + sizes + list(a.shape[dim + 1:])
+    return mx.reshape(a, shape)
 def _pixel_shuffle(a, upscale_factor):
     # aten.pixel_shuffle(input, r): (N, C*r*r, H, W) -> (N, C, H*r, W*r)
     # by moving the r*r channel blocks into the spatial dims.
@@ -832,6 +972,70 @@ def _col2im(a, output_size, kernel_size, dilation, padding, stride):
 
 
 
+def _gradient_dim(a, d, h, edge_order):
+    # Uniform-spacing gradient along dim d: central differences in the
+    # interior, first-order one-sided ends at edge_order 1, second-order
+    # three-point ends at edge_order 2 (aten.gradient semantics).
+    n = a.shape[d]
+    if n <= edge_order:
+        return _raise("gradient dim size")
+    interior = (mx.take(a, mx.arange(2, n), axis=d)
+                - mx.take(a, mx.arange(0, n - 2), axis=d)) / (2.0 * h)
+    if edge_order == 1:
+        lo = (mx.take(a, mx.array([1]), axis=d)
+              - mx.take(a, mx.array([0]), axis=d)) / h
+        hi = (mx.take(a, mx.array([n - 1]), axis=d)
+              - mx.take(a, mx.array([n - 2]), axis=d)) / h
+    else:
+        f0 = mx.take(a, mx.array([0]), axis=d)
+        f1 = mx.take(a, mx.array([1]), axis=d)
+        f2 = mx.take(a, mx.array([2]), axis=d)
+        lo = (-3.0 * f0 + 4.0 * f1 - f2) / (2.0 * h)
+        f0 = mx.take(a, mx.array([n - 3]), axis=d)
+        f1 = mx.take(a, mx.array([n - 2]), axis=d)
+        f2 = mx.take(a, mx.array([n - 1]), axis=d)
+        hi = (3.0 * f2 - 4.0 * f1 + f0) / (2.0 * h)
+    return mx.concatenate([lo, interior, hi], axis=d)
+
+
+def _gradient(a, spacing=None, dim=None, edge_order=1):
+    # Covers gradient.array/.scalarint/.scalararray/.scalarrayint:
+    # spacing may be a single Scalar (all dims), a per-dim Scalar list,
+    # or None (=1); dim is an int, int list, or None (=all dims).
+    a = _mx(a)
+    edge_order = int(edge_order)
+    if edge_order not in (1, 2):
+        return _raise("gradient edge_order")
+    nd = a.ndim
+    if nd == 0:
+        return _raise("gradient scalar input")
+    if dim is None:
+        dims = list(range(nd))
+    elif isinstance(dim, int):
+        dims = [dim]
+    else:
+        dims = [int(d) for d in dim]
+    normed = []
+    for d in dims:
+        if not (-nd <= d < nd):
+            # aten raises IndexError out of range; defer so torch's
+            # error semantics survive instead of silently wrapping.
+            return _raise("gradient dim range")
+        dn = d % nd
+        if dn in normed:
+            return _raise("gradient dim duplicate")
+        normed.append(dn)
+    dims = normed
+    if spacing is None:
+        hs = [1.0] * len(dims)
+    elif isinstance(spacing, (list, tuple)):
+        hs = [float(h) for h in spacing]
+    else:
+        hs = [float(spacing)] * len(dims)
+    if len(hs) != len(dims):
+        return _raise("gradient spacing/dim length")
+    return tuple(
+        _gradient_dim(a, d, h, edge_order) for d, h in zip(dims, hs))
 def _heaviside(a, values):
     # aten.heaviside: 0 where a<0, 1 where a>0, values where a==0.
     a, v = _mx(a), _mx(values)
@@ -939,6 +1143,7 @@ _FUNC_SPECS = {
     "max": lambda a, d=None, keepdim=False, *k: (mx.max(a, axis=d, keepdims=keepdim), mx.argmax(a, axis=d, keepdims=keepdim)) if d is not None else mx.max(a),
     "min": lambda a, d=None, keepdim=False, *k: (mx.min(a, axis=d, keepdims=keepdim), mx.argmin(a, axis=d, keepdims=keepdim)) if d is not None else mx.min(a),
     "where": lambda c, a, b: mx.where(_mx(c), _mx(a), _mx(b)),
+    "gradient": _gradient,
     "heaviside": _heaviside,
     "heaviside_": _heaviside,
     "copysign": _copysign,
@@ -957,7 +1162,7 @@ _FUNC_SPECS = {
     "full": lambda s, v, **k: mx.full(tuple(s), v, dtype=_MX_DT.get(k.get("dtype"))),
     "full_like": lambda a, v, **k: mx.full(a.shape, v, dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
     "tril": lambda a, d=0: mx.tril(a, d) if hasattr(mx, "tril") else _raise("tril"),
-    "getitem": lambda t, i: t[_coerce_index(i)],
+    "getitem": lambda t, i: _raise("aten.getitem: a bool index tensor is a mask in aten, not an int index") if _has_bool_index(i) else t[_coerce_index(i)],
     "detach": lambda a: a, "clone": lambda a: a, "contiguous": lambda a: a,
     "alias": lambda a: a, "lift_fresh": lambda a: a, "lift_fresh_copy": lambda a: a, "to": lambda a, *a_, **k_: a,
     "_to_copy": lambda a, **k_: a, "size": lambda a, d=None: a.shape[d] if d is not None else a.shape,
@@ -1000,6 +1205,16 @@ _FUNC_SPECS = {
     "softshrink": lambda a, lambd=0.5, *k: mx.where(mx.greater(a, lambd), a - lambd, mx.where(mx.less(a, -lambd), a + lambd, mx.zeros_like(a))),
     "tanhshrink": lambda a: a - mx.tanh(a),
     "softsign": lambda a: a / (1.0 + mx.abs(a)),
+    # the directional stack/split helpers.
+    "hstack": lambda t: _dir_stack(t, "hstack"),
+    "vstack": lambda t: _dir_stack(t, "vstack"),
+    "row_stack": lambda t: _dir_stack(t, "vstack"),
+    "dstack": lambda t: _dir_stack(t, "dstack"),
+    "column_stack": lambda t: _dir_stack(t, "column_stack"),
+    "hsplit": lambda a, ios: _dir_split(a, ios, "hsplit"),
+    "vsplit": lambda a, ios: _dir_split(a, ios, "vsplit"),
+    "dsplit": lambda a, ios: _dir_split(a, ios, "dsplit"),
+    "unflatten": _unflatten,
     # the shape/index extras (Q-64).
     "pixel_shuffle": _pixel_shuffle,
     "pixel_unshuffle": _pixel_unshuffle,
@@ -1021,11 +1236,11 @@ _FUNC_SPECS = {
     "outer": mx.outer, "einsum": lambda *a: mx.einsum(*a),
     "argmax": lambda a, dim=None, keepdim=False: mx.argmax(a, axis=dim, keepdims=keepdim),
     "argmin": lambda a, dim=None, keepdim=False: mx.argmin(a, axis=dim, keepdims=keepdim),
-    "take": lambda a, i, dim=None: mx.take(a, _mx(i).astype(mx.int32), axis=dim),
-    "index_select": lambda a, dim, i: mx.take(a, _mx(i).astype(mx.int32), axis=dim),
-    "gather": lambda a, dim, i: mx.take_along_axis(a, _mx(i).astype(mx.int32), axis=dim),
-    "take_along_dim": lambda a, i, dim: mx.take_along_axis(a, _mx(i).astype(mx.int32), axis=dim),
-    "index": lambda a, idx: a[tuple(_mx(i) if isinstance(i, (torch.Tensor, list)) else i for i in (idx if isinstance(idx, (list, tuple)) else (idx,)))],
+    "take": lambda a, i, dim=None: mx.take(a, _int_index(i, "aten.take"), axis=dim),
+    "index_select": lambda a, dim, i: mx.take(a, _int_index(i, "aten.index_select"), axis=dim),
+    "gather": lambda a, dim, i: mx.take_along_axis(a, _int_index(i, "aten.gather"), axis=dim),
+    "take_along_dim": lambda a, i, dim: mx.take_along_axis(a, _int_index(i, "aten.take_along_dim"), axis=dim),
+    "index": _aten_index,
     "tril": lambda a, k=0: mx.tril(a, k), "triu": lambda a, k=0: mx.triu(a, k),
     "pad": lambda a, p, mode="constant", value=0: mx.pad(a, _pad_width(a, p)),
     "tile": lambda a, d: mx.tile(a, tuple(d)),
@@ -1059,8 +1274,8 @@ _FUNC_SPECS = {
     "clamp": lambda a, min=None, max=None: mx.clip(a, min if min is not None else -float("inf"), max if max is not None else float("inf")),
     "clip": lambda a, min=None, max=None: mx.clip(a, min if min is not None else -float("inf"), max if max is not None else float("inf")),
     "rsub": lambda a, b: _mx(b) - _mx(a),
-    "masked_fill": lambda a, m, v: mx.where(_mx(m).astype(mx.bool_), v, a),
-    "masked_fill_": lambda a, m, v: mx.where(_mx(m).astype(mx.bool_), v, a),
+    "masked_fill": lambda a, m, v: mx.where(_bool_mask(m, "aten.masked_fill"), v, a),
+    "masked_fill_": lambda a, m, v: mx.where(_bool_mask(m, "aten.masked_fill_"), v, a),
     # PT-IDX-b: aten.bincount (embedding-gradient accumulation) — scatter-add
     # into a zeros(minlength..max+1) buffer via array.at[].add.
     "bincount": _bincount,
@@ -1069,7 +1284,7 @@ _FUNC_SPECS = {
         b, a, out_int32=out_int32, right=right),
     "cumsum": lambda a, dim, dtype=None: mx.cumsum(a, axis=dim),
     "std": lambda a, dim=None, correction=None, keepdim=False: mx.std(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim),
-    "roll": lambda a, shifts, dims=None: mx.roll(a, shifts, axis=dims),
+    "roll": _roll,
     "log_softmax": lambda a, dim=-1, **k: a - mx.log(mx.sum(mx.exp(a), axis=dim, keepdims=True)),
     "normalize": lambda x, p=2, dim=1, eps=1e-12: x / mx.maximum(mx.sum(mx.power(mx.abs(x), p), axis=dim, keepdims=True), eps),
     "norm": _pnorm,
@@ -1083,7 +1298,7 @@ _FUNC_SPECS = {
     "mode": _mode,
     "kthvalue": _kthvalue,
     "rms_norm": lambda a, ns, w=None, eps=None: mx.fast.rms_norm(a, _mx(w) if w is not None else None, eps if eps is not None else 1e-6),
-    "embedding": lambda w, idx, *a_, **k_: _mx(w)[_mx(idx).astype(mx.int32)],
+    "embedding": lambda w, idx, *a_, **k_: _mx(w)[_int_index(idx, "aten.embedding")],
     "all": lambda a, dim=None, keepdim=False: mx.all(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim),
     "any": lambda a, dim=None, keepdim=False: mx.any(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim),
     "count_nonzero": lambda a, dim=None: mx.sum((a != 0).astype(mx.int32), axis=dim),
@@ -1131,9 +1346,9 @@ def _build_func_table():
         ("torch.nn.functional.softmax", _FUNC_SPECS["softmax"]),
         ("torch.nn.functional.scaled_dot_product_attention", _sdpa),
         ("torch.nn.functional.dropout", _FUNC_SPECS["dropout"]),
-        ("torch.nn.functional.embedding", lambda idx, w, *a_, **k_: _mx(w)[_mx(idx).astype(mx.int32)]),
-        ("torch.embedding", lambda idx, w, *a_, **k_: _mx(w)[_mx(idx).astype(mx.int32)]),
-        ("operator.getitem", lambda t, i: t[i]),
+        ("torch.nn.functional.embedding", lambda idx, w, *a_, **k_: _mx(w)[_int_index(idx, "torch.nn.functional.embedding")]),
+        ("torch.embedding", lambda idx, w, *a_, **k_: _mx(w)[_int_index(idx, "torch.embedding")]),
+        ("operator.getitem", lambda t, i: _raise("operator.getitem: a bool index tensor is a mask in aten, not an int index") if _has_bool_index(i) else t[i]),
         ("operator.matmul", mx.matmul),
         ("operator.add", _FUNC_SPECS["add"]),
         ("operator.sub", _FUNC_SPECS["sub"]),
@@ -1285,9 +1500,14 @@ def make_executor(gm):
                 env[node] = _mx(t)
                 continue
             if node.target is operator.getitem or name == "getitem":
-                env[node] = args[0][_coerce_index(args[1])]
-                stats["glue"].append("getitem")
-                continue
+                if isinstance(args[0], mx.array) and _has_bool_index(args[1]):
+                    # the gather path reads a bool mask as 0/1 positions;
+                    # leave env unset so the torch fallback below handles it
+                    log.info("LOWER-FAIL\tgetitem\tbool mask index defers to torch")
+                else:
+                    env[node] = args[0][_coerce_index(args[1])]
+                    stats["glue"].append("getitem")
+                    continue
 
             val = None
             on_mlx = False
@@ -1612,6 +1832,10 @@ def make_compiled_executor(gm):
                 kwargs = {k: _dqall(v) for k, v in kwargs.items()}
             if name == "index_copy_":
                 t, dim, idx, src = args[0], args[1], args[2], args[3]
+                if _has_bool_index(idx):
+                    raise RuntimeError(
+                        "aten.index_copy_: a bool index tensor is a mask in "
+                        "aten; refused to the per-node path for torch semantics")
                 smax = t.shape[dim]
                 if holder["ar"] is None or holder["ar"].shape[0] != smax:
                     holder["ar"] = mx.arange(smax)
@@ -1672,6 +1896,10 @@ def make_compiled_executor(gm):
                 env[n] = getattr(args[0], name)(*args[1:], **kwargs)
                 continue
             if n.target is operator.getitem:
+                if isinstance(args[0], mx.array) and _has_bool_index(args[1]):
+                    raise RuntimeError(
+                        "getitem with a bool mask index: the gather path reads "
+                        "bool as 0/1; refused to the per-node path")
                 env[n] = args[0][_coerce_index(args[1])]
                 continue
             if n.op == "call_function":

@@ -433,6 +433,23 @@ const SdpaOnlineRopeCtx* find_sdpa_online_rope(
 void commit_sdpa_online_rope(const array& out);
 void abort_sdpa_online_rope(const array& out, const Stream& stream);
 
+// MLX_OMARCHY_SDPA_SPLIT_QROPE=1 opts the q-only rope fold for the split-K
+// pass 1 (SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope) in; unset follows
+// omarchy::sdpa_split_qrope_default. The plan claims only the query's
+// rope_rms_norm; the K rope and the KV cache write run the ordinary path.
+bool sdpa_split_qrope_enabled(
+    const CapabilityReport& caps,
+    uint32_t k_len,
+    int head_dim = 128);
+
+// Returns the planned q-only rope fold for the split-K route when the SDPA
+// node has a pending plan whose query rope was skipped on the tape, or
+// nullptr otherwise. commit_sdpa_online_rope marks it done;
+// abort_sdpa_online_rope replays the skipped rope.
+const SdpaOnlineRopeCtx* find_sdpa_split_qrope(
+    const array& out,
+    const Stream& stream);
+
 // find_sdpa_transpose_out returns the materializing Reshape node a
 // decode-rows SDPA should store into directly (the planned
 // (1,H,S,D) -> (1,S,H*D) out-transpose fold), or nullptr when the

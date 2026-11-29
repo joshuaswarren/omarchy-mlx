@@ -10436,7 +10436,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                   use_sg4,
                   step_k,
                   omarchy::qmm_cheap_deq_env(),
-                  (cp.matrix_m % coopmat_rows) == 0u);
+                  (cp.matrix_m % coopmat_rows) == 0u,
+                  omarchy::qmm_shift_m_eligible(cp.matrix_m, coopmat_rows));
             }
             grid_x = n_groups * gm * ((m_groups + gm - 1u) / gm);
             grid_y = 1u;
@@ -13136,13 +13137,31 @@ bool dispatch_rope_pair(
         binding(w_k),
         binding(offset),
         filler};
+    // Same D=128 carve-out as the solo fused dispatch (RoPE::eval_gpu):
+    // the shared shape guard never serves 128, so the pair kernel takes
+    // the subgroup-tree build at decode row counts on the parts of
+    // norm_apple_128_default_part. lhs_size/rhs_size are the per-side row
+    // counts (q then k); the solo site's 64-row bound applies per side.
+    // The fused == composed bit checks bound the rounding order delta.
+    const bool apple_pair =
+        params.reduce_size == 128u
+            ? params.lhs_size <= 64u && params.rhs_size <= 64u &&
+                    apple_norm_128_allowed(encoder.device()) &&
+                    apple_norm_subgroup_ready(encoder.device())
+            : apple_norm_enabled(
+                  encoder.device(),
+                  static_cast<size_t>(params.reduce_size),
+                  static_cast<size_t>(params.count));
+    // D <= 128 rows run the 64-thread two-elements-per-thread build (M2D-3)
+    // when the Apple norm path is not selected: the composed chain selects
+    // the shared-tree norm at these widths, so the W64 tree over
+    // ROW_CAP=128 keeps the identical association.
+    const bool pair_w64 =
+        !apple_pair && static_cast<size_t>(params.reduce_size) <= 128u;
     encoder.dispatch_compute(
-        apple_norm_enabled(
-            encoder.device(),
-            static_cast<size_t>(params.reduce_size),
-            static_cast<size_t>(params.count))
-            ? ComputeKernel::FastRopeNormPairAppleBF16
-            : ComputeKernel::FastRopeNormPairBF16,
+        apple_pair ? ComputeKernel::FastRopeNormPairAppleBF16
+                   : (pair_w64 ? ComputeKernel::FastRopeNormPairBF16W64
+                               : ComputeKernel::FastRopeNormPairBF16),
         bindings,
         params,
         std::min(params.count, omarchy::kMaxComputeGroupCountX));
@@ -18406,6 +18425,17 @@ void RMSNorm::eval_gpu(
         apple_norm_enabled(
             encoder.device(), row_length, x.size() / row_length)) {
       kernel = omarchy::ComputeKernel::FastRmsNormAppleBF16;
+      // M2D-1 screens: the 128-lane build (same reduction tree, four
+      // subgroups) is opt-in for the 128- vs 256-thread screen;
+      // MLX_OMARCHY_NORM_VECIO=0 forces the per-element IO path (the
+      // packed uvec4/word paths are bit-identical by construction).
+      if (omarchy::env_flag("MLX_OMARCHY_NORM_WG128")) {
+        kernel = omarchy::ComputeKernel::FastRmsNormAppleBF16WG128;
+      }
+      if (omarchy::env_str("MLX_OMARCHY_NORM_VECIO") != nullptr &&
+          !omarchy::env_flag("MLX_OMARCHY_NORM_VECIO")) {
+        params.flags |= 1u;
+      }
     }
   }
   encoder.dispatch_compute(
@@ -20424,6 +20454,9 @@ void ScaledDotProductAttention::eval_gpu(
           k.strides()[2] % online_align == 0 &&
           v.strides()[1] % online_align == 0 &&
           v.strides()[2] % online_align == 0) {
+        // A pending q-only rope fold skipped the rope that produced q;
+        // this route binds the rope output, so replay it first.
+        omarchy::abort_sdpa_online_rope(out, s);
         omarchy::ComputeParams online_params;
         online_params.rhs_offset = checked_item_offset(k, k.size(), tag, out);
         online_params.aux_offset = checked_item_offset(v, v.size(), tag, out);
@@ -20579,6 +20612,34 @@ void ScaledDotProductAttention::eval_gpu(
             encoder.device().compute().binding_limit() >= 6 &&
             (merge_env > 0 || (merge_env < 0 && !bk64 && omarchy::sdpa_split_merge_default(decode_caps.device_name, static_cast<uint32_t>(k_len))));
         const uint32_t split_rows = split_rows_route ? static_cast<uint32_t>(q_len) : 1u;
+        // M2D-4: fold the query's rope_rms_norm into the 64-key value-phase
+        // pass 1 when the tape planned a q-only rope fold for this node
+        // (fused_chain.cpp). The folded build needs two extra binding
+        // slots (norm weight + rope offsets) and reproduces the
+        // shared-tree norm at row length 128 bit for bit. Anything else
+        // replays the skipped rope and rides the unfused pass 1.
+        const omarchy::SdpaOnlineRopeCtx* split_qrope = nullptr;
+        if (bk64 && head_dim == 128 && split_rows == 1u && !split_merge &&
+            encoder.device().compute().binding_limit() >= 6u) {
+          const auto* rctx = omarchy::find_sdpa_split_qrope(out, s);
+          if (rctx != nullptr && rctx->has_norm &&
+              rctx->rope_dims == static_cast<int>(head_dim) &&
+              (rctx->rope_dims % 2) == 0 && rctx->q_weight != nullptr &&
+              rctx->offset != nullptr) {
+            split_qrope = rctx;
+            split_p1 = omarchy::ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope;
+          }
+        }
+        if (split_qrope == nullptr) {
+          // No fold (or the fold contract refused): a pending q-only plan
+          // must replay its skipped rope before the unfused bindings
+          // read q.
+          omarchy::abort_sdpa_online_rope(out, s);
+        } else {
+          encoder.add_temporary(*split_qrope->q_raw);
+          encoder.add_temporary(*split_qrope->q_weight);
+          encoder.add_temporary(*split_qrope->offset);
+        }
         omarchy::ComputeKernel split_p2 = split_wide ? omarchy::ComputeKernel::SdpaDecodeSplitP2BF16Hd256
             : bk64 ? omarchy::ComputeKernel::SdpaDecodeSplitP2Bk64BF16Hd128 : omarchy::ComputeKernel::SdpaDecodeSplitP2BF16Hd128;
         // Opt-in coalesced-K+V split-K pass 1 (MLX_OMARCHY_SDPA_SPLIT_P1KV=32|64|128).
@@ -20687,6 +20748,50 @@ void ScaledDotProductAttention::eval_gpu(
                 encoder.sdpa_merge_counters(split_params.matrix_m)};
             encoder.dispatch_compute(omarchy::ComputeKernel::SdpaDecodeSplitP1MR4BF16Hd128,
                                      merge_bindings, split_params, split_params.matrix_n, row_blocks);
+          } else if (split_qrope != nullptr) {
+            const uint32_t save_matrix_m = split_params.matrix_m;
+            const uint32_t save_out_offset = split_params.output_offset;
+            const uint32_t save_lhs_offset = split_params.lhs_offset;
+            const uint32_t save_shape0 = split_params.shape[0];
+            const uint32_t save_shape3 = split_params.shape[3];
+            // The rope fields ride the split kernel's free push fields
+            // (the p1v_bk64 SDPA_QROPE contract): eps bits, rope scale
+            // bits, freq exponent log(base)/half_dims, half dims, the row
+            // time index, the offsets buffer offset, the weight offset.
+            split_params.operation =
+                std::bit_cast<uint32_t>(split_qrope->norm_eps);
+            split_params.lhs_size =
+                std::bit_cast<uint32_t>(split_qrope->rope_scale);
+            split_params.beta = static_cast<float>(
+                std::log(static_cast<double>(split_qrope->rope_base)) /
+                static_cast<double>(split_qrope->rope_dims / 2));
+            split_params.dims =
+                static_cast<uint32_t>(split_qrope->rope_dims / 2);
+            split_params.matrix_m = 0u;
+            split_params.aux_size = checked_item_offset(
+                *split_qrope->q_weight, split_qrope->q_weight->size(), tag, out);
+            split_params.output_offset = checked_item_offset(
+                *split_qrope->offset, split_qrope->offset->size(), tag, out);
+            split_params.lhs_offset = checked_item_offset(
+                *split_qrope->q_raw, split_qrope->q_raw->size(), tag, out);
+            split_params.shape[0] = split_qrope->q_head_stride;
+            split_params.shape[3] = 1u;
+            std::array<omarchy::ComputeBinding, 6> split_bindings{
+                binding(*split_qrope->q_raw),
+                binding(k),
+                binding(v),
+                binding(scratch),
+                binding(*split_qrope->q_weight),
+                binding(*split_qrope->offset)};
+            encoder.dispatch_compute(split_p1, split_bindings, split_params, split_params.matrix_n, row_blocks);
+            split_params.matrix_m = save_matrix_m;
+            split_params.output_offset = save_out_offset;
+            split_params.lhs_offset = save_lhs_offset;
+            split_params.shape[0] = save_shape0;
+            split_params.shape[3] = save_shape3;
+            std::array<omarchy::ComputeBinding, 2> split_pass2{binding(scratch), binding(out)};
+            encoder.dispatch_compute(split_p2, split_pass2, split_params, split_params.matrix_m);
+            omarchy::commit_sdpa_online_rope(out);
           } else {
             std::array<omarchy::ComputeBinding, 4> split_bindings{binding(q), binding(k), binding(v), binding(scratch)};
             encoder.dispatch_compute(split_p1, split_bindings, split_params, split_params.matrix_n, row_blocks);
@@ -20712,6 +20817,10 @@ void ScaledDotProductAttention::eval_gpu(
       }
     }
   }
+  // Neither fused nor split took this call: a pending q-only rope fold
+  // still holds its skipped rope; replay it before the paths below read
+  // the rope's output.
+  omarchy::abort_sdpa_online_rope(out, s);
   std::optional<omarchy::SdpaDecodeMaskLayout> decode_mask;
   omarchy::ComputeBinding mask_binding{};
   if (inputs.size() == 4 && !has_sinks_ && !do_causal_ &&
@@ -21171,7 +21280,8 @@ void ScaledDotProductAttention::eval_gpu(
   // 32-token sha identical. MLX_OMARCHY_SDPA_CAUSAL_FLASH=0 is the kill
   // switch back to composed; =1 still forces the route on any eligible
   // part.
-  // Contract: causal, bf16, hd 128, k_len % 8 == 0, k_len >= q_len, no sinks,
+  // Contract: causal, bf16, hd 128, k_len >= q_len (k_len % 8 == 0, or ragged
+  // via the tail twins below), no sinks,
   // no logsumexp, no array mask, 8-element aligned strides; anything else
   // keeps the composed route.
   {
@@ -21184,13 +21294,22 @@ void ScaledDotProductAttention::eval_gpu(
     const bool cf_forced_on = cf_env != nullptr && cf_env[0] == '1';
     const bool cf_forced_off = cf_env != nullptr && cf_env[0] == '0';
     const bool cf_on = cf_forced_on || !cf_forced_off;
+    // Ragged k_len (k_len % 8 != 0, e.g. mlx-lm prefilling prompt[:-1]) runs
+    // the separate -DTAIL_K=1 twins whose hoisted partial-block epilogue leaves
+    // the aligned SPIR-V untouched. Default on only where measured (G13C);
+    // MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL=1/0 forces it on/off elsewhere.
+    const char* cf_tail_env = omarchy::env_str("MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL");
+    const bool cf_tail_ok = cf_tail_env != nullptr
+        ? cf_tail_env[0] == '1'
+        : cf_caps.device_name.find("G13C") != std::string::npos;
     if (cf_on &&
         cf_caps.cooperative_matrix_bf16_8 && cf_caps.subgroup_size == 32u &&
         cf_caps.max_compute_work_group_invocations >= 128u &&
         cf_caps.max_compute_shared_memory_size >= 9216u &&
         inputs.size() == 3 && do_causal_ && !has_sinks_ &&
         !output_logsumexp_ && q_len >= 64 && k_len >= q_len &&
-        k_len % 8 == 0 && q.dtype() == bfloat16 && k.dtype() == bfloat16 &&
+        (k_len % 8 == 0 || cf_tail_ok) && q.dtype() == bfloat16 &&
+        k.dtype() == bfloat16 &&
         v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
         head_dim == 128 && v_dim == 128 && q.strides()[3] == 1 &&
         k.strides()[3] == 1 && v.strides()[3] == 1 &&
@@ -21237,12 +21356,16 @@ void ScaledDotProductAttention::eval_gpu(
       // No-gating default (2026-11-25): bit-identical and measured faster
       // where it ran (G16S, receipts/2026-11-15-m4-pro-g16s-sdpa-flash-
       // qchunk8); no part measured a loss, so every part takes the twin.
-      omarchy::ComputeKernel cf_kernel =
-          omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16;
+      const bool k_ragged = (k_len % 8) != 0;
+      omarchy::ComputeKernel cf_kernel = k_ragged
+          ? omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Tail
+          : omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16;
       const char* qchunk_env = omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_QCHUNK");
       const bool qchunk_off = qchunk_env != nullptr && qchunk_env[0] == '0';
       if (!qchunk_off) {
-        cf_kernel = omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8;
+        cf_kernel = k_ragged
+            ? omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Tail
+            : omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8;
       }
       // Env-gated K/V amortization. Not a default.
       // MLX_OMARCHY_SDPA_FLASH_KV=heads2
@@ -21253,8 +21376,9 @@ void ScaledDotProductAttention::eval_gpu(
           (heads % 2 == 0)) {
         params.lhs_gap = checked_u32(heads, tag, out);
         cf_grid_y = static_cast<uint32_t>(heads / 2);
-        cf_kernel =
-            omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2;
+        cf_kernel = k_ragged
+            ? omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2Tail
+            : omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2;
       }
       encoder.dispatch_compute(
           cf_kernel,
