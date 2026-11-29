@@ -5117,6 +5117,59 @@ def test_upsample():
             str(target), kwargs,
             np.abs(got.float().numpy() - ref.float().numpy()).max())
     print("test_upsample PASS")
+def test_special_zeta():
+    # Q-72: aten.special_zeta lowers as Hurwitz zeta -- Euler-Maclaurin
+    # (50-term sum + tail integral + three Bernoulli corrections).
+    # Covers the tensor-tensor and both scalar overloads; the s->1 pole
+    # falls out as +-inf through the 1/(s-1) term.
+    torch.manual_seed(0)
+    s_vals = torch.tensor([0.5, 1.5, 2.0, 3.7, 6.0, 0.2])
+    x_vals = torch.tensor([1.0, 2.5, 1.1, 0.5, 4.0, 8.0])
+    cases = [
+        (torch.ops.aten.special_zeta.default, (s_vals, x_vals), {},
+         "special_zeta"),
+        (torch.ops.aten.special_zeta.other_scalar, (s_vals, 2.5), {},
+         "special_zeta"),
+        (torch.ops.aten.special_zeta.self_scalar, (1.7, x_vals), {},
+         "special_zeta"),
+        (torch.ops.aten.special_zeta.default,
+         (torch.tensor([2.5, 8.0]), torch.tensor([0.3, 20.0])), {},
+         "special_zeta"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        tin = tuple(a for a in ins if torch.is_tensor(a))
+        ref = target(*[a.clone() if torch.is_tensor(a) else a
+                       for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(tin))]
+        it = iter(phs)
+        args = tuple(next(it) if torch.is_tensor(a) else a for a in ins)
+        n = g.call_function(target, args, dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*tin)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        assert np.allclose(got.float().numpy(), ref.float().numpy(),
+                           atol=2e-4, rtol=2e-4, equal_nan=True), (
+            str(target), kwargs, got, ref)
+    # torch's CPU zeta only covers s > 1 with x > 0 — the impl must mirror
+    # the nan/inf domain edges, not the true Hurwitz values
+    z = mlx_vulkan._zeta
+    g = _np(z(mx.array([0.5, -2.0]), mx.array([1.0, 3.0])))
+    assert np.isnan(g).all(), g
+    g = _np(z(mx.array([2.0]), mx.array([-1.0])))
+    assert np.isinf(g[0]) and g[0] > 0, g
+    # s < -7 refuses (too few Bernoulli terms) so the executor falls
+    # back to the CPU which computes zeta(-n, x) exactly
+    try:
+        z(mx.array([-8.0]), mx.array([1.0]))
+        raise AssertionError("s<-7 must refuse")
+    except NotImplementedError:
+        pass
+    print("test_special_zeta PASS")
+
 
 def test_special_gamma_family():
     # w7W pt-27: composed special functions. lgamma uses the Lanczos g=7
@@ -6645,6 +6698,7 @@ if __name__ == "__main__":
     test_pad_family()
     test_pixel_onehot()
     test_scatter_family()
+    test_special_zeta()
     test_special_stats_residue()
     test_searchsorted_bucketize()
     test_reduction_variants()

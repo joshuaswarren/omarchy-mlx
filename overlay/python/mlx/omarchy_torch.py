@@ -1015,6 +1015,36 @@ def _col2im(a, output_size, kernel_size, dilation, padding, stride):
 
 
 
+def _zeta(s, x):
+    # Hurwitz zeta via Euler-Maclaurin: sum the first 50 terms, then the
+    # tail integral plus three Bernoulli corrections. Valid for all
+    # s != 1 with x > 0; the s->1 pole falls out as +-inf through the
+    # 1/(s-1) term. Below s = -7 the Bernoulli corrections are too
+    # few for the deep negative strip, so refuse to the CPU fallback
+    # which computes zeta(-n, x) exactly.
+    s = _mx(s) if not isinstance(s, mx.array) else s
+    x = _mx(x) if not isinstance(x, mx.array) else x
+    smin = float(s) if isinstance(s, (int, float)) else float(mx.min(s))
+    if smin < -7.0:
+        _raise("special_zeta s<-7")
+    z = s + x * 0.0 if not isinstance(s, (int, float)) else x
+    xb = x + z * 0.0
+    sb = (s + z * 0.0) if not isinstance(s, (int, float)) else s
+    ks = mx.arange(0, 50)
+    total = mx.sum(
+        mx.power(xb[..., None] + ks, -mx.array(sb)[..., None]), axis=-1)
+    N = xb + 50.0
+    out = (total
+           + mx.power(N, 1.0 - sb) / (sb - 1.0)
+           + 0.5 * mx.power(N, -sb)
+           + sb / 12.0 * mx.power(N, -sb - 1.0)
+           - sb * (sb + 1.0) * (sb + 2.0) / 720.0 * mx.power(N, -sb - 3.0)
+           + sb * (sb + 1.0) * (sb + 2.0) * (sb + 3.0) * (sb + 4.0)
+           / 30240.0 * mx.power(N, -sb - 5.0))
+    # torch's CPU zeta only covers s > 1 with x > 0: s < 1 -> nan,
+    # x <= 0 -> inf (the s == 1 pole already falls out of 1/(s-1) as inf)
+    out = mx.where(mx.array(sb) < 1, mx.array(float("nan")), out)
+    return mx.where(xb <= 0, mx.array(float("inf")), out)
 def _erfc(a):
     return 1.0 - mx.erf(_mx(a))
 
@@ -1257,6 +1287,7 @@ _FUNC_SPECS = {
     "max": lambda a, d=None, keepdim=False, *k: (mx.max(a, axis=d, keepdims=keepdim), mx.argmax(a, axis=d, keepdims=keepdim)) if d is not None else mx.max(a),
     "min": lambda a, d=None, keepdim=False, *k: (mx.min(a, axis=d, keepdims=keepdim), mx.argmin(a, axis=d, keepdims=keepdim)) if d is not None else mx.min(a),
     "where": lambda c, a, b: mx.where(_mx(c), _mx(a), _mx(b)),
+    "special_zeta": _zeta,
     "erfc": _erfc,
     "erfc_": _erfc,
     "special_erf": lambda a: mx.erf(_mx(a)),
