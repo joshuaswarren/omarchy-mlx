@@ -52,8 +52,38 @@ echo "quiet gate..." | tee -a "$sess"
 until [ "$(python3 -c 'import os;print(int(os.getloadavg()[0]*100))')" -lt 100 ]; do sleep 5; done
 
 g++ -std=c++17 -O2 -o /tmp/q4-bw-roof tools/q4-bw-bench/bench.cpp
-/tmp/q4-bw-roof --roof 2>&1 | tee "tools/q4-bw-bench/out/roof-a-$stamp.ndjson"
+
+# The roof arms (peaks + pattern sweep) emit before the production-kernel
+# wall anchor; on today's experimental G18G Mesa path the qmm kernel's
+# compute pipeline is refused (VK_ERROR_UNKNOWN, ~103KB SPIR-V, both
+# subgroup and tree defines, both ICDs), which dies the bench AFTER the
+# roof data is out. Count a pass that emitted peaks as measured and
+# record the kernel arm's status; when the driver grows the kernel path
+# the same command upgrades itself (q4wall lines start appearing).
+roof_pass() {  # $1 = ndjson path; exit 0 when the roof arms emitted
+  /tmp/q4-bw-roof --roof 2>&1 | tee "$1" || true
+  grep -q '"k":"peak"' "$1"
+}
+kernel_status() {  # $1 = ndjson path
+  if grep -q '"k":"q4wall"' "$1"; then
+    echo "kernel_arm=measured"
+  else
+    echo "kernel_arm=blocked: vkCreateComputePipelines VK_ERROR_UNKNOWN on the qmm kernel (G18G experimental path); roof arms measured"
+  fi
+}
+
+if roof_pass "tools/q4-bw-bench/out/roof-a-$stamp.ndjson"; then
+  kernel_status "tools/q4-bw-bench/out/roof-a-$stamp.ndjson" | tee -a "$sess"
+else
+  echo "FATAL: pass A emitted no roof peaks" | tee -a "$sess"
+  exit 1
+fi
 sleep 10
-/tmp/q4-bw-roof --roof 2>&1 | tee "tools/q4-bw-bench/out/roof-b-$stamp.ndjson"
+if roof_pass "tools/q4-bw-bench/out/roof-b-$stamp.ndjson"; then
+  kernel_status "tools/q4-bw-bench/out/roof-b-$stamp.ndjson" | tee -a "$sess"
+else
+  echo "FATAL: pass B emitted no roof peaks" | tee -a "$sess"
+  exit 1
+fi
 
 echo "RUN_ROOF_G18G_DONE" | tee -a "$sess"
