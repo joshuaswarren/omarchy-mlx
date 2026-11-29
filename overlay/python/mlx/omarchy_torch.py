@@ -675,12 +675,17 @@ def _fmod(a, b):
 
 def _remainder(a, b):
     # torch.remainder is the floor remainder (sign follows the divisor,
-    # rounding the quotient toward -inf); MLX's remainder matches. Same
-    # infinite-divisor gate as _fmod: torch returns the dividend, while the
-    # GPU float_modulo (a - b*trunc(a/b)) NaNs on inf*0.
+    # rounding the quotient toward -inf); MLX's remainder matches. Infinite
+    # divisors follow x - y*floor(x/y) with the true floor of the subnormal
+    # quotient: the quotient's sign matches a*b, so floor(+tiny) = 0 -> x,
+    # floor(-tiny) = -1 -> x + y (the divisor's signed infinity); a zero
+    # dividend stays 0 and a NaN dividend stays NaN. The GPU float_modulo
+    # NaNs on all of these (inf*0), so gate them.
     a, b = _mx(a), _mx(b)
     r = mx.remainder(a, b)
-    return mx.where(mx.isinf(b), a, r)
+    ifinf = mx.where(a == 0, a, mx.where(a * b > 0, a, b))
+    ifinf = mx.where(mx.isnan(a), a, ifinf)
+    return mx.where(mx.isinf(b), ifinf, r)
 
 def _glu(a, dim=-1):
     # aten.glu(input, dim=-1): halves along dim, a * sigmoid(b). A scalar
