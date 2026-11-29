@@ -78,6 +78,43 @@ Each storage-buffer binding covers its array's bytes, not the binned allocation 
 The [Vulkan decode execution guide](decode-execution.md) maps graph evaluation,
 descriptor updates, submission, synchronization, and host costs to their source paths.
 
+## Kernel dispatch path
+
+One primitive's recorded work travels this path from host code to the AGX and back.
+File names below are under `overlay/mlx/backend/omarchy/`.
+
+```mermaid
+flowchart TB
+  subgraph HOST["Host (mlx-omarchy process)"]
+    PY["MLX op (Python or C++)<br/>lazy array + transforms"]
+    EVAL["gpu::eval — eval.cpp<br/>fused chain, eval_gpu,<br/>or eval_compiled_tape (compiled.cpp)"]
+    ENC["CommandEncoder — encoder.cpp<br/>pipeline lookup · descriptor set alloc +<br/>UpdateDescriptorSets · dependency barrier<br/>· CmdDispatch into VkCommandBuffer"]
+    SUB["submit — allocator/encoder finalize<br/>vkQueueSubmit + fence/timeline"]
+    CMP["completion handlers + host read<br/>release buffers, recycle blocks"]
+    PY --> EVAL --> ENC --> SUB --> CMP
+  end
+  subgraph USER["Vulkan userspace"]
+    ICD["Borealis/Honeykrisp ICD (Mesa)<br/>builds AGX command stream"]
+  end
+  subgraph KERN["Kernel"]
+    KMD["asahi DRM driver (asahi.ko)<br/>GPU VM · queue scheduling"]
+  end
+  subgraph HW["Hardware"]
+    AGX["AGX GPU<br/>compute dispatch · tiler · firmware"]
+  end
+  SUB -->|"vkQueueSubmit"| ICD
+  ICD -->|"DRM_ASAHI ioctls"| KMD
+  KMD --> AGX
+  AGX -->|"completion interrupt / fence"| KMD
+  KMD -->|"fence signaled"| ICD
+  ICD -->|"wait returns / timeline value"| CMP
+```
+
+Host completion handlers then release retained buffers and descriptor pools,
+and the allocator recycles blocks once the completion generation drains.
+The [profiler](../overlay/mlx/backend/omarchy/gpu_profiler.h) taps the dispatch,
+submission, and fence seams above to attribute GPU ticks and host cost per kernel.
+
 ## ANE integration
 
 ANE integration starts after the `v0.5.0` Vulkan compatibility release.
