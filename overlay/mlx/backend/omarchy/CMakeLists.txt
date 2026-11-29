@@ -784,6 +784,8 @@ omarchy_shader(qmm_coopmat_sg4_x32_fn_g4_pad_k64 ${_QDQ_BASE} -DTILE_ROWS=64 -DS
 omarchy_shader(qmm_coopmat_sg4_x32_fn_g4_pad_k64_fm ${_QDQ_BASE} -DTILE_ROWS=64 -DSG4=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1)
 omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64 ${_QDQ_BASE} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1)
 omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm ${_QDQ_BASE} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1)
+omarchy_shader(qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms ${_QDQ_BASE} -DTILE_ROWS=64 -DSG4=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DSHIFT_M=1)
+omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms ${_QDQ_BASE} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DSHIFT_M=1)
 omarchy_shader(qmm_fma_f16 shaders/qmm_fma.comp)
 omarchy_shader(qmm_fma_precise_f16 shaders/qmm_fma.comp -DPRECISE_ACCUM=1)
 omarchy_shader(qmm_fma_bf16 shaders/qmm_fma.comp -DUSE_BF16=1)

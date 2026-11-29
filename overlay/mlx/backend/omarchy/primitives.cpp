@@ -10436,7 +10436,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                   use_sg4,
                   step_k,
                   omarchy::qmm_cheap_deq_env(),
-                  (cp.matrix_m % coopmat_rows) == 0u);
+                  (cp.matrix_m % coopmat_rows) == 0u,
+                  omarchy::qmm_shift_m_eligible(cp.matrix_m, coopmat_rows));
             }
             grid_x = n_groups * gm * ((m_groups + gm - 1u) / gm);
             grid_y = 1u;

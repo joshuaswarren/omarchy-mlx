@@ -1488,6 +1488,10 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4ResNormBF16R2S19W2VecUpFast,
   QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M,
   QmmVecQ4ResNormVec4BF16R2S31W2FastD4096T512,
+  // Appended to keep profile kernel ids stable: ragged-M shift-back twins of
+  // the SG4/SG8 K64 FullM prefill builds (matrix_m >= rows, M % rows != 0).
+  QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftM,
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM,
   Count,
 };
 
