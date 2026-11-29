@@ -231,8 +231,9 @@ void check_shape(int heads, int kv_heads, int keys, int capacity, int key_start,
   }
   // The single-dispatch merge variant (MLX_OMARCHY_SDPA_SPLIT_MERGE) covers the same shape as the plain value-phase
   // route at group 4 and head width 128: the value-phase pass 1 with the merge folded into the last block's workgroup is
-  // one dispatch, and its merge folds blocks in the same order as the serial pass 2. Other shapes keep the two-dispatch
-  // route and its bits. A second call on the same stream exercises the counter pool's self-cleaning.
+  // one dispatch, and its merge runs the same cooperative fold as pass 2, so its bits match the two-dispatch route.
+  // Other shapes keep the two-dispatch route and its bits. A second call on the same stream exercises the counter
+  // pool's self-cleaning.
   const bool merge_shape = heads == 4 * kv_heads && width == 128;
   setenv("MLX_OMARCHY_SDPA_SPLIT_PV", "1", 1);
   setenv("MLX_OMARCHY_SDPA_SPLIT_MERGE", "1", 1);
@@ -249,9 +250,7 @@ void check_shape(int heads, int kv_heads, int keys, int capacity, int key_start,
   CHECK(e_merge.max <= e_fused.max + 2.0 * rounding + 1e-6);
   CHECK(e_merge.mean <= e_fused.mean + 0.25 * rounding + 1e-7);
   CHECK(e_merge.max <= 3.0 * rounding + 1e-5);
-  if (!merge_shape) {
-    CHECK(split_merge.out == split_pv.out);
-  }
+  CHECK(split_merge.out == split_pv.out);
 }
 
 } // namespace
