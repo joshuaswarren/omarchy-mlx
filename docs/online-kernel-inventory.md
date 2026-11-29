@@ -6,7 +6,7 @@ Reference table for every ABBA receipt: the online kernels shipped in the wheel,
 |---|---|---|---|
 | sdpa_decode_online | overlay/mlx/backend/omarchy/shaders/sdpa_decode_online.comp | HD=128: G13G=128, G13C=256, G14C=768, G17C=320, G13S=192, G14G=192, G15S=192, G16S=320, BMG=512, RTX 5060 Ti=0 (fused, measured parity), unlisted=320; HD=256 (sdpa_split_wide_min_keys): G14C=768, G17C=320, G16S=768, G15S=1408, G13C=320, others fall back to the HD=128 row | k_len split default (sdpa_split_min_keys, device.h) |
 | sdpa_decode_online_rope | overlay/mlx/backend/omarchy/shaders/sdpa_decode_online_rope.comp | same row set as sdpa_decode_online | rope-carrying member of the shipped online decode set |
-| fast_rope | overlay/mlx/backend/omarchy/shaders/fast_rope*.comp | G16G | half-split rope default |
+| fast_rope | overlay/mlx/backend/omarchy/shaders/fast_rope*.comp | all parts (ungated since 2026-11-25) | half-split rope default |
 | fast_rope_norm_pair | overlay/mlx/backend/omarchy/shaders/fast_rope_norm_pair.comp | per part-rule | paired rope+norm build (a distinct kernel, not folded into fast_rope*) |
 | fast_rope_norm | overlay/mlx/backend/omarchy/shaders/fast_rope_norm.comp | per part-rule (D<=128 fused variants, #958) | fused rope+norm default per part |
 | fast_norm | overlay/mlx/backend/omarchy/shaders/fast_norm*.comp | default path | RMS/Norm fast builds |
