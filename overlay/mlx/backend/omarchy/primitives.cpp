@@ -12115,6 +12115,7 @@ bool dispatch_quantized_gemv_group(
             binding(*members[0].epilogue),
             binding(res_norm->out)};
         auto rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S8W2Vec;
+        bool resnorm_esplit = false;
         if (params.matrix_k % 512u == 0u &&
             params.lhs_size != 1u && (params.rhs_offset & 7u) == 0u &&
             (members[0].node.offset() & 3u) == 0u &&
@@ -12150,7 +12151,23 @@ bool dispatch_quantized_gemv_group(
           } else {
             rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S8W2VecFast;
           }
-          if (res_norm->dead_qmm_out) {
+          // Env-gated G13C split route: the GEMV materializes output0 only
+          // and a standalone one-workgroup row kernel runs the fused
+          // residual add + RMSNorm. output0 must stay live (no dead flag),
+          // and the row kernel needs 16-byte-aligned uvec4 views on the
+          // node and addend buffers.
+          if (rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast) {
+            const char* esplit_env =
+                omarchy::env_str("MLX_OMARCHY_RESNORM_D2560_ESPLIT");
+            if (esplit_env != nullptr && esplit_env[0] != '\0' &&
+                std::strcmp(esplit_env, "0") != 0 &&
+                (members[0].node.offset() & 15u) == 0u &&
+                (members[0].addend->offset() & 15u) == 0u) {
+              rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFastESplit;
+              resnorm_esplit = true;
+            }
+          }
+          if (res_norm->dead_qmm_out && !resnorm_esplit) {
             params.flags |= 0x1000000u;
           }
         }
@@ -12169,6 +12186,21 @@ bool dispatch_quantized_gemv_group(
             rn_groups,
             1u,
             1u);
+        if (resnorm_esplit) {
+          std::array<ComputeBinding, 5> row_bindings{
+              binding(members[0].node),
+              binding(*members[0].addend),
+              binding(*members[0].epilogue),
+              binding(res_norm->weight),
+              binding(res_norm->out)};
+          encoder.dispatch_compute(
+              ComputeKernel::ResNormRowBF16D2560,
+              row_bindings,
+              params,
+              1u,
+              1u,
+              1u);
+        }
       } else {
         std::array<ComputeBinding, 10> rn_bindings{
             binding(x),

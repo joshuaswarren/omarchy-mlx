@@ -2547,17 +2547,21 @@ void main() {
     // keeps the packed 2-bf16 store strictly in-bounds even if odd n arrived.
     if (column + 1u < n) {
       uint c2 = column >> 1u;
+#if !defined(QMM_RESNORM_EPI_SPLIT)
       uint a01 = addend0_u32.values[c2];
       float a0 = uintBitsToFloat((a01 & 0xFFFFu) << 16u);
       float a1 = uintBitsToFloat(a01 & 0xFFFF0000u);
+#endif
       float r0 = ROUND_STORAGE(total[0]);
       float r1 = ROUND_STORAGE(total[1]);
       if ((params.flags & 0x1000000u) == 0u) {
         output0_u32.values[c2] =
             uint(STORE_VALUE(r0)) | (uint(STORE_VALUE(r1)) << 16u);
       }
+#if !defined(QMM_RESNORM_EPI_SPLIT)
       sum0_u32.values[c2] =
           uint(STORE_VALUE(r0 + a0)) | (uint(STORE_VALUE(r1 + a1)) << 16u);
+#endif
     }
 #else
     for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) {
@@ -2565,12 +2569,20 @@ void main() {
       if (col < n) {
         float rounded = ROUND_STORAGE(total[r]);
         output0.values[col] = STORE_VALUE(rounded);
+#if !defined(QMM_RESNORM_EPI_SPLIT)
         sum0.values[col] =
             STORE_VALUE(rounded + LOAD_VALUE(addend0.values[col]));
+#endif
       }
     }
 #endif
   }
+#if defined(QMM_RESNORM_EPI_SPLIT)
+  // The residual add and the RMSNorm run as a standalone one-workgroup
+  // row kernel dispatched after this GEMV; this variant ends at the
+  // output0 stores, skipping the ticket and the last-WG epilogue.
+  return;
+#endif
   barrier();
   memoryBarrierBuffer();
   if (lane == 0u) {

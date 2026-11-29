@@ -1530,6 +1530,14 @@ enum class ComputeKernel : uint16_t {
   QmmPrefillCoopmat16BF16M128,
   QmmPrefillCoopmat16BF16M128K32,
   QmmPrefillCoopmat16BF16M128K64,
+  // Appended to keep profile kernel ids stable: G13C D=2560 split-route
+  // ResNorm pair (MLX_OMARCHY_RESNORM_D2560_ESPLIT): the GEMV twin that
+  // materializes output0 only (QMM_RESNORM_EPI_SPLIT) and the standalone
+  // one-workgroup-per-row fused residual-add + RMSNorm kernel
+  // (shaders/resnorm_row.comp, 320 threads, same D2560_S10 reduction
+  // tree so token hashes stay identical).
+  QmmVecQ4ResNormBF16R2S10W2VecFastESplit,
+  ResNormRowBF16D2560,
   Count,
 };
 

@@ -1,0 +1,149 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Standalone fused residual-add + RMSNorm row kernel for D=2560 decode
+// on G13C (MLX_OMARCHY_RESNORM_D2560_ESPLIT). Pairs with the
+// QMM_RESNORM_EPI_SPLIT GEMV variant: the GEMV materializes output0 only
+// (no per-column addend load, no sum0 store, no ticket, no last-WG
+// epilogue), and this one-workgroup-per-row pass does the residual add
+// and the RMSNorm in one pass over 10 subgroups of 32 lanes.
+//
+// Bit-identical to the in-kernel R2S10 D2560_S10 epilogue: each lane
+// covers the same eight consecutive elements (v4 word lane), the residual
+// add uses the producer's identical STORE_VALUE(bf16) rounding, squares
+// accumulate in the same element order, the reduction is the same
+// butterfly32 + 10-partial tree, and the apply keeps the same
+// norm*weight*sum multiply order and bf16 packing.
+
+#if !defined(USE_BF16)
+#error "resnorm_row builds on bf16 only"
+#endif
+#if !defined(USE_SUBGROUP)
+#error "resnorm_row requires subgroup reductions"
+#endif
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+#define STORE_VALUE(f) bf16_store(f)
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "omarchy_half.h"
+
+layout(local_size_x = 320) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Output0V4 {
+  uvec4 values[];
+} output0_v4;
+layout(set = 0, binding = 1, std430) readonly buffer Addend0V4 {
+  uvec4 values[];
+} addend0_v4;
+layout(set = 0, binding = 2, std430) writeonly buffer Sum0V4 {
+  uvec4 values[];
+} sum0_v4;
+layout(set = 0, binding = 3, std430) readonly buffer NormWeightV4 {
+  uvec4 values[];
+} norm_weight_v4;
+layout(set = 0, binding = 4, std430) writeonly buffer NormOutputV4 {
+  uvec4 values[];
+} norm_output_v4;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+shared float s_resnorm_partial[10u];
+
+void main() {
+  uint lane = gl_LocalInvocationID.x;
+  uint sub_id = lane / 32u;
+  uint sub_lane = lane % 32u;
+  float eps = params.alpha;
+
+  // n_v4 = 320 lanes x 8 bf16 for D=2560; the host gate fixes the row.
+  uvec4 ov = output0_v4.values[lane];
+  uvec4 av = addend0_v4.values[lane];
+  uvec4 sv;
+  precise float reg_sq = 0.0;
+
+#define RNROW_WORD(OVW, AVW, SVW) { \
+    float _o0 = uintBitsToFloat(((OVW) & 0xFFFFu) << 16u); \
+    float _o1 = uintBitsToFloat((OVW) & 0xFFFF0000u); \
+    float _a0 = uintBitsToFloat(((AVW) & 0xFFFFu) << 16u); \
+    float _a1 = uintBitsToFloat((AVW) & 0xFFFF0000u); \
+    uint _s0 = uint(STORE_VALUE(_o0 + _a0)); \
+    uint _s1 = uint(STORE_VALUE(_o1 + _a1)); \
+    (SVW) = _s0 | (_s1 << 16u); \
+    float _f0 = uintBitsToFloat(_s0 << 16u); \
+    float _f1 = uintBitsToFloat(_s1 << 16u); \
+    reg_sq += _f0 * _f0; \
+    reg_sq += _f1 * _f1; \
+  }
+  RNROW_WORD(ov.x, av.x, sv.x)
+  RNROW_WORD(ov.y, av.y, sv.y)
+  RNROW_WORD(ov.z, av.z, sv.z)
+  RNROW_WORD(ov.w, av.w, sv.w)
+#undef RNROW_WORD
+
+  if (lane < 320u) {
+    sum0_v4.values[lane] = sv;
+  }
+  float sub_partial = subgroupAdd(reg_sq);
+  if (sub_lane == 0u) {
+    s_resnorm_partial[sub_id] = sub_partial;
+  }
+  barrier();
+  if (lane < 320u) {
+    float v = (sub_lane < 10u) ? s_resnorm_partial[sub_lane] : 0.0;
+    float total_sq = subgroupAdd(v);
+    float mean_square = total_sq / 2560.0;
+    float norm = inversesqrt(mean_square + eps);
+    uint nw_base = params.rhs_offset >> 3u;
+    uvec4 wv = norm_weight_v4.values[nw_base + lane];
+#define RNROW_APPLY(SVW, WVW, OUTW) { \
+      float _s0 = uintBitsToFloat(((SVW) & 0xFFFFu) << 16u); \
+      float _s1 = uintBitsToFloat((SVW) & 0xFFFF0000u); \
+      precise float _nw0 = norm * uintBitsToFloat(((WVW) & 0xFFFFu) << 16u); \
+      precise float _nw1 = norm * uintBitsToFloat((WVW) & 0xFFFF0000u); \
+      precise float _r0 = _s0 * _nw0; \
+      precise float _r1 = _s1 * _nw1; \
+      (OUTW) = uint(STORE_VALUE(_r0)) | (uint(STORE_VALUE(_r1)) << 16u); \
+    }
+    uvec4 o0;
+    RNROW_APPLY(sv.x, wv.x, o0.x)
+    RNROW_APPLY(sv.y, wv.y, o0.y)
+    RNROW_APPLY(sv.z, wv.z, o0.z)
+    RNROW_APPLY(sv.w, wv.w, o0.w)
+#undef RNROW_APPLY
+    norm_output_v4.values[lane] = o0;
+  }
+}

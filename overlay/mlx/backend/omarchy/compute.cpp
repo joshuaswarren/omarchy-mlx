@@ -341,6 +341,8 @@
 #include "qmm_vec_q4_resnorm_bf16_r2s8w2_vec.h"
 #include "qmm_vec_q4_resnorm_bf16_r2s8w2_vec_fast.h"
 #include "qmm_vec_q4_resnorm_bf16_r2s10w2_vec_fast.h"
+#include "qmm_vec_q4_resnorm_bf16_r2s10w2_vec_fast_esplit.h"
+#include "resnorm_row_bf16_d2560.h"
 #include "qmm_vec_q4_resnorm_bf16_r2s20w2_vec_up_fast.h"
 #include "qmm_vec_q4_resnorm_bf16_r2s19w2_vec_up_fast.h"
 #include "qmm_vec_q4_outgate_resnorm_bf16.h"
@@ -2633,6 +2635,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_resnorm_bf16_r2s10w2_vec_fast,
           qmm_vec_q4_resnorm_bf16_r2s10w2_vec_fast_size};
+    case ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFastESplit:
+      return {
+          qmm_vec_q4_resnorm_bf16_r2s10w2_vec_fast_esplit,
+          qmm_vec_q4_resnorm_bf16_r2s10w2_vec_fast_esplit_size};
+    case ComputeKernel::ResNormRowBF16D2560:
+      return {resnorm_row_bf16_d2560, resnorm_row_bf16_d2560_size};
     case ComputeKernel::QmmVecQ4ResNormBF16R2S20W2VecUpFast:
       return {
           qmm_vec_q4_resnorm_bf16_r2s20w2_vec_up_fast,
@@ -3071,6 +3079,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
 
     // 320-lane workgroups (SLOTS_PER_GROUP=10).
     case ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast:
+    case ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFastESplit:
+    case ComputeKernel::ResNormRowBF16D2560:
       return 320u;
 
     // 608/640-lane workgroups (SLOTS_PER_GROUP=19/20).
