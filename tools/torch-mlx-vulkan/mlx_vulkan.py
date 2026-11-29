@@ -7077,8 +7077,8 @@ _FUNC_SPECS = {
     "gcd": _gcd, "lcm": _lcm,
     "negative": mx.negative, "isnan": mx.isnan, "isinf": mx.isinf,
     "isposinf": mx.isposinf, "isneginf": mx.isneginf,
-    # aten.sign/sgn: sign(0)=0, sign(NaN)=NaN. mx.sign alone yields 0.0 on
-    # NaN (sign-bit extraction), so NaN propagates explicitly.
+    # aten.sign/sgn: sign(0)=0, sign(NaN)=0 (sign-bit extraction); mx.sign
+    # matches.
     "sign": mx.sign,
     "sgn": mx.sign,
     "isfinite": lambda a: mx.logical_not(mx.isinf(a)),
