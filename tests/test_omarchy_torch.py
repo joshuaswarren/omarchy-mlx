@@ -261,6 +261,46 @@ class TestOmarchyTorchBackend(unittest.TestCase):
             ref = aten_fn(*args, **kwargs).numpy()
             got = np.array(ATEN_TABLE[name](*args, **kwargs))
             self.assertTrue(np.array_equal(got, ref), (name, kwargs, got))
+    def test_sign_of_divisor_family(self):
+        """Q-55 slot: aten.fmod/floor_divide/trunc/remainder lower with the
+        sign-of-divisor contracts - fmod truncates the quotient toward zero
+        (sign follows the dividend), remainder and floor_divide round toward
+        -inf (sign follows the divisor) - and lerp accepts weight > 1
+        (extrapolation past end). Every op resolves through ATEN_TABLE, so
+        the happy path never falls back to CPU."""
+        import mlx.core as mx
+        import torch
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        np = __import__("numpy")
+        x = torch.tensor([-7.0, -3.5, 3.5, 7.0, -0.5, 0.5])
+        d = torch.tensor([-2.0, -2.0, 2.0, 2.0, 3.0, -3.0])
+        mx_x = mx.array(x.numpy())
+        mx_d = mx.array(d.numpy())
+        cases = [
+            ("fmod", torch.ops.aten.fmod.Tensor, (x, d), (mx_x, mx_d)),
+            ("fmod", torch.ops.aten.fmod.Scalar, (x, -2.0), (mx_x, -2.0)),
+            ("remainder", torch.ops.aten.remainder.Scalar, (x, -2.0), (mx_x, -2.0)),
+            ("remainder", torch.ops.aten.remainder.Tensor, (x, d), (mx_x, mx_d)),
+            ("floor_divide", torch.ops.aten.floor_divide.default, (x, d), (mx_x, mx_d)),
+            ("trunc", torch.ops.aten.trunc.default, (x,), (mx_x,)),
+        ]
+        for name, aten_fn, targs, margs in cases:
+            ref = aten_fn(*targs).numpy()
+            got = np.array(ATEN_TABLE[name](*margs).astype(mx.float32))
+            self.assertTrue(np.array_equal(got, ref), (name, got, ref))
+        # lerp extrapolates past end for weight > 1: exact linear contract.
+        start = mx.array([0.0, 1.0])
+        end = mx.array([2.0, 3.0])
+        got = np.array(ATEN_TABLE["lerp"](start, end, 1.5).astype(mx.float32))
+        self.assertTrue(np.allclose(got, [3.0, 4.0]), got)
+        got = np.array(ATEN_TABLE["lerp"](start, end, -0.5).astype(mx.float32))
+        self.assertTrue(np.allclose(got, [-1.0, 0.0]), got)
+        # the lowerings return mlx arrays: the happy path stays on device.
+        self.assertIsInstance(ATEN_TABLE["fmod"](mx_x, mx_d), mx.array)
+        self.assertIsInstance(ATEN_TABLE["remainder"](mx_x, mx_d), mx.array)
+        self.assertIsInstance(ATEN_TABLE["trunc"](mx_x), mx.array)
+
     def test_predicates_sign_compare(self):
         """Predicate/sign/compare family in the wheel backend: heaviside's
         a==0 -> values contract, copysign's IEEE sign bit (incl -0.0 via

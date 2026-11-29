@@ -670,6 +670,12 @@ def _fmod(a, b):
     a, b = _mx(a), _mx(b)
     return a - mx.trunc(a / b) * b
 
+def _remainder(a, b):
+    # torch.remainder is the floor remainder (sign follows the divisor,
+    # rounding the quotient toward -inf); MLX's remainder matches.
+    a, b = _mx(a), _mx(b)
+    return mx.remainder(a, b)
+
 def _glu(a, dim=-1):
     # aten.glu(input, dim=-1): halves along dim, a * sigmoid(b). A scalar
     # or an odd-sized dim is an error in aten too.
@@ -1914,6 +1920,8 @@ _FUNC_SPECS = {
     "hypot": lambda a, b: mx.sqrt(mx.square(_mx(a)) + mx.square(_mx(b))),
     "sinc": lambda a: mx.where(mx.equal(_mx(a), 0), mx.ones_like(_mx(a)), mx.sin(_mx(a) * math.pi) / (_mx(a) * math.pi)),
     "fmod": _fmod,
+    "remainder": _remainder,
+    "trunc": mx.trunc,
     "fliplr": _fliplr,
     "flipud": _flipud,
     "tril_indices": lambda row, col, offset=0, dtype=None, **k: _tri_indices(row, col, offset, False),
