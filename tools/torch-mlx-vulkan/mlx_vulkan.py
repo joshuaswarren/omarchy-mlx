@@ -3692,6 +3692,10 @@ def _unique_dim(self, dim, sorted=True, return_inverse=False, return_counts=Fals
     ext = mx.concatenate([bpos, mx.array([n])])
     cnt = (ext[1:] - ext[:-1]).astype(mx.int64)
     return uniq, inv, cnt
+def _complex_polar(mag, ang):
+    # abs * (cos + i sin); mx builds complex via real+imag parts.
+    m, ph = _mx(mag).astype(mx.complex64), _mx(ang).astype(mx.complex64)
+    return m * mx.exp(mx.array(1j, dtype=mx.complex64) * ph)
 def _select_scatter(self, src, dim, index):
     s, t = _mx(src), _mx(self)
     d = dim % t.ndim
@@ -5058,7 +5062,10 @@ def _isin(elements, test_elements, assume_unique=False, invert=False):
     by broadcast compare — elements[..., None] vs the flattened test set,
     any() over the last axis. assume_unique is a perf hint only; membership
     is the same set either way. bool out, same shape as elements."""
-    hit = mx.any(mx.equal(mx.expand_dims(_mx(elements), -1),
+    e = _mx(elements)
+    if not isinstance(e, mx.array):  # the Scalar_Tensor overload's scalar
+        e = mx.array(e)
+    hit = mx.any(mx.equal(mx.expand_dims(e, -1),
                           mx.flatten(mx.array(_mx(test_elements)))), axis=-1)
     return mx.logical_not(hit) if invert else hit
 
@@ -6029,6 +6036,92 @@ def _gammaincc(a, x):
     d = _mx(a).dtype
     return _gammainc_pair(a, x)[1].astype(d)
 
+def _index_reduce(self, dim, index, src, reduce, include_self=True):
+    # aten.index_reduce: reduce src columns into the positions index[j]
+    # along dim. Same flat-position scatter machinery as scatter_reduce;
+    # include_self=False keeps untouched positions at self and starts
+    # touched ones from the identity (sum/prod needs the dup-count mask).
+    t, idx, s = _mx(self), _mx(index).astype(mx.int64), _mx(src)
+    d = dim % t.ndim
+    tm = mx.moveaxis(t, d, -1)
+    sm = mx.moveaxis(s, d, -1)
+    n_d = tm.shape[-1]
+    rows = int(np.prod(tm.shape[:-1])) if tm.ndim > 1 else 1
+    tf = tm.reshape(rows, n_d)
+    sf = sm.reshape(rows, -1)
+    lin = (mx.arange(rows)[:, None] * n_d + idx[None, :]).reshape(-1)
+    vals = sf.reshape(-1)
+    out = tf.reshape(-1)
+    if reduce == "sum":
+        if not include_self:
+            out = out.at[lin].multiply(mx.zeros(lin.shape[0], dtype=out.dtype))
+        out = out.at[lin].add(vals)
+    elif reduce == "prod":
+        if not include_self:
+            cnt = mx.zeros(out.shape, dtype=out.dtype).at[lin].add(mx.ones(lin.shape[0]))
+            out = mx.where(cnt > 0, mx.ones_like(out), out)
+        out = out.at[lin].multiply(vals)
+    elif reduce in ("amax", "amin"):
+        if not include_self:
+            if _is_integral_dtype(out.dtype):
+                bound = (mx.iinfo(out.dtype).min if reduce == "amax"
+                         else mx.iinfo(out.dtype).max)
+            else:
+                bound = -float("inf") if reduce == "amax" else float("inf")
+            touched = mx.zeros(out.shape, dtype=out.dtype).at[lin].add(
+                mx.ones(lin.shape[0], dtype=out.dtype)) > 0
+            out = mx.where(touched,
+                           mx.full(out.shape, bound, dtype=out.dtype), out)
+        out = out.at[lin].maximum(vals) if reduce == "amax" else out.at[lin].minimum(vals)
+    elif reduce == "mean":
+        cnt = mx.zeros(out.shape, dtype=out.dtype).at[lin].add(mx.ones(lin.shape[0]))
+        if include_self:
+            num = out.at[lin].add(vals)
+            den = mx.maximum(cnt + 1, 1)
+            res = num // den if _is_integral_dtype(out.dtype) \
+                else num.astype(mx.float32) / den
+            out = res.astype(out.dtype) if res.dtype != out.dtype else res
+        else:
+            num = mx.zeros(out.shape, dtype=out.dtype).at[lin].add(vals)
+            den = mx.maximum(cnt, 1)
+            res = num // den if _is_integral_dtype(out.dtype) \
+                else num.astype(mx.float32) / den
+            if res.dtype != out.dtype:
+                res = res.astype(out.dtype)
+            out = mx.where(cnt > 0, res, out)
+    else:
+        return _raise(f"index_reduce {reduce}")
+    return mx.moveaxis(out.reshape(rows, n_d).reshape(tm.shape), -1, d)
+
+
+def _dist(a, b, p=2.0):
+    d = mx.abs(_mx(a) - _mx(b))
+    p = float(p)
+    if p == float("inf"):
+        return mx.max(d)
+    if p == float("-inf"):
+        return mx.min(d)
+    if p == 0:
+        return mx.sum((d != 0).astype(mx.int32)).astype(d.dtype)
+    return mx.power(mx.sum(mx.power(d, p)), 1.0 / p)
+
+
+def _nansum(a, dim=None, keepdim=False, dtype=None):
+    a = _mx(a)
+    return _sum(mx.where(mx.isnan(a), mx.zeros_like(a), a), dim, keepdim, dtype)
+
+
+def _fillv(a, v):
+    a = _mx(a)
+    v = _mx(v)
+    return mx.broadcast_to(v, a.shape).astype(a.dtype)
+
+
+# in-place ops first lowered here: the build loop writes the result back
+# into env[args[0]] so later consumers of the placeholder see the mutation.
+_IP_OWN = ("zero_", "fill_", "trunc_", "fix_", "index_reduce_")
+
+
 _FUNC_SPECS = {
     "linear": _linear,
     "matmul": lambda a, b: mx.matmul(_mx(a), _mx(b)).astype(_mx(a).dtype),
@@ -6121,6 +6214,13 @@ _FUNC_SPECS = {
     "empty_permuted": lambda size, physical_layout=None, dtype=None, **kw: _empty_strided(size, None, dtype, **kw),
     "new_empty_strided": lambda a, size, stride=None, dtype=None, **kw: mx.empty(tuple(size), dtype=_MX_DT.get(dtype, a.dtype) if dtype else a.dtype),
     "meshgrid": _meshgrid,
+    # complex family (piece 13)
+    "conj": lambda a: mx.conj(_mx(a)),
+    "conj_physical": lambda a: mx.conj(_mx(a)),
+    "real": lambda a: mx.real(_mx(a)),
+    "imag": lambda a: mx.imag(_mx(a)),
+    "angle": lambda a: mx.arctan2(mx.imag(_mx(a)), mx.real(_mx(a))),
+    "polar": _complex_polar,
     # shape-op extras (piece 10): diag family, block_diag, the two index
     # producers, and the reshape-only shuffles.
     "diag": lambda a, diagonal=0: mx.diag(_mx(a), diagonal),
@@ -6734,6 +6834,19 @@ _FUNC_SPECS = {
     "einsum_fn": mx.einsum,
     "_local_scalar_dense": _local_scalar_dense,
     "Float": _float_scalar,
+    "index_reduce": _index_reduce,
+    "index_reduce_": lambda a, *r, **k: _inplace_result(_index_reduce(a, *r, **k), a),
+    "nansum": _nansum,
+    "dist": _dist,
+    "to_dense": lambda a, dtype=None, **k: _mx(a).astype(_MX_DT[dtype]) if dtype is not None and dtype in _MX_DT else _mx(a),
+    "zero": lambda a: mx.zeros_like(_mx(a)),
+    "zero_": lambda a: mx.zeros_like(_mx(a)),
+    "fill": _fillv,
+    "fill_": lambda a, v: _inplace_result(_fillv(a, v), a),
+    "trunc": lambda a: mx.trunc(_mx(a)),
+    "trunc_": lambda a: _inplace_result(mx.trunc(_mx(a)), a),
+    "fix": lambda a: mx.trunc(_mx(a)),
+    "fix_": lambda a: _inplace_result(mx.trunc(_mx(a)), a),
     "linalg_lu_solve": _lu_solve_ex,
     "linalg_polar": _polar,
     "linalg_matrix_sqrth": _matrix_sqrth,
@@ -6939,6 +7052,7 @@ ATEN_TABLE["aten.index_fill_.Tensor"] = _FUNC_SPECS["index_fill_"]
 ATEN_TABLE["aten.copysign.Scalar"] = _FUNC_SPECS["copysign"]
 ATEN_TABLE["aten.copysign_.Scalar"] = _FUNC_SPECS["copysign_"]
 ATEN_TABLE["aten.isin.Tensor_Scalar"] = _FUNC_SPECS["isin"]
+ATEN_TABLE["aten.isin.Scalar_Tensor"] = _FUNC_SPECS["isin"]
 ATEN_TABLE["_native_batch_norm_legit"] = _FUNC_SPECS["native_batch_norm"]
 # aten.embedding is (weight, indices): F.embedding is (input, weight).
 ATEN_TABLE["embedding"] = _embedding_any
@@ -7616,8 +7730,9 @@ def make_compiled_executor(gm, dt=None, return_all_outputs=False):
     # cache placeholders only count as mutated state when the graph actually
     # mutates them in place; HF concat-style cache (cat -> new outputs) must not
     # replay step-1 state on later calls.
-    _mutfns = ("index_copy_", "add_", "sub_", "mul_", "div_", "copy_",
-               "scatter_", "index_put_", "bitwise_and_") + tuple(_INPLACE_SPECS)
+    _mutfns = (("index_copy_", "add_", "sub_", "mul_", "div_", "copy_",
+                "scatter_", "index_put_", "bitwise_and_")
+               + _IP_OWN + tuple(_INPLACE_SPECS))
     if not any(
             n.op == "call_method" and _opname(n) in _mutfns
             and getattr(n.args[0], "op", None)
@@ -7827,6 +7942,14 @@ def make_compiled_executor(gm, dt=None, return_all_outputs=False):
                 upd = _inplace_result(
                     _bitwise_or_logical(env[n.args[0]], args[1], mx.bitwise_and, mx.logical_and),
                     env[n.args[0]])
+                env[n.args[0]] = upd
+                _ph = _ph_of(n.args[0])
+                if _ph is not None and _ph is not n.args[0]:
+                    env[_ph] = upd        # same-storage alias of a state ph
+                env[n] = upd
+                continue
+            if name in _IP_OWN and isinstance(n.args[0], torch.fx.Node):
+                upd = _FUNC_SPECS[name](*args, **kwargs)
                 env[n.args[0]] = upd
                 _ph = _ph_of(n.args[0])
                 if _ph is not None and _ph is not n.args[0]:
