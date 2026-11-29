@@ -1492,6 +1492,11 @@ enum class ComputeKernel : uint16_t {
   // the SG4/SG8 K64 FullM prefill builds (matrix_m >= rows, M % rows != 0).
   QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftM,
   QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM,
+  // Appended to keep profile kernel ids stable: hoisted partial-tail twins
+  // of SdpaCausalFlashCoopmatBF16 for ragged k_len % 8 != 0.
+  SdpaCausalFlashCoopmatBF16Tail,
+  SdpaCausalFlashCoopmatBF16Qchunk8Tail,
+  SdpaCausalFlashCoopmatBF16Qchunk8Heads2Tail,
   Count,
 };
 

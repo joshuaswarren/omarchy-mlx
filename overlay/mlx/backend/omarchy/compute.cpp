@@ -838,6 +838,9 @@
 #include "sdpa_prefill_flash_causal_coopmat_bf16.h"
 #include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8.h"
 #include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2.h"
+#include "sdpa_prefill_flash_causal_coopmat_bf16_tail.h"
+#include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_tail.h"
+#include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_tail.h"
 #include "sdpa_prefill_flash_causal_coopmat16_bf16.h"
 #include "qmm_intel_bf16.h"
 #include "matmul_bf16_coopmat_xe16.h"
@@ -2320,6 +2323,18 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2,
           sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_size};
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Tail:
+      return {
+          sdpa_prefill_flash_causal_coopmat_bf16_tail,
+          sdpa_prefill_flash_causal_coopmat_bf16_tail_size};
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Tail:
+      return {
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_tail,
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_tail_size};
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2Tail:
+      return {
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_tail,
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_tail_size};
     case ComputeKernel::QmmPrefillIntelBF16:
       return {qmm_intel_bf16, qmm_intel_bf16_size};
     case ComputeKernel::MatmulBF16CoopmatXe16:
@@ -2346,6 +2361,9 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::SdpaCausalFlashCoopmatBF16:
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8:
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2:
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Tail:
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Tail:
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2Tail:
     case ComputeKernel::QmmPrefillIntelBF16:
     case ComputeKernel::MatmulBF16CoopmatXe16:
     case ComputeKernel::QmmPrefillCoopmat16XeBF16:
