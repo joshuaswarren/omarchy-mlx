@@ -3950,19 +3950,42 @@ def _heaviside(a, values):
 
 def _frexp(a):
     # aten.frexp: (mantissa m in (-1,-0.5] U {0} U [0.5,1), int32 exponent e)
-    # with x = m * 2^e. Subnormals are scaled up by 2^25 first so log2 and
-    # the division stay in the normal range.
+    # with x = m * 2^e. The extraction runs on the int32 bit pattern: the
+    # GPU arithmetic path flushes subnormals to zero (compares, multiplies
+    # and mx.abs all return 0 for |x| < 2^-126), so float ops cannot even
+    # classify a subnormal input.
     a, f = _opmath_f32(a)
-    ax = mx.abs(f)
-    tiny = mx.logical_and(mx.less(ax, 1.1754943508222875e-38),
-                          mx.greater(ax, 0))
-    fs = mx.where(tiny, f * 33554432.0, f)          # 2^25
-    e2 = mx.floor(mx.log2(mx.abs(fs))) + 1
-    m = fs / mx.power(2.0, e2)
-    e = e2 - mx.where(tiny, 25.0, 0.0)
-    zero = f == 0
-    return (mx.where(zero, f, m).astype(a.dtype),
-            mx.where(zero, mx.zeros_like(e), e).astype(mx.int32))
+    ibits = mx.view(f, mx.int32)
+    sign = mx.bitwise_and(ibits, mx.array(-2147483648, mx.int32))
+    ax = mx.bitwise_and(ibits, mx.array(0x7FFFFFFF, mx.int32))
+    exp_field = mx.right_shift(ax, 23)
+    mant = mx.bitwise_and(ax, mx.array(0x7FFFFF, mx.int32))
+    is_sub = mx.logical_and(mx.equal(exp_field, 0),
+                            mx.not_equal(mant, 0))
+    is_norm = mx.logical_and(mx.greater(exp_field, 0),
+                             mx.less(exp_field, 255))
+    is_special = mx.greater_equal(exp_field, 255)
+    # Normal: exponent field -> e - 126, mantissa sits under a 0.5-1.0
+    # value. Subnormal B * 2^-149 with top bit at L: e = L - 148 and the
+    # stored mantissa is B shifted so its top bit leaves the 23-bit field.
+    top = mx.floor(mx.log2(mx.maximum(mant, 1).astype(mx.float32))).astype(
+        mx.int32)
+    sub_mant = mx.bitwise_and(
+        mx.left_shift(mant, 23 - top), mx.array(0x7FFFFF, mx.int32))
+    m_norm = mx.view(
+        mx.bitwise_or(sign, mx.bitwise_or(mx.array(126 << 23, mx.int32), mant)),
+        mx.float32)
+    m_sub = mx.view(
+        mx.bitwise_or(sign, mx.bitwise_or(mx.array(126 << 23, mx.int32), sub_mant)),
+        mx.float32)
+    e_norm = (exp_field - 126).astype(mx.float32)
+    e_sub = (top - 148).astype(mx.float32)
+    m = mx.where(is_sub, m_sub, mx.where(is_norm, m_norm, f))
+    e = mx.where(is_sub, e_sub, mx.where(is_norm, e_norm,
+                                         mx.zeros_like(e_norm)))
+    # inf/nan keep their payload-free float form and exponent 0 (torch).
+    m = mx.where(is_special, f, m)
+    return (m.astype(a.dtype), e.astype(mx.int32))
 
 
 def _ldexp(a, i):
@@ -4381,21 +4404,29 @@ def _trap_segs(y, x, dx, dim, cumulative):
     n = y.shape[d]
     if n < 2:
         if cumulative:
-            return mx.zeros(y.shape, dtype=y.dtype)
+            return mx.zeros(y.shape[:d] + (0,) + y.shape[d + 1:],
+                            dtype=y.dtype)
         return mx.array(0.0)
     lo = mx.take(y, mx.arange(n - 1), axis=d)
     hi = mx.take(y, mx.arange(1, n), axis=d)
     if x is not None:
         xt = _mx(x)
-        w = (mx.take(xt, mx.arange(1, n), axis=d)
-             - mx.take(xt, mx.arange(n - 1), axis=d))
+        if xt.ndim == 1:
+            # 1-D x is coordinates along dim; widths broadcast over the rest.
+            w = mx.take(xt, mx.arange(1, n), axis=0) - mx.take(
+                xt, mx.arange(n - 1), axis=0)
+            shp = [1] * y.ndim
+            shp[d] = n - 1
+            w = w.reshape(shp)
+        else:
+            w = (mx.take(xt, mx.arange(1, n), axis=d)
+                 - mx.take(xt, mx.arange(n - 1), axis=d))
     else:
         w = dx
     seg = (lo + hi) * 0.5 * w
     if cumulative:
-        c = mx.cumsum(seg, axis=d)
-        z = mx.zeros(y.shape[:d] + (1,) + y.shape[d + 1:], dtype=c.dtype)
-        return mx.concatenate([z, c], axis=d)
+        # torch.cumulative_trapezoid returns n-1 along dim (no leading 0).
+        return mx.cumsum(seg, axis=d)
     return mx.sum(seg, axis=d)
 
 
@@ -5632,12 +5663,20 @@ def make_executor(gm):
             return True
         return isinstance(v, (tuple, list)) and any(has_mx(x) for x in v)
 
+    def _deep_bind(v):
+        # A placeholder can be bound to a list of tensors (cartesian_prod's
+        # operand list): convert the leaves so has_mx sees them and the
+        # lowering can run. _mx keeps the bf16 view trick per leaf.
+        if isinstance(v, (tuple, list)):
+            return type(v)(_deep_bind(x) for x in v)
+        return _mx(v)
+
     def run(*runtime_inputs):
         env = {}
         it = iter(runtime_inputs)
         for node in gm.graph.nodes:
             if node.op == "placeholder":
-                env[node] = _mx(next(it))
+                env[node] = _deep_bind(next(it))
                 continue
             if _nprof:
                 _t0 = _nt.perf_counter()

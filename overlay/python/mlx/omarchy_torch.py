@@ -905,21 +905,29 @@ def _trap_segs(y, x, dx, dim, cumulative):
     n = y.shape[d]
     if n < 2:
         if cumulative:
-            return mx.zeros(y.shape, dtype=y.dtype)
+            return mx.zeros(y.shape[:d] + (0,) + y.shape[d + 1:],
+                            dtype=y.dtype)
         return mx.array(0.0)
     lo = mx.take(y, mx.arange(n - 1), axis=d)
     hi = mx.take(y, mx.arange(1, n), axis=d)
     if x is not None:
         xt = _mx(x)
-        w = (mx.take(xt, mx.arange(1, n), axis=d)
-             - mx.take(xt, mx.arange(n - 1), axis=d))
+        if xt.ndim == 1:
+            # 1-D x is coordinates along dim; widths broadcast over the rest.
+            w = mx.take(xt, mx.arange(1, n), axis=0) - mx.take(
+                xt, mx.arange(n - 1), axis=0)
+            shp = [1] * y.ndim
+            shp[d] = n - 1
+            w = w.reshape(shp)
+        else:
+            w = (mx.take(xt, mx.arange(1, n), axis=d)
+                 - mx.take(xt, mx.arange(n - 1), axis=d))
     else:
         w = dx
     seg = (lo + hi) * 0.5 * w
     if cumulative:
-        c = mx.cumsum(seg, axis=d)
-        z = mx.zeros(y.shape[:d] + (1,) + y.shape[d + 1:], dtype=c.dtype)
-        return mx.concatenate([z, c], axis=d)
+        # torch.cumulative_trapezoid returns n-1 along dim (no leading 0).
+        return mx.cumsum(seg, axis=d)
     return mx.sum(seg, axis=d)
 
 
@@ -1477,12 +1485,20 @@ def make_executor(gm):
             return True
         return isinstance(v, (tuple, list)) and any(has_mx(x) for x in v)
 
+    def _deep_bind(v):
+        # A placeholder can be bound to a list of tensors (cartesian_prod's
+        # operand list): convert the leaves so has_mx sees them and the
+        # lowering can run. _mx keeps the bf16 view trick per leaf.
+        if isinstance(v, (tuple, list)):
+            return type(v)(_deep_bind(x) for x in v)
+        return _mx(v)
+
     def run(*runtime_inputs):
         env = {}
         it = iter(runtime_inputs)
         for node in gm.graph.nodes:
             if node.op == "placeholder":
-                env[node] = _mx(next(it))
+                env[node] = _deep_bind(next(it))
                 continue
             args = tuple(resolve(a, env) for a in node.args)
             kwargs = {k: resolve(v, env) for k, v in node.kwargs.items()}

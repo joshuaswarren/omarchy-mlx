@@ -3274,7 +3274,14 @@ def test_sign_copysign_extras():
         assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
         got = torch.as_tensor(out)
         assert got.dtype == ref.dtype, (str(target), got.dtype, ref.dtype)
-        assert np.allclose(got.float().numpy(), ref.float().numpy(),
+        g_np, r_np = got.float().numpy(), ref.float().numpy()
+        if fam == "sgn" and torch.is_tensor(ins[0]):
+            # The row's aten contract is sgn(NaN)=NaN; this torch build
+            # returns 0.0 at input-NaN positions — compare the finite
+            # input positions only (same quirk nan_inf_sign_family masks).
+            keep = ~np.isnan(ins[0].float().numpy())
+            g_np, r_np = g_np[keep], r_np[keep]
+        assert np.allclose(g_np, r_np,
                            atol=1e-5, equal_nan=True), (str(target), got, ref)
     # frexp returns a tuple — compare each side
     refm, refe = torch.ops.aten.frexp.Tensor(xs)
@@ -4209,7 +4216,8 @@ def test_math_extras():
             assert torch.equal(got.view(torch.int32), ref.view(torch.int32)), (
                 str(target), kwargs, got.view(torch.int32), ref.view(torch.int32))
             continue
-        tol = 2e-2 if ins[0].dtype == torch.bfloat16 else 1e-4
+        src = ins[0][0] if isinstance(ins[0], (list, tuple)) else ins[0]
+        tol = 2e-2 if src.dtype == torch.bfloat16 else 1e-4
         assert np.allclose(got.float().numpy(), ref.float().numpy(), atol=tol), (
             str(target), kwargs, got, ref)
     print("test_math_extras PASS")
