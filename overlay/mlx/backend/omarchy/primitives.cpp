@@ -10118,7 +10118,6 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
               (c16_hw.subgroup_size == 32u ||
                c16_hw.subgroup_size_32_admitted_max_wg >= 64u));
-              omarchy::qmm_prefill_coopmat_shape_f16x16()));
       // DEC-20 staging variants (env-gated A/B arms of the shipped
       // 32-row K16 kernel; same per-output ascending-k f32 chain, same
       // fp16 staged values, so bit-identical by construction):
