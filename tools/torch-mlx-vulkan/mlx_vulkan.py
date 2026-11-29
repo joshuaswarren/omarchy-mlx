@@ -6218,6 +6218,95 @@ def _tensordot(a, b, dims_self, dims_other):
     return (a2 @ b2).reshape(ap.shape[:len(ka)] + bp.shape[len(do):])
 
 
+def _polygamma(n, a):
+    # (-1)^{n+1} n! [ sum_{k<N} (x+k)^{-n-1} + EM tail at x+N ].
+    # n == 0 is digamma: psi(x) = ln z - 1/(2z) - sum_r B_{2r}/(2r z^{2r}).
+    d = _mx(a).dtype
+    x = _mx(a).astype(mx.float32)
+    n = int(n)
+    if n == 0:
+        nsh = 24
+        ks = mx.arange(nsh, dtype=mx.float32)
+        s = (x[..., None] + ks) ** (-1.0)
+        z = x + nsh
+        out = mx.log(z) - 1 / (2 * z) - s.sum(-1)
+        for r, b in ((1, 1 / 6), (2, -1 / 30), (3, 1 / 42), (4, -1 / 30),
+                     (5, 5 / 66), (6, -691 / 2730)):
+            out = out - b / (2 * r) * z ** (-2 * r)
+        return out.astype(d)
+    nsh = 24
+    ks = mx.arange(nsh, dtype=mx.float32)
+    s = (x[..., None] + ks) ** (-n - 1.0)
+    out = s.sum(-1) + _em_tail(x + nsh, float(n))
+    out = out * ((-1) ** (n + 1)) * math.factorial(n)
+    return out.astype(d)
+
+
+
+
+def _igamma_core(a, x):
+    # regularized lower/upper incomplete gamma, NR scheme: series for
+    # x<a+1, Lentz continued fraction for x>=a+1 (both fixed unrolls).
+    a, x = _mx(a), _mx(x)
+    t = 1.0 / a
+    s = t
+    for k in range(1, 100):
+        t = t * x / (a + k)
+        s = s + t
+    P = s * mx.exp(-x + a * mx.log(x) - _lgamma(a))
+    b = x + 1.0 - a
+    c = mx.full(a.shape, 1e30)
+    d = 1.0 / mx.where(mx.abs(b) < 1e-30, 1e-30, b)
+    h = d
+    for i in range(1, 100):
+        an = -i * (i - a)
+        b = b + 2.0
+        d = 1.0 / mx.where(mx.abs(an * d + b) < 1e-30, 1e-30, an * d + b)
+        c = mx.where(mx.abs(b + an / c) < 1e-30, 1e-30, b + an / c)
+        h = h * d * c
+    Q = h * mx.exp(-x + a * mx.log(x) - _lgamma(a))
+    small = x < a + 1.0
+    return (mx.where(small, P, 1.0 - Q),
+            mx.where(small, 1.0 - P, Q))
+
+
+def _igamma(a, x):
+    return _igamma_core(a, x)[0]
+
+
+def _igammac(a, x):
+    return _igamma_core(a, x)[1]
+
+def _zeta(s, x):
+    # Hurwitz zeta via Euler-Maclaurin: sum the first 50 terms, then the
+    # tail integral plus three Bernoulli corrections. Valid for all
+    # s != 1 with x > 0; the s->1 pole falls out as +-inf through the
+    # 1/(s-1) term. Below s = -7 the Bernoulli corrections are too
+    # few for the deep negative strip, so refuse to the CPU fallback
+    # which computes zeta(-n, x) exactly.
+    s = _mx(s) if not isinstance(s, mx.array) else s
+    x = _mx(x) if not isinstance(x, mx.array) else x
+    smin = float(s) if isinstance(s, (int, float)) else float(mx.min(s))
+    if smin < -7.0:
+        _raise("special_zeta s<-7")
+    z = s + x * 0.0 if not isinstance(s, (int, float)) else x
+    xb = x + z * 0.0
+    sb = (s + z * 0.0) if not isinstance(s, (int, float)) else s
+    ks = mx.arange(0, 50)
+    total = mx.sum(
+        mx.power(xb[..., None] + ks, -mx.array(sb)[..., None]), axis=-1)
+    N = xb + 50.0
+    out = (total
+           + mx.power(N, 1.0 - sb) / (sb - 1.0)
+           + 0.5 * mx.power(N, -sb)
+           + sb / 12.0 * mx.power(N, -sb - 1.0)
+           - sb * (sb + 1.0) * (sb + 2.0) / 720.0 * mx.power(N, -sb - 3.0)
+           + sb * (sb + 1.0) * (sb + 2.0) * (sb + 3.0) * (sb + 4.0)
+           / 30240.0 * mx.power(N, -sb - 5.0))
+    # torch's CPU zeta only covers s > 1 with x > 0: s < 1 -> nan,
+    # x <= 0 -> inf (the s == 1 pole already falls out of 1/(s-1) as inf)
+    out = mx.where(mx.array(sb) < 1, mx.array(float("nan")), out)
+    return mx.where(xb <= 0, mx.array(float("inf")), out)
 def _frexp(a):
     # aten.frexp -> (mantissa in [0.5,1), exponent). Bit-level on float32:
     # e = biased_exp - 126, mantissa bits grafted onto exponent 126.
@@ -6646,39 +6735,6 @@ def _em_tail(z, m, nr=8):
         rise = rise * (m + 2 * r) * (m + 2 * r + 1)
     return out
 
-def _polygamma(n, a):
-    # (-1)^{n+1} n! [ sum_{k<N} (x+k)^{-n-1} + EM tail at x+N ].
-    # n == 0 is digamma: psi(x) = ln z - 1/(2z) - sum_r B_{2r}/(2r z^{2r}).
-    d = _mx(a).dtype
-    x = _mx(a).astype(mx.float32)
-    n = int(n)
-    if n == 0:
-        nsh = 24
-        ks = mx.arange(nsh, dtype=mx.float32)
-        s = (x[..., None] + ks) ** (-1.0)
-        z = x + nsh
-        out = mx.log(z) - 1 / (2 * z) - s.sum(-1)
-        for r, b in ((1, 1 / 6), (2, -1 / 30), (3, 1 / 42), (4, -1 / 30),
-                     (5, 5 / 66), (6, -691 / 2730)):
-            out = out - b / (2 * r) * z ** (-2 * r)
-        return out.astype(d)
-    nsh = 24
-    ks = mx.arange(nsh, dtype=mx.float32)
-    s = (x[..., None] + ks) ** (-n - 1.0)
-    out = s.sum(-1) + _em_tail(x + nsh, float(n))
-    out = out * ((-1) ** (n + 1)) * math.factorial(n)
-    return out.astype(d)
-
-def _zeta(a, q):
-    # Hurwitz zeta(x, q) via Euler-Maclaurin: sum_{k<N} (q+k)^{-x} plus
-    # the same EM tail with s = x in place of m+1 -> m = x-1.
-    d = _mx(a).dtype
-    x, qq = mx.broadcast_arrays(_mx(a).astype(mx.float32),
-                                _mx(q).astype(mx.float32))
-    nsh = 24
-    ks = mx.arange(nsh, dtype=mx.float32)
-    s = ((qq[..., None] + ks) ** (-x[..., None])).sum(-1)
-    return (s + _em_tail(qq + nsh, x - 1.0)).astype(d)
 
 def _multigammaln(a, p):
     d = _mx(a).dtype
@@ -6977,6 +7033,20 @@ _FUNC_SPECS = {
     "trapz": _trapz,
     "cumulative_trapezoid": _cumulative_trapezoid,
     "tensordot": _tensordot,
+    "erfinv_": lambda a: mx.erfinv(_mx(a)),
+    "special_erfinv": lambda a: mx.erfinv(_mx(a)),
+    "i1": _i1,
+    "i1_": _i1,
+    "digamma_": _digamma,
+    "special_psi": _digamma,
+    "lgamma_": _lgamma,
+    "mvlgamma_": _mvlgamma,
+    "polygamma": _polygamma,
+    "polygamma_": lambda a, n: _polygamma(n, a),
+    "igamma": _igamma,
+    "igamma_": _igamma,
+    "igammac": _igammac,
+    "igammac_": _igammac,
     "erfc_": _erfc,
     "special_erf": lambda a: mx.erf(_mx(a)),
     "special_erfc": _erfc,
