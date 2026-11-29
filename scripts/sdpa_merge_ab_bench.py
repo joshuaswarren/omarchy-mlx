@@ -151,7 +151,7 @@ def target_kernel_id():
             kid = int(num.strip().rstrip(","))
         else:
             kid += 1
-        if name in found:
+        if name in KERNEL_NAMES:
             found[name] = kid
     missing = [n for n in KERNEL_NAMES if n not in found]
     if missing:
