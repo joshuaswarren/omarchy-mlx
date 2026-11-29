@@ -15,6 +15,9 @@ D=$BASE/out
 mkdir -p "$D"
 
 echo "== m2d4 build $(date -u +%FT%TZ) sha=$SHA"
+# A prior attempt's work dir already has the overlay patches applied;
+# prepare-mlx re-patches, so start it clean.
+rm -rf "$BASE/work"
 if [ ! -d "$SRC/.git" ]; then
   git clone --filter=blob:none https://github.com/joshuaswarren/omarchy-mlx.git "$SRC"
 fi
@@ -23,6 +26,7 @@ git -C "$SRC" checkout --detach "$SHA"
 env -u MLX_OMARCHY_SOURCE_COMMIT -u MLX_OMARCHY_LOCAL_VERSION -u CMAKE_ARGS \
   DEV_RELEASE=1 CMAKE_BUILD_PARALLEL_LEVEL=6 \
   MLX_OMARCHY_WORK_DIR=$BASE/work \
+  MLX_OMARCHY_WHOLE_BUNDLE_DIR=/usr/lib/omarchy-mlx/venv/lib/python3.14/site-packages/mlx/share/mlx-omarchy/parakeet-1/bundles/parakeet-encoder-whole \
   nice -n 19 ionice -c3 bash "$SRC/scripts/build-wheel.sh" > "$BASE/build.log" 2>&1
 WHL=$(ls "$SRC"/dist/mlx_omarchy-*.whl | tail -1)
 echo "== wheel $WHL $(sha256sum "$WHL" | cut -c1-16)"
