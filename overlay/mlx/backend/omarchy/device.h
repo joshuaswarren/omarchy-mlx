@@ -941,12 +941,14 @@ inline bool gdn_decode_coalesced_default(
 
 // Low-register dedicated SwiGLU (QmmVecQ4SwigluBF16R1S8W2: ROWS_PER_SLOT=1,
 // 8 subgroups, uvec2 weight loads — 2 live rows/SG across gate+up instead of 4,
-// bit-identical to R2S8W2). Default on G14C and G13G (Apple M1: +0.37% on 4B
-// ctx512 and contributes to +8.19%/+8.23% stacked 5/5 ABBA on 2B);
+// bit-identical to R2S8W2). Default on G14C, G13G and G13C (Apple M1: +0.37% on
+// 4B ctx512 and contributes to +8.19%/+8.23% stacked 5/5 ABBA on 2B; Apple M1
+// Max 16-inch: +1.61% median on 4B ctx512, 5/5 pairs, identical tokens);
 // MLX_OMARCHY_SWIGLU_R1=0 disables.
 inline bool qmm_swiglu_r1_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
-      device_name.find("G13G") != std::string::npos;
+      device_name.find("G13G") != std::string::npos ||
+      device_name.find("G13C") != std::string::npos;
 }
 
 // 128-thread (4 subgroups, 4 cols/WG) dedicated SwiGLU
