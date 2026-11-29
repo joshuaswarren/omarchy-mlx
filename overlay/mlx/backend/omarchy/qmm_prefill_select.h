@@ -442,9 +442,16 @@ inline omarchy::ComputeKernel qmm_coopmat16_kernel(
   // (2 x 16x16): the widest tile the candidate asks shared memory for.
   const uint32_t shared_bytes =
       (rows * step_k + step_k * 32u) * 2u + 2u * 16u * 16u * 4u;
+  // On a device whose native subgroup is not 32 lanes, a twin is only
+  // legal under a requiredSubgroupSize = 32 pin admitted for its lane
+  // count (kernel_subgroup32_workgroup pins and fails closed otherwise,
+  // but the pick must not route work to a workgroup the pin cannot
+  // cover).
   if (caps.max_compute_work_group_invocations < lanes ||
       caps.max_compute_work_group_size[0] < lanes ||
-      shared_bytes > caps.max_compute_shared_memory_size) {
+      shared_bytes > caps.max_compute_shared_memory_size ||
+      (caps.subgroup_size != 32u &&
+       caps.subgroup_size_32_admitted_max_wg < lanes)) {
     return K::QmmPrefillCoopmat16BF16;
   }
   if (rows == 128u) {

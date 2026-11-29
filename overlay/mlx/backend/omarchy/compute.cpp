@@ -2844,8 +2844,12 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeNativeTwoPassP1F16Hd128:
       return 32u;
 
-    // 64-lane workgroup (qmm_coopmat16_bf16.comp).
+    // 64-lane workgroups (qmm_coopmat16_bf16.comp and the DEC-20
+    // 64-row M64 twins, which keep the two-subgroup workgroup).
     case ComputeKernel::QmmPrefillCoopmat16BF16:
+    case ComputeKernel::QmmPrefillCoopmat16BF16M64:
+    case ComputeKernel::QmmPrefillCoopmat16BF16M64K32:
+    case ComputeKernel::QmmPrefillCoopmat16BF16M64K64:
       return 64u;
 
     // 128-lane workgroups (SLOTS_PER_GROUP=4 or ROPE_NORM_THREADS=128).
@@ -2933,6 +2937,11 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // four (hv, dv) rows.
     case ComputeKernel::GatedDeltaPrefillRecur32BF16:
     case ComputeKernel::GatedDeltaPrefillRecur32MaskedBF16:
+    // DEC-20 CMAT16 qmm prefill SG4 twins (qmm_coopmat.comp
+    // -DTILE_ROWS=64 -DSG4=1): the 64-row 128-lane workgroup.
+    case ComputeKernel::QmmPrefillCoopmat16BF16SG4:
+    case ComputeKernel::QmmPrefillCoopmat16BF16SG4K32:
+    case ComputeKernel::QmmPrefillCoopmat16BF16SG4K64:
     // Dense 16x16x16 coopmat direct matmul (matmul_coopmat_direct.comp
     // -DCMAT16): a 128-lane workgroup of four 32-lane subgroups; the
     // shader already documents the requiredSubgroupSize pin.
@@ -3014,6 +3023,10 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // Fused gather+dequant+norm (gather_dequant_norm.comp): 32-lane
     // subgroupAdd plus an eight-subgroup combine, 256-lane workgroup.
     case ComputeKernel::GatherDequantNormBF16:
+    // DEC-20 CMAT16 qmm prefill SG8 twins (qmm_coopmat.comp
+    // -DTILE_ROWS=128 -DSG8=1): the 128-row 256-lane workgroup.
+    case ComputeKernel::QmmPrefillCoopmat16BF16SG8K32:
+    case ComputeKernel::QmmPrefillCoopmat16BF16SG8K64:
       return 256u;
 
     // 320-lane workgroups (SLOTS_PER_GROUP=10).

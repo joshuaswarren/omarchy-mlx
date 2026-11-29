@@ -6754,6 +6754,43 @@ TEST_CASE("CMAT16 qmm prefill variant ladder (DEC-20)") {
   nv.max_compute_shared_memory_size = 4096u;
   CHECK(qmm_coopmat16_kernel(nv) ==
         ComputeKernel::QmmPrefillCoopmat16BF16);
+
+  // A wave64 part (RADV-class) whose requiredSubgroupSize = 32 pin is
+  // admitted only to 64 lanes takes a 64-lane twin but refuses the
+  // 128/256-lane twins: kernel_subgroup32_workgroup would fail closed on
+  // the wider pick, so the pick must not route there.
+  omarchy::CapabilityReport radv = nv;
+  radv.max_compute_shared_memory_size = 65536u;
+  radv.subgroup_size = 64u;
+  radv.subgroup_size_32_admitted_max_wg = 64u;
+  setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", "64", 1);
+  setenv("MLX_OMARCHY_QMM_COOPMAT_STEPK", "64", 1);
+  CHECK(qmm_coopmat16_kernel(radv) ==
+        ComputeKernel::QmmPrefillCoopmat16BF16M64K64);
+  setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", "64sg4", 1);
+  CHECK(qmm_coopmat16_kernel(radv) ==
+        ComputeKernel::QmmPrefillCoopmat16BF16);
+  setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", "128", 1);
+  CHECK(qmm_coopmat16_kernel(radv) ==
+        ComputeKernel::QmmPrefillCoopmat16BF16);
+  // A pin admitted to 128 lanes covers the SG4 pick but not SG8.
+  radv.subgroup_size_32_admitted_max_wg = 128u;
+  setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", "64sg4", 1);
+  CHECK(qmm_coopmat16_kernel(radv) ==
+        ComputeKernel::QmmPrefillCoopmat16BF16SG4K64);
+  setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", "128", 1);
+  CHECK(qmm_coopmat16_kernel(radv) ==
+        ComputeKernel::QmmPrefillCoopmat16BF16);
+  // A pin admitted to 256 lanes admits every twin.
+  radv.subgroup_size_32_admitted_max_wg = 256u;
+  CHECK(qmm_coopmat16_kernel(radv) ==
+        ComputeKernel::QmmPrefillCoopmat16BF16SG8K64);
+  // No pin admission at all on a non-32 part: every twin request falls
+  // back to the shipped kernel.
+  radv.subgroup_size_32_admitted_max_wg = 0u;
+  setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", "64", 1);
+  CHECK(qmm_coopmat16_kernel(radv) ==
+        ComputeKernel::QmmPrefillCoopmat16BF16);
 }
 
 TEST_CASE("QmmPrefillCoopmat tile family selects by capability not name") {
