@@ -1491,6 +1491,19 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4ResNormBF16R2S19W2VecUpFast,
   QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M,
   QmmVecQ4ResNormVec4BF16R2S31W2FastD4096T512,
+  // CMAT16 wide-tile prefill twins (shaders/qmm_coopmat.comp -DCMAT16
+  // with TILE_ROWS 64/128 and STEP_K 32/64): same per-output fp16-
+  // operand 16x16x16 chain as QmmPrefillCoopmat16BF16, wider row tiles
+  // reusing one dequantized weight tile across more rows. The 64-row
+  // K twins and the 128-row K=32 twin are 128-lane SG4 workgroups, the
+  // 128-row K=64 twin the 256-lane SG8 build; the plain 64-row twin is
+  // the shipped 64-lane two-subgroup layout. Appended to keep profile
+  // kernel ids stable.
+  QmmPrefillCoopmat16BF16R64,
+  QmmPrefillCoopmat16BF16R64K32,
+  QmmPrefillCoopmat16BF16R64K64,
+  QmmPrefillCoopmat16BF16R128K32,
+  QmmPrefillCoopmat16BF16R128K64,
   Count,
 };
 

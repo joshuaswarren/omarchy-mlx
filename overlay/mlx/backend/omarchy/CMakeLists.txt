@@ -712,6 +712,21 @@ omarchy_shader(qmm_coopmat_m16_bf16 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF
 # staged as fp16 and the dequantized B stores fp16; the accumulator
 # stays fp32. Selected only when the fp32 8x8x8 shape is absent.
 omarchy_shader(qmm_coopmat_c16_bf16 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1)
+# CMAT16 wide-tile twins (same fp16-operand 16x16x16 chain per output):
+# 64-row tiles reuse one dequantized 32-column weight tile across twice
+# the rows, 128-row tiles across four times; STEP_K staging (k32/k64)
+# feeds more 8-wide matmads per dequant+barrier. The 64-row K twins are
+# 128-lane SG4 workgroups (a subgroup owns whole 16-row blocks, so
+# 256 lanes cannot split a 64-row tile); the 128-row K=64 twin is the
+# 256-lane SG8 build and the 128-row K=32 twin the 128-lane SG4 one.
+# Shared bytes: r64 5/8/14 KiB, r128 12/22 KiB (x_s fp16 + w_s fp16 +
+# 2 KiB f32 drain). Capability-gated in primitives.cpp; the shipped
+# 32-row build stays the fallback (MLX_OMARCHY_NO_C16_WIDE=1).
+omarchy_shader(qmm_coopmat_c16_bf16_r64 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1 -DTILE_ROWS=64)
+omarchy_shader(qmm_coopmat_c16_bf16_r64_k32 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1 -DTILE_ROWS=64 -DSG4=1 -DSTEP_K_VAL=32)
+omarchy_shader(qmm_coopmat_c16_bf16_r64_k64 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1 -DTILE_ROWS=64 -DSG4=1 -DSTEP_K_VAL=64)
+omarchy_shader(qmm_coopmat_c16_bf16_r128_k32 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1 -DTILE_ROWS=128 -DSG4=1 -DSTEP_K_VAL=32)
+omarchy_shader(qmm_coopmat_c16_bf16_r128_k64 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1 -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64)
 # Direct-global-load A twins: the host widens bf16 x to f32 once (exact),
 # so the shader coopMatLoads A tiles straight from the f32 buffer and the
 # x_s staging disappears; same fp32 coopmat k chain, RNE bfloat16 drain.

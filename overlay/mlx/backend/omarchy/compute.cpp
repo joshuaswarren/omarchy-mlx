@@ -499,6 +499,11 @@
 #include "qmm_coopmat_m16_f16.h"
 #include "qmm_coopmat_bf16.h"
 #include "qmm_coopmat_c16_bf16.h"
+#include "qmm_coopmat_c16_bf16_r64.h"
+#include "qmm_coopmat_c16_bf16_r64_k32.h"
+#include "qmm_coopmat_c16_bf16_r64_k64.h"
+#include "qmm_coopmat_c16_bf16_r128_k32.h"
+#include "qmm_coopmat_c16_bf16_r128_k64.h"
 #include "qmm_coopmat_m16_bf16.h"
 #include "qmm_coopmat_x32.h"
 #include "qmm_coopmat_m16_x32.h"
@@ -1779,6 +1784,20 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_coopmat_bf16, qmm_coopmat_bf16_size};
     case ComputeKernel::QmmPrefillCoopmat16BF16:
       return {qmm_coopmat_c16_bf16, qmm_coopmat_c16_bf16_size};
+    case ComputeKernel::QmmPrefillCoopmat16BF16R64:
+      return {qmm_coopmat_c16_bf16_r64, qmm_coopmat_c16_bf16_r64_size};
+    case ComputeKernel::QmmPrefillCoopmat16BF16R64K32:
+      return {
+          qmm_coopmat_c16_bf16_r64_k32, qmm_coopmat_c16_bf16_r64_k32_size};
+    case ComputeKernel::QmmPrefillCoopmat16BF16R64K64:
+      return {
+          qmm_coopmat_c16_bf16_r64_k64, qmm_coopmat_c16_bf16_r64_k64_size};
+    case ComputeKernel::QmmPrefillCoopmat16BF16R128K32:
+      return {
+          qmm_coopmat_c16_bf16_r128_k32, qmm_coopmat_c16_bf16_r128_k32_size};
+    case ComputeKernel::QmmPrefillCoopmat16BF16R128K64:
+      return {
+          qmm_coopmat_c16_bf16_r128_k64, qmm_coopmat_c16_bf16_r128_k64_size};
     case ComputeKernel::QmmPrefillCoopmatM16BF16:
       return {qmm_coopmat_m16_bf16, qmm_coopmat_m16_bf16_size};
     case ComputeKernel::QmmPrefillCoopmatBF16X32:
@@ -2827,9 +2846,18 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeNativeTwoPassP1F16Hd128:
       return 32u;
 
-    // 64-lane workgroup (qmm_coopmat16_bf16.comp).
+    // 64-lane workgroup (qmm_coopmat16_bf16.comp) and its plain 64-row
+    // CMAT16 twin (two 32-lane subgroups per workgroup).
     case ComputeKernel::QmmPrefillCoopmat16BF16:
+    case ComputeKernel::QmmPrefillCoopmat16BF16R64:
       return 64u;
+
+    // CMAT16 wide-tile 128-lane twins (four 32-lane subgroups): the
+    // 64-row K=32/64 builds and the 128-row K=32 build.
+    case ComputeKernel::QmmPrefillCoopmat16BF16R64K32:
+    case ComputeKernel::QmmPrefillCoopmat16BF16R64K64:
+    case ComputeKernel::QmmPrefillCoopmat16BF16R128K32:
+      return 128u;
 
     // 128-lane workgroups (SLOTS_PER_GROUP=4 or ROPE_NORM_THREADS=128).
     case ComputeKernel::QmmVecQ4WordSubgroupF16:
@@ -3000,6 +3028,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // Fused gather+dequant+norm (gather_dequant_norm.comp): 32-lane
     // subgroupAdd plus an eight-subgroup combine, 256-lane workgroup.
     case ComputeKernel::GatherDequantNormBF16:
+    // CMAT16 128-row SG8 K=64 prefill twin (eight 32-lane subgroups).
+    case ComputeKernel::QmmPrefillCoopmat16BF16R128K64:
       return 256u;
 
     // 320-lane workgroups (SLOTS_PER_GROUP=10).
