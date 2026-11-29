@@ -643,9 +643,14 @@ def test_activation_backwards():
     # decompose to unsqueeze/expand/div (already lowered); leaky_relu and
     # hardtanh forwards are not lowered, so their backwards are out of scope.
     rng = np.random.RandomState(7)
-    # wide spread crossing every piecewise boundary (+-3, 0, threshold 20)
+    # wide spread crossing every piecewise boundary (+-3, 0, threshold 20).
+    # The boundary probes sit 1e-4 INSIDE each band, not on the exact +-3:
+    # torch's own hardswish_backward is shape-inconsistent there (the
+    # small-tensor scalar path gives 1.0*grad at +3, the vectorized path
+    # gives 1.5*grad), so the exact value is ambiguous in torch itself and
+    # no single convention can match both its kernels.
     x = rng.randn(4, 12).astype(np.float32) * 8.0
-    x[0, :4] = [-3.0, -2.999, 3.0, 2.999]
+    x[0, :4] = [-3.0001, -2.9999, 2.9999, 3.0001]
     dy = rng.randn(4, 12).astype(np.float32)
 
     def autograd_grad(fn, x, dy):
@@ -671,8 +676,14 @@ def test_activation_backwards():
         mx.array(dy), 0.5, 1, 2.0, False, mx.array(x))
     assert np.abs(_np(got) - ref).max() < 1e-4
 
-    # hardswish_backward: inclusive boundaries at +-3
-    ref = autograd_grad(torch.nn.functional.hardswish, x, dy)
+    # hardswish_backward: band boundaries probed just inside. The reference
+    # is the direct aten node on the same shape, not autograd through the
+    # composite: hardswish is non-differentiable at exactly +-3 and torch's
+    # own kernels disagree there (scalar 1.0*grad vs vectorized 1.5*grad at
+    # +3), so exact-boundary values cannot referee anything — near-boundary
+    # values pin the band edges unambiguously. aot_autograd emits the node.
+    ref = torch.ops.aten.hardswish_backward.default(
+        torch.tensor(dy), torch.tensor(x)).numpy()
     got = mlx_vulkan.ATEN_TABLE["hardswish_backward"](mx.array(dy), mx.array(x))
     assert np.abs(_np(got) - ref).max() < 1e-5
 
