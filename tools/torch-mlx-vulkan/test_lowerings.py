@@ -4661,6 +4661,105 @@ def test_view_misc_family():
     print("test_view_misc_family PASS")
 
 
+def test_set_extras():
+    # isin / index_reduce(+_) / nansum / dist / to_dense / zero / fill /
+    # trunc-fix family parity vs torch CPU.
+    def run_fx(target, argmask, kwargs, *ins):
+        # argmask: None marks a placeholder slot fed by the next tensor
+        # in ins; any other entry is a literal positional arg.
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        it = iter(phs)
+        cargs = tuple(next(it) if m is None else m for m in argmask)
+        n = g.call_function(target, cargs, dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*[a.clone() for a in ins])
+        assert stats["cpu"] == [], (stats, str(target))
+        it2 = iter([a.clone() for a in ins])
+        rargs = tuple(next(it2) if m is None else m for m in argmask)
+        ref = target(*rargs, **kwargs)
+        got = torch.as_tensor(out)
+        assert got.shape == ref.shape, (str(target), got.shape, ref.shape)
+        assert np.allclose(got.float().numpy(), ref.float().numpy(),
+                           atol=1e-5, equal_nan=True), (str(target), got, ref)
+
+    A = torch.ops.aten
+    x = torch.randn(3, 4)
+    run_fx(A.isin.Tensor_Tensor, (None, None), {}, torch.arange(6).reshape(2, 3),
+           torch.tensor([1, 5, 7]))
+    run_fx(A.isin.Tensor_Tensor, (None, None), {"invert": True},
+           torch.arange(6).reshape(2, 3), torch.tensor([1, 5, 7]))
+    run_fx(A.isin.Tensor_Scalar, (None, 0.5), {}, x)
+    run_fx(A.isin.Scalar_Tensor, (3.0, None), {}, torch.tensor([1.0, 3.0]))
+
+    for red in ("prod", "mean", "amax", "amin"):
+        for inc in (True, False):
+            idx = torch.tensor([0, 2, 2, 0])
+            run_fx(A.index_reduce.default, (None, 1, None, None, red),
+                   {"include_self": inc}, x, idx, torch.randn(3, 4))
+            run_fx(A.index_reduce_.default, (None, 0, None, None, red),
+                   {"include_self": inc}, x, torch.tensor([1, 1, 0]),
+                   torch.randn(3, 4))
+
+    # int64 legs: torch keeps the dtype — mean floor-divides, amin/amax
+    # seed touched slots from the dtype bound (not +/-inf).
+    xi = torch.tensor([[10, 20, 30], [40, 50, 60]], dtype=torch.int64)
+    si = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int64)
+    zi = torch.tensor([[-10, -20, -30], [-40, -50, -60]], dtype=torch.int64)
+    wi = torch.tensor([[-1, -2, -3], [-5, -5, -5]], dtype=torch.int64)
+    for inc in (True, False):
+        run_fx(A.index_reduce.default, (None, 0, None, None, "mean"),
+               {"include_self": inc}, xi, torch.tensor([0, 0]), si)
+        run_fx(A.index_reduce_.default, (None, 0, None, None, "mean"),
+               {"include_self": inc}, xi, torch.tensor([0, 0]), si)
+    run_fx(A.index_reduce.default, (None, 0, None, None, "mean"),
+           {"include_self": False}, zi, torch.tensor([0, 0]), wi)
+    for red in ("amin", "amax"):
+        run_fx(A.index_reduce.default, (None, 0, None, None, red),
+               {"include_self": False}, xi, torch.tensor([0, 0]), si)
+        run_fx(A.index_reduce_.default, (None, 0, None, None, red),
+               {"include_self": False}, xi, torch.tensor([0, 0]), si)
+    out = mlx_vulkan._index_reduce(xi, 0, torch.tensor([0, 0]), si,
+                                   "mean", True)
+    assert out.dtype == mlx_vulkan.mx.int64, out.dtype
+    ref = xi.index_reduce(0, torch.tensor([0, 0]), si, "mean",
+                          include_self=True)
+    assert np.array_equal(np.array(out), ref.numpy()), (out, ref)
+
+    nanx = torch.tensor([[1.0, float("nan")], [float("nan"), 4.0]])
+    run_fx(A.nansum.default, (None,), {}, nanx)
+    run_fx(A.nansum.default, (None, [1]), {"keepdim": True}, nanx)
+    run_fx(A.dist.default, (None, None), {"p": 2}, x, torch.randn(3, 4))
+    run_fx(A.dist.default, (None, None), {"p": 1.5}, x, torch.randn(3, 4))
+    run_fx(A.dist.default, (None, None), {"p": float("inf")}, x, torch.randn(3, 4))
+    run_fx(A.to_dense.default, (None,), {}, x)
+    run_fx(A.zero.default, (None,), {}, x)
+    run_fx(A.zero_.default, (None,), {}, x)
+    run_fx(A.fill.Scalar, (None, 2.5), {}, x)
+    run_fx(A.fill.Tensor, (None, None), {}, x, torch.tensor(1.5))
+    run_fx(A.fill_.Scalar, (None, -3.0), {}, x)
+    run_fx(A.fill_.Tensor, (None, None), {}, x, torch.tensor(7.0))
+    run_fx(A.trunc.default, (None,), {}, x)
+    run_fx(A.trunc_.default, (None,), {}, x)
+    run_fx(A.fix.default, (None,), {}, x)
+    run_fx(A.fix_.default, (None,), {}, x)
+
+    # in-place writeback must reach later consumers
+    g = torch.fx.Graph()
+    p = g.placeholder("x")
+    g.call_function(A.zero_.default, (p,))
+    m = g.call_function(A.add.Tensor, (p, torch.tensor(3.0)))
+    g.output(m)
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run, stats = mlx_vulkan.make_executor(gm)
+    out = run(torch.randn(4))
+    assert stats["cpu"] == [], stats
+    assert np.allclose(torch.as_tensor(out).numpy(), np.full(4, 3.0))
+    print("test_set_extras PASS")
+
+
 if __name__ == "__main__":
     test_q71_dtype_guard()
     test_special_gamma_family()
@@ -4800,6 +4899,46 @@ def test_fft_extras():
         assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
         assert np.allclose(np.array(out), ref.numpy(), atol=1e-6), (str(target), kwargs)
     print("test_fft_extras PASS")
+
+def test_complex_extras():
+    # PT-AL-cx: conjugates, real/imag parts, angle via atan2, polar
+    # via m*exp(i*phase), and the two view_as bitcasts via mx.view.
+    torch.manual_seed(0)
+    xc = (torch.randn(3, 4) + 1j * torch.randn(3, 4)).to(torch.complex64)
+    xr = torch.randn(3, 4)
+    cases = [
+        (torch.ops.aten.conj.default, (xc,), {}, "conj"),
+        (torch.ops.aten.conj.default, (xr,), {}, "conj"),
+        (torch.ops.aten.conj_physical.default, (xc,), {}, "conj_physical"),
+        (torch.ops.aten.conj_physical.default, (xr,), {}, "conj_physical"),
+        (torch.ops.aten.real.default, (xc,), {}, "real"),
+        (torch.ops.aten.real.default, (xr,), {}, "real"),
+        (torch.ops.aten.imag.default, (xc,), {}, "imag"),
+        (torch.ops.aten.angle.default, (xc,), {}, "angle"),
+        (torch.ops.aten.angle.default, (xr,), {}, "angle"),
+        (torch.ops.aten.polar.default, (torch.rand(4) + 0.5, torch.randn(4)), {}, "polar"),
+        (torch.ops.aten.view_as_complex.default, (torch.randn(3, 2),), {}, "view_as_complex"),
+        (torch.ops.aten.view_as_complex.default, (torch.randn(2, 5, 2),), {}, "view_as_complex"),
+        (torch.ops.aten.view_as_real.default, (xc,), {}, "view_as_real"),
+        (torch.ops.aten.view_as_real.default, (torch.randn(4).to(torch.complex64),), {}, "view_as_real"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        got = np.array(out)
+        rref = ref.resolve_conj().numpy() if ref.is_conj() else ref.numpy()
+        assert np.allclose(got.astype(np.complex128), rref.astype(np.complex128), atol=1e-5), (
+            str(target), kwargs)
+    print("test_complex_extras PASS")
+
 
 def test_gradient():
     # Q-71: aten.gradient returns Tensor[] -- uniform scalar spacing or a
@@ -5397,6 +5536,7 @@ if __name__ == "__main__":
     test_cosine_similarity()
     test_pdist_cdist()
     test_flip_rot90()
+    test_complex_extras()
     test_mode()
     test_kthvalue()
     test_squeeze_inplace()
@@ -5426,8 +5566,8 @@ if __name__ == "__main__":
     test_linalg_fft_internal_family()
     test_linalg_residue()
     test_fft_residue()
+    test_set_extras()
     test_view_misc_family()
-    print("ALL PASS")
 
 
 
