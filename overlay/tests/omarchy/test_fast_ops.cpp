@@ -408,6 +408,101 @@ TEST_CASE("fused norm forward on f16 and bf16 storage") {
   require_close(gotbf, want, 5e-2, "rms_norm bf16");
 }
 
+// M2D-1: fast_norm_apple.comp reads its input and weight and writes its
+// output through packed uvec4/uint views when the row offsets allow it
+// (8-element aligned -> uvec4, even -> uint pairs, odd or
+// MLX_OMARCHY_NORM_VECIO=0 -> per-element uint16). Every IO mode fills
+// the per-thread register array in element order, so all modes produce
+// identical bits; the sweep below forces the element path on one arm and
+// lets the dispatcher pick the packed path on the other at every offset
+// parity.
+TEST_CASE("apple rms_norm packed IO is bit-exact across offset alignments") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const float eps = 1e-6f;
+  auto bits_equal = [&stream](const array& a, const array& b,
+                              const char* what) {
+    array a32 = astype(a, float32, stream);
+    array b32 = astype(b, float32, stream);
+    eval(a32);
+    eval(b32);
+    REQUIRE(a32.size() == b32.size());
+    const float* pa = a32.data<float>();
+    const float* pb = b32.data<float>();
+    for (size_t i = 0; i < a32.size(); ++i) {
+      INFO(what, ": mismatch at ", i, " a=", pa[i], " b=", pb[i]);
+      CHECK_EQ(pa[i], pb[i]);
+    }
+  };
+  for (size_t cols : {2048u, 2560u, 4096u}) {
+    const size_t rows = 7;
+    for (size_t off : {0u, 1u, 2u, 4u, 8u}) {
+      auto x_data = pattern(rows * cols + off, 41u + uint32_t(cols + off));
+      auto w_data = pattern(cols, 43u + uint32_t(cols));
+      array x_flat = astype(
+          array(x_data.begin(), Shape{int(x_data.size())}, float32),
+          bfloat16,
+          stream);
+      array x = reshape(
+          slice(
+              x_flat,
+              {int(off)},
+              {int(off + rows * cols)},
+              {1},
+              stream),
+          {int(rows), int(cols)});
+      array w = astype(
+          array(w_data.begin(), Shape{int(cols)}, float32), bfloat16, stream);
+      setenv("MLX_OMARCHY_NORM_VECIO", "0", 1);
+      array scalar = fast::rms_norm(x, w, eps, stream);
+      eval(scalar);
+      unsetenv("MLX_OMARCHY_NORM_VECIO");
+      array packed = fast::rms_norm(x, w, eps, stream);
+      eval(packed);
+      INFO("cols=", cols, " off=", off);
+      bits_equal(packed, scalar, "packed vs element IO");
+    }
+  }
+}
+
+// The 128-lane build (MLX_OMARCHY_NORM_WG128=1) halves the subgroup
+// structure, so its reduction order differs from the 256-lane build; the
+// check is against host math, not bits.
+TEST_CASE("apple rms_norm 128-lane build matches host math") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const float eps = 1e-6f;
+  for (size_t cols : {2048u, 2560u, 4096u}) {
+    const size_t rows = 7;
+    auto x_data = pattern(rows * cols, 47u + uint32_t(cols));
+    auto w_data = pattern(cols, 53u + uint32_t(cols));
+    array x = astype(
+        array(x_data.begin(), Shape{int(rows), int(cols)}, float32),
+        bfloat16,
+        stream);
+    array w = astype(
+        array(w_data.begin(), Shape{int(cols)}, float32), bfloat16, stream);
+    setenv("MLX_OMARCHY_NORM_WG128", "1", 1);
+    auto got = flat(fast::rms_norm(x, w, eps, stream), stream);
+    unsetenv("MLX_OMARCHY_NORM_WG128");
+    std::vector<double> w_broad(rows * cols);
+    std::vector<double> x_host = widen(x_data);
+    for (size_t row = 0; row < rows; ++row) {
+      for (size_t col = 0; col < cols; ++col) {
+        w_broad[row * cols + col] = w_data[col];
+      }
+    }
+    std::vector<double> zeros(rows * cols, 0.0);
+    auto want = host_norm(x_host, w_broad, zeros, rows, cols, eps, false);
+    INFO("cols=", cols);
+    require_close(got, want, 1e-2, "rms_norm bf16 wg128");
+  }
+}
+
 // The rope_rms_norm fuse is contractually bit-identical to
 // rope(rms_norm(x, weight, eps), ...) (mlx/fast.h), and the Apple
 // row-reduction matches the composed kernels' bits at every shape it

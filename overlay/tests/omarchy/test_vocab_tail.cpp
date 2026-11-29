@@ -475,7 +475,7 @@ TEST_CASE("resnorm vec default: the part rule and env override") {
   unsetenv("MLX_OMARCHY_RESNORM_VEC");
   CHECK(omarchy::resnorm_vec_default_part("Apple M1 Max (G13C C0)"));
   CHECK(omarchy::resnorm_vec_default_part("Apple M2 Max (G14C B1)"));
-  CHECK_FALSE(omarchy::resnorm_vec_default_part("Apple M1 (G13G B1)"));
+  CHECK(omarchy::resnorm_vec_default_part("Apple M1 (G13G B1)"));
   CHECK(omarchy::resnorm_vec_default_part("Apple M6 (G18G B1)"));
   CHECK_FALSE(omarchy::resnorm_vec_default_part(""));
   setenv("MLX_OMARCHY_RESNORM_VEC", "0", 1);

@@ -248,12 +248,21 @@ inline const char* select_default_qmm_geometry_name(
 // instead of the full ALL_COMMANDS one (encoder.cpp record_dispatch_barrier).
 // Default on for discrete GPUs: on the RTX 5060 Ti Qwen3-4B decode went from
 // 98.76 to 124.22 tok/s with identical ids. Apple chips keep the full barrier
-// until their own A/B. setting: MLX_OMARCHY_COMPUTE_BARRIER 0/1, or -1 unset.
-inline bool select_compute_barrier(VkPhysicalDeviceType physical_type, int setting) {
+// until their own A/B — G18G (Apple M6) takes the route pending its staged
+// 5-pair ABBA (DEC-14): the part has no preamble path, so every dispatch
+// DMAs uniform data at launch on top of the barrier, and the M6 decode runs
+// hundreds of dispatches per token. Other Apple chips stay on the full
+// barrier until their own A/B. setting: MLX_OMARCHY_COMPUTE_BARRIER 0/1, or
+// -1 unset.
+inline bool select_compute_barrier(
+    std::string_view device_name,
+    VkPhysicalDeviceType physical_type,
+    int setting) {
   if (setting >= 0) {
     return setting == 1;
   }
-  return physical_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+  return physical_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
+      device_name.find("G18G") != std::string_view::npos;
 }
 
 // Pure host/device coherence state machine for one device-local buffer.

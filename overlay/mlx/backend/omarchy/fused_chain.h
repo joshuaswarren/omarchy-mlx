@@ -398,6 +398,7 @@ bool rope_epi_enabled();
 // trio pairs are unaffected; the MLX_OMARCHY_FUSED_CHAIN and
 // MLX_OMARCHY_FUSED_TRIO gates still cover the whole scan.
 bool rope_norm_pair_enabled();
+bool norm_norm_pair_enabled(const std::string& device_name);
 
 // MLX_OMARCHY_SDPA_ONLINE_ROPE=1 opts the fused Q/K RMSNorm+RoPE+KV-write+
 // online-softmax BF16 decode SDPA (HD=128 or HD=256) scan in.
@@ -431,6 +432,23 @@ const SdpaOnlineRopeCtx* find_sdpa_online_rope(
     const Stream& stream);
 void commit_sdpa_online_rope(const array& out);
 void abort_sdpa_online_rope(const array& out, const Stream& stream);
+
+// MLX_OMARCHY_SDPA_SPLIT_QROPE=1 opts the q-only rope fold for the split-K
+// pass 1 (SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope) in; unset follows
+// omarchy::sdpa_split_qrope_default. The plan claims only the query's
+// rope_rms_norm; the K rope and the KV cache write run the ordinary path.
+bool sdpa_split_qrope_enabled(
+    const CapabilityReport& caps,
+    uint32_t k_len,
+    int head_dim = 128);
+
+// Returns the planned q-only rope fold for the split-K route when the SDPA
+// node has a pending plan whose query rope was skipped on the tape, or
+// nullptr otherwise. commit_sdpa_online_rope marks it done;
+// abort_sdpa_online_rope replays the skipped rope.
+const SdpaOnlineRopeCtx* find_sdpa_split_qrope(
+    const array& out,
+    const Stream& stream);
 
 // find_sdpa_transpose_out returns the materializing Reshape node a
 // decode-rows SDPA should store into directly (the planned
@@ -562,4 +580,5 @@ bool dispatch_rope_pair(std::array<array, 2>& nodes, const Stream& stream);
 // nodes then take their ordinary paths unchanged. Defined in
 // primitives.cpp beside dispatch_rope_pair.
 bool dispatch_add_norm_pair(std::array<array, 2>& nodes, const Stream& stream);
+bool dispatch_norm_norm_pair(std::array<array, 2>& nodes, const Stream& stream);
 } // namespace mlx::core::omarchy
