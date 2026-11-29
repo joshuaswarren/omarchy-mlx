@@ -317,9 +317,9 @@ class TestOmarchyTorchBackend(unittest.TestCase):
                 "fmod": torch.ops.aten.fmod.Tensor,
                 "remainder": torch.ops.aten.remainder.Tensor,
             }[name]
-            for divisor, mx_d in ((df, mx.array(df.numpy())), (ii, mx.array(ii.numpy()))):
+            for divisor, mx_dv in ((df, mx.array(df.numpy())), (ii, mx.array(ii.numpy()))):
                 ref = aten_fn(ai, divisor).numpy()
-                got = np.array(ATEN_TABLE[name](mx_ai, mx_d).astype(mx.float32))
+                got = np.array(ATEN_TABLE[name](mx_ai, mx_dv).astype(mx.float32))
                 self.assertTrue(np.array_equal(got, ref, equal_nan=True), (name, got, ref))
         # lerp extrapolates past end for weight > 1: exact linear contract.
         start = mx.array([0.0, 1.0])
