@@ -6625,6 +6625,31 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   CHECK(step_k == 64u);
   CHECK(qmm_g4_pad_ratio_kernel(rows, sg4, step_k, false, true) ==
         ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullM);
+  CHECK(qmm_g4_pad_ratio_kernel(rows, sg4, step_k, false, false, true) ==
+        ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftM);
+
+  // Ragged-M twins: M >= rows with M % rows != 0 (mlx-lm M = ctx - 1) take the
+  // shift-back builds; aligned M keeps the untouched FullM SPIR-V; an M below
+  // one tile, or the env kill switch, keep the staged tail build.
+  unsetenv("MLX_OMARCHY_QMM_SHIFT_FM");
+  CHECK(mlx::core::omarchy::qmm_shift_m_eligible(511u, 128u));
+  CHECK(mlx::core::omarchy::qmm_shift_m_eligible(2047u, 128u));
+  CHECK(mlx::core::omarchy::qmm_shift_m_eligible(65u, 64u));
+  CHECK_FALSE(mlx::core::omarchy::qmm_shift_m_eligible(512u, 128u));
+  CHECK_FALSE(mlx::core::omarchy::qmm_shift_m_eligible(2048u, 128u));
+  CHECK_FALSE(mlx::core::omarchy::qmm_shift_m_eligible(127u, 128u));
+  CHECK_FALSE(mlx::core::omarchy::qmm_shift_m_eligible(63u, 64u));
+  CHECK_FALSE(mlx::core::omarchy::qmm_shift_m_eligible(511u, 0u));
+  CHECK(qmm_g4_pad_ratio_kernel(128u, true, 64u, false, false, true) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM);
+  CHECK(qmm_g4_pad_ratio_kernel(128u, true, 64u, false, true, false) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM);
+  CHECK(qmm_g4_pad_ratio_kernel(128u, true, 64u, false, false, false) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64);
+  setenv("MLX_OMARCHY_QMM_SHIFT_FM", "0", 1);
+  CHECK_FALSE(mlx::core::omarchy::qmm_shift_m_eligible(511u, 128u));
+  CHECK_FALSE(mlx::core::omarchy::qmm_shift_m_eligible(65u, 64u));
+  unsetenv("MLX_OMARCHY_QMM_SHIFT_FM");
   CHECK(qmm_g4_pad_ratio_kernel(rows, sg4, step_k, false, false) ==
         ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64);
 

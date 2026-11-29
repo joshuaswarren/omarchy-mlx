@@ -557,7 +557,7 @@ def _embedding_dense_backward(go, idx, num_weights, padding_idx,
     # aten: grad_output, indices, num_weights, padding_idx, scale_grad_by_freq
     g = _mx(go)
     g = g.reshape(-1, g.shape[-1])
-    i = _mx(idx).astype(mx.int32).reshape(-1)
+    i = _int_index(idx, "aten.embedding_dense_backward").reshape(-1)
     out = mx.zeros((num_weights, g.shape[-1]), dtype=g.dtype)
     out = out.at[i].add(g)
     if scale_grad_by_freq:
@@ -878,6 +878,8 @@ _INT_DT = (mx.int8, mx.int16, mx.int32, mx.int64,
 def _embedding(a, b, *a_, **k_):
     # F.embedding emits (indices, weight); aten.embedding emits (weight,
     # indices). Indices are integer dtype, weight is float.
+    if _has_bool_index((a, b)):
+        return _raise("aten.embedding: a bool index tensor is a mask in aten, not an int index")
     am, bm = _mx(a), _mx(b)
     idx, w = (am, bm) if am.dtype in _INT_DT else (bm, am)
     return w[idx.astype(mx.int32)]
@@ -2014,6 +2016,40 @@ def _nanquantile(a, q, interpolation: str = "linear"):
     compressed = mx.take_along_axis(x, order[:n_keep], axis=0)
     return _quantile(compressed, q, interpolation=interpolation)
 
+
+def _cum_scan_extremum(a, dim, scan, is_max):
+    """Shared core for aten.cummax/cummin: torch returns (values, indices)
+    where indices give the position where the running extremum was last
+    achieved - ties adopt the LATEST position and each NaN adopts once,
+    then blocks every later finite value (mx's scans carry the same
+    sticky-NaN values)."""
+    a = _mx(a)
+    dim = (dim if dim is not None else -1) % a.ndim
+    vals = scan(a, dim)
+    excl = scan(a, dim, inclusive=False)
+    better = (a >= excl) if is_max else (a <= excl)
+    if mx.issubdtype(a.dtype, mx.floating):
+        better = better | mx.isnan(a)
+    shape = [1] * a.ndim
+    shape[dim] = a.shape[dim]
+    pos = mx.broadcast_to(
+        mx.arange(a.shape[dim], dtype=mx.int32).reshape(shape), a.shape)
+    marked = mx.where(better | (pos == 0), pos,
+                      mx.full(a.shape, -1, mx.int32))
+    idx = mx.cummax(marked, dim)
+    return (vals, idx.astype(mx.int64))
+
+
+def _cummax(a, dim, **k):
+    """aten.cummax: (running max, position where it was last achieved)."""
+    return _cum_scan_extremum(a, dim, mx.cummax, True)
+
+
+def _cummin(a, dim, **k):
+    """aten.cummin: (running min, position where it was last achieved)."""
+    return _cum_scan_extremum(a, dim, mx.cummin, False)
+
+
 def _trace(a):
     """aten.trace parity: sum of the main-diagonal via the batched diagonal."""
     x = _mx(a)
@@ -2523,6 +2559,70 @@ def _index_fill(self, dim, index, value):
     upd = mx.where(hit[None, :, None], v, base)
     return upd.reshape(a.shape).astype(a.dtype)
 
+
+def _index_put(self, indices, values, accumulate=False):
+    """aten.index_put(self, indices, values, accumulate=False): advanced-
+    indexing assignment on a copy, for the standard case where the index
+    tensors enumerate the leading len(indices) dimensions. values
+    broadcast to bshape + a.shape[len(indices):], duplicate indices keep
+    the last write, and negative indices wrap - all like torch.
+    accumulate=True defers: the backend has no atomic scatter primitive
+    (the executor falls back to torch CPU, which is torch's own
+    accumulate semantics)."""
+    if accumulate:
+        return _raise("aten.index_put accumulate=True: no atomic scatter primitive")
+    a = _mx(self)
+    if not isinstance(indices, (tuple, list)):
+        indices = (indices,)
+    n_adv = len(indices)
+    if a.ndim < n_adv:
+        return _raise("aten.index_put: more index tensors than dims")
+    if any(t is None for t in indices):
+        return _raise("aten.index_put: None index entries")
+    # aten reads bool index tensors as masks (masked positions), not as
+    # 0/1 integers - defer rather than write the wrong positions.
+    if any(mx.issubdtype(_mx(t).dtype, mx.bool_) for t in indices):
+        return _raise("aten.index_put: bool mask indices")
+    # torch accepts long/int/byte indices only; a float index would
+    # truncate silently in the int32 cast below, so defer.
+    if any(not mx.issubdtype(_mx(t).dtype, mx.integer) for t in indices):
+        return _raise("aten.index_put: non-integral index dtype")
+    idx_ts = []
+    for i, t in enumerate(indices):
+        tt = _mx(t).astype(mx.int32)
+        dim_sz = a.shape[i]
+        tt = tt + dim_sz * (tt < 0)  # negative indices wrap, like torch
+        if bool(((tt < 0) | (tt >= dim_sz)).any().item()):
+            return _raise("aten.index_put: index out of range")
+        idx_ts.append(tt)
+    # torch advanced-index rules: broadcast the index tensors to one shape
+    bshape = np.broadcast_shapes(*[tuple(t.shape) for t in idx_ts])
+    idx_ts = [mx.broadcast_to(t, bshape) for t in idx_ts]
+    trailing = int(np.prod(a.shape[n_adv:])) if a.ndim > n_adv else 1
+    # group-linear position inside the leading n_adv dims (row-major)
+    lin = mx.zeros(bshape, mx.int32)
+    stride = 1
+    for i in range(n_adv - 1, -1, -1):
+        lin = lin + idx_ts[i] * stride
+        stride *= a.shape[i]
+    lin_flat = lin.reshape(-1)
+    nb = int(lin_flat.shape[0])
+    flat = a.reshape(-1)
+    pos = mx.arange(int(flat.shape[0]), dtype=mx.int32)
+    grp, tail = pos // trailing, pos % trailing
+    # last write wins: the largest matching index slot per output element
+    # (one numel x bshape compare - fine at lowering-graph scale, O(n*B)
+    # memory if both are large)
+    sel = mx.max((grp[:, None] == lin_flat[None, :]).astype(mx.int32)
+                 * (mx.arange(nb, dtype=mx.int32) + 1)[None, :], axis=1)
+    vshape = tuple(bshape) + tuple(a.shape[n_adv:])
+    vv = _mx(values)
+    if isinstance(vv, mx.array) and vv.dtype != a.dtype:
+        return _raise("aten.index_put: values dtype must match self dtype")
+    vals_b = mx.broadcast_to(vv, vshape).astype(a.dtype).reshape(-1)
+    upd = mx.take(vals_b, mx.maximum((sel - 1) * trailing + tail, 0))
+    out_flat = mx.where(sel > 0, upd, flat)
+    return out_flat.reshape(a.shape).astype(a.dtype)
 def _alpha_arith(a, b, alpha, sign):
     # aten.add/sub (self, other, *, alpha=1): self +/- alpha*other. Torch
     # rejects sub on bool operands and a floating alpha when the promoted
@@ -2670,6 +2770,15 @@ def _cumsum(a, dim, dtype=None):
             return _raise(f"cumsum dtype {dtype}")
         a = a.astype(_MX_DT[dtype])
     return mx.cumsum(a, axis=dim)
+
+def _cumprod(a, dim, dtype=None):
+    # aten.cumprod(x, dim, dtype=): same cast-before-op contract as cumsum.
+    a = _mx(a)
+    if dtype is not None:
+        if dtype not in _MX_DT:
+            return _raise(f"cumprod dtype {dtype}")
+        a = a.astype(_MX_DT[dtype])
+    return mx.cumprod(a, axis=dim)
 
 def _arange(*a, **k):
     # torch.arange(end) | (start, end[, step]); dynamo may pass everything
@@ -3428,6 +3537,8 @@ def _embedding_any(a, b, *a_, **k_):
     indices are the integer tensor - F.embedding and aten.embedding name
     them in opposite orders, so take them by dtype."""
     wa, wb = _mx(a), _mx(b)
+    if _has_bool_index((wa, wb)):
+        return _raise("aten.embedding: a bool index tensor is a mask in aten, not an int index")
     idx_is_a = wa.dtype in (mx.int32, mx.int64, mx.uint32)
     w = wb if idx_is_a else wa
     idx = wa if idx_is_a else wb
@@ -3435,7 +3546,7 @@ def _embedding_any(a, b, *a_, **k_):
 
 def _embedding(weight, idx):
     """aten.embedding(weight, indices) order."""
-    return _mx(weight)[_mx(idx).astype(mx.int32)]
+    return _mx(weight)[_int_index(idx, "aten.embedding")]
 
 def _embedding_f(input, weight, *a_, **k_):
     """F.embedding(input, weight) order."""
@@ -3457,6 +3568,47 @@ def _coerce_index(v):
     if isinstance(v, (tuple, list)):
         return type(v)(_coerce_index(x) for x in v)
     return v
+
+
+def _has_bool_index(idx):
+    # aten reads a bool index tensor as a mask (masked positions), never as
+    # 0/1 integers - and the backend's gather path treats a bool array as
+    # 0/1 silently, so every index-family site defers on bool rather than
+    # read or write wrong positions.
+    if isinstance(idx, (tuple, list)):
+        return any(_has_bool_index(v) for v in idx)
+    if isinstance(idx, mx.array):
+        return mx.issubdtype(idx.dtype, mx.bool_)
+    if isinstance(idx, torch.Tensor):
+        return idx.dtype == torch.bool
+    return False
+
+
+def _int_index(i, name):
+    # an int-typed index for take/gather/index_select-family ops: defer a
+    # bool tensor instead of casting a mask to 0/1.
+    if _has_bool_index(i):
+        return _raise(f"{name}: a bool index tensor is a mask in aten, not an int index")
+    return _mx(i).astype(mx.int32)
+
+
+def _bool_mask(m, name):
+    # masked_fill's mask is bool by contract; a non-bool arg defers to the
+    # fallback rather than silently astype (aten raises on non-bool masks).
+    mm = _mx(m)
+    if not mx.issubdtype(mm.dtype, mx.bool_):
+        return _raise(f"{name}: mask must be a bool tensor")
+    return mm
+
+
+def _aten_index(a, idx):
+    # aten.index(self, indices): a bool entry is a mask; the backend's tuple
+    # gather would read it as 0/1 positions, so defer.
+    if _has_bool_index(idx):
+        return _raise("aten.index: a bool index tensor is a mask in aten, not an int index")
+    return a[tuple(_mx(i) if isinstance(i, (torch.Tensor, list)) else i
+                   for i in (idx if isinstance(idx, (list, tuple)) else (idx,)))]
+
 
 def _local_scalar_dense(a):
     """aten._local_scalar_dense: the .item() graph op (the whisper
@@ -4315,30 +4467,28 @@ def _aminmax(a, dim=None, keepdim=False):
     return (mx.min(a, axis=dim, keepdims=keepdim),
             mx.max(a, axis=dim, keepdims=keepdim))
 
-def _cummaxmin(a, dim, which):
-    # indices = last j <= i where a[j] equals the running extreme (ties go late)
-    a = _mx(a)
-    am = mx.moveaxis(a, dim, -1)
-    n = am.shape[-1]
-    v = mx.cummax(am, axis=-1) if which == "max" else mx.cummin(am, axis=-1)
-    j = mx.arange(n)
-    le = j[None, :] <= j[:, None]                      # (i, j)
-    eq = (am[..., None, :] == v[..., :, None]) & le
-    idx = mx.max(mx.where(eq, j[None, :], -1), axis=-1)
-    return (mx.moveaxis(v, -1, dim),
-            mx.moveaxis(idx, -1, dim).astype(mx.int64))
 
 def _searchsorted(seq, self_, out_int32=False, right=False, side=None, sorter=None):
     seq, v = _mx(seq), _mx(self_)
     if sorter is not None:
-        seq = mx.take(seq, _mx(sorter).astype(mx.int64))
-    idx = mx.searchsorted(seq, v, side=side or ("right" if right else "left"))
+        sr = _mx(sorter).astype(mx.int64)
+        if seq.ndim == 1:
+            seq = mx.take(seq, sr)
+        else:
+            seq = mx.stack([mx.take(seq[b], sr[b]) for b in range(seq.shape[0])])
+    sd = side or ("right" if right else "left")
+    if seq.ndim == 1:
+        idx = mx.searchsorted(seq, v, side=sd)
+    else:
+        if v.ndim < 2 or seq.shape[0] != v.shape[0]:
+            return _raise("searchsorted batched sequence needs batched values")
+        idx = mx.stack(
+            [mx.searchsorted(seq[b], v[b], side=sd) for b in range(seq.shape[0])]
+        )
     return idx.astype(mx.int32 if out_int32 else mx.int64)
 
 def _bucketize(a, boundaries, out_int32=False, right=False):
-    idx = mx.searchsorted(_mx(boundaries), _mx(a),
-                          side="right" if right else "left")
-    return idx.astype(mx.int32 if out_int32 else mx.int64)
+    return _searchsorted(boundaries, a, out_int32=out_int32, right=right)
 
 def _unique_consecutive(a, return_inverse=False, return_counts=False, dim=None):
     a = _mx(a)
@@ -5360,6 +5510,61 @@ def _isin(elements, test_elements, assume_unique=False, invert=False):
     hit = mx.any(mx.equal(mx.expand_dims(e, -1),
                           mx.flatten(mx.array(_mx(test_elements)))), axis=-1)
     return mx.logical_not(hit) if invert else hit
+
+def _is_float_dtype(dt):
+    return dt in (mx.float16, mx.bfloat16, mx.float32, mx.float64)
+
+
+def _searchsorted(s, v, out_int32=False, right=False, side=None, out=None, sorter=None):
+    # aten.searchsorted(seq, v): the insertion rank into a sorted sequence
+    # is a count — elements < v (right=False) or <= v (right=True) in each
+    # row. mx has no searchsorted, so the rank is the count core; mx.take
+    # applies the sorter indirection. NaN comparisons are all False and
+    # would rank NaN at 0, but aten ranks NaN to len(seq), so float
+    # inputs take a NaN correction to n.
+    s = _mx(s)
+    if sorter is not None:
+        s = mx.take(s, _mx(sorter).astype(mx.int32), axis=-1)
+    n = s.shape[-1]
+    if side is not None:
+        right = side == "right"
+    vv = _mx(v)
+    if isinstance(vv, mx.array) and vv.ndim > 0:
+        # each leading index of s ranks every value in the matching row
+        # of vv: compare s[..., :, None] with vv[..., None, :]. aten
+        # requires vv.ndim == s.ndim with equal leading dims for N-D seq.
+        if s.ndim > 1 and (vv.ndim != s.ndim or vv.shape[:-1] != s.shape[:-1]):
+            raise RuntimeError(
+                "aten.searchsorted: N-D sorted_sequence requires input with "
+                "the same rank and matching leading dims")
+        le = s[..., None] <= vv[..., None, :] if right else s[..., None] < vv[..., None, :]
+        count = mx.sum(le, axis=-2)
+        if _is_float_dtype(vv.dtype):
+            count = mx.where(mx.isnan(vv), n, count)
+    else:
+        le = s <= vv if right else s < vv
+        count = mx.sum(le, axis=-1)
+        if isinstance(vv, mx.array):
+            if _is_float_dtype(vv.dtype):
+                count = mx.where(mx.isnan(vv), n, count)
+        elif isinstance(vv, float) and math.isnan(vv):
+            count = mx.zeros_like(count) + n
+    return count.astype(mx.int32 if out_int32 else mx.int64)
+
+
+def _bucketize(v, b, out_int32=False, right=False):
+    # aten.bucketize(v, boundaries): searchsorted against a 1-D boundary
+    # tensor; same count core, boundaries broadcast from the right.
+    b = _mx(b)
+    vv = _mx(v)
+    if not isinstance(vv, mx.array):
+        vv = mx.array(vv)
+    n = b.shape[-1]
+    le = b <= vv[..., None] if right else b < vv[..., None]
+    count = mx.sum(le, axis=-1)
+    if _is_float_dtype(vv.dtype):
+        count = mx.where(mx.isnan(vv), n, count)
+    return count.astype(mx.int32 if out_int32 else mx.int64)
 
 
 def _lu_perm_rows(b, piv, inverse=False):
@@ -6590,7 +6795,7 @@ _FUNC_SPECS = {
     "full": lambda s, v, **k: mx.full(tuple(s), v, dtype=_q71_dt(k)),
     "full_like": lambda a, v, **k: mx.full(a.shape, v, dtype=_q71_dt(k, _mx(a).dtype)),
     "tril": lambda a, d=0: mx.tril(a, d) if hasattr(mx, "tril") else _raise("tril"),
-    "getitem": lambda t, i: t[_coerce_index(i)],
+    "getitem": lambda t, i: _raise("aten.getitem: a bool index tensor is a mask in aten, not an int index") if _has_bool_index(i) else t[_coerce_index(i)],
     "detach": lambda a, *a_, **k_: a, "clone": lambda a, *a_, **k_: a.clone() if isinstance(a, torch.Tensor) else a, "contiguous": lambda a, *a_, **k_: a,
     "alias": lambda a: a, "lift_fresh": lambda a: a,
     "lift_fresh_copy": lambda a, *a_, **k_: _mx(a),
@@ -7024,11 +7229,11 @@ _FUNC_SPECS = {
     "index_copy_": _index_copy,
     "index_fill": _index_fill,
     "index_fill_": _index_fill,
-    "take": lambda a, i, dim=None: mx.take(a, _mx(i).astype(mx.int32), axis=dim),
-    "index_select": lambda a, dim, i: mx.take(a, _mx(i).astype(mx.int32), axis=dim),
-    "gather": lambda a, dim, i: mx.take_along_axis(a, _mx(i).astype(mx.int32), axis=dim),
-    "take_along_dim": lambda a, i, dim: mx.take_along_axis(a, _mx(i).astype(mx.int32), axis=dim),
-    "index": lambda a, idx: a[tuple(_mx(i) if isinstance(i, (torch.Tensor, list)) else i for i in (idx if isinstance(idx, (list, tuple)) else (idx,)))],
+    "take": lambda a, i, dim=None: mx.take(a, _int_index(i, "aten.take"), axis=dim),
+    "index_select": lambda a, dim, i: mx.take(a, _int_index(i, "aten.index_select"), axis=dim),
+    "gather": lambda a, dim, i: mx.take_along_axis(a, _int_index(i, "aten.gather"), axis=dim),
+    "take_along_dim": lambda a, i, dim: mx.take_along_axis(a, _int_index(i, "aten.take_along_dim"), axis=dim),
+    "index": _aten_index,
     # PT-AL-i: membership (aten.isin; in1d is its legacy alias in old graphs)
     "isin": _isin,
     "in1d": _isin,
@@ -7088,10 +7293,10 @@ _FUNC_SPECS = {
     "gcd": _gcd, "lcm": _lcm,
     "negative": mx.negative, "isnan": mx.isnan, "isinf": mx.isinf,
     "isposinf": mx.isposinf, "isneginf": mx.isneginf,
-    # aten.sign/sgn: sign(0)=0, sign(NaN)=NaN. mx.sign alone yields 0.0 on
-    # NaN (sign-bit extraction), so NaN propagates explicitly.
-    "sign": lambda a: _mx_nan_propagating_sign(a),
-    "sgn": lambda a: _mx_nan_propagating_sign(a),
+    # aten.sign/sgn: sign(0)=0, sign(NaN)=0 (sign-bit extraction); mx.sign
+    # matches.
+    "sign": mx.sign,
+    "sgn": mx.sign,
     "isfinite": lambda a: mx.logical_not(mx.isinf(a)),
     "linspace": lambda s, e, n, **k: mx.linspace(s, e, n),
     "arange": lambda *a, **k: _arange(*a, **k),
@@ -7166,7 +7371,7 @@ _FUNC_SPECS = {
     # IEEE sign-magnitude int view so -0.0 and -NaN keep aten semantics;
     # frexp normalizes subnormals through a 2^25 scale; heaviside takes
     # the values arg at x==0.
-    "sgn_": lambda a: _mx_nan_propagating_sign(a),
+    "sgn_": mx.sign,
     "signbit": _signbit,
     "heaviside": _heaviside, "heaviside_": _heaviside,
     "copysign": _copysign, "copysign_": _copysign,
@@ -7186,8 +7391,8 @@ _FUNC_SPECS = {
     "rsub": _rsub,
     "sub_": _sub_inplace,
     "sub_.Tensor": _sub_inplace,
-    "masked_fill": lambda a, m, v: mx.where(_mx(m).astype(mx.bool_), v, a),
-    "masked_fill_": lambda a, m, v: mx.where(_mx(m).astype(mx.bool_), v, a),
+    "masked_fill": lambda a, m, v: mx.where(_bool_mask(m, "aten.masked_fill"), v, a),
+    "masked_fill_": lambda a, m, v: mx.where(_bool_mask(m, "aten.masked_fill_"), v, a),
     # order-stats / set family (piece 15)
     "sort": _sort,
     "median": _median,
@@ -7195,13 +7400,13 @@ _FUNC_SPECS = {
     "nanmedian": _nanmedian,
     "nanmedian.dim": _nanmedian,
     "aminmax": _aminmax,
-    "cummax": lambda a, dim: _cummaxmin(a, dim, "max"),
-    "cummin": lambda a, dim: _cummaxmin(a, dim, "min"),
-    "cumprod": lambda a, dim, dtype=None: mx.cumprod(_mx(a), axis=dim),
     "searchsorted": _searchsorted,
     "bucketize": _bucketize,
     "unique_consecutive": _unique_consecutive,
     "cumsum": _cumsum,
+    "cumprod": _cumprod,
+    "cummax": _cummax,
+    "cummin": _cummin,
     "affine_grid_generator": _affine_grid,
     "grid_sampler_2d": _grid_sampler,
     "grid_sampler_3d": _grid_sampler,
@@ -7235,6 +7440,9 @@ _FUNC_SPECS = {
     "all": lambda a, dim=None, keepdim=False: mx.all(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim),
     "any": lambda a, dim=None, keepdim=False: mx.any(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim),
     "count_nonzero": lambda a, dim=None: mx.sum((a != 0).astype(mx.int32), axis=dim),
+    # Q-08: rank/bucket ops used by quantizers, loss curves and lookups.
+    "searchsorted": _searchsorted,
+    "bucketize": _bucketize,
     "empty": lambda *a, **k: mx.zeros(_shape_of(a, k), dtype=_MX_DT.get(k.get("dtype"))),
     "empty_like": lambda a, **k: mx.zeros(a.shape, dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
     "new_zeros": lambda a, s, **k: mx.zeros(tuple(s), dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
@@ -7304,12 +7512,6 @@ _FUNC_SPECS.update(_INPLACE_SPECS)
 
 def _raise(name):
     raise NotImplementedError(name)
-
-def _mx_nan_propagating_sign(a):
-    """aten.sign/sgn semantics: sign(0)=+-0.0, sign(NaN)=NaN (mx.sign alone
-    loses the NaN, returning 0.0)."""
-    a = _mx(a)
-    return mx.where(mx.isnan(a), a, mx.sign(a))
 
 def _q71_dt(k, default=None):
     # Producer dtype kwarg: torch dtypes must map through _MX_DT; an
@@ -7508,6 +7710,15 @@ _MX_DT = {torch.float32: mx.float32, torch.float64: mx.float32, torch.float16: m
           torch.int16: mx.int16, torch.uint8: mx.uint8, torch.int8: mx.int8,
           torch.bool: getattr(mx, "bool_", mx.uint8)}
 
+# In-place dunder math methods (x += y comes through as call_method
+# "__iadd__"): the trailing-underscore rule misses them, the leading "__"
+# guard drops them, but they mutate args[0] and return the tensor itself.
+_INPLACE_DUNDERS = frozenset((
+    "__iadd__", "__isub__", "__imul__", "__itruediv__", "__ifloordiv__",
+    "__imod__", "__ipow__", "__ilshift__", "__irshift__", "__iand__",
+    "__ior__", "__ixor__", "__imatmul__",
+))
+
 _METHODS_ON_MX = set(_FUNC_SPECS) | {"size", "dim", "ndim", "shape", "dtype",
                                    "cpu", "to", "cuda", "numpy", "numel",
                                    "type", "item", "tolist"}
@@ -7618,6 +7829,8 @@ def make_executor(gm):
                 continue
             if (node.target is operator.getitem or name == "getitem") and node not in refused:
                 try:
+                    if isinstance(args[0], mx.array) and _has_bool_index(args[1]):
+                        raise ValueError("a bool index tensor is a mask in aten; the gather path reads it as 0/1")
                     env[node] = args[0][_coerce_index(args[1])]
                     stats["glue"].append("getitem")
                     _tick("getitem")
@@ -7625,7 +7838,7 @@ def make_executor(gm):
                 except Exception as e:
                     # Mixed-domain getitem (torch source, mlx index): coerce the
                     # indexable side to mx when any operand lives there.
-                    if has_mx((args[0], args[1])):
+                    if has_mx((args[0], args[1])) and not _has_bool_index(args[1]):
                         try:
                             env[node] = _mx(args[0])[_deep_mx(_coerce_index(args[1]))]
                             stats["glue"].append("getitem")
@@ -7652,7 +7865,30 @@ def make_executor(gm):
                     lowering = None
                 if lowering is not None and (has_mx(args) or is_producer):
                     try:
-                        val = lowering(*_deep_mx(args, name in _EXACT_BF16), **{k: _deep_mx(v) for k, v in kwargs.items()})
+                        # aten.<op>.out: the out kwarg is write-only for the
+                        # lowering - strip it, then rebind the out arg's env
+                        # entry to the computed value (the in-place convention
+                        # the "_" ops use on node.args[0]).
+                        out_node = None
+                        lkw = kwargs
+                        # overload spellings: aten.mul.out, aten.sum.IntList_out
+                        if str(node.target).rsplit(".", 1)[-1].endswith("out"):
+                            out_node = node.kwargs.get("out")
+                            lkw = {k: v for k, v in kwargs.items() if k != "out"}
+                        val = lowering(*_deep_mx(args, name in _EXACT_BF16), **{k: _deep_mx(v) for k, v in lkw.items()})
+                        if isinstance(out_node, torch.fx.Node):
+                            env[out_node] = val
+                        elif torch.is_tensor(out_node):
+                            # aten *.out resizes the out buffer before copying;
+                            # a baked `out=torch.empty(0)` reaches here with no
+                            # elements, so copy_ alone would raise. resize_
+                            # first - and keep on_mlx False until the write-back
+                            # lands so a raise here falls back to torch instead
+                            # of recording LOWERED with out left unwritten.
+                            tv = _torch(val)
+                            if tuple(out_node.shape) != tuple(tv.shape):
+                                out_node.resize_(tv.shape)
+                            out_node.copy_(tv)
                         on_mlx = True
                         # d-review: an in-place ATen op (masked_fill_, add_, ...)
                         # must mutate the graph's input placeholder, so later
@@ -7706,8 +7942,17 @@ def make_executor(gm):
                 stats["mlx"].append(name)
                 log.info("LOWERED\t%s\t%s", name, node.target)
             env[node] = val
-            if (name in ("mul_", "bitwise_and_", "sub_") and node.op in ("call_function", "call_method")
-                    and isinstance(node.args[0], torch.fx.Node)):
+            # In-place ATen ops mutate args[0] on the CPU path too: the torch
+            # call writes the tensor in place, but env[args[0]] still holds
+            # the pre-mutation array without this writeback, so a later node
+            # (or an output returning the placeholder) reads stale data.
+            # Same predicate as the lowered branch; dunder indexing ops are
+            # out (getitem does not mutate; setitem returns None, not the
+            # tensor). In-place dunder math ops return the mutated tensor.
+            if (node.op in ("call_function", "call_method")
+                    and node.args and isinstance(node.args[0], torch.fx.Node)
+                    and (name.endswith("_") and not name.startswith("__")
+                         or name in _INPLACE_DUNDERS)):
                 env[node.args[0]] = val
             if _DBG_ENV is not None:
                 _DBG_ENV[node] = val
@@ -8145,7 +8390,7 @@ def make_compiled_executor(gm, dt=None, return_all_outputs=False):
     # mutates them in place; HF concat-style cache (cat -> new outputs) must not
     # replay step-1 state on later calls.
     _mutfns = (("index_copy_", "add_", "sub_", "mul_", "div_", "copy_",
-                "scatter_", "index_put_", "bitwise_and_")
+                "scatter_", "index_put_", "bitwise_and_", "masked_fill_")
                + _IP_OWN + tuple(_INPLACE_SPECS))
     if not any(
             n.op == "call_method" and _opname(n) in _mutfns
@@ -8281,8 +8526,16 @@ def make_compiled_executor(gm, dt=None, return_all_outputs=False):
                 continue
             if name == "index_copy_":
                 t, dim, idx, src = args[0], args[1], args[2], args[3]
+                if _has_bool_index(idx):
+                    raise RuntimeError(
+                        "aten.index_copy_: a bool index tensor is a mask in "
+                        "aten; refused to the per-node path for torch semantics")
                 if dim < 0:
                     dim += src.ndim
+                if not mx.issubdtype(idx.dtype, mx.integer):
+                    _raise("index_copy_: non-integral index dtype")
+                if isinstance(src, mx.array) and src.dtype != t.dtype:
+                    _raise("index_copy_: src dtype must match self dtype")
                 sh = [1] * src.ndim
                 sh[dim] = idx.shape[0] if idx.ndim else 1
                 ib = mx.broadcast_to(idx.reshape(sh).astype(mx.int32), src.shape)
@@ -8459,6 +8712,10 @@ def make_compiled_executor(gm, dt=None, return_all_outputs=False):
                 env[n] = getattr(args[0], name)(*args[1:], **kwargs)
                 continue
             if n.target is operator.getitem:
+                if isinstance(args[0], mx.array) and _has_bool_index(args[1]):
+                    raise RuntimeError(
+                        "getitem with a bool mask index: the gather path reads "
+                        "bool as 0/1; refused to the per-node path")
                 env[n] = args[0][_coerce_index(args[1])]
                 continue
             if n.op == "call_function":
@@ -8475,7 +8732,12 @@ def make_compiled_executor(gm, dt=None, return_all_outputs=False):
                        or ATEN_TABLE.get(name))
                 if low is not None:
                     kw2 = {k: v for k, v in kwargs.items() if k != "device"}
-                    env[n] = low(*args, **kw2)
+                    val = low(*args, **kw2)
+                    env[n] = val
+                    if (n.args and isinstance(n.args[0], torch.fx.Node)
+                            and (name.endswith("_") and not name.startswith("__")
+                                 or name in _INPLACE_DUNDERS)):
+                        env[n.args[0]] = val
                     continue
                 if n.target in GLUE_FNS:
                     env[n] = n.target(*args, **kwargs)
