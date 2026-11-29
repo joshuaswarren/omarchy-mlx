@@ -13136,23 +13136,31 @@ bool dispatch_rope_pair(
         binding(w_k),
         binding(offset),
         filler};
+    // Same D=128 carve-out as the solo fused dispatch (RoPE::eval_gpu):
+    // the shared shape guard never serves 128, so the pair kernel takes
+    // the subgroup-tree build at decode row counts on the parts of
+    // norm_apple_128_default_part. lhs_size/rhs_size are the per-side row
+    // counts (q then k); the solo site's 64-row bound applies per side.
+    // The fused == composed bit checks bound the rounding order delta.
+    const bool apple_pair =
+        params.reduce_size == 128u
+            ? params.lhs_size <= 64u && params.rhs_size <= 64u &&
+                    apple_norm_128_allowed(encoder.device()) &&
+                    apple_norm_subgroup_ready(encoder.device())
+            : apple_norm_enabled(
+                  encoder.device(),
+                  static_cast<size_t>(params.reduce_size),
+                  static_cast<size_t>(params.count));
+    // D <= 128 rows run the 64-thread two-elements-per-thread build (M2D-3)
+    // when the Apple norm path is not selected: the composed chain selects
+    // the shared-tree norm at these widths, so the W64 tree over
+    // ROW_CAP=128 keeps the identical association.
     const bool pair_w64 =
-        !apple_norm_enabled(
-            encoder.device(),
-            static_cast<size_t>(params.reduce_size),
-            static_cast<size_t>(params.count)) &&
-        static_cast<size_t>(params.reduce_size) <= 128u;
-    // D <= 128 rows run the 64-thread two-elements-per-thread build (M2D-3):
-    // the composed chain selects the shared-tree norm at these widths, so
-    // the W64 tree over ROW_CAP=128 keeps the identical association.
+        !apple_pair && static_cast<size_t>(params.reduce_size) <= 128u;
     encoder.dispatch_compute(
-        apple_norm_enabled(
-            encoder.device(),
-            static_cast<size_t>(params.reduce_size),
-            static_cast<size_t>(params.count))
-            ? ComputeKernel::FastRopeNormPairAppleBF16
-            : (pair_w64 ? ComputeKernel::FastRopeNormPairBF16W64
-                        : ComputeKernel::FastRopeNormPairBF16),
+        apple_pair ? ComputeKernel::FastRopeNormPairAppleBF16
+                   : (pair_w64 ? ComputeKernel::FastRopeNormPairBF16W64
+                               : ComputeKernel::FastRopeNormPairBF16),
         bindings,
         params,
         std::min(params.count, omarchy::kMaxComputeGroupCountX));
