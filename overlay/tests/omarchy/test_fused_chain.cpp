@@ -2499,14 +2499,14 @@ TEST_CASE("rope norm pair covers unequal heads and the kv window") {
   // projection on the same x stands in for the second member; the
   // slice_update pair contract also needs identical dtype and shapes
   // on both caches.
-  std::vector<float> xv_float(64, 0.125f);
+  std::vector<float> xv_float(D, 0.125f);
   array xv =
-      astype(array(xv_float.data(), {1, 64}, float32), bfloat16, stream);
+      astype(array(xv_float.data(), {1, D}, float32), bfloat16, stream);
   array wv = astype(
-      random::normal(Shape{64, 128}, float32, std::nullopt, stream),
+      random::normal(Shape{D, 2 * D}, float32, std::nullopt, stream),
       bfloat16, stream);
   array wv2 = astype(
-      random::normal(Shape{64, 128}, float32, std::nullopt, stream),
+      random::normal(Shape{D, 2 * D}, float32, std::nullopt, stream),
       bfloat16, stream);
   const int64_t norm_pair_a = static_cast<int64_t>(
       omarchy::ComputeKernel::FastRopeNormPairBF16);
@@ -2618,6 +2618,78 @@ TEST_CASE("rope norm pair covers unequal heads and the kv window") {
   expect_bit_exact(wq_solo, wq_pair, stream);
   expect_bit_exact(keys_solo, keys_pair, stream);
   expect_bit_exact(values_solo, values_pair, stream);
+}
+
+// The pair kernel's Apple selection mirrors the solo fused dispatch:
+// D=128 rows at decode counts take the subgroup-tree build where the
+// part admits it (here forced by MLX_OMARCHY_NORM_APPLE_128); the shared
+// guard alone never serves 128. 32 q heads + 8 kv heads is the 4B
+// decode shape.
+TEST_CASE("rope norm pair D=128 picks the Apple build on admitted parts") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const auto& caps =
+      omarchy::get_command_encoder(stream).device().capabilities();
+  const bool subgroup_ready =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u;
+  const int D = 128;
+  array xq = astype(
+      random::normal(Shape{1, 32, 1, D}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array xk = astype(
+      random::normal(Shape{1, 8, 1, D}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array wq = astype(
+      random::normal(Shape{D}, float32, std::nullopt, stream), bfloat16,
+      stream);
+  array wk = astype(
+      random::normal(Shape{D}, float32, std::nullopt, stream), bfloat16,
+      stream);
+  array offset = array(17, int32);
+  auto run_pair = [&](const char* apple128) {
+    setenv("MLX_OMARCHY_FUSED_TRIO", "1", 1);
+    setenv("MLX_OMARCHY_ROPE_NORM_PAIR", "1", 1);
+    setenv("MLX_OMARCHY_NORM_APPLE_128", apple128, 1);
+    array qr = fast::rope_rms_norm(
+        xq, D, wq, 1e-5f, false, 10000.0f, 1.0f, offset, stream);
+    array kr = fast::rope_rms_norm(
+        xk, D, wk, 1e-5f, false, 10000.0f, 1.0f, offset, stream);
+    uint64_t before = counters().vk_compute_dispatches.load();
+    eval({qr, kr});
+    sync_stream(stream);
+    return std::make_tuple(
+        qr, kr, counters().vk_compute_dispatches.load() - before,
+        counters().last_dispatched_kernel.load());
+  };
+  eval({xq, xk, wq, wk, offset});
+  sync_stream(stream);
+  auto [qa, ka, na, last_a] = run_pair("1");
+  auto [qb, kb, nb, last_b] = run_pair("0");
+  unsetenv("MLX_OMARCHY_FUSED_TRIO");
+  unsetenv("MLX_OMARCHY_ROPE_NORM_PAIR");
+  unsetenv("MLX_OMARCHY_NORM_APPLE_128");
+  CHECK_EQ(na, 1);
+  CHECK_EQ(nb, 1);
+  const int64_t pair_apple = static_cast<int64_t>(
+      omarchy::ComputeKernel::FastRopeNormPairAppleBF16);
+  const int64_t pair_plain = static_cast<int64_t>(
+      omarchy::ComputeKernel::FastRopeNormPairBF16);
+  const int64_t pair_w64 = static_cast<int64_t>(
+      omarchy::ComputeKernel::FastRopeNormPairBF16W64);
+  if (subgroup_ready) {
+    CHECK_EQ(last_a, pair_apple);
+  } else {
+    CHECK((last_a == pair_plain || last_a == pair_w64));
+  }
+  CHECK((last_b == pair_plain || last_b == pair_w64));
+  expect_bit_exact(qa, qb, stream);
+  expect_bit_exact(ka, kb, stream);
 }
 
 // The planner decides per node from the node's own stream: in one eval

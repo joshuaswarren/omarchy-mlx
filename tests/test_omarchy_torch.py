@@ -879,6 +879,53 @@ class TestOmarchyTorchBackend(unittest.TestCase):
                 torch.allclose(got, ref.float(), atol=tol, rtol=tol),
                 (name, kw, float((got - ref.float()).abs().max())))
 
+    def test_bool_index_deferral(self):
+        """Q-67: a bool index tensor is a mask in aten, never 0/1 ints -
+        every index-family lowering must defer (NotImplementedError to the
+        torch fallback) rather than gather wrong positions."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        x = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+        xm = mx.array(x)
+        mask1 = torch.tensor([True, False, True])
+        mask2 = torch.tensor([True, False, True, False])
+
+        def raises(fn, *args):
+            try:
+                fn(*args)
+            except NotImplementedError:
+                return True
+            return False
+
+        # int-index family: defer on bool (aten itself rejects bool here, so
+        # the deferral also reproduces torch's own error path)
+        self.assertTrue(raises(ATEN_TABLE["index_select"], xm, 0, mask1))
+        self.assertTrue(raises(ATEN_TABLE["take"], xm, mask1))
+        self.assertTrue(raises(ATEN_TABLE["gather"], xm, 0, torch.tensor([[True, False]])))
+        self.assertTrue(raises(ATEN_TABLE["take_along_dim"], xm, torch.tensor([[True]]), 0))
+        self.assertTrue(raises(ATEN_TABLE["index"], xm, (mask1,)))
+        self.assertTrue(raises(ATEN_TABLE["index"], xm, (mask1, mask2[:3])))
+        self.assertTrue(raises(ATEN_TABLE["getitem"], xm, (mask1,)))
+        self.assertTrue(raises(ATEN_TABLE["embedding"], mx.array(torch.randn(8, 4)), mask1[:2]))
+        # masked_fill: a bool mask is handled (mask semantics, not an index)
+        got = ATEN_TABLE["masked_fill"](xm, mask2.unsqueeze(0).expand(3, -1), -1.0)
+        ref = torch.ops.aten.masked_fill(x, mask2.unsqueeze(0).expand(3, -1), -1.0)
+        self.assertTrue(np.array_equal(np.array(got), ref.numpy()))
+        # ...but a non-bool mask defers instead of silently astype'ing
+        self.assertTrue(raises(ATEN_TABLE["masked_fill"], xm,
+                               torch.tensor([1, 0, 1, 0], dtype=torch.int64)
+                               .unsqueeze(0).expand(3, -1), -1.0))
+        # the int paths still lower normally
+        got = ATEN_TABLE["index_select"](xm, 0, torch.tensor([0, 2]))
+        ref = torch.index_select(x, 0, torch.tensor([0, 2]))
+        self.assertTrue(np.array_equal(np.array(got), ref.numpy()))
+        got = ATEN_TABLE["index"](xm, (torch.tensor([0, 2]),))
+        ref = torch.ops.aten.index(x, (torch.tensor([0, 2]),))
+        self.assertTrue(np.array_equal(np.array(got), ref.numpy()))
     def test_mode_kthvalue_parity(self):
         """PT-PAIR-b: aten.mode + aten.kthvalue lower in the wheel
         backend — fp32/int64 value parity vs torch, and the index
@@ -1024,6 +1071,33 @@ class TestOmarchyTorchBackend(unittest.TestCase):
                         equal_nan=True))
 
 
+    def test_roll_parity(self):
+        """Q-58 (roll-flip): aten.roll lowers by explicit per-axis slice
+        pairs — numpy-exact vs torch CPU across scalar/sequence shifts,
+        scalar/sequence/negative dims, wrap-around, and the alignment
+        refusals torch itself raises (tuple shifts with dims=None,
+        length-mismatched shifts/dims)."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import _FUNC_SPECS
+
+        torch.manual_seed(0)
+        x = torch.randn(2, 3, 4)
+        x0 = torch.randn(4)
+        cases = [((1, 2), (1, 2)), (-1, -1), (2, None), ((2,), None), ((-2, 4), (-1, 0)), (5, 1)]
+        for shifts, dims in cases:
+            src = x if dims is not None else x0
+            ref = torch.roll(src, shifts) if dims is None else torch.roll(src, shifts, dims)
+            got = _FUNC_SPECS["roll"](mx.array(src.numpy()), shifts, dims)
+            self.assertTrue(np.array_equal(np.array(got), ref.numpy()),
+                            (shifts, dims))
+        for shifts, dims in [((0, 1, 2), None), (-3, (0, 2)), (5, (0, 1))]:
+            with self.assertRaises(ValueError):
+                _FUNC_SPECS["roll"](mx.array(x.numpy()), shifts, dims)
+
+
     def test_gradient_parity(self):
         """Q-71: aten.gradient lowers in the wheel backend -- uniform
         and per-dim spacing, dim int/list/None, edge_order 1|2, the
@@ -1068,6 +1142,7 @@ class TestOmarchyTorchBackend(unittest.TestCase):
                 self.assertTrue(
                     torch.allclose(gt, r_.float(), atol=1e-5, rtol=1e-5),
                     (kw, float((gt - r_.float()).abs().max())))
+
 
 
 
