@@ -1534,5 +1534,62 @@ class TestOmarchyTorchBackend(unittest.TestCase):
                             (name, kwargs, got, ref))
 
 
+    def test_rfft_irfft_parity(self):
+        """aten.fft_rfft/fft_irfft (PT-AU-b): the real<->complex
+        transforms in Parakeet mel-spectrograms lowered to
+        mx.fft.rfft/irfft with the n, dim and norm parameters. Parity vs
+        torch CPU on fp32, incl. an rfft->irfft round-trip."""
+        import mlx.core as mx
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(0)
+        np = __import__("numpy")
+
+        def to_mx(args):
+            return tuple(
+                mx.array(a.numpy()) if isinstance(a, torch.Tensor) else a
+                for a in args)
+
+        xr = torch.randn(2, 8)
+        cases = [
+            ("fft_rfft", torch.ops.aten.fft_rfft.default, (xr,), {}),
+            ("fft_rfft", torch.ops.aten.fft_rfft.default, (xr,), {"n": 16}),
+            ("fft_rfft", torch.ops.aten.fft_rfft.default, (xr,), {"n": 4}),
+            ("fft_rfft", torch.ops.aten.fft_rfft.default, (xr,),
+             {"dim": 0}),
+            ("fft_rfft", torch.ops.aten.fft_rfft.default, (xr,),
+             {"norm": "forward"}),
+            ("fft_rfft", torch.ops.aten.fft_rfft.default, (xr,),
+             {"norm": "ortho"}),
+        ]
+        for name, aten_fn, args, kwargs in cases:
+            ref = aten_fn(*args, **kwargs).numpy()
+            got = np.array(ATEN_TABLE[name](*to_mx(args), **kwargs))
+            self.assertEqual(got.shape, ref.shape, (name, kwargs))
+            self.assertTrue(np.allclose(got, ref, atol=1e-5, rtol=1e-5),
+                            (name, kwargs, got, ref))
+
+        # irfft on a real-complex spectrum: explicit n and the implicit
+        # 2*(m-1) default, both norms.
+        spec = torch.ops.aten.fft_rfft.default(xr).numpy()
+        for kwargs in ({}, {"n": 10}, {"n": 8, "norm": "forward"},
+                       {"norm": "ortho"}):
+            ref = torch.ops.aten.fft_irfft.default(
+                torch.from_numpy(spec), **kwargs).numpy()
+            got = np.array(ATEN_TABLE["fft_irfft"](
+                mx.array(spec), **kwargs))
+            self.assertEqual(got.shape, ref.shape, kwargs)
+            self.assertTrue(np.allclose(got, ref, atol=1e-5, rtol=1e-5),
+                            (kwargs, got, ref))
+
+        # round-trip: irfft(rfft(x)) == x at default length.
+        ref = xr.numpy()
+        got = np.array(ATEN_TABLE["fft_irfft"](
+            ATEN_TABLE["fft_rfft"](*to_mx((xr,)))))
+        self.assertTrue(np.allclose(got, ref, atol=1e-5, rtol=1e-5))
+
+
 if __name__ == "__main__":
     unittest.main()
