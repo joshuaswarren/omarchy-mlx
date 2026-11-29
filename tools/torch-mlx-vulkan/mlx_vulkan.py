@@ -2467,9 +2467,11 @@ def _logaddexp2(a, b):
     # max is already the answer - equal +infs would otherwise NaN on
     # |inf - inf|, equal -infs are -inf either way.
     a, b = _mx(a), _mx(b)
-    m = mx.maximum(a, b)
-    return mx.where(mx.isinf(m), m,
-                    m + mx.log1p(mx.exp2(-mx.abs(a - b))) / mx.log(2.0))
+    ln2 = math.log(2.0)
+    # Fold the base change into the stable natural-log form
+    # (log(e^{a·ln2} + e^{b·ln2}) / ln2); mx.exp2 does not exist in
+    # this mlx build.
+    return mx.logaddexp(a * ln2, b * ln2) / ln2
 
 def _logcumsumexp(a, dim=-1):
     # Stable cumulative logsumexp: shift by the row max over the finite
@@ -3699,6 +3701,25 @@ def _scatter_dup_count(idx, dim, self_shape):
     srt = mx.sort(out_flat)
     return int(mx.sum((srt[1:] == srt[:-1]).astype(mx.int32)))
 
+
+
+
+
+def _logspace(s, e, n=100, base=10.0, dtype=None, **k):
+    # aten.logspace(start, end, steps, base, dtype): float points base**x.
+    # An integral dtype truncates toward zero like any float -> int cast.
+    out = mx.power(float(base), mx.linspace(float(s), float(e), int(n)))
+    if dtype is None:
+        return out
+    if dtype not in _MX_DT:
+        return _raise(f"logspace dtype {dtype}")
+    return out.astype(_MX_DT[dtype])
+
+
+def _exp2(a):
+    # aten.exp2(input): 2^x elementwise.
+    a, f = _opmath_f32(a)
+    return mx.power(2.0, f).astype(a.dtype)
 def _lrelu(a, negative_slope=0.01):
     # aten.leaky_relu(input, negative_slope=0.01): max(0,x)+ns*min(0,x);
     # at x == 0 both arms give 0 so the where edge matches aten.
@@ -5901,10 +5922,18 @@ def _orthopoly(x, n, kind):
 
 
 def _logit(a, eps=None):
-    x = _mx(a).astype(mx.float32)
+    # aten.logit(input, eps=None): log(x/(1-x)); an eps argument clamps
+    # into [eps, 1-eps] first, with the bounds quantized into the input
+    # dtype (bf16 1-eps rounds back to 1.0, so x==1 stays NaN/inf like
+    # aten). Outside [0,1] unclamped aten gives NaN; log of a
+    # nonpositive ratio does the same here.
+    a, f = _opmath_f32(a)
     if eps is not None:
-        x = mx.minimum(mx.maximum(x, float(eps)), 1.0 - float(eps))
-    return mx.log(x / (1 - x)).astype(_mx(a).dtype)
+        lo = float(mx.array(float(eps)).astype(a.dtype).astype(mx.float32))
+        hi = float(mx.array(1.0 - float(eps)).astype(a.dtype)
+                   .astype(mx.float32))
+        f = mx.clip(f, lo, hi)
+    return mx.log(f / (1.0 - f)).astype(a.dtype)
 
 
 _LANCZOS_G = 7
@@ -6778,6 +6807,14 @@ _FUNC_SPECS = {
     "hypot": _hypot, "hypot_": _hypot,
     "logaddexp2": _logaddexp2,
     "logcumsumexp": _logcumsumexp,
+    # PT-AL-g: log/exp extras. logit clamps into [eps, 1-eps] when eps
+    # is given; logspace is base**linspace.
+    "log2": mx.log2, "log2_": mx.log2,
+    "log10": mx.log10, "log10_": mx.log10,
+    "logit": _logit, "logit_": _logit,
+    "logspace": _logspace,
+    "exp2": _exp2, "exp2_": _exp2,
+    "square": mx.square, "square_": mx.square,
     "xlogy": _xlogy, "xlog1py": _xlog1py,
     # aten registers torch.special.xlog1py as special_xlog1py
     "special_xlog1py": _xlog1py,
@@ -7223,6 +7260,7 @@ FUNC_TABLE_BY_NAME["col2im"] = _FUNC_SPECS["col2im"]
 
 # ops that produce arrays from scalars/shapes — lower even with no mx inputs
 _PRODUCERS = {"arange", "zeros", "ones", "full", "empty", "eye", "linspace",
+              "logspace",
               "tensor", "zeros_like", "ones_like", "full_like", "empty_like",
               "rand", "randn", "randint", "randperm", "new_zeros", "new_ones",
               "new_empty", "new_full", "scalar_tensor", "hann_window",
