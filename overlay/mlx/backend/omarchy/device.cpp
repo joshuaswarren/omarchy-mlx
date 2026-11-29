@@ -1108,6 +1108,24 @@ bool Runtime::init_impl() {
             p13.maxComputeWorkgroupSubgroups,
             32u,
             512u);
+    // Workgroup-size-general 32-pin admission (DEC-45): the largest
+    // workgroup a requiredSubgroupSize = 32 pipeline may launch, so
+    // gates can admit the pin for the exact lane count each 32-lane
+    // kernel was built for instead of hardcoding one size.
+    info.caps.subgroup_size_32_admitted_max_wg =
+        info.caps.required_subgroup_size != 0 &&
+                subgroup_size_admitted(
+                    f13.subgroupSizeControl == VK_TRUE,
+                    p13.requiredSubgroupSizeStages,
+                    p13.minSubgroupSize,
+                    p13.maxSubgroupSize,
+                    p13.maxComputeWorkgroupSubgroups,
+                    32u,
+                    32u)
+            ? static_cast<uint32_t>(std::min<uint64_t>(
+                  32ull * p13.maxComputeWorkgroupSubgroups,
+                  info.caps.max_compute_work_group_invocations))
+            : 0u;
     // 64-lane admission: the one-subgroup 16x16x16 coopmat builds run a
     // 64-wide wave, so a device whose native subgroup is narrower needs a
     // legal requiredSubgroupSize = 64 pin for the whole workgroup.
@@ -1242,8 +1260,32 @@ struct EnvCache {
 };
 thread_local EnvCache env_cache_;
 
+// True once this thread begins TLS teardown. The sentinel below is
+// odr-used in env_lookup after env_cache_, so on every thread that ever
+// caches it is constructed after env_cache_ and destructs first, raising
+// the flag: lookups from later TLS-dtor or atexit teardown bypass the
+// destroyed map and read environ, which stays valid until process exit
+// (observed: SIGSEGV in values.find from Device::teardown_vulkan's
+// MLX_OMARCHY_TEST_STAGING_FENCE_BUSY check under
+// Runtime::teardown_at_exit, running after __call_tls_dtors).
+bool& env_thread_exiting() {
+  static thread_local bool exiting = false;
+  return exiting;
+}
+struct EnvCacheExitSentinel {
+  ~EnvCacheExitSentinel() {
+    env_thread_exiting() = true;
+  }
+};
+thread_local EnvCacheExitSentinel env_cache_exit_sentinel_;
+
 const char* env_lookup(const char* name) {
-  if (env_cache_.epoch == 0) {
+  if (env_thread_exiting()) {
+    return std::getenv(name);
+  }
+  const bool fresh = env_cache_.epoch == 0;
+  (void)env_cache_exit_sentinel_;
+  if (fresh) {
     return std::getenv(name);
   }
   auto it = env_cache_.values.find(name);
@@ -1262,10 +1304,18 @@ const char* env_lookup(const char* name) {
 } // namespace
 
 void env_note_eval() {
+  if (env_thread_exiting()) {
+    return;
+  }
   ++env_cache_.epoch;
+  (void)env_cache_exit_sentinel_;
 }
 
 uint64_t env_epoch() {
+  if (env_thread_exiting()) {
+    return 0;
+  }
+  (void)env_cache_exit_sentinel_;
   return env_cache_.epoch;
 }
 
@@ -1939,7 +1989,8 @@ Device::Device(uint32_t physical_device_index) {
       hardware_caps_.subgroup_size_16_admitted,
       hardware_caps_.subgroup_size_32_admitted,
       hardware_caps_.subgroup_size_64_admitted,
-      hardware_caps_.subgroup_size_32_wide_admitted);
+      hardware_caps_.subgroup_size_32_wide_admitted,
+      hardware_caps_.subgroup_size_32_admitted_max_wg);
   completions_ = std::make_unique<CompletionDispatcher>(device_, this);
 }
 

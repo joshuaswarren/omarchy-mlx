@@ -24,6 +24,18 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
+#ifdef SDPA_QROPE
+// M2D-4 fold: this build computes fast_rope_norm's RMS norm and
+// rotation of the query inside the Q load (the host skips the
+// rope_rms_norm dispatch). The rope arithmetic is reproduced statement
+// for statement; see the Q load below. Width-128 rows only: the
+// composed chain runs the shared-memory reduction tree at row length
+// 128 on every part (apple_norm_shape_selected keeps the Apple norm
+// out of that width), so there is one build and it replays the tree.
+#extension GL_GOOGLE_include_directive : require
+#include "omarchy_trig.h"
+#endif
+
 #ifndef SPLIT_R
 #define SPLIT_R 4
 #endif
@@ -31,7 +43,7 @@
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer Query {
-  uint16_t values[];
+  uvec4 values[];
 } query_data;
 layout(set = 0, binding = 1, std430) readonly buffer Key {
   uvec4 values[];
@@ -42,6 +54,14 @@ layout(set = 0, binding = 2, std430) readonly buffer Value {
 layout(set = 0, binding = 3, std430) writeonly buffer Scratch {
   float values[];
 } scratch_data;
+#ifdef SDPA_QROPE
+layout(set = 0, binding = 4, std430) readonly buffer NormWeight {
+  uint values[];
+} norm_weight_data;
+layout(set = 0, binding = 5, std430) readonly buffer Offsets {
+  int values[];
+} offset_data;
+#endif
 
 layout(push_constant) uniform Params {
   uint count;
@@ -71,12 +91,48 @@ const uint D = 128u;
 const uint BK = 64u;
 const uint SUBGROUPS = 4u;
 
+// Shared-memory budget: s_p is aliased into s_q (dead once the scores are
+// read) and s_part into the head of s_o (dead once the merged scores are
+// taken), so the workgroup needs 512 + 2048 + 32 floats (~10.1 KB) instead
+// of 3360 (~13.4 KB). Both aliased uses are separated from the previous
+// reads of their host array by a barrier. SDPA_QROPE adds s_red (256
+// floats, ~1 KB) on top of that budget.
 shared float s_q[SPLIT_R * D];
-shared float s_p[SPLIT_R * BK];
-shared float s_part[2u * SPLIT_R * BK];
-shared float s_max[SPLIT_R * SUBGROUPS];
-shared float s_sum[SPLIT_R * SUBGROUPS];
+shared float s_max[SPLIT_R * 2u];
+shared float s_sum[SPLIT_R * 2u];
 shared float s_o[4u * SPLIT_R * D];
+
+#ifdef SDPA_QROPE
+// The rope norm's reduction state for all SPLIT_R rows at once: entry
+// r * 64 + d holds row r's post-first-level sum sq_r(d) + sq_r(d + 64).
+shared float s_red[4u * 64u];
+float rope_bf16(uint16_t bits) {
+  return uintBitsToFloat(uint(bits) << 16u);
+}
+float weight_bf16(uint index) {
+  uint word = norm_weight_data.values[index >> 1u];
+  uint bits = ((index & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+  return uintBitsToFloat(bits << 16u);
+}
+uint16_t q_load(uint e) {
+  // Element-indexed read of the uvec4-packed Q rows: the QROPE build
+  // shares this binding with the vectorized fill, which packs 8 bf16
+  // elements per uvec4.
+  uvec4 w = query_data.values[e >> 3u];
+  uint c = (e & 7u) >> 1u;
+  uint word = c == 0u ? w.x : c == 1u ? w.y : c == 2u ? w.z : w.w;
+  return uint16_t((e & 1u) == 0u ? (word & 0xffffu) : (word >> 16u));
+}
+uint bf16_round_bits(float value) {
+  uint bits = floatBitsToUint(value);
+  return isnan(value)
+      ? ((bits >> 16u) | 0x40u)
+      : ((bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u);
+}
+float rope_round(float value) {
+  return uintBitsToFloat(bf16_round_bits(value) << 16u);
+}
+#endif
 
 float bf16_load(uint16_t bits) {
   return uintBitsToFloat(uint(bits) << 16u);
@@ -90,12 +146,143 @@ void main() {
   uint nblocks = (k_len + BK - 1u) / BK;
   uint sg = gl_SubgroupID;
 
-  for (uint r = 0u; r < SPLIT_R; ++r) {
-    uint head = kv_head * SPLIT_R + r;
-    s_q[r * D + t] = params.alpha * bf16_load(
-        query_data.values[params.lhs_offset + head * params.shape[0] + t * params.shape[3]]);
+#ifdef SDPA_QROPE
+  // fast_rope_norm.comp at row length 128 reproduced in this kernel's
+  // layout. The rope kernel's shared tree squares one dim per lane and
+  // halves over strides 64..1; thread t < 64 holds dims {t, t + 64}, so
+  // s_red[t] = sq(t) + sq(t + 64) is the state after the tree's first
+  // (stride-64) step and strides 32..1 finish the same halving on the
+  // same pairs. The rotation pairs dim t with t + half_dims (the rope
+  // kernel's own pairing), so only threads below half_dims own a pair;
+  // passthrough dims [2 * half_dims, D) are copied raw. Push fields
+  // (all free in the split kernels): eps bits in operation, the rope
+  // scale bits in lhs_size, the freq exponent in beta, the rotation
+  // half dims in dims, the query row's time index in matrix_m, the
+  // offsets buffer offset in output_offset and the weight element
+  // offset in aux_size. Forward, non-traditional, non-passthrough only:
+  // the host refuses every other rope shape to the unfused route.
+  const float rope_eps = uintBitsToFloat(params.operation);
+  const float rope_scale = uintBitsToFloat(params.lhs_size);
+  const float position =
+      rope_scale * (float(params.matrix_m) + float(offset_data.values[params.output_offset]));
+  const uint half_dims = params.dims;
+  const uint w_off = params.aux_size;
+  // All four rows go through one tree pass so the norm's barriers are
+  // paid once per workgroup, not once per row: entry e = r * 64 + d of
+  // s_red holds row r's sq(d) + sq(d + 64); thread t owns entries t
+  // and t + 128. The add order inside each row is the rope kernel's
+  // own, so the replay stays bit for bit.
+  for (uint e = t; e < 4u * 64u; e += 128u) {
+    uint head = kv_head * SPLIT_R + (e >> 6u);
+    uint row_base = params.lhs_offset + head * params.shape[0];
+    uint d = e & 63u;
+    float value0 = rope_bf16(q_load(row_base + d * params.shape[3]));
+    float value1 = rope_bf16(q_load(row_base + (d + 64u) * params.shape[3]));
+    precise float sq0 = value0 * value0;
+    precise float sq1 = value1 * value1;
+    s_red[e] = sq0 + sq1;
   }
   barrier();
+  for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+    for (uint e = t; e < 4u * 64u; e += 128u) {
+      if ((e & 63u) < stride) {
+        s_red[e] += s_red[e + stride];
+      }
+    }
+    barrier();
+  }
+  // Same barrier placement as the rope kernel: the divide must not
+  // fold into the (value * norm) chain below.
+  barrier();
+  // Rotation pairs: entry e = r * 64 + d pairs row r's dim d with
+  // d + half_dims; threads with d >= half_dims idle here and cover the
+  // passthrough tail below.
+  for (uint e = t; e < 4u * 64u; e += 128u) {
+    uint r = e >> 6u;
+    uint d = e & 63u;
+    uint head = kv_head * SPLIT_R + r;
+    uint row_base = params.lhs_offset + head * params.shape[0];
+    float mean_square = s_red[r * 64u] / float(D);
+    precise float norm = inversesqrt(mean_square + rope_eps);
+    if (d < half_dims) {
+      uint idx0 = row_base + d * params.shape[3];
+      uint idx1 = row_base + (d + half_dims) * params.shape[3];
+      // Re-load the values instead of carrying the squared register:
+      // the rope kernel documents that the carried register lets NIR
+      // fold the multiplies into an ffma that drifts one bf16 ULP at
+      // the rounding tie line.
+      precise float re0 = rope_bf16(q_load(idx0));
+      precise float re1 = rope_bf16(q_load(idx1));
+      precise float weight0 = weight_bf16(w_off + d);
+      precise float weight1 = weight_bf16(w_off + d + half_dims);
+      precise float wn0 = weight0 * norm;
+      precise float wn1 = weight1 * norm;
+      float x1 = rope_round(re0 * wn0);
+      float x2 = rope_round(re1 * wn1);
+      // Half-split rotation, forward: this pair (x1 at dim d, x2 at
+      // dim d + half_dims) produces both rotated outputs.
+      float inv_freq = exp(-float(d) * params.beta);
+      float theta = position * inv_freq;
+      float cos_t = rope_round(omarchy_trig_cos(theta));
+      float sin_t = rope_round(omarchy_trig_sin(theta));
+      float xa = rope_round(x1 * cos_t);
+      float xb = rope_round(x2 * sin_t);
+      float xc = rope_round(x1 * sin_t);
+      float xd = rope_round(x2 * cos_t);
+      float rotated0 = xa - xb;
+      float rotated1 = xc + xd;
+      // The unfused route stores the rotation as bf16 and this kernel
+      // reloads it, so round through the same bf16 bits before the
+      // scale.
+      s_q[r * D + d] = params.alpha *
+          uintBitsToFloat(bf16_round_bits(rotated0) << 16u);
+      s_q[r * D + d + half_dims] = params.alpha *
+          uintBitsToFloat(bf16_round_bits(rotated1) << 16u);
+    }
+    // Passthrough dims [2 * half_dims, D): the unfused rope stores the
+    // input bits unchanged, so the reload reproduces them. Empty when
+    // dims == 128 (full rotary).
+    uint pd = d + 2u * half_dims;
+    if (pd < D) {
+      s_q[r * D + pd] = params.alpha * rope_bf16(
+          q_load(row_base + pd * params.shape[3]));
+    }
+  }
+  // The e-loop's 64 slots per row only reach pd < 2 * half_dims + 64;
+  // cover any deeper tail per row. No iterations run at dims == 128.
+  for (uint r = 0u; r < SPLIT_R; ++r) {
+    uint head = kv_head * SPLIT_R + r;
+    uint row_base = params.lhs_offset + head * params.shape[0];
+    for (uint pd = 2u * half_dims + 64u + t; pd < D; pd += 128u) {
+      s_q[r * D + pd] = params.alpha * rope_bf16(
+          q_load(row_base + pd * params.shape[3]));
+    }
+  }
+  barrier();
+#else
+  // Vectorized Q fill: 4 heads x 128 dims = 64 uvec4 loads; threads 0-63
+  // each store 8 scaled floats. Needs the query element offset and head
+  // stride multiples of 8 (guarded in primitives.cpp).
+  if (t < 64u) {
+    uint r = t >> 4u;
+    uint head = kv_head * SPLIT_R + r;
+    uvec4 w = query_data.values[
+        (params.lhs_offset + head * params.shape[0] + (t & 15u) * 8u) >> 3u];
+    float kf[8];
+    kf[0] = uintBitsToFloat(w.x << 16u);
+    kf[1] = uintBitsToFloat(w.x & 0xffff0000u);
+    kf[2] = uintBitsToFloat(w.y << 16u);
+    kf[3] = uintBitsToFloat(w.y & 0xffff0000u);
+    kf[4] = uintBitsToFloat(w.z << 16u);
+    kf[5] = uintBitsToFloat(w.z & 0xffff0000u);
+    kf[6] = uintBitsToFloat(w.w << 16u);
+    kf[7] = uintBitsToFloat(w.w & 0xffff0000u);
+    for (uint i = 0u; i < 8u; ++i) {
+      s_q[r * D + (t & 15u) * 8u + i] = params.alpha * kf[i];
+    }
+  }
+  barrier();
+#endif
 
   uint kt = t & 63u;
   uint half_id = t >> 6u;
@@ -126,29 +313,31 @@ void main() {
     }
   }
   for (uint r = 0u; r < SPLIT_R; ++r) {
-    s_part[(half_id * SPLIT_R + r) * BK + kt] = score[r];
+    s_o[(half_id * SPLIT_R + r) * BK + kt] = score[r];
   }
   barrier();
   for (uint r = 0u; r < SPLIT_R; ++r) {
-    score[r] = valid ? s_part[r * BK + kt] + s_part[(SPLIT_R + r) * BK + kt] : uintBitsToFloat(0xff800000u);
+    score[r] = valid ? s_o[r * BK + kt] + s_o[(SPLIT_R + r) * BK + kt] : uintBitsToFloat(0xff800000u);
   }
 
   for (uint r = 0u; r < SPLIT_R; ++r) {
     float m = subgroupMax(score[r]);
-    if (gl_SubgroupInvocationID == 0u) {
-      s_max[r * SUBGROUPS + sg] = m;
+    if (gl_SubgroupInvocationID == 0u && sg < 2u) {
+      s_max[r * 2u + sg] = m;
     }
   }
   barrier();
   float block_max[SPLIT_R];
   for (uint r = 0u; r < SPLIT_R; ++r) {
-    float m = max(s_max[r * SUBGROUPS], s_max[r * SUBGROUPS + 1u]);
+    float m = max(s_max[r * 2u], s_max[r * 2u + 1u]);
     block_max[r] = m;
     float p = valid ? exp(score[r] - m) : 0.0;
-    s_p[r * BK + kt] = p;
+    // s_p is aliased into s_q: every read of s_q finished before the
+    // barrier above, so the first 256 slots are free to reuse.
+    s_q[r * BK + kt] = p;
     float ps = subgroupAdd(p);
-    if (gl_SubgroupInvocationID == 0u) {
-      s_sum[r * SUBGROUPS + sg] = ps;
+    if (gl_SubgroupInvocationID == 0u && sg < 2u) {
+      s_sum[r * 2u + sg] = ps;
     }
   }
   barrier();
@@ -176,7 +365,7 @@ void main() {
       float v2 = uintBitsToFloat(w[i].y << 16u);
       float v3 = uintBitsToFloat(w[i].y & 0xffff0000u);
       for (uint r = 0u; r < SPLIT_R; ++r) {
-        float p = s_p[r * BK + key0 + i];
+        float p = s_q[r * BK + key0 + i];
         o[r * 4u + 0u] += p * v0;
         o[r * 4u + 1u] += p * v1;
         o[r * 4u + 2u] += p * v2;
@@ -191,7 +380,7 @@ void main() {
     float v2 = uintBitsToFloat(w.y << 16u);
     float v3 = uintBitsToFloat(w.y & 0xffff0000u);
     for (uint r = 0u; r < SPLIT_R; ++r) {
-      float p = s_p[r * BK + key0];
+      float p = s_q[r * BK + key0];
       o[r * 4u + 0u] += p * v0;
       o[r * 4u + 1u] += p * v1;
       o[r * 4u + 2u] += p * v2;
@@ -210,7 +399,7 @@ void main() {
     uint base = (head * nblocks + block) * (D + 4u);
     if (t == 0u) {
       scratch_data.values[base + D] = block_max[r];
-      scratch_data.values[base + D + 1u] = s_sum[r * SUBGROUPS] + s_sum[r * SUBGROUPS + 1u];
+      scratch_data.values[base + D + 1u] = s_sum[r * 2u] + s_sum[r * 2u + 1u];
     }
     float total = s_o[r * D + t] + s_o[(SPLIT_R + r) * D + t] + s_o[(2u * SPLIT_R + r) * D + t] + s_o[(3u * SPLIT_R + r) * D + t];
     scratch_data.values[base + t] = total;

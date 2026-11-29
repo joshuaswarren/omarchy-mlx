@@ -811,10 +811,10 @@ TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal ro
   const auto& cf_caps =
       omarchy::get_command_encoder(stream).device().capabilities();
   // Two flash routes share the MLX_OMARCHY_SDPA_CAUSAL_FLASH env: the
-  // 8x8x8 wave32 kernel (k_len % 8, any query tail) and the 16x16x16
-  // wave64 twin (q_len % 16 and k_len % 16; the shader backs the last
-  // workgroup up a full tile). Eligibility is per-route so the dispatch
-  // checks below hold on either part.
+  // 8x8x8 wave32 kernel (k_len % 8 == 0, or any k_len on G13C via the hoisted tail twins)
+  // and the 16x16x16 wave64 twin (q_len % 16 and k_len % 16; the shader backs
+  // the last workgroup up a full tile). Eligibility is per-route so the
+  // dispatch checks below hold on either part.
   const bool cf8 = cf_caps.cooperative_matrix_bf16_8 &&
       cf_caps.subgroup_size == 32u;
   // Mirror the runtime's rule in primitives.cpp: the 16x16x16 route
@@ -833,6 +833,9 @@ TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal ro
       cf_caps.max_compute_work_group_size[0] >= 64u &&
       cf_caps.max_compute_shared_memory_size >= 6144u;
   const bool flash_engages = cf8 || cf16;
+  // The hoisted-tail twins (k_len % 8 != 0) default on only where measured:
+  // G13C. MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL=1 forces them on any 8x8 part.
+  const bool cf_tail = cf_caps.device_name.find("G13C") != std::string::npos;
   struct Case {
     int heads;
     int kv_heads;
@@ -841,14 +844,19 @@ TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal ro
   };
   const Case cases[] = {
       {8, 8, 64, 64},
+      {8, 2, 65, 65},   // ragged k_len % 8 == 1 (hoisted partial tail)
+      {8, 2, 71, 71},   // ragged k_len % 8 == 7 (hoisted partial tail)
       {8, 2, 72, 72},
       {8, 1, 128, 128},
+      {8, 2, 100, 199}, // q_len < k_len offset, ragged q tile and ragged k tail
       {8, 2, 100, 200}, // q_len < k_len offset, ragged q tile
       {8, 8, 96, 512},
+      {8, 2, 511, 511}, // mlx-lm ctx=512 prefill (prompt[:-1], k_len % 8 == 7)
       {4, 1, 130, 1000}, // offset 870, tail key block
       {8, 2, 512, 512},
       {8, 1, 1000, 1000},
       {8, 8, 1024, 1024},
+      {2, 1, 2047, 2047}, // mlx-lm ctx=2048 prefill (prompt[:-1], k_len % 8 == 7)
       {2, 1, 2048, 2048},
   };
   for (bool outlier : {false, true}) {
@@ -886,7 +894,7 @@ TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal ro
       // terms stay mandatory, so a flash dispatch is expected exactly
       // when the case satisfies the engaging route's alignment contract.
       const bool eligible =
-          (cf8 && c.lk % 8 == 0 && c.lq >= 64) ||
+          (cf8 && (c.lk % 8 == 0 || cf_tail) && c.lq >= 64) ||
           (cf16 && c.lq % 16 == 0 && c.lk % 16 == 0);
       CAPTURE(outlier);
       CAPTURE(c.heads);

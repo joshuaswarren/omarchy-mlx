@@ -46,6 +46,18 @@ set_tests_properties(omarchy_exit_teardown_tests PROPERTIES
     ENVIRONMENT "MLX_OMARCHY_ALLOW_NON_APPLE=1"
     TIMEOUT 300)
 
+add_executable(omarchy_thread_exit_teardown_tests test_thread_exit_teardown.cpp)
+target_link_libraries(omarchy_thread_exit_teardown_tests PRIVATE mlx)
+target_compile_options(omarchy_thread_exit_teardown_tests PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_thread_exit_teardown_tests PRIVATE ${SANITIZER_LINK_FLAGS})
+add_test(NAME omarchy_thread_exit_teardown_tests COMMAND omarchy_thread_exit_teardown_tests)
+# Same teardown class as the exit test: the failing path is a signal at
+# thread exit, so the standalone process is the assertion and a wedged
+# join must fail, not hang.
+set_tests_properties(omarchy_thread_exit_teardown_tests PROPERTIES
+    ENVIRONMENT "MLX_OMARCHY_ALLOW_NON_APPLE=1"
+    TIMEOUT 300)
+
 add_executable(omarchy_runtime_tests
                ${CMAKE_CURRENT_SOURCE_DIR}/test_runtime.cpp)
 target_link_libraries(omarchy_runtime_tests PRIVATE mlx doctest)
@@ -907,7 +919,12 @@ foreach(_capsim_profile IN ITEMS
             m1-g13-legacy
             workgroup-256
             workgroup-128
-            nvidia-c16-coopmat)
+            m3-g15g
+            m3-pro-g15s
+            m3-max-g15c
+            nvidia-c16-coopmat
+            radv-rdna-subgroup64-pin32
+            rdna4-radv-coopmat16)
   add_test(NAME omarchy_capability_sim_tests/${_capsim_profile}
            COMMAND omarchy_capability_sim_tests ${_capsim_profile})
   set_tests_properties(omarchy_capability_sim_tests/${_capsim_profile}

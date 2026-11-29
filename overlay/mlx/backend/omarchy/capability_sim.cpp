@@ -174,6 +174,54 @@ const SimulationProfile kProfiles[] = {
         "Apple M6 (G18G B1)",
     },
     {
+        "m3-g15g",
+        "honeykrisp_fork",
+        "Apple M3 (G15G) device name over the runtime capability set: "
+        "the qmm prefill core-count table reads 10 (apple_gpu_cores); "
+        "Borealis parts carry no cooperative matrix",
+        -1,
+        0,
+        kAllSubgroupOps,
+        0,
+        0,
+        0,
+        0,
+        -1,
+        "Apple M3 (G15G B1)",
+    },
+    {
+        "m3-pro-g15s",
+        "honeykrisp_fork",
+        "Apple M3 Pro (G15S) device name over the runtime capability "
+        "set: apple_gpu_cores reads the 18-core top bin; no cooperative "
+        "matrix on Borealis",
+        -1,
+        0,
+        kAllSubgroupOps,
+        0,
+        0,
+        0,
+        0,
+        -1,
+        "Apple M3 Pro (G15S B1)",
+    },
+    {
+        "m3-max-g15c",
+        "honeykrisp_fork",
+        "Apple M3 Max (G15C) device name over the runtime capability "
+        "set: apple_gpu_cores reads the 40-core top bin; no cooperative "
+        "matrix on Borealis",
+        -1,
+        0,
+        kAllSubgroupOps,
+        0,
+        0,
+        0,
+        0,
+        -1,
+        "Apple M3 Max (G15C B1)",
+    },
+    {
         "nvidia-c16-coopmat",
         "nvidia_proprietary",
         "NVIDIA-proprietary coopmat list: no same-operand 8x8x8 shapes, "
@@ -193,6 +241,33 @@ const SimulationProfile kProfiles[] = {
         1,
     },
     {
+        // RDNA 4 RADV (RX 9070, GFX1201): native wave64 subgroup, no
+        // same-operand 8x8x8 shapes, the 16x16x16 subgroup shapes the
+        // wave64 QMM prefill coopmat16 route emits (fp16 operand plus
+        // the bf16-operand twin where hardware truth enabled the bf16
+        // extension). subgroup_size 64 satisfies the gate's
+        // wave64_capable clause directly; a wave32-native part that
+        // admits pinning 64 would use the subgroup_size_64_admitted
+        // axis instead (DEC-15).
+        "rdna4-radv-coopmat16",
+        "radeonsi-radv",
+        "RDNA 4 RADV (GFX1201/RX 9070): wave64 subgroup, no fp32 8x8x8 "
+        "coopmat, the 16x16x16 fp16/bf16-operand subgroup shapes the "
+        "wave64 QmmPrefillCoopmatBF16x16 route requires, full op mask",
+        64,
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+            VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+            VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT,
+        kAllSubgroupOps,
+        0,
+        0,
+        0,
+        0,
+        -1,
+        "AMD Radeon RX 9070 (RADV GFX1201)",
+        1,
+    },
+    {
         "min-storage-buffer-range",
         "other",
         "Vulkan-minimum storage-buffer binding: maxStorageBufferRange "
@@ -209,6 +284,30 @@ const SimulationProfile kProfiles[] = {
         nullptr,
         -1,
         134217728ull,
+    },
+    {
+        "radv-rdna-subgroup64-pin32",
+        "radv",
+        "RADV/RDNA-class discrete GPU: native subgroup size 64 with the "
+        "full op mask, the 16x16x16 fp16 coopmat shape advertised, and a "
+        "legal requiredSubgroupSize = 32 pin for workgroups up to 1024 "
+        "lanes (maxComputeWorkgroupSubgroups = 32). DEC-45 admission "
+        "set: the 32-lane QMV/ResNorm/SwiGLU/*NormApple/Coopmat16 "
+        "routes open under the pin",
+        64,
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+            VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+            VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT,
+        kAllSubgroupOps,
+        0,
+        0,
+        0,
+        0,
+        -1,
+        "AMD Radeon RX 9070",
+        1,
+        0,
+        1024,
     },
 };
 
@@ -277,6 +376,13 @@ CapabilityReport apply(const CapabilityReport& hw, const SimulationProfile& prof
     // the QMV/norm gates fall back deterministically instead of depending
     // on what the host hardware could pin.
     caps.subgroup_size_32_wide_admitted = false;
+    // DEC-45: same carry-over rule for the workgroup-general pin bound —
+    // a profile sets it explicitly through subgroup_pin32_max_wg.
+    caps.subgroup_size_32_admitted_max_wg = 0;
+  }
+  if (profile.subgroup_size_64_admitted >= 0) {
+    caps.subgroup_size_64_admitted =
+        profile.subgroup_size_64_admitted != 0;
   }
   caps.subgroup_operations =
       (caps.subgroup_operations | profile.subgroup_ops_mask_or) &
@@ -378,6 +484,10 @@ CapabilityReport apply(const CapabilityReport& hw, const SimulationProfile& prof
   }
   if (profile.max_storage_buffer_range != 0) {
     caps.max_storage_buffer_range = profile.max_storage_buffer_range;
+  }
+  if (profile.subgroup_pin32_max_wg >= 0) {
+    caps.subgroup_size_32_admitted_max_wg =
+        static_cast<uint32_t>(profile.subgroup_pin32_max_wg);
   }
   caps.simulated = true;
   caps.simulation_profile = profile.name;

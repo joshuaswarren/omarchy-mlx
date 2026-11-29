@@ -127,6 +127,12 @@ struct QmmWideCaps {
   // wave64) then runs the same 32-lane kernels through the pin in
   // ComputeRuntime::create_pipeline.
   bool subgroup_size_32_wide_admitted{false};
+  // caps.subgroup_pin32_max_wg: largest workgroup lane-count
+  // this device can run pinned at requiredSubgroupSize = 32, 0 when it
+  // cannot pin 32 at all. Admits the 32-lane geometries on parts whose
+  // native subgroup is not 32 (RADV 64, ANV 16) at each kernel's own
+  // workgroup bound, below the 512-wide admission check.
+  uint32_t subgroup_pin32_max_wg{0};
 };
 
 inline bool supports_qmm_2x16(const QmmWideCaps& caps) {
@@ -152,7 +158,8 @@ inline bool select_qmm_wide_2x16(
   // activations. Any other part that meets the probe gets 2x16.
   if (device_name.find("G13G") != std::string_view::npos ||
       device_name.find("G13C") != std::string_view::npos ||
-      device_name.find("G14C") != std::string_view::npos) {
+      device_name.find("G14C") != std::string_view::npos ||
+      device_name.find("G18G") != std::string_view::npos) {
     return false;
   }
   if (physical_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
@@ -164,11 +171,15 @@ inline bool select_qmm_wide_2x16(
 // Pure capability check for the 2x8w2 Qmm decode workgroup geometry
 // (SLOTS_PER_GROUP=8, 32-lane subgroups -> 256 threads along local_size_x).
 // The kernels assume subgroupSize == 32 (see shaders/qmm_vec.comp): a
-// device reporting subgroup_size == 64 takes this path only when the
-// hardware report admitted a requiredSubgroupSize = 32 pin, which
-// ComputeRuntime::create_pipeline then sets on every QMV/norm pipeline.
+// device reporting a different native size (64 on RADV, 16 on ANV)
+// takes this path only when the hardware report admitted a
+// requiredSubgroupSize = 32 pin for the 256-lane workgroup — either the
+// DEC-18 wide admission (512) or the exact 256 bound
+// (subgroup_pin32_max_wg) — which ComputeRuntime::create_pipeline then
+// sets on every QMV/norm pipeline.
 inline bool supports_qmm_2x8w2(const QmmWideCaps& caps) {
-  return (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted) &&
+  return (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+          caps.subgroup_pin32_max_wg >= 256u) &&
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
       caps.max_workgroup_invocations >= 256u &&
       caps.max_workgroup_size_x >= 256u;
@@ -181,7 +192,8 @@ inline bool supports_qmm_2x8w2(const QmmWideCaps& caps) {
 inline bool select_qmm_apple_2x8w2(std::string_view device_name) {
   return device_name.find("G13G") != std::string_view::npos ||
       device_name.find("G13C") != std::string_view::npos ||
-      device_name.find("G14C") != std::string_view::npos;
+      device_name.find("G14C") != std::string_view::npos ||
+      device_name.find("G18G") != std::string_view::npos;
 }
 
 // Default 2x8w2 selection when MLX_OMARCHY_QMM_GEOM is unset. The capability
@@ -236,12 +248,21 @@ inline const char* select_default_qmm_geometry_name(
 // instead of the full ALL_COMMANDS one (encoder.cpp record_dispatch_barrier).
 // Default on for discrete GPUs: on the RTX 5060 Ti Qwen3-4B decode went from
 // 98.76 to 124.22 tok/s with identical ids. Apple chips keep the full barrier
-// until their own A/B. setting: MLX_OMARCHY_COMPUTE_BARRIER 0/1, or -1 unset.
-inline bool select_compute_barrier(VkPhysicalDeviceType physical_type, int setting) {
+// until their own A/B — G18G (Apple M6) takes the route pending its staged
+// 5-pair ABBA (DEC-14): the part has no preamble path, so every dispatch
+// DMAs uniform data at launch on top of the barrier, and the M6 decode runs
+// hundreds of dispatches per token. Other Apple chips stay on the full
+// barrier until their own A/B. setting: MLX_OMARCHY_COMPUTE_BARRIER 0/1, or
+// -1 unset.
+inline bool select_compute_barrier(
+    std::string_view device_name,
+    VkPhysicalDeviceType physical_type,
+    int setting) {
   if (setting >= 0) {
     return setting == 1;
   }
-  return physical_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+  return physical_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
+      device_name.find("G18G") != std::string_view::npos;
 }
 
 // Pure host/device coherence state machine for one device-local buffer.
