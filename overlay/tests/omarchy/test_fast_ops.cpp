@@ -4313,7 +4313,7 @@ TEST_CASE("norm apple 128 part rule") {
   CHECK(omarchy::norm_apple_128_default_part("Apple M1 (G13G B1)"));
   CHECK(!omarchy::norm_apple_128_default_part("Apple M4 (G16G B1)"));
   CHECK(!omarchy::norm_apple_128_default_part("Apple M5 Max (G17C B1)"));
-  CHECK(!omarchy::norm_apple_128_default_part("Apple M6 (G18G B1)"));
+  CHECK(omarchy::norm_apple_128_default_part("Apple M6 (G18G B1)"));
   CHECK(!omarchy::norm_apple_128_default_part(""));
   // DEC-18: discrete GPUs admit the 128-wide rope+norm build by
   // capability; non-discrete parts outside the measured list still
