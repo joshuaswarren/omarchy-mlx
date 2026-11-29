@@ -1,0 +1,14 @@
+THERMAL 09:13:38 start
+=== pair 1 arm OLD (09:13:38)
+decode 2b ctx=512 ntok=64: 48.64 tok/s (ids=1 unique)
+=== pair 1 arm NEW (09:14:22)
+decode 2b ctx=512 ntok=64: 48.26 tok/s (ids=1 unique)
+=== pair 2 arm OLD (09:15:04)
+decode 2b ctx=512 ntok=64: 47.79 tok/s (ids=1 unique)
+=== pair 2 arm NEW (09:15:46)
+decode 2b ctx=512 ntok=64: 48.81 tok/s (ids=1 unique)
+=== pair 3 arm OLD (09:16:27)
+decode 2b ctx=512 ntok=64: 48.49 tok/s (ids=1 unique)
+=== pair 3 arm NEW (09:17:09)
+decode 2b ctx=512 ntok=64: 48.85 tok/s (ids=1 unique)
+G706-ABBA-DONE

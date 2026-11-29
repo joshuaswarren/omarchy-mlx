@@ -643,9 +643,14 @@ def test_activation_backwards():
     # decompose to unsqueeze/expand/div (already lowered); leaky_relu and
     # hardtanh forwards are not lowered, so their backwards are out of scope.
     rng = np.random.RandomState(7)
-    # wide spread crossing every piecewise boundary (+-3, 0, threshold 20)
+    # wide spread crossing every piecewise boundary (+-3, 0, threshold 20).
+    # The boundary probes sit 1e-4 INSIDE each band, not on the exact +-3:
+    # torch's own hardswish_backward is shape-inconsistent there (the
+    # small-tensor scalar path gives 1.0*grad at +3, the vectorized path
+    # gives 1.5*grad), so the exact value is ambiguous in torch itself and
+    # no single convention can match both its kernels.
     x = rng.randn(4, 12).astype(np.float32) * 8.0
-    x[0, :4] = [-3.0, -2.999, 3.0, 2.999]
+    x[0, :4] = [-3.0001, -2.9999, 2.9999, 3.0001]
     dy = rng.randn(4, 12).astype(np.float32)
 
     def autograd_grad(fn, x, dy):
@@ -671,8 +676,14 @@ def test_activation_backwards():
         mx.array(dy), 0.5, 1, 2.0, False, mx.array(x))
     assert np.abs(_np(got) - ref).max() < 1e-4
 
-    # hardswish_backward: inclusive boundaries at +-3
-    ref = autograd_grad(torch.nn.functional.hardswish, x, dy)
+    # hardswish_backward: band boundaries probed just inside. The reference
+    # is the direct aten node on the same shape, not autograd through the
+    # composite: hardswish is non-differentiable at exactly +-3 and torch's
+    # own kernels disagree there (scalar 1.0*grad vs vectorized 1.5*grad at
+    # +3), so exact-boundary values cannot referee anything — near-boundary
+    # values pin the band edges unambiguously. aot_autograd emits the node.
+    ref = torch.ops.aten.hardswish_backward.default(
+        torch.tensor(dy), torch.tensor(x)).numpy()
     got = mlx_vulkan.ATEN_TABLE["hardswish_backward"](mx.array(dy), mx.array(x))
     assert np.abs(_np(got) - ref).max() < 1e-5
 
@@ -3871,7 +3882,14 @@ def test_sign_copysign_extras():
         assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
         got = torch.as_tensor(out)
         assert got.dtype == ref.dtype, (str(target), got.dtype, ref.dtype)
-        assert np.allclose(got.float().numpy(), ref.float().numpy(),
+        g_np, r_np = got.float().numpy(), ref.float().numpy()
+        if fam == "sgn" and torch.is_tensor(ins[0]):
+            # The row's aten contract is sgn(NaN)=NaN; this torch build
+            # returns 0.0 at input-NaN positions — compare the finite
+            # input positions only (same quirk nan_inf_sign_family masks).
+            keep = ~np.isnan(ins[0].float().numpy())
+            g_np, r_np = g_np[keep], r_np[keep]
+        assert np.allclose(g_np, r_np,
                            atol=1e-5, equal_nan=True), (str(target), got, ref)
     # frexp returns a tuple — compare each side
     refm, refe = torch.ops.aten.frexp.Tensor(xs)
@@ -4166,6 +4184,44 @@ def test_order_stats():
           torch.ops.aten.cumprod(x, 1), name="cumprod")
     close(run_aten(torch.ops.aten.logcumsumexp.default, (x,), {"dim": 1}),
           torch.ops.aten.logcumsumexp(x, 1), name="logcumsumexp")
+
+    # Q-12: reverse scanned reductions via flip+scan+flip - the in-model
+    # composition for right-to-left scans. Each leg scans the flipped input
+    # through the same forward kernel (no CPU fallback) and must land
+    # exactly on numpy's independent reverse accumulation read back.
+    xr = torch.tensor(rng.randn(3, 7).astype(np.float32))
+    rev_refs = {
+        "cumsum": lambda t: np.cumsum(t[:, ::-1], axis=-1)[:, ::-1],
+        "cumprod": lambda t: np.cumprod(t[:, ::-1], axis=-1)[:, ::-1],
+    }
+    for name, aten_op in [("cumsum", torch.ops.aten.cumsum.default),
+                          ("cumprod", torch.ops.aten.cumprod.default)]:
+        flipped = torch.flip(xr, [1])
+        got = run_aten(aten_op, (flipped,), {"dim": 1})
+        back = torch.flip(torch.from_numpy(np.array(got)), [1])
+        assert np.allclose(back.numpy(), rev_refs[name](xr.numpy()),
+                           atol=1e-5), name
+    # cummax/cummin reverse: values exact vs numpy's reverse accumulate; the
+    # returned index must point at a position within the scanned suffix that
+    # holds the returned value (the contract torch pins for cum indices).
+    for name, scan_fn, red in [("cummax", mx.cummax, np.maximum),
+                               ("cummin", mx.cummin, np.minimum)]:
+        flipped = torch.flip(xr, [1])
+        vals, idxs = run_aten(getattr(torch.ops.aten, name).default,
+                              (flipped,), {"dim": 1})
+        vb = torch.flip(torch.from_numpy(np.array(vals)), [1]).numpy()
+        # the scan ran on the flipped input: its index tensor is the flipped-
+        # coords position sequence. Original position for output i is
+        # (n - 1) - idx_flipped[n - 1 - i] - reverse the sequence AND map.
+        n = xr.shape[1]
+        ib = (n - 1) - np.array(idxs).astype(np.int64)[:, ::-1]
+        acc = np.maximum.accumulate(xr.numpy()[:, ::-1], axis=-1)[:, ::-1] \
+            if name == "cummax" \
+            else np.minimum.accumulate(xr.numpy()[:, ::-1], axis=-1)[:, ::-1]
+        assert np.allclose(vb, red(acc, xr.numpy()), atol=1e-5), name
+        held = np.take_along_axis(xr.numpy(), ib, axis=-1)
+        assert np.allclose(held, vb, atol=1e-5), (name, "idx holds value")
+    print("reverse flip+scan PASS")
 
     seq = torch.tensor([1., 2., 3., 3., 5.])
     vals = torch.tensor([0., 1., 1.5, 3., 9.])
@@ -4829,6 +4885,66 @@ def test_q71_dtype_guard():
     except RuntimeError as exc:
         assert "dtype" in str(exc), exc
     print("test_q71_dtype_guard PASS")
+def test_math_extras():
+    # Math-extras family: ger/inner contract the last dims via reshape +
+    # matmul, kron/tensordot/cartesian_prod are pure broadcast products,
+    # trapz/cumulative_trapezoid share the take-based segment kernel, and
+    # nextafter walks one ulp via the ordered-int float32 bit trick.
+    torch.manual_seed(0)
+    x23 = torch.randn(2, 3)
+    x34 = torch.randn(3, 4)
+    x234 = torch.randn(2, 3, 4)
+    v4 = torch.randn(4)
+    v5 = torch.randn(5)
+    cases = [
+        (torch.ops.aten.ger.default, (v4, v5), {}, "ger"),
+        (torch.ops.aten.inner.default, (x23, x34[:, :3]), {}, "inner"),
+        (torch.ops.aten.inner.default, (x234, torch.randn(2, 5, 4)), {}, "inner"),
+        (torch.ops.aten.vander.default, (v4,), {}, "vander"),
+        (torch.ops.aten.vander.default, (v4,), {"N": 3, "increasing": True}, "vander"),
+        (torch.ops.aten.kron.default, (x23, x34[:2, :2]), {}, "kron"),
+        (torch.ops.aten.kron.default, (v4, x23), {}, "kron"),
+        (torch.ops.aten.deg2rad.default, (x23,), {}, "deg2rad"),
+        (torch.ops.aten.rad2deg.default, (x23,), {}, "rad2deg"),
+        (torch.ops.aten.ldexp.Tensor, (x23, torch.randint(-3, 4, (2, 3))), {}, "ldexp"),
+        (torch.ops.aten.cartesian_prod.default, ([v4[:3], v5[:2], v4[:4]],), {}, "cartesian_prod"),
+        (torch.ops.aten.renorm.default, (x23,), {"p": 2.0, "dim": 0, "maxnorm": 1.0}, "renorm"),
+        (torch.ops.aten.renorm.default, (x234,), {"p": 1.0, "dim": 1, "maxnorm": 2.0}, "renorm"),
+        (torch.ops.aten.trapz.dx, (x23,), {"dx": 0.5, "dim": 1}, "trapz"),
+        (torch.ops.aten.trapz.x, (x23, v4[:3]), {"dim": 1}, "trapz"),
+        (torch.ops.aten.cumulative_trapezoid.dx, (x23,), {"dx": 2.0, "dim": 1}, "cumulative_trapezoid"),
+        (torch.ops.aten.tensordot.default, (x234, x34), {"dims_self": [1, 2], "dims_other": [0, 1]}, "tensordot"),
+        (torch.ops.aten.tensordot.default, (x23, x34), {"dims_self": [1], "dims_other": [0]}, "tensordot"),
+        (torch.ops.aten.nextafter.default, (x23, x23 + 1.0), {}, "nextafter"),
+        (torch.ops.aten.nextafter.default, (x23, x23 - 1.0), {}, "nextafter"),
+        (torch.ops.aten.nextafter.default, (zpm4 := torch.tensor([0.0, -0.0, 1.0, -1.0]), torch.tensor([1.0, -1.0, 0.0, 0.0])), {}, "nextafter"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() if isinstance(a, torch.Tensor) else a for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s_ for s_ in stats["mlx"]), (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        if ref.dtype == torch.bool:
+            assert torch.equal(got, ref), (str(target), kwargs, got, ref)
+            continue
+        if fam == "nextafter":
+            assert torch.equal(got.view(torch.int32), ref.view(torch.int32)), (
+                str(target), kwargs, got.view(torch.int32), ref.view(torch.int32))
+            continue
+        src = ins[0][0] if isinstance(ins[0], (list, tuple)) else ins[0]
+        tol = 2e-2 if src.dtype == torch.bfloat16 else 1e-4
+        assert np.allclose(got.float().numpy(), ref.float().numpy(), atol=tol), (
+            str(target), kwargs, got, ref)
+    print("test_math_extras PASS")
+
+
 def test_bool_index_defers():
     # Q-67: a bool index tensor is a mask in aten, never 0/1 ints - every
     # index-family lowering must defer rather than gather wrong positions.
@@ -5905,6 +6021,8 @@ if __name__ == "__main__":
     test_forward_losses()
     test_activation_forwards()
     test_comparison_bitwise_extras()
+    test_fold_unfold()
+    test_def_binding_identity()
     print("ALL PASS")
 
 def test_specials_hard():
@@ -6905,6 +7023,7 @@ if __name__ == "__main__":
     test_pad_family()
     test_pixel_onehot()
     test_scatter_family()
+    test_math_extras()
     test_specials_hard()
     test_special_zeta()
     test_special_stats_residue()
@@ -6923,6 +7042,3 @@ if __name__ == "__main__":
     test_view_misc_family()
     test_diag_trace_residue()
     print("ALL PASS")
-
-
-

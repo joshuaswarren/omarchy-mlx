@@ -231,10 +231,17 @@ void check_shape(int heads, int kv_heads, int keys, int capacity, int key_start,
   }
   // The single-dispatch merge variant (MLX_OMARCHY_SDPA_SPLIT_MERGE) covers the same shape as the plain value-phase
   // route at group 4 and head width 128: the value-phase pass 1 with the merge folded into the last block's workgroup is
-  // one dispatch, and its merge folds blocks in the same order as the serial pass 2. Other shapes keep the two-dispatch
-  // route and its bits. A second call on the same stream exercises the counter pool's self-cleaning.
+  // one dispatch, and its merge runs the same cooperative fold as pass 2. Its pass 1 always runs 128-key blocks, so the
+  // bit pin is against the value-phase route with the 64-key block default forced off. Other shapes keep the
+  // two-dispatch route and its bits. A second call on the same stream exercises the counter pool's self-cleaning.
   const bool merge_shape = heads == 4 * kv_heads && width == 128;
   setenv("MLX_OMARCHY_SDPA_SPLIT_PV", "1", 1);
+  Run split_pv128;
+  if (merge_shape) {
+    setenv("MLX_OMARCHY_SDPA_SPLIT_BK64", "0", 1);
+    split_pv128 = run_attention(q.x, k, v, scale, "1", stream);
+    unsetenv("MLX_OMARCHY_SDPA_SPLIT_BK64");
+  }
   setenv("MLX_OMARCHY_SDPA_SPLIT_MERGE", "1", 1);
   Run split_merge = run_attention(q.x, k, v, scale, "1", stream);
   Run split_merge_again = run_attention(q.x, k, v, scale, "1", stream);
@@ -249,7 +256,9 @@ void check_shape(int heads, int kv_heads, int keys, int capacity, int key_start,
   CHECK(e_merge.max <= e_fused.max + 2.0 * rounding + 1e-6);
   CHECK(e_merge.mean <= e_fused.mean + 0.25 * rounding + 1e-7);
   CHECK(e_merge.max <= 3.0 * rounding + 1e-5);
-  if (!merge_shape) {
+  if (merge_shape) {
+    CHECK(split_merge.out == split_pv128.out);
+  } else {
     CHECK(split_merge.out == split_pv.out);
   }
 }
@@ -406,9 +415,9 @@ TEST_CASE("split-K decode SDPA default: the part rule and its key thresholds") {
   CHECK_FALSE(omarchy::sdpa_split_default("Apple M4 Pro (G16S B1)", 319));
   CHECK(omarchy::sdpa_split_default("Apple M4 Pro (G16S B1)", 320));
   CHECK(omarchy::sdpa_split_min_keys("Apple M4 (G16G B0)") == 320);
-  CHECK(omarchy::sdpa_split_min_keys("Apple M5 Max (G17C B1)") == 320);
-  CHECK_FALSE(omarchy::sdpa_split_default("Apple M5 Max (G17C B1)", 319));
-  CHECK(omarchy::sdpa_split_default("Apple M5 Max (G17C B1)", 320));
+  CHECK(omarchy::sdpa_split_min_keys("Apple M5 Max (G17C B1)") == 768);
+  CHECK_FALSE(omarchy::sdpa_split_default("Apple M5 Max (G17C B1)", 767));
+  CHECK(omarchy::sdpa_split_default("Apple M5 Max (G17C B1)", 768));
   // Head width 256: G16S and G14C start at 768 keys, G15S at 1408; every other part keeps its width-128 threshold.
   CHECK(omarchy::sdpa_split_wide_min_keys("Apple M4 Pro (G16S B1)") == 768);
   CHECK_FALSE(omarchy::sdpa_split_default("Apple M4 Pro (G16S B1)", 767, 256));
@@ -416,9 +425,9 @@ TEST_CASE("split-K decode SDPA default: the part rule and its key thresholds") {
   CHECK(omarchy::sdpa_split_wide_min_keys("Apple M2 Max (G14C B1)") == 768);
   CHECK_FALSE(omarchy::sdpa_split_default("Apple M2 Max (G14C B1)", 767, 256));
   CHECK(omarchy::sdpa_split_default("Apple M2 Max (G14C B1)", 768, 256));
-  CHECK(omarchy::sdpa_split_wide_min_keys("Apple M5 Max (G17C B1)") == 320);
-  CHECK_FALSE(omarchy::sdpa_split_default("Apple M5 Max (G17C B1)", 319, 256));
-  CHECK(omarchy::sdpa_split_default("Apple M5 Max (G17C B1)", 320, 256));
+  CHECK(omarchy::sdpa_split_wide_min_keys("Apple M5 Max (G17C B1)") == 768);
+  CHECK_FALSE(omarchy::sdpa_split_default("Apple M5 Max (G17C B1)", 767, 256));
+  CHECK(omarchy::sdpa_split_default("Apple M5 Max (G17C B1)", 768, 256));
   CHECK(omarchy::sdpa_split_default("Apple M4 Pro (G16S B1)", 320, 128));
   CHECK(omarchy::sdpa_split_wide_min_keys("Apple M1 Max (G13C C0)") == 320);
   CHECK_FALSE(omarchy::sdpa_split_default("Apple M1 Max (G13C C0)", 319, 256));
@@ -445,10 +454,10 @@ TEST_CASE("split-K decode SDPA: the value-phase variant default is on up to a ke
   CHECK(omarchy::sdpa_split_pv_default("Apple M4 Pro (G16S B1)", 320));
   CHECK(omarchy::sdpa_split_pv_default("Apple M4 Pro (G16S B1)", 16384));
   CHECK_FALSE(omarchy::sdpa_split_pv_default("Apple M4 Pro (G16S B1)", 16384 + 1));
-  CHECK(omarchy::sdpa_split_pv_max_keys("Apple M5 Max (G17C B1)") == 2048);
+  CHECK(omarchy::sdpa_split_pv_max_keys("Apple M5 Max (G17C B1)") == 2176);
   CHECK(omarchy::sdpa_split_pv_default("Apple M5 Max (G17C B1)", 320));
-  CHECK(omarchy::sdpa_split_pv_default("Apple M5 Max (G17C B1)", 2048));
-  CHECK_FALSE(omarchy::sdpa_split_pv_default("Apple M5 Max (G17C B1)", 2048 + 1));
+  CHECK(omarchy::sdpa_split_pv_default("Apple M5 Max (G17C B1)", 2176));
+  CHECK_FALSE(omarchy::sdpa_split_pv_default("Apple M5 Max (G17C B1)", 2176 + 1));
 }
 
 TEST_CASE("split-K decode SDPA: the 64-key block variant default is on up to per-part key limits; unlisted parts take the 512-key newest-class ceiling") {
@@ -466,9 +475,9 @@ TEST_CASE("split-K decode SDPA: the 64-key block variant default is on up to per
   CHECK(omarchy::sdpa_split_bk64_max_keys("Apple M4 Pro (G16S B1)") == 512);
   CHECK(omarchy::sdpa_split_bk64_default("Apple M4 Pro (G16S B1)", 320));
   CHECK_FALSE(omarchy::sdpa_split_bk64_default("Apple M4 Pro (G16S B1)", 513));
-  CHECK(omarchy::sdpa_split_bk64_max_keys("Apple M5 Max (G17C B1)") == 512);
+  CHECK(omarchy::sdpa_split_bk64_max_keys("Apple M5 Max (G17C B1)") == 1088);
   CHECK(omarchy::sdpa_split_bk64_default("Apple M5 Max (G17C B1)", 320));
-  CHECK_FALSE(omarchy::sdpa_split_bk64_default("Apple M5 Max (G17C B1)", 513));
+  CHECK_FALSE(omarchy::sdpa_split_bk64_default("Apple M5 Max (G17C B1)", 1089));
 }
 
 TEST_CASE("split-K decode SDPA: the width-256 value-phase variant needs group 4, V alignment, and follows its per-chip workgroup limit when unset") {
