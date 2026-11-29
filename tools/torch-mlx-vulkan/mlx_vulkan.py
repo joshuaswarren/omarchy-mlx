@@ -3817,6 +3817,44 @@ def _scatter_dup_count(idx, dim, self_shape):
     srt = mx.sort(out_flat)
     return int(mx.sum((srt[1:] == srt[:-1]).astype(mx.int32)))
 
+def _lrelu(a, negative_slope=0.01):
+    # aten.leaky_relu(input, negative_slope=0.01): max(0,x)+ns*min(0,x);
+    # at x == 0 both arms give 0 so the where edge matches aten.
+    a, f = _opmath_f32(a)
+    return mx.where(mx.greater(f, 0.0), f, negative_slope * f).astype(a.dtype)
+
+
+def _threshold(a, threshold, value):
+    # aten.threshold(input, threshold, value): x > t ? x : value.
+    a, f = _opmath_f32(a)
+    return mx.where(mx.greater(f, float(threshold)),
+                    f, float(value)).astype(a.dtype)
+
+
+def _hardtanh(a, min_val=-1.0, max_val=1.0):
+    # aten.hardtanh(input, min_val=-1, max_val=1): clamp to [min, max];
+    # min > max is an error in aten too. relu6 is the (0, 6) instance.
+    a, f = _opmath_f32(a)
+    if min_val > max_val:
+        return _raise("hardtanh")
+    return mx.minimum(mx.maximum(f, min_val), max_val).astype(a.dtype)
+
+
+def _prelu(a, weight):
+    # aten.prelu(input, weight): x>0 ? x : w*x. A 1-element weight is the
+    # scalar slope; a C-element weight broadcasts over the channel dim
+    # (dim 1; a 1-D input's channel count is 1, so it takes scalar only).
+    # Anything else is an aten error too.
+    a, f = _opmath_f32(a)
+    w = _mx(weight)
+    if w.ndim == 0 or w.size == 1:
+        wb = w.reshape(())
+    elif a.ndim >= 2 and w.size == a.shape[1]:
+        wb = w.reshape([1, w.size] + [1] * (a.ndim - 2))
+    else:
+        return _raise("prelu")
+    return mx.where(mx.greater(f, 0.0), f, wb * f).astype(a.dtype)
+
 def _gs_base(n, align):
     if align:
         return mx.linspace(-1.0, 1.0, n) if n > 1 else mx.zeros((n,))
@@ -6888,6 +6926,17 @@ _FUNC_SPECS = {
     "softshrink": lambda a, lambd=0.5, *k: mx.where(mx.greater(a, lambd), a - lambd, mx.where(mx.less(a, -lambd), a + lambd, mx.zeros_like(a))),
     "tanhshrink": lambda a: a - mx.tanh(a),
     "softsign": lambda a: a / (1.0 + mx.abs(a)),
+    # activation forwards (MobileNet relu6/hardtanh, CNN leaky_relu/prelu):
+    # threshold(x, t, v) keeps x only where x > t. Q-63 covers the backward
+    # nodes; these are the forward surfaces.
+    "leaky_relu": lambda a, negative_slope=0.01: _lrelu(a, negative_slope),
+    "leaky_relu_": lambda a, negative_slope=0.01: _lrelu(a, negative_slope),
+    "hardtanh": _hardtanh,
+    "hardtanh_": _hardtanh,
+    "relu6": lambda a: _hardtanh(a, 0.0, 6.0),
+    "prelu": _prelu,
+    "threshold": lambda a, threshold, value: _threshold(a, threshold, value),
+    "threshold_": lambda a, threshold, value: _threshold(a, threshold, value),
     # the directional stack/split helpers (Q-60).
     "hstack": lambda t: _dir_stack(t, "hstack"),
     "vstack": lambda t: _dir_stack(t, "vstack"),
