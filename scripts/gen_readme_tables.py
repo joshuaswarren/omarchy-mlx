@@ -40,7 +40,14 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+import contextlib
+import errno
+import io
+import math
+import os
 from pathlib import Path
+import secrets
+import stat
 
 CHIPS = [
     ("g13c", "16-inch M1 Max (G13C)"),
@@ -78,27 +85,481 @@ LEGEND_LINUX_ONLY = LEGEND[:-1] + " No macOS denominator: Linux-only rows._"
 
 NUMERIC_COLUMNS = ("linux", "macos", "start_load_max", "control_spread_pct", "p_spread_pct",
                    "pv_decode", "pv_prefill")
+REQUIRED_COLUMNS = ("chip", "model", "metric")
+
+MAX_TSV_BYTES = 16 * 1024 * 1024
+MAX_DOC_BYTES = 16 * 1024 * 1024
+_READ_CHUNK_BYTES = 64 * 1024
+_TMP_ATTEMPTS = 32
+_DIR_FSYNC_UNSUPPORTED_ERRNOS = frozenset(
+    code
+    for name in ("EINVAL", "EBADF", "EOPNOTSUPP", "ENOTSUP", "ENOSYS")
+    if (code := getattr(errno, name, None)) is not None
+)
+_POSIX_ACL_XATTR = "system.posix_acl_access"
+_XATTR_ABSENT_OR_UNSUPPORTED_ERRNOS = frozenset(
+    code
+    for name in ("ENODATA", "ENOATTR", "EOPNOTSUPP", "ENOTSUP", "ENOSYS")
+    if (code := getattr(errno, name, None)) is not None
+)
+_ACCESS_SUPPORTS_EFFECTIVE_IDS = os.access in os.supports_effective_ids
+_ACCESS_SUPPORTS_FOLLOW_SYMLINKS = os.access in os.supports_follow_symlinks
 
 
-def load_rows(path: Path) -> list[dict]:
-    with path.open() as f:
-        header = f.readline().rstrip("\n").split("\t")
-        rows = []
-        for n, line in enumerate(f, start=2):
-            if not line.strip():
+def _target_writable(name: str, dir_fd: int) -> bool:
+    kwargs: dict[str, object] = {"dir_fd": dir_fd}
+    if _ACCESS_SUPPORTS_EFFECTIVE_IDS:
+        kwargs["effective_ids"] = True
+    if _ACCESS_SUPPORTS_FOLLOW_SYMLINKS:
+        kwargs["follow_symlinks"] = False
+    return os.access(name, os.W_OK, **kwargs)
+
+
+def _dir_writable(dir_fd: int) -> bool:
+    kwargs: dict[str, object] = {"dir_fd": dir_fd}
+    if _ACCESS_SUPPORTS_EFFECTIVE_IDS:
+        kwargs["effective_ids"] = True
+    return os.access(".", os.W_OK | os.X_OK, **kwargs)
+
+
+def _split_output_path(path: Path | str | os.PathLike[str]) -> tuple[str, str, str]:
+    raw = _validate_path(path, label="output path")
+    parent, name = os.path.split(raw)
+    if not name or name in (".", ".."):
+        raise SystemExit(f"{raw}: output path must name a file, not a directory")
+    return raw, parent or ".", name
+
+
+def _open_parent_dir(raw: str, parent: str) -> tuple[int, os.stat_result]:
+    common_flags = (
+        getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    dir_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | common_flags
+    search_flag = getattr(os, "O_SEARCH", 0) or getattr(os, "O_PATH", 0)
+    try:
+        try:
+            dir_fd = os.open(parent, dir_flags)
+        except PermissionError:
+            if not search_flag:
+                raise
+            dir_fd = os.open(parent, search_flag | common_flags)
+    except OSError as exc:
+        raise SystemExit(
+            f"{raw}: cannot open parent directory: {exc.strerror or exc}"
+        ) from None
+    try:
+        try:
+            parent_st = os.fstat(dir_fd)
+            if not stat.S_ISDIR(parent_st.st_mode):
+                raise SystemExit(f"{raw}: parent is not a directory")
+        except OSError as exc:
+            raise SystemExit(
+                f"{raw}: cannot stat parent directory: {exc.strerror or exc}"
+            ) from None
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(dir_fd)
+        raise
+    return dir_fd, parent_st
+
+
+def _open_target_for_acl(raw: str, name: str, dir_fd: int) -> int:
+    base_flags = (
+        getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NOCTTY", 0)
+    )
+    try:
+        try:
+            return os.open(name, os.O_RDONLY | base_flags, dir_fd=dir_fd)
+        except PermissionError:
+            return os.open(name, os.O_WRONLY | base_flags, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise SystemExit(
+                f"{raw}: refusing to overwrite non-regular file (symlink)"
+            ) from None
+        raise SystemExit(
+            f"{raw}: cannot inspect target ACL: {exc.strerror or exc}"
+        ) from None
+
+
+def _inspect_existing_target(
+    raw: str, name: str, dir_fd: int
+) -> tuple[os.stat_result | None, bytes | None]:
+    try:
+        dst_st = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        raise SystemExit(
+            f"{raw}: cannot stat target: {exc.strerror or exc}"
+        ) from None
+
+    if not stat.S_ISREG(dst_st.st_mode):
+        raise SystemExit(
+            f"{raw}: refusing to overwrite non-regular file "
+            f"({_mode_kind(dst_st.st_mode)})"
+        )
+    if not _target_writable(name, dir_fd):
+        raise SystemExit(f"{raw}: target file is not writable")
+
+    dst_acl: bytes | None = None
+    if hasattr(os, "getxattr") and hasattr(os, "setxattr"):
+        dst_fd = _open_target_for_acl(raw, name, dir_fd)
+        try:
+            try:
+                fd_st = os.fstat(dst_fd)
+            except OSError as exc:
+                raise SystemExit(
+                    f"{raw}: cannot stat target: {exc.strerror or exc}"
+                ) from None
+            if not stat.S_ISREG(fd_st.st_mode):
+                raise SystemExit(
+                    f"{raw}: refusing to overwrite non-regular file "
+                    f"({_mode_kind(fd_st.st_mode)})"
+                )
+            dst_st = fd_st
+            try:
+                dst_acl = os.getxattr(dst_fd, _POSIX_ACL_XATTR)
+            except OSError as exc:
+                if exc.errno in _XATTR_ABSENT_OR_UNSUPPORTED_ERRNOS:
+                    dst_acl = None
+                else:
+                    raise SystemExit(
+                        f"{raw}: cannot read target ACL: {exc.strerror or exc}"
+                    ) from None
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(dst_fd)
+            raise
+        try:
+            os.close(dst_fd)
+        except OSError as exc:
+            raise SystemExit(
+                f"{raw}: cannot close target: {exc.strerror or exc}"
+            ) from None
+
+    return dst_st, dst_acl
+
+
+def _preflight_output_target(path: Path | str | os.PathLike[str]) -> None:
+    raw, parent, name = _split_output_path(path)
+    dir_fd, parent_st = _open_parent_dir(raw, parent)
+    try:
+        if not _dir_writable(dir_fd):
+            raise SystemExit(f"{raw}: parent directory is not writable")
+        dst_st, _dst_acl = _inspect_existing_target(raw, name, dir_fd)
+        if dst_st is not None:
+            euid = os.geteuid()
+            # euid == 0 stands in for CAP_FOWNER / CAP_CHOWN in preflight;
+            # write_text_atomic still enforces actual kernel fchown/replace outcomes.
+            if (parent_st.st_mode & stat.S_ISVTX) and euid != 0:
+                if euid not in (parent_st.st_uid, dst_st.st_uid):
+                    raise SystemExit(
+                        f"{raw}: cannot replace file owned by another user in sticky directory"
+                    )
+            if euid != 0:
+                if dst_st.st_uid != euid:
+                    raise SystemExit(
+                        f"{raw}: cannot preserve target owner/group"
+                    )
+                allowed_gids = {os.getegid(), *os.getgroups()}
+                if parent_st.st_mode & stat.S_ISGID:
+                    allowed_gids.add(parent_st.st_gid)
+                if dst_st.st_gid not in allowed_gids:
+                    raise SystemExit(
+                        f"{raw}: cannot preserve target owner/group"
+                    )
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(dir_fd)
+        raise
+    try:
+        os.close(dir_fd)
+    except OSError as exc:
+        raise SystemExit(
+            f"{raw}: cannot close parent directory: {exc.strerror or exc}"
+        ) from None
+
+
+def _mode_kind(mode: int) -> str:
+    if stat.S_ISDIR(mode):
+        return "directory"
+    if stat.S_ISLNK(mode):
+        return "symlink"
+    if stat.S_ISFIFO(mode):
+        return "FIFO"
+    if stat.S_ISSOCK(mode):
+        return "socket"
+    if stat.S_ISCHR(mode):
+        return "character device"
+    if stat.S_ISBLK(mode):
+        return "block device"
+    return f"mode 0o{stat.S_IFMT(mode):o}"
+
+
+def _validate_path(path: Path | str | os.PathLike[str], *, label: str = "path") -> str:
+    if not isinstance(path, (str, os.PathLike)):
+        raise SystemExit(f"invalid {label}: {path!r}")
+    try:
+        raw = os.fspath(path)
+    except TypeError:
+        raise SystemExit(f"invalid {label}: {path!r}") from None
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        raise SystemExit(f"invalid {label}: {path!r}")
+    try:
+        os.fsencode(raw)
+    except UnicodeEncodeError:
+        raise SystemExit(f"invalid {label}: {path!r}") from None
+    return raw
+
+
+def _read_regular_text(path: Path | str | os.PathLike[str], *, max_bytes: int) -> str:
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative integer")
+    raw = _validate_path(path, label="input path")
+    if raw.endswith("/") or (os.sep != "/" and raw.endswith(os.sep)):
+        raise SystemExit(f"{raw}: refusing non-regular file (directory path)")
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NOCTTY", 0)
+    )
+    try:
+        fd = os.open(raw, open_flags)
+    except FileNotFoundError:
+        raise SystemExit(f"{raw} does not exist") from None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise SystemExit(f"{raw}: refusing symlink") from None
+        raise SystemExit(f"{raw}: cannot open: {exc.strerror or exc}") from None
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            raise SystemExit(f"{raw}: cannot stat: {exc.strerror or exc}") from None
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit(
+                f"{raw}: refusing non-regular file ({_mode_kind(st.st_mode)})"
+            )
+        if st.st_size > max_bytes:
+            raise SystemExit(
+                f"{raw}: file exceeds {max_bytes} bytes ({st.st_size} bytes)"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            want = min(_READ_CHUNK_BYTES, limit - total)
+            try:
+                chunk = os.read(fd, want)
+            except InterruptedError:
                 continue
-            cells = line.rstrip("\n").split("\t")
-            if len(cells) != len(header):
-                raise SystemExit(f"{path}:{n}: {len(cells)} columns, expected {len(header)}")
-            row = dict(zip(header, cells))
-            for col in NUMERIC_COLUMNS:
-                if row.get(col):
+            except BlockingIOError:
+                raise SystemExit(f"{raw}: non-blocking read would block") from None
+            except OSError as exc:
+                raise SystemExit(f"{raw}: read error: {exc.strerror or exc}") from None
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise SystemExit(f"{raw}: file exceeds {max_bytes} bytes")
+        data = b"".join(chunks)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+    try:
+        os.close(fd)
+    except OSError as exc:
+        raise SystemExit(f"{raw}: cannot close file: {exc.strerror or exc}") from None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SystemExit(
+            f"{raw}: invalid UTF-8 ({exc.reason} at byte {exc.start})"
+        ) from None
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def write_text_atomic(path: Path | str | os.PathLike[str], text: str) -> None:
+    """Atomically replace a regular file via a sibling temp file pinned to dir_fd.
+
+    New files are created with mode 0o600 (subject to umask and inherited
+    default ACLs). Existing regular targets preserve owner, group, permission
+    bits (0o777, dropping special bits), and Linux POSIX access ACLs, refusing
+    replacement when those cannot be preserved. Replacement swaps in a new
+    inode, breaking hard links and dropping other xattrs.
+    """
+    raw, parent, name = _split_output_path(path)
+    try:
+        data = text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise SystemExit(
+            f"{raw}: cannot encode output as UTF-8 ({exc.reason} at char {exc.start})"
+        ) from None
+
+    dir_fd, _parent_st = _open_parent_dir(raw, parent)
+    try:
+        dst_st, dst_acl = _inspect_existing_target(raw, name, dir_fd)
+
+        tmp_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        fd: int | None = None
+        tmp_name = ""
+        for _ in range(_TMP_ATTEMPTS):
+            candidate = f".gen_readme_tables.{secrets.token_hex(8)}.tmp"
+            try:
+                fd = os.open(candidate, tmp_flags, 0o600, dir_fd=dir_fd)
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                raise SystemExit(
+                    f"{raw}: cannot create temporary file: {exc.strerror or exc}"
+                ) from None
+            tmp_name = candidate
+            break
+        if fd is None:
+            raise SystemExit(f"{raw}: could not create unique temporary file")
+
+        try:
+            try:
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
                     try:
-                        float(row[col])
-                    except ValueError:
-                        raise SystemExit(f"{path}:{n}: column {col} is not a number: {row[col]}") from None
-            rows.append(row)
-        return rows
+                        n = os.write(fd, view[written:])
+                    except InterruptedError:
+                        continue
+                    if n <= 0:
+                        raise SystemExit(f"{raw}: short write while staging output")
+                    written += n
+                if dst_st is not None:
+                    tmp_st = os.fstat(fd)
+                    if (dst_st.st_uid, dst_st.st_gid) != (tmp_st.st_uid, tmp_st.st_gid):
+                        if not hasattr(os, "fchown"):
+                            raise SystemExit(
+                                f"{raw}: cannot preserve target owner/group"
+                            )
+                        try:
+                            os.fchown(fd, dst_st.st_uid, dst_st.st_gid)
+                        except OSError as exc:
+                            raise SystemExit(
+                                f"{raw}: cannot preserve target owner/group: "
+                                f"{exc.strerror or exc}"
+                            ) from None
+                    if dst_acl is not None:
+                        try:
+                            os.setxattr(fd, _POSIX_ACL_XATTR, dst_acl)
+                        except OSError as exc:
+                            raise SystemExit(
+                                f"{raw}: cannot preserve target ACL: "
+                                f"{exc.strerror or exc}"
+                            ) from None
+                    else:
+                        if hasattr(os, "removexattr"):
+                            try:
+                                os.removexattr(fd, _POSIX_ACL_XATTR)
+                            except OSError as exc:
+                                if exc.errno not in _XATTR_ABSENT_OR_UNSUPPORTED_ERRNOS:
+                                    raise SystemExit(
+                                        f"{raw}: cannot clear inherited ACL: "
+                                        f"{exc.strerror or exc}"
+                                    ) from None
+                        os.fchmod(fd, dst_st.st_mode & 0o777)
+                os.fsync(fd)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                raise
+            os.close(fd)
+            os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException as exc:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            if isinstance(exc, OSError):
+                raise SystemExit(
+                    f"{raw}: cannot write file: {exc.strerror or exc}"
+                ) from None
+            raise
+
+        try:
+            os.fsync(dir_fd)
+        except OSError as exc:
+            if exc.errno not in _DIR_FSYNC_UNSUPPORTED_ERRNOS:
+                raise SystemExit(
+                    f"{raw}: file was replaced, but parent directory sync failed: "
+                    f"{exc.strerror or exc}"
+                ) from None
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(dir_fd)
+        raise
+    try:
+        os.close(dir_fd)
+    except OSError as exc:
+        raise SystemExit(
+            f"{raw}: cannot close parent directory: {exc.strerror or exc}"
+        ) from None
+
+
+def load_rows(path: Path | str) -> list[dict]:
+    text = _read_regular_text(path, max_bytes=MAX_TSV_BYTES)
+    f = io.StringIO(text)
+    header_line = f.readline()
+    if not header_line or not header_line.strip():
+        raise SystemExit(f"{path}: empty TSV (missing header)")
+    header = header_line.rstrip("\n").split("\t")
+    if any(not col.strip() for col in header):
+        raise SystemExit(f"{path}:1: empty header column name")
+    seen_cols: set[str] = set()
+    dups: dict[str, None] = {}
+    for col in header:
+        if col in seen_cols:
+            dups[col] = None
+        else:
+            seen_cols.add(col)
+    if dups:
+        raise SystemExit(f"{path}:1: duplicate header columns: {', '.join(dups)}")
+    missing = [col for col in REQUIRED_COLUMNS if col not in seen_cols]
+    if missing:
+        raise SystemExit(
+            f"{path}:1: missing required header columns: {', '.join(missing)}"
+        )
+    rows = []
+    for n, line in enumerate(f, start=2):
+        if not line.strip():
+            continue
+        cells = line.rstrip("\n").split("\t")
+        if len(cells) != len(header):
+            raise SystemExit(f"{path}:{n}: {len(cells)} columns, expected {len(header)}")
+        row = dict(zip(header, cells))
+        for col in NUMERIC_COLUMNS:
+            raw_val = row.get(col)
+            if raw_val:
+                try:
+                    val = float(raw_val)
+                except ValueError:
+                    raise SystemExit(
+                        f"{path}:{n}: column {col} is not a number: {raw_val}"
+                    ) from None
+                if not math.isfinite(val):
+                    raise SystemExit(
+                        f"{path}:{n}: column {col} is not finite: {raw_val}"
+                    )
+        rows.append(row)
+    return rows
 
 
 def chip_key_of(row: dict) -> str:
@@ -349,11 +810,8 @@ def main() -> int:
                     help="exit non-zero if either file would change")
     args = ap.parse_args()
 
-    rows = [r for r in load_rows(Path(args.bench_tsv)) if keep_row(r)]
-    bp = Path(args.benchmarks)
-    if not bp.exists():
-        raise SystemExit(f"{args.benchmarks} does not exist")
-    btext = bp.read_text()
+    rows = [r for r in load_rows(args.bench_tsv) if keep_row(r)]
+    btext = _read_regular_text(args.benchmarks, max_bytes=MAX_DOC_BYTES)
     # A chip with rows, or one that already has a generated block, is rendered: a block whose rows
     # were all removed is rewritten to the placeholder instead of keeping stale data.
     chip_bodies = {
@@ -363,13 +821,10 @@ def main() -> int:
 
     pending = []
     if readme_rows(rows):
-        rp = Path(args.readme)
-        if not rp.exists():
-            raise SystemExit(f"{args.readme} does not exist")
-        rtext = rp.read_text()
+        rtext = _read_regular_text(args.readme, max_bytes=MAX_DOC_BYTES)
         rnew = replace_region(rtext, README_KEY, render_readme_main(rows))
         if rnew != rtext:
-            pending.append((rp, rnew))
+            pending.append((args.readme, rnew))
 
     bnew = btext
     for chip_key in chip_bodies:
@@ -378,13 +833,24 @@ def main() -> int:
             bnew = replace_region(bnew, region, chip_bodies[chip_key])
     bnew = append_missing_chip_blocks(bnew, chip_bodies)
     if bnew != btext:
-        pending.append((bp, bnew))
+        pending.append((args.benchmarks, bnew))
+
+    for path, text in pending:
+        encoded_len = len(text.encode("utf-8"))
+        if encoded_len > MAX_DOC_BYTES:
+            raise SystemExit(
+                f"{path}: generated output exceeds {MAX_DOC_BYTES} bytes ({encoded_len} bytes)"
+            )
+
+    if not args.check:
+        for path, _text in pending:
+            _preflight_output_target(path)
 
     for path, text in pending:
         if args.check:
             print(f"DRIFT: {path}")
         else:
-            path.write_text(text)
+            write_text_atomic(path, text)
             print(f"updated {path}")
     return 1 if args.check and pending else 0
 

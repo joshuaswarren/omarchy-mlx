@@ -261,6 +261,78 @@ class TestOmarchyTorchBackend(unittest.TestCase):
             ref = aten_fn(*args, **kwargs).numpy()
             got = np.array(ATEN_TABLE[name](*args, **kwargs))
             self.assertTrue(np.array_equal(got, ref), (name, kwargs, got))
+    def test_sign_of_divisor_family(self):
+        """Q-55 slot: aten.fmod/floor_divide/trunc/remainder lower with the
+        sign-of-divisor contracts - fmod truncates the quotient toward zero
+        (sign follows the dividend), remainder and floor_divide round toward
+        -inf (sign follows the divisor) - and lerp accepts weight > 1
+        (extrapolation past end). Every op resolves through ATEN_TABLE, so
+        the happy path never falls back to CPU."""
+        import mlx.core as mx
+        import torch
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        np = __import__("numpy")
+        x = torch.tensor([-7.0, -3.5, 3.5, 7.0, -0.5, 0.5])
+        d = torch.tensor([-2.0, -2.0, 2.0, 2.0, 3.0, -3.0])
+        mx_x = mx.array(x.numpy())
+        mx_d = mx.array(d.numpy())
+        cases = [
+            ("fmod", torch.ops.aten.fmod.Tensor, (x, d), (mx_x, mx_d)),
+            ("fmod", torch.ops.aten.fmod.Scalar, (x, -2.0), (mx_x, -2.0)),
+            ("remainder", torch.ops.aten.remainder.Scalar, (x, -2.0), (mx_x, -2.0)),
+            ("remainder", torch.ops.aten.remainder.Tensor, (x, d), (mx_x, mx_d)),
+            ("floor_divide", torch.ops.aten.floor_divide.default, (x, d), (mx_x, mx_d)),
+            ("trunc", torch.ops.aten.trunc.default, (x,), (mx_x,)),
+        ]
+        for name, aten_fn, targs, margs in cases:
+            ref = aten_fn(*targs).numpy()
+            got = np.array(ATEN_TABLE[name](*margs).astype(mx.float32))
+            self.assertTrue(np.array_equal(got, ref), (name, got, ref))
+        # Infinite divisors: torch returns the dividend (finite x mod +-inf
+        # = x); the GPU float_modulo path NaNs there without the gate.
+        # A -0.0 divisor is NaN in torch - the parity pins that too.
+        inf = float("inf")
+        xi = torch.tensor([-7.0, 3.5, 5.0, -6.0])
+        di = torch.tensor([inf, -inf, inf, -inf])
+        zdi = torch.tensor([-0.0, 0.0, -0.0, 0.0])
+        mx_xi = mx.array(xi.numpy())
+        for name in ("fmod", "remainder"):
+            aten_fn = {
+                "fmod": torch.ops.aten.fmod.Tensor,
+                "remainder": torch.ops.aten.remainder.Tensor,
+            }[name]
+            for divisor in (di, zdi):
+                ref = aten_fn(xi, divisor).numpy()
+                got = np.array(ATEN_TABLE[name](mx_xi, mx.array(divisor.numpy())).astype(mx.float32))
+                self.assertTrue(np.array_equal(got, ref, equal_nan=True), (name, got, ref))
+        # An infinite dividend is NaN in torch for every finite divisor -
+        # the gate must not hand the dividend back when the dividend is inf.
+        ai = torch.tensor([inf, -inf, inf, -inf])
+        df = torch.tensor([2.0, -2.0, 3.0, -3.0])
+        ii = torch.tensor([inf, inf, -inf, -inf])
+        mx_ai = mx.array(ai.numpy())
+        for name in ("fmod", "remainder"):
+            aten_fn = {
+                "fmod": torch.ops.aten.fmod.Tensor,
+                "remainder": torch.ops.aten.remainder.Tensor,
+            }[name]
+            for divisor, mx_dv in ((df, mx.array(df.numpy())), (ii, mx.array(ii.numpy()))):
+                ref = aten_fn(ai, divisor).numpy()
+                got = np.array(ATEN_TABLE[name](mx_ai, mx_dv).astype(mx.float32))
+                self.assertTrue(np.array_equal(got, ref, equal_nan=True), (name, got, ref))
+        # lerp extrapolates past end for weight > 1: exact linear contract.
+        start = mx.array([0.0, 1.0])
+        end = mx.array([2.0, 3.0])
+        got = np.array(ATEN_TABLE["lerp"](start, end, 1.5).astype(mx.float32))
+        self.assertTrue(np.allclose(got, [3.0, 4.0]), got)
+        got = np.array(ATEN_TABLE["lerp"](start, end, -0.5).astype(mx.float32))
+        self.assertTrue(np.allclose(got, [-1.0, 0.0]), got)
+        # the lowerings return mlx arrays: the happy path stays on device.
+        self.assertIsInstance(ATEN_TABLE["fmod"](mx_x, mx_d), mx.array)
+        self.assertIsInstance(ATEN_TABLE["remainder"](mx_x, mx_d), mx.array)
+        self.assertIsInstance(ATEN_TABLE["trunc"](mx_x), mx.array)
+
     def test_predicates_sign_compare(self):
         """Predicate/sign/compare family in the wheel backend: heaviside's
         a==0 -> values contract, copysign's IEEE sign bit (incl -0.0 via
@@ -1023,6 +1095,65 @@ class TestOmarchyTorchBackend(unittest.TestCase):
                 (kw, float((got - ref.float()).abs().max())))
 
 
+    def test_xlogy_xlog1py_parity(self):
+        """PT-AL-h: aten.xlogy + aten.xlog1py lower in the wheel
+        backend — parity vs torch across the zero rule (self==0 -> 0,
+        including other<=0 and NaN), NaN-first propagation, the
+        special_ aliases, the inplace name, and bf16."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        def to_mx(args):
+            return tuple(
+                mx.array(a.float().numpy()).astype(mx.bfloat16)
+                if isinstance(a, torch.Tensor) and a.dtype == torch.bfloat16
+                else mx.array(a.numpy())
+                if isinstance(a, torch.Tensor) else a
+                for a in args)
+
+        x = torch.tensor([[0.0, 1.0, 2.0, -1.0], [0.5, 0.0, 3.0, -2.0]])
+        y = torch.tensor([[1.0, 2.0, 0.5, 4.0], [0.25, -1.0, 8.0, 0.0]])
+        ynan = torch.tensor([[float("nan"), 1.0, 1.0, -1.0],
+                             [1.0, 1.0, 1.0, 1.0]])
+        cases = [
+            ("xlogy", torch.xlogy, (x, y)),
+            ("xlogy", torch.xlogy, (x, ynan)),
+            ("xlogy", torch.xlogy,
+             (torch.zeros(2), torch.tensor([-1.0, float("nan")]))),
+            ("xlogy", torch.xlogy,
+             (torch.tensor([float("nan"), 1.0]), torch.tensor([1.0, 2.0]))),
+            ("xlogy", torch.xlogy, (x.bfloat16(), y.bfloat16())),
+            ("xlog1py", torch.special.xlog1py, (x, y)),
+            ("xlog1py", torch.special.xlog1py, (x, ynan)),
+            ("xlog1py", torch.special.xlog1py,
+             (torch.zeros(2), torch.tensor([-2.0, float("nan")]))),
+            ("xlog1py", torch.special.xlog1py, (x.bfloat16(), y.bfloat16())),
+            ("special_xlogy", torch.special.xlogy, (x, y)),
+            ("special_xlog1py", torch.special.xlog1py, (x, y)),
+            ("xlogy_", torch.ops.aten.xlogy_.Tensor, (x.clone(), y), (x, y)),
+            ("xlogy", torch.ops.aten.xlogy.Scalar_Self, (0.0, y), None),
+        ]
+        for case in cases:
+            name, ref_fn, args = case[:3]
+            got_args = args if len(case) == 3 or case[3] is None else case[3]
+            ref = np.array(ref_fn(*args).float().numpy())
+            got = np.array(
+                ATEN_TABLE[name](*to_mx(got_args)).astype(mx.float32))
+            self.assertTrue(
+                np.array_equal(np.isnan(got), np.isnan(ref)),
+                (name, args, got, ref))
+            self.assertTrue(
+                np.array_equal(np.isinf(got), np.isinf(ref)),
+                (name, args, got, ref))
+            m = np.isfinite(ref)
+            self.assertTrue(
+                np.allclose(got[m], ref[m], atol=2e-2, rtol=1e-2),
+                (name, args, got, ref))
+
+
     def test_im2col_col2im_parity(self):
         """PT-IM-a: aten.im2col + aten.col2im lower in the wheel
         backend — fp32 parity vs torch across kernel/stride/dilation/
@@ -1640,6 +1771,7 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         got = np.array(ATEN_TABLE["fft_ifft2"](
             ATEN_TABLE["fft_fft2"](*to_mx((xc,)))))
         self.assertTrue(np.allclose(got, ref, atol=1e-5, rtol=1e-5))
+
 
 
 if __name__ == "__main__":

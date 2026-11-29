@@ -10,8 +10,29 @@ no lengths) only; prefill and lengthed paths keep the original code.
 
 Usage: python scripts/patch-mlx-lm-convring.py /path/to/venv
 """
-import glob
+from __future__ import annotations
+
+import contextlib
+import errno
+import os
+import secrets
+import stat
 import sys
+from collections.abc import Iterator
+
+MAX_SOURCE_BYTES = 16 * 1024 * 1024
+_READ_CHUNK_BYTES = 64 * 1024
+_TMP_ATTEMPTS = 32
+TARGET_FILENAME = "qwen3_5.py"
+ANCHOR = "\nclass GatedDeltaNet("
+
+_DIR_BASE_FLAGS = (
+    getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_DIR_NOFOLLOW_BASE_FLAGS = _DIR_BASE_FLAGS | getattr(os, "O_NOFOLLOW", 0)
+_DIR_NOFOLLOW_FLAGS = os.O_RDONLY | _DIR_NOFOLLOW_BASE_FLAGS
 
 RING_CLASS = '''
 class _ConvRing:
@@ -103,27 +124,415 @@ OLD_BLOCK = '''        if cache is not None and cache[0] is not None:
         conv_out = nn.silu(self.conv1d(conv_input))'''
 
 
-def main(venv):
-    paths = glob.glob(
-        venv.rstrip("/") + "/lib/python3.*/site-packages/mlx_lm/models/qwen3_5.py"
+def _close_fd(fd: int) -> None:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _normalize_venv_prefix(venv: str) -> str:
+    stripped = venv.rstrip("/")
+    return stripped if stripped else "/"
+
+
+def _py_dir_sort_key(name: str) -> tuple[int, tuple[int, ...], str]:
+    suffix = name[len("python3.") :]
+    parts: list[int] = []
+    for part in suffix.split("."):
+        if not (part.isascii() and part.isdigit()):
+            return (1, (), name)
+        parts.append(int(part))
+    return (0, tuple(parts), name)
+
+
+def _open_root_dir(venv: str, venv_prefix: str) -> int:
+    try:
+        return os.open(venv_prefix, _DIR_NOFOLLOW_FLAGS)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise SystemExit("qwen3_5.py not found under " + venv) from exc
+        if exc.errno == errno.ELOOP:
+            raise SystemExit(f"{venv}: refusing to follow symlink") from exc
+        if exc.errno == errno.ENOTDIR:
+            try:
+                st = os.lstat(venv_prefix)
+            except OSError:
+                st = None
+            if st is not None and stat.S_ISLNK(st.st_mode):
+                raise SystemExit(
+                    f"{venv}: refusing to follow symlink"
+                ) from exc
+            raise SystemExit(f"{venv}: not a directory") from exc
+        if exc.errno == errno.EACCES:
+            for alt_name in ("O_SEARCH", "O_PATH"):
+                alt_flag = getattr(os, alt_name, 0)
+                if alt_flag:
+                    try:
+                        return os.open(
+                            venv_prefix, alt_flag | _DIR_NOFOLLOW_BASE_FLAGS
+                        )
+                    except OSError:
+                        pass
+        raise SystemExit(f"{venv}: cannot open directory: {exc}") from exc
+
+
+def _open_subdir(
+    parent_fd: int,
+    name: str,
+    display_path: str,
+    *,
+    missing_ok: bool,
+    allow_search_only: bool,
+) -> int | None:
+    try:
+        return os.open(name, _DIR_NOFOLLOW_FLAGS, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT and missing_ok:
+            return None
+        if exc.errno == errno.ELOOP:
+            raise SystemExit(
+                f"{display_path}: refusing to follow symlink"
+            ) from exc
+        if exc.errno == errno.ENOTDIR:
+            try:
+                st = os.lstat(name, dir_fd=parent_fd)
+            except OSError:
+                st = None
+            if st is not None and stat.S_ISLNK(st.st_mode):
+                raise SystemExit(
+                    f"{display_path}: refusing to follow symlink"
+                ) from exc
+            raise SystemExit(f"{display_path}: not a directory") from exc
+        if allow_search_only and exc.errno == errno.EACCES:
+            for alt_name in ("O_SEARCH", "O_PATH"):
+                alt_flag = getattr(os, alt_name, 0)
+                if alt_flag:
+                    try:
+                        return os.open(
+                            name,
+                            alt_flag | _DIR_NOFOLLOW_BASE_FLAGS,
+                            dir_fd=parent_fd,
+                        )
+                    except OSError:
+                        pass
+        raise SystemExit(
+            f"{display_path}: cannot open directory: {exc}"
+        ) from exc
+
+
+def _walk_subdirs(
+    start_fd: int, names: tuple[str, ...], base_display: str
+) -> int | None:
+    cur_fd = start_fd
+    owned = False
+    cur_display = base_display
+    try:
+        for name in names:
+            cur_display = os.path.join(cur_display, name)
+            next_fd = _open_subdir(
+                cur_fd,
+                name,
+                cur_display,
+                missing_ok=True,
+                allow_search_only=True,
+            )
+            if owned:
+                _close_fd(cur_fd)
+                owned = False
+            if next_fd is None:
+                return None
+            cur_fd = next_fd
+            owned = True
+        result = cur_fd
+        owned = False
+        return result
+    finally:
+        if owned:
+            _close_fd(cur_fd)
+
+
+def _read_regular_text(
+    path: str,
+    *,
+    dir_fd: int | None = None,
+    display_path: str | None = None,
+    max_bytes: int = MAX_SOURCE_BYTES,
+    missing_ok: bool = False,
+) -> str | None:
+    label = display_path if display_path is not None else path
+    if not path or "\x00" in path:
+        raise SystemExit(f"invalid path: {label!r}")
+    flags = os.O_RDONLY
+    for flag_name in ("O_NONBLOCK", "O_NOFOLLOW", "O_CLOEXEC", "O_NOCTTY"):
+        flags |= getattr(os, flag_name, 0)
+    try:
+        fd = os.open(path, flags, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT and missing_ok:
+            return None
+        if exc.errno == errno.ELOOP:
+            raise SystemExit(f"{label}: refusing to read symlink") from exc
+        if exc.errno in (errno.EISDIR, errno.ENXIO):
+            raise SystemExit(f"{label}: not a regular file") from exc
+        raise SystemExit(f"{label}: cannot open file: {exc}") from exc
+
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            raise SystemExit(f"{label}: cannot stat file: {exc}") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit(f"{label}: not a regular file")
+        if st.st_size > max_bytes:
+            raise SystemExit(
+                f"{label}: exceeds maximum size of {max_bytes} bytes"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        remaining = max_bytes + 1
+        while remaining > 0:
+            try:
+                chunk = os.read(fd, min(_READ_CHUNK_BYTES, remaining))
+            except BlockingIOError as exc:
+                raise SystemExit(
+                    f"{label}: non-blocking read would block"
+                ) from exc
+            except OSError as exc:
+                raise SystemExit(f"{label}: cannot read file: {exc}") from exc
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            remaining -= len(chunk)
+            if total > max_bytes:
+                raise SystemExit(
+                    f"{label}: exceeds maximum size of {max_bytes} bytes"
+                )
+    finally:
+        _close_fd(fd)
+
+    raw = b"".join(chunks)
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise SystemExit(f"{label}: invalid UTF-8: {exc}") from exc
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text
+
+
+def _write_text_atomic_at(
+    dir_fd: int, name: str, text: str, *, display_path: str
+) -> None:
+    if not name or name in (".", "..") or "/" in name or "\x00" in name:
+        raise SystemExit(f"{display_path}: target path must name a file")
+    data = text.encode("utf-8")
+
+    try:
+        target_st = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError as exc:
+        raise SystemExit(
+            f"{display_path}: target file does not exist"
+        ) from exc
+    except OSError as exc:
+        raise SystemExit(f"{display_path}: cannot stat target: {exc}") from exc
+    if not stat.S_ISREG(target_st.st_mode):
+        raise SystemExit(
+            f"{display_path}: refusing to overwrite non-regular file"
+        )
+    mode = stat.S_IMODE(target_st.st_mode)
+
+    tmp_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
     )
-    if not paths:
-        sys.exit("qwen3_5.py not found under " + venv)
-    path = paths[0]
-    src = open(path).read()
+    tmp_name: str | None = None
+    fd: int | None = None
+    for _ in range(_TMP_ATTEMPTS):
+        candidate = f".convring.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(candidate, tmp_flags, 0o600, dir_fd=dir_fd)
+            tmp_name = candidate
+            break
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            raise SystemExit(
+                f"{display_path}: cannot create staging file: {exc}"
+            ) from exc
+    if fd is None or tmp_name is None:
+        raise SystemExit(
+            f"{display_path}: could not allocate unique staging file"
+        )
+
+    replaced = False
+    try:
+        view = memoryview(data)
+        written = 0
+        while written < len(data):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError(errno.EIO, "short write returned zero bytes")
+            written += n
+        if hasattr(os, "fchown"):
+            try:
+                os.fchown(fd, target_st.st_uid, target_st.st_gid)
+            except OSError:
+                pass
+        os.fchmod(fd, mode)
+        os.fsync(fd)
+        close_fd = fd
+        fd = None
+        os.close(close_fd)
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        replaced = True
+    except OSError as exc:
+        raise SystemExit(f"{display_path}: atomic write failed: {exc}") from exc
+    finally:
+        if fd is not None:
+            _close_fd(fd)
+        if not replaced:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def _open_qwen3_5_target(venv: str) -> Iterator[tuple[int, str, str]]:
+    if not isinstance(venv, str) or not venv or "\x00" in venv:
+        raise SystemExit(f"invalid venv path: {venv!r}")
+    venv_prefix = _normalize_venv_prefix(venv)
+    models_fd: int | None = None
+    found: tuple[str, str] | None = None
+    try:
+        venv_fd = _open_root_dir(venv, venv_prefix)
+        try:
+            lib_display = os.path.join(venv_prefix, "lib")
+            lib_fd = _open_subdir(
+                venv_fd,
+                "lib",
+                lib_display,
+                missing_ok=True,
+                allow_search_only=False,
+            )
+            if lib_fd is None:
+                raise SystemExit("qwen3_5.py not found under " + venv)
+            try:
+                try:
+                    entries = os.listdir(lib_fd)
+                except OSError as exc:
+                    raise SystemExit(
+                        f"{lib_display}: cannot list directory: {exc}"
+                    ) from exc
+                py_names = sorted(
+                    (name for name in entries if name.startswith("python3.")),
+                    key=_py_dir_sort_key,
+                )
+                for py_name in py_names:
+                    q_path = os.path.join(
+                        lib_display,
+                        py_name,
+                        "site-packages",
+                        "mlx_lm",
+                        "models",
+                        TARGET_FILENAME,
+                    )
+                    cand_fd = _walk_subdirs(
+                        lib_fd,
+                        (py_name, "site-packages", "mlx_lm", "models"),
+                        lib_display,
+                    )
+                    if cand_fd is None:
+                        continue
+                    try:
+                        src = _read_regular_text(
+                            TARGET_FILENAME,
+                            dir_fd=cand_fd,
+                            display_path=q_path,
+                            missing_ok=True,
+                        )
+                    except BaseException:
+                        _close_fd(cand_fd)
+                        raise
+                    if src is None:
+                        _close_fd(cand_fd)
+                        continue
+                    models_fd = cand_fd
+                    found = (q_path, src)
+                    break
+            finally:
+                _close_fd(lib_fd)
+        finally:
+            _close_fd(venv_fd)
+
+        if models_fd is None or found is None:
+            raise SystemExit("qwen3_5.py not found under " + venv)
+        q_path, src = found
+        yield models_fd, q_path, src
+    finally:
+        if models_fd is not None:
+            _close_fd(models_fd)
+
+
+def patch_qwen3_5_source(src: str, path: str) -> tuple[str, str | None]:
     if "_ConvRing" in src:
-        print("already patched:", path)
-        return
-    if OLD_BLOCK not in src:
-        sys.exit("conv block not found (mlx-lm version mismatch?) in " + path)
-    src = src.replace(OLD_BLOCK, NEW_BLOCK, 1)
-    anchor = "\nclass GatedDeltaNet("
-    if anchor not in src:
-        sys.exit("GatedDeltaNet anchor not found")
-    src = src.replace(anchor, "\n" + RING_CLASS + anchor, 1)
-    open(path, "w").write(src)
-    print("patched:", path)
+        return "already_patched", None
+    old_count = src.count(OLD_BLOCK)
+    if old_count == 0:
+        raise SystemExit(
+            "conv block not found (mlx-lm version mismatch?) in " + path
+        )
+    if old_count > 1:
+        raise SystemExit(
+            f"ambiguous conv block ({old_count} matches) in {path}; "
+            "refusing to patch"
+        )
+    anchor_count = src.count(ANCHOR)
+    if anchor_count == 0:
+        raise SystemExit("GatedDeltaNet anchor not found")
+    if anchor_count > 1:
+        raise SystemExit(
+            f"ambiguous GatedDeltaNet anchor ({anchor_count} matches) in "
+            f"{path}; refusing to patch"
+        )
+    patched = src.replace(OLD_BLOCK, NEW_BLOCK, 1)
+    patched = patched.replace(ANCHOR, "\n" + RING_CLASS + ANCHOR, 1)
+    return "patched", patched
+
+
+def main(venv: str) -> None:
+    with _open_qwen3_5_target(venv) as (models_fd, path, src):
+        status, patched = patch_qwen3_5_source(src, path)
+        if status == "already_patched":
+            print("already patched:", path)
+            return
+        assert patched is not None
+        _write_text_atomic_at(
+            models_fd, TARGET_FILENAME, patched, display_path=path
+        )
+        print("patched:", path)
+
+
+def cli(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else list(argv)
+    if len(args) == 1 and args[0] in ("-h", "--help"):
+        print("usage: patch-mlx-lm-convring.py /path/to/venv")
+        return 0
+    if len(args) != 1:
+        raise SystemExit("usage: patch-mlx-lm-convring.py /path/to/venv")
+    main(args[0])
+    return 0
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    raise SystemExit(cli())

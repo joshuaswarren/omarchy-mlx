@@ -666,9 +666,29 @@ def _tri_indices(row, col, offset, upper):
 
 def _fmod(a, b):
     # torch.fmod is the C trunc remainder (sign follows the dividend),
-    # not Python floor-mod.
+    # not Python floor-mod. An infinite divisor yields the dividend in
+    # torch (a/b = +-0, so the correction term vanishes); the naive
+    # a - b*trunc(a/b) computes b*0 = NaN on the GPU float path, so gate it -
+    # but only for finite dividends: an infinite dividend is NaN in torch.
     a, b = _mx(a), _mx(b)
-    return a - mx.trunc(a / b) * b
+    r = a - mx.trunc(a / b) * b
+    gate = mx.where(mx.isfinite(a), a, r)
+    return mx.where(mx.isinf(b), gate, r)
+
+def _remainder(a, b):
+    # torch.remainder is the floor remainder (sign follows the divisor,
+    # rounding the quotient toward -inf); MLX's remainder matches. Infinite
+    # divisors follow x - y*floor(x/y) with the true floor of the subnormal
+    # quotient: the quotient's sign matches a*b, so floor(+tiny) = 0 -> x,
+    # floor(-tiny) = -1 -> x + y (the divisor's signed infinity); a zero
+    # dividend stays 0 and a NaN or infinite dividend stays NaN. The GPU
+    # float_modulo NaNs on all of these (inf*0), so gate them.
+    a, b = _mx(a), _mx(b)
+    r = mx.remainder(a, b)
+    ifinf = mx.where(a == 0, a, mx.where(a * b > 0, a, b))
+    ifinf = mx.where(mx.isnan(a), a, ifinf)
+    ifinf = mx.where(mx.isfinite(a), ifinf, r)
+    return mx.where(mx.isinf(b), ifinf, r)
 
 def _glu(a, dim=-1):
     # aten.glu(input, dim=-1): halves along dim, a * sigmoid(b). A scalar
@@ -875,6 +895,25 @@ def _scatter(a, dim, index, src, add=False):
 def _take(a, index):
     # aten.take(input, index): flatten first, then gather.
     return mx.take(mx.flatten(_mx(a)), _mx(index).astype(mx.int32))
+
+def _xlogy(a, b):
+    # aten.xlogy(self, other): NaN in either operand -> NaN first (the aten
+    # kernel checks isnan before the zero rule), then self == 0 -> 0, which
+    # also masks the NaN that self * log(other) produces for other <= 0.
+    a, b = _mx(a), _mx(b)
+    r = a * mx.log(b)
+    nan = mx.array(float("nan"), dtype=r.dtype)
+    return mx.where(mx.equal(a, 0), mx.where(mx.isnan(b), nan, mx.zeros_like(r)), r)
+
+
+def _xlog1py(a, b):
+    # aten.xlog1py(self, other): self * log1p(other) with the same NaN-first,
+    # then self==0 mask (KL-divergence / custom-loss graphs use both forms).
+    a, b = _mx(a), _mx(b)
+    r = a * mx.log1p(b)
+    nan = mx.array(float("nan"), dtype=r.dtype)
+    return mx.where(mx.equal(a, 0), mx.where(mx.isnan(b), nan, mx.zeros_like(r)), r)
+
 
 def _frac(a):
     # aten.frac(input): x - trunc(x); the sign keeps with x (-2.3 -> -0.3,
@@ -1739,10 +1778,8 @@ _FUNC_SPECS = {
     # torch's norm=None means "backward", same as mx's default (PT-AU-a)
     "fft_fft": lambda a, n=None, dim=-1, norm=None: mx.fft.fft(_mx(a), n, axis=dim, norm=norm or "backward"),
     "fft_ifft": lambda a, n=None, dim=-1, norm=None: mx.fft.ifft(_mx(a), n, axis=dim, norm=norm or "backward"),
-    # PT-AU-b: real<->complex transforms (Parakeet mel-spectrogram)
     "fft_rfft": lambda a, n=None, dim=-1, norm=None: mx.fft.rfft(_mx(a), n, axis=dim, norm=norm or "backward"),
     "fft_irfft": lambda a, n=None, dim=-1, norm=None: mx.fft.irfft(_mx(a), n, axis=dim, norm=norm or "backward"),
-    # PT-AU-c: 2-D transforms (vision, spectrogram models)
     "fft_fft2": lambda a, s=None, dim=(-2, -1), norm=None: mx.fft.fft2(_mx(a), s, axes=dim, norm=norm or "backward"),
     "fft_ifft2": lambda a, s=None, dim=(-2, -1), norm=None: mx.fft.ifft2(_mx(a), s, axes=dim, norm=norm or "backward"),
     "select": lambda a, dim, i: _slice(a, dim, i % a.shape[dim % a.ndim], i % a.shape[dim % a.ndim] + 1, 1)[tuple(0 if d == dim % a.ndim else slice(None) for d in range(a.ndim))],
@@ -1774,6 +1811,12 @@ _FUNC_SPECS = {
     "nextafter_": _nextafter,
     "erfinv": _erfinv,
     "erfinv_": _erfinv,
+    # aten.xlogy + aten.xlog1py (KL divergence, custom losses), PT-AL-h;
+    # special_* aliases ride the same lowering, xlogy_ is the inplace name
+    "xlogy": _xlogy, "xlogy_": _xlogy,
+    "special_xlogy": _xlogy,
+    "xlog1py": _xlog1py,
+    "special_xlog1py": _xlog1py,
     "special_erfinv": _erfinv,
     "special_ndtri": _ndtri,
     "i0": _i0,
@@ -1923,6 +1966,8 @@ _FUNC_SPECS = {
     "hypot": lambda a, b: mx.sqrt(mx.square(_mx(a)) + mx.square(_mx(b))),
     "sinc": lambda a: mx.where(mx.equal(_mx(a), 0), mx.ones_like(_mx(a)), mx.sin(_mx(a) * math.pi) / (_mx(a) * math.pi)),
     "fmod": _fmod,
+    "remainder": _remainder,
+    "trunc": mx.trunc,
     "fliplr": _fliplr,
     "flipud": _flipud,
     "tril_indices": lambda row, col, offset=0, dtype=None, **k: _tri_indices(row, col, offset, False),
