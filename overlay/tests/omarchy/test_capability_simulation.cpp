@@ -446,7 +446,7 @@ TEST_CASE("capability report is stamped with the active profile") {
     CHECK_FALSE(c.cooperative_matrix_f32_8);
     // The wave64 admission clause the dispatch gate reads
     // (subgroup_size == 64 || subgroup_size_64_admitted).
-    CHECK(c.subgroup_size == 64u || c.subgroup_size_64_admitted);
+    CHECK_EQ(c.subgroup_size == 64u || c.subgroup_size_64_admitted, true);
     CHECK(omarchy::cooperative_matrix_advertises(
         c.cooperative_matrix_shapes,
         omarchy::qmm_prefill_coopmat_shape_f16x16()));
@@ -1629,10 +1629,12 @@ int main(int argc, char** argv) {
     for (const char* name :
          {kM1Fork, kM1Stock, kSubgroup64, kSmallSmem, kNoCoopmat,
           kRdna4Radv}) {
-      auto out = omarchy::capsim::apply(
-          hw_report, *omarchy::capsim::find(name));
+      const auto* prof = omarchy::capsim::find(name);
+      auto out = omarchy::capsim::apply(hw_report, *prof);
+      const char* want_name =
+          prof->device_name ? prof->device_name : "probe";
       if (!out.simulated || out.simulation_profile != name ||
-          out.device_name != "probe") {
+          out.device_name != want_name) {
         std::cerr << "unit: apply() did not stamp " << name << "\n";
         return 1;
       }
@@ -1694,17 +1696,17 @@ int main(int argc, char** argv) {
       std::cerr << "unit: m1-g13-legacy delta wrong\n";
       return 1;
     }
-    auto radv = omarchy::capsim::apply(
+    auto rdna4 = omarchy::capsim::apply(
         hw_report, *omarchy::capsim::find(kRdna4Radv));
-    if (radv.subgroup_size != 64 || radv.cooperative_matrix_f32_8 ||
-        radv.device_name != "AMD Radeon RX 9070 (RADV GFX1201)" ||
+    if (rdna4.subgroup_size != 64 || rdna4.cooperative_matrix_f32_8 ||
+        rdna4.device_name != "AMD Radeon RX 9070 (RADV GFX1201)" ||
         !omarchy::cooperative_matrix_advertises(
-            radv.cooperative_matrix_shapes,
+            rdna4.cooperative_matrix_shapes,
             omarchy::qmm_prefill_coopmat_shape_f16x16()) ||
         omarchy::cooperative_matrix_advertises(
-            radv.cooperative_matrix_shapes,
+            rdna4.cooperative_matrix_shapes,
             omarchy::qmm_prefill_coopmat16_bf16_shape()) ||
-        radv.subgroup_size_64_admitted) {
+        rdna4.subgroup_size_64_admitted) {
       std::cerr << "unit: rdna4-radv-coopmat16 delta wrong\n";
       return 1;
     }
