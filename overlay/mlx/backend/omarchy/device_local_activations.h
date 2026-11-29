@@ -188,10 +188,17 @@ inline bool supports_qmm_2x8w2(const QmmWideCaps& caps) {
 // Qmm decode geometry: 2x8w2 (2 rows/slot x 8 slots = 256 threads/WG,
 // 16 cols/WG, hoisted uvec2 loads across Word, Multi, 1-pass interleaved
 // SwiGLU, ResNorm, and OutgateResNorm).
+// G17C (Apple M5 Max) joins as the SUP-lever3 calibration hypothesis: the M5
+// decode census class (GDN hybrid, ~447 dispatches/token on the 13-inch)
+// runs the wide 2x16 route today, and the 2x8w2-vs-wide ABBA in PR
+// (SUP-lever3's plan) either moves the M5 onto the same geometry that
+// reaches parity on the older chips or restores the wide route with the
+// measured numbers.
 inline bool select_qmm_apple_2x8w2(std::string_view device_name) {
   return device_name.find("G13G") != std::string_view::npos ||
       device_name.find("G13C") != std::string_view::npos ||
-      device_name.find("G14C") != std::string_view::npos;
+      device_name.find("G14C") != std::string_view::npos ||
+      device_name.find("G17C") != std::string_view::npos;
 }
 
 // Default 2x8w2 selection when MLX_OMARCHY_QMM_GEOM is unset. The capability
