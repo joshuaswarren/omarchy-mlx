@@ -1792,6 +1792,23 @@ inline uint32_t sdpa_online_rope_max_keys(
   return 0u;
 }
 
+// Q-only rope fold into the 64-key value-phase split-K pass 1
+// (sdpa_decode_split_p1v_bk64.comp -DSDPA_QROPE): the query's rope_rms_norm
+// runs inside the attention dispatch, deleting the rope dispatch and the Q
+// round-trip once per layer. Measured NEGATIVE on G14C (M2D-4, 5-pair ABBA
+// Qwen3-4B, bit-identical ids in all cells): -4.24% decode tok/s in the
+// production window (k_len 1025..1088, the band between the online ceiling
+// and the bk64 ceiling), -4.69% at ctx512 forced onto split+bk64, -5.51% at
+// ctx2048 forced onto bk64 — the fold re-ropes the same four query rows in
+// every 64-key block workgroup, and that redundant work costs more than the
+// 36 saved rope dispatches. Default off on every part;
+// MLX_OMARCHY_SDPA_SPLIT_QROPE=0/1 overrides at plan scan time. Pure.
+inline bool sdpa_split_qrope_default(
+    const std::string& /*device_name*/,
+    uint32_t /*k_len*/) {
+  return false;
+}
+
 inline bool sdpa_online_rope_default(
     const std::string& device_name,
     uint32_t k_len,

@@ -20325,6 +20325,9 @@ void ScaledDotProductAttention::eval_gpu(
           k.strides()[2] % online_align == 0 &&
           v.strides()[1] % online_align == 0 &&
           v.strides()[2] % online_align == 0) {
+        // A pending q-only rope fold skipped the rope that produced q;
+        // this route binds the rope output, so replay it first.
+        omarchy::abort_sdpa_online_rope(out, s);
         omarchy::ComputeParams online_params;
         online_params.rhs_offset = checked_item_offset(k, k.size(), tag, out);
         online_params.aux_offset = checked_item_offset(v, v.size(), tag, out);
@@ -20480,6 +20483,34 @@ void ScaledDotProductAttention::eval_gpu(
             encoder.device().compute().binding_limit() >= 6 &&
             (merge_env > 0 || (merge_env < 0 && !bk64 && omarchy::sdpa_split_merge_default(decode_caps.device_name, static_cast<uint32_t>(k_len))));
         const uint32_t split_rows = split_rows_route ? static_cast<uint32_t>(q_len) : 1u;
+        // M2D-4: fold the query's rope_rms_norm into the 64-key value-phase
+        // pass 1 when the tape planned a q-only rope fold for this node
+        // (fused_chain.cpp). The folded build needs two extra binding
+        // slots (norm weight + rope offsets) and reproduces the
+        // shared-tree norm at row length 128 bit for bit. Anything else
+        // replays the skipped rope and rides the unfused pass 1.
+        const omarchy::SdpaOnlineRopeCtx* split_qrope = nullptr;
+        if (bk64 && head_dim == 128 && split_rows == 1u && !split_merge &&
+            encoder.device().compute().binding_limit() >= 6u) {
+          const auto* rctx = omarchy::find_sdpa_split_qrope(out, s);
+          if (rctx != nullptr && rctx->has_norm &&
+              rctx->rope_dims == static_cast<int>(head_dim) &&
+              (rctx->rope_dims % 2) == 0 && rctx->q_weight != nullptr &&
+              rctx->offset != nullptr) {
+            split_qrope = rctx;
+            split_p1 = omarchy::ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope;
+          }
+        }
+        if (split_qrope == nullptr) {
+          // No fold (or the fold contract refused): a pending q-only plan
+          // must replay its skipped rope before the unfused bindings
+          // read q.
+          omarchy::abort_sdpa_online_rope(out, s);
+        } else {
+          encoder.add_temporary(*split_qrope->q_raw);
+          encoder.add_temporary(*split_qrope->q_weight);
+          encoder.add_temporary(*split_qrope->offset);
+        }
         omarchy::ComputeKernel split_p2 = split_wide ? omarchy::ComputeKernel::SdpaDecodeSplitP2BF16Hd256
             : bk64 ? omarchy::ComputeKernel::SdpaDecodeSplitP2Bk64BF16Hd128 : omarchy::ComputeKernel::SdpaDecodeSplitP2BF16Hd128;
         // Opt-in coalesced-K+V split-K pass 1 (MLX_OMARCHY_SDPA_SPLIT_P1KV=32|64|128).
@@ -20588,6 +20619,50 @@ void ScaledDotProductAttention::eval_gpu(
                 encoder.sdpa_merge_counters(split_params.matrix_m)};
             encoder.dispatch_compute(omarchy::ComputeKernel::SdpaDecodeSplitP1MR4BF16Hd128,
                                      merge_bindings, split_params, split_params.matrix_n, row_blocks);
+          } else if (split_qrope != nullptr) {
+            const uint32_t save_matrix_m = split_params.matrix_m;
+            const uint32_t save_out_offset = split_params.output_offset;
+            const uint32_t save_lhs_offset = split_params.lhs_offset;
+            const uint32_t save_shape0 = split_params.shape[0];
+            const uint32_t save_shape3 = split_params.shape[3];
+            // The rope fields ride the split kernel's free push fields
+            // (the p1v_bk64 SDPA_QROPE contract): eps bits, rope scale
+            // bits, freq exponent log(base)/half_dims, half dims, the row
+            // time index, the offsets buffer offset, the weight offset.
+            split_params.operation =
+                std::bit_cast<uint32_t>(split_qrope->norm_eps);
+            split_params.lhs_size =
+                std::bit_cast<uint32_t>(split_qrope->rope_scale);
+            split_params.beta = static_cast<float>(
+                std::log(static_cast<double>(split_qrope->rope_base)) /
+                static_cast<double>(split_qrope->rope_dims / 2));
+            split_params.dims =
+                static_cast<uint32_t>(split_qrope->rope_dims / 2);
+            split_params.matrix_m = 0u;
+            split_params.aux_size = checked_item_offset(
+                *split_qrope->q_weight, split_qrope->q_weight->size(), tag, out);
+            split_params.output_offset = checked_item_offset(
+                *split_qrope->offset, split_qrope->offset->size(), tag, out);
+            split_params.lhs_offset = checked_item_offset(
+                *split_qrope->q_raw, split_qrope->q_raw->size(), tag, out);
+            split_params.shape[0] = split_qrope->q_head_stride;
+            split_params.shape[3] = 1u;
+            std::array<omarchy::ComputeBinding, 6> split_bindings{
+                binding(*split_qrope->q_raw),
+                binding(k),
+                binding(v),
+                binding(scratch),
+                binding(*split_qrope->q_weight),
+                binding(*split_qrope->offset)};
+            encoder.dispatch_compute(split_p1, split_bindings, split_params, split_params.matrix_n, row_blocks);
+            split_params.matrix_m = save_matrix_m;
+            split_params.output_offset = save_out_offset;
+            split_params.lhs_offset = save_lhs_offset;
+            split_params.shape[0] = save_shape0;
+            split_params.shape[3] = save_shape3;
+            std::array<omarchy::ComputeBinding, 2> split_pass2{binding(scratch), binding(out)};
+            encoder.dispatch_compute(split_p2, split_pass2, split_params, split_params.matrix_m);
+            omarchy::commit_sdpa_online_rope(out);
           } else {
             std::array<omarchy::ComputeBinding, 4> split_bindings{binding(q), binding(k), binding(v), binding(scratch)};
             encoder.dispatch_compute(split_p1, split_bindings, split_params, split_params.matrix_n, row_blocks);
@@ -20613,6 +20688,10 @@ void ScaledDotProductAttention::eval_gpu(
       }
     }
   }
+  // Neither fused nor split took this call: a pending q-only rope fold
+  // still holds its skipped rope; replay it before the paths below read
+  // the rope's output.
+  omarchy::abort_sdpa_online_rope(out, s);
   std::optional<omarchy::SdpaDecodeMaskLayout> decode_mask;
   omarchy::ComputeBinding mask_binding{};
   if (inputs.size() == 4 && !has_sinks_ && !do_causal_ &&
