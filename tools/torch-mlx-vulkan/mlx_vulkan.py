@@ -5578,6 +5578,27 @@ def _bucketize(v, b, out_int32=False, right=False):
     return count.astype(mx.int32 if out_int32 else mx.int64)
 
 
+def _fft_axes(a, dim, s=None):
+    # mx.fft requires explicit axes whenever s is set. torch.fft.fftn
+    # semantics: dim=None + s=None transforms every dim; dim=None with s
+    # given transforms the LAST len(s) dims (torch docs); dim given wins.
+    if dim is None:
+        if s is None:
+            return None
+        return list(range(a.ndim - len(s), a.ndim))
+    return dim if isinstance(dim, list) else list(dim)
+
+
+def _fft_roll(a, dim, direction):
+    """torch.fft.fftshift rolls each listed dim by +n//2, ifftshift by
+    -(n//2); the pair composes back to the input at every length, even
+    and odd. dim=None rolls every dim, like torch."""
+    dims = range(a.ndim) if dim is None else [d % a.ndim for d in (dim if isinstance(dim, (list, tuple)) else [dim])]
+    for d in dims:
+        a = mx.roll(a, direction * (a.shape[d] // 2), axis=d)
+    return a
+
+
 def _lu_perm_rows(b, piv, inverse=False):
     # torch LU pivots are 1-based and applied in order: row i swaps with
     # piv[i]-1. Composing the swaps into one row-gather permutation; the
@@ -7028,13 +7049,17 @@ _FUNC_SPECS = {
     "stft": lambda a, n_fft, hop_length=None, win_length=None, window=None, normalized=False, onesided=None, return_complex=None, align_to_window=None: _stft(a, n_fft, hop_length, win_length, window, normalized, onesided, return_complex, align_to_window),
     "fft_irfft": lambda a, n=None, dim=-1, norm=None: mx.fft.irfft(_mx(a), n, axis=dim, norm=norm or "backward"),
     # PT-AU-c: 2-D transforms (vision, spectrogram models)
-    "fft_fft2": lambda a, s=None, dim=(-2, -1), norm=None: mx.fft.fft2(_mx(a), s, axes=dim, norm=norm or "backward"),
+    "fft_fft2": lambda a, s=None, dim=(-2, -1), norm=None: mx.fft.fft2(_mx(a), s, axes=_fft_axes(_mx(a), dim), norm=norm or "backward"),
     "fft_ifft2": lambda a, s=None, dim=(-2, -1), norm=None: mx.fft.ifft2(_mx(a), s, axes=dim, norm=norm or "backward"),
     "fft_hfft2": lambda a, s=None, dim=(-2, -1), norm=None: _hfftn(a, s, dim, norm),
     "fft_hfftn": _hfftn,
     "fft_ihfft2": lambda a, s=None, dim=(-2, -1), norm=None: _ihfftn(a, s, dim, norm),
     "fft_ihfftn": _ihfftn,
     "istft": _istft,
+    "fft_fftn": lambda a, s=None, dim=None, norm=None: mx.fft.fftn(_mx(a), s, axes=_fft_axes(_mx(a), dim, s), norm=norm or "backward"),
+    "fft_ifftn": lambda a, s=None, dim=None, norm=None: mx.fft.ifftn(_mx(a), s, axes=_fft_axes(_mx(a), dim, s), norm=norm or "backward"),
+    "fft_fftshift": lambda a, dim=None: _fft_roll(_mx(a), dim, +1),
+    "fft_ifftshift": lambda a, dim=None: _fft_roll(_mx(a), dim, -1),
     "select": lambda a, dim, i: _slice(a, dim, i % a.shape[dim % a.ndim], i % a.shape[dim % a.ndim] + 1, 1)[tuple(0 if d == dim % a.ndim else slice(None) for d in range(a.ndim))],
     "slice": _slice, "narrow": lambda a, dim, s, n: _slice(a, dim, s, s + n, 1),
     "narrow_copy": lambda a, dim, start, length: _slice(a, dim, start, start + length, 1),

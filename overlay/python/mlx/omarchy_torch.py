@@ -1076,6 +1076,27 @@ def _mode(a, dim=-1, keepdim=False):
     return (vals.astype(a.dtype), index.astype(mx.int64))
 
 
+def _fft_axes(a, dim, s=None):
+    # mx.fft requires explicit axes whenever s is set. torch.fft.fftn
+    # semantics: dim=None + s=None transforms every dim; dim=None with s
+    # given transforms the LAST len(s) dims (torch docs); dim given wins.
+    if dim is None:
+        if s is None:
+            return None
+        return list(range(a.ndim - len(s), a.ndim))
+    return dim if isinstance(dim, list) else list(dim)
+
+
+def _fft_roll(a, dim, direction):
+    # torch.fft.fftshift rolls each listed dim by +n//2, ifftshift by
+    # -(n//2); the pair composes back at every length (PT-Q61). dim=None
+    # rolls every dim, like torch.
+    dims = range(a.ndim) if dim is None else [d % a.ndim for d in (dim if isinstance(dim, (list, tuple)) else [dim])]
+    for d in dims:
+        a = mx.roll(a, direction * (a.shape[d] // 2), axis=d)
+    return a
+
+
 def _kthvalue(a, k, dim=-1, keepdim=False):
     """torch.kthvalue parity: the k-th smallest value along dim plus its
     index. Sort + index: the ascending sort's k-1 slot. torch CPU's own
@@ -1751,7 +1772,6 @@ def _nan_to_num(a, nan=None, posinf=None, neginf=None):
     r = mx.where(r == float("-inf"),
                  -fmax if neginf is None else float(neginf), r)
     return r
-
 _FUNC_SPECS = {
     "matmul": mx.matmul, "bmm": mx.matmul, "mm": mx.matmul,
     "addmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m1, m2),
@@ -2068,6 +2088,13 @@ _FUNC_SPECS = {
     "tensor": lambda d, **k: _mx(d) if isinstance(d, torch.Tensor) else mx.array(np.array(_torch(d)) if isinstance(d, (list, tuple)) else d),
     "as_tensor": lambda d, **k: _mx(d),
     "einsum_fn": mx.einsum,
+    # PT-Q61: N-D transforms — torch's axes tuple + norm modes map straight
+    # onto mx.fft (norm=None means "backward" in both); s is the shared
+    # numpy-style pad/crop. Shifts are axis rolls, no CPU fallback.
+    "fft_fftn": lambda a, s=None, dim=None, norm=None: mx.fft.fftn(_mx(a), s, axes=_fft_axes(_mx(a), dim, s), norm=norm or "backward"),
+    "fft_ifftn": lambda a, s=None, dim=None, norm=None: mx.fft.ifftn(_mx(a), s, axes=_fft_axes(_mx(a), dim, s), norm=norm or "backward"),
+    "fft_fftshift": lambda a, dim=None: _fft_roll(_mx(a), dim, +1),
+    "fft_ifftshift": lambda a, dim=None: _fft_roll(_mx(a), dim, -1),
 }
 
 def _raise(name):
