@@ -806,7 +806,7 @@ int main(int argc, char** argv) {
     unsetenv("MLX_OMARCHY_SDPA_HD256_FAST");
     unsetenv("MLX_OMARCHY_PROLOGUE_NORM");
     if (!mlx::core::omarchy::prologue_norm_default_part("Apple M2 Max (G14C B1)") ||
-        mlx::core::omarchy::prologue_norm_default_part("Apple M1 (G13G B1)") ||
+        !mlx::core::omarchy::prologue_norm_default_part("Apple M1 (G13G B1)") ||
         mlx::core::omarchy::prologue_norm_default_part("Apple M1 Max (G13C C0)") ||
         !mlx::core::omarchy::prologue_norm_default_part("Apple M6 (G18G B1)") ||
         mlx::core::omarchy::prologue_norm_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
@@ -1253,8 +1253,15 @@ int main(int argc, char** argv) {
       }
     }
     // G13C large-vocab lm_head R2S16W2FastMidsbB1 (512t, 32 cols/WG, BATCH1)
-    // must be 0-ULP bit-identical to Word R2S8W2Fast.
-    {
+    // must be 0-ULP bit-identical to Word R2S8W2Fast. The scenario binds
+    // ~1 GiB at one storage-buffer binding, so a device whose
+    // maxStorageBufferRange is smaller (lavapipe's 128 MiB) cannot run it —
+    // skip there rather than count a capacity limit as a failure.
+    if (caps.max_storage_buffer_range < (VkDeviceSize)1073741824) {
+      std::cout << "skip: lm_g13c_r2s16_midsb_b1 needs a 1 GiB storage "
+                   "binding, device allows "
+                << caps.max_storage_buffer_range << "\n";
+    } else {
       std::string base = "/tmp/w7p-geom-base.bin";
       std::string other = "/tmp/w7p-geom-other.bin";
       setenv("MLX_OMARCHY_QMM_GEOM", "2x8w2", 1);
