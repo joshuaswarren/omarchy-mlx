@@ -6774,6 +6774,15 @@ def _nansum(a, dim=None, keepdim=False, dtype=None):
     return _sum(mx.where(mx.isnan(a), mx.zeros_like(a), a), dim, keepdim, dtype)
 
 
+def _nanmean(a, dim=None, keepdim=False, dtype=None):
+    a = _mx(a)
+    mask = mx.isnan(a)
+    zeroed = mx.where(mask, mx.zeros_like(a), a)
+    good = (~mask).sum() if dim is None else (~mask).sum(axis=dim, keepdims=bool(keepdim))
+    total = _sum(zeroed, dim, keepdim, dtype)
+    return total / good
+
+
 def _fillv(a, v):
     a = _mx(a)
     v = _mx(v)
@@ -7651,6 +7660,7 @@ _FUNC_SPECS = {
     "index_reduce": _index_reduce,
     "index_reduce_": lambda a, *r, **k: _inplace_result(_index_reduce(a, *r, **k), a),
     "nansum": _nansum,
+    "nanmean": _nanmean,
     "dist": _dist,
     "to_dense": lambda a, dtype=None, **k: _mx(a).astype(_MX_DT[dtype]) if dtype is not None and dtype in _MX_DT else _mx(a),
     "zero": lambda a: mx.zeros_like(_mx(a)),
