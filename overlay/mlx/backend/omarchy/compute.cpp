@@ -2892,6 +2892,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
 
     // 64-lane workgroup (qmm_coopmat16_bf16.comp).
     case ComputeKernel::QmmPrefillCoopmat16BF16:
+    case ComputeKernel::QmmPrefillCoopmat16BF16K32:
+    case ComputeKernel::QmmPrefillCoopmat16BF16K64:
       return 64u;
 
     // 128-lane workgroups (SLOTS_PER_GROUP=4 or ROPE_NORM_THREADS=128).
@@ -2994,6 +2996,11 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // 128-lane Apple RMSNorm variant (NORM_WG=128): four 32-lane
     // subgroups, same reduction tree as the 256-lane build.
     case ComputeKernel::FastRmsNormAppleBF16WG128:
+    // 64-row CMAT16 qmm prefill tile (qmm_coopmat16_bf16.comp -DSG4):
+    // four 32-lane subgroups.
+    case ComputeKernel::QmmPrefillCoopmat16BF16M64:
+    case ComputeKernel::QmmPrefillCoopmat16BF16M64K32:
+    case ComputeKernel::QmmPrefillCoopmat16BF16M64K64:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and
@@ -3064,6 +3071,11 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // Fused gather+dequant+norm (gather_dequant_norm.comp): 32-lane
     // subgroupAdd plus an eight-subgroup combine, 256-lane workgroup.
     case ComputeKernel::GatherDequantNormBF16:
+    // 128-row CMAT16 qmm prefill tile (qmm_coopmat16_bf16.comp -DSG8):
+    // eight 32-lane subgroups.
+    case ComputeKernel::QmmPrefillCoopmat16BF16M128:
+    case ComputeKernel::QmmPrefillCoopmat16BF16M128K32:
+    case ComputeKernel::QmmPrefillCoopmat16BF16M128K64:
       return 256u;
 
     // 320-lane workgroups (SLOTS_PER_GROUP=10).

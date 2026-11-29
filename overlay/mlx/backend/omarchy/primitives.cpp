@@ -10131,6 +10131,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       const uint32_t c16_lanes = omarchy::qmm_cmat16_lanes(c16_rows);
       if (c16_lanes > coopmat_caps.max_compute_work_group_invocations ||
           c16_lanes > coopmat_caps.max_compute_work_group_size[0] ||
+          (coopmat_caps.subgroup_size != 32u &&
+           c16_lanes >
+               coopmat_caps.subgroup_size_32_admitted_max_wg) ||
           omarchy::qmm_cmat16_shared_bytes(c16_rows, c16_step_k) >
               coopmat_caps.max_compute_shared_memory_size) {
         c16_rows = 32u;
