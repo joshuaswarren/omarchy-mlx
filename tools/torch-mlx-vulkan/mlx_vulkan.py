@@ -4462,14 +4462,24 @@ def _aminmax(a, dim=None, keepdim=False):
 def _searchsorted(seq, self_, out_int32=False, right=False, side=None, sorter=None):
     seq, v = _mx(seq), _mx(self_)
     if sorter is not None:
-        seq = mx.take(seq, _mx(sorter).astype(mx.int64))
-    idx = mx.searchsorted(seq, v, side=side or ("right" if right else "left"))
+        sr = _mx(sorter).astype(mx.int64)
+        if seq.ndim == 1:
+            seq = mx.take(seq, sr)
+        else:
+            seq = mx.stack([mx.take(seq[b], sr[b]) for b in range(seq.shape[0])])
+    sd = side or ("right" if right else "left")
+    if seq.ndim == 1:
+        idx = mx.searchsorted(seq, v, side=sd)
+    else:
+        if v.ndim < 2 or seq.shape[0] != v.shape[0]:
+            return _raise("searchsorted batched sequence needs batched values")
+        idx = mx.stack(
+            [mx.searchsorted(seq[b], v[b], side=sd) for b in range(seq.shape[0])]
+        )
     return idx.astype(mx.int32 if out_int32 else mx.int64)
 
 def _bucketize(a, boundaries, out_int32=False, right=False):
-    idx = mx.searchsorted(_mx(boundaries), _mx(a),
-                          side="right" if right else "left")
-    return idx.astype(mx.int32 if out_int32 else mx.int64)
+    return _searchsorted(boundaries, a, out_int32=out_int32, right=right)
 
 def _unique_consecutive(a, return_inverse=False, return_counts=False, dim=None):
     a = _mx(a)
