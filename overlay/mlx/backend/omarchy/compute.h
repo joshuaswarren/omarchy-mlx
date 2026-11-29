@@ -1482,6 +1482,9 @@ enum class ComputeKernel : uint16_t {
   // ResNormVec R2S20W2Fast (640 threads / 20 subgroups / 40 cols/WG = 64 WGs,
   // exact 1-uvec4/thread epilogue on lanes 0..319).
   QmmVecQ4ResNormBF16R2S20W2VecUpFast,
+  // Appended to keep profile kernel ids stable: 128-lane variant of
+  // FastRmsNormAppleBF16 (NORM_WG=128), env-selected for the WG screen.
+  FastRmsNormAppleBF16WG128,
   // Appended to keep profile kernel ids stable: G14C 34-WG/wave-packed QMM
   // decode builds (68 WGs D=2560 ResNormVec R2S19, 101 WGs 3M Multi R2S31,
   // and 67 WGs D=4096 ResNormVec4 R2S31 with 512-thread epilogue).
