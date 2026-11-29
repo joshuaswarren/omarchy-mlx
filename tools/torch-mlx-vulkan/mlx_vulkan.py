@@ -7282,10 +7282,10 @@ _FUNC_SPECS = {
     "gcd": _gcd, "lcm": _lcm,
     "negative": mx.negative, "isnan": mx.isnan, "isinf": mx.isinf,
     "isposinf": mx.isposinf, "isneginf": mx.isneginf,
-    # aten.sign/sgn: sign(0)=0, sign(NaN)=NaN. mx.sign alone yields 0.0 on
-    # NaN (sign-bit extraction), so NaN propagates explicitly.
-    "sign": lambda a: _mx_nan_propagating_sign(a),
-    "sgn": lambda a: _mx_nan_propagating_sign(a),
+    # aten.sign/sgn: sign(0)=0, sign(NaN)=0 (sign-bit extraction); mx.sign
+    # matches.
+    "sign": mx.sign,
+    "sgn": mx.sign,
     "isfinite": lambda a: mx.logical_not(mx.isinf(a)),
     "linspace": lambda s, e, n, **k: mx.linspace(s, e, n),
     "arange": lambda *a, **k: _arange(*a, **k),
@@ -7360,7 +7360,7 @@ _FUNC_SPECS = {
     # IEEE sign-magnitude int view so -0.0 and -NaN keep aten semantics;
     # frexp normalizes subnormals through a 2^25 scale; heaviside takes
     # the values arg at x==0.
-    "sgn_": lambda a: _mx_nan_propagating_sign(a),
+    "sgn_": mx.sign,
     "signbit": _signbit,
     "heaviside": _heaviside, "heaviside_": _heaviside,
     "copysign": _copysign, "copysign_": _copysign,
@@ -7501,12 +7501,6 @@ _FUNC_SPECS.update(_INPLACE_SPECS)
 
 def _raise(name):
     raise NotImplementedError(name)
-
-def _mx_nan_propagating_sign(a):
-    """aten.sign/sgn semantics: sign(0)=+-0.0, sign(NaN)=NaN (mx.sign alone
-    loses the NaN, returning 0.0)."""
-    a = _mx(a)
-    return mx.where(mx.isnan(a), a, mx.sign(a))
 
 def _q71_dt(k, default=None):
     # Producer dtype kwarg: torch dtypes must map through _MX_DT; an
