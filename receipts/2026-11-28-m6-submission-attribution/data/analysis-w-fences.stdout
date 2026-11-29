@@ -1,0 +1,2 @@
+r419 wheels: fences=410 init->sig med=47.0ms mean=46.9ms cadence med=48.0ms
+bench wall: 128 tok at 7.02 tok/s = 142.4ms/tok; at 7.05 = 141.8ms/tok

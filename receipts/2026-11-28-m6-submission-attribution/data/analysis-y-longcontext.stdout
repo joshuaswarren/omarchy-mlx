@@ -1,0 +1,7 @@
+runtime-b: 95 tokens over 41.7s -> 2.28 tok/s; steady t1-gap median=488.3ms
+  cmd_record/wave_emit: n=258 total=18.783s mean=72.80ms
+  queue_submit/vk_queue_submit: n=258 total=123.676s mean=479.36ms / window 152.9s = 81%
+  submit->first fence init: mean=88.7ms med=80.9ms; last sig->return: mean=6.8ms med=7.0ms
+  fence span median=105.6ms; signal->signal cadence median=101.6ms
+  fence_wait python: n=712 mean=23.5ms total=16.76s
+untraced runtime-b (512-prompt): 95 tok over 27.5s = 3.45 tok/s; gap med=298.7ms
