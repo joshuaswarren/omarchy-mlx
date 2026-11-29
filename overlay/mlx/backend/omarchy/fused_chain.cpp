@@ -904,6 +904,11 @@ struct SdpaOnlineRopePlan {
   SdpaOnlineRopeCtx ctx;
   bool q_skipped{false};
   bool k_skipped{false};
+  // Q-side-only fold for the split-K route (M2D-4): the plan skips just
+  // the query's rope_rms_norm; the K rope and the KV write run the
+  // ordinary path. k_rope/k_raw mirror the q fields; pair_index is
+  // unused and the state stays pending until the split route fires.
+  bool q_fold_only{false};
   enum class State : uint8_t { pending, k_bound, done, failed } state{
       State::pending};
 };
@@ -1827,6 +1832,7 @@ struct SdpaOnlineRopeTmpl {
   float base{0.0f};
   float scale{1.0f};
   int dims{0};
+  bool q_fold_only{false};
 };
 
 struct RopePairTmpl {
@@ -2394,7 +2400,8 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
         p.eps,
         p.base,
         p.scale,
-        p.dims});
+        p.dims,
+        p.q_fold_only});
   }
 
   // 10. RoPE pairs.
@@ -2792,12 +2799,15 @@ bool instantiate_fold_plan(
     const array& q_rope = tape[pt.q_rope_idx];
     const array& k_rope = tape[pt.k_rope_idx];
     const array& sdpa = tape[pt.sdpa_idx];
-    if (!rope_offset_shared(q_rope.inputs()[1], k_rope.inputs()[1])) {
+    if (!pt.q_fold_only &&
+        !rope_offset_shared(q_rope.inputs()[1], k_rope.inputs()[1])) {
       return false;
     }
-    const auto& pair = state.slice_update_pairs[pt.pair_index];
-    if (!pair.direct || !pair.windows[0] || !pair.windows[1]) {
-      return false;
+    if (!pt.q_fold_only) {
+      const auto& pair = state.slice_update_pairs[pt.pair_index];
+      if (!pair.direct || !pair.windows[0] || !pair.windows[1]) {
+        return false;
+      }
     }
     std::optional<array> q_weight;
     std::optional<array> k_weight;
@@ -2847,11 +2857,15 @@ bool instantiate_fold_plan(
         SdpaOnlineRopeCtx{},
         false,
         false,
+        pt.q_fold_only,
         SdpaOnlineRopePlan::State::pending});
     state.sdpa_online_rope_skip_roles.emplace(q_rope.id(), pi);
-    state.sdpa_online_rope_skip_roles.emplace(k_rope.id(), pi);
-    state.sdpa_online_rope_su_roles.emplace(pair.nodes[0].id(), pi);
-    state.sdpa_online_rope_su_roles.emplace(pair.nodes[1].id(), pi);
+    if (!pt.q_fold_only) {
+      state.sdpa_online_rope_skip_roles.emplace(k_rope.id(), pi);
+      const auto& pair = state.slice_update_pairs[pt.pair_index];
+      state.sdpa_online_rope_su_roles.emplace(pair.nodes[0].id(), pi);
+      state.sdpa_online_rope_su_roles.emplace(pair.nodes[1].id(), pi);
+    }
     state.sdpa_online_rope_roles.emplace(sdpa.id(), pi);
   }
 
@@ -4783,12 +4797,20 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       const Device* sdpa_dev = stream_device(sdpa);
       const bool has_outgate = state->sdpa_outgate_plans.count(sdpa.id()) != 0;
-      if (sdpa_dev == nullptr ||
-          !sdpa_online_rope_enabled(
-              sdpa_dev->capabilities(),
-              static_cast<uint32_t>(k_in->shape(2)),
-              head_dim,
-              has_outgate)) {
+      if (sdpa_dev == nullptr) {
+        continue;
+      }
+      const bool q_fold_only = !sdpa_online_rope_enabled(
+          sdpa_dev->capabilities(),
+          static_cast<uint32_t>(k_in->shape(2)),
+          head_dim,
+          has_outgate);
+      if (q_fold_only &&
+          (has_outgate ||
+           !sdpa_split_qrope_enabled(
+               sdpa_dev->capabilities(),
+               static_cast<uint32_t>(k_in->shape(2)),
+               head_dim))) {
         continue;
       }
       if (!is_op(q_rope, typeid(fast::RoPE)) || uses[q_rope->id()] != 1 ||
@@ -4796,6 +4818,99 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           state->sdpa_online_rope_skip_roles.count(q_rope->id()) ||
           (claimed.count(q_rope->id()) &&
            !state->rope_norm_roles.count(q_rope->id()))) {
+        continue;
+      }
+      if (q_fold_only) {
+        // M2D-4: the online route is disabled on this part — fold only
+        // the query's rope_rms_norm into the split-K pass 1
+        // (SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope); the K rope and the KV
+        // cache write run the ordinary path. Full-rotary, forward,
+        // non-traditional, norm-carrying only: the folded kernel
+        // reproduces the shared-tree reduction at row length 128 and
+        // always applies the weight chain, so plain ropes keep the
+        // unfused route.
+        const auto& qr =
+            static_cast<const fast::RoPE&>(q_rope->primitive());
+        const auto& qst = qr.state();
+        const int rope_dims = std::get<1>(qst);
+        if (!std::get<5>(qst) || std::get<2>(qst) || rope_dims != head_dim ||
+            q_rope->inputs().size() < 2 || q_rope->inputs()[1].size() != 1 ||
+            q_rope->inputs()[1].dtype() != int32 ||
+            q_rope->primitive().stream() != sdpa.primitive().stream()) {
+          continue;
+        }
+        auto* q_fold_ptr = state->rope_norm_roles.find(q_rope->id());
+        const bool q_inline_norm =
+            qr.has_norm() && q_rope->inputs().size() == 3;
+        const bool q_folded_norm = q_fold_ptr != nullptr && !qr.has_norm();
+        bool has_norm = false;
+        float eps = 0.0f;
+        int q_fold_idx = -1;
+        array q_raw = q_rope->inputs()[0];
+        std::optional<array> q_weight;
+        std::optional<array> q_view;
+        std::shared_ptr<Primitive> q_view_prim;
+        if (q_inline_norm) {
+          if (q_rope->inputs()[2].dtype() != bfloat16 ||
+              q_rope->inputs()[2].size() != static_cast<size_t>(head_dim)) {
+            continue;
+          }
+          has_norm = true;
+          eps = qr.norm_eps();
+          q_weight = q_rope->inputs()[2];
+        } else if (q_folded_norm) {
+          const auto& qf = state->rope_norms[*q_fold_ptr];
+          if (qf.w.size() != static_cast<size_t>(head_dim)) {
+            continue;
+          }
+          has_norm = true;
+          eps = qf.eps;
+          q_fold_idx = static_cast<int>(*q_fold_ptr);
+          q_raw = qf.x;
+          q_weight = qf.w;
+          q_view = qf.view;
+          q_view_prim = qf.view_prim;
+        } else {
+          continue;
+        }
+        if (q_raw.dtype() != bfloat16) {
+          continue;
+        }
+        const size_t plan_idx = state->sdpa_online_rope_plans.size();
+        state->sdpa_online_rope_plans.push_back(SdpaOnlineRopePlan{
+            *q_rope,
+            *q_rope,
+            sdpa,
+            q_raw,
+            q_raw,
+            q_rope->inputs()[1],
+            q_weight,
+            q_weight,
+            q_view,
+            q_view,
+            q_view_prim,
+            q_view_prim,
+            q_rope->primitive_ptr(),
+            q_rope->primitive_ptr(),
+            q_rope->inputs(),
+            q_rope->inputs(),
+            q_fold_idx,
+            -1,
+            0u,
+            has_norm,
+            eps,
+            std::get<3>(qst),
+            std::get<4>(qst),
+            rope_dims,
+            SdpaOnlineRopeCtx{},
+            false,
+            false,
+            true,
+            SdpaOnlineRopePlan::State::pending});
+        state->sdpa_online_rope_skip_roles.emplace(q_rope->id(), plan_idx);
+        state->sdpa_online_rope_roles.emplace(sdpa.id(), plan_idx);
+        claimed.put_if_absent(q_rope->id(), 1);
+        claimed.put_if_absent(sdpa.id(), 1);
         continue;
       }
       const array* k_su = k_in;
@@ -4944,6 +5059,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           std::get<4>(qst),
           rope_dims,
           SdpaOnlineRopeCtx{},
+          false,
           false,
           false,
           SdpaOnlineRopePlan::State::pending});
@@ -5654,6 +5770,20 @@ bool sdpa_online_rope_enabled(
   return sdpa_online_rope_default(caps.device_name, k_len, head_dim, has_outgate);
 }
 
+bool sdpa_split_qrope_enabled(
+    const CapabilityReport& caps,
+    uint32_t k_len,
+    int head_dim) {
+  if (!fused_chain_enabled() || head_dim != 128) {
+    return false;
+  }
+  const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_QROPE");
+  if (env != nullptr && env[0] != '\0') {
+    return std::strcmp(env, "0") != 0;
+  }
+  return omarchy::sdpa_split_qrope_default(caps.device_name, k_len);
+}
+
 static bool resolve_sdpa_rope_head_stride(
     const array& raw,
     const std::optional<array>& view,
@@ -5813,6 +5943,57 @@ const SdpaOnlineRopeCtx* find_sdpa_online_rope(
   return &plan.ctx;
 }
 
+const SdpaOnlineRopeCtx* find_sdpa_split_qrope(
+    const array& out,
+    const Stream& stream) {
+  if (!eager_state) {
+    return nullptr;
+  }
+  auto it = eager_state->sdpa_online_rope_roles.find(out.id());
+  if (it == eager_state->sdpa_online_rope_roles.end()) {
+    return nullptr;
+  }
+  auto& plan = eager_state->sdpa_online_rope_plans[it->second];
+  if (!plan.q_fold_only ||
+      plan.state != SdpaOnlineRopePlan::State::pending || !plan.q_skipped ||
+      !plan.has_norm) {
+    return nullptr;
+  }
+  const bool weight_ok = plan.q_weight.has_value() &&
+      plan.q_weight->data_shared_ptr() != nullptr &&
+      plan.q_weight->offset() % plan.q_weight->itemsize() == 0;
+  const bool off_ok = plan.offset.data_shared_ptr() != nullptr &&
+      plan.offset.offset() % plan.offset.itemsize() == 0;
+  uint32_t q_hs = 0;
+  if (!weight_ok || !off_ok || plan.q_raw.data_shared_ptr() == nullptr ||
+      plan.q_raw.ndim() != 4 || plan.q_raw.strides()[3] != 1 ||
+      !resolve_sdpa_rope_head_stride(
+          plan.q_raw,
+          plan.q_view,
+          plan.q_view_prim,
+          plan.sdpa.shape(1),
+          plan.sdpa.shape(3),
+          q_hs)) {
+    abort_sdpa_online_rope(out, stream);
+    return nullptr;
+  }
+  plan.ctx = SdpaOnlineRopeCtx{
+      &plan.q_raw,
+      nullptr,
+      &plan.offset,
+      plan.q_weight.has_value() ? &*plan.q_weight : nullptr,
+      nullptr,
+      nullptr,
+      q_hs,
+      0,
+      plan.has_norm,
+      plan.eps,
+      plan.base,
+      plan.scale,
+      plan.dims};
+  return &plan.ctx;
+}
+
 void commit_sdpa_online_rope(const array& out) {
   if (!eager_state) {
     return;
@@ -5859,12 +6040,17 @@ void abort_sdpa_online_rope(const array& out, const Stream& stream) {
     }
   }
   plan.state = SdpaOnlineRopePlan::State::failed;
-  auto& pair = eager_state->slice_update_pairs[plan.pair_index];
   // k_su already bound window.node to k_cache storage: temporarily re-arm
   // pair.state = pending so k_rope's replay writes straight into window.node.
-  if (pair.direct && pair.windows[0].has_value() &&
-      pair.windows[0]->node.data_shared_ptr() != nullptr) {
-    pair.state = SliceUpdatePair::State::pending;
+  // q-only split plans carry no KV pair.
+  bool rearmed = false;
+  if (!plan.q_fold_only) {
+    auto& pair = eager_state->slice_update_pairs[plan.pair_index];
+    if (pair.direct && pair.windows[0].has_value() &&
+        pair.windows[0]->node.data_shared_ptr() != nullptr) {
+      pair.state = SliceUpdatePair::State::pending;
+      rearmed = true;
+    }
   }
   if (plan.q_skipped) {
     replay_sdpa_rope_side(
@@ -5874,8 +6060,9 @@ void abort_sdpa_online_rope(const array& out, const Stream& stream) {
     replay_sdpa_rope_side(
         plan.k_rope, plan.k_rope_prim, plan.k_rope_inputs, plan.k_norm_fold, stream);
   }
-  if (pair.direct) {
-    pair.state = SliceUpdatePair::State::done;
+  if (rearmed) {
+    eager_state->slice_update_pairs[plan.pair_index].state =
+        SliceUpdatePair::State::done;
   }
 }
 

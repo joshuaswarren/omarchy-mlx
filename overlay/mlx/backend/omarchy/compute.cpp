@@ -268,6 +268,7 @@
 #include "fast_rope_norm_apple_bf16.h"
 #include "fast_rope_norm_pair_bf16.h"
 #include "fast_rope_norm_pair_apple_bf16.h"
+#include "fast_rope_norm_pair_bf16_w64.h"
 #include "fast_rope_norm_bf16_w128.h"
 #include "fast_rope_norm_apple_bf16_w128.h"
 
@@ -381,6 +382,7 @@
 #include "sdpa_decode_split_p1v_g8.h"
 #include "sdpa_decode_split_p2.h"
 #include "sdpa_decode_split_p1v_bk64.h"
+#include "sdpa_decode_split_p1v_bk64_qrope.h"
 #include "sdpa_decode_split_p1m_g4.h"
 #include "sdpa_decode_split_p2_bk64.h"
 #include "sdpa_decode_split_p1_hd256_g1.h"
@@ -715,6 +717,7 @@
 #include "fast_rms_norm_f16.h"
 #include "fast_rms_norm_bf16.h"
 #include "fast_rms_norm_apple_bf16.h"
+#include "fast_rms_norm_apple_bf16_wg128.h"
 #include "fast_add_norm_apple_bf16.h"
 #include "fast_layer_norm_f32.h"
 #include "fast_layer_norm_f16.h"
@@ -1389,6 +1392,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {fast_rms_norm_bf16, fast_rms_norm_bf16_size};
     case ComputeKernel::FastRmsNormAppleBF16:
       return {fast_rms_norm_apple_bf16, fast_rms_norm_apple_bf16_size};
+    case ComputeKernel::FastRmsNormAppleBF16WG128:
+      return {fast_rms_norm_apple_bf16_wg128, fast_rms_norm_apple_bf16_wg128_size};
     case ComputeKernel::FastLayerNormF32:
       return {fast_layer_norm_f32, fast_layer_norm_f32_size};
     case ComputeKernel::FastLayerNormF16:
@@ -1512,6 +1517,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::FastRopeNormPairAppleBF16:
       return {fast_rope_norm_pair_apple_bf16,
               fast_rope_norm_pair_apple_bf16_size};
+    case ComputeKernel::FastRopeNormPairBF16W64:
+      return {fast_rope_norm_pair_bf16_w64, fast_rope_norm_pair_bf16_w64_size};
     case ComputeKernel::SdpaDecodeOnlineSg32BF16Hd128:
       return {sdpa_decode_online_sg32_bf16_hd128,
               sdpa_decode_online_sg32_bf16_hd128_size};
@@ -2149,6 +2156,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {sdpa_decode_split_p2, sdpa_decode_split_p2_size};
     case ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128:
       return {sdpa_decode_split_p1v_bk64, sdpa_decode_split_p1v_bk64_size};
+    case ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope:
+      return {sdpa_decode_split_p1v_bk64_qrope, sdpa_decode_split_p1v_bk64_qrope_size};
     case ComputeKernel::SdpaDecodeSplitP2Bk64BF16Hd128:
       return {sdpa_decode_split_p2_bk64, sdpa_decode_split_p2_bk64_size};
     case ComputeKernel::SdpaDecodeSplitP1MR4BF16Hd128:
@@ -2880,6 +2889,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSplitP1VR4BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitP1VR8BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope:
     case ComputeKernel::SdpaDecodeSplitP1MR4BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitP1R1BF16Hd256:
     case ComputeKernel::SdpaDecodeSplitP1R2BF16Hd256:
@@ -2924,6 +2934,9 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::MatmulDirectBF16C16Nt:
     case ComputeKernel::MatmulDirectBF16C16Tn:
     case ComputeKernel::MatmulDirectBF16C16Tt:
+    // 128-lane Apple RMSNorm variant (NORM_WG=128): four 32-lane
+    // subgroups, same reduction tree as the 256-lane build.
+    case ComputeKernel::FastRmsNormAppleBF16WG128:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and
