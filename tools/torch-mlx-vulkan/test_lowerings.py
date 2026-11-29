@@ -5283,6 +5283,28 @@ def test_forward_losses():
                                atol=1e-5), (str(target), kwargs, got, ref_t)
     print("test_forward_losses PASS")
 
+def test_nanmean_family():
+    # Q-13: aten.nanmean — mean over non-NaN cells only, dim/keepdim like
+    # nansum; all-NaN slices give NaN like torch; dtype is an output cast.
+    import mlx.core as mx
+
+    x = torch.tensor([[1.0, float("nan"), 3.0], [float("nan"), float("nan"), 6.0]])
+    got = mlx_vulkan.ATEN_TABLE["nanmean"](mx.array(x.numpy()))
+    assert np.allclose(_np(got), torch.nanmean(x).numpy(), atol=1e-6), "nanmean all-cells"
+    for dim, kd in ((0, False), (0, True), (1, False), (1, True), (-1, False)):
+        ref = torch.nanmean(x, dim=dim, keepdim=kd)
+        got = mlx_vulkan.ATEN_TABLE["nanmean"](mx.array(x.numpy()), dim, keepdim=kd)
+        assert np.allclose(_np(got), ref.numpy(), atol=1e-6, equal_nan=True), (dim, kd)
+    got = mlx_vulkan.ATEN_TABLE["nanmean"](mx.array(x.numpy()), 1, dtype=torch.float32)
+    assert _np(got).dtype == np.float32, "nanmean dtype cast"
+    # nan_to_num/nansum regression pins alongside the new nanmean
+    filled = mlx_vulkan.ATEN_TABLE["nan_to_num"](mx.array(x.numpy()))
+    assert np.array_equal(_np(filled), np.array([[1.0, 0.0, 3.0], [0.0, 0.0, 6.0]])), "nan_to_num regressed"
+    assert float(_np(filled)[0][1]) == 0.0, "nan_to_num nan cell"
+    s = mlx_vulkan.ATEN_TABLE["nansum"](mx.array(x.numpy()), 1)
+    assert np.allclose(_np(s), [4.0, 6.0], atol=1e-6), "nansum per-row"
+
+
 def test_nan_inf_sign_family():
     # Q-17b: isnan/isinf/isposinf/isneginf/sign/sgn — NaN/inf/-0.0 semantics
     # per aten: sign(0)=0, sign(-0.0)=-0.0, sign(NaN)=NaN, isinf family
@@ -6811,6 +6833,7 @@ if __name__ == "__main__":
     test_reduction_variants()
     test_gradient()
     test_nan_inf_sign_family()
+    test_nanmean_family()
     test_bool_index_defers()
     test_embedding_bag_misc_family()
     test_linalg_fft_internal_family()
