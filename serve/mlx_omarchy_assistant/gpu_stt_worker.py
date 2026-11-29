@@ -107,6 +107,19 @@ def _stages_enabled() -> bool:
         "1", "on", "true", "yes")
 
 
+def _fast_encoder_enabled() -> bool:
+    """Opt-in switch for the fewer-dispatch Conformer encoder (default off).
+
+    The R42 probe on jwm2 measured ~150us per eager dispatch on the
+    Honeykrisp path; the reference encoder issues ~30-35 primitives per
+    conformer block. ``gpu_stt_encoder.fast_conformer_encode`` produces the
+    same output with fewer dispatches and ships opt-in until the jwm2 A/B
+    receipt is on file.
+    """
+    return os.environ.get("MLX_OMARCHY_GPU_STT_FAST_ENCODER", "").strip().lower() in (
+        "1", "on", "true", "yes")
+
+
 class _StageTimers:
     """Per-request seam times in ms for the V2 stage profile.
 
@@ -284,6 +297,15 @@ def main(argv: list[str] | None = None) -> int:
         # directory is loaded as-is, with no network lookup.
         t0 = time.perf_counter()
         model = load_model(args.model_dir)
+        if _fast_encoder_enabled():
+            from mlx_omarchy_assistant import gpu_stt_encoder
+            if gpu_stt_encoder.supports(model):
+                encoder = model.encoder
+
+                def _fast_encode(*a, **k):
+                    return gpu_stt_encoder.fast_conformer_encode(encoder, *a, **k)
+
+                model.encoder = _fast_encode
         # The first generate() after load returns "" on this stack; spend
         # it on one second of silence before declaring readiness.
         model.generate(mx.zeros((16_000,), dtype=mx.float32), verbose=False)

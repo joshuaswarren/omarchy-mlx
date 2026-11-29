@@ -1,0 +1,161 @@
+# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+# SPDX-License-Identifier: MIT
+"""Fewer-dispatch Conformer encoder: equivalence against the reference.
+
+The reference Conformer spends a submit turnaround per eager primitive;
+``gpu_stt_encoder.fast_conformer_encode`` produces the same output with
+fused q/k/v, a gather-based rel_shift, BatchNorm folded into the
+depthwise conv, and the 0.5 feed-forward scales folded into the second
+linears. Tests build a real tiny Conformer with fixed-seed weights and
+compare both paths.
+"""
+
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "serve"))
+
+HAS_MLX = importlib.util.find_spec("mlx") is not None
+HAS_MLX_AUDIO = importlib.util.find_spec("mlx_audio") is not None
+
+
+def _load_module():
+    from mlx_omarchy_assistant import gpu_stt_encoder
+
+    return gpu_stt_encoder
+
+
+@unittest.skipUnless(HAS_MLX and HAS_MLX_AUDIO, "mlx and mlx_audio required")
+class FastConformerEncodeEqualityTest(unittest.TestCase):
+    """fast_conformer_encode must match encoder(mel) within fold rounding."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.enc = _load_module()
+        from mlx_audio.stt.models.parakeet.conformer import (
+            Conformer,
+            ConformerArgs,
+        )
+
+        cls.Conformer = Conformer
+        cls.args = ConformerArgs(
+            feat_in=80,
+            n_layers=2,
+            d_model=32,
+            n_heads=4,
+            ff_expansion_factor=4,
+            subsampling_factor=8,
+            self_attention_model="rel_pos",
+            subsampling="dw_striding",
+            conv_kernel_size=9,
+            subsampling_conv_channels=16,
+            pos_emb_max_len=5000,
+            xscaling=True,
+        )
+
+    def _encoder(self, seed):
+        import mlx.core as mx
+        import mlx.nn as nn
+
+        encoder = self.Conformer(self.args)
+        mx.random.seed(seed)
+        new_flat = []
+        for path, tensor in nn.utils.tree_flatten(encoder.parameters()):
+            mx.random.seed(sum(ord(c) for c in path) + tensor.size + seed)
+            if "running_var" in path:
+                # BatchNorm variance must stay positive or eval mode NaNs.
+                new_flat.append((path, mx.abs(mx.random.uniform(
+                    low=-0.08, high=0.08, shape=tensor.shape,
+                    dtype=tensor.dtype)) + 0.5))
+            else:
+                new_flat.append((path, mx.random.uniform(
+                    low=-0.08, high=0.08, shape=tensor.shape,
+                    dtype=tensor.dtype)))
+        encoder.update(nn.utils.tree_unflatten(new_flat))
+        encoder.eval()
+        return encoder
+
+    def _mel(self, frames, seed):
+        import mlx.core as mx
+
+        mx.random.seed(seed)
+        return mx.random.uniform(
+            low=-1.0, high=1.0, shape=(1, frames, 80), dtype=mx.float32
+        )
+
+    def test_supports_real_conformer(self):
+        model = type("M", (), {"encoder": self._encoder(7)})()
+        self.assertTrue(self.enc.supports(model))
+        self.assertFalse(self.enc.supports(type("X", (), {})()))
+
+    def test_output_matches_reference(self):
+        import mlx.core as mx
+
+        encoder = self._encoder(7)
+        mel = self._mel(400, 11)
+
+        ref_out, ref_lengths = encoder(mel)
+        mx.eval(ref_out, ref_lengths)
+        fast_out, fast_lengths = self.enc.fast_conformer_encode(encoder, mel)
+        mx.eval(fast_out, fast_lengths)
+
+        self.assertEqual(ref_out.shape, fast_out.shape)
+        self.assertEqual(ref_out.dtype, fast_out.dtype)
+        self.assertTrue(mx.array_equal(ref_lengths, fast_lengths))
+        self.assertTrue(
+            mx.allclose(ref_out, fast_out, rtol=1e-4, atol=1e-5),
+            f"max |diff| = {float(mx.abs(ref_out - fast_out).max())}",
+        )
+
+    def test_output_matches_reference_other_shapes(self):
+        import mlx.core as mx
+
+        encoder = self._encoder(13)
+        for frames in (120, 321):
+            mel = self._mel(frames, frames)
+            ref_out, _ = encoder(mel)
+            fast_out, _ = self.enc.fast_conformer_encode(encoder, mel)
+            mx.eval(ref_out, fast_out)
+            self.assertTrue(
+                mx.allclose(ref_out, fast_out, rtol=1e-4, atol=1e-5),
+                f"frames={frames} max |diff| = "
+                f"{float(mx.abs(ref_out - fast_out).max())}",
+            )
+
+    def test_rel_shift_gather_exact(self):
+        """The index table must reproduce pad/reshape/slice/reshape exactly."""
+        import mlx.core as mx
+
+        for t_q, pos_len, k_seq in ((5, 9, 5), (7, 13, 7), (3, 9, 4)):
+            x = mx.arange(2 * 3 * t_q * pos_len, dtype=mx.float32).reshape(
+                2, 3, t_q, pos_len
+            )
+            padded = mx.pad(x, [(0, 0)] * (x.ndim - 1) + [(1, 0)])
+            ref = padded.reshape(2, 3, pos_len + 1, t_q)[:, :, 1:, :]
+            ref = ref.reshape(2, 3, t_q, pos_len)[:, :, :, :k_seq]
+
+            idx, keep = self.enc._rel_shift_index(t_q, pos_len, k_seq)
+            got = mx.take(x.reshape(2, 3, -1), mx.array(idx), axis=-1)
+            got = mx.where(mx.array(keep)[None, None], got, 0)
+
+            self.assertTrue(mx.array_equal(ref, got))
+
+    def test_ref_encode_still_works_after_prep(self):
+        """Prepping the fast path must not disturb the reference module."""
+        import mlx.core as mx
+
+        encoder = self._encoder(7)
+        mel = self._mel(200, 5)
+        ref1, _ = encoder(mel)
+        mx.eval(ref1)
+        self.enc.fast_conformer_encode(encoder, mel)
+        ref2, _ = encoder(mel)
+        mx.eval(ref2)
+        self.assertTrue(mx.array_equal(ref1, ref2))
+
+
+if __name__ == "__main__":
+    unittest.main()
