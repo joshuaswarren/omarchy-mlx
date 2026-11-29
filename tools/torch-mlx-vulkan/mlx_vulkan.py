@@ -6837,8 +6837,6 @@ _FUNC_SPECS = {
     "allclose": _allclose,
     "nan_to_num": _nan_to_num,
     "nan_to_num_": _nan_to_num,
-    "bitwise_not": _bitwise_not,
-    "bitwise_not_": _bitwise_not,
     "mH": lambda a: mx.swapaxes(_mx(a), -2, -1),
     "conj_": lambda a: mx.conj(_mx(a)),
     "conj_physical_": lambda a: mx.conj(_mx(a)),
