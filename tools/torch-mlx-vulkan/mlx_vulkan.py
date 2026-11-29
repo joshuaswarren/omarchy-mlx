@@ -4733,6 +4733,183 @@ def _poly(t, cs):
     return out
 
 
+def _harmonic(k):
+    # H_k partial sum as a python float (small k in series loops).
+    return sum(1.0 / j for j in range(1, k + 1))
+
+
+def _bessel_series(x, nu, nterms=32):
+    # J_nu(x) power series, converges fast for |x| <= ~12 in fp32.
+    t = -(x * x) / 4.0
+    term = (x / 2.0) ** nu / math.gamma(nu + 1)
+    out = term
+    for k in range(1, nterms):
+        term = term * t / (k * (k + nu))
+        out = out + term
+    return out
+
+
+def _y_series(x, nu, nterms=32):
+    # Y_nu for small x: (2/pi)(ln(x/2)+gamma) J_nu - (1/pi) Sigma_k ...
+    j = _bessel_series(x, nu, nterms)
+    l = mx.log(x / 2) + 0.5772156649015329
+    if nu == 0:
+        s = mx.zeros_like(x)
+        t = -(x * x) / 4.0
+        term = mx.ones_like(x)
+        for k in range(1, nterms):
+            term = term * t / (k * k)
+            s = s - term * _harmonic(k)
+        return (2 / math.pi) * (l * j + s)
+    return _raise('y series order')
+
+
+def _bessel_j_asym(x, nu):
+    # |x| > 8: J_nu ~ sqrt(2/pi x) [P cos chi - Q sin chi],
+    # chi = x - (nu/2 + 1/4) pi.
+    chi = x - (nu / 2 + 0.25) * math.pi
+    mu = 4 * nu * nu
+    t2 = 1.0 / (x * x)
+    p = 1 - (mu - 1) * (mu - 9) / (2 * (8 * x) ** 2) \
+        + (mu - 1) * (mu - 9) * (mu - 17) * (mu - 25) / (24 * (8 * x) ** 4) \
+        - (mu - 1) * (mu - 9) * (mu - 17) * (mu - 25) * (mu - 33) \
+        * (mu - 41) / (720 * (8 * x) ** 6)
+    q = (mu - 1) / (8 * x) \
+        - (mu - 1) * (mu - 9) * (mu - 17) / (6 * (8 * x) ** 3) \
+        + (mu - 1) * (mu - 9) * (mu - 17) * (mu - 25) * (mu - 33) \
+        / (120 * (8 * x) ** 5) \
+        - (mu - 1) * (mu - 9) * (mu - 17) * (mu - 25) * (mu - 33) \
+        * (mu - 41) * (mu - 49) / (5040 * (8 * x) ** 7)
+    return mx.sqrt(2 / (math.pi * x)) * (p * mx.cos(chi) - q * mx.sin(chi))
+
+
+def _bessel_y_asym(x, nu):
+    chi = x - (nu / 2 + 0.25) * math.pi
+    mu = 4 * nu * nu
+    p = 1 - (mu - 1) * (mu - 9) / (2 * (8 * x) ** 2) \
+        + (mu - 1) * (mu - 9) * (mu - 17) * (mu - 25) / (24 * (8 * x) ** 4) \
+        - (mu - 1) * (mu - 9) * (mu - 17) * (mu - 25) * (mu - 33) \
+        * (mu - 41) / (720 * (8 * x) ** 6)
+    q = (mu - 1) / (8 * x) \
+        - (mu - 1) * (mu - 9) * (mu - 17) / (6 * (8 * x) ** 3) \
+        + (mu - 1) * (mu - 9) * (mu - 17) * (mu - 25) * (mu - 33) \
+        / (120 * (8 * x) ** 5) \
+        - (mu - 1) * (mu - 9) * (mu - 17) * (mu - 25) * (mu - 33) \
+        * (mu - 41) * (mu - 49) / (5040 * (8 * x) ** 7)
+    return mx.sqrt(2 / (math.pi * x)) * (p * mx.sin(chi) + q * mx.cos(chi))
+
+
+def _bessel_j0(a):
+    d = _mx(a).dtype
+    x = mx.abs(_mx(a).astype(mx.float32))
+    return mx.where(x <= 8, _bessel_series(x, 0), _bessel_j_asym(x, 0)).astype(d)
+
+
+def _bessel_j1(a):
+    d = _mx(a).dtype
+    f = _mx(a).astype(mx.float32)
+    x = mx.abs(f)
+    v = mx.where(x <= 9, _bessel_series(f, 1),
+                 mx.sign(f) * _bessel_j_asym(x, 1))
+    return v.astype(d)
+
+
+def _bessel_y0(a):
+    d = _mx(a).dtype
+    x = _mx(a).astype(mx.float32)
+    lo = _y_series(x, 0)
+    hi = _bessel_y_asym(x, 0)
+    out = mx.where(x <= 8, lo, hi)
+    return mx.where(x == 0, mx.full_like(out, float("-inf")),
+                    mx.where(x > 0, out, mx.full_like(out, float("nan")))).astype(d)
+
+
+def _bessel_y1(a):
+    d = _mx(a).dtype
+    x = _mx(a).astype(mx.float32)
+    j1 = _bessel_series(x, 1)
+    gam = 0.5772156649015329
+    s = mx.zeros_like(x)
+    t = -(x * x) / 4.0
+    term = x / 2.0  # (x/2)^{2k+1}/(k!(k+1)!) at k=0
+    for k in range(32):
+        psi = _harmonic(k) + _harmonic(k + 1) - 2 * gam
+        s = s + psi * term
+        term = term * t / ((k + 1) * (k + 2))
+    lo = -2 / (math.pi * x) + (2 / math.pi) * mx.log(x / 2) * j1 \
+        - s / math.pi
+    hi = _bessel_y_asym(x, 1)
+    out = mx.where(x <= 9, lo, hi)
+    return mx.where(x == 0, mx.full_like(out, float("-inf")),
+                    mx.where(x > 0, out, mx.full_like(out, float("nan")))).astype(d)
+
+
+def _erfcx_cf(x, nterms=40):
+    # Laplace continued fraction for erfcx(x), valid x > ~1:
+    # erfcx(x) = (1/sqrt(pi)) / (x + (1/2)/(x + (2/2)/(x + ...)))
+    tiny = 1e-30
+    f = mx.full_like(x, tiny)
+    for k in reversed(range(1, nterms)):
+        f = (k / 2.0) / (x + f)
+    return (1 / math.sqrt(math.pi)) / (x + f)
+
+
+def _erfcx(a):
+    d = _mx(a).dtype
+    x = _mx(a).astype(mx.float32)
+    lo = mx.exp(x * x) * (1 - mx.erf(x))
+    hi = _erfcx_cf(x)
+    return mx.where(x <= 2, lo, hi).astype(d)
+
+
+def _log_ndtr(a):
+    # log Phi(x): direct where erfc is safe; for deep-left tail use
+    # -x^2/2 - ln 2 + ln erfcx(-x/sqrt(2)) via the continued fraction.
+    d = _mx(a).dtype
+    x = _mx(a).astype(mx.float32)
+    z = -x / math.sqrt(2)
+    direct = mx.log(0.5 * (1 - mx.erf(z)))
+    tail = -x * x / 2 - math.log(2.0) + mx.log(_erfcx_cf(z))
+    return mx.where(x > -2, direct, tail).astype(d)
+
+
+_NDTRI_A = [3.3871328727963665e0, 1.3314166399178851e2, 1.9715909503065513e3,
+            1.3731693765509460e4, 4.5921953931549872e4, 6.7265770927008707e4,
+            3.3430575583588121e4, 2.5090809287301227e3]
+_NDTRI_B = [1.0, 4.2313310701600231e1, 6.8718700749205792e2,
+            5.3941960214247517e3, 2.1213794301586597e4, 3.9307895800092710e4,
+            2.8729085735721943e4, 5.2264952788528546e3]
+_NDTRI_C = [1.4234371107496835e0, 4.6303378461565460e0, 5.7694972214606914e0,
+            3.6478483247632045e0, 1.2704582524523684e0, 2.4178072517745061e-1,
+            2.2723844989269185e-2, 7.7454501427834141e-4]
+_NDTRI_D = [1.0, 2.0531916266377588e0, 1.6763848301838038e0,
+            6.8976733498510001e-1, 1.4810397642748007e-1, 1.5198666563616457e-2,
+            5.4759380849953449e-4, 1.0507500716444168e-9]
+_NDTRI_E = [6.6579046435011038e0, 5.4637849111641144e1, 1.7848715393856860e2,
+            2.9656057182850489e2, 2.6532189526576123e2, 1.2426609473880784e2,
+            2.7115555687434876e1, 2.0103343992922881e0]
+_NDTRI_F = [1.0, 5.9983220655588796e0, 1.3692988092273580e1, 1.4875361290850615e1,
+            7.8686913114561326e0, 1.8463183175100548e0, 1.4215117583164459e-1,
+            2.0442631033899398e-15]
+
+
+def _ndtri(a):
+    # Wichura AS241 inverse-normal CDF: central rational + two tail
+    # rationals in r = sqrt(-ln(p_edge)).
+    d = _mx(a).dtype
+    p = _mx(a).astype(mx.float32)
+    q = p - 0.5
+    r1 = 0.180625 - q * q
+    mid = q * _poly(r1, _NDTRI_A) / _poly(r1, _NDTRI_B)
+    r = mx.sqrt(-mx.log(mx.minimum(p, 1 - p)))
+    lo = _poly(r - 1.6, _NDTRI_C) / _poly(r - 1.6, _NDTRI_D)
+    hi = _poly(r - 5.0, _NDTRI_E) / _poly(r - 5.0, _NDTRI_F)
+    sgn = mx.where(q < 0, -1.0, 1.0)
+    tail = sgn * mx.where(r <= 5, lo, hi)
+    out = mx.where(mx.abs(q) <= 0.425, mid, tail)
+    out = mx.where(p == 0, mx.full_like(out, float("-inf")),
+                   mx.where(p == 1, mx.full_like(out, float("inf")), out))
+    return out.astype(d)
 _I0_LO = [1.0, 3.5156229, 3.0899424, 1.2067492, 0.2659732, 0.0360768,
           0.0045813]
 _I0_HI = [0.39894228, 0.01328592, 0.00225319, -0.00157565, 0.00916281,
@@ -4797,7 +4974,8 @@ def _k0(a):
     lo = -mx.log(x / 2) * _i0(x) + _poly(x * x / 4, _K0_LO)
     hi = mx.exp(-x) * _poly(2 / x, _K0_HI) / mx.sqrt(x)
     out = mx.where(x <= 2, lo, hi)
-    return mx.where(x > 0, out, mx.full_like(out, float("nan"))).astype(d)
+    return mx.where(x == 0, mx.full_like(out, float("inf")),
+                    mx.where(x > 0, out, mx.full_like(out, float("nan")))).astype(d)
 
 
 def _k1(a):
@@ -4806,7 +4984,8 @@ def _k1(a):
     lo = mx.log(x / 2) * _i1(x) + _poly(x * x / 4, _K1_LO) / x
     hi = mx.exp(-x) * _poly(2 / x, _K1_HI) / mx.sqrt(x)
     out = mx.where(x <= 2, lo, hi)
-    return mx.where(x > 0, out, mx.full_like(out, float("nan"))).astype(d)
+    return mx.where(x == 0, mx.full_like(out, float("inf")),
+                    mx.where(x > 0, out, mx.full_like(out, float("nan")))).astype(d)
 
 
 def _sk0(a):
@@ -4816,7 +4995,8 @@ def _sk0(a):
     lo = mx.exp(x) * (-mx.log(x / 2) * _i0(x) + _poly(x * x / 4, _K0_LO))
     hi = _poly(2 / x, _K0_HI) / mx.sqrt(x)
     out = mx.where(x <= 2, lo, hi)
-    return mx.where(x > 0, out, mx.full_like(out, float("nan"))).astype(d)
+    return mx.where(x == 0, mx.full_like(out, float("inf")),
+                    mx.where(x > 0, out, mx.full_like(out, float("nan")))).astype(d)
 
 
 def _sk1(a):
@@ -4825,7 +5005,8 @@ def _sk1(a):
     lo = mx.exp(x) * (mx.log(x / 2) * _i1(x) + _poly(x * x / 4, _K1_LO) / x)
     hi = _poly(2 / x, _K1_HI) / mx.sqrt(x)
     out = mx.where(x <= 2, lo, hi)
-    return mx.where(x > 0, out, mx.full_like(out, float("nan"))).astype(d)
+    return mx.where(x == 0, mx.full_like(out, float("inf")),
+                    mx.where(x > 0, out, mx.full_like(out, float("nan")))).astype(d)
 
 
 def _gs_pad_idx(i, n, mode, ac):
@@ -5600,6 +5781,10 @@ _FUNC_SPECS = {
     "linalg_ldl_factor_ex": _ldl_factor_ex,
     "linalg_ldl_solve": _ldl_solve,
     "avg_pool2d": _avg_pool2d,
+    "special_bessel_j0": _bessel_j0, "special_bessel_j1": _bessel_j1,
+    "special_bessel_y0": _bessel_y0, "special_bessel_y1": _bessel_y1,
+    "special_ndtri": _ndtri,
+    "special_log_ndtr": _log_ndtr,
     "special_logit": _logit,
     "special_xlogy": _xlogy,
     "special_exp2": lambda a: mx.exp(_mx(a).astype(mx.float32) * math.log(2)).astype(_mx(a).dtype),
