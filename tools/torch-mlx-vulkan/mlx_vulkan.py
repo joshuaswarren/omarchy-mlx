@@ -6111,6 +6111,65 @@ def _ldl_core(a):
         cols.append(col)
     return mx.stack(cols, axis=-1), mx.stack(ds, axis=-1)
 
+def _polygamma(n, a):
+    # (-1)^{n+1} n! [ sum_{k<N} (x+k)^{-n-1} + EM tail at x+N ].
+    # n == 0 is digamma: psi(x) = ln z - 1/(2z) - sum_r B_{2r}/(2r z^{2r}).
+    d = _mx(a).dtype
+    x = _mx(a).astype(mx.float32)
+    n = int(n)
+    if n == 0:
+        nsh = 24
+        ks = mx.arange(nsh, dtype=mx.float32)
+        s = (x[..., None] + ks) ** (-1.0)
+        z = x + nsh
+        out = mx.log(z) - 1 / (2 * z) - s.sum(-1)
+        for r, b in ((1, 1 / 6), (2, -1 / 30), (3, 1 / 42), (4, -1 / 30),
+                     (5, 5 / 66), (6, -691 / 2730)):
+            out = out - b / (2 * r) * z ** (-2 * r)
+        return out.astype(d)
+    nsh = 24
+    ks = mx.arange(nsh, dtype=mx.float32)
+    s = (x[..., None] + ks) ** (-n - 1.0)
+    out = s.sum(-1) + _em_tail(x + nsh, float(n))
+    out = out * ((-1) ** (n + 1)) * math.factorial(n)
+    return out.astype(d)
+
+
+
+
+def _igamma_core(a, x):
+    # regularized lower/upper incomplete gamma, NR scheme: series for
+    # x<a+1, Lentz continued fraction for x>=a+1 (both fixed unrolls).
+    a, x = _mx(a), _mx(x)
+    t = 1.0 / a
+    s = t
+    for k in range(1, 100):
+        t = t * x / (a + k)
+        s = s + t
+    P = s * mx.exp(-x + a * mx.log(x) - _lgamma(a))
+    b = x + 1.0 - a
+    c = mx.full(a.shape, 1e30)
+    d = 1.0 / mx.where(mx.abs(b) < 1e-30, 1e-30, b)
+    h = d
+    for i in range(1, 100):
+        an = -i * (i - a)
+        b = b + 2.0
+        d = 1.0 / mx.where(mx.abs(an * d + b) < 1e-30, 1e-30, an * d + b)
+        c = mx.where(mx.abs(b + an / c) < 1e-30, 1e-30, b + an / c)
+        h = h * d * c
+    Q = h * mx.exp(-x + a * mx.log(x) - _lgamma(a))
+    small = x < a + 1.0
+    return (mx.where(small, P, 1.0 - Q),
+            mx.where(small, 1.0 - P, Q))
+
+
+def _igamma(a, x):
+    return _igamma_core(a, x)[0]
+
+
+def _igammac(a, x):
+    return _igamma_core(a, x)[1]
+
 def _zeta(s, x):
     # Hurwitz zeta via Euler-Maclaurin: sum the first 50 terms, then the
     # tail integral plus three Bernoulli corrections. Valid for all
@@ -6569,28 +6628,6 @@ def _em_tail(z, m, nr=8):
         rise = rise * (m + 2 * r) * (m + 2 * r + 1)
     return out
 
-def _polygamma(n, a):
-    # (-1)^{n+1} n! [ sum_{k<N} (x+k)^{-n-1} + EM tail at x+N ].
-    # n == 0 is digamma: psi(x) = ln z - 1/(2z) - sum_r B_{2r}/(2r z^{2r}).
-    d = _mx(a).dtype
-    x = _mx(a).astype(mx.float32)
-    n = int(n)
-    if n == 0:
-        nsh = 24
-        ks = mx.arange(nsh, dtype=mx.float32)
-        s = (x[..., None] + ks) ** (-1.0)
-        z = x + nsh
-        out = mx.log(z) - 1 / (2 * z) - s.sum(-1)
-        for r, b in ((1, 1 / 6), (2, -1 / 30), (3, 1 / 42), (4, -1 / 30),
-                     (5, 5 / 66), (6, -691 / 2730)):
-            out = out - b / (2 * r) * z ** (-2 * r)
-        return out.astype(d)
-    nsh = 24
-    ks = mx.arange(nsh, dtype=mx.float32)
-    s = (x[..., None] + ks) ** (-n - 1.0)
-    out = s.sum(-1) + _em_tail(x + nsh, float(n))
-    out = out * ((-1) ** (n + 1)) * math.factorial(n)
-    return out.astype(d)
 
 def _multigammaln(a, p):
     d = _mx(a).dtype
@@ -6879,6 +6916,20 @@ _FUNC_SPECS = {
     "max": lambda a, d=None, keepdim=False, *k: (mx.max(a, axis=d, keepdims=keepdim), mx.argmax(a, axis=d, keepdims=keepdim)) if d is not None else mx.max(a),
     "min": lambda a, d=None, keepdim=False, *k: (mx.min(a, axis=d, keepdims=keepdim), mx.argmin(a, axis=d, keepdims=keepdim)) if d is not None else mx.min(a),
     "where": lambda c, a, b: mx.where(_mx(c), _mx(a), _mx(b)),
+    "erfinv_": lambda a: mx.erfinv(_mx(a)),
+    "special_erfinv": lambda a: mx.erfinv(_mx(a)),
+    "i1": _i1,
+    "i1_": _i1,
+    "digamma_": _digamma,
+    "special_psi": _digamma,
+    "lgamma_": _lgamma,
+    "mvlgamma_": _mvlgamma,
+    "polygamma": _polygamma,
+    "polygamma_": lambda a, n: _polygamma(n, a),
+    "igamma": _igamma,
+    "igamma_": _igamma,
+    "igammac": _igammac,
+    "igammac_": _igammac,
     "erfc_": _erfc,
     "special_erf": lambda a: mx.erf(_mx(a)),
     "special_erfc": _erfc,
