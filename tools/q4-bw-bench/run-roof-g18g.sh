@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Q4 decode access-pattern roof bench, G18G (M6) window. One command on m6:
+#   bash ~/src/omarchy-mlx/tools/q4-bw-bench/run-roof-g18g.sh
+# Unlike run-roof-m1.sh this takes m6's GPU lock itself (/tmp/m6-gpu.lock,
+# the lock the m6 benches already share), pins the stock asahi ICD so the
+# w7m coop variant is never selected, and guards that the device is the
+# M6. Wall-anchored timing only; no driver swap; no production source
+# change; never merges.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+exec 9>/tmp/m6-gpu.lock
+flock -w 7200 9 || { echo "FATAL: m6 GPU lock held more than 2h" >&2; exit 1; }
+
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/asahi_icd.aarch64.json
+
+mkdir -p tools/q4-bw-bench/out
+stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+commit="$(git rev-parse --short=7 HEAD 2>/dev/null || cat tools/q4-bw-bench/out/TREECOMMIT 2>/dev/null || echo not-git)"
+host="$(hostname)"
+sess="tools/q4-bw-bench/out/roof-session-$stamp.txt"
+
+echo "host=$host commit=$commit stamp=$stamp gpu=G18G" | tee "$sess"
+echo "-- device guard (stock ICD) --" | tee -a "$sess"
+vulkaninfo --summary 2>/dev/null | grep -m1 'deviceName' | tee -a "$sess"
+vulkaninfo --summary 2>/dev/null | grep -qm1 'Apple M6' || {
+  echo "FATAL: device guard expected Apple M6 (G18G)" | tee -a "$sess"
+  exit 1
+}
+vulkaninfo 2>/dev/null | grep -m1 'subgroupSize' | tee -a "$sess"
+vulkaninfo 2>/dev/null | grep -qm1 'subgroupSize.*= *32' || {
+  echo "FATAL: subgroupSize is not 32; the production variant would be wrong" | tee -a "$sess"
+  exit 1
+}
+
+echo "-- shader provenance --" | tee -a "$sess"
+sha256sum tools/q4-bw-bench/shaders/*.comp | tee -a "$sess"
+# The wall anchor must stay the kernel the M1 windows measured. Production
+# qmm_vec.comp moved after the last freeze (9a330554ba), so the frozen
+# base legitimately differs at HEAD: record the drift, keep the anchor.
+if diff -q tools/q4-bw-bench/shaders/qmm_vec_base.comp \
+    overlay/mlx/backend/omarchy/shaders/qmm_vec.comp >/dev/null 2>&1; then
+  echo "frozen base == production shader" | tee -a "$sess"
+else
+  echo "NOTE: qmm_vec_base.comp differs from production qmm_vec.comp; roofline anchors the frozen M1-window kernel (sha256 above)" \
+      | tee -a "$sess"
+fi
+
+echo "quiet gate..." | tee -a "$sess"
+until [ "$(python3 -c 'import os;print(int(os.getloadavg()[0]*100))')" -lt 100 ]; do sleep 5; done
+
+g++ -std=c++17 -O2 -o /tmp/q4-bw-roof tools/q4-bw-bench/bench.cpp
+/tmp/q4-bw-roof --roof 2>&1 | tee "tools/q4-bw-bench/out/roof-a-$stamp.ndjson"
+sleep 10
+/tmp/q4-bw-roof --roof 2>&1 | tee "tools/q4-bw-bench/out/roof-b-$stamp.ndjson"
+
+echo "RUN_ROOF_G18G_DONE" | tee -a "$sess"
