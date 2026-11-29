@@ -3,7 +3,8 @@
 # same wheel both arms, 5 alternating pairs, ctx512 + ctx2048, Qwen3-4B.
 set -euo pipefail
 test "$(hostname)" = jwm2-linux
-test "$(cat /proc/sys/kernel/random/boot_id)" = d634b119-3390-4045-be06-f88590dee5d4
+# The ticket preflight already pins the boot id; duplicating it here only
+# adds a second stale-pin failure point across reboots.
 
 SHA=58c0697dfcdd19ab7064623f6ecd5685bb1b8960
 BASE=/home/joshuawarren/scratch/wB1-m2d4
