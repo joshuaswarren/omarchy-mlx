@@ -416,11 +416,6 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         aten.pixel_unshuffle and aten.one_hot — fp32 parity against the
         torch ops, including r=1 shuffle identity, inferred class count
         and out-of-range all-zero rows."""
-    def test_scatter_family(self):
-        """Q-62: the wheel backend lowers the scatter family —
-        aten.scatter(.value, +_), aten.scatter_add(+_) and aten.take —
-        with fp32 parity against the aten CPU ops, including duplicate
-        index accumulation and the scalar .value path."""
         import mlx.core as mx
         import torch
 
@@ -454,6 +449,15 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         self.assertTrue(torch.equal(got, torch.nn.functional.one_hot(c)))
         got = np.array(ATEN_TABLE["one_hot"](mx.array([4]), 3))
         self.assertTrue((got == 0).all(), got)
+    def test_scatter_family(self):
+        """Q-62: the wheel backend lowers the scatter family —
+        aten.scatter(.value, +_), aten.scatter_add(+_) and aten.take —
+        with fp32 parity against the aten CPU ops, including duplicate
+        index accumulation and the scalar .value path."""
+        import mlx.core as mx
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
         torch.manual_seed(11)
         np = __import__("numpy")
         base = torch.randn(3, 4)
@@ -1069,10 +1073,6 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         """Q-72: aten.special_zeta lowers in the wheel backend -- Hurwitz
         zeta by Euler-Maclaurin, tensor+scalar overloads, small and large
         x, s in the strip near 1 and well past it."""
-    def test_bool_index_deferral(self):
-        """Q-67: a bool index tensor is a mask in aten, never 0/1 ints -
-        every index-family lowering must defer (NotImplementedError to the
-        torch fallback) rather than gather wrong positions."""
         import mlx.core as mx
         import numpy as np
         import torch
@@ -1104,6 +1104,16 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         # computes zeta(-n, x) exactly
         with self.assertRaises(NotImplementedError):
             ATEN_TABLE["special_zeta"](mx.array([-8.0]), mx.array([1.0]))
+    def test_bool_index_deferral(self):
+        """Q-67: a bool index tensor is a mask in aten, never 0/1 ints -
+        every index-family lowering must defer (NotImplementedError to the
+        torch fallback) rather than gather wrong positions."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
         x = torch.arange(12, dtype=torch.float32).reshape(3, 4)
         xm = mx.array(x)
         mask1 = torch.tensor([True, False, True])
