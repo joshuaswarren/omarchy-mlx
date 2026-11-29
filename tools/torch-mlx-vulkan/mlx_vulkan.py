@@ -6170,6 +6170,36 @@ def _igamma(a, x):
 def _igammac(a, x):
     return _igamma_core(a, x)[1]
 
+def _zeta(s, x):
+    # Hurwitz zeta via Euler-Maclaurin: sum the first 50 terms, then the
+    # tail integral plus three Bernoulli corrections. Valid for all
+    # s != 1 with x > 0; the s->1 pole falls out as +-inf through the
+    # 1/(s-1) term. Below s = -7 the Bernoulli corrections are too
+    # few for the deep negative strip, so refuse to the CPU fallback
+    # which computes zeta(-n, x) exactly.
+    s = _mx(s) if not isinstance(s, mx.array) else s
+    x = _mx(x) if not isinstance(x, mx.array) else x
+    smin = float(s) if isinstance(s, (int, float)) else float(mx.min(s))
+    if smin < -7.0:
+        _raise("special_zeta s<-7")
+    z = s + x * 0.0 if not isinstance(s, (int, float)) else x
+    xb = x + z * 0.0
+    sb = (s + z * 0.0) if not isinstance(s, (int, float)) else s
+    ks = mx.arange(0, 50)
+    total = mx.sum(
+        mx.power(xb[..., None] + ks, -mx.array(sb)[..., None]), axis=-1)
+    N = xb + 50.0
+    out = (total
+           + mx.power(N, 1.0 - sb) / (sb - 1.0)
+           + 0.5 * mx.power(N, -sb)
+           + sb / 12.0 * mx.power(N, -sb - 1.0)
+           - sb * (sb + 1.0) * (sb + 2.0) / 720.0 * mx.power(N, -sb - 3.0)
+           + sb * (sb + 1.0) * (sb + 2.0) * (sb + 3.0) * (sb + 4.0)
+           / 30240.0 * mx.power(N, -sb - 5.0))
+    # torch's CPU zeta only covers s > 1 with x > 0: s < 1 -> nan,
+    # x <= 0 -> inf (the s == 1 pole already falls out of 1/(s-1) as inf)
+    out = mx.where(mx.array(sb) < 1, mx.array(float("nan")), out)
+    return mx.where(xb <= 0, mx.array(float("inf")), out)
 def _frexp(a):
     # aten.frexp -> (mantissa in [0.5,1), exponent). Bit-level on float32:
     # e = biased_exp - 126, mantissa bits grafted onto exponent 126.
@@ -6598,16 +6628,6 @@ def _em_tail(z, m, nr=8):
         rise = rise * (m + 2 * r) * (m + 2 * r + 1)
     return out
 
-def _zeta(a, q):
-    # Hurwitz zeta(x, q) via Euler-Maclaurin: sum_{k<N} (q+k)^{-x} plus
-    # the same EM tail with s = x in place of m+1 -> m = x-1.
-    d = _mx(a).dtype
-    x, qq = mx.broadcast_arrays(_mx(a).astype(mx.float32),
-                                _mx(q).astype(mx.float32))
-    nsh = 24
-    ks = mx.arange(nsh, dtype=mx.float32)
-    s = ((qq[..., None] + ks) ** (-x[..., None])).sum(-1)
-    return (s + _em_tail(qq + nsh, x - 1.0)).astype(d)
 
 def _multigammaln(a, p):
     d = _mx(a).dtype
