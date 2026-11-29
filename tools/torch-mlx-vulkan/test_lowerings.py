@@ -636,6 +636,108 @@ def test_gelu_backward():
     print("test_gelu_backward PASS")
 
 
+def test_activation_backwards():
+    # Q-63: the backward nodes aot_autograd emits for the covered activation
+    # forwards — aten.elu_backward, hardswish_backward, sigmoid_backward,
+    # hardsigmoid_backward, softplus_backward. mean.dim/sum backwards
+    # decompose to unsqueeze/expand/div (already lowered); leaky_relu and
+    # hardtanh forwards are not lowered, so their backwards are out of scope.
+    rng = np.random.RandomState(7)
+    # wide spread crossing every piecewise boundary (+-3, 0, threshold 20)
+    x = rng.randn(4, 12).astype(np.float32) * 8.0
+    x[0, :4] = [-3.0, -2.999, 3.0, 2.999]
+    dy = rng.randn(4, 12).astype(np.float32)
+
+    def autograd_grad(fn, x, dy):
+        tx = torch.tensor(x, requires_grad=True)
+        fn(tx).backward(torch.tensor(dy))
+        return tx.grad.numpy()
+
+    # elu_backward: aot saves the elu result (is_result=True)
+    ref = autograd_grad(torch.nn.functional.elu, x, dy)
+    got = mlx_vulkan.ATEN_TABLE["elu_backward"](
+        mx.array(dy), 1.0, 1.0, 1.0, True, mx.array(torch.nn.functional.elu(torch.tensor(x)).numpy()))
+    assert np.abs(_np(got) - ref).max() < 1e-5
+    # is_result=False: self_or_result is the input (non-default scales too)
+    ref = torch.ops.aten.elu_backward.default(
+        torch.tensor(dy), 1.7, 1.3, 1.1, False, torch.tensor(x)).numpy()
+    got = mlx_vulkan.ATEN_TABLE["elu_backward"](
+        mx.array(dy), 1.7, 1.3, 1.1, False, mx.array(x))
+    assert np.abs(_np(got) - ref).max() < 1e-5
+    # celu routes through the same node with input_scale=1/alpha (aot emits
+    # alpha=0.5, input_scale=2.0, is_result=False, primal input)
+    ref = autograd_grad(lambda t: torch.nn.functional.celu(t, alpha=0.5), x, dy)
+    got = mlx_vulkan.ATEN_TABLE["elu_backward"](
+        mx.array(dy), 0.5, 1, 2.0, False, mx.array(x))
+    assert np.abs(_np(got) - ref).max() < 1e-4
+
+    # hardswish_backward: inclusive boundaries at +-3
+    ref = autograd_grad(torch.nn.functional.hardswish, x, dy)
+    got = mlx_vulkan.ATEN_TABLE["hardswish_backward"](mx.array(dy), mx.array(x))
+    assert np.abs(_np(got) - ref).max() < 1e-5
+
+    # sigmoid_backward: takes the saved forward output
+    ref = autograd_grad(torch.sigmoid, x, dy)
+    got = mlx_vulkan.ATEN_TABLE["sigmoid_backward"](
+        mx.array(dy), mx.array(torch.sigmoid(torch.tensor(x)).numpy()))
+    assert np.abs(_np(got) - ref).max() < 1e-6
+
+    # hardsigmoid_backward: strict bounds (grad 0 exactly at +-3)
+    ref = autograd_grad(torch.nn.functional.hardsigmoid, x, dy)
+    got = mlx_vulkan.ATEN_TABLE["hardsigmoid_backward"](mx.array(dy), mx.array(x))
+    assert np.abs(_np(got) - ref).max() < 1e-6
+
+    # softplus_backward: default beta/threshold plus a non-default beta
+    ref = autograd_grad(torch.nn.functional.softplus, x, dy)
+    got = mlx_vulkan.ATEN_TABLE["softplus_backward"](mx.array(dy), mx.array(x), 1, 20)
+    assert np.abs(_np(got) - ref).max() < 1e-5
+    ref = autograd_grad(lambda t: torch.nn.functional.softplus(t, beta=4.0), x, dy)
+    got = mlx_vulkan.ATEN_TABLE["softplus_backward"](mx.array(dy), mx.array(x), 4.0, 20)
+    assert np.abs(_np(got) - ref).max() < 1e-4
+
+    # bf16 opmath: sigmoid_backward must round once after fp32 math
+    xb = torch.tensor(x, dtype=torch.bfloat16)
+    ob = torch.sigmoid(xb)
+    gb = torch.tensor(dy, dtype=torch.bfloat16)
+    ref = torch.ops.aten.sigmoid_backward.default(gb, ob)
+    mine = mlx_vulkan.ATEN_TABLE["sigmoid_backward"](
+        mx.array(gb.float().numpy()).astype(mx.bfloat16),
+        mx.array(ob.float().numpy()).astype(mx.bfloat16))
+    assert mine.dtype == mx.bfloat16
+    d = float((torch.from_numpy(np.array(mine.astype(mx.float32))) - ref.float()).abs().max())
+    assert d < 0.02, f"bf16 sigmoid_backward: {d:.3e}"
+
+    # executor dispatch: each node lands in stats["mlx"], never stats["cpu"].
+    # Scalar args are baked as literals (as aot emits them); only tensors are
+    # placeholders.
+    cases = [
+        (torch.ops.aten.elu_backward.default, ("g", 1.0, 1, 1.0, False, "x"), "elu_backward"),
+        (torch.ops.aten.hardswish_backward.default, ("g", "x"), "hardswish_backward"),
+        (torch.ops.aten.sigmoid_backward.default, ("g", "x"), "sigmoid_backward"),
+        (torch.ops.aten.hardsigmoid_backward.default, ("g", "x"), "hardsigmoid_backward"),
+        (torch.ops.aten.softplus_backward.default, ("g", "x", 1, 20), "softplus_backward"),
+    ]
+    for op, spec, name in cases:
+        gfx = torch.fx.Graph()
+        ph = {}
+        args = []
+        for a in spec:
+            if isinstance(a, str):
+                if a not in ph:
+                    ph[a] = gfx.placeholder(a)
+                args.append(ph[a])
+            else:
+                args.append(a)
+        gfx.output(gfx.call_function(op, tuple(args)))
+        gm = torch.fx.GraphModule(torch.nn.Module(), gfx)
+        run, stats = mlx_vulkan.make_executor(gm)
+        inputs = {"g": torch.tensor(dy), "x": torch.tensor(x)}
+        run(*[inputs[k] for k in ph])
+        assert name in stats["mlx"], (name, stats)
+        assert name not in stats["cpu"], (name, stats)
+    print("test_activation_backwards PASS")
+
+
 def test_tanh_backward():
     # PT-U4: aten.tanh_backward.default (PAR-41 census rank 29, 275 receipts).
     # The aten signature is tanh_backward(grad_output, OUTPUT) — the forward
@@ -740,6 +842,49 @@ def test_comparisons():
     assert "eq" in stats["mlx"], stats
     assert "eq" not in stats["cpu"], stats
     print("test_comparisons PASS")
+
+
+def test_frac_reciprocal_rsqrt():
+    # PT-AL-e: aten.reciprocal / aten.rsqrt / aten.frac — basic math ops in
+    # normalization chains. frac = x - trunc(x) (keeps the sign on negatives).
+    rng = np.random.RandomState(6)
+    x = rng.randn(4, 6).astype(np.float32) * 3.0
+    OPS = [
+        ("reciprocal", torch.ops.aten.reciprocal.default,
+         lambda a: np.abs(a) > 1e-3),       # keep off the singularity
+        ("rsqrt", torch.ops.aten.rsqrt.default,
+         lambda a: a > 0),                  # domain: positive only
+        ("frac", torch.ops.aten.frac.default,
+         lambda a: np.ones_like(a, dtype=bool)),
+    ]
+    for name, aten_op, domain in OPS:
+        a = np.where(domain(x), x, np.ones_like(x))
+        # fp32 parity vs the aten reference
+        ref = aten_op(torch.tensor(a))
+        got = mlx_vulkan.ATEN_TABLE[name](mx.array(a))
+        np.testing.assert_allclose(_np(got), ref.numpy(), rtol=1e-5, atol=1e-6,
+                                   err_msg=name)
+        # bf16: aten rounds through fp32 opmath; tolerance per the family
+        ab = torch.tensor(a, dtype=torch.bfloat16)
+        ref_b = aten_op(ab)
+        mine = mlx_vulkan.ATEN_TABLE[name](
+            mx.array(ab.float().numpy()).astype(mx.bfloat16))
+        assert mine.dtype == mx.bfloat16, name
+        d = float(np.abs(_np(mine.astype(mx.float32))
+                         - ref_b.float().numpy()).max())
+        assert d < 0.02, f"{name} bf16: {d:.3e}"
+        # executor path: lands in stats["mlx"], not the CPU fallback
+        gfx = torch.fx.Graph()
+        pa = gfx.placeholder("a")
+        gfx.output(gfx.call_function(aten_op, (pa,)))
+        gm = torch.fx.GraphModule(torch.nn.Module(), gfx)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(torch.tensor(a))
+        np.testing.assert_allclose(_np(out), ref.numpy(), rtol=1e-5, atol=1e-6,
+                                   err_msg=name)
+        assert name in stats["mlx"], (name, stats)
+        assert name not in stats["cpu"], (name, stats)
+    print("test_frac_reciprocal_rsqrt PASS")
 
 
 def test_linear():
@@ -2391,6 +2536,54 @@ def test_meshgrid():
     print("test_meshgrid PASS")
 
 
+def test_im2col_col2im():
+    # PT-IM-a: aten.im2col / aten.col2im lower via reshape+transpose over the
+    # strided window field; fp32 parity vs torch CPU across kernel, stride,
+    # dilation and padding, including a pad-start window and overlap summing.
+    torch.manual_seed(0)
+    x = torch.randn(2, 3, 8, 9)
+
+    def fx_aten(target, args, kw):
+        ref = target(*args, **kw)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i, a in enumerate(args)
+               if isinstance(a, torch.Tensor)]
+        call_args = tuple(
+            phs.pop(0) if isinstance(a, torch.Tensor) else a for a in args)
+        n = g.call_function(target, call_args, kw)
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        ins = [a for a in args if isinstance(a, torch.Tensor)]
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target))
+        assert tuple(out.shape) == tuple(ref.shape), (out.shape, ref.shape)
+        got = out.float().numpy() if hasattr(out, "float") else _np(out)
+        assert np.allclose(got, ref.float().numpy(), atol=1e-5), (
+            str(target), float(abs(got - ref.float().numpy()).max()))
+
+    a = torch.ops.aten
+    for ks, dl, pd, st in [((3, 3), (1, 1), (1, 1), (1, 1)),
+                           ((2, 3), (1, 1), (0, 0), (2, 2)),
+                           ((3, 2), (2, 1), (1, 0), (2, 1)),
+                           ((3, 3), (1, 1), (2, 2), (4, 4)),
+                           ((1, 1), (1, 1), (3, 3), (1, 1))]:
+        fx_aten(a.im2col.default, (x, list(ks), list(dl), list(pd), list(st)), {})
+        oh = max((8 + 2 * pd[0] - dl[0] * (ks[0] - 1) - 1) // st[0] + 1, 0)
+        ow = max((9 + 2 * pd[1] - dl[1] * (ks[1] - 1) - 1) // st[1] + 1, 0)
+        cols = torch.ops.aten.im2col.default(
+            x, list(ks), list(dl), list(pd), list(st))
+        assert cols.shape[2] == oh * ow
+        fx_aten(a.col2im.default,
+                (cols, [8, 9], list(ks), list(dl), list(pd), list(st)), {})
+
+    # overlap: stride<kernel sums window contributions (round-trip not identity)
+    cols = a.im2col.default(x, [3, 3], [1, 1], [1, 1], [1, 1])
+    fx_aten(a.col2im.default, (cols, [8, 9], [3, 3], [1, 1], [1, 1], [1, 1]), {})
+    print("test_im2col_col2im PASS")
+
+
+
 def test_where_masked_fill():
     # PT-AA: aten.where.self (PAR-41 census rank 25, 900 uses, already
     # lowered) and aten.masked_fill.Tensor/Scalar/_ (registered but no
@@ -2465,6 +2658,95 @@ def test_where_masked_fill():
     )
     assert torch.equal(torch.as_tensor(out).float(), ref.float())
     print("test_where_masked_fill PASS")
+
+
+def test_write_family_dup_targets():
+    # Q-73 write-family audit: duplicated target positions must resolve
+    # last-write-wins (aten slot semantics) — never sum or max — unless the
+    # op is explicitly accumulate. masked_fill is mask-indexed so positions
+    # can't duplicate; every other family member gets a dup leg. Each
+    # in-place leg also returns the input placeholder: a write invisible to
+    # the graph's own view of the input is a stale-env bug, not a semantics
+    # choice.
+    t32 = torch.zeros(5)
+    legs = [
+        # (target, args, inplace) — refs computed by torch below.
+        (torch.ops.aten.index_copy_.default,
+         (t32, 0, torch.tensor([1, 3, 1, 2]), torch.tensor([10., 20., 30., 40.])), True),
+        (torch.ops.aten.index_copy_.default,
+         (torch.zeros(3, 4), 1, torch.tensor([0, 2, 0]), torch.ones(3, 3)), True),
+        (torch.ops.aten.index_copy.default,
+         (t32, 0, torch.tensor([1, 3, 1, 2]), torch.tensor([10., 20., 30., 40.])), False),
+        (torch.ops.aten.scatter_.src,
+         (torch.zeros(4), 0, torch.tensor([0, 0, 1]), torch.tensor([5., 7., 9.])), True),
+        (torch.ops.aten.index_put_.default,
+         (torch.zeros(4), [torch.tensor([0, 0])], torch.tensor([5., 7.]), False), True),
+        (torch.ops.aten.index_fill_.int_Scalar,
+         (torch.zeros(4), 0, torch.tensor([0, 0, 2]), 9.0), True),
+        (torch.ops.aten.put_.default,
+         (torch.zeros(4), torch.tensor([0, 0, 1]), torch.tensor([5., 7., 9.]), False), True),
+        # the one legal exception: put_ asked to accumulate sums the dup
+        # positions instead of last-write-wins.
+        (torch.ops.aten.put_.default,
+         (torch.zeros(4), torch.tensor([0, 0, 1]), torch.tensor([5., 7., 9.]), True), True),
+    ]
+    for target, ins, inplace in legs:
+        ref_in = [a.clone() if torch.is_tensor(a) else a for a in ins]
+        ref = target(*ref_in)
+        g = torch.fx.Graph()
+
+        def _flat(a):
+            if torch.is_tensor(a):
+                yield a
+            elif isinstance(a, (list, tuple)):
+                for x in a:
+                    yield from _flat(x)
+        targs = [t for a in ins for t in _flat(a)]
+        phs = [g.placeholder(f"p{i}") for i in range(len(targs))]
+        pit = iter(phs)
+
+        def _lift(a):
+            if torch.is_tensor(a):
+                return next(pit)
+            if isinstance(a, (list, tuple)):
+                return type(a)(_lift(x) for x in a)
+            return a
+        n = g.call_function(target, tuple(_lift(a) for a in ins), {})
+        g.output((phs[0], n) if inplace else n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*[a.clone() for a in targs])
+        if inplace:
+            seen, got = out
+            # the placeholder must carry the mutation too: the deferred path
+            # used to leave env[args[0]] at the pre-mutation array, so a graph
+            # reading the input after the write saw stale data.
+            assert torch.equal(torch.as_tensor(seen).float(), ref.float()), (
+                str(target), "placeholder not mutated", torch.as_tensor(seen), ref)
+        else:
+            got = out
+        assert torch.equal(torch.as_tensor(got).float(), ref.float()), (
+            str(target), torch.as_tensor(got), ref)
+
+    # compiled executor: index_copy_ has a dedicated lowering
+    # (mx.put_along_axis -> the two-phase scatter kernel whose phase 0
+    # atomicMax makes the highest update index the deterministic winner),
+    # so the same dup leg must hold on the compiled path, not just eager.
+    g = torch.fx.Graph()
+    p0 = g.placeholder("p0")
+    p1 = g.placeholder("p1")
+    p2 = g.placeholder("p2")
+    n = g.call_function(torch.ops.aten.index_copy_.default, (p0, 0, p1, p2), {})
+    g.output((p0, n))
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run = mlx_vulkan.make_compiled_executor(gm, dt=mx.float32)
+    ref = torch.zeros(5).index_copy_(0, torch.tensor([1, 3, 1, 2]),
+                                     torch.tensor([10., 20., 30., 40.]))
+    seen, got = run(torch.zeros(5), torch.tensor([1, 3, 1, 2]),
+                    torch.tensor([10., 20., 30., 40.]))
+    assert np.allclose(_np(seen), ref.numpy()), (_np(seen), ref)
+    assert np.allclose(_np(got), ref.numpy()), (_np(got), ref)
+    print("test_write_family_dup_targets PASS")
 
 
 def test_mv_addmv():
@@ -2635,6 +2917,434 @@ def test_elu_selu_celu():
         got = np.array(mlx_vulkan.ATEN_TABLE[name](z))
         assert np.all(np.array(got) == 0.0), (name, got)
     print("test_elu_selu_celu PASS")
+
+
+def test_parametric_activations():
+    # Q-58: the parameterized activation family.
+    # aten.leaky_relu(input, negative_slope=0.01): x when x >= 0, else
+    # negative_slope*x. aten.hardtanh(input, min_val=-1, max_val=1) is a
+    # clamp. aten.threshold(input, threshold, value): x when x > threshold,
+    # else value. aten.prelu(input, weight) scales negatives by a scalar or
+    # per-channel weight. aten.rrelu eval mode is leaky_relu at the mean of
+    # [lower, upper]; training samples noise and refuses.
+    x = torch.tensor([[-6.0, -0.25], [0.5, -0.001]])  # 2 channels: wc needs size(1) == 2
+    w1 = torch.tensor([0.2])          # scalar weight
+    wc = torch.tensor([0.1, 0.3])     # per-channel weight (dim 1)
+    x4 = torch.tensor([[[[-2.0], [-1.0]], [[0.5], [3.0]]]])  # NCHW, C=2
+    for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 2e-2)):
+        xd = x.to(dtype)
+        w1d = w1.to(dtype)
+        wcd = wc.to(dtype)
+        x4d = x4.to(dtype)
+        cases = [
+            (torch.ops.aten.leaky_relu.default, (xd,), {},
+             torch.ops.aten.leaky_relu.default(xd), "leaky_relu"),
+            (torch.ops.aten.leaky_relu.default, (xd, 0.2), {},
+             torch.ops.aten.leaky_relu.default(xd, 0.2), "leaky_relu"),
+            (torch.ops.aten.hardtanh.default, (xd,), {},
+             torch.ops.aten.hardtanh.default(xd), "hardtanh"),
+            (torch.ops.aten.hardtanh.default, (xd, -0.5, 0.5), {},
+             torch.ops.aten.hardtanh.default(xd, -0.5, 0.5), "hardtanh"),
+            (torch.ops.aten.threshold.default, (xd, 0.0, -1.0), {},
+             torch.ops.aten.threshold.default(xd, 0.0, -1.0), "threshold"),
+            (torch.ops.aten.threshold.default, (xd, 0.25, 0.0), {},
+             torch.ops.aten.threshold.default(xd, 0.25, 0.0), "threshold"),
+            (torch.ops.aten.prelu.default, (xd, w1d), {},
+             torch.ops.aten.prelu.default(xd, w1d), "prelu"),
+            (torch.ops.aten.prelu.default, (xd, wcd), {},
+             torch.ops.aten.prelu.default(xd, wcd), "prelu"),
+            (torch.ops.aten.prelu.default, (x4d, wcd), {},
+             torch.ops.aten.prelu.default(x4d, wcd), "prelu"),
+            (torch.ops.aten.rrelu.default, (xd,), {},
+             torch.ops.aten.rrelu.default(xd, training=False), "rrelu"),
+            (torch.ops.aten.rrelu.default, (xd, 0.1, 0.5, False), {},
+             torch.ops.aten.rrelu.default(xd, 0.1, 0.5, False), "rrelu"),
+            (torch.nn.functional.leaky_relu, (xd,), {"negative_slope": 0.3},
+             torch.nn.functional.leaky_relu(xd, negative_slope=0.3),
+             "leaky_relu"),
+            (torch.nn.functional.hardtanh, (xd,), {},
+             torch.nn.functional.hardtanh(xd), "hardtanh"),
+            (torch.nn.functional.threshold, (xd, 0.5, 9.0), {},
+             torch.nn.functional.threshold(xd, 0.5, 9.0), "threshold"),
+        ]
+        for target, ins, kw, ref, name in cases:
+            g = torch.fx.Graph()
+            phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+            n = g.call_function(target, tuple(phs), kw)
+            g.output(n)
+            gm = torch.fx.GraphModule(torch.nn.Module(), g)
+            run, stats = mlx_vulkan.make_executor(gm)
+            out = run(*ins)
+            assert stats["cpu"] == [], (stats, str(target), kw)
+            assert any(name.split("_")[0] in s for s in stats["mlx"]), \
+                (stats, str(target))
+            got = out.float().numpy()
+            assert np.allclose(got, ref.float().numpy(), atol=tol), \
+                (str(target), kw, dtype, got, ref.float().numpy())
+    # rrelu with training=True has no deterministic lowering — the node
+    # falls back to torch CPU rather than sampling on the accelerator.
+    g = torch.fx.Graph()
+    ph = g.placeholder("x")
+    n = g.call_function(torch.ops.aten.rrelu.default, (ph,),
+                        {"training": True})
+    g.output(n)
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run, stats = mlx_vulkan.make_executor(gm)
+    out = run(x)
+    assert stats["cpu"], stats
+    ref = torch.ops.aten.rrelu.default(x, training=False)
+    # eval-equivalent pins the table entry: mean slope of [0.125, 1/3].
+    m = mx.array(x.numpy())
+    got = torch.from_numpy(np.array(
+        mlx_vulkan.ATEN_TABLE["rrelu"](m).astype(mx.float32)))
+    assert torch.allclose(got, ref.float(), atol=1e-5), \
+        (got - ref.float()).abs().max()
+    # the in-place aten names share the table entries — parity at the table.
+    F = torch.nn.functional
+    for name, ref, params in (("leaky_relu_", F.leaky_relu(x, 0.15), (0.15,)),
+                              ("hardtanh_", F.hardtanh(x, -0.4, 0.4), (-0.4, 0.4)),
+                              ("threshold_", F.threshold(x, 0.1, -1.5), (0.1, -1.5))):
+        lowering = mlx_vulkan.ATEN_TABLE[name]
+        got = torch.from_numpy(np.array(
+            lowering(m, *params).astype(mx.float32)))
+        assert torch.allclose(got, ref.float(), atol=1e-5), \
+            (name, (got - ref.float()).abs().max())
+    # exact-zero pin: x = 0 stays 0 for the whole family.
+    z = mx.zeros((2,))
+    for name, params in (("leaky_relu", (0.01,)), ("hardtanh", ()),
+                         ("threshold", (0.0, 0.0)),
+                         ("prelu", (mx.array([0.25]),)), ("rrelu", ())):
+        got = np.array(mlx_vulkan.ATEN_TABLE[name](z, *params))
+        assert np.all(np.array(got) == 0.0), (name, got)
+    # threshold at x == threshold yields `value`, not x (strictly greater).
+    got = np.array(mlx_vulkan.ATEN_TABLE["threshold"](z, 0.0, -3.0))
+    assert np.all(np.array(got) == -3.0), got
+    print("test_parametric_activations PASS")
+def test_out_variants():
+    # PAR-41 census fallback: aten.mul.out (and the .out family) passed an
+    # out= kwarg the functional spec rejected, so every .out overload fell
+    # back - and specs that accepted it silently dropped the write. The
+    # walk now strips out= for the lowering and rebinds the out arg's env
+    # entry (or copies into a baked literal) - pinned below.
+    import numpy as np
+    a = torch.randn(4)
+    b = torch.randn(4)
+
+    # 1) mul.out with the out tensor as a graph input: the node result AND
+    #    the rebased out placeholder must both equal a*b.
+    g = torch.fx.Graph()
+    pa, pb, po = g.placeholder("a"), g.placeholder("b"), g.placeholder("o")
+    n = g.call_function(torch.ops.aten.mul.out, (pa, pb), {"out": po})
+    g.output((n, po))
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    ref_buf = torch.empty(4)
+    ref = torch.ops.aten.mul.out(a, b, out=ref_buf)
+    run, stats = mlx_vulkan.make_executor(gm)
+    buf = torch.empty(4)
+    got, got_o = run(a, b, buf)
+    assert stats["cpu"] == [], stats
+    assert np.allclose(torch.as_tensor(got).float().numpy(), ref.float().numpy(), atol=3e-2)
+    assert np.allclose(torch.as_tensor(got_o).float().numpy(), ref_buf.float().numpy(), atol=3e-2), (
+        "out placeholder was not rebound to the computed value", got_o, ref_buf)
+
+    # 2) a downstream consumer of the out arg sees the written value:
+    #    add(out, out) == 2*a*b after mul.out writes it.
+    g = torch.fx.Graph()
+    pa, pb, po = g.placeholder("a"), g.placeholder("b"), g.placeholder("o")
+    n1 = g.call_function(torch.ops.aten.mul.out, (pa, pb), {"out": po})
+    n2 = g.call_function(torch.ops.aten.add.Tensor, (po, po), {})
+    g.output(n2)
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run, stats = mlx_vulkan.make_executor(gm)
+    got = run(a, b, torch.empty(4))
+    assert stats["cpu"] == [], stats
+    assert np.allclose(torch.as_tensor(got).float().numpy(), (2 * a * b).numpy(), atol=3e-2)
+
+    # 3) sum.out: previously "lowered" while silently ignoring out=.
+    g = torch.fx.Graph()
+    pa, po = g.placeholder("a"), g.placeholder("o")
+    n = g.call_function(torch.ops.aten.sum.IntList_out,
+                        (pa, [0]), {"keepdim": False, "out": po})
+    g.output((n, po))
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    ref_buf = torch.empty(())
+    ref = torch.ops.aten.sum.IntList_out(a, [0], keepdim=False, out=ref_buf)
+    run, stats = mlx_vulkan.make_executor(gm)
+    got, got_o = run(a, torch.empty(()))
+    assert stats["cpu"] == [], stats
+    assert np.allclose(torch.as_tensor(got).float().numpy(), ref.float().numpy(), atol=3e-2)
+    assert np.allclose(torch.as_tensor(got_o).float().numpy(), ref_buf.float().numpy(), atol=3e-2), (
+        "sum.IntList_out lowered but did not write the out buffer", got_o, ref_buf)
+
+    # 4) add.out sibling arm + a baked-literal out tensor (copy_ path).
+    g = torch.fx.Graph()
+    pa, pb = g.placeholder("a"), g.placeholder("b")
+    lit = torch.empty(4)
+    n = g.call_function(torch.ops.aten.add.out, (pa, pb), {"out": lit})
+    g.output(n)
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run, stats = mlx_vulkan.make_executor(gm)
+    got = run(a, b)
+    assert stats["cpu"] == [], stats
+    assert np.allclose(lit.float().numpy(), (a + b).float().numpy(), atol=3e-2), (
+        "baked-literal out tensor was not written", lit, a + b)
+
+    # 5) out=None behaves like the functional op (no write target).
+    g = torch.fx.Graph()
+    pa, pb = g.placeholder("a"), g.placeholder("b")
+    n = g.call_function(torch.ops.aten.mul.out, (pa, pb), {"out": None})
+    g.output(n)
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run, stats = mlx_vulkan.make_executor(gm)
+    got = run(a, b)
+    assert stats["cpu"] == [], stats
+    assert np.allclose(torch.as_tensor(got).float().numpy(), (a * b).numpy(), atol=3e-2)
+
+    # 6) bf16: dtype fidelity at the lowering (out buffer dtype matches
+    #    torch's .out result).
+    ab, bb = a.bfloat16(), b.bfloat16()
+    ref_buf = torch.empty(4, dtype=torch.bfloat16)
+    ref = torch.ops.aten.mul.out(ab, bb, out=ref_buf)
+    g = torch.fx.Graph()
+    pa, pb, po = g.placeholder("a"), g.placeholder("b"), g.placeholder("o")
+    n = g.call_function(torch.ops.aten.mul.out, (pa, pb), {"out": po})
+    g.output((n, po))
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run, stats = mlx_vulkan.make_executor(gm)
+    got, got_o = run(ab, bb, torch.empty(4, dtype=torch.bfloat16))
+    assert stats["cpu"] == [], stats
+    assert np.allclose(torch.as_tensor(got).float().numpy(), ref.float().numpy(), atol=3e-2)
+    assert np.allclose(torch.as_tensor(got_o).float().numpy(), ref_buf.float().numpy(), atol=3e-2)
+
+    # 7) a resizable baked literal (PyTorch's `out=torch.empty(0)` pattern)
+    #    must be resized before the write: without resize_ the copy_ raised,
+    #    LOWER-FAIL logged, and the node still recorded LOWERED with the
+    #    buffer left unwritten (gemini-4-neon review on 979d832a9).
+    g = torch.fx.Graph()
+    pa, pb = g.placeholder("a"), g.placeholder("b")
+    lit = torch.empty(0)
+    n = g.call_function(torch.ops.aten.mul.out, (pa, pb), {"out": lit})
+    g.output(n)
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run, stats = mlx_vulkan.make_executor(gm)
+    got = run(a, b)
+    assert stats["cpu"] == [], stats
+    assert tuple(lit.shape) == (4,), lit.shape
+    assert np.allclose(lit.float().numpy(), (a * b).float().numpy(), atol=3e-2), (
+        "resizable out literal was left unwritten", lit, a * b)
+    print("test_out_variants PASS")
+
+
+def test_dir_stack_split():
+    # Q-60: the directional stack/split helpers.
+    # aten.hstack concatenates on axis 0 for all-1-D input else axis 1;
+    # vstack/row_stack pad 1-D to (1,N) and cat on axis 0; dstack pads 1-D
+    # to (1,N,1) and 2-D to (M,N,1) then cats on axis 2; column_stack pads
+    # 1-D to (N,1) and cats on axis 1. hsplit/vsplit/dsplit split on fixed
+    # axes by count or index list. unflatten reshapes one dim to `sizes`
+    # with a single inferring -1.
+    rng = np.random.RandomState(7)
+
+    x1 = [torch.tensor(rng.randn(4).astype(np.float32)) for _ in range(2)]
+    # vstack and hstack over the same list need equal shape off their own
+    # axis, so the multi-dim lists hold same-shaped tensors.
+    x2 = [torch.tensor(rng.randn(2, 3).astype(np.float32)) for _ in range(2)]
+    x3 = [torch.tensor(rng.randn(2, 3, 2).astype(np.float32)) for _ in range(2)]
+    for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 2e-2)):
+        u = torch.tensor(rng.randn(2, 12).astype(np.float32))
+        a1 = [t.to(dtype) for t in x1]
+        a2 = [t.to(dtype) for t in x2]
+        a3 = [t.to(dtype) for t in x3]
+        cases = [
+            (torch.ops.aten.hstack.default, (a1,), torch.hstack(a1), "hstack"),
+            (torch.ops.aten.hstack.default, (a2,), torch.hstack(a2), "hstack"),
+            (torch.ops.aten.vstack.default, (a1,), torch.vstack(a1), "vstack"),
+            (torch.ops.aten.vstack.default, (a2,), torch.vstack(a2), "vstack"),
+            (torch.ops.aten.dstack.default, (a1,), torch.dstack(a1), "dstack"),
+            (torch.ops.aten.dstack.default, (a2,), torch.dstack(a2), "dstack"),
+            (torch.ops.aten.column_stack.default, (a1,),
+             torch.column_stack(a1), "column_stack"),
+            (torch.ops.aten.column_stack.default, (a2,),
+             torch.column_stack(a2), "column_stack"),
+            (torch.ops.aten.row_stack.default, (a1,),
+             torch.row_stack(a1), "row_stack"),
+            (torch.ops.aten.unflatten.int,
+             (u.to(dtype), 1, [3, 4]),
+             torch.unflatten(u.to(dtype), 1, [3, 4]),
+             "unflatten"),
+        ]
+        for target, ins, ref, name in cases:
+            g = torch.fx.Graph()
+            phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+            # a list arg (Tensor[] for the stacks) becomes one placeholder.
+            args = tuple(phs)
+            n = g.call_function(target, args, {})
+            g.output(n)
+            gm = torch.fx.GraphModule(torch.nn.Module(), g)
+            run, stats = mlx_vulkan.make_executor(gm)
+            out = run(*ins)
+            assert stats["cpu"] == [], (stats, str(target))
+            assert any(name.split("_")[0] in s for s in stats["mlx"]), \
+                (stats, str(target))
+            assert np.allclose(out.float().numpy(), ref.float().numpy(),
+                               atol=tol), (name, dtype)
+
+    # table-level parity for the fixed-axis splits: int counts and index
+    # lists, aten output is a list of tensors.
+    a = torch.tensor(rng.randn(4, 8).astype(np.float32))
+    a3 = torch.tensor(rng.randn(4, 8, 6).astype(np.float32))
+    m = mx.array(a.numpy())
+    m3 = mx.array(a3.numpy())
+    T = mlx_vulkan.ATEN_TABLE
+    for name, ref, got in (
+        ("hsplit", torch.hsplit(a, 4), T["hsplit"](m, 4)),
+        ("hsplit", torch.hsplit(a, [3, 5]), T["hsplit"](m, [3, 5])),
+        ("hsplit", torch.hsplit(a[:, 0].reshape(-1), 2),
+         T["hsplit"](mx.array(a[:, 0].numpy()), 2)),
+        ("vsplit", torch.vsplit(a, 2), T["vsplit"](m, 2)),
+        ("vsplit", torch.vsplit(a, [3]), T["vsplit"](m, [3])),
+        ("dsplit", torch.dsplit(a3, 3), T["dsplit"](m3, 3)),
+        ("dsplit", torch.dsplit(a3, [2, 4]), T["dsplit"](m3, [2, 4])),
+    ):
+        assert len(ref) == len(got), (name, len(ref), len(got))
+        for r, gpart in zip(ref, got):
+            assert np.allclose(np.array(gpart), r.numpy(), atol=1e-5), name
+    # fixed-axis rank guards: vsplit refuses 1-D, dsplit refuses <3-D.
+    for name, args in (("vsplit", (mx.array(x1[0].numpy()), 2)),
+                       ("dsplit", (m, 2))):
+        try:
+            T[name](*args)
+            raise AssertionError(name + " accepted a low-rank input")
+        except NotImplementedError:
+            pass
+    # unflatten with an inferring -1, parity at the table.
+    got = np.array(T["unflatten"](m3, 1, [2, -1]))
+    ref = torch.unflatten(a3, 1, (2, -1))
+    assert got.shape == ref.shape and np.allclose(got, ref.numpy()), got.shape
+    print("test_dir_stack_split PASS")
+
+
+
+
+def test_pixel_onehot():
+    # Q-64: shape/index extras.
+    # aten.pixel_shuffle moves r*r channel blocks into the spatial dims;
+    # pixel_unshuffle is the inverse. one_hot emits int64 class rows with
+    # num_classes defaulting to max+1.
+    rng = np.random.RandomState(13)
+    for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 2e-2)):
+        x = torch.tensor(rng.randn(2, 12, 3, 5).astype(np.float32)).to(dtype)
+        y = torch.tensor(rng.randn(2, 3, 8, 8).astype(np.float32)).to(dtype)
+        cases = [
+            (torch.ops.aten.pixel_shuffle.default, (x, 2), {},
+             torch.pixel_shuffle(x, 2), "pixel_shuffle"),
+            (torch.ops.aten.pixel_shuffle.default, (x[:, :3], 1), {},
+             torch.pixel_shuffle(x[:, :3], 1), "pixel_shuffle"),
+            (torch.ops.aten.pixel_unshuffle.default, (y, 2), {},
+             torch.pixel_unshuffle(y, 2), "pixel_unshuffle"),
+            (torch.ops.aten.pixel_unshuffle.default, (y, 4), {},
+             torch.pixel_unshuffle(y, 4), "pixel_unshuffle"),
+        ]
+        for target, ins, kw, ref, name in cases:
+            g = torch.fx.Graph()
+            phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+            n = g.call_function(target, tuple(phs), kw)
+            g.output(n)
+            gm = torch.fx.GraphModule(torch.nn.Module(), g)
+            run, stats = mlx_vulkan.make_executor(gm)
+            out = run(*ins)
+            assert stats["cpu"] == [], (stats, str(target))
+            assert np.allclose(out.float().numpy(), ref.float().numpy(),
+                               atol=tol), (str(target), dtype)
+    # one_hot at the table: explicit classes, inferred classes, and the
+    # out-of-range all-zero row.
+    c = torch.tensor([0, 1, 3, 2])
+    T = mlx_vulkan.ATEN_TABLE
+    got = np.array(T["one_hot"](mx.array(c.numpy()), 5))
+    ref = torch.nn.functional.one_hot(c, 5)
+    assert np.array_equal(got, ref.numpy()), got
+    got = np.array(T["one_hot"](mx.array(c.numpy())))
+    ref = torch.nn.functional.one_hot(c)
+    assert np.array_equal(got, ref.numpy()), got
+    got = np.array(T["one_hot"](mx.array([4]), 3))
+    assert (got == 0).all(), got
+    print("test_pixel_onehot PASS")
+
+def test_scatter_family():
+    # Q-62: the scatter family.
+    # aten.scatter(input, dim, index, src) writes src along dim; the
+    # .value overload passes a Scalar; scatter_add accumulates into the
+    # indexed positions instead. aten.take flattens then gathers.
+    rng = np.random.RandomState(11)
+    base = torch.tensor(rng.randn(3, 4).astype(np.float32))
+    src = torch.tensor(rng.randn(3, 3).astype(np.float32))
+    idx = torch.tensor([[0, 2, 1], [3, 0, 2], [1, 1, 3]])
+    # the dim-0 case uses a full-width index: put_along_axis (the mx
+    # primitive) matches input shape off the axis, and rows top out at 2
+    idx0 = torch.tensor([[0, 2, 1, 2], [1, 0, 2, 0], [1, 1, 2, 1]])
+    src0 = torch.tensor(rng.randn(3, 4).astype(np.float32))
+
+    for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 2e-2)):
+        bd, sd = base.to(dtype), src.to(dtype)
+        sd0 = src0.to(dtype)
+        cases = [
+            (torch.ops.aten.scatter.src, (bd, 1, idx, sd), {},
+             torch.scatter(bd, 1, idx, sd), "scatter"),
+            (torch.ops.aten.scatter.src, (bd, 0, idx0, sd0), {},
+             torch.scatter(bd, 0, idx0, sd0), "scatter"),
+            (torch.ops.aten.scatter.value, (bd, 1, idx, 9.5), {},
+             torch.ops.aten.scatter.value(bd, 1, idx, 9.5), "scatter"),
+            (torch.ops.aten.scatter_add.default, (bd, 1, idx, sd), {},
+             torch.scatter_add(bd, 1, idx, sd), "scatter_add"),
+            (torch.ops.aten.scatter_add_.default, (bd.clone(), 1, idx, sd), {},
+             torch.scatter_add(bd, 1, idx, sd), "scatter_add"),
+            (torch.ops.aten.take.default,
+             (bd, torch.tensor([0, 5, 11])), {},
+             torch.take(bd, torch.tensor([0, 5, 11])), "take"),
+        ]
+        for target, ins, kw, ref, name in cases:
+            g = torch.fx.Graph()
+            phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+            n = g.call_function(target, tuple(phs), kw)
+            g.output(n)
+            gm = torch.fx.GraphModule(torch.nn.Module(), g)
+            run, stats = mlx_vulkan.make_executor(gm)
+            out = run(*ins)
+            assert stats["cpu"] == [], (stats, str(target))
+            assert np.allclose(out.float().numpy(), ref.float().numpy(),
+                               atol=tol), (str(target), dtype)
+    # table-level pins: the scalar .value path and scatter_add semantics.
+    m = mx.array(base.numpy())
+    mi = mx.array(idx.numpy())
+    ms = mx.array(src.numpy())
+    T = mlx_vulkan.ATEN_TABLE
+    got = np.array(T["scatter"](m, 1, mi, 5.0))
+    ref = torch.ops.aten.scatter.value(base, 1, idx, 5.0)
+    assert np.allclose(got, ref.numpy()), "scatter.value"
+    # scatter_add on duplicate indices accumulates every hit.
+    dup = torch.tensor([[0, 0, 0]])
+    dup_src = torch.tensor([[1.0, 2.0, 4.0]])
+    got = np.array(T["scatter_add"](mx.array(base[:1].numpy()), 1,
+                                    mx.array(dup.numpy()),
+                                    mx.array(dup_src.numpy())))
+    ref = torch.scatter_add(base[:1], 1, dup, dup_src)
+    assert np.allclose(got, ref.numpy(), atol=1e-5), got
+    # scatter_reduce: every reduce mode on unique indices, both
+    # include_self values — mean/include_self=False pins the s/2 bug.
+    uidx = torch.tensor([[0, 1, 2], [1, 2, 3], [0, 2, 3]])
+    for reduce in ("sum", "prod", "mean", "amax", "amin"):
+        for include_self in (True, False):
+            got = np.array(T["scatter_reduce"](
+                mx.array(base.numpy()), 1, mx.array(uidx.numpy()),
+                mx.array(src.numpy()), reduce, include_self))
+            ref = torch.scatter_reduce(
+                base, 1, uidx, src, reduce=reduce,
+                include_self=include_self)
+            assert np.allclose(got, ref.numpy(), atol=1e-5), (
+                reduce, include_self, got, ref)
+    print("test_scatter_family PASS")
+
+
 
 
 def test_cosine_similarity():
@@ -2892,6 +3602,66 @@ def test_pdist_cdist():
     print("test_pdist_cdist PASS")
 
 
+def test_searchsorted_bucketize():
+    # Q-08: aten.searchsorted + aten.bucketize (rank/bucket ops used by
+    # quantizers, loss curves and lookups). mx has no searchsorted, so
+    # the lowering counts elements below (left) or below-or-equal
+    # (right) each value; aten ranks NaN to len(seq).
+    seq = torch.tensor([1, 2, 2, 5, 8])
+    v = torch.tensor([0, 1, 2, 3, 8, 9])
+    seq2 = torch.tensor([[1, 3], [2, 8]])
+    v2 = torch.tensor([[0, 2, 9], [4, 5, 6]])
+    useq = torch.tensor([8, 1, 5, 2])
+    perm = torch.argsort(useq)
+    seqf = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    vf = torch.tensor([1.0, float("nan"), 5.0])
+    seqi = torch.tensor([1, 3, 5], dtype=torch.int32)
+    vi = torch.tensor([0, 3, 9])
+    b = torch.tensor([2, 5, 8])
+    x = torch.tensor([-1, 2, 5, 8, 9])
+    xf = torch.tensor([1.0, float("nan"), 9.0])
+    x2 = torch.tensor([[-1, 5], [8, 9]])
+    be = torch.empty(0, dtype=torch.int64)
+    cases = [
+        (torch.ops.aten.searchsorted.Tensor, (seq, v), {}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Tensor, (seq, v), {"right": True}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Tensor, (seq, v), {"out_int32": True}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Tensor, (seq, v), {"right": True, "out_int32": True}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Tensor, (seq, v), {"side": "right"}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Tensor, (useq, v), {"sorter": perm}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Tensor, (seqf, vf), {}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Tensor, (seqi, vi), {}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Tensor, (seq2, v2), {}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Tensor, (seq, torch.tensor(3)), {}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Scalar, (seq, 2), {}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Scalar, (seq, 2), {"right": True}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Scalar, (seqf, float("nan")), {}, "searchsorted"),
+        (torch.ops.aten.bucketize.Tensor, (x, b), {}, "bucketize"),
+        (torch.ops.aten.bucketize.Tensor, (x, b), {"right": True}, "bucketize"),
+        (torch.ops.aten.bucketize.Tensor, (x, b), {"out_int32": True}, "bucketize"),
+        (torch.ops.aten.bucketize.Tensor, (xf, b), {}, "bucketize"),
+        (torch.ops.aten.bucketize.Tensor, (x2, b), {}, "bucketize"),
+        (torch.ops.aten.bucketize.Tensor, (x, be), {}, "bucketize"),
+        (torch.ops.aten.bucketize.Scalar, (5, b), {}, "bucketize"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*ins, **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        assert got.dtype == ref.dtype, (str(target), kwargs, got.dtype, ref.dtype)
+        assert np.array_equal(got.numpy(), ref.numpy()), (
+            str(target), kwargs, got, ref)
+    print("test_searchsorted_bucketize PASS")
+
+
 def test_log1p_expm1_logaddexp():
     # PT-AL-f: the dev table must match the wheel table — aten.expm1,
     # aten.logaddexp lower with fp32/bf16 parity including near-zero
@@ -2911,7 +3681,7 @@ def test_log1p_expm1_logaddexp():
          (x.bfloat16(), y.bfloat16()), {}, "logaddexp"),
     ]
     for target, ins, kwargs, fam in cases:
-        ref = target(*[a.clone() for a in ins], **kwargs)
+        ref = target(*[a.clone() if isinstance(a, torch.Tensor) else a for a in ins], **kwargs)
         g = torch.fx.Graph()
         phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
         n = g.call_function(target, tuple(phs), dict(kwargs))
@@ -2928,7 +3698,2041 @@ def test_log1p_expm1_logaddexp():
     print("test_log1p_expm1_logaddexp PASS")
 
 
+def test_trig_extras():
+    # PT-AL-i: trig extras — tan, deg2rad/rad2deg, sinc (sinc(0)=1),
+    # the arc* aliases of the existing a* spellings, and the in-place
+    # variants of the trig family.
+    torch.manual_seed(0)
+    xt = torch.tensor([-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0])
+    xd = torch.tensor([0.0, 30.0, 45.0, 90.0, 180.0, 360.0])
+    xs = torch.tensor([0.0, 1e-7, 0.25, 0.5, 1.0, 2.5, -3.5])
+    xa = torch.tensor([-0.99, -0.5, 0.0, 0.5, 0.99])
+    xh = torch.tensor([1.0, 1.5, 2.0, 10.0])
+    cases = [
+        (torch.ops.aten.tan.default, (xt,), {}, "tan"),
+        (torch.ops.aten.tan_.default, (xt,), {}, "tan"),
+        (torch.ops.aten.deg2rad.default, (xd,), {}, "deg2rad"),
+        (torch.ops.aten.deg2rad_.default, (xd,), {}, "deg2rad"),
+        (torch.ops.aten.rad2deg.default, (xd,), {}, "rad2deg"),
+        (torch.ops.aten.rad2deg_.default, (xd,), {}, "rad2deg"),
+        (torch.ops.aten.sinc.default, (xs,), {}, "sinc"),
+        (torch.ops.aten.sinc_.default, (xs,), {}, "sinc"),
+        (torch.ops.aten.arccos.default, (xa,), {}, "arccos"),
+        (torch.ops.aten.arcsin.default, (xa,), {}, "arcsin"),
+        (torch.ops.aten.arctan.default, (xt,), {}, "arctan"),
+        (torch.ops.aten.arctan2.default, (xt, xs), {}, "arctan2"),
+        (torch.ops.aten.arccosh.default, (xh,), {}, "arccosh"),
+        (torch.ops.aten.arcsinh.default, (xt,), {}, "arcsinh"),
+        (torch.ops.aten.arctanh.default, (xa,), {}, "arctanh"),
+        (torch.ops.aten.arccos_.default, (xa,), {}, "arccos"),
+        (torch.ops.aten.arctan2_.default, (xt, xs), {}, "arctan2"),
+        (torch.ops.aten.sinh_.default, (xt,), {}, "sinh"),
+        (torch.ops.aten.cosh_.default, (xt,), {}, "cosh"),
+        (torch.ops.aten.asin_.default, (xa,), {}, "asin"),
+        (torch.ops.aten.acos_.default, (xa,), {}, "acos"),
+        (torch.ops.aten.atan_.default, (xt,), {}, "atan"),
+        (torch.ops.aten.asinh_.default, (xt,), {}, "asinh"),
+        (torch.ops.aten.acosh_.default, (xh,), {}, "acosh"),
+        (torch.ops.aten.atanh_.default, (xa,), {}, "atanh"),
+        (torch.ops.aten.sinc.default, (xs.bfloat16(),), {}, "sinc"),
+        (torch.ops.aten.deg2rad.default, (xd.bfloat16(),), {}, "deg2rad"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        tol = 2e-2 if ins[0].dtype == torch.bfloat16 else 1e-5
+        assert np.allclose(got.float().numpy(), ref.float().numpy(), atol=tol), (
+            str(target), got, ref)
+    print("test_trig_extras PASS")
+
+
+def test_misc_math_extras():
+    # PT-AL-k: misc math — full-spelling op names (divide/multiply/
+    # subtract), elementwise in-place variants, nan_to_num's nan/inf
+    # replacements, hypot's scaled form (0/0 and inf arms), gcd/lcm
+    # (unrolled euclid), and i0 (unrolled series).
+    torch.manual_seed(0)
+    xf = torch.tensor([-2.0, -0.5, 0.0, 0.5, 1.0, 2.0])
+    yf = torch.tensor([4.0, -1.5, 0.5, 2.0, 3.0, 8.0])
+    xn = torch.tensor([float("nan"), float("inf"), -float("inf"),
+                       1.0, -2.0])
+    xh = torch.tensor([0.0, 3.0, 1e30, float("inf"), float("nan")])
+    yh = torch.tensor([0.0, 4.0, 2e30, 1.0, 1.0])
+    xi = torch.tensor([12, 18, 0, 7, 100], dtype=torch.int64)
+    yi = torch.tensor([4, 9, 5, 0, 30], dtype=torch.int64)
+    xb = torch.tensor([-1.5, 0.0, 1.0, 5.0, 10.0])
+    cases = [
+        (torch.ops.aten.divide.Tensor, (xf, yf), {}, "divide"),
+        (torch.ops.aten.multiply.Tensor, (xf, yf), {}, "multiply"),
+        (torch.ops.aten.subtract.Tensor, (xf, yf), {}, "subtract"),
+        (torch.ops.aten.subtract.Tensor, (xf, yf), {"alpha": 2},
+         "subtract"),
+        (torch.ops.aten.pow_.Tensor, (xf, yf), {}, "pow_"),
+        (torch.ops.aten.sqrt_.default, (yf + 4,), {}, "sqrt_"),
+        (torch.ops.aten.rsqrt_.default, (yf + 4,), {}, "rsqrt_"),
+        (torch.ops.aten.exp_.default, (xf,), {}, "exp_"),
+        (torch.ops.aten.log_.default, (yf + 4,), {}, "log_"),
+        (torch.ops.aten.log1p_.default, (xf,), {}, "log1p_"),
+        (torch.ops.aten.neg_.default, (xf,), {}, "neg_"),
+        (torch.ops.aten.abs_.default, (xf,), {}, "abs_"),
+        (torch.ops.aten.sign_.default, (xf,), {}, "sign_"),
+        (torch.ops.aten.floor_.default, (xf,), {}, "floor_"),
+        (torch.ops.aten.ceil_.default, (xf,), {}, "ceil_"),
+        (torch.ops.aten.round_.default, (xf,), {}, "round_"),
+        (torch.ops.aten.clip_.default, (xf,), {"min": -1.0, "max": 1.5},
+         "clip_"),
+        (torch.ops.aten.remainder_.Tensor, (yf, xf + 4), {},
+         "remainder_"),
+        (torch.ops.aten.sigmoid_.default, (xf,), {}, "sigmoid_"),
+        (torch.ops.aten.tanh_.default, (xf,), {}, "tanh_"),
+        (torch.ops.aten.erf_.default, (xf,), {}, "erf_"),
+        (torch.ops.aten.i0.default, (xb,), {}, "i0"),
+        (torch.ops.aten.i0_.default, (xb,), {}, "i0"),
+        (torch.ops.aten.xlogy_.Tensor, (xf + 3, yf + 4), {}, "xlogy"),
+        (torch.ops.aten.nan_to_num.default, (xn,), {}, "nan_to_num"),
+        (torch.ops.aten.nan_to_num.default, (xn,),
+         {"nan": -1.0, "posinf": 3.0, "neginf": -3.0}, "nan_to_num"),
+        (torch.ops.aten.nan_to_num_.default, (xn,), {}, "nan_to_num"),
+        (torch.ops.aten.hypot.default, (xh, yh), {}, "hypot"),
+        (torch.ops.aten.gcd.default, (xi, yi), {}, "gcd"),
+        (torch.ops.aten.lcm.default, (xi, yi), {}, "lcm"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        tol = 5e-4 if fam == "i0" else 1e-5
+        assert np.allclose(got.float().numpy(), ref.float().numpy(),
+                           atol=tol, equal_nan=True), (str(target), got, ref)
+    print("test_misc_math_extras PASS")
+
+
+def test_sign_copysign_extras():
+    # PT-AL-j: sign/copysign family — sgn/signbit/heaviside/copysign/
+    # frexp/ldexp/nextafter/float_power/positive/fix/absolute. The IEEE
+    # cases pin the bits: signbit(-0.0) is True, copysign(1,-0)=-1,
+    # nextafter walks the representable grid, frexp normalizes
+    # subnormals.
+    torch.manual_seed(0)
+    xf = torch.tensor([-2.0, -0.0, 0.0, 0.5, 1.0, 2.0,
+                       float("nan"), float("inf"), -float("inf")])
+    yf = torch.tensor([1.0, -1.0, -0.0, -0.0, 3.0, -4.0, 1.0, -1.0, 0.0])
+    hv = torch.tensor([9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0])
+    xn = torch.tensor([1.0, -2.0, -0.0, 0.0, 1e38, -1e-40, -1e-40])
+    yn = torch.tensor([3.0, -3.0, -1.0, 1.0, 1e39, -1.0, 1.0])
+    ie = torch.tensor([-1, 0, 1, 2, 25, -25, 10, -10, 0], dtype=torch.int32)
+    xs = torch.tensor([1e-40, -1e-40, 0.5, 2.0, -3.5, 0.0, -0.0])
+    cases = [
+        (torch.ops.aten.sgn.default, (xf,), {}, "sgn"),
+        (torch.ops.aten.signbit.default, (xf,), {}, "signbit"),
+        (torch.ops.aten.signbit.default, (xf.bfloat16(),), {}, "signbit"),
+        (torch.ops.aten.heaviside.default, (xf, hv), {}, "heaviside"),
+        (torch.ops.aten.heaviside_.default, (xf, hv), {}, "heaviside"),
+        (torch.ops.aten.copysign.Tensor, (xf, yf), {}, "copysign"),
+        (torch.ops.aten.copysign_.Tensor, (xf, yf), {}, "copysign"),
+        (torch.ops.aten.copysign.Tensor, (xn, yn), {}, "copysign"),
+        (torch.ops.aten.ldexp.Tensor, (xf[:5], ie[:5]), {}, "ldexp"),
+        (torch.ops.aten.nextafter.default, (xn, yn), {}, "nextafter"),
+        (torch.ops.aten.nextafter_.default, (xn, yn), {}, "nextafter"),
+        (torch.ops.aten.positive.default, (xf,), {}, "positive"),
+        (torch.ops.aten.fix.default, (xf[:6],), {}, "fix"),
+        (torch.ops.aten.absolute.default, (xf[:6],), {}, "absolute"),
+        (torch.ops.aten.absolute_.default, (xf[:6],), {}, "absolute"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() if isinstance(a, torch.Tensor) else a for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        assert got.dtype == ref.dtype, (str(target), got.dtype, ref.dtype)
+        assert np.allclose(got.float().numpy(), ref.float().numpy(),
+                           atol=1e-5, equal_nan=True), (str(target), got, ref)
+    # frexp returns a tuple — compare each side
+    refm, refe = torch.ops.aten.frexp.Tensor(xs)
+    g = torch.fx.Graph()
+    p0 = g.placeholder("p0")
+    n = g.call_function(torch.ops.aten.frexp.Tensor, (p0,), {})
+    g.output(n)
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run, stats = mlx_vulkan.make_executor(gm)
+    out = run(xs)
+    assert stats["cpu"] == [], stats
+    assert any("frexp" in s for s in stats["mlx"]), stats
+    gotm, gote = torch.as_tensor(out[0]), torch.as_tensor(out[1])
+    assert np.allclose(gotm.float().numpy(), refm.float().numpy(),
+                       atol=1e-5), (gotm, refm)
+    assert torch.equal(gote, refe), (gote, refe)
+    print("test_sign_copysign_extras PASS")
+
+
+
+
+def test_log_exp_extras():
+    # PT-AL-g: log/exp extras — log2/log10/logit/logaddexp2/logspace/
+    # exp2/square lower with fp32 parity vs torch CPU and zero CPU
+    # fallback. logit's eps clamps endpoints; logaddexp2 covers the
+    # +-80 magnitudes where the naive log2(2^a+2^b) overflows fp32.
+    torch.manual_seed(0)
+    xp = torch.tensor([1e-8, 1e-4, 0.5, 1.0, 2.0, 10.0, 1e6])
+    xg = torch.tensor([-2.0, -0.5, 0.0, 0.5, 1.0, 3.0])
+    xi = torch.tensor([1e-6, 0.01, 0.5, 0.99, 0.999999])
+    xc = torch.tensor([0.0, 1e-4, 0.5, 0.9999, 1.0])
+    a2 = torch.tensor([-80.0, -10.0, 0.0, 1.0, 10.0, 80.0])
+    b2 = torch.tensor([-80.0, -5.0, 0.5, 2.0, -10.0, 80.0])
+    xe = torch.tensor([-20.0, -2.0, -0.5, 0.0, 0.5, 1.0, 10.0, 20.0])
+    cases = [
+        (torch.ops.aten.log2.default, (xp,), {}, "log2"),
+        (torch.ops.aten.log2_.default, (xp,), {}, "log2"),
+        (torch.ops.aten.log10.default, (xp,), {}, "log10"),
+        (torch.ops.aten.log10_.default, (xp,), {}, "log10"),
+        (torch.ops.aten.square.default, (xg,), {}, "square"),
+        (torch.ops.aten.square_.default, (xg,), {}, "square"),
+        (torch.ops.aten.logit.default, (xi,), {}, "logit"),
+        (torch.ops.aten.logit.default, (xc,), {"eps": 1e-3}, "logit"),
+        (torch.ops.aten.logit_.default, (xc,), {"eps": 1e-3}, "logit"),
+        (torch.ops.aten.logaddexp2.default, (a2, b2), {}, "logaddexp2"),
+        (torch.ops.aten.exp2.default, (xe,), {}, "exp2"),
+        (torch.ops.aten.exp2_.default, (xe,), {}, "exp2"),
+        (torch.ops.aten.logspace.default, (0.0, 2.0, 5), {}, "logspace"),
+        (torch.ops.aten.logspace.default, (0.0, 4.0, 5),
+         {"base": 2.0}, "logspace"),
+        (torch.ops.aten.log2.default, (xp.bfloat16(),), {}, "log2"),
+        (torch.ops.aten.exp2.default, (xe.bfloat16(),), {}, "exp2"),
+        (torch.ops.aten.logit.default, (xi.bfloat16(),),
+         {"eps": 1e-3}, "logit"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() if isinstance(a, torch.Tensor) else a
+                       for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        tol = 2e-2 if getattr(ins[0], "dtype", None) == torch.bfloat16 else 1e-5
+        assert np.allclose(got.float().numpy(), ref.float().numpy(), atol=tol), (
+            str(target), got, ref)
+
+    # logspace honors dtype= through _MX_DT instead of swallowing it in
+    # **k: float64 takes the repo's f64 -> f32 convention, and int64
+    # truncates like any aten float -> int cast
+    for dt, exp_dt in ((torch.float64, torch.float32),
+                       (torch.int64, torch.int64)):
+        s, e, n = (0.0, 1.0, 3) if dt == torch.int64 else (0.0, 3.0, 4)
+        ref = torch.ops.aten.logspace.default(s, e, n, dtype=dt)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(3)]
+        node = g.call_function(torch.ops.aten.logspace.default, tuple(phs),
+                               {"dtype": dt})
+        g.output(node)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(s, e, n)
+        assert stats["cpu"] == [], (stats, dt)
+        got = torch.as_tensor(out)
+        assert got.dtype == exp_dt, (got.dtype, exp_dt, dt)
+        assert np.allclose(got.float().numpy(), ref.float().numpy(),
+                           atol=1e-5), (dt, got, ref)
+    print("test_log_exp_extras PASS")
+
+
+def test_flip_rot90():
+    # PT-Q11: aten.flip(self, int[] dims) reverses along each listed dim;
+    # aten.rot90(self, int k=1, int[] dims=[0,1]) is the ATen
+    # flip/transpose decomposition per quarter-turn. Both are view-level
+    # permutes — the lowered path must stay on mx with zero CPU fallback.
+    torch.manual_seed(0)
+    x2 = torch.randn(3, 5)
+    x3 = torch.randn(2, 3, 4)
+    cases = [
+        (torch.ops.aten.flip.default, (x2,), {"dims": [0]}, "flip"),
+        (torch.ops.aten.flip.default, (x2,), {"dims": [1]}, "flip"),
+        (torch.ops.aten.flip.default, (x2,), {"dims": [0, 1]}, "flip"),
+        (torch.ops.aten.flip.default, (x2,), {"dims": [-1]}, "flip"),
+        (torch.ops.aten.flip.default, (x3,), {"dims": [0, 2]}, "flip"),
+        (torch.ops.aten.flip.default, (x2.bfloat16(),), {"dims": [1]}, "flip"),
+        (torch.ops.aten.rot90.default, (x2,), {"k": 1}, "rot90"),
+        (torch.ops.aten.rot90.default, (x2,), {"k": 2}, "rot90"),
+        (torch.ops.aten.rot90.default, (x2,), {"k": 3}, "rot90"),
+        (torch.ops.aten.rot90.default, (x2,), {"k": 4}, "rot90"),
+        (torch.ops.aten.rot90.default, (x2,), {"k": -1}, "rot90"),
+        (torch.ops.aten.rot90.default, (x3,), {"k": 1, "dims": [1, 2]}, "rot90"),
+        (torch.ops.aten.rot90.default, (x3,), {"k": 2, "dims": [0, 2]}, "rot90"),
+        (torch.ops.aten.rot90.default, (x3,), {"k": 3, "dims": [-1, -2]}, "rot90"),
+        (torch.ops.aten.rot90.default, (x2.bfloat16(),), {"k": 1}, "rot90"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() if isinstance(a, torch.Tensor) else a for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        tol = 2e-2 if ins[0].dtype == torch.bfloat16 else 1e-5
+        assert np.allclose(got.float().numpy(), ref.float().numpy(), atol=tol), (
+            str(target), kwargs, got, ref)
+    print("test_flip_rot90 PASS")
+
+def test_inplace_sweep():
+    # aten `foo_` in-place aliases lowered through _INPLACE_SPECS: the
+    # returned tensor is the mutated self, and a later consumer of the
+    # same placeholder must see the mutated value.
+    def run_fx(target, args, kwargs, *ins):
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*[a.clone() for a in ins])
+        assert stats["cpu"] == [], (stats, str(target))
+        ref_ins = [a.clone() for a in ins]
+        ref = target(*ref_ins, **kwargs)
+        got = torch.as_tensor(out)
+        assert got.shape == ref.shape and got.dtype == ref.dtype, (
+            str(target), got.shape, got.dtype, ref.shape, ref.dtype)
+        assert np.allclose(got.float().numpy(), ref.float().numpy(),
+                           atol=1e-5), (str(target), got, ref)
+
+    A = torch.ops.aten
+    x = torch.randn(3, 4, dtype=torch.float32)
+    xb = torch.randn(2, 3, 4, dtype=torch.float32)
+    pos = torch.rand(3, 4, dtype=torch.float32) + 0.5
+    run_fx(A.cos_.default, (), {}, x)
+    run_fx(A.sin_.default, (), {}, x)
+    run_fx(A.negative_.default, (), {}, x)
+    run_fx(A.gelu_.default, (), {}, x)
+    run_fx(A.gelu_.default, (), {"approximate": "tanh"}, x)
+    run_fx(A.mish_.default, (), {}, x)
+    run_fx(A.silu_.default, (), {}, x)
+    run_fx(A.cumsum_.default, (), {"dim": 1}, x)
+    run_fx(A.tril_.default, (), {"diagonal": 1}, x)
+    run_fx(A.triu_.default, (), {"diagonal": -1}, x)
+    run_fx(A.unsqueeze_.default, (), {"dim": 1}, x)
+    run_fx(A.div_.Tensor, (), {}, x, pos)
+    run_fx(A.true_divide_.Tensor, (), {}, x, pos)
+    run_fx(A.floor_divide_.Tensor, (), {}, x, pos)
+    run_fx(A.ne_.Tensor, (), {}, x, torch.randn(3, 4))
+    # comparison in-place keeps the destination dtype (bool -> 0.0/1.0)
+    ref = x.clone(); r = ref.ne_(torch.zeros(3, 4))
+    assert r.dtype == torch.float32
+    m1 = torch.randn(3, 4); m2 = torch.randn(4, 5)
+    run_fx(A.addmm_.default, (), {"beta": 0.5, "alpha": 2.0},
+           torch.randn(3, 5), m1, m2)
+    run_fx(A.baddbmm_.default, (), {"beta": 0.0},
+           torch.randn(2, 3, 5), xb, torch.randn(2, 4, 5))
+    run_fx(A.addbmm_.default, (), {}, torch.randn(3, 5), xb,
+           torch.randn(2, 4, 5))
+    run_fx(A.addmv_.default, (), {"alpha": -1.0}, torch.randn(3),
+           torch.randn(3, 4), torch.randn(4))
+    run_fx(A.addcmul_.default, (), {"value": 0.5}, x, pos, pos)
+    run_fx(A.addcdiv_.default, (), {"value": 2.0}, x, x, pos)
+
+    # mutation must be visible to later consumers of the placeholder
+    g = torch.fx.Graph()
+    p = g.placeholder("x")
+    g.call_function(A.sin_.default, (p,))
+    m = g.call_function(A.mul_.Scalar if False else A.mul.Scalar, (p, 2))
+    g.output(m)
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run, stats = mlx_vulkan.make_executor(gm)
+    xx = torch.randn(5)
+    out = run(xx.clone())
+    assert stats["cpu"] == [], stats
+    ref = xx.clone(); ref.sin_(); ref = ref * 2
+    assert np.allclose(torch.as_tensor(out).numpy(), ref.numpy(), atol=1e-6)
+
+    # unsqueeze_ shape change must reach later consumers
+    g = torch.fx.Graph()
+    p = g.placeholder("x")
+    u = g.call_function(A.unsqueeze_.default, (p, 0))
+    m2n = g.call_function(A.sum.dim_IntList, (p, [0]))
+    g.output(m2n)
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run, stats = mlx_vulkan.make_executor(gm)
+    xx = torch.randn(3, 4)
+    out = run(xx.clone())
+    assert stats["cpu"] == [], stats
+    ref = xx.clone(); ref.unsqueeze_(0); ref = ref.sum(dim=0)
+    assert np.allclose(torch.as_tensor(out).numpy(), ref.numpy(), atol=1e-6)
+    print("test_inplace_sweep PASS")
+
+def test_order_stats():
+    # piece 15: order-stats/set family — sort/median/nanmedian/aminmax,
+    # cummax/cummin (tie-late indices), cumprod/logcumsumexp, searchsorted,
+    # bucketize, unique_consecutive. Executor parity vs torch CPU, no fallback.
+    rng = np.random.RandomState(0)
+
+    def run_aten(target, args, kwargs=None):
+        kwargs = kwargs or {}
+        ins = [a for a in list(args) + list(kwargs.values()) if torch.is_tensor(a)]
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        it = iter(phs)
+        n = g.call_function(target,
+                            tuple(next(it) if torch.is_tensor(a) else a for a in args),
+                            {k: next(it) if torch.is_tensor(v) else v for k, v in kwargs.items()})
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, target)
+        return out
+
+    def close(out, ref, name="", tol=1e-6, exact=None):
+        outs = out if isinstance(out, (tuple, list)) else (out,)
+        refs = ref if isinstance(ref, (tuple, list)) else (ref,)
+        assert len(outs) == len(refs), (name, len(outs), len(refs))
+        for i, (o, r) in enumerate(zip(outs, refs)):
+            on, rn = np.array(o), r.numpy()
+            if exact and i in exact:
+                assert np.array_equal(on.astype(np.int64), rn.astype(np.int64)), (name, i, on, rn)
+            else:
+                assert np.allclose(on, rn.astype(on.dtype), atol=tol), (name, i, on, rn)
+
+    # distinct values -> unique argsort, exact index parity
+    x = torch.tensor(rng.randn(3, 7).astype(np.float32))
+    close(run_aten(torch.ops.aten.sort.default, (x,)),
+          torch.ops.aten.sort(x), name="sort", exact={1})
+    close(run_aten(torch.ops.aten.sort.default, (x,), {"dim": 0, "descending": True}),
+          torch.ops.aten.sort(x, dim=0, descending=True), name="sort desc", exact={1})
+    close(run_aten(torch.ops.aten.sort.stable, (x,), {"stable": True, "dim": 1}),
+          torch.ops.aten.sort.stable(x, stable=True, dim=1), name="sort.stable", exact={1})
+
+    # median: values exact, indices must point at a position holding the value
+    mv, mi = run_aten(torch.ops.aten.median.dim, (x,), {"dim": 1})
+    tv, ti = torch.median(x, dim=1)
+    assert np.allclose(np.array(mv), tv.numpy()), "median dim values"
+    picked = x.numpy()[np.arange(x.shape[0]), np.array(mi)]
+    assert np.allclose(picked, tv.numpy()), "median idx"
+    close(run_aten(torch.ops.aten.median.default, (x,)),
+          torch.ops.aten.median(x), name="median flat")
+    xn = x.clone(); xn[0, 2] = float("nan"); xn[1, :] = float("nan")
+    nv, ni = run_aten(torch.ops.aten.nanmedian.dim, (xn,), {"dim": 1})
+    tvn, tin = torch.nanmedian(xn, dim=1)
+    assert np.allclose(np.array(nv), tvn.numpy(), equal_nan=True), "nanmedian values"
+    close(run_aten(torch.ops.aten.nanmedian.default, (xn,)),
+          torch.ops.aten.nanmedian(xn), name="nanmedian flat")
+
+    close(run_aten(torch.ops.aten.aminmax.default, (x,)),
+          torch.ops.aten.aminmax(x), name="aminmax flat")
+    close(run_aten(torch.ops.aten.aminmax.default, (x,), {"dim": 1, "keepdim": True}),
+          torch.ops.aten.aminmax(x, dim=1, keepdim=True), name="aminmax dim")
+
+    # cummax/cummin: duplicate-heavy input to pin the tie-late index contract
+    xd = torch.tensor([[3., 1., 2., 1., 3., 0., 3.]], dtype=torch.float32)
+    close(run_aten(torch.ops.aten.cummax.default, (xd,), {"dim": 1}),
+          torch.ops.aten.cummax(xd, 1), name="cummax", exact={1})
+    close(run_aten(torch.ops.aten.cummin.default, (xd,), {"dim": 1}),
+          torch.ops.aten.cummin(xd, 1), name="cummin", exact={1})
+
+    close(run_aten(torch.ops.aten.cumprod.default, (x,), {"dim": 1}),
+          torch.ops.aten.cumprod(x, 1), name="cumprod")
+    close(run_aten(torch.ops.aten.logcumsumexp.default, (x,), {"dim": 1}),
+          torch.ops.aten.logcumsumexp(x, 1), name="logcumsumexp")
+
+    seq = torch.tensor([1., 2., 3., 3., 5.])
+    vals = torch.tensor([0., 1., 1.5, 3., 9.])
+    close(run_aten(torch.ops.aten.searchsorted.Tensor, (seq, vals), {}),
+          torch.ops.aten.searchsorted(seq, vals), name="searchsorted", exact={0})
+    close(run_aten(torch.ops.aten.searchsorted.Tensor, (seq, vals), {"right": True}),
+          torch.ops.aten.searchsorted(seq, vals, right=True), name="searchsorted right", exact={0})
+    close(run_aten(torch.ops.aten.searchsorted.Tensor, (seq, vals), {"out_int32": True}),
+          torch.ops.aten.searchsorted(seq, vals, out_int32=True), name="searchsorted i32", exact={0})
+    sorter = torch.argsort(torch.tensor([3., 1., 2., 5., 3.]))
+    seq2 = torch.tensor([3., 1., 2., 5., 3.])
+    close(run_aten(torch.ops.aten.searchsorted.Tensor, (seq2, vals), {"sorter": sorter}),
+          torch.ops.aten.searchsorted(seq2, vals, sorter=sorter), name="searchsorted sorter", exact={0})
+    close(run_aten(torch.ops.aten.bucketize.Tensor, (vals, seq), {}),
+          torch.ops.aten.bucketize(vals, seq), name="bucketize", exact={0})
+    close(run_aten(torch.ops.aten.bucketize.Tensor, (vals, seq), {"right": True}),
+          torch.ops.aten.bucketize(vals, seq, right=True), name="bucketize right", exact={0})
+
+    xu = torch.tensor([3., 3., 1., 1., 1., 2., 3., 3.])
+    close(run_aten(torch.ops.aten.unique_consecutive.default, (xu,),
+                   {"return_inverse": True, "return_counts": True}),
+          torch.ops.aten.unique_consecutive(xu, return_inverse=True, return_counts=True),
+          name="unique_consecutive", exact={0, 1, 2})
+    m2 = torch.tensor([[1., 2.], [1., 2.], [5., 6.], [1., 2.]])
+    close(run_aten(torch.ops.aten.unique_consecutive.default, (m2,),
+                   {"return_inverse": True, "dim": 0}),
+          torch.ops.aten.unique_consecutive(m2, return_inverse=True, dim=0),
+          name="unique_consecutive dim", exact={0, 1})
+    print("test_order_stats PASS")
+
+
+def test_linalg_extras():
+    # piece 14: the linalg family — thin mx.linalg wraps plus composed
+    # ops (lu_unpack/lu_solve pivot replay, matrix_exp scaling-squaring,
+    # pinv rcond, unitriangular diag forcing, householder products).
+    rng = np.random.RandomState(0)
+
+    def run_aten(target, args, kwargs=None):
+        kwargs = kwargs or {}
+        ins = [a for a in list(args) + list(kwargs.values()) if torch.is_tensor(a)]
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        it = iter(phs)
+
+        def wire(v):
+            return next(it) if torch.is_tensor(v) else v
+
+        n = g.call_function(target, tuple(wire(a) for a in args),
+                            {k: wire(v) for k, v in kwargs.items()})
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, target)
+        return out
+
+    def refnum(t):
+        t = t.resolve_conj() if t.is_conj() else t
+        return t.float().numpy()
+
+    def close(out, ref, tol=2e-4, name=""):
+        outs = out if isinstance(out, (tuple, list)) else (out,)
+        refs = ref if isinstance(ref, (tuple, list)) else (ref,)
+        assert len(outs) == len(refs), (name, len(outs), len(refs))
+        for o, r in zip(outs, refs):
+            rn = refnum(r)
+            on = np.array(o).astype(rn.dtype) if rn.dtype == np.float64 else np.array(o)
+            assert np.allclose(on, rn.astype(on.dtype), atol=tol), (name, on, rn)
+
+    def spd(n, seed=0):
+        m = rng.randn(n, n).astype(np.float32)
+        return torch.tensor(m @ m.T + np.eye(n, dtype=np.float32))
+
+    a34 = torch.tensor(rng.randn(3, 4).astype(np.float32))
+    a53 = torch.tensor(rng.randn(5, 3).astype(np.float32))
+    a44 = torch.tensor(rng.randn(4, 4).astype(np.float32))
+    sym = torch.tensor((lambda m: m @ m.T + np.eye(4, dtype=np.float32))(
+        rng.randn(4, 4).astype(np.float32)))
+
+    # --- factorizations -------------------------------------------------
+    close(run_aten(torch.ops.aten.linalg_qr.default, (a53,), {"mode": "reduced"}),
+          torch.ops.aten.linalg_qr(a53, "reduced"), name="qr reduced")
+    qr_r = run_aten(torch.ops.aten.linalg_qr.default, (a53,), {"mode": "r"})
+    assert np.allclose(np.array(qr_r[1]), torch.ops.aten.linalg_qr(a53, "r")[1].numpy(), atol=1e-5)
+    assert np.array(qr_r[0]).size == 0  # torch mode="r" returns an empty Q
+    close(run_aten(torch.ops.aten.linalg_qr.default, (a34,), {"mode": "complete"}),
+          torch.ops.aten.linalg_qr(a34, "complete"), name="qr complete wide")
+    p, l, u = run_aten(torch.ops.aten.linalg_lu.default, (a44,))
+    pt, lt, ut = torch.ops.aten.linalg_lu(a44)
+    close((p, l, u), (pt, lt, ut), name="linalg_lu")
+    lu, piv, info = run_aten(torch.ops.aten.linalg_lu_factor_ex.default, (a44,))
+    lut, pivt, infot = torch.ops.aten.linalg_lu_factor_ex(a44)
+    assert np.array_equal(np.array(lu), lut.numpy()), "lu_factor LU"
+    assert np.array_equal(np.array(piv).astype(np.int64), pivt.numpy()), "lu_factor pivots"
+    assert np.array_equal(np.array(info), infot.numpy()), "lu_factor info"
+    # lu_unpack on the torch-produced factors
+    pl, ll, ul = run_aten(torch.ops.aten.lu_unpack.default, (lut, pivt))
+    plt, llt, ult = torch.ops.aten.lu_unpack(lut, pivt)
+    close((pl, ll, ul), (plt, llt, ult), name="lu_unpack")
+    close(run_aten(torch.ops.aten.linalg_inv_ex.default, (a44,)),
+          torch.ops.aten.linalg_inv_ex(a44), name="inv_ex")
+    w, v = run_aten(torch.ops.aten.linalg_eig.default, (a44,))
+    wt, vt = torch.ops.aten.linalg_eig(a44)
+    assert np.allclose(np.sort_complex(np.array(w).astype(np.complex128)),
+                       np.sort_complex(wt.numpy()), atol=1e-3), "eig w"
+    av = np.array(a44) @ np.array(v)
+    assert np.allclose(av, np.array(v) * np.array(w)[None, :], atol=1e-4), "eig Av=wv"
+    wv = run_aten(torch.ops.aten.linalg_eigvals.default, (a44,))
+    assert np.allclose(np.sort_complex(np.array(wv).astype(np.complex128)),
+                       np.sort_complex(torch.ops.aten.linalg_eigvals(a44).numpy()),
+                       atol=1e-3), "eigvals"
+    ew, ev = run_aten(torch.ops.aten.linalg_eigh.default, (sym,))
+    ewt, evt = torch.ops.aten.linalg_eigh(sym)
+    assert np.allclose(np.array(ew), ewt.numpy(), atol=1e-4), "eigh w"
+    eu, _ = run_aten(torch.ops.aten.linalg_eigh.default, (sym,), {"UPLO": "U"})
+    assert np.allclose(np.array(eu), torch.ops.aten.linalg_eigh(sym, UPLO="U")[0].numpy(),
+                       atol=1e-4), "eigh UPLO=U w"
+    close(run_aten(torch.ops.aten.linalg_eigvalsh.default, (sym,)),
+          torch.ops.aten.linalg_eigvalsh(sym), name="eigvalsh")
+    us, ss, vs = run_aten(torch.ops.aten.svd.default, (a53,))
+    ust, sst, vst = torch.ops.aten.svd(a53)
+    assert np.allclose(np.array(ss), sst.numpy(), atol=1e-5), "svd S"
+    recon = np.array(us) @ np.diag(np.array(ss)) @ np.array(vs)
+    assert np.allclose(recon, np.array(a53), atol=1e-4), "svd recon"
+    usf, ssf, vsf = run_aten(torch.ops.aten.svd.default, (a53,), {"some": False})
+    assert tuple(np.array(usf).shape) == tuple(torch.ops.aten.svd(a53, some=False)[0].shape)
+    close(run_aten(torch.ops.aten.linalg_slogdet.default, (a44,)),
+          torch.ops.aten.linalg_slogdet(a44), name="slogdet")
+    close(run_aten(torch.ops.aten.det.default, (a44,)),
+          torch.ops.aten.det(a44), name="det")
+    close(run_aten(torch.ops.aten.linalg_det.default, (a44,)),
+          torch.ops.aten.linalg_det(a44), name="linalg_det")
+    close(run_aten(torch.ops.aten.linalg_inv.default, (a44,)),
+          torch.ops.aten.linalg_inv(a44), name="linalg_inv")
+
+    # --- solves ---------------------------------------------------------
+    b43 = torch.tensor(rng.randn(4, 2).astype(np.float32))
+    b42 = torch.tensor(rng.randn(4, 2).astype(np.float32))
+    close(run_aten(torch.ops.aten.linalg_solve.default, (a44, b43)),
+          torch.ops.aten.linalg_solve(a44, b43), name="solve")
+    b24 = torch.tensor(rng.randn(2, 4).astype(np.float32))
+    close(run_aten(torch.ops.aten.linalg_solve.default, (a44, b24), {"left": False}),
+          torch.ops.aten.linalg_solve(a44, b24, left=False), name="solve left=False")
+    close(run_aten(torch.ops.aten.linalg_solve_ex.default, (a44, b43)),
+          torch.ops.aten.linalg_solve_ex(a44, b43), name="solve_ex")
+    upper = torch.tensor(np.triu(rng.randn(4, 4)) + 4 * np.eye(4), dtype=torch.float32)
+    close(run_aten(torch.ops.aten.linalg_solve_triangular.default, (upper, b43),
+                   {"upper": True}),
+          torch.ops.aten.linalg_solve_triangular(upper, b43, upper=True), name="tri upper")
+    close(run_aten(torch.ops.aten.linalg_solve_triangular.default, (upper, b42.T),
+                   {"upper": True, "left": False}),
+          torch.ops.aten.linalg_solve_triangular(upper, b42.T, upper=True, left=False),
+          name="tri left=False")
+    close(run_aten(torch.ops.aten.linalg_solve_triangular.default, (upper, b43),
+                   {"upper": True, "unitriangular": True}),
+          torch.ops.aten.linalg_solve_triangular(upper, b43, upper=True, unitriangular=True),
+          name="tri unit")
+    ts = run_aten(torch.ops.aten.triangular_solve.default, (b43, upper))
+    tst = torch.ops.aten.triangular_solve(b43, upper)
+    close(ts, tst, name="triangular_solve")
+    xlu = run_aten(torch.ops.aten.lu_solve.default, (b43, lut, pivt))
+    xlut = torch.ops.aten.lu_solve(b43, lut, pivt)
+    close(xlu, xlut, name="lu_solve")
+    c44 = torch.linalg.cholesky(sym)
+    close(run_aten(torch.ops.aten.linalg_cholesky.default, (sym,)),
+          torch.ops.aten.linalg_cholesky(sym), name="linalg_cholesky")
+    close(run_aten(torch.ops.aten.linalg_cholesky_ex.default, (sym,), {"upper": True}),
+          torch.ops.aten.linalg_cholesky_ex(sym, upper=True), name="cholesky_ex")
+    close(run_aten(torch.ops.aten.cholesky_solve.default, (b43, c44)),
+          torch.ops.aten.cholesky_solve(b43, c44), name="cholesky_solve")
+    close(run_aten(torch.ops.aten.cholesky_inverse.default, (c44,)),
+          torch.ops.aten.cholesky_inverse(c44), name="cholesky_inverse")
+
+    # --- products / ranks / misc ---------------------------------------
+    close(run_aten(torch.ops.aten.matrix_power.default, (a44,), {"n": 3}),
+          torch.ops.aten.matrix_power(a44, 3), name="matpow3")
+    close(run_aten(torch.ops.aten.matrix_power.default, (a44,), {"n": -2}),
+          torch.ops.aten.matrix_power(a44, -2), name="matpow-2")
+    close(run_aten(torch.ops.aten.matrix_power.default, (a44,), {"n": 0}),
+          torch.ops.aten.matrix_power(a44, 0), name="matpow0")
+    close(run_aten(torch.ops.aten.linalg_matrix_exp.default, (a44 * 0.3,)),
+          torch.ops.aten.linalg_matrix_exp(a44 * 0.3), tol=1e-4, name="matrix_exp")
+    cx = torch.tensor(rng.randn(2, 3).astype(np.float32))
+    cy = torch.tensor(rng.randn(2, 3).astype(np.float32))
+    close(run_aten(torch.ops.aten.linalg_cross.default, (cx, cy), {"dim": -1}),
+          torch.ops.aten.linalg_cross(cx, cy, dim=-1), name="cross")
+    h, tau = torch.ops.aten.geqrf.default(a53)
+    close(run_aten(torch.ops.aten.linalg_householder_product.default, (h, tau)),
+          torch.ops.aten.linalg_householder_product(h, tau), name="householder")
+    c52 = torch.tensor(rng.randn(5, 2).astype(np.float32))
+    close(run_aten(torch.ops.aten.ormqr.default, (h, tau, c52), {"left": True}),
+          torch.ops.aten.ormqr(h, tau, c52, True), name="ormqr left")
+    close(run_aten(torch.ops.aten.ormqr.default, (h, tau, c52),
+                   {"left": True, "transpose": True}),
+          torch.ops.aten.ormqr(h, tau, c52, True, True), name="ormqr T")
+    close(run_aten(torch.ops.aten.trace.default, (a44,)),
+          torch.ops.aten.trace(a44), name="trace")
+    close(run_aten(torch.ops.aten.renorm.default, (a53,),
+                   {"p": 2.0, "dim": 1, "maxnorm": 0.5}),
+          torch.ops.aten.renorm(a53, 2.0, 1, 0.5), name="renorm")
+    close(run_aten(torch.ops.aten.linalg_pinv.default, (a34,), {"rcond": 1e-7}),
+          torch.ops.aten.linalg_pinv(a34, 1e-7), tol=1e-4, name="pinv")
+    close(run_aten(torch.ops.aten.linalg_pinv.default, (sym,),
+                   {"rcond": 1e-7, "hermitian": True}),
+          torch.ops.aten.linalg_pinv(sym, 1e-7, True), tol=1e-4, name="pinv herm")
+    close(run_aten(torch.ops.aten.linalg_matrix_rank.default, (a34,), {"tol": 0.1}),
+          torch.ops.aten.linalg_matrix_rank(a34, 0.1), name="matrix_rank")
+
+    # --- failure contracts: singular / non-PD inputs (torch raises or
+    # reports info>0; the lowering must not return silent garbage) ------
+    sing = torch.tensor([[1., 2.], [2., 4.]])
+    for target, args in [
+        (torch.ops.aten.linalg_inv.default, (sing,)),
+        (torch.ops.aten.linalg_cholesky.default,
+         (torch.tensor([[1., 2.], [2., 1.]]),)),
+        (torch.ops.aten.linalg_solve.default, (sing, torch.eye(2))),
+    ]:
+        try:
+            run_aten(target, args)
+            assert False, f"{target} on bad input did not raise"
+        except AssertionError:
+            raise
+        except Exception:
+            pass  # torch's LinAlgError/RuntimeError via the CPU fallback
+    for target, args, want in [
+        (torch.ops.aten.linalg_inv_ex.default, (sing,), 2),
+        (torch.ops.aten.linalg_cholesky_ex.default,
+         (torch.tensor([[1., 2.], [2., 1.]]),), 2),
+        (torch.ops.aten.linalg_solve_ex.default, (sing, torch.eye(2)), 2),
+    ]:
+        _out, info = run_aten(target, args)
+        ti = target(*args)[-1]
+        assert int(np.array(info)) == want == int(ti), (target, np.array(info), ti)
+    # per-matrix rcond cutoff in pinv (batch with very different scales)
+    bpin = torch.stack([torch.diag(torch.tensor([1., 1e-3])),
+                        torch.diag(torch.tensor([1e3, 1.]))])
+    close(run_aten(torch.ops.aten.linalg_pinv.default, (bpin,), {"rcond": 1e-2}),
+          torch.ops.aten.linalg_pinv(bpin, 1e-2), name="pinv batched rcond")
+    close(run_aten(torch.ops.aten.linalg_pinv.default, (bpin,),
+                   {"rcond": 1e-2, "hermitian": True}),
+          torch.ops.aten.linalg_pinv(bpin, 1e-2, True), name="pinv batched herm")
+    print("test_linalg_extras PASS")
+def test_loss_extras():
+    # PT-AL-loss: elementwise/margin losses; mean divides by numel even
+    # when weighted (verified vs aten), reductions 0/1/2 = none/mean/sum.
+    torch.manual_seed(0)
+    x = torch.rand(4, 3) * 0.8 + 0.1
+    t01 = (torch.rand(4, 3) > 0.5).float()
+    pm = torch.tensor([[-1., 1., -1.], [1., 1., -1.], [-1., -1., 1.], [1., -1., 1.]])
+    xd = torch.randn(4, 3)
+    cases = [
+        (torch.ops.aten.binary_cross_entropy.default, (x, t01), {"reduction": 1}, "binary_cross_entropy"),
+        (torch.ops.aten.binary_cross_entropy.default, (x, t01), {"reduction": 0}, "binary_cross_entropy"),
+        (torch.ops.aten.binary_cross_entropy.default, (x, t01), {"weight": torch.rand(4, 3), "reduction": 2}, "binary_cross_entropy"),
+        (torch.ops.aten.binary_cross_entropy_with_logits.default, (xd, t01), {"reduction": 1}, "binary_cross_entropy_with_logits"),
+        (torch.ops.aten.binary_cross_entropy_with_logits.default, (xd, t01), {"pos_weight": torch.full((3,), 3.0), "reduction": 1}, "binary_cross_entropy_with_logits"),
+        (torch.ops.aten.binary_cross_entropy_with_logits.default, (xd, t01), {"weight": torch.rand(4, 3), "reduction": 2}, "binary_cross_entropy_with_logits"),
+        (torch.ops.aten.huber_loss.default, (xd, torch.randn(4, 3)), {"reduction": 1, "delta": 0.5}, "huber_loss"),
+        (torch.ops.aten.huber_loss.default, (xd, torch.randn(4, 3)), {"reduction": 0, "delta": 2.0}, "huber_loss"),
+        (torch.ops.aten.smooth_l1_loss.default, (xd, torch.randn(4, 3)), {"reduction": 1, "beta": 0.5}, "smooth_l1_loss"),
+        (torch.ops.aten.smooth_l1_loss.default, (xd, torch.randn(4, 3)), {"reduction": 2}, "smooth_l1_loss"),
+        (torch.ops.aten.soft_margin_loss.default, (xd, pm), {"reduction": 1}, "soft_margin_loss"),
+        (torch.ops.aten.soft_margin_loss.default, (xd, pm), {"reduction": 0}, "soft_margin_loss"),
+        (torch.ops.aten.hinge_embedding_loss.default, (xd, pm), {"margin": 0.5, "reduction": 1}, "hinge_embedding_loss"),
+        (torch.ops.aten.hinge_embedding_loss.default, (xd, pm), {"margin": 0.5, "reduction": 0}, "hinge_embedding_loss"),
+        (torch.ops.aten.margin_ranking_loss.default, (xd, torch.randn(4, 3), pm), {"margin": 0.3, "reduction": 1}, "margin_ranking_loss"),
+        (torch.ops.aten.multi_margin_loss.default, (xd, torch.tensor([0, 1, 2, 0])), {"p": 1, "margin": 1.0, "reduction": 1}, "multi_margin_loss"),
+        (torch.ops.aten.multi_margin_loss.default, (xd, torch.tensor([0, 1, 2, 0])), {"p": 2, "margin": 0.5, "weight": torch.tensor([1., 2., 3.]), "reduction": 2}, "multi_margin_loss"),
+        (torch.ops.aten.cosine_embedding_loss.default, (xd, torch.randn(4, 3), torch.tensor([1., -1., 1., -1.])), {"margin": 0.2, "reduction": 0}, "cosine_embedding_loss"),
+        (torch.ops.aten.cosine_embedding_loss.default, (xd, torch.randn(4, 3), torch.tensor([1., -1., 1., -1.])), {"reduction": 1}, "cosine_embedding_loss"),
+        (torch.ops.aten.pairwise_distance.default, (torch.randn(3, 4), torch.randn(3, 4)), {"p": 2.0}, "pairwise_distance"),
+        (torch.ops.aten.pairwise_distance.default, (torch.randn(3, 4), torch.randn(3, 4)), {"p": 1.5, "keepdim": True}, "pairwise_distance"),
+        (torch.ops.aten.dist.default, (xd, torch.randn(4, 3)), {"p": 2}, "dist"),
+        (torch.ops.aten.dist.default, (xd, torch.randn(4, 3)), {"p": 0}, "dist"),
+        (torch.ops.aten.dist.default, (xd, torch.randn(4, 3)), {"p": float("inf")}, "dist"),
+        (torch.ops.aten.dist.default, (xd, torch.randn(4, 3)), {"p": float("-inf")}, "dist"),
+        (torch.ops.aten.dist.default, (xd, torch.randn(4, 3)), {"p": 3.5}, "dist"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        wargs = dict(kwargs)
+        # weight/pos_weight kwargs that are tensors become placeholders too
+        extra = [k for k, v in wargs.items() if isinstance(v, torch.Tensor)]
+        for k in extra:
+            wargs[k] = g.placeholder(f"w{k}")
+        n = g.call_function(target, tuple(phs), dict(wargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins, *[kwargs[k] for k in extra])
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        assert np.allclose(got.float().numpy(), ref.float().numpy(), atol=1e-5), (
+            str(target), kwargs, np.abs(got.float().numpy() - ref.float().numpy()).max())
+    print("test_loss_extras PASS")
+
+
+def test_shape_ops_extras():
+    # PT-AL-shp: diag family, block_diag, index producers, shuffles.
+    torch.manual_seed(0)
+    x33 = torch.randn(3, 3)
+    x23 = torch.randn(2, 3)
+    cases = [
+        (torch.ops.aten.diag.default, (x33,), {}, "diag"),
+        (torch.ops.aten.diag.default, (x33,), {"diagonal": 1}, "diag"),
+        (torch.ops.aten.diag.default, (x33,), {"diagonal": -1}, "diag"),
+        (torch.ops.aten.diag.default, (torch.randn(4),), {}, "diag"),
+        (torch.ops.aten.diag.default, (torch.randn(4),), {"diagonal": 2}, "diag"),
+        (torch.ops.aten.diag_embed.default, (x23,), {}, "diag_embed"),
+        (torch.ops.aten.diag_embed.default, (x23,), {"offset": 1}, "diag_embed"),
+        (torch.ops.aten.diag_embed.default, (x23,), {"offset": -2, "dim1": 0, "dim2": 1}, "diag_embed"),
+        (torch.ops.aten.diag_embed.default, (torch.randn(4),), {"offset": -1, "dim1": 1, "dim2": 0}, "diag_embed"),
+        (torch.ops.aten.block_diag.default, ([x23, torch.randn(1, 2)],), {}, "block_diag"),
+        (torch.ops.aten.block_diag.default, ([torch.tensor([1., 2.]), torch.tensor(3.), x33],), {}, "block_diag"),
+        (torch.ops.aten.pixel_shuffle.default, (torch.randn(1, 8, 3, 4),), {"upscale_factor": 2}, "pixel_shuffle"),
+        (torch.ops.aten.pixel_shuffle.default, (torch.randn(2, 9, 2, 2),), {"upscale_factor": 3}, "pixel_shuffle"),
+        (torch.ops.aten.pixel_unshuffle.default, (torch.randn(1, 2, 6, 8),), {"downscale_factor": 2}, "pixel_unshuffle"),
+        (torch.ops.aten.channel_shuffle.default, (torch.randn(1, 12, 2, 2),), {"groups": 4}, "channel_shuffle"),
+        (torch.ops.aten.channel_shuffle.default, (torch.randn(2, 6, 1, 3),), {"groups": 3}, "channel_shuffle"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() if isinstance(a, torch.Tensor) else
+                       [t.clone() for t in a] for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs, args = [], []
+        for a in ins:
+            if isinstance(a, (list, tuple)):
+                args.append(tuple(g.placeholder(f"p{len(phs) + i}")
+                                  for i, _ in enumerate(a)))
+                phs.extend(args[-1])
+            else:
+                phs.append(g.placeholder(f"p{len(phs)}"))
+                args.append(phs[-1])
+        n = g.call_function(target, tuple(args), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        flat = [t for a in ins for t in (a if isinstance(a, (list, tuple)) else (a,))]
+        out = run(*flat)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        assert np.allclose(got.float().numpy(), ref.float().numpy(), atol=1e-5), (
+            str(target), kwargs)
+    # producers: zero tensor inputs
+    for target, kwargs, fam in [
+        (torch.ops.aten.tril_indices.default, {"row": 4, "col": 3}, "tril_indices"),
+        (torch.ops.aten.tril_indices.default, {"row": 3, "col": 5, "offset": -1}, "tril_indices"),
+        (torch.ops.aten.triu_indices.default, {"row": 4, "col": 4, "offset": 1}, "triu_indices"),
+        (torch.ops.aten.triu_indices.default, {"row": 2, "col": 5, "offset": -1}, "triu_indices"),
+    ]:
+        ref = target(**kwargs)
+        g = torch.fx.Graph()
+        n = g.call_function(target, (), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run()
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        assert np.array_equal(np.array(out), ref.numpy()), (str(target), kwargs)
+    print("test_shape_ops_extras PASS")
+
+
+def test_view_copy_extras():
+    # PT-AL-view: aten view/copy extras — the functionalization *_copy
+    # family (value semantics on mx), the unsafe/split-with-sizes split
+    # spellings, hsplit/vsplit/dsplit, tensor_split's near-equal and
+    # boundary modes, broadcast_tensors, copy_, nonzero_static, and the
+    # strided-empty producers.
+    torch.manual_seed(0)
+    x34 = torch.randn(3, 4)
+    x234 = torch.randn(2, 3, 4)
+    x10 = torch.randn(10)
+    nz = torch.tensor([[0, 1, 0], [2, 0, 3]])
+    cases = [
+        (torch.ops.aten.diagonal.default, (x34,), {}, "diagonal"),
+        (torch.ops.aten.diagonal.default, (x34,), {"offset": 1}, "diagonal"),
+        (torch.ops.aten.diagonal.default, (x234,), {"offset": -1, "dim1": 1, "dim2": 2}, "diagonal"),
+        (torch.ops.aten.diagonal_copy.default, (x34,), {"offset": 2}, "diagonal_copy"),
+        (torch.ops.aten.narrow_copy.default, (x34,), {"dim": 1, "start": 1, "length": 2}, "narrow_copy"),
+        (torch.ops.aten.view_copy.default, (x34,), {"size": [12]}, "view_copy"),
+        (torch.ops.aten.view_copy.dtype, (x34,), {"dtype": torch.float16}, "view_copy"),
+        (torch.ops.aten.view_copy.dtype, (x34,), {"dtype": torch.int32}, "view_copy"),
+        (torch.ops.aten.permute_copy.default, (x234,), {"dims": [2, 0, 1]}, "permute_copy"),
+        (torch.ops.aten.transpose_copy.int, (x234,), {"dim0": 0, "dim1": 2}, "transpose_copy"),
+        (torch.ops.aten.t_copy.default, (x34,), {}, "t_copy"),
+        (torch.ops.aten.squeeze_copy.default, (torch.randn(1, 3, 1),), {}, "squeeze_copy"),
+        (torch.ops.aten.squeeze_copy.dim, (torch.randn(1, 3, 1),), {"dim": 0}, "squeeze_copy"),
+        (torch.ops.aten.squeeze_copy.dims, (torch.randn(1, 3, 1),), {"dim": [0, 2]}, "squeeze_copy"),
+        (torch.ops.aten.unsqueeze_copy.default, (x34,), {"dim": 1}, "unsqueeze_copy"),
+        (torch.ops.aten.expand_copy.default, (torch.randn(3, 1),), {"size": [3, 4]}, "expand_copy"),
+        (torch.ops.aten.unbind_copy.int, (x34,), {"dim": 0}, "unbind_copy"),
+        (torch.ops.aten.split_with_sizes_copy.default, (x10,), {"split_sizes": [3, 7], "dim": 0}, "split_with_sizes_copy"),
+        (torch.ops.aten.alias_copy.default, (x34,), {}, "alias_copy"),
+        (torch.ops.aten.copy_.Tensor, (torch.zeros(3, 4), x34), {}, "copy_"),
+        (torch.ops.aten.copy_.default, (torch.zeros(2, 2), torch.tensor([5.0])), {}, "copy_"),
+        (torch.ops.aten.broadcast_tensors.default, ([torch.randn(3, 1), torch.randn(1, 4)],), {}, "broadcast_tensors"),
+        (torch.ops.aten.tensor_split.sections, (x10,), {"sections": 3}, "tensor_split"),
+        (torch.ops.aten.tensor_split.sections, (x10,), {"sections": 4, "dim": 0}, "tensor_split"),
+        (torch.ops.aten.tensor_split.indices, (x10,), {"indices": [3, 8]}, "tensor_split"),
+        (torch.ops.aten.tensor_split.tensor_indices_or_sections, (x10,), {"tensor_indices_or_sections": torch.tensor([2, 5])}, "tensor_split"),
+        (torch.ops.aten.tensor_split.tensor_indices_or_sections, (x10,), {"tensor_indices_or_sections": torch.tensor(3)}, "tensor_split"),
+        (torch.ops.aten.unsafe_split.Tensor, (x10,), {"split_size": 4}, "unsafe_split"),
+        (torch.ops.aten.unsafe_split_with_sizes.default, (x10,), {"split_sizes": [6, 4]}, "unsafe_split_with_sizes"),
+        (torch.ops.aten.unsafe_chunk.default, (x10,), {"chunks": 3, "dim": 0}, "unsafe_chunk"),
+        (torch.ops.aten.hsplit.int, (x10,), {"sections": 5}, "hsplit"),
+        (torch.ops.aten.hsplit.array, (x34,), {"indices": [1, 3]}, "hsplit"),
+        (torch.ops.aten.vsplit.int, (x34,), {"sections": 3}, "vsplit"),
+        (torch.ops.aten.vsplit.array, (x34,), {"indices": [1]}, "vsplit"),
+        (torch.ops.aten.dsplit.int, (x234,), {"sections": 2}, "dsplit"),
+        (torch.ops.aten.unflatten.int, (x34,), {"dim": 0, "sizes": [1, 3]}, "unflatten"),
+        (torch.ops.aten.swapdims.default, (x234,), {"dim0": 0, "dim1": 2}, "swapdims"),
+        (torch.ops.aten.adjoint.default, (x34,), {}, "adjoint"),
+        (torch.ops.aten.mT.default, (x234,), {}, "mT"),
+        (torch.ops.aten.t_.default, (x34,), {}, "t_"),
+        (torch.ops.aten.transpose_.default, (x234,), {"dim0": 1, "dim1": 2}, "transpose_"),
+        (torch.ops.aten.nonzero_static.default, (nz,), {"size": 4}, "nonzero_static"),
+        (torch.ops.aten.nonzero_static.default, (nz,), {"size": 2, "fill_value": -9}, "nonzero_static"),
+        (torch.ops.aten.nonzero_static.default, (nz,), {"size": 1}, "nonzero_static"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() if isinstance(a, torch.Tensor) else [s.clone() for s in a] for a in ins], **kwargs)
+        flat = []
+        for a in ins:
+            flat += a if isinstance(a, list) else [a]
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(flat))]
+        args = []
+        pos = 0
+        for a in ins:
+            if isinstance(a, list):
+                args.append(phs[pos:pos + len(a)])
+                pos += len(a)
+            else:
+                args.append(phs[pos])
+                pos += 1
+        n = g.call_function(target, tuple(args), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*flat)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        refs = ref if isinstance(ref, (tuple, list)) else (ref,)
+        outs = out if isinstance(out, (tuple, list)) else (out,)
+        assert len(outs) == len(refs), (str(target), kwargs)
+        for o, r in zip(outs, refs):
+            got = torch.as_tensor(o)
+            # mx narrows f64 -> f32 (no f64 compute): skip dtype parity
+            # when the ref kind is unrepresentable.
+            if r.dtype != torch.float64:
+                assert got.dtype == r.dtype, (str(target), kwargs, got.dtype, r.dtype)
+            assert np.allclose(got.float().numpy(), r.float().numpy(), atol=1e-5), (
+                str(target), kwargs, got, r)
+    # producers: no tensor input, uninitialized content — assert the
+    # lowered node ran on mlx and shape/dtype match, not values.
+    for target, kwargs in [
+        (torch.ops.aten.empty_strided.default, {"size": [2, 3], "stride": [3, 1]}),
+        (torch.ops.aten.empty_strided.default, {"size": [2, 3], "stride": [3, 1], "dtype": torch.int32}),
+        (torch.ops.aten.empty_permuted.default, {"size": [2, 3], "physical_layout": [0, 1]}),
+    ]:
+        ref = target(**kwargs)
+        g = torch.fx.Graph()
+        n = g.call_function(target, (), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run()
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        assert got.shape == ref.shape and got.dtype == ref.dtype, (
+            str(target), kwargs, got.shape, ref.shape)
+    print("test_view_copy_extras PASS")
+
+
+def test_pad_family():
+    # PT-AL-pads: aten pad family — constant_pad_nd (with negative crop
+    # arms), the mode-dispatching aten.pad, reflection/replication pads,
+    # and pad_sequence. reflection/replication lower as index maps so the
+    # aten negative-pad arms stay exact.
+    torch.manual_seed(0)
+    x34 = torch.randn(3, 4)
+    x35 = torch.randn(3, 5)
+    x235 = torch.randn(2, 3, 5)
+    x2345 = torch.randn(2, 3, 4, 5)
+    seqs = [torch.randn(3, 2), torch.randn(5, 2), torch.randn(1, 2)]
+    cases = [
+        (torch.ops.aten.constant_pad_nd.default, (x34,), {"pad": [1, 1]}, "constant_pad_nd"),
+        (torch.ops.aten.constant_pad_nd.default, (x34,), {"pad": [1, 1, 2, 0]}, "constant_pad_nd"),
+        (torch.ops.aten.constant_pad_nd.default, (x34,), {"pad": [-1, -1]}, "constant_pad_nd"),
+        (torch.ops.aten.constant_pad_nd.default, (x34,), {"pad": [-2, 3, -1, 1]}, "constant_pad_nd"),
+        (torch.ops.aten.constant_pad_nd.default, (x34,), {"pad": [1, 1], "value": 2.5}, "constant_pad_nd"),
+        (torch.ops.aten.constant_pad_nd.default, (torch.arange(6).reshape(2, 3),), {"pad": [1, 0], "value": -7}, "constant_pad_nd"),
+        (torch.ops.aten.constant_pad_nd.default, (x34.bfloat16(),), {"pad": [0, 1, 1, 0], "value": 1.5}, "constant_pad_nd"),
+        (torch.ops.aten.pad.default, (x34,), {"pad": [1, 1]}, "pad"),
+        (torch.ops.aten.pad.default, (x34,), {"pad": [1, 1], "value": 3.0}, "pad"),
+        (torch.ops.aten.pad.default, (x34,), {"pad": [1, 1], "mode": "reflect"}, "pad"),
+        (torch.ops.aten.pad.default, (x34,), {"pad": [1, 2], "mode": "replicate"}, "pad"),
+        (torch.ops.aten.pad.default, (x34,), {"pad": [2, 0], "mode": "circular"}, "pad"),
+        (torch.ops.aten.pad.default, (x34,), {"pad": [-1, 1], "mode": "reflect"}, "pad"),
+        (torch.ops.aten.reflection_pad1d.default, (x35,), {"padding": [1, 1]}, "reflection_pad"),
+        (torch.ops.aten.reflection_pad1d.default, (x235,), {"padding": [2, 1]}, "reflection_pad"),
+        (torch.ops.aten.reflection_pad1d.default, (x35,), {"padding": [-1, 4]}, "reflection_pad"),
+        (torch.ops.aten.reflection_pad1d.default, (x35,), {"padding": [4, -1]}, "reflection_pad"),
+        (torch.ops.aten.reflection_pad2d.default, (x2345,), {"padding": [1, 1, 2, 0]}, "reflection_pad"),
+        (torch.ops.aten.reflection_pad2d.default, (x2345[0],), {"padding": [0, 2, 1, 1]}, "reflection_pad"),
+        (torch.ops.aten.reflection_pad3d.default, (x2345,), {"padding": [1, 0, 1, 1, 0, 1]}, "reflection_pad"),
+        (torch.ops.aten.replication_pad1d.default, (x35,), {"padding": [1, 1]}, "replication_pad"),
+        (torch.ops.aten.replication_pad1d.default, (x35,), {"padding": [7, 0]}, "replication_pad"),
+        (torch.ops.aten.replication_pad1d.default, (x35,), {"padding": [-1, 4]}, "replication_pad"),
+        (torch.ops.aten.replication_pad2d.default, (x2345,), {"padding": [2, 0, 1, 1]}, "replication_pad"),
+        (torch.ops.aten.replication_pad3d.default, (x2345,), {"padding": [0, 1, 0, 1, 1, 0]}, "replication_pad"),
+        (torch.ops.aten.pad_sequence.default, (seqs,), {}, "pad_sequence"),
+        (torch.ops.aten.pad_sequence.default, (seqs,), {"batch_first": True}, "pad_sequence"),
+        (torch.ops.aten.pad_sequence.default, (seqs,), {"padding_value": -3.0}, "pad_sequence"),
+        (torch.ops.aten.pad_sequence.default, ([torch.arange(3), torch.arange(1)],), {}, "pad_sequence"),
+        (torch.ops.aten.pad_sequence.default, ([torch.ones(2, dtype=torch.int32), torch.ones(4, dtype=torch.float64)],), {}, "pad_sequence"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() if isinstance(a, torch.Tensor) else [s.clone() for s in a] for a in ins], **kwargs)
+        flat = []
+        for a in ins:
+            flat += a if isinstance(a, list) else [a]
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(flat))]
+        args = []
+        pos = 0
+        for a in ins:
+            if isinstance(a, list):
+                args.append(phs[pos:pos + len(a)])
+                pos += len(a)
+            else:
+                args.append(phs[pos])
+                pos += 1
+        n = g.call_function(target, tuple(args), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*flat)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        # _torch widens bf16 -> f32 at the output boundary (numpy has no
+        # bf16 buffer); only assert dtype parity on representable kinds.
+        if ref.dtype != torch.bfloat16:
+            assert got.dtype == ref.dtype, (str(target), kwargs, got.dtype, ref.dtype)
+        tol = 2e-2 if flat[0].dtype == torch.bfloat16 else 1e-5
+        assert np.allclose(got.float().numpy(), ref.float().numpy(), atol=tol), (
+            str(target), kwargs, got, ref)
+    # expected-fail guards: aten rejects these; the lowering must refuse
+    # to the CPU fallback (same error) rather than compute wrong values.
+    for target, ins, kwargs in [
+        (torch.ops.aten.constant_pad_nd.default, (x34,), {"pad": [1]}),
+        (torch.ops.aten.constant_pad_nd.default, (x34,), {"pad": [1, 1, 1, 1, 1, 1]}),
+        (torch.ops.aten.reflection_pad1d.default, (x35,), {"padding": [5, 5]}),
+        (torch.ops.aten.reflection_pad1d.default, (torch.randn(5),), {"padding": [1, 1]}),
+    ]:
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        raised = False
+        try:
+            run(*ins)
+        except Exception:
+            raised = True
+        assert raised, (str(target), kwargs)
+    print("test_pad_family PASS")
+
+
+
+def test_special_polys():
+    # special_* polynomial family: P_0=1/P_1=seed/three-term recurrence,
+    # per-element broadcast degree (non-integer floors, negative -> 0).
+    def run_fx(target, args, kwargs, *ins):
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*[a.clone() for a in ins])
+        assert stats["cpu"] == [], (stats, str(target))
+        ref = target(*[a.clone() for a in ins], **kwargs)
+        got = torch.as_tensor(out)
+        assert got.shape == ref.shape, (str(target), got.shape, ref.shape)
+        assert np.allclose(got.float().numpy(), ref.float().numpy(),
+                           atol=1e-4), (str(target), got, ref)
+
+    A = torch.ops.aten
+    x = torch.linspace(-2, 2, 9)
+    polys = ["special_chebyshev_polynomial_t",
+             "special_chebyshev_polynomial_u",
+             "special_chebyshev_polynomial_v",
+             "special_chebyshev_polynomial_w",
+             "special_shifted_chebyshev_polynomial_t",
+             "special_shifted_chebyshev_polynomial_u",
+             "special_shifted_chebyshev_polynomial_v",
+             "special_shifted_chebyshev_polynomial_w",
+             "special_hermite_polynomial_h",
+             "special_hermite_polynomial_he",
+             "special_laguerre_polynomial_l",
+             "special_legendre_polynomial_p"]
+    for name in polys:
+        f = getattr(A, name).default
+        for deg in (0, 1, 2, 3, 5):
+            run_fx(f, (), {}, x, torch.tensor(float(deg)))
+        # per-element degree broadcast + floor of non-integer degrees
+        run_fx(f, (), {}, x, torch.linspace(-1, 5.5, 9))
+        # n broadcast from a different shape
+        run_fx(f, (), {}, x.reshape(3, 3), torch.tensor([[0.], [2.], [4.]]))
+    run_fx(A.special_spherical_bessel_j0.default, (), {},
+           torch.tensor([0.0, 0.5, 1.0, 3.14159, -2.0]))
+    print("test_special_polys PASS")
+
+
+def test_q71_dtype_guard():
+    # Q-71: every lowering accepting dtype= must map torch dtypes through
+    # _MX_DT and raise by name on an unknown dtype - the sweep found
+    # arange silently defaulting (.get with no raise) and cumsum silently
+    # dropping the kwarg. Producer kwargs (zeros/ones/full/empty and the
+    # _like forms) share the same guard.
+    x = torch.tensor([[1.7, 2.2], [3.9, 4.1]])
+    # cumsum dtype casts the input BEFORE the operation (torch docs): an
+    # int64 kwarg on a float input truncates first, so the result is int64
+    # - distinguishable from silently dropping the kwarg, which would
+    # keep float32. (f64 maps to f32 in _MX_DT on this backend, so int64
+    # is the discriminating probe.)
+    g = torch.fx.Graph()
+    p = g.placeholder("x")
+    g.output(g.call_function(torch.ops.aten.cumsum.default, (p, 1),
+                             {"dtype": torch.int64}))
+    run, stats = mlx_vulkan.make_executor(
+        torch.fx.GraphModule(torch.nn.Module(), g))
+    ref = torch.ops.aten.cumsum.default(x, 1, dtype=torch.int64)
+    out = run(x)
+    assert stats["cpu"] == [], stats
+    assert out.dtype == torch.int64, out.dtype
+    assert np.array_equal(out.numpy(), ref.numpy()), (out, ref)
+    # Unknown dtypes raise by name on every swept site.
+    for name, args in [
+        ("cumsum", (x.numpy(), 1)),
+        ("arange", (4,)),
+    ]:
+        try:
+            mlx_vulkan._FUNC_SPECS[name](*args, dtype=torch.complex128)
+            raise SystemExit(f"{name} accepted an unmapped dtype")
+        except RuntimeError as exc:
+            assert "dtype" in str(exc), (name, exc)
+    # Producers map the known dtypes and refuse the unknown ones.
+    assert mlx_vulkan._FUNC_SPECS["zeros"](2, 2, dtype=torch.float16).dtype == mx.float16
+    try:
+        mlx_vulkan._FUNC_SPECS["zeros"](2, 2, dtype=torch.complex128)
+        raise SystemExit("zeros accepted an unmapped dtype")
+    except RuntimeError as exc:
+        assert "dtype" in str(exc), exc
+    print("test_q71_dtype_guard PASS")
+def test_bool_index_defers():
+    # Q-67: a bool index tensor is a mask in aten, never 0/1 ints - every
+    # index-family lowering must defer rather than gather wrong positions.
+    import mlx.core as mx
+
+    x = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    xm = mx.array(x)
+    mask1 = torch.tensor([True, False, True])
+    mask2 = torch.tensor([True, False, True, False])
+
+    def raises(fn, *args, **kwargs):
+        try:
+            fn(*args, **kwargs)
+        except NotImplementedError:
+            return True
+        return False
+
+    # int-index family: defer on bool (aten itself rejects bool here, so the
+    # deferral also reproduces torch's own error path)
+    assert raises(mlx_vulkan.ATEN_TABLE["index_select"], xm, 0, mask1)
+    assert raises(mlx_vulkan.ATEN_TABLE["take"], xm, mask1.reshape(-1)[:6])
+    assert raises(mlx_vulkan.ATEN_TABLE["gather"], xm, 0, torch.tensor([[True, False]]))
+    assert raises(mlx_vulkan.ATEN_TABLE["take_along_dim"], xm, torch.tensor([[True]]), 0)
+    assert raises(mlx_vulkan.ATEN_TABLE["index"], xm, (mask1,))
+    assert raises(mlx_vulkan.ATEN_TABLE["index"], xm, (mask1, mask2[:3]))
+    assert raises(mlx_vulkan.ATEN_TABLE["getitem"], xm, (mask1,))
+    assert raises(mlx_vulkan.ATEN_TABLE["embedding"], mx.array(torch.randn(8, 4)), mask1[:2])
+    # masked_fill: a bool mask is handled (mask semantics, not an index)
+    got = mlx_vulkan.ATEN_TABLE["masked_fill"](xm, mask2.unsqueeze(0).expand(3, -1), -1.0)
+    ref = torch.ops.aten.masked_fill(x, mask2.unsqueeze(0).expand(3, -1), -1.0)
+    assert np.array_equal(_np(got), ref.numpy()), (_np(got), ref.numpy())
+    # ...but a non-bool mask defers instead of silently astype'ing to bool
+    assert raises(mlx_vulkan.ATEN_TABLE["masked_fill"], xm,
+                  torch.tensor([1, 0, 1, 0], dtype=torch.int64).unsqueeze(0).expand(3, -1), -1.0)
+    # the int paths still lower normally
+    got = mlx_vulkan.ATEN_TABLE["index_select"](xm, 0, torch.tensor([0, 2]))
+    ref = torch.index_select(x, 0, torch.tensor([0, 2]))
+    assert np.array_equal(_np(got), ref.numpy()), (_np(got), ref.numpy())
+    got = mlx_vulkan.ATEN_TABLE["index"](xm, (torch.tensor([0, 2]),))
+    ref = torch.ops.aten.index(x, (torch.tensor([0, 2]),))
+    assert np.array_equal(_np(got), ref.numpy()), (_np(got), ref.numpy())
+    print("test_bool_index_defers PASS")
+
+
+def test_predicates_sign_compare():
+    # Predicate/sign/compare family: mask outputs are data-independent,
+    # heaviside keeps the aten a==0 -> values contract, copysign keeps the
+    # IEEE sign bit (incl -0.0) via 1/x, nan_to_num defaults to the dtype's
+    # largest finite, and isin lowers as broadcast-eq + any because unlike
+    # nonzero its output shape is static.
+    torch.manual_seed(0)
+    x23 = torch.randn(2, 3)
+    vals = torch.tensor([10.0, 20.0, -30.0])
+    zpm = torch.tensor([-0.0, 0.0, 1.5, -2.5])
+    nans = torch.tensor([float("nan"), 1.0, float("inf"), float("-inf"), -0.0])
+    cases = [
+        (torch.ops.aten.heaviside.default, (x23, x23 + 1), {}, "heaviside"),
+        (torch.ops.aten.heaviside.default, (zpm, torch.tensor([-1.0, 5.0, 7.0, -3.0])), {}, "heaviside"),
+        (torch.ops.aten.copysign.Tensor, (x23, -x23), {}, "copysign"),
+        (torch.ops.aten.copysign.Tensor, (x23[:, :1], zpm), {}, "copysign"),
+        (torch.ops.aten.copysign.Scalar, (x23, -1.5), {}, "copysign"),
+        (torch.ops.aten.copysign.Tensor,
+         (torch.tensor([3, -2], dtype=torch.int64),
+          torch.tensor([-1, 1], dtype=torch.int64)), {}, "copysign"),
+        (torch.ops.aten.signbit.default, (zpm,), {}, "signbit"),
+        (torch.ops.aten.signbit.default, (nans,), {}, "signbit"),
+        (torch.ops.aten.isreal.default, (x23,), {}, "isreal"),
+        (torch.ops.aten.isin.Tensor_Tensor, (x23, torch.randn(5)), {}, "isin"),
+        (torch.ops.aten.isin.Tensor_Tensor, (x23, torch.randn(4)), {"invert": True}, "isin"),
+        (torch.ops.aten.isin.Tensor_Scalar, (x23, 0.5), {}, "isin"),
+        (torch.ops.aten.isclose.default, (x23, x23 + 1e-6), {}, "isclose"),
+        (torch.ops.aten.isclose.default, (x23, x23), {"equal_nan": True}, "isclose"),
+        (torch.ops.aten.isclose.default, (nans, nans), {"equal_nan": True}, "isclose"),
+        (torch.ops.aten.nan_to_num.default, (nans,), {}, "nan_to_num"),
+        (torch.ops.aten.nan_to_num.default, (nans,), {"nan": 5.0, "posinf": 9.0, "neginf": -9.0}, "nan_to_num"),
+        (torch.ops.aten.nan_to_num.default, (torch.tensor([0.5, -0.5], dtype=torch.bfloat16),), {}, "nan_to_num"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() if isinstance(a, torch.Tensor) else a for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s_ for s_ in stats["mlx"]), (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        if ref.dtype == torch.bool:
+            assert torch.equal(got, ref), (str(target), kwargs, got, ref)
+            continue
+        if ref.dtype != torch.bfloat16:
+            assert got.dtype == ref.dtype, (str(target), kwargs, got.dtype, ref.dtype)
+        tol = 2e-2 if ins[0].dtype == torch.bfloat16 else 1e-5
+        assert np.allclose(got.float().numpy(), ref.float().numpy(), atol=tol), (
+            str(target), kwargs, got, ref)
+    # allclose returns a Python bool — verify the lowered scalar agrees.
+    for target, ins, kwargs in [
+        (torch.ops.aten.allclose.default, (x23, x23), {}),
+        (torch.ops.aten.allclose.default, (x23, x23 + 1.0), {}),
+    ]:
+        ref = target(*[a.clone() if isinstance(a, torch.Tensor) else a for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert bool(np.array(torch.as_tensor(out))) == ref, (str(target), kwargs)
+    print("test_predicates_sign_compare PASS")
+
+
+
+
+def test_reduction_variants():
+    # Q-64 / PT: aten.amin, amax, aminmax, prod, nanmedian — reduction
+    # variants over multi-dim tuples and keepdim. Every executor leg asserts
+    # stats["cpu"] == [] (zero CPU fallback on the happy path).
+    rng = np.random.RandomState(7)
+    x32 = rng.randn(2, 3, 4).astype(np.float32)
+    xn = x32.copy()
+    xn[0, 1, 2] = np.nan
+    xn[1, :, :] = np.nan  # one all-NaN plane
+
+    def run_one(target, ins, kw):
+        ref = target(*ins, **kw)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), kw)
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kw)
+        return ref, out
+
+    def close(a, b, what=""):
+        assert np.allclose(np.asarray(a, dtype=np.float64),
+                           np.asarray(b, dtype=np.float64),
+                           atol=2e-5, equal_nan=True), (what, a, b)
+
+    # single-output ops through the executor: value + shape parity
+    for target, ins, kw in [
+        (torch.ops.aten.amin.default, (torch.tensor(x32),), {"dim": [1]}),
+        (torch.ops.aten.amin.default, (torch.tensor(x32),), {"dim": [0, 2]}),
+        (torch.ops.aten.amin.default, (torch.tensor(x32),), {"dim": [0, 2], "keepdim": True}),
+        (torch.ops.aten.amin.default, (torch.tensor(x32),), {"dim": []}),
+        (torch.ops.aten.amin.default, (torch.tensor(5.0),), {"dim": [0]}),
+        (torch.ops.aten.amax.default, (torch.tensor(x32),), {"dim": [2]}),
+        (torch.ops.aten.amax.default, (torch.tensor(x32),), {"dim": [0, 1], "keepdim": True}),
+        (torch.ops.aten.amax.default, (torch.tensor(x32),), {"dim": []}),
+        (torch.ops.aten.amax.default, (torch.tensor(xn),), {"dim": [1]}),  # NaN propagates
+        (torch.ops.aten.prod.default, (torch.tensor(x32),), {}),
+        (torch.ops.aten.prod.dim_int, (torch.tensor(x32),), {"dim": 1}),
+        (torch.ops.aten.prod.dim_int, (torch.tensor(x32),), {"dim": 2, "keepdim": True}),
+        (torch.ops.aten.prod.dim_int,
+         (torch.arange(6, dtype=torch.int64).reshape(2, 3),), {"dim": 0}),
+        (torch.ops.aten.prod.dim_int,
+         (torch.arange(6, dtype=torch.int64).reshape(2, 3),),
+         {"dim": 0, "dtype": torch.float32}),  # input cast before reducing
+        (torch.ops.aten.nanmedian.default, (torch.tensor(xn),), {}),
+        (torch.ops.aten.nanmedian.default, (torch.tensor(x32),), {}),
+    ]:
+        ref, out = run_one(target, ins, kw)
+        assert torch.as_tensor(out).shape == ref.shape, \
+            (str(target), kw, torch.as_tensor(out).shape, ref.shape)
+        close(torch.as_tensor(out).float().numpy(), ref.float().numpy(),
+              f"{target} {kw}")
+
+    # integral prod promotes to int64 like torch; without the cast the
+    # product wraps at 2**31
+    pi = torch.tensor([100000, 100000], dtype=torch.int32)
+    ref, out = run_one(torch.ops.aten.prod.default, (pi,), {})
+    assert ref.dtype == torch.int64 and torch.as_tensor(out).dtype == ref.dtype
+    assert ref.item() == 10000000000 and torch.as_tensor(out).item() == ref.item()
+
+    # masked-NaN vs real +inf tie: the (isnan, value) lexsort keeps real
+    # +inf ahead of the masked tail, so the median picks inf like torch
+    ref, out = run_one(torch.ops.aten.nanmedian.default,
+                       (torch.tensor([np.nan, np.inf]),), {})
+    assert _np(out).item() == ref.item() == np.inf
+
+    # aminmax returns the (min, max) pair through the executor
+    for kw in [{}, {"dim": 1}, {"dim": 0, "keepdim": True}]:
+        ref, out = run_one(torch.ops.aten.aminmax.default, (torch.tensor(x32),), kw)
+        omin, omax = out
+        rmin, rmax = (ref[0], ref[1]) if isinstance(ref, tuple) else (ref.min, ref.max)
+        assert torch.as_tensor(omin).shape == rmin.shape, (kw,)
+        assert torch.as_tensor(omax).shape == rmax.shape
+        close(torch.as_tensor(omin).float().numpy(), rmin.float().numpy(),
+              f"aminmax {kw} min")
+        close(torch.as_tensor(omax).float().numpy(), rmax.float().numpy(),
+              f"aminmax {kw} max")
+
+    # aminmax on a 0-d tensor: (scalar, scalar)
+    omin, omax = mlx_vulkan._aminmax(mx.array(4.0), dim=None)
+    assert omin.shape == () and _np(omin).item() == 4.0 and _np(omax).item() == 4.0
+
+    # nanmedian.dim through the executor: (values, indices) + the
+    # index-position contract (each returned index holds the returned
+    # value, or the position is NaN on all-NaN rows)
+    xt = torch.tensor(xn)
+    for dim, keepdim in [(1, False), (2, False), (1, True), (0, False), (-1, True)]:
+        ref = torch.nanmedian(xt, dim, keepdim=keepdim)
+        out_v, out_i = run_one(torch.ops.aten.nanmedian.dim, (xt,),
+                               {"dim": dim, "keepdim": keepdim})[1]
+        v_np, i_np = _np(out_v), _np(out_i)
+        assert v_np.shape == ref.values.shape, (dim, keepdim, v_np.shape, ref.values.shape)
+        assert i_np.shape == ref.indices.shape, (dim, keepdim, i_np.shape, ref.indices.shape)
+        close(v_np, ref.values.numpy(), f"nanmedian dim={dim} keepdim={keepdim} values")
+        d = dim % xn.ndim
+        i_full = i_np if keepdim else np.expand_dims(i_np, d)
+        v_full = v_np if keepdim else np.expand_dims(v_np, d)
+        held = np.take_along_axis(xn, i_full, axis=d)
+        assert np.isclose(held, np.broadcast_to(v_full, held.shape),
+                          atol=1e-6, equal_nan=True).all(), \
+            (dim, keepdim, held, v_full)
+
+    # nanmedian.dim on NaN/+inf rows: real +inf beats the masked NaN
+    xninf = np.array([[np.nan, np.inf, 1.0], [np.inf, np.nan, np.inf]])
+    ref = torch.nanmedian(torch.tensor(xninf), 1)
+    vals, idx = mlx_vulkan._nanmedian(mx.array(xninf), dim=1)
+    assert np.array_equal(_np(vals), ref.values.numpy()), (_np(vals), ref.values)
+    held = np.take_along_axis(xninf, _np(idx)[:, None], axis=1)
+    assert np.isclose(held[:, 0], _np(vals), atol=1e-6, equal_nan=True).all()
+
+    # int64 nanmedian: no NaN path, still a correct lower-middle median.
+    # (the integral sort runs on an explicit CPU stream in the lowering;
+    # it bypasses this call so the executor stat check does not see it)
+    xi = rng.randint(0, 9, size=(3, 8)).astype(np.int64)
+    ref = torch.nanmedian(torch.tensor(xi), 1)
+    vals, idx = mlx_vulkan._nanmedian(mx.array(xi), dim=1)
+    assert np.array_equal(_np(vals), ref.values.numpy()), (_np(vals), ref.values)
+    print("test_reduction_variants PASS")
+
+
+def test_upsample():
+    # PT-AL-up: aten upsample family — nearest via floor index maps,
+    # linear/bilinear/trilinear as separable two-tap gathers, bicubic
+    # via the Keys kernel (a = -0.75). Both .default output_size and
+    # .vec scale_factors paths.
+    torch.manual_seed(0)
+    x1 = torch.randn(1, 2, 6)
+    x2 = torch.randn(1, 2, 6, 6)
+    x3 = torch.randn(1, 2, 4, 5, 6)
+    cases = [
+        (torch.ops.aten.upsample_nearest1d.default, (x1,), {"output_size": [12]}, "upsample_nearest"),
+        (torch.ops.aten.upsample_nearest1d.default, (x1,), {"output_size": [4]}, "upsample_nearest"),
+        (torch.ops.aten.upsample_nearest1d.vec, (x1,), {"output_size": None, "scale_factors": [2.5]}, "upsample_nearest"),
+        (torch.ops.aten.upsample_nearest2d.default, (x2,), {"output_size": [12, 9]}, "upsample_nearest"),
+        (torch.ops.aten.upsample_nearest2d.default, (x2,), {"output_size": [3, 3]}, "upsample_nearest"),
+        (torch.ops.aten.upsample_nearest2d.default, (x2,), {"output_size": [12, 9], "scales_h": 2.0, "scales_w": 1.5}, "upsample_nearest"),
+        (torch.ops.aten.upsample_nearest2d.vec, (x2,), {"output_size": None, "scale_factors": [2.0, 0.5]}, "upsample_nearest"),
+        (torch.ops.aten.upsample_nearest3d.default, (x3,), {"output_size": [8, 10, 3]}, "upsample_nearest"),
+        (torch.ops.aten.upsample_linear1d.default, (x1,), {"output_size": [12], "align_corners": False}, "upsample_linear"),
+        (torch.ops.aten.upsample_linear1d.default, (x1,), {"output_size": [12], "align_corners": True}, "upsample_linear"),
+        (torch.ops.aten.upsample_linear1d.default, (x1,), {"output_size": [4], "align_corners": False}, "upsample_linear"),
+        (torch.ops.aten.upsample_linear1d.vec, (x1,), {"output_size": None, "align_corners": False, "scale_factors": [2.0]}, "upsample_linear"),
+        (torch.ops.aten.upsample_bilinear2d.default, (x2,), {"output_size": [12, 12], "align_corners": False}, "upsample_bilinear"),
+        (torch.ops.aten.upsample_bilinear2d.default, (x2,), {"output_size": [12, 12], "align_corners": True}, "upsample_bilinear"),
+        (torch.ops.aten.upsample_bilinear2d.default, (x2,), {"output_size": [4, 4], "align_corners": False}, "upsample_bilinear"),
+        (torch.ops.aten.upsample_bilinear2d.default, (x2,), {"output_size": [7, 5], "align_corners": False, "scales_h": 1.0, "scales_w": 1.0}, "upsample_bilinear"),
+        (torch.ops.aten.upsample_bilinear2d.vec, (x2,), {"output_size": None, "align_corners": False, "scale_factors": [2.0, 2.0]}, "upsample_bilinear"),
+        (torch.ops.aten.upsample_trilinear3d.default, (x3,), {"output_size": [8, 10, 12], "align_corners": False}, "upsample_trilinear"),
+        (torch.ops.aten.upsample_trilinear3d.default, (x3,), {"output_size": [8, 10, 12], "align_corners": True}, "upsample_trilinear"),
+        (torch.ops.aten.upsample_bicubic2d.default, (x2,), {"output_size": [12, 12], "align_corners": False}, "upsample_bicubic"),
+        (torch.ops.aten.upsample_bicubic2d.default, (x2,), {"output_size": [12, 12], "align_corners": True}, "upsample_bicubic"),
+        (torch.ops.aten.upsample_bicubic2d.default, (x2,), {"output_size": [4, 4], "align_corners": False}, "upsample_bicubic"),
+        (torch.ops.aten.upsample_nearest2d.default, (x2.bfloat16(),), {"output_size": [8, 8]}, "upsample_nearest"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        tol = 3e-2 if ins[0].dtype == torch.bfloat16 else 1e-4
+        assert np.allclose(got.float().numpy(), ref.float().numpy(), atol=tol), (
+            str(target), kwargs,
+            np.abs(got.float().numpy() - ref.float().numpy()).max())
+    print("test_upsample PASS")
+def test_special_zeta():
+    # Q-72: aten.special_zeta lowers as Hurwitz zeta -- Euler-Maclaurin
+    # (50-term sum + tail integral + three Bernoulli corrections).
+    # Covers the tensor-tensor and both scalar overloads; the s->1 pole
+    # falls out as +-inf through the 1/(s-1) term.
+    torch.manual_seed(0)
+    s_vals = torch.tensor([0.5, 1.5, 2.0, 3.7, 6.0, 0.2])
+    x_vals = torch.tensor([1.0, 2.5, 1.1, 0.5, 4.0, 8.0])
+    cases = [
+        (torch.ops.aten.special_zeta.default, (s_vals, x_vals), {},
+         "special_zeta"),
+        (torch.ops.aten.special_zeta.other_scalar, (s_vals, 2.5), {},
+         "special_zeta"),
+        (torch.ops.aten.special_zeta.self_scalar, (1.7, x_vals), {},
+         "special_zeta"),
+        (torch.ops.aten.special_zeta.default,
+         (torch.tensor([2.5, 8.0]), torch.tensor([0.3, 20.0])), {},
+         "special_zeta"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        tin = tuple(a for a in ins if torch.is_tensor(a))
+        ref = target(*[a.clone() if torch.is_tensor(a) else a
+                       for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(tin))]
+        it = iter(phs)
+        args = tuple(next(it) if torch.is_tensor(a) else a for a in ins)
+        n = g.call_function(target, args, dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*tin)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        assert np.allclose(got.float().numpy(), ref.float().numpy(),
+                           atol=2e-4, rtol=2e-4, equal_nan=True), (
+            str(target), kwargs, got, ref)
+    # torch's CPU zeta only covers s > 1 with x > 0 — the impl must mirror
+    # the nan/inf domain edges, not the true Hurwitz values
+    z = mlx_vulkan._zeta
+    g = _np(z(mx.array([0.5, -2.0]), mx.array([1.0, 3.0])))
+    assert np.isnan(g).all(), g
+    g = _np(z(mx.array([2.0]), mx.array([-1.0])))
+    assert np.isinf(g[0]) and g[0] > 0, g
+    # s < -7 refuses (too few Bernoulli terms) so the executor falls
+    # back to the CPU which computes zeta(-n, x) exactly
+    try:
+        z(mx.array([-8.0]), mx.array([1.0]))
+        raise AssertionError("s<-7 must refuse")
+    except NotImplementedError:
+        pass
+    print("test_special_zeta PASS")
+
+
+def test_special_gamma_family():
+    # w7W pt-27: composed special functions. lgamma uses the Lanczos g=7
+    # approximation + reflection; digamma reflects negative args, recurs
+    # to w>=6 and applies the asymptotic series; erfcx switches to its
+    # asymptotic series where f32 erf saturates. Edge cases match aten:
+    # lgamma/digamma poles at nonpositive integers, entr's -inf/zero/pos
+    # split, and erfc/ndtr are thin erf compositions.
+    torch.manual_seed(0)
+    S = torch.ops.aten
+    x = torch.randn(4, 6) * 2
+    xneg = -torch.rand(5) * 8 - 0.3  # negative non-integers
+    cases = [
+        (S.erfc.default, (x,), {}, "erfc", 1e-5),
+        (S.erfc.default, (x * 3,), {}, "erfc", 1e-5),
+        (S.erfinv.default, (torch.rand(8) * 1.8 - 0.9,), {}, "erfinv", 1e-5),
+        (S.lgamma.default, (torch.rand(8) * 20 + 0.6,), {}, "lgamma", 1e-4),
+        (S.lgamma.default, (xneg,), {}, "lgamma", 1e-4),
+        (S.lgamma.default, (torch.tensor([-2., -1., 0., 1., 5.]),), {},
+         "lgamma", 1e-4),
+        (S.digamma.default, (torch.rand(8) * 20 + 0.05,), {}, "digamma", 5e-4),
+        (S.digamma.default, (xneg,), {}, "digamma", 5e-3),
+        (S.digamma.default, (torch.tensor([0., 1., 2.]),), {}, "digamma", 5e-4),
+        (S.mvlgamma.default, (torch.rand(6) * 10 + 3,), {"p": 2},
+         "mvlgamma", 1e-4),
+        (S.mvlgamma.default, (torch.rand(6) * 10 + 4,), {"p": 4},
+         "mvlgamma", 1e-4),
+        (S.special_entr.default,
+         (torch.tensor([-1., 0., 0.5, 1., 2.]),), {}, "special_entr", 1e-5),
+        (S.special_ndtr.default, (x,), {}, "special_ndtr", 1e-5),
+        (S.special_ndtr.default, (x * 4,), {}, "special_ndtr", 1e-5),
+        (S.special_erfcx.default, (torch.randn(8) * 2,), {},
+         "special_erfcx", 1e-4),
+        (S.special_erfcx.default, (torch.rand(8) * 10 + 4,), {},
+         "special_erfcx", 1e-4),
+    ]
+    for target, ins, kwargs, fam, tol in cases:
+        ref = target(*[a.clone() for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target))
+        got = torch.as_tensor(out)
+        refn = ref.float().numpy()
+        gotn = got.float().numpy()
+        ok = np.isclose(gotn, refn, atol=tol, rtol=tol)
+        both_inf = np.isinf(gotn) & np.isinf(refn) & (np.sign(gotn) == np.sign(refn))
+        both_nan = np.isnan(gotn) & np.isnan(refn)
+        assert np.all(ok | both_inf | both_nan), (
+            str(target), kwargs, got, ref)
+    print("test_special_gamma_family PASS")
+
+
+def test_forward_losses():
+    # w7W pt-26: forward-loss extras. nll_loss2d_forward is the N-d
+    # (N,C,...) form of nll_loss and returns (loss, total_weight);
+    # log_sigmoid_forward returns (log_sigmoid(x), exp(-|x|) buffer);
+    # multilabel_margin_loss_forward returns (loss, is_target) where
+    # loss[n] = (1/C) * sum over target slots t and non-target classes i
+    # of relu(1 - (x[t] - x[i])).
+    torch.manual_seed(0)
+    S = torch.ops.aten
+    x4 = torch.randn(2, 3, 4, 4)
+    t4 = torch.randint(0, 3, (2, 4, 4))
+    t4[0, 0, 0] = -100
+    xl = torch.randn(6)
+    xm = torch.randn(3, 5)
+    tm = torch.tensor([[0, 2, -1, -1, -1], [1, 3, 4, -1, -1],
+                       [2, -1, -1, -1, -1]])
+    x2 = torch.randn(4, 3)
+    t2 = torch.randint(0, 3, (4,))
+    cases = [
+        (S.nll_loss2d_forward.default, (x4, t4),
+         {"weight": None, "reduction": 1, "ignore_index": -100}, "nll_loss2d"),
+        (S.nll_loss2d_forward.default, (x4, t4),
+         {"weight": None, "reduction": 2, "ignore_index": -100}, "nll_loss2d"),
+        (S.nll_loss2d_forward.default, (x4, t4),
+         {"weight": None, "reduction": 0, "ignore_index": -100}, "nll_loss2d"),
+        (S.log_sigmoid_forward.default, (xl,), {}, "log_sigmoid_forward"),
+        (S.multilabel_margin_loss_forward.default, (xm, tm),
+         {"reduction": 0}, "multilabel_margin"),
+        (S.multilabel_margin_loss_forward.default, (xm, tm),
+         {"reduction": 1}, "multilabel_margin"),
+        (S.multilabel_margin_loss_forward.default, (xm, tm),
+         {"reduction": 2}, "multilabel_margin"),
+        # the 2-D form still routes through the same shared helper
+        (S.nll_loss_forward.default, (x2, t2),
+         {"weight": None, "reduction": 1, "ignore_index": -100}, "nll_loss"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target))
+        outs = out if isinstance(out, (tuple, list)) else (out,)
+        refs = ref if isinstance(ref, (tuple, list)) else (ref,)
+        for got_t, ref_t in zip(outs, refs):
+            got = torch.as_tensor(got_t)
+            assert np.allclose(got.float().numpy(), ref_t.float().numpy(),
+                               atol=1e-5), (str(target), kwargs, got, ref_t)
+    print("test_forward_losses PASS")
+
+def test_nan_inf_sign_family():
+    # Q-17b: isnan/isinf/isposinf/isneginf/sign/sgn — NaN/inf/-0.0 semantics
+    # per aten: sign(0)=0, sign(-0.0)=-0.0, sign(NaN)=NaN, isinf family
+    # exact on +-inf, sgn identical to sign on real inputs.
+    import mlx.core as mx
+
+    vals = [0.0, -0.0, float("nan"), float("inf"), float("-inf"), 1.5, -2.5]
+    x = torch.tensor(vals)
+    cases = [
+        ("isnan", torch.isnan, mx.isnan),
+        ("isinf", torch.isinf, mx.isinf),
+        ("isposinf", torch.ops.aten.isposinf.default, mx.isposinf),
+        ("isneginf", torch.ops.aten.isneginf.default, mx.isneginf),
+        ("sign", torch.sign, mx.sign),
+        ("sgn", torch.sgn, mx.sign),
+    ]
+    for name, t_op, mx_op in cases:
+        got = mlx_vulkan.ATEN_TABLE[name](mx.array(vals))
+        ref = t_op(x)
+        if name in ("sign", "sgn"):
+            # torch CPU quirk on this build: sign(NaN)=0.0, but the row's
+            # aten contract is sign(NaN)=NaN; compare on the finite subset
+            # and pin the NaN point separately below.
+            keep = ~torch.isnan(x)  # input-NaN positions: torch-build quirk
+            assert np.array_equal(_np(got)[keep.numpy()], ref.numpy()[keep.numpy()]), (name,)
+        else:
+            assert np.array_equal(_np(got), ref.numpy()), (name, _np(got), ref.numpy())
+    # point semantics per the row's aten contract
+    got_sign = mlx_vulkan.ATEN_TABLE["sign"](mx.array(vals))
+    sv = [_np(got_sign)[i] for i in range(len(vals))]
+    assert sv[0] == 0.0 and sv[1] == 0.0, (sv[0], sv[1])
+    assert str(sv[2]) == "nan", sv[2]
+    assert sv[3] == 1.0 and sv[4] == -1.0, (sv[3], sv[4])
+    # int input: sign returns int tensor, sgn likewise
+    xi = torch.tensor([-3, 0, 5])
+    gi = mlx_vulkan.ATEN_TABLE["sign"](mx.array(xi))
+    assert np.array_equal(_np(gi), torch.sign(xi).numpy())
+    print("test_nan_inf_sign_family PASS")
+
+
+
+
+def test_fold_unfold():
+    """PT-IM-b: aten.unfold (Tensor.unfold sliding windows) + the
+    im2col/col2im pair (torch.nn.functional.unfold/torch.nn.functional.fold, ViT patch embedding) lower with
+    fp32 parity vs torch CPU."""
+    rng = np.random.RandomState(7)
+
+    def fx_fn(target, ins, kwargs, method=None):
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}")
+               for i in range(1 if method is not None else len(ins))]
+        if method is not None:
+            n = g.call_method(method, (phs[0],) + tuple(ins[1:]), kwargs)
+        else:
+            n = g.call_function(target, tuple(phs), kwargs)
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        return mlx_vulkan.make_executor(gm)
+
+    def check(name, out, ref, stats):
+        assert stats["cpu"] == [], (name, stats)
+        o = torch.as_tensor(out).float()
+        r = torch.as_tensor(ref).float()
+        assert o.shape == r.shape, (name, o.shape, r.shape)
+        assert np.allclose(o.numpy(), r.numpy(), atol=1e-5), \
+            (name, np.abs(o.numpy() - r.numpy()).max())
+
+    # aten.unfold / Tensor.unfold: dim shrinks to n windows, `size` axis
+    # appended last; overlapping (step<size) and negative dims.
+    x = torch.tensor(rng.randn(2, 3, 10).astype(np.float32))
+    for d, s, st in [(2, 4, 2), (2, 4, 4), (-1, 3, 1), (1, 2, 1), (2, 10, 1)]:
+        ref = x.unfold(d, s, st)
+        for tgt in (torch.ops.aten.unfold, "method"):
+            if tgt == "method":
+                run, stats = fx_fn(None, (x, d, s, st), {}, method="unfold")
+                out = run(x)
+            else:
+                run, stats = fx_fn(tgt, (x,), {"dimension": d, "size": s, "step": st})
+                out = run(x)
+            check(f"unfold{d},{s},{st}", out, ref, stats)
+    print("unfold PASS")
+
+    # aten.im2col / torch.nn.functional.unfold: ViT patch-embedding cells — non-overlapping
+    # kernel==stride, overlapping, padding, dilation, asymmetric params.
+    for shape, ks, dl, pd, st in [
+        ((1, 3, 8, 8), 2, 1, 0, 2),    # ViT patchify
+        ((1, 2, 8, 8), 4, 1, 0, 4),
+        ((2, 3, 7, 9), 3, 1, 0, 1),    # overlap stride 1
+        ((1, 2, 9, 9), 3, 1, 1, 2),    # padding
+        ((1, 2, 12, 12), 3, 2, 0, 2),  # dilation
+        ((1, 2, 8, 8), (2, 3), 1, (1, 0), (2, 1)),  # asymmetric
+    ]:
+        xx = torch.tensor(rng.randn(*shape).astype(np.float32))
+        ref = torch.nn.functional.unfold(xx, ks, dilation=dl, padding=pd, stride=st)
+        run, stats = fx_fn(torch.nn.functional.unfold, (xx,), {"kernel_size": ks, "dilation": dl,
+                                             "padding": pd, "stride": st})
+        check(f"im2col{shape}", run(xx), ref, stats)
+        run, stats = fx_fn(torch.ops.aten.im2col, (xx,), {"kernel_size": [ks] * 2 if isinstance(ks, int) else list(ks),
+                                                          "dilation": [dl] * 2, "padding": [pd] * 2 if isinstance(pd, int) else list(pd),
+                                                          "stride": [st] * 2 if isinstance(st, int) else list(st)})
+        check(f"aten.im2col{shape}", run(xx), ref, stats)
+    print("im2col PASS")
+
+    # aten.col2im / torch.nn.functional.fold: the accumulating inverse — overlap sums land on
+    # a strided output grid.
+    for osz, ks, dl, pd, st in [
+        ((8, 8), 2, 1, 0, 2),
+        ((7, 9), 3, 1, 0, 1),    # heavy overlap
+        ((9, 9), 3, 1, 1, 2),
+        ((12, 12), 3, 2, 0, 2),  # dilation
+        ((11, 10), 3, 1, 2, 3),  # stride 3 + pad 2
+    ]:
+        kk, dd, pp, ss = (np.atleast_1d(v).astype(int) for v in (ks, dl, pd, st))
+        kk = [int(v) for v in (kk.tolist() * 2 if len(kk) == 1 else kk)]
+        L = int(np.prod([(osz[i] + 2 * (pp[i] if len(pp) > 1 else pp[0])
+                          - (dd[i] if len(dd) > 1 else dd[0]) * (kk[i] - 1) - 1)
+                         // (ss[i] if len(ss) > 1 else ss[0]) + 1 for i in range(2)]))
+        xx = torch.tensor(rng.randn(1, 2 * int(np.prod(kk)), L).astype(np.float32))
+        ref = torch.nn.functional.fold(xx, osz, ks, dilation=dl, padding=pd, stride=st)
+        run, stats = fx_fn(torch.nn.functional.fold, (xx,), {"output_size": list(osz), "kernel_size": ks,
+                                          "dilation": dl, "padding": pd, "stride": st})
+        check(f"col2im{osz}", run(xx), ref, stats)
+        run, stats = fx_fn(torch.ops.aten.col2im, (xx,),
+                           {"output_size": list(osz), "kernel_size": kk,
+                            "dilation": [dl] * 2, "padding": [pd] * 2 if isinstance(pd, int) else list(pd),
+                            "stride": [st] * 2 if isinstance(st, int) else list(st)})
+        check(f"aten.col2im{osz}", run(xx), ref, stats)
+    print("col2im PASS")
+
+    # round-trip: fold(unfold(x)) == x * hit-count (same mx pipeline both ways)
+    xx = torch.tensor(rng.randn(1, 2, 8, 8).astype(np.float32))
+    ref = torch.nn.functional.fold(torch.nn.functional.unfold(xx, 3, padding=1), (8, 8), 3, padding=1)
+    run, stats = fx_fn(torch.nn.functional.unfold, (xx,), {"kernel_size": 3, "padding": 1})
+    cols = torch.as_tensor(run(xx))
+    run, stats = fx_fn(torch.nn.functional.fold, (cols,), {"output_size": [8, 8], "kernel_size": 3, "padding": 1})
+    check("roundtrip", run(cols), ref, stats)
+    print("test_fold_unfold PASS")
+
+
+def test_view_misc_family():
+    # PT-AL-tf: misc forwards - trace, tri-index grids, unfold, unsafe
+    # splits, *_copy view aliases, copy, to_dense, zero, trunc,
+    # masked_select, nonzero, view_as_real/complex.
+    torch.manual_seed(0)
+    a = torch.ops.aten
+    sq = torch.randn(3, 3)
+    rect = torch.randn(3, 4)
+    y = torch.randn(2, 5)
+    m3 = torch.tensor([[True, False], [False, True]])
+    cmp2 = torch.complex(torch.ones(2, 3), torch.zeros(2, 3))
+    cases = [
+        (a.trace.default, (sq,), {}, "trace"),
+        (a.tril_indices.default, (3, 4), {}, "tril_indices"),
+        (a.tril_indices.default, (3, 4), {"offset": 1}, "tril_indices"),
+        (a.triu_indices.default, (3, 4), {}, "triu_indices"),
+        (a.triu_indices.default, (3, 4), {"offset": -1}, "triu_indices"),
+        (a.unfold.default, (y, 1, 2, 1), {}, "unfold"),
+        (a.unfold_copy.default, (y, 1, 2, 1), {}, "unfold_copy"),
+        (a.unsafe_chunk.default, (torch.randn(7, 3), 3, 0), {}, "unsafe_chunk"),
+        (a.unsafe_split_with_sizes.default,
+         (torch.randn(7, 3), [2, 4, 1], 0), {}, "unsafe_split_with_sizes"),
+        (a.unsqueeze_copy.default, (y, 1), {}, "unsqueeze_copy"),
+        (a.view_copy.default, (y, (5, 2)), {}, "view_copy"),
+        (a.copy.default, (rect, torch.ones(3, 4)), {}, "copy"),
+        (a.to_dense.default, (rect,), {}, "to_dense"),
+        (a.zero.default, (rect,), {}, "zero"),
+        (a.trunc.default, (torch.tensor([-1.7, 1.7, -0.3, 0.9]),), {}, "trunc"),
+        (a.masked_select.default, (torch.tensor([[1., 2.], [3., 4.]]), m3),
+         {}, "masked_select"),
+        (a.masked_select.default,
+         (torch.tensor([[1., 2.], [3., 4.]]), torch.tensor([True, False])),
+         {}, "masked_select"),
+        (a.nonzero.default, (torch.tensor([[0., 5.], [7., 0.]]),), {}, "nonzero"),
+        (a.nonzero_numpy.default, (torch.tensor([[0., 5.], [7., 0.]]),),
+         {}, "nonzero_numpy"),
+        (a.view_as_real.default, (cmp2,), {}, "view_as_real"),
+        (a.view_as_complex.default, (torch.randn(2, 3, 2),), {},
+         "view_as_complex"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*ins, **kwargs)
+        t_ins = tuple(t for t in ins if isinstance(t, torch.Tensor))
+        g = torch.fx.Graph()
+        phs, j = [], 0
+        args = []
+        for v in ins:
+            if isinstance(v, torch.Tensor):
+                args.append(g.placeholder(f"p{j}")); j += 1
+            else:
+                args.append(v)
+        n = g.call_function(target, tuple(args), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*t_ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        refs = list(ref) if isinstance(ref, (tuple, list)) else [ref]
+        outs = list(out) if isinstance(out, (tuple, list)) else [out]
+        assert len(outs) == len(refs), (str(target), kwargs, len(outs), len(refs))
+        for i, (o, r) in enumerate(zip(outs, refs)):
+            got = torch.as_tensor(np.array(o))
+            assert np.allclose(got.float().numpy(), r.float().numpy(),
+                               atol=1e-5), (str(target), kwargs, i, got, r)
+    print("test_view_misc_family PASS")
+
+
+def test_activation_forwards():
+    # Activation forwards census piece: leaky_relu (custom slope +
+    # in-place), hardtanh (default and custom bounds), relu6, prelu
+    # (scalar and per-channel weight), threshold (edge at x == t ->
+    # value). fp32 parity vs torch CPU through the executor; the
+    # lowered path must stay on mx with zero CPU fallback.
+    torch.manual_seed(0)
+    x = torch.tensor([-3.0, -1.0, -0.25, 0.0, 0.25, 1.0, 3.0],
+                     dtype=torch.float32)
+    x4 = torch.tensor([[[[-1.0, 2.0]], [[3.0, -4.0]]],
+                       [[[-0.5, 0.5]], [[2.5, -2.5]]]], dtype=torch.float32)
+    w_scalar = torch.tensor([0.15], dtype=torch.float32)
+    w_chan = torch.tensor([0.1, 0.4], dtype=torch.float32)
+    cases = [
+        (torch.ops.aten.leaky_relu.default, (x,), {}, "leaky_relu"),
+        (torch.ops.aten.leaky_relu.default, (x,), {"negative_slope": 0.2},
+         "leaky_relu"),
+        (torch.ops.aten.leaky_relu_.default, (x,), {}, "leaky_relu"),
+        (torch.ops.aten.hardtanh.default, (x,), {}, "hardtanh"),
+        (torch.ops.aten.hardtanh.default, (x,),
+         {"min_val": -0.5, "max_val": 0.5}, "hardtanh"),
+        (torch.ops.aten.hardtanh_.default, (x,), {}, "hardtanh"),
+        (torch.ops.aten.relu6.default, (x,), {}, "relu6"),
+        (torch.ops.aten.prelu.default, (x4, w_scalar), {}, "prelu"),
+        (torch.ops.aten.prelu.default, (x4, w_chan), {}, "prelu"),
+        (torch.ops.aten.threshold.default, (x, 0.0, -1.0), {}, "threshold"),
+        (torch.ops.aten.threshold.default, (x, 0.5, 9.0), {}, "threshold"),
+        (torch.ops.aten.threshold_.default, (x, 0.0, -1.0), {}, "threshold"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() if torch.is_tensor(a) else a
+                       for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        assert np.allclose(got.float().numpy(), ref.float().numpy(),
+                           atol=1e-5), (str(target), kwargs, got, ref)
+    print("test_activation_forwards PASS")
+
+
+def test_def_binding_identity():
+    # One def per name: the module bindings are main's surviving impls
+    # (float-refusing bitwise_not, CF-based erfcx), not shadow copies.
+    import inspect
+    bn_src = inspect.getsource(mlx_vulkan._bitwise_not)
+    assert "_raise" in bn_src and "logical_not" in bn_src
+    assert "-a - 1" not in bn_src
+    assert "_erfcx_cf" in inspect.getsource(mlx_vulkan._erfcx)
+
+
+def test_comparison_bitwise_extras():
+    # PT-AL-h: comparison/bitwise extras — ge/le aliases plus every
+    # in-place comparison and logical variant, isneginf/isposinf, and
+    # the bitwise not/shift/or/xor family. In-place comparison ops cast
+    # the bool result back into the dest dtype like aten (ge_ on a
+    # float tensor writes 1.0/0.0 floats).
+    torch.manual_seed(0)
+    xf = torch.tensor([-1.0, 0.0, 0.5, 2.0, 1e6])
+    yf = torch.tensor([-1.0, 0.5, 0.5, -2.0, 1e5])
+    xi = torch.tensor([0b1100, 0b1010, 7, -3], dtype=torch.int32)
+    yi = torch.tensor([0b1010, 0b1100, 2, 1], dtype=torch.int32)
+    xb = torch.tensor([True, False, True, False])
+    yb = torch.tensor([True, True, False, False])
+    xe = torch.tensor([float("-inf"), -1.0, 0.0,
+                       float("nan"), float("inf")])
+    cases = [
+        (torch.ops.aten.greater_equal.Tensor, (xf, yf), {}, "greater_equal"),
+        (torch.ops.aten.greater_equal.Tensor, (xi, yi), {}, "greater_equal"),
+        (torch.ops.aten.less_equal.Tensor, (xf, yf), {}, "less_equal"),
+        (torch.ops.aten.less_equal.Tensor, (xi, yi), {}, "less_equal"),
+        (torch.ops.aten.logical_xor.default, (xb, yb), {}, "logical_xor"),
+        (torch.ops.aten.logical_xor.default, (xf, yf), {}, "logical_xor"),
+        (torch.ops.aten.isneginf.default, (xe,), {}, "isneginf"),
+        (torch.ops.aten.isposinf.default, (xe,), {}, "isposinf"),
+        (torch.ops.aten.bitwise_not.default, (xi,), {}, "bitwise_not"),
+        (torch.ops.aten.bitwise_not.default, (xb,), {}, "bitwise_not"),
+        (torch.ops.aten.bitwise_not_.default, (xi,), {}, "bitwise_not_"),
+        (torch.ops.aten.bitwise_left_shift.Tensor, (xi, yi), {},
+         "bitwise_left_shift"),
+        (torch.ops.aten.bitwise_left_shift_.Tensor, (xi, yi), {},
+         "bitwise_left_shift_"),
+        (torch.ops.aten.bitwise_right_shift.Tensor, (xi, yi), {},
+         "bitwise_right_shift"),
+        (torch.ops.aten.bitwise_right_shift_.Tensor, (xi, yi), {},
+         "bitwise_right_shift_"),
+        (torch.ops.aten.bitwise_or_.Tensor, (xi, yi), {}, "bitwise_or_"),
+        (torch.ops.aten.bitwise_xor_.Tensor, (xi, yi), {}, "bitwise_xor_"),
+        # in-place comparisons: bool dest keeps bool, float dest gets
+        # the bool result cast back like aten
+        (torch.ops.aten.ge_.Tensor, (xb, yb), {}, "ge_"),
+        (torch.ops.aten.ge_.Tensor, (xf.clone(), yf), {}, "ge_"),
+        (torch.ops.aten.le_.Tensor, (xb, yb), {}, "le_"),
+        (torch.ops.aten.gt_.Tensor, (xb, yb), {}, "gt_"),
+        (torch.ops.aten.lt_.Tensor, (xb, yb), {}, "lt_"),
+        (torch.ops.aten.eq_.Tensor, (xb, yb), {}, "eq_"),
+        (torch.ops.aten.not_equal_.Tensor, (xb, yb), {}, "not_equal_"),
+        (torch.ops.aten.greater_.Tensor, (xb, yb), {}, "greater_"),
+        (torch.ops.aten.less_.Tensor, (xb, yb), {}, "less_"),
+        (torch.ops.aten.greater_equal_.Tensor, (xb, yb), {},
+         "greater_equal_"),
+        (torch.ops.aten.less_equal_.Tensor, (xb, yb), {},
+         "less_equal_"),
+        (torch.ops.aten.logical_xor_.default, (xb, yb), {},
+         "logical_xor_"),
+        (torch.ops.aten.logical_and_.default, (xb, yb), {},
+         "logical_and_"),
+        (torch.ops.aten.logical_and_.default, (xf.clone(), yf), {},
+         "logical_and_"),
+        (torch.ops.aten.logical_or_.default, (xb, yb), {},
+         "logical_or_"),
+        (torch.ops.aten.logical_not_.default, (xb,), {}, "logical_not_"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        assert torch.equal(got, ref) or np.allclose(
+            got.float().numpy(), ref.float().numpy(), atol=1e-5), (
+            str(target), got, ref)
+    print("test_comparison_bitwise_extras PASS")
+
+
+
+def test_set_extras():
+    # isin / index_reduce(+_) / nansum / dist / to_dense / zero / fill /
+    # trunc-fix family parity vs torch CPU.
+    def run_fx(target, argmask, kwargs, *ins):
+        # argmask: None marks a placeholder slot fed by the next tensor
+        # in ins; any other entry is a literal positional arg.
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        it = iter(phs)
+        cargs = tuple(next(it) if m is None else m for m in argmask)
+        n = g.call_function(target, cargs, dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*[a.clone() for a in ins])
+        assert stats["cpu"] == [], (stats, str(target))
+        it2 = iter([a.clone() for a in ins])
+        rargs = tuple(next(it2) if m is None else m for m in argmask)
+        ref = target(*rargs, **kwargs)
+        got = torch.as_tensor(out)
+        assert got.shape == ref.shape, (str(target), got.shape, ref.shape)
+        assert np.allclose(got.float().numpy(), ref.float().numpy(),
+                           atol=1e-5, equal_nan=True), (str(target), got, ref)
+
+    A = torch.ops.aten
+    x = torch.randn(3, 4)
+    run_fx(A.isin.Tensor_Tensor, (None, None), {}, torch.arange(6).reshape(2, 3),
+           torch.tensor([1, 5, 7]))
+    run_fx(A.isin.Tensor_Tensor, (None, None), {"invert": True},
+           torch.arange(6).reshape(2, 3), torch.tensor([1, 5, 7]))
+    run_fx(A.isin.Tensor_Scalar, (None, 0.5), {}, x)
+    run_fx(A.isin.Scalar_Tensor, (3.0, None), {}, torch.tensor([1.0, 3.0]))
+
+    for red in ("prod", "mean", "amax", "amin"):
+        for inc in (True, False):
+            idx = torch.tensor([0, 2, 2, 0])
+            run_fx(A.index_reduce.default, (None, 1, None, None, red),
+                   {"include_self": inc}, x, idx, torch.randn(3, 4))
+            run_fx(A.index_reduce_.default, (None, 0, None, None, red),
+                   {"include_self": inc}, x, torch.tensor([1, 1, 0]),
+                   torch.randn(3, 4))
+
+    # int64 legs: torch keeps the dtype — mean floor-divides, amin/amax
+    # seed touched slots from the dtype bound (not +/-inf).
+    xi = torch.tensor([[10, 20, 30], [40, 50, 60]], dtype=torch.int64)
+    si = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int64)
+    zi = torch.tensor([[-10, -20, -30], [-40, -50, -60]], dtype=torch.int64)
+    wi = torch.tensor([[-1, -2, -3], [-5, -5, -5]], dtype=torch.int64)
+    for inc in (True, False):
+        run_fx(A.index_reduce.default, (None, 0, None, None, "mean"),
+               {"include_self": inc}, xi, torch.tensor([0, 0]), si)
+        run_fx(A.index_reduce_.default, (None, 0, None, None, "mean"),
+               {"include_self": inc}, xi, torch.tensor([0, 0]), si)
+    run_fx(A.index_reduce.default, (None, 0, None, None, "mean"),
+           {"include_self": False}, zi, torch.tensor([0, 0]), wi)
+    for red in ("amin", "amax"):
+        run_fx(A.index_reduce.default, (None, 0, None, None, red),
+               {"include_self": False}, xi, torch.tensor([0, 0]), si)
+        run_fx(A.index_reduce_.default, (None, 0, None, None, red),
+               {"include_self": False}, xi, torch.tensor([0, 0]), si)
+    out = mlx_vulkan._index_reduce(xi, 0, torch.tensor([0, 0]), si,
+                                   "mean", True)
+    assert out.dtype == mlx_vulkan.mx.int64, out.dtype
+    ref = xi.index_reduce(0, torch.tensor([0, 0]), si, "mean",
+                          include_self=True)
+    assert np.array_equal(np.array(out), ref.numpy()), (out, ref)
+
+    nanx = torch.tensor([[1.0, float("nan")], [float("nan"), 4.0]])
+    run_fx(A.nansum.default, (None,), {}, nanx)
+    run_fx(A.nansum.default, (None, [1]), {"keepdim": True}, nanx)
+    run_fx(A.dist.default, (None, None), {"p": 2}, x, torch.randn(3, 4))
+    run_fx(A.dist.default, (None, None), {"p": 1.5}, x, torch.randn(3, 4))
+    run_fx(A.dist.default, (None, None), {"p": float("inf")}, x, torch.randn(3, 4))
+    run_fx(A.to_dense.default, (None,), {}, x)
+    run_fx(A.zero.default, (None,), {}, x)
+    run_fx(A.zero_.default, (None,), {}, x)
+    run_fx(A.fill.Scalar, (None, 2.5), {}, x)
+    run_fx(A.fill.Tensor, (None, None), {}, x, torch.tensor(1.5))
+    run_fx(A.fill_.Scalar, (None, -3.0), {}, x)
+    run_fx(A.fill_.Tensor, (None, None), {}, x, torch.tensor(7.0))
+    run_fx(A.trunc.default, (None,), {}, x)
+    run_fx(A.trunc_.default, (None,), {}, x)
+    run_fx(A.fix.default, (None,), {}, x)
+    run_fx(A.fix_.default, (None,), {}, x)
+
+    # in-place writeback must reach later consumers
+    g = torch.fx.Graph()
+    p = g.placeholder("x")
+    g.call_function(A.zero_.default, (p,))
+    m = g.call_function(A.add.Tensor, (p, torch.tensor(3.0)))
+    g.output(m)
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run, stats = mlx_vulkan.make_executor(gm)
+    out = run(torch.randn(4))
+    assert stats["cpu"] == [], stats
+    assert np.allclose(torch.as_tensor(out).numpy(), np.full(4, 3.0))
+    print("test_set_extras PASS")
+
+
 if __name__ == "__main__":
+    test_q71_dtype_guard()
+    test_special_gamma_family()
+    test_forward_losses()
+    test_view_misc_family()
     test_topk()
     test_multinomial()
     test_bincount()
@@ -2970,17 +5774,946 @@ if __name__ == "__main__":
     test_meshgrid()
     test_group_norm()
     test_where_masked_fill()
+    test_write_family_dup_targets()
+    test_mv_addmv()
+    test_xlogy_xlog1py()
+    test_softplus_mish()
+    test_scatter_family()
+    test_elu_selu_celu()
+    test_out_variants()
+    test_log1p_expm1_logaddexp()
+    test_misc_math_extras()
+    test_sign_copysign_extras()
+    test_log_exp_extras()
+    test_logsumexp()
+    test_glu()
+    test_reciprocal_frac()
+    test_frac_reciprocal_rsqrt()
+    test_linalg_norm()
+    test_cosine_similarity()
+    test_pdist_cdist()
+    test_flip_rot90()
+    test_special_gamma_family()
+    test_forward_losses()
+    test_mode()
+    test_kthvalue()
+    test_squeeze_inplace()
+    test_clamp_bounds()
+    test_piecewise_activations()
+    test_special_gamma_family()
+    test_forward_losses()
+    test_activation_forwards()
+    test_comparison_bitwise_extras()
+    print("ALL PASS")
+
+def test_special_stats_residue():
+    # Special-mirror + stats residue: erfcx/log_ndtr swap in asymptotic
+    # branches where the direct product overflows/underflows fp32;
+    # cov centers over the last axis per aten; corrcoef is the
+    # normalized covariance.
+    torch.manual_seed(0)
+    x23 = torch.randn(2, 3)
+    x45 = torch.randn(4, 5)
+    tail = torch.tensor([-40.0, -12.0, -1.0, 0.0, 1.0, 8.5, 10.0])
+    cases = [
+        (torch.ops.aten.erfc.default, (x23,), {}, "erfc"),
+        (torch.ops.aten.special_erf.default, (x23,), {}, "special_erf"),
+        (torch.ops.aten.special_erfc.default, (x23,), {}, "special_erfc"),
+        (torch.ops.aten.special_erfcx.default, (x23,), {}, "special_erfcx"),
+        (torch.ops.aten.special_erfcx.default, (tail,), {}, "special_erfcx"),
+        (torch.ops.aten.special_ndtr.default, (x23,), {}, "special_ndtr"),
+        (torch.ops.aten.special_log_ndtr.default, (x23,), {}, "special_log_ndtr"),
+        (torch.ops.aten.special_log_ndtr.default, (tail[:4],), {}, "special_log_ndtr"),
+        (torch.ops.aten.special_expit.default, (x23,), {}, "special_expit"),
+        (torch.ops.aten.special_entr.default, (x23,), {}, "special_entr"),
+        (torch.ops.aten.special_log1p.default, (x23,), {}, "special_log1p"),
+        (torch.ops.aten.special_round.default, (x23 * 10,), {}, "special_round"),
+        (torch.ops.aten.special_sinc.default, (x23,), {}, "special_sinc"),
+        (torch.ops.aten.chain_matmul.default, ([x23, x45[:3], x45.t()],), {}, "chain_matmul"),
+        (torch.ops.aten.ravel.default, (x23,), {}, "ravel"),
+        (torch.ops.aten.linalg_vander.default, (x23[0],), {}, "linalg_vander"),
+        (torch.ops.aten.linalg_vander.default, (x23[0],), {"N": 5}, "linalg_vander"),
+        (torch.ops.aten.cov.default, (x45,), {}, "cov"),
+        (torch.ops.aten.cov.default, (x45,), {"correction": 0}, "cov"),
+        (torch.ops.aten.corrcoef.default, (x45,), {}, "corrcoef"),
+        (torch.ops.aten.corrcoef.default, (x45[0],), {}, "corrcoef"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() if isinstance(a, torch.Tensor) else a for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s_ for s_ in stats["mlx"]), (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        # erfcx/log_ndtr agree only where fp32 can represent them
+        mask = torch.isfinite(ref)
+        assert torch.equal(torch.isfinite(got), mask), (str(target), kwargs)
+        tol = 2e-2 if fam in ("special_erfcx", "special_log_ndtr") else 1e-4
+        assert np.allclose(got[mask].float().numpy(), ref[mask].float().numpy(), atol=tol, rtol=1e-2), (
+            str(target), kwargs, got, ref)
+    print("test_special_stats_residue PASS")
+
+
+def test_fft_extras():
+    # PT-AL-fft: hermitian transforms compose conj+rfft/irfft with the
+    # {n, 1, sqrt(n)} norm scale; rfft2/irfft2/rfftn/irfftn map direct;
+    # aten::stft never pads (center lives upstream in the wrapper).
+    torch.manual_seed(0)
+    xc = torch.randn(2, 8).to(torch.complex64)
+    xr = torch.randn(2, 8)
+    x33 = torch.randn(2, 6, 5)
+    w = torch.hann_window(8)
+    cases = [
+        (torch.ops.aten.fft_hfft.default, (xc,), {"n": 14}, "fft_hfft"),
+        (torch.ops.aten.fft_hfft.default, (xc,), {}, "fft_hfft"),
+        (torch.ops.aten.fft_hfft.default, (xc,), {"n": 14, "norm": "ortho"}, "fft_hfft"),
+        (torch.ops.aten.fft_hfft.default, (xc,), {"n": 14, "norm": "forward"}, "fft_hfft"),
+        (torch.ops.aten.fft_ihfft.default, (xr,), {}, "fft_ihfft"),
+        (torch.ops.aten.fft_ihfft.default, (xr,), {"norm": "ortho"}, "fft_ihfft"),
+        (torch.ops.aten.fft_ihfft.default, (xr,), {"norm": "forward"}, "fft_ihfft"),
+        (torch.ops.aten.fft_rfft2.default, (x33,), {}, "fft_rfft2"),
+        (torch.ops.aten.fft_rfft2.default, (x33,), {"s": [8, 8]}, "fft_rfft2"),
+        (torch.ops.aten.fft_rfft2.default, (x33,), {"s": [8, 8], "norm": "ortho"}, "fft_rfft2"),
+        (torch.ops.aten.fft_irfft2.default, (torch.randn(2, 6, 4).to(torch.complex64),), {}, "fft_irfft2"),
+        (torch.ops.aten.fft_irfft2.default, (torch.randn(2, 6, 4).to(torch.complex64),), {"s": [6, 6]}, "fft_irfft2"),
+        (torch.ops.aten.fft_rfftn.default, (x33,), {}, "fft_rfftn"),
+        (torch.ops.aten.fft_rfftn.default, (x33,), {"s": [8, 8], "dim": [0, 2]}, "fft_rfftn"),
+        (torch.ops.aten.fft_irfftn.default, (torch.randn(2, 6, 4).to(torch.complex64),), {"s": [6, 6, 6], "dim": [0, 1, 2]}, "fft_irfftn"),
+        (torch.ops.aten.stft.default, (torch.randn(64),), {"n_fft": 16, "hop_length": 4, "win_length": 8, "window": w, "return_complex": True}, "stft"),
+        (torch.ops.aten.stft.default, (torch.randn(64),), {"n_fft": 16, "hop_length": 4, "win_length": 16, "window": torch.hann_window(16), "normalized": True, "return_complex": True}, "stft"),
+        (torch.ops.aten.stft.default, (torch.randn(64),), {"n_fft": 16, "return_complex": False}, "stft"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        wargs = dict(kwargs)
+        extra = [k for k, v in wargs.items() if isinstance(v, torch.Tensor)]
+        for k in extra:
+            wargs[k] = g.placeholder(f"w{k}")
+        n = g.call_function(target, tuple(phs), dict(wargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins, *[kwargs[k] for k in extra])
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        got = np.array(out)
+        rref = ref.resolve_conj().numpy() if ref.is_conj() else ref.numpy()
+        assert np.allclose(got.astype(np.complex128), rref.astype(np.complex128), atol=1e-4), (
+            str(target), kwargs, np.abs(got.astype(np.complex128) - rref.astype(np.complex128)).max())
+    # producer: hann_window (default periodic=True and the .periodic overload)
+    for target, kwargs, fam in [
+        (torch.ops.aten.hann_window.default, {"window_length": 8}, "hann_window"),
+        (torch.ops.aten.hann_window.periodic, {"window_length": 8, "periodic": False}, "hann_window"),
+        (torch.ops.aten.hann_window.periodic, {"window_length": 5, "periodic": True}, "hann_window"),
+    ]:
+        ref = target(**kwargs)
+        g = torch.fx.Graph()
+        n = g.call_function(target, (), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run()
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        assert np.allclose(np.array(out), ref.numpy(), atol=1e-6), (str(target), kwargs)
+    print("test_fft_extras PASS")
+
+def test_complex_extras():
+    # PT-AL-cx: conjugates, real/imag parts, angle via atan2, polar
+    # via m*exp(i*phase), and the two view_as bitcasts via mx.view.
+    torch.manual_seed(0)
+    xc = (torch.randn(3, 4) + 1j * torch.randn(3, 4)).to(torch.complex64)
+    xr = torch.randn(3, 4)
+    cases = [
+        (torch.ops.aten.conj.default, (xc,), {}, "conj"),
+        (torch.ops.aten.conj.default, (xr,), {}, "conj"),
+        (torch.ops.aten.conj_physical.default, (xc,), {}, "conj_physical"),
+        (torch.ops.aten.conj_physical.default, (xr,), {}, "conj_physical"),
+        (torch.ops.aten.real.default, (xc,), {}, "real"),
+        (torch.ops.aten.real.default, (xr,), {}, "real"),
+        (torch.ops.aten.imag.default, (xc,), {}, "imag"),
+        (torch.ops.aten.angle.default, (xc,), {}, "angle"),
+        (torch.ops.aten.angle.default, (xr,), {}, "angle"),
+        (torch.ops.aten.polar.default, (torch.rand(4) + 0.5, torch.randn(4)), {}, "polar"),
+        (torch.ops.aten.view_as_complex.default, (torch.randn(3, 2),), {}, "view_as_complex"),
+        (torch.ops.aten.view_as_complex.default, (torch.randn(2, 5, 2),), {}, "view_as_complex"),
+        (torch.ops.aten.view_as_real.default, (xc,), {}, "view_as_real"),
+        (torch.ops.aten.view_as_real.default, (torch.randn(4).to(torch.complex64),), {}, "view_as_real"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        got = np.array(out)
+        rref = ref.resolve_conj().numpy() if ref.is_conj() else ref.numpy()
+        assert np.allclose(got.astype(np.complex128), rref.astype(np.complex128), atol=1e-5), (
+            str(target), kwargs)
+    print("test_complex_extras PASS")
+
+
+def test_gradient():
+    # Q-71: aten.gradient returns Tensor[] -- uniform scalar spacing or a
+    # per-dim spacing list, dim=int/list/None (=all dims), edge_order 1
+    # (one-sided ends) and 2 (three-point ends). All dims must stay on
+    # mlx with zero CPU fallback.
+    torch.manual_seed(0)
+    x2 = torch.randn(4, 6)
+    x3 = torch.randn(3, 5, 7)
+    cases = [
+        (torch.ops.aten.gradient.array, (x2,), {"dim": [0]}, "gradient"),
+        (torch.ops.aten.gradient.array, (x2,), {"dim": [0, 1]}, "gradient"),
+        (torch.ops.aten.gradient.array, (x2,), {"dim": [0, 1],
+         "edge_order": 2}, "gradient"),
+        (torch.ops.aten.gradient.array, (x3,), {"dim": [0, 1, 2]}, "gradient"),
+        (torch.ops.aten.gradient.scalarint, (x2,),
+         {"spacing": 2.0, "dim": 1}, "gradient"),
+        (torch.ops.aten.gradient.scalarint, (x3,),
+         {"spacing": 0.5, "dim": -1, "edge_order": 2}, "gradient"),
+        (torch.ops.aten.gradient.scalararray, (x2,),
+         {"spacing": 0.25, "dim": [0, 1]}, "gradient"),
+        (torch.ops.aten.gradient.scalarrayint, (x2,),
+         {"spacing": [2.0, 0.5]}, "gradient"),
+        (torch.ops.aten.gradient.scalararray, (x3,),
+         {"spacing": 4.0, "dim": [2, 0], "edge_order": 2}, "gradient"),
+        (torch.ops.aten.gradient.array,
+         (torch.randn(2, 8),), {"dim": [1]}, "gradient"),
+        (torch.ops.aten.gradient.array,
+         (torch.randn(3, 8),), {"dim": [1], "edge_order": 2}, "gradient"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        outs = list(out) if isinstance(out, (list, tuple)) else [out]
+        assert len(outs) == len(ref), (str(target), kwargs, len(ref))
+        for got, want in zip(outs, ref):
+            got = torch.as_tensor(got)
+            assert np.allclose(got.float().numpy(), want.float().numpy(),
+                               atol=1e-5, rtol=1e-5), (
+                str(target), kwargs, got, want)
+    print("test_gradient PASS")
+def test_embedding_bag_misc_family():
+    # PT-AL-eb: _embedding_bag modes, _addmm_activation, _prelu_kernel,
+    # _convolution adapter.
+    torch.manual_seed(0)
+    a = torch.ops.aten
+    w = torch.randn(10, 4)
+    idx = torch.tensor([1, 2, 3, 4, 5])
+    off = torch.tensor([0, 2, 5])
+    b = torch.randn(3, 3); m1 = torch.randn(3, 4); m2 = torch.randn(4, 3)
+    xp = torch.randn(2, 3); pw = torch.randn(3)
+    xin = torch.randn(1, 3, 5, 5); wt = torch.randn(4, 3, 3, 3)
+    cases = [
+        (a._embedding_bag.default, (w, idx, off), {}, "_embedding_bag"),
+        (a._embedding_bag.default, (w, idx, off), {"mode": 1}, "_embedding_bag"),
+        (a._embedding_bag.default, (w, idx, off), {"mode": 2}, "_embedding_bag"),
+        (a._embedding_bag.default, (w, idx, torch.tensor([0, 2])),
+         {"include_last_offset": True}, "_embedding_bag"),
+        (a._embedding_bag.default, (w, idx, off),
+         {"per_sample_weights": torch.rand(5)}, "_embedding_bag"),
+        (a._embedding_bag.default, (w, idx, off), {"padding_idx": 3},
+         "_embedding_bag"),
+        (a._embedding_bag_forward_only.default, (w, idx, off), {"mode": 2},
+         "_embedding_bag_forward_only"),
+        (a._addmm_activation.default, (b, m1, m2),
+         {"use_gelu": True}, "_addmm_activation"),
+        (a._addmm_activation.default, (b, m1, m2),
+         {"use_gelu": False}, "_addmm_activation"),
+        (a._prelu_kernel.default, (xp, pw), {}, "_prelu_kernel"),
+        (a._prelu_kernel_backward.default,
+         (torch.randn(2, 3), xp, pw), {}, "_prelu_kernel_backward"),
+        (a._convolution.default,
+         (xin, wt, None, [1, 1], [0, 0], [1, 1], False, [0, 0], 1,
+          False, False, True, True), {}, "_convolution"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*ins, **kwargs)
+        g = torch.fx.Graph()
+        args, j = [], 0
+        for v in ins:
+            if isinstance(v, torch.Tensor):
+                args.append(g.placeholder(f"p{j}")); j += 1
+            else:
+                args.append(v)
+        n = g.call_function(target, tuple(args), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        t_ins = tuple(t for t in ins if isinstance(t, torch.Tensor))
+        out = run(*t_ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        refs = list(ref) if isinstance(ref, (tuple, list)) else [ref]
+        outs = list(out) if isinstance(out, (tuple, list)) else [out]
+        assert len(outs) == len(refs), (str(target), kwargs)
+        for i, (o, r) in enumerate(zip(outs, refs)):
+            got = torch.as_tensor(np.array(o))
+            assert np.allclose(got.float().numpy(), r.float().numpy(),
+                               atol=1e-5), (str(target), kwargs, i, got, r)
+    print("test_embedding_bag_misc_family PASS")
+
+
+
+
+def test_rsub_tensor():
+    # PT-Q17: aten.rsub.Tensor (tensor - alpha * tensor) through the table.
+    import mlx.core as mx
+
+    a = torch.randn(3, 4)
+    b = torch.randn(3, 4)
+    for alpha in (1.0, 2.5):
+        got = mlx_vulkan.ATEN_TABLE["aten.rsub.Tensor"](
+            mx.array(a), mx.array(b), alpha=alpha)
+        ref = torch.ops.aten.rsub.Tensor(a, b, alpha=alpha)
+        assert np.allclose(_np(got), ref.numpy()), (alpha, _np(got), ref.numpy())
+    print("test_rsub_tensor PASS")
+
+
+def test_index_add():
+    # PT-Q56: aten.index_add - accumulate-add at the matched dim slots;
+    # duplicate indices SUM (not last-write), negative wrap, alpha scales.
+    x = torch.zeros(5, dtype=torch.float32)
+    idx = torch.tensor([1, 3, 1])
+    vals = torch.tensor([1.0, 2.0, 4.0])
+    m = mlx_vulkan.ATEN_TABLE["aten.index_add"](mx.array(x), 0, idx, vals)
+    r = torch.ops.aten.index_add(x, 0, idx, vals)
+    assert np.allclose(_np(m), r.numpy()), (_np(m), r.numpy())
+    assert _np(m)[1] == 5.0 and _np(m)[3] == 2.0, "duplicates must sum"
+    assert _np(m)[0] == 0.0 and _np(m)[2] == 0.0
+    # int64: bit-exact accumulation (order-free for ints)
+    xi = torch.zeros(5, dtype=torch.int64)
+    vi = torch.tensor([10, 20, 40], dtype=torch.int64)
+    mi = mlx_vulkan.ATEN_TABLE["aten.index_add"](mx.array(xi), 0, idx, vi)
+    ri = torch.ops.aten.index_add(xi, 0, idx, vi)
+    assert np.array_equal(_np(mi), ri.numpy()), (_np(mi), ri.numpy())
+    # dim=1 on 2-D, negative wrap, alpha
+    x2 = torch.zeros(2, 3)
+    i2 = torch.tensor([2, 0])
+    s2 = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    m2 = mlx_vulkan.ATEN_TABLE["aten.index_add"](mx.array(x2), 1, i2, s2, alpha=2.0)
+    r2 = torch.ops.aten.index_add(x2, 1, i2, s2, alpha=2.0)
+    assert np.allclose(_np(m2), r2.numpy()), (_np(m2), r2.numpy())
+    assert _np(m2)[0, 2] == 2.0 and _np(m2)[0, 0] == 4.0
+    assert _np(m2)[1, 2] == 6.0 and _np(m2)[1, 0] == 8.0
+    # torch's index_add refuses negative indices (no wrap): defer likewise
+    # (correctly-shaped source so the pin hits the negative path)
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_add"](mx.array(x2), 1,
+                                                torch.tensor([-1]),
+                                                torch.ones(2, 1))
+        raise AssertionError("negative index_add must defer")
+    except NotImplementedError:
+        pass
+    # float index tensors defer (torch requires int32/int64; the int32
+    # cast would silently truncate)
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_add"](mx.array(x), 0,
+                                                torch.tensor([0.9]),
+                                                torch.tensor([1.0]))
+        raise AssertionError("float index must defer")
+    except NotImplementedError:
+        pass
+    # dtype-mismatched source defers (torch requires same scalar type)
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_add"](mx.array(xi), 0, idx,
+                                                torch.ones(3,
+                                                           dtype=torch.float32))
+        raise AssertionError("dtype-mismatched source must defer")
+    except NotImplementedError:
+        pass
+    # int64 accumulation is exact above 2**24 (scatter path, not f32 matmul)
+    big = torch.zeros(5, dtype=torch.int64)
+    vb = torch.tensor([2**25 + 1, 2**25 + 3, 7], dtype=torch.int64)
+    mb = mlx_vulkan.ATEN_TABLE["aten.index_add"](mx.array(big), 0, idx, vb)
+    rb = torch.ops.aten.index_add(big, 0, idx, vb)
+    assert np.array_equal(_np(mb), rb.numpy()), (_np(mb), rb.numpy())
+    # out-of-range refuses (zero CPU fallback on the happy path only)
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_add"](mx.array(x), 0,
+                                                torch.tensor([9]), vals[:1])
+        raise AssertionError("out of range must refuse")
+    except NotImplementedError:
+        pass
+    # functional index_add must not clobber the input placeholder in the
+    # compiled executor (only the _ variant writes back)
+    g = torch.fx.Graph()
+    px = g.placeholder("x")
+    pi = g.placeholder("i")
+    ps = g.placeholder("s")
+    n = g.call_function(torch.ops.aten.index_add.default,
+                        (px, 0, pi, ps))
+    g.output((px, n))
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run, stats = mlx_vulkan.make_executor(gm)
+    tin = torch.zeros(4)
+    outs = run(tin, torch.tensor([1, 2]), torch.tensor([5.0, 7.0]))
+    assert np.array_equal(_np(outs[0]), np.zeros(4)), _np(outs[0])
+    assert np.array_equal(_np(outs[1]),
+                          torch.index_add(tin, 0, torch.tensor([1, 2]),
+                                          torch.tensor([5.0, 7.0])).numpy())
+    print("test_index_add PASS")
+
+
+def test_index_copy():
+    # PT-Q56: aten.index_copy - the dim-scoped assignment; the last-write
+    # slot rule keeps duplicate indices deterministic (torch leaves them
+    # undefined, so the tests use distinct indices).
+    x = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    idx = torch.tensor([1, 0])
+    src = torch.tensor([[10.0, 11.0, 12.0], [20.0, 21.0, 22.0]])
+    m = mlx_vulkan.ATEN_TABLE["aten.index_copy"](mx.array(x), 0, idx, src)
+    r = torch.ops.aten.index_copy(x, 0, idx, src)
+    assert np.array_equal(_np(m), r.numpy()), (_np(m), r.numpy())
+    assert _np(m)[0, 0] == 20.0 and _np(m)[1, 0] == 10.0
+    # dim=1
+    m2 = mlx_vulkan.ATEN_TABLE["aten.index_copy"](mx.array(x), 1,
+                                                  torch.tensor([2]),
+                                                  torch.tensor([[9.0], [8.0]]))
+    r2 = torch.ops.aten.index_copy(x, 1, torch.tensor([2]),
+                                   torch.tensor([[9.0], [8.0]]))
+    assert np.array_equal(_np(m2), r2.numpy()), (_np(m2), r2.numpy())
+    # shape mismatch refuses
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_copy"](mx.array(x), 0, idx,
+                                                 src[:1])
+        raise AssertionError("shape mismatch must refuse")
+    except NotImplementedError:
+        pass
+    print("test_index_copy PASS")
+
+
+def test_index_fill():
+    # PT-Q56: aten.index_fill - broadcast a scalar (or 0-dim tensor) into
+    # the indexed dim slots.
+    x = torch.ones(4, 2)
+    idx = torch.tensor([1, 3])
+    m = mlx_vulkan.ATEN_TABLE["aten.index_fill.int"](mx.array(x), 0, idx, 7.0)
+    r = torch.ops.aten.index_fill(x, 0, idx, 7.0)
+    assert np.array_equal(_np(m), r.numpy()), (_np(m), r.numpy())
+    assert _np(m)[1].tolist() == [7.0, 7.0] and _np(m)[0].tolist() == [1.0, 1.0]
+    # 0-dim tensor value
+    t = torch.tensor(5.0)
+    m2 = mlx_vulkan.ATEN_TABLE["aten.index_fill.int"](mx.array(x), 0, idx, t)
+    r2 = torch.ops.aten.index_fill(x, 0, idx, t)
+    assert np.array_equal(_np(m2), r2.numpy()), (_np(m2), r2.numpy())
+    # dim=1
+    m3 = mlx_vulkan.ATEN_TABLE["aten.index_fill.int"](mx.array(x), 1,
+                                                  torch.tensor([0]), 3.0)
+    r3 = torch.ops.aten.index_fill(x, 1, torch.tensor([0]), 3.0)
+    assert np.array_equal(_np(m3), r3.numpy()), (_np(m3), r3.numpy())
+    # negative wrap
+    m4 = mlx_vulkan.ATEN_TABLE["aten.index_fill.int"](mx.array(x), 0,
+                                                  torch.tensor([-1]), 9.0)
+    r4 = torch.ops.aten.index_fill(x, 0, torch.tensor([3]), 9.0)
+    assert np.array_equal(_np(m4), r4.numpy()), (_np(m4), r4.numpy())
+    print("test_index_fill PASS")
+
+
+def test_index_put():
+    # PT-Q17: aten.index_put accumulate=False; accumulate=True defers to the
+    # executor's torch fallback (no atomic scatter primitive in the backend).
+    import mlx.core as mx
+
+    x = torch.arange(6, dtype=torch.float32)
+    idx = torch.tensor([1, 4])
+    vals = torch.tensor([10.0, 20.0])
+    m1 = mlx_vulkan.ATEN_TABLE["aten.index_put"](mx.array(x), (idx,), vals)
+    r1 = torch.ops.aten.index_put(x, (idx,), vals)
+    assert np.array_equal(_np(m1), r1.numpy()), (_np(m1), r1.numpy())
+    x2 = torch.zeros(3, 5)
+    i0 = torch.tensor([0, 2])
+    i1 = torch.tensor([1, 4])
+    m2 = mlx_vulkan.ATEN_TABLE["aten.index_put"](mx.array(x2), (i0, i1), torch.tensor([9.0, 8.0]))
+    r2 = torch.ops.aten.index_put(x2, (i0, i1), torch.tensor([9.0, 8.0]))
+    assert np.array_equal(_np(m2), r2.numpy()), (_np(m2), r2.numpy())
+    m3 = mlx_vulkan.ATEN_TABLE["aten.index_put"](mx.array(x), (idx,), torch.tensor(7.0))
+    r3 = torch.ops.aten.index_put(x, (idx,), torch.tensor(7.0))
+    assert np.array_equal(_np(m3), r3.numpy()), (_np(m3), r3.numpy())
+    # int64 self with int64 values: exact dtype match, matching torch
+    xi = torch.arange(6, dtype=torch.int64)
+    mi = mlx_vulkan.ATEN_TABLE["aten.index_put"](mx.array(xi), (idx,), torch.tensor([10, 20]))
+    ri = torch.ops.aten.index_put(xi, (torch.tensor([1, 4]),), torch.tensor([10, 20]))
+    assert np.array_equal(_np(mi), ri.numpy()), (_np(mi), ri.numpy())
+    # accumulate=True defers: NotImplementedError -> the executor's torch fallback
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_put"](mx.array(x), (idx,), vals, True)
+        raise AssertionError("accumulate=True must defer, not compute")
+    except NotImplementedError:
+        pass
+    # float index tensor defers (torch refuses non-integral indices; the
+    # int32 cast would silently truncate 0.9 -> 0)
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_put"](
+            mx.array(x), (torch.tensor([0.9]),), torch.tensor([1.0]))
+        raise AssertionError("float index must defer, not compute")
+    except NotImplementedError:
+        pass
+    # float values into an int64 self defers (torch requires dtype match)
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_put"](
+            mx.array(xi), (idx,), torch.tensor([1.5, 2.5]))
+        raise AssertionError("float values into int self must defer")
+    except NotImplementedError:
+        pass
+
+    # duplicate indices keep the last write, not the sum
+    dup = torch.tensor([2, 2, 2])
+    md = mlx_vulkan.ATEN_TABLE["aten.index_put"](
+        mx.array(torch.arange(5, dtype=torch.float32)), (dup,),
+        torch.tensor([1.0, 2.0, 7.0]))
+    rd = torch.ops.aten.index_put(
+        torch.arange(5, dtype=torch.float32), (dup,),
+        torch.tensor([1.0, 2.0, 7.0]))
+    assert np.array_equal(_np(md), rd.numpy()), (_np(md), rd.numpy())
+    # negative indices wrap like torch
+    neg = torch.tensor([-1])
+    mn = mlx_vulkan.ATEN_TABLE["aten.index_put"](
+        mx.array(torch.arange(5, dtype=torch.float32)), (neg,),
+        torch.tensor([9.0]))
+    rn = torch.ops.aten.index_put(
+        torch.arange(5, dtype=torch.float32), (neg,), torch.tensor([9.0]))
+    assert np.array_equal(_np(mn), rn.numpy()), (_np(mn), rn.numpy())
+    # fewer index tensors than dims: every trailing slice updates, and
+    # values broadcast to bshape + the trailing shape
+    i0 = torch.tensor([0, 2])
+    mp = mlx_vulkan.ATEN_TABLE["aten.index_put"](
+        mx.array(torch.zeros(3, 4)), (i0,),
+        torch.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]))
+    rp = torch.ops.aten.index_put(
+        torch.zeros(3, 4), (i0,),
+        torch.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]))
+    assert np.array_equal(_np(mp), rp.numpy()), (_np(mp), rp.numpy())
+    ms = mlx_vulkan.ATEN_TABLE["aten.index_put"](
+        mx.array(torch.zeros(3, 4)), (i0,), torch.tensor(9.0))
+    rs = torch.ops.aten.index_put(
+        torch.zeros(3, 4), (i0,), torch.tensor(9.0))
+    assert np.array_equal(_np(ms), rs.numpy()), (_np(ms), rs.numpy())
+    # out of range defers like accumulate (torch raises IndexError on
+    # the fallback path; a silent drop would be wrong)
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_put"](
+            mx.array(torch.arange(5, dtype=torch.float32)),
+            (torch.tensor([9]),), torch.tensor([1.0]))
+        raise AssertionError("out-of-range must defer, not silently drop")
+    except NotImplementedError:
+        pass
+    # bool index tensors are masks in aten, not 0/1 integers - defer
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_put"](
+            mx.array(torch.arange(5, dtype=torch.float32)),
+            (torch.tensor([True, False, True, False, False]),),
+            torch.tensor([1.0, 1.0]))
+        raise AssertionError("bool mask indices must defer")
+    except NotImplementedError:
+        pass
+    # index_put_ through the executor writes the mutation back
+    g = torch.fx.Graph()
+    pa = g.placeholder("a")
+    n = g.call_function(torch.ops.aten.index_put_.default,
+                        (pa, (torch.tensor([0, 2]),),
+                         torch.tensor([5.0, 6.0])), {})
+    g.output(n)
+    run = mlx_vulkan.make_compiled_executor(
+        torch.fx.GraphModule(torch.nn.Module(), g), dt=mx.float32)
+    o = run(torch.zeros(4))[0]
+    rw = torch.zeros(4)
+    rw.index_put_((torch.tensor([0, 2]),), torch.tensor([5.0, 6.0]))
+    assert np.allclose(_np(o), rw.numpy()), (_np(o), rw.numpy())
+    print("test_index_put PASS")
+def test_linalg_fft_internal_family():
+    # PT-AL-li: internal _linalg_* / _fft_* / _fused_rms_norm wrappers.
+    torch.manual_seed(0)
+    a = torch.ops.aten
+    A = torch.randn(4, 4) + torch.eye(4) * 3
+    B = torch.randn(4, 2)
+    S = torch.randn(4, 4); S = S @ S.T + torch.eye(4) * 4
+    xc = (torch.randn(2, 3) + 1j * torch.randn(2, 3)).to(torch.complex64)
+    xr = torch.randn(2, 4)
+    cx4 = torch.fft.rfft(xr)
+    cases = [
+        (a._linalg_det.default, (A,), {}, "_linalg_det"),
+        (a._linalg_slogdet.default, (A,), {}, "_linalg_slogdet"),
+        (a._linalg_solve_ex.default, (A, B), {}, "_linalg_solve_ex"),
+        (a._linalg_eigh.default, (S,), {}, "_linalg_eigh"),
+        (a._linalg_eigh.default, (S,), {"UPLO": "U"}, "_linalg_eigh"),
+        (a._linalg_eigvals.default, (A,), {}, "_linalg_eigvals"),
+        (a._linalg_svd.default, (torch.randn(4, 3),), {}, "_linalg_svd"),
+        (a._fft_c2c.default, (xc, [0, 1], 0, True), {}, "_fft_c2c"),
+        (a._fft_c2c.default, (xc, [1], 1, True), {}, "_fft_c2c"),
+        (a._fft_c2c.default, (xc, [0, 1], 0, False), {}, "_fft_c2c"),
+        (a._fft_c2c.default, (xc, [0, 1], 2, False), {}, "_fft_c2c"),
+        (a._fft_c2c.default, (xc, [1], 1, False), {}, "_fft_c2c"),
+        (a._fft_r2c.default, (xr, [1], 0, True), {}, "_fft_r2c"),
+        (a._fft_r2c.default, (xr, [1], 0, False), {}, "_fft_r2c"),
+        (a._fft_r2c.default, (xr, [0, 1], 2, True), {}, "_fft_r2c"),
+        (a._fft_c2r.default, (cx4, [1], 0, 4), {}, "_fft_c2r"),
+        (a._fft_c2r.default, (cx4, [1], 2, 4), {}, "_fft_c2r"),
+        (a._fused_rms_norm.default,
+         (xr, [4], torch.randn(4), 1e-5), {}, "_fused_rms_norm"),
+        (a._fused_rms_norm.default,
+         (xr, [4], None, 1e-5), {}, "_fused_rms_norm"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*ins, **kwargs)
+        g = torch.fx.Graph()
+        args, j = [], 0
+        for v in ins:
+            if isinstance(v, torch.Tensor):
+                args.append(g.placeholder(f"p{j}")); j += 1
+            else:
+                args.append(v)
+        n = g.call_function(target, tuple(args), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        t_ins = tuple(t for t in ins if isinstance(t, torch.Tensor))
+        out = run(*t_ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        refs = list(ref) if isinstance(ref, (tuple, list)) else [ref]
+        outs = list(out) if isinstance(out, (tuple, list)) else [out]
+        assert len(outs) == len(refs), (str(target), kwargs)
+        for i, (o, r) in enumerate(zip(outs, refs)):
+            got = torch.as_tensor(np.array(o))
+            if str(target).startswith("aten._linalg_svd"):
+                continue   # U/Vh signs are sign-free; check reconstruct below
+            if str(target).startswith("aten._linalg_eigh") and i == 1:
+                # eigenvector columns are sign-free: check eigenspace
+                v = got.float()
+                w = torch.as_tensor(np.array(outs[0])).float()
+                A_in = ins[0]
+                assert np.allclose(
+                    (A_in @ v).numpy(), (v * w.unsqueeze(0)).numpy(),
+                    atol=1e-4), (kwargs, i)
+                assert np.allclose((v.T @ v).numpy(),
+                                   torch.eye(v.shape[0]).numpy(),
+                                   atol=1e-5)
+                continue
+            assert np.allclose(got.float().numpy(), r.float().numpy(),
+                               atol=1e-5), (str(target), kwargs, i, got, r)
+        if str(target).startswith("aten._linalg_svd"):
+            u = torch.as_tensor(np.array(outs[0])).float()
+            sv = torch.as_tensor(np.array(outs[1])).float()
+            vh = torch.as_tensor(np.array(outs[2])).float()
+            rec = u @ torch.diag_embed(sv) @ vh
+            assert np.allclose(rec.numpy(), ins[0].numpy(), atol=1e-4)
+    print("test_linalg_fft_internal_family PASS")
+
+
+def test_bit_conj_meta():
+    # Bit/conj/meta residue: frexp is bit-level (subnormals pre-scaled by
+    # 2^24), bitwise_not is two's-complement -a-1, mH/conj_physical/
+    # resolve_* are identities for real dtypes, mH swaps the last two dims.
+    torch.manual_seed(0)
+    x23 = torch.randn(2, 3)
+    xi = torch.randint(-100, 100, (2, 4))
+    vals = torch.tensor([0.5, -0.25, 1.0, -2.0, 8.0, 1e-40, -1e-39, 1234.5])
+    infv = torch.tensor([float("inf"), float("-inf"), 1.5, -0.0])
+    cases = [
+        (torch.ops.aten.bitwise_not.default, (xi,), {}, "bitwise_not"),
+        (torch.ops.aten.bitwise_not.default, (xi > 0,), {}, "bitwise_not"),
+        (torch.ops.aten.mH.default, (x23,), {}, "mH"),
+        (torch.ops.aten.positive.default, (x23,), {}, "positive"),
+        (torch.ops.aten.conj.default, (x23,), {}, "conj"),
+        (torch.ops.aten.conj_physical.default, (x23,), {}, "conj_physical"),
+        (torch.ops.aten.resolve_conj.default, (x23,), {}, "resolve_conj"),
+        (torch.ops.aten.resolve_neg.default, (x23,), {}, "resolve_neg"),
+        (torch.ops.aten.isneginf.default, (infv,), {}, "isneginf"),
+        (torch.ops.aten.isposinf.default, (infv,), {}, "isposinf"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*[a.clone() for a in ins], **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s_ for s_ in stats["mlx"]), (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        assert torch.equal(got, ref), (str(target), kwargs, got, ref)
+    # frexp returns the (mantissa, exponent) pair — bit-exact on float32,
+    # including subnormals via the 2^24 pre-scale.
+    for ins in [(vals,), (vals * 1e-30,), (torch.tensor([0.0, -0.0, 1e-38]),)]:
+        ref = torch.ops.aten.frexp.Tensor(*ins)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(torch.ops.aten.frexp.Tensor, tuple(phs), {})
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], stats
+        gm_, ge_ = torch.as_tensor(out[0]), torch.as_tensor(out[1])
+        rm, re = ref
+        assert torch.equal(ge_.to(re.dtype), re), (ge_, re)
+        assert torch.equal(gm_.view(torch.int32), rm.view(torch.int32)), (gm_, rm)
+    print("test_bit_conj_meta PASS")
+
+def test_linalg_residue():
+    # linalg_lu_solve (all left/adjoint combos, batched), linalg_polar,
+    # linalg_matrix_sqrth parity vs torch CPU.
+    def run_fx(target, argmask, kwargs, *ins):
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        it = iter(phs)
+        cargs = tuple(next(it) if m is None else m for m in argmask)
+        n = g.call_function(target, cargs, dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*[a.clone() for a in ins])
+        assert stats["cpu"] == [], (stats, str(target))
+        it2 = iter([a.clone() for a in ins])
+        rargs = tuple(next(it2) if m is None else m for m in argmask)
+        ref = target(*rargs, **kwargs)
+        outs = out if isinstance(out, (tuple, list)) else (out,)
+        refs = ref if isinstance(ref, (tuple, list)) else (ref,)
+        for g_, r_ in zip(outs, refs):
+            got = torch.as_tensor(g_)
+            assert got.shape == r_.shape, (str(target), got.shape, r_.shape)
+            assert np.allclose(got.float().numpy(), r_.float().numpy(),
+                               atol=2e-4), (str(target), got, r_)
+
+    A = torch.ops.aten
+    mat = torch.tensor([[2., 1., 1.], [4., 3., 3.], [8., 7., 9.]])
+    LU, piv = torch.linalg.lu_factor(mat)
+    LU, piv = LU.float(), piv.int()
+    B = torch.randn(3, 2)
+    run_fx(A.linalg_lu_solve.default, (None, None, None), {}, LU, piv, B)
+    run_fx(A.linalg_lu_solve.default, (None, None, None), {"adjoint": True},
+           LU, piv, B)
+    run_fx(A.linalg_lu_solve.default, (None, None, None), {"left": False},
+           LU, piv, torch.randn(2, 3))
+    run_fx(A.linalg_lu_solve.default, (None, None, None),
+           {"left": False, "adjoint": True}, LU, piv, torch.randn(2, 3))
+    LU2, piv2 = torch.linalg.lu_factor(torch.stack([mat, mat * 2]))
+    run_fx(A.linalg_lu_solve.default, (None, None, None), {},
+           LU2.float(), piv2.int(), torch.randn(2, 3, 2))
+
+    run_fx(A.linalg_polar.default, (None,), {}, torch.randn(5, 3))
+    run_fx(A.linalg_polar.default, (None,), {},
+           torch.randn(2, 4, 4) @ torch.randn(4, 4))
+    S = torch.tensor([[4., 1.], [1., 3.]])
+    run_fx(A.linalg_matrix_sqrth.default, (None,), {}, S)
+    run_fx(A.linalg_matrix_sqrth.default, (None,), {},
+           torch.stack([S, S * 2]))
+    print("test_linalg_residue PASS")
+
+def test_fft_residue():
+    # fft_hfft2/hfftn/ihfft2/ihfftn (conj + norm-scale composition) and
+    # istft (mx.fft.istft wrap) parity vs torch CPU.
+    def run_fx(target, argmask, kwargs, *ins):
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        it = iter(phs)
+        cargs = tuple(next(it) if m is None else m for m in argmask)
+        n = g.call_function(target, cargs, dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*[a.clone() for a in ins])
+        assert stats["cpu"] == [], (stats, str(target))
+        it2 = iter([a.clone() for a in ins])
+        rargs = tuple(next(it2) if m is None else m for m in argmask)
+        ref = target(*rargs, **kwargs)
+        got = torch.as_tensor(out)
+        assert got.shape == ref.shape, (str(target), got.shape, ref.shape)
+        gnp = np.array(got, copy=True).astype(np.complex128)
+        rnp = ref.numpy().astype(np.complex128)
+        assert np.allclose(gnp, rnp, atol=1e-4), (str(target), gnp, rnp)
+
+    A = torch.ops.aten
+    hs = torch.randn(3, 5) + 1j * torch.randn(3, 5)  # half-spectrum-ish input
+    for norm in (None, "forward", "ortho", "backward"):
+        run_fx(A.fft_hfft2.default, (None,), {"s": (6, 8), "norm": norm}, hs)
+        run_fx(A.fft_hfft2.default, (None,), {"norm": norm}, hs)
+        run_fx(A.fft_hfftn.default, (None,), {"s": (6, 8), "dim": (0, 1),
+                                              "norm": norm}, hs)
+        run_fx(A.fft_ihfft2.default, (None,), {"s": (6, 8), "norm": norm},
+               torch.randn(3, 4))
+        run_fx(A.fft_ihfftn.default, (None,), {"norm": norm},
+               torch.randn(3, 4))
+
+    w = torch.hann_window(16)
+    spec = torch.stft(torch.randn(400), n_fft=16, hop_length=4,
+                      win_length=16, window=w, center=True,
+                      return_complex=True)
+    for kw in ({}, {"normalized": True}, {"length": 380}):
+        run_fx(A.istft.default, (None, 16, 4, 16, None),
+               {"center": kw.get("center", True),
+                "normalized": kw.get("normalized", False),
+                "length": kw.get("length")}, spec, w)
+    print("test_fft_residue PASS")
+
+
+def test_searchsorted_bucketize():
+    rng = np.random.RandomState(11)
+    sorted_ = np.sort(rng.randn(16).astype(np.float32))
+    s = torch.tensor(sorted_)
+    vals = torch.tensor(rng.randn(24).astype(np.float32))
+
+    def fx_run(target, ins, kw):
+        ref = target(*ins, **kw)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{j}") for j in range(len(ins))]
+        n = g.call_function(target, tuple(phs), kw)
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target))
+        o = torch.as_tensor(out)
+        assert str(o.dtype).split(".")[-1] == str(ref.dtype).split(".")[-1], \
+            (str(target), kw, str(o.dtype), str(ref.dtype))
+        assert np.array_equal(o.numpy(), ref.numpy()), \
+            (str(target), kw, o.numpy()[:12], ref.numpy()[:12])
+
+    # int64/fp32 parity, both sides, both out_int32 settings.
+    for right in (False, True):
+        for o32 in (False, True):
+            fx_run(torch.searchsorted, (s, vals),
+                   {"right": right, "out_int32": o32})
+    # 2-D sorted rows along dim=-1 (batched boundaries).
+    s2 = torch.tensor(np.sort(rng.randn(3, 16).astype(np.float32), axis=1))
+    v2 = torch.tensor(rng.randn(3, 8).astype(np.float32))
+    for right in (False, True):
+        fx_run(torch.searchsorted, (s2, v2), {"right": right})
+    # bucketize: torch.bucketize(v, b, right=R) == searchsorted(b, v, right=R).
+    b = torch.tensor(np.sort(rng.randn(12).astype(np.float32)))
+    for right in (False, True):
+        for o32 in (False, True):
+            fx_run(torch.bucketize, (vals, b),
+                   {"right": right, "out_int32": o32})
+    print("test_searchsorted_bucketize PASS")
+
+
+if __name__ == "__main__":
+    test_q71_dtype_guard()
+    test_topk()
+    test_multinomial()
+    test_bincount()
+    test_bincount_lowering()
+    test_convolution_backward()
+    test_threshold_backward()
+    test_t()
+    test_embedding_dense_backward()
+    test_bn_legit_functional()
+    test_scalar_tensor_factory_lowering()
+    test_arange()
+    test_mul()
+    test_remainder()
+    test_pcache_skips_static_weights()
+    test_compiled_executor_nonarray_outputs()
+    test_gelu_backward()
+    test_activation_backwards()
+    test_tanh_backward()
+    test_comparisons()
+    test_linear()
+    test_dispatch_registered()
+    test_numel()
+    test_slice()
+    test_fft()
+    test_rfft()
+    test_fft2()
+    test_transpose_expand()
+    test_cat_clone()
+    test_sum()
+    test_reductions()
+    test_bitwise_and_()
+    test_arc_trig()
+    test_addcmul_addcdiv()
+    test_sub_div()
+    test_hyperbolic()
+    test_random_family()
+    test_sum_aot_dim_input()
+    test_bmm_matmul()
+    test_blas_accum()
+    test_im2col_col2im()
+    test_meshgrid()
+    test_group_norm()
+    test_where_masked_fill()
     test_mv_addmv()
     test_xlogy_xlog1py()
     test_softplus_mish()
     test_elu_selu_celu()
     test_log1p_expm1_logaddexp()
+    test_trig_extras()
+    test_sign_copysign_extras()
     test_logsumexp()
     test_glu()
     test_reciprocal_frac()
+    test_frac_reciprocal_rsqrt()
     test_linalg_norm()
     test_cosine_similarity()
     test_pdist_cdist()
+    test_flip_rot90()
+    test_complex_extras()
+    test_mode()
+    test_kthvalue()
+    test_squeeze_inplace()
+    test_clamp_bounds()
+    test_piecewise_activations()
+    test_parametric_activations()
+    test_rsub_tensor()
+    test_index_put()
+    test_dir_stack_split()
+    test_fft_extras()
+    test_rsub_tensor()
+    test_index_put()
+    test_index_add()
+    test_index_copy()
+    test_index_fill()
+    test_predicates_sign_compare()
+    test_special_polys()
+    test_inplace_sweep()
+    test_order_stats()
+    test_linalg_extras()
+    test_loss_extras()
+    test_shape_ops_extras()
+    test_upsample()
+    test_view_copy_extras()
+    test_pad_family()
+    test_pixel_onehot()
+    test_scatter_family()
+    test_special_zeta()
+    test_special_stats_residue()
+    test_searchsorted_bucketize()
+    test_reduction_variants()
+    test_gradient()
+    test_nan_inf_sign_family()
+    test_bool_index_defers()
+    test_embedding_bag_misc_family()
+    test_linalg_fft_internal_family()
+    test_bit_conj_meta()
+    test_linalg_residue()
+    test_fft_residue()
+    test_set_extras()
+    test_view_misc_family()
     print("ALL PASS")
+
+
 
 

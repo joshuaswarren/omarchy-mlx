@@ -33,6 +33,11 @@ namespace mlx::core::omarchy {
 // exact, because the name does not distinguish a 24-core M1 Max from a
 // 32-core one and guessing high would step tiles down on a part that
 // never showed it needs them.
+// The G15/G17 entries are the exception G17C started: they match the
+// chip id as a substring, so any binned revision of the part takes the
+// row. Those rows state the top bin and a smaller real part only clears
+// the per-core floor sooner — the same conservative direction the
+// exact-match G14C/G16S rows already accept.
 // The M2 Max name ("Apple M2 Max (G14C B1)") does not distinguish the
 // 30-core from the 38-core part either; our fleet M2 is 38-core
 // (device_info.cpp maps apple,t6021 -> 38 from the device tree). If a
@@ -63,6 +68,22 @@ inline uint32_t apple_gpu_cores(const std::string& device_name) {
     // never compares against the floor at all: the small-M arm of the
     // route was unreachable and the 64-row fill gate was vacuous.
     return 20u;
+  }
+  if (device_name.find("G15G") != std::string::npos) {
+    // Apple M3 (t8122): 10-core GPU per the ane-soc records. The binned
+    // 8-core part clears the per-core floor sooner, the conservative
+    // direction this table already accepts for G14C and G16S.
+    return 10u;
+  }
+  if (device_name.find("G15S") != std::string::npos) {
+    // Apple M3 Pro (t6030): 18-core top bin; a 14-core part clears the
+    // floor sooner, same conservative direction.
+    return 18u;
+  }
+  if (device_name.find("G15C") != std::string::npos) {
+    // Apple M3 Max (t6031/t6034): 40-core top bin; the 30-core variant
+    // clears the floor sooner, same conservative direction.
+    return 40u;
   }
   if (device_name.find("G17C") != std::string::npos) {
     // M5 Max: initial value matching G14C (same Max class) pending calibration on M5
@@ -288,24 +309,48 @@ inline bool qmm_cheap_deq_env() {
   return env != nullptr && env[0] == '1';
 }
 
+// Ragged-M eligibility for the shift-back K64 FullM twins: a prompt whose row
+// count is at least one tile but not a multiple of it (mlx-lm prefills
+// prompt[:-1], so ctx 512 -> M 511 and ctx 2048 -> M 2047) takes the tail-free
+// 103-GPR build with the final row tile shifted back to matrix_m - rows,
+// instead of the a_tail-staged build. Same per-output k chain: bit-exact.
+// MLX_OMARCHY_QMM_SHIFT_FM=0 restores the staged tail build for A/B. Pure.
+inline bool qmm_shift_m_eligible(uint32_t matrix_m, uint32_t rows) {
+  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_SHIFT_FM");
+  if (env != nullptr && env[0] == '0') {
+    return false;
+  }
+  return rows != 0u && matrix_m >= rows && (matrix_m % rows) != 0u;
+}
+
 // Landed G4+LdsPad default, or an env-gated dequant-ratio twin of it.
 // The per-output k chain is unchanged; only staging granularity, the
 // number of rows sharing one W tile, or the nibble->f32 conversion
 // changes. full_m selects the compile-time tail-free build when
 // matrix_m % rows == 0 (keeps GPRs at 103 / 1024 threads per core).
+//
+// shift_m selects the ragged-M twin of the K64 FullM builds (see
+// qmm_shift_m_eligible); it is ignored where no such twin exists.
 inline omarchy::ComputeKernel qmm_g4_pad_ratio_kernel(
     uint32_t rows,
     bool sg4,
     uint32_t step_k,
     bool cheap,
-    bool full_m = false) {
+    bool full_m = false,
+    bool shift_m = false) {
   using K = omarchy::ComputeKernel;
   if (rows == 128u) {
+    if (shift_m) {
+      return K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM;
+    }
     return full_m ? K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM
                   : K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64;
   }
   if (rows == 64u && sg4) {
     if (step_k == 64u) {
+      if (shift_m) {
+        return K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftM;
+      }
       return full_m ? K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullM
                     : K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64;
     }
@@ -389,6 +434,77 @@ inline uint32_t coopmat_tile_rows(
 // build with half the m-groups.
 inline bool qmm_prefill_allow_rows64(bool q4_g64_transpose, bool full_n) {
   return q4_g64_transpose && full_n;
+}
+
+// CMAT16 (16x16x16 fp16-operand) staging variants, DEC-20. Opt-in
+// staging arms of the shipped 32-row K16 kernel on the NVIDIA-class
+// route: MLX_OMARCHY_QMM_CMAT16_ROWS=64|64sg4|128|128sg8 selects the
+// 64-row SG4 (128-lane) or 128-row SG8 (256-lane) tile, and
+// MLX_OMARCHY_QMM_CMAT16_STEPK=32|64 the deeper K dequant staging.
+// Every build keeps the same per-output ascending-k f32 chain and the
+// same fp16 staged values, so the pick never moves output bits; unset
+// or any other value keeps the shipped kernel exactly. Unlike the fp32
+// twins there is no per-part default: stock behavior is the 32-row K16
+// kernel on every device until a variant measures out.
+inline uint32_t qmm_cmat16_rows_requested() {
+  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_CMAT16_ROWS");
+  if (env != nullptr && env[0] != '\0') {
+    const std::string v(env);
+    if (v == "64" || v == "64sg4") {
+      return 64u;
+    }
+    if (v == "128" || v == "128sg8") {
+      return 128u;
+    }
+  }
+  return 32u;
+}
+
+inline uint32_t qmm_cmat16_stepk_requested() {
+  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_CMAT16_STEPK");
+  if (env != nullptr && env[0] != '\0') {
+    const std::string v(env);
+    if (v == "32") {
+      return 32u;
+    }
+    if (v == "64") {
+      return 64u;
+    }
+  }
+  return 16u;
+}
+
+// Workgroup lanes the CMAT16 row tile needs (SG4 = 128, SG8 = 256).
+inline uint32_t qmm_cmat16_lanes(uint32_t rows) {
+  return rows == 128u ? 256u : rows == 64u ? 128u : 64u;
+}
+
+// Shared-memory bytes a CMAT16 build stages: x_s rows*step_k fp16, w_s
+// step_k*32 fp16, and the 2 x 16 x 16 fp32 drain tile. The shipped
+// 32-row K16 build is 4096 bytes (kQmmCoopmat16SharedBytes).
+inline uint32_t qmm_cmat16_shared_bytes(uint32_t rows, uint32_t step_k) {
+  return (rows * step_k + step_k * 32u) * 2u + 2u * 16u * 16u * 4u;
+}
+
+// The CMAT16 build a (rows, step_k) request maps to; the shader guards
+// 64 rows to SG4 and 128 to SG8, so the lane count is implied.
+inline omarchy::ComputeKernel qmm_cmat16_kernel(
+    uint32_t rows,
+    uint32_t step_k) {
+  using K = omarchy::ComputeKernel;
+  if (rows == 128u) {
+    return step_k == 64u ? K::QmmPrefillCoopmat16BF16M128K64
+        : step_k == 32u  ? K::QmmPrefillCoopmat16BF16M128K32
+                         : K::QmmPrefillCoopmat16BF16M128;
+  }
+  if (rows == 64u) {
+    return step_k == 64u ? K::QmmPrefillCoopmat16BF16M64K64
+        : step_k == 32u  ? K::QmmPrefillCoopmat16BF16M64K32
+                         : K::QmmPrefillCoopmat16BF16M64;
+  }
+  return step_k == 64u ? K::QmmPrefillCoopmat16BF16K64
+      : step_k == 32u  ? K::QmmPrefillCoopmat16BF16K32
+                       : K::QmmPrefillCoopmat16BF16;
 }
 
 } // namespace mlx::core::omarchy

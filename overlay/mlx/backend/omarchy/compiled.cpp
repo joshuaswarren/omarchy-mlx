@@ -483,8 +483,9 @@ void eval_compiled_tape(
             encoder.batch_work(),
             omarchy::batch_node_budget(),
             omarchy::batch_work_budget(
-                encoder.device().hardware_capabilities().device_name))) {
-      encoder.commit();
+                encoder.device().hardware_capabilities().device_name,
+                encoder.batch_has_prefill()))) {
+      encoder.commit("compiled_batch_over_budget");
     }
   }
   close_chain();

@@ -127,6 +127,7 @@ int main() {
       "G13G Apple default moves from 2x16 to 2x8w2");
   QmmWideCaps wg256{32u, VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, 256u, 256u};
   QmmWideCaps sg64{64u, VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, 1024u, 1024u};
+  QmmWideCaps sg64p{64u, VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, 1024u, 1024u, true};
 
   fails += check(
       select_qmm_2x8w2("Apple M1 Max (G13C C0)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false),
@@ -160,7 +161,13 @@ int main() {
       "discrete GPU without VRAM activations does not select 2x8w2");
   fails += check(
       !select_qmm_2x8w2("AMD Radeon RX 9070", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, sg64, true),
-      "subgroup-64 device does not select the 32-lane 2x8w2 kernels");
+      "subgroup-64 device without the 32-pin does not select 2x8w2");
+  fails += check(
+      select_qmm_2x8w2("AMD Radeon RX 9070", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, sg64p, true),
+      "subgroup-64 device with the 32-pin admitted selects 2x8w2");
+  fails += check(
+      select_qmm_wide_2x16("AMD Radeon RX 9070", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, sg64p, true),
+      "subgroup-64 device with the 32-pin admitted selects 2x16");
   fails += check(
       !select_qmm_2x8w2("NVIDIA GeForce RTX 5060 Ti", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, no_arith, true),
       "refuses 2x8w2 without subgroup arithmetic");
@@ -188,6 +195,7 @@ int main() {
         {"RTX 5060 Ti", "NVIDIA GeForce RTX 5060 Ti", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, rtx_caps, true, "2x8w2"},
         {"RX 9070 wg256", "AMD Radeon RX 9070", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, wg256, true, "2x8w2"},
         {"RX 9070 sg64", "AMD Radeon RX 9070", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, sg64, true, "2x4"},
+        {"RX 9070 sg64 pinned", "AMD Radeon RX 9070", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, sg64p, true, "2x8w2"},
         {"Apple G13G", "Apple M1 (G13G B1)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false, "2x8w2"},
         {"Apple G13C", "Apple M1 Max (G13C C0)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false, "2x8w2"},
         {"Apple G14C", "Apple M2 Max (G14C C0)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false, "2x8w2"},
@@ -409,22 +417,33 @@ int main() {
         "both staging transfers pending preserves all handles together");
   }
 
-  // Compute-to-compute dispatch barrier: on by default on discrete GPUs only;
+  // Compute-to-compute dispatch barrier: on by default on discrete GPUs and
+  // on G18G (Apple M6, DEC-14 — the no-preamble part where every dispatch
+  // DMAs uniforms at launch; the staged M6 ABBA is the falsifier);
   // MLX_OMARCHY_COMPUTE_BARRIER=0/1 (setting 0/1, unset -1) overrides.
   fails += check(
-      select_compute_barrier(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, -1),
+      select_compute_barrier(
+          "AMD Radeon", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, -1),
       "discrete GPU takes the compute barrier by default");
   fails += check(
-      !select_compute_barrier(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, -1),
-      "integrated (Apple) GPUs keep the full barrier by default");
+      select_compute_barrier(
+          "Apple M6 (G18G)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, -1),
+      "G18G (Apple M6) takes the compute barrier by default");
   fails += check(
-      !select_compute_barrier(VK_PHYSICAL_DEVICE_TYPE_CPU, -1),
+      !select_compute_barrier(
+          "Apple M1 (G13G)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, -1),
+      "other integrated (Apple) GPUs keep the full barrier by default");
+  fails += check(
+      !select_compute_barrier(
+          "llvmpipe", VK_PHYSICAL_DEVICE_TYPE_CPU, -1),
       "software Vulkan keeps the full barrier by default");
   fails += check(
-      !select_compute_barrier(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, 0),
+      !select_compute_barrier(
+          "AMD Radeon", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, 0),
       "MLX_OMARCHY_COMPUTE_BARRIER=0 forces the full barrier");
   fails += check(
-      select_compute_barrier(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, 1),
+      select_compute_barrier(
+          "Apple M1 (G13G)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, 1),
       "MLX_OMARCHY_COMPUTE_BARRIER=1 forces the compute barrier");
 
   // 6. Activation route default: discrete GPUs take the device-local route

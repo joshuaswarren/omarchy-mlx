@@ -18,6 +18,7 @@
 #include "mlx/backend/omarchy/step_timeline.h"
 #include "mlx/backend/omarchy/trace.h"
 #include "mlx/backend/omarchy/gpu_profiler.h"
+#include "kernel_names.h"
 #include "mlx/backend/omarchy/vulkan.h"
 #include "mlx/scheduler.h"
 #include "mlx/utils.h"
@@ -35,6 +36,35 @@ inline VkDeviceSize tracked_range_end(VkDeviceSize offset, VkDeviceSize size) {
   }
   VkDeviceSize end = offset + size;
   return end < offset ? UINT64_MAX : end;
+}
+
+// True once this thread begins TLS teardown. The sentinel in
+// get_command_encoders() is constructed after the per-thread encoder table,
+// so it destructs first and raises this flag: a thread-local encoder's
+// destructor then must not synchronize()/commit() — the recorded batch can
+// reference state TLS teardown already released (observed: SIGSEGV in
+// __memcmpeq inside commit() under __call_tls_dtors on a worker thread's
+// exit). Submitted work drains at vkDestroyDevice; uncommitted recording
+// belongs to a dead thread anyway.
+bool& encoder_thread_exiting() {
+  static thread_local bool exiting = false;
+  return exiting;
+}
+
+struct EncoderExitSentinel {
+  ~EncoderExitSentinel() {
+    encoder_thread_exiting() = true;
+  }
+};
+
+// The byte window a binding contributes to the dependency tracker: the
+// view's own span when binding(array) narrowed it, else the bound
+// descriptor range.
+inline TrackedRange binding_tracked_range(const ComputeBinding& b) {
+  if (b.tracked_end != 0) {
+    return {b.buffer, b.tracked_offset, b.tracked_end};
+  }
+  return {b.buffer, b.offset, tracked_range_end(b.offset, b.range)};
 }
 
 } // namespace
@@ -197,7 +227,10 @@ bool CommandEncoder::compute_barrier() {
     const int setting = std::getenv("MLX_OMARCHY_COMPUTE_BARRIER") == nullptr
         ? -1
         : (env_flag("MLX_OMARCHY_COMPUTE_BARRIER") ? 1 : 0);
-    return select_compute_barrier(omarchy::device().physical_type(), setting);
+    return select_compute_barrier(
+        omarchy::device().capabilities().device_name,
+        omarchy::device().physical_type(),
+        setting);
   }();
   return on;
 }
@@ -228,6 +261,7 @@ void CommandEncoder::record_dispatch_barrier() {
 void CommandEncoder::reset_dependency_tracking() {
   tracker_.clear();
   head_synced_ = false;
+  boundary_forced_ = false;
 }
 
 CommandEncoder::CommandEncoder(Device& device) : device_(device) {
@@ -297,7 +331,7 @@ CommandEncoder::~CommandEncoder() {
   // teardown SIGSEGV, pure-virtual aborts, and Khronos-validation-layer
   // crashes after a watchdog throw. The pools are children of the
   // VkDevice; vkDestroyDevice releases them with it.
-  if (!runtime_alive()) {
+  if (!runtime_alive() || encoder_thread_exiting()) {
     return;
   }
   try {
@@ -489,7 +523,10 @@ void CommandEncoder::upload_device_local_if_needed(
         }
         if (gated_barriers()) {
           TrackedRange wr{vb->buffer, 0, vb->size};
-          if (!head_synced_ || tracker_.needs_barrier({}, {&wr, 1})) {
+          if (boundary_decision(
+                  tracker_, {}, {&wr, 1},
+                  !head_synced_ && boundary_forced_) ==
+              BoundaryDecision::Barrier) {
             record_dependency_barrier();
             trace::counters().barriers_emitted++;
             prof::get().on_barrier(true);
@@ -497,6 +534,8 @@ void CommandEncoder::upload_device_local_if_needed(
             trace::counters().barriers_skipped++;
             prof::get().on_barrier(false);
           }
+          head_synced_ = true;
+          boundary_forced_ = false;
           tracker_.add_write(wr);
         }
         dt.CmdUpdateBuffer(cmd_, vb->buffer, 0, vb->size, vb->host_shadow);
@@ -574,7 +613,10 @@ void CommandEncoder::copy_buffer(
   if (gated_barriers()) {
     TrackedRange read{src, src_offset, tracked_range_end(src_offset, size)};
     TrackedRange write{dst, dst_offset, tracked_range_end(dst_offset, size)};
-    if (!head_synced_ || tracker_.needs_barrier({&read, 1}, {&write, 1})) {
+    if (boundary_decision(
+            tracker_, {&read, 1}, {&write, 1},
+            !head_synced_ && boundary_forced_) ==
+        BoundaryDecision::Barrier) {
       record_dependency_barrier();
       trace::counters().barriers_emitted++;
       prof::get().on_barrier(true);
@@ -582,6 +624,8 @@ void CommandEncoder::copy_buffer(
       trace::counters().barriers_skipped++;
       prof::get().on_barrier(false);
     }
+    head_synced_ = true;
+    boundary_forced_ = false;
     tracker_.add_read(read);
     tracker_.add_write(write);
   }
@@ -627,7 +671,10 @@ void CommandEncoder::fill_buffer(
   }
   if (gated_barriers()) {
     TrackedRange write{dst, offset, tracked_range_end(offset, size)};
-    if (!head_synced_ || tracker_.needs_barrier({}, {&write, 1})) {
+    if (boundary_decision(
+            tracker_, {}, {&write, 1},
+            !head_synced_ && boundary_forced_) ==
+        BoundaryDecision::Barrier) {
       record_dependency_barrier();
       trace::counters().barriers_emitted++;
       prof::get().on_barrier(true);
@@ -635,6 +682,8 @@ void CommandEncoder::fill_buffer(
       trace::counters().barriers_skipped++;
       prof::get().on_barrier(false);
     }
+    head_synced_ = true;
+    boundary_forced_ = false;
     tracker_.add_write(write);
   }
   vk::device_table().CmdFillBuffer(cmd_, dst, offset, size, value);
@@ -1006,6 +1055,20 @@ void CommandEncoder::dispatch_compute_pipeline(
       group_count_y * group_count_z;
   batch_work_ =
       UINT64_MAX - batch_work_ > groups ? batch_work_ + groups : UINT64_MAX;
+  if (!batch_has_prefill_) {
+    static const auto kPrefillKernel = []() {
+      std::array<bool, static_cast<size_t>(ComputeKernel::Count)> table{};
+      for (size_t i = 0; i < table.size(); ++i) {
+        table[i] = is_prefill_work_kernel_name(
+            compute_kernel_name(static_cast<ComputeKernel>(i)));
+      }
+      return table;
+    }();
+    const auto idx = static_cast<size_t>(profile_kernel);
+    if (idx < kPrefillKernel.size() && kPrefillKernel[idx]) {
+      batch_has_prefill_ = true;
+    }
+  }
 
   auto& dt = vk::device_table();
   // Push mode allocates no set: the layout carries PUSH_DESCRIPTOR_BIT,
@@ -1070,9 +1133,7 @@ void CommandEncoder::dispatch_compute_pipeline(
     node.descriptor_set = descriptor_set;
     const auto access = compute.binding_access(pipeline);
     for (size_t i = 0; i < bindings.size(); ++i) {
-      TrackedRange range{bindings[i].buffer,
-                         bindings[i].offset,
-                         tracked_range_end(bindings[i].offset, bindings[i].range)};
+      TrackedRange range = binding_tracked_range(bindings[i]);
       if (((access.read_mask >> i) & 1u) != 0u) {
         node.rd[node.nr++] = range;
       }
@@ -1114,9 +1175,7 @@ void CommandEncoder::dispatch_compute_pipeline(
   if (gated_barriers()) {
     std::array<TrackedRange, kComputeBindingBudget> ranges{};
     for (size_t i = 0; i < bindings.size(); ++i) {
-      ranges[i] = {bindings[i].buffer,
-                   bindings[i].offset,
-                   tracked_range_end(bindings[i].offset, bindings[i].range)};
+      ranges[i] = binding_tracked_range(bindings[i]);
     }
     // Per-binding access reflected from the pipeline's SPIR-V (readonly /
     // writeonly block qualifiers): read-only bindings no longer count as
@@ -1136,8 +1195,10 @@ void CommandEncoder::dispatch_compute_pipeline(
         wr[nw++] = ranges[i];
       }
     }
-    if (!head_synced_ ||
-        tracker_.needs_barrier({rd.data(), nr}, {wr.data(), nw})) {
+    if (boundary_decision(
+            tracker_, {rd.data(), nr}, {wr.data(), nw},
+            !head_synced_ && boundary_forced_) ==
+        BoundaryDecision::Barrier) {
       record_dispatch_barrier();
       trace::counters().barriers_emitted++;
       prof::get().on_barrier(true);
@@ -1146,6 +1207,8 @@ void CommandEncoder::dispatch_compute_pipeline(
       trace::counters().barriers_skipped++;
       prof::get().on_barrier(false);
     }
+    head_synced_ = true;
+    boundary_forced_ = false;
     for (size_t i = 0; i < nr; ++i) {
       tracker_.add_read(rd[i]);
     }
@@ -1362,10 +1425,27 @@ void CommandEncoder::emit_pending() {
     std::fflush(stderr);
   }
 
-  // The batch-head dependency: a freshly begun command buffer records its
-  // first barrier before any command (host writes, allocator flush, the
-  // previous submission's writes), exactly like the tape-order path.
-  const bool head_needs_barrier = !head_synced_;
+  // The batch-head dependency on the carried tracker (M2D-6): only a
+  // wave-0 node has no barrier before it, so it alone decides the
+  // boundary barrier against the carried set (waves 1+ are preceded by
+  // their wave boundary barrier, which orders them after carried work
+  // either way). Disjoint heads ride the submission's in-order wait.
+  bool head_needs_barrier = boundary_forced_;
+  if (!head_synced_ && !head_needs_barrier) {
+    for (size_t i = 0; i < pending_.size(); ++i) {
+      if (levels[i] != 0) {
+        continue;
+      }
+      const auto& node = pending_[i];
+      if (tracker_.needs_barrier(
+              {node.rd.data(), node.nr}, {node.wr.data(), node.nw})) {
+        head_needs_barrier = true;
+        break;
+      }
+    }
+  }
+  head_synced_ = true;
+  boundary_forced_ = false;
   const std::string_view submit_prim = trace::current_prim();
 
   {
@@ -1559,7 +1639,7 @@ void CommandEncoder::emit_pending() {
   pending_.clear();
 }
 
-void CommandEncoder::commit() {
+void CommandEncoder::commit(const char* reason) {
     std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
 
   if (!recording_ && pending_.empty() && wait_semaphores_.empty() &&
@@ -1571,7 +1651,7 @@ void CommandEncoder::commit() {
     return;
   }
   trace::counters().commit_calls_with_work++;
-  submit();
+  submit(reason);
 }
 
 void CommandEncoder::synchronize(const char* reason) {
@@ -1580,7 +1660,7 @@ void CommandEncoder::synchronize(const char* reason) {
       timeline::SubKind::Synchronize,
       encoder_id_,
       static_cast<uint64_t>(node_count_));
-  commit();
+  commit(reason);
   join_last_completion(reason);
 }
 
@@ -1622,7 +1702,7 @@ ComputeBinding CommandEncoder::sdpa_merge_counters(uint32_t heads) {
       vb->buffer, 0u, static_cast<VkDeviceSize>(sdpa_counter_words_) * sizeof(uint32_t), vb};
 }
 
-void CommandEncoder::submit() {
+void CommandEncoder::submit(const char* reason) {
   // The submitting thread may predate Runtime::init (the MLX stream thread).
   raise_cpu_clamp_this_thread();
   // Deferred signals let another thread queue (or this flush commit) wait/
@@ -1915,6 +1995,7 @@ void CommandEncoder::submit() {
       resnorm_ticket_slot_ = -1;
       node_count_ = 0;
       batch_work_ = 0;
+  batch_has_prefill_ = false;
       wait_semaphores_.clear();
       signal_semaphores_.clear();
       completed_handlers_.clear();
@@ -1972,18 +2053,22 @@ void CommandEncoder::submit() {
     trace::counters().vk_submissions++;
     if (env_set("MLX_OMARCHY_TRACE_DISPATCH")) {
       fprintf(stderr,
-              "[rtmod] SUBMIT tid=%lu cv=%lu waits=%lu sigs=%lu cmds=%u\n",
+              "[rtmod] SUBMIT t=%lu tid=%lu cv=%lu waits=%lu sigs=%lu cmds=%u reason=%s\n",
+              (unsigned long)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now().time_since_epoch()).count(),
               (unsigned long)syscall(SYS_gettid),
               (unsigned long)completion_value,
               (unsigned long)wait_sems.size(),
               (unsigned long)signal_values.size(),
-              (unsigned)si.commandBufferCount);
+              (unsigned)si.commandBufferCount,
+              reason);
     }
   }
 
   recording_ = false;
   node_count_ = 0;
   batch_work_ = 0;
+  batch_has_prefill_ = false;
   pending_.clear();
   // Phase-1 records have no consumer yet; bound the vector at the batch
   // boundary like every other per-batch list.
@@ -1992,10 +2077,18 @@ void CommandEncoder::submit() {
   signal_semaphores_.clear();
   completed_handlers_.clear();
   deferred_signals_pending_ = false;
-  // The submission's in-order wait (last_completion_) provides the
-  // cross-submission dependency, so the open batch's unsynced ranges
-  // die here either way.
-  reset_dependency_tracking();
+  // Carry the tracker across the submission boundary (M2D-6, phase 2 of
+  // docs/research/m2d6-boundary-barrier-design.md): the submission's
+  // in-order wait drains the closed batch, so the next head's own ranges
+  // decide the boundary barrier on evidence instead of position. The
+  // access budget bounds the carried table: crossing it clears now and
+  // forces a real barrier at the next head.
+  if (tracker_.tracked_accesses() >= kBoundaryTrackerAccessBudget) {
+    tracker_.clear();
+    boundary_forced_ = true;
+  }
+  head_synced_ = false;
+  transfer_since_barrier_ = false;
   prof::get().on_submit_boundary(submitted, close_t, queue_t0, queue_t1);
   prof::get().on_submit_end(
       this,
@@ -2034,6 +2127,10 @@ std::unordered_map<int, std::shared_ptr<CommandEncoder>>&
 get_command_encoders() {
   static thread_local std::unordered_map<int, std::shared_ptr<CommandEncoder>>
       encoders;
+  // Constructed after `encoders` so it destructs FIRST at thread exit: the
+  // flag it raises tells encoder destructors to skip synchronize()/commit().
+  static thread_local EncoderExitSentinel exit_sentinel;
+  (void)exit_sentinel;
   return encoders;
 }
 
@@ -2079,7 +2176,7 @@ void flush_deferred_signal_encoders() {
   for (auto& weak : pending) {
     std::shared_ptr<CommandEncoder> enc = weak.lock();
     if (enc && enc->deferred_signals_pending()) {
-      enc->commit();
+      enc->commit("deferred_signal_flush");
     }
   }
 }

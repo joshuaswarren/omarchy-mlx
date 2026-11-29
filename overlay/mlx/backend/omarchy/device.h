@@ -1304,13 +1304,19 @@ inline bool gdn_g18g_composed_default(const std::string& device_name) {
 // ctx=2048 3/3 pairs, 0-ULP parity and identical greedy tokens;
 // receipts/2026-11-26-g13c-resnorm-vec.md) and G14C (Apple M2 Max, Qwen3-4B
 // D=2560 paired with R2S10W2VecFast: +5.20% at ctx=512 and +4.59% at ctx=2048
-// on top of the D=2560 ResNormVec4 skip, bit-exact greedy tokens);
+// on top of the D=2560 ResNormVec4 skip, bit-exact greedy tokens). G13G
+// (13-inch M1) ships it paired with qmm_resnorm_d2560_r2s10_default_part:
+// Qwen3-4B ctx=512 +0.32% median-of-medians on a 5-pair interleaved ABBA
+// (3/3 clean pairs +0.46..+1.08% before passive-cooling throttle), Qwen3.8-2B
+// neutral (-0.16%), identical greedy digests on every arm;
+// receipts/2026-11-28-g13g-resnorm.md.
 // MLX_OMARCHY_RESNORM_VEC=1/0 overrides on any qualifying 2x8w2 part. Pure.
 inline bool resnorm_vec_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_VEC")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G13C") != std::string::npos ||
+      device_name.find("G13G") != std::string::npos ||
       device_name.find("G14C") != std::string::npos;
 }
 
@@ -1893,6 +1899,23 @@ inline uint32_t sdpa_online_rope_max_keys(
   return 0u;
 }
 
+// Q-only rope fold into the 64-key value-phase split-K pass 1
+// (sdpa_decode_split_p1v_bk64.comp -DSDPA_QROPE): the query's rope_rms_norm
+// runs inside the attention dispatch, deleting the rope dispatch and the Q
+// round-trip once per layer. Measured NEGATIVE on G14C (M2D-4, 5-pair ABBA
+// Qwen3-4B, bit-identical ids in all cells): -4.24% decode tok/s in the
+// production window (k_len 1025..1088, the band between the online ceiling
+// and the bk64 ceiling), -4.69% at ctx512 forced onto split+bk64, -5.51% at
+// ctx2048 forced onto bk64 — the fold re-ropes the same four query rows in
+// every 64-key block workgroup, and that redundant work costs more than the
+// 36 saved rope dispatches. Default off on every part;
+// MLX_OMARCHY_SDPA_SPLIT_QROPE=0/1 overrides at plan scan time. Pure.
+inline bool sdpa_split_qrope_default(
+    const std::string& /*device_name*/,
+    uint32_t /*k_len*/) {
+  return false;
+}
+
 inline bool sdpa_online_rope_default(
     const std::string& device_name,
     uint32_t k_len,
@@ -2052,6 +2075,18 @@ inline bool gemv_epilogue_only_part(const std::string& device_name) {
 // (gemv_balanced_pair_widths_ok). Pure.
 inline bool gemv_balanced_qkv_part(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos;
+}
+
+// Paired 128-half-workgroup RMSNorm (RMSNorm + RMSNorm fold into
+// FastRmsNormPair128BF16): bit-identical to the two solo dispatches and
+// strictly fewer launches (457 -> 439 dispatches/token on the 2B decode
+// tape), so the only question is launch-vs-work balance. The G14C
+// paired ABBA measured it neutral-to-negative (DEC-29): -0.52%/-0.31%
+// on 2B, +0.20%/-0.05% on 4B — the saved launches were not the
+// bottleneck, so no part defaults it on. Parts admit it via their own
+// ABBA; MLX_OMARCHY_NORM_PAIR128=1/0 overrides on any part. Pure.
+inline bool norm_pair128_default_part(const std::string&) {
+  return false;
 }
 
 // The 128-wide subgroup norm at the fused rope+norm dispatch
