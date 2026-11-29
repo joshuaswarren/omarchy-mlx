@@ -1493,6 +1493,12 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4ResNormBF16R2S19W2VecUpFast,
   QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M,
   QmmVecQ4ResNormVec4BF16R2S31W2FastD4096T512,
+  // M2D-3: 64-thread two-elements-per-thread rope+norm pair build for
+  // D <= 128 rows (the decode 4B shape). Word-granular IO drops the scalar
+  // half-word selects, the tree starts at stride 64 with the same
+  // association, and a shared per-position cos/sin table replaces the
+  // per-head recompute. Appended to keep profile kernel ids stable.
+  FastRopeNormPairBF16W64,
   Count,
 };
 
