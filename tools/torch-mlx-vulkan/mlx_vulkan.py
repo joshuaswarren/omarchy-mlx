@@ -3791,6 +3791,15 @@ def _glu(a, dim=-1):
     lo, hi = mx.split(f, 2, axis=dim % a.ndim)
     return (lo * mx.sigmoid(hi)).astype(a.dtype)
 
+def _rrelu(a, lower=0.125, upper=1.0 / 3.0, training=False, generator=None):
+    # aten.rrelu in eval mode is leaky_relu at the mean of [lower, upper].
+    # training samples a per-element slope from a generator, which has no
+    # deterministic lowering here.
+    if training:
+        return _raise("rrelu training")
+    return _lrelu(a, (lower + upper) / 2.0)
+
+
 def _dir_stack(t, kind):
     # aten.hstack/vstack/dstack/column_stack/row_stack take Tensor[] and
     # concatenate on a fixed axis with promotion: vstack pads 1-D inputs to
@@ -7116,6 +7125,8 @@ _FUNC_SPECS = {
     "vsplit": lambda a, ios: _dir_split(a, ios, "vsplit"),
     "dsplit": lambda a, ios: _dir_split(a, ios, "dsplit"),
     "unflatten": _unflatten,
+    "rrelu": _rrelu,
+    "rrelu_": _rrelu,
     # the shape/index extras (Q-64).
     "pixel_shuffle": _pixel_shuffle,
     "pixel_unshuffle": _pixel_unshuffle,
