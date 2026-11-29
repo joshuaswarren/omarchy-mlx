@@ -126,20 +126,27 @@
 #endif
 #define SUBGROUP_ROW_BLOCKS 1u
 #elif TILE_ROWS == 64
-#ifdef SG4
-#define SUBGROUP_ROW_BLOCKS 1u
-#else
+#ifdef CMAT16
+// 64-lane plain build, 2 subgroups: 4 MAT-16 row blocks / 2 subgroups.
 #define SUBGROUP_ROW_BLOCKS 2u
-#endif
-#elif TILE_ROWS == 128
-#ifdef SG8
-#define SUBGROUP_ROW_BLOCKS 1u
 #else
+// Shipped MAT-8 kernels keep main's per-subgroup blocks.
 #ifdef SG4
 #define SUBGROUP_ROW_BLOCKS 2u
 #else
 #define SUBGROUP_ROW_BLOCKS 4u
 #endif
+#endif
+#elif TILE_ROWS == 128
+#ifndef SG8
+#error "TILE_ROWS == 128 requires SG8"
+#endif
+#ifdef CMAT16
+// 8 subgroups each own 16 rows: 1 MAT-16 block.
+#define SUBGROUP_ROW_BLOCKS 1u
+#else
+// Shipped MAT-8 SG8 kernel keeps main's 2 blocks per subgroup.
+#define SUBGROUP_ROW_BLOCKS 2u
 #endif
 #else
 #error "TILE_ROWS must be 128, 64, 32 or 16"
@@ -198,7 +205,7 @@ const uint CHUNK_K = 64u;
 #if defined(SG8) && defined(CMAT16) && STEP_K != 64
 #error "CMAT16 SG8 ships the STEP_K 64 dequant ladder only"
 #endif
-#if defined(SG8) && defined(CMAT16)
+#ifdef CMAT16
 const uint MAT = 16u;
 #else
 const uint MAT = 8u;
