@@ -1015,14 +1015,15 @@ inline bool qmm_resnorm_d4096_midsb_default_part(
 // yields 128 WGs (4.00 exact waves on 32 cores, -20% x reads & ticket atomics)
 // and an exact 1-uvec4/thread zero-shmem RMSNorm epilogue for D=2560 (n_v4=320)
 // with zero sv1/wv1 tail registers.
-// Default on G13C, G13G and G14C; MLX_OMARCHY_RESNORM_D2560_R2S10=0/1
+// Default on G13C, G13G, G14C, and G18G; MLX_OMARCHY_RESNORM_D2560_R2S10=0/1
 // overrides. G13G (13-inch M1) measured on Qwen3-4B 4-bit decode
 // DEFER_TOKENS=0 ctx=512, 5-pair interleaved ABBA on one wheel with the
 // env pair (MLX_OMARCHY_RESNORM_VEC=1 + MLX_OMARCHY_RESNORM_D2560_R2S10=1)
 // vs both unset: +0.32% median-of-medians (3/3 clean pairs +0.46..+1.08%
 // before passive-cooling throttle cut the window; 2x8w2 vs 2x16 +1.09% on
 // Qwen3.8-2B, +0.00% on Qwen3-4B), identical greedy token digests on every
-// arm; receipts/2026-11-28-g13g-resnorm.md. Pure.
+// arm; receipts/2026-11-28-g13g-resnorm.md. G18G measured in the M6 2B/9B
+// fast-decode ABBA, receipts/2026-11-29-g18g-fastdecode. Pure.
 inline bool qmm_resnorm_d2560_r2s10_default_part(
     const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D2560_R2S10")) {
@@ -1030,7 +1031,8 @@ inline bool qmm_resnorm_d2560_r2s10_default_part(
   }
   return device_name.find("G13C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
-      device_name.find("G14C") != std::string::npos;
+      device_name.find("G14C") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos;
 }
 
 // G14C-gated 608-thread (19 subgroups, 38 cols/WG) upfront 8-load D=2560
@@ -1240,24 +1242,28 @@ inline bool resnorm_vec_default_part(const std::string& device_name) {
   }
   return device_name.find("G13C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
-      device_name.find("G14C") != std::string::npos;
+      device_name.find("G14C") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos;
 }
 
 // Fast-tile-only R2S8W2 Q4 decode variants (K % 512 == 0, N % 8 == 0, even
 // w_base): trims unreachable slow-path fallback loops to cut SPIR-V CFG size
-// and AGX register pressure (0-ULP bit-identical). Default on for G13C and
-// G13G; MLX_OMARCHY_QMM_FAST_ONLY=1/0 overrides on any qualifying 2x8w2 part.
+// and AGX register pressure (0-ULP bit-identical). Default on for G13C, G13G,
+// and G18G (receipts/2026-11-29-g18g-fastdecode);
+// MLX_OMARCHY_QMM_FAST_ONLY=1/0 overrides on any qualifying 2x8w2 part.
 // Pure.
 inline bool qmm_fast_only_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_QMM_FAST_ONLY")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G13C") != std::string::npos ||
-      device_name.find("G13G") != std::string::npos;
+      device_name.find("G13G") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos;
 }
 
-// Fast-tile-only upfront Q4 decode variants for Apple M2 Max (G14C) and Apple
-// M1 (G13G): trims unreachable slow-path fallback loops and uses uniform
+// Fast-tile-only upfront Q4 decode variants for Apple M2 Max (G14C), Apple
+// M1 (G13G), and Apple M6 (G18G, receipts/2026-11-29-g18g-fastdecode): trims
+// unreachable slow-path fallback loops and uses uniform
 // sb_delta across Word R2S4W2, lm_head R2S32W2, Multi R2S8W2Upfront, SwiGLU
 // R1S4W2, and ResNormVec4 R2S32W2 (0-ULP bit-identical).
 // Measured on Apple M2 Max (G14C B1, DEFER_TOKENS=0, identical greedy digests):
@@ -1269,7 +1275,8 @@ inline bool qmm_g14c_fast_only_default_part(const std::string& device_name) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G14C") != std::string::npos ||
-      device_name.find("G13G") != std::string::npos;
+      device_name.find("G13G") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos;
 }
 
 // 512-thread upfront fast-tile-only Multi GEMV (R2S16W2, 32 cols/WG) for Apple
@@ -1295,7 +1302,8 @@ inline bool qmm_g14c_multi_r2s16_default_part(const std::string& device_name) {
 // kernel. Default on for G13C (Apple M1 Max, Qwen3-4B 4-bit decode,
 // DEFER_TOKENS=0: #1055 +1.27% / -0.132 ms/tok + #1059 +0.39% / -0.039 ms/tok
 // 5/5 pairs at ctx=512 and +0.36% / -0.040 ms/tok 3/3 pairs at ctx=2048),
-// G13G (Apple M1), and G14C (Apple M2 Max, Qwen3-4B ctx=512 +1.42% over
+// G13G (Apple M1), G18G (Apple M6, receipts/2026-11-29-g18g-fastdecode), and
+// G14C (Apple M2 Max, Qwen3-4B ctx=512 +1.42% over
 // Split-K with sdpa_split_min_keys=768, bit-exact);
 // MLX_OMARCHY_SDPA_G13C_FAST=1/0 overrides on any part. Pure.
 inline bool sdpa_g13c_fast_default_part(const std::string& device_name) {
@@ -1304,19 +1312,22 @@ inline bool sdpa_g13c_fast_default_part(const std::string& device_name) {
   }
   return device_name.find("G13C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
-      device_name.find("G14C") != std::string::npos;
+      device_name.find("G14C") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos;
 }
 
 // G14C-gated HD=256 non-split SdpaOnlineRope fast path (parallel Phase-A
 // sg 16..19 RoPE trig + 2-barrier subgroupShuffleDown K pack via disjoint
 // s_q[256] + single 1/denom epilogue). Bit-identical (0 ULP) to the default
-// HD=256 kernel. Default on strictly for G14C; MLX_OMARCHY_SDPA_HD256_FAST=0/1
+// HD=256 kernel. Default on for G14C and G18G
+// (receipts/2026-11-29-g18g-fastdecode); MLX_OMARCHY_SDPA_HD256_FAST=0/1
 // overrides on any part. Pure.
 inline bool sdpa_g14c_hd256_fast_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_SDPA_HD256_FAST")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G14C") != std::string::npos;
+  return device_name.find("G14C") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos;
 }
 
 // G14C-gated fused GatherDequantBF16 + FastRmsNormAppleBF16 prologue (1 WG,
@@ -1332,7 +1343,8 @@ inline bool prologue_norm_default_part(const std::string& device_name) {
   // above the default arm's median), 4-bit neutral (-0.38 percent), greedy
   // ids bit-identical across all arms.
   return device_name.find("G14C") != std::string::npos ||
-      device_name.find("G13G") != std::string::npos;
+      device_name.find("G13G") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos;
 }
 
 inline bool vocab_tail_chunked_default(const std::string& device_name) {
@@ -1758,6 +1770,11 @@ inline uint32_t sdpa_online_max_keys(
       device_name.find("G13G") != std::string::npos) {
     return head_dim == 128 ? 2304u : 0u;
   }
+  if (device_name.find("G18G") != std::string::npos) {
+    if (head_dim == 128) return 2304u;
+    if (head_dim == 256) return 1024u;
+    return 0u;
+  }
   if (device_name.find("G14C") != std::string::npos) {
     if (head_dim == 128) return 8448u;
     if (head_dim == 256) return 1024u;
@@ -1808,7 +1825,8 @@ inline uint32_t sdpa_online_rope_max_keys(
     if (head_dim == 256 && has_outgate) return 4096u;
     return 0u;
   }
-  if (device_name.find("G13G") != std::string::npos) {
+  if (device_name.find("G13G") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos) {
     if (head_dim == 128) return 2304u;
     if (head_dim == 256 && has_outgate) return 4096u;
   }
@@ -1858,7 +1876,8 @@ inline uint32_t sdpa_online_rope_split_default(
     const std::string& device_name,
     uint32_t heads,
     uint32_t k_len) {
-  if (device_name.find("G13G") != std::string::npos) {
+  if (device_name.find("G13G") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos) {
     return (heads <= 10u && k_len >= 128u) ? 2u : 1u;
   }
   if (device_name.find("G13C") != std::string::npos) {
@@ -1893,7 +1912,8 @@ inline uint32_t sdpa_online_rope_split_default(
 inline bool sdpa_outgate_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
-      device_name.find("G13C") != std::string::npos;
+      device_name.find("G13C") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos;
 }
 
 // Width-256 value-phase pass 1 (shaders/sdpa_decode_split_p1v.comp -DSPLIT_R=4 -DHD=256): the Qwen3.5 and Qwen3.8 full-attention layers. Four query heads per
@@ -2009,6 +2029,7 @@ inline bool norm_apple_128_default_part(
         VK_PHYSICAL_DEVICE_TYPE_OTHER) {
   return device_name.find("G13C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos ||
       physical_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
 }
 
@@ -2081,11 +2102,14 @@ inline bool greedy_prune_enabled(const std::string& device_name) {
 // at ctx 512 (116.595 -> 168.342 tok/s, 5/5, power_off 38 -> 0, bit-exact
 // 2f4697d06db73dba) and +44.42% at ctx 2048 (111.240 -> 160.651 tok/s, 5/5,
 // power_off 55 -> 0, bit-exact 93a61074d50a2788).
+// On G18G (Apple M6) enabled with the fast-decode set,
+// receipts/2026-11-29-g18g-fastdecode.
 // MLX_OMARCHY_GREEDY_WORD=1/0 overrides on any part. Pure.
 inline bool greedy_word_over_staged_part(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
-      device_name.find("G13C") != std::string::npos;
+      device_name.find("G13C") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos;
 }
 
 inline bool greedy_word_preferred(const std::string& device_name) {
