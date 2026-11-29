@@ -22,13 +22,15 @@ sess="tools/q4-bw-bench/out/roof-session-$stamp.txt"
 
 echo "host=$host commit=$commit stamp=$stamp gpu=G18G" | tee "$sess"
 echo "-- device guard (stock ICD) --" | tee -a "$sess"
-vulkaninfo --summary 2>/dev/null | grep -m1 'deviceName' | tee -a "$sess"
-vulkaninfo --summary 2>/dev/null | grep -qm1 'Apple M6' || {
+vksum="$(vulkaninfo --summary 2>/dev/null)"
+vkfull="$(vulkaninfo 2>/dev/null)"
+echo "$vksum" | grep -m1 'deviceName' | tee -a "$sess"
+echo "$vksum" | grep -q 'Apple M6' || {
   echo "FATAL: device guard expected Apple M6 (G18G)" | tee -a "$sess"
   exit 1
 }
-vulkaninfo 2>/dev/null | grep -m1 'subgroupSize' | tee -a "$sess"
-vulkaninfo 2>/dev/null | grep -qm1 'subgroupSize.*= *32' || {
+echo "$vkfull" | grep -m1 'subgroupSize' | tee -a "$sess"
+echo "$vkfull" | grep -q 'subgroupSize.*= *32' || {
   echo "FATAL: subgroupSize is not 32; the production variant would be wrong" | tee -a "$sess"
   exit 1
 }
