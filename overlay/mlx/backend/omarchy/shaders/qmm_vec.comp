@@ -177,6 +177,23 @@ uint16_t bf16_store(float value) {
 #define OUTGATE_XWORDS(x_base) input_x.values[(x_base) / 8u]
 #define OUTGATE_XQUAD(q_idx) input_x.values[q_idx]
 #endif
+#if defined(QMM_XSHARED)
+// DEC-06 x-shared arm (multi W2 fast tile): every slot in the workgroup
+// walks the same x quads, so the baseline issues SLOTS_PER_GROUP
+// redundant L1 fetches of each quad per block. The row is staged once
+// into threadgroup memory (see main) and the loop reads it back.
+// Host-side contract, same family as QMM_FAST_ONLY:
+// matrix_k / 8 <= QMM_XSH_QUADS.
+#ifndef QMM_XSH_QUADS
+#define QMM_XSH_QUADS 1024u
+#endif
+shared uvec4 s_xq[QMM_XSH_QUADS];
+#define Q4_XQ(q) s_xq[q]
+#define Q4_XQ_BASE(xr) 0u
+#else
+#define Q4_XQ(q) OUTGATE_XQUAD(q)
+#define Q4_XQ_BASE(xr) ((xr) >> 3u)
+#endif
 #ifdef QMM_W2
 // uvec2 weight words: the fast tile's adjacent w/w+1 pair rides one load.
 #define WVEC_T uvec2
@@ -1272,7 +1289,7 @@ uint q6_at(uint e, uint c0, uint c1, uint c2) {
     wp[r] = w_base_pair + row_base[r] * pairs_per_row + lane_in_slot; \
     sp[r] = s_base + row_base[r] * groups_per_row + g0; \
   } \
-  uint xp = (x_row >> 3u) + (lane_in_slot << 1u); \
+  uint xp = Q4_XQ_BASE(x_row) + (lane_in_slot << 1u); \
   uint iters = pairs_per_row >> 5u; \
   for (uint wi_ = 0u; wi_ < iters; ++wi_) { \
     precise float dot[ROWS_PER_SLOT]; \
@@ -1283,8 +1300,8 @@ uint q6_at(uint e, uint c0, uint c1, uint c2) {
       wv[r] = W.values[wp[r]]; \
       wp[r] += 32u; \
     } \
-    uvec4 xa = OUTGATE_XQUAD(xp); \
-    uvec4 xb = OUTGATE_XQUAD(xp + 1u); \
+    uvec4 xa = Q4_XQ(xp); \
+    uvec4 xb = Q4_XQ(xp + 1u); \
     xp += 64u; \
     float scale_r[ROWS_PER_SLOT]; \
     float bias_r[ROWS_PER_SLOT]; \
@@ -2311,6 +2328,23 @@ void main() {
   uint s_base = 0u;
   uint b_base = 0u;
   uint x_row = params.lhs_offset;
+#if defined(QMM_XSHARED)
+  // Stage the x row into s_xq before any column/weight branch: every
+  // slot reads the same quads, so this one cooperative pass replaces
+  // SLOTS_PER_GROUP redundant L1 walks of the same data in the k loop.
+  // Uniform by construction (no divergent branch before the barrier).
+  {
+    uint nq = params.matrix_k >> 3u;
+    if (nq <= QMM_XSH_QUADS) {
+      uint xq0 = x_row >> 3u;
+      for (uint q = lane;
+           q < nq; q += uint(SLOTS_PER_GROUP * QMM_LANES)) {
+        s_xq[q] = OUTGATE_XQUAD(xq0 + q);
+      }
+    }
+  }
+  barrier();
+#endif
   precise float acc[ROWS_PER_SLOT];
   float total[ROWS_PER_SLOT];
 #ifndef QMM_VEC_NO_SWIGLU
