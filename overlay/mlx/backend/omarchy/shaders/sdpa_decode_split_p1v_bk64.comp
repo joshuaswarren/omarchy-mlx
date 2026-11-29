@@ -114,6 +114,15 @@ float weight_bf16(uint index) {
   uint bits = ((index & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
   return uintBitsToFloat(bits << 16u);
 }
+uint16_t q_load(uint e) {
+  // Element-indexed read of the uvec4-packed Q rows: the QROPE build
+  // shares this binding with the vectorized fill, which packs 8 bf16
+  // elements per uvec4.
+  uvec4 w = query_data.values[e >> 3u];
+  uint c = (e & 7u) >> 1u;
+  uint word = c == 0u ? w.x : c == 1u ? w.y : c == 2u ? w.z : w.w;
+  return uint16_t((e & 1u) == 0u ? (word & 0xffffu) : (word >> 16u));
+}
 uint bf16_round_bits(float value) {
   uint bits = floatBitsToUint(value);
   return isnan(value)
@@ -167,8 +176,8 @@ void main() {
     uint head = kv_head * SPLIT_R + (e >> 6u);
     uint row_base = params.lhs_offset + head * params.shape[0];
     uint d = e & 63u;
-    float value0 = rope_bf16(query_data.values[row_base + d * params.shape[3]]);
-    float value1 = rope_bf16(query_data.values[row_base + (d + 64u) * params.shape[3]]);
+    float value0 = rope_bf16(q_load(row_base + d * params.shape[3]));
+    float value1 = rope_bf16(q_load(row_base + (d + 64u) * params.shape[3]));
     precise float sq0 = value0 * value0;
     precise float sq1 = value1 * value1;
     s_red[e] = sq0 + sq1;
@@ -202,8 +211,8 @@ void main() {
       // the rope kernel documents that the carried register lets NIR
       // fold the multiplies into an ffma that drifts one bf16 ULP at
       // the rounding tie line.
-      precise float re0 = rope_bf16(query_data.values[idx0]);
-      precise float re1 = rope_bf16(query_data.values[idx1]);
+      precise float re0 = rope_bf16(q_load(idx0));
+      precise float re1 = rope_bf16(q_load(idx1));
       precise float weight0 = weight_bf16(w_off + d);
       precise float weight1 = weight_bf16(w_off + d + half_dims);
       precise float wn0 = weight0 * norm;
@@ -236,7 +245,7 @@ void main() {
     uint pd = d + 2u * half_dims;
     if (pd < D) {
       s_q[r * D + pd] = params.alpha * rope_bf16(
-          query_data.values[row_base + pd * params.shape[3]]);
+          q_load(row_base + pd * params.shape[3]));
     }
   }
   // The e-loop's 64 slots per row only reach pd < 2 * half_dims + 64;
@@ -246,7 +255,7 @@ void main() {
     uint row_base = params.lhs_offset + head * params.shape[0];
     for (uint pd = 2u * half_dims + 64u + t; pd < D; pd += 128u) {
       s_q[r * D + pd] = params.alpha * rope_bf16(
-          query_data.values[row_base + pd * params.shape[3]]);
+          q_load(row_base + pd * params.shape[3]));
     }
   }
   barrier();
