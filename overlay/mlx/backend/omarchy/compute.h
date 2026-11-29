@@ -1488,6 +1488,14 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4ResNormBF16R2S19W2VecUpFast,
   QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M,
   QmmVecQ4ResNormVec4BF16R2S31W2FastD4096T512,
+  // Branchless 2-key/4-key blocked online softmax on the HD=256 outgate
+  // kernels (BEY-04): Blk2 for k_len < 1024, Blk4 for k_len >= 1024, on both
+  // the G14C non-split Fast kernel and the G13C/G14C split-K kernel.
+  // Appended to keep profile kernel ids stable.
+  SdpaDecodeOnlineRopeOutgateSg32BF16Hd256FastBlk2,
+  SdpaDecodeOnlineRopeOutgateSg32BF16Hd256FastBlk4,
+  SdpaDecodeOnlineRopeOutgateSg32BF16Hd256SplitBlk2,
+  SdpaDecodeOnlineRopeOutgateSg32BF16Hd256SplitBlk4,
   Count,
 };
 

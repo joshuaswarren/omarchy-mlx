@@ -409,6 +409,10 @@
 #include "sdpa_decode_online_rope_sg32_bf16_hd256.h"
 #include "sdpa_decode_online_rope_outgate_sg32_bf16_hd256.h"
 #include "sdpa_decode_online_rope_outgate_sg32_bf16_hd256_split.h"
+#include "sdpa_decode_online_rope_outgate_sg32_bf16_hd256_fast_blk2.h"
+#include "sdpa_decode_online_rope_outgate_sg32_bf16_hd256_fast_blk4.h"
+#include "sdpa_decode_online_rope_outgate_sg32_bf16_hd256_split_blk2.h"
+#include "sdpa_decode_online_rope_outgate_sg32_bf16_hd256_split_blk4.h"
 #include "sdpa_decode_online_sg32_bf16_hd256.h"
 #include "sdpa_decode_online_sg16_bf16_hd256.h"
 #include "sdpa_decode_online_outgate_sg32_bf16_hd128.h"
@@ -2667,6 +2671,22 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           sdpa_decode_online_rope_outgate_sg32_bf16_hd256_split,
           sdpa_decode_online_rope_outgate_sg32_bf16_hd256_split_size};
+    case ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd256FastBlk2:
+      return {
+          sdpa_decode_online_rope_outgate_sg32_bf16_hd256_fast_blk2,
+          sdpa_decode_online_rope_outgate_sg32_bf16_hd256_fast_blk2_size};
+    case ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd256FastBlk4:
+      return {
+          sdpa_decode_online_rope_outgate_sg32_bf16_hd256_fast_blk4,
+          sdpa_decode_online_rope_outgate_sg32_bf16_hd256_fast_blk4_size};
+    case ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd256SplitBlk2:
+      return {
+          sdpa_decode_online_rope_outgate_sg32_bf16_hd256_split_blk2,
+          sdpa_decode_online_rope_outgate_sg32_bf16_hd256_split_blk2_size};
+    case ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd256SplitBlk4:
+      return {
+          sdpa_decode_online_rope_outgate_sg32_bf16_hd256_split_blk4,
+          sdpa_decode_online_rope_outgate_sg32_bf16_hd256_split_blk4_size};
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2:
       return {
           qmm_vec_q4_resnorm_vec4_bf16_r2s32w2,

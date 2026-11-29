@@ -19936,8 +19936,11 @@ void ScaledDotProductAttention::eval_gpu(
                 binding(split_scratch),
                 encoder.resnorm_ticket_binding()};
             encoder.dispatch_compute(
-                omarchy::ComputeKernel::
-                    SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Split,
+                rp.matrix_k >= 1024u
+                    ? omarchy::ComputeKernel::
+                          SdpaDecodeOnlineRopeOutgateSg32BF16Hd256SplitBlk4
+                    : omarchy::ComputeKernel::
+                          SdpaDecodeOnlineRopeOutgateSg32BF16Hd256SplitBlk2,
                 rb_og_split,
                 rp,
                 rp.matrix_m * split_k);
@@ -19952,8 +19955,11 @@ void ScaledDotProductAttention::eval_gpu(
                     encoder.device().capabilities().device_name);
             const auto og_kernel = is_hd256
                 ? (sdpa_hd256_fast
-                       ? omarchy::ComputeKernel::
-                             SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Fast
+                       ? (rp.matrix_k >= 1024u
+                              ? omarchy::ComputeKernel::
+                                    SdpaDecodeOnlineRopeOutgateSg32BF16Hd256FastBlk4
+                              : omarchy::ComputeKernel::
+                                    SdpaDecodeOnlineRopeOutgateSg32BF16Hd256FastBlk2)
                        : omarchy::ComputeKernel::
                              SdpaDecodeOnlineRopeOutgateSg32BF16Hd256)
                 : (sdpa_g13c
