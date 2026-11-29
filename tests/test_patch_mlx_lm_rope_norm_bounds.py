@@ -714,6 +714,48 @@ class DiscoveryTests(unittest.TestCase):
                 self.assertIn(MOD.MARKER, q12.read_text(encoding="utf-8"))
                 self.assertEqual(decoy_q.read_text(encoding="utf-8"), decoy_before)
 
+    @unittest.skipIf(os.geteuid() == 0, "root bypasses 0o000/0o400 directory permissions")
+    def test_unsearchable_models_dir_000_and_400_skips_to_valid_python3_12(self):
+        for mode in (0o000, 0o400):
+            with self.subTest(mode=oct(mode)), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                venv, q12 = _make_venv(root, venv_name="venv", py_dir="python3.12")
+                bad_models = (
+                    venv
+                    / "lib"
+                    / "python3.11"
+                    / "site-packages"
+                    / "mlx_lm"
+                    / "models"
+                )
+                bad_models.mkdir(parents=True)
+                (bad_models / "qwen3_next.py").write_text(
+                    _make_qwen3_next_source(), encoding="utf-8"
+                )
+                bad_models.chmod(mode)
+                try:
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        rc = MOD.main([str(venv)])
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(buf.getvalue().strip(), f"patched: {q12}")
+                    self.assertIn(MOD.MARKER, q12.read_text(encoding="utf-8"))
+                finally:
+                    bad_models.chmod(0o700)
+
+            # Fail closed loudly on the unsearchable models dir when no valid sibling exists
+            with self.subTest(fail_closed_mode=oct(mode)), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                venv, q11 = _make_venv(root, venv_name="venv", py_dir="python3.11")
+                bad_models = q11.parent
+                bad_models.chmod(mode)
+                try:
+                    with self.assertRaises(SystemExit) as ctx:
+                        MOD.main([str(venv)])
+                    self.assertIn(f"{bad_models}: cannot open directory", str(ctx.exception))
+                finally:
+                    bad_models.chmod(0o700)
+
 
 class BoundedReadTests(unittest.TestCase):
     def test_size_cap_st_size_and_streamed_limit(self):
@@ -1129,14 +1171,39 @@ class CliAndLeakTests(unittest.TestCase):
                 MOD.main([str(venv)])
 
             # Skipped non-traversable candidates before a valid sibling leak zero FDs
-            skip_venv, _ = _make_venv(root, venv_name="skip_venv", py_dir="python3.12")
+            skip_venv, skip_q12 = _make_venv(root, venv_name="skip_venv", py_dir="python3.12")
             (skip_venv / "lib" / "python3").symlink_to(venv / "lib" / "python3.11")
             (skip_venv / "lib" / "python3.11" / "site-packages").mkdir(parents=True)
             (skip_venv / "lib" / "python3.11" / "site-packages" / "mlx_lm").symlink_to(
                 venv / "lib" / "python3.11" / "site-packages" / "mlx_lm"
             )
-            with redirect_stdout(io.StringIO()):
-                MOD.main([str(skip_venv)])
+            skip_buf = io.StringIO()
+            with redirect_stdout(skip_buf):
+                rc = MOD.main([str(skip_venv)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(skip_buf.getvalue().strip(), f"patched: {skip_q12}")
+
+            # Fail-closed multi-hop symlink refusal with no valid sibling leaks zero FDs
+            fail_venv = root / "fail_multihop"
+            (fail_venv / "lib" / "python3.11" / "site-packages").mkdir(parents=True)
+            (fail_venv / "lib" / "python3.11" / "site-packages" / "mlx_lm").symlink_to(
+                venv / "lib" / "python3.11" / "site-packages" / "mlx_lm"
+            )
+            with self.assertRaises(SystemExit) as ctx:
+                MOD.main([str(fail_venv)])
+            self.assertIn("refusing to follow symlink", str(ctx.exception))
+
+            if os.geteuid() != 0:
+                unsearch_venv, unsearch_q = _make_venv(
+                    root, venv_name="unsearch_leak", py_dir="python3.11"
+                )
+                unsearch_q.parent.chmod(0o400)
+                try:
+                    with self.assertRaises(SystemExit) as ctx_u:
+                        MOD.main([str(unsearch_venv)])
+                    self.assertIn("cannot open directory", str(ctx_u.exception))
+                finally:
+                    unsearch_q.parent.chmod(0o700)
 
             # Error paths: missing venv, symlink, invalid syntax, patch_file errors
             with self.assertRaises(SystemExit):

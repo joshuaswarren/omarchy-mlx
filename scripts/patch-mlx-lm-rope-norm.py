@@ -196,6 +196,24 @@ def _open_dir_nofollow(
         ) from exc
 
 
+def _classify_subdir_open_error(
+    parent_fd: int, name: str, display_path: str, exc: OSError
+) -> tuple[None, str | None, bool]:
+    if exc.errno == errno.ENOENT:
+        return None, None, False
+    if exc.errno == errno.ELOOP:
+        return None, f"{display_path}: refusing to follow symlink", True
+    if exc.errno == errno.ENOTDIR:
+        try:
+            st = os.lstat(name, dir_fd=parent_fd)
+        except OSError:
+            st = None
+        if st is not None and stat.S_ISLNK(st.st_mode):
+            return None, f"{display_path}: refusing to follow symlink", True
+        return None, f"{display_path}: not a directory", False
+    return None, f"{display_path}: cannot open directory: {exc}", False
+
+
 def _try_open_subdir(
     parent_fd: int,
     name: str,
@@ -203,65 +221,43 @@ def _try_open_subdir(
     *,
     allow_search_only: bool,
 ) -> tuple[int | None, str | None, bool]:
+    fd: int | None = None
     try:
-        return os.open(name, _DIR_NOFOLLOW_FLAGS, dir_fd=parent_fd), None, False
+        fd = os.open(name, _DIR_NOFOLLOW_FLAGS, dir_fd=parent_fd)
     except OSError as exc:
-        if exc.errno == errno.ENOENT:
-            return None, None, False
-        if exc.errno == errno.ELOOP:
-            return None, f"{display_path}: refusing to follow symlink", True
-        if exc.errno == errno.ENOTDIR:
-            try:
-                st = os.lstat(name, dir_fd=parent_fd)
-            except OSError:
-                st = None
-            if st is not None and stat.S_ISLNK(st.st_mode):
-                return (
-                    None,
-                    f"{display_path}: refusing to follow symlink",
-                    True,
-                )
-            return None, f"{display_path}: not a directory", False
         if allow_search_only and exc.errno == errno.EACCES:
             for alt_name in ("O_SEARCH", "O_PATH"):
                 alt_flag = getattr(os, alt_name, 0)
                 if alt_flag:
                     try:
-                        return (
-                            os.open(
-                                name,
-                                alt_flag | _DIR_NOFOLLOW_BASE_FLAGS,
-                                dir_fd=parent_fd,
-                            ),
-                            None,
-                            False,
+                        fd = os.open(
+                            name,
+                            alt_flag | _DIR_NOFOLLOW_BASE_FLAGS,
+                            dir_fd=parent_fd,
                         )
+                        break
                     except OSError as alt_exc:
-                        if alt_exc.errno == errno.ENOENT:
-                            return None, None, False
-                        if alt_exc.errno == errno.ELOOP:
-                            return (
-                                None,
-                                f"{display_path}: refusing to follow symlink",
-                                True,
+                        if alt_exc.errno in (
+                            errno.ENOENT,
+                            errno.ELOOP,
+                            errno.ENOTDIR,
+                        ):
+                            return _classify_subdir_open_error(
+                                parent_fd, name, display_path, alt_exc
                             )
-                        if alt_exc.errno == errno.ENOTDIR:
-                            try:
-                                st = os.lstat(name, dir_fd=parent_fd)
-                            except OSError:
-                                st = None
-                            if st is not None and stat.S_ISLNK(st.st_mode):
-                                return (
-                                    None,
-                                    f"{display_path}: refusing to follow symlink",
-                                    True,
-                                )
-                            return (
-                                None,
-                                f"{display_path}: not a directory",
-                                False,
-                            )
-        return None, f"{display_path}: cannot open directory: {exc}", False
+        if fd is None:
+            return _classify_subdir_open_error(
+                parent_fd, name, display_path, exc
+            )
+
+    try:
+        os.lstat(".", dir_fd=fd)
+    except OSError as check_exc:
+        _close_fd(fd)
+        if check_exc.errno == errno.ENOENT:
+            return None, None, False
+        return None, f"{display_path}: cannot open directory: {check_exc}", False
+    return fd, None, False
 
 
 def _open_subdir(
@@ -480,6 +476,8 @@ def _open_qwen3_next_target(venv: str) -> Iterator[tuple[int, str, str]]:
     models_fd: int | None = None
     found: tuple[str, str] | None = None
     saw_models_dir = False
+    first_symlink_refusal: str | None = None
+    first_hop_refusal: str | None = None
     try:
         venv_fd = _open_dir_nofollow(
             venv_prefix,
@@ -509,8 +507,6 @@ def _open_qwen3_next_target(venv: str) -> Iterator[tuple[int, str, str]]:
                     (name for name in entries if name.startswith("python3")),
                     key=_py_dir_sort_key,
                 )
-                first_symlink_refusal: str | None = None
-                first_hop_refusal: str | None = None
                 for py_name in py_names:
                     q_path = os.path.join(
                         lib_display,
