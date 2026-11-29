@@ -1078,14 +1078,6 @@ def _digamma(a):
     out = mx.where(a == 0, mx.array(-math.inf), out)
     return mx.where((a < 0) & (a == mx.floor(a)), mx.array(math.nan), out)
 
-def _erfcx(a):
-    # exp(x^2)*erfc(x): direct form underflows once f32 erf saturates
-    # (x ~ 3.9), so large x uses the asymptotic series.
-    a = _mx(a).astype(mx.float32)
-    t2 = 1.0 / (a * a)
-    asymp = (1.0 / (a * math.sqrt(math.pi))) * (
-        1 - t2 * (0.5 - t2 * (0.75 - t2 * (1.875 - t2 * 6.5625))))
-    return mx.where(a >= 3.5, asymp, mx.exp(a * a) * (1.0 - mx.erf(a)))
 
 def _entr(a):
     a = _mx(a)
@@ -5311,11 +5303,9 @@ def _heaviside(a, values):
                    mx.where(f == 0, v, mx.zeros_like(f)))
     return out.astype(a.dtype)
 
-def _frexp(a):
-    # aten.frexp: (mantissa m in (-1,-0.5] U {0} U [0.5,1), int32 exponent e)
-    # with x = m * 2^e. Subnormals are scaled up by 2^25 first so log2 and
-    # the division stay in the normal range.
-    a, f = _opmath_f32(a)
+
+def _frexp_f64(a, f):
+    # Non-f32 fallback: float math stays exact (no f32 subnormal flush).
     ax = mx.abs(f)
     tiny = mx.logical_and(mx.less(ax, 1.1754943508222875e-38),
                           mx.greater(ax, 0))
@@ -6121,19 +6111,37 @@ def _ldl_core(a):
         cols.append(col)
     return mx.stack(cols, axis=-1), mx.stack(ds, axis=-1)
 
+def _frexp(a):
+    # aten.frexp -> (mantissa in [0.5,1), exponent). Bit-level on float32:
+    # e = biased_exp - 126, mantissa bits grafted onto exponent 126.
+    # Subnormals normalize in the integer domain: a float multiply of the
+    # subnormal input flushes to zero, so the top set bit p of the mantissa
+    # field comes from an exact float32 cast (mant < 2^23) instead.
+    a, f = _opmath_f32(a)
+    if f.dtype != mx.float32:
+        return _frexp_f64(a, f)
+    u = f.view(mx.uint32)
+    sign = u // 2147483648
+    ebits = (u // 8388608) % 256
+    mant = u % 8388608
+    sub = (ebits == 0) & (mant != 0)
+    p = ((mant.astype(mx.float32).view(mx.uint32) // 8388608) % 256
+         ).astype(mx.int32) - 127
+    two_p = ((p + 127) * 8388608).astype(mx.uint32).view(mx.float32)
+    mant_low = mant - two_p.astype(mx.uint32)
+    two_sh = ((150 - p) * 8388608).astype(mx.uint32).view(mx.float32)
+    mant_n = (mant_low * two_sh.astype(mx.uint32)) % 8388608
+    mb = (sign * 2147483648 + 1056964608
+          + mx.where(sub, mant_n, mant)).astype(mx.uint32)
+    normal = (ebits > 0) & (ebits < 255)
+    keep = normal | sub
+    e = mx.where(normal, ebits.astype(mx.int32) - 126, p - 148)
+    m = mx.where(keep, mb.view(mx.float32), f)
+    return m.astype(a.dtype), mx.where(keep, e, 0).astype(mx.int32)
+
+
 def _erfc(a):
     return 1.0 - mx.erf(_mx(a))
-
-
-def _erfcx(a):
-    # scaled erfc: exp(x^2) * erfc(x). The direct product overflows for
-    # x > ~9 in fp32, so the right tail switches to the two-term
-    # asymptotic series 1/(x*sqrt(pi)) * (1 - 1/(2x^2)).
-    a = _mx(a)
-    direct = _erfc(a) * mx.exp(a * a)
-    x2 = a * a
-    asym = (1.0 / (a * math.sqrt(math.pi))) * (1.0 - 0.5 / x2)
-    return mx.where(a > 8.0, asym, direct)
 
 
 def _ndtr(a):
@@ -6871,6 +6879,11 @@ _FUNC_SPECS = {
     "allclose": _allclose,
     "nan_to_num": _nan_to_num,
     "nan_to_num_": _nan_to_num,
+    "mH": lambda a: mx.swapaxes(_mx(a), -2, -1),
+    "conj_": lambda a: mx.conj(_mx(a)),
+    "conj_physical_": lambda a: mx.conj(_mx(a)),
+    "resolve_conj": lambda a: _mx(a),
+    "resolve_neg": lambda a: _mx(a),
     "zeros": lambda *a, **k: mx.zeros(_shape_of(a, k), dtype=_q71_dt(k)),
     "zeros_like": lambda a, **k: mx.zeros(a.shape, dtype=_q71_dt(k, _mx(a).dtype)),
     "ones": lambda *a, **k: mx.ones(_shape_of(a, k), dtype=_q71_dt(k)),
