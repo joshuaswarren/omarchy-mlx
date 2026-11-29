@@ -1114,7 +1114,7 @@ def _corrcoef(a):
 def _vander_like(x, N=None):
     x = _mx(x)
     n = x.shape[-1] if N is None else int(N)
-    return mx.power(x.reshape((-1, 1)), mx.arange(n).reshape((1, -1)))
+    return mx.power(x.reshape((-1, 1)), (n - 1 - mx.arange(n)).reshape((1, -1)))
 
 def _gradient_dim(a, d, h, edge_order):
     # Uniform-spacing gradient along dim d: central differences in the

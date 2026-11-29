@@ -1078,14 +1078,6 @@ def _digamma(a):
     out = mx.where(a == 0, mx.array(-math.inf), out)
     return mx.where((a < 0) & (a == mx.floor(a)), mx.array(math.nan), out)
 
-def _erfcx(a):
-    # exp(x^2)*erfc(x): direct form underflows once f32 erf saturates
-    # (x ~ 3.9), so large x uses the asymptotic series.
-    a = _mx(a).astype(mx.float32)
-    t2 = 1.0 / (a * a)
-    asymp = (1.0 / (a * math.sqrt(math.pi))) * (
-        1 - t2 * (0.5 - t2 * (0.75 - t2 * (1.875 - t2 * 6.5625))))
-    return mx.where(a >= 3.5, asymp, mx.exp(a * a) * (1.0 - mx.erf(a)))
 
 def _entr(a):
     a = _mx(a)
@@ -6155,17 +6147,6 @@ def _erfc(a):
     return 1.0 - mx.erf(_mx(a))
 
 
-def _erfcx(a):
-    # scaled erfc: exp(x^2) * erfc(x). The direct product overflows for
-    # x > ~9 in fp32, so the right tail switches to the two-term
-    # asymptotic series 1/(x*sqrt(pi)) * (1 - 1/(2x^2)).
-    a = _mx(a)
-    direct = _erfc(a) * mx.exp(a * a)
-    x2 = a * a
-    asym = (1.0 / (a * math.sqrt(math.pi))) * (1.0 - 0.5 / x2)
-    return mx.where(a > 8.0, asym, direct)
-
-
 def _ndtr(a):
     return 0.5 * (1.0 + mx.erf(_mx(a) / math.sqrt(2.0)))
 
@@ -6220,7 +6201,7 @@ def _corrcoef(a):
 def _vander_like(x, N=None):
     x = _mx(x)
     n = x.shape[-1] if N is None else int(N)
-    return mx.power(x.reshape((-1, 1)), mx.arange(n).reshape((1, -1)))
+    return mx.power(x.reshape((-1, 1)), (n - 1 - mx.arange(n)).reshape((1, -1)))
 def _gradient_dim(a, d, h, edge_order):
     # Uniform-spacing gradient along dim d: central differences in the
     # interior, first-order one-sided ends at edge_order 1, second-order
