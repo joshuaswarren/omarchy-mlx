@@ -1620,5 +1620,50 @@ class TestOmarchyTorchBackend(unittest.TestCase):
 
 
 
+    def test_fft_parity(self):
+        """aten.fft_fft/fft_ifft (PT-AU-a): the complex FFT used in audio
+        models (Parakeet, Whisper) lowered to mx.fft.fft/ifft with the n,
+        dim and norm parameters. Parity vs torch CPU on fp32 (real ->
+        complex) and complex64 inputs."""
+        import mlx.core as mx
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(0)
+        np = __import__("numpy")
+
+        def to_mx(args):
+            return tuple(
+                mx.array(a.numpy()) if isinstance(a, torch.Tensor) else a
+                for a in args)
+
+        xr = torch.randn(2, 8)
+        xc = torch.randn(4) + 1j * torch.randn(4)
+        cases = [
+            ("fft_fft", torch.ops.aten.fft_fft.default, (xr,), {}),
+            ("fft_fft", torch.ops.aten.fft_fft.default, (xr,), {"n": 16}),
+            ("fft_fft", torch.ops.aten.fft_fft.default, (xr,), {"n": 4}),
+            ("fft_fft", torch.ops.aten.fft_fft.default, (xr,), {"dim": 0}),
+            ("fft_fft", torch.ops.aten.fft_fft.default, (xr,),
+             {"norm": "forward"}),
+            ("fft_fft", torch.ops.aten.fft_fft.default, (xr,),
+             {"norm": "ortho"}),
+            ("fft_fft", torch.ops.aten.fft_fft.default, (xc,), {}),
+            ("fft_ifft", torch.ops.aten.fft_ifft.default, (xc,), {}),
+            ("fft_ifft", torch.ops.aten.fft_ifft.default, (xc,), {"n": 8}),
+            ("fft_ifft", torch.ops.aten.fft_ifft.default, (xc,),
+             {"norm": "forward"}),
+            ("fft_ifft", torch.ops.aten.fft_ifft.default, (xc,),
+             {"norm": "ortho"}),
+        ]
+        for name, aten_fn, args, kwargs in cases:
+            ref = aten_fn(*args, **kwargs).numpy()
+            got = np.array(ATEN_TABLE[name](*to_mx(args), **kwargs))
+            self.assertEqual(got.shape, ref.shape, (name, kwargs))
+            self.assertTrue(np.allclose(got, ref, atol=1e-5, rtol=1e-5),
+                            (name, kwargs, got, ref))
+
+
 if __name__ == "__main__":
     unittest.main()
