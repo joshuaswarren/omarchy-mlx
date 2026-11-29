@@ -23,3 +23,26 @@ def mlx_vulkan():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+_QUARANTINE_FILE = Path(__file__).with_name("quarantine.txt")
+
+
+def pytest_collection_modifyitems(items):
+    """Mute quarantined tests to xfail(strict=False) — see quarantine.txt."""
+    if not _QUARANTINE_FILE.exists():
+        return
+    quarantined = {
+        line.strip()
+        for line in _QUARANTINE_FILE.read_text().splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    if not quarantined:
+        return
+    mark = pytest.mark.xfail(
+        reason="quarantined: red twice in 7 days (tests/quarantine.txt)",
+        strict=False,
+    )
+    for item in items:
+        if item.nodeid in quarantined:
+            item.add_marker(mark)
