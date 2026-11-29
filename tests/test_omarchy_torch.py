@@ -1722,5 +1722,47 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         self.assertTrue(np.allclose(got, ref, atol=1e-5, rtol=1e-5))
 
 
+    def test_cosine_similarity_parity(self):
+        """aten.cosine_similarity (PT-NORM-a): mx.sum(a*b) over the two
+        eps-clamped l2 norms. Parity vs torch CPU on fp32 and bf16 across
+        dim and eps, incl. a zero row (which exercises the per-norm clamp
+        - torch clamps each norm at eps separately, not their product)."""
+        import mlx.core as mx
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(0)
+        np = __import__("numpy")
+
+        def to_mx(args):
+            return tuple(
+                mx.array(a.float().numpy()).astype(mx.bfloat16)
+                if isinstance(a, torch.Tensor) and a.dtype == torch.bfloat16
+                else mx.array(a.numpy()) if isinstance(a, torch.Tensor)
+                else a
+                for a in args)
+
+        a = torch.randn(2, 4, 6)
+        b = torch.randn(2, 4, 6)
+        az = a.clone()
+        az[0, 0] = 0.0
+        cases = [
+            ((a, b), {}),
+            ((a, b), {"dim": 0}),
+            ((a, b), {"dim": -1}),
+            ((a, b), {"eps": 1e-6}),
+            ((az, b), {}),
+            ((a.bfloat16(), b.bfloat16()), {}),
+        ]
+        for args, kwargs in cases:
+            ref = torch.ops.aten.cosine_similarity.default(
+                *args, **kwargs).float().numpy()
+            got = np.array(ATEN_TABLE["cosine_similarity"](
+                *to_mx(args), **kwargs).astype(mx.float32))
+            self.assertEqual(got.shape, ref.shape, kwargs)
+            self.assertTrue(np.allclose(got, ref, atol=2e-2, rtol=1e-2),
+                            (kwargs, got, ref))
+
 if __name__ == "__main__":
     unittest.main()

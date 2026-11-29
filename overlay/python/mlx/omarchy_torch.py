@@ -922,6 +922,12 @@ def _frac(a):
     return a - mx.trunc(a)
 
 
+def _l2_clamped(a, dim, eps):
+    # aten.cosine_similarity clamps each l2 norm at eps separately, not
+    # their product (device-checked against torch 2.15 CPU).
+    return mx.maximum(mx.sqrt(mx.sum(mx.square(_mx(a)), axis=dim)), eps)
+
+
 def _linalg_norm(a, ord=None, dim=None, keepdim=False, dtype=None):
     # aten.linalg_norm: mx.linalg.norm shares the vector/matrix
     # ord/axis/keepdims contract (ord=None + axis=None flattens, a
@@ -2043,6 +2049,7 @@ _FUNC_SPECS = {
     # order statistics used in quantile and ranking (PT-PAIR-b)
     "mode": _mode,
     "kthvalue": _kthvalue,
+    "cosine_similarity": lambda x1, x2, dim=1, eps=1e-8: mx.sum(_mx(x1) * _mx(x2), axis=dim) / (_l2_clamped(x1, dim, eps) * _l2_clamped(x2, dim, eps)),
     "rms_norm": lambda a, ns, w=None, eps=None: mx.fast.rms_norm(a, _mx(w) if w is not None else None, eps if eps is not None else 1e-6),
     "embedding": lambda w, idx, *a_, **k_: _mx(w)[_int_index(idx, "aten.embedding")],
     "all": lambda a, dim=None, keepdim=False: mx.all(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim),
