@@ -500,6 +500,39 @@ class TestOmarchyTorchBackend(unittest.TestCase):
                     torch.allclose(got, ref.float(), atol=tol, rtol=tol),
                     (name, dtype, float((got - ref.float()).abs().max())))
 
+    def test_im2col_col2im_parity_direct(self):
+        """PT-IM-a: the explicit im2col path — fp32 parity vs the aten CPU ops
+        across stride/padding/dilation, then col2im round-trip."""
+        import mlx.core as mx
+        import torch
+        import torch.nn.functional as F
+
+        from mlx.omarchy_torch import _col2im, _im2col
+
+        cases = [
+            dict(n=2, c=3, h=7, w=8, kh=3, kw=3, stride=1, padding=0, dilation=1),
+            dict(n=1, c=4, h=9, w=9, kh=2, kw=2, stride=2, padding=1, dilation=1),
+            dict(n=2, c=2, h=10, w=8, kh=3, kw=2, stride=2, padding=2, dilation=2),
+        ]
+        for case in cases:
+            torch.manual_seed(7)
+            x = torch.randn(case["n"], case["c"], case["h"], case["w"], dtype=torch.float32)
+            want = F.unfold(x, (case["kh"], case["kw"]), dilation=case["dilation"],
+                            padding=case["padding"], stride=case["stride"])
+            got = _im2col(mx.array(x.numpy()), (case["kh"], case["kw"]),
+                          dilation=case["dilation"], padding=case["padding"],
+                          stride=case["stride"])
+            self.assertTrue(mx.allclose(got, mx.array(want.numpy()), atol=0, rtol=0),
+                            (case, got.shape))
+            back = _col2im(got, (case["h"], case["w"]), (case["kh"], case["kw"]),
+                           dilation=case["dilation"], padding=case["padding"],
+                           stride=case["stride"])
+            want_back = F.fold(want, (case["h"], case["w"]),
+                               (case["kh"], case["kw"]), dilation=case["dilation"],
+                               padding=case["padding"], stride=case["stride"])
+            self.assertTrue(mx.allclose(back, mx.array(want_back.numpy()), atol=0, rtol=0),
+                            (case, back.shape))
+
     def test_softplus_mish(self):
         """PT-AL-c: aten.softplus (with the threshold edge at the defaults
         and at beta=2/threshold=10) and aten.mish lower in the wheel
@@ -989,6 +1022,53 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         self.assertTrue(
             np.allclose(got, ref.numpy(), atol=1e-5, rtol=1e-5,
                         equal_nan=True))
+
+
+    def test_gradient_parity(self):
+        """Q-71: aten.gradient lowers in the wheel backend -- uniform
+        and per-dim spacing, dim int/list/None, edge_order 1|2, the
+        three-point boundary formulas, and 2-length dims."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(0)
+        x2 = torch.randn(4, 6)
+        x3 = torch.randn(3, 5, 7)
+        x2b = torch.randn(2, 8)
+        cases = [
+            ((x2,), {"dim": [0]}, torch.gradient(x2, dim=(0,))),
+            ((x2,), {"dim": [0, 1]}, torch.gradient(x2, dim=(0, 1))),
+            ((x2,), {"dim": [0, 1], "edge_order": 2},
+             torch.gradient(x2, dim=(0, 1), edge_order=2)),
+            ((x3,), {"dim": [0, 1, 2]},
+             torch.gradient(x3, dim=(0, 1, 2))),
+            ((x2,), {"spacing": 2.0, "dim": 1},
+             torch.gradient(x2, spacing=2.0, dim=(1,))),
+            ((x3,), {"spacing": 0.5, "dim": -1, "edge_order": 2},
+             torch.gradient(x3, spacing=0.5, dim=(-1,), edge_order=2)),
+            ((x2,), {"spacing": [2.0, 0.5]},
+             torch.gradient(x2, spacing=(2.0, 0.5), dim=(0, 1))),
+            ((x3,), {"spacing": 4.0, "dim": [2, 0], "edge_order": 2},
+             torch.gradient(x3, spacing=4.0, dim=(2, 0), edge_order=2)),
+            ((x2b,), {"dim": [1]}, torch.gradient(x2b, dim=(1,))),
+        ]
+        for ins, kw, ref in cases:
+            mins = tuple(
+                mx.array(t.numpy()) if torch.is_tensor(t) else t
+                for t in ins)
+            got = ATEN_TABLE["gradient"](*mins, **kw)
+            got = list(got) if isinstance(got, (list, tuple)) else [got]
+            ref = list(ref) if isinstance(ref, (list, tuple)) else [ref]
+            self.assertEqual(len(got), len(ref))
+            for g_, r_ in zip(got, ref):
+                gt = torch.from_numpy(np.array(g_.astype(mx.float32)))
+                self.assertTrue(
+                    torch.allclose(gt, r_.float(), atol=1e-5, rtol=1e-5),
+                    (kw, float((gt - r_.float()).abs().max())))
+
 
 
 if __name__ == "__main__":
