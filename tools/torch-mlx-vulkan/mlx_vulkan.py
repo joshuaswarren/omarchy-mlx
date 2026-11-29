@@ -5557,11 +5557,14 @@ def _bucketize(v, b, out_int32=False, right=False):
     return count.astype(mx.int32 if out_int32 else mx.int64)
 
 
-def _fft_axes(a, dim):
-    # mx.fft requires explicit axes whenever s is set; torch treats dim=None
-    # as every dim, so name them instead of passing None.
+def _fft_axes(a, dim, s=None):
+    # mx.fft requires explicit axes whenever s is set. torch.fft.fftn
+    # semantics: dim=None + s=None transforms every dim; dim=None with s
+    # given transforms the LAST len(s) dims (torch docs); dim given wins.
     if dim is None:
-        return list(range(a.ndim))
+        if s is None:
+            return None
+        return list(range(a.ndim - len(s), a.ndim))
     return dim if isinstance(dim, list) else list(dim)
 
 
@@ -6880,8 +6883,8 @@ _FUNC_SPECS = {
     "fft_ihfft2": lambda a, s=None, dim=(-2, -1), norm=None: _ihfftn(a, s, dim, norm),
     "fft_ihfftn": _ihfftn,
     "istft": _istft,
-    "fft_fftn": lambda a, s=None, dim=None, norm=None: mx.fft.fftn(_mx(a), s, axes=_fft_axes(_mx(a), dim), norm=norm or "backward"),
-    "fft_ifftn": lambda a, s=None, dim=None, norm=None: mx.fft.ifftn(_mx(a), s, axes=_fft_axes(_mx(a), dim), norm=norm or "backward"),
+    "fft_fftn": lambda a, s=None, dim=None, norm=None: mx.fft.fftn(_mx(a), s, axes=_fft_axes(_mx(a), dim, s), norm=norm or "backward"),
+    "fft_ifftn": lambda a, s=None, dim=None, norm=None: mx.fft.ifftn(_mx(a), s, axes=_fft_axes(_mx(a), dim, s), norm=norm or "backward"),
     "fft_fftshift": lambda a, dim=None: _fft_roll(_mx(a), dim, +1),
     "fft_ifftshift": lambda a, dim=None: _fft_roll(_mx(a), dim, -1),
     "select": lambda a, dim, i: _slice(a, dim, i % a.shape[dim % a.ndim], i % a.shape[dim % a.ndim] + 1, 1)[tuple(0 if d == dim % a.ndim else slice(None) for d in range(a.ndim))],

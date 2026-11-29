@@ -41,6 +41,11 @@ def test_fftn_ifftn():
     ref = torch.fft.fftn(xt, s=(4, 8, 5))
     got = mlx_vulkan.ATEN_TABLE["fft_fftn"](mxin(xt), s=(4, 8, 5))
     check_close(got, ref, "fftn s=(4,8,5)")
+    # s with fewer entries than ndim: torch transforms the LAST len(s) dims
+    ref = torch.fft.fftn(xt, s=(4, 8))
+    got = mlx_vulkan.ATEN_TABLE["fft_fftn"](mxin(xt), s=(4, 8))
+    check_close(got, ref, "fftn s=(4,8) last-2-dims of 3-D")
+    assert np.array(got).shape == (2, 4, 8)
     # real input -> complex out, same shape as input
     got = mlx_vulkan.ATEN_TABLE["fft_fftn"](mxin(xt))
     assert np.array(got).dtype.kind == "c" and np.array(got).shape == (2, 6, 5)

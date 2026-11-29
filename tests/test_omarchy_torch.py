@@ -1306,6 +1306,11 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         ref = torch.fft.fftn(x, s=(4, 8, 5))
         got = np.array(ATEN_TABLE["fft_fftn"](mx.array(x.numpy()), s=(4, 8, 5)))
         self.assertTrue(np.allclose(got, ref.numpy(), atol=1e-4, rtol=1e-4))
+        # s with fewer entries than ndim: the LAST len(s) dims transform
+        ref = torch.fft.fftn(x, s=(4, 8))
+        got = np.array(ATEN_TABLE["fft_fftn"](mx.array(x.numpy()), s=(4, 8)))
+        self.assertEqual(got.shape, (2, 4, 8))
+        self.assertTrue(np.allclose(got, ref.numpy(), atol=1e-4, rtol=1e-4))
         for shape in [(8,), (7,), (4, 6), (5, 7)]:
             xs = torch.tensor(rng.randn(*shape).astype(np.float32))
             for dim in [None, 0, -1, [0, -1] if len(shape) > 1 else [0]]:

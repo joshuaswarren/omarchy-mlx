@@ -908,11 +908,14 @@ def _mode(a, dim=-1, keepdim=False):
     return (vals.astype(a.dtype), index.astype(mx.int64))
 
 
-def _fft_axes(a, dim):
-    # mx.fft requires explicit axes whenever s is set; torch treats dim=None
-    # as every dim, so name them instead of passing None.
+def _fft_axes(a, dim, s=None):
+    # mx.fft requires explicit axes whenever s is set. torch.fft.fftn
+    # semantics: dim=None + s=None transforms every dim; dim=None with s
+    # given transforms the LAST len(s) dims (torch docs); dim given wins.
     if dim is None:
-        return list(range(a.ndim))
+        if s is None:
+            return None
+        return list(range(a.ndim - len(s), a.ndim))
     return dim if isinstance(dim, list) else list(dim)
 
 
@@ -1505,8 +1508,8 @@ _FUNC_SPECS = {
     # PT-Q61: N-D transforms — torch's axes tuple + norm modes map straight
     # onto mx.fft (norm=None means "backward" in both); s is the shared
     # numpy-style pad/crop. Shifts are axis rolls, no CPU fallback.
-    "fft_fftn": lambda a, s=None, dim=None, norm=None: mx.fft.fftn(_mx(a), s, axes=_fft_axes(_mx(a), dim), norm=norm or "backward"),
-    "fft_ifftn": lambda a, s=None, dim=None, norm=None: mx.fft.ifftn(_mx(a), s, axes=_fft_axes(_mx(a), dim), norm=norm or "backward"),
+    "fft_fftn": lambda a, s=None, dim=None, norm=None: mx.fft.fftn(_mx(a), s, axes=_fft_axes(_mx(a), dim, s), norm=norm or "backward"),
+    "fft_ifftn": lambda a, s=None, dim=None, norm=None: mx.fft.ifftn(_mx(a), s, axes=_fft_axes(_mx(a), dim, s), norm=norm or "backward"),
     "fft_fftshift": lambda a, dim=None: _fft_roll(_mx(a), dim, +1),
     "fft_ifftshift": lambda a, dim=None: _fft_roll(_mx(a), dim, -1),
 }
