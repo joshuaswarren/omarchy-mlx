@@ -1597,9 +1597,10 @@ inline uint32_t sdpa_split_wide_min_keys(const std::string& device_name) {
   }
   // G14C head width 256: with SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Fast,
   // non-split beats Split-K through ctx=512 (+0.19% 4/5 on Qwen3.8-2B, bit-exact)
-  // while Split-K stays active at ctx=2048. G17C keeps 320 until M5 calibration.
+  // while Split-K stays active at ctx=2048.
   if (device_name.find("G14C") != std::string::npos) return 768;
-  // G17C: G14C's measured inherit (same Max class), M5 ABBA pending.
+  // G17C: G14C's measured inherit (same Max class) — the M5 ABBA sweep in
+  // PR #1321's plan confirms it or produces the measured value.
   if (device_name.find("G17C") != std::string::npos) return 768;
   if (device_name.find("G16S") != std::string::npos) return 768;
   if (device_name.find("G15S") != std::string::npos) return 1408;
