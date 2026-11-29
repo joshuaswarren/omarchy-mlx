@@ -4174,6 +4174,44 @@ def test_order_stats():
     close(run_aten(torch.ops.aten.logcumsumexp.default, (x,), {"dim": 1}),
           torch.ops.aten.logcumsumexp(x, 1), name="logcumsumexp")
 
+    # Q-12: reverse scanned reductions via flip+scan+flip - the in-model
+    # composition for right-to-left scans. Each leg scans the flipped input
+    # through the same forward kernel (no CPU fallback) and must land
+    # exactly on numpy's independent reverse accumulation read back.
+    xr = torch.tensor(rng.randn(3, 7).astype(np.float32))
+    rev_refs = {
+        "cumsum": lambda t: np.cumsum(t[:, ::-1], axis=-1)[:, ::-1],
+        "cumprod": lambda t: np.cumprod(t[:, ::-1], axis=-1)[:, ::-1],
+    }
+    for name, aten_op in [("cumsum", torch.ops.aten.cumsum.default),
+                          ("cumprod", torch.ops.aten.cumprod.default)]:
+        flipped = torch.flip(xr, [1])
+        got = run_aten(aten_op, (flipped,), {"dim": 1})
+        back = torch.flip(torch.from_numpy(np.array(got)), [1])
+        assert np.allclose(back.numpy(), rev_refs[name](xr.numpy()),
+                           atol=1e-5), name
+    # cummax/cummin reverse: values exact vs numpy's reverse accumulate; the
+    # returned index must point at a position within the scanned suffix that
+    # holds the returned value (the contract torch pins for cum indices).
+    for name, scan_fn, red in [("cummax", mx.cummax, np.maximum),
+                               ("cummin", mx.cummin, np.minimum)]:
+        flipped = torch.flip(xr, [1])
+        vals, idxs = run_aten(getattr(torch.ops.aten, name).default,
+                              (flipped,), {"dim": 1})
+        vb = torch.flip(torch.from_numpy(np.array(vals)), [1]).numpy()
+        # the scan ran on the flipped input: its index tensor is the flipped-
+        # coords position sequence. Original position for output i is
+        # (n - 1) - idx_flipped[n - 1 - i] - reverse the sequence AND map.
+        n = xr.shape[1]
+        ib = (n - 1) - np.array(idxs).astype(np.int64)[:, ::-1]
+        acc = np.maximum.accumulate(xr.numpy()[:, ::-1], axis=-1)[:, ::-1] \
+            if name == "cummax" \
+            else np.minimum.accumulate(xr.numpy()[:, ::-1], axis=-1)[:, ::-1]
+        assert np.allclose(vb, red(acc, xr.numpy()), atol=1e-5), name
+        held = np.take_along_axis(xr.numpy(), ib, axis=-1)
+        assert np.allclose(held, vb, atol=1e-5), (name, "idx holds value")
+    print("reverse flip+scan PASS")
+
     seq = torch.tensor([1., 2., 3., 3., 5.])
     vals = torch.tensor([0., 1., 1.5, 3., 9.])
     close(run_aten(torch.ops.aten.searchsorted.Tensor, (seq, vals), {}),
