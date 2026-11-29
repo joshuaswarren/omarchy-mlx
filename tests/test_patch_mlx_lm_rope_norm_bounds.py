@@ -536,6 +536,17 @@ class DiscoveryTests(unittest.TestCase):
                             allow_search_only=True,
                         )
                     self.assertIn("refusing to follow symlink", str(ctx.exception))
+                with mock.patch.object(
+                    MOD.os,
+                    "open",
+                    side_effect=OSError(errno.ELOOP, "Too many levels of symbolic links"),
+                ):
+                    fd_out, refusal, is_sym = MOD._try_open_subdir(
+                        root_fd, "link", str(link), allow_search_only=True
+                    )
+                    self.assertIsNone(fd_out)
+                    self.assertIn("refusing to follow symlink", refusal or "")
+                    self.assertTrue(is_sym)
             finally:
                 os.close(root_fd)
 
@@ -593,6 +604,115 @@ class DiscoveryTests(unittest.TestCase):
                 mlx_lm.chmod(0o700)
                 models.chmod(0o700)
             self.assertIn(MOD.MARKER, q.read_text(encoding="utf-8"))
+
+    def test_python3_symlink_before_valid_python3_11_patches_valid_sibling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            decoy_venv, decoy_q = _make_venv(root, venv_name="decoy", py_dir="python3.11")
+            decoy_before = decoy_q.read_text(encoding="utf-8")
+
+            venv, q11 = _make_venv(root, venv_name="venv", py_dir="python3.11")
+            # lib/python3 sorts before lib/python3.11; symlink must be skipped, not abort scan.
+            (venv / "lib" / "python3").symlink_to(decoy_venv / "lib" / "python3.11")
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = MOD.main([str(venv)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(buf.getvalue().strip(), f"patched: {q11}")
+            self.assertIn(MOD.MARKER, q11.read_text(encoding="utf-8"))
+            self.assertEqual(decoy_q.read_text(encoding="utf-8"), decoy_before)
+
+    def test_python3_regular_file_fifo_and_unreadable_before_valid_python3_11(self):
+        cases = ["regular_file", "fifo"]
+        if os.geteuid() != 0:
+            cases.append("unreadable_dir")
+        for kind in cases:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                venv, q11 = _make_venv(root, venv_name="venv", py_dir="python3.11")
+                blocker = venv / "lib" / "python3"
+                if kind == "regular_file":
+                    blocker.write_text("not a dir", encoding="utf-8")
+                elif kind == "fifo":
+                    os.mkfifo(blocker)
+                else:
+                    blocker.mkdir()
+                    blocker.chmod(0o000)
+                try:
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        rc = MOD.main([str(venv)])
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(buf.getvalue().strip(), f"patched: {q11}")
+                    self.assertIn(MOD.MARKER, q11.read_text(encoding="utf-8"))
+                finally:
+                    if kind == "unreadable_dir":
+                        blocker.chmod(0o700)
+
+    def test_python3_symlink_without_valid_sibling_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            decoy_venv, decoy_q = _make_venv(root, venv_name="decoy", py_dir="python3.11")
+            decoy_before = decoy_q.read_text(encoding="utf-8")
+
+            venv = root / "venv"
+            (venv / "lib").mkdir(parents=True)
+            (venv / "lib" / "python3").symlink_to(decoy_venv / "lib" / "python3.11")
+
+            with self.assertRaises(SystemExit) as ctx:
+                MOD.main([str(venv)])
+            self.assertIn("refusing to follow symlink", str(ctx.exception))
+            self.assertEqual(decoy_q.read_text(encoding="utf-8"), decoy_before)
+
+            # Even with an unrelated regular file sorting before a symlinked candidate,
+            # symlink refusal must still be reported loudly when no valid sibling exists.
+            venv2 = root / "venv2"
+            (venv2 / "lib").mkdir(parents=True)
+            (venv2 / "lib" / "python3").write_text("regular file", encoding="utf-8")
+            (venv2 / "lib" / "python3.11").symlink_to(decoy_venv / "lib" / "python3.11")
+            with self.assertRaises(SystemExit) as ctx2:
+                MOD.main([str(venv2)])
+            self.assertIn("refusing to follow symlink", str(ctx2.exception))
+            self.assertEqual(decoy_q.read_text(encoding="utf-8"), decoy_before)
+
+    def test_python3_11_symlinked_inner_hops_skip_to_valid_python3_12(self):
+        for hop in ("site-packages", "mlx_lm", "models"):
+            with self.subTest(hop=hop), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                decoy_venv, decoy_q = _make_venv(root, venv_name="decoy", py_dir="python3.11")
+                decoy_before = decoy_q.read_text(encoding="utf-8")
+
+                venv, q12 = _make_venv(root, venv_name="venv", py_dir="python3.12")
+                py11 = venv / "lib" / "python3.11"
+                if hop == "site-packages":
+                    py11.mkdir(parents=True)
+                    (py11 / "site-packages").symlink_to(
+                        decoy_venv / "lib" / "python3.11" / "site-packages"
+                    )
+                elif hop == "mlx_lm":
+                    (py11 / "site-packages").mkdir(parents=True)
+                    (py11 / "site-packages" / "mlx_lm").symlink_to(
+                        decoy_venv / "lib" / "python3.11" / "site-packages" / "mlx_lm"
+                    )
+                else:
+                    (py11 / "site-packages" / "mlx_lm").mkdir(parents=True)
+                    (py11 / "site-packages" / "mlx_lm" / "models").symlink_to(
+                        decoy_venv
+                        / "lib"
+                        / "python3.11"
+                        / "site-packages"
+                        / "mlx_lm"
+                        / "models"
+                    )
+
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = MOD.main([str(venv)])
+                self.assertEqual(rc, 0)
+                self.assertEqual(buf.getvalue().strip(), f"patched: {q12}")
+                self.assertIn(MOD.MARKER, q12.read_text(encoding="utf-8"))
+                self.assertEqual(decoy_q.read_text(encoding="utf-8"), decoy_before)
 
 
 class BoundedReadTests(unittest.TestCase):
@@ -1007,6 +1127,16 @@ class CliAndLeakTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 MOD.main([str(venv)])
                 MOD.main([str(venv)])
+
+            # Skipped non-traversable candidates before a valid sibling leak zero FDs
+            skip_venv, _ = _make_venv(root, venv_name="skip_venv", py_dir="python3.12")
+            (skip_venv / "lib" / "python3").symlink_to(venv / "lib" / "python3.11")
+            (skip_venv / "lib" / "python3.11" / "site-packages").mkdir(parents=True)
+            (skip_venv / "lib" / "python3.11" / "site-packages" / "mlx_lm").symlink_to(
+                venv / "lib" / "python3.11" / "site-packages" / "mlx_lm"
+            )
+            with redirect_stdout(io.StringIO()):
+                MOD.main([str(skip_venv)])
 
             # Error paths: missing venv, symlink, invalid syntax, patch_file errors
             with self.assertRaises(SystemExit):
