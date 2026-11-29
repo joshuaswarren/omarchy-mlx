@@ -457,7 +457,6 @@ def _drop_stale_aliases(site_fd: int, site_dir: str, keep_name: str) -> None:
             entry_fd = _open_dir_fd_at(site_fd, entry, nofollow=True)
         except OSError:
             continue
-        should_remove = False
         try:
             try:
                 installer = _read_regular_file_bounded(
@@ -467,7 +466,6 @@ def _drop_stale_aliases(site_fd: int, site_dir: str, keep_name: str) -> None:
                 continue
             if installer.strip() != INSTALLER_TAG:
                 continue
-            should_remove = True
             # Remove INSTALLER last so a partial failure leaves the stale marker
             # intact for retry on the next run.
             _clear_dir_fd(entry_fd, defer_name="INSTALLER")
@@ -477,13 +475,12 @@ def _drop_stale_aliases(site_fd: int, site_dir: str, keep_name: str) -> None:
             )
         finally:
             os.close(entry_fd)
-        if should_remove:
-            try:
-                os.rmdir(entry, dir_fd=site_fd)
-            except OSError as exc:
-                sys.exit(
-                    f"failed to remove stale alias {os.path.join(site_dir, entry)}: {exc}"
-                )
+        try:
+            os.rmdir(entry, dir_fd=site_fd)
+        except OSError as exc:
+            sys.exit(
+                f"failed to remove stale alias {os.path.join(site_dir, entry)}: {exc}"
+            )
 
 
 def _stamp_new_dir_fd(
@@ -562,7 +559,8 @@ def _stamp_existing_dir_fd(
             staged.pop(0)
             published.append(fname)
         _fsync_dir_fd_best_effort(alias_fd)
-    except BaseException:
+    except BaseException as orig_exc:
+        preserved: list[str] = []
         for fname in reversed(published):
             snap_name = snapshots.get(fname)
             try:
@@ -574,12 +572,20 @@ def _stamp_existing_dir_fd(
                 else:
                     os.unlink(fname, dir_fd=alias_fd)
             except OSError:
-                pass
+                if snap_name is not None:
+                    snapshots.pop(fname, None)
+                    preserved.append(os.path.join(alias, snap_name))
         for tmp_name, _ in staged:
             try:
                 os.unlink(tmp_name, dir_fd=alias_fd)
             except OSError:
                 pass
+        if preserved:
+            raise OSError(
+                getattr(orig_exc, "errno", errno.EIO),
+                f"{orig_exc} (rollback failed; original snapshot preserved at "
+                f"{', '.join(preserved)})",
+            ) from orig_exc
         raise
     finally:
         for snap_name in snapshots.values():

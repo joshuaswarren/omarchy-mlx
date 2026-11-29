@@ -5,23 +5,28 @@ Stdlib unittest only, no network.
 
 from __future__ import annotations
 
+import ast
 import errno
 import importlib.util
 import io
 import os
+import re
 import resource
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+import venv
 import zipfile
 from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "mlx_dist_alias.py"
+INSTALL_SH = REPO_ROOT / "install.sh"
 VERSION = "0.32.4.dev202611210237"
 
 
@@ -30,6 +35,26 @@ def _load_module():
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    return mod
+
+
+def _extract_inline_stamper_source() -> str:
+    text = INSTALL_SH.read_text(encoding="utf-8")
+    m = re.search(r"<<'PYEOF'\n(.*?)\nPYEOF", text, re.S)
+    assert m is not None, "stamp_mlx_alias inline PYEOF block missing"
+    return m.group(1)
+
+
+def _extract_stamp_mlx_alias_fn() -> str:
+    text = INSTALL_SH.read_text(encoding="utf-8")
+    m = re.search(r"(^stamp_mlx_alias\(\) \{\n.*?\n^\})", text, re.S | re.M)
+    assert m is not None, "stamp_mlx_alias bash function missing"
+    return m.group(1)
+
+
+def _load_inline_module():
+    mod = types.ModuleType("install_sh_inline_stamper")
+    exec(compile(_extract_inline_stamper_source(), str(INSTALL_SH), "exec"), mod.__dict__)
     return mod
 
 
@@ -1007,12 +1032,15 @@ class StampSitePackagesSafetyTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(priv_inst.stat().st_mode), 0o600)
             self.assertTrue(stale6.is_dir())
 
-            # If even rollback os.replace fails, finally still cleans .orig snapshot.
+            # If both publish and rollback os.replace fail, preserve the original
+            # .orig hard-link snapshot, report its path, and unlink temp files.
             s7 = root / "s7"
             _install_site_dist(s7)
             partial7 = s7 / alias_name
             partial7.mkdir()
-            (partial7 / "INSTALLER").write_bytes(b"prior7\n")
+            orig7 = partial7 / "INSTALLER"
+            orig7.write_bytes(b"prior7\n")
+            orig7_ino = orig7.stat().st_ino
             calls7 = {"n": 0}
 
             def fail_second_and_rollback(src, dst, **kwargs):
@@ -1022,10 +1050,15 @@ class StampSitePackagesSafetyTests(unittest.TestCase):
                 return real_replace(src, dst, **kwargs)
 
             with mock.patch.object(os, "replace", side_effect=fail_second_and_rollback):
-                with self.assertRaises(SystemExit):
+                with self.assertRaises(SystemExit) as ctx:
                     MOD.stamp_site_packages(str(s7))
             leftovers7 = [p.name for p in partial7.iterdir()]
-            self.assertFalse(any(n.endswith((".tmp", ".orig")) for n in leftovers7))
+            self.assertFalse(any(n.endswith(".tmp") for n in leftovers7))
+            orig_snaps = [p for p in partial7.iterdir() if p.name.endswith(".orig")]
+            self.assertEqual(len(orig_snaps), 1)
+            self.assertEqual(orig_snaps[0].read_bytes(), b"prior7\n")
+            self.assertEqual(orig_snaps[0].stat().st_ino, orig7_ino)
+            self.assertIn(str(orig_snaps[0]), str(ctx.exception))
 
     def test_stale_cleanup_defers_installer_deletion(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1149,6 +1182,364 @@ class StampSitePackagesSafetyTests(unittest.TestCase):
                     )
                     self.assertNotEqual(res.returncode, 0)
                     self.assertNotIn("Traceback", res.stderr)
+
+
+class PipedInlineStamperBoundsTests(unittest.TestCase):
+    """Hardening and parity checks for install.sh's inline PYEOF stamper."""
+
+    def test_inline_stamper_parity_with_script(self):
+        script_tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
+        inline_tree = ast.parse(_extract_inline_stamper_source())
+
+        def collect_defs(tree: ast.Module) -> dict[str, str]:
+            out: dict[str, str] = {}
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                    out[node.name] = ast.dump(node, include_attributes=False)
+                elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+                    tgt = node.targets[0]
+                    if isinstance(tgt, ast.Name):
+                        out[tgt.id] = ast.dump(node, include_attributes=False)
+            return out
+
+        script_defs = collect_defs(script_tree)
+        inline_defs = collect_defs(inline_tree)
+        shared_names = [
+            "DIST_DIR_RE",
+            "ALIAS_DIR_RE",
+            "SAFE_VERSION_RE",
+            "INSTALLER_TAG",
+            "MAX_METADATA_BYTES",
+            "MAX_INSTALLER_BYTES",
+            "MAX_VERSION_LEN",
+            "_READ_CHUNK_BYTES",
+            "_TEMP_MAX_ATTEMPTS",
+            "_O_NOFOLLOW",
+            "_O_NONBLOCK",
+            "_O_CLOEXEC",
+            "_O_DIRECTORY",
+            "_SizeLimitError",
+            "_closing_propagate",
+            "_fsync_dir_fd_best_effort",
+            "_validate_version",
+            "_validate_path_arg",
+            "_open_dir_fd_at",
+            "_open_dir_fd",
+            "_read_bounded_chunks",
+            "_read_regular_file_bounded",
+            "_alias_metadata",
+            "_read_site_metadata_fd",
+            "_write_all",
+            "_write_and_sync_fd",
+            "_open_new_reg_fd",
+            "_open_unique_temp",
+            "_clear_dir_fd",
+            "_rmtree_dir_fd",
+            "_make_unique_temp_dir",
+            "_drop_stale_aliases",
+            "_stamp_new_dir_fd",
+            "_snapshot_existing_file_fd",
+            "_stamp_existing_dir_fd",
+            "stamp_site_packages",
+        ]
+        self.assertEqual(set(inline_defs) - set(shared_names), set())
+        for name in shared_names:
+            with self.subTest(symbol=name):
+                self.assertIn(name, inline_defs)
+                self.assertEqual(inline_defs[name], script_defs[name])
+
+    def _run_bash_stamp_empty_root(
+        self,
+        vpy: Path,
+        *,
+        fsize: int | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        fn_src = _extract_stamp_mlx_alias_fn()
+        cmd = f'set -euo pipefail\nROOT=""\n{fn_src}\nstamp_mlx_alias "$1"\n'
+
+        def set_fsize():
+            assert fsize is not None
+            resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
+
+        return subprocess.run(
+            ["bash", "-c", cmd, "install.sh", str(vpy)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            preexec_fn=set_fsize if fsize is not None else None,
+        )
+
+    def _make_venv_site(self, root: Path, name: str) -> tuple[Path, Path]:
+        env = root / name
+        venv.create(env, with_pip=False)
+        vpy = env / "bin" / "python"
+        site = Path(
+            subprocess.check_output(
+                [str(vpy), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                text=True,
+                timeout=5,
+            ).strip()
+        )
+        return vpy, site
+
+    def test_bash_stamp_mlx_alias_empty_root_happy_stale_and_adversarial(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vpy, site = self._make_venv_site(root, "venv_ok")
+            _install_site_dist(site)
+
+            victim = root / "victim"
+            victim.mkdir()
+            (victim / "INSTALLER").write_text("omarchy-mlx\n")
+            (victim / "keep.txt").write_text("safe")
+
+            # Stale real alias (removed), foreign alias (kept), symlink & FIFO stale (skipped)
+            stale_real = site / "mlx-0.32.0.dist-info"
+            stale_real.mkdir()
+            (stale_real / "INSTALLER").write_text("omarchy-mlx\n")
+            (stale_real / "link_to_victim").symlink_to(victim)
+
+            foreign = site / "mlx-9.9.9.dist-info"
+            foreign.mkdir()
+            (foreign / "INSTALLER").write_text("pip\n")
+
+            sym_stale = site / "mlx-0.32.1.dist-info"
+            sym_stale.symlink_to(victim)
+
+            fifo_inst = site / "mlx-0.32.2.dist-info"
+            fifo_inst.mkdir()
+            os.mkfifo(fifo_inst / "INSTALLER")
+
+            res1 = self._run_bash_stamp_empty_root(vpy)
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertIn("stamped ", res1.stdout)
+            self.assertFalse(stale_real.exists())
+            self.assertTrue(foreign.is_dir())
+            self.assertTrue(sym_stale.is_symlink())
+            self.assertTrue(fifo_inst.is_dir())
+            self.assertEqual((victim / "keep.txt").read_text(), "safe")
+
+            res2 = self._run_bash_stamp_empty_root(vpy)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertIn("already aliased: ", res2.stdout)
+
+            # FIFO METADATA fails immediately without hanging
+            vpy_fifo, site_fifo = self._make_venv_site(root, "venv_fifo")
+            dist_fifo = site_fifo / f"mlx_omarchy-{VERSION}.dist-info"
+            dist_fifo.mkdir()
+            os.mkfifo(dist_fifo / "METADATA")
+            res_fifo = self._run_bash_stamp_empty_root(vpy_fifo)
+            self.assertNotEqual(res_fifo.returncode, 0)
+            self.assertNotIn("Traceback", res_fifo.stderr)
+            self.assertIn("failed to read", res_fifo.stderr)
+
+            # Crafted '..' version rejected cleanly
+            vpy_badv, site_badv = self._make_venv_site(root, "venv_badv")
+            bad_dist = site_badv / "mlx_omarchy-...dist-info"
+            bad_dist.mkdir()
+            (bad_dist / "METADATA").write_text("Name: mlx-omarchy\n")
+            res_badv = self._run_bash_stamp_empty_root(vpy_badv)
+            self.assertNotEqual(res_badv.returncode, 0)
+            self.assertNotIn("Traceback", res_badv.stderr)
+            self.assertIn("invalid mlx-omarchy version", res_badv.stderr)
+
+            # Symlink at target alias refused; victim & stale alias untouched
+            vpy_sym, site_sym = self._make_venv_site(root, "venv_sym")
+            _install_site_dist(site_sym)
+            stale_keep = site_sym / "mlx-0.32.0.dist-info"
+            stale_keep.mkdir()
+            (stale_keep / "INSTALLER").write_text("omarchy-mlx\n")
+            sym_victim = root / "sym_victim"
+            sym_victim.mkdir()
+            (site_sym / f"mlx-{VERSION}.dist-info").symlink_to(sym_victim)
+            res_sym = self._run_bash_stamp_empty_root(vpy_sym)
+            self.assertNotEqual(res_sym.returncode, 0)
+            self.assertIn("symlink", res_sym.stderr)
+            self.assertEqual(list(sym_victim.iterdir()), [])
+            self.assertTrue(stale_keep.is_dir())
+
+            # RLIMIT_FSIZE failure preserves prior stale alias and leaves no half-stamped dir
+            vpy_fs, site_fs = self._make_venv_site(root, "venv_fsize")
+            _install_site_dist(site_fs)
+            stale_fs = site_fs / "mlx-0.32.3.dist-info"
+            stale_fs.mkdir()
+            (stale_fs / "INSTALLER").write_text("omarchy-mlx\n")
+            res_fs = self._run_bash_stamp_empty_root(vpy_fs, fsize=16)
+            self.assertNotEqual(res_fs.returncode, 0)
+            self.assertNotIn("Traceback", res_fs.stderr)
+            self.assertIn("failed to stamp alias", res_fs.stderr)
+            self.assertTrue(stale_fs.is_dir())
+            self.assertFalse((site_fs / f"mlx-{VERSION}.dist-info").exists())
+            self.assertFalse(any(p.name.endswith(".tmp") for p in site_fs.iterdir()))
+
+    def test_inline_stamper_bounds_symlinks_rollback_and_deferred_cleanup(self):
+        inline = _load_inline_module()
+        alias_name = f"mlx-{VERSION}.dist-info"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # Invalid versions rejected
+            for bad_ver in ["", ".", "..", "../evil", "1..0", "1.0-rc1", "1.0 evil", "1.0\n2"]:
+                with self.subTest(bad_ver=bad_ver):
+                    with self.assertRaises(SystemExit):
+                        inline._validate_version(bad_ver)
+
+            # Oversized METADATA (> 1 MiB) and non-UTF-8 METADATA refused
+            s_big = root / "s_big"
+            dist_big = s_big / f"mlx_omarchy-{VERSION}.dist-info"
+            dist_big.mkdir(parents=True)
+            with open(dist_big / "METADATA", "wb") as f:
+                f.truncate(1024 * 1024 + 1)
+            with self.assertRaises(SystemExit) as ctx:
+                inline.stamp_site_packages(str(s_big))
+            self.assertIn("1048577 bytes", str(ctx.exception))
+
+            s_utf8 = root / "s_utf8"
+            _install_site_dist(s_utf8, meta_bytes=b"Name: mlx-omarchy\n\xff\xfe\n")
+            with self.assertRaises(SystemExit) as ctx:
+                inline.stamp_site_packages(str(s_utf8))
+            self.assertIn("UTF-8", str(ctx.exception))
+
+            # Symlink mlx_omarchy-*.dist-info and symlink METADATA refused
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "METADATA").write_text(
+                f"Metadata-Version: 2.1\nName: mlx-omarchy\nVersion: {VERSION}\n"
+            )
+            s_sdist = root / "s_sdist"
+            s_sdist.mkdir()
+            (s_sdist / f"mlx_omarchy-{VERSION}.dist-info").symlink_to(outside)
+            with self.assertRaises(SystemExit):
+                inline.stamp_site_packages(str(s_sdist))
+
+            s_smeta = root / "s_smeta"
+            d_smeta = s_smeta / f"mlx_omarchy-{VERSION}.dist-info"
+            d_smeta.mkdir(parents=True)
+            (d_smeta / "METADATA").symlink_to(outside / "METADATA")
+            with self.assertRaises(SystemExit):
+                inline.stamp_site_packages(str(s_smeta))
+
+            # Oversized INSTALLER (> 1 KiB) skipped; exact 1 KiB removed
+            s_inst = root / "s_inst"
+            _install_site_dist(s_inst)
+            over_inst = s_inst / "mlx-0.32.1.dist-info"
+            over_inst.mkdir()
+            (over_inst / "INSTALLER").write_bytes(
+                b" " * (1025 - len(b"omarchy-mlx\n")) + b"omarchy-mlx\n"
+            )
+            exact_inst = s_inst / "mlx-0.32.2.dist-info"
+            exact_inst.mkdir()
+            (exact_inst / "INSTALLER").write_bytes(
+                b" " * (1024 - len(b"omarchy-mlx\n")) + b"omarchy-mlx\n"
+            )
+            inline.stamp_site_packages(str(s_inst))
+            self.assertTrue(over_inst.is_dir())
+            self.assertFalse(exact_inst.exists())
+
+            # Partial-dir mid-replace failure restores original INSTALLER & inode
+            # and preserves prior stale alias
+            s_rb = root / "s_rb"
+            _install_site_dist(s_rb)
+            stale_rb = s_rb / "mlx-0.32.3.dist-info"
+            stale_rb.mkdir()
+            (stale_rb / "INSTALLER").write_text("omarchy-mlx\n")
+            partial_rb = s_rb / alias_name
+            partial_rb.mkdir()
+            prior = partial_rb / "INSTALLER"
+            prior.write_bytes(b"prior-inline\n")
+            os.chmod(prior, 0o600)
+            prior_ino = prior.stat().st_ino
+
+            real_replace = os.replace
+            calls = {"n": 0}
+
+            def fail_second(src, dst, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise OSError(errno.EIO, "inline replace fail")
+                return real_replace(src, dst, **kwargs)
+
+            with mock.patch.object(os, "replace", side_effect=fail_second):
+                with self.assertRaises(SystemExit) as ctx:
+                    inline.stamp_site_packages(str(s_rb))
+            self.assertIn("inline replace fail", str(ctx.exception))
+            self.assertEqual([p.name for p in partial_rb.iterdir()], ["INSTALLER"])
+            self.assertEqual(prior.read_bytes(), b"prior-inline\n")
+            self.assertEqual(prior.stat().st_ino, prior_ino)
+            self.assertEqual(stat.S_IMODE(prior.stat().st_mode), 0o600)
+            self.assertTrue(stale_rb.is_dir())
+
+            # If both publish and rollback os.replace fail in inline stamper,
+            # preserve the original .orig snapshot and report its path.
+            s_rb2 = root / "s_rb2"
+            _install_site_dist(s_rb2)
+            partial_rb2 = s_rb2 / alias_name
+            partial_rb2.mkdir()
+            orig_rb2 = partial_rb2 / "INSTALLER"
+            orig_rb2.write_bytes(b"prior-inline-2\n")
+            orig_rb2_ino = orig_rb2.stat().st_ino
+            calls_rb2 = {"n": 0}
+
+            def fail_pub_and_restore(src, dst, **kwargs):
+                calls_rb2["n"] += 1
+                if calls_rb2["n"] >= 2:
+                    raise OSError(errno.EIO, "inline pub+restore fail")
+                return real_replace(src, dst, **kwargs)
+
+            with mock.patch.object(os, "replace", side_effect=fail_pub_and_restore):
+                with self.assertRaises(SystemExit) as ctx:
+                    inline.stamp_site_packages(str(s_rb2))
+            self.assertFalse(any(p.name.endswith(".tmp") for p in partial_rb2.iterdir()))
+            snaps_rb2 = [p for p in partial_rb2.iterdir() if p.name.endswith(".orig")]
+            self.assertEqual(len(snaps_rb2), 1)
+            self.assertEqual(snaps_rb2[0].read_bytes(), b"prior-inline-2\n")
+            self.assertEqual(snaps_rb2[0].stat().st_ino, orig_rb2_ino)
+            self.assertIn(str(snaps_rb2[0]), str(ctx.exception))
+
+            # Hard-link EPERM aborts before publish preserving mode/inode/stale
+            with mock.patch.object(
+                os, "link", side_effect=OSError(errno.EPERM, "no link inline")
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    inline.stamp_site_packages(str(s_rb))
+            self.assertIn("no link inline", str(ctx.exception))
+            self.assertEqual(prior.stat().st_ino, prior_ino)
+            self.assertEqual(stat.S_IMODE(prior.stat().st_mode), 0o600)
+            self.assertTrue(stale_rb.is_dir())
+
+            # Dangling symlink at alias/METADATA refused without creating target
+            s_dang = root / "s_dang"
+            _install_site_dist(s_dang)
+            (s_dang / alias_name).mkdir()
+            pwn = root / "inline_pwned"
+            (s_dang / alias_name / "METADATA").symlink_to(pwn)
+            with self.assertRaises(SystemExit) as ctx:
+                inline.stamp_site_packages(str(s_dang))
+            self.assertIn("symlink", str(ctx.exception))
+            self.assertFalse(pwn.exists())
+
+            # Deferred INSTALLER deletion on partial stale-cleanup failure
+            s_def = root / "s_def"
+            _install_site_dist(s_def)
+            stale_def = s_def / "mlx-0.32.2.dist-info"
+            stale_def.mkdir()
+            (stale_def / "INSTALLER").write_text("omarchy-mlx\n")
+            (stale_def / "METADATA").write_text("Metadata-Version: 2.1\nName: mlx\n")
+            real_unlink = os.unlink
+
+            def fail_meta_unlink(path, *args, **kwargs):
+                if path == "METADATA":
+                    raise OSError(errno.EACCES, "inline unlink fail")
+                return real_unlink(path, *args, **kwargs)
+
+            with mock.patch.object(os, "unlink", side_effect=fail_meta_unlink):
+                with self.assertRaises(SystemExit):
+                    inline.stamp_site_packages(str(s_def))
+            self.assertTrue((stale_def / "INSTALLER").is_file())
+            self.assertTrue(
+                inline.stamp_site_packages(str(s_def)).startswith("already aliased: ")
+            )
+            self.assertFalse(stale_def.exists())
 
 
 if __name__ == "__main__":
