@@ -22,11 +22,19 @@ GenerationBatch in 0.31.3: nothing to patch). Opt-in: MLX_OMARCHY_BATCH_GREEDY=1
 in-process, oMLX c1 -2.5%, oMLX c4 +4.7% (receipts/2026-10-07-prefill-hotspots.md).
 Usage: python3 patch-mlx-lm-batch-greedy-head.py /path/to/venv
 """
+from __future__ import annotations
+
 import ast
-import glob
+import errno
+import os
+import secrets
+import stat
 import sys
 
 MARKER = "MLX_OMARCHY_BATCH_GREEDY"
+MAX_SOURCE_BYTES = 16 * 1024 * 1024
+_READ_CHUNK_BYTES = 64 * 1024
+_TMP_ATTEMPTS = 32
 
 HEAD_OLD = """    def head(hidden):
         token, _ = mx.fast.greedy_quantized_argmax(
@@ -55,7 +63,7 @@ HEAD_NEW = """    def token(hidden):
 
 # mlx-omarchy: greedy batches decode through the pruned greedy head with lazy
 # logprobs (GenerationBatch._step). Opt-in (MLX_OMARCHY_BATCH_GREEDY=1): it
-# cost B=1 and in-process B=4 time on jw16 and only oMLX c4 gained.
+# cost B=1 and in-process B=4 time on 16-inch M1 Max and only oMLX c4 gained.
 _BATCH_GREEDY = os.environ.get("MLX_OMARCHY_BATCH_GREEDY", "0") == "1"
 _UNSET = object()
 """
@@ -150,35 +158,360 @@ EVAL_NEW = """        mx.eval(inputs, [] if self._current_lazy else self._curren
         inputs = inputs.tolist()
 """
 
-venv = sys.argv[1] if len(sys.argv) > 1 else "."
-site = glob.glob(venv.rstrip("/") + "/lib/python3*/site-packages/mlx_lm")
-if not site:
-    sys.exit("mlx_lm not found under " + venv)
-q = site[0] + "/generate.py"
-text = open(q).read()
-if MARKER in text:
-    print("already patched:", q)
-    sys.exit(0)
-if "class GenerationBatch:" not in text:
-    print("no GenerationBatch (mlx-lm 0.31 line); nothing to patch:", q)
-    sys.exit(0)
-if "def _greedy_head(model):" not in text:
-    sys.exit("generate.py lacks _greedy_head (apply mlx-lm-greedy-prune.patch first)")
-if "\nimport os\n" not in text:
-    text = text.replace("\nimport ", "\nimport os\nimport ", 1)
-start = text.find("class GenerationBatch:")
-end = text.find("\nclass ", start + 1)
-head, body, tail = text[:start], text[start:end], text[end:]
-if head.count(HEAD_OLD) != 1:
-    sys.exit("unrecognized _greedy_head in " + q + "; refusing to patch")
-head = head.replace(HEAD_OLD, HEAD_NEW, 1)
-for old, new in [(INIT_OLD, INIT_NEW), (EXTEND_OLD, EXTEND_NEW), (STEP_OLD, STEP_NEW),
-                 (EVAL_OLD, EVAL_NEW)]:
-    if body.count(old) != 1:
-        sys.exit("unrecognized GenerationBatch content in " + q + "; refusing to patch "
-                 "(mlx-lm version mismatch?)")
-    body = body.replace(old, new, 1)
-text = head + body + tail
-ast.parse(text)
-open(q, "w").write(text)
-print("patched:", q)
+def _py_dir_sort_key(name: str) -> tuple[int, tuple[int, ...], str]:
+    suffix = name[len("python") :]
+    parts: list[int] = []
+    for part in suffix.split("."):
+        if not part.isdigit():
+            return (1, (), name)
+        parts.append(int(part))
+    return (0, tuple(parts), name)
+
+
+def _find_mlx_lm_dirs(venv: str) -> list[str]:
+    if not venv or "\x00" in venv:
+        raise SystemExit(f"invalid venv path: {venv!r}")
+    lib_dir = os.path.join(venv, "lib")
+    try:
+        with os.scandir(lib_dir) as it:
+            py_names = sorted(
+                (entry.name for entry in it if entry.name.startswith("python3")),
+                key=_py_dir_sort_key,
+            )
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as exc:
+        raise SystemExit(f"cannot read {lib_dir}: {exc}") from exc
+    found: list[str] = []
+    for name in py_names:
+        candidate = os.path.join(lib_dir, name, "site-packages", "mlx_lm")
+        if os.path.isdir(candidate):
+            found.append(candidate)
+    return found
+
+
+def _read_regular_text(path: str, *, max_bytes: int = MAX_SOURCE_BYTES) -> str:
+    if not path or "\x00" in path:
+        raise SystemExit(f"invalid path: {path!r}")
+    flags = os.O_RDONLY
+    for flag_name in ("O_NONBLOCK", "O_CLOEXEC", "O_NOFOLLOW", "O_NOCTTY"):
+        flags |= getattr(os, flag_name, 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise SystemExit(f"{path}: refusing to read symlink") from exc
+        if exc.errno in (errno.EISDIR, errno.ENXIO):
+            raise SystemExit(f"{path}: not a regular file") from exc
+        raise SystemExit(f"{path}: cannot open file: {exc}") from exc
+
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            raise SystemExit(f"{path}: cannot stat file: {exc}") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit(f"{path}: not a regular file")
+        if st.st_size > max_bytes:
+            raise SystemExit(
+                f"{path}: exceeds maximum size of {max_bytes} bytes"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        remaining = max_bytes + 1
+        while remaining > 0:
+            try:
+                chunk = os.read(fd, min(_READ_CHUNK_BYTES, remaining))
+            except BlockingIOError as exc:
+                raise SystemExit(
+                    f"{path}: non-blocking read would block"
+                ) from exc
+            except OSError as exc:
+                raise SystemExit(f"{path}: cannot read file: {exc}") from exc
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            remaining -= len(chunk)
+            if total > max_bytes:
+                raise SystemExit(
+                    f"{path}: exceeds maximum size of {max_bytes} bytes"
+                )
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    raw = b"".join(chunks)
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise SystemExit(f"{path}: invalid UTF-8: {exc}") from exc
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text
+
+
+def _open_dir_fd(parent_dir: str) -> int:
+    base_flags = getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        return os.open(parent_dir, os.O_RDONLY | base_flags)
+    except OSError as exc:
+        if exc.errno == errno.EACCES:
+            for alt_name in ("O_SEARCH", "O_PATH"):
+                alt_flag = getattr(os, alt_name, 0)
+                if alt_flag:
+                    try:
+                        return os.open(parent_dir, alt_flag | base_flags)
+                    except OSError:
+                        pass
+        raise SystemExit(
+            f"{parent_dir}: cannot open parent directory: {exc}"
+        ) from exc
+
+
+def _write_text_atomic(path: str, text: str) -> None:
+    if not path or "\x00" in path:
+        raise SystemExit(f"invalid target path: {path!r}")
+    parent, name = os.path.split(path)
+    if not name or name in (".", ".."):
+        raise SystemExit(f"{path}: target path must name a file")
+    parent_dir = parent or "."
+    data = text.encode("utf-8")
+
+    dir_fd = _open_dir_fd(parent_dir)
+    try:
+        try:
+            target_st = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError as exc:
+            raise SystemExit(f"{path}: target file does not exist") from exc
+        except OSError as exc:
+            raise SystemExit(f"{path}: cannot stat target: {exc}") from exc
+        if not stat.S_ISREG(target_st.st_mode):
+            raise SystemExit(f"{path}: refusing to overwrite non-regular file")
+        mode = stat.S_IMODE(target_st.st_mode) & 0o777
+
+        tmp_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        tmp_name: str | None = None
+        fd: int | None = None
+        for _ in range(_TMP_ATTEMPTS):
+            candidate = (
+                f".batch-greedy-head.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+            )
+            try:
+                fd = os.open(candidate, tmp_flags, 0o600, dir_fd=dir_fd)
+                tmp_name = candidate
+                break
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                raise SystemExit(
+                    f"{path}: cannot create staging file: {exc}"
+                ) from exc
+        if fd is None or tmp_name is None:
+            raise SystemExit(f"{path}: could not allocate unique staging file")
+
+        replaced = False
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError(errno.EIO, "short write returned zero bytes")
+                written += n
+            if hasattr(os, "fchown") and os.geteuid() == 0:
+                try:
+                    os.fchown(fd, target_st.st_uid, target_st.st_gid)
+                except OSError:
+                    pass
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+            close_fd = fd
+            fd = None
+            os.close(close_fd)
+            os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            replaced = True
+        except OSError as exc:
+            raise SystemExit(f"{path}: atomic write failed: {exc}") from exc
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if not replaced:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+
+def _has_top_level_os_import(tree: ast.Module, *, before_lineno: int) -> bool:
+    for node in tree.body:
+        if node.lineno >= before_lineno:
+            break
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "os" and (alias.asname is None or alias.asname == "os"):
+                    return True
+    return False
+
+
+def _ensure_os_import(text: str, tree: ast.Module, *, before_lineno: int) -> str:
+    if _has_top_level_os_import(tree, before_lineno=before_lineno):
+        return text
+    # Split strictly on '\n' so indices match AST lineno (splitlines() also splits
+    # on form feed / Unicode line separators that Python's parser does not count).
+    lines = text.split("\n")
+    idx = 0
+    if (
+        tree.body
+        and isinstance(tree.body[0], ast.Expr)
+        and isinstance(tree.body[0].value, ast.Constant)
+        and isinstance(tree.body[0].value.value, str)
+    ):
+        idx = 1
+    while (
+        idx < len(tree.body)
+        and isinstance(tree.body[idx], ast.ImportFrom)
+        and tree.body[idx].module == "__future__"
+    ):
+        idx += 1
+    if idx > 0:
+        insert_at = tree.body[idx - 1].end_lineno or tree.body[idx - 1].lineno
+    elif tree.body:
+        first = tree.body[0]
+        first_line = min(
+            [first.lineno, *(d.lineno for d in getattr(first, "decorator_list", ()))]
+        )
+        insert_at = first_line - 1
+    else:
+        insert_at = 0
+    lines.insert(insert_at, "import os")
+    return "\n".join(lines)
+
+
+def patch_generate_source(text: str, path: str) -> tuple[str, str | None]:
+    if MARKER in text:
+        return "already_patched", None
+    if "class GenerationBatch:" not in text:
+        return "no_generation_batch", None
+    if text.count("class GenerationBatch:") != 1:
+        raise SystemExit(
+            f"ambiguous GenerationBatch in {path}; refusing to patch"
+        )
+    if "def _greedy_head(model):" not in text:
+        raise SystemExit(
+            "generate.py lacks _greedy_head (apply mlx-lm-greedy-prune.patch first)"
+        )
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as exc:
+        raise SystemExit(f"{path}: invalid Python syntax: {exc}") from exc
+
+    greedy_pos = text.find("def _greedy_head(model):")
+    greedy_lineno = next(
+        (
+            node.lineno
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_greedy_head"
+        ),
+        text.count("\n", 0, greedy_pos) + 1,
+    )
+    text = _ensure_os_import(text, tree, before_lineno=greedy_lineno)
+
+    start = text.find("class GenerationBatch:")
+    if start > 0 and text[start - 1] != "\n":
+        raise SystemExit(
+            f"unrecognized GenerationBatch in {path}; refusing to patch"
+        )
+    end = text.find("\nclass ", start + 1)
+    if end == -1:
+        end = len(text)
+    head, body, tail = text[:start], text[start:end], text[end:]
+    if head.count(HEAD_OLD) != 1:
+        raise SystemExit(f"unrecognized _greedy_head in {path}; refusing to patch")
+    head = head.replace(HEAD_OLD, HEAD_NEW, 1)
+    for old, new in (
+        (INIT_OLD, INIT_NEW),
+        (EXTEND_OLD, EXTEND_NEW),
+        (STEP_OLD, STEP_NEW),
+        (EVAL_OLD, EVAL_NEW),
+    ):
+        if body.count(old) != 1:
+            raise SystemExit(
+                f"unrecognized GenerationBatch content in {path}; refusing to patch "
+                "(mlx-lm version mismatch?)"
+            )
+        body = body.replace(old, new, 1)
+    patched = head + body + tail
+    try:
+        patched_tree = ast.parse(patched)
+    except SyntaxError as exc:
+        raise SystemExit(
+            f"{path}: patched output failed syntax check: {exc}"
+        ) from exc
+    batch_greedy_lineno = next(
+        (
+            node.lineno
+            for node in patched_tree.body
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "_BATCH_GREEDY"
+                for target in node.targets
+            )
+        ),
+        None,
+    )
+    if batch_greedy_lineno is None or not _has_top_level_os_import(
+        patched_tree, before_lineno=batch_greedy_lineno
+    ):
+        raise SystemExit(
+            f"{path}: patched output missing top-level import os before _BATCH_GREEDY"
+        )
+    return "patched", patched
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else list(argv)
+    if len(args) > 1:
+        raise SystemExit("usage: patch-mlx-lm-batch-greedy-head.py [venv]")
+    venv = args[0] if args else "."
+    site = _find_mlx_lm_dirs(venv)
+    if not site:
+        raise SystemExit("mlx_lm not found under " + venv)
+    q = os.path.join(site[0], "generate.py")
+    text = _read_regular_text(q)
+    status, patched = patch_generate_source(text, q)
+    if status == "already_patched":
+        print("already patched:", q)
+        return 0
+    if status == "no_generation_batch":
+        print("no GenerationBatch (mlx-lm 0.31 line); nothing to patch:", q)
+        return 0
+    assert patched is not None
+    _write_text_atomic(q, patched)
+    print("patched:", q)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
