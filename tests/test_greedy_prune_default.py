@@ -285,3 +285,78 @@ class GreedyPruneDefaultTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# DH-P6-03b lever-2 follow-up: the greedy head admits the dense tied-4-bit
+# class (the dense Qwen3-4B), not just qwen3_5 - the word route is G14C's
+# default and the 5-dispatch vocab tail is the lever.
+
+
+class _DenseText:
+    args = types.SimpleNamespace(tie_word_embeddings=True)
+    model = types.SimpleNamespace(embed_tokens=None)
+
+
+class _UntiedText:
+    args = types.SimpleNamespace(tie_word_embeddings=False)
+    model = types.SimpleNamespace(embed_tokens=None)
+
+
+class _FakeEmb:
+    bits = 4
+    group_size = 64
+    mode = "affine"
+    weight = types.SimpleNamespace(shape=(100, 256))
+    scales = object()
+    biases = object()
+    _greedy_high_bits = object()
+
+    def __contains__(self, key):
+        return key == "biases"
+
+    def as_linear(self, _hidden):
+        return "logits"
+
+
+class _FakeFast:
+    @staticmethod
+    def greedy_quantized_argmax(*_a, **_k):
+        return ("tok", "rest")
+
+
+class _FakeMx:
+    fast = _FakeFast()
+    bfloat16 = "bf16"
+    array = object
+
+    @staticmethod
+    def device_info():
+        return {"device_name": "Apple M2 Max (G14C B1)"}
+
+
+def _eval_head_on_model(src, model_obj):
+    ns = {
+        "mx": _FakeMx(),
+        "nn": types.SimpleNamespace(QuantizedEmbedding=_FakeEmb),
+        "types": types,
+        "os": os,
+    }
+    patched = src.replace("from .models import qwen3_5", "")
+    exec(patched, ns)
+    return ns["_greedy_head"](model_obj)
+
+
+class DenseAdmissionTests(unittest.TestCase):
+    def test_dense_tied_class_is_admitted_on_g14c(self):
+        src = _extract_greedy_head_source(PATCH_PATHS[0])
+        model = _DenseText()
+        model.model.embed_tokens = _FakeEmb()
+        head = _eval_head_on_model(src, model)
+        self.assertIsNotNone(head, "the dense tied-4-bit class must be admitted on G14C")
+
+    def test_untied_head_is_not_admitted(self):
+        src = _extract_greedy_head_source(PATCH_PATHS[0])
+        model = _UntiedText()
+        model.model.embed_tokens = _FakeEmb()
+        head = _eval_head_on_model(src, model)
+        self.assertIsNone(head, "an untied head has no greedy-argmax contract")
