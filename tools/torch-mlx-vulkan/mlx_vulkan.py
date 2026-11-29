@@ -5312,23 +5312,6 @@ def _heaviside(a, values):
     return out.astype(a.dtype)
 
 
-def _frexp(a):
-    # aten.frexp: (mantissa m in (-1,-0.5] U {0} U [0.5,1), int32 exponent e)
-    # with x = m * 2^e. Subnormals are scaled up by 2^25 first so log2 and
-    # the division stay in the normal range.
-    a, f = _opmath_f32(a)
-    ax = mx.abs(f)
-    tiny = mx.logical_and(mx.less(ax, 1.1754943508222875e-38),
-                          mx.greater(ax, 0))
-    fs = mx.where(tiny, f * 33554432.0, f)          # 2^25
-    e2 = mx.floor(mx.log2(mx.abs(fs))) + 1
-    m = fs / mx.power(2.0, e2)
-    e = e2 - mx.where(tiny, 25.0, 0.0)
-    zero = f == 0
-    return (mx.where(zero, f, m).astype(a.dtype),
-            mx.where(zero, mx.zeros_like(e), e).astype(mx.int32))
-
-
 def _frexp_f64(a, f):
     # Non-f32 fallback: float math stays exact (no f32 subnormal flush).
     ax = mx.abs(f)
