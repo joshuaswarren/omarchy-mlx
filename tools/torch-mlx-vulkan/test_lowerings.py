@@ -3805,6 +3805,8 @@ def test_misc_math_extras():
         (torch.ops.aten.hypot.default, (xh, yh), {}, "hypot"),
         (torch.ops.aten.gcd.default, (xi, yi), {}, "gcd"),
         (torch.ops.aten.lcm.default, (xi, yi), {}, "lcm"),
+        (torch.ops.aten.gcd_.default, (xi, yi), {}, "gcd"),
+        (torch.ops.aten.lcm_.default, (xi, yi), {}, "lcm"),
     ]
     for target, ins, kwargs, fam in cases:
         ref = target(*[a.clone() for a in ins], **kwargs)

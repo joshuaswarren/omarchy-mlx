@@ -7493,6 +7493,8 @@ _FUNC_SPECS = {
         _mx(a), nan=nan, posinf=posinf, neginf=neginf),
     "hypot": _hypot,
     "gcd": _gcd, "lcm": _lcm,
+    "gcd_": lambda a, b: _inplace_result(_gcd(a, b), a),
+    "lcm_": lambda a, b: _inplace_result(_lcm(a, b), a),
     "negative": mx.negative, "isnan": mx.isnan, "isinf": mx.isinf,
     "isposinf": mx.isposinf, "isneginf": mx.isneginf,
     # aten.sign/sgn: sign(0)=0, sign(NaN)=0 (sign-bit extraction); mx.sign
