@@ -309,24 +309,48 @@ inline bool qmm_cheap_deq_env() {
   return env != nullptr && env[0] == '1';
 }
 
+// Ragged-M eligibility for the shift-back K64 FullM twins: a prompt whose row
+// count is at least one tile but not a multiple of it (mlx-lm prefills
+// prompt[:-1], so ctx 512 -> M 511 and ctx 2048 -> M 2047) takes the tail-free
+// 103-GPR build with the final row tile shifted back to matrix_m - rows,
+// instead of the a_tail-staged build. Same per-output k chain: bit-exact.
+// MLX_OMARCHY_QMM_SHIFT_FM=0 restores the staged tail build for A/B. Pure.
+inline bool qmm_shift_m_eligible(uint32_t matrix_m, uint32_t rows) {
+  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_SHIFT_FM");
+  if (env != nullptr && env[0] == '0') {
+    return false;
+  }
+  return rows != 0u && matrix_m >= rows && (matrix_m % rows) != 0u;
+}
+
 // Landed G4+LdsPad default, or an env-gated dequant-ratio twin of it.
 // The per-output k chain is unchanged; only staging granularity, the
 // number of rows sharing one W tile, or the nibble->f32 conversion
 // changes. full_m selects the compile-time tail-free build when
 // matrix_m % rows == 0 (keeps GPRs at 103 / 1024 threads per core).
+//
+// shift_m selects the ragged-M twin of the K64 FullM builds (see
+// qmm_shift_m_eligible); it is ignored where no such twin exists.
 inline omarchy::ComputeKernel qmm_g4_pad_ratio_kernel(
     uint32_t rows,
     bool sg4,
     uint32_t step_k,
     bool cheap,
-    bool full_m = false) {
+    bool full_m = false,
+    bool shift_m = false) {
   using K = omarchy::ComputeKernel;
   if (rows == 128u) {
+    if (shift_m) {
+      return K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM;
+    }
     return full_m ? K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM
                   : K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64;
   }
   if (rows == 64u && sg4) {
     if (step_k == 64u) {
+      if (shift_m) {
+        return K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftM;
+      }
       return full_m ? K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullM
                     : K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64;
     }
