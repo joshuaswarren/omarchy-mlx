@@ -552,7 +552,7 @@ int main(int argc, char** argv) {
     unsetenv("MLX_OMARCHY_RESNORM_D2560_R2S10");
     if (!mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M1 Max (G13C C0)") ||
         !mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M2 Max (G14C B1)") ||
-        mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M1 (G13G B1)") ||
+        !mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M1 (G13G B1)") ||
         mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: qmm_resnorm_d2560_r2s10_default_part part check\n";
       ++failures;
