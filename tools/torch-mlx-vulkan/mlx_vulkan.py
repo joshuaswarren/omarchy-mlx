@@ -2557,6 +2557,70 @@ def _index_fill(self, dim, index, value):
     upd = mx.where(hit[None, :, None], v, base)
     return upd.reshape(a.shape).astype(a.dtype)
 
+
+def _index_put(self, indices, values, accumulate=False):
+    """aten.index_put(self, indices, values, accumulate=False): advanced-
+    indexing assignment on a copy, for the standard case where the index
+    tensors enumerate the leading len(indices) dimensions. values
+    broadcast to bshape + a.shape[len(indices):], duplicate indices keep
+    the last write, and negative indices wrap - all like torch.
+    accumulate=True defers: the backend has no atomic scatter primitive
+    (the executor falls back to torch CPU, which is torch's own
+    accumulate semantics)."""
+    if accumulate:
+        return _raise("aten.index_put accumulate=True: no atomic scatter primitive")
+    a = _mx(self)
+    if not isinstance(indices, (tuple, list)):
+        indices = (indices,)
+    n_adv = len(indices)
+    if a.ndim < n_adv:
+        return _raise("aten.index_put: more index tensors than dims")
+    if any(t is None for t in indices):
+        return _raise("aten.index_put: None index entries")
+    # aten reads bool index tensors as masks (masked positions), not as
+    # 0/1 integers - defer rather than write the wrong positions.
+    if any(mx.issubdtype(_mx(t).dtype, mx.bool_) for t in indices):
+        return _raise("aten.index_put: bool mask indices")
+    # torch accepts long/int/byte indices only; a float index would
+    # truncate silently in the int32 cast below, so defer.
+    if any(not mx.issubdtype(_mx(t).dtype, mx.integer) for t in indices):
+        return _raise("aten.index_put: non-integral index dtype")
+    idx_ts = []
+    for i, t in enumerate(indices):
+        tt = _mx(t).astype(mx.int32)
+        dim_sz = a.shape[i]
+        tt = tt + dim_sz * (tt < 0)  # negative indices wrap, like torch
+        if bool(((tt < 0) | (tt >= dim_sz)).any().item()):
+            return _raise("aten.index_put: index out of range")
+        idx_ts.append(tt)
+    # torch advanced-index rules: broadcast the index tensors to one shape
+    bshape = np.broadcast_shapes(*[tuple(t.shape) for t in idx_ts])
+    idx_ts = [mx.broadcast_to(t, bshape) for t in idx_ts]
+    trailing = int(np.prod(a.shape[n_adv:])) if a.ndim > n_adv else 1
+    # group-linear position inside the leading n_adv dims (row-major)
+    lin = mx.zeros(bshape, mx.int32)
+    stride = 1
+    for i in range(n_adv - 1, -1, -1):
+        lin = lin + idx_ts[i] * stride
+        stride *= a.shape[i]
+    lin_flat = lin.reshape(-1)
+    nb = int(lin_flat.shape[0])
+    flat = a.reshape(-1)
+    pos = mx.arange(int(flat.shape[0]), dtype=mx.int32)
+    grp, tail = pos // trailing, pos % trailing
+    # last write wins: the largest matching index slot per output element
+    # (one numel x bshape compare - fine at lowering-graph scale, O(n*B)
+    # memory if both are large)
+    sel = mx.max((grp[:, None] == lin_flat[None, :]).astype(mx.int32)
+                 * (mx.arange(nb, dtype=mx.int32) + 1)[None, :], axis=1)
+    vshape = tuple(bshape) + tuple(a.shape[n_adv:])
+    vv = _mx(values)
+    if isinstance(vv, mx.array) and vv.dtype != a.dtype:
+        return _raise("aten.index_put: values dtype must match self dtype")
+    vals_b = mx.broadcast_to(vv, vshape).astype(a.dtype).reshape(-1)
+    upd = mx.take(vals_b, mx.maximum((sel - 1) * trailing + tail, 0))
+    out_flat = mx.where(sel > 0, upd, flat)
+    return out_flat.reshape(a.shape).astype(a.dtype)
 def _alpha_arith(a, b, alpha, sign):
     # aten.add/sub (self, other, *, alpha=1): self +/- alpha*other. Torch
     # rejects sub on bool operands and a floating alpha when the promoted
@@ -8384,6 +8448,10 @@ def make_compiled_executor(gm, dt=None, return_all_outputs=False):
                 t, dim, idx, src = args[0], args[1], args[2], args[3]
                 if dim < 0:
                     dim += src.ndim
+                if not mx.issubdtype(idx.dtype, mx.integer):
+                    _raise("index_copy_: non-integral index dtype")
+                if isinstance(src, mx.array) and src.dtype != t.dtype:
+                    _raise("index_copy_: src dtype must match self dtype")
                 sh = [1] * src.ndim
                 sh[dim] = idx.shape[0] if idx.ndim else 1
                 ib = mx.broadcast_to(idx.reshape(sh).astype(mx.int32), src.shape)
