@@ -5,6 +5,8 @@ Inputs:
   --profile  MLX_OMARCHY_GPU_PROFILE NDJSON (events: meta/b/d/s/q/j/end)
   --windows  driver jsonl (meta line + per-token t0/t1)
   --compute-h  overlay/mlx/backend/omarchy/compute.h (kernel enum names)
+  --model-bytes  total model weight bytes (optional; reports how much of
+    it the measured weight stream covers)
 
 Method:
   - Windows: token i window = [t1[i-1], t1[i]] (steady state: everything
@@ -23,6 +25,7 @@ import argparse
 import json
 import re
 import statistics
+import sys
 
 
 def kernel_names(path):
@@ -52,6 +55,16 @@ def is_honeykrisp_device(device_name):
     return "apple" in name or "honeykrisp" in name
 
 
+# Kernels that stream model weights in decode (dense/quant GEMV+GEMM and
+# dequant), vs activation-only work. A weight dispatch's largest binding
+# is its weight read; the small bindings beside it are activations.
+WEIGHT_KERNEL_PREFIXES = ("Matmul", "Qmm", "GatherQmm", "Dequant")
+
+
+def is_weight_kernel(name):
+    return name.startswith(WEIGHT_KERNEL_PREFIXES)
+
+
 def tick_delta(start, end, valid_bits):
     if end >= start:
         return end - start
@@ -69,6 +82,8 @@ ap.add_argument("--compute-h", required=True)
 ap.add_argument("--out", default="")
 ap.add_argument("--timing-mode", choices=("auto", "dt1", "t1-t0"), default="auto",
                 help="auto uses dt1=t1[i]-t1[i-1] (same submit) on Apple/Honeykrisp and t1-t0 elsewhere")
+ap.add_argument("--model-bytes", type=float, default=0.0,
+                help="total model weight bytes; adds coverage vs the per-token weight stream")
 a = ap.parse_args()
 
 names = kernel_names(a.compute_h)
@@ -129,7 +144,8 @@ rows = []
 for i in range(len(wins)):
     rows.append({"wall_ns": edges[i + 1] - edges[i], "disp": 0, "sub": 0,
                  "join": 0, "gpu_ns": 0.0, "join_wait_ns": 0,
-                 "submit_host_ns": 0, "kern": {}, "kc": {}})
+                 "submit_host_ns": 0, "kern": {}, "kc": {},
+                 "w_ns": {}, "w_cnt": {}, "w_bytes": {}})
 
 use_dt1 = (
     a.timing_mode == "dt1"
@@ -171,6 +187,14 @@ for sid, s in subs.items():
         key = f"{kn}|n={d['n']}|op={d['op']}"
         r["kern"][key] = r["kern"].get(key, 0.0) + gpu
         r["kc"][key] = r["kc"].get(key, 0) + 1
+        if is_weight_kernel(kn):
+            r["w_ns"][kn] = r["w_ns"].get(kn, 0.0) + gpu
+            r["w_cnt"][kn] = r["w_cnt"].get(kn, 0) + 1
+            bindings = d.get("b") or []
+            r["w_bytes"][kn] = r["w_bytes"].get(kn, 0) + max(
+                (b[2] for b in bindings if isinstance(b, list) and len(b) >= 3),
+                default=0,
+            )
 
 for j in joins:
     w = win_of(j["t"])
@@ -199,6 +223,41 @@ for r in steady:
         agg[k] = agg.get(k, 0.0) + v
     for k, v in r["kc"].items():
         aggc[k] = aggc.get(k, 0) + v
+
+# Weight-streaming kernels: bytes = largest binding range per dispatch
+# (the weight tensor beside small activation bindings). GB/s is bound
+# weight bytes over that kernel's GPU ns across steady tokens.
+w_ns = {}
+w_cnt = {}
+w_bytes = {}
+for r in steady:
+    for k, v in r["w_ns"].items():
+        w_ns[k] = w_ns.get(k, 0.0) + v
+    for k, v in r["w_cnt"].items():
+        w_cnt[k] = w_cnt.get(k, 0) + v
+    for k, v in r["w_bytes"].items():
+        w_bytes[k] = w_bytes.get(k, 0) + v
+
+w_tot_bytes = sum(w_bytes.values())
+w_tok_bytes = w_tot_bytes / len(steady) if steady else 0
+per_kernel = sorted(
+    [(k, w_cnt[k], round(w_ns[k] / 1e6, 3),
+      w_bytes[k],
+      round(w_bytes[k] / w_ns[k], 1) if w_ns[k] else 0)
+     for k in w_ns],
+    key=lambda x: -x[4],
+)
+weight_bandwidth = {
+    "model_bytes": a.model_bytes or None,
+    "weight_bytes_total": w_tot_bytes,
+    "weight_bytes_per_token": round(w_tok_bytes, 1),
+    "model_coverage": round(w_tok_bytes / a.model_bytes, 4) if a.model_bytes else None,
+    "per_kernel": [
+        {"kernel": k, "dispatches": c, "gpu_ms": ms,
+         "weight_bytes": wb, "weight_GB_s": g}
+        for k, c, ms, wb, g in per_kernel
+    ],
+}
 
 out = {
     "period_ns": period_ns,
@@ -229,6 +288,7 @@ out = {
     "top_kernels_by_count": sorted(
         [(k, n, round(agg.get(k, 0.0) / 1e6, 3)) for k, n in aggc.items()], key=lambda x: -x[1]
     )[:20],
+    "weight_bandwidth": weight_bandwidth,
     "per_token": [
         {"i": i + 4, "wall_ms": round(r["wall_ns"] / 1e6, 3), "gpu_ms": round(r["gpu_ns"] / 1e6, 3),
          "disp": r["disp"], "sub": r["sub"], "join": r["join"]}
@@ -239,3 +299,17 @@ js = json.dumps(out, indent=1)
 if a.out:
     open(a.out, "w").write(js)
 print(js)
+
+if per_kernel:
+    mb_tok = w_tok_bytes / 1e6
+    sys.stderr.write("\nweight GB/s (bound weight bytes / kernel GPU ns, steady tokens)\n")
+    sys.stderr.write(f"{'kernel':<24} {'disp':>6} {'gpu_ms':>10} {'MB/tok':>10} {'GB/s':>8}\n")
+    for k, c, ms, wb, g in per_kernel[:20]:
+        sys.stderr.write(
+            f"{k:<24} {c:>6} {ms:>10.3f} {wb / len(steady) / 1e6:>10.2f} {g:>8.1f}\n")
+    sys.stderr.write(f"{'TOTAL':<24} {sum(w_cnt.values()):>6} "
+                     f"{sum(w_ns.values()) / 1e6:>10.3f} {mb_tok:>10.2f} "
+                     f"{w_tot_bytes / sum(w_ns.values()) if sum(w_ns.values()) else 0:>8.1f}\n")
+    if a.model_bytes:
+        sys.stderr.write(
+            f"model_bytes={a.model_bytes:.0f}  coverage={weight_bandwidth['model_coverage']:.4f}\n")
