@@ -2089,6 +2089,118 @@ def _kthvalue(a, k, dim=-1, keepdim=False):
     return (vals.astype(a.dtype), sel_idx.astype(mx.int64))
 
 
+def _amin(a, dim=(), keepdim=False, *a_, **k_):
+    # aten.amin(self, int[] dim=[], keepdim) — multi-dim tuple min; an empty
+    # dim list reduces every dim, and torch tolerates dim 0/-1 on a 0-d
+    # tensor and reduces nothing (same pattern as _sum).
+    a = _mx(a)
+    if a.ndim == 0:
+        return a
+    if dim is None:
+        return mx.min(a, keepdims=keepdim)
+    axis = tuple(dim) if isinstance(dim, (list, tuple)) else dim
+    return mx.min(a, axis=None if axis == () else axis, keepdims=keepdim)
+
+
+def _amax(a, dim=(), keepdim=False, *a_, **k_):
+    a = _mx(a)
+    if a.ndim == 0:
+        return a
+    if dim is None:
+        return mx.max(a, keepdims=keepdim)
+    axis = tuple(dim) if isinstance(dim, (list, tuple)) else dim
+    return mx.max(a, axis=None if axis == () else axis, keepdims=keepdim)
+
+
+def _aminmax(a, dim=None, keepdim=False):
+    # aten.aminmax(self, *, int? dim=None, keepdim) — a single optional dim:
+    # None reduces every dim to two scalars, an int reduces that axis.
+    a = _mx(a)
+    if a.ndim == 0 and dim is not None:
+        return (a, a)
+    return (mx.min(a, axis=dim, keepdims=keepdim),
+            mx.max(a, axis=dim, keepdims=keepdim))
+
+
+def _prod(a, dim=None, keepdim=False, dtype=None, **k):
+    # aten.prod(self, dtype) and aten.prod.dim_int(self, dim, keepdim, dtype)
+    # share the opname: dim arrives positionally as an int or is absent.
+    a = _mx(a)
+    if dtype is not None:
+        if dtype not in _MX_DT:
+            return _raise(f"prod dtype {dtype}")
+        a = a.astype(_MX_DT[dtype])  # aten casts the INPUT before reducing
+    elif _is_integral_dtype(a.dtype):
+        # torch.prod promotes integral/bool inputs to int64 when dtype is
+        # unset; without it the product also wraps at 2**31.
+        a = a.astype(mx.int64)
+    if a.ndim == 0:
+        return a
+    axis = tuple(dim) if isinstance(dim, (list, tuple)) else dim
+    return mx.prod(a, axis=None if axis == () else axis, keepdims=keepdim)
+
+
+def _nanmedian(a, dim=None, keepdim=False):
+    """aten.nanmedian parity: the lower middle of the non-NaN elements.
+    NaNs sort to the end of an ascending order by replacing them with +inf
+    before the argsort (the sorted values still carry the original NaN).
+    dim variant returns (values, indices); the index points at a position
+    holding the returned value. keepdim needs no extra axis: the gathered
+    size-1 axis already sits at dim (the 40149b27e5 rule)."""
+    a = _mx(a)
+    isnan = (mx.isnan(a) if mx.issubdtype(a.dtype, mx.floating)
+             else mx.zeros(a.shape, mx.bool_))
+    af = mx.where(isnan, mx.array(float("inf"), a.dtype), a)
+    if dim is None:
+        # scalar reduce over the whole tensor
+        flat = af.reshape(-1)
+        flat_nan = isnan.reshape(-1)
+        if mx.issubdtype(flat.dtype, mx.integer):
+            with mx.stream(mx.cpu):
+                idx = mx.argsort(flat, axis=-1)
+        else:
+            # (isnan, value) lexsort: a masked NaN and a real +inf tie on
+            # the sort key, and a plain argsort can put the NaN first.
+            # argsort is stable, so ordering by isnan first keeps real
+            # +inf ahead of the masked tail inside the tie block.
+            i1 = mx.argsort(flat_nan.astype(mx.int32), axis=-1)
+            i2 = mx.argsort(mx.take_along_axis(flat, i1, axis=-1), axis=-1)
+            idx = mx.take_along_axis(i1, i2, axis=-1)
+        v = mx.take_along_axis(a.reshape(-1), idx, axis=-1)
+        m = mx.sum(mx.logical_not(flat_nan).astype(mx.int32))
+        # all-NaN input: sel clamps to 0 and every position holds NaN anyway
+        sel = mx.maximum((m - 1) // 2, 0)
+        return mx.take(v, sel).astype(a.dtype)
+    dim = dim % a.ndim
+    perm = [i for i in range(a.ndim) if i != dim] + [dim]
+    at = mx.transpose(a, axes=perm)
+    aft = mx.transpose(af, axes=perm)
+    # integral sorts run on an explicit CPU stream (no int64 argsort kernel
+    # in the omarchy backend); see _mode
+    if mx.issubdtype(at.dtype, mx.integer):
+        with mx.stream(mx.cpu):
+            idx = mx.argsort(aft, axis=-1)
+    else:
+        isnant0 = mx.transpose(isnan, axes=perm)
+        i1 = mx.argsort(isnant0.astype(mx.int32), axis=-1)
+        i2 = mx.argsort(mx.take_along_axis(aft, i1, axis=-1), axis=-1)
+        idx = mx.take_along_axis(i1, i2, axis=-1)
+    v = mx.take_along_axis(at, idx, axis=-1)
+    isnant = mx.transpose(isnan, axes=perm)
+    m = mx.sum(mx.logical_not(isnant).astype(mx.int32), axis=-1, keepdims=True)
+    # all-NaN rows clamp to slot 0 (still a NaN position -> NaN, like torch)
+    sel = mx.maximum((m - 1) // 2, 0)
+    vals = mx.take_along_axis(v, sel, axis=-1)
+    index = mx.take_along_axis(idx, sel, axis=-1)
+    inv = [perm.index(i) for i in range(a.ndim)]
+    vals = mx.transpose(vals, axes=inv)
+    index = mx.transpose(index, axes=inv)
+    if not keepdim:
+        vals = mx.squeeze(vals, dim)
+        index = mx.squeeze(index, dim)
+    return (vals.astype(a.dtype), index.astype(mx.int64))
+
+
 def _is_integral_dtype(dt):
     return mx.issubdtype(dt, mx.integer) or mx.issubdtype(dt, mx.bool_)
 
@@ -3524,6 +3636,66 @@ def _glu(a, dim=-1):
     lo, hi = mx.split(f, 2, axis=dim % a.ndim)
     return (lo * mx.sigmoid(hi)).astype(a.dtype)
 
+def _dir_stack(t, kind):
+    # aten.hstack/vstack/dstack/column_stack/row_stack take Tensor[] and
+    # concatenate on a fixed axis with promotion: vstack pads 1-D inputs to
+    # (1,N), dstack pads 1-D to (1,N,1) and 2-D to (M,N,1), column_stack
+    # pads 1-D to (N,1), and hstack concatenates on axis 0 for all-1-D
+    # input, else axis 1. row_stack is vstack under a second name.
+    xs = [_mx(x) for x in t]
+    if kind == "hstack":
+        axis = 0 if all(x.ndim <= 1 for x in xs) else 1
+    elif kind == "vstack":
+        xs = [mx.reshape(x, (1, -1)) if x.ndim == 1 else x for x in xs]
+        axis = 0
+    elif kind == "dstack":
+        xs = [mx.reshape(x, (1, x.shape[0], 1)) if x.ndim == 1 else
+              mx.reshape(x, (x.shape[0], x.shape[1], 1)) if x.ndim == 2 else x
+              for x in xs]
+        axis = 2
+    else:  # column_stack
+        xs = [mx.reshape(x, (-1, 1)) if x.ndim == 1 else x for x in xs]
+        axis = 1
+    return _cat_impl(xs, axis)
+
+
+def _dir_split(a, indices_or_sections, kind):
+    # aten.hsplit/vsplit/dsplit split on a fixed axis (hsplit axis 1 for
+    # ndim >= 2, else axis 0; vsplit axis 0 with ndim >= 2; dsplit axis 2
+    # with ndim >= 3) by a section count or a list of split indices — an
+    # int is a section count, a list is split points, not sizes.
+    a = _mx(a)
+    if kind == "hsplit":
+        axis = 1 if a.ndim >= 2 else 0
+    elif kind == "vsplit":
+        if a.ndim < 2:
+            return _raise("vsplit")
+        axis = 0
+    else:
+        if a.ndim < 3:
+            return _raise("dsplit")
+        axis = 2
+    return tuple(mx.split(a, indices_or_sections, axis=axis))
+
+
+def _unflatten(a, dim, sizes):
+    # aten.unflatten(input, dim, sizes): reshape one dim to `sizes`; at most
+    # one -1 entry is allowed and infers from the dim size.
+    a = _mx(a)
+    dim = dim % a.ndim
+    sizes = list(sizes)
+    if sizes.count(-1) > 1:
+        return _raise("unflatten -1")
+    if -1 in sizes:
+        known = 1
+        for s in sizes:
+            if s != -1:
+                known *= s
+        if a.shape[dim] % known:
+            return _raise("unflatten size")
+        sizes[sizes.index(-1)] = a.shape[dim] // known
+    shape = list(a.shape[:dim]) + sizes + list(a.shape[dim + 1:])
+    return mx.reshape(a, shape)
 def _pixel_shuffle(a, upscale_factor):
     # aten.pixel_shuffle(input, r): (N, C*r*r, H, W) -> (N, C, H*r, W*r)
     # by moving the r*r channel blocks into the spatial dims.
@@ -6361,10 +6533,6 @@ _FUNC_SPECS = {
     "unsafe_split": _unsafe_split,
     "unsafe_split_with_sizes": _unsafe_split,
     "unsafe_chunk": _chunk,
-    "hsplit": _hsplit,
-    "vsplit": _vsplit,
-    "dsplit": _dsplit,
-    "unflatten": lambda a, dim, sizes: mx.reshape(_mx(a), a.shape[:dim % a.ndim] + tuple(sizes) + a.shape[dim % a.ndim + 1:]),
     "swapdims": lambda a, dim0, dim1: mx.transpose(a, axes=_perm_swap(a, dim0, dim1)),
     "adjoint": lambda a: mx.swapaxes(_mx(a), -2, -1),
     "mT": lambda a: mx.swapaxes(_mx(a), -2, -1),
@@ -6430,6 +6598,8 @@ _FUNC_SPECS = {
     "masked_scatter": _masked_scatter,
     "as_strided_scatter": _as_strided_scatter,
     "mean": _mean, "sum": _sum,
+    "amin": _amin, "amax": _amax, "aminmax": _aminmax,
+    "prod": _prod, "nanmedian": _nanmedian,
     # PT-AL-g: aten.logsumexp(self, int[1] dim, keepdim) — the dim list
     # becomes the axis tuple; mx.logsumexp is the same stable reduction.
     "logsumexp": lambda a, dim, keepdim=False: mx.logsumexp(_mx(a), axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim),
@@ -6767,6 +6937,16 @@ _FUNC_SPECS = {
     "prelu": _prelu,
     "threshold": lambda a, threshold, value: _threshold(a, threshold, value),
     "threshold_": lambda a, threshold, value: _threshold(a, threshold, value),
+    # the directional stack/split helpers (Q-60).
+    "hstack": lambda t: _dir_stack(t, "hstack"),
+    "vstack": lambda t: _dir_stack(t, "vstack"),
+    "row_stack": lambda t: _dir_stack(t, "vstack"),
+    "dstack": lambda t: _dir_stack(t, "dstack"),
+    "column_stack": lambda t: _dir_stack(t, "column_stack"),
+    "hsplit": lambda a, ios: _dir_split(a, ios, "hsplit"),
+    "vsplit": lambda a, ios: _dir_split(a, ios, "vsplit"),
+    "dsplit": lambda a, ios: _dir_split(a, ios, "dsplit"),
+    "unflatten": _unflatten,
     # the shape/index extras (Q-64).
     "pixel_shuffle": _pixel_shuffle,
     "pixel_unshuffle": _pixel_unshuffle,
@@ -7245,7 +7425,12 @@ _SAMPLERS = {"uniform", "normal", "cauchy", "exponential", "geometric",
 # torch tensors (e.g. pool bwd behind an unlowered conv/bn backward), and
 # cheap elementwise binops whose sampled forms can arrive with scalar-only
 # args (aten.mul.default(2, 3) style — no mx input to trip has_mx)
-_ALWAYS_LOWER = {"max_pool2d", "max_pool2d_with_indices",
+# tensor-rearrangement ops: dtype-exact in mx, so their args convert with
+# the exact bf16 view instead of the arithmetic-op fallback-to-CPU path
+_EXACT_BF16 = {"hstack", "vstack", "dstack", "column_stack", "row_stack"}
+
+_ALWAYS_LOWER = {"hstack", "vstack", "dstack", "column_stack", "row_stack",
+                 "max_pool2d", "max_pool2d_with_indices",
                  "quantile", "nanquantile", "diagonal", "trace",
                  "max_pool2d_with_indices_backward", "avg_pool2d",
                  "avg_pool2d_backward", "adaptive_avg_pool2d",
@@ -7374,11 +7559,14 @@ def make_executor(gm):
             return type(a)(resolve(x, env) for x in a)
         return a
 
-    def _deep_mx(v):
+    def _deep_mx(v, exact_bf16=False):
         if isinstance(v, torch.Tensor):
+            if exact_bf16:
+                return _mx(v)  # rearrangement ops are dtype-exact: the
+                # uint16 view keeps bf16 exact where mx.array(numpy) fails
             return mx.array(v.detach().cpu().numpy())
         if isinstance(v, (tuple, list)):
-            return type(v)(_deep_mx(x) for x in v)
+            return type(v)(_deep_mx(x, exact_bf16) for x in v)
         return v
 
     def has_mx(v):
@@ -7450,7 +7638,7 @@ def make_executor(gm):
                     lowering = None
                 if lowering is not None and (has_mx(args) or is_producer):
                     try:
-                        val = lowering(*_deep_mx(args), **{k: _deep_mx(v) for k, v in kwargs.items()})
+                        val = lowering(*_deep_mx(args, name in _EXACT_BF16), **{k: _deep_mx(v) for k, v in kwargs.items()})
                         on_mlx = True
                         # d-review: an in-place ATen op (masked_fill_, add_, ...)
                         # must mutate the graph's input placeholder, so later
