@@ -306,6 +306,21 @@ class TestOmarchyTorchBackend(unittest.TestCase):
                 ref = aten_fn(xi, divisor).numpy()
                 got = np.array(ATEN_TABLE[name](mx_xi, mx.array(divisor.numpy())).astype(mx.float32))
                 self.assertTrue(np.array_equal(got, ref, equal_nan=True), (name, got, ref))
+        # An infinite dividend is NaN in torch for every finite divisor -
+        # the gate must not hand the dividend back when the dividend is inf.
+        ai = torch.tensor([inf, -inf, inf, -inf])
+        df = torch.tensor([2.0, -2.0, 3.0, -3.0])
+        ii = torch.tensor([inf, inf, -inf, -inf])
+        mx_ai = mx.array(ai.numpy())
+        for name in ("fmod", "remainder"):
+            aten_fn = {
+                "fmod": torch.ops.aten.fmod.Tensor,
+                "remainder": torch.ops.aten.remainder.Tensor,
+            }[name]
+            for divisor, mx_d in ((df, mx.array(df.numpy())), (ii, mx.array(ii.numpy()))):
+                ref = aten_fn(ai, divisor).numpy()
+                got = np.array(ATEN_TABLE[name](mx_ai, mx_d).astype(mx.float32))
+                self.assertTrue(np.array_equal(got, ref, equal_nan=True), (name, got, ref))
         # lerp extrapolates past end for weight > 1: exact linear contract.
         start = mx.array([0.0, 1.0])
         end = mx.array([2.0, 3.0])

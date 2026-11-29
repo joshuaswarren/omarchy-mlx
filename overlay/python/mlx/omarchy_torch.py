@@ -668,10 +668,12 @@ def _fmod(a, b):
     # torch.fmod is the C trunc remainder (sign follows the dividend),
     # not Python floor-mod. An infinite divisor yields the dividend in
     # torch (a/b = +-0, so the correction term vanishes); the naive
-    # a - b*trunc(a/b) computes b*0 = NaN on the GPU float path, so gate it.
+    # a - b*trunc(a/b) computes b*0 = NaN on the GPU float path, so gate it -
+    # but only for finite dividends: an infinite dividend is NaN in torch.
     a, b = _mx(a), _mx(b)
     r = a - mx.trunc(a / b) * b
-    return mx.where(mx.isinf(b), a, r)
+    gate = mx.where(mx.isfinite(a), a, r)
+    return mx.where(mx.isinf(b), gate, r)
 
 def _remainder(a, b):
     # torch.remainder is the floor remainder (sign follows the divisor,
@@ -679,12 +681,13 @@ def _remainder(a, b):
     # divisors follow x - y*floor(x/y) with the true floor of the subnormal
     # quotient: the quotient's sign matches a*b, so floor(+tiny) = 0 -> x,
     # floor(-tiny) = -1 -> x + y (the divisor's signed infinity); a zero
-    # dividend stays 0 and a NaN dividend stays NaN. The GPU float_modulo
-    # NaNs on all of these (inf*0), so gate them.
+    # dividend stays 0 and a NaN or infinite dividend stays NaN. The GPU
+    # float_modulo NaNs on all of these (inf*0), so gate them.
     a, b = _mx(a), _mx(b)
     r = mx.remainder(a, b)
     ifinf = mx.where(a == 0, a, mx.where(a * b > 0, a, b))
     ifinf = mx.where(mx.isnan(a), a, ifinf)
+    ifinf = mx.where(mx.isfinite(a), ifinf, r)
     return mx.where(mx.isinf(b), ifinf, r)
 
 def _glu(a, dim=-1):
