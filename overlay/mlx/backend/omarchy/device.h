@@ -349,7 +349,7 @@ inline bool should_auto_enable_agx_hoist_loads(
 }
 
 // Whether Runtime::init_impl() should default HK_PERFTEST=batch before
-// vkCreateInstance so Mesa Honeykrisp batches up to 64 control streams per
+// vkCreateInstance so Mesa Honeykrisp batches control streams per
 // DRM_IOCTL_ASAHI_SUBMIT (hk_queue.c max_commands_per_submit).
 // Strictly gated to Apple M6 (apple,t8152 / G18G): on the m6usb kernel the
 // GPU sits behind a USB mailbox transport, so the default one-ioctl-per-
@@ -357,7 +357,15 @@ inline bool should_auto_enable_agx_hoist_loads(
 // USB round-trips (~80% of decode wall at 6.7 tok/s on the 2B, DEC-40).
 // On native-bus parts the same ioctl costs ~20us and hides under GPU time.
 // The upstream flake caveat for batched submits is VDM lossless-compression
-// specific; omarchy submits CDM (compute) streams only. Respects any
+// specific; omarchy submits CDM (compute) streams only.
+//
+// Flag semantics differ across Mesa builds: on main-lineage Honeykrisp
+// "batch" is an opt-in hk_perf_options token (HK_PERF_BATCH) that lifts
+// max_commands_per_submit from 1 to a hardcoded 64, so this env set is
+// load-bearing there; on the fleet's m6-g18g-int2 Mesa the table carries
+// only "nobatch", batching is already the default, and the depth is
+// bounded by the kernel's reported max_commands_per_submission - the env
+// set is a no-op and HK_PERFTEST=nobatch is the opt-out. Respects any
 // explicit HK_PERFTEST setting. Pure.
 inline bool should_auto_enable_hk_perftest_batch(
     std::string_view dt_compatible,
