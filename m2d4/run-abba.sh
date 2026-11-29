@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# M2D-4 respin ABBA: staged-Q QROPE fold (env=1) vs unfused (env=0),
-# same wheel both arms, 5 alternating pairs, ctx512 + ctx2048, Qwen3-4B.
+# M2D-4 respin ABBA, LEGS-ONLY: staged-Q QROPE fold (env=1) vs unfused (env=0),
+# same prestaged wheel both arms, 5 alternating pairs, ctx512 + ctx2048,
+# Qwen3-4B. No on-target build: the wheel staged at $SRC/dist was built
+# on-target at SHA during the earlier attempt. Legs go through gpu-turn so
+# they serialize with every other lane's GPU work on this box.
 set -euo pipefail
 test "$(hostname)" = jwm2-linux
 # The ticket preflight already pins the boot id; duplicating it here only
@@ -16,31 +19,14 @@ D=$BASE/out
 mkdir -p "$D"
 rm -f "$D"/win-*.ndjson "$D"/err-*.log
 
-echo "== m2d4 build $(date -u +%FT%TZ) sha=$SHA"
-# A prior attempt's work dir already has the overlay patches applied;
-# prepare-mlx re-patches, so start it clean.
-rm -rf "$BASE/work"
-if [ ! -d "$SRC/.git" ]; then
-  git clone --filter=blob:none https://github.com/joshuaswarren/omarchy-mlx.git "$SRC"
-fi
-git -C "$SRC" fetch origin "$SHA" 2>/dev/null || git -C "$SRC" fetch origin
-git -C "$SRC" checkout --detach "$SHA"
-env -u MLX_OMARCHY_SOURCE_COMMIT -u MLX_OMARCHY_LOCAL_VERSION -u CMAKE_ARGS \
-  DEV_RELEASE=1 CMAKE_BUILD_PARALLEL_LEVEL=6 \
-  MLX_OMARCHY_WORK_DIR=$BASE/work \
-  MLX_OMARCHY_WHOLE_BUNDLE_DIR=/usr/lib/omarchy-mlx/venv/lib/python3.14/site-packages/mlx/share/mlx-omarchy/parakeet-1/bundles/parakeet-encoder-whole \
-  nice -n 19 ionice -c3 bash "$SRC/scripts/build-wheel.sh" > "$BASE/build.log" 2>&1
-WHL=$(ls "$SRC"/dist/mlx_omarchy-*.whl | tail -1)
+echo "== m2d4 legs-only $(date -u +%FT%TZ) sha=$SHA"
+WHL=$(ls "$SRC"/dist/mlx_omarchy-*58c0697*.whl | tail -1)
+test -f "$WHL"
+test -x "$V/bin/python"
 echo "== wheel $WHL $(sha256sum "$WHL" | cut -c1-16)"
-
-if [ ! -x "$V/bin/python" ]; then
-  python3.14 -m venv "$V"
+if ! "$V/bin/python" -m pip show mlx_omarchy 2>/dev/null | grep -q 58c0697; then
+  nice -n 19 ionice -c3 "$V/bin/python" -m pip install -q --no-deps --force-reinstall "$WHL"
 fi
-# The driver needs only mlx_lm + mlx.core; the stock venv's full freeze
-# drags in PyPI-absent packages (en_core_web_sm ships via spacy URLs, so
-# pip can never resolve it). Pin the stock mlx-lm version instead.
-nice -n 19 ionice -c3 "$V/bin/python" -m pip install -q 'mlx-lm==0.31.3'
-nice -n 19 ionice -c3 "$V/bin/python" -m pip install -q --no-deps --force-reinstall "$WHL"
 "$V/bin/python" -c 'import mlx.core as mx; print("wheel", mx.__version__)'
 
 # ONLINE=0 keeps ctx512 off the online-rope route so both ctx values ride
@@ -50,7 +36,8 @@ export HF_HUB_OFFLINE=1 MLX_OMARCHY_NO_MLXLM_WARNING=1 MLX_OMARCHY_SDPA_ONLINE=0
   VK_ICD_FILENAMES=/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json
 
 leg() { # label flag ctx
-  MLX_OMARCHY_SDPA_SPLIT_QROPE="$2" "$V/bin/python" "$DRIVER" \
+  MLX_OMARCHY_SDPA_SPLIT_QROPE="$2" /home/joshuawarren/bin/gpu-turn -m 4 -- \
+    "$V/bin/python" "$DRIVER" \
     --model "$M" --prompt-tokens "$3" --warmup-tokens 8 --tokens 64 \
     --out "$D/win-$1.ndjson" 2>"$D/err-$1.log" || echo "ARM-FAIL $1"
 }
