@@ -9,8 +9,37 @@ import unittest
 REPO = pathlib.Path(__file__).resolve().parent.parent
 DEVICE_H = (REPO / "overlay" / "mlx" / "backend" / "omarchy" / "device.h").read_text(encoding="utf-8")
 PRIMITIVES = (REPO / "overlay" / "mlx" / "backend" / "omarchy" / "primitives.cpp").read_text(encoding="utf-8")
+COMPUTE_H = (REPO / "overlay" / "mlx" / "backend" / "omarchy" / "compute.h").read_text(encoding="utf-8")
+COMPUTE_CPP = (REPO / "overlay" / "mlx" / "backend" / "omarchy" / "compute.cpp").read_text(encoding="utf-8")
 
 G18G = "Apple M6 (G18G)"
+
+
+def _kernel_lanes() -> dict:
+    """case-label -> lanes map from kernel_subgroup32_workgroup (the DEC-45 table)."""
+    m = re.search(
+        r"kernel_subgroup32_workgroup\(ComputeKernel \w+\) \{(.*?)\n\}",
+        COMPUTE_CPP,
+        re.S,
+    )
+    assert m, "kernel_subgroup32_workgroup not found in compute.cpp"
+    lanes = {}
+    pending = []
+    for line in m.group(1).splitlines():
+        pending += re.findall(r"case ComputeKernel::(\w+):", line)
+        r = re.search(r"return (\d+)u?;", line)
+        if r:
+            for name in pending:
+                lanes[name] = int(r.group(1))
+            pending = []
+    return lanes
+
+
+def _enum_names(prefix: str) -> list:
+    """ComputeKernel enum entries starting with prefix (compute.h)."""
+    m = re.search(r"enum class ComputeKernel : uint16_t \{(.*?)\n\};", COMPUTE_H, re.S)
+    assert m, "ComputeKernel enum not found in compute.h"
+    return [n for n in re.findall(r"\b([A-Z][A-Za-z0-9_]*),", m.group(1)) if n.startswith(prefix)]
 
 
 def _gate_body(name: str) -> str:
@@ -73,6 +102,46 @@ class SuspectsStayOff(unittest.TestCase):
 
     def test_multi_r2s16_not_listed(self):
         self.assertNotIn("G18G", _gate_body("qmm_g14c_multi_r2s16_default_part"))
+
+
+class EnabledRoutesStayBelow128(unittest.TestCase):
+    """The kernel->lane-width pin behind the gate->family map: every kernel a
+    G18G-enabled gate can route must hold a DEC-45 table entry at <=128 lanes,
+    below the mesa#737 lanes-128-255 uniform-load window. A wider variant
+    added to either family fails here instead of inheriting the window
+    silently; a variant missing from the table dispatches without the
+    requiredSubgroupSize=32 pin and fails here too."""
+
+    lanes = {}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.lanes = _kernel_lanes()
+
+    def _route_family(self, prefix: str):
+        names = _enum_names(prefix)
+        self.assertTrue(names, f"no ComputeKernel enum entry matches {prefix}*")
+        for name in names:
+            self.assertIn(
+                name,
+                self.lanes,
+                f"{name} missing from kernel_subgroup32_workgroup",
+            )
+            self.assertLessEqual(
+                self.lanes[name],
+                128,
+                f"{name} is {self.lanes[name]} lanes, inside the defect window",
+            )
+
+    def test_word_r2s4_family(self):
+        # qmm_word_r2s4_default routes the R2S4W2 vec builds.
+        self._route_family("QmmVecQ4WordSubgroupBF16R2S4")
+
+    def test_norm_apple_128_build(self):
+        # norm_apple_128_default_part admits only the W-suffix 128-thread
+        # builds; the base FastRopeNormAppleBF16 tree is a legit 256 lanes
+        # and stays out of this pin.
+        self._route_family("FastRopeNormAppleBF16W")
 
 
 class HeaderTextSane(unittest.TestCase):
