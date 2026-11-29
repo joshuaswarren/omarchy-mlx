@@ -290,6 +290,35 @@ def _conv2d(a, w, b=None, stride=1, padding=0, dilation=1, groups=1):
         y = y + _mx(b).reshape(1, 1, 1, -1)
     return y.transpose(0, 3, 1, 2)
 
+def _sort(a, dim=-1, descending=False, stable=False, **k):
+    """aten.sort: values + indices along dim. stable=True is DEFERRED: mx
+    gives no stability guarantee we can check, so we refuse rather than
+    guess (the card's defer rule)."""
+    if stable:
+        return _raise("stable sort: mx gives no stability guarantee")
+    x = _mx(a)
+    order = mx.argsort(x, axis=dim)
+    if descending:
+        shape = order.shape
+        rev = [slice(None)] * order.ndim
+        rev[dim if dim >= 0 else dim + order.ndim] = slice(None, None, -1)
+        order = order[tuple(rev)]
+    vals = mx.take_along_axis(x, order, axis=dim)
+    return vals, order
+
+
+def _argsort(a, dim=-1, descending=False, stable=False, **k):
+    """aten.argsort: the index tensor only; same defer on stable."""
+    vals, order = _sort(a, dim, descending, stable)
+    return order
+
+
+def _msort(a, **k):
+    """aten.msort: sort along dim 0."""
+    vals, _ = _sort(a, 0)
+    return vals
+
+
 def _roll(a, shifts, dims=None, **k):
     """aten.roll: wrap-around shift, no wrap in the flat view - per-dim
     numpy-style slicing on a doubled axis pair."""
@@ -370,7 +399,6 @@ def _nanmean(a, dim=None, keepdim=False, dtype=None, **k):
             return _raise("nanmean dtype")
         out = out.astype(_MX_DT[dtype])
     return out
-
 def _group_norm(a, num_groups, w=None, b=None, eps=1e-5):
     # torch NCHW; mlx 0.32 has no fast.group_norm - normalize per group.
     x = _mx(a)
@@ -546,6 +574,121 @@ def _mish(a, inplace=False):
     sp = mx.where(f > 20, f, mx.log1p(mx.exp(f)))
     return (f * mx.tanh(sp)).astype(a.dtype)
 
+
+
+def _diag_extract(a, diagonal=0):
+    # aten.diag 2-D extract: elements (r0+i, c0+i), r0 = max(0,-k),
+    # c0 = max(0,k); flat index i*(m+1) + r0*m + c0.
+    a = _mx(a)
+    n, m = a.shape
+    k = int(diagonal)
+    r0, c0 = max(0, -k), max(0, k)
+    cnt = min(n - r0, m - c0)
+    if cnt <= 0:
+        return mx.zeros((0,), dtype=a.dtype)
+    idx = mx.arange(cnt, dtype=mx.int32) * (m + 1) + (r0 * m + c0)
+    return mx.take(mx.reshape(a, (-1,)), idx, axis=0)
+
+
+def _diag_embed(a, offset=0, dim1=-2, dim2=-1):
+    # aten.diag_embed: input (..., n) -> (..., N, N), N = n+|offset|, with
+    # the matrix at dims (dim1, dim2) and the value x[..., k] at position
+    # (i, j) where j - i == offset, i.e. x-index = i + min(0, offset).
+    a = _mx(a)
+    if a.ndim == 0:
+        return _raise("diag_embed scalar")
+    n = a.shape[-1]
+    k = int(offset)
+    N = n + abs(k)
+    xp = mx.pad(a, [(0, 0)] * (a.ndim - 1) + [(0, N - n)])
+    ii = mx.clip(mx.arange(N, dtype=mx.int32) + min(0, k), 0, N - 1)
+    xr = mx.take(xp, ii, axis=-1)
+    mask = (mx.arange(N)[None, :] - mx.arange(N)[:, None]) == k
+    out = xr[..., :, None] * mask.astype(xr.dtype)
+    nd = out.ndim
+    d1, d2 = sorted(d % nd for d in (dim1, dim2))
+    if d1 == d2:
+        return _raise("diag_embed dims")
+    if (d1, d2) != (nd - 2, nd - 1):
+        out = mx.moveaxis(out, (-2, -1), (d1, d2))
+    return out
+
+
+def _diag(a, diagonal=0):
+    a = _mx(a)
+    if a.ndim == 1:
+        return _diag_embed(a, offset=diagonal, dim1=-2, dim2=-1)
+    if a.ndim == 2:
+        return _diag_extract(a, diagonal)
+    return _raise("diag dims")
+
+
+def _trace(a):
+    a = _mx(a)
+    if a.ndim != 2:
+        return _raise("trace dims")
+    return mx.sum(_diag_extract(a, 0))
+
+
+def _fliplr(a):
+    # aten fliplr = self.flip({1}), requires ndim >= 2.
+    a = _mx(a)
+    if a.ndim < 2:
+        return _raise("fliplr dims")
+    return mx.flip(a, axis=1)
+
+
+def _flipud(a):
+    # aten flipud = self.flip({0}), requires ndim >= 1.
+    a = _mx(a)
+    if a.ndim < 1:
+        return _raise("flipud dims")
+    return mx.flip(a, axis=0)
+
+
+def _tri_indices(row, col, offset, upper):
+    # tril_indices/triu_indices: the (2, K) coordinate tensor. K is closed
+    # form (data-independent shape); the qualifying flat indices surface
+    # by sorting masked entries to a sentinel.
+    row, col, off = int(row), int(col), int(offset)
+    flat = mx.arange(row * col, dtype=mx.int32)
+    r = flat // col
+    c = flat % col
+    mask = c - r <= off if not upper else c - r >= off
+    key = mx.where(mask, flat, mx.full(flat.shape, row * col, dtype=mx.int32))
+    if upper:
+        K = sum(max(0, col - max(0, i + off)) for i in range(row))
+    else:
+        K = sum(max(0, min(col, i + off + 1)) for i in range(row))
+    fi = mx.sort(key)[:K]
+    return mx.stack([fi // col, fi % col]).astype(mx.int64)
+
+
+def _fmod(a, b):
+    # torch.fmod is the C trunc remainder (sign follows the dividend),
+    # not Python floor-mod. An infinite divisor yields the dividend in
+    # torch (a/b = +-0, so the correction term vanishes); the naive
+    # a - b*trunc(a/b) computes b*0 = NaN on the GPU float path, so gate it -
+    # but only for finite dividends: an infinite dividend is NaN in torch.
+    a, b = _mx(a), _mx(b)
+    r = a - mx.trunc(a / b) * b
+    gate = mx.where(mx.isfinite(a), a, r)
+    return mx.where(mx.isinf(b), gate, r)
+
+def _remainder(a, b):
+    # torch.remainder is the floor remainder (sign follows the divisor,
+    # rounding the quotient toward -inf); MLX's remainder matches. Infinite
+    # divisors follow x - y*floor(x/y) with the true floor of the subnormal
+    # quotient: the quotient's sign matches a*b, so floor(+tiny) = 0 -> x,
+    # floor(-tiny) = -1 -> x + y (the divisor's signed infinity); a zero
+    # dividend stays 0 and a NaN or infinite dividend stays NaN. The GPU
+    # float_modulo NaNs on all of these (inf*0), so gate them.
+    a, b = _mx(a), _mx(b)
+    r = mx.remainder(a, b)
+    ifinf = mx.where(a == 0, a, mx.where(a * b > 0, a, b))
+    ifinf = mx.where(mx.isnan(a), a, ifinf)
+    ifinf = mx.where(mx.isfinite(a), ifinf, r)
+    return mx.where(mx.isinf(b), ifinf, r)
 
 def _glu(a, dim=-1):
     # aten.glu(input, dim=-1): halves along dim, a * sigmoid(b). A scalar
@@ -753,11 +896,36 @@ def _take(a, index):
     # aten.take(input, index): flatten first, then gather.
     return mx.take(mx.flatten(_mx(a)), _mx(index).astype(mx.int32))
 
+def _xlogy(a, b):
+    # aten.xlogy(self, other): NaN in either operand -> NaN first (the aten
+    # kernel checks isnan before the zero rule), then self == 0 -> 0, which
+    # also masks the NaN that self * log(other) produces for other <= 0.
+    a, b = _mx(a), _mx(b)
+    r = a * mx.log(b)
+    nan = mx.array(float("nan"), dtype=r.dtype)
+    return mx.where(mx.equal(a, 0), mx.where(mx.isnan(b), nan, mx.zeros_like(r)), r)
+
+
+def _xlog1py(a, b):
+    # aten.xlog1py(self, other): self * log1p(other) with the same NaN-first,
+    # then self==0 mask (KL-divergence / custom-loss graphs use both forms).
+    a, b = _mx(a), _mx(b)
+    r = a * mx.log1p(b)
+    nan = mx.array(float("nan"), dtype=r.dtype)
+    return mx.where(mx.equal(a, 0), mx.where(mx.isnan(b), nan, mx.zeros_like(r)), r)
+
+
 def _frac(a):
     # aten.frac(input): x - trunc(x); the sign keeps with x (-2.3 -> -0.3,
     # NOT x - floor(x) which would give +0.7).
     a = _mx(a)
     return a - mx.trunc(a)
+
+
+def _l2_clamped(a, dim, eps):
+    # aten.cosine_similarity clamps each l2 norm at eps separately, not
+    # their product (device-checked against torch 2.15 CPU).
+    return mx.maximum(mx.sqrt(mx.sum(mx.square(_mx(a)), axis=dim)), eps)
 
 
 def _linalg_norm(a, ord=None, dim=None, keepdim=False, dtype=None):
@@ -1015,6 +1183,341 @@ def _col2im(a, output_size, kernel_size, dilation, padding, stride):
 
 
 
+def _ger(a, vec2):
+    a, v = _mx(a), _mx(vec2)
+    return a.reshape((-1, 1)) * v.reshape((1, -1))
+
+
+def _inner(a, b):
+    # aten.inner: contract the last dim of each; out shape is
+    # a.shape[:-1] + b.shape[:-1].
+    a, b = _mx(a), _mx(b)
+    m, n = a.shape[-1], b.shape[-1]
+    a2 = a.reshape((-1, m))
+    b2 = b.reshape((-1, n))
+    r = a2 @ mx.transpose(b2)
+    return r.reshape(a.shape[:-1] + b.shape[:-1])
+
+
+def _vander(x, N=None, increasing=False):
+    x = _mx(x)
+    n = x.shape[-1] if N is None else int(N)
+    p = mx.arange(n)
+    if not increasing:
+        p = n - 1 - p
+    return mx.power(x.reshape((-1, 1)), p.reshape((1, -1)))
+
+
+def _kron(a, b):
+    # Kronecker product: pad the smaller operand with leading 1-dims,
+    # interleave, broadcast-multiply, merge each dim pair.
+    a, b = _mx(a), _mx(b)
+    if a.ndim < b.ndim:
+        a = a.reshape((1,) * (b.ndim - a.ndim) + a.shape)
+    elif b.ndim < a.ndim:
+        b = b.reshape((1,) * (a.ndim - b.ndim) + b.shape)
+    ra, rb, out = [], [], []
+    for i, (sa, sb) in enumerate(zip(a.shape, b.shape)):
+        ra += [sa, 1]
+        rb += [1, sb]
+        out.append(sa * sb)
+    return (a.reshape(ra) * b.reshape(rb)).reshape(out)
+
+
+def _cartesian_prod(tensors):
+    ts = [_mx(t) for t in tensors]
+    sizes = [t.shape[0] for t in ts]
+    cols = []
+    for i, t in enumerate(ts):
+        bshape = [1] * len(ts)
+        bshape[i] = sizes[i]
+        cols.append(mx.broadcast_to(t.reshape(bshape), sizes).reshape(-1))
+    return mx.stack(cols, axis=1)
+
+
+def _renorm(a, p, dim, maxnorm):
+    a = _mx(a)
+    d = int(dim) % a.ndim
+    others = tuple(i for i in range(a.ndim) if i != d)
+    if float(p) == float("inf"):
+        n = mx.max(mx.abs(a), axis=others, keepdims=True)
+    else:
+        n = mx.power(mx.sum(mx.power(mx.abs(a), float(p)),
+                            axis=others, keepdims=True), 1.0 / float(p))
+    mn = float(maxnorm)
+    factor = mx.where(n > mn, mn / n, 1.0)
+    return a * factor
+
+
+def _trap_segs(y, x, dx, dim, cumulative):
+    # shared trapezoid machinery: segment means scaled by segment widths.
+    y = _mx(y)
+    d = int(dim) % y.ndim
+    n = y.shape[d]
+    if n < 2:
+        if cumulative:
+            return mx.zeros(y.shape[:d] + (0,) + y.shape[d + 1:],
+                            dtype=y.dtype)
+        return mx.array(0.0)
+    lo = mx.take(y, mx.arange(n - 1), axis=d)
+    hi = mx.take(y, mx.arange(1, n), axis=d)
+    if x is not None:
+        xt = _mx(x)
+        if xt.ndim == 1:
+            # 1-D x is coordinates along dim; widths broadcast over the rest.
+            w = mx.take(xt, mx.arange(1, n), axis=0) - mx.take(
+                xt, mx.arange(n - 1), axis=0)
+            shp = [1] * y.ndim
+            shp[d] = n - 1
+            w = w.reshape(shp)
+        else:
+            w = (mx.take(xt, mx.arange(1, n), axis=d)
+                 - mx.take(xt, mx.arange(n - 1), axis=d))
+    else:
+        w = dx
+    seg = (lo + hi) * 0.5 * w
+    if cumulative:
+        # torch.cumulative_trapezoid returns n-1 along dim (no leading 0).
+        return mx.cumsum(seg, axis=d)
+    return mx.sum(seg, axis=d)
+
+
+def _trapz(y, x=None, dx=1, dim=-1):
+    return _trap_segs(y, x, dx, dim, False)
+
+
+def _cumulative_trapezoid(y, x=None, dx=1, dim=-1):
+    return _trap_segs(y, x, dx, dim, True)
+
+
+def _tensordot(a, b, dims_self, dims_other):
+    a, b = _mx(a), _mx(b)
+    ds = [int(i) % a.ndim for i in dims_self]
+    do = [int(i) % b.ndim for i in dims_other]
+    ka = [i for i in range(a.ndim) if i not in ds]
+    kb = [i for i in range(b.ndim) if i not in do]
+    ap = mx.transpose(a, ka + ds)
+    bp = mx.transpose(b, do + kb)
+    ca = math.prod(ap.shape[len(ka):])
+    a2 = ap.reshape((math.prod(ap.shape[:len(ka)]), ca))
+    cb = math.prod(bp.shape[:len(do)])
+    b2 = bp.reshape((cb, math.prod(bp.shape[len(do):])))
+    return (a2 @ b2).reshape(ap.shape[:len(ka)] + bp.shape[len(do):])
+
+
+def _nextafter(a, b):
+    # ordered-int trick on the float32 bit pattern: a's bits are mapped
+    # monotonically (negatives invert), stepped one ulp toward b, unmapped.
+    a, b = _mx(a), _mx(b)
+    if a.dtype not in (mx.float32,):
+        return _raise("nextafter dtype")
+    if isinstance(b, mx.array) and b.dtype != a.dtype:
+        b = b.astype(a.dtype)
+    u = a.view(mx.uint32)
+    top = mx.array(0x80000000, dtype=mx.uint32)
+    full = mx.array(0xFFFFFFFF, dtype=mx.uint32)
+    key = mx.where(u >= top, full - u, u + top)
+    d = mx.where(b > a, 1, mx.where(b < a, -1, 0))
+    k2 = (key.astype(mx.int64) + d).astype(mx.uint32)
+    u2 = mx.where(k2 >= top, k2 - top, full - k2)
+    return u2.view(mx.float32)
+
+
+def _erfinv(a):
+    # Winitzki seed (a=0.147) + 4 Newton steps on erf(x)-y. Newton uses
+    # exp(+x^2); the exponent is clamped so an overshoot near |a|->1
+    # cannot produce inf*0.
+    a = _mx(a)
+    k = 2.0 / (math.pi * 0.147)
+    l = mx.log(1.0 - a * a)
+    c = k + 0.5 * l
+    x = mx.sign(a) * mx.sqrt(mx.sqrt(c * c - l / 0.147) - c)
+    for _ in range(4):
+        x = x - (mx.erf(x) - a) * 0.8862269254527580 * mx.exp(
+            mx.minimum(x * x, 80.0))
+    return x
+
+
+def _ndtri(a):
+    return math.sqrt(2.0) * _erfinv(2.0 * _mx(a) - 1.0)
+
+
+def _i0(a):
+    # I0(x) = sum (x^2/4)^k / (k!)^2 ; |x|>15 uses the asymptotic
+    # e^|x|/sqrt(2*pi*|x|) * (1 + 1/(8|x|) + 9/(128|x|^2)).
+    a = _mx(a)
+    x2 = (a * 0.5) * (a * 0.5)
+    t = mx.ones_like(a)
+    s = mx.ones_like(a)
+    for k in range(1, 31):
+        t = t * x2 / (k * k)
+        s = s + t
+    ax = mx.abs(a)
+    asym = (mx.exp(ax) / mx.sqrt(2.0 * math.pi * ax)
+            * (1.0 + 1.0 / (8.0 * ax) + 9.0 / (128.0 * ax * ax)))
+    return mx.where(ax > 15.0, asym, s)
+
+
+def _i1(a):
+    # I1(x) = sum (x/2)^(2k+1) / (k!(k+1)!) ; same asymptotic form with
+    # correction signs flipped and the input's sign preserved.
+    a = _mx(a)
+    xh = a * 0.5
+    x2 = xh * xh
+    t = xh
+    s = xh
+    for k in range(1, 31):
+        t = t * x2 / (k * (k + 1))
+        s = s + t
+    ax = mx.abs(a)
+    asym = (mx.sign(a) * mx.exp(ax) / mx.sqrt(2.0 * math.pi * ax)
+            * (1.0 - 3.0 / (8.0 * ax) - 15.0 / (128.0 * ax * ax)))
+    return mx.where(ax > 15.0, asym, s)
+
+
+def _i0e(a):
+    a = _mx(a)
+    ax = mx.abs(a)
+    direct = _i0(a) * mx.exp(-ax)
+    asym = (1.0 / mx.sqrt(2.0 * math.pi * ax)
+            * (1.0 + 1.0 / (8.0 * ax) + 9.0 / (128.0 * ax * ax)))
+    return mx.where(ax > 40.0, asym, direct)
+
+
+def _i1e(a):
+    a = _mx(a)
+    ax = mx.abs(a)
+    direct = _i1(a) * mx.exp(-ax)
+    asym = (mx.sign(a) / mx.sqrt(2.0 * math.pi * ax)
+            * (1.0 - 3.0 / (8.0 * ax) - 15.0 / (128.0 * ax * ax)))
+    return mx.where(ax > 40.0, asym, direct)
+
+
+def _digamma_pos(x):
+    # recurrence psi(x+1)=psi(x)+1/x shifts x to >=8, then Stirling.
+    r = mx.zeros_like(x)
+    for _ in range(9):
+        up = x < 8.0
+        r = mx.where(up, r - 1.0 / x, r)
+        x = mx.where(up, x + 1.0, x)
+    x2 = x * x
+    return (mx.log(x) - 0.5 / x - 1.0 / (12.0 * x2)
+            + 1.0 / (120.0 * x2 * x2) - 1.0 / (252.0 * x2 * x2 * x2)) + r
+
+
+def _digamma(a):
+    a = _mx(a)
+    res = _digamma_pos(mx.where(a < 0, 1.0 - a, a))
+    # reflection: psi(x) = psi(1-x) - pi*cot(pi*x)
+    return mx.where(a < 0, res - math.pi * mx.cos(math.pi * a) / mx.sin(math.pi * a), res)
+
+
+def _lgamma_pos(x):
+    # recurrence lg(x+1)=lg(x)+ln(x) shifts x to >=10, then Stirling.
+    r = mx.zeros_like(x)
+    for _ in range(10):
+        up = x < 10.0
+        r = mx.where(up, r - mx.log(x), r)
+        x = mx.where(up, x + 1.0, x)
+    x2 = x * x
+    return ((x - 0.5) * mx.log(x) - x + 0.9189385332046727
+            + 1.0 / (12.0 * x) - 1.0 / (360.0 * x2 * x)
+            + 1.0 / (1260.0 * x2 * x2 * x)) + r
+
+
+def _lgamma(a):
+    a = _mx(a)
+    res = _lgamma_pos(mx.where(a < 0, 1.0 - a, a))
+    # reflection: lg(x) = ln(pi) - ln|sin(pi*x)| - lg(1-x); poles of the
+    # gamma fall out as +inf where sin(pi*x)=0.
+    return mx.where(
+        a < 0,
+        math.log(math.pi) - mx.log(mx.abs(mx.sin(math.pi * a))) - res,
+        res)
+
+
+def _mvlgamma(a, p):
+    a = _mx(a)
+    p = int(p)
+    r = mx.zeros_like(a)
+    for j in range(p):
+        r = r + _lgamma(a - j * 0.5)
+    return r + (p * (p - 1) / 4.0) * math.log(math.pi)
+
+
+def _em_tail(z, m, nr=8):
+    # Euler-Maclaurin tail for sum_{k>=0} (z+k)^{-m-1}: z^{-m}/m +
+    # z^{-m-1}/2 + sum_r B_{2r} (m+1)_{2r-1}/(2r)! z^{-m-2r}.
+    b2r = [1 / 6, -1 / 30, 1 / 42, -1 / 30, 5 / 66, -691 / 2730,
+           7 / 6, -3617 / 510]
+    out = z ** (-m) / m + z ** (-m - 1) / 2
+    rise = m + 1.0
+    for r in range(1, nr + 1):
+        coef = b2r[r - 1] * rise / math.factorial(2 * r)
+        out = out + coef * z ** (-m - 2 * r)
+        rise = rise * (m + 2 * r) * (m + 2 * r + 1)
+    return out
+
+
+
+def _polygamma(n, a):
+    # (-1)^{n+1} n! [ sum_{k<N} (x+k)^{-n-1} + EM tail at x+N ].
+    # n == 0 is digamma: psi(x) = ln z - 1/(2z) - sum_r B_{2r}/(2r z^{2r}).
+    d = _mx(a).dtype
+    x = _mx(a).astype(mx.float32)
+    n = int(n)
+    if n == 0:
+        nsh = 24
+        ks = mx.arange(nsh, dtype=mx.float32)
+        s = (x[..., None] + ks) ** (-1.0)
+        z = x + nsh
+        out = mx.log(z) - 1 / (2 * z) - s.sum(-1)
+        for r, b in ((1, 1 / 6), (2, -1 / 30), (3, 1 / 42), (4, -1 / 30),
+                     (5, 5 / 66), (6, -691 / 2730)):
+            out = out - b / (2 * r) * z ** (-2 * r)
+        return out.astype(d)
+    nsh = 24
+    ks = mx.arange(nsh, dtype=mx.float32)
+    s = (x[..., None] + ks) ** (-n - 1.0)
+    out = s.sum(-1) + _em_tail(x + nsh, float(n))
+    out = out * ((-1) ** (n + 1)) * math.factorial(n)
+    return out.astype(d)
+
+
+
+
+def _igamma_core(a, x):
+    # regularized lower/upper incomplete gamma, NR scheme: series for
+    # x<a+1, Lentz continued fraction for x>=a+1 (both fixed unrolls).
+    a, x = _mx(a), _mx(x)
+    t = 1.0 / a
+    s = t
+    for k in range(1, 100):
+        t = t * x / (a + k)
+        s = s + t
+    P = s * mx.exp(-x + a * mx.log(x) - _lgamma(a))
+    b = x + 1.0 - a
+    c = mx.full(a.shape, 1e30)
+    d = 1.0 / mx.where(mx.abs(b) < 1e-30, 1e-30, b)
+    h = d
+    for i in range(1, 100):
+        an = -i * (i - a)
+        b = b + 2.0
+        d = 1.0 / mx.where(mx.abs(an * d + b) < 1e-30, 1e-30, an * d + b)
+        c = mx.where(mx.abs(b + an / c) < 1e-30, 1e-30, b + an / c)
+        h = h * d * c
+    Q = h * mx.exp(-x + a * mx.log(x) - _lgamma(a))
+    small = x < a + 1.0
+    return (mx.where(small, P, 1.0 - Q),
+            mx.where(small, 1.0 - P, Q))
+
+
+def _igamma(a, x):
+    return _igamma_core(a, x)[0]
+
+
+def _igammac(a, x):
+    return _igamma_core(a, x)[1]
 def _zeta(s, x):
     # Hurwitz zeta via Euler-Maclaurin: sum the first 50 terms, then the
     # tail integral plus three Bernoulli corrections. Valid for all
@@ -1278,6 +1781,15 @@ _FUNC_SPECS = {
     "split": lambda a, ss, dim=0: _split_even(a, ss, dim) if isinstance(ss, int) else _split_sizes(a, ss, dim),
     "split_with_sizes": lambda a, ss, dim=0: _split_sizes(a, ss, dim),
     "chunk": _chunk, "unbind": lambda a, dim=0: _unbind(a, dim),
+    # torch's norm=None means "backward", same as mx's default (PT-AU-a)
+    "fft_fft": lambda a, n=None, dim=-1, norm=None: mx.fft.fft(_mx(a), n, axis=dim, norm=norm or "backward"),
+    "fft_ifft": lambda a, n=None, dim=-1, norm=None: mx.fft.ifft(_mx(a), n, axis=dim, norm=norm or "backward"),
+    # PT-AU-b: real<->complex transforms (Parakeet mel-spectrogram)
+    "fft_rfft": lambda a, n=None, dim=-1, norm=None: mx.fft.rfft(_mx(a), n, axis=dim, norm=norm or "backward"),
+    "fft_irfft": lambda a, n=None, dim=-1, norm=None: mx.fft.irfft(_mx(a), n, axis=dim, norm=norm or "backward"),
+    # PT-AU-c: 2-D transforms (vision, spectrogram models)
+    "fft_fft2": lambda a, s=None, dim=(-2, -1), norm=None: mx.fft.fft2(_mx(a), s, axes=dim, norm=norm or "backward"),
+    "fft_ifft2": lambda a, s=None, dim=(-2, -1), norm=None: mx.fft.ifft2(_mx(a), s, axes=dim, norm=norm or "backward"),
     "select": lambda a, dim, i: _slice(a, dim, i % a.shape[dim % a.ndim], i % a.shape[dim % a.ndim] + 1, 1)[tuple(0 if d == dim % a.ndim else slice(None) for d in range(a.ndim))],
     "slice": _slice, "narrow": lambda a, dim, s, n: _slice(a, dim, s, s + n, 1),
     "mean": _mean, "sum": _sum,
@@ -1287,6 +1799,59 @@ _FUNC_SPECS = {
     "max": lambda a, d=None, keepdim=False, *k: (mx.max(a, axis=d, keepdims=keepdim), mx.argmax(a, axis=d, keepdims=keepdim)) if d is not None else mx.max(a),
     "min": lambda a, d=None, keepdim=False, *k: (mx.min(a, axis=d, keepdims=keepdim), mx.argmin(a, axis=d, keepdims=keepdim)) if d is not None else mx.min(a),
     "where": lambda c, a, b: mx.where(_mx(c), _mx(a), _mx(b)),
+    "ger": _ger,
+    "inner": _inner,
+    "vander": _vander,
+    "kron": _kron,
+    "deg2rad": lambda a: _mx(a) * (math.pi / 180.0),
+    "deg2rad_": lambda a: _mx(a) * (math.pi / 180.0),
+    "rad2deg": lambda a: _mx(a) * (180.0 / math.pi),
+    "rad2deg_": lambda a: _mx(a) * (180.0 / math.pi),
+    "ldexp": lambda a, b: (_mx(a) * mx.power(2.0, _mx(b))).astype(_mx(a).dtype),
+    "ldexp_": lambda a, b: (_mx(a) * mx.power(2.0, _mx(b))).astype(_mx(a).dtype),
+    "cartesian_prod": _cartesian_prod,
+    "renorm": _renorm,
+    "renorm_": _renorm,
+    "trapz": _trapz,
+    "cumulative_trapezoid": _cumulative_trapezoid,
+    "tensordot": _tensordot,
+    "nextafter": _nextafter,
+    "nextafter_": _nextafter,
+    "erfinv": _erfinv,
+    "erfinv_": _erfinv,
+    # aten.xlogy + aten.xlog1py (KL divergence, custom losses), PT-AL-h;
+    # special_* aliases ride the same lowering, xlogy_ is the inplace name
+    "xlogy": _xlogy, "xlogy_": _xlogy,
+    "special_xlogy": _xlogy,
+    "xlog1py": _xlog1py,
+    "special_xlog1py": _xlog1py,
+    "special_erfinv": _erfinv,
+    "special_ndtri": _ndtri,
+    "i0": _i0,
+    "i0_": _i0,
+    "i1": _i1,
+    "i1_": _i1,
+    "special_i0": _i0,
+    "special_i0e": _i0e,
+    "special_i1": _i1,
+    "special_i1e": _i1e,
+    "digamma": _digamma,
+    "digamma_": _digamma,
+    "special_psi": _digamma,
+    "special_digamma": _digamma,
+    "lgamma": _lgamma,
+    "lgamma_": _lgamma,
+    "special_gammaln": _lgamma,
+    "mvlgamma": _mvlgamma,
+    "mvlgamma_": _mvlgamma,
+    "polygamma": _polygamma,
+    "polygamma_": lambda a, n: _polygamma(n, a),
+    "igamma": _igamma,
+    "igamma_": _igamma,
+    "igammac": _igammac,
+    "igammac_": _igammac,
+    "special_expm1": lambda a: mx.expm1(_mx(a)),
+    "special_exp2": lambda a: mx.power(2.0, _mx(a)),
     "special_zeta": _zeta,
     "erfc": _erfc,
     "erfc_": _erfc,
@@ -1337,7 +1902,10 @@ _FUNC_SPECS = {
     "im2col": _im2col,
     "col2im": _col2im,
     "conv2d": _conv2d,
-    "nan_to_num": _nan_to_num,
+    "sort": _sort,
+    "argsort": _argsort,
+    "msort": _msort,
+"nan_to_num": _nan_to_num,
     "nansum": _nansum,
     "nanmean": _nanmean,
     "group_norm": _group_norm,
@@ -1398,6 +1966,20 @@ _FUNC_SPECS = {
     "scatter_add": lambda a, dim, i, src: _scatter(a, dim, i, src, add=True),
     "scatter_add_": lambda a, dim, i, src: _scatter(a, dim, i, src, add=True),
     "take": _take,
+    # the diag/trace index family + elementwise residue (Q-65 slot).
+    "diag": _diag,
+    "diag_embed": _diag_embed,
+    "trace": _trace,
+    "lerp": lambda a, b, weight=1.0: _mx(a) + _mx(weight) * (_mx(b) - _mx(a)),
+    "hypot": lambda a, b: mx.sqrt(mx.square(_mx(a)) + mx.square(_mx(b))),
+    "sinc": lambda a: mx.where(mx.equal(_mx(a), 0), mx.ones_like(_mx(a)), mx.sin(_mx(a) * math.pi) / (_mx(a) * math.pi)),
+    "fmod": _fmod,
+    "remainder": _remainder,
+    "trunc": mx.trunc,
+    "fliplr": _fliplr,
+    "flipud": _flipud,
+    "tril_indices": lambda row, col, offset=0, dtype=None, **k: _tri_indices(row, col, offset, False),
+    "triu_indices": lambda row, col, offset=0, dtype=None, **k: _tri_indices(row, col, offset, True),
     "scaled_dot_product_attention": _sdpa,
     "eq": lambda a, b: mx.equal(_mx(a), _mx(b)),
     "ne": lambda a, b: mx.not_equal(_mx(a), _mx(b)),
@@ -1470,6 +2052,7 @@ _FUNC_SPECS = {
     # order statistics used in quantile and ranking (PT-PAIR-b)
     "mode": _mode,
     "kthvalue": _kthvalue,
+    "cosine_similarity": lambda x1, x2, dim=1, eps=1e-8: mx.sum(_mx(x1) * _mx(x2), axis=dim) / (_l2_clamped(x1, dim, eps) * _l2_clamped(x2, dim, eps)),
     "rms_norm": lambda a, ns, w=None, eps=None: mx.fast.rms_norm(a, _mx(w) if w is not None else None, eps if eps is not None else 1e-6),
     "embedding": lambda w, idx, *a_, **k_: _mx(w)[_int_index(idx, "aten.embedding")],
     "all": lambda a, dim=None, keepdim=False: mx.all(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim),
@@ -1652,12 +2235,20 @@ def make_executor(gm):
             return True
         return isinstance(v, (tuple, list)) and any(has_mx(x) for x in v)
 
+    def _deep_bind(v):
+        # A placeholder can be bound to a list of tensors (cartesian_prod's
+        # operand list): convert the leaves so has_mx sees them and the
+        # lowering can run. _mx keeps the bf16 view trick per leaf.
+        if isinstance(v, (tuple, list)):
+            return type(v)(_deep_bind(x) for x in v)
+        return _mx(v)
+
     def run(*runtime_inputs):
         env = {}
         it = iter(runtime_inputs)
         for node in gm.graph.nodes:
             if node.op == "placeholder":
-                env[node] = _mx(next(it))
+                env[node] = _deep_bind(next(it))
                 continue
             args = tuple(resolve(a, env) for a in node.args)
             kwargs = {k: resolve(v, env) for k, v in node.kwargs.items()}

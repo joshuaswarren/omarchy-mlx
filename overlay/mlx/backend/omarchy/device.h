@@ -773,6 +773,27 @@ std::string kernel_limit_heap_warning(
     uint64_t heap_bytes,
     std::optional<uint64_t> kernel_client_limit);
 
+// Default GDN prefill recurrence mode (MLX_OMARCHY_GDN_RECUR32 unset): 0 keeps the chunked coopmat/hoist routes, 1 runs the per-token
+// subgroup recurrence (GatedDeltaPrefillRecur32BF16) for T >= 64, 2 runs it for every T >= 2. Masked prefill takes mode 2 on every G13
+// part. Maskless prefill takes mode 1 on G14C (Apple M2 Max, G14C B1, mesa-1 53ad9af1, 3 interleaved legs each, prefill tokens/s and
+// 64-token decode digest equal to the default on every cell): Qwen3.8-2B pp512 +5.83%, pp2048 +7.04%; Qwen3.5-9B pp512 +4.22%.
+// Not bit-identical to the chunked scan (subgroup reduction trees). Pure.
+inline int gdn_recur32_default_mode(
+    const std::string& device_name,
+    bool has_mask,
+    bool coopmat_gdn_disabled) {
+  if (coopmat_gdn_disabled) {
+    return 0;
+  }
+  if (has_mask && device_name.find("G13") != std::string::npos) {
+    return 2;
+  }
+  if (!has_mask && device_name.find("G14C") != std::string::npos) {
+    return 1;
+  }
+  return 0;
+}
+
 // GatedDeltaUpdate decode on the f32 A_log raw route (Qwen3.5-9B) with Hk != Hv: the parts whose
 // default is the untiled prefetch kernel with native GQA (ComputeKernel::GatedDeltaDecodeBF16PfComposedGqa),
 // because that route was measured bit-equal to the tiled one and faster on them (G14C and G13C:
@@ -950,8 +971,9 @@ inline bool gdn_decode_coalesced_default(
 
 // Low-register dedicated SwiGLU (QmmVecQ4SwigluBF16R1S8W2: ROWS_PER_SLOT=1,
 // 8 subgroups, uvec2 weight loads — 2 live rows/SG across gate+up instead of 4,
-// bit-identical to R2S8W2). Default on G14C and G13G (Apple M1: +0.37% on 4B
-// ctx512 and contributes to +8.19%/+8.23% stacked 5/5 ABBA on 2B);
+// bit-identical to R2S8W2). Default on G14C, G13G and G13C (Apple M1: +0.37% on
+// 4B ctx512 and contributes to +8.19%/+8.23% stacked 5/5 ABBA on 2B; Apple M1
+// Max 16-inch: +1.61% median on 4B ctx512, 5/5 pairs, identical tokens);
 // MLX_OMARCHY_SWIGLU_R1=0 disables.
 inline bool qmm_swiglu_r1_default(const std::string& device_name) {
 // M3-04 (Main 2:05 PM row): runtime override so G15* testers can screen this
@@ -962,6 +984,9 @@ inline bool qmm_swiglu_r1_default(const std::string& device_name) {
   }
     return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos;
+return device_name.find("G14C") != std::string::npos ||
+      device_name.find("G13G") != std::string::npos ||
+      device_name.find("G13C") != std::string::npos;
 }
 
 // 128-thread (4 subgroups, 4 cols/WG) dedicated SwiGLU
@@ -1089,6 +1114,15 @@ inline bool qmm_resnorm_d4096_midsb_default_part(
 // with zero sv1/wv1 tail registers.
 // Default on G13C and G14C; MLX_OMARCHY_RESNORM_D2560_R2S10=0/1 overrides.
 // Pure.
+// Default on G13C, G13G, G14C, and G18G; MLX_OMARCHY_RESNORM_D2560_R2S10=0/1
+// overrides. G13G (13-inch M1) measured on Qwen3-4B 4-bit decode
+// DEFER_TOKENS=0 ctx=512, 5-pair interleaved ABBA on one wheel with the
+// env pair (MLX_OMARCHY_RESNORM_VEC=1 + MLX_OMARCHY_RESNORM_D2560_R2S10=1)
+// vs both unset: +0.32% median-of-medians (3/3 clean pairs +0.46..+1.08%
+// before passive-cooling throttle cut the window; 2x8w2 vs 2x16 +1.09% on
+// Qwen3.8-2B, +0.00% on Qwen3-4B), identical greedy token digests on every
+// arm; receipts/2026-11-28-g13g-resnorm.md. G18G measured in the M6 2B/9B
+// fast-decode ABBA, receipts/2026-11-29-g18g-fastdecode. Pure.
 inline bool qmm_resnorm_d2560_r2s10_default_part(
     const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D2560_R2S10")) {
@@ -1096,6 +1130,9 @@ inline bool qmm_resnorm_d2560_r2s10_default_part(
   }
   return device_name.find("G13C") != std::string::npos ||
       device_name.find("G14C") != std::string::npos;
+device_name.find("G13G") != std::string::npos ||
+      device_name.find("G14C") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos;
 }
 
 // G14C-gated 608-thread (19 subgroups, 38 cols/WG) upfront 8-load D=2560
@@ -1317,24 +1354,28 @@ inline bool resnorm_vec_default_part(const std::string& device_name) {
   }
   return device_name.find("G13C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
-      device_name.find("G14C") != std::string::npos;
+      device_name.find("G14C") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos;
 }
 
 // Fast-tile-only R2S8W2 Q4 decode variants (K % 512 == 0, N % 8 == 0, even
 // w_base): trims unreachable slow-path fallback loops to cut SPIR-V CFG size
-// and AGX register pressure (0-ULP bit-identical). Default on for G13C and
-// G13G; MLX_OMARCHY_QMM_FAST_ONLY=1/0 overrides on any qualifying 2x8w2 part.
+// and AGX register pressure (0-ULP bit-identical). Default on for G13C, G13G,
+// and G18G (receipts/2026-11-29-g18g-fastdecode);
+// MLX_OMARCHY_QMM_FAST_ONLY=1/0 overrides on any qualifying 2x8w2 part.
 // Pure.
 inline bool qmm_fast_only_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_QMM_FAST_ONLY")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G13C") != std::string::npos ||
-      device_name.find("G13G") != std::string::npos;
+      device_name.find("G13G") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos;
 }
 
-// Fast-tile-only upfront Q4 decode variants for Apple M2 Max (G14C) and Apple
-// M1 (G13G): trims unreachable slow-path fallback loops and uses uniform
+// Fast-tile-only upfront Q4 decode variants for Apple M2 Max (G14C), Apple
+// M1 (G13G), and Apple M6 (G18G, receipts/2026-11-29-g18g-fastdecode): trims
+// unreachable slow-path fallback loops and uses uniform
 // sb_delta across Word R2S4W2, lm_head R2S32W2, Multi R2S8W2Upfront, SwiGLU
 // R1S4W2, and ResNormVec4 R2S32W2 (0-ULP bit-identical).
 // Measured on Apple M2 Max (G14C B1, DEFER_TOKENS=0, identical greedy digests):
@@ -1346,7 +1387,8 @@ inline bool qmm_g14c_fast_only_default_part(const std::string& device_name) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G14C") != std::string::npos ||
-      device_name.find("G13G") != std::string::npos;
+      device_name.find("G13G") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos;
 }
 
 // 512-thread upfront fast-tile-only Multi GEMV (R2S16W2, 32 cols/WG) for Apple
@@ -1372,7 +1414,8 @@ inline bool qmm_g14c_multi_r2s16_default_part(const std::string& device_name) {
 // kernel. Default on for G13C (Apple M1 Max, Qwen3-4B 4-bit decode,
 // DEFER_TOKENS=0: #1055 +1.27% / -0.132 ms/tok + #1059 +0.39% / -0.039 ms/tok
 // 5/5 pairs at ctx=512 and +0.36% / -0.040 ms/tok 3/3 pairs at ctx=2048),
-// G13G (Apple M1), and G14C (Apple M2 Max, Qwen3-4B ctx=512 +1.42% over
+// G13G (Apple M1), G18G (Apple M6, receipts/2026-11-29-g18g-fastdecode), and
+// G14C (Apple M2 Max, Qwen3-4B ctx=512 +1.42% over
 // Split-K with sdpa_split_min_keys=768, bit-exact);
 // MLX_OMARCHY_SDPA_G13C_FAST=1/0 overrides on any part. Pure.
 inline bool sdpa_g13c_fast_default_part(const std::string& device_name) {
@@ -1381,19 +1424,22 @@ inline bool sdpa_g13c_fast_default_part(const std::string& device_name) {
   }
   return device_name.find("G13C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
-      device_name.find("G14C") != std::string::npos;
+      device_name.find("G14C") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos;
 }
 
 // G14C-gated HD=256 non-split SdpaOnlineRope fast path (parallel Phase-A
 // sg 16..19 RoPE trig + 2-barrier subgroupShuffleDown K pack via disjoint
 // s_q[256] + single 1/denom epilogue). Bit-identical (0 ULP) to the default
-// HD=256 kernel. Default on strictly for G14C; MLX_OMARCHY_SDPA_HD256_FAST=0/1
+// HD=256 kernel. Default on for G14C and G18G
+// (receipts/2026-11-29-g18g-fastdecode); MLX_OMARCHY_SDPA_HD256_FAST=0/1
 // overrides on any part. Pure.
 inline bool sdpa_g14c_hd256_fast_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_SDPA_HD256_FAST")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G14C") != std::string::npos;
+  return device_name.find("G14C") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos;
 }
 
 // G14C-gated fused GatherDequantBF16 + FastRmsNormAppleBF16 prologue (1 WG,
@@ -1409,7 +1455,8 @@ inline bool prologue_norm_default_part(const std::string& device_name) {
   // above the default arm's median), 4-bit neutral (-0.38 percent), greedy
   // ids bit-identical across all arms.
   return device_name.find("G14C") != std::string::npos ||
-      device_name.find("G13G") != std::string::npos;
+      device_name.find("G13G") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos;
 }
 
 inline bool vocab_tail_chunked_default(const std::string& device_name) {
@@ -1644,7 +1691,12 @@ inline uint32_t sdpa_split_min_keys(const std::string& device_name) {
   // Split-K on Qwen3-4B through ctx=512 (+1.42%, bit-exact) while Split-K
   // crosses over at ctx=768 (98.86 vs 98.73 tok/s) and dominates ctx=2048.
   if (device_name.find("G14C") != std::string::npos) return 768;
-  if (device_name.find("G17C") != std::string::npos) return 320;  // initial M5 placeholder pending M5 calibration
+  // G17C: the G14C measured crossover inherited wholesale (same Max class)
+  // as the DH-P6-17-lineage calibration hypothesis; the M5 ABBA plan
+  // (SUP-488-followup, 5-pair digest-matched per ctx 512..4096) either
+  // confirms it or produces the measured values. No M5 number was available
+  // when this default was written.
+  if (device_name.find("G17C") != std::string::npos) return 768;
   if (device_name.find("G13S") != std::string::npos) return 192;
   if (device_name.find("G14G") != std::string::npos) return 192;
   if (device_name.find("G16S") != std::string::npos) return 320;
@@ -1675,9 +1727,11 @@ inline uint32_t sdpa_split_wide_min_keys(const std::string& device_name) {
   }
   // G14C head width 256: with SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Fast,
   // non-split beats Split-K through ctx=512 (+0.19% 4/5 on Qwen3.8-2B, bit-exact)
-  // while Split-K stays active at ctx=2048. G17C keeps 320 until M5 calibration.
+  // while Split-K stays active at ctx=2048.
   if (device_name.find("G14C") != std::string::npos) return 768;
-  if (device_name.find("G17C") != std::string::npos) return 320;
+  // G17C: G14C's measured inherit (same Max class) — the M5 ABBA sweep in
+  // PR #1321's plan confirms it or produces the measured value.
+  if (device_name.find("G17C") != std::string::npos) return 768;
   if (device_name.find("G16S") != std::string::npos) return 768;
   if (device_name.find("G15S") != std::string::npos) return 1408;
   // G13C head width 256 is unmeasured, so it keeps the previous effective 320 instead of following min_keys down to 256.
@@ -1711,7 +1765,8 @@ inline uint32_t sdpa_split_pv_max_keys(const std::string& device_name) {
   // (+5.37%, 5/5) and ctx 1024 (+4.80%, 5/5, k_len ~1032..1096) and loses at ctx 2048
   // (-8.71%, 0/3 screen); 9 * 128 = 1152 keys, bit-identical tokens.
   if (device_name.find("G13C") != std::string::npos) return 1152;
-  if (device_name.find("G17C") != std::string::npos) return 2048;  // initial value matching G14C (same Max class) pending calibration on M5
+  // G17C: the exact G14C measured value (same Max class), M5 ABBA pending.
+  if (device_name.find("G17C") != std::string::npos) return 2176;
   if (device_name.find("G16S") != std::string::npos) return 16384;
   if (device_name.find("G15S") != std::string::npos) return 1280;
   // G13G keeps the fused pass 1: receipts/2026-10-24-sdpa-split-pv
@@ -1755,7 +1810,8 @@ inline uint32_t sdpa_split_bk64_max_keys(const std::string& device_name) {
   // (+3.25%, 5/5, k_len ~520..584) and loses at ctx 1024 (-4.52%, 0/3 screen);
   // 10 * 64 = 640 keys, bit-identical tokens.
   if (device_name.find("G13C") != std::string::npos) return 640;
-  if (device_name.find("G17C") != std::string::npos) return 512;  // initial M5 placeholder pending M5 calibration
+  // G17C: the exact G14C measured value (same Max class), M5 ABBA pending.
+  if (device_name.find("G17C") != std::string::npos) return 1088;
   if (device_name.find("G16S") != std::string::npos) return 512;
   if (device_name.find("G15S") != std::string::npos) return 640;
   // No-gating default (2026-11-25): an unlisted part takes the
@@ -1795,6 +1851,33 @@ inline bool sdpa_split_merge_default(const std::string& device_name, uint32_t k_
     return max_keys != 0 && k_len <= max_keys;
 }
 
+// Coalesced-K+V split-K pass 1 (shaders/sdpa_decode_split_p1kv_bk*.comp):
+// default block width in keys for a part/head-width at a cache length. 0 keeps
+// the opt-in route behind MLX_OMARCHY_SDPA_SPLIT_P1KV=32|64|128.
+//
+// G14C (Apple M2 Max, 38 GPU cores), measured 2026-11-28 on 99d11dc:
+// op-level chain bench (36 back-to-back single-query decode SDPAs per call,
+// ONLINE=0, median of 24 reps, bf16) makes p1kv64 look strong on HD=256
+// (-36%..-45% at keys 1024..4096) and p1kv32/64 look good on HD=128 at
+// 512..768 keys — but the whole-model decode ABBA does not reproduce it:
+// Qwen3.8-2B 4-bit ctx 2048 with the p1kv64 default on scored -0.68%
+// (204.32 vs 205.70 tok/s, 1/5, bit-identical greedy ids) while the same
+// wheel with the route forced off ties the baseline wheel (+0.07%, 1/3).
+// The chain's hot-KV reuse flatters the coalesced read; model decode reads
+// each layer's cache cold. So the measured window is empty and the route
+// stays opt-in.
+// The single-dispatch merge prototype measured +56%..+61% slower at ctx 512
+// and 2048 (70.8/109.4 us vs ~44/70), so sdpa_split_merge_max_keys stays 0.
+inline uint32_t sdpa_split_p1kv_default(
+    const std::string& device_name,
+    int head_dim,
+    uint32_t k_len) {
+  (void)device_name;
+  (void)head_dim;
+  (void)k_len;
+  return 0;
+}
+
 // Single-dispatch online-softmax bf16 decode SDPA for head width 128 or 256
 // (shaders/sdpa_decode_online.comp -DSUBGROUPS=32|16, coalesced uvec2/uvec4
 // K+V loads, zero scratch/atomics/pass-2). Largest cache length, in keys, up
@@ -1831,6 +1914,11 @@ inline uint32_t sdpa_online_max_keys(
   if (device_name.find("G13C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos) {
     return head_dim == 128 ? 2304u : 0u;
+  }
+  if (device_name.find("G18G") != std::string::npos) {
+    if (head_dim == 128) return 2304u;
+    if (head_dim == 256) return 1024u;
+    return 0u;
   }
   if (device_name.find("G14C") != std::string::npos) {
     if (head_dim == 128) return 8448u;
@@ -1888,7 +1976,8 @@ inline uint32_t sdpa_online_rope_max_keys(
     if (head_dim == 256 && has_outgate) return 4096u;
     return 0u;
   }
-  if (device_name.find("G13G") != std::string::npos) {
+  if (device_name.find("G13G") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos) {
     if (head_dim == 128) return 2304u;
     if (head_dim == 256 && has_outgate) return 4096u;
   }
@@ -1944,7 +2033,8 @@ inline uint32_t sdpa_online_rope_split_default(
     const std::string& device_name,
     uint32_t heads,
     uint32_t k_len) {
-  if (device_name.find("G13G") != std::string::npos) {
+  if (device_name.find("G13G") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos) {
     return (heads <= 10u && k_len >= 128u) ? 2u : 1u;
   }
   if (device_name.find("G13C") != std::string::npos) {
@@ -1985,7 +2075,8 @@ inline bool sdpa_outgate_default(const std::string& device_name) {
   }
     return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
-      device_name.find("G13C") != std::string::npos;
+      device_name.find("G13C") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos;
 }
 
 // Width-256 value-phase pass 1 (shaders/sdpa_decode_split_p1v.comp -DSPLIT_R=4 -DHD=256): the Qwen3.5 and Qwen3.8 full-attention layers. Four query heads per
@@ -2113,6 +2204,7 @@ inline bool norm_apple_128_default_part(
   }
     return device_name.find("G13C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos ||
       physical_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
 }
 
@@ -2185,11 +2277,14 @@ inline bool greedy_prune_enabled(const std::string& device_name) {
 // at ctx 512 (116.595 -> 168.342 tok/s, 5/5, power_off 38 -> 0, bit-exact
 // 2f4697d06db73dba) and +44.42% at ctx 2048 (111.240 -> 160.651 tok/s, 5/5,
 // power_off 55 -> 0, bit-exact 93a61074d50a2788).
+// On G18G (Apple M6) enabled with the fast-decode set,
+// receipts/2026-11-29-g18g-fastdecode.
 // MLX_OMARCHY_GREEDY_WORD=1/0 overrides on any part. Pure.
 inline bool greedy_word_over_staged_part(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
-      device_name.find("G13C") != std::string::npos;
+      device_name.find("G13C") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos;
 }
 
 inline bool greedy_word_preferred(const std::string& device_name) {

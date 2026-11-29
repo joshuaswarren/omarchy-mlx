@@ -166,6 +166,9 @@ inline bool select_qmm_wide_2x16(
     if (_m3env[0] == '1') return true;
   }
       return false;
+device_name.find("G14C") != std::string_view::npos ||
+      device_name.find("G18G") != std::string_view::npos) {
+    return false;
   }
   if (physical_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
     return vram_activations_enabled && supports_qmm_2x16(caps);
@@ -203,7 +206,8 @@ inline bool select_qmm_apple_2x8w2(std::string_view device_name) {
   }
     return device_name.find("G13G") != std::string_view::npos ||
       device_name.find("G13C") != std::string_view::npos ||
-      device_name.find("G14C") != std::string_view::npos;
+      device_name.find("G14C") != std::string_view::npos ||
+      device_name.find("G18G") != std::string_view::npos;
 }
 
 // Default 2x8w2 selection when MLX_OMARCHY_QMM_GEOM is unset. The capability

@@ -1260,8 +1260,32 @@ struct EnvCache {
 };
 thread_local EnvCache env_cache_;
 
+// True once this thread begins TLS teardown. The sentinel below is
+// odr-used in env_lookup after env_cache_, so on every thread that ever
+// caches it is constructed after env_cache_ and destructs first, raising
+// the flag: lookups from later TLS-dtor or atexit teardown bypass the
+// destroyed map and read environ, which stays valid until process exit
+// (observed: SIGSEGV in values.find from Device::teardown_vulkan's
+// MLX_OMARCHY_TEST_STAGING_FENCE_BUSY check under
+// Runtime::teardown_at_exit, running after __call_tls_dtors).
+bool& env_thread_exiting() {
+  static thread_local bool exiting = false;
+  return exiting;
+}
+struct EnvCacheExitSentinel {
+  ~EnvCacheExitSentinel() {
+    env_thread_exiting() = true;
+  }
+};
+thread_local EnvCacheExitSentinel env_cache_exit_sentinel_;
+
 const char* env_lookup(const char* name) {
-  if (env_cache_.epoch == 0) {
+  if (env_thread_exiting()) {
+    return std::getenv(name);
+  }
+  const bool fresh = env_cache_.epoch == 0;
+  (void)env_cache_exit_sentinel_;
+  if (fresh) {
     return std::getenv(name);
   }
   auto it = env_cache_.values.find(name);
@@ -1280,10 +1304,18 @@ const char* env_lookup(const char* name) {
 } // namespace
 
 void env_note_eval() {
+  if (env_thread_exiting()) {
+    return;
+  }
   ++env_cache_.epoch;
+  (void)env_cache_exit_sentinel_;
 }
 
 uint64_t env_epoch() {
+  if (env_thread_exiting()) {
+    return 0;
+  }
+  (void)env_cache_exit_sentinel_;
   return env_cache_.epoch;
 }
 
