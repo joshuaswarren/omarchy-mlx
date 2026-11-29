@@ -33,9 +33,11 @@ echo "== wheel $WHL $(sha256sum "$WHL" | cut -c1-16)"
 
 if [ ! -x "$V/bin/python" ]; then
   python3.14 -m venv "$V"
-  /usr/lib/omarchy-mlx/venv/bin/python -m pip freeze | grep -v '^mlx-omarchy' > "$BASE/req.txt"
-  nice -n 19 ionice -c3 "$V/bin/python" -m pip install -q -r "$BASE/req.txt"
 fi
+# The driver needs only mlx_lm + mlx.core; the stock venv's full freeze
+# drags in PyPI-absent packages (en_core_web_sm ships via spacy URLs, so
+# pip can never resolve it). Pin the stock mlx-lm version instead.
+nice -n 19 ionice -c3 "$V/bin/python" -m pip install -q 'mlx-lm==0.31.3'
 nice -n 19 ionice -c3 "$V/bin/python" -m pip install -q --no-deps --force-reinstall "$WHL"
 "$V/bin/python" -c 'import mlx.core as mx; print("wheel", mx.__version__)'
 
