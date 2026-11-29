@@ -113,7 +113,13 @@ void main() {
   }
   barrier();
   if (t == 0u) {
-    s_head[0] = max(max(s_part[0u], s_part[1u]), max(s_part[2u], s_part[3u]));
+    // dynamic gl_NumSubgroups: the fixed 8-fold wrote garbage partials on
+    // 32/64-lane parts (4 or 2 subgroups leave s_part[4..7] uninitialized)
+    float gmax = s_part[0u];
+    for (uint s = 1u; s < gl_NumSubgroups; ++s) {
+      gmax = max(gmax, s_part[s]);
+    }
+    s_head[0] = gmax;
   }
   barrier();
   float global_max = s_head[0];
@@ -129,7 +135,11 @@ void main() {
   }
   barrier();
   if (t == 0u) {
-    s_head[1] = s_part[4u] + s_part[5u] + s_part[6u] + s_part[7u];
+    float gden = s_part[4u];
+    for (uint s = 1u; s < gl_NumSubgroups; ++s) {
+      gden += s_part[4u + s];
+    }
+    s_head[1] = gden;
   }
   barrier();
   float denominator = s_head[1];
