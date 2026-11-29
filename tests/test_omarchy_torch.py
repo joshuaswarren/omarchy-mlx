@@ -1853,5 +1853,69 @@ class TestOmarchyTorchBackend(unittest.TestCase):
             ATEN_TABLE["fft_fft2"](*to_mx((xc,)))))
         self.assertTrue(np.allclose(got, ref, atol=1e-5, rtol=1e-5))
 
+    def test_output_ordering_family(self):
+        """Q-53 slot: the aten output-ordering family in the wheel backend —
+        nonzero/nonzero_numpy emit int64 coords in row-major flat order,
+        masked_select gathers in the same order, _unique/_unique2 sort the
+        flat input and return empty int64 extras for unrequested flags
+        (aten ignores `sorted`), unique_consecutive keeps run order and
+        fills all extras once `dim` is given, unique_dim lex-orders rows
+        regardless of `sorted`. All lower through ATEN_TABLE on mlx."""
+        import mlx.core as mx
+        import torch
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        np = __import__("numpy")
+
+        def trip(out, ref, name):
+            outs = out if isinstance(out, (tuple, list)) else (out,)
+            refs = ref if isinstance(ref, (tuple, list)) else (ref,)
+            self.assertEqual(len(outs), len(refs), name)
+            for i, (o, r) in enumerate(zip(outs, refs)):
+                on, rn = np.array(o), r.numpy()
+                self.assertEqual(on.shape, rn.shape, (name, i))
+                self.assertTrue(np.array_equal(on.astype(np.int64), rn.astype(np.int64))
+                                if i else np.array_equal(on, rn),
+                                (name, i, on, rn))
+
+        nz = torch.tensor([[0., 5., 0.], [7., 0., 9.]])
+        got = ATEN_TABLE["nonzero"](mx.array(nz.numpy()))
+        self.assertEqual(np.array(got).dtype, np.int64)
+        self.assertTrue(np.array_equal(np.array(got), torch.nonzero(nz).numpy()))
+        cols = ATEN_TABLE["nonzero_numpy"](mx.array(nz.numpy()))
+        for i, c in enumerate(torch.nonzero(nz, as_tuple=True)):
+            self.assertEqual(np.array(cols[i]).dtype, np.int64)
+            self.assertTrue(np.array_equal(np.array(cols[i]), c.numpy()))
+        got = ATEN_TABLE["masked_select"](
+            mx.array([[5., 1.], [9., 3.]]),
+            mx.array([[True, True], [False, True]]))
+        self.assertTrue(np.array_equal(np.array(got), np.array([5., 1., 3.])))
+
+        xu = torch.tensor([3., 3., 1., 1., 1., 2., 3., 3.])
+        mxx = mx.array(xu.numpy())
+        for ri, rc in [(False, False), (True, False), (False, True), (True, True)]:
+            trip(ATEN_TABLE["_unique2"](mxx, True, ri, rc),
+                 torch.ops.aten._unique2(xu, sorted=True, return_inverse=ri,
+                                         return_counts=rc),
+                 f"_unique2 ri={ri} rc={rc}")
+        trip(ATEN_TABLE["_unique2"](mxx, False, True, True),
+             torch.ops.aten._unique2(xu, sorted=False, return_inverse=True,
+                                     return_counts=True),
+             "_unique2 sorted=F")
+        trip(ATEN_TABLE["_unique"](mxx, True, True),
+             torch.ops.aten._unique(xu, sorted=True, return_inverse=True),
+             "_unique")
+        trip(ATEN_TABLE["unique_consecutive"](mxx),
+             torch.ops.aten.unique_consecutive(xu), "unique_consecutive flat")
+        m2 = torch.tensor([[1., 2.], [1., 2.], [5., 6.], [1., 2.]])
+        trip(ATEN_TABLE["unique_consecutive"](mx.array(m2.numpy()),
+                                              return_inverse=True, dim=0),
+             torch.ops.aten.unique_consecutive(m2, return_inverse=True, dim=0),
+             "unique_consecutive dim")
+        trip(ATEN_TABLE["unique_dim"](mx.array(m2.numpy()), 0, False, True, True),
+             torch.ops.aten.unique_dim(m2, 0, sorted=False, return_inverse=True,
+                                       return_counts=True),
+             "unique_dim sorted=F")
+
 if __name__ == "__main__":
     unittest.main()
