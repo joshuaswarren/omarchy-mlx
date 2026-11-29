@@ -62,9 +62,18 @@ def _prep(encoder):
     if prep is not None:
         return prep
 
+    def _bias(linear, dim):
+        # use_bias=False configs (e.g. parakeet-tdt-0.6b-v3) have no .bias;
+        # an explicit zeros bias is exact under addmm.
+        b = getattr(linear, "bias", None)
+        if b is None:
+            return mx.zeros((dim,), dtype=linear.weight.dtype)
+        return b
+
     prep = {"layers": [], "shift": {}}
     for block in encoder.layers:
         attn = block.self_attn
+        n_feat = attn.n_head * attn.head_dim
 
         w_cat = mx.concatenate(
             [attn.linear_q.weight, attn.linear_q.weight,
@@ -72,8 +81,8 @@ def _prep(encoder):
             axis=0,
         )
         b_cat = mx.concatenate(
-            [attn.linear_q.bias, attn.linear_q.bias,
-             attn.linear_k.bias, attn.linear_v.bias],
+            [_bias(attn.linear_q, n_feat), _bias(attn.linear_q, n_feat),
+             _bias(attn.linear_k, n_feat), _bias(attn.linear_v, n_feat)],
             axis=0,
         )
 
@@ -82,18 +91,18 @@ def _prep(encoder):
         scale = bn.weight * mx.rsqrt(bn.running_var + bn.eps)
         dw = conv.depthwise_conv
         dw_w = dw.weight * scale.reshape(-1, 1, 1)
-        dw_b = (dw.bias - bn.running_mean) * scale + bn.bias
+        dw_b = (_bias(dw, n_feat) - bn.running_mean) * scale + bn.bias
 
         prep["layers"].append(
             {
                 "w_cat": w_cat.astype(attn.linear_q.weight.dtype),
-                "b_cat": b_cat.astype(attn.linear_q.bias.dtype),
+                "b_cat": b_cat.astype(attn.linear_q.weight.dtype),
                 "dw_w": dw_w.astype(dw.weight.dtype),
-                "dw_b": dw_b.astype(dw.bias.dtype),
+                "dw_b": dw_b.astype(dw.weight.dtype),
                 "ff1_w2": block.feed_forward1.linear2.weight * 0.5,
-                "ff1_b2": block.feed_forward1.linear2.bias * 0.5,
+                "ff1_b2": _bias(block.feed_forward1.linear2, n_feat) * 0.5,
                 "ff2_w2": block.feed_forward2.linear2.weight * 0.5,
-                "ff2_b2": block.feed_forward2.linear2.bias * 0.5,
+                "ff2_b2": _bias(block.feed_forward2.linear2, n_feat) * 0.5,
             }
         )
     mx.eval(prep["layers"])

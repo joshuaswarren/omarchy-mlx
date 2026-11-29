@@ -55,12 +55,27 @@ class FastConformerEncodeEqualityTest(unittest.TestCase):
             pos_emb_max_len=5000,
             xscaling=True,
         )
+        cls.args_no_bias = ConformerArgs(
+            feat_in=80,
+            n_layers=2,
+            d_model=32,
+            n_heads=4,
+            ff_expansion_factor=4,
+            subsampling_factor=8,
+            self_attention_model="rel_pos",
+            subsampling="dw_striding",
+            conv_kernel_size=9,
+            subsampling_conv_channels=16,
+            pos_emb_max_len=5000,
+            xscaling=True,
+            use_bias=False,
+        )
 
-    def _encoder(self, seed):
+    def _encoder(self, seed, args=None):
         import mlx.core as mx
         import mlx.nn as nn
 
-        encoder = self.Conformer(self.args)
+        encoder = self.Conformer(args or self.args)
         mx.random.seed(seed)
         new_flat = []
         for path, tensor in nn.utils.tree_flatten(encoder.parameters()):
@@ -142,6 +157,21 @@ class FastConformerEncodeEqualityTest(unittest.TestCase):
             got = mx.where(mx.array(keep)[None, None], got, 0)
 
             self.assertTrue(mx.array_equal(ref, got))
+
+    def test_output_matches_reference_no_bias(self):
+        """use_bias=False (parakeet-tdt-0.6b-v3's config) must also match."""
+        import mlx.core as mx
+
+        encoder = self._encoder(17, args=self.args_no_bias)
+        mel = self._mel(300, 19)
+
+        ref_out, _ = encoder(mel)
+        fast_out, _ = self.enc.fast_conformer_encode(encoder, mel)
+        mx.eval(ref_out, fast_out)
+        self.assertTrue(
+            mx.allclose(ref_out, fast_out, rtol=1e-4, atol=1e-5),
+            f"max |diff| = {float(mx.abs(ref_out - fast_out).max())}",
+        )
 
     def test_ref_encode_still_works_after_prep(self):
         """Prepping the fast path must not disturb the reference module."""
