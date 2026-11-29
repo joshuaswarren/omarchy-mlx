@@ -349,6 +349,10 @@ layout(push_constant) uniform Params {
   uint out_strides[4];
 } params;
 
+#if defined(SHIFT_M) && !(defined(FULL_M) && defined(SUBGROUP_DRAIN))
+#error "SHIFT_M requires FULL_M and the subgroup-private drain"
+#endif
+
 // One (16- or 64-)x(32- or 36-) f32 weight tile. The output drain
 // uses the staging scratch (w_s here; x_s in the X_BF16 build) as
 // scratch; the drain's flat indices stay far below QMM_W_ROWS *
@@ -415,7 +419,15 @@ void a_stage_tail(uint row_base, uint x_slice, uint k_col) {
 // accumulation chain (bit-exact by construction; pinned by the
 // matmul-family doctest on device).
 void qmm_tile(uint tile_row, uint tile_col, uint b) {
+#ifdef SHIFT_M
+  // Ragged-M twin of FULL_M (matrix_m >= TILE_M, matrix_m % TILE_M != 0): the
+  // final row tile shifts back to matrix_m - TILE_M so it stays tail-free; the
+  // drain below skips the rows tile_row - 1 already owns. The aligned FULL_M
+  // SPIR-V is untouched.
+  uint row_base = min(tile_row * TILE_M, params.matrix_m - TILE_M);
+#else
   uint row_base = tile_row * TILE_M;
+#endif
   uint w_slice = params.rhs_offset + b * params.shape[1];
   uint scale_slice = params.aux_offset + b * params.shape[2];
   uint bias_slice = params.aux_size + b * params.shape[2];
@@ -921,9 +933,16 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
       subgroupMemoryBarrierShared();
       subgroupBarrier();
       uint r_base = row_base + (g_sub_rb + rb) * MAT;
+#ifdef SHIFT_M
+      const uint min_row = tile_row * TILE_M;
+#endif
       for (uint r = 0u; r < MAT; ++r) {
         uint row = r_base + r;
+#ifdef SHIFT_M
+        if (row >= min_row) {
+#else
         if (row < params.matrix_m) {
+#endif
           output_data.values[out_slice + row * params.matrix_n + col] =
               OUT_STORE(w_s[blk_off + r * MAT]);
         }

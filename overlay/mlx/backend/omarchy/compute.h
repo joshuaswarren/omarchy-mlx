@@ -1077,6 +1077,8 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeSplitP1VR8BF16Hd128,
   SdpaDecodeSplitP2BF16Hd128,
   SdpaDecodeSplitP1VBk64R4BF16Hd128,
+  // SDPA_QROPE build of the 64-key value-phase pass 1 (same .comp, -DSDPA_QROPE=1): the Q RMS norm + rotation folded into the Q load.
+  SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope,
   SdpaDecodeSplitP2Bk64BF16Hd128,
   // Single-dispatch value-phase split-K with the pass-2 merge folded into the last block's workgroup (sdpa_decode_split_p1m.comp, head width 128).
   SdpaDecodeSplitP1MR4BF16Hd128,
@@ -1469,6 +1471,43 @@ enum class ComputeKernel : uint16_t {
   // specialization (64 WGs = 2 full waves on 32 cores; 0-ULP bit-identical).
   // Appended to keep profile kernel ids stable.
   QmmVecQ4ResNormVec4BF16R2S32W2FastD4096Midsb,
+  QmmVecQ4SwigluBF16R2S16W2Fast,
+  QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1,
+  // Appended to keep profile kernel ids stable: G13C D=2560 ResNormVec R2S10W2Fast
+  // (320 threads / 10 subgroups / 20 cols/WG = 128 WGs, exact 1-uvec4/thread epilogue).
+  QmmVecQ4ResNormBF16R2S10W2VecFast,
+  // Appended to keep profile kernel ids stable: G13C 1024-thread 3-member plain Multi GEMV.
+  QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M,
+  QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M,
+  QmmVecQ4SwigluBF16R2S19W2Fast,
+  // Appended to keep profile kernel ids stable: G14C D=2560 upfront 8-load
+  // ResNormVec R2S20W2Fast (640 threads / 20 subgroups / 40 cols/WG = 64 WGs,
+  // exact 1-uvec4/thread epilogue on lanes 0..319).
+  QmmVecQ4ResNormBF16R2S20W2VecUpFast,
+  // Appended to keep profile kernel ids stable: 128-lane variant of
+  // FastRmsNormAppleBF16 (NORM_WG=128), env-selected for the WG screen.
+  FastRmsNormAppleBF16WG128,
+  // Appended to keep profile kernel ids stable: G14C 34-WG/wave-packed QMM
+  // decode builds (68 WGs D=2560 ResNormVec R2S19, 101 WGs 3M Multi R2S31,
+  // and 67 WGs D=4096 ResNormVec4 R2S31 with 512-thread epilogue).
+  QmmVecQ4ResNormBF16R2S19W2VecUpFast,
+  QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M,
+  QmmVecQ4ResNormVec4BF16R2S31W2FastD4096T512,
+  // Appended to keep profile kernel ids stable: ragged-M shift-back twins of
+  // the SG4/SG8 K64 FullM prefill builds (matrix_m >= rows, M % rows != 0).
+  QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftM,
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM,
+  // Appended to keep profile kernel ids stable: hoisted partial-tail twins
+  // of SdpaCausalFlashCoopmatBF16 for ragged k_len % 8 != 0.
+  SdpaCausalFlashCoopmatBF16Tail,
+  SdpaCausalFlashCoopmatBF16Qchunk8Tail,
+  SdpaCausalFlashCoopmatBF16Qchunk8Heads2Tail,
+  // M2D-3: 64-thread two-elements-per-thread rope+norm pair build for
+  // D <= 128 rows (the decode 4B shape). Word-granular IO drops the scalar
+  // half-word selects, the tree starts at stride 64 with the same
+  // association, and a shared per-position cos/sin table replaces the
+  // per-head recompute. Appended to keep profile kernel ids stable.
+  FastRopeNormPairBF16W64,
   Count,
 };
 
@@ -1482,6 +1521,13 @@ struct ComputeBinding {
   // the batch drains would be recycled or destroyed while the queued
   // commands still reference it.
   const void* owner{nullptr};
+  // Dependency-tracked byte window [tracked_offset, tracked_end). A zero
+  // tracked_end keeps the bound [offset, offset+range) window.
+  // binding(array) narrows it to the view's own element span so disjoint
+  // views of one allocation do not collide in the tracker; the
+  // descriptor still covers the allocation.
+  VkDeviceSize tracked_offset{0};
+  VkDeviceSize tracked_end{0};
 };
 
 struct ComputeParams {
@@ -1549,7 +1595,8 @@ class ComputeRuntime {
       bool subgroup_size_16_admitted,
       bool subgroup_size_32_admitted,
       bool subgroup_size_64_admitted,
-      bool subgroup_size_32_wide_admitted);
+      bool subgroup_size_32_wide_admitted,
+      uint32_t subgroup_size_32_admitted_max_wg);
   ~ComputeRuntime();
 
   ComputeRuntime(const ComputeRuntime&) = delete;
@@ -1624,6 +1671,7 @@ class ComputeRuntime {
   bool subgroup_size_32_admitted_{false};
   bool subgroup_size_64_admitted_{false};
   bool subgroup_size_32_wide_admitted_{false};
+  uint32_t subgroup_size_32_admitted_max_wg_{0};
   bool push_descriptors_{false};
 
   VkDevice device_;
