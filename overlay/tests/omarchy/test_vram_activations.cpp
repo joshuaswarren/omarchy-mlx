@@ -417,22 +417,33 @@ int main() {
         "both staging transfers pending preserves all handles together");
   }
 
-  // Compute-to-compute dispatch barrier: on by default on discrete GPUs only;
+  // Compute-to-compute dispatch barrier: on by default on discrete GPUs and
+  // on G18G (Apple M6, DEC-14 — the no-preamble part where every dispatch
+  // DMAs uniforms at launch; the staged M6 ABBA is the falsifier);
   // MLX_OMARCHY_COMPUTE_BARRIER=0/1 (setting 0/1, unset -1) overrides.
   fails += check(
-      select_compute_barrier(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, -1),
+      select_compute_barrier(
+          "AMD Radeon", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, -1),
       "discrete GPU takes the compute barrier by default");
   fails += check(
-      !select_compute_barrier(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, -1),
-      "integrated (Apple) GPUs keep the full barrier by default");
+      select_compute_barrier(
+          "Apple M6 (G18G)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, -1),
+      "G18G (Apple M6) takes the compute barrier by default");
   fails += check(
-      !select_compute_barrier(VK_PHYSICAL_DEVICE_TYPE_CPU, -1),
+      !select_compute_barrier(
+          "Apple M1 (G13G)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, -1),
+      "other integrated (Apple) GPUs keep the full barrier by default");
+  fails += check(
+      !select_compute_barrier(
+          "llvmpipe", VK_PHYSICAL_DEVICE_TYPE_CPU, -1),
       "software Vulkan keeps the full barrier by default");
   fails += check(
-      !select_compute_barrier(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, 0),
+      !select_compute_barrier(
+          "AMD Radeon", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, 0),
       "MLX_OMARCHY_COMPUTE_BARRIER=0 forces the full barrier");
   fails += check(
-      select_compute_barrier(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, 1),
+      select_compute_barrier(
+          "Apple M1 (G13G)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, 1),
       "MLX_OMARCHY_COMPUTE_BARRIER=1 forces the compute barrier");
 
   // 6. Activation route default: discrete GPUs take the device-local route
