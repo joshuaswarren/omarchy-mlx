@@ -24,13 +24,13 @@ echo "host=$host commit=$commit stamp=$stamp gpu=G18G" | tee "$sess"
 echo "-- device guard (stock ICD) --" | tee -a "$sess"
 vksum="$(vulkaninfo --summary 2>/dev/null)"
 vkfull="$(vulkaninfo 2>/dev/null)"
-echo "$vksum" | grep -m1 'deviceName' | tee -a "$sess"
-echo "$vksum" | grep -q 'Apple M6' || {
+grep -m1 'deviceName' <<<"$vksum" | tee -a "$sess"
+grep -q 'Apple M6' <<<"$vksum" || {
   echo "FATAL: device guard expected Apple M6 (G18G)" | tee -a "$sess"
   exit 1
 }
-echo "$vkfull" | grep -m1 'subgroupSize' | tee -a "$sess"
-echo "$vkfull" | grep -q 'subgroupSize.*= *32' || {
+grep -m1 'subgroupSize' <<<"$vkfull" | tee -a "$sess"
+grep -q 'subgroupSize.*= *32' <<<"$vkfull" || {
   echo "FATAL: subgroupSize is not 32; the production variant would be wrong" | tee -a "$sess"
   exit 1
 }
