@@ -1071,6 +1071,65 @@ TEST_CASE("direct matmul route: the shipped rows apply only on the measured chip
   }
 }
 
+TEST_CASE("direct matmul route: MLX_OMARCHY_DIRECT_MATMUL overrides the part key") {
+  using omarchy::ComputeKernel;
+  const omarchy::DirectMatmulRoute shipped{ComputeKernel::Count, 0u};
+  auto kernel = [&](std::string_view device, Dtype dtype, bool a_t, bool b_t) {
+    return omarchy::select_direct_matmul_route(
+        omarchy::kDirectMatmulRows, device, dtype, a_t, b_t, 4096u, 4096u,
+        shipped).kernel;
+  };
+  constexpr std::string_view g14c = "Apple M2 Max (G14C B1)";
+  constexpr const char* kEnv = "MLX_OMARCHY_DIRECT_MATMUL";
+  // The M3 parts have no rows of their own; every cell keeps the shipped
+  // route with the variable unset.
+  unsetenv(kEnv);
+  omarchy::env_note_eval();
+  for (std::string_view chip : {"Apple M3 (G15G B1)", "Apple M3 Pro (G15S B1)",
+                              "Apple M3 Max (G15C B1)"}) {
+    CAPTURE(chip);
+    CHECK(kernel(chip, bfloat16, true, false) == shipped.kernel);
+    CHECK(kernel(chip, float16, false, true) == shipped.kernel);
+  }
+  // "0" keeps the shipped route even on a measured part.
+  setenv(kEnv, "0", 1);
+  omarchy::env_note_eval();
+  CHECK(kernel(g14c, bfloat16, true, false) == shipped.kernel);
+  // "1" is the native match: G14C rows still apply on G14C, none on M3.
+  setenv(kEnv, "1", 1);
+  omarchy::env_note_eval();
+  CHECK(kernel(g14c, bfloat16, true, false) ==
+        ComputeKernel::MatmulDirectBF16TnWS8);
+  CHECK(kernel("Apple M3 Pro (G15S B1)", bfloat16, true, false) ==
+        shipped.kernel);
+  // A device-name substring aliases the part key: the unlisted M3 parts run
+  // the aliased part's measured rows, and "G14C" matches G14C cells only.
+  setenv(kEnv, "G14C", 1);
+  omarchy::env_note_eval();
+  for (std::string_view chip : {"Apple M3 (G15G B1)", "Apple M3 Pro (G15S B1)",
+                              "Apple M3 Max (G15C B1)"}) {
+    CAPTURE(chip);
+    CHECK(kernel(chip, bfloat16, true, false) ==
+          ComputeKernel::MatmulDirectBF16TnWS8);
+    CHECK(kernel(chip, bfloat16, false, true) ==
+          ComputeKernel::MatmulDirectBF16NtK4S8);
+    CHECK(kernel(chip, float16, false, true) ==
+          ComputeKernel::MatmulDirectF16NtK2S8);
+    CHECK(kernel(chip, float32, false, false) == shipped.kernel);
+  }
+  // An alias that names no row keeps the shipped route.
+  setenv(kEnv, "G15S", 1);
+  omarchy::env_note_eval();
+  CHECK(kernel(g14c, bfloat16, true, false) == shipped.kernel);
+  // Unset restores the native match.
+  unsetenv(kEnv);
+  omarchy::env_note_eval();
+  CHECK(kernel(g14c, bfloat16, true, false) ==
+        ComputeKernel::MatmulDirectBF16TnWS8);
+  CHECK(kernel("Apple M3 Pro (G15S B1)", bfloat16, true, false) ==
+        shipped.kernel);
+}
+
 TEST_CASE("direct matmul route: every row starts at its measured m floor") {
   using omarchy::ComputeKernel;
   const omarchy::DirectMatmulRoute shipped{ComputeKernel::Count, 0u};
@@ -8435,6 +8494,30 @@ TEST_CASE("bf16 linear-layer FMA over the cooperative matrix: the part rule") {
   CHECK_FALSE(
       omarchy::matmul_bf16_fma_over_coopmat_part("Apple M2 Max (G14C B1)"));
   CHECK_FALSE(omarchy::matmul_bf16_fma_over_coopmat_part(""));
+}
+
+TEST_CASE("bf16 linear-layer FMA over the cooperative matrix: the env override") {
+  using omarchy::matmul_bf16_fma_over_coopmat_part;
+  constexpr const char* kEnv = "MLX_OMARCHY_MATMUL_BF16_FMA_OVER_COOPMAT";
+  // Unset keeps the measured-parts table: G16G only.
+  unsetenv(kEnv);
+  CHECK(matmul_bf16_fma_over_coopmat_part("Apple M4 (G16G B1)"));
+  // =1 admits any part, including the unlisted M3 family.
+  setenv(kEnv, "1", 1);
+  for (const char* name : {"Apple M3 (G15G B1)", "Apple M3 Pro (G15S B1)",
+                           "Apple M3 Max (G15C B1)", "Apple M1 (G13G B1)",
+                           "Apple M2 Max (G14C B1)", ""}) {
+    CAPTURE(name);
+    CHECK(matmul_bf16_fma_over_coopmat_part(name));
+  }
+  // =0 disables everywhere, including the listed G16G.
+  setenv(kEnv, "0", 1);
+  CHECK_FALSE(matmul_bf16_fma_over_coopmat_part("Apple M4 (G16G B1)"));
+  CHECK_FALSE(matmul_bf16_fma_over_coopmat_part("Apple M3 Max (G15C B1)"));
+  // Unset restores the table.
+  unsetenv(kEnv);
+  CHECK(matmul_bf16_fma_over_coopmat_part("Apple M4 (G16G B1)"));
+  CHECK_FALSE(matmul_bf16_fma_over_coopmat_part("Apple M3 (G15G B1)"));
 }
 
 // The rule through dispatch_matmul: on a part of
