@@ -816,6 +816,10 @@ class TestOmarchyTorchBackend(unittest.TestCase):
                 torch.allclose(got, ref.float(), atol=2e-4, rtol=2e-4,
                                equal_nan=True),
                 (kw, float((got - ref.float()).abs().max())))
+        # s < -7 refuses so the executor falls back to the CPU which
+        # computes zeta(-n, x) exactly
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["special_zeta"](mx.array([-8.0]), mx.array([1.0]))
     def test_mode_kthvalue_parity(self):
         """PT-PAIR-b: aten.mode + aten.kthvalue lower in the wheel
         backend — fp32/int64 value parity vs torch, and the index

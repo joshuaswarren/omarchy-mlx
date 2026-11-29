@@ -4324,6 +4324,13 @@ def test_special_zeta():
     assert np.isnan(g).all(), g
     g = _np(z(mx.array([2.0]), mx.array([-1.0])))
     assert np.isinf(g[0]) and g[0] > 0, g
+    # s < -7 refuses (too few Bernoulli terms) so the executor falls
+    # back to the CPU which computes zeta(-n, x) exactly
+    try:
+        z(mx.array([-8.0]), mx.array([1.0]))
+        raise AssertionError("s<-7 must refuse")
+    except NotImplementedError:
+        pass
     print("test_special_zeta PASS")
 
 

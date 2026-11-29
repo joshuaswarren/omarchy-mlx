@@ -836,10 +836,13 @@ def _zeta(s, x):
     # Hurwitz zeta via Euler-Maclaurin: sum the first 50 terms, then the
     # tail integral plus three Bernoulli corrections. Valid for all
     # s != 1 with x > 0; the s->1 pole falls out as +-inf through the
-    # 1/(s-1) term. Accuracy degrades only for s < -7 (too few
-    # Bernoulli terms for the deep negative strip).
+    # 1/(s-1) term. Below s = -7 the Bernoulli corrections are too
+    # few for the deep negative strip, so refuse to the CPU fallback
+    # which computes zeta(-n, x) exactly.
     s = _mx(s) if not isinstance(s, mx.array) else s
     x = _mx(x) if not isinstance(x, mx.array) else x
+    if float(mx.min(s)) < -7.0:
+        _raise("special_zeta s<-7")
     z = s + x * 0.0 if not isinstance(s, (int, float)) else x
     xb = x + z * 0.0
     sb = (s + z * 0.0) if not isinstance(s, (int, float)) else s
