@@ -347,12 +347,20 @@ def _eval_head_on_model(src, model_obj):
 
 
 class DenseAdmissionTests(unittest.TestCase):
-    def test_dense_tied_class_is_admitted_on_g14c(self):
-        src = _extract_greedy_head_source(PATCH_PATHS[0])
+    def _admitted(self, patch_path, weight_shape1):
+        src = _extract_greedy_head_source(patch_path)
         model = _DenseText()
-        model.model.embed_tokens = _FakeEmb()
+        emb = _FakeEmb()
+        emb.weight = types.SimpleNamespace(shape=(100, weight_shape1))
+        model.model.embed_tokens = emb
         head = _eval_head_on_model(src, model)
         self.assertIsNotNone(head, "the dense tied-4-bit class must be admitted on G14C")
+
+    def test_main_patch_admits_the_320_packed_dense_class(self):
+        self._admitted(PATCH_PATHS[0], 320)
+
+    def test_032_patch_admits_the_320_packed_dense_class(self):
+        self._admitted(PATCH_PATHS[1], 320)
 
     def test_untied_head_is_not_admitted(self):
         src = _extract_greedy_head_source(PATCH_PATHS[0])
