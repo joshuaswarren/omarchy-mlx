@@ -69,7 +69,7 @@ const uint STRIDE = D + 4u;
 const uint LANES = D / 4u;          // uvec4 lanes covering one block's value row
 const uint BLOCK_LANES = 128u / LANES;  // lane groups, each walking a strided block subset
 
-shared float s_part[8u];
+shared float s_part[16u];  // 8 subgroups max at 128-wide/16-lane: max slots 0..7, den slots 8..15
 shared float s_head[2u];
 shared vec4 s_acc[128u];
 
@@ -131,13 +131,13 @@ void main() {
   }
   part_den = subgroupAdd(part_den);
   if (gl_SubgroupInvocationID == 0u) {
-    s_part[4u + sg] = part_den;
+    s_part[8u + sg] = part_den;
   }
   barrier();
   if (t == 0u) {
-    float gden = s_part[4u];
+    float gden = s_part[8u];
     for (uint s = 1u; s < gl_NumSubgroups; ++s) {
-      gden += s_part[4u + s];
+      gden += s_part[8u + s];
     }
     s_head[1] = gden;
   }
