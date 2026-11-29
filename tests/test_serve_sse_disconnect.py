@@ -41,14 +41,23 @@ import mlx_lm.server as sm
 from mlx_lm.generate import GenerationResponse
 import mlx_omarchy_serve._mlxlm_server as shim
 
-STATE = {"gen_yielded": 0, "gen_closed": 0, "ctxs": [], "events": []}
+STATE = {"gen_yielded": 0, "gen_closed": 0, "ctxs": [], "events": [],
+         "permits": threading.Semaphore(0)}
 
 TOKENS_PER_RESPONSE = 400
+# The fake model produces GATE_TOKENS tokens free, then every further token
+# needs an explicit permit from the driver — deterministic stepping, no
+# wall-clock cadence.
+GATE_TOKENS = 8
 
 
 def fake_stream_generate(**kwargs):
+    produced = 0
     try:
         for i in range(TOKENS_PER_RESPONSE):
+            if produced >= GATE_TOKENS:
+                STATE["permits"].acquire(timeout=60)
+            produced += 1
             STATE["gen_yielded"] += 1
             yield GenerationResponse(
                 text=f"tok{i} ",
@@ -62,7 +71,6 @@ def fake_stream_generate(**kwargs):
                 peak_memory=0.0,
                 finish_reason=None,
             )
-            time.sleep(0.02)
     finally:
         STATE["gen_closed"] += 1
 
@@ -180,7 +188,7 @@ def raw_sse_request():
     )
     buf = b""
     deadline = time.time() + 15
-    while buf.count(b"data:") < 2:
+    while buf.count(b"data:") < 3:
         if time.time() > deadline:
             s.close()
             raise RuntimeError(f"timed out waiting for SSE chunks; got {buf[:300]!r}")
@@ -204,40 +212,46 @@ def wait_for(pred, timeout=10.0, what="condition"):
     return False
 
 
+def drive_disconnect_leg(leg_index):
+    # One request/abort leg. Deterministic: the client only aborts after
+    # observing 3 SSE chunks (3 forwarded tokens); then a bounded permit
+    # grant forces the next wfile.write onto the dead socket, which is what
+    # runs ctx.stop() in the handler's finally. After the iterator is closed
+    # we grant more permits — if any consumer were still pulling, the token
+    # count would grow. It must not.
+    n_ctx = len(STATE["ctxs"])
+    sock = raw_sse_request()
+    abort(sock)
+    STATE["permits"].release(4)
+    ok_ctx = wait_for(lambda: len(STATE["ctxs"]) > n_ctx
+                      and STATE["ctxs"][n_ctx]._should_stop, what="ctx.stop()")
+    ok_closed = wait_for(
+        lambda: STATE["gen_closed"] >= leg_index, what="generator close")
+    frozen = STATE["gen_yielded"]
+    STATE["permits"].release(10)
+    time.sleep(0.5)
+    return {"ctx_stopped": ok_ctx, "gen_closed": ok_closed,
+            "gen_yielded": frozen,
+            "gen_yielded_after_extra_permits": STATE["gen_yielded"]}
+
+
 result = {"legs": []}
 
 # ---- leg 1: plain disconnect -------------------------------------------
-n_ctx = len(STATE["ctxs"])
-s1 = raw_sse_request()
-abort(s1)
-
-ok_ctx = wait_for(lambda: len(STATE["ctxs"]) > n_ctx
-                  and STATE["ctxs"][-1]._should_stop, what="ctx.stop()")
-ok_closed = wait_for(lambda: STATE["gen_closed"] >= 1, what="generator close")
-yielded_at_close = STATE["gen_yielded"]
-time.sleep(0.6)
-yielded_after = STATE["gen_yielded"]
-result["legs"].append({
-    "leg": "disconnect",
-    "ctx_stopped": ok_ctx,
-    "gen_closed": ok_closed,
-    "yielded_at_close": yielded_at_close,
-    "yielded_600ms_later": yielded_after,
-})
+result["legs"].append({"leg": "disconnect", **drive_disconnect_leg(1)})
 
 # ---- leg 2: shim ids-probe disconnect receipt --------------------------
 shim.install_ids_probe(sm, emit=lambda ev: STATE["events"].append(dict(ev)))
-s2 = raw_sse_request()
-abort(s2)
+leg2 = drive_disconnect_leg(2)
 ok_event = wait_for(
     lambda: any(e.get("event") == "generation_client_disconnected"
                 for e in STATE["events"]),
     what="generation_client_disconnected")
 result["legs"].append({
     "leg": "shim_probe",
+    **leg2,
     "event_seen": ok_event,
     "events": STATE["events"],
-    "gen_closed_total": STATE["gen_closed"],
 })
 
 # ---- leg 3: server still healthy ----------------------------------------
@@ -307,22 +321,25 @@ class TestSSEDisconnect(unittest.TestCase):
                         "ctx.stop() never ran: handler did not see the disconnect")
         self.assertTrue(d["gen_closed"],
                         "generation iterator was never closed after disconnect")
-        # Generation must actually stop: no more than a couple of tokens may be
-        # produced after the socket died (one in-flight token can slip past the
-        # _should_stop check before the loop's next iteration).
-        self.assertLessEqual(
-            d["yielded_600ms_later"] - d["yielded_at_close"], 2,
-            f"generation kept running after disconnect: "
-            f"{d['yielded_at_close']} -> {d['yielded_600ms_later']}",
-        )
+        # The model had 400 tokens to burn: at most the 8 free tokens plus
+        # the 4 permits granted at abort may be produced.
+        self.assertLessEqual(d["gen_yielded"], 12,
+                             f"generation kept burning after disconnect: "
+                             f"{d['gen_yielded']} tokens")
+        # After the iterator closed we granted 10 more permits; a consumer
+        # that had not stopped would pull them.
+        self.assertEqual(d["gen_yielded"],
+                         d["gen_yielded_after_extra_permits"],
+                         "generation resumed after the iterator was closed")
 
         s = legs["shim_probe"]
         self.assertTrue(s["event_seen"],
                         f"no generation_client_disconnected event: {s['events']}")
         ev = next(e for e in s["events"]
                   if e.get("event") == "generation_client_disconnected")
-        self.assertGreater(ev.get("n", 0), 0,
-                           "disconnect event carried no partial token ids")
+        self.assertGreaterEqual(ev.get("n", 0), 3,
+                                "disconnect event carried fewer partial "
+                                "token ids than the client already received")
 
         self.assertTrue(legs["health"]["healthy"],
                         f"server not healthy after disconnects: {legs['health']}")
@@ -336,7 +353,7 @@ class TestSSEDisconnect(unittest.TestCase):
         s = next(leg for leg in result["legs"] if leg["leg"] == "shim_probe")
         ev = next(e for e in s["events"]
                   if e.get("event") == "generation_client_disconnected")
-        self.assertGreaterEqual(ev["n"], 2,
+        self.assertGreaterEqual(ev["n"], 3,
                                 "second stream produced no tokens after first abort")
 
 
