@@ -1024,7 +1024,8 @@ def _zeta(s, x):
     # which computes zeta(-n, x) exactly.
     s = _mx(s) if not isinstance(s, mx.array) else s
     x = _mx(x) if not isinstance(x, mx.array) else x
-    if float(mx.min(s)) < -7.0:
+    smin = float(s) if isinstance(s, (int, float)) else float(mx.min(s))
+    if smin < -7.0:
         _raise("special_zeta s<-7")
     z = s + x * 0.0 if not isinstance(s, (int, float)) else x
     xb = x + z * 0.0
@@ -1113,7 +1114,7 @@ def _corrcoef(a):
 def _vander_like(x, N=None):
     x = _mx(x)
     n = x.shape[-1] if N is None else int(N)
-    return mx.power(x.reshape((-1, 1)), (n - 1 - mx.arange(n)).reshape((1, -1)))
+    return mx.power(x.reshape((-1, 1)), mx.arange(n).reshape((1, -1)))
 
 def _gradient_dim(a, d, h, edge_order):
     # Uniform-spacing gradient along dim d: central differences in the

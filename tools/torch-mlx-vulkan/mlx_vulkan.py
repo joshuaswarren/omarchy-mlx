@@ -6130,7 +6130,8 @@ def _zeta(s, x):
     # which computes zeta(-n, x) exactly.
     s = _mx(s) if not isinstance(s, mx.array) else s
     x = _mx(x) if not isinstance(x, mx.array) else x
-    if float(mx.min(s)) < -7.0:
+    smin = float(s) if isinstance(s, (int, float)) else float(mx.min(s))
+    if smin < -7.0:
         _raise("special_zeta s<-7")
     z = s + x * 0.0 if not isinstance(s, (int, float)) else x
     xb = x + z * 0.0
@@ -6219,7 +6220,7 @@ def _corrcoef(a):
 def _vander_like(x, N=None):
     x = _mx(x)
     n = x.shape[-1] if N is None else int(N)
-    return mx.power(x.reshape((-1, 1)), (n - 1 - mx.arange(n)).reshape((1, -1)))
+    return mx.power(x.reshape((-1, 1)), mx.arange(n).reshape((1, -1)))
 def _gradient_dim(a, d, h, edge_order):
     # Uniform-spacing gradient along dim d: central differences in the
     # interior, first-order one-sided ends at edge_order 1, second-order
@@ -6582,17 +6583,6 @@ def _polygamma(n, a):
     out = s.sum(-1) + _em_tail(x + nsh, float(n))
     out = out * ((-1) ** (n + 1)) * math.factorial(n)
     return out.astype(d)
-
-def _zeta(a, q):
-    # Hurwitz zeta(x, q) via Euler-Maclaurin: sum_{k<N} (q+k)^{-x} plus
-    # the same EM tail with s = x in place of m+1 -> m = x-1.
-    d = _mx(a).dtype
-    x, qq = mx.broadcast_arrays(_mx(a).astype(mx.float32),
-                                _mx(q).astype(mx.float32))
-    nsh = 24
-    ks = mx.arange(nsh, dtype=mx.float32)
-    s = ((qq[..., None] + ks) ** (-x[..., None])).sum(-1)
-    return (s + _em_tail(qq + nsh, x - 1.0)).astype(d)
 
 def _multigammaln(a, p):
     d = _mx(a).dtype
