@@ -1726,7 +1726,7 @@ int main(int argc, char** argv) {
     // clause reads subgroup_size == 64 || subgroup_size_64_admitted.
     omarchy::capsim::SimulationProfile pin64{
         "wave32-pin64", "unit", "wave32 device admitting pin-64", 32, 0u,
-        0xffffffffu, -1, 0, 0, 0, -1, nullptr, -1, 0ull, 1};
+        0xffffffffu, -1, 0, 0, 0, -1, nullptr, -1, 0ull, -1, 1};
     auto pin = omarchy::capsim::apply(hw_report, pin64);
     if (pin.subgroup_size != 32 || !pin.subgroup_size_64_admitted) {
       std::cerr << "unit: subgroup_size_64_admitted axis wrong\n";
