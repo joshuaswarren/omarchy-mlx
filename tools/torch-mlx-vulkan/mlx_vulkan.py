@@ -4259,7 +4259,16 @@ def _complex_polar(mag, ang):
 def _select_scatter(self, src, dim, index):
     s, t = _mx(src), _mx(self)
     d = dim % t.ndim
-    mask = (mx.arange(t.shape[d]) == int(index) % t.shape[d])
+    # torch select() wraps a negative index once, then IndexErrors when it is
+    # still out of range: -95 on size 4 errors, never wraps to a position.
+    ix = int(index)
+    if ix < 0:
+        ix += t.shape[d]
+    if not 0 <= ix < t.shape[d]:
+        raise IndexError(
+            f"select(): index {index} out of range for tensor of size "
+            f"{list(t.shape)} at dimension {dim}")
+    mask = (mx.arange(t.shape[d]) == ix)
     mask = mx.reshape(mask, [1] * d + [-1] + [1] * (t.ndim - d - 1))
     return mx.where(mask, mx.broadcast_to(mx.expand_dims(s, d), t.shape), t)
 

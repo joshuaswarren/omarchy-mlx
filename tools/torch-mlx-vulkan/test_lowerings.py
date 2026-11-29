@@ -3413,6 +3413,28 @@ def test_view_scatter_family():
         assert np.allclose(np.array(out.float()), ref.float().numpy(),
                            atol=1e-5), (str(target), name,
                                         np.array(out), ref.numpy())
+
+    # |index| >= n: torch select() wraps once then IndexErrors; the executor
+    # must refuse too, never silently wrap to a position (review finding on
+    # e5b47bd6: `%` over-wrapped -95 to slot 1 on n=6).
+    for bad_index in (-95, 5, 95):
+        try:
+            a.select_scatter(base, torch.ones(4), 0, bad_index)
+            raise AssertionError(f"torch accepted select index {bad_index}")
+        except IndexError:
+            pass
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(4)]
+        n = g.call_function(a.select_scatter.default, tuple(phs), {})
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        try:
+            run(base, torch.ones(4), 0, bad_index)
+            raise AssertionError(
+                f"select index {bad_index} lowered silently")
+        except IndexError:
+            pass
     print("test_view_scatter_family PASS")
 
 
