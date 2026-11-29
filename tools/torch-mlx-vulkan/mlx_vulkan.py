@@ -3611,6 +3611,10 @@ def _scatter_dup_count(idx, dim, self_shape):
     srt = mx.sort(out_flat)
     return int(mx.sum((srt[1:] == srt[:-1]).astype(mx.int32)))
 
+def _complex_polar(mag, ang):
+    # abs * (cos + i sin); mx builds complex via real+imag parts.
+    m, ph = _mx(mag).astype(mx.complex64), _mx(ang).astype(mx.complex64)
+    return m * mx.exp(mx.array(1j, dtype=mx.complex64) * ph)
 def _select_scatter(self, src, dim, index):
     s, t = _mx(src), _mx(self)
     d = dim % t.ndim
@@ -6129,6 +6133,13 @@ _FUNC_SPECS = {
     "empty_permuted": lambda size, physical_layout=None, dtype=None, **kw: _empty_strided(size, None, dtype, **kw),
     "new_empty_strided": lambda a, size, stride=None, dtype=None, **kw: mx.empty(tuple(size), dtype=_MX_DT.get(dtype, a.dtype) if dtype else a.dtype),
     "meshgrid": _meshgrid,
+    # complex family (piece 13)
+    "conj": lambda a: mx.conj(_mx(a)),
+    "conj_physical": lambda a: mx.conj(_mx(a)),
+    "real": lambda a: mx.real(_mx(a)),
+    "imag": lambda a: mx.imag(_mx(a)),
+    "angle": lambda a: mx.arctan2(mx.imag(_mx(a)), mx.real(_mx(a))),
+    "polar": _complex_polar,
     # shape-op extras (piece 10): diag family, block_diag, the two index
     # producers, and the reshape-only shuffles.
     "diag": lambda a, diagonal=0: mx.diag(_mx(a), diagonal),
