@@ -272,3 +272,171 @@ TEST_CASE("folded split p1 scratch equals the unfused rope+split scratch") {
   }
   CHECK_EQ(diffs, size_t{0});
 }
+
+namespace {
+
+// Width-128 constants for the 64-key value-phase variant (M2D-4): the
+// same fold contract on sdpa_decode_split_p1v_bk64.comp. Qwen3-4B's
+// full-rotary layers are dims == head_dim == 128, so the rope reduction
+// replays the shared-memory tree (the composed chain never selects the
+// Apple norm at row length 128 on any part).
+constexpr uint32_t HD128 = 128;
+constexpr uint32_t BK64 = 64;
+constexpr uint32_t K_LEN128 = 150; // three 64-key blocks, one partial
+constexpr float ROPE_BETA128 = 13.815510558f / 64.0f;
+constexpr float SDPA_SCALE128 = 0.0883883476f; // 1/sqrt(128)
+
+void rope_rms_norm_batch128(
+    const array& raw,
+    array& out,
+    const array& weight,
+    const array& offsets,
+    const Stream& s) {
+  omarchy::ComputeParams p;
+  p.count = static_cast<uint32_t>(raw.shape(1));
+  p.operation = std::bit_cast<uint32_t>(ROPE_EPS);
+  p.reduce_size = HD128;
+  p.aux_offset = 0;
+  p.dims = HD128 / 2;
+  p.flags = 1u;
+  p.alpha = ROPE_SCALE;
+  p.beta = ROPE_BETA128;
+  p.lhs_offset = 0;
+  p.rhs_offset = 0;
+  p.output_offset = 0;
+  p.matrix_m = 0;
+  p.shape[0] = static_cast<uint32_t>(raw.shape(1));
+  p.shape[1] = 1;
+  p.shape[2] = HD128;
+  p.in_strides[0] = static_cast<uint32_t>(raw.strides()[1]);
+  p.in_strides[1] = static_cast<uint32_t>(raw.strides()[2]);
+  p.in_strides[2] = 1;
+  p.out_strides[0] = static_cast<uint32_t>(out.strides()[1]);
+  p.out_strides[1] = HD128;
+  p.out_strides[2] = 1;
+  std::array<omarchy::ComputeBinding, 5> bindings{
+      bind(raw), bind(out), bind(offsets), bind(offsets), bind(weight)};
+  auto& encoder = omarchy::get_command_encoder(s);
+  const auto kernel = apple_norm_route(s)
+      ? omarchy::ComputeKernel::FastRopeNormAppleBF16
+      : omarchy::ComputeKernel::FastRopeNormBF16;
+  encoder.dispatch_compute(
+      kernel, bindings, p, static_cast<uint32_t>(raw.shape(1)), 1, 1);
+  sync(s);
+}
+
+// One p1v_bk64 dispatch: one workgroup per (kv head, 64-key block).
+void split_p1v_bk64(
+    const array& q,
+    const array& k,
+    const array& v,
+    array& scratch,
+    const Stream& s,
+    bool qrope,
+    const array* weight,
+    const array* offsets) {
+  std::vector<omarchy::ComputeBinding> bindings{
+      bind(q), bind(k), bind(v), bind(scratch)};
+  omarchy::ComputeParams p;
+  p.count = static_cast<uint32_t>(scratch.size());
+  p.lhs_offset = 0;
+  p.rhs_offset = 0;
+  p.aux_offset = 0;
+  p.output_offset = 0;
+  p.matrix_k = K_LEN128;
+  p.alpha = SDPA_SCALE128;
+  p.shape[0] = static_cast<uint32_t>(q.strides()[1]);
+  p.shape[1] = static_cast<uint32_t>(k.strides()[1]);
+  p.shape[2] = static_cast<uint32_t>(k.strides()[2]);
+  p.shape[3] = static_cast<uint32_t>(q.strides()[3]);
+  p.in_strides[0] = 1;
+  p.in_strides[1] = static_cast<uint32_t>(v.strides()[1]);
+  p.in_strides[2] = static_cast<uint32_t>(v.strides()[2]);
+  p.in_strides[3] = 1;
+  if (qrope) {
+    p.operation = std::bit_cast<uint32_t>(ROPE_EPS);
+    p.lhs_size = std::bit_cast<uint32_t>(ROPE_SCALE);
+    p.beta = ROPE_BETA128;
+    p.dims = HD128 / 2;
+    p.matrix_m = 0;
+    p.output_offset = 0;
+    p.aux_size = 0;
+    bindings.push_back(bind(*weight));
+    bindings.push_back(bind(*offsets));
+  }
+  auto& encoder = omarchy::get_command_encoder(s);
+  const auto routed = qrope
+      ? omarchy::ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope
+      : omarchy::ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128;
+  const uint32_t nblocks = (K_LEN128 + BK64 - 1u) / BK64;
+  encoder.dispatch_compute(
+      routed, bindings, p, static_cast<uint32_t>(KV_HEADS), nblocks, 1u);
+  sync(s);
+}
+
+} // namespace
+
+TEST_CASE("folded split p1v_bk64 scratch equals the unfused rope+split scratch") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto s = gpu_stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  encoder.synchronize();
+
+  const uint32_t heads = KV_HEADS * SPLIT_R;
+  const uint32_t nblocks = (K_LEN128 + BK64 - 1u) / BK64;
+  auto q_host = pattern(static_cast<size_t>(heads) * HD128, 500003u, 1.0f);
+  auto w_host = pattern(HD128, 600003u, 0.5f);
+  auto off_host = std::vector<int>{static_cast<int>(K_LEN128) - 1};
+  auto k_host =
+      pattern(static_cast<size_t>(KV_HEADS) * K_LEN128 * HD128, 700003u, 1.0f);
+  auto v_host =
+      pattern(static_cast<size_t>(KV_HEADS) * K_LEN128 * HD128, 800003u, 1.0f);
+
+  array raw = bf16_array(q_host, Shape{1, heads, 1, HD128}, s);
+  array weight = bf16_array(w_host, Shape{HD128}, s);
+  array offsets =
+      add(array(off_host.data(), Shape{1}, int32), array(0, int32), s);
+  offsets.eval();
+  array k = bf16_array(k_host, Shape{1, KV_HEADS, K_LEN128, HD128}, s);
+  array v = bf16_array(v_host, Shape{1, KV_HEADS, K_LEN128, HD128}, s);
+
+  array roped = array(raw.shape(), raw.dtype(), nullptr, {});
+  roped.set_data(omarchy::allocator().malloc(roped.nbytes()));
+  array scratch_unfused(
+      std::vector<float>(heads * nblocks * (HD128 + 4u), 0.0f).data(),
+      Shape{heads * nblocks * (HD128 + 4u)},
+      float32);
+  array scratch_folded(
+      std::vector<float>(heads * nblocks * (HD128 + 4u), 0.0f).data(),
+      Shape{heads * nblocks * (HD128 + 4u)},
+      float32);
+  scratch_unfused.set_data(
+      omarchy::allocator().malloc(scratch_unfused.nbytes()));
+  scratch_folded.set_data(
+      omarchy::allocator().malloc(scratch_folded.nbytes()));
+  sync(s);
+
+  rope_rms_norm_batch128(raw, roped, weight, offsets, s);
+  split_p1v_bk64(roped, k, v, scratch_unfused, s, false, nullptr, nullptr);
+  split_p1v_bk64(raw, k, v, scratch_folded, s, true, &weight, &offsets);
+
+  const size_t words = heads * nblocks * (HD128 + 4u);
+  const auto* unfused = scratch_unfused.data<float>();
+  const auto* folded = scratch_folded.data<float>();
+  size_t diffs = 0;
+  for (size_t i = 0; i < words; ++i) {
+    if (std::memcmp(unfused + i, folded + i, sizeof(float)) != 0) {
+      if (diffs < 8u) {
+        std::printf(
+            "word %zu: unfused %.9g folded %.9g\n",
+            i,
+            unfused[i],
+            folded[i]);
+      }
+      ++diffs;
+    }
+  }
+  CHECK_EQ(diffs, size_t{0});
+}
