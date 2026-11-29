@@ -747,6 +747,18 @@ struct AddNormPair {
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
 
+// A planned RMSNorm + RMSNorm pair (DEC-29): two same-shape same-eps
+// bf16 RMSNorm nodes whose rows fit one half-workgroup (row_length <=
+// 128) fuse into one FastRmsNormPair128BF16 dispatch at the first
+// member's tape position, bit-identical to the two solo dispatches.
+// The GDN per-head q/k norms ([1,16,128]) are the driver. Pending
+// until the dispatch fires at the first member's eval; failed un-plans
+// and both nodes take their ordinary paths.
+struct NormNormPair {
+  std::array<array, 2> nodes;
+  enum class State : uint8_t { pending, done, failed } state{State::pending};
+};
+
 // A planned RMSNorm -> RoPE fold: the norm's only consumer is a plain
 // two-input RoPE, reached directly or through one view op. Pending
 // until the rope evaluates, then done (one FastRopeNorm dispatch read
@@ -904,6 +916,11 @@ struct SdpaOnlineRopePlan {
   SdpaOnlineRopeCtx ctx;
   bool q_skipped{false};
   bool k_skipped{false};
+  // Q-side-only fold for the split-K route (M2D-4): the plan skips just
+  // the query's rope_rms_norm; the K rope and the KV write run the
+  // ordinary path. k_rope/k_raw mirror the q fields; pair_index is
+  // unused and the state stays pending until the split route fires.
+  bool q_fold_only{false};
   enum class State : uint8_t { pending, k_bound, done, failed } state{
       State::pending};
 };
@@ -947,6 +964,8 @@ struct EagerFusionState {
   std::vector<RopePair> rope_pairs;
   TapeIndex<size_t> add_norm_roles;
   std::vector<AddNormPair> add_norm_pairs;
+  TapeIndex<size_t> norm_norm_roles;
+  std::vector<NormNormPair> norm_norm_pairs;
   TapeIndex<size_t> rope_norm_skip_roles;
   TapeIndex<size_t> rope_norm_roles;
   std::vector<RopeNormFold> rope_norms;
@@ -974,6 +993,7 @@ struct EagerFusionState {
     prologue_norm_skip_roles.prepare(tape_size);
     gdn_ba_skip_roles.prepare(tape_size);
     gdn_ba_roles.prepare(tape_size);
+    norm_norm_roles.prepare(tape_size);
   }
 
   // Called when the scope ends and the state returns to the pool: drops
@@ -987,6 +1007,7 @@ struct EagerFusionState {
     slice_update_pairs.clear();
     rope_pairs.clear();
     add_norm_pairs.clear();
+    norm_norm_pairs.clear();
     rope_norms.clear();
     prologue_folds.clear();
     gdn_ba_folds.clear();
@@ -1538,6 +1559,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_ONLINE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_FUSED_TRIO"));
   mix_env(omarchy::env_str("MLX_OMARCHY_ROPE_NORM_PAIR"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_NORM_PAIR128"));
   mix_env(omarchy::env_str("MLX_OMARCHY_PROLOGUE_FOLD"));
   mix_env(std::getenv("MLX_OMARCHY_PROLOGUE_NORM"));
 }
@@ -1827,6 +1849,7 @@ struct SdpaOnlineRopeTmpl {
   float base{0.0f};
   float scale{1.0f};
   int dims{0};
+  bool q_fold_only{false};
 };
 
 struct RopePairTmpl {
@@ -1838,6 +1861,11 @@ struct RopePairTmpl {
 struct AddNormPairTmpl {
   uint32_t add_idx{0};
   uint32_t norm_idx{0};
+};
+
+struct NormNormPairTmpl {
+  uint32_t first_idx{0};
+  uint32_t second_idx{0};
 };
 
 struct RopeNormTmpl {
@@ -1891,6 +1919,7 @@ struct FoldPlanTemplate {
   std::vector<SdpaOnlineRopeTmpl> sdpa_online_rope_plans;
   std::vector<RopePairTmpl> rope_pairs;
   std::vector<AddNormPairTmpl> add_norm_pairs;
+  std::vector<NormNormPairTmpl> norm_norm_pairs;
   std::vector<RopeNormTmpl> rope_norms;
   std::vector<PrologueFoldTmpl> prologue_folds;
   std::vector<GdnInProjBaTmpl> gdn_ba_folds;
@@ -2300,6 +2329,17 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
     tmpl.add_norm_pairs.push_back(AddNormPairTmpl{*a_idx, *n_idx});
   }
 
+  // 7b. RMSNorm + RMSNorm pairs.
+  tmpl.norm_norm_pairs.reserve(state.norm_norm_pairs.size());
+  for (const auto& p : state.norm_norm_pairs) {
+    auto a_idx = find_tape_pos(p.nodes[0].id(), id_map);
+    auto b_idx = find_tape_pos(p.nodes[1].id(), id_map);
+    if (!a_idx || !b_idx) {
+      return std::nullopt;
+    }
+    tmpl.norm_norm_pairs.push_back(NormNormPairTmpl{*a_idx, *b_idx});
+  }
+
   // 8. RMSNorm -> RoPE folds.
   tmpl.rope_norms.reserve(state.rope_norms.size());
   for (const auto& f : state.rope_norms) {
@@ -2394,7 +2434,8 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
         p.eps,
         p.base,
         p.scale,
-        p.dims});
+        p.dims,
+        p.q_fold_only});
   }
 
   // 10. RoPE pairs.
@@ -2751,6 +2792,17 @@ bool instantiate_fold_plan(
     state.add_norm_pairs.push_back(AddNormPair{{add, norm}});
   }
 
+  // 7b replay. RMSNorm + RMSNorm pairs.
+  state.norm_norm_pairs.reserve(tmpl.norm_norm_pairs.size());
+  for (size_t pi = 0; pi < tmpl.norm_norm_pairs.size(); ++pi) {
+    const auto& pt = tmpl.norm_norm_pairs[pi];
+    const array& first = tape[pt.first_idx];
+    const array& second = tape[pt.second_idx];
+    state.norm_norm_roles.put_if_absent(first.id(), pi);
+    state.norm_norm_roles.put_if_absent(second.id(), pi);
+    state.norm_norm_pairs.push_back(NormNormPair{{first, second}});
+  }
+
   // 8. RMSNorm -> RoPE folds (revalidate view contiguity/offset).
   state.rope_norms.reserve(tmpl.rope_norms.size());
   for (size_t fi = 0; fi < tmpl.rope_norms.size(); ++fi) {
@@ -2792,12 +2844,15 @@ bool instantiate_fold_plan(
     const array& q_rope = tape[pt.q_rope_idx];
     const array& k_rope = tape[pt.k_rope_idx];
     const array& sdpa = tape[pt.sdpa_idx];
-    if (!rope_offset_shared(q_rope.inputs()[1], k_rope.inputs()[1])) {
+    if (!pt.q_fold_only &&
+        !rope_offset_shared(q_rope.inputs()[1], k_rope.inputs()[1])) {
       return false;
     }
-    const auto& pair = state.slice_update_pairs[pt.pair_index];
-    if (!pair.direct || !pair.windows[0] || !pair.windows[1]) {
-      return false;
+    if (!pt.q_fold_only) {
+      const auto& pair = state.slice_update_pairs[pt.pair_index];
+      if (!pair.direct || !pair.windows[0] || !pair.windows[1]) {
+        return false;
+      }
     }
     std::optional<array> q_weight;
     std::optional<array> k_weight;
@@ -2847,11 +2902,15 @@ bool instantiate_fold_plan(
         SdpaOnlineRopeCtx{},
         false,
         false,
+        pt.q_fold_only,
         SdpaOnlineRopePlan::State::pending});
     state.sdpa_online_rope_skip_roles.emplace(q_rope.id(), pi);
-    state.sdpa_online_rope_skip_roles.emplace(k_rope.id(), pi);
-    state.sdpa_online_rope_su_roles.emplace(pair.nodes[0].id(), pi);
-    state.sdpa_online_rope_su_roles.emplace(pair.nodes[1].id(), pi);
+    if (!pt.q_fold_only) {
+      state.sdpa_online_rope_skip_roles.emplace(k_rope.id(), pi);
+      const auto& pair = state.slice_update_pairs[pt.pair_index];
+      state.sdpa_online_rope_su_roles.emplace(pair.nodes[0].id(), pi);
+      state.sdpa_online_rope_su_roles.emplace(pair.nodes[1].id(), pi);
+    }
     state.sdpa_online_rope_roles.emplace(sdpa.id(), pi);
   }
 
@@ -2960,7 +3019,7 @@ void print_fold_timing(
   std::fprintf(
       stderr,
       "[fold-time] plan tape=%zu us=%.0f gemv=%zu dense=%zu swiglu-roles=%zu "
-      "rope-pairs=%zu rope-norms=%zu prologues=%zu slice-pairs=%zu "
+      "rope-pairs=%zu rope-norms=%zu norm-norms=%zu prologues=%zu slice-pairs=%zu "
       "sdpa-folds=%zu rope-epis=%zu cache=%s\n",
       tape_size,
       plan_us,
@@ -2969,6 +3028,7 @@ void print_fold_timing(
       state.roles.size(),
       state.rope_pairs.size(),
       state.rope_norms.size(),
+      state.norm_norm_pairs.size(),
       state.prologue_folds.size(),
       state.slice_update_pairs.size(),
       state.sdpa_transpose_folds.size(),
@@ -3025,7 +3085,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   // Prescan gate: every pass below needs an anchor primitive
   // (QuantizedMatmul or Matmul for GEMV groups, SliceUpdate for cache
   // pairs, Sigmoid for swiglu/out-gate plans, fast::RoPE for trio
-  // plans, fast::Quantize for embedding prologue folds). Tapes with none
+  // plans, fast::Quantize for embedding prologue folds, fast::RMSNorm for
+  // norm-norm pairs). Tapes with none
   // of these can fire no plan, so skip the node/use maps and all pattern
   // passes. Set MLX_OMARCHY_NO_FUSION_GATE to restore the unconditional scan.
   if (omarchy::env_str("MLX_OMARCHY_NO_FUSION_GATE") == nullptr) {
@@ -3036,7 +3097,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           is_op(&node, typeid(SliceUpdate)) ||
           is_op(&node, typeid(Sigmoid)) ||
           is_op(&node, typeid(fast::RoPE)) ||
-          is_op(&node, typeid(fast::Quantize))) {
+          is_op(&node, typeid(fast::Quantize)) ||
+          is_op(&node, typeid(fast::RMSNorm))) {
         anchor = true;
         break;
       }
@@ -4783,12 +4845,20 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       const Device* sdpa_dev = stream_device(sdpa);
       const bool has_outgate = state->sdpa_outgate_plans.count(sdpa.id()) != 0;
-      if (sdpa_dev == nullptr ||
-          !sdpa_online_rope_enabled(
-              sdpa_dev->capabilities(),
-              static_cast<uint32_t>(k_in->shape(2)),
-              head_dim,
-              has_outgate)) {
+      if (sdpa_dev == nullptr) {
+        continue;
+      }
+      const bool q_fold_only = !sdpa_online_rope_enabled(
+          sdpa_dev->capabilities(),
+          static_cast<uint32_t>(k_in->shape(2)),
+          head_dim,
+          has_outgate);
+      if (q_fold_only &&
+          (has_outgate ||
+           !sdpa_split_qrope_enabled(
+               sdpa_dev->capabilities(),
+               static_cast<uint32_t>(k_in->shape(2)),
+               head_dim))) {
         continue;
       }
       if (!is_op(q_rope, typeid(fast::RoPE)) || uses[q_rope->id()] != 1 ||
@@ -4796,6 +4866,99 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           state->sdpa_online_rope_skip_roles.count(q_rope->id()) ||
           (claimed.count(q_rope->id()) &&
            !state->rope_norm_roles.count(q_rope->id()))) {
+        continue;
+      }
+      if (q_fold_only) {
+        // M2D-4: the online route is disabled on this part — fold only
+        // the query's rope_rms_norm into the split-K pass 1
+        // (SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope); the K rope and the KV
+        // cache write run the ordinary path. Full-rotary, forward,
+        // non-traditional, norm-carrying only: the folded kernel
+        // reproduces the shared-tree reduction at row length 128 and
+        // always applies the weight chain, so plain ropes keep the
+        // unfused route.
+        const auto& qr =
+            static_cast<const fast::RoPE&>(q_rope->primitive());
+        const auto& qst = qr.state();
+        const int rope_dims = std::get<1>(qst);
+        if (!std::get<5>(qst) || std::get<2>(qst) || rope_dims != head_dim ||
+            q_rope->inputs().size() < 2 || q_rope->inputs()[1].size() != 1 ||
+            q_rope->inputs()[1].dtype() != int32 ||
+            q_rope->primitive().stream() != sdpa.primitive().stream()) {
+          continue;
+        }
+        auto* q_fold_ptr = state->rope_norm_roles.find(q_rope->id());
+        const bool q_inline_norm =
+            qr.has_norm() && q_rope->inputs().size() == 3;
+        const bool q_folded_norm = q_fold_ptr != nullptr && !qr.has_norm();
+        bool has_norm = false;
+        float eps = 0.0f;
+        int q_fold_idx = -1;
+        array q_raw = q_rope->inputs()[0];
+        std::optional<array> q_weight;
+        std::optional<array> q_view;
+        std::shared_ptr<Primitive> q_view_prim;
+        if (q_inline_norm) {
+          if (q_rope->inputs()[2].dtype() != bfloat16 ||
+              q_rope->inputs()[2].size() != static_cast<size_t>(head_dim)) {
+            continue;
+          }
+          has_norm = true;
+          eps = qr.norm_eps();
+          q_weight = q_rope->inputs()[2];
+        } else if (q_folded_norm) {
+          const auto& qf = state->rope_norms[*q_fold_ptr];
+          if (qf.w.size() != static_cast<size_t>(head_dim)) {
+            continue;
+          }
+          has_norm = true;
+          eps = qf.eps;
+          q_fold_idx = static_cast<int>(*q_fold_ptr);
+          q_raw = qf.x;
+          q_weight = qf.w;
+          q_view = qf.view;
+          q_view_prim = qf.view_prim;
+        } else {
+          continue;
+        }
+        if (q_raw.dtype() != bfloat16) {
+          continue;
+        }
+        const size_t plan_idx = state->sdpa_online_rope_plans.size();
+        state->sdpa_online_rope_plans.push_back(SdpaOnlineRopePlan{
+            *q_rope,
+            *q_rope,
+            sdpa,
+            q_raw,
+            q_raw,
+            q_rope->inputs()[1],
+            q_weight,
+            q_weight,
+            q_view,
+            q_view,
+            q_view_prim,
+            q_view_prim,
+            q_rope->primitive_ptr(),
+            q_rope->primitive_ptr(),
+            q_rope->inputs(),
+            q_rope->inputs(),
+            q_fold_idx,
+            -1,
+            0u,
+            has_norm,
+            eps,
+            std::get<3>(qst),
+            std::get<4>(qst),
+            rope_dims,
+            SdpaOnlineRopeCtx{},
+            false,
+            false,
+            true,
+            SdpaOnlineRopePlan::State::pending});
+        state->sdpa_online_rope_skip_roles.emplace(q_rope->id(), plan_idx);
+        state->sdpa_online_rope_roles.emplace(sdpa.id(), plan_idx);
+        claimed.put_if_absent(q_rope->id(), 1);
+        claimed.put_if_absent(sdpa.id(), 1);
         continue;
       }
       const array* k_su = k_in;
@@ -4946,6 +5109,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           SdpaOnlineRopeCtx{},
           false,
           false,
+          false,
           SdpaOnlineRopePlan::State::pending});
       state->sdpa_online_rope_skip_roles.emplace(q_rope->id(), plan_idx);
       state->sdpa_online_rope_skip_roles.emplace(k_rope->id(), plan_idx);
@@ -4968,6 +5132,82 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
     }
   }
+  // RMSNorm + RMSNorm pair plan (DEC-29): two same-shape same-eps bf16
+  // RMSNorm nodes whose row_length fits one half-workgroup (<= 128)
+  // fuse into one FastRmsNormPair128BF16 dispatch when the first member
+  // evaluates — lanes 0-127 normalize the first tensor's row, lanes
+  // 128-255 the second's, bit-identical to the two solo dispatches (the
+  // solo kernel's stride-128 tree step only ever adds zeros). The GDN
+  // per-head q/k norms ([1,16,128]) are the driver. Pairing runs only
+  // where measured (norm_pair128_default_part, MLX_OMARCHY_NORM_PAIR128
+  // =1/0 overrides); any runtime refusal un-plans the pair and both
+  // nodes take the ordinary RMSNorm path unchanged.
+  if (fused_chain_enabled()) {
+    std::vector<const array*> norm_nodes;
+    for (const array& node : tape) {
+      if (!is_op(&node, typeid(fast::RMSNorm)) || node.inputs().size() != 2 ||
+          node.dtype() != bfloat16 || node.ndim() == 0 ||
+          claimed.count(node.id())) {
+        continue;
+      }
+      const int64_t row_length = node.shape(-1);
+      if (row_length <= 0 || row_length > 128 ||
+          node.size() % row_length != 0) {
+        continue;
+      }
+      const array& w = node.inputs()[1];
+      if (w.dtype() != bfloat16 ||
+          (w.size() != 1 && w.size() != row_length)) {
+        continue;
+      }
+      const Device* d = stream_device(node);
+      if (d == nullptr ||
+          !norm_norm_pair_enabled(d->capabilities().device_name)) {
+        continue;
+      }
+      norm_nodes.push_back(&node);
+    }
+    static const bool nn_trace =
+        std::getenv("MLX_OMARCHY_NORM_PAIR_TRACE") != nullptr;
+    if (nn_trace && !norm_nodes.empty()) {
+      std::fprintf(stderr, "[nn-pair] tape eligible=%zu\n", norm_nodes.size());
+    }
+    size_t i = 1;
+    while (i < norm_nodes.size()) {
+      const array& first = *norm_nodes[i - 1];
+      const array& second = *norm_nodes[i];
+      const float first_eps =
+          static_cast<const fast::RMSNorm&>(first.primitive()).state().second;
+      const float second_eps =
+          static_cast<const fast::RMSNorm&>(second.primitive()).state().second;
+      const array& first_in = first.inputs()[0];
+      const array& second_in = second.inputs()[0];
+      if (first_eps != second_eps || first.shape() != second.shape() ||
+          first.primitive().stream() != second.primitive().stream() ||
+          first_in.id() == second_in.id() || first.id() == second_in.id() ||
+          second.id() == first_in.id()) {
+        static const bool nn_trace =
+            std::getenv("MLX_OMARCHY_NORM_PAIR_TRACE") != nullptr;
+        if (nn_trace) {
+          std::fprintf(
+              stderr,
+              "[nn-pair] refuse eps(%d) shape(%d) stream(%d) ids(%d%d%d)\n",
+              first_eps != second_eps, first.shape() != second.shape(),
+              first.primitive().stream() != second.primitive().stream(),
+              first_in.id() == second_in.id(), first.id() == second_in.id(),
+              second.id() == first_in.id());
+        }
+        i += 1;
+        continue;
+      }
+      const size_t index = state->norm_norm_pairs.size();
+      state->norm_norm_roles.put_if_absent(first.id(), index);
+      state->norm_norm_roles.put_if_absent(second.id(), index);
+      state->norm_norm_pairs.push_back(NormNormPair{{first, second}});
+      i += 2;
+    }
+  }
+
   // Decode RoPE pair plan: two adjacent forward RoPE nodes sharing one
   // scalar offset input, one stream, float16 storage, identical rope
   // state (dims, traditional, base, scale, forward; no freqs), and no
@@ -5619,6 +5859,21 @@ bool rope_norm_pair_enabled() {
       std::strcmp(env, "0") != 0;
 }
 
+// The paired 128-half-workgroup RMSNorm dispatch defaults on where its
+// paired ABBA landed (norm_pair128_default_part); =1 enables on any
+// part, =0 disables everywhere. Bit-identical to the two solo
+// dispatches, so a screen only re-times it.
+bool norm_norm_pair_enabled(const std::string& device_name) {
+  if (!fused_chain_enabled()) {
+    return false;
+  }
+  const char* env = omarchy::env_str("MLX_OMARCHY_NORM_PAIR128");
+  if (env != nullptr && env[0] != '\0') {
+    return std::strcmp(env, "0") != 0;
+  }
+  return norm_pair128_default_part(device_name);
+}
+
 bool sdpa_online_rope_enabled(
     const CapabilityReport& caps,
     uint32_t k_len,
@@ -5652,6 +5907,20 @@ bool sdpa_online_rope_enabled(
     return false;
   }
   return sdpa_online_rope_default(caps.device_name, k_len, head_dim, has_outgate);
+}
+
+bool sdpa_split_qrope_enabled(
+    const CapabilityReport& caps,
+    uint32_t k_len,
+    int head_dim) {
+  if (!fused_chain_enabled() || head_dim != 128) {
+    return false;
+  }
+  const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_QROPE");
+  if (env != nullptr && env[0] != '\0') {
+    return std::strcmp(env, "0") != 0;
+  }
+  return omarchy::sdpa_split_qrope_default(caps.device_name, k_len);
 }
 
 static bool resolve_sdpa_rope_head_stride(
@@ -5813,6 +6082,57 @@ const SdpaOnlineRopeCtx* find_sdpa_online_rope(
   return &plan.ctx;
 }
 
+const SdpaOnlineRopeCtx* find_sdpa_split_qrope(
+    const array& out,
+    const Stream& stream) {
+  if (!eager_state) {
+    return nullptr;
+  }
+  auto it = eager_state->sdpa_online_rope_roles.find(out.id());
+  if (it == eager_state->sdpa_online_rope_roles.end()) {
+    return nullptr;
+  }
+  auto& plan = eager_state->sdpa_online_rope_plans[it->second];
+  if (!plan.q_fold_only ||
+      plan.state != SdpaOnlineRopePlan::State::pending || !plan.q_skipped ||
+      !plan.has_norm) {
+    return nullptr;
+  }
+  const bool weight_ok = plan.q_weight.has_value() &&
+      plan.q_weight->data_shared_ptr() != nullptr &&
+      plan.q_weight->offset() % plan.q_weight->itemsize() == 0;
+  const bool off_ok = plan.offset.data_shared_ptr() != nullptr &&
+      plan.offset.offset() % plan.offset.itemsize() == 0;
+  uint32_t q_hs = 0;
+  if (!weight_ok || !off_ok || plan.q_raw.data_shared_ptr() == nullptr ||
+      plan.q_raw.ndim() != 4 || plan.q_raw.strides()[3] != 1 ||
+      !resolve_sdpa_rope_head_stride(
+          plan.q_raw,
+          plan.q_view,
+          plan.q_view_prim,
+          plan.sdpa.shape(1),
+          plan.sdpa.shape(3),
+          q_hs)) {
+    abort_sdpa_online_rope(out, stream);
+    return nullptr;
+  }
+  plan.ctx = SdpaOnlineRopeCtx{
+      &plan.q_raw,
+      nullptr,
+      &plan.offset,
+      plan.q_weight.has_value() ? &*plan.q_weight : nullptr,
+      nullptr,
+      nullptr,
+      q_hs,
+      0,
+      plan.has_norm,
+      plan.eps,
+      plan.base,
+      plan.scale,
+      plan.dims};
+  return &plan.ctx;
+}
+
 void commit_sdpa_online_rope(const array& out) {
   if (!eager_state) {
     return;
@@ -5859,12 +6179,17 @@ void abort_sdpa_online_rope(const array& out, const Stream& stream) {
     }
   }
   plan.state = SdpaOnlineRopePlan::State::failed;
-  auto& pair = eager_state->slice_update_pairs[plan.pair_index];
   // k_su already bound window.node to k_cache storage: temporarily re-arm
   // pair.state = pending so k_rope's replay writes straight into window.node.
-  if (pair.direct && pair.windows[0].has_value() &&
-      pair.windows[0]->node.data_shared_ptr() != nullptr) {
-    pair.state = SliceUpdatePair::State::pending;
+  // q-only split plans carry no KV pair.
+  bool rearmed = false;
+  if (!plan.q_fold_only) {
+    auto& pair = eager_state->slice_update_pairs[plan.pair_index];
+    if (pair.direct && pair.windows[0].has_value() &&
+        pair.windows[0]->node.data_shared_ptr() != nullptr) {
+      pair.state = SliceUpdatePair::State::pending;
+      rearmed = true;
+    }
   }
   if (plan.q_skipped) {
     replay_sdpa_rope_side(
@@ -5874,8 +6199,9 @@ void abort_sdpa_online_rope(const array& out, const Stream& stream) {
     replay_sdpa_rope_side(
         plan.k_rope, plan.k_rope_prim, plan.k_rope_inputs, plan.k_norm_fold, stream);
   }
-  if (pair.direct) {
-    pair.state = SliceUpdatePair::State::done;
+  if (rearmed) {
+    eager_state->slice_update_pairs[plan.pair_index].state =
+        SliceUpdatePair::State::done;
   }
 }
 
@@ -6536,6 +6862,31 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     pair.state = fired ? AddNormPair::State::done : AddNormPair::State::failed;
     return pair.state == AddNormPair::State::done;
   }
+  if (auto norm_norm = eager_state->norm_norm_roles.find(node.id());
+      norm_norm != nullptr) {
+    auto& pair = eager_state->norm_norm_pairs[*norm_norm];
+    if (pair.state == NormNormPair::State::done) {
+      return true;
+    }
+    if (pair.state == NormNormPair::State::failed) {
+      return false;
+    }
+    if (pair.nodes[0].status() == array::Status::evaluated &&
+        pair.nodes[1].status() == array::Status::evaluated) {
+      // A settle pass already evaluated both members; one dispatch
+      // wrote both outputs, re-firing would only rewrite them.
+      pair.state = NormNormPair::State::done;
+      return true;
+    }
+    bool fired = dispatch_norm_norm_pair(pair.nodes, stream);
+    pair.state = fired ? NormNormPair::State::done : NormNormPair::State::failed;
+    static const bool nn_trace =
+        std::getenv("MLX_OMARCHY_NORM_PAIR_TRACE") != nullptr;
+    if (nn_trace) {
+      std::fprintf(stderr, "[nn-pair] dispatch fired=%d\n", fired ? 1 : 0);
+    }
+    return pair.state == NormNormPair::State::done;
+  }
   if (auto rope_pair = eager_state->rope_pair_roles.find(node.id());
       rope_pair != nullptr) {
     auto& pair = eager_state->rope_pairs[*rope_pair];
@@ -6570,6 +6921,16 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     auto& pair = eager_state->slice_update_pairs[*update];
     if (pair.direct) {
       if (pair.state == SliceUpdatePair::State::done) {
+        // Producer-direct: both rows already landed in the live caches
+        // through their windows, so the copies the ordinary path makes
+        // are deleted - alias this output to its base (issue 1018: the
+        // missing alias left keys_out on a fresh buffer and
+        // in_place_pair false while every bit-exact check passed). Each
+        // output aliases in its own eval hook; no cross-aliasing of the
+        // sibling, whose eval may not have run yet.
+        const array& base = node.inputs()[0];
+        node.copy_shared_buffer(base, base.strides(), base.flags(),
+                                base.data_size(), 0);
         return true;
       }
       // The producers did not commit (abort or fence): un-plan the

@@ -1,0 +1,148 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Paired bf16 RMSNorm for row_length <= 128: one 256-thread workgroup
+// normalizes the same row index of TWO independent tensors, lanes 0-127
+// on tensor A and lanes 128-255 on tensor B, replacing two
+// FastRmsNormBF16 dispatches whose second half-workgroup only ever adds
+// zeros. The per-row reduction keeps the deployed kernel's exact shared
+// tree order — at row_length <= 128 the solo kernel's stride-128 step
+// adds the other half's zeros (a no-op), so splitting the workgroup into
+// two independent 128-lane halves is bit-identical, not just
+// numerically close.
+//
+//   RMS:   n = rsqrt(mean(x^2) + eps);            y = x * n * w
+//
+// Scalar weights broadcast per the solo kernel's lhs_size/rhs_size
+// convention. eps arrives in params.alpha; the planner only pairs nodes
+// sharing one eps, so a single alpha serves both sides.
+
+#version 460
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+#define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputA {
+  uint16_t values[];
+} input_a;
+layout(set = 0, binding = 1, std430) readonly buffer WeightA {
+  uint16_t values[];
+} weight_a;
+layout(set = 0, binding = 2, std430) readonly buffer InputB {
+  uint16_t values[];
+} input_b;
+layout(set = 0, binding = 3, std430) readonly buffer WeightB {
+  uint16_t values[];
+} weight_b;
+layout(set = 0, binding = 4, std430) writeonly buffer OutputA {
+  uint16_t values[];
+} output_a;
+layout(set = 0, binding = 5, std430) writeonly buffer OutputB {
+  uint16_t values[];
+} output_b;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+} params;
+
+shared float block_values[256];
+
+void main() {
+  uint thread = gl_LocalInvocationID.x;
+  uint row_length = params.reduce_size;
+  float eps = params.alpha;
+  // Half a workgroup per tensor: lanes < 128 -> A, lanes >= 128 -> B.
+  bool side_b = thread >= 128u;
+  uint lane = thread & 127u;
+  uint input_offset = side_b ? params.aux_offset : params.lhs_offset;
+  uint weight_offset = side_b ? params.matrix_m : params.rhs_offset;
+  uint weight_size = side_b ? params.rhs_size : params.lhs_size;
+  uint output_offset = side_b ? params.matrix_n : params.output_offset;
+
+  for (uint row = gl_WorkGroupID.x; row < params.output_size;
+       row += gl_NumWorkGroups.x) {
+    uint start = input_offset + row * row_length;
+
+    // Per-lane squared partials. With row_length <= 128 and a 128-lane
+    // stride this loop issues at most one load, the same single element
+    // the solo kernel's thread loads in its 256-stride loop.
+    float local_sq = 0.0;
+    for (uint index = lane; index < row_length; index += 128u) {
+      float value;
+      if (side_b) {
+        value = LOAD_VALUE(input_b.values[start + index]);
+      } else {
+        value = LOAD_VALUE(input_a.values[start + index]);
+      }
+      local_sq += value * value;
+    }
+    block_values[thread] = local_sq;
+    barrier();
+    // Per-half shared tree, strides 64..1 — identical arithmetic to the
+    // solo kernel's strides 64..1 on its populated half.
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+      if (lane < stride) {
+        block_values[thread] += block_values[thread + stride];
+      }
+      barrier();
+    }
+    float mean_square =
+        block_values[side_b ? 128u : 0u] / float(row_length);
+    barrier();
+    float norm = inversesqrt(mean_square + eps);
+
+    for (uint index = lane; index < row_length; index += 128u) {
+      float value;
+      if (side_b) {
+        value = LOAD_VALUE(input_b.values[start + index]);
+      } else {
+        value = LOAD_VALUE(input_a.values[start + index]);
+      }
+      float weight;
+      if (weight_size == 1u) {
+        weight = side_b ? LOAD_VALUE(weight_b.values[weight_offset])
+                        : LOAD_VALUE(weight_a.values[weight_offset]);
+      } else {
+        weight = side_b
+            ? LOAD_VALUE(weight_b.values[weight_offset + index])
+            : LOAD_VALUE(weight_a.values[weight_offset + index]);
+      }
+      float result = value * norm * weight;
+      if (side_b) {
+        output_b.values[output_offset + row * row_length + index] =
+            bf16_store(result);
+      } else {
+        output_a.values[output_offset + row * row_length + index] =
+            bf16_store(result);
+      }
+    }
+    barrier();
+  }
+}

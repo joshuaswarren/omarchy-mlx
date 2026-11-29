@@ -2471,7 +2471,9 @@ TEST_CASE("rope norm pair covers unequal heads and the kv window") {
   Stream stream = gpu_stream();
   enable_fusion();
   set_compile_mode(CompileMode::disabled);
-  const int D = 64;
+  // D=128 is the decode 4B head width; the norm-pair host selects the
+  // 64-thread two-element build (M2D-3) at this row length.
+  const int D = 128;
   array xq = astype(
       random::normal(Shape{1, 8, 1, D}, float32, std::nullopt, stream),
       bfloat16, stream);
@@ -2497,21 +2499,24 @@ TEST_CASE("rope norm pair covers unequal heads and the kv window") {
   // projection on the same x stands in for the second member; the
   // slice_update pair contract also needs identical dtype and shapes
   // on both caches.
-  std::vector<float> xv_float(64, 0.125f);
+  std::vector<float> xv_float(D, 0.125f);
   array xv =
-      astype(array(xv_float.data(), {1, 64}, float32), bfloat16, stream);
+      astype(array(xv_float.data(), {1, D}, float32), bfloat16, stream);
   array wv = astype(
-      random::normal(Shape{64, 128}, float32, std::nullopt, stream),
+      random::normal(Shape{D, 2 * D}, float32, std::nullopt, stream),
       bfloat16, stream);
   array wv2 = astype(
-      random::normal(Shape{64, 128}, float32, std::nullopt, stream),
+      random::normal(Shape{D, 2 * D}, float32, std::nullopt, stream),
       bfloat16, stream);
   const int64_t norm_pair_a = static_cast<int64_t>(
       omarchy::ComputeKernel::FastRopeNormPairBF16);
   const int64_t norm_pair_b = static_cast<int64_t>(
       omarchy::ComputeKernel::FastRopeNormPairAppleBF16);
+  const int64_t norm_pair_w64 = static_cast<int64_t>(
+      omarchy::ComputeKernel::FastRopeNormPairBF16W64);
   auto pair_kernel_seen = [&](int64_t last) {
-    return last == norm_pair_a || last == norm_pair_b;
+    return last == norm_pair_a || last == norm_pair_b ||
+        last == norm_pair_w64;
   };
   // Phase A: only the two rope outputs on the tape. The pair collapses
   // two rope dispatches into one and leaves its kernel id as the most
@@ -2613,6 +2618,78 @@ TEST_CASE("rope norm pair covers unequal heads and the kv window") {
   expect_bit_exact(wq_solo, wq_pair, stream);
   expect_bit_exact(keys_solo, keys_pair, stream);
   expect_bit_exact(values_solo, values_pair, stream);
+}
+
+// The pair kernel's Apple selection mirrors the solo fused dispatch:
+// D=128 rows at decode counts take the subgroup-tree build where the
+// part admits it (here forced by MLX_OMARCHY_NORM_APPLE_128); the shared
+// guard alone never serves 128. 32 q heads + 8 kv heads is the 4B
+// decode shape.
+TEST_CASE("rope norm pair D=128 picks the Apple build on admitted parts") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const auto& caps =
+      omarchy::get_command_encoder(stream).device().capabilities();
+  const bool subgroup_ready =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u;
+  const int D = 128;
+  array xq = astype(
+      random::normal(Shape{1, 32, 1, D}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array xk = astype(
+      random::normal(Shape{1, 8, 1, D}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array wq = astype(
+      random::normal(Shape{D}, float32, std::nullopt, stream), bfloat16,
+      stream);
+  array wk = astype(
+      random::normal(Shape{D}, float32, std::nullopt, stream), bfloat16,
+      stream);
+  array offset = array(17, int32);
+  auto run_pair = [&](const char* apple128) {
+    setenv("MLX_OMARCHY_FUSED_TRIO", "1", 1);
+    setenv("MLX_OMARCHY_ROPE_NORM_PAIR", "1", 1);
+    setenv("MLX_OMARCHY_NORM_APPLE_128", apple128, 1);
+    array qr = fast::rope_rms_norm(
+        xq, D, wq, 1e-5f, false, 10000.0f, 1.0f, offset, stream);
+    array kr = fast::rope_rms_norm(
+        xk, D, wk, 1e-5f, false, 10000.0f, 1.0f, offset, stream);
+    uint64_t before = counters().vk_compute_dispatches.load();
+    eval({qr, kr});
+    sync_stream(stream);
+    return std::make_tuple(
+        qr, kr, counters().vk_compute_dispatches.load() - before,
+        counters().last_dispatched_kernel.load());
+  };
+  eval({xq, xk, wq, wk, offset});
+  sync_stream(stream);
+  auto [qa, ka, na, last_a] = run_pair("1");
+  auto [qb, kb, nb, last_b] = run_pair("0");
+  unsetenv("MLX_OMARCHY_FUSED_TRIO");
+  unsetenv("MLX_OMARCHY_ROPE_NORM_PAIR");
+  unsetenv("MLX_OMARCHY_NORM_APPLE_128");
+  CHECK_EQ(na, 1);
+  CHECK_EQ(nb, 1);
+  const int64_t pair_apple = static_cast<int64_t>(
+      omarchy::ComputeKernel::FastRopeNormPairAppleBF16);
+  const int64_t pair_plain = static_cast<int64_t>(
+      omarchy::ComputeKernel::FastRopeNormPairBF16);
+  const int64_t pair_w64 = static_cast<int64_t>(
+      omarchy::ComputeKernel::FastRopeNormPairBF16W64);
+  if (subgroup_ready) {
+    CHECK_EQ(last_a, pair_apple);
+  } else {
+    CHECK((last_a == pair_plain || last_a == pair_w64));
+  }
+  CHECK((last_b == pair_plain || last_b == pair_w64));
+  expect_bit_exact(qa, qb, stream);
+  expect_bit_exact(ka, kb, stream);
 }
 
 // The planner decides per node from the node's own stream: in one eval
@@ -3367,8 +3444,8 @@ TEST_CASE("sdpa online rope norm: bit-exact output and k_cache with two fewer di
   CHECK(!omarchy::sdpa_online_rope_default("Apple M1 Max (G13C C0)", 4097u, 256, true));
   CHECK(!omarchy::sdpa_online_rope_default("Apple M1 Max (G13C C0)", 512u, 256, false));
   CHECK(omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 512u, 128, false));
-  CHECK(omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 1024u, 128, false));
-  CHECK(!omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 1025u, 128, false));
+  CHECK(omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 8448u, 128, false));
+  CHECK(!omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 8449u, 128, false));
   CHECK(omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 512u, 256, true));
   CHECK(omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 4096u, 256, true));
   CHECK(!omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 4097u, 256, true));
@@ -3625,6 +3702,83 @@ TEST_CASE("fused add+rmsnorm pair matches composed path bit-exactly") {
     }
   }
   unsetenv("MLX_OMARCHY_ADD_NORM_FUSE");
+}
+
+TEST_CASE("fused rmsnorm+rmsnorm pair128 matches solo dispatches bit-exactly") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // Shapes: the GDN per-head q/k norm pair ([1,16,128]) is the driver;
+  // a 2-row 64-wide and a 4-row 128-wide exercise the row loop and a
+  // narrower half-workgroup.
+  for (Shape shape : {Shape{1, 16, 128}, Shape{2, 64}, Shape{4, 128}}) {
+    // Materialize the inputs once per shape so the off and on arms
+    // consume the identical tensors (w8E review of #944).
+    array q = astype(
+        random::normal(shape, float32, std::nullopt, stream), bfloat16,
+        stream);
+    array k = astype(
+        random::normal(shape, float32, std::nullopt, stream), bfloat16,
+        stream);
+    array wq = astype(
+        random::normal(Shape{shape.back()}, float32, std::nullopt, stream),
+        bfloat16, stream);
+    array wk = astype(
+        random::normal(Shape{shape.back()}, float32, std::nullopt, stream),
+        bfloat16, stream);
+    eval({q, k, wq, wk});
+    sync_stream(stream);
+    auto forward = [&]() {
+      array qn = fast::rms_norm(q, wq, 1e-6f, stream);
+      array kn = fast::rms_norm(k, wk, 1e-6f, stream);
+      // One downstream consumer keeps both outputs live on the tape.
+      return std::vector<array>{qn, kn, add(qn, kn, stream)};
+    };
+    auto run = [&]() {
+      auto outs = forward();
+      eval(outs);
+      sync_stream(stream);
+      return outs;
+    };
+
+    setenv("MLX_OMARCHY_NORM_PAIR128", "0", 1);
+    auto baseline = run();
+    uint64_t before = counters().vk_compute_dispatches.load();
+    auto off_again = forward();
+    eval(off_again);
+    sync_stream(stream);
+    uint64_t per_node =
+        counters().vk_compute_dispatches.load() - before;
+
+    setenv("MLX_OMARCHY_NORM_PAIR128", "1", 1);
+    auto candidate = run();
+    before = counters().vk_compute_dispatches.load();
+    auto on_again = forward();
+    eval(on_again);
+    sync_stream(stream);
+    uint64_t fused = counters().vk_compute_dispatches.load() - before;
+
+    INFO("shape ", shape, " per_node ", per_node, " fused ", fused);
+    if (omarchy::norm_norm_pair_enabled(
+            omarchy::get_command_encoder(stream)
+                .device()
+                .capabilities()
+                .device_name)) {
+      // The device admits the fold and this tape has no other anchor
+      // op: the pair must dispatch, saving exactly one dispatch.
+      CHECK_EQ(fused, per_node - 1);
+    } else {
+      CHECK_EQ(fused, per_node);
+    }
+    for (size_t i = 0; i < baseline.size(); ++i) {
+      INFO("output ", i);
+      expect_bit_exact(baseline[i], candidate[i], stream);
+    }
+  }
+  unsetenv("MLX_OMARCHY_NORM_PAIR128");
 }
 
 TEST_CASE("add+norm fold refuses non-contiguous addends, composed matches") {
