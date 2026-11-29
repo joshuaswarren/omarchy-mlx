@@ -10436,7 +10436,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                   use_sg4,
                   step_k,
                   omarchy::qmm_cheap_deq_env(),
-                  (cp.matrix_m % coopmat_rows) == 0u);
+                  (cp.matrix_m % coopmat_rows) == 0u,
+                  omarchy::qmm_shift_m_eligible(cp.matrix_m, coopmat_rows));
             }
             grid_x = n_groups * gm * ((m_groups + gm - 1u) / gm);
             grid_y = 1u;
@@ -13136,23 +13137,31 @@ bool dispatch_rope_pair(
         binding(w_k),
         binding(offset),
         filler};
+    // Same D=128 carve-out as the solo fused dispatch (RoPE::eval_gpu):
+    // the shared shape guard never serves 128, so the pair kernel takes
+    // the subgroup-tree build at decode row counts on the parts of
+    // norm_apple_128_default_part. lhs_size/rhs_size are the per-side row
+    // counts (q then k); the solo site's 64-row bound applies per side.
+    // The fused == composed bit checks bound the rounding order delta.
+    const bool apple_pair =
+        params.reduce_size == 128u
+            ? params.lhs_size <= 64u && params.rhs_size <= 64u &&
+                    apple_norm_128_allowed(encoder.device()) &&
+                    apple_norm_subgroup_ready(encoder.device())
+            : apple_norm_enabled(
+                  encoder.device(),
+                  static_cast<size_t>(params.reduce_size),
+                  static_cast<size_t>(params.count));
+    // D <= 128 rows run the 64-thread two-elements-per-thread build (M2D-3)
+    // when the Apple norm path is not selected: the composed chain selects
+    // the shared-tree norm at these widths, so the W64 tree over
+    // ROW_CAP=128 keeps the identical association.
     const bool pair_w64 =
-        !apple_norm_enabled(
-            encoder.device(),
-            static_cast<size_t>(params.reduce_size),
-            static_cast<size_t>(params.count)) &&
-        static_cast<size_t>(params.reduce_size) <= 128u;
-    // D <= 128 rows run the 64-thread two-elements-per-thread build (M2D-3):
-    // the composed chain selects the shared-tree norm at these widths, so
-    // the W64 tree over ROW_CAP=128 keeps the identical association.
+        !apple_pair && static_cast<size_t>(params.reduce_size) <= 128u;
     encoder.dispatch_compute(
-        apple_norm_enabled(
-            encoder.device(),
-            static_cast<size_t>(params.reduce_size),
-            static_cast<size_t>(params.count))
-            ? ComputeKernel::FastRopeNormPairAppleBF16
-            : (pair_w64 ? ComputeKernel::FastRopeNormPairBF16W64
-                        : ComputeKernel::FastRopeNormPairBF16),
+        apple_pair ? ComputeKernel::FastRopeNormPairAppleBF16
+                   : (pair_w64 ? ComputeKernel::FastRopeNormPairBF16W64
+                               : ComputeKernel::FastRopeNormPairBF16),
         bindings,
         params,
         std::min(params.count, omarchy::kMaxComputeGroupCountX));
@@ -21161,7 +21170,8 @@ void ScaledDotProductAttention::eval_gpu(
   // 32-token sha identical. MLX_OMARCHY_SDPA_CAUSAL_FLASH=0 is the kill
   // switch back to composed; =1 still forces the route on any eligible
   // part.
-  // Contract: causal, bf16, hd 128, k_len % 8 == 0, k_len >= q_len, no sinks,
+  // Contract: causal, bf16, hd 128, k_len >= q_len (k_len % 8 == 0, or ragged
+  // via the tail twins below), no sinks,
   // no logsumexp, no array mask, 8-element aligned strides; anything else
   // keeps the composed route.
   {
@@ -21174,13 +21184,22 @@ void ScaledDotProductAttention::eval_gpu(
     const bool cf_forced_on = cf_env != nullptr && cf_env[0] == '1';
     const bool cf_forced_off = cf_env != nullptr && cf_env[0] == '0';
     const bool cf_on = cf_forced_on || !cf_forced_off;
+    // Ragged k_len (k_len % 8 != 0, e.g. mlx-lm prefilling prompt[:-1]) runs
+    // the separate -DTAIL_K=1 twins whose hoisted partial-block epilogue leaves
+    // the aligned SPIR-V untouched. Default on only where measured (G13C);
+    // MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL=1/0 forces it on/off elsewhere.
+    const char* cf_tail_env = omarchy::env_str("MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL");
+    const bool cf_tail_ok = cf_tail_env != nullptr
+        ? cf_tail_env[0] == '1'
+        : cf_caps.device_name.find("G13C") != std::string::npos;
     if (cf_on &&
         cf_caps.cooperative_matrix_bf16_8 && cf_caps.subgroup_size == 32u &&
         cf_caps.max_compute_work_group_invocations >= 128u &&
         cf_caps.max_compute_shared_memory_size >= 9216u &&
         inputs.size() == 3 && do_causal_ && !has_sinks_ &&
         !output_logsumexp_ && q_len >= 64 && k_len >= q_len &&
-        k_len % 8 == 0 && q.dtype() == bfloat16 && k.dtype() == bfloat16 &&
+        (k_len % 8 == 0 || cf_tail_ok) && q.dtype() == bfloat16 &&
+        k.dtype() == bfloat16 &&
         v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
         head_dim == 128 && v_dim == 128 && q.strides()[3] == 1 &&
         k.strides()[3] == 1 && v.strides()[3] == 1 &&
@@ -21227,12 +21246,16 @@ void ScaledDotProductAttention::eval_gpu(
       // No-gating default (2026-11-25): bit-identical and measured faster
       // where it ran (G16S, receipts/2026-11-15-m4-pro-g16s-sdpa-flash-
       // qchunk8); no part measured a loss, so every part takes the twin.
-      omarchy::ComputeKernel cf_kernel =
-          omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16;
+      const bool k_ragged = (k_len % 8) != 0;
+      omarchy::ComputeKernel cf_kernel = k_ragged
+          ? omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Tail
+          : omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16;
       const char* qchunk_env = omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_QCHUNK");
       const bool qchunk_off = qchunk_env != nullptr && qchunk_env[0] == '0';
       if (!qchunk_off) {
-        cf_kernel = omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8;
+        cf_kernel = k_ragged
+            ? omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Tail
+            : omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8;
       }
       // Env-gated K/V amortization. Not a default.
       // MLX_OMARCHY_SDPA_FLASH_KV=heads2
@@ -21243,8 +21266,9 @@ void ScaledDotProductAttention::eval_gpu(
           (heads % 2 == 0)) {
         params.lhs_gap = checked_u32(heads, tag, out);
         cf_grid_y = static_cast<uint32_t>(heads / 2);
-        cf_kernel =
-            omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2;
+        cf_kernel = k_ragged
+            ? omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2Tail
+            : omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2;
       }
       encoder.dispatch_compute(
           cf_kernel,

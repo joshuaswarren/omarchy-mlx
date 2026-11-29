@@ -2660,6 +2660,95 @@ def test_where_masked_fill():
     print("test_where_masked_fill PASS")
 
 
+def test_write_family_dup_targets():
+    # Q-73 write-family audit: duplicated target positions must resolve
+    # last-write-wins (aten slot semantics) — never sum or max — unless the
+    # op is explicitly accumulate. masked_fill is mask-indexed so positions
+    # can't duplicate; every other family member gets a dup leg. Each
+    # in-place leg also returns the input placeholder: a write invisible to
+    # the graph's own view of the input is a stale-env bug, not a semantics
+    # choice.
+    t32 = torch.zeros(5)
+    legs = [
+        # (target, args, inplace) — refs computed by torch below.
+        (torch.ops.aten.index_copy_.default,
+         (t32, 0, torch.tensor([1, 3, 1, 2]), torch.tensor([10., 20., 30., 40.])), True),
+        (torch.ops.aten.index_copy_.default,
+         (torch.zeros(3, 4), 1, torch.tensor([0, 2, 0]), torch.ones(3, 3)), True),
+        (torch.ops.aten.index_copy.default,
+         (t32, 0, torch.tensor([1, 3, 1, 2]), torch.tensor([10., 20., 30., 40.])), False),
+        (torch.ops.aten.scatter_.src,
+         (torch.zeros(4), 0, torch.tensor([0, 0, 1]), torch.tensor([5., 7., 9.])), True),
+        (torch.ops.aten.index_put_.default,
+         (torch.zeros(4), [torch.tensor([0, 0])], torch.tensor([5., 7.]), False), True),
+        (torch.ops.aten.index_fill_.int_Scalar,
+         (torch.zeros(4), 0, torch.tensor([0, 0, 2]), 9.0), True),
+        (torch.ops.aten.put_.default,
+         (torch.zeros(4), torch.tensor([0, 0, 1]), torch.tensor([5., 7., 9.]), False), True),
+        # the one legal exception: put_ asked to accumulate sums the dup
+        # positions instead of last-write-wins.
+        (torch.ops.aten.put_.default,
+         (torch.zeros(4), torch.tensor([0, 0, 1]), torch.tensor([5., 7., 9.]), True), True),
+    ]
+    for target, ins, inplace in legs:
+        ref_in = [a.clone() if torch.is_tensor(a) else a for a in ins]
+        ref = target(*ref_in)
+        g = torch.fx.Graph()
+
+        def _flat(a):
+            if torch.is_tensor(a):
+                yield a
+            elif isinstance(a, (list, tuple)):
+                for x in a:
+                    yield from _flat(x)
+        targs = [t for a in ins for t in _flat(a)]
+        phs = [g.placeholder(f"p{i}") for i in range(len(targs))]
+        pit = iter(phs)
+
+        def _lift(a):
+            if torch.is_tensor(a):
+                return next(pit)
+            if isinstance(a, (list, tuple)):
+                return type(a)(_lift(x) for x in a)
+            return a
+        n = g.call_function(target, tuple(_lift(a) for a in ins), {})
+        g.output((phs[0], n) if inplace else n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*[a.clone() for a in targs])
+        if inplace:
+            seen, got = out
+            # the placeholder must carry the mutation too: the deferred path
+            # used to leave env[args[0]] at the pre-mutation array, so a graph
+            # reading the input after the write saw stale data.
+            assert torch.equal(torch.as_tensor(seen).float(), ref.float()), (
+                str(target), "placeholder not mutated", torch.as_tensor(seen), ref)
+        else:
+            got = out
+        assert torch.equal(torch.as_tensor(got).float(), ref.float()), (
+            str(target), torch.as_tensor(got), ref)
+
+    # compiled executor: index_copy_ has a dedicated lowering
+    # (mx.put_along_axis -> the two-phase scatter kernel whose phase 0
+    # atomicMax makes the highest update index the deterministic winner),
+    # so the same dup leg must hold on the compiled path, not just eager.
+    g = torch.fx.Graph()
+    p0 = g.placeholder("p0")
+    p1 = g.placeholder("p1")
+    p2 = g.placeholder("p2")
+    n = g.call_function(torch.ops.aten.index_copy_.default, (p0, 0, p1, p2), {})
+    g.output((p0, n))
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run = mlx_vulkan.make_compiled_executor(gm, dt=mx.float32)
+    ref = torch.zeros(5).index_copy_(0, torch.tensor([1, 3, 1, 2]),
+                                     torch.tensor([10., 20., 30., 40.]))
+    seen, got = run(torch.zeros(5), torch.tensor([1, 3, 1, 2]),
+                    torch.tensor([10., 20., 30., 40.]))
+    assert np.allclose(_np(seen), ref.numpy()), (_np(seen), ref)
+    assert np.allclose(_np(got), ref.numpy()), (_np(got), ref)
+    print("test_write_family_dup_targets PASS")
+
+
 def test_mv_addmv():
     # PT-U9: aten.mv.default and aten.addmv.default are the matvec census
     # rows. #825's glue block added the _FUNC_SPECS entries; this pins that
@@ -2830,6 +2919,222 @@ def test_elu_selu_celu():
     print("test_elu_selu_celu PASS")
 
 
+def test_parametric_activations():
+    # Q-58: the parameterized activation family.
+    # aten.leaky_relu(input, negative_slope=0.01): x when x >= 0, else
+    # negative_slope*x. aten.hardtanh(input, min_val=-1, max_val=1) is a
+    # clamp. aten.threshold(input, threshold, value): x when x > threshold,
+    # else value. aten.prelu(input, weight) scales negatives by a scalar or
+    # per-channel weight. aten.rrelu eval mode is leaky_relu at the mean of
+    # [lower, upper]; training samples noise and refuses.
+    x = torch.tensor([[-6.0, -0.25], [0.5, -0.001]])  # 2 channels: wc needs size(1) == 2
+    w1 = torch.tensor([0.2])          # scalar weight
+    wc = torch.tensor([0.1, 0.3])     # per-channel weight (dim 1)
+    x4 = torch.tensor([[[[-2.0], [-1.0]], [[0.5], [3.0]]]])  # NCHW, C=2
+    for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 2e-2)):
+        xd = x.to(dtype)
+        w1d = w1.to(dtype)
+        wcd = wc.to(dtype)
+        x4d = x4.to(dtype)
+        cases = [
+            (torch.ops.aten.leaky_relu.default, (xd,), {},
+             torch.ops.aten.leaky_relu.default(xd), "leaky_relu"),
+            (torch.ops.aten.leaky_relu.default, (xd, 0.2), {},
+             torch.ops.aten.leaky_relu.default(xd, 0.2), "leaky_relu"),
+            (torch.ops.aten.hardtanh.default, (xd,), {},
+             torch.ops.aten.hardtanh.default(xd), "hardtanh"),
+            (torch.ops.aten.hardtanh.default, (xd, -0.5, 0.5), {},
+             torch.ops.aten.hardtanh.default(xd, -0.5, 0.5), "hardtanh"),
+            (torch.ops.aten.threshold.default, (xd, 0.0, -1.0), {},
+             torch.ops.aten.threshold.default(xd, 0.0, -1.0), "threshold"),
+            (torch.ops.aten.threshold.default, (xd, 0.25, 0.0), {},
+             torch.ops.aten.threshold.default(xd, 0.25, 0.0), "threshold"),
+            (torch.ops.aten.prelu.default, (xd, w1d), {},
+             torch.ops.aten.prelu.default(xd, w1d), "prelu"),
+            (torch.ops.aten.prelu.default, (xd, wcd), {},
+             torch.ops.aten.prelu.default(xd, wcd), "prelu"),
+            (torch.ops.aten.prelu.default, (x4d, wcd), {},
+             torch.ops.aten.prelu.default(x4d, wcd), "prelu"),
+            (torch.ops.aten.rrelu.default, (xd,), {},
+             torch.ops.aten.rrelu.default(xd, training=False), "rrelu"),
+            (torch.ops.aten.rrelu.default, (xd, 0.1, 0.5, False), {},
+             torch.ops.aten.rrelu.default(xd, 0.1, 0.5, False), "rrelu"),
+            (torch.nn.functional.leaky_relu, (xd,), {"negative_slope": 0.3},
+             torch.nn.functional.leaky_relu(xd, negative_slope=0.3),
+             "leaky_relu"),
+            (torch.nn.functional.hardtanh, (xd,), {},
+             torch.nn.functional.hardtanh(xd), "hardtanh"),
+            (torch.nn.functional.threshold, (xd, 0.5, 9.0), {},
+             torch.nn.functional.threshold(xd, 0.5, 9.0), "threshold"),
+        ]
+        for target, ins, kw, ref, name in cases:
+            g = torch.fx.Graph()
+            phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+            n = g.call_function(target, tuple(phs), kw)
+            g.output(n)
+            gm = torch.fx.GraphModule(torch.nn.Module(), g)
+            run, stats = mlx_vulkan.make_executor(gm)
+            out = run(*ins)
+            assert stats["cpu"] == [], (stats, str(target), kw)
+            assert any(name.split("_")[0] in s for s in stats["mlx"]), \
+                (stats, str(target))
+            got = out.float().numpy()
+            assert np.allclose(got, ref.float().numpy(), atol=tol), \
+                (str(target), kw, dtype, got, ref.float().numpy())
+    # rrelu with training=True has no deterministic lowering — the node
+    # falls back to torch CPU rather than sampling on the accelerator.
+    g = torch.fx.Graph()
+    ph = g.placeholder("x")
+    n = g.call_function(torch.ops.aten.rrelu.default, (ph,),
+                        {"training": True})
+    g.output(n)
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run, stats = mlx_vulkan.make_executor(gm)
+    out = run(x)
+    assert stats["cpu"], stats
+    ref = torch.ops.aten.rrelu.default(x, training=False)
+    # eval-equivalent pins the table entry: mean slope of [0.125, 1/3].
+    m = mx.array(x.numpy())
+    got = torch.from_numpy(np.array(
+        mlx_vulkan.ATEN_TABLE["rrelu"](m).astype(mx.float32)))
+    assert torch.allclose(got, ref.float(), atol=1e-5), \
+        (got - ref.float()).abs().max()
+    # the in-place aten names share the table entries — parity at the table.
+    F = torch.nn.functional
+    for name, ref, params in (("leaky_relu_", F.leaky_relu(x, 0.15), (0.15,)),
+                              ("hardtanh_", F.hardtanh(x, -0.4, 0.4), (-0.4, 0.4)),
+                              ("threshold_", F.threshold(x, 0.1, -1.5), (0.1, -1.5))):
+        lowering = mlx_vulkan.ATEN_TABLE[name]
+        got = torch.from_numpy(np.array(
+            lowering(m, *params).astype(mx.float32)))
+        assert torch.allclose(got, ref.float(), atol=1e-5), \
+            (name, (got - ref.float()).abs().max())
+    # exact-zero pin: x = 0 stays 0 for the whole family.
+    z = mx.zeros((2,))
+    for name, params in (("leaky_relu", (0.01,)), ("hardtanh", ()),
+                         ("threshold", (0.0, 0.0)),
+                         ("prelu", (mx.array([0.25]),)), ("rrelu", ())):
+        got = np.array(mlx_vulkan.ATEN_TABLE[name](z, *params))
+        assert np.all(np.array(got) == 0.0), (name, got)
+    # threshold at x == threshold yields `value`, not x (strictly greater).
+    got = np.array(mlx_vulkan.ATEN_TABLE["threshold"](z, 0.0, -3.0))
+    assert np.all(np.array(got) == -3.0), got
+    print("test_parametric_activations PASS")
+def test_out_variants():
+    # PAR-41 census fallback: aten.mul.out (and the .out family) passed an
+    # out= kwarg the functional spec rejected, so every .out overload fell
+    # back - and specs that accepted it silently dropped the write. The
+    # walk now strips out= for the lowering and rebinds the out arg's env
+    # entry (or copies into a baked literal) - pinned below.
+    import numpy as np
+    a = torch.randn(4)
+    b = torch.randn(4)
+
+    # 1) mul.out with the out tensor as a graph input: the node result AND
+    #    the rebased out placeholder must both equal a*b.
+    g = torch.fx.Graph()
+    pa, pb, po = g.placeholder("a"), g.placeholder("b"), g.placeholder("o")
+    n = g.call_function(torch.ops.aten.mul.out, (pa, pb), {"out": po})
+    g.output((n, po))
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    ref_buf = torch.empty(4)
+    ref = torch.ops.aten.mul.out(a, b, out=ref_buf)
+    run, stats = mlx_vulkan.make_executor(gm)
+    buf = torch.empty(4)
+    got, got_o = run(a, b, buf)
+    assert stats["cpu"] == [], stats
+    assert np.allclose(torch.as_tensor(got).float().numpy(), ref.float().numpy(), atol=3e-2)
+    assert np.allclose(torch.as_tensor(got_o).float().numpy(), ref_buf.float().numpy(), atol=3e-2), (
+        "out placeholder was not rebound to the computed value", got_o, ref_buf)
+
+    # 2) a downstream consumer of the out arg sees the written value:
+    #    add(out, out) == 2*a*b after mul.out writes it.
+    g = torch.fx.Graph()
+    pa, pb, po = g.placeholder("a"), g.placeholder("b"), g.placeholder("o")
+    n1 = g.call_function(torch.ops.aten.mul.out, (pa, pb), {"out": po})
+    n2 = g.call_function(torch.ops.aten.add.Tensor, (po, po), {})
+    g.output(n2)
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run, stats = mlx_vulkan.make_executor(gm)
+    got = run(a, b, torch.empty(4))
+    assert stats["cpu"] == [], stats
+    assert np.allclose(torch.as_tensor(got).float().numpy(), (2 * a * b).numpy(), atol=3e-2)
+
+    # 3) sum.out: previously "lowered" while silently ignoring out=.
+    g = torch.fx.Graph()
+    pa, po = g.placeholder("a"), g.placeholder("o")
+    n = g.call_function(torch.ops.aten.sum.IntList_out,
+                        (pa, [0]), {"keepdim": False, "out": po})
+    g.output((n, po))
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    ref_buf = torch.empty(())
+    ref = torch.ops.aten.sum.IntList_out(a, [0], keepdim=False, out=ref_buf)
+    run, stats = mlx_vulkan.make_executor(gm)
+    got, got_o = run(a, torch.empty(()))
+    assert stats["cpu"] == [], stats
+    assert np.allclose(torch.as_tensor(got).float().numpy(), ref.float().numpy(), atol=3e-2)
+    assert np.allclose(torch.as_tensor(got_o).float().numpy(), ref_buf.float().numpy(), atol=3e-2), (
+        "sum.IntList_out lowered but did not write the out buffer", got_o, ref_buf)
+
+    # 4) add.out sibling arm + a baked-literal out tensor (copy_ path).
+    g = torch.fx.Graph()
+    pa, pb = g.placeholder("a"), g.placeholder("b")
+    lit = torch.empty(4)
+    n = g.call_function(torch.ops.aten.add.out, (pa, pb), {"out": lit})
+    g.output(n)
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run, stats = mlx_vulkan.make_executor(gm)
+    got = run(a, b)
+    assert stats["cpu"] == [], stats
+    assert np.allclose(lit.float().numpy(), (a + b).float().numpy(), atol=3e-2), (
+        "baked-literal out tensor was not written", lit, a + b)
+
+    # 5) out=None behaves like the functional op (no write target).
+    g = torch.fx.Graph()
+    pa, pb = g.placeholder("a"), g.placeholder("b")
+    n = g.call_function(torch.ops.aten.mul.out, (pa, pb), {"out": None})
+    g.output(n)
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run, stats = mlx_vulkan.make_executor(gm)
+    got = run(a, b)
+    assert stats["cpu"] == [], stats
+    assert np.allclose(torch.as_tensor(got).float().numpy(), (a * b).numpy(), atol=3e-2)
+
+    # 6) bf16: dtype fidelity at the lowering (out buffer dtype matches
+    #    torch's .out result).
+    ab, bb = a.bfloat16(), b.bfloat16()
+    ref_buf = torch.empty(4, dtype=torch.bfloat16)
+    ref = torch.ops.aten.mul.out(ab, bb, out=ref_buf)
+    g = torch.fx.Graph()
+    pa, pb, po = g.placeholder("a"), g.placeholder("b"), g.placeholder("o")
+    n = g.call_function(torch.ops.aten.mul.out, (pa, pb), {"out": po})
+    g.output((n, po))
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run, stats = mlx_vulkan.make_executor(gm)
+    got, got_o = run(ab, bb, torch.empty(4, dtype=torch.bfloat16))
+    assert stats["cpu"] == [], stats
+    assert np.allclose(torch.as_tensor(got).float().numpy(), ref.float().numpy(), atol=3e-2)
+    assert np.allclose(torch.as_tensor(got_o).float().numpy(), ref_buf.float().numpy(), atol=3e-2)
+
+    # 7) a resizable baked literal (PyTorch's `out=torch.empty(0)` pattern)
+    #    must be resized before the write: without resize_ the copy_ raised,
+    #    LOWER-FAIL logged, and the node still recorded LOWERED with the
+    #    buffer left unwritten (gemini-4-neon review on 979d832a9).
+    g = torch.fx.Graph()
+    pa, pb = g.placeholder("a"), g.placeholder("b")
+    lit = torch.empty(0)
+    n = g.call_function(torch.ops.aten.mul.out, (pa, pb), {"out": lit})
+    g.output(n)
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run, stats = mlx_vulkan.make_executor(gm)
+    got = run(a, b)
+    assert stats["cpu"] == [], stats
+    assert tuple(lit.shape) == (4,), lit.shape
+    assert np.allclose(lit.float().numpy(), (a * b).float().numpy(), atol=3e-2), (
+        "resizable out literal was left unwritten", lit, a * b)
+    print("test_out_variants PASS")
+
+
 def test_dir_stack_split():
     # Q-60: the directional stack/split helpers.
     # aten.hstack concatenates on axis 0 for all-1-D input else axis 1;
@@ -2917,6 +3222,8 @@ def test_dir_stack_split():
     ref = torch.unflatten(a3, 1, (2, -1))
     assert got.shape == ref.shape and np.allclose(got, ref.numpy()), got.shape
     print("test_dir_stack_split PASS")
+
+
 
 
 def test_pixel_onehot():
@@ -3293,6 +3600,66 @@ def test_pdist_cdist():
         assert np.allclose(got.float().numpy(), ref.float().numpy(), atol=1e-5), (
             str(target), kwargs, got, ref)
     print("test_pdist_cdist PASS")
+
+
+def test_searchsorted_bucketize():
+    # Q-08: aten.searchsorted + aten.bucketize (rank/bucket ops used by
+    # quantizers, loss curves and lookups). mx has no searchsorted, so
+    # the lowering counts elements below (left) or below-or-equal
+    # (right) each value; aten ranks NaN to len(seq).
+    seq = torch.tensor([1, 2, 2, 5, 8])
+    v = torch.tensor([0, 1, 2, 3, 8, 9])
+    seq2 = torch.tensor([[1, 3], [2, 8]])
+    v2 = torch.tensor([[0, 2, 9], [4, 5, 6]])
+    useq = torch.tensor([8, 1, 5, 2])
+    perm = torch.argsort(useq)
+    seqf = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    vf = torch.tensor([1.0, float("nan"), 5.0])
+    seqi = torch.tensor([1, 3, 5], dtype=torch.int32)
+    vi = torch.tensor([0, 3, 9])
+    b = torch.tensor([2, 5, 8])
+    x = torch.tensor([-1, 2, 5, 8, 9])
+    xf = torch.tensor([1.0, float("nan"), 9.0])
+    x2 = torch.tensor([[-1, 5], [8, 9]])
+    be = torch.empty(0, dtype=torch.int64)
+    cases = [
+        (torch.ops.aten.searchsorted.Tensor, (seq, v), {}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Tensor, (seq, v), {"right": True}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Tensor, (seq, v), {"out_int32": True}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Tensor, (seq, v), {"right": True, "out_int32": True}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Tensor, (seq, v), {"side": "right"}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Tensor, (useq, v), {"sorter": perm}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Tensor, (seqf, vf), {}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Tensor, (seqi, vi), {}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Tensor, (seq2, v2), {}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Tensor, (seq, torch.tensor(3)), {}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Scalar, (seq, 2), {}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Scalar, (seq, 2), {"right": True}, "searchsorted"),
+        (torch.ops.aten.searchsorted.Scalar, (seqf, float("nan")), {}, "searchsorted"),
+        (torch.ops.aten.bucketize.Tensor, (x, b), {}, "bucketize"),
+        (torch.ops.aten.bucketize.Tensor, (x, b), {"right": True}, "bucketize"),
+        (torch.ops.aten.bucketize.Tensor, (x, b), {"out_int32": True}, "bucketize"),
+        (torch.ops.aten.bucketize.Tensor, (xf, b), {}, "bucketize"),
+        (torch.ops.aten.bucketize.Tensor, (x2, b), {}, "bucketize"),
+        (torch.ops.aten.bucketize.Tensor, (x, be), {}, "bucketize"),
+        (torch.ops.aten.bucketize.Scalar, (5, b), {}, "bucketize"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*ins, **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        assert got.dtype == ref.dtype, (str(target), kwargs, got.dtype, ref.dtype)
+        assert np.array_equal(got.numpy(), ref.numpy()), (
+            str(target), kwargs, got, ref)
+    print("test_searchsorted_bucketize PASS")
 
 
 def test_log1p_expm1_logaddexp():
@@ -4460,6 +4827,50 @@ def test_q71_dtype_guard():
     except RuntimeError as exc:
         assert "dtype" in str(exc), exc
     print("test_q71_dtype_guard PASS")
+def test_bool_index_defers():
+    # Q-67: a bool index tensor is a mask in aten, never 0/1 ints - every
+    # index-family lowering must defer rather than gather wrong positions.
+    import mlx.core as mx
+
+    x = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    xm = mx.array(x)
+    mask1 = torch.tensor([True, False, True])
+    mask2 = torch.tensor([True, False, True, False])
+
+    def raises(fn, *args, **kwargs):
+        try:
+            fn(*args, **kwargs)
+        except NotImplementedError:
+            return True
+        return False
+
+    # int-index family: defer on bool (aten itself rejects bool here, so the
+    # deferral also reproduces torch's own error path)
+    assert raises(mlx_vulkan.ATEN_TABLE["index_select"], xm, 0, mask1)
+    assert raises(mlx_vulkan.ATEN_TABLE["take"], xm, mask1.reshape(-1)[:6])
+    assert raises(mlx_vulkan.ATEN_TABLE["gather"], xm, 0, torch.tensor([[True, False]]))
+    assert raises(mlx_vulkan.ATEN_TABLE["take_along_dim"], xm, torch.tensor([[True]]), 0)
+    assert raises(mlx_vulkan.ATEN_TABLE["index"], xm, (mask1,))
+    assert raises(mlx_vulkan.ATEN_TABLE["index"], xm, (mask1, mask2[:3]))
+    assert raises(mlx_vulkan.ATEN_TABLE["getitem"], xm, (mask1,))
+    assert raises(mlx_vulkan.ATEN_TABLE["embedding"], mx.array(torch.randn(8, 4)), mask1[:2])
+    # masked_fill: a bool mask is handled (mask semantics, not an index)
+    got = mlx_vulkan.ATEN_TABLE["masked_fill"](xm, mask2.unsqueeze(0).expand(3, -1), -1.0)
+    ref = torch.ops.aten.masked_fill(x, mask2.unsqueeze(0).expand(3, -1), -1.0)
+    assert np.array_equal(_np(got), ref.numpy()), (_np(got), ref.numpy())
+    # ...but a non-bool mask defers instead of silently astype'ing to bool
+    assert raises(mlx_vulkan.ATEN_TABLE["masked_fill"], xm,
+                  torch.tensor([1, 0, 1, 0], dtype=torch.int64).unsqueeze(0).expand(3, -1), -1.0)
+    # the int paths still lower normally
+    got = mlx_vulkan.ATEN_TABLE["index_select"](xm, 0, torch.tensor([0, 2]))
+    ref = torch.index_select(x, 0, torch.tensor([0, 2]))
+    assert np.array_equal(_np(got), ref.numpy()), (_np(got), ref.numpy())
+    got = mlx_vulkan.ATEN_TABLE["index"](xm, (torch.tensor([0, 2]),))
+    ref = torch.ops.aten.index(x, (torch.tensor([0, 2]),))
+    assert np.array_equal(_np(got), ref.numpy()), (_np(got), ref.numpy())
+    print("test_bool_index_defers PASS")
+
+
 def test_predicates_sign_compare():
     # Predicate/sign/compare family: mask outputs are data-independent,
     # heaviside keeps the aten a==0 -> values contract, copysign keeps the
@@ -5300,11 +5711,13 @@ if __name__ == "__main__":
     test_meshgrid()
     test_group_norm()
     test_where_masked_fill()
+    test_write_family_dup_targets()
     test_mv_addmv()
     test_xlogy_xlog1py()
     test_softplus_mish()
     test_scatter_family()
     test_elu_selu_celu()
+    test_out_variants()
     test_log1p_expm1_logaddexp()
     test_misc_math_extras()
     test_sign_copysign_extras()
@@ -5731,6 +6144,21 @@ def test_index_put():
         raise AssertionError("accumulate=True must defer, not compute")
     except NotImplementedError:
         pass
+    # float index tensor defers (torch refuses non-integral indices; the
+    # int32 cast would silently truncate 0.9 -> 0)
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_put"](
+            mx.array(x), (torch.tensor([0.9]),), torch.tensor([1.0]))
+        raise AssertionError("float index must defer, not compute")
+    except NotImplementedError:
+        pass
+    # float values into an int64 self defers (torch requires dtype match)
+    try:
+        mlx_vulkan.ATEN_TABLE["aten.index_put"](
+            mx.array(xi), (idx,), torch.tensor([1.5, 2.5]))
+        raise AssertionError("float values into int self must defer")
+    except NotImplementedError:
+        pass
 
     # duplicate indices keep the last write, not the sum
     dup = torch.tensor([2, 2, 2])
@@ -5973,6 +6401,47 @@ def test_fft_residue():
     print("test_fft_residue PASS")
 
 
+def test_searchsorted_bucketize():
+    rng = np.random.RandomState(11)
+    sorted_ = np.sort(rng.randn(16).astype(np.float32))
+    s = torch.tensor(sorted_)
+    vals = torch.tensor(rng.randn(24).astype(np.float32))
+
+    def fx_run(target, ins, kw):
+        ref = target(*ins, **kw)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{j}") for j in range(len(ins))]
+        n = g.call_function(target, tuple(phs), kw)
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target))
+        o = torch.as_tensor(out)
+        assert str(o.dtype).split(".")[-1] == str(ref.dtype).split(".")[-1], \
+            (str(target), kw, str(o.dtype), str(ref.dtype))
+        assert np.array_equal(o.numpy(), ref.numpy()), \
+            (str(target), kw, o.numpy()[:12], ref.numpy()[:12])
+
+    # int64/fp32 parity, both sides, both out_int32 settings.
+    for right in (False, True):
+        for o32 in (False, True):
+            fx_run(torch.searchsorted, (s, vals),
+                   {"right": right, "out_int32": o32})
+    # 2-D sorted rows along dim=-1 (batched boundaries).
+    s2 = torch.tensor(np.sort(rng.randn(3, 16).astype(np.float32), axis=1))
+    v2 = torch.tensor(rng.randn(3, 8).astype(np.float32))
+    for right in (False, True):
+        fx_run(torch.searchsorted, (s2, v2), {"right": right})
+    # bucketize: torch.bucketize(v, b, right=R) == searchsorted(b, v, right=R).
+    b = torch.tensor(np.sort(rng.randn(12).astype(np.float32)))
+    for right in (False, True):
+        for o32 in (False, True):
+            fx_run(torch.bucketize, (vals, b),
+                   {"right": right, "out_int32": o32})
+    print("test_searchsorted_bucketize PASS")
+
+
 if __name__ == "__main__":
     test_q71_dtype_guard()
     test_topk()
@@ -6039,6 +6508,9 @@ if __name__ == "__main__":
     test_squeeze_inplace()
     test_clamp_bounds()
     test_piecewise_activations()
+    test_parametric_activations()
+    test_rsub_tensor()
+    test_index_put()
     test_dir_stack_split()
     test_fft_extras()
     test_rsub_tensor()
@@ -6058,15 +6530,18 @@ if __name__ == "__main__":
     test_pad_family()
     test_pixel_onehot()
     test_scatter_family()
+    test_searchsorted_bucketize()
     test_reduction_variants()
     test_gradient()
     test_nan_inf_sign_family()
+    test_bool_index_defers()
     test_embedding_bag_misc_family()
     test_linalg_fft_internal_family()
     test_linalg_residue()
     test_fft_residue()
     test_set_extras()
     test_view_misc_family()
+
 
 
 

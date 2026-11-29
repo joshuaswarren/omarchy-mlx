@@ -532,6 +532,8 @@
 #include "qmm_coopmat_sg4_x32_fn_g4_pad_k64_fm.h"
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64.h"
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm.h"
+#include "qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms.h"
+#include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms.h"
 #include "gated_delta_decode_bf16.h"
 #include "gated_delta_decode_perrow_bf16.h"
 #include "gated_delta_decode_perrow_pf_bf16.h"
@@ -839,6 +841,9 @@
 #include "sdpa_prefill_flash_causal_coopmat_bf16.h"
 #include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8.h"
 #include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2.h"
+#include "sdpa_prefill_flash_causal_coopmat_bf16_tail.h"
+#include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_tail.h"
+#include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_tail.h"
 #include "sdpa_prefill_flash_causal_coopmat16_bf16.h"
 #include "qmm_intel_bf16.h"
 #include "matmul_bf16_coopmat_xe16.h"
@@ -2327,6 +2332,18 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2,
           sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_size};
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Tail:
+      return {
+          sdpa_prefill_flash_causal_coopmat_bf16_tail,
+          sdpa_prefill_flash_causal_coopmat_bf16_tail_size};
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Tail:
+      return {
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_tail,
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_tail_size};
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2Tail:
+      return {
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_tail,
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_tail_size};
     case ComputeKernel::QmmPrefillIntelBF16:
       return {qmm_intel_bf16, qmm_intel_bf16_size};
     case ComputeKernel::MatmulBF16CoopmatXe16:
@@ -2353,6 +2370,9 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::SdpaCausalFlashCoopmatBF16:
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8:
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2:
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Tail:
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Tail:
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2Tail:
     case ComputeKernel::QmmPrefillIntelBF16:
     case ComputeKernel::MatmulBF16CoopmatXe16:
     case ComputeKernel::QmmPrefillCoopmat16XeBF16:
@@ -2526,6 +2546,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_coopmat_sg8_x32_fn_g4_pad_k64, qmm_coopmat_sg8_x32_fn_g4_pad_k64_size};
     case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM:
       return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm, qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_size};
+    case ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftM:
+      return {qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms, qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms_size};
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM:
+      return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms, qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_size};
     case ComputeKernel::QmmVecQ4ResNormBF16:
       return {qmm_vec_q4_resnorm_bf16, qmm_vec_q4_resnorm_bf16_size};
     case ComputeKernel::QmmVecQ4OutgateResNormBF16:
