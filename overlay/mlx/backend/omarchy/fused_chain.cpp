@@ -4671,6 +4671,16 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       if (row_length == 0) {
         continue;
       }
+      // Proven-bit-exact admission (R65 follow-up ABBA, jwm1 G13G): the
+      // fused pair matched the composed path digest-for-digest at
+      // row_length 2560 (Qwen3-4B, 10/10 legs +5.1%) but flipped greedy
+      // token ids at row_length 2048 (Qwen3.8-2B, 5/5 vs 5/5 legs, speed
+      // noise-level) - receipts/2026-11-29-g13g-addnorm-fold-abba. Admit
+      // only the proven class; every other width takes the composed
+      // add -> rms_norm sequence until proven bit-exact there too.
+      if (row_length != 2560u) {
+        continue;
+      }
       size_t rows = norm->size() / row_length;
       const array& w = norm->inputs()[1];
       if (rows == 0 || w.dtype() != bfloat16 ||

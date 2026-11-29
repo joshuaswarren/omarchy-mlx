@@ -807,6 +807,19 @@ target_link_options(omarchy_sdpa_split_tests
 add_test(NAME omarchy_sdpa_split_tests
          COMMAND omarchy_sdpa_split_tests)
 
+# R65 follow-up: the fused Add+RMSNorm pair must be byte-identical to the
+# composed add -> rms_norm sequence at the admitted width (2560), and the
+# admission gate must compose the falsified width (2048).
+add_executable(omarchy_add_norm_pair_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_add_norm_pair.cpp)
+target_link_libraries(omarchy_add_norm_pair_tests PRIVATE mlx doctest)
+target_compile_options(omarchy_add_norm_pair_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_add_norm_pair_tests
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
+add_test(NAME omarchy_add_norm_pair_tests
+         COMMAND omarchy_add_norm_pair_tests)
+
 # FUSE-3 fold 1: the split pass 1 with the rope norm+rotation folded into
 # its Q load writes the same scratch as the unfused rope_rms_norm + pass 1
 # pair, word for word.
