@@ -73,7 +73,7 @@ const uint STRIDE = D + 4u;
 const uint LANES = D / 4u;          // uvec4 lanes covering one block's value row
 const uint BLOCK_LANES = 128u / LANES;  // lane groups, each walking a strided block subset
 
-shared float s_part[8u];
+shared float s_part[16u];  // 8 subgroups max at 128-wide/16-lane: max slots 0..7, den slots 8..15
 shared float s_head[2u];
 shared vec4 s_acc[128u];
 
@@ -117,7 +117,13 @@ void main() {
   }
   barrier();
   if (t == 0u) {
-    s_head[0] = max(max(s_part[0u], s_part[1u]), max(s_part[2u], s_part[3u]));
+    // dynamic gl_NumSubgroups: the fixed 8-fold wrote garbage partials on
+    // 32/64-lane parts (4 or 2 subgroups leave s_part[4..7] uninitialized)
+    float gmax = s_part[0u];
+    for (uint s = 1u; s < gl_NumSubgroups; ++s) {
+      gmax = max(gmax, s_part[s]);
+    }
+    s_head[0] = gmax;
   }
   barrier();
   float global_max = s_head[0];
@@ -129,11 +135,15 @@ void main() {
   }
   part_den = subgroupAdd(part_den);
   if (gl_SubgroupInvocationID == 0u) {
-    s_part[4u + sg] = part_den;
+    s_part[8u + sg] = part_den;
   }
   barrier();
   if (t == 0u) {
-    s_head[1] = s_part[4u] + s_part[5u] + s_part[6u] + s_part[7u];
+    float gden = s_part[8u];
+    for (uint s = 1u; s < gl_NumSubgroups; ++s) {
+      gden += s_part[8u + s];
+    }
+    s_head[1] = gden;
   }
   barrier();
   float denominator = s_head[1];

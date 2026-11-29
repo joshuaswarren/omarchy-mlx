@@ -1188,6 +1188,84 @@ TEST_CASE("bf16 decode sdpa arm routes per the workgroup and shared-memory gate"
   unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
 }
 
+
+// Split-p2 dynamic fold (issue DEC-26): the reduction tail folded exactly
+// 8 subgroup partials, so 32/64-lane parts (4 or 2 subgroups) folded
+// uninitialized shared partials into the denominator and the output. Under
+// every profile the split route must match the composed route bit-for-bit
+// - the fold is dynamic in gl_NumSubgroups now, so 16/32/64-lane parts
+// cannot diverge.
+TEST_CASE("split-p2 dynamic fold matches the composed route per profile") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& c = caps();
+  const bool split_ready = c.subgroup_size >= 16u &&
+      (c.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0 &&
+      c.max_compute_work_group_size[0] >= 128u;
+  constexpr int width = 128;
+  constexpr int heads = 4;
+  constexpr int kv_heads = 2;
+  struct Leg {
+    const char* label;
+    int keys;
+    bool causal;
+  };
+  const Leg legs[] = {
+      {"ctx512", 512, false},
+      {"ctx2048", 2048, true},
+  };
+  for (const auto& leg : legs) {
+    INFO("leg=", leg.label, " profile=", g_profile);
+    array q = astype(
+        random::normal(Shape{1, heads, 1, width}, float32, std::nullopt,
+                       stream),
+        bfloat16, stream);
+    array k = astype(
+        random::normal(Shape{1, kv_heads, leg.keys, width}, float32,
+                       std::nullopt, stream),
+        bfloat16, stream);
+    array v = astype(
+        random::normal(Shape{1, kv_heads, leg.keys, width}, float32,
+                       std::nullopt, stream),
+        bfloat16, stream);
+    eval({q, k, v});
+    omarchy::get_command_encoder(stream).synchronize();
+    auto attend = [&](const char* split) {
+      setenv("MLX_OMARCHY_SDPA_DECODE_SPLIT", split, 1);
+      array out = fast::scaled_dot_product_attention(
+          q, k, v, 1.0f / std::sqrt(float(width)), leg.causal ? "causal" : "",
+          {}, std::nullopt, false, stream);
+      std::string error = evaluation_error(out);
+      REQUIRE_MESSAGE(error.empty(), error);
+      omarchy::get_command_encoder(stream).synchronize();
+      unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
+      return out;
+    };
+    array split_out = attend("1");
+    array composed_out = attend("0");
+    auto a = readback_f32(stream, split_out);
+    auto b = readback_f32(stream, composed_out);
+    REQUIRE_EQ(a.size(), b.size());
+    if (!split_ready) {
+      // the profile cannot back the split route: the composed result is
+      // what the split arm would defer to
+      std::cout << "[capsim split-p2] profile=" << g_profile
+                << " leg=" << leg.label << " split route not ready\n";
+      continue;
+    }
+    size_t differ = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+      uint32_t ab, bb;
+      std::memcpy(&ab, &a[i], sizeof(ab));
+      std::memcpy(&bb, &b[i], sizeof(bb));
+      differ += ab != bb ? 1 : 0;
+    }
+    CHECK_EQ(differ, size_t{0});
+  }
+}
+
 // NormApple: the Apple row-reduction kernels may be selected only under
 // subgroup_size == 32 + subgroup ARITHMETIC, and only at the measured
 // (width, rows) shapes. Under every profile the result must be the
