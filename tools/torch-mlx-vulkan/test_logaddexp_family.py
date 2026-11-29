@@ -52,7 +52,7 @@ def test_family_parity():
     big = torch.tensor([[1e200, -1e200], [3e150, 0.0]])
     got = mlx_vulkan.ATEN_TABLE["hypot"](
         mx.array(big.numpy()), mx.array(big.numpy()))
-    ref = torch.hypot(big, big.flip(1))
+    ref = torch.hypot(big, big)
     assert np.allclose(got.astype(mx.float32).__array__(),
                        ref.numpy(), rtol=1e-6), (got, ref)
     z = mlx_vulkan.ATEN_TABLE["hypot"](mx.array(0.0), mx.array(0.0))

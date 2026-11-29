@@ -227,7 +227,10 @@ bool CommandEncoder::compute_barrier() {
     const int setting = std::getenv("MLX_OMARCHY_COMPUTE_BARRIER") == nullptr
         ? -1
         : (env_flag("MLX_OMARCHY_COMPUTE_BARRIER") ? 1 : 0);
-    return select_compute_barrier(omarchy::device().physical_type(), setting);
+    return select_compute_barrier(
+        omarchy::device().capabilities().device_name,
+        omarchy::device().physical_type(),
+        setting);
   }();
   return on;
 }
