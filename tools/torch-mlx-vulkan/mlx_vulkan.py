@@ -6121,158 +6121,30 @@ def _ldl_core(a):
         cols.append(col)
     return mx.stack(cols, axis=-1), mx.stack(ds, axis=-1)
 
-def _erfinv(a):
-    # Winitzki seed (a=0.147) + 4 Newton steps on erf(x)-y. Newton uses
-    # exp(+x^2); the exponent is clamped so an overshoot near |a|->1
-    # cannot produce inf*0.
-    a = _mx(a)
-    k = 2.0 / (math.pi * 0.147)
-    l = mx.log(1.0 - a * a)
-    c = k + 0.5 * l
-    x = mx.sign(a) * mx.sqrt(mx.sqrt(c * c - l / 0.147) - c)
-    for _ in range(4):
-        x = x - (mx.erf(x) - a) * 0.8862269254527580 * mx.exp(
-            mx.minimum(x * x, 80.0))
-    return x
-
-
-def _ndtri(a):
-    return math.sqrt(2.0) * _erfinv(2.0 * _mx(a) - 1.0)
-
-
-def _i0(a):
-    # I0(x) = sum (x^2/4)^k / (k!)^2 ; |x|>15 uses the asymptotic
-    # e^|x|/sqrt(2*pi*|x|) * (1 + 1/(8|x|) + 9/(128|x|^2)).
-    a = _mx(a)
-    x2 = (a * 0.5) * (a * 0.5)
-    t = mx.ones_like(a)
-    s = mx.ones_like(a)
-    for k in range(1, 31):
-        t = t * x2 / (k * k)
-        s = s + t
-    ax = mx.abs(a)
-    asym = (mx.exp(ax) / mx.sqrt(2.0 * math.pi * ax)
-            * (1.0 + 1.0 / (8.0 * ax) + 9.0 / (128.0 * ax * ax)))
-    return mx.where(ax > 15.0, asym, s)
-
-
-def _i1(a):
-    # I1(x) = sum (x/2)^(2k+1) / (k!(k+1)!) ; same asymptotic form with
-    # correction signs flipped and the input's sign preserved.
-    a = _mx(a)
-    xh = a * 0.5
-    x2 = xh * xh
-    t = xh
-    s = xh
-    for k in range(1, 31):
-        t = t * x2 / (k * (k + 1))
-        s = s + t
-    ax = mx.abs(a)
-    asym = (mx.sign(a) * mx.exp(ax) / mx.sqrt(2.0 * math.pi * ax)
-            * (1.0 - 3.0 / (8.0 * ax) - 15.0 / (128.0 * ax * ax)))
-    return mx.where(ax > 15.0, asym, s)
-
-
-def _i0e(a):
-    a = _mx(a)
-    ax = mx.abs(a)
-    direct = _i0(a) * mx.exp(-ax)
-    asym = (1.0 / mx.sqrt(2.0 * math.pi * ax)
-            * (1.0 + 1.0 / (8.0 * ax) + 9.0 / (128.0 * ax * ax)))
-    return mx.where(ax > 40.0, asym, direct)
-
-
-def _i1e(a):
-    a = _mx(a)
-    ax = mx.abs(a)
-    direct = _i1(a) * mx.exp(-ax)
-    asym = (mx.sign(a) / mx.sqrt(2.0 * math.pi * ax)
-            * (1.0 - 3.0 / (8.0 * ax) - 15.0 / (128.0 * ax * ax)))
-    return mx.where(ax > 40.0, asym, direct)
-
-
-def _digamma_pos(x):
-    # recurrence psi(x+1)=psi(x)+1/x shifts x to >=8, then Stirling.
-    r = mx.zeros_like(x)
-    for _ in range(9):
-        up = x < 8.0
-        r = mx.where(up, r - 1.0 / x, r)
-        x = mx.where(up, x + 1.0, x)
-    x2 = x * x
-    return (mx.log(x) - 0.5 / x - 1.0 / (12.0 * x2)
-            + 1.0 / (120.0 * x2 * x2) - 1.0 / (252.0 * x2 * x2 * x2)) + r
-
-
-def _digamma(a):
-    a = _mx(a)
-    res = _digamma_pos(mx.where(a < 0, 1.0 - a, a))
-    # reflection: psi(x) = psi(1-x) - pi*cot(pi*x)
-    out = mx.where(a < 0, res - math.pi * mx.cos(math.pi * a) / mx.sin(math.pi * a), res)
-    # poles at non-positive integers: aten gives -inf at 0, nan at
-    # negative integers; fp32 sin(pi*x) residue would leave finite
-    # garbage without the explicit gate.
-    pole = (a <= 0) & (a == mx.floor(a))
-    out = mx.where(pole & (a == 0), -mx.inf, out)
-    return mx.where(pole & (a < 0), mx.nan, out)
-
-
-def _lgamma_pos(x):
-    # recurrence lg(x+1)=lg(x)+ln(x) shifts x to >=10, then Stirling.
-    r = mx.zeros_like(x)
-    for _ in range(10):
-        up = x < 10.0
-        r = mx.where(up, r - mx.log(x), r)
-        x = mx.where(up, x + 1.0, x)
-    x2 = x * x
-    return ((x - 0.5) * mx.log(x) - x + 0.9189385332046727
-            + 1.0 / (12.0 * x) - 1.0 / (360.0 * x2 * x)
-            + 1.0 / (1260.0 * x2 * x2 * x)) + r
-
-
-def _lgamma(a):
-    a = _mx(a)
-    res = _lgamma_pos(mx.where(a < 0, 1.0 - a, a))
-    # reflection: lg(x) = ln(pi) - ln|sin(pi*x)| - lg(1-x); poles of the
-    # gamma fall out as +inf where sin(pi*x)=0.
-    out = mx.where(
-        a < 0,
-        math.log(math.pi) - mx.log(mx.abs(mx.sin(math.pi * a))) - res,
-        res)
-    # fp32 sin(pi*x) is only approximately zero at integer poles, so gate
-    # non-positive integers to +inf explicitly (aten semantics).
-    return mx.where((a <= 0) & (a == mx.floor(a)), mx.inf, out)
-
-
-def _mvlgamma(a, p):
-    a = _mx(a)
-    p = int(p)
-    r = mx.zeros_like(a)
-    for j in range(p):
-        r = r + _lgamma(a - j * 0.5)
-    return r + (p * (p - 1) / 4.0) * math.log(math.pi)
-
-
-def _trigamma(a):
-    # psi'(x) = sum 1/(x+k)^2, shifted to x>=30 then Euler-Maclaurin.
-    r = mx.zeros_like(a)
-    x = a
-    for _ in range(31):
-        up = x < 30.0
-        r = mx.where(up, r + 1.0 / (x * x), r)
-        x = mx.where(up, x + 1.0, x)
-    x2 = x * x
-    return (r + 1.0 / x + 0.5 / x2 + 1.0 / (6.0 * x2 * x)
-            - 1.0 / (30.0 * x2 * x2 * x)
-            + 1.0 / (42.0 * x2 * x2 * x2 * x))
-
-
 def _polygamma(n, a):
+    # (-1)^{n+1} n! [ sum_{k<N} (x+k)^{-n-1} + EM tail at x+N ].
+    # n == 0 is digamma: psi(x) = ln z - 1/(2z) - sum_r B_{2r}/(2r z^{2r}).
+    d = _mx(a).dtype
+    x = _mx(a).astype(mx.float32)
     n = int(n)
     if n == 0:
-        return _digamma(a)
-    if n == 1:
-        return _trigamma(_mx(a))
-    return _raise("polygamma n")
+        nsh = 24
+        ks = mx.arange(nsh, dtype=mx.float32)
+        s = (x[..., None] + ks) ** (-1.0)
+        z = x + nsh
+        out = mx.log(z) - 1 / (2 * z) - s.sum(-1)
+        for r, b in ((1, 1 / 6), (2, -1 / 30), (3, 1 / 42), (4, -1 / 30),
+                     (5, 5 / 66), (6, -691 / 2730)):
+            out = out - b / (2 * r) * z ** (-2 * r)
+        return out.astype(d)
+    nsh = 24
+    ks = mx.arange(nsh, dtype=mx.float32)
+    s = (x[..., None] + ks) ** (-n - 1.0)
+    out = s.sum(-1) + _em_tail(x + nsh, float(n))
+    out = out * ((-1) ** (n + 1)) * math.factorial(n)
+    return out.astype(d)
+
+
 
 
 def _igamma_core(a, x):
@@ -6648,29 +6520,6 @@ def _em_tail(z, m, nr=8):
         rise = rise * (m + 2 * r) * (m + 2 * r + 1)
     return out
 
-def _polygamma(n, a):
-    # (-1)^{n+1} n! [ sum_{k<N} (x+k)^{-n-1} + EM tail at x+N ].
-    # n == 0 is digamma: psi(x) = ln z - 1/(2z) - sum_r B_{2r}/(2r z^{2r}).
-    d = _mx(a).dtype
-    x = _mx(a).astype(mx.float32)
-    n = int(n)
-    if n == 0:
-        nsh = 24
-        ks = mx.arange(nsh, dtype=mx.float32)
-        s = (x[..., None] + ks) ** (-1.0)
-        z = x + nsh
-        out = mx.log(z) - 1 / (2 * z) - s.sum(-1)
-        for r, b in ((1, 1 / 6), (2, -1 / 30), (3, 1 / 42), (4, -1 / 30),
-                     (5, 5 / 66), (6, -691 / 2730)):
-            out = out - b / (2 * r) * z ** (-2 * r)
-        return out.astype(d)
-    nsh = 24
-    ks = mx.arange(nsh, dtype=mx.float32)
-    s = (x[..., None] + ks) ** (-n - 1.0)
-    out = s.sum(-1) + _em_tail(x + nsh, float(n))
-    out = out * ((-1) ** (n + 1)) * math.factorial(n)
-    return out.astype(d)
-
 def _zeta(a, q):
     # Hurwitz zeta(x, q) via Euler-Maclaurin: sum_{k<N} (q+k)^{-x} plus
     # the same EM tail with s = x in place of m+1 -> m = x-1.
@@ -6971,10 +6820,8 @@ _FUNC_SPECS = {
     "where": lambda c, a, b: mx.where(_mx(c), _mx(a), _mx(b)),
     "erfinv_": lambda a: mx.erfinv(_mx(a)),
     "special_erfinv": lambda a: mx.erfinv(_mx(a)),
-    "i0_": _i0,
     "i1": _i1,
     "i1_": _i1,
-    "special_i1e": _i1e,
     "digamma_": _digamma,
     "special_psi": _digamma,
     "lgamma_": _lgamma,

@@ -1131,12 +1131,6 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         (Newton), ndtri, Bessel I0/I1 + scaled variants, digamma/lgamma
         (incl. negative non-integers), mvlgamma, polygamma n in {0,1},
         and the regularized igamma/igammac series/CF split."""
-    def test_roll_parity(self):
-        """Q-58 (roll-flip): aten.roll lowers by explicit per-axis slice
-        pairs — numpy-exact vs torch CPU across scalar/sequence shifts,
-        scalar/sequence/negative dims, wrap-around, and the alignment
-        refusals torch itself raises (tuple shifts with dims=None,
-        length-mismatched shifts/dims)."""
         import mlx.core as mx
         import numpy as np
         import torch
@@ -1192,6 +1186,16 @@ class TestOmarchyTorchBackend(unittest.TestCase):
             self.assertTrue(
                 torch.allclose(got, ref.float(), atol=2e-4, rtol=2e-4),
                 (name, kw, float((got - ref.float()).abs().max())))
+    def test_roll_parity(self):
+        """Q-58 (roll-flip): aten.roll lowers by explicit per-axis slice
+        pairs — numpy-exact vs torch CPU across scalar/sequence shifts,
+        scalar/sequence/negative dims, wrap-around, and the alignment
+        refusals torch itself raises (tuple shifts with dims=None,
+        length-mismatched shifts/dims)."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
         from mlx.omarchy_torch import _FUNC_SPECS
 
         torch.manual_seed(0)

@@ -1137,27 +1137,45 @@ def _mvlgamma(a, p):
     return r + (p * (p - 1) / 4.0) * math.log(math.pi)
 
 
-def _trigamma(a):
-    # psi'(x) = sum 1/(x+k)^2, shifted to x>=30 then Euler-Maclaurin.
-    r = mx.zeros_like(a)
-    x = a
-    for _ in range(31):
-        up = x < 30.0
-        r = mx.where(up, r + 1.0 / (x * x), r)
-        x = mx.where(up, x + 1.0, x)
-    x2 = x * x
-    return (r + 1.0 / x + 0.5 / x2 + 1.0 / (6.0 * x2 * x)
-            - 1.0 / (30.0 * x2 * x2 * x)
-            + 1.0 / (42.0 * x2 * x2 * x2 * x))
+def _em_tail(z, m, nr=8):
+    # Euler-Maclaurin tail for sum_{k>=0} (z+k)^{-m-1}: z^{-m}/m +
+    # z^{-m-1}/2 + sum_r B_{2r} (m+1)_{2r-1}/(2r)! z^{-m-2r}.
+    b2r = [1 / 6, -1 / 30, 1 / 42, -1 / 30, 5 / 66, -691 / 2730,
+           7 / 6, -3617 / 510]
+    out = z ** (-m) / m + z ** (-m - 1) / 2
+    rise = m + 1.0
+    for r in range(1, nr + 1):
+        coef = b2r[r - 1] * rise / math.factorial(2 * r)
+        out = out + coef * z ** (-m - 2 * r)
+        rise = rise * (m + 2 * r) * (m + 2 * r + 1)
+    return out
+
 
 
 def _polygamma(n, a):
+    # (-1)^{n+1} n! [ sum_{k<N} (x+k)^{-n-1} + EM tail at x+N ].
+    # n == 0 is digamma: psi(x) = ln z - 1/(2z) - sum_r B_{2r}/(2r z^{2r}).
+    d = _mx(a).dtype
+    x = _mx(a).astype(mx.float32)
     n = int(n)
     if n == 0:
-        return _digamma(a)
-    if n == 1:
-        return _trigamma(_mx(a))
-    return _raise("polygamma n")
+        nsh = 24
+        ks = mx.arange(nsh, dtype=mx.float32)
+        s = (x[..., None] + ks) ** (-1.0)
+        z = x + nsh
+        out = mx.log(z) - 1 / (2 * z) - s.sum(-1)
+        for r, b in ((1, 1 / 6), (2, -1 / 30), (3, 1 / 42), (4, -1 / 30),
+                     (5, 5 / 66), (6, -691 / 2730)):
+            out = out - b / (2 * r) * z ** (-2 * r)
+        return out.astype(d)
+    nsh = 24
+    ks = mx.arange(nsh, dtype=mx.float32)
+    s = (x[..., None] + ks) ** (-n - 1.0)
+    out = s.sum(-1) + _em_tail(x + nsh, float(n))
+    out = out * ((-1) ** (n + 1)) * math.factorial(n)
+    return out.astype(d)
+
+
 
 
 def _igamma_core(a, x):
