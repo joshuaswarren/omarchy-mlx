@@ -11,14 +11,14 @@ submit overhead for a few milliseconds of real compute (R42 probe, jwm2:
 This module produces the same encoder output with fewer dispatches per
 block:
 
-- q/k/v come from one fused ``addmm`` whose output is ``[q | q | k | v]``
-  for the first two blocks of columns; each element is the same dot
-  product plus the same bias the reference computes in three linears.
-  Exact.
-- ``rel_shift`` plus its trailing ``[:, :, :, :k]`` crop is one ``mx.take``
-  on the flattened (t, l) plane with a precomputed index table per shape.
-  The reference pad/reshape/slice/reshape chain is a fixed permutation.
-  Exact.
+- q/k/v come from one fused ``matmul + add`` whose output is
+  ``[q | q | k | v]`` for the first two blocks of columns; each element is
+  the same dot product plus the same bias the reference computes in three
+  linears. Exact. (``mx.addmm`` is avoided: it is ~6x slower than
+  ``matmul + add`` on these bf16 shapes on M2.)
+- ``rel_shift`` plus its trailing ``[:, :, :, :k]`` crop runs the
+  reference's own pad/reshape/slice/reshape chain — same permutation,
+  same cost profile. Exact.
 - eval-mode BatchNorm is folded into the depthwise conv weights and bias
   (``w' = w*s``, ``b' = (b - mean)*s + beta``), evaluated once. Equivalent
   up to bf16 rounding order.
@@ -64,13 +64,13 @@ def _prep(encoder):
 
     def _bias(linear, dim):
         # use_bias=False configs (e.g. parakeet-tdt-0.6b-v3) have no .bias;
-        # an explicit zeros bias is exact under addmm.
+        # an explicit zeros bias is exact under the fused matmul + add.
         b = getattr(linear, "bias", None)
         if b is None:
             return mx.zeros((dim,), dtype=linear.weight.dtype)
         return b
 
-    prep = {"layers": [], "shift": {}}
+    prep = {"layers": []}
     for block in encoder.layers:
         attn = block.self_attn
         n_feat = attn.n_head * attn.head_dim
@@ -110,29 +110,6 @@ def _prep(encoder):
     return prep
 
 
-def _rel_shift_index(t_q, pos_len, k_seq):
-    """Flat (t', l') gather indices fusing pad/reshape/slice/reshape + crop.
-
-    The reference pads the last dim by one zero column, reshapes (T, L+1)
-    to (L+1, T), drops the first row, reshapes to (T, L) and crops to
-    ``:k_seq``. Reshapes relayout row-major, so the output flat index is
-    ``fo = i * pos_len + j``, which reads padded row
-    ``r = fo // t_q + 1``, column ``c = fo % t_q`` of the (L+1, T) plane --
-    i.e. padded flat index ``fp = r * t_q + c``. Against the unpadded
-    input ``out[i, j] = x[fp // (L + 1), fp % (L + 1) - 1]`` with zeros
-    where ``fp % (L + 1) == 0``.
-    """
-    import numpy as np
-
-    fo = np.arange(t_q)[:, None] * pos_len + np.arange(k_seq)[None, :]
-    fp = (fo // t_q + 1) * t_q + fo % t_q
-    t_idx = fp // (pos_len + 1)
-    l_idx = fp % (pos_len + 1)
-    keep = (t_idx < t_q) & (l_idx > 0)
-    idx = (t_idx * pos_len + (l_idx - 1)).clip(min=0)
-    return idx.astype(np.int64), keep
-
-
 def fast_conformer_encode(encoder, mel, lengths=None):
     """Conformer output equivalent to ``encoder(mel, lengths)``.
 
@@ -161,15 +138,6 @@ def fast_conformer_encode(encoder, mel, lengths=None):
 
     pos_len = pos_emb.shape[1]
     t_q = x.shape[1]
-    key = (t_q, pos_len)
-    shift = prep["shift"].get(key)
-    if shift is None:
-        shift = _rel_shift_index(t_q, pos_len, t_q)
-        prep["shift"][key] = shift
-    idx, keep = shift
-    idx = mx.array(idx)
-    keep = mx.array(keep)
-
     for block, lp in zip(encoder.layers, prep["layers"]):
         attn = block.self_attn
         n_head, head_dim = attn.n_head, attn.head_dim
@@ -179,9 +147,9 @@ def fast_conformer_encode(encoder, mel, lengths=None):
         h = block.feed_forward1.activation(
             block.feed_forward1.linear1(block.norm_feed_forward1(x))
         )
-        x = x + mx.addmm(lp["ff1_b2"], h, lp["ff1_w2"].T)
+        x = x + (h @ lp["ff1_w2"].T + lp["ff1_b2"])
 
-        qukv = mx.addmm(lp["b_cat"], block.norm_self_att(x), lp["w_cat"].T)
+        qukv = block.norm_self_att(x) @ lp["w_cat"].T + lp["b_cat"]
         q1, q2, k, v = mx.split(qukv, 4, axis=-1)
         q1 = q1.reshape(batch, t_q, n_head, head_dim) + attn.pos_bias_u
         q2 = q2.reshape(batch, t_q, n_head, head_dim) + attn.pos_bias_v
@@ -195,8 +163,10 @@ def fast_conformer_encode(encoder, mel, lengths=None):
         ).transpose(0, 2, 1, 3)
 
         bd = mx.matmul(q_v, p.swapaxes(-2, -1))
-        bd = mx.take(bd.reshape(batch, n_head, -1), idx, axis=-1)
-        bd = mx.where(keep[None, None], bd, 0) * attn.scale
+        bd = mx.pad(bd, [(0, 0)] * (bd.ndim - 1) + [(1, 0)])
+        bd = bd.reshape(batch, n_head, pos_len + 1, t_q)
+        bd = bd[:, :, 1:, :].reshape(batch, n_head, t_q, pos_len)
+        bd = bd[:, :, :, : k.shape[-2]] * attn.scale
 
         o = mx.fast.scaled_dot_product_attention(
             q_u, k, v, scale=attn.scale, mask=bd
@@ -218,7 +188,7 @@ def fast_conformer_encode(encoder, mel, lengths=None):
         h = block.feed_forward2.activation(
             block.feed_forward2.linear1(block.norm_feed_forward2(x))
         )
-        x = x + mx.addmm(lp["ff2_b2"], h, lp["ff2_w2"].T)
+        x = x + (h @ lp["ff2_w2"].T + lp["ff2_b2"])
 
         x = block.norm_out(x)
 

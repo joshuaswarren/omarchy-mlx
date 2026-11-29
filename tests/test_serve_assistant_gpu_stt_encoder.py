@@ -140,24 +140,6 @@ class FastConformerEncodeEqualityTest(unittest.TestCase):
                 f"{float(mx.abs(ref_out - fast_out).max())}",
             )
 
-    def test_rel_shift_gather_exact(self):
-        """The index table must reproduce pad/reshape/slice/reshape exactly."""
-        import mlx.core as mx
-
-        for t_q, pos_len, k_seq in ((5, 9, 5), (7, 13, 7), (3, 9, 4)):
-            x = mx.arange(2 * 3 * t_q * pos_len, dtype=mx.float32).reshape(
-                2, 3, t_q, pos_len
-            )
-            padded = mx.pad(x, [(0, 0)] * (x.ndim - 1) + [(1, 0)])
-            ref = padded.reshape(2, 3, pos_len + 1, t_q)[:, :, 1:, :]
-            ref = ref.reshape(2, 3, t_q, pos_len)[:, :, :, :k_seq]
-
-            idx, keep = self.enc._rel_shift_index(t_q, pos_len, k_seq)
-            got = mx.take(x.reshape(2, 3, -1), mx.array(idx), axis=-1)
-            got = mx.where(mx.array(keep)[None, None], got, 0)
-
-            self.assertTrue(mx.array_equal(ref, got))
-
     def test_output_matches_reference_no_bias(self):
         """use_bias=False (parakeet-tdt-0.6b-v3's config) must also match."""
         import mlx.core as mx
