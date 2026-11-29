@@ -1484,6 +1484,13 @@ enum class ComputeKernel : uint16_t {
   // ResNormVec R2S20W2Fast (640 threads / 20 subgroups / 40 cols/WG = 64 WGs,
   // exact 1-uvec4/thread epilogue on lanes 0..319).
   QmmVecQ4ResNormBF16R2S20W2VecUpFast,
+  // Paired bf16 RMSNorm for row_length <= 128: lanes 0-127 normalize
+  // one row of tensor A, lanes 128-255 the same row of tensor B, in one
+  // dispatch bit-identical to two FastRmsNormBF16 calls (the solo
+  // kernel's stride-128 shared-tree step only ever adds the other
+  // half's zeros). Planner pairs two same-shape same-eps RMSNorm nodes;
+  // the GDN per-head q/k norms ([1,16,128]) are the driver.
+  FastRmsNormPair128BF16,
   // Appended to keep profile kernel ids stable: 128-lane variant of
   // FastRmsNormAppleBF16 (NORM_WG=128), env-selected for the WG screen.
   FastRmsNormAppleBF16WG128,
@@ -1508,6 +1515,21 @@ enum class ComputeKernel : uint16_t {
   // association, and a shared per-position cos/sin table replaces the
   // per-head recompute. Appended to keep profile kernel ids stable.
   FastRopeNormPairBF16W64,
+  // CMAT16 staging variants (DEC-20) of QmmPrefillCoopmat16BF16:
+  // STEP_K=32/64 dequant staging (K32/K64 on the 32-row tile) and the
+  // 64-row SG4 / 128-row SG8 workgroup tiles (shaders/qmm_coopmat.comp
+  // -DCMAT16 -DSTEP_K_VAL/-DTILE_ROWS -DSG4/-DSG8). Same per-output
+  // ascending-k f32 chain as the shipped kernel; env-gated in
+  // primitives.cpp (MLX_OMARCHY_QMM_CMAT16_ROWS/_STEPK). Appended to
+  // keep profile kernel ids stable.
+  QmmPrefillCoopmat16BF16K32,
+  QmmPrefillCoopmat16BF16K64,
+  QmmPrefillCoopmat16BF16M64,
+  QmmPrefillCoopmat16BF16M64K32,
+  QmmPrefillCoopmat16BF16M64K64,
+  QmmPrefillCoopmat16BF16M128,
+  QmmPrefillCoopmat16BF16M128K32,
+  QmmPrefillCoopmat16BF16M128K64,
   Count,
 };
 

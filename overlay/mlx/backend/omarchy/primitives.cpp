@@ -10118,20 +10118,41 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
               (c16_hw.subgroup_size == 32u ||
                c16_hw.subgroup_size_32_admitted_max_wg >= 64u));
+      // DEC-20 staging variants (env-gated A/B arms of the shipped
+      // 32-row K16 kernel; same per-output ascending-k f32 chain, same
+      // fp16 staged values, so bit-identical by construction):
+      // MLX_OMARCHY_QMM_CMAT16_ROWS=64|128 picks the SG4/SG8 wide tiles,
+      // MLX_OMARCHY_QMM_CMAT16_STEPK=32|64 the deeper K staging. A
+      // request the device cannot back (128/256-lane workgroup, or a
+      // staging tile over the shared-memory cap) keeps the shipped
+      // kernel instead of failing pipeline creation.
+      uint32_t c16_rows = omarchy::qmm_cmat16_rows_requested();
+      uint32_t c16_step_k = omarchy::qmm_cmat16_stepk_requested();
+      const uint32_t c16_lanes = omarchy::qmm_cmat16_lanes(c16_rows);
+      if (c16_lanes > coopmat_caps.max_compute_work_group_invocations ||
+          c16_lanes > coopmat_caps.max_compute_work_group_size[0] ||
+          omarchy::qmm_cmat16_shared_bytes(c16_rows, c16_step_k) >
+              coopmat_caps.max_compute_shared_memory_size) {
+        c16_rows = 32u;
+        c16_step_k = 16u;
+      }
+      const omarchy::ComputeKernel c16_kernel =
+          omarchy::qmm_cmat16_kernel(c16_rows, c16_step_k);
       dispatch_qmm_out_rows(
           encoder,
           out,
           bindings,
           params,
-          [&](std::span<const omarchy::ComputeBinding> cb,
+          [&, c16_kernel, c16_rows](
+              std::span<const omarchy::ComputeBinding> cb,
               const omarchy::ComputeParams& cp) {
             encoder.dispatch_compute(
-                omarchy::ComputeKernel::QmmPrefillCoopmat16BF16,
+                c16_kernel,
                 cb,
                 cp,
                 std::min((cp.matrix_n + 31u) / 32u,
                          omarchy::kMaxComputeGroupCountX),
-                std::min((cp.matrix_m + 31u) / 32u,
+                std::min((cp.matrix_m + c16_rows - 1u) / c16_rows,
                          omarchy::kMaxComputeGroupCountX),
                 1u);
           });
@@ -13308,6 +13329,116 @@ bool dispatch_add_norm_pair(
       binding(norm_node)};
   encoder.dispatch_compute(
       omarchy::ComputeKernel::FastAddRmsNormAppleBF16,
+      bindings,
+      params,
+      std::min(params.output_size, omarchy::kMaxComputeGroupCountX));
+  return true;
+}
+
+// Paired RMSNorm dispatch (DEC-29): nodes = two same-shape same-eps
+// bf16 RMSNorm nodes with row_length <= 128. One
+// FastRmsNormPair128BF16 workgroup normalizes row r of nodes[0] on
+// lanes 0-127 and row r of nodes[1] on lanes 128-255 — bit-identical to
+// the two FastRmsNormBF16 dispatches it replaces (see the shader).
+// Contract mirrors the plan-time guards; any refusal leaves both
+// arrays unallocated so their ordinary primitives run unchanged.
+bool dispatch_norm_norm_pair(
+    std::array<array, 2>& nodes,
+    const Stream& stream) {
+  auto& encoder = get_command_encoder(stream);
+  const auto& caps = encoder.device().capabilities();
+  if (encoder.device().compute().binding_limit() < 6 ||
+      !caps.storage_buffer_16bit_access) {
+    return false;
+  }
+  array& first = nodes[0];
+  array& second = nodes[1];
+  if (first.dtype() != bfloat16 || second.dtype() != bfloat16 ||
+      first.shape() != second.shape() ||
+      first.primitive().stream() != second.primitive().stream() ||
+      first.ndim() == 0) {
+    return false;
+  }
+  const auto& first_in = first.inputs();
+  const auto& second_in = second.inputs();
+  if (first_in.size() != 2 || second_in.size() != 2) {
+    return false;
+  }
+  const float first_eps =
+      static_cast<const mlx::core::fast::RMSNorm&>(first.primitive())
+          .state()
+          .second;
+  const float second_eps =
+      static_cast<const mlx::core::fast::RMSNorm&>(second.primitive())
+          .state()
+          .second;
+  if (first_eps != second_eps) {
+    return false;
+  }
+  const size_t row_length = first.shape(-1);
+  if (row_length == 0 || row_length > 128 ||
+      first.size() % row_length != 0) {
+    return false;
+  }
+  const size_t rows = first.size() / row_length;
+  if (rows == 0) {
+    return false;
+  }
+  const array& w1 = first_in[1];
+  const array& w2 = second_in[1];
+  if (w1.dtype() != bfloat16 || w2.dtype() != bfloat16 ||
+      (w1.size() != 1 && w1.size() != row_length) ||
+      (w2.size() != 1 && w2.size() != row_length)) {
+    return false;
+  }
+  // Row-contiguous inputs only: the raw std430 bindings read the flat
+  // row layout at the element offset, so a contiguous view passes at
+  // its offset like the solo dispatch, and ensure_dense materializes a
+  // dense temp for anything strided or broadcast. Output arrays are
+  // unallocated at this point, so their flags are meaningless here.
+  if (!input_ready(first_in[0], stream) ||
+      !input_ready(second_in[0], stream) ||
+      !input_ready(w1, stream) || !input_ready(w2, stream)) {
+    return false;
+  }
+  std::optional<array> x1_temp, x2_temp, w1_temp, w2_temp;
+  const array& x1 = ensure_dense(
+      first_in[0], first_in[0].flags().row_contiguous, x1_temp, encoder,
+      stream);
+  const array& x2 = ensure_dense(
+      second_in[0], second_in[0].flags().row_contiguous, x2_temp, encoder,
+      stream);
+  const array& w1d = ensure_dense(
+      w1, w1.flags().row_contiguous, w1_temp, encoder, stream);
+  const array& w2d = ensure_dense(
+      w2, w2.flags().row_contiguous, w2_temp, encoder, stream);
+  const std::string tag = "rms_norm_pair128";
+  first.set_data(allocate_omarchy(first.nbytes()));
+  second.set_data(allocate_omarchy(second.nbytes()));
+  omarchy::ComputeParams params;
+  params.count = checked_u32(first.size(), tag, second);
+  params.reduce_size = checked_u32(row_length, tag, second);
+  params.output_size = checked_u32(rows, tag, second);
+  params.alpha = first_eps;
+  params.lhs_offset = checked_item_offset(x1, x1.size(), tag, second);
+  params.rhs_offset = checked_item_offset(w1d, w1d.size(), tag, second);
+  params.output_offset =
+      checked_item_offset(first, first.size(), tag, second);
+  params.lhs_size = checked_u32(w1d.size(), tag, second);
+  params.rhs_size = checked_u32(w2d.size(), tag, second);
+  params.aux_offset = checked_item_offset(x2, x2.size(), tag, second);
+  params.matrix_m = checked_item_offset(w2d, w2d.size(), tag, second);
+  params.matrix_n =
+      checked_item_offset(second, second.size(), tag, second);
+  std::array<omarchy::ComputeBinding, 6> bindings{
+      binding(x1),
+      binding(w1d),
+      binding(x2),
+      binding(w2d),
+      binding(first),
+      binding(second)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::FastRmsNormPair128BF16,
       bindings,
       params,
       std::min(params.output_size, omarchy::kMaxComputeGroupCountX));

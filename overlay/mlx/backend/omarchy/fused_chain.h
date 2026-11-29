@@ -398,6 +398,7 @@ bool rope_epi_enabled();
 // trio pairs are unaffected; the MLX_OMARCHY_FUSED_CHAIN and
 // MLX_OMARCHY_FUSED_TRIO gates still cover the whole scan.
 bool rope_norm_pair_enabled();
+bool norm_norm_pair_enabled(const std::string& device_name);
 
 // MLX_OMARCHY_SDPA_ONLINE_ROPE=1 opts the fused Q/K RMSNorm+RoPE+KV-write+
 // online-softmax BF16 decode SDPA (HD=128 or HD=256) scan in.
@@ -579,4 +580,5 @@ bool dispatch_rope_pair(std::array<array, 2>& nodes, const Stream& stream);
 // nodes then take their ordinary paths unchanged. Defined in
 // primitives.cpp beside dispatch_rope_pair.
 bool dispatch_add_norm_pair(std::array<array, 2>& nodes, const Stream& stream);
+bool dispatch_norm_norm_pair(std::array<array, 2>& nodes, const Stream& stream);
 } // namespace mlx::core::omarchy
