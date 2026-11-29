@@ -5485,6 +5485,16 @@ def test_activation_forwards():
     print("test_activation_forwards PASS")
 
 
+def test_def_binding_identity():
+    # One def per name: the module bindings are main's surviving impls
+    # (float-refusing bitwise_not, CF-based erfcx), not shadow copies.
+    import inspect
+    bn_src = inspect.getsource(mlx_vulkan._bitwise_not)
+    assert "_raise" in bn_src and "logical_not" in bn_src
+    assert "-a - 1" not in bn_src
+    assert "_erfcx_cf" in inspect.getsource(mlx_vulkan._erfcx)
+
+
 def test_comparison_bitwise_extras():
     # PT-AL-h: comparison/bitwise extras — ge/le aliases plus every
     # in-place comparison and logical variant, isneginf/isposinf, and

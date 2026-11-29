@@ -1078,14 +1078,6 @@ def _digamma(a):
     out = mx.where(a == 0, mx.array(-math.inf), out)
     return mx.where((a < 0) & (a == mx.floor(a)), mx.array(math.nan), out)
 
-def _erfcx(a):
-    # exp(x^2)*erfc(x): direct form underflows once f32 erf saturates
-    # (x ~ 3.9), so large x uses the asymptotic series.
-    a = _mx(a).astype(mx.float32)
-    t2 = 1.0 / (a * a)
-    asymp = (1.0 / (a * math.sqrt(math.pi))) * (
-        1 - t2 * (0.5 - t2 * (0.75 - t2 * (1.875 - t2 * 6.5625))))
-    return mx.where(a >= 3.5, asymp, mx.exp(a * a) * (1.0 - mx.erf(a)))
 
 def _entr(a):
     a = _mx(a)
@@ -6148,24 +6140,8 @@ def _frexp(a):
     return m.astype(a.dtype), mx.where(keep, e, 0).astype(mx.int32)
 
 
-def _bitwise_not(a):
-    a = _mx(a)
-    if a.dtype == mx.bool_:
-        return mx.logical_not(a)
-    return -a - 1  # two's complement ~a
 def _erfc(a):
     return 1.0 - mx.erf(_mx(a))
-
-
-def _erfcx(a):
-    # scaled erfc: exp(x^2) * erfc(x). The direct product overflows for
-    # x > ~9 in fp32, so the right tail switches to the two-term
-    # asymptotic series 1/(x*sqrt(pi)) * (1 - 1/(2x^2)).
-    a = _mx(a)
-    direct = _erfc(a) * mx.exp(a * a)
-    x2 = a * a
-    asym = (1.0 / (a * math.sqrt(math.pi))) * (1.0 - 0.5 / x2)
-    return mx.where(a > 8.0, asym, direct)
 
 
 def _ndtr(a):
