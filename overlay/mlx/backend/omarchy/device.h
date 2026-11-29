@@ -1561,7 +1561,12 @@ inline uint32_t sdpa_split_min_keys(const std::string& device_name) {
   // Split-K on Qwen3-4B through ctx=512 (+1.42%, bit-exact) while Split-K
   // crosses over at ctx=768 (98.86 vs 98.73 tok/s) and dominates ctx=2048.
   if (device_name.find("G14C") != std::string::npos) return 768;
-  if (device_name.find("G17C") != std::string::npos) return 320;  // initial M5 placeholder pending M5 calibration
+  // G17C: the G14C measured crossover inherited wholesale (same Max class)
+  // as the DH-P6-17-lineage calibration hypothesis; the M5 ABBA plan
+  // (SUP-488-followup, 5-pair digest-matched per ctx 512..4096) either
+  // confirms it or produces the measured values. No M5 number was available
+  // when this default was written.
+  if (device_name.find("G17C") != std::string::npos) return 768;
   if (device_name.find("G13S") != std::string::npos) return 192;
   if (device_name.find("G14G") != std::string::npos) return 192;
   if (device_name.find("G16S") != std::string::npos) return 320;
@@ -1594,7 +1599,8 @@ inline uint32_t sdpa_split_wide_min_keys(const std::string& device_name) {
   // non-split beats Split-K through ctx=512 (+0.19% 4/5 on Qwen3.8-2B, bit-exact)
   // while Split-K stays active at ctx=2048. G17C keeps 320 until M5 calibration.
   if (device_name.find("G14C") != std::string::npos) return 768;
-  if (device_name.find("G17C") != std::string::npos) return 320;
+  // G17C: G14C's measured inherit (same Max class), M5 ABBA pending.
+  if (device_name.find("G17C") != std::string::npos) return 768;
   if (device_name.find("G16S") != std::string::npos) return 768;
   if (device_name.find("G15S") != std::string::npos) return 1408;
   // G13C head width 256 is unmeasured, so it keeps the previous effective 320 instead of following min_keys down to 256.
@@ -1628,7 +1634,8 @@ inline uint32_t sdpa_split_pv_max_keys(const std::string& device_name) {
   // (+5.37%, 5/5) and ctx 1024 (+4.80%, 5/5, k_len ~1032..1096) and loses at ctx 2048
   // (-8.71%, 0/3 screen); 9 * 128 = 1152 keys, bit-identical tokens.
   if (device_name.find("G13C") != std::string::npos) return 1152;
-  if (device_name.find("G17C") != std::string::npos) return 2048;  // initial value matching G14C (same Max class) pending calibration on M5
+  // G17C: the exact G14C measured value (same Max class), M5 ABBA pending.
+  if (device_name.find("G17C") != std::string::npos) return 2176;
   if (device_name.find("G16S") != std::string::npos) return 16384;
   if (device_name.find("G15S") != std::string::npos) return 1280;
   // G13G keeps the fused pass 1: receipts/2026-10-24-sdpa-split-pv
@@ -1666,7 +1673,8 @@ inline uint32_t sdpa_split_bk64_max_keys(const std::string& device_name) {
   // (+3.25%, 5/5, k_len ~520..584) and loses at ctx 1024 (-4.52%, 0/3 screen);
   // 10 * 64 = 640 keys, bit-identical tokens.
   if (device_name.find("G13C") != std::string::npos) return 640;
-  if (device_name.find("G17C") != std::string::npos) return 512;  // initial M5 placeholder pending M5 calibration
+  // G17C: the exact G14C measured value (same Max class), M5 ABBA pending.
+  if (device_name.find("G17C") != std::string::npos) return 1088;
   if (device_name.find("G16S") != std::string::npos) return 512;
   if (device_name.find("G15S") != std::string::npos) return 640;
   // No-gating default (2026-11-25): an unlisted part takes the
