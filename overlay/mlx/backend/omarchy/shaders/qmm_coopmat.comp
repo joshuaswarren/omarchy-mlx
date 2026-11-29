@@ -1000,8 +1000,8 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
     if (column_ok) {
 #ifdef CMAT16
       // 32 lanes cover 32 columns; the workgroup's WG_LANES/32 parts
-      // split the 16 rows of the subgroup's owned block (64 lanes: 8
-      // passes; SG4: 4; SG8: 2).
+      // split the 8 rows of the subgroup's owned block (64 lanes: 4
+      // passes/part; SG4: 2; SG8: 1).
       const uint drain_rpp = MAT * 32u / WG_LANES;
       for (uint pass = 0u; pass < drain_rpp; ++pass) {
         uint r = drain_rpp * g_wpart + pass;
