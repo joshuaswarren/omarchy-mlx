@@ -1591,5 +1591,56 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         self.assertTrue(np.allclose(got, ref, atol=1e-5, rtol=1e-5))
 
 
+    def test_fft2_parity(self):
+        """aten.fft_fft2/fft_ifft2 (PT-AU-c): the 2-D FFT used in vision
+        and spectrogram models lowered to mx.fft.fft2/ifft2 with the s,
+        dim and norm parameters. Parity vs torch CPU on fp32, incl. a
+        complex64 input and an ifft2(fft2) round-trip."""
+        import mlx.core as mx
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(0)
+        np = __import__("numpy")
+
+        def to_mx(args):
+            return tuple(
+                mx.array(a.numpy()) if isinstance(a, torch.Tensor) else a
+                for a in args)
+
+        xr = torch.randn(4, 6)
+        xc = torch.randn(2, 3, 5) + 1j * torch.randn(2, 3, 5)
+        cases = [
+            ("fft_fft2", torch.ops.aten.fft_fft2.default, (xr,), {}),
+            ("fft_fft2", torch.ops.aten.fft_fft2.default, (xr,),
+             {"s": (8, 8)}),
+            ("fft_fft2", torch.ops.aten.fft_fft2.default, (xr,),
+             {"dim": (0, 1)}),
+            ("fft_fft2", torch.ops.aten.fft_fft2.default, (xr,),
+             {"norm": "forward"}),
+            ("fft_fft2", torch.ops.aten.fft_fft2.default, (xr,),
+             {"norm": "ortho"}),
+            ("fft_fft2", torch.ops.aten.fft_fft2.default, (xc,), {}),
+            ("fft_ifft2", torch.ops.aten.fft_ifft2.default, (xc,), {}),
+            ("fft_ifft2", torch.ops.aten.fft_ifft2.default, (xc,),
+             {"s": (4, 6)}),
+            ("fft_ifft2", torch.ops.aten.fft_ifft2.default, (xc,),
+             {"norm": "forward"}),
+        ]
+        for name, aten_fn, args, kwargs in cases:
+            ref = aten_fn(*args, **kwargs).numpy()
+            got = np.array(ATEN_TABLE[name](*to_mx(args), **kwargs))
+            self.assertEqual(got.shape, ref.shape, (name, kwargs))
+            self.assertTrue(np.allclose(got, ref, atol=1e-5, rtol=1e-5),
+                            (name, kwargs, got, ref))
+
+        # round-trip: ifft2(fft2(x)) == x.
+        ref = xc.numpy()
+        got = np.array(ATEN_TABLE["fft_ifft2"](
+            ATEN_TABLE["fft_fft2"](*to_mx((xc,)))))
+        self.assertTrue(np.allclose(got, ref, atol=1e-5, rtol=1e-5))
+
+
 if __name__ == "__main__":
     unittest.main()
