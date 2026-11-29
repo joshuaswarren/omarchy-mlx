@@ -3358,6 +3358,66 @@ def test_scatter_family():
 
 
 
+def test_view_scatter_family():
+    # Q-58: the view-position scatter family - each op is "copy self,
+    # write src into the view's positions". select_scatter pins a single
+    # slice (negative index wraps); slice_scatter pins a strided range
+    # (negative bounds wrap once then clamp, like torch's slice);
+    # diagonal_scatter pins the (dim1, dim2) diagonal at an offset.
+    rng = np.random.RandomState(13)
+    base = torch.tensor(rng.randn(3, 4).astype(np.float32))
+    b3 = torch.tensor(rng.randn(3, 2, 4).astype(np.float32))
+    a = torch.ops.aten
+    cases = [
+        (a.select_scatter.default, (base, torch.ones(4), 0, 1), {},
+         a.select_scatter(base, torch.ones(4), 0, 1), "select_scatter"),
+        (a.select_scatter.default, (base, torch.ones(3), -1, -1), {},
+         a.select_scatter(base, torch.ones(3), -1, -1), "select_scatter"),
+        (a.select_scatter.default, (base, torch.ones(3), 1, 2), {},
+         a.select_scatter(base, torch.ones(3), 1, 2), "select_scatter"),
+        (a.slice_scatter.default, (base, torch.ones(3, 2), 1, 0, 2), {},
+         a.slice_scatter(base, torch.ones(3, 2), 1, 0, 2), "slice_scatter"),
+        (a.slice_scatter.default, (base, torch.ones(3, 2), -1, -3, -1), {},
+         a.slice_scatter(base, torch.ones(3, 2), -1, -3, -1),
+         "slice_scatter"),
+        (a.slice_scatter.default, (base, torch.ones(3, 4), -1, -95), {},
+         a.slice_scatter(base, torch.ones(3, 4), -1, -95),
+         "slice_scatter"),
+        (a.slice_scatter.default, (base, torch.ones(3, 2), 1, 0, 4, 2), {},
+         a.slice_scatter(base, torch.ones(3, 2), 1, 0, 4, 2),
+         "slice_scatter"),
+        (a.slice_scatter.default, (base, torch.ones(0, 4), 0, 4, 2), {},
+         a.slice_scatter(base, torch.ones(0, 4), 0, 4, 2), "slice_scatter"),
+        (a.diagonal_scatter.default, (base, torch.ones(3), 0, 0, 1), {},
+         a.diagonal_scatter(base, torch.ones(3), 0, 0, 1),
+         "diagonal_scatter"),
+        (a.diagonal_scatter.default, (base, torch.ones(3), 1, 0, 1), {},
+         a.diagonal_scatter(base, torch.ones(3), 1, 0, 1),
+         "diagonal_scatter"),
+        (a.diagonal_scatter.default, (base, torch.ones(2), -1, 0, 1), {},
+         a.diagonal_scatter(base, torch.ones(2), -1, 0, 1),
+         "diagonal_scatter"),
+        (a.diagonal_scatter.default, (b3, torch.ones(2, 2), -1, 0, 2), {},
+         a.diagonal_scatter(b3, torch.ones(2, 2), -1, 0, 2),
+         "diagonal_scatter"),
+    ]
+    for target, ins, kw, ref, name in cases:
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), kw)
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target))
+        assert np.allclose(np.array(out.float()), ref.float().numpy(),
+                           atol=1e-5), (str(target), name,
+                                        np.array(out), ref.numpy())
+    print("test_view_scatter_family PASS")
+
+
+
+
 def test_cosine_similarity():
     # PT-NORM-a: aten.cosine_similarity.default (embedding-eval family).
     # sum(x1*x2, dim) / (clamp(norm1,eps) * clamp(norm2,eps)) - eps clamps
@@ -6047,6 +6107,7 @@ if __name__ == "__main__":
     test_xlogy_xlog1py()
     test_softplus_mish()
     test_scatter_family()
+    test_view_scatter_family()
     test_elu_selu_celu()
     test_out_variants()
     test_log1p_expm1_logaddexp()

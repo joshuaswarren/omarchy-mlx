@@ -4259,7 +4259,7 @@ def _complex_polar(mag, ang):
 def _select_scatter(self, src, dim, index):
     s, t = _mx(src), _mx(self)
     d = dim % t.ndim
-    mask = (mx.arange(t.shape[d]) == int(index))
+    mask = (mx.arange(t.shape[d]) == int(index) % t.shape[d])
     mask = mx.reshape(mask, [1] * d + [-1] + [1] * (t.ndim - d - 1))
     return mx.where(mask, mx.broadcast_to(mx.expand_dims(s, d), t.shape), t)
 
@@ -4268,9 +4268,12 @@ def _slice_scatter(self, src, dim=0, start=None, end=None, step=1):
     s, t = _mx(src), _mx(self)
     d = dim % t.ndim
     n = t.shape[d]
-    st = 0 if start is None else int(start) % n if int(start) < 0 else min(int(start), n)
+    # torch slice() wraps a negative bound once, then clamps to [0, n]
+    st = 0 if start is None else max(n + int(start), 0) if int(start) < 0 else min(int(start), n)
     en = n if end is None else max(n + int(end), 0) if int(end) < 0 else min(int(end), n)
     step = int(step)
+    if en <= st:
+        return t  # empty slice: nothing to write
     pos = mx.arange(n)
     mask = (pos >= st) & (pos < en) & ((pos - st) % step == 0)
     # src index at masked position i is (i - st)//step
