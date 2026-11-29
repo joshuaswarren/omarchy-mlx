@@ -120,6 +120,31 @@ def _fast_encoder_enabled() -> bool:
         "1", "on", "true", "yes")
 
 
+def _install_fast_encoder(model) -> None:
+    """Swap ``model.encoder`` for the fewer-dispatch Conformer encoder.
+
+    Every call tries the fast path first and falls back to the reference
+    encoder on any unexpected failure — the same per-call contract
+    ``generate_with_model`` keeps for the batched TDT decoder. Default off:
+    ``MLX_OMARCHY_GPU_STT_FAST_ENCODER`` gates the swap.
+    """
+    if not _fast_encoder_enabled():
+        return
+    from mlx_omarchy_assistant import gpu_stt_encoder
+    if not gpu_stt_encoder.supports(model):
+        return
+    encoder = model.encoder
+
+    def _fast_encode(*a, **k):
+        try:
+            return gpu_stt_encoder.fast_conformer_encode(encoder, *a, **k)
+        except Exception as exc:
+            print(f"fast conformer encoder fell back: {exc}", file=sys.stderr, flush=True)
+            return encoder(*a, **k)
+
+    model.encoder = _fast_encode
+
+
 class _StageTimers:
     """Per-request seam times in ms for the V2 stage profile.
 
@@ -297,15 +322,7 @@ def main(argv: list[str] | None = None) -> int:
         # directory is loaded as-is, with no network lookup.
         t0 = time.perf_counter()
         model = load_model(args.model_dir)
-        if _fast_encoder_enabled():
-            from mlx_omarchy_assistant import gpu_stt_encoder
-            if gpu_stt_encoder.supports(model):
-                encoder = model.encoder
-
-                def _fast_encode(*a, **k):
-                    return gpu_stt_encoder.fast_conformer_encode(encoder, *a, **k)
-
-                model.encoder = _fast_encode
+        _install_fast_encoder(model)
         # The first generate() after load returns "" on this stack; spend
         # it on one second of silence before declaring readiness.
         model.generate(mx.zeros((16_000,), dtype=mx.float32), verbose=False)

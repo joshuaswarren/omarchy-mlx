@@ -187,5 +187,77 @@ class FastConformerEncodeEqualityTest(unittest.TestCase):
         self.assertTrue(mx.array_equal(ref1, ref2))
 
 
+@unittest.skipUnless(HAS_MLX and HAS_MLX_AUDIO, "mlx and mlx_audio required")
+class FastEncoderFallbackTest(unittest.TestCase):
+    """The worker swap falls back to the reference encoder per call."""
+
+    def _worker(self):
+        from mlx_omarchy_assistant import gpu_stt_worker
+
+        return gpu_stt_worker
+
+    def _encoder_module(self):
+        from mlx_omarchy_assistant import gpu_stt_encoder
+
+        return gpu_stt_encoder
+
+    def test_failing_fast_call_uses_reference(self):
+        import io
+        import os
+        from contextlib import redirect_stderr
+        from unittest import mock
+
+        worker = self._worker()
+        enc_mod = self._encoder_module()
+        calls = []
+
+        def reference(mel, lengths=None):
+            calls.append("ref")
+            return "reference-out"
+
+        model = type("M", (), {})()
+        model.encoder = reference
+        with mock.patch.dict(os.environ, {"MLX_OMARCHY_GPU_STT_FAST_ENCODER": "1"}), \
+             mock.patch.object(enc_mod, "supports", return_value=True), \
+             mock.patch.object(enc_mod, "fast_conformer_encode",
+                               side_effect=RuntimeError("boom")) as fast:
+            worker._install_fast_encoder(model)
+            err = io.StringIO()
+            with redirect_stderr(err):
+                out = model.encoder("mel")
+        self.assertEqual(out, "reference-out")
+        self.assertEqual(calls, ["ref"])
+        fast.assert_called_once()
+        self.assertIn("fell back", err.getvalue())
+
+    def test_default_off_leaves_reference(self):
+        import os
+        from unittest import mock
+
+        worker = self._worker()
+        model = type("M", (), {})()
+        sentinel = object()
+        model.encoder = sentinel
+        env = {k: v for k, v in os.environ.items()
+               if k != "MLX_OMARCHY_GPU_STT_FAST_ENCODER"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            worker._install_fast_encoder(model)
+        self.assertIs(model.encoder, sentinel)
+
+    def test_unsupported_model_leaves_reference(self):
+        import os
+        from unittest import mock
+
+        worker = self._worker()
+        enc_mod = self._encoder_module()
+        model = type("M", (), {})()
+        sentinel = object()
+        model.encoder = sentinel
+        with mock.patch.dict(os.environ, {"MLX_OMARCHY_GPU_STT_FAST_ENCODER": "1"}), \
+             mock.patch.object(enc_mod, "supports", return_value=False):
+            worker._install_fast_encoder(model)
+        self.assertIs(model.encoder, sentinel)
+
+
 if __name__ == "__main__":
     unittest.main()
