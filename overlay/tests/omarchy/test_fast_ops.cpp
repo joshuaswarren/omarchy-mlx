@@ -3367,6 +3367,215 @@ TEST_CASE("fused rope refuses beyond the trig argument limit by name") {
       std::string::npos);
 }
 
+// Position-index edge cases. Index 0 is an exact contract on every
+// device: position 0 gives theta = 0, cos = 1, sin = 0, so the rotated
+// dims return the input bits - an off-by-one in position construction
+// rotates row 0 and fails the check. Index 1 is the first rotated step.
+// The top of the served index range is sharpest at the gate's own edge:
+// with scale 1 and base >= 1 the bound (offset + T - 1) * |scale| equals
+// kTrigArgumentLimit exactly at index 500000, the comparison is `>` not
+// `>=`, so 500000 is the last served index and 500001 the first refused
+// one. 40959 is the last index of a 40960-token context, the largest
+// context the shipped decode routes see.
+TEST_CASE("fused rope position-index edges: 0, 1, max context") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+
+  // Index 0 in a T = 4 batch at offset 0: rows 1..3 carry indices
+  // {1, 2, 3} and rotate, so only the index-0 row asserts identity.
+  // Index 1 inside the same call rides the float64 assertions below.
+  Shape shape{1, 1, 4, 16};
+  const int T = shape[shape.size() - 2];
+  const int D = shape.back();
+  for (auto dtype : {float32, float16, bfloat16}) {
+    for (bool traditional : {false, true}) {
+      std::string what = std::string("rope index 0 ") +
+          (traditional ? "traditional" : "interleaved") +
+          (dtype == float32 ? " f32" : (dtype == float16 ? " f16" : " bf16"));
+      array x = astype(rope_input(shape, 191), dtype, stream);
+      array offset = array(0, int32);
+      auto got = fast::rope(
+          x, 16, traditional, 10000.0f, 1.0f, offset, std::nullopt,
+          stream);
+      auto want = composed_rope(
+          x, 16, traditional, 10000.0f, 1.0f, offset, std::nullopt, true,
+          stream);
+      auto got_v = flat(got, stream);
+      auto x_v = flat(reshape(x, {x.size()}), stream);
+      REQUIRE_EQ(got_v.size(), x_v.size());
+      for (size_t row = 0; row < got_v.size() / static_cast<size_t>(D);
+           ++row) {
+        if (static_cast<int>(row % static_cast<size_t>(T)) != 0) {
+          continue;
+        }
+        for (int d = 0; d < D; ++d) {
+          CHECK_MESSAGE(
+              got_v[row * static_cast<size_t>(D) + d] ==
+                  x_v[row * static_cast<size_t>(D) + d],
+              what,
+              " index-0 row element ",
+              row * static_cast<size_t>(D) + d,
+              ": got ",
+              got_v[row * static_cast<size_t>(D) + d],
+              " input ",
+              x_v[row * static_cast<size_t>(D) + d]);
+        }
+      }
+      // Indices {0,1,2,3} inside one call: fused vs composed on the dev
+      // box and both paths against the float64 reference everywhere.
+      // theta runs to index 3 at the top inv_freq.
+      require_rope_close(got, want, stream, what, 3.0);
+      double tolerance =
+          (dtype == float32)
+              ? rope_reference_tolerance_f32(3.0)
+              : (dtype == float16 ? rope_reference_tolerance_f16(3.0)
+                                  : rope_reference_tolerance_bf16(3.0));
+      auto reference = host_rope_reference(
+          flat(x, stream), shape, 16, traditional, {}, 10000.0f, 1.0, 0);
+      require_matches_reference(
+          got, reference, tolerance, stream, what + " fused vs f64");
+      require_matches_reference(
+          want, reference, tolerance, stream, what + " composed vs f64");
+    }
+  }
+
+  // Index 0 and 1 through the decode path (T = 1, scalar offset): the
+  // first token of a generation is an identity write, the second the
+  // first rotated step.
+  Shape decode{1, 1, 1, 16};
+  array xd = astype(rope_input(decode, 193), float16, stream);
+  auto got0 = fast::rope(
+      xd, 16, false, 10000.0f, 1.0f, array(0, int32), std::nullopt,
+      stream);
+  require_bit_equal(got0, xd, stream, "rope decode index 0 identity");
+  auto got1 = fast::rope(
+      xd, 16, false, 10000.0f, 1.0f, array(1, int32), std::nullopt,
+      stream);
+  auto want1 = composed_rope(
+      xd, 16, false, 10000.0f, 1.0f, array(1, int32), std::nullopt, true,
+      stream);
+  require_rope_close(got1, want1, stream, "rope decode index 1", 1.0);
+  require_matches_reference(
+      got1,
+      host_rope_reference(
+          flat(xd, stream), decode, 16, false, {}, 10000.0f, 1.0, 1),
+      rope_reference_tolerance_f16(1.0),
+      stream,
+      "rope decode index 1 fused vs f64");
+
+  // The same index set through the per-batch offset form: {0,1,2,3}
+  // must land on rows {0,1,2,3} respectively.
+  Shape batch{4, 1, 1, 16};
+  array xb = astype(rope_input(batch, 197), float16, stream);
+  const std::vector<int32_t> edge_offsets{0, 1, 2, 3};
+  array offsets = array(edge_offsets.begin(), Shape{4}, int32);
+  auto gotb = fast::rope(
+      xb, 16, false, 10000.0f, 1.0f, offsets, std::nullopt, stream);
+  auto gotb_v = flat(gotb, stream);
+  auto xb_v = flat(reshape(xb, {xb.size()}), stream);
+  for (int d = 0; d < D; ++d) {
+    CHECK_MESSAGE(
+        gotb_v[d] == xb_v[d],
+        "rope batch offset index 0 element ",
+        d,
+        ": got ",
+        gotb_v[d],
+        " input ",
+        xb_v[d]);
+  }
+  for (int b = 0; b < 4; ++b) {
+    Shape stop = xb.shape();
+    stop[0] = b + 1;
+    auto want_b = flat(
+        fast::rope(
+            slice(xb, {b, 0, 0, 0}, stop, stream),
+            16,
+            false,
+            10000.0f,
+            1.0f,
+            array(b, int32),
+            std::nullopt,
+            stream),
+        stream);
+    for (int d = 0; d < D; ++d) {
+      CHECK_MESSAGE(
+          gotb_v[b * D + d] == want_b[d],
+          "rope batch offset index ",
+          b,
+          " element ",
+          d,
+          ": got ",
+          gotb_v[b * D + d],
+          " scalar-call ",
+          want_b[d]);
+    }
+  }
+
+  // max_ctx: the last index of a 40960-token context serves and matches
+  // the float64 reference; the gate's own top edge is index 500000 at
+  // scale 1 - bound == kTrigArgumentLimit serves, bound + 1 refuses.
+  array x_ctx = astype(rope_input(decode, 199), float16, stream);
+  array last_ctx = array(40959, int32);
+  auto got_ctx = fast::rope(
+      x_ctx, 16, false, 10000.0f, 1.0f, last_ctx, std::nullopt, stream);
+  auto want_ctx = composed_rope(
+      x_ctx, 16, false, 10000.0f, 1.0f, last_ctx, std::nullopt, true,
+      stream);
+  require_rope_close(got_ctx, want_ctx, stream, "rope index 40959",
+                     40959.0);
+  require_matches_reference(
+      got_ctx,
+      host_rope_reference(
+          flat(x_ctx, stream), decode, 16, false, {}, 10000.0f, 1.0,
+          40959),
+      rope_reference_tolerance_f16(40959.0),
+      stream,
+      "rope index 40959 fused vs f64");
+
+  array x_top = astype(rope_input(decode, 211), float32, stream);
+  auto got_top = fast::rope(
+      x_top, 16, false, 10000.0f, 1.0f, array(500000, int32),
+      std::nullopt, stream);
+  auto want_top = composed_rope(
+      x_top, 16, false, 10000.0f, 1.0f, array(500000, int32),
+      std::nullopt, true, stream);
+  require_rope_close(
+      got_top, want_top, stream, "rope last served index", 500000.0);
+  auto top_message = caught_message([&] {
+    fast::rope(
+        x_top, 16, false, 10000.0f, 1.0f, array(500001, int32),
+        std::nullopt, stream)
+        .eval();
+  });
+  CHECK(top_message.find("[omarchy] RoPE") != std::string::npos);
+  CHECK(
+      top_message.find("exceeds the trig reduction limit") !=
+      std::string::npos);
+  // The + (T - 1) term of the bound is what crosses the edge, not the
+  // offset alone: offset 499997 with T = 4 tops out at index 500000 and
+  // serves, offset 499998 tops at 500001 and refuses.
+  array x_edge = astype(rope_input(shape, 223), float32, stream);
+  auto inside_message = caught_message([&] {
+    fast::rope(
+        x_edge, 16, false, 10000.0f, 1.0f, array(499997, int32),
+        std::nullopt, stream)
+        .eval();
+  });
+  CHECK(inside_message.find("exceeds the trig reduction limit") ==
+        std::string::npos);
+  auto over_message = caught_message([&] {
+    fast::rope(
+        x_edge, 16, false, 10000.0f, 1.0f, array(499998, int32),
+        std::nullopt, stream)
+        .eval();
+  });
+  CHECK(
+      over_message.find("exceeds the trig reduction limit") !=
+      std::string::npos);
+}
+
 TEST_CASE("rope freqs host read agrees with the nested gate on both legs") {
   if (!compute_available()) {
     return;
