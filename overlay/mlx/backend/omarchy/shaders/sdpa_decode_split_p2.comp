@@ -24,8 +24,12 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer Scratch {
   vec4 values4[];
 } scratch_data;
+// uvec2 elements: one store writes the four bf16 outputs of a lane row.
+// out_base is always a multiple of 4 elements (the output is a fresh
+// allocation at offset 0, out_head is 128 or 256, and the row index t is
+// scaled by 4).
 layout(set = 0, binding = 1, std430) writeonly buffer Output {
-  uint16_t values[];
+  uvec2 values[];
 } output_data;
 #ifdef SDPA_OUTGATE
 layout(set = 0, binding = 2, std430) readonly buffer Gate {
@@ -153,15 +157,18 @@ void main() {
     total += s_acc[l * LANES + t];
   }
   uint out_base = params.output_offset + head * out_head + t * 4u;
+  uvec2 packed;
 #ifdef SDPA_OUTGATE
   uint gate_base = params.out_strides[1] + head * params.out_strides[2] + t * 4u;
-  for (uint d = 0u; d < 4u; ++d) {
-    output_data.values[out_base + d] =
-        apply_outgate(total[d] / denominator, gate_base + d);
-  }
+  packed.x = uint(apply_outgate(total[0] / denominator, gate_base + 0u)) |
+      (uint(apply_outgate(total[1] / denominator, gate_base + 1u)) << 16u);
+  packed.y = uint(apply_outgate(total[2] / denominator, gate_base + 2u)) |
+      (uint(apply_outgate(total[3] / denominator, gate_base + 3u)) << 16u);
 #else
-  for (uint d = 0u; d < 4u; ++d) {
-    output_data.values[out_base + d] = bf16_store(total[d] / denominator);
-  }
+  packed.x = uint(bf16_store(total[0] / denominator)) |
+      (uint(bf16_store(total[1] / denominator)) << 16u);
+  packed.y = uint(bf16_store(total[2] / denominator)) |
+      (uint(bf16_store(total[3] / denominator)) << 16u);
 #endif
+  output_data.values[out_base >> 2u] = packed;
 }

@@ -421,12 +421,12 @@ int main(int argc, char** argv) {
                 << d.count << " max_ulp=" << d.max_ulp << ")\n";
     }
   }
-  // Part-default checks for G14C low-register SwiGLU (R1S8W2) and coalesced
+  // Part-default checks for the low-register SwiGLU (R1S8W2) and coalesced
   // uvec4 ResNorm (R2S16W2).
   {
     if (!mlx::core::omarchy::qmm_swiglu_r1_default("Apple M2 Max (G14C B1)") ||
         !mlx::core::omarchy::qmm_swiglu_r1_default("Apple M1 (G13G B1)") ||
-        mlx::core::omarchy::qmm_swiglu_r1_default("Apple M1 Max (G13C C0)") ||
+        !mlx::core::omarchy::qmm_swiglu_r1_default("Apple M1 Max (G13C C0)") ||
         mlx::core::omarchy::qmm_swiglu_r1_default("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: qmm_swiglu_r1_default part check\n";
       ++failures;
@@ -475,6 +475,7 @@ int main(int argc, char** argv) {
     unsetenv("MLX_OMARCHY_QMM_FAST_ONLY");
     if (!mlx::core::omarchy::qmm_fast_only_default_part("Apple M1 Max (G13C C0)") ||
         !mlx::core::omarchy::qmm_fast_only_default_part("Apple M1 (G13G B1)") ||
+        !mlx::core::omarchy::qmm_fast_only_default_part("Apple M6 (G18G B1)") ||
         mlx::core::omarchy::qmm_fast_only_default_part("Apple M2 Max (G14C B1)") ||
         mlx::core::omarchy::qmm_fast_only_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: qmm_fast_only_default_part part check\n";
@@ -494,6 +495,7 @@ int main(int argc, char** argv) {
     unsetenv("MLX_OMARCHY_G14C_FAST_ONLY");
     if (!mlx::core::omarchy::qmm_g14c_fast_only_default_part("Apple M2 Max (G14C B1)") ||
         !mlx::core::omarchy::qmm_g14c_fast_only_default_part("Apple M1 (G13G B1)") ||
+        !mlx::core::omarchy::qmm_g14c_fast_only_default_part("Apple M6 (G18G B1)") ||
         mlx::core::omarchy::qmm_g14c_fast_only_default_part("Apple M1 Max (G13C C0)") ||
         mlx::core::omarchy::qmm_g14c_fast_only_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: qmm_g14c_fast_only_default_part part check\n";
@@ -553,6 +555,7 @@ int main(int argc, char** argv) {
     if (!mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M1 Max (G13C C0)") ||
         !mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M2 Max (G14C B1)") ||
         !mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M1 (G13G B1)") ||
+        !mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M6 (G18G B1)") ||
         mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: qmm_resnorm_d2560_r2s10_default_part part check\n";
       ++failures;
@@ -770,9 +773,27 @@ int main(int argc, char** argv) {
       ++failures;
     }
     unsetenv("MLX_OMARCHY_MULTI_R2S16");
+    {
+      using mlx::core::omarchy::gdn_recur32_default_mode;
+      const std::string m2 = "Apple M2 Max (G14C B1)";
+      const std::string m1 = "Apple M1 Max (G13C C0)";
+      const std::string m1b = "Apple M1 (G13G B1)";
+      if (gdn_recur32_default_mode(m2, false, false) != 1 ||
+          gdn_recur32_default_mode(m2, true, false) != 0 ||
+          gdn_recur32_default_mode(m2, false, true) != 0 ||
+          gdn_recur32_default_mode(m1, true, false) != 2 ||
+          gdn_recur32_default_mode(m1b, true, false) != 2 ||
+          gdn_recur32_default_mode(m1, false, false) != 0 ||
+          gdn_recur32_default_mode(m1b, false, false) != 0 ||
+          gdn_recur32_default_mode("llvmpipe (LLVM 15.0.6, 256 bits)", false, false) != 0) {
+        std::cout << "FAIL: gdn_recur32_default_mode part check\n";
+        ++failures;
+      }
+    }
     unsetenv("MLX_OMARCHY_SDPA_HD256_FAST");
     if (!mlx::core::omarchy::sdpa_g14c_hd256_fast_default_part("Apple M2 Max (G14C B1)") ||
         mlx::core::omarchy::sdpa_g14c_hd256_fast_default_part("Apple M1 Max (G13C C0)") ||
+        !mlx::core::omarchy::sdpa_g14c_hd256_fast_default_part("Apple M6 (G18G B1)") ||
         mlx::core::omarchy::sdpa_g14c_hd256_fast_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: sdpa_g14c_hd256_fast_default_part part check\n";
       ++failures;
@@ -785,8 +806,9 @@ int main(int argc, char** argv) {
     unsetenv("MLX_OMARCHY_SDPA_HD256_FAST");
     unsetenv("MLX_OMARCHY_PROLOGUE_NORM");
     if (!mlx::core::omarchy::prologue_norm_default_part("Apple M2 Max (G14C B1)") ||
-        mlx::core::omarchy::prologue_norm_default_part("Apple M1 (G13G B1)") ||
+        !mlx::core::omarchy::prologue_norm_default_part("Apple M1 (G13G B1)") ||
         mlx::core::omarchy::prologue_norm_default_part("Apple M1 Max (G13C C0)") ||
+        !mlx::core::omarchy::prologue_norm_default_part("Apple M6 (G18G B1)") ||
         mlx::core::omarchy::prologue_norm_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: prologue_norm_default_part part check\n";
       ++failures;
@@ -1231,8 +1253,15 @@ int main(int argc, char** argv) {
       }
     }
     // G13C large-vocab lm_head R2S16W2FastMidsbB1 (512t, 32 cols/WG, BATCH1)
-    // must be 0-ULP bit-identical to Word R2S8W2Fast.
-    {
+    // must be 0-ULP bit-identical to Word R2S8W2Fast. The scenario binds
+    // ~1 GiB at one storage-buffer binding, so a device whose
+    // maxStorageBufferRange is smaller (lavapipe's 128 MiB) cannot run it —
+    // skip there rather than count a capacity limit as a failure.
+    if (caps.max_storage_buffer_range < (VkDeviceSize)1073741824) {
+      std::cout << "skip: lm_g13c_r2s16_midsb_b1 needs a 1 GiB storage "
+                   "binding, device allows "
+                << caps.max_storage_buffer_range << "\n";
+    } else {
       std::string base = "/tmp/w7p-geom-base.bin";
       std::string other = "/tmp/w7p-geom-other.bin";
       setenv("MLX_OMARCHY_QMM_GEOM", "2x8w2", 1);
