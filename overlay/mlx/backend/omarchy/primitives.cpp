@@ -16684,11 +16684,10 @@ void GatedDeltaUpdate::eval_gpu(
   // the env is the A/B lever and the fp64 tolerance test is the numerics
   // gate. T=1 stays on the decode kernel (decode_shape returns above).
   const char* recur32_env = omarchy::env_str("MLX_OMARCHY_GDN_RECUR32");
-  const bool gdn_g13 =
-      gdn_caps.device_name.find("G13") != std::string::npos;
-  const int gdn_recur32_default =
-      (!omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT_GDN") && has_mask &&
-       gdn_g13) ? 2 : 0;
+  const int gdn_recur32_default = omarchy::gdn_recur32_default_mode(
+      gdn_caps.device_name,
+      has_mask,
+      omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT_GDN"));
   const int gdn_recur32_mode = recur32_env == nullptr
       ? gdn_recur32_default
       : ((recur32_env[0] == '2' && recur32_env[1] == '\0')

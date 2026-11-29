@@ -773,6 +773,27 @@ std::string kernel_limit_heap_warning(
     uint64_t heap_bytes,
     std::optional<uint64_t> kernel_client_limit);
 
+// Default GDN prefill recurrence mode (MLX_OMARCHY_GDN_RECUR32 unset): 0 keeps the chunked coopmat/hoist routes, 1 runs the per-token
+// subgroup recurrence (GatedDeltaPrefillRecur32BF16) for T >= 64, 2 runs it for every T >= 2. Masked prefill takes mode 2 on every G13
+// part. Maskless prefill takes mode 1 on G14C (Apple M2 Max, G14C B1, mesa-1 53ad9af1, 3 interleaved legs each, prefill tokens/s and
+// 64-token decode digest equal to the default on every cell): Qwen3.8-2B pp512 +5.83%, pp2048 +7.04%; Qwen3.5-9B pp512 +4.22%.
+// Not bit-identical to the chunked scan (subgroup reduction trees). Pure.
+inline int gdn_recur32_default_mode(
+    const std::string& device_name,
+    bool has_mask,
+    bool coopmat_gdn_disabled) {
+  if (coopmat_gdn_disabled) {
+    return 0;
+  }
+  if (has_mask && device_name.find("G13") != std::string::npos) {
+    return 2;
+  }
+  if (!has_mask && device_name.find("G14C") != std::string::npos) {
+    return 1;
+  }
+  return 0;
+}
+
 // GatedDeltaUpdate decode on the f32 A_log raw route (Qwen3.5-9B) with Hk != Hv: the parts whose
 // default is the untiled prefetch kernel with native GQA (ComputeKernel::GatedDeltaDecodeBF16PfComposedGqa),
 // because that route was measured bit-equal to the tiled one and faster on them (G14C and G13C:

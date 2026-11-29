@@ -770,6 +770,23 @@ int main(int argc, char** argv) {
       ++failures;
     }
     unsetenv("MLX_OMARCHY_MULTI_R2S16");
+    {
+      using mlx::core::omarchy::gdn_recur32_default_mode;
+      const std::string m2 = "Apple M2 Max (G14C B1)";
+      const std::string m1 = "Apple M1 Max (G13C C0)";
+      const std::string m1b = "Apple M1 (G13G B1)";
+      if (gdn_recur32_default_mode(m2, false, false) != 1 ||
+          gdn_recur32_default_mode(m2, true, false) != 0 ||
+          gdn_recur32_default_mode(m2, false, true) != 0 ||
+          gdn_recur32_default_mode(m1, true, false) != 2 ||
+          gdn_recur32_default_mode(m1b, true, false) != 2 ||
+          gdn_recur32_default_mode(m1, false, false) != 0 ||
+          gdn_recur32_default_mode(m1b, false, false) != 0 ||
+          gdn_recur32_default_mode("llvmpipe (LLVM 15.0.6, 256 bits)", false, false) != 0) {
+        std::cout << "FAIL: gdn_recur32_default_mode part check\n";
+        ++failures;
+      }
+    }
     unsetenv("MLX_OMARCHY_SDPA_HD256_FAST");
     if (!mlx::core::omarchy::sdpa_g14c_hd256_fast_default_part("Apple M2 Max (G14C B1)") ||
         mlx::core::omarchy::sdpa_g14c_hd256_fast_default_part("Apple M1 Max (G13C C0)") ||
