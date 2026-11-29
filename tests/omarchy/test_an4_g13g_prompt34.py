@@ -33,11 +33,12 @@ GOLDEN = GOLDEN_CYCLE * 4
 GOLDEN_SHA256 = hashlib.sha256(str(GOLDEN).encode()).hexdigest()
 POS47 = GOLDEN[46]  # 1887; the broken wheel emits 198 here
 
-HF = Path(os.environ.get("HF_HUB_CACHE", "")) if os.environ.get("HF_HUB_CACHE") \
-    else Path.home() / ".cache" / "huggingface" / "hub"
-MODEL_SNAPSHOT = (
-    "models--mlx-community--Qwen3-4B-Instruct-2507-4bit/snapshots/"
-    "50d427756c6b1b2fe0c0a10f67fbda1fc8e82c1b")
+# The repro model is the rope_theta=1e6 Qwen3-4B 4bit snapshot staged on
+# the lab hosts under coreglass (the current HF snapshot carries
+# rope_theta=5e6, produces a different stream, and does not hit the
+# near-tie — it is not a valid substitute, so it is not a fallback).
+# Order: explicit env, then the lab staging.
+REPRO_MODEL = Path.home() / ".local/share/coreglass/models/qwen3-4b-4bit"
 
 DECODE = (
     "import sys, mlx.core as mx\n"
@@ -76,13 +77,8 @@ def _model_dir():
     env = os.environ.get("MLX_OMARCHY_AN4_MODEL_DIR")
     if env and Path(env, "config.json").is_file():
         return env
-    snap = HF / MODEL_SNAPSHOT
-    if (snap / "config.json").is_file():
-        return str(snap)
-    for cand in HF.glob(MODEL_SNAPSHOT.split("/snapshots")[0] +
-                        "/snapshots/*"):
-        if (cand / "config.json").is_file():
-            return str(cand)
+    if (REPRO_MODEL / "config.json").is_file():
+        return str(REPRO_MODEL)
     return None
 
 
@@ -93,7 +89,8 @@ class An4Prompt34Tests(unittest.TestCase):
             self.skipTest(f"AN-4 pin is G13G-scoped; this GPU is {family}")
         model_dir = _model_dir()
         if model_dir is None:
-            self.skipTest("Qwen3-4B-Instruct-2507-4bit snapshot not cached")
+            self.skipTest("AN-4 repro model (rope_theta=1e6 Qwen3-4B 4bit) "
+                          "not staged; set MLX_OMARCHY_AN4_MODEL_DIR")
         env = {k: v for k, v in os.environ.items()
                if not k.startswith("MLX_OMARCHY_")}
         r = subprocess.run(
