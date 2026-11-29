@@ -38,6 +38,25 @@ inline VkDeviceSize tracked_range_end(VkDeviceSize offset, VkDeviceSize size) {
   return end < offset ? UINT64_MAX : end;
 }
 
+// True once this thread begins TLS teardown. The sentinel in
+// get_command_encoders() is constructed after the per-thread encoder table,
+// so it destructs first and raises this flag: a thread-local encoder's
+// destructor then must not synchronize()/commit() — the recorded batch can
+// reference state TLS teardown already released (observed: SIGSEGV in
+// __memcmpeq inside commit() under __call_tls_dtors on a worker thread's
+// exit). Submitted work drains at vkDestroyDevice; uncommitted recording
+// belongs to a dead thread anyway.
+bool& encoder_thread_exiting() {
+  static thread_local bool exiting = false;
+  return exiting;
+}
+
+struct EncoderExitSentinel {
+  ~EncoderExitSentinel() {
+    encoder_thread_exiting() = true;
+  }
+};
+
 // The byte window a binding contributes to the dependency tracker: the
 // view's own span when binding(array) narrowed it, else the bound
 // descriptor range.
@@ -208,7 +227,10 @@ bool CommandEncoder::compute_barrier() {
     const int setting = std::getenv("MLX_OMARCHY_COMPUTE_BARRIER") == nullptr
         ? -1
         : (env_flag("MLX_OMARCHY_COMPUTE_BARRIER") ? 1 : 0);
-    return select_compute_barrier(omarchy::device().physical_type(), setting);
+    return select_compute_barrier(
+        omarchy::device().capabilities().device_name,
+        omarchy::device().physical_type(),
+        setting);
   }();
   return on;
 }
@@ -309,7 +331,7 @@ CommandEncoder::~CommandEncoder() {
   // teardown SIGSEGV, pure-virtual aborts, and Khronos-validation-layer
   // crashes after a watchdog throw. The pools are children of the
   // VkDevice; vkDestroyDevice releases them with it.
-  if (!runtime_alive()) {
+  if (!runtime_alive() || encoder_thread_exiting()) {
     return;
   }
   try {
@@ -2105,6 +2127,10 @@ std::unordered_map<int, std::shared_ptr<CommandEncoder>>&
 get_command_encoders() {
   static thread_local std::unordered_map<int, std::shared_ptr<CommandEncoder>>
       encoders;
+  // Constructed after `encoders` so it destructs FIRST at thread exit: the
+  // flag it raises tells encoder destructors to skip synchronize()/commit().
+  static thread_local EncoderExitSentinel exit_sentinel;
+  (void)exit_sentinel;
   return encoders;
 }
 
