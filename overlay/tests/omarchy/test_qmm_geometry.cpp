@@ -552,7 +552,7 @@ int main(int argc, char** argv) {
     unsetenv("MLX_OMARCHY_RESNORM_D2560_R2S10");
     if (!mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M1 Max (G13C C0)") ||
         !mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M2 Max (G14C B1)") ||
-        mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M1 (G13G B1)") ||
+        !mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M1 (G13G B1)") ||
         mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: qmm_resnorm_d2560_r2s10_default_part part check\n";
       ++failures;
@@ -588,6 +588,70 @@ int main(int argc, char** argv) {
       ++failures;
     }
     unsetenv("MLX_OMARCHY_RESNORM_D2560_R2S20");
+    unsetenv("MLX_OMARCHY_RESNORM_D2560_R2S19");
+    if (mlx::core::omarchy::qmm_resnorm_d2560_r2s19_up_default_part("Apple M1 Max (G13C C0)") ||
+        !mlx::core::omarchy::qmm_resnorm_d2560_r2s19_up_default_part("Apple M2 Max (G14C B1)") ||
+        mlx::core::omarchy::qmm_resnorm_d2560_r2s19_up_default_part("Apple M1 (G13G B1)") ||
+        mlx::core::omarchy::qmm_resnorm_d2560_r2s19_up_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
+      std::cout << "FAIL: qmm_resnorm_d2560_r2s19_up_default_part part check\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_RESNORM_D2560_R2S19", "0", 1);
+    if (mlx::core::omarchy::qmm_resnorm_d2560_r2s19_up_default_part("Apple M2 Max (G14C B1)")) {
+      std::cout << "FAIL: qmm_resnorm_d2560_r2s19_up_default_part =0 override\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_RESNORM_D2560_R2S19", "1", 1);
+    if (!mlx::core::omarchy::qmm_resnorm_d2560_r2s19_up_default_part("Apple M1 Max (G13C C0)")) {
+      std::cout << "FAIL: qmm_resnorm_d2560_r2s19_up_default_part =1 override\n";
+      ++failures;
+    }
+    unsetenv("MLX_OMARCHY_RESNORM_D2560_R2S19");
+    unsetenv("MLX_OMARCHY_MULTI_3M_R2S31");
+    if (mlx::core::omarchy::qmm_g14c_multi_3m_r2s31_default_part("Apple M1 Max (G13C C0)", 6144u) ||
+        !mlx::core::omarchy::qmm_g14c_multi_3m_r2s31_default_part("Apple M2 Max (G14C B1)", 6144u) ||
+        mlx::core::omarchy::qmm_g14c_multi_3m_r2s31_default_part("Apple M2 Max (G14C B1)", 10240u) ||
+        mlx::core::omarchy::qmm_g14c_multi_3m_r2s31_default_part("Apple M1 (G13G B1)", 6144u)) {
+      std::cout << "FAIL: qmm_g14c_multi_3m_r2s31_default_part part check\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_MULTI_3M_R2S31", "0", 1);
+    if (mlx::core::omarchy::qmm_g14c_multi_3m_r2s31_default_part("Apple M2 Max (G14C B1)", 6144u)) {
+      std::cout << "FAIL: qmm_g14c_multi_3m_r2s31_default_part =0 override\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_MULTI_3M_R2S31", "1", 1);
+    if (!mlx::core::omarchy::qmm_g14c_multi_3m_r2s31_default_part("Apple M1 Max (G13C C0)", 6144u)) {
+      std::cout << "FAIL: qmm_g14c_multi_3m_r2s31_default_part =1 override\n";
+      ++failures;
+    }
+    unsetenv("MLX_OMARCHY_MULTI_3M_R2S31");
+    unsetenv("MLX_OMARCHY_RESNORM_D4096_R2S31");
+    if (mlx::core::omarchy::qmm_g14c_resnorm_d4096_r2s31_t512_default_part("Apple M1 Max (G13C C0)") ||
+        !mlx::core::omarchy::qmm_g14c_resnorm_d4096_r2s31_t512_default_part("Apple M2 Max (G14C B1)") ||
+        mlx::core::omarchy::qmm_g14c_resnorm_d4096_r2s31_t512_default_part("Apple M1 (G13G B1)")) {
+      std::cout << "FAIL: qmm_g14c_resnorm_d4096_r2s31_t512_default_part part check\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_RESNORM_D4096_R2S31", "0", 1);
+    if (mlx::core::omarchy::qmm_g14c_resnorm_d4096_r2s31_t512_default_part("Apple M2 Max (G14C B1)")) {
+      std::cout << "FAIL: qmm_g14c_resnorm_d4096_r2s31_t512_default_part =0 override\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_RESNORM_D4096_R2S31", "1", 1);
+    if (!mlx::core::omarchy::qmm_g14c_resnorm_d4096_r2s31_t512_default_part("Apple M1 Max (G13C C0)")) {
+      std::cout << "FAIL: qmm_g14c_resnorm_d4096_r2s31_t512_default_part =1 override\n";
+      ++failures;
+    }
+    unsetenv("MLX_OMARCHY_RESNORM_D4096_R2S31");
+    if (mlx::core::omarchy::qmm_resnorm_d2560_r2s19_groups(2560u) != 68u ||
+        mlx::core::omarchy::qmm_r2s31_groups(4096u) != 67u ||
+        mlx::core::omarchy::qmm_r2s31_groups(1024u) != 17u ||
+        (mlx::core::omarchy::qmm_r2s31_groups(4096u) +
+         2u * mlx::core::omarchy::qmm_r2s31_groups(1024u)) != 101u) {
+      std::cout << "FAIL: G14C wave-packed group count arithmetic\n";
+      ++failures;
+    }
     unsetenv("MLX_OMARCHY_MULTI_3M_R2S32");
     if (!mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M1 Max (G13C C0)", 6144u) ||
         !mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M1 Max (G13C C0)", 10240u) ||

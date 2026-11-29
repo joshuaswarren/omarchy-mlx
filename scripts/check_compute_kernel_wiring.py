@@ -33,12 +33,22 @@ Usage:
   check_compute_kernel_wiring.py [repo_root]     (default: scripts/..)
 Exit: 0 consistent, 1 inconsistent / unreadable inputs (fail-closed).
 """
+import errno
+import os
 import re
+import stat
 import sys
 from pathlib import Path
 
 SENTINELS = {"Custom", "Count"}
 SOURCE_SUFFIXES = {".cpp", ".cc", ".cu", ".h", ".hpp"}
+MAX_SOURCE_BYTES = 16 << 20  # 16 MiB
+_READ_CHUNK = 1 << 20
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_NOCTTY = getattr(os, "O_NOCTTY", 0)
 
 ENUM_RE = re.compile(r"enum class ComputeKernel : uint16_t \{(.*?)\n\};", re.S)
 ENUM_VALUE_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9]*)\s*(?:=[^,]+)?,", re.M)
@@ -55,6 +65,127 @@ def die(msg):
     sys.exit(1)
 
 
+def _validate_max_bytes(max_bytes):
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative int: %r" % (max_bytes,))
+
+
+def _validate_path(path, kind):
+    try:
+        raw_path = os.fspath(path)
+    except TypeError as exc:
+        raise ValueError("invalid %s: %r (%s)" % (kind, path, exc)) from exc
+    if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
+        raise ValueError("invalid %s: %r" % (kind, path))
+    return raw_path
+
+
+def _wrap_os_error(action, label, exc):
+    detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+    msg = "%s %s: %s" % (action, label, detail)
+    if isinstance(exc, OSError) and exc.errno is not None:
+        return OSError(exc.errno, msg)
+    return OSError(msg)
+
+
+def _read_regular_bytes(path, max_bytes=MAX_SOURCE_BYTES, *, dir_fd=None,
+                        display_path=None):
+    """Read a regular file up to max_bytes without blocking on FIFOs.
+
+    Follows symlinks so symlinked regular source files load normally; symlinks
+    to FIFOs, devices, or directories (as well as dangling or looping symlinks)
+    fail closed after open/fstat without blocking.
+    """
+    _validate_max_bytes(max_bytes)
+    raw_path = _validate_path(path, "input path")
+    label = display_path if display_path is not None else raw_path
+    flags = os.O_RDONLY | _O_NONBLOCK | _O_CLOEXEC | _O_NOCTTY
+    try:
+        fd = os.open(raw_path, flags, dir_fd=dir_fd)
+    except (OSError, ValueError) as exc:
+        raise _wrap_os_error("cannot read", label, exc) from exc
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            raise _wrap_os_error("cannot read", label, exc) from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("refusing non-regular file: %s" % label)
+        if st.st_size > max_bytes:
+            raise ValueError("file exceeds %d bytes: %s" % (max_bytes, label))
+        parts = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            want = min(_READ_CHUNK, limit - total)
+            try:
+                chunk = os.read(fd, want)
+            except OSError as exc:
+                raise _wrap_os_error("cannot read", label, exc) from exc
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("file exceeds %d bytes: %s" % (max_bytes, label))
+            parts.append(chunk)
+        return b"".join(parts)
+    finally:
+        os.close(fd)
+
+
+def _read_regular_text(path, max_bytes=MAX_SOURCE_BYTES, *, dir_fd=None,
+                       display_path=None):
+    """Read a regular UTF-8-with-replacement text file up to max_bytes."""
+    raw = _read_regular_bytes(
+        path, max_bytes=max_bytes, dir_fd=dir_fd, display_path=display_path,
+    )
+    text = raw.decode("utf-8", errors="replace")
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text
+
+
+def _read_required_source(path, max_bytes=MAX_SOURCE_BYTES):
+    try:
+        return _read_regular_text(path, max_bytes=max_bytes)
+    except FileNotFoundError:
+        die("missing %s" % path)
+    except OSError as exc:
+        die(exc.strerror or str(exc))
+    except ValueError as exc:
+        die(str(exc))
+
+
+def _open_directory(path, *, follow_symlinks):
+    try:
+        raw_path = _validate_path(path, "directory path")
+    except ValueError as exc:
+        die(str(exc))
+    flags = os.O_RDONLY | _O_DIRECTORY | _O_NONBLOCK | _O_CLOEXEC | _O_NOCTTY
+    if not follow_symlinks:
+        flags |= _O_NOFOLLOW
+    try:
+        fd = os.open(raw_path, flags)
+    except FileNotFoundError:
+        die("missing %s" % path)
+    except NotADirectoryError:
+        die("not a directory: %s" % path)
+    except (OSError, ValueError) as exc:
+        detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+        die("cannot traverse %s: %s" % (path, detail))
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            die("cannot traverse %s: %s" % (path, exc.strerror or exc))
+        if not stat.S_ISDIR(st.st_mode):
+            die("not a directory: %s" % path)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def parse_declared(header_text):
     m = ENUM_RE.search(header_text)
     if not m:
@@ -62,17 +193,97 @@ def parse_declared(header_text):
     return set(ENUM_VALUE_RE.findall(m.group(1)))
 
 
-def parse_references(overlay_root):
-    refs = {}
-    for path in sorted(overlay_root.rglob("*")):
-        if path.suffix not in SOURCE_SUFFIXES or not path.is_file():
-            continue
-        for lineno, line in enumerate(
-            path.read_text(errors="replace").splitlines(), 1
-        ):
-            for value in REF_RE.findall(line):
-                refs.setdefault(value, []).append("%s:%d" % (path, lineno))
-    return refs
+def parse_references(overlay_root, max_bytes=MAX_SOURCE_BYTES):
+    """Walk overlay_root fail-closed and collect ComputeKernel:: references.
+
+    Traverses real directories iteratively (at most one directory descriptor
+    open at a time), failing closed on unreadable or unsearchable directories,
+    symlinked directories, symlink loops, unreadable/dangling/non-regular
+    source files, and source files exceeding max_bytes. Symlinks to regular
+    source files are followed and checked; dangling Emacs lock symlinks
+    ('.#*') and non-source entries (other than symlinked directories, symlink
+    loops, or symlinks whose target metadata cannot be inspected) are ignored.
+    """
+    _validate_max_bytes(max_bytes)
+    try:
+        root_path = Path(_validate_path(overlay_root, "directory path"))
+    except ValueError as exc:
+        die(str(exc))
+
+    raw_refs = {}
+    stack = [(root_path, True)]  # (dir_path, follow_symlinks_for_this_dir)
+    while stack:
+        current_dir, follow_dir = stack.pop()
+        dir_fd = _open_directory(current_dir, follow_symlinks=follow_dir)
+        subdirs = []
+        try:
+            # Verify search ('x') permission even on empty directories.
+            try:
+                os.stat(".", dir_fd=dir_fd)
+                names = sorted(os.listdir(dir_fd))
+            except OSError as exc:
+                die("cannot traverse %s: %s" % (current_dir, exc.strerror or exc))
+
+            for name in names:
+                entry_path = current_dir / name
+                try:
+                    lst = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except OSError as exc:
+                    die("cannot inspect %s: %s" % (entry_path, exc.strerror or exc))
+
+                mode = lst.st_mode
+                if stat.S_ISDIR(mode):
+                    subdirs.append(entry_path)
+                    continue
+
+                if stat.S_ISLNK(mode) and name.startswith(".#"):
+                    try:
+                        os.stat(name, dir_fd=dir_fd, follow_symlinks=True)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        pass
+
+                if stat.S_ISLNK(mode) and entry_path.suffix not in SOURCE_SUFFIXES:
+                    try:
+                        target_st = os.stat(name, dir_fd=dir_fd, follow_symlinks=True)
+                    except OSError as exc:
+                        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                            continue
+                        die("cannot inspect %s: %s" % (entry_path, exc.strerror or exc))
+                    if stat.S_ISDIR(target_st.st_mode):
+                        die("refusing symlinked directory: %s" % entry_path)
+                    continue
+
+                if entry_path.suffix not in SOURCE_SUFFIXES:
+                    continue
+
+                if not stat.S_ISLNK(mode) and not stat.S_ISREG(mode):
+                    die("refusing non-regular file: %s" % entry_path)
+
+                try:
+                    text = _read_regular_text(
+                        name,
+                        max_bytes=max_bytes,
+                        dir_fd=dir_fd,
+                        display_path=entry_path,
+                    )
+                except OSError as exc:
+                    die(exc.strerror or str(exc))
+                except ValueError as exc:
+                    die(str(exc))
+                for lineno, line in enumerate(text.splitlines(), 1):
+                    for value in REF_RE.findall(line):
+                        raw_refs.setdefault(value, []).append((entry_path, lineno))
+        finally:
+            os.close(dir_fd)
+
+        for subdir in reversed(subdirs):
+            stack.append((subdir, False))
+    return {
+        value: ["%s:%d" % (path, lineno) for path, lineno in sorted(locs)]
+        for value, locs in raw_refs.items()
+    }
 
 
 def parse_switch(cpp_text):
@@ -115,16 +326,21 @@ def parse_shader_targets(cmake_text):
 
 
 def main():
-    root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
+    if len(sys.argv) > 1:
+        raw_root = sys.argv[1]
+        if not raw_root or "\x00" in raw_root:
+            die("invalid repo root: %r" % (raw_root,))
+        root = Path(raw_root)
+    else:
+        root = Path(__file__).resolve().parent.parent
     omarchy = root / "overlay" / "mlx" / "backend" / "omarchy"
-    for path in (omarchy / "compute.h", omarchy / "compute.cpp",
-                 omarchy / "CMakeLists.txt"):
-        if not path.is_file():
-            die("missing %s" % path)
-    declared = parse_declared((omarchy / "compute.h").read_text(errors="replace"))
+    header_text = _read_required_source(omarchy / "compute.h")
+    cpp_text = _read_required_source(omarchy / "compute.cpp")
+    cmake_text = _read_required_source(omarchy / "CMakeLists.txt")
+    declared = parse_declared(header_text)
     refs = parse_references(root / "overlay")
-    covered, break_only = parse_switch((omarchy / "compute.cpp").read_text(errors="replace"))
-    targets = parse_shader_targets((omarchy / "CMakeLists.txt").read_text(errors="replace"))
+    covered, break_only = parse_switch(cpp_text)
+    targets = parse_shader_targets(cmake_text)
 
     failures = []
 

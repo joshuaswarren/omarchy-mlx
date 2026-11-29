@@ -268,6 +268,7 @@
 #include "fast_rope_norm_apple_bf16.h"
 #include "fast_rope_norm_pair_bf16.h"
 #include "fast_rope_norm_pair_apple_bf16.h"
+#include "fast_rope_norm_pair_bf16_w64.h"
 #include "fast_rope_norm_bf16_w128.h"
 #include "fast_rope_norm_apple_bf16_w128.h"
 
@@ -341,6 +342,7 @@
 #include "qmm_vec_q4_resnorm_bf16_r2s8w2_vec_fast.h"
 #include "qmm_vec_q4_resnorm_bf16_r2s10w2_vec_fast.h"
 #include "qmm_vec_q4_resnorm_bf16_r2s20w2_vec_up_fast.h"
+#include "qmm_vec_q4_resnorm_bf16_r2s19w2_vec_up_fast.h"
 #include "qmm_vec_q4_outgate_resnorm_bf16.h"
 #include "qmm_vec_q4_outgate_resnorm_bf16_r2s8w2.h"
 #include "qmm_vec_q4_multi_token4_subgroup_bf16.h"
@@ -380,6 +382,7 @@
 #include "sdpa_decode_split_p1v_g8.h"
 #include "sdpa_decode_split_p2.h"
 #include "sdpa_decode_split_p1v_bk64.h"
+#include "sdpa_decode_split_p1v_bk64_qrope.h"
 #include "sdpa_decode_split_p1m_g4.h"
 #include "sdpa_decode_split_p2_bk64.h"
 #include "sdpa_decode_split_p1_hd256_g1.h"
@@ -714,6 +717,7 @@
 #include "fast_rms_norm_f16.h"
 #include "fast_rms_norm_bf16.h"
 #include "fast_rms_norm_apple_bf16.h"
+#include "fast_rms_norm_apple_bf16_wg128.h"
 #include "fast_add_norm_apple_bf16.h"
 #include "fast_layer_norm_f32.h"
 #include "fast_layer_norm_f16.h"
@@ -803,6 +807,8 @@
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s16w2_up_fast.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s16w2_up_fast_3m.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s32w2_up_fast_3m.h"
+#include "qmm_vec_q4_multi_subgroup_bf16_r2s31w2_up_fast_3m.h"
+#include "qmm_vec_q4_resnorm_vec4_bf16_r2s31w2_fast_d4096_t512.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s15w2_up_fast_4m.h"
 #include "qmm_vec_q4_swiglu_bf16_r2s19w2_fast.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s16w2_fast.h"
@@ -1386,6 +1392,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {fast_rms_norm_bf16, fast_rms_norm_bf16_size};
     case ComputeKernel::FastRmsNormAppleBF16:
       return {fast_rms_norm_apple_bf16, fast_rms_norm_apple_bf16_size};
+    case ComputeKernel::FastRmsNormAppleBF16WG128:
+      return {fast_rms_norm_apple_bf16_wg128, fast_rms_norm_apple_bf16_wg128_size};
     case ComputeKernel::FastLayerNormF32:
       return {fast_layer_norm_f32, fast_layer_norm_f32_size};
     case ComputeKernel::FastLayerNormF16:
@@ -1509,6 +1517,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::FastRopeNormPairAppleBF16:
       return {fast_rope_norm_pair_apple_bf16,
               fast_rope_norm_pair_apple_bf16_size};
+    case ComputeKernel::FastRopeNormPairBF16W64:
+      return {fast_rope_norm_pair_bf16_w64, fast_rope_norm_pair_bf16_w64_size};
     case ComputeKernel::SdpaDecodeOnlineSg32BF16Hd128:
       return {sdpa_decode_online_sg32_bf16_hd128,
               sdpa_decode_online_sg32_bf16_hd128_size};
@@ -2146,6 +2156,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {sdpa_decode_split_p2, sdpa_decode_split_p2_size};
     case ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128:
       return {sdpa_decode_split_p1v_bk64, sdpa_decode_split_p1v_bk64_size};
+    case ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope:
+      return {sdpa_decode_split_p1v_bk64_qrope, sdpa_decode_split_p1v_bk64_qrope_size};
     case ComputeKernel::SdpaDecodeSplitP2Bk64BF16Hd128:
       return {sdpa_decode_split_p2_bk64, sdpa_decode_split_p2_bk64_size};
     case ComputeKernel::SdpaDecodeSplitP1MR4BF16Hd128:
@@ -2565,6 +2577,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_resnorm_bf16_r2s20w2_vec_up_fast,
           qmm_vec_q4_resnorm_bf16_r2s20w2_vec_up_fast_size};
+    case ComputeKernel::QmmVecQ4ResNormBF16R2S19W2VecUpFast:
+      return {
+          qmm_vec_q4_resnorm_bf16_r2s19w2_vec_up_fast,
+          qmm_vec_q4_resnorm_bf16_r2s19w2_vec_up_fast_size};
     case ComputeKernel::QmmVecQ4OutgateResNormBF16R2S8W2:
       return {
           qmm_vec_q4_outgate_resnorm_bf16_r2s8w2,
@@ -2712,6 +2728,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_multi_subgroup_bf16_r2s32w2_up_fast_3m,
           qmm_vec_q4_multi_subgroup_bf16_r2s32w2_up_fast_3m_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M:
+      return {
+          qmm_vec_q4_multi_subgroup_bf16_r2s31w2_up_fast_3m,
+          qmm_vec_q4_multi_subgroup_bf16_r2s31w2_up_fast_3m_size};
+    case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S31W2FastD4096T512:
+      return {
+          qmm_vec_q4_resnorm_vec4_bf16_r2s31w2_fast_d4096_t512,
+          qmm_vec_q4_resnorm_vec4_bf16_r2s31w2_fast_d4096_t512_size};
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M:
       return {
           qmm_vec_q4_multi_subgroup_bf16_r2s15w2_up_fast_4m,
@@ -2865,6 +2889,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSplitP1VR4BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitP1VR8BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope:
     case ComputeKernel::SdpaDecodeSplitP1MR4BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitP1R1BF16Hd256:
     case ComputeKernel::SdpaDecodeSplitP1R2BF16Hd256:
@@ -2909,6 +2934,9 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::MatmulDirectBF16C16Nt:
     case ComputeKernel::MatmulDirectBF16C16Tn:
     case ComputeKernel::MatmulDirectBF16C16Tt:
+    // 128-lane Apple RMSNorm variant (NORM_WG=128): four 32-lane
+    // subgroups, same reduction tree as the 256-lane build.
+    case ComputeKernel::FastRmsNormAppleBF16WG128:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and
@@ -2985,9 +3013,16 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast:
       return 320u;
 
-    // 640-lane workgroups (SLOTS_PER_GROUP=20).
+    // 608/640-lane workgroups (SLOTS_PER_GROUP=19/20).
+    case ComputeKernel::QmmVecQ4ResNormBF16R2S19W2VecUpFast:
+      return 608u;
     case ComputeKernel::QmmVecQ4ResNormBF16R2S20W2VecUpFast:
       return 640u;
+
+    // 992-lane workgroups (SLOTS_PER_GROUP=31).
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M:
+    case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S31W2FastD4096T512:
+      return 992u;
 
     // 512-lane workgroups (SLOTS_PER_GROUP=16).
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16:
