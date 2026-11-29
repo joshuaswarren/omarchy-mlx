@@ -97,6 +97,7 @@ int main() {
   // 3. Wider 2x16 Qmm workgroup selection.
   QmmWideCaps rtx_caps{32u, VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, 1024u, 1024u};
   QmmWideCaps narrow_wg{32u, VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, 256u, 1024u};
+  QmmWideCaps wg255{32u, VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, 255u, 1024u};
   QmmWideCaps narrow_x{32u, VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, 1024u, 256u};
   QmmWideCaps sg16{16u, VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, 1024u, 1024u};
   QmmWideCaps no_arith{32u, VK_SUBGROUP_FEATURE_BASIC_BIT, 1024u, 1024u};
@@ -201,7 +202,8 @@ int main() {
         {"Apple G14C", "Apple M2 Max (G14C C0)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false, "2x8w2"},
         {"Apple G18G", "Apple M6 (G18G B1)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false, "2x8w2"},
         {"llvmpipe", "llvmpipe (LLVM 19.1.7, 256 bits)", VK_PHYSICAL_DEVICE_TYPE_CPU, rtx_caps, false, "2x16"},
-        {"narrow wg", "Apple M6 (G18G B1)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, narrow_wg, false, "2x4"},
+        {"narrow wg", "Apple M6 (G18G B1)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, narrow_wg, false, "2x8w2"},
+        {"wg255 apple", "Apple M6 (G18G B1)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, wg255, false, "2x4"},
     };
     for (const auto& c : cases) {
       std::string got = select_default_qmm_geometry_name(c.name, c.type, c.caps, c.vram);
