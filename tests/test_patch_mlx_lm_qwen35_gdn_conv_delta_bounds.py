@@ -969,6 +969,17 @@ class PatchFileAndCliTests(unittest.TestCase):
             self.assertIn("already patched:", buf3.getvalue())
             mock_write.assert_not_called()
 
+            # Identity replacement (no-op mutation) also skips write and preserves inode
+            before_st = f.stat()
+            with mock.patch.object(MOD, "_write_text_atomic_at") as mock_write:
+                buf4 = io.StringIO()
+                with contextlib.redirect_stdout(buf4):
+                    MOD.patch_file(str(f), [("beta = 20", "beta = 20")], "ABSENT_MARKER")
+            self.assertIn("already patched:", buf4.getvalue())
+            mock_write.assert_not_called()
+            after_st = f.stat()
+            self.assertEqual(before_st.st_ino, after_st.st_ino)
+
             # Refuses empty pairs, empty old (even on empty file where "".count("") == 1),
             # missing old, symlink, and invalid paths
             empty_file = root / "empty.py"

@@ -601,6 +601,9 @@ def patch_file(
                     "unrecognized content in " + raw_path + "; refusing to patch"
                 )
             updated = updated.replace(old, new, 1)
+        if updated == text:
+            print("already patched:", raw_path)
+            return
         _write_text_atomic_at(
             dir_fd, base, updated, display_path=raw_path
         )
