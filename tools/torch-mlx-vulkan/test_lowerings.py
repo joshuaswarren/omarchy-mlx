@@ -6010,6 +6010,8 @@ if __name__ == "__main__":
     test_forward_losses()
     test_activation_forwards()
     test_comparison_bitwise_extras()
+    test_fold_unfold()
+    test_def_binding_identity()
     print("ALL PASS")
 
 def test_specials_hard():
