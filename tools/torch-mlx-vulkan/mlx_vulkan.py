@@ -2014,6 +2014,40 @@ def _nanquantile(a, q, interpolation: str = "linear"):
     compressed = mx.take_along_axis(x, order[:n_keep], axis=0)
     return _quantile(compressed, q, interpolation=interpolation)
 
+
+def _cum_scan_extremum(a, dim, scan, is_max):
+    """Shared core for aten.cummax/cummin: torch returns (values, indices)
+    where indices give the position where the running extremum was last
+    achieved - ties adopt the LATEST position and each NaN adopts once,
+    then blocks every later finite value (mx's scans carry the same
+    sticky-NaN values)."""
+    a = _mx(a)
+    dim = (dim if dim is not None else -1) % a.ndim
+    vals = scan(a, dim)
+    excl = scan(a, dim, inclusive=False)
+    better = (a >= excl) if is_max else (a <= excl)
+    if mx.issubdtype(a.dtype, mx.floating):
+        better = better | mx.isnan(a)
+    shape = [1] * a.ndim
+    shape[dim] = a.shape[dim]
+    pos = mx.broadcast_to(
+        mx.arange(a.shape[dim], dtype=mx.int32).reshape(shape), a.shape)
+    marked = mx.where(better | (pos == 0), pos,
+                      mx.full(a.shape, -1, mx.int32))
+    idx = mx.cummax(marked, dim)
+    return (vals, idx.astype(mx.int64))
+
+
+def _cummax(a, dim, **k):
+    """aten.cummax: (running max, position where it was last achieved)."""
+    return _cum_scan_extremum(a, dim, mx.cummax, True)
+
+
+def _cummin(a, dim, **k):
+    """aten.cummin: (running min, position where it was last achieved)."""
+    return _cum_scan_extremum(a, dim, mx.cummin, False)
+
+
 def _trace(a):
     """aten.trace parity: sum of the main-diagonal via the batched diagonal."""
     x = _mx(a)
@@ -2670,6 +2704,15 @@ def _cumsum(a, dim, dtype=None):
             return _raise(f"cumsum dtype {dtype}")
         a = a.astype(_MX_DT[dtype])
     return mx.cumsum(a, axis=dim)
+
+def _cumprod(a, dim, dtype=None):
+    # aten.cumprod(x, dim, dtype=): same cast-before-op contract as cumsum.
+    a = _mx(a)
+    if dtype is not None:
+        if dtype not in _MX_DT:
+            return _raise(f"cumprod dtype {dtype}")
+        a = a.astype(_MX_DT[dtype])
+    return mx.cumprod(a, axis=dim)
 
 def _arange(*a, **k):
     # torch.arange(end) | (start, end[, step]); dynamo may pass everything
@@ -4306,18 +4349,6 @@ def _aminmax(a, dim=None, keepdim=False):
     return (mx.min(a, axis=dim, keepdims=keepdim),
             mx.max(a, axis=dim, keepdims=keepdim))
 
-def _cummaxmin(a, dim, which):
-    # indices = last j <= i where a[j] equals the running extreme (ties go late)
-    a = _mx(a)
-    am = mx.moveaxis(a, dim, -1)
-    n = am.shape[-1]
-    v = mx.cummax(am, axis=-1) if which == "max" else mx.cummin(am, axis=-1)
-    j = mx.arange(n)
-    le = j[None, :] <= j[:, None]                      # (i, j)
-    eq = (am[..., None, :] == v[..., :, None]) & le
-    idx = mx.max(mx.where(eq, j[None, :], -1), axis=-1)
-    return (mx.moveaxis(v, -1, dim),
-            mx.moveaxis(idx, -1, dim).astype(mx.int64))
 
 def _searchsorted(seq, self_, out_int32=False, right=False, side=None, sorter=None):
     seq, v = _mx(seq), _mx(self_)
@@ -7239,13 +7270,13 @@ _FUNC_SPECS = {
     "nanmedian": _nanmedian,
     "nanmedian.dim": _nanmedian,
     "aminmax": _aminmax,
-    "cummax": lambda a, dim: _cummaxmin(a, dim, "max"),
-    "cummin": lambda a, dim: _cummaxmin(a, dim, "min"),
-    "cumprod": lambda a, dim, dtype=None: mx.cumprod(_mx(a), axis=dim),
     "searchsorted": _searchsorted,
     "bucketize": _bucketize,
     "unique_consecutive": _unique_consecutive,
     "cumsum": _cumsum,
+    "cumprod": _cumprod,
+    "cummax": _cummax,
+    "cummin": _cummin,
     "affine_grid_generator": _affine_grid,
     "grid_sampler_2d": _grid_sampler,
     "grid_sampler_3d": _grid_sampler,
