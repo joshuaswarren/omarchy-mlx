@@ -296,11 +296,14 @@ def _roll(a, shifts, dims=None, **k):
     x = _mx(a)
     n = x.ndim
     if dims is None:
-        # torch requires scalar shifts when dims is None and refuses a
-        # tuple ("shifts and dimensions must align"); match that refusal
+        # torch flattens when dims is None and takes a scalar or a
+        # one-element shifts tuple; a longer tuple is refused ("shifts
+        # and dimensions must align") - match that refusal
         if isinstance(shifts, (list, tuple)):
-            raise ValueError("roll: shifts and dimensions must align "
-                             "(scalar shifts required when dims is None)")
+            if len(shifts) != 1:
+                raise ValueError("roll: shifts and dimensions must align "
+                                 "(scalar shifts required when dims is None)")
+            shifts = shifts[0]
         shape = x.shape
         x = _roll(x.reshape(1, -1), shifts, 1).reshape(shape)
         return x

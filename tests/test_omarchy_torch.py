@@ -1039,7 +1039,7 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         torch.manual_seed(0)
         x = torch.randn(2, 3, 4)
         x0 = torch.randn(4)
-        cases = [((1, 2), (1, 2)), (-1, -1), (2, None), ((-2, 4), (-1, 0)), (5, 1)]
+        cases = [((1, 2), (1, 2)), (-1, -1), (2, None), ((2,), None), ((-2, 4), (-1, 0)), (5, 1)]
         for shifts, dims in cases:
             src = x if dims is not None else x0
             ref = torch.roll(src, shifts) if dims is None else torch.roll(src, shifts, dims)
