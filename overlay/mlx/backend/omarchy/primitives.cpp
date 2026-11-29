@@ -21331,12 +21331,11 @@ void ScaledDotProductAttention::eval_gpu(
     const bool cf_on = cf_forced_on || !cf_forced_off;
     // Ragged k_len (k_len % 8 != 0, e.g. mlx-lm prefilling prompt[:-1]) runs
     // the separate -DTAIL_K=1 twins whose hoisted partial-block epilogue leaves
-    // the aligned SPIR-V untouched. Default on only where measured (G13C);
+    // the aligned SPIR-V untouched. Default on where measured (G13C, G14C);
     // MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL=1/0 forces it on/off elsewhere.
     const char* cf_tail_env = omarchy::env_str("MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL");
-    const bool cf_tail_ok = cf_tail_env != nullptr
-        ? cf_tail_env[0] == '1'
-        : cf_caps.device_name.find("G13C") != std::string::npos;
+    const bool cf_tail_ok = omarchy::sdpa_causal_flash_tail_default(
+        cf_tail_env, cf_caps.device_name.c_str());
     if (cf_on &&
         cf_caps.cooperative_matrix_bf16_8 && cf_caps.subgroup_size == 32u &&
         cf_caps.max_compute_work_group_invocations >= 128u &&
@@ -21402,13 +21401,18 @@ void ScaledDotProductAttention::eval_gpu(
             ? omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Tail
             : omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8;
       }
-      // Env-gated K/V amortization. Not a default.
-      // MLX_OMARCHY_SDPA_FLASH_KV=heads2
+      // K/V amortization (KV_HEADS=2): two query heads share one KV head's
+      // staged K/V tile. Default on the measured Max parts (G13C, G14C);
+      // MLX_OMARCHY_SDPA_FLASH_KV=heads2 still forces it elsewhere and any
+      // other set value kills it.
       uint32_t cf_grid_y = static_cast<uint32_t>(heads);
       const char* kv_env = omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_KV");
-      if (kv_env != nullptr && std::strcmp(kv_env, "heads2") == 0 &&
-          !qchunk_off && repeats >= 2 && (repeats % 2 == 0) &&
-          (heads % 2 == 0)) {
+      if (!qchunk_off &&
+          omarchy::sdpa_causal_flash_heads2_requested(
+              kv_env,
+              cf_caps.device_name.c_str(),
+              static_cast<uint32_t>(repeats),
+              static_cast<uint32_t>(heads))) {
         params.lhs_gap = checked_u32(heads, tag, out);
         cf_grid_y = static_cast<uint32_t>(heads / 2);
         cf_kernel = k_ragged
