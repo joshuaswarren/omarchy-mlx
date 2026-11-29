@@ -2,8 +2,9 @@
 # M2D-4 respin ABBA, LEGS-ONLY: staged-Q QROPE fold (env=1) vs unfused (env=0),
 # same prestaged wheel both arms, 5 alternating pairs, ctx512 + ctx2048,
 # Qwen3-4B. No on-target build: the wheel staged at $SRC/dist was built
-# on-target at SHA during the earlier attempt. Legs go through gpu-turn so
-# they serialize with every other lane's GPU work on this box.
+# on-target at SHA during the earlier attempt. The guard runs the whole
+# job inside its own gpu-turn (m2-gpu.lock) already — legs must NOT take a
+# second turn (an inner gpu-turn queues behind its own holder: deadlock).
 set -euo pipefail
 test "$(hostname)" = jwm2-linux
 # The ticket preflight already pins the boot id; duplicating it here only
@@ -36,8 +37,7 @@ export HF_HUB_OFFLINE=1 MLX_OMARCHY_NO_MLXLM_WARNING=1 MLX_OMARCHY_SDPA_ONLINE=0
   VK_ICD_FILENAMES=/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json
 
 leg() { # label flag ctx
-  MLX_OMARCHY_SDPA_SPLIT_QROPE="$2" /home/joshuawarren/bin/gpu-turn -m 4 -- \
-    "$V/bin/python" "$DRIVER" \
+  MLX_OMARCHY_SDPA_SPLIT_QROPE="$2" "$V/bin/python" "$DRIVER" \
     --model "$M" --prompt-tokens "$3" --warmup-tokens 8 --tokens 64 \
     --out "$D/win-$1.ndjson" 2>"$D/err-$1.log" || echo "ARM-FAIL $1"
 }
