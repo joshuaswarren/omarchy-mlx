@@ -47,10 +47,10 @@ the per-token driver windows.
 | Host encode (outside submit) | 4.8 | 1.8% | `cmd_record/wave_emit` 4.19 (3 calls x 1.39 ms), `desc_update` 0.24, `cmd_begin` 0.16 |
 | vkQueueSubmit | 251.7 | 95.9% | 3.02 calls/tok, 84.3 ms/call median |
 | - submit lead (entry -> first fence init) | 100.6 | 38.3% | 33.3 ms/call median |
-| - firmware/kernel + GPU active (fence init -> signal) | joint | joint | fence lifetime 84.2 ms median, one fence outstanding, cadence 87.9 ms ~= one call period |
-| - submit drain (last in-call signal -> return) | 163.2 | 62.2% | 54.1 ms/call median; the fence signals at the next call's lead boundary |
-| Post-submit host tail | 10.8 | 4.1% | `wait/drain_through` + step finalize |
-| **Closure** | **256.5** | 97.7% | vs 262.5 ms/tok measured |
+| - fence-exec residual (first init -> last in-call signal) | -12.1 | -4.6% | -3.1 ms/call median: negative because one fence is outstanding across calls - fence k signals inside call k+1's window (after its lead), so per-call medians do not decompose additively. This residual is the direct evidence for the one-fence-outstanding serialization. |
+| - submit drain (last in-call signal -> return) | 163.2 | 62.2% | 54.1 ms/call median; the call then blocks until the next call's lead boundary |
+| Post-submit host tail (not additive - overlaps the token-gap boundary) | 10.8 | 4.1% | `wait/drain_through` + step finalize; measured inside the token span, overlapping the gap, so it is outside the additive closure below |
+| Closure of the additive buckets (encode + submit) | 256.5 | 97.7% | vs 262.5 ms/tok mean gap; adding the boundary-overlapping tail gives 267.3 (101.8%), the overlap being the gap/span timing jitter |
 
 Python-side fence waits are zero (732 waits, all on already-signaled
 fences, ~1 us each): the eval loop never blocks; all blocking is inside
