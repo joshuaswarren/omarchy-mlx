@@ -1325,16 +1325,21 @@ inline bool qmm_g14c_multi_r2s16_default_part(const std::string& device_name) {
 // kernel. Default on for G13C (Apple M1 Max, Qwen3-4B 4-bit decode,
 // DEFER_TOKENS=0: #1055 +1.27% / -0.132 ms/tok + #1059 +0.39% / -0.039 ms/tok
 // 5/5 pairs at ctx=512 and +0.36% / -0.040 ms/tok 3/3 pairs at ctx=2048),
-// G13G (Apple M1), G18G (Apple M6, receipts/2026-11-29-g18g-fastdecode), and
+// G18G (Apple M6, receipts/2026-11-29-g18g-fastdecode), and
 // G14C (Apple M2 Max, Qwen3-4B ctx=512 +1.42% over
 // Split-K with sdpa_split_min_keys=768, bit-exact);
 // MLX_OMARCHY_SDPA_G13C_FAST=1/0 overrides on any part. Pure.
+//
+// Excluded on G13G (Apple M1): the 0-ULP claim was falsified there by the
+// AN-4 bisect — #1104 (b4765af4) flipped greedy decode output vs its parent
+// on a real prompt (vocab-tail near-tie), and MLX_OMARCHY_SDPA_G13C_FAST=0
+// alone restores correct tokens on the broken wheel
+// (receipts/2026-11-29-an4-g13g-bisect.md).
 inline bool sdpa_g13c_fast_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_SDPA_G13C_FAST")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G13C") != std::string::npos ||
-      device_name.find("G13G") != std::string::npos ||
       device_name.find("G14C") != std::string::npos ||
       device_name.find("G18G") != std::string::npos;
 }
