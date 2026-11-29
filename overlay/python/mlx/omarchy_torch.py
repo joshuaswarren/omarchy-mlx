@@ -290,6 +290,35 @@ def _conv2d(a, w, b=None, stride=1, padding=0, dilation=1, groups=1):
         y = y + _mx(b).reshape(1, 1, 1, -1)
     return y.transpose(0, 3, 1, 2)
 
+def _sort(a, dim=-1, descending=False, stable=False, **k):
+    """aten.sort: values + indices along dim. stable=True is DEFERRED: mx
+    gives no stability guarantee we can check, so we refuse rather than
+    guess (the card's defer rule)."""
+    if stable:
+        return _raise("stable sort: mx gives no stability guarantee")
+    x = _mx(a)
+    order = mx.argsort(x, axis=dim)
+    if descending:
+        shape = order.shape
+        rev = [slice(None)] * order.ndim
+        rev[dim if dim >= 0 else dim + order.ndim] = slice(None, None, -1)
+        order = order[tuple(rev)]
+    vals = mx.take_along_axis(x, order, axis=dim)
+    return vals, order
+
+
+def _argsort(a, dim=-1, descending=False, stable=False, **k):
+    """aten.argsort: the index tensor only; same defer on stable."""
+    vals, order = _sort(a, dim, descending, stable)
+    return order
+
+
+def _msort(a, **k):
+    """aten.msort: sort along dim 0."""
+    vals, _ = _sort(a, 0)
+    return vals
+
+
 def _roll(a, shifts, dims=None, **k):
     """aten.roll: wrap-around shift, no wrap in the flat view - per-dim
     numpy-style slicing on a doubled axis pair."""
@@ -370,7 +399,6 @@ def _nanmean(a, dim=None, keepdim=False, dtype=None, **k):
             return _raise("nanmean dtype")
         out = out.astype(_MX_DT[dtype])
     return out
-
 def _group_norm(a, num_groups, w=None, b=None, eps=1e-5):
     # torch NCHW; mlx 0.32 has no fast.group_norm - normalize per group.
     x = _mx(a)
@@ -1561,7 +1589,10 @@ _FUNC_SPECS = {
     "im2col": _im2col,
     "col2im": _col2im,
     "conv2d": _conv2d,
-    "nan_to_num": _nan_to_num,
+    "sort": _sort,
+    "argsort": _argsort,
+    "msort": _msort,
+"nan_to_num": _nan_to_num,
     "nansum": _nansum,
     "nanmean": _nanmean,
     "group_norm": _group_norm,
