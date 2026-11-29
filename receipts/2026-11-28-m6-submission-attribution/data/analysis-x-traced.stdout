@@ -1,0 +1,6 @@
+tokens=126 gap med=261.4ms mean=262.5ms -> 3.81 tok/s
+submits: 381 (3.02/tok) host_encode=4.8ms/tok
+per-call med: call=84.3ms lead=33.3ms fw+gpu=-3.1ms drain=54.1ms
+per-call mean: call=83.5ms lead=33.3ms fw+gpu=-4.0ms drain=54.1ms
+per-token: encode=4.8 submit=251.7 (lead=100.6 fw+gpu=-12.1 drain=163.2) closure=256.5 vs 262.5
+fences: 380 (3.02/tok) init->sig med=84.2ms cadence med=87.9ms

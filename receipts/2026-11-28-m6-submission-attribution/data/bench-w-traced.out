@@ -1,0 +1,1 @@
+{"decode_tps": 7.0464, "device": "Apple M6 (G18G B1)", "engine": "bench_decode", "generated": 128, "ids_first": [760, 1156, 6587], "ids_last": [3065, 314, 3565], "ids_sha256_16": "be2ba4e61d2bcfc7", "prefill_s": 0.852593, "prefill_tps": 23.4579, "prompt_tokens": 20}

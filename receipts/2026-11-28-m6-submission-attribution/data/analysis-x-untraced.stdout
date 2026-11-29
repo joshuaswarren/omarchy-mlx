@@ -1,0 +1,9 @@
+tokens=126 gap med=260.8ms mean=262.5ms submits=381 (3.02/tok)
+host_encode total: 4.8ms/tok
+  cmd_record/wave_emit                    4.19ms/tok (1.39ms x381)
+  desc_update/desc_write                  0.24ms/tok (0.00ms x74041)
+  cmd_begin/begin                         0.16ms/tok (0.05ms x381)
+  wait/drain_through                      0.11ms/tok (0.04ms x381)
+  cmd_record/wave_schedule                0.11ms/tok (0.03ms x381)
+submit_total:      251.9ms/tok  med/call=84.1ms mean=83.3ms
+closure: 256.8ms vs gap mean 262.5ms
