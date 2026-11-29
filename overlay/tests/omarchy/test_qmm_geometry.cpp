@@ -421,12 +421,12 @@ int main(int argc, char** argv) {
                 << d.count << " max_ulp=" << d.max_ulp << ")\n";
     }
   }
-  // Part-default checks for G14C low-register SwiGLU (R1S8W2) and coalesced
+  // Part-default checks for low-register SwiGLU (R1S8W2) and coalesced
   // uvec4 ResNorm (R2S16W2).
   {
     if (!mlx::core::omarchy::qmm_swiglu_r1_default("Apple M2 Max (G14C B1)") ||
         !mlx::core::omarchy::qmm_swiglu_r1_default("Apple M1 (G13G B1)") ||
-        mlx::core::omarchy::qmm_swiglu_r1_default("Apple M1 Max (G13C C0)") ||
+        !mlx::core::omarchy::qmm_swiglu_r1_default("Apple M1 Max (G13C C0)") ||
         mlx::core::omarchy::qmm_swiglu_r1_default("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: qmm_swiglu_r1_default part check\n";
       ++failures;
