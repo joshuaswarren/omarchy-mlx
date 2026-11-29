@@ -50,12 +50,11 @@ def legstat(f):
     return ms, h.hexdigest()[:16]
 for model in ("4b", "2b"):
     for ctx in (512, 2048):
-        base_ms = base_sha = None
+        base_ms, base_sha = legstat(f"{d}/win-{model}-c{ctx}-m1FF.ndjson")
         print(f"DEC32 {model.upper()} CTX {ctx}:")
         for f in sorted(glob.glob(f"{d}/win-{model}-c{ctx}-*.ndjson")):
             mask = f.rsplit("-m", 1)[1].split(".")[0]
             ms, sha = legstat(f)
-            if mask == "1FF": base_ms, base_sha = ms, sha
             if ms is None:
                 print(f"  mask 0x{mask:>3s}: FAIL")
                 continue
