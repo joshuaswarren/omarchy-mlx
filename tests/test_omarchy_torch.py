@@ -1298,9 +1298,9 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         x = torch.tensor(rng.randn(2, 6, 5).astype(np.float32))
         for axes in [None, [0], [1], [2], [0, 1]]:
             for norm in [None, "backward", "ortho", "forward"]:
-                ref = torch.fft.fftn(x, axes=axes, norm=norm)
+                ref = torch.fft.fftn(x, dim=axes, norm=norm)
                 got = np.array(ATEN_TABLE["fft_fftn"](mx.array(x.numpy()),
-                                                      axes=axes, norm=norm))
+                                                      dim=axes, norm=norm))
                 self.assertTrue(np.allclose(got, ref.numpy(), atol=1e-4, rtol=1e-4),
                                 (axes, norm, float(np.abs(got - ref.numpy()).max())))
         ref = torch.fft.fftn(x, s=(4, 8, 5))

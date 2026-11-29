@@ -1497,8 +1497,8 @@ _FUNC_SPECS = {
     # PT-Q61: N-D transforms — torch's axes tuple + norm modes map straight
     # onto mx.fft (norm=None means "backward" in both); s is the shared
     # numpy-style pad/crop. Shifts are axis rolls, no CPU fallback.
-    "fft_fftn": lambda a, s=None, axes=None, norm=None: mx.fft.fftn(_mx(a), s, axes=axes, norm=norm or "backward"),
-    "fft_ifftn": lambda a, s=None, axes=None, norm=None: mx.fft.ifftn(_mx(a), s, axes=axes, norm=norm or "backward"),
+    "fft_fftn": lambda a, s=None, dim=None, norm=None: mx.fft.fftn(_mx(a), s, axes=dim, norm=norm or "backward"),
+    "fft_ifftn": lambda a, s=None, dim=None, norm=None: mx.fft.ifftn(_mx(a), s, axes=dim, norm=norm or "backward"),
     "fft_fftshift": lambda a, dim=None: _fft_roll(_mx(a), dim, +1),
     "fft_ifftshift": lambda a, dim=None: _fft_roll(_mx(a), dim, -1),
 }

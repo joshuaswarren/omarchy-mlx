@@ -24,8 +24,7 @@ def check_close(got, want, tag):
     g, w = np.array(got), want.detach().numpy()
     assert g.shape == w.shape, (tag, g.shape, w.shape)
     assert g.dtype.kind == w.dtype.kind, (tag, g.dtype, w.dtype)
-    if g.dtype.kind == "c":
-        g, w = g.real, w.real + 1j * w.imag  # exact compare through numpy
+    # np.allclose compares complex elementwise (|g-w|), imag included
     assert np.allclose(g, w, atol=1e-4, rtol=1e-4), (tag, np.abs(np.asarray(g) - w).max())
 
 
@@ -35,8 +34,8 @@ def test_fftn_ifftn():
     xt = torch.tensor(x)
     for axes in [None, [0], [1], [2], [0, 1], [1, 2], [0, 2]]:
         for norm in [None, "backward", "ortho", "forward"]:
-            ref = torch.fft.fftn(xt, axes=axes, norm=norm)
-            got = mlx_vulkan.ATEN_TABLE["fft_fftn"](mxin(xt), axes=axes, norm=norm)
+            ref = torch.fft.fftn(xt, dim=axes, norm=norm)
+            got = mlx_vulkan.ATEN_TABLE["fft_fftn"](mxin(xt), dim=axes, norm=norm)
             check_close(got, ref, f"fftn axes={axes} norm={norm}")
     # the s pad/crop: numpy-style length override per axis
     ref = torch.fft.fftn(xt, s=(4, 8, 5))
