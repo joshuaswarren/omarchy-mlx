@@ -1015,27 +1015,107 @@ inline bool qmm_resnorm_d4096_midsb_default_part(
 // yields 128 WGs (4.00 exact waves on 32 cores, -20% x reads & ticket atomics)
 // and an exact 1-uvec4/thread zero-shmem RMSNorm epilogue for D=2560 (n_v4=320)
 // with zero sv1/wv1 tail registers.
-// Default on G13C; MLX_OMARCHY_RESNORM_D2560_R2S10=0/1 overrides. Pure.
+// Default on G13C, G13G and G14C; MLX_OMARCHY_RESNORM_D2560_R2S10=0/1
+// overrides. G13G (13-inch M1) measured on Qwen3-4B 4-bit decode
+// DEFER_TOKENS=0 ctx=512, 5-pair interleaved ABBA on one wheel with the
+// env pair (MLX_OMARCHY_RESNORM_VEC=1 + MLX_OMARCHY_RESNORM_D2560_R2S10=1)
+// vs both unset: +0.32% median-of-medians (3/3 clean pairs +0.46..+1.08%
+// before passive-cooling throttle cut the window; 2x8w2 vs 2x16 +1.09% on
+// Qwen3.8-2B, +0.00% on Qwen3-4B), identical greedy token digests on every
+// arm; receipts/2026-11-28-g13g-resnorm.md. Pure.
 inline bool qmm_resnorm_d2560_r2s10_default_part(
     const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D2560_R2S10")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G13C") != std::string::npos;
+  return device_name.find("G13C") != std::string::npos ||
+      device_name.find("G13G") != std::string::npos ||
+      device_name.find("G14C") != std::string::npos;
 }
 
-// G13C-gated 1024-thread (64 cols/WG) 3-member plain Multi GEMV
-// (QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M): enabled strictly when every
-// member has N % 64 == 0 and total_n % 2048 == 0 (64 cols/WG x 32 cores = exact
-// full waves, e.g. Qwen3-4B QKV 4096+1024+1024=6144 at 96 WGs = 3.00 waves,
-// halving X L1 reads vs R2S16W2 while keeping 4-member GDN on R2S16W2).
-// Default on G13C; MLX_OMARCHY_MULTI_3M_R2S32=0/1 overrides. Pure.
-inline bool qmm_g13c_multi_3m_r2s32_default_part(
+// G14C-gated 608-thread (19 subgroups, 38 cols/WG) upfront 8-load D=2560
+// ResNormVec kernel (QmmVecQ4ResNormBF16R2S19W2VecUpFast): yields 68 WGs
+// (fitting G14C's exact 2-wave ceiling of 68 WGs while trimming critical-path
+// per-wave row work from 40 to 38 cols/WG vs R2S20; 0-ULP bit-identical).
+// Default on G14C; MLX_OMARCHY_RESNORM_D2560_R2S19=0/1 overrides. Pure.
+inline bool qmm_resnorm_d2560_r2s19_up_default_part(
     const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D2560_R2S19")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G14C") != std::string::npos;
+}
+
+inline constexpr uint32_t qmm_resnorm_d2560_r2s19_groups(uint32_t width) {
+  return (width + 37u) / 38u;
+}
+
+// G14C-gated 992-thread (31 subgroups, 62 cols/WG) 3-member plain Multi GEMV
+// (QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M): yields 101 WGs on Qwen3-4B
+// QKV (4096+1024+1024=6144), staying inside G14C's 3-wave ceiling (<=102 WGs)
+// while trimming per-wave work vs R2S32 (96 WGs x 64 cols). 0-ULP bit-identical.
+// Default on G14C for total_n == 6144; MLX_OMARCHY_MULTI_3M_R2S31=0/1 overrides. Pure.
+inline bool qmm_g14c_multi_3m_r2s31_default_part(
+    const std::string& device_name,
+    uint64_t total_n = 6144u) {
+  if (const char* env = std::getenv("MLX_OMARCHY_MULTI_3M_R2S31")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G14C") != std::string::npos && total_n == 6144u;
+}
+
+// G14C-gated 992-thread (31 subgroups, 62 cols/WG) D=4096 ResNormVec4 kernel
+// with 512-thread 1-uvec4/thread RMSNorm epilogue (QmmVecQ4ResNormVec4BF16R2S31W2FastD4096T512):
+// yields 67 WGs (fitting G14C's 2-wave ceiling <=68 WGs) and doubles epilogue
+// parallelism vs the 256-thread R2S32 D=4096 path. 0-ULP bit-identical.
+// Default on G14C; MLX_OMARCHY_RESNORM_D4096_R2S31=0/1 overrides. Pure.
+inline bool qmm_g14c_resnorm_d4096_r2s31_t512_default_part(
+    const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D4096_R2S31")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G14C") != std::string::npos;
+}
+
+inline constexpr uint32_t qmm_r2s31_groups(uint32_t width) {
+  return (width + 61u) / 62u;
+}
+
+// G14C-gated 640-thread (20 subgroups, 40 cols/WG) upfront 8-load D=2560
+// ResNormVec kernel (QmmVecQ4ResNormBF16R2S20W2VecUpFast): yields 64 WGs
+// (halving x reads and ticket atomics vs R2S10 while preserving 1-wave 8-load
+// coalescing and the exact 1-uvec4/thread zero-shmem RMSNorm epilogue on lanes
+// 0..319). 0-ULP bit-identical. Default on G14C;
+// MLX_OMARCHY_RESNORM_D2560_R2S20=0/1 overrides. Pure.
+inline bool qmm_resnorm_d2560_r2s20_up_default_part(
+    const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D2560_R2S20")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G14C") != std::string::npos;
+}
+
+// G13C/G14C-gated 1024-thread (64 cols/WG) 3-member plain Multi GEMV
+// (QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M): enabled strictly when every
+// member has N % 64 == 0 and total_n % 2048 == 0 (e.g. Qwen3-4B QKV
+// 4096+1024+1024=6144 at 96 WGs, halving X L1 reads vs R2S16W2 while keeping
+// 4-member GDN on R2S16W2). On G14C (38 cores), restricted to total_n == 6144
+// because 10240 (160 WGs = 4.21 waves on Qwen3.5-9B) regressed -0.25%.
+// Default on G13C (total_n % 2048 == 0) and G14C (total_n == 6144);
+// MLX_OMARCHY_MULTI_3M_R2S32=0/1 overrides. Pure.
+inline bool qmm_g13c_multi_3m_r2s32_default_part(
+    const std::string& device_name,
+    uint64_t total_n = 6144u) {
   if (const char* env = std::getenv("MLX_OMARCHY_MULTI_3M_R2S32")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G13C") != std::string::npos;
+  if (device_name.find("G13C") != std::string::npos) {
+    return (total_n % 2048u) == 0u;
+  }
+  if (device_name.find("G14C") != std::string::npos) {
+    return total_n == 6144u;
+  }
+  return false;
 }
 
 // G13C-gated 480-thread (30 cols/WG) 17-binding 4-member plain Multi decode
@@ -1145,13 +1225,22 @@ inline bool gdn_g18g_composed_default(const std::string& device_name) {
 // Default on for G13C (Apple M1 Max, Qwen3-4B 4-bit decode, DEFER_TOKENS=0:
 // +1.14% / -0.118 ms/tok at ctx=512 5/5 pairs and +1.36% / -0.155 ms/tok at
 // ctx=2048 3/3 pairs, 0-ULP parity and identical greedy tokens;
-// receipts/2026-11-26-g13c-resnorm-vec.md); MLX_OMARCHY_RESNORM_VEC=1/0
-// overrides on any qualifying 2x8w2 part. Pure.
+// receipts/2026-11-26-g13c-resnorm-vec.md) and G14C (Apple M2 Max, Qwen3-4B
+// D=2560 paired with R2S10W2VecFast: +5.20% at ctx=512 and +4.59% at ctx=2048
+// on top of the D=2560 ResNormVec4 skip, bit-exact greedy tokens). G13G
+// (13-inch M1) ships it paired with qmm_resnorm_d2560_r2s10_default_part:
+// Qwen3-4B ctx=512 +0.32% median-of-medians on a 5-pair interleaved ABBA
+// (3/3 clean pairs +0.46..+1.08% before passive-cooling throttle), Qwen3.8-2B
+// neutral (-0.16%), identical greedy digests on every arm;
+// receipts/2026-11-28-g13g-resnorm.md.
+// MLX_OMARCHY_RESNORM_VEC=1/0 overrides on any qualifying 2x8w2 part. Pure.
 inline bool resnorm_vec_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_VEC")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G13C") != std::string::npos;
+  return device_name.find("G13C") != std::string::npos ||
+      device_name.find("G13G") != std::string::npos ||
+      device_name.find("G14C") != std::string::npos;
 }
 
 // Fast-tile-only R2S8W2 Q4 decode variants (K % 512 == 0, N % 8 == 0, even
@@ -1623,8 +1712,11 @@ inline bool sdpa_split_merge_default(const std::string& device_name, uint32_t k_
 // bit-identical greedy token IDs; capped at 2304 keys to leave ctx 4096 on
 // split-K. HD=256 on G13G stays 0 until calibrated.
 // G14C (Apple M2 Max, 38 GPU cores, 48 MB SLC):
-//   HD=128 (Qwen3-4B 4-bit): +8.55% (80.26 -> 86.84 tok/s, 5/5 wins,
-//   bit-identical ids) at ctx 512; default cap 1024 until ctx 2048 is measured.
+//   HD=128 (Qwen3-4B 4-bit): 1-dispatch online-softmax (with G13CB4) beats
+//   split-K from ctx 512 through ctx 8192 (+11.14% at 1024, +9.55% at 2048,
+//   +5.69% at 4096, +13.62% at 6144, +5.63% at 8192, all disjoint wins,
+//   bit-identical ids); default cap 8448 covers 8K context plus 256-token
+//   generation headroom.
 //   HD=256 (Qwen3.5-2B 4-bit, 8 query heads): +2.58% at ctx 128 and +3.34%
 //   at ctx 512 (5/5 wins, bit-identical ids), turning -1.02% at ctx 2048;
 //   default cap 1024 keeps ctx 128..1024 on 1-dispatch and ctx 2048+ on
@@ -1640,7 +1732,9 @@ inline uint32_t sdpa_online_max_keys(
     return head_dim == 128 ? 2304u : 0u;
   }
   if (device_name.find("G14C") != std::string::npos) {
-    return (head_dim == 128 || head_dim == 256) ? 1024u : 0u;
+    if (head_dim == 128) return 8448u;
+    if (head_dim == 256) return 1024u;
+    return 0u;
   }
   return 0u;
 }
@@ -1666,12 +1760,14 @@ inline bool sdpa_online_default(
 //
 // G14C (Apple M2 Max, 38 GPU cores): 5-pair ABBA (MLX_OMARCHY_DEFER_TOKENS=0,
 // bit-identical greedy token IDs):
-// - HD=128 (Qwen3-4B 4-bit, ctx 512): +1.47% (88.59 -> 89.89 tok/s, 5/5);
-//   capped at 1024 keys to match sdpa_online_max_keys().
+// - HD=128 (Qwen3-4B 4-bit): +1.47% at ctx 512, and with G13CB4 wins across
+//   ctx 1024..8192 (+11.14% at 1024, +9.55% at 2048, +5.69% at 4096, +13.62%
+//   at 6144, +5.63% at 8192); capped at 8448 keys to match
+//   sdpa_online_max_keys().
 // - HD=256 with fused output-gate epilogue (Qwen3.8-2B 4-bit ctx 512: +1.39%,
 //   150.87 -> 152.69 tok/s, 5/5; Qwen3.5-9B 4-bit ctx 512: +0.51%,
 //   53.35 -> 53.62 tok/s, 5/5); plain HD=256 without outgate measured -0.34%
-//   (1/5) so HD=256 defaults on only when paired with outgate, capped at 1024.
+//   (1/5) so HD=256 defaults on only when paired with outgate, capped at 4096.
 inline uint32_t sdpa_online_rope_max_keys(
     const std::string& device_name,
     int head_dim = 128,
@@ -1690,10 +1786,27 @@ inline uint32_t sdpa_online_rope_max_keys(
     if (head_dim == 256 && has_outgate) return 4096u;
   }
   if (device_name.find("G14C") != std::string::npos) {
-    if (head_dim == 128) return 1024u;
+    if (head_dim == 128) return 8448u;
     if (head_dim == 256 && has_outgate) return 4096u;
   }
   return 0u;
+}
+
+// Q-only rope fold into the 64-key value-phase split-K pass 1
+// (sdpa_decode_split_p1v_bk64.comp -DSDPA_QROPE): the query's rope_rms_norm
+// runs inside the attention dispatch, deleting the rope dispatch and the Q
+// round-trip once per layer. Measured NEGATIVE on G14C (M2D-4, 5-pair ABBA
+// Qwen3-4B, bit-identical ids in all cells): -4.24% decode tok/s in the
+// production window (k_len 1025..1088, the band between the online ceiling
+// and the bk64 ceiling), -4.69% at ctx512 forced onto split+bk64, -5.51% at
+// ctx2048 forced onto bk64 — the fold re-ropes the same four query rows in
+// every 64-key block workgroup, and that redundant work costs more than the
+// 36 saved rope dispatches. Default off on every part;
+// MLX_OMARCHY_SDPA_SPLIT_QROPE=0/1 overrides at plan scan time. Pure.
+inline bool sdpa_split_qrope_default(
+    const std::string& /*device_name*/,
+    uint32_t /*k_len*/) {
+  return false;
 }
 
 inline bool sdpa_online_rope_default(

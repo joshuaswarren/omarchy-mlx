@@ -2471,7 +2471,9 @@ TEST_CASE("rope norm pair covers unequal heads and the kv window") {
   Stream stream = gpu_stream();
   enable_fusion();
   set_compile_mode(CompileMode::disabled);
-  const int D = 64;
+  // D=128 is the decode 4B head width; the norm-pair host selects the
+  // 64-thread two-element build (M2D-3) at this row length.
+  const int D = 128;
   array xq = astype(
       random::normal(Shape{1, 8, 1, D}, float32, std::nullopt, stream),
       bfloat16, stream);
@@ -2510,8 +2512,11 @@ TEST_CASE("rope norm pair covers unequal heads and the kv window") {
       omarchy::ComputeKernel::FastRopeNormPairBF16);
   const int64_t norm_pair_b = static_cast<int64_t>(
       omarchy::ComputeKernel::FastRopeNormPairAppleBF16);
+  const int64_t norm_pair_w64 = static_cast<int64_t>(
+      omarchy::ComputeKernel::FastRopeNormPairBF16W64);
   auto pair_kernel_seen = [&](int64_t last) {
-    return last == norm_pair_a || last == norm_pair_b;
+    return last == norm_pair_a || last == norm_pair_b ||
+        last == norm_pair_w64;
   };
   // Phase A: only the two rope outputs on the tape. The pair collapses
   // two rope dispatches into one and leaves its kernel id as the most
@@ -3367,8 +3372,8 @@ TEST_CASE("sdpa online rope norm: bit-exact output and k_cache with two fewer di
   CHECK(!omarchy::sdpa_online_rope_default("Apple M1 Max (G13C C0)", 4097u, 256, true));
   CHECK(!omarchy::sdpa_online_rope_default("Apple M1 Max (G13C C0)", 512u, 256, false));
   CHECK(omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 512u, 128, false));
-  CHECK(omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 1024u, 128, false));
-  CHECK(!omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 1025u, 128, false));
+  CHECK(omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 8448u, 128, false));
+  CHECK(!omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 8449u, 128, false));
   CHECK(omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 512u, 256, true));
   CHECK(omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 4096u, 256, true));
   CHECK(!omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 4097u, 256, true));
