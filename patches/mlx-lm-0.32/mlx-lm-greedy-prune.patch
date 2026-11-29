@@ -1,6 +1,7 @@
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -301,6 +301,88 @@             prompt_cache[e] = c.to_quantized(group_size=kv_group_size, bits=kv_bits)
+@@ -301,6 +301,88 @@
+             prompt_cache[e] = c.to_quantized(group_size=kv_group_size, bits=kv_bits)
  
  
 +def _greedy_head(model):
