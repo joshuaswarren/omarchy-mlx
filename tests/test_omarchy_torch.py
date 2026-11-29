@@ -1023,6 +1023,65 @@ class TestOmarchyTorchBackend(unittest.TestCase):
                 (kw, float((got - ref.float()).abs().max())))
 
 
+    def test_xlogy_xlog1py_parity(self):
+        """PT-AL-h: aten.xlogy + aten.xlog1py lower in the wheel
+        backend — parity vs torch across the zero rule (self==0 -> 0,
+        including other<=0 and NaN), NaN-first propagation, the
+        special_ aliases, the inplace name, and bf16."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        def to_mx(args):
+            return tuple(
+                mx.array(a.float().numpy()).astype(mx.bfloat16)
+                if isinstance(a, torch.Tensor) and a.dtype == torch.bfloat16
+                else mx.array(a.numpy())
+                if isinstance(a, torch.Tensor) else a
+                for a in args)
+
+        x = torch.tensor([[0.0, 1.0, 2.0, -1.0], [0.5, 0.0, 3.0, -2.0]])
+        y = torch.tensor([[1.0, 2.0, 0.5, 4.0], [0.25, -1.0, 8.0, 0.0]])
+        ynan = torch.tensor([[float("nan"), 1.0, 1.0, -1.0],
+                             [1.0, 1.0, 1.0, 1.0]])
+        cases = [
+            ("xlogy", torch.xlogy, (x, y)),
+            ("xlogy", torch.xlogy, (x, ynan)),
+            ("xlogy", torch.xlogy,
+             (torch.zeros(2), torch.tensor([-1.0, float("nan")]))),
+            ("xlogy", torch.xlogy,
+             (torch.tensor([float("nan"), 1.0]), torch.tensor([1.0, 2.0]))),
+            ("xlogy", torch.xlogy, (x.bfloat16(), y.bfloat16())),
+            ("xlog1py", torch.special.xlog1py, (x, y)),
+            ("xlog1py", torch.special.xlog1py, (x, ynan)),
+            ("xlog1py", torch.special.xlog1py,
+             (torch.zeros(2), torch.tensor([-2.0, float("nan")]))),
+            ("xlog1py", torch.special.xlog1py, (x.bfloat16(), y.bfloat16())),
+            ("special_xlogy", torch.special.xlogy, (x, y)),
+            ("special_xlog1py", torch.special.xlog1py, (x, y)),
+            ("xlogy_", torch.ops.aten.xlogy_.Tensor, (x.clone(), y), (x, y)),
+            ("xlogy", torch.ops.aten.xlogy.Scalar_Self, (0.0, y), None),
+        ]
+        for case in cases:
+            name, ref_fn, args = case[:3]
+            got_args = args if len(case) == 3 or case[3] is None else case[3]
+            ref = np.array(ref_fn(*args).float().numpy())
+            got = np.array(
+                ATEN_TABLE[name](*to_mx(got_args)).astype(mx.float32))
+            self.assertTrue(
+                np.array_equal(np.isnan(got), np.isnan(ref)),
+                (name, args, got, ref))
+            self.assertTrue(
+                np.array_equal(np.isinf(got), np.isinf(ref)),
+                (name, args, got, ref))
+            m = np.isfinite(ref)
+            self.assertTrue(
+                np.allclose(got[m], ref[m], atol=2e-2, rtol=1e-2),
+                (name, args, got, ref))
+
+
     def test_im2col_col2im_parity(self):
         """PT-IM-a: aten.im2col + aten.col2im lower in the wheel
         backend — fp32 parity vs torch across kernel/stride/dilation/
