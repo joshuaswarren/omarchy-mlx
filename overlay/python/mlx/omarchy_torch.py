@@ -876,6 +876,25 @@ def _take(a, index):
     # aten.take(input, index): flatten first, then gather.
     return mx.take(mx.flatten(_mx(a)), _mx(index).astype(mx.int32))
 
+def _xlogy(a, b):
+    # aten.xlogy(self, other): NaN in either operand -> NaN first (the aten
+    # kernel checks isnan before the zero rule), then self == 0 -> 0, which
+    # also masks the NaN that self * log(other) produces for other <= 0.
+    a, b = _mx(a), _mx(b)
+    r = a * mx.log(b)
+    nan = mx.array(float("nan"), dtype=r.dtype)
+    return mx.where(mx.equal(a, 0), mx.where(mx.isnan(b), nan, mx.zeros_like(r)), r)
+
+
+def _xlog1py(a, b):
+    # aten.xlog1py(self, other): self * log1p(other) with the same NaN-first,
+    # then self==0 mask (KL-divergence / custom-loss graphs use both forms).
+    a, b = _mx(a), _mx(b)
+    r = a * mx.log1p(b)
+    nan = mx.array(float("nan"), dtype=r.dtype)
+    return mx.where(mx.equal(a, 0), mx.where(mx.isnan(b), nan, mx.zeros_like(r)), r)
+
+
 def _frac(a):
     # aten.frac(input): x - trunc(x); the sign keeps with x (-2.3 -> -0.3,
     # NOT x - floor(x) which would give +0.7).
@@ -1607,6 +1626,12 @@ _FUNC_SPECS = {
     "where": lambda c, a, b: mx.where(_mx(c), _mx(a), _mx(b)),
     "erfinv": _erfinv,
     "erfinv_": _erfinv,
+    # aten.xlogy + aten.xlog1py (KL divergence, custom losses), PT-AL-h;
+    # special_* aliases ride the same lowering, xlogy_ is the inplace name
+    "xlogy": _xlogy, "xlogy_": _xlogy,
+    "special_xlogy": _xlogy,
+    "xlog1py": _xlog1py,
+    "special_xlog1py": _xlog1py,
     "special_erfinv": _erfinv,
     "special_ndtri": _ndtri,
     "i0": _i0,
