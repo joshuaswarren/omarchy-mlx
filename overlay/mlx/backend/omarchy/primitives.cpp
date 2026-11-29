@@ -20656,7 +20656,13 @@ void ScaledDotProductAttention::eval_gpu(
           if (rctx != nullptr && rctx->has_norm &&
               rctx->rope_dims == static_cast<int>(head_dim) &&
               (rctx->rope_dims % 2) == 0 && rctx->q_weight != nullptr &&
-              rctx->offset != nullptr) {
+              rctx->offset != nullptr &&
+              // The staged prologue loads the row uvec4-wise like the
+              // unfused fill: the element offset and the head stride
+              // must be multiples of 8.
+              rctx->q_head_stride % 8u == 0 &&
+              (rctx->q_raw->offset() %
+                   (8u * rctx->q_raw->itemsize())) == 0) {
             split_qrope = rctx;
             split_p1 = omarchy::ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope;
           }

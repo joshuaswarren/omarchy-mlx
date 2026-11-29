@@ -1869,7 +1869,12 @@ inline uint32_t sdpa_online_rope_max_keys(
 // and the bk64 ceiling), -4.69% at ctx512 forced onto split+bk64, -5.51% at
 // ctx2048 forced onto bk64 — the fold re-ropes the same four query rows in
 // every 64-key block workgroup, and that redundant work costs more than the
-// 36 saved rope dispatches. Default off on every part;
+// 36 saved rope dispatches. The staged build (M2D-4 respin) attacks
+// that redundancy: the four rows land in s_q through the fill's
+// coalesced uvec4 pattern instead of ~1024 element-indexed reads, and
+// the norm tree's 256 entries alias the head of s_o, so the fold adds
+// no shared memory over the unfused build. Still default off on every
+// part until the respin's ABBA clears the recorded negative;
 // MLX_OMARCHY_SDPA_SPLIT_QROPE=0/1 overrides at plan scan time. Pure.
 inline bool sdpa_split_qrope_default(
     const std::string& /*device_name*/,
