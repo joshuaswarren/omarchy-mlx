@@ -1375,39 +1375,34 @@ def _unfold_impl(a, dim, size, step):
     return g
 
 def _masked_select(a, mask):
-    x, m = _mx(a), _mx(mask)
-    m = mx.broadcast_to(m.astype(mx.int32), x.shape)
+    x = _mx(a)
+    # aten refuses non-bool masks; _bool_mask defers rather than astype.
+    m = mx.broadcast_to(_bool_mask(mask, "aten.masked_select").astype(mx.int32), x.shape)
     flat = mx.arange(x.size)
     key = (1 - m.reshape(-1)) * x.size + flat
     k = int(mx.sum(m.reshape(-1)).item())
     sel = mx.argsort(key)[:k]
     return x.reshape(-1)[sel]
 
-def _nonzero(a):
+def _nonzero(a, as_tuple=False):
     x = _mx(a)
     flat = mx.arange(x.size)
     keep = (x.reshape(-1) != 0).astype(mx.int32)
     key = (1 - keep) * x.size + flat
     k = int(mx.sum(keep).item())
-    sel = mx.argsort(key)[:k]
-    if x.ndim == 1:
-        return sel.reshape(-1, 1)
-    strides = []
-    acc = 1
-    for d in reversed(x.shape[1:]):
-        acc *= d
-        strides.append(acc)
-    strides.append(1)
-    strides = strides[-x.ndim:] if len(strides) > x.ndim else strides
-    cols = [sel]
+    sel = mx.argsort(key)[:k].astype(mx.int64)
+    if x.ndim == 0:
+        return mx.zeros((k, 0), dtype=mx.int64)
     rem = sel
-    out_cols = []
     acc = x.size
+    cols = []
     for d in x.shape:
         acc //= d
-        out_cols.append(rem // acc)
+        cols.append(rem // acc)
         rem = rem % acc
-    return mx.stack(out_cols, axis=1)
+    if as_tuple:
+        return cols
+    return sel.reshape(-1, 1) if x.ndim == 1 else mx.stack(cols, axis=1)
 
 def _nonzero_numpy(a):
     x = _mx(a)
@@ -1415,7 +1410,7 @@ def _nonzero_numpy(a):
     keep = (x.reshape(-1) != 0).astype(mx.int32)
     key = (1 - keep) * x.size + flat
     k = int(mx.sum(keep).item())
-    sel = mx.argsort(key)[:k]
+    sel = mx.argsort(key)[:k].astype(mx.int64)
     rem = sel
     acc = x.size
     cols = []
@@ -4182,6 +4177,8 @@ def _lexsort_cols(flat):
 
 def _unique_dim(self, dim, sorted=True, return_inverse=False, return_counts=False):
     t = _mx(self)
+    if t.ndim == 0:
+        return _raise("unique_dim 0-dim")
     ax = dim % t.ndim
     tm = mx.moveaxis(t, ax, 0)
     n = tm.shape[0]
@@ -4189,7 +4186,8 @@ def _unique_dim(self, dim, sorted=True, return_inverse=False, return_counts=Fals
         return _raise("unique_dim empty")
     R = int(np.prod(tm.shape[1:])) if tm.ndim > 1 else 1
     flat = tm.reshape(n, R)
-    order = _lexsort_cols(flat) if sorted else mx.arange(n)
+    # aten ignores `sorted`: values come back lex-ordered either way.
+    order = _lexsort_cols(flat)
     srt = mx.take(flat, order, axis=0)
     same = mx.all(srt[1:] == srt[:-1], axis=-1)
     change = mx.concatenate([mx.array([True]), ~same])
@@ -4203,6 +4201,57 @@ def _unique_dim(self, dim, sorted=True, return_inverse=False, return_counts=Fals
     ext = mx.concatenate([bpos, mx.array([n])])
     cnt = (ext[1:] - ext[:-1]).astype(mx.int64)
     return uniq, inv, cnt
+
+def _unique2(a, sorted=True, return_inverse=False, return_counts=False):
+    # aten._unique2: sorted unique over the flattened input. aten ignores
+    # `sorted` (ordered values either way, checked on torch 2.15), and
+    # unrequested extras come back as empty int64 tensors. mx.unique pads
+    # its fixed-size output at the tail with count 0, so the true unique
+    # count is the number of positive counts.
+    t = _mx(a)
+    bool_dt = getattr(mx, "bool_", mx.uint8)
+    back = t.dtype == bool_dt
+    if back:
+        t = t.astype(mx.uint8)  # mx.sort runs bool only on the CPU stream
+    flat = t.reshape(-1)
+    v, inv, cnt = mx.unique(flat, flat.shape[0],
+                            return_inverse=True, return_counts=True)
+    n = int(np.array(mx.sum((cnt > 0).astype(mx.int32))))
+    out = v[:n].astype(bool_dt) if back else v[:n]
+    e = mx.zeros((0,), dtype=mx.int64)
+    return (out,
+            inv.astype(mx.int64) if return_inverse else e,
+            cnt[:n].astype(mx.int64) if return_counts else e)
+
+def _unique(a, sorted=True, return_inverse=False):
+    # aten._unique: the (values, inverse) pair of _unique2.
+    v, inv, _ = _unique2(a, sorted, return_inverse, False)
+    return v, inv
+
+def _unique_torch(a, sorted=True, return_inverse=False, return_counts=False, dim=None):
+    # torch.unique: python API drops unrequested extras and dispatches
+    # to unique_dim semantics when `dim` is given.
+    if dim is not None:
+        v, inv, cnt = _unique_dim(a, dim, sorted, True, True)
+    else:
+        v, inv, cnt = _unique2(a, sorted, True, True)
+    out = (v,)
+    if return_inverse:
+        out += (inv,)
+    if return_counts:
+        out += (cnt,)
+    return out[0] if len(out) == 1 else out
+
+def _unique_consecutive_torch(a, return_inverse=False, return_counts=False, dim=None):
+    # torch.unique_consecutive: python API drops unrequested extras.
+    v, inv, cnt = _unique_consecutive(a, True, True, dim)
+    out = (v,)
+    if return_inverse:
+        out += (inv,)
+    if return_counts:
+        out += (cnt,)
+    return out[0] if len(out) == 1 else out
+
 def _complex_polar(mag, ang):
     # abs * (cos + i sin); mx builds complex via real+imag parts.
     m, ph = _mx(mag).astype(mx.complex64), _mx(ang).astype(mx.complex64)
@@ -4475,11 +4524,16 @@ def _bucketize(a, boundaries, out_int32=False, right=False):
 
 def _unique_consecutive(a, return_inverse=False, return_counts=False, dim=None):
     a = _mx(a)
+    if a.ndim == 0:
+        return _raise("unique_consecutive 0-dim")
     if dim is None:
         a = a.reshape(-1)
         ax = 0
     else:
         ax = dim % a.ndim
+        # aten fills all three extras whenever dim is given (unique_dim
+        # semantics); only the flattened form empties unrequested extras.
+        return_inverse = return_counts = True
     am = mx.moveaxis(a, ax, 0)
     n = am.shape[0]
     keep = mx.concatenate([
@@ -4492,10 +4546,12 @@ def _unique_consecutive(a, return_inverse=False, return_counts=False, dim=None):
     kept = order[:int(np.array(cnt_arr))]
     out = mx.take(am, kept, axis=0)
     out = mx.moveaxis(out, 0, ax)
-    inv = (mx.cumsum(keep.astype(mx.int32), axis=0) - 1).astype(mx.int64)
+    # flattened form: unrequested extras come back as empty int64 tensors.
+    e = mx.zeros((0,), dtype=mx.int64)
+    inv = (mx.cumsum(keep.astype(mx.int32), axis=0) - 1).astype(mx.int64) if return_inverse else e
     ends = mx.concatenate([kept[1:], mx.array([n], dtype=kept.dtype)])
-    counts = (ends - kept).astype(mx.int64)
-    return (out, inv, counts)  # aten always populates all three
+    counts = (ends - kept).astype(mx.int64) if return_counts else e
+    return (out, inv, counts)
 def _linalg_qr(a, mode="reduced"):
     a = _mx(a)
     q, r = mx.linalg.qr(a)
@@ -7748,6 +7804,9 @@ _FUNC_SPECS = {
     "aminmax": _aminmax,
     "searchsorted": _searchsorted,
     "bucketize": _bucketize,
+    "_unique": _unique,
+    "_unique2": _unique2,
+    "unique": _unique_torch,
     "unique_consecutive": _unique_consecutive,
     "cumsum": _cumsum,
     "cumprod": _cumprod,
@@ -7926,6 +7985,9 @@ def _build_func_table():
         ("torch.embedding", _embedding),
         ("operator.getitem", lambda t, i: t[i]),
         ("operator.matmul", mx.matmul),
+        # spec entries hold the aten shape; the python API drops
+        # unrequested extras, so the call-fn binding needs the selector.
+        ("torch.unique_consecutive", _unique_consecutive_torch),
         ("operator.add", _FUNC_SPECS["add"]),
         ("operator.sub", _FUNC_SPECS["sub"]),
         ("operator.mul", _FUNC_SPECS["mul"]),

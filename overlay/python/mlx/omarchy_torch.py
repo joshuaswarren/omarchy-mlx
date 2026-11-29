@@ -1772,6 +1772,199 @@ def _nan_to_num(a, nan=None, posinf=None, neginf=None):
     r = mx.where(r == float("-inf"),
                  -fmax if neginf is None else float(neginf), r)
     return r
+
+
+def _masked_select(a, mask):
+    x = _mx(a)
+    # aten refuses non-bool masks; _bool_mask defers rather than astype.
+    m = mx.broadcast_to(_bool_mask(mask, "aten.masked_select").astype(mx.int32), x.shape)
+    flat = mx.arange(x.size)
+    key = (1 - m.reshape(-1)) * x.size + flat
+    k = int(mx.sum(m.reshape(-1)).item())
+    sel = mx.argsort(key)[:k]
+    return x.reshape(-1)[sel]
+
+
+def _nonzero(a, as_tuple=False):
+    x = _mx(a)
+    flat = mx.arange(x.size)
+    keep = (x.reshape(-1) != 0).astype(mx.int32)
+    key = (1 - keep) * x.size + flat
+    k = int(mx.sum(keep).item())
+    sel = mx.argsort(key)[:k].astype(mx.int64)
+    if x.ndim == 0:
+        return mx.zeros((k, 0), dtype=mx.int64)
+    rem = sel
+    acc = x.size
+    cols = []
+    for d in x.shape:
+        acc //= d
+        cols.append(rem // acc)
+        rem = rem % acc
+    if as_tuple:
+        return cols
+    return sel.reshape(-1, 1) if x.ndim == 1 else mx.stack(cols, axis=1)
+
+
+def _nonzero_numpy(a):
+    x = _mx(a)
+    flat = mx.arange(x.size)
+    keep = (x.reshape(-1) != 0).astype(mx.int32)
+    key = (1 - keep) * x.size + flat
+    k = int(mx.sum(keep).item())
+    sel = mx.argsort(key)[:k].astype(mx.int64)
+    rem = sel
+    acc = x.size
+    cols = []
+    for d in x.shape:
+        acc //= d
+        cols.append(rem // acc)
+        rem = rem % acc
+    return cols
+
+
+def _nonzero_static(a, size, fill_value=-1):
+    # aten.nonzero_static: (size, ndim) coords of nonzero elements,
+    # fill_value-padded; truncates when size < count. mx has no
+    # data-dependent shape, but the capped size makes it static: sort
+    # flat nonzero positions to the front, decompose into coords.
+    a = _mx(a)
+    n = int(np.prod(a.shape)) if a.shape else 1
+    flat = mx.reshape(a, (n,))
+    pos = mx.where(flat != 0, mx.arange(n, dtype=mx.int64),
+                   mx.full((n,), n, dtype=mx.int64))
+    # sorted pos values ARE the flat nonzero indices (ascending), the
+    # n-sentinel entries land at the tail and become fill rows.
+    idx = mx.sort(pos)[:int(size)]
+    cols = []
+    for d in range(a.ndim):
+        stride = int(np.prod(a.shape[d + 1:])) if d + 1 < a.ndim else 1
+        c = (idx // stride) % a.shape[d]
+        cols.append(mx.where(idx >= n, fill_value, c))
+    return mx.stack(cols, axis=-1) if cols else mx.zeros((int(size), 0),
+                                                        dtype=mx.int64)
+
+
+def _lexsort_cols(flat):
+    order = mx.arange(flat.shape[0])
+    for k in range(flat.shape[1] - 1, -1, -1):
+        order = mx.take(order, mx.argsort(mx.take(flat[:, k], order)))
+    return order
+
+
+def _unique_dim(self, dim, sorted=True, return_inverse=False, return_counts=False):
+    t = _mx(self)
+    if t.ndim == 0:
+        return _raise("unique_dim 0-dim")
+    ax = dim % t.ndim
+    tm = mx.moveaxis(t, ax, 0)
+    n = tm.shape[0]
+    if n == 0:
+        return _raise("unique_dim empty")
+    R = int(np.prod(tm.shape[1:])) if tm.ndim > 1 else 1
+    flat = tm.reshape(n, R)
+    # aten ignores `sorted`: values come back lex-ordered either way.
+    order = _lexsort_cols(flat)
+    srt = mx.take(flat, order, axis=0)
+    same = mx.all(srt[1:] == srt[:-1], axis=-1)
+    change = mx.concatenate([mx.array([True]), ~same])
+    nuniq = int(np.array(mx.sum(change.astype(mx.int32))))
+    bpos = mx.take(mx.argsort(~change), mx.arange(nuniq))
+    uniq = mx.take(srt, bpos, axis=0)
+    uniq = mx.moveaxis(uniq.reshape((nuniq,) + tm.shape[1:]), 0, ax)
+    sinv = mx.cumsum(change.astype(mx.int32), axis=0) - 1
+    rev = mx.argsort(order)
+    inv = mx.take(sinv, rev).astype(mx.int64)
+    ext = mx.concatenate([bpos, mx.array([n])])
+    cnt = (ext[1:] - ext[:-1]).astype(mx.int64)
+    return uniq, inv, cnt
+
+
+def _unique2(a, sorted=True, return_inverse=False, return_counts=False):
+    # aten._unique2: sorted unique over the flattened input. aten ignores
+    # `sorted` (ordered values either way, checked on torch 2.15), and
+    # unrequested extras come back as empty int64 tensors. mx.unique pads
+    # its fixed-size output at the tail with count 0, so the true unique
+    # count is the number of positive counts.
+    t = _mx(a)
+    bool_dt = getattr(mx, "bool_", mx.uint8)
+    back = t.dtype == bool_dt
+    if back:
+        t = t.astype(mx.uint8)  # mx.sort runs bool only on the CPU stream
+    flat = t.reshape(-1)
+    v, inv, cnt = mx.unique(flat, flat.shape[0],
+                            return_inverse=True, return_counts=True)
+    n = int(np.array(mx.sum((cnt > 0).astype(mx.int32))))
+    out = v[:n].astype(bool_dt) if back else v[:n]
+    e = mx.zeros((0,), dtype=mx.int64)
+    return (out,
+            inv.astype(mx.int64) if return_inverse else e,
+            cnt[:n].astype(mx.int64) if return_counts else e)
+
+
+def _unique(a, sorted=True, return_inverse=False):
+    # aten._unique: the (values, inverse) pair of _unique2.
+    v, inv, _ = _unique2(a, sorted, return_inverse, False)
+    return v, inv
+
+
+def _unique_torch(a, sorted=True, return_inverse=False, return_counts=False, dim=None):
+    # torch.unique: python API drops unrequested extras and dispatches
+    # to unique_dim semantics when `dim` is given.
+    if dim is not None:
+        v, inv, cnt = _unique_dim(a, dim, sorted, True, True)
+    else:
+        v, inv, cnt = _unique2(a, sorted, True, True)
+    out = (v,)
+    if return_inverse:
+        out += (inv,)
+    if return_counts:
+        out += (cnt,)
+    return out[0] if len(out) == 1 else out
+
+
+def _unique_consecutive(a, return_inverse=False, return_counts=False, dim=None):
+    a = _mx(a)
+    if a.ndim == 0:
+        return _raise("unique_consecutive 0-dim")
+    if dim is None:
+        a = a.reshape(-1)
+        ax = 0
+    else:
+        ax = dim % a.ndim
+        # aten fills all three extras whenever dim is given (unique_dim
+        # semantics); only the flattened form empties unrequested extras.
+        return_inverse = return_counts = True
+    am = mx.moveaxis(a, ax, 0)
+    n = am.shape[0]
+    keep = mx.concatenate([
+        mx.ones((1,), dtype=getattr(mx, "bool_", mx.uint8)),
+        mx.any(am[1:] != am[:-1], axis=tuple(range(1, am.ndim))),
+    ])
+    cnt_arr = mx.sum(keep.astype(mx.int32))
+    order = mx.argsort((~keep).astype(mx.int32))
+    kept = order[:int(np.array(cnt_arr))]
+    out = mx.take(am, kept, axis=0)
+    out = mx.moveaxis(out, 0, ax)
+    # flattened form: unrequested extras come back as empty int64 tensors.
+    e = mx.zeros((0,), dtype=mx.int64)
+    inv = (mx.cumsum(keep.astype(mx.int32), axis=0) - 1).astype(mx.int64) if return_inverse else e
+    ends = mx.concatenate([kept[1:], mx.array([n], dtype=kept.dtype)])
+    counts = (ends - kept).astype(mx.int64) if return_counts else e
+    return (out, inv, counts)
+
+
+def _unique_consecutive_torch(a, return_inverse=False, return_counts=False, dim=None):
+    # torch.unique_consecutive: python API drops unrequested extras.
+    v, inv, cnt = _unique_consecutive(a, True, True, dim)
+    out = (v,)
+    if return_inverse:
+        out += (inv,)
+    if return_counts:
+        out += (cnt,)
+    return out[0] if len(out) == 1 else out
+
+
 _FUNC_SPECS = {
     "matmul": mx.matmul, "bmm": mx.matmul, "mm": mx.matmul,
     "addmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m1, m2),
@@ -2051,6 +2244,11 @@ _FUNC_SPECS = {
     "rsub": lambda a, b: _mx(b) - _mx(a),
     "masked_fill": lambda a, m, v: mx.where(_bool_mask(m, "aten.masked_fill"), v, a),
     "masked_fill_": lambda a, m, v: mx.where(_bool_mask(m, "aten.masked_fill_"), v, a),
+    "masked_select": _masked_select,
+    "nonzero": _nonzero, "nonzero_numpy": _nonzero_numpy,
+    "nonzero_static": _nonzero_static,
+    "_unique": _unique, "_unique2": _unique2, "unique": _unique_torch,
+    "unique_consecutive": _unique_consecutive, "unique_dim": _unique_dim,
     # PT-IDX-b: aten.bincount (embedding-gradient accumulation) — scatter-add
     # into a zeros(minlength..max+1) buffer via array.at[].add.
     "bincount": _bincount,
@@ -2133,6 +2331,9 @@ def _build_func_table():
         ("torch.embedding", lambda idx, w, *a_, **k_: _mx(w)[_int_index(idx, "torch.embedding")]),
         ("operator.getitem", lambda t, i: _raise("operator.getitem: a bool index tensor is a mask in aten, not an int index") if _has_bool_index(i) else t[i]),
         ("operator.matmul", mx.matmul),
+        # spec entries hold the aten shape; the python API drops
+        # unrequested extras, so the call-fn binding needs the selector.
+        ("torch.unique_consecutive", _unique_consecutive_torch),
         ("operator.add", _FUNC_SPECS["add"]),
         ("operator.sub", _FUNC_SPECS["sub"]),
         ("operator.mul", _FUNC_SPECS["mul"]),

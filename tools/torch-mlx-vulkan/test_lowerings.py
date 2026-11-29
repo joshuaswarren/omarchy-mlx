@@ -4250,6 +4250,57 @@ def test_order_stats():
                    {"return_inverse": True, "dim": 0}),
           torch.ops.aten.unique_consecutive(m2, return_inverse=True, dim=0),
           name="unique_consecutive dim", exact={0, 1})
+
+    # Q-53 ordering: _unique/_unique2 sort the flattened input and return
+    # EMPTY int64 extras for unrequested flags; `sorted` is a no-op at
+    # aten level (values stay ordered either way).
+    for ri, rc in [(False, False), (True, False), (False, True), (True, True)]:
+        close(run_aten(torch.ops.aten._unique2.default, (xu,),
+                       {"sorted": True, "return_inverse": ri, "return_counts": rc}),
+              torch.ops.aten._unique2(xu, sorted=True, return_inverse=ri,
+                                      return_counts=rc),
+              name=f"_unique2 ri={ri} rc={rc}", exact={0, 1, 2})
+    close(run_aten(torch.ops.aten._unique2.default, (xu,), {"sorted": False,
+                   "return_inverse": True, "return_counts": True}),
+          torch.ops.aten._unique2(xu, sorted=False, return_inverse=True,
+                                  return_counts=True),
+          name="_unique2 sorted=F", exact={0, 1, 2})
+    close(run_aten(torch.ops.aten._unique.default, (xu,), {"return_inverse": True}),
+          torch.ops.aten._unique(xu, return_inverse=True), name="_unique",
+          exact={0, 1})
+    close(run_aten(torch.ops.aten._unique.default, (xu,), {}),
+          torch.ops.aten._unique(xu), name="_unique bare", exact={0, 1})
+    # unrequested extras are empty int64, not populated tensors
+    out = run_aten(torch.ops.aten.unique_consecutive.default, (xu,), {})
+    ref = torch.ops.aten.unique_consecutive(xu)
+    for i in range(3):
+        on, rn = np.array(out[i]), ref[i].numpy()
+        assert on.shape == rn.shape and np.array_equal(on.astype(np.int64), rn.astype(np.int64)), \
+            ("unique_consecutive bare", i, on, rn)
+        exp_dt = np.int64 if i else rn.dtype
+        assert on.dtype == exp_dt, ("unique_consecutive bare dtype", i, on.dtype, exp_dt)
+    # unique_dim sorts rows even when sorted=False (aten ignores the flag)
+    close(run_aten(torch.ops.aten.unique_dim.default, (m2,),
+                   {"dim": 0, "sorted": False, "return_inverse": True,
+                    "return_counts": True}),
+          torch.ops.aten.unique_dim(m2, dim=0, sorted=False, return_inverse=True,
+                                    return_counts=True),
+          name="unique_dim sorted=F", exact={0, 1, 2})
+    # nonzero/nonzero_numpy emit int64 coords in row-major flat order
+    nzw = torch.tensor([[0., 5., 0.], [7., 0., 9.]])
+    nz_out = run_aten(torch.ops.aten.nonzero.default, (nzw,), {})
+    assert np.array(nz_out).dtype == np.int64 and \
+        np.array_equal(np.array(nz_out), torch.nonzero(nzw).numpy()), np.array(nz_out)
+    npz = run_aten(torch.ops.aten.nonzero_numpy.default, (nzw,), {})
+    ref = torch.nonzero(nzw, as_tuple=True)
+    for i in range(2):
+        assert np.array(npz[i]).dtype == np.int64 and \
+            np.array_equal(np.array(npz[i]), ref[i].numpy()), (i, np.array(npz[i]))
+    # masked_select gathers in row-major flat order
+    ms = run_aten(torch.ops.aten.masked_select.default,
+                  (torch.tensor([[5., 1.], [9., 3.]]),
+                   torch.tensor([[True, True], [False, True]])), {})
+    assert np.array_equal(np.array(ms), np.array([5., 1., 3.])), np.array(ms)
     print("test_order_stats PASS")
 
 
