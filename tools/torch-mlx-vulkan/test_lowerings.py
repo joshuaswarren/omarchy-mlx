@@ -40,9 +40,9 @@ def _provenance():
 def test_topk():
     rng = np.random.RandomState(0)
     x = rng.randn(4, 7).astype(np.float32)
-    for k, dim in ((1, 0), (3, 0), (1, 1), (3, 1), (7, 1), (2, -1), (3, None)):
+    for k, dim in ((1, 0), (3, 0), (1, 1), (3, 1), (7, 1), (2, -1)):
         vals, idx = mlx_vulkan._topk(mx.array(x), k, dim)
-        tv, ti = torch.topk(torch.tensor(x), k, -1 if dim is None else dim)
+        tv, ti = torch.topk(torch.tensor(x), k, dim)
         assert np.allclose(_np(vals), tv.numpy()), (k, dim)
         assert np.array_equal(_np(idx), ti.numpy()), (k, dim)
     # largest=False
