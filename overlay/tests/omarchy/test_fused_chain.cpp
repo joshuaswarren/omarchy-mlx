@@ -2053,6 +2053,16 @@ TEST_CASE("fused gemv default: the part rule") {
   CHECK_FALSE(omarchy::fused_gemv_off_default_part(""));
 }
 
+TEST_CASE("sdpa online rope default: G13G is off") {
+  unsetenv("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS");
+  CHECK_EQ(omarchy::sdpa_online_rope_max_keys("Apple M1 (G13G B1)", 128, false), 0u);
+  CHECK_EQ(omarchy::sdpa_online_rope_max_keys("Apple M1 (G13G B1)", 256, true), 0u);
+  CHECK(omarchy::sdpa_online_rope_max_keys("Apple M1 Max (G13C C0)", 128, false) != 0u);
+  CHECK(omarchy::sdpa_online_rope_max_keys("Apple M2 Max (G14C B1)", 128, false) != 0u);
+  CHECK(omarchy::sdpa_online_rope_max_keys("Apple M6 (G18G B1)", 128, false) != 0u);
+  CHECK_FALSE(omarchy::sdpa_online_rope_default("Apple M1 (G13G B1)", 128));
+}
+
 TEST_CASE("gemv epilogue-only route: the part rule") {
   CHECK(omarchy::gemv_epilogue_only_part("Apple M2 Max (G14C B1)"));
   CHECK(omarchy::gemv_epilogue_only_part("Apple M4 (G16G B1)"));
