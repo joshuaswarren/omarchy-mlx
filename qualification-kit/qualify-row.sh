@@ -65,6 +65,11 @@ if [ -z "$machine_id" ]; then
 fi
 
 receipt="$PWD/qualification-linux-$machine_id.json"
+i=2
+while [ -e "$receipt" ]; do
+  receipt="$PWD/qualification-linux-$machine_id-$i.json"
+  i=$((i + 1))
+done
 mkdir -p "$ASSET_CACHE"
 
 WHEEL='mlx_omarchy-0.32.4.dev202611221646+60ed498-cp314-cp314-linux_aarch64.whl'
