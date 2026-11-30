@@ -4602,6 +4602,8 @@ TEST_CASE(
       caps.max_compute_work_group_size[0] >= 1024u &&
       caps.max_compute_shared_memory_size >= 16896u &&
       (caps.subgroup_operations & kFeatures) == kFeatures;
+  const bool is_g13c =
+      caps.device_name.find("G13C") != std::string::npos;
   Stream stream = gpu_stream();
   enable_fusion();
   set_compile_mode(CompileMode::disabled);
@@ -4609,7 +4611,7 @@ TEST_CASE(
   const int H = 8;
   const int KVH = 2;
   const int D = 128;
-  const int CAP = 1280;
+  const int CAP = 2112;
   const float scale = 1.0f / std::sqrt(static_cast<float>(D));
   array xq_4d = astype(
       random::normal(Shape{1, H, 1, D}, float32, std::nullopt, stream),
@@ -4673,13 +4675,18 @@ TEST_CASE(
   std::string saved_g13c = prev_g13c ? std::string(prev_g13c) : std::string();
   const bool had_g13c = (prev_g13c != nullptr);
 
-  auto run = [&](int pos, const char* g13c_flag) {
+  auto run = [&](int pos, const char* g13c_flag, const char* blk_flag) {
     setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
     setenv("MLX_OMARCHY_FUSED_TRIO", "1", 1);
     setenv("MLX_OMARCHY_ROPE_NORM_PAIR", "0", 1);
     setenv("MLX_OMARCHY_SDPA_ONLINE", "1", 1);
     setenv("MLX_OMARCHY_SDPA_ONLINE_ROPE", "1", 1);
     setenv("MLX_OMARCHY_SDPA_G13C_FAST", g13c_flag, 1);
+    if (blk_flag != nullptr) {
+      setenv("MLX_OMARCHY_SDPA_G13C_BLK", blk_flag, 1);
+    } else {
+      unsetenv("MLX_OMARCHY_SDPA_G13C_BLK");
+    }
 
     array keys_cache = astype(
         array(keys_host.data(), {1, KVH, CAP, D}, float32), bfloat16, stream);
@@ -4723,8 +4730,8 @@ TEST_CASE(
 
   // Cover b2kv (<1024: 0 & 1 tail keys) and b4kf (>=1024: 0, 1, 2, 3 tail keys).
   for (int pos : {135, 511, 1023, 1056, 1089, 1122, 1155}) {
-    auto [a_base, k_base, lk_base] = run(pos, "0");
-    auto [a_fast, k_fast, lk_fast] = run(pos, "1");
+    auto [a_base, k_base, lk_base] = run(pos, "0", nullptr);
+    auto [a_fast, k_fast, lk_fast] = run(pos, "1", nullptr);
     const int k_len = pos + 1;
     INFO("pos=" << pos << " k_len=" << k_len);
     if (ready) {
@@ -4733,7 +4740,11 @@ TEST_CASE(
           static_cast<int64_t>(
               omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128));
       const auto expect_kernel = (k_len >= 1024)
-          ? omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4
+          ? (is_g13c
+                 ? omarchy::ComputeKernel::
+                       SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8
+                 : omarchy::ComputeKernel::
+                       SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4)
           : omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13C;
       CHECK_EQ(lk_fast, static_cast<int64_t>(expect_kernel));
     }
@@ -4763,9 +4774,79 @@ TEST_CASE(
         max_bf16_ulp = diff;
       }
     }
-    CHECK_LE(max_bf16_ulp, 1u);
+    // BEY-05: the G13C default at k_len>=1024 is BLK=8, whose rescale
+    // grouping differs from the baseline kernel's — accumulation order
+    // moves up to 2 bf16-ULP (observed 2 at k_len=1123); <1024 keeps the
+    // long-standing BLK=2 route and the tighter bound.
+    CHECK_LE(max_bf16_ulp, (k_len >= 1024 && is_g13c) ? 2u : 1u);
   }
 
+  // BEY-05: forced-BLK env override. k_len 2049 hits every tail class
+  // (2049 = 2*1024+1: mod 2,4,6,8 all non-zero patterns plus block
+  // boundaries); 512 exercises forced BLK>2 below the 1024 auto gate.
+  for (int pos : {511, 2048}) {
+    auto [a_base, k_base, lk_base] = run(pos, "0", nullptr);
+    for (const auto& [flag, kern] :
+         std::vector<std::pair<const char*, omarchy::ComputeKernel>>{
+             {"2", omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13C},
+             {"4",
+              omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4},
+             {"6",
+              omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB6},
+             {"8",
+              omarchy::ComputeKernel::
+                  SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8}}) {
+      auto [a_ovr, k_ovr, lk_ovr] = run(pos, "1", flag);
+      INFO("pos=" << pos << " blk=" << flag);
+      if (ready) {
+        CHECK_EQ(lk_ovr, static_cast<int64_t>(kern));
+      }
+      expect_bit_exact(k_base, k_ovr, stream);
+      array ab_f = astype(a_base, float32, stream);
+      array af_f = astype(a_ovr, float32, stream);
+      eval({ab_f, af_f});
+      sync_stream(stream);
+      const size_t n = ab_f.size();
+      const float* pb = ab_f.data<float>();
+      const float* pf = af_f.data<float>();
+      uint32_t max_bf16_ulp = 0u;
+      for (size_t i = 0; i < n; ++i) {
+        uint32_t ub = 0u;
+        uint32_t uf = 0u;
+        std::memcpy(&ub, &pb[i], 4);
+        std::memcpy(&uf, &pf[i], 4);
+        uint16_t hb = static_cast<uint16_t>(ub >> 16);
+        uint16_t hf = static_cast<uint16_t>(uf >> 16);
+        int32_t ob = (hb & 0x8000u) ? -static_cast<int32_t>(hb & 0x7fffu)
+                                    : static_cast<int32_t>(hb);
+        int32_t of = (hf & 0x8000u) ? -static_cast<int32_t>(hf & 0x7fffu)
+                                    : static_cast<int32_t>(hf);
+        uint32_t diff = static_cast<uint32_t>(ob > of ? (ob - of) : (of - ob));
+        if (diff > max_bf16_ulp) {
+          max_bf16_ulp = diff;
+        }
+      }
+      CHECK_LE(max_bf16_ulp, 1u);
+    }
+  }
+
+  // Invalid values keep the default route.
+  {
+    auto [a_base, k_base, lk_base] = run(2048, "0", nullptr);
+    auto [a_ovr, k_ovr, lk_ovr] = run(2048, "1", "5");
+    if (ready) {
+      CHECK_EQ(
+          lk_ovr,
+          static_cast<int64_t>(
+              is_g13c
+                  ? omarchy::ComputeKernel::
+                        SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8
+                  : omarchy::ComputeKernel::
+                        SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4));
+    }
+  }
+
+  unsetenv("MLX_OMARCHY_SDPA_G13C_BLK");
   if (had_g13c) {
     setenv("MLX_OMARCHY_SDPA_G13C_FAST", saved_g13c.c_str(), 1);
   } else {

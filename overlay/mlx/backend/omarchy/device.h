@@ -1213,6 +1213,22 @@ inline bool qmm_lm_r2s32_default(const std::string& device_name) {
       device_name.find("G13G") != std::string::npos;
 }
 
+// Forced key-block size for the G13C HD=128 SdpaOnlineRope fast path
+// (MLX_OMARCHY_SDPA_G13C_BLK): 2, 4, 6 or 8 selects that blocked-online-
+// softmax build on any k_len; 0/unset/other keeps the default route
+// (2-key below 1024 keys, 8-key at 1024+ on G13C — BEY-05 winner;
+// 4-key at 1024+ on G14C/G18G). Pure.
+inline uint32_t sdpa_g13c_blk_setting() {
+  const char* env = std::getenv("MLX_OMARCHY_SDPA_G13C_BLK");
+  if (env == nullptr) {
+    return 0u;
+  }
+  const unsigned long v = std::strtoul(env, nullptr, 10);
+  return (v == 2ul || v == 4ul || v == 6ul || v == 8ul)
+      ? static_cast<uint32_t>(v)
+      : 0u;
+}
+
 // Upfront 8-load Q4_ROWS Multi GEMV (QmmVecQ4MultiSubgroupBF16R2S8W2Upfront):
 // preserves 1-wave load coalescing (2 waits) on G14C and G13G where register
 // headroom sits well below the 104 half-reg cliff, while leaving G13C on the

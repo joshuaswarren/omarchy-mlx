@@ -509,6 +509,83 @@ void main() {
         o2 = fma(o2, factor, p * uintBitsToFloat(vw.y << 16u));
         o3 = fma(o3, factor, p * uintBitsToFloat(vw.y & 0xffff0000u));
       }
+#elif defined(SDPA_G13C_BLK) && (SDPA_G13C_BLK > 4)
+      // Generic N-key blocked online softmax (BLK=6, BLK=8 builds): K-first
+      // loads, one rescale per block, right-associated value accumulate to
+      // match the BLK=4 form. Constant-bound loops unroll under -O.
+      uint key = sg + uint(SUBGROUPS);
+      uint blk_end =
+          (last_key > (uint(SDPA_G13C_BLK) - 1u) * uint(SUBGROUPS))
+              ? (last_key - (uint(SDPA_G13C_BLK) - 1u) * uint(SUBGROUPS))
+              : 0u;
+      for (; key < blk_end; key += uint(SDPA_G13C_BLK) * uint(SUBGROUPS)) {
+        uvec2 kwb[SDPA_G13C_BLK];
+        float sb[SDPA_G13C_BLK];
+        for (uint b = 0u; b < uint(SDPA_G13C_BLK); ++b) {
+          kwb[b] = key_data.values[k_idx + b * k_step];
+        }
+        k_idx += uint(SDPA_G13C_BLK) * k_step;
+        for (uint b = 0u; b < uint(SDPA_G13C_BLK); ++b) {
+          sb[b] = subgroupAdd(fma(q0, uintBitsToFloat(kwb[b].x << 16u),
+              fma(q1, uintBitsToFloat(kwb[b].x & 0xffff0000u),
+              fma(q2, uintBitsToFloat(kwb[b].y << 16u),
+                  q3 * uintBitsToFloat(kwb[b].y & 0xffff0000u)))));
+        }
+        uvec2 vwb[SDPA_G13C_BLK];
+        for (uint b = 0u; b < uint(SDPA_G13C_BLK); ++b) {
+          vwb[b] = value_data.values[v_idx + b * v_step];
+        }
+        v_idx += uint(SDPA_G13C_BLK) * v_step;
+
+        float pb[SDPA_G13C_BLK];
+        float new_max = m_i;
+        for (uint b = 0u; b < uint(SDPA_G13C_BLK); ++b) {
+          new_max = max(new_max, sb[b]);
+        }
+        float factor = exp2(m_i - new_max);
+        float lsum = 0.0;
+        for (uint b = 0u; b < uint(SDPA_G13C_BLK); ++b) {
+          pb[b] = exp2(sb[b] - new_max);
+          lsum += pb[b];
+        }
+        m_i = new_max;
+        l_i = fma(l_i, factor, lsum);
+        float t0 = pb[SDPA_G13C_BLK - 1] * uintBitsToFloat(vwb[SDPA_G13C_BLK - 1].x << 16u);
+        float t1 = pb[SDPA_G13C_BLK - 1] * uintBitsToFloat(vwb[SDPA_G13C_BLK - 1].x & 0xffff0000u);
+        float t2 = pb[SDPA_G13C_BLK - 1] * uintBitsToFloat(vwb[SDPA_G13C_BLK - 1].y << 16u);
+        float t3 = pb[SDPA_G13C_BLK - 1] * uintBitsToFloat(vwb[SDPA_G13C_BLK - 1].y & 0xffff0000u);
+        for (uint b = uint(SDPA_G13C_BLK) - 1u; b > 0u; --b) {
+          uvec2 vwb_ = vwb[b - 1u];
+          t0 = fma(pb[b - 1u], uintBitsToFloat(vwb_.x << 16u), t0);
+          t1 = fma(pb[b - 1u], uintBitsToFloat(vwb_.x & 0xffff0000u), t1);
+          t2 = fma(pb[b - 1u], uintBitsToFloat(vwb_.y << 16u), t2);
+          t3 = fma(pb[b - 1u], uintBitsToFloat(vwb_.y & 0xffff0000u), t3);
+        }
+        o0 = fma(o0, factor, t0);
+        o1 = fma(o1, factor, t1);
+        o2 = fma(o2, factor, t2);
+        o3 = fma(o3, factor, t3);
+      }
+      for (; key < last_key; key += uint(SUBGROUPS)) {
+        kw = key_data.values[k_idx];
+        k_idx += k_step;
+        dot = fma(q0, uintBitsToFloat(kw.x << 16u),
+              fma(q1, uintBitsToFloat(kw.x & 0xffff0000u),
+              fma(q2, uintBitsToFloat(kw.y << 16u),
+                  q3 * uintBitsToFloat(kw.y & 0xffff0000u))));
+        float score = subgroupAdd(dot);
+        vw = value_data.values[v_idx];
+        v_idx += v_step;
+        float new_max = max(m_i, score);
+        float factor = exp2(m_i - new_max);
+        float p = exp2(score - new_max);
+        m_i = new_max;
+        l_i = fma(l_i, factor, p);
+        o0 = fma(o0, factor, p * uintBitsToFloat(vw.x << 16u));
+        o1 = fma(o1, factor, p * uintBitsToFloat(vw.x & 0xffff0000u));
+        o2 = fma(o2, factor, p * uintBitsToFloat(vw.y << 16u));
+        o3 = fma(o3, factor, p * uintBitsToFloat(vw.y & 0xffff0000u));
+      }
 #elif defined(SDPA_G13C_BLK) && (SDPA_G13C_BLK == 2)
       uint key = sg + uint(SUBGROUPS);
       uint blk2_end =

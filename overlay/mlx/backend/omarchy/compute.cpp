@@ -407,6 +407,8 @@
 #include "sdpa_decode_online_rope_sg32_bf16_hd128.h"
 #include "sdpa_decode_online_rope_sg32_bf16_hd128_g13c.h"
 #include "sdpa_decode_online_rope_sg32_bf16_hd128_g13c_b4.h"
+#include "sdpa_decode_online_rope_sg32_bf16_hd128_g13c_b6.h"
+#include "sdpa_decode_online_rope_sg32_bf16_hd128_g13c_b8.h"
 #include "sdpa_decode_online_rope_outgate_sg32_bf16_hd128.h"
 #include "sdpa_decode_online_rope_outgate_sg32_bf16_hd128_g13c.h"
 #include "sdpa_decode_online_rope_sg32_bf16_hd256.h"
@@ -1553,6 +1555,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4:
       return {sdpa_decode_online_rope_sg32_bf16_hd128_g13c_b4,
               sdpa_decode_online_rope_sg32_bf16_hd128_g13c_b4_size};
+    case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB6:
+      return {sdpa_decode_online_rope_sg32_bf16_hd128_g13c_b6,
+              sdpa_decode_online_rope_sg32_bf16_hd128_g13c_b6_size};
+    case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8:
+      return {sdpa_decode_online_rope_sg32_bf16_hd128_g13c_b8,
+              sdpa_decode_online_rope_sg32_bf16_hd128_g13c_b8_size};
     case ComputeKernel::SdpaDecodeOnlineSg32BF16Hd256:
       return {sdpa_decode_online_sg32_bf16_hd256,
               sdpa_decode_online_sg32_bf16_hd256_size};
