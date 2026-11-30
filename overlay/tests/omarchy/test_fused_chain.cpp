@@ -4774,7 +4774,11 @@ TEST_CASE(
         max_bf16_ulp = diff;
       }
     }
-    CHECK_LE(max_bf16_ulp, 1u);
+    // BEY-05: the G13C default at k_len>=1024 is BLK=8, whose rescale
+    // grouping differs from the baseline kernel's — accumulation order
+    // moves up to 2 bf16-ULP (observed 2 at k_len=1123); <1024 keeps the
+    // long-standing BLK=2 route and the tighter bound.
+    CHECK_LE(max_bf16_ulp, (k_len >= 1024 && is_g13c) ? 2u : 1u);
   }
 
   // BEY-05: forced-BLK env override. k_len 2049 hits every tail class
