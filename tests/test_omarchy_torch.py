@@ -799,6 +799,9 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         ref = torch.bincount(torch.tensor([], dtype=torch.int64), minlength=6)
         got = torch.from_numpy(np.array(bc(mx.zeros((0,), dtype=mx.int64), minlength=6)))
         self.assertTrue(torch.equal(got, ref), (got, ref))
+        # non-integral input raises NotImplementedError so the node falls
+        # back to torch CPU, which owns the error for it
+        self.assertRaises(NotImplementedError, bc, mx.array([0.5, 1.5]))
 
 
 
