@@ -2165,8 +2165,13 @@ inline bool greedy_word_preferred(const std::string& device_name) {
 // because it was measured faster at the linear-layer shapes and in bf16 prefill:
 //   G16G (Apple M4, Honeykrisp Apple9 port with VK_KHR_cooperative_matrix): receipts/2026-11-01-m4-cooperative-matrix-default.
 // Elsewhere the cooperative matrix keeps the pick (receipts/2026-09-12-prefill-fma-qualify). Attention-shaped matmuls are not affected.
-// Keyed on the device name so an unmeasured part keeps the cooperative matrix; dispatch_matmul passes the executing device's name. Pure.
+// Keyed on the device name so an unmeasured part keeps the cooperative matrix; dispatch_matmul passes the executing device's name.
+// MLX_OMARCHY_MATMUL_BF16_FMA_OVER_COOPMAT=0/1 overrides on any part. Pure.
 inline bool matmul_bf16_fma_over_coopmat_part(const std::string& device_name) {
+  if (const char* env =
+          std::getenv("MLX_OMARCHY_MATMUL_BF16_FMA_OVER_COOPMAT")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
   return device_name.find("G16G") != std::string::npos;
 }
 

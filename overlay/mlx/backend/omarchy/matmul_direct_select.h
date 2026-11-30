@@ -109,9 +109,17 @@ inline DirectMatmulRoute select_direct_matmul_route(
     uint32_t m,
     uint32_t n,
     DirectMatmulRoute shipped) {
+  // MLX_OMARCHY_DIRECT_MATMUL: "0" keeps the shipped route on every part.
+  // Any other non-empty value except "1" is a device-name substring used in
+  // place of the real name for row matching — "G14C" on an unlisted part
+  // (G15G/G15S/G15C) runs that part's measured rows for screening.
+  // Unset, empty and "1" match natively.
   if (const char* env = omarchy::env_str("MLX_OMARCHY_DIRECT_MATMUL")) {
     if (std::strcmp(env, "0") == 0) {
       return shipped;
+    }
+    if (env[0] != '\0' && std::strcmp(env, "1") != 0) {
+      device_name = env;
     }
   }
   for (const auto& row : rows) {
