@@ -3435,6 +3435,97 @@ TEST_CASE("rope-epi covers vd>128 on the member route and refuses token4") {
   expect_bit_exact(off.values, on_token4.values, stream);
 }
 
+// issue 1017 (SUP-309 drift): eval_gpu's online_wanted gate defers the
+// online default to an explicit split-K override whenever
+// MLX_OMARCHY_SDPA_ONLINE is unset. The fold planner and the fold-plan
+// cache key must read the same state: an armed online-rope plan
+// dispatches ahead of the online_wanted gate, so a split arm that only
+// exported a split override would still run the fused online kernel.
+TEST_CASE("sdpa online rope defers to explicit split overrides with SDPA_ONLINE unset") {
+  omarchy::CapabilityReport caps;
+  caps.device_name = "Apple M1 Max (G13C C0)";
+  caps.subgroup_size = 32;
+  caps.subgroup_operations =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
+  caps.max_compute_work_group_invocations = 1024;
+  caps.max_compute_work_group_size[0] = 1024;
+  caps.max_compute_shared_memory_size = 32768;
+
+  const char* names[] = {
+      "MLX_OMARCHY_SDPA_ONLINE",
+      "MLX_OMARCHY_SDPA_ONLINE_ROPE",
+      "MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS",
+      "MLX_OMARCHY_SDPA_DECODE_SPLIT",
+      "MLX_OMARCHY_SDPA_SPLIT_PV",
+      "MLX_OMARCHY_SDPA_SPLIT_BK64",
+      "MLX_OMARCHY_SDPA_SPLIT_MERGE",
+      "MLX_OMARCHY_SDPA_SPLIT_P1KV",
+      "MLX_OMARCHY_SDPA_SPLIT_QROPE"};
+  std::vector<std::optional<std::string>> saved;
+  for (const char* n : names) {
+    const char* v = std::getenv(n);
+    saved.push_back(v ? std::optional<std::string>(v) : std::nullopt);
+    unsetenv(n);
+  }
+  omarchy::env_note_eval();
+
+  // Control: the part default admits the fold on G13C at this k_len.
+  CHECK(omarchy::sdpa_online_rope_enabled(caps, 512u, 128, false));
+
+  // Every explicit split-K override defers the default, matching
+  // online_wanted in ScaledDotProductAttention::eval_gpu.
+  for (int i = 3; i < 8; ++i) {
+    setenv(names[i], "1", 1);
+    omarchy::env_note_eval();
+    CHECK_FALSE(omarchy::sdpa_online_rope_enabled(caps, 512u, 128, false));
+    unsetenv(names[i]);
+    omarchy::env_note_eval();
+  }
+
+  // An explicit SDPA_ONLINE force still takes the online route.
+  setenv("MLX_OMARCHY_SDPA_ONLINE", "1", 1);
+  setenv("MLX_OMARCHY_SDPA_DECODE_SPLIT", "1", 1);
+  omarchy::env_note_eval();
+  CHECK(omarchy::sdpa_online_rope_enabled(caps, 512u, 128, false));
+  // SDPA_ONLINE=0 still disables.
+  setenv("MLX_OMARCHY_SDPA_ONLINE", "0", 1);
+  omarchy::env_note_eval();
+  CHECK_FALSE(omarchy::sdpa_online_rope_enabled(caps, 512u, 128, false));
+  // An explicit ONLINE_ROPE opt-in wins over a split override.
+  unsetenv("MLX_OMARCHY_SDPA_ONLINE");
+  setenv("MLX_OMARCHY_SDPA_ONLINE_ROPE", "1", 1);
+  omarchy::env_note_eval();
+  CHECK(omarchy::sdpa_online_rope_enabled(caps, 512u, 128, false));
+  unsetenv("MLX_OMARCHY_SDPA_ONLINE_ROPE");
+  unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
+  omarchy::env_note_eval();
+
+  // The fold-plan cache key tracks the same plan-time env state: a split
+  // override set between dispatches must miss the cached fold plan, and
+  // the other plan-time inputs (the qrope fold gate and the max-keys
+  // ceiling) mix in too.
+  auto k_unset = omarchy::compute_fold_plan_key({});
+  for (int i = 0; i < 9; ++i) {
+    setenv(names[i], "1", 1);
+    omarchy::env_note_eval();
+    CHECK_NE(k_unset, omarchy::compute_fold_plan_key({}));
+    unsetenv(names[i]);
+    omarchy::env_note_eval();
+  }
+  CHECK_EQ(k_unset, omarchy::compute_fold_plan_key({}));
+
+  for (size_t i = 0; i < saved.size(); ++i) {
+    if (saved[i]) {
+      setenv(names[i], saved[i]->c_str(), 1);
+    } else {
+      unsetenv(names[i]);
+    }
+  }
+  omarchy::env_note_eval();
+}
+
 TEST_CASE("sdpa online rope norm: bit-exact output and k_cache with two fewer dispatches") {
   unsetenv("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS");
   CHECK(omarchy::sdpa_online_rope_default("Apple M1 Max (G13C C0)", 512u));

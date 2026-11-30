@@ -1557,6 +1557,13 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_ROPE_NORM_FOLD"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_ONLINE_ROPE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_ONLINE"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_DECODE_SPLIT"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_PV"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_BK64"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_MERGE"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_P1KV"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_QROPE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_FUSED_TRIO"));
   mix_env(omarchy::env_str("MLX_OMARCHY_ROPE_NORM_PAIR"));
   mix_env(omarchy::env_str("MLX_OMARCHY_NORM_PAIR128"));
@@ -5902,6 +5909,22 @@ bool sdpa_online_rope_enabled(
   const char* online_env = omarchy::env_str("MLX_OMARCHY_SDPA_ONLINE");
   if (online_env != nullptr && std::strcmp(online_env, "0") == 0) {
     return false;
+  }
+  if (online_env == nullptr || online_env[0] == '\0') {
+    // Same deference as the online_wanted gate in
+    // ScaledDotProductAttention::eval_gpu: this fold dispatches ahead of
+    // that gate, so without it a split arm still runs the fused kernel.
+    auto split_set = [](const char* name) {
+      const char* v = omarchy::env_str(name);
+      return v != nullptr && v[0] != '\0';
+    };
+    if (split_set("MLX_OMARCHY_SDPA_DECODE_SPLIT") ||
+        split_set("MLX_OMARCHY_SDPA_SPLIT_PV") ||
+        split_set("MLX_OMARCHY_SDPA_SPLIT_BK64") ||
+        split_set("MLX_OMARCHY_SDPA_SPLIT_MERGE") ||
+        split_set("MLX_OMARCHY_SDPA_SPLIT_P1KV")) {
+      return false;
+    }
   }
   if (!device_ok) {
     return false;
