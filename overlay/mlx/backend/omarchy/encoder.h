@@ -413,6 +413,24 @@ class MLX_API CommandEncoder
   // (plain input and output arrays), which otherwise could be freed
   // with completion == 0 while the queued commands still reference
   // them, and then be recycled or destroyed mid-flight.
+  // PAR-96: one bf16-to-f32 activation widen per (x buffer, element
+  // offset, element count) per batch instead of one per QMM call. The
+  // attention and MLP QMMs of a layer read the same activation, and
+  // sibling dispatches bound on the shared f32 buffer are read-after-
+  // read: they launch barrier-free behind the first QMM instead of
+  // each paying the dependent-to-coopmat boundary (~1.5 ms apiece on
+  // AGX). Entry validity is the source buffer's write epoch, which
+  // survives tracker clears, so a rewritten or recycled source can
+  // never alias stale content. Disabled under wave scheduling, whose
+  // tracker state updates at emit time rather than record time.
+  const array* find_widened_x_f32(
+      VkBuffer buffer, uint64_t elem_offset, uint64_t elem_count);
+  void note_widened_x_f32(
+      VkBuffer buffer,
+      uint64_t elem_offset,
+      uint64_t elem_count,
+      array widened);
+
   void note_binding_owner(const void* owner) {
     std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
     auto* buf = static_cast<VulkanBuffer*>(const_cast<void*>(owner));
@@ -773,6 +791,18 @@ class MLX_API CommandEncoder
   void reset_dependency_tracking();
   DependencyTracker tracker_;
   bool head_synced_{false};
+  // See find_widened_x_f32. Bounded; cleared on tracker reset.
+  struct WidenEntry {
+    VkBuffer buffer;
+    uint64_t elem_offset;
+    uint64_t elem_count;
+    uint64_t epoch;
+    // pending_ size when the widen was recorded; the wave-mode validity
+    // scan reads nodes buffered after it.
+    size_t note_pos;
+    array widened;
+  };
+  std::vector<WidenEntry> widen_cache_;
   // A copy, fill or inline update was recorded since the last full barrier.
   bool transfer_since_barrier_{false};
   // The carried tracker's access count crossed

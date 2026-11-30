@@ -10272,39 +10272,64 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           allow_rows128);
       uint32_t m_groups =
           (params.matrix_m + coopmat_rows - 1u) / coopmat_rows;
-      // Direct-global-load A: widen bf16 x to f32 once (the widening is
-      // exact, so the kernel k chain is bit-identical to the staged
-      // path), then the shader coopMatLoads A tiles straight from the
-      // f32 buffer - the x_s shared tile, its per-lane staging stores
-      // and address math never run.
       array x_f32(x_d.shape(), float32, nullptr, {});
-      array::Flags xf_flags;
-      xf_flags.contiguous = true;
-      xf_flags.row_contiguous = true;
-      xf_flags.col_contiguous = x_f32.size() <= 1;
-      x_f32.set_data(
-          allocate_omarchy(x_f32.nbytes()),
-          x_f32.size(),
-          Strides{1},
-          xf_flags,
-          0);
-      encoder.add_temporary(x_f32);
       {
-        omarchy::ComputeParams cparams;
-        cparams.count = checked_u32(x_d.size(), tag, out);
-        cparams.lhs_offset = checked_item_offset(x_d, x_d.size(), tag, out);
-        cparams.output_offset = 0;
-        std::array<omarchy::ComputeBinding, 3> cbindings{
-            binding(x_d), binding(x_d), binding(x_f32)};
-        encoder.dispatch_compute(
-            omarchy::ComputeKernel::CastBF16F32,
-            cbindings,
-            cparams,
-            omarchy::compute_dispatch_group_count(cparams.count));
+        // Direct-global-load A: widen bf16 x to f32 once (the widening
+        // is exact, so the kernel k chain is bit-identical to the
+        // staged path), then the shader coopMatLoads A tiles straight
+        // from the f32 buffer - the x_s shared tile, its per-lane
+        // staging stores and address math never run.
+        // PAR-96: consecutive QMMs of a layer widen the same activation,
+        // so the widen is shared per (x buffer, element offset, element
+        // count) through the encoder's widen cache; sibling QMMs bound
+        // on it read-after-read and launch barrier-free behind the
+        // first coopmat dispatch instead of each paying the boundary.
+        // MLX_OMARCHY_QMM_XF32_DEDUP=0 restores one widen per call.
+        static const bool dedup_widen = [] {
+          const char* e = std::getenv("MLX_OMARCHY_QMM_XF32_DEDUP");
+          return e == nullptr || e[0] != '0';
+        }();
+        const uint32_t x_elem_off =
+            checked_item_offset(x_d, x_d.size(), tag, out);
+        const omarchy::ComputeBinding x_src = binding(x_d);
+        const array* shared_x = dedup_widen ? encoder.find_widened_x_f32(
+            x_src.buffer, x_elem_off, x_d.size()) : nullptr;
+        if (shared_x != nullptr) {
+          x_f32 = *shared_x;
+        } else {
+        array::Flags xf_flags;
+        xf_flags.contiguous = true;
+        xf_flags.row_contiguous = true;
+        xf_flags.col_contiguous = x_f32.size() <= 1;
+        x_f32.set_data(
+            allocate_omarchy(x_f32.nbytes()),
+            x_f32.size(),
+            Strides{1},
+            xf_flags,
+            0);
+        encoder.add_temporary(x_f32);
+        {
+          omarchy::ComputeParams cparams;
+          cparams.count = checked_u32(x_d.size(), tag, out);
+          cparams.lhs_offset = x_elem_off;
+          cparams.output_offset = 0;
+          std::array<omarchy::ComputeBinding, 3> cbindings{
+              binding(x_d), binding(x_d), binding(x_f32)};
+          encoder.dispatch_compute(
+              omarchy::ComputeKernel::CastBF16F32,
+              cbindings,
+              cparams,
+              omarchy::compute_dispatch_group_count(cparams.count));
+        }
+        if (dedup_widen) {
+          encoder.note_widened_x_f32(
+              x_src.buffer, x_elem_off, x_d.size(), x_f32);
+        }
+        }
+        // The cast writes a fresh buffer: offset 0 in f32 elements, and
+        // every x offset the shader could see is even by construction.
+        params.lhs_offset = 0;
       }
-      // The cast writes a fresh buffer: offset 0 in f32 elements, and
-      // every x offset the shader could see is even by construction.
-      params.lhs_offset = 0;
       auto qmm_bindings = bindings;
       qmm_bindings[0] = binding(x_f32);
       // Prefill-axes experiments (receipts/2026-10-03-prefill-axes): env-
