@@ -42,19 +42,25 @@ inline bool sdpa_bf16_fast_enabled(
 // composed path. mlx-lm prefills prompt[:-1], so real prompt lengths
 // (ctx 512 -> 511, 2048 -> 2047, 4096 -> 4095) are always ragged. The
 // twins measured +74% 4B ctx-512 prefill on G13C (#1298, where the
-// default landed) and the ABBA receipt covering G14C is
-// receipts/2026-11-29-bey06-m2max-causal-flash. Unset env defaults on
-// for the measured parts (G13C, G14C); MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL
-// =1 forces it on anywhere, =0 keeps the aligned-only gate.
+// default landed) and the BEY-06 ABBA re-measured the tail on both Max
+// parts: +4.2% at ctx 512 on G14C (wash on G13C) but -2.8% at ctx 2048
+// (-3.0% on G13C), ids bit-exact — the epilogue pays only on short
+// prompts, so the default holds the twins to ragged k_len <= 1024 and
+// longer ragged K keeps the composed route. Unset env applies that
+// default on the measured parts (G13C, G14C);
+// MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL=1 forces it on anywhere at any
+// k_len, =0 keeps the aligned-only gate.
 inline bool sdpa_causal_flash_tail_default(
     const char* env,
-    const char* device_name) {
+    const char* device_name,
+    uint32_t k_len) {
   if (env != nullptr) {
     return env[0] == '1';
   }
   return device_name != nullptr &&
       (std::strstr(device_name, "G13C") != nullptr ||
-       std::strstr(device_name, "G14C") != nullptr);
+       std::strstr(device_name, "G14C") != nullptr) &&
+      k_len <= 1024u;
 }
 
 // Dispatch decision for the KV_HEADS=2 K/V amortization of the same
@@ -65,23 +71,20 @@ inline bool sdpa_causal_flash_tail_default(
 // count of at least 2 and an even query-head count (checked here);
 // q_len and k_len terms stay at the call site.
 // MLX_OMARCHY_SDPA_FLASH_KV semantics: "heads2" forces the twin wherever
-// the pair is legal (the old env-only behavior), any other set value
-// kills it, and unset defaults it on for the measured parts (G13C,
-// G14C, per the same BEY-06 receipt); the Q_CHUNK=8 twin it stacks on is
-// required, so the caller ands !qchunk_off.
+// the pair is legal, any other set value kills it, and unset leaves it
+// off. The BEY-06 ABBA measured it on G13C/G14C for a possible default:
+// a wash at ctx 512/2048 and -6.1% at ctx 4096 on G13C (wash on G14C),
+// bit-exact ids — it stays env-gated, and the Q_CHUNK=8 twin it stacks
+// on is required, so the caller ands !qchunk_off.
 inline bool sdpa_causal_flash_heads2_requested(
     const char* env,
     const char* device_name,
     uint32_t repeats,
     uint32_t heads) {
+  (void)device_name;
   const bool eligible = repeats >= 2u && (repeats % 2u) == 0u &&
       (heads % 2u) == 0u;
-  if (env != nullptr && env[0] != '\0') {
-    return std::strcmp(env, "heads2") == 0 && eligible;
-  }
-  return eligible && device_name != nullptr &&
-      (std::strstr(device_name, "G13C") != nullptr ||
-       std::strstr(device_name, "G14C") != nullptr);
+  return env != nullptr && std::strcmp(env, "heads2") == 0 && eligible;
 }
 
 } // namespace mlx::core::omarchy

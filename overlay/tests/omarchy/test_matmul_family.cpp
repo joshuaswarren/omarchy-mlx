@@ -6676,8 +6676,10 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
 
   EnvGuard rows_guard("MLX_OMARCHY_QMM_COOPMAT_ROWS");
   EnvGuard stepk_guard("MLX_OMARCHY_QMM_COOPMAT_STEPK");
+  EnvGuard p64_guard("MLX_OMARCHY_QMM_COOPMAT_P64_M");
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_ROWS");
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_STEPK");
+  unsetenv("MLX_OMARCHY_QMM_COOPMAT_P64_M");
 
   const std::string g13g = "Apple M1 (G13G B1)";
   const std::string g16s = "Apple M4 Pro (G16S B1)";
@@ -6791,16 +6793,27 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   CHECK(qmm_g4_pad_ratio_kernel(rows, sg4, step_k, false) ==
         ComputeKernel::QmmPrefillCoopmatBF16X32FullNLdsPad);
 
+  // G13C/G14C prefer the 64-row SG4 K=64 tile below M=1024 even when the
+  // 128-row grid clears the fill floor (BEY-06: +3.1..+9.7% ctx-512
+  // prefill, bit-exact, vs -0.4..-8.0% at 2048+); at M >= 1024 the
+  // 128-row SG8 pick is unchanged.
   rows = coopmat_tile_rows(512u, 32u, named_caps(g13c), allow64);
   sg4 = qmm_coopmat_sg4_requested(named_caps(g13c));
   step_k = qmm_coopmat_stepk_requested(named_caps(g13c), rows, sg4);
-  CHECK(rows == 128u);
+  CHECK(rows == 64u);
   CHECK(sg4);
   CHECK(step_k == 64u);
   CHECK(qmm_g4_pad_ratio_kernel(rows, sg4, step_k, false, true) ==
-        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM);
+        ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullM);
   CHECK(qmm_g4_pad_ratio_kernel(rows, sg4, step_k, false, false) ==
-        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64);
+        ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64);
+
+  rows = coopmat_tile_rows(2048u, 32u, named_caps(g13c), allow64);
+  step_k = qmm_coopmat_stepk_requested(named_caps(g13c), rows, sg4);
+  CHECK(rows == 128u);
+  CHECK(step_k == 64u);
+  CHECK(qmm_g4_pad_ratio_kernel(rows, sg4, step_k, false, true) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM);
 
   rows = coopmat_tile_rows(256u, 32u, named_caps(g13c), allow64);
   step_k = qmm_coopmat_stepk_requested(named_caps(g13c), rows, sg4);
@@ -6836,16 +6849,18 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   CHECK(qmm_g4_pad_ratio_kernel(rows, sg4, step_k, false, false) ==
         ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64);
 
-  // G14C (38 cores): gate/up/down/q/o (n_groups >= 80) at M=512 take 128-row
-  // SG8 K=64; narrow k/v (n_groups = 32 -> 128 < 38*4) step down to 64-row SG4.
+  // G14C (38 cores): the same prefer-64 gate holds at M=512 (n_groups
+  // 80 and 32 both take 64-row SG4 K=64); at M >= 1024 the fill floor
+  // governs again - wide grids take 128-row SG8 and narrow ones step
+  // down to 64-row SG4.
   rows = coopmat_tile_rows(512u, 80u, named_caps(g14c), allow64);
   sg4 = qmm_coopmat_sg4_requested(named_caps(g14c));
   step_k = qmm_coopmat_stepk_requested(named_caps(g14c), rows, sg4);
-  CHECK(rows == 128u);
+  CHECK(rows == 64u);
   CHECK(sg4);
   CHECK(step_k == 64u);
   CHECK(qmm_g4_pad_ratio_kernel(rows, sg4, step_k, false, true) ==
-        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM);
+        ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullM);
 
   rows = coopmat_tile_rows(512u, 32u, named_caps(g14c), allow64);
   step_k = qmm_coopmat_stepk_requested(named_caps(g14c), rows, sg4);
@@ -6853,6 +6868,30 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   CHECK(step_k == 64u);
   CHECK(qmm_g4_pad_ratio_kernel(rows, sg4, step_k, false, true) ==
         ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullM);
+
+  rows = coopmat_tile_rows(2048u, 80u, named_caps(g14c), allow64);
+  step_k = qmm_coopmat_stepk_requested(named_caps(g14c), rows, sg4);
+  CHECK(rows == 128u);
+  CHECK(step_k == 64u);
+  CHECK(qmm_g4_pad_ratio_kernel(rows, sg4, step_k, false, true) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM);
+
+  // P64_M env: 0 restores the shipped 128-row pick at M=512 on the Max
+  // parts; a larger threshold extends prefer-64 past the default gate;
+  // non-Max parts are untouched (G13G keeps its 128-row receipt pick).
+  setenv("MLX_OMARCHY_QMM_COOPMAT_P64_M", "0", 1);
+  CHECK(coopmat_tile_rows(512u, 32u, named_caps(g13c), allow64) == 128u);
+  CHECK(coopmat_tile_rows(512u, 80u, named_caps(g14c), allow64) == 128u);
+  setenv("MLX_OMARCHY_QMM_COOPMAT_P64_M", "4096", 1);
+  CHECK(coopmat_tile_rows(2048u, 80u, named_caps(g14c), allow64) == 64u);
+  CHECK(coopmat_tile_rows(2048u, 32u, named_caps(g13g), allow64) == 128u);
+  unsetenv("MLX_OMARCHY_QMM_COOPMAT_P64_M");
+  CHECK(coopmat_tile_rows(512u, 32u, named_caps(g13g), allow64) == 128u);
+  // G17C has no prefer-64 gate either: the capability probe admits the
+  // 128-row pick, its own fill floor (4*32 < 38*4) is what steps it
+  // down to 64 here.
+  CHECK(coopmat_tile_rows(512u, 32u, named_caps(g17c), allow64) == 64u);
+  CHECK(coopmat_tile_rows(2048u, 80u, named_caps(g17c), allow64) == 128u);
 
   setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", "32", 1);
   for (const std::string& maxpart : {g13c, g14c, g13g}) {
