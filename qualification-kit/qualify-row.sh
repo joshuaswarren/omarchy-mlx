@@ -65,7 +65,22 @@ if [ -z "$machine_id" ]; then
 fi
 
 receipt="$PWD/qualification-linux-$machine_id.json"
+i=2
+while [ -e "$receipt" ]; do
+  receipt="$PWD/qualification-linux-$machine_id-$i.json"
+  i=$((i + 1))
+done
 mkdir -p "$ASSET_CACHE"
+
+WHEEL='mlx_omarchy-0.32.4.dev202611221646+60ed498-cp314-cp314-linux_aarch64.whl'
+VENDOR='omarchy-mlx-vendor-wheels-v0.7.47-cp314-aarch64.tar'
+fetch_asset() {
+  [ -f "$ASSET_CACHE/$1" ] && return 0
+  curl -fLsS --max-time 600 -o "$ASSET_CACHE/$1.part" "https://github.com/$REPO/releases/download/$2/${1//+/%2B}" || die "asset download failed: $1"
+  mv "$ASSET_CACHE/$1.part" "$ASSET_CACHE/$1"
+}
+fetch_asset "$WHEEL" "$TAG"
+fetch_asset "$VENDOR" "v0.7.47"
 
 printf 'Running qualification-kit/qualify.py (wheel + vendor assets cache to %s).\n' "$ASSET_CACHE"
 set +e
