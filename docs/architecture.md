@@ -70,7 +70,7 @@ flowchart TB
     (primitives.cpp, the Vulkan backend)"]
     PRIM --> ENC["CommandEncoder buffers ops
     (encoder.cpp: dep_tracker ranges, wave scheduling)"]
-    ENC --> SHADER["kernel selection: 150 SPIR-V .comp shaders,
+    ENC --> SHADER["kernel selection: 147 SPIR-V .comp shaders among the directory's 150 entries,
     runtime fusion + content-addressed cache (compute.cpp shader_bytes)"]
     SHADER --> REC["dispatch_compute_pipeline (encoder.cpp:942):
     gates, CmdBindPipeline, CmdBindDescriptorSets, CmdDispatch"]
