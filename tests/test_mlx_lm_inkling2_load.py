@@ -42,10 +42,14 @@ def _tiny_config():
     }
 
 
-def test_inkling2_registered(monkeypatch):
+def test_inkling2_registered():
     from mlx_lm.models import inkling2
 
-    assert hasattr(inkling2, "Inkling2LoopForConditionalGeneration")
+    # the PR 2086 package exports Model (the lm_head wrapper) — the config
+    # architectures name Inkling2LoopForConditionalGeneration, but the mlx_lm
+    # class is Model per the PR's model.py.
+    assert hasattr(inkling2, "Model")
+    assert hasattr(inkling2, "ModelArgs")
 
 
 def test_inkling2_32_token_cpu_generation(tmp_path):
@@ -53,7 +57,7 @@ def test_inkling2_32_token_cpu_generation(tmp_path):
 
     cfg = _tiny_config()
     (tmp_path / "config.json").write_text(json.dumps(cfg))
-    model_cls = getattr(inkling2, "Inkling2LoopForConditionalGeneration", None)
+    model_cls = getattr(inkling2, "Model", None)
     args_cls = getattr(inkling2, "ModelArgs", None)
     if model_cls is None or args_cls is None:
         pytest.skip("the vendored inkling2 model classes are not applied")
