@@ -4611,7 +4611,9 @@ void CustomKernel::eval_gpu(
     }
     if (needs_ndim) {
       auto metadata = metadata_array(
-          std::vector<int32_t>{input.ndim()}, int32, encoder);
+          std::vector<int32_t>{static_cast<int32_t>(input.ndim())},
+          int32,
+          encoder);
       bindings.push_back(binding(metadata));
       temporaries.push_back(std::move(metadata));
     }
@@ -4671,7 +4673,7 @@ void CustomKernel::eval_gpu(
           spec_entries[axis] = VkSpecializationMapEntry{
               static_cast<uint32_t>(
                   (*module.reflection.workgroup_size_spec_constant_ids)[axis]),
-              axis * sizeof(uint32_t),
+              static_cast<uint32_t>(axis * sizeof(uint32_t)),
               sizeof(uint32_t)};
         }
         spec = VkSpecializationInfo{

@@ -5691,7 +5691,8 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
     copy_gpu_inplace(
         x,
         xpad,
-        Shape{static_cast<int64_t>(in_ext[0]) * in_channels},
+        Shape{static_cast<int>(static_cast<int64_t>(in_ext[0]) *
+                               in_channels)},
         Strides{1},
         Strides{1},
         /*i_offset=*/0,
@@ -11144,12 +11145,12 @@ bool dispatch_quantized_gemv_group(
                 stderr,
                 "[epi-ctr] view: q_v=%p q_m=%p k_v=%p k_m=%p kn=%p kb=%p "
                 "bf16=%d rows=%d den=%d off=%u rdy=%d\n",
-                q_view.data_shared_ptr(),
-                q_member.data_shared_ptr(),
-                k_view.data_shared_ptr(),
-                k_member.data_shared_ptr(),
-                win.node.data_shared_ptr(),
-                win.base.data_shared_ptr(),
+                static_cast<void*>(q_view.data_shared_ptr().get()),
+                static_cast<void*>(q_member.data_shared_ptr().get()),
+                static_cast<void*>(k_view.data_shared_ptr().get()),
+                static_cast<void*>(k_member.data_shared_ptr().get()),
+                static_cast<void*>(win.node.data_shared_ptr().get()),
+                static_cast<void*>(win.base.data_shared_ptr().get()),
                 static_cast<int>(win.base.dtype() == bfloat16),
                 static_cast<int>(win.base.flags().row_contiguous),
                 static_cast<int>(win.base.size() == win.base.data_size()),
