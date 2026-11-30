@@ -1,6 +1,6 @@
 # Community hardware data snapshot
 
-Records: 245 | dataset generated_at: - | source: https://mlx-omarchy-community-data.joshua-s-warren.workers.dev
+Records: 246 | dataset generated_at: - | source: https://mlx-omarchy-community-data.joshua-s-warren.workers.dev
 
 Mirrored by `.github/workflows/community-data.yml` from the public
 read API. Summaries only; archive blobs stay on the endpoint.
@@ -252,6 +252,7 @@ read API. Summaries only; archive blobs stay on the endpoint.
 | [b5095c3b8e1a](https://mlx-omarchy-community-data.joshua-s-warren.workers.dev/v1/results/b5095c3b8e1a9ca0131a89262694d92be3faa1016ff1bbed591d53b8c01f1008) | deep | apple,t6030 | 7.2.11-14-1-ARCH | Borealis | 0.32.4.dev202611210550+bf5631d | [6](https://mlx-omarchy-community-data.joshua-s-warren.workers.dev/v1/results/b5095c3b8e1a9ca0131a89262694d92be3faa1016ff1bbed591d53b8c01f1008/archive) |
 | [0846cbcc5337](https://mlx-omarchy-community-data.joshua-s-warren.workers.dev/v1/results/0846cbcc533741b91fc791def6d7238af35ddd60023d8d3bfb5c940ae4ebe160) | deep | apple,t6002 | 7.2.12-3-1-ARCH | Honeykrisp | - | [0](https://mlx-omarchy-community-data.joshua-s-warren.workers.dev/v1/results/0846cbcc533741b91fc791def6d7238af35ddd60023d8d3bfb5c940ae4ebe160/archive) |
 | [af77afa3a958](https://mlx-omarchy-community-data.joshua-s-warren.workers.dev/v1/results/af77afa3a958f75d518e1e538a21290d69dbafc3c6f9d7b8eeadb901246eb9d4) | quick | apple,t6020 | 7.2.12-3-1-ARCH | Honeykrisp | - | 0 |
+| [9bc00fd8e223](https://mlx-omarchy-community-data.joshua-s-warren.workers.dev/v1/results/9bc00fd8e223f3699138e26575876ab176999461ca6881bea542a51ca0f0872b) | deep | apple,t6041 | 7.3.0-1-40-ARCH | Borealis | 0.32.4.dev202611272152+d75a3d0a | [6](https://mlx-omarchy-community-data.joshua-s-warren.workers.dev/v1/results/9bc00fd8e223f3699138e26575876ab176999461ca6881bea542a51ca0f0872b/archive) |
 
 Query this snapshot:
 
