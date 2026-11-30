@@ -271,7 +271,9 @@ class DependencyTracker {
     }
     sets_[s].writes.add(w.offset, w.end);
     ++tracked_accesses_;
-    ++write_epochs_[w.buffer];
+    if (epochs_enabled_) {
+      ++write_epochs_[w.buffer];
+    }
   }
 
   // Monotonic write counter per buffer. Unlike the tracked ranges it is
@@ -281,6 +283,19 @@ class DependencyTracker {
   uint64_t write_epoch(VkBuffer buffer) const {
     auto it = write_epochs_.find(buffer);
     return it == write_epochs_.end() ? 0 : it->second;
+  }
+
+  // Counting starts when the widened-operand cache is first consulted
+  // (find_widened_x_f32, reached only on the coopmat widen route). The
+  // map insert costs a hash + allocation on every tracked write, and
+  // on devices that cannot take the route that per-write pacing shift
+  // was enough to tip a latent driver-side race into observable 2B
+  // decode nondeterminism (issue 1417): keeping it off there restores
+  // the pre-#1396 host-side profile exactly. Epochs only ever compare
+  // note time with lookup time, so writes that ran before enable do
+  // not change any entry's validity.
+  void enable_epochs() {
+    epochs_enabled_ = true;
   }
 
   // Forget everything: a full barrier orders all earlier work. A table
@@ -329,6 +344,7 @@ class DependencyTracker {
   BufferSlots slots_;
   std::vector<Sets> sets_;
   uint32_t tracked_accesses_{0};
+  bool epochs_enabled_{false};
   std::unordered_map<VkBuffer, uint64_t> write_epochs_;
 };
 

@@ -141,8 +141,16 @@ TEST_CASE("one wide range swallows the narrower ones it overlaps") {
   CHECK_FALSE(needs(t, {range(1, 100, 120)}, {}));
 }
 
+TEST_CASE("write_epoch stays zero until counting is enabled") {
+  DependencyTracker t;
+  t.add_write(range(1, 0, 64));
+  t.add_write(range(1, 64, 128));
+  CHECK(t.write_epoch(buf(1)) == 0);
+}
+
 TEST_CASE("write_epoch counts writes per buffer and survives clear") {
   DependencyTracker t;
+  t.enable_epochs();
   CHECK(t.write_epoch(buf(1)) == 0);
   t.add_write(range(1, 0, 64));
   CHECK(t.write_epoch(buf(1)) == 1);
