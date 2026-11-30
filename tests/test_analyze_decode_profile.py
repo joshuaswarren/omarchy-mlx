@@ -174,5 +174,98 @@ class DecodeProfileEnumTests(unittest.TestCase):
         self.assertAlmostEqual(output["steady"]["gpu_ms_total"], 40000.0, places=3)
 
 
+class DecodeProfileWeightBandwidthTests(unittest.TestCase):
+    def test_weight_kernel_gbs_from_binding_ranges_and_model_coverage(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            header = root / "compute.h"
+            header.write_text(
+                "enum class ComputeKernel : uint16_t {\n"
+                "  MatmulVecBF16,\n"
+                "  SoftmaxF16,\n"
+                "  Count,\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            windows = root / "windows.jsonl"
+            windows.write_text(
+                '{"prompt":true,"start_monotonic":0}\n'
+                + "".join(f'{{"t1":{i * 10000000}}}\n' for i in range(1, 10)),
+                encoding="utf-8",
+            )
+            # Matmul dispatch: 8 MiB weight binding beside a 4 KiB activation
+            # binding -> weight bytes = max range = 8388608 over 20000 ns
+            # -> 419.4 GB/s. Softmax carries no weight attribution.
+            profile = root / "profile.jsonl"
+            profile.write_text(
+                '{"k":"meta","device":"NVIDIA GeForce RTX 5060 Ti","period_ns":1.0,"valid_bits":36}\n'
+                '{"k":"s","s":1,"t":45000000}\n'
+                '{"k":"d","s":1,"e":0,"n":1,"op":0,"t0":100,"t1":20100,'
+                '"b":[[7,0,8388608],[9,0,4096]]}\n'
+                '{"k":"d","s":1,"e":1,"n":1,"op":0,"t0":30000,"t1":31000,'
+                '"b":[[9,0,4096]]}\n',
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "tools/analyze_decode_profile.py"),
+                 "--profile", str(profile), "--windows", str(windows),
+                 "--compute-h", str(header), "--model-bytes", "8388608"],
+                check=True, capture_output=True, text=True,
+            )
+        output = json.loads(result.stdout)
+        wb = output["weight_bandwidth"]
+        self.assertEqual(wb["model_bytes"], 8388608)
+        self.assertEqual(wb["weight_bytes_total"], 8388608)
+        # 5 steady tokens -> 1677721.6 B/tok -> coverage 0.2 of model_bytes.
+        self.assertAlmostEqual(wb["weight_bytes_per_token"], 1677721.6, places=1)
+        self.assertAlmostEqual(wb["model_coverage"], 0.2, places=4)
+        self.assertEqual(len(wb["per_kernel"]), 1)
+        row = wb["per_kernel"][0]
+        self.assertEqual(row["kernel"], "MatmulVecBF16")
+        self.assertEqual(row["dispatches"], 1)
+        self.assertEqual(row["weight_bytes"], 8388608)
+        self.assertAlmostEqual(row["weight_GB_s"], 419.4, places=1)
+        self.assertIn("GB/s", result.stderr)
+
+    def test_profile_without_bindings_reports_zero_weight_stream(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            header = root / "compute.h"
+            header.write_text(
+                "enum class ComputeKernel : uint16_t {\n"
+                "  MatmulVecBF16,\n"
+                "  Count,\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            windows = root / "windows.jsonl"
+            windows.write_text(
+                '{"prompt":true,"start_monotonic":0}\n'
+                + "".join(f'{{"t1":{i * 10000000}}}\n' for i in range(1, 10)),
+                encoding="utf-8",
+            )
+            # Old profiles carry no b field: kernel counts as weight work but
+            # reports 0 bytes, never crashes.
+            profile = root / "profile.jsonl"
+            profile.write_text(
+                '{"k":"meta","device":"NVIDIA GeForce RTX 5060 Ti","period_ns":1.0,"valid_bits":36}\n'
+                '{"k":"s","s":1,"t":45000000}\n'
+                '{"k":"d","s":1,"e":0,"n":1,"op":0,"t0":100,"t1":20100}\n',
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "tools/analyze_decode_profile.py"),
+                 "--profile", str(profile), "--windows", str(windows),
+                 "--compute-h", str(header)],
+                check=True, capture_output=True, text=True,
+            )
+        output = json.loads(result.stdout)
+        wb = output["weight_bandwidth"]
+        self.assertIsNone(wb["model_bytes"])
+        self.assertIsNone(wb["model_coverage"])
+        self.assertEqual(wb["weight_bytes_total"], 0)
+        self.assertEqual(wb["per_kernel"][0]["weight_GB_s"], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()
