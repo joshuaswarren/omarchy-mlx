@@ -3545,6 +3545,68 @@ TEST_CASE("sdpa online rope defers to explicit split overrides with SDPA_ONLINE 
   omarchy::env_note_eval();
 }
 
+// issue 1017 (SUP-309 drift), follow-up: a split override exported as
+// "0" disables that arm - it is not a split-K request. The deference
+// counted any set value, so an arm that wrote =0 instead of unsetting
+// while leaving SDPA_ONLINE unset silently ran the legacy fused route
+// instead of the online default: the same unset-toggle state in two
+// arms dispatched different shader variants. decode_path_override's
+// contract ("0" disables, non-"0" forces) governs the deference too:
+// only an enabled override defers.
+TEST_CASE("sdpa online rope ignores disabled split overrides with SDPA_ONLINE unset") {
+  omarchy::CapabilityReport caps;
+  caps.device_name = "Apple M1 Max (G13C C0)";
+  caps.subgroup_size = 32;
+  caps.subgroup_operations =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
+  caps.max_compute_work_group_invocations = 1024;
+  caps.max_compute_work_group_size[0] = 1024;
+  caps.max_compute_shared_memory_size = 32768;
+
+  const char* names[] = {
+      "MLX_OMARCHY_SDPA_ONLINE",
+      "MLX_OMARCHY_SDPA_ONLINE_ROPE",
+      "MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS",
+      "MLX_OMARCHY_SDPA_DECODE_SPLIT",
+      "MLX_OMARCHY_SDPA_SPLIT_PV",
+      "MLX_OMARCHY_SDPA_SPLIT_BK64",
+      "MLX_OMARCHY_SDPA_SPLIT_MERGE",
+      "MLX_OMARCHY_SDPA_SPLIT_P1KV",
+      "MLX_OMARCHY_SDPA_SPLIT_QROPE"};
+  std::vector<std::optional<std::string>> saved;
+  for (const char* n : names) {
+    const char* v = std::getenv(n);
+    saved.push_back(v ? std::optional<std::string>(v) : std::nullopt);
+    unsetenv(n);
+  }
+  omarchy::env_note_eval();
+
+  // Control: the part default admits the fold on G13C at this k_len.
+  CHECK(omarchy::sdpa_online_rope_enabled(caps, 512u, 128, false));
+
+  // A disabled split override is not a split-K request: "0" must not
+  // defer the online default (the SUP-309 drift vector).
+  for (int i = 3; i < 8; ++i) {
+    setenv(names[i], "0", 1);
+    omarchy::env_note_eval();
+    INFO(names[i]);
+    CHECK(omarchy::sdpa_online_rope_enabled(caps, 512u, 128, false));
+    unsetenv(names[i]);
+    omarchy::env_note_eval();
+  }
+
+  for (size_t i = 0; i < saved.size(); ++i) {
+    if (saved[i]) {
+      setenv(names[i], saved[i]->c_str(), 1);
+    } else {
+      unsetenv(names[i]);
+    }
+  }
+  omarchy::env_note_eval();
+}
+
 TEST_CASE("sdpa online rope norm: bit-exact output and k_cache with two fewer dispatches") {
   unsetenv("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS");
   CHECK(omarchy::sdpa_online_rope_default("Apple M1 Max (G13C C0)", 512u));
@@ -3561,11 +3623,13 @@ TEST_CASE("sdpa online rope norm: bit-exact output and k_cache with two fewer di
   CHECK(omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 4096u, 256, true));
   CHECK(!omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 4097u, 256, true));
   CHECK(!omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 512u, 256, false));
-  CHECK(omarchy::sdpa_online_rope_default("Apple M1 (G13G B1)", 512u, 128, false));
-  CHECK(omarchy::sdpa_online_rope_default("Apple M1 (G13G B1)", 2304u, 128, false));
+  // G13G stays off on every row (#1365/#1379): an explicit
+  // SDPA_ONLINE_ROPE / _MAX_KEYS override is the only way in.
+  CHECK(!omarchy::sdpa_online_rope_default("Apple M1 (G13G B1)", 512u, 128, false));
+  CHECK(!omarchy::sdpa_online_rope_default("Apple M1 (G13G B1)", 2304u, 128, false));
   CHECK(!omarchy::sdpa_online_rope_default("Apple M1 (G13G B1)", 2305u, 128, false));
-  CHECK(omarchy::sdpa_online_rope_default("Apple M1 (G13G B1)", 512u, 256, true));
-  CHECK(omarchy::sdpa_online_rope_default("Apple M1 (G13G B1)", 4096u, 256, true));
+  CHECK(!omarchy::sdpa_online_rope_default("Apple M1 (G13G B1)", 512u, 256, true));
+  CHECK(!omarchy::sdpa_online_rope_default("Apple M1 (G13G B1)", 4096u, 256, true));
   CHECK(!omarchy::sdpa_online_rope_default("Apple M1 (G13G B1)", 4097u, 256, true));
   CHECK(!omarchy::sdpa_online_rope_default("Apple M1 (G13G B1)", 512u, 256, false));
   CHECK_EQ(omarchy::sdpa_online_rope_split_default("Apple M2 Max (G14C B1)", 8u, 512u), 4u);

@@ -20665,17 +20665,19 @@ void ScaledDotProductAttention::eval_gpu(
   // coalesced K/V loads (uvec2 for HD=128, uvec4 for HD=256), zero scratch /
   // atomics / pass-2. MLX_OMARCHY_SDPA_ONLINE: "0" disables, "16" forces the
   // 16-subgroup HD=256 kernel, any other non-empty value forces 32-subgroup;
-  // unset defers to explicit split-K overrides if set, otherwise follows
-  // omarchy::sdpa_online_default.
+  // unset defers to an enabled split-K override, otherwise follows
+  // omarchy::sdpa_online_default. A split override exported as "0" disables
+  // it - it must not veto the online default (issue 1017: an arm that wrote
+  // =0 instead of unsetting ran the legacy route).
   {
     const char* online_raw = omarchy::env_str("MLX_OMARCHY_SDPA_ONLINE");
     const int online_env = decode_path_override("MLX_OMARCHY_SDPA_ONLINE");
     const bool explicit_split_override =
-        decode_path_override("MLX_OMARCHY_SDPA_DECODE_SPLIT") >= 0 ||
-        decode_path_override("MLX_OMARCHY_SDPA_SPLIT_PV") >= 0 ||
-        decode_path_override("MLX_OMARCHY_SDPA_SPLIT_BK64") >= 0 ||
-        decode_path_override("MLX_OMARCHY_SDPA_SPLIT_MERGE") >= 0 ||
-        decode_path_override("MLX_OMARCHY_SDPA_SPLIT_P1KV") >= 0;
+        decode_path_override("MLX_OMARCHY_SDPA_DECODE_SPLIT") > 0 ||
+        decode_path_override("MLX_OMARCHY_SDPA_SPLIT_PV") > 0 ||
+        decode_path_override("MLX_OMARCHY_SDPA_SPLIT_BK64") > 0 ||
+        decode_path_override("MLX_OMARCHY_SDPA_SPLIT_MERGE") > 0 ||
+        decode_path_override("MLX_OMARCHY_SDPA_SPLIT_P1KV") > 0;
     const bool online_wanted = online_env > 0 ||
         (online_env < 0 && !explicit_split_override &&
          (head_dim == 128 || head_dim == 256) &&
