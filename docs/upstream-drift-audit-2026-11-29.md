@@ -34,20 +34,20 @@ upstream is a **no-op** (absorbed), anything else is **drifted** and needs rewor
 
 | patch | absorbed / total added lines | drift signal |
 |---|---|---|
-| mlx-rope-settle-tape.patch | 19/64 | mostly missing from upstream |
-| mlx-io-device.patch | 18/138 | mostly missing from upstream |
+| mlx-rope-settle-tape.patch | 17/64 | mostly missing from upstream |
+| mlx-io-device.patch | 40/138 | mostly missing from upstream |
 | mlx-gated-delta-mask.patch | 0/9 | fully gone from upstream |
-| mlx-fast-bool-mask-floor.patch | 0/11 | fully gone from upstream |
-| mlx-omarchy-metal-kernel.patch | 0/10 | fully gone from upstream |
-| mlx-gated-delta-raw-gates.patch | 107/200 | context moved around a partially-absorbed change |
-| mlx-gdn-conv-decode.patch | 49/216 | mostly missing from upstream |
-| mlx-fast-int8-matmul.patch | 0/197 | fully gone from upstream |
-| mlx-fast-exl3-decode.patch | 0/544 | fully gone from upstream |
-| mlx-fast-exl3-moe.patch | 68/308 | mostly missing from upstream |
+| mlx-fast-bool-mask-floor.patch | 3/11 | mostly missing from upstream |
+| mlx-omarchy-metal-kernel.patch | 4/10 | mostly missing from upstream |
+| mlx-gated-delta-raw-gates.patch | 115/200 | context moved around a partially-absorbed change |
+| mlx-gdn-conv-decode.patch | 51/216 | mostly missing from upstream |
+| mlx-fast-int8-matmul.patch | 74/197 | mostly missing from upstream |
+| mlx-fast-exl3-decode.patch | 165/544 | mostly missing from upstream |
+| mlx-fast-exl3-moe.patch | 75/308 | mostly missing from upstream |
 | mlx-aligned-array-pointer.patch | 14/15 | context moved around a partially-absorbed change |
-| mlx-cpu-qmm-fp32-accum.patch | 18/63 | mostly missing from upstream |
+| mlx-cpu-qmm-fp32-accum.patch | 19/63 | mostly missing from upstream |
 | mlx-compile-scalar-output.patch | 25/27 | context moved around a partially-absorbed change |
-| mlx-gdn-conv-delta.patch | 0/234 | fully gone from upstream |
+| mlx-gdn-conv-delta.patch | 56/234 | mostly missing from upstream |
 
 ## Clean applies (20)
 
