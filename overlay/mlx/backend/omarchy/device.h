@@ -1673,19 +1673,20 @@ inline bool sdpa_split_default(const std::string& device_name, uint32_t k_len, i
 // Verify rows on the split-K route (MLX_OMARCHY_SDPA_SPLIT_ROWS): the
 // largest query row count the route admits by default.
 // MLX_OMARCHY_SDPA_SPLIT_ROWS_MAX_Q overrides.
-//   G13G: 8. A 9-row prompt-lookup verify corrupts the decode stream on
-//   jwm1 (omarchy-mlx#1365): num_draft_tokens 1..7 pass the pos46
-//   reproducer clean, 8 fails under the tree and under SPEC_TREE_FANOUT=1,
-//   and the KV cache content the verify passes write drifts from the
-//   sequential-truth cache from the first verify onward. The composed
-//   route the gate selects emits the correct stream. Rows <= 8 keep the
-//   split pair.
+//   Uniform 16 on every part. G13G carried an 8-row cap for
+//   omarchy-mlx#1365's 9-row verify flip; the w7W forensics closed that
+//   report as bf16 kernel-family divergence on a knife-edge trajectory,
+//   not a defect, and the w7Y jwm1 re-measurement on this code shows the
+//   split-K verify emitting the identical stream (pos46=1887 under both
+//   caps, 3 ABBA rounds at k~200 and k~1050) at +5-15% spec-decode over
+//   the sdpa_rows arm the cap selects. The protection no longer binds
+//   anything measured; the cost does.
 inline uint32_t sdpa_split_rows_max_q(const std::string& device_name) {
   if (const char* env =
           std::getenv("MLX_OMARCHY_SDPA_SPLIT_ROWS_MAX_Q")) {
     return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
   }
-  if (device_name.find("G13G") != std::string::npos) return 8u;
+  (void)device_name;
   return 16u;
 }
 
