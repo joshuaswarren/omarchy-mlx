@@ -22,18 +22,26 @@ ASSET_CACHE="${QUALIFY_ASSET_DIR:-$HOME/.cache/omarchy-mlx-qualify-assets}"
 
 die() { printf 'qualify-row: %s\n' "$*" >&2; exit 2; }
 
-[ "$(uname -s)" = Linux ] || die "this script runs the Linux packaged-wheel arm; on macOS run qualify.py directly (kit README)"
-command -v python3.14 >/dev/null || die "python3.14 is required on Linux (Omarchy ships it; the packaged wheel is cp314)"
-command -v curl >/dev/null && command -v sha256sum >/dev/null || die "curl and sha256sum are required"
+usage() {
+  sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+  exit "${1:-0}"
+}
 
 machine_id=
 passthrough=()
 while [ $# -gt 0 ]; do
   case "$1" in
+    -h|--help) usage ;;
     --machine-id) machine_id=${2:?--machine-id needs a value}; shift 2 ;;
     --machine-id=*) machine_id=${1#*=}; shift ;;
     *) passthrough+=("$1"); shift ;;
   esac
+done
+
+[ "$(uname -s)" = Linux ] || die "this script runs the Linux packaged-wheel arm; on macOS run qualify.py directly (kit README)"
+command -v python3.14 >/dev/null || die "python3.14 is required on Linux (Omarchy ships it; the packaged wheel is cp314)"
+for tool in curl sha256sum tar find openssl; do
+  command -v "$tool" >/dev/null || die "$tool is required"
 done
 if [ -n "$machine_id" ] && ! printf '%s' "$machine_id" | grep -Eq '^[0-9a-f]{16,32}$'; then
   die "--machine-id must be 16-32 lowercase hex characters (openssl rand -hex 8)"
@@ -48,8 +56,8 @@ curl -fLsS --max-time 60 -o "$work/SHA256SUMS" "$BASE/SHA256SUMS" || die "SHA256
 grep " $KIT_TAR\$" "$work/SHA256SUMS" > "$work/kit.sum" || die "SHA256SUMS names no $KIT_TAR line"
 (cd "$work" && sha256sum -c kit.sum) || die "kit tar fails the release's own SHA256SUMS"
 tar -xf "$work/$KIT_TAR" -C "$work" || die "kit tar did not extract"
-kit=$(find "$work" -mindepth 2 -maxdepth 3 -type d -name qualification-kit | head -1)
-[ -n "$kit" ] || die "the archive holds no qualification-kit directory"
+qualify=$(find "$work" -type f -name qualify.py | head -1)
+[ -n "$qualify" ] || die "the archive holds no qualify.py"
 
 if [ -z "$machine_id" ]; then
   machine_id=$(openssl rand -hex 8 2>/dev/null || od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
@@ -61,7 +69,7 @@ mkdir -p "$ASSET_CACHE"
 
 printf 'Running qualification-kit/qualify.py (wheel + vendor assets cache to %s).\n' "$ASSET_CACHE"
 set +e
-python3.14 "$kit/qualify.py" \
+python3.14 "$qualify" \
   --machine-id "$machine_id" \
   --out "$receipt" \
   --asset-dir "$ASSET_CACHE" \
@@ -72,6 +80,6 @@ set -e
 printf 'Receipt: %s\n' "$receipt"
 if [ -f "$receipt" ]; then
   printf 'Card row: '
-  python3.14 "$kit/qualify.py" --row "$receipt"
+  python3.14 "$qualify" --row "$receipt"
 fi
 exit $rc
