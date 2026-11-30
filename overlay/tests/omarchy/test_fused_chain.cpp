@@ -4602,6 +4602,8 @@ TEST_CASE(
       caps.max_compute_work_group_size[0] >= 1024u &&
       caps.max_compute_shared_memory_size >= 16896u &&
       (caps.subgroup_operations & kFeatures) == kFeatures;
+  const bool is_g13c =
+      caps.device_name.find("G13C") != std::string::npos;
   Stream stream = gpu_stream();
   enable_fusion();
   set_compile_mode(CompileMode::disabled);
@@ -4737,8 +4739,6 @@ TEST_CASE(
           lk_base,
           static_cast<int64_t>(
               omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128));
-      const bool is_g13c =
-          caps.device_name.find("G13C") != std::string::npos;
       const auto expect_kernel = (k_len >= 1024)
           ? (is_g13c
                  ? omarchy::ComputeKernel::
@@ -4835,8 +4835,6 @@ TEST_CASE(
     auto [a_base, k_base, lk_base] = run(2048, "0", nullptr);
     auto [a_ovr, k_ovr, lk_ovr] = run(2048, "1", "5");
     if (ready) {
-      const bool is_g13c =
-          caps.device_name.find("G13C") != std::string::npos;
       CHECK_EQ(
           lk_ovr,
           static_cast<int64_t>(
