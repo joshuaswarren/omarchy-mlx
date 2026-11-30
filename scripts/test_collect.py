@@ -2200,6 +2200,19 @@ class HostnameAliasRedaction(unittest.TestCase):
         self.assertNotIn("deadbeef-live", out)
         self.assertEqual(red.counts.get("hostname"), 1)
 
+    def test_pure_digit_pieces_never_alias(self):
+        # A CI runner named `mac-8422` derives the fragment `8422`,
+        # which ate `iBoot-8422.x` firmware strings on main (Community
+        # collectors, macos-15). Digits alone identify no host and
+        # collide with every version chain and size, so a pure-digit
+        # piece is never an alias.
+        self.assertNotIn("8422", cc.host_aliases("mac-8422"))
+        self.assertNotIn("8422", cc.host_aliases("8422-lab"))
+        red = cc.Redactor(hostname="mac-8422", username="steve",
+                          home="/home/steve")
+        text = "iboot1=iBoot-8422.100.1 iboot2=iBoot-8422.141.2"
+        self.assertEqual(red.apply(text), text)
+
     def test_default_hostname_derives_no_aliases(self):
         red = cc.Redactor(hostname="omarchy", username="steve",
                           home="/home/steve")

@@ -110,7 +110,10 @@ def host_aliases(hostname):
     4 (`jw16` for `jw16mbp1` is exactly how short fleet aliases are
     born). Prefixes must contain a digit: an alphabetic 4-letter head
     like `dead` (of `deadbeef-live`) is a common word, and redacting
-    it standalone would corrupt unrelated text. Generic pieces are
+    it standalone would corrupt unrelated text. Every piece must also
+    contain a letter: a pure-digit fragment (`8422` of a CI runner
+    named `mac-8422`) identifies no host on its own and redacting it
+    corrupts version chains like `iBoot-8422.100.1`. Generic pieces are
     dropped. Longest first, so a longer alias is never partially eaten
     by a shorter one.
     """
@@ -121,10 +124,12 @@ def host_aliases(hostname):
     for n in range(len(first), 3, -1):
         piece = first[:n].rstrip("-")
         if (len(piece) >= 4 and piece not in GENERIC_HOST_PIECES
-                and any(c.isdigit() for c in piece)):
+                and any(c.isdigit() for c in piece)
+                and any(c.isalpha() for c in piece)):
             aliases.add(piece)
     for part in first.split("-"):
-        if len(part) >= 4 and part not in GENERIC_HOST_PIECES:
+        if (len(part) >= 4 and part not in GENERIC_HOST_PIECES
+                and any(c.isalpha() for c in part)):
             aliases.add(part)
     return sorted(aliases, key=len, reverse=True)
 
