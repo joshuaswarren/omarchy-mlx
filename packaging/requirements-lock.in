@@ -14,6 +14,15 @@
 
 mlx-lm==0.31.3
 transformers[sentencepiece]==5.16.1
+# transformers 5.16.1 hits `import torch` on its GenerationConfig path
+# (generation/logits_process.py imports it unguarded when torch is
+# importable), so the venv must carry it: without a vendored copy the
+# import degrades, but a hand-installed one — which is how jwm1's venv
+# ended up with an unpatched torch — is untracked by pacman and leaves
+# its bundled libopenblas.so.0 exposed to system-BLAS shadowing
+# (undefined symbol: sbgemm_). Pin the aarch64 +cpu wheel; build-venv.sh
+# renames its bundled BLAS to a hashed soname after install.
+torch @ https://download.pytorch.org/whl/cpu/torch-2.15.0%2Bcpu-cp314-cp314-manylinux_2_28_aarch64.whl
 numpy
 protobuf
 pyyaml

@@ -68,4 +68,12 @@ fi
 # again: mlx-audio declares upstream mlx, which mlx-omarchy provides.
 "$venv/bin/python" -m pip install --no-index --find-links "$vendor" \
   --require-hashes --no-deps -r "$lock"
+
+# torch's aarch64 wheel bundles its BLAS under the stock
+# libopenblas.so.0 soname: any system copy reached first (through
+# LD_LIBRARY_PATH, a preload, or an earlier load) then satisfies
+# libtorch_cpu.so's need, lacks torch's sbgemm_, and import torch dies.
+# Rename bundled BLAS providers to content-hashed sonames so no outside
+# libopenblas.so.0 can bind them. Skips cleanly when nothing ships one.
+"$self_dir/isolate-venv-blas.py" "$venv"
 echo "==> venv ready at $venv"
