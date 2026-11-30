@@ -545,6 +545,95 @@ def loaded_models_payload(model_ref: str) -> dict:
                       "created": int(time.time())}]}
 
 
+
+def install_health_route(server_module) -> None:
+    """GET /health with per-model queue depth and decode tok/s p50 (R71).
+
+    Wraps the handler like install_models_route; tracks a rolling window of
+    generation_tps values captured by wrapping _serve_single. The queue depth
+    is the in-flight request count (a threading server has no shared request
+    queue to poll). Zero-model / zero-request states return honest zeros."""
+    import threading as _threading
+    from collections import deque as _deque
+
+    tracker = {"tps_window": _deque(maxlen=64), "in_flight": 0,
+               "lock": _threading.Lock()}
+
+    original_run = getattr(server_module, "_run_http_server", None)
+    if not callable(original_run):
+        print("warning: no _run_http_server surface; /health route "
+              "disabled", file=sys.stderr)
+        return
+
+    original_serve = getattr(server_module.ResponseGenerator,
+                             "_serve_single", None)
+    if callable(original_serve):
+        @functools.wraps(original_serve)
+        def serve_with_tps(self, task):
+            result = original_serve(self, task)
+            try:
+                tps = getattr(result, "generation_tps", None)
+                if tps is not None and tps > 0:
+                    with tracker["lock"]:
+                        tracker["tps_window"].append(float(tps))
+            except (AttributeError, TypeError):
+                pass
+            return result
+        server_module.ResponseGenerator._serve_single = serve_with_tps
+
+    @functools.wraps(original_run)
+    def run_with_health(host, port, response_generator, server_class=None,
+                        handler_class=None, *args, **kwargs):
+        base = handler_class or server_module.APIHandler
+
+        class _HealthHandler(base):
+            disable_nagle_algorithm = True
+
+            def do_GET(self):  # noqa: N802 (stdlib API)
+                path = self.path.split("?", 1)[0]
+                if path == "/health":
+                    auth = getattr(self, "_authorized", None)
+                    if callable(auth) and not auth():
+                        return base.do_GET(self)
+                    model_name = (getattr(self, "alias", "")
+                                  or self.response_generator.cli_args.model)
+                    with tracker["lock"]:
+                        window = sorted(tracker["tps_window"])
+                        in_flight = tracker["in_flight"]
+                    p50 = window[len(window) // 2] if window else 0.0
+                    payload = {
+                        "status": "ok",
+                        "model": model_name,
+                        "queue_depth": in_flight,
+                        "decode_tok_s_p50": round(p50, 2),
+                        "samples": len(window),
+                    }
+                    raw = json.dumps(payload).encode("utf-8")
+                    self._set_completion_headers(200)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                return base.do_GET(self)
+
+            def do_POST(self):  # noqa: N802 (stdlib API)
+                path = self.path.split("?", 1)[0]
+                if path in ("/v1/chat/completions", "/v1/completions"):
+                    with tracker["lock"]:
+                        tracker["in_flight"] += 1
+                    try:
+                        return base.do_POST(self)
+                    finally:
+                        with tracker["lock"]:
+                            tracker["in_flight"] -= 1
+                return base.do_POST(self)
+
+        return original_run(host, port, response_generator,
+                            server_class=server_class
+                            or server_module.ThreadingHTTPServer,
+                            handler_class=_HealthHandler, *args, **kwargs)
+
+
 def install_models_route(server_module) -> None:
     """Answer GET /v1/models with the loaded model; wrap, not replace, the
     incoming handler class so this composes with the yield gate in any
@@ -1229,6 +1318,7 @@ def main() -> None:
     # The route installs LAST so the gate's _run_http_server signature
     # guard above still inspects the original upstream function.
     install_models_route(server_module)
+    install_health_route(server_module)
     probe_wanted = os.environ.get(PROBE_ENV) == "1"
     print(f"shim: PROBE_ENV={os.environ.get(PROBE_ENV)!r} "
           f"installing={probe_wanted}", file=sys.stderr, flush=True)
