@@ -1,6 +1,6 @@
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -301,6 +301,87 @@
+@@ -301,6 +301,88 @@
              prompt_cache[e] = c.to_quantized(group_size=kv_group_size, bits=kv_bits)
  
  
@@ -12,8 +12,6 @@
 +    full projection only if a consumer evaluates them.
 +    MLX_OMARCHY_NO_GREEDY_PRUNE=1 forces off."""
 +    import os
-+
-+    from .models import qwen3_5
 +
 +    no_prune = os.environ.get("MLX_OMARCHY_NO_GREEDY_PRUNE")
 +    if no_prune == "1" or not hasattr(mx.fast, "greedy_quantized_argmax"):
@@ -31,16 +29,19 @@
 +        if "G13G" in dev_name:
 +            return None
 +    text = getattr(model, "language_model", model)
-+    if not isinstance(text, qwen3_5.TextModel) or not text.args.tie_word_embeddings:
-+        return None
-+    emb = text.model.embed_tokens
++    # The structural guards are the contract: a TIED 4-bit group-64 affine
++    # embedding head, any model class (the dense Qwen3-4B qualifies the same
++    # way the qwen3_5 line does - the fast op is model-agnostic).
++    emb = getattr(text.model, "embed_tokens", None)
++    tied = bool(getattr(text.args, "tie_word_embeddings", False))
 +    if not (
-+        isinstance(emb, nn.QuantizedEmbedding)
++        tied
++        and isinstance(emb, nn.QuantizedEmbedding)
 +        and emb.bits == 4
 +        and emb.group_size == 64
 +        and getattr(emb, "mode", "affine") == "affine"
 +        and "biases" in emb
-+        and emb.weight.shape[1] == 256
++        and emb.weight.shape[1] % 8 == 0
 +    ):
 +        return None
 +    high = getattr(emb, "_greedy_high_bits", None)
