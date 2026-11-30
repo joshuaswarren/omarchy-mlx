@@ -6967,11 +6967,25 @@ def _dist(a, b, p=2.0):
 
 def _nansum(a, dim=None, keepdim=False, dtype=None):
     a = _mx(a)
-    return _sum(mx.where(mx.isnan(a), mx.zeros_like(a), a), dim, keepdim, dtype)
+    # aten.nansum refuses complex; defer so the CPU op raises the real error
+    if mx.issubdtype(a.dtype, mx.complexfloating):
+        return _raise("aten.nansum: torch refuses complex inputs")
+    out = _sum(mx.where(mx.isnan(a), mx.zeros_like(a), a), dim, keepdim, dtype)
+    if dtype is None and not mx.issubdtype(a.dtype, mx.floating):
+        # torch.nansum promotes integer/bool inputs to int64 like torch.sum
+        out = out.astype(mx.int64)
+    return out
 
 
 def _nanmean(a, dim=None, keepdim=False, dtype=None):
     a = _mx(a)
+    # aten.nanmean takes floating inputs only; defer so the CPU op raises the
+    # real error for int/bool/complex inputs and non-floating dtype args
+    if not mx.issubdtype(a.dtype, mx.floating):
+        return _raise("aten.nanmean: torch refuses non-floating inputs")
+    if dtype is not None and (dtype not in _MX_DT or
+                              not mx.issubdtype(_MX_DT[dtype], mx.floating)):
+        return _raise(f"aten.nanmean: torch refuses non-floating dtype {dtype}")
     mask = mx.isnan(a)
     zeroed = mx.where(mask, mx.zeros_like(a), a)
     good = (~mask).sum() if dim is None else (~mask).sum(axis=dim, keepdims=bool(keepdim))
