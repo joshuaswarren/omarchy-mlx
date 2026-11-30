@@ -1761,12 +1761,9 @@ inline bool sdpa_split_merge_default(const std::string& device_name, uint32_t k_
 // The single-dispatch merge prototype measured +56%..+61% slower at ctx 512
 // and 2048 (70.8/109.4 us vs ~44/70), so sdpa_split_merge_max_keys stays 0.
 inline uint32_t sdpa_split_p1kv_default(
-    const std::string& device_name,
-    int head_dim,
-    uint32_t k_len) {
-  (void)device_name;
-  (void)head_dim;
-  (void)k_len;
+    const std::string&,
+    int,
+    uint32_t) {
   return 0;
 }
 
@@ -2056,9 +2053,11 @@ inline bool norm_pair128_default_part(const std::string&) {
 // apple_norm_shape_selected), so this predicate is consulted only where
 // RoPE::eval_gpu fuses the norm. G13C (16-inch M1 Max): measured for
 // receipts/20261125T-w7T-m1md5. G13G (13-inch M1): +0.30% on 4B ctx512 and
-// stacks in +8.19%/+8.23% 5/5 ABBA on 2B. Discrete GPUs admit it by
-// capability (DEC-18): the subgroup probe at the call site still gates,
-// and on a subgroup-64 part the pipeline pins requiredSubgroupSize = 32.
+// stacks in +8.19%/+8.23% 5/5 ABBA on 2B. G18G (Apple M6): the 128-lane
+// class sits below the mesa#737 lanes 128-255 uniform-load defect; the G18G
+// enablement is guarded by the M6 ABBA in this branch. Discrete GPUs admit
+// it by capability (DEC-18): the subgroup probe at the call site still
+// gates, and on a subgroup-64 part the pipeline pins requiredSubgroupSize = 32.
 // MLX_OMARCHY_NORM_APPLE_128=1/0 overrides on any part. Pure.
 inline bool norm_apple_128_default_part(
     const std::string& device_name,
