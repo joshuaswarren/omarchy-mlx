@@ -2063,6 +2063,15 @@ TEST_CASE("sdpa online rope default: G13G is off") {
   CHECK_FALSE(omarchy::sdpa_online_rope_default("Apple M1 (G13G B1)", 128));
 }
 
+TEST_CASE("sdpa kv coherent: G13G only") {
+  unsetenv("MLX_OMARCHY_SDPA_KV_COHERENT");
+  CHECK(omarchy::sdpa_kv_coherent_part("Apple M1 (G13G B1)"));
+  CHECK_FALSE(omarchy::sdpa_kv_coherent_part("Apple M1 Max (G13C C0)"));
+  CHECK_FALSE(omarchy::sdpa_kv_coherent_part("Apple M2 Max (G14C B1)"));
+  CHECK_FALSE(omarchy::sdpa_kv_coherent_part("Apple M6 (G18G B1)"));
+  CHECK_FALSE(omarchy::sdpa_kv_coherent_part(""));
+}
+
 TEST_CASE("gemv epilogue-only route: the part rule") {
   CHECK(omarchy::gemv_epilogue_only_part("Apple M2 Max (G14C B1)"));
   CHECK(omarchy::gemv_epilogue_only_part("Apple M4 (G16G B1)"));

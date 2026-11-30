@@ -1912,6 +1912,22 @@ inline bool sdpa_split_qrope_default(
   return false;
 }
 
+// coherent ValueCache reads for the online-rope decode kernels
+// (-DSDPA_COHERENT_KV _coh twins): on G13G (Apple M1) the producer-direct
+// KV window store lands through a writeonly Sum binding and this kernel's
+// later-submission readonly load never sees it - the aliased
+// writeonly/readonly drop fast_rope.comp documents, corrupting sequential
+// decode past KV offset ~166 (omarchy-mlx#1365). coherent heals it and is
+// free on G13G (+0.01% decode ABBA) but costs ~9% decode on G14C, so the
+// twin is selected only where the defect lives;
+// MLX_OMARCHY_SDPA_KV_COHERENT=0/1 overrides. Pure.
+inline bool sdpa_kv_coherent_part(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_KV_COHERENT")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G13G") != std::string::npos;
+}
+
 inline bool sdpa_online_rope_default(
     const std::string& device_name,
     uint32_t k_len,

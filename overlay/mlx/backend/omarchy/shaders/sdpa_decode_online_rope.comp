@@ -48,6 +48,17 @@
 #error "sdpa_decode_online_rope.comp supports HD=128 or HD=256 only"
 #endif
 
+#if SDPA_COHERENT_KV
+// G13G (Apple M1): the producer-direct KV window store lands through a
+// writeonly Sum binding and later submissions read the same VkBuffer here;
+// the aliased writeonly/readonly pair drops the store on that driver
+// (#1365). The host compiles this define only on the affected part - the
+// qualifier costs ~9 percent decode on G14C and is a no-op elsewhere.
+#define KVCACHE_RD coherent readonly
+#else
+#define KVCACHE_RD readonly
+#endif
+
 layout(local_size_x = SUBGROUPS * 32, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer QRaw {
@@ -57,14 +68,14 @@ layout(set = 0, binding = 0, std430) readonly buffer QRaw {
 layout(set = 0, binding = 1, std430) buffer KeyCache {
   uvec2 values[];
 } key_data;
-layout(set = 0, binding = 2, std430) readonly buffer ValueCache {
+layout(set = 0, binding = 2, std430) KVCACHE_RD buffer ValueCache {
   uvec2 values[];
 } value_data;
 #else
 layout(set = 0, binding = 1, std430) buffer KeyCache {
   uvec4 values[];
 } key_data;
-layout(set = 0, binding = 2, std430) readonly buffer ValueCache {
+layout(set = 0, binding = 2, std430) KVCACHE_RD buffer ValueCache {
   uvec4 values[];
 } value_data;
 #endif
