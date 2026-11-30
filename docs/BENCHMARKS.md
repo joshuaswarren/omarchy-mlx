@@ -2,6 +2,9 @@
 
 Back to the [README](../README.md).
 
+A cross-Mac 2B/4B decode leaderboard (every Mac's latest paired card rows,
+ranked by Linux/macOS ratio) lives in [decode-leaderboard.md](decode-leaderboard.md).
+
 Same MacBook Pro (M1 Max, 64 GB), same models, same prompts, MLX on both sides with the same mlx-lm (0.32.0), measured 2026-10-09 to 2026-10-11. The Linux column runs the mlx-lm patches the installer applies. Where macOS is shown, the percentage is Linux as a share of macOS: 100% means equal, higher is faster on Linux.
 
 - Decode: median tokens per second over 10 greedy generations of 64 tokens (prompt processing excluded).
