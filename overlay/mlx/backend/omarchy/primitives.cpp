@@ -19936,6 +19936,34 @@ void ScaledDotProductAttention::eval_gpu(
   if (const omarchy::SdpaOnlineRopeCtx* rope_ctx =
           omarchy::find_sdpa_online_rope(out, s)) {
     const auto& decode_caps = encoder.device().capabilities();
+    const std::string& rope_dev = decode_caps.device_name;
+    const auto kv_coherent = [&rope_dev](omarchy::ComputeKernel kern) {
+      if (!omarchy::sdpa_kv_coherent_part(rope_dev)) {
+        return kern;
+      }
+      switch (kern) {
+        case omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128:
+          return omarchy::ComputeKernel::
+              SdpaDecodeOnlineRopeSg32BF16Hd128Coh;
+        case omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd256:
+          return omarchy::ComputeKernel::
+              SdpaDecodeOnlineRopeSg32BF16Hd256Coh;
+        case omarchy::ComputeKernel::
+            SdpaDecodeOnlineRopeOutgateSg32BF16Hd128:
+          return omarchy::ComputeKernel::
+              SdpaDecodeOnlineRopeOutgateSg32BF16Hd128Coh;
+        case omarchy::ComputeKernel::
+            SdpaDecodeOnlineRopeOutgateSg32BF16Hd256:
+          return omarchy::ComputeKernel::
+              SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Coh;
+        case omarchy::ComputeKernel::
+            SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Split:
+          return omarchy::ComputeKernel::
+              SdpaDecodeOnlineRopeOutgateSg32BF16Hd256SplitCoh;
+        default:
+          return kern;
+      }
+    };
     const bool is_hd256 = head_dim == 256;
     const uint32_t min_shared = is_hd256 ? 17152u : 16896u;
     const uint32_t vec_align = is_hd256 ? 8u : 4u;
@@ -20102,8 +20130,8 @@ void ScaledDotProductAttention::eval_gpu(
                 binding(split_scratch),
                 encoder.resnorm_ticket_binding()};
             encoder.dispatch_compute(
-                omarchy::ComputeKernel::
-                    SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Split,
+                kv_coherent(omarchy::ComputeKernel::
+                                SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Split),
                 rb_og_split,
                 rp,
                 rp.matrix_m * split_k);
@@ -20127,7 +20155,8 @@ void ScaledDotProductAttention::eval_gpu(
                              SdpaDecodeOnlineRopeOutgateSg32BF16Hd128G13C
                        : omarchy::ComputeKernel::
                              SdpaDecodeOnlineRopeOutgateSg32BF16Hd128);
-            encoder.dispatch_compute(og_kernel, rb_og, rp, rp.matrix_m);
+            encoder.dispatch_compute(
+                kv_coherent(og_kernel), rb_og, rp, rp.matrix_m);
           }
           omarchy::commit_sdpa_online_rope(out);
           omarchy::commit_sdpa_outgate(out);
@@ -20167,7 +20196,8 @@ void ScaledDotProductAttention::eval_gpu(
                                   SdpaDecodeOnlineRopeSg32BF16Hd128G13C)
                      : omarchy::ComputeKernel::
                            SdpaDecodeOnlineRopeSg32BF16Hd128);
-          encoder.dispatch_compute(kernel, rb, rp, rp.matrix_m);
+          encoder.dispatch_compute(
+              kv_coherent(kernel), rb, rp, rp.matrix_m);
           omarchy::commit_sdpa_online_rope(out);
           dispatched = true;
         }

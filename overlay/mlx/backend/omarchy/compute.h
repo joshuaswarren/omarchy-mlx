@@ -1530,6 +1530,17 @@ enum class ComputeKernel : uint16_t {
   QmmPrefillCoopmat16BF16M128,
   QmmPrefillCoopmat16BF16M128K32,
   QmmPrefillCoopmat16BF16M128K64,
+  // Coherent-KV reads twins of the online-rope decode kernels
+  // (-DSDPA_COHERENT_KV): the ValueCache binding compiles
+  // `coherent readonly`, healing the G13G writeonly-store -> readonly-load
+  // edge that corrupts sequential decode (omarchy-mlx#1365). Selected only
+  // on the affected part; the qualifier costs decode on G14C. Appended to
+  // keep profile kernel ids stable.
+  SdpaDecodeOnlineRopeSg32BF16Hd128Coh,
+  SdpaDecodeOnlineRopeSg32BF16Hd256Coh,
+  SdpaDecodeOnlineRopeOutgateSg32BF16Hd128Coh,
+  SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Coh,
+  SdpaDecodeOnlineRopeOutgateSg32BF16Hd256SplitCoh,
   Count,
 };
 
