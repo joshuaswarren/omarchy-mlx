@@ -261,7 +261,6 @@ void CommandEncoder::record_dispatch_barrier() {
 void CommandEncoder::reset_dependency_tracking() {
   tracker_.clear();
   head_synced_ = false;
-  boundary_forced_ = false;
   widen_cache_.clear();
 }
 
@@ -577,8 +576,7 @@ void CommandEncoder::upload_device_local_if_needed(
         if (gated_barriers()) {
           TrackedRange wr{vb->buffer, 0, vb->size};
           if (boundary_decision(
-                  tracker_, {}, {&wr, 1},
-                  !head_synced_ && boundary_forced_) ==
+                  tracker_, {}, {&wr, 1}) ==
               BoundaryDecision::Barrier) {
             record_dependency_barrier();
             trace::counters().barriers_emitted++;
@@ -588,7 +586,6 @@ void CommandEncoder::upload_device_local_if_needed(
             prof::get().on_barrier(false);
           }
           head_synced_ = true;
-          boundary_forced_ = false;
           tracker_.add_write(wr);
         }
         dt.CmdUpdateBuffer(cmd_, vb->buffer, 0, vb->size, vb->host_shadow);
@@ -667,8 +664,7 @@ void CommandEncoder::copy_buffer(
     TrackedRange read{src, src_offset, tracked_range_end(src_offset, size)};
     TrackedRange write{dst, dst_offset, tracked_range_end(dst_offset, size)};
     if (boundary_decision(
-            tracker_, {&read, 1}, {&write, 1},
-            !head_synced_ && boundary_forced_) ==
+            tracker_, {&read, 1}, {&write, 1}) ==
         BoundaryDecision::Barrier) {
       record_dependency_barrier();
       trace::counters().barriers_emitted++;
@@ -678,7 +674,6 @@ void CommandEncoder::copy_buffer(
       prof::get().on_barrier(false);
     }
     head_synced_ = true;
-    boundary_forced_ = false;
     tracker_.add_read(read);
     tracker_.add_write(write);
   }
@@ -725,8 +720,7 @@ void CommandEncoder::fill_buffer(
   if (gated_barriers()) {
     TrackedRange write{dst, offset, tracked_range_end(offset, size)};
     if (boundary_decision(
-            tracker_, {}, {&write, 1},
-            !head_synced_ && boundary_forced_) ==
+            tracker_, {}, {&write, 1}) ==
         BoundaryDecision::Barrier) {
       record_dependency_barrier();
       trace::counters().barriers_emitted++;
@@ -736,7 +730,6 @@ void CommandEncoder::fill_buffer(
       prof::get().on_barrier(false);
     }
     head_synced_ = true;
-    boundary_forced_ = false;
     tracker_.add_write(write);
   }
   vk::device_table().CmdFillBuffer(cmd_, dst, offset, size, value);
@@ -1249,8 +1242,7 @@ void CommandEncoder::dispatch_compute_pipeline(
       }
     }
     if (boundary_decision(
-            tracker_, {rd.data(), nr}, {wr.data(), nw},
-            !head_synced_ && boundary_forced_) ==
+            tracker_, {rd.data(), nr}, {wr.data(), nw}) ==
         BoundaryDecision::Barrier) {
       record_dispatch_barrier();
       trace::counters().barriers_emitted++;
@@ -1261,7 +1253,6 @@ void CommandEncoder::dispatch_compute_pipeline(
       prof::get().on_barrier(false);
     }
     head_synced_ = true;
-    boundary_forced_ = false;
     for (size_t i = 0; i < nr; ++i) {
       tracker_.add_read(rd[i]);
     }
@@ -1478,27 +1469,11 @@ void CommandEncoder::emit_pending() {
     std::fflush(stderr);
   }
 
-  // The batch-head dependency on the carried tracker (M2D-6): only a
-  // wave-0 node has no barrier before it, so it alone decides the
-  // boundary barrier against the carried set (waves 1+ are preceded by
-  // their wave boundary barrier, which orders them after carried work
-  // either way). Disjoint heads ride the submission's in-order wait.
-  bool head_needs_barrier = boundary_forced_;
-  if (!head_synced_ && !head_needs_barrier) {
-    for (size_t i = 0; i < pending_.size(); ++i) {
-      if (levels[i] != 0) {
-        continue;
-      }
-      const auto& node = pending_[i];
-      if (tracker_.needs_barrier(
-              {node.rd.data(), node.nr}, {node.wr.data(), node.nw})) {
-        head_needs_barrier = true;
-        break;
-      }
-    }
-  }
+  // Wave 0 has no wave boundary before it, and needs none (M2D-6, phase
+  // 3): the tracker was cleared at the submission boundary, so nothing
+  // here can hazard on earlier work beyond what the submission's
+  // in-order wait already covers.
   head_synced_ = true;
-  boundary_forced_ = false;
   const std::string_view submit_prim = trace::current_prim();
 
   {
@@ -1535,7 +1510,7 @@ void CommandEncoder::emit_pending() {
     for (uint32_t w = 0; w <= waves; ++w) {
     const uint32_t cnt = wave_counts_[w];
     const bool wave_pure_dispatch = (wave_has_transfer_[w] == 0);
-    bool barrier_owed = (w > 0) || head_needs_barrier;
+    bool barrier_owed = (w > 0);
     for (uint32_t k = 0; k < cnt; ++k) {
       const size_t i = wave_order_[cursor++];
       // One dependency barrier per wave, on the wave head; every later node
@@ -2130,16 +2105,15 @@ void CommandEncoder::submit(const char* reason) {
   signal_semaphores_.clear();
   completed_handlers_.clear();
   deferred_signals_pending_ = false;
-  // Carry the tracker across the submission boundary (M2D-6, phase 2 of
-  // docs/research/m2d6-boundary-barrier-design.md): the submission's
-  // in-order wait drains the closed batch, so the next head's own ranges
-  // decide the boundary barrier on evidence instead of position. The
-  // access budget bounds the carried table: crossing it clears now and
-  // forces a real barrier at the next head.
-  if (tracker_.tracked_accesses() >= kBoundaryTrackerAccessBudget) {
-    tracker_.clear();
-    boundary_forced_ = true;
-  }
+  // Drop the tracker at the submission boundary (M2D-6, phase 3): every
+  // submission already waits on this stream's previous completion at
+  // ALL_COMMANDS, so a carried range can never be a live hazard - it can
+  // only alias a recycled VkBuffer and false-fire the next head barrier.
+  // That is the 9B stall map's ResNorm -> Word edge: the decode loop
+  // closes a submission between them each layer and the carried set
+  // barriered 100% of the time on provably-dead ranges. Cleared state
+  // means the next head always rides the in-order wait.
+  tracker_.clear();
   head_synced_ = false;
   transfer_since_barrier_ = false;
   prof::get().on_submit_boundary(submitted, close_t, queue_t0, queue_t1);

@@ -805,11 +805,6 @@ class MLX_API CommandEncoder
   std::vector<WidenEntry> widen_cache_;
   // A copy, fill or inline update was recorded since the last full barrier.
   bool transfer_since_barrier_{false};
-  // The carried tracker's access count crossed
-  // kBoundaryTrackerAccessBudget at the last submission boundary: the
-  // next recorded head node emits a real barrier and the table cleared
-  // there, bounding carried state.
-  bool boundary_forced_{false};
 
   Device& device_;
   uint16_t encoder_id_{0};
