@@ -1088,6 +1088,8 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeSplitP1R4BF16Hd256,
   SdpaDecodeSplitP1R8BF16Hd256,
   SdpaDecodeSplitP2BF16Hd256,
+  // One-dispatch bf16 decode SDPA, head width 128, four query heads per key-value head (sdpa_decode_onedisp.comp): one 32-lane workgroup per query head, no shared memory, no scratch, one dispatch. Appended so earlier ids do not move.
+  SdpaDecodeOnedispBF16Hd128,
   // bf16 builds of the scalar-FMA Q4 prefill pair (shaders/qmm_fma.comp
   // -DUSE_BF16=1) for drivers without the fp32 cooperative matrix.
   // Appended to keep profile kernel ids stable.

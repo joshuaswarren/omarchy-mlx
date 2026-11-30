@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -261,6 +262,26 @@ void check_shape(int heads, int kv_heads, int keys, int capacity, int key_start,
   } else {
     CHECK(split_merge.out == split_pv.out);
   }
+  // The one-dispatch subgroup route (MLX_OMARCHY_SDPA_ONEDISP, issue omarchy-mlx#985) covers 32 query heads over 8 key-value
+  // heads at head width 128 with 512..640 keys: one 32-lane workgroup per query head, no shared memory, no scratch - one
+  // dispatch. The fused kernel is also one dispatch, but its launch counter differs from the subgroup route's, so the
+  // count is what proves the new kernel ran; outside the gate the call keeps the fused route and its bits exactly.
+  const bool onedisp_shape = heads == 32 && kv_heads == 8 && width == 128 && keys >= 512 && keys <= 640;
+  setenv("MLX_OMARCHY_SDPA_ONEDISP", "1", 1);
+  Run onedisp = run_attention(q.x, k, v, scale, "0", stream);
+  unsetenv("MLX_OMARCHY_SDPA_ONEDISP");
+  Errors e_od = error_against(onedisp.out, ref);
+  // On a 32-lane-subgroup device the gate is exactly one dispatch; elsewhere the flag declines and the call takes the same
+  // route as the control arm (the fused kernel on Apple parts, a multi-dispatch generic path on software devices).
+  CHECK(onedisp.launched == (onedisp_shape && split_device_ready() ? 1 : fused.launched));
+  // Outside the gate the flag declines and the fallback output must match the control arm's bits exactly. Inside the
+  // gate a one-dispatch run is proven by the launch count; its bits can coincide with the fused arm's for any input.
+  if (split_device_ready() && !onedisp_shape) {
+    CHECK(onedisp.out == fused.out);
+  }
+  CHECK(e_od.max <= e_fused.max + 2.0 * rounding + 1e-6);
+  CHECK(e_od.mean <= e_fused.mean + 0.25 * rounding + 1e-7);
+  CHECK(e_od.max <= 3.0 * rounding + 1e-5);
 }
 
 } // namespace
@@ -292,6 +313,83 @@ TEST_CASE("split-K decode SDPA: strided cache views") {
   check_shape(32, 8, 500, 640, 0, 1.0f);
   check_shape(32, 8, 333, 640, 24, 1.0f);
   check_shape(32, 8, 130, 640, 5, 1.0f);
+}
+
+TEST_CASE("one-dispatch subgroup decode SDPA (issue omarchy-mlx#985): key window edges, strided views, key tails, magnitudes and non-finite inputs") {
+  if (!compute_available()) {
+    return;
+  }
+  // Route edge trace: 511 and 641 fall outside the 512..640 key window and keep the fused route's bits; the inside edges
+  // take the one-dispatch kernel (check_shape asserts both sides through the MLX_OMARCHY_SDPA_ONEDISP arm).
+  for (int keys : {511, 512, 513, 575, 576, 639, 640, 641}) {
+    check_shape(32, 8, keys, keys, 0, 1.0f);
+  }
+  // Strided cache views inside the window, including key tails that are not a multiple of the kernel's four-key tile.
+  check_shape(32, 8, 513, 640, 24, 1.0f);
+  check_shape(32, 8, 599, 640, 17, 1.0f);
+  check_shape(32, 8, 640, 700, 3, 1.0f);
+  // Near-boundary magnitudes inside the window.
+  check_shape(32, 8, 512, 512, 0, 8.0f);
+  check_shape(32, 8, 560, 640, 5, 8.0f);
+  // One-hot values with uniform scores expose a dropped or doubled key inside the window.
+  check_shape(32, 8, 512, 512, 0, 1.0f, true);
+  // A K view whose row stride is not a multiple of four (stored width 130) cannot take the kernel's 8-byte loads and
+  // keeps the fused route's bits and dispatch count even inside the key window.
+  {
+    Stream stream = gpu_stream();
+    Stored q = make_bf16(pattern(static_cast<size_t>(32) * 128, 3, 1.0f), Shape{1, 32, 1, 128}, stream);
+    Stored kw = make_bf16(pattern(static_cast<size_t>(8) * 600 * 130, 4, 1.0f), Shape{1, 8, 600, 130}, stream);
+    Stored v = make_bf16(pattern(static_cast<size_t>(8) * 600 * 128, 5, 1.0f), Shape{1, 8, 600, 128}, stream);
+    const float scale = 1.0f / std::sqrt(128.0f);
+    array k = slice(kw.x, Shape{0, 0, 0, 0}, Shape{1, 8, 600, 128}, stream);
+    Run off = run_attention(q.x, k, v.x, scale, "0", stream);
+    setenv("MLX_OMARCHY_SDPA_ONEDISP", "1", 1);
+    Run on = run_attention(q.x, k, v.x, scale, "0", stream);
+    unsetenv("MLX_OMARCHY_SDPA_ONEDISP");
+    CHECK(on.launched == off.launched);
+    CHECK(on.out == off.out);
+  }
+  // Non-finite inputs: a NaN key row makes its four query heads all-NaN in the float64 reference, and +/-Inf value
+  // entries leave signed infinities in single output dimensions. The kernel must reproduce the same NaN/Inf pattern.
+  {
+    Stream stream = gpu_stream();
+    const int keys = 560;
+    const float fnan = std::numeric_limits<float>::quiet_NaN();
+    const float finf = std::numeric_limits<float>::infinity();
+    Stored q = make_bf16(pattern(static_cast<size_t>(32) * 128, 11, 1.0f), Shape{1, 32, 1, 128}, stream);
+    std::vector<float> k_host = pattern(static_cast<size_t>(8) * keys * 128, 23, 1.0f);
+    std::vector<float> v_host = pattern(static_cast<size_t>(8) * keys * 128, 37, 1.0f);
+    k_host[(3 * keys + 100) * 128 + 5] = fnan;
+    v_host[(5 * keys + 200) * 128 + 9] = finf;
+    v_host[(1 * keys + 300) * 128 + 77] = -finf;
+    Stored kfull = make_bf16(k_host, Shape{1, 8, keys, 128}, stream);
+    Stored vfull = make_bf16(v_host, Shape{1, 8, keys, 128}, stream);
+    const float scale = 1.0f / std::sqrt(128.0f);
+    std::vector<double> ref = reference(q.values, kfull.values, vfull.values, 32, 8, keys, keys, 0, 128, scale);
+    Run fused = run_attention(q.x, kfull.x, vfull.x, scale, "0", stream);
+    setenv("MLX_OMARCHY_SDPA_ONEDISP", "1", 1);
+    Run od = run_attention(q.x, kfull.x, vfull.x, scale, "0", stream);
+    unsetenv("MLX_OMARCHY_SDPA_ONEDISP");
+    CHECK(od.launched == (split_device_ready() ? 1 : fused.launched));
+    if (split_device_ready()) {
+      size_t nan_mismatch = 0;
+      for (size_t i = 0; i < ref.size(); ++i) {
+        if (std::isnan(ref[i])) {
+          nan_mismatch += std::isnan(od.out[i]) ? 0 : 1;
+        } else if (std::isinf(ref[i])) {
+          nan_mismatch += (std::isinf(od.out[i]) && std::signbit(od.out[i]) == std::signbit(ref[i])) ? 0 : 1;
+        }
+      }
+      CHECK(nan_mismatch == 0);
+    } else {
+      // NaN elements never compare equal; match the fallback route's bits element-wise instead.
+      size_t mismatched = 0;
+      for (size_t i = 0; i < od.out.size(); ++i) {
+        mismatched += (od.out[i] == fused.out[i] || (std::isnan(od.out[i]) && std::isnan(fused.out[i]))) ? 0 : 1;
+      }
+      CHECK(mismatched == 0);
+    }
+  }
 }
 
 TEST_CASE("split-K decode SDPA: head width 256 (the Qwen3.5 and Qwen3.8 full-attention layers), groups 1, 2, 4 and 8") {

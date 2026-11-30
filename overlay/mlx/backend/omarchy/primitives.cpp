@@ -20459,6 +20459,55 @@ void ScaledDotProductAttention::eval_gpu(
   const bool decode_batch_ok = batch == 1 ||
       (decode_bf16_probe && q_len == 1 &&
           decode_path_override("MLX_OMARCHY_SDPA_DECODE_BATCH") != 0);
+  // One-dispatch subgroup decode route (issue omarchy-mlx#985): bf16, head width 128, batch 1, one query token, 32 query heads
+  // over 8 key-value heads, 512..640 visible keys. One 32-lane workgroup per query head walks its key-value head's whole key
+  // axis in registers - no shared memory, no scratch, no second dispatch (sdpa_decode_onedisp.comp; unlike the online route
+  // below it holds no shared-memory tile). Float32 arithmetic in a different order, so the result is not bit-equal to the
+  // fused kernel (gated against a float64 reference in test_sdpa_split.cpp). Opt-in only: MLX_OMARCHY_SDPA_ONEDISP, any
+  // non-empty value other than "0" selects it ahead of the routes below, "0" or unset keeps them unchanged. Needs 8-byte K
+  // and V loads (element offsets, head strides and key strides multiples of 4) and a 32-lane subgroup with arithmetic ops.
+  // Shapes or alignment outside the gate keep the old path unchanged.
+  {
+    const int onedisp_env = decode_path_override("MLX_OMARCHY_SDPA_ONEDISP");
+    constexpr VkSubgroupFeatureFlags kOnedispSubgroupFeatures =
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+    const bool onedisp_device_ready = decode_caps.subgroup_size == 32u &&
+        decode_caps.max_compute_work_group_invocations >= 32u &&
+        decode_caps.max_compute_work_group_size[0] >= 32u &&
+        (decode_caps.subgroup_operations & kOnedispSubgroupFeatures) == kOnedispSubgroupFeatures;
+    if (onedisp_env > 0 && onedisp_device_ready &&
+        (decode_env == nullptr || std::strcmp(decode_env, "0") != 0) &&
+        q.dtype() == bfloat16 && k.dtype() == bfloat16 && v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
+        inputs.size() == 3 && !has_sinks_ && !output_logsumexp_ && batch == 1 && q_len == 1 &&
+        heads == 32 && kv_heads == 8 && head_dim == 128 && v_dim == head_dim &&
+        k_len >= 512 && k_len <= 640 &&
+        q.strides()[3] == 1 && k.strides()[3] == 1 && v.strides()[3] == 1 && out.strides()[3] == 1 &&
+        k.strides()[1] % 4 == 0 && k.strides()[2] % 4 == 0 &&
+        v.strides()[1] % 4 == 0 && v.strides()[2] % 4 == 0) {
+      omarchy::ComputeParams onedisp_params;
+      onedisp_params.lhs_offset = checked_item_offset(q, q.size(), tag, out);
+      onedisp_params.rhs_offset = checked_item_offset(k, k.size(), tag, out);
+      onedisp_params.aux_offset = checked_item_offset(v, v.size(), tag, out);
+      onedisp_params.output_offset = checked_item_offset(out, out.size(), tag, out);
+      if (onedisp_params.rhs_offset % 4u == 0u && onedisp_params.aux_offset % 4u == 0u) {
+        out.set_data(allocate_omarchy(out.nbytes()));
+        onedisp_params.count = checked_u32(out.size(), tag, out);
+        onedisp_params.matrix_m = checked_u32(heads, tag, out);
+        onedisp_params.matrix_k = checked_u32(k_len, tag, out);
+        onedisp_params.alpha = scale_;
+        onedisp_params.shape[0] = checked_u32(q.strides()[1], tag, out);
+        onedisp_params.shape[1] = checked_u32(k.strides()[1], tag, out);
+        onedisp_params.shape[2] = checked_u32(k.strides()[2], tag, out);
+        onedisp_params.in_strides[1] = checked_u32(v.strides()[1], tag, out);
+        onedisp_params.in_strides[2] = checked_u32(v.strides()[2], tag, out);
+        onedisp_params.out_strides[0] = checked_u32(out.strides()[1], tag, out);
+        std::array<omarchy::ComputeBinding, 4> onedisp_bindings{binding(q), binding(k), binding(v), binding(out)};
+        encoder.dispatch_compute(
+            omarchy::ComputeKernel::SdpaDecodeOnedispBF16Hd128, onedisp_bindings, onedisp_params, onedisp_params.matrix_m);
+        return;
+      }
+    }
+  }
   // Single-dispatch online-softmax bf16 decode route (HD=128 or HD=256,
   // batch 1, q_len 1): one 1024-thread (32-subgroup) or 512-thread (16-subgroup
   // for HD=256 when MLX_OMARCHY_SDPA_ONLINE=16) workgroup per query head,
