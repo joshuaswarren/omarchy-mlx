@@ -4737,8 +4737,14 @@ TEST_CASE(
           lk_base,
           static_cast<int64_t>(
               omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128));
+      const bool is_g13c =
+          caps.device_name.find("G13C") != std::string::npos;
       const auto expect_kernel = (k_len >= 1024)
-          ? omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4
+          ? (is_g13c
+                 ? omarchy::ComputeKernel::
+                       SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8
+                 : omarchy::ComputeKernel::
+                       SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4)
           : omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13C;
       CHECK_EQ(lk_fast, static_cast<int64_t>(expect_kernel));
     }
@@ -4825,10 +4831,16 @@ TEST_CASE(
     auto [a_base, k_base, lk_base] = run(2048, "0", nullptr);
     auto [a_ovr, k_ovr, lk_ovr] = run(2048, "1", "5");
     if (ready) {
+      const bool is_g13c =
+          caps.device_name.find("G13C") != std::string::npos;
       CHECK_EQ(
           lk_ovr,
           static_cast<int64_t>(
-              omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4));
+              is_g13c
+                  ? omarchy::ComputeKernel::
+                        SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8
+                  : omarchy::ComputeKernel::
+                        SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4));
     }
   }
 

@@ -1216,7 +1216,8 @@ inline bool qmm_lm_r2s32_default(const std::string& device_name) {
 // Forced key-block size for the G13C HD=128 SdpaOnlineRope fast path
 // (MLX_OMARCHY_SDPA_G13C_BLK): 2, 4, 6 or 8 selects that blocked-online-
 // softmax build on any k_len; 0/unset/other keeps the default route
-// (2-key below 1024 keys, 4-key at 1024+). Screening knob (BEY-05). Pure.
+// (2-key below 1024 keys, 8-key at 1024+ on G13C — BEY-05 winner;
+// 4-key at 1024+ on G14C/G18G). Pure.
 inline uint32_t sdpa_g13c_blk_setting() {
   const char* env = std::getenv("MLX_OMARCHY_SDPA_G13C_BLK");
   if (env == nullptr) {

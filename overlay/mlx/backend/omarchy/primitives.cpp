@@ -18101,13 +18101,19 @@ void GreedyQuantizedArgmax::eval_gpu(
         gemv_kernel = geometry.word;
         gemv_groups = (n + geometry.columns - 1u) / geometry.columns;
         const auto& caps = encoder.device().capabilities();
-        // BEY-05 screen knob: MLX_OMARCHY_LM_R2S16=1 routes the logits GEMV
-        // to the 512-thread (32 cols/WG) R2S16W2FastMidsbB1 build (batch-1,
-        // K % 512 == 0, N % 8 == 0); unset keeps the R2S32/default pick.
+        // BEY-05: the 512-thread (32 cols/WG) R2S16W2FastMidsbB1 build is the
+        // default logits GEMV on G13C (batch-1, K % 512 == 0, N % 8 == 0;
+        // measured on jw16 with the BLK=8 SDPA arm); elsewhere keeps the
+        // R2S32/default pick. MLX_OMARCHY_LM_R2S16=0/1 overrides.
         const char* lm_r2s16_env = omarchy::env_str("MLX_OMARCHY_LM_R2S16");
+        const char* lm_r2s32_env = omarchy::env_str("MLX_OMARCHY_LM_R2S32");
+        const bool lm_r2s32_forced = lm_r2s32_env != nullptr &&
+            lm_r2s32_env[0] != '\0' && std::strcmp(lm_r2s32_env, "0") != 0;
         const bool lm_r2s16_want =
-            lm_r2s16_env != nullptr && lm_r2s16_env[0] != '\0' &&
-            std::strcmp(lm_r2s16_env, "0") != 0;
+            (lm_r2s16_env != nullptr && lm_r2s16_env[0] != '\0')
+                ? (std::strcmp(lm_r2s16_env, "0") != 0)
+                : !lm_r2s32_forced &&
+                      caps.device_name.find("G13C") != std::string::npos;
         if (lm_r2s16_want && n >= 65536u && (params.rhs_offset % 2u == 0u) &&
             (params.matrix_k % 512u == 0u) && (n % 8u == 0u) &&
             x.size() == static_cast<size_t>(params.matrix_k) &&
@@ -18118,7 +18124,6 @@ void GreedyQuantizedArgmax::eval_gpu(
               omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1;
           gemv_groups = (n + 31u) / 32u;
         }
-        const char* lm_r2s32_env = omarchy::env_str("MLX_OMARCHY_LM_R2S32");
         const bool lm_r2s32_want =
             (lm_r2s32_env != nullptr && lm_r2s32_env[0] != '\0')
                 ? (std::strcmp(lm_r2s32_env, "0") != 0)
@@ -20216,17 +20221,31 @@ void ScaledDotProductAttention::eval_gpu(
                              case 6u:
                                return omarchy::ComputeKernel::
                                    SdpaDecodeOnlineRopeSg32BF16Hd128G13CB6;
+                             case 4u:
+                               return omarchy::ComputeKernel::
+                                   SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4;
                              case 2u:
                                return omarchy::ComputeKernel::
                                    SdpaDecodeOnlineRopeSg32BF16Hd128G13C;
                              default:
                                break;
                            }
-                           return (blk == 4u || rp.matrix_k >= 1024u)
-                               ? omarchy::ComputeKernel::
-                                     SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4
-                               : omarchy::ComputeKernel::
-                                     SdpaDecodeOnlineRopeSg32BF16Hd128G13C;
+                           // BEY-05: BLK=8 halves the online-softmax rescales
+                           // per token vs BLK=4 at long ctx; measured +0.5%
+                           // decode on jw16 (M1 Max). G13C only — G14C/G18G
+                           // keep their measured BLK=4 route.
+                           if (rp.matrix_k >= 1024u) {
+                             return encoder.device()
+                                            .capabilities()
+                                            .device_name.find("G13C") !=
+                                        std::string::npos
+                                 ? omarchy::ComputeKernel::
+                                       SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8
+                                 : omarchy::ComputeKernel::
+                                       SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4;
+                           }
+                           return omarchy::ComputeKernel::
+                               SdpaDecodeOnlineRopeSg32BF16Hd128G13C;
                          }()
                      : omarchy::ComputeKernel::
                            SdpaDecodeOnlineRopeSg32BF16Hd128);
