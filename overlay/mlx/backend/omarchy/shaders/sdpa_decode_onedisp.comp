@@ -1,0 +1,144 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// One-dispatch bf16 single-query decode SDPA, head width 128, four query heads per key-value head (issue omarchy-mlx#985). One
+// workgroup per query head, 32 lanes; lane i owns dimensions 4i..4i+3: it keeps those four float32 query values and four
+// float32 accumulators in registers, loads the matching four dimensions of every K and V row as one 8-byte uvec2 per key,
+// reduces each key's partial dot product over the subgroup with subgroupAdd, and runs an online softmax whose running max
+// and denominator stay uniform across lanes because every lane sees the same broadcast scores. The keys are walked in
+// four-key tiles and the accumulators rescale only when the tile raises the running max. The result rounds to bf16 once on
+// store. No shared memory, no scratch buffer, no barrier, no atomics: the whole attention is one compute dispatch, unlike
+// the split-K pair (sdpa_decode_split_p1.comp + sdpa_decode_split_p2.comp) it replaces inside its shape gate.
+//
+// Host guards (primitives.cpp): opt-in only (MLX_OMARCHY_SDPA_ONEDISP), batch 1, q_len 1, bf16, head width 128, 32 query
+// heads over 8 key-value heads, 512..640 visible keys, subgroup size 32 with arithmetic ops, contiguous last dimension,
+// K and V element offsets, head strides and key strides multiples of 4 (8-byte loads).
+
+#version 460
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Query {
+  uint16_t values[];
+} query_data;
+layout(set = 0, binding = 1, std430) readonly buffer Key {
+  uvec2 values[];
+} key_data;
+layout(set = 0, binding = 2, std430) readonly buffer Value {
+  uvec2 values[];
+} value_data;
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+const uint SPLIT_R = 4u;
+#define NEG_INF uintBitsToFloat(0xff800000u)
+
+float bf16_load(uint16_t bits) {
+  return uintBitsToFloat(uint(bits) << 16u);
+}
+
+// Four bf16 values from one 8-byte load: elements 4n..4n+3 of the row.
+vec4 bf16_load4(uvec2 packed_) {
+  return vec4(
+      uintBitsToFloat(packed_.x << 16u),
+      uintBitsToFloat(packed_.x & 0xffff0000u),
+      uintBitsToFloat(packed_.y << 16u),
+      uintBitsToFloat(packed_.y & 0xffff0000u));
+}
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+void main() {
+  uint lane = gl_LocalInvocationID.x;
+  uint head = gl_WorkGroupID.x;
+  uint kvh = head / SPLIT_R;
+  uint k_len = params.matrix_k;
+
+  uint q_base = params.lhs_offset + head * params.shape[0] + 4u * lane;
+  vec4 q = params.alpha * vec4(
+      bf16_load(query_data.values[q_base]),
+      bf16_load(query_data.values[q_base + 1u]),
+      bf16_load(query_data.values[q_base + 2u]),
+      bf16_load(query_data.values[q_base + 3u]));
+
+  uint k_base = (params.rhs_offset + kvh * params.shape[1]) / 4u + lane;
+  uint k_stride = params.shape[2] / 4u;
+  uint v_base = (params.aux_offset + kvh * params.in_strides[1]) / 4u + lane;
+  uint v_stride = params.in_strides[2] / 4u;
+
+  float run_max = NEG_INF;
+  float denom = 0.0;
+  vec4 acc = vec4(0.0);
+
+  for (uint j0 = 0u; j0 < k_len; j0 += 4u) {
+    float s[4];
+    float tile_max = NEG_INF;
+    for (uint t = 0u; t < 4u; ++t) {
+      uint j = j0 + t;
+      if (j < k_len) {
+        float partial = dot(q, bf16_load4(key_data.values[k_base + j * k_stride]));
+        s[t] = subgroupAdd(partial);
+      } else {
+        s[t] = NEG_INF;
+      }
+      tile_max = max(tile_max, s[t]);
+    }
+    if (tile_max > run_max) {
+      float rescale = exp(run_max - tile_max);
+      denom *= rescale;
+      acc *= rescale;
+      run_max = tile_max;
+    }
+    for (uint t = 0u; t < 4u; ++t) {
+      float w = exp(s[t] - run_max);
+      denom += w;
+      uint j = j0 + t;
+      if (j < k_len) {
+        acc += w * bf16_load4(value_data.values[v_base + j * v_stride]);
+      }
+    }
+  }
+
+  uint o_base = params.output_offset + head * params.out_strides[0] + 4u * lane;
+  vec4 o = acc / denom;
+  output_data.values[o_base] = bf16_store(o.x);
+  output_data.values[o_base + 1u] = bf16_store(o.y);
+  output_data.values[o_base + 2u] = bf16_store(o.z);
+  output_data.values[o_base + 3u] = bf16_store(o.w);
+}
