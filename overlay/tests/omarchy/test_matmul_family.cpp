@@ -7828,12 +7828,15 @@ TEST_CASE("gather_qmm nvfp4 and mxfp8 decode: the subgroup kernel matches the sc
           const double tolerance = c.relative_tolerance * scale_of_output;
           double worst_sub = 0.0;
           double worst_scalar = 0.0;
+          double worst_pair = 0.0;
           for (size_t i = 0; i < reference.size(); ++i) {
             worst_sub = std::max(worst_sub, std::abs(static_cast<double>(sub[i]) - reference[i]));
             worst_scalar = std::max(worst_scalar, std::abs(static_cast<double>(scalar[i]) - reference[i]));
+            worst_pair = std::max(worst_pair, std::abs(static_cast<double>(sub[i]) - static_cast<double>(scalar[i])));
           }
           CHECK_LE(worst_sub, tolerance);
           CHECK_LE(worst_scalar, tolerance);
+          CHECK_LE(worst_pair, tolerance);
         }
       }
     }

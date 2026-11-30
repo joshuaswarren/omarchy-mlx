@@ -54,6 +54,9 @@
 #if defined(FP_MODE) && (defined(ROWS_PER_WG) || defined(DIRECT) || !defined(NO_BIAS))
 #error "FP_MODE covers the staged NO_BIAS kernel only"
 #endif
+#if defined(USE_OUT_GLOBAL_SCALE) && !defined(FP_MODE)
+#error "USE_OUT_GLOBAL_SCALE covers the FP_MODE kernel only"
+#endif
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
