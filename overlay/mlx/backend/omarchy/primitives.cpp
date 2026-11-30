@@ -172,7 +172,8 @@ bool apple_norm_shape_selected(size_t row_length, size_t rows) {
 // Experimental overrides 2x16kcont and 2x16kcs16 are NOT bit-identical to 2x4
 // at K >= 1024 (per-lane FP32 reassociation -> +/-1 bf16 ULP) and are excluded
 // from every default path.
-// The accepted overrides are 2x4, 2x4w2, 2x8w2, 2x16, 2x16w2, 2x16kcont, and
+// The accepted overrides are 2x4, 2x4w2, 2x8w2, 1x8w2 (DEC-04 screen,
+// word path only, matrix_n <= 2560), 2x16, 2x16w2, 2x16kcont, and
 // 2x16kcs16.
 struct QmmGeometry {
   uint32_t columns;
@@ -188,6 +189,14 @@ struct QmmGeometry {
   uint32_t outgate_resnorm_columns{16u};
   omarchy::ComputeKernel outgate_resnorm{
       omarchy::ComputeKernel::QmmVecQ4OutgateResNormBF16};
+  // Split-width geometries (1x8w2): the multi kernel keeps its own
+  // columns-per-workgroup when it differs from the word path.
+  uint32_t multi_columns{0u};
+  // word_n_max != 0 scopes the word kernel to matrix_n <= word_n_max;
+  // wider n falls back to word_wide at wide_columns.
+  uint32_t word_n_max{0u};
+  omarchy::ComputeKernel word_wide{omarchy::ComputeKernel::Count};
+  uint32_t wide_columns{0u};
 };
 const QmmGeometry& qmm_geometry() {
   static const QmmGeometry geometry = [] {
@@ -244,6 +253,23 @@ const QmmGeometry& qmm_geometry() {
     if (v == "2x8w2") {
       return make_2x8w2();
     }
+    if (v == "1x8w2") {
+      // DEC-04 screen geometry (opt-in only, never a default): single-row
+      // 8-col 256-thread word QMV for matrix_n <= 2560, doubling workgroup
+      // count vs 2x8w2 to fill the tail wave on G14C (256 WGs at N=2048 =
+      // 6.74 waves, tail 28/38 cores). Same strided per-lane chain as 2x4,
+      // 0-ULP bit-identical. N > 2560 keeps the 2x8w2 word kernel so the
+      // wr2s4/midsb routing downstream is unchanged there.
+      auto g = make_2x8w2();
+      g.columns = 8u;
+      g.word = K::QmmVecQ4WordSubgroupBF16R1S8W2;
+      g.multi_columns = 16u;
+      g.word_n_max = 2560u;
+      g.word_wide = K::QmmVecQ4WordSubgroupBF16R2S8W2;
+      g.wide_columns = 16u;
+      g.name = "1x8w2";
+      return g;
+    }
     if (v == "2x16") {
       return QmmGeometry{
           32u, K::QmmVecQ4WordSubgroupBF16R2S16,
@@ -290,7 +316,7 @@ const QmmGeometry& qmm_geometry() {
           K::QmmVecQ4MultiSubgroupBF16R2S4W2, "2x4w2"};
     }
     throw std::invalid_argument(
-        "[mlx-omarchy] MLX_OMARCHY_QMM_GEOM must be one of 2x4 2x4w2 2x8w2 2x16 2x16w2 2x16kcont 2x16kcs16");
+        "[mlx-omarchy] MLX_OMARCHY_QMM_GEOM must be one of 2x4 2x4w2 2x8w2 1x8w2 2x16 2x16w2 2x16kcont 2x16kcs16");
   }();
   return geometry;
 }
@@ -9742,8 +9768,16 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       const auto& geometry = qmm_geometry();
       if (!geometry.word_w2 || (params.rhs_offset % 2u == 0u &&
           (params.shape[1] % 2u == 0u))) {
-        vec_kernel = geometry.word;
-        qmm_groups = (params.matrix_n + geometry.columns - 1u) / geometry.columns;
+        if (geometry.word_n_max != 0u &&
+            params.matrix_n > geometry.word_n_max &&
+            geometry.word_wide != omarchy::ComputeKernel::Count) {
+          vec_kernel = geometry.word_wide;
+          qmm_groups =
+              (params.matrix_n + geometry.wide_columns - 1u) / geometry.wide_columns;
+        } else {
+          vec_kernel = geometry.word;
+          qmm_groups = (params.matrix_n + geometry.columns - 1u) / geometry.columns;
+        }
         if (params.rhs_offset % 2u == 0u && (params.shape[1] % 2u == 0u) &&
             (params.matrix_n >= 2048u ||
              (params.matrix_n <= 64u && (params.matrix_k % 512u == 0u) &&
@@ -9756,7 +9790,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               (wr2s4_env != nullptr && wr2s4_env[0] != '\0')
                   ? (std::strcmp(wr2s4_env, "0") != 0)
                   : omarchy::qmm_word_r2s4_default(w_caps.device_name);
-          if (wr2s4_want && w_caps.max_compute_work_group_invocations >= 128u &&
+          if (wr2s4_want &&
+              vec_kernel !=
+                  omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2 &&
+              w_caps.max_compute_work_group_invocations >= 128u &&
               w_caps.max_compute_work_group_size[0] >= 128u) {
             const bool fo = (params.matrix_k % 512u == 0u) &&
                 (params.matrix_n % 8u == 0u) &&
@@ -9775,6 +9812,20 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             }
             qmm_groups = (params.matrix_n + 7u) / 8u;
           }
+        }
+        if (vec_kernel ==
+                omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2 &&
+            params.matrix_k % 512u == 0u && params.matrix_n % 8u == 0u &&
+            (params.rhs_offset & 1u) == 0u && (params.shape[1] & 1u) == 0u &&
+            omarchy::qmm_g14c_fast_only_default_part(
+                encoder.device().capabilities().device_name)) {
+          const char* wb1_env = omarchy::env_str("MLX_OMARCHY_WORD_B1");
+          const bool wb1_allow =
+              (wb1_env == nullptr || wb1_env[0] == 0 ||
+               std::strcmp(wb1_env, "0") != 0);
+          vec_kernel = (batch == 1u && wb1_allow)
+              ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2FastB1
+              : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2Fast;
         }
         if (vec_kernel ==
                 omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2 &&
@@ -11449,7 +11500,7 @@ bool dispatch_quantized_gemv_group(
       ? swiglu_cols
       : ((!token_route && outgate == nullptr && dtype == bfloat16 &&
           subgroup_ready)
-             ? (multi_r2s31_trim3_active ? 62u : multi_r2s32_trim3_active ? 64u : multi_r2s15_trim4_active ? 30u : multi_r2s16_active ? 32u : geom.columns)
+             ? (multi_r2s31_trim3_active ? 62u : multi_r2s32_trim3_active ? 64u : multi_r2s15_trim4_active ? 30u : multi_r2s16_active ? 32u : (geom.multi_columns != 0u ? geom.multi_columns : geom.columns))
              : 8u);
   for (size_t i = 0; i < members.size(); ++i) {
     const array& node = members[i].node;
@@ -18124,8 +18175,14 @@ void GreedyQuantizedArgmax::eval_gpu(
       // Same fallback the QMM applies: the w2 word builds need an
       // even rhs_offset (params.shape[1] is 0 for 2D w).
       if (!geometry.word_w2 || (params.rhs_offset % 2u == 0u)) {
-        gemv_kernel = geometry.word;
-        gemv_groups = (n + geometry.columns - 1u) / geometry.columns;
+        if (geometry.word_n_max != 0u && n > geometry.word_n_max &&
+            geometry.word_wide != omarchy::ComputeKernel::Count) {
+          gemv_kernel = geometry.word_wide;
+          gemv_groups = (n + geometry.wide_columns - 1u) / geometry.wide_columns;
+        } else {
+          gemv_kernel = geometry.word;
+          gemv_groups = (n + geometry.columns - 1u) / geometry.columns;
+        }
         const auto& caps = encoder.device().capabilities();
         // BEY-05: the 512-thread (32 cols/WG) R2S16W2FastMidsbB1 build is the
         // default logits GEMV on G13C (batch-1, K % 512 == 0, N % 8 == 0;
