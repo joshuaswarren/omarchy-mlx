@@ -2533,6 +2533,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_nb_sub_fp_f16, gather_qmm_nb_sub_fp_f16_size};
     case ComputeKernel::GatherQmmNbSubFpBF16:
       return {gather_qmm_nb_sub_fp_bf16, gather_qmm_nb_sub_fp_bf16_size};
+    case ComputeKernel::GatherQmmNbSubFpHgsF32:
+      return {gather_qmm_nb_sub_fp_hgs_f32, gather_qmm_nb_sub_fp_hgs_f32_size};
+    case ComputeKernel::GatherQmmNbSubFpHgsF16:
+      return {gather_qmm_nb_sub_fp_hgs_f16, gather_qmm_nb_sub_fp_hgs_f16_size};
+    case ComputeKernel::GatherQmmNbSubFpHgsBF16:
+      return {gather_qmm_nb_sub_fp_hgs_bf16, gather_qmm_nb_sub_fp_hgs_bf16_size};
     case ComputeKernel::QmmVec6C4R1F16:
       return {qmm_vec6_c4r1_f16, qmm_vec6_c4r1_f16_size};
     case ComputeKernel::QmmVec6C1R8F16:
@@ -3118,6 +3124,9 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmNbSubFpF32:
     case ComputeKernel::GatherQmmNbSubFpF16:
     case ComputeKernel::GatherQmmNbSubFpBF16:
+    case ComputeKernel::GatherQmmNbSubFpHgsF32:
+    case ComputeKernel::GatherQmmNbSubFpHgsF16:
+    case ComputeKernel::GatherQmmNbSubFpHgsBF16:
     // Fused gather+dequant+norm (gather_dequant_norm.comp): 32-lane
     // subgroupAdd plus an eight-subgroup combine, 256-lane workgroup.
     case ComputeKernel::GatherDequantNormBF16:
