@@ -7,7 +7,6 @@ generate_step — that exercises the residual-tap capture hooks, the conv
 window stash and rewind, the KV trim and the draft loop without a
 checkpoint. An oracle draft (returns the true continuation) additionally
 exercises the accept paths. Skipped when the vendored patch is not applied."""
-import mlx.core as mx
 import pytest
 
 mlx_lm = pytest.importorskip("mlx_lm")
