@@ -15,6 +15,8 @@ omarchy-mlx Python bindings, plus a fused fast path for Qwen3.
   logits in fp32.
 - `gen_qwen3_fast.py` — greedy-decode harness: runs the same prompt through
   torch CPU eager and `Qwen3Fast`, prints per-step tok/s and token-id match.
+- `COVERAGE.md` — lowering-coverage tracker: the PAR-41/PT-F census of the
+  top-200 aten ops, latest verdict counts, and the remaining gap table.
 - `gen_qwen3.py` — generic-path harness: HF `Qwen3ForCausalLM` through
   `torch.compile(backend="mlx_vulkan")`. The backend fuses RMSNorm chains to
   `mx.fast.rms_norm`, maps SDPA to `mx.fast.scaled_dot_product_attention`,
