@@ -1549,6 +1549,12 @@ enum class ComputeKernel : uint16_t {
   // MLX_OMARCHY_SDPA_G13C_BLK).
   SdpaDecodeOnlineRopeSg32BF16Hd128G13CB6,
   SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8,
+  // Appended to keep profile kernel ids stable: DEC-04 screen kernels,
+  // 256-thread single-row 8-col word QMV (R1S8W2) and its fast-only /
+  // batch-1 variants. Reachable only via MLX_OMARCHY_QMM_GEOM=1x8w2.
+  QmmVecQ4WordSubgroupBF16R1S8W2,
+  QmmVecQ4WordSubgroupBF16R1S8W2Fast,
+  QmmVecQ4WordSubgroupBF16R1S8W2FastB1,
   Count,
 };
 

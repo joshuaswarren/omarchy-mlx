@@ -360,7 +360,7 @@ int main(int argc, char** argv) {
     }
   }
   // Every default-eligible geometry must produce the exact 2x4 bytes.
-  for (const char* geometry : {"2x8w2", "2x16", "2x16w2", "2x4w2", "2x4"}) {
+  for (const char* geometry : {"2x8w2", "1x8w2", "2x16", "2x16w2", "2x4w2", "2x4"}) {
     for (const char* name : {"single", "group", "swiglu", "k512", "k768", "k1024"}) {
       std::string base = "/tmp/w7p-geom-base.bin";
       std::string other = "/tmp/w7p-geom-other.bin";
