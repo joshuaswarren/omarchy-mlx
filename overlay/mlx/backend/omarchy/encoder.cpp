@@ -262,6 +262,59 @@ void CommandEncoder::reset_dependency_tracking() {
   tracker_.clear();
   head_synced_ = false;
   boundary_forced_ = false;
+  widen_cache_.clear();
+}
+
+const array* CommandEncoder::find_widened_x_f32(
+    VkBuffer buffer, uint64_t elem_offset, uint64_t elem_count) {
+  const uint64_t epoch = tracker_.write_epoch(buffer);
+  const bool wave = wave_sched();
+  for (const auto& e : widen_cache_) {
+    if (e.buffer != buffer || e.elem_offset != elem_offset ||
+        e.elem_count != elem_count) {
+      continue;
+    }
+    if (wave) {
+      // Under wave scheduling the tracker updates at emit time, so the
+      // epoch cannot see this batch's pending writes. Scan the nodes
+      // buffered after the widen instead: a write to the source since
+      // it was taken invalidates the share.
+      bool rewritten = false;
+      for (size_t i = e.note_pos; i < pending_.size() && !rewritten; ++i) {
+        const PendingNode& n = pending_[i];
+        for (uint32_t w = 0; w < n.nw; ++w) {
+          if (n.wr[w].buffer == buffer) {
+            rewritten = true;
+            break;
+          }
+        }
+      }
+      if (rewritten) {
+        continue;
+      }
+    } else if (e.epoch != epoch) {
+      continue;
+    }
+    return &e.widened;
+  }
+  return nullptr;
+}
+
+void CommandEncoder::note_widened_x_f32(
+    VkBuffer buffer,
+    uint64_t elem_offset,
+    uint64_t elem_count,
+    array widened) {
+  if (widen_cache_.size() >= 24) {
+    return;
+  }
+  widen_cache_.push_back(
+      {buffer,
+       elem_offset,
+       elem_count,
+       tracker_.write_epoch(buffer),
+       pending_.size(),
+       std::move(widened)});
 }
 
 CommandEncoder::CommandEncoder(Device& device) : device_(device) {

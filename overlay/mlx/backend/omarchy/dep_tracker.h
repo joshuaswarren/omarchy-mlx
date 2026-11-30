@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <iterator>
+#include <unordered_map>
 #include <span>
 #include <utility>
 #include <vector>
@@ -270,6 +271,16 @@ class DependencyTracker {
     }
     sets_[s].writes.add(w.offset, w.end);
     ++tracked_accesses_;
+    ++write_epochs_[w.buffer];
+  }
+
+  // Monotonic write counter per buffer. Unlike the tracked ranges it is
+  // NOT reset by clear(): the encoder's widened-operand cache uses it to
+  // prove a buffer still holds the content a shared widen was taken
+  // from, across barriers and batch boundaries.
+  uint64_t write_epoch(VkBuffer buffer) const {
+    auto it = write_epochs_.find(buffer);
+    return it == write_epochs_.end() ? 0 : it->second;
   }
 
   // Forget everything: a full barrier orders all earlier work. A table
@@ -318,6 +329,7 @@ class DependencyTracker {
   BufferSlots slots_;
   std::vector<Sets> sets_;
   uint32_t tracked_accesses_{0};
+  std::unordered_map<VkBuffer, uint64_t> write_epochs_;
 };
 
 // When the carried tracker recorded this many accesses, the next batch
