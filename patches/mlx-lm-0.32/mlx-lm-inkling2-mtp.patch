@@ -1,0 +1,590 @@
+diff --git a/mlx_lm/models/inkling2/mtp.py b/mlx_lm/models/inkling2/mtp.py
+new file mode 100644
+index 00000000..d187911
+--- /dev/null
++++ b/mlx_lm/models/inkling2/mtp.py
+@@ -0,0 +1,493 @@
++# Copyright © 2026 Apple Inc.
++
++"""DSpark multi-token-prediction draft head for Inkling 2.
++
++Loads the checkpoint's ``mtp.safetensors`` head and runs draft + verify:
++the target exposes residual taps entering the loop visits in
++``mtp_config.target_layer_ids``, the draft mixes them per layer into a
++context prefix and proposes ``block_size - 1`` tokens left to right with a
++Markov RNN head, and the target verifies the block in one pass.
++"""
++
++from __future__ import annotations
++
++import json
++import math
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Any, Generator, Optional, Tuple
++
++import mlx.core as mx
++import mlx.nn as nn
++
++from mlx_lm.models.base import BaseModelArgs
++
++
++def _greedy_sampler(logprobs: mx.array) -> mx.array:
++    return mx.argmax(logprobs, axis=-1)
++
++__all__ = [
++    "Inkling2MTP",
++    "MTPArgs",
++    "load_mtp",
++    "mtp_generate_step",
++]
++
++
++@dataclass
++class MTPArgs(BaseModelArgs):
++    hidden_size: int
++    num_hidden_layers: int
++    num_attention_heads: int
++    num_key_value_heads: int
++    head_dim: int
++    intermediate_size: int
++    rms_norm_eps: float
++    rope_theta: float
++    q_bias: bool
++    o_bias: bool
++    local_layer_ids: list[int]
++    sliding_window_size: int
++    block_size: int
++    markov_rank: int
++    markov_head_type: str
++    target_layer_ids: list[int]
++    max_position_embeddings: int = 1048576
++
++
++def _mix_rmsnorm(targets: mx.array, alpha: mx.array, weight: mx.array, eps: float):
++    """RMSNorm over the alpha-weighted mixture of tap features.
++
++    ``targets`` is (rows, taps, hidden); mirrors sglang's mix_rmsnorm.
++    """
++    mixed = (
++        targets.astype(mx.float32) * alpha.astype(mx.float32)[None, :, None]
++    ).sum(1)
++    inv_rms = mx.rsqrt((mixed * mixed).mean(-1, keepdims=True) + eps)
++    return mixed * inv_rms * weight.astype(mx.float32)
++
++
++def _rope(x: mx.array, positions: mx.array, theta: float) -> mx.array:
++    """NeoX-style rotary embedding at explicit absolute positions.
++
++    ``x`` is (B, seq, heads, head_dim); ``positions`` is (seq,).
++    """
++    d = x.shape[-1]
++    half = d // 2
++    freqs = theta ** (-mx.arange(0, half, dtype=mx.float32) * 2.0 / d)
++    angles = positions.astype(mx.float32)[:, None] * freqs[None, :]
++    cos = mx.cos(angles)[None, :, None]
++    sin = mx.sin(angles)[None, :, None]
++    x = x.astype(mx.float32)
++    x1, x2 = x[..., :half], x[..., half:]
++    out = mx.concatenate(
++        [
++            x1 * cos - x2 * sin,
++            x2 * cos + x1 * sin,
++        ],
++        axis=-1,
++    )
++    return out.astype(mx.bfloat16)
++
++
++class MTPAttention(nn.Module):
++    def __init__(self, args: MTPArgs, layer_id: int):
++        super().__init__()
++        hidden = args.hidden_size
++        self.num_heads = args.num_attention_heads
++        self.num_kv_heads = args.num_key_value_heads
++        self.head_dim = args.head_dim
++        self.rope_theta = args.rope_theta
++        self.local = layer_id in args.local_layer_ids
++        q, kv = self.num_heads * self.head_dim, self.num_kv_heads * self.head_dim
++        self.q_proj = nn.Linear(hidden, q, bias=args.q_bias)
++        self.k_proj = nn.Linear(hidden, kv, bias=args.q_bias)
++        self.v_proj = nn.Linear(hidden, kv, bias=args.q_bias)
++        self.o_proj = nn.Linear(q, hidden, bias=args.o_bias)
++        self.k_proj_ctx = nn.Linear(hidden, kv, bias=False)
++        self.v_proj_ctx = nn.Linear(hidden, kv, bias=False)
++        self.q_norm = nn.RMSNorm(self.head_dim, eps=args.rms_norm_eps)
++        self.k_norm = nn.RMSNorm(self.head_dim, eps=args.rms_norm_eps)
++        self.k_norm_ctx = nn.RMSNorm(self.head_dim, eps=args.rms_norm_eps)
++
++    def __call__(
++        self,
++        x: mx.array,
++        ctx: mx.array,
++        ctx_positions: mx.array,
++        blk_positions: mx.array,
++        window: int | None = None,
++    ) -> mx.array:
++        """``x`` (B, L, H) is the block; ``ctx`` (C, H) the context prefix."""
++        B, L = x.shape[0], x.shape[1]
++        C = ctx.shape[0]
++        nh, nkv, hd = self.num_heads, self.num_kv_heads, self.head_dim
++        q = self.q_norm(self.q_proj(x).reshape(B, L, nh, hd))
++        k = self.k_norm(self.k_proj(x).reshape(B, L, nkv, hd))
++        v = self.v_proj(x).reshape(B, L, nkv, hd)
++        k_ctx = self.k_norm_ctx(self.k_proj_ctx(ctx).reshape(C, nkv, hd))
++        v_ctx = self.v_proj_ctx(ctx).reshape(C, nkv, hd)
++        q = _rope(q, blk_positions, self.rope_theta)
++        k = _rope(k, blk_positions, self.rope_theta)
++        k_ctx = _rope(k_ctx[None], ctx_positions, self.rope_theta)[0]
++        keys = mx.concatenate([k_ctx[None], k], axis=1).transpose(0, 2, 1, 3)
++        values = mx.concatenate([v_ctx[None], v], axis=1).transpose(0, 2, 1, 3)
++        # Block row i attends all context plus block rows 0..i.
++        allowed = mx.concatenate(
++            [
++                mx.ones((L, C), mx.bool_),
++                mx.tril(mx.ones((L, L), mx.bool_)),
++            ],
++            axis=1,
++        )
++        if window is not None and self.local:
++            ctx_rel = blk_positions[:, None] - ctx_positions[None, :]
++            allowed[:, :C] &= (ctx_rel >= 0) & (ctx_rel < window)
++        mask = mx.where(
++            allowed[None, None],
++            mx.array(0.0, x.dtype),
++            mx.array(-mx.inf, x.dtype),
++        )
++        out = mx.fast.scaled_dot_product_attention(
++            q.transpose(0, 2, 1, 3),
++            keys,
++            values,
++            scale=hd**-0.5,
++            mask=mask,
++        )
++        return self.o_proj(out.transpose(0, 2, 1, 3).reshape(B, L, nh * hd))
++
++
++class MTPMLP(nn.Module):
++    def __init__(self, args: MTPArgs):
++        super().__init__()
++        h, i = args.hidden_size, args.intermediate_size
++        self.gate_proj = nn.Linear(h, i, bias=False)
++        self.up_proj = nn.Linear(h, i, bias=False)
++        self.down_proj = nn.Linear(i, h, bias=False)
++
++    def __call__(self, x: mx.array) -> mx.array:
++        return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
++
++
++class MTPDecoderLayer(nn.Module):
++    def __init__(self, args: MTPArgs, layer_id: int):
++        super().__init__()
++        self.self_attn = MTPAttention(args, layer_id)
++        self.mlp = MTPMLP(args)
++        self.input_layernorm = nn.RMSNorm(
++            args.hidden_size, eps=args.rms_norm_eps
++        )
++        self.post_attention_layernorm = nn.RMSNorm(
++            args.hidden_size, eps=args.rms_norm_eps
++        )
++        self.dflare_norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
++
++    def __call__(self, x, ctx, ctx_positions, blk_positions, window):
++        x = x + self.self_attn(
++            self.input_layernorm(x), ctx, ctx_positions, blk_positions, window
++        )
++        return x + self.mlp(self.post_attention_layernorm(x))
++
++
++class MarkovHead(nn.Module):
++    def __init__(self, vocab_size: int, args: MTPArgs):
++        super().__init__()
++        rank, hidden = args.markov_rank, args.hidden_size
++        self.markov_rank = rank
++        self.markov_w1 = nn.Embedding(vocab_size, rank)
++        self.rnn_proj = nn.Linear(2 * rank + 2 * hidden, 3 * rank)
++        self.hidden_out = nn.Linear(rank, hidden)
++        self.dflare_norm = nn.RMSNorm(hidden, eps=args.rms_norm_eps)
++
++    def step(self, state, prev_token, hidden, f_rnn):
++        z = mx.concatenate(
++            [state, self.markov_w1(prev_token), hidden, f_rnn], axis=-1
++        )
++        gate, cand, out = mx.split(self.rnn_proj(z).astype(mx.float32), 3, axis=-1)
++        gate = mx.sigmoid(gate)
++        state = gate * state + (1.0 - gate) * mx.tanh(cand)
++        return state, mx.tanh(out)
++
++
++class Inkling2MTP(nn.Module):
++    """The DSpark draft head; attaches to a loaded Inkling2 ``Model``."""
++
++    is_inkling2_mtp = True
++
++    def __init__(self, args: MTPArgs, vocab_size: int):
++        super().__init__()
++        self.args = args
++        self.block_size = args.block_size
++        self.gamma = args.block_size - 1
++        self.layers = [
++            MTPDecoderLayer(args, i) for i in range(args.num_hidden_layers)
++        ]
++        self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
++        self.markov_head = MarkovHead(vocab_size, args)
++        self.fuse_weight = mx.zeros(
++            (args.num_hidden_layers + 1, len(args.target_layer_ids))
++        )
++        self.mask_embed = mx.zeros((args.hidden_size,))
++        # Runtime state, not checkpoint tensors.
++        self._fuse_alpha = None
++        self._fold_weight = None
++        self._fold_bias = None
++        self._lm_head = None
++        self._embed = None
++        self._mup = None
++        self._softcap = None
++        self._vocab_limit = None
++        self._ctx_taps = None
++        self._ctx_pos = None
++        self._f_rnn = None
++
++    def attach(self, model, text_args):
++        """Bind the target's normed embedding and lm_head; fold the head."""
++        language_model = model.model.language_model
++        self._embed = language_model.embed
++        self._lm_head = model.lm_head
++        self._mup = getattr(text_args, "logits_mup_width_multiplier", None)
++        self._softcap = text_args.final_logit_softcapping or None
++        self._vocab_limit = text_args.unpadded_vocab_size
++        self._fuse_alpha = mx.softmax(self.fuse_weight.astype(mx.float32), -1)
++        head_w = self._lm_head_weight()
++        proj = self.markov_head.hidden_out.weight.astype(mx.float32)
++        head_b = self.markov_head.hidden_out.bias.astype(mx.float32)
++        fold_w, fold_b = [], []
++        for start in range(0, head_w.shape[0], 8192):
++            head = head_w[start : start + 8192]
++            fold_w.append(head @ proj)
++            fold_b.append(head @ head_b)
++        self._fold_weight = mx.concatenate(fold_w)
++        self._fold_bias = mx.concatenate(fold_b)
++        if self._mup:
++            self._fold_weight /= self._mup
++            self._fold_bias /= self._mup
++
++    def _lm_head_weight(self) -> mx.array:
++        head = self._lm_head
++        if hasattr(head, "scales"):
++            return mx.dequantize(
++                head.weight,
++                head.scales,
++                head.biases,
++                group_size=head.group_size,
++                bits=head.bits,
++                dtype=mx.float32,
++            )
++        return head.weight.astype(mx.float32)
++
++    # -- context ring ------------------------------------------------------
++
++    def reset(self):
++        self._ctx_taps = None
++        self._ctx_pos = None
++        self._f_rnn = None
++
++    def observe(self, taps: mx.array, positions: mx.array):
++        """Append committed positions' tap vectors (rows, 4, H) to the ring."""
++        if self._ctx_taps is None:
++            self._ctx_taps, self._ctx_pos = taps, positions
++        else:
++            self._ctx_taps = mx.concatenate([self._ctx_taps, taps])
++            self._ctx_pos = mx.concatenate([self._ctx_pos, positions])
++        window = self.args.sliding_window_size
++        if self._ctx_pos.size > window:
++            self._ctx_taps = self._ctx_taps[-window:]
++            self._ctx_pos = self._ctx_pos[-window:]
++
++    def stage_f_rnn(self, last_commit_taps: mx.array):
++        """``last_commit_taps`` (4, H): the last committed row's features."""
++        self._f_rnn = _mix_rmsnorm(
++            last_commit_taps[None],
++            self._fuse_alpha[-1],
++            self.markov_head.dflare_norm.weight,
++            self.args.rms_norm_eps,
++        )[0].astype(self.mask_embed.dtype)
++
++    # -- draft -------------------------------------------------------------
++
++    def draft(self, anchor: int, anchor_pos: int) -> list[int]:
++        """Propose ``gamma`` tokens after the anchor; returns the proposals."""
++        block = self.block_size
++        anchor_embed = self._embed(mx.array([[anchor]]))
++        mask_rows = mx.broadcast_to(
++            self.mask_embed[None, None], (1, block - 1, self.args.hidden_size)
++        ).astype(anchor_embed.dtype)
++        x = mx.concatenate([anchor_embed, mask_rows], axis=1)
++        blk_positions = anchor_pos + mx.arange(block, dtype=mx.int32)
++        for i, layer in enumerate(self.layers):
++            ctx = _mix_rmsnorm(
++                self._ctx_taps,
++                self._fuse_alpha[i],
++                layer.dflare_norm.weight,
++                self.args.rms_norm_eps,
++            ).astype(x.dtype)
++            x = layer(
++                x,
++                ctx,
++                self._ctx_pos,
++                blk_positions,
++                self.args.sliding_window_size,
++            )
++        h = self.norm(x)[:, 1:]
++        if self._mup:
++            h = h / self._mup
++        base = self._lm_head(h).astype(mx.float32)
++        state = mx.zeros((1, self.markov_head.markov_rank), mx.float32)
++        f_rnn = self._f_rnn[None].astype(mx.float32)
++        limit = self._vocab_limit or base.shape[-1]
++        prev = mx.array([anchor], mx.uint32)
++        drafts = []
++        for s in range(self.gamma):
++            state, latent = self.markov_head.step(
++                state, prev, h[:, s].astype(mx.float32), f_rnn
++            )
++            logits = base[:, s] + latent @ self._fold_weight.T + self._fold_bias
++            if self._softcap is not None:
++                logits = mx.tanh(logits / self._softcap) * self._softcap
++            cols = mx.arange(logits.shape[-1])[None]
++            logits = mx.where(cols < limit, logits, -mx.inf)
++            prev = mx.argmax(logits, axis=-1).astype(mx.uint32)
++            drafts.append(int(prev.item()))
++        return drafts
++
++
++def _set_conv_capture(cache, on: bool):
++    for entry in cache:
++        entry[1].mtp_capture = on
++
++
++def _rewind_conv_states(cache, keep: int):
++    """Restore conv states as if only ``keep`` of the step's rows committed."""
++    for entry in cache:
++        conv = entry[1]
++        windows = getattr(conv, "mtp_windows", None)
++        conv.mtp_capture = False
++        conv.mtp_windows = None
++        if windows is None:
++            continue
++        for i, window in enumerate(windows):
++            if window is None or conv[i] is None:
++                continue
++            n_state = conv[i].shape[1]
++            conv[i] = window[:, keep : keep + n_state]
++
++
++def mtp_generate_step(
++    prompt: mx.array,
++    model,
++    stream=None,
++    *,
++    max_tokens: int = 256,
++    sampler=None,
++    logits_processors=None,
++    prompt_cache=None,
++    prefill_step_size: int = 512,
++    **kwargs,
++) -> Generator[Tuple[mx.array, mx.array, bool], None, None]:
++    """Draft + verify generator for an Inkling2 model with an MTP head.
++
++    Yields ``(token, logprobs, from_draft)`` like ``speculative_generate_step``.
++    With a greedy sampler the emitted tokens are identical to plain greedy
++    decode by construction.
++    """
++    mtp = model.mtp
++    sampler = sampler or _greedy_sampler
++    language_model = model.model.language_model
++    tap_visits = set(mtp.args.target_layer_ids[:-1])
++
++    y = prompt.astype(mx.uint32)
++    model_cache = prompt_cache if prompt_cache is not None else model.make_cache()
++
++    ctx = mx.stream(stream) if stream is not None else mx.stream(mx.cpu)
++    with ctx:
++        mtp.reset()
++        capture = {"tap_visits": tap_visits}
++
++        def _run(tokens):
++            capture["taps"] = []
++            logits = model(tokens[None], cache=model_cache, capture=capture)
++            taps = mx.concatenate(
++                [t[:, :, None, :] for t in capture["taps"] + [capture["out"]]],
++                axis=2,
++            )[0]  # (rows, 4, H)
++            return logits, taps
++
++        # Prefill the full prompt in chunks; taps of every committed position
++        # go into the draft context ring (kept to the sliding window).
++        rest = y
++        pos0 = 0
++        while rest.size:
++            n = min(prefill_step_size, rest.size)
++            logits, taps = _run(rest[:n])
++            mtp.observe(taps, pos0 + mx.arange(n, dtype=mx.int32))
++            rest = rest[n:]
++            pos0 += n
++            mx.clear_cache()
++        logprobs = logits[0, -1].astype(mx.float32)
++        logprobs -= mx.logsumexp(logprobs, -1, keepdims=True)
++        anchor, lp = sampler(logprobs[None])[0], logprobs
++        anchor = int(anchor.item()) if hasattr(anchor, "item") else int(anchor)
++        mtp.stage_f_rnn(taps[-1])
++        anchor_pos = y.size
++        yield mx.array([anchor], mx.uint32), lp, False
++
++        ntoks = 1
++        try:
++            while ntoks < max_tokens:
++                num_draft = min(max_tokens - ntoks, mtp.gamma)
++                drafts = mtp.draft(anchor, anchor_pos)[:num_draft]
++                verify = mx.array([anchor] + drafts, mx.uint32)
++                _set_conv_capture(model_cache, True)
++                logits, taps = _run(verify)
++                _set_conv_capture(model_cache, False)
++                rows = num_draft + 1
++                logprobs = logits[0, :rows].astype(mx.float32)
++                logprobs -= mx.logsumexp(logprobs, -1, keepdims=True)
++                toks = [int(sampler(r[None])[0].item()) for r in logprobs]
++                n = 0
++                while n < num_draft and toks[n] == drafts[n]:
++                    yield mx.array([toks[n]], mx.uint32), logprobs[n], True
++                    ntoks += 1
++                    n += 1
++                    if ntoks >= max_tokens:
++                        break
++                if ntoks < max_tokens:
++                    yield mx.array([toks[n]], mx.uint32), logprobs[n], False
++                    ntoks += 1
++                keep = n + 1
++                # Rewind the uncommitted verify rows: trim KV per entry and
++                # rebuild conv tails from the stashed windows.
++                for entry in model_cache:
++                    entry[0].trim(num_draft - n)
++                _rewind_conv_states(model_cache, keep)
++                mtp.observe(
++                    taps[:keep],
++                    anchor_pos + mx.arange(keep, dtype=mx.int32),
++                )
++                mtp.stage_f_rnn(taps[keep - 1])
++                anchor, anchor_pos = toks[n], anchor_pos + keep
++        finally:
++            _set_conv_capture(model_cache, False)
++
++
++def load_mtp(model, model_path) -> Optional[Inkling2MTP]:
++    """Load ``mtp.safetensors`` beside the target weights and attach it."""
++    model_path = Path(model_path)
++    head_path = model_path / "mtp.safetensors"
++    config_path = model_path / "config.json"
++    if not head_path.exists() or not config_path.exists():
++        return None
++    config = json.loads(config_path.read_text())
++    mtp_config = config.get("mtp_config")
++    if not mtp_config:
++        return None
++    args = MTPArgs.from_dict(mtp_config)
++    mtp = Inkling2MTP(args, model.args.text.vocab_size)
++    weights = mx.load(str(head_path))
++    mtp.load_weights(list(weights.items()), strict=True)
++    mtp.attach(model, model.args.text)
++    model.mtp = mtp
++    return mtp
+diff --git a/mlx_lm/models/inkling2/model.py b/mlx_lm/models/inkling2/model.py
+index eaf9e00..c015b15 100644
+--- a/mlx_lm/models/inkling2/model.py
++++ b/mlx_lm/models/inkling2/model.py
+@@ -101,12 +101,18 @@ class TextModel(PipelineMixin, nn.Module):
+             raise ValueError("Pipeline parallel does not support looped models.")
+         super().pipeline(group, split)
+ 
+-    def _run_loop(self, hidden_states, cache, conv_mask):
++    def _run_loop(self, hidden_states, cache, conv_mask, capture=None):
+         core = self.args.loop_core
+         caches = iter(cache)
++        tap_visits = None if capture is None else capture.get("tap_visits", ())
++        visit = 0
+ 
+         def run(layers, hidden_states, block_states, bank=None):
++            nonlocal visit
+             for i, layer in enumerate(layers):
++                if tap_visits is not None and visit in tap_visits:
++                    capture["taps"].append(hidden_states)
++                visit += 1
+                 messages = None if bank is None else self.message_input(bank, i)
+                 hidden_states, block_states = layer(
+                     hidden_states,
+@@ -137,6 +143,7 @@ class TextModel(PipelineMixin, nn.Module):
+         inputs: mx.array,
+         cache: list[Any] | None = None,
+         input_embeddings: mx.array | None = None,
++        capture: dict | None = None,
+     ) -> mx.array:
+         if input_embeddings is None:
+             input_embeddings = self.embed(inputs)
+@@ -159,13 +166,16 @@ class TextModel(PipelineMixin, nn.Module):
+             hidden_states, block_states = states[0].astype(dtype), states[1:]
+ 
+         if self.args.loop_config is None:
+-            for layer, c in zip(layers, cache):
++            tap_visits = None if capture is None else capture.get("tap_visits", ())
++            for visit, (layer, c) in enumerate(zip(layers, cache)):
++                if tap_visits is not None and visit in tap_visits:
++                    capture["taps"].append(hidden_states)
+                 hidden_states, block_states = layer(
+                     hidden_states, block_states, cache=c, conv_mask=conv_mask
+                 )
+         else:
+             hidden_states, block_states = self._run_loop(
+-                hidden_states, cache, conv_mask
++                hidden_states, cache, conv_mask, capture
+             )
+ 
+         if rank != 0:
+@@ -182,6 +192,8 @@ class TextModel(PipelineMixin, nn.Module):
+             normed_states = unweighted_rms_norm(hidden_states.astype(mx.float32))
+             hidden_states = self.final_input(block_states, normed_states)[..., 0, :]
+             hidden_states = self.norm(hidden_states).astype(dtype)
++        if capture is not None:
++            capture["out"] = hidden_states
+ 
+         if size > 1:
+             batch = hidden_states.shape[0]
+@@ -254,12 +266,16 @@ class Model(nn.Module):
+         cache: list[Any] | None = None,
+         input_embeddings: mx.array | None = None,
+         pixel_values: mx.array | list[mx.array] | None = None,
++        capture: dict | None = None,
+     ) -> mx.array:
+         if pixel_values is not None:
+             assert input_embeddings is None, "Pass pixel_values or input_embeddings."
+             input_embeddings = self.embed_inputs(inputs, pixel_values=pixel_values)
+         hidden_states = self.model.language_model(
+-            inputs, cache=cache, input_embeddings=input_embeddings
++            inputs,
++            cache=cache,
++            input_embeddings=input_embeddings,
++            capture=capture,
+         )
+         logits = self.lm_head(hidden_states)
+         if self.sharding_group is not None:
+diff --git a/mlx_lm/models/inkling2/layers.py b/mlx_lm/models/inkling2/layers.py
+index 90fb754..b593fc4 100644
+--- a/mlx_lm/models/inkling2/layers.py
++++ b/mlx_lm/models/inkling2/layers.py
+@@ -680,6 +680,8 @@ class DecoderLayer(nn.Module):
+         )
+ 
+         if conv is not None:
++            if getattr(conv, "mtp_capture", False):
++                conv.mtp_windows = list(conv_states)
+             n = self.post_mlp_convolution.kernel_size - 1
+             for i, window in enumerate(conv_states):
+                 conv[i] = _conv_state(window, conv.lengths, n)
