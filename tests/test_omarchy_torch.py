@@ -641,6 +641,12 @@ class TestOmarchyTorchBackend(unittest.TestCase):
     def test_unfold_last_dim(self):
         """PT-IM-b: aten.unfold lowers via gather + transpose — fp32 parity
         against the aten CPU op on the last dimension."""
+        import mlx.core as mx
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(1)
         lowering = ATEN_TABLE["unfold"]
         for shape, dim, size, step in [((2, 3, 10), 2, 4, 2), ((4, 10), 1, 3, 1),
                                        ((2, 3, 12), 2, 5, 3)]:
@@ -719,7 +725,7 @@ class TestOmarchyTorchBackend(unittest.TestCase):
 
         torch.manual_seed(9)
         fold = ATEN_TABLE["fold"]
-        x = torch.randn(2, 12, 4)  # [N, C*4, L] for C=3, k=2x2, L=4
+        x = torch.randn(2, 12, 16)  # [N, C*4, L] for C=3, k=2x2: 4x4 blocks, L=16
         ref = torch.nn.functional.fold(
             x, output_size=(8, 8), kernel_size=(2, 2), stride=(2, 2))
         mine = fold(mx.array(x.numpy()), (8, 8), (2, 2), (1, 1), (0, 0), (2, 2))
