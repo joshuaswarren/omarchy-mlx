@@ -130,13 +130,13 @@ prints `6`. To turn it off, remove the line from the opt-in file and rebuild.
 
 ## t8152 (M6 mini, G18G): no overlay, no perf-state knobs
 
-The M6 (t8152, G18G B1 — the m6 mini in this fleet) carries none of the
+The M6 (t8152, G18G B1) carries none of the
 machinery this document describes, and DEC-13's probe of the machine
-(2026-11-29 receipt `receipts/2026-11-27-dec13-m6-kit/` in
-omarchy-mplus-private, report `docs/reports/wAQ-dec13-m6-root-cause.md`)
+(2026-11-29, the DEC-13 M6 G18G probe receipt and its root-cause
+report in the private ops repository)
 measured why a pstate overlay is not the lever there.
 
-What the M6 exposes, checked live on the running machine:
+What the M6 exposes, checked live on an M6 mini machine running the fleet stack:
 
 - No `apple,perf-base-pstate` overlay machinery: the DTB overlay opt-in and
   the m1n1 rebuild path above are M1-family board-tree constructs; the M6
