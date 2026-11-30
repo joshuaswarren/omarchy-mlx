@@ -3696,10 +3696,10 @@ def test_pdist_cdist():
 
 
 def test_searchsorted_bucketize():
-    # Q-08: aten.searchsorted + aten.bucketize (rank/bucket ops used by
-    # quantizers, loss curves and lookups). mx has no searchsorted, so
-    # the lowering counts elements below (left) or below-or-equal
-    # (right) each value; aten ranks NaN to len(seq).
+    # Q-08/PT-IDX-a: aten.searchsorted + aten.bucketize (rank/bucket ops
+    # used by quantizers, loss curves and lookups). The lowering calls
+    # mx.searchsorted per 1-D row and casts to int64/int32; aten and
+    # mx both rank NaN to len(seq).
     seq = torch.tensor([1, 2, 2, 5, 8])
     v = torch.tensor([0, 1, 2, 3, 8, 9])
     seq2 = torch.tensor([[1, 3], [2, 8]])
