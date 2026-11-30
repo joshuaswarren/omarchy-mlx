@@ -134,8 +134,8 @@
       0
     ],
     "emissions": 104,
-    "encoder_hidden_npy_file_sha256": "38c73261f29230276ed76f1fc017b76b024156d79218bd5f1347fdc7e7d43ec7",
-    "encoder_hidden_sha256": "f4dbfff3c91da384431b21bf53efae8c6c7f075bf27b19393fa310703644199f",
+    "encoder_hidden_npy_file_sha256": "84ecce73433e523b8d6d31c1e3ad8451a726ed89ebe6cb9ed396824c6508dbda",
+    "encoder_hidden_sha256": "fbd445408f2adfa93bfbfacd4078c83c754317e3fc6f15ee60c534d32de87d9e",
     "encoder_hidden_sha256_basis": "sha256 of the float32 tensor bytes (C order), not the .npy file",
     "frame_indices": [
       3,
