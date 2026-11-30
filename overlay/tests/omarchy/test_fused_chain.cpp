@@ -2063,6 +2063,14 @@ TEST_CASE("sdpa online rope default: G13G is off") {
   CHECK_FALSE(omarchy::sdpa_online_rope_default("Apple M1 (G13G B1)", 128));
 }
 
+TEST_CASE("sdpa out-transpose default: G13G is off") {
+  CHECK_FALSE(omarchy::sdpa_transpose_default("Apple M1 (G13G B1)"));
+  CHECK(omarchy::sdpa_transpose_default("Apple M1 Max (G13C C0)"));
+  CHECK(omarchy::sdpa_transpose_default("Apple M2 Max (G14C B1)"));
+  CHECK(omarchy::sdpa_transpose_default("Apple M6 (G18G B1)"));
+  CHECK(omarchy::sdpa_transpose_default("NVIDIA GeForce RTX 5060 Ti"));
+}
+
 TEST_CASE("sdpa kv coherent: G13G only") {
   unsetenv("MLX_OMARCHY_SDPA_KV_COHERENT");
   CHECK(omarchy::sdpa_kv_coherent_part("Apple M1 (G13G B1)"));

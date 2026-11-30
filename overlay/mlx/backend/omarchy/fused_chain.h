@@ -470,6 +470,7 @@ struct SdpaOutgatePlan {
 bool sdpa_outgate_enabled(const CapabilityReport& caps);
 const SdpaOutgatePlan* find_sdpa_outgate(const array& out);
 void commit_sdpa_outgate(const array& out);
+bool sdpa_transpose_enabled(const CapabilityReport& caps);
 
 class Device;
 struct CapabilityReport;
