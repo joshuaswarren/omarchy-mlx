@@ -1699,10 +1699,11 @@ AneBundle load_bundle_snapshot(
     resolved.push_back(path->second);
   }
   for (const auto& [name, path] : payload_paths) {
+    const std::string& pname = name;
     if (std::none_of(
             manifest.payloads.begin(),
             manifest.payloads.end(),
-            [&](const AnePayload& payload) { return payload.path == name; })) {
+            [&](const AnePayload& payload) { return payload.path == pname; })) {
       throw bundle_error("unknown snapshot payload '" + name + "'");
     }
   }

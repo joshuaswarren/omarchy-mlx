@@ -68,7 +68,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ninja-build glslang-tools libvulkan-dev \
+            clang ninja-build glslang-tools libvulkan-dev \
             libopenblas-dev libblas-dev liblapack-dev liblapacke-dev mesa-vulkan-drivers
       - name: Test syntax-check command handling
         run: python3 -m unittest discover -s tests -p test_omarchy_syntax_check.py -v
@@ -89,6 +89,13 @@ jobs:
         run: cmake --build .work/build --target omarchy_shaders
       - name: Syntax-check omarchy translation units
         run: python3 scripts/ci/omarchy_syntax_check.py .work/build --jobs 2
+      - name: Syntax-check omarchy translation units (clang)
+        # Same compile lines under the clang frontend: clang rejects
+        # constructs gcc only warns on (varargs non-POD, brace narrowing),
+        # and the package host builds with the distro default, so a
+        # clang-only break would ship until someone built with clang
+        # locally. ~12 s at -j2 on the runner.
+        run: python3 scripts/ci/omarchy_syntax_check.py .work/build --jobs 2 --cxx clang++
 
   tests:
     needs: gate

@@ -33,10 +33,10 @@ class OmarchySyntaxCheckTests(unittest.TestCase):
             **({"arguments": command} if arguments else {"command": shlex.join(command)}),
         }
 
-    def run_checker(self, entries):
+    def run_checker(self, entries, extra=()):
         (self.root / "compile_commands.json").write_text(json.dumps(entries))
         return subprocess.run(
-            [sys.executable, str(CHECKER), str(self.root), "--jobs", "2"],
+            [sys.executable, str(CHECKER), str(self.root), "--jobs", "2", *extra],
             capture_output=True, text=True, timeout=20, check=False,
         )
 
@@ -64,6 +64,16 @@ class OmarchySyntaxCheckTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("FAIL invalid.cpp", result.stdout)
         self.assertIn("1/2 translation units pass", result.stdout)
+
+    def test_cxx_substitutes_the_recorded_compiler(self):
+        false_bin = shutil.which("false")
+        self.assertIsNotNone(false_bin)
+        result = self.run_checker(
+            [self.entry("valid.cpp", "static_assert(VALUE == 7);\n")],
+            ["--cxx", false_bin],
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("FAIL valid.cpp", result.stdout)
 
     def test_empty_backend_selection_fails_closed(self):
         result = self.run_checker([])

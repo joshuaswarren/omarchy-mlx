@@ -15,7 +15,9 @@ MLX_OMARCHY_BF16_DIRECT off, so the bf16 direct GEMM compile path is
 validated only by real shaderc/glslc builds (dev boxes, the 16-inch M1 Max gates).
 
 Usage:
-  omarchy_syntax_check.py <build_dir> [--jobs N]
+  omarchy_syntax_check.py <build_dir> [--jobs N] [--cxx COMPILER]
+  --cxx substitutes its value for the compiler token compile_commands
+  recorded, so one configured build can gate both g++ and clang++.
 Exit: 0 all translation units pass, 1 any failure / no units found.
 """
 import argparse
@@ -29,7 +31,7 @@ from pathlib import Path
 OMARCHY_MARKER = "/mlx/backend/omarchy/"
 
 
-def syntax_only_command(entry):
+def syntax_only_command(entry, cxx=None):
     """Rewrite one compile_commands entry into a -fsyntax-only command."""
     arguments = entry.get("arguments")
     if arguments is None:
@@ -41,6 +43,8 @@ def syntax_only_command(entry):
             next(tokens)
         elif token not in {"-c", "-M", "-MM", "-MD", "-MMD", "-MP", "-MG"}:
             cmd.append(token)
+    if cxx is not None:
+        cmd[0] = cxx
     return cmd + ["-fsyntax-only"], entry["directory"]
 
 
@@ -48,6 +52,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("build_dir")
     ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument(
+        "--cxx",
+        help="check with this compiler instead of the one compile_commands "
+             "recorded (e.g. clang++ on a g++-configured build)")
     args = ap.parse_args()
 
     db_path = Path(args.build_dir) / "compile_commands.json"
@@ -61,7 +69,9 @@ def main():
         sys.exit("omarchy-syntax-check: no omarchy translation units in %s"
                  % db_path)
 
-    jobs = [(e["file"],) + syntax_only_command(e) for e in entries]
+    jobs = [
+        (e["file"],) + syntax_only_command(e, args.cxx) for e in entries
+    ]
 
     def run(job):
         src, cmd, cwd = job
