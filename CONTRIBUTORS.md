@@ -7,6 +7,7 @@
 - [@fgilio](https://github.com/fgilio)
 - [@harg74](https://github.com/harg74)
 - [@invaliddayta](https://github.com/invaliddayta)
+- [@IronsideXXVI](https://github.com/IronsideXXVI)
 - [@khasinski](https://github.com/khasinski)
 - [@only21mil](https://github.com/only21mil)
 - [@ram2600](https://github.com/ram2600)
