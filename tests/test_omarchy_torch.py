@@ -1933,5 +1933,65 @@ class TestOmarchyTorchBackend(unittest.TestCase):
                                        return_counts=True),
              "unique_dim sorted=F")
 
+    def test_tensordot_vander_corrcoef_cov_parity(self):
+        """PT-Q62: aten.tensordot (dims-as-pairs and the dims-as-int form),
+        aten.vander, aten.corrcoef and aten.cov lower in the wheel backend
+        — parity vs torch across the dims forms, the increasing flag and
+        the cov normalization matrix (fweights/aweights/correction)."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(7)
+        a = torch.randn(4, 5, 6, 3)
+        b_int = torch.randn(6, 3, 2)
+        b_pair = torch.randn(5, 3, 2, 4)
+        x = torch.randn(6)
+        m = torch.randn(3, 9)
+        f = torch.randint(1, 4, (9,))
+        aw = torch.rand(9) + 0.5
+        one_d = torch.randn(12)
+        cases = [
+            ("tensordot", (a, b_int), {"dims_self": [2, 3], "dims_other": [0, 1]},
+             torch.tensordot(a, b_int, dims=([2, 3], [0, 1]))),
+            ("tensordot", (a, b_int), {"dims_self": [-2, -1], "dims_other": [0, 1]},
+             torch.tensordot(a, b_int, dims=([2, 3], [0, 1]))),
+            ("tensordot", (a, b_int), {"dims_self": 2, "dims_other": 2},
+             torch.tensordot(a, b_int, dims=2)),
+            ("tensordot", (a, b_pair), {"dims_self": [1, 3], "dims_other": [0, 1]},
+             torch.tensordot(a, b_pair, dims=([1, 3], [0, 1]))),
+            ("vander", (x,), {}, torch.vander(x)),
+            ("vander", (x,), {"N": 4}, torch.vander(x, N=4)),
+            ("vander", (x,), {"N": 4, "increasing": True},
+             torch.vander(x, N=4, increasing=True)),
+            ("corrcoef", (m,), {}, torch.corrcoef(m)),
+            ("corrcoef", (one_d,), {}, torch.corrcoef(one_d)),
+            ("cov", (m,), {}, torch.cov(m)),
+            ("cov", (m,), {"correction": 0}, torch.cov(m, correction=0)),
+            ("cov", (m,), {"fweights": f}, torch.cov(m, fweights=f)),
+            ("cov", (m,), {"aweights": aw}, torch.cov(m, aweights=aw)),
+            ("cov", (m,), {"fweights": f, "aweights": aw},
+             torch.cov(m, fweights=f, aweights=aw)),
+            ("cov", (m,), {"correction": 0, "fweights": f, "aweights": aw},
+             torch.cov(m, correction=0, fweights=f, aweights=aw)),
+        ]
+        for name, ins, kw, ref in cases:
+            mins = tuple(mx.array(t.numpy()) for t in ins)
+            mkw = {k: (mx.array(v.numpy()) if torch.is_tensor(v) else v)
+                   for k, v in kw.items()}
+            got = torch.from_numpy(
+                np.array(ATEN_TABLE[name](*mins, **mkw).astype(mx.float32)))
+            self.assertEqual(tuple(got.shape), tuple(ref.shape), (name, kw))
+            self.assertTrue(
+                torch.allclose(got, ref.float(), atol=1e-4, rtol=1e-4),
+                (name, kw, float((got - ref.float()).abs().max())))
+        # a constant row stays nan like torch (unclamped divide).
+        flat = torch.ones(4)
+        got = np.array(ATEN_TABLE["corrcoef"](mx.array(flat.numpy())))
+        self.assertTrue(np.isnan(got).all(), got)
+
+
 if __name__ == "__main__":
     unittest.main()
