@@ -5554,6 +5554,69 @@ def test_nanmean_family():
     assert float(_np(filled)[0][1]) == 0.0, "nan_to_num nan cell"
     s = mlx_vulkan.ATEN_TABLE["nansum"](mx.array(x.numpy()), 1)
     assert np.allclose(_np(s), [4.0, 6.0], atol=1e-6), "nansum per-row"
+    print("test_nanmean_family PASS")
+
+
+def test_nan_family_policy_deferrals():
+    # Q-13: NaN-policy cases the lowering cannot match defer to the CPU op —
+    # nanmean takes floating inputs only (int/bool/complex raise in torch),
+    # nansum refuses complex; deferring lets torch raise its own error rather
+    # than the lowering silently differing.
+    import mlx.core as mx
+
+    def _exec(target, args, kwargs=None):
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(args))]
+        n = g.call_function(target, tuple(phs), kwargs or {})
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        return run(*args), stats
+
+    xi = torch.tensor([1, 2, 3])
+    xb = torch.tensor([True, False, True])
+    xc = torch.tensor([1 + 2j, float("nan") * 1j], dtype=torch.complex64)
+    # the lowering itself refuses: _raise (NotImplementedError) at the table
+    for fam, args in (("nanmean", (mx.array([1, 2, 3]),)),
+                      ("nanmean", (mx.array([True, False]),)),
+                      ("nansum", (mx.array([1 + 2j]),)),):
+        try:
+            mlx_vulkan.ATEN_TABLE[fam](*args)
+            raise AssertionError(f"{fam} lowering should refuse {args[0].dtype}")
+        except NotImplementedError:
+            pass
+    # through the executor the real torch error surfaces (deferral, not a
+    # silently-wrong on-device answer)
+    for target, bad in ((torch.ops.aten.nanmean.default, xi),
+                        (torch.ops.aten.nanmean.default, xb),
+                        (torch.ops.aten.nanmean.default, xc),
+                        (torch.ops.aten.nansum.default, xc)):
+        try:
+            _exec(target, (bad,))
+            raise AssertionError(f"{target} on {bad.dtype} should raise torch's error")
+        except AssertionError:
+            raise
+        except Exception:
+            pass
+    # nanmean's non-floating dtype arg defers the same way
+    try:
+        _exec(torch.ops.aten.nanmean.default,
+              (torch.tensor([1.0, float("nan")]),), {"dtype": torch.int32})
+        raise AssertionError("nanmean dtype=int32 should raise torch's error")
+    except AssertionError:
+        raise
+    except Exception:
+        pass
+    # nansum integer/bool inputs stay on-device and promote to int64
+    # (torch.sum's rule); nansum dtype=int32 on floats lowers too
+    for bad in (xi, xb):
+        out, stats = _exec(torch.ops.aten.nansum.default, (bad,))
+        assert out.dtype == torch.int64 and int(out) == int(torch.nansum(bad)), (bad.dtype, out)
+        assert stats["cpu"] == [], stats
+    out, stats = _exec(torch.ops.aten.nansum.default,
+                       (torch.tensor([1.0, float("nan"), 3.0]),), {"dtype": torch.int32})
+    assert out.dtype == torch.int32 and stats["cpu"] == [], (out, stats)
+    print("test_nan_family_policy_deferrals PASS")
 
 
 def test_nan_inf_sign_family():
