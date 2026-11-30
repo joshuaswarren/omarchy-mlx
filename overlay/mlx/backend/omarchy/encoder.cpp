@@ -2112,9 +2112,11 @@ void CommandEncoder::submit(const char* reason) {
   // That is the 9B stall map's ResNorm -> Word edge: the decode loop
   // closes a submission between them each layer and the carried set
   // barriered 100% of the time on provably-dead ranges. Cleared state
-  // means the next head always rides the in-order wait.
-  tracker_.clear();
-  head_synced_ = false;
+  // means the next head always rides the in-order wait. Clears the
+  // PAR-96 widen cache too: its entries were noted against this batch's
+  // tracker epochs and pending nodes, so a survivor can only hit on a
+  // recycled VkBuffer handle and return a stale f32 activation.
+  reset_dependency_tracking();
   transfer_since_barrier_ = false;
   prof::get().on_submit_boundary(submitted, close_t, queue_t0, queue_t1);
   prof::get().on_submit_end(
