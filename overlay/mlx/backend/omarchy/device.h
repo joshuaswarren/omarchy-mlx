@@ -1654,6 +1654,25 @@ inline bool sdpa_split_default(const std::string& device_name, uint32_t k_len, i
   return min_keys != 0 && k_len >= min_keys;
 }
 
+// Verify rows on the split-K route (MLX_OMARCHY_SDPA_SPLIT_ROWS): the
+// largest query row count the route admits by default.
+// MLX_OMARCHY_SDPA_SPLIT_ROWS_MAX_Q overrides.
+//   G13G: 8. A 9-row prompt-lookup verify corrupts the decode stream on
+//   jwm1 (omarchy-mlx#1365): num_draft_tokens 1..7 pass the pos46
+//   reproducer clean, 8 fails under the tree and under SPEC_TREE_FANOUT=1,
+//   and the KV cache content the verify passes write drifts from the
+//   sequential-truth cache from the first verify onward. The composed
+//   route the gate selects emits the correct stream. Rows <= 8 keep the
+//   split pair.
+inline uint32_t sdpa_split_rows_max_q(const std::string& device_name) {
+  if (const char* env =
+          std::getenv("MLX_OMARCHY_SDPA_SPLIT_ROWS_MAX_Q")) {
+    return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
+  }
+  if (device_name.find("G13G") != std::string::npos) return 8u;
+  return 16u;
+}
+
 // Value-phase variant of the split-K pass 1 (MLX_OMARCHY_SDPA_SPLIT_PV unset): the largest cache length, in keys, up to which the variant is the default on a part.
 // 0 means the plain pass 1 stays the default. The variant takes about 19 microseconds off the flat 80 to 90 microsecond floor of the split route on short caches and costs more
 // than it saves on long ones. Chain microseconds per call, split against split with the variant:

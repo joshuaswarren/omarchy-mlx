@@ -20417,7 +20417,10 @@ void ScaledDotProductAttention::eval_gpu(
   // (MLX_OMARCHY_SDPA_DECODE_SPLIT and the per-chip key threshold): past kDecodeBf16StreamKeys the alternative is the composed route, which
   // costs about 10x the split pair per row at 8K keys and grows with the cache. MLX_OMARCHY_SDPA_SPLIT_ROWS=0 keeps the composed route.
   const bool split_rows_route = decode_bf16_probe && do_causal_ && batch == 1 && q_len >= 2 && q_len <= 16 &&
-      k_len >= q_len && decode_path_override("MLX_OMARCHY_SDPA_SPLIT_ROWS") != 0;
+      k_len >= q_len &&
+      static_cast<uint32_t>(q_len) <=
+          omarchy::sdpa_split_rows_max_q(decode_caps.device_name) &&
+      decode_path_override("MLX_OMARCHY_SDPA_SPLIT_ROWS") != 0;
   // Batched decode (q_len 1, bf16, one-pass): workgroup z walks the batch
   // with per-row base offsets; each row runs the single-row arithmetic, so
   // B > 1 stays bit-identical to the composed route it replaces.
