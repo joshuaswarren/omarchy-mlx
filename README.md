@@ -104,7 +104,7 @@ plus Laya, and it needs a 96 GB machine.
 | M4 Pro | [Tested on Linux](receipts/2026-11-13-m1pro-m2-m4pro-a18pro-linux/README.md): MacBook Pro 16-inch, 20-core GPU, release wheel on Mesa Borealis `c208afc352`, Qwen3-4B 4-bit decode 49.3 tok/s; runtime 59/60 on source build `ec849019` (independent-streams ratio 0.876 against that build's 0.95 floor; main has the 0.80 Borealis floor, not re-run); [qualification-r4 row](https://github.com/joshuaswarren/omarchy-mlx/issues/537) clean bar the `test_export_unique` defect the r7 wheel fixes | Untested |
 | M4 Air | Experimental: MacBook Air (J713, T8132, G16G B0) on a bring-up Borealis driver (mesa git sha not recorded); [qualification-r4 row](https://github.com/joshuaswarren/omarchy-mlx/issues/537) complete with only `test_export_unique` new over the reference (the r7 wheel fixes it); Qwen3-4B 4-bit decode 25.68 tok/s on the bring-up driver, not a final rate | Data-only; h16 bring-up module |
 | A18 Pro | [Tested on Linux](receipts/2026-11-13-m1pro-m2-m4pro-a18pro-linux/README.md): MacBook Neo, 5-core GPU, release wheel on Mesa Borealis `c208afc352`, Qwen3-4B 4-bit decode 13.5 tok/s; runtime 59/60: the independent-streams timing check fails against the 0.80 Borealis floor (0.437 to 0.442 in four runs), copies are byte-exact | Untested |
-| M6 | [Experimental](receipts/2026-11-22-m6-mini-g18g-linux/README.md): Mac mini (G18G, j873g) on a local Borealis ICD (mesa git sha not recorded); first Linux receipt, Qwen3-4B 4-bit decode 5.23 tok/s — early driver, not a final rate | Untested |
+| M6 | [Experimental](receipts/2026-11-22-m6-mini-g18g-linux/README.md): Mac mini (G18G, j873g) on a local Borealis ICD (mesa git sha not recorded), wheel `0.32.4.dev202611181701+83cf322`; Qwen3.8-2B 4-bit decode 6.58 tok/s, Qwen3.5-4B 4-bit 4.07 tok/s, Qwen3.5-9B 4-bit 2.88 tok/s at ctx512 ([Nov-30 scorecard](receipts/2026-11-30-dec33-m6-g18g/README.md)) — early driver, not a final rate | Untested |
 
 The supported installer targets are M1-class Macs and the M2 Max. They
 share one GPU class and driver path. The Tested rows are the machines
@@ -114,6 +114,8 @@ run the release wheel on Fedora with aurora's Borealis Vulkan driver
 (Linux 7.3); the setup is in [docs/INSTALL.md](docs/INSTALL.md#fedora-with-the-borealis-driver). The M3 Pro row runs the release wheel on Omarchy with the `linux-aurora` 7.2.11 kernel and the `mesa-aurora` and `vulkan-aurora` Borealis packages through the system ICD. Each of these rows is one machine with the GPU core count shown; the other core counts of those chips are not measured. On an M3 or M4 Mac, run the tester kit,
 `bash scripts/m3m4_kit.sh` (see [scripts/m3m4_kit.md](scripts/m3m4_kit.md)),
 to send us the numbers and ANE state that only real silicon gives. On an M4 that runs Linux the kit runs the collector only, and the ANE is not supported there yet. The beta path for M4 on Linux, with its steps and what is not measured, is in [docs/m4-linux.md](docs/m4-linux.md).
+
+Driver and wheel commits are named per row; the wheel for each run is recorded in the row's linked receipt. Rows on the release wheel ran the wheel published with that release (latest [`v0.7.55`](https://github.com/joshuaswarren/omarchy-mlx/releases/tag/v0.7.55)).
 
 **M5 users: use the edge channel for now.** The M5 is not in the table above and has no receipt in this repo yet. The Omarchy rc and stable channels still carry omarchy-mlx 0.7.28, which cannot use an M5 GPU (it accepts only the stock Honeykrisp driver id; the Aurora driver id the M5 reports was added in v0.7.39). Edge carries 0.7.40-3, which ran on an M5 Max GPU in a lab run with the system driver. Switch back when rc and stable move.
 
@@ -186,6 +188,8 @@ run record in [receipts/2026-10-11-non-apple-gpu-run/README.md](receipts/2026-10
 | Intel UHD 770 | Mesa ANV 26.2.4 | 55/55 `omarchy_runtime_tests`; op check clean |
 | RTX 5060 Ti | NVIDIA 615.71.09 (suite run); 615.78.08 (latest) | 54/55; the independent-streams timing check (0.78-0.88 vs a 0.95 floor), see [Non-Apple GPUs](docs/compatibility.md#non-apple-gpus-development-drivers); Qwen3-4B 4-bit decode 98.78 tok/s on the newer driver ([receipt](receipts/2026-11-21-rtx-5060ti-batch-work/README.md)) |
 
+Wheel commits `0.32.4.dev202611220031+40ee0fd15` and `0.32.4.dev202611220038+3a02ec62a` are recorded per run in the RTX 5060 Ti receipt.
+
 AMD (RADV) has no qualifying run.
 
 ## How close to macOS
@@ -200,6 +204,8 @@ cells run the unified Mesa pin `53ad9af196f5` with
 `mlx-lm 0.31.3` on Metal (macOS 27.0 with `mlx 0.32.2` on the 13-inch
 and M2 Max; macOS 26.6.2 with `mlx 0.32.3`–`0.32.5` on the 16-inch). The share column is Linux decode as a share of
 macOS decode: 100% means parity, higher is faster on Linux.
+
+Wheel commits: `0.32.4.dev202611272107+d56f6af03` on the 13-inch rows and `0.32.4.dev202611271843+3603d8b07` on the 14-inch rows; the 16-inch shipped-kernel rows ran a wheel their `#1203` card does not record. Every Linux cell runs Mesa `53ad9af196f5`.
 
 | Machine | Model (snapshot) | Context | Linux decode | Linux prefill | macOS decode | macOS prefill | Linux / macOS | Runs | Greedy SHA-256 (12 hex) | PR | Mesa pin |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|
@@ -230,6 +236,8 @@ build). With PMP enabled (`#1117` parity card):
 | `mlx-community/Qwen3-4B-Instruct-2507-4bit` (`50d42775`) | 2048 | **96.69 tok/s** | 786.10 tok/s | **110.9% (+10.9%)** | `542524d1f692` |
 | `mlx-community/Qwen3.5-9B-MLX-4bit` (`938d8919`) | 512 | **63.47 tok/s** | 470.32 tok/s | **109.9% (+9.9%)** | `697272134f42` |
 | `mlx-community/Qwen3.5-9B-MLX-4bit` (`938d8919`) | 2048 | **62.96 tok/s** | 449.39 tok/s | **110.4% (+10.4%)** | `7dd7261b2fb8` |
+
+Driver: Mesa `53ad9af196f5` with `apple_pmp` enabled; wheel `0.32.4.dev202611271843+3603d8b07` (the card's recorded build).
 
 ### Earlier M1 Max model sweep (October 2026)
 
