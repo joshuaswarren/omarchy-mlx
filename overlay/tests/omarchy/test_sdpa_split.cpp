@@ -489,9 +489,12 @@ TEST_CASE("split-K decode SDPA default: the part rule and its key thresholds") {
   CHECK_FALSE(omarchy::sdpa_split_default("Apple M2 (G14G B0)", 191));
   CHECK(omarchy::sdpa_split_default("Apple M2 (G14G B0)", 192));
   CHECK(omarchy::sdpa_split_min_keys("Apple M2 Pro (G14S B1)") == 320);
-  // Split-rows verify cap (omarchy-mlx#1365): G13G tops out at 8 rows —
-  // the 9-row verify corrupts the KV stream; every other part keeps 16.
-  CHECK(omarchy::sdpa_split_rows_max_q("Apple M1 (G13G B1)") == 8u);
+  // Split-rows verify cap: uniform 16. G13G carried an 8-row cap for
+  // omarchy-mlx#1365's 9-row verify flip; on current main the cap routes
+  // verifies to the slower sdpa_rows arm while the split-K verify emits the
+  // identical stream (w7Y jwm1 probe: pos46=1887 under both caps, +5-15%
+  // spec-decode under 16), so G13G rejoins the other parts at 16.
+  CHECK(omarchy::sdpa_split_rows_max_q("Apple M1 (G13G B1)") == 16u);
   CHECK(omarchy::sdpa_split_rows_max_q("Apple M1 Max (G13C C0)") == 16u);
   CHECK(omarchy::sdpa_split_rows_max_q("Apple M2 Max (G14C B1)") == 16u);
   CHECK(omarchy::sdpa_split_rows_max_q("") == 16u);

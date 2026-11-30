@@ -1,5 +1,15 @@
 # G13G split-rows verify cap at 8 (omarchy-mlx#1365, spec arm)
 
+> **Amendment (2026-11-30, PR #1410):** the G13G 8-row cap described below
+> was lifted to a uniform 16. w7W's arbitration on #1365 closed the 9-row
+> divergence as bf16 kernel-family dispatch divergence on a knife-edge
+> trajectory — two valid GPU accumulation orders, not a defect — and a
+> same-wheel `MLX_OMARCHY_SDPA_SPLIT_ROWS_MAX_Q` override probe on jwm1
+> showed cap 16 emits bit-identical token streams to cap 8 while running
+> 5 to 17 percent faster in spec decode at k~200, k~1050 and k~2400.
+> `sdpa_split_rows_max_q` now returns 16 on every part; the claim and
+> change sections below describe the state before the lift.
+
 ## Claim
 On G13G (jwm1) the split-K verify route (`split_rows_route`,
 `sdpa_decode_split*` per-row p1/p2 pairs) corrupts the KV stream when the
