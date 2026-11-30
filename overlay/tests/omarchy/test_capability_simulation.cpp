@@ -1889,3 +1889,243 @@ TEST_CASE("apple_gpu_cores covers the M3 family and leaves other parts unchanged
   CHECK(apple_gpu_cores("Apple M4 Pro (G16S B1)") == 20u);
   CHECK(apple_gpu_cores("Apple M5 Max (G17C B1)") == 38u);
 }
+
+// M3-04 audit: every chip-gated predicate keeps a designed fallback on the
+// M3 parts (G15G/G15C are unlisted and take the newest-class default; G15S
+// has measured rows in the SDPA split tables) and every lever stays
+// runtime-overridable on them. Overrides read in the dispatch callers
+// (primitives.cpp, fused_chain.cpp) are unconditional
+// `env set ? env : default_fn(name)`; the in-body and resolver-level
+// overrides are exercised here directly. Call-site override names, for
+// the rows this case cannot drive without an encoder:
+//   gdn_recur32_default_mode          -> MLX_OMARCHY_GDN_RECUR32
+//   gdn_conv_coalesced(_f32a)         -> MLX_OMARCHY_GDN_COALESCED
+//   gdn_conv_sg32_fast_default        -> MLX_OMARCHY_GDN_SG32_FAST
+//   gdn_decode_coalesced_default      -> MLX_OMARCHY_GDN_DECODE_COALESCED
+//   qmm_swiglu_r1/r1s4_default        -> MLX_OMARCHY_SWIGLU_R1/R1S4
+//   qmm_word_r2s4_default             -> MLX_OMARCHY_WORD_R2S4
+//   qmm_resnorm_vec4/r2s32_default    -> MLX_OMARCHY_RESNORM_VEC4/R2S32
+//   qmm_lm_r2s32_default              -> MLX_OMARCHY_LM_R2S32
+//   qmm_multi_upfront_default         -> MLX_OMARCHY_Q4_UPFRONT
+//   qmv_small_t_default_part          -> MLX_OMARCHY_QMV_SMALL_T
+//   sdpa_online_rope_split_default    -> MLX_OMARCHY_SDPA_ONLINE_ROPE_SPLIT
+//   sdpa_outgate_default              -> MLX_OMARCHY_SDPA_OUTGATE
+//   fused_gemv_off_default_part       -> MLX_OMARCHY_FUSED_GEMV
+//   gemv_balanced_qkv_part            -> MLX_OMARCHY_GEMV_BALANCED_QKV
+//   norm_apple_128_default_part       -> MLX_OMARCHY_NORM_APPLE_128
+//   select_qmm_wide_2x16/apple_2x8w2  -> MLX_OMARCHY_QMM_GEOM (primitives.cpp)
+//   kBatchWorkCalibration (encoder.h) -> MLX_OMARCHY_BATCH_WORK
+//   kDirectMatmulRows (matmul_direct) -> MLX_OMARCHY_DIRECT_MATMUL
+TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridable") {
+  using namespace omarchy;
+  const std::string g15g = "Apple M3 (G15G B1)";
+  const std::string g15s = "Apple M3 Pro (G15S B1)";
+  const std::string g15c = "Apple M3 Max (G15C B1)";
+
+  // Restores the caller's value for later cases even when a REQUIRE throws.
+  struct EnvScope {
+    const char* const name;
+    std::optional<std::string> saved;
+    explicit EnvScope(const char* n) : name(n) {
+      if (const char* v = std::getenv(n)) {
+        saved = v;
+      }
+    }
+    ~EnvScope() {
+      if (saved) {
+        setenv(name, saved->c_str(), 1);
+      } else {
+        unsetenv(name);
+      }
+    }
+  };
+
+  // -- Designed fallbacks, unlisted on every M3 part ----------------------
+  // The fused conv+delta+norm op defaults on for unlisted parts
+  // (no-gating default, device.h gdn_conv_delta_norm_default_part).
+  CHECK(gdn_conv_delta_norm_default_part(g15g));
+  CHECK(gdn_conv_delta_norm_default_part(g15s));
+  CHECK(gdn_conv_delta_norm_default_part(g15c));
+  CHECK(gdn_conv_delta_resolved_mode(g15g) == 2);
+  // Coalesced/fast GDN routes are measured-winner rows: off on M3.
+  CHECK(!gdn_conv_coalesced_default(g15g, 8, 8));
+  CHECK(!gdn_conv_coalesced_f32a_default(g15g));
+  CHECK(!gdn_conv_sg32_fast_default(g15g));
+  CHECK(!gdn_decode_coalesced_default(g15g, 8, 8));
+  CHECK(!gdn_decode_coalesced_default(g15g, 8, 4));
+  // Qmm decode rows: all measured-winner tables, off on M3.
+  CHECK(!qmm_swiglu_r1_default(g15g));
+  CHECK(!qmm_swiglu_r1s4_default(g15g));
+  CHECK(!qmm_word_r2s4_default(g15g));
+  CHECK(!qmm_resnorm_vec4_default(g15g, 2048u));
+  CHECK(!qmm_resnorm_r2s32_default(g15g, 2048u));
+  CHECK(!qmm_multi_upfront_default(g15g));
+  CHECK(!qmm_lm_r2s32_default(g15g));
+  // Rows already carrying an in-body override still default off on M3.
+  CHECK(!qmm_resnorm_d4096_midsb_default_part(g15g));
+  CHECK(!qmm_resnorm_d2560_r2s10_default_part(g15g));
+  CHECK(!qmm_resnorm_d2560_r2s19_up_default_part(g15g));
+  CHECK(!qmm_g14c_multi_3m_r2s31_default_part(g15g, 6144u));
+  CHECK(!qmm_g14c_resnorm_d4096_r2s31_t512_default_part(g15g));
+  CHECK(!qmm_resnorm_d2560_r2s20_up_default_part(g15g));
+  CHECK(!qmm_g13c_multi_3m_r2s32_default_part(g15g, 6144u));
+  CHECK(!qmm_g13c_multi_4m_r2s15_default_part(g15g));
+  CHECK(!qmm_swiglu_r2s16_default_part(g15g, 1024u));
+  CHECK(!qmm_swiglu_r2s19_default_part(g15g, 1216u));
+  CHECK(!qmm_lm_r2s16_midsb_default_part(g15g));
+  CHECK(!resnorm_vec_default_part(g15g));
+  CHECK(!qmm_fast_only_default_part(g15g));
+  CHECK(!qmm_g14c_fast_only_default_part(g15g));
+  CHECK(!qmm_g14c_multi_r2s16_default_part(g15g));
+  CHECK(!sdpa_g13c_fast_default_part(g15g));
+  CHECK(!sdpa_g14c_hd256_fast_default_part(g15g));
+  CHECK(!prologue_norm_default_part(g15g));
+  CHECK(!sdpa_kv_coherent_part(g15g));
+  CHECK(!sdpa_outgate_default(g15g));
+  CHECK(!fused_gemv_off_default_part(g15g));
+  CHECK(!gemv_balanced_qkv_part(g15g));
+  CHECK(!norm_apple_128_default_part(g15g, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU));
+  CHECK(!greedy_word_over_staged_part(g15g));
+  CHECK(!matmul_bf16_fma_over_coopmat_part(g15g));
+  CHECK(!gdn_g18g_composed_default(g15g));
+  // Catch-all-true rows: unlisted parts take the enabled default.
+  CHECK(vocab_tail_chunked_default(g15g));
+  CHECK(wave_sched_default_part(g15g));
+  CHECK(sdpa_decode_f16_without_coopmat_part(g15g, 512u));
+  CHECK(gather_qmm_sub_default_part(g15g));
+  CHECK(rope_half_split_default_part(g15g));
+  CHECK(qmv_small_t_default_part(g15g) == 8);
+  CHECK(sdpa_online_rope_split_default(g15g, 8u, 512u) == 1u);
+  CHECK(sdpa_online_rope_split_default(g15g, 16u, 512u) == 1u);
+  // SDPA split / online tables: G15S measured, G15G/G15C newest-class.
+  CHECK(sdpa_split_min_keys(g15g) == 320u);
+  CHECK(sdpa_split_min_keys(g15s) == 192u);
+  CHECK(sdpa_split_min_keys(g15c) == 320u);
+  CHECK(sdpa_split_wide_min_keys(g15g) == 320u);
+  CHECK(sdpa_split_wide_min_keys(g15s) == 1408u);
+  CHECK(sdpa_split_wide_min_keys(g15c) == 320u);
+  CHECK(sdpa_split_rows_max_q(g15g) == 16u);
+  CHECK(sdpa_split_pv_max_keys(g15g) == 2048u);
+  CHECK(sdpa_split_pv_max_keys(g15s) == 1280u);
+  CHECK(sdpa_split_bk64_max_keys(g15g) == 512u);
+  CHECK(sdpa_split_bk64_max_keys(g15s) == 640u);
+  CHECK(sdpa_split_merge_max_keys(g15g) == 0u);
+  CHECK(sdpa_online_max_keys(g15g, 128) == 0u);
+  CHECK(sdpa_online_rope_max_keys(g15g, 128) == 0u);
+  CHECK(sdpa_split_pv_wide_max_workgroups(g15g) == 68u);
+  CHECK(sdpa_split_pv_wide_max_workgroups(g15s) == 36u);
+  CHECK(sdpa_split_pv_wide_max_workgroups(g15c) == 68u);
+  CHECK(sdpa_g13c_blk_setting() == 0u);
+  // The 2x8w2/2x16 select tables list no M3 part (QMM_GEOM overrides
+  // upstream of the selects).
+  CHECK(!select_qmm_apple_2x8w2(g15g));
+  CHECK(!select_qmm_apple_2x8w2(g15s));
+  CHECK(!select_qmm_apple_2x8w2(g15c));
+  // COMPUTE_BARRIER resolves the setting arg upstream; -1 is unset.
+  CHECK(!select_compute_barrier(g15g, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, -1));
+  CHECK(select_compute_barrier(g15g, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, 1));
+
+  // -- In-body env overrides toggle on the M3 names -----------------------
+  auto env_bool = [](const char* name, auto pred, bool unset_value) {
+    EnvScope scope(name);
+    unsetenv(name);
+    CHECK(pred() == unset_value);
+    setenv(name, "1", 1);
+    CHECK(pred());
+    setenv(name, "0", 1);
+    CHECK(!pred());
+  };
+  env_bool("MLX_OMARCHY_RESNORM_D4096_MIDSB",
+      [&] { return qmm_resnorm_d4096_midsb_default_part(g15g); }, false);
+  env_bool("MLX_OMARCHY_RESNORM_D2560_R2S10",
+      [&] { return qmm_resnorm_d2560_r2s10_default_part(g15g); }, false);
+  env_bool("MLX_OMARCHY_RESNORM_D2560_R2S19",
+      [&] { return qmm_resnorm_d2560_r2s19_up_default_part(g15g); }, false);
+  env_bool("MLX_OMARCHY_RESNORM_D2560_R2S20",
+      [&] { return qmm_resnorm_d2560_r2s20_up_default_part(g15g); }, false);
+  env_bool("MLX_OMARCHY_MULTI_3M_R2S31",
+      [&] { return qmm_g14c_multi_3m_r2s31_default_part(g15g, 6144u); }, false);
+  env_bool("MLX_OMARCHY_RESNORM_D4096_R2S31",
+      [&] { return qmm_g14c_resnorm_d4096_r2s31_t512_default_part(g15g); }, false);
+  env_bool("MLX_OMARCHY_MULTI_3M_R2S32",
+      [&] { return qmm_g13c_multi_3m_r2s32_default_part(g15g, 6144u); }, false);
+  env_bool("MLX_OMARCHY_MULTI_4M_R2S15",
+      [&] { return qmm_g13c_multi_4m_r2s15_default_part(g15g); }, false);
+  env_bool("MLX_OMARCHY_SWIGLU_R2S16",
+      [&] { return qmm_swiglu_r2s16_default_part(g15g, 1024u); }, false);
+  env_bool("MLX_OMARCHY_SWIGLU_R2S19",
+      [&] { return qmm_swiglu_r2s19_default_part(g15g, 1216u); }, false);
+  env_bool("MLX_OMARCHY_LM_R2S16_MIDSB",
+      [&] { return qmm_lm_r2s16_midsb_default_part(g15g); }, false);
+  env_bool("MLX_OMARCHY_RESNORM_VEC",
+      [&] { return resnorm_vec_default_part(g15g); }, false);
+  env_bool("MLX_OMARCHY_QMM_FAST_ONLY",
+      [&] { return qmm_fast_only_default_part(g15g); }, false);
+  env_bool("MLX_OMARCHY_G14C_FAST_ONLY",
+      [&] { return qmm_g14c_fast_only_default_part(g15g); }, false);
+  env_bool("MLX_OMARCHY_MULTI_R2S16",
+      [&] { return qmm_g14c_multi_r2s16_default_part(g15g); }, false);
+  env_bool("MLX_OMARCHY_SDPA_G13C_FAST",
+      [&] { return sdpa_g13c_fast_default_part(g15g); }, false);
+  env_bool("MLX_OMARCHY_SDPA_HD256_FAST",
+      [&] { return sdpa_g14c_hd256_fast_default_part(g15g); }, false);
+  env_bool("MLX_OMARCHY_PROLOGUE_NORM",
+      [&] { return prologue_norm_default_part(g15g); }, false);
+  env_bool("MLX_OMARCHY_VOCAB_TAIL_CHUNKED",
+      [&] { return vocab_tail_chunked_default(g15g); }, true);
+  env_bool("MLX_OMARCHY_WAVE_SCHED",
+      [&] { return wave_sched_default_part(g15g); }, true);
+  env_bool("MLX_OMARCHY_GATHER_QMM_SUB",
+      [&] { return gather_qmm_sub_default_part(g15g); }, true);
+  env_bool("MLX_OMARCHY_SDPA_KV_COHERENT",
+      [&] { return sdpa_kv_coherent_part(g15g); }, false);
+  env_bool("MLX_OMARCHY_MATMUL_BF16_FMA_OVER_COOPMAT",
+      [&] { return matmul_bf16_fma_over_coopmat_part(g15g); }, false);
+  env_bool("MLX_OMARCHY_SDPA_F16_NO_COOPMAT",
+      [&] { return sdpa_decode_f16_without_coopmat_part(g15g, 512u); }, true);
+
+  // Numeric-table overrides: an explicit value wins on any part.
+  auto env_num = [](const char* name, auto pred) {
+    EnvScope scope(name);
+    setenv(name, "777", 1);
+    CHECK(pred() == 777u);
+  };
+  env_num("MLX_OMARCHY_SDPA_SPLIT_MIN_KEYS",
+      [&] { return sdpa_split_min_keys(g15g); });
+  env_num("MLX_OMARCHY_SDPA_SPLIT_WIDE_MIN_KEYS",
+      [&] { return sdpa_split_wide_min_keys(g15g); });
+  env_num("MLX_OMARCHY_SDPA_SPLIT_ROWS_MAX_Q",
+      [&] { return sdpa_split_rows_max_q(g15g); });
+  env_num("MLX_OMARCHY_SDPA_SPLIT_PV_MAX_KEYS",
+      [&] { return sdpa_split_pv_max_keys(g15g); });
+  env_num("MLX_OMARCHY_SDPA_SPLIT_BK64_MAX_KEYS",
+      [&] { return sdpa_split_bk64_max_keys(g15g); });
+  env_num("MLX_OMARCHY_SDPA_SPLIT_MERGE_MAX_KEYS",
+      [&] { return sdpa_split_merge_max_keys(g15g); });
+  env_num("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS",
+      [&] { return sdpa_online_max_keys(g15g, 128); });
+  env_num("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS",
+      [&] { return sdpa_online_rope_max_keys(g15g, 128); });
+  env_num("MLX_OMARCHY_SDPA_HD256_PV_LIMIT",
+      [&] { return sdpa_split_pv_wide_max_workgroups(g15g); });
+  {
+    EnvScope scope("MLX_OMARCHY_SDPA_G13C_BLK");
+    setenv("MLX_OMARCHY_SDPA_G13C_BLK", "4", 1);
+    CHECK(sdpa_g13c_blk_setting() == 4u);
+    setenv("MLX_OMARCHY_SDPA_G13C_BLK", "3", 1);
+    CHECK(sdpa_g13c_blk_setting() == 0u);
+  }
+
+  // Resolver-level overrides cover the whole mode on every part.
+  {
+    EnvScope scope("MLX_OMARCHY_GDN_CONV_DELTA");
+    setenv("MLX_OMARCHY_GDN_CONV_DELTA", "1", 1);
+    CHECK(gdn_conv_delta_resolved_mode(g15g) == 1);
+    setenv("MLX_OMARCHY_GDN_CONV_DELTA", "0", 1);
+    CHECK(gdn_conv_delta_resolved_mode(g15g) == 0);
+    setenv("MLX_OMARCHY_GDN_CONV_DELTA", "2", 1);
+    CHECK(gdn_conv_delta_resolved_mode(g15g) == 2);
+  }
+  env_bool("MLX_OMARCHY_GREEDY_WORD",
+      [&] { return greedy_word_preferred(g15g); }, false);
+}
