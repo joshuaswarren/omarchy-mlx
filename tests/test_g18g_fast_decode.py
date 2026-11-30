@@ -79,9 +79,6 @@ class CorrectnessExclusionsHold(unittest.TestCase):
 
 
 class EnabledGates(unittest.TestCase):
-    def test_qmm_word_r2s4_lists_g18g(self):
-        self.assertIn('find("G18G")', _gate_body("qmm_word_r2s4_default"))
-
     def test_norm_apple_128_lists_g18g(self):
         self.assertIn('find("G18G")', _gate_body("norm_apple_128_default_part"))
 

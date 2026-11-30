@@ -964,10 +964,7 @@ inline bool qmm_swiglu_r1s4_default(const std::string& device_name) {
 // bit-identical to R2S8W2). Default on G14C and G13G; MLX_OMARCHY_WORD_R2S4=0
 // restores geometry.word. Pure.
 inline bool qmm_word_r2s4_default(const std::string& device_name) {
-  // G18G (Apple M6): the 128-lane workgroup sits entirely below the
-  // mesa#737 lanes-128-255 uniform-load defect; guarded by the M6 ABBA.
   return device_name.find("G14C") != std::string::npos ||
-      device_name.find("G18G") != std::string::npos ||
       device_name.find("G13G") != std::string::npos;
 }
 
