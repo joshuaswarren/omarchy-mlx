@@ -7699,10 +7699,9 @@ TEST_CASE("gather_qmm nvfp4 and mxfp8 decode: the subgroup kernel matches the sc
   std::mt19937 gen(92);
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
   std::uniform_int_distribution<uint32_t> word_dist(0u, 0xFFFFFFFFu);
-  // e4m3 scale bytes for nvfp4 (0x28..0x48: 2^-4..2^4), round-up e8m0
-  // bytes for mxfp8 (the mxfp4 case's own band).
+  // e4m3 scale bytes for nvfp4 (0x28..0x48: 2^-4..2^4). mxfp8 e8m0 bytes
+  // run 120..132 (the mxfp4 case's band), narrowed under float16.
   std::uniform_int_distribution<int> fp8_scale_dist(0x28, 0x48);
-  std::uniform_int_distribution<int> e8m0_scale_dist(120, 132);
   std::uniform_real_distribution<float> gs_dist(0.05f, 0.6f);
   const int experts = 8;
   const int index_count = 8;
@@ -7764,13 +7763,22 @@ TEST_CASE("gather_qmm nvfp4 and mxfp8 decode: the subgroup kernel matches the sc
         for (const Layout& layout : layouts) {
           const int words_per_row = k * layout.bits / 32;
           const int groups = k / layout.group;
+          // An fp8 element reaches 448 and the full e8m0 band reaches 32:
+          // at k=2880 the fp64 reference itself tops 2e5, so every correct
+          // fp16 kernel saturates to inf and the check can never pass.
+          // float16 runs of the fp8 layout take the low e8m0 band.
+          const int e8m0_hi =
+              (c.dtype == float16 && layout.bits == 8) ? 126 : 132;
           std::vector<uint32_t> w_all(static_cast<size_t>(experts) * n * words_per_row);
           for (auto& word : w_all) {
             word = word_dist(gen);
           }
           std::vector<uint8_t> scale_all(static_cast<size_t>(experts) * n * groups);
           for (auto& byte : scale_all) {
-            byte = static_cast<uint8_t>(layout.group == 16 ? fp8_scale_dist(gen) : e8m0_scale_dist(gen));
+            byte = static_cast<uint8_t>(
+                layout.group == 16
+                    ? fp8_scale_dist(gen)
+                    : std::uniform_int_distribution<int>(120, e8m0_hi)(gen));
           }
           array w_words(w_all.begin(), Shape{experts, n, words_per_row}, uint32);
           array scales(scale_all.begin(), Shape{experts, n, groups}, uint8);
