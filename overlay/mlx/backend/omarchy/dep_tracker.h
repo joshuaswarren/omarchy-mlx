@@ -332,29 +332,21 @@ class DependencyTracker {
   std::unordered_map<VkBuffer, uint64_t> write_epochs_;
 };
 
-// When the carried tracker recorded this many accesses, the next batch
-// head emits a real boundary barrier and the table clears: the amortized
-// fallback bounds carried-state memory and scan cost, correctness
-// unchanged. Phase 2 of docs/research/m2d6-boundary-barrier-design.md
-// (the M2D-6 submission-boundary carry).
-inline constexpr uint32_t kBoundaryTrackerAccessBudget = 4096;
-
 enum class BoundaryDecision : uint8_t { Skip, Barrier };
 
-// The submission-boundary decision on the carried tracker: an overlap
-// with surviving ranges, or the access-budget fallback, emits a real
-// barrier; provably disjoint head ranges skip it and ride the
-// submission's in-order wait. budget_forced is the encoder's flag set
-// when tracked_accesses() crossed kBoundaryTrackerAccessBudget at the
-// boundary.
+// The boundary hazard decision on the tracker: an overlap with ranges
+// recorded since the last clear emits a real barrier; provably disjoint
+// ranges skip it. At a submission boundary the tracker is always empty
+// (the encoder clears it at submit - the in-order wait covers every
+// carried hazard), so a batch-head decision skips on evidence, not
+// position. Mid-batch in the gated path the same call is the running
+// hazard check against the segment since the last barrier.
 inline BoundaryDecision boundary_decision(
     const DependencyTracker& carried,
     std::span<const TrackedRange> reads,
-    std::span<const TrackedRange> writes,
-    bool budget_forced) {
-  return (budget_forced || carried.needs_barrier(reads, writes))
-             ? BoundaryDecision::Barrier
-             : BoundaryDecision::Skip;
+    std::span<const TrackedRange> writes) {
+  return carried.needs_barrier(reads, writes) ? BoundaryDecision::Barrier
+                                              : BoundaryDecision::Skip;
 }
 
 // One buffered node's access sets for wave scheduling: the byte ranges a

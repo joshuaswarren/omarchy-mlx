@@ -4160,7 +4160,7 @@ TEST_CASE("boundary decision consumes the carried tracker (M2D-6)") {
     DependencyTracker carried;
     carried.add_write(rng(b, 0, 64));
     TrackedRange head_read{rng(c, 0, 64)};
-    CHECK(omarchy::boundary_decision(carried, {&head_read, 1}, {}, false) ==
+    CHECK(omarchy::boundary_decision(carried, {&head_read, 1}, {}) ==
           BoundaryDecision::Skip);
   }
 
@@ -4170,15 +4170,15 @@ TEST_CASE("boundary decision consumes the carried tracker (M2D-6)") {
     DependencyTracker carried;
     carried.add_write(rng(b, 0, 64));
     TrackedRange raw{rng(b, 0, 64)};
-    CHECK(omarchy::boundary_decision(carried, {&raw, 1}, {}, false) ==
+    CHECK(omarchy::boundary_decision(carried, {&raw, 1}, {}) ==
           BoundaryDecision::Barrier);
     DependencyTracker carried2;
     carried2.add_read(rng(b, 0, 64));
     TrackedRange war{rng(b, 0, 64)};
-    CHECK(omarchy::boundary_decision(carried2, {}, {&war, 1}, false) ==
+    CHECK(omarchy::boundary_decision(carried2, {}, {&war, 1}) ==
           BoundaryDecision::Barrier);
     TrackedRange waw{rng(b, 32, 96)};
-    CHECK(omarchy::boundary_decision(carried, {}, {&waw, 1}, false) ==
+    CHECK(omarchy::boundary_decision(carried, {}, {&waw, 1}) ==
           BoundaryDecision::Barrier);
   }
 
@@ -4189,7 +4189,7 @@ TEST_CASE("boundary decision consumes the carried tracker (M2D-6)") {
     DependencyTracker carried;
     carried.add_write(rng(b, 0, 64));
     TrackedRange head_read{rng(c, 0, 64)};
-    REQUIRE(omarchy::boundary_decision(carried, {&head_read, 1}, {}, false) ==
+    REQUIRE(omarchy::boundary_decision(carried, {&head_read, 1}, {}) ==
             BoundaryDecision::Skip);
     carried.add_read(head_read);
     TrackedRange probe_b{rng(b, 0, 64)};
@@ -4204,7 +4204,7 @@ TEST_CASE("boundary decision consumes the carried tracker (M2D-6)") {
     DependencyTracker carried;
     carried.add_write(rng(b, 0, 64));
     TrackedRange head_read{rng(b, 0, 64)};
-    REQUIRE(omarchy::boundary_decision(carried, {&head_read, 1}, {}, false) ==
+    REQUIRE(omarchy::boundary_decision(carried, {&head_read, 1}, {}) ==
             BoundaryDecision::Barrier);
     carried.clear();
     carried.add_read(head_read);
@@ -4214,9 +4214,7 @@ TEST_CASE("boundary decision consumes the carried tracker (M2D-6)") {
     CHECK(carried.needs_barrier({}, {&war_b, 1}));
   }
 
-  // T5: tracked_accesses() counts every add, resets on clear, and the
-  // budget crossing forces the boundary barrier even for disjoint head
-  // ranges.
+  // T5: tracked_accesses() counts every add and resets on clear.
   {
     DependencyTracker carried;
     CHECK(carried.tracked_accesses() == 0u);
@@ -4225,14 +4223,25 @@ TEST_CASE("boundary decision consumes the carried tracker (M2D-6)") {
     CHECK(carried.tracked_accesses() == 2u);
     carried.clear();
     CHECK(carried.tracked_accesses() == 0u);
-    for (uint32_t i = 0; i < omarchy::kBoundaryTrackerAccessBudget; ++i) {
-      carried.add_write(rng(b, i * 8, i * 8 + 8));
-    }
-    CHECK(carried.tracked_accesses() >= omarchy::kBoundaryTrackerAccessBudget);
-    TrackedRange disjoint{rng(c, 0, 64)};
-    CHECK(omarchy::boundary_decision(carried, {&disjoint, 1}, {}, true) ==
-          BoundaryDecision::Barrier);
-    CHECK(omarchy::boundary_decision(carried, {&disjoint, 1}, {}, false) ==
+  }
+
+  // T6: a tracker cleared at the submission boundary skips the head
+  // decision even when the head re-binds the same ranges on the same
+  // VkBuffer handle - the recycled-buffer case. Carried ranges can only
+  // alias recycled handles because the submission's in-order wait at
+  // ALL_COMMANDS already covers every real hazard the closed batch left
+  // behind, so dropping them cannot lose a true positive. This is the
+  // 9B decode ResNorm -> Word stall edge: a boundary-forced barrier on
+  // provably dead ranges, now impossible.
+  {
+    DependencyTracker carried;
+    carried.add_write(rng(b, 0, 64));
+    carried.clear();
+    TrackedRange head_read{rng(b, 0, 64)};
+    TrackedRange head_write{rng(b, 0, 64)};
+    CHECK(omarchy::boundary_decision(carried, {&head_read, 1}, {}) ==
+          BoundaryDecision::Skip);
+    CHECK(omarchy::boundary_decision(carried, {}, {&head_write, 1}) ==
           BoundaryDecision::Skip);
   }
 }
