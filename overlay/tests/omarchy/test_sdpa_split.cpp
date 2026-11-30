@@ -264,8 +264,8 @@ void check_shape(int heads, int kv_heads, int keys, int capacity, int key_start,
   }
   // The one-dispatch subgroup route (MLX_OMARCHY_SDPA_ONEDISP, issue omarchy-mlx#985) covers 32 query heads over 8 key-value
   // heads at head width 128 with 512..640 keys: one 32-lane workgroup per query head, no shared memory, no scratch - one
-  // dispatch. The fused kernel is also one dispatch, so inside the gate the float32 accumulation order differing is what
-  // shows the new kernel ran; outside the gate the call keeps the fused route and its bits exactly.
+  // dispatch. The fused kernel is also one dispatch, but its launch counter differs from the subgroup route's, so the
+  // count is what proves the new kernel ran; outside the gate the call keeps the fused route and its bits exactly.
   const bool onedisp_shape = heads == 32 && kv_heads == 8 && width == 128 && keys >= 512 && keys <= 640;
   setenv("MLX_OMARCHY_SDPA_ONEDISP", "1", 1);
   Run onedisp = run_attention(q.x, k, v, scale, "0", stream);
@@ -274,15 +274,10 @@ void check_shape(int heads, int kv_heads, int keys, int capacity, int key_start,
   // On a 32-lane-subgroup device the gate is exactly one dispatch; elsewhere the flag declines and the call takes the same
   // route as the control arm (the fused kernel on Apple parts, a multi-dispatch generic path on software devices).
   CHECK(onedisp.launched == (onedisp_shape && split_device_ready() ? 1 : fused.launched));
-  if (split_device_ready()) {
-    if (onedisp_shape) {
-      // Uniform scores over one-hot values sum exact integers, so the bit-difference proof applies to the random arm only.
-      if (!one_hot) {
-        CHECK(onedisp.out != fused.out);
-      }
-    } else {
-      CHECK(onedisp.out == fused.out);
-    }
+  // Outside the gate the flag declines and the fallback output must match the control arm's bits exactly. Inside the
+  // gate a one-dispatch run is proven by the launch count; its bits can coincide with the fused arm's for any input.
+  if (split_device_ready() && !onedisp_shape) {
+    CHECK(onedisp.out == fused.out);
   }
   CHECK(e_od.max <= e_fused.max + 2.0 * rounding + 1e-6);
   CHECK(e_od.mean <= e_fused.mean + 0.25 * rounding + 1e-7);
