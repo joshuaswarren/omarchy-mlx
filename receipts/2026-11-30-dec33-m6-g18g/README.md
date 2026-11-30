@@ -2,7 +2,7 @@
 
 Protocol: `tools/perf-grid/ctx-ab-405.py` on the M6 under the gpu lock,
 bare json filenames, one process per row, GPU profile trace beside each run.
-M6 boot pin: `48c5034a-bdf9-48ca-a3f5-b0f8d56b01f7` (the post-wAX chainload boot).
+M6 boot pin: `48c5034a-bdf9-48ca-a3f5-b0f8d56b01f7` (the chainload test boot).
 Wheel on the M6: `mlx 0.32.4.dev202611181701+83c` - the M6's installed venv is the
 Nov 18 build, NOT the Nov 27/30 production wheel the 16-inch rows used. These
 numbers are the G18G path's baseline on that older wheel; they are not comparable
