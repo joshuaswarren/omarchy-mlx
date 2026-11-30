@@ -1859,8 +1859,13 @@ inline uint32_t sdpa_online_rope_max_keys(
     if (head_dim == 256 && has_outgate) return 4096u;
     return 0u;
   }
-  if (device_name.find("G13G") != std::string::npos ||
-      device_name.find("G18G") != std::string::npos) {
+  // G13G (13-inch M1) is excluded: the fused kernel's direct k_cache
+  // write loses its write->read edge against the same-dispatch attention
+  // read there, corrupting sequential decode once the KV offset passes
+  // ~166 (issue omarchy-mlx#1365,
+  // receipts/2026-12-01-g13g-sdpa-online-rope.md). An explicit
+  // MLX_OMARCHY_SDPA_ONLINE_ROPE / _MAX_KEYS override still admits it.
+  if (device_name.find("G18G") != std::string::npos) {
     if (head_dim == 128) return 2304u;
     if (head_dim == 256 && has_outgate) return 4096u;
   }
