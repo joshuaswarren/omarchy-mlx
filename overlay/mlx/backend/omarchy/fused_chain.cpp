@@ -5803,6 +5803,11 @@ bool rope_norm_fold_enabled() {
 }
 
 bool gdn_inproj_ba_fold_enabled() {
+  // Measured negative on M2 Max G14C (DEC-03 ABBA, 2B, 2026-11): bit-exact
+  // ids and ~55 fewer dispatches/token, but -2.65% tok/s at ctx512 and
+  // -1.72% at ctx2048 -- the in-kernel a/b GEMVs on sg12/sg13 serialize
+  // against the wide GDN work where separate 1-WG QMVs overlapped. Stays
+  // opt-in until a subgroup assignment recovers it.
   return fused_chain_enabled() &&
       omarchy::env_str("MLX_OMARCHY_GDN_INPROJ_BA_FOLD") != nullptr &&
       env_flag("MLX_OMARCHY_GDN_INPROJ_BA_FOLD");
