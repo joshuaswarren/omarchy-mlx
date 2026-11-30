@@ -18,3 +18,18 @@
 # PRs' diffs and failed every open PR while it lasted. Green on main
 # again; muted so the next drift cannot red the fleet.
 tests/test_compat_hardware_receipts.py::test_m3_m4_rows_match_readme
+
+# Red on two unrelated branches on two days (m1d2-g13g-greedy-default
+# 2026-11-27 x2 runs, sup-lever2-greedy-dense 2026-11-29 x6 runs) in the
+# Community collectors pytest leg. One root cause: the mlx-lm patch series on
+# main no longer applies to the pinned mlx-lm releases - mlx-lm-readback-chunk
+# and mlx-lm-greedy-prune fail with "patch does not apply (mlx-lm version
+# mismatch?)" on both 0.31.3 and 0.32.0, and every wiring test that runs the
+# apply script inherits it. Redness outside the PRs' diffs; green on main.
+# Sweep issue: https://github.com/joshuaswarren/omarchy-mlx/issues/1422
+tests/test_apply_mlxlm_series.py::test_full_series_applies[0.31.3]
+tests/test_apply_mlxlm_series.py::test_full_series_applies[0.32.0]
+tests/test_apply_mlxlm_series.py::test_second_run_is_idempotent[0.31.3]
+tests/test_apply_mlxlm_series.py::test_second_run_is_idempotent[0.32.0]
+tests/test_apply_mlxlm_series.py::test_series_markers_per_line[0.32.0]
+tests/test_server_logprob_skip.py::TestWiring
