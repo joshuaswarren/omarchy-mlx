@@ -1,39 +1,821 @@
-diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
-index b91f9564e..e9b061968 100644
---- a/mlx_lm/generate.py
-+++ b/mlx_lm/generate.py
-@@ -24,7 +24,6 @@
- 
- import mlx.core as mx
- import mlx.nn as nn
--import numpy as np
- from mlx.utils import tree_reduce
- from transformers import PreTrainedTokenizer
- 
-@@ -37,7 +36,7 @@
-     make_prompt_cache,
-     trim_prompt_cache,
- )
--from .processors import load_processor
-+from .processors import load_image, load_processor
- from .sample_utils import LogitsProcessor, Sampler, greedy_sampler, make_sampler
- from .tokenizer_utils import TokenizerWrapper
- from .utils import (
-@@ -2176,9 +2175,7 @@ def main():
-         processor = load_processor(config)
-         if processor is None:
-             raise ValueError(f"The model {model_path} does not take images.")
--        from PIL import Image
--
--        images = [np.asarray(Image.open(f).convert("RGB")) for f in args.image]
-+        images = [load_image(processor, f) for f in args.image]
-         prompt, media_inputs = processor(prompt, images=images)
-     else:
-         media_inputs = {}
-
+diff --git a/mlx_lm/kernels/__init__.py b/mlx_lm/kernels/__init__.py
+new file mode 100644
+index 00000000..5b9e9cd
+--- /dev/null
++++ b/mlx_lm/kernels/__init__.py
+@@ -0,0 +1,3 @@
++# Copyright © 2026 Apple Inc.
++
++"""Fused Metal kernels that more than one model uses, one kernel per file."""
+diff --git a/mlx_lm/kernels/common.py b/mlx_lm/kernels/common.py
+new file mode 100644
+index 00000000..0f350a1
+--- /dev/null
++++ b/mlx_lm/kernels/common.py
+@@ -0,0 +1,41 @@
++# Copyright © 2026 Apple Inc.
++
++"""Helpers that the kernels share."""
++
++from functools import lru_cache
++
++import mlx.core as mx
++
++__all__ = [
++    "BLOCK_SUM_HEADER",
++    "row_threads",
++    "scalar",
++]
++
++# A sum over all threads of a threadgroup of TG threads.
++BLOCK_SUM_HEADER = """
++template <int TG>
++inline float block_sum(float v, threadgroup float* buf, uint lane, uint sg) {
++    v = simd_sum(v);
++    if (TG > 32) {
++        if (lane == 0) {
++            buf[sg] = v;
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        v = simd_sum(lane < TG / 32 ? buf[lane] : 0.0f);
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++    return v;
++}
++"""
++
++
++@lru_cache
++def scalar(value: float, dtype: mx.Dtype = mx.float32) -> mx.array:
++    """A cached 0-d array, which a kernel gets as a constant."""
++    return mx.array(value, dtype=dtype)
++
++
++def row_threads(dim: int) -> int:
++    """Threads for a threadgroup that handles one row of dim values."""
++    return min(1024, max(32, dim // 8 // 32 * 32))
+diff --git a/mlx_lm/kernels/bitlinear.py b/mlx_lm/kernels/bitlinear.py
+new file mode 100644
+index 00000000..a3c3cad
+--- /dev/null
++++ b/mlx_lm/kernels/bitlinear.py
+@@ -0,0 +1,106 @@
++# Copyright © 2025 Apple Inc.
++
++"""BitNet's ternary matmul Metal kernel."""
++
++import mlx.core as mx
++
++__all__ = [
++    "bitlinear_matmul",
++    "make_bitlinear_kernel",
++]
++
++
++def make_bitlinear_kernel():
++    """
++    Custom Metal kernel that performs matrix multiplication directly on
++    packed weights and scales the output. This eliminates the need to
++    store unpacked weights in memory.
++    """
++    source = """
++    constexpr int M = 4;
++    constexpr int BLOCK = 32;
++
++    uint tid = thread_position_in_grid.y;
++    uint in_offset = thread_position_in_grid.x;
++
++    uint batch_idx = tid / (out_features / 4);
++    uint row_idx = tid % (out_features / 4);
++
++    float sum[4] = {0.0};
++
++    for (uint i = in_offset * M; i < in_features; i += BLOCK * M) {
++        float v[M];
++        for (int j=0; j<M; j++) {
++            v[j] = x[batch_idx * in_features + i + j];
++        }
++
++        for (int j=0; j<M; j++) {
++            uint8_t w = packed_weights[row_idx * in_features + i + j];
++            sum[0] += v[j] * ((w & 3) - 1);
++            sum[1] += v[j] * (((w >> 2) & 3) - 1);
++            sum[2] += v[j] * (((w >> 4) & 3) - 1);
++            sum[3] += v[j] * (((w >> 6) & 3) - 1);
++        }
++    }
++
++    for (int j=0; j<4; j++) {
++        sum[j] = simd_sum(sum[j]);
++    }
++
++    // Apply weight scaling by diving them or multiplying them
++    if (in_offset == 0) {
++        float scale = invert_weight_scales ? 1 / weight_scale[0] : weight_scale[0];
++        for (int i=0; i<4; i++) {
++            out[batch_idx * out_features + row_idx + i * (out_features/4)] = static_cast<T>(sum[i] * scale);
++        }
++    }
++    """
++
++    return mx.fast.metal_kernel(
++        name="bitlinear_matmul",
++        input_names=["x", "packed_weights", "weight_scale"],
++        output_names=["out"],
++        source=source,
++    )
++
++
++_bitlinear_kernel = make_bitlinear_kernel()
++
++
++def bitlinear_matmul(
++    x: mx.array,
++    packed_weights: mx.array,
++    weight_scale: mx.array,
++    *,
++    out_features: int,
++    invert_weight_scales: bool,
++) -> mx.array:
++    """x times the ternary weights, packed four to a byte."""
++    original_shape = x.shape
++    if len(original_shape) > 2:
++        x = x.reshape(-1, original_shape[-1])
++    total_batch_elements, in_features = x.shape
++
++    dtype = weight_scale.dtype
++    assert x.dtype == dtype, "Wrong type for input."
++    out = _bitlinear_kernel(
++        inputs=[
++            x,
++            packed_weights,
++            weight_scale,
++        ],
++        template=[
++            ("T", dtype),
++            ("invert_weight_scales", invert_weight_scales),
++            ("in_features", in_features),
++            ("out_features", out_features),
++        ],
++        grid=(32, total_batch_elements * out_features // 4, 1),
++        threadgroup=(32, 1, 1),  # SIMD width is 32 threads
++        output_shapes=[(total_batch_elements, out_features)],
++        output_dtypes=[dtype],
++    )[0]
++
++    if len(original_shape) > 2:
++        out = out.reshape(*original_shape[:-1], out_features)
++    return out
+diff --git a/mlx_lm/kernels/expert_routing.py b/mlx_lm/kernels/expert_routing.py
+new file mode 100644
+index 00000000..9a2d891
+--- /dev/null
++++ b/mlx_lm/kernels/expert_routing.py
+@@ -0,0 +1,102 @@
++# Copyright © 2026 Apple Inc.
++
++"""The routing after the router matmul, in one kernel."""
++
++import mlx.core as mx
++
++from mlx_lm.kernels.common import scalar
++
++__all__ = [
++    "expert_routing",
++]
++
++_ROUTING_SOURCE = """
++    constexpr int R = (E + 31) / 32;
++    uint token = thread_position_in_grid.x / 32;
++    uint lane = thread_index_in_simdgroup;
++    auto row = logits + size_t(token) * E;
++
++    float score[R];
++    float biased[R];
++    for (int i = 0; i < R; i++) {
++        int e = lane + 32 * i;
++        score[i] = 0.0f;
++        biased[i] = -INFINITY;
++        if (e < E) {
++            float x = row[e] * multiplier;
++            float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
++            score[i] = x < 0 ? y : 1.0f - y;
++            biased[i] = score[i] + bias[e];
++        }
++    }
++
++    float w[K];
++    for (int k = 0; k < K; k++) {
++        float best = -INFINITY;
++        int best_e = E;
++        for (int i = 0; i < R; i++) {
++            int e = lane + 32 * i;
++            if (biased[i] > best || (biased[i] == best && e < best_e)) {
++                best = biased[i];
++                best_e = e;
++            }
++        }
++        float top = simd_max(best);
++        int winner = simd_min(best == top ? best_e : E);
++        float s = 0.0f;
++        for (int i = 0; i < R; i++) {
++            if (lane + 32 * i == winner) {
++                s = score[i];
++                biased[i] = -INFINITY;
++            }
++        }
++        w[k] = simd_sum(s);
++        if (lane == 0) {
++            inds[size_t(token) * K + k] = winner;
++        }
++    }
++
++    float total = 0.0f;
++    for (int k = 0; k < K; k++) {
++        total = w[k] + total;
++    }
++    if (lane == 0) {
++        for (int k = 0; k < K; k++) {
++            weights[size_t(token) * K + k] = w[k] / (total + eps) * scale;
++        }
++    }
++"""
++
++_routing_kernel = mx.fast.metal_kernel(
++    name="expert_routing",
++    input_names=["logits", "bias", "multiplier", "eps", "scale"],
++    output_names=["inds", "weights"],
++    source=_ROUTING_SOURCE,
++)
++
++
++def expert_routing(
++    logits: mx.array,
++    expert_bias: mx.array,
++    *,
++    top_k: int,
++    multiplier: float,
++    score_eps: float,
++    route_scale: float,
++) -> list[mx.array]:
++    """The experts and their weights from the router logits, in one kernel."""
++    E = logits.shape[-1]
++    return _routing_kernel(
++        inputs=[
++            logits,
++            expert_bias,
++            scalar(multiplier),
++            scalar(score_eps),
++            scalar(route_scale),
++        ],
++        template=[("E", E), ("K", top_k)],
++        grid=(logits.size // E * 32, 1, 1),
++        threadgroup=(256, 1, 1),
++        output_shapes=[logits.shape[:-1] + (top_k,)] * 2,
++        output_dtypes=[mx.uint32, mx.float32],
++    )
+diff --git a/mlx_lm/layers/__init__.py b/mlx_lm/layers/__init__.py
+new file mode 100644
+index 00000000..d16c775
+--- /dev/null
++++ b/mlx_lm/layers/__init__.py
+@@ -0,0 +1,1 @@
++# Copyright © 2026 Apple Inc.
+diff --git a/mlx_lm/layers/common.py b/mlx_lm/layers/common.py
+new file mode 100644
+index 00000000..ac9666f
+--- /dev/null
++++ b/mlx_lm/layers/common.py
+@@ -0,0 +1,205 @@
++# Copyright © 2025 Apple Inc.
++
++from functools import partial
++
++import mlx.core as mx
++import mlx.nn as nn
++from mlx.utils import tree_flatten, tree_unflatten
++
++from mlx_lm.kernels.bitlinear import bitlinear_matmul
++
++__all__ = [
++    "BitLinear",
++    "SwiGLU",
++    "SwigluOAI",
++    "XieLU",
++    "ZeroCenteredRMSNorm",
++    "bitnet_quantize",
++    "precise_swiglu",
++    "splice",
++    "swiglu",
++    "swiglu_oai",
++    "xielu",
++]
++
++
++@partial(mx.compile, shapeless=True)
++def swiglu(gate, x):
++    return nn.silu(gate) * x
++
++
++@partial(mx.compile, shapeless=True)
++def precise_swiglu(h, gate, x):
++    gate = nn.silu(gate.astype(mx.float32))
++    x = x.astype(mx.float32)
++    return (gate * x).astype(h.dtype)
++
++
++@partial(mx.compile, shapeless=True)
++def swiglu_oai(
++    gate: mx.array, x: mx.array, alpha: float = 1.702, limit: float = 7.0
++) -> mx.array:
++    # GPT-OSS variant: clip the gate from above only, and add 1 to the linear part.
++    gate = mx.minimum(gate, limit)
++    x = mx.clip(x, -limit, limit)
++    return (x + 1.0) * (gate * mx.sigmoid(alpha * gate))
++
++
++class SwigluOAI(nn.Module):
++    def __init__(self, alpha: float = 1.702, limit: float = 7.0):
++        super().__init__()
++        self._alpha = alpha
++        self._limit = limit
++
++    def __call__(self, x: mx.array, gate: mx.array) -> mx.array:
++        return swiglu_oai(gate, x, alpha=self._alpha, limit=self._limit)
++
++
++@partial(mx.compile, shapeless=True)
++def xielu(x, alpha_p, alpha_n, beta, eps):
++    alpha_p = nn.softplus(alpha_p)
++    alpha_n = beta + nn.softplus(alpha_n)
++    return mx.where(
++        x > 0,
++        alpha_p * mx.square(x) + beta * x,
++        (mx.expm1(mx.minimum(x, eps)) - x) * alpha_n + beta * x,
++    )
++
++
++class XieLU(nn.Module):
++    def __init__(
++        self,
++        alpha_p_init=0.8,
++        alpha_n_init=0.8,
++        beta=0.5,
++        eps=-1e-6,
++    ):
++        super().__init__()
++        alpha_p_tensor = mx.array(alpha_p_init)
++        alpha_n_tensor = mx.array(alpha_n_init - beta)
++        self.alpha_p = mx.log(mx.exp(alpha_p_tensor) - 1)
++        self.alpha_n = mx.log(mx.exp(alpha_n_tensor) - 1)
++
++        self.beta = mx.array(beta)
++        self.eps = mx.array(eps)
++
++    def __call__(self, x: mx.array) -> mx.array:
++        return xielu(x, self.alpha_p, self.alpha_n, self.beta, self.eps)
++
++
++class SwiGLU(nn.Module):
++    def __init__(self):
++        super().__init__()
++
++    def __call__(self, x, gate):
++        return swiglu(gate, x)
++
++
++class ZeroCenteredRMSNorm(nn.Module):
++    """RMSNorm with a zero-centred weight: it scales by ``1 + weight``.
++
++    The weight starts at zero, so a new norm is a plain RMSNorm. Only the
++    weight is centred, not the input; centring the input is LayerNorm.
++    """
++
++    def __init__(self, dims: int, *, eps: float):
++        super().__init__()
++        self.weight = mx.zeros((dims,))
++        self.eps = eps
++
++    def _extra_repr(self) -> str:
++        return f"{self.weight.shape[0]}, eps={self.eps}"
++
++    def __call__(self, x: mx.array) -> mx.array:
++        return mx.fast.rms_norm(x, 1.0 + self.weight, self.eps)
++
++
++def bitnet_quantize(model, quantization_config: dict):
++    quantize_layers = []
++    modules_to_not_convert = quantization_config.get("modules_to_not_convert", [])
++    invert_weight_scales = (
++        quantization_config.get("linear_class", "") != "autobitlinear"
++    )
++
++    for name, module in tree_flatten(model.leaf_modules(), is_leaf=nn.Module.is_module):
++
++        # Replace nn.Linear layers, but skip any layer from the `modules_to_not_convert` list
++        if name not in modules_to_not_convert and isinstance(module, nn.Linear):
++            old_weight = module.weight
++            out_features, in_features = old_weight.shape
++            bias = "bias" in module
++            new_layer = BitLinear(
++                in_features,
++                out_features,
++                bias=bias,
++                invert_weight_scales=invert_weight_scales,
++            )
++            quantize_layers.append((name, new_layer))
++    if len(quantize_layers) > 0:
++        model.update_modules(tree_unflatten(quantize_layers))
++    return model
++
++
++class BitLinear(nn.Module):
++    """
++    BitLinear module with memory-efficient weight handling.
++    """
++
++    def __init__(
++        self,
++        in_features,
++        out_features,
++        bias=True,
++        invert_weight_scales=False,
++    ):
++        super().__init__()
++        self.in_features = in_features
++        self.out_features = out_features
++        # Calculate packed dimensions - the first dimension gets packed 4:1
++        # The weights are ternary so can be represented with 2 bits, and they
++        # are packed in uint8 tensors, hence the number of values per item is 4
++        packed_out_features = (out_features + 3) // 4
++        self.weight = mx.zeros((packed_out_features, in_features), dtype=mx.uint8)
++
++        self.invert_weight_scales = invert_weight_scales
++        self.weight_scale = mx.array([1.0])
++
++        if bias:
++            self.bias = mx.zeros((out_features,))
++        else:
++            self.bias = None
++
++    def execute_matmul_kernel(self, x, packed_weights):
++        return bitlinear_matmul(
++            x,
++            packed_weights,
++            self.weight_scale,
++            out_features=self.out_features,
++            invert_weight_scales=self.invert_weight_scales,
++        )
++
++    def __call__(self, x):
++        y = self.execute_matmul_kernel(x, self.weight)
++
++        if self.bias is not None:
++            y = mx.add(y, self.bias)
++        return y
++
++
++def splice(
++    embeddings: mx.array,
++    inputs: mx.array,
++    *,
++    rows: mx.array,
++    token_id: int,
++) -> mx.array:
++    """The embeddings with the rows, in order, at the token_id positions of inputs."""
++    # A shape check only, so no host sync.
++    if rows.shape[0] == 0:
++        return embeddings
++    mask = inputs == token_id
++    # The row of each masked token: the number of masked tokens before it.
++    idx = mx.cumsum(mask.flatten()).reshape(mask.shape) - 1
++    idx = mx.clip(idx, 0, rows.shape[0] - 1)
++    selected = rows[idx].astype(embeddings.dtype)
++    return mx.where(mask[..., None], selected, embeddings)
+diff --git a/mlx_lm/layers/distributed.py b/mlx_lm/layers/distributed.py
+new file mode 100644
+index 00000000..b981c2c
+--- /dev/null
++++ b/mlx_lm/layers/distributed.py
+@@ -0,0 +1,54 @@
++# Copyright © 2025 Apple Inc.
++
++import mlx.core as mx
++
++__all__ = [
++    "PipelineMixin",
++    "gather_last_axis",
++]
++
++
++def gather_last_axis(x: mx.array, group: mx.distributed.Group) -> mx.array:
++    """Gather the last axis of ``x``, which is split across ``group``."""
++    n, size = group.size(), x.shape[-1]
++    parts = mx.distributed.all_gather(x.reshape(-1, size), group=group)
++    # (ranks * rows, size) to (rows, ranks * size), in rank order.
++    parts = parts.reshape(n, -1, size).transpose(1, 0, 2)
++    return parts.reshape(*x.shape[:-1], n * size)
++
++
++class PipelineMixin:
++    def __init__(self):
++        super().__init__()
++        self.pipeline_rank = 0
++        self.pipeline_size = 1
++        self.start_idx = 0
++        self.end_idx = None
++
++    @property
++    def pipeline_layers(self):
++        return self.layers[self.start_idx : self.end_idx]
++
++    def pipeline(self, group, split=None):
++        # Split layers in reverse so rank=0 gets the last layers and
++        # rank=pipeline_size-1 gets the first
++        self.pipeline_rank = group.rank()
++        self.pipeline_size = group.size()
++        if split is None:
++            # Even split; the low ranks get the extra layers.
++            base, extra = divmod(len(self.layers), self.pipeline_size)
++            split = [base + (1 if r < extra else 0) for r in range(self.pipeline_size)]
++        if len(split) != self.pipeline_size:
++            raise ValueError(
++                f"split has {len(split)} entries for group size {self.pipeline_size}"
++            )
++        if any(s <= 0 for s in split) or sum(split) != len(self.layers):
++            raise ValueError(
++                f"split {split} must be positive and sum to {len(self.layers)} layers"
++            )
++        # Rank r runs the layers after the layers of ranks r+1 ... size-1.
++        self.start_idx = sum(split[self.pipeline_rank + 1 :])
++        self.end_idx = self.start_idx + split[self.pipeline_rank]
++        self.layers = self.layers[: self.end_idx]
++        # Keep the layer numbers the same for model loading
++        self.layers[: self.start_idx] = [None] * self.start_idx
+diff --git a/mlx_lm/layers/moe.py b/mlx_lm/layers/moe.py
+new file mode 100644
+index 00000000..0005505
+--- /dev/null
++++ b/mlx_lm/layers/moe.py
+@@ -0,0 +1,255 @@
++# Copyright © 2023 Apple Inc.
++
++import math
++
++import mlx.core as mx
++import mlx.nn as nn
++
++from mlx_lm.layers.common import SwiGLU
++
++__all__ = [
++    "QuantizedSwitchLinear",
++    "SwitchGLU",
++    "SwitchLinear",
++    "SwitchMLP",
++]
++
++
++def _gather_sort(x, indices):
++    *_, M = indices.shape
++    indices = indices.flatten()
++    order = mx.argsort(indices)
++    inv_order = mx.argsort(order)
++    return x.flatten(0, -3)[order // M], indices[order], inv_order
++
++
++def _scatter_unsort(x, inv_order, shape=None):
++    x = x[inv_order]
++    if shape is not None:
++        x = mx.unflatten(x, 0, shape)
++    return x
++
++
++def _quantize_experts(w, *, group_size, bits, mode):
++    """Quantize each expert with its own nvfp4 tensor scale."""
++    if mode != "nvfp4":
++        raise ValueError(f"A global scale needs 'nvfp4' mode, got '{mode}'.")
++    gs = mx.max(mx.abs(w), axis=(-2, -1)).astype(mx.float32)
++    qs = [
++        mx.quantize(w[e], group_size, bits, mode=mode, global_scale=gs[e])
++        for e in range(w.shape[0])
++    ]
++    return mx.stack([q for q, _ in qs]), mx.stack([s for _, s in qs]), gs
++
++
++class QuantizedSwitchLinear(nn.Module):
++    def __init__(
++        self,
++        input_dims: int,
++        output_dims: int,
++        num_experts: int,
++        bias: bool = True,
++        group_size: int = 64,
++        bits: int = 4,
++        mode: str = "affine",
++        global_scale: bool = False,
++    ):
++        super().__init__()
++
++        self.group_size = group_size
++        self.bits = bits
++        self.mode = mode
++
++        scale = math.sqrt(1 / input_dims)
++        weight = mx.random.uniform(
++            low=-scale,
++            high=scale,
++            shape=(num_experts, output_dims, input_dims),
++        )
++        self._quantize(weight, global_scale)
++        if bias:
++            self.bias = mx.zeros((num_experts, output_dims))
++        # Freeze this model's parameters
++        self.freeze()
++
++    def _quantize(self, weight, global_scale=False):
++        if global_scale:
++            self.weight, self.scales, self.global_scale = _quantize_experts(
++                weight, group_size=self.group_size, bits=self.bits, mode=self.mode
++            )
++            self.biases = None
++        else:
++            self.weight, self.scales, *biases = mx.quantize(
++                weight, self.group_size, self.bits, mode=self.mode
++            )
++            self.biases = biases[0] if biases else None
++            self.global_scale = None
++
++    @property
++    def input_dims(self):
++        return self.scales.shape[2] * self.group_size
++
++    @property
++    def output_dims(self):
++        return self.weight.shape[1]
++
++    @property
++    def num_experts(self):
++        return self.weight.shape[0]
++
++    def __call__(self, x, indices, sorted_indices=False):
++        x = mx.gather_qmm(
++            x,
++            self["weight"],
++            self["scales"],
++            self.get("biases"),
++            rhs_indices=indices,
++            transpose=True,
++            group_size=self.group_size,
++            bits=self.bits,
++            mode=self.mode,
++            global_scale=self.global_scale,
++            sorted_indices=sorted_indices,
++        )
++        if "bias" in self:
++            x = x + mx.expand_dims(self["bias"][indices], -2)
++        return x
++
++
++class SwitchLinear(nn.Module):
++    def __init__(
++        self, input_dims: int, output_dims: int, num_experts: int, bias: bool = True
++    ):
++        super().__init__()
++        scale = math.sqrt(1 / input_dims)
++        self.weight = mx.random.uniform(
++            low=-scale,
++            high=scale,
++            shape=(num_experts, output_dims, input_dims),
++        )
++
++        if bias:
++            self.bias = mx.zeros((num_experts, output_dims))
++
++    @property
++    def input_dims(self):
++        return self.weight.shape[2]
++
++    @property
++    def output_dims(self):
++        return self.weight.shape[1]
++
++    @property
++    def num_experts(self):
++        return self.weight.shape[0]
++
++    def __call__(self, x, indices, sorted_indices=False):
++        x = mx.gather_mm(
++            x,
++            self["weight"].swapaxes(-1, -2),
++            rhs_indices=indices,
++            sorted_indices=sorted_indices,
++        )
++        if "bias" in self:
++            x = x + mx.expand_dims(self["bias"][indices], -2)
++        return x
++
++    def to_quantized(
++        self,
++        group_size: int = 64,
++        bits: int = 4,
++        mode: str = "affine",
++        global_scale: bool = False,
++    ):
++        num_experts, output_dims, input_dims = self.weight.shape
++        ql = QuantizedSwitchLinear(
++            input_dims,
++            output_dims,
++            num_experts,
++            False,
++            group_size,
++            bits,
++            mode=mode,
++        )
++        ql._quantize(self.weight, global_scale)
++
++        if "bias" in self:
++            ql.bias = self.bias
++        return ql
++
++
++class SwitchGLU(nn.Module):
++    def __init__(
++        self,
++        input_dims: int,
++        hidden_dims: int,
++        num_experts: int,
++        activation=SwiGLU(),
++        bias: bool = False,
++    ):
++        super().__init__()
++
++        self.gate_proj = SwitchLinear(input_dims, hidden_dims, num_experts, bias=bias)
++        self.up_proj = SwitchLinear(input_dims, hidden_dims, num_experts, bias=bias)
++        self.down_proj = SwitchLinear(hidden_dims, input_dims, num_experts, bias=bias)
++        self.activation = activation
++
++    def __call__(self, x, indices) -> mx.array:
++        x = mx.expand_dims(x, (-2, -3))
++
++        # When we have many tokens, then sort them to make sure that the access
++        # of different experts is in order.
++        indices = mx.stop_gradient(indices)
++        do_sort = indices.size >= 64
++        idx = indices
++        inv_order = None
++        if do_sort:
++            x, idx, inv_order = _gather_sort(x, indices)
++        x_up = self.up_proj(x, idx, sorted_indices=do_sort)
++        x_gate = self.gate_proj(x, idx, sorted_indices=do_sort)
++        x = self.down_proj(
++            self.activation(x_up, x_gate),
++            idx,
++            sorted_indices=do_sort,
++        )
++
++        if do_sort:
++            x = _scatter_unsort(x, inv_order, indices.shape)
++
++        return x.squeeze(-2)
++
++
++class SwitchMLP(nn.Module):
++    def __init__(
++        self,
++        input_dims: int,
++        hidden_dims: int,
++        num_experts: int,
++        activation=nn.GELU(approx="precise"),
++        bias: bool = False,
++    ):
++        super().__init__()
++
++        self.fc1 = SwitchLinear(input_dims, hidden_dims, num_experts, bias=bias)
++        self.fc2 = SwitchLinear(hidden_dims, input_dims, num_experts, bias=bias)
++        self.activation = activation
++
++    def __call__(self, x, indices) -> mx.array:
++        x = mx.expand_dims(x, (-2, -3))
++
++        # When we have many tokens, then sort them to make sure that the access
++        # of different experts is in order.
++        indices = mx.stop_gradient(indices)
++        do_sort = indices.size >= 64
++        idx = indices
++        inv_order = None
++        if do_sort:
++            x, idx, inv_order = _gather_sort(x, indices)
++        x = self.fc1(x, idx, sorted_indices=do_sort)
++        x = self.activation(x)
++        x = self.fc2(x, idx, sorted_indices=do_sort)
++
++        if do_sort:
++            x = _scatter_unsort(x, inv_order, indices.shape)
++
++        return x.squeeze(-2)
 diff --git a/mlx_lm/models/inkling2/__init__.py b/mlx_lm/models/inkling2/__init__.py
 new file mode 100644
-index 000000000..2fdcd1673
+index 00000000..2fdcd16
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/__init__.py
 @@ -0,0 +1,14 @@
@@ -51,10 +833,9 @@ index 000000000..2fdcd1673
 +    "Model",
 +    "ModelArgs",
 +]
-
 diff --git a/mlx_lm/models/inkling2/checkpoint.py b/mlx_lm/models/inkling2/checkpoint.py
 new file mode 100644
-index 000000000..c73b8e265
+index 00000000..c73b8e2
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/checkpoint.py
 @@ -0,0 +1,118 @@
@@ -176,10 +957,9 @@ index 000000000..c73b8e265
 +        sanitized[f"{name}.global_scale"] = amax[name].astype(mx.float32) * scale
 +
 +    return sanitized
-
 diff --git a/mlx_lm/models/inkling2/config.py b/mlx_lm/models/inkling2/config.py
 new file mode 100644
-index 000000000..a82e69fe8
+index 00000000..a82e69f
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/config.py
 @@ -0,0 +1,82 @@
@@ -265,10 +1045,9 @@ index 000000000..a82e69fe8
 +        self.vision = None
 +        if self.vision_config:
 +            self.vision = VisionArgs.from_dict(self.vision_config)
-
 diff --git a/mlx_lm/models/inkling2/kernels.py b/mlx_lm/models/inkling2/kernels.py
 new file mode 100644
-index 000000000..6279769ae
+index 00000000..6279769
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/kernels.py
 @@ -0,0 +1,322 @@
@@ -594,10 +1373,313 @@ index 000000000..6279769ae
 +        output_shapes=[(B, L, Hq, D)],
 +        output_dtypes=[q.dtype],
 +    )[0]
-
+diff --git a/mlx_lm/models/inkling2/processor.py b/mlx_lm/models/inkling2/processor.py
+new file mode 100644
+index 00000000..b3db194
+--- /dev/null
++++ b/mlx_lm/models/inkling2/processor.py
+@@ -0,0 +1,88 @@
++# Copyright © 2026 Apple Inc.
++
++"""Image processor of Inkling 2."""
++
++import math
++from dataclasses import dataclass
++from typing import BinaryIO, ClassVar, Sequence
++
++import mlx.core as mx
++import numpy as np
++
++__all__ = [
++    "IMAGE_TOKEN",
++    "Processor",
++]
++
++IMAGE_TOKEN = "<|unused_200054|>"
++
++
++def _composite_alpha(rgba: np.ndarray) -> np.ndarray:
++    height, width, _ = rgba.shape
++    y, x = np.ogrid[:height, :width]
++    background = np.where((x // 8 + y // 8) % 2 == 0, 204, 153)[..., None]
++    rgb, alpha = rgba[..., :3].astype(np.int32), rgba[..., 3:].astype(np.int32)
++    blended = (rgb * alpha + background * (255 - alpha) + 127) // 255
++    return blended.astype(np.uint8)
++
++
++@dataclass(frozen=True)
++class Processor:
++    image_token: ClassVar[str] = IMAGE_TOKEN
++
++    block_size: int = 40
++    image_mean: tuple[float, float, float] = (0.5, 0.5, 0.5)
++    image_std: tuple[float, float, float] = (0.5, 0.5, 0.5)
++
++    @classmethod
++    def from_config(cls, config: dict) -> "Processor":
++        vision = config.get("vision_config")
++        if not vision:
++            raise ValueError("The model config has no vision_config.")
++        patch_size = vision.get("native_patch_size", 20)
++        merge_size = vision.get("adapter_merge_size", 2)
++        return cls(block_size=patch_size * merge_size)
++
++    def load_image(self, fp: str | BinaryIO) -> np.ndarray:
++        """A uint8 (H, W, 3) image. As the reference, transparent pixels are
++        put on a gray checkerboard."""
++        from PIL import Image
++
++        with Image.open(fp) as image:
++            if not image.has_transparency_data:
++                return np.asarray(image.convert("RGB"))
++            rgba = np.asarray(image.convert("RGBA"))
++        return _composite_alpha(rgba)
++
++    def preprocess_image(self, image: np.ndarray) -> tuple[mx.array, int]:
++        assert image.ndim == 3 and image.shape[-1] == 3, "Images must be (H, W, 3)."
++        assert image.dtype == np.uint8, "Images must be uint8."
++        height, width, _ = image.shape
++        rows = math.ceil(height / self.block_size)
++        cols = math.ceil(width / self.block_size)
++        # As the reference, the padding is -1 on the 0-255 scale.
++        x = np.full(
++            (rows * self.block_size, cols * self.block_size, 3), -1.0, np.float32
++        )
++        x[:height, :width] = image
++        mean = np.array(self.image_mean, dtype=np.float32)
++        std = np.array(self.image_std, dtype=np.float32)
++        x = (x * np.float32(1 / 255) - mean) / std
++        return mx.array(x.transpose(2, 0, 1)), rows * cols
++
++    def __call__(
++        self, text: str, *, images: Sequence[np.ndarray]
++    ) -> tuple[str, dict[str, list[mx.array]]]:
++        parts = text.split(IMAGE_TOKEN)
++        if len(parts) - 1 != len(images):
++            raise ValueError(
++                f"The text has {len(parts) - 1} {IMAGE_TOKEN} "
++                f"for {len(images)} images."
++            )
++        pixel_values = []
++        expanded = [parts[0]]
++        for image, part in zip(images, parts[1:], strict=True):
++            pixels, num_tokens = self.preprocess_image(image)
++            expanded += [IMAGE_TOKEN * num_tokens, part]
++            pixel_values.append(pixels)
++        return "".join(expanded), {"pixel_values": pixel_values}
+diff --git a/mlx_lm/models/inkling2/vision.py b/mlx_lm/models/inkling2/vision.py
+new file mode 100644
+index 00000000..a4b4617
+--- /dev/null
++++ b/mlx_lm/models/inkling2/vision.py
+@@ -0,0 +1,204 @@
++# Copyright © 2026 Apple Inc.
++
++import mlx.core as mx
++from mlx import nn
++
++from mlx_lm.models.inkling2.config import VisionArgs
++
++__all__ = [
++    "VisionAttention",
++    "VisionEmbeddings",
++    "VisionEncoderLayer",
++    "VisionMLP",
++    "VisionMerger",
++    "VisionModel",
++    "VisionRotaryEmbedding",
++]
++
++
++def _precise_gelu(x: mx.array) -> mx.array:
++    return nn.gelu(x.astype(mx.float32)).astype(x.dtype)
++
++
++def _grid_positions(grid_h: int, grid_w: int, merge: int) -> tuple[mx.array, mx.array]:
++    i = mx.arange(grid_h * grid_w)
++    blocks_w = grid_w // merge
++    row = i // (merge * merge * blocks_w) * merge + i // merge % merge
++    col = i // (merge * merge) % blocks_w * merge + i % merge
++    return row, col
++
++
++def _bilinear_taps(index: mx.array, size: int, side: int) -> tuple[mx.array, mx.array]:
++    src = (index.astype(mx.float32) + 0.5) * side / size - 0.5
++    taps = mx.floor(src)[:, None] + mx.arange(2)
++    weights = mx.maximum(1.0 - mx.abs(src[:, None] - taps), 0.0)
++    return mx.clip(taps, 0, side - 1).astype(mx.int32), weights
++
++
++class VisionEmbeddings(nn.Module):
++    def __init__(self, args: VisionArgs):
++        super().__init__()
++        self.merge_size = args.adapter_merge_size
++        self.grid_size = args.posemb_grid_size
++        patch_dims = args.num_channels * args.native_patch_size**2
++        self.patch_embedding = nn.Linear(patch_dims, args.hidden_size, bias=False)
++        self.position_embedding = nn.Embedding(
++            args.posemb_grid_size**2, args.hidden_size
++        )
++        self.class_embedding = mx.zeros((args.hidden_size,))
++        self.cls_position_embedding = mx.zeros((args.hidden_size,))
++
++    def __call__(self, pixel_values: mx.array, grid_h: int, grid_w: int) -> mx.array:
++        patch_embeddings = self.patch_embedding(pixel_values)
++
++        side = self.grid_size
++        row, col = _grid_positions(grid_h, grid_w, self.merge_size)
++        row_taps, row_weights = _bilinear_taps(row, grid_h, side)
++        col_taps, col_weights = _bilinear_taps(col, grid_w, side)
++        interp_indices = row_taps[:, :, None] * side + col_taps[:, None, :]
++        interp_weights = row_weights[:, :, None] * col_weights[:, None, :]
++        position_embeddings = self.position_embedding(interp_indices.reshape(-1, 4))
++        position_embeddings = position_embeddings.astype(mx.float32)
++        position_embeddings = position_embeddings * interp_weights.reshape(-1, 4, 1)
++        patch_embeddings = patch_embeddings + position_embeddings.sum(axis=1).astype(
++            patch_embeddings.dtype
++        )
++
++        cls_embedding = self.class_embedding + self.cls_position_embedding
++        cls_embedding = cls_embedding.astype(patch_embeddings.dtype)
++        return mx.concatenate([cls_embedding[None], patch_embeddings])
++
++
++class VisionRotaryEmbedding(nn.Module):
++    def __init__(self, args: VisionArgs):
++        super().__init__()
++        dims = args.head_dim // 2
++        self._inv_freq = 1.0 / (
++            args.rope_theta ** (mx.arange(0, dims, 2, dtype=mx.float32) / dims)
++        )
++
++    def __call__(self, row: mx.array, col: mx.array) -> tuple[mx.array, mx.array]:
++        freqs_h = row[:, None].astype(mx.float32) * self._inv_freq
++        freqs_w = col[:, None].astype(mx.float32) * self._inv_freq
++        freqs = mx.repeat(mx.concatenate([freqs_w, freqs_h], axis=-1), 2, axis=-1)
++        return mx.cos(freqs), mx.sin(freqs)
++
++
++def _apply_rotary_pos_emb_vision(
++    hidden_states: mx.array, cos: mx.array, sin: mx.array
++) -> mx.array:
++    states = hidden_states.astype(mx.float32)
++    pairs = states.reshape(*states.shape[:-1], -1, 2)
++    rotated = mx.stack([-pairs[..., 1], pairs[..., 0]], axis=-1).reshape(states.shape)
++    return (states * cos + rotated * sin).astype(hidden_states.dtype)
++
++
++class VisionAttention(nn.Module):
++    def __init__(self, args: VisionArgs):
++        super().__init__()
++        dims = args.hidden_size
++        self.num_heads = args.num_attention_heads
++        self.scaling = args.head_dim**-0.5
++        self.q_proj = nn.Linear(dims, dims)
++        self.k_proj = nn.Linear(dims, dims)
++        self.v_proj = nn.Linear(dims, dims)
++        self.out_proj = nn.Linear(dims, dims)
++
++    def __call__(
++        self, hidden_states: mx.array, cos: mx.array, sin: mx.array
++    ) -> mx.array:
++        N = hidden_states.shape[0]
++        shape = (N, self.num_heads, -1)
++        cos, sin = cos[:, None], sin[:, None]
++        query_states = self.q_proj(hidden_states).reshape(shape)
++        key_states = self.k_proj(hidden_states).reshape(shape)
++        value_states = self.v_proj(hidden_states).reshape(shape)
++        query_states = _apply_rotary_pos_emb_vision(query_states, cos, sin)
++        key_states = _apply_rotary_pos_emb_vision(key_states, cos, sin)
++        query_states, key_states, value_states = (
++            states.transpose(1, 0, 2)[None]
++            for states in (query_states, key_states, value_states)
++        )
++        attn_output = mx.fast.scaled_dot_product_attention(
++            query_states, key_states, value_states, scale=self.scaling
++        )
++        attn_output = attn_output[0].transpose(1, 0, 2).reshape(N, -1)
++        return self.out_proj(attn_output)
++
++
++class VisionMLP(nn.Module):
++    def __init__(self, args: VisionArgs):
++        super().__init__()
++        self.fc1 = nn.Linear(args.hidden_size, args.intermediate_size)
++        self.fc2 = nn.Linear(args.intermediate_size, args.hidden_size)
++
++    def __call__(self, hidden_states: mx.array) -> mx.array:
++        return self.fc2(_precise_gelu(self.fc1(hidden_states)))
++
++
++class VisionEncoderLayer(nn.Module):
++    def __init__(self, args: VisionArgs):
++        super().__init__()
++        dims, eps = args.hidden_size, args.layer_norm_eps
++        self.self_attn = VisionAttention(args)
++        self.mlp = VisionMLP(args)
++        self.layernorm_before = nn.LayerNorm(dims, eps=eps)
++        self.layernorm_after = nn.LayerNorm(dims, eps=eps)
++        self.lambda_1 = mx.ones((dims,))
++        self.lambda_2 = mx.ones((dims,))
++
++    def __call__(
++        self, hidden_states: mx.array, cos: mx.array, sin: mx.array
++    ) -> mx.array:
++        residual = hidden_states
++        hidden_states = self.self_attn(self.layernorm_before(hidden_states), cos, sin)
++        hidden_states = residual + self.lambda_1 * hidden_states
++        residual = hidden_states
++        hidden_states = self.mlp(self.layernorm_after(hidden_states))
++        return residual + self.lambda_2 * hidden_states
++
++
++class VisionMerger(nn.Module):
++    def __init__(self, args: VisionArgs, text_hidden_size: int):
++        super().__init__()
++        dims = args.adapter_merge_size**2 * args.hidden_size
++        hidden, bias = args.projection_hidden_dim, args.projector_bias
++        self.linear_1 = nn.Linear(dims, hidden, bias=bias)
++        self.linear_2 = nn.Linear(hidden, text_hidden_size, bias=bias)
++
++    def __call__(self, image_features: mx.array) -> mx.array:
++        return self.linear_2(_precise_gelu(self.linear_1(image_features)))
++
++
++class VisionModel(nn.Module):
++    def __init__(self, args: VisionArgs, text_hidden_size: int):
++        super().__init__()
++        self.args = args
++        self.embeddings = VisionEmbeddings(args)
++        self.pre_layernorm = nn.LayerNorm(args.hidden_size, eps=args.layer_norm_eps)
++        self.rotary_emb = VisionRotaryEmbedding(args)
++        self.layers = [VisionEncoderLayer(args) for _ in range(args.num_hidden_layers)]
++        self.merger = VisionMerger(args, text_hidden_size)
++
++    def __call__(self, pixel_values: mx.array) -> mx.array:
++        C, H, W = pixel_values.shape
++        p, m = self.args.native_patch_size, self.args.adapter_merge_size
++        if H % (p * m) or W % (p * m):
++            raise ValueError(f"Image size {H}x{W} is not a multiple of {p * m}.")
++        rows, cols = H // (p * m), W // (p * m)
++        patches = pixel_values.transpose(1, 2, 0).reshape(rows, m, p, cols, m, p, C)
++        # The merge blocks in raster order, then the patches of each block.
++        patches = patches.transpose(0, 3, 1, 4, 2, 5, 6).reshape(-1, p * p * C)
++        dtype = self.embeddings.patch_embedding.weight.dtype
++        hidden_states = self.embeddings(patches.astype(dtype), rows * m, cols * m)
++        hidden_states = self.pre_layernorm(hidden_states)
++
++        row, col = _grid_positions(rows * m, cols * m, m)
++        zero = mx.zeros((1,), dtype=row.dtype)
++        cos, sin = self.rotary_emb(
++            mx.concatenate([zero, row + 1]), mx.concatenate([zero, col + 1])
++        )
++        for layer in self.layers:
++            hidden_states = layer(hidden_states, cos, sin)
++        patch_states = hidden_states[1:].reshape(rows * cols, -1)
++        return self.merger(patch_states)
 diff --git a/mlx_lm/models/inkling2/layers.py b/mlx_lm/models/inkling2/layers.py
 new file mode 100644
-index 000000000..90fb75473
+index 00000000..90fb754
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/layers.py
 @@ -0,0 +1,746 @@
@@ -1347,13 +2429,12 @@ index 000000000..90fb75473
 +            conv_states=conv_states,
 +            conv_mask=conv_mask,
 +        )
-
 diff --git a/mlx_lm/models/inkling2/model.py b/mlx_lm/models/inkling2/model.py
 new file mode 100644
-index 000000000..f860c2c8c
+index 00000000..eaf9e00
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/model.py
-@@ -0,0 +1,338 @@
+@@ -0,0 +1,368 @@
 +# Copyright © 2026 Apple Inc.
 +
 +from typing import Any, Callable
@@ -1377,7 +2458,37 @@ index 000000000..f860c2c8c
 +    unweighted_rms_norm,
 +)
 +from mlx_lm.models.inkling2.vision import VisionModel
-+from mlx_lm.models.muse_spark.model import shard_experts_inplace
++
++# Vendored from mlx_lm.models.muse_spark.model: inlining keeps this package
++# loadable where the muse_spark package is absent.
++_MAX_COPY_ELEMENTS = 1 << 31
++
++
++def shard_experts_inplace(
++    module: nn.Module, sharding: str, group: mx.distributed.Group
++) -> None:
++    N, r = group.size(), group.rank()
++    updates = {}
++    for name, w in module.parameters().items():
++        if not isinstance(w, mx.array):
++            continue
++        if w.ndim < 3:
++            # we don't shard scales for the nvfp4 weights
++            continue
++        axis = w.ndim - 2 if sharding == "all-to-sharded" else w.ndim - 1
++        n = w.shape[axis] // N
++        lo, hi = r * n, (r + 1) * n
++        per_expert = w.size // w.shape[0]
++        step = max(1, _MAX_COPY_ELEMENTS // (2 * per_expert))
++        parts = []
++        for i in range(0, w.shape[0], step):
++            chunk = w[i : i + step]
++            chunk = chunk[:, lo:hi] if axis == 1 else chunk[..., lo:hi]
++            chunk = mx.contiguous(chunk)
++            mx.eval(chunk)
++            parts.append(chunk)
++        updates[name] = mx.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
++    module.update(updates)
 +
 +__all__ = [
 +    "Inkling2Model",
@@ -1692,369 +2803,19 @@ index 000000000..f860c2c8c
 +            )
 +            for layer in self.model.language_model.layer_visits
 +        ]
-
-diff --git a/mlx_lm/models/inkling2/processor.py b/mlx_lm/models/inkling2/processor.py
-new file mode 100644
-index 000000000..b3db194ca
---- /dev/null
-+++ b/mlx_lm/models/inkling2/processor.py
-@@ -0,0 +1,88 @@
-+# Copyright © 2026 Apple Inc.
-+
-+"""Image processor of Inkling 2."""
-+
-+import math
-+from dataclasses import dataclass
-+from typing import BinaryIO, ClassVar, Sequence
-+
-+import mlx.core as mx
-+import numpy as np
-+
-+__all__ = [
-+    "IMAGE_TOKEN",
-+    "Processor",
-+]
-+
-+IMAGE_TOKEN = "<|unused_200054|>"
-+
-+
-+def _composite_alpha(rgba: np.ndarray) -> np.ndarray:
-+    height, width, _ = rgba.shape
-+    y, x = np.ogrid[:height, :width]
-+    background = np.where((x // 8 + y // 8) % 2 == 0, 204, 153)[..., None]
-+    rgb, alpha = rgba[..., :3].astype(np.int32), rgba[..., 3:].astype(np.int32)
-+    blended = (rgb * alpha + background * (255 - alpha) + 127) // 255
-+    return blended.astype(np.uint8)
-+
-+
-+@dataclass(frozen=True)
-+class Processor:
-+    image_token: ClassVar[str] = IMAGE_TOKEN
-+
-+    block_size: int = 40
-+    image_mean: tuple[float, float, float] = (0.5, 0.5, 0.5)
-+    image_std: tuple[float, float, float] = (0.5, 0.5, 0.5)
-+
-+    @classmethod
-+    def from_config(cls, config: dict) -> "Processor":
-+        vision = config.get("vision_config")
-+        if not vision:
-+            raise ValueError("The model config has no vision_config.")
-+        patch_size = vision.get("native_patch_size", 20)
-+        merge_size = vision.get("adapter_merge_size", 2)
-+        return cls(block_size=patch_size * merge_size)
-+
-+    def load_image(self, fp: str | BinaryIO) -> np.ndarray:
-+        """A uint8 (H, W, 3) image. As the reference, transparent pixels are
-+        put on a gray checkerboard."""
-+        from PIL import Image
-+
-+        with Image.open(fp) as image:
-+            if not image.has_transparency_data:
-+                return np.asarray(image.convert("RGB"))
-+            rgba = np.asarray(image.convert("RGBA"))
-+        return _composite_alpha(rgba)
-+
-+    def preprocess_image(self, image: np.ndarray) -> tuple[mx.array, int]:
-+        assert image.ndim == 3 and image.shape[-1] == 3, "Images must be (H, W, 3)."
-+        assert image.dtype == np.uint8, "Images must be uint8."
-+        height, width, _ = image.shape
-+        rows = math.ceil(height / self.block_size)
-+        cols = math.ceil(width / self.block_size)
-+        # As the reference, the padding is -1 on the 0-255 scale.
-+        x = np.full(
-+            (rows * self.block_size, cols * self.block_size, 3), -1.0, np.float32
-+        )
-+        x[:height, :width] = image
-+        mean = np.array(self.image_mean, dtype=np.float32)
-+        std = np.array(self.image_std, dtype=np.float32)
-+        x = (x * np.float32(1 / 255) - mean) / std
-+        return mx.array(x.transpose(2, 0, 1)), rows * cols
-+
-+    def __call__(
-+        self, text: str, *, images: Sequence[np.ndarray]
-+    ) -> tuple[str, dict[str, list[mx.array]]]:
-+        parts = text.split(IMAGE_TOKEN)
-+        if len(parts) - 1 != len(images):
-+            raise ValueError(
-+                f"The text has {len(parts) - 1} {IMAGE_TOKEN} "
-+                f"for {len(images)} images."
-+            )
-+        pixel_values = []
-+        expanded = [parts[0]]
-+        for image, part in zip(images, parts[1:], strict=True):
-+            pixels, num_tokens = self.preprocess_image(image)
-+            expanded += [IMAGE_TOKEN * num_tokens, part]
-+            pixel_values.append(pixels)
-+        return "".join(expanded), {"pixel_values": pixel_values}
-
-diff --git a/mlx_lm/models/inkling2/vision.py b/mlx_lm/models/inkling2/vision.py
-new file mode 100644
-index 000000000..a4b4617a7
---- /dev/null
-+++ b/mlx_lm/models/inkling2/vision.py
-@@ -0,0 +1,204 @@
-+# Copyright © 2026 Apple Inc.
-+
-+import mlx.core as mx
-+from mlx import nn
-+
-+from mlx_lm.models.inkling2.config import VisionArgs
-+
-+__all__ = [
-+    "VisionAttention",
-+    "VisionEmbeddings",
-+    "VisionEncoderLayer",
-+    "VisionMLP",
-+    "VisionMerger",
-+    "VisionModel",
-+    "VisionRotaryEmbedding",
-+]
-+
-+
-+def _precise_gelu(x: mx.array) -> mx.array:
-+    return nn.gelu(x.astype(mx.float32)).astype(x.dtype)
-+
-+
-+def _grid_positions(grid_h: int, grid_w: int, merge: int) -> tuple[mx.array, mx.array]:
-+    i = mx.arange(grid_h * grid_w)
-+    blocks_w = grid_w // merge
-+    row = i // (merge * merge * blocks_w) * merge + i // merge % merge
-+    col = i // (merge * merge) % blocks_w * merge + i % merge
-+    return row, col
-+
-+
-+def _bilinear_taps(index: mx.array, size: int, side: int) -> tuple[mx.array, mx.array]:
-+    src = (index.astype(mx.float32) + 0.5) * side / size - 0.5
-+    taps = mx.floor(src)[:, None] + mx.arange(2)
-+    weights = mx.maximum(1.0 - mx.abs(src[:, None] - taps), 0.0)
-+    return mx.clip(taps, 0, side - 1).astype(mx.int32), weights
-+
-+
-+class VisionEmbeddings(nn.Module):
-+    def __init__(self, args: VisionArgs):
-+        super().__init__()
-+        self.merge_size = args.adapter_merge_size
-+        self.grid_size = args.posemb_grid_size
-+        patch_dims = args.num_channels * args.native_patch_size**2
-+        self.patch_embedding = nn.Linear(patch_dims, args.hidden_size, bias=False)
-+        self.position_embedding = nn.Embedding(
-+            args.posemb_grid_size**2, args.hidden_size
-+        )
-+        self.class_embedding = mx.zeros((args.hidden_size,))
-+        self.cls_position_embedding = mx.zeros((args.hidden_size,))
-+
-+    def __call__(self, pixel_values: mx.array, grid_h: int, grid_w: int) -> mx.array:
-+        patch_embeddings = self.patch_embedding(pixel_values)
-+
-+        side = self.grid_size
-+        row, col = _grid_positions(grid_h, grid_w, self.merge_size)
-+        row_taps, row_weights = _bilinear_taps(row, grid_h, side)
-+        col_taps, col_weights = _bilinear_taps(col, grid_w, side)
-+        interp_indices = row_taps[:, :, None] * side + col_taps[:, None, :]
-+        interp_weights = row_weights[:, :, None] * col_weights[:, None, :]
-+        position_embeddings = self.position_embedding(interp_indices.reshape(-1, 4))
-+        position_embeddings = position_embeddings.astype(mx.float32)
-+        position_embeddings = position_embeddings * interp_weights.reshape(-1, 4, 1)
-+        patch_embeddings = patch_embeddings + position_embeddings.sum(axis=1).astype(
-+            patch_embeddings.dtype
-+        )
-+
-+        cls_embedding = self.class_embedding + self.cls_position_embedding
-+        cls_embedding = cls_embedding.astype(patch_embeddings.dtype)
-+        return mx.concatenate([cls_embedding[None], patch_embeddings])
-+
-+
-+class VisionRotaryEmbedding(nn.Module):
-+    def __init__(self, args: VisionArgs):
-+        super().__init__()
-+        dims = args.head_dim // 2
-+        self._inv_freq = 1.0 / (
-+            args.rope_theta ** (mx.arange(0, dims, 2, dtype=mx.float32) / dims)
-+        )
-+
-+    def __call__(self, row: mx.array, col: mx.array) -> tuple[mx.array, mx.array]:
-+        freqs_h = row[:, None].astype(mx.float32) * self._inv_freq
-+        freqs_w = col[:, None].astype(mx.float32) * self._inv_freq
-+        freqs = mx.repeat(mx.concatenate([freqs_w, freqs_h], axis=-1), 2, axis=-1)
-+        return mx.cos(freqs), mx.sin(freqs)
-+
-+
-+def _apply_rotary_pos_emb_vision(
-+    hidden_states: mx.array, cos: mx.array, sin: mx.array
-+) -> mx.array:
-+    states = hidden_states.astype(mx.float32)
-+    pairs = states.reshape(*states.shape[:-1], -1, 2)
-+    rotated = mx.stack([-pairs[..., 1], pairs[..., 0]], axis=-1).reshape(states.shape)
-+    return (states * cos + rotated * sin).astype(hidden_states.dtype)
-+
-+
-+class VisionAttention(nn.Module):
-+    def __init__(self, args: VisionArgs):
-+        super().__init__()
-+        dims = args.hidden_size
-+        self.num_heads = args.num_attention_heads
-+        self.scaling = args.head_dim**-0.5
-+        self.q_proj = nn.Linear(dims, dims)
-+        self.k_proj = nn.Linear(dims, dims)
-+        self.v_proj = nn.Linear(dims, dims)
-+        self.out_proj = nn.Linear(dims, dims)
-+
-+    def __call__(
-+        self, hidden_states: mx.array, cos: mx.array, sin: mx.array
-+    ) -> mx.array:
-+        N = hidden_states.shape[0]
-+        shape = (N, self.num_heads, -1)
-+        cos, sin = cos[:, None], sin[:, None]
-+        query_states = self.q_proj(hidden_states).reshape(shape)
-+        key_states = self.k_proj(hidden_states).reshape(shape)
-+        value_states = self.v_proj(hidden_states).reshape(shape)
-+        query_states = _apply_rotary_pos_emb_vision(query_states, cos, sin)
-+        key_states = _apply_rotary_pos_emb_vision(key_states, cos, sin)
-+        query_states, key_states, value_states = (
-+            states.transpose(1, 0, 2)[None]
-+            for states in (query_states, key_states, value_states)
-+        )
-+        attn_output = mx.fast.scaled_dot_product_attention(
-+            query_states, key_states, value_states, scale=self.scaling
-+        )
-+        attn_output = attn_output[0].transpose(1, 0, 2).reshape(N, -1)
-+        return self.out_proj(attn_output)
-+
-+
-+class VisionMLP(nn.Module):
-+    def __init__(self, args: VisionArgs):
-+        super().__init__()
-+        self.fc1 = nn.Linear(args.hidden_size, args.intermediate_size)
-+        self.fc2 = nn.Linear(args.intermediate_size, args.hidden_size)
-+
-+    def __call__(self, hidden_states: mx.array) -> mx.array:
-+        return self.fc2(_precise_gelu(self.fc1(hidden_states)))
-+
-+
-+class VisionEncoderLayer(nn.Module):
-+    def __init__(self, args: VisionArgs):
-+        super().__init__()
-+        dims, eps = args.hidden_size, args.layer_norm_eps
-+        self.self_attn = VisionAttention(args)
-+        self.mlp = VisionMLP(args)
-+        self.layernorm_before = nn.LayerNorm(dims, eps=eps)
-+        self.layernorm_after = nn.LayerNorm(dims, eps=eps)
-+        self.lambda_1 = mx.ones((dims,))
-+        self.lambda_2 = mx.ones((dims,))
-+
-+    def __call__(
-+        self, hidden_states: mx.array, cos: mx.array, sin: mx.array
-+    ) -> mx.array:
-+        residual = hidden_states
-+        hidden_states = self.self_attn(self.layernorm_before(hidden_states), cos, sin)
-+        hidden_states = residual + self.lambda_1 * hidden_states
-+        residual = hidden_states
-+        hidden_states = self.mlp(self.layernorm_after(hidden_states))
-+        return residual + self.lambda_2 * hidden_states
-+
-+
-+class VisionMerger(nn.Module):
-+    def __init__(self, args: VisionArgs, text_hidden_size: int):
-+        super().__init__()
-+        dims = args.adapter_merge_size**2 * args.hidden_size
-+        hidden, bias = args.projection_hidden_dim, args.projector_bias
-+        self.linear_1 = nn.Linear(dims, hidden, bias=bias)
-+        self.linear_2 = nn.Linear(hidden, text_hidden_size, bias=bias)
-+
-+    def __call__(self, image_features: mx.array) -> mx.array:
-+        return self.linear_2(_precise_gelu(self.linear_1(image_features)))
-+
-+
-+class VisionModel(nn.Module):
-+    def __init__(self, args: VisionArgs, text_hidden_size: int):
-+        super().__init__()
-+        self.args = args
-+        self.embeddings = VisionEmbeddings(args)
-+        self.pre_layernorm = nn.LayerNorm(args.hidden_size, eps=args.layer_norm_eps)
-+        self.rotary_emb = VisionRotaryEmbedding(args)
-+        self.layers = [VisionEncoderLayer(args) for _ in range(args.num_hidden_layers)]
-+        self.merger = VisionMerger(args, text_hidden_size)
-+
-+    def __call__(self, pixel_values: mx.array) -> mx.array:
-+        C, H, W = pixel_values.shape
-+        p, m = self.args.native_patch_size, self.args.adapter_merge_size
-+        if H % (p * m) or W % (p * m):
-+            raise ValueError(f"Image size {H}x{W} is not a multiple of {p * m}.")
-+        rows, cols = H // (p * m), W // (p * m)
-+        patches = pixel_values.transpose(1, 2, 0).reshape(rows, m, p, cols, m, p, C)
-+        # The merge blocks in raster order, then the patches of each block.
-+        patches = patches.transpose(0, 3, 1, 4, 2, 5, 6).reshape(-1, p * p * C)
-+        dtype = self.embeddings.patch_embedding.weight.dtype
-+        hidden_states = self.embeddings(patches.astype(dtype), rows * m, cols * m)
-+        hidden_states = self.pre_layernorm(hidden_states)
-+
-+        row, col = _grid_positions(rows * m, cols * m, m)
-+        zero = mx.zeros((1,), dtype=row.dtype)
-+        cos, sin = self.rotary_emb(
-+            mx.concatenate([zero, row + 1]), mx.concatenate([zero, col + 1])
-+        )
-+        for layer in self.layers:
-+            hidden_states = layer(hidden_states, cos, sin)
-+        patch_states = hidden_states[1:].reshape(rows * cols, -1)
-+        return self.merger(patch_states)
-
-diff --git a/mlx_lm/processors/__init__.py b/mlx_lm/processors/__init__.py
-index 98febae8d..ae062ac46 100644
---- a/mlx_lm/processors/__init__.py
-+++ b/mlx_lm/processors/__init__.py
-@@ -2,7 +2,9 @@
- 
- import importlib
- from collections.abc import Sequence
--from typing import Any, Protocol
-+from typing import Any, BinaryIO, Protocol
-+
-+import numpy as np
- 
- from mlx_lm.utils import model_package
- 
-@@ -10,10 +12,11 @@
-     "ENCODER_CONFIGS",
-     "PROCESSORS",
-     "Processor",
-+    "load_image",
-     "load_processor",
- ]
- 
--PROCESSORS = ("muse_spark",)
-+PROCESSORS = ("inkling2", "muse_spark")
- 
- # A checkpoint converted without its encoders has none of these, and takes
- # only text.
-@@ -38,3 +41,13 @@ def load_processor(config: dict) -> Processor | None:
-     # Imported here: the package holds the whole model.
-     module = importlib.import_module(f"mlx_lm.models.{name}.processor")
-     return module.Processor.from_config(config)
-+
-+
-+def load_image(processor: Processor, fp: str | BinaryIO) -> np.ndarray:
-+    """A uint8 (H, W, 3) image for the processor."""
-+    if hasattr(processor, "load_image"):
-+        return processor.load_image(fp)
-+    from PIL import Image
-+
-+    with Image.open(fp) as image:
-+        return np.asarray(image.convert("RGB"))
-
 diff --git a/mlx_lm/utils.py b/mlx_lm/utils.py
-index 17c97a5ca..8e2525de9 100644
+index 04fec0a..9a4f5b8 100644
 --- a/mlx_lm/utils.py
 +++ b/mlx_lm/utils.py
-@@ -62,6 +62,7 @@
-     "qwen3_5_moe": "qwen3_5",
-     "qwen3_vl_moe": "qwen3_vl",
-     "solar_open": "glm4_moe",
+@@ -57,6 +57,7 @@ MODEL_REMAPPING = {
+     "xverse": "llama",
+     "gemma4_unified": "gemma4",  # encoder-free multimodal variant; vision/audio weights stripped by sanitize()
+     "deepseek_v41_text": "deepseek_v41",
 +    "inkling2_loop": "inkling2",
-     # Package names cannot have hyphens.
-     "lfm2-vl": "lfm2_vl",
-     "lille-130m": "lille_130m",
-@@ -551,10 +552,11 @@ def class_predicate(p, m):
+ }
+ 
+ MODEL_ARCHITECTURE_REMAPPING = {
+@@ -526,10 +527,11 @@ def load_model(
          elif (
              quant_method == "fp8"
              and quantization_config.get("scale_fmt") == "ue8m0"
@@ -2069,441 +2830,3 @@ index 17c97a5ca..8e2525de9 100644
              quantization = {"group_size": 32, "bits": 8, "mode": "mxfp8"}
              config["quantization"] = quantization
              config["quantization_config"] = quantization
-
-diff --git a/tests/models/test_inkling2.py b/tests/models/test_inkling2.py
-new file mode 100644
-index 000000000..62325cb13
---- /dev/null
-+++ b/tests/models/test_inkling2.py
-@@ -0,0 +1,364 @@
-+# Copyright © 2026 Apple Inc.
-+
-+import json
-+import re
-+import tempfile
-+import unittest
-+from pathlib import Path
-+
-+import mlx.core as mx
-+import mlx.nn as nn
-+import numpy as np
-+from mlx.utils import tree_flatten, tree_unflatten
-+
-+from mlx_lm.generate import BatchGenerator, generate_step
-+from mlx_lm.models import inkling2
-+from mlx_lm.models.inkling2 import processor as inkling2_processor
-+from mlx_lm.processors import load_processor
-+from mlx_lm.utils import load_model, quantize_model
-+
-+CONFIG = {
-+    "model_type": "inkling2",
-+    "image_token_id": 127,
-+    "text_config": {
-+        "hidden_size": 64,
-+        "num_hidden_layers": 8,
-+        "vocab_size": 128,
-+        "unpadded_vocab_size": 120,
-+        "num_attention_heads": 4,
-+        "num_key_value_heads": 2,
-+        "head_dim": 16,
-+        "swa_num_attention_heads": 4,
-+        "swa_num_key_value_heads": 2,
-+        "swa_head_dim": 16,
-+        "sliding_window_size": 8,
-+        "local_layer_ids": [0, 1, 2, 3, 4, 6],
-+        "d_rel": 4,
-+        "rel_extent": 8,
-+        "log_scaling_n_floor": 4,
-+        "log_scaling_alpha": 0.1,
-+        "rms_norm_eps": 1e-6,
-+        "qk_l2_clip_threshold": 3.0,
-+        "rel_l2_clip_threshold": 2.0,
-+        "sconv_kernel_size": 4,
-+        "n_layers_per_attn_res_block": 3,
-+        "n_routed_experts": 4,
-+        "num_experts_per_tok": 2,
-+        "intermediate_size": 64,
-+        "mlp_gate_softcap": 4.0,
-+        "mlp_up_softcap": 25.0,
-+        "route_scale": 2.0,
-+        "final_logit_softcapping": 30.0,
-+    },
-+}
-+
-+VISION_CONFIG = {
-+    "hidden_size": 32,
-+    "num_hidden_layers": 2,
-+    "num_attention_heads": 2,
-+    "native_patch_size": 2,
-+    "adapter_merge_size": 2,
-+    "posemb_grid_size": 4,
-+    "projection_hidden_dim": 48,
-+}
-+
-+LOOP_CONFIG = {
-+    **CONFIG,
-+    "model_type": "inkling2_loop",
-+    "text_config": {
-+        **CONFIG["text_config"],
-+        "loop_config": {
-+            "core_start": 3,
-+            "core_end": 6,
-+            "num_passes": 3,
-+            "gate_rank": 8,
-+            "is_varloop": False,
-+        },
-+    },
-+}
-+
-+UNPADDED_VOCAB = CONFIG["text_config"]["unpadded_vocab_size"]
-+
-+
-+def create_model(vision: bool = False, config: dict = CONFIG) -> inkling2.Model:
-+    mx.random.seed(0)
-+    config = {**config, "vision_config": VISION_CONFIG} if vision else config
-+    model = inkling2.Model(inkling2.ModelArgs.from_dict(config))
-+    weights = []
-+    for k, v in tree_flatten(model.parameters()):
-+        if k.endswith(("norm.weight", "l2_clip.scale", "lambda_1", "lambda_2")):
-+            v = 1 + 0.1 * mx.random.normal(v.shape)
-+        else:
-+            fan_in = v.shape[-1] if v.ndim > 1 else 16
-+            v = mx.random.normal(v.shape) * fan_in**-0.5
-+        weights.append((k, v))
-+    model.update(tree_unflatten(weights))
-+    mx.eval(model.parameters())
-+    return model
-+
-+
-+NVFP4_RELEASE = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
-+MXFP8_RELEASE = {
-+    "quant_method": "fp8",
-+    "weight_block_size": [1, 32],
-+    "scale_fmt": "ue8m0",
-+}
-+
-+
-+def quantize_experts(model: inkling2.Model, mxfp8_only: bool = False) -> None:
-+    def predicate(path, module):
-+        if ".mlp.experts." not in path:
-+            return False
-+        if mxfp8_only or ".layers.7." in path:
-+            return {"group_size": 32, "bits": 8, "mode": "mxfp8"}
-+        return {"group_size": 16, "bits": 4, "mode": "nvfp4", "global_scale": True}
-+
-+    quantize_model(model, {}, None, None, quant_predicate=predicate)
-+
-+
-+_CHECKPOINT_NAMES = [
-+    (r"^lm_head\.", "model.llm.unembed."),
-+    (r"^model\.language_model\.embed_tokens\.", "model.llm.embed."),
-+    (r"^model\.language_model\.", "model.llm."),
-+    (r"\.final_input\.query$", ".attn_res.output_query"),
-+    (r"\.layers\.(\d+)\.mlp_input\.query$", r".attn_res.mlp_queries.\1"),
-+    (r"\.self_attn\.q_proj\.", ".attn.wq_du."),
-+    (r"\.self_attn\.k_proj\.", ".attn.wk_dv."),
-+    (r"\.self_attn\.v_proj\.", ".attn.wv_dv."),
-+    (r"\.self_attn\.r_proj\.", ".attn.wr_du."),
-+    (r"\.self_attn\.o_proj\.", ".attn.wo_ud."),
-+    (r"\.self_attn\.gate_proj\.", ".attn.gate_attn."),
-+    (r"\.self_attn\.sink_proj\.", ".attn.attn_sink_proj."),
-+    (r"\.self_attn\.", ".attn."),
-+    (r"\.q_message_gate\.", ".controllers.attn."),
-+    (r"\.(k|v|mlp)_message_gate\.", r".controllers.\1."),
-+    (r"(\.controllers\.\w+)\.down_proj\.weight$", r"\1.down_weight"),
-+    (r"(\.controllers\.\w+)\.forget_gate_proj\.weight$", r"\1.forget_weight"),
-+    (r"(\.controllers\.\w+)\.message_gate_proj\.weight$", r"\1.gain_weight"),
-+    (r"\.post_attention_convolution\.", ".attn_sconv."),
-+    (r"\.post_mlp_convolution\.", ".mlp_sconv."),
-+    (r"\.conv1d\.weight$", ".weight"),
-+    (r"sconv\.static_weight$", "sconv.static_w"),
-+    (r"sconv\.weight_proj\.weight$", "sconv.weight_proj"),
-+    (r"\.post_attention_layernorm\.", ".mlp_norm."),
-+    (r"\.input_layernorm\.", ".attn_norm."),
-+    (r"\.(q|k|v)_input_layernorm\.", r".\1_input_norm."),
-+    (r"\.mlp\.gate\.e_score_correction_bias$", ".mlp.gate.bias"),
-+    (r"^model\.vision_tower\.pre_layernorm\.", "model.visual.backbone.ln_pre."),
-+    (r"^model\.vision_tower\.merger\.linear_1\.", "model.visual.proj_in."),
-+    (r"^model\.vision_tower\.merger\.linear_2\.", "model.visual.proj_out."),
-+    (r"^model\.vision_tower\.", "model.visual.backbone."),
-+    (r"position_embedding\.weight$", "position_embedding"),
-+    (r"\.layernorm_before\.", ".ln_1."),
-+    (r"\.layernorm_after\.", ".ln_2."),
-+    (r"\.mlp\.fc1\.", ".mlp.c_fc."),
-+    (r"\.mlp\.fc2\.", ".mlp.c_proj."),
-+    (r"\.lambda_(\d)$", r".ls_\1.gamma"),
-+]
-+
-+
-+def checkpoint(model: inkling2.Model) -> dict:
-+    weights = dict(tree_flatten(model.parameters()))
-+    ckpt = {}
-+    denominator = mx.array([7.5])
-+    for k, v in weights.items():
-+        if k.endswith(".message_input.query"):
-+            q, kv = mx.concatenate([v[:, :1], v[:, 3:]], axis=1), v[:, 1:3]
-+            ckpt["model.llm.middle_cycle_cross_pass_queries"] = q.flatten(0, 1)
-+            ckpt["model.llm.middle_cycle_cross_pass_kv_queries"] = kv.flatten(0, 1)
-+            continue
-+        if m := re.match(r"(.+\.mlp\.experts)\.(gate_up|down)_proj\.(\w+)$", k):
-+            prefix, name, param = m.groups()
-+            prefix = prefix.replace("model.language_model.", "model.llm.")
-+            w = f"{prefix}.{'w13' if name == 'gate_up' else 'w2'}_weight"
-+            if param == "weight":
-+                ckpt[w] = v.view(mx.uint8)
-+            elif param == "scales":
-+                ckpt[f"{w}_scale"] = v
-+            else:
-+                ckpt[f"{w}_amax"] = v * denominator / 2688.0
-+                ckpt[f"{w}_outer_scale_denominator"] = denominator
-+            continue
-+        if m := re.match(r".+\.layers\.(\d+)\.attention_input\.query$", k):
-+            ckpt[f"model.llm.attn_res.attn_queries.{int(m.group(1)) - 1}"] = v
-+            continue
-+        for pattern, replacement in _CHECKPOINT_NAMES:
-+            k = re.sub(pattern, replacement, k)
-+        if k.endswith("sconv.weight"):
-+            v = v.swapaxes(1, 2)
-+        ckpt[k] = v
-+    return ckpt
-+
-+
-+def image_prompt(model: inkling2.Model, *, h: int, w: int):
-+    vision = model.args.vision
-+    side = vision.native_patch_size * vision.adapter_merge_size
-+    rows = (h // side) * (w // side)
-+    image = mx.random.uniform(-1, 1, shape=(3, h, w))
-+    inputs = mx.array([1, 2] + [model.args.image_token_id] * rows + [3, 4])
-+    return image, inputs
-+
-+
-+class TestInkling2(unittest.TestCase):
-+    def test_forward(self):
-+        model = create_model()
-+        for dtype in (mx.float32, mx.bfloat16):
-+            model.update(
-+                tree_unflatten(
-+                    [(k, v.astype(dtype)) for k, v in tree_flatten(model.parameters())]
-+                )
-+            )
-+            outputs = model(mx.array([[0, 1]]))
-+            self.assertEqual(outputs.shape, (1, 2, UNPADDED_VOCAB))
-+            self.assertEqual(outputs.dtype, mx.float32)
-+
-+    def test_cached_matches_forward(self):
-+        model = create_model()
-+        tokens = mx.random.randint(0, UNPADDED_VOCAB, (2, 20))
-+        full = model(tokens)
-+
-+        cache = model.make_cache()
-+        steps = [model(tokens[:, :6], cache=cache), model(tokens[:, 6:12], cache=cache)]
-+        steps += [model(tokens[:, i : i + 1], cache=cache) for i in range(12, 20)]
-+        self.assertTrue(
-+            mx.allclose(mx.concatenate(steps, axis=1), full, rtol=1e-4, atol=1e-4)
-+        )
-+
-+    def test_batch_matches_single(self):
-+        model = create_model()
-+        prompts = [[1, 2, 3], list(range(5, 30)), list(range(40, 52))]
-+        max_tokens = 10
-+
-+        expected = []
-+        for p in prompts:
-+            steps = generate_step(mx.array(p), model, max_tokens=max_tokens)
-+            expected.append([(int(t), lp) for t, lp in steps])
-+
-+        gen = BatchGenerator(model, max_tokens=max_tokens, prefill_step_size=7)
-+        uids = gen.insert(prompts)
-+        got = {uid: [] for uid in uids}
-+        while any(len(g) < max_tokens for g in got.values()):
-+            for r in gen.next_generated():
-+                got[r.uid].append((r.token, r.logprobs))
-+        gen.close()
-+
-+        for uid, want in zip(uids, expected):
-+            self.assertEqual([t for t, _ in got[uid]], [t for t, _ in want])
-+            for (_, a), (_, b) in zip(got[uid], want):
-+                self.assertTrue(mx.allclose(a, b, atol=1e-4))
-+
-+    def test_sanitize_checkpoint(self):
-+        model = create_model(vision=True)
-+        quantize_experts(model)
-+        weights = dict(tree_flatten(model.parameters()))
-+        sanitized = model.sanitize(checkpoint(model))
-+        self.assertEqual(sanitized.keys(), weights.keys())
-+        for k, v in weights.items():
-+            self.assertTrue(mx.allclose(sanitized[k], v), k)
-+
-+        sanitized = model.sanitize(dict(weights))
-+        for k, v in weights.items():
-+            self.assertTrue(mx.array_equal(sanitized[k], v), k)
-+
-+    def test_load_checkpoint(self):
-+        tokens = mx.array([[5, 6, 7, 8]])
-+        for release, mxfp8_only in ((NVFP4_RELEASE, False), (MXFP8_RELEASE, True)):
-+            with self.subTest(release["quant_method"]):
-+                model = create_model(vision=True)
-+                quantize_experts(model, mxfp8_only)
-+                expected = model(tokens)
-+                with tempfile.TemporaryDirectory() as path:
-+                    path = Path(path)
-+                    weights = checkpoint(model)
-+                    mx.save_safetensors(str(path / "model.safetensors"), weights)
-+                    config = {**CONFIG, "vision_config": VISION_CONFIG}
-+                    config["quantization_config"] = release
-+                    (path / "config.json").write_text(json.dumps(config))
-+                    loaded, _ = load_model(path)
-+                self.assertTrue(
-+                    mx.allclose(loaded(tokens), expected, rtol=1e-4, atol=1e-4)
-+                )
-+
-+    def test_loop(self):
-+        model = create_model(config=LOOP_CONFIG)
-+        quantize_experts(model)
-+        tokens = mx.random.randint(0, UNPADDED_VOCAB, (2, 20))
-+        full = model(tokens)
-+
-+        cache = model.make_cache()
-+        self.assertEqual(len(cache), 14)
-+        steps = [model(tokens[:, :6], cache=cache), model(tokens[:, 6:12], cache=cache)]
-+        steps += [model(tokens[:, i : i + 1], cache=cache) for i in range(12, 20)]
-+        self.assertTrue(
-+            mx.allclose(mx.concatenate(steps, axis=1), full, rtol=1e-4, atol=1e-4)
-+        )
-+
-+        with tempfile.TemporaryDirectory() as path:
-+            path = Path(path)
-+            mx.save_safetensors(str(path / "model.safetensors"), checkpoint(model))
-+            config = {**LOOP_CONFIG, "quantization_config": NVFP4_RELEASE}
-+            (path / "config.json").write_text(json.dumps(config))
-+            loaded, _ = load_model(path)
-+        self.assertTrue(mx.allclose(loaded(tokens), full, rtol=1e-4, atol=1e-4))
-+
-+    def test_lora_backward(self):
-+        for config in (CONFIG, LOOP_CONFIG):
-+            model = create_model(config=config)
-+            quantize_experts(model)
-+            model.train()
-+            model.freeze()
-+            model.model.language_model.layers[0].self_attn.unfreeze()
-+
-+            def loss_fn(model, tokens):
-+                return model(tokens).astype(mx.float32).mean()
-+
-+            tokens = mx.array([[5, 6, 7, 8, 9, 10]])
-+            loss, grads = nn.value_and_grad(model, loss_fn)(model, tokens)
-+            mx.eval(loss, grads)
-+            self.assertTrue(mx.isfinite(loss).item())
-+
-+    def test_embed_inputs(self):
-+        model = create_model(vision=True)
-+        image, inputs = image_prompt(model, h=8, w=12)
-+        rows = model.encode_image(image)
-+        self.assertEqual(rows.shape, (6, CONFIG["text_config"]["hidden_size"]))
-+        h = model.embed_inputs(inputs, pixel_values=[image])
-+        text = model.model.language_model.embed(inputs)
-+        self.assertTrue(mx.array_equal(h[2:8], rows))
-+        self.assertTrue(mx.array_equal(h[:2], text[:2]))
-+        self.assertTrue(mx.array_equal(h[8:], text[8:]))
-+
-+        out = model(inputs[None], pixel_values=[image])
-+        self.assertTrue(mx.allclose(out, model(inputs[None], input_embeddings=h[None])))
-+
-+    def test_processor(self):
-+        processor = inkling2_processor.Processor(block_size=4)
-+        image = np.full((5, 8, 3), 255, dtype=np.uint8)
-+        pixels, num_tokens = processor.preprocess_image(image)
-+        self.assertEqual(pixels.shape, (3, 8, 8))
-+        self.assertEqual(num_tokens, 4)
-+        self.assertTrue(mx.all(pixels[:, :5] == 1.0).item())
-+        self.assertTrue(mx.allclose(pixels[:, 5:], mx.array((-1 / 255 - 0.5) / 0.5)))
-+
-+        rgba = np.zeros((16, 16, 4), dtype=np.uint8)
-+        rgba[:, 8:, 3] = 255
-+        rgb = inkling2_processor._composite_alpha(rgba)
-+        self.assertEqual(rgb[0, 0].tolist(), [204] * 3)
-+        self.assertEqual(rgb[8, 0].tolist(), [153] * 3)
-+        self.assertEqual(rgb[0, 8].tolist(), [0] * 3)
-+
-+        token = inkling2_processor.IMAGE_TOKEN
-+        text, media_inputs = processor(f"A {token} B", images=[image])
-+        self.assertEqual(text, f"A {token * 4} B")
-+        self.assertEqual(len(media_inputs["pixel_values"]), 1)
-+        with self.assertRaisesRegex(ValueError, "for 2 images"):
-+            processor(f"A {token}", images=[image, image])
-+
-+        config = {**CONFIG, "vision_config": VISION_CONFIG}
-+        processor = load_processor(config)
-+        self.assertIsInstance(processor, inkling2_processor.Processor)
-+        self.assertEqual(processor.block_size, 4)
-+
-+
-+if __name__ == "__main__":
-+    unittest.main()
-
-diff --git a/tests/test_kernels.py b/tests/test_kernels.py
-index 28c57a842..2977e1d2a 100644
---- a/tests/test_kernels.py
-+++ b/tests/test_kernels.py
-@@ -9,6 +9,8 @@
- from mlx_lm.kernels import sparse_mla
- from mlx_lm.kernels.expert_routing import expert_routing
- from mlx_lm.kernels.sparse_mla import sparse_mla_attention
-+from mlx_lm.models.inkling2.kernels import depth_attention, relative_attention
-+from mlx_lm.models.inkling2.layers import _attention_reference
- from mlx_lm.models.muse_spark.kernels import (
-     norm_add_norm,
-     post_expert_norm_combine,
-@@ -165,6 +167,52 @@ def test_expert_routing(self):
-         self.assertTrue(mx.array_equal(inds, ref_inds))
-         self._assert_close(weights, ref_weights, TOL[mx.float32])
- 
-+    def test_relative_attention(self):
-+        mx.random.seed(3)
-+        # B, Hq, Hkv, L, S, D, R, window, the first key of each row
-+        cases = [
-+            (1, 4, 2, 40, 40, 16, 8, 0, [0]),
-+            (1, 4, 2, 40, 40, 16, 8, 8, [0]),
-+            (2, 6, 2, 33, 70, 128, 32, 32, [5, -10]),
-+        ]
-+        for B, Hq, Hkv, L, S, D, R, window, key_start in cases:
-+            q = (0.5 * mx.random.normal((B, Hq, L, D))).astype(mx.bfloat16)
-+            k = (0.5 * mx.random.normal((B, Hkv, S, D))).astype(mx.bfloat16)
-+            v = mx.random.normal((B, Hkv, S, D)).astype(mx.bfloat16)
-+            rel = mx.random.normal((B, L, Hq, R)).astype(mx.bfloat16)
-+            sinks = mx.random.normal((B, L, Hq)).astype(mx.bfloat16)
-+            key_start = mx.array(key_start)
-+            out = relative_attention(
-+                q, k, v, rel, sinks, scale=D**-0.5, window=window, key_start=key_start
-+            )
-+            end = S - key_start
-+            q_pos = (end - L)[:, None] + mx.arange(L)
-+            ref = _attention_reference(
-+                q,
-+                k,
-+                v,
-+                rel,
-+                sinks,
-+                scale=D**-0.5,
-+                window=window,
-+                query_positions=q_pos,
-+                key_positions=(end - S)[:, None] + mx.arange(S),
-+            )
-+            # Queries at negative positions are padding.
-+            ref = mx.where((q_pos >= 0)[..., None, None], ref, out)
-+            self._assert_close(out, ref, TOL[mx.bfloat16])
-+
-+    def test_depth_attention(self):
-+        mx.random.seed(4)
-+        for num_blocks, num_queries in ((1, 1), (1, 4), (4, 3), (8, 1)):
-+            blocks = mx.random.normal((num_blocks, 2, 3, 1000))
-+            partial = mx.random.normal((2, 3, 1000))
-+            queries = 0.1 * mx.random.normal((num_queries, 1000))
-+            out = depth_attention(blocks, partial, queries, scale=1000**-0.5)
-+            x = mx.moveaxis(mx.concatenate([blocks, partial[None]]), 0, -2)
-+            weights = mx.softmax((x @ queries.T) * 1000**-0.5, axis=-2, precise=True)
-+            self._assert_close(out, weights.swapaxes(-1, -2) @ x, TOL[mx.float32])
-+
-     def test_post_expert_norm_combine(self):
-         # fp32 only: in bf16 the kernel rounds after each expert.
-         mx.random.seed(3)
