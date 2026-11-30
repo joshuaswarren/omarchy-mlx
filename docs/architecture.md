@@ -55,6 +55,43 @@ flowchart TB
 ```
 
 ## Vulkan backend
+## Kernel dispatch path (host to AGX)
+
+One request's route from the MLX graph to the Apple GPU compute cores, with
+the source file each hop lives in. The ANE branch is documented above; this
+diagram covers the Vulkan dispatch path.
+
+```mermaid
+flowchart TB
+  subgraph HOST["Host process (libmlx + overlay)"]
+    EVAL["mx.eval on a lazy graph"] --> BUDGET["budget.py admission: fit table,
+    memory estimate, per-model limits"]
+    BUDGET -->|accepted| PRIM["primitive eval_gpu
+    (primitives.cpp, the Vulkan backend)"]
+    PRIM --> ENC["CommandEncoder buffers ops
+    (encoder.cpp: dep_tracker ranges, wave scheduling)"]
+    ENC --> SHADER["kernel selection: 150 SPIR-V .comp shaders,
+    runtime fusion + content-addressed cache (compute.cpp shader_bytes)"]
+    SHADER --> REC["dispatch_compute_pipeline (encoder.cpp:942):
+    gates, CmdBindPipeline, CmdBindDescriptorSets, CmdDispatch"]
+    REC --> WAVES["emit_pending: dependency barriers in wave order,
+    one barrier per wave head"]
+    WAVES --> SUB["submit (encoder.cpp:1734): semaphore waits/signals,
+    timeline completions, QueueSubmit"]
+  end
+  SUB -->|"VkQueueSubmit (dt.QueueSubmit, encoder.cpp:1978)"| ICD["Vulkan ICD: Honeykrisp
+  (sha-pinned per chip, DRIVER-AND-KERNEL.md)"]
+  ICD --> MESA["Honeykrisp userspace driver (Mesa-derived):
+    command stream + AGX kernel-mode submission"]
+  MESA --> KERN["Linux kernel: asahi DRM driver
+    (the AGX UAPI, the scheduler, the DART IOMMU mappings)"]
+  KERN --> FW["AGX firmware (the Apple GPU microcontroller)
+    firmware build pinned and identity-checked"]
+  FW --> GPU["Apple GPU compute cores
+    (the G13/G14/G15 family clusters)"]
+  SUB -.->|"completion: fence + timeline::Kind::QueueSubmit"| EVAL
+```
+
 
 The Vulkan backend owns these responsibilities:
 
