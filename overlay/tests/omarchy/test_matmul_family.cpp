@@ -7681,6 +7681,176 @@ TEST_CASE("gather_qmm mxfp4 decode: the subgroup kernel matches the scalar kerne
   }
 }
 
+TEST_CASE("gather_qmm nvfp4 and mxfp8 decode: the subgroup kernel matches the scalar kernel and a host reference") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  bool has_sub;
+  {
+    EnvGuard sub_env("MLX_OMARCHY_GATHER_QMM_SUB");
+    unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
+    has_sub = caps.subgroup_size == 32u &&
+        (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+        caps.storage_buffer_16bit_access &&
+        omarchy::gather_qmm_sub_fp_default_part(caps.device_name);
+  }
+  std::mt19937 gen(92);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::uniform_int_distribution<uint32_t> word_dist(0u, 0xFFFFFFFFu);
+  // e4m3 scale bytes for nvfp4 (0x28..0x48: 2^-4..2^4). mxfp8 e8m0 bytes
+  // run 120..132 (the mxfp4 case's band), narrowed under float16.
+  std::uniform_int_distribution<int> fp8_scale_dist(0x28, 0x48);
+  std::uniform_real_distribution<float> gs_dist(0.05f, 0.6f);
+  const int experts = 8;
+  const int index_count = 8;
+  const std::vector<uint32_t> rhs_v{3, 3, 7, 0, 7, 5, 3, 1};
+  struct Case {
+    Dtype dtype;
+    omarchy::ComputeKernel sub_kernel;
+    omarchy::ComputeKernel scalar_kernel;
+    omarchy::ComputeKernel sub_hgs_kernel;
+    omarchy::ComputeKernel scalar_hgs_kernel;
+    double relative_tolerance;
+  };
+  const std::vector<Case> cases{
+      {bfloat16, omarchy::ComputeKernel::GatherQmmNbSubFpBF16, omarchy::ComputeKernel::GatherQmmNbFpBF16,
+       omarchy::ComputeKernel::GatherQmmNbSubFpHgsBF16, omarchy::ComputeKernel::GatherQmmNbFpHgsBF16, 8e-3},
+      {float16, omarchy::ComputeKernel::GatherQmmNbSubFpF16, omarchy::ComputeKernel::GatherQmmNbFpF16,
+       omarchy::ComputeKernel::GatherQmmNbSubFpHgsF16, omarchy::ComputeKernel::GatherQmmNbFpHgsF16, 2e-3},
+      {float32, omarchy::ComputeKernel::GatherQmmNbSubFpF32, omarchy::ComputeKernel::GatherQmmNbFpF32,
+       omarchy::ComputeKernel::GatherQmmNbSubFpHgsF32, omarchy::ComputeKernel::GatherQmmNbFpHgsF32, 1e-4},
+  };
+  for (const Case& c : cases) {
+    if (c.dtype == float16 && !float16_available()) {
+      continue;
+    }
+    for (int k : {96, 320, 2880}) {
+      for (int n : {64, 100, 66}) {
+        std::vector<float> x_all(static_cast<size_t>(index_count) * k);
+        for (auto& value : x_all) {
+          value = dist(gen);
+        }
+        array x = astype(array(x_all.begin(), Shape{index_count, 1, k}, float32), c.dtype, stream);
+        std::vector<float> x_stored = readback_f32(stream, x);
+        std::vector<uint32_t> lhs_v(index_count);
+        for (int b = 0; b < index_count; ++b) {
+          lhs_v[b] = static_cast<uint32_t>(b);
+        }
+        array lhs(lhs_v.begin(), Shape{index_count}, uint32);
+        array rhs(rhs_v.begin(), Shape{index_count}, uint32);
+        std::vector<float> gs_v(experts);
+        for (auto& value : gs_v) {
+          value = gs_dist(gen);
+        }
+        array gs(gs_v.begin(), Shape{experts}, float32);
+        // Three layouts share the weight-word pool: nvfp4 (fp4 codes,
+        // e4m3 scale bytes at group 16, per-expert global scale), mxfp8
+        // (fp8 codes, e8m0 at 32), nvfp4 without the scale (plain fp
+        // variant - the subgroup kernel serves it identically).
+        struct Layout {
+          const char* mode;
+          int bits;
+          int group;
+          bool global_scale;
+        };
+        const Layout layouts[] = {
+            {"nvfp4", 4, 16, true},
+            {"mxfp8", 8, 32, false},
+            {"nvfp4", 4, 16, false},
+        };
+        for (const Layout& layout : layouts) {
+          const int words_per_row = k * layout.bits / 32;
+          const int groups = k / layout.group;
+          // An fp8 element reaches 448 and the full e8m0 band reaches 32:
+          // at k=2880 the fp64 reference itself tops 2e5, so every correct
+          // fp16 kernel saturates to inf and the check can never pass.
+          // float16 runs of the fp8 layout take the low e8m0 band.
+          const int e8m0_hi =
+              (c.dtype == float16 && layout.bits == 8) ? 126 : 132;
+          std::vector<uint32_t> w_all(static_cast<size_t>(experts) * n * words_per_row);
+          for (auto& word : w_all) {
+            word = word_dist(gen);
+          }
+          std::vector<uint8_t> scale_all(static_cast<size_t>(experts) * n * groups);
+          for (auto& byte : scale_all) {
+            byte = static_cast<uint8_t>(
+                layout.group == 16
+                    ? fp8_scale_dist(gen)
+                    : std::uniform_int_distribution<int>(120, e8m0_hi)(gen));
+          }
+          array w_words(w_all.begin(), Shape{experts, n, words_per_row}, uint32);
+          array scales(scale_all.begin(), Shape{experts, n, groups}, uint8);
+          std::vector<double> reference(static_cast<size_t>(index_count) * n);
+          double scale_of_output = 1e-6;
+          for (int b = 0; b < index_count; ++b) {
+            for (int col = 0; col < n; ++col) {
+              const size_t row = (static_cast<size_t>(rhs_v[b]) * n + col);
+              double sum = 0.0;
+              for (int kk = 0; kk < k; ++kk) {
+                uint32_t word = w_all[row * words_per_row + kk * layout.bits / 32];
+                uint8_t code = static_cast<uint8_t>(
+                    (word >> ((kk % (32 / layout.bits)) * layout.bits)) & ((1u << layout.bits) - 1u));
+                float scale = layout.group == 16
+                    ? host_fp8_decode(scale_all[row * groups + kk / layout.group])
+                    : host_e8m0_decode(scale_all[row * groups + kk / layout.group]);
+                float element = layout.bits == 8 ? host_fp8_decode(code) : host_fp4_decode(code);
+                sum += static_cast<double>(x_stored[static_cast<size_t>(b) * k + kk]) *
+                    static_cast<double>(scale * element);
+              }
+              if (layout.global_scale) {
+                sum *= static_cast<double>(gs_v[rhs_v[b]]) / 2688.0;
+              }
+              reference[static_cast<size_t>(b) * n + col] = sum;
+              scale_of_output = std::max(scale_of_output, std::abs(sum));
+            }
+          }
+          auto run = [&](const char* sub, int64_t expected_kernel) {
+            if (sub != nullptr) {
+              setenv("MLX_OMARCHY_GATHER_QMM_SUB", sub, 1);
+            } else {
+              unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
+            }
+            array out = gather_qmm(
+                x, w_words, scales, std::nullopt, lhs, rhs, true,
+                layout.group, layout.bits, layout.mode,
+                layout.global_scale ? std::optional<array>(gs) : std::nullopt,
+                false, stream);
+            REQUIRE(evaluation_error(out).empty());
+            const int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+            std::vector<float> values = readback_f32(stream, out);
+            unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
+            CHECK_EQ(kernel, expected_kernel);
+            return values;
+          };
+          INFO("dtype=" << c.dtype << " k=" << k << " n=" << n << " mode=" << layout.mode << " gs=" << layout.global_scale);
+          const auto scalar_kernel = layout.global_scale ? c.scalar_hgs_kernel : c.scalar_kernel;
+          const auto sub_kernel = layout.global_scale ? c.sub_hgs_kernel : c.sub_kernel;
+          const std::vector<float> scalar = run("0", static_cast<int64_t>(scalar_kernel));
+          const std::vector<float> sub = has_sub
+              ? run(nullptr, static_cast<int64_t>(sub_kernel))
+              : run(nullptr, static_cast<int64_t>(scalar_kernel));
+          REQUIRE_EQ(sub.size(), reference.size());
+          REQUIRE_EQ(scalar.size(), reference.size());
+          const double tolerance = c.relative_tolerance * scale_of_output;
+          double worst_sub = 0.0;
+          double worst_scalar = 0.0;
+          double worst_pair = 0.0;
+          for (size_t i = 0; i < reference.size(); ++i) {
+            worst_sub = std::max(worst_sub, std::abs(static_cast<double>(sub[i]) - reference[i]));
+            worst_scalar = std::max(worst_scalar, std::abs(static_cast<double>(scalar[i]) - reference[i]));
+            worst_pair = std::max(worst_pair, std::abs(static_cast<double>(sub[i]) - static_cast<double>(scalar[i])));
+          }
+          CHECK_LE(worst_sub, tolerance);
+          CHECK_LE(worst_scalar, tolerance);
+          CHECK_LE(worst_pair, tolerance);
+        }
+      }
+    }
+  }
+}
+
 TEST_CASE("gather_qmm tile route stays off below four rows per expert") {
   if (!compute_available()) {
     return;

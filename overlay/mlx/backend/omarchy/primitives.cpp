@@ -3956,9 +3956,16 @@ void dispatch_gather_qmm(
   // mxfp4 subgroup decode (gather_qmm_sub.comp -DFP_MODE): the routed experts of gpt-oss-20b are mxfp4
   // (bits 4, group 32, e8m0 scale byte, e2m1 nibbles, transposed, no output global scale). Until this route they
   // took only the scalar one-thread-per-output kernel. Same gate class as the affine subgroup kernel above;
-  // MLX_OMARCHY_GATHER_QMM_SUB=0 turns it off too. nvfp4 (group 16) and mxfp8 (bits 8) stay scalar.
+  // MLX_OMARCHY_GATHER_QMM_SUB=0 turns it off too. nvfp4 (bits 4, group 16, e4m3 scale byte) and mxfp8
+  // (bits 8, group 32, e8m0 scale byte) joined the route with Inkling-2-Mini: the shader picks the group-16
+  // two-window scale read and the fp8 element decode off the layout params, and a bound output global scale
+  // routes to the USE_OUT_GLOBAL_SCALE (HGS) variants.
   bool use_sub_fp = false;
-  if (fp_mode && m == 1 && transpose && bits == 4u && group_size == 32u && !out_global_scale) {
+  const bool fp_layout_ok =
+      (bits == 4u && group_size == 32u && !out_global_scale) || // mxfp4
+      (bits == 4u && group_size == 16u) || // nvfp4, scale bound or not
+      (bits == 8u && group_size == 32u && !out_global_scale); // mxfp8
+  if (fp_mode && m == 1 && transpose && fp_layout_ok) {
     const auto& fp_caps = encoder.device().capabilities();
     const auto& fp_hw = encoder.device().hardware_capabilities();
     use_sub_fp = omarchy::gather_qmm_sub_fp_default_part(
@@ -4242,17 +4249,25 @@ void dispatch_gather_qmm(
     }
     omarchy::ComputeKernel hgs_kernel;
     if (out.dtype() == float32) {
-      hgs_kernel = omarchy::ComputeKernel::GatherQmmNbFpHgsF32;
+      hgs_kernel = use_sub_fp ? omarchy::ComputeKernel::GatherQmmNbSubFpHgsF32
+                              : omarchy::ComputeKernel::GatherQmmNbFpHgsF32;
     } else if (out.dtype() == float16) {
-      hgs_kernel = omarchy::ComputeKernel::GatherQmmNbFpHgsF16;
+      hgs_kernel = use_sub_fp ? omarchy::ComputeKernel::GatherQmmNbSubFpHgsF16
+                              : omarchy::ComputeKernel::GatherQmmNbFpHgsF16;
     } else {
-      hgs_kernel = omarchy::ComputeKernel::GatherQmmNbFpHgsBF16;
+      hgs_kernel = use_sub_fp ? omarchy::ComputeKernel::GatherQmmNbSubFpHgsBF16
+                              : omarchy::ComputeKernel::GatherQmmNbFpHgsBF16;
     }
     encoder.dispatch_compute(
         hgs_kernel,
         hgs_bindings,
         params,
-        omarchy::compute_dispatch_group_count(params.count));
+        use_sub_fp ? std::min(params.count, omarchy::kMaxComputeGroupCountX)
+                   : omarchy::compute_dispatch_group_count(params.count),
+        1u,
+        use_sub_fp ? (params.count + omarchy::kMaxComputeGroupCountX - 1) /
+                         omarchy::kMaxComputeGroupCountX
+                   : 1u);
     return;
   }
   std::array<omarchy::ComputeBinding, 4> bindings{

@@ -1555,6 +1555,12 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4WordSubgroupBF16R1S8W2,
   QmmVecQ4WordSubgroupBF16R1S8W2Fast,
   QmmVecQ4WordSubgroupBF16R1S8W2FastB1,
+  // nvfp4 subgroup gather decode with the per-expert output global scale
+  // (gather_qmm_sub.comp -DFP_MODE -DUSE_OUT_GLOBAL_SCALE): the mxfp4
+  // subgroup route's HGS twin. Appended so earlier ids do not move.
+  GatherQmmNbSubFpHgsF32,
+  GatherQmmNbSubFpHgsF16,
+  GatherQmmNbSubFpHgsBF16,
   Count,
 };
 

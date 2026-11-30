@@ -1051,6 +1051,12 @@ omarchy_shader(gather_qmm_nb_sub_bf16 shaders/gather_qmm_sub.comp -DUSE_BF16=1 -
 omarchy_shader(gather_qmm_nb_sub_fp_f32 shaders/gather_qmm_sub.comp -DFP_MODE=1 -DNO_BIAS=1)
 omarchy_shader(gather_qmm_nb_sub_fp_f16 shaders/gather_qmm_sub.comp -DFP_MODE=1 -DUSE_FP16=1 -DNO_BIAS=1)
 omarchy_shader(gather_qmm_nb_sub_fp_bf16 shaders/gather_qmm_sub.comp -DFP_MODE=1 -DUSE_BF16=1 -DNO_BIAS=1)
+# nvfp4 routed experts (group 16, per-expert output global scale): the mxfp4
+# subgroup route's HGS twin. mxfp8 (bits 8) and nvfp4 without the scale ride
+# the three FP_MODE kernels above - the layout params select the decode.
+omarchy_shader(gather_qmm_nb_sub_fp_hgs_f32 shaders/gather_qmm_sub.comp -DFP_MODE=1 -DNO_BIAS=1 -DUSE_OUT_GLOBAL_SCALE=1)
+omarchy_shader(gather_qmm_nb_sub_fp_hgs_f16 shaders/gather_qmm_sub.comp -DFP_MODE=1 -DUSE_FP16=1 -DNO_BIAS=1 -DUSE_OUT_GLOBAL_SCALE=1)
+omarchy_shader(gather_qmm_nb_sub_fp_hgs_bf16 shaders/gather_qmm_sub.comp -DFP_MODE=1 -DUSE_BF16=1 -DNO_BIAS=1 -DUSE_OUT_GLOBAL_SCALE=1)
 omarchy_shader(gather_qmm_tile_f16 shaders/gather_qmm_tile.comp -DUSE_FP16=1)
 omarchy_shader(gather_qmm_tile_bf16 shaders/gather_qmm_tile.comp -DUSE_BF16=1)
 omarchy_shader(gather_qmm_nb_fp_f32 shaders/gather_qmm.comp -DFP_MODE=1 -DNO_BIAS=1)

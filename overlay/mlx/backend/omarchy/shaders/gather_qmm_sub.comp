@@ -36,10 +36,16 @@
 // for ROWS_PER_WG outputs. The host guarantees matrix_n % ROWS_PER_WG == 0,
 // so a group of outputs never crosses a row, a batch or an expert.
 //
-// FP_MODE (staged NO_BIAS transposed layout only): mxfp4 weights. The group parameter is one e8m0 byte per group of 32 and
-// the element codes are e2m1 nibbles, two per byte, low element low. The decode helpers and the product scale * code are
-// the scalar gather_qmm.comp -DFP_MODE kernel's own, so each product is bit-identical to it; only the fp32 accumulation
-// order changes (lane tree). Host gate: bits 4, group 32, transposed, no output global scale (not nvfp4, not mxfp8).
+// FP_MODE (staged NO_BIAS transposed layout only): mxfp4, nvfp4 and mxfp8 weights. The group parameter is one byte per
+// group - an e4m3 code at group 16 (nvfp4) or a round-up e8m0 code at group 32 (mxfp4 / mxfp8) - and the element codes
+// are e2m1 nibbles (bits 4, two per byte, low element low) or e4m3 bytes (bits 8). The decode helpers and the product
+// scale * code are the scalar gather_qmm.comp -DFP_MODE kernel's own, so each product is bit-identical to it; only the
+// fp32 accumulation order changes (lane tree). At group 16 a 32-lane step spans two groups: both scale bytes are read
+// at subgroup-uniform indices and selected per lane (per-thread SSBO indices are the G18G defect class).
+// USE_OUT_GLOBAL_SCALE adds the nvfp4 per-expert correction: one float32 word per expert at binding 4, the finished
+// dot multiplied by word / 2688 - the scalar HGS kernel's staged-word multiply, on the bound buffer.
+// Host gate: bits 4 group 32 (mxfp4) or group 16 (nvfp4), or bits 8 group 32 (mxfp8); transposed; the output global
+// scale routes to the USE_OUT_GLOBAL_SCALE variants.
 
 #version 460
 #if defined(ROWS_PER_WG) && (!defined(DIRECT) || defined(NO_BIAS))
@@ -47,6 +53,9 @@
 #endif
 #if defined(FP_MODE) && (defined(ROWS_PER_WG) || defined(DIRECT) || !defined(NO_BIAS))
 #error "FP_MODE covers the staged NO_BIAS kernel only"
+#endif
+#if defined(USE_OUT_GLOBAL_SCALE) && !defined(FP_MODE)
+#error "USE_OUT_GLOBAL_SCALE covers the FP_MODE kernel only"
 #endif
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -121,6 +130,17 @@ layout(set = 0, binding = 6, std430) readonly buffer RhsIndex {
 #define RHS_WORD(i) packed_params.values[params.aux_offset + (i)]
 #endif
 
+#ifdef USE_OUT_GLOBAL_SCALE
+// nvfp4 output global scale, one float32 word per expert. The scalar
+// HGS kernel reads the staged copy in the packed buffer (aux_size
+// carries its word base) and leaves this bound copy source unread; the
+// staged word is a verbatim copy of the bound word, and the staged read
+// is the proven access pattern.
+layout(set = 0, binding = 4, std430) readonly buffer OutGlobalScale {
+  uint values[];
+} out_global_scale_data;
+#endif
+
 layout(push_constant) uniform Params {
   uint count;
   uint operation;
@@ -174,11 +194,18 @@ float fp4_decode(uint code) {
   float magnitude = unpackHalf2x16((code & 7u) << 9u).x * 16384.0;
   return ((code & 8u) != 0u) ? -magnitude : magnitude;
 }
-// One scale byte per group at byte_offset of the staged scales region.
-float decode_scale(uint byte_offset) {
-  return e8m0_decode((SCALE_WORD(byte_offset) >> ((byte_offset & 3u) * 8u)) & 0xFFu);
+float fp8_decode(uint bits) {
+  float magnitude = unpackHalf2x16((bits & 127u) << 7u).x * 256.0;
+  return ((bits & 128u) != 0u) ? -magnitude : magnitude;
 }
-#define DECODE_Q(q) fp4_decode(q)
+// One scale byte per group at byte_offset of the staged scales region:
+// an e4m3 code at group 16 (nvfp4), a round-up e8m0 code at group 32
+// (mxfp4 / mxfp8) - the scalar gather_qmm.comp -DFP_MODE decode itself.
+float decode_scale(uint byte_offset) {
+  uint b = (SCALE_WORD(byte_offset) >> ((byte_offset & 3u) * 8u)) & 0xFFu;
+  return params.reduce_size == 16u ? fp8_decode(b) : e8m0_decode(b);
+}
+#define DECODE_Q(q) (params.operation == 4u ? fp4_decode(q) : fp8_decode(q))
 #else
 float decode_scale(uint byte_offset) {
   return unpack_param(SCALE_WORD(byte_offset), byte_offset);
@@ -364,7 +391,23 @@ void main() {
         uint word = input_w.values[w_base + k / pack_factor];
         uint lane_shift = (k - (k / pack_factor) * pack_factor) * bits;
         uint q = (word >> lane_shift) & value_mask;
-        float scale = decode_scale((scale_base + group) * param_bytes);
+        float scale;
+#ifdef FP_MODE
+        if (group_size == 16u) {
+          // nvfp4: a 32-lane subgroup step spans two aligned group-16
+          // windows. Read both scale bytes at subgroup-uniform indices
+          // and select per lane, so the loads stay uniform - per-thread
+          // SSBO indices are the G18G uniform-load defect class.
+          uint g0 = (k & ~31u) >> 4u;
+          float s0 = decode_scale((scale_base + g0) * param_bytes);
+          float s1 = decode_scale((scale_base + g0 + 1u) * param_bytes);
+          scale = ((k & 16u) != 0u) ? s1 : s0;
+        } else {
+          scale = decode_scale((scale_base + group) * param_bytes);
+        }
+#else
+        scale = decode_scale((scale_base + group) * param_bytes);
+#endif
         float bias = 0.0;
 #ifndef NO_BIAS
         bias = decode_bias((scale_base + group) * param_bytes);
@@ -385,6 +428,16 @@ void main() {
     for (uint s = 0u; s < 8u; ++s) {
       sum += subgroup_totals[s];
     }
+#ifdef USE_OUT_GLOBAL_SCALE
+    // The scalar HGS kernel's per-expert correction (gather_qmm.comp):
+    // the staged word is a verbatim copy of the bound buffer, the
+    // packed w scale bytes carry the 2688 / global_scale_w encode
+    // factor, and the finished dot divides 2688 back out of the word.
+    // flags bit 1 selects per-expert indexing; rhs is workgroup-uniform.
+    sum *= uintBitsToFloat(packed_params.values
+        [params.aux_offset + params.aux_size +
+         ((params.flags & 2u) != 0u ? rhs : 0u)]) / 2688.0;
+#endif
     output_data.values[params.output_offset + index] = STORE_VALUE(sum);
   }
 }
