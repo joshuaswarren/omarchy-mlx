@@ -266,6 +266,7 @@ void CommandEncoder::reset_dependency_tracking() {
 
 const array* CommandEncoder::find_widened_x_f32(
     VkBuffer buffer, uint64_t elem_offset, uint64_t elem_count) {
+  tracker_.enable_epochs();
   const uint64_t epoch = tracker_.write_epoch(buffer);
   const bool wave = wave_sched();
   for (const auto& e : widen_cache_) {
