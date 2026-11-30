@@ -456,6 +456,9 @@ def _bincount(input, weights=None, minlength=0, **k):
     idx = _mx(input)
     if idx.ndim != 1:
         _raise("bincount ndim")
+    if idx.dtype not in (mx.int8, mx.int16, mx.int32, mx.int64,
+                         mx.uint8, mx.uint16, mx.uint32, mx.uint64):
+        _raise("bincount dtype")
     n = int(minlength)
     if idx.size:
         lo = int(mx.min(idx).item())
