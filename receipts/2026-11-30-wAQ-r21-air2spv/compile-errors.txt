@@ -1,0 +1,7 @@
+FAIL cast_int
+FAIL fast_trio
+FAIL gated_delta_decode
+FAIL gated_delta_prefill_coopmat
+FAIL matmul_coopmat
+FAIL matmul_coopmat_bf16
+FAIL qmm_coopmat
