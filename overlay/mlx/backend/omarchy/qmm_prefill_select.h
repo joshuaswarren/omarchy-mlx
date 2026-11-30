@@ -377,6 +377,28 @@ inline omarchy::ComputeKernel qmm_g4_pad_ratio_kernel(
                : K::QmmPrefillCoopmatBF16X32FullNLdsPad;
 }
 
+// Prefer-64 threshold on the Max parts (BEY-06): below this matrix_m the
+// 64-row SG4 K=64 tile beats the 128-row SG8 grid even when the 128-row
+// launch still clears the fill floor — halved per-step work pays while
+// the grid has parallelism to spare. Measured 3-pair ABBA on jw16 (G13C)
+// and m2 (G14C), 4B/9B x ctx 512/2048/4096: +3.1..+9.7% wall prefill at
+// ctx 512 on every host x model, losses of -0.4..-8.0% at 2048/4096, ids
+// bit-exact; the crossover sits between M 511 and 2047, so the gate is
+// M < 1024. The gate lives on the measured parts only (G13G's 128-row
+// receipt measured the opposite direction at prefill512, G16S defaults
+// to 64 outright). MLX_OMARCHY_QMM_COOPMAT_P64_M overrides the
+// threshold; 0 restores the shipped pick exactly.
+inline uint32_t qmm_coopmat_pref64_m(const std::string& device_name) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_COOPMAT_P64_M")) {
+    return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
+  }
+  if (device_name.find("G13C") != std::string::npos ||
+      device_name.find("G14C") != std::string::npos) {
+    return 1024u;
+  }
+  return 0u;
+}
+
 inline uint32_t coopmat_tile_rows(
     uint32_t matrix_m,
     uint32_t n_groups,
@@ -391,8 +413,10 @@ inline uint32_t coopmat_tile_rows(
   uint32_t per_core = coopmat_workgroups_per_core();
   // 128-row SG8 K=64 (256 threads/WG): take it when M >= 256 and the
   // 128-row grid provides at least 4 workgroups per core (1024 threads/core).
+  // The prefer-64 gate skips it entirely below the measured crossover.
   if (allow_rows64 && allow_rows128 &&
-      qmm_coopmat_rows128_requested(caps) && matrix_m >= 256u) {
+      qmm_coopmat_rows128_requested(caps) && matrix_m >= 256u &&
+      matrix_m >= qmm_coopmat_pref64_m(device_name)) {
     uint32_t m_groups_128 = (matrix_m + 127u) / 128u;
     uint32_t sg8_per_core = per_core == 0u ? 0u : std::min(per_core, 4u);
     if (cores == 0u || sg8_per_core == 0u ||

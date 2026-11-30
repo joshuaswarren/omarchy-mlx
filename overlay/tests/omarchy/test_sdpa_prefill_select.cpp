@@ -30,5 +30,78 @@ int main() {
   if (sdpa_bf16_fast_enabled(nullptr, false, false)) {
     return 4;
   }
+
+  // --- sdpa_causal_flash_tail_default ---
+  // Env pins the tail gate either way on any part at any k_len.
+  if (!sdpa_causal_flash_tail_default("1", "Apple M1 (G13G B1)", 511u) ||
+      !sdpa_causal_flash_tail_default("1", "Apple M1 (G13G B1)", 8191u) ||
+      sdpa_causal_flash_tail_default("0", "Apple M1 Max (G13C C0)", 511u) ||
+      sdpa_causal_flash_tail_default("0", "Apple M2 Max (G14C B1)", 511u)) {
+    return 5;
+  }
+  // Unset defaults the tail twins on only for the measured parts
+  // (G13C, G14C) and only for ragged k_len <= 1024 (BEY-06: +4.2% ctx
+  // 512 on G14C but -2.8% at 2048 / -3.0% on G13C). Every other part
+  // keeps the aligned-only gate.
+  if (!sdpa_causal_flash_tail_default(nullptr, "Apple M1 Max (G13C C0)", 511u) ||
+      !sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 511u) ||
+      !sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 1024u) ||
+      !sdpa_causal_flash_tail_default(nullptr, "Apple M1 Max (G13C C0)", 1024u) ||
+      sdpa_causal_flash_tail_default(nullptr, "Apple M1 Max (G13C C0)", 2047u) ||
+      sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 2047u) ||
+      sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 4095u) ||
+      sdpa_causal_flash_tail_default(nullptr, "Apple M1 (G13G B1)", 511u) ||
+      sdpa_causal_flash_tail_default(nullptr, "Apple M4 Pro (G16S B1)", 511u) ||
+      sdpa_causal_flash_tail_default(nullptr, nullptr, 511u) ||
+      sdpa_causal_flash_tail_default(nullptr, "NVIDIA", 511u)) {
+    return 6;
+  }
+  // An empty env value behaves like any non-"1" set value: off.
+  if (sdpa_causal_flash_tail_default("", "Apple M2 Max (G14C B1)", 511u)) {
+    return 7;
+  }
+
+  // --- sdpa_causal_flash_heads2_requested ---
+  // Env-only: the BEY-06 ABBA measured a wash-to-loss on the Max parts
+  // (-6.1% ctx 4096 on G13C), so unset always leaves the twin off,
+  // eligible pair or not. (4, 32) is the Qwen3 GQA shape; (1, 32) is
+  // MHA - never eligible; (3, 30) straddles a KV group boundary.
+  if (sdpa_causal_flash_heads2_requested(
+          nullptr, "Apple M1 Max (G13C C0)", 4u, 32u) ||
+      sdpa_causal_flash_heads2_requested(
+          nullptr, "Apple M2 Max (G14C B1)", 4u, 32u) ||
+      sdpa_causal_flash_heads2_requested(
+          nullptr, "Apple M2 Max (G14C B1)", 1u, 32u) ||
+      sdpa_causal_flash_heads2_requested(
+          nullptr, "Apple M2 Max (G14C B1)", 3u, 30u) ||
+      sdpa_causal_flash_heads2_requested(
+          nullptr, "Apple M2 Max (G14C B1)", 4u, 31u) ||
+      sdpa_causal_flash_heads2_requested(
+          nullptr, "Apple M2 Max (G14C B1)", 0u, 32u) ||
+      sdpa_causal_flash_heads2_requested(
+          nullptr, "Apple M1 (G13G B1)", 4u, 32u) ||
+      sdpa_causal_flash_heads2_requested(
+          nullptr, "Apple M4 Pro (G16S B1)", 4u, 32u) ||
+      sdpa_causal_flash_heads2_requested(nullptr, nullptr, 4u, 32u)) {
+    return 8;
+  }
+  // "heads2" forces the twin on any part where the pair is legal;
+  // every other set value kills it.
+  if (!sdpa_causal_flash_heads2_requested(
+          "heads2", "Apple M1 (G13G B1)", 4u, 32u) ||
+      !sdpa_causal_flash_heads2_requested(
+          "heads2", "Apple M1 Max (G13C C0)", 4u, 32u) ||
+      sdpa_causal_flash_heads2_requested(
+          "heads2", "Apple M1 (G13G B1)", 1u, 32u) ||
+      sdpa_causal_flash_heads2_requested(
+          "heads2", "Apple M1 (G13G B1)", 3u, 30u) ||
+      sdpa_causal_flash_heads2_requested(
+          "0", "Apple M2 Max (G14C B1)", 4u, 32u) ||
+      sdpa_causal_flash_heads2_requested(
+          "off", "Apple M1 Max (G13C C0)", 4u, 32u) ||
+      sdpa_causal_flash_heads2_requested(
+          "", "Apple M2 Max (G14C B1)", 4u, 32u)) {
+    return 10;
+  }
   return 0;
 }
