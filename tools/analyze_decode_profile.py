@@ -240,10 +240,17 @@ for r in steady:
 
 w_tot_bytes = sum(w_bytes.values())
 w_tok_bytes = w_tot_bytes / len(steady) if steady else 0
+# R81: GB/s given the model's weight bytes — each kernel's share of the
+# model's per-token weight stream over its per-token GPU time. Only
+# meaningful with --model-bytes (the bound-byte stream scaled to the true
+# weight size).
+model_scale = (a.model_bytes / w_tok_bytes) if (a.model_bytes and w_tok_bytes) else 0.0
 per_kernel = sorted(
     [(k, w_cnt[k], round(w_ns[k] / 1e6, 3),
       w_bytes[k],
-      round(w_bytes[k] / w_ns[k], 1) if w_ns[k] else 0)
+      round(w_bytes[k] / w_ns[k], 1) if w_ns[k] else 0,
+      round((w_bytes[k] * model_scale) / w_ns[k], 1)
+      if w_ns[k] and model_scale else 0)
      for k in w_ns],
     key=lambda x: -x[4],
 )
@@ -254,8 +261,8 @@ weight_bandwidth = {
     "model_coverage": round(w_tok_bytes / a.model_bytes, 4) if a.model_bytes else None,
     "per_kernel": [
         {"kernel": k, "dispatches": c, "gpu_ms": ms,
-         "weight_bytes": wb, "weight_GB_s": g}
-        for k, c, ms, wb, g in per_kernel
+         "weight_bytes": wb, "weight_GB_s": g, "model_GB_s": gm}
+        for k, c, ms, wb, g, gm in per_kernel
     ],
 }
 
@@ -303,13 +310,16 @@ print(js)
 if per_kernel:
     mb_tok = w_tok_bytes / 1e6
     sys.stderr.write("\nweight GB/s (bound weight bytes / kernel GPU ns, steady tokens)\n")
-    sys.stderr.write(f"{'kernel':<24} {'disp':>6} {'gpu_ms':>10} {'MB/tok':>10} {'GB/s':>8}\n")
-    for k, c, ms, wb, g in per_kernel[:20]:
+    sys.stderr.write(f"{'kernel':<24} {'disp':>6} {'gpu_ms':>10} {'MB/tok':>10} "
+                     f"{'GB/s':>8} {'GB/s@model':>10}\n")
+    for k, c, ms, wb, g, gm in per_kernel[:20]:
         sys.stderr.write(
-            f"{k:<24} {c:>6} {ms:>10.3f} {wb / len(steady) / 1e6:>10.2f} {g:>8.1f}\n")
+            f"{k:<24} {c:>6} {ms:>10.3f} {wb / len(steady) / 1e6:>10.2f} "
+            f"{g:>8.1f} {gm:>10.1f}\n")
     sys.stderr.write(f"{'TOTAL':<24} {sum(w_cnt.values()):>6} "
                      f"{sum(w_ns.values()) / 1e6:>10.3f} {mb_tok:>10.2f} "
-                     f"{w_tot_bytes / sum(w_ns.values()) if sum(w_ns.values()) else 0:>8.1f}\n")
+                     f"{w_tot_bytes / sum(w_ns.values()) if sum(w_ns.values()) else 0:>8.1f} "
+                     f"{(a.model_bytes / (sum(w_ns.values()) / len(steady))) if (model_scale and sum(w_ns.values())) else 0:>10.1f}\n")
     if a.model_bytes:
         sys.stderr.write(
             f"model_bytes={a.model_bytes:.0f}  coverage={weight_bandwidth['model_coverage']:.4f}\n")

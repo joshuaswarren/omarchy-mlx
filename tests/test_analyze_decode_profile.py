@@ -225,7 +225,13 @@ class DecodeProfileWeightBandwidthTests(unittest.TestCase):
         self.assertEqual(row["dispatches"], 1)
         self.assertEqual(row["weight_bytes"], 8388608)
         self.assertAlmostEqual(row["weight_GB_s"], 419.4, places=1)
+        # R81: per-kernel GB/s given the model's weight bytes. The kernel
+        # owns the whole weight stream (share 1.0), so its model-scaled
+        # stream is model_bytes per token (8388608) over its per-token GPU
+        # time (20000 ns / 5 steady tokens = 4000 ns) -> 2097.2 GB/s.
+        self.assertAlmostEqual(row["model_GB_s"], 2097.2, places=1)
         self.assertIn("GB/s", result.stderr)
+        self.assertIn("GB/s@model", result.stderr)
 
     def test_profile_without_bindings_reports_zero_weight_stream(self):
         with tempfile.TemporaryDirectory() as td:
