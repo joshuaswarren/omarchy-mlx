@@ -127,3 +127,35 @@ od -An -tu4 --endian=big /sys/firmware/devicetree/base/soc/gpu@206400000/apple,p
 
 prints `6`. To turn it off, remove the line from the opt-in file and rebuild.
 
+
+## t8152 (M6 mini, G18G): no overlay, no perf-state knobs
+
+The M6 (t8152, G18G B1) carries none of the
+machinery this document describes, and DEC-13's probe of the machine
+(2026-11-29, the DEC-13 M6 G18G probe receipt and its root-cause
+report in the private ops repository)
+measured why a pstate overlay is not the lever there.
+
+What the M6 exposes, checked live on an M6 mini machine running the fleet stack:
+
+- No `apple,perf-base-pstate` overlay machinery: the DTB overlay opt-in and
+  the m1n1 rebuild path above are M1-family board-tree constructs; the M6
+  device tree carries no `apple,perf-base-pstate` node on the GPU
+  (`/sys/devices/platform/soc/580000000.gpu`) to overlay.
+- No `agx_stats` node: the M1-style sysfs statistics interface does not
+  exist on G18G (checked `/sys/devices/platform/soc/` and the GPU device
+  directory — no pstate/perf/freq attributes on the device at all).
+- The GPU is a genpd consumer with a single-state performance domain:
+  `/sys/devices/platform/soc/303a10300.power-controller` supplies
+  `580000000.gpu`, and debugfs shows the domain as
+  `/sys/kernel/debug/pm_genpd/psd_gpu` with `current_state = on` and an
+  `idle_states` table containing exactly one row (`S0`, 0 us latency, 0 us
+  residency). There is no low-power state to be stuck in, and nothing for a
+  base-pstate overlay to shift.
+- Runtime power management is the only user-visible knob
+  (`.../gpu/power/runtime_status`, `control`, autosuspend timers).
+
+This matches the DEC-13 root cause: the M6's decode bottleneck was the
+uncached DRAM path plus dispatch turnaround, explicitly not the P-state —
+so for the M6, treat this document as "no overlay exists, and none is
+needed for the measured failure mode".
