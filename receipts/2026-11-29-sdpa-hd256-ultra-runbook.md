@@ -18,7 +18,9 @@ The script:
 2. runs `receipts/2026-10-28-sdpa-split-hd256/scripts/sdpa-decode-bench.py`
    (the HD-256 shapes 9B H16/Hkv4/D256, 2B H8/Hkv2/D256, 4B H32/Hkv8/D128)
    over lengths 128…4096, both arms: `MLX_OMARCHY_SDPA_DECODE_SPLIT=0`
-   (fused/default) and unset (the route's default on the part), median
+   (fused/default) and `=1` (split forced at every length — unset would
+   follow the shipped per-part threshold and still run fused below it, so
+   a crossover under the current default could never be observed), median
    microseconds per call single and 8-chained;
 3. runs the exactness gate (`scripts/check-sdpa-decode-exact.py`) and the
    nll comparison (`…/nll-compare.py`) when present;

@@ -52,9 +52,13 @@ PY
 echo "== micro-bench: default arm (split off)" | tee -a "$OUT/pins.txt"
 MLX_OMARCHY_SDPA_DECODE_SPLIT=0 python3 "$BENCH" 128 256 384 512 768 1024 2048 4096 \
   | tee "$OUT/bench-default.tee"
-echo "== micro-bench: split arm (route default)" | tee -a "$OUT/pins.txt"
-unset MLX_OMARCHY_SDPA_DECODE_SPLIT
-python3 "$BENCH" 128 256 384 512 768 1024 2048 4096 \
+# The split arm must FORCE the route (=1), not leave the knob unset: unset
+# follows sdpa_split_default, so on a part whose shipped min_keys is N the
+# lengths below N would still run fused — the arm would measure fused-vs-fused
+# and the threshold below would be noise, and a real crossover under N could
+# never be observed (w7Z CHANGES on #1363).
+echo "== micro-bench: split arm (forced =1)" | tee -a "$OUT/pins.txt"
+MLX_OMARCHY_SDPA_DECODE_SPLIT=1 python3 "$BENCH" 128 256 384 512 768 1024 2048 4096 \
   | tee "$OUT/bench-split.tee"
 
 if [ -f "$EXACT" ]; then
@@ -66,33 +70,44 @@ if [ -f "$NLL" ]; then
   python3 "$NLL" | tee "$OUT/nll.tee"
 fi
 
-echo "== threshold per arm (the smallest length where split single-call <= fused)"
+echo "== threshold per arm (smallest L where split <= fused for every shape, single AND chain)"
 python3 - "$OUT" <<'PY' | tee "$OUT/threshold.txt"
 import re, sys
 out = sys.argv[1]
 
-def rows(path):
-    for line in open(path, encoding="utf-8", errors="replace"):
-        m = re.search(r"(\w+) H(\d+) Hkv(\d+) D(\d+) L(\d+): single (\d+) us", line)
-        if m:
-            yield (m.group(1), int(m.group(5)), int(m.group(6)))
+# Each bench line is one (shape, length): "SDPA bf16 <name> H.. Hkv.. D.. L<n>:
+# single <s> us ...; 8 chained <c> us each ...". The prereg rule needs the split
+# win held across every measured shape and across BOTH the single and the
+# 8-chained medians — the previous extractor kept the first shape's row per
+# length and read "single" only (w7Z CHANGES on #1363).
+ROW = re.compile(
+    r"(\w+) H(\d+) Hkv(\d+) D(\d+) L(\d+): single (\d+) us .*?8 chained (\d+) us each")
 
 def collect(path):
     d = {}
-    for _, length, us in rows(path):
-        d.setdefault(length, us)
+    for line in open(path, encoding="utf-8", errors="replace"):
+        m = ROW.search(line)
+        if m:
+            d[(m.group(1), int(m.group(5)))] = (int(m.group(6)), int(m.group(7)))
     return d
 
 d_def = collect(out + "/bench-default.tee")
 d_spl = collect(out + "/bench-split.tee")
-common = sorted(set(d_def) & set(d_spl))
+common = sorted({l for _, l in d_def} & {l for _, l in d_spl})
 thresh = None
 for length in common:
-    faster = d_spl[length] <= d_def[length]
-    print(f"L{length}: fused {d_def[length]} us, split {d_spl[length]} us, split {'<=' if faster else '>'} fused")
-    if faster and thresh is None:
+    shapes = sorted({s for s, l in d_def if l == length} & {s for s, l in d_spl if l == length})
+    wins = []
+    for s in shapes:
+        fs, fc = d_def[(s, length)]
+        ss, sc = d_spl[(s, length)]
+        ok = ss <= fs and sc <= fc
+        wins.append(ok)
+        print(f"L{length} {s}: single fused {fs} split {ss} ({'<=' if ss <= fs else '>'}), "
+              f"chain fused {fc} split {sc} ({'<=' if sc <= fc else '>'}) -> {'WIN' if ok else 'loss'}")
+    if shapes and all(wins) and thresh is None:
         thresh = length
-print("THRESHOLD (smallest measured length where split <= fused):", thresh)
+print("THRESHOLD (smallest L where split <= fused on every shape, single and chain):", thresh)
 PY
 
 echo "== done $(date -u +%FT%TZ); commit $OUT with SHA256SUMS" | tee -a "$OUT/pins.txt"
