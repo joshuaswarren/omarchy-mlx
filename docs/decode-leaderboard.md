@@ -21,7 +21,7 @@ Qwen3-4B-Instruct-2507-4bit unless the cell says otherwise.
 | 8 | M3 Air (J613) | 27.39 | 37.48 | **0.731** | 4B | 512 | receipts/2026-11-24-m3-j613-j615-parity.md (J613 Linux coopmat-off vs J613 macOS — same board) |
 | 9 | M4 Pro (J616s) | 75.71 | 94.29 | **0.803** | 4B | — | ~/scratch/main/m4-parity-table.md (source: the #537 comment of 2026-11-21; Linux arm is stock mlx-lm 0.31.3 and predates the r4/r5 fixes) |
 | 10 | M1 13" | 21.49 | 23.51 | **0.914** | 4B | 512/2048 | receipts/2026-11-30-g401-coopmat-package-ab.md (G401 row, package arm, 3-pair ABBA median) |
-| 11 | M1 13" | 46.67 | 49.00 | **0.952** | 2B | 512 | same receipt |
+| 11 | M1 13" | 47.31 | 49.06 | **0.964** | 2B | 512 | receipts/2026-11-30-w7w-r70-jwm1-2b-card/ (10-leg ABBA on wheel v0.7.55, macOS-bit-exact) |
 | 12 | M5 Max | 16.04 | — | — | 4B | — | receipts/2026-11-28-wb4b3-m5-pstate-remaining-diffs.md (before: 16.2-16.3); macOS 4B pair pending, so unranked |
 
 Row 5 carries a cross-board pair and its ratio is weaker evidence than the
@@ -41,7 +41,8 @@ same-board M3 Air row (8) is the clean M3 comparison.
   Mesa line ships today only as a lane-staged library, so the packaged arm is
   the ranked number. Prior paired rows on file
   (receipts/beat-macos/scoreboard.md, 2026-11-05): 2B 43.68/49.0 (0.891),
-  4B 20.4/23.51 (0.868) — the G401 row supersedes them as the latest.
+  4B 20.4/23.51 (0.868) — the R70 refresh on wheel v0.7.55 supersedes both
+  as the latest 2B card.
 - **M1 Max 16" drift is named, not resolved**: the 2026-11-26 wheel-drift check
   read 124.72 (2B, current main) with a named digest DRIFT, and the same-day
   decode census on the newer boot read 4B at 18.16 median — far off the
