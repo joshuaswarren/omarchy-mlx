@@ -1541,6 +1541,12 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeOnlineRopeOutgateSg32BF16Hd128Coh,
   SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Coh,
   SdpaDecodeOnlineRopeOutgateSg32BF16Hd256SplitCoh,
+  // Appended to keep profile kernel ids stable: G13C HD=128 SdpaOnlineRope
+  // generic N-key blocked online softmax builds (6-key and 8-key K-first
+  // variants; 8-key is the G13C default at 1024+ keys, others reachable via
+  // MLX_OMARCHY_SDPA_G13C_BLK).
+  SdpaDecodeOnlineRopeSg32BF16Hd128G13CB6,
+  SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8,
   Count,
 };
 

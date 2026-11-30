@@ -18101,6 +18101,23 @@ void GreedyQuantizedArgmax::eval_gpu(
         gemv_kernel = geometry.word;
         gemv_groups = (n + geometry.columns - 1u) / geometry.columns;
         const auto& caps = encoder.device().capabilities();
+        // BEY-05 screen knob: MLX_OMARCHY_LM_R2S16=1 routes the logits GEMV
+        // to the 512-thread (32 cols/WG) R2S16W2FastMidsbB1 build (batch-1,
+        // K % 512 == 0, N % 8 == 0); unset keeps the R2S32/default pick.
+        const char* lm_r2s16_env = omarchy::env_str("MLX_OMARCHY_LM_R2S16");
+        const bool lm_r2s16_want =
+            lm_r2s16_env != nullptr && lm_r2s16_env[0] != '\0' &&
+            std::strcmp(lm_r2s16_env, "0") != 0;
+        if (lm_r2s16_want && n >= 65536u && (params.rhs_offset % 2u == 0u) &&
+            (params.matrix_k % 512u == 0u) && (n % 8u == 0u) &&
+            x.size() == static_cast<size_t>(params.matrix_k) &&
+            encoder.device().hardware_capabilities().subgroup_size == 32u &&
+            caps.max_compute_work_group_invocations >= 512u &&
+            caps.max_compute_work_group_size[0] >= 512u) {
+          gemv_kernel =
+              omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1;
+          gemv_groups = (n + 31u) / 32u;
+        }
         const char* lm_r2s32_env = omarchy::env_str("MLX_OMARCHY_LM_R2S32");
         const bool lm_r2s32_want =
             (lm_r2s32_env != nullptr && lm_r2s32_env[0] != '\0')
@@ -18109,7 +18126,8 @@ void GreedyQuantizedArgmax::eval_gpu(
         // R2S32W2's 1024-lane workgroup is over the 512-lane bound the
         // 32-pin admission was derived at: native-32 only, checked on
         // hardware truth so a simulated subgroup_size cannot arm it.
-        if (lm_r2s32_want && n >= 65536u && (params.rhs_offset % 2u == 0u) &&
+        if (lm_r2s32_want && !lm_r2s16_want && n >= 65536u &&
+            (params.rhs_offset % 2u == 0u) &&
             encoder.device().hardware_capabilities().subgroup_size == 32u &&
             caps.max_compute_work_group_invocations >= 1024u &&
             caps.max_compute_work_group_size[0] >= 1024u) {
@@ -20189,11 +20207,27 @@ void ScaledDotProductAttention::eval_gpu(
                      : omarchy::ComputeKernel::
                            SdpaDecodeOnlineRopeSg32BF16Hd256)
               : (sdpa_g13c
-                     ? (rp.matrix_k >= 1024u
-                            ? omarchy::ComputeKernel::
-                                  SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4
-                            : omarchy::ComputeKernel::
-                                  SdpaDecodeOnlineRopeSg32BF16Hd128G13C)
+                     ? [&] {
+                           const uint32_t blk = omarchy::sdpa_g13c_blk_setting();
+                           switch (blk) {
+                             case 8u:
+                               return omarchy::ComputeKernel::
+                                   SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8;
+                             case 6u:
+                               return omarchy::ComputeKernel::
+                                   SdpaDecodeOnlineRopeSg32BF16Hd128G13CB6;
+                             case 2u:
+                               return omarchy::ComputeKernel::
+                                   SdpaDecodeOnlineRopeSg32BF16Hd128G13C;
+                             default:
+                               break;
+                           }
+                           return (blk == 4u || rp.matrix_k >= 1024u)
+                               ? omarchy::ComputeKernel::
+                                     SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4
+                               : omarchy::ComputeKernel::
+                                     SdpaDecodeOnlineRopeSg32BF16Hd128G13C;
+                         }()
                      : omarchy::ComputeKernel::
                            SdpaDecodeOnlineRopeSg32BF16Hd128);
           encoder.dispatch_compute(
