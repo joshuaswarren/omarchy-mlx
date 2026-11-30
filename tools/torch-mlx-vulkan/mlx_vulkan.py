@@ -4444,15 +4444,45 @@ def _stft(a, n_fft, hop_length, win_length, window, normalized, onesided,
     if return_complex is False:
         r = mx.stack([mx.real(r), mx.imag(r)], axis=-1)
     return r
+def _sort_idx(a, dim, descending):
+    """The index order shared by sort/argsort/msort. mx.argsort is documented
+    stable ("equal elements preserve their relative order"), so torch's
+    stable=True is honored without a defer; a stable result also satisfies
+    torch's unstable contract. Descending negates the key: integers on ~a
+    (an order-reversing bijection with no INT_MIN wraparound); floats on
+    -(NaN-pinned-to-+inf) because aten treats NaN as greater than every
+    value - descending puts NaN first, while plain -a would put it last.
+    Ascending mx.argsort already ends NaN, matching aten. Integral sorts
+    run on an explicit CPU stream (no integral argsort kernel in the
+    omarchy backend); see _mode."""
+    if descending:
+        if mx.issubdtype(a.dtype, mx.floating):
+            key = -mx.where(mx.isnan(a), mx.inf, a)
+        else:
+            key = ~a
+    else:
+        key = a
+    if mx.issubdtype(a.dtype, mx.integer):
+        with mx.stream(mx.cpu):
+            return mx.argsort(key, axis=dim)
+    return mx.argsort(key, axis=dim)
+
+
 def _sort(a, dim=-1, descending=False, stable=None):
     a = _mx(a)
-    if descending:
-        # negating keeps equal-element order semantics of torch's unstable sort
-        idx = mx.argsort(-a, axis=dim)
-    else:
-        idx = mx.argsort(a, axis=dim)
+    idx = _sort_idx(a, dim if dim is not None else -1, descending)
     v = mx.take_along_axis(a, idx, axis=dim)
     return (v, idx.astype(mx.int64))
+
+
+def _argsort(a, dim=-1, descending=False, stable=None):
+    a = _mx(a)
+    return _sort_idx(a, dim if dim is not None else -1, descending).astype(mx.int64)
+
+
+def _msort(a):
+    # torch.msort is torch.sort along dim 0 with no index output
+    return _sort(a, dim=0)[0]
 
 def _median_dim(a, dim, keepdim=False):
     # torch takes the LOWER middle element and reports its source index
@@ -7823,6 +7853,8 @@ _FUNC_SPECS = {
     "masked_fill_": lambda a, m, v: mx.where(_bool_mask(m, "aten.masked_fill_"), v, a),
     # order-stats / set family (piece 15)
     "sort": _sort,
+    "argsort": _argsort,
+    "msort": _msort,
     "median": _median,
     "median.dim": _median,
     "nanmedian": _nanmedian,
