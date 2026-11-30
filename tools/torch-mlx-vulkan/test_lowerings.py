@@ -7047,6 +7047,53 @@ def test_searchsorted_bucketize():
     print("test_searchsorted_bucketize PASS")
 
 
+def test_tensordot_vander_corrcoef_cov():
+    # PT-Q62: aten.tensordot (dims-as-pairs), aten.vander (increasing
+    # flag), aten.corrcoef and aten.cov (the normalization matrix:
+    # fweights/aweights/correction). Zero CPU fallback on the happy path.
+    a = torch.randn(4, 5, 6, 3)
+    b_int = torch.randn(6, 3, 2)
+    b_pair = torch.randn(5, 3, 2, 4)
+    x = torch.randn(6)
+    m = torch.randn(3, 9)
+    f = torch.randint(1, 4, (9,))
+    aw = torch.rand(9) + 0.5
+    one_d = torch.randn(12)
+    cases = [
+        (torch.ops.aten.tensordot.default, (a, b_int, [-2, -1], [0, 1]), {}, "tensordot"),
+        (torch.ops.aten.tensordot.default, (a, b_int, [2, 3], [0, 1]), {}, "tensordot"),
+        (torch.ops.aten.tensordot.default, (a, b_pair, [1, 3], [0, 1]), {}, "tensordot"),
+        (torch.ops.aten.vander.default, (x,), {}, "vander"),
+        (torch.ops.aten.vander.default, (x,), {"N": 4}, "vander"),
+        (torch.ops.aten.vander.default, (x,), {"N": 4, "increasing": True}, "vander"),
+        (torch.ops.aten.corrcoef.default, (m,), {}, "corrcoef"),
+        (torch.ops.aten.corrcoef.default, (one_d,), {}, "corrcoef"),
+        (torch.ops.aten.cov.default, (m,), {}, "cov"),
+        (torch.ops.aten.cov.default, (m,), {"correction": 0}, "cov"),
+        (torch.ops.aten.cov.default, (m,), {"fweights": f}, "cov"),
+        (torch.ops.aten.cov.default, (m,), {"aweights": aw}, "cov"),
+        (torch.ops.aten.cov.default, (m,), {"fweights": f, "aweights": aw}, "cov"),
+        (torch.ops.aten.cov.default, (m,), {"correction": 0, "fweights": f, "aweights": aw}, "cov"),
+    ]
+    for target, ins, kwargs, fam in cases:
+        ref = target(*ins, **kwargs)
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), dict(kwargs))
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target), kwargs)
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target), kwargs)
+        got = torch.as_tensor(out)
+        assert tuple(got.shape) == tuple(ref.shape), (
+            str(target), kwargs, got.shape, ref.shape)
+        assert np.allclose(got.float().numpy(), ref.float().numpy(), atol=1e-4), (
+            str(target), kwargs, got, ref)
+    print("test_tensordot_vander_corrcoef_cov PASS")
+
+
 if __name__ == "__main__":
     # Every module-level test_* runs: a fixed call list already let
     # test_nan_family_policy_deferrals rot uncalled (and double-listed

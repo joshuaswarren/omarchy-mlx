@@ -1313,8 +1313,15 @@ def _cumulative_trapezoid(y, x=None, dx=1, dim=-1):
 
 def _tensordot(a, b, dims_self, dims_other):
     a, b = _mx(a), _mx(b)
-    ds = [int(i) % a.ndim for i in dims_self]
-    do = [int(i) % b.ndim for i in dims_other]
+    if isinstance(dims_self, int):
+        # torch.tensordot(a, b, dims=n): contract a's last n axes with
+        # b's first n. Direct ATEN_TABLE callers can pass the int form;
+        # the aten schema always carries the two int lists.
+        ds = list(range(a.ndim - dims_self, a.ndim))
+        do = list(range(dims_self))
+    else:
+        ds = [int(i) % a.ndim for i in dims_self]
+        do = [int(i) % b.ndim for i in dims_other]
     ka = [i for i in range(a.ndim) if i not in ds]
     kb = [i for i in range(b.ndim) if i not in do]
     ap = mx.transpose(a, ka + ds)
@@ -1618,27 +1625,63 @@ def _chain_matmul(mats):
 
 
 def _cov(a, correction=1, fweights=None, aweights=None):
-    if fweights is not None or aweights is not None:
-        return _raise("cov weights")
-    a = _mx(a)
-    xc = a - mx.mean(a, axis=-1, keepdims=True)
-    n = a.shape[-1]
-    return (xc @ mx.transpose(xc)) / (n - int(correction))
+    # aten.cov(input, correction, fweights, aweights): the row-variables
+    # covariance with the ATen normalization: w = fweights * aweights,
+    # denom = sum(w) - correction, except aweights raise it to
+    # sum(w) - correction * sum(w * aweights) / sum(w) (sum(aweights)
+    # when fweights is absent). 1-D input is one variable.
+    m0 = _mx(a)
+    if m0.ndim > 2:
+        return _raise("cov ndim")
+    one_d = m0.ndim == 1
+    m = mx.reshape(m0, (1, -1)) if one_d else m0
+    w = None
+    aw = None
+    if fweights is not None:
+        w = mx.reshape(_mx(fweights), (-1,)).astype(m.dtype)
+    if aweights is not None:
+        aw = mx.reshape(_mx(aweights), (-1,)).astype(m.dtype)
+        w = aw if w is None else w * aw
+    if w is None:
+        fact = m.shape[1] - correction
+        avg = mx.sum(m, axis=1) / m.shape[1]
+        m_c = m - mx.reshape(avg, (-1, 1))
+        c = m_c @ mx.transpose(m_c, (1, 0))
+    else:
+        w_sum = mx.sum(w)
+        avg = mx.sum(m * mx.reshape(w, (1, -1)), axis=1) / w_sum
+        m_c = m - mx.reshape(avg, (-1, 1))
+        if correction == 0:
+            fact = w_sum
+        elif aweights is not None:
+            ww = w * aw if fweights is not None else w * w
+            fact = w_sum - correction * mx.sum(ww) / w_sum
+        else:
+            fact = w_sum - correction
+        c = m_c @ mx.transpose(m_c * mx.reshape(w, (1, -1)), (1, 0))
+    c = c / fact
+    return c[0, 0] if one_d else c
 
 
 def _corrcoef(a):
-    a = _mx(a)
-    if a.ndim < 2:
-        return mx.array(1.0)
-    c = _cov(a)
-    d = mx.sqrt(mx.diagonal(c))
-    return c / (d.reshape((-1, 1)) * d.reshape((1, -1)))
+    # aten.corrcoef(input): the covariance normalized by the outer product
+    # of the diagonal's sqrt (torch leaves constant rows at nan, so the
+    # division is unclamped). 1-D input is the scalar self-correlation.
+    m0 = _mx(a)
+    one_d = m0.ndim == 1
+    m = mx.reshape(m0, (1, -1)) if one_d else m0
+    c = _cov(m, 1)
+    d = mx.sqrt(mx.abs(mx.diagonal(c)))
+    out = c / (mx.reshape(d, (-1, 1)) * mx.reshape(d, (1, -1)))
+    return out[0, 0] if one_d else out
 
 
 def _vander_like(x, N=None):
     x = _mx(x)
     n = x.shape[-1] if N is None else int(N)
-    return mx.power(x.reshape((-1, 1)), (n - 1 - mx.arange(n)).reshape((1, -1)))
+    # aten.linalg_vander always emits ascending powers (the increasing flag
+    # exists only on aten.vander): [x^0, x^1, ..., x^(n-1)].
+    return mx.power(x.reshape((-1, 1)), mx.arange(n).reshape((1, -1)))
 
 def _gradient_dim(a, d, h, edge_order):
     # Uniform-spacing gradient along dim d: central differences in the
