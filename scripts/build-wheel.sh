@@ -126,6 +126,13 @@ echo "== wheel build =="
 rm -rf "$DIST_DIR"
 mkdir -p "$DIST_DIR"
 
+# A reused CMake build dir whose cache predates these CMAKE_ARGS compiles the
+# omarchy backend OUT while the python sources still reference it, and pip
+# exits 0 with a wheel that fails at import (undefined
+# mlx::core::fast::GdnConvDeltaUpdate vtable; the 2026-12-01 dist-1418
+# wheels). The build dir lives inside the prepared tree, so clear it here.
+rm -rf "$WORK_DIR/mlx/build"
+
 # setup.py appends CMAKE_ARGS to its cmake invocation; it splits the value on
 # spaces, so keep each -D flag space separated. The base args live in
 # scripts/wheel-cmake-args.sh so tests can assert the release flags.
@@ -284,6 +291,7 @@ fi
 python3 "$ROOT/scripts/openblas_isolation.py" vendor "$wheel"
 python3 "$ROOT/scripts/openblas_isolation.py" check-layout "$wheel"
 python3 "$ROOT/scripts/openblas_isolation.py" check "$wheel"
+python3 "$ROOT/scripts/wheel_symbol_closure.py" "$wheel"
 
 echo "== mlx distribution alias =="
 # The wheel installs the `mlx` module but registers only the
