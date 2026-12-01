@@ -990,9 +990,9 @@ class TestOmarchyTorchBackend(unittest.TestCase):
                      float((got - ref.float()).abs().max())))
 
     def test_reciprocal_frac_parity(self):
-        """PT-AL-e: aten.reciprocal/frac lower in the wheel backend —
-        fp32 and bf16 parity incl. the sign-kept frac contract and the
-        in-place aten aliases."""
+        """PT-AL-e: aten.reciprocal/rsqrt/frac lower in the wheel backend —
+        fp32 and bf16 parity incl. the sign-kept frac contract, rsqrt's
+        1/sqrt relationship, and the in-place aten aliases."""
         import mlx.core as mx
         import numpy as np
         import torch
@@ -1000,18 +1000,20 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         from mlx.omarchy_torch import ATEN_TABLE
 
         x = torch.tensor([[-2.3, -0.7, -0.5, 0.0], [0.25, 1.9, 8.0, -4.0]])
+        xr = torch.tensor([[0.25, 1.0, 4.0, 9.0], [0.0625, 2.0, 16.0, 49.0]])
         cases = [
-            ("reciprocal", torch.reciprocal(x)),
-            ("frac", torch.frac(x)),
-            ("reciprocal_", torch.reciprocal(x)),
-            ("frac_", torch.frac(x)),
+            ("reciprocal", x, torch.reciprocal(x)),
+            ("frac", x, torch.frac(x)),
+            ("reciprocal_", x, torch.reciprocal(x)),
+            ("frac_", x, torch.frac(x)),
+            ("rsqrt", xr, torch.rsqrt(xr)),
         ]
-        for name, ref in cases:
+        for name, inp, ref in cases:
             lowering = ATEN_TABLE[name]
             for dtype, tol in ((torch.float32, 1e-5),
                                (torch.bfloat16, 2e-2)):
-                m = (mx.array(x.float().numpy()).astype(mx.bfloat16)
-                     if dtype == torch.bfloat16 else mx.array(x.numpy()))
+                m = (mx.array(inp.float().numpy()).astype(mx.bfloat16)
+                     if dtype == torch.bfloat16 else mx.array(inp.numpy()))
                 got = torch.from_numpy(
                     np.array(lowering(m).astype(mx.float32)))
                 self.assertTrue(
