@@ -5919,9 +5919,14 @@ bool sdpa_online_rope_enabled(
     // Same deference as the online_wanted gate in
     // ScaledDotProductAttention::eval_gpu: this fold dispatches ahead of
     // that gate, so without it a split arm still runs the fused kernel.
+    // decode_path_override's contract governs the deference too: only
+    // an enabled value requests a split-K arm. "0" disables the
+    // override - it must not veto the online default (issue 1017:
+    // an arm that wrote =0 instead of unsetting ran the legacy route).
     auto split_set = [](const char* name) {
       const char* v = omarchy::env_str(name);
-      return v != nullptr && v[0] != '\0';
+      return v != nullptr && v[0] != '\0' &&
+          !(v[0] == '0' && v[1] == '\0');
     };
     if (split_set("MLX_OMARCHY_SDPA_DECODE_SPLIT") ||
         split_set("MLX_OMARCHY_SDPA_SPLIT_PV") ||
