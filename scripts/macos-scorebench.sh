@@ -25,9 +25,15 @@ command -v python3 >/dev/null || { echo "python3 not found - install Command Lin
 
 # A neutral environment: no omarchy or Vulkan variables may leak into the
 # stock upstream stack.
-for v in $(env | grep -oE '^(MLX_OMARCHY|VK_[A-Z_]+|VULKAN_[A-Z_]+)=' | tr -d '='); do
+for v in $(env | grep -oE '^(MLX_OMARCHY[A-Z_]*|VK_[A-Z_]+|VULKAN_[A-Z_]+)=' | tr -d '='); do
   unset "$v" 2>/dev/null || true
 done
+# The scrub above must leave no omarchy knob behind, or the macOS number
+# is not the stock-upstream number the Linux row is set against.
+if env | grep -qE '^MLX_OMARCHY[A-Z_]*='; then
+  echo "an MLX_OMARCHY variable survived the scrub: $(env | grep -oE '^MLX_OMARCHY[A-Z_]*' | tr '\n' ' ')" >&2
+  exit 1
+fi
 
 # ---- payloads: fetched at a pinned commit, verified by sha256 ----------
 PIN=5f17af139086bc8f64be7348d7a058e4c09b57e2
