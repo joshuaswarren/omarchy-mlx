@@ -122,10 +122,12 @@ TEST_CASE("rope position-index edge cases: 0, 1, max_ctx") {
     // the fused route
     array fused = fast::rope_rms_norm(
         x, D, w, 1e-5f, false, base, 1.0f, pos.offset, stream);
-    // the composed route
+    // the composed route: keep the norm output so the host reference
+    // rotates the same pre-rope tensor the engine consumes
+    array normed = fast::rms_norm(x, w, 1e-5f, stream);
     array composed = fast::rope(
-        fast::rms_norm(x, w, 1e-5f, stream), D, false, base, 1.0f, pos.offset);
-    eval({fused, composed});
+        normed, D, false, base, 1.0f, pos.offset);
+    eval({fused, composed, normed});
     omarchy::get_command_encoder(stream).synchronize();
 
     auto readback = [](const array& a) {
@@ -148,7 +150,7 @@ TEST_CASE("rope position-index edge cases: 0, 1, max_ctx") {
 
     // the host-double reference at this position (the tolerance scales
     // with pos: fp32 sin/cos of large angles loses precision)
-    auto plain = readback(composed);
+    auto plain = readback(normed);
     float tol = pos.offset <= 1 ? 1e-4f : 1e-2f;
     auto ref = rope_ref(plain, rows, D, base, pos.offset);
     CHECK(finite_and_close(composed, ref, tol));
