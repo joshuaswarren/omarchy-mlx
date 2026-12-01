@@ -1578,3 +1578,55 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
     if (fused_ready) CHECK(dc == 1u);
   }
 }
+
+TEST_CASE("omarchy fast::depth_attention and inkling_moe_combine shape guards") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  const Stream stream = default_stream(Device::gpu);
+
+  // 1. depth_attention rejects blocks whose trailing dims do not match partial.
+  {
+    array bad_blocks = zeros({1, 1, 128}, float32, stream);
+    array partial = zeros({2, 128}, float32, stream);
+    array queries = zeros({1, 128}, float32, stream);
+    CHECK_THROWS_AS(
+        fast::depth_attention(bad_blocks, partial, queries, 1.0f / std::sqrt(128.0f), stream),
+        std::invalid_argument);
+  }
+
+  // 2. inkling_moe_combine falls back cleanly when weights broadcast across leading dims.
+  {
+    std::vector<float> ex_f(2 * 8 * 128);
+    std::vector<float> wt_f(1 * 8);
+    for (size_t i = 0; i < ex_f.size(); ++i) {
+      ex_f[i] = static_cast<float>((int(i % 19) - 9)) * 0.25f;
+    }
+    for (size_t k = 0; k < wt_f.size(); ++k) {
+      wt_f[k] = 0.1f * static_cast<float>(k + 1);
+    }
+    array ex = astype(array(ex_f.data(), Shape{2, 8, 128}, float32), bfloat16, stream);
+    array wt(wt_f.data(), Shape{1, 8}, float32);
+    ex.eval();
+    wt.eval();
+
+    setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+    array ref = fast::inkling_moe_combine(ex, wt, stream);
+    ref.eval();
+    unsetenv("MLX_OMARCHY_INKLING_FUSE");
+
+    array got = fast::inkling_moe_combine(ex, wt, stream);
+    got.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+
+    REQUIRE(got.shape() == ref.shape());
+    auto vr = flat(ref, stream);
+    auto vg = flat(got, stream);
+    REQUIRE(vr.size() == vg.size());
+    double max_abs = 0.0;
+    for (size_t i = 0; i < vr.size(); ++i) {
+      max_abs = std::max(max_abs, std::abs(double(vg[i]) - double(vr[i])));
+    }
+    CHECK(max_abs < 1e-5);
+  }
+}
