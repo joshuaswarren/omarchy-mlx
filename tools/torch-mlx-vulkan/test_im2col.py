@@ -146,16 +146,16 @@ def test_rank3_input_port():
     got = mv._im2col(mx.array(x3.numpy()), (3, 3))
     want = F.unfold(x3.unsqueeze(0), (3, 3))
     assert tuple(got.shape) == tuple(want.squeeze(0).shape), (got.shape, want.shape)
-    assert np.allclose(got.numpy(), want.squeeze(0).numpy(), atol=0, rtol=0), "rank-3 im2col parity"
+    assert np.allclose(np.array(got), want.squeeze(0).numpy(), atol=0, rtol=0), "rank-3 im2col parity"
     back = mv._col2im(got, (7, 8), (3, 3))
     want_back = F.fold(want, (7, 8), (3, 3)).squeeze(0)
     assert tuple(back.shape) == tuple(want_back.shape), (back.shape, want_back.shape)
-    assert np.allclose(back.numpy(), want_back.numpy(), atol=0, rtol=0), "rank-3 col2im round-trip"
+    assert np.allclose(np.array(back), want_back.numpy(), atol=0, rtol=0), "rank-3 col2im round-trip"
     # 4-D regression: unchanged behavior for the batched path.
     x4 = torch.randn(2, 3, 7, 8, dtype=torch.float32)
     got4 = mv._im2col(mx.array(x4.numpy()), (3, 3))
     want4 = F.unfold(x4, (3, 3))
-    assert np.array_equal(got4.numpy(), want4.numpy()), "4-D regression"
+    assert np.array_equal(np.array(got4), want4.numpy()), "4-D regression"
 
 
 if __name__ == "__main__":
