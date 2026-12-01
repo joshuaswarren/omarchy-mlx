@@ -89,6 +89,10 @@ vec4 unpack_bf16x4(uvec2 packed) {
 }
 
 void main() {
+  uint m_row = gl_WorkGroupID.y;
+  if (m_row >= params.matrix_m) {
+    return;
+  }
   uint batch_index = gl_WorkGroupID.z;
   uint remaining = batch_index;
   uint a_batch = 0u;
@@ -100,7 +104,7 @@ void main() {
     b_batch += coord * params.out_strides[axis - 1u];
   }
 
-  uint a_base = params.lhs_offset + a_batch;
+  uint a_base = params.lhs_offset + a_batch + m_row * params.lhs_gap;
   uint b_base = params.rhs_offset + b_batch;
   uint row_groups = params.matrix_n / 4u;
   uint lane_k = gl_SubgroupInvocationID * 4u;
@@ -151,7 +155,8 @@ void main() {
   accumulator3 = subgroupAdd(accumulator3);
 
     if (gl_SubgroupInvocationID == 0u) {
-      uint output_index = batch_index * params.matrix_n + row;
+      uint output_index =
+          (batch_index * params.matrix_m + m_row) * params.matrix_n + row;
       output_data.values[params.output_offset + output_index] =
           bf16_store(accumulator0);
       output_data.values[params.output_offset + output_index + 1u] =

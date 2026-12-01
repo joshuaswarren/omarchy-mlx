@@ -9901,3 +9901,64 @@ TEST_CASE("single-row matvec sums 1..32 exactly through the subgroup reduction")
     CHECK_EQ(got[row], 528.0f);
   }
 }
+
+TEST_CASE("small-M bf16 matmul (M=2..16) routes to MatmulVecBF16 bit-exact to M=1") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  if (caps.subgroup_size != 32u ||
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) ==
+          0) {
+    skip("subgroup size != 32 or no SHUFFLE_RELATIVE; MatmulVecBF16 is not routed");
+    return;
+  }
+  Stream stream = gpu_stream();
+  constexpr int B = 2;
+  constexpr int M = 8;
+  constexpr int K = 256;
+  constexpr int N = 32;
+  std::vector<float> a_vals(B * M * K);
+  for (size_t i = 0; i < a_vals.size(); ++i) {
+    a_vals[i] = float(int(i % 17) - 8) * 0.0625f;
+  }
+  std::vector<float> w_vals(N * K);
+  for (size_t i = 0; i < w_vals.size(); ++i) {
+    w_vals[i] = float(int((i * 7 + 3) % 19) - 9) * 0.0625f;
+  }
+  array a = astype(array(a_vals.begin(), Shape{B, M, K}, float32), bfloat16, stream);
+  array w = transpose(
+      astype(array(w_vals.begin(), Shape{N, K}, float32), bfloat16, stream),
+      {1, 0},
+      stream);
+  eval({a, w});
+  omarchy::get_command_encoder(stream).synchronize();
+
+  // Reference: M=1 row-by-row through MatmulVecBF16.
+  std::vector<float> ref;
+  ref.reserve(B * M * N);
+  for (int b = 0; b < B; ++b) {
+    for (int m = 0; m < M; ++m) {
+      array row_a = slice(a, Shape{b, m, 0}, Shape{b + 1, m + 1, K}, stream);
+      array row_out = matmul(row_a, w, stream);
+      eval(row_out);
+      auto r = readback_f32(stream, row_out);
+      ref.insert(ref.end(), r.begin(), r.end());
+    }
+  }
+
+  unsetenv("MLX_OMARCHY_NO_MATMUL_VEC_BF16_MULTI");
+  auto& trace = omarchy::trace::counters();
+  const auto before = trace.vk_compute_dispatches.load();
+  array out = matmul(a, w, stream);
+  eval(out);
+  omarchy::get_command_encoder(stream).synchronize();
+  CHECK_EQ(trace.vk_compute_dispatches.load() - before, 1u);
+  CHECK_EQ(trace.last_dispatched_kernel.load(),
+           static_cast<int64_t>(omarchy::ComputeKernel::MatmulVecBF16));
+  auto got = readback_f32(stream, out);
+  REQUIRE_EQ(got.size(), ref.size());
+  for (size_t i = 0; i < ref.size(); ++i) {
+    CHECK_EQ(got[i], ref[i]);
+  }
+}

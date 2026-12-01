@@ -1333,8 +1333,16 @@ void dispatch_matmul(
     bf16_vec_aligned = ((params.in_strides[axis] |
         params.out_strides[axis]) & 3u) == 0u;
   }
+  const char* bf16_vec_multi_env =
+      std::getenv("MLX_OMARCHY_NO_MATMUL_VEC_BF16_MULTI");
+  const bool bf16_vec_multi_disabled = bf16_vec_multi_env != nullptr &&
+      bf16_vec_multi_env[0] != '\0' && std::strcmp(bf16_vec_multi_env, "0") != 0;
+  const bool bf16_vec_m_ok = params.matrix_m == 1u ||
+      (!bf16_vec_multi_disabled && !xe16 && !coopmat && !direct && !direct16 &&
+       !bf16_fma && params.matrix_m > 1u && params.matrix_m < 32u &&
+       (params.lhs_gap & 3u) == 0u);
   const bool bf16_vec = !sdpa && out.dtype() == bfloat16 &&
-      params.matrix_m == 1u &&
+      bf16_vec_m_ok &&
       b_transposed && !a_transposed && !use_c && alpha == 1.0f &&
       (params.matrix_k % 128u) == 0u && (params.matrix_n % 4u) == 0u &&
       (caps.subgroup_size == 32u ||
@@ -1359,7 +1367,7 @@ void dispatch_matmul(
         bindings,
         params,
         matrix_group_count(params.matrix_n, 4u),
-        1u,
+        params.matrix_m,
         checked_u32(batch_count, name, out));
     return;
   }
