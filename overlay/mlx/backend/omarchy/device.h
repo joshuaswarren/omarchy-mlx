@@ -302,7 +302,15 @@ inline constexpr std::string_view kBoardsWithoutSubmissionTimestamps[] = {
 
 // Pure board lookup: whether a per-submission timestamp compute submit can
 // reach the device on the board with this device name.
+// MLX_OMARCHY_SUBMIT_TIMESTAMPS=0 screens the no-timestamp path on any
+// board; =1 opts a listed board back in (unqualified: the G18G refusal is a
+// driver admission check, not a measured route).
 inline bool submission_timestamps_supported(std::string_view device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_SUBMIT_TIMESTAMPS")) {
+    if (env[0] != '\0') {
+      return std::strcmp(env, "0") != 0;
+    }
+  }
   for (const auto board : kBoardsWithoutSubmissionTimestamps) {
     if (device_name.find(board) != std::string_view::npos) {
       return false;
