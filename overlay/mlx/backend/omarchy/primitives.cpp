@@ -23514,6 +23514,56 @@ void InklingMoeRouter::eval_gpu(
   params.output_offset = checked_item_offset(idx_out, idx_out.size(), tag, idx_out);
   params.aux_size = checked_item_offset(wt_out, wt_out.size(), tag, idx_out);
 
+  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_ROUTER_SPLIT");
+  const bool split_enabled = (split_env == nullptr || split_env[0] != '0');
+  const bool use_split =
+      split_enabled && inkling_sg32_ok(encoder.device(), 128u) &&
+      E >= 32u && E <= 256u && top_k_ <= 16 && D >= 512u && N <= 16u;
+  if (use_split) {
+    array scores(
+        Shape{static_cast<int>(N), static_cast<int>(E)}, float32, nullptr, {});
+    scores.set_data(allocate_omarchy(scores.nbytes()));
+    encoder.add_temporary(scores);
+
+    omarchy::ComputeParams p1;
+    p1.count = checked_u32(N, tag, idx_out);
+    p1.matrix_m = checked_u32(E, tag, idx_out);
+    p1.matrix_n = checked_u32(D, tag, idx_out);
+    p1.lhs_offset = checked_item_offset(xv, xv.size(), tag, idx_out);
+    p1.rhs_offset = checked_item_offset(wt, wt.size(), tag, idx_out);
+    p1.output_offset = 0u;
+    std::array<omarchy::ComputeBinding, 3> b1{
+        binding(xv), binding(wt), binding(scores)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingMoeRouterScoresSg32F32,
+        b1,
+        p1,
+        checked_u32((E + 3u) / 4u, tag, idx_out),
+        checked_u32(N, tag, idx_out),
+        1u);
+
+    omarchy::ComputeParams p2;
+    p2.count = checked_u32(N, tag, idx_out);
+    p2.matrix_m = checked_u32(E, tag, idx_out);
+    p2.matrix_k = checked_u32(top_k_, tag, idx_out);
+    p2.alpha = route_scale_;
+    p2.beta = eps_;
+    p2.lhs_offset = 0u;
+    p2.rhs_offset = checked_item_offset(bi, bi.size(), tag, idx_out);
+    p2.output_offset = checked_item_offset(idx_out, idx_out.size(), tag, idx_out);
+    p2.aux_size = checked_item_offset(wt_out, wt_out.size(), tag, idx_out);
+    std::array<omarchy::ComputeBinding, 4> b2{
+        binding(scores), binding(bi), binding(idx_out), binding(wt_out)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingMoeRouterTopKF32,
+        b2,
+        p2,
+        checked_u32(N, tag, idx_out),
+        1u,
+        1u);
+    return;
+  }
+
   std::array<omarchy::ComputeBinding, 5> bindings{
       binding(xv), binding(wt), binding(bi), binding(idx_out), binding(wt_out)};
   const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
@@ -24071,6 +24121,107 @@ void InklingPostMlpConvRes::eval_gpu(
       params,
       checked_u32(B, tag, nh),
       checked_u32(L, tag, nh),
+      1u);
+}
+
+bool InklingRelLogitsMask::use_fallback(Stream s) {
+  return !inkling_caps_ok(s, 3u, 256u, 0u);
+}
+
+void InklingRelLogitsMask::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const array& rs_in = inputs.at(0);
+  const array& pr_in = inputs.at(1);
+  array& out = outputs.at(0);
+  const size_t L = static_cast<size_t>(rs_in.shape(0));
+  const size_t Hq = static_cast<size_t>(rs_in.shape(1));
+  const size_t Dr = static_cast<size_t>(rs_in.shape(2));
+  const size_t R = static_cast<size_t>(pr_in.shape(1));
+  const size_t S = static_cast<size_t>(num_keys_);
+  out.set_data(allocate_omarchy(out.nbytes()));
+  const size_t total = Hq * L * S;
+  if (total == 0) {
+    return;
+  }
+  std::optional<array> rs_m, pr_m;
+  if (!rs_in.flags().row_contiguous) rs_m = materialize_batched_matrix(rs_in, tag, out, s);
+  if (!pr_in.flags().row_contiguous) pr_m = materialize_batched_matrix(pr_in, tag, out, s);
+  const array& rs = rs_m ? *rs_m : rs_in;
+  const array& pr = pr_m ? *pr_m : pr_in;
+
+  omarchy::ComputeParams params;
+  params.count = checked_u32(total, tag, out);
+  params.aux_size = checked_u32(L, tag, out);
+  params.aux_offset = checked_u32(Dr, tag, out);
+  params.matrix_m = checked_u32(Hq, tag, out);
+  params.matrix_n = checked_u32(S, tag, out);
+  params.matrix_k = checked_u32(R, tag, out);
+  params.flags = is_rotating_ ? 1u : 0u;
+  params.shape[0] = static_cast<uint32_t>(q_start_);
+  params.shape[1] = static_cast<uint32_t>(key_end_);
+  params.shape[2] = static_cast<uint32_t>(rot_idx_);
+  params.shape[3] = static_cast<uint32_t>(sliding_window_);
+  params.lhs_offset = checked_item_offset(rs, rs.size(), tag, out);
+  params.rhs_offset = checked_item_offset(pr, pr.size(), tag, out);
+  params.output_offset = checked_item_offset(out, out.size(), tag, out);
+
+  std::array<omarchy::ComputeBinding, 3> bindings{binding(rs), binding(pr), binding(out)};
+  const uint32_t gx = checked_u32((total + 255u) / 256u, tag, out);
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::InklingRelLogitsMaskBF16, bindings, params, gx, 1u, 1u);
+}
+
+bool InklingMessageGatePreDown::use_fallback(Stream s) {
+  return !inkling_caps_ok(s, 4u, 256u, 2048u);
+}
+
+void InklingMessageGatePreDown::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const array& h_in = inputs.at(0);
+  const array& msg_in = inputs.at(1);
+  const array& w_in = inputs.at(2);
+  array& out = outputs.at(0);
+  const size_t D = static_cast<size_t>(h_in.shape(-1));
+  const size_t R = static_cast<size_t>(w_in.shape(0));
+  const size_t N = D > 0 ? h_in.size() / D : 0;
+  out.set_data(allocate_omarchy(out.nbytes()));
+  if (out.size() == 0 || N == 0) {
+    return;
+  }
+  std::optional<array> h_m, m_m, w_m;
+  if (!h_in.flags().row_contiguous) h_m = materialize_batched_matrix(h_in, tag, out, s);
+  if (!msg_in.flags().row_contiguous) m_m = materialize_batched_matrix(msg_in, tag, out, s);
+  if (!w_in.flags().row_contiguous) w_m = materialize_batched_matrix(w_in, tag, out, s);
+  const array& hv = h_m ? *h_m : h_in;
+  const array& mv = m_m ? *m_m : msg_in;
+  const array& wv = w_m ? *w_m : w_in;
+
+  omarchy::ComputeParams params;
+  params.count = checked_u32(N, tag, out);
+  params.matrix_m = checked_u32(R, tag, out);
+  params.matrix_n = checked_u32(D, tag, out);
+  params.alpha = eps_;
+  params.lhs_offset = checked_item_offset(hv, hv.size(), tag, out);
+  params.rhs_offset = checked_item_offset(mv, mv.size(), tag, out);
+  params.aux_offset = checked_item_offset(wv, wv.size(), tag, out);
+  params.output_offset = checked_item_offset(out, out.size(), tag, out);
+
+  std::array<omarchy::ComputeBinding, 4> bindings{
+      binding(hv), binding(mv), binding(wv), binding(out)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::InklingMessageGatePreDownBF16,
+      bindings,
+      params,
+      checked_u32(R, tag, out),
+      checked_u32(N, tag, out),
       1u);
 }
 

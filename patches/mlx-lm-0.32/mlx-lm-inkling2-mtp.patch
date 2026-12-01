@@ -892,10 +892,10 @@ index d89a454..ec860f6 100644
          logits = self.lm_head(hidden_states)
          if self.sharding_group is not None:
 diff --git a/mlx_lm/models/inkling2/layers.py b/mlx_lm/models/inkling2/layers.py
-index 845d7ec..cd5adc5 100644
+index 119bff8..8707611 100644
 --- a/mlx_lm/models/inkling2/layers.py
 +++ b/mlx_lm/models/inkling2/layers.py
-@@ -492,6 +492,39 @@ class Attention(nn.Module):
+@@ -547,6 +547,39 @@ class Attention(nn.Module):
              )
              return attn_output.transpose(0, 2, 1, 3)
  
@@ -935,7 +935,7 @@ index 845d7ec..cd5adc5 100644
          return _attention_reference(
              query,
              key,
-@@ -1036,6 +1069,8 @@ class DecoderLayer(nn.Module):
+@@ -1109,6 +1142,8 @@ class DecoderLayer(nn.Module):
              )
  
          if conv is not None:

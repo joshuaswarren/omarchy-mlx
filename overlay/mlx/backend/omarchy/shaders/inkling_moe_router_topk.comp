@@ -1,0 +1,99 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Pass 2 of 32-WG multi-core coalesced Inkling-2 TopKRouter:
+//   scores:  (N, E) float32 (binding 0, lhs_offset, E <= 256)
+//   bias:    (E,)   float32 (binding 1, rhs_offset)
+//   indices: (N, K) uint32  (binding 2, output_offset, K <= 16)
+//   weights: (N, K) float32 (binding 3, aux_offset)
+//
+// Grid = (N, 1, 1), local_size_x = 256. Reads only E floats (512 B for E=128).
+
+#version 460
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer ScoresBuf { float values[]; } scores_data;
+layout(set = 0, binding = 1, std430) readonly buffer BiasBuf { float values[]; } bias_data;
+layout(set = 0, binding = 2, std430) writeonly buffer IdxBuf { uint values[]; } idx_data;
+layout(set = 0, binding = 3, std430) writeonly buffer WtBuf { float values[]; } wt_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;     // weights element offset
+  uint aux_offset;
+  uint matrix_m;     // E
+  uint matrix_n;
+  uint matrix_k;     // K
+  uint flags;
+  float alpha;       // route_scale
+  float beta;        // eps
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+shared float s_score[256];
+shared float s_biased[256];
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint E = params.matrix_m;
+  uint K = params.matrix_k;
+
+  if (tid < E) {
+    float sc = scores_data.values[params.lhs_offset + t * E + tid];
+    s_score[tid] = sc;
+    s_biased[tid] = sc + bias_data.values[params.rhs_offset + tid];
+  }
+  barrier();
+
+  if (tid == 0u) {
+    uint picked[16];
+    float picked_s[16];
+    float denom = 0.0;
+    for (uint k = 0u; k < K; ++k) {
+      uint best_e = 0u;
+      bool found = false;
+      float best_v = 0.0;
+      for (uint e = 0u; e < E; ++e) {
+        bool used = false;
+        for (uint p = 0u; p < k; ++p) {
+          if (picked[p] == e) {
+            used = true;
+            break;
+          }
+        }
+        if (!used) {
+          float v = s_biased[e];
+          if (!found || v > best_v) {
+            found = true;
+            best_v = v;
+            best_e = e;
+          }
+        }
+      }
+      picked[k] = best_e;
+      float ps = s_score[best_e];
+      picked_s[k] = ps;
+      denom += ps;
+    }
+    float inv_d = params.alpha / (denom + params.beta);
+    uint ib = params.output_offset + t * K;
+    uint wb = params.aux_size + t * K;
+    for (uint k = 0u; k < K; ++k) {
+      idx_data.values[ib + k] = picked[k];
+      wt_data.values[wb + k] = picked_s[k] * inv_d;
+    }
+  }
+}
