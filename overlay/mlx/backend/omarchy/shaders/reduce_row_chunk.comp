@@ -1,0 +1,173 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Two-phase row sum reduction over the last axes of a row-contiguous float
+// input, phase 1 of 2: splits each long row across `params.matrix_n`
+// workgroups (256 invocations each) along gl_WorkGroupID.x, with rows along
+// gl_WorkGroupID.y (grid-strided when output_size > 65535).
+//
+// Each workgroup reduces a contiguous 8-element-aligned slice of the row using
+// 128-bit coalesced vector loads (uvec4 = 8 bf16/f16 elems, vec4 = 4 f32
+// elems) with 4x unrolling into independent float32 vec4 accumulators, peeling
+// any <8 leading/trailing unaligned elements through the scalar binding. A
+// fixed shared-memory tree writes one float32 partial per (row, chunk) to the
+// scratch buffer, which reduce_row_combine.comp reduces to the final output.
+//
+// Variants: float32 (default), -DUSE_FP16, -DUSE_BF16. Accumulation is always
+// float32 so 16-bit storage never narrows an intermediate partial.
+#version 460
+
+#ifdef USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define STORAGE_TYPE float16_t
+#define VEC_TYPE uvec4
+#define VEC_ELEMS 8u
+#define VEC_MASK 7u
+#define VEC_SHIFT 3u
+#define LOAD_VALUE(x) float(x)
+void accum_vec(inout vec4 a0, inout vec4 a1, uvec4 v) {
+  vec2 p0 = unpackHalf2x16(v.x);
+  vec2 p1 = unpackHalf2x16(v.y);
+  vec2 p2 = unpackHalf2x16(v.z);
+  vec2 p3 = unpackHalf2x16(v.w);
+  a0 += vec4(p0, p1);
+  a1 += vec4(p2, p3);
+}
+#elif defined(USE_BF16)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define STORAGE_TYPE uint16_t
+#define VEC_TYPE uvec4
+#define VEC_ELEMS 8u
+#define VEC_MASK 7u
+#define VEC_SHIFT 3u
+#define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
+void accum_vec(inout vec4 a0, inout vec4 a1, uvec4 v) {
+  a0 += uintBitsToFloat(v << 16u);
+  a1 += uintBitsToFloat(v & 0xffff0000u);
+}
+#else
+#define STORAGE_TYPE float
+#define VEC_TYPE vec4
+#define VEC_ELEMS 4u
+#define VEC_MASK 3u
+#define VEC_SHIFT 2u
+#define LOAD_VALUE(x) float(x)
+void accum_vec(inout vec4 a0, inout vec4 a1, vec4 v) {
+  a0 += v;
+}
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Input {
+  STORAGE_TYPE values[];
+} input_data;
+layout(set = 0, binding = 1, std430) writeonly buffer Scratch {
+  float values[];
+} scratch_data;
+layout(set = 0, binding = 2, std430) readonly buffer InputVec {
+  VEC_TYPE values[];
+} input_vec;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+} params;
+
+shared float partial[256];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint chunk = gl_WorkGroupID.x;
+  uint chunks = params.matrix_n;
+  uint n = params.reduce_size;
+  // Round per-chunk element span up to a multiple of 8 so 8-aligned rows give
+  // every chunk a 16-byte-aligned start address for coalesced 128-bit loads.
+  uint chunk_elems = ((((n - 1u) / chunks) + 1u) + 7u) & ~7u;
+  uint used_chunks = ((n - 1u) / chunk_elems) + 1u;
+
+  for (uint row = gl_WorkGroupID.y; row < params.output_size;
+       row += gl_NumWorkGroups.y) {
+    if (chunk >= used_chunks) {
+      if (tid == 0u) {
+        scratch_data.values[row * chunks + chunk] = 0.0;
+      }
+      continue;
+    }
+
+    uint lo = chunk * chunk_elems;
+    uint hi = (n - lo < chunk_elems) ? n : (lo + chunk_elems);
+    uint base = params.lhs_offset + row * n;
+    uint start = base + lo;
+    uint end = base + hi;
+
+    uint aligned_start = (start + VEC_MASK) & ~VEC_MASK;
+    uint aligned_end = end & ~VEC_MASK;
+
+    float acc = 0.0;
+    if (aligned_start >= aligned_end) {
+      for (uint idx = start + tid; idx < end; idx += 256u) {
+        acc += LOAD_VALUE(input_data.values[idx]);
+      }
+    } else {
+      if (start + tid < aligned_start) {
+        acc += LOAD_VALUE(input_data.values[start + tid]);
+      }
+      if (aligned_end + tid < end) {
+        acc += LOAD_VALUE(input_data.values[aligned_end + tid]);
+      }
+
+      uint v_lo = aligned_start >> VEC_SHIFT;
+      uint v_hi = aligned_end >> VEC_SHIFT;
+      vec4 a0 = vec4(0.0);
+      vec4 a1 = vec4(0.0);
+      vec4 b0 = vec4(0.0);
+      vec4 b1 = vec4(0.0);
+      uint vi = v_lo + tid;
+      for (; vi + 768u < v_hi; vi += 1024u) {
+        VEC_TYPE u0 = input_vec.values[vi];
+        VEC_TYPE u1 = input_vec.values[vi + 256u];
+        VEC_TYPE u2 = input_vec.values[vi + 512u];
+        VEC_TYPE u3 = input_vec.values[vi + 768u];
+        accum_vec(a0, a1, u0);
+        accum_vec(b0, b1, u1);
+        accum_vec(a0, a1, u2);
+        accum_vec(b0, b1, u3);
+      }
+      for (; vi < v_hi; vi += 256u) {
+        VEC_TYPE u = input_vec.values[vi];
+        accum_vec(a0, a1, u);
+      }
+      vec4 s = (a0 + a1) + (b0 + b1);
+      acc += (s.x + s.y) + (s.z + s.w);
+    }
+
+    partial[tid] = acc;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+      if (tid < stride) {
+        partial[tid] = partial[tid] + partial[tid + stride];
+      }
+      barrier();
+    }
+    if (tid == 0u) {
+      scratch_data.values[row * chunks + chunk] = partial[0];
+    }
+    barrier();
+  }
+}
