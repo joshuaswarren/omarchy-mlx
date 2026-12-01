@@ -39,9 +39,11 @@ std::vector<float> rope_ref(
       double c = std::cos(theta);
       double s = std::sin(theta);
       for (int b = 0; b < 2; ++b) {
-        float x0 = x[(r * width + 2 * h) + b];
+        float x0 = x[(r * width + 2 * h)];
         float x1 = x[(r * width + 2 * h + 1)];
         // even dim: x0*cos - x1*sin; odd dim: x0*sin + x1*cos
+        // x0/x1 are always the (even, odd) pair regardless of b; b only
+        // selects which output formula runs.
         float v = b == 0 ? x0 * static_cast<float>(c) - x1 * static_cast<float>(s)
                          : x0 * static_cast<float>(s) + x1 * static_cast<float>(c);
         out[r * width + 2 * h + b] = v;
