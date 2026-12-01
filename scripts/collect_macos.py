@@ -219,6 +219,23 @@ def _spec_hex_list(value):
     return out or None
 
 
+def _u32_hex(value):
+    # IORegistry OSData 4-byte host-endian integer as hex (e.g. dart-options
+    # <25000000> -> "0x25"); other binary blobs as raw hex, ints as hex.
+    # Passing raw OSData bytes to _text() decoded <25000000> as ASCII "%".
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        if not value:
+            return None
+        if len(value) == 4:
+            return "0x%x" % int.from_bytes(value, "little")
+        return "0x" + value.hex()[:254]
+    if isinstance(value, int) and not isinstance(value, bool):
+        return "0x%x" % value
+    return _text(value)
+
+
 # IODeviceTree-plane whitelist: exactly the keys a reader (and the
 # omarchy-ane promotion tooling) consumes. A whitelist, not a blacklist:
 # nothing outside this set can reach the summary macOS block.
@@ -507,8 +524,8 @@ try:
                 # dropped value (marker added below).
                 entry["iommu_cells"] = None
                 # dart-options is a dart-internal ID (t6021: 0x25-class),
-                # NOT a stream map; recorded for completeness.
-                entry["dart_options"] = _text(node.get("dart-options"))
+                # NOT a stream map; recorded as host-endian hex.
+                entry["dart_options"] = _u32_hex(node.get("dart-options"))
                 out["dart_nodes"].append(entry)
             else:
                 # Engine sub-window hunt: record IORegistry children
