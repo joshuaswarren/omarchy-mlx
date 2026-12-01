@@ -807,6 +807,20 @@ target_link_options(omarchy_sdpa_split_tests
 add_test(NAME omarchy_sdpa_split_tests
          COMMAND omarchy_sdpa_split_tests)
 
+# RoPE position-index edge cases (0, 1, max_ctx): the fused and the composed
+# rope_rms_norm/rope chains must agree bit-for-bit and match the host-double
+# reference at every position boundary.
+add_executable(omarchy_rope_position_edge_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_rope_position_edges.cpp)
+target_link_libraries(omarchy_rope_position_edge_tests PRIVATE mlx doctest)
+target_compile_options(omarchy_rope_position_edge_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_rope_position_edge_tests
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
+add_test(NAME omarchy_rope_position_edge_tests
+         COMMAND omarchy_rope_position_edge_tests)
+
+
 # FUSE-3 fold 1: the split pass 1 with the rope norm+rotation folded into
 # its Q load writes the same scratch as the unfused rope_rms_norm + pass 1
 # pair, word for word.
