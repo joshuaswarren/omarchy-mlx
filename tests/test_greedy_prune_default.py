@@ -257,8 +257,8 @@ class GreedyPruneDefaultTests(unittest.TestCase):
         self.assertEqual(run_case("Apple M1 Max (G13C C0)", None), 0)
         # Explicit MLX_OMARCHY_GREEDY_WORD=0 restores the staged route and its sync.
         self.assertEqual(run_case("Apple M1 Max (G13C C0)", "0"), 1)
-        # Unmeasured parts stay on the staged K=2048 route and keep the sync.
-        self.assertEqual(run_case("Apple M4 (G16G B1)", None), 1)
+        # G16G (Apple M4) defaults the word route since #1448: no per-token sync.
+        self.assertEqual(run_case("Apple M4 (G16G B1)", None), 0)
         # Explicit MLX_OMARCHY_GREEDY_WORD=1 skips the sync on any chip.
         self.assertEqual(run_case("Apple M4 (G16G B1)", "1"), 0)
 
