@@ -3961,6 +3961,7 @@ void dispatch_gather_qmm(
   // two-window scale read and the fp8 element decode off the layout params, and a bound output global scale
   // routes to the USE_OUT_GLOBAL_SCALE (HGS) variants.
   bool use_sub_fp = false;
+  bool use_fp_word_caps = false;
   const bool fp_layout_ok =
       (bits == 4u && group_size == 32u && !out_global_scale) || // mxfp4
       (bits == 4u && group_size == 16u) || // nvfp4, scale bound or not
@@ -3968,12 +3969,16 @@ void dispatch_gather_qmm(
   if (fp_mode && m == 1 && transpose && fp_layout_ok) {
     const auto& fp_caps = encoder.device().capabilities();
     const auto& fp_hw = encoder.device().hardware_capabilities();
-    use_sub_fp = omarchy::gather_qmm_sub_fp_default_part(
-            fp_caps.device_name) &&
-        (fp_caps.subgroup_size == 32u ||
-         fp_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+    const bool fp_common =
+        omarchy::gather_qmm_sub_fp_default_part(fp_caps.device_name) &&
         (fp_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
         fp_caps.storage_buffer_16bit_access;
+    use_sub_fp = fp_common &&
+        (fp_caps.subgroup_size == 32u ||
+         fp_caps.subgroup_size_32_admitted_max_wg >= 256u);
+    use_fp_word_caps = fp_common &&
+        (fp_caps.subgroup_size == 32u ||
+         fp_caps.subgroup_size_32_admitted_max_wg >= 128u);
     omarchy::capsim::require_backed(
         encoder.device(),
         fp_caps,
@@ -4156,7 +4161,7 @@ void dispatch_gather_qmm(
   // falls back to the staged GatherQmmNbSubFp* route; MLX_OMARCHY_GATHER_QMM_SUB=0
   // disables both (falling back to scalar).
   const uint32_t fp_x_align = out.dtype() == float32 ? 4u : 8u;
-  if (use_sub_fp &&
+  if (use_fp_word_caps &&
       (direct_env == nullptr || direct_env[0] != '0') &&
       encoder.device().compute().binding_limit() >= 7 &&
       (params.lhs_offset % fp_x_align) == 0u &&

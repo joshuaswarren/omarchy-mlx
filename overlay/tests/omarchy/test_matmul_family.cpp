@@ -7566,16 +7566,24 @@ TEST_CASE("gather_qmm mxfp4 decode: the subgroup kernel matches the scalar kerne
   const auto& caps = omarchy::device(0).capabilities();
   // The scalar kernel is checked against the host reference on every device. The subgroup kernel only where the route exists and the unset default enables it (G18G defaults the route off, omarchy-mlx#655/#656).
   bool has_sub;
+  bool has_direct_word;
   {
     // Evaluate the gate's unset default: an ambient
     // MLX_OMARCHY_GATHER_QMM_SUB=1 would otherwise mark G18G as has_sub
     // while run(nullptr) still dispatches the scalar kernel.
     EnvGuard sub_env("MLX_OMARCHY_GATHER_QMM_SUB");
     unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
-    has_sub = caps.subgroup_size == 32u &&
+    const bool fp_common =
         (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
         caps.storage_buffer_16bit_access &&
         omarchy::gather_qmm_sub_fp_default_part(caps.device_name);
+    has_sub = fp_common &&
+        (caps.subgroup_size == 32u ||
+         caps.subgroup_size_32_admitted_max_wg >= 256u);
+    has_direct_word = fp_common &&
+        (caps.subgroup_size == 32u ||
+         caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+        omarchy::device(0).compute().binding_limit() >= 7;
   }
   std::mt19937 gen(91);
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
@@ -7591,8 +7599,6 @@ TEST_CASE("gather_qmm mxfp4 decode: the subgroup kernel matches the scalar kerne
     omarchy::ComputeKernel scalar_kernel;
     double relative_tolerance;
   };
-  const bool has_direct_word =
-      has_sub && omarchy::device(0).compute().binding_limit() >= 7;
   const std::vector<Case> cases{
       {bfloat16, omarchy::ComputeKernel::GatherQmmFpWordBF16,
        omarchy::ComputeKernel::GatherQmmNbSubFpBF16,
@@ -7712,13 +7718,21 @@ TEST_CASE("gather_qmm nvfp4 and mxfp8 decode: the subgroup kernel matches the sc
   Stream stream = gpu_stream();
   const auto& caps = omarchy::device(0).capabilities();
   bool has_sub;
+  bool has_direct_word;
   {
     EnvGuard sub_env("MLX_OMARCHY_GATHER_QMM_SUB");
     unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
-    has_sub = caps.subgroup_size == 32u &&
+    const bool fp_common =
         (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
         caps.storage_buffer_16bit_access &&
         omarchy::gather_qmm_sub_fp_default_part(caps.device_name);
+    has_sub = fp_common &&
+        (caps.subgroup_size == 32u ||
+         caps.subgroup_size_32_admitted_max_wg >= 256u);
+    has_direct_word = fp_common &&
+        (caps.subgroup_size == 32u ||
+         caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+        omarchy::device(0).compute().binding_limit() >= 7;
   }
   std::mt19937 gen(92);
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
@@ -7739,8 +7753,6 @@ TEST_CASE("gather_qmm nvfp4 and mxfp8 decode: the subgroup kernel matches the sc
     omarchy::ComputeKernel scalar_hgs_kernel;
     double relative_tolerance;
   };
-  const bool has_direct_word =
-      has_sub && omarchy::device(0).compute().binding_limit() >= 7;
   const std::vector<Case> cases{
       {bfloat16, omarchy::ComputeKernel::GatherQmmFpWordBF16,
        omarchy::ComputeKernel::GatherQmmNbSubFpBF16, omarchy::ComputeKernel::GatherQmmNbFpBF16,
@@ -7910,7 +7922,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
     EnvGuard sub_env("MLX_OMARCHY_GATHER_QMM_SUB");
     unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
     has_direct_word =
-        (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+        (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 128u) &&
         (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
         caps.storage_buffer_16bit_access &&
         omarchy::gather_qmm_sub_fp_default_part(caps.device_name) &&
