@@ -1717,7 +1717,7 @@ new file mode 100644
 index 00000000..90fb754
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/layers.py
-@@ -0,0 +1,1170 @@
+@@ -0,0 +1,1243 @@
 +# Copyright © 2026 Apple Inc.
 +
 +import math
@@ -2115,7 +2115,17 @@ index 00000000..90fb754
 +            relative_states = (relative_states.astype(mx.float32) * tau).astype(
 +                relative_states.dtype
 +            )
-+        position_bias = self.rel_logits_proj(relative_states)
++        use_rel_logits_mask = (
++            1 <= L <= 16
++            and B == 1
++            and query_states.dtype == mx.bfloat16
++            and relative_states.dtype == mx.bfloat16
++            and self.rel_logits_proj.proj.dtype == mx.bfloat16
++            and hasattr(mx.fast, "inkling_rel_logits_mask")
++        )
++        position_bias = (
++            None if use_rel_logits_mask else self.rel_logits_proj(relative_states)
++        )
 +
 +        query_states = query_states.transpose(0, 2, 1, 3)
 +        key_states = key_states.transpose(0, 2, 1, 3)
@@ -2123,7 +2133,13 @@ index 00000000..90fb754
 +        if cache is not None:
 +            key_states, value_states = cache.update_and_fetch(key_states, value_states)
 +        attn_output = self._attention(
-+            query_states, key_states, value_states, position_bias, sinks, cache
++            query_states,
++            key_states,
++            value_states,
++            position_bias,
++            sinks,
++            cache,
++            relative_states=relative_states if use_rel_logits_mask else None,
 +        )
 +
 +        if (
@@ -2139,11 +2155,50 @@ index 00000000..90fb754
 +        attn_output = attn_output * mx.sigmoid(gate.astype(mx.float32))
 +        return self.o_proj(attn_output.astype(gate.dtype))
 +
-+    def _attention(self, query, key, value, position_bias, sinks, cache) -> mx.array:
++    def _attention(
++        self, query, key, value, position_bias, sinks, cache, relative_states=None
++    ) -> mx.array:
 +        B, _, L, _ = query.shape
 +        S = key.shape[2]
 +        end = cache.offset if cache is not None else L
 +        bf16 = query.dtype == key.dtype == value.dtype == mx.bfloat16
++        if (
++            relative_states is not None
++            and 1 <= L <= 16
++            and B == 1
++            and not self.training
++            and not isinstance(end, mx.array)
++            and bf16
++            and hasattr(mx.fast, "inkling_rel_logits_mask")
++        ):
++            is_rot = (L == 1) and isinstance(
++                cache, (RotatingKVCache, BatchRotatingKVCache)
++            )
++            rot_idx = int(cache._idx) if is_rot else 0
++            mask = mx.fast.inkling_rel_logits_mask(
++                relative_states[0],
++                self.rel_logits_proj.proj,
++                int(end) - L,
++                int(end),
++                rot_idx,
++                S,
++                self.sliding_window,
++                is_rot,
++            )
++            sink_in = sinks[0, 0] if L == 1 else sinks[0]
++            if sink_in.dtype != query.dtype:
++                sink_in = sink_in.astype(query.dtype)
++            attn_output = mx.fast.scaled_dot_product_attention(
++                query,
++                key,
++                value,
++                scale=self.scaling,
++                mask=mask,
++                sinks=sink_in,
++            )
++            return attn_output.transpose(0, 2, 1, 3)
++        if position_bias is None:
++            position_bias = self.rel_logits_proj(relative_states)
 +        if L > 1 and not self.training and _use_kernels() and bf16:
 +            key_start = mx.broadcast_to(S - end, (B,))
 +            return relative_attention(
@@ -2520,8 +2575,17 @@ index 00000000..90fb754
 +            and hasattr(mx.fast, "inkling_message_gate_pre")
 +            and hasattr(mx.fast, "inkling_message_gate_post")
 +        ):
-+            states = mx.fast.inkling_message_gate_pre(hidden_states, message, 1e-6)
-+            states = self.down_proj(states)
++            if (
++                isinstance(self.down_proj, nn.Linear)
++                and self.down_proj.weight.dtype == mx.bfloat16
++                and hasattr(mx.fast, "inkling_message_gate_pre_down")
++            ):
++                states = mx.fast.inkling_message_gate_pre_down(
++                    hidden_states, message, self.down_proj.weight, 1e-6
++                )
++            else:
++                states = mx.fast.inkling_message_gate_pre(hidden_states, message, 1e-6)
++                states = self.down_proj(states)
 +            if states.dtype == mx.bfloat16:
 +                return mx.fast.inkling_message_gate_post(
 +                    states,
@@ -2560,8 +2624,17 @@ index 00000000..90fb754
 +            and hasattr(mx.fast, "inkling_message_gate_pre")
 +            and hasattr(mx.fast, "inkling_message_gate_post_norm")
 +        ):
-+            states = mx.fast.inkling_message_gate_pre(hidden_states, message, 1e-6)
-+            states = self.down_proj(states)
++            if (
++                isinstance(self.down_proj, nn.Linear)
++                and self.down_proj.weight.dtype == mx.bfloat16
++                and hasattr(mx.fast, "inkling_message_gate_pre_down")
++            ):
++                states = mx.fast.inkling_message_gate_pre_down(
++                    hidden_states, message, self.down_proj.weight, 1e-6
++                )
++            else:
++                states = mx.fast.inkling_message_gate_pre(hidden_states, message, 1e-6)
++                states = self.down_proj(states)
 +            if states.dtype == mx.bfloat16:
 +                return mx.fast.inkling_message_gate_post_norm(
 +                    states,

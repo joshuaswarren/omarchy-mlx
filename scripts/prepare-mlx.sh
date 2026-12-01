@@ -283,6 +283,9 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # Track A Wave 3: L=1..16 MTP verify SDPA+conv+mask, coalesced Sg32, depth_attention_norm.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-inkling-wave3.patch"
+# Track A Wave 4: fused RelLogits+RelMask (-48) and MessageGate pre-norm+down_proj (-96).
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-inkling-wave4.patch"
 # Scalar loads publish synchronously: the evaluator fences cross-stream
 # consumers immediately after Load::eval_cpu returns, and a deferred I/O
 # read leaves that fence lying about the bytes (issue 537: a scalar copy
