@@ -55,7 +55,32 @@ flowchart TB
 ```
 
 ## Vulkan backend
-## Kernel dispatch path (host to AGX)
+
+
+The Vulkan backend owns these responsibilities:
+
+- Honeykrisp device discovery and capability checks
+- Mapped tensor allocation and [opt-in VRAM placement for inference weights](ANY-GPU.md#discrete-gpu-checkpoint-placement)
+- MLX streams, events, command buffers, queues, and fences
+- Copies, views, aliasing, and lifetime rules
+- SPIR-V kernels for each `eval_gpu` primitive
+- Matmul and quantized matmul kernels
+- Runtime fusion compilation and a content-addressed shader cache
+- Backend traces that name each primitive and execution device
+
+BF16 RMSNorm, scaled and gated normalization, GDN decode normalization, and RoPE normalization use the Apple-style row reduction by default when the device has 32-lane subgroup arithmetic and the row shape measured faster with it (256-wide rows at any row count; 2048-wide rows up to 64 rows). The same shape guard applies to the fused rope+norm and GDN epilogue selections, so fused and composed paths always share one reduction order. The fused rope+norm dispatch has one extra clause: at 128-wide rows up to 64 rows it selects the subgroup build on the parts of `norm_apple_128_default_part` (the gated/scaled family measured slower at that width and stays on the shared tree), so the fused and composed chains there share output bits rather than an internal order. Set `MLX_OMARCHY_NORM_APPLE=0` (or `off`, `false`, `no`) to restore the previous reduction paths; `MLX_OMARCHY_NORM_APPLE_128` overrides only the 128-wide rope clause.
+M1 Vulkan reports FP16 support but lacks native BF16, FP4, integer dot-product, and matrix-core operations.
+The backend must implement MLX storage and arithmetic semantics with Vulkan packing and conversion.
+A missing native format does not permit CPU fallback.
+Each storage-buffer binding covers its array's bytes, not the binned allocation behind it (up to 12.5% larger), and a binding past the device's `maxStorageBufferRange` (2 GiB - 1 on Honeykrisp) is refused by name before the driver sees it.
+
+`MLX_OMARCHY_MATMUL_BM32=1` selects the Vulkan 32×64×16 tile for eligible dense BF16 projections (`x @ weight.T`). It reads packed BF16 words, accumulates in FP32, and rounds to BF16 at the store. Other shapes and layouts keep the normal Vulkan matmul selection.
+
+The [Vulkan decode execution guide](decode-execution.md) maps graph evaluation,
+descriptor updates, submission, synchronization, and host costs to their source paths.
+
+
+### Kernel dispatch path (host to AGX)
 
 One request's route from the MLX graph to the Apple GPU compute cores, with
 the source file each hop lives in. The ANE branch is documented above; this
@@ -91,30 +116,6 @@ flowchart TB
     (the G13/G14/G15 family clusters)"]
   SUB -.->|"completion: fence + timeline::Kind::QueueSubmit"| EVAL
 ```
-
-
-The Vulkan backend owns these responsibilities:
-
-- Honeykrisp device discovery and capability checks
-- Mapped tensor allocation and [opt-in VRAM placement for inference weights](ANY-GPU.md#discrete-gpu-checkpoint-placement)
-- MLX streams, events, command buffers, queues, and fences
-- Copies, views, aliasing, and lifetime rules
-- SPIR-V kernels for each `eval_gpu` primitive
-- Matmul and quantized matmul kernels
-- Runtime fusion compilation and a content-addressed shader cache
-- Backend traces that name each primitive and execution device
-
-BF16 RMSNorm, scaled and gated normalization, GDN decode normalization, and RoPE normalization use the Apple-style row reduction by default when the device has 32-lane subgroup arithmetic and the row shape measured faster with it (256-wide rows at any row count; 2048-wide rows up to 64 rows). The same shape guard applies to the fused rope+norm and GDN epilogue selections, so fused and composed paths always share one reduction order. The fused rope+norm dispatch has one extra clause: at 128-wide rows up to 64 rows it selects the subgroup build on the parts of `norm_apple_128_default_part` (the gated/scaled family measured slower at that width and stays on the shared tree), so the fused and composed chains there share output bits rather than an internal order. Set `MLX_OMARCHY_NORM_APPLE=0` (or `off`, `false`, `no`) to restore the previous reduction paths; `MLX_OMARCHY_NORM_APPLE_128` overrides only the 128-wide rope clause.
-M1 Vulkan reports FP16 support but lacks native BF16, FP4, integer dot-product, and matrix-core operations.
-The backend must implement MLX storage and arithmetic semantics with Vulkan packing and conversion.
-A missing native format does not permit CPU fallback.
-Each storage-buffer binding covers its array's bytes, not the binned allocation behind it (up to 12.5% larger), and a binding past the device's `maxStorageBufferRange` (2 GiB - 1 on Honeykrisp) is refused by name before the driver sees it.
-
-`MLX_OMARCHY_MATMUL_BM32=1` selects the Vulkan 32×64×16 tile for eligible dense BF16 projections (`x @ weight.T`). It reads packed BF16 words, accumulates in FP32, and rounds to BF16 at the store. Other shapes and layouts keep the normal Vulkan matmul selection.
-
-The [Vulkan decode execution guide](decode-execution.md) maps graph evaluation,
-descriptor updates, submission, synchronization, and host costs to their source paths.
-
 ## ANE integration
 
 ANE integration starts after the `v0.5.0` Vulkan compatibility release.
