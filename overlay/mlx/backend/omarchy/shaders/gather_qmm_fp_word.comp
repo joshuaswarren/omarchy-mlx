@@ -5,40 +5,14 @@
 // m == 1, transposed weights, nvfp4 / mxfp4 / mxfp8, optional per-expert or
 // scalar output global scale), arrays bound in place with zero staging copy.
 //
-// Motivation:
-// - Staged FP gather_qmm copies the entire scales tensor across all experts on
-//   every call (for 128 experts at nvfp4 group-16, 42.5 MB for w13 + 21.2 MB
-//   for w2 per layer visit -> ~9.2 GB/tok of copy_buffer + fill_buffer traffic
-//   over 48 layer visits on Inkling-2-Mini).
-// - gather_qmm_sub.comp assigns 256 lanes to 1 output and 1 weight element per
-//   lane step, reading each packed weight word 8 times and re-reading x for
-//   every output column.
-//
-// Geometry:
-// - 128-lane workgroup (4 subgroups of 32 lanes).
-// - Each 32-lane subgroup owns ROWS_PER_SG (4) consecutive output columns of
-//   the same (batch, expert) pair, clamped at matrix_n so no subgroup crosses
-//   a batch/expert boundary and any matrix_n is supported without alignment
-//   restrictions.
-// - Each lane processes one 16-element half-group per step (512 elements per
-//   subgroup step): 2 uvec4 loads of x (or 4 vec4 for f32) loaded once and
-//   reused across all 4 rows, 1 uvec2 (nvfp4/mxfp4) or 2 uvec2 (mxfp8) weight
-//   loads per row, and 1 uint8 scale byte per row.
-// - FP4 E2M1 and FP8 E4M3 pairs unpack via branchless unpackHalf2x16 with sign
-//   bits folded into bit 15, factoring the exact power-of-two scale (2^14 for
-//   fp4, 2^8 for fp8) once per 16-element half-group.
-// - No shared memory and no workgroup barrier: each row reduces via
-//   subgroupAdd, lane 0 applies optional out_global_scale / 2688.0 and stores.
-//
-// Bindings (7, std430):
-//   0: InputX (uvec4 for bf16/f16, 8 elems/vec; vec4 for f32, 4 elems/vec)
-//   1: Scales (uint packed uint8 scale bytes; word offset in params.shape[2])
-//   2: InputW (uvec2 packed weights; uint32 offset params.rhs_offset must be even)
-//   3: Output (STORAGE_TYPE; element offset params.output_offset)
-//   4: LhsIndex (uint; word offset params.in_strides[0])
-//   5: RhsIndex (uint; word offset params.out_strides[0])
-//   6: OutGlobalScale (uint/float32; word offset params.aux_size; read only
-//      when (params.flags & 4u) != 0u; per-expert when (params.flags & 2u) != 0u)
+// Optimizations over initial #1449 kernel:
+// - 2 KB shared vec2 fp4_lut[256] (exact E2M1 pair values) replaces 47 bitwise
+//   unpack instructions per uint32 weight word with 4 shared loads and drops
+//   the per-group * 16384.0 multiply; branchless E4M3 fp8_decode.
+// - Sorted-run multi-token coalescing (params.flags & 8u, chunk size 4): when
+//   sorted_indices is true and index_count >= 32 (speculative verify & prefill),
+//   consecutive sorted batches hitting the same expert share ONE weight + scale
+//   read and unpack across up to 4 tokens while keeping x hot in L1.
 
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
@@ -71,6 +45,7 @@ uint16_t bf16_store(float value) {
 
 const uint SUBGROUPS = 4u;
 const uint ROWS_PER_SG = 4u;
+const uint M_CHUNK = 4u;
 layout(local_size_x = 128) in;
 
 #if defined(USE_FP16) || defined(USE_BF16)
@@ -125,25 +100,23 @@ layout(push_constant) uniform Params {
   uint out_strides[4];
 } params;
 
+shared vec2 fp4_lut[256];
+
 float e8m0_decode(uint bits) {
   return uintBitsToFloat(bits == 0u ? 0x400000u : bits << 23u);
 }
 
 float fp8_decode(uint bits) {
-  float magnitude = unpackHalf2x16((bits & 127u) << 7u).x * 256.0;
-  return ((bits & 128u) != 0u) ? -magnitude : magnitude;
+  uint h = ((bits & 0x80u) << 8u) | ((bits & 0x7Fu) << 7u);
+  return unpackHalf2x16(h).x * 256.0;
 }
 
-// Decode two FP4 E2M1 nibbles from the low byte of b into a vec2 scaled by
-// 2^-14 (exact power-of-two scale; multiply the 16-element dot by 16384.0).
-vec2 fp4_pair_scaled(uint b) {
+vec2 fp4_pair_exact(uint b) {
   uint h = ((b & 0x8u) << 12u) | ((b & 0x7u) << 9u) |
            ((b & 0x80u) << 24u) | ((b & 0x70u) << 21u);
-  return unpackHalf2x16(h);
+  return unpackHalf2x16(h) * 16384.0;
 }
 
-// Decode two FP8 E4M3 bytes from the low 16 bits of w16 into a vec2 scaled by
-// 2^-8 (exact power-of-two scale; multiply the 16-element dot by 256.0).
 vec2 fp8_pair_scaled(uint w16) {
   uint h = ((w16 & 0x80u) << 8u) | ((w16 & 0x7Fu) << 7u) |
            ((w16 & 0x8000u) << 16u) | ((w16 & 0x7F00u) << 15u);
@@ -157,43 +130,213 @@ float load_scale(uint s_word_offset, uint s_row_byte, uint g, bool is_nvfp4) {
   return is_nvfp4 ? fp8_decode(b) : e8m0_decode(b);
 }
 
+void load_x16(uint x_vec_base, uint h, out float xv[16]) {
+#ifdef USE_BF16
+  uvec4 xa = input_x.values[x_vec_base + h * 2u];
+  uvec4 xb = input_x.values[x_vec_base + h * 2u + 1u];
+  xv[0] = uintBitsToFloat((xa.x & 0xFFFFu) << 16u);
+  xv[1] = uintBitsToFloat(xa.x & 0xFFFF0000u);
+  xv[2] = uintBitsToFloat((xa.y & 0xFFFFu) << 16u);
+  xv[3] = uintBitsToFloat(xa.y & 0xFFFF0000u);
+  xv[4] = uintBitsToFloat((xa.z & 0xFFFFu) << 16u);
+  xv[5] = uintBitsToFloat(xa.z & 0xFFFF0000u);
+  xv[6] = uintBitsToFloat((xa.w & 0xFFFFu) << 16u);
+  xv[7] = uintBitsToFloat(xa.w & 0xFFFF0000u);
+  xv[8] = uintBitsToFloat((xb.x & 0xFFFFu) << 16u);
+  xv[9] = uintBitsToFloat(xb.x & 0xFFFF0000u);
+  xv[10] = uintBitsToFloat((xb.y & 0xFFFFu) << 16u);
+  xv[11] = uintBitsToFloat(xb.y & 0xFFFF0000u);
+  xv[12] = uintBitsToFloat((xb.z & 0xFFFFu) << 16u);
+  xv[13] = uintBitsToFloat(xb.z & 0xFFFF0000u);
+  xv[14] = uintBitsToFloat((xb.w & 0xFFFFu) << 16u);
+  xv[15] = uintBitsToFloat(xb.w & 0xFFFF0000u);
+#elif defined(USE_FP16)
+  uvec4 xa = input_x.values[x_vec_base + h * 2u];
+  uvec4 xb = input_x.values[x_vec_base + h * 2u + 1u];
+  vec2 q0 = unpackHalf2x16(xa.x); xv[0] = q0.x; xv[1] = q0.y;
+  vec2 q1 = unpackHalf2x16(xa.y); xv[2] = q1.x; xv[3] = q1.y;
+  vec2 q2 = unpackHalf2x16(xa.z); xv[4] = q2.x; xv[5] = q2.y;
+  vec2 q3 = unpackHalf2x16(xa.w); xv[6] = q3.x; xv[7] = q3.y;
+  vec2 q4 = unpackHalf2x16(xb.x); xv[8] = q4.x; xv[9] = q4.y;
+  vec2 q5 = unpackHalf2x16(xb.y); xv[10] = q5.x; xv[11] = q5.y;
+  vec2 q6 = unpackHalf2x16(xb.z); xv[12] = q6.x; xv[13] = q6.y;
+  vec2 q7 = unpackHalf2x16(xb.w); xv[14] = q7.x; xv[15] = q7.y;
+#else
+  vec4 x0 = input_x.values[x_vec_base + h * 4u];
+  vec4 x1 = input_x.values[x_vec_base + h * 4u + 1u];
+  vec4 x2 = input_x.values[x_vec_base + h * 4u + 2u];
+  vec4 x3 = input_x.values[x_vec_base + h * 4u + 3u];
+  xv[0] = x0.x; xv[1] = x0.y; xv[2] = x0.z; xv[3] = x0.w;
+  xv[4] = x1.x; xv[5] = x1.y; xv[6] = x1.z; xv[7] = x1.w;
+  xv[8] = x2.x; xv[9] = x2.y; xv[10] = x2.z; xv[11] = x2.w;
+  xv[12] = x3.x; xv[13] = x3.y; xv[14] = x3.z; xv[15] = x3.w;
+#endif
+}
+
+float dot16(float xv[16], vec2 p0, vec2 p1, vec2 p2, vec2 p3, vec2 p4, vec2 p5, vec2 p6, vec2 p7) {
+  return fma(xv[0], p0.x, fma(xv[1], p0.y,
+         fma(xv[2], p1.x, fma(xv[3], p1.y,
+         fma(xv[4], p2.x, fma(xv[5], p2.y,
+         fma(xv[6], p3.x, fma(xv[7], p3.y,
+         fma(xv[8], p4.x, fma(xv[9], p4.y,
+         fma(xv[10], p5.x, fma(xv[11], p5.y,
+         fma(xv[12], p6.x, fma(xv[13], p6.y,
+         fma(xv[14], p7.x, xv[15] * p7.y)))))))))))))));
+}
+
 void main() {
+  uint bits = params.operation;
+  if (bits == 4u) {
+    uint t = gl_LocalInvocationID.x;
+    fp4_lut[t] = fp4_pair_exact(t);
+    fp4_lut[t + 128u] = fp4_pair_exact(t + 128u);
+    barrier();
+  }
+
   uint sg_in_wg = gl_LocalInvocationID.x >> 5u;
   uint lane = gl_LocalInvocationID.x & 31u;
   uint k = params.matrix_k;
   uint n = params.matrix_n;
   uint index_count = params.shape[0];
   uint sg_per_batch = (n + ROWS_PER_SG - 1u) / ROWS_PER_SG;
-  uint total_sgs = index_count * sg_per_batch;
+  bool sorted_run = (params.flags & 8u) != 0u;
+  uint batch_units = sorted_run ? ((index_count + M_CHUNK - 1u) / M_CHUNK) : index_count;
+  uint total_sgs = batch_units * sg_per_batch;
   uint wg_idx = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
   uint sg_idx = wg_idx * SUBGROUPS + sg_in_wg;
   bool live = sg_idx < total_sgs;
 
-  float acc[ROWS_PER_SG];
-  [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
-    acc[r] = 0.0;
+  uint group_size = params.reduce_size;
+  bool is_nvfp4 = (group_size == 16u);
+  uint half_groups = k >> 4u;
+  uint groups_per_row = k / group_size;
+  uint s_word_offset = params.shape[2];
+  uint w_uvec2_offset = params.rhs_offset >> 1u;
+  uint w_uvec2_per_row = (bits == 4u) ? half_groups : (half_groups * 2u);
+
+  if (!sorted_run) {
+    float acc[ROWS_PER_SG];
+    [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+      acc[r] = 0.0;
+    }
+
+    uint batch = 0u;
+    uint col0 = 0u;
+    uint col_count = 0u;
+    uint rhs = 0u;
+
+    if (live) {
+      batch = sg_idx / sg_per_batch;
+      col0 = (sg_idx - batch * sg_per_batch) * ROWS_PER_SG;
+      col_count = min(ROWS_PER_SG, n - col0);
+      uint lhs = lhs_index.values[params.in_strides[0] + batch];
+      rhs = rhs_index.values[params.out_strides[0] + batch];
+
+      uint w_base[ROWS_PER_SG];
+      uint s_base[ROWS_PER_SG];
+      [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+        uint c_r = col0 + min(r, col_count - 1u);
+        uint row_id = rhs * n + c_r;
+        w_base[r] = w_uvec2_offset + row_id * w_uvec2_per_row;
+        s_base[r] = row_id * groups_per_row;
+      }
+
+      uint x_row_elems = params.lhs_offset + lhs * k;
+#if defined(USE_FP16) || defined(USE_BF16)
+      uint x_vec_base = x_row_elems >> 3u;
+#else
+      uint x_vec_base = x_row_elems >> 2u;
+#endif
+
+      if (bits == 4u) {
+        for (uint h = lane; h < half_groups; h += 32u) {
+          float xv[16];
+          load_x16(x_vec_base, h, xv);
+          uint g = is_nvfp4 ? h : (h >> 1u);
+          [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+            uvec2 ww = input_w.values[w_base[r] + h];
+            float scale = load_scale(s_word_offset, s_base[r], g, is_nvfp4);
+            vec2 p0 = fp4_lut[ww.x & 0xFFu];
+            vec2 p1 = fp4_lut[(ww.x >> 8u) & 0xFFu];
+            vec2 p2 = fp4_lut[(ww.x >> 16u) & 0xFFu];
+            vec2 p3 = fp4_lut[ww.x >> 24u];
+            vec2 p4 = fp4_lut[ww.y & 0xFFu];
+            vec2 p5 = fp4_lut[(ww.y >> 8u) & 0xFFu];
+            vec2 p6 = fp4_lut[(ww.y >> 16u) & 0xFFu];
+            vec2 p7 = fp4_lut[ww.y >> 24u];
+            float d = dot16(xv, p0, p1, p2, p3, p4, p5, p6, p7);
+            acc[r] = fma(scale, d, acc[r]);
+          }
+        }
+      } else {
+        for (uint h = lane; h < half_groups; h += 32u) {
+          float xv[16];
+          load_x16(x_vec_base, h, xv);
+          uint g = h >> 1u;
+          [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+            uvec2 wa = input_w.values[w_base[r] + h * 2u];
+            uvec2 wb = input_w.values[w_base[r] + h * 2u + 1u];
+            float scale = load_scale(s_word_offset, s_base[r], g, false);
+            vec2 p0 = fp8_pair_scaled(wa.x);
+            vec2 p1 = fp8_pair_scaled(wa.x >> 16u);
+            vec2 p2 = fp8_pair_scaled(wa.y);
+            vec2 p3 = fp8_pair_scaled(wa.y >> 16u);
+            vec2 p4 = fp8_pair_scaled(wb.x);
+            vec2 p5 = fp8_pair_scaled(wb.x >> 16u);
+            vec2 p6 = fp8_pair_scaled(wb.y);
+            vec2 p7 = fp8_pair_scaled(wb.y >> 16u);
+            float d = dot16(xv, p0, p1, p2, p3, p4, p5, p6, p7);
+            acc[r] = fma(scale, d * 256.0, acc[r]);
+          }
+        }
+      }
+    }
+
+    float gs_factor = 1.0;
+    if (live && lane == 0u && (params.flags & 4u) != 0u) {
+      uint gs_idx = params.aux_size + ((params.flags & 2u) != 0u ? rhs : 0u);
+      gs_factor = uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0;
+    }
+
+    [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+      float total = subgroupAdd(acc[r]);
+      if (live && lane == 0u && r < col_count) {
+        if ((params.flags & 4u) != 0u) {
+          total *= gs_factor;
+        }
+        output_data.values[params.output_offset + batch * n + col0 + r] =
+            STORE_VALUE(total);
+      }
+    }
+    return;
   }
 
-  uint batch = 0u;
-  uint col0 = 0u;
-  uint col_count = 0u;
-  uint rhs = 0u;
+  // Sorted-run coalesced path (M_CHUNK = 4): all lanes of a subgroup share the
+  // same (chunk, col0), so subgroupAdd runs uniformly over every sub-run.
+  if (!live) {
+    return;
+  }
+  uint chunk = sg_idx / sg_per_batch;
+  uint col0 = (sg_idx - chunk * sg_per_batch) * ROWS_PER_SG;
+  uint col_count = min(ROWS_PER_SG, n - col0);
+  uint b0 = chunk * M_CHUNK;
+  uint n_b = min(M_CHUNK, index_count - b0);
 
-  if (live) {
-    batch = sg_idx / sg_per_batch;
-    col0 = (sg_idx - batch * sg_per_batch) * ROWS_PER_SG;
-    col_count = min(ROWS_PER_SG, n - col0);
-    uint lhs = lhs_index.values[params.in_strides[0] + batch];
-    rhs = rhs_index.values[params.out_strides[0] + batch];
+  uint lhs_c[M_CHUNK];
+  uint rhs_c[M_CHUNK];
+  for (uint m = 0u; m < n_b; ++m) {
+    lhs_c[m] = lhs_index.values[params.in_strides[0] + b0 + m];
+    rhs_c[m] = rhs_index.values[params.out_strides[0] + b0 + m];
+  }
 
-    uint bits = params.operation;
-    uint group_size = params.reduce_size;
-    bool is_nvfp4 = (group_size == 16u);
-    uint half_groups = k >> 4u;
-    uint groups_per_row = k / group_size;
-    uint s_word_offset = params.shape[2];
-    uint w_uvec2_offset = params.rhs_offset >> 1u;
-    uint w_uvec2_per_row = (bits == 4u) ? half_groups : (half_groups * 2u);
+  uint s_idx = 0u;
+  while (s_idx < n_b) {
+    uint rhs = rhs_c[s_idx];
+    uint e_idx = s_idx + 1u;
+    while (e_idx < n_b && rhs_c[e_idx] == rhs) {
+      e_idx += 1u;
+    }
+    uint run_len = e_idx - s_idx;
 
     uint w_base[ROWS_PER_SG];
     uint s_base[ROWS_PER_SG];
@@ -204,123 +347,91 @@ void main() {
       s_base[r] = row_id * groups_per_row;
     }
 
-    uint x_row_elems = params.lhs_offset + lhs * k;
+    uint x_vec_base[M_CHUNK];
+    for (uint m = 0u; m < run_len; ++m) {
+      uint x_row_elems = params.lhs_offset + lhs_c[s_idx + m] * k;
 #if defined(USE_FP16) || defined(USE_BF16)
-    uint x_vec_base = x_row_elems >> 3u;
+      x_vec_base[m] = x_row_elems >> 3u;
 #else
-    uint x_vec_base = x_row_elems >> 2u;
+      x_vec_base[m] = x_row_elems >> 2u;
 #endif
+    }
 
-    if (bits == 4u) {
+    float acc[M_CHUNK][ROWS_PER_SG];
+    for (uint m = 0u; m < run_len; ++m) {
+      [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+        acc[m][r] = 0.0;
+      }
+    }
+
+    if (run_len == 1u) {
+      uint xv_base = x_vec_base[0];
+      if (bits == 4u) {
+        for (uint h = lane; h < half_groups; h += 32u) {
+          float xv[16];
+          load_x16(xv_base, h, xv);
+          uint g = is_nvfp4 ? h : (h >> 1u);
+          [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+            uvec2 ww = input_w.values[w_base[r] + h];
+            float scale = load_scale(s_word_offset, s_base[r], g, is_nvfp4);
+            vec2 p0 = fp4_lut[ww.x & 0xFFu];
+            vec2 p1 = fp4_lut[(ww.x >> 8u) & 0xFFu];
+            vec2 p2 = fp4_lut[(ww.x >> 16u) & 0xFFu];
+            vec2 p3 = fp4_lut[ww.x >> 24u];
+            vec2 p4 = fp4_lut[ww.y & 0xFFu];
+            vec2 p5 = fp4_lut[(ww.y >> 8u) & 0xFFu];
+            vec2 p6 = fp4_lut[(ww.y >> 16u) & 0xFFu];
+            vec2 p7 = fp4_lut[ww.y >> 24u];
+            float d = dot16(xv, p0, p1, p2, p3, p4, p5, p6, p7);
+            acc[0][r] = fma(scale, d, acc[0][r]);
+          }
+        }
+      } else {
+        for (uint h = lane; h < half_groups; h += 32u) {
+          float xv[16];
+          load_x16(xv_base, h, xv);
+          uint g = h >> 1u;
+          [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+            uvec2 wa = input_w.values[w_base[r] + h * 2u];
+            uvec2 wb = input_w.values[w_base[r] + h * 2u + 1u];
+            float scale = load_scale(s_word_offset, s_base[r], g, false);
+            vec2 p0 = fp8_pair_scaled(wa.x);
+            vec2 p1 = fp8_pair_scaled(wa.x >> 16u);
+            vec2 p2 = fp8_pair_scaled(wa.y);
+            vec2 p3 = fp8_pair_scaled(wa.y >> 16u);
+            vec2 p4 = fp8_pair_scaled(wb.x);
+            vec2 p5 = fp8_pair_scaled(wb.x >> 16u);
+            vec2 p6 = fp8_pair_scaled(wb.y);
+            vec2 p7 = fp8_pair_scaled(wb.y >> 16u);
+            float d = dot16(xv, p0, p1, p2, p3, p4, p5, p6, p7);
+            acc[0][r] = fma(scale, d * 256.0, acc[0][r]);
+          }
+        }
+      }
+    } else if (bits == 4u) {
       for (uint h = lane; h < half_groups; h += 32u) {
-        float xv[16];
-#ifdef USE_BF16
-        uvec4 xa = input_x.values[x_vec_base + h * 2u];
-        uvec4 xb = input_x.values[x_vec_base + h * 2u + 1u];
-        xv[0] = uintBitsToFloat((xa.x & 0xFFFFu) << 16u);
-        xv[1] = uintBitsToFloat(xa.x & 0xFFFF0000u);
-        xv[2] = uintBitsToFloat((xa.y & 0xFFFFu) << 16u);
-        xv[3] = uintBitsToFloat(xa.y & 0xFFFF0000u);
-        xv[4] = uintBitsToFloat((xa.z & 0xFFFFu) << 16u);
-        xv[5] = uintBitsToFloat(xa.z & 0xFFFF0000u);
-        xv[6] = uintBitsToFloat((xa.w & 0xFFFFu) << 16u);
-        xv[7] = uintBitsToFloat(xa.w & 0xFFFF0000u);
-        xv[8] = uintBitsToFloat((xb.x & 0xFFFFu) << 16u);
-        xv[9] = uintBitsToFloat(xb.x & 0xFFFF0000u);
-        xv[10] = uintBitsToFloat((xb.y & 0xFFFFu) << 16u);
-        xv[11] = uintBitsToFloat(xb.y & 0xFFFF0000u);
-        xv[12] = uintBitsToFloat((xb.z & 0xFFFFu) << 16u);
-        xv[13] = uintBitsToFloat(xb.z & 0xFFFF0000u);
-        xv[14] = uintBitsToFloat((xb.w & 0xFFFFu) << 16u);
-        xv[15] = uintBitsToFloat(xb.w & 0xFFFF0000u);
-#elif defined(USE_FP16)
-        uvec4 xa = input_x.values[x_vec_base + h * 2u];
-        uvec4 xb = input_x.values[x_vec_base + h * 2u + 1u];
-        vec2 q0 = unpackHalf2x16(xa.x); xv[0] = q0.x; xv[1] = q0.y;
-        vec2 q1 = unpackHalf2x16(xa.y); xv[2] = q1.x; xv[3] = q1.y;
-        vec2 q2 = unpackHalf2x16(xa.z); xv[4] = q2.x; xv[5] = q2.y;
-        vec2 q3 = unpackHalf2x16(xa.w); xv[6] = q3.x; xv[7] = q3.y;
-        vec2 q4 = unpackHalf2x16(xb.x); xv[8] = q4.x; xv[9] = q4.y;
-        vec2 q5 = unpackHalf2x16(xb.y); xv[10] = q5.x; xv[11] = q5.y;
-        vec2 q6 = unpackHalf2x16(xb.z); xv[12] = q6.x; xv[13] = q6.y;
-        vec2 q7 = unpackHalf2x16(xb.w); xv[14] = q7.x; xv[15] = q7.y;
-#else
-        vec4 x0 = input_x.values[x_vec_base + h * 4u];
-        vec4 x1 = input_x.values[x_vec_base + h * 4u + 1u];
-        vec4 x2 = input_x.values[x_vec_base + h * 4u + 2u];
-        vec4 x3 = input_x.values[x_vec_base + h * 4u + 3u];
-        xv[0] = x0.x; xv[1] = x0.y; xv[2] = x0.z; xv[3] = x0.w;
-        xv[4] = x1.x; xv[5] = x1.y; xv[6] = x1.z; xv[7] = x1.w;
-        xv[8] = x2.x; xv[9] = x2.y; xv[10] = x2.z; xv[11] = x2.w;
-        xv[12] = x3.x; xv[13] = x3.y; xv[14] = x3.z; xv[15] = x3.w;
-#endif
         uint g = is_nvfp4 ? h : (h >> 1u);
         [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
           uvec2 ww = input_w.values[w_base[r] + h];
           float scale = load_scale(s_word_offset, s_base[r], g, is_nvfp4);
-          vec2 p0 = fp4_pair_scaled(ww.x);
-          vec2 p1 = fp4_pair_scaled(ww.x >> 8u);
-          vec2 p2 = fp4_pair_scaled(ww.x >> 16u);
-          vec2 p3 = fp4_pair_scaled(ww.x >> 24u);
-          vec2 p4 = fp4_pair_scaled(ww.y);
-          vec2 p5 = fp4_pair_scaled(ww.y >> 8u);
-          vec2 p6 = fp4_pair_scaled(ww.y >> 16u);
-          vec2 p7 = fp4_pair_scaled(ww.y >> 24u);
-          float d = fma(xv[0], p0.x, fma(xv[1], p0.y,
-                    fma(xv[2], p1.x, fma(xv[3], p1.y,
-                    fma(xv[4], p2.x, fma(xv[5], p2.y,
-                    fma(xv[6], p3.x, fma(xv[7], p3.y,
-                    fma(xv[8], p4.x, fma(xv[9], p4.y,
-                    fma(xv[10], p5.x, fma(xv[11], p5.y,
-                    fma(xv[12], p6.x, fma(xv[13], p6.y,
-                    fma(xv[14], p7.x, xv[15] * p7.y)))))))))))))));
-          acc[r] = fma(scale, d * 16384.0, acc[r]);
+          vec2 p0 = fp4_lut[ww.x & 0xFFu];
+          vec2 p1 = fp4_lut[(ww.x >> 8u) & 0xFFu];
+          vec2 p2 = fp4_lut[(ww.x >> 16u) & 0xFFu];
+          vec2 p3 = fp4_lut[ww.x >> 24u];
+          vec2 p4 = fp4_lut[ww.y & 0xFFu];
+          vec2 p5 = fp4_lut[(ww.y >> 8u) & 0xFFu];
+          vec2 p6 = fp4_lut[(ww.y >> 16u) & 0xFFu];
+          vec2 p7 = fp4_lut[ww.y >> 24u];
+          for (uint m = 0u; m < run_len; ++m) {
+            float xv[16];
+            load_x16(x_vec_base[m], h, xv);
+            float d = dot16(xv, p0, p1, p2, p3, p4, p5, p6, p7);
+            acc[m][r] = fma(scale, d, acc[m][r]);
+          }
         }
       }
     } else {
-      // mxfp8: bits == 8, group_size == 32, e8m0 scale bytes.
       for (uint h = lane; h < half_groups; h += 32u) {
-        float xv[16];
-#ifdef USE_BF16
-        uvec4 xa = input_x.values[x_vec_base + h * 2u];
-        uvec4 xb = input_x.values[x_vec_base + h * 2u + 1u];
-        xv[0] = uintBitsToFloat((xa.x & 0xFFFFu) << 16u);
-        xv[1] = uintBitsToFloat(xa.x & 0xFFFF0000u);
-        xv[2] = uintBitsToFloat((xa.y & 0xFFFFu) << 16u);
-        xv[3] = uintBitsToFloat(xa.y & 0xFFFF0000u);
-        xv[4] = uintBitsToFloat((xa.z & 0xFFFFu) << 16u);
-        xv[5] = uintBitsToFloat(xa.z & 0xFFFF0000u);
-        xv[6] = uintBitsToFloat((xa.w & 0xFFFFu) << 16u);
-        xv[7] = uintBitsToFloat(xa.w & 0xFFFF0000u);
-        xv[8] = uintBitsToFloat((xb.x & 0xFFFFu) << 16u);
-        xv[9] = uintBitsToFloat(xb.x & 0xFFFF0000u);
-        xv[10] = uintBitsToFloat((xb.y & 0xFFFFu) << 16u);
-        xv[11] = uintBitsToFloat(xb.y & 0xFFFF0000u);
-        xv[12] = uintBitsToFloat((xb.z & 0xFFFFu) << 16u);
-        xv[13] = uintBitsToFloat(xb.z & 0xFFFF0000u);
-        xv[14] = uintBitsToFloat((xb.w & 0xFFFFu) << 16u);
-        xv[15] = uintBitsToFloat(xb.w & 0xFFFF0000u);
-#elif defined(USE_FP16)
-        uvec4 xa = input_x.values[x_vec_base + h * 2u];
-        uvec4 xb = input_x.values[x_vec_base + h * 2u + 1u];
-        vec2 q0 = unpackHalf2x16(xa.x); xv[0] = q0.x; xv[1] = q0.y;
-        vec2 q1 = unpackHalf2x16(xa.y); xv[2] = q1.x; xv[3] = q1.y;
-        vec2 q2 = unpackHalf2x16(xa.z); xv[4] = q2.x; xv[5] = q2.y;
-        vec2 q3 = unpackHalf2x16(xa.w); xv[6] = q3.x; xv[7] = q3.y;
-        vec2 q4 = unpackHalf2x16(xb.x); xv[8] = q4.x; xv[9] = q4.y;
-        vec2 q5 = unpackHalf2x16(xb.y); xv[10] = q5.x; xv[11] = q5.y;
-        vec2 q6 = unpackHalf2x16(xb.z); xv[12] = q6.x; xv[13] = q6.y;
-        vec2 q7 = unpackHalf2x16(xb.w); xv[14] = q7.x; xv[15] = q7.y;
-#else
-        vec4 x0 = input_x.values[x_vec_base + h * 4u];
-        vec4 x1 = input_x.values[x_vec_base + h * 4u + 1u];
-        vec4 x2 = input_x.values[x_vec_base + h * 4u + 2u];
-        vec4 x3 = input_x.values[x_vec_base + h * 4u + 3u];
-        xv[0] = x0.x; xv[1] = x0.y; xv[2] = x0.z; xv[3] = x0.w;
-        xv[4] = x1.x; xv[5] = x1.y; xv[6] = x1.z; xv[7] = x1.w;
-        xv[8] = x2.x; xv[9] = x2.y; xv[10] = x2.z; xv[11] = x2.w;
-        xv[12] = x3.x; xv[13] = x3.y; xv[14] = x3.z; xv[15] = x3.w;
-#endif
         uint g = h >> 1u;
         [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
           uvec2 wa = input_w.values[w_base[r] + h * 2u];
@@ -334,34 +445,35 @@ void main() {
           vec2 p5 = fp8_pair_scaled(wb.x >> 16u);
           vec2 p6 = fp8_pair_scaled(wb.y);
           vec2 p7 = fp8_pair_scaled(wb.y >> 16u);
-          float d = fma(xv[0], p0.x, fma(xv[1], p0.y,
-                    fma(xv[2], p1.x, fma(xv[3], p1.y,
-                    fma(xv[4], p2.x, fma(xv[5], p2.y,
-                    fma(xv[6], p3.x, fma(xv[7], p3.y,
-                    fma(xv[8], p4.x, fma(xv[9], p4.y,
-                    fma(xv[10], p5.x, fma(xv[11], p5.y,
-                    fma(xv[12], p6.x, fma(xv[13], p6.y,
-                    fma(xv[14], p7.x, xv[15] * p7.y)))))))))))))));
-          acc[r] = fma(scale, d * 256.0, acc[r]);
+          for (uint m = 0u; m < run_len; ++m) {
+            float xv[16];
+            load_x16(x_vec_base[m], h, xv);
+            float d = dot16(xv, p0, p1, p2, p3, p4, p5, p6, p7);
+            acc[m][r] = fma(scale, d * 256.0, acc[m][r]);
+          }
         }
       }
     }
-  }
 
-  float gs_factor = 1.0;
-  if (live && lane == 0u && (params.flags & 4u) != 0u) {
-    uint gs_idx = params.aux_size + ((params.flags & 2u) != 0u ? rhs : 0u);
-    gs_factor = uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0;
-  }
-
-  [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
-    float total = subgroupAdd(acc[r]);
-    if (live && lane == 0u && r < col_count) {
-      if ((params.flags & 4u) != 0u) {
-        total *= gs_factor;
-      }
-      output_data.values[params.output_offset + batch * n + col0 + r] =
-          STORE_VALUE(total);
+    float gs_factor = 1.0;
+    if (lane == 0u && (params.flags & 4u) != 0u) {
+      uint gs_idx = params.aux_size + ((params.flags & 2u) != 0u ? rhs : 0u);
+      gs_factor = uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0;
     }
+
+    for (uint m = 0u; m < run_len; ++m) {
+      uint batch = b0 + s_idx + m;
+      [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+        float total = subgroupAdd(acc[m][r]);
+        if (lane == 0u && r < col_count) {
+          if ((params.flags & 4u) != 0u) {
+            total *= gs_factor;
+          }
+          output_data.values[params.output_offset + batch * n + col0 + r] =
+              STORE_VALUE(total);
+        }
+      }
+    }
+    s_idx = e_idx;
   }
 }

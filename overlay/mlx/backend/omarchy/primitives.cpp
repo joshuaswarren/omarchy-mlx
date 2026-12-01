@@ -4204,12 +4204,22 @@ void dispatch_gather_qmm(
         binding(lhs_d),
         binding(rhs_d),
         gs_d ? binding(*gs_d) : binding(rhs_d)};
+    const char* run_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_RUN");
+    const bool use_sorted_run =
+        right_sorted && index_count >= 32u &&
+        (run_env == nullptr || run_env[0] != '0');
+    if (use_sorted_run) {
+      params.flags |= 8u;
+    }
     const omarchy::ComputeKernel fp_word_kernel =
         out.dtype() == float32 ? omarchy::ComputeKernel::GatherQmmFpWordF32
         : out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmFpWordF16
                                  : omarchy::ComputeKernel::GatherQmmFpWordBF16;
     const uint64_t sg_per_batch = (static_cast<uint64_t>(n) + 3u) / 4u;
-    const uint64_t total_sgs = static_cast<uint64_t>(index_count) * sg_per_batch;
+    const uint64_t batch_units = use_sorted_run
+        ? (static_cast<uint64_t>(index_count) + 3u) / 4u
+        : static_cast<uint64_t>(index_count);
+    const uint64_t total_sgs = batch_units * sg_per_batch;
     const uint64_t total_wgs64 = (total_sgs + 3u) / 4u;
     const uint32_t total_wgs = checked_u32(total_wgs64, tag, out);
     const uint32_t gx = std::min(total_wgs, omarchy::kMaxComputeGroupCountX);

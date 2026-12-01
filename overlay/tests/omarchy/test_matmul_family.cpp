@@ -8109,6 +8109,108 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
   }
 }
 
+TEST_CASE("gather_qmm fp word sorted-run coalescing matches uncoalesced bit-for-bit") {
+  if (!compute_available()) {
+    return;
+  }
+  const Stream stream = default_stream(Device::gpu);
+  const auto& caps = omarchy::get_command_encoder(stream).device().capabilities();
+  if (!caps.storage_buffer_16bit_access ||
+      !((caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+        (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u)) {
+    return;
+  }
+  std::mt19937 gen(20261201u);
+  std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+  std::uniform_int_distribution<uint32_t> word_dist(0u, 0xffffffffu);
+  std::uniform_int_distribution<int> fp8_scale_dist(40, 80);
+  std::uniform_real_distribution<float> gs_dist(0.05f, 0.6f);
+
+  const int experts = 12;
+  const int index_count = 65;  // non-multiple of M_CHUNK=4
+  // Sorted rhs with runs of lengths 1, 2, 3, 4, 5, 7 crossing chunk boundaries.
+  std::vector<uint32_t> rhs_v;
+  rhs_v.reserve(index_count);
+  const int run_lens[] = {1, 2, 3, 4, 5, 7, 1, 4, 2, 6, 3, 27};
+  for (int e = 0; e < experts && static_cast<int>(rhs_v.size()) < index_count; ++e) {
+    for (int c = 0; c < run_lens[e] && static_cast<int>(rhs_v.size()) < index_count; ++c) {
+      rhs_v.push_back(static_cast<uint32_t>(e));
+    }
+  }
+  std::vector<uint32_t> lhs_v(index_count);
+  for (int i = 0; i < index_count; ++i) {
+    lhs_v[i] = static_cast<uint32_t>((i * 7 + 3) % index_count);
+  }
+
+  struct RunCase {
+    int k;
+    int n;
+    const char* mode;
+    int bits;
+    int group;
+    bool global_scale;
+  };
+  const std::vector<RunCase> cases{
+      {1152, 67, "nvfp4", 4, 16, true},
+      {1152, 67, "mxfp8", 8, 32, false},
+  };
+  for (const RunCase& sc : cases) {
+    const int words_per_row = sc.k * sc.bits / 32;
+    const int groups = sc.k / sc.group;
+    std::vector<float> x_all(static_cast<size_t>(index_count) * sc.k);
+    for (auto& v : x_all) v = dist(gen);
+    std::vector<uint32_t> w_all(static_cast<size_t>(experts) * sc.n * words_per_row);
+    for (auto& w : w_all) w = word_dist(gen);
+    std::vector<uint8_t> s_all(static_cast<size_t>(experts) * sc.n * groups);
+    for (auto& s : s_all) {
+      s = static_cast<uint8_t>(
+          sc.group == 16 ? fp8_scale_dist(gen)
+                         : std::uniform_int_distribution<int>(120, 130)(gen));
+    }
+    std::vector<float> gs_v(experts);
+    for (auto& g : gs_v) g = gs_dist(gen);
+
+    array x = astype(array(x_all.begin(), Shape{index_count, 1, sc.k}, float32), bfloat16, stream);
+    array w_words(w_all.begin(), Shape{experts, sc.n, words_per_row}, uint32);
+    array scales(s_all.begin(), Shape{experts, sc.n, groups}, uint8);
+    array lhs(lhs_v.begin(), Shape{index_count}, uint32);
+    array rhs(rhs_v.begin(), Shape{index_count}, uint32);
+    array gs(gs_v.begin(), Shape{experts}, float32);
+
+    EnvGuard sub_guard("MLX_OMARCHY_GATHER_QMM_SUB");
+    EnvGuard direct_guard("MLX_OMARCHY_GATHER_QMM_DIRECT");
+    EnvGuard run_guard("MLX_OMARCHY_GATHER_QMM_RUN");
+
+    setenv("MLX_OMARCHY_GATHER_QMM_RUN", "0", 1);
+    array out_uncoalesced = gather_qmm(
+        x, w_words, scales, std::nullopt, lhs, rhs, true,
+        sc.group, sc.bits, sc.mode,
+        sc.global_scale ? std::optional<array>(gs) : std::nullopt,
+        true, stream);
+    REQUIRE(evaluation_error(out_uncoalesced).empty());
+    std::vector<float> ref = readback_f32(stream, out_uncoalesced);
+
+    unsetenv("MLX_OMARCHY_GATHER_QMM_RUN");
+    array out_coalesced = gather_qmm(
+        x, w_words, scales, std::nullopt, lhs, rhs, true,
+        sc.group, sc.bits, sc.mode,
+        sc.global_scale ? std::optional<array>(gs) : std::nullopt,
+        true, stream);
+    REQUIRE(evaluation_error(out_coalesced).empty());
+    CHECK_EQ(
+        omarchy::trace::counters().last_dispatched_kernel.load(),
+        static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmFpWordBF16));
+    std::vector<float> got = readback_f32(stream, out_coalesced);
+    REQUIRE_EQ(got.size(), ref.size());
+    double max_diff = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      max_diff = std::max(max_diff, std::abs(static_cast<double>(got[i]) - static_cast<double>(ref[i])));
+    }
+    INFO("sorted-run mode=" << sc.mode << " max_diff=" << max_diff);
+    CHECK_EQ(max_diff, 0.0);
+  }
+}
+
 TEST_CASE("gather_qmm tile route stays off below four rows per expert") {
   if (!compute_available()) {
     return;
