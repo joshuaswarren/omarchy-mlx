@@ -743,6 +743,19 @@
 #include "inkling_moe_combine_bf16.h"
 #include "inkling_rel_mask_bf16.h"
 #include "inkling_dyn_short_conv_bf16.h"
+#include "inkling_rms_norm_cast_bf16.h"
+#include "inkling_message_gate_post_norm_bf16.h"
+#include "inkling_qkvr_norm_bf16.h"
+#include "inkling_post_attn_conv_norm_bf16.h"
+#include "inkling_post_mlp_conv_res_bf16.h"
+#include "inkling_l2_clip_sg32_bf16.h"
+#include "inkling_moe_router_sg32_f32.h"
+#include "inkling_message_gate_post_sg32_f32.h"
+#include "inkling_message_gate_post_norm_sg32_bf16.h"
+#include "inkling_post_attn_conv_norm_sg32_bf16.h"
+#include "inkling_post_mlp_conv_res_sg32_bf16.h"
+#include "depth_attention_norm_bf16.h"
+#include "depth_attention_norm_sg32_bf16.h"
 #include "qmm_vec6_c4r1_f16.h"
 #include "qmm_vec6_c1r8_f16.h"
 #include "qmm_vec6_c4r1_bf16.h"
@@ -2588,6 +2601,32 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {inkling_rel_mask_bf16, inkling_rel_mask_bf16_size};
     case ComputeKernel::InklingDynShortConvBF16:
       return {inkling_dyn_short_conv_bf16, inkling_dyn_short_conv_bf16_size};
+    case ComputeKernel::InklingRmsNormCastBF16:
+      return {inkling_rms_norm_cast_bf16, inkling_rms_norm_cast_bf16_size};
+    case ComputeKernel::InklingMessageGatePostNormBF16:
+      return {inkling_message_gate_post_norm_bf16, inkling_message_gate_post_norm_bf16_size};
+    case ComputeKernel::InklingQkvrNormBF16:
+      return {inkling_qkvr_norm_bf16, inkling_qkvr_norm_bf16_size};
+    case ComputeKernel::InklingPostAttnConvNormBF16:
+      return {inkling_post_attn_conv_norm_bf16, inkling_post_attn_conv_norm_bf16_size};
+    case ComputeKernel::InklingPostMlpConvResBF16:
+      return {inkling_post_mlp_conv_res_bf16, inkling_post_mlp_conv_res_bf16_size};
+    case ComputeKernel::InklingL2ClipSg32BF16:
+      return {inkling_l2_clip_sg32_bf16, inkling_l2_clip_sg32_bf16_size};
+    case ComputeKernel::InklingMoeRouterSg32F32:
+      return {inkling_moe_router_sg32_f32, inkling_moe_router_sg32_f32_size};
+    case ComputeKernel::InklingMessageGatePostSg32F32:
+      return {inkling_message_gate_post_sg32_f32, inkling_message_gate_post_sg32_f32_size};
+    case ComputeKernel::InklingMessageGatePostNormSg32BF16:
+      return {inkling_message_gate_post_norm_sg32_bf16, inkling_message_gate_post_norm_sg32_bf16_size};
+    case ComputeKernel::InklingPostAttnConvNormSg32BF16:
+      return {inkling_post_attn_conv_norm_sg32_bf16, inkling_post_attn_conv_norm_sg32_bf16_size};
+    case ComputeKernel::InklingPostMlpConvResSg32BF16:
+      return {inkling_post_mlp_conv_res_sg32_bf16, inkling_post_mlp_conv_res_sg32_bf16_size};
+    case ComputeKernel::DepthAttentionNormBF16:
+      return {depth_attention_norm_bf16, depth_attention_norm_bf16_size};
+    case ComputeKernel::DepthAttentionNormSg32BF16:
+      return {depth_attention_norm_sg32_bf16, depth_attention_norm_sg32_bf16_size};
     case ComputeKernel::QmmVec6C4R1F16:
       return {qmm_vec6_c4r1_f16, qmm_vec6_c4r1_f16_size};
     case ComputeKernel::QmmVec6C1R8F16:
@@ -3106,6 +3145,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // 128-lane Apple RMSNorm variant (NORM_WG=128): four 32-lane
     // subgroups, same reduction tree as the 256-lane build.
     case ComputeKernel::FastRmsNormAppleBF16WG128:
+    case ComputeKernel::InklingL2ClipSg32BF16:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and
@@ -3182,6 +3222,11 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // Fused gather+dequant+norm (gather_dequant_norm.comp): 32-lane
     // subgroupAdd plus an eight-subgroup combine, 256-lane workgroup.
     case ComputeKernel::GatherDequantNormBF16:
+    case ComputeKernel::InklingMoeRouterSg32F32:
+    case ComputeKernel::InklingMessageGatePostSg32F32:
+    case ComputeKernel::InklingPostAttnConvNormSg32BF16:
+    case ComputeKernel::InklingPostMlpConvResSg32BF16:
+    case ComputeKernel::DepthAttentionNormSg32BF16:
       return 256u;
 
     // 320-lane workgroups (SLOTS_PER_GROUP=10).
@@ -3216,6 +3261,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // Online-decode SDPA 16-subgroup builds (SUBGROUPS=16, 512 lanes).
     case ComputeKernel::SdpaDecodeOnlineSg16BF16Hd256:
     case ComputeKernel::SdpaDecodeOnlineOutgateSg16BF16Hd256:
+    case ComputeKernel::InklingMessageGatePostNormSg32BF16:
       return 512u;
 
     // 1024-lane workgroups (SLOTS_PER_GROUP=32).

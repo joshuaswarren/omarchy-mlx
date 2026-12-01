@@ -1577,6 +1577,141 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
     CHECK(max_diff(fused[1], ref[1]) == 0.0);
     if (fused_ready) CHECK(dc == 1u);
   }
+
+  // 11. inkling_rms_norm_cast (weighted + unweighted)
+  {
+    array x = make_arr({1, 1, 2304}, float32);
+    array w = make_arr({2304}, bfloat16, 1.5f);
+    for (bool use_w : {false, true}) {
+      std::optional<array> wo = use_w ? std::optional<array>(w) : std::nullopt;
+      setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+      array ref = fast::inkling_rms_norm_cast(x, wo, 1e-6f, stream);
+      ref.eval();
+      unsetenv("MLX_OMARCHY_INKLING_FUSE");
+
+      const uint64_t d0 = dispatches();
+      array fused = fast::inkling_rms_norm_cast(x, wo, 1e-6f, stream);
+      fused.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t dc = dispatches() - d0;
+
+      CHECK(max_diff(fused, ref) < 2e-2);
+      if (fused_ready) CHECK(dc == 1u);
+    }
+  }
+
+  // 12. inkling_message_gate_post_norm
+  {
+    array st = make_arr({1, 1, 64}, bfloat16, 0.5f);
+    array wf = make_arr({2304, 64}, float32, 0.2f);
+    array wm = make_arr({2304, 64}, float32, 0.2f);
+    array h = make_arr({1, 1, 2304}, float32);
+    array m = make_arr({1, 1, 2304}, float32);
+    array lnw = make_arr({2304}, bfloat16, 1.2f);
+    setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+    array ref = fast::inkling_message_gate_post_norm(st, wf, wm, h, m, lnw, 1e-6f, stream);
+    ref.eval();
+    unsetenv("MLX_OMARCHY_INKLING_FUSE");
+
+    // Default (MGNORM=0): 2-dispatch 288-WG coalesced MessageGatePost + RmsNormCast
+    const uint64_t d0 = dispatches();
+    array split = fast::inkling_message_gate_post_norm(st, wf, wm, h, m, lnw, 1e-6f, stream);
+    split.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint64_t dc_split = dispatches() - d0;
+    CHECK(max_diff(split, ref) < 3e-2);
+    if (fused_ready && dev.compute().binding_limit() >= 7u) CHECK(dc_split == 2u);
+
+    // Opt-in MGNORM=1: 1-dispatch fused MessageGatePostNorm
+    setenv("MLX_OMARCHY_INKLING_FUSE_MGNORM", "1", 1);
+    const uint64_t d1 = dispatches();
+    array fused = fast::inkling_message_gate_post_norm(st, wf, wm, h, m, lnw, 1e-6f, stream);
+    fused.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint64_t dc_fused = dispatches() - d1;
+    unsetenv("MLX_OMARCHY_INKLING_FUSE_MGNORM");
+    CHECK(max_diff(fused, ref) < 3e-2);
+    if (fused_ready && dev.compute().binding_limit() >= 7u) CHECK(dc_fused == 1u);
+  }
+
+  // 13. inkling_qkvr_norm
+  {
+    array q = make_arr({1, 1, 24, 128}, bfloat16, 2.0f);
+    array qs = make_arr({24, 128}, bfloat16, 1.5f);
+    array k = make_arr({1, 1, 8, 128}, bfloat16, 2.0f);
+    array v = make_arr({1, 1, 8, 128}, bfloat16, 1.5f);
+    array r = make_arr({1, 1, 24, 16}, bfloat16, 2.0f);
+    array rs = make_arr({24, 16}, bfloat16, 1.5f);
+    for (float tau : {1.0f, 1.35f}) {
+      setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+      auto ref = fast::inkling_qkvr_norm(q, qs, k, v, r, rs, 10.0f, 10.0f, tau, 1e-6f, stream);
+      eval(ref);
+      unsetenv("MLX_OMARCHY_INKLING_FUSE");
+
+      const uint64_t d0 = dispatches();
+      auto fused = fast::inkling_qkvr_norm(q, qs, k, v, r, rs, 10.0f, 10.0f, tau, 1e-6f, stream);
+      eval(fused);
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t dc = dispatches() - d0;
+
+      for (size_t j = 0; j < 4; ++j) {
+        CHECK(max_diff(fused[j], ref[j]) < 2e-2);
+      }
+      if (fused_ready && dev.compute().binding_limit() >= 10u) CHECK(dc == 1u);
+    }
+  }
+
+  // 14. inkling_post_attn_conv_norm
+  {
+    const int B = 1, C = 2304, K = 4;
+    const float inv_scale = 1.0f / std::sqrt(static_cast<float>(K + 1));
+    array st = make_arr({B, K - 1, C}, bfloat16);
+    array x = make_arr({B, 1, C}, bfloat16);
+    array w = make_arr({C, K, 1}, bfloat16, 0.5f);
+    array br = make_arr({B, 1, C}, bfloat16);
+    for (bool add_res : {false, true}) {
+      setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+      auto ref = fast::inkling_post_attn_conv_norm(st, x, w, br, inv_scale, 1e-6f, add_res, stream);
+      eval(ref);
+      unsetenv("MLX_OMARCHY_INKLING_FUSE");
+
+      const uint64_t d0 = dispatches();
+      auto fused = fast::inkling_post_attn_conv_norm(st, x, w, br, inv_scale, 1e-6f, add_res, stream);
+      eval(fused);
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t dc = dispatches() - d0;
+
+      CHECK(max_diff(fused[0], ref[0]) < 1e-2);
+      CHECK(max_diff(fused[1], ref[1]) < 1e-2);
+      CHECK(max_diff(fused[2], ref[2]) == 0.0);
+      if (fused_ready && dev.compute().binding_limit() >= 7u) CHECK(dc == 1u);
+    }
+  }
+
+  // 15. inkling_post_mlp_conv_res
+  {
+    const int B = 1, C = 2304, K = 4;
+    const float inv_scale = 1.0f / std::sqrt(static_cast<float>(K + 1));
+    array st = make_arr({B, K - 1, C}, bfloat16);
+    array x = make_arr({B, 1, C}, bfloat16);
+    array w = make_arr({C, K, 1}, bfloat16, 0.5f);
+    array res = make_arr({B, 1, C}, float32);
+    setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+    auto ref = fast::inkling_post_mlp_conv_res(st, x, w, res, inv_scale, 1e-6f, stream);
+    eval(ref);
+    unsetenv("MLX_OMARCHY_INKLING_FUSE");
+
+    const uint64_t d0 = dispatches();
+    auto fused = fast::inkling_post_mlp_conv_res(st, x, w, res, inv_scale, 1e-6f, stream);
+    eval(fused);
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint64_t dc = dispatches() - d0;
+
+    CHECK(max_diff(fused[0], ref[0]) < 2e-2);
+    CHECK(max_diff(fused[1], ref[1]) == 0.0);
+    CHECK(max_diff(fused[2], ref[2]) < 2e-2);
+    if (fused_ready && dev.compute().binding_limit() >= 7u) CHECK(dc == 1u);
+  }
 }
 
 TEST_CASE("omarchy fast::depth_attention and inkling_moe_combine shape guards") {
@@ -1592,6 +1727,18 @@ TEST_CASE("omarchy fast::depth_attention and inkling_moe_combine shape guards") 
     array queries = zeros({1, 128}, float32, stream);
     CHECK_THROWS_AS(
         fast::depth_attention(bad_blocks, partial, queries, 1.0f / std::sqrt(128.0f), stream),
+        std::invalid_argument);
+  }
+
+  // 1b. depth_attention_norm also rejects mismatched trailing dims.
+  {
+    array bad_blocks = zeros({1, 1, 128}, float32, stream);
+    array partial = zeros({2, 128}, float32, stream);
+    array queries = zeros({1, 128}, float32, stream);
+    array nw = ones({128}, bfloat16, stream);
+    CHECK_THROWS_AS(
+        fast::depth_attention_norm(
+            bad_blocks, partial, queries, nw, 1.0f / std::sqrt(128.0f), 1e-6f, stream),
         std::invalid_argument);
   }
 
@@ -1628,5 +1775,315 @@ TEST_CASE("omarchy fast::depth_attention and inkling_moe_combine shape guards") 
       max_abs = std::max(max_abs, std::abs(double(vg[i]) - double(vr[i])));
     }
     CHECK(max_abs < 1e-5);
+  }
+}
+
+TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced Sg32, depth_attention_norm") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  const Stream stream = default_stream(Device::gpu);
+  auto& dev = omarchy::device(0);
+  const auto& caps = dev.capabilities();
+  const bool fused_ready =
+      dev.compute().binding_limit() >= 7u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      caps.max_compute_shared_memory_size >= 4096u;
+  constexpr VkSubgroupFeatureFlags kMsFeatures =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+  const bool sdpa_ms_ready =
+      dev.compute().binding_limit() >= 6u &&
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 1024u) &&
+      caps.max_compute_work_group_invocations >= 1024u &&
+      caps.max_compute_work_group_size[0] >= 1024u &&
+      caps.max_compute_shared_memory_size >= 16640u &&
+      (caps.subgroup_operations & kMsFeatures) == kMsFeatures;
+
+  uint32_t seed = 20261209u;
+  auto next_val = [&](float amp = 1.1f) -> float {
+    seed = seed * 1664525u + 1013904223u;
+    return (static_cast<float>((seed >> 8) & 0xFFFFu) / 32767.5f - 1.0f) * amp;
+  };
+  auto make_arr = [&](const Shape& shape, Dtype dt, float amp = 1.1f) -> array {
+    size_t n = 1;
+    for (auto d : shape) n *= static_cast<size_t>(d);
+    std::vector<float> buf(n);
+    for (float& v : buf) v = next_val(amp);
+    array a(buf.data(), shape, float32);
+    if (dt != float32) a = astype(a, dt, stream);
+    a.eval();
+    return a;
+  };
+  auto max_diff = [&](const array& a, const array& b) -> double {
+    auto va = flat(a, stream);
+    auto vb = flat(b, stream);
+    REQUIRE(va.size() == vb.size());
+    double m = 0.0;
+    for (size_t i = 0; i < va.size(); ++i) {
+      m = std::max(m, std::abs(double(va[i]) - double(vb[i])));
+    }
+    return m;
+  };
+
+  // 1. Multi-query SDPA L=4 & L=8 with 2D (L, Hq) sinks matches L=1 BIT-EXACT (ident=True)!
+  for (int L : {4, 8}) {
+    const int Hq = 24, Hkv = 8, S = 96, D = 128;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    array q = make_arr({1, Hq, L, D}, bfloat16, 0.8f);
+    array k = make_arr({1, Hkv, S, D}, bfloat16, 0.8f);
+    array v = make_arr({1, Hkv, S, D}, bfloat16, 0.8f);
+    array pb = make_arr({L, Hq, 256}, bfloat16, 0.5f);
+    array mask = fast::inkling_rel_mask(pb, S - L, S, 0, S, 0, false, stream);
+    array sinks = make_arr({L, Hq}, bfloat16, 0.5f);
+    eval({mask, sinks});
+
+    const uint64_t d0 = dispatches();
+    array out_multi = fast::scaled_dot_product_attention(q, k, v, scale, "", mask, sinks, false, stream);
+    out_multi.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint64_t dc = dispatches() - d0;
+
+    // Compare each query position l in [0, L) against independent L=1 decode call!
+    for (int l = 0; l < L; ++l) {
+      array ql = slice(q, Shape{0, 0, l, 0}, Shape{1, Hq, l + 1, D}, stream);
+      array ml = slice(mask, Shape{0, 0, l, 0}, Shape{1, Hq, l + 1, S}, stream);
+      array sl = reshape(slice(sinks, Shape{l, 0}, Shape{l + 1, Hq}, stream), {Hq}, stream);
+      array out_single = fast::scaled_dot_product_attention(ql, k, v, scale, "", ml, sl, false, stream);
+      array out_slice = slice(out_multi, Shape{0, 0, l, 0}, Shape{1, Hq, l + 1, D}, stream);
+      eval({out_single, out_slice});
+      double d = max_diff(out_slice, out_single);
+      if (sdpa_ms_ready) {
+        CHECK(d == 0.0);  // BIT-EXACT match to L=1 online decode!
+      } else {
+        CHECK(d < 2e-2);
+      }
+    }
+    if (sdpa_ms_ready) {
+      CHECK(dc == 1u);
+    }
+  }
+
+  // 2. inkling_l2_clip f32 scale + Sg32
+  {
+    array x = make_arr({1, 2, 24, 128}, bfloat16, 2.0f);
+    for (Dtype sdt : {float32, bfloat16}) {
+      array sc = make_arr({24, 128}, sdt, 1.4f);
+      setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+      array ref = fast::inkling_l2_clip(x, sc, 10.0f, 1.25f, stream);
+      ref.eval();
+      unsetenv("MLX_OMARCHY_INKLING_FUSE");
+
+      const uint64_t d0 = dispatches();
+      array fused = fast::inkling_l2_clip(x, sc, 10.0f, 1.25f, stream);
+      fused.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t dc = dispatches() - d0;
+      CHECK(max_diff(fused, ref) < 2e-2);
+      if (fused_ready) CHECK(dc == 1u);
+    }
+  }
+
+  // 3. inkling_moe_router coalesced Sg32 (T=1, T=4, non-multiple-of-32 D=100)
+  {
+    struct RC { int T, E, D, K; };
+    for (const auto& rc : std::vector<RC>{{1, 128, 2304, 8}, {4, 128, 2304, 8}, {2, 17, 100, 4}}) {
+      array x = make_arr({1, rc.T, rc.D}, bfloat16, 0.35f);
+      array w = make_arr({rc.E, rc.D}, float32, 0.1f);
+      array b = make_arr({rc.E}, float32, 0.25f);
+      setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+      auto ref = fast::inkling_moe_router(x, w, b, rc.K, 8.0f, 1e-20f, stream);
+      eval(ref);
+      unsetenv("MLX_OMARCHY_INKLING_FUSE");
+
+      const uint64_t d0 = dispatches();
+      auto fused = fast::inkling_moe_router(x, w, b, rc.K, 8.0f, 1e-20f, stream);
+      eval(fused);
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t dc = dispatches() - d0;
+
+      auto ri = flat(ref[0], stream), rw = flat(ref[1], stream);
+      auto fi = flat(fused[0], stream), fw = flat(fused[1], stream);
+      for (int t = 0; t < rc.T; ++t) {
+        std::vector<std::pair<int, float>> rp, fp;
+        for (int k = 0; k < rc.K; ++k) {
+          rp.emplace_back(static_cast<int>(ri[t * rc.K + k]), rw[t * rc.K + k]);
+          fp.emplace_back(static_cast<int>(fi[t * rc.K + k]), fw[t * rc.K + k]);
+        }
+        std::sort(rp.begin(), rp.end());
+        std::sort(fp.begin(), fp.end());
+        for (int k = 0; k < rc.K; ++k) {
+          CHECK(fp[k].first == rp[k].first);
+          CHECK(std::abs(fp[k].second - rp[k].second) < 1e-4f);
+        }
+      }
+      if (fused_ready) CHECK(dc == 1u);
+    }
+  }
+
+  // 4. L=4 MTP verify on inkling_short_conv, inkling_dyn_short_conv, inkling_rel_mask,
+  //    inkling_post_attn_conv_norm, and inkling_post_mlp_conv_res
+  {
+    const int B = 1, L = 4, C = 1024, K = 4, H = 8;
+    const float inv_s = 1.0f / std::sqrt(static_cast<float>(K + 1));
+    const float inv_d = 1.0f / std::sqrt(static_cast<float>(2 * K + 1));
+    array st = make_arr({B, K - 1, C}, bfloat16);
+    array x = make_arr({B, L, C}, bfloat16);
+    array w = make_arr({C, K, 1}, bfloat16, 0.5f);
+
+    // short_conv L=4
+    setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+    auto sc_ref = fast::inkling_short_conv(st, x, w, inv_s, stream);
+    eval(sc_ref);
+    unsetenv("MLX_OMARCHY_INKLING_FUSE");
+    uint64_t d0 = dispatches();
+    auto sc_f = fast::inkling_short_conv(st, x, w, inv_s, stream);
+    eval(sc_f);
+    omarchy::get_command_encoder(stream).synchronize();
+    uint64_t dc_sc = dispatches() - d0;
+    CHECK(max_diff(sc_f[0], sc_ref[0]) < 2e-2);
+    CHECK(max_diff(sc_f[1], sc_ref[1]) == 0.0);
+    if (fused_ready) CHECK(dc_sc == 1u);
+
+    // dyn_short_conv L=4 (bf16 & f32 static_w)
+    array dw = make_arr({B, L, H * K}, bfloat16, 0.4f);
+    for (Dtype sw_dt : {bfloat16, float32}) {
+      array sw = make_arr({K, C}, sw_dt, 0.4f);
+      setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+      auto dc_ref = fast::inkling_dyn_short_conv(st, x, dw, sw, H, inv_d, stream);
+      eval(dc_ref);
+      unsetenv("MLX_OMARCHY_INKLING_FUSE");
+      d0 = dispatches();
+      auto dc_f = fast::inkling_dyn_short_conv(st, x, dw, sw, H, inv_d, stream);
+      eval(dc_f);
+      omarchy::get_command_encoder(stream).synchronize();
+      uint64_t dc_dyn = dispatches() - d0;
+      CHECK(max_diff(dc_f[0], dc_ref[0]) < 2e-2);
+      CHECK(max_diff(dc_f[1], dc_ref[1]) == 0.0);
+      if (fused_ready) CHECK(dc_dyn == 1u);
+    }
+
+    // post_attn_conv_norm L=4
+    array br = make_arr({B, L, C}, bfloat16);
+    for (bool add_r : {false, true}) {
+      setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+      auto pa_ref = fast::inkling_post_attn_conv_norm(st, x, w, br, inv_s, 1e-6f, add_r, stream);
+      eval(pa_ref);
+      unsetenv("MLX_OMARCHY_INKLING_FUSE");
+      d0 = dispatches();
+      auto pa_f = fast::inkling_post_attn_conv_norm(st, x, w, br, inv_s, 1e-6f, add_r, stream);
+      eval(pa_f);
+      omarchy::get_command_encoder(stream).synchronize();
+      uint64_t dc_pa = dispatches() - d0;
+      CHECK(max_diff(pa_f[0], pa_ref[0]) < 2e-2);
+      CHECK(max_diff(pa_f[1], pa_ref[1]) < 2e-2);
+      CHECK(max_diff(pa_f[2], pa_ref[2]) == 0.0);
+      if (fused_ready) CHECK(dc_pa == 1u);
+    }
+
+    // post_mlp_conv_res L=4
+    array res = make_arr({B, L, C}, float32);
+    setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+    auto pm_ref = fast::inkling_post_mlp_conv_res(st, x, w, res, inv_s, 1e-6f, stream);
+    eval(pm_ref);
+    unsetenv("MLX_OMARCHY_INKLING_FUSE");
+    d0 = dispatches();
+    auto pm_f = fast::inkling_post_mlp_conv_res(st, x, w, res, inv_s, 1e-6f, stream);
+    eval(pm_f);
+    omarchy::get_command_encoder(stream).synchronize();
+    uint64_t dc_pm = dispatches() - d0;
+    CHECK(max_diff(pm_f[0], pm_ref[0]) < 3e-2);
+    CHECK(max_diff(pm_f[1], pm_ref[1]) == 0.0);
+    CHECK(max_diff(pm_f[2], pm_ref[2]) < 3e-2);
+    if (fused_ready) CHECK(dc_pm == 1u);
+  }
+
+  // 5. depth_attention_norm (Q=1 shared & Q=3 per-query, bf16 & f32 weight)
+  {
+    for (int Q : {1, 3}) {
+      const int K = 6, B = 1, L = 2, D = 2304;
+      const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+      array blocks = make_arr({K, B, L, D}, float32);
+      array partial = make_arr({B, L, D}, float32);
+      array queries = make_arr({Q, D}, float32);
+      array nw = (Q == 1) ? make_arr({D}, bfloat16) : make_arr({Q, D}, bfloat16);
+
+      setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+      array ref = fast::depth_attention_norm(blocks, partial, queries, nw, scale, 1e-6f, stream);
+      ref.eval();
+      unsetenv("MLX_OMARCHY_INKLING_FUSE");
+
+      const uint64_t d0 = dispatches();
+      array fused = fast::depth_attention_norm(blocks, partial, queries, nw, scale, 1e-6f, stream);
+      fused.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t dc = dispatches() - d0;
+      CHECK(max_diff(fused, ref) < 3e-2);
+      if (fused_ready) CHECK(dc == 1u);
+    }
+    // 1c. Causal multi-query (L=4) with sinks must preserve causal masking
+    // (must NOT route into non-causal online decode kernel).
+    {
+      const int Hq = 8, Hk = 4, L = 4, S = 12, D = 128;
+      array q = make_arr({1, Hq, L, D}, bfloat16, 0.5f);
+      array k = make_arr({1, Hk, S, D}, bfloat16, 0.5f);
+      array v = make_arr({1, Hk, S, D}, bfloat16, 0.5f);
+      array sinks = make_arr({L, Hq}, bfloat16, 1.5f);
+      const float scale = 1.0f / std::sqrt(float(D));
+
+      array out = fast::scaled_dot_product_attention(
+          q, k, v, scale, "causal", std::nullopt, sinks, false, stream);
+      out.eval();
+
+      // Compare against explicit causal additive mask + per-query sinks reference
+      std::vector<float> cm(L * S, 0.0f);
+      for (int qi = 0; qi < L; ++qi) {
+        int lim = S - L + qi;
+        for (int ki = 0; ki < S; ++ki) {
+          cm[qi * S + ki] = (ki <= lim) ? 0.0f : -1e9f;
+        }
+      }
+      array cm_arr = astype(array(cm.data(), Shape{1, 1, L, S}, float32), bfloat16, stream);
+      array ref = fast::scaled_dot_product_attention(
+          q, k, v, scale, "", cm_arr, sinks, false, stream);
+      ref.eval();
+      CHECK(max_diff(out, ref) < 3e-2);
+    }
+
+    // 1d. 2D per-query sinks (L, Hq) via composed GPU route (SDPA_ONLINE=0 and HD=64).
+    {
+      const int Hq = 4, Hk = 2, L = 4, S = 10, D = 64;
+      array q = make_arr({1, Hq, L, D}, bfloat16, 0.5f);
+      array k = make_arr({1, Hk, S, D}, bfloat16, 0.5f);
+      array v = make_arr({1, Hk, S, D}, bfloat16, 0.5f);
+      // Strongly distinct sinks per query row so mis-indexing fails immediately.
+      std::vector<float> sv(L * Hq);
+      for (int qi = 0; qi < L; ++qi) {
+        for (int h = 0; h < Hq; ++h) {
+          sv[qi * Hq + h] = (qi % 2 == 0) ? 4.0f : -4.0f;
+        }
+      }
+      array sinks = astype(array(sv.data(), Shape{L, Hq}, float32), bfloat16, stream);
+      const float scale = 1.0f / std::sqrt(float(D));
+
+      setenv("MLX_OMARCHY_SDPA_ONLINE", "0", 1);
+      array out = fast::scaled_dot_product_attention(
+          q, k, v, scale, "", std::nullopt, sinks, false, stream);
+      out.eval();
+      unsetenv("MLX_OMARCHY_SDPA_ONLINE");
+
+      // Compare each query row against 1D single-row SDPA
+      std::vector<array> rows;
+      for (int qi = 0; qi < L; ++qi) {
+        array q1 = slice(q, {0, 0, qi, 0}, {1, Hq, qi + 1, D}, stream);
+        array s1 = reshape(slice(sinks, {qi, 0}, {qi + 1, Hq}, stream), {Hq}, stream);
+        rows.push_back(fast::scaled_dot_product_attention(
+            q1, k, v, scale, "", std::nullopt, s1, false, stream));
+      }
+      array ref = concatenate(rows, 2, stream);
+      ref.eval();
+      CHECK(max_diff(out, ref) < 3e-2);
+    }
   }
 }

@@ -1,0 +1,296 @@
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -523,4 +523,13 @@
+     float eps,
+     StreamOrDevice s = {});
+ 
++MLX_API array depth_attention_norm(
++    const array& blocks,
++    const array& partial,
++    const array& queries,
++    const array& norm_weight,
++    float scale,
++    float eps = 1e-6f,
++    StreamOrDevice s = {});
++
+ } // namespace mlx::core::fast
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -1337,4 +1337,21 @@
+   float eps_;
+ };
+ 
++class DepthAttentionNorm : public Custom {
++ public:
++  DepthAttentionNorm(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float scale, float eps)
++      : Custom(stream, std::move(fallback)), scale_(scale), eps_(eps) {}
++  static bool use_fallback(Stream s);
++  float scale() const { return scale_; }
++  float eps() const { return eps_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(DepthAttentionNorm);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, scale_, eps_); }
++ private:
++  float scale_;
++  float eps_;
++};
++
+ } // namespace mlx::core::fast
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -1803,8 +1803,13 @@
+     }
+     if (has_sinks) {
+       auto sinks = inputs.back();
+-      // scores has shape B N_q N_k L_q L_k
+-      sinks = expand_dims(sinks, {0, 2, 3}, s);
++      // scores has shape B N_q N_k L_q L_k (or B N_q L_q L_k)
++      if (sinks.ndim() == 2) {
++        // Per-query sinks of shape (L_q, n_q_heads) -> (1, n_q_heads, L_q, 1)
++        sinks = expand_dims(transpose(sinks, {1, 0}, s), {0, 3}, s);
++      } else {
++        sinks = expand_dims(sinks, {0, 2, 3}, s);
++      }
+       if (scores.ndim() == 5) {
+         sinks = unflatten(sinks, 1, {n_kv_heads, n_repeats}, s);
+       }
+@@ -1852,7 +1857,12 @@
+           << final_type << ".";
+       throw std::invalid_argument(msg.str());
+     }
+-    if (sinks->ndim() != 1 || sinks->shape(0) != n_q_heads) {
++    const bool valid_1d_sinks =
++        (sinks->ndim() == 1 && sinks->shape(0) == n_q_heads);
++    const bool valid_2d_sinks =
++        (sinks->ndim() == 2 && sinks->shape(0) == queries.shape(-2) &&
++         sinks->shape(1) == n_q_heads);
++    if (!valid_1d_sinks && !valid_2d_sinks) {
+       std::ostringstream msg;
+       msg << "[scaled_dot_product_attention] Received invalid shape for sinks "
+           << sinks->shape() << ".";
+@@ -3072,11 +3082,12 @@
+     array c = conv1d(astype(win, wt.dtype(), s), wt, 1, 0, 1, wt.shape(0), s);
+     array res = multiply(add(astype(c, float32, s), astype(xv, float32, s), s), array(inv_scale, float32), s);
+     array out = astype(res, xv.dtype(), s);
+-    array ns = slice(win, Shape{0, 1, 0}, Shape{win.shape(0), K, win.shape(2)}, s);
++    int L = xv.shape(1);
++    array ns = slice(win, Shape{0, L, 0}, Shape{win.shape(0), L + K - 1, win.shape(2)}, s);
+     return std::vector<array>{out, ns};
+   };
+   if (InklingShortConv::use_fallback(s) || state.ndim() != 3 || x.ndim() != 3 ||
+-      weight.ndim() != 3 || x.shape(1) != 1 || weight.shape(2) != 1 ||
++      weight.ndim() != 3 || x.shape(1) < 1 || x.shape(1) > 16 || weight.shape(2) != 1 ||
+       state.shape(0) != x.shape(0) || state.shape(2) != x.shape(2) ||
+       weight.shape(0) != x.shape(2) || state.shape(1) != weight.shape(1) - 1 ||
+       weight.shape(1) < 2 || weight.shape(1) > 16 ||
+@@ -3155,7 +3166,8 @@
+   std::vector<array> ins = has_scale ? std::vector<array>{x, *scale} : std::vector<array>{x};
+   if (InklingL2Clip::use_fallback(s) || x.ndim() < 2 || x.dtype() != bfloat16 ||
+       x.shape(-1) < 1 ||
+-      (has_scale && (scale->ndim() != 2 || scale->dtype() != bfloat16 ||
++      (has_scale && (scale->ndim() != 2 ||
++                     (scale->dtype() != bfloat16 && scale->dtype() != float32) ||
+                      scale->shape(0) != x.shape(-2) || scale->shape(1) != x.shape(-1)))) {
+     return fallback(ins)[0];
+   }
+@@ -3266,29 +3278,51 @@
+   auto s = to_stream(s_);
+   auto fallback = [query_pos, key_end, rot_idx, num_keys, sliding_window, is_rotating, s](std::vector<array> in) {
+     array pb = in[0];
++    bool is_3d = pb.ndim() == 3;
++    int L = is_3d ? pb.shape(0) : 1;
++    int Hq = is_3d ? pb.shape(1) : pb.shape(0);
+     int R = pb.shape(-1);
+     array k = arange(0, num_keys, 1, int32, s);
+     if (is_rotating) {
+       k = remainder(add(remainder(subtract(k, array(rot_idx, int32), s), array(num_keys, int32), s), array(num_keys, int32), s), array(num_keys, int32), s);
+     }
+     array kpos = add(k, array(key_end - num_keys, int32), s);
+-    array dist = subtract(array(query_pos, int32), kpos, s);
+-    array cdist = clip(dist, array(0, int32), array(R - 1, int32), s);
+-    array bias = take(pb, cdist, -1, s);
++    if (!is_3d) {
++      array dist = subtract(array(query_pos, int32), kpos, s);
++      array cdist = clip(dist, array(0, int32), array(R - 1, int32), s);
++      array bias = take(pb, cdist, -1, s);
++      bias = where(less(dist, array(R, int32), s), bias, zeros_like(bias, s), s);
++      array vis = logical_and(greater_equal(dist, array(0, int32), s), greater_equal(kpos, array(0, int32), s), s);
++      if (sliding_window > 0) {
++        vis = logical_and(vis, less(dist, array(sliding_window, int32), s), s);
++      }
++      array m = astype(where(vis, bias, array(-std::numeric_limits<float>::infinity(), pb.dtype()), s), pb.dtype(), s);
++      return std::vector<array>{reshape(m, {1, Hq, 1, num_keys}, s)};
++    }
++    array qpos = reshape(arange(query_pos, query_pos + L, 1, int32, s), {1, L, 1}, s);
++    array kpos3 = reshape(kpos, {1, 1, num_keys}, s);
++    array dist = subtract(qpos, kpos3, s);
++    array cdist = broadcast_to(clip(dist, array(0, int32), array(R - 1, int32), s), {Hq, L, num_keys}, s);
++    array pbh = transpose(pb, {1, 0, 2}, s);
++    array bias = take_along_axis(pbh, cdist, -1, s);
+     bias = where(less(dist, array(R, int32), s), bias, zeros_like(bias, s), s);
+-    array vis = logical_and(greater_equal(dist, array(0, int32), s), greater_equal(kpos, array(0, int32), s), s);
++    array vis = logical_and(greater_equal(dist, array(0, int32), s), greater_equal(kpos3, array(0, int32), s), s);
+     if (sliding_window > 0) {
+       vis = logical_and(vis, less(dist, array(sliding_window, int32), s), s);
+     }
+     array m = astype(where(vis, bias, array(-std::numeric_limits<float>::infinity(), pb.dtype()), s), pb.dtype(), s);
+-    return std::vector<array>{reshape(m, {1, pb.shape(0), 1, num_keys}, s)};
++    return std::vector<array>{reshape(m, {1, Hq, L, num_keys}, s)};
+   };
+-  if (InklingRelMask::use_fallback(s) || pos_bias.ndim() != 2 ||
+-      pos_bias.dtype() != bfloat16 || num_keys < 1 || pos_bias.shape(1) < 1) {
++  bool valid_rank = (pos_bias.ndim() == 2) || (pos_bias.ndim() == 3 && pos_bias.shape(0) >= 1);
++  int L = (pos_bias.ndim() == 3) ? pos_bias.shape(0) : 1;
++  int Hq = (pos_bias.ndim() == 3) ? pos_bias.shape(1) : (pos_bias.ndim() == 2 ? pos_bias.shape(0) : 0);
++  int R = (pos_bias.ndim() >= 2) ? pos_bias.shape(-1) : 0;
++  if (InklingRelMask::use_fallback(s) || !valid_rank ||
++      pos_bias.dtype() != bfloat16 || num_keys < 1 || Hq < 1 || R < 1) {
+     return fallback({pos_bias})[0];
+   }
+   return array::make_arrays(
+-      {Shape{1, pos_bias.shape(0), 1, num_keys}}, {bfloat16},
++      {Shape{1, Hq, L, num_keys}}, {bfloat16},
+       std::make_shared<InklingRelMask>(s, fallback, query_pos, key_end, rot_idx, num_keys, sliding_window, is_rotating),
+       {pos_bias})[0];
+ }
+@@ -3299,31 +3333,33 @@
+   auto s = to_stream(s_);
+   auto fallback = [num_heads, inv_scale, s](std::vector<array> in) {
+     array st = in[0], xv = in[1], dw = in[2], sw = in[3];
+-    int B = xv.shape(0), C = xv.shape(2), K = sw.shape(0), H = num_heads;
++    int B = xv.shape(0), L = xv.shape(1), C = xv.shape(2), K = sw.shape(0), H = num_heads;
+     int hd = C / H;
+-    array dwf = reshape(astype(dw, float32, s), {B, 1, H, 1, K}, s);
++    array dwf = reshape(astype(dw, float32, s), {B, L, H, 1, K}, s);
+     array swf = reshape(transpose(astype(sw, float32, s), s), {H, hd, K}, s);
+     array w = add(swf, dwf, s);
+     array win = concatenate({st, xv}, 1, s);
+     std::vector<array> lags;
+     for (int lag = 0; lag < K; ++lag) {
+-      lags.push_back(slice(win, Shape{0, K - 1 - lag, 0}, Shape{B, K - lag, C}, s));
++      lags.push_back(slice(win, Shape{0, K - 1 - lag, 0}, Shape{B, K - 1 - lag + L, C}, s));
+     }
+-    array wins = reshape(stack(lags, -1, s), {B, 1, H, hd, K}, s);
+-    array out = reshape(sum(multiply(wins, w, s), {-1}, false, s), {B, 1, C}, s);
++    array wins = reshape(stack(lags, -1, s), {B, L, H, hd, K}, s);
++    array out = reshape(sum(multiply(wins, w, s), {-1}, false, s), {B, L, C}, s);
+     out = astype(multiply(add(out, astype(xv, float32, s), s), array(inv_scale, float32), s), xv.dtype(), s);
+-    array ns = slice(win, Shape{0, 1, 0}, Shape{B, K, C}, s);
++    array ns = slice(win, Shape{0, L, 0}, Shape{B, L + K - 1, C}, s);
+     return std::vector<array>{out, ns};
+   };
+   if (InklingDynShortConv::use_fallback(s) || state.ndim() != 3 || x.ndim() != 3 ||
+-      dyn_w.ndim() != 3 || static_w.ndim() != 2 || x.shape(1) != 1 || dyn_w.shape(1) != 1 ||
++      dyn_w.ndim() != 3 || static_w.ndim() != 2 ||
++      x.shape(1) < 1 || x.shape(1) > 16 || dyn_w.shape(1) != x.shape(1) ||
+       state.shape(0) != x.shape(0) || dyn_w.shape(0) != x.shape(0) ||
+       state.shape(2) != x.shape(2) || static_w.shape(1) != x.shape(2) ||
+       state.shape(1) != static_w.shape(0) - 1 || static_w.shape(0) < 2 || static_w.shape(0) > 16 ||
+       num_heads < 1 || (x.shape(2) % num_heads) != 0 ||
+       dyn_w.shape(2) != num_heads * static_w.shape(0) ||
+       state.dtype() != bfloat16 || x.dtype() != bfloat16 ||
+-      dyn_w.dtype() != bfloat16 || static_w.dtype() != bfloat16) {
++      dyn_w.dtype() != bfloat16 ||
++      (static_w.dtype() != bfloat16 && static_w.dtype() != float32)) {
+     return fallback({state, x, dyn_w, static_w});
+   }
+   return array::make_arrays(
+@@ -3378,11 +3414,8 @@
+     const array& h, const array& msg, const array& ln_w, float eps, StreamOrDevice s_) {
+   auto s = to_stream(s_);
+   auto fallback = [eps, s](std::vector<array> in) {
+-    array st = astype(in[0], float32, s);
+-    array fg = tanh(matmul(st, transpose(in[1], s), s), s);
+-    array mg = tanh(matmul(st, transpose(in[2], s), s), s);
+-    array mixed = add(multiply(subtract(array(1.0f), fg, s), in[3], s), multiply(mg, in[4], s), s);
+-    return std::vector<array>{astype(rms_norm(mixed, astype(in[5], float32, s), eps, s), bfloat16, s)};
++    array mixed = inkling_message_gate_post(in[0], in[1], in[2], in[3], in[4], s);
++    return std::vector<array>{inkling_rms_norm_cast(mixed, in[5], eps, s)};
+   };
+   if (InklingMessageGatePostNorm::use_fallback(s) || states.ndim() < 1 || h.shape() != msg.shape() ||
+       w_forget.ndim() != 2 || w_msg.ndim() != 2 || w_forget.shape() != w_msg.shape() ||
+@@ -3445,7 +3478,7 @@
+     return std::vector<array>{res, nrm, cv[1]};
+   };
+   if (InklingPostAttnConvNorm::use_fallback(s) || state.ndim() != 3 || x.ndim() != 3 ||
+-      weight.ndim() != 3 || block_res.ndim() != 3 || x.shape(1) != 1 || weight.shape(2) != 1 ||
++      weight.ndim() != 3 || block_res.ndim() != 3 || x.shape(1) < 1 || x.shape(1) > 16 || weight.shape(2) != 1 ||
+       block_res.shape() != x.shape() || state.shape(0) != x.shape(0) ||
+       state.shape(2) != x.shape(2) || weight.shape(0) != x.shape(2) ||
+       state.shape(1) != weight.shape(1) - 1 || weight.shape(1) < 2 || weight.shape(1) > 16 ||
+@@ -3471,7 +3504,7 @@
+     return std::vector<array>{nh, cv[1], nn};
+   };
+   if (InklingPostMlpConvRes::use_fallback(s) || state.ndim() != 3 || x.ndim() != 3 ||
+-      weight.ndim() != 3 || residual.ndim() != 3 || x.shape(1) != 1 || weight.shape(2) != 1 ||
++      weight.ndim() != 3 || residual.ndim() != 3 || x.shape(1) < 1 || x.shape(1) > 16 || weight.shape(2) != 1 ||
+       residual.shape() != x.shape() || state.shape(0) != x.shape(0) ||
+       state.shape(2) != x.shape(2) || weight.shape(0) != x.shape(2) ||
+       state.shape(1) != weight.shape(1) - 1 || weight.shape(1) < 2 || weight.shape(1) > 16 ||
+@@ -3486,4 +3519,45 @@
+       {state, x, weight, residual});
+ }
+ 
++bool DepthAttentionNorm::is_equivalent(const Primitive& other) const {
++  const auto& p = static_cast<const DepthAttentionNorm&>(other);
++  return p.scale_ == scale_ && p.eps_ == eps_;
++}
++
++array depth_attention_norm(
++    const array& blocks, const array& partial, const array& queries,
++    const array& norm_weight, float scale, float eps, StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  auto fallback = [scale, eps, s](std::vector<array> in) {
++    array da = depth_attention(in[0], in[1], in[2], scale, s);
++    if (in[3].ndim() == 1) {
++      return std::vector<array>{astype(rms_norm(da, astype(in[3], float32, s), eps, s), bfloat16, s)};
++    }
++    array normed = rms_norm(da, std::nullopt, eps, s);
++    array w = astype(in[3], float32, s);
++    return std::vector<array>{astype(multiply(normed, w, s), bfloat16, s)};
++  };
++  if (blocks.ndim() < 2 || partial.ndim() != blocks.ndim() - 1 || queries.ndim() != 2) {
++    throw std::invalid_argument("[depth_attention_norm] invalid input ranks.");
++  }
++  if (!std::equal(blocks.shape().begin() + 1, blocks.shape().end(), partial.shape().begin())) {
++    throw std::invalid_argument("[depth_attention_norm] blocks.shape()[1:] != partial.shape().");
++  }
++  int K = blocks.shape(0), Q = queries.shape(0), D = partial.shape(-1);
++  bool nw_ok = (norm_weight.dtype() == bfloat16 || norm_weight.dtype() == float32) &&
++      ((norm_weight.ndim() == 1 && norm_weight.shape(0) == D) ||
++       (norm_weight.ndim() == 2 && norm_weight.shape(0) == Q && norm_weight.shape(1) == D));
++  if (DepthAttentionNorm::use_fallback(s) || blocks.dtype() != float32 ||
++      partial.dtype() != float32 || queries.dtype() != float32 || !nw_ok ||
++      queries.shape(1) != D || K < 1 || K > 31 || Q < 1 || Q > 8 || D < 1 || D > 4096) {
++    return fallback({blocks, partial, queries, norm_weight})[0];
++  }
++  Shape out_shape = partial.shape();
++  out_shape.insert(out_shape.end() - 1, Q);
++  return array::make_arrays(
++      {out_shape}, {bfloat16},
++      std::make_shared<DepthAttentionNorm>(s, fallback, scale, eps),
++      {blocks, partial, queries, norm_weight})[0];
++}
++
+ } // namespace mlx::core::fast
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -228,6 +228,7 @@
+ NO_GPU_USE_FALLBACK(InklingQkvrNorm)
+ NO_GPU_USE_FALLBACK(InklingPostAttnConvNorm)
+ NO_GPU_USE_FALLBACK(InklingPostMlpConvRes)
++NO_GPU_USE_FALLBACK(DepthAttentionNorm)
+ } // namespace fast
+ 
+ namespace distributed {
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -1224,4 +1224,6 @@
+         "state"_a, "x"_a, "weight"_a, "block_res"_a, "inv_scale"_a, "eps"_a = 1e-6f, "add_res"_a = true, nb::kw_only(), "stream"_a = nb::none());
+   m.def("inkling_post_mlp_conv_res", &mlx::core::fast::inkling_post_mlp_conv_res,
+         "state"_a, "x"_a, "weight"_a, "residual"_a, "inv_scale"_a, "eps"_a = 1e-6f, nb::kw_only(), "stream"_a = nb::none());
++  m.def("depth_attention_norm", &mlx::core::fast::depth_attention_norm,
++        "blocks"_a, "partial"_a, "queries"_a, "norm_weight"_a, "scale"_a, "eps"_a = 1e-6f, nb::kw_only(), "stream"_a = nb::none());
+ }

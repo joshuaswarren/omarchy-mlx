@@ -1,0 +1,120 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#ifdef USE_SG32
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+#else
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#endif
+
+layout(set = 0, binding = 0, std430) readonly buffer StatesBuf { uint16_t values[]; } states_data;
+layout(set = 0, binding = 1, std430) readonly buffer WForgetBuf { float values[]; } wf_data;
+layout(set = 0, binding = 2, std430) readonly buffer WMsgBuf { float values[]; } wm_data;
+layout(set = 0, binding = 3, std430) readonly buffer HBuf { float values[]; } h_data;
+layout(set = 0, binding = 4, std430) readonly buffer MsgBuf { float values[]; } msg_data;
+layout(set = 0, binding = 5, std430) readonly buffer LnWBuf { uint16_t values[]; } lnw_data;
+layout(set = 0, binding = 6, std430) writeonly buffer OutBuf { uint16_t values[]; } out_data;
+
+layout(push_constant) uniform Params {
+  uint count; uint operation; uint lhs_size; uint rhs_size;
+  uint reduce_size; uint output_size; uint lhs_offset; uint rhs_offset;
+  uint output_offset; uint aux_size; uint aux_offset;
+  uint matrix_m; uint matrix_n; uint matrix_k; uint flags;
+  float alpha; float beta; uint dims;
+  uint shape[4]; uint in_strides[4]; uint out_strides[4];
+} params;
+
+shared float s_states[256];
+#ifdef USE_SG32
+shared float s_out[4096];
+shared float s_sg[16];
+#else
+shared float s_red[256];
+#endif
+
+float bf16_load(uint16_t raw) { return uintBitsToFloat(uint(raw) << 16u); }
+uint16_t bf16_store(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) return uint16_t((bits >> 16u) | 0x0040u);
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rb) >> 16u);
+}
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint D = params.matrix_m;
+  uint R = params.matrix_k;
+  if (t >= params.count) return;
+  if (tid < R) s_states[tid] = bf16_load(states_data.values[params.lhs_offset + t * R + tid]);
+  barrier();
+
+  uint h_base = params.shape[0] + t * D;
+  uint m_base = params.shape[1] + t * D;
+  uint o_base = params.output_offset + t * D;
+  float sum_sq = 0.0;
+
+#ifdef USE_SG32
+  uint sg = tid >> 5u;
+  uint lane = tid & 31u;
+  for (uint d = sg; d < D; d += 16u) {
+    uint wf_base = params.rhs_offset + d * R;
+    uint wm_base = params.aux_offset + d * R;
+    float df = 0.0, dm = 0.0;
+    for (uint r = lane; r < R; r += 32u) {
+      float sv = s_states[r];
+      df = fma(sv, wf_data.values[wf_base + r], df);
+      dm = fma(sv, wm_data.values[wm_base + r], dm);
+    }
+    df = subgroupAdd(df);
+    dm = subgroupAdd(dm);
+    if (lane == 0u) {
+      float y = (1.0 - tanh(df)) * h_data.values[h_base + d] +
+                tanh(dm) * msg_data.values[m_base + d];
+      s_out[d] = y;
+      sum_sq = fma(y, y, sum_sq);
+    }
+  }
+  if (lane == 0u) s_sg[sg] = sum_sq;
+  barrier();
+  float total_sq = 0.0;
+  for (uint i = 0u; i < 16u; ++i) total_sq += s_sg[i];
+  float inv_rms = inversesqrt(total_sq / float(D) + params.alpha);
+  for (uint d = tid; d < D; d += 512u) {
+    float w = bf16_load(lnw_data.values[params.shape[2] + d]);
+    out_data.values[o_base + d] = bf16_store(s_out[d] * inv_rms * w);
+  }
+#else
+  float vals[16];
+  uint n_vals = 0u;
+  for (uint d = tid; d < D; d += 256u) {
+    uint wf_base = params.rhs_offset + d * R;
+    uint wm_base = params.aux_offset + d * R;
+    float df = 0.0, dm = 0.0;
+    for (uint r = 0u; r < R; ++r) {
+      float sv = s_states[r];
+      df = fma(sv, wf_data.values[wf_base + r], df);
+      dm = fma(sv, wm_data.values[wm_base + r], dm);
+    }
+    float y = (1.0 - tanh(df)) * h_data.values[h_base + d] +
+              tanh(dm) * msg_data.values[m_base + d];
+    vals[n_vals++] = y;
+    sum_sq = fma(y, y, sum_sq);
+  }
+  s_red[tid] = sum_sq;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) s_red[tid] += s_red[tid + stride];
+    barrier();
+  }
+  float inv_rms = inversesqrt(s_red[0] / float(D) + params.alpha);
+  uint idx_v = 0u;
+  for (uint d = tid; d < D; d += 256u) {
+    float w = bf16_load(lnw_data.values[params.shape[2] + d]);
+    out_data.values[o_base + d] = bf16_store(vals[idx_v++] * inv_rms * w);
+  }
+#endif
+}

@@ -165,7 +165,12 @@ void main() {
   float l_i = 0.0;
 
 #if HD == 128
+#ifdef SDPA_MASK_SINKS
+  uint q_pos = gl_WorkGroupID.y;
+  uint q_base = params.lhs_offset + head * params.shape[0] + q_pos * params.out_strides[1] + lane * 4u;
+#else
   uint q_base = params.lhs_offset + head * params.shape[0] + lane * 4u;
+#endif
   float q0 = bf16_load(query_data.values[q_base + 0u]) * s_scale;
   float q1 = bf16_load(query_data.values[q_base + 1u]) * s_scale;
   float q2 = bf16_load(query_data.values[q_base + 2u]) * s_scale;
@@ -188,7 +193,7 @@ void main() {
 
 #ifdef SDPA_MASK_SINKS
     bool has_mask = (params.flags & 1u) != 0u;
-    uint mask_base = params.shape[3] + head * params.in_strides[0];
+    uint mask_base = params.shape[3] + head * params.in_strides[0] + q_pos * params.out_strides[2];
     uint mask_k_stride = params.in_strides[3];
     for (uint key = sg; key < k_len; key += uint(SUBGROUPS)) {
       float m_bias = 0.0;
@@ -290,7 +295,7 @@ void main() {
     bool has_sinks = (params.flags & 2u) != 0u;
     float sink_m = uintBitsToFloat(0xff800000u);
     if (has_sinks) {
-      sink_m = bf16_load(sinks_data.values[params.aux_size + head * params.dims]) * LOG2E;
+      sink_m = bf16_load(sinks_data.values[params.aux_size + head * params.dims + q_pos * params.out_strides[3]]) * LOG2E;
       gmax = max(gmax, sink_m);
     }
     float w = lane_valid ? exp2(m - gmax) : 0.0;
@@ -309,7 +314,11 @@ void main() {
     uint d0 = sg * D_PER_SG;
     uint rbase = (r_valid ? lane : 0u) * S_O_STRIDE + d0;
     uint out_head = params.out_strides[0] != 0u ? params.out_strides[0] : D;
+#ifdef SDPA_MASK_SINKS
+    uint out_base = params.output_offset + head * out_head + q_pos * params.lhs_size + d0;
+#else
     uint out_base = params.output_offset + head * out_head + d0;
+#endif
 #ifdef SDPA_OUTGATE
     uint gate_base = params.out_strides[1] + head * params.out_strides[2] + d0;
 #endif
