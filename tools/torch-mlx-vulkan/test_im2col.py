@@ -133,6 +133,31 @@ def test_im2col_executor():
     print("test_im2col_executor PASS")
 
 
+def test_rank3_input_port():
+    """Rank-3 im2col is the batched-1 result with the batch axis squeezed.
+    col2im on those cols takes aten output_size (H,W), not (C,H,W)."""
+    import mlx.core as mx
+    import torch
+    import torch.nn.functional as F
+    import mlx_vulkan as mv
+    mx.set_default_device(mx.cpu)
+    torch.manual_seed(11)
+    x3 = torch.randn(3, 7, 8, dtype=torch.float32)
+    got = mv._im2col(mx.array(x3.numpy()), (3, 3))
+    want = F.unfold(x3.unsqueeze(0), (3, 3))
+    assert tuple(got.shape) == tuple(want.squeeze(0).shape), (got.shape, want.shape)
+    assert np.allclose(np.array(got), want.squeeze(0).numpy(), atol=0, rtol=0), "rank-3 im2col parity"
+    back = mv._col2im(got, (7, 8), (3, 3))
+    want_back = F.fold(want, (7, 8), (3, 3)).squeeze(0)
+    assert tuple(back.shape) == tuple(want_back.shape), (back.shape, want_back.shape)
+    assert np.allclose(np.array(back), want_back.numpy(), atol=0, rtol=0), "rank-3 col2im round-trip"
+    # 4-D regression: unchanged behavior for the batched path.
+    x4 = torch.randn(2, 3, 7, 8, dtype=torch.float32)
+    got4 = mv._im2col(mx.array(x4.numpy()), (3, 3))
+    want4 = F.unfold(x4, (3, 3))
+    assert np.array_equal(np.array(got4), want4.numpy()), "4-D regression"
+
+
 if __name__ == "__main__":
     test_im2col_fp32_configs()
     test_im2col_unbatched()
@@ -140,3 +165,6 @@ if __name__ == "__main__":
     test_col2im_unbatched()
     test_im2col_col2im_roundtrip()
     test_im2col_executor()
+    test_rank3_input_port()
+
+
