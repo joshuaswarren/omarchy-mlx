@@ -91,6 +91,8 @@ SERIES_PATCHES=(
   mlx-lm-readback-chunk.patch
   mlx-lm-deferred-token-yield.patch
   mlx-lm-server-alias-key.patch
+  mlx-lm-inkling2-loop.patch
+  mlx-lm-inkling2-mtp.patch
 )
 series_already_applied() {
   local name="$1" other i=0 j
@@ -418,6 +420,15 @@ fi
 # the patch; it applies cleanly last on both pinned trees (verified 0.31.3
 # wheel and the 94cdcae fork tree).
 apply mlx-lm-server-alias-key.patch
+# Vendored Inkling 2 Mini (mlx-lm PR 2086, upstream MIT): the inkling2
+# package plus the post-restructure support modules it imports
+# (mlx_lm/{kernels,layers}/), which neither pinned tree carries.
+# shard_experts_inplace is inlined in model.py so muse_spark is not needed.
+apply mlx-lm-inkling2-loop.patch
+# DSpark MTP draft head for the vendored inkling2: mtp.py plus the
+# residual-tap capture hooks in model.py and the conv-window stash in
+# layers.py. Optional at runtime; plain generate paths are unchanged.
+apply mlx-lm-inkling2-mtp.patch
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
 # requested adapter per request without reloading base weights, and restore the
