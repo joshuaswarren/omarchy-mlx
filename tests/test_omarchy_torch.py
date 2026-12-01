@@ -1998,5 +1998,106 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         self.assertTrue(np.isnan(got).all(), got)
 
 
+class TestHistogramFamily(unittest.TestCase):
+    """PT-HIST-a: the wheel backend lowers aten.histc and aten.histogram —
+    bins, range and weight parameters — with fp32 and int64 parity against
+    the torch CPU kernels (torch has no integer histogram kernel, so the
+    int64 leg compares against the same input cast to float)."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import mlx  # noqa: F401
+            import numpy  # noqa: F401
+            import torch  # noqa: F401
+        except ImportError as exc:
+            raise unittest.SkipTest(f"mlx/torch unavailable: {exc}")
+        import mlx.omarchy_torch  # noqa: F401  (registers ATEN_TABLE)
+
+    def test_histc_parity(self):
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+        torch.manual_seed(11)
+        x = torch.randn(1000) * 3
+        m = mx.array(x.numpy())
+        got = torch.from_numpy(np.array(ATEN_TABLE["histc"](m, 17, -4.0, 5.0)))
+        ref = torch.histc(x, bins=17, min=-4.0, max=5.0)
+        self.assertEqual(got.dtype, ref.dtype)
+        self.assertTrue(torch.equal(got, ref), (got, ref))
+        # min == max reads the range off the input.
+        got = torch.from_numpy(np.array(ATEN_TABLE["histc"](m, 11)))
+        ref = torch.histc(x, bins=11)
+        self.assertTrue(torch.equal(got, ref), (got, ref))
+        # out-of-range values and NaN never reach a bin.
+        dirty = torch.tensor([0.0, 0.9, 1.0, 4.9, 5.0, 5.1, -0.2, float("nan")])
+        got = torch.from_numpy(np.array(
+            ATEN_TABLE["histc"](mx.array(dirty.numpy()), 5, 0.0, 5.0)))
+        ref = torch.histc(dirty, bins=5, min=0.0, max=5.0)
+        self.assertTrue(torch.equal(got, ref), (got, ref))
+
+    def test_histogram_parity(self):
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+        torch.manual_seed(12)
+        x = torch.randn(1000) * 3
+        m = mx.array(x.numpy())
+        # int bins over the input's own range, fp32 in and out.
+        got, ge = ATEN_TABLE["histogram"](m, 13)
+        ref, re = torch.histogram(x, bins=13)
+        got, ge = torch.from_numpy(np.array(got)), torch.from_numpy(np.array(ge))
+        self.assertEqual(got.dtype, ref.dtype)
+        self.assertEqual(ge.dtype, re.dtype)
+        self.assertTrue(torch.equal(got, ref), (got, ref))
+        self.assertTrue(torch.allclose(ge, re, rtol=1e-6), (ge, re))
+        # an explicit range drops out-of-range values.
+        got, _ = ATEN_TABLE["histogram"](m, 7, range=(-2.0, 3.0))
+        ref, _ = torch.histogram(x, bins=7, range=(-2.0, 3.0))
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(got)), ref))
+        # tensor bin edges.
+        edges = torch.tensor([-3.0, -1.0, 0.0, 1.25, 2.0, 8.0])
+        got, ge = ATEN_TABLE["histogram"](m, mx.array(edges.numpy()))
+        ref, re = torch.histogram(x, bins=edges)
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(got)), ref))
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(ge)), re))
+        # weights: per-bin sums of the weights that fell in each bin.
+        w = torch.rand(1000)
+        got, _ = ATEN_TABLE["histogram"](m, 13, weight=mx.array(w.numpy()))
+        ref, _ = torch.histogram(x, bins=13, weight=w)
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(got)), ref, atol=1e-4))
+        # density normalizes by the bin sum total and the width.
+        got, _ = ATEN_TABLE["histogram"](m, 13, density=True)
+        ref, _ = torch.histogram(x, bins=13, density=True)
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(got)), ref, atol=1e-6))
+
+    def test_histogram_int64_input_parity(self):
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+        torch.manual_seed(13)
+        x = torch.randint(0, 100, (500,))
+        m = mx.array(x.numpy())  # int64 in
+        got, _ = ATEN_TABLE["histogram"](m, 10, range=(0, 100))
+        # torch CPU has no integer histogram kernel; the reference is the
+        # same input through the float path.
+        ref, _ = torch.histogram(x.float(), bins=10, range=(0, 100))
+        got_t = torch.from_numpy(np.array(got))
+        self.assertEqual(got_t.dtype, ref.dtype)
+        self.assertTrue(torch.equal(got_t, ref), (got_t, ref))
+        xi = mx.array(x.numpy())
+        got = torch.from_numpy(np.array(ATEN_TABLE["histc"](xi, 9, -50, 50)))
+        ref = torch.histc(x.float(), bins=9, min=-50, max=50)
+        self.assertTrue(torch.equal(got, ref), (got, ref))
+
+
 if __name__ == "__main__":
     unittest.main()

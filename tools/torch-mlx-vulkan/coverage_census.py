@@ -79,6 +79,7 @@ FAMILIES = [
                            "masked_scatter", "masked_scatter_",
                            "select_scatter", "slice_scatter",
                            "diagonal_scatter"]),
+    ("histogram family", ["histc", "histogram"]),
     ("log/exp extras", ["log2", "log10", "logit", "logaddexp2",
                         "logspace", "exp2", "square", "log_normal"]),
     ("trig extras", ["tan", "cosh_", "deg2rad", "rad2deg", "sinc",

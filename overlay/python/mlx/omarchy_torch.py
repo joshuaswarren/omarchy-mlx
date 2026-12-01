@@ -2225,6 +2225,10 @@ _FUNC_SPECS = {
     "scatter_add": lambda a, dim, i, src: _scatter(a, dim, i, src, add=True),
     "scatter_add_": lambda a, dim, i, src: _scatter(a, dim, i, src, add=True),
     "take": _take,
+    # the histogram family (calibration), PT-HIST-a: mx has no bincount,
+    # so both lower through sort + searchsorted bin boundaries.
+    "histc": _histc,
+    "histogram": _histogram,
     # the diag/trace index family + elementwise residue (Q-65 slot).
     "diag": _diag,
     "diag_embed": _diag_embed,
