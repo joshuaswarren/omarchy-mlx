@@ -1,19 +1,5 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
-//
-// Fused Inkling-2 DynamicShortConvolution decode + residual + state shift (L == 1):
-//   state:    (B, K-1, C) bf16  (binding 0, lhs_offset)
-//   x:        (B, 1, C)   bf16  (binding 1, rhs_offset)
-//   dyn_w:    (B, 1, H*K) bf16  (binding 2, aux_offset)
-//   static_w: (K, C)      bf16  (binding 3, shape[0])
-//   out:      (B, 1, C)   bf16  (binding 4, output_offset)
-//   new_state:(B, K-1, C) bf16  (binding 5, aux_size)
-//
-// Matches DynamicShortConvolution.__call__ for L == 1:
-//   lag 0 -> x, lag 1 -> state[K-2], ..., lag K-1 -> state[0]
-//   w[lag] = f32(static_w[lag, c]) + f32(dyn_w[b, 0, h * K + lag])
-//   out = bf16((sum_lag f32(win[lag]) * w[lag] + f32(x)) * inv_scale)
-
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
@@ -23,86 +9,72 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer StateBuf { uint16_t values[]; } state_data;
 layout(set = 0, binding = 1, std430) readonly buffer XBuf { uint16_t values[]; } x_data;
 layout(set = 0, binding = 2, std430) readonly buffer DynWBuf { uint16_t values[]; } dyn_data;
-layout(set = 0, binding = 3, std430) readonly buffer StaticWBuf { uint16_t values[]; } static_data;
+layout(set = 0, binding = 3, std430) readonly buffer StaticWBuf { uint words[]; } static_data;
 layout(set = 0, binding = 4, std430) writeonly buffer OutBuf { uint16_t values[]; } out_data;
 layout(set = 0, binding = 5, std430) writeonly buffer NewStateBuf { uint16_t values[]; } new_state_data;
 
 layout(push_constant) uniform Params {
-  uint count;        // B * C
-  uint operation;
-  uint lhs_size;
-  uint rhs_size;
-  uint reduce_size;
-  uint output_size;
-  uint lhs_offset;   // state element offset
-  uint rhs_offset;   // x element offset
-  uint output_offset;// out element offset
-  uint aux_size;     // new_state element offset
-  uint aux_offset;   // dyn_w element offset
-  uint matrix_m;     // H (num_heads)
-  uint matrix_n;     // C
-  uint matrix_k;     // K (2..16)
-  uint flags;
-  float alpha;       // inv_scale = 1 / sqrt(2 * K + 1)
-  float beta;
-  uint dims;
-  uint shape[4];     // shape[0] = static_w element offset, shape[1] = head_dim (C / H)
-  uint in_strides[4];
-  uint out_strides[4];
+  uint count; uint operation; uint lhs_size; uint rhs_size;
+  uint reduce_size; uint output_size; uint lhs_offset; uint rhs_offset;
+  uint output_offset; uint aux_size; uint aux_offset;
+  uint matrix_m; uint matrix_n; uint matrix_k; uint flags;
+  float alpha; float beta; uint dims;
+  uint shape[4]; uint in_strides[4]; uint out_strides[4];
 } params;
 
-float bf16_load(uint16_t raw) {
-  return uintBitsToFloat(uint(raw) << 16u);
-}
-
+float bf16_load(uint16_t raw) { return uintBitsToFloat(uint(raw) << 16u); }
 uint16_t bf16_store(float v) {
   uint bits = floatBitsToUint(v);
-  if ((bits & 0x7fffffffu) > 0x7f800000u) {
-    return uint16_t((bits >> 16u) | 0x0040u);
-  }
-  uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
-  return uint16_t((bits + rounding_bias) >> 16u);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) return uint16_t((bits >> 16u) | 0x0040u);
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rb) >> 16u);
+}
+float load_static(uint idx, bool is_f32) {
+  if (is_f32) return uintBitsToFloat(static_data.words[idx]);
+  uint w = static_data.words[idx >> 1u];
+  return bf16_load(uint16_t((w >> ((idx & 1u) * 16u)) & 0xffffu));
 }
 
 void main() {
   uint idx = gl_GlobalInvocationID.x;
-  if (idx >= params.count) {
-    return;
-  }
+  if (idx >= params.count) return;
   uint H = params.matrix_m;
   uint C = params.matrix_n;
   uint K = params.matrix_k;
   uint Km1 = K - 1u;
+  uint L = max(params.dims, 1u);
   uint head_dim = params.shape[1];
+  bool sw_f32 = (params.flags & 1u) != 0u;
   uint b = idx / C;
   uint c = idx - b * C;
   uint h = c / head_dim;
-
   uint st_base = params.lhs_offset + b * Km1 * C + c;
   uint nst_base = params.aux_size + b * Km1 * C + c;
-  uint dyn_base = params.aux_offset + (b * H + h) * K;
+  uint x_base = params.rhs_offset + b * L * C + c;
+  uint o_base = params.output_offset + b * L * C + c;
   uint sw_base = params.shape[0] + c;
 
-  uint16_t x_raw = x_data.values[params.rhs_offset + idx];
-  float xv = bf16_load(x_raw);
-
-  // lag = 0 corresponds to x (newest token)
-  float w0 = bf16_load(static_data.values[sw_base]) + bf16_load(dyn_data.values[dyn_base]);
-  float acc = xv * w0;
-
-  // lag = 1..K-1 corresponds to state[K-1-lag]
+  float sw_reg[16];
+  for (uint lag = 0u; lag < K; ++lag) sw_reg[lag] = load_static(sw_base + lag * C, sw_f32);
+  uint16_t win_raw[16];
+  float win_f[16];
   for (uint k = 0u; k < Km1; ++k) {
-    uint16_t s_raw = state_data.values[st_base + k * C];
-    uint lag = Km1 - k;
-    float wl = bf16_load(static_data.values[sw_base + lag * C]) +
-               bf16_load(dyn_data.values[dyn_base + lag]);
-    acc = fma(bf16_load(s_raw), wl, acc);
-    if (k > 0u) {
-      new_state_data.values[nst_base + (k - 1u) * C] = s_raw;
-    }
+    uint16_t sr = state_data.values[st_base + k * C];
+    win_raw[k] = sr;
+    win_f[k] = bf16_load(sr);
   }
-  new_state_data.values[nst_base + (Km1 - 1u) * C] = x_raw;
-
-  float res = (acc + xv) * params.alpha;
-  out_data.values[params.output_offset + idx] = bf16_store(res);
+  for (uint l = 0u; l < L; ++l) {
+    uint dyn_base = params.aux_offset + ((b * L + l) * H + h) * K;
+    uint16_t xr = x_data.values[x_base + l * C];
+    float xv = bf16_load(xr);
+    float acc = xv * (sw_reg[0] + bf16_load(dyn_data.values[dyn_base]));
+    for (uint k = 0u; k < Km1; ++k) {
+      uint lag = Km1 - k;
+      acc = fma(win_f[k], sw_reg[lag] + bf16_load(dyn_data.values[dyn_base + lag]), acc);
+    }
+    out_data.values[o_base + l * C] = bf16_store((acc + xv) * params.alpha);
+    for (uint k = 0u; k + 1u < Km1; ++k) { win_raw[k] = win_raw[k + 1u]; win_f[k] = win_f[k + 1u]; }
+    if (Km1 > 0u) { win_raw[Km1 - 1u] = xr; win_f[Km1 - 1u] = xv; }
+  }
+  for (uint k = 0u; k < Km1; ++k) new_state_data.values[nst_base + k * C] = win_raw[k];
 }

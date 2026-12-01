@@ -1,66 +1,46 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
-//
-// Fused Inkling-2 L2Clip / ScaledL2Clip (+ optional scalar tau multiply):
-//   x:     (N, H, D) bf16  (binding 0, lhs_offset)
-//   scale: (H, D)    f32   (binding 1, rhs_offset; used when flags & 1 != 0)
-//   out:   (N, H, D) bf16  (binding 2, output_offset)
-//
-// Computes per (t, h):
-//   states[d] = f32(x[t, h, d]) * (has_scale ? scale[h, d] : 1.0)
-//   norm = sqrt(sum_d states[d]^2)
-//   clipped = bf16(states[d] * min(threshold / (norm + 1e-6), 1.0))
-//   if (flags & 2 != 0): out = bf16(f32(clipped) * tau) else out = clipped
-//
-// Grid = (N, H, 1), local_size_x = 128.
-
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#ifdef USE_SG32
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer XBuf { uint16_t values[]; } x_data;
-layout(set = 0, binding = 1, std430) readonly buffer ScaleBuf { uint16_t values[]; } scale_data;
+layout(set = 0, binding = 1, std430) readonly buffer ScaleBuf { uint words[]; } scale_data;
 layout(set = 0, binding = 2, std430) writeonly buffer OutBuf { uint16_t values[]; } out_data;
 
 layout(push_constant) uniform Params {
-  uint count;        // N
-  uint operation;
-  uint lhs_size;
-  uint rhs_size;
-  uint reduce_size;
-  uint output_size;
-  uint lhs_offset;
-  uint rhs_offset;
-  uint output_offset;
-  uint aux_size;
-  uint aux_offset;
-  uint matrix_m;     // H
-  uint matrix_n;     // D
-  uint matrix_k;
-  uint flags;        // bit 0: has_scale (f32), bit 1: has_tau, bit 2: scale_is_bf16
-  float alpha;       // threshold
-  float beta;        // tau
-  uint dims;
-  uint shape[4];
-  uint in_strides[4];
-  uint out_strides[4];
+  uint count; uint operation; uint lhs_size; uint rhs_size;
+  uint reduce_size; uint output_size; uint lhs_offset; uint rhs_offset;
+  uint output_offset; uint aux_size; uint aux_offset;
+  uint matrix_m; uint matrix_n; uint matrix_k; uint flags;
+  float alpha; float beta; uint dims;
+  uint shape[4]; uint in_strides[4]; uint out_strides[4];
 } params;
 
+#ifdef USE_SG32
+shared float s_sg[4];
+#else
 shared float s_red[128];
+#endif
 
-float bf16_load(uint16_t raw) {
-  return uintBitsToFloat(uint(raw) << 16u);
-}
-
+float bf16_load(uint16_t raw) { return uintBitsToFloat(uint(raw) << 16u); }
 uint16_t bf16_store(float v) {
   uint bits = floatBitsToUint(v);
-  if ((bits & 0x7fffffffu) > 0x7f800000u) {
-    return uint16_t((bits >> 16u) | 0x0040u);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) return uint16_t((bits >> 16u) | 0x0040u);
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rb) >> 16u);
+}
+float load_scale(uint idx, bool is_bf16) {
+  if (is_bf16) {
+    uint w = scale_data.words[idx >> 1u];
+    return bf16_load(uint16_t((w >> ((idx & 1u) * 16u)) & 0xffffu));
   }
-  uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
-  return uint16_t((bits + rounding_bias) >> 16u);
+  return uintBitsToFloat(scale_data.words[idx]);
 }
 
 void main() {
@@ -69,46 +49,39 @@ void main() {
   uint tid = gl_LocalInvocationID.x;
   uint H = params.matrix_m;
   uint D = params.matrix_n;
-  if (t >= params.count || h >= H) {
-    return;
-  }
-
+  if (t >= params.count || h >= H) return;
   bool has_scale = (params.flags & 1u) != 0u;
   bool has_tau = (params.flags & 2u) != 0u;
+  bool scale_bf16 = (params.flags & 4u) != 0u;
   uint x_base = params.lhs_offset + (t * H + h) * D;
   uint s_base = params.rhs_offset + h * D;
-
   float sum_sq = 0.0;
   for (uint d = tid; d < D; d += 128u) {
     float v = bf16_load(x_data.values[x_base + d]);
-    if (has_scale) {
-      v *= bf16_load(scale_data.values[s_base + d]);
-    }
+    if (has_scale) v *= load_scale(s_base + d, scale_bf16);
     sum_sq = fma(v, v, sum_sq);
   }
-
+#ifdef USE_SG32
+  float sg_s = subgroupAdd(sum_sq);
+  if ((tid & 31u) == 0u) s_sg[tid >> 5u] = sg_s;
+  barrier();
+  float total_sq = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3];
+#else
   s_red[tid] = sum_sq;
   barrier();
   for (uint stride = 64u; stride > 0u; stride >>= 1u) {
-    if (tid < stride) {
-      s_red[tid] += s_red[tid + stride];
-    }
+    if (tid < stride) s_red[tid] += s_red[tid + stride];
     barrier();
   }
-
-  float norm = sqrt(s_red[0]);
-  float factor = min(params.alpha / (norm + 1e-6), 1.0);
+  float total_sq = s_red[0];
+#endif
+  float factor = min(params.alpha / (sqrt(total_sq) + 1e-6), 1.0);
   uint o_base = params.output_offset + (t * H + h) * D;
-
   for (uint d = tid; d < D; d += 128u) {
     float v = bf16_load(x_data.values[x_base + d]);
-    if (has_scale) {
-      v *= bf16_load(scale_data.values[s_base + d]);
-    }
+    if (has_scale) v *= load_scale(s_base + d, scale_bf16);
     uint16_t clipped = bf16_store(v * factor);
-    if (has_tau) {
-      clipped = bf16_store(bf16_load(clipped) * params.beta);
-    }
+    if (has_tau) clipped = bf16_store(bf16_load(clipped) * params.beta);
     out_data.values[o_base + d] = clipped;
   }
 }

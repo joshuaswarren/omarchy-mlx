@@ -1,129 +1,119 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
-//
-// Fused Inkling-2 TopKRouter (exact parity with TopKRouter.__call__):
-//   x:       (N, D) bf16     (binding 0, lhs_offset)
-//   weight:  (E, D) float32  (binding 1, rhs_offset, E <= 256)
-//   bias:    (E,)   float32  (binding 2, aux_offset)
-//   indices: (N, K) uint32   (binding 3, output_offset, K <= 16)
-//   weights: (N, K) float32  (binding 4, aux_size = element offset)
-//
-// Computes per token t:
-//   logits[e] = f32(x[t]) . weight[e]
-//   scores[e] = sigmoid(logits[e])
-//   biased[e] = scores[e] + bias[e]
-//   top-K indices by biased[e], weights[k] = scores[idx[k]] / (sum + eps) * route_scale.
-//
-// Grid = (N, 1, 1), local_size_x = 256. Tiles x in 512-element shared chunks.
-
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#ifdef USE_SG32
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer XBuf { uint16_t values[]; } x_data;
-layout(set = 0, binding = 1, std430) readonly buffer WeightBuf { float values[]; } w_data;
+layout(set = 0, binding = 1, std430) readonly buffer WBuf { float values[]; } w_data;
 layout(set = 0, binding = 2, std430) readonly buffer BiasBuf { float values[]; } bias_data;
 layout(set = 0, binding = 3, std430) writeonly buffer IdxBuf { uint values[]; } idx_data;
-layout(set = 0, binding = 4, std430) writeonly buffer WtBuf { float values[]; } wt_data;
+layout(set = 0, binding = 4, std430) writeonly buffer WOutBuf { float values[]; } wout_data;
 
 layout(push_constant) uniform Params {
-  uint count;        // N
-  uint operation;
-  uint lhs_size;
-  uint rhs_size;
-  uint reduce_size;
-  uint output_size;
-  uint lhs_offset;   // x element offset
-  uint rhs_offset;   // weight element offset
-  uint output_offset;// indices element offset
-  uint aux_size;     // weights element offset
-  uint aux_offset;   // bias element offset
-  uint matrix_m;     // E (1..256)
-  uint matrix_n;     // D
-  uint matrix_k;     // top_k (1..16)
-  uint flags;
-  float alpha;       // route_scale (8.0)
-  float beta;        // eps (1e-20)
-  uint dims;
-  uint shape[4];
-  uint in_strides[4];
-  uint out_strides[4];
+  uint count; uint operation; uint lhs_size; uint rhs_size;
+  uint reduce_size; uint output_size; uint lhs_offset; uint rhs_offset;
+  uint output_offset; uint aux_size; uint aux_offset;
+  uint matrix_m; uint matrix_n; uint matrix_k; uint flags;
+  float alpha; float beta; uint dims;
+  uint shape[4]; uint in_strides[4]; uint out_strides[4];
 } params;
 
-shared float s_x[512];
-shared float s_score[256];
+#ifndef USE_SG32
+shared float s_x[256];
+#endif
+shared float s_scores[256];
 shared float s_biased[256];
 
-float bf16_load(uint16_t raw) {
-  return uintBitsToFloat(uint(raw) << 16u);
-}
+float bf16_load(uint16_t raw) { return uintBitsToFloat(uint(raw) << 16u); }
 
 void main() {
   uint t = gl_WorkGroupID.x;
   uint tid = gl_LocalInvocationID.x;
-  if (t >= params.count) {
-    return;
-  }
   uint E = params.matrix_m;
   uint D = params.matrix_n;
   uint K = params.matrix_k;
-
-  float acc = 0.0;
+  if (t >= params.count) return;
   uint x_base = params.lhs_offset + t * D;
-  uint w_base = params.rhs_offset + tid * D;
 
-  for (uint d0 = 0u; d0 < D; d0 += 512u) {
-    uint tile = min(512u, D - d0);
-    if (tid < tile) {
-      s_x[tid] = bf16_load(x_data.values[x_base + d0 + tid]);
+#ifdef USE_SG32
+  uint sg = tid >> 5u;
+  uint lane = tid & 31u;
+  for (uint e = sg; e < E; e += 8u) {
+    uint w_base = params.rhs_offset + e * D;
+    float acc = 0.0;
+    uint d = lane;
+    for (; d + 96u < D; d += 128u) {
+      acc = fma(bf16_load(x_data.values[x_base + d]),       w_data.values[w_base + d],       acc);
+      acc = fma(bf16_load(x_data.values[x_base + d + 32u]), w_data.values[w_base + d + 32u], acc);
+      acc = fma(bf16_load(x_data.values[x_base + d + 64u]), w_data.values[w_base + d + 64u], acc);
+      acc = fma(bf16_load(x_data.values[x_base + d + 96u]), w_data.values[w_base + d + 96u], acc);
     }
-    if (tid + 256u < tile) {
-      s_x[tid + 256u] = bf16_load(x_data.values[x_base + d0 + tid + 256u]);
+    for (; d < D; d += 32u) {
+      acc = fma(bf16_load(x_data.values[x_base + d]), w_data.values[w_base + d], acc);
     }
+    float dot = subgroupAdd(acc);
+    if (lane == 0u) {
+      float sc = 1.0 / (1.0 + exp(-dot));
+      s_scores[e] = sc;
+      s_biased[e] = sc + bias_data.values[params.aux_offset + e];
+    }
+  }
+  barrier();
+#else
+  float acc = 0.0;
+  for (uint d0 = 0u; d0 < D; d0 += 256u) {
+    uint d = d0 + tid;
+    s_x[tid] = (d < D) ? bf16_load(x_data.values[x_base + d]) : 0.0;
     barrier();
     if (tid < E) {
-      uint wb = w_base + d0;
-      for (uint j = 0u; j < tile; ++j) {
-        acc = fma(s_x[j], w_data.values[wb + j], acc);
-      }
+      uint tile = min(256u, D - d0);
+      uint w_base = params.rhs_offset + tid * D + d0;
+      for (uint j = 0u; j < tile; ++j) acc = fma(s_x[j], w_data.values[w_base + j], acc);
     }
     barrier();
   }
-
   if (tid < E) {
     float sc = 1.0 / (1.0 + exp(-acc));
-    s_score[tid] = sc;
+    s_scores[tid] = sc;
     s_biased[tid] = sc + bias_data.values[params.aux_offset + tid];
   }
   barrier();
+#endif
 
   if (tid == 0u) {
-    uint picked[16];
-    float picked_score[16];
-    float sum_sc = 0.0;
+    const float kNegInf = uintBitsToFloat(0xff800000u);
+    uint chosen_idx[16];
+    float chosen_sc[16];
+    bool taken[256];
+    for (uint e = 0u; e < E; ++e) taken[e] = false;
+    float w_sum = 0.0;
     for (uint k = 0u; k < K; ++k) {
-      float best_v = -3.402823466e+38;
+      float best_v = kNegInf;
       uint best_e = 0u;
+      bool found = false;
       for (uint e = 0u; e < E; ++e) {
-        float bv = s_biased[e];
-        if (bv > best_v) {
-          best_v = bv;
-          best_e = e;
-        }
+        if (taken[e]) continue;
+        float v = s_biased[e];
+        if (!found || v > best_v) { found = true; best_v = v; best_e = e; }
       }
-      picked[k] = best_e;
-      picked_score[k] = s_score[best_e];
-      sum_sc += picked_score[k];
-      s_biased[best_e] = -3.402823466e+38;
+      taken[best_e] = true;
+      chosen_idx[k] = best_e;
+      float sc = s_scores[best_e];
+      chosen_sc[k] = sc;
+      w_sum += sc;
     }
-    float inv_denom = params.alpha / (sum_sc + params.beta);
-    uint io = params.output_offset + t * K;
-    uint wo = params.aux_size + t * K;
+    float inv_denom_scale = params.alpha / (w_sum + params.beta);
+    uint io_base = params.output_offset + t * K;
+    uint wo_base = params.aux_size + t * K;
     for (uint k = 0u; k < K; ++k) {
-      idx_data.values[io + k] = picked[k];
-      wt_data.values[wo + k] = picked_score[k] * inv_denom;
+      idx_data.values[io_base + k] = chosen_idx[k];
+      wout_data.values[wo_base + k] = chosen_sc[k] * inv_denom_scale;
     }
   }
 }

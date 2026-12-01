@@ -557,7 +557,7 @@ new file mode 100644
 index 00000000..0005505
 --- /dev/null
 +++ b/mlx_lm/layers/moe.py
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,290 @@
 +# Copyright © 2023 Apple Inc.
 +
 +import math
@@ -667,25 +667,31 @@ index 00000000..0005505
 +            not sorted_indices
 +            and indices.ndim == 3
 +            and indices.shape[0] == 1
-+            and indices.shape[1] == 1
++            and 1 <= indices.shape[1] <= 16
 +            and x.ndim == 5
 +            and x.shape[0] == 1
-+            and x.shape[1] == 1
++            and x.shape[1] == indices.shape[1]
 +            and x.shape[3] == 1
 +        ):
++            L = indices.shape[1]
 +            k = indices.shape[2]
++            key = (L, k)
 +            if x.shape[2] == 1:
-+                lhs_indices = _LHS_ZERO_CACHE.get(k)
++                lhs_indices = _LHS_ZERO_CACHE.get(key)
 +                if lhs_indices is None:
-+                    lhs_indices = mx.zeros((1, 1, k), dtype=mx.uint32)
++                    if L == 1:
++                        lhs_indices = mx.zeros((1, 1, k), dtype=mx.uint32)
++                    else:
++                        base = mx.arange(L, dtype=mx.uint32).reshape(1, L, 1)
++                        lhs_indices = mx.contiguous(mx.broadcast_to(base, (1, L, k)))
 +                    mx.eval(lhs_indices)
-+                    _LHS_ZERO_CACHE[k] = lhs_indices
++                    _LHS_ZERO_CACHE[key] = lhs_indices
 +            elif x.shape[2] == k:
-+                lhs_indices = _LHS_ARANGE_CACHE.get(k)
++                lhs_indices = _LHS_ARANGE_CACHE.get(key)
 +                if lhs_indices is None:
-+                    lhs_indices = mx.arange(k, dtype=mx.uint32).reshape(1, 1, k)
++                    lhs_indices = mx.arange(L * k, dtype=mx.uint32).reshape(1, L, k)
 +                    mx.eval(lhs_indices)
-+                    _LHS_ARANGE_CACHE[k] = lhs_indices
++                    _LHS_ARANGE_CACHE[key] = lhs_indices
 +        x = mx.gather_qmm(
 +            x,
 +            self["weight"],
@@ -1711,7 +1717,7 @@ new file mode 100644
 index 00000000..90fb754
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/layers.py
-@@ -0,0 +1,1063 @@
+@@ -0,0 +1,1157 @@
 +# Copyright © 2026 Apple Inc.
 +
 +import math
@@ -1881,7 +1887,7 @@ index 00000000..90fb754
 +        if (
 +            conv_mask is None
 +            and conv_state is not None
-+            and hidden_states.shape[1] == 1
++            and 1 <= hidden_states.shape[1] <= 16
 +            and hidden_states.dtype == mx.bfloat16
 +            and conv_state.dtype == mx.bfloat16
 +            and self.conv1d.weight.dtype == mx.bfloat16
@@ -1919,10 +1925,10 @@ index 00000000..90fb754
 +        if (
 +            conv_mask is None
 +            and conv_state is not None
-+            and L == 1
++            and 1 <= L <= 16
 +            and hidden_states.dtype == mx.bfloat16
 +            and conv_state.dtype == mx.bfloat16
-+            and self.static_weight.dtype == mx.bfloat16
++            and self.static_weight.dtype in (mx.bfloat16, mx.float32)
 +            and hasattr(mx.fast, "inkling_dyn_short_conv")
 +        ):
 +            dyn_w = self.weight_proj(dynamic_input)
@@ -2146,7 +2152,7 @@ index 00000000..90fb754
 +            )
 +
 +        if (
-+            L == 1
++            1 <= L <= 16
 +            and B == 1
 +            and not isinstance(end, mx.array)
 +            and bf16
@@ -2155,16 +2161,17 @@ index 00000000..90fb754
 +        ):
 +            is_rot = isinstance(cache, (RotatingKVCache, BatchRotatingKVCache))
 +            rot_idx = int(cache._idx) if is_rot else 0
++            pb_in = position_bias[0, 0] if L == 1 else position_bias[0]
 +            mask = mx.fast.inkling_rel_mask(
-+                position_bias[0, 0],
-+                int(end) - 1,
++                pb_in,
++                int(end) - L,
 +                int(end),
 +                rot_idx,
 +                S,
 +                self.sliding_window,
 +                is_rot,
 +            )
-+            sink_vec = sinks[0, 0]
++            sink_vec = sinks[0, 0] if L == 1 else sinks[0]
 +            if sink_vec.dtype != query.dtype:
 +                sink_vec = sink_vec.astype(query.dtype)
 +            attn_output = mx.fast.scaled_dot_product_attention(
@@ -2429,15 +2436,43 @@ index 00000000..90fb754
 +        self.query = mx.zeros(shape, dtype=mx.float32)
 +
 +    def __call__(
-+        self, block_states: mx.array, partial_block_states: mx.array
++        self,
++        block_states: mx.array,
++        partial_block_states: mx.array,
++        *,
++        norm_weight: mx.array | None = None,
++        norm_eps: float = 1e-6,
 +    ) -> mx.array:
 +        dims = partial_block_states.shape[-1]
-+        return _depth_attention(
++        q = self.query.reshape(-1, dims)
++        if (
++            norm_weight is not None
++            and not self.training
++            and not _use_kernels()
++            and block_states.dtype == mx.float32
++            and partial_block_states.dtype == mx.float32
++            and q.dtype == mx.float32
++            and hasattr(mx.fast, "depth_attention_norm")
++        ):
++            return mx.fast.depth_attention_norm(
++                block_states,
++                partial_block_states,
++                q,
++                norm_weight,
++                dims**-0.5,
++                norm_eps,
++            )
++        out = _depth_attention(
 +            block_states,
 +            partial_block_states,
-+            self.query.reshape(-1, dims),
++            q,
 +            use_kernel=not self.training,
 +        )
++        if norm_weight is not None:
++            if norm_weight.ndim == 1:
++                return mx.fast.rms_norm(out, norm_weight.astype(mx.float32), norm_eps).astype(mx.bfloat16)
++            return (unweighted_rms_norm(out, norm_eps) * norm_weight.astype(mx.float32)).astype(mx.bfloat16)
++        return out
 +
 +
 +def _depth_attention(
@@ -2592,16 +2627,32 @@ index 00000000..90fb754
 +        else:
 +            normed_residual = unweighted_rms_norm(block_residual.astype(mx.float32))
 +
++        mtp_cap = conv is not None and getattr(conv, "mtp_capture", False)
 +        attention_inputs = None
++        attention_pre_normed = False
 +        if self.attention_input is not None:
-+            attention_inputs = self.attention_input(block_states, normed_residual)
++            if messages is None and dtype == mx.bfloat16:
++                nw, neps = self._attention_norm_params()
++                attention_inputs = self.attention_input(
++                    block_states, normed_residual, norm_weight=nw, norm_eps=neps
++                )
++                attention_pre_normed = True
++            else:
++                attention_inputs = self.attention_input(block_states, normed_residual)
 +        hidden_states = self._self_attention(
-+            hidden_states, attention_inputs, cache, conv_states, conv_mask, messages
++            hidden_states,
++            attention_inputs,
++            cache,
++            conv_states,
++            conv_mask,
++            messages,
++            pre_normed=attention_pre_normed,
 +        )
 +        if (
 +            conv_mask is None
++            and not mtp_cap
 +            and conv_states[2] is not None
-+            and hidden_states.shape[1] == 1
++            and 1 <= hidden_states.shape[1] <= 16
 +            and hidden_states.dtype == mx.bfloat16
 +            and conv_states[2].dtype == mx.bfloat16
 +            and block_residual.dtype == mx.bfloat16
@@ -2642,8 +2693,15 @@ index 00000000..90fb754
 +                )
 +            normed_states = unweighted_rms_norm(hidden_states)
 +
-+        hidden_states = self.mlp_input(block_states, normed_states)[..., 0, :]
-+        if messages is not None:
++        if messages is None and dtype == mx.bfloat16:
++            mlp_in = self.mlp_input(
++                block_states,
++                normed_states,
++                norm_weight=self.post_attention_layernorm.weight,
++                norm_eps=self.post_attention_layernorm.eps,
++            )[..., 0, :]
++        elif messages is not None:
++            hidden_states = self.mlp_input(block_states, normed_states)[..., 0, :]
 +            mlp_in = self.mlp_message_gate.forward_norm(
 +                hidden_states,
 +                messages[..., 3, :],
@@ -2651,14 +2709,16 @@ index 00000000..90fb754
 +                dtype,
 +            )
 +        else:
++            hidden_states = self.mlp_input(block_states, normed_states)[..., 0, :]
 +            mlp_in = _rms_norm_cast(
 +                self.post_attention_layernorm, hidden_states, dtype
 +            )
 +        hidden_states = self.mlp(mlp_in)
 +        fused_mlp_out = (
 +            conv_mask is None
++            and not mtp_cap
 +            and conv_states[3] is not None
-+            and hidden_states.shape[1] == 1
++            and 1 <= hidden_states.shape[1] <= 16
 +            and hidden_states.dtype == mx.bfloat16
 +            and conv_states[3].dtype == mx.bfloat16
 +            and residual.dtype == mx.float32
@@ -2706,13 +2766,25 @@ index 00000000..90fb754
 +        self.self_attn = SlidingAttention(args)
 +        self.input_layernorm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
 +
++    def _attention_norm_params(self):
++        return self.input_layernorm.weight, self.input_layernorm.eps
++
 +    def _self_attention(
-+        self, hidden_states, attention_inputs, cache, conv_states, conv_mask, messages
++        self,
++        hidden_states,
++        attention_inputs,
++        cache,
++        conv_states,
++        conv_mask,
++        messages,
++        pre_normed: bool = False,
 +    ):
 +        dtype = hidden_states.dtype
 +        if attention_inputs is not None:
 +            hidden_states = attention_inputs[..., 0, :]
-+        if messages is None:
++        if pre_normed:
++            states = (hidden_states,) * 3
++        elif messages is None:
 +            states = (_rms_norm_cast(self.input_layernorm, hidden_states, dtype),) * 3
 +        else:
 +            states = (
@@ -2743,8 +2815,27 @@ index 00000000..90fb754
 +        self.k_input_layernorm = nn.RMSNorm(args.hidden_size, eps=eps)
 +        self.v_input_layernorm = nn.RMSNorm(args.hidden_size, eps=eps)
 +
++    def _attention_norm_params(self):
++        stacked = getattr(self, "_qkv_norm_weight_cache", None)
++        qw = self.q_input_layernorm.weight
++        kw = self.k_input_layernorm.weight
++        vw = self.v_input_layernorm.weight
++        if stacked is None or getattr(self, "_qkv_norm_ids", None) != (id(qw), id(kw), id(vw)):
++            stacked = mx.stack([qw, kw, vw], axis=0)
++            mx.eval(stacked)
++            self._qkv_norm_weight_cache = stacked
++            self._qkv_norm_ids = (id(qw), id(kw), id(vw))
++        return stacked, self.q_input_layernorm.eps
++
 +    def _self_attention(
-+        self, hidden_states, attention_inputs, cache, conv_states, conv_mask, messages
++        self,
++        hidden_states,
++        attention_inputs,
++        cache,
++        conv_states,
++        conv_mask,
++        messages,
++        pre_normed: bool = False,
 +    ):
 +        dtype = hidden_states.dtype
 +        if attention_inputs is None:
@@ -2752,6 +2843,15 @@ index 00000000..90fb754
 +        else:
 +            query_states, key_states, value_states = (
 +                attention_inputs[..., i, :] for i in range(3)
++            )
++        if pre_normed:
++            return self.self_attn(
++                query_states,
++                key_states,
++                value_states,
++                cache=cache,
++                conv_states=conv_states,
++                conv_mask=conv_mask,
 +            )
 +        if messages is not None:
 +            q_in = self.q_message_gate.forward_norm(
@@ -2780,7 +2880,7 @@ new file mode 100644
 index 00000000..eaf9e00
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/model.py
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,376 @@
 +# Copyright © 2026 Apple Inc.
 +
 +from typing import Any, Callable
@@ -2963,8 +3063,16 @@ index 00000000..eaf9e00
 +            hidden_states = states[0].astype(dtype)
 +        else:
 +            normed_states = unweighted_rms_norm(hidden_states.astype(mx.float32))
-+            hidden_states = self.final_input(block_states, normed_states)[..., 0, :]
-+            hidden_states = self.norm(hidden_states).astype(dtype)
++            if dtype == mx.bfloat16:
++                hidden_states = self.final_input(
++                    block_states,
++                    normed_states,
++                    norm_weight=self.norm.weight,
++                    norm_eps=self.norm.eps,
++                )[..., 0, :]
++            else:
++                hidden_states = self.final_input(block_states, normed_states)[..., 0, :]
++                hidden_states = self.norm(hidden_states).astype(dtype)
 +
 +        if size > 1:
 +            batch = hidden_states.shape[0]

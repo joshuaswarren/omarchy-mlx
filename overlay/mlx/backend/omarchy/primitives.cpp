@@ -20871,9 +20871,10 @@ void ScaledDotProductAttention::eval_gpu(
         encoder.device().compute().binding_limit() >= 6u &&
         q.dtype() == bfloat16 && k.dtype() == bfloat16 &&
         v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
-        batch == 1 && q_len == 1 && head_dim == 128 && v_dim == 128 &&
+        batch == 1 && q_len >= 1 && q_len <= 16 && head_dim == 128 && v_dim == 128 &&
         k_len > 0 && kv_heads > 0 && heads % kv_heads == 0 &&
         q.strides()[3] == 1 && k.strides()[3] == 1 && v.strides()[3] == 1 &&
+        q.strides()[2] >= 0 &&
         k.strides()[1] % 4 == 0 && k.strides()[2] % 4 == 0 &&
         v.strides()[1] % 4 == 0 && v.strides()[2] % 4 == 0) {
       constexpr uint32_t kMsThreads = 1024u;
@@ -20895,14 +20896,22 @@ void ScaledDotProductAttention::eval_gpu(
           (mask_arr->dtype() == bfloat16 && mask_arr->ndim() == 4 &&
            mask_arr->shape(0) == 1 &&
            (mask_arr->shape(1) == 1 || mask_arr->shape(1) == heads) &&
-           mask_arr->shape(2) == 1 && mask_arr->shape(3) == k_len &&
+           (mask_arr->shape(2) == 1 || mask_arr->shape(2) == q_len) &&
+           mask_arr->shape(3) == k_len &&
            mask_arr->offset() >= 0 && (mask_arr->offset() % 2) == 0 &&
-           mask_arr->strides()[1] >= 0 && mask_arr->strides()[3] >= 0);
-      const bool sinks_ok = sinks_arr == nullptr ||
-          (sinks_arr->dtype() == bfloat16 && sinks_arr->ndim() == 1 &&
-           sinks_arr->shape(0) == heads &&
-           sinks_arr->offset() >= 0 && (sinks_arr->offset() % 2) == 0 &&
-           sinks_arr->strides()[0] >= 0);
+           mask_arr->strides()[1] >= 0 && mask_arr->strides()[2] >= 0 &&
+           mask_arr->strides()[3] >= 0);
+      const bool sinks_1d = sinks_arr != nullptr &&
+          sinks_arr->dtype() == bfloat16 && sinks_arr->ndim() == 1 &&
+          sinks_arr->shape(0) == heads &&
+          sinks_arr->offset() >= 0 && (sinks_arr->offset() % 2) == 0 &&
+          sinks_arr->strides()[0] >= 0;
+      const bool sinks_2d = sinks_arr != nullptr &&
+          sinks_arr->dtype() == bfloat16 && sinks_arr->ndim() == 2 &&
+          sinks_arr->shape(0) == q_len && sinks_arr->shape(1) == heads &&
+          sinks_arr->offset() >= 0 && (sinks_arr->offset() % 2) == 0 &&
+          sinks_arr->strides()[0] >= 0 && sinks_arr->strides()[1] >= 0;
+      const bool sinks_ok = sinks_arr == nullptr || sinks_1d || sinks_2d;
       if (ms_device_ready && mask_ok && sinks_ok) {
         omarchy::abort_sdpa_online_rope(out, s);
         omarchy::ComputeParams ms_params;
@@ -20925,6 +20934,10 @@ void ScaledDotProductAttention::eval_gpu(
           ms_params.in_strides[1] = checked_u32(v.strides()[1], tag, out);
           ms_params.in_strides[2] = checked_u32(v.strides()[2], tag, out);
           ms_params.out_strides[0] = checked_u32(out.strides()[1], tag, out);
+          ms_params.out_strides[1] =
+              q_len > 1 ? checked_u32(q.strides()[2], tag, out) : 0u;
+          ms_params.lhs_size =
+              q_len > 1 ? checked_u32(out.strides()[2], tag, out) : 0u;
           ms_params.flags =
               (mask_arr != nullptr ? 1u : 0u) |
               (sinks_arr != nullptr ? 2u : 0u);
@@ -20933,12 +20946,22 @@ void ScaledDotProductAttention::eval_gpu(
             ms_params.in_strides[0] = mask_arr->shape(1) == 1
                 ? 0u
                 : checked_u32(mask_arr->strides()[1], tag, out);
+            ms_params.out_strides[2] = mask_arr->shape(2) == 1
+                ? 0u
+                : checked_u32(mask_arr->strides()[2], tag, out);
             ms_params.in_strides[3] =
                 checked_u32(mask_arr->strides()[3], tag, out);
           }
           if (sinks_arr != nullptr) {
             ms_params.aux_size = checked_u32(sinks_arr->offset() / 2, tag, out);
-            ms_params.dims = checked_u32(sinks_arr->strides()[0], tag, out);
+            if (sinks_2d) {
+              ms_params.dims = checked_u32(sinks_arr->strides()[1], tag, out);
+              ms_params.out_strides[3] =
+                  checked_u32(sinks_arr->strides()[0], tag, out);
+            } else {
+              ms_params.dims = checked_u32(sinks_arr->strides()[0], tag, out);
+              ms_params.out_strides[3] = 0u;
+            }
           }
           std::array<omarchy::ComputeBinding, 6> ms_bindings{
               binding(q),
@@ -20951,7 +20974,9 @@ void ScaledDotProductAttention::eval_gpu(
               omarchy::ComputeKernel::SdpaDecodeOnlineMaskSinksSg32BF16Hd128,
               ms_bindings,
               ms_params,
-              ms_params.matrix_m);
+              ms_params.matrix_m,
+              checked_u32(q_len, tag, out),
+              1u);
           return;
         }
       }
@@ -22975,6 +23000,19 @@ bool inkling_caps_ok(
       caps.max_compute_shared_memory_size >= min_shared_bytes;
 }
 
+bool inkling_sg32_ok(omarchy::Device& dev, uint32_t wg_size) {
+  const char* env = std::getenv("MLX_OMARCHY_INKLING_SG32");
+  if (env != nullptr && std::strcmp(env, "0") == 0) {
+    return false;
+  }
+  const auto& caps = dev.capabilities();
+  return (caps.subgroup_size == 32u ||
+          caps.subgroup_size_32_admitted_max_wg >= wg_size) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      caps.max_compute_work_group_invocations >= wg_size &&
+      caps.max_compute_work_group_size[0] >= wg_size;
+}
+
 } // namespace
 
 bool DepthAttention::use_fallback(Stream s) {
@@ -23069,6 +23107,7 @@ void InklingShortConv::eval_gpu(
     omarchy::unsupported(tag + " bf16 dtype", out);
   }
   const size_t B = static_cast<size_t>(x_in.shape(0));
+  const size_t L = static_cast<size_t>(x_in.shape(1));
   const size_t C = static_cast<size_t>(x_in.shape(2));
   const size_t K = static_cast<size_t>(w_in.shape(1));
   out.set_data(allocate_omarchy(out.nbytes()));
@@ -23096,6 +23135,7 @@ void InklingShortConv::eval_gpu(
   params.matrix_m = checked_u32(B, tag, out);
   params.matrix_n = checked_u32(C, tag, out);
   params.matrix_k = checked_u32(K, tag, out);
+  params.dims = checked_u32(L, tag, out);
   params.alpha = inv_scale_;
   params.lhs_offset = checked_item_offset(st, st.size(), tag, out);
   params.rhs_offset = checked_item_offset(xv, xv.size(), tag, out);
@@ -23225,9 +23265,13 @@ void InklingMessageGatePost::eval_gpu(
 
   std::array<omarchy::ComputeBinding, 6> bindings{
       binding(st), binding(wf), binding(wm), binding(h), binding(msg), binding(out)};
-  const uint32_t gx = checked_u32((D + 255u) / 256u, tag, out);
+  const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
+  const uint32_t gx = use_sg32
+      ? checked_u32((D + 7u) / 8u, tag, out)
+      : checked_u32((D + 255u) / 256u, tag, out);
   encoder.dispatch_compute(
-      omarchy::ComputeKernel::InklingMessageGatePostF32,
+      use_sg32 ? omarchy::ComputeKernel::InklingMessageGatePostSg32F32
+               : omarchy::ComputeKernel::InklingMessageGatePostF32,
       bindings,
       params,
       gx,
@@ -23264,11 +23308,13 @@ void InklingL2Clip::eval_gpu(
   const array& xv = x_mat ? *x_mat : x_in;
   const array* sv_ptr = &xv;
   uint32_t scale_off = 0u;
+  bool scale_bf16 = false;
   if (has_scale_) {
     const array& sc_in = inputs.at(1);
-    if (sc_in.dtype() != bfloat16) {
-      omarchy::unsupported(tag + " scale bf16 dtype", out);
+    if (sc_in.dtype() != bfloat16 && sc_in.dtype() != float32) {
+      omarchy::unsupported(tag + " scale dtype", out);
     }
+    scale_bf16 = (sc_in.dtype() == bfloat16);
     if (!sc_in.flags().row_contiguous) {
       sc_mat = materialize_batched_matrix(sc_in, tag, out, s);
     }
@@ -23280,7 +23326,8 @@ void InklingL2Clip::eval_gpu(
   params.count = checked_u32(N, tag, out);
   params.matrix_m = checked_u32(H, tag, out);
   params.matrix_n = checked_u32(D, tag, out);
-  params.flags = (has_scale_ ? 1u : 0u) | (tau_ != 1.0f ? 2u : 0u);
+  params.flags = (has_scale_ ? 1u : 0u) | (tau_ != 1.0f ? 2u : 0u) |
+      (scale_bf16 ? 4u : 0u);
   params.alpha = threshold_;
   params.beta = tau_;
   params.lhs_offset = checked_item_offset(xv, xv.size(), tag, out);
@@ -23289,8 +23336,10 @@ void InklingL2Clip::eval_gpu(
 
   std::array<omarchy::ComputeBinding, 3> bindings{
       binding(xv), binding(*sv_ptr), binding(out)};
+  const bool use_sg32 = inkling_sg32_ok(encoder.device(), 128u);
   encoder.dispatch_compute(
-      omarchy::ComputeKernel::InklingL2ClipBF16,
+      use_sg32 ? omarchy::ComputeKernel::InklingL2ClipSg32BF16
+               : omarchy::ComputeKernel::InklingL2ClipBF16,
       bindings,
       params,
       checked_u32(N, tag, out),
@@ -23444,8 +23493,10 @@ void InklingMoeRouter::eval_gpu(
 
   std::array<omarchy::ComputeBinding, 5> bindings{
       binding(xv), binding(wt), binding(bi), binding(idx_out), binding(wt_out)};
+  const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
   encoder.dispatch_compute(
-      omarchy::ComputeKernel::InklingMoeRouterF32,
+      use_sg32 ? omarchy::ComputeKernel::InklingMoeRouterSg32F32
+               : omarchy::ComputeKernel::InklingMoeRouterF32,
       bindings,
       params,
       checked_u32(N, tag, idx_out),
@@ -23519,11 +23570,13 @@ void InklingRelMask::eval_gpu(
   if (pb_in.dtype() != bfloat16 || out.dtype() != bfloat16) {
     omarchy::unsupported(tag + " bf16 dtype", out);
   }
-  const size_t Hq = static_cast<size_t>(pb_in.shape(0));
-  const size_t R = static_cast<size_t>(pb_in.shape(1));
+  const bool is_3d = pb_in.ndim() == 3;
+  const size_t L = is_3d ? static_cast<size_t>(pb_in.shape(0)) : 1u;
+  const size_t Hq = static_cast<size_t>(is_3d ? pb_in.shape(1) : pb_in.shape(0));
+  const size_t R = static_cast<size_t>(pb_in.shape(-1));
   const size_t S = static_cast<size_t>(num_keys_);
   out.set_data(allocate_omarchy(out.nbytes()));
-  const size_t total = Hq * S;
+  const size_t total = Hq * L * S;
   if (total == 0) {
     return;
   }
@@ -23538,6 +23591,7 @@ void InklingRelMask::eval_gpu(
   params.matrix_m = checked_u32(Hq, tag, out);
   params.matrix_n = checked_u32(S, tag, out);
   params.matrix_k = checked_u32(R, tag, out);
+  params.dims = checked_u32(L, tag, out);
   params.flags = is_rotating_ ? 1u : 0u;
   params.shape[0] = static_cast<uint32_t>(query_pos_);
   params.shape[1] = static_cast<uint32_t>(key_end_);
@@ -23569,11 +23623,13 @@ void InklingDynShortConv::eval_gpu(
   array& out = outputs.at(0);
   array& nst = outputs.at(1);
   if (st_in.dtype() != bfloat16 || x_in.dtype() != bfloat16 ||
-      dw_in.dtype() != bfloat16 || sw_in.dtype() != bfloat16 ||
+      dw_in.dtype() != bfloat16 ||
+      (sw_in.dtype() != bfloat16 && sw_in.dtype() != float32) ||
       out.dtype() != bfloat16 || nst.dtype() != bfloat16) {
-    omarchy::unsupported(tag + " bf16 dtype", out);
+    omarchy::unsupported(tag + " dtype", out);
   }
   const size_t B = static_cast<size_t>(x_in.shape(0));
+  const size_t L = static_cast<size_t>(x_in.shape(1));
   const size_t C = static_cast<size_t>(x_in.shape(2));
   const size_t K = static_cast<size_t>(sw_in.shape(0));
   const size_t H = static_cast<size_t>(num_heads_);
@@ -23607,6 +23663,8 @@ void InklingDynShortConv::eval_gpu(
   params.matrix_m = checked_u32(H, tag, out);
   params.matrix_n = checked_u32(C, tag, out);
   params.matrix_k = checked_u32(K, tag, out);
+  params.dims = checked_u32(L, tag, out);
+  params.flags = (sw_in.dtype() == float32) ? 1u : 0u;
   params.alpha = inv_scale_;
   params.lhs_offset = checked_item_offset(st, st.size(), tag, out);
   params.rhs_offset = checked_item_offset(xv, xv.size(), tag, out);
@@ -23689,6 +23747,14 @@ void InklingRmsNormCast::eval_gpu(
 }
 
 bool InklingMessageGatePostNorm::use_fallback(Stream s) {
+  // Default to the 2-dispatch split path (288-WG 32-core coalesced
+  // InklingMessageGatePostSg32F32 + InklingRmsNormCastBF16): on Apple M1 Max,
+  // 1-WG MessageGatePostNorm serializes 113.2 MB/tok onto 1 GPU core (+14.5 ms/tok
+  // slower). Set MLX_OMARCHY_INKLING_FUSE_MGNORM=1 to opt into 1-dispatch fusion.
+  const char* env = std::getenv("MLX_OMARCHY_INKLING_FUSE_MGNORM");
+  if (env == nullptr || std::strcmp(env, "1") != 0) {
+    return true;
+  }
   return !inkling_caps_ok(s, 7u, 256u, 2048u);
 }
 
@@ -23747,8 +23813,11 @@ void InklingMessageGatePostNorm::eval_gpu(
 
   std::array<omarchy::ComputeBinding, 7> bindings{
       binding(st), binding(wf), binding(wm), binding(h), binding(msg), binding(lnw), binding(out)};
+  const bool use_sg32 = inkling_sg32_ok(encoder.device(), 512u) &&
+      encoder.device().capabilities().max_compute_shared_memory_size >= 18432u;
   encoder.dispatch_compute(
-      omarchy::ComputeKernel::InklingMessageGatePostNormBF16,
+      use_sg32 ? omarchy::ComputeKernel::InklingMessageGatePostNormSg32BF16
+               : omarchy::ComputeKernel::InklingMessageGatePostNormBF16,
       bindings,
       params,
       checked_u32(N, tag, out),
@@ -23865,6 +23934,7 @@ void InklingPostAttnConvNorm::eval_gpu(
   array& onorm = outputs.at(1);
   array& nst = outputs.at(2);
   const size_t B = static_cast<size_t>(x_in.shape(0));
+  const size_t L = static_cast<size_t>(x_in.shape(1));
   const size_t C = static_cast<size_t>(x_in.shape(2));
   const size_t K = static_cast<size_t>(w_in.shape(1));
   ores.set_data(allocate_omarchy(ores.nbytes()));
@@ -23888,6 +23958,7 @@ void InklingPostAttnConvNorm::eval_gpu(
   params.matrix_m = checked_u32(B, tag, ores);
   params.matrix_n = checked_u32(C, tag, ores);
   params.matrix_k = checked_u32(K, tag, ores);
+  params.dims = checked_u32(L, tag, ores);
   params.flags = add_res_ ? 1u : 0u;
   params.alpha = inv_scale_;
   params.beta = eps_;
@@ -23902,12 +23973,14 @@ void InklingPostAttnConvNorm::eval_gpu(
   std::array<omarchy::ComputeBinding, 7> bindings{
       binding(st), binding(xv), binding(wt), binding(br),
       binding(ores), binding(onorm), binding(nst)};
+  const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
   encoder.dispatch_compute(
-      omarchy::ComputeKernel::InklingPostAttnConvNormBF16,
+      use_sg32 ? omarchy::ComputeKernel::InklingPostAttnConvNormSg32BF16
+               : omarchy::ComputeKernel::InklingPostAttnConvNormBF16,
       bindings,
       params,
       checked_u32(B, tag, ores),
-      1u,
+      checked_u32(L, tag, ores),
       1u);
 }
 
@@ -23929,6 +24002,7 @@ void InklingPostMlpConvRes::eval_gpu(
   array& nst = outputs.at(1);
   array& nn = outputs.at(2);
   const size_t B = static_cast<size_t>(x_in.shape(0));
+  const size_t L = static_cast<size_t>(x_in.shape(1));
   const size_t C = static_cast<size_t>(x_in.shape(2));
   const size_t K = static_cast<size_t>(w_in.shape(1));
   nh.set_data(allocate_omarchy(nh.nbytes()));
@@ -23952,6 +24026,7 @@ void InklingPostMlpConvRes::eval_gpu(
   params.matrix_m = checked_u32(B, tag, nh);
   params.matrix_n = checked_u32(C, tag, nh);
   params.matrix_k = checked_u32(K, tag, nh);
+  params.dims = checked_u32(L, tag, nh);
   params.alpha = inv_scale_;
   params.beta = eps_;
   params.lhs_offset = checked_item_offset(st, st.size(), tag, nh);
@@ -23965,15 +24040,89 @@ void InklingPostMlpConvRes::eval_gpu(
   std::array<omarchy::ComputeBinding, 7> bindings{
       binding(st), binding(xv), binding(wt), binding(rv),
       binding(nh), binding(nst), binding(nn)};
+  const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
   encoder.dispatch_compute(
-      omarchy::ComputeKernel::InklingPostMlpConvResBF16,
+      use_sg32 ? omarchy::ComputeKernel::InklingPostMlpConvResSg32BF16
+               : omarchy::ComputeKernel::InklingPostMlpConvResBF16,
       bindings,
       params,
       checked_u32(B, tag, nh),
-      1u,
+      checked_u32(L, tag, nh),
       1u);
 }
 
+
+
+bool DepthAttentionNorm::use_fallback(Stream s) {
+  const char* env = std::getenv("MLX_OMARCHY_DEPTH_ATTENTION");
+  if (env != nullptr && std::strcmp(env, "0") == 0) {
+    return true;
+  }
+  return !inkling_caps_ok(s, 5u, 256u, 1152u);
+}
+
+void DepthAttentionNorm::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const array& blocks_in = inputs.at(0);
+  const array& partial_in = inputs.at(1);
+  const array& queries_in = inputs.at(2);
+  const array& nw_in = inputs.at(3);
+  array& out = outputs.at(0);
+  if (blocks_in.dtype() != float32 || partial_in.dtype() != float32 ||
+      queries_in.dtype() != float32 ||
+      (nw_in.dtype() != bfloat16 && nw_in.dtype() != float32) ||
+      out.dtype() != bfloat16) {
+    omarchy::unsupported(tag + " dtype", out);
+  }
+  const int K = blocks_in.shape(0);
+  const int Q = queries_in.shape(0);
+  const int D = partial_in.shape(-1);
+  const size_t N = D > 0 ? partial_in.size() / static_cast<size_t>(D) : 0;
+  out.set_data(allocate_omarchy(out.nbytes()));
+  if (out.size() == 0 || N == 0) {
+    return;
+  }
+  std::optional<array> b_mat, p_mat, q_mat, nw_mat;
+  if (!blocks_in.flags().row_contiguous) b_mat = materialize_batched_matrix(blocks_in, tag, out, s);
+  if (!partial_in.flags().row_contiguous) p_mat = materialize_batched_matrix(partial_in, tag, out, s);
+  if (!queries_in.flags().row_contiguous) q_mat = materialize_batched_matrix(queries_in, tag, out, s);
+  if (!nw_in.flags().row_contiguous) nw_mat = materialize_batched_matrix(nw_in, tag, out, s);
+  const array& blocks = b_mat ? *b_mat : blocks_in;
+  const array& partial = p_mat ? *p_mat : partial_in;
+  const array& queries = q_mat ? *q_mat : queries_in;
+  const array& nw = nw_mat ? *nw_mat : nw_in;
+
+  omarchy::ComputeParams params;
+  params.count = checked_u32(N, tag, out);
+  params.matrix_m = checked_u32(Q, tag, out);
+  params.matrix_n = checked_u32(D, tag, out);
+  params.matrix_k = checked_u32(K, tag, out);
+  params.flags = (nw.dtype() == bfloat16 ? 1u : 0u) |
+      (nw.ndim() == 2 ? 2u : 0u);
+  params.alpha = scale_;
+  params.beta = eps_;
+  params.lhs_offset = checked_item_offset(blocks, blocks.size(), tag, out);
+  params.rhs_offset = checked_item_offset(partial, partial.size(), tag, out);
+  params.aux_offset = checked_item_offset(queries, queries.size(), tag, out);
+  params.shape[0] = checked_item_offset(nw, nw.size(), tag, out);
+  params.output_offset = checked_item_offset(out, out.size(), tag, out);
+
+  std::array<omarchy::ComputeBinding, 5> bindings{
+      binding(blocks), binding(partial), binding(queries), binding(nw), binding(out)};
+  const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
+  encoder.dispatch_compute(
+      use_sg32 ? omarchy::ComputeKernel::DepthAttentionNormSg32BF16
+               : omarchy::ComputeKernel::DepthAttentionNormBF16,
+      bindings,
+      params,
+      checked_u32(N, tag, out),
+      checked_u32(Q, tag, out),
+      1u);
+}
 
 } // namespace fast
 

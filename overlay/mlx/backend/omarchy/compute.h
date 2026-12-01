@@ -1589,6 +1589,14 @@ enum class ComputeKernel : uint16_t {
   InklingQkvrNormBF16,
   InklingPostAttnConvNormBF16,
   InklingPostMlpConvResBF16,
+  InklingL2ClipSg32BF16,
+  InklingMoeRouterSg32F32,
+  InklingMessageGatePostSg32F32,
+  InklingMessageGatePostNormSg32BF16,
+  InklingPostAttnConvNormSg32BF16,
+  InklingPostMlpConvResSg32BF16,
+  DepthAttentionNormBF16,
+  DepthAttentionNormSg32BF16,
   Count,
 };
 

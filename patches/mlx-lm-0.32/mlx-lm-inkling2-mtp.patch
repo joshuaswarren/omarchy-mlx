@@ -813,7 +813,7 @@ index 00000000..2e78dee
 +    model.mtp = mtp
 +    return mtp
 diff --git a/mlx_lm/models/inkling2/model.py b/mlx_lm/models/inkling2/model.py
-index eaf9e00..c015b15 100644
+index d89a454..ec860f6 100644
 --- a/mlx_lm/models/inkling2/model.py
 +++ b/mlx_lm/models/inkling2/model.py
 @@ -101,12 +101,18 @@ class TextModel(PipelineMixin, nn.Module):
@@ -863,16 +863,17 @@ index eaf9e00..c015b15 100644
              )
  
          if rank != 0:
-@@ -182,6 +192,8 @@ class TextModel(PipelineMixin, nn.Module):
-             normed_states = unweighted_rms_norm(hidden_states.astype(mx.float32))
-             hidden_states = self.final_input(block_states, normed_states)[..., 0, :]
-             hidden_states = self.norm(hidden_states).astype(dtype)
+@@ -191,6 +201,9 @@ class TextModel(PipelineMixin, nn.Module):
+                 hidden_states = self.final_input(block_states, normed_states)[..., 0, :]
+                 hidden_states = self.norm(hidden_states).astype(dtype)
+ 
 +        if capture is not None:
 +            capture["out"] = hidden_states
- 
++
          if size > 1:
              batch = hidden_states.shape[0]
-@@ -254,12 +266,16 @@ class Model(nn.Module):
+             hidden_states = mx.distributed.all_gather(hidden_states)[:batch]
+@@ -262,12 +275,16 @@ class Model(nn.Module):
          cache: list[Any] | None = None,
          input_embeddings: mx.array | None = None,
          pixel_values: mx.array | list[mx.array] | None = None,
@@ -891,13 +892,13 @@ index eaf9e00..c015b15 100644
          logits = self.lm_head(hidden_states)
          if self.sharding_group is not None:
 diff --git a/mlx_lm/models/inkling2/layers.py b/mlx_lm/models/inkling2/layers.py
-index 705573d..f63bac7 100644
+index 8add9b9..804e4aa 100644
 --- a/mlx_lm/models/inkling2/layers.py
 +++ b/mlx_lm/models/inkling2/layers.py
-@@ -442,6 +442,38 @@
-                 sinks=sinks[0, 0].astype(query.dtype),
+@@ -486,6 +486,39 @@ class Attention(nn.Module):
              )
              return attn_output.transpose(0, 2, 1, 3)
+ 
 +        if B == 1 and 1 < L <= 16 and not self.training and bf16:
 +            import os
 +
@@ -930,11 +931,12 @@ index 705573d..f63bac7 100644
 +                    for i in range(L)
 +                ]
 +                return mx.concatenate(rows, axis=2).transpose(0, 2, 1, 3)
- 
++
          return _attention_reference(
              query,
-@@ -838,6 +870,8 @@
-         )
+             key,
+@@ -1023,6 +1056,8 @@ class DecoderLayer(nn.Module):
+             )
  
          if conv is not None:
 +            if getattr(conv, "mtp_capture", False):
