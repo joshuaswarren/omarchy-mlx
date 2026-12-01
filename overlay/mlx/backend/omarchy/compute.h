@@ -1561,6 +1561,12 @@ enum class ComputeKernel : uint16_t {
   GatherQmmNbSubFpHgsF32,
   GatherQmmNbSubFpHgsF16,
   GatherQmmNbSubFpHgsBF16,
+  // Direct word-per-lane multi-row FP gather decode (gather_qmm_fp_word.comp):
+  // nvfp4 (with or without out_global_scale), mxfp4, and mxfp8 with scales and
+  // indices bound in place (zero staging copy). Appended so earlier ids stay stable.
+  GatherQmmFpWordF32,
+  GatherQmmFpWordF16,
+  GatherQmmFpWordBF16,
   Count,
 };
 
