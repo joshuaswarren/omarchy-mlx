@@ -113,6 +113,33 @@ class BackendPresenceGate(unittest.TestCase):
             rc = main(["wheel_symbol_closure.py", wheel])
         self.assertEqual(rc, 0, "the gate must pass a backend-carrying wheel")
 
+    def test_a_weak_undefined_mlx_symbol_does_not_fail_the_gate(self):
+        """A weak undefined symbol is tolerated by the dynamic linker.
+
+        The shipped libmlx.so carries weak undefined typeinfo symbols
+        (the tracing counters). Treating those as failures would refuse
+        every correct wheel.
+        """
+        libmlx = compile_so(
+            "namespace mlx { namespace core { namespace fast {\n"
+            "class GdnConvDeltaUpdate { public: virtual ~GdnConvDeltaUpdate(); };\n"
+            "GdnConvDeltaUpdate::~GdnConvDeltaUpdate() = default;\n"
+            "} } }\n"
+            "extern const char* omarchy_prefix;\n"
+            "const char* omarchy_prefix = \"/usr/lib/omarchy-mlx Honeykrisp\";\n",
+            "libmlx")
+        core = compile_so(
+            "extern void* weak_undefined\n"
+            "  __asm__(\"_ZN3mlx4core6detail11RetainGraph15tracing_counterE\")\n"
+            "  __attribute__((weak));\n"
+            "extern void* probe(void) { return &weak_undefined; }\n",
+            "core")
+        with tempfile.TemporaryDirectory() as tmp:
+            wheel = write_wheel(
+                Path(tmp) / "stub.whl", {LIBMLX: libmlx, CORE: core})
+            rc = main(["wheel_symbol_closure.py", wheel])
+        self.assertEqual(rc, 0, "a weak undefined symbol must not fail the gate")
+
     def test_the_namespace_mark_matches_the_mangled_names(self):
         """The mangled form carries the namespace as mlx4core, not 4mlx."""
         self.assertEqual(MODULE["NAMESPACE_MARK"], "mlx4")

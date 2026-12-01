@@ -73,19 +73,29 @@ def main(argv: list[str]) -> int:
     problems = []
 
     # 1: closure of the mlx-namespace symbols across every shipped ELF.
+    # Only strong undefined symbols (nm kind U) are a load-time failure;
+    # weak undefined ones (nm kind w) are tolerated by the dynamic linker
+    # (the typeinfo of a tracing counter, for instance).
     provided: set[str] = set()
     undefined: dict[str, set[str]] = {}
     for name, blob in libs.items():
-        for line in _tool(blob, "nm", "-D").splitlines():
+        dyn = _tool(blob, "nm", "-D").splitlines()
+        for line in dyn:
             parts = line.split()
             if len(parts) < 2:
                 continue
             sym = parts[-1]
-            if parts[0] in ("U", "w"):
+            if parts[0] == "U":
                 if NAMESPACE_MARK in sym:
                     undefined.setdefault(name, set()).add(sym)
             elif NAMESPACE_MARK in sym:
                 provided.add(sym)
+        static = _tool(blob, "nm").splitlines()
+        for line in static:
+            parts = line.split()
+            if len(parts) >= 3 and parts[1] in ("T", "W", "D", "B", "R", "V"):
+                if NAMESPACE_MARK in parts[-1]:
+                    provided.add(parts[-1])
     for name in sorted(undefined):
         for sym in sorted(undefined[name] - provided)[:4]:
             problems.append(f"{name}: undefined mlx symbol {sym}")
