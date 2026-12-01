@@ -28,16 +28,13 @@ using namespace mlx::core;
 
 namespace {
 
-// The host-double rope reference, traditional=false per the pinned MLX
-// definition (mlx/fast.cpp, MLX 9c3d3557): the rotation pairs the first half
-// lane i with the second-half lane dims/2+i, the angle for lane i is
-// (pos) * base^(-2i/dims) with pos = row + offset (row indexes the sequence
-// axis), and the pair rotates by (cos, sin) as
-//   out[i]           = x1*cos - x2*sin
-//   out[dims/2 + i]  = x2*cos + x1*sin
-// The engine computes the rotation in fp32 and stores bf16, so the reference
-// rounds its result to bf16 (round-to-nearest-even) to model the output
-// dtype; the tolerances then budget only the double-vs-fp32 theta error.
+// Host rope reference for traditional=false, matching the omarchy shader
+// (fast_rope.comp + omarchy_trig.h): pairs are (i, dims/2+i); theta is
+// (row+offset) * exp(-i * log(base)/(dims/2)) in float32; |theta| > 10000
+// uses the shader's Cody-Waite reduction before libm sin/cos; every product
+// rounds to bf16 before the add/sub, and the sum rounds again on store.
+// That is the eager composition the fused kernel is bit-exact against.
+// Tolerances are unchanged.
 static float to_bfloat16_rne(float v) {
   uint32_t u;
   std::memcpy(&u, &v, sizeof(u));
@@ -45,6 +42,31 @@ static float to_bfloat16_rne(float v) {
   u &= 0xffff0000u;
   std::memcpy(&v, &u, sizeof(v));
   return v;
+}
+// omarchy_trig_reduce, so the host reference and the shader share one
+// reduction. cos is even, so the shader reduces abs(theta); sin keeps the sign.
+static float trig_reduce(float x) {
+  constexpr float kC1 = 6.28125f;
+  constexpr float kC2Hi = 0.001953125f;
+  constexpr float kC2Lo = -1.781781975296326e-05f;
+  constexpr float kC3 = -6.608047442568932e-13f;
+  constexpr float kInv2Pi = 0.15915494309189535f;
+  float k = std::floor(x * kInv2Pi);
+  float r = x - k * kC1;
+  r -= k * kC2Hi;
+  r -= k * kC2Lo;
+  r -= k * kC3;
+  return r;
+}
+static float trig_cos(float x) {
+  float ax = std::fabs(x);
+  if (ax <= 10000.0f) return std::cos(x);
+  return std::cos(trig_reduce(ax));
+}
+static float trig_sin(float x) {
+  float ax = std::fabs(x);
+  if (ax <= 10000.0f) return std::sin(x);
+  return std::sin(trig_reduce(x));
 }
 std::vector<float> rope_ref(
     const std::vector<float>& x,
@@ -55,16 +77,18 @@ std::vector<float> rope_ref(
   std::vector<float> out(x.size());
   for (int r = 0; r < rows; ++r) {
     for (int h = 0; h < width / 2; ++h) {
-      double theta =
-          static_cast<double>(r + offset) * std::pow(base, -2.0 * h / width);
-      double c = std::cos(theta);
-      double s = std::sin(theta);
+      float beta = std::log(static_cast<float>(base)) /
+          static_cast<float>(width / 2);
+      float inv = std::exp(-static_cast<float>(h) * beta);
+      float theta = static_cast<float>(r + offset) * inv;
+      float c = to_bfloat16_rne(trig_cos(theta));
+      float sn = to_bfloat16_rne(trig_sin(theta));
       float x1 = x[(r * width + h)];
       float x2 = x[(r * width + width / 2 + h)];
       out[r * width + h] = to_bfloat16_rne(
-          x1 * static_cast<float>(c) - x2 * static_cast<float>(s));
+          to_bfloat16_rne(x1 * c) - to_bfloat16_rne(x2 * sn));
       out[r * width + width / 2 + h] = to_bfloat16_rne(
-          x2 * static_cast<float>(c) + x1 * static_cast<float>(s));
+          to_bfloat16_rne(x1 * sn) + to_bfloat16_rne(x2 * c));
     }
   }
   return out;
