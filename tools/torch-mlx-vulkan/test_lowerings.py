@@ -3715,6 +3715,8 @@ def test_isin_broadcast_compare():
     assert got2 == [[False, False], [True, True]]
     got3 = _isin_mine([[1, 5], [2, 9]], [2, 9, 0])
     assert got3 == [[False, False], [True, True]]
+    got4 = _isin_mine([[7, 8], [9, 2]], [[2, 9], [0, 0]])
+    assert got4 == [[False, False], [True, True]]
 
 def _isin_mine(e, t):
     import mlx.core as mx
