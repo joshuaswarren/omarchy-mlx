@@ -1,15 +1,20 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+
 // RoPE position-index edge cases (0, 1, max_ctx): the fused rope_rms_norm
 // and the composed rms_norm -> rope chain must agree bit-for-bit at every
 // offset, including the boundaries where the rotation angle is zero (pos=0),
 // the smallest non-trivial rotation (pos=1), and the largest context position
 // (pos=max_ctx) where the angle is largest and fp32 sin/cos precision is
 // most likely to diverge between implementations.
+#include "mlx/backend/gpu/device_info.h"
 #include "mlx/backend/omarchy/compute.h"
+#include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/qmm_prefill_select.h"
 #include "mlx/device.h"
 #include "mlx/fast.h"
 #include "mlx/ops.h"
+#include "mlx/random.h"
 #include "mlx/stream.h"
 #include "mlx/transforms.h"
 #include "mlx/device.h"
@@ -68,8 +73,13 @@ bool finite_and_close(
 
 } // namespace
 
+Stream gpu_stream() {
+  set_default_device(Device::gpu);
+  return new_stream(Device::gpu);
+}
+
 TEST_CASE("rope position-index edge cases: 0, 1, max_ctx") {
-  if (!mlx::core::mx_available()) {
+  if (!gpu::is_available()) {
     return;
   }
   Stream stream = gpu_stream();
