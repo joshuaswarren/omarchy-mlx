@@ -20,7 +20,7 @@ Qwen3-4B-Instruct-2507-4bit unless the cell says otherwise.
 | 7 | M1 Max 16" | 74.15 | 105.16 | **0.705** | 4B | 512 | same receipt |
 | 8 | M3 Air (J613) | 27.39 | 37.48 | **0.731** | 4B | 512 | receipts/2026-11-24-m3-j613-j615-parity.md (J613 Linux coopmat-off vs J613 macOS — same board) |
 | 9 | M4 Pro (J616s) | 75.71 | 94.29 | **0.803** | 4B | — | ~/scratch/main/m4-parity-table.md (source: the #537 comment of 2026-11-21; Linux arm is stock mlx-lm 0.31.3 and predates the r4/r5 fixes) |
-| 10 | M1 13" | 21.49 | 23.51 | **0.914** | 4B | 512 | macOS arm: receipts/beat-macos/scoreboard.md (the same 23.51 scoreboard row the footnote cites); Linux arm: the G401 package-arm 3-pair ABBA median at ctx512 (raw log `abba-4B.jsonl` on jwm1, 2026-11-30 ~15:50Z — the committed receipts/2026-11-30-g401-coopmat-package-ab.md records only the A/B delta, not absolute decode tok/s) |
+| 10 | M1 13" | 21.49 | 23.51 | **0.914** | 4B | 512 | macOS arm: receipts/beat-macos/scoreboard.md (the same 23.51 scoreboard row the footnote cites); Linux arm: receipts/2026-11-30-g401-abba-decode-medians.md (4B base-arm ctx512 median from the G401 3-pair ABBA raw logs) |
 | 11 | M1 13" | 47.31 | 49.06 | **0.964** | 2B | 512 | receipts/2026-11-30-w7w-r70-jwm1-2b-card/ (10-leg ABBA on wheel v0.7.55, macOS-bit-exact) |
 | 12 | M5 Max | 16.04 | — | — | 4B | — | receipts/2026-11-28-wb4b3-m5-pstate-remaining-diffs.md (before: 16.2-16.3); macOS 4B pair pending, so unranked |
 
@@ -38,8 +38,8 @@ same-board M3 Air row (8) is the clean M3 comparison.
   receipt is labeled Qwen3.5-9B 4-bit, so it stays out of this table.
 - **M1 13" candidate arm**: the same G401 run's candidate arm (dev Mesa
   line at 1650fc1a33) decoded 47.42 tok/s (2B) and 21.81 tok/s (4B), both
-  ctx512 medians in the same raw ABBA logs (`abba-2B.jsonl`,
-  `abba-4B.jsonl` on jwm1; the committed receipt records the deltas only); the dev
+  ctx512 medians quoted from the raw ABBA logs in
+  receipts/2026-11-30-g401-abba-decode-medians.md; the dev
   Mesa line ships today only as a lane-staged library, so the packaged arm is
   the ranked number. Prior paired rows on file
   (receipts/beat-macos/scoreboard.md, 2026-11-05): 2B 43.68/49.0 (0.891),
