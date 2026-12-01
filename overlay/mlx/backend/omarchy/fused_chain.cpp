@@ -4526,7 +4526,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   // transpose-copy the verify route's consumers build. The rows kernel
   // can store the transposed layout directly, deleting the copy. The
   // dispatch re-verifies the shape contract and falls back eager when
-  // it cannot run.
+  // it cannot run. Per-device gate: sdpa_transpose_enabled (off on G13G,
+  // where the kept-but-unwritten out buffer measured +0.30 GB peak on 4B
+  // for ~-0.5% prefill); MLX_OMARCHY_SDPA_TRANSPOSE overrides.
   {
     auto use_count = [&](const array& value) {
       auto* it = uses.find(value.id());
@@ -4544,6 +4546,11 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       if (!is_op(&node, typeid(Reshape)) || node.dtype() != bfloat16 ||
           claimed.count(node.id()) || node.ndim() != 3 ||
           node.shape(0) != 1 || node.inputs().empty()) {
+        continue;
+      }
+      const Device* node_dev = stream_device(node);
+      if (node_dev == nullptr ||
+          !sdpa_transpose_enabled(node_dev->capabilities())) {
         continue;
       }
       std::vector<const array*> chain;
@@ -6319,6 +6326,14 @@ bool sdpa_outgate_enabled(const CapabilityReport& caps) {
     return !(v[0] == '0' && v[1] == '\0');
   }
   return sdpa_outgate_default(caps.device_name);
+}
+
+bool sdpa_transpose_enabled(const CapabilityReport& caps) {
+  const char* v = omarchy::env_str("MLX_OMARCHY_SDPA_TRANSPOSE");
+  if (v != nullptr && *v != '\0') {
+    return !(v[0] == '0' && v[1] == '\0');
+  }
+  return sdpa_transpose_default(caps.device_name);
 }
 
 const SdpaOutgatePlan* find_sdpa_outgate(const array& out) {

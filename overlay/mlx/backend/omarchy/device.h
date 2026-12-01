@@ -2007,6 +2007,16 @@ inline bool sdpa_outgate_default(const std::string& device_name) {
       device_name.find("G18G") != std::string::npos;
 }
 
+// SDPA out-transpose fold (fused_chain.cpp): the rows kernel can store the
+// (1,S,H*D) layout directly and skip the transpose-copy dispatch, but each
+// firing site keeps its own out buffer allocated and unwritten beside the
+// new transpose buffer. On G13G that costs +0.30 GB peak on Qwen3-4B for a
+// ~-0.5% prefill ABBA (a5519c0b..0c83dcfb, jwm1, 2026-11-30): off on that
+// part until the retention is fixed; every other part keeps the fold.
+inline bool sdpa_transpose_default(const std::string& device_name) {
+  return device_name.find("G13G") == std::string::npos;
+}
+
 // Width-256 value-phase pass 1 (shaders/sdpa_decode_split_p1v.comp -DSPLIT_R=4 -DHD=256): the Qwen3.5 and Qwen3.8 full-attention layers. Four query heads per
 // key-value head only (the partial-sum tile for eight would not fit in shared memory), and V element offset, head stride and key stride multiples of 8 (16-byte
 // loads). Flag values: unset follows the per-chip default below; "0" keeps the old pass 1 at every length; any other non-empty value selects the variant.
