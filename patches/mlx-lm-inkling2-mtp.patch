@@ -579,7 +579,7 @@ diff --git a/mlx_lm/models/inkling2/layers.py b/mlx_lm/models/inkling2/layers.py
 index 90fb754..b593fc4 100644
 --- a/mlx_lm/models/inkling2/layers.py
 +++ b/mlx_lm/models/inkling2/layers.py
-@@ -680,6 +680,8 @@ class DecoderLayer(nn.Module):
+@@ -838,6 +838,8 @@ class DecoderLayer(nn.Module):
          )
  
          if conv is not None:
@@ -587,4 +587,4 @@ index 90fb754..b593fc4 100644
 +                conv.mtp_windows = list(conv_states)
              n = self.post_mlp_convolution.kernel_size - 1
              for i, window in enumerate(conv_states):
-                 conv[i] = _conv_state(window, conv.lengths, n)
+                 if conv.lengths is None and window.shape[1] == n:
