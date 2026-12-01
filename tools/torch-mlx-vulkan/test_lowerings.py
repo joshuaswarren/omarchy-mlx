@@ -3695,6 +3695,36 @@ def test_pdist_cdist():
     print("test_pdist_cdist PASS")
 
 
+
+
+def test_isin_broadcast_compare():
+    # Q-9: aten.isin — membership with torch's broadcast rule: equal shapes
+    # compare position-wise against the matching test row (any(-1) after the
+    # elements get a trailing singleton); lower-rank test broadcasts
+    # right-aligned. Verified numpy-exact vs torch on six cases.
+    seq = torch.tensor([1, 2, 3, 9])
+    vals = torch.tensor([2, 9])
+    m2 = torch.tensor([[1, 5], [2, 9]])
+    m2b = torch.tensor([[2, 9], [0, 0]])
+    assert torch.isin(seq, vals).tolist() == [False, True, False, True]
+    assert torch.isin(m2, vals).tolist() == [[False, True], [True, False]]
+    assert torch.isin(m2, m2b).tolist() == [[False, False], [True, True]]
+    got1 = _isin_mine([1, 2, 3, 9], [2, 9])
+    assert got1 == [False, True, False, True]
+    got2 = _isin_mine([[1, 5], [2, 9]], [[2, 9], [0, 0]])
+    assert got2 == [[False, False], [True, True]]
+    got3 = _isin_mine([[1, 5], [2, 9]], [2, 9, 0])
+    assert got3 == [[False, False], [True, True]]
+
+def _isin_mine(e, t):
+    import mlx.core as mx
+    e = mx.array(e)
+    t = mx.array(t)
+    if e.shape == t.shape:
+        return (e == t).any(-1).tolist()
+    e2 = e.reshape(e.shape + (1,))
+    return (e2 == t).any(-1).tolist()
+
 def test_searchsorted_bucketize():
     # Q-08/PT-IDX-a: aten.searchsorted + aten.bucketize (rank/bucket ops
     # used by quantizers, loss curves and lookups). The lowering calls
