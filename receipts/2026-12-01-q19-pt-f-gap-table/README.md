@@ -24,6 +24,14 @@ the PT-F census exercises actually lower instead of falling back to CPU.
 - reachable (in FUNC_TABLE): 520
 - missing from FUNC_TABLE: 301
 
+These counts are a per-venv snapshot, not a stable property of the source: the
+FUNC_TABLE registration of some ops is runtime-gated (`_fused_rms_norm` sits in
+_FUNC_SPECS at mlx_vulkan.py:7286 and joins the table only when the runtime
+enables it), so the reachable and missing sets shift with the environment. On a
+second host the same source gave 552 reachable and 302 missing, differing by
+exactly that op. Regenerate the table per environment before using it; the
+script takes the counts it prints and names each missing op once.
+
 ## Missing ops (named once)
 
 - Float
