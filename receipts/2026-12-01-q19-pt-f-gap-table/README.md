@@ -1,0 +1,334 @@
+# Q-19: the PT-F target list vs the torch.compile FUNC_TABLE
+
+Coverage audit for the PT-F (PyTorch frontend) work: which aten ops the
+omarchy_torch binding implements (ATEN_TABLE, the target list) the
+torch.compile dynamo backend cannot reach (FUNC_TABLE), and whether the ops
+the PT-F census exercises actually lower instead of falling back to CPU.
+
+- Host: the 13-inch M1 (G13G), boot 3ae1af3f, the repo's main-line backend
+  (tools/torch-mlx-vulkan/mlx_vulkan.py at base fdf292fe) with the production
+  mlx-omarchy venv.
+- Method: `tools/torch-mlx-vulkan/census_ptf_functable.py` - it compares the
+  two tables by op name (each missing op named once) and then compiles the
+  PT-F census graphs (select_backward, embedding_dense_backward) with the
+  mlx_vulkan backend behind aot_autograd, reading the backend's per-node log
+  with the pinned census_ptf.py rule for LOWERED versus FALLBACK.
+- Note on the two environments: the main-line backend lowers both census ops;
+  the older backend inside the installed wheel still falls back on them, so
+  the runtime verdicts below are the main-line ones.
+
+# Q-19: PT-F target list vs the torch.compile FUNC_TABLE
+
+- PT-F targets (omarchy_torch.ATEN_TABLE): 821
+- FUNC_TABLE entries (dynamo backend): 553
+- reachable (in FUNC_TABLE): 520
+- missing from FUNC_TABLE: 301
+
+## Missing ops (named once)
+
+- Float
+- _adaptive_avg_pool2d_backward
+- _batch_norm_no_update
+- _batch_norm_with_update_functional
+- _cdist_backward
+- _cdist_forward
+- _efficient_attention_forward
+- _embedding_bag_backward
+- _embedding_bag_dense_backward
+- _embedding_bag_per_sample_weights_backward
+- _linalg_eigvals
+- _local_scalar_dense
+- _native_batch_norm_legit
+- _native_batch_norm_legit_functional
+- _pdist_backward
+- _pdist_forward
+- _prelu_kernel_backward
+- _scaled_dot_product_flash_attention_for_cpu_backward
+- _to_copy
+- _unsafe_view
+- _upsample_bicubic2d_aa
+- _upsample_bilinear2d_aa
+- _upsample_nearest_exact1d
+- _upsample_nearest_exact2d
+- _upsample_nearest_exact3d
+- absolute_
+- adaptive_avg_pool2d_backward
+- adaptive_max_pool2d_backward
+- adaptive_max_pool3d_backward
+- addbmm_
+- addcdiv_
+- addcmul_
+- addmm_
+- alias
+- arctan2_
+- atan2_
+- aten.copysign.Scalar
+- aten.copysign_.Scalar
+- aten.index_add
+- aten.index_add.Tensor
+- aten.index_add_
+- aten.index_copy
+- aten.index_copy_
+- aten.index_fill.Tensor
+- aten.index_fill.int
+- aten.index_fill_.Tensor
+- aten.index_fill_.int
+- aten.index_put
+- aten.index_put_
+- aten.isin.Scalar_Tensor
+- aten.isin.Tensor_Scalar
+- aten.rsub.Scalar
+- aten.rsub.Tensor
+- avg_pool2d_backward
+- avg_pool3d_backward
+- baddbmm_
+- batch_norm_backward
+- binary_cross_entropy_backward
+- bitwise_and_
+- bitwise_left_shift_
+- bitwise_not_
+- bitwise_or_
+- bitwise_right_shift_
+- bitwise_xor_
+- col2im
+- conj_
+- contiguous
+- convolution_backward
+- copy
+- copy_
+- copysign_
+- cumsum_
+- diagonal_backward
+- digamma_
+- div_
+- einsum_fn
+- elu_backward
+- embedding_dense_backward
+- entr
+- eq_
+- erfinv_
+- expand
+- expand_as
+- fft_fft
+- fft_fft2
+- fft_hfft
+- fft_hfft2
+- fft_hfftn
+- fft_ifft
+- fft_ifft2
+- fft_ihfft
+- fft_ihfft2
+- fft_ihfftn
+- fft_irfft
+- fft_irfft2
+- fft_irfftn
+- fft_rfft
+- fft_rfft2
+- fft_rfftn
+- floor_divide_
+- ge_
+- gelu_
+- gelu_backward
+- glu_backward
+- greater_
+- greater_equal_
+- grid_sampler_2d_backward
+- grid_sampler_3d_backward
+- gt_
+- hardsigmoid_
+- hardsigmoid_backward
+- hardswish_
+- hardswish_backward
+- hardtanh_backward
+- heaviside_
+- huber_loss_backward
+- hypot_
+- i1
+- i1_
+- igamma_
+- igammac_
+- im2col
+- in1d
+- index
+- index_add_
+- index_copy_
+- index_fill_
+- index_reduce_
+- le_
+- leaky_relu_backward
+- less_
+- less_equal_
+- lgamma_
+- lift_fresh
+- lift_fresh_copy
+- linalg_cholesky
+- linalg_cholesky_ex
+- linalg_cross
+- linalg_det
+- linalg_eig
+- linalg_eigh
+- linalg_eigvals
+- linalg_eigvalsh
+- linalg_householder_product
+- linalg_inv
+- linalg_inv_ex
+- linalg_ldl_factor
+- linalg_ldl_factor_ex
+- linalg_ldl_solve
+- linalg_lu
+- linalg_lu_factor_ex
+- linalg_lu_solve
+- linalg_matrix_exp
+- linalg_matrix_rank
+- linalg_matrix_sqrth
+- linalg_norm
+- linalg_pinv
+- linalg_polar
+- linalg_qr
+- linalg_slogdet
+- linalg_solve
+- linalg_solve_ex
+- linalg_solve_triangular
+- linalg_vander
+- linalg_vector_norm
+- log_sigmoid_backward
+- log_sigmoid_forward
+- logical_and_
+- logical_not_
+- logical_or_
+- logical_xor_
+- logit_backward
+- lt_
+- mH
+- mT
+- masked_fill_
+- masked_scatter_backward
+- max_pool2d_with_indices_backward
+- max_pool3d_with_indices_backward
+- median.dim
+- mish_
+- mish_backward
+- mse_loss_backward
+- mul_
+- multilabel_margin_loss_forward
+- mvlgamma_
+- nanmedian.dim
+- native_batch_norm_backward
+- native_dropout_backward
+- native_group_norm_backward
+- native_layer_norm_backward
+- ne_
+- new_empty
+- new_empty_strided
+- new_full
+- new_ones
+- new_zeros
+- nextafter_
+- nll_loss2d_backward
+- nll_loss2d_forward
+- nll_loss_backward
+- nll_loss_forward
+- nonzero_numpy
+- not_equal_
+- pad_sequence
+- polygamma_
+- pow_
+- reflection_pad1d
+- reflection_pad1d_backward
+- reflection_pad2d
+- reflection_pad2d_backward
+- reflection_pad3d
+- reflection_pad3d_backward
+- remainder_
+- renorm_
+- repeat
+- replication_pad1d
+- replication_pad1d_backward
+- replication_pad2d
+- replication_pad2d_backward
+- replication_pad3d
+- replication_pad3d_backward
+- rrelu_with_noise
+- rrelu_with_noise_backward
+- rrelu_with_noise_functional
+- scatter_
+- scatter_add_
+- select_backward
+- sgn_
+- sigmoid_backward
+- sign_
+- silu_
+- silu_backward
+- size
+- slice
+- slice_backward
+- smooth_l1_loss_backward
+- soft_margin_loss_backward
+- softplus_backward
+- special_bessel_j0
+- special_bessel_j1
+- special_bessel_y0
+- special_bessel_y1
+- special_chebyshev_polynomial_t
+- special_chebyshev_polynomial_u
+- special_chebyshev_polynomial_v
+- special_chebyshev_polynomial_w
+- special_erfcx
+- special_expit
+- special_gammainc
+- special_gammaincc
+- special_gammaln
+- special_hermite_polynomial_h
+- special_hermite_polynomial_he
+- special_i0e
+- special_i1e
+- special_laguerre_polynomial_l
+- special_legendre_polynomial_p
+- special_log_ndtr
+- special_modified_bessel_i0
+- special_modified_bessel_i1
+- special_modified_bessel_k0
+- special_modified_bessel_k1
+- special_multigammaln
+- special_ndtr
+- special_ndtri
+- special_psi
+- special_scaled_modified_bessel_k0
+- special_scaled_modified_bessel_k1
+- special_shifted_chebyshev_polynomial_t
+- special_shifted_chebyshev_polynomial_u
+- special_shifted_chebyshev_polynomial_v
+- special_shifted_chebyshev_polynomial_w
+- special_spherical_bessel_j0
+- special_zeta
+- squeeze_
+- sub_
+- t_
+- tanh_backward
+- threshold_backward
+- to
+- to_dense
+- transpose_
+- tril_
+- triu_
+- true_divide_
+- unfold_backward
+- unique_dim
+- unsafe_view
+- unsqueeze_
+- upsample_bicubic2d
+- upsample_bilinear2d
+- upsample_linear1d
+- upsample_nearest1d
+- upsample_nearest2d
+- upsample_nearest2d_backward
+- upsample_nearest3d
+- upsample_trilinear3d
+- view
+- xlog1py
+- zero
+
+## Runtime verdicts (the PT-F census graphs)
+
+- embedding_dense_backward: LOWERED
+- select_backward: LOWERED
