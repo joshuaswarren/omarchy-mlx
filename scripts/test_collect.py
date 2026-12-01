@@ -3671,5 +3671,111 @@ class MacosDartOptionsDecode(unittest.TestCase):
         self.assertEqual(dart["dart_options"], "0x25")
 
 
+class MacosInterruptCellsDecode(unittest.TestCase):
+    """macOS AIC #interrupt-cells arrives as 4-byte little-endian OSData
+    (e.g. <01000000> on t8132/J715). Checking isinstance(cells, int) only
+    silently dropped real values to None."""
+
+    def _helpers(self):
+        import collect_macos as cm
+        ns = {}
+        exec(cm.ANE_PROBE_HELPERS, ns)
+        return ns
+
+    def test_u32_int_decodes_little_endian_osdata(self):
+        fn = self._helpers()["_u32_int"]
+        self.assertEqual(fn(b"\x01\x00\x00\x00"), 1)
+        self.assertEqual(fn(b"\x03\x00\x00\x00"), 3)
+        self.assertEqual(fn(b"\x00\x00\x00\x00"), 0)
+        self.assertIsNone(fn(b""))
+        self.assertIsNone(fn(b"\x01\x00"))
+        self.assertIsNone(fn(None))
+        self.assertEqual(fn(1), 1)
+        self.assertEqual(fn(0), 0)
+        self.assertIsNone(fn(-1))
+        self.assertIsNone(fn(True))
+        self.assertIsNone(fn("1"))
+
+    def test_ane_probe_code_decodes_aic_interrupt_cells_osdata(self):
+        import collect_macos as cm
+        import plistlib
+        import subprocess
+
+        ioservice = [
+            {
+                "name": b"aic\x00",
+                "compatible": b"aic,2\x00",
+                "AAPL,phandle": (7).to_bytes(4, "little"),
+                "#interrupt-cells": (1).to_bytes(4, "little"),
+            },
+            {
+                "name": b"aic-timebase\x00",
+                "compatible": b"aic,timebase\x00",
+                "AAPL,phandle": (8).to_bytes(4, "little"),
+            },
+        ]
+        ioservice_plist = plistlib.dumps(ioservice)
+
+        def fake_run(argv, capture_output=True, timeout=30):
+            if argv[:4] == ["ioreg", "-a", "-p", "IOService"]:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=ioservice_plist, stderr=b"")
+            return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=b"")
+
+        buf = io.StringIO()
+        with patch("subprocess.run", side_effect=fake_run), \
+                contextlib.redirect_stdout(buf):
+            exec(cm.ANE_PROBE_CODE, {})
+        data = json.loads(buf.getvalue())
+        by_name = {c["name"]: c for c in data["interrupt_controllers"]}
+        self.assertEqual(set(by_name), {"aic", "aic-timebase"})
+        self.assertEqual(by_name["aic"]["phandle"], 7)
+        self.assertEqual(by_name["aic"]["interrupt_cells"], 1)
+        self.assertEqual(by_name["aic-timebase"]["phandle"], 8)
+        self.assertIsNone(by_name["aic-timebase"]["interrupt_cells"])
+
+    def test_probe_ane_port_preserves_interrupt_controllers(self):
+        import collect_macos as cm
+        from collect_common import Redactor
+
+        probe_payload = {
+            "available": True,
+            "instances": [],
+            "ane_nodes": [],
+            "dart_nodes": [],
+            "mailbox_nodes": [],
+            "dt_nodes": [],
+            "pmgr_nodes": [],
+            "interrupt_controllers": [
+                {
+                    "name": "aic",
+                    "compatible": ["aic,2"],
+                    "phandle": 7,
+                    "interrupt_cells": 1,
+                },
+                {
+                    "name": "aic-timebase",
+                    "compatible": ["aic,timebase"],
+                    "phandle": 8,
+                    "interrupt_cells": None,
+                },
+            ],
+            "truncated": [],
+        }
+        fake_rec = {
+            "exit_code": 0,
+            "stdout": json.dumps(probe_payload),
+            "stderr": "",
+            "error": None,
+        }
+        with patch.object(cm, "run_python_probe", return_value=fake_rec):
+            res = cm.probe_ane_port(Redactor(hostname="test-host",
+                                             username="tester",
+                                             home="/Users/tester"))
+        self.assertTrue(res["available"])
+        self.assertEqual(res["macos"]["interrupt_controllers"],
+                         probe_payload["interrupt_controllers"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
