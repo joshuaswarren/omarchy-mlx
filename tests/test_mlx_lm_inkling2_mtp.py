@@ -404,3 +404,211 @@ def test_mtp_row_sdpa_verify_matches_single_token_bf16():
     assert mx.array_equal(ref, got), (
         f"max_abs={float(mx.max(mx.abs(ref.astype(mx.float32) - got.astype(mx.float32))).item())}"
     )
+
+
+def test_mtp_fused_conv_multi_round_rewind_identical_to_greedy(monkeypatch):
+    """Multi-round MTP verify with all four BF16 fused conv paths active must
+    preserve full (K-1+L) rewind windows, survive consecutive rejected rounds,
+    and emit tokens identical to plain greedy L=1 decode."""
+    from mlx_lm.models.inkling2 import mtp as mtp_mod
+
+    # Wrap real mx.fast.inkling_* ops when present (Omarchy wheels) or install
+    # exact-contract stubs returning only the trailing (K-1)-row next state
+    # (matching the Vulkan kernel output contract on CPU-only CI runners).
+    call_counts = {
+        "inkling_short_conv": 0,
+        "inkling_dyn_short_conv": 0,
+        "inkling_post_attn_conv_norm": 0,
+        "inkling_post_mlp_conv_res": 0,
+    }
+    l_gt1_counts = {k: 0 for k in call_counts}
+
+    def _ref_short_conv(state, x, weight, inv_scale):
+        K = weight.shape[1]
+        L = x.shape[1]
+        win = mx.concatenate([state, x], axis=1)
+        c = mx.conv1d(win.astype(weight.dtype), weight, groups=weight.shape[0])
+        out = ((c.astype(mx.float32) + x.astype(mx.float32)) * inv_scale).astype(
+            x.dtype
+        )
+        # Fused kernel returns only the trailing (K-1)-row next state.
+        new_state = win[:, L : L + K - 1, :]
+        return out, new_state
+
+    def _ref_dyn_short_conv(state, x, dyn_w, static_w, num_heads, inv_scale):
+        B, L, C = x.shape
+        K = static_w.shape[0]
+        win = mx.concatenate([state, x], axis=1)
+        windows = mx.stack(
+            [win[:, K - 1 - lag : K - 1 - lag + L] for lag in range(K)], axis=-1
+        ).reshape(B, L, num_heads, -1, K)
+        weights = (
+            static_w.astype(mx.float32).T.reshape(num_heads, -1, K)
+            + dyn_w.astype(mx.float32).reshape(B, L, num_heads, 1, K)
+        )
+        out = (windows * weights).sum(axis=-1).reshape(B, L, C)
+        out = ((out + x.astype(mx.float32)) * inv_scale).astype(x.dtype)
+        new_state = win[:, L : L + K - 1, :]
+        return out, new_state
+
+    def _ref_post_attn_conv_norm(
+        state, x, weight, block_res, inv_scale, eps=1e-6, add_res=True
+    ):
+        cv, new_state = _ref_short_conv(state, x, weight, inv_scale)
+        h = cv.astype(mx.float32)
+        res = block_res.astype(mx.float32) + h if add_res else h
+        normed = mx.fast.rms_norm(res, None, eps)
+        return res, normed, new_state
+
+    def _ref_post_mlp_conv_res(state, x, weight, residual, inv_scale, eps=1e-6):
+        cv, new_state = _ref_short_conv(state, x, weight, inv_scale)
+        nh = (residual + cv.astype(mx.float32)).astype(mx.bfloat16)
+        nn_out = mx.fast.rms_norm(nh.astype(mx.float32), None, eps)
+        return nh, new_state, nn_out
+
+    fallbacks = {
+        "inkling_short_conv": _ref_short_conv,
+        "inkling_dyn_short_conv": _ref_dyn_short_conv,
+        "inkling_post_attn_conv_norm": _ref_post_attn_conv_norm,
+        "inkling_post_mlp_conv_res": _ref_post_mlp_conv_res,
+    }
+    for name, ref_fn in fallbacks.items():
+        base_fn = getattr(mx.fast, name, ref_fn)
+
+        def _make_wrapper(op_name, fn):
+            def _wrapped(state, x, *args, **kwargs):
+                call_counts[op_name] += 1
+                if x.shape[1] > 1:
+                    l_gt1_counts[op_name] += 1
+                return fn(state, x, *args, **kwargs)
+
+            return _wrapped
+
+        monkeypatch.setattr(mx.fast, name, _make_wrapper(name, base_fn), raising=False)
+
+    import mlx.nn as nn
+
+    model, args = _micro_model()
+    model.set_dtype(mx.bfloat16)
+    nn.quantize(
+        model,
+        group_size=32,
+        bits=4,
+        class_predicate=lambda p, m: hasattr(m, "to_quantized") and "experts" in p,
+    )
+    model.eval()
+    mx.eval(model.parameters())
+    mtp = _attach_micro_mtp(model, args)
+    K_state = args.text.sconv_kernel_size - 1
+
+    # Plain L=1 greedy reference tokens (BF16 fused conv path active)
+    greedy = _greedy_ids(model, 18)
+
+    # 1. Explicit two consecutive rejected verify rounds: check retained (K-1+L)
+    #    mtp_windows and exact (K-1) rewound conv states before and after both.
+    cache_ref = model.make_cache()
+    prompt_arr = mx.array([PROMPT], dtype=mx.uint32)
+    lg0 = model(prompt_arr, cache=cache_ref)
+    anchor0 = int(mx.argmax(lg0[0, -1], axis=-1).item())
+    assert anchor0 == greedy[0]
+
+    cache_mtp = model.make_cache()
+    lg_m0 = model(prompt_arr, cache=cache_mtp)
+    assert int(mx.argmax(lg_m0[0, -1], axis=-1).item()) == anchor0
+    mx.eval([c.state for c in cache_ref], [c.state for c in cache_mtp])
+
+    # Round 1: L=4 verify where draft[0] matches greedy[1], draft[1] mismatches -> keep=2
+    wrong_tok_1 = (greedy[2] + 1) % args.text.vocab_size
+    verify1 = mx.array([[anchor0, greedy[1], wrong_tok_1, wrong_tok_1]], dtype=mx.uint32)
+    mtp_mod._set_conv_capture(cache_mtp, True)
+    lg_v1 = model(verify1, cache=cache_mtp)
+    mtp_mod._set_conv_capture(cache_mtp, False)
+    toks_v1 = [int(t) for t in mx.argmax(lg_v1[0], axis=-1).tolist()]
+    assert toks_v1[0] == greedy[1]
+    assert toks_v1[1] == greedy[2]
+
+    # All four fused conv kernels must have run with L > 1 during verify + mtp_capture.
+    for name, cnt in l_gt1_counts.items():
+        assert cnt > 0, f"fused conv {name} was not invoked for L>1 MTP verify"
+
+    # Captured mtp_windows must carry the full (K-1+L) rewind window, not just (K-1).
+    for entry in cache_mtp:
+        conv = entry[1]
+        assert conv.mtp_windows is not None
+        for w in conv.mtp_windows:
+            if w is not None:
+                assert w.shape[1] == K_state + 4
+
+    mtp_mod._rewind_kv_cache(cache_mtp, 4 - 2)
+    mtp_mod._rewind_conv_states(cache_mtp, 2)
+    for entry in cache_mtp:
+        conv = entry[1]
+        for i in range(4):
+            if conv[i] is not None:
+                assert conv[i].shape[1] == K_state
+
+    # Advance plain reference by the same 2 committed tokens (anchor0, greedy[1])
+    _ = model(mx.array([[anchor0]], dtype=mx.uint32), cache=cache_ref)
+    _ = model(mx.array([[greedy[1]]], dtype=mx.uint32), cache=cache_ref)
+    mx.eval([c.state for c in cache_ref], [c.state for c in cache_mtp])
+    for e_ref, e_mtp in zip(cache_ref, cache_mtp):
+        for i in range(4):
+            if e_ref[1][i] is not None:
+                assert mx.array_equal(e_ref[1][i], e_mtp[1][i])
+
+    # Round 2 (second consecutive rejected round, rewinding from already-rewound state):
+    # draft[0] mismatches greedy[3] immediately -> keep=1
+    wrong_tok_2 = (greedy[3] + 1) % args.text.vocab_size
+    verify2 = mx.array(
+        [[greedy[2], wrong_tok_2, wrong_tok_2, wrong_tok_2]], dtype=mx.uint32
+    )
+    mtp_mod._set_conv_capture(cache_mtp, True)
+    lg_v2 = model(verify2, cache=cache_mtp)
+    mtp_mod._set_conv_capture(cache_mtp, False)
+    toks_v2 = [int(t) for t in mx.argmax(lg_v2[0], axis=-1).tolist()]
+    assert toks_v2[0] == greedy[3]
+
+    for entry in cache_mtp:
+        conv = entry[1]
+        assert conv.mtp_windows is not None
+        for w in conv.mtp_windows:
+            if w is not None:
+                assert w.shape[1] == K_state + 4
+
+    mtp_mod._rewind_kv_cache(cache_mtp, 4 - 1)
+    mtp_mod._rewind_conv_states(cache_mtp, 1)
+    _ = model(mx.array([[greedy[2]]], dtype=mx.uint32), cache=cache_ref)
+    mx.eval([c.state for c in cache_ref], [c.state for c in cache_mtp])
+    for e_ref, e_mtp in zip(cache_ref, cache_mtp):
+        for i in range(4):
+            if e_ref[1][i] is not None:
+                assert e_mtp[1][i].shape[1] == K_state
+                assert mx.array_equal(e_ref[1][i], e_mtp[1][i])
+
+    # Round 3 continuation after two consecutive rejected rounds matches greedy[4].
+    lg_v3 = model(mx.array([[greedy[3]]], dtype=mx.uint32), cache=cache_mtp)
+    assert int(mx.argmax(lg_v3[0, -1], axis=-1).item()) == greedy[4]
+
+    # 2. End-to-end mtp_generate_step with a forced-partial-reject draft head across
+    #    multiple consecutive rejected rounds must emit tokens identical to greedy.
+    model.mtp.reset()
+    plen = len(PROMPT)
+    reject_rounds = 0
+
+    def partial_reject_draft(anchor, anchor_pos, num_draft=7):
+        nonlocal reject_rounds
+        reject_rounds += 1
+        i = anchor_pos - plen + 1
+        drafts = []
+        for k in range(num_draft):
+            idx = i + k
+            true_tok = greedy[idx] if idx < len(greedy) else 0
+            # Accept first draft token, force rejection on second every round.
+            drafts.append(true_tok if k == 0 else (true_tok + 1) % args.text.vocab_size)
+        return drafts
+
+    mtp.draft = partial_reject_draft
+    toks, from_draft = _mtp_ids(model, 18)
+    assert reject_rounds >= 3
+    assert from_draft >= 3
+    assert toks == greedy
