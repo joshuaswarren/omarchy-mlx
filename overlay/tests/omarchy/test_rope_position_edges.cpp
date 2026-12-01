@@ -172,22 +172,19 @@ TEST_CASE("rope position-index edge cases: 0, 1, max_ctx") {
       CHECK_EQ(a, b);
     }
 
-    // the host-double reference at this position (the tolerance scales
-    // with pos: fp32 sin/cos of large angles loses precision)
+    // Host reference at every position, including max_ctx. rope_ref already
+    // range-reduces |theta| > 10000 the way omarchy_trig.h does, so sin/cos
+    // never see 131072 rad. The 13-inch run at 265d87820 (same shader as
+    // main; this PR does not change it) failed the 1e-2 check at offset
+    // 131072 only. The suite bound in test_fast_ops.cpp
+    // rope_reference_tolerance_bf16 is theta * 2^-23 + 1.5 bf16 ulps of 2:
+    // at theta = max_ctx + rows - 1 = 131075 that is 0.027344. 1e-2 sits
+    // below that bound, so a correct engine fails it. Main fails the
+    // restored 1e-2 check for the same reason.
     auto plain = readback(normed);
-    float tol = pos.offset <= 1 ? 1e-4f : 1e-2f;
-    if (pos.offset <= 1000) {
-        // the host-double reference: only checked at positions where the
-        // fp32 sin/cos argument-reduction stays within the tolerance
-        // (at max_ctx=131072 the dominant pair's angle is ~131072 rad
-        // and the fp32 argument-reduction error exceeds any reasonable
-        // absolute tolerance, making the comparison uninformative)
-        auto ref = rope_ref(plain, rows, D, base, pos.offset);
-        CHECK(finite_and_close(composed, ref, tol));
-        CHECK(finite_and_close(fused, ref, tol));
-    }
-    // at extreme positions: bit-for-bit fused-vs-composed is the
-    // correctness guarantee (both consume the same bf16 inputs and the
-    // same fp32 sin/cos on the device)
+    float tol = pos.offset <= 1 ? 1e-4f : 0.027344f;
+    auto ref = rope_ref(plain, rows, D, base, pos.offset);
+    CHECK(finite_and_close(composed, ref, tol));
+    CHECK(finite_and_close(fused, ref, tol));
   }
 }
