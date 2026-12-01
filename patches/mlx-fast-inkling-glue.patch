@@ -272,7 +272,7 @@
  } // namespace mlx::core::fast
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -2991,4 +2991,341 @@
+@@ -2991,4 +2991,345 @@
    return std::move(outputs[0]);
  }
  
@@ -315,6 +315,9 @@
 +    const array& blocks, const array& partial, const array& queries, float scale, StreamOrDevice s_) {
 +  if (blocks.ndim() < 2 || partial.ndim() != blocks.ndim() - 1 || queries.ndim() != 2) {
 +    throw std::invalid_argument("[depth_attention] invalid input ranks.");
++  }
++  if (!std::equal(blocks.shape().begin() + 1, blocks.shape().end(), partial.shape().begin())) {
++    throw std::invalid_argument("[depth_attention] blocks.shape()[1:] != partial.shape().");
 +  }
 +  int D = partial.shape(-1);
 +  if (queries.shape(1) != D) {
@@ -530,6 +533,7 @@
 +  if (InklingMoeCombine::use_fallback(s) || experts.ndim() < 2 ||
 +      weights.ndim() != experts.ndim() - 1 || experts.dtype() != bfloat16 ||
 +      weights.dtype() != float32 || experts.shape(-2) != weights.shape(-1) ||
++      !std::equal(experts.shape().begin(), experts.shape().end() - 2, weights.shape().begin()) ||
 +      experts.shape(-2) < 1 || experts.shape(-2) > 16) {
 +    return fallback({experts, weights})[0];
 +  }
@@ -664,3 +668,4 @@
 +  m.def("inkling_dyn_short_conv", &mlx::core::fast::inkling_dyn_short_conv,
 +        "state"_a, "x"_a, "dyn_w"_a, "static_w"_a, "num_heads"_a, "inv_scale"_a, nb::kw_only(), "stream"_a = nb::none());
  }
+
