@@ -728,6 +728,9 @@
 #include "gather_qmm_nb_sub_fp_hgs_f32.h"
 #include "gather_qmm_nb_sub_fp_hgs_f16.h"
 #include "gather_qmm_nb_sub_fp_hgs_bf16.h"
+#include "gather_qmm_fp_word_f32.h"
+#include "gather_qmm_fp_word_f16.h"
+#include "gather_qmm_fp_word_bf16.h"
 #include "qmm_vec6_c4r1_f16.h"
 #include "qmm_vec6_c1r8_f16.h"
 #include "qmm_vec6_c4r1_bf16.h"
@@ -2542,6 +2545,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_nb_sub_fp_hgs_f16, gather_qmm_nb_sub_fp_hgs_f16_size};
     case ComputeKernel::GatherQmmNbSubFpHgsBF16:
       return {gather_qmm_nb_sub_fp_hgs_bf16, gather_qmm_nb_sub_fp_hgs_bf16_size};
+    case ComputeKernel::GatherQmmFpWordF32:
+      return {gather_qmm_fp_word_f32, gather_qmm_fp_word_f32_size};
+    case ComputeKernel::GatherQmmFpWordF16:
+      return {gather_qmm_fp_word_f16, gather_qmm_fp_word_f16_size};
+    case ComputeKernel::GatherQmmFpWordBF16:
+      return {gather_qmm_fp_word_bf16, gather_qmm_fp_word_bf16_size};
     case ComputeKernel::QmmVec6C4R1F16:
       return {qmm_vec6_c4r1_f16, qmm_vec6_c4r1_f16_size};
     case ComputeKernel::QmmVec6C1R8F16:
@@ -3034,10 +3043,13 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSplitP2OutgateBF16Hd256:
     case ComputeKernel::SdpaDecodeSplitP2OutgateBk32BF16Hd256:
     case ComputeKernel::SdpaDecodeSplitP2OutgateBk64BF16Hd256:
-    // MoE word-per-lane gather kernels (gather_qmm_word.comp): one
-    // 32-lane slot per output element, 128-lane workgroup.
+    // MoE word-per-lane gather kernels (gather_qmm_word.comp,
+    // gather_qmm_fp_word.comp): 32-lane subgroups, 128-lane workgroup.
     case ComputeKernel::GatherQmmWordBF16:
     case ComputeKernel::GatherQmmWord2BF16:
+    case ComputeKernel::GatherQmmFpWordF32:
+    case ComputeKernel::GatherQmmFpWordF16:
+    case ComputeKernel::GatherQmmFpWordBF16:
     // Per-token recurrent GDN prefill scan
     // (gated_delta_prefill_recur32.comp): one 128-lane workgroup per
     // four (hv, dv) rows.

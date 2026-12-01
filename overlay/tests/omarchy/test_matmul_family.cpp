@@ -7586,14 +7586,23 @@ TEST_CASE("gather_qmm mxfp4 decode: the subgroup kernel matches the scalar kerne
   const std::vector<uint32_t> rhs_v{3, 3, 7, 0, 7, 5, 3, 1};
   struct Case {
     Dtype dtype;
+    omarchy::ComputeKernel word_kernel;
     omarchy::ComputeKernel sub_kernel;
     omarchy::ComputeKernel scalar_kernel;
     double relative_tolerance;
   };
+  const bool has_direct_word =
+      has_sub && omarchy::device(0).compute().binding_limit() >= 7;
   const std::vector<Case> cases{
-      {bfloat16, omarchy::ComputeKernel::GatherQmmNbSubFpBF16, omarchy::ComputeKernel::GatherQmmNbFpBF16, 8e-3},
-      {float16, omarchy::ComputeKernel::GatherQmmNbSubFpF16, omarchy::ComputeKernel::GatherQmmNbFpF16, 2e-3},
-      {float32, omarchy::ComputeKernel::GatherQmmNbSubFpF32, omarchy::ComputeKernel::GatherQmmNbFpF32, 1e-4},
+      {bfloat16, omarchy::ComputeKernel::GatherQmmFpWordBF16,
+       omarchy::ComputeKernel::GatherQmmNbSubFpBF16,
+       omarchy::ComputeKernel::GatherQmmNbFpBF16, 8e-3},
+      {float16, omarchy::ComputeKernel::GatherQmmFpWordF16,
+       omarchy::ComputeKernel::GatherQmmNbSubFpF16,
+       omarchy::ComputeKernel::GatherQmmNbFpF16, 2e-3},
+      {float32, omarchy::ComputeKernel::GatherQmmFpWordF32,
+       omarchy::ComputeKernel::GatherQmmNbSubFpF32,
+       omarchy::ComputeKernel::GatherQmmNbFpF32, 1e-4},
   };
   for (const Case& c : cases) {
     if (c.dtype == float16 && !float16_available()) {
@@ -7641,11 +7650,18 @@ TEST_CASE("gather_qmm mxfp4 decode: the subgroup kernel matches the scalar kerne
             scale_of_output = std::max(scale_of_output, std::abs(sum));
           }
         }
-        auto run = [&](const char* sub, int64_t expected_kernel) {
+        auto run = [&](const char* sub, const char* direct, int64_t expected_kernel) {
+          EnvGuard sub_guard("MLX_OMARCHY_GATHER_QMM_SUB");
+          EnvGuard direct_guard("MLX_OMARCHY_GATHER_QMM_DIRECT");
           if (sub != nullptr) {
             setenv("MLX_OMARCHY_GATHER_QMM_SUB", sub, 1);
           } else {
             unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
+          }
+          if (direct != nullptr) {
+            setenv("MLX_OMARCHY_GATHER_QMM_DIRECT", direct, 1);
+          } else {
+            unsetenv("MLX_OMARCHY_GATHER_QMM_DIRECT");
           }
           array out = gather_qmm(x, w_words, scales, std::nullopt, lhs, rhs, true, 32, 4,
               "mxfp4", std::nullopt, false, stream);
@@ -7653,28 +7669,36 @@ TEST_CASE("gather_qmm mxfp4 decode: the subgroup kernel matches the scalar kerne
           // Read the kernel before the readback: the readback dispatches its own cast.
           const int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
           std::vector<float> values = readback_f32(stream, out);
-          unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
           CHECK_EQ(kernel, expected_kernel);
           return values;
         };
         INFO("dtype=" << c.dtype << " k=" << k << " n=" << n);
-        const std::vector<float> scalar = run("0", static_cast<int64_t>(c.scalar_kernel));
-        // With the route on, the unset default dispatches the subgroup kernel;
-        // where the gate defaults it off (G18G) the same unset default must
-        // dispatch the scalar kernel, so run(nullptr) is checked either way.
+        const std::vector<float> scalar =
+            run("0", nullptr, static_cast<int64_t>(c.scalar_kernel));
+        // With the route on, DIRECT=0 dispatches the staged subgroup kernel
+        // and the unset default dispatches the direct word-per-lane kernel;
+        // where the gate defaults it off (G18G) both stay on scalar.
         const std::vector<float> sub = has_sub
-            ? run(nullptr, static_cast<int64_t>(c.sub_kernel))
-            : run(nullptr, static_cast<int64_t>(c.scalar_kernel));
+            ? run(nullptr, "0", static_cast<int64_t>(c.sub_kernel))
+            : run(nullptr, "0", static_cast<int64_t>(c.scalar_kernel));
+        const std::vector<float> word = has_direct_word
+            ? run(nullptr, nullptr, static_cast<int64_t>(c.word_kernel))
+            : (has_sub ? run(nullptr, nullptr, static_cast<int64_t>(c.sub_kernel))
+                       : run(nullptr, nullptr, static_cast<int64_t>(c.scalar_kernel)));
         REQUIRE_EQ(sub.size(), reference.size());
+        REQUIRE_EQ(word.size(), reference.size());
         REQUIRE_EQ(scalar.size(), reference.size());
         const double tolerance = c.relative_tolerance * scale_of_output;
         double worst_sub = 0.0;
+        double worst_word = 0.0;
         double worst_scalar = 0.0;
         for (size_t i = 0; i < reference.size(); ++i) {
           worst_sub = std::max(worst_sub, std::abs(static_cast<double>(sub[i]) - reference[i]));
+          worst_word = std::max(worst_word, std::abs(static_cast<double>(word[i]) - reference[i]));
           worst_scalar = std::max(worst_scalar, std::abs(static_cast<double>(scalar[i]) - reference[i]));
         }
         CHECK_LE(worst_sub, tolerance);
+        CHECK_LE(worst_word, tolerance);
         CHECK_LE(worst_scalar, tolerance);
       }
     }
@@ -7708,18 +7732,24 @@ TEST_CASE("gather_qmm nvfp4 and mxfp8 decode: the subgroup kernel matches the sc
   const std::vector<uint32_t> rhs_v{3, 3, 7, 0, 7, 5, 3, 1};
   struct Case {
     Dtype dtype;
+    omarchy::ComputeKernel word_kernel;
     omarchy::ComputeKernel sub_kernel;
     omarchy::ComputeKernel scalar_kernel;
     omarchy::ComputeKernel sub_hgs_kernel;
     omarchy::ComputeKernel scalar_hgs_kernel;
     double relative_tolerance;
   };
+  const bool has_direct_word =
+      has_sub && omarchy::device(0).compute().binding_limit() >= 7;
   const std::vector<Case> cases{
-      {bfloat16, omarchy::ComputeKernel::GatherQmmNbSubFpBF16, omarchy::ComputeKernel::GatherQmmNbFpBF16,
+      {bfloat16, omarchy::ComputeKernel::GatherQmmFpWordBF16,
+       omarchy::ComputeKernel::GatherQmmNbSubFpBF16, omarchy::ComputeKernel::GatherQmmNbFpBF16,
        omarchy::ComputeKernel::GatherQmmNbSubFpHgsBF16, omarchy::ComputeKernel::GatherQmmNbFpHgsBF16, 8e-3},
-      {float16, omarchy::ComputeKernel::GatherQmmNbSubFpF16, omarchy::ComputeKernel::GatherQmmNbFpF16,
+      {float16, omarchy::ComputeKernel::GatherQmmFpWordF16,
+       omarchy::ComputeKernel::GatherQmmNbSubFpF16, omarchy::ComputeKernel::GatherQmmNbFpF16,
        omarchy::ComputeKernel::GatherQmmNbSubFpHgsF16, omarchy::ComputeKernel::GatherQmmNbFpHgsF16, 2e-3},
-      {float32, omarchy::ComputeKernel::GatherQmmNbSubFpF32, omarchy::ComputeKernel::GatherQmmNbFpF32,
+      {float32, omarchy::ComputeKernel::GatherQmmFpWordF32,
+       omarchy::ComputeKernel::GatherQmmNbSubFpF32, omarchy::ComputeKernel::GatherQmmNbFpF32,
        omarchy::ComputeKernel::GatherQmmNbSubFpHgsF32, omarchy::ComputeKernel::GatherQmmNbFpHgsF32, 1e-4},
   };
   for (const Case& c : cases) {
@@ -7806,11 +7836,18 @@ TEST_CASE("gather_qmm nvfp4 and mxfp8 decode: the subgroup kernel matches the sc
               scale_of_output = std::max(scale_of_output, std::abs(sum));
             }
           }
-          auto run = [&](const char* sub, int64_t expected_kernel) {
+          auto run = [&](const char* sub, const char* direct, int64_t expected_kernel) {
+            EnvGuard sub_guard("MLX_OMARCHY_GATHER_QMM_SUB");
+            EnvGuard direct_guard("MLX_OMARCHY_GATHER_QMM_DIRECT");
             if (sub != nullptr) {
               setenv("MLX_OMARCHY_GATHER_QMM_SUB", sub, 1);
             } else {
               unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
+            }
+            if (direct != nullptr) {
+              setenv("MLX_OMARCHY_GATHER_QMM_DIRECT", direct, 1);
+            } else {
+              unsetenv("MLX_OMARCHY_GATHER_QMM_DIRECT");
             }
             array out = gather_qmm(
                 x, w_words, scales, std::nullopt, lhs, rhs, true,
@@ -7820,34 +7857,243 @@ TEST_CASE("gather_qmm nvfp4 and mxfp8 decode: the subgroup kernel matches the sc
             REQUIRE(evaluation_error(out).empty());
             const int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
             std::vector<float> values = readback_f32(stream, out);
-            unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
             CHECK_EQ(kernel, expected_kernel);
             return values;
           };
           INFO("dtype=" << c.dtype << " k=" << k << " n=" << n << " mode=" << layout.mode << " gs=" << layout.global_scale);
           const auto scalar_kernel = layout.global_scale ? c.scalar_hgs_kernel : c.scalar_kernel;
           const auto sub_kernel = layout.global_scale ? c.sub_hgs_kernel : c.sub_kernel;
-          const std::vector<float> scalar = run("0", static_cast<int64_t>(scalar_kernel));
+          const std::vector<float> scalar =
+              run("0", nullptr, static_cast<int64_t>(scalar_kernel));
           const std::vector<float> sub = has_sub
-              ? run(nullptr, static_cast<int64_t>(sub_kernel))
-              : run(nullptr, static_cast<int64_t>(scalar_kernel));
+              ? run(nullptr, "0", static_cast<int64_t>(sub_kernel))
+              : run(nullptr, "0", static_cast<int64_t>(scalar_kernel));
+          const std::vector<float> word = has_direct_word
+              ? run(nullptr, nullptr, static_cast<int64_t>(c.word_kernel))
+              : (has_sub ? run(nullptr, nullptr, static_cast<int64_t>(sub_kernel))
+                         : run(nullptr, nullptr, static_cast<int64_t>(scalar_kernel)));
           REQUIRE_EQ(sub.size(), reference.size());
+          REQUIRE_EQ(word.size(), reference.size());
           REQUIRE_EQ(scalar.size(), reference.size());
           const double tolerance = c.relative_tolerance * scale_of_output;
           double worst_sub = 0.0;
+          double worst_word = 0.0;
           double worst_scalar = 0.0;
           double worst_pair = 0.0;
+          double worst_word_pair = 0.0;
           for (size_t i = 0; i < reference.size(); ++i) {
             worst_sub = std::max(worst_sub, std::abs(static_cast<double>(sub[i]) - reference[i]));
+            worst_word = std::max(worst_word, std::abs(static_cast<double>(word[i]) - reference[i]));
             worst_scalar = std::max(worst_scalar, std::abs(static_cast<double>(scalar[i]) - reference[i]));
             worst_pair = std::max(worst_pair, std::abs(static_cast<double>(sub[i]) - static_cast<double>(scalar[i])));
+            worst_word_pair = std::max(worst_word_pair, std::abs(static_cast<double>(word[i]) - static_cast<double>(scalar[i])));
           }
           CHECK_LE(worst_sub, tolerance);
+          CHECK_LE(worst_word, tolerance);
           CHECK_LE(worst_scalar, tolerance);
           CHECK_LE(worst_pair, tolerance);
+          CHECK_LE(worst_word_pair, tolerance);
         }
       }
     }
+  }
+}
+
+TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonzero offsets, scalar global scale") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  bool has_direct_word;
+  {
+    EnvGuard sub_env("MLX_OMARCHY_GATHER_QMM_SUB");
+    unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
+    has_direct_word =
+        (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+        (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+        caps.storage_buffer_16bit_access &&
+        omarchy::gather_qmm_sub_fp_default_part(caps.device_name) &&
+        omarchy::device(0).compute().binding_limit() >= 7;
+  }
+  std::mt19937 gen(93);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::uniform_int_distribution<uint32_t> word_dist(0u, 0xFFFFFFFFu);
+  std::uniform_int_distribution<int> fp8_scale_dist(0x28, 0x48);
+  std::uniform_real_distribution<float> gs_dist(0.05f, 0.6f);
+
+  // Part 1: exact Inkling-2-Mini w13 (K=2304, N=2304) and w2 (K=1152, N=2304)
+  // decode shapes (bf16, nvfp4 + per-expert global scale and mxfp8), plus odd
+  // partial-subgroup column counts (n=1, 3, 5).
+  struct ShapeCase {
+    int k;
+    int n;
+    const char* mode;
+    int bits;
+    int group;
+    bool global_scale;
+  };
+  const std::vector<ShapeCase> shape_cases{
+      {2304, 2304, "nvfp4", 4, 16, true},
+      {1152, 2304, "nvfp4", 4, 16, true},
+      {2304, 2304, "mxfp8", 8, 32, false},
+      {1152, 1, "nvfp4", 4, 16, true},
+      {1152, 3, "nvfp4", 4, 16, true},
+      {1152, 5, "mxfp8", 8, 32, false},
+  };
+  const int experts = 4;
+  const int index_count = 4;
+  const std::vector<uint32_t> rhs_v{2, 0, 3, 1};
+  const std::vector<uint32_t> lhs_v{0, 1, 2, 3};
+  for (const ShapeCase& sc : shape_cases) {
+    const int words_per_row = sc.k * sc.bits / 32;
+    const int groups = sc.k / sc.group;
+    std::vector<float> x_all(static_cast<size_t>(index_count) * sc.k);
+    for (auto& v : x_all) v = dist(gen);
+    std::vector<uint32_t> w_all(static_cast<size_t>(experts) * sc.n * words_per_row);
+    for (auto& w : w_all) w = word_dist(gen);
+    std::vector<uint8_t> s_all(static_cast<size_t>(experts) * sc.n * groups);
+    for (auto& s : s_all) {
+      s = static_cast<uint8_t>(
+          sc.group == 16 ? fp8_scale_dist(gen)
+                         : std::uniform_int_distribution<int>(120, 130)(gen));
+    }
+    std::vector<float> gs_v(experts);
+    for (auto& g : gs_v) g = gs_dist(gen);
+
+    array x = astype(array(x_all.begin(), Shape{index_count, 1, sc.k}, float32), bfloat16, stream);
+    array w_words(w_all.begin(), Shape{experts, sc.n, words_per_row}, uint32);
+    array scales(s_all.begin(), Shape{experts, sc.n, groups}, uint8);
+    array lhs(lhs_v.begin(), Shape{index_count}, uint32);
+    array rhs(rhs_v.begin(), Shape{index_count}, uint32);
+    array gs(gs_v.begin(), Shape{experts}, float32);
+
+    EnvGuard sub_guard("MLX_OMARCHY_GATHER_QMM_SUB");
+    EnvGuard direct_guard("MLX_OMARCHY_GATHER_QMM_DIRECT");
+    setenv("MLX_OMARCHY_GATHER_QMM_SUB", "0", 1);
+    array out_scalar = gather_qmm(
+        x, w_words, scales, std::nullopt, lhs, rhs, true,
+        sc.group, sc.bits, sc.mode,
+        sc.global_scale ? std::optional<array>(gs) : std::nullopt,
+        false, stream);
+    REQUIRE(evaluation_error(out_scalar).empty());
+    std::vector<float> ref = readback_f32(stream, out_scalar);
+
+    unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
+    unsetenv("MLX_OMARCHY_GATHER_QMM_DIRECT");
+    array out_word = gather_qmm(
+        x, w_words, scales, std::nullopt, lhs, rhs, true,
+        sc.group, sc.bits, sc.mode,
+        sc.global_scale ? std::optional<array>(gs) : std::nullopt,
+        false, stream);
+    REQUIRE(evaluation_error(out_word).empty());
+    const int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+    std::vector<float> got = readback_f32(stream, out_word);
+    if (has_direct_word) {
+      CHECK_EQ(kernel, static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmFpWordBF16));
+    }
+    REQUIRE_EQ(got.size(), ref.size());
+    double max_mag = 1e-6;
+    double max_diff = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      max_mag = std::max(max_mag, std::abs(static_cast<double>(ref[i])));
+      max_diff = std::max(max_diff, std::abs(static_cast<double>(got[i]) - static_cast<double>(ref[i])));
+    }
+    INFO("k=" << sc.k << " n=" << sc.n << " mode=" << sc.mode);
+    CHECK_LE(max_diff, 8e-3 * max_mag);
+  }
+
+  // Part 2: nonzero buffer offsets on x, w, scales, lhs, rhs, and a sliced
+  // per-expert global scale (shape (experts,) at nonzero offset), plus a
+  // scalar global scale via gather_qqmm (shape (1,) at nonzero offset).
+  {
+    const int k = 128;
+    const int n = 10;
+    const int words_per_row = k * 4 / 32;
+    const int groups = k / 16;
+    std::vector<float> x_pad(static_cast<size_t>(index_count + 2) * k);
+    for (auto& v : x_pad) v = dist(gen);
+    array x_full = astype(array(x_pad.begin(), Shape{index_count + 2, 1, k}, float32), bfloat16, stream);
+    x_full.eval();
+    array x_slice = slice(x_full, Shape{1, 0, 0}, Shape{index_count + 1, 1, k});
+
+    std::vector<uint32_t> w_pad(static_cast<size_t>(experts + 1) * n * words_per_row);
+    for (auto& w : w_pad) w = word_dist(gen);
+    array w_full(w_pad.begin(), Shape{experts + 1, n, words_per_row}, uint32);
+    w_full.eval();
+    array w_slice = slice(w_full, Shape{1, 0, 0}, Shape{experts + 1, n, words_per_row});
+
+    std::vector<uint8_t> s_pad(static_cast<size_t>(experts + 1) * n * groups);
+    for (auto& s : s_pad) s = static_cast<uint8_t>(fp8_scale_dist(gen));
+    array s_full(s_pad.begin(), Shape{experts + 1, n, groups}, uint8);
+    s_full.eval();
+    array s_slice = slice(s_full, Shape{1, 0, 0}, Shape{experts + 1, n, groups});
+
+    std::vector<uint32_t> idx_pad{99u, 0u, 1u, 2u, 3u, 99u, 2u, 0u, 3u, 1u};
+    array idx_full(idx_pad.begin(), Shape{10}, uint32);
+    idx_full.eval();
+    array lhs_slice = slice(idx_full, Shape{1}, Shape{5});
+    array rhs_slice = slice(idx_full, Shape{6}, Shape{10});
+
+    std::vector<float> gs_pad{9.0f, 8.0f, 0.17f, 0.31f, 0.43f, 0.59f, 7.0f};
+    array gs_full(gs_pad.begin(), Shape{7}, float32);
+    gs_full.eval();
+    array gs_slice = slice(gs_full, Shape{2}, Shape{2 + experts});
+
+    EnvGuard sub_guard("MLX_OMARCHY_GATHER_QMM_SUB");
+    EnvGuard direct_guard("MLX_OMARCHY_GATHER_QMM_DIRECT");
+    setenv("MLX_OMARCHY_GATHER_QMM_SUB", "0", 1);
+    array out_scalar = gather_qmm(
+        x_slice, w_slice, s_slice, std::nullopt, lhs_slice, rhs_slice, true,
+        16, 4, "nvfp4", std::optional<array>(gs_slice), false, stream);
+    REQUIRE(evaluation_error(out_scalar).empty());
+    std::vector<float> ref = readback_f32(stream, out_scalar);
+
+    unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
+    unsetenv("MLX_OMARCHY_GATHER_QMM_DIRECT");
+    array out_word = gather_qmm(
+        x_slice, w_slice, s_slice, std::nullopt, lhs_slice, rhs_slice, true,
+        16, 4, "nvfp4", std::optional<array>(gs_slice), false, stream);
+    REQUIRE(evaluation_error(out_word).empty());
+    const int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+    std::vector<float> got = readback_f32(stream, out_word);
+    if (has_direct_word) {
+      CHECK_EQ(kernel, static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmFpWordBF16));
+    }
+    REQUIRE_EQ(got.size(), ref.size());
+    double max_mag = 1e-6;
+    double max_diff = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      max_mag = std::max(max_mag, std::abs(static_cast<double>(ref[i])));
+      max_diff = std::max(max_diff, std::abs(static_cast<double>(got[i]) - static_cast<double>(ref[i])));
+    }
+    CHECK_LE(max_diff, 8e-3 * max_mag);
+
+    // Scalar global scale via gather_qqmm (gs_scalar.size() == 1 at nonzero offset).
+    array gs_scalar = slice(gs_full, Shape{2}, Shape{3});
+    array gs_x(1.0f);
+    setenv("MLX_OMARCHY_GATHER_QMM_SUB", "0", 1);
+    array qq_scalar = gather_qqmm(
+        x_slice, w_slice, s_slice, lhs_slice, rhs_slice, 16, 4, "nvfp4",
+        std::optional<array>(gs_x), std::optional<array>(gs_scalar), false, stream);
+    REQUIRE(evaluation_error(qq_scalar).empty());
+    std::vector<float> qq_ref = readback_f32(stream, qq_scalar);
+
+    unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
+    unsetenv("MLX_OMARCHY_GATHER_QMM_DIRECT");
+    array qq_word = gather_qqmm(
+        x_slice, w_slice, s_slice, lhs_slice, rhs_slice, 16, 4, "nvfp4",
+        std::optional<array>(gs_x), std::optional<array>(gs_scalar), false, stream);
+    REQUIRE(evaluation_error(qq_word).empty());
+    std::vector<float> qq_got = readback_f32(stream, qq_word);
+    REQUIRE_EQ(qq_got.size(), qq_ref.size());
+    double qq_mag = 1e-6;
+    double qq_diff = 0.0;
+    for (size_t i = 0; i < qq_ref.size(); ++i) {
+      qq_mag = std::max(qq_mag, std::abs(static_cast<double>(qq_ref[i])));
+      qq_diff = std::max(qq_diff, std::abs(static_cast<double>(qq_got[i]) - static_cast<double>(qq_ref[i])));
+    }
+    CHECK_LE(qq_diff, 8e-3 * qq_mag);
   }
 }
 

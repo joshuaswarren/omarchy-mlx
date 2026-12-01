@@ -1057,6 +1057,11 @@ omarchy_shader(gather_qmm_nb_sub_fp_bf16 shaders/gather_qmm_sub.comp -DFP_MODE=1
 omarchy_shader(gather_qmm_nb_sub_fp_hgs_f32 shaders/gather_qmm_sub.comp -DFP_MODE=1 -DNO_BIAS=1 -DUSE_OUT_GLOBAL_SCALE=1)
 omarchy_shader(gather_qmm_nb_sub_fp_hgs_f16 shaders/gather_qmm_sub.comp -DFP_MODE=1 -DUSE_FP16=1 -DNO_BIAS=1 -DUSE_OUT_GLOBAL_SCALE=1)
 omarchy_shader(gather_qmm_nb_sub_fp_hgs_bf16 shaders/gather_qmm_sub.comp -DFP_MODE=1 -DUSE_BF16=1 -DNO_BIAS=1 -DUSE_OUT_GLOBAL_SCALE=1)
+# Direct word-per-lane multi-row FP gather decode (nvfp4/mxfp4/mxfp8, optional
+# out_global_scale): zero staging copy, 16 elements/lane step, 4 rows/subgroup.
+omarchy_shader(gather_qmm_fp_word_f32 shaders/gather_qmm_fp_word.comp)
+omarchy_shader(gather_qmm_fp_word_f16 shaders/gather_qmm_fp_word.comp -DUSE_FP16=1)
+omarchy_shader(gather_qmm_fp_word_bf16 shaders/gather_qmm_fp_word.comp -DUSE_BF16=1)
 omarchy_shader(gather_qmm_tile_f16 shaders/gather_qmm_tile.comp -DUSE_FP16=1)
 omarchy_shader(gather_qmm_tile_bf16 shaders/gather_qmm_tile.comp -DUSE_BF16=1)
 omarchy_shader(gather_qmm_nb_fp_f32 shaders/gather_qmm.comp -DFP_MODE=1 -DNO_BIAS=1)

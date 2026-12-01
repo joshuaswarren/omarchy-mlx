@@ -4147,6 +4147,74 @@ void dispatch_gather_qmm(
             omarchy::kMaxComputeGroupCountX);
     return;
   }
+  // Direct word-per-lane multi-row FP decode route (shaders/gather_qmm_fp_word.comp):
+  // nvfp4 (group 16, with or without output global scale), mxfp4 (group 32),
+  // mxfp8 (group 32). Binds scales, indices, and optional out_global_scale in
+  // place (eliminating the per-call full-expert scale copy_buffer + fill_buffer),
+  // processes 16 elements per lane step and 4 consecutive outputs per 32-lane
+  // subgroup with zero shared memory or barriers. MLX_OMARCHY_GATHER_QMM_DIRECT=0
+  // falls back to the staged GatherQmmNbSubFp* route; MLX_OMARCHY_GATHER_QMM_SUB=0
+  // disables both (falling back to scalar).
+  const uint32_t fp_x_align = out.dtype() == float32 ? 4u : 8u;
+  if (use_sub_fp &&
+      (direct_env == nullptr || direct_env[0] != '0') &&
+      encoder.device().compute().binding_limit() >= 7 &&
+      (params.lhs_offset % fp_x_align) == 0u &&
+      (params.rhs_offset % 2u) == 0u &&
+      scales_d.size() <= std::numeric_limits<uint32_t>::max()) {
+    const auto& fp_caps = encoder.device().capabilities();
+    const auto& fp_hw = encoder.device().hardware_capabilities();
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        fp_caps,
+        true,
+        "GatherQmmFpWord*",
+        "subgroup_size==32||pin32_wg>=128+subgroup_ops_mask[ARITHMETIC]",
+        ((fp_hw.subgroup_size == 32u ||
+          fp_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+         (fp_hw.subgroup_operations &
+          VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u));
+    if (gs_d) {
+      if (gs_d->size() > 1) {
+        size_t experts = 1;
+        for (int axis = 0; axis + 2 < w.ndim(); ++axis) {
+          experts *= static_cast<size_t>(w.shape(axis));
+        }
+        if (gs_d->size() < experts) {
+          omarchy::unsupported(tag + " global scale size", out);
+        }
+        params.flags |= 2u;
+      }
+      params.flags |= 4u;
+      params.aux_size = checked_u32(gs_d->offset() / 4, tag, out);
+    }
+    params.shape[2] = checked_u32(scales_d.offset() / 4, tag, out);
+    params.in_strides[0] = checked_u32(lhs_d.offset() / 4, tag, out);
+    params.out_strides[0] = checked_u32(rhs_d.offset() / 4, tag, out);
+    std::array<omarchy::ComputeBinding, 7> fp_direct_bindings{
+        binding(x_d),
+        binding(scales_d),
+        binding(w_d),
+        binding(out),
+        binding(lhs_d),
+        binding(rhs_d),
+        gs_d ? binding(*gs_d) : binding(rhs_d)};
+    const omarchy::ComputeKernel fp_word_kernel =
+        out.dtype() == float32 ? omarchy::ComputeKernel::GatherQmmFpWordF32
+        : out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmFpWordF16
+                                 : omarchy::ComputeKernel::GatherQmmFpWordBF16;
+    const uint64_t sg_per_batch = (static_cast<uint64_t>(n) + 3u) / 4u;
+    const uint64_t total_sgs = static_cast<uint64_t>(index_count) * sg_per_batch;
+    const uint64_t total_wgs64 = (total_sgs + 3u) / 4u;
+    const uint32_t total_wgs = checked_u32(total_wgs64, tag, out);
+    const uint32_t gx = std::min(total_wgs, omarchy::kMaxComputeGroupCountX);
+    const uint32_t gz =
+        (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+        omarchy::kMaxComputeGroupCountX;
+    encoder.dispatch_compute(
+        fp_word_kernel, fp_direct_bindings, params, gx, 1u, gz);
+    return;
+  }
   size_t scale_bytes = scales.nbytes();
   size_t bias_bytes = biases ? biases->nbytes() : 0;
   auto align4 = [](size_t value) { return (value + 3) & ~size_t(3); };
