@@ -18,3 +18,30 @@
 # PRs' diffs and failed every open PR while it lasted. Green on main
 # again; muted so the next drift cannot red the fleet.
 tests/test_compat_hardware_receipts.py::test_m3_m4_rows_match_readme
+
+# Sweep issue: https://github.com/joshuaswarren/omarchy-mlx/issues/1450
+
+# Red 11x across 3 PR branches, 2026-11-26 -> 11-29: the mlx-lm apply
+# contract drifted and every stale base failed these; green on main at
+# f6fc1ab on 2026-12-01.
+tests/test_apply_mlxlm_series.py::test_full_series_applies[0.31.3]
+tests/test_apply_mlxlm_series.py::test_second_run_is_idempotent[0.31.3]
+
+# Red 8x across 2 PR branches, 2026-11-27 -> 11-29: same apply-contract
+# drift, 0.32.0 side.
+tests/test_apply_mlxlm_series.py::test_full_series_applies[0.32.0]
+tests/test_apply_mlxlm_series.py::test_second_run_is_idempotent[0.32.0]
+tests/test_apply_mlxlm_series.py::test_series_markers_per_line[0.32.0]
+
+# Red 11x / 8x on the same stale bases as the apply family.
+tests/test_server_logprob_skip.py::TestWiring::test_apply_script_skips_on_0313
+tests/test_server_logprob_skip.py::TestWiring::test_apply_script_applies_on_032
+
+# Red 6x across 2 PR branches, 2026-11-26 -> 11-28: the real-tree wiring
+# gate red on unrelated overlay edits; green on main at f6fc1ab.
+tests/test_compute_kernel_wiring.py::ComputeKernelWiringGate::test_real_tree_is_wired
+
+# Red 3x across 3 PR branches, 2026-11-28 -> 12-01 (last: run 46639174912
+# on a stale base): the greedy-prune parts matrix drifted for the newer
+# chip rows; green on main at f6fc1ab.
+tests/test_greedy_prune_default.py::GreedyPruneDefaultTests::test_031_word_route_skips_k2048_token_sync_on_word_default_parts
