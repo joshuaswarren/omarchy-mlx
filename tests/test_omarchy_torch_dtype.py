@@ -16,8 +16,14 @@ import unittest
 class TestDtypeGates(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        import mlx.core as mx  # noqa: F401
-        import torch
+        import pytest
+
+        mx = pytest.importorskip("mlx.core")
+        torch = pytest.importorskip("torch")
+        try:
+            mx.ones((1,))
+        except Exception as error:  # GPU-less mlx raises at device init
+            pytest.skip(f"no usable mlx device: {error}", allow_module_level=True)
 
         import mlx.omarchy_torch as ot
 
