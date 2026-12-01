@@ -140,7 +140,7 @@ def test_rank3_input_port():
     import torch
     import torch.nn.functional as F
     import mlx_vulkan as mv
-
+    mx.set_default_device(mx.cpu)
     torch.manual_seed(11)
     x3 = torch.randn(3, 7, 8, dtype=torch.float32)
     got = mv._im2col(mx.array(x3.numpy()), (3, 3))
