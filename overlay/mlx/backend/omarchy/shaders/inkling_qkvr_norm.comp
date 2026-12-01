@@ -1,0 +1,169 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused Inkling-2 Attention._attend Q/K/V/Rel head normalization (6 dispatches -> 1):
+//   q:       (N, Hq, Dq)  bf16 (binding 0, lhs_offset)    -> ScaledL2Clip(q_scale, qk_thresh, tau)
+//   q_scale: (Hq, Dq)     bf16 (binding 1, rhs_offset)
+//   k:       (N, Hkv, Dq) bf16 (binding 2, aux_offset)    -> L2Clip(qk_thresh)
+//   v:       (N, Hkv, Dq) bf16 (binding 3, aux_size)      -> unweighted RMSNorm(eps)
+//   r:       (N, Hq, Dr)  bf16 (binding 4, output_offset) -> ScaledL2Clip(r_scale, rel_thresh, tau)
+//   r_scale: (Hq, Dr)     bf16 (binding 5, shape[0])
+//   q_out:   (N, Hq, Dq)  bf16 (binding 6, shape[1])
+//   k_out:   (N, Hkv, Dq) bf16 (binding 7, shape[2])
+//   v_out:   (N, Hkv, Dq) bf16 (binding 8, shape[3])
+//   r_out:   (N, Hq, Dr)  bf16 (binding 9, in_strides[0])
+//
+// Grid = (N, 2*Hq + 2*Hkv, 1), local_size_x = 128.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer QBuf { uint16_t values[]; } q_data;
+layout(set = 0, binding = 1, std430) readonly buffer QSBuf { uint16_t values[]; } qs_data;
+layout(set = 0, binding = 2, std430) readonly buffer KBuf { uint16_t values[]; } k_data;
+layout(set = 0, binding = 3, std430) readonly buffer VBuf { uint16_t values[]; } v_data;
+layout(set = 0, binding = 4, std430) readonly buffer RBuf { uint16_t values[]; } r_data;
+layout(set = 0, binding = 5, std430) readonly buffer RSBuf { uint16_t values[]; } rs_data;
+layout(set = 0, binding = 6, std430) writeonly buffer QOBuf { uint16_t values[]; } qo_data;
+layout(set = 0, binding = 7, std430) writeonly buffer KOBuf { uint16_t values[]; } ko_data;
+layout(set = 0, binding = 8, std430) writeonly buffer VOBuf { uint16_t values[]; } vo_data;
+layout(set = 0, binding = 9, std430) writeonly buffer ROBuf { uint16_t values[]; } ro_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // q_off
+  uint rhs_offset;   // q_scale_off
+  uint output_offset;// r_off
+  uint aux_size;     // v_off
+  uint aux_offset;   // k_off
+  uint matrix_m;     // total_heads = 2*Hq + 2*Hkv
+  uint matrix_n;     // Dq
+  uint matrix_k;
+  uint flags;        // bit 0: has_tau
+  float alpha;       // qk_threshold
+  float beta;        // tau
+  uint dims;
+  uint shape[4];     // [r_scale_off, q_out_off, k_out_off, v_out_off]
+  uint in_strides[4];// [r_out_off, Hq, Hkv, Dr]
+  uint out_strides[4];// [floatBitsToUint(rel_threshold), floatBitsToUint(eps), 0, 0]
+} params;
+
+shared float s_red[128];
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+uint16_t bf16_store(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return uint16_t((bits >> 16u) | 0x0040u);
+  }
+  uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rounding_bias) >> 16u);
+}
+
+float reduce_sum128(uint tid, float v) {
+  s_red[tid] = v;
+  barrier();
+  for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      s_red[tid] += s_red[tid + stride];
+    }
+    barrier();
+  }
+  return s_red[0];
+}
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint g = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  if (t >= params.count || g >= params.matrix_m) {
+    return;
+  }
+
+  uint Hq = params.in_strides[1];
+  uint Hkv = params.in_strides[2];
+  uint Dq = params.matrix_n;
+  uint Dr = params.in_strides[3];
+  bool has_tau = (params.flags & 1u) != 0u;
+
+  if (g < Hq) {
+    // Q: ScaledL2Clip + optional tau
+    uint h = g;
+    uint x_base = params.lhs_offset + (t * Hq + h) * Dq;
+    uint s_base = params.rhs_offset + h * Dq;
+    uint o_base = params.shape[1] + (t * Hq + h) * Dq;
+    float sum_sq = 0.0;
+    for (uint d = tid; d < Dq; d += 128u) {
+      float v = bf16_load(q_data.values[x_base + d]) * bf16_load(qs_data.values[s_base + d]);
+      sum_sq = fma(v, v, sum_sq);
+    }
+    float factor = min(params.alpha / (sqrt(reduce_sum128(tid, sum_sq)) + 1e-6), 1.0);
+    for (uint d = tid; d < Dq; d += 128u) {
+      float v = bf16_load(q_data.values[x_base + d]) * bf16_load(qs_data.values[s_base + d]);
+      uint16_t c = bf16_store(v * factor);
+      if (has_tau) c = bf16_store(bf16_load(c) * params.beta);
+      qo_data.values[o_base + d] = c;
+    }
+  } else if (g < Hq + Hkv) {
+    // K: L2Clip
+    uint h = g - Hq;
+    uint x_base = params.aux_offset + (t * Hkv + h) * Dq;
+    uint o_base = params.shape[2] + (t * Hkv + h) * Dq;
+    float sum_sq = 0.0;
+    for (uint d = tid; d < Dq; d += 128u) {
+      float v = bf16_load(k_data.values[x_base + d]);
+      sum_sq = fma(v, v, sum_sq);
+    }
+    float factor = min(params.alpha / (sqrt(reduce_sum128(tid, sum_sq)) + 1e-6), 1.0);
+    for (uint d = tid; d < Dq; d += 128u) {
+      float v = bf16_load(k_data.values[x_base + d]);
+      ko_data.values[o_base + d] = bf16_store(v * factor);
+    }
+  } else if (g < Hq + 2u * Hkv) {
+    // V: unweighted RMSNorm(eps) in f32 -> bf16
+    uint h = g - (Hq + Hkv);
+    uint x_base = params.aux_size + (t * Hkv + h) * Dq;
+    uint o_base = params.shape[3] + (t * Hkv + h) * Dq;
+    float eps = uintBitsToFloat(params.out_strides[1]);
+    float sum_sq = 0.0;
+    for (uint d = tid; d < Dq; d += 128u) {
+      float v = bf16_load(v_data.values[x_base + d]);
+      sum_sq = fma(v, v, sum_sq);
+    }
+    float inv_rms = inversesqrt(reduce_sum128(tid, sum_sq) / float(Dq) + eps);
+    for (uint d = tid; d < Dq; d += 128u) {
+      float v = bf16_load(v_data.values[x_base + d]);
+      vo_data.values[o_base + d] = bf16_store(v * inv_rms);
+    }
+  } else {
+    // Rel: ScaledL2Clip + optional tau
+    uint h = g - (Hq + 2u * Hkv);
+    uint x_base = params.output_offset + (t * Hq + h) * Dr;
+    uint s_base = params.shape[0] + h * Dr;
+    uint o_base = params.in_strides[0] + (t * Hq + h) * Dr;
+    float rel_thresh = uintBitsToFloat(params.out_strides[0]);
+    float sum_sq = 0.0;
+    for (uint d = tid; d < Dr; d += 128u) {
+      float v = bf16_load(r_data.values[x_base + d]) * bf16_load(rs_data.values[s_base + d]);
+      sum_sq = fma(v, v, sum_sq);
+    }
+    float factor = min(rel_thresh / (sqrt(reduce_sum128(tid, sum_sq)) + 1e-6), 1.0);
+    for (uint d = tid; d < Dr; d += 128u) {
+      float v = bf16_load(r_data.values[x_base + d]) * bf16_load(rs_data.values[s_base + d]);
+      uint16_t c = bf16_store(v * factor);
+      if (has_tau) c = bf16_store(bf16_load(c) * params.beta);
+      ro_data.values[o_base + d] = c;
+    }
+  }
+}
