@@ -5651,6 +5651,45 @@ def test_nan_inf_sign_family():
     xi = torch.tensor([-3, 0, 5])
     gi = mlx_vulkan.ATEN_TABLE["sign"](mx.array(xi))
     assert np.array_equal(_np(gi), torch.sign(xi).numpy())
+    # Q-54: the same six ops through make_executor — the happy path stays
+    # on-device (zero CPU fallback) with exact aten parity, including the
+    # non-float inputs upstream predicates serve natively (int/bool ->
+    # all-false masks, bool sign is the identity). f32 inputs: the GPU
+    # wheel has no f64 storage dtype.
+    xf = x.float()
+    xb = torch.tensor([True, False, True])
+    exec_cases = [
+        (torch.ops.aten.isnan.default, (xf,), "isnan"),
+        (torch.ops.aten.isinf.default, (xf,), "isinf"),
+        (torch.ops.aten.isposinf.default, (xf,), "isposinf"),
+        (torch.ops.aten.isneginf.default, (xf,), "isneginf"),
+        (torch.ops.aten.sign.default, (xf,), "sign"),
+        (torch.ops.aten.sgn.default, (xf,), "sgn"),
+        (torch.ops.aten.isnan.default, (xi,), "isnan"),
+        (torch.ops.aten.isinf.default, (xi,), "isinf"),
+        (torch.ops.aten.isposinf.default, (xi,), "isposinf"),
+        (torch.ops.aten.isneginf.default, (xi,), "isneginf"),
+        (torch.ops.aten.sign.default, (xi,), "sign"),
+        (torch.ops.aten.sgn.default, (xi,), "sgn"),
+        (torch.ops.aten.isnan.default, (xb,), "isnan"),
+        (torch.ops.aten.isinf.default, (xb,), "isinf"),
+        (torch.ops.aten.sign.default, (xb,), "sign"),
+        (torch.ops.aten.sgn.default, (xb,), "sgn"),
+    ]
+    for target, ins, fam in exec_cases:
+        ref = target(*[a.clone() if isinstance(a, torch.Tensor) else a for a in ins])
+        g = torch.fx.Graph()
+        phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+        n = g.call_function(target, tuple(phs), {})
+        g.output(n)
+        gm = torch.fx.GraphModule(torch.nn.Module(), g)
+        run, stats = mlx_vulkan.make_executor(gm)
+        out = run(*ins)
+        assert stats["cpu"] == [], (stats, str(target))
+        assert any(fam in s for s in stats["mlx"]), (stats, str(target))
+        got = torch.as_tensor(out)
+        assert got.dtype == ref.dtype, (str(target), got.dtype, ref.dtype)
+        assert np.array_equal(got.numpy(), ref.numpy()), (str(target), got, ref)
     print("test_nan_inf_sign_family PASS")
 
 
