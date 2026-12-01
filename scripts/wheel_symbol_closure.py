@@ -8,13 +8,17 @@ mlx.core dies on the first undefined symbol (2026-12-01, the dist-1418
 wheels on the 13-inch: `undefined symbol:
 _ZTVN3mlx4core4fast18GdnConvDeltaUpdateE` at import, build rc 0).
 
-Three assertions on the shipped libmlx.so:
+Three assertions on the shipped wheel:
 
-1. No undefined dynamic symbol in the mlx4core namespace. mlx's own C++
-   symbols must resolve inside the shipped libraries; an undefined
-   `mlx4core...` ref is exactly the stale-cache failure shape.
+1. No undefined dynamic symbol in the mlx namespace, across every
+   shipped ELF (the extension module core.cpython-*.so and the shipped
+   libraries). A mangled C++ name carries the namespace as `mlx4core`
+   (`_ZTVN3mlx4core4fast18GdnConvDeltaUpdateE`), so the mark is `mlx4`.
+   mlx's own symbols must resolve inside the shipped files; an
+   undefined `mlx4core...` ref is exactly the stale-cache shape.
 2. The fast::GdnConvDeltaUpdate vtable appears as a defined symbol in
-   the static symtab (the backend's primitives.cpp defines it).
+   the static symtab of libmlx.so (the backend's primitives.cpp defines
+   it).
 3. The backend's literals are present: OMARCHY_MLX_SYSTEM_PREFIX
    ("/usr/lib/omarchy-mlx") and the Honeykrisp driver name.
 
@@ -27,7 +31,7 @@ import sys
 import tempfile
 import zipfile
 
-NAMESPACE_MARK = "4mlx"
+NAMESPACE_MARK = "mlx4"
 VTABLE_MARK = "_ZTVN3mlx4core4fast18GdnConvDeltaUpdateE"
 STRING_MARKS = ("/usr/lib/omarchy-mlx", "Honeykrisp")
 
@@ -41,17 +45,26 @@ def _tool(so_bytes: bytes, *argv: str) -> str:
             check=False).stdout
 
 
+def shipped_elfs(wheel: str) -> dict[str, bytes]:
+    """Every ELF in the wheel: the extension module and the libraries."""
+    out: dict[str, bytes] = {}
+    with zipfile.ZipFile(wheel) as zf:
+        for name in zf.namelist():
+            if not name.endswith(".so"):
+                continue
+            blob = zf.read(name)
+            if blob[:4] != b"\x7fELF":
+                continue
+            out[name] = blob
+    return out
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("wheel")
     args = ap.parse_args(argv[1:])
 
-    with zipfile.ZipFile(args.wheel) as zf:
-        libs = {
-            name: zf.read(name)
-            for name in zf.namelist()
-            if name.endswith(".so") and "/lib/" in name
-        }
+    libs = shipped_elfs(args.wheel)
     libmlx = next((n for n in libs if n.endswith("libmlx.so")), None)
     if libmlx is None:
         print("backend-presence: no libmlx.so in the wheel", file=sys.stderr)
@@ -59,26 +72,22 @@ def main(argv: list[str]) -> int:
 
     problems = []
 
-    # 1: closure of mlx-namespace symbols across the shipped libraries.
+    # 1: closure of the mlx-namespace symbols across every shipped ELF.
     provided: set[str] = set()
     undefined: dict[str, set[str]] = {}
     for name, blob in libs.items():
-        dyn = _tool(blob, "nm", "-D").splitlines()
-        for line in dyn:
+        for line in _tool(blob, "nm", "-D").splitlines():
             parts = line.split()
-            if len(parts) < 3 or parts[0] in ("U", "w"):
-                sym = parts[-1] if parts else ""
+            if len(parts) < 2:
+                continue
+            sym = parts[-1]
+            if parts[0] in ("U", "w"):
                 if NAMESPACE_MARK in sym:
                     undefined.setdefault(name, set()).add(sym)
-            elif NAMESPACE_MARK in parts[-1]:
-                provided.add(parts[-1])
-    stray = {
-        name: syms - provided
-        for name, syms in undefined.items()
-        if syms - provided
-    }
-    for name, syms in sorted(stray.items()):
-        for sym in sorted(syms)[:4]:
+            elif NAMESPACE_MARK in sym:
+                provided.add(sym)
+    for name in sorted(undefined):
+        for sym in sorted(undefined[name] - provided)[:4]:
             problems.append(f"{name}: undefined mlx symbol {sym}")
 
     # 2: the gdn vtable defined in the static symtab of libmlx.
