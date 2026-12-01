@@ -1717,7 +1717,7 @@ new file mode 100644
 index 00000000..90fb754
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/layers.py
-@@ -0,0 +1,1243 @@
+@@ -0,0 +1,1259 @@
 +# Copyright © 2026 Apple Inc.
 +
 +import math
@@ -1882,7 +1882,9 @@ index 00000000..90fb754
 +        hidden_states: mx.array,
 +        conv_state: mx.array | None,
 +        conv_mask: mx.array | None,
-+    ) -> tuple[mx.array, mx.array]:
++        *,
++        mtp_capture: bool = False,
++    ) -> tuple[mx.array, mx.array | tuple]:
 +        K = self.kernel_size
 +        if (
 +            conv_mask is None
@@ -1897,8 +1899,8 @@ index 00000000..90fb754
 +            out, new_state = mx.fast.inkling_short_conv(
 +                conv_state, hidden_states, self.conv1d.weight, 1.0 / math.sqrt(K + 1)
 +            )
-+            if hidden_states.shape[1] > 1:
-+                return out, mx.concatenate([conv_state, hidden_states], axis=1)
++            if mtp_capture:
++                return out, (conv_state, hidden_states, new_state)
 +            return out, new_state
 +        residual = hidden_states.astype(mx.float32)
 +        window = _conv_input(hidden_states, conv_state, conv_mask, K)
@@ -1922,7 +1924,9 @@ index 00000000..90fb754
 +        dynamic_input: mx.array,
 +        conv_state: mx.array | None,
 +        conv_mask: mx.array | None,
-+    ) -> tuple[mx.array, mx.array]:
++        *,
++        mtp_capture: bool = False,
++    ) -> tuple[mx.array, mx.array | tuple]:
 +        B, L, C = hidden_states.shape
 +        K, H = self.kernel_size, self.num_heads
 +        if (
@@ -1945,8 +1949,8 @@ index 00000000..90fb754
 +                    H,
 +                    1.0 / math.sqrt(2 * K + 1),
 +                )
-+                if L > 1:
-+                    return out, mx.concatenate([conv_state, hidden_states], axis=1)
++                if mtp_capture:
++                    return out, (conv_state, hidden_states, new_state)
 +                return out, new_state
 +        dynamic_weights = self.weight_proj(dynamic_input).astype(mx.float32)
 +        dynamic_weights = dynamic_weights.reshape(B, L, H, 1, K)
@@ -2298,11 +2302,18 @@ index 00000000..90fb754
 +        conv_mask: mx.array | None,
 +    ) -> mx.array:
 +        kv_cache = cache[0] if cache is not None else None
++        mtp_cap = cache is not None and getattr(cache[1], "mtp_capture", False)
 +        key_states, conv_states[0] = self.k_sconv(
-+            self.k_proj(key_hidden_states), conv_states[0], conv_mask
++            self.k_proj(key_hidden_states),
++            conv_states[0],
++            conv_mask,
++            mtp_capture=mtp_cap,
 +        )
 +        value_states, conv_states[1] = self.v_sconv(
-+            self.v_proj(value_hidden_states), conv_states[1], conv_mask
++            self.v_proj(value_hidden_states),
++            conv_states[1],
++            conv_mask,
++            mtp_capture=mtp_cap,
 +        )
 +        return self._attend(
 +            hidden_states,
@@ -2335,17 +2346,20 @@ index 00000000..90fb754
 +        conv_mask: mx.array | None,
 +    ) -> mx.array:
 +        kv_cache = cache[0] if cache is not None else None
++        mtp_cap = cache is not None and getattr(cache[1], "mtp_capture", False)
 +        key_states, conv_states[0] = self.k_sconv(
 +            self.k_proj(key_hidden_states),
 +            key_hidden_states,
 +            conv_states[0],
 +            conv_mask,
++            mtp_capture=mtp_cap,
 +        )
 +        value_states, conv_states[1] = self.v_sconv(
 +            self.v_proj(value_hidden_states),
 +            value_hidden_states,
 +            conv_states[1],
 +            conv_mask,
++            mtp_capture=mtp_cap,
 +        )
 +
 +        offset = kv_cache.offset if kv_cache is not None else 0
@@ -2394,7 +2408,7 @@ index 00000000..90fb754
 +    def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
 +        x = mx.expand_dims(x, (-2, -3))
 +        indices = mx.stop_gradient(indices)
-+        do_sort = indices.size >= 64
++        do_sort = indices.size >= 128
 +        idx, inv_order = indices, None
 +        if do_sort:
 +            x, idx, inv_order = _gather_sort(x, indices)
@@ -2750,8 +2764,8 @@ index 00000000..90fb754
 +                    not self.is_block_boundary,
 +                )
 +            )
-+            if mtp_cap or hidden_states.shape[1] > 1:
-+                conv_states[2] = mx.concatenate([prev_c2, hidden_states], axis=1)
++            if mtp_cap:
++                conv_states[2] = (prev_c2, hidden_states, conv_states[2])
 +            if self.is_block_boundary:
 +                block = normed_residual[None]
 +                if block_states is None:
@@ -2760,7 +2774,7 @@ index 00000000..90fb754
 +                    block_states = mx.concatenate([block_states, block])
 +        else:
 +            hidden_states, conv_states[2] = self.post_attention_convolution(
-+                hidden_states, conv_states[2], conv_mask
++                hidden_states, conv_states[2], conv_mask, mtp_capture=mtp_cap
 +            )
 +            residual = hidden_states = hidden_states.astype(mx.float32)
 +            if self.is_block_boundary:
@@ -2821,17 +2835,19 @@ index 00000000..90fb754
 +                    1e-6,
 +                )
 +            )
-+            if mtp_cap or mlp_conv_in.shape[1] > 1:
-+                conv_states[3] = mx.concatenate([prev_c3, mlp_conv_in], axis=1)
++            if mtp_cap:
++                conv_states[3] = (prev_c3, mlp_conv_in, conv_states[3])
 +        else:
 +            hidden_states, conv_states[3] = self.post_mlp_convolution(
-+                hidden_states, conv_states[3], conv_mask
++                hidden_states, conv_states[3], conv_mask, mtp_capture=mtp_cap
 +            )
 +
 +        if conv is not None:
 +            n = self.post_mlp_convolution.kernel_size - 1
 +            for i, window in enumerate(conv_states):
-+                if conv.lengths is None and window.shape[1] == n:
++                if isinstance(window, tuple):
++                    conv[i] = window[2]
++                elif conv.lengths is None and window.shape[1] == n:
 +                    conv[i] = window
 +                else:
 +                    conv[i] = _conv_state(window, conv.lengths, n)

@@ -3,7 +3,7 @@ new file mode 100644
 index 00000000..2e78dee
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/mtp.py
-@@ -0,0 +1,808 @@
+@@ -0,0 +1,822 @@
 +# Copyright © 2026 Apple Inc.
 +
 +"""DSpark multi-token-prediction draft head for Inkling 2.
@@ -636,7 +636,21 @@ index 00000000..2e78dee
 +            if window is None or conv[i] is None:
 +                continue
 +            n_state = conv[i].shape[1]
-+            conv[i] = window[:, keep : keep + n_state]
++            if isinstance(window, tuple):
++                prev_state, x_in = window
++                L = x_in.shape[1]
++                if keep == L:
++                    continue
++                if keep == 0:
++                    conv[i] = prev_state
++                elif keep >= n_state:
++                    conv[i] = x_in[:, keep - n_state : keep]
++                else:
++                    conv[i] = mx.concatenate(
++                        [prev_state[:, keep:], x_in[:, :keep]], axis=1
++                    )
++            else:
++                conv[i] = window[:, keep : keep + n_state]
 +
 +
 +def _rewind_kv_cache(model_cache, rejected: int):
@@ -892,10 +906,9 @@ index d89a454..ec860f6 100644
          logits = self.lm_head(hidden_states)
          if self.sharding_group is not None:
 diff --git a/mlx_lm/models/inkling2/layers.py b/mlx_lm/models/inkling2/layers.py
-index 119bff8..8707611 100644
 --- a/mlx_lm/models/inkling2/layers.py
 +++ b/mlx_lm/models/inkling2/layers.py
-@@ -547,6 +547,39 @@ class Attention(nn.Module):
+@@ -551,6 +551,39 @@
              )
              return attn_output.transpose(0, 2, 1, 3)
  
@@ -935,12 +948,15 @@ index 119bff8..8707611 100644
          return _attention_reference(
              query,
              key,
-@@ -1109,6 +1142,8 @@ class DecoderLayer(nn.Module):
+@@ -1123,6 +1156,11 @@
              )
  
          if conv is not None:
-+            if getattr(conv, "mtp_capture", False):
-+                conv.mtp_windows = list(conv_states)
++            if mtp_cap:
++                conv.mtp_windows = [
++                    (w[0], w[1]) if isinstance(w, tuple) else w
++                    for w in conv_states
++                ]
              n = self.post_mlp_convolution.kernel_size - 1
              for i, window in enumerate(conv_states):
-                 if conv.lengths is None and window.shape[1] == n:
+                 if isinstance(window, tuple):
