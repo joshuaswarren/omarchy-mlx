@@ -899,6 +899,80 @@ def _take(a, index):
     # aten.take(input, index): flatten first, then gather.
     return mx.take(mx.flatten(_mx(a)), _mx(index).astype(mx.int32))
 
+def _histc(a, bins=100, min=0, max=0):
+    # aten.histc(self, bins=100, min=0, max=0): equal-width bins over
+    # [min, max]; values outside the range and NaN never reach a bin
+    # (NaN fails both range comparisons). min == max means "use the
+    # input's own extremes". torch returns float counts. Bin membership
+    # needs no scatter (mx has no bincount and put_along_axis replaces
+    # instead of accumulating): one sort plus searchsorted turns the
+    # edge list into bin boundary positions; out-of-range entries are
+    # masked to +inf so they sort past the last edge and are excluded by
+    # replacing the top-edge boundary with the valid count.
+    a = mx.flatten(_mx(a)).astype(mx.float32)
+    n = int(bins)
+    if n <= 0:
+        return _raise("histc bins")
+    lo = float(min) if float(min) != float(max) else mx.min(a)
+    hi = float(max) if float(min) != float(max) else mx.max(a)
+    if not (float(lo) < float(hi)):
+        return _raise("histc range")
+    valid = (a >= lo) & (a <= hi)
+    data = mx.where(valid, a, mx.array(np.inf, dtype=mx.float32))
+    step = (float(hi) - float(lo)) / n
+    edges = float(lo) + mx.arange(n + 1).astype(mx.float32) * step
+    pos = mx.searchsorted(mx.sort(data), edges)
+    pos = mx.concatenate([pos[:-1], mx.array([int(mx.sum(valid.astype(mx.int32)))])])
+    return (pos[1:] - pos[:-1]).astype(mx.float32)
+
+def _histogram(a, bins=10, range=None, weight=None, density=False):
+    # aten.histogram(input, bins, range, weight, density): bin edges from
+    # an int count plus range (the input's own finite extremes when the
+    # range is None), or directly from a 1-D ascending edge tensor.
+    # weight (same shape) turns counts into per-bin weight sums, computed
+    # as cumsum differences at the same searchsorted boundaries. density
+    # divides by (bin sum total * width), matching the aten CPU kernel.
+    # torch returns (hist, bin_edges), both float32 for a float input; an
+    # int64 input is compared through the same float path (torch CPU has
+    # no integer histogram kernel).
+    a = mx.flatten(_mx(a)).astype(mx.float32)
+    if hasattr(bins, "shape") or isinstance(bins, (list, tuple)):
+        edges = _mx(bins).astype(mx.float32)
+        if edges.ndim != 1 or edges.shape[0] < 2:
+            return _raise("histogram edges")
+    else:
+        n = int(bins)
+        if n <= 0:
+            return _raise("histogram bins")
+        if range is not None:
+            lo, hi = float(range[0]), float(range[1])
+        else:
+            lo = mx.min(mx.where(mx.isfinite(a), a, mx.array(np.inf, dtype=mx.float32)))
+            hi = mx.max(mx.where(mx.isfinite(a), a, mx.array(-np.inf, dtype=mx.float32)))
+        if not (float(lo) < float(hi)):
+            return _raise("histogram range")
+        # torch builds the edges through linspace; construct them in double
+        # and cast so the boundary values land in the same bins.
+        edges = mx.array(np.linspace(float(lo), float(hi), n + 1).astype(np.float32))
+    if mx.any(edges[1:] < edges[:-1]):
+        return _raise("histogram edge order")
+    valid = (a >= edges[0]) & (a <= edges[-1])
+    data = mx.where(valid, a, mx.array(np.inf, dtype=mx.float32))
+    s = mx.sort(data)
+    pos = mx.searchsorted(s, edges)
+    pos = mx.concatenate([pos[:-1], mx.array([int(mx.sum(valid.astype(mx.int32)))])])
+    if weight is not None:
+        w = mx.flatten(_mx(weight)).astype(mx.float32)
+        if w.shape[0] != a.shape[0]:
+            return _raise("histogram weight shape")
+        ws = mx.concatenate([mx.zeros(1), mx.cumsum(w[mx.argsort(data)])])
+        hist = (ws[pos[1:]] - ws[pos[:-1]]).astype(mx.float32)
+    else:
+        hist = (pos[1:] - pos[:-1]).astype(mx.float32)
+    if density:
+        hist = hist.astype(mx.float32) / (mx.sum(hist.astype(mx.float32)) * (edges[1:] - edges[:-1]))
+    return (hist, edges)
+
 def _xlogy(a, b):
     # aten.xlogy(self, other): NaN in either operand -> NaN first (the aten
     # kernel checks isnan before the zero rule), then self == 0 -> 0, which
@@ -2225,6 +2299,10 @@ _FUNC_SPECS = {
     "scatter_add": lambda a, dim, i, src: _scatter(a, dim, i, src, add=True),
     "scatter_add_": lambda a, dim, i, src: _scatter(a, dim, i, src, add=True),
     "take": _take,
+    # the histogram family (calibration), PT-HIST-a: mx has no bincount,
+    # so both lower through sort + searchsorted bin boundaries.
+    "histc": _histc,
+    "histogram": _histogram,
     # the diag/trace index family + elementwise residue (Q-65 slot).
     "diag": _diag,
     "diag_embed": _diag_embed,
