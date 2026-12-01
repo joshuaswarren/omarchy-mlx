@@ -23163,7 +23163,7 @@ void InklingMessageGatePre::eval_gpu(
 }
 
 bool InklingMessageGatePost::use_fallback(Stream s) {
-  return !inkling_caps_ok(s, 6u, 256u, 1024u);
+  return !inkling_caps_ok(s, 6u, 256u, 3072u);
 }
 
 void InklingMessageGatePost::eval_gpu(
@@ -23225,7 +23225,7 @@ void InklingMessageGatePost::eval_gpu(
 
   std::array<omarchy::ComputeBinding, 6> bindings{
       binding(st), binding(wf), binding(wm), binding(h), binding(msg), binding(out)};
-  const uint32_t gx = checked_u32((D + 255u) / 256u, tag, out);
+  const uint32_t gx = checked_u32((D + 7u) / 8u, tag, out);
   encoder.dispatch_compute(
       omarchy::ComputeKernel::InklingMessageGatePostF32,
       bindings,
@@ -23388,7 +23388,7 @@ void InklingSwigluInterleaved::eval_gpu(
 }
 
 bool InklingMoeRouter::use_fallback(Stream s) {
-  return !inkling_caps_ok(s, 5u, 256u, 4096u);
+  return !inkling_caps_ok(s, 5u, 256u, 5120u);
 }
 
 void InklingMoeRouter::eval_gpu(

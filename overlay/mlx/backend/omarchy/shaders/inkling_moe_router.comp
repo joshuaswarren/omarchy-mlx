@@ -1,20 +1,16 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// Fused Inkling-2 TopKRouter (exact parity with TopKRouter.__call__):
+// Fused Inkling-2 TopKRouter (100% coalesced 8x32-lane reads over weight[E, D]):
 //   x:       (N, D) bf16     (binding 0, lhs_offset)
 //   weight:  (E, D) float32  (binding 1, rhs_offset, E <= 256)
 //   bias:    (E,)   float32  (binding 2, aux_offset)
 //   indices: (N, K) uint32   (binding 3, output_offset, K <= 16)
 //   weights: (N, K) float32  (binding 4, aux_size = element offset)
 //
-// Computes per token t:
-//   logits[e] = f32(x[t]) . weight[e]
-//   scores[e] = sigmoid(logits[e])
-//   biased[e] = scores[e] + bias[e]
-//   top-K indices by biased[e], weights[k] = scores[idx[k]] / (sum + eps) * route_scale.
-//
-// Grid = (N, 1, 1), local_size_x = 256. Tiles x in 512-element shared chunks.
+// Grid = (N, 1, 1), local_size_x = 256 (8 groups of 32 lanes).
+// Each 32-lane group reads weight[e, d] with unit stride along D across tiles
+// of s_x[512], reducing in shared memory (zero subgroup extensions required).
 
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
@@ -53,6 +49,7 @@ layout(push_constant) uniform Params {
 } params;
 
 shared float s_x[512];
+shared float s_red[8][32];
 shared float s_score[256];
 shared float s_biased[256];
 
@@ -70,9 +67,16 @@ void main() {
   uint D = params.matrix_n;
   uint K = params.matrix_k;
 
-  float acc = 0.0;
+  uint grp = tid >> 5u;
+  uint lane = tid & 31u;
   uint x_base = params.lhs_offset + t * D;
-  uint w_base = params.rhs_offset + tid * D;
+
+  // Up to 32 experts per 32-lane group (8 * 32 = 256 >= E)
+  float acc[32];
+  uint n_exp = (E + 7u) >> 3u;
+  for (uint i = 0u; i < n_exp; ++i) {
+    acc[i] = 0.0;
+  }
 
   for (uint d0 = 0u; d0 < D; d0 += 512u) {
     uint tile = min(512u, D - d0);
@@ -83,21 +87,37 @@ void main() {
       s_x[tid + 256u] = bf16_load(x_data.values[x_base + d0 + tid + 256u]);
     }
     barrier();
-    if (tid < E) {
-      uint wb = w_base + d0;
-      for (uint j = 0u; j < tile; ++j) {
-        acc = fma(s_x[j], w_data.values[wb + j], acc);
+    for (uint i = 0u; i < n_exp; ++i) {
+      uint e = grp + i * 8u;
+      if (e < E) {
+        uint wb = params.rhs_offset + e * D + d0;
+        float a = acc[i];
+        for (uint j = lane; j < tile; j += 32u) {
+          a = fma(s_x[j], w_data.values[wb + j], a);
+        }
+        acc[i] = a;
       }
     }
     barrier();
   }
 
-  if (tid < E) {
-    float sc = 1.0 / (1.0 + exp(-acc));
-    s_score[tid] = sc;
-    s_biased[tid] = sc + bias_data.values[params.aux_offset + tid];
+  for (uint i = 0u; i < n_exp; ++i) {
+    uint e = grp + i * 8u;
+    s_red[grp][lane] = acc[i];
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+      if (lane < stride) {
+        s_red[grp][lane] += s_red[grp][lane + stride];
+      }
+      barrier();
+    }
+    if (lane == 0u && e < E) {
+      float sc = 1.0 / (1.0 + exp(-s_red[grp][0]));
+      s_score[e] = sc;
+      s_biased[e] = sc + bias_data.values[params.aux_offset + e];
+    }
+    barrier();
   }
-  barrier();
 
   if (tid == 0u) {
     uint picked[16];

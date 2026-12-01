@@ -1711,7 +1711,7 @@ new file mode 100644
 index 00000000..90fb754
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/layers.py
-@@ -0,0 +1,1063 @@
+@@ -0,0 +1,1038 @@
 +# Copyright © 2026 Apple Inc.
 +
 +import math
@@ -2506,31 +2506,6 @@ index 00000000..90fb754
 +    def forward_norm(
 +        self, hidden_states: mx.array, message: mx.array, ln: nn.RMSNorm, dtype: mx.Dtype
 +    ) -> mx.array:
-+        if (
-+            dtype == mx.bfloat16
-+            and hidden_states.dtype == mx.float32
-+            and message.dtype == mx.float32
-+            and ln.weight is not None
-+            and ln.weight.dtype == mx.bfloat16
-+            and isinstance(self.forget_gate_proj, nn.Linear)
-+            and isinstance(self.message_gate_proj, nn.Linear)
-+            and self.forget_gate_proj.weight.dtype == mx.float32
-+            and self.message_gate_proj.weight.dtype == mx.float32
-+            and hasattr(mx.fast, "inkling_message_gate_pre")
-+            and hasattr(mx.fast, "inkling_message_gate_post_norm")
-+        ):
-+            states = mx.fast.inkling_message_gate_pre(hidden_states, message, 1e-6)
-+            states = self.down_proj(states)
-+            if states.dtype == mx.bfloat16:
-+                return mx.fast.inkling_message_gate_post_norm(
-+                    states,
-+                    self.forget_gate_proj.weight,
-+                    self.message_gate_proj.weight,
-+                    hidden_states,
-+                    message,
-+                    ln.weight,
-+                    ln.eps,
-+                )
 +        return _rms_norm_cast(ln, self(hidden_states, message, dtype), dtype)
 +
 +

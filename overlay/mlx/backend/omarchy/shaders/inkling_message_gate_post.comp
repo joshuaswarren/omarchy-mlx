@@ -1,7 +1,7 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// Fused Inkling-2 MessageGate post-projection:
+// Fused Inkling-2 MessageGate post-projection (288-WG coalesced across all GPU cores):
 //   states:   (N, R) bf16    (binding 0, lhs_offset, R <= 256)
 //   w_forget: (D, R) float32 (binding 1, rhs_offset)
 //   w_msg:    (D, R) float32 (binding 2, aux_offset)
@@ -14,7 +14,9 @@
 //   m = tanh(states_f32 @ w_msg.T)
 //   out = (1.0 - f) * h + m * msg
 //
-// Grid = (ceil(D / 256), N, 1), local_size_x = 256.
+// Grid = (ceil(D / 8), N, 1), local_size_x = 256 (8 groups of 32 lanes).
+// Each 32-lane group computes one output row d with 100% unit-stride coalesced
+// loads along R, reducing across 32 lanes in shared memory (zero subgroup ext).
 
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
@@ -54,13 +56,14 @@ layout(push_constant) uniform Params {
 } params;
 
 shared float s_states[256];
+shared float s_rf[8][32];
+shared float s_rm[8][32];
 
 float bf16_load(uint16_t raw) {
   return uintBitsToFloat(uint(raw) << 16u);
 }
 
 void main() {
-  uint d = gl_GlobalInvocationID.x;
   uint t = gl_WorkGroupID.y;
   uint tid = gl_LocalInvocationID.x;
   uint D = params.matrix_m;
@@ -74,22 +77,38 @@ void main() {
   }
   barrier();
 
-  if (d >= D) {
-    return;
-  }
+  uint grp = tid >> 5u;
+  uint lane = tid & 31u;
+  uint d = gl_WorkGroupID.x * 8u + grp;
 
-  uint wf_base = params.rhs_offset + d * R;
-  uint wm_base = params.aux_offset + d * R;
   float df = 0.0;
   float dm = 0.0;
-  for (uint r = 0u; r < R; ++r) {
-    float sv = s_states[r];
-    df = fma(sv, wf_data.values[wf_base + r], df);
-    dm = fma(sv, wm_data.values[wm_base + r], dm);
+  if (d < D) {
+    uint wf_base = params.rhs_offset + d * R;
+    uint wm_base = params.aux_offset + d * R;
+    for (uint r = lane; r < R; r += 32u) {
+      float sv = s_states[r];
+      df = fma(sv, wf_data.values[wf_base + r], df);
+      dm = fma(sv, wm_data.values[wm_base + r], dm);
+    }
   }
-  float f = tanh(df);
-  float m = tanh(dm);
-  float hv = h_data.values[params.shape[0] + t * D + d];
-  float mv = msg_data.values[params.shape[1] + t * D + d];
-  out_data.values[params.output_offset + t * D + d] = (1.0 - f) * hv + m * mv;
+  s_rf[grp][lane] = df;
+  s_rm[grp][lane] = dm;
+  barrier();
+
+  for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+    if (lane < stride) {
+      s_rf[grp][lane] += s_rf[grp][lane + stride];
+      s_rm[grp][lane] += s_rm[grp][lane + stride];
+    }
+    barrier();
+  }
+
+  if (lane == 0u && d < D) {
+    float f = tanh(s_rf[grp][0]);
+    float m = tanh(s_rm[grp][0]);
+    float hv = h_data.values[params.shape[0] + t * D + d];
+    float mv = msg_data.values[params.shape[1] + t * D + d];
+    out_data.values[params.output_offset + t * D + d] = (1.0 - f) * hv + m * mv;
+  }
 }
