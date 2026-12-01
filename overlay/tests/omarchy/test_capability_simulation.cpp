@@ -2083,6 +2083,15 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
       [&] { return matmul_bf16_fma_over_coopmat_part(g15g); }, false);
   env_bool("MLX_OMARCHY_SDPA_F16_NO_COOPMAT",
       [&] { return sdpa_decode_f16_without_coopmat_part(g15g, 512u); }, true);
+  env_bool("MLX_OMARCHY_SUBMIT_TIMESTAMPS",
+      [&] { return submission_timestamps_supported(g15g); }, true);
+  {
+    EnvScope scope("MLX_OMARCHY_SUBMIT_TIMESTAMPS");
+    // G18G is the one listed board: default off, =1 opts back in.
+    CHECK(!submission_timestamps_supported("Apple M6 (G18G B1)"));
+    setenv("MLX_OMARCHY_SUBMIT_TIMESTAMPS", "1", 1);
+    CHECK(submission_timestamps_supported("Apple M6 (G18G B1)"));
+  }
 
   // Numeric-table overrides: an explicit value wins on any part.
   auto env_num = [](const char* name, auto pred) {
