@@ -7877,11 +7877,7 @@ _FUNC_SPECS = {
     "nanmedian": _nanmedian,
     "nanmedian.dim": _nanmedian,
     "aminmax": _aminmax,
-    "isin": lambda elements, test_elements, **k: (
-        # torch.isin is flat membership: elements[..., None] vs the flattened
-        # test set, any() over the last axis (wB1's torch 2.4.0 check, Q-9).
-        (lambda e, t: (mx.expand_dims(e, -1) == mx.reshape(t, (-1,))).any(-1))(
-            _mx(elements), _mx(test_elements))),
+    "searchsorted": _searchsorted,
     "bucketize": _bucketize,
     "_unique": _unique,
     "_unique2": _unique2,

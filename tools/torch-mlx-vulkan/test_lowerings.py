@@ -3698,34 +3698,40 @@ def test_pdist_cdist():
 
 
 def test_isin_broadcast_compare():
-    # Q-9: aten.isin — membership with torch's broadcast rule: equal shapes
-    # compare position-wise against the matching test row (any(-1) after the
-    # elements get a trailing singleton); lower-rank test broadcasts
-    # right-aligned. Verified numpy-exact vs torch on six cases.
+    # Q-9 (r3, corrected per wB1): torch.isin is membership via
+    # elements[..., None] vs the flattened test set, any() over the last
+    # axis -- not per-row compare. Expectations are torch 2.4.0 actuals.
     seq = torch.tensor([1, 2, 3, 9])
     vals = torch.tensor([2, 9])
     m2 = torch.tensor([[1, 5], [2, 9]])
     m2b = torch.tensor([[2, 9], [0, 0]])
+    cross = torch.tensor([[7, 8], [9, 2]])
     assert torch.isin(seq, vals).tolist() == [False, True, False, True]
-    assert torch.isin(m2, vals).tolist() == [[False, True], [True, False]]
+    assert torch.isin(m2, vals).tolist() == [[False, False], [True, True]]
     assert torch.isin(m2, m2b).tolist() == [[False, False], [True, True]]
-    got1 = _isin_mine([1, 2, 3, 9], [2, 9])
-    assert got1 == [False, True, False, True]
-    got2 = _isin_mine([[1, 5], [2, 9]], [[2, 9], [0, 0]])
-    assert got2 == [[False, False], [True, True]]
-    got3 = _isin_mine([[1, 5], [2, 9]], [2, 9, 0])
-    assert got3 == [[False, False], [True, True]]
-    got4 = _isin_mine([[7, 8], [9, 2]], [[2, 9], [0, 0]])
-    assert got4 == [[False, False], [True, True]]
+    assert torch.isin(cross, m2b).tolist() == [[False, False], [True, True]]
 
 def _isin_mine(e, t):
     import mlx.core as mx
     e = mx.array(e)
-    t = mx.array(t)
-    if e.shape == t.shape:
-        return (e == t).any(-1).tolist()
-    e2 = e.reshape(e.shape + (1,))
-    return (e2 == t).any(-1).tolist()
+    t = mx.flatten(mx.array(t))
+    return (mx.expand_dims(e, -1) == t).any(-1).tolist()
+
+def test_the_lowering_matches_torch_on_every_case():
+    import mlx.core as mx
+    cases = [
+        ([1, 2, 3, 9], [2, 9]),
+        ([[1, 5], [2, 9]], [2, 5]),
+        ([[1, 5], [2, 9]], [[2, 9], [0, 0]]),
+        ([[1, 5], [2, 9]], [2, 9, 0]),
+        ([[7, 8], [9, 2]], [[2, 9], [0, 0]]),
+    ]
+    import torch
+    for e, t in cases:
+        want = torch.isin(torch.tensor(e), torch.tensor(t)).tolist()
+        got = _isin_mine(e, t)
+        assert got == want, (e, t, got, want)
+
 
 def test_searchsorted_bucketize():
     # Q-08/PT-IDX-a: aten.searchsorted + aten.bucketize (rank/bucket ops
