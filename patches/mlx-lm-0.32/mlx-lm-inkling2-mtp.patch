@@ -314,8 +314,14 @@ index 00000000..d187911
 +
 +    # -- draft -------------------------------------------------------------
 +
-+    def draft(self, anchor: int, anchor_pos: int) -> list[int]:
-+        """Propose ``gamma`` tokens after the anchor; returns the proposals."""
++    def draft(
++        self, anchor: int, anchor_pos: int, min_p: float | None = None
++    ) -> list[int]:
++        """Propose ``gamma`` tokens after the anchor; returns the proposals.
++
++        ``min_p`` (Ollama draftProposalMinP) restricts each proposal to
++        candidates within that fraction of the step's top probability;
++        None keeps the plain greedy argmax."""
 +        block = self.block_size
 +        anchor_embed = self._embed(mx.array([[anchor]]))
 +        mask_rows = mx.broadcast_to(
@@ -355,6 +361,13 @@ index 00000000..d187911
 +                logits = mx.tanh(logits / self._softcap) * self._softcap
 +            cols = mx.arange(logits.shape[-1])[None]
 +            logits = mx.where(cols < limit, logits, -mx.inf)
++            if min_p is not None:
++                top = mx.max(logits)
++                logits = mx.where(
++                    logits >= top + mx.log(mx.array(min_p, mx.float32)),
++                    logits,
++                    -mx.inf,
++                )
 +            prev = mx.argmax(logits, axis=-1).astype(mx.uint32)
 +            drafts.append(int(prev.item()))
 +        return drafts
