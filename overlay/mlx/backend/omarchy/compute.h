@@ -1601,6 +1601,10 @@ enum class ComputeKernel : uint16_t {
   InklingMessageGatePreDownBF16,
   InklingMoeRouterScoresSg32F32,
   InklingMoeRouterTopKF32,
+  DepthAttentionSg32F32,
+  InklingRmsNormCastSg32BF16,
+  GatherQmmTileFpF16,
+  GatherQmmTileFpBF16,
   Count,
 };
 

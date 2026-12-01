@@ -12,6 +12,9 @@
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#ifdef USE_SG32
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -43,7 +46,13 @@ layout(push_constant) uniform Params {
   uint out_strides[4];
 } params;
 
+#define S_X_CAP 3072u
+shared float s_x[S_X_CAP];
+#ifdef USE_SG32
+shared float s_sg[8];
+#else
 shared float s_red[256];
+#endif
 
 float bf16_load(uint16_t raw) {
   return uintBitsToFloat(uint(raw) << 16u);
@@ -66,13 +75,26 @@ void main() {
     return;
   }
 
+  bool use_smem = (D <= S_X_CAP);
   uint x_base = params.lhs_offset + t * D;
   float sum_sq = 0.0;
   for (uint d = tid; d < D; d += 256u) {
     float v = x_data.values[x_base + d];
+    if (use_smem) {
+      s_x[d] = v;
+    }
     sum_sq = fma(v, v, sum_sq);
   }
 
+#ifdef USE_SG32
+  float sg_s = subgroupAdd(sum_sq);
+  if ((tid & 31u) == 0u) {
+    s_sg[tid >> 5u] = sg_s;
+  }
+  barrier();
+  float total_sq = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3] +
+                   s_sg[4] + s_sg[5] + s_sg[6] + s_sg[7];
+#else
   s_red[tid] = sum_sq;
   barrier();
   for (uint stride = 128u; stride > 0u; stride >>= 1u) {
@@ -81,15 +103,27 @@ void main() {
     }
     barrier();
   }
+  float total_sq = s_red[0];
+#endif
 
-  float inv_rms = inversesqrt(s_red[0] / float(D) + params.alpha);
+  float inv_rms = inversesqrt(total_sq / float(D) + params.alpha);
   bool has_w = (params.flags & 1u) != 0u;
   uint o_base = params.output_offset + t * D;
-  for (uint d = tid; d < D; d += 256u) {
-    float y = x_data.values[x_base + d] * inv_rms;
-    if (has_w) {
-      y *= bf16_load(w_data.values[params.rhs_offset + d]);
+  if (use_smem) {
+    for (uint d = tid; d < D; d += 256u) {
+      float y = s_x[d] * inv_rms;
+      if (has_w) {
+        y *= bf16_load(w_data.values[params.rhs_offset + d]);
+      }
+      out_data.values[o_base + d] = bf16_store(y);
     }
-    out_data.values[o_base + d] = bf16_store(y);
+  } else {
+    for (uint d = tid; d < D; d += 256u) {
+      float y = x_data.values[x_base + d] * inv_rms;
+      if (has_w) {
+        y *= bf16_load(w_data.values[params.rhs_offset + d]);
+      }
+      out_data.values[o_base + d] = bf16_store(y);
+    }
   }
 }

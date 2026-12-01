@@ -44,25 +44,77 @@ void main() {
   uint o_base = params.output_offset + b * L * C + c;
   uint w_base = params.aux_offset + c * K;
 
-  float w_reg[16];
-  for (uint k = 0u; k < K; ++k) w_reg[k] = bf16_load(weight_data.values[w_base + k]);
-  uint16_t win_raw[16];
-  float win_f[16];
-  for (uint k = 0u; k < Km1; ++k) {
-    uint16_t sr = state_data.values[st_base + k * C];
-    win_raw[k] = sr;
-    win_f[k] = bf16_load(sr);
+  // Decode fast path (L == 1): zero local arrays, zero scratch-memory spill.
+  if (L == 1u) {
+    uint16_t xr = x_data.values[x_base];
+    float xv = bf16_load(xr);
+    float conv = 0.0;
+    for (uint k = 0u; k < Km1; ++k) {
+      uint16_t sr = state_data.values[st_base + k * C];
+      conv = fma(bf16_load(sr), bf16_load(weight_data.values[w_base + k]), conv);
+      if (k > 0u) {
+        new_state_data.values[nst_base + (k - 1u) * C] = sr;
+      }
+    }
+    conv = fma(xv, bf16_load(weight_data.values[w_base + Km1]), conv);
+    float conv_r = bf16_load(bf16_store(conv));
+    out_data.values[o_base] = bf16_store((conv_r + xv) * params.alpha);
+    if (Km1 > 0u) {
+      new_state_data.values[nst_base + (Km1 - 1u) * C] = xr;
+    }
+    return;
   }
+
+  // Register-only K == 4 path for multi-token verify/prefill (zero local arrays).
+  if (K == 4u) {
+    float w0 = bf16_load(weight_data.values[w_base]);
+    float w1 = bf16_load(weight_data.values[w_base + 1u]);
+    float w2 = bf16_load(weight_data.values[w_base + 2u]);
+    float w3 = bf16_load(weight_data.values[w_base + 3u]);
+    uint16_t r0 = state_data.values[st_base];
+    uint16_t r1 = state_data.values[st_base + C];
+    uint16_t r2 = state_data.values[st_base + 2u * C];
+    float f0 = bf16_load(r0);
+    float f1 = bf16_load(r1);
+    float f2 = bf16_load(r2);
+    for (uint l = 0u; l < L; ++l) {
+      uint16_t xr = x_data.values[x_base + l * C];
+      float xv = bf16_load(xr);
+      float conv = fma(f0, w0, 0.0);
+      conv = fma(f1, w1, conv);
+      conv = fma(f2, w2, conv);
+      conv = fma(xv, w3, conv);
+      float conv_r = bf16_load(bf16_store(conv));
+      out_data.values[o_base + l * C] = bf16_store((conv_r + xv) * params.alpha);
+      r0 = r1; f0 = f1;
+      r1 = r2; f1 = f2;
+      r2 = xr; f2 = xv;
+    }
+    new_state_data.values[nst_base] = r0;
+    new_state_data.values[nst_base + C] = r1;
+    new_state_data.values[nst_base + 2u * C] = r2;
+    return;
+  }
+
+  // General fallback for arbitrary K != 4 and L > 1 (direct window reads, no local arrays).
   for (uint l = 0u; l < L; ++l) {
     uint16_t xr = x_data.values[x_base + l * C];
     float xv = bf16_load(xr);
     float conv = 0.0;
-    for (uint k = 0u; k < Km1; ++k) conv = fma(win_f[k], w_reg[k], conv);
-    conv = fma(xv, w_reg[Km1], conv);
+    for (uint k = 0u; k < K; ++k) {
+      uint pos = l + k;
+      uint16_t wr = (pos < Km1)
+          ? state_data.values[st_base + pos * C]
+          : x_data.values[x_base + (pos - Km1) * C];
+      conv = fma(bf16_load(wr), bf16_load(weight_data.values[w_base + k]), conv);
+    }
     float conv_r = bf16_load(bf16_store(conv));
     out_data.values[o_base + l * C] = bf16_store((conv_r + xv) * params.alpha);
-    for (uint k = 0u; k + 1u < Km1; ++k) { win_raw[k] = win_raw[k + 1u]; win_f[k] = win_f[k + 1u]; }
-    if (Km1 > 0u) { win_raw[Km1 - 1u] = xr; win_f[Km1 - 1u] = xv; }
   }
-  for (uint k = 0u; k < Km1; ++k) new_state_data.values[nst_base + k * C] = win_raw[k];
+  for (uint k = 0u; k < Km1; ++k) {
+    uint pos = L + k;
+    new_state_data.values[nst_base + k * C] = (pos < Km1)
+        ? state_data.values[st_base + pos * C]
+        : x_data.values[x_base + (pos - Km1) * C];
+  }
 }
