@@ -203,6 +203,19 @@ def _strip_props(props, stripped):
     return out
 
 
+def _strip_raw(value):
+    # Apply the same identity strip list recursively to raw plist nodes
+    # before plistlib.dumps(), so binary OSData blobs for stripped keys
+    # never survive into the raw_text archive member as base64.
+    if isinstance(value, dict):
+        return {k: _strip_raw(v) for k, v in value.items()
+                if k != "IORegistryEntryChildren"
+                and not _is_stripped_key(str(k))}
+    if isinstance(value, list):
+        return [_strip_raw(v) for v in value]
+    return value
+
+
 def _spec_hex_list(value):
     # IOInterruptSpecifiers as hex, one entry per specifier (canonical
     # form: ["0x74030000"]). Non-bytes entries survive as text; the
@@ -748,7 +761,6 @@ MATCH_RE = re.compile(
 NEVER_DUMP = {"chosen", "ramdisk", "diags"}
 iodt = None
 raw_nodes = []
-parent_cells = {}
 try:
     iodt = _plist_argv_output(
         ["ioreg", "-a", "-p", "IODeviceTree", "-l"], timeout=120)
@@ -766,15 +778,15 @@ try:
             path = parent + "/" + (name or "?")
             if isinstance(kids, list):
                 stack.append((kids, path))
-            if parent == "/arm-io" or parent == "/":
+            if name == "arm-io" and out["arm_io"] is None:
                 cells = {k: _full_value(node.get(k), out["truncated"])
                          for k in ("ranges", "#address-cells",
                                    "#size-cells") if node.get(k) is not None}
                 if cells:
-                    parent_cells[parent] = cells
+                    out["arm_io"] = cells
             if not name or name.lower() in NEVER_DUMP:
                 continue
-            hit = bool(MATCH_RE.search(name))
+            hit = name.lower() == "pmgr" or bool(MATCH_RE.search(name))
             if not hit:
                 for key in ("compatible", "device_type", "role"):
                     v = node.get(key)
@@ -800,9 +812,7 @@ try:
                 "path": path[:256], "name": name,
                 "compatible": _compatible(node), "props": props,
             })
-            raw_nodes.append({k: v for k, v in node.items()
-                              if k != "IORegistryEntryChildren"})
-    out["arm_io"] = parent_cells.get("/arm-io")
+            raw_nodes.append(_strip_raw(node))
     if len(raw_nodes) > 24:
         raw_nodes = raw_nodes[:24]
 except Exception as exc:
@@ -820,7 +830,10 @@ try:
             kids = node.get("IORegistryEntryChildren")
             if isinstance(kids, list):
                 stack.append((kids, parent + "/" + (name or "?")))
-            if name and name.startswith("aic") and out["aic"] is None:
+            if name and name.startswith("aic") and (
+                    out["aic"] is None
+                    or (name == "aic"
+                        and not out["aic"]["path"].endswith("/aic"))):
                 props = {key: _full_value(node[key], out["truncated"])
                          for key in sorted(node.keys())
                          if key != "IORegistryEntryChildren"}
