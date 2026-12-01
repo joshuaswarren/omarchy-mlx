@@ -20,11 +20,12 @@ The script only edits the text between marker comments:
 Every other line of either file is left alone. The script never edits
 prose; it only fills the marked region.
 
-README.md has no bench-main marker pair until someone adds one, and the script
-never inserts into the hand-written table. When a filler-off row exists and the
-pair is missing, the script exits non-zero before it writes any file and says
-what to do: add the BEGIN and END bench-main pair inside "## How close to macOS"
-around the table to be generated, then rerun.
+README.md has no bench-main marker pair while its parity card stays
+hand-written. When filler-off rows exist but the pair is missing, the README
+region is skipped with a stderr note and the benchmarks tables still
+regenerate. To let the script own the README region again, add the BEGIN and
+END bench-main pair inside "## How close to macOS" around the table to
+generate, then rerun.
 
 Row policy (review fixes):
   - No ANE / Parakeet encoder rows in these GPU tables.
@@ -45,6 +46,7 @@ import errno
 import io
 import math
 import os
+import sys
 from pathlib import Path
 import secrets
 import stat
@@ -74,14 +76,21 @@ DROP_FLAG = "decode inside the unexplained 13-inch drop (governor note in BENCHM
 # wheel and the same installed driver, not the v3 ICD.
 STAGED_WHEEL = "18059c80"
 
-LEGEND = (
-    "_A cell shows Linux tokens per second, or Linux / macOS = share where "
-    "both sides produce identical tokens. P is the default direct route. V is "
-    "the staged route on the same wheel and driver. P/V = P over V (decode / "
-    "prefill). Control spread = spread of the V arm. Governor: the CPU governor, "
-    "with the ANE filler off or on._"
-)
-LEGEND_LINUX_ONLY = LEGEND[:-1] + " No macOS denominator: Linux-only rows._"
+def legend_for(body_rows: list[dict], has_pv: bool) -> str:
+    parts = [
+        "_A cell shows Linux tokens per second, or Linux / macOS = share where "
+        "both sides produce identical tokens. "
+    ]
+    if has_pv:
+        parts.append(
+            "P is the default direct route. V is the staged route on the same "
+            "wheel and driver. P/V = P over V (decode / prefill). Control "
+            "spread = spread of the V arm. "
+        )
+    parts.append("Governor: the CPU governor, with the ANE filler off or on.")
+    if not any(r.get("macos", "") for r in body_rows):
+        parts.append(" No macOS denominator: Linux-only rows.")
+    return "".join(parts) + "_"
 
 NUMERIC_COLUMNS = ("linux", "macos", "start_load_max", "control_spread_pct", "p_spread_pct",
                    "pv_decode", "pv_prefill")
@@ -766,7 +775,7 @@ def render_chip(chip_key: str, rows: list[dict]) -> str:
     if body_rows:
         lines.append(render_table(chip_key, body_rows, bench=True, has_pv=has_pv).rstrip("\n"))
         lines.append("")
-        lines.append(LEGEND_LINUX_ONLY if chip_key == "g14c" else LEGEND)
+        lines.append(legend_for(body_rows, has_pv))
     else:
         lines.append("_no sourced rows for this chip._")
     return "\n".join(lines) + "\n"
@@ -822,9 +831,13 @@ def main() -> int:
     pending = []
     if readme_rows(rows):
         rtext = _read_regular_text(args.readme, max_bytes=MAX_DOC_BYTES)
-        rnew = replace_region(rtext, README_KEY, render_readme_main(rows))
-        if rnew != rtext:
-            pending.append((args.readme, rnew))
+        if BEGIN.format(key=README_KEY) in rtext and END.format(key=README_KEY) in rtext:
+            rnew = replace_region(rtext, README_KEY, render_readme_main(rows))
+            if rnew != rtext:
+                pending.append((args.readme, rnew))
+        else:
+            print(f"note: {args.readme} has no {README_KEY} marker pair; the hand-written "
+                  "table stands and the region is skipped.", file=sys.stderr)
 
     bnew = btext
     for chip_key in chip_bodies:

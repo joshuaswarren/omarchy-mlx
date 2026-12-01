@@ -60,14 +60,14 @@ class GenReadmeTablesTests(unittest.TestCase):
         self.addCleanup(self._td.cleanup)
         self.tmp = self._td.name
 
-    def test_filler_off_row_without_markers_exits_non_zero_and_changes_no_file(self):
+    def test_filler_off_row_without_markers_skips_readme_and_updates_benchmarks(self):
         w = Workdir(self.tmp, OFF_ROW)
         r = w.run()
-        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("bench-main", r.stderr)
-        self.assertIn("## How close to macOS", r.stderr)
         self.assertEqual(w.read("README.md"), README)
-        self.assertEqual(w.read("BENCHMARKS.md"), BENCHMARKS)
+        self.assertIn("| gemma-4-26B-A4B |", w.read("BENCHMARKS.md"))
+        self.assertEqual(w.run("--check").returncode, 0)
 
     def test_header_only_rows_file_has_nothing_to_generate(self):
         w = Workdir(self.tmp, "")

@@ -1,3 +1,11 @@
 chip	model	metric	linux	macos	governor	driver_name	driver_commit	wheel_commit	runs	start_load_max	ane_busy	control_spread_pct	p_spread_pct	noisy	interleaved	date	caption	pv_decode	pv_prefill
-M1 Max (G13C)	gemma-4-26B-A4B	decode	17.17		performance (filler on)	package	69bde15340	18059c80	2		1	0.2	0.35	0	1	2026-10-13		1.296	
-M1 Max (G13C)	gemma-4-26B-A4B	prefill	176.03		performance (filler on)	package	69bde15340	18059c80	2		1	0.2		0	1	2026-10-13			
+M1 (G13G)	Qwen3-4B	decode	24.374	23.172	performance (filler on)	package	53ad9af196f5	d56f6af03f	25		1			0	0	2026-11-27			
+M1 (G13G)	Qwen3-4B	prefill	231.646	170.024	performance (filler on)	package	53ad9af196f5	d56f6af03f	25		1			0	0	2026-11-27			
+M1 (G13G)	Qwen3.8-2B	decode	52.310	49.062	performance (filler on)	package	53ad9af196f5	d56f6af03f	25		1			0	0	2026-11-27			
+M1 (G13G)	Qwen3.8-2B	prefill	517.584	347.333	performance (filler on)	package	53ad9af196f5	d56f6af03f	25		1			0	0	2026-11-27			
+M1 Max (G13C)	Qwen3-4B	decode	107.16	104.53	performance (filler off)	package	53ad9af196f5	3603d8b07	25		0			0	1	2026-11-27			
+M1 Max (G13C)	Qwen3-4B	prefill	894.77	660.26	performance (filler off)	package	53ad9af196f5	3603d8b07	25		0			0	0	2026-11-27			
+M1 Max (G13C)	Qwen3.5-9B	decode	63.47	57.77	performance (filler off)	package	53ad9af196f5	3603d8b07	25		0			0	0	2026-11-27			
+M1 Max (G13C)	Qwen3.5-9B	prefill	470.32	388.31	performance (filler off)	package	53ad9af196f5	3603d8b07	25		0			0	0	2026-11-27			
+M2 Max (G14C)	Qwen3.8-2B	decode	215.41	212.82	performance (filler on)	package	53ad9af196f5	3603d8b07	25		1			0	0	2026-11-27	preemption kernel option on		
+M2 Max (G14C)	Qwen3.8-2B	prefill	2282.75	1766.07	performance (filler on)	package	53ad9af196f5	3603d8b07	25		1			0	0	2026-11-27	preemption kernel option on		

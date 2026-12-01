@@ -252,11 +252,35 @@ The serve process raises `uclamp_min` in both arms of this measurement (see [ins
 <!-- BEGIN GENERATED: bench-chip:g13c -->
 ### 16-inch M1 Max (G13C)
 
-| Model | Decode | Prefill | Driver | Wheel | Runs | Governor | P/V | Control | Flags |
-|---|---|---|---|---|---|---|---|---|---|
-| gemma-4-26B-A4B | 17.17 | 176.03 | Honeykrisp (lab package) 69bde15340 | 18059c80 | n=2 | performance (filler on) | 1.296 / - | staged gather_qmm route, same wheel; control spread 0.2% | P spread 0.35% |
+| Model | Decode | Prefill | Driver | Wheel | Runs | Governor | Control | Flags |
+|---|---|---|---|---|---|---|---|---|
+| Qwen3-4B | 107.16 / 104.53 = 102.5% | 894.77 / 660.26 = 135.5% | Honeykrisp (lab package) 53ad9af196f5 | 3603d8b07 | n=25 | performance (filler off) | - |  |
+| Qwen3.5-9B | 63.47 / 57.77 = 109.9% | 470.32 / 388.31 = 121.1% | Honeykrisp (lab package) 53ad9af196f5 | 3603d8b07 | n=25 | performance (filler off) | - |  |
 
-_A cell shows Linux tokens per second, or Linux / macOS = share where both sides produce identical tokens. P is the default direct route. V is the staged route on the same wheel and driver. P/V = P over V (decode / prefill). Control spread = spread of the V arm. Governor: the CPU governor, with the ANE filler off or on._
+_A cell shows Linux tokens per second, or Linux / macOS = share where both sides produce identical tokens. Governor: the CPU governor, with the ANE filler off or on._
 <!-- END GENERATED: bench-chip:g13c -->
 
-The 16-inch M1 Max row above is backed by [receipts/2026-10-13-m1-max-gemma-26b-direct-gather-qmm](../receipts/2026-10-13-m1-max-gemma-26b-direct-gather-qmm/README.md): wheel, driver, kernel, model hashes, command, both arms, dispatch trace, thermal procedure and device reopen.
+The 16-inch M1 Max rows above are the 2026-11-27 parity cells on Mesa pin `53ad9af196f5`: 5 interleaved pairs, decode and prefill greedy SHAs matching macOS on every run.
+
+<!-- BEGIN GENERATED: bench-chip:g13g -->
+### 13-inch M1 (G13G)
+
+| Model | Decode | Prefill | Driver | Wheel | Runs | Governor | Control | Flags |
+|---|---|---|---|---|---|---|---|---|
+| Qwen3-4B | 24.374 / 23.172 = 105.2% | 231.646 / 170.024 = 136.2% | Honeykrisp (lab package) 53ad9af196f5 | d56f6af03f | n=25 | performance (filler on) | - |  |
+| Qwen3.8-2B | 52.310 / 49.062 = 106.6% | 517.584 / 347.333 = 149.0% | Honeykrisp (lab package) 53ad9af196f5 | d56f6af03f | n=25 | performance (filler on) | - |  |
+
+_A cell shows Linux tokens per second, or Linux / macOS = share where both sides produce identical tokens. Governor: the CPU governor, with the ANE filler off or on._
+<!-- END GENERATED: bench-chip:g13g -->
+
+<!-- BEGIN GENERATED: bench-chip:g14c -->
+### 14-inch M2 Max (G14C)
+
+_preemption kernel option on_
+
+| Model | Decode | Prefill | Driver | Wheel | Runs | Governor | Control | Flags |
+|---|---|---|---|---|---|---|---|---|
+| Qwen3.8-2B | 215.41 / 212.82 = 101.2% | 2282.75 / 1766.07 = 129.3% | Honeykrisp (lab package) 53ad9af196f5 | 3603d8b07 | n=25 | performance (filler on) | - |  |
+
+_A cell shows Linux tokens per second, or Linux / macOS = share where both sides produce identical tokens. Governor: the CPU governor, with the ANE filler off or on._
+<!-- END GENERATED: bench-chip:g14c -->
