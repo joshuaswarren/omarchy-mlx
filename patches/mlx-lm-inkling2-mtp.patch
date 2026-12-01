@@ -1,9 +1,9 @@
 diff --git a/mlx_lm/models/inkling2/mtp.py b/mlx_lm/models/inkling2/mtp.py
 new file mode 100644
-index 00000000..d187911
+index 00000000..2e78dee
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/mtp.py
-@@ -0,0 +1,493 @@
+@@ -0,0 +1,808 @@
 +# Copyright © 2026 Apple Inc.
 +
 +"""DSpark multi-token-prediction draft head for Inkling 2.
@@ -11,14 +11,16 @@ index 00000000..d187911
 +Loads the checkpoint's ``mtp.safetensors`` head and runs draft + verify:
 +the target exposes residual taps entering the loop visits in
 +``mtp_config.target_layer_ids``, the draft mixes them per layer into a
-+context prefix and proposes ``block_size - 1`` tokens left to right with a
-+Markov RNN head, and the target verifies the block in one pass.
++cached context KV ring and proposes up to ``block_size - 1`` tokens left
++to right with a Markov RNN head, and the target verifies the block in
++one pass.
 +"""
 +
 +from __future__ import annotations
 +
 +import json
 +import math
++import os
 +from dataclasses import dataclass
 +from pathlib import Path
 +from typing import Any, Generator, Optional, Tuple
@@ -31,6 +33,7 @@ index 00000000..d187911
 +
 +def _greedy_sampler(logprobs: mx.array) -> mx.array:
 +    return mx.argmax(logprobs, axis=-1)
++
 +
 +__all__ = [
 +    "Inkling2MTP",
@@ -84,8 +87,9 @@ index 00000000..d187911
 +    angles = positions.astype(mx.float32)[:, None] * freqs[None, :]
 +    cos = mx.cos(angles)[None, :, None]
 +    sin = mx.sin(angles)[None, :, None]
-+    x = x.astype(mx.float32)
-+    x1, x2 = x[..., :half], x[..., half:]
++    out_dtype = x.dtype
++    xf = x.astype(mx.float32)
++    x1, x2 = xf[..., :half], xf[..., half:]
 +    out = mx.concatenate(
 +        [
 +            x1 * cos - x2 * sin,
@@ -93,7 +97,19 @@ index 00000000..d187911
 +        ],
 +        axis=-1,
 +    )
-+    return out.astype(mx.bfloat16)
++    return out.astype(out_dtype)
++
++
++def _rope_contiguous(x_bhld: mx.array, start_pos: int, theta: float) -> mx.array:
++    """Fused NeoX RoPE for contiguous positions ``start_pos .. start_pos + L - 1``."""
++    return mx.fast.rope(
++        x_bhld,
++        dims=x_bhld.shape[-1],
++        traditional=False,
++        base=theta,
++        scale=1.0,
++        offset=int(start_pos),
++    )
 +
 +
 +class MTPAttention(nn.Module):
@@ -116,46 +132,86 @@ index 00000000..d187911
 +        self.k_norm = nn.RMSNorm(self.head_dim, eps=args.rms_norm_eps)
 +        self.k_norm_ctx = nn.RMSNorm(self.head_dim, eps=args.rms_norm_eps)
 +
++    def project_ctx(
++        self,
++        ctx: mx.array,
++        ctx_positions: mx.array | None = None,
++        *,
++        start_pos: int | None = None,
++    ) -> tuple[mx.array, mx.array]:
++        """Project context rows ``(C, H)`` into RoPE'd ``(1, nkv, C, hd)`` K, V."""
++        C = ctx.shape[0]
++        nkv, hd = self.num_kv_heads, self.head_dim
++        k_ctx = self.k_norm_ctx(self.k_proj_ctx(ctx).reshape(1, C, nkv, hd))
++        v_ctx = self.v_proj_ctx(ctx).reshape(1, C, nkv, hd).transpose(0, 2, 1, 3)
++        if start_pos is not None:
++            k_ctx = _rope_contiguous(
++                k_ctx.transpose(0, 2, 1, 3), start_pos, self.rope_theta
++            )
++        else:
++            k_ctx = _rope(k_ctx, ctx_positions, self.rope_theta).transpose(0, 2, 1, 3)
++        return k_ctx, v_ctx
++
 +    def __call__(
 +        self,
 +        x: mx.array,
-+        ctx: mx.array,
-+        ctx_positions: mx.array,
-+        blk_positions: mx.array,
++        ctx: mx.array | None = None,
++        ctx_positions: mx.array | None = None,
++        blk_positions: mx.array | None = None,
 +        window: int | None = None,
++        *,
++        cached_kv: tuple[mx.array, mx.array] | None = None,
++        mask: mx.array | None = None,
++        anchor_pos: int | None = None,
 +    ) -> mx.array:
-+        """``x`` (B, L, H) is the block; ``ctx`` (C, H) the context prefix."""
++        """``x`` (B, L, H) is the block; ``cached_kv`` or ``ctx`` is the context prefix."""
 +        B, L = x.shape[0], x.shape[1]
-+        C = ctx.shape[0]
 +        nh, nkv, hd = self.num_heads, self.num_kv_heads, self.head_dim
-+        q = self.q_norm(self.q_proj(x).reshape(B, L, nh, hd))
-+        k = self.k_norm(self.k_proj(x).reshape(B, L, nkv, hd))
-+        v = self.v_proj(x).reshape(B, L, nkv, hd)
-+        k_ctx = self.k_norm_ctx(self.k_proj_ctx(ctx).reshape(C, nkv, hd))
-+        v_ctx = self.v_proj_ctx(ctx).reshape(C, nkv, hd)
-+        q = _rope(q, blk_positions, self.rope_theta)
-+        k = _rope(k, blk_positions, self.rope_theta)
-+        k_ctx = _rope(k_ctx[None], ctx_positions, self.rope_theta)[0]
-+        keys = mx.concatenate([k_ctx[None], k], axis=1).transpose(0, 2, 1, 3)
-+        values = mx.concatenate([v_ctx[None], v], axis=1).transpose(0, 2, 1, 3)
-+        # Block row i attends all context plus block rows 0..i.
-+        allowed = mx.concatenate(
-+            [
-+                mx.ones((L, C), mx.bool_),
-+                mx.tril(mx.ones((L, L), mx.bool_)),
-+            ],
-+            axis=1,
-+        )
-+        if window is not None and self.local:
-+            ctx_rel = blk_positions[:, None] - ctx_positions[None, :]
-+            allowed[:, :C] &= (ctx_rel >= 0) & (ctx_rel < window)
-+        mask = mx.where(
-+            allowed[None, None],
-+            mx.array(0.0, x.dtype),
-+            mx.array(-mx.inf, x.dtype),
-+        )
++        q = self.q_norm(self.q_proj(x).reshape(B, L, nh, hd)).transpose(0, 2, 1, 3)
++        k = self.k_norm(self.k_proj(x).reshape(B, L, nkv, hd)).transpose(0, 2, 1, 3)
++        v = self.v_proj(x).reshape(B, L, nkv, hd).transpose(0, 2, 1, 3)
++        if anchor_pos is not None:
++            q = _rope_contiguous(q, anchor_pos, self.rope_theta)
++            k = _rope_contiguous(k, anchor_pos, self.rope_theta)
++        else:
++            q = _rope(q.transpose(0, 2, 1, 3), blk_positions, self.rope_theta).transpose(
++                0, 2, 1, 3
++            )
++            k = _rope(k.transpose(0, 2, 1, 3), blk_positions, self.rope_theta).transpose(
++                0, 2, 1, 3
++            )
++        if cached_kv is not None:
++            k_ctx, v_ctx = cached_kv
++            C = k_ctx.shape[2]
++        else:
++            k_ctx, v_ctx = self.project_ctx(ctx, ctx_positions)
++            C = ctx.shape[0]
++        if B > 1 and k_ctx.shape[0] == 1:
++            k_ctx = mx.broadcast_to(k_ctx, (B, nkv, C, hd))
++            v_ctx = mx.broadcast_to(v_ctx, (B, nkv, C, hd))
++        keys = mx.concatenate([k_ctx, k], axis=2)
++        values = mx.concatenate([v_ctx, v], axis=2)
++        if mask is None:
++            # Block row i attends all context plus block rows 0..i.
++            allowed = mx.concatenate(
++                [
++                    mx.ones((L, C), mx.bool_),
++                    mx.tril(mx.ones((L, L), mx.bool_)),
++                ],
++                axis=1,
++            )
++            if window is not None and self.local:
++                if blk_positions is None:
++                    blk_positions = anchor_pos + mx.arange(L, dtype=mx.int32)
++                ctx_rel = blk_positions[:, None] - ctx_positions[None, :]
++                allowed[:, :C] &= (ctx_rel >= 0) & (ctx_rel < window)
++            mask = mx.where(
++                allowed[None, None],
++                mx.array(0.0, x.dtype),
++                mx.array(-mx.inf, x.dtype),
++            )
 +        out = mx.fast.scaled_dot_product_attention(
-+            q.transpose(0, 2, 1, 3),
++            q,
 +            keys,
 +            values,
 +            scale=hd**-0.5,
@@ -189,9 +245,27 @@ index 00000000..d187911
 +        )
 +        self.dflare_norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
 +
-+    def __call__(self, x, ctx, ctx_positions, blk_positions, window):
++    def __call__(
++        self,
++        x,
++        ctx=None,
++        ctx_positions=None,
++        blk_positions=None,
++        window=None,
++        *,
++        cached_kv=None,
++        mask=None,
++        anchor_pos=None,
++    ):
 +        x = x + self.self_attn(
-+            self.input_layernorm(x), ctx, ctx_positions, blk_positions, window
++            self.input_layernorm(x),
++            ctx,
++            ctx_positions,
++            blk_positions,
++            window,
++            cached_kv=cached_kv,
++            mask=mask,
++            anchor_pos=anchor_pos,
 +        )
 +        return x + self.mlp(self.post_attention_layernorm(x))
 +
@@ -211,6 +285,32 @@ index 00000000..d187911
 +            [state, self.markov_w1(prev_token), hidden, f_rnn], axis=-1
 +        )
 +        gate, cand, out = mx.split(self.rnn_proj(z).astype(mx.float32), 3, axis=-1)
++        gate = mx.sigmoid(gate)
++        state = gate * state + (1.0 - gate) * mx.tanh(cand)
++        return state, mx.tanh(out)
++
++    def precompute_hf(
++        self, h: mx.array, f_rnn: mx.array
++    ) -> tuple[mx.array, mx.array]:
++        """Precompute ``h @ W_h.T + f_rnn @ W_f.T + bias`` once per draft block."""
++        r2 = 2 * self.markov_rank
++        hidden = f_rnn.shape[-1]
++        w = self.rnn_proj.weight
++        w_se = w[:, :r2]
++        w_h = w[:, r2 : r2 + hidden]
++        w_f = w[:, r2 + hidden :]
++        hf = (h.astype(w.dtype) @ w_h.T).astype(mx.float32)
++        f_term = (f_rnn.astype(w.dtype) @ w_f.T).astype(mx.float32)
++        if "bias" in self.rnn_proj:
++            f_term = f_term + self.rnn_proj.bias.astype(mx.float32)
++        return w_se.T, hf + f_term[:, None, :]
++
++    def step_precomputed(self, state, prev_token, w_se_t, hf_s):
++        z_se = mx.concatenate(
++            [state, self.markov_w1(prev_token).astype(mx.float32)], axis=-1
++        )
++        proj = (z_se.astype(w_se_t.dtype) @ w_se_t).astype(mx.float32) + hf_s
++        gate, cand, out = mx.split(proj, 3, axis=-1)
 +        gate = mx.sigmoid(gate)
 +        state = gate * state + (1.0 - gate) * mx.tanh(cand)
 +        return state, mx.tanh(out)
@@ -239,16 +339,28 @@ index 00000000..d187911
 +        self._fuse_alpha = None
 +        self._fold_weight = None
 +        self._fold_bias = None
++        self._fold_q = None
++        self._fold_mode = "bf16"
 +        self._lm_head = None
 +        self._embed = None
 +        self._mup = None
 +        self._softcap = None
 +        self._vocab_limit = None
-+        self._ctx_taps = None
++        self._ctx_k = None
++        self._ctx_v = None
 +        self._ctx_pos = None
++        self._ctx_len = 0
++        self._ctx_start_pos = None
 +        self._f_rnn = None
 +
-+    def attach(self, model, text_args):
++    def attach(
++        self,
++        model,
++        text_args,
++        *,
++        fold_dtype: str | None = None,
++        quant_bits: int | None = None,
++    ):
 +        """Bind the target's normed embedding and lm_head; fold the head."""
 +        language_model = model.model.language_model
 +        self._embed = language_model.embed
@@ -257,7 +369,10 @@ index 00000000..d187911
 +        self._softcap = text_args.final_logit_softcapping or None
 +        self._vocab_limit = text_args.unpadded_vocab_size
 +        self._fuse_alpha = mx.softmax(self.fuse_weight.astype(mx.float32), -1)
++
 +        head_w = self._lm_head_weight()
++        limit = self._vocab_limit or head_w.shape[0]
++        head_w = head_w[:limit]
 +        proj = self.markov_head.hidden_out.weight.astype(mx.float32)
 +        head_b = self.markov_head.hidden_out.bias.astype(mx.float32)
 +        fold_w, fold_b = [], []
@@ -265,11 +380,49 @@ index 00000000..d187911
 +            head = head_w[start : start + 8192]
 +            fold_w.append(head @ proj)
 +            fold_b.append(head @ head_b)
-+        self._fold_weight = mx.concatenate(fold_w)
-+        self._fold_bias = mx.concatenate(fold_b)
++        fw = mx.concatenate(fold_w)
++        fb = mx.concatenate(fold_b)
 +        if self._mup:
-+            self._fold_weight /= self._mup
-+            self._fold_bias /= self._mup
++            fw = fw / self._mup
++            fb = fb / self._mup
++
++        mode = (
++            fold_dtype
++            if fold_dtype is not None
++            else os.environ.get("MLX_OMARCHY_MTP_FOLD_DTYPE", "q4")
++        ).strip().lower()
++        rank = fw.shape[-1]
++        if mode in ("q8", "q4") and rank % 64 != 0:
++            mode = "bf16"
++        self._fold_bias = fb.astype(mx.float32)
++        self._fold_q = None
++        if mode == "f32":
++            self._fold_mode = "f32"
++            self._fold_weight = fw.astype(mx.float32)
++        elif mode == "q8":
++            self._fold_mode = "q8"
++            self._fold_weight = fw.astype(mx.bfloat16)
++            self._fold_q = mx.quantize(self._fold_weight, group_size=64, bits=8)
++        elif mode == "q4":
++            self._fold_mode = "q4"
++            self._fold_weight = fw.astype(mx.bfloat16)
++            self._fold_q = mx.quantize(self._fold_weight, group_size=64, bits=4)
++        else:
++            self._fold_mode = "bf16"
++            self._fold_weight = fw.astype(mx.bfloat16)
++
++        if quant_bits is None:
++            env_q = os.environ.get("MLX_OMARCHY_MTP_QUANT_BITS", "").strip()
++            quant_bits = int(env_q) if env_q in ("4", "8") else 0
++        if quant_bits in (4, 8) and self.args.hidden_size % 64 == 0:
++            for layer in self.layers:
++                nn.quantize(
++                    layer,
++                    group_size=64,
++                    bits=quant_bits,
++                    class_predicate=lambda _p, m: isinstance(m, nn.Linear)
++                    and m.weight.shape[-1] % 64 == 0,
++                )
 +
 +    def _lm_head_weight(self) -> mx.array:
 +        head = self._lm_head
@@ -287,21 +440,67 @@ index 00000000..d187911
 +    # -- context ring ------------------------------------------------------
 +
 +    def reset(self):
-+        self._ctx_taps = None
++        self._ctx_k = [None] * len(self.layers)
++        self._ctx_v = [None] * len(self.layers)
 +        self._ctx_pos = None
++        self._ctx_len = 0
++        self._ctx_start_pos = None
 +        self._f_rnn = None
 +
-+    def observe(self, taps: mx.array, positions: mx.array):
-+        """Append committed positions' tap vectors (rows, 4, H) to the ring."""
-+        if self._ctx_taps is None:
-+            self._ctx_taps, self._ctx_pos = taps, positions
-+        else:
-+            self._ctx_taps = mx.concatenate([self._ctx_taps, taps])
-+            self._ctx_pos = mx.concatenate([self._ctx_pos, positions])
++    def observe(
++        self,
++        taps: mx.array,
++        positions: mx.array,
++        *,
++        start_pos: int | None = None,
++    ):
++        """Append committed positions' tap vectors (rows, 4, H) to the KV ring."""
++        if self._ctx_k is None:
++            self.reset()
++        n = int(taps.shape[0])
++        if n == 0:
++            return
++        dtype = self.mask_embed.dtype
 +        window = self.args.sliding_window_size
-+        if self._ctx_pos.size > window:
-+            self._ctx_taps = self._ctx_taps[-window:]
++        eps = self.args.rms_norm_eps
++
++        for i, layer in enumerate(self.layers):
++            ctx = _mix_rmsnorm(
++                taps, self._fuse_alpha[i], layer.dflare_norm.weight, eps
++            ).astype(dtype)
++            k_new, v_new = layer.self_attn.project_ctx(
++                ctx, positions, start_pos=start_pos
++            )
++            if self._ctx_k[i] is None:
++                self._ctx_k[i] = k_new
++                self._ctx_v[i] = v_new
++            else:
++                self._ctx_k[i] = mx.concatenate([self._ctx_k[i], k_new], axis=2)
++                self._ctx_v[i] = mx.concatenate([self._ctx_v[i], v_new], axis=2)
++            if self._ctx_k[i].shape[2] > window:
++                self._ctx_k[i] = self._ctx_k[i][:, :, -window:, :]
++                self._ctx_v[i] = self._ctx_v[i][:, :, -window:, :]
++
++        if self._ctx_pos is None:
++            self._ctx_pos = positions
++            self._ctx_start_pos = start_pos
++        else:
++            self._ctx_pos = mx.concatenate([self._ctx_pos, positions])
++            if (
++                self._ctx_start_pos is None
++                or start_pos is None
++                or start_pos != self._ctx_start_pos + self._ctx_len
++            ):
++                self._ctx_start_pos = None
++        new_len = self._ctx_len + n
++        if new_len > window:
++            drop = new_len - window
 +            self._ctx_pos = self._ctx_pos[-window:]
++            if self._ctx_start_pos is not None:
++                self._ctx_start_pos += drop
++            self._ctx_len = window
++        else:
++            self._ctx_len = new_len
 +
 +    def stage_f_rnn(self, last_commit_taps: mx.array):
 +        """``last_commit_taps`` (4, H): the last committed row's features."""
@@ -314,50 +513,109 @@ index 00000000..d187911
 +
 +    # -- draft -------------------------------------------------------------
 +
-+    def draft(self, anchor: int, anchor_pos: int) -> list[int]:
-+        """Propose ``gamma`` tokens after the anchor; returns the proposals."""
-+        block = self.block_size
-+        anchor_embed = self._embed(mx.array([[anchor]]))
++    def _fold_delta(self, latent: mx.array) -> mx.array:
++        if self._fold_mode == "f32":
++            return latent @ self._fold_weight.T
++        if self._fold_mode == "bf16":
++            return (latent.astype(mx.bfloat16) @ self._fold_weight.T).astype(
++                mx.float32
++            )
++        bits = 8 if self._fold_mode == "q8" else 4
++        return mx.quantized_matmul(
++            latent.astype(mx.bfloat16),
++            *self._fold_q,
++            transpose=True,
++            group_size=64,
++            bits=bits,
++        ).astype(mx.float32)
++
++    def draft(
++        self,
++        anchor: int,
++        anchor_pos: int,
++        min_p: float | None = None,
++        num_draft: int | None = None,
++    ) -> list[int]:
++        """Propose up to ``gamma`` tokens after the anchor; returns the proposals.
++
++        ``min_p`` (Ollama draftProposalMinP) restricts each proposal to
++        candidates within that fraction of the step's top probability;
++        None keeps the plain greedy argmax.
++        """
++        gamma = self.gamma if num_draft is None else min(int(num_draft), self.gamma)
++        if gamma <= 0:
++            return []
++        block = gamma + 1
++        anchor_embed = self._embed(mx.array([[anchor]], dtype=mx.uint32))
 +        mask_rows = mx.broadcast_to(
 +            self.mask_embed[None, None], (1, block - 1, self.args.hidden_size)
 +        ).astype(anchor_embed.dtype)
 +        x = mx.concatenate([anchor_embed, mask_rows], axis=1)
-+        blk_positions = anchor_pos + mx.arange(block, dtype=mx.int32)
++
++        C = self._ctx_len
++        window = self.args.sliding_window_size
++        tril = mx.tril(mx.ones((block, block), mx.bool_))
++        global_allowed = mx.concatenate([mx.ones((block, C), mx.bool_), tril], axis=1)
++        zero = mx.array(0.0, x.dtype)
++        ninf = mx.array(-mx.inf, x.dtype)
++        global_mask = mx.where(global_allowed[None, None], zero, ninf)
++
++        need_local_clip = True
++        if self._ctx_start_pos is not None:
++            newest_blk_pos = anchor_pos + block - 1
++            need_local_clip = (newest_blk_pos - self._ctx_start_pos) >= window
++        if need_local_clip and any(layer.self_attn.local for layer in self.layers):
++            blk_pos = anchor_pos + mx.arange(block, dtype=mx.int32)
++            ctx_rel = blk_pos[:, None] - self._ctx_pos[None, :]
++            local_ctx = (ctx_rel >= 0) & (ctx_rel < window)
++            local_allowed = mx.concatenate([local_ctx, tril], axis=1)
++            local_mask = mx.where(local_allowed[None, None], zero, ninf)
++        else:
++            local_mask = global_mask
++
 +        for i, layer in enumerate(self.layers):
-+            ctx = _mix_rmsnorm(
-+                self._ctx_taps,
-+                self._fuse_alpha[i],
-+                layer.dflare_norm.weight,
-+                self.args.rms_norm_eps,
-+            ).astype(x.dtype)
++            mask = local_mask if layer.self_attn.local else global_mask
 +            x = layer(
 +                x,
-+                ctx,
-+                self._ctx_pos,
-+                blk_positions,
-+                self.args.sliding_window_size,
++                cached_kv=(self._ctx_k[i], self._ctx_v[i]),
++                mask=mask,
++                anchor_pos=anchor_pos,
 +            )
++
 +        h = self.norm(x)[:, 1:]
 +        if self._mup:
 +            h = h / self._mup
-+        base = self._lm_head(h).astype(mx.float32)
++        limit = self._vocab_limit or self._fold_bias.shape[0]
++        base = self._lm_head(h)[..., :limit].astype(mx.float32)
++
 +        state = mx.zeros((1, self.markov_head.markov_rank), mx.float32)
 +        f_rnn = self._f_rnn[None].astype(mx.float32)
-+        limit = self._vocab_limit or base.shape[-1]
 +        prev = mx.array([anchor], mx.uint32)
-+        drafts = []
-+        for s in range(self.gamma):
-+            state, latent = self.markov_head.step(
-+                state, prev, h[:, s].astype(mx.float32), f_rnn
-+            )
-+            logits = base[:, s] + latent @ self._fold_weight.T + self._fold_bias
-+            if self._softcap is not None:
-+                logits = mx.tanh(logits / self._softcap) * self._softcap
-+            cols = mx.arange(logits.shape[-1])[None]
-+            logits = mx.where(cols < limit, logits, -mx.inf)
++        log_min_p = mx.log(mx.array(min_p, mx.float32)) if min_p is not None else None
++        use_precomp = isinstance(self.markov_head.rnn_proj, nn.Linear)
++        if use_precomp:
++            w_se_t, hf_proj = self.markov_head.precompute_hf(h, f_rnn)
++        prevs = []
++        for s in range(gamma):
++            if use_precomp:
++                state, latent = self.markov_head.step_precomputed(
++                    state, prev, w_se_t, hf_proj[:, s]
++                )
++            else:
++                state, latent = self.markov_head.step(
++                    state, prev, h[:, s].astype(mx.float32), f_rnn
++                )
++            logits = base[:, s] + self._fold_delta(latent) + self._fold_bias
++            # tanh(x/c)*c is strictly monotonic for c > 0, so greedy argmax
++            # (min_p is None) is invariant without applying softcap.
++            if log_min_p is not None:
++                if self._softcap is not None:
++                    logits = mx.tanh(logits / self._softcap) * self._softcap
++                top = mx.max(logits)
++                logits = mx.where(logits >= top + log_min_p, logits, -mx.inf)
 +            prev = mx.argmax(logits, axis=-1).astype(mx.uint32)
-+            drafts.append(int(prev.item()))
-+        return drafts
++            prevs.append(prev)
++        return mx.concatenate(prevs, axis=0).tolist()
 +
 +
 +def _set_conv_capture(cache, on: bool):
@@ -381,6 +639,46 @@ index 00000000..d187911
 +            conv[i] = window[:, keep : keep + n_state]
 +
 +
++def _rewind_kv_cache(model_cache, rejected: int):
++    """Rewind both KVCache and RotatingKVCache by ``rejected`` uncommitted rows.
++
++    When RotatingKVCache has grown past ``max_size``, ``trim()`` alone leaves
++    ``_idx < offset`` without truncating ``keys``/``values``, which triggers a
++    ring rotation on the next ``_update_concat`` and places rejected rows at
++    the front of the window. Slicing off the rejected tail keeps strict
++    temporal order and leaves the cache clean for both verify and subsequent
++    plain decode calls.
++    """
++    if rejected <= 0:
++        return
++    for entry in model_cache:
++        kv = entry[0]
++        if (
++            hasattr(kv, "max_size")
++            and hasattr(kv, "_idx")
++            and kv.keys is not None
++            and kv.offset > kv.max_size
++        ):
++            kv.keys = kv.keys[..., :-rejected, :]
++            kv.values = kv.values[..., :-rejected, :]
++            kv.offset -= rejected
++            kv._idx = kv.keys.shape[2]
++        else:
++            kv.trim(rejected)
++
++
++def _call_draft(
++    mtp: Inkling2MTP,
++    anchor: int,
++    anchor_pos: int,
++    num_draft: int,
++    min_p: float | None,
++) -> list[int]:
++    if getattr(mtp.draft, "__func__", None) is Inkling2MTP.draft:
++        return mtp.draft(anchor, anchor_pos, min_p=min_p, num_draft=num_draft)
++    return mtp.draft(anchor, anchor_pos)[:num_draft]
++
++
 +def mtp_generate_step(
 +    prompt: mx.array,
 +    model,
@@ -391,6 +689,8 @@ index 00000000..d187911
 +    logits_processors=None,
 +    prompt_cache=None,
 +    prefill_step_size: int = 512,
++    draft_min_p: float | None = None,
++    num_draft_tokens: int | None = None,
 +    **kwargs,
 +) -> Generator[Tuple[mx.array, mx.array, bool], None, None]:
 +    """Draft + verify generator for an Inkling2 model with an MTP head.
@@ -401,13 +701,18 @@ index 00000000..d187911
 +    """
 +    mtp = model.mtp
 +    sampler = sampler or _greedy_sampler
-+    language_model = model.model.language_model
++    is_greedy = sampler is _greedy_sampler
 +    tap_visits = set(mtp.args.target_layer_ids[:-1])
++    max_draft = (
++        mtp.gamma
++        if num_draft_tokens is None
++        else max(1, min(int(num_draft_tokens), mtp.gamma))
++    )
 +
 +    y = prompt.astype(mx.uint32)
 +    model_cache = prompt_cache if prompt_cache is not None else model.make_cache()
 +
-+    ctx = mx.stream(stream) if stream is not None else mx.stream(mx.cpu)
++    ctx = mx.stream(stream) if stream is not None else mx.stream(mx.default_device())
 +    with ctx:
 +        mtp.reset()
 +        capture = {"tap_visits": tap_visits}
@@ -422,37 +727,49 @@ index 00000000..d187911
 +            return logits, taps
 +
 +        # Prefill the full prompt in chunks; taps of every committed position
-+        # go into the draft context ring (kept to the sliding window).
++        # go into the draft context KV ring (kept to the sliding window).
 +        rest = y
 +        pos0 = 0
 +        while rest.size:
 +            n = min(prefill_step_size, rest.size)
 +            logits, taps = _run(rest[:n])
-+            mtp.observe(taps, pos0 + mx.arange(n, dtype=mx.int32))
++            mtp.observe(
++                taps, pos0 + mx.arange(n, dtype=mx.int32), start_pos=pos0
++            )
 +            rest = rest[n:]
 +            pos0 += n
-+            mx.clear_cache()
-+        logprobs = logits[0, -1].astype(mx.float32)
-+        logprobs -= mx.logsumexp(logprobs, -1, keepdims=True)
-+        anchor, lp = sampler(logprobs[None])[0], logprobs
-+        anchor = int(anchor.item()) if hasattr(anchor, "item") else int(anchor)
++            if rest.size:
++                mx.eval([c.state for c in model_cache], mtp._ctx_k, mtp._ctx_v)
++                mx.clear_cache()
++
++        raw_last = logits[0, -1].astype(mx.float32)
++        logprobs = raw_last - mx.logsumexp(raw_last, -1, keepdims=True)
++        if is_greedy:
++            anchor = int(mx.argmax(logits[0, -1], axis=-1).item())
++        else:
++            anchor_arr = sampler(logprobs[None])[0]
++            anchor = int(anchor_arr.item()) if hasattr(anchor_arr, "item") else int(anchor_arr)
 +        mtp.stage_f_rnn(taps[-1])
-+        anchor_pos = y.size
-+        yield mx.array([anchor], mx.uint32), lp, False
++        anchor_pos = int(y.size)
++        yield mx.array([anchor], mx.uint32), logprobs, False
 +
 +        ntoks = 1
 +        try:
 +            while ntoks < max_tokens:
-+                num_draft = min(max_tokens - ntoks, mtp.gamma)
-+                drafts = mtp.draft(anchor, anchor_pos)[:num_draft]
++                num_draft = min(max_tokens - ntoks, max_draft)
++                drafts = _call_draft(mtp, anchor, anchor_pos, num_draft, draft_min_p)
++                num_draft = len(drafts)
 +                verify = mx.array([anchor] + drafts, mx.uint32)
 +                _set_conv_capture(model_cache, True)
 +                logits, taps = _run(verify)
 +                _set_conv_capture(model_cache, False)
 +                rows = num_draft + 1
-+                logprobs = logits[0, :rows].astype(mx.float32)
-+                logprobs -= mx.logsumexp(logprobs, -1, keepdims=True)
-+                toks = [int(sampler(r[None])[0].item()) for r in logprobs]
++                raw_rows = logits[0, :rows].astype(mx.float32)
++                logprobs = raw_rows - mx.logsumexp(raw_rows, -1, keepdims=True)
++                if is_greedy:
++                    toks = mx.argmax(logits[0, :rows], axis=-1).tolist()
++                else:
++                    toks = [int(sampler(r[None])[0].item()) for r in logprobs]
 +                n = 0
 +                while n < num_draft and toks[n] == drafts[n]:
 +                    yield mx.array([toks[n]], mx.uint32), logprobs[n], True
@@ -464,14 +781,12 @@ index 00000000..d187911
 +                    yield mx.array([toks[n]], mx.uint32), logprobs[n], False
 +                    ntoks += 1
 +                keep = n + 1
-+                # Rewind the uncommitted verify rows: trim KV per entry and
-+                # rebuild conv tails from the stashed windows.
-+                for entry in model_cache:
-+                    entry[0].trim(num_draft - n)
++                _rewind_kv_cache(model_cache, num_draft - n)
 +                _rewind_conv_states(model_cache, keep)
 +                mtp.observe(
 +                    taps[:keep],
 +                    anchor_pos + mx.arange(keep, dtype=mx.int32),
++                    start_pos=anchor_pos,
 +                )
 +                mtp.stage_f_rnn(taps[keep - 1])
 +                anchor, anchor_pos = toks[n], anchor_pos + keep
@@ -576,10 +891,49 @@ index eaf9e00..c015b15 100644
          logits = self.lm_head(hidden_states)
          if self.sharding_group is not None:
 diff --git a/mlx_lm/models/inkling2/layers.py b/mlx_lm/models/inkling2/layers.py
-index 90fb754..b593fc4 100644
+index 705573d..f63bac7 100644
 --- a/mlx_lm/models/inkling2/layers.py
 +++ b/mlx_lm/models/inkling2/layers.py
-@@ -838,6 +838,8 @@ class DecoderLayer(nn.Module):
+@@ -442,6 +442,38 @@
+                 sinks=sinks[0, 0].astype(query.dtype),
+             )
+             return attn_output.transpose(0, 2, 1, 3)
++        if B == 1 and 1 < L <= 16 and not self.training and bf16:
++            import os
++
++            if os.environ.get("MLX_OMARCHY_INKLING2_MTP_ROW_SDPA", "1") != "0":
++                # Per-row fused SDPA matches L == 1 online-softmax rounding
++                # bit-for-bit during speculative verification (L = 2..16).
++                R = position_bias.shape[-1]
++                Hq = query.shape[1]
++                qpos = query_positions.reshape(L, 1)
++                kpos = key_positions.reshape(1, S)
++                distance = qpos - kpos
++                idx = mx.broadcast_to(
++                    mx.clip(distance[:, None, :], 0, R - 1), (L, Hq, S)
++                )
++                bias = mx.take_along_axis(position_bias[0], idx, axis=-1)
++                bias = mx.where(distance[:, None, :] < R, bias, mx.zeros_like(bias))
++                visible = (distance >= 0) & (kpos >= 0)
++                if self.sliding_window:
++                    visible = visible & (distance < self.sliding_window)
++                mask = mx.where(visible[:, None, :], bias, -mx.inf).astype(query.dtype)
++                rows = [
++                    mx.fast.scaled_dot_product_attention(
++                        query[:, :, i : i + 1, :],
++                        key,
++                        value,
++                        scale=self.scaling,
++                        mask=mask[i][None, :, None, :],
++                        sinks=sinks[0, i].astype(query.dtype),
++                    )
++                    for i in range(L)
++                ]
++                return mx.concatenate(rows, axis=2).transpose(0, 2, 1, 3)
+ 
+         return _attention_reference(
+             query,
+@@ -838,6 +870,8 @@
          )
  
          if conv is not None:
