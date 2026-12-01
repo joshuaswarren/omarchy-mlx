@@ -3616,5 +3616,60 @@ class SubmitRefusesNoIdentity(unittest.TestCase):
         self.assertIn("public URL: http://r/y", out.getvalue())
 
 
+class MacosDartOptionsDecode(unittest.TestCase):
+    """macOS dart-options is a 4-byte host-endian OSData integer (e.g.
+    <25000000> on t6021 and t8132/J715). Decoding it with _text() turned
+    0x25 into ASCII '%'."""
+
+    def _helpers(self):
+        import collect_macos as cm
+        ns = {}
+        exec(cm.ANE_PROBE_HELPERS, ns)
+        return ns
+
+    def test_u32_hex_decodes_host_endian_osdata(self):
+        fn = self._helpers()["_u32_hex"]
+        self.assertEqual(fn(b"\x25\x00\x00\x00"), "0x25")
+        self.assertEqual(fn(b"\x00\x00\x00\x00"), "0x0")
+        self.assertEqual(fn(b"\x85\x01\x00\x00"), "0x185")
+        self.assertEqual(fn(b"\xab\xcd"), "0xabcd")
+        self.assertIsNone(fn(b""))
+        self.assertIsNone(fn(None))
+        self.assertEqual(fn(37), "0x25")
+        self.assertEqual(fn("0x25"), "0x25")
+        # Schema caps dart_options at 256 characters.
+        self.assertEqual(len(fn(b"\xff" * 200)), 256)
+
+    def test_ane_probe_code_emits_hex_dart_options_not_ascii(self):
+        import collect_macos as cm
+        import plistlib
+        import subprocess
+
+        ioservice = [{
+            "name": b"dart-ane\x00",
+            "compatible": b"dart,t8110\x00",
+            "AAPL,phandle": (327).to_bytes(4, "little"),
+            "dart-id": (25).to_bytes(4, "little"),
+            "dart-options": (0x25).to_bytes(4, "little"),
+        }]
+        ioservice_plist = plistlib.dumps(ioservice)
+
+        def fake_run(argv, capture_output=True, timeout=30):
+            if argv[:4] == ["ioreg", "-a", "-p", "IOService"]:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=ioservice_plist, stderr=b"")
+            return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=b"")
+
+        buf = io.StringIO()
+        with patch("subprocess.run", side_effect=fake_run), \
+                contextlib.redirect_stdout(buf):
+            exec(cm.ANE_PROBE_CODE, {})
+        data = json.loads(buf.getvalue())
+        self.assertEqual(len(data["dart_nodes"]), 1)
+        dart = data["dart_nodes"][0]
+        self.assertEqual(dart["dart_id"], 25)
+        self.assertEqual(dart["dart_options"], "0x25")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
