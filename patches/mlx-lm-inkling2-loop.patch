@@ -1717,7 +1717,7 @@ new file mode 100644
 index 00000000..90fb754
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/layers.py
-@@ -0,0 +1,1157 @@
+@@ -0,0 +1,1170 @@
 +# Copyright © 2026 Apple Inc.
 +
 +import math
@@ -1888,6 +1888,7 @@ index 00000000..90fb754
 +            conv_mask is None
 +            and conv_state is not None
 +            and 1 <= hidden_states.shape[1] <= 16
++            and conv_state.shape[1] == K - 1
 +            and hidden_states.dtype == mx.bfloat16
 +            and conv_state.dtype == mx.bfloat16
 +            and self.conv1d.weight.dtype == mx.bfloat16
@@ -1896,6 +1897,8 @@ index 00000000..90fb754
 +            out, new_state = mx.fast.inkling_short_conv(
 +                conv_state, hidden_states, self.conv1d.weight, 1.0 / math.sqrt(K + 1)
 +            )
++            if hidden_states.shape[1] > 1:
++                return out, mx.concatenate([conv_state, hidden_states], axis=1)
 +            return out, new_state
 +        residual = hidden_states.astype(mx.float32)
 +        window = _conv_input(hidden_states, conv_state, conv_mask, K)
@@ -1926,6 +1929,7 @@ index 00000000..90fb754
 +            conv_mask is None
 +            and conv_state is not None
 +            and 1 <= L <= 16
++            and conv_state.shape[1] == K - 1
 +            and hidden_states.dtype == mx.bfloat16
 +            and conv_state.dtype == mx.bfloat16
 +            and self.static_weight.dtype in (mx.bfloat16, mx.float32)
@@ -1941,6 +1945,8 @@ index 00000000..90fb754
 +                    H,
 +                    1.0 / math.sqrt(2 * K + 1),
 +                )
++                if L > 1:
++                    return out, mx.concatenate([conv_state, hidden_states], axis=1)
 +                return out, new_state
 +        dynamic_weights = self.weight_proj(dynamic_input).astype(mx.float32)
 +        dynamic_weights = dynamic_weights.reshape(B, L, H, 1, K)
@@ -2650,18 +2656,19 @@ index 00000000..90fb754
 +        )
 +        if (
 +            conv_mask is None
-+            and not mtp_cap
 +            and conv_states[2] is not None
 +            and 1 <= hidden_states.shape[1] <= 16
++            and conv_states[2].shape[1] == self.post_attention_convolution.kernel_size - 1
 +            and hidden_states.dtype == mx.bfloat16
 +            and conv_states[2].dtype == mx.bfloat16
 +            and block_residual.dtype == mx.bfloat16
 +            and self.post_attention_convolution.conv1d.weight.dtype == mx.bfloat16
 +            and hasattr(mx.fast, "inkling_post_attn_conv_norm")
 +        ):
++            prev_c2 = conv_states[2]
 +            residual, normed_states, conv_states[2] = (
 +                mx.fast.inkling_post_attn_conv_norm(
-+                    conv_states[2],
++                    prev_c2,
 +                    hidden_states,
 +                    self.post_attention_convolution.conv1d.weight,
 +                    block_residual,
@@ -2670,6 +2677,8 @@ index 00000000..90fb754
 +                    not self.is_block_boundary,
 +                )
 +            )
++            if mtp_cap or hidden_states.shape[1] > 1:
++                conv_states[2] = mx.concatenate([prev_c2, hidden_states], axis=1)
 +            if self.is_block_boundary:
 +                block = normed_residual[None]
 +                if block_states is None:
@@ -2716,9 +2725,9 @@ index 00000000..90fb754
 +        hidden_states = self.mlp(mlp_in)
 +        fused_mlp_out = (
 +            conv_mask is None
-+            and not mtp_cap
 +            and conv_states[3] is not None
 +            and 1 <= hidden_states.shape[1] <= 16
++            and conv_states[3].shape[1] == self.post_mlp_convolution.kernel_size - 1
 +            and hidden_states.dtype == mx.bfloat16
 +            and conv_states[3].dtype == mx.bfloat16
 +            and residual.dtype == mx.float32
@@ -2727,16 +2736,20 @@ index 00000000..90fb754
 +        )
 +        next_normed = None
 +        if fused_mlp_out:
++            prev_c3 = conv_states[3]
++            mlp_conv_in = hidden_states
 +            hidden_states, conv_states[3], next_normed = (
 +                mx.fast.inkling_post_mlp_conv_res(
-+                    conv_states[3],
-+                    hidden_states,
++                    prev_c3,
++                    mlp_conv_in,
 +                    self.post_mlp_convolution.conv1d.weight,
 +                    residual,
 +                    1.0 / math.sqrt(self.post_mlp_convolution.kernel_size + 1),
 +                    1e-6,
 +                )
 +            )
++            if mtp_cap or mlp_conv_in.shape[1] > 1:
++                conv_states[3] = mx.concatenate([prev_c3, mlp_conv_in], axis=1)
 +        else:
 +            hidden_states, conv_states[3] = self.post_mlp_convolution(
 +                hidden_states, conv_states[3], conv_mask
