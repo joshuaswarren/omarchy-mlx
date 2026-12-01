@@ -2825,14 +2825,37 @@ void dispatch_softmax(
   params.output_size = output_size;
   params.lhs_offset = checked_item_offset(src, src.size(), name, out);
   params.output_offset = checked_item_offset(out, out.size(), name, out);
+  std::optional<array> dense_sinks_in;
   std::optional<array> dense_sinks;
   if (sinks != nullptr) {
-    sinks = &ensure_dense(
-        *sinks, sinks->flags().row_contiguous, dense_sinks, encoder, s);
-    params.operation = 1u;
-    params.rhs_offset = checked_item_offset(*sinks, sinks->size(), name, out);
-    params.matrix_m = checked_u32(q_len, name, out);
-    params.matrix_n = checked_u32(sinks->size(), name, out);
+    if (sinks->ndim() == 2) {
+      // Per-query sinks have shape (q_len, heads); softmax rows are ordered
+      // (batch, heads, q_len, k_len), so transpose to contiguous (heads, q_len)
+      // and index with (row / 1) % (heads * q_len) = h * q_len + qi.
+      const array& s2d = ensure_dense(
+          *sinks, sinks->flags().row_contiguous, dense_sinks_in, encoder, s);
+      const int sq = s2d.shape(0);
+      const int sh = s2d.shape(1);
+      array sinks_t(Shape{sh, sq}, s2d.dtype(), nullptr, {});
+      sinks_t.copy_shared_buffer(
+          s2d,
+          Strides{1, sh},
+          array::Flags{true, false, true},
+          s2d.data_size(),
+          0);
+      sinks = &ensure_dense(sinks_t, false, dense_sinks, encoder, s);
+      params.operation = 1u;
+      params.rhs_offset = checked_item_offset(*sinks, sinks->size(), name, out);
+      params.matrix_m = 1u;
+      params.matrix_n = checked_u32(sinks->size(), name, out);
+    } else {
+      sinks = &ensure_dense(
+          *sinks, sinks->flags().row_contiguous, dense_sinks, encoder, s);
+      params.operation = 1u;
+      params.rhs_offset = checked_item_offset(*sinks, sinks->size(), name, out);
+      params.matrix_m = checked_u32(q_len, name, out);
+      params.matrix_n = checked_u32(sinks->size(), name, out);
+    }
   }
   if (causal) {
     params.flags = 1u;
@@ -20867,7 +20890,7 @@ void ScaledDotProductAttention::eval_gpu(
         (inputs.size() == 5) || (inputs.size() == 4 && !has_sinks_);
     if ((has_sinks_ || has_arr_mask) && online_env != 0 &&
         (decode_env == nullptr || std::strcmp(decode_env, "0") != 0) &&
-        !(do_causal_ && has_arr_mask) && !output_logsumexp_ &&
+        !(do_causal_ && (has_arr_mask || q_len > 1)) && !output_logsumexp_ &&
         encoder.device().compute().binding_limit() >= 6u &&
         q.dtype() == bfloat16 && k.dtype() == bfloat16 &&
         v.dtype() == bfloat16 && out.dtype() == bfloat16 &&

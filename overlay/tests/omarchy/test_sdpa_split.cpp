@@ -2022,5 +2022,68 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
       CHECK(max_diff(fused, ref) < 3e-2);
       if (fused_ready) CHECK(dc == 1u);
     }
+    // 1c. Causal multi-query (L=4) with sinks must preserve causal masking
+    // (must NOT route into non-causal online decode kernel).
+    {
+      const int Hq = 8, Hk = 4, L = 4, S = 12, D = 128;
+      array q = make_arr({1, Hq, L, D}, bfloat16, 0.5f);
+      array k = make_arr({1, Hk, S, D}, bfloat16, 0.5f);
+      array v = make_arr({1, Hk, S, D}, bfloat16, 0.5f);
+      array sinks = make_arr({L, Hq}, bfloat16, 1.5f);
+      const float scale = 1.0f / std::sqrt(float(D));
+
+      array out = fast::scaled_dot_product_attention(
+          q, k, v, scale, "causal", std::nullopt, sinks, false, stream);
+      out.eval();
+
+      // Compare against explicit causal additive mask + per-query sinks reference
+      std::vector<float> cm(L * S, 0.0f);
+      for (int qi = 0; qi < L; ++qi) {
+        int lim = S - L + qi;
+        for (int ki = 0; ki < S; ++ki) {
+          cm[qi * S + ki] = (ki <= lim) ? 0.0f : -1e9f;
+        }
+      }
+      array cm_arr = astype(array(cm.data(), Shape{1, 1, L, S}, float32), bfloat16, stream);
+      array ref = fast::scaled_dot_product_attention(
+          q, k, v, scale, "", cm_arr, sinks, false, stream);
+      ref.eval();
+      CHECK(max_diff(out, ref) < 3e-2);
+    }
+
+    // 1d. 2D per-query sinks (L, Hq) via composed GPU route (SDPA_ONLINE=0 and HD=64).
+    {
+      const int Hq = 4, Hk = 2, L = 4, S = 10, D = 64;
+      array q = make_arr({1, Hq, L, D}, bfloat16, 0.5f);
+      array k = make_arr({1, Hk, S, D}, bfloat16, 0.5f);
+      array v = make_arr({1, Hk, S, D}, bfloat16, 0.5f);
+      // Strongly distinct sinks per query row so mis-indexing fails immediately.
+      std::vector<float> sv(L * Hq);
+      for (int qi = 0; qi < L; ++qi) {
+        for (int h = 0; h < Hq; ++h) {
+          sv[qi * Hq + h] = (qi % 2 == 0) ? 4.0f : -4.0f;
+        }
+      }
+      array sinks = astype(array(sv.data(), Shape{L, Hq}, float32), bfloat16, stream);
+      const float scale = 1.0f / std::sqrt(float(D));
+
+      setenv("MLX_OMARCHY_SDPA_ONLINE", "0", 1);
+      array out = fast::scaled_dot_product_attention(
+          q, k, v, scale, "", std::nullopt, sinks, false, stream);
+      out.eval();
+      unsetenv("MLX_OMARCHY_SDPA_ONLINE");
+
+      // Compare each query row against 1D single-row SDPA
+      std::vector<array> rows;
+      for (int qi = 0; qi < L; ++qi) {
+        array q1 = slice(q, {0, 0, qi, 0}, {1, Hq, qi + 1, D}, stream);
+        array s1 = reshape(slice(sinks, {qi, 0}, {qi + 1, Hq}, stream), {Hq}, stream);
+        rows.push_back(fast::scaled_dot_product_attention(
+            q1, k, v, scale, "", std::nullopt, s1, false, stream));
+      }
+      array ref = concatenate(rows, 2, stream);
+      ref.eval();
+      CHECK(max_diff(out, ref) < 3e-2);
+    }
   }
 }
