@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "mlx/backend/gpu/device_info.h"
+#include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/trace.h"
@@ -1002,4 +1003,199 @@ TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and
     }
   }
   unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
+}
+
+TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 reference and composed route") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr VkSubgroupFeatureFlags kOnlineFeatures =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+  const bool online_ms_ready =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 1024u) &&
+      caps.max_compute_work_group_invocations >= 1024u &&
+      caps.max_compute_work_group_size[0] >= 1024u &&
+      caps.max_compute_shared_memory_size >= 16640u &&
+      (caps.subgroup_operations & kOnlineFeatures) == kOnlineFeatures &&
+      omarchy::device(0).compute().binding_limit() >= 6u;
+
+  auto ref_mask_sinks = [](const std::vector<float>& q,
+                           const std::vector<float>& k,
+                           const std::vector<float>& v,
+                           const std::vector<float>* mask,
+                           int mask_heads,
+                           const std::vector<float>* sinks,
+                           int heads,
+                           int kv_heads,
+                           int keys,
+                           int width,
+                           double scale) {
+    std::vector<double> out(static_cast<size_t>(heads) * width, 0.0);
+    const int group = heads / kv_heads;
+    for (int h = 0; h < heads; ++h) {
+      const int kvh = h / group;
+      const int mh = (mask_heads == 1) ? 0 : h;
+      std::vector<double> scores(keys);
+      double mx = -std::numeric_limits<double>::infinity();
+      for (int j = 0; j < keys; ++j) {
+        double mval = mask ? static_cast<double>((*mask)[static_cast<size_t>(mh) * keys + j]) : 0.0;
+        if (std::isinf(mval) && mval < 0.0) {
+          scores[j] = -std::numeric_limits<double>::infinity();
+          continue;
+        }
+        double dot = 0.0;
+        const float* kr = &k[(static_cast<size_t>(kvh) * keys + j) * width];
+        for (int d = 0; d < width; ++d) {
+          dot += static_cast<double>(q[static_cast<size_t>(h) * width + d]) * kr[d];
+        }
+        scores[j] = dot * scale + mval;
+        mx = std::max(mx, scores[j]);
+      }
+      double sink_val = -std::numeric_limits<double>::infinity();
+      if (sinks != nullptr) {
+        sink_val = static_cast<double>((*sinks)[h]);
+        mx = std::max(mx, sink_val);
+      }
+      double sum = (sinks != nullptr) ? std::exp(sink_val - mx) : 0.0;
+      std::vector<double> acc(width, 0.0);
+      for (int j = 0; j < keys; ++j) {
+        if (std::isinf(scores[j]) && scores[j] < 0.0) {
+          continue;
+        }
+        double p = std::exp(scores[j] - mx);
+        sum += p;
+        const float* vr = &v[(static_cast<size_t>(kvh) * keys + j) * width];
+        for (int d = 0; d < width; ++d) {
+          acc[d] += p * static_cast<double>(vr[d]);
+        }
+      }
+      for (int d = 0; d < width; ++d) {
+        out[static_cast<size_t>(h) * width + d] = acc[d] / sum;
+      }
+    }
+    return out;
+  };
+
+  struct Case {
+    int heads;
+    int kv_heads;
+    int keys;
+    bool use_mask;
+    bool broadcast_mask;
+    bool use_sinks;
+    bool causal_no_mask;
+    bool all_masked;
+  };
+  const std::vector<Case> cases{
+      {24, 8, 1,    true,  false, true,  false, false},
+      {24, 8, 15,   true,  false, true,  false, false},
+      {24, 8, 31,   true,  false, true,  false, false},
+      {24, 8, 32,   true,  false, true,  false, false},
+      {24, 8, 33,   true,  false, true,  false, false},
+      {24, 8, 256,  true,  false, true,  false, false},
+      {24, 8, 1024, true,  false, true,  false, false},
+      {24, 8, 2048, true,  false, true,  false, false},
+      {24, 8, 65,   false, false, true,  false, false},
+      {24, 8, 65,   false, false, true,  true,  false},
+      {24, 8, 65,   true,  false, false, false, false},
+      {24, 8, 65,   true,  true,  false, false, false},
+      {24, 8, 64,   true,  false, true,  false, true},
+  };
+  const int width = 128;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(width));
+
+  for (const Case& c : cases) {
+    Stream stream = gpu_stream();
+    Stored q = make_bf16(
+        pattern(static_cast<size_t>(c.heads) * width, 101 + c.keys, 1.0f),
+        Shape{1, c.heads, 1, width}, stream);
+    Stored k = make_bf16(
+        pattern(static_cast<size_t>(c.kv_heads) * c.keys * width, 203 + c.keys, 1.0f),
+        Shape{1, c.kv_heads, c.keys, width}, stream);
+    Stored v = make_bf16(
+        pattern(static_cast<size_t>(c.kv_heads) * c.keys * width, 307 + c.keys, 1.0f),
+        Shape{1, c.kv_heads, c.keys, width}, stream);
+
+    const int mask_heads = c.broadcast_mask ? 1 : c.heads;
+    std::optional<Stored> mask_st;
+    if (c.use_mask) {
+      std::vector<float> m_host =
+          pattern(static_cast<size_t>(mask_heads) * c.keys, 409 + c.keys, 2.0f);
+      for (int h = 0; h < mask_heads; ++h) {
+        for (int j = 0; j < c.keys; ++j) {
+          if (c.all_masked || (c.keys > 32 && j < c.keys / 4)) {
+            m_host[static_cast<size_t>(h) * c.keys + j] =
+                -std::numeric_limits<float>::infinity();
+          }
+        }
+      }
+      mask_st = make_bf16(m_host, Shape{1, mask_heads, 1, c.keys}, stream);
+    }
+    std::optional<Stored> sinks_st;
+    if (c.use_sinks) {
+      sinks_st = make_bf16(
+          pattern(static_cast<size_t>(c.heads), 509 + c.keys, 2.5f),
+          Shape{c.heads}, stream);
+    }
+
+    std::vector<double> ref = ref_mask_sinks(
+        q.values, k.values, v.values,
+        mask_st ? &mask_st->values : nullptr, mask_heads,
+        sinks_st ? &sinks_st->values : nullptr,
+        c.heads, c.kv_heads, c.keys, width, scale);
+
+    auto run_sdpa = [&](const char* online_flag) {
+      if (online_flag != nullptr) {
+        setenv("MLX_OMARCHY_SDPA_ONLINE", online_flag, 1);
+      } else {
+        unsetenv("MLX_OMARCHY_SDPA_ONLINE");
+      }
+      unsetenv("MLX_OMARCHY_SDPA_DECODE");
+      const uint64_t before = dispatches();
+      array out = fast::scaled_dot_product_attention(
+          q.x, k.x, v.x, scale,
+          c.causal_no_mask ? "causal" : "",
+          mask_st ? std::optional<array>(mask_st->x) : std::nullopt,
+          sinks_st ? std::optional<array>(sinks_st->x) : std::nullopt,
+          false,
+          stream);
+      out.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t launched = dispatches() - before;
+      const int64_t kid = omarchy::trace::counters().last_dispatched_kernel.load();
+      unsetenv("MLX_OMARCHY_SDPA_ONLINE");
+      return std::tuple{flat(out, stream), launched, kid};
+    };
+
+    auto [base_out, base_disp, base_kid] = run_sdpa("0");
+    auto [fast_out, fast_disp, fast_kid] = run_sdpa(nullptr);
+    (void)base_disp;
+    (void)base_kid;
+
+    double rounding = 0.0;
+    for (double r : ref) {
+      rounding = std::max(rounding, std::fabs(r) * std::ldexp(1.0, -8));
+    }
+    Errors e_base = error_against(base_out, ref);
+    Errors e_fast = error_against(fast_out, ref);
+    INFO("keys=" << c.keys << " mask=" << c.use_mask << " bcast=" << c.broadcast_mask
+         << " sinks=" << c.use_sinks << " all_masked=" << c.all_masked);
+    for (float x : fast_out) {
+      CHECK(std::isfinite(x));
+    }
+    if (c.all_masked) {
+      CHECK(e_fast.max == 0.0);
+    } else {
+      CHECK(e_fast.max <= e_base.max + 2.0 * rounding + 1e-6);
+      CHECK(e_fast.mean <= e_base.mean + 0.25 * rounding + 1e-7);
+      CHECK(e_fast.max <= 3.0 * rounding + 1e-5);
+    }
+    if (online_ms_ready) {
+      CHECK_EQ(fast_disp, 1u);
+      CHECK_EQ(fast_kid, static_cast<int64_t>(
+          omarchy::ComputeKernel::SdpaDecodeOnlineMaskSinksSg32BF16Hd128));
+    }
+  }
 }

@@ -1567,6 +1567,10 @@ enum class ComputeKernel : uint16_t {
   GatherQmmFpWordF32,
   GatherQmmFpWordF16,
   GatherQmmFpWordBF16,
+  // Single-dispatch online-softmax bf16 decode SDPA (HD=128, SUBGROUPS=32)
+  // with optional additive bf16 mask and/or attention sinks
+  // (sdpa_decode_online.comp -DSDPA_MASK_SINKS=1). Appended so earlier ids stay stable.
+  SdpaDecodeOnlineMaskSinksSg32BF16Hd128,
   Count,
 };
 

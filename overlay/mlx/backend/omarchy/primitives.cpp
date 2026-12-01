@@ -20853,6 +20853,104 @@ void ScaledDotProductAttention::eval_gpu(
         }
       }
     }
+    // Single-dispatch online-softmax bf16 decode route with additive bf16 mask
+    // and/or attention sinks (HD=128, batch 1, q_len 1, any GQA ratio including
+    // 24Q/8KV for Inkling-2-Mini). Engages across all k_len > 0 because neither
+    // the unmasked online route nor split-K accepts sinks or per-head additive
+    // masks; MLX_OMARCHY_SDPA_ONLINE=0 or MLX_OMARCHY_SDPA_DECODE=0 disables it.
+    const bool has_arr_mask =
+        (inputs.size() == 5) || (inputs.size() == 4 && !has_sinks_);
+    if ((has_sinks_ || has_arr_mask) && online_env != 0 &&
+        (decode_env == nullptr || std::strcmp(decode_env, "0") != 0) &&
+        !(do_causal_ && has_arr_mask) && !output_logsumexp_ &&
+        encoder.device().compute().binding_limit() >= 6u &&
+        q.dtype() == bfloat16 && k.dtype() == bfloat16 &&
+        v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
+        batch == 1 && q_len == 1 && head_dim == 128 && v_dim == 128 &&
+        k_len > 0 && kv_heads > 0 && heads % kv_heads == 0 &&
+        q.strides()[3] == 1 && k.strides()[3] == 1 && v.strides()[3] == 1 &&
+        k.strides()[1] % 4 == 0 && k.strides()[2] % 4 == 0 &&
+        v.strides()[1] % 4 == 0 && v.strides()[2] % 4 == 0) {
+      constexpr uint32_t kMsThreads = 1024u;
+      constexpr uint32_t kMsShared = 16640u;
+      constexpr VkSubgroupFeatureFlags kMsFeatures =
+          VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+          VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+      const bool ms_device_ready =
+          (decode_caps.subgroup_size == 32u ||
+           decode_caps.subgroup_size_32_admitted_max_wg >= kMsThreads) &&
+          decode_caps.max_compute_work_group_invocations >= kMsThreads &&
+          decode_caps.max_compute_work_group_size[0] >= kMsThreads &&
+          decode_caps.max_compute_shared_memory_size >= kMsShared &&
+          (decode_caps.subgroup_operations & kMsFeatures) == kMsFeatures;
+      const array* mask_arr = has_arr_mask ? &inputs.at(3) : nullptr;
+      const array* sinks_arr =
+          has_sinks_ ? &inputs.at(inputs.size() - 1) : nullptr;
+      const bool mask_ok = mask_arr == nullptr ||
+          (mask_arr->dtype() == bfloat16 && mask_arr->ndim() == 4 &&
+           mask_arr->shape(0) == 1 &&
+           (mask_arr->shape(1) == 1 || mask_arr->shape(1) == heads) &&
+           mask_arr->shape(2) == 1 && mask_arr->shape(3) == k_len &&
+           mask_arr->offset() >= 0 && (mask_arr->offset() % 2) == 0 &&
+           mask_arr->strides()[1] >= 0 && mask_arr->strides()[3] >= 0);
+      const bool sinks_ok = sinks_arr == nullptr ||
+          (sinks_arr->dtype() == bfloat16 && sinks_arr->ndim() == 1 &&
+           sinks_arr->shape(0) == heads &&
+           sinks_arr->offset() >= 0 && (sinks_arr->offset() % 2) == 0 &&
+           sinks_arr->strides()[0] >= 0);
+      if (ms_device_ready && mask_ok && sinks_ok) {
+        omarchy::abort_sdpa_online_rope(out, s);
+        omarchy::ComputeParams ms_params;
+        ms_params.rhs_offset = checked_item_offset(k, k.size(), tag, out);
+        ms_params.aux_offset = checked_item_offset(v, v.size(), tag, out);
+        if ((ms_params.rhs_offset % 4u) == 0u &&
+            (ms_params.aux_offset % 4u) == 0u) {
+          out.set_data(allocate_omarchy(out.nbytes()));
+          ms_params.count = checked_u32(out.size(), tag, out);
+          ms_params.matrix_m = checked_u32(heads, tag, out);
+          ms_params.matrix_n = checked_u32(kv_heads, tag, out);
+          ms_params.matrix_k = checked_u32(k_len, tag, out);
+          ms_params.alpha = scale_;
+          ms_params.lhs_offset = checked_item_offset(q, q.size(), tag, out);
+          ms_params.output_offset =
+              checked_item_offset(out, out.size(), tag, out);
+          ms_params.shape[0] = checked_u32(q.strides()[1], tag, out);
+          ms_params.shape[1] = checked_u32(k.strides()[1], tag, out);
+          ms_params.shape[2] = checked_u32(k.strides()[2], tag, out);
+          ms_params.in_strides[1] = checked_u32(v.strides()[1], tag, out);
+          ms_params.in_strides[2] = checked_u32(v.strides()[2], tag, out);
+          ms_params.out_strides[0] = checked_u32(out.strides()[1], tag, out);
+          ms_params.flags =
+              (mask_arr != nullptr ? 1u : 0u) |
+              (sinks_arr != nullptr ? 2u : 0u);
+          if (mask_arr != nullptr) {
+            ms_params.shape[3] = checked_u32(mask_arr->offset() / 2, tag, out);
+            ms_params.in_strides[0] = mask_arr->shape(1) == 1
+                ? 0u
+                : checked_u32(mask_arr->strides()[1], tag, out);
+            ms_params.in_strides[3] =
+                checked_u32(mask_arr->strides()[3], tag, out);
+          }
+          if (sinks_arr != nullptr) {
+            ms_params.aux_size = checked_u32(sinks_arr->offset() / 2, tag, out);
+            ms_params.dims = checked_u32(sinks_arr->strides()[0], tag, out);
+          }
+          std::array<omarchy::ComputeBinding, 6> ms_bindings{
+              binding(q),
+              binding(k),
+              binding(v),
+              binding(out),
+              mask_arr != nullptr ? binding(*mask_arr) : binding(q),
+              sinks_arr != nullptr ? binding(*sinks_arr) : binding(q)};
+          encoder.dispatch_compute(
+              omarchy::ComputeKernel::SdpaDecodeOnlineMaskSinksSg32BF16Hd128,
+              ms_bindings,
+              ms_params,
+              ms_params.matrix_m);
+          return;
+        }
+      }
+    }
   }
   // Split-K decode route (bf16, head width 128 or 256, one query token, batch 1): pass 1 per (key-value head, block of 128 keys) for the
   // query heads that share the key-value head, pass 2 per query head (sdpa_decode_split_p1.comp, sdpa_decode_split_p2.comp). The
