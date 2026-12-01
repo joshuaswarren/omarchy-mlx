@@ -1362,7 +1362,7 @@ TEST_CASE("dense f32 matmul matches host across coopmat-gated shapes") {
     bool gated;
   };
   const Case cases[] = {
-      {"cube8", 1, 8, 8, 8, true},
+      {"cube8", 1, 8, 8, 8, false},
       {"cube64", 1, 64, 64, 64, true},
       {"cube128", 1, 128, 128, 128, true},
       {"batched4x32", 4, 32, 32, 32, true},
@@ -9900,4 +9900,76 @@ TEST_CASE("single-row matvec sums 1..32 exactly through the subgroup reduction")
     INFO("row " << row);
     CHECK_EQ(got[row], 528.0f);
   }
+}
+
+TEST_CASE("f32 coopmat shape gate skips narrow shapes and keeps square shapes") {
+  // Pure helper boundary checks.
+  CHECK_FALSE(omarchy::matmul_f32_coopmat_admitted(1, 1));
+  CHECK_FALSE(omarchy::matmul_f32_coopmat_admitted(2, 1));
+  CHECK_FALSE(omarchy::matmul_f32_coopmat_admitted(8, 1));
+  CHECK_FALSE(omarchy::matmul_f32_coopmat_admitted(8, 2304));
+  CHECK_FALSE(omarchy::matmul_f32_coopmat_admitted(15, 16));
+  CHECK_FALSE(omarchy::matmul_f32_coopmat_admitted(16, 15));
+  CHECK_FALSE(omarchy::matmul_f32_coopmat_admitted(64, 1));
+  CHECK(omarchy::matmul_f32_coopmat_admitted(16, 16));
+  CHECK(omarchy::matmul_f32_coopmat_admitted(32, 16));
+  CHECK(omarchy::matmul_f32_coopmat_admitted(16, 32));
+  CHECK(omarchy::matmul_f32_coopmat_admitted(64, 64));
+
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  const bool coopmat_device = caps.cooperative_matrix_f32_8 &&
+      caps.subgroup_size == 32u && !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT");
+
+  auto check_case = [&](int m, int k, int n, bool expect_coopmat) {
+    std::vector<float> av(static_cast<size_t>(m) * k);
+    std::vector<float> bv(static_cast<size_t>(k) * n);
+    for (size_t i = 0; i < av.size(); ++i) {
+      av[i] = static_cast<float>((static_cast<int>(i) % 7) - 3);
+    }
+    for (size_t i = 0; i < bv.size(); ++i) {
+      bv[i] = static_cast<float>((static_cast<int>(i) % 5) - 2);
+    }
+    std::vector<float> expected = host_matmul(av, bv, 1, m, k, n);
+    array a(av.begin(), Shape{1, m, k}, float32);
+    array b(bv.begin(), Shape{1, k, n}, float32);
+    eval({a, b});
+    omarchy::get_command_encoder(stream).synchronize();
+    auto& trace = omarchy::trace::counters();
+    const auto before = trace.vk_compute_dispatches.load();
+    array out = matmul(a, b, stream);
+    eval(out);
+    omarchy::get_command_encoder(stream).synchronize();
+    CHECK_EQ(trace.vk_compute_dispatches.load() - before, 1u);
+    const auto dispatched = static_cast<omarchy::ComputeKernel>(
+        trace.last_dispatched_kernel.load());
+    INFO("m=" << m << " k=" << k << " n=" << n
+              << " coopmat_device=" << coopmat_device);
+    if (expect_coopmat && coopmat_device) {
+      CHECK((dispatched == omarchy::ComputeKernel::MatmulF32Coopmat ||
+             dispatched == omarchy::ComputeKernel::MatmulDirectF32Nn));
+    } else if (m >= 32 && n >= 16 &&
+               !omarchy::env_flag("MLX_OMARCHY_NO_MATMUL_RB_F32")) {
+      CHECK_EQ(dispatched, omarchy::ComputeKernel::MatmulRbF32);
+    } else {
+      CHECK_EQ(dispatched, omarchy::ComputeKernel::MatmulF32);
+    }
+    auto got = readback_f32(stream, out);
+    REQUIRE_EQ(got.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      CHECK_EQ(got[i], expected[i]);
+    }
+  };
+
+  // Skinny Inkling depth_attention shape and narrow-M / narrow-N edges stay off coopmat.
+  check_case(8, 2304, 1, false);
+  check_case(2, 2304, 1, false);
+  check_case(4, 16, 256, false);
+  check_case(32, 64, 1, false);
+  // Square/prefill shapes keep coopmat where it wins.
+  check_case(16, 16, 16, true);
+  check_case(64, 64, 64, true);
 }

@@ -1046,7 +1046,9 @@ void dispatch_matmul(
   constexpr uint32_t kMatmulCoopmatBf16SharedBytes =
       (32u * 16u + 16u * 32u) * sizeof(float);
   bool coopmat = !sdpa && coopmat_base && coopmat_alpha &&
-      (kernel == omarchy::ComputeKernel::MatmulF32 ||
+      ((kernel == omarchy::ComputeKernel::MatmulF32 &&
+        omarchy::matmul_f32_coopmat_admitted(
+            params.matrix_m, params.matrix_n)) ||
        (kernel == omarchy::ComputeKernel::MatmulBF16 && bf16_aligned &&
         (params.matrix_k % 8u) == 0u && params.matrix_m >= 32u &&
         kMatmulCoopmatBf16SharedBytes <= caps.max_compute_shared_memory_size));
@@ -1162,7 +1164,7 @@ void dispatch_matmul(
       omarchy::env_flag("MLX_OMARCHY_NO_MATMUL_RB_F32");
   const bool rb_f32 = !rb_f32_disabled && !sdpa && !coopmat &&
       dtype_kernel == omarchy::ComputeKernel::MatmulF32 &&
-      params.matrix_m >= 32u && !use_c;
+      params.matrix_m >= 32u && params.matrix_n >= 16u && !use_c;
   const bool rb = (dtype_kernel == omarchy::ComputeKernel::MatmulF16 &&
       params.matrix_m >= 32u && !use_c) || rb_f32;
   // Direct cooperative-matrix route (shaders/matmul_coopmat_direct.comp):

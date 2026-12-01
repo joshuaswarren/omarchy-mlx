@@ -2267,6 +2267,19 @@ inline bool greedy_word_preferred(const std::string& device_name) {
   return greedy_word_over_staged_part(device_name);
 }
 
+// Dense f32 cooperative-matrix tile (shaders/matmul_coopmat.comp, 32x32 output
+// tile as a 4x4 grid of 8x8 MMA accumulators): every k += 8 step stages a 32x8
+// A patch + 8x32 B patch and issues all 16 coopMatMulAdd instructions on one
+// 32-lane workgroup. When either M or N is smaller than 16 (e.g. skinny
+// decode shapes M=2..8, N=1, K=2304), >75%-99.8% of the 32x32 MMA tile is
+// masked out and small-M, N=1 dispatches collapse to grid=(1, 1, 1) on a
+// single GPU core (928 us on M1 Max / 1966 us on M5 Max). Require at least
+// 16 rows and 16 columns so coopmat keeps square/prefill GEMMs where it wins
+// while narrow shapes route to the 16x16 tiled kernel. Pure.
+inline constexpr bool matmul_f32_coopmat_admitted(uint32_t m, uint32_t n) {
+  return m >= 16u && n >= 16u;
+}
+
 // Dense bf16 matmul in the linear-layer orientation (row-major lhs, transposed rhs, alpha 1) where both the scalar-FMA kernel
 // (MatmulBf16Fma) and the bf16 cooperative-matrix tile (MatmulBF16Coopmat) qualify: the parts where the FMA kernel is the default,
 // because it was measured faster at the linear-layer shapes and in bf16 prefill:
