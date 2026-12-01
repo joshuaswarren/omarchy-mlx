@@ -1701,4 +1701,65 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
     CHECK(max_diff(fused[2], ref[2]) < 2e-2);
     if (fused_ready && dev.compute().binding_limit() >= 7u) CHECK(dc == 1u);
   }
+
+  // 16. inkling_rel_logits_mask (L=1 full + rotating sliding + L=4 verify)
+  {
+    struct RlmCase { int L, Hq, Dr, R, q_start, key_end, rot_idx, S, win; bool rot; };
+    const std::vector<RlmCase> cases{
+        {1, 24, 16, 1024, 69, 70, 0, 70, 0, false},
+        {1, 24, 16, 256, 300, 301, 73, 256, 256, true},
+        {4, 24, 16, 256, 100, 104, 0, 104, 256, false},
+    };
+    for (const auto& rc : cases) {
+      array rs = make_arr({rc.L, rc.Hq, rc.Dr}, bfloat16, 0.5f);
+      array pr = make_arr({rc.Dr, rc.R}, bfloat16, 0.5f);
+      setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+      array ref = fast::inkling_rel_logits_mask(
+          rs, pr, rc.q_start, rc.key_end, rc.rot_idx, rc.S, rc.win, rc.rot, stream);
+      ref.eval();
+      unsetenv("MLX_OMARCHY_INKLING_FUSE");
+
+      const uint64_t d0 = dispatches();
+      array fused = fast::inkling_rel_logits_mask(
+          rs, pr, rc.q_start, rc.key_end, rc.rot_idx, rc.S, rc.win, rc.rot, stream);
+      fused.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t dc = dispatches() - d0;
+
+      auto vr = flat(ref, stream);
+      auto vf = flat(fused, stream);
+      REQUIRE(vr.size() == vf.size());
+      double max_fin = 0.0;
+      for (size_t i = 0; i < vr.size(); ++i) {
+        if (std::isinf(vr[i])) {
+          CHECK(std::isinf(vf[i]));
+          CHECK(std::signbit(vf[i]) == std::signbit(vr[i]));
+        } else {
+          max_fin = std::max(max_fin, std::abs(double(vf[i]) - double(vr[i])));
+        }
+      }
+      CHECK(max_fin < 5e-2);
+      if (fused_ready) CHECK(dc == 1u);
+    }
+  }
+
+  // 17. inkling_message_gate_pre_down
+  {
+    array h = make_arr({1, 1, 2304}, float32);
+    array m = make_arr({1, 1, 2304}, float32);
+    array w = make_arr({64, 4608}, bfloat16, 0.1f);
+    setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+    array ref = fast::inkling_message_gate_pre_down(h, m, w, 1e-6f, stream);
+    ref.eval();
+    unsetenv("MLX_OMARCHY_INKLING_FUSE");
+
+    const uint64_t d0 = dispatches();
+    array fused = fast::inkling_message_gate_pre_down(h, m, w, 1e-6f, stream);
+    fused.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint64_t dc = dispatches() - d0;
+
+    CHECK(max_diff(fused, ref) < 8e-2);
+    if (fused_ready) CHECK(dc == 1u);
+  }
 }

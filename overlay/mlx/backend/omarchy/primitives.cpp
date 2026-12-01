@@ -23974,6 +23974,107 @@ void InklingPostMlpConvRes::eval_gpu(
       1u);
 }
 
+bool InklingRelLogitsMask::use_fallback(Stream s) {
+  return !inkling_caps_ok(s, 3u, 256u, 0u);
+}
+
+void InklingRelLogitsMask::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const array& rs_in = inputs.at(0);
+  const array& pr_in = inputs.at(1);
+  array& out = outputs.at(0);
+  const size_t L = static_cast<size_t>(rs_in.shape(0));
+  const size_t Hq = static_cast<size_t>(rs_in.shape(1));
+  const size_t Dr = static_cast<size_t>(rs_in.shape(2));
+  const size_t R = static_cast<size_t>(pr_in.shape(1));
+  const size_t S = static_cast<size_t>(num_keys_);
+  out.set_data(allocate_omarchy(out.nbytes()));
+  const size_t total = Hq * L * S;
+  if (total == 0) {
+    return;
+  }
+  std::optional<array> rs_m, pr_m;
+  if (!rs_in.flags().row_contiguous) rs_m = materialize_batched_matrix(rs_in, tag, out, s);
+  if (!pr_in.flags().row_contiguous) pr_m = materialize_batched_matrix(pr_in, tag, out, s);
+  const array& rs = rs_m ? *rs_m : rs_in;
+  const array& pr = pr_m ? *pr_m : pr_in;
+
+  omarchy::ComputeParams params;
+  params.count = checked_u32(total, tag, out);
+  params.aux_size = checked_u32(L, tag, out);
+  params.aux_offset = checked_u32(Dr, tag, out);
+  params.matrix_m = checked_u32(Hq, tag, out);
+  params.matrix_n = checked_u32(S, tag, out);
+  params.matrix_k = checked_u32(R, tag, out);
+  params.flags = is_rotating_ ? 1u : 0u;
+  params.shape[0] = static_cast<uint32_t>(q_start_);
+  params.shape[1] = static_cast<uint32_t>(key_end_);
+  params.shape[2] = static_cast<uint32_t>(rot_idx_);
+  params.shape[3] = static_cast<uint32_t>(sliding_window_);
+  params.lhs_offset = checked_item_offset(rs, rs.size(), tag, out);
+  params.rhs_offset = checked_item_offset(pr, pr.size(), tag, out);
+  params.output_offset = checked_item_offset(out, out.size(), tag, out);
+
+  std::array<omarchy::ComputeBinding, 3> bindings{binding(rs), binding(pr), binding(out)};
+  const uint32_t gx = checked_u32((total + 255u) / 256u, tag, out);
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::InklingRelLogitsMaskBF16, bindings, params, gx, 1u, 1u);
+}
+
+bool InklingMessageGatePreDown::use_fallback(Stream s) {
+  return !inkling_caps_ok(s, 4u, 256u, 2048u);
+}
+
+void InklingMessageGatePreDown::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const array& h_in = inputs.at(0);
+  const array& msg_in = inputs.at(1);
+  const array& w_in = inputs.at(2);
+  array& out = outputs.at(0);
+  const size_t D = static_cast<size_t>(h_in.shape(-1));
+  const size_t R = static_cast<size_t>(w_in.shape(0));
+  const size_t N = D > 0 ? h_in.size() / D : 0;
+  out.set_data(allocate_omarchy(out.nbytes()));
+  if (out.size() == 0 || N == 0) {
+    return;
+  }
+  std::optional<array> h_m, m_m, w_m;
+  if (!h_in.flags().row_contiguous) h_m = materialize_batched_matrix(h_in, tag, out, s);
+  if (!msg_in.flags().row_contiguous) m_m = materialize_batched_matrix(msg_in, tag, out, s);
+  if (!w_in.flags().row_contiguous) w_m = materialize_batched_matrix(w_in, tag, out, s);
+  const array& hv = h_m ? *h_m : h_in;
+  const array& mv = m_m ? *m_m : msg_in;
+  const array& wv = w_m ? *w_m : w_in;
+
+  omarchy::ComputeParams params;
+  params.count = checked_u32(N, tag, out);
+  params.matrix_m = checked_u32(R, tag, out);
+  params.matrix_n = checked_u32(D, tag, out);
+  params.alpha = eps_;
+  params.lhs_offset = checked_item_offset(hv, hv.size(), tag, out);
+  params.rhs_offset = checked_item_offset(mv, mv.size(), tag, out);
+  params.aux_offset = checked_item_offset(wv, wv.size(), tag, out);
+  params.output_offset = checked_item_offset(out, out.size(), tag, out);
+
+  std::array<omarchy::ComputeBinding, 4> bindings{
+      binding(hv), binding(mv), binding(wv), binding(out)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::InklingMessageGatePreDownBF16,
+      bindings,
+      params,
+      checked_u32(R, tag, out),
+      checked_u32(N, tag, out),
+      1u);
+}
+
 
 } // namespace fast
 

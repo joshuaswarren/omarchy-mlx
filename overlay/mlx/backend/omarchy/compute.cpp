@@ -748,6 +748,8 @@
 #include "inkling_qkvr_norm_bf16.h"
 #include "inkling_post_attn_conv_norm_bf16.h"
 #include "inkling_post_mlp_conv_res_bf16.h"
+#include "inkling_rel_logits_mask_bf16.h"
+#include "inkling_message_gate_pre_down_bf16.h"
 #include "qmm_vec6_c4r1_f16.h"
 #include "qmm_vec6_c1r8_f16.h"
 #include "qmm_vec6_c4r1_bf16.h"
@@ -2603,6 +2605,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {inkling_post_attn_conv_norm_bf16, inkling_post_attn_conv_norm_bf16_size};
     case ComputeKernel::InklingPostMlpConvResBF16:
       return {inkling_post_mlp_conv_res_bf16, inkling_post_mlp_conv_res_bf16_size};
+    case ComputeKernel::InklingRelLogitsMaskBF16:
+      return {inkling_rel_logits_mask_bf16, inkling_rel_logits_mask_bf16_size};
+    case ComputeKernel::InklingMessageGatePreDownBF16:
+      return {inkling_message_gate_pre_down_bf16, inkling_message_gate_pre_down_bf16_size};
     case ComputeKernel::QmmVec6C4R1F16:
       return {qmm_vec6_c4r1_f16, qmm_vec6_c4r1_f16_size};
     case ComputeKernel::QmmVec6C1R8F16:

@@ -1,6 +1,6 @@
 --- a/mlx/fast.h
 +++ b/mlx/fast.h
-@@ -395,4 +395,132 @@
+@@ -395,4 +395,150 @@
      Dtype dtype,
      StreamOrDevice s = {});
  
@@ -132,10 +132,28 @@
 +    float eps,
 +    StreamOrDevice s = {});
 +
++MLX_API array inkling_rel_logits_mask(
++    const array& rel_states,
++    const array& proj,
++    int q_start,
++    int key_end,
++    int rot_idx,
++    int num_keys,
++    int sliding_window,
++    bool is_rotating,
++    StreamOrDevice s = {});
++
++MLX_API array inkling_message_gate_pre_down(
++    const array& h,
++    const array& msg,
++    const array& down_w,
++    float eps,
++    StreamOrDevice s = {});
++
  } // namespace mlx::core::fast
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -1070,4 +1070,271 @@
+@@ -1070,4 +1070,311 @@
    Dtype dtype_;
  };
  
@@ -406,10 +424,50 @@
 +  float eps_;
 +};
 +
++class InklingRelLogitsMask : public Custom {
++ public:
++  InklingRelLogitsMask(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, int q_start, int key_end, int rot_idx, int num_keys, int sliding_window, bool is_rotating)
++      : Custom(stream, std::move(fallback)), q_start_(q_start), key_end_(key_end), rot_idx_(rot_idx), num_keys_(num_keys), sliding_window_(sliding_window), is_rotating_(is_rotating) {}
++  static bool use_fallback(Stream s);
++  int q_start() const { return q_start_; }
++  int key_end() const { return key_end_; }
++  int rot_idx() const { return rot_idx_; }
++  int num_keys() const { return num_keys_; }
++  int sliding_window() const { return sliding_window_; }
++  bool is_rotating() const { return is_rotating_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingRelLogitsMask);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, q_start_, key_end_, rot_idx_, num_keys_, sliding_window_, is_rotating_); }
++ private:
++  int q_start_;
++  int key_end_;
++  int rot_idx_;
++  int num_keys_;
++  int sliding_window_;
++  bool is_rotating_;
++};
++
++class InklingMessageGatePreDown : public Custom {
++ public:
++  InklingMessageGatePreDown(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float eps)
++      : Custom(stream, std::move(fallback)), eps_(eps) {}
++  static bool use_fallback(Stream s);
++  float eps() const { return eps_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingMessageGatePreDown);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_pair(nullptr, eps_); }
++ private:
++  float eps_;
++};
++
  } // namespace mlx::core::fast
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -2991,4 +2991,499 @@
+@@ -2991,4 +2991,561 @@
    return std::move(outputs[0]);
  }
  
@@ -908,10 +966,72 @@
 +      {state, x, weight, residual});
 +}
 +
++bool InklingRelLogitsMask::is_equivalent(const Primitive& other) const {
++  const auto& p = static_cast<const InklingRelLogitsMask&>(other);
++  return p.q_start_ == q_start_ && p.key_end_ == key_end_ &&
++      p.rot_idx_ == rot_idx_ && p.num_keys_ == num_keys_ &&
++      p.sliding_window_ == sliding_window_ && p.is_rotating_ == is_rotating_;
++}
++bool InklingMessageGatePreDown::is_equivalent(const Primitive& other) const {
++  return static_cast<const InklingMessageGatePreDown&>(other).eps_ == eps_;
++}
++
++array inkling_rel_logits_mask(
++    const array& rel_states, const array& proj, int q_start, int key_end,
++    int rot_idx, int num_keys, int sliding_window, bool is_rotating, StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  auto fallback = [q_start, key_end, rot_idx, num_keys, sliding_window, is_rotating, s](std::vector<array> in) {
++    array rs = in[0]; // (L, Hq, Dr)
++    array pr = astype(in[1], rs.dtype(), s); // (Dr, R)
++    int L = rs.shape(0), Hq = rs.shape(1), R = pr.shape(1);
++    array pb = matmul(rs, pr, s); // (L, Hq, R)
++    std::vector<array> rows;
++    for (int l = 0; l < L; ++l) {
++      array pbl = squeeze(slice(pb, Shape{l, 0, 0}, Shape{l + 1, Hq, R}, s), 0, s);
++      rows.push_back(inkling_rel_mask(pbl, q_start + l, key_end, rot_idx, num_keys, sliding_window, is_rotating && L == 1, s));
++    }
++    if (L == 1) {
++      return std::vector<array>{rows[0]};
++    }
++    return std::vector<array>{concatenate(rows, 2, s)};
++  };
++  if (InklingRelLogitsMask::use_fallback(s) || rel_states.ndim() != 3 || proj.ndim() != 2 ||
++      rel_states.dtype() != bfloat16 || proj.dtype() != bfloat16 ||
++      rel_states.shape(2) != proj.shape(0) || rel_states.shape(0) < 1 || rel_states.shape(0) > 16 ||
++      rel_states.shape(2) < 1 || rel_states.shape(2) > 32 || num_keys < 1 || proj.shape(1) < 1) {
++    return fallback({rel_states, proj})[0];
++  }
++  return array::make_arrays(
++      {Shape{1, rel_states.shape(1), rel_states.shape(0), num_keys}}, {bfloat16},
++      std::make_shared<InklingRelLogitsMask>(s, fallback, q_start, key_end, rot_idx, num_keys, sliding_window, is_rotating),
++      {rel_states, proj})[0];
++}
++
++array inkling_message_gate_pre_down(
++    const array& h, const array& msg, const array& down_w, float eps, StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  auto fallback = [eps, s](std::vector<array> in) {
++    array pre = inkling_message_gate_pre(in[0], in[1], eps, s);
++    return std::vector<array>{matmul(pre, transpose(in[2], s), s)};
++  };
++  if (InklingMessageGatePreDown::use_fallback(s) || h.ndim() < 1 || h.shape() != msg.shape() ||
++      down_w.ndim() != 2 || h.dtype() != float32 || msg.dtype() != float32 ||
++      down_w.dtype() != bfloat16 || down_w.shape(1) != 2 * h.shape(-1) ||
++      h.shape(-1) < 1 || h.shape(-1) > 4096 || down_w.shape(0) < 1) {
++    return fallback({h, msg, down_w})[0];
++  }
++  Shape out_shape = h.shape();
++  out_shape.back() = down_w.shape(0);
++  return array::make_arrays(
++      {out_shape}, {bfloat16},
++      std::make_shared<InklingMessageGatePreDown>(s, fallback, eps),
++      {h, msg, down_w})[0];
++}
++
  } // namespace mlx::core::fast
 --- a/mlx/backend/no_gpu/primitives.cpp
 +++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -212,6 +212,22 @@
+@@ -212,6 +212,24 @@
  NO_GPU_MULTI(BonsaiQ1AffineQmv)
  NO_GPU_MULTI(BonsaiQmvWide)
  NO_GPU_MULTI(BonsaiQ1Dequantize)
@@ -931,12 +1051,14 @@
 +NO_GPU_USE_FALLBACK(InklingQkvrNorm)
 +NO_GPU_USE_FALLBACK(InklingPostAttnConvNorm)
 +NO_GPU_USE_FALLBACK(InklingPostMlpConvRes)
++NO_GPU_USE_FALLBACK(InklingRelLogitsMask)
++NO_GPU_USE_FALLBACK(InklingMessageGatePreDown)
  } // namespace fast
  
  namespace distributed {
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -1191,4 +1191,37 @@
+@@ -1191,4 +1191,41 @@
              Returns:
                  dequantized output of shape and dtype
          )");
@@ -973,5 +1095,8 @@
 +        "state"_a, "x"_a, "weight"_a, "block_res"_a, "inv_scale"_a, "eps"_a = 1e-6f, "add_res"_a = true, nb::kw_only(), "stream"_a = nb::none());
 +  m.def("inkling_post_mlp_conv_res", &mlx::core::fast::inkling_post_mlp_conv_res,
 +        "state"_a, "x"_a, "weight"_a, "residual"_a, "inv_scale"_a, "eps"_a = 1e-6f, nb::kw_only(), "stream"_a = nb::none());
++  m.def("inkling_rel_logits_mask", &mlx::core::fast::inkling_rel_logits_mask,
++        "rel_states"_a, "proj"_a, "q_start"_a, "key_end"_a, "rot_idx"_a, "num_keys"_a, "sliding_window"_a, "is_rotating"_a, nb::kw_only(), "stream"_a = nb::none());
++  m.def("inkling_message_gate_pre_down", &mlx::core::fast::inkling_message_gate_pre_down,
++        "h"_a, "msg"_a, "down_w"_a, "eps"_a = 1e-6f, nb::kw_only(), "stream"_a = nb::none());
  }
-

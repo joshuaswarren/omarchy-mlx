@@ -1079,6 +1079,8 @@ omarchy_shader(inkling_message_gate_post_norm_bf16 shaders/inkling_message_gate_
 omarchy_shader(inkling_qkvr_norm_bf16 shaders/inkling_qkvr_norm.comp)
 omarchy_shader(inkling_post_attn_conv_norm_bf16 shaders/inkling_post_attn_conv_norm.comp)
 omarchy_shader(inkling_post_mlp_conv_res_bf16 shaders/inkling_post_mlp_conv_res.comp)
+omarchy_shader(inkling_rel_logits_mask_bf16 shaders/inkling_rel_logits_mask.comp)
+omarchy_shader(inkling_message_gate_pre_down_bf16 shaders/inkling_message_gate_pre_down.comp)
 omarchy_shader(gather_qmm_tile_f16 shaders/gather_qmm_tile.comp -DUSE_FP16=1)
 omarchy_shader(gather_qmm_tile_bf16 shaders/gather_qmm_tile.comp -DUSE_BF16=1)
 omarchy_shader(gather_qmm_nb_fp_f32 shaders/gather_qmm.comp -DFP_MODE=1 -DNO_BIAS=1)
