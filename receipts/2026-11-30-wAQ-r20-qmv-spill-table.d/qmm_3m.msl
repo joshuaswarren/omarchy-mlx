@@ -1,0 +1,288 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wmissing-braces"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+template<typename T, size_t Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+    
+    thread T& operator [] (size_t pos) thread
+    {
+        return elements[pos];
+    }
+    constexpr const thread T& operator [] (size_t pos) const thread
+    {
+        return elements[pos];
+    }
+    
+    device T& operator [] (size_t pos) device
+    {
+        return elements[pos];
+    }
+    constexpr const device T& operator [] (size_t pos) const device
+    {
+        return elements[pos];
+    }
+    
+    constexpr const constant T& operator [] (size_t pos) const constant
+    {
+        return elements[pos];
+    }
+    
+    threadgroup T& operator [] (size_t pos) threadgroup
+    {
+        return elements[pos];
+    }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup
+    {
+        return elements[pos];
+    }
+};
+
+template<typename T>
+[[clang::optnone]] T spvFMul(T l, T r)
+{
+    return fma(l, r, T(0));
+}
+
+template<typename T, int Cols, int Rows>
+[[clang::optnone]] vec<T, Cols> spvFMulVectorMatrix(vec<T, Rows> v, matrix<T, Cols, Rows> m)
+{
+    vec<T, Cols> res = vec<T, Cols>(0);
+    for (uint i = Rows; i > 0; --i)
+    {
+        vec<T, Cols> tmp(0);
+        for (uint j = 0; j < Cols; ++j)
+        {
+            tmp[j] = m[j][i - 1];
+        }
+        res = fma(tmp, vec<T, Cols>(v[i - 1]), res);
+    }
+    return res;
+}
+
+template<typename T, int Cols, int Rows>
+[[clang::optnone]] vec<T, Rows> spvFMulMatrixVector(matrix<T, Cols, Rows> m, vec<T, Cols> v)
+{
+    vec<T, Rows> res = vec<T, Rows>(0);
+    for (uint i = Cols; i > 0; --i)
+    {
+        res = fma(m[i - 1], vec<T, Rows>(v[i - 1]), res);
+    }
+    return res;
+}
+
+template<typename T, int LCols, int LRows, int RCols, int RRows>
+[[clang::optnone]] matrix<T, RCols, LRows> spvFMulMatrixMatrix(matrix<T, LCols, LRows> l, matrix<T, RCols, RRows> r)
+{
+    matrix<T, RCols, LRows> res;
+    for (uint i = 0; i < RCols; i++)
+    {
+        vec<T, RCols> tmp(0);
+        for (uint j = 0; j < LCols; j++)
+        {
+            tmp = fma(vec<T, RCols>(r[i][j]), l[j], tmp);
+        }
+        res[i] = tmp;
+    }
+    return res;
+}
+
+template<typename T>
+[[clang::optnone]] T spvFAdd(T l, T r)
+{
+    return fma(T(1), l, r);
+}
+
+template<typename T>
+[[clang::optnone]] T spvFSub(T l, T r)
+{
+    return fma(T(-1), r, l);
+}
+
+struct Params
+{
+    uint count;
+    uint operation;
+    uint lhs_size;
+    uint rhs_size;
+    uint reduce_size;
+    uint output_size;
+    uint lhs_offset;
+    uint rhs_offset;
+    uint output_offset;
+    uint aux_size;
+    uint aux_offset;
+    uint matrix_m;
+    uint matrix_n;
+    uint matrix_k;
+    uint flags;
+    float alpha;
+    float beta;
+    uint dims;
+    uint shape[4];
+    uint in_strides[4];
+    uint out_strides[4];
+};
+
+struct InputW
+{
+    uint values[1];
+};
+
+struct InputX
+{
+    float values[1];
+};
+
+struct Scales
+{
+    float values[1];
+};
+
+struct Biases
+{
+    float values[1];
+};
+
+struct Output
+{
+    float values[1];
+};
+
+kernel void main0(constant Params& params [[buffer(0)]], device InputW& input_w [[buffer(1)]], device InputX& input_x [[buffer(2)]], device Scales& scales [[buffer(3)]], device Biases& biases [[buffer(4)]], device Output& output_data [[buffer(5)]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]])
+{
+    threadgroup spvUnsafeArray<float, 256> reduce_scratch;
+    uint lane = gl_LocalInvocationID.x;
+    uint column_slot = lane / 32u;
+    uint lane_in_slot = lane % 32u;
+    uint bits = params.operation;
+    uint group_size = params.reduce_size;
+    bool non_transposed = (params.flags & 1u) != 0u;
+    uint batch = params.shape[0];
+    uint w_batch_words = params.shape[1];
+    uint param_batch = params.shape[2];
+    uint column = (gl_WorkGroupID.x * 8u) + column_slot;
+    bool column_active = column < params.matrix_n;
+    for (uint b = 0u; b < batch; b++)
+    {
+        float accumulator = 0.0;
+        if (column_active)
+        {
+            uint w_row = params.rhs_offset + (b * w_batch_words);
+            uint p_base = params.aux_offset + (b * param_batch);
+            uint words_per_row = params.matrix_k / 8u;
+            uint groups_per_row = params.matrix_k / 64u;
+            uint w_base = w_row + (column * words_per_row);
+            uint scale_base = p_base + (column * groups_per_row);
+            uint bias_base = (params.aux_size + (b * param_batch)) + (column * groups_per_row);
+            uint x_row = params.lhs_offset + (b * params.matrix_k);
+            uint n = params.matrix_n;
+            bool _157 = (params.matrix_k % 512u) == 0u;
+            bool _163;
+            if (_157)
+            {
+                _163 = (n % 8u) == 0u;
+            }
+            else
+            {
+                _163 = _157;
+            }
+            if (_163)
+            {
+                uint _169 = lane_in_slot * 2u;
+                for (uint w = _169; w < words_per_row; w += 64u)
+                {
+                    float _dot = 0.0;
+                    float input_sum = 0.0;
+                    uint word_value = input_w.values[w_base + w];
+                    uint quad_base = x_row + (w * 8u);
+                    float x0 = input_x.values[quad_base];
+                    float x1 = input_x.values[quad_base + 1u];
+                    float x2 = input_x.values[quad_base + 2u];
+                    float x3 = input_x.values[quad_base + 3u];
+                    input_sum = spvFAdd(input_sum, spvFAdd(spvFAdd(spvFAdd(x0, x1), x2), x3));
+                    uint p = word_value;
+                    _dot = spvFAdd(_dot, fma(x3, spvFSub(as_type<float>(((p >> 12u) & 15u) | 1258291200u), 8388608.0), fma(x2, spvFSub(as_type<float>(((p >> 8u) & 15u) | 1258291200u), 8388608.0), fma(x1, spvFSub(as_type<float>(((p >> 4u) & 15u) | 1258291200u), 8388608.0), spvFMul(x0, spvFSub(as_type<float>(((p >> 0u) & 15u) | 1258291200u), 8388608.0))))));
+                    float x0_1 = input_x.values[quad_base + 4u];
+                    float x1_1 = input_x.values[(quad_base + 4u) + 1u];
+                    float x2_1 = input_x.values[(quad_base + 4u) + 2u];
+                    float x3_1 = input_x.values[(quad_base + 4u) + 3u];
+                    input_sum = spvFAdd(input_sum, spvFAdd(spvFAdd(spvFAdd(x0_1, x1_1), x2_1), x3_1));
+                    uint p_1 = word_value >> 16u;
+                    _dot = spvFAdd(_dot, fma(x3_1, spvFSub(as_type<float>(((p_1 >> 12u) & 15u) | 1258291200u), 8388608.0), fma(x2_1, spvFSub(as_type<float>(((p_1 >> 8u) & 15u) | 1258291200u), 8388608.0), fma(x1_1, spvFSub(as_type<float>(((p_1 >> 4u) & 15u) | 1258291200u), 8388608.0), spvFMul(x0_1, spvFSub(as_type<float>(((p_1 >> 0u) & 15u) | 1258291200u), 8388608.0))))));
+                    uint word_value_1 = input_w.values[(w_base + w) + 1u];
+                    uint quad_base_1 = (x_row + (w * 8u)) + 8u;
+                    float x0_2 = input_x.values[quad_base_1];
+                    float x1_2 = input_x.values[quad_base_1 + 1u];
+                    float x2_2 = input_x.values[quad_base_1 + 2u];
+                    float x3_2 = input_x.values[quad_base_1 + 3u];
+                    input_sum = spvFAdd(input_sum, spvFAdd(spvFAdd(spvFAdd(x0_2, x1_2), x2_2), x3_2));
+                    uint p_2 = word_value_1;
+                    _dot = spvFAdd(_dot, fma(x3_2, spvFSub(as_type<float>(((p_2 >> 12u) & 15u) | 1258291200u), 8388608.0), fma(x2_2, spvFSub(as_type<float>(((p_2 >> 8u) & 15u) | 1258291200u), 8388608.0), fma(x1_2, spvFSub(as_type<float>(((p_2 >> 4u) & 15u) | 1258291200u), 8388608.0), spvFMul(x0_2, spvFSub(as_type<float>(((p_2 >> 0u) & 15u) | 1258291200u), 8388608.0))))));
+                    float x0_3 = input_x.values[quad_base_1 + 4u];
+                    float x1_3 = input_x.values[(quad_base_1 + 4u) + 1u];
+                    float x2_3 = input_x.values[(quad_base_1 + 4u) + 2u];
+                    float x3_3 = input_x.values[(quad_base_1 + 4u) + 3u];
+                    input_sum = spvFAdd(input_sum, spvFAdd(spvFAdd(spvFAdd(x0_3, x1_3), x2_3), x3_3));
+                    uint p_3 = word_value_1 >> 16u;
+                    _dot = spvFAdd(_dot, fma(x3_3, spvFSub(as_type<float>(((p_3 >> 12u) & 15u) | 1258291200u), 8388608.0), fma(x2_3, spvFSub(as_type<float>(((p_3 >> 8u) & 15u) | 1258291200u), 8388608.0), fma(x1_3, spvFSub(as_type<float>(((p_3 >> 4u) & 15u) | 1258291200u), 8388608.0), spvFMul(x0_3, spvFSub(as_type<float>(((p_3 >> 0u) & 15u) | 1258291200u), 8388608.0))))));
+                    uint group = w / 8u;
+                    float scale = scales.values[scale_base + group];
+                    float bias0 = biases.values[bias_base + group];
+                    float bias_term = spvFMul(input_sum, bias0);
+                    accumulator = spvFAdd(accumulator, fma(scale, _dot, bias_term));
+                }
+            }
+            else
+            {
+                for (uint w_1 = lane_in_slot; w_1 < words_per_row; w_1 += 32u)
+                {
+                    float _dot_1 = 0.0;
+                    float input_sum_1 = 0.0;
+                    uint word_value_2 = input_w.values[w_base + w_1];
+                    uint quad_base_2 = x_row + (w_1 * 8u);
+                    float x0_4 = input_x.values[quad_base_2];
+                    float x1_4 = input_x.values[quad_base_2 + 1u];
+                    float x2_4 = input_x.values[quad_base_2 + 2u];
+                    float x3_4 = input_x.values[quad_base_2 + 3u];
+                    input_sum_1 = spvFAdd(input_sum_1, spvFAdd(spvFAdd(spvFAdd(x0_4, x1_4), x2_4), x3_4));
+                    uint p_4 = word_value_2;
+                    _dot_1 = spvFAdd(_dot_1, fma(x3_4, spvFSub(as_type<float>(((p_4 >> 12u) & 15u) | 1258291200u), 8388608.0), fma(x2_4, spvFSub(as_type<float>(((p_4 >> 8u) & 15u) | 1258291200u), 8388608.0), fma(x1_4, spvFSub(as_type<float>(((p_4 >> 4u) & 15u) | 1258291200u), 8388608.0), spvFMul(x0_4, spvFSub(as_type<float>(((p_4 >> 0u) & 15u) | 1258291200u), 8388608.0))))));
+                    float x0_5 = input_x.values[quad_base_2 + 4u];
+                    float x1_5 = input_x.values[(quad_base_2 + 4u) + 1u];
+                    float x2_5 = input_x.values[(quad_base_2 + 4u) + 2u];
+                    float x3_5 = input_x.values[(quad_base_2 + 4u) + 3u];
+                    input_sum_1 = spvFAdd(input_sum_1, spvFAdd(spvFAdd(spvFAdd(x0_5, x1_5), x2_5), x3_5));
+                    uint p_5 = word_value_2 >> 16u;
+                    _dot_1 = spvFAdd(_dot_1, fma(x3_5, spvFSub(as_type<float>(((p_5 >> 12u) & 15u) | 1258291200u), 8388608.0), fma(x2_5, spvFSub(as_type<float>(((p_5 >> 8u) & 15u) | 1258291200u), 8388608.0), fma(x1_5, spvFSub(as_type<float>(((p_5 >> 4u) & 15u) | 1258291200u), 8388608.0), spvFMul(x0_5, spvFSub(as_type<float>(((p_5 >> 0u) & 15u) | 1258291200u), 8388608.0))))));
+                    uint group_1 = w_1 / 8u;
+                    float scale_1 = scales.values[scale_base + group_1];
+                    float bias0_1 = biases.values[bias_base + group_1];
+                    float bias_term_1 = spvFMul(input_sum_1, bias0_1);
+                    accumulator = spvFAdd(accumulator, fma(scale_1, _dot_1, bias_term_1));
+                }
+            }
+        }
+        reduce_scratch[lane] = accumulator;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint offset = 1u; offset < 32u; offset = offset << 1u)
+        {
+            if ((lane_in_slot & ((2u * offset) - 1u)) == 0u)
+            {
+                reduce_scratch[lane] += reduce_scratch[lane + offset];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if ((lane_in_slot == 0u) && column_active)
+        {
+            output_data.values[(params.output_offset + (b * params.matrix_n)) + column] = reduce_scratch[lane];
+        }
+    }
+}
+

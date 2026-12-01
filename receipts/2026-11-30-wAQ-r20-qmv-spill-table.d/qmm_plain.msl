@@ -1,0 +1,478 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wmissing-braces"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+template<typename T, size_t Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+    
+    thread T& operator [] (size_t pos) thread
+    {
+        return elements[pos];
+    }
+    constexpr const thread T& operator [] (size_t pos) const thread
+    {
+        return elements[pos];
+    }
+    
+    device T& operator [] (size_t pos) device
+    {
+        return elements[pos];
+    }
+    constexpr const device T& operator [] (size_t pos) const device
+    {
+        return elements[pos];
+    }
+    
+    constexpr const constant T& operator [] (size_t pos) const constant
+    {
+        return elements[pos];
+    }
+    
+    threadgroup T& operator [] (size_t pos) threadgroup
+    {
+        return elements[pos];
+    }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup
+    {
+        return elements[pos];
+    }
+};
+
+template<typename T>
+[[clang::optnone]] T spvFMul(T l, T r)
+{
+    return fma(l, r, T(0));
+}
+
+template<typename T, int Cols, int Rows>
+[[clang::optnone]] vec<T, Cols> spvFMulVectorMatrix(vec<T, Rows> v, matrix<T, Cols, Rows> m)
+{
+    vec<T, Cols> res = vec<T, Cols>(0);
+    for (uint i = Rows; i > 0; --i)
+    {
+        vec<T, Cols> tmp(0);
+        for (uint j = 0; j < Cols; ++j)
+        {
+            tmp[j] = m[j][i - 1];
+        }
+        res = fma(tmp, vec<T, Cols>(v[i - 1]), res);
+    }
+    return res;
+}
+
+template<typename T, int Cols, int Rows>
+[[clang::optnone]] vec<T, Rows> spvFMulMatrixVector(matrix<T, Cols, Rows> m, vec<T, Cols> v)
+{
+    vec<T, Rows> res = vec<T, Rows>(0);
+    for (uint i = Cols; i > 0; --i)
+    {
+        res = fma(m[i - 1], vec<T, Rows>(v[i - 1]), res);
+    }
+    return res;
+}
+
+template<typename T, int LCols, int LRows, int RCols, int RRows>
+[[clang::optnone]] matrix<T, RCols, LRows> spvFMulMatrixMatrix(matrix<T, LCols, LRows> l, matrix<T, RCols, RRows> r)
+{
+    matrix<T, RCols, LRows> res;
+    for (uint i = 0; i < RCols; i++)
+    {
+        vec<T, RCols> tmp(0);
+        for (uint j = 0; j < LCols; j++)
+        {
+            tmp = fma(vec<T, RCols>(r[i][j]), l[j], tmp);
+        }
+        res[i] = tmp;
+    }
+    return res;
+}
+
+template<typename T>
+[[clang::optnone]] T spvFAdd(T l, T r)
+{
+    return fma(T(1), l, r);
+}
+
+struct Params
+{
+    uint count;
+    uint operation;
+    uint lhs_size;
+    uint rhs_size;
+    uint reduce_size;
+    uint output_size;
+    uint lhs_offset;
+    uint rhs_offset;
+    uint output_offset;
+    uint aux_size;
+    uint aux_offset;
+    uint matrix_m;
+    uint matrix_n;
+    uint matrix_k;
+    uint flags;
+    float alpha;
+    float beta;
+    uint dims;
+    uint shape[4];
+    uint in_strides[4];
+    uint out_strides[4];
+};
+
+struct InputW
+{
+    uint values[1];
+};
+
+struct InputX
+{
+    float values[1];
+};
+
+struct Scales
+{
+    float values[1];
+};
+
+struct Biases
+{
+    float values[1];
+};
+
+struct Output
+{
+    float values[1];
+};
+
+static inline __attribute__((always_inline))
+uint byte_at(thread const uint& word, thread const uint& lane)
+{
+    uint _39;
+    if (lane == 0u)
+    {
+        _39 = word & 255u;
+    }
+    else
+    {
+        uint _49;
+        if (lane == 1u)
+        {
+            _49 = (word >> 8u) & 255u;
+        }
+        else
+        {
+            uint _60;
+            if (lane == 2u)
+            {
+                _60 = (word >> 16u) & 255u;
+            }
+            else
+            {
+                _60 = (word >> 24u) & 255u;
+            }
+            _49 = _60;
+        }
+        _39 = _49;
+    }
+    return _39;
+}
+
+static inline __attribute__((always_inline))
+uint q3_at(thread const uint& e, thread const uint& c0, thread const uint& c1, thread const uint& c2)
+{
+    if (e == 0u)
+    {
+        return c0 & 7u;
+    }
+    if (e == 1u)
+    {
+        return (c0 >> uint(3)) & 7u;
+    }
+    if (e == 2u)
+    {
+        return ((c0 >> uint(6)) & 3u) + ((c1 & 1u) << uint(2));
+    }
+    if (e == 3u)
+    {
+        return (c1 >> uint(1)) & 7u;
+    }
+    if (e == 4u)
+    {
+        return (c1 >> uint(4)) & 7u;
+    }
+    if (e == 5u)
+    {
+        return ((c1 >> uint(7)) & 1u) + ((c2 & 3u) << uint(1));
+    }
+    if (e == 6u)
+    {
+        return (c2 >> uint(2)) & 7u;
+    }
+    return (c2 >> uint(5)) & 7u;
+}
+
+static inline __attribute__((always_inline))
+uint q5_at(thread const uint& e, thread const uint& c0, thread const uint& c1, thread const uint& c2, thread const uint& c3, thread const uint& c4)
+{
+    if (e == 0u)
+    {
+        return c0 & 31u;
+    }
+    if (e == 1u)
+    {
+        return ((c0 >> uint(5)) & 7u) + ((c1 & 3u) << uint(3));
+    }
+    if (e == 2u)
+    {
+        return (c1 >> uint(2)) & 31u;
+    }
+    if (e == 3u)
+    {
+        return ((c1 >> uint(7)) & 1u) + ((c2 & 15u) << uint(1));
+    }
+    if (e == 4u)
+    {
+        return ((c2 >> uint(4)) & 15u) + ((c3 & 1u) << uint(4));
+    }
+    if (e == 5u)
+    {
+        return (c3 >> uint(1)) & 31u;
+    }
+    if (e == 6u)
+    {
+        return ((c3 >> uint(6)) & 3u) + ((c4 & 7u) << uint(2));
+    }
+    return (c4 >> uint(3)) & 31u;
+}
+
+static inline __attribute__((always_inline))
+uint q6_at(thread const uint& e, thread const uint& c0, thread const uint& c1, thread const uint& c2)
+{
+    if (e == 0u)
+    {
+        return c0 & 63u;
+    }
+    if (e == 1u)
+    {
+        return ((c0 >> uint(6)) & 3u) + ((c1 & 15u) << uint(2));
+    }
+    if (e == 2u)
+    {
+        return ((c1 >> uint(4)) & 15u) + ((c2 & 3u) << uint(4));
+    }
+    return (c2 >> uint(2)) & 63u;
+}
+
+kernel void main0(constant Params& params [[buffer(0)]], device InputW& input_w [[buffer(1)]], device InputX& input_x [[buffer(2)]], device Scales& scales [[buffer(3)]], device Biases& biases [[buffer(4)]], device Output& output_data [[buffer(5)]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]])
+{
+    threadgroup spvUnsafeArray<float, 256> reduce_scratch;
+    uint lane = gl_LocalInvocationID.x;
+    uint column_slot = lane / 32u;
+    uint lane_in_slot = lane % 32u;
+    uint bits = params.operation;
+    uint group_size = params.reduce_size;
+    bool non_transposed = (params.flags & 1u) != 0u;
+    uint batch = params.shape[0];
+    uint w_batch_words = params.shape[1];
+    uint param_batch = params.shape[2];
+    uint column = (gl_WorkGroupID.x * 8u) + column_slot;
+    bool column_active = column < params.matrix_n;
+    uint _373;
+    uint _385;
+    uint q;
+    uint _533;
+    uint _548;
+    uint _776;
+    uint _791;
+    float dequant;
+    for (uint b = 0u; b < batch; b++)
+    {
+        float accumulator = 0.0;
+        if (column_active)
+        {
+            uint w_row = params.rhs_offset + (b * w_batch_words);
+            uint p_base = params.aux_offset + (b * param_batch);
+            bool is_byte_bits = ((bits == 3u) || (bits == 5u)) || (bits == 6u);
+            if (is_byte_bits)
+            {
+                _373 = (bits == 6u) ? 4u : 8u;
+            }
+            else
+            {
+                _373 = 32u / bits;
+            }
+            uint pack_factor = _373;
+            if (is_byte_bits)
+            {
+                _385 = (bits == 5u) ? 5u : 3u;
+            }
+            else
+            {
+                _385 = 1u;
+            }
+            uint bytes_per_pack = _385;
+            uint value_mask = (1u << bits) - 1u;
+            if (non_transposed)
+            {
+                uint n_bytes_per_row = (params.matrix_n * bits) / 8u;
+                uint n_words_per_row = (params.matrix_n * bits) / 32u;
+                uint group_bytes = (group_size / pack_factor) * bytes_per_pack;
+                uint col_byte_off = ((column / group_size) * group_bytes) + (((column % group_size) / pack_factor) * bytes_per_pack);
+                uint lane_n = column % pack_factor;
+                uint col_word_off = column / pack_factor;
+                uint lane_shift = lane_n * bits;
+                uint param_step = params.matrix_n / group_size;
+                uint param_col = p_base + (column / group_size);
+                uint bias_col = (params.aux_size + (b * param_batch)) + (column / group_size);
+                for (uint k = lane_in_slot; k < params.matrix_k; k += 32u)
+                {
+                    if (is_byte_bits)
+                    {
+                        uint byte_addr = ((w_row * 4u) + (k * n_bytes_per_row)) + col_byte_off;
+                        uint param = input_w.values[byte_addr >> 2u];
+                        uint param_1 = byte_addr & 3u;
+                        uint c0 = byte_at(param, param_1);
+                        uint param_2 = input_w.values[(byte_addr + 1u) >> 2u];
+                        uint param_3 = (byte_addr + 1u) & 3u;
+                        uint c1 = byte_at(param_2, param_3);
+                        uint param_4 = input_w.values[(byte_addr + 2u) >> 2u];
+                        uint param_5 = (byte_addr + 2u) & 3u;
+                        uint c2 = byte_at(param_4, param_5);
+                        if (bits == 3u)
+                        {
+                            uint param_6 = lane_n;
+                            uint param_7 = c0;
+                            uint param_8 = c1;
+                            uint param_9 = c2;
+                            _533 = q3_at(param_6, param_7, param_8, param_9);
+                        }
+                        else
+                        {
+                            if (bits == 5u)
+                            {
+                                uint param_10 = input_w.values[(byte_addr + 3u) >> 2u];
+                                uint param_11 = (byte_addr + 3u) & 3u;
+                                uint param_12 = input_w.values[(byte_addr + 4u) >> 2u];
+                                uint param_13 = (byte_addr + 4u) & 3u;
+                                uint param_14 = lane_n;
+                                uint param_15 = c0;
+                                uint param_16 = c1;
+                                uint param_17 = c2;
+                                uint param_18 = byte_at(param_10, param_11);
+                                uint param_19 = byte_at(param_12, param_13);
+                                _548 = q5_at(param_14, param_15, param_16, param_17, param_18, param_19);
+                            }
+                            else
+                            {
+                                uint param_20 = lane_n;
+                                uint param_21 = c0;
+                                uint param_22 = c1;
+                                uint param_23 = c2;
+                                _548 = q6_at(param_20, param_21, param_22, param_23);
+                            }
+                            _533 = _548;
+                        }
+                        q = _533;
+                    }
+                    else
+                    {
+                        uint word = input_w.values[(w_row + (k * n_words_per_row)) + col_word_off];
+                        q = (word >> lane_shift) & value_mask;
+                    }
+                    float x_value = input_x.values[(params.lhs_offset + (b * params.matrix_k)) + k];
+                    accumulator = spvFAdd(accumulator, spvFMul(x_value, spvFAdd(spvFMul(scales.values[param_col + (k * param_step)], float(q)), biases.values[bias_col + (k * param_step)])));
+                }
+            }
+            else
+            {
+                uint words_per_row = (params.matrix_k * bits) / 32u;
+                uint groups_per_row = params.matrix_k / group_size;
+                uint w_base = w_row + (column * words_per_row);
+                uint scale_base = p_base + (column * groups_per_row);
+                uint bias_base = (params.aux_size + (b * param_batch)) + (column * groups_per_row);
+                for (uint k_1 = lane_in_slot; k_1 < params.matrix_k; k_1 += 32u)
+                {
+                    uint group = k_1 / group_size;
+                    float x_value_1 = input_x.values[(params.lhs_offset + (b * params.matrix_k)) + k_1];
+                    if (is_byte_bits)
+                    {
+                        uint byte_addr_1 = (w_base * 4u) + ((k_1 / pack_factor) * bytes_per_pack);
+                        uint param_24 = input_w.values[byte_addr_1 >> 2u];
+                        uint param_25 = byte_addr_1 & 3u;
+                        uint c0_1 = byte_at(param_24, param_25);
+                        uint param_26 = input_w.values[(byte_addr_1 + 1u) >> 2u];
+                        uint param_27 = (byte_addr_1 + 1u) & 3u;
+                        uint c1_1 = byte_at(param_26, param_27);
+                        uint param_28 = input_w.values[(byte_addr_1 + 2u) >> 2u];
+                        uint param_29 = (byte_addr_1 + 2u) & 3u;
+                        uint c2_1 = byte_at(param_28, param_29);
+                        uint e = k_1 % pack_factor;
+                        if (bits == 3u)
+                        {
+                            uint param_30 = e;
+                            uint param_31 = c0_1;
+                            uint param_32 = c1_1;
+                            uint param_33 = c2_1;
+                            _776 = q3_at(param_30, param_31, param_32, param_33);
+                        }
+                        else
+                        {
+                            if (bits == 5u)
+                            {
+                                uint param_34 = input_w.values[(byte_addr_1 + 3u) >> 2u];
+                                uint param_35 = (byte_addr_1 + 3u) & 3u;
+                                uint param_36 = input_w.values[(byte_addr_1 + 4u) >> 2u];
+                                uint param_37 = (byte_addr_1 + 4u) & 3u;
+                                uint param_38 = e;
+                                uint param_39 = c0_1;
+                                uint param_40 = c1_1;
+                                uint param_41 = c2_1;
+                                uint param_42 = byte_at(param_34, param_35);
+                                uint param_43 = byte_at(param_36, param_37);
+                                _791 = q5_at(param_38, param_39, param_40, param_41, param_42, param_43);
+                            }
+                            else
+                            {
+                                uint param_44 = e;
+                                uint param_45 = c0_1;
+                                uint param_46 = c1_1;
+                                uint param_47 = c2_1;
+                                _791 = q6_at(param_44, param_45, param_46, param_47);
+                            }
+                            _776 = _791;
+                        }
+                        uint q_1 = _776;
+                        dequant = float(q_1);
+                    }
+                    else
+                    {
+                        uint word_1 = input_w.values[w_base + (k_1 / pack_factor)];
+                        uint q_2 = (word_1 >> ((k_1 % pack_factor) * bits)) & value_mask;
+                        dequant = float(q_2);
+                    }
+                    accumulator = spvFAdd(accumulator, spvFMul(x_value_1, spvFAdd(spvFMul(scales.values[scale_base + group], dequant), biases.values[bias_base + group])));
+                }
+            }
+        }
+        reduce_scratch[lane] = accumulator;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint offset = 1u; offset < 32u; offset = offset << 1u)
+        {
+            if ((lane_in_slot & ((2u * offset) - 1u)) == 0u)
+            {
+                reduce_scratch[lane] += reduce_scratch[lane + offset];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if ((lane_in_slot == 0u) && column_active)
+        {
+            output_data.values[(params.output_offset + (b * params.matrix_n)) + column] = reduce_scratch[lane];
+        }
+    }
+}
+

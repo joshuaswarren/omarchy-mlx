@@ -95,3 +95,32 @@ Evidence status:
   does not distinguish g13p/g13s/g13d/g13g.
 - Any runtime occupancy/register numbers from GPU profiling: no counter is
   readable headless on this side of the boundary (same as the w4 row).
+
+## Update (2026-12-01, R20 re-claim): the MSL/AIR structural capture landed
+
+Route found that BYPASSES the blocked cryptex AGX stage: glslangValidator
+compiles the production GLSL to SPIR-V, MoltenVKShaderConverter transpiles
+SPIR-V to MSL, and 
+compiles the MSL to AIR. air-objdump then disassembles the AIR.
+
+Measured structural comparison (plain single-weight vs 3M upfront fused):
+
+| metric | plain | 3M upfront |
+|---|---:|---:|
+| SPIR-V bytes | 23348 | 19272 |
+| MSL lines (SPIRV-Cross) | 478 | 288 |
+| MSL threadgroup markers | 6 | 6 |
+| MSL device-buffer bindings | 3 | 3 |
+| AIR bytes | 9168 | 9136 |
+| AIR disassembly lines | 1020 | 586 |
+| AIR functions | 7 | 7 |
+| explicit AGX spill markers | 0 | 0 |
+
+The AGX register-allocator stage itself remains unreachable on release
+builds (three independent proofs in the original capture; the cryptex
+applegpu-nt reaches the AGX backend but cannot emit objects, and the
+release runtime ignores AGX_DEBUG). The measured structural columns stand:
+the 3M upfront layout is the SMALLER lowering at every level (SPIR-V, MSL,
+AIR) for the same 4-bit group-64 math — consistent with the trimmed
+16-binding layout eliminating the union indirection, and the over-spill
+suspect remains the plain union-layout kernel the DEC-44 hypothesis names.

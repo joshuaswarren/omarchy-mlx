@@ -1,0 +1,1020 @@
+
+qmm_plain.air:	file format LLVM IR
+
+0x00000000000000 -- main0:
+0x00000000000000 -- _Z7spvFAddIfET_S0_S0_:
+0x00000000000000 -- _Z7spvFMulIfET_S0_S0_:
+0x00000000000000 -- air.convert.f.f32.u.i32:
+0x00000000000000 -- air.wg.barrier:
+0x00000000000000 -- air.fma.f32:
+0x00000000000000 -- _ZZ5main0RU11MTLconstantK6ParamsRU9MTLdevice6InputWRU9MTLdevice6InputXRU9MTLdevice6ScalesRU9MTLdevice6BiasesRU9MTLdevice6OutputDv3_jSH_E14reduce_scratch:
+; ModuleID = 'qmm_plain.air'
+source_filename = "/Users/joshuawarren/qmv-agx-msl/qmm_plain.msl"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v24-apple-macosx12.0.0"
+
+%struct.spvUnsafeArray = type { [256 x float] }
+%struct.Params = type { i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, float, float, i32, [4 x i32], [4 x i32], [4 x i32] }
+%struct.InputW = type { [1 x i32] }
+%struct.InputX = type { [1 x float] }
+%struct.Scales = type { [1 x float] }
+%struct.Biases = type { [1 x float] }
+%struct.Output = type { [1 x float] }
+
+@_ZZ5main0RU11MTLconstantK6ParamsRU9MTLdevice6InputWRU9MTLdevice6InputXRU9MTLdevice6ScalesRU9MTLdevice6BiasesRU9MTLdevice6OutputDv3_jSH_E14reduce_scratch = internal unnamed_addr addrspace(3) global %struct.spvUnsafeArray zeroinitializer, align 4
+
+; Function Attrs: convergent mustprogress nounwind
+define void @main0(%struct.Params addrspace(2)* nocapture readonly align 4 dereferenceable(120) "air-buffer-no-alias" %0, %struct.InputW addrspace(1)* nocapture readonly align 4 dereferenceable(4) "air-buffer-no-alias" %1, %struct.InputX addrspace(1)* nocapture readonly align 4 dereferenceable(4) "air-buffer-no-alias" %2, %struct.Scales addrspace(1)* nocapture readonly align 4 dereferenceable(4) "air-buffer-no-alias" %3, %struct.Biases addrspace(1)* nocapture readonly align 4 dereferenceable(4) "air-buffer-no-alias" %4, %struct.Output addrspace(1)* nocapture writeonly align 4 dereferenceable(4) "air-buffer-no-alias" %5, <3 x i32> %6, <3 x i32> %7) local_unnamed_addr #0 {
+  %9 = extractelement <3 x i32> %6, i64 0
+  %10 = lshr i32 %9, 5
+  %11 = and i32 %9, 31
+  %12 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 1
+  %13 = load i32, i32 addrspace(2)* %12, align 4, !tbaa !30, !alias.scope !36, !noalias !39
+  %14 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 4
+  %15 = load i32, i32 addrspace(2)* %14, align 4, !tbaa !45, !alias.scope !36, !noalias !39
+  %16 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 14
+  %17 = load i32, i32 addrspace(2)* %16, align 4, !tbaa !46, !alias.scope !36, !noalias !39
+  %18 = and i32 %17, 1
+  %19 = icmp eq i32 %18, 0
+  %20 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 18, i64 0
+  %21 = load i32, i32 addrspace(2)* %20, align 4, !tbaa !47, !alias.scope !36, !noalias !39
+  %22 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 18, i64 1
+  %23 = load i32, i32 addrspace(2)* %22, align 4, !tbaa !47, !alias.scope !36, !noalias !39
+  %24 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 18, i64 2
+  %25 = load i32, i32 addrspace(2)* %24, align 4, !tbaa !47, !alias.scope !36, !noalias !39
+  %26 = extractelement <3 x i32> %7, i64 0
+  %27 = shl i32 %26, 3
+  %28 = add i32 %27, %10
+  %29 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 12
+  %30 = load i32, i32 addrspace(2)* %29, align 4, !tbaa !48, !alias.scope !36, !noalias !39
+  %31 = icmp ult i32 %28, %30
+  %32 = icmp eq i32 %21, 0
+  br i1 %32, label %67, label %33
+
+33:                                               ; preds = %8
+  %34 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 7
+  %35 = load i32, i32 addrspace(2)* %34, align 4
+  %36 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 10
+  %37 = load i32, i32 addrspace(2)* %36, align 4
+  %38 = icmp eq i32 %13, 3
+  %39 = icmp eq i32 %13, 5
+  %40 = icmp eq i32 %13, 6
+  %41 = select i1 %40, i32 4, i32 8
+  %42 = select i1 %39, i32 5, i32 3
+  %43 = and i32 %13, 31
+  %44 = shl nsw i32 -1, %43
+  %45 = xor i32 %44, -1
+  %46 = mul i32 %30, %13
+  %47 = lshr i32 %46, 3
+  %48 = lshr i32 %46, 5
+  %49 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 9
+  %50 = load i32, i32 addrspace(2)* %49, align 4
+  %51 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 13
+  %52 = load i32, i32 addrspace(2)* %51, align 4
+  %53 = icmp ult i32 %11, %52
+  %54 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 6
+  %55 = load i32, i32 addrspace(2)* %54, align 4
+  %56 = mul i32 %52, %13
+  %57 = lshr i32 %56, 5
+  %58 = mul i32 %57, %28
+  %59 = zext i32 %9 to i64
+  %60 = getelementptr inbounds %struct.spvUnsafeArray, %struct.spvUnsafeArray addrspace(3)* @_ZZ5main0RU11MTLconstantK6ParamsRU9MTLdevice6InputWRU9MTLdevice6InputXRU9MTLdevice6ScalesRU9MTLdevice6BiasesRU9MTLdevice6OutputDv3_jSH_E14reduce_scratch, i64 0, i32 0, i64 %59
+  %61 = icmp ne i32 %11, 0
+  %62 = xor i1 %31, true
+  %63 = select i1 %61, i1 true, i1 %62
+  %64 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 8
+  %65 = load i32, i32 addrspace(2)* %64, align 4
+  %66 = add i32 %65, %28
+  br label %68
+
+67:                                               ; preds = %541, %8
+  ret void
+
+68:                                               ; preds = %541, %33
+  %69 = phi i32 [ 0, %33 ], [ %542, %541 ]
+  br i1 %31, label %70, label %517
+
+70:                                               ; preds = %68
+  %71 = mul i32 %69, %23
+  %72 = add i32 %71, %35
+  %73 = mul i32 %69, %25
+  %74 = add i32 %73, %37
+  switch i32 %13, label %75 [
+    i32 5, label %76
+    i32 3, label %76
+    i32 6, label %76
+  ]
+
+75:                                               ; preds = %70
+  br label %76
+
+76:                                               ; preds = %75, %70, %70, %70
+  %77 = phi i1 [ true, %70 ], [ false, %75 ], [ true, %70 ], [ true, %70 ]
+  br i1 %77, label %80, label %78
+
+78:                                               ; preds = %76
+  %79 = udiv i32 32, %13
+  br label %80
+
+80:                                               ; preds = %78, %76
+  %81 = phi i32 [ %42, %76 ], [ 1, %78 ]
+  %82 = phi i32 [ %41, %76 ], [ %79, %78 ]
+  br i1 %19, label %302, label %83
+
+83:                                               ; preds = %80
+  %84 = udiv i32 %28, %15
+  %85 = urem i32 %28, %82
+  %86 = udiv i32 %30, %15
+  br i1 %53, label %87, label %517
+
+87:                                               ; preds = %83
+  %88 = udiv i32 %28, %82
+  %89 = urem i32 %28, %15
+  %90 = udiv i32 %89, %82
+  %91 = udiv i32 %15, %82
+  %92 = mul i32 %84, %91
+  %93 = mul i32 %85, %13
+  %94 = and i32 %93, 31
+  %95 = shl i32 %72, 2
+  %96 = mul i32 %69, %52
+  %97 = add i32 %96, %55
+  %98 = add i32 %88, %72
+  %99 = add i32 %90, %92
+  %100 = mul i32 %99, %81
+  %101 = add i32 %100, %95
+  br label %102
+
+102:                                              ; preds = %278, %87
+  %103 = phi float [ 0.000000e+00, %87 ], [ %299, %278 ]
+  %104 = phi i32 [ %11, %87 ], [ %300, %278 ]
+  br i1 %77, label %105, label %270
+
+105:                                              ; preds = %102
+  %106 = mul i32 %104, %47
+  %107 = add i32 %101, %106
+  %108 = lshr i32 %107, 2
+  %109 = zext i32 %108 to i64
+  %110 = getelementptr inbounds %struct.InputW, %struct.InputW addrspace(1)* %1, i64 0, i32 0, i64 %109
+  %111 = load i32, i32 addrspace(1)* %110, align 4, !tbaa !47, !alias.scope !49, !noalias !50
+  %112 = and i32 %107, 3
+  switch i32 %112, label %121 [
+    i32 0, label %113
+    i32 1, label %115
+    i32 2, label %118
+  ]
+
+113:                                              ; preds = %105
+  %114 = and i32 %111, 255
+  br label %123
+
+115:                                              ; preds = %105
+  %116 = lshr i32 %111, 8
+  %117 = and i32 %116, 255
+  br label %123
+
+118:                                              ; preds = %105
+  %119 = lshr i32 %111, 16
+  %120 = and i32 %119, 255
+  br label %123
+
+121:                                              ; preds = %105
+  %122 = lshr i32 %111, 24
+  br label %123
+
+123:                                              ; preds = %121, %118, %115, %113
+  %124 = phi i32 [ %114, %113 ], [ %117, %115 ], [ %120, %118 ], [ %122, %121 ]
+  %125 = add i32 %107, 1
+  %126 = lshr i32 %125, 2
+  %127 = zext i32 %126 to i64
+  %128 = getelementptr inbounds %struct.InputW, %struct.InputW addrspace(1)* %1, i64 0, i32 0, i64 %127
+  %129 = load i32, i32 addrspace(1)* %128, align 4, !tbaa !47, !alias.scope !49, !noalias !50
+  %130 = and i32 %125, 3
+  switch i32 %130, label %139 [
+    i32 0, label %131
+    i32 1, label %133
+    i32 2, label %136
+  ]
+
+131:                                              ; preds = %123
+  %132 = and i32 %129, 255
+  br label %141
+
+133:                                              ; preds = %123
+  %134 = lshr i32 %129, 8
+  %135 = and i32 %134, 255
+  br label %141
+
+136:                                              ; preds = %123
+  %137 = lshr i32 %129, 16
+  %138 = and i32 %137, 255
+  br label %141
+
+139:                                              ; preds = %123
+  %140 = lshr i32 %129, 24
+  br label %141
+
+141:                                              ; preds = %139, %136, %133, %131
+  %142 = phi i32 [ %132, %131 ], [ %135, %133 ], [ %138, %136 ], [ %140, %139 ]
+  %143 = add i32 %107, 2
+  %144 = lshr i32 %143, 2
+  %145 = zext i32 %144 to i64
+  %146 = getelementptr inbounds %struct.InputW, %struct.InputW addrspace(1)* %1, i64 0, i32 0, i64 %145
+  %147 = load i32, i32 addrspace(1)* %146, align 4, !tbaa !47, !alias.scope !49, !noalias !50
+  %148 = and i32 %143, 3
+  switch i32 %148, label %157 [
+    i32 0, label %149
+    i32 1, label %151
+    i32 2, label %154
+  ]
+
+149:                                              ; preds = %141
+  %150 = and i32 %147, 255
+  br label %159
+
+151:                                              ; preds = %141
+  %152 = lshr i32 %147, 8
+  %153 = and i32 %152, 255
+  br label %159
+
+154:                                              ; preds = %141
+  %155 = lshr i32 %147, 16
+  %156 = and i32 %155, 255
+  br label %159
+
+157:                                              ; preds = %141
+  %158 = lshr i32 %147, 24
+  br label %159
+
+159:                                              ; preds = %157, %154, %151, %149
+  %160 = phi i32 [ %150, %149 ], [ %153, %151 ], [ %156, %154 ], [ %158, %157 ]
+  br i1 %38, label %161, label %188
+
+161:                                              ; preds = %159
+  switch i32 %85, label %186 [
+    i32 0, label %162
+    i32 1, label %164
+    i32 2, label %167
+    i32 3, label %172
+    i32 4, label %175
+    i32 5, label %178
+    i32 6, label %183
+  ]
+
+162:                                              ; preds = %161
+  %163 = and i32 %124, 7
+  br label %278
+
+164:                                              ; preds = %161
+  %165 = lshr i32 %124, 3
+  %166 = and i32 %165, 7
+  br label %278
+
+167:                                              ; preds = %161
+  %168 = lshr i32 %124, 6
+  %169 = shl nuw nsw i32 %142, 2
+  %170 = and i32 %169, 4
+  %171 = or i32 %170, %168
+  br label %278
+
+172:                                              ; preds = %161
+  %173 = lshr i32 %142, 1
+  %174 = and i32 %173, 7
+  br label %278
+
+175:                                              ; preds = %161
+  %176 = lshr i32 %142, 4
+  %177 = and i32 %176, 7
+  br label %278
+
+178:                                              ; preds = %161
+  %179 = lshr i32 %142, 7
+  %180 = shl nuw nsw i32 %160, 1
+  %181 = and i32 %180, 6
+  %182 = or i32 %181, %179
+  br label %278
+
+183:                                              ; preds = %161
+  %184 = lshr i32 %160, 2
+  %185 = and i32 %184, 7
+  br label %278
+
+186:                                              ; preds = %161
+  %187 = lshr i32 %160, 5
+  br label %278
+
+188:                                              ; preds = %159
+  br i1 %39, label %189, label %255
+
+189:                                              ; preds = %188
+  %190 = add i32 %107, 3
+  %191 = lshr i32 %190, 2
+  %192 = zext i32 %191 to i64
+  %193 = getelementptr inbounds %struct.InputW, %struct.InputW addrspace(1)* %1, i64 0, i32 0, i64 %192
+  %194 = load i32, i32 addrspace(1)* %193, align 4, !tbaa !47, !alias.scope !49, !noalias !50
+  %195 = and i32 %190, 3
+  %196 = add i32 %107, 4
+  %197 = lshr i32 %196, 2
+  %198 = zext i32 %197 to i64
+  %199 = getelementptr inbounds %struct.InputW, %struct.InputW addrspace(1)* %1, i64 0, i32 0, i64 %198
+  %200 = load i32, i32 addrspace(1)* %199, align 4, !tbaa !47, !alias.scope !49, !noalias !50
+  switch i32 %195, label %209 [
+    i32 0, label %201
+    i32 1, label %203
+    i32 2, label %206
+  ]
+
+201:                                              ; preds = %189
+  %202 = and i32 %194, 255
+  br label %211
+
+203:                                              ; preds = %189
+  %204 = lshr i32 %194, 8
+  %205 = and i32 %204, 255
+  br label %211
+
+206:                                              ; preds = %189
+  %207 = lshr i32 %194, 16
+  %208 = and i32 %207, 255
+  br label %211
+
+209:                                              ; preds = %189
+  %210 = lshr i32 %194, 24
+  br label %211
+
+211:                                              ; preds = %209, %206, %203, %201
+  %212 = phi i32 [ %202, %201 ], [ %205, %203 ], [ %208, %206 ], [ %210, %209 ]
+  switch i32 %112, label %221 [
+    i32 0, label %213
+    i32 1, label %215
+    i32 2, label %218
+  ]
+
+213:                                              ; preds = %211
+  %214 = and i32 %200, 255
+  br label %223
+
+215:                                              ; preds = %211
+  %216 = lshr i32 %200, 8
+  %217 = and i32 %216, 255
+  br label %223
+
+218:                                              ; preds = %211
+  %219 = lshr i32 %200, 16
+  %220 = and i32 %219, 255
+  br label %223
+
+221:                                              ; preds = %211
+  %222 = lshr i32 %200, 24
+  br label %223
+
+223:                                              ; preds = %221, %218, %215, %213
+  %224 = phi i32 [ %214, %213 ], [ %217, %215 ], [ %220, %218 ], [ %222, %221 ]
+  switch i32 %85, label %253 [
+    i32 0, label %225
+    i32 1, label %227
+    i32 2, label %232
+    i32 3, label %235
+    i32 4, label %240
+    i32 5, label %245
+    i32 6, label %248
+  ]
+
+225:                                              ; preds = %223
+  %226 = and i32 %124, 31
+  br label %278
+
+227:                                              ; preds = %223
+  %228 = lshr i32 %124, 5
+  %229 = shl nuw nsw i32 %142, 3
+  %230 = and i32 %229, 24
+  %231 = or i32 %230, %228
+  br label %278
+
+232:                                              ; preds = %223
+  %233 = lshr i32 %142, 2
+  %234 = and i32 %233, 31
+  br label %278
+
+235:                                              ; preds = %223
+  %236 = lshr i32 %142, 7
+  %237 = shl nuw nsw i32 %160, 1
+  %238 = and i32 %237, 30
+  %239 = or i32 %238, %236
+  br label %278
+
+240:                                              ; preds = %223
+  %241 = lshr i32 %160, 4
+  %242 = shl nuw nsw i32 %212, 4
+  %243 = and i32 %242, 16
+  %244 = or i32 %243, %241
+  br label %278
+
+245:                                              ; preds = %223
+  %246 = lshr i32 %212, 1
+  %247 = and i32 %246, 31
+  br label %278
+
+248:                                              ; preds = %223
+  %249 = lshr i32 %212, 6
+  %250 = shl nuw nsw i32 %224, 2
+  %251 = and i32 %250, 28
+  %252 = or i32 %251, %249
+  br label %278
+
+253:                                              ; preds = %223
+  %254 = lshr i32 %224, 3
+  br label %278
+
+255:                                              ; preds = %188
+  switch i32 %85, label %268 [
+    i32 0, label %256
+    i32 1, label %258
+    i32 2, label %263
+  ]
+
+256:                                              ; preds = %255
+  %257 = and i32 %124, 63
+  br label %278
+
+258:                                              ; preds = %255
+  %259 = lshr i32 %124, 6
+  %260 = shl nuw nsw i32 %142, 2
+  %261 = and i32 %260, 60
+  %262 = or i32 %261, %259
+  br label %278
+
+263:                                              ; preds = %255
+  %264 = lshr i32 %142, 4
+  %265 = shl nuw nsw i32 %160, 4
+  %266 = and i32 %265, 48
+  %267 = or i32 %266, %264
+  br label %278
+
+268:                                              ; preds = %255
+  %269 = lshr i32 %160, 2
+  br label %278
+
+270:                                              ; preds = %102
+  %271 = mul i32 %104, %48
+  %272 = add i32 %98, %271
+  %273 = zext i32 %272 to i64
+  %274 = getelementptr inbounds %struct.InputW, %struct.InputW addrspace(1)* %1, i64 0, i32 0, i64 %273
+  %275 = load i32, i32 addrspace(1)* %274, align 4, !tbaa !47, !alias.scope !49, !noalias !50
+  %276 = lshr i32 %275, %94
+  %277 = and i32 %276, %45
+  br label %278
+
+278:                                              ; preds = %270, %268, %263, %258, %256, %253, %248, %245, %240, %235, %232, %227, %225, %186, %183, %178, %175, %172, %167, %164, %162
+  %279 = phi i32 [ %277, %270 ], [ %163, %162 ], [ %166, %164 ], [ %171, %167 ], [ %174, %172 ], [ %177, %175 ], [ %182, %178 ], [ %185, %183 ], [ %187, %186 ], [ %226, %225 ], [ %231, %227 ], [ %234, %232 ], [ %239, %235 ], [ %244, %240 ], [ %247, %245 ], [ %252, %248 ], [ %254, %253 ], [ %257, %256 ], [ %262, %258 ], [ %267, %263 ], [ %269, %268 ]
+  %280 = add i32 %97, %104
+  %281 = zext i32 %280 to i64
+  %282 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %281
+  %283 = load float, float addrspace(1)* %282, align 4, !tbaa !51, !alias.scope !52, !noalias !53
+  %284 = mul i32 %104, %86
+  %285 = add i32 %284, %84
+  %286 = add i32 %285, %74
+  %287 = zext i32 %286 to i64
+  %288 = getelementptr inbounds %struct.Scales, %struct.Scales addrspace(1)* %3, i64 0, i32 0, i64 %287
+  %289 = load float, float addrspace(1)* %288, align 4, !tbaa !51, !alias.scope !54, !noalias !55
+  %290 = tail call fast float @air.convert.f.f32.u.i32(i32 %279) #4
+  %291 = tail call fast float @_Z7spvFMulIfET_S0_S0_(float %289, float %290) #5
+  %292 = add i32 %285, %50
+  %293 = add i32 %292, %73
+  %294 = zext i32 %293 to i64
+  %295 = getelementptr inbounds %struct.Biases, %struct.Biases addrspace(1)* %4, i64 0, i32 0, i64 %294
+  %296 = load float, float addrspace(1)* %295, align 4, !tbaa !51, !alias.scope !56, !noalias !57
+  %297 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %291, float %296) #5
+  %298 = tail call fast float @_Z7spvFMulIfET_S0_S0_(float %283, float %297) #5
+  %299 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %103, float %298) #5
+  %300 = add i32 %104, 32
+  %301 = icmp ult i32 %300, %52
+  br i1 %301, label %102, label %517, !llvm.loop !58
+
+302:                                              ; preds = %80
+  %303 = udiv i32 %52, %15
+  %304 = add i32 %72, %58
+  %305 = mul i32 %303, %28
+  br i1 %53, label %306, label %517
+
+306:                                              ; preds = %302
+  %307 = mul i32 %69, %52
+  %308 = add i32 %307, %55
+  %309 = shl i32 %304, 2
+  br label %310
+
+310:                                              ; preds = %499, %306
+  %311 = phi i32 [ %11, %306 ], [ %515, %499 ]
+  %312 = phi float [ 0.000000e+00, %306 ], [ %514, %499 ]
+  %313 = udiv i32 %311, %15
+  %314 = add i32 %308, %311
+  %315 = zext i32 %314 to i64
+  %316 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %315
+  %317 = load float, float addrspace(1)* %316, align 4, !tbaa !51, !alias.scope !52, !noalias !53
+  %318 = udiv i32 %311, %82
+  br i1 %77, label %319, label %488
+
+319:                                              ; preds = %310
+  %320 = mul i32 %318, %81
+  %321 = add i32 %320, %309
+  %322 = lshr i32 %321, 2
+  %323 = zext i32 %322 to i64
+  %324 = getelementptr inbounds %struct.InputW, %struct.InputW addrspace(1)* %1, i64 0, i32 0, i64 %323
+  %325 = load i32, i32 addrspace(1)* %324, align 4, !tbaa !47, !alias.scope !49, !noalias !50
+  %326 = and i32 %321, 3
+  switch i32 %326, label %335 [
+    i32 0, label %327
+    i32 1, label %329
+    i32 2, label %332
+  ]
+
+327:                                              ; preds = %319
+  %328 = and i32 %325, 255
+  br label %337
+
+329:                                              ; preds = %319
+  %330 = lshr i32 %325, 8
+  %331 = and i32 %330, 255
+  br label %337
+
+332:                                              ; preds = %319
+  %333 = lshr i32 %325, 16
+  %334 = and i32 %333, 255
+  br label %337
+
+335:                                              ; preds = %319
+  %336 = lshr i32 %325, 24
+  br label %337
+
+337:                                              ; preds = %335, %332, %329, %327
+  %338 = phi i32 [ %328, %327 ], [ %331, %329 ], [ %334, %332 ], [ %336, %335 ]
+  %339 = add i32 %321, 1
+  %340 = lshr i32 %339, 2
+  %341 = zext i32 %340 to i64
+  %342 = getelementptr inbounds %struct.InputW, %struct.InputW addrspace(1)* %1, i64 0, i32 0, i64 %341
+  %343 = load i32, i32 addrspace(1)* %342, align 4, !tbaa !47, !alias.scope !49, !noalias !50
+  %344 = and i32 %339, 3
+  switch i32 %344, label %353 [
+    i32 0, label %345
+    i32 1, label %347
+    i32 2, label %350
+  ]
+
+345:                                              ; preds = %337
+  %346 = and i32 %343, 255
+  br label %355
+
+347:                                              ; preds = %337
+  %348 = lshr i32 %343, 8
+  %349 = and i32 %348, 255
+  br label %355
+
+350:                                              ; preds = %337
+  %351 = lshr i32 %343, 16
+  %352 = and i32 %351, 255
+  br label %355
+
+353:                                              ; preds = %337
+  %354 = lshr i32 %343, 24
+  br label %355
+
+355:                                              ; preds = %353, %350, %347, %345
+  %356 = phi i32 [ %346, %345 ], [ %349, %347 ], [ %352, %350 ], [ %354, %353 ]
+  %357 = add i32 %321, 2
+  %358 = lshr i32 %357, 2
+  %359 = zext i32 %358 to i64
+  %360 = getelementptr inbounds %struct.InputW, %struct.InputW addrspace(1)* %1, i64 0, i32 0, i64 %359
+  %361 = load i32, i32 addrspace(1)* %360, align 4, !tbaa !47, !alias.scope !49, !noalias !50
+  %362 = and i32 %357, 3
+  switch i32 %362, label %371 [
+    i32 0, label %363
+    i32 1, label %365
+    i32 2, label %368
+  ]
+
+363:                                              ; preds = %355
+  %364 = and i32 %361, 255
+  br label %373
+
+365:                                              ; preds = %355
+  %366 = lshr i32 %361, 8
+  %367 = and i32 %366, 255
+  br label %373
+
+368:                                              ; preds = %355
+  %369 = lshr i32 %361, 16
+  %370 = and i32 %369, 255
+  br label %373
+
+371:                                              ; preds = %355
+  %372 = lshr i32 %361, 24
+  br label %373
+
+373:                                              ; preds = %371, %368, %365, %363
+  %374 = phi i32 [ %364, %363 ], [ %367, %365 ], [ %370, %368 ], [ %372, %371 ]
+  %375 = urem i32 %311, %82
+  br i1 %38, label %376, label %403
+
+376:                                              ; preds = %373
+  switch i32 %375, label %401 [
+    i32 0, label %377
+    i32 1, label %379
+    i32 2, label %382
+    i32 3, label %387
+    i32 4, label %390
+    i32 5, label %393
+    i32 6, label %398
+  ]
+
+377:                                              ; preds = %376
+  %378 = and i32 %338, 7
+  br label %485
+
+379:                                              ; preds = %376
+  %380 = lshr i32 %338, 3
+  %381 = and i32 %380, 7
+  br label %485
+
+382:                                              ; preds = %376
+  %383 = lshr i32 %338, 6
+  %384 = shl nuw nsw i32 %356, 2
+  %385 = and i32 %384, 4
+  %386 = or i32 %385, %383
+  br label %485
+
+387:                                              ; preds = %376
+  %388 = lshr i32 %356, 1
+  %389 = and i32 %388, 7
+  br label %485
+
+390:                                              ; preds = %376
+  %391 = lshr i32 %356, 4
+  %392 = and i32 %391, 7
+  br label %485
+
+393:                                              ; preds = %376
+  %394 = lshr i32 %356, 7
+  %395 = shl nuw nsw i32 %374, 1
+  %396 = and i32 %395, 6
+  %397 = or i32 %396, %394
+  br label %485
+
+398:                                              ; preds = %376
+  %399 = lshr i32 %374, 2
+  %400 = and i32 %399, 7
+  br label %485
+
+401:                                              ; preds = %376
+  %402 = lshr i32 %374, 5
+  br label %485
+
+403:                                              ; preds = %373
+  br i1 %39, label %404, label %470
+
+404:                                              ; preds = %403
+  %405 = add i32 %321, 3
+  %406 = lshr i32 %405, 2
+  %407 = zext i32 %406 to i64
+  %408 = getelementptr inbounds %struct.InputW, %struct.InputW addrspace(1)* %1, i64 0, i32 0, i64 %407
+  %409 = load i32, i32 addrspace(1)* %408, align 4, !tbaa !47, !alias.scope !49, !noalias !50
+  %410 = and i32 %405, 3
+  %411 = add i32 %321, 4
+  %412 = lshr i32 %411, 2
+  %413 = zext i32 %412 to i64
+  %414 = getelementptr inbounds %struct.InputW, %struct.InputW addrspace(1)* %1, i64 0, i32 0, i64 %413
+  %415 = load i32, i32 addrspace(1)* %414, align 4, !tbaa !47, !alias.scope !49, !noalias !50
+  switch i32 %410, label %424 [
+    i32 0, label %416
+    i32 1, label %418
+    i32 2, label %421
+  ]
+
+416:                                              ; preds = %404
+  %417 = and i32 %409, 255
+  br label %426
+
+418:                                              ; preds = %404
+  %419 = lshr i32 %409, 8
+  %420 = and i32 %419, 255
+  br label %426
+
+421:                                              ; preds = %404
+  %422 = lshr i32 %409, 16
+  %423 = and i32 %422, 255
+  br label %426
+
+424:                                              ; preds = %404
+  %425 = lshr i32 %409, 24
+  br label %426
+
+426:                                              ; preds = %424, %421, %418, %416
+  %427 = phi i32 [ %417, %416 ], [ %420, %418 ], [ %423, %421 ], [ %425, %424 ]
+  switch i32 %326, label %436 [
+    i32 0, label %428
+    i32 1, label %430
+    i32 2, label %433
+  ]
+
+428:                                              ; preds = %426
+  %429 = and i32 %415, 255
+  br label %438
+
+430:                                              ; preds = %426
+  %431 = lshr i32 %415, 8
+  %432 = and i32 %431, 255
+  br label %438
+
+433:                                              ; preds = %426
+  %434 = lshr i32 %415, 16
+  %435 = and i32 %434, 255
+  br label %438
+
+436:                                              ; preds = %426
+  %437 = lshr i32 %415, 24
+  br label %438
+
+438:                                              ; preds = %436, %433, %430, %428
+  %439 = phi i32 [ %429, %428 ], [ %432, %430 ], [ %435, %433 ], [ %437, %436 ]
+  switch i32 %375, label %468 [
+    i32 0, label %440
+    i32 1, label %442
+    i32 2, label %447
+    i32 3, label %450
+    i32 4, label %455
+    i32 5, label %460
+    i32 6, label %463
+  ]
+
+440:                                              ; preds = %438
+  %441 = and i32 %338, 31
+  br label %485
+
+442:                                              ; preds = %438
+  %443 = lshr i32 %338, 5
+  %444 = shl nuw nsw i32 %356, 3
+  %445 = and i32 %444, 24
+  %446 = or i32 %445, %443
+  br label %485
+
+447:                                              ; preds = %438
+  %448 = lshr i32 %356, 2
+  %449 = and i32 %448, 31
+  br label %485
+
+450:                                              ; preds = %438
+  %451 = lshr i32 %356, 7
+  %452 = shl nuw nsw i32 %374, 1
+  %453 = and i32 %452, 30
+  %454 = or i32 %453, %451
+  br label %485
+
+455:                                              ; preds = %438
+  %456 = lshr i32 %374, 4
+  %457 = shl nuw nsw i32 %427, 4
+  %458 = and i32 %457, 16
+  %459 = or i32 %458, %456
+  br label %485
+
+460:                                              ; preds = %438
+  %461 = lshr i32 %427, 1
+  %462 = and i32 %461, 31
+  br label %485
+
+463:                                              ; preds = %438
+  %464 = lshr i32 %427, 6
+  %465 = shl nuw nsw i32 %439, 2
+  %466 = and i32 %465, 28
+  %467 = or i32 %466, %464
+  br label %485
+
+468:                                              ; preds = %438
+  %469 = lshr i32 %439, 3
+  br label %485
+
+470:                                              ; preds = %403
+  switch i32 %375, label %483 [
+    i32 0, label %471
+    i32 1, label %473
+    i32 2, label %478
+  ]
+
+471:                                              ; preds = %470
+  %472 = and i32 %338, 63
+  br label %485
+
+473:                                              ; preds = %470
+  %474 = lshr i32 %338, 6
+  %475 = shl nuw nsw i32 %356, 2
+  %476 = and i32 %475, 60
+  %477 = or i32 %476, %474
+  br label %485
+
+478:                                              ; preds = %470
+  %479 = lshr i32 %356, 4
+  %480 = shl nuw nsw i32 %374, 4
+  %481 = and i32 %480, 48
+  %482 = or i32 %481, %479
+  br label %485
+
+483:                                              ; preds = %470
+  %484 = lshr i32 %374, 2
+  br label %485
+
+485:                                              ; preds = %483, %478, %473, %471, %468, %463, %460, %455, %450, %447, %442, %440, %401, %398, %393, %390, %387, %382, %379, %377
+  %486 = phi i32 [ %378, %377 ], [ %381, %379 ], [ %386, %382 ], [ %389, %387 ], [ %392, %390 ], [ %397, %393 ], [ %400, %398 ], [ %402, %401 ], [ %441, %440 ], [ %446, %442 ], [ %449, %447 ], [ %454, %450 ], [ %459, %455 ], [ %462, %460 ], [ %467, %463 ], [ %469, %468 ], [ %472, %471 ], [ %477, %473 ], [ %482, %478 ], [ %484, %483 ]
+  %487 = tail call fast float @air.convert.f.f32.u.i32(i32 %486) #4
+  br label %499
+
+488:                                              ; preds = %310
+  %489 = add i32 %318, %304
+  %490 = zext i32 %489 to i64
+  %491 = getelementptr inbounds %struct.InputW, %struct.InputW addrspace(1)* %1, i64 0, i32 0, i64 %490
+  %492 = load i32, i32 addrspace(1)* %491, align 4, !tbaa !47, !alias.scope !49, !noalias !50
+  %493 = urem i32 %311, %82
+  %494 = mul i32 %493, %13
+  %495 = and i32 %494, 31
+  %496 = lshr i32 %492, %495
+  %497 = and i32 %496, %45
+  %498 = tail call fast float @air.convert.f.f32.u.i32(i32 %497) #4
+  br label %499
+
+499:                                              ; preds = %488, %485
+  %500 = phi float [ %487, %485 ], [ %498, %488 ]
+  %501 = add i32 %313, %305
+  %502 = add i32 %501, %74
+  %503 = zext i32 %502 to i64
+  %504 = getelementptr inbounds %struct.Scales, %struct.Scales addrspace(1)* %3, i64 0, i32 0, i64 %503
+  %505 = load float, float addrspace(1)* %504, align 4, !tbaa !51, !alias.scope !54, !noalias !55
+  %506 = tail call fast float @_Z7spvFMulIfET_S0_S0_(float %505, float %500) #5
+  %507 = add i32 %501, %50
+  %508 = add i32 %507, %73
+  %509 = zext i32 %508 to i64
+  %510 = getelementptr inbounds %struct.Biases, %struct.Biases addrspace(1)* %4, i64 0, i32 0, i64 %509
+  %511 = load float, float addrspace(1)* %510, align 4, !tbaa !51, !alias.scope !56, !noalias !57
+  %512 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %506, float %511) #5
+  %513 = tail call fast float @_Z7spvFMulIfET_S0_S0_(float %317, float %512) #5
+  %514 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %312, float %513) #5
+  %515 = add i32 %311, 32
+  %516 = icmp ult i32 %515, %52
+  br i1 %516, label %310, label %517, !llvm.loop !60
+
+517:                                              ; preds = %499, %302, %278, %83, %68
+  %518 = phi float [ 0.000000e+00, %68 ], [ 0.000000e+00, %302 ], [ 0.000000e+00, %83 ], [ %514, %499 ], [ %299, %278 ]
+  store float %518, float addrspace(3)* %60, align 4, !tbaa !51
+  tail call void @air.wg.barrier(i32 2, i32 1) #6
+  br label %520
+
+519:                                              ; preds = %533
+  br i1 %63, label %541, label %535
+
+520:                                              ; preds = %533, %517
+  %521 = phi i32 [ 1, %517 ], [ %522, %533 ]
+  %522 = shl nuw nsw i32 %521, 1
+  %523 = add i32 %522, 31
+  %524 = and i32 %523, %11
+  %525 = icmp eq i32 %524, 0
+  br i1 %525, label %526, label %533
+
+526:                                              ; preds = %520
+  %527 = add i32 %521, %9
+  %528 = zext i32 %527 to i64
+  %529 = getelementptr inbounds %struct.spvUnsafeArray, %struct.spvUnsafeArray addrspace(3)* @_ZZ5main0RU11MTLconstantK6ParamsRU9MTLdevice6InputWRU9MTLdevice6InputXRU9MTLdevice6ScalesRU9MTLdevice6BiasesRU9MTLdevice6OutputDv3_jSH_E14reduce_scratch, i64 0, i32 0, i64 %528
+  %530 = load float, float addrspace(3)* %529, align 4, !tbaa !51
+  %531 = load float, float addrspace(3)* %60, align 4, !tbaa !51
+  %532 = fadd fast float %531, %530
+  store float %532, float addrspace(3)* %60, align 4, !tbaa !51
+  br label %533
+
+533:                                              ; preds = %526, %520
+  tail call void @air.wg.barrier(i32 2, i32 1) #6
+  %534 = icmp ult i32 %521, 16
+  br i1 %534, label %520, label %519, !llvm.loop !61
+
+535:                                              ; preds = %519
+  %536 = load float, float addrspace(3)* %60, align 4, !tbaa !51
+  %537 = mul i32 %69, %30
+  %538 = add i32 %66, %537
+  %539 = zext i32 %538 to i64
+  %540 = getelementptr inbounds %struct.Output, %struct.Output addrspace(1)* %5, i64 0, i32 0, i64 %539
+  store float %536, float addrspace(1)* %540, align 4, !tbaa !51, !alias.scope !62, !noalias !63
+  br label %541
+
+541:                                              ; preds = %535, %519
+  %542 = add nuw i32 %69, 1
+  %543 = icmp eq i32 %542, %21
+  br i1 %543, label %67, label %68, !llvm.loop !64
+}
+
+; Function Attrs: convergent mustprogress noinline nounwind optnone
+define linkonce_odr float @_Z7spvFAddIfET_S0_S0_(float %0, float %1) local_unnamed_addr #1 {
+  %3 = alloca float, align 4
+  %4 = alloca float, align 4
+  store float %0, float* %3, align 4, !tbaa !51
+  store float %1, float* %4, align 4, !tbaa !51
+  %5 = load float, float* %3, align 4, !tbaa !51
+  %6 = load float, float* %4, align 4, !tbaa !51
+  %7 = call fast float @air.fma.f32(float 1.000000e+00, float %5, float %6) #4
+  ret float %7
+}
+
+; Function Attrs: convergent mustprogress noinline nounwind optnone
+define linkonce_odr float @_Z7spvFMulIfET_S0_S0_(float %0, float %1) local_unnamed_addr #1 {
+  %3 = alloca float, align 4
+  %4 = alloca float, align 4
+  store float %0, float* %3, align 4, !tbaa !51
+  store float %1, float* %4, align 4, !tbaa !51
+  %5 = load float, float* %3, align 4, !tbaa !51
+  %6 = load float, float* %4, align 4, !tbaa !51
+  %7 = call fast float @air.fma.f32(float %5, float %6, float 0.000000e+00) #4
+  ret float %7
+}
+
+; Function Attrs: mustprogress nofree nosync nounwind readnone willreturn
+declare float @air.convert.f.f32.u.i32(i32) local_unnamed_addr #2
+
+; Function Attrs: convergent mustprogress nounwind willreturn
+declare void @air.wg.barrier(i32, i32) local_unnamed_addr #3
+
+; Function Attrs: mustprogress nofree nosync nounwind readnone willreturn
+declare float @air.fma.f32(float, float, float) local_unnamed_addr #2
+
+attributes #0 = { convergent mustprogress nounwind "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="96" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
+attributes #1 = { convergent mustprogress noinline nounwind optnone "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="0" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
+attributes #2 = { mustprogress nofree nosync nounwind readnone willreturn }
+attributes #3 = { convergent mustprogress nounwind willreturn }
+attributes #4 = { nounwind readnone willreturn }
+attributes #5 = { convergent nobuiltin "no-builtins" }
+attributes #6 = { convergent nounwind willreturn }
+
+!llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8}
+!air.kernel = !{!9}
+!air.compile_options = !{!23, !24, !25}
+!llvm.ident = !{!26}
+!air.version = !{!27}
+!air.language_version = !{!28}
+!air.source_file_name = !{!29}
+
+!0 = !{i32 2, !"SDK Version", [2 x i32] [i32 27, i32 2]}
+!1 = !{i32 1, !"wchar_size", i32 4}
+!2 = !{i32 7, !"frame-pointer", i32 2}
+!3 = !{i32 7, !"air.max_device_buffers", i32 31}
+!4 = !{i32 7, !"air.max_constant_buffers", i32 31}
+!5 = !{i32 7, !"air.max_threadgroup_buffers", i32 31}
+!6 = !{i32 7, !"air.max_textures", i32 128}
+!7 = !{i32 7, !"air.max_read_write_textures", i32 8}
+!8 = !{i32 7, !"air.max_samplers", i32 16}
+!9 = !{void (%struct.Params addrspace(2)*, %struct.InputW addrspace(1)*, %struct.InputX addrspace(1)*, %struct.Scales addrspace(1)*, %struct.Biases addrspace(1)*, %struct.Output addrspace(1)*, <3 x i32>, <3 x i32>)* @main0, !10, !11}
+!10 = !{}
+!11 = !{!12, !14, !16, !18, !19, !20, !21, !22}
+!12 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 120, !"air.location_index", i32 0, i32 1, !"air.read", !"air.struct_type_info", !13, !"air.arg_type_size", i32 120, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"Params", !"air.arg_name", !"params"}
+!13 = !{i32 0, i32 4, i32 0, !"uint", !"count", i32 4, i32 4, i32 0, !"uint", !"operation", i32 8, i32 4, i32 0, !"uint", !"lhs_size", i32 12, i32 4, i32 0, !"uint", !"rhs_size", i32 16, i32 4, i32 0, !"uint", !"reduce_size", i32 20, i32 4, i32 0, !"uint", !"output_size", i32 24, i32 4, i32 0, !"uint", !"lhs_offset", i32 28, i32 4, i32 0, !"uint", !"rhs_offset", i32 32, i32 4, i32 0, !"uint", !"output_offset", i32 36, i32 4, i32 0, !"uint", !"aux_size", i32 40, i32 4, i32 0, !"uint", !"aux_offset", i32 44, i32 4, i32 0, !"uint", !"matrix_m", i32 48, i32 4, i32 0, !"uint", !"matrix_n", i32 52, i32 4, i32 0, !"uint", !"matrix_k", i32 56, i32 4, i32 0, !"uint", !"flags", i32 60, i32 4, i32 0, !"float", !"alpha", i32 64, i32 4, i32 0, !"float", !"beta", i32 68, i32 4, i32 0, !"uint", !"dims", i32 72, i32 4, i32 4, !"uint", !"shape", i32 88, i32 4, i32 4, !"uint", !"in_strides", i32 104, i32 4, i32 4, !"uint", !"out_strides"}
+!14 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.struct_type_info", !15, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"InputW", !"air.arg_name", !"input_w"}
+!15 = !{i32 0, i32 4, i32 1, !"uint", !"values"}
+!16 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.struct_type_info", !17, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"InputX", !"air.arg_name", !"input_x"}
+!17 = !{i32 0, i32 4, i32 1, !"float", !"values"}
+!18 = !{i32 3, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 3, i32 1, !"air.read_write", !"air.struct_type_info", !17, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"Scales", !"air.arg_name", !"scales"}
+!19 = !{i32 4, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 4, i32 1, !"air.read_write", !"air.struct_type_info", !17, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"Biases", !"air.arg_name", !"biases"}
+!20 = !{i32 5, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 5, i32 1, !"air.read_write", !"air.struct_type_info", !17, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"Output", !"air.arg_name", !"output_data"}
+!21 = !{i32 6, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"uint3", !"air.arg_name", !"gl_LocalInvocationID"}
+!22 = !{i32 7, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"gl_WorkGroupID"}
+!23 = !{!"air.compile.denorms_disable"}
+!24 = !{!"air.compile.fast_math_enable"}
+!25 = !{!"air.compile.framebuffer_fetch_enable"}
+!26 = !{!"Apple metal version 32023.922 (metalfe-32023.922.4)"}
+!27 = !{i32 2, i32 4, i32 0}
+!28 = !{!"Metal", i32 2, i32 4, i32 0}
+!29 = !{!"/Users/joshuawarren/qmv-agx-msl/qmm_plain.msl"}
+!30 = !{!31, !32, i64 4}
+!31 = !{!"_ZTS6Params", !32, i64 0, !32, i64 4, !32, i64 8, !32, i64 12, !32, i64 16, !32, i64 20, !32, i64 24, !32, i64 28, !32, i64 32, !32, i64 36, !32, i64 40, !32, i64 44, !32, i64 48, !32, i64 52, !32, i64 56, !35, i64 60, !35, i64 64, !32, i64 68, !33, i64 72, !33, i64 88, !33, i64 104}
+!32 = !{!"int", !33, i64 0}
+!33 = !{!"omnipotent char", !34, i64 0}
+!34 = !{!"Simple C++ TBAA"}
+!35 = !{!"float", !33, i64 0}
+!36 = !{!37}
+!37 = distinct !{!37, !38, !"air-alias-scope-arg(0)"}
+!38 = distinct !{!38, !"air-alias-scopes(main0)"}
+!39 = !{!40, !41, !42, !43, !44}
+!40 = distinct !{!40, !38, !"air-alias-scope-arg(1)"}
+!41 = distinct !{!41, !38, !"air-alias-scope-arg(2)"}
+!42 = distinct !{!42, !38, !"air-alias-scope-arg(3)"}
+!43 = distinct !{!43, !38, !"air-alias-scope-arg(4)"}
+!44 = distinct !{!44, !38, !"air-alias-scope-arg(5)"}
+!45 = !{!31, !32, i64 16}
+!46 = !{!31, !32, i64 56}
+!47 = !{!32, !32, i64 0}
+!48 = !{!31, !32, i64 48}
+!49 = !{!40}
+!50 = !{!37, !41, !42, !43, !44}
+!51 = !{!35, !35, i64 0}
+!52 = !{!41}
+!53 = !{!37, !40, !42, !43, !44}
+!54 = !{!42}
+!55 = !{!37, !40, !41, !43, !44}
+!56 = !{!43}
+!57 = !{!37, !40, !41, !42, !44}
+!58 = distinct !{!58, !59}
+!59 = !{!"llvm.loop.mustprogress"}
+!60 = distinct !{!60, !59}
+!61 = distinct !{!61, !59}
+!62 = !{!44}
+!63 = !{!37, !40, !41, !42, !43}
+!64 = distinct !{!64, !59}

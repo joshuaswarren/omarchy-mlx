@@ -1,0 +1,586 @@
+
+qmm_3m.air:	file format LLVM IR
+
+0x00000000000000 -- main0:
+0x00000000000000 -- _Z7spvFAddIfET_S0_S0_:
+0x00000000000000 -- _Z7spvFSubIfET_S0_S0_:
+0x00000000000000 -- _Z7spvFMulIfET_S0_S0_:
+0x00000000000000 -- air.fma.f32:
+0x00000000000000 -- air.wg.barrier:
+0x00000000000000 -- _ZZ5main0RU11MTLconstantK6ParamsRU9MTLdevice6InputWRU9MTLdevice6InputXRU9MTLdevice6ScalesRU9MTLdevice6BiasesRU9MTLdevice6OutputDv3_jSH_E14reduce_scratch:
+; ModuleID = 'qmm_3m.air'
+source_filename = "/Users/joshuawarren/qmv-agx-msl/qmm_3m.msl"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v24-apple-macosx12.0.0"
+
+%struct.spvUnsafeArray = type { [256 x float] }
+%struct.Params = type { i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, float, float, i32, [4 x i32], [4 x i32], [4 x i32] }
+%struct.InputW = type { [1 x i32] }
+%struct.InputX = type { [1 x float] }
+%struct.Scales = type { [1 x float] }
+%struct.Biases = type { [1 x float] }
+%struct.Output = type { [1 x float] }
+
+@_ZZ5main0RU11MTLconstantK6ParamsRU9MTLdevice6InputWRU9MTLdevice6InputXRU9MTLdevice6ScalesRU9MTLdevice6BiasesRU9MTLdevice6OutputDv3_jSH_E14reduce_scratch = internal unnamed_addr addrspace(3) global %struct.spvUnsafeArray zeroinitializer, align 4
+
+; Function Attrs: convergent mustprogress nounwind
+define void @main0(%struct.Params addrspace(2)* nocapture readonly align 4 dereferenceable(120) "air-buffer-no-alias" %0, %struct.InputW addrspace(1)* nocapture readonly align 4 dereferenceable(4) "air-buffer-no-alias" %1, %struct.InputX addrspace(1)* nocapture readonly align 4 dereferenceable(4) "air-buffer-no-alias" %2, %struct.Scales addrspace(1)* nocapture readonly align 4 dereferenceable(4) "air-buffer-no-alias" %3, %struct.Biases addrspace(1)* nocapture readonly align 4 dereferenceable(4) "air-buffer-no-alias" %4, %struct.Output addrspace(1)* nocapture writeonly align 4 dereferenceable(4) "air-buffer-no-alias" %5, <3 x i32> %6, <3 x i32> %7) local_unnamed_addr #0 {
+  %9 = extractelement <3 x i32> %6, i64 0
+  %10 = lshr i32 %9, 5
+  %11 = and i32 %9, 31
+  %12 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 18, i64 0
+  %13 = load i32, i32 addrspace(2)* %12, align 4, !tbaa !30, !alias.scope !34, !noalias !37
+  %14 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 18, i64 1
+  %15 = load i32, i32 addrspace(2)* %14, align 4, !tbaa !30, !alias.scope !34, !noalias !37
+  %16 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 18, i64 2
+  %17 = load i32, i32 addrspace(2)* %16, align 4, !tbaa !30, !alias.scope !34, !noalias !37
+  %18 = extractelement <3 x i32> %7, i64 0
+  %19 = shl i32 %18, 3
+  %20 = add i32 %19, %10
+  %21 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 12
+  %22 = load i32, i32 addrspace(2)* %21, align 4, !tbaa !43, !alias.scope !34, !noalias !37
+  %23 = icmp ult i32 %20, %22
+  %24 = icmp eq i32 %13, 0
+  br i1 %24, label %57, label %25
+
+25:                                               ; preds = %8
+  %26 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 7
+  %27 = load i32, i32 addrspace(2)* %26, align 4
+  %28 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 10
+  %29 = load i32, i32 addrspace(2)* %28, align 4
+  %30 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 13
+  %31 = load i32, i32 addrspace(2)* %30, align 4
+  %32 = lshr i32 %31, 3
+  %33 = lshr i32 %31, 6
+  %34 = mul i32 %32, %20
+  %35 = mul i32 %33, %20
+  %36 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 9
+  %37 = load i32, i32 addrspace(2)* %36, align 4
+  %38 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 6
+  %39 = load i32, i32 addrspace(2)* %38, align 4
+  %40 = and i32 %31, 511
+  %41 = icmp eq i32 %40, 0
+  %42 = and i32 %22, 7
+  %43 = icmp eq i32 %42, 0
+  %44 = select i1 %41, i1 %43, i1 false
+  %45 = icmp ult i32 %11, %32
+  %46 = shl nuw nsw i32 %11, 1
+  %47 = icmp ult i32 %46, %32
+  %48 = zext i32 %9 to i64
+  %49 = getelementptr inbounds %struct.spvUnsafeArray, %struct.spvUnsafeArray addrspace(3)* @_ZZ5main0RU11MTLconstantK6ParamsRU9MTLdevice6InputWRU9MTLdevice6InputXRU9MTLdevice6ScalesRU9MTLdevice6BiasesRU9MTLdevice6OutputDv3_jSH_E14reduce_scratch, i64 0, i32 0, i64 %48
+  %50 = icmp ne i32 %11, 0
+  %51 = xor i1 %23, true
+  %52 = select i1 %50, i1 true, i1 %51
+  %53 = getelementptr inbounds %struct.Params, %struct.Params addrspace(2)* %0, i64 0, i32 8
+  %54 = load i32, i32 addrspace(2)* %53, align 4
+  %55 = add i32 %34, %27
+  %56 = add i32 %54, %20
+  br label %58
+
+57:                                               ; preds = %407, %8
+  ret void
+
+58:                                               ; preds = %407, %25
+  %59 = phi i32 [ 0, %25 ], [ %408, %407 ]
+  br i1 %23, label %60, label %383
+
+60:                                               ; preds = %58
+  %61 = mul i32 %59, %15
+  %62 = mul i32 %59, %17
+  %63 = add i32 %55, %61
+  %64 = add i32 %62, %35
+  %65 = add i32 %64, %29
+  %66 = add i32 %64, %37
+  %67 = mul i32 %59, %31
+  %68 = add i32 %67, %39
+  br i1 %44, label %70, label %69
+
+69:                                               ; preds = %60
+  br i1 %45, label %273, label %383
+
+70:                                               ; preds = %60
+  br i1 %47, label %71, label %383
+
+71:                                               ; preds = %71, %70
+  %72 = phi float [ %270, %71 ], [ 0.000000e+00, %70 ]
+  %73 = phi i32 [ %271, %71 ], [ %46, %70 ]
+  %74 = add i32 %73, %63
+  %75 = zext i32 %74 to i64
+  %76 = getelementptr inbounds %struct.InputW, %struct.InputW addrspace(1)* %1, i64 0, i32 0, i64 %75
+  %77 = load i32, i32 addrspace(1)* %76, align 4, !tbaa !30, !alias.scope !46, !noalias !47
+  %78 = shl i32 %73, 3
+  %79 = add i32 %78, %68
+  %80 = zext i32 %79 to i64
+  %81 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %80
+  %82 = load float, float addrspace(1)* %81, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %83 = add i32 %79, 1
+  %84 = zext i32 %83 to i64
+  %85 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %84
+  %86 = load float, float addrspace(1)* %85, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %87 = add i32 %79, 2
+  %88 = zext i32 %87 to i64
+  %89 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %88
+  %90 = load float, float addrspace(1)* %89, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %91 = add i32 %79, 3
+  %92 = zext i32 %91 to i64
+  %93 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %92
+  %94 = load float, float addrspace(1)* %93, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %95 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %82, float %86) #4
+  %96 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %95, float %90) #4
+  %97 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %96, float %94) #4
+  %98 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float 0.000000e+00, float %97) #4
+  %99 = lshr i32 %77, 12
+  %100 = and i32 %99, 15
+  %101 = or i32 %100, 1258291200
+  %102 = bitcast i32 %101 to float
+  %103 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %102, float 0x4160000000000000) #4
+  %104 = lshr i32 %77, 8
+  %105 = and i32 %104, 15
+  %106 = or i32 %105, 1258291200
+  %107 = bitcast i32 %106 to float
+  %108 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %107, float 0x4160000000000000) #4
+  %109 = lshr i32 %77, 4
+  %110 = and i32 %109, 15
+  %111 = or i32 %110, 1258291200
+  %112 = bitcast i32 %111 to float
+  %113 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %112, float 0x4160000000000000) #4
+  %114 = and i32 %77, 15
+  %115 = or i32 %114, 1258291200
+  %116 = bitcast i32 %115 to float
+  %117 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %116, float 0x4160000000000000) #4
+  %118 = tail call fast float @_Z7spvFMulIfET_S0_S0_(float %82, float %117) #4
+  %119 = tail call fast float @air.fma.f32(float %86, float %113, float %118) #5
+  %120 = tail call fast float @air.fma.f32(float %90, float %108, float %119) #5
+  %121 = tail call fast float @air.fma.f32(float %94, float %103, float %120) #5
+  %122 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float 0.000000e+00, float %121) #4
+  %123 = add i32 %79, 4
+  %124 = zext i32 %123 to i64
+  %125 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %124
+  %126 = load float, float addrspace(1)* %125, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %127 = add i32 %79, 5
+  %128 = zext i32 %127 to i64
+  %129 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %128
+  %130 = load float, float addrspace(1)* %129, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %131 = add i32 %79, 6
+  %132 = zext i32 %131 to i64
+  %133 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %132
+  %134 = load float, float addrspace(1)* %133, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %135 = add i32 %79, 7
+  %136 = zext i32 %135 to i64
+  %137 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %136
+  %138 = load float, float addrspace(1)* %137, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %139 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %126, float %130) #4
+  %140 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %139, float %134) #4
+  %141 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %140, float %138) #4
+  %142 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %98, float %141) #4
+  %143 = lshr i32 %77, 16
+  %144 = lshr i32 %77, 28
+  %145 = or i32 %144, 1258291200
+  %146 = bitcast i32 %145 to float
+  %147 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %146, float 0x4160000000000000) #4
+  %148 = lshr i32 %77, 24
+  %149 = and i32 %148, 15
+  %150 = or i32 %149, 1258291200
+  %151 = bitcast i32 %150 to float
+  %152 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %151, float 0x4160000000000000) #4
+  %153 = lshr i32 %77, 20
+  %154 = and i32 %153, 15
+  %155 = or i32 %154, 1258291200
+  %156 = bitcast i32 %155 to float
+  %157 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %156, float 0x4160000000000000) #4
+  %158 = and i32 %143, 15
+  %159 = or i32 %158, 1258291200
+  %160 = bitcast i32 %159 to float
+  %161 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %160, float 0x4160000000000000) #4
+  %162 = tail call fast float @_Z7spvFMulIfET_S0_S0_(float %126, float %161) #4
+  %163 = tail call fast float @air.fma.f32(float %130, float %157, float %162) #5
+  %164 = tail call fast float @air.fma.f32(float %134, float %152, float %163) #5
+  %165 = tail call fast float @air.fma.f32(float %138, float %147, float %164) #5
+  %166 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %122, float %165) #4
+  %167 = add i32 %74, 1
+  %168 = zext i32 %167 to i64
+  %169 = getelementptr inbounds %struct.InputW, %struct.InputW addrspace(1)* %1, i64 0, i32 0, i64 %168
+  %170 = load i32, i32 addrspace(1)* %169, align 4, !tbaa !30, !alias.scope !46, !noalias !47
+  %171 = add i32 %79, 8
+  %172 = zext i32 %171 to i64
+  %173 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %172
+  %174 = load float, float addrspace(1)* %173, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %175 = add i32 %79, 9
+  %176 = zext i32 %175 to i64
+  %177 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %176
+  %178 = load float, float addrspace(1)* %177, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %179 = add i32 %79, 10
+  %180 = zext i32 %179 to i64
+  %181 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %180
+  %182 = load float, float addrspace(1)* %181, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %183 = add i32 %79, 11
+  %184 = zext i32 %183 to i64
+  %185 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %184
+  %186 = load float, float addrspace(1)* %185, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %187 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %174, float %178) #4
+  %188 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %187, float %182) #4
+  %189 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %188, float %186) #4
+  %190 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %142, float %189) #4
+  %191 = lshr i32 %170, 12
+  %192 = and i32 %191, 15
+  %193 = or i32 %192, 1258291200
+  %194 = bitcast i32 %193 to float
+  %195 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %194, float 0x4160000000000000) #4
+  %196 = lshr i32 %170, 8
+  %197 = and i32 %196, 15
+  %198 = or i32 %197, 1258291200
+  %199 = bitcast i32 %198 to float
+  %200 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %199, float 0x4160000000000000) #4
+  %201 = lshr i32 %170, 4
+  %202 = and i32 %201, 15
+  %203 = or i32 %202, 1258291200
+  %204 = bitcast i32 %203 to float
+  %205 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %204, float 0x4160000000000000) #4
+  %206 = and i32 %170, 15
+  %207 = or i32 %206, 1258291200
+  %208 = bitcast i32 %207 to float
+  %209 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %208, float 0x4160000000000000) #4
+  %210 = tail call fast float @_Z7spvFMulIfET_S0_S0_(float %174, float %209) #4
+  %211 = tail call fast float @air.fma.f32(float %178, float %205, float %210) #5
+  %212 = tail call fast float @air.fma.f32(float %182, float %200, float %211) #5
+  %213 = tail call fast float @air.fma.f32(float %186, float %195, float %212) #5
+  %214 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %166, float %213) #4
+  %215 = add i32 %79, 12
+  %216 = zext i32 %215 to i64
+  %217 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %216
+  %218 = load float, float addrspace(1)* %217, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %219 = add i32 %79, 13
+  %220 = zext i32 %219 to i64
+  %221 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %220
+  %222 = load float, float addrspace(1)* %221, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %223 = add i32 %79, 14
+  %224 = zext i32 %223 to i64
+  %225 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %224
+  %226 = load float, float addrspace(1)* %225, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %227 = add i32 %79, 15
+  %228 = zext i32 %227 to i64
+  %229 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %228
+  %230 = load float, float addrspace(1)* %229, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %231 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %218, float %222) #4
+  %232 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %231, float %226) #4
+  %233 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %232, float %230) #4
+  %234 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %190, float %233) #4
+  %235 = lshr i32 %170, 16
+  %236 = lshr i32 %170, 28
+  %237 = or i32 %236, 1258291200
+  %238 = bitcast i32 %237 to float
+  %239 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %238, float 0x4160000000000000) #4
+  %240 = lshr i32 %170, 24
+  %241 = and i32 %240, 15
+  %242 = or i32 %241, 1258291200
+  %243 = bitcast i32 %242 to float
+  %244 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %243, float 0x4160000000000000) #4
+  %245 = lshr i32 %170, 20
+  %246 = and i32 %245, 15
+  %247 = or i32 %246, 1258291200
+  %248 = bitcast i32 %247 to float
+  %249 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %248, float 0x4160000000000000) #4
+  %250 = and i32 %235, 15
+  %251 = or i32 %250, 1258291200
+  %252 = bitcast i32 %251 to float
+  %253 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %252, float 0x4160000000000000) #4
+  %254 = tail call fast float @_Z7spvFMulIfET_S0_S0_(float %218, float %253) #4
+  %255 = tail call fast float @air.fma.f32(float %222, float %249, float %254) #5
+  %256 = tail call fast float @air.fma.f32(float %226, float %244, float %255) #5
+  %257 = tail call fast float @air.fma.f32(float %230, float %239, float %256) #5
+  %258 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %214, float %257) #4
+  %259 = lshr i32 %73, 3
+  %260 = add i32 %259, %65
+  %261 = zext i32 %260 to i64
+  %262 = getelementptr inbounds %struct.Scales, %struct.Scales addrspace(1)* %3, i64 0, i32 0, i64 %261
+  %263 = load float, float addrspace(1)* %262, align 4, !tbaa !48, !alias.scope !51, !noalias !52
+  %264 = add i32 %259, %66
+  %265 = zext i32 %264 to i64
+  %266 = getelementptr inbounds %struct.Biases, %struct.Biases addrspace(1)* %4, i64 0, i32 0, i64 %265
+  %267 = load float, float addrspace(1)* %266, align 4, !tbaa !48, !alias.scope !53, !noalias !54
+  %268 = tail call fast float @_Z7spvFMulIfET_S0_S0_(float %234, float %267) #4
+  %269 = tail call fast float @air.fma.f32(float %263, float %258, float %268) #5
+  %270 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %72, float %269) #4
+  %271 = add nuw nsw i32 %73, 64
+  %272 = icmp ult i32 %271, %32
+  br i1 %272, label %71, label %383, !llvm.loop !55
+
+273:                                              ; preds = %273, %69
+  %274 = phi float [ %380, %273 ], [ 0.000000e+00, %69 ]
+  %275 = phi i32 [ %381, %273 ], [ %11, %69 ]
+  %276 = add i32 %275, %63
+  %277 = zext i32 %276 to i64
+  %278 = getelementptr inbounds %struct.InputW, %struct.InputW addrspace(1)* %1, i64 0, i32 0, i64 %277
+  %279 = load i32, i32 addrspace(1)* %278, align 4, !tbaa !30, !alias.scope !46, !noalias !47
+  %280 = shl i32 %275, 3
+  %281 = add i32 %280, %68
+  %282 = zext i32 %281 to i64
+  %283 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %282
+  %284 = load float, float addrspace(1)* %283, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %285 = add i32 %281, 1
+  %286 = zext i32 %285 to i64
+  %287 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %286
+  %288 = load float, float addrspace(1)* %287, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %289 = add i32 %281, 2
+  %290 = zext i32 %289 to i64
+  %291 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %290
+  %292 = load float, float addrspace(1)* %291, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %293 = add i32 %281, 3
+  %294 = zext i32 %293 to i64
+  %295 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %294
+  %296 = load float, float addrspace(1)* %295, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %297 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %284, float %288) #4
+  %298 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %297, float %292) #4
+  %299 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %298, float %296) #4
+  %300 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float 0.000000e+00, float %299) #4
+  %301 = lshr i32 %279, 12
+  %302 = and i32 %301, 15
+  %303 = or i32 %302, 1258291200
+  %304 = bitcast i32 %303 to float
+  %305 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %304, float 0x4160000000000000) #4
+  %306 = lshr i32 %279, 8
+  %307 = and i32 %306, 15
+  %308 = or i32 %307, 1258291200
+  %309 = bitcast i32 %308 to float
+  %310 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %309, float 0x4160000000000000) #4
+  %311 = lshr i32 %279, 4
+  %312 = and i32 %311, 15
+  %313 = or i32 %312, 1258291200
+  %314 = bitcast i32 %313 to float
+  %315 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %314, float 0x4160000000000000) #4
+  %316 = and i32 %279, 15
+  %317 = or i32 %316, 1258291200
+  %318 = bitcast i32 %317 to float
+  %319 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %318, float 0x4160000000000000) #4
+  %320 = tail call fast float @_Z7spvFMulIfET_S0_S0_(float %284, float %319) #4
+  %321 = tail call fast float @air.fma.f32(float %288, float %315, float %320) #5
+  %322 = tail call fast float @air.fma.f32(float %292, float %310, float %321) #5
+  %323 = tail call fast float @air.fma.f32(float %296, float %305, float %322) #5
+  %324 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float 0.000000e+00, float %323) #4
+  %325 = add i32 %281, 4
+  %326 = zext i32 %325 to i64
+  %327 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %326
+  %328 = load float, float addrspace(1)* %327, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %329 = add i32 %281, 5
+  %330 = zext i32 %329 to i64
+  %331 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %330
+  %332 = load float, float addrspace(1)* %331, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %333 = add i32 %281, 6
+  %334 = zext i32 %333 to i64
+  %335 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %334
+  %336 = load float, float addrspace(1)* %335, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %337 = add i32 %281, 7
+  %338 = zext i32 %337 to i64
+  %339 = getelementptr inbounds %struct.InputX, %struct.InputX addrspace(1)* %2, i64 0, i32 0, i64 %338
+  %340 = load float, float addrspace(1)* %339, align 4, !tbaa !48, !alias.scope !49, !noalias !50
+  %341 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %328, float %332) #4
+  %342 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %341, float %336) #4
+  %343 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %342, float %340) #4
+  %344 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %300, float %343) #4
+  %345 = lshr i32 %279, 16
+  %346 = lshr i32 %279, 28
+  %347 = or i32 %346, 1258291200
+  %348 = bitcast i32 %347 to float
+  %349 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %348, float 0x4160000000000000) #4
+  %350 = lshr i32 %279, 24
+  %351 = and i32 %350, 15
+  %352 = or i32 %351, 1258291200
+  %353 = bitcast i32 %352 to float
+  %354 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %353, float 0x4160000000000000) #4
+  %355 = lshr i32 %279, 20
+  %356 = and i32 %355, 15
+  %357 = or i32 %356, 1258291200
+  %358 = bitcast i32 %357 to float
+  %359 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %358, float 0x4160000000000000) #4
+  %360 = and i32 %345, 15
+  %361 = or i32 %360, 1258291200
+  %362 = bitcast i32 %361 to float
+  %363 = tail call fast float @_Z7spvFSubIfET_S0_S0_(float %362, float 0x4160000000000000) #4
+  %364 = tail call fast float @_Z7spvFMulIfET_S0_S0_(float %328, float %363) #4
+  %365 = tail call fast float @air.fma.f32(float %332, float %359, float %364) #5
+  %366 = tail call fast float @air.fma.f32(float %336, float %354, float %365) #5
+  %367 = tail call fast float @air.fma.f32(float %340, float %349, float %366) #5
+  %368 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %324, float %367) #4
+  %369 = lshr i32 %275, 3
+  %370 = add i32 %369, %65
+  %371 = zext i32 %370 to i64
+  %372 = getelementptr inbounds %struct.Scales, %struct.Scales addrspace(1)* %3, i64 0, i32 0, i64 %371
+  %373 = load float, float addrspace(1)* %372, align 4, !tbaa !48, !alias.scope !51, !noalias !52
+  %374 = add i32 %369, %66
+  %375 = zext i32 %374 to i64
+  %376 = getelementptr inbounds %struct.Biases, %struct.Biases addrspace(1)* %4, i64 0, i32 0, i64 %375
+  %377 = load float, float addrspace(1)* %376, align 4, !tbaa !48, !alias.scope !53, !noalias !54
+  %378 = tail call fast float @_Z7spvFMulIfET_S0_S0_(float %344, float %377) #4
+  %379 = tail call fast float @air.fma.f32(float %373, float %368, float %378) #5
+  %380 = tail call fast float @_Z7spvFAddIfET_S0_S0_(float %274, float %379) #4
+  %381 = add nuw nsw i32 %275, 32
+  %382 = icmp ult i32 %381, %32
+  br i1 %382, label %273, label %383, !llvm.loop !57
+
+383:                                              ; preds = %273, %71, %70, %69, %58
+  %384 = phi float [ 0.000000e+00, %58 ], [ 0.000000e+00, %70 ], [ 0.000000e+00, %69 ], [ %270, %71 ], [ %380, %273 ]
+  store float %384, float addrspace(3)* %49, align 4, !tbaa !48
+  tail call void @air.wg.barrier(i32 2, i32 1) #6
+  br label %386
+
+385:                                              ; preds = %399
+  br i1 %52, label %407, label %401
+
+386:                                              ; preds = %399, %383
+  %387 = phi i32 [ 1, %383 ], [ %388, %399 ]
+  %388 = shl nuw nsw i32 %387, 1
+  %389 = add i32 %388, 31
+  %390 = and i32 %389, %11
+  %391 = icmp eq i32 %390, 0
+  br i1 %391, label %392, label %399
+
+392:                                              ; preds = %386
+  %393 = add i32 %387, %9
+  %394 = zext i32 %393 to i64
+  %395 = getelementptr inbounds %struct.spvUnsafeArray, %struct.spvUnsafeArray addrspace(3)* @_ZZ5main0RU11MTLconstantK6ParamsRU9MTLdevice6InputWRU9MTLdevice6InputXRU9MTLdevice6ScalesRU9MTLdevice6BiasesRU9MTLdevice6OutputDv3_jSH_E14reduce_scratch, i64 0, i32 0, i64 %394
+  %396 = load float, float addrspace(3)* %395, align 4, !tbaa !48
+  %397 = load float, float addrspace(3)* %49, align 4, !tbaa !48
+  %398 = fadd fast float %397, %396
+  store float %398, float addrspace(3)* %49, align 4, !tbaa !48
+  br label %399
+
+399:                                              ; preds = %392, %386
+  tail call void @air.wg.barrier(i32 2, i32 1) #6
+  %400 = icmp ult i32 %387, 16
+  br i1 %400, label %386, label %385, !llvm.loop !58
+
+401:                                              ; preds = %385
+  %402 = load float, float addrspace(3)* %49, align 4, !tbaa !48
+  %403 = mul i32 %59, %22
+  %404 = add i32 %56, %403
+  %405 = zext i32 %404 to i64
+  %406 = getelementptr inbounds %struct.Output, %struct.Output addrspace(1)* %5, i64 0, i32 0, i64 %405
+  store float %402, float addrspace(1)* %406, align 4, !tbaa !48, !alias.scope !59, !noalias !60
+  br label %407
+
+407:                                              ; preds = %401, %385
+  %408 = add nuw i32 %59, 1
+  %409 = icmp eq i32 %408, %13
+  br i1 %409, label %57, label %58, !llvm.loop !61
+}
+
+; Function Attrs: convergent mustprogress noinline nounwind optnone
+define linkonce_odr float @_Z7spvFAddIfET_S0_S0_(float %0, float %1) local_unnamed_addr #1 {
+  %3 = alloca float, align 4
+  %4 = alloca float, align 4
+  store float %0, float* %3, align 4, !tbaa !48
+  store float %1, float* %4, align 4, !tbaa !48
+  %5 = load float, float* %3, align 4, !tbaa !48
+  %6 = load float, float* %4, align 4, !tbaa !48
+  %7 = call fast float @air.fma.f32(float 1.000000e+00, float %5, float %6) #5
+  ret float %7
+}
+
+; Function Attrs: convergent mustprogress noinline nounwind optnone
+define linkonce_odr float @_Z7spvFSubIfET_S0_S0_(float %0, float %1) local_unnamed_addr #1 {
+  %3 = alloca float, align 4
+  %4 = alloca float, align 4
+  store float %0, float* %3, align 4, !tbaa !48
+  store float %1, float* %4, align 4, !tbaa !48
+  %5 = load float, float* %4, align 4, !tbaa !48
+  %6 = load float, float* %3, align 4, !tbaa !48
+  %7 = call fast float @air.fma.f32(float -1.000000e+00, float %5, float %6) #5
+  ret float %7
+}
+
+; Function Attrs: convergent mustprogress noinline nounwind optnone
+define linkonce_odr float @_Z7spvFMulIfET_S0_S0_(float %0, float %1) local_unnamed_addr #1 {
+  %3 = alloca float, align 4
+  %4 = alloca float, align 4
+  store float %0, float* %3, align 4, !tbaa !48
+  store float %1, float* %4, align 4, !tbaa !48
+  %5 = load float, float* %3, align 4, !tbaa !48
+  %6 = load float, float* %4, align 4, !tbaa !48
+  %7 = call fast float @air.fma.f32(float %5, float %6, float 0.000000e+00) #5
+  ret float %7
+}
+
+; Function Attrs: mustprogress nofree nosync nounwind readnone willreturn
+declare float @air.fma.f32(float, float, float) local_unnamed_addr #2
+
+; Function Attrs: convergent mustprogress nounwind willreturn
+declare void @air.wg.barrier(i32, i32) local_unnamed_addr #3
+
+attributes #0 = { convergent mustprogress nounwind "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="96" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
+attributes #1 = { convergent mustprogress noinline nounwind optnone "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="0" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
+attributes #2 = { mustprogress nofree nosync nounwind readnone willreturn }
+attributes #3 = { convergent mustprogress nounwind willreturn }
+attributes #4 = { convergent nobuiltin "no-builtins" }
+attributes #5 = { nounwind readnone willreturn }
+attributes #6 = { convergent nounwind willreturn }
+
+!llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8}
+!air.kernel = !{!9}
+!air.compile_options = !{!23, !24, !25}
+!llvm.ident = !{!26}
+!air.version = !{!27}
+!air.language_version = !{!28}
+!air.source_file_name = !{!29}
+
+!0 = !{i32 2, !"SDK Version", [2 x i32] [i32 27, i32 2]}
+!1 = !{i32 1, !"wchar_size", i32 4}
+!2 = !{i32 7, !"frame-pointer", i32 2}
+!3 = !{i32 7, !"air.max_device_buffers", i32 31}
+!4 = !{i32 7, !"air.max_constant_buffers", i32 31}
+!5 = !{i32 7, !"air.max_threadgroup_buffers", i32 31}
+!6 = !{i32 7, !"air.max_textures", i32 128}
+!7 = !{i32 7, !"air.max_read_write_textures", i32 8}
+!8 = !{i32 7, !"air.max_samplers", i32 16}
+!9 = !{void (%struct.Params addrspace(2)*, %struct.InputW addrspace(1)*, %struct.InputX addrspace(1)*, %struct.Scales addrspace(1)*, %struct.Biases addrspace(1)*, %struct.Output addrspace(1)*, <3 x i32>, <3 x i32>)* @main0, !10, !11}
+!10 = !{}
+!11 = !{!12, !14, !16, !18, !19, !20, !21, !22}
+!12 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 120, !"air.location_index", i32 0, i32 1, !"air.read", !"air.struct_type_info", !13, !"air.arg_type_size", i32 120, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"Params", !"air.arg_name", !"params"}
+!13 = !{i32 0, i32 4, i32 0, !"uint", !"count", i32 4, i32 4, i32 0, !"uint", !"operation", i32 8, i32 4, i32 0, !"uint", !"lhs_size", i32 12, i32 4, i32 0, !"uint", !"rhs_size", i32 16, i32 4, i32 0, !"uint", !"reduce_size", i32 20, i32 4, i32 0, !"uint", !"output_size", i32 24, i32 4, i32 0, !"uint", !"lhs_offset", i32 28, i32 4, i32 0, !"uint", !"rhs_offset", i32 32, i32 4, i32 0, !"uint", !"output_offset", i32 36, i32 4, i32 0, !"uint", !"aux_size", i32 40, i32 4, i32 0, !"uint", !"aux_offset", i32 44, i32 4, i32 0, !"uint", !"matrix_m", i32 48, i32 4, i32 0, !"uint", !"matrix_n", i32 52, i32 4, i32 0, !"uint", !"matrix_k", i32 56, i32 4, i32 0, !"uint", !"flags", i32 60, i32 4, i32 0, !"float", !"alpha", i32 64, i32 4, i32 0, !"float", !"beta", i32 68, i32 4, i32 0, !"uint", !"dims", i32 72, i32 4, i32 4, !"uint", !"shape", i32 88, i32 4, i32 4, !"uint", !"in_strides", i32 104, i32 4, i32 4, !"uint", !"out_strides"}
+!14 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.struct_type_info", !15, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"InputW", !"air.arg_name", !"input_w"}
+!15 = !{i32 0, i32 4, i32 1, !"uint", !"values"}
+!16 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.struct_type_info", !17, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"InputX", !"air.arg_name", !"input_x"}
+!17 = !{i32 0, i32 4, i32 1, !"float", !"values"}
+!18 = !{i32 3, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 3, i32 1, !"air.read_write", !"air.struct_type_info", !17, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"Scales", !"air.arg_name", !"scales"}
+!19 = !{i32 4, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 4, i32 1, !"air.read_write", !"air.struct_type_info", !17, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"Biases", !"air.arg_name", !"biases"}
+!20 = !{i32 5, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 5, i32 1, !"air.read_write", !"air.struct_type_info", !17, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"Output", !"air.arg_name", !"output_data"}
+!21 = !{i32 6, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"uint3", !"air.arg_name", !"gl_LocalInvocationID"}
+!22 = !{i32 7, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"gl_WorkGroupID"}
+!23 = !{!"air.compile.denorms_disable"}
+!24 = !{!"air.compile.fast_math_enable"}
+!25 = !{!"air.compile.framebuffer_fetch_enable"}
+!26 = !{!"Apple metal version 32023.922 (metalfe-32023.922.4)"}
+!27 = !{i32 2, i32 4, i32 0}
+!28 = !{!"Metal", i32 2, i32 4, i32 0}
+!29 = !{!"/Users/joshuawarren/qmv-agx-msl/qmm_3m.msl"}
+!30 = !{!31, !31, i64 0}
+!31 = !{!"int", !32, i64 0}
+!32 = !{!"omnipotent char", !33, i64 0}
+!33 = !{!"Simple C++ TBAA"}
+!34 = !{!35}
+!35 = distinct !{!35, !36, !"air-alias-scope-arg(0)"}
+!36 = distinct !{!36, !"air-alias-scopes(main0)"}
+!37 = !{!38, !39, !40, !41, !42}
+!38 = distinct !{!38, !36, !"air-alias-scope-arg(1)"}
+!39 = distinct !{!39, !36, !"air-alias-scope-arg(2)"}
+!40 = distinct !{!40, !36, !"air-alias-scope-arg(3)"}
+!41 = distinct !{!41, !36, !"air-alias-scope-arg(4)"}
+!42 = distinct !{!42, !36, !"air-alias-scope-arg(5)"}
+!43 = !{!44, !31, i64 48}
+!44 = !{!"_ZTS6Params", !31, i64 0, !31, i64 4, !31, i64 8, !31, i64 12, !31, i64 16, !31, i64 20, !31, i64 24, !31, i64 28, !31, i64 32, !31, i64 36, !31, i64 40, !31, i64 44, !31, i64 48, !31, i64 52, !31, i64 56, !45, i64 60, !45, i64 64, !31, i64 68, !32, i64 72, !32, i64 88, !32, i64 104}
+!45 = !{!"float", !32, i64 0}
+!46 = !{!38}
+!47 = !{!35, !39, !40, !41, !42}
+!48 = !{!45, !45, i64 0}
+!49 = !{!39}
+!50 = !{!35, !38, !40, !41, !42}
+!51 = !{!40}
+!52 = !{!35, !38, !39, !41, !42}
+!53 = !{!41}
+!54 = !{!35, !38, !39, !40, !42}
+!55 = distinct !{!55, !56}
+!56 = !{!"llvm.loop.mustprogress"}
+!57 = distinct !{!57, !56}
+!58 = distinct !{!58, !56}
+!59 = !{!42}
+!60 = !{!35, !38, !39, !40, !41}
+!61 = distinct !{!61, !56}
