@@ -28,8 +28,24 @@ using namespace mlx::core;
 
 namespace {
 
-// The host-double rope reference: for each dim pair (2i, 2i+1) the rotation
-// angle is pos * base^(-2i/D), and the pair rotates by (cos, sin).
+// The host-double rope reference, traditional=false per the pinned MLX
+// definition (mlx/fast.cpp, MLX 9c3d3557): the rotation pairs the first half
+// lane i with the second-half lane dims/2+i, the angle for lane i is
+// (pos) * base^(-2i/dims) with pos = row + offset (row indexes the sequence
+// axis), and the pair rotates by (cos, sin) as
+//   out[i]           = x1*cos - x2*sin
+//   out[dims/2 + i]  = x2*cos + x1*sin
+// The engine computes the rotation in fp32 and stores bf16, so the reference
+// rounds its result to bf16 (round-to-nearest-even) to model the output
+// dtype; the tolerances then budget only the double-vs-fp32 theta error.
+static float to_bfloat16_rne(float v) {
+  uint32_t u;
+  std::memcpy(&u, &v, sizeof(u));
+  u += 0x7fff + ((u >> 16) & 1);
+  u &= 0xffff0000u;
+  std::memcpy(&v, &u, sizeof(v));
+  return v;
+}
 std::vector<float> rope_ref(
     const std::vector<float>& x,
     int rows,
@@ -43,16 +59,12 @@ std::vector<float> rope_ref(
           static_cast<double>(r + offset) * std::pow(base, -2.0 * h / width);
       double c = std::cos(theta);
       double s = std::sin(theta);
-      for (int b = 0; b < 2; ++b) {
-        float x0 = x[(r * width + 2 * h)];
-        float x1 = x[(r * width + 2 * h + 1)];
-        // even dim: x0*cos - x1*sin; odd dim: x0*sin + x1*cos
-        // x0/x1 are always the (even, odd) pair regardless of b; b only
-        // selects which output formula runs.
-        float v = b == 0 ? x0 * static_cast<float>(c) - x1 * static_cast<float>(s)
-                         : x0 * static_cast<float>(s) + x1 * static_cast<float>(c);
-        out[r * width + 2 * h + b] = v;
-      }
+      float x1 = x[(r * width + h)];
+      float x2 = x[(r * width + width / 2 + h)];
+      out[r * width + h] = to_bfloat16_rne(
+          x1 * static_cast<float>(c) - x2 * static_cast<float>(s));
+      out[r * width + width / 2 + h] = to_bfloat16_rne(
+          x2 * static_cast<float>(c) + x1 * static_cast<float>(s));
     }
   }
   return out;
