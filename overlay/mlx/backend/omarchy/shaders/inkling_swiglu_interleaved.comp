@@ -1,0 +1,69 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused Inkling-2 SoftcappedSwiGLU directly on interleaved gate_up (0::2 / 1::2):
+//   gate_up: (..., 2*H) bf16 (binding 0, lhs_offset)
+//   out:     (..., H)   bf16 (binding 1, output_offset)
+//
+// Eliminates both strided slice CopyGeneralBF16 dispatches and the entire
+// float32 tanh/sigmoid/mul chain.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer GateUpBuf { uint16_t values[]; } gu_data;
+layout(set = 0, binding = 1, std430) writeonly buffer OutBuf { uint16_t values[]; } out_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // total output elements (M * H)
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;       // gate_softcap (4.0)
+  float beta;        // up_softcap (25.0)
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+uint16_t bf16_store(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return uint16_t((bits >> 16u) | 0x0040u);
+  }
+  uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rounding_bias) >> 16u);
+}
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= params.count) {
+    return;
+  }
+  uint in_idx = params.lhs_offset + idx * 2u;
+  float g = bf16_load(gu_data.values[in_idx]);
+  float u = bf16_load(gu_data.values[in_idx + 1u]);
+  float g_cap = tanh(g / params.alpha) * params.alpha;
+  float u_cap = tanh(u / params.beta) * params.beta;
+  float sig = 1.0 / (1.0 + exp(-g));
+  out_data.values[params.output_offset + idx] = bf16_store(g_cap * sig * u_cap);
+}

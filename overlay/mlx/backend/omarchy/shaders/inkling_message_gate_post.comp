@@ -1,0 +1,95 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused Inkling-2 MessageGate post-projection:
+//   states:   (N, R) bf16    (binding 0, lhs_offset, R <= 256)
+//   w_forget: (D, R) float32 (binding 1, rhs_offset)
+//   w_msg:    (D, R) float32 (binding 2, aux_offset)
+//   h:        (N, D) float32 (binding 3, shape[0])
+//   msg:      (N, D) float32 (binding 4, shape[1])
+//   out:      (N, D) float32 (binding 5, output_offset)
+//
+// Computes:
+//   f = tanh(states_f32 @ w_forget.T)
+//   m = tanh(states_f32 @ w_msg.T)
+//   out = (1.0 - f) * h + m * msg
+//
+// Grid = (ceil(D / 256), N, 1), local_size_x = 256.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer StatesBuf { uint16_t values[]; } states_data;
+layout(set = 0, binding = 1, std430) readonly buffer WForgetBuf { float values[]; } wf_data;
+layout(set = 0, binding = 2, std430) readonly buffer WMsgBuf { float values[]; } wm_data;
+layout(set = 0, binding = 3, std430) readonly buffer HBuf { float values[]; } h_data;
+layout(set = 0, binding = 4, std430) readonly buffer MsgBuf { float values[]; } msg_data;
+layout(set = 0, binding = 5, std430) writeonly buffer OutBuf { float values[]; } out_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // states element offset
+  uint rhs_offset;   // w_forget element offset
+  uint output_offset;// out element offset
+  uint aux_size;
+  uint aux_offset;   // w_msg element offset
+  uint matrix_m;     // D
+  uint matrix_n;
+  uint matrix_k;     // R (1..256)
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];     // shape[0]=h_offset, shape[1]=msg_offset
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+shared float s_states[256];
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+void main() {
+  uint d = gl_GlobalInvocationID.x;
+  uint t = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint D = params.matrix_m;
+  uint R = params.matrix_k;
+  if (t >= params.count) {
+    return;
+  }
+
+  if (tid < R) {
+    s_states[tid] = bf16_load(states_data.values[params.lhs_offset + t * R + tid]);
+  }
+  barrier();
+
+  if (d >= D) {
+    return;
+  }
+
+  uint wf_base = params.rhs_offset + d * R;
+  uint wm_base = params.aux_offset + d * R;
+  float df = 0.0;
+  float dm = 0.0;
+  for (uint r = 0u; r < R; ++r) {
+    float sv = s_states[r];
+    df = fma(sv, wf_data.values[wf_base + r], df);
+    dm = fma(sv, wm_data.values[wm_base + r], dm);
+  }
+  float f = tanh(df);
+  float m = tanh(dm);
+  float hv = h_data.values[params.shape[0] + t * D + d];
+  float mv = msg_data.values[params.shape[1] + t * D + d];
+  out_data.values[params.output_offset + t * D + d] = (1.0 - f) * hv + m * mv;
+}

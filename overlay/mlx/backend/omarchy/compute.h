@@ -1571,6 +1571,19 @@ enum class ComputeKernel : uint16_t {
   // with optional additive bf16 mask and/or attention sinks
   // (sdpa_decode_online.comp -DSDPA_MASK_SINKS=1). Appended so earlier ids stay stable.
   SdpaDecodeOnlineMaskSinksSg32BF16Hd128,
+  // Single-dispatch fused float32 depth attention (BlockAttentionResidual /
+  // MessageInput): blocks (K, N, D), partial (N, D), queries (Q, D) -> (N, Q, D).
+  DepthAttentionF32,
+  InklingShortConvBF16,
+  InklingMessageGatePreBF16,
+  InklingMessageGatePostF32,
+  InklingL2ClipBF16,
+  InklingGatedMulBF16,
+  InklingSwigluInterleavedBF16,
+  InklingMoeRouterF32,
+  InklingMoeCombineBF16,
+  InklingRelMaskBF16,
+  InklingDynShortConvBF16,
   Count,
 };
 

@@ -1,0 +1,75 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused Inkling-2 MoE weighted expert combination:
+//   experts: (N, K, D) bf16    (binding 0, lhs_offset, K <= 16)
+//   weights: (N, K)    float32 (binding 1, rhs_offset)
+//   out:     (N, D)    bf16    (binding 2, output_offset)
+//
+// Computes out[t, d] = bf16(sum_{k=0..K-1} f32(experts[t, k, d]) * weights[t, k]).
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer ExpBuf { uint16_t values[]; } exp_data;
+layout(set = 0, binding = 1, std430) readonly buffer WtBuf { float values[]; } wt_data;
+layout(set = 0, binding = 2, std430) writeonly buffer OutBuf { uint16_t values[]; } out_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N * D
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;     // N
+  uint matrix_n;     // D
+  uint matrix_k;     // K (1..16)
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+uint16_t bf16_store(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return uint16_t((bits >> 16u) | 0x0040u);
+  }
+  uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rounding_bias) >> 16u);
+}
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= params.count) {
+    return;
+  }
+  uint D = params.matrix_n;
+  uint K = params.matrix_k;
+  uint t = idx / D;
+  uint d = idx - t * D;
+
+  uint e_base = params.lhs_offset + t * K * D + d;
+  uint w_base = params.rhs_offset + t * K;
+  float acc = 0.0;
+  for (uint k = 0u; k < K; ++k) {
+    acc = fma(bf16_load(exp_data.values[e_base + k * D]), wt_data.values[w_base + k], acc);
+  }
+  out_data.values[params.output_offset + idx] = bf16_store(acc);
+}

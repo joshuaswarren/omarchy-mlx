@@ -1,0 +1,78 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused Inkling-2 single-token relative-bias attention mask builder:
+//   pos_bias: (Hq, R) bf16      (binding 0, lhs_offset)
+//   mask:     (1, Hq, 1, S) bf16 (binding 1, output_offset)
+//
+// Replaces the ~15 integer/index/take/where/select dispatches in
+// Attention._attention (B == 1, L == 1) with one dispatch.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BiasBuf { uint16_t values[]; } bias_data;
+layout(set = 0, binding = 1, std430) writeonly buffer MaskBuf { uint16_t values[]; } mask_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // Hq * S
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;     // Hq
+  uint matrix_n;     // S (num_keys)
+  uint matrix_k;     // R (rel_extent)
+  uint flags;        // bit 0: is_rotating
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];     // shape[0]=query_pos (int), shape[1]=key_end (int), shape[2]=rot_idx (int), shape[3]=sliding_window (uint)
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= params.count) {
+    return;
+  }
+  uint S = params.matrix_n;
+  uint R = params.matrix_k;
+  uint h = idx / S;
+  uint s = idx - h * S;
+
+  int qpos = int(params.shape[0]);
+  int key_end = int(params.shape[1]);
+  int rot_idx = int(params.shape[2]);
+  int window = int(params.shape[3]);
+  int Si = int(S);
+
+  int k = int(s);
+  if ((params.flags & 1u) != 0u) {
+    k = (k - rot_idx) % Si;
+    if (k < 0) k += Si;
+  }
+  int kpos = k + (key_end - Si);
+  int dist = qpos - kpos;
+  bool vis = (dist >= 0) && (kpos >= 0) && (window == 0 || dist < window);
+
+  uint16_t out_val;
+  if (!vis) {
+    out_val = uint16_t(0xff80u);  // -inf in bf16
+  } else if (dist < int(R)) {
+    out_val = bias_data.values[params.lhs_offset + h * R + uint(dist)];
+  } else {
+    out_val = uint16_t(0x0000u);  // 0.0 in bf16
+  }
+  mask_data.values[params.output_offset + idx] = out_val;
+}
