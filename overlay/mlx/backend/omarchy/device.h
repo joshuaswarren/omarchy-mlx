@@ -904,7 +904,8 @@ inline int gdn_conv_delta_resolved_mode(const std::string& device_name) {
 inline bool gdn_conv_coalesced_default(
     const std::string& device_name, int hk, int hv) {
   return (device_name.find("G14C") != std::string::npos ||
-          device_name.find("G13G") != std::string::npos) &&
+          device_name.find("G13G") != std::string::npos ||
+          device_name.find("G16G") != std::string::npos) &&
       hk == hv;
 }
 
@@ -915,7 +916,8 @@ inline bool gdn_conv_coalesced_default(
 // Default on G14C and G13C; MLX_OMARCHY_GDN_COALESCED=0 disables.
 inline bool gdn_conv_coalesced_f32a_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
-      device_name.find("G13C") != std::string::npos;
+      device_name.find("G13C") != std::string::npos ||
+      device_name.find("G16G") != std::string::npos;
 }
 
 // Fast Sg32 coalesced GDN conv + delta + gated-RMSNorm variant
@@ -929,7 +931,8 @@ inline bool gdn_conv_coalesced_f32a_default(const std::string& device_name) {
 inline bool gdn_conv_sg32_fast_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
-      device_name.find("G13C") != std::string::npos;
+      device_name.find("G13C") != std::string::npos ||
+      device_name.find("G16G") != std::string::npos;
 }
 
 // Coalesced-state standalone GDN decode kernel (GatedDeltaDecodeBF16Sg32:
@@ -943,7 +946,8 @@ inline bool gdn_conv_sg32_fast_default(const std::string& device_name) {
 inline bool gdn_decode_coalesced_default(
     const std::string& device_name, int hk, int hv) {
   return (device_name.find("G14C") != std::string::npos ||
-          device_name.find("G13C") != std::string::npos) &&
+          device_name.find("G13C") != std::string::npos ||
+          device_name.find("G16G") != std::string::npos) &&
       hk != hv;
 }
 
@@ -956,7 +960,8 @@ inline bool gdn_decode_coalesced_default(
 inline bool qmm_swiglu_r1_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
-      device_name.find("G13C") != std::string::npos;
+      device_name.find("G13C") != std::string::npos ||
+      device_name.find("G16G") != std::string::npos;
 }
 
 // 128-thread (4 subgroups, 4 cols/WG) dedicated SwiGLU
@@ -973,7 +978,8 @@ inline bool qmm_swiglu_r1s4_default(const std::string& device_name) {
 // restores geometry.word. Pure.
 inline bool qmm_word_r2s4_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
-      device_name.find("G13G") != std::string::npos;
+      device_name.find("G13G") != std::string::npos ||
+      device_name.find("G16G") != std::string::npos;
 }
 
 // Coalesced 128-bit uvec4 ResNorm epilogue with 512-thread workgroups
@@ -985,7 +991,8 @@ inline bool qmm_word_r2s4_default(const std::string& device_name) {
 // MLX_OMARCHY_RESNORM_VEC4=0 disables.
 inline bool qmm_resnorm_vec4_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
-      device_name.find("G13G") != std::string::npos;
+      device_name.find("G13G") != std::string::npos ||
+      device_name.find("G16G") != std::string::npos;
 }
 
 // Width-aware overload: G14C enables ResNormVec4 R2S32W2 strictly at
@@ -1218,7 +1225,8 @@ inline bool qmm_lm_r2s16_midsb_default_part(const std::string& device_name) {
 // restores geometry.word. Pure.
 inline bool qmm_lm_r2s32_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
-      device_name.find("G13G") != std::string::npos;
+      device_name.find("G13G") != std::string::npos ||
+      device_name.find("G16G") != std::string::npos;
 }
 
 // Forced key-block size for the G13C HD=128 SdpaOnlineRope fast path
@@ -1244,7 +1252,8 @@ inline uint32_t sdpa_g13c_blk_setting() {
 // MLX_OMARCHY_Q4_UPFRONT=0 disables. Pure.
 inline bool qmm_multi_upfront_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
-      device_name.find("G13G") != std::string::npos;
+      device_name.find("G13G") != std::string::npos ||
+      device_name.find("G16G") != std::string::npos;
 }
 
 // Fused GatedDeltaUpdate on G18G (Apple M6): the fused update and raw
@@ -1323,6 +1332,7 @@ inline bool qmm_g14c_fast_only_default_part(const std::string& device_name) {
   }
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
+      device_name.find("G16G") != std::string::npos ||
       device_name.find("G18G") != std::string::npos;
 }
 
@@ -1858,6 +1868,9 @@ inline uint32_t sdpa_online_max_keys(
     if (head_dim == 256) return 1024u;
     return 0u;
   }
+  if (device_name.find("G16G") != std::string::npos) {
+    return (head_dim == 128 || head_dim == 256) ? 1024u : 0u;
+  }
   return 0u;
 }
 
@@ -1915,6 +1928,10 @@ inline uint32_t sdpa_online_rope_max_keys(
   }
   if (device_name.find("G14C") != std::string::npos) {
     if (head_dim == 128) return 8448u;
+    if (head_dim == 256 && has_outgate) return 4096u;
+  }
+  if (device_name.find("G16G") != std::string::npos) {
+    if (head_dim == 128) return 1024u;
     if (head_dim == 256 && has_outgate) return 4096u;
   }
   return 0u;
@@ -1976,6 +1993,7 @@ inline uint32_t sdpa_online_rope_split_default(
     uint32_t heads,
     uint32_t k_len) {
   if (device_name.find("G13G") != std::string::npos ||
+      device_name.find("G16G") != std::string::npos ||
       device_name.find("G18G") != std::string::npos) {
     return (heads <= 10u && k_len >= 128u) ? 2u : 1u;
   }
@@ -2012,6 +2030,7 @@ inline bool sdpa_outgate_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G13C") != std::string::npos ||
+      device_name.find("G16G") != std::string::npos ||
       device_name.find("G18G") != std::string::npos;
 }
 
@@ -2220,6 +2239,7 @@ inline bool greedy_word_over_staged_part(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G13C") != std::string::npos ||
+      device_name.find("G16G") != std::string::npos ||
       device_name.find("G18G") != std::string::npos;
 }
 
