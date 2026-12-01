@@ -236,6 +236,16 @@ def _u32_hex(value):
     return _text(value)
 
 
+def _u32_int(value):
+    # IORegistry OSData 4-byte little-endian unsigned integer (e.g.
+    # #interrupt-cells <01000000> -> 1), or a non-negative plist int.
+    if isinstance(value, bytes) and len(value) == 4:
+        return int.from_bytes(value, "little")
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
 # IODeviceTree-plane whitelist: exactly the keys a reader (and the
 # omarchy-ane promotion tooling) consumes. A whitelist, not a blacklist:
 # nothing outside this set can reach the summary macOS block.
@@ -553,17 +563,17 @@ try:
             })
         elif name and name.startswith("aic"):
             # Interrupt-controller table row: device IOInterruptSpecifiers
-            # decode against this phandle. IORegistry rarely surfaces
-            # #interrupt-cells; null is a platform miss, not a failure.
+            # decode against this phandle. #interrupt-cells arrives as 4-byte
+            # little-endian OSData on Apple Silicon (e.g. <01000000> -> 1);
+            # null on nodes without it (such as aic-timebase).
             ph = node.get("AAPL,phandle")
             if isinstance(ph, bytes) and len(ph) == 4:
                 ph = int.from_bytes(ph, "little")
-            cells = node.get("#interrupt-cells")
             out["interrupt_controllers"].append({
                 "name": name,
                 "compatible": _compatible(node),
                 "phandle": ph,
-                "interrupt_cells": cells if isinstance(cells, int) else None,
+                "interrupt_cells": _u32_int(node.get("#interrupt-cells")),
             })
         elif name and "ane" in name.lower() and "mailbox" in name.lower():
             # The ANE mailbox (send-empty line pick + reg window).
@@ -1080,7 +1090,8 @@ def probe_ane_port(redactor):
         return {"available": False, "macos": None, "error": "bad-probe-json"}
     detail = {key: detail[key] for key in
               ("available", "instances", "ane_nodes", "dart_nodes",
-               "mailbox_nodes", "dt_nodes", "pmgr_nodes", "coreml",
+               "mailbox_nodes", "dt_nodes", "pmgr_nodes",
+               "interrupt_controllers", "coreml",
                "powermetrics", "truncated", "driver", "platform",
                "compiler", "set_base_candidate")
               if key in detail}
