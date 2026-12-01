@@ -1577,4 +1577,49 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
     CHECK(max_diff(fused[1], ref[1]) == 0.0);
     if (fused_ready) CHECK(dc == 1u);
   }
+
+  // 11. inkling_sdpa_online (L=1 decode and L=8 MTP verify, full & rotating,
+  //     bit-exact to L=1 inkling_rel_mask + scaled_dot_product_attention)
+  {
+    const int Hq = 24, Hkv = 8, D = 128, R = 64, S = 96;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    for (int L : {1, 8}) {
+      for (bool is_rot : {false, true}) {
+        if (L > 1 && is_rot) continue;  // L>1 concat cache is chronological
+        const int key_end = is_rot ? 1050 : S;
+        const int rot_idx = is_rot ? 37 : 0;
+        const int window = is_rot ? 64 : 0;
+        array q = make_arr({1, Hq, L, D}, bfloat16, 0.5f);
+        array k = make_arr({1, Hkv, S, D}, bfloat16, 0.5f);
+        array v = make_arr({1, Hkv, S, D}, bfloat16, 0.5f);
+        array pb = make_arr({1, L, Hq, R}, bfloat16, 0.3f);
+        array sk = make_arr({1, L, Hq}, bfloat16, 0.3f);
+
+        // Reference: per-row L=1 inkling_rel_mask + scaled_dot_product_attention
+        std::vector<array> ref_rows;
+        for (int i = 0; i < L; ++i) {
+          array qi = slice(q, Shape{0, 0, i, 0}, Shape{1, Hq, i + 1, D}, stream);
+          array pbi = squeeze(slice(pb, Shape{0, i, 0, 0}, Shape{1, i + 1, Hq, R}, stream), {0, 1}, stream);
+          array mi = fast::inkling_rel_mask(pbi, key_end - L + i, key_end, rot_idx, S, window, is_rot, stream);
+          array si = squeeze(slice(sk, Shape{0, i, 0}, Shape{1, i + 1, Hq}, stream), {0, 1}, stream);
+          ref_rows.push_back(fast::scaled_dot_product_attention(qi, k, v, scale, "array", mi, si, false, stream));
+        }
+        array ref = transpose((L == 1) ? ref_rows[0] : concatenate(ref_rows, 2, stream), {0, 2, 1, 3}, stream);
+        eval(ref);
+
+        const uint64_t d0 = dispatches();
+        array fused = fast::inkling_sdpa_online(q, k, v, pb, sk, scale, key_end, rot_idx, window, is_rot, stream);
+        eval(fused);
+        omarchy::get_command_encoder(stream).synchronize();
+        const uint64_t dc = dispatches() - d0;
+
+        CHECK(max_diff(fused, ref) == 0.0);
+        if (fused_ready && caps.max_compute_work_group_invocations >= 1024u &&
+            caps.max_compute_shared_memory_size >= 16640u &&
+            (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 1024u)) {
+          CHECK(dc == 1u);
+        }
+      }
+    }
+  }
 }

@@ -23628,6 +23628,125 @@ void InklingDynShortConv::eval_gpu(
       1u);
 }
 
+bool InklingSdpaOnline::use_fallback(Stream s) {
+  if (s.device == Device::cpu || inkling_fuse_disabled()) {
+    return true;
+  }
+  const int online_env = decode_path_override("MLX_OMARCHY_SDPA_ONLINE");
+  const char* decode_env = std::getenv("MLX_OMARCHY_SDPA_DECODE");
+  if (online_env == 0 ||
+      (decode_env != nullptr && std::strcmp(decode_env, "0") == 0)) {
+    return true;
+  }
+  auto& dev = omarchy::device(s.device.index);
+  const auto& caps = dev.capabilities();
+  constexpr uint32_t kRelThreads = 1024u;
+  constexpr uint32_t kRelShared = 16640u;
+  constexpr VkSubgroupFeatureFlags kRelFeatures =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+  const bool ready = dev.compute().binding_limit() >= 6u &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= kRelThreads) &&
+      caps.max_compute_work_group_invocations >= kRelThreads &&
+      caps.max_compute_work_group_size[0] >= kRelThreads &&
+      caps.max_compute_shared_memory_size >= kRelShared &&
+      (caps.subgroup_operations & kRelFeatures) == kRelFeatures;
+  return !ready;
+}
+
+void InklingSdpaOnline::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const array& q_in = inputs.at(0);
+  const array& k_in = inputs.at(1);
+  const array& v_in = inputs.at(2);
+  const array& pb_in = inputs.at(3);
+  const array& sinks_in = inputs.at(4);
+  array& out = outputs.at(0);
+  if (q_in.dtype() != bfloat16 || k_in.dtype() != bfloat16 ||
+      v_in.dtype() != bfloat16 || pb_in.dtype() != bfloat16 ||
+      sinks_in.dtype() != bfloat16 || out.dtype() != bfloat16) {
+    omarchy::unsupported(tag + " bf16 dtype", out);
+  }
+  const int64_t heads = q_in.shape(1);
+  const int64_t q_len = q_in.shape(2);
+  const int64_t kv_heads = k_in.shape(1);
+  const int64_t k_len = k_in.shape(2);
+  const int64_t rel_extent = pb_in.shape(3);
+  out.set_data(allocate_omarchy(out.nbytes()));
+  if (out.size() == 0 || k_len == 0) {
+    return;
+  }
+
+  std::optional<array> q_mat;
+  if (q_in.strides()[3] != 1) {
+    q_mat = materialize_batched_matrix(q_in, tag, out, s);
+  }
+  const array& q = q_mat ? *q_mat : q_in;
+
+  std::optional<array> k_mat;
+  if (k_in.strides()[3] != 1 || k_in.strides()[1] % 4 != 0 ||
+      k_in.strides()[2] % 4 != 0 ||
+      (checked_item_offset(k_in, k_in.size(), tag, out) % 4u) != 0u) {
+    k_mat = materialize_batched_matrix(k_in, tag, out, s);
+  }
+  const array& k = k_mat ? *k_mat : k_in;
+
+  std::optional<array> v_mat;
+  if (v_in.strides()[3] != 1 || v_in.strides()[1] % 4 != 0 ||
+      v_in.strides()[2] % 4 != 0 ||
+      (checked_item_offset(v_in, v_in.size(), tag, out) % 4u) != 0u) {
+    v_mat = materialize_batched_matrix(v_in, tag, out, s);
+  }
+  const array& v = v_mat ? *v_mat : v_in;
+
+  omarchy::ComputeParams params;
+  params.count = checked_u32(rel_extent, tag, out);
+  params.operation = checked_u32(q_len, tag, out);
+  params.matrix_m = checked_u32(heads, tag, out);
+  params.matrix_n = checked_u32(kv_heads, tag, out);
+  params.matrix_k = checked_u32(k_len, tag, out);
+  params.alpha = scale_;
+  params.flags = is_rotating_ ? 1u : 0u;
+  params.lhs_offset = checked_item_offset(q, q.size(), tag, out);
+  params.rhs_offset = checked_item_offset(k, k.size(), tag, out);
+  params.aux_offset = checked_item_offset(v, v.size(), tag, out);
+  params.output_offset = checked_item_offset(out, out.size(), tag, out);
+  params.lhs_size = checked_u32(q.strides()[2], tag, out);
+  params.rhs_size = static_cast<uint32_t>(key_end_);
+  params.reduce_size = static_cast<uint32_t>(rot_idx_);
+  params.output_size = static_cast<uint32_t>(sliding_window_);
+  params.shape[0] = checked_u32(q.strides()[1], tag, out);
+  params.shape[1] = checked_u32(k.strides()[1], tag, out);
+  params.shape[2] = checked_u32(k.strides()[2], tag, out);
+  params.shape[3] = checked_item_offset(pb_in, pb_in.size(), tag, out);
+  params.in_strides[0] = checked_u32(pb_in.strides()[2], tag, out);
+  params.in_strides[1] = checked_u32(v.strides()[1], tag, out);
+  params.in_strides[2] = checked_u32(v.strides()[2], tag, out);
+  params.in_strides[3] = checked_u32(pb_in.strides()[1], tag, out);
+  params.aux_size = checked_item_offset(sinks_in, sinks_in.size(), tag, out);
+  params.dims = checked_u32(sinks_in.strides()[2], tag, out);
+  params.out_strides[0] = checked_u32(out.strides()[2], tag, out);
+  params.out_strides[1] = checked_u32(out.strides()[1], tag, out);
+  params.out_strides[2] = checked_u32(sinks_in.strides()[1], tag, out);
+  params.out_strides[3] = checked_u32(pb_in.strides()[3], tag, out);
+
+  std::array<omarchy::ComputeBinding, 6> bindings{
+      binding(q), binding(k), binding(v), binding(out),
+      binding(pb_in), binding(sinks_in)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::SdpaDecodeOnlineRelSinksSg32BF16Hd128,
+      bindings,
+      params,
+      params.matrix_m,
+      params.operation,
+      1u);
+}
+
 
 } // namespace fast
 

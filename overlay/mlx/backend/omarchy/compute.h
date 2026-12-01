@@ -1584,6 +1584,7 @@ enum class ComputeKernel : uint16_t {
   InklingMoeCombineBF16,
   InklingRelMaskBF16,
   InklingDynShortConvBF16,
+  SdpaDecodeOnlineRelSinksSg32BF16Hd128,
   Count,
 };
 

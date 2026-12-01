@@ -603,6 +603,7 @@ omarchy_shader(sdpa_decode_split_p2_hd256_bk32 shaders/sdpa_decode_split_p2.comp
 omarchy_shader(sdpa_decode_split_p2_hd256_bk64 shaders/sdpa_decode_split_p2.comp -DHD=256 -DBK_KEYS=64)
 omarchy_shader(sdpa_decode_online_sg32_bf16_hd128 shaders/sdpa_decode_online.comp -DSUBGROUPS=32 -DHD=128)
 omarchy_shader(sdpa_decode_online_mask_sinks_sg32_bf16_hd128 shaders/sdpa_decode_online.comp -DSUBGROUPS=32 -DHD=128 -DSDPA_MASK_SINKS=1)
+omarchy_shader(sdpa_decode_online_rel_sinks_sg32_bf16_hd128 shaders/sdpa_decode_online.comp -DSUBGROUPS=32 -DHD=128 -DSDPA_REL_SINKS=1)
 omarchy_shader(sdpa_decode_online_rope_sg32_bf16_hd128 shaders/sdpa_decode_online_rope.comp -DSUBGROUPS=32 -DHD=128)
 omarchy_shader(sdpa_decode_online_rope_sg32_bf16_hd128_g13c shaders/sdpa_decode_online_rope.comp -DSUBGROUPS=32 -DHD=128 -DSDPA_G13C_FAST=1 -DSDPA_G13C_BLK=2)
 omarchy_shader(sdpa_decode_online_rope_sg32_bf16_hd128_g13c_b4 shaders/sdpa_decode_online_rope.comp -DSUBGROUPS=32 -DHD=128 -DSDPA_G13C_FAST=1 -DSDPA_G13C_BLK=4)

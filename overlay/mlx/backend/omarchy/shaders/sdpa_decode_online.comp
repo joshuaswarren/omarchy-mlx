@@ -43,12 +43,16 @@
 #error "sdpa_decode_online.comp supports HD=128 or HD=256 only"
 #endif
 
-#if defined(SDPA_OUTGATE) && defined(SDPA_MASK_SINKS)
-#error "SDPA_OUTGATE and SDPA_MASK_SINKS are mutually exclusive"
+#if defined(SDPA_OUTGATE) && (defined(SDPA_MASK_SINKS) || defined(SDPA_REL_SINKS))
+#error "SDPA_OUTGATE is mutually exclusive with SDPA_MASK_SINKS and SDPA_REL_SINKS"
 #endif
 
-#if defined(SDPA_MASK_SINKS) && HD != 128
-#error "SDPA_MASK_SINKS supports HD=128 only"
+#if defined(SDPA_MASK_SINKS) && defined(SDPA_REL_SINKS)
+#error "SDPA_MASK_SINKS and SDPA_REL_SINKS are mutually exclusive"
+#endif
+
+#if (defined(SDPA_MASK_SINKS) || defined(SDPA_REL_SINKS)) && HD != 128
+#error "SDPA_MASK_SINKS and SDPA_REL_SINKS support HD=128 only"
 #endif
 
 layout(local_size_x = SUBGROUPS * 32, local_size_y = 1, local_size_z = 1) in;
@@ -79,7 +83,7 @@ layout(set = 0, binding = 4, std430) readonly buffer Gate {
   uint16_t values[];
 } gate_data;
 #endif
-#ifdef SDPA_MASK_SINKS
+#if defined(SDPA_MASK_SINKS) || defined(SDPA_REL_SINKS)
 layout(set = 0, binding = 4, std430) readonly buffer Mask {
   uint16_t values[];
 } mask_data;
@@ -149,9 +153,17 @@ void main() {
   uint heads = params.matrix_m;
   uint kv_heads = params.matrix_n;
   uint k_len = params.matrix_k;
+#ifdef SDPA_REL_SINKS
+  uint q_row = gl_WorkGroupID.y;
+  uint q_len = params.operation;
+  if (head >= heads || q_row >= q_len || k_len == 0u) {
+    return;
+  }
+#else
   if (head >= heads || k_len == 0u) {
     return;
   }
+#endif
 
   uint repeats = heads / kv_heads;
   uint kv_head = head / repeats;
@@ -165,7 +177,12 @@ void main() {
   float l_i = 0.0;
 
 #if HD == 128
+#ifdef SDPA_REL_SINKS
+  uint q_base = params.lhs_offset + head * params.shape[0] +
+      q_row * params.lhs_size + lane * 4u;
+#else
   uint q_base = params.lhs_offset + head * params.shape[0] + lane * 4u;
+#endif
   float q0 = bf16_load(query_data.values[q_base + 0u]) * s_scale;
   float q1 = bf16_load(query_data.values[q_base + 1u]) * s_scale;
   float q2 = bf16_load(query_data.values[q_base + 2u]) * s_scale;
@@ -186,7 +203,62 @@ void main() {
     uint k_step = uint(SUBGROUPS) * k_stride_v;
     uint v_step = uint(SUBGROUPS) * v_stride_v;
 
-#ifdef SDPA_MASK_SINKS
+#ifdef SDPA_REL_SINKS
+    int key_end = int(params.rhs_size);
+    int qpos = (key_end - int(q_len)) + int(q_row);
+    int rot_idx = int(params.reduce_size);
+    int window = int(params.output_size);
+    int Si = int(k_len);
+    int R = int(params.count);
+    bool is_rot = (params.flags & 1u) != 0u;
+    uint bias_base = params.shape[3] + q_row * params.in_strides[3] +
+        head * params.in_strides[0];
+    uint bias_d_stride = params.out_strides[3];
+    for (uint key = sg; key < k_len; key += uint(SUBGROUPS)) {
+      int k_ord = int(key);
+      if (is_rot) {
+        k_ord = (k_ord - rot_idx) % Si;
+        if (k_ord < 0) {
+          k_ord += Si;
+        }
+      }
+      int kpos = k_ord + (key_end - Si);
+      int dist = qpos - kpos;
+      bool vis = (dist >= 0) && (kpos >= 0) && (window == 0 || dist < window);
+      if (vis) {
+        uvec2 kw = key_data.values[k_idx];
+        uvec2 vw = value_data.values[v_idx];
+        float dot = fma(q0, uintBitsToFloat(kw.x << 16u),
+                    fma(q1, uintBitsToFloat(kw.x & 0xffff0000u),
+                    fma(q2, uintBitsToFloat(kw.y << 16u),
+                        q3 * uintBitsToFloat(kw.y & 0xffff0000u))));
+        float m_bias = (dist < R)
+            ? bf16_load(mask_data.values[bias_base + uint(dist) * bias_d_stride])
+            : 0.0;
+        float score = subgroupAdd(dot) + m_bias * LOG2E;
+        if (l_i == 0.0) {
+          m_i = score;
+          l_i = 1.0;
+          o0 = uintBitsToFloat(vw.x << 16u);
+          o1 = uintBitsToFloat(vw.x & 0xffff0000u);
+          o2 = uintBitsToFloat(vw.y << 16u);
+          o3 = uintBitsToFloat(vw.y & 0xffff0000u);
+        } else {
+          float new_max = max(m_i, score);
+          float factor = exp2(m_i - new_max);
+          float p = exp2(score - new_max);
+          m_i = new_max;
+          l_i = fma(l_i, factor, p);
+          o0 = fma(o0, factor, p * uintBitsToFloat(vw.x << 16u));
+          o1 = fma(o1, factor, p * uintBitsToFloat(vw.x & 0xffff0000u));
+          o2 = fma(o2, factor, p * uintBitsToFloat(vw.y << 16u));
+          o3 = fma(o3, factor, p * uintBitsToFloat(vw.y & 0xffff0000u));
+        }
+      }
+      k_idx += k_step;
+      v_idx += v_step;
+    }
+#elif defined(SDPA_MASK_SINKS)
     bool has_mask = (params.flags & 1u) != 0u;
     uint mask_base = params.shape[3] + head * params.in_strides[0];
     uint mask_k_stride = params.in_strides[3];
@@ -282,17 +354,25 @@ void main() {
   {
     uint active_sg = min(uint(SUBGROUPS), k_len);
     bool lane_active = lane < active_sg;
-#ifdef SDPA_MASK_SINKS
+#if defined(SDPA_MASK_SINKS) || defined(SDPA_REL_SINKS)
     float ls = lane_active ? s_sum[lane] : 0.0;
     bool lane_valid = lane_active && (ls > 0.0);
     float m = lane_valid ? s_max[lane] : uintBitsToFloat(0xff800000u);
     float gmax = subgroupMax(m);
+#ifdef SDPA_REL_SINKS
+    bool has_sinks = true;
+    float sink_m = bf16_load(
+        sinks_data.values[params.aux_size + q_row * params.out_strides[2] +
+                          head * params.dims]) * LOG2E;
+    gmax = max(gmax, sink_m);
+#else
     bool has_sinks = (params.flags & 2u) != 0u;
     float sink_m = uintBitsToFloat(0xff800000u);
     if (has_sinks) {
       sink_m = bf16_load(sinks_data.values[params.aux_size + head * params.dims]) * LOG2E;
       gmax = max(gmax, sink_m);
     }
+#endif
     float w = lane_valid ? exp2(m - gmax) : 0.0;
     float sink_w = has_sinks ? exp2(sink_m - gmax) : 0.0;
     float denom = subgroupAdd(ls * w) + sink_w;
@@ -309,7 +389,12 @@ void main() {
     uint d0 = sg * D_PER_SG;
     uint rbase = (r_valid ? lane : 0u) * S_O_STRIDE + d0;
     uint out_head = params.out_strides[0] != 0u ? params.out_strides[0] : D;
+#ifdef SDPA_REL_SINKS
+    uint out_base = params.output_offset + q_row * params.out_strides[1] +
+        head * out_head + d0;
+#else
     uint out_base = params.output_offset + head * out_head + d0;
+#endif
 #ifdef SDPA_OUTGATE
     uint gate_base = params.out_strides[1] + head * params.out_strides[2] + d0;
 #endif
