@@ -1829,74 +1829,6 @@ def _conv1d(a, w, b=None, stride=1, padding=0, dilation=1, groups=1):
     y = y.transpose(0, 2, 1)
     return y[0] if unbatched else y
 
-def _im2col(a, kernel_size, dilation=1, padding=0, stride=1):
-    # aten.im2col (F.unfold): 4-D (B,C,H,W) -> (B, C*kh*kw, Ho*Wo); 3-D
-    # (C,H,W) unbatched -> (C*kh*kw, Ho*Wo). Column-block order is c-major,
-    # then kernel offsets (i*kw + j); each column holds one patch position,
-    # row-major over the output grid. Built from strided slices + reshape:
-    # no gather needed, and the slice bounds (Ho/Wo) come from the torch
-    # formula so off-by-one corners match aten exactly.
-    kh, kw = _tup(kernel_size, 2)
-    dh, dw = _tup(dilation, 2)
-    ph, pw = _tup(padding, 2)
-    sh, sw = _tup(stride, 2)
-    x = _mx(a)
-    batched = x.ndim == 4
-    if not batched:
-        if x.ndim != 3:
-            return _raise("im2col rank != 3/4")
-        x = x[None]
-    ho = (x.shape[2] + 2 * ph - dh * (kh - 1) - 1) // sh + 1
-    wo = (x.shape[3] + 2 * pw - dw * (kw - 1) - 1) // sw + 1
-    if ho <= 0 or wo <= 0:
-        return _raise("im2col kernel larger than padded input")
-    if ph or pw:
-        x = mx.pad(x, [(0, 0), (0, 0), (ph, ph), (pw, pw)])
-    blocks = [
-        x[:, :, i * dh : i * dh + (ho - 1) * sh + 1 : sh,
-          j * dw : j * dw + (wo - 1) * sw + 1 : sw]
-        for i in range(kh) for j in range(kw)
-    ]
-    cols = mx.stack(blocks, axis=2).reshape(x.shape[0], x.shape[1] * kh * kw, ho * wo)
-    return cols if batched else cols[0]
-
-def _col2im(a, output_size, kernel_size, dilation=1, padding=0, stride=1):
-    # aten.col2im (F.fold): (B, C*kh*kw, L) -> (B,C,H,W); (C*kh*kw, L)
-    # unbatched -> (C,H,W). Overlapping patches scatter-add; positions sit
-    # at (i*dh + h*sh, j*dw + w*sw) inside the padded grid, so a per-offset
-    # index array into the flattened spatial axis is enough.
-    oh, ow = _tup(output_size, 2)
-    kh, kw = _tup(kernel_size, 2)
-    dh, dw = _tup(dilation, 2)
-    ph, pw = _tup(padding, 2)
-    sh, sw = _tup(stride, 2)
-    cols = _mx(a)
-    batched = cols.ndim == 3
-    if not batched:
-        if cols.ndim != 2:
-            return _raise("col2im rank != 2/3")
-        cols = cols[None]
-    b = cols.shape[0]
-    hp, wp = oh + 2 * ph, ow + 2 * pw
-    ho = (hp - dh * (kh - 1) - 1) // sh + 1
-    wo = (wp - dw * (kw - 1) - 1) // sw + 1
-    if ho <= 0 or wo <= 0 or cols.shape[1] % (kh * kw) or cols.shape[2] != ho * wo:
-        return _raise("col2im shape")
-    c = cols.shape[1] // (kh * kw)
-    blocks = cols.reshape(b, c, kh * kw, ho * wo)
-    out = mx.zeros((b, c, hp * wp), dtype=cols.dtype)
-    ib = mx.arange(b).reshape(b, 1, 1)
-    ic = mx.arange(c).reshape(1, c, 1)
-    for i in range(kh):
-        for j in range(kw):
-            pos = (mx.arange(ho) * sh + i * dh).reshape(ho, 1) * wp + (
-                mx.arange(wo) * sw + j * dw)
-            out = out.at[ib, ic, pos.reshape(1, 1, ho * wo)].add(
-                blocks[:, :, i * kw + j, :])
-    out = out.reshape(b, c, hp, wp)
-    out = out[:, :, ph : ph + oh, pw : pw + ow]
-    return out if batched else out[0]
-
 def _diff(a, n=1, dim=-1, prepend=None, append=None):
     x = _mx(a)
     d = dim % x.ndim
@@ -3143,9 +3075,14 @@ def _fold_out(in_sz, k, s, p, dil):
 def _im2col(a, kernel_size, dilation=1, padding=0, stride=1):
     # aten.im2col (F.unfold): (N,C,H,W) -> (N, C*kh*kw, oh*ow); each column is
     # the (c, i, j)-row-major flattened window at its strided position.
+    # Rank-3 (C,H,W) input is accepted (aten.im2col's schema allows it; F.unfold
+    # does not): promote to a batched 4-D form for the gather, demote the result.
     x = _mx(a)
+    unbatched = x.ndim == 3
+    if unbatched:
+        x = x[None]
     if x.ndim != 4:
-        return _raise("im2col non-4D input")
+        return _raise("im2col non-3D/4D input")
     kh, kw = _pool_hw(kernel_size)
     dh, dw = _pool_hw(dilation)
     ph, pw = _pool_hw(padding)
@@ -3155,15 +3092,25 @@ def _im2col(a, kernel_size, dilation=1, padding=0, stride=1):
     ow = _fold_out(w, kw, sw, pw, dw)
     xp = mx.pad(x, ((0, 0), (0, 0), (ph, ph), (pw, pw)))
     win = _pool_windows(xp, oh, ow, kh, kw, sh, sw, dh, dw)
-    return mx.reshape(mx.transpose(win, (0, 1, 4, 2, 3)),
+    cols = mx.reshape(mx.transpose(win, (0, 1, 4, 2, 3)),
                       (n, c * kh * kw, oh * ow))
+    return cols[0] if unbatched else cols
 
 def _col2im(a, output_size, kernel_size, dilation=1, padding=0, stride=1):
     # aten.col2im (F.fold): (N, C*kh*kw, L) -> (N,C,H,W); overlapping window
     # contributions sum. L must equal the oh*ow implied by output_size.
+    # Rank-2 cols + rank-3 output_size (the unbatched C,H,W form) is accepted:
+    # promote both to the batched 4-D/2-tuple form, demote the result.
     x = _mx(a)
+    unbatched = x.ndim == 2
+    if unbatched:
+        x = x[None]
+        if len(output_size) == 3:
+            output_size = list(output_size[1:])
+        else:
+            return _raise("col2im rank-2 cols need (C,H,W) output_size")
     if x.ndim != 3:
-        return _raise("col2im non-3D input")
+        return _raise("col2im non-2D/3D input")
     h, w = _pool_hw(output_size)
     kh, kw = _pool_hw(kernel_size)
     dh, dw = _pool_hw(dilation)
@@ -3178,7 +3125,8 @@ def _col2im(a, output_size, kernel_size, dilation=1, padding=0, stride=1):
     # (N, C*K, oh*ow) -> (N,C,K,oh,ow) -> (N,C,oh,ow,K)
     win = mx.transpose(mx.reshape(x, (n, c, kh * kw, oh, ow)), (0, 1, 3, 4, 2))
     acc = _pool_scatter(win, h + 2 * ph, w + 2 * pw, kh, kw, sh, sw, dh, dw)
-    return acc[:, :, ph:ph + h, pw:pw + w]
+    out = acc[:, :, ph:ph + h, pw:pw + w]
+    return out[0] if unbatched else out
 
 def _adaptive_avg_pool2d(a, output_size):
     x = _mx(a)
