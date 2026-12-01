@@ -258,11 +258,13 @@ def _cat_impl(t, dim=0):
         return keep[0]
     return mx.concatenate(keep, axis=dim % nd)
 
-def _mean(a, dim=None, keepdim=False, **k):
-    return mx.mean(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim)
+def _mean(a, dim=None, keepdim=False, dtype=None, **k):
+    out = mx.mean(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim)
+    return _maybe_cast(out, "mean dtype", dtype)
 
-def _sum(a, dim=None, keepdim=False, **k):
-    return mx.sum(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim)
+def _sum(a, dim=None, keepdim=False, dtype=None, **k):
+    out = mx.sum(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim)
+    return _maybe_cast(out, "sum dtype", dtype)
 
 def _sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False):
     kw = {}
@@ -376,11 +378,7 @@ def _nansum(a, dim=None, keepdim=False, dtype=None, **k):
     x = _mx(a)
     x = mx.where(mx.isnan(x), mx.array(0.0, dtype=x.dtype), x)
     out = x.sum() if dim is None else x.sum(axis=dim, keepdims=bool(keepdim))
-    if dtype is not None:
-        if dtype not in _MX_DT:
-            return _raise("nansum dtype")
-        out = out.astype(_MX_DT[dtype])
-    return out
+    return _maybe_cast(out, "nansum dtype", dtype)
 
 
 def _nanmean(a, dim=None, keepdim=False, dtype=None, **k):
@@ -394,11 +392,13 @@ def _nanmean(a, dim=None, keepdim=False, dtype=None, **k):
     good = (~mask).sum() if dim is None else (~mask).sum(axis=dim, keepdims=bool(keepdim))
     total = zeroed.sum() if dim is None else zeroed.sum(axis=dim, keepdims=bool(keepdim))
     out = total / good
-    if dtype is not None:
-        if dtype not in _MX_DT:
-            return _raise("nanmean dtype")
-        out = out.astype(_MX_DT[dtype])
-    return out
+    return _maybe_cast(out, "nanmean dtype", dtype)
+
+
+def _softmax(a, dim=-1, dtype=None, **k):
+    out = mx.softmax(_mx(a), axis=dim)
+    return _maybe_cast(out, "softmax dtype", dtype)
+
 def _group_norm(a, num_groups, w=None, b=None, eps=1e-5):
     # torch NCHW; mlx 0.32 has no fast.group_norm - normalize per group.
     x = _mx(a)
@@ -937,11 +937,7 @@ def _linalg_norm(a, ord=None, dim=None, keepdim=False, dtype=None):
     # 2-axis dim is a matrix norm); dtype is an output cast.
     a = _mx(a)
     out = mx.linalg.norm(a, ord=ord, axis=dim, keepdims=keepdim)
-    if dtype is not None:
-        if dtype not in _MX_DT:
-            return _raise("linalg_norm dtype")
-        out = out.astype(_MX_DT[dtype])
-    return out
+    return _maybe_cast(out, "linalg_norm dtype", dtype)
 
 
 def _linalg_vector_norm(a, ord=2, dim=None, keepdim=False, dtype=None):
@@ -965,11 +961,7 @@ def _linalg_vector_norm(a, ord=2, dim=None, keepdim=False, dtype=None):
         out = mx.power(
             mx.sum(mx.power(mx.abs(a), o), axis=ax, keepdims=keepdim),
             1.0 / o)
-    if dtype is not None:
-        if dtype not in _MX_DT:
-            return _raise("linalg_vector_norm dtype")
-        out = out.astype(_MX_DT[dtype])
-    return out
+    return _maybe_cast(out, "linalg_vector_norm dtype", dtype)
 
 
 def _pnorm(a, p=2, dim=None, keepdim=False):
@@ -2142,12 +2134,12 @@ _FUNC_SPECS = {
     "allclose": _allclose,
     "nan_to_num": _nan_to_num,
     "nan_to_num_": _nan_to_num,
-    "zeros": lambda *a, **k: mx.zeros(_shape_of(a, k), dtype=_MX_DT.get(k.get("dtype"))),
-    "zeros_like": lambda a, **k: mx.zeros(a.shape, dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
-    "ones": lambda *a, **k: mx.ones(_shape_of(a, k), dtype=_MX_DT.get(k.get("dtype"))),
-    "ones_like": lambda a, **k: mx.ones(a.shape, dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
-    "full": lambda s, v, **k: mx.full(tuple(s), v, dtype=_MX_DT.get(k.get("dtype"))),
-    "full_like": lambda a, v, **k: mx.full(a.shape, v, dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
+    "zeros": lambda *a, **k: mx.zeros(_shape_of(a, k), dtype=_mx_dtype("zeros", k.get("dtype"))),
+    "zeros_like": lambda a, **k: mx.zeros(a.shape, dtype=_mx_dtype("zeros_like", k.get("dtype"), _mx(a).dtype)),
+    "ones": lambda *a, **k: mx.ones(_shape_of(a, k), dtype=_mx_dtype("ones", k.get("dtype"))),
+    "ones_like": lambda a, **k: mx.ones(a.shape, dtype=_mx_dtype("ones_like", k.get("dtype"), _mx(a).dtype)),
+    "full": lambda s, v, **k: mx.full(tuple(s), v, dtype=_mx_dtype("full", k.get("dtype"))),
+    "full_like": lambda a, v, **k: mx.full(a.shape, v, dtype=_mx_dtype("full_like", k.get("dtype"), _mx(a).dtype)),
     "tril": lambda a, d=0: mx.tril(a, d) if hasattr(mx, "tril") else _raise("tril"),
     "getitem": lambda t, i: _raise("aten.getitem: a bool index tensor is a mask in aten, not an int index") if _has_bool_index(i) else t[_coerce_index(i)],
     "detach": lambda a: a, "clone": lambda a: a, "contiguous": lambda a: a,
@@ -2169,7 +2161,7 @@ _FUNC_SPECS = {
     "nanmean": _nanmean,
     "group_norm": _group_norm,
     "interpolate": _interpolate,
-    "softmax": lambda a, dim=-1, dtype=None, **k: mx.softmax(a, axis=dim),
+    "softmax": _softmax,
     "_softmax": lambda a, dim, half=False: mx.softmax(a, axis=dim),
     "gelu": lambda a, approximate="none": a * mx.sigmoid(1.702 * a) if approximate == "tanh" else 0.5 * a * (1.0 + mx.erf(a / math.sqrt(2.0))),
     "silu": lambda a, inplace=False: a * mx.sigmoid(a),
@@ -2237,8 +2229,8 @@ _FUNC_SPECS = {
     "trunc": mx.trunc,
     "fliplr": _fliplr,
     "flipud": _flipud,
-    "tril_indices": lambda row, col, offset=0, dtype=None, **k: _tri_indices(row, col, offset, False),
-    "triu_indices": lambda row, col, offset=0, dtype=None, **k: _tri_indices(row, col, offset, True),
+    "tril_indices": lambda row, col, offset=0, dtype=None, **k: _maybe_cast(_tri_indices(row, col, offset, False), "tril_indices dtype", dtype),
+    "triu_indices": lambda row, col, offset=0, dtype=None, **k: _maybe_cast(_tri_indices(row, col, offset, True), "triu_indices dtype", dtype),
     "scaled_dot_product_attention": _sdpa,
     "eq": lambda a, b: mx.equal(_mx(a), _mx(b)),
     "ne": lambda a, b: mx.not_equal(_mx(a), _mx(b)),
@@ -2301,8 +2293,10 @@ _FUNC_SPECS = {
     "searchsorted": _searchsorted,
     "bucketize": lambda a, b, out_int32=False, right=False: _searchsorted(
         b, a, out_int32=out_int32, right=right),
-    "cumsum": lambda a, dim, dtype=None: mx.cumsum(a, axis=dim),
-    "std": lambda a, dim=None, correction=None, keepdim=False: mx.std(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim),
+    "cumsum": lambda a, dim, dtype=None: _maybe_cast(mx.cumsum(a, axis=dim), "cumsum dtype", dtype),
+    "std": lambda a, dim=None, correction=None, keepdim=False, dtype=None, **k: _maybe_cast(
+        mx.std(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim),
+        "std dtype", dtype),
     "roll": _roll,
     "log_softmax": lambda a, dim=-1, **k: a - mx.log(mx.sum(mx.exp(a), axis=dim, keepdims=True)),
     "normalize": lambda x, p=2, dim=1, eps=1e-12: x / mx.maximum(mx.sum(mx.power(mx.abs(x), p), axis=dim, keepdims=True), eps),
@@ -2322,13 +2316,13 @@ _FUNC_SPECS = {
     "all": lambda a, dim=None, keepdim=False: mx.all(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim),
     "any": lambda a, dim=None, keepdim=False: mx.any(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim),
     "count_nonzero": lambda a, dim=None: mx.sum((a != 0).astype(mx.int32), axis=dim),
-    "empty": lambda *a, **k: mx.zeros(_shape_of(a, k), dtype=_MX_DT.get(k.get("dtype"))),
-    "empty_like": lambda a, **k: mx.zeros(a.shape, dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
-    "new_zeros": lambda a, s, **k: mx.zeros(tuple(s), dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
-    "new_ones": lambda a, s, **k: mx.ones(tuple(s), dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
-    "new_empty": lambda a, s, **k: mx.zeros(tuple(s), dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
-    "new_full": lambda a, s, v, **k: mx.full(tuple(s), v, dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
-    "scalar_tensor": lambda v, **k: mx.array(v, _MX_DT.get(k.get("dtype"), mx.int64 if type(v) is int else None)),
+    "empty": lambda *a, **k: mx.zeros(_shape_of(a, k), dtype=_mx_dtype("empty", k.get("dtype"))),
+    "empty_like": lambda a, **k: mx.zeros(a.shape, dtype=_mx_dtype("empty_like", k.get("dtype"), _mx(a).dtype)),
+    "new_zeros": lambda a, s, **k: mx.zeros(tuple(s), dtype=_mx_dtype("new_zeros", k.get("dtype"), _mx(a).dtype)),
+    "new_ones": lambda a, s, **k: mx.ones(tuple(s), dtype=_mx_dtype("new_ones", k.get("dtype"), _mx(a).dtype)),
+    "new_empty": lambda a, s, **k: mx.zeros(tuple(s), dtype=_mx_dtype("new_empty", k.get("dtype"), _mx(a).dtype)),
+    "new_full": lambda a, s, v, **k: mx.full(tuple(s), v, dtype=_mx_dtype("new_full", k.get("dtype"), _mx(a).dtype)),
+    "scalar_tensor": lambda v, **k: mx.array(v, _mx_dtype("scalar_tensor", k.get("dtype"), mx.int64 if type(v) is int else None)),
     "tensor": lambda d, **k: _mx(d) if isinstance(d, torch.Tensor) else mx.array(np.array(_torch(d)) if isinstance(d, (list, tuple)) else d),
     "as_tensor": lambda d, **k: _mx(d),
     "einsum_fn": mx.einsum,
@@ -2343,6 +2337,23 @@ _FUNC_SPECS = {
 
 def _raise(name):
     raise NotImplementedError(name)
+
+
+def _mx_dtype(name, dtype, default=None):
+    """The _MX_DT entry for an optional torch `dtype` argument: None keeps
+    the torch default, an unknown dtype raises like the nansum guard."""
+    if dtype is None:
+        return default
+    if dtype not in _MX_DT:
+        return _raise(f"{name} dtype")
+    return _MX_DT[dtype]
+
+
+def _maybe_cast(out, name, dtype):
+    """An optional torch output-cast dtype: None returns `out` unchanged."""
+    if dtype is None:
+        return out
+    return out.astype(_mx_dtype(name, dtype))
 
 FUNC_TABLE = {}
 _FN_SOURCES = [torch, F, torch.special, operator]
@@ -2459,7 +2470,7 @@ def _run_method(obj, name, args, kwargs):
         if name == "numel":
             return int(np.prod(obj.shape)), True
         if name in ("new_empty", "new_zeros", "new_ones", "new_full"):
-            dt = _MX_DT.get(kwargs.get("dtype"), obj.dtype)
+            dt = _mx_dtype(name, kwargs.get("dtype"), obj.dtype)
             shape = tuple(args[0])
             if name == "new_ones":
                 return mx.ones(shape, dtype=dt), True
@@ -2470,7 +2481,9 @@ def _run_method(obj, name, args, kwargs):
             return obj, True
         if name == "to":
             dt = next((a for a in args if isinstance(a, torch.dtype)), kwargs.get("dtype"))
-            return obj.astype(_MX_DT.get(dt, obj.dtype)) if dt else obj, True
+            if dt is None:
+                return obj, True
+            return obj.astype(_mx_dtype("to dtype", dt)), True
         if name in ("float", "half", "bfloat16", "int", "long", "double", "bool", "short", "byte", "char"):
             return obj.astype(_METHOD_DT[name]), True
         if name == "item":
