@@ -3777,5 +3777,166 @@ class MacosInterruptCellsDecode(unittest.TestCase):
                          probe_payload["interrupt_controllers"])
 
 
+class MacosAneDumpProbe(unittest.TestCase):
+    """ANE_MACOS_DUMP_PROBE must strip identity keys from raw_nodes too,
+    capture arm-io's own cells under /?/device-tree/arm-io, include pmgr
+    so pmgr_ane_rows runs, and prefer exact `aic` over `aic-timebase`."""
+
+    def _run_dump(self, iodt):
+        import collect_macos as cm
+        import plistlib
+        import subprocess
+
+        iodt_plist = plistlib.dumps(iodt)
+
+        def fake_run(argv, capture_output=True, timeout=30):
+            if argv[:4] == ["ioreg", "-a", "-p", "IODeviceTree"]:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=iodt_plist, stderr=b"")
+            return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=b"")
+
+        buf = io.StringIO()
+        with patch("subprocess.run", side_effect=fake_run), \
+                contextlib.redirect_stdout(buf):
+            exec(cm.ANE_MACOS_DUMP_PROBE, {})
+        return json.loads(buf.getvalue())
+
+    def test_raw_nodes_applies_privacy_strip_list(self):
+        import base64
+        import plistlib
+
+        secret_uuid = b"\xde\xad\xbe\xef" * 4
+        secret_ecid = b"\x11\x22\x33\x44\x55\x66\x77\x88"
+        iodt = [{
+            "IORegistryEntryChildren": [{
+                "name": b"device-tree\x00",
+                "IORegistryEntryChildren": [{
+                    "name": b"arm-io\x00",
+                    "IORegistryEntryChildren": [{
+                        "name": b"ane\x00",
+                        "compatible": b"ane,t8020\x00",
+                        "reg": (0x2000).to_bytes(8, "little") + (0x1000).to_bytes(8, "little"),
+                        "uuid": secret_uuid,
+                        "ecid": secret_ecid,
+                        "serial-number": b"FAKE-SERIAL-000\x00",
+                        "wifi-mac": b"\x02\x00\x00\x00\x00\x01",
+                        "boot-hash": b"\xaa\xbb\xcc\xdd",
+                        "nested": {
+                            "device-uuid": secret_uuid,
+                            "keep": 7,
+                        },
+                    }],
+                }],
+            }],
+        }]
+        data = self._run_dump(iodt)
+        self.assertEqual(len(data["nodes"]), 1)
+        props = data["nodes"][0]["props"]
+        for key in ("uuid", "ecid", "serial-number", "wifi-mac", "boot-hash"):
+            self.assertNotIn(key, props)
+            self.assertIn(key, data["stripped"])
+        self.assertIn("compatible", props)
+        self.assertIn("reg", props)
+
+        raw_text = data["raw_text"]
+        self.assertIsNotNone(raw_text)
+        raw_nodes = plistlib.loads(raw_text.encode("utf-8"))
+        self.assertEqual(len(raw_nodes), 1)
+        raw_node = raw_nodes[0]
+        for key in ("uuid", "ecid", "serial-number", "wifi-mac", "boot-hash"):
+            self.assertNotIn(key, raw_node)
+        self.assertNotIn("device-uuid", raw_node["nested"])
+        self.assertEqual(raw_node["nested"]["keep"], 7)
+        self.assertEqual(raw_node["compatible"], b"ane,t8020\x00")
+        self.assertNotIn(base64.b64encode(secret_uuid).decode("ascii"), raw_text)
+        self.assertNotIn(base64.b64encode(secret_ecid).decode("ascii"), raw_text)
+
+    def test_arm_io_captures_own_cells_under_device_tree(self):
+        iodt = [{
+            "IORegistryEntryChildren": [{
+                "name": b"device-tree\x00",
+                "IORegistryEntryChildren": [{
+                    "name": b"arm-io\x00",
+                    "#address-cells": (2).to_bytes(4, "little"),
+                    "#size-cells": (2).to_bytes(4, "little"),
+                    "ranges": (0x200000000).to_bytes(8, "little"),
+                    "IORegistryEntryChildren": [
+                        {
+                            "name": b"pcie\x00",
+                            "#address-cells": (3).to_bytes(4, "little"),
+                            "#size-cells": (2).to_bytes(4, "little"),
+                        },
+                        {
+                            "name": b"ane\x00",
+                            "compatible": b"ane,t8020\x00",
+                        },
+                    ],
+                }],
+            }],
+        }]
+        data = self._run_dump(iodt)
+        self.assertIsNotNone(data["arm_io"])
+        self.assertEqual(data["arm_io"]["#address-cells"],
+                         {"hex": "02000000", "bytes": 4})
+        self.assertEqual(data["arm_io"]["#size-cells"],
+                         {"hex": "02000000", "bytes": 4})
+        self.assertEqual(data["arm_io"]["ranges"]["bytes"], 8)
+
+    def test_pmgr_captured_and_populates_pmgr_ane_rows(self):
+        import plistlib
+
+        iodt = [{
+            "IORegistryEntryChildren": [{
+                "name": b"device-tree\x00",
+                "IORegistryEntryChildren": [{
+                    "name": b"arm-io\x00",
+                    "IORegistryEntryChildren": [{
+                        "name": b"pmgr\x00",
+                        "compatible": b"pmgr1,t8132\x00",
+                        "devices": b"\x01\x02\x03\x04",
+                        "ps-regs": b"\x05\x06\x07\x08",
+                        "tunables-ane": b"\x09\x0a",
+                        "serial-number": b"FAKE-PMGR-SER\x00",
+                    }],
+                }],
+            }],
+        }]
+        data = self._run_dump(iodt)
+        by_name = {n["name"]: n for n in data["nodes"]}
+        self.assertIn("pmgr", by_name)
+        pmgr = by_name["pmgr"]
+        row_names = {r["name"] for r in pmgr.get("pmgr_ane_rows", [])}
+        self.assertEqual(row_names, {"devices", "ps-regs", "tunables-ane"})
+        self.assertNotIn("serial-number", pmgr["props"])
+        raw_nodes = plistlib.loads(data["raw_text"].encode("utf-8"))
+        self.assertNotIn("serial-number", raw_nodes[0])
+
+    def test_aic_prefers_exact_aic_over_aic_timebase(self):
+        aic_node = {
+            "name": b"aic\x00",
+            "compatible": b"aic,3\x00",
+            "#interrupt-cells": (1).to_bytes(4, "little"),
+        }
+        tb_node = {
+            "name": b"aic-timebase\x00",
+        }
+        for label, children in (("aic_first", [aic_node, tb_node]),
+                                ("timebase_first", [tb_node, aic_node])):
+            with self.subTest(label):
+                iodt = [{
+                    "IORegistryEntryChildren": [{
+                        "name": b"device-tree\x00",
+                        "IORegistryEntryChildren": [{
+                            "name": b"arm-io\x00",
+                            "IORegistryEntryChildren": children,
+                        }],
+                    }],
+                }]
+                data = self._run_dump(iodt)
+                self.assertIsNotNone(data["aic"])
+                self.assertTrue(data["aic"]["path"].endswith("/aic"))
+                self.assertIn("#interrupt-cells", data["aic"]["props"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
