@@ -3099,16 +3099,12 @@ def _im2col(a, kernel_size, dilation=1, padding=0, stride=1):
 def _col2im(a, output_size, kernel_size, dilation=1, padding=0, stride=1):
     # aten.col2im (F.fold): (N, C*kh*kw, L) -> (N,C,H,W); overlapping window
     # contributions sum. L must equal the oh*ow implied by output_size.
-    # Rank-2 cols + rank-3 output_size (the unbatched C,H,W form) is accepted:
-    # promote both to the batched 4-D/2-tuple form, demote the result.
+    # Rank-2 cols are the unbatched form. output_size stays (H,W), as aten
+    # requires. Promote the cols and demote the result.
     x = _mx(a)
     unbatched = x.ndim == 2
     if unbatched:
         x = x[None]
-        if len(output_size) == 3:
-            output_size = list(output_size[1:])
-        else:
-            return _raise("col2im rank-2 cols need (C,H,W) output_size")
     if x.ndim != 3:
         return _raise("col2im non-2D/3D input")
     h, w = _pool_hw(output_size)

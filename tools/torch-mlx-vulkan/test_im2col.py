@@ -133,20 +133,9 @@ def test_im2col_executor():
     print("test_im2col_executor PASS")
 
 
-if __name__ == "__main__":
-    test_im2col_fp32_configs()
-    test_im2col_unbatched()
-    test_col2im_fp32_configs()
-    test_col2im_unbatched()
-    test_im2col_col2im_roundtrip()
-    test_im2col_executor()
-
-
 def test_rank3_input_port():
-    """Q-47 dedupe follow-up: the deleted #1171 pair's native rank-3 (C,H,W)
-    input, now ported onto the surviving pool-machinery path. im2col on a
-    rank-3 tensor is the batched-1 result with its batch axis squeezed, and
-    col2im accepts (C,H,W) output_size for the round-trip."""
+    """Rank-3 im2col is the batched-1 result with the batch axis squeezed.
+    col2im on those cols takes aten output_size (H,W), not (C,H,W)."""
     import mlx.core as mx
     import torch
     import torch.nn.functional as F
@@ -158,8 +147,8 @@ def test_rank3_input_port():
     want = F.unfold(x3.unsqueeze(0), (3, 3))
     assert tuple(got.shape) == tuple(want.squeeze(0).shape), (got.shape, want.shape)
     assert np.allclose(got.numpy(), want.squeeze(0).numpy(), atol=0, rtol=0), "rank-3 im2col parity"
-    back = mv._col2im(got, (3, 7, 8), (3, 3))
-    want_back = F.fold(want, (3, 7, 8))
+    back = mv._col2im(got, (7, 8), (3, 3))
+    want_back = F.fold(want, (7, 8), (3, 3)).squeeze(0)
     assert tuple(back.shape) == tuple(want_back.shape), (back.shape, want_back.shape)
     assert np.allclose(back.numpy(), want_back.numpy(), atol=0, rtol=0), "rank-3 col2im round-trip"
     # 4-D regression: unchanged behavior for the batched path.
@@ -167,3 +156,15 @@ def test_rank3_input_port():
     got4 = mv._im2col(mx.array(x4.numpy()), (3, 3))
     want4 = F.unfold(x4, (3, 3))
     assert np.array_equal(got4.numpy(), want4.numpy()), "4-D regression"
+
+
+if __name__ == "__main__":
+    test_im2col_fp32_configs()
+    test_im2col_unbatched()
+    test_col2im_fp32_configs()
+    test_col2im_unbatched()
+    test_im2col_col2im_roundtrip()
+    test_im2col_executor()
+    test_rank3_input_port()
+
+
