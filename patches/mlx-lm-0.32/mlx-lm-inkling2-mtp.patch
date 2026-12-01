@@ -592,8 +592,8 @@ diff --git a/mlx_lm/models/inkling2/layers.py b/mlx_lm/models/inkling2/layers.py
 index 90fb754..b593fc4 100644
 --- a/mlx_lm/models/inkling2/layers.py
 +++ b/mlx_lm/models/inkling2/layers.py
-@@ -838,6 +838,8 @@ class DecoderLayer(nn.Module):
-         )
+@@ -969,6 +969,8 @@ class DecoderLayer(nn.Module):
+             )
  
          if conv is not None:
 +            if getattr(conv, "mtp_capture", False):

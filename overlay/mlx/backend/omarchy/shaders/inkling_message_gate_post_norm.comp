@@ -1,0 +1,123 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused Inkling-2 MessageGate post-projection + weighted RMSNorm + BF16 cast:
+//   states:   (N, R) bf16    (binding 0, lhs_offset, R <= 256)
+//   w_forget: (D, R) float32 (binding 1, rhs_offset, D <= 4096)
+//   w_msg:    (D, R) float32 (binding 2, aux_offset)
+//   h:        (N, D) float32 (binding 3, shape[0])
+//   msg:      (N, D) float32 (binding 4, shape[1])
+//   ln_w:     (D,)   bf16    (binding 5, shape[2])
+//   out:      (N, D) bf16    (binding 6, output_offset)
+//
+// Replaces InklingMessageGatePostF32 + CastBF16F32(ln_w) + FastRmsNormF32 + CastF32BF16
+// (4 dispatches -> 1 dispatch across all 96 looped MessageGate calls/token).
+// Grid = (N, 1, 1), local_size_x = 256.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer StatesBuf { uint16_t values[]; } states_data;
+layout(set = 0, binding = 1, std430) readonly buffer WForgetBuf { float values[]; } wf_data;
+layout(set = 0, binding = 2, std430) readonly buffer WMsgBuf { float values[]; } wm_data;
+layout(set = 0, binding = 3, std430) readonly buffer HBuf { float values[]; } h_data;
+layout(set = 0, binding = 4, std430) readonly buffer MsgBuf { float values[]; } msg_data;
+layout(set = 0, binding = 5, std430) readonly buffer LnWBuf { uint16_t values[]; } lnw_data;
+layout(set = 0, binding = 6, std430) writeonly buffer OutBuf { uint16_t values[]; } out_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // states element offset
+  uint rhs_offset;   // w_forget element offset
+  uint output_offset;// out element offset
+  uint aux_size;
+  uint aux_offset;   // w_msg element offset
+  uint matrix_m;     // D (1..4096)
+  uint matrix_n;
+  uint matrix_k;     // R (1..256)
+  uint flags;
+  float alpha;       // eps
+  float beta;
+  uint dims;
+  uint shape[4];     // shape[0]=h_off, shape[1]=msg_off, shape[2]=lnw_off
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+shared float s_states[256];
+shared float s_red[256];
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+uint16_t bf16_store(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return uint16_t((bits >> 16u) | 0x0040u);
+  }
+  uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rounding_bias) >> 16u);
+}
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint D = params.matrix_m;
+  uint R = params.matrix_k;
+  if (t >= params.count) {
+    return;
+  }
+
+  if (tid < R) {
+    s_states[tid] = bf16_load(states_data.values[params.lhs_offset + t * R + tid]);
+  }
+  barrier();
+
+  float vals[16];
+  uint n_vals = 0u;
+  float sum_sq = 0.0;
+  uint h_base = params.shape[0] + t * D;
+  uint m_base = params.shape[1] + t * D;
+
+  for (uint d = tid; d < D; d += 256u) {
+    uint wf_base = params.rhs_offset + d * R;
+    uint wm_base = params.aux_offset + d * R;
+    float df = 0.0;
+    float dm = 0.0;
+    for (uint r = 0u; r < R; ++r) {
+      float sv = s_states[r];
+      df = fma(sv, wf_data.values[wf_base + r], df);
+      dm = fma(sv, wm_data.values[wm_base + r], dm);
+    }
+    float y = (1.0 - tanh(df)) * h_data.values[h_base + d] +
+              tanh(dm) * msg_data.values[m_base + d];
+    vals[n_vals++] = y;
+    sum_sq = fma(y, y, sum_sq);
+  }
+
+  s_red[tid] = sum_sq;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      s_red[tid] += s_red[tid + stride];
+    }
+    barrier();
+  }
+
+  float inv_rms = inversesqrt(s_red[0] / float(D) + params.alpha);
+  uint o_base = params.output_offset + t * D;
+  uint idx_v = 0u;
+  for (uint d = tid; d < D; d += 256u) {
+    float w = bf16_load(lnw_data.values[params.shape[2] + d]);
+    out_data.values[o_base + d] = bf16_store(vals[idx_v++] * inv_rms * w);
+  }
+}

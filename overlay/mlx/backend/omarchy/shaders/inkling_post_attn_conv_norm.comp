@@ -1,0 +1,130 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused Inkling-2 post_attention_convolution + residual add + unweighted RMSNorm (L == 1):
+//   state:     (B, K-1, C) bf16 (binding 0, lhs_offset)
+//   x:         (B, 1, C)   bf16 (binding 1, rhs_offset)
+//   weight:    (C, K, 1)   bf16 (binding 2, aux_offset)
+//   block_res: (B, 1, C)   bf16 (binding 3, shape[0]; used when flags & 1 != 0)
+//   residual:  (B, 1, C)   f32  (binding 4, output_offset)
+//   normed:    (B, 1, C)   f32  (binding 5, shape[1])
+//   new_state: (B, K-1, C) bf16 (binding 6, aux_size)
+//
+// Replaces InklingShortConvBF16 + 2x CastBF16F32 + BinarySimpleF32 + FastRmsNormF32
+// (up to 5 dispatches -> 1 dispatch across all 48 layers/token).
+// Grid = (B, 1, 1), local_size_x = 256, C <= 4096.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer StateBuf { uint16_t values[]; } state_data;
+layout(set = 0, binding = 1, std430) readonly buffer XBuf { uint16_t values[]; } x_data;
+layout(set = 0, binding = 2, std430) readonly buffer WeightBuf { uint16_t values[]; } weight_data;
+layout(set = 0, binding = 3, std430) readonly buffer ResBuf { uint16_t values[]; } bres_data;
+layout(set = 0, binding = 4, std430) writeonly buffer OutResBuf { float values[]; } ores_data;
+layout(set = 0, binding = 5, std430) writeonly buffer OutNormBuf { float values[]; } onorm_data;
+layout(set = 0, binding = 6, std430) writeonly buffer NewStateBuf { uint16_t values[]; } nst_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // B
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // state offset
+  uint rhs_offset;   // x offset
+  uint output_offset;// residual output offset
+  uint aux_size;     // new_state offset
+  uint aux_offset;   // weight offset
+  uint matrix_m;     // B
+  uint matrix_n;     // C (1..4096)
+  uint matrix_k;     // K (2..16)
+  uint flags;        // bit 0: add_block_res (!is_block_boundary)
+  float alpha;       // inv_scale = 1 / sqrt(K + 1)
+  float beta;        // eps (1e-6)
+  uint dims;
+  uint shape[4];     // shape[0]=block_res_off, shape[1]=normed_out_off
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+shared float s_red[256];
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+uint16_t bf16_store(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return uint16_t((bits >> 16u) | 0x0040u);
+  }
+  uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rounding_bias) >> 16u);
+}
+
+void main() {
+  uint b = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint C = params.matrix_n;
+  uint K = params.matrix_k;
+  uint Km1 = K - 1u;
+  if (b >= params.count) {
+    return;
+  }
+
+  bool add_res = (params.flags & 1u) != 0u;
+  float vals[16];
+  uint n_vals = 0u;
+  float sum_sq = 0.0;
+
+  uint st_b = params.lhs_offset + b * Km1 * C;
+  uint nst_b = params.aux_size + b * Km1 * C;
+  uint x_b = params.rhs_offset + b * C;
+  uint br_b = params.shape[0] + b * C;
+  uint or_b = params.output_offset + b * C;
+
+  for (uint c = tid; c < C; c += 256u) {
+    uint w_base = params.aux_offset + c * K;
+    uint16_t x_raw = x_data.values[x_b + c];
+    float xv = bf16_load(x_raw);
+
+    float conv = 0.0;
+    for (uint k = 0u; k < Km1; ++k) {
+      uint16_t s_raw = state_data.values[st_b + k * C + c];
+      conv = fma(bf16_load(s_raw), bf16_load(weight_data.values[w_base + k]), conv);
+      if (k > 0u) {
+        nst_data.values[nst_b + (k - 1u) * C + c] = s_raw;
+      }
+    }
+    nst_data.values[nst_b + (Km1 - 1u) * C + c] = x_raw;
+
+    conv = fma(xv, bf16_load(weight_data.values[w_base + Km1]), conv);
+    float conv_rounded = bf16_load(bf16_store(conv));
+    float h_bf16 = bf16_load(bf16_store((conv_rounded + xv) * params.alpha));
+    float r = add_res ? (bf16_load(bres_data.values[br_b + c]) + h_bf16) : h_bf16;
+    ores_data.values[or_b + c] = r;
+    vals[n_vals++] = r;
+    sum_sq = fma(r, r, sum_sq);
+  }
+
+  s_red[tid] = sum_sq;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      s_red[tid] += s_red[tid + stride];
+    }
+    barrier();
+  }
+
+  float inv_rms = inversesqrt(s_red[0] / float(C) + params.beta);
+  uint on_b = params.shape[1] + b * C;
+  uint idx_v = 0u;
+  for (uint c = tid; c < C; c += 256u) {
+    onorm_data.values[on_b + c] = vals[idx_v++] * inv_rms;
+  }
+}

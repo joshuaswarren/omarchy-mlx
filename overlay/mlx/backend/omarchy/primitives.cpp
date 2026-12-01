@@ -23628,6 +23628,352 @@ void InklingDynShortConv::eval_gpu(
       1u);
 }
 
+bool InklingRmsNormCast::use_fallback(Stream s) {
+  return !inkling_caps_ok(s, 3u, 256u, 1024u);
+}
+
+void InklingRmsNormCast::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const array& x_in = inputs.at(0);
+  array& out = outputs.at(0);
+  if (x_in.dtype() != float32 || out.dtype() != bfloat16) {
+    omarchy::unsupported(tag + " dtype", out);
+  }
+  const size_t D = static_cast<size_t>(x_in.shape(-1));
+  const size_t N = D > 0 ? x_in.size() / D : 0;
+  out.set_data(allocate_omarchy(out.nbytes()));
+  if (out.size() == 0 || N == 0) {
+    return;
+  }
+  std::optional<array> x_mat, w_mat;
+  if (!x_in.flags().row_contiguous) {
+    x_mat = materialize_batched_matrix(x_in, tag, out, s);
+  }
+  const array& xv = x_mat ? *x_mat : x_in;
+  const array* wv = &out;
+  uint32_t w_off = 0u;
+  if (has_weight_) {
+    const array& w_in = inputs.at(1);
+    if (w_in.dtype() != bfloat16) {
+      omarchy::unsupported(tag + " weight dtype", out);
+    }
+    if (!w_in.flags().row_contiguous) {
+      w_mat = materialize_batched_matrix(w_in, tag, out, s);
+    }
+    wv = w_mat ? &(*w_mat) : &w_in;
+    w_off = checked_item_offset(*wv, wv->size(), tag, out);
+  }
+
+  omarchy::ComputeParams params;
+  params.count = checked_u32(N, tag, out);
+  params.matrix_n = checked_u32(D, tag, out);
+  params.flags = has_weight_ ? 1u : 0u;
+  params.alpha = eps_;
+  params.lhs_offset = checked_item_offset(xv, xv.size(), tag, out);
+  params.rhs_offset = w_off;
+  params.output_offset = checked_item_offset(out, out.size(), tag, out);
+
+  std::array<omarchy::ComputeBinding, 3> bindings{
+      binding(xv), binding(*wv), binding(out)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::InklingRmsNormCastBF16,
+      bindings,
+      params,
+      checked_u32(N, tag, out),
+      1u,
+      1u);
+}
+
+bool InklingMessageGatePostNorm::use_fallback(Stream s) {
+  return !inkling_caps_ok(s, 7u, 256u, 2048u);
+}
+
+void InklingMessageGatePostNorm::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const array& st_in = inputs.at(0);
+  const array& wf_in = inputs.at(1);
+  const array& wm_in = inputs.at(2);
+  const array& h_in = inputs.at(3);
+  const array& msg_in = inputs.at(4);
+  const array& lnw_in = inputs.at(5);
+  array& out = outputs.at(0);
+  if (st_in.dtype() != bfloat16 || wf_in.dtype() != float32 ||
+      wm_in.dtype() != float32 || h_in.dtype() != float32 ||
+      msg_in.dtype() != float32 || lnw_in.dtype() != bfloat16 ||
+      out.dtype() != bfloat16) {
+    omarchy::unsupported(tag + " dtype", out);
+  }
+  const size_t D = static_cast<size_t>(wf_in.shape(0));
+  const size_t R = static_cast<size_t>(wf_in.shape(1));
+  const size_t N = D > 0 ? h_in.size() / D : 0;
+  out.set_data(allocate_omarchy(out.nbytes()));
+  if (out.size() == 0 || N == 0) {
+    return;
+  }
+  std::optional<array> st_mat, wf_mat, wm_mat, h_mat, msg_mat, lnw_mat;
+  if (!st_in.flags().row_contiguous) st_mat = materialize_batched_matrix(st_in, tag, out, s);
+  if (!wf_in.flags().row_contiguous) wf_mat = materialize_batched_matrix(wf_in, tag, out, s);
+  if (!wm_in.flags().row_contiguous) wm_mat = materialize_batched_matrix(wm_in, tag, out, s);
+  if (!h_in.flags().row_contiguous) h_mat = materialize_batched_matrix(h_in, tag, out, s);
+  if (!msg_in.flags().row_contiguous) msg_mat = materialize_batched_matrix(msg_in, tag, out, s);
+  if (!lnw_in.flags().row_contiguous) lnw_mat = materialize_batched_matrix(lnw_in, tag, out, s);
+  const array& st = st_mat ? *st_mat : st_in;
+  const array& wf = wf_mat ? *wf_mat : wf_in;
+  const array& wm = wm_mat ? *wm_mat : wm_in;
+  const array& h = h_mat ? *h_mat : h_in;
+  const array& msg = msg_mat ? *msg_mat : msg_in;
+  const array& lnw = lnw_mat ? *lnw_mat : lnw_in;
+
+  omarchy::ComputeParams params;
+  params.count = checked_u32(N, tag, out);
+  params.matrix_m = checked_u32(D, tag, out);
+  params.matrix_k = checked_u32(R, tag, out);
+  params.alpha = eps_;
+  params.lhs_offset = checked_item_offset(st, st.size(), tag, out);
+  params.rhs_offset = checked_item_offset(wf, wf.size(), tag, out);
+  params.aux_offset = checked_item_offset(wm, wm.size(), tag, out);
+  params.shape[0] = checked_item_offset(h, h.size(), tag, out);
+  params.shape[1] = checked_item_offset(msg, msg.size(), tag, out);
+  params.shape[2] = checked_item_offset(lnw, lnw.size(), tag, out);
+  params.output_offset = checked_item_offset(out, out.size(), tag, out);
+
+  std::array<omarchy::ComputeBinding, 7> bindings{
+      binding(st), binding(wf), binding(wm), binding(h), binding(msg), binding(lnw), binding(out)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::InklingMessageGatePostNormBF16,
+      bindings,
+      params,
+      checked_u32(N, tag, out),
+      1u,
+      1u);
+}
+
+bool InklingQkvrNorm::use_fallback(Stream s) {
+  return !inkling_caps_ok(s, 10u, 128u, 512u);
+}
+
+void InklingQkvrNorm::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const array& q_in = inputs.at(0);
+  const array& qs_in = inputs.at(1);
+  const array& k_in = inputs.at(2);
+  const array& v_in = inputs.at(3);
+  const array& r_in = inputs.at(4);
+  const array& rs_in = inputs.at(5);
+  array& qo = outputs.at(0);
+  array& ko = outputs.at(1);
+  array& vo = outputs.at(2);
+  array& ro = outputs.at(3);
+  if (q_in.dtype() != bfloat16 || qs_in.dtype() != bfloat16 ||
+      k_in.dtype() != bfloat16 || v_in.dtype() != bfloat16 ||
+      r_in.dtype() != bfloat16 || rs_in.dtype() != bfloat16) {
+    omarchy::unsupported(tag + " bf16 dtype", qo);
+  }
+  const size_t Hq = static_cast<size_t>(q_in.shape(-2));
+  const size_t Dq = static_cast<size_t>(q_in.shape(-1));
+  const size_t Hkv = static_cast<size_t>(k_in.shape(-2));
+  const size_t Dr = static_cast<size_t>(r_in.shape(-1));
+  const size_t N = (Hq > 0 && Dq > 0) ? q_in.size() / (Hq * Dq) : 0;
+  qo.set_data(allocate_omarchy(qo.nbytes()));
+  ko.set_data(allocate_omarchy(ko.nbytes()));
+  vo.set_data(allocate_omarchy(vo.nbytes()));
+  ro.set_data(allocate_omarchy(ro.nbytes()));
+  if (N == 0) {
+    return;
+  }
+  std::optional<array> q_m, qs_m, k_m, v_m, r_m, rs_m;
+  if (!q_in.flags().row_contiguous) q_m = materialize_batched_matrix(q_in, tag, qo, s);
+  if (!qs_in.flags().row_contiguous) qs_m = materialize_batched_matrix(qs_in, tag, qo, s);
+  if (!k_in.flags().row_contiguous) k_m = materialize_batched_matrix(k_in, tag, qo, s);
+  if (!v_in.flags().row_contiguous) v_m = materialize_batched_matrix(v_in, tag, qo, s);
+  if (!r_in.flags().row_contiguous) r_m = materialize_batched_matrix(r_in, tag, qo, s);
+  if (!rs_in.flags().row_contiguous) rs_m = materialize_batched_matrix(rs_in, tag, qo, s);
+  const array& qv = q_m ? *q_m : q_in;
+  const array& qsv = qs_m ? *qs_m : qs_in;
+  const array& kv = k_m ? *k_m : k_in;
+  const array& vv = v_m ? *v_m : v_in;
+  const array& rv = r_m ? *r_m : r_in;
+  const array& rsv = rs_m ? *rs_m : rs_in;
+
+  const uint32_t total_heads = checked_u32(2u * Hq + 2u * Hkv, tag, qo);
+  uint32_t rel_thresh_bits = 0u, eps_bits = 0u;
+  std::memcpy(&rel_thresh_bits, &rel_threshold_, sizeof(uint32_t));
+  std::memcpy(&eps_bits, &eps_, sizeof(uint32_t));
+
+  omarchy::ComputeParams params;
+  params.count = checked_u32(N, tag, qo);
+  params.matrix_m = total_heads;
+  params.matrix_n = checked_u32(Dq, tag, qo);
+  params.flags = (tau_ != 1.0f) ? 1u : 0u;
+  params.alpha = qk_threshold_;
+  params.beta = tau_;
+  params.lhs_offset = checked_item_offset(qv, qv.size(), tag, qo);
+  params.rhs_offset = checked_item_offset(qsv, qsv.size(), tag, qo);
+  params.aux_offset = checked_item_offset(kv, kv.size(), tag, qo);
+  params.aux_size = checked_item_offset(vv, vv.size(), tag, qo);
+  params.output_offset = checked_item_offset(rv, rv.size(), tag, qo);
+  params.shape[0] = checked_item_offset(rsv, rsv.size(), tag, qo);
+  params.shape[1] = checked_item_offset(qo, qo.size(), tag, qo);
+  params.shape[2] = checked_item_offset(ko, ko.size(), tag, qo);
+  params.shape[3] = checked_item_offset(vo, vo.size(), tag, qo);
+  params.in_strides[0] = checked_item_offset(ro, ro.size(), tag, qo);
+  params.in_strides[1] = checked_u32(Hq, tag, qo);
+  params.in_strides[2] = checked_u32(Hkv, tag, qo);
+  params.in_strides[3] = checked_u32(Dr, tag, qo);
+  params.out_strides[0] = rel_thresh_bits;
+  params.out_strides[1] = eps_bits;
+
+  std::array<omarchy::ComputeBinding, 10> bindings{
+      binding(qv), binding(qsv), binding(kv), binding(vv), binding(rv),
+      binding(rsv), binding(qo), binding(ko), binding(vo), binding(ro)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::InklingQkvrNormBF16,
+      bindings,
+      params,
+      checked_u32(N, tag, qo),
+      total_heads,
+      1u);
+}
+
+bool InklingPostAttnConvNorm::use_fallback(Stream s) {
+  return !inkling_caps_ok(s, 7u, 256u, 1024u);
+}
+
+void InklingPostAttnConvNorm::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const array& st_in = inputs.at(0);
+  const array& x_in = inputs.at(1);
+  const array& w_in = inputs.at(2);
+  const array& br_in = inputs.at(3);
+  array& ores = outputs.at(0);
+  array& onorm = outputs.at(1);
+  array& nst = outputs.at(2);
+  const size_t B = static_cast<size_t>(x_in.shape(0));
+  const size_t C = static_cast<size_t>(x_in.shape(2));
+  const size_t K = static_cast<size_t>(w_in.shape(1));
+  ores.set_data(allocate_omarchy(ores.nbytes()));
+  onorm.set_data(allocate_omarchy(onorm.nbytes()));
+  nst.set_data(allocate_omarchy(nst.nbytes()));
+  if (B == 0 || C == 0) {
+    return;
+  }
+  std::optional<array> st_m, x_m, w_m, br_m;
+  if (!st_in.flags().row_contiguous) st_m = materialize_batched_matrix(st_in, tag, ores, s);
+  if (!x_in.flags().row_contiguous) x_m = materialize_batched_matrix(x_in, tag, ores, s);
+  if (!w_in.flags().row_contiguous) w_m = materialize_batched_matrix(w_in, tag, ores, s);
+  if (!br_in.flags().row_contiguous) br_m = materialize_batched_matrix(br_in, tag, ores, s);
+  const array& st = st_m ? *st_m : st_in;
+  const array& xv = x_m ? *x_m : x_in;
+  const array& wt = w_m ? *w_m : w_in;
+  const array& br = br_m ? *br_m : br_in;
+
+  omarchy::ComputeParams params;
+  params.count = checked_u32(B, tag, ores);
+  params.matrix_m = checked_u32(B, tag, ores);
+  params.matrix_n = checked_u32(C, tag, ores);
+  params.matrix_k = checked_u32(K, tag, ores);
+  params.flags = add_res_ ? 1u : 0u;
+  params.alpha = inv_scale_;
+  params.beta = eps_;
+  params.lhs_offset = checked_item_offset(st, st.size(), tag, ores);
+  params.rhs_offset = checked_item_offset(xv, xv.size(), tag, ores);
+  params.aux_offset = checked_item_offset(wt, wt.size(), tag, ores);
+  params.shape[0] = checked_item_offset(br, br.size(), tag, ores);
+  params.output_offset = checked_item_offset(ores, ores.size(), tag, ores);
+  params.shape[1] = checked_item_offset(onorm, onorm.size(), tag, ores);
+  params.aux_size = checked_item_offset(nst, nst.size(), tag, ores);
+
+  std::array<omarchy::ComputeBinding, 7> bindings{
+      binding(st), binding(xv), binding(wt), binding(br),
+      binding(ores), binding(onorm), binding(nst)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::InklingPostAttnConvNormBF16,
+      bindings,
+      params,
+      checked_u32(B, tag, ores),
+      1u,
+      1u);
+}
+
+bool InklingPostMlpConvRes::use_fallback(Stream s) {
+  return !inkling_caps_ok(s, 7u, 256u, 1024u);
+}
+
+void InklingPostMlpConvRes::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const array& st_in = inputs.at(0);
+  const array& x_in = inputs.at(1);
+  const array& w_in = inputs.at(2);
+  const array& res_in = inputs.at(3);
+  array& nh = outputs.at(0);
+  array& nst = outputs.at(1);
+  array& nn = outputs.at(2);
+  const size_t B = static_cast<size_t>(x_in.shape(0));
+  const size_t C = static_cast<size_t>(x_in.shape(2));
+  const size_t K = static_cast<size_t>(w_in.shape(1));
+  nh.set_data(allocate_omarchy(nh.nbytes()));
+  nst.set_data(allocate_omarchy(nst.nbytes()));
+  nn.set_data(allocate_omarchy(nn.nbytes()));
+  if (B == 0 || C == 0) {
+    return;
+  }
+  std::optional<array> st_m, x_m, w_m, r_m;
+  if (!st_in.flags().row_contiguous) st_m = materialize_batched_matrix(st_in, tag, nh, s);
+  if (!x_in.flags().row_contiguous) x_m = materialize_batched_matrix(x_in, tag, nh, s);
+  if (!w_in.flags().row_contiguous) w_m = materialize_batched_matrix(w_in, tag, nh, s);
+  if (!res_in.flags().row_contiguous) r_m = materialize_batched_matrix(res_in, tag, nh, s);
+  const array& st = st_m ? *st_m : st_in;
+  const array& xv = x_m ? *x_m : x_in;
+  const array& wt = w_m ? *w_m : w_in;
+  const array& rv = r_m ? *r_m : res_in;
+
+  omarchy::ComputeParams params;
+  params.count = checked_u32(B, tag, nh);
+  params.matrix_m = checked_u32(B, tag, nh);
+  params.matrix_n = checked_u32(C, tag, nh);
+  params.matrix_k = checked_u32(K, tag, nh);
+  params.alpha = inv_scale_;
+  params.beta = eps_;
+  params.lhs_offset = checked_item_offset(st, st.size(), tag, nh);
+  params.rhs_offset = checked_item_offset(xv, xv.size(), tag, nh);
+  params.aux_offset = checked_item_offset(wt, wt.size(), tag, nh);
+  params.shape[0] = checked_item_offset(rv, rv.size(), tag, nh);
+  params.output_offset = checked_item_offset(nh, nh.size(), tag, nh);
+  params.aux_size = checked_item_offset(nst, nst.size(), tag, nh);
+  params.shape[1] = checked_item_offset(nn, nn.size(), tag, nh);
+
+  std::array<omarchy::ComputeBinding, 7> bindings{
+      binding(st), binding(xv), binding(wt), binding(rv),
+      binding(nh), binding(nst), binding(nn)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::InklingPostMlpConvResBF16,
+      bindings,
+      params,
+      checked_u32(B, tag, nh),
+      1u,
+      1u);
+}
+
 
 } // namespace fast
 
