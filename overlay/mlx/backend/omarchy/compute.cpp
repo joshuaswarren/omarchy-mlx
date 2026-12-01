@@ -732,6 +732,17 @@
 #include "gather_qmm_fp_word_f32.h"
 #include "gather_qmm_fp_word_f16.h"
 #include "gather_qmm_fp_word_bf16.h"
+#include "depth_attention_f32.h"
+#include "inkling_short_conv_bf16.h"
+#include "inkling_message_gate_pre_bf16.h"
+#include "inkling_message_gate_post_f32.h"
+#include "inkling_l2_clip_bf16.h"
+#include "inkling_gated_mul_bf16.h"
+#include "inkling_swiglu_interleaved_bf16.h"
+#include "inkling_moe_router_f32.h"
+#include "inkling_moe_combine_bf16.h"
+#include "inkling_rel_mask_bf16.h"
+#include "inkling_dyn_short_conv_bf16.h"
 #include "qmm_vec6_c4r1_f16.h"
 #include "qmm_vec6_c1r8_f16.h"
 #include "qmm_vec6_c4r1_bf16.h"
@@ -2555,6 +2566,28 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_fp_word_f16, gather_qmm_fp_word_f16_size};
     case ComputeKernel::GatherQmmFpWordBF16:
       return {gather_qmm_fp_word_bf16, gather_qmm_fp_word_bf16_size};
+    case ComputeKernel::DepthAttentionF32:
+      return {depth_attention_f32, depth_attention_f32_size};
+    case ComputeKernel::InklingShortConvBF16:
+      return {inkling_short_conv_bf16, inkling_short_conv_bf16_size};
+    case ComputeKernel::InklingMessageGatePreBF16:
+      return {inkling_message_gate_pre_bf16, inkling_message_gate_pre_bf16_size};
+    case ComputeKernel::InklingMessageGatePostF32:
+      return {inkling_message_gate_post_f32, inkling_message_gate_post_f32_size};
+    case ComputeKernel::InklingL2ClipBF16:
+      return {inkling_l2_clip_bf16, inkling_l2_clip_bf16_size};
+    case ComputeKernel::InklingGatedMulBF16:
+      return {inkling_gated_mul_bf16, inkling_gated_mul_bf16_size};
+    case ComputeKernel::InklingSwigluInterleavedBF16:
+      return {inkling_swiglu_interleaved_bf16, inkling_swiglu_interleaved_bf16_size};
+    case ComputeKernel::InklingMoeRouterF32:
+      return {inkling_moe_router_f32, inkling_moe_router_f32_size};
+    case ComputeKernel::InklingMoeCombineBF16:
+      return {inkling_moe_combine_bf16, inkling_moe_combine_bf16_size};
+    case ComputeKernel::InklingRelMaskBF16:
+      return {inkling_rel_mask_bf16, inkling_rel_mask_bf16_size};
+    case ComputeKernel::InklingDynShortConvBF16:
+      return {inkling_dyn_short_conv_bf16, inkling_dyn_short_conv_bf16_size};
     case ComputeKernel::QmmVec6C4R1F16:
       return {qmm_vec6_c4r1_f16, qmm_vec6_c4r1_f16_size};
     case ComputeKernel::QmmVec6C1R8F16:

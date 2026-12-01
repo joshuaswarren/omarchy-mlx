@@ -1682,7 +1682,7 @@ new file mode 100644
 index 00000000..90fb754
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/layers.py
-@@ -0,0 +1,746 @@
+@@ -0,0 +1,907 @@
 +# Copyright © 2026 Apple Inc.
 +
 +import math
@@ -1757,8 +1757,13 @@ index 00000000..90fb754
 +        super().__init__()
 +        self.threshold = threshold
 +
-+    def __call__(self, hidden_states: mx.array) -> mx.array:
-+        return _l2_clip(hidden_states, 1.0, self.threshold)
++    def __call__(self, hidden_states: mx.array, tau: float = 1.0) -> mx.array:
++        if hasattr(mx.fast, "inkling_l2_clip"):
++            return mx.fast.inkling_l2_clip(hidden_states, None, self.threshold, tau)
++        out = _l2_clip(hidden_states, 1.0, self.threshold)
++        if tau != 1.0:
++            out = (out.astype(mx.float32) * tau).astype(out.dtype)
++        return out
 +
 +
 +class ScaledL2Clip(nn.Module):
@@ -1767,8 +1772,15 @@ index 00000000..90fb754
 +        self.threshold = threshold
 +        self.scale = mx.ones((num_heads, head_dim))
 +
-+    def __call__(self, hidden_states: mx.array) -> mx.array:
-+        return _l2_clip(hidden_states, self.scale, self.threshold)
++    def __call__(self, hidden_states: mx.array, tau: float = 1.0) -> mx.array:
++        if hasattr(mx.fast, "inkling_l2_clip"):
++            return mx.fast.inkling_l2_clip(
++                hidden_states, self.scale, self.threshold, tau
++            )
++        out = _l2_clip(hidden_states, self.scale, self.threshold)
++        if tau != 1.0:
++            out = (out.astype(mx.float32) * tau).astype(out.dtype)
++        return out
 +
 +
 +class RelativeLogits(nn.Module):
@@ -1777,7 +1789,12 @@ index 00000000..90fb754
 +        self.proj = mx.zeros((d_rel, rel_extent))
 +
 +    def __call__(self, relative_states: mx.array) -> mx.array:
-+        return relative_states @ self.proj.astype(relative_states.dtype)
++        proj = (
++            self.proj
++            if self.proj.dtype == relative_states.dtype
++            else self.proj.astype(relative_states.dtype)
++        )
++        return relative_states @ proj
 +
 +
 +def _conv_input(
@@ -1817,6 +1834,19 @@ index 00000000..90fb754
 +        conv_mask: mx.array | None,
 +    ) -> tuple[mx.array, mx.array]:
 +        K = self.kernel_size
++        if (
++            conv_mask is None
++            and conv_state is not None
++            and hidden_states.shape[1] == 1
++            and hidden_states.dtype == mx.bfloat16
++            and conv_state.dtype == mx.bfloat16
++            and self.conv1d.weight.dtype == mx.bfloat16
++            and hasattr(mx.fast, "inkling_short_conv")
++        ):
++            out, new_state = mx.fast.inkling_short_conv(
++                conv_state, hidden_states, self.conv1d.weight, 1.0 / math.sqrt(K + 1)
++            )
++            return out, new_state
 +        residual = hidden_states.astype(mx.float32)
 +        window = _conv_input(hidden_states, conv_state, conv_mask, K)
 +        # As the reference, the conv runs in the weight dtype.
@@ -1842,6 +1872,26 @@ index 00000000..90fb754
 +    ) -> tuple[mx.array, mx.array]:
 +        B, L, C = hidden_states.shape
 +        K, H = self.kernel_size, self.num_heads
++        if (
++            conv_mask is None
++            and conv_state is not None
++            and L == 1
++            and hidden_states.dtype == mx.bfloat16
++            and conv_state.dtype == mx.bfloat16
++            and self.static_weight.dtype == mx.bfloat16
++            and hasattr(mx.fast, "inkling_dyn_short_conv")
++        ):
++            dyn_w = self.weight_proj(dynamic_input)
++            if dyn_w.dtype == mx.bfloat16:
++                out, new_state = mx.fast.inkling_dyn_short_conv(
++                    conv_state,
++                    hidden_states,
++                    dyn_w,
++                    self.static_weight,
++                    H,
++                    1.0 / math.sqrt(2 * K + 1),
++                )
++                return out, new_state
 +        dynamic_weights = self.weight_proj(dynamic_input).astype(mx.float32)
 +        dynamic_weights = dynamic_weights.reshape(B, L, H, 1, K)
 +        static_weights = self.static_weight.astype(mx.float32).T.reshape(H, -1, K)
@@ -1968,13 +2018,14 @@ index 00000000..90fb754
 +        key_states = key_states.reshape(B, L, self.num_key_value_heads, -1)
 +        value_states = value_states.reshape(B, L, self.num_key_value_heads, -1)
 +        relative_states = relative_states.reshape(B, L, self.num_heads, -1)
-+        query_states = self.q_l2_clip(query_states)
++        tau_scalar = tau if isinstance(tau, float) else 1.0
++        query_states = self.q_l2_clip(query_states, tau=tau_scalar)
 +        key_states = self.k_l2_clip(key_states)
 +        value_states = unweighted_rms_norm(
 +            value_states.astype(mx.float32), self.eps
 +        ).astype(value_states.dtype)
-+        relative_states = self.rel_l2_clip(relative_states)
-+        if tau is not None:
++        relative_states = self.rel_l2_clip(relative_states, tau=tau_scalar)
++        if tau is not None and not isinstance(tau, float):
 +            query_states = (query_states.astype(mx.float32) * tau).astype(
 +                query_states.dtype
 +            )
@@ -1992,6 +2043,15 @@ index 00000000..90fb754
 +            query_states, key_states, value_states, position_bias, sinks, cache
 +        )
 +
++        if (
++            attn_output.dtype == mx.bfloat16
++            and gate.dtype == mx.bfloat16
++            and hasattr(mx.fast, "inkling_gated_mul")
++        ):
++            attn_output = mx.fast.inkling_gated_mul(
++                attn_output.reshape(B, L, -1), gate
++            )
++            return self.o_proj(attn_output)
 +        attn_output = attn_output.reshape(B, L, -1).astype(mx.float32)
 +        attn_output = attn_output * mx.sigmoid(gate.astype(mx.float32))
 +        return self.o_proj(attn_output.astype(gate.dtype))
@@ -2013,6 +2073,38 @@ index 00000000..90fb754
 +                window=self.sliding_window,
 +                key_start=key_start,
 +            )
++
++        if (
++            L == 1
++            and B == 1
++            and not isinstance(end, mx.array)
++            and bf16
++            and position_bias.dtype == mx.bfloat16
++            and hasattr(mx.fast, "inkling_rel_mask")
++        ):
++            is_rot = isinstance(cache, (RotatingKVCache, BatchRotatingKVCache))
++            rot_idx = int(cache._idx) if is_rot else 0
++            mask = mx.fast.inkling_rel_mask(
++                position_bias[0, 0],
++                int(end) - 1,
++                int(end),
++                rot_idx,
++                S,
++                self.sliding_window,
++                is_rot,
++            )
++            sink_vec = sinks[0, 0]
++            if sink_vec.dtype != query.dtype:
++                sink_vec = sink_vec.astype(query.dtype)
++            attn_output = mx.fast.scaled_dot_product_attention(
++                query,
++                key,
++                value,
++                scale=self.scaling,
++                mask=mask,
++                sinks=sink_vec,
++            )
++            return attn_output.transpose(0, 2, 1, 3)
 +
 +        query_positions = _positions(end - L, L)
 +        key_positions = _key_positions(cache, S, L, end)
@@ -2118,10 +2210,17 @@ index 00000000..90fb754
 +        )
 +
 +        offset = kv_cache.offset if kv_cache is not None else 0
-+        position_ids = _positions(offset, hidden_states.shape[1]).astype(mx.float32)
-+        tau = 1.0 + self.log_scaling_alpha * mx.log(
-+            mx.maximum((position_ids + 1) / self.log_scaling_n_floor, 1.0)
-+        )
++        if hidden_states.shape[1] == 1 and not isinstance(offset, mx.array):
++            tau = 1.0 + self.log_scaling_alpha * math.log(
++                max((offset + 1) / self.log_scaling_n_floor, 1.0)
++            )
++        else:
++            position_ids = _positions(offset, hidden_states.shape[1]).astype(mx.float32)
++            tau = (
++                1.0
++                + self.log_scaling_alpha
++                * mx.log(mx.maximum((position_ids + 1) / self.log_scaling_n_floor, 1.0))
++            )[..., None, None]
 +        return self._attend(
 +            hidden_states,
 +            self.q_proj(hidden_states),
@@ -2129,7 +2228,7 @@ index 00000000..90fb754
 +            value_states,
 +            self.r_proj(hidden_states),
 +            kv_cache,
-+            tau=tau[..., None, None],
++            tau=tau,
 +        )
 +
 +
@@ -2161,7 +2260,14 @@ index 00000000..90fb754
 +        if do_sort:
 +            x, idx, inv_order = _gather_sort(x, indices)
 +        gate_up = self.gate_up_proj(x, idx, sorted_indices=do_sort)
-+        x = self.act_fn(gate_up[..., 0::2], gate_up[..., 1::2])
++        if gate_up.dtype == mx.bfloat16 and hasattr(
++            mx.fast, "inkling_swiglu_interleaved"
++        ):
++            x = mx.fast.inkling_swiglu_interleaved(
++                gate_up, self.act_fn.gate_softcap, self.act_fn.up_softcap
++            )
++        else:
++            x = self.act_fn(gate_up[..., 0::2], gate_up[..., 1::2])
 +        x = self.down_proj(x, idx, sorted_indices=do_sort)
 +        if do_sort:
 +            x = _scatter_unsort(x, inv_order, indices.shape)
@@ -2178,6 +2284,23 @@ index 00000000..90fb754
 +        self.e_score_correction_bias = mx.zeros((num_experts,), dtype=mx.float32)
 +
 +    def __call__(self, hidden_states: mx.array) -> tuple[mx.array, mx.array]:
++        if (
++            not self.training
++            and not _use_kernels()
++            and hidden_states.dtype == mx.bfloat16
++            and self.weight.dtype == mx.float32
++            and self.e_score_correction_bias.dtype == mx.float32
++            and hasattr(mx.fast, "inkling_moe_router")
++        ):
++            indices, weights = mx.fast.inkling_moe_router(
++                hidden_states,
++                self.weight,
++                self.e_score_correction_bias,
++                self.top_k,
++                self.routed_scaling_factor,
++                _ROUTER_SCORE_EPS,
++            )
++            return mx.stop_gradient(indices), weights
 +        logits = hidden_states.astype(mx.float32) @ self.weight.T
 +        if not self.training and _use_kernels():
 +            return expert_routing(
@@ -2211,6 +2334,14 @@ index 00000000..90fb754
 +            hidden_states = sum_gradients(group)(hidden_states)
 +        selected_experts, routing_weights = self.gate(hidden_states)
 +        expert_states = self.experts(hidden_states, selected_experts)
++        if (
++            group is None
++            and expert_states.dtype == mx.bfloat16
++            and routing_weights.dtype == mx.float32
++            and hidden_states.dtype == mx.bfloat16
++            and hasattr(mx.fast, "inkling_moe_combine")
++        ):
++            return mx.fast.inkling_moe_combine(expert_states, routing_weights)
 +        expert_states = expert_states.astype(mx.float32) * routing_weights[..., None]
 +        final_hidden_states = expert_states.sum(axis=-2)
 +        if group is not None:
@@ -2248,6 +2379,8 @@ index 00000000..90fb754
 +    scale = partial_block_states.shape[-1] ** -0.5
 +    if use_kernel and _use_kernels():
 +        return depth_attention(block_states, partial_block_states, query, scale=scale)
++    if use_kernel and hasattr(mx.fast, "depth_attention"):
++        return mx.fast.depth_attention(block_states, partial_block_states, query, scale)
 +    stacked_states = mx.concatenate([block_states, partial_block_states[None]])
 +    stacked_states = mx.moveaxis(stacked_states, 0, -2)
 +    weights = mx.softmax((stacked_states @ query.T) * scale, axis=-2, precise=True)
@@ -2264,6 +2397,31 @@ index 00000000..90fb754
 +    def __call__(
 +        self, hidden_states: mx.array, message: mx.array, dtype: mx.Dtype
 +    ) -> mx.array:
++        if (
++            dtype == mx.bfloat16
++            and hidden_states.dtype == mx.float32
++            and message.dtype == mx.float32
++            and isinstance(self.forget_gate_proj, nn.Linear)
++            and isinstance(self.message_gate_proj, nn.Linear)
++            and self.forget_gate_proj.weight.dtype == mx.float32
++            and self.message_gate_proj.weight.dtype == mx.float32
++            and hasattr(mx.fast, "inkling_message_gate_pre")
++            and hasattr(mx.fast, "inkling_message_gate_post")
++        ):
++            states = mx.fast.inkling_message_gate_pre(hidden_states, message, 1e-6)
++            states = self.down_proj(states)
++            if states.dtype == mx.bfloat16:
++                return mx.fast.inkling_message_gate_post(
++                    states,
++                    self.forget_gate_proj.weight,
++                    self.message_gate_proj.weight,
++                    hidden_states,
++                    message,
++                )
++            states = states.astype(mx.float32)
++            forget_gate = mx.tanh(self.forget_gate_proj(states))
++            message_gate = mx.tanh(self.message_gate_proj(states))
++            return (1 - forget_gate) * hidden_states + message_gate * message
 +        states = mx.concatenate(
 +            [unweighted_rms_norm(hidden_states), unweighted_rms_norm(message)],
 +            axis=-1,
@@ -2367,7 +2525,10 @@ index 00000000..90fb754
 +        if conv is not None:
 +            n = self.post_mlp_convolution.kernel_size - 1
 +            for i, window in enumerate(conv_states):
-+                conv[i] = _conv_state(window, conv.lengths, n)
++                if conv.lengths is None and window.shape[1] == n:
++                    conv[i] = window
++                else:
++                    conv[i] = _conv_state(window, conv.lengths, n)
 +            conv.advance(block_residual.shape[1])
 +        hidden_states = residual + hidden_states.astype(mx.float32)
 +        return hidden_states.astype(dtype), block_states

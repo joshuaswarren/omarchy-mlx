@@ -1,0 +1,666 @@
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -395,4 +395,84 @@
+     Dtype dtype,
+     StreamOrDevice s = {});
+ 
++// Fused Inkling-2 decode glue primitives (Track A).
++MLX_API array depth_attention(
++    const array& blocks,
++    const array& partial,
++    const array& queries,
++    float scale,
++    StreamOrDevice s = {});
++
++MLX_API std::vector<array> inkling_short_conv(
++    const array& state,
++    const array& x,
++    const array& weight,
++    float inv_scale,
++    StreamOrDevice s = {});
++
++MLX_API array inkling_message_gate_pre(
++    const array& h,
++    const array& msg,
++    float eps,
++    StreamOrDevice s = {});
++
++MLX_API array inkling_message_gate_post(
++    const array& states,
++    const array& w_forget,
++    const array& w_msg,
++    const array& h,
++    const array& msg,
++    StreamOrDevice s = {});
++
++MLX_API array inkling_l2_clip(
++    const array& x,
++    const std::optional<array>& scale,
++    float threshold,
++    float tau = 1.0f,
++    StreamOrDevice s = {});
++
++MLX_API array inkling_gated_mul(
++    const array& x,
++    const array& gate,
++    StreamOrDevice s = {});
++
++MLX_API array inkling_swiglu_interleaved(
++    const array& gate_up,
++    float gate_cap,
++    float up_cap,
++    StreamOrDevice s = {});
++
++MLX_API std::vector<array> inkling_moe_router(
++    const array& x,
++    const array& weight,
++    const array& bias,
++    int top_k,
++    float route_scale,
++    float eps,
++    StreamOrDevice s = {});
++
++MLX_API array inkling_moe_combine(
++    const array& experts,
++    const array& weights,
++    StreamOrDevice s = {});
++
++MLX_API array inkling_rel_mask(
++    const array& pos_bias,
++    int query_pos,
++    int key_end,
++    int rot_idx,
++    int num_keys,
++    int sliding_window,
++    bool is_rotating,
++    StreamOrDevice s = {});
++
++MLX_API std::vector<array> inkling_dyn_short_conv(
++    const array& state,
++    const array& x,
++    const array& dyn_w,
++    const array& static_w,
++    int num_heads,
++    float inv_scale,
++    StreamOrDevice s = {});
++
+ } // namespace mlx::core::fast
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -1070,4 +1070,182 @@
+   Dtype dtype_;
+ };
+ 
++class DepthAttention : public Custom {
++ public:
++  DepthAttention(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float scale)
++      : Custom(stream, std::move(fallback)), scale_(scale) {}
++  static bool use_fallback(Stream s);
++  float scale() const { return scale_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(DepthAttention);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_pair(nullptr, scale_); }
++ private:
++  float scale_;
++};
++
++class InklingShortConv : public Custom {
++ public:
++  InklingShortConv(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float inv_scale)
++      : Custom(stream, std::move(fallback)), inv_scale_(inv_scale) {}
++  static bool use_fallback(Stream s);
++  float inv_scale() const { return inv_scale_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingShortConv);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_pair(nullptr, inv_scale_); }
++ private:
++  float inv_scale_;
++};
++
++class InklingMessageGatePre : public Custom {
++ public:
++  InklingMessageGatePre(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float eps)
++      : Custom(stream, std::move(fallback)), eps_(eps) {}
++  static bool use_fallback(Stream s);
++  float eps() const { return eps_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingMessageGatePre);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_pair(nullptr, eps_); }
++ private:
++  float eps_;
++};
++
++class InklingMessageGatePost : public Custom {
++ public:
++  InklingMessageGatePost(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback)
++      : Custom(stream, std::move(fallback)) {}
++  static bool use_fallback(Stream s);
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingMessageGatePost);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return nullptr; }
++};
++
++class InklingL2Clip : public Custom {
++ public:
++  InklingL2Clip(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float threshold, float tau, bool has_scale)
++      : Custom(stream, std::move(fallback)), threshold_(threshold), tau_(tau), has_scale_(has_scale) {}
++  static bool use_fallback(Stream s);
++  float threshold() const { return threshold_; }
++  float tau() const { return tau_; }
++  bool has_scale() const { return has_scale_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingL2Clip);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, threshold_, tau_, has_scale_); }
++ private:
++  float threshold_;
++  float tau_;
++  bool has_scale_;
++};
++
++class InklingGatedMul : public Custom {
++ public:
++  InklingGatedMul(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback)
++      : Custom(stream, std::move(fallback)) {}
++  static bool use_fallback(Stream s);
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingGatedMul);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return nullptr; }
++};
++
++class InklingSwigluInterleaved : public Custom {
++ public:
++  InklingSwigluInterleaved(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float gate_cap, float up_cap)
++      : Custom(stream, std::move(fallback)), gate_cap_(gate_cap), up_cap_(up_cap) {}
++  static bool use_fallback(Stream s);
++  float gate_cap() const { return gate_cap_; }
++  float up_cap() const { return up_cap_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingSwigluInterleaved);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, gate_cap_, up_cap_); }
++ private:
++  float gate_cap_;
++  float up_cap_;
++};
++
++class InklingMoeRouter : public Custom {
++ public:
++  InklingMoeRouter(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, int top_k, float route_scale, float eps)
++      : Custom(stream, std::move(fallback)), top_k_(top_k), route_scale_(route_scale), eps_(eps) {}
++  static bool use_fallback(Stream s);
++  int top_k() const { return top_k_; }
++  float route_scale() const { return route_scale_; }
++  float eps() const { return eps_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingMoeRouter);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, top_k_, route_scale_, eps_); }
++ private:
++  int top_k_;
++  float route_scale_;
++  float eps_;
++};
++
++class InklingMoeCombine : public Custom {
++ public:
++  InklingMoeCombine(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback)
++      : Custom(stream, std::move(fallback)) {}
++  static bool use_fallback(Stream s);
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingMoeCombine);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return nullptr; }
++};
++
++class InklingRelMask : public Custom {
++ public:
++  InklingRelMask(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, int query_pos, int key_end, int rot_idx, int num_keys, int sliding_window, bool is_rotating)
++      : Custom(stream, std::move(fallback)), query_pos_(query_pos), key_end_(key_end), rot_idx_(rot_idx), num_keys_(num_keys), sliding_window_(sliding_window), is_rotating_(is_rotating) {}
++  static bool use_fallback(Stream s);
++  int query_pos() const { return query_pos_; }
++  int key_end() const { return key_end_; }
++  int rot_idx() const { return rot_idx_; }
++  int num_keys() const { return num_keys_; }
++  int sliding_window() const { return sliding_window_; }
++  bool is_rotating() const { return is_rotating_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingRelMask);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, query_pos_, key_end_, rot_idx_, num_keys_, sliding_window_, is_rotating_); }
++ private:
++  int query_pos_;
++  int key_end_;
++  int rot_idx_;
++  int num_keys_;
++  int sliding_window_;
++  bool is_rotating_;
++};
++
++class InklingDynShortConv : public Custom {
++ public:
++  InklingDynShortConv(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, int num_heads, float inv_scale)
++      : Custom(stream, std::move(fallback)), num_heads_(num_heads), inv_scale_(inv_scale) {}
++  static bool use_fallback(Stream s);
++  int num_heads() const { return num_heads_; }
++  float inv_scale() const { return inv_scale_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingDynShortConv);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, num_heads_, inv_scale_); }
++ private:
++  int num_heads_;
++  float inv_scale_;
++};
++
+ } // namespace mlx::core::fast
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -2991,4 +2991,341 @@
+   return std::move(outputs[0]);
+ }
+ 
++bool DepthAttention::is_equivalent(const Primitive& other) const {
++  return static_cast<const DepthAttention&>(other).scale_ == scale_;
++}
++bool InklingShortConv::is_equivalent(const Primitive& other) const {
++  return static_cast<const InklingShortConv&>(other).inv_scale_ == inv_scale_;
++}
++bool InklingMessageGatePre::is_equivalent(const Primitive& other) const {
++  return static_cast<const InklingMessageGatePre&>(other).eps_ == eps_;
++}
++bool InklingMessageGatePost::is_equivalent(const Primitive&) const { return true; }
++bool InklingL2Clip::is_equivalent(const Primitive& other) const {
++  const auto& p = static_cast<const InklingL2Clip&>(other);
++  return p.threshold_ == threshold_ && p.tau_ == tau_ && p.has_scale_ == has_scale_;
++}
++bool InklingGatedMul::is_equivalent(const Primitive&) const { return true; }
++bool InklingSwigluInterleaved::is_equivalent(const Primitive& other) const {
++  const auto& p = static_cast<const InklingSwigluInterleaved&>(other);
++  return p.gate_cap_ == gate_cap_ && p.up_cap_ == up_cap_;
++}
++bool InklingMoeRouter::is_equivalent(const Primitive& other) const {
++  const auto& p = static_cast<const InklingMoeRouter&>(other);
++  return p.top_k_ == top_k_ && p.route_scale_ == route_scale_ && p.eps_ == eps_;
++}
++bool InklingMoeCombine::is_equivalent(const Primitive&) const { return true; }
++bool InklingRelMask::is_equivalent(const Primitive& other) const {
++  const auto& p = static_cast<const InklingRelMask&>(other);
++  return p.query_pos_ == query_pos_ && p.key_end_ == key_end_ &&
++      p.rot_idx_ == rot_idx_ && p.num_keys_ == num_keys_ &&
++      p.sliding_window_ == sliding_window_ && p.is_rotating_ == is_rotating_;
++}
++bool InklingDynShortConv::is_equivalent(const Primitive& other) const {
++  const auto& p = static_cast<const InklingDynShortConv&>(other);
++  return p.num_heads_ == num_heads_ && p.inv_scale_ == inv_scale_;
++}
++
++array depth_attention(
++    const array& blocks, const array& partial, const array& queries, float scale, StreamOrDevice s_) {
++  if (blocks.ndim() < 2 || partial.ndim() != blocks.ndim() - 1 || queries.ndim() != 2) {
++    throw std::invalid_argument("[depth_attention] invalid input ranks.");
++  }
++  int D = partial.shape(-1);
++  if (queries.shape(1) != D) {
++    throw std::invalid_argument("[depth_attention] queries.shape[1] != D.");
++  }
++  auto s = to_stream(s_);
++  auto fallback = [scale, s](std::vector<array> in) {
++    array b = astype(in[0], float32, s);
++    array p = astype(in[1], float32, s);
++    array q = astype(in[2], float32, s);
++    array stacked = concatenate({b, expand_dims(p, 0, s)}, 0, s);
++    stacked = moveaxis(stacked, 0, -2, s);
++    array scores = multiply(matmul(stacked, transpose(q, s), s), array(scale, float32), s);
++    array weights = softmax(scores, {-2}, true, s);
++    return std::vector<array>{matmul(swapaxes(weights, -1, -2, s), stacked, s)};
++  };
++  int K = blocks.shape(0), Q = queries.shape(0);
++  if (DepthAttention::use_fallback(s) || blocks.dtype() != float32 ||
++      partial.dtype() != float32 || queries.dtype() != float32 ||
++      K < 1 || K > 31 || Q < 1 || Q > 8 || D < 1) {
++    return fallback({blocks, partial, queries})[0];
++  }
++  Shape out_shape = partial.shape();
++  out_shape.insert(out_shape.end() - 1, Q);
++  return array::make_arrays(
++      {out_shape}, {float32}, std::make_shared<DepthAttention>(s, fallback, scale),
++      {blocks, partial, queries})[0];
++}
++
++std::vector<array> inkling_short_conv(
++    const array& state, const array& x, const array& weight, float inv_scale, StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  auto fallback = [inv_scale, s](std::vector<array> in) {
++    array st = in[0], xv = in[1], wt = in[2];
++    int K = wt.shape(1);
++    array win = concatenate({st, xv}, 1, s);
++    array c = conv1d(astype(win, wt.dtype(), s), wt, 1, 0, 1, wt.shape(0), s);
++    array res = multiply(add(astype(c, float32, s), astype(xv, float32, s), s), array(inv_scale, float32), s);
++    array out = astype(res, xv.dtype(), s);
++    array ns = slice(win, Shape{0, 1, 0}, Shape{win.shape(0), K, win.shape(2)}, s);
++    return std::vector<array>{out, ns};
++  };
++  if (InklingShortConv::use_fallback(s) || state.ndim() != 3 || x.ndim() != 3 ||
++      weight.ndim() != 3 || x.shape(1) != 1 || weight.shape(2) != 1 ||
++      state.shape(0) != x.shape(0) || state.shape(2) != x.shape(2) ||
++      weight.shape(0) != x.shape(2) || state.shape(1) != weight.shape(1) - 1 ||
++      weight.shape(1) < 2 || weight.shape(1) > 16 ||
++      state.dtype() != bfloat16 || x.dtype() != bfloat16 || weight.dtype() != bfloat16) {
++    return fallback({state, x, weight});
++  }
++  return array::make_arrays(
++      {x.shape(), state.shape()}, {bfloat16, bfloat16},
++      std::make_shared<InklingShortConv>(s, fallback, inv_scale),
++      {state, x, weight});
++}
++
++array inkling_message_gate_pre(
++    const array& h, const array& msg, float eps, StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  auto fallback = [eps, s](std::vector<array> in) {
++    array nh = rms_norm(in[0], std::nullopt, eps, s);
++    array nm = rms_norm(in[1], std::nullopt, eps, s);
++    return std::vector<array>{astype(concatenate({nh, nm}, -1, s), bfloat16, s)};
++  };
++  if (InklingMessageGatePre::use_fallback(s) || h.ndim() < 1 || h.shape() != msg.shape() ||
++      h.dtype() != float32 || msg.dtype() != float32 || h.shape(-1) < 1) {
++    return fallback({h, msg})[0];
++  }
++  Shape out_shape = h.shape();
++  out_shape.back() *= 2;
++  return array::make_arrays(
++      {out_shape}, {bfloat16},
++      std::make_shared<InklingMessageGatePre>(s, fallback, eps),
++      {h, msg})[0];
++}
++
++array inkling_message_gate_post(
++    const array& states, const array& w_forget, const array& w_msg,
++    const array& h, const array& msg, StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  auto fallback = [s](std::vector<array> in) {
++    array st = astype(in[0], float32, s);
++    array fg = tanh(matmul(st, transpose(in[1], s), s), s);
++    array mg = tanh(matmul(st, transpose(in[2], s), s), s);
++    array out = add(multiply(subtract(array(1.0f), fg, s), in[3], s), multiply(mg, in[4], s), s);
++    return std::vector<array>{out};
++  };
++  if (InklingMessageGatePost::use_fallback(s) || states.ndim() < 1 || h.shape() != msg.shape() ||
++      w_forget.ndim() != 2 || w_msg.ndim() != 2 || w_forget.shape() != w_msg.shape() ||
++      states.dtype() != bfloat16 || w_forget.dtype() != float32 || w_msg.dtype() != float32 ||
++      h.dtype() != float32 || msg.dtype() != float32 ||
++      states.shape(-1) != w_forget.shape(1) || h.shape(-1) != w_forget.shape(0) ||
++      w_forget.shape(1) < 1 || w_forget.shape(1) > 256 ||
++      states.size() / states.shape(-1) != h.size() / h.shape(-1)) {
++    return fallback({states, w_forget, w_msg, h, msg})[0];
++  }
++  return array::make_arrays(
++      {h.shape()}, {float32},
++      std::make_shared<InklingMessageGatePost>(s, fallback),
++      {states, w_forget, w_msg, h, msg})[0];
++}
++
++array inkling_l2_clip(
++    const array& x, const std::optional<array>& scale, float threshold, float tau, StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  bool has_scale = scale.has_value();
++  auto fallback = [threshold, tau, has_scale, s](std::vector<array> in) {
++    array st = astype(in[0], float32, s);
++    if (has_scale) {
++      st = multiply(st, astype(in[1], float32, s), s);
++    }
++    array nrm = sqrt(sum(multiply(st, st, s), {-1}, true, s), s);
++    array fac = minimum(divide(array(threshold), add(nrm, array(1e-6f), s), s), array(1.0f), s);
++    array out = astype(multiply(st, fac, s), in[0].dtype(), s);
++    if (tau != 1.0f) {
++      out = astype(multiply(astype(out, float32, s), array(tau), s), in[0].dtype(), s);
++    }
++    return std::vector<array>{out};
++  };
++  std::vector<array> ins = has_scale ? std::vector<array>{x, *scale} : std::vector<array>{x};
++  if (InklingL2Clip::use_fallback(s) || x.ndim() < 2 || x.dtype() != bfloat16 ||
++      x.shape(-1) < 1 ||
++      (has_scale && (scale->ndim() != 2 || scale->dtype() != bfloat16 ||
++                     scale->shape(0) != x.shape(-2) || scale->shape(1) != x.shape(-1)))) {
++    return fallback(ins)[0];
++  }
++  return array::make_arrays(
++      {x.shape()}, {bfloat16},
++      std::make_shared<InklingL2Clip>(s, fallback, threshold, tau, has_scale),
++      std::move(ins))[0];
++}
++
++array inkling_gated_mul(const array& x, const array& gate, StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  auto fallback = [s](std::vector<array> in) {
++    array out = multiply(astype(in[0], float32, s), sigmoid(astype(in[1], float32, s), s), s);
++    return std::vector<array>{astype(out, in[0].dtype(), s)};
++  };
++  if (InklingGatedMul::use_fallback(s) || x.shape() != gate.shape() ||
++      x.dtype() != bfloat16 || gate.dtype() != bfloat16) {
++    return fallback({x, gate})[0];
++  }
++  return array::make_arrays(
++      {x.shape()}, {bfloat16},
++      std::make_shared<InklingGatedMul>(s, fallback),
++      {x, gate})[0];
++}
++
++array inkling_swiglu_interleaved(
++    const array& gate_up, float gate_cap, float up_cap, StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  auto fallback = [gate_cap, up_cap, s](std::vector<array> in) {
++    array gu = in[0];
++    Shape st0(gu.ndim(), 0), st1(gu.ndim(), 0), ed = gu.shape(), step(gu.ndim(), 1);
++    st1.back() = 1;
++    step.back() = 2;
++    array g = astype(slice(gu, st0, ed, step, s), float32, s);
++    array u = astype(slice(gu, st1, ed, step, s), float32, s);
++    array gc = multiply(tanh(divide(g, array(gate_cap), s), s), array(gate_cap), s);
++    array uc = multiply(tanh(divide(u, array(up_cap), s), s), array(up_cap), s);
++    return std::vector<array>{astype(multiply(multiply(gc, sigmoid(g, s), s), uc, s), gu.dtype(), s)};
++  };
++  if (InklingSwigluInterleaved::use_fallback(s) || gate_up.ndim() < 1 ||
++      gate_up.dtype() != bfloat16 || (gate_up.shape(-1) % 2) != 0) {
++    return fallback({gate_up})[0];
++  }
++  Shape out_shape = gate_up.shape();
++  out_shape.back() /= 2;
++  return array::make_arrays(
++      {out_shape}, {bfloat16},
++      std::make_shared<InklingSwigluInterleaved>(s, fallback, gate_cap, up_cap),
++      {gate_up})[0];
++}
++
++std::vector<array> inkling_moe_router(
++    const array& x, const array& weight, const array& bias,
++    int top_k, float route_scale, float eps, StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  auto fallback = [top_k, route_scale, eps, s](std::vector<array> in) {
++    array logits = matmul(astype(in[0], float32, s), transpose(in[1], s), s);
++    array scores = sigmoid(logits, s);
++    array biased = add(scores, in[2], s);
++    array part = argpartition(negative(biased, s), top_k - 1, -1, s);
++    Shape st(part.ndim(), 0), ed = part.shape();
++    ed.back() = top_k;
++    array idx = slice(part, st, ed, s);
++    array w = take_along_axis(scores, idx, -1, s);
++    w = multiply(divide(w, add(sum(w, {-1}, true, s), array(eps), s), s), array(route_scale), s);
++    return std::vector<array>{idx, w};
++  };
++  if (InklingMoeRouter::use_fallback(s) || x.ndim() < 1 || weight.ndim() != 2 ||
++      bias.ndim() != 1 || x.dtype() != bfloat16 || weight.dtype() != float32 ||
++      bias.dtype() != float32 || weight.shape(1) != x.shape(-1) ||
++      bias.shape(0) != weight.shape(0) || weight.shape(0) < 1 ||
++      weight.shape(0) > 256 || top_k < 1 || top_k > 16 || top_k > weight.shape(0)) {
++    return fallback({x, weight, bias});
++  }
++  Shape out_shape = x.shape();
++  out_shape.back() = top_k;
++  return array::make_arrays(
++      {out_shape, out_shape}, {uint32, float32},
++      std::make_shared<InklingMoeRouter>(s, fallback, top_k, route_scale, eps),
++      {x, weight, bias});
++}
++
++array inkling_moe_combine(const array& experts, const array& weights, StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  auto fallback = [s](std::vector<array> in) {
++    array e = astype(in[0], float32, s);
++    array w = expand_dims(in[1], -1, s);
++    return std::vector<array>{astype(sum(multiply(e, w, s), {-2}, false, s), in[0].dtype(), s)};
++  };
++  if (InklingMoeCombine::use_fallback(s) || experts.ndim() < 2 ||
++      weights.ndim() != experts.ndim() - 1 || experts.dtype() != bfloat16 ||
++      weights.dtype() != float32 || experts.shape(-2) != weights.shape(-1) ||
++      experts.shape(-2) < 1 || experts.shape(-2) > 16) {
++    return fallback({experts, weights})[0];
++  }
++  Shape out_shape = experts.shape();
++  out_shape.erase(out_shape.end() - 2);
++  return array::make_arrays(
++      {out_shape}, {bfloat16},
++      std::make_shared<InklingMoeCombine>(s, fallback),
++      {experts, weights})[0];
++}
++
++array inkling_rel_mask(
++    const array& pos_bias, int query_pos, int key_end, int rot_idx,
++    int num_keys, int sliding_window, bool is_rotating, StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  auto fallback = [query_pos, key_end, rot_idx, num_keys, sliding_window, is_rotating, s](std::vector<array> in) {
++    array pb = in[0];
++    int R = pb.shape(-1);
++    array k = arange(0, num_keys, 1, int32, s);
++    if (is_rotating) {
++      k = remainder(add(remainder(subtract(k, array(rot_idx, int32), s), array(num_keys, int32), s), array(num_keys, int32), s), array(num_keys, int32), s);
++    }
++    array kpos = add(k, array(key_end - num_keys, int32), s);
++    array dist = subtract(array(query_pos, int32), kpos, s);
++    array cdist = clip(dist, array(0, int32), array(R - 1, int32), s);
++    array bias = take(pb, cdist, -1, s);
++    bias = where(less(dist, array(R, int32), s), bias, zeros_like(bias, s), s);
++    array vis = logical_and(greater_equal(dist, array(0, int32), s), greater_equal(kpos, array(0, int32), s), s);
++    if (sliding_window > 0) {
++      vis = logical_and(vis, less(dist, array(sliding_window, int32), s), s);
++    }
++    array m = astype(where(vis, bias, array(-std::numeric_limits<float>::infinity(), pb.dtype()), s), pb.dtype(), s);
++    return std::vector<array>{reshape(m, {1, pb.shape(0), 1, num_keys}, s)};
++  };
++  if (InklingRelMask::use_fallback(s) || pos_bias.ndim() != 2 ||
++      pos_bias.dtype() != bfloat16 || num_keys < 1 || pos_bias.shape(1) < 1) {
++    return fallback({pos_bias})[0];
++  }
++  return array::make_arrays(
++      {Shape{1, pos_bias.shape(0), 1, num_keys}}, {bfloat16},
++      std::make_shared<InklingRelMask>(s, fallback, query_pos, key_end, rot_idx, num_keys, sliding_window, is_rotating),
++      {pos_bias})[0];
++}
++
++std::vector<array> inkling_dyn_short_conv(
++    const array& state, const array& x, const array& dyn_w, const array& static_w,
++    int num_heads, float inv_scale, StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  auto fallback = [num_heads, inv_scale, s](std::vector<array> in) {
++    array st = in[0], xv = in[1], dw = in[2], sw = in[3];
++    int B = xv.shape(0), C = xv.shape(2), K = sw.shape(0), H = num_heads;
++    int hd = C / H;
++    array dwf = reshape(astype(dw, float32, s), {B, 1, H, 1, K}, s);
++    array swf = reshape(transpose(astype(sw, float32, s), s), {H, hd, K}, s);
++    array w = add(swf, dwf, s);
++    array win = concatenate({st, xv}, 1, s);
++    std::vector<array> lags;
++    for (int lag = 0; lag < K; ++lag) {
++      lags.push_back(slice(win, Shape{0, K - 1 - lag, 0}, Shape{B, K - lag, C}, s));
++    }
++    array wins = reshape(stack(lags, -1, s), {B, 1, H, hd, K}, s);
++    array out = reshape(sum(multiply(wins, w, s), {-1}, false, s), {B, 1, C}, s);
++    out = astype(multiply(add(out, astype(xv, float32, s), s), array(inv_scale, float32), s), xv.dtype(), s);
++    array ns = slice(win, Shape{0, 1, 0}, Shape{B, K, C}, s);
++    return std::vector<array>{out, ns};
++  };
++  if (InklingDynShortConv::use_fallback(s) || state.ndim() != 3 || x.ndim() != 3 ||
++      dyn_w.ndim() != 3 || static_w.ndim() != 2 || x.shape(1) != 1 || dyn_w.shape(1) != 1 ||
++      state.shape(0) != x.shape(0) || dyn_w.shape(0) != x.shape(0) ||
++      state.shape(2) != x.shape(2) || static_w.shape(1) != x.shape(2) ||
++      state.shape(1) != static_w.shape(0) - 1 || static_w.shape(0) < 2 || static_w.shape(0) > 16 ||
++      num_heads < 1 || (x.shape(2) % num_heads) != 0 ||
++      dyn_w.shape(2) != num_heads * static_w.shape(0) ||
++      state.dtype() != bfloat16 || x.dtype() != bfloat16 ||
++      dyn_w.dtype() != bfloat16 || static_w.dtype() != bfloat16) {
++    return fallback({state, x, dyn_w, static_w});
++  }
++  return array::make_arrays(
++      {x.shape(), state.shape()}, {bfloat16, bfloat16},
++      std::make_shared<InklingDynShortConv>(s, fallback, num_heads, inv_scale),
++      {state, x, dyn_w, static_w});
++}
++
+ } // namespace mlx::core::fast
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -212,6 +212,17 @@
+ NO_GPU_MULTI(BonsaiQ1AffineQmv)
+ NO_GPU_MULTI(BonsaiQmvWide)
+ NO_GPU_MULTI(BonsaiQ1Dequantize)
++NO_GPU_USE_FALLBACK(DepthAttention)
++NO_GPU_USE_FALLBACK(InklingShortConv)
++NO_GPU_USE_FALLBACK(InklingMessageGatePre)
++NO_GPU_USE_FALLBACK(InklingMessageGatePost)
++NO_GPU_USE_FALLBACK(InklingL2Clip)
++NO_GPU_USE_FALLBACK(InklingGatedMul)
++NO_GPU_USE_FALLBACK(InklingSwigluInterleaved)
++NO_GPU_USE_FALLBACK(InklingMoeRouter)
++NO_GPU_USE_FALLBACK(InklingMoeCombine)
++NO_GPU_USE_FALLBACK(InklingRelMask)
++NO_GPU_USE_FALLBACK(InklingDynShortConv)
+ } // namespace fast
+ 
+ namespace distributed {
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -1191,4 +1191,27 @@
+             Returns:
+                 dequantized output of shape and dtype
+         )");
++
++  m.def("depth_attention", &mlx::core::fast::depth_attention,
++        "blocks"_a, "partial"_a, "queries"_a, "scale"_a, nb::kw_only(), "stream"_a = nb::none());
++  m.def("inkling_short_conv", &mlx::core::fast::inkling_short_conv,
++        "state"_a, "x"_a, "weight"_a, "inv_scale"_a, nb::kw_only(), "stream"_a = nb::none());
++  m.def("inkling_message_gate_pre", &mlx::core::fast::inkling_message_gate_pre,
++        "h"_a, "msg"_a, "eps"_a = 1e-6f, nb::kw_only(), "stream"_a = nb::none());
++  m.def("inkling_message_gate_post", &mlx::core::fast::inkling_message_gate_post,
++        "states"_a, "w_forget"_a, "w_msg"_a, "h"_a, "msg"_a, nb::kw_only(), "stream"_a = nb::none());
++  m.def("inkling_l2_clip", &mlx::core::fast::inkling_l2_clip,
++        "x"_a, "scale"_a.none(), "threshold"_a, "tau"_a = 1.0f, nb::kw_only(), "stream"_a = nb::none());
++  m.def("inkling_gated_mul", &mlx::core::fast::inkling_gated_mul,
++        "x"_a, "gate"_a, nb::kw_only(), "stream"_a = nb::none());
++  m.def("inkling_swiglu_interleaved", &mlx::core::fast::inkling_swiglu_interleaved,
++        "gate_up"_a, "gate_cap"_a, "up_cap"_a, nb::kw_only(), "stream"_a = nb::none());
++  m.def("inkling_moe_router", &mlx::core::fast::inkling_moe_router,
++        "x"_a, "weight"_a, "bias"_a, "top_k"_a, "route_scale"_a, "eps"_a = 1e-20f, nb::kw_only(), "stream"_a = nb::none());
++  m.def("inkling_moe_combine", &mlx::core::fast::inkling_moe_combine,
++        "experts"_a, "weights"_a, nb::kw_only(), "stream"_a = nb::none());
++  m.def("inkling_rel_mask", &mlx::core::fast::inkling_rel_mask,
++        "pos_bias"_a, "query_pos"_a, "key_end"_a, "rot_idx"_a, "num_keys"_a, "sliding_window"_a, "is_rotating"_a, nb::kw_only(), "stream"_a = nb::none());
++  m.def("inkling_dyn_short_conv", &mlx::core::fast::inkling_dyn_short_conv,
++        "state"_a, "x"_a, "dyn_w"_a, "static_w"_a, "num_heads"_a, "inv_scale"_a, nb::kw_only(), "stream"_a = nb::none());
+ }

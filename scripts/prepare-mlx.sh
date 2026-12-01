@@ -277,6 +277,9 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # against the fully patched fast.h / fast.cpp.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-gdn-conv-delta.patch"
+# Fused Inkling-2 decode glue primitives (Track A).
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-inkling-glue.patch"
 # Scalar loads publish synchronously: the evaluator fences cross-stream
 # consumers immediately after Load::eval_cpu returns, and a deferred I/O
 # read leaves that fence lying about the bytes (issue 537: a scalar copy

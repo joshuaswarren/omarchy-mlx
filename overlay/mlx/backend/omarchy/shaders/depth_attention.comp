@@ -1,0 +1,155 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Single-dispatch fused depth attention (Inkling-2 BlockAttentionResidual and
+// MessageInput):
+//   blocks:  (K, N, D) float32   (binding 0, element offset lhs_offset)
+//   partial: (N, D) float32      (binding 1, element offset rhs_offset)
+//   queries: (Q, D) float32      (binding 2, element offset aux_offset)
+//   output:  (N, Q, D) float32   (binding 3, element offset output_offset)
+//
+// Computes, for each position t in [0, N) and query q in [0, Q):
+//   S = [blocks[0, t], ..., blocks[K-1, t], partial[t]]  (M = K + 1 <= 32)
+//   w = softmax((S @ queries[q]) * scale)                (exact float32)
+//   output[t, q, :] = sum_{m=0..K} w[m] * S[m, :]
+//
+// Grid = (N, Q, 1), local_size_x = 256. Uses pure shared-memory tree
+// reductions (1,152 B total) with no subgroup extensions required.
+
+#version 460
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Blocks {
+  float values[];
+} blocks_data;
+
+layout(set = 0, binding = 1, std430) readonly buffer Partial {
+  float values[];
+} partial_data;
+
+layout(set = 0, binding = 2, std430) readonly buffer Queries {
+  float values[];
+} queries_data;
+
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N = partial.size / D
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // blocks element offset
+  uint rhs_offset;   // partial element offset
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;   // queries element offset
+  uint matrix_m;     // Q (1..8)
+  uint matrix_n;     // D (>= 1)
+  uint matrix_k;     // K (1..31, M = K + 1 <= 32)
+  uint flags;
+  float alpha;       // scale
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+shared float s_red[256];
+shared float s_w[32];
+
+float read_state(uint m, uint K, uint t, uint N, uint D, uint d) {
+  if (m < K) {
+    return blocks_data.values[params.lhs_offset + (m * N + t) * D + d];
+  }
+  return partial_data.values[params.rhs_offset + t * D + d];
+}
+
+void reduce_and_store(uint tid, float val, uint slot, float scale) {
+  s_red[tid] = val;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      s_red[tid] += s_red[tid + stride];
+    }
+    barrier();
+  }
+  if (tid == 0u) {
+    s_w[slot] = s_red[0] * scale;
+  }
+  barrier();
+}
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint q = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint N = params.count;
+  uint Q = params.matrix_m;
+  uint D = params.matrix_n;
+  uint K = params.matrix_k;
+  uint M = K + 1u;
+  if (t >= N || q >= Q) {
+    return;
+  }
+
+  uint q_base = params.aux_offset + q * D;
+  float scale = params.alpha;
+
+  // Pass 1: dot products S[m] . queries[q], 4 states per chunk so queries[q]
+  // is loaded once across up to 4 states.
+  for (uint m0 = 0u; m0 < M; m0 += 4u) {
+    uint chunk = min(4u, M - m0);
+    float a0 = 0.0;
+    float a1 = 0.0;
+    float a2 = 0.0;
+    float a3 = 0.0;
+    for (uint d = tid; d < D; d += 256u) {
+      float qv = queries_data.values[q_base + d];
+      a0 = fma(read_state(m0, K, t, N, D, d), qv, a0);
+      if (chunk > 1u) a1 = fma(read_state(m0 + 1u, K, t, N, D, d), qv, a1);
+      if (chunk > 2u) a2 = fma(read_state(m0 + 2u, K, t, N, D, d), qv, a2);
+      if (chunk > 3u) a3 = fma(read_state(m0 + 3u, K, t, N, D, d), qv, a3);
+    }
+    reduce_and_store(tid, a0, m0, scale);
+    if (chunk > 1u) reduce_and_store(tid, a1, m0 + 1u, scale);
+    if (chunk > 2u) reduce_and_store(tid, a2, m0 + 2u, scale);
+    if (chunk > 3u) reduce_and_store(tid, a3, m0 + 3u, scale);
+  }
+
+  // Pass 2: exact float32 softmax over M <= 32 states.
+  if (tid == 0u) {
+    float max_v = s_w[0];
+    for (uint m = 1u; m < M; ++m) {
+      max_v = max(max_v, s_w[m]);
+    }
+    float sum_exp = 0.0;
+    for (uint m = 0u; m < M; ++m) {
+      float e = exp(s_w[m] - max_v);
+      s_w[m] = e;
+      sum_exp += e;
+    }
+    float inv_sum = 1.0 / sum_exp;
+    for (uint m = 0u; m < M; ++m) {
+      s_w[m] *= inv_sum;
+    }
+  }
+  barrier();
+
+  // Pass 3: weighted sum across all M = K + 1 states.
+  uint p_base = params.rhs_offset + t * D;
+  uint o_base = params.output_offset + (t * Q + q) * D;
+  float w_partial = s_w[K];
+  for (uint d = tid; d < D; d += 256u) {
+    float acc = w_partial * partial_data.values[p_base + d];
+    for (uint m = 0u; m < K; ++m) {
+      acc = fma(s_w[m], blocks_data.values[params.lhs_offset + (m * N + t) * D + d], acc);
+    }
+    output_data.values[o_base + d] = acc;
+  }
+}
