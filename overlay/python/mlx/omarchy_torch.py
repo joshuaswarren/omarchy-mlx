@@ -4632,9 +4632,15 @@ def _multilabel_margin_fwd(self, target, reduction):
         _raise("aten.multilabel_margin_loss dims")
     n, c = a.shape
     ti = tgt.astype(mx.int32)
-    listed = ti != -1
+    # aten reads each row's target list only up to the FIRST -1 — entries
+    # after it are padding even when they hold a valid class index.
+    ncol = ti.shape[1]
+    negpos = mx.where(ti == -1, mx.arange(ncol),
+                      mx.full((ncol,), ncol))
+    first_neg = mx.min(negpos, axis=1)          # (n,) index of first -1
+    listed = (ti != -1) & (mx.arange(ncol) < mx.expand_dims(first_neg, -1))
     # is_target[c] = 1 iff class c appears in the row's target list
-    onehot = mx.expand_dims(mx.arange(c), 0) == mx.expand_dims(ti, -1)
+    onehot = (mx.expand_dims(mx.arange(c), 0) == mx.expand_dims(ti, -1)) &         mx.expand_dims(listed, -1)
     is_target = mx.max(onehot.astype(mx.int32), axis=1).astype(a.dtype)
     # loss row: sum over listed j, non-target i of max(0, 1 - x_j + x_i) / C
     xj = mx.expand_dims(a, -1)  # (n, c, 1)
@@ -4721,8 +4727,8 @@ def _ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0,
         for t in range(1, il[b]):
             emit = mx.take(lpb[t], mx.array(seq), axis=0)
             a1 = mx.concatenate([mx.array([neg_inf]), prev[:-1]])
-            a2 = mx.array(
-                ([neg_inf, neg_inf] + [float(v) for v in prev[:-2]])[:ns])
+            a2 = mx.concatenate(
+                [mx.full((2,), neg_inf, lpb.dtype), prev[:-2]])[:ns]
             ok = [s >= 2 and seq[s] != blank and seq[s] != seq[s - 2]
                   for s in range(ns)]
             a2 = mx.where(mx.array(ok), a2, mx.full((ns,), neg_inf))
