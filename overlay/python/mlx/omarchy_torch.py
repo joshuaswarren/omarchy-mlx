@@ -1006,6 +1006,21 @@ def _rrelu(a, lower=0.125, upper=1.0 / 3.0, training=False, generator=None):
     if training:
         return _raise("rrelu training")
     return _leaky_relu(a, (lower + upper) / 2.0)
+
+
+def _rrelu_with_noise(a, noise=None, lower=1.0 / 8.0, upper=1.0 / 3.0,
+                      training=False, generator=None):
+    # aten.rrelu_with_noise_functional returns (out, noise). In eval the
+    # supplied noise passes through untouched; in training aten samples
+    # fresh noise itself, so we do the same on device.
+    a = _mx(a)
+    if not training:
+        n = _mx(noise) if noise is not None else mx.zeros(
+            a.shape, dtype=a.dtype)
+        return _leaky_relu(a, (lower + upper) / 2.0), n
+    n = mx.random.uniform(float(lower), float(upper), a.shape,
+                          dtype=a.dtype)
+    return mx.where(mx.greater_equal(a, 0.0), a, a * n), n
 def _dir_stack(t, kind):
     # aten.hstack/vstack/dstack/column_stack/row_stack take Tensor[] and
     # concatenate on a fixed axis with promotion: vstack pads 1-D inputs to
@@ -1539,6 +1554,12 @@ def _linalg_matrix_sqrth(a):
     # Complex Hermitian input goes through eigh too (UPLO=L); non-Hermitian
     # input defers (aten routes it to a different solver anyway).
     a = _mx(a)
+    # aten errors on non-Hermitian input (eigh only reads the lower
+    # triangle silently) — check symmetry and defer instead.
+    d = a - mx.conj(mx.swapaxes(a, -1, -2))
+    scale = max(float(mx.max(mx.abs(a))), 1.0)
+    if float(mx.max(mx.abs(d))) > 1e-5 * scale:
+        return _raise("aten.linalg_matrix_sqrth non-Hermitian")
     w = a if a.dtype == mx.float64 else a.astype(mx.float32)
     l, v = mx.linalg.eigh(w)
     s = mx.sqrt(mx.maximum(l, mx.zeros_like(l)))
@@ -1574,42 +1595,50 @@ def _ldl_factor(a):
     # Unblocked LDL^T: compact lower-tri LD (unit diagonal implicit) +
     # trivial pivots + info. SPD inputs never pivot, which is the regime
     # this path serves; a non-positive pivot reports info = row + 1 the
-    # way LAPACK's sytrf flags an exact zero.
+    # way LAPACK's sytrf flags an exact zero. The column recurrence is
+    # sequential but every update is an mx op — the data stays on device.
     a = _mx(a)
-    w = np.array(a, dtype=np.float64)
-    batch = w.shape[:-2]
-    n = w.shape[-1]
-    ld = np.zeros_like(w)
-    info = np.zeros(batch, dtype=np.int32)
-    for bi in np.ndindex(batch) if batch else [()]:
-        m = w[bi]
-        d = np.zeros(n)
-        for j in range(n):
-            d[j] = m[j, j] - np.sum(ld[j, :j] ** 2 * d[:j])
-            if d[j] <= 0:
-                info[bi] = j + 1
-                break
-            for i in range(j + 1, n):
-                ld[i, j] = (m[i, j] - np.sum(ld[i, :j] * ld[j, :j] * d[:j])) / d[j]
-        ld[np.diag_indices(n)] = 1.0
-        for j in range(n):
-            ld[j, j] = d[j]
-    pivots = np.broadcast_to(np.arange(1, n + 1, dtype=np.int32), batch + (n,))
-    return mx.array(ld.astype(np.float32)), mx.array(pivots.copy()), mx.array(info)
+    n = a.shape[-1]
+    batch = a.shape[:-2]
+    zero = mx.zeros(batch, a.dtype)
+    info = mx.zeros(batch, mx.int32)
+    dcols, lcols = [], []
+    for j in range(n):
+        lj = mx.stack(lcols, axis=-1) if j else None   # (..., n, j)
+        dp = mx.stack(dcols, axis=-1) if j else None   # (..., j)
+        dj = a[..., j, j] if j == 0 else a[..., j, j] - mx.sum(
+            mx.square(lj[..., j, :]) * dp, axis=-1)
+        dcols.append(dj)
+        info = mx.where((info == 0) & (dj <= 0),
+                        mx.full(batch, j + 1, mx.int32), info)
+        col = []
+        for i in range(n):
+            if i < j:
+                col.append(zero)
+            elif i == j:
+                col.append(dj)
+            else:
+                num = a[..., i, j] if j == 0 else a[..., i, j] - mx.sum(
+                    lj[..., i, :] * lj[..., j, :]
+                    * mx.stack(dcols[:-1], axis=-1), axis=-1)
+                col.append(num / dj)
+        lcols.append(mx.stack(col, axis=-1))
+    ld = mx.stack(lcols, axis=-1)
+    pivots = mx.broadcast_to(
+        mx.arange(1, n + 1, dtype=mx.int32), batch + (n,))
+    return ld, pivots, info
 
 
 def _ldl_solve(ld, pivots, b, hermitian=False):
     # Solve A X = B from the compact LDL^T factor: L x = P B, D y = x,
     # L^T z = y. pivots are the identity on this path (unblocked factor).
-    ld = np.array(_mx(ld), dtype=np.float64)
-    b = np.array(_mx(b), dtype=np.float64)
+    ld, b = _mx(ld), _mx(b)
     n = ld.shape[-1]
-    l = np.tril(ld, -1) + np.eye(n)
-    d = np.diagonal(ld, axis1=-2, axis2=-1)
-    x = np.linalg.solve(l, b)
-    y = x / d[..., None]
-    z = np.linalg.solve(np.swapaxes(l, -1, -2), y)
-    return mx.array(z.astype(np.float32))
+    l = mx.tril(ld, -1) + mx.eye(n, dtype=ld.dtype)
+    d = mx.diagonal(ld, axis1=-2, axis2=-1)
+    x = mx.linalg.solve_triangular(l, b, upper=False)
+    y = x / mx.expand_dims(d, -1)
+    return mx.linalg.solve_triangular(mx.swapaxes(l, -1, -2), y, upper=True)
 
 
 def _linalg_svd(a, full_matrices=True):
@@ -4078,9 +4107,10 @@ _FUNC_SPECS = {
     "rrelu_with_noise_": lambda a, noise=None, lower=1.0/8.0,
         upper=1.0/3.0, training=False, generator=None: _rrelu(
             a, lower, upper, training),
-    "rrelu_with_noise_functional": lambda a, noise=None, lower=1.0/8.0,
-        upper=1.0/3.0, training=False, generator=None: _rrelu(
-            a, lower, upper, training),
+    "rrelu_with_noise_functional":
+        lambda a, noise=None, lower=1.0/8.0, upper=1.0/3.0,
+        training=False, generator=None: _rrelu_with_noise(
+            a, noise, lower, upper, training),
     "native_group_norm": _native_group_norm,
     "roll": _roll,
     "log_softmax": lambda a, dim=-1, **k: a - mx.log(mx.sum(mx.exp(a), axis=dim, keepdims=True)),

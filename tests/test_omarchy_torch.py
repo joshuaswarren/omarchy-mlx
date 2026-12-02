@@ -528,6 +528,24 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         # rrelu in training mode samples noise — no deterministic lowering.
         with self.assertRaises(Exception):
             ATEN_TABLE["rrelu"](mx.array(x.numpy()), 0.125, 0.3333, True)
+        # rrelu_with_noise_functional returns (out, noise): eval uses the
+        # mean slope and passes noise through; training samples noise in
+        # [lower, upper] on device, so we assert range not exact draws.
+        nf = torch.full(x.shape, 9.0)
+        go, gn = ATEN_TABLE["rrelu_with_noise_functional"](
+            mx.array(x.numpy()), mx.array(nf.numpy()), 0.1, 0.5, False)
+        ro, rn = torch.ops.aten.rrelu_with_noise_functional(
+            x, nf.clone(), 0.1, 0.5, False)
+        self.assertTrue(np.allclose(np.array(go), ro.numpy(), atol=1e-6))
+        self.assertTrue(np.allclose(np.array(gn), rn.numpy(), atol=1e-6))
+        go2, gn2 = ATEN_TABLE["rrelu_with_noise_functional"](
+            mx.array(x.numpy()), mx.array(nf.numpy()), 0.1, 0.5, True)
+        gn2 = np.array(gn2)
+        xn = np.array(x.numpy())
+        self.assertTrue(((gn2 >= 0.1) & (gn2 <= 0.5)).all(), gn2)
+        self.assertTrue(np.allclose(np.array(go2),
+                                    xn * np.where(xn >= 0, 1.0, gn2),
+                                    atol=1e-6))
         # threshold at x == threshold yields `value`, not x.
         got = np.array(ATEN_TABLE["threshold"](mx.zeros((2,)), 0.0, -3.0))
         self.assertTrue((got == -3.0).all(), got)
@@ -2715,8 +2733,7 @@ class TestStatsLinalgRemainder(unittest.TestCase):
         # matrix property ops
         c = torch.randn(2, 3, dtype=torch.cfloat)
         cm = mx.array(c.numpy())
-        close("mH", T.__getitem__(cm) if False else
-              ATEN_TABLE["mH"](cm), torch.ops.aten.mH(c))
+        close("mH", ATEN_TABLE["mH"](cm), torch.ops.aten.mH(c))
         m2 = torch.randn(2, 3)
         m2m = mx.array(m2.numpy())
         close("mT", ATEN_TABLE["mT"](m2m), torch.ops.aten.mT(m2))
@@ -2734,6 +2751,11 @@ class TestStatsLinalgRemainder(unittest.TestCase):
         s3m = mx.array(s3.numpy())
         close("matrix_sqrth", ATEN_TABLE["linalg_matrix_sqrth"](s3m),
               torch.ops.aten.linalg_matrix_sqrth(s3))
+        # aten silently reads one triangle on non-Hermitian input; we
+        # defer rather than silently wrong-answer.
+        nh = torch.randn(3, 3)
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["linalg_matrix_sqrth"](mx.array(nh.numpy()))
         gu, gp = ATEN_TABLE["linalg_polar"](s3m)
         ru, rp = torch.ops.aten.linalg_polar(s3)
         close("polar U", gu, ru)
@@ -3504,7 +3526,7 @@ class TestHistogramFamily(unittest.TestCase):
                           ("fft_ihfftn", torch.fft.ihfftn)):
             inp = xm if name[4] == 'h' else xrm
             tin = x if name[4] == 'h' else xr
-            eq(ATEN_TABLE[name](im if False else inp), tfn(tin), name)
+            eq(ATEN_TABLE[name](inp), tfn(tin), name)
             eq(ATEN_TABLE[name](inp, None, None, "forward"),
                tfn(tin, norm="forward"), f"{name} fwd")
         eq(ATEN_TABLE["fft_hfftn"](xm, [4, 9], None, None),
