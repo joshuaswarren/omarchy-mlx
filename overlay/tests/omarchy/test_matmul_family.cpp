@@ -10469,6 +10469,62 @@ TEST_CASE("single-row matvec sums 1..32 exactly through the subgroup reduction")
   }
 }
 
+TEST_CASE("wide 256-thread bf16 matvec matches 32-thread MatmulVecBF16 bit-identically") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  if ((caps.subgroup_size != 32u &&
+       caps.subgroup_size_32_admitted_max_wg < 256u) ||
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) == 0 ||
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) == 0 ||
+      caps.max_compute_work_group_invocations < 256u ||
+      caps.max_compute_work_group_size[0] < 256u) {
+    skip("256-thread subgroup-32 matvec not available");
+    return;
+  }
+  Stream stream = gpu_stream();
+  // Test both N % 32 == 0 and non-32-multiple N % 4 == 0 (tail subgroup guard).
+  for (int n : {1024, 1036}) {
+    constexpr int k = 256;
+    std::mt19937 gen(static_cast<unsigned>(n * 17 + k));
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+    std::vector<float> xf(k), wf(static_cast<size_t>(n) * k);
+    for (auto& v : xf) v = dist(gen);
+    for (auto& v : wf) v = dist(gen);
+    array x = astype(array(xf.begin(), Shape{1, k}, float32), bfloat16, stream);
+    array w = transpose(
+        astype(array(wf.begin(), Shape{n, k}, float32), bfloat16, stream),
+        {1, 0},
+        stream);
+    eval({x, w});
+    omarchy::get_command_encoder(stream).synchronize();
+
+    auto& trace = omarchy::trace::counters();
+    unsetenv("MLX_OMARCHY_MATMUL_VEC_WIDE");
+    array out_wide = matmul(x, w, stream);
+    eval(out_wide);
+    omarchy::get_command_encoder(stream).synchronize();
+    CHECK_EQ(trace.last_dispatched_kernel.load(),
+             static_cast<int64_t>(omarchy::ComputeKernel::MatmulVecWideBF16));
+
+    setenv("MLX_OMARCHY_MATMUL_VEC_WIDE", "0", 1);
+    array out_base = matmul(x, w, stream);
+    eval(out_base);
+    omarchy::get_command_encoder(stream).synchronize();
+    CHECK_EQ(trace.last_dispatched_kernel.load(),
+             static_cast<int64_t>(omarchy::ComputeKernel::MatmulVecBF16));
+    unsetenv("MLX_OMARCHY_MATMUL_VEC_WIDE");
+
+    auto got = readback_f32(stream, out_wide);
+    auto base = readback_f32(stream, out_base);
+    REQUIRE_EQ(got.size(), base.size());
+    for (size_t i = 0; i < got.size(); ++i) {
+      CHECK_EQ(got[i], base[i]);
+    }
+  }
+}
+
 TEST_CASE("f32 coopmat shape gate skips narrow shapes and keeps square shapes") {
   // Pure helper boundary checks.
   CHECK_FALSE(omarchy::matmul_f32_coopmat_admitted(1, 1));

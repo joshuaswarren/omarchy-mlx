@@ -1344,6 +1344,38 @@ void dispatch_matmul(
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) != 0 &&
       bf16_vec_aligned;
   if (bf16_vec) {
+    const char* wide_env = omarchy::env_str("MLX_OMARCHY_MATMUL_VEC_WIDE");
+    const bool wide_allowed = wide_env == nullptr || wide_env[0] == '\0' ||
+        std::strcmp(wide_env, "0") != 0;
+    const bool bf16_vec_wide =
+        params.matrix_n >= 1024u && wide_allowed &&
+        (caps.subgroup_size == 32u ||
+         caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+        (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0 &&
+        caps.max_compute_work_group_invocations >= 256u &&
+        caps.max_compute_work_group_size[0] >= 256u;
+    if (bf16_vec_wide) {
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          caps,
+          bf16_vec_wide,
+          "MatmulVecWideBF16",
+          "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]",
+          ((encoder.device().hardware_capabilities().subgroup_size == 32u ||
+            encoder.device()
+                    .hardware_capabilities()
+                    .subgroup_size_32_admitted_max_wg >= 256u) &&
+           (encoder.device().hardware_capabilities().subgroup_operations &
+            VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0));
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::MatmulVecWideBF16,
+          bindings,
+          params,
+          matrix_group_count(params.matrix_n, 32u),
+          1u,
+          checked_u32(batch_count, name, out));
+      return;
+    }
     omarchy::capsim::require_backed(
         encoder.device(),
         caps,
