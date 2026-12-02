@@ -3240,6 +3240,49 @@ class TestHistogramFamily(unittest.TestCase):
         """PT-AL-ae: conv1d/conv3d + conv_transpose{1,2,3}d — NC* -> N*C
         layout swap and the (O,I,*K) / (I,O,*K) -> (O,*K,I) weight
         transposes, stride/padding/dilation/output_padding, bias."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(0)
+
+        def close(g, r):
+            g = torch.from_numpy(np.array(g))
+            self.assertEqual(tuple(g.shape), tuple(r.shape))
+            self.assertTrue(torch.allclose(g, r, atol=1e-5), (g, r))
+
+        x1 = torch.randn(1, 3, 10)
+        w1, b1 = torch.randn(4, 3, 3), torch.randn(4)
+        m = mx.array
+        close(ATEN_TABLE["conv1d"](m(x1.numpy()), m(w1.numpy()),
+                                   m(b1.numpy()), 2, 1),
+              torch.conv1d(x1, w1, b1, 2, 1))
+        close(ATEN_TABLE["conv1d"](m(x1.numpy()), m(w1.numpy())),
+              torch.conv1d(x1, w1))
+
+        x3 = torch.randn(1, 2, 5, 6, 7)
+        w3, b3 = torch.randn(3, 2, 3, 2, 2), torch.randn(3)
+        close(ATEN_TABLE["conv3d"](m(x3.numpy()), m(w3.numpy()),
+                                   m(b3.numpy()), [1, 2, 1], 1, 2),
+              torch.conv3d(x3, w3, b3, [1, 2, 1], 1, 2))
+
+        # transposed convs: torch weight is (I, O, *K)
+        w1t = torch.randn(3, 4, 3)
+        close(ATEN_TABLE["conv_transpose1d"](
+                  m(x1.numpy()), m(w1t.numpy()), m(b1.numpy()), 2, 1, 1),
+              torch.conv_transpose1d(x1, w1t, b1, 2, 1, 1, 1, 1))
+        x2 = torch.randn(1, 3, 8, 8)
+        w2t, b2 = torch.randn(3, 4, 3, 3), torch.randn(4)
+        close(ATEN_TABLE["conv_transpose2d"](
+                  m(x2.numpy()), m(w2t.numpy()), m(b2.numpy()),
+                  [2, 2], [1, 1], [1, 0]),
+              torch.conv_transpose2d(x2, w2t, b2, [2, 2], [1, 1], [1, 0]))
+        w3t = torch.randn(2, 3, 3, 2, 2)
+        close(ATEN_TABLE["conv_transpose3d"](
+                  m(x3.numpy()), m(w3t.numpy()), m(b3.numpy()), 1, 0, 0),
+              torch.conv_transpose3d(x3, w3t, b3, 1, 0, 0))
 
     def test_shape_ops_extras_parity(self):
         """PT-AL-ab: block_diag, channel_shuffle, repeat_interleave,
