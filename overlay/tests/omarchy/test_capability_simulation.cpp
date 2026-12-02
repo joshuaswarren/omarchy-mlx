@@ -59,6 +59,7 @@ constexpr const char* kM3ProG15S = "m3-pro-g15s";
 constexpr const char* kM3MaxG15C = "m3-max-g15c";
 constexpr const char* kRadvPin32 = "radv-rdna-subgroup64-pin32";
 constexpr const char* kRdna4Radv = "rdna4-radv-coopmat16";
+constexpr const char* kM5G17C = "m5-g17c";
 
 std::string g_profile;
 
@@ -340,6 +341,8 @@ TEST_CASE("capability report is stamped with the active profile") {
   } else if (profile_is(kRdna4Radv)) {
     CHECK(c.device_name ==
         std::string("AMD Radeon RX 9070 (RADV GFX1201)"));
+  } else if (profile_is(kM5G17C)) {
+    CHECK(c.device_name == std::string("Apple M5 Max (G17C B1)"));
   } else {
     CHECK(h.device_name == c.device_name);
   }
@@ -1718,7 +1721,7 @@ int main(int argc, char** argv) {
     for (const char* name : {kM1Fork, kM1Stock, kSubgroup64, kSmallSmem,
                              kNoCoopmat, kG13Legacy, kWorkgroup256,
                              kWorkgroup128, kM3G15G, kM3ProG15S, kM3MaxG15C,
-                             kNvidiaC16, kRadvPin32, kRdna4Radv}) {
+                             kNvidiaC16, kRadvPin32, kRdna4Radv, kM5G17C}) {
       if (omarchy::capsim::find(name) == nullptr) {
         std::cerr << "unit: profile missing from registry: " << name
                   << "\n";

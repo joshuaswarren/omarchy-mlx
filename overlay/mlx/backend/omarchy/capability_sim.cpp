@@ -312,8 +312,8 @@ const SimulationProfile kProfiles[] = {
     {
         "m5-g17c",
         "honeykrisp_fork",
-        "Apple M5 Max (G17C) device name over a native-32 subgroup with "
-        "the bf16/fp16 16x16x16 coopmat rows the deployed M5 driver "
+        "Apple M5 Max (G17C B1) device name over a native-32 subgroup "
+        "with the bf16/fp16 16x16x16 coopmat rows the deployed M5 driver "
         "advertises (fGeMM16x16x16 on AGX3C): the USE_SG32 "
         "QmmPrefillCoopmatBF16x16 route's axis",
         32,
@@ -326,7 +326,7 @@ const SimulationProfile kProfiles[] = {
         0,
         0,
         -1,
-        "Apple M5 Max (G17C)",
+        "Apple M5 Max (G17C B1)",
         1,
         0,
         -1,
