@@ -20427,7 +20427,7 @@ void rope_trig_gate(
       offset.status() == array::Status::available && !offset.has_primitive() &&
       offset.dtype() == int32 && offset.flags().row_contiguous) {
     // A host-built per-batch offset (mx.array(list), as mlx_lm's
-    // BatchKVCache stores with MLX_OMARCHY_KV_HOST_OFFSET=1) has no
+    // patched BatchKVCache stores it) has no
     // producer on the queue, the same proof as the scalar branch: read it
     // directly instead of reducing it on the device behind a host join.
     const int32_t* values = offset.data<int32_t>();

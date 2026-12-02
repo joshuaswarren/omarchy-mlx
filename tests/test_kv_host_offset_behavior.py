@@ -2,16 +2,17 @@
 # SPDX-License-Identifier: MIT
 """Behavior regression for scripts/patch-mlx-lm-kv-host-offset.py.
 
-With MLX_OMARCHY_KV_HOST_OFFSET=1 the patched BatchKVCache stores offset as a
-host-built array so the omarchy RoPE gate needs no host join. A wrong mirror
-would rotate keys at the wrong position, so these tests run the real patchers
-(ssm-maskless, kv-maskless, kv-host-offset) on a copy of the installed stock
-mlx_lm cache.py, drive the same mutation script with the switch off and on in
-child processes, and require:
+The patched BatchKVCache stores offset as a host-built array so the omarchy
+RoPE gate needs no host join. A wrong mirror would rotate keys at the wrong
+position, so these tests run the real patchers (ssm-maskless, kv-maskless,
+kv-host-offset) on a copy of the installed stock mlx_lm cache.py, drive the
+same mutation script against the stock module and the patched module in child
+processes, and require:
 
-  1. every offset value, dtype and shape is identical with the switch off and
-     on, after init, update, prepare/finalize, trim, filter, extend and merge,
-  2. with the switch on, offset_list equals offset after each of those steps,
+  1. every offset value, dtype and shape is identical to the stock device
+     path, after init, update, prepare/finalize, trim, filter, extend and
+     merge,
+  2. offset_list equals offset after each of those steps,
   3. an assignment from outside the class (or a state restore) clears the
      mirror and keeps the assigned array, and
   4. the patcher refuses a cache.py without kv-maskless and stays wired after
@@ -36,9 +37,14 @@ PATCHERS = [REPO / "scripts" / name for name in (
     "patch-mlx-lm-ssm-maskless.py", "patch-mlx-lm-kv-maskless.py", "patch-mlx-lm-kv-host-offset.py")]
 
 SCRIPT = r"""
+import importlib
 import json
+import sys
+
 import mlx.core as mx
-from kvo_mlx_lm.models.cache import BatchKVCache, KVCache
+
+mod = importlib.import_module(sys.argv[1])
+BatchKVCache, KVCache = mod.BatchKVCache, mod.KVCache
 
 H, D = 2, 8
 log = []
@@ -47,7 +53,7 @@ log = []
 def snap(tag, c):
     o = c.offset
     log.append({"tag": tag, "values": o.tolist(), "dtype": str(o.dtype), "shape": list(o.shape),
-                "mirror": c.offset_list})
+                "mirror": getattr(c, "offset_list", None)})
 
 
 def fill(c, n):
@@ -98,7 +104,7 @@ c = BatchKVCache([0])
 fill(c, 4)
 outside = mx.array([9])
 c.offset = outside
-log.append({"tag": "outside", "kept": c.offset is outside, "mirror": c.offset_list})
+log.append({"tag": "outside", "kept": c.offset is outside, "mirror": getattr(c, "offset_list", None)})
 fill(c, 1)
 snap("outside-decode", c)
 c = BatchKVCache([0])
@@ -123,26 +129,29 @@ def site(tmp_path_factory):
     (models / "__init__.py").write_text("")
     for name in ("cache.py", "base.py"):
         shutil.copy(src / name, models / name)
+    shutil.copy(src / "cache.py", models / "cache_stock.py")
     (models.parent.parent / "mlx_lm").symlink_to(models.parent)
     for patcher in PATCHERS:
         subprocess.run([sys.executable, str(patcher), str(root)], check=True)
     return root, str(models.parent.parent)
 
 
-def run(site, switch):
-    env = dict(os.environ, MLX_OMARCHY_KV_HOST_OFFSET=switch, PYTHONPATH=site)
-    out = subprocess.run([sys.executable, "-c", SCRIPT], env=env, check=True, capture_output=True, text=True)
+def run(site, module):
+    out = subprocess.run([sys.executable, "-c", SCRIPT, module],
+                         env=dict(os.environ, PYTHONPATH=site), check=True,
+                         capture_output=True, text=True)
     return {row["tag"]: row for row in json.loads(out.stdout)}
 
 
-def test_offsets_identical_and_mirrored(site):
-    off, on = run(site[1], "0"), run(site[1], "1")
-    assert off.keys() == on.keys()
+def test_offsets_mirror_the_stock_device_path(site):
+    stock = run(site[1], "kvo_mlx_lm.models.cache_stock")
+    on = run(site[1], "kvo_mlx_lm.models.cache")
+    assert stock.keys() == on.keys()
     for tag, row in on.items():
         if tag == "outside":
             continue
         assert {k: row[k] for k in ("values", "dtype", "shape")} == \
-            {k: off[tag][k] for k in ("values", "dtype", "shape")}, tag
+            {k: stock[tag][k] for k in ("values", "dtype", "shape")}, tag
     for tag in ("init", "prefill", "decode", "trim", "filter", "prepare", "finalize", "extend-empty", "extend",
                 "extend-decode", "merge", "merge-decode"):
         assert on[tag]["mirror"] == on[tag]["values"], tag
@@ -151,7 +160,7 @@ def test_offsets_identical_and_mirrored(site):
 
 
 def test_outside_writes_clear_the_mirror(site):
-    on = run(site[1], "1")
+    on = run(site[1], "kvo_mlx_lm.models.cache")
     assert on["outside"] == {"tag": "outside", "kept": True, "mirror": None}
     assert on["outside-decode"]["mirror"] is None and on["outside-decode"]["values"] == [10]
     assert on["state"]["mirror"] is None and on["state"]["values"] == [4]

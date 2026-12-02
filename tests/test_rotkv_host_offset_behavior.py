@@ -4,18 +4,17 @@
 
 BatchRotatingKVCache keeps a host mirror of its offset so the RoPE trig gate reads a host-built array instead of joining the
 stream (the sliding-window half of patch-mlx-lm-kv-host-offset.py). The mirror must never change a result, so these tests
-run the real patcher chain on a copy of the installed stock cache.py and compare two module objects loaded from the same
-patched file, one with MLX_OMARCHY_KV_HOST_OFFSET=0 (device ops) and one with 1 (mirror), step by step through decode,
+run the real patcher chain on a copy of the installed stock cache.py and compare the patched module against the pristine
+stock module, step by step through decode,
 window rotation and a filter() between prefill and decode (what PromptProcessingBatch.split does on every request):
 
-  1. keys, values, offset, left_padding are bit-identical at every step, and the mask route agrees,
+  1. keys, values, offset and left_padding are bit-identical to the stock device path at every step,
   2. the mirror equals the arrays after every decode step, including after filter() cleared it,
   3. the patchers are idempotent, refuse to run before their prerequisites, and are wired into apply-mlx-lm-patches.sh;
      the gemma-4 patcher hands an array offset to rope unchanged and keeps the int path.
 """
 
 import importlib.util
-import os
 import shutil
 import subprocess
 import sys
@@ -61,6 +60,7 @@ def patched(tmp_path_factory):
         pytest.skip(f"installed mlx_lm cache.py is already rotkv-host-offset patched: {src}")
     root = tmp_path_factory.mktemp("rotkvho")
     _, models = make_venv(root, ("cache.py", "base.py", "gemma4_text.py"))
+    shutil.copy(models / "cache.py", models / "cache_stock.py")
     for patcher in CHAIN:
         run(patcher, root)
     before = (models / "cache.py").read_text()
@@ -68,15 +68,13 @@ def patched(tmp_path_factory):
     return root, models, before
 
 
-def load(models, flag, tag):
-    """One module object per flag: the methods read the module global at call time, so a reload would flip both caches."""
-    os.environ["MLX_OMARCHY_KV_HOST_OFFSET"] = flag
-    name = f"mlx_lm_copy.models.cache_{tag}_{flag}"
-    spec = importlib.util.spec_from_file_location(name, models / "cache.py")
+def load(models, filename, tag):
+    """One module object per file: a reload would rebind the class."""
+    name = f"mlx_lm_copy.models.cache_{tag}"
+    spec = importlib.util.spec_from_file_location(name, models / filename)
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     spec.loader.exec_module(module)
-    assert module._KV_HOST_OFFSET == (flag != "0")
     return module
 
 
@@ -92,14 +90,13 @@ def site_path(patched):
     sys.path.insert(0, site)
     yield
     sys.path.remove(site)
-    os.environ.pop("MLX_OMARCHY_KV_HOST_OFFSET", None)
 
 
 def drive(patched, padding, filtered, tag):
     _, models, _ = patched
-    dev, host = load(models, "0", tag), load(models, "1", tag)
+    stock, host = load(models, "cache_stock.py", tag + "_stock"), load(models, "cache.py", tag)
     max_size, prefill, steps = 8, 5, 30
-    cache_dev = dev.BatchRotatingKVCache(max_size, list(padding))
+    cache_stock = stock.BatchRotatingKVCache(max_size, list(padding))
     cache_host = host.BatchRotatingKVCache(max_size, list(padding))
     key = mx.random.key(7)
     batch = len(padding)
@@ -108,22 +105,18 @@ def drive(patched, padding, filtered, tag):
         keys = mx.random.normal((batch, 2, length, 4), key=sub)
         values = keys + 1.0
         if filtered and step == 1:
-            cache_dev.filter(list(range(batch)))
+            cache_stock.filter(list(range(batch)))
             cache_host.filter(list(range(batch)))
-        out_dev = cache_dev.update_and_fetch(keys, values)
+        out_stock = cache_stock.update_and_fetch(keys, values)
         out_host = cache_host.update_and_fetch(keys, values)
-        mx.eval(out_dev, out_host)
-        same(out_dev[0], out_host[0])
-        same(out_dev[1], out_host[1])
-        same(cache_dev.offset, cache_host.offset)
-        same(cache_dev.left_padding, cache_host.left_padding)
+        mx.eval(out_stock, out_host)
+        same(out_stock[0], out_host[0])
+        same(out_stock[1], out_host[1])
+        same(cache_stock.offset, cache_host.offset)
+        same(cache_stock.left_padding, cache_host.left_padding)
         if length == 1:
             assert cache_host.offset_list == cache_host.offset.tolist()
             assert cache_host.left_padding_list == cache_host.left_padding.tolist()
-        mask_dev, mask_host = cache_dev.make_mask(1), cache_host.make_mask(1)
-        assert (mask_dev is None) == (mask_host is None)
-        if mask_dev is not None:
-            same(mask_dev, mask_host)
     assert cache_host.rotated
     return cache_host
 
@@ -137,7 +130,7 @@ def test_mirror_matches_device_path_through_rotation(patched, site_path, padding
 
 def test_outside_assignment_clears_mirror_and_decode_rebuilds_it(patched, site_path):
     _, models, _ = patched
-    host = load(models, "1", "outside")
+    host = load(models, "cache.py", "outside")
     cache = host.BatchRotatingKVCache(8, [0])
     keys = mx.random.normal((1, 2, 5, 4))
     cache.update_and_fetch(keys, keys)
@@ -147,17 +140,6 @@ def test_outside_assignment_clears_mirror_and_decode_rebuilds_it(patched, site_p
     step = mx.random.normal((1, 2, 1, 4))
     cache.update_and_fetch(step, step)
     assert cache.offset_list == [6] and cache.offset.tolist() == [6]
-
-
-def test_kill_switch_keeps_the_device_offset(patched, site_path):
-    _, models, _ = patched
-    dev = load(models, "0", "kill")
-    cache = dev.BatchRotatingKVCache(8, [0])
-    keys = mx.random.normal((1, 2, 3, 4))
-    cache.update_and_fetch(keys, keys)
-    step = mx.random.normal((1, 2, 1, 4))
-    cache.update_and_fetch(step, step)
-    assert cache.offset.tolist() == [4]
 
 
 def test_rotkv_patcher_is_idempotent_and_needs_its_prerequisites(patched, tmp_path):

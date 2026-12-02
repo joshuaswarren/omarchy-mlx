@@ -35,6 +35,14 @@ def _load_module():
 MOD = _load_module()
 
 
+def _as_old_tree(patched: str, flag: str, comment: str) -> str:
+    """Rebuild the tree shape an earlier patcher release wrote: the mirror
+    behind the flag line with a gated store and that release's comment."""
+    old = patched.replace(MOD._STORE_NEW, MOD._STORE_OLD, 1)
+    old = old.replace(MOD._COMMENT_NEW, comment, 1)
+    return old.replace(MOD.FLAG_OLD, MOD.FLAG_OLD + flag, 1)
+
+
 def _make_cache_source(
     *,
     prefix: str = "import os\n",
@@ -115,6 +123,19 @@ def _make_venv(
 
 
 class PatchCacheSourceTests(unittest.TestCase):
+    def _upgrade_returns_patched(self, flag, comment):
+        _, patched = MOD.patch_cache_source(_make_cache_source(), "cache.py")
+        assert patched is not None
+        old_tree = _as_old_tree(patched, flag, comment)
+        self.assertIn(comment, old_tree)
+        status, upgraded = MOD.patch_cache_source(old_tree, "cache.py")
+        self.assertEqual(status, "upgraded")
+        assert upgraded is not None
+        self.assertEqual(upgraded, patched)
+        ast.parse(upgraded)
+        self.assertIn(MOD._COMMENT_NEW, upgraded)
+        self.assertNotIn(comment, upgraded)
+
     def test_valid_patch_with_trailing_class_and_idempotence(self):
         src = _make_cache_source(include_trailing_class=True)
         status, patched = MOD.patch_cache_source(src, "cache.py")
@@ -122,7 +143,8 @@ class PatchCacheSourceTests(unittest.TestCase):
         assert patched is not None
         ast.parse(patched)
         self.assertIn(MOD.MARKER, patched)
-        self.assertIn(MOD.FLAG_NEW, patched)
+        self.assertNotIn(MOD._FLAG_DEFAULT_ON, patched)
+        self.assertNotIn(MOD._FLAG_OPT_IN, patched)
         self.assertIn(MOD.PROP_NEW, patched)
         for _, new in MOD.SITES:
             self.assertIn(new, patched)
@@ -166,33 +188,47 @@ class PatchCacheSourceTests(unittest.TestCase):
             patched2,
         )
 
-    def test_opt_in_upgrade_and_refusals(self):
+    def test_opt_in_tree_upgrades_clean(self):
+        """The first release's shape: opt-in flag line and its own comment."""
+        self._upgrade_returns_patched(MOD._FLAG_OPT_IN, MOD._COMMENT_OPT_IN)
+
+    def test_hybrid_tree_upgrades_clean(self):
+        """The in-place default-on upgrade of 1a80bc79e swapped only the flag
+        line and retained the opt-in-era comment."""
+        self._upgrade_returns_patched(MOD._FLAG_DEFAULT_ON, MOD._COMMENT_OPT_IN)
+
+    def test_default_on_tree_upgrades_clean(self):
+        """A tree patched fresh by the default-on release carries its comment."""
+        self._upgrade_returns_patched(MOD._FLAG_DEFAULT_ON, MOD._COMMENT_OLD)
+
+    def test_flag_line_upgrade_and_refusals(self):
         _, patched = MOD.patch_cache_source(_make_cache_source(), "cache.py")
         assert patched is not None
-        opt_in = patched.replace(MOD._DEFAULT_ON_FLAG, MOD.OPT_IN_FLAG, 1)
-        status, upgraded = MOD.patch_cache_source(opt_in, "cache.py")
-        self.assertEqual(status, "upgraded")
-        assert upgraded is not None
-        self.assertEqual(upgraded, patched)
-        ast.parse(upgraded)
 
-        # Duplicate opt-in flag line refused.
-        dup_opt_in = opt_in + "\n" + MOD.OPT_IN_FLAG
+        # Duplicate flag line refused.
+        dup = _as_old_tree(patched, MOD._FLAG_DEFAULT_ON, MOD._COMMENT_OLD) + MOD._FLAG_DEFAULT_ON
         with self.assertRaises(SystemExit) as ctx:
-            MOD.patch_cache_source(dup_opt_in, "cache.py")
-        self.assertIn("unrecognized opt-in kv-host-offset flag line", str(ctx.exception))
+            MOD.patch_cache_source(dup, "cache.py")
+        self.assertIn("unrecognized kv-host-offset flag line", str(ctx.exception))
 
-        # Indented opt-in flag line refused.
-        indented_opt_in = f"import os\ndef f():\n    {MOD.OPT_IN_FLAG}"
+        # Indented flag line refused.
+        indented = f"import os\ndef f():\n    {MOD._FLAG_OPT_IN}"
         with self.assertRaises(SystemExit) as ctx2:
-            MOD.patch_cache_source(indented_opt_in, "cache.py")
-        self.assertIn("unrecognized opt-in kv-host-offset flag line", str(ctx2.exception))
+            MOD.patch_cache_source(indented, "cache.py")
+        self.assertIn("unrecognized kv-host-offset flag line", str(ctx2.exception))
 
-        # Opt-in file with syntax error fails syntax check cleanly.
-        bad_opt_in = f"{MOD.OPT_IN_FLAG}def broken(:\n"
+        # Flag tree with a syntax error fails the upgrade syntax check cleanly.
+        bad = _as_old_tree(patched, MOD._FLAG_DEFAULT_ON, MOD._COMMENT_OLD) + "def broken(:\n"
         with self.assertRaises(SystemExit) as ctx3:
-            MOD.patch_cache_source(bad_opt_in, "cache.py")
+            MOD.patch_cache_source(bad, "cache.py")
         self.assertIn("upgraded output failed syntax check", str(ctx3.exception))
+
+        # A flag line without the gated store it belonged to is refused.
+        storeless = _make_cache_source().replace(MOD.PROP_OLD, MOD.PROP_NEW, 1)
+        storeless = storeless.replace(MOD.FLAG_OLD, MOD.FLAG_OLD + MOD._FLAG_OPT_IN, 1)
+        with self.assertRaises(SystemExit) as ctx4:
+            MOD.patch_cache_source(storeless, "cache.py")
+        self.assertIn("unrecognized patched BatchKVCache store", str(ctx4.exception))
 
     def test_missing_kv_maskless_and_flag_refusals(self):
         with self.assertRaises(SystemExit) as ctx:
@@ -1042,16 +1078,19 @@ class CliFlowsAndResourceWarningTests(unittest.TestCase):
             self.assertIn(f"already patched: {cache_py}", second.stdout)
             self.assertEqual(cache_py.stat().st_ino, st_before.st_ino)
 
-            # Opt-in tree upgrades atomically to default on.
-            opt_in_text = cache_py.read_text(encoding="utf-8").replace(
-                MOD._DEFAULT_ON_FLAG, MOD.OPT_IN_FLAG, 1
+            # A flag-era tree upgrades atomically to the unconditional mirror.
+            old_tree = _as_old_tree(
+                cache_py.read_text(encoding="utf-8"),
+                MOD._FLAG_DEFAULT_ON, MOD._COMMENT_OLD,
             )
-            cache_py.write_text(opt_in_text, encoding="utf-8")
+            cache_py.write_text(old_tree, encoding="utf-8")
             upg = self._run_cli(str(venv))
             self.assertEqual(upg.returncode, 0, upg.stderr)
             self.assertEqual(upg.stderr, "")
-            self.assertIn(f"upgraded to default on: {cache_py}", upg.stdout)
-            self.assertIn(MOD._DEFAULT_ON_FLAG, cache_py.read_text(encoding="utf-8"))
+            self.assertIn(f"upgraded (unconditional): {cache_py}", upg.stdout)
+            after_text = cache_py.read_text(encoding="utf-8")
+            self.assertNotIn(MOD._FLAG_DEFAULT_ON, after_text)
+            self.assertNotIn(MOD._FLAG_OPT_IN, after_text)
 
             # Zero-arg invocation defaults to "." (cwd).
             cwd_venv, cwd_cache = _make_venv(
@@ -1118,10 +1157,11 @@ class CliFlowsAndResourceWarningTests(unittest.TestCase):
             with contextlib.redirect_stdout(buf):
                 self.assertEqual(MOD.main([str(venv)]), 0)
                 self.assertEqual(MOD.main([str(venv)]), 0)
-                opt_in = cache_py.read_text(encoding="utf-8").replace(
-                    MOD._DEFAULT_ON_FLAG, MOD.OPT_IN_FLAG, 1
+                old_tree = _as_old_tree(
+                    cache_py.read_text(encoding="utf-8"),
+                    MOD._FLAG_OPT_IN, MOD._COMMENT_OPT_IN,
                 )
-                cache_py.write_text(opt_in, encoding="utf-8")
+                cache_py.write_text(old_tree, encoding="utf-8")
                 self.assertEqual(MOD.main([str(venv)]), 0)
             for bad in (root / "missing", sym_venv, bad_utf8_venv, refuse_venv):
                 with self.assertRaises(SystemExit):
