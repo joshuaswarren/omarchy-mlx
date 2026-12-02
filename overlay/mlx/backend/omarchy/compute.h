@@ -802,6 +802,13 @@ enum class ComputeKernel : uint16_t {
   PartitionSmallKF32,
   PartitionSmallKF16,
   PartitionSmallKBF16,
+  // (shaders/partition_smallk_arg.comp) - the same radix select emitting
+  // the full index permutation (the mx.argpartition route with a negative
+  // kth): the router's 256-expert gate row lands here instead of the
+  // multi-dispatch sort. Append-only profile ids.
+  PartitionSmallKArgF32,
+  PartitionSmallKArgF16,
+  PartitionSmallKArgBF16,
   // VjpKernels fused backward kernels (append-only profile ids):
   // gated-delta-rule state recall + backward (upstream #4565) and the
   // SDPA VJP row-dot, P/dS, and GQA reduce passes (upstream #4563).
