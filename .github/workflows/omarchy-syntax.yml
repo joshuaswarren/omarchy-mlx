@@ -166,6 +166,12 @@ jobs:
           export VK_DRIVER_FILES="${icds[0]}"
           cmake --build .work/build --target omarchy_qmm_geometry_tests
           ctest --test-dir .work/build -R '^omarchy_qmm_geometry_tests$' --no-tests=error --output-on-failure
+      - name: Build and run the SDPA prefill and cooperative-matrix selector tests
+        run: |
+          cmake --build .work/build --target omarchy_sdpa_prefill_select_tests omarchy_coopmat_select_tests
+          ctest --test-dir .work/build \
+            -R '^(omarchy_sdpa_prefill_select_tests|omarchy_coopmat_select_tests)$' \
+            --no-tests=error --output-on-failure
       - name: Build and run the scalar-load publish test (issue 537)
         env:
           MLX_OMARCHY_ALLOW_NON_APPLE: "1"
