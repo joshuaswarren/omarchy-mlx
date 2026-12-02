@@ -5465,15 +5465,105 @@ void GatherMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   if (out.size() == 0) {
     return;
   }
+  if (lhs_d.offset() % 4 != 0 || rhs_d.offset() % 4 != 0) {
+    omarchy::unsupported(tag + " index byte offset", out);
+  }
+#ifdef MLX_OMARCHY_BF16_DIRECT
+  // Direct-bound 16x16x16 BF16 cooperative-matrix tiled sorted-expert dense
+  // GatherMM (shaders/gather_mm_tile_coopmat16_bf16.comp): replaces the scalar
+  // 16x16 GatherMmBF16 loop (15/16 idle rows at m==1) for sorted-expert MoE
+  // projections. Default-on on Apple M5 Max (G17C NAX fGeMM16x16x16);
+  // MLX_OMARCHY_GATHER_MM_COOPMAT16=0 disables, =1 forces on for tests.
+  {
+    const auto& caps = encoder.device().capabilities();
+    constexpr uint32_t kGatherMmCoopmat16SharedBytes =
+        (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u + 64u * 4u;
+    const uint32_t n_groups = (static_cast<uint32_t>(n) + 63u) / 64u;
+    const uint32_t r_groups =
+        static_cast<uint32_t>((batch_count + 63u) / 64u);
+    const bool use_tile_coopmat16 = right_sorted_ && m == 1 &&
+        out.dtype() == bfloat16 && a.dtype() == bfloat16 &&
+        b.dtype() == bfloat16 && batch_count >= 16u && k >= 16 && n >= 16 &&
+        !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
+        omarchy::gather_mm_tile_coopmat16_default_part(caps.device_name) &&
+        caps.storage_buffer_16bit_access && caps.cooperative_matrix_bf16 &&
+        omarchy::cooperative_matrix_advertises(
+            caps.cooperative_matrix_shapes,
+            omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+        (caps.subgroup_size == 32u ||
+         caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+        caps.max_compute_work_group_invocations >= 128u &&
+        caps.max_compute_work_group_size[0] >= 128u &&
+        caps.max_compute_shared_memory_size >= kGatherMmCoopmat16SharedBytes &&
+        n_groups <= omarchy::kMaxComputeGroupCountX &&
+        r_groups <= omarchy::kMaxComputeGroupCountX &&
+        encoder.device().compute().binding_limit() >= 5;
+    if (use_tile_coopmat16) {
+      const auto& hw = encoder.device().hardware_capabilities();
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          caps,
+          true,
+          "GatherMmTileCoopmat16BF16",
+          "cooperative_matrix_bf16_16x16x16+subgroup_size==32||pin32_wg>=128",
+          hw.storage_buffer_16bit_access && hw.cooperative_matrix_bf16 &&
+              omarchy::cooperative_matrix_advertises(
+                  hw.cooperative_matrix_shapes,
+                  omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+              (hw.subgroup_size == 32u ||
+               hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+              hw.max_compute_work_group_invocations >= 128u &&
+              hw.max_compute_work_group_size[0] >= 128u &&
+              hw.max_compute_shared_memory_size >=
+                  kGatherMmCoopmat16SharedBytes);
+      omarchy::ComputeParams tile_params;
+      tile_params.count = checked_u32(out.size(), tag, out);
+      tile_params.lhs_size = checked_u32(a.size(), tag, out);
+      tile_params.rhs_size = checked_u32(b.size(), tag, out);
+      tile_params.reduce_size = checked_u32(k, tag, out);
+      tile_params.output_size = tile_params.count;
+      tile_params.lhs_offset = checked_item_offset(a, a.size(), tag, out);
+      tile_params.rhs_offset = checked_item_offset(b, b.size(), tag, out);
+      tile_params.output_offset =
+          checked_item_offset(out, out.size(), tag, out);
+      tile_params.matrix_m = 1u;
+      tile_params.matrix_n = checked_u32(n, tag, out);
+      tile_params.matrix_k = checked_u32(k, tag, out);
+      tile_params.flags = b_transposed ? 1u : 0u;
+      tile_params.shape[0] = checked_u32(batch_count, tag, out);
+      tile_params.in_strides[0] =
+          checked_u32(static_cast<size_t>(lhs_d.offset() / 4), tag, out);
+      tile_params.out_strides[0] =
+          checked_u32(static_cast<size_t>(rhs_d.offset() / 4), tag, out);
+      if (!omarchy::compute_index_span_fits(tile_params.lhs_offset, a.size()) ||
+          !omarchy::compute_index_span_fits(tile_params.rhs_offset, b.size())) {
+        omarchy::unsupported(tag + " index span", out);
+      }
+      encoder.add_temporary(lhs_d);
+      encoder.add_temporary(rhs_d);
+      std::array<omarchy::ComputeBinding, 5> tile_bindings{
+          binding(a),
+          binding(b),
+          binding(lhs_d),
+          binding(rhs_d),
+          binding(out)};
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::GatherMmTileCoopmat16BF16,
+          tile_bindings,
+          tile_params,
+          n_groups,
+          r_groups,
+          1u);
+      return;
+    }
+  }
+#endif
   if (batch_count > omarchy::kMaxComputeGroupCountX) {
     omarchy::unsupported(tag + " batch count", out);
   }
 
   // Binding 2 packs the index words [all lhs | all rhs]; GatherMM has no
   // C operand, so its binding slot is free.
-  if (lhs_d.offset() % 4 != 0 || rhs_d.offset() % 4 != 0) {
-    omarchy::unsupported(tag + " index byte offset", out);
-  }
   array indices(
       Shape{static_cast<int>(2 * batch_count)}, uint32, nullptr, {});
   array::Flags index_flags;
