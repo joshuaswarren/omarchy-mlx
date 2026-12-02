@@ -180,8 +180,8 @@ TEST_CASE("set_wired_limit never exceeds expected memory bounds") {
 }
 
 TEST_CASE("default_hk_sysmem_bytes keeps the stock heap on small hosts") {
-  // MemTotal <= 32 GiB: MemTotal - 16 GiB never beats the 50% DRIR
-  // default, so nullopt keeps mesa's heap byte-for-byte. 16 GB-class
+  // Under 28 GiB a raise cannot beat the 50% DRIR default without starving
+  // the host, so nullopt keeps mesa's heap byte-for-byte. 16 GB-class
   // machines (7.55-8 GiB heap) must be unchanged, and the 13-inch M1's measured
   // 15.1 GiB MemTotal (15843696 kB) with it.
   namespace omarchy = mlx::core::omarchy;
@@ -191,8 +191,32 @@ TEST_CASE("default_hk_sysmem_bytes keeps the stock heap on small hosts") {
   };
   CHECK_FALSE(omarchy::default_hk_sysmem_bytes(15843696ull * 1024).has_value());
   CHECK_FALSE(omarchy::default_hk_sysmem_bytes(gib(16)).has_value());
-  // Border: at exactly 32 GiB the raised value equals the 50% default.
-  CHECK_FALSE(omarchy::default_hk_sysmem_bytes(gib(32)).has_value());
+  // The floor is exclusive: 24 and 27 GiB stay stock.
+  CHECK_FALSE(omarchy::default_hk_sysmem_bytes(gib(24)).has_value());
+  CHECK_FALSE(omarchy::default_hk_sysmem_bytes(gib(27.5)).has_value());
+}
+
+TEST_CASE("default_hk_sysmem_bytes mid band lifts 28-47 GiB hosts") {
+  // 28-48 GiB hosts reserve 12 GiB instead of 16: the heap clears 50% and
+  // a ~16 GiB model fits (the M6's 31.16 GiB MemTotal OOM'd a 16.1 GiB
+  // Inkling-2-Mini load at the stock ~15.6 GiB heap). MiB-rounded.
+  namespace omarchy = mlx::core::omarchy;
+  constexpr uint64_t kGiB = 1ull << 30;
+  const auto gib = [](double v) {
+    return static_cast<uint64_t>(v * static_cast<double>(kGiB));
+  };
+  CHECK(omarchy::default_hk_sysmem_bytes(gib(28)) == gib(16));
+  CHECK(omarchy::default_hk_sysmem_bytes(gib(32)) == gib(20));
+  CHECK(omarchy::default_hk_sysmem_bytes(gib(40)) == gib(28));
+  // The M6's exact MemTotal (32668688 kB): 31.16 - 12 -> 19.16 GiB, well
+  // past the ~15.6 GiB stock heap that refused the Inkling load.
+  CHECK(omarchy::default_hk_sysmem_bytes(32668688ull * 1024) ==
+        ((32668688ull * 1024 - 12 * kGiB) & ~((1ull << 20) - 1)));
+  // The mid band caps at the seam value (48 - 16 = 32 GiB) so the heap
+  // never drops where the reserves switch; 48 itself is unchanged.
+  CHECK(omarchy::default_hk_sysmem_bytes(gib(44)) == gib(32));
+  CHECK(omarchy::default_hk_sysmem_bytes(gib(47.9)) == gib(32));
+  CHECK(omarchy::default_hk_sysmem_bytes(gib(48)) == gib(32));
 }
 
 TEST_CASE("default_hk_sysmem_bytes raises large hosts and clamps at 62") {

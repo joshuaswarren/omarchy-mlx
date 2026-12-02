@@ -1358,11 +1358,30 @@ std::optional<uint64_t> default_hk_sysmem_bytes(uint64_t mem_total_bytes) {
   constexpr uint64_t kGiB = 1ull << 30;
   constexpr uint64_t kSystemReserve = 16 * kGiB;
   constexpr uint64_t kVaWindowClamp = 62 * kGiB;
+  // The 16 GiB reserve keeps large hosts comfortable, but below ~32 GiB it
+  // can never beat the 50% stock heap — which is exactly where 16-20 GiB
+  // models live (Inkling-2-Mini-4bit OOM'd a 31 GiB M6 at active=15.4 GiB;
+  // the stock heap was ~15.6 GiB). The mid band (28-48 GiB) reserves
+  // 12 GiB instead: still a comfortable OS floor, and it lifts the heap
+  // over half. Under 28 GiB raising the heap could not clear 50% without
+  // starving the host, so those machines keep mesa's bytes.
+  constexpr uint64_t kMidBandFloor = 28 * kGiB;
+  constexpr uint64_t kMidBandCeil = 48 * kGiB;
+  constexpr uint64_t kMidBandReserve = 12 * kGiB;
   if (mem_total_bytes < kSystemReserve) {
     return std::nullopt;
   }
   const uint64_t half = mem_total_bytes / 2;
-  const uint64_t raised = mem_total_bytes - kSystemReserve;
+  const bool mid_band =
+      mem_total_bytes >= kMidBandFloor && mem_total_bytes < kMidBandCeil;
+  uint64_t raised =
+      mem_total_bytes - (mid_band ? kMidBandReserve : kSystemReserve);
+  if (mid_band) {
+    // Cap at the value the 16 GiB reserve yields at the band ceiling so
+    // the heap never drops where the reserves switch (47.9 -> 35.9 vs
+    // 48 -> 32 without it).
+    raised = std::min(raised, kMidBandCeil - kSystemReserve);
+  }
   if (raised <= half) {
     return std::nullopt;
   }
