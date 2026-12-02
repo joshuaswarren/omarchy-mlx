@@ -1665,6 +1665,70 @@ def _cross(a, b, dim=None):
     ], axis=-1)
     return mx.moveaxis(out, -1, dim)
 
+def _as_strided_overlaps(size, stride):
+    # True when two index tuples of this (size, stride) can name one
+    # storage offset. Size-1 dims are skipped (their index is always 0);
+    # a stride below 1 (0 = broadcast, negative = reversed) overlaps or
+    # escapes by definition; otherwise, sorting by stride descending,
+    # each stride must be at least the full span of the smaller-strided
+    # dims after it.
+    dims = [(int(s), int(st)) for s, st in zip(size, stride) if int(s) > 1]
+    for s, st in dims:
+        if st < 1:
+            return True
+    order = sorted(dims, key=lambda t: -t[1])
+    for (s0, st0), (s1, st1) in zip(order, order[1:]):
+        if st0 < s1 * st1:
+            return True
+    return False
+
+
+def _as_strided(a, size, stride, offset=0):
+    # The safe non-overlapping subset of aten.as_strided /
+    # aten.as_strided_copy: materialize the addressed elements with a
+    # gather (a copy either way, which is all as_strided_copy promises).
+    # Overlapping strides defer — the values would not be a copy.
+    if _as_strided_overlaps(size, stride):
+        return _raise("as_strided: overlapping strides")
+    flat = mx.reshape(_mx(a), (-1,))
+    offsets = mx.full(tuple(int(s) for s in size), int(offset))
+    for i, (s, st) in enumerate(zip(size, stride)):
+        shape = [1] * len(size)
+        shape[i] = int(s)
+        offsets = offsets + mx.arange(int(s)).reshape(shape) * int(st)
+    return mx.reshape(mx.take(flat, mx.reshape(offsets, (-1,))),
+                      tuple(int(s) for s in size))
+
+
+def _sum_to_size(a, *size):
+    # aten.sum_to_size(input, size): sum-reduce to the target shape.
+    # Dims beyond len(size) collapse outright; a target dim of 1 where
+    # the input is larger sums with keepdim; any other mismatch defers.
+    a = _mx(a)
+    size = tuple(size[0]) if len(size) == 1 and isinstance(
+        size[0], (list, tuple)) else tuple(int(s) for s in size)
+    if a.ndim < len(size):
+        return _raise("sum_to_size: target rank above input")
+    while a.ndim > len(size):
+        a = a.sum(axis=0)
+    dims = []
+    for i, s in enumerate(size):
+        s = int(s)
+        if a.shape[i] == s:
+            continue
+        if s == 1:
+            dims.append(i)
+        else:
+            return _raise("sum_to_size: incompatible dim")
+    if dims:
+        a = a.sum(axis=tuple(dims), keepdims=True)
+    return a
+
+
+def _equal(a, b):
+    # aten.equal: whole-tensor equality -> python bool.
+    a, b = _mx(a), _mx(b)
+    return bool(np.array(mx.array_equal(a, b)))
 
 def _erfinv(a):
     # Winitzki seed (a=0.147) + 4 Newton steps on erf(x)-y. Newton uses
@@ -2346,6 +2410,17 @@ _FUNC_SPECS = {
     "unsqueeze": lambda a, d: mx.expand_dims(a, axis=d),
     "squeeze": lambda a, d=None: mx.squeeze(a, axis=d) if d is not None else mx.squeeze(a),
     "expand": _expand, "expand_as": lambda a, o: mx.broadcast_to(a, o.shape),
+    # PT-AL-j: view/copy + equality helpers — broadcast_to (expand's
+    # alias at the aten level), sum_to_size (autograd's shape-restore
+    # reduction), as_strided_copy (gather-materialized, overlapping
+    # strides defer), equal (whole-tensor predicate -> bool)
+    "broadcast_to": lambda a, *s: mx.broadcast_to(
+        _mx(a),
+        tuple(s[0]) if len(s) == 1 and isinstance(s[0], (list, tuple))
+        else tuple(int(x) for x in s)),
+    "sum_to_size": _sum_to_size,
+    "as_strided_copy": _as_strided,
+    "equal": _equal,
     "cat": _cat_impl,
     "concat": _cat_impl,
     "stack": lambda t, dim=0: mx.stack([_mx(x) for x in t], axis=dim),
