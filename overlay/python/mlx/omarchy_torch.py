@@ -650,38 +650,46 @@ def _lu_unpack(LU, pivots):
     return mx.array(P, dtype=LU.dtype), L, U
 
 
-def _apply_pivots(b, piv, reverse=False):
-    # Apply sequential 1-based LAPACK row swaps to b's last-2-d rows;
-    # reverse walks them back-to-front (inverse permutation).
-    bp = np.asarray(_mx(b)).copy()
-    rng = range(len(piv) - 1, -1, -1) if reverse else range(len(piv))
+def _pivot_perm(pn, m, reverse=False):
+    # Compose sequential 1-based LAPACK row swaps into a gather index:
+    # perm[i] is the source row landing at position i. reverse composes
+    # the swaps back-to-front (the inverse permutation).
+    perm = np.arange(m)
+    rng = range(len(pn) - 1, -1, -1) if reverse else range(len(pn))
     for i in rng:
-        pi = int(piv[i]) - 1
-        bp[[i, pi]] = bp[[pi, i]]
-    return mx.array(bp)
+        pi = int(pn[i]) - 1
+        perm[i], perm[pi] = perm[pi], perm[i]
+    return perm
 
 
 def _lu_solve_impl(LU, piv, B, adjoint=False):
     # A = P L U (pivots 1-based, sequential swaps); solves A X = B, or
-    # A^T X = B when adjoint — forward through the factor order.
+    # A^T X = B when adjoint. The pivot application is a device gather —
+    # the RHS never leaves the device.
     LU, B, piv = _mx(LU), _mx(B), _mx(piv)
-    if LU.ndim > 2 or B.ndim > 2:
-        fb = B.reshape(-1, *B.shape[-2:])
-        fl = LU.reshape(-1, *LU.shape[-2:])
-        fp = piv.reshape(-1, piv.shape[-1])
-        out = [_lu_solve_impl(fl[i], fp[i], fb[i], adjoint)
-               for i in range(fb.shape[0])]
-        return mx.stack(out).reshape(B.shape)
-    L = mx.tril(LU, k=-1) + mx.eye(LU.shape[-2], dtype=LU.dtype)
+    m = LU.shape[-2]
+    L = mx.tril(LU, k=-1) + mx.eye(m, dtype=LU.dtype)
     U = mx.triu(LU)
-    pn = np.asarray(piv)
+    pn = np.asarray(piv).reshape(-1, piv.shape[-1])
+    lead = B.shape[:-2]
+    P = int(np.prod(lead)) if lead else 1
+    perm = np.stack([_pivot_perm(pn[min(i, pn.shape[0] - 1)], m,
+                                 reverse=adjoint)
+                     for i in range(P)])
+    permx = mx.array(perm.reshape(P, m))
+
+    def apply_perm(b):
+        b2 = b.reshape(P, m, b.shape[-1])
+        idx = mx.broadcast_to(permx[..., None], b2.shape)
+        return mx.take_along_axis(b2, idx, axis=1).reshape(b.shape)
+
     if adjoint:
         # A^T = U^T L^T P^T -> y = U^-T B, z = L^-T y, X = P z
         y = mx.linalg.solve_triangular(U.mT, B, upper=False)
         z = mx.linalg.solve_triangular(L.mT, y, upper=True)
-        return _apply_pivots(z, pn, reverse=True)
+        return apply_perm(z)
     # P L U X = B -> b' = P^-1 B (forward swaps), y = L^-1 b', X = U^-1 y
-    Bp = _apply_pivots(B, pn)
+    Bp = apply_perm(B)
     y = mx.linalg.solve_triangular(L, Bp, upper=False)
     return mx.linalg.solve_triangular(U, y, upper=True)
 
@@ -694,14 +702,13 @@ def _lu_factor_ex(a, pivot=True, check_errors=False):
     a = _mx(a)
     lu_, piv = mx.linalg.lu_factor(a)
     piv = piv.astype(mx.int32) + 1
-    diag = np.abs(np.array(mx.diagonal(lu_, axis1=-2, axis2=-1)))
-    info = np.zeros(lu_.shape[:-2], dtype=np.int32)
-    for bidx in np.ndindex(diag.shape[:-1] or (1,)):
-        row = diag if a.ndim == 2 else diag[bidx]
-        z = np.flatnonzero(row == 0)
-        if z.size:
-            info[bidx if a.ndim > 2 else ()] = int(z[0]) + 1
-    info = mx.array(info)
+    diag = mx.abs(mx.diagonal(lu_, axis1=-2, axis2=-1))
+    has = (diag == 0).astype(mx.int32)
+    # argmax gives the first True; anyz gates so a clean row reports 0
+    info = (mx.argmax(has, axis=-1) + 1).astype(mx.int32) *         mx.max(has, axis=-1)
+    if check_errors and int(mx.max(info).item()) > 0:
+        # aten raises "U is singular"; defer so upstream produces it
+        return _raise("lu_factor_ex singular")
     return lu_, piv, info
 
 
@@ -5067,7 +5074,8 @@ _FUNC_SPECS = {
     "_lu_with_info": _lu_factor_ex,
     "lu_unpack": _lu_unpack,
     "lu_solve": lambda b, LU, pivots: _lu_solve_impl(LU, pivots, b),
-    "linalg_lu_factor": lambda a, pivot=True: _lu_factor_ex(a, pivot)[:2],
+    "linalg_lu_factor": lambda a, pivot=True:
+        _lu_factor_ex(a, pivot, True)[:2],
     "linalg_lu_factor_ex": _lu_factor_ex,
     "linalg_lu_solve": lambda LU, pivots, B, left=True, adjoint=False:
         _lu_solve_impl(LU, pivots, B, adjoint) if left else
