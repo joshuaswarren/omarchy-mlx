@@ -139,7 +139,11 @@ class Router(nn.Module):
         self.e_score_correction_bias = mx.zeros((args.num_experts,), dtype=mx.float32)
 
     def __call__(self, x):
-        logits = x.astype(mx.float32) @ self.weight.astype(x.dtype).astype(mx.float32).T
+        src = getattr(self, "_w32_src", None)
+        if src is None or src[0] is not self.weight or src[1] != x.dtype:
+            object.__setattr__(self, "_w32_src", (self.weight, x.dtype))
+            object.__setattr__(self, "_w32", self.weight.astype(x.dtype).astype(mx.float32))
+        logits = x.astype(mx.float32) @ self._w32.T
         scores = mx.sigmoid(logits)
         # The bias only steers the expert choice; the weights use the raw scores.
         choice = scores + self.e_score_correction_bias
