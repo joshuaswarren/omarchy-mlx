@@ -4171,7 +4171,6 @@ _FUNC_SPECS = {
     "split": lambda a, ss, dim=0: _split_even(a, ss, dim) if isinstance(ss, int) else _split_sizes(a, ss, dim),
     "split_with_sizes": lambda a, ss, dim=0: _split_sizes(a, ss, dim),
     "chunk": _chunk, "unbind": lambda a, dim=0: _unbind(a, dim),
-        "combinations": _combinations,
     "complex": _complex,
     # PT-AL-ab: shape-op extras — block-diagonal concat, group channel
     # interleave, per-index gather repeats, and the copy spellings that
