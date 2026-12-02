@@ -2091,7 +2091,7 @@ _FUNC_SPECS = {
     "sqrt": mx.sqrt, "rsqrt": mx.rsqrt, "exp": mx.exp, "log": mx.log,
     # basic math ops used in normalization chains, PT-AL-e
     "reciprocal": mx.reciprocal, "frac": _frac,
-    "reciprocal_": mx.reciprocal, "frac_": _frac,
+    "reciprocal_": mx.reciprocal, "frac_": _frac, "rsqrt_": mx.rsqrt,
     "sigmoid": mx.sigmoid, "tanh": mx.tanh, "erf": mx.erf,
     "transpose": lambda a, d0, d1: mx.transpose(a, axes=_perm_swap(a, d0, d1)),
     "t": lambda a: mx.transpose(a), "permute": lambda a, *d: mx.transpose(a, axes=tuple(d[0]) if len(d) == 1 else tuple(d)),
