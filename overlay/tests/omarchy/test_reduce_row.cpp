@@ -34,8 +34,10 @@
 #include <vector>
 
 #include "mlx/backend/gpu/device_info.h"
+#include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
+#include "mlx/backend/omarchy/trace.h"
 #include "mlx/ops.h"
 #include "mlx/stream.h"
 
@@ -445,5 +447,68 @@ TEST_CASE("row reduce: two-phase multi-workgroup chunked sum accuracy, slices, a
     data[39999] = -inf;
     array x_both = astype(array(data.data(), Shape{width}, float32), bfloat16, stream);
     CHECK(std::isnan(run(x_both, {0}, 0, true, stream)[0]));
+  }
+}
+
+// #1469 split rows longer than 16384 into ReduceRowChunk + ReduceRowCombine
+// so a long row spreads over many workgroups instead of one (a 1 GiB bf16
+// scalar sum ran on one core at ~1.9 GB/s). The accuracy cases above pass on
+// the single-workgroup kernel too, so they cannot see the split route stop
+// engaging. Pin the route itself: 16384 elements keep one ReduceRow dispatch,
+// 16385 and longer take exactly the two-phase pair, for every float dtype.
+TEST_CASE("row reduce: rows over 16384 take the two-phase chunk route, shorter rows one dispatch") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  unsetenv("MLX_OMARCHY_ROW_REDUCE");
+  std::vector<Dtype> dtypes = {float32, bfloat16};
+  if (float16_available()) {
+    dtypes.push_back(float16);
+  }
+  auto kernel_for = [](Dtype dtype, omarchy::ComputeKernel f32,
+                       omarchy::ComputeKernel f16, omarchy::ComputeKernel bf16) {
+    return static_cast<int64_t>(
+        dtype == float32 ? f32 : dtype == float16 ? f16 : bf16);
+  };
+  struct Shape2 {
+    int rows;
+    int width;
+    bool chunked;
+  };
+  const Shape2 shapes[] = {
+      {1, 16384, false}, {3, 16384, false}, {1, 16385, true},
+      {3, 16385, true},  {2, 70001, true},
+  };
+  for (Dtype dtype : dtypes) {
+    for (const auto& s : shapes) {
+      CAPTURE(static_cast<int>(dtype.val()));
+      CAPTURE(s.rows);
+      CAPTURE(s.width);
+      std::vector<float> data =
+          make_values(static_cast<size_t>(s.rows) * s.width, 1469u + s.width);
+      array x = astype(array(data.data(), Shape{s.rows, s.width}, float32), dtype, stream);
+      x.eval();
+      auto& encoder = omarchy::get_command_encoder(stream);
+      encoder.synchronize();
+      auto& counters = omarchy::trace::counters();
+      const uint64_t before = counters.vk_compute_dispatches.load();
+      array r = sum(x, {1}, false, stream);
+      r.eval();
+      encoder.synchronize();
+      const uint64_t launched = counters.vk_compute_dispatches.load() - before;
+      const int64_t kid = counters.last_dispatched_kernel.load();
+      if (s.chunked) {
+        CHECK_EQ(launched, 2u);
+        CHECK_EQ(kid, kernel_for(dtype, omarchy::ComputeKernel::ReduceRowCombineF32,
+                                 omarchy::ComputeKernel::ReduceRowCombineF16,
+                                 omarchy::ComputeKernel::ReduceRowCombineBF16));
+      } else {
+        CHECK_EQ(launched, 1u);
+        CHECK_EQ(kid, kernel_for(dtype, omarchy::ComputeKernel::ReduceRowF32,
+                                 omarchy::ComputeKernel::ReduceRowF16,
+                                 omarchy::ComputeKernel::ReduceRowBF16));
+      }
+    }
   }
 }
