@@ -4389,7 +4389,6 @@ void dispatch_gather_qmm(
     const char* fp4_lut_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
     const bool use_fp4_lut = out.dtype() == bfloat16 && bits == 4 &&
         (fp4_lut_env == nullptr || fp4_lut_env[0] != '0') &&
-        fp_caps.shader_float16 &&
         fp_caps.max_compute_shared_memory_size >= kGatherQmmFp4LutSharedBytes;
     if (use_fp4_lut) {
       omarchy::capsim::require_backed(
@@ -4397,10 +4396,9 @@ void dispatch_gather_qmm(
           fp_caps,
           true,
           "GatherQmmFp4WordBF16",
-          "shader_float16+shared_memory>=2048",
-          fp_hw.shader_float16 &&
-              fp_hw.max_compute_shared_memory_size >=
-                  kGatherQmmFp4LutSharedBytes);
+          "shared_memory>=2048",
+          fp_hw.max_compute_shared_memory_size >=
+              kGatherQmmFp4LutSharedBytes);
     }
     const omarchy::ComputeKernel fp_word_kernel =
         out.dtype() == float32   ? omarchy::ComputeKernel::GatherQmmFpWordF32

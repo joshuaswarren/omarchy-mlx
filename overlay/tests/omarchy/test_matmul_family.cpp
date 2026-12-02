@@ -7928,7 +7928,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
         omarchy::gather_qmm_sub_fp_default_part(caps.device_name) &&
         omarchy::device(0).compute().binding_limit() >= 7;
   }
-  const bool has_fp4_lut = has_direct_word && caps.shader_float16 &&
+  const bool has_fp4_lut = has_direct_word &&
       caps.max_compute_shared_memory_size >= 2048u;
   std::mt19937 gen(93);
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
@@ -8105,6 +8105,13 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
         CHECK_EQ(
             omarchy::trace::counters().last_dispatched_kernel.load(),
             static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmFpWordBF16));
+      }
+      // GatherQmmFp4WordBF16 preserves GatherQmmFpWordBF16's exact float32 FMA
+      // and subgroupAdd order bit for bit.
+      std::vector<float> legacy_vals = readback_f32(stream, out_legacy);
+      REQUIRE_EQ(legacy_vals.size(), got.size());
+      for (size_t i = 0; i < got.size(); ++i) {
+        CHECK_EQ(got[i], legacy_vals[i]);
       }
       unsetenv("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
 

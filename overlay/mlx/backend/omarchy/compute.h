@@ -1644,7 +1644,7 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4WordSubgroupBatch4W1BF16,
   QmmVecQ4WordSubgroupBatch8W1BF16,
   // Dedicated 4-bit (nvfp4/mxfp4) bf16 word-per-lane FP gather decode with
-  // 2 KiB shared FP4/scale LUTs and packed f16vec2 dot product
+  // 2 KiB shared FP4/scale LUTs and bit-exact float32 FMA order
   // (shaders/gather_qmm_fp4_word.comp). Appended to keep profile ids stable.
   GatherQmmFp4WordBF16,
   Count,
