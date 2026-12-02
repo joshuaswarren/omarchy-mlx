@@ -8950,27 +8950,33 @@ Affine5Case make_affine5_case(
   for (size_t i = 0; i < x_f.size(); ++i) {
     x_f[i] = static_cast<float>((static_cast<int>((i * 29 + 7) % 19) - 9)) * 0.08f;
   }
-  std::vector<float> w_h(static_cast<size_t>(experts) * n * k);
+  // One extra leading expert is quantized and sliced off, so the weight,
+  // scale and bias views the routes see start at a nonzero offset. The
+  // per-group amplitude gives every group its own scale and bias.
+  const int stored = experts + 1;
+  std::vector<float> w_h(static_cast<size_t>(stored) * n * k);
   for (size_t i = 0; i < w_h.size(); ++i) {
-    w_h[i] = static_cast<float>((static_cast<int>((i * 37 + 13) % 23) - 11)) * 0.07f;
+    w_h[i] = static_cast<float>((static_cast<int>((i * 37 + 13) % 23) - 11)) * 0.07f *
+        static_cast<float>(1 + (i / group_size) % 5);
   }
   array x = astype(array(x_f.data(), Shape{rows, 1, k}, float32), bfloat16, stream);
-  array w_bf = astype(array(w_h.data(), Shape{experts, n, k}, float32), bfloat16, stream);
-  auto parts = quantize(w_bf, group_size, 5, "affine", std::nullopt, stream);
-  REQUIRE_EQ(parts.size(), 3u);
-  REQUIRE_EQ(parts[1].dtype(), bfloat16);
+  array w_bf = astype(array(w_h.data(), Shape{stored, n, k}, float32), bfloat16, stream);
+  auto full = quantize(w_bf, group_size, 5, "affine", std::nullopt, stream);
+  REQUIRE_EQ(full.size(), 3u);
+  REQUIRE_EQ(full[1].dtype(), bfloat16);
   array rhs(rhs_h.data(), Shape{rows}, uint32);
-  eval({x, parts[0], parts[1], parts[2], rhs});
+  eval({x, full[0], full[1], full[2], rhs});
   omarchy::get_command_encoder(stream).synchronize();
 
-  std::vector<float> scales_h = readback_f32(stream, parts[1]);
-  std::vector<float> biases_h = readback_f32(stream, parts[2]);
-  const uint32_t* words = parts[0].data<uint32_t>();
+  std::vector<float> scales_h = readback_f32(stream, full[1]);
+  std::vector<float> biases_h = readback_f32(stream, full[2]);
+  const uint32_t* words = full[0].data<uint32_t>();
   const size_t words_per_row = static_cast<size_t>(k) * 5 / 32;
   const size_t groups_per_row = static_cast<size_t>(k / group_size);
+  const size_t skipped_rows = static_cast<size_t>(n);
   std::vector<float> w_f32(static_cast<size_t>(experts) * n * k);
   for (size_t row = 0; row < static_cast<size_t>(experts) * n; ++row) {
-    const uint32_t* w_row = words + row * words_per_row;
+    const uint32_t* w_row = words + (row + skipped_rows) * words_per_row;
     for (int kk = 0; kk < k; ++kk) {
       uint32_t bit = static_cast<uint32_t>(kk) * 5u;
       uint32_t shift = bit & 31u;
@@ -8978,10 +8984,15 @@ Affine5Case make_affine5_case(
       if (shift > 27u) {
         q |= w_row[(bit >> 5u) + 1u] << (32u - shift);
       }
-      size_t g = row * groups_per_row + static_cast<size_t>(kk / group_size);
+      size_t g = (row + skipped_rows) * groups_per_row + static_cast<size_t>(kk / group_size);
       w_f32[row * k + kk] = scales_h[g] * static_cast<float>(q & 31u) + biases_h[g];
     }
   }
+  std::vector<array> parts;
+  for (const array& part : full) {
+    parts.push_back(slice(part, Shape{1, 0, 0}, part.shape(), stream));
+  }
+  eval(parts);
   return Affine5Case{
       x, parts, rhs, readback_f32(stream, x), std::move(w_f32), std::move(rhs_h),
       rows, experts, n, k};
