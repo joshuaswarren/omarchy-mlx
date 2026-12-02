@@ -59,6 +59,7 @@ constexpr const char* kM3ProG15S = "m3-pro-g15s";
 constexpr const char* kM3MaxG15C = "m3-max-g15c";
 constexpr const char* kRadvPin32 = "radv-rdna-subgroup64-pin32";
 constexpr const char* kRdna4Radv = "rdna4-radv-coopmat16";
+constexpr const char* kM5G17C = "m5-g17c";
 
 std::string g_profile;
 
@@ -340,6 +341,8 @@ TEST_CASE("capability report is stamped with the active profile") {
   } else if (profile_is(kRdna4Radv)) {
     CHECK(c.device_name ==
         std::string("AMD Radeon RX 9070 (RADV GFX1201)"));
+  } else if (profile_is(kM5G17C)) {
+    CHECK(c.device_name == std::string("Apple M5 Max (G17C B1)"));
   } else {
     CHECK(h.device_name == c.device_name);
   }
@@ -447,6 +450,28 @@ TEST_CASE("capability report is stamped with the active profile") {
     // The wave64 admission clause the dispatch gate reads
     // (subgroup_size == 64 || subgroup_size_64_admitted).
     CHECK_EQ(c.subgroup_size == 64u || c.subgroup_size_64_admitted, true);
+    CHECK(omarchy::cooperative_matrix_advertises(
+        c.cooperative_matrix_shapes,
+        omarchy::qmm_prefill_coopmat_shape_f16x16()));
+    CHECK_EQ(
+        omarchy::cooperative_matrix_advertises(
+            c.cooperative_matrix_shapes,
+            omarchy::qmm_prefill_coopmat16_bf16_shape()),
+        h.cooperative_matrix_bf16);
+    CHECK(c.cooperative_matrix_bf16 == h.cooperative_matrix_bf16);
+  } else if (profile_is(kM5G17C)) {
+    // AGX3C-class part: native-32 subgroup, full op mask, the G17C B1
+    // device name, and the 16x16x16 fp16 coopmat shape with its bf16
+    // twin where the hardware backs the bf16 extension. The profile
+    // keeps the fp32 8x8x8 claim off the list.
+    CHECK_EQ(c.subgroup_size, 32u);
+    CHECK_FALSE(c.cooperative_matrix_f32_8);
+    CHECK_EQ(c.device_name, "Apple M5 Max (G17C B1)");
+    CHECK((c.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+          0);
+    CHECK((c.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0);
+    CHECK((c.subgroup_operations &
+           VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) != 0);
     CHECK(omarchy::cooperative_matrix_advertises(
         c.cooperative_matrix_shapes,
         omarchy::qmm_prefill_coopmat_shape_f16x16()));
@@ -1114,7 +1139,8 @@ TEST_CASE("bf16 decode sdpa arm routes per the workgroup and shared-memory gate"
   const size_t shared_needed = (width + 7168 + 256) * sizeof(float);
   const bool arm_ready = c.max_compute_work_group_invocations >= 256u &&
       c.max_compute_work_group_size[0] >= 256u &&
-      c.max_compute_shared_memory_size >= shared_needed;
+      c.max_compute_shared_memory_size >= shared_needed &&
+      omarchy::sdpa_decode_bf16_fused_part(c.device_name);
   setenv("MLX_OMARCHY_SDPA_DECODE_SPLIT", "0", 1);
   struct Leg {
     const char* label;
@@ -1689,7 +1715,7 @@ int main(int argc, char** argv) {
     for (const char* name : {kM1Fork, kM1Stock, kSubgroup64, kSmallSmem,
                              kNoCoopmat, kG13Legacy, kWorkgroup256,
                              kWorkgroup128, kM3G15G, kM3ProG15S, kM3MaxG15C,
-                             kNvidiaC16, kRadvPin32, kRdna4Radv}) {
+                             kNvidiaC16, kRadvPin32, kRdna4Radv, kM5G17C}) {
       if (omarchy::capsim::find(name) == nullptr) {
         std::cerr << "unit: profile missing from registry: " << name
                   << "\n";
