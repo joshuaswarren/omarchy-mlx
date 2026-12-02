@@ -153,6 +153,86 @@ def _ln_backward(gout, x, normalized_shape, mean, rstd, weight, bias, output_mas
             db if (bias is not None and mask[2]) else z)
 
 
+def _bn(x, weight, bias, rm, rv, training, momentum, eps, name,
+        functional=False):
+    # aten batch-norm core. Training normalizes with the batch's biased
+    # var and returns save_mean/save_invstd; eval normalizes with the
+    # running stats and saves EMPTY tensors. Running-stat updates
+    # (rm=(1-m)*rm+m*mu, rv=(1-m)*rv+m*unbiased_var) mutate the args on
+    # the non-functional overloads, which a value-only lowering cannot
+    # express — those defer when training touches running stats. The
+    # *_functional overloads return the updated stats and lower fully.
+    x = _mx(x)
+    if x.ndim < 2:
+        return _raise(f"{name}: input must have a channel dim")
+    C = x.shape[1]
+    sh = (1, C) + (1,) * (x.ndim - 2)
+    axes = (0,) + tuple(range(2, x.ndim))
+    w = _mx(weight) if weight is not None else None
+    b = _mx(bias) if bias is not None else None
+    empty = mx.zeros((0,), x.dtype)
+
+    def norm(mu, istd):
+        out = (x - mu) * istd
+        if w is not None:
+            out = out * w.reshape(sh)
+        if b is not None:
+            out = out + b.reshape(sh)
+        return out
+
+    if training:
+        mu = mx.mean(x, axis=axes, keepdims=True)
+        var = mx.mean((x - mu) ** 2, axis=axes, keepdims=True)
+        istd = 1.0 / mx.sqrt(var + eps)
+        out = norm(mu, istd)
+        save_mean, save_istd = mu.reshape((C,)), istd.reshape((C,))
+        if functional or rm is not None or rv is not None:
+            n = x.size // C
+            var_u = var.reshape((C,)) * (n / (n - 1.0)) if n > 1 \
+                else mx.full((C,), float("nan"), x.dtype)
+            if not functional:
+                # the update is an arg mutation we cannot express
+                return _raise(f"{name}: training updates running stats")
+            rm0, rv0 = _mx(rm), _mx(rv)
+            return (out, save_mean, save_istd,
+                    (1 - momentum) * rm0 + momentum * save_mean,
+                    (1 - momentum) * rv0 + momentum * var_u)
+        return (out, save_mean, save_istd)
+    if rm is None or rv is None:
+        return _raise(f"{name}: running stats required in eval mode")
+    rm0, rv0 = _mx(rm), _mx(rv)
+    istd = 1.0 / mx.sqrt(rv0.reshape(sh) + eps)
+    out = norm(rm0.reshape(sh), istd)
+    if functional:
+        return (out, empty, empty, rm0, rv0)
+    return (out, empty, empty)
+
+
+def _bn_update_functional(x, weight, bias, rm, rv, momentum, eps):
+    # aten._batch_norm_with_update_functional: always trains, returns
+    # (out, save_mean, save_invstd, reserve, running_mean_out,
+    # running_var_out) — reserve is an empty tensor.
+    out, sm, si, rm_o, rv_o = _bn(x, weight, bias, rm, rv, True,
+                                  momentum, eps,
+                                  "aten._batch_norm_with_update_functional",
+                                  functional=True)
+    return (out, sm, si, mx.zeros((0,), mx.uint8), rm_o, rv_o)
+
+
+def _bn_out_only(x, weight, bias, rm, rv, training, momentum, eps,
+                 cudnn_enabled=True):
+    # aten.batch_norm: same contract as native_batch_norm but returns
+    # only the normalized tensor.
+    return _bn(x, weight, bias, rm, rv, training, momentum, eps,
+               "aten.batch_norm")[0]
+
+
+def _bn_legit_no_stats(x, weight, bias, training, momentum, eps):
+    # aten._native_batch_norm_legit.no_stats: no running-stat args.
+    return _bn(x, weight, bias, None, None, training, momentum, eps,
+               "aten._native_batch_norm_legit.no_stats")
+
+
 
 def _pool_windows(x, k, s, p, d, ceil_mode, name, pad_val=0.0,
                   out_override=None):
@@ -3670,6 +3750,23 @@ _FUNC_SPECS = {
     "max_pool3d_with_indices": lambda a, k, s=None, p=None, d=None,
         ceil_mode=False: _max_pool_idx(a, k, s, p, d, ceil_mode,
                                        "aten.max_pool3d_with_indices"),
+
+    # PT-AL-u: batch-norm family. The functional overloads lower fully;
+    # the mutating ones defer when training would update running stats.
+    "native_batch_norm": lambda a, w, b, rm, rv, training, momentum, eps:
+        _bn(a, w, b, rm, rv, training, momentum, eps,
+            "aten.native_batch_norm"),
+    "_native_batch_norm_legit": lambda a, w, b, rm, rv, training,
+        momentum, eps: _bn(a, w, b, rm, rv, training, momentum, eps,
+                           "aten._native_batch_norm_legit"),
+    "_native_batch_norm_legit_functional":
+        lambda a, w, b, rm, rv, training, momentum, eps:
+            _bn(a, w, b, rm, rv, training, momentum, eps,
+                "aten._native_batch_norm_legit_functional",
+                functional=True),
+    "_native_batch_norm_legit.no_stats": _bn_legit_no_stats,
+    "_batch_norm_with_update_functional": _bn_update_functional,
+    "batch_norm": _bn_out_only,
     "unfold": _unfold,
     "fold": _fold,
     "dropout": lambda a, p=0.5, training=False, *k: a,

@@ -3521,6 +3521,152 @@ class TestHistogramFamily(unittest.TestCase):
                           m, mx.array(full.numpy()),
                           mx.array(np.array([1.0, 2.0])))
 
+    def test_batch_norm_family_parity(self):
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(31)
+
+        def to_t(v):
+            return torch.from_numpy(np.array(v))
+
+        def eq(got, ref, name, tol=1e-4):
+            g = to_t(got)
+            self.assertTrue(torch.allclose(g, ref.resolve_conj()
+                                         if ref.is_conj() else ref,
+                                         atol=tol), (name, g, ref))
+
+        x = torch.randn(4, 5) + 1j * torch.randn(4, 5)
+        xm = mx.array(x.numpy())
+        xr = torch.randn(4, 5)
+        xrm = mx.array(xr.numpy())
+
+        # direct r/i variants across dims, s, and norms
+        for name, tfn, inp in (
+                ("fft_rfft2", torch.fft.rfft2, xr),
+                ("fft_irfft2", torch.fft.irfft2, x),
+                ("fft_rfftn", torch.fft.rfftn, xr),
+                ("fft_irfftn", torch.fft.irfftn, x)):
+            im = mx.array(inp.numpy())
+            eq(ATEN_TABLE[name](im), tfn(inp), name)
+            for norm in ("forward", "ortho"):
+                eq(ATEN_TABLE[name](im, None, None, norm),
+                   tfn(inp, norm=norm), f"{name}/{norm}")
+        # explicit s on the n-dim forms
+        eq(ATEN_TABLE["fft_rfftn"](xrm, [4, 8], None, None),
+           torch.fft.rfftn(xr, s=(4, 8)), "rfftn s")
+        eq(ATEN_TABLE["fft_irfftn"](xm, [4, 7], None, None),
+           torch.fft.irfftn(x, s=(4, 7)), "irfftn s")
+
+        # 1-D Hermitian pair: default n=2*(m-1), explicit n, norms
+        h = torch.randn(8) + 0j
+        hm = mx.array(h.numpy())
+        eq(ATEN_TABLE["fft_hfft"](hm), torch.fft.hfft(h), "hfft")
+        eq(ATEN_TABLE["fft_hfft"](hm, 12), torch.fft.hfft(h, 12), "hfft n")
+        eq(ATEN_TABLE["fft_hfft"](hm, None, -1, "forward"),
+           torch.fft.hfft(h, norm="forward"), "hfft fwd")
+        eq(ATEN_TABLE["fft_ihfft"](xrm), torch.fft.ihfft(xr), "ihfft")
+        eq(ATEN_TABLE["fft_ihfft"](mx.array(xr[0].numpy())),
+           torch.fft.ihfft(xr[0]), "ihfft 1d")
+        eq(ATEN_TABLE["fft_ihfft"](mx.array(xr[0].numpy()), None, -1,
+                                   "forward"),
+           torch.fft.ihfft(xr[0], norm="forward"), "ihfft fwd")
+
+        # 2/N-dim Hermitian pair
+        for name, tfn in (("fft_hfft2", torch.fft.hfft2),
+                          ("fft_hfftn", torch.fft.hfftn),
+                          ("fft_ihfft2", torch.fft.ihfft2),
+                          ("fft_ihfftn", torch.fft.ihfftn)):
+            inp = xm if name[4] == 'h' else xrm
+            tin = x if name[4] == 'h' else xr
+            eq(ATEN_TABLE[name](im if False else inp), tfn(tin), name)
+            eq(ATEN_TABLE[name](inp, None, None, "forward"),
+               tfn(tin, norm="forward"), f"{name} fwd")
+        eq(ATEN_TABLE["fft_hfftn"](xm, [4, 9], None, None),
+           torch.fft.hfftn(x, s=(4, 9)), "hfftn s")
+
+        # freq helpers
+        for name, tfn in (("fft_fftfreq", torch.fft.fftfreq),
+                          ("fft_rfftfreq", torch.fft.rfftfreq)):
+            got = to_t(ATEN_TABLE[name](8, 0.5))
+            ref = tfn(8, d=0.5)
+            self.assertTrue(torch.allclose(got, ref), (name, got, ref))
+
+        # deferral: unknown norm
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["fft_hfft"](hm, None, -1, "weird")
+        torch.manual_seed(13)
+        x = torch.randn(2, 3, 4, 4)
+        w = torch.randn(3); b = torch.randn(3)
+        rm = torch.full((3,), 2.0); rv = torch.full((3,), 4.0)
+        M = lambda t: mx.array(t.numpy())
+        # eval mode: normalize by running stats, empty saves
+        g = ATEN_TABLE["native_batch_norm"](
+            M(x), M(w), M(b), M(rm), M(rv), False, 0.1, 1e-5)
+        r = torch.ops.aten.native_batch_norm(x, w, b, rm.clone(),
+                                             rv.clone(), False, 0.1, 1e-5)
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(g[0])), r[0], atol=1e-6), (g[0], r[0]))
+        self.assertEqual(np.array(g[1]).shape, (0,))
+        self.assertEqual(np.array(g[2]).shape, (0,))
+        # training with no stats: batch stats + biased var, real saves
+        g = ATEN_TABLE["native_batch_norm"](
+            M(x), M(w), M(b), None, None, True, 0.1, 1e-5)
+        r = torch.ops.aten.native_batch_norm(x, w, b, None, None,
+                                             True, 0.1, 1e-5)
+        for i in range(3):
+            self.assertTrue(torch.allclose(
+                torch.from_numpy(np.array(g[i])), r[i], atol=1e-6),
+                (i, g[i], r[i]))
+        # training with running stats defers: the mutation cannot be
+        # expressed by a value-only lowering
+        for key in ("native_batch_norm", "_native_batch_norm_legit",
+                    "batch_norm"):
+            args = (M(x), M(w), M(b), M(rm), M(rv), True, 0.1, 1e-5)
+            if key == "batch_norm":
+                args = args + (True,)
+            with self.assertRaises(NotImplementedError, msg=key):
+                ATEN_TABLE[key](*args)
+        # eval without stats defers (torch errors)
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["native_batch_norm"](M(x), M(w), M(b), None, None,
+                                            False, 0.1, 1e-5)
+        # functional overloads return the updated stats
+        g = ATEN_TABLE["_native_batch_norm_legit_functional"](
+            M(x), M(w), M(b), M(rm), M(rv), True, 0.1, 1e-5)
+        r = torch.ops.aten._native_batch_norm_legit_functional(
+            x, w, b, rm.clone(), rv.clone(), True, 0.1, 1e-5)
+        for i in range(5):
+            self.assertTrue(torch.allclose(
+                torch.from_numpy(np.array(g[i])), r[i], atol=1e-6),
+                (i, np.array(g[i]), r[i]))
+        g = ATEN_TABLE["_batch_norm_with_update_functional"](
+            M(x), M(w), M(b), M(rm), M(rv), 0.1, 1e-5)
+        r = torch.ops.aten._batch_norm_with_update_functional(
+            x, w, b, rm.clone(), rv.clone(), 0.1, 1e-5)
+        for i in range(6):
+            self.assertTrue(torch.allclose(
+                torch.from_numpy(np.array(g[i])), r[i], atol=1e-6),
+                (i, np.array(g[i]), r[i]))
+        # no_stats + eval-only paths
+        g = ATEN_TABLE["_native_batch_norm_legit.no_stats"](
+            M(x), M(w), M(b), True, 0.1, 1e-5)
+        r = torch.ops.aten._native_batch_norm_legit.no_stats(
+            x, w, b, True, 0.1, 1e-5)
+        for i in range(3):
+            self.assertTrue(torch.allclose(
+                torch.from_numpy(np.array(g[i])), r[i], atol=1e-6),
+                (i, np.array(g[i]), r[i]))
+        g = ATEN_TABLE["batch_norm"](
+            M(x), M(w), M(b), M(rm), M(rv), False, 0.1, 1e-5, True)
+        r = torch.ops.aten.batch_norm(x, w, b, rm.clone(), rv.clone(),
+                                      False, 0.1, 1e-5, True)
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(g)), r, atol=1e-6), (g, r))
+
 
     def test_complex_elementwise_parity(self):
         """PT-AL-n: complex elementwise family — real/imag/conj/
