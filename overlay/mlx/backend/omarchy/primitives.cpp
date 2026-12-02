@@ -13962,21 +13962,96 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
       row_reduce_size *= input.shape(axes[index]);
     }
     if (row_suffix && row_reduce_size >= 256 &&
-        row_reduce_size <= (size_t(1) << 30) && out.size() > 0 &&
-        input.size() > 0) {
+        row_reduce_size <=
+            static_cast<size_t>(std::numeric_limits<uint32_t>::max() - 8u) &&
+        out.size() > 0 && input.size() > 0) {
       // The same float capability gate the general path applies below.
       require_float_input(operation_name, input, out, encoder);
       out.set_data(allocate_omarchy(out.nbytes()));
       uint32_t output_size = checked_u32(out.size(), operation_name, out);
+      uint32_t lhs_offset =
+          checked_item_offset(input, input.size(), operation_name, out);
+      uint32_t output_offset =
+          checked_item_offset(out, out.size(), operation_name, out);
+
+      // Two-phase multi-workgroup vectorized split reduction for long rows
+      // (reduce_row_chunk.comp + reduce_row_combine.comp). Without splitting,
+      // a scalar reduction (output_size == 1) over a 1 GiB bf16 buffer launches
+      // grid=(1, 1, 1) — one 256-thread workgroup on 1 GPU core (~1.9 GB/s).
+      // Chunk count depends only on row_reduce_size so an 8-aligned row keeps
+      // identical association alone, in a batch, and behind a slice offset.
+      constexpr uint32_t kRowReduceChunkTarget = 16384u;
+      constexpr uint32_t kRowReduceMaxChunks = 4096u;
+      constexpr uint64_t kRowReduceMaxScratchElems = 1ULL << 26;
+      uint32_t chunks = std::min<uint32_t>(
+          kRowReduceMaxChunks,
+          static_cast<uint32_t>(
+              (row_reduce_size + kRowReduceChunkTarget - 1) /
+              kRowReduceChunkTarget));
+      uint64_t total_partials = static_cast<uint64_t>(output_size) * chunks;
+      uint64_t max_index =
+          static_cast<uint64_t>(lhs_offset) + static_cast<uint64_t>(input.size());
+      if (chunks >= 2u && total_partials <= kRowReduceMaxScratchElems &&
+          max_index <=
+              static_cast<uint64_t>(std::numeric_limits<uint32_t>::max() - 8u)) {
+        array scratch(
+            Shape{static_cast<int>(total_partials)}, float32, nullptr, {});
+        scratch.set_data(allocate_omarchy(scratch.nbytes()));
+        encoder.add_temporary(scratch);
+
+        omarchy::ComputeParams chunk_params;
+        chunk_params.count = static_cast<uint32_t>(total_partials);
+        chunk_params.operation = 0u;
+        chunk_params.reduce_size = static_cast<uint32_t>(row_reduce_size);
+        chunk_params.output_size = output_size;
+        chunk_params.lhs_offset = lhs_offset;
+        chunk_params.output_offset = 0u;
+        chunk_params.matrix_n = chunks;
+        auto chunk_kernel = select_float_kernel(
+            out.dtype(),
+            omarchy::ComputeKernel::ReduceRowChunkF32,
+            omarchy::ComputeKernel::ReduceRowChunkF16,
+            omarchy::ComputeKernel::ReduceRowChunkBF16);
+        auto input_binding = binding(input);
+        std::array<omarchy::ComputeBinding, 3> chunk_bindings{
+            input_binding, binding(scratch), input_binding};
+        encoder.dispatch_compute(
+            chunk_kernel,
+            chunk_bindings,
+            chunk_params,
+            chunks,
+            std::min(output_size, omarchy::kMaxComputeGroupCountX),
+            1u);
+
+        omarchy::ComputeParams combine_params;
+        combine_params.count = output_size;
+        combine_params.operation = 0u;
+        combine_params.reduce_size = chunks;
+        combine_params.output_size = output_size;
+        combine_params.lhs_offset = 0u;
+        combine_params.output_offset = output_offset;
+        auto combine_kernel = select_float_kernel(
+            out.dtype(),
+            omarchy::ComputeKernel::ReduceRowCombineF32,
+            omarchy::ComputeKernel::ReduceRowCombineF16,
+            omarchy::ComputeKernel::ReduceRowCombineBF16);
+        std::array<omarchy::ComputeBinding, 2> combine_bindings{
+            binding(scratch), binding(out)};
+        encoder.dispatch_compute(
+            combine_kernel,
+            combine_bindings,
+            combine_params,
+            std::min(output_size, omarchy::kMaxComputeGroupCountX));
+        return;
+      }
+
       omarchy::ComputeParams params;
       params.count = output_size;
       params.operation = 0u;
       params.reduce_size = static_cast<uint32_t>(row_reduce_size);
       params.output_size = output_size;
-      params.lhs_offset =
-          checked_item_offset(input, input.size(), operation_name, out);
-      params.output_offset =
-          checked_item_offset(out, out.size(), operation_name, out);
+      params.lhs_offset = lhs_offset;
+      params.output_offset = output_offset;
       auto kernel = select_float_kernel(
           out.dtype(),
           omarchy::ComputeKernel::ReduceRowF32,

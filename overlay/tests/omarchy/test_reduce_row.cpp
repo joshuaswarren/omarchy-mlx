@@ -7,9 +7,14 @@
 //     inside a float32 accumulation bound, for float32, float16 and bfloat16
 //     storage, at the decode widths 8192, 2816 and 5120 and at batched rows;
 //   - Max and Min keep the serial route (bit-equal, signed-zero ties included);
-//   - repeating one input gives identical bytes, and a row gives the same
-//     bytes alone, inside a larger batch and behind a slice offset (the
-//     order is fixed by the shader, not by the dispatch);
+//   - repeating one input gives identical bytes; on the single-pass route
+//     (row <= 16384) a row gives the same bytes alone, inside a larger batch,
+//     and behind any slice offset, and on the two-phase chunked route
+//     (row > 16384) a row gives the same bytes across 16-byte-aligned starts
+//     (8 elements for fp16/bf16, 4 elements for fp32) and identical bytes on
+//     repeated runs at any fixed misaligned offset (misaligned starts peel
+//     leading elements to align 128-bit vector loads, which may change last
+//     bits within the float32 accumulation bound);
 //   - NaN poisons the sum wherever it sits in the row; infinities follow
 //     IEEE;
 //   - rows shorter than 256 keep the serial route.
@@ -315,4 +320,130 @@ TEST_CASE("row reduce: on by default, MLX_OMARCHY_ROW_REDUCE=0 restores the seri
   std::vector<float> small = make_values(static_cast<size_t>(4) * 255, 33u);
   array y = array(small.data(), Shape{1, 4, 255}, float32);
   CHECK(same_bytes(run_env(y, 0, nullptr), run_env(y, 0, "0")));
+}
+
+TEST_CASE("row reduce: two-phase multi-workgroup chunked sum accuracy, slices, and NaN/Inf") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  std::vector<Dtype> dtypes = {float32, bfloat16};
+  if (float16_available()) {
+    dtypes.push_back(float16);
+  }
+  const std::vector<Case> cases = {
+      {{16385}, 1},       // just over 1-chunk threshold, odd length
+      {{32768}, 1},       // exact 2 chunks, 1D scalar output
+      {{70001}, 1},       // odd length, 5 chunks, 1D scalar output
+      {{4, 32768}, 1},    // batched 2D multi-chunk
+      {{2, 3, 20003}, 1}, // batched 3D odd multi-chunk
+      {{262144}, 1},      // 16 chunks, 1D scalar output
+  };
+  for (Dtype dtype : dtypes) {
+    for (const auto& c : cases) {
+      size_t count = 1;
+      for (int d : c.shape) {
+        count *= d;
+      }
+      size_t row = 1;
+      for (int i = 0; i < c.naxes; ++i) {
+        row *= c.shape[c.shape.size() - 1 - i];
+      }
+      std::vector<int> axes;
+      for (int i = 0; i < c.naxes; ++i) {
+        axes.push_back(static_cast<int>(c.shape.size()) - c.naxes + i);
+      }
+      Shape shape(c.shape.begin(), c.shape.end());
+      array x = astype(
+          array(make_values(count, 101u + count).data(), shape, float32),
+          dtype,
+          stream);
+      array xf = astype(x, float32, stream);
+      xf.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const float* in = xf.data<float>();
+      std::vector<float> got = run(x, axes, 0, true, stream);
+      REQUIRE_EQ(got.size(), count / row);
+      for (size_t r = 0; r < got.size(); ++r) {
+        long double ref = 0.0L, mag = 0.0L;
+        for (size_t i = 0; i < row; ++i) {
+          ref += static_cast<long double>(in[r * row + i]);
+          mag += std::fabs(static_cast<long double>(in[r * row + i]));
+        }
+        double bound = 32.0 * 0x1p-24 * static_cast<double>(mag) +
+            storage_step(dtype) * std::fabs(static_cast<double>(ref));
+        double err = std::fabs(static_cast<double>(got[r]) - static_cast<double>(ref));
+        INFO("multiwg dtype=" << static_cast<int>(dtype.val()) << " row=" << row
+                              << " r=" << r << " ref=" << static_cast<double>(ref)
+                              << " got=" << got[r]);
+        CHECK(err <= bound);
+      }
+    }
+  }
+
+  // Unaligned slice offsets (leading & trailing scalar peel) in bf16 and f32:
+  // verifies both accuracy against float64 reference and exact repeat
+  // determinism at fixed misaligned starts (including off = 1, 3, 4, 7, 13
+  // across the 16-byte vector boundary).
+  for (Dtype dtype : {float32, bfloat16}) {
+    const int total = 40000;
+    std::vector<float> raw = make_values(total, 777u);
+    array base = astype(array(raw.data(), Shape{total}, float32), dtype, stream);
+    array base_f = astype(base, float32, stream);
+    base_f.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const float* in = base_f.data<float>();
+    for (int off : {1, 3, 4, 7, 13}) {
+      int end = total - off;
+      array sl = slice(base, {off}, {end}, stream);
+      std::vector<float> got = run(sl, {0}, 0, true, stream);
+      std::vector<float> got_repeat = run(sl, {0}, 0, true, stream);
+      REQUIRE_EQ(got.size(), 1u);
+      CHECK(same_bytes(got, got_repeat));
+      long double ref = 0.0L, mag = 0.0L;
+      for (int i = off; i < end; ++i) {
+        ref += static_cast<long double>(in[i]);
+        mag += std::fabs(static_cast<long double>(in[i]));
+      }
+      double bound = 32.0 * 0x1p-24 * static_cast<double>(mag) +
+          storage_step(dtype) * std::fabs(static_cast<double>(ref));
+      CHECK(std::fabs(static_cast<double>(got[0]) - static_cast<double>(ref)) <= bound);
+    }
+  }
+
+  // Determinism: 8-aligned long row gives identical bytes alone vs batched vs sliced.
+  {
+    const int width = 32768;
+    std::vector<float> data = make_values(static_cast<size_t>(4) * width, 555u);
+    array big = array(data.data(), Shape{4, width}, float32);
+    std::vector<float> batched = run(big, {1}, 0, true, stream);
+    array row2 = array(data.data() + static_cast<size_t>(2) * width, Shape{1, width}, float32);
+    std::vector<float> alone = run(row2, {1}, 0, true, stream);
+    CHECK_EQ(std::memcmp(&alone[0], &batched[2], sizeof(float)), 0);
+    array sliced = slice(big, {1, 0}, {4, width}, stream);
+    std::vector<float> from_slice = run(sliced, {1}, 0, true, stream);
+    for (size_t r = 0; r < 3; ++r) {
+      CHECK_EQ(std::memcmp(&from_slice[r], &batched[1 + r], sizeof(float)), 0);
+    }
+  }
+
+  // NaN / +Inf / -Inf across chunk boundaries.
+  {
+    const int width = 40000;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    for (int pos : {0, 7, 16383, 16384, 32768, width - 1}) {
+      std::vector<float> data = make_values(width, 91u);
+      data[pos] = nan;
+      array x = astype(array(data.data(), Shape{width}, float32), bfloat16, stream);
+      CHECK(std::isnan(run(x, {0}, 0, true, stream)[0]));
+    }
+    std::vector<float> data = make_values(width, 92u);
+    data[20000] = inf;
+    array x_inf = astype(array(data.data(), Shape{width}, float32), bfloat16, stream);
+    CHECK_EQ(run(x_inf, {0}, 0, true, stream)[0], inf);
+    data[39999] = -inf;
+    array x_both = astype(array(data.data(), Shape{width}, float32), bfloat16, stream);
+    CHECK(std::isnan(run(x_both, {0}, 0, true, stream)[0]));
+  }
 }
