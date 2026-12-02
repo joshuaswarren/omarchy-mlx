@@ -30,7 +30,6 @@ import time
 from pathlib import Path
 
 BENCH = Path(__file__).with_name("bench_decode.py")
-RESULT_PREFIX = '{"engine": "bench_decode"'
 
 
 def leg_plan(cycles):
@@ -45,13 +44,14 @@ def parse_leg(stdout):
     """Pull the bench_decode result line and the draft-accept count."""
     row = None
     for line in stdout.splitlines():
-        if line.startswith(RESULT_PREFIX):
-            row = json.loads(line)
-        elif line.startswith("mtp from_draft "):
-            # keep the plain line too; the JSON row carries the same value
-            pass
-        elif line.startswith("provenance"):
-            pass
+        if not line.startswith("{"):
+            continue
+        try:
+            cand = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(cand, dict) and cand.get("engine") == "bench_decode":
+            row = cand
     if row is None:
         raise ValueError("no bench_decode result line in leg output")
     return row
@@ -123,11 +123,17 @@ def self_test():
     # ABBA order, drift-symmetric
     assert leg_plan(1) == ["greedy", "mtp", "mtp", "greedy"]
     assert leg_plan(2)[:4] == leg_plan(2)[4:] == leg_plan(1)
-    # Parser picks the JSON line out of full bench output
+    # Parser picks the JSON line out of full bench output; the fixture is the
+    # real bench_decode.result_line (sort_keys output, engine not first)
+    import importlib.util
+    _bspec = importlib.util.spec_from_file_location("bench_decode", BENCH)
+    _bench = importlib.util.module_from_spec(_bspec)
+    _bspec.loader.exec_module(_bench)
     out = ("provenance wheel 0.32.2.dev0+abcdefg\n"
            "decode 5.22 tok/s over 63 tokens (64 requested, EOS suppressed)\n"
            "mtp from_draft 31\n"
-           + json.dumps(_fake_row(5.22, drafts=31)) + "\n")
+           + _bench.result_line(5.22, list(range(64)), 1_000_000_000,
+                                mtp_from_draft=31) + "\n")
     row = parse_leg(out)
     assert row["decode_tps"] == 5.22 and row["mtp_from_draft"] == 31
     try:

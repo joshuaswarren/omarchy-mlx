@@ -14,6 +14,11 @@ spec = importlib.util.spec_from_file_location("inkling2_mtp_abba", SCRIPT)
 abba = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(abba)
 
+BENCH_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "bench_decode.py"
+_bspec = importlib.util.spec_from_file_location("bench_decode", BENCH_SCRIPT)
+bench = importlib.util.module_from_spec(_bspec)
+_bspec.loader.exec_module(bench)
+
 
 class TestLegPlan(unittest.TestCase):
     def test_single_cycle_is_abba(self):
@@ -32,26 +37,28 @@ class TestLegPlan(unittest.TestCase):
 
 
 class TestParseLeg(unittest.TestCase):
-    def _row(self, tps=5.0, digest="d1", drafts=None):
-        return {"engine": "bench_decode", "decode_tps": tps,
-                "generated": 64, "ids_sha256_16": digest,
-                "mtp_from_draft": drafts}
+    def _line(self, tps=5.0, drafts=None, n=64):
+        # Build the fixture with the producer itself so format drift (e.g.
+        # sort_keys key order) is caught here, not masked by hand-shaped JSON.
+        return bench.result_line(tps, list(range(n)), 1_000_000_000,
+                                 mtp_from_draft=drafts)
 
     def test_result_line_parsed_from_full_output(self):
         out = ("provenance wheel x\n"
                "decode 5.22 tok/s over 63 tokens\n"
                "mtp from_draft 31\n"
-               + json.dumps(self._row(5.22, drafts=31)) + "\n")
+               + self._line(5.22, drafts=31) + "\n")
         row = abba.parse_leg(out)
         self.assertEqual(row["decode_tps"], 5.22)
         self.assertEqual(row["mtp_from_draft"], 31)
+        self.assertEqual(row["generated"], 64)
 
     def test_missing_result_line_raises(self):
         with self.assertRaises(ValueError):
             abba.parse_leg("warmup\nno numbers\n")
 
     def test_greedy_row_has_null_from_draft(self):
-        row = abba.parse_leg(json.dumps(self._row(3.3)) + "\n")
+        row = abba.parse_leg(self._line(3.3) + "\n")
         self.assertIsNone(row["mtp_from_draft"])
 
 
