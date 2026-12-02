@@ -546,6 +546,28 @@ TEST_CASE("split-K decode SDPA default: the part rule and its key thresholds") {
   CHECK(omarchy::sdpa_split_default("", 4096, 256));
 }
 
+TEST_CASE("fused bf16 decode SDPA: the part rule keeps the composition on G17C") {
+  // The arm's bitwise-identity contract with the f32-score composition
+  // was qualified on G13/G14/G15/G16 silicon. The first G17C run
+  // (capsim m5-g17c, 2026-12-02) stored ~1.3e3 words different from
+  // the composition, so the part keeps the composition until the arm
+  // is re-qualified there.
+  CHECK_FALSE(
+      omarchy::sdpa_decode_bf16_fused_part("Apple M5 Max (G17C B1)"));
+  CHECK(omarchy::sdpa_decode_bf16_fused_part("Apple M1 (G13G B1)"));
+  CHECK(omarchy::sdpa_decode_bf16_fused_part("Apple M1 Max (G13C C0)"));
+  CHECK(omarchy::sdpa_decode_bf16_fused_part("Apple M2 Max (G14C B1)"));
+  CHECK(omarchy::sdpa_decode_bf16_fused_part("Apple M4 Pro (G16S B1)"));
+  CHECK(omarchy::sdpa_decode_bf16_fused_part("Apple M4 (G16G B0)"));
+  CHECK(omarchy::sdpa_decode_bf16_fused_part(""));
+  // Env override for re-qualification on the part.
+  setenv("MLX_OMARCHY_SDPA_BF16_FUSED_PART", "1", 1);
+  CHECK(omarchy::sdpa_decode_bf16_fused_part("Apple M5 Max (G17C B1)"));
+  setenv("MLX_OMARCHY_SDPA_BF16_FUSED_PART", "0", 1);
+  CHECK_FALSE(omarchy::sdpa_decode_bf16_fused_part("Apple M1 (G13G B1)"));
+  unsetenv("MLX_OMARCHY_SDPA_BF16_FUSED_PART");
+}
+
 TEST_CASE("split-K decode SDPA: the value-phase variant default is on up to a key limit on G14C, G13C and G16S and off on G13G") {
   CHECK(omarchy::sdpa_split_pv_max_keys("Apple M2 Max (G14C B1)") == 2176);
   CHECK(omarchy::sdpa_split_pv_max_keys("Apple M1 Max (G13C C0)") == 1152);
