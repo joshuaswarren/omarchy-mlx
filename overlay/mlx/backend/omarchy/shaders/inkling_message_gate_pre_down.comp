@@ -7,12 +7,16 @@
 //   down_w: (R, 2*D)   bf16    (binding 2, aux_offset)
 //   out:    (N, R)     bf16    (binding 3, output_offset)
 //
-// Reloads L1-resident h/msg (9 KB each for D=2304) in pass 2 instead of
-// caching in dynamically-indexed local arrays (eliminating 128 B/thread AGX
-// scratch spills) while preserving the exact shared-memory binary-tree
-// reduction order (0-ULP bit-identical).
+// Replaces InklingMessageGatePreBF16 (96x) + MatmulVecBF16 down_proj (96x) = 192 -> 96 dispatches,
+// eliminating the intermediate (N, 2*D) bf16 buffer while reading down_w (55.3 MB/tok) 100%
+// unit-stride coalesced across all GPU cores.
 //
-// Grid = (R, N, 1), local_size_x = 256.
+// Computes per (t, r):
+//   nh[d] = bf16(h[t, d] * inv_rms(h[t]))
+//   nm[d] = bf16(msg[t, d] * inv_rms(msg[t]))
+//   out[t, r] = bf16(sum_{d=0..D-1} nh[d] * down_w[r, d] + nm[d] * down_w[r, D + d])
+//
+// Grid = (R, N, 1), local_size_x = 256. Pure shared-mem reduction (zero subgroup ext).
 
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
@@ -78,11 +82,17 @@ void main() {
   uint h_base = params.lhs_offset + t * D;
   uint m_base = params.rhs_offset + t * D;
 
+  float hv_reg[16];
+  float mv_reg[16];
+  uint n_reg = 0u;
   float sq_h = 0.0;
   float sq_m = 0.0;
   for (uint d = tid; d < D; d += 256u) {
     float hv = h_data.values[h_base + d];
     float mv = msg_data.values[m_base + d];
+    hv_reg[n_reg] = hv;
+    mv_reg[n_reg] = mv;
+    ++n_reg;
     sq_h = fma(hv, hv, sq_h);
     sq_m = fma(mv, mv, sq_m);
   }
@@ -103,9 +113,11 @@ void main() {
   uint w_h_base = params.aux_offset + r * (2u * D);
   uint w_m_base = w_h_base + D;
   float acc = 0.0;
+  uint idx_r = 0u;
   for (uint d = tid; d < D; d += 256u) {
-    float nh = bf16_load(bf16_store(h_data.values[h_base + d] * inv_h));
-    float nm = bf16_load(bf16_store(msg_data.values[m_base + d] * inv_m));
+    float nh = bf16_load(bf16_store(hv_reg[idx_r] * inv_h));
+    float nm = bf16_load(bf16_store(mv_reg[idx_r] * inv_m));
+    ++idx_r;
     acc = fma(nh, bf16_load(w_data.values[w_h_base + d]), acc);
     acc = fma(nm, bf16_load(w_data.values[w_m_base + d]), acc);
   }
