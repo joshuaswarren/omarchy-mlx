@@ -2787,4 +2787,182 @@ TEST_CASE("inkling_relative_attention prefill matches the composed float32 refer
       CHECK(md == 0.0);
     }
   }
+TEST_CASE("omarchy Inkling decode glue batched loads match unfused reference across chunk/tail/smem boundaries") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  const Stream stream = default_stream(Device::gpu);
+  auto& dev = omarchy::device(0);
+  const auto& caps = dev.capabilities();
+  const bool fused_ready =
+      dev.compute().binding_limit() >= 7u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      caps.max_compute_shared_memory_size >= 16384u;
+
+  uint32_t seed = 20261203u;
+  auto next_val = [&](float amp = 1.2f) -> float {
+    seed = seed * 1664525u + 1013904223u;
+    return (static_cast<float>((seed >> 8) & 0xFFFFu) / 32767.5f - 1.0f) * amp;
+  };
+  auto make_arr = [&](const Shape& shape, Dtype dt, float amp = 1.2f) -> array {
+    size_t n = 1;
+    for (auto d : shape) n *= static_cast<size_t>(d);
+    std::vector<float> buf(n);
+    for (float& v : buf) v = next_val(amp);
+    array a(buf.data(), shape, float32);
+    if (dt != float32) {
+      a = astype(a, dt, stream);
+    }
+    a.eval();
+    return a;
+  };
+  auto max_diff = [&](const array& a, const array& b) -> double {
+    auto va = flat(a, stream);
+    auto vb = flat(b, stream);
+    REQUIRE(va.size() == vb.size());
+    double m = 0.0;
+    for (size_t i = 0; i < va.size(); ++i) {
+      m = std::max(m, std::abs(double(va[i]) - double(vb[i])));
+    }
+    return m;
+  };
+
+  // 1. inkling_message_gate_post: R covers tail-only (16), 2-way (64),
+  //    2-way+tail (96), 4-way (128), 4-way+2-way+tail (224).
+  for (int R : {16, 64, 96, 128, 224}) {
+    const int D = 272;
+    array st = make_arr({1, 2, R}, bfloat16, 0.4f);
+    array wf = make_arr({D, R}, float32, 0.2f);
+    array wm = make_arr({D, R}, float32, 0.2f);
+    array h = make_arr({1, 2, D}, float32);
+    array m = make_arr({1, 2, D}, float32);
+    setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+    array ref = fast::inkling_message_gate_post(st, wf, wm, h, m, stream);
+    ref.eval();
+    unsetenv("MLX_OMARCHY_INKLING_FUSE");
+
+    const uint64_t d0 = dispatches();
+    array fused = fast::inkling_message_gate_post(st, wf, wm, h, m, stream);
+    fused.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint64_t dc = dispatches() - d0;
+
+    INFO("message_gate_post R=" << R);
+    CHECK(max_diff(fused, ref) < 1e-4);
+    if (fused_ready) CHECK(dc == 1u);
+  }
+
+  // 2. inkling_rms_norm_cast: tail-only (600), exact CHUNK=8 (2048),
+  //    CHUNK+tail Inkling shape (2304), and !use_smem > 3072 (3328).
+  for (int D : {600, 2048, 2304, 3328}) {
+    array x = make_arr({1, 2, D}, float32);
+    array w = make_arr({D}, bfloat16, 1.4f);
+    for (bool use_w : {false, true}) {
+      std::optional<array> wo = use_w ? std::optional<array>(w) : std::nullopt;
+      setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+      array ref = fast::inkling_rms_norm_cast(x, wo, 1e-6f, stream);
+      ref.eval();
+      unsetenv("MLX_OMARCHY_INKLING_FUSE");
+
+      const uint64_t d0 = dispatches();
+      array fused = fast::inkling_rms_norm_cast(x, wo, 1e-6f, stream);
+      fused.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t dc = dispatches() - d0;
+
+      INFO("rms_norm_cast D=" << D << " use_w=" << use_w);
+      CHECK(max_diff(fused, ref) < 2e-2);
+      if (fused_ready) CHECK(dc == 1u);
+    }
+  }
+
+  // 3. depth_attention & depth_attention_norm:
+  //    K covers chunk<4 (1, 3), exact chunk==4 / M_CHUNK=4 (4), and M_CHUNK+tail (7, 8).
+  //    D covers tail-only (600), exact D_CHUNK=4 (1024), chunk+tail (1900, 2304), !use_smem (3328).
+  struct DaCase { int K, D, Q; };
+  for (const auto& c : std::vector<DaCase>{
+           {1, 600, 1}, {3, 1024, 2}, {4, 1900, 1}, {7, 2304, 2}, {8, 3328, 1}}) {
+    const float scale = 1.0f / std::sqrt(static_cast<float>(c.D));
+    array blocks = make_arr({c.K, 1, c.D}, float32, 0.8f);
+    array partial = make_arr({1, c.D}, float32, 0.8f);
+    array queries = make_arr({c.Q, c.D}, float32, 0.4f);
+    array nw = make_arr({c.D}, bfloat16, 1.2f);
+
+    setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+    array ref_da = fast::depth_attention(blocks, partial, queries, scale, stream);
+    array ref_dan = fast::depth_attention_norm(blocks, partial, queries, nw, scale, 1e-6f, stream);
+    ref_da.eval();
+    ref_dan.eval();
+    unsetenv("MLX_OMARCHY_INKLING_FUSE");
+
+    const uint64_t d0 = dispatches();
+    array f_da = fast::depth_attention(blocks, partial, queries, scale, stream);
+    f_da.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint64_t dc_da = dispatches() - d0;
+
+    const uint64_t d1 = dispatches();
+    array f_dan = fast::depth_attention_norm(blocks, partial, queries, nw, scale, 1e-6f, stream);
+    f_dan.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint64_t dc_dan = dispatches() - d1;
+
+    INFO("depth_attention K=" << c.K << " D=" << c.D << " Q=" << c.Q);
+    CHECK(max_diff(f_da, ref_da) < 1e-4);
+    CHECK(max_diff(f_dan, ref_dan) < 2e-2);
+    if (fused_ready) {
+      CHECK(dc_da == 1u);
+      CHECK(dc_dan == 1u);
+    }
+  }
+
+  // 4. inkling_moe_combine: K covers tail-only (1, 3), exact CHUNK=4 (4),
+  //    CHUNK+tail (6, 11), and Inkling-2-Mini top_k (8).
+  for (int K : {1, 3, 4, 6, 8, 11}) {
+    const int D = 520;
+    array ex = make_arr({1, 2, K, D}, bfloat16);
+    array wt = make_arr({1, 2, K}, float32, 0.8f);
+    setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+    array ref = fast::inkling_moe_combine(ex, wt, stream);
+    ref.eval();
+    unsetenv("MLX_OMARCHY_INKLING_FUSE");
+
+    const uint64_t d0 = dispatches();
+    array fused = fast::inkling_moe_combine(ex, wt, stream);
+    fused.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint64_t dc = dispatches() - d0;
+
+    INFO("moe_combine K=" << K);
+    CHECK(max_diff(fused, ref) < 3e-2);
+    if (fused_ready) CHECK(dc == 1u);
+  }
+
+  // 5. inkling_post_mlp_conv_res: K covers tail-only (2), exact K_CHUNK=4 (4),
+  //    and K_CHUNK+tail (6); C covers tail-only (600), Inkling (2304), !use_smem (3328).
+  struct ConvCase { int C, K; };
+  for (const auto& c : std::vector<ConvCase>{{600, 2}, {2304, 4}, {3328, 6}}) {
+    const float inv_scale = 1.0f / std::sqrt(static_cast<float>(c.K + 1));
+    array st = make_arr({1, c.K - 1, c.C}, bfloat16);
+    array x = make_arr({1, 1, c.C}, bfloat16);
+    array w = make_arr({c.C, c.K, 1}, bfloat16, 0.5f);
+    array res = make_arr({1, 1, c.C}, float32);
+    setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+    auto ref = fast::inkling_post_mlp_conv_res(st, x, w, res, inv_scale, 1e-6f, stream);
+    eval(ref);
+    unsetenv("MLX_OMARCHY_INKLING_FUSE");
+
+    const uint64_t d0 = dispatches();
+    auto fused = fast::inkling_post_mlp_conv_res(st, x, w, res, inv_scale, 1e-6f, stream);
+    eval(fused);
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint64_t dc = dispatches() - d0;
+
+    INFO("post_mlp_conv_res C=" << c.C << " K=" << c.K);
+    CHECK(max_diff(fused[0], ref[0]) < 2e-2);
+    CHECK(max_diff(fused[1], ref[1]) == 0.0);
+    CHECK(max_diff(fused[2], ref[2]) < 2e-2);
+    if (fused_ready) CHECK(dc == 1u);
+  }
 }
