@@ -4371,7 +4371,9 @@ def _ihfft(a, n=None, dim=-1, norm=None):
 def _hann(L, periodic, dtype):
     den = L if periodic else L - 1
     w = 0.5 - 0.5 * mx.cos(2 * np.pi * mx.arange(L) / max(den, 1))
-    mdt = _MX_DT.get(dtype, mx.float32) if dtype is not None else mx.float32
+    if dtype is not None and dtype not in _MX_DT:
+        return _raise(f"hann_window dtype {dtype}")
+    mdt = _MX_DT[dtype] if dtype is not None else mx.float32
     return w.astype(mdt)
 
 
@@ -4956,7 +4958,9 @@ def _tri_indices(row, col, offset, dtype, lower):
     r, c = np.meshgrid(np.arange(row), np.arange(col), indexing="ij")
     m = (c - r <= offset) if lower else (c - r >= offset)
     idx = np.stack([r[m], c[m]])
-    mdt = _MX_DT.get(dtype, mx.int64) if dtype is not None else mx.int64
+    if dtype is not None and dtype not in _MX_DT:
+        return _raise(f"tril_indices dtype {dtype}")
+    mdt = _MX_DT[dtype] if dtype is not None else mx.int64
     return mx.array(idx).astype(mdt)
 
 def _pixel_shuffle_nchw(a, upscale_factor):
@@ -5189,8 +5193,32 @@ def _nonzero_static(a, size, fill_value=-1):
 def _empty_strided(size, stride=None, dtype=None, **kw):
     # strides are a torch storage concept; mx arrays are always
     # contiguous, so the stride arg is honored trivially by the layout.
+    if dtype is not None and dtype not in _MX_DT:
+        return _raise(f"empty_strided dtype {dtype}")
     return mx.empty(tuple(size),
-                    dtype=_MX_DT.get(dtype, mx.float32) if dtype else mx.float32)
+                    dtype=_MX_DT[dtype] if dtype is not None else mx.float32)
+
+
+def _new_empty_strided(a, size, dtype=None):
+    a = _mx(a)
+    if dtype is not None and dtype not in _MX_DT:
+        return _raise(f"new_empty_strided dtype {dtype}")
+    return mx.empty(tuple(size), dtype=_MX_DT[dtype] if dtype is not None else a.dtype)
+
+
+def _tensor(d, **k):
+    r = _mx(d) if isinstance(d, torch.Tensor) else \
+        mx.array(np.array(_torch(d)) if isinstance(d, (list, tuple)) else d)
+    dt = _q71_dt(k)
+    return r if dt is None else r.astype(dt)
+
+
+def _to_dense(a, dtype=None):
+    if dtype is None:
+        return _mx(a)
+    if dtype not in _MX_DT:
+        return _raise(f"to_dense dtype {dtype}")
+    return _mx(a).astype(_MX_DT[dtype])
 
 def _const_pad(a, pad, value=0.0):
     # aten.constant_pad_nd: pad is (l, r) pairs ordered last-dim-first.
@@ -7081,7 +7109,7 @@ _FUNC_SPECS = {
     "nonzero_static": _nonzero_static,
     "empty_strided": _empty_strided,
     "empty_permuted": lambda size, physical_layout=None, dtype=None, **kw: _empty_strided(size, None, dtype, **kw),
-    "new_empty_strided": lambda a, size, stride=None, dtype=None, **kw: mx.empty(tuple(size), dtype=_MX_DT.get(dtype, a.dtype) if dtype else a.dtype),
+    "new_empty_strided": lambda a, size, stride=None, dtype=None, **kw: _new_empty_strided(a, size, dtype),
     "meshgrid": _meshgrid,
     # complex family (piece 13)
     "conj": lambda a: mx.conj(_mx(a)),
@@ -7390,8 +7418,6 @@ _FUNC_SPECS = {
         _unfold_impl(a, int(dimension), int(size), int(step)),
     "copy": lambda a, src, non_blocking=False, **k:
         _mx(src).astype(_mx(a).dtype),
-    "to_dense": lambda a, dtype=None, **k:
-        _mx(a) if dtype is None else _mx(a).astype(dtype),
     "zero": lambda a, **k: mx.zeros_like(_mx(a)),
     "trunc": lambda a, **k: mx.trunc(_mx(a)),
     "masked_select": _masked_select,
@@ -7717,9 +7743,9 @@ _FUNC_SPECS = {
     "sign": mx.sign,
     "sgn": mx.sign,
     "isfinite": lambda a: mx.logical_not(mx.isinf(a)),
-    "linspace": lambda s, e, n, **k: mx.linspace(s, e, n),
+    "linspace": lambda s, e, n, **k: mx.linspace(s, e, n).astype(_q71_dt(k, mx.float32)),
     "arange": lambda *a, **k: _arange(*a, **k),
-    "eye": lambda n, m=None, **k: mx.eye(n, m) if m else mx.eye(n),
+    "eye": lambda n, m=None, **k: (mx.eye(n, m) if m else mx.eye(n)).astype(_q71_dt(k, mx.float32)),
     "ge": lambda a, b: mx.greater_equal(_mx(a), _mx(b)),
     "le": lambda a, b: mx.less_equal(_mx(a), _mx(b)),
     "greater": lambda a, b: mx.greater(_mx(a), _mx(b)),
@@ -7864,14 +7890,14 @@ _FUNC_SPECS = {
     "all": lambda a, dim=None, keepdim=False: mx.all(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim),
     "any": lambda a, dim=None, keepdim=False: mx.any(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim),
     "count_nonzero": lambda a, dim=None: mx.sum((a != 0).astype(mx.int32), axis=dim),
-    "empty": lambda *a, **k: mx.zeros(_shape_of(a, k), dtype=_MX_DT.get(k.get("dtype"))),
-    "empty_like": lambda a, **k: mx.zeros(a.shape, dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
-    "new_zeros": lambda a, s, **k: mx.zeros(tuple(s), dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
-    "new_ones": lambda a, s, **k: mx.ones(tuple(s), dtype=_MX_DT.get(k.get("dtype"), _mx(a).dtype)),
+    "empty": lambda *a, **k: mx.zeros(_shape_of(a, k), dtype=_q71_dt(k, mx.float32)),
+    "empty_like": lambda a, **k: mx.zeros(a.shape, dtype=_q71_dt(k, _mx(a).dtype)),
+    "new_zeros": lambda a, s, **k: mx.zeros(tuple(s), dtype=_q71_dt(k, _mx(a).dtype)),
+    "new_ones": lambda a, s, **k: mx.ones(tuple(s), dtype=_q71_dt(k, _mx(a).dtype)),
     "new_empty": lambda a, s, **k: mx.zeros(tuple(s), dtype=_q71_dt(k, _mx(a).dtype)),
     "new_full": lambda a, s, v, **k: mx.full(tuple(s), v, dtype=_q71_dt(k, _mx(a).dtype)),
     "scalar_tensor": lambda v, **k: mx.array(v, _q71_dt(k, mx.int64 if type(v) is int else None)),
-    "tensor": lambda d, **k: _mx(d) if isinstance(d, torch.Tensor) else mx.array(np.array(_torch(d)) if isinstance(d, (list, tuple)) else d),
+    "tensor": lambda d, **k: _tensor(d, **k),
     "as_tensor": lambda d, **k: _mx(d),
     "einsum_fn": mx.einsum,
     "_local_scalar_dense": _local_scalar_dense,
@@ -7881,7 +7907,7 @@ _FUNC_SPECS = {
     "nansum": _nansum,
     "nanmean": _nanmean,
     "dist": _dist,
-    "to_dense": lambda a, dtype=None, **k: _mx(a).astype(_MX_DT[dtype]) if dtype is not None and dtype in _MX_DT else _mx(a),
+    "to_dense": lambda a, dtype=None, **k: _to_dense(a, dtype),
     "zero": lambda a: mx.zeros_like(_mx(a)),
     "zero_": lambda a: mx.zeros_like(_mx(a)),
     "fill": _fillv,
@@ -8162,7 +8188,10 @@ def _run_method(obj, name, args, kwargs):
         if name == "numel":
             return int(np.prod(obj.shape)), True
         if name in ("new_empty", "new_zeros", "new_ones", "new_full"):
-            dt = _MX_DT.get(kwargs.get("dtype"), obj.dtype)
+            tdt = kwargs.get("dtype")
+            if tdt is not None and tdt not in _MX_DT:
+                return _raise(f"{name} dtype {tdt}")
+            dt = _MX_DT[tdt] if tdt is not None else obj.dtype
             if name == "new_full" and len(args) < 2:
                 args = (kwargs["size"], args[0] if args else kwargs["fill_value"])
             shape = tuple(args[0] if args else kwargs["size"])
@@ -8175,7 +8204,9 @@ def _run_method(obj, name, args, kwargs):
             return obj, True
         if name == "to":
             dt = next((a for a in args if isinstance(a, torch.dtype)), kwargs.get("dtype"))
-            mdt = _MX_DT.get(dt, obj.dtype)
+            if dt is not None and dt not in _MX_DT:
+                return _raise(f"to dtype {dt}")
+            mdt = _MX_DT[dt] if dt is not None else obj.dtype
             return obj if mdt == obj.dtype else obj.astype(mdt), True
         if name in ("float", "half", "bfloat16", "int", "long", "double", "bool", "short", "byte", "char"):
             return obj.astype(_METHOD_DT[name]), True
