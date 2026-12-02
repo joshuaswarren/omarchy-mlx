@@ -1780,8 +1780,9 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
   }
 
   // 17. inkling_message_gate_pre_down (D=2304: chunked loop + 1-step tail;
-  //     D=600: tail only; D=2048: chunked loop only)
-  for (int D : {2304, 600, 2048}) {
+  //     D=600: tail only; D=2048: chunked loop only; D=1900: threads split
+  //     between the chunk loop and the tail, some exactly on the bound)
+  for (int D : {2304, 600, 2048, 1900}) {
     array h = make_arr({1, 1, D}, float32);
     array m = make_arr({1, 1, D}, float32);
     array w = make_arr({64, 2 * D}, bfloat16, 0.1f);
@@ -1973,10 +1974,11 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
   }
 
   // 3. inkling_moe_router coalesced Sg32 (T=1, T=4, E=256, non-multiple-of-32 D=100;
-  //    E=42/D=600 covers a partial last scores workgroup and the chunk tail)
+  //    E=42/D=600 covers a partial last scores workgroup and the chunk tail;
+  //    D=1000 puts some lanes exactly on the chunk-loop bound)
   {
     struct RC { int T, E, D, K; };
-    for (const auto& rc : std::vector<RC>{{1, 128, 2304, 8}, {4, 128, 2304, 8}, {1, 256, 512, 8}, {2, 17, 100, 4}, {3, 42, 600, 6}}) {
+    for (const auto& rc : std::vector<RC>{{1, 128, 2304, 8}, {4, 128, 2304, 8}, {1, 256, 512, 8}, {2, 17, 100, 4}, {3, 42, 600, 6}, {2, 48, 1000, 8}}) {
       array x = make_arr({1, rc.T, rc.D}, bfloat16, 0.35f);
       array w = make_arr({rc.E, rc.D}, float32, 0.1f);
       array b = make_arr({rc.E}, float32, 0.25f);
