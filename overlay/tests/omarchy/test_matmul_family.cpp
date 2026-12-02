@@ -9090,10 +9090,8 @@ TEST_CASE("gather_qmm_tile_affine_coopmat16 5-bit equals the bf16 gather_mm tile
     auto def = run_affine5_gather(stream, c, group_size, true, nullptr);
     REQUIRE_EQ(coop.second, coop_kernel);
     CHECK(stock.second != coop_kernel);
-    CHECK_EQ(
-        def.second == coop_kernel,
-        omarchy::gather_qmm_tile_coopmat16_default_part(caps.device_name) &&
-            c.rows >= 64 && c.rows >= 8 * c.experts);
+    // Opt-in until measured on the M5 Max: the default route stays scalar.
+    CHECK(def.second != coop_kernel);
 
     // The tile rounds each dequantized weight to bf16 before the MMA, so the
     // same bf16 weights through the bf16 gather_mm tile (same 16x16x16 MMA
