@@ -3420,19 +3420,6 @@ def _select_copy(a, dim, idx):
     return a[tuple(sl)]
 
 
-def _masked_scatter(a, mask, source):
-    # aten.masked_scatter: source's flat elements land at the mask==True
-    # positions in row-major order; it errors when source is short.
-    a = _mx(a)
-    m = np.broadcast_to(np.asarray(_mx(mask), dtype=bool), a.shape)
-    src = mx.reshape(_mx(source), (-1,))
-    if src.size < int(m.sum()):
-        _raise("masked_scatter source")
-    pos = np.clip(np.cumsum(m.ravel().astype(np.int64)) - 1, 0, None)
-    gathered = mx.reshape(mx.take(src, mx.array(pos)), a.shape).astype(a.dtype)
-    return mx.where(mx.array(m), gathered, a)
-
-
 _FUNC_SPECS = {
     # distance functions + meshgrid, PT-AL-s
     "dist": _dist,
