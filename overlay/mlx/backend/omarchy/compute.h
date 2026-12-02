@@ -1647,6 +1647,11 @@ enum class ComputeKernel : uint16_t {
   // 3 KiB shared FP4/scale LUTs and bit-exact 2^-14-scaled float32 FMA order
   // (shaders/gather_qmm_fp4_word.comp). Appended to keep profile ids stable.
   GatherQmmFp4WordBF16,
+  // Fused single-pass 16x16x16 bf16 cooperative-matrix dense FP prefill
+  // (shaders/qmm_prefill_fp_coopmat16_nax_bf16.comp, nvfp4/mxfp4/mxfp8,
+  // four 32-lane subgroups, 64x64x32 tile). Appended before Count so earlier
+  // ComputeKernel ids stay stable.
+  QmmPrefillFpCoopmat16NaxBF16,
   Count,
 };
 

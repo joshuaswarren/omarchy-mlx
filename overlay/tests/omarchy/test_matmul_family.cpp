@@ -8756,6 +8756,133 @@ TEST_CASE("gather_qmm_tile_fp_coopmat16 handles sorted nvfp4, mxfp4, and mxfp8 p
   run_coop_case({1, 1, 1, 1, 1, 1, 1, 1}, 128, 128, "nvfp4", 16, 4, true, 0.015);
 }
 
+TEST_CASE("qmm_prefill_fp_nax_bf16_default_part gates to G17C only") {
+  unsetenv("MLX_OMARCHY_QMM_FP_NAX_BF16");
+  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M1 Max (G13C C0)"));
+  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M1 (G13G B1)"));
+  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M2 Max (G14C C0)"));
+  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M5 (G18G A0)"));
+  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("llvmpipe (LLVM 19.1.7, 128 bits)"));
+  CHECK(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M5 Max (G17C B1)"));
+  setenv("MLX_OMARCHY_QMM_FP_NAX_BF16", "1", 1);
+  CHECK(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M1 Max (G13C C0)"));
+  setenv("MLX_OMARCHY_QMM_FP_NAX_BF16", "0", 1);
+  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M5 Max (G17C B1)"));
+  unsetenv("MLX_OMARCHY_QMM_FP_NAX_BF16");
+}
+
+TEST_CASE("qmm_prefill_fp_coopmat16_nax_bf16 handles nvfp4, mxfp4, and mxfp8 prefill accurately") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr uint32_t kFpNaxSharedBytes =
+      (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u;
+  if (!caps.storage_buffer_16bit_access ||
+      !caps.cooperative_matrix_bf16 ||
+      !omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::qmm_prefill_coopmat16_bf16_shape()) ||
+      !(caps.subgroup_size == 32u ||
+        caps.subgroup_size_32_admitted_max_wg >= 128u) ||
+      caps.max_compute_shared_memory_size < kFpNaxSharedBytes ||
+      omarchy::device(0).compute().binding_limit() < 4) {
+    return;
+  }
+
+  auto run_fp_nax = [&](int batch,
+                        int m,
+                        int n,
+                        int k,
+                        const std::string& mode,
+                        int group_size,
+                        int bits,
+                        double tol) {
+    std::vector<float> x_h(static_cast<size_t>(batch) * m * k);
+    for (size_t i = 0; i < x_h.size(); ++i) {
+      x_h[i] = static_cast<float>((static_cast<int>((i * 29 + 7) % 19) - 9)) * 0.08f;
+    }
+    std::vector<float> w_h(static_cast<size_t>(batch) * n * k);
+    for (size_t i = 0; i < w_h.size(); ++i) {
+      w_h[i] = static_cast<float>((static_cast<int>((i * 37 + 13) % 23) - 11)) * 0.07f;
+    }
+    Shape x_shape = batch > 1 ? Shape{batch, m, k} : Shape{m, k};
+    Shape w_shape = batch > 1 ? Shape{batch, n, k} : Shape{n, k};
+    array x = astype(array(x_h.data(), x_shape, float32), bfloat16, stream);
+    array w_f = astype(array(w_h.data(), w_shape, float32), bfloat16, stream);
+    std::optional<array> gs_q = std::nullopt;
+    if (mode == "nvfp4") {
+      float scalar_gs = 1.0f;
+      gs_q = array(&scalar_gs, Shape{}, float32);
+    }
+    auto parts = quantize(w_f, group_size, bits, mode, gs_q, stream);
+    REQUIRE(evaluation_error(x).empty());
+    REQUIRE(evaluation_error(parts[0]).empty());
+    REQUIRE(evaluation_error(parts[1]).empty());
+
+    auto run_qmm = [&](const char* nax_flag) {
+      if (nax_flag) {
+        setenv("MLX_OMARCHY_QMM_FP_NAX_BF16", nax_flag, 1);
+      } else {
+        unsetenv("MLX_OMARCHY_QMM_FP_NAX_BF16");
+      }
+      array out = quantized_matmul(
+          x,
+          parts[0],
+          parts[1],
+          std::nullopt,
+          /*transpose=*/true,
+          group_size,
+          bits,
+          mode,
+          stream);
+      REQUIRE(evaluation_error(out).empty());
+      int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+      return std::make_pair(readback_f32(stream, out), kernel);
+    };
+
+    auto nax = run_qmm("1");
+    auto ref = run_qmm("0");
+    auto def = run_qmm(nullptr);
+    unsetenv("MLX_OMARCHY_QMM_FP_NAX_BF16");
+
+    const int64_t nax_kernel =
+        static_cast<int64_t>(omarchy::ComputeKernel::QmmPrefillFpCoopmat16NaxBF16);
+    if (m >= 8) {
+      REQUIRE_EQ(nax.second, nax_kernel);
+      CHECK(ref.second != nax_kernel);
+    } else {
+      CHECK(nax.second != nax_kernel);
+    }
+    const bool expect_default =
+        omarchy::qmm_prefill_fp_nax_bf16_default_part(caps.device_name) && m >= 16;
+    CHECK_EQ(def.second == nax_kernel, expect_default);
+
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < nax.first.size(); ++i) {
+      double d = static_cast<double>(nax.first[i]) - static_cast<double>(ref.first[i]);
+      double r = static_cast<double>(ref.first[i]);
+      num += d * d;
+      den += r * r;
+    }
+    double err = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    CHECK_MESSAGE(
+        err <= tol,
+        "qmm_prefill_fp_coopmat16_nax_bf16 " << mode << " m=" << m << " n=" << n
+            << " k=" << k << " rel_l2=" << err);
+  };
+
+  run_fp_nax(1, 17, 96, 128, "nvfp4", 16, 4, 0.015);
+  run_fp_nax(1, 130, 192, 256, "nvfp4", 16, 4, 0.015);
+  run_fp_nax(1, 33, 128, 96, "mxfp4", 32, 4, 0.015);
+  run_fp_nax(1, 65, 130, 128, "mxfp8", 32, 8, 0.015);
+  run_fp_nax(2, 20, 128, 128, "nvfp4", 16, 4, 0.015);
+  // Decode (M=1) and small M=4 stay off QmmPrefillFpCoopmat16NaxBF16.
+  run_fp_nax(1, 1, 128, 128, "nvfp4", 16, 4, 0.015);
+  run_fp_nax(1, 4, 128, 128, "mxfp4", 32, 4, 0.015);
+}
+
 // 6-bit affine weights (the Muse lm_head format) at up to 32 activation rows
 // take the streaming decode kernel on a 32-lane subgroup device. Odd n, k
 // beyond one 32-chunk pass and every group size cover the column clamp, the
