@@ -648,6 +648,57 @@ def _bitwise_or_logical(a, b, bitop, logop):
         return logop(a.astype(_b), b.astype(_b))
     return bitop(a, b)
 
+_SHIFT_BITS = None
+def _shift_bits(dt):
+    global _SHIFT_BITS
+    if _SHIFT_BITS is None:
+        _SHIFT_BITS = {getattr(mx, n): w for n, w in (
+            ("int8", 8), ("uint8", 8), ("int16", 16), ("uint16", 16),
+            ("int32", 32), ("uint32", 32), ("int64", 64), ("uint64", 64))
+            if hasattr(mx, n)}
+    return _SHIFT_BITS.get(dt, 64)
+
+def _bitwise_shift(a, b, op, name, arithmetic_fill):
+    # aten.bitwise_left/right_shift are integer-only — a floating input
+    # is NotImplemented in aten too. torch clamps a count >= bitwidth of
+    # the *promoted* dtype: left -> 0; right -> 0, or -1 arithmetic fill
+    # on signed negatives. mx wraps the count (x86 shl/sar semantics)
+    # — mask it to torch's.
+    a, b = _mx(a), _mx(b)
+    if not isinstance(a, mx.array):
+        a = mx.array(a)
+    if not isinstance(b, mx.array):
+        b = mx.array(b)
+    if a.dtype in (mx.float32, mx.float16, mx.bfloat16) or \
+            b.dtype in (mx.float32, mx.float16, mx.bfloat16):
+        _raise(f"{name} on floating input")
+    res = op(a, b)
+    over = b >= _shift_bits(res.dtype)
+    fill = mx.where(a < 0, -1, 0) if arithmetic_fill else mx.array(0, dtype=res.dtype)
+    return mx.where(over, fill.astype(res.dtype), res)
+
+def _combinations(a, r=2, with_replacement=False):
+    # itertools.combinations / _with_replacement over the flat element
+    # order; the combo index list gathers rows out of the flat tensor.
+    import itertools
+    x = _mx(a).reshape(-1)
+    n = x.shape[0]
+    if r == 0:
+        # torch returns a flat empty tensor for r=0
+        return x[:0]
+    gen = itertools.combinations_with_replacement if with_replacement else itertools.combinations
+    idx = mx.array(list(gen(range(n), r)), dtype=mx.int32).reshape(-1, r)
+    return x[idx.reshape(-1)].reshape(idx.shape)
+
+def _complex(re, im):
+    # torch.complex maps f32->complex64, f16->complex32, f64->complex128;
+    # this build has complex64 only, so the f32 pair lowers and the rest
+    # defer to torch CPU. torch requires matching re/im dtypes.
+    r_, i_ = _mx(re), _mx(im)
+    if r_.dtype != i_.dtype or r_.dtype != mx.float32:
+        _raise(f"complex dtype {r_.dtype}/{i_.dtype}")
+    return r_.astype(mx.complex64) + i_.astype(mx.complex64) * mx.array(1j, dtype=mx.complex64)
+
 def _searchsorted(sorted_seq, values, out_int32=False, right=False,
                   side=None, out=None, sorter=None, **k):
     # torch's right/side select the insertion edge; sorter and out have no
@@ -3018,6 +3069,9 @@ _FUNC_SPECS = {
     "split": lambda a, ss, dim=0: _split_even(a, ss, dim) if isinstance(ss, int) else _split_sizes(a, ss, dim),
     "split_with_sizes": lambda a, ss, dim=0: _split_sizes(a, ss, dim),
     "chunk": _chunk, "unbind": lambda a, dim=0: _unbind(a, dim),
+    "unsafe_chunk": _chunk,
+    "combinations": _combinations,
+    "complex": _complex,
     # torch's norm=None means "backward", same as mx's default (PT-AU-a)
     "fft_fft": lambda a, n=None, dim=-1, norm=None: mx.fft.fft(_mx(a), n, axis=dim, norm=norm or "backward"),
     "fft_ifft": lambda a, n=None, dim=-1, norm=None: mx.fft.ifft(_mx(a), n, axis=dim, norm=norm or "backward"),
@@ -3357,6 +3411,10 @@ _FUNC_SPECS = {
     "and_": lambda a, b: _bitwise_or_logical(a, b, mx.bitwise_and, mx.logical_and),
     "or_": lambda a, b: _bitwise_or_logical(a, b, mx.bitwise_or, mx.logical_or),
     "xor": lambda a, b: _bitwise_or_logical(a, b, mx.bitwise_xor, mx.bitwise_xor),
+    "bitwise_left_shift": lambda a, b: _bitwise_shift(
+        a, b, mx.left_shift, "bitwise_left_shift", False),
+    "bitwise_right_shift": lambda a, b: _bitwise_shift(
+        a, b, mx.right_shift, "bitwise_right_shift", True),
     "logical_or": lambda a, b: mx.logical_or(_mx(a), _mx(b)),
     "logical_not": lambda a: mx.logical_not(a),
     "invert": lambda a: mx.logical_not(a),
