@@ -3051,6 +3051,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::MatmulVecMultiBF16:
     case ComputeKernel::SdpaDecodeNativeTwoPassP1F16:
     case ComputeKernel::SdpaDecodeNativeTwoPassP1F16Hd128:
+    case ComputeKernel::InklingMoeRouterTopKSg32F32:
       return 32u;
 
     // 64-lane workgroup (qmm_coopmat16_bf16.comp).

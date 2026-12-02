@@ -41,6 +41,23 @@
 | BEFORE (`A1`, `A2`) | `0.32.4.dev202612012335+bf2035e` | `759a1a91f522570a89fa5e138ba1a8d183c5fb1da50d32305181b52dd2aab988` | `5930e5e1e9443d6b` |
 | AFTER (`B1`, `B2`, clean head `9b1d0f11d`) | `0.32.4.dev202612020115+9b1d0f1` | `5102306f8b488167663c92e4d5128c3804e6d6abf0745a0399e904d977effae0` | `728008a7b3c65f4b` |
 
+Wheel RECORD verification (`zipfile` RECORD SHA-256 vs unpacked binary SHA-256, harness commit `9b1d0f11d`):
+- BEFORE wheel (`0.32.4.dev202612012335+bf2035e`):
+  - `mlx/lib/libmlx.so` SHA-256: `5930e5e1e9443d6b159b9f5edaeac394f6d0340acc9cd88d947aad8b2106d01f` (`record_match=true`, verified via `scripts/mlx_provenance.py` on `<host-m1max>`: `"verified": "match"`, `"version_match": true`)
+  - `mlx/core.cpython-314-aarch64-linux-gnu.so` SHA-256: `63e3eedd24043a2fd9e5677ae6177a66c4b866b9337aa26688a2a4ae1b466b1a` (`record_match=true`)
+- AFTER wheel (`0.32.4.dev202612020115+9b1d0f1`):
+  - `mlx/lib/libmlx.so` SHA-256: `728008a7b3c65f4b0540c12193d5a3744d22a61ef3d9ade09d7810751ca6fc4d` (`record_match=true`)
+  - `mlx/core.cpython-314-aarch64-linux-gnu.so` SHA-256: `63e3eedd24043a2fd9e5677ae6177a66c4b866b9337aa26688a2a4ae1b466b1a` (`record_match=true`)
+
+Per-arm runtime provenance emitted by `bench_m5_decode_abba.py` (hashing the loaded `mlx/lib/libmlx.so` directly inside each Python process; distinct stamps & binary digests asserted before reporting):
+
+```text
+PROVENANCE {'arm': 'A1_before', 'mx_version': '0.32.4.dev202612012335+bf2035e', 'libmlx_path': '<work>/mlx-before/mlx/lib/libmlx.so', 'libmlx_sha16': '5930e5e1e9443d6b', 'device': 'Device(gpu, 0)'}
+PROVENANCE {'arm': 'B1_after',  'mx_version': '0.32.4.dev202612020115+9b1d0f1', 'libmlx_path': '<work>/mlx-after/mlx/lib/libmlx.so',  'libmlx_sha16': '728008a7b3c65f4b', 'device': 'Device(gpu, 0)'}
+PROVENANCE {'arm': 'B2_after',  'mx_version': '0.32.4.dev202612020115+9b1d0f1', 'libmlx_path': '<work>/mlx-after/mlx/lib/libmlx.so',  'libmlx_sha16': '728008a7b3c65f4b', 'device': 'Device(gpu, 0)'}
+PROVENANCE {'arm': 'A2_before', 'mx_version': '0.32.4.dev202612012335+bf2035e', 'libmlx_path': '<work>/mlx-before/mlx/lib/libmlx.so', 'libmlx_sha16': '5930e5e1e9443d6b', 'device': 'Device(gpu, 0)'}
+```
+
 ## Command, timing, and thermal procedure
 
 Matched symmetric 4-arm ABBA (`A1_before`, `B1_after`, `B2_after`, `A2_before`) on a single boot of a quiescent machine with identical kernel, Vulkan ICD, Python 3.14 runtime, and Wave 4 `mlx_lm` model files, alternating only the unpacked `mlx-omarchy` wheel on `PYTHONPATH`. Symmetric `A1/B1/B2/A2` interleaving cancels monotonic thermal drift; steady-state per-arm values remained within 0.3% across repeated arms (`eng` plain `A1=7.80 / A2=7.81 tok/s`, `B1=13.00 / B2=13.02 tok/s`; `code` plain `A1=7.74 / A2=7.75 tok/s`, `B1=12.84 / B2=12.85 tok/s`; `chat` plain `A1=7.82 / A2=7.80 tok/s`, `B1=13.01 / B2=12.97 tok/s`):
