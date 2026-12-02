@@ -2,8 +2,10 @@
 # sweep.py — props-driven coverage: one bit-exactness leg per advertised
 # cooperative-matrix row, whether or not a named run-m5.sh mode exists.
 #
-#   ./sweep.py            # probe + classify + run every runnable row
-#   ./sweep.py --list     # classify only, no GPU runs
+#   ./sweep.py                      # probe + classify + run every runnable row
+#   ./sweep.py --list               # classify only, no GPU runs
+#   ./sweep.py --props-file PATH    # classify a captured `--props` log instead
+#                                   # of probing this machine (host-side checks)
 #
 # Rows the harness cannot express are marked SKIP with the reason, so the
 # output is a complete account of the advertised table, not just the rows
@@ -102,16 +104,27 @@ def emit_comp(path, dims, at, bt, ct):
 
 def main():
     list_only = "--list" in sys.argv
+    props_file = None
+    if "--props-file" in sys.argv:
+        i = sys.argv.index("--props-file")
+        try:
+            props_file = sys.argv[i + 1]
+        except IndexError:
+            sys.exit("--props-file needs a path")
     here = os.path.dirname(os.path.abspath(__file__))
     os.chdir(here)
 
-    r = subprocess.run(["./naxcmat", "--props"], capture_output=True, text=True)
-    if r.returncode != 0:
-        print(r.stdout + r.stderr)
-        sys.exit("props probe failed — run `run-m5.sh build` first")
+    if props_file:
+        lines = open(props_file).read().splitlines()
+    else:
+        r = subprocess.run(["./naxcmat", "--props"], capture_output=True, text=True)
+        if r.returncode != 0:
+            print(r.stdout + r.stderr)
+            sys.exit("props probe failed — run `run-m5.sh build` first")
+        lines = r.stdout.splitlines()
 
     rows = []
-    for line in r.stdout.splitlines():
+    for line in lines:
         m = re.match(r"\s*(\d+)x(\d+)x(\d+) (\S+)->(\S+)/(\S+) sat=(\d+) scope=(\d+)", line)
         if not m:
             continue
@@ -121,12 +134,12 @@ def main():
         sat, scope = int(m.group(7)), int(m.group(8))
         rows.append((M, N, K, at, bt, ct, rt, sat, scope, m.group(4)))
     if not rows:
-        sys.exit("no coopmat rows parsed — props output:\n" + r.stdout)
+        sys.exit("no coopmat rows parsed — input:\n" + "\n".join(lines))
 
     seen = set()
     npass = nfail = nskip = 0
     for M, N, K, at, bt, ct, rt, sat, scope, pair_raw in rows:
-        key = (M, N, K, at, bt, ct, sat, scope)
+        key = (M, N, K, at, bt, ct, rt, sat, scope)
         if key in seen:
             continue
         seen.add(key)
