@@ -9,7 +9,7 @@ it runs on any MLX backend, and the class supports the mlx-lm pipeline split tha
     mlx_omarchy_ergo.register()
     # mlx_lm.load(...) now resolves model_type "ergo"
 
-The full MXFP4 model is 626 GB on disk: 573 GB of routed experts and 53 GB of dense weights.
+The full MXFP4 model is 626 GB on disk: 575 GB of routed experts and 51 GB of everything else.
 """
 
 import importlib

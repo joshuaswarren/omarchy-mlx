@@ -97,8 +97,9 @@ class Attention(nn.Module):
 
         if self.rope is not None:
             offset = cache.offset if cache is not None else 0
-            q = self.rope(q, offset=offset)
-            k = self.rope(k, offset=offset)
+            # transformers rotates in float32 and rounds once; a bf16 rope rounds each intermediate on CPU and Vulkan.
+            q = self.rope(q.astype(mx.float32), offset=offset).astype(x.dtype)
+            k = self.rope(k.astype(mx.float32), offset=offset).astype(x.dtype)
         if self.qk_scale is not None:
             q = q * self.qk_scale
             k = k * self.qk_scale
@@ -326,7 +327,8 @@ class Model(nn.Module):
 
     def __call__(self, inputs, cache=None, input_embeddings=None):
         out = self.model(inputs, cache, input_embeddings)
-        return self.lm_head(out.astype(_branch_dtype(self.lm_head)))
+        head = self.lm_head  # omarchy-cluster swaps in a plain function on ranks != 0
+        return head(out.astype(_branch_dtype(head)) if hasattr(head, "weight") else out)
 
     def sanitize(self, weights: Dict[str, Any]) -> Dict[str, Any]:
         """Map the native checkpoint names to this class. Already-converted (mlx_lm.convert) weights pass through."""
@@ -336,6 +338,8 @@ class Model(nn.Module):
         for key, value in weights.items():
             if key.startswith(("model.", "lm_head.")):
                 out[key] = value
+                if ".switch_mlp." in key and key.endswith(".scales") and value.dtype == mx.uint8:
+                    packed.add(key.removesuffix(".scales"))  # an already-converted MXFP4/MXFP8 expert
                 continue
             if key == "tok_embeddings.weight":
                 out["model.embed_tokens.weight"] = value
@@ -346,6 +350,8 @@ class Model(nn.Module):
             if key == "output.weight":
                 out["lm_head.weight"] = value
                 continue
+            if not key.startswith("layers."):
+                raise KeyError(f"Ergo: unknown checkpoint tensor {key}")
             _, idx, rest = key.split(".", 2)
             prefix = f"model.layers.{idx}."
             if rest in _LAYER_RENAMES:
@@ -386,6 +392,8 @@ class Model(nn.Module):
             if path not in packed or not isinstance(module, SwitchLinear):
                 return False
             bits = weights[f"{path}.weight"].shape[-1] // weights[f"{path}.scales"].shape[-1]  # uint32 words per 32-code block
+            if bits not in (4, 8):
+                return False  # not MX block-32 (nvfp4 is block 16): leave it to config["quantization"]
             return {"group_size": 32, "bits": bits, "mode": "mxfp4" if bits == 4 else "mxfp8"}
 
         nn.quantize(self, class_predicate=params)

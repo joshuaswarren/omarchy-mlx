@@ -213,3 +213,27 @@ class ExpertStreamingTests(unittest.TestCase):
                 store.get(1, "fc1", expert)
             self.assertEqual(list(store.cache), [(1, "fc1", 0), (1, "fc1", 2)])
             np.testing.assert_array_equal(np.array(store.get(1, "fc1", 2)[0]), np.array(probe.get(1, "fc1", 2)[0]))
+
+
+class IntegrationTests(unittest.TestCase):
+    def test_a_head_swapped_for_a_function_is_called_with_the_hidden_state(self):
+        # omarchy-cluster's _share_token replaces lm_head with a plain function on every rank but 0
+        model = _dense_model()
+        seen = []
+        model.lm_head = lambda h: seen.append(h.dtype) or mx.zeros((*h.shape[:-1], 128))
+        mx.eval(model(IDS))
+        self.assertEqual(seen, [mx.float32])
+
+    def test_converted_packed_experts_reload(self):
+        from mlx.utils import tree_flatten
+        from mlx_lm.utils import load_model
+
+        module = _module()
+        mxfp8 = weights.to_mxfp8(weights.make_weights()[1])
+        for state, method, f8 in ((weights.make_weights()[1], "mxfp4", ()), (mxfp8, "mxfp8", {k for k in mxfp8 if f"{k}_scale" in mxfp8})):
+            with tempfile.TemporaryDirectory() as tmp:
+                model, _ = load_model(weights.write_checkpoint(tmp, state, method, f8))
+            converted = dict(tree_flatten(model.parameters()))
+            fresh = module.Model(module.ModelArgs.from_dict(weights.CONFIG))
+            fresh.load_weights(list(fresh.sanitize(converted).items()), strict=True)
+            np.testing.assert_array_equal(np.array(fresh(IDS)), np.array(model(IDS)), err_msg=method)
