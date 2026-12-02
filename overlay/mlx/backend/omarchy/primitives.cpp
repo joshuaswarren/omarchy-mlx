@@ -10183,11 +10183,13 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         return;
       }
     }
-    // 16x16x16 bf16 coopmat qmm prefill (RADV/RDNA WMMA shape): serves
-    // the same q4-g64-transposed bf16 call whenever the device advertises
-    // the shape and can run a 64-lane subgroup — natively (wave64) or by
-    // legally pinning requiredSubgroupSize = 64 (wave32 + size control).
-    // The workgroup is one 64-lane subgroup owning a 16-row tile, so
+    // 16x16x16 bf16 coopmat qmm prefill (RADV/RDNA WMMA shape; also the
+    // fGeMM16x16x16 shape the deployed M5/G17C driver advertises on its
+    // subgroup-32 row): serves the same q4-g64-transposed bf16 call
+    // whenever the device advertises the shape and can run a one-
+    // subgroup workgroup — 64 lanes natively (wave64) or pinned
+    // (wave32 + size control), or 32 lanes via the USE_SG32 build.
+    // The workgroup is one subgroup owning a 16-row tile, so
     // matrix_m must be a multiple of 16 (a partial tail tile would read
     // past the activation buffer); matrix_k must fill whole 64-wide
     // chunks. Anything else keeps the FMA path below.
@@ -10213,11 +10215,23 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           out_align);
       const bool wave64_capable =
           rcaps.subgroup_size == 64u || rcaps.subgroup_size_64_admitted;
+      // Subgroup-32 build of the same kernel (qmm_coopmat16_bf16.comp
+      // -DUSE_SG32): one 32-lane subgroup owns the 16-row tile and
+      // dequantizes both u32 halves of each column's K slice. This is
+      // the G17C route — the deployed M5 driver advertises the bf16
+      // 16x16x16 subgroup shape on the subgroup-32 row — and it also
+      // serves wave64 parts that can legally pin subgroup size 32.
+      // Default-on; MLX_OMARCHY_NO_COOPMAT16_SG32=0 disables.
+      const char* sg32_off =
+          omarchy::env_str("MLX_OMARCHY_NO_COOPMAT16_SG32");
+      const bool sg32_capable =
+          (sg32_off == nullptr || sg32_off[0] != '0') &&
+          (rcaps.subgroup_size == 32u || rcaps.subgroup_size_32_admitted);
       const bool coopmat16_shape = omarchy::cooperative_matrix_advertises(
           rcaps.cooperative_matrix_shapes,
           omarchy::qmm_prefill_coopmat16_bf16_shape());
       const bool coopmat16_reachable =
-          wave64_capable && coopmat16_shape &&
+          (wave64_capable || sg32_capable) && coopmat16_shape &&
           (params.shape[0] > 1u || rows_per == 0u ||
            (rows_per % 16u) == 0u) &&
           // w_s 16x32 bf16 dequant tile + one 16x16 f32 drain block.
@@ -10226,17 +10240,26 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           (params.lhs_offset & 7u) == 0u &&
           (params.output_offset & 1u) == 0u;
       if (coopmat16_reachable) {
+        // Prefer the shipped wave64 kernel where it can run; the sg32
+        // build is the fallback for native-32 parts.
+        const bool use_sg32 = !wave64_capable;
         const auto& hw = encoder.device().hardware_capabilities();
         omarchy::capsim::require_backed(
             encoder.device(),
             rcaps,
             coopmat16_reachable,
-            "QmmPrefillCoopmatBF16x16",
-            "cooperative_matrix_bf16_16x16x16_wave64",
+            use_sg32 ? "QmmPrefillCoopmatBF16x16Sg32"
+                     : "QmmPrefillCoopmatBF16x16",
+            use_sg32 ? "cooperative_matrix_bf16_16x16x16_sg32"
+                     : "cooperative_matrix_bf16_16x16x16_wave64",
             omarchy::cooperative_matrix_advertises(
                 hw.cooperative_matrix_shapes,
                 omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
-                (hw.subgroup_size == 64u || hw.subgroup_size_64_admitted));
+                (use_sg32
+                     ? (hw.subgroup_size == 32u ||
+                        hw.subgroup_size_32_admitted)
+                     : (hw.subgroup_size == 64u ||
+                        hw.subgroup_size_64_admitted)));
         dispatch_qmm_out_rows(
             encoder,
             out,
@@ -10245,7 +10268,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             [&](std::span<const omarchy::ComputeBinding> cb,
                 const omarchy::ComputeParams& cp) {
               encoder.dispatch_compute(
-                  omarchy::ComputeKernel::QmmPrefillCoopmatBF16x16,
+                  use_sg32
+                      ? omarchy::ComputeKernel::QmmPrefillCoopmatBF16x16Sg32
+                      : omarchy::ComputeKernel::QmmPrefillCoopmatBF16x16,
                   cb,
                   cp,
                   std::min((cp.matrix_n + 31u) / 32u,

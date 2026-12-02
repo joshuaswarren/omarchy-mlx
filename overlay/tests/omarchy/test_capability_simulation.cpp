@@ -892,10 +892,63 @@ TEST_CASE("bf16 q4 g64 prefill routes per the profile") {
       expect_simulated_refusal(error, "QmmPrefillCoopmatBF16");
       continue;
     }
+    // 16x16x16 bf16-operand block (dispatch's RADV-route mirror, which
+    // sits ahead of the fp16 CMAT16 route inside MLX_OMARCHY_BF16_DIRECT):
+    // subgroup_size == 64 or an admitted pin-64 prefers the wave64
+    // kernel; otherwise a native-32 subgroup or an admitted pin-32 takes
+    // the USE_SG32 build (the G17C fGeMM16x16x16 route). Both need the
+    // bf16 16x16x16 subgroup shape advertised. The m=64/k=128 cell
+    // satisfies the %16/%64 tile alignment, so only the capability
+    // clauses remain.
+    const bool coopmat16_bf16_shape =
+        omarchy::cooperative_matrix_advertises(
+            c.cooperative_matrix_shapes,
+            omarchy::qmm_prefill_coopmat16_bf16_shape());
+    const bool coopmat16_bf16_shm =
+        (16u * 32u * 2u + 16u * 16u * 4u) <=
+            c.max_compute_shared_memory_size;
+    const bool coopmat16_wave64_ok =
+        c.subgroup_size == 64u || c.subgroup_size_64_admitted;
+    const bool coopmat16_wave64_arm = !rb && !coopmat_reachable &&
+        !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
+        omarchy::env_str("MLX_OMARCHY_NO_COOPMAT16") == nullptr &&
+        coopmat16_wave64_ok && coopmat16_bf16_shape && coopmat16_bf16_shm;
+    const char* coopmat16_sg32_off =
+        omarchy::env_str("MLX_OMARCHY_NO_COOPMAT16_SG32");
+    const bool coopmat16_sg32_arm = !rb && !coopmat_reachable &&
+        !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
+        omarchy::env_str("MLX_OMARCHY_NO_COOPMAT16") == nullptr &&
+        !coopmat16_wave64_ok &&
+        (coopmat16_sg32_off == nullptr || coopmat16_sg32_off[0] != '0') &&
+        (c.subgroup_size == 32u || c.subgroup_size_32_admitted) &&
+        coopmat16_bf16_shape && coopmat16_bf16_shm;
+    if (coopmat16_wave64_arm &&
+        !(omarchy::cooperative_matrix_advertises(
+              hw().cooperative_matrix_shapes,
+              omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+          (hw().subgroup_size == 64u ||
+              hw().subgroup_size_64_admitted))) {
+      expect_simulated_refusal(
+          error, "QmmPrefillCoopmatBF16x16",
+          "cooperative_matrix_bf16_16x16x16_wave64");
+      continue;
+    }
+    if (coopmat16_sg32_arm &&
+        !(omarchy::cooperative_matrix_advertises(
+              hw().cooperative_matrix_shapes,
+              omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+          (hw().subgroup_size == 32u ||
+              hw().subgroup_size_32_admitted))) {
+      expect_simulated_refusal(
+          error, "QmmPrefillCoopmatBF16x16Sg32",
+          "cooperative_matrix_bf16_16x16x16_sg32");
+      continue;
+    }
     // 16x16x16 fp16-operand twin (dispatch's coopmat16_reachable mirror):
     // the q4 g64 transposed cell here is exactly that route's shape, so
     // on a device advertising it the claim lands before the FMA arm.
     const bool coopmat16_arm = !rb && !coopmat_reachable &&
+        !coopmat16_wave64_arm && !coopmat16_sg32_arm &&
         !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
         c.cooperative_matrix_bf16 &&
         omarchy::cooperative_matrix_advertises(
@@ -910,32 +963,6 @@ TEST_CASE("bf16 q4 g64 prefill routes per the profile") {
             omarchy::qmm_prefill_coopmat_shape_f16x16())) {
       expect_simulated_refusal(
           error, "QmmPrefillCoopmat16BF16", "cooperative_matrix_fp16_16x16x16");
-      continue;
-    }
-    // 16x16x16 bf16-operand twin, wave64 (dispatch's RADV-route mirror,
-    // which sits ahead of the sg32 coopmat16 route inside
-    // MLX_OMARCHY_BF16_DIRECT): subgroup_size == 64 or an admitted
-    // pin-64, and the bf16 16x16x16 subgroup shape advertised. The
-    // m=64/k=128 cell satisfies the %16/%64 tile alignment, so only
-    // the capability clauses remain.
-    const bool coopmat16_wave64_arm = !rb && !coopmat_reachable &&
-        !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
-        omarchy::env_str("MLX_OMARCHY_NO_COOPMAT16") == nullptr &&
-        (c.subgroup_size == 64u || c.subgroup_size_64_admitted) &&
-        omarchy::cooperative_matrix_advertises(
-            c.cooperative_matrix_shapes,
-            omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
-        (16u * 32u * 2u + 16u * 16u * 4u) <=
-            c.max_compute_shared_memory_size;
-    if (coopmat16_wave64_arm &&
-        !(omarchy::cooperative_matrix_advertises(
-              hw().cooperative_matrix_shapes,
-              omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
-          (hw().subgroup_size == 64u ||
-              hw().subgroup_size_64_admitted))) {
-      expect_simulated_refusal(
-          error, "QmmPrefillCoopmatBF16x16",
-          "cooperative_matrix_bf16_16x16x16_wave64");
       continue;
     }
     REQUIRE_MESSAGE(error.empty(), error);
@@ -960,6 +987,8 @@ TEST_CASE("bf16 q4 g64 prefill routes per the profile") {
           kernel,
           id(coopmat16_wave64_arm
                  ? omarchy::ComputeKernel::QmmPrefillCoopmatBF16x16
+             : coopmat16_sg32_arm
+                 ? omarchy::ComputeKernel::QmmPrefillCoopmatBF16x16Sg32
              : coopmat16_arm
                  ? omarchy::ComputeKernel::QmmPrefillCoopmat16BF16
                  : omarchy::ComputeKernel::QmmPrefillFmaBF16));

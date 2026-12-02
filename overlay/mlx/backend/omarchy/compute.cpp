@@ -910,6 +910,7 @@
 #include "matmul_bf16_coopmat_xe16.h"
 #include "qmm_coopmat16_xe.h"
 #include "qmm_coopmat16_bf16.h"
+#include "qmm_coopmat16_bf16_sg32.h"
 #endif
 
 namespace mlx::core::omarchy {
@@ -2451,6 +2452,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_coopmat16_xe, qmm_coopmat16_xe_size};
     case ComputeKernel::QmmPrefillCoopmatBF16x16:
       return {qmm_coopmat16_bf16, qmm_coopmat16_bf16_size};
+    case ComputeKernel::QmmPrefillCoopmatBF16x16Sg32:
+      return {
+          qmm_coopmat16_bf16_sg32,
+          qmm_coopmat16_bf16_sg32_size};
     case ComputeKernel::SdpaCausalFlashCoopmat16BF16:
       return {
           sdpa_prefill_flash_causal_coopmat16_bf16,
@@ -2476,6 +2481,7 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::MatmulBF16CoopmatXe16:
     case ComputeKernel::QmmPrefillCoopmat16XeBF16:
     case ComputeKernel::QmmPrefillCoopmatBF16x16:
+    case ComputeKernel::QmmPrefillCoopmatBF16x16Sg32:
     case ComputeKernel::SdpaCausalFlashCoopmat16BF16:
       break;
 #endif
@@ -3071,6 +3077,12 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // 64-lane workgroup (qmm_coopmat16_bf16.comp).
     case ComputeKernel::QmmPrefillCoopmat16BF16:
       return 64u;
+
+    // 32-lane workgroup (qmm_coopmat16_bf16.comp -DUSE_SG32): one
+    // subgroup owns the same 16-row tile, natively on G17C or pinned on
+    // parts that admit requiredSubgroupSize = 32 at this size.
+    case ComputeKernel::QmmPrefillCoopmatBF16x16Sg32:
+      return 32u;
 
     // 128-lane workgroups (SLOTS_PER_GROUP=4 or ROPE_NORM_THREADS=128).
     case ComputeKernel::QmmVecQ4WordSubgroupF16:

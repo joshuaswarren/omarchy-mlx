@@ -31,7 +31,18 @@ const uint MAT_K = 16u;
 const uint W_STRIDE = 32u;
 const uint NB = TILE_N / MAT_N; // 2 N-blocks per tile
 
+// USE_SG32: the subgroup-32 build for parts whose native subgroup is 32
+// lanes (G17C: the fGeMM16x16x16 shape the deployed M5 driver advertises
+// on the subgroup-32 row, aurora mesa hk_physical_device.c). One 32-lane
+// subgroup still owns one 16-row x 32-col tile; each lane dequantizes both
+// u32 halves of its column's 16-wide K slice instead of one (the 64-lane
+// build splits that pair across g_wpart). Tile geometry, shared-memory
+// shape, accumulator count and drain order are unchanged.
+#ifdef USE_SG32
+layout(local_size_x = 32) in;
+#else
 layout(local_size_x = 64) in;
+#endif
 
 layout(set = 0, binding = 0, std430) readonly buffer InputX {
   bfloat16_t values[];
@@ -91,6 +102,29 @@ uint16_t out_store(float value) {
   return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
 
+// One packed u32 (8 nibbles) of column `g_wcol`'s K slice dequantized into
+// w_s rows `8 * part` through `8 * part + 7` with the shipped f32 dequant
+// math, rounded to bf16 on store.
+void deq_word(uint packed, uint part, float scale, float bias) {
+  uint w_base = 8u * part * W_STRIDE + g_wcol;
+  w_s[w_base + 0u * W_STRIDE] =
+      bfloat16_t(scale * float(packed & 0xFu) + bias);
+  w_s[w_base + 1u * W_STRIDE] =
+      bfloat16_t(scale * float((packed >> 4u) & 0xFu) + bias);
+  w_s[w_base + 2u * W_STRIDE] =
+      bfloat16_t(scale * float((packed >> 8u) & 0xFu) + bias);
+  w_s[w_base + 3u * W_STRIDE] =
+      bfloat16_t(scale * float((packed >> 12u) & 0xFu) + bias);
+  w_s[w_base + 4u * W_STRIDE] =
+      bfloat16_t(scale * float((packed >> 16u) & 0xFu) + bias);
+  w_s[w_base + 5u * W_STRIDE] =
+      bfloat16_t(scale * float((packed >> 20u) & 0xFu) + bias);
+  w_s[w_base + 6u * W_STRIDE] =
+      bfloat16_t(scale * float((packed >> 24u) & 0xFu) + bias);
+  w_s[w_base + 7u * W_STRIDE] =
+      bfloat16_t(scale * float(packed >> 28u) + bias);
+}
+
 void qmm_tile(uint tile_row, uint tile_col, uint b) {
   uint row_base = tile_row * TILE_M;
   uint col_base = tile_col * TILE_N;
@@ -123,25 +157,18 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
     }
     for (uint step = 0u; step < CHUNK_K / STEP_K; ++step) {
       uint k_base = chunk * CHUNK_K + step * STEP_K;
+#ifdef USE_SG32
+      // 32 lanes x 2 word halves cover the same 16 x 32 dequant tile.
+      for (uint part = 0u; part < 2u; ++part) {
+        uint packed = column_ok
+            ? input_w.values[w_row + k_base / 8u + part] : 0u;
+        deq_word(packed, part, scale, bias);
+      }
+#else
       uint packed = column_ok
           ? input_w.values[w_row + k_base / 8u + g_wpart] : 0u;
-      uint w_base = 8u * g_wpart * W_STRIDE + g_wcol;
-      w_s[w_base + 0u * W_STRIDE] =
-          bfloat16_t(scale * float(packed & 0xFu) + bias);
-      w_s[w_base + 1u * W_STRIDE] =
-          bfloat16_t(scale * float((packed >> 4u) & 0xFu) + bias);
-      w_s[w_base + 2u * W_STRIDE] =
-          bfloat16_t(scale * float((packed >> 8u) & 0xFu) + bias);
-      w_s[w_base + 3u * W_STRIDE] =
-          bfloat16_t(scale * float((packed >> 12u) & 0xFu) + bias);
-      w_s[w_base + 4u * W_STRIDE] =
-          bfloat16_t(scale * float((packed >> 16u) & 0xFu) + bias);
-      w_s[w_base + 5u * W_STRIDE] =
-          bfloat16_t(scale * float((packed >> 20u) & 0xFu) + bias);
-      w_s[w_base + 6u * W_STRIDE] =
-          bfloat16_t(scale * float((packed >> 24u) & 0xFu) + bias);
-      w_s[w_base + 7u * W_STRIDE] =
-          bfloat16_t(scale * float(packed >> 28u) + bias);
+      deq_word(packed, g_wpart, scale, bias);
+#endif
       barrier();
 
       // One matmad step: A 16x16 bf16 x B 16x16 bf16 -> acc 16x16 f32.
@@ -167,13 +194,17 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
   }
 
   // The single subgroup stores its 16x16 accumulators to scratch, then
-  // all 64 lanes scatter the f32 elements to the bf16 output.
+  // all lanes scatter the f32 elements to the bf16 output.
   for (uint cb = 0u; cb < NB; ++cb) {
     coopMatStore(
         acc[cb], drain_s, 0u, MAT_N,
         gl_CooperativeMatrixLayoutRowMajor);
     barrier();
+#ifdef USE_SG32
+    for (uint idx = g_lid; idx < MAT_M * MAT_N; idx += 32u) {
+#else
     for (uint idx = g_lid; idx < MAT_M * MAT_N; idx += 64u) {
+#endif
       uint r = idx / MAT_N;
       uint c = idx % MAT_N;
       uint out_row = row_base + r;
@@ -190,8 +221,10 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
 
 void main() {
   g_lid = gl_LocalInvocationID.x;
-  // One 64-lane subgroup per workgroup; lanes split the w_s stores by
-  // 8-row parts over the same 32-column span as the shipped kernel.
+  // One subgroup per workgroup (64 lanes default, 32 under USE_SG32);
+  // lanes split the w_s stores by 8-row parts over the same 32-column
+  // span as the shipped kernel. Under USE_SG32 each lane covers both
+  // parts and g_wpart is unused.
   g_wcol = g_lid % 32u;
   g_wpart = g_lid / 32u;
   g_k_chunks = params.matrix_k / CHUNK_K;

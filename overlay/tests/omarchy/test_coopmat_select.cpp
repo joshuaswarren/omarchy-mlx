@@ -205,6 +205,43 @@ TEST_CASE("RADV GFX1201 advertises the 16x16x16 bf16 route, not the 8x8x8 f32 on
       adv, omarchy::qmm_prefill_coopmat_shape()));
 }
 
+TEST_CASE("G17C advertises the 16x16x16 bf16 route on the subgroup-32 row") {
+  // Shapes as listed by the aurora driver's cooperative-matrix table for
+  // AGX3C (mesa hk_physical_device.c, the deployed M5 driver): 16- and
+  // 8-wide subgroup shapes with fp16 and bf16 A/B operands feeding f32
+  // accumulators (bf16 also lists a bf16 accumulator), the bf16/f16
+  // mixed-operand swaps at size 16, and int8 entries that record as
+  // Other. The {BF16,BF16,F32} 16x16x16 subgroup entry is the
+  // fGeMM16x16x16 shape the sg32 QMM prefill kernel runs.
+  const std::vector<CoopmatShape> adv = {
+      {16u, 16u, 16u, CoopmatType::Float16, CoopmatType::Float16,
+       CoopmatType::Float32, CoopmatType::Float32, CoopmatScope::Subgroup,
+       false},
+      {16u, 16u, 16u, CoopmatType::BFloat16, CoopmatType::BFloat16,
+       CoopmatType::Float32, CoopmatType::Float32, CoopmatScope::Subgroup,
+       false},
+      {16u, 16u, 16u, CoopmatType::BFloat16, CoopmatType::BFloat16,
+       CoopmatType::BFloat16, CoopmatType::BFloat16, CoopmatScope::Subgroup,
+       false},
+      {16u, 16u, 16u, CoopmatType::BFloat16, CoopmatType::Float16,
+       CoopmatType::Float32, CoopmatType::Float32, CoopmatScope::Subgroup,
+       false},
+      {16u, 16u, 16u, CoopmatType::Float16, CoopmatType::BFloat16,
+       CoopmatType::Float32, CoopmatType::Float32, CoopmatScope::Subgroup,
+       false},
+      {8u, 8u, 8u, CoopmatType::Float16, CoopmatType::Float16,
+       CoopmatType::Float32, CoopmatType::Float32, CoopmatScope::Subgroup,
+       false},
+      {16u, 16u, 16u, CoopmatType::Other, CoopmatType::Other,
+       CoopmatType::Other, CoopmatType::Other, CoopmatScope::Subgroup,
+       false},
+  };
+  CHECK(omarchy::cooperative_matrix_advertises(
+      adv, omarchy::qmm_prefill_coopmat16_bf16_shape()));
+  CHECK_FALSE(omarchy::cooperative_matrix_advertises(
+      adv, omarchy::qmm_prefill_coopmat_shape()));
+}
+
 TEST_CASE("the 8x8x8 devices do not match the 16x16x16 route") {
   CHECK_FALSE(omarchy::cooperative_matrix_advertises(
       agx3b_shapes(), omarchy::qmm_prefill_coopmat16_bf16_shape()));

@@ -1607,6 +1607,12 @@ enum class ComputeKernel : uint16_t {
   ReduceRowCombineF32,
   ReduceRowCombineF16,
   ReduceRowCombineBF16,
+  // Subgroup-32 build of the bf16 16x16x16 QMM prefill coopmat kernel for
+  // parts whose native subgroup is 32 lanes (G17C: the fGeMM16x16x16
+  // shape the deployed M5 driver advertises on its subgroup-32 row):
+  // shaders/qmm_coopmat16_bf16.comp -DUSE_SG32, one 32-lane subgroup per
+  // workgroup. Appended to keep profile kernel ids stable.
+  QmmPrefillCoopmatBF16x16Sg32,
   Count,
 };
 
