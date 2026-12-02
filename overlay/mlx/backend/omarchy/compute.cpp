@@ -789,6 +789,7 @@
 #include "inkling_rel_logits_mask_bf16.h"
 #include "inkling_message_gate_pre_down_bf16.h"
 #include "inkling_message_gate_pre_down_token_bf16.h"
+#include "inkling_message_gate_pre_down_tile_bf16.h"
 #include "inkling_moe_router_scores_sg32_f32.h"
 #include "inkling_moe_router_topk_f32.h"
 #include "reduce_row_chunk_f32.h"
@@ -2788,6 +2789,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           inkling_message_gate_pre_down_token_bf16,
           inkling_message_gate_pre_down_token_bf16_size};
+    case ComputeKernel::InklingMessageGatePreDownTileBF16:
+      return {
+          inkling_message_gate_pre_down_tile_bf16,
+          inkling_message_gate_pre_down_tile_bf16_size};
     case ComputeKernel::InklingMoeRouterScoresSg32F32:
       return {inkling_moe_router_scores_sg32_f32, inkling_moe_router_scores_sg32_f32_size};
     case ComputeKernel::InklingMoeRouterTopKF32:

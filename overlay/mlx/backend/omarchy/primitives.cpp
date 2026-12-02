@@ -25574,17 +25574,31 @@ void InklingMessageGatePreDown::eval_gpu(
 
   std::array<omarchy::ComputeBinding, 4> bindings{
       binding(hv), binding(mv), binding(wv), binding(out)};
-  // Workgroup-per-token variant: one norm reduction + one staged bf16 copy
-  // per token instead of R passes over both input rows. Eligible when the
-  // shared-staged normed vector (2*D packed bf16) fits and R fits the
-  // four-lanes-per-row fanout. MLX_OMARCHY_MG_PREDOWN_TOKEN=0 keeps the
-  // row-per-workgroup kernel for A/B.
-  const char* tok_env = omarchy::env_str("MLX_OMARCHY_MG_PREDOWN_TOKEN");
-  const bool token_env_off = tok_env != nullptr && std::strcmp(tok_env, "0") == 0;
+  // Kernel selection, best first: the 64-token tile build streams down_w
+  // once per workgroup instead of once per token; the workgroup-per-token
+  // build still does one norm reduction + one staged bf16 copy per token
+  // instead of R passes over both input rows; the row-per-workgroup build
+  // is the original. MLX_OMARCHY_MG_PREDOWN=row|token|tile pins a variant
+  // for A/B; unset picks the fastest eligible.
+  const char* sel_env = omarchy::env_str("MLX_OMARCHY_MG_PREDOWN");
+  const std::string sel = sel_env == nullptr ? "" : std::string(sel_env);
   const auto& mg_caps = omarchy::device(s.device.index).capabilities();
-  const bool token_ok = !token_env_off && R <= 64u && D <= 4096u &&
+  const bool can_tile = R <= 64u &&
+      mg_caps.max_compute_shared_memory_size >= 18944u;
+  const bool can_token = R <= 64u && D <= 4096u &&
       mg_caps.max_compute_shared_memory_size >= 20480u;
-  if (token_ok) {
+  const bool tile_ok = can_tile && (sel.empty() || sel == "tile");
+  const bool token_ok = can_token &&
+      ((sel.empty() && !tile_ok) || sel == "token");
+  if (tile_ok) {
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingMessageGatePreDownTileBF16,
+        bindings,
+        params,
+        checked_u32((N + 63u) / 64u, tag, out),
+        1u,
+        1u);
+  } else if (token_ok) {
     encoder.dispatch_compute(
         omarchy::ComputeKernel::InklingMessageGatePreDownTokenBF16,
         bindings,

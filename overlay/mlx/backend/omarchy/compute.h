@@ -1714,6 +1714,11 @@ enum class ComputeKernel : uint16_t {
   // per token, shared-staged bf16 normed vector, four lanes per output
   // row). Appended before Count so earlier ComputeKernel ids stay stable.
   InklingMessageGatePreDownTokenBF16,
+  // 64-token tile Inkling-2 MessageGate pre-norm + down_proj
+  // (shaders/inkling_message_gate_pre_down_tile.comp, 4-lane norm groups,
+  // 64x64 K-chunked bf16 GEMM, weights streamed once per workgroup).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  InklingMessageGatePreDownTileBF16,
   Count,
 };
 
