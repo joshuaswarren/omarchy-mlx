@@ -313,14 +313,14 @@ const SimulationProfile kProfiles[] = {
         "m5-g17c",
         "honeykrisp_fork",
         "Apple M5 Max (G17C B1) device name over a native-32 subgroup "
-        "with the bf16/fp16 16x16x16 coopmat rows the deployed M5 driver "
-        "advertises (fGeMM16x16x16 on AGX3C)",
+        "with the fp32 8x8x8 and bf16/fp16 16x16x16 coopmat rows the "
+        "deployed M5 driver advertises by default (fGeMM on AGX3C)",
         32,
         VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
             VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
             VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT,
         kAllSubgroupOps,
-        0,
+        1,
         0,
         0,
         0,

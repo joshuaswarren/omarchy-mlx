@@ -461,11 +461,12 @@ TEST_CASE("capability report is stamped with the active profile") {
     CHECK(c.cooperative_matrix_bf16 == h.cooperative_matrix_bf16);
   } else if (profile_is(kM5G17C)) {
     // AGX3C-class part: native-32 subgroup, full op mask, the G17C B1
-    // device name, and the 16x16x16 fp16 coopmat shape with its bf16
-    // twin where the hardware backs the bf16 extension. The profile
-    // keeps the fp32 8x8x8 claim off the list.
+    // device name, the fp32 8x8x8 coopmat row the deployed driver
+    // advertises without an env opt-in, and the 16x16x16 fp16 coopmat
+    // shape with its bf16 twin where the hardware backs the bf16
+    // extension.
     CHECK_EQ(c.subgroup_size, 32u);
-    CHECK_FALSE(c.cooperative_matrix_f32_8);
+    CHECK(c.cooperative_matrix_f32_8);
     CHECK_EQ(c.device_name, "Apple M5 Max (G17C B1)");
     CHECK((c.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
           0);
