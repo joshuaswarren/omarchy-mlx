@@ -3601,6 +3601,98 @@ def _select_copy(a, dim, idx):
     sl = [slice(None)] * a.ndim
     sl[dim % a.ndim] = int(idx)
     return a[tuple(sl)]
+def _up_scales(p, k, nd):
+    # aten vec overloads name it scale_factors; default overloads name it
+    # scales (1-D) or scales_d/scales_h/scales_w, positional or by name.
+    sf = k.get("scale_factors")
+    if sf is not None:
+        vals = list(sf) if isinstance(sf, (list, tuple)) else [sf] * nd
+        return [float(v) for v in vals]
+    # A single list/tuple positional is the vec overload's per-axis vector
+    # (F.interpolate dispatches aten.upsample_*.vec(x, None, [sx, sy])).
+    if len(p) == 1 and isinstance(p[0], (list, tuple)):
+        return [float(v) for v in p[0]]
+    if nd == 1:
+        return [p[-1] if p else k.get("scales")]
+    names = ("scales_h", "scales_w") if nd == 2 else (
+        "scales_d", "scales_h", "scales_w")
+    vals = list(p) + [None] * (nd - len(p))
+    return [v if v is not None else k.get(n) for v, n in zip(vals, names)]
+
+
+def _interp_axis(x, axis, out, mode, align, scale=None):
+    # torch's source position for one spatial axis: align_corners maps the
+    # endpoints, otherwise half-pixel centers; positions clamp to bounds.
+    # An explicit scale_factor sets the source stride to 1/scale
+    # (aten area_pixel_compute_scale); out_size uses n/out instead.
+    n = x.shape[axis]
+    if align and out > 1:
+        pos = mx.arange(out, dtype=mx.float32) * (n - 1) / (out - 1)
+    elif align:
+        pos = mx.zeros((out,), dtype=mx.float32)
+    else:
+        step = 1.0 / scale if scale and scale > 0 else n / out
+        pos = (mx.arange(out, dtype=mx.float32) + 0.5) * step - 0.5
+        if mode != "bicubic":
+            # linear/nearest clip the position; bicubic computes t from
+            # the unclipped position and only clamps the tap indices.
+            pos = mx.clip(pos, 0.0, float(n - 1))
+    shp = [1] * x.ndim
+    shp[axis] = out
+    if mode == "bicubic":
+        # Keys cubic convolution, a = -0.75 — torch's bicubic kernel;
+        # taps at floor(pos)-1 .. floor(pos)+2, indices clamped.
+        a, t = -0.75, pos - mx.floor(pos)
+        acc = None
+        for j in range(4):
+            d = mx.abs(t - (j - 1))
+            d2, d3 = d * d, d * d * d
+            w = mx.where(d <= 1.0,
+                         (a + 2) * d3 - (a + 3) * d2 + 1,
+                         a * d3 - 5 * a * d2 + 8 * a * d - 4 * a)
+            w = mx.where(d < 2.0, w, mx.zeros_like(w))
+            idx = mx.clip((mx.floor(pos) + (j - 1)).astype(mx.int32), 0, n - 1)
+            acc = mx.take(x, idx, axis=axis) * mx.reshape(w, shp) if acc is None \
+                else acc + mx.take(x, idx, axis=axis) * mx.reshape(w, shp)
+        return acc
+    lo = mx.floor(pos).astype(mx.int32)
+    hi = mx.clip(lo + 1, 0, n - 1)
+    w = mx.reshape((pos - mx.floor(pos)).astype(x.dtype), shp)
+    return mx.take(x, lo, axis=axis) * (1 - w) + \
+        mx.take(x, hi, axis=axis) * w
+
+
+def _upsample(a, out_size, scales, mode, align):
+    # aten.upsample_*: output_size wins; otherwise out = floor(in*scale).
+    x = _mx(a)
+    scales = [float(np.ravel(s)[0]) if s is not None else None
+              for s in scales]
+    if out_size is not None:
+        sizes = [int(s) for s in out_size]
+    elif all(s is not None for s in scales):
+        sizes = [int(np.floor(x.shape[2 + i] * s))
+                 for i, s in enumerate(scales)]
+    else:
+        return _raise("upsample size")
+    # aten's default overload passes output_size AND scales; a present
+    # scale still sets the source stride (area_pixel_compute_scale).
+    if mode == "nearest":
+        for i, o in enumerate(sizes):
+            n = x.shape[2 + i]
+            s = scales[i]
+            step = 1.0 / s if s and s > 0 else n / o
+            idx = mx.clip(mx.floor(mx.arange(o, dtype=mx.float32) * step)
+                          .astype(mx.int32), 0, n - 1)
+            x = mx.take(x, idx, axis=2 + i)
+        return x
+    if x.dtype not in (mx.float32, mx.float16, mx.bfloat16):
+        _raise("upsample " + mode + " dtype")
+    for i, o in enumerate(sizes):
+        x = _interp_axis(x, 2 + i, o,
+                         "bicubic" if mode == "bicubic" else "linear",
+                         bool(align),
+                         scale=scales[i])
+    return x
 
 
 
@@ -4174,6 +4266,22 @@ _FUNC_SPECS = {
     "replication_pad1d_backward": lambda go, a, pad: _pad_bwd(go, a, pad, 1, "edge"),
     "replication_pad2d_backward": lambda go, a, pad: _pad_bwd(go, a, pad, 2, "edge"),
     "replication_pad3d_backward": lambda go, a, pad: _pad_bwd(go, a, pad, 3, "edge"),
+    # PT-AL-ac: aten upsample family — separable gather+lerp over each
+    # spatial axis; bicubic is the Keys a=-0.75 kernel torch uses.
+    "upsample_nearest1d": lambda a, os=None, *p, output_size=None, **k: _upsample(
+        a, os if os is not None else output_size, _up_scales(p, k, 1), "nearest", None),
+    "upsample_nearest2d": lambda a, os=None, *p, output_size=None, **k: _upsample(
+        a, os if os is not None else output_size, _up_scales(p, k, 2), "nearest", None),
+    "upsample_nearest3d": lambda a, os=None, *p, output_size=None, **k: _upsample(
+        a, os if os is not None else output_size, _up_scales(p, k, 3), "nearest", None),
+    "upsample_linear1d": lambda a, os=None, ac=False, *p, output_size=None, **k: _upsample(
+        a, os if os is not None else output_size, _up_scales(p, k, 1), "linear", k.get("align_corners", ac)),
+    "upsample_bilinear2d": lambda a, os=None, ac=False, *p, output_size=None, **k: _upsample(
+        a, os if os is not None else output_size, _up_scales(p, k, 2), "bilinear", k.get("align_corners", ac)),
+    "upsample_bicubic2d": lambda a, os=None, ac=False, *p, output_size=None, **k: _upsample(
+        a, os if os is not None else output_size, _up_scales(p, k, 2), "bicubic", k.get("align_corners", ac)),
+    "upsample_trilinear3d": lambda a, os=None, ac=False, *p, output_size=None, **k: _upsample(
+        a, os if os is not None else output_size, _up_scales(p, k, 3), "trilinear", k.get("align_corners", ac)),
     "softmax": _softmax,
     "_softmax": lambda a, dim, half=False: mx.softmax(a, axis=dim),
     "gelu": lambda a, approximate="none": a * mx.sigmoid(1.702 * a) if approximate == "tanh" else 0.5 * a * (1.0 + mx.erf(a / math.sqrt(2.0))),

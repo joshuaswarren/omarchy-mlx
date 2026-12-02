@@ -3077,6 +3077,129 @@ class TestHistogramFamily(unittest.TestCase):
             ATEN_TABLE["meshgrid"](
                 [mx.array(t1.numpy()), mx.array(t2.numpy())], "zy")
 
+    def test_upsample_family_parity(self):
+        """PT-AL-ac: aten upsample family — nearest/linear/bicubic in
+        1..3 spatial dims, output_size and scales paths, align_corners
+        both ways. Parity vs torch."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+        import torch.nn.functional as F
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(17)
+        x3 = torch.randn(1, 2, 5)
+        x4 = torch.randn(1, 2, 3, 4)
+        x5 = torch.randn(1, 2, 3, 4, 5)
+        m3, m4, m5 = (mx.array(t.numpy()) for t in (x3, x4, x5))
+
+        def got(name, *args, **kw):
+            return ATEN_TABLE[name](*args, **kw)
+
+        def close(g, r, tol=1e-4):
+            g = torch.from_numpy(np.array(g))
+            self.assertEqual(tuple(g.shape), tuple(r.shape))
+            self.assertTrue(
+                torch.allclose(g.float(), r.float(), atol=tol), (g, r))
+
+        # nearest — all three ranks, size + scale_factor paths
+        close(got("upsample_nearest1d", m3, [9]),
+              F.interpolate(x3, size=[9], mode="nearest"))
+        close(got("upsample_nearest2d", m4, [5, 7]),
+              F.interpolate(x4, size=[5, 7], mode="nearest"))
+        close(got("upsample_nearest3d", m5, [4, 5, 6]),
+              F.interpolate(x5, size=[4, 5, 6], mode="nearest"))
+        close(got("upsample_nearest2d", m4, None, 2.0, 1.5),
+              F.interpolate(x4, scale_factor=[2.0, 1.5], mode="nearest"))
+        close(got("upsample_nearest2d", m4, [2, 2]),
+              F.interpolate(x4, size=[2, 2], mode="nearest"))
+
+        # linear — align_corners both ways, up and down
+        close(got("upsample_linear1d", m3, [9], False),
+              F.interpolate(x3, size=[9], mode="linear",
+                            align_corners=False))
+        close(got("upsample_linear1d", m3, [9], True),
+              F.interpolate(x3, size=[9], mode="linear",
+                            align_corners=True))
+        close(got("upsample_bilinear2d", m4, [5, 7], False),
+              F.interpolate(x4, size=[5, 7], mode="bilinear",
+                            align_corners=False))
+        close(got("upsample_bilinear2d", m4, [5, 7], True),
+              F.interpolate(x4, size=[5, 7], mode="bilinear",
+                            align_corners=True))
+        close(got("upsample_bilinear2d", m4, [2, 3], False),
+              F.interpolate(x4, size=[2, 3], mode="bilinear",
+                            align_corners=False))
+        close(got("upsample_trilinear3d", m5, [4, 5, 6], False),
+              F.interpolate(x5, size=[4, 5, 6], mode="trilinear",
+                            align_corners=False))
+        close(got("upsample_trilinear3d", m5, [2, 3, 4], True),
+              F.interpolate(x5, size=[2, 3, 4], mode="trilinear",
+                            align_corners=True))
+
+        # bicubic — unclipped position keeps edge taps' weights
+        close(got("upsample_bicubic2d", m4, [6, 7], False),
+              F.interpolate(x4, size=[6, 7], mode="bicubic",
+                            align_corners=False), 1e-3)
+        close(got("upsample_bicubic2d", m4, [6, 7], True),
+              F.interpolate(x4, size=[6, 7], mode="bicubic",
+                            align_corners=True), 1e-3)
+        close(got("upsample_bicubic2d", m4, [2, 2], False),
+              F.interpolate(x4, size=[2, 2], mode="bicubic",
+                            align_corners=False), 1e-3)
+        close(got("upsample_bicubic2d", m4, [9, 13], False),
+              F.interpolate(x4, size=[9, 13], mode="bicubic",
+                            align_corners=False), 1e-3)
+
+        # non-integer scale_factor — aten strides the source at 1/scale,
+        # not n/out, when the scale does not divide the size exactly
+        x33 = torch.randn(1, 1, 3, 3)
+        m33 = mx.array(x33.numpy())
+        close(got("upsample_nearest2d", m33, None, 1.6, 1.6),
+              F.interpolate(x33, scale_factor=1.6, mode="nearest"))
+        close(got("upsample_linear1d", m3, None, False, 1.5),
+              F.interpolate(x3, scale_factor=1.5, mode="linear",
+                            align_corners=False))
+        close(got("upsample_bilinear2d", m33, None, False, 1.5, 1.5),
+              F.interpolate(x33, scale_factor=1.5, mode="bilinear",
+                            align_corners=False))
+        close(got("upsample_trilinear3d", m5, None, False, 1.5, 1.5, 1.5),
+              F.interpolate(x5, scale_factor=1.5, mode="trilinear",
+                            align_corners=False))
+        close(got("upsample_bicubic2d", m33, None, False, 1.5, 1.5),
+              F.interpolate(x33, scale_factor=1.5, mode="bicubic",
+                            align_corners=False), 1e-3)
+
+        # output_size AND scales both given — the scale still strides
+        # the source (aten's default overload; out != floor(in*scale))
+        close(got("upsample_bilinear2d", m33, [6, 6], False, 1.5, 1.5),
+              torch.ops.aten.upsample_bilinear2d(x33, [6, 6], False,
+                                                 1.5, 1.5))
+        close(got("upsample_nearest2d", m33, [5, 5], 1.4, 1.4),
+              torch.ops.aten.upsample_nearest2d(x33, [5, 5], 1.4, 1.4))
+
+        # positional .vec overloads — F.interpolate dispatches
+        # upsample_*.vec(x, None, [sx, sy]) ((x, None, align, [sx, sy])
+        # for the linear modes): the scale vector arrives as one
+        # list positional
+        close(got("upsample_nearest2d", m4, None, [2.0, 1.5]),
+              torch.ops.aten.upsample_nearest2d.vec(x4, None, [2.0, 1.5]))
+        close(got("upsample_bilinear2d", m4, None, False, [1.5, 1.5]),
+              torch.ops.aten.upsample_bilinear2d.vec(x4, None, False,
+                                                     [1.5, 1.5]))
+        close(got("upsample_bicubic2d", m4, None, True, [1.7, 2.0]),
+              torch.ops.aten.upsample_bicubic2d.vec(x4, None, True,
+                                                    [1.7, 2.0]), 1e-3)
+
+        # output_size by keyword
+        close(got("upsample_nearest2d", m4, output_size=[5, 7]),
+              F.interpolate(x4, size=[5, 7], mode="nearest"))
+        close(got("upsample_bilinear2d", m4, output_size=[6, 6],
+                  align_corners=True),
+              F.interpolate(x4, size=[6, 6], mode="bilinear",
+                            align_corners=True))
+
 
     def test_trig_family_parity(self):
         """atan2/hypot keep arg order; arccos*/arcsin*/arctan* are exact
