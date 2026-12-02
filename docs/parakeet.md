@@ -164,7 +164,7 @@ use.
 ANE session loaded across CLI calls. Start it with
 `mlx-omarchy-ane-worker --daemon --socket PATH --idle-time-ms N` (same
 `--libane`, `--bundle` and `--seal-expect` arguments as `--serve`), then
-set `MLX_OMARCHY_PK_KEEP_WORKER=1` and `MLX_OMARCHY_ANE_SOCK=PATH`. The
+set `MLX_OMARCHY_ANE_SOCK=PATH`. The
 socket is mode 0600, owner-only and single-instance. The daemon exits on
 its idle timer, SIGTERM, `--stop --socket PATH`, or a lost session (a
 client killed mid-request, a failed submit, or resident exit). The client
