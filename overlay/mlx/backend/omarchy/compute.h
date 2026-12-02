@@ -1611,6 +1611,7 @@ enum class ComputeKernel : uint16_t {
   InklingRmsNormCastSg32BF16,
   GatherQmmTileFpF16,
   GatherQmmTileFpBF16,
+  InklingMoeRouterTopKSg32F32,
   // W8A8 prefill-only shadow quant kernels: runtime activation quantizer,
   // zero-staging direct-int8 f32 coopmat matmul, and expert-grouped MoE
   // gather_int8_matmul (f32 coopmat + portable int32 tile fallback).

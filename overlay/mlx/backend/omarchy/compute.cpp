@@ -778,6 +778,7 @@
 #include "inkling_rms_norm_cast_sg32_bf16.h"
 #include "gather_qmm_tile_fp_f16.h"
 #include "gather_qmm_tile_fp_bf16.h"
+#include "inkling_moe_router_topk_sg32_f32.h"
 #include "qmm_vec6_c4r1_f16.h"
 #include "qmm_vec6_c1r8_f16.h"
 #include "qmm_vec6_c4r1_bf16.h"
@@ -2677,6 +2678,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_tile_fp_f16, gather_qmm_tile_fp_f16_size};
     case ComputeKernel::GatherQmmTileFpBF16:
       return {gather_qmm_tile_fp_bf16, gather_qmm_tile_fp_bf16_size};
+    case ComputeKernel::InklingMoeRouterTopKSg32F32:
+      return {inkling_moe_router_topk_sg32_f32, inkling_moe_router_topk_sg32_f32_size};
     case ComputeKernel::QuantizeInt8ActF32Op:
       return {quantize_int8_act_f32, quantize_int8_act_f32_size};
     case ComputeKernel::QuantizeInt8ActF16Op:
@@ -3102,6 +3105,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::MatmulVecMultiBF16:
     case ComputeKernel::SdpaDecodeNativeTwoPassP1F16:
     case ComputeKernel::SdpaDecodeNativeTwoPassP1F16Hd128:
+    case ComputeKernel::InklingMoeRouterTopKSg32F32:
       return 32u;
 
     // 64-lane workgroup (qmm_coopmat16_bf16.comp).

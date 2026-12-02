@@ -7,11 +7,23 @@
 //   indices: (N, K) uint32  (binding 2, output_offset, K <= 16)
 //   weights: (N, K) float32 (binding 3, aux_offset)
 //
-// Grid = (N, 1, 1), local_size_x = 256. Reads only E floats (512 B for E=128).
+// Grid = (N, 1, 1). Reads only E floats (512 B for E=128).
+//
+// Under -DUSE_SG32=1, one 32-lane subgroup holds up to 8 experts per lane in
+// explicit scalar registers (zero local-array scratch spills) and selects TopK
+// via K iterations of subgroupMax + lowest-index subgroupMin tie-break.
+// The non-SG32 fallback uses a parallel 256-thread shared-memory argmax tree
+// with zero local arrays. Both paths produce bit-identical indices and weights
+// to a serial ascending-index scan.
 
 #version 460
-
+#ifdef USE_SG32
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+#else
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#endif
 
 layout(set = 0, binding = 0, std430) readonly buffer ScoresBuf { float values[]; } scores_data;
 layout(set = 0, binding = 1, std430) readonly buffer BiasBuf { float values[]; } bias_data;
@@ -43,57 +55,153 @@ layout(push_constant) uniform Params {
 } params;
 
 shared float s_score[256];
+shared float s_picked_s[16];
+shared float s_inv_d;
+
+#ifndef USE_SG32
 shared float s_biased[256];
+shared uint s_avail[256];
+shared float s_red_v[256];
+shared uint s_red_e[256];
+#endif
 
 void main() {
   uint t = gl_WorkGroupID.x;
   uint tid = gl_LocalInvocationID.x;
   uint E = params.matrix_m;
   uint K = params.matrix_k;
+  uint sb = params.lhs_offset + t * E;
+  uint bb = params.rhs_offset;
+  uint ib = params.output_offset + t * K;
+  uint wb = params.aux_size + t * K;
+  float neg_inf = uintBitsToFloat(0xff800000u);
 
-  if (tid < E) {
-    float sc = scores_data.values[params.lhs_offset + t * E + tid];
-    s_score[tid] = sc;
-    s_biased[tid] = sc + bias_data.values[params.rhs_offset + tid];
+#ifdef USE_SG32
+  uint e0 = tid;
+  uint e1 = tid + 32u;
+  uint e2 = tid + 64u;
+  uint e3 = tid + 96u;
+  uint e4 = tid + 128u;
+  uint e5 = tid + 160u;
+  uint e6 = tid + 192u;
+  uint e7 = tid + 224u;
+
+  bool a0 = (e0 < E);
+  bool a1 = (e1 < E);
+  bool a2 = (e2 < E);
+  bool a3 = (e3 < E);
+  bool a4 = (e4 < E);
+  bool a5 = (e5 < E);
+  bool a6 = (e6 < E);
+  bool a7 = (e7 < E);
+
+  float b0 = neg_inf, b1 = neg_inf, b2 = neg_inf, b3 = neg_inf;
+  float b4 = neg_inf, b5 = neg_inf, b6 = neg_inf, b7 = neg_inf;
+
+  if (a0) { float sc = scores_data.values[sb + e0]; s_score[e0] = sc; b0 = sc + bias_data.values[bb + e0]; }
+  if (a1) { float sc = scores_data.values[sb + e1]; s_score[e1] = sc; b1 = sc + bias_data.values[bb + e1]; }
+  if (a2) { float sc = scores_data.values[sb + e2]; s_score[e2] = sc; b2 = sc + bias_data.values[bb + e2]; }
+  if (a3) { float sc = scores_data.values[sb + e3]; s_score[e3] = sc; b3 = sc + bias_data.values[bb + e3]; }
+  if (E > 128u) {
+    if (a4) { float sc = scores_data.values[sb + e4]; s_score[e4] = sc; b4 = sc + bias_data.values[bb + e4]; }
+    if (a5) { float sc = scores_data.values[sb + e5]; s_score[e5] = sc; b5 = sc + bias_data.values[bb + e5]; }
+    if (a6) { float sc = scores_data.values[sb + e6]; s_score[e6] = sc; b6 = sc + bias_data.values[bb + e6]; }
+    if (a7) { float sc = scores_data.values[sb + e7]; s_score[e7] = sc; b7 = sc + bias_data.values[bb + e7]; }
   }
   barrier();
 
-  if (tid == 0u) {
-    uint picked[16];
-    float picked_s[16];
-    float denom = 0.0;
-    for (uint k = 0u; k < K; ++k) {
-      uint best_e = 0u;
-      bool found = false;
-      float best_v = 0.0;
-      for (uint e = 0u; e < E; ++e) {
-        bool used = false;
-        for (uint p = 0u; p < k; ++p) {
-          if (picked[p] == e) {
-            used = true;
-            break;
-          }
-        }
-        if (!used) {
-          float v = s_biased[e];
-          if (!found || v > best_v) {
-            found = true;
-            best_v = v;
-            best_e = e;
-          }
-        }
-      }
-      picked[k] = best_e;
-      float ps = s_score[best_e];
-      picked_s[k] = ps;
+  float denom = 0.0;
+  for (uint k = 0u; k < K; ++k) {
+    float lv = neg_inf;
+    uint le = 0xffffffffu;
+    bool has_any = false;
+    if (a0) { lv = b0; le = e0; has_any = true; }
+    if (a1 && (!has_any || b1 > lv)) { lv = b1; le = e1; has_any = true; }
+    if (a2 && (!has_any || b2 > lv)) { lv = b2; le = e2; has_any = true; }
+    if (a3 && (!has_any || b3 > lv)) { lv = b3; le = e3; has_any = true; }
+    if (E > 128u) {
+      if (a4 && (!has_any || b4 > lv)) { lv = b4; le = e4; has_any = true; }
+      if (a5 && (!has_any || b5 > lv)) { lv = b5; le = e5; has_any = true; }
+      if (a6 && (!has_any || b6 > lv)) { lv = b6; le = e6; has_any = true; }
+      if (a7 && (!has_any || b7 > lv)) { lv = b7; le = e7; has_any = true; }
+    }
+    float gmax = subgroupMax(lv);
+    uint cand = (has_any && lv == gmax) ? le : 0xffffffffu;
+    uint win_e = subgroupMin(cand);
+
+    if (win_e == e0) { a0 = false; }
+    else if (win_e == e1) { a1 = false; }
+    else if (win_e == e2) { a2 = false; }
+    else if (win_e == e3) { a3 = false; }
+    else if (E > 128u) {
+      if (win_e == e4) { a4 = false; }
+      else if (win_e == e5) { a5 = false; }
+      else if (win_e == e6) { a6 = false; }
+      else if (win_e == e7) { a7 = false; }
+    }
+
+    if (tid == 0u) {
+      idx_data.values[ib + k] = win_e;
+      float ps = s_score[win_e];
+      s_picked_s[k] = ps;
       denom += ps;
     }
-    float inv_d = params.alpha / (denom + params.beta);
-    uint ib = params.output_offset + t * K;
-    uint wb = params.aux_size + t * K;
-    for (uint k = 0u; k < K; ++k) {
-      idx_data.values[ib + k] = picked[k];
-      wt_data.values[wb + k] = picked_s[k] * inv_d;
-    }
   }
+  if (tid == 0u) {
+    s_inv_d = params.alpha / (denom + params.beta);
+  }
+  barrier();
+  if (tid < K) {
+    wt_data.values[wb + tid] = s_picked_s[tid] * s_inv_d;
+  }
+#else
+  if (tid < E) {
+    float sc = scores_data.values[sb + tid];
+    s_score[tid] = sc;
+    s_biased[tid] = sc + bias_data.values[bb + tid];
+    s_avail[tid] = 1u;
+  } else {
+    s_biased[tid] = neg_inf;
+    s_avail[tid] = 0u;
+  }
+  barrier();
+
+  float denom = 0.0;
+  for (uint k = 0u; k < K; ++k) {
+    s_red_v[tid] = (s_avail[tid] != 0u) ? s_biased[tid] : neg_inf;
+    s_red_e[tid] = (s_avail[tid] != 0u) ? tid : 0xffffffffu;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+      if (tid < stride) {
+        uint ea = s_red_e[tid];
+        uint eb = s_red_e[tid + stride];
+        float va = s_red_v[tid];
+        float vb = s_red_v[tid + stride];
+        bool b_wins = (eb != 0xffffffffu) &&
+                      ((ea == 0xffffffffu) || (vb > va) || (vb == va && eb < ea));
+        if (b_wins) {
+          s_red_v[tid] = vb;
+          s_red_e[tid] = eb;
+        }
+      }
+      barrier();
+    }
+    if (tid == 0u) {
+      uint win_e = s_red_e[0];
+      s_avail[win_e] = 0u;
+      idx_data.values[ib + k] = win_e;
+      float ps = s_score[win_e];
+      s_picked_s[k] = ps;
+      denom += ps;
+    }
+    barrier();
+  }
+  if (tid == 0u) {
+    s_inv_d = params.alpha / (denom + params.beta);
+  }
+  barrier();
+  if (tid < K) {
+    wt_data.values[wb + tid] = s_picked_s[tid] * s_inv_d;
+  }
+#endif
 }

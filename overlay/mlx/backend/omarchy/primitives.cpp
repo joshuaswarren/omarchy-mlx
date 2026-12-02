@@ -23896,8 +23896,10 @@ void InklingMoeRouter::eval_gpu(
     p2.aux_size = checked_item_offset(wt_out, wt_out.size(), tag, idx_out);
     std::array<omarchy::ComputeBinding, 4> b2{
         binding(scores), binding(bi), binding(idx_out), binding(wt_out)};
+    const bool topk_sg32 = inkling_sg32_ok(encoder.device(), 32u);
     encoder.dispatch_compute(
-        omarchy::ComputeKernel::InklingMoeRouterTopKF32,
+        topk_sg32 ? omarchy::ComputeKernel::InklingMoeRouterTopKSg32F32
+                  : omarchy::ComputeKernel::InklingMoeRouterTopKF32,
         b2,
         p2,
         checked_u32(N, tag, idx_out),
