@@ -16,6 +16,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -47,11 +48,17 @@ layout(push_constant) uniform Params {
   uint out_strides[4];
 } params;
 
-shared float s_x[512];
-
 float bf16_load(uint16_t raw) {
   return uintBitsToFloat(uint(raw) << 16u);
 }
+
+// Each lane accumulates d = lane, lane + 32, lane + 64, ... in ascending
+// order and the subgroup sums the 32 partials, so the scores are the same
+// bits as the old shared-memory-staged loop. The chunked loop only moves
+// the loads ahead of the FMAs (16 per lane in flight instead of one), and
+// x is read straight from the buffer (every subgroup reads the same row,
+// so it stays in cache) instead of through barriers.
+const uint CHUNK = 16u;
 
 void main() {
   uint t = gl_WorkGroupID.y;
@@ -62,26 +69,31 @@ void main() {
   uint sg = tid >> 5u;
   uint lane = tid & 31u;
   uint e = gl_WorkGroupID.x * 4u + sg;
+  if (e >= E) {
+    return;
+  }
   uint x_base = params.lhs_offset + t * D;
+  uint w_base = params.rhs_offset + e * D;
 
   float acc = 0.0;
-  for (uint d0 = 0u; d0 < D; d0 += 512u) {
-    uint tile = min(512u, D - d0);
-    for (uint j = tid; j < tile; j += 128u) {
-      s_x[j] = bf16_load(x_data.values[x_base + d0 + j]);
+  uint d = lane;
+  for (; d + (CHUNK - 1u) * 32u < D; d += CHUNK * 32u) {
+    float xv[CHUNK];
+    float wv[CHUNK];
+    [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+      xv[i] = bf16_load(x_data.values[x_base + d + i * 32u]);
+      wv[i] = w_data.values[w_base + d + i * 32u];
     }
-    barrier();
-    if (e < E) {
-      uint wb = params.rhs_offset + e * D + d0;
-      for (uint j = lane; j < tile; j += 32u) {
-        acc = fma(s_x[j], w_data.values[wb + j], acc);
-      }
+    [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+      acc = fma(xv[i], wv[i], acc);
     }
-    barrier();
+  }
+  for (; d < D; d += 32u) {
+    acc = fma(bf16_load(x_data.values[x_base + d]), w_data.values[w_base + d], acc);
   }
 
   float sum = subgroupAdd(acc);
-  if (lane == 0u && e < E) {
+  if (lane == 0u) {
     scores_data.values[params.output_offset + t * E + e] = 1.0 / (1.0 + exp(-sum));
   }
 }
