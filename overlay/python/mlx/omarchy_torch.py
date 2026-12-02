@@ -152,11 +152,14 @@ def _ln_backward(gout, x, normalized_shape, mean, rstd, weight, bias, output_mas
 
 
 
-def _pool_windows(x, k, s, p, d, ceil_mode, name, pad_val=0.0):
+def _pool_windows(x, k, s, p, d, ceil_mode, name, pad_val=0.0,
+                  out_override=None):
     """Shared windowing for aten pools. Returns a strided view of shape
     batch_dims + out_dims + k. x is padded left by `p` with pad_val and
     right by `p` plus enough room for ceil-mode windows to read inside
-    the padded array (the extra cells are torch's clipped pad cells)."""
+    the padded array (the extra cells are torch's clipped pad cells).
+    out_override forces the output count — a denominator pool must use
+    the value pool's count, not its own clip rule."""
     def dimv(v, default):
         if v is None or (not isinstance(v, int) and tuple(v) == ()):
             v = default
@@ -189,6 +192,11 @@ def _pool_windows(x, k, s, p, d, ceil_mode, name, pad_val=0.0):
             o -= 1
         out.append(o)
         extra.append(max(0, (o - 1) * s[i] + ext - (ins + 2 * p[i])))
+    if out_override is not None:
+        out = list(out_override)
+        extra = [max(0, (o - 1) * s[i] + d[i] * (k[i] - 1) + 1
+                     - (x.shape[nb + i] + 2 * p[i]))
+                 for i, o in enumerate(out)]
     ps = list(x.shape[:nb]) + [x.shape[nb + i] + 2 * p[i] + extra[i]
                                for i in range(n)]
     xp = mx.pad(x, [(0, 0)] * nb +
@@ -217,15 +225,18 @@ def _avg_pool(x, k, s, p, ceil_mode, count_include_pad, divisor_override,
     if count_include_pad:
         # divisor = window cells inside the PADDED array: pool an array
         # that is 1 across the whole padded extent (pad cells are
-        # in-bounds); the right-extra clip cells stay 0.
+        # in-bounds); the right-extra clip cells stay 0. The window
+        # count is the value pool's — its ceil clip rule differs from a
+        # p=0 pool's ((o-1)*s >= ins+p vs >= ins+2p).
         nb = x.ndim - n
         o = mx.ones(list(x.shape[:nb]) +
                     [x.shape[nb + i] + 2 * p[i] for i in range(n)],
                     x.dtype)
-        p = (0,) * n
+        ow = _pool_windows(o, k, s, (0,) * n, (1,) * n, ceil_mode, name,
+                           out_override=w.shape[w.ndim - 2 * n:w.ndim - n])
     else:
         o = mx.ones(x.shape, x.dtype)
-    ow = _pool_windows(o, k, s, p, (1,) * n, ceil_mode, name)
+        ow = _pool_windows(o, k, s, p, (1,) * n, ceil_mode, name)
     return sums / mx.sum(ow, axis=axes)
 
 

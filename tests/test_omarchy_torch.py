@@ -2758,6 +2758,18 @@ class TestHistogramFamily(unittest.TestCase):
         g = to_t(ATEN_TABLE["avg_pool1d"](M(xu), [2], [2], [0], False, True))
         r = TF.avg_pool1d(xu, 2)
         self.assertTrue(torch.allclose(g, r, atol=1e-6), (g, r))
+        # ceil clip + incpad: value pool drops a window the divisor
+        # pool's own clip rule would keep (review finding)
+        xz = torch.randn(1, 1, 1)
+        g = to_t(ATEN_TABLE["avg_pool1d"](M(xz), [2], [2], [1], True, True))
+        r = TF.avg_pool1d(xz, 2, 2, 1, True, True)
+        self.assertEqual(tuple(g.shape), tuple(r.shape))
+        self.assertTrue(torch.allclose(g, r, atol=1e-6), (g, r))
+        xz5 = torch.randn(1, 1, 5)
+        g = to_t(ATEN_TABLE["avg_pool1d"](M(xz5), [3], [2], [1], True, True))
+        r = TF.avg_pool1d(xz5, 3, 2, 1, True, True)
+        self.assertEqual(tuple(g.shape), tuple(r.shape))
+        self.assertTrue(torch.allclose(g, r, atol=1e-6), (g, r))
 
         # max_pool: values only, dilation, ceil_mode
         xm = torch.randn(2, 3, 10)
