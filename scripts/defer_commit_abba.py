@@ -37,7 +37,7 @@ import sys
 from pathlib import Path
 
 BENCH = Path(__file__).with_name("bench_decode.py")
-RESULT_PREFIX = '{"engine": "bench_decode"'
+PROVENANCE_PREFIX = "provenance: "
 
 
 def leg_plan(cycles):
@@ -49,13 +49,26 @@ def leg_plan(cycles):
 
 
 def parse_leg(stdout):
-    """Pull the bench_decode result line."""
+    """Pull the bench_decode result line and the provenance line.
+
+    The result serializes sort_keys=True so no fixed key is first;
+    identify the row by its "engine" field after parsing.
+    """
     row = None
+    provenance = None
     for line in stdout.splitlines():
-        if line.startswith(RESULT_PREFIX):
-            row = json.loads(line)
+        if line.startswith(PROVENANCE_PREFIX):
+            provenance = line[len(PROVENANCE_PREFIX):]
+            continue
+        try:
+            parsed = json.loads(line)
+        except ValueError:
+            continue
+        if parsed.get("engine") == "bench_decode":
+            row = parsed
     if row is None:
         raise ValueError("no bench_decode result line in leg output")
+    row["provenance"] = provenance
     return row
 
 
@@ -82,7 +95,11 @@ def summarize(legs):
     for arm, row in legs:
         by_arm.setdefault(arm, []).append(row)
     digests = {row["ids_sha256_16"] for _, row in legs}
+    provenances = {row.get("provenance") for _, row in legs}
     summary = {"digests": sorted(digests), "identical": len(digests) == 1,
+               "provenance": (next(iter(provenances))
+                              if len(provenances) == 1 else None),
+               "provenance_mixed": len(provenances) != 1,
                "arms": {}}
     for arm, rows in by_arm.items():
         rates = [r["decode_tps"] for r in rows]
@@ -111,26 +128,38 @@ def print_table(legs, summary, env_name):
         print(f"speedup {summary['speedup']:.3f}x (B/A)")
     print(f"ids identical: {summary['identical']} "
           f"digests={summary['digests']}")
+    if summary.get("provenance"):
+        print(f"provenance: {summary['provenance']}")
+    if summary.get("provenance_mixed"):
+        print("WARNING: provenance differed across legs — legs did not run "
+              "the same loaded binary")
 
 
 def self_test():
     arms = {"A": "0", "B": "1"}
+    prov = "mlx-omarchy 0.32.2.dev0+abc1234 mx=0.3.2 verified=True h=x f=sha"
     legs = [(a, {"decode_tps": t, "ids_sha256_16": "abc",
-                 "env_value": arms[a]})
+                 "env_value": arms[a], "provenance": prov})
             for a, t in zip(leg_plan(2),
                             [38.0, 40.1, 39.9, 38.2, 38.1, 40.0, 40.2, 38.0])]
     s = summarize(legs)
     assert s["identical"]
+    assert s["provenance"] == prov and not s["provenance_mixed"]
     assert s["arms"]["A"]["median_decode_tps"] == statistics.median(
         [38.0, 38.2, 38.1, 38.0])
     assert s["speedup"] == round(
         statistics.median([40.1, 39.9, 40.0, 40.2]) /
         s["arms"]["A"]["median_decode_tps"], 4)
     div = legs[:1] + [("B", {"decode_tps": 40.0, "ids_sha256_16": "xyz",
-                            "env_value": "1"})] + legs[2:]
+                            "env_value": "1", "provenance": prov})] + legs[2:]
     assert not summarize(div)["identical"]
-    parsed = parse_leg('noise\n{"engine": "bench_decode", "decode_tps": 1.0}\n')
-    assert parsed["decode_tps"] == 1.0
+    mixed = legs[:1] + [("B", {**legs[1][1], "provenance": "other"})] + legs[2:]
+    assert summarize(mixed)["provenance_mixed"]
+    # Real legs serialize sort_keys=True: decode_tps sorts before engine,
+    # so the row is identified by its "engine" field, not a key prefix.
+    parsed = parse_leg('noise\nprovenance: p1 lib=sha256:00\n'
+                       '{"decode_tps": 1.0, "engine": "bench_decode"}\n')
+    assert parsed["decode_tps"] == 1.0 and parsed["provenance"].startswith("p1")
     print("self-test OK")
 
 
