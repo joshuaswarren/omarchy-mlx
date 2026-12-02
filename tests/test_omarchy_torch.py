@@ -4869,6 +4869,10 @@ class TestHistogramFamily(unittest.TestCase):
         g = G("poisson", M(torch.full((5000,), 4.0)))
         self.assertTrue(abs(g.mean() - 4.0) < 0.2)
         self.assertTrue((g >= 0).all())
+        # large rate: float32 Knuth saturates near e^-87 -> normal approx
+        g = G("poisson", M(torch.full((20000,), 200.0)))
+        self.assertTrue(abs(g.mean() - 200.0) < 8.0, g.mean())
+        self.assertTrue(abs(g.var() - 200.0) < 40.0, g.var())
 
         # multinomial: 1-D and batched
         g = G("multinomial", M(torch.tensor([0.0, 0.0, 1.0])), 5, True)

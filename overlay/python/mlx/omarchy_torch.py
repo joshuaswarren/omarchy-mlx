@@ -4454,12 +4454,18 @@ def _rshape(size):
 
 def _poisson(rate):
     rate = _mx(rate).astype(mx.float32)
-    lam = float(np.max(np.array(rate)))
-    # Knuth: k = #{prod u_i > e^-lam} - vectorized with K covering the tail.
-    kk = int(lam * 4) + 64
+    # Knuth counts uniform products > e^-lam; e^-lam underflows float32
+    # near lam=87, so cap the Knuth branch at lam<=64 and use a normal
+    # approximation (correct mean/variance) for larger rates. Clamping
+    # the branch input, not the rate, keeps the column count bounded.
+    kk = 64 * 4 + 64
     u = mx.random.uniform(shape=(*rate.shape, kk))
-    tail = mx.cumprod(u, axis=-1) > mx.exp(-rate[..., None])
-    return mx.sum(tail.astype(mx.int32), axis=-1).astype(rate.dtype)
+    lam_k = mx.minimum(rate, 64.0)
+    tail = mx.cumprod(u, axis=-1) > mx.exp(-lam_k[..., None])
+    knuth = mx.sum(tail.astype(mx.int32), axis=-1).astype(rate.dtype)
+    z = mx.random.normal(rate.shape, dtype=rate.dtype)
+    normal = mx.maximum(mx.round(rate + mx.sqrt(rate) * z), 0.0)
+    return mx.where(rate <= 64.0, knuth, normal).astype(rate.dtype)
 
 
 def _uniform_(a, frm=0.0, to=1.0):
