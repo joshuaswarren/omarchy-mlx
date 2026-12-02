@@ -4593,6 +4593,16 @@ class TestHistogramFamily(unittest.TestCase):
                                      False, None, 200, False))
         r = torch.istft(spec, 16, 4, 16, w, center=True, length=200)
         self.assertTrue(torch.allclose(g, r, atol=1e-4), (g, r))
+        # length past the symmetric center trim emits real tail samples
+        # (len(x) not a multiple of hop) — aten slices [n_fft//2,
+        # n_fft//2 + length) from the overlap-add buffer
+        xn = torch.randn(201)
+        specn = torch.stft(xn, 16, 4, 16, w, center=True,
+                           return_complex=True)
+        gn = to_t(ATEN_TABLE["istft"](M(specn), 16, 4, 16, wm, True,
+                                      False, None, 201, False))
+        rn = torch.istft(specn, 16, 4, 16, w, center=True, length=201)
+        self.assertTrue(torch.allclose(gn, rn, atol=1e-4), (gn, rn))
         # twosided spectrum + normalized
         spec2 = torch.stft(x, 16, 4, 16, w, center=True, onesided=False,
                            return_complex=True)

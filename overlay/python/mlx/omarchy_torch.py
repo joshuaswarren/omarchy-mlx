@@ -5379,22 +5379,26 @@ def _istft(a, n_fft, hop_length=None, win_length=None, window=None,
     env = env.at[pos.reshape(-1)].add(
         mx.broadcast_to((w * w).reshape((1, n_fft)),
                         (n_frames, n_fft)).reshape(-1))
-    # NOLA: aten checks the envelope only over the emitted region
-    # (post-center-trim), threshold 1e-11
+    # aten emits buffer[start, start+length) — center drops only the
+    # leading n_fft//2 pad samples, so an explicit length can pull real
+    # overlap-added samples from the tail. NOLA (threshold 1e-11) is
+    # checked over exactly the emitted slice of the envelope.
     start = n_fft // 2 if center else 0
-    end = expected - (n_fft // 2 if center else 0)
-    if end > start and float(mx.min(env[start:end]).item()) <= 1e-11:
+    if length is None:
+        emit_end = expected - start if center else expected
+    else:
+        emit_end = min(start + int(length), expected)
+    if emit_end > start and             float(mx.min(env[start:emit_end]).item()) <= 1e-11:
         return _raise("aten.istft: window overlap add min")
     y = y.reshape(lead + (expected,)) / env
-    if center:
-        y = y[..., n_fft // 2:expected - n_fft // 2]
-    if length is not None:
+    if length is None:
+        y = y[..., start:expected - start] if center else y
+    else:
         ln = int(length)
-        cur = y.shape[-1]
-        if cur >= ln:
-            y = y[..., :ln]
-        else:
-            y = mx.pad(y, [(0, 0)] * (y.ndim - 1) + [(0, ln - cur)])
+        y = y[..., start:emit_end]
+        if emit_end - start < ln:
+            y = mx.pad(y, [(0, 0)] * (y.ndim - 1)
+                       + [(0, ln - (emit_end - start))])
     if normalized:
         y = y * (n_fft ** 0.5)
     return y if return_complex else mx.real(y)
