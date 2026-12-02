@@ -37,7 +37,9 @@ so the sweep output is a complete account of the advertised table.
 `./run-m5.sh sweep --list` classifies without running, and
 `./sweep.py --list --props-file <captured-props-log>` classifies a saved
 props dump with no GPU at all — the leg plan can be reviewed host-side
-before any hardware time is spent.
+before any hardware time is spent. `./run-m5.sh selftest` runs four
+synthetic props tables through the classifier and diffs the verdict
+lines — the offline regression check for the classification rules.
 
 After a batch, `./run-m5.sh receipt run.log` folds the captured log into
 the receipt's results section — a per-leg verdict table plus the `device:`
@@ -56,9 +58,10 @@ operand, ArrayStride 1).
 The u8/mixed-sign legs exercise the per-operand signedness select bits
 (f12 for A, f23 for B) and the unsigned-accumulator row. All four come
 from one source, `nax_mix.comp`, compiled with `-DATYPE/-DBTYPE/-DCTYPE`.
-The harness reference runs on the encoded bytes, so negative inputs that
+The harness reference runs on the encoded bytes — it decodes the staged
+buffer at each operand's true element width — so negative inputs that
 wrap in u8 modes are compared against the wrapped values the hardware
-sees. The `sat=1` advertised rows share this proof: GLSL cooperative
+sees, and s16/u16/s32/u32 rows compare against the full-width value. The `sat=1` advertised rows share this proof: GLSL cooperative
 matrix cannot request saturating accumulation, and non-overflowing
 inputs produce identical results either way.
 
