@@ -1078,6 +1078,9 @@ omarchy_shader(gather_qmm_nb_sub_fp_hgs_bf16 shaders/gather_qmm_sub.comp -DFP_MO
 omarchy_shader(gather_qmm_fp_word_f32 shaders/gather_qmm_fp_word.comp)
 omarchy_shader(gather_qmm_fp_word_f16 shaders/gather_qmm_fp_word.comp -DUSE_FP16=1)
 omarchy_shader(gather_qmm_fp_word_bf16 shaders/gather_qmm_fp_word.comp -DUSE_BF16=1)
+# Dedicated 4-bit (nvfp4/mxfp4) bf16 word-per-lane FP gather decode with 2 KiB
+# shared FP4/scale LUTs and bit-exact float32 FMA order.
+omarchy_shader(gather_qmm_fp4_word_bf16 shaders/gather_qmm_fp4_word.comp)
 omarchy_shader(depth_attention_f32 shaders/depth_attention.comp)
 omarchy_shader(inkling_short_conv_bf16 shaders/inkling_short_conv.comp)
 omarchy_shader(inkling_message_gate_pre_bf16 shaders/inkling_message_gate_pre.comp)

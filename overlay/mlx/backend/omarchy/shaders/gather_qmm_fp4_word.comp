@@ -1,0 +1,246 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Direct word-per-lane multi-row gathered FP4 quantized matvec with 3 KiB
+// workgroup-shared FP4/scale LUTs (decode shape m == 1, transposed weights,
+// bf16 activations/output, nvfp4 group-16 with optional per-expert or scalar
+// out_global_scale and mxfp4 group-32).
+//
+// Motivation:
+// - The general gather_qmm_fp_word.comp shader unpacks every FP4 nibble pair
+//   via scalar bit-twiddling (fp4_pair_scaled) and decodes every FP8/E8M0
+//   scale byte inline inside the 4-row inner loop, while also carrying the
+//   mxfp8 branch in the same shader (~877 SPIR-V bitwise/shift ops).
+// - On Apple M5 Max (G17C, Borealis) and M1 Max (G13C, Honeykrisp), that makes
+//   GatherQmmFpWordBF16 scalar-ALU bound at ~70-100 GB/s.
+//
+// Design:
+// - Dedicated 4-bit build (nvfp4 + mxfp4, no mxfp8 code in the shader).
+// - 3 KiB workgroup-shared LUTs populated once per 128-lane workgroup (2
+//   entries/lane, one uniform barrier before the K loop):
+//     * s_fp4[256] (vec2, 2 KiB): exact 2^-14-scaled E2M1 float32 pair values
+//       for every byte, matching fp4_pair_scaled() in gather_qmm_fp_word.comp
+//       so extreme finite BF16 activations (up to +-3.39e38) cancel without
+//       intermediate f32 overflow before the final * 16384.0 rescale.
+//     * s_scale[256] (float, 1 KiB): exact FP8 E4M3 (nvfp4) or E8M0 (mxfp4)
+//       scale values for every byte.
+// - Each 32-lane subgroup owns 4 consecutive output columns of one (batch,
+//   expert) pair and processes 16 elements per lane step (512 elements per
+//   subgroup step), preserving the exact right-nested float32 FMA order,
+//   2^-14 scaled domain, and subgroupAdd reduction of GatherQmmFpWordBF16
+//   bit for bit.
+// - Requires >= 3072 B compute shared memory (checked at dispatch; devices
+//   below the floor stay on GatherQmmFpWordBF16).
+//
+// Bindings (7, std430): identical to gather_qmm_fp_word.comp.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+const uint SUBGROUPS = 4u;
+const uint ROWS_PER_SG = 4u;
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX {
+  uvec4 values[];
+} input_x;
+layout(set = 0, binding = 1, std430) readonly buffer Scales {
+  uint values[];
+} scales;
+layout(set = 0, binding = 2, std430) readonly buffer InputW {
+  uvec2 values[];
+} input_w;
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+layout(set = 0, binding = 4, std430) readonly buffer LhsIndex {
+  uint values[];
+} lhs_index;
+layout(set = 0, binding = 5, std430) readonly buffer RhsIndex {
+  uint values[];
+} rhs_index;
+layout(set = 0, binding = 6, std430) readonly buffer OutGlobalScale {
+  uint values[];
+} out_global_scale;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+shared vec2 s_fp4[256];
+shared float s_scale[256];
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+float e8m0_decode(uint bits) {
+  return uintBitsToFloat(bits == 0u ? 0x400000u : bits << 23u);
+}
+
+float fp8_decode(uint bits) {
+  float magnitude = unpackHalf2x16((bits & 127u) << 7u).x * 256.0;
+  return ((bits & 128u) != 0u) ? -magnitude : magnitude;
+}
+
+// 2^-14-scaled FP4 pair matching gather_qmm_fp_word.comp bit for bit so large
+// finite BF16 activations (up to +-3.39e38) cancel without intermediate f32
+// overflow before the final * 16384.0 rescale.
+vec2 fp4_pair_scaled(uint b) {
+  uint h = ((b & 0x8u) << 12u) | ((b & 0x7u) << 9u) |
+           ((b & 0x80u) << 24u) | ((b & 0x70u) << 21u);
+  return unpackHalf2x16(h);
+}
+
+float load_scale_lut(uint s_word_offset, uint s_row_byte, uint g) {
+  uint byte_off = s_row_byte + g;
+  uint word = scales.values[s_word_offset + (byte_off >> 2u)];
+  uint b = bitfieldExtract(word, int((byte_off & 3u) << 3u), 8);
+  return s_scale[b];
+}
+
+// Exact right-nested float32 FMA chain over 16 elements matching
+// gather_qmm_fp_word.comp bit for bit in the 2^-14-scaled domain.
+float dot16_f32(uvec4 xa, uvec4 xb, uvec2 ww) {
+  vec2 p = s_fp4[ww.y >> 24u];
+  float d = fma(uintBitsToFloat((xb.w & 0xFFFFu) << 16u), p.x,
+                uintBitsToFloat(xb.w & 0xFFFF0000u) * p.y);
+  p = s_fp4[bitfieldExtract(ww.y, 16, 8)];
+  d = fma(uintBitsToFloat((xb.z & 0xFFFFu) << 16u), p.x,
+      fma(uintBitsToFloat(xb.z & 0xFFFF0000u), p.y, d));
+  p = s_fp4[bitfieldExtract(ww.y, 8, 8)];
+  d = fma(uintBitsToFloat((xb.y & 0xFFFFu) << 16u), p.x,
+      fma(uintBitsToFloat(xb.y & 0xFFFF0000u), p.y, d));
+  p = s_fp4[ww.y & 0xFFu];
+  d = fma(uintBitsToFloat((xb.x & 0xFFFFu) << 16u), p.x,
+      fma(uintBitsToFloat(xb.x & 0xFFFF0000u), p.y, d));
+
+  p = s_fp4[ww.x >> 24u];
+  d = fma(uintBitsToFloat((xa.w & 0xFFFFu) << 16u), p.x,
+      fma(uintBitsToFloat(xa.w & 0xFFFF0000u), p.y, d));
+  p = s_fp4[bitfieldExtract(ww.x, 16, 8)];
+  d = fma(uintBitsToFloat((xa.z & 0xFFFFu) << 16u), p.x,
+      fma(uintBitsToFloat(xa.z & 0xFFFF0000u), p.y, d));
+  p = s_fp4[bitfieldExtract(ww.x, 8, 8)];
+  d = fma(uintBitsToFloat((xa.y & 0xFFFFu) << 16u), p.x,
+      fma(uintBitsToFloat(xa.y & 0xFFFF0000u), p.y, d));
+  p = s_fp4[ww.x & 0xFFu];
+  d = fma(uintBitsToFloat((xa.x & 0xFFFFu) << 16u), p.x,
+      fma(uintBitsToFloat(xa.x & 0xFFFF0000u), p.y, d));
+  return d;
+}
+
+void main() {
+  uint lid = gl_LocalInvocationID.x;
+  bool is_nvfp4 = (params.reduce_size == 16u);
+  // Populate 256-entry 2^-14-scaled FP4 pair and scale LUTs uniformly across
+  // all 128 lanes (2 entries/lane) before any lane diverges on live.
+  uint b0 = lid;
+  uint b1 = lid + 128u;
+  s_fp4[b0] = fp4_pair_scaled(b0);
+  s_fp4[b1] = fp4_pair_scaled(b1);
+  s_scale[b0] = is_nvfp4 ? fp8_decode(b0) : e8m0_decode(b0);
+  s_scale[b1] = is_nvfp4 ? fp8_decode(b1) : e8m0_decode(b1);
+  barrier();
+
+  uint sg_in_wg = lid >> 5u;
+  uint lane = lid & 31u;
+  uint k = params.matrix_k;
+  uint n = params.matrix_n;
+  uint index_count = params.shape[0];
+  uint sg_per_batch = (n + ROWS_PER_SG - 1u) / ROWS_PER_SG;
+  uint total_sgs = index_count * sg_per_batch;
+  uint wg_idx = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
+  uint sg_idx = wg_idx * SUBGROUPS + sg_in_wg;
+  bool live = sg_idx < total_sgs;
+
+  float acc[ROWS_PER_SG];
+  [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+    acc[r] = 0.0;
+  }
+
+  uint batch = 0u;
+  uint col0 = 0u;
+  uint col_count = 0u;
+  uint rhs = 0u;
+
+  if (live) {
+    batch = sg_idx / sg_per_batch;
+    col0 = (sg_idx - batch * sg_per_batch) * ROWS_PER_SG;
+    col_count = min(ROWS_PER_SG, n - col0);
+    uint lhs = lhs_index.values[params.in_strides[0] + batch];
+    rhs = rhs_index.values[params.out_strides[0] + batch];
+
+    uint half_groups = k >> 4u;
+    uint groups_per_row = is_nvfp4 ? half_groups : (half_groups >> 1u);
+    uint s_word_offset = params.shape[2];
+    uint w_uvec2_offset = params.rhs_offset >> 1u;
+    uint x_vec_base = (params.lhs_offset + lhs * k) >> 3u;
+
+    uint w_base[ROWS_PER_SG];
+    uint s_base[ROWS_PER_SG];
+    [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+      uint c_r = col0 + min(r, col_count - 1u);
+      uint row_id = rhs * n + c_r;
+      w_base[r] = w_uvec2_offset + row_id * half_groups;
+      s_base[r] = row_id * groups_per_row;
+    }
+
+    for (uint h = lane; h < half_groups; h += 32u) {
+      uvec4 xa = input_x.values[x_vec_base + h * 2u];
+      uvec4 xb = input_x.values[x_vec_base + h * 2u + 1u];
+      uint g = is_nvfp4 ? h : (h >> 1u);
+      [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+        uvec2 ww = input_w.values[w_base[r] + h];
+        float scale = load_scale_lut(s_word_offset, s_base[r], g);
+        float d = dot16_f32(xa, xb, ww);
+        acc[r] = fma(scale, d * 16384.0, acc[r]);
+      }
+    }
+  }
+
+  float gs_factor = 1.0;
+  if (live && lane == 0u && (params.flags & 4u) != 0u) {
+    uint gs_idx = params.aux_size + ((params.flags & 2u) != 0u ? rhs : 0u);
+    gs_factor = uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0;
+  }
+
+  [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+    float total = subgroupAdd(acc[r]);
+    if (live && lane == 0u && r < col_count) {
+      if ((params.flags & 4u) != 0u) {
+        total *= gs_factor;
+      }
+      output_data.values[params.output_offset + batch * n + col0 + r] =
+          bf16_store(total);
+    }
+  }
+}
