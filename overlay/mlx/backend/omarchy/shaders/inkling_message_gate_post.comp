@@ -3,6 +3,7 @@
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
 #ifdef USE_SG32
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
@@ -48,7 +49,39 @@ void main() {
   uint wf_base = params.rhs_offset + d * R;
   uint wm_base = params.aux_offset + d * R;
   float df = 0.0, dm = 0.0;
-  for (uint r = lane; r < R; r += 32u) {
+  // Batch global wf/wm loads ahead of the ascending-r FMA chain; each lane
+  // keeps its exact r = lane, lane + 32, ... order so the output is bit-identical.
+  const uint CHUNK4 = 4u;
+  uint r = lane;
+  for (; r + (CHUNK4 - 1u) * 32u < R; r += CHUNK4 * 32u) {
+    float sv[CHUNK4];
+    float wf[CHUNK4];
+    float wm[CHUNK4];
+    [[unroll]] for (uint i = 0u; i < CHUNK4; ++i) {
+      uint ri = r + i * 32u;
+      sv[i] = s_states[ri];
+      wf[i] = wf_data.values[wf_base + ri];
+      wm[i] = wm_data.values[wm_base + ri];
+    }
+    [[unroll]] for (uint i = 0u; i < CHUNK4; ++i) {
+      df = fma(sv[i], wf[i], df);
+      dm = fma(sv[i], wm[i], dm);
+    }
+  }
+  if (r + 32u < R) {
+    float sv0 = s_states[r];
+    float wf0 = wf_data.values[wf_base + r];
+    float wm0 = wm_data.values[wm_base + r];
+    float sv1 = s_states[r + 32u];
+    float wf1 = wf_data.values[wf_base + r + 32u];
+    float wm1 = wm_data.values[wm_base + r + 32u];
+    df = fma(sv0, wf0, df);
+    dm = fma(sv0, wm0, dm);
+    df = fma(sv1, wf1, df);
+    dm = fma(sv1, wm1, dm);
+    r += 64u;
+  }
+  for (; r < R; r += 32u) {
     float sv = s_states[r];
     df = fma(sv, wf_data.values[wf_base + r], df);
     dm = fma(sv, wm_data.values[wm_base + r], dm);
@@ -66,7 +99,23 @@ void main() {
   uint wf_base = params.rhs_offset + d * R;
   uint wm_base = params.aux_offset + d * R;
   float df = 0.0, dm = 0.0;
-  for (uint r = 0u; r < R; ++r) {
+  const uint CHUNK4 = 4u;
+  uint r = 0u;
+  for (; r + (CHUNK4 - 1u) < R; r += CHUNK4) {
+    float sv[CHUNK4];
+    float wf[CHUNK4];
+    float wm[CHUNK4];
+    [[unroll]] for (uint i = 0u; i < CHUNK4; ++i) {
+      sv[i] = s_states[r + i];
+      wf[i] = wf_data.values[wf_base + r + i];
+      wm[i] = wm_data.values[wm_base + r + i];
+    }
+    [[unroll]] for (uint i = 0u; i < CHUNK4; ++i) {
+      df = fma(sv[i], wf[i], df);
+      dm = fma(sv[i], wm[i], dm);
+    }
+  }
+  for (; r < R; ++r) {
     float sv = s_states[r];
     df = fma(sv, wf_data.values[wf_base + r], df);
     dm = fma(sv, wm_data.values[wm_base + r], dm);

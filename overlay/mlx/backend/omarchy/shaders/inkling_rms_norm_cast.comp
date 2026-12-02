@@ -12,6 +12,7 @@
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
 #ifdef USE_SG32
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
@@ -77,8 +78,24 @@ void main() {
 
   bool use_smem = (D <= S_X_CAP);
   uint x_base = params.lhs_offset + t * D;
+  const uint CHUNK = 8u;
   float sum_sq = 0.0;
-  for (uint d = tid; d < D; d += 256u) {
+  uint d = tid;
+  for (; d + (CHUNK - 1u) * 256u < D; d += CHUNK * 256u) {
+    float xv[CHUNK];
+    [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+      xv[i] = x_data.values[x_base + d + i * 256u];
+    }
+    if (use_smem) {
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        s_x[d + i * 256u] = xv[i];
+      }
+    }
+    [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+      sum_sq = fma(xv[i], xv[i], sum_sq);
+    }
+  }
+  for (; d < D; d += 256u) {
     float v = x_data.values[x_base + d];
     if (use_smem) {
       s_x[d] = v;
@@ -110,20 +127,72 @@ void main() {
   bool has_w = (params.flags & 1u) != 0u;
   uint o_base = params.output_offset + t * D;
   if (use_smem) {
-    for (uint d = tid; d < D; d += 256u) {
-      float y = s_x[d] * inv_rms;
-      if (has_w) {
-        y *= bf16_load(w_data.values[params.rhs_offset + d]);
+    d = tid;
+    if (has_w) {
+      for (; d + (CHUNK - 1u) * 256u < D; d += CHUNK * 256u) {
+        float xv[CHUNK];
+        float wv[CHUNK];
+        [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+          uint di = d + i * 256u;
+          xv[i] = s_x[di];
+          wv[i] = bf16_load(w_data.values[params.rhs_offset + di]);
+        }
+        [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+          out_data.values[o_base + d + i * 256u] = bf16_store((xv[i] * inv_rms) * wv[i]);
+        }
       }
-      out_data.values[o_base + d] = bf16_store(y);
+      for (; d < D; d += 256u) {
+        float y = s_x[d] * inv_rms;
+        y *= bf16_load(w_data.values[params.rhs_offset + d]);
+        out_data.values[o_base + d] = bf16_store(y);
+      }
+    } else {
+      for (; d + (CHUNK - 1u) * 256u < D; d += CHUNK * 256u) {
+        float xv[CHUNK];
+        [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+          xv[i] = s_x[d + i * 256u];
+        }
+        [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+          out_data.values[o_base + d + i * 256u] = bf16_store(xv[i] * inv_rms);
+        }
+      }
+      for (; d < D; d += 256u) {
+        out_data.values[o_base + d] = bf16_store(s_x[d] * inv_rms);
+      }
     }
   } else {
-    for (uint d = tid; d < D; d += 256u) {
-      float y = x_data.values[x_base + d] * inv_rms;
-      if (has_w) {
-        y *= bf16_load(w_data.values[params.rhs_offset + d]);
+    d = tid;
+    if (has_w) {
+      for (; d + (CHUNK - 1u) * 256u < D; d += CHUNK * 256u) {
+        float xv[CHUNK];
+        float wv[CHUNK];
+        [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+          uint di = d + i * 256u;
+          xv[i] = x_data.values[x_base + di];
+          wv[i] = bf16_load(w_data.values[params.rhs_offset + di]);
+        }
+        [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+          out_data.values[o_base + d + i * 256u] = bf16_store((xv[i] * inv_rms) * wv[i]);
+        }
       }
-      out_data.values[o_base + d] = bf16_store(y);
+      for (; d < D; d += 256u) {
+        float y = x_data.values[x_base + d] * inv_rms;
+        y *= bf16_load(w_data.values[params.rhs_offset + d]);
+        out_data.values[o_base + d] = bf16_store(y);
+      }
+    } else {
+      for (; d + (CHUNK - 1u) * 256u < D; d += CHUNK * 256u) {
+        float xv[CHUNK];
+        [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+          xv[i] = x_data.values[x_base + d + i * 256u];
+        }
+        [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+          out_data.values[o_base + d + i * 256u] = bf16_store(xv[i] * inv_rms);
+        }
+      }
+      for (; d < D; d += 256u) {
+        out_data.values[o_base + d] = bf16_store(x_data.values[x_base + d] * inv_rms);
+      }
     }
   }
 }
