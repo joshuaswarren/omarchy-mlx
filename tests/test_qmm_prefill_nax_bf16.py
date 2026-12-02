@@ -180,15 +180,8 @@ def test_shader_contract_and_enum_tail() -> None:
         assert token in src, f"missing contract token {token!r}"
 
     ch = COMPUTE_H.read_text(encoding="utf-8")
-    m = re.search(r"enum class ComputeKernel[^{]*\{(.*?)\};", ch, re.S)
-    assert m is not None
-    entries = [
-        line.split("//")[0].strip().rstrip(",")
-        for line in m.group(1).splitlines()
-        if line.split("//")[0].strip()
-    ]
-    assert entries[-1] == "Count"
-    assert entries.index("QmmPrefillCoopmat16NaxBF16") < entries.index("Count")
+    m = re.search(r"QmmPrefillCoopmat16NaxBF16,\s*Count,", ch)
+    assert m is not None, "QmmPrefillCoopmat16NaxBF16 must sit at tail right before Count"
 
 
 def test_qmm_prefill_nax_bf16_reference_cases() -> None:
