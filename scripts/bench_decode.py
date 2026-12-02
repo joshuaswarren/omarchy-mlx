@@ -87,7 +87,7 @@ def run_generation(gen_iter, ids=None, stats=None):
 
 
 def result_line(decode_tps, ids, prefill_ns, prompt_tokens=None,
-                device=None, defer_tokens=None):
+                device=None, defer_tokens=None, mtp_from_draft=None):
     """One machine-readable JSON line per run (parse with json.loads)."""
     return json.dumps({
         "engine": "bench_decode",
@@ -97,6 +97,7 @@ def result_line(decode_tps, ids, prefill_ns, prompt_tokens=None,
         "ids_sha256_16": ids_digest(ids),
         "ids_first": [int(i) for i in ids[:3]],
         "ids_last": [int(i) for i in ids[-3:]],
+        "mtp_from_draft": mtp_from_draft,
         "prefill_s": round(prefill_ns / 1e9, 6),
         "prompt_tokens": prompt_tokens,
         "prefill_tps": (round(prompt_tokens / (prefill_ns / 1e9), 4)
@@ -106,7 +107,8 @@ def result_line(decode_tps, ids, prefill_ns, prompt_tokens=None,
 
 
 def report(prefill_ns, token_times, requested, ids=None,
-           prompt_tokens=None, device=None, defer_tokens=None):
+           prompt_tokens=None, device=None, defer_tokens=None,
+           mtp_from_draft=None):
     """Print prefill and pinned-length decode rates, or fail loudly."""
     if defer_tokens is None:
         defer_tokens = defer_tokens_guard.require_defer_tokens("bench_decode")
@@ -137,13 +139,16 @@ def report(prefill_ns, token_times, requested, ids=None,
         print(f"prompt_tokens {prompt_tokens}")
     per_tok = decode_ns / max(1, n - 1) / 1e6
     print(f"decode mean per-token {per_tok:.1f} ms")
+    if mtp_from_draft is not None:
+        print(f"mtp from_draft {mtp_from_draft}")
     if ids is not None:
         print(f"generated_ids sha256:{ids_digest(ids)} n={len(ids)} "
               f"first={','.join(str(int(i)) for i in ids[:3])} "
               f"last={','.join(str(int(i)) for i in ids[-3:])}")
         print(result_line(decode_tps, ids, prefill_ns,
                           prompt_tokens=prompt_tokens, device=device,
-                          defer_tokens=defer_tokens))
+                          defer_tokens=defer_tokens,
+                          mtp_from_draft=mtp_from_draft))
     return decode_tps
 
 
@@ -243,6 +248,12 @@ def main():
                          "refuses to emit a rate")
     ap.add_argument("--temp", type=float, default=0.0,
                     help="sampling temperature; 0.0 is greedy")
+    ap.add_argument("--mtp", action="store_true",
+                    help="run the Inkling2 MTP draft+verify arm: attaches "
+                         "mtp.safetensors beside the target weights and "
+                         "decodes through mtp_generate_step. Requires "
+                         "--temp 0; the emitted IDs are the greedy-exact "
+                         "contract the --no-mtp arm is compared against")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--warmup-tokens", type=int, default=4,
                     help="untimed tokens generated first")
@@ -300,6 +311,16 @@ def main():
     defer_tokens = defer_tokens_guard.require_defer_tokens("bench_decode")
 
     model, tokenizer = load(args.model)
+    if args.mtp:
+        from mlx_lm.models.inkling2.mtp import load_mtp, mtp_generate_step
+        if load_mtp(model, args.model) is None:
+            print("ERROR: --mtp requested but no mtp.safetensors plus "
+                  "mtp_config found at " + str(args.model),
+                  file=sys.stderr)
+            sys.exit(2)
+        if args.temp != 0.0:
+            ap.error("--mtp requires --temp 0: the draft+verify contract "
+                     "is identical tokens vs greedy")
     import mlx.core as mx
     device = "unknown"
     try:
@@ -330,14 +351,25 @@ def main():
     detokenizer = tokenizer.detokenizer
     tokenizer._detokenizer_class = lambda _: detokenizer
 
+    mtp_stats = {}
+
     def generate(n):
         detokenizer.reset()
+        if args.mtp:
+            def mtp_iter():
+                for y, _lp, from_draft in mtp_generate_step(
+                        prompt_ids, model, max_tokens=n):
+                    mtp_stats["from_draft"] = (
+                        mtp_stats.get("from_draft", 0) + int(bool(from_draft)))
+                    yield int(y[0])
+            return mtp_iter()
         return stream_generate(
             model, tokenizer, prompt_ids, max_tokens=n, sampler=sampler)
 
     if args.warmup_tokens:
         for _ in generate(args.warmup_tokens):
             pass
+        mtp_stats.clear()
 
     t0 = time.monotonic_ns()
     generated_ids = []
@@ -347,7 +379,9 @@ def main():
     prefill_ns = times[0] - t0 if times else 0
     report(prefill_ns, times, args.tokens, generated_ids,
            prompt_tokens=run_stats.get("prompt_tokens"), device=device,
-           defer_tokens=defer_tokens)
+           defer_tokens=defer_tokens,
+           mtp_from_draft=(mtp_stats.get("from_draft") if args.mtp
+                           else None))
 
 
 if __name__ == "__main__":
