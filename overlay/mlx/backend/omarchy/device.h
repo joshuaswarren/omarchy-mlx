@@ -1725,6 +1725,10 @@ inline bool gdn_prefill_coopmat16_nax_default_part(
 // MLX_OMARCHY_MATMUL_NAX_F16=1/0 overrides for tests and bisection. Pure.
 inline bool matmul_f16_nax_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_MATMUL_NAX_F16")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G17C") != std::string::npos;
+}
 // Fused single-pass 16x16x16 bf16 cooperative-matrix dense affine prefill
 // (qmm_prefill_coopmat16_nax_bf16.comp): default on only on Apple G17C
 // (M5 Max, native-32 + fGeMM16x16x16). MLX_OMARCHY_QMM_NAX_BF16=1/0 overrides
