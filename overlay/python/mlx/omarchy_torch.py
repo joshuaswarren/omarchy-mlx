@@ -4189,8 +4189,10 @@ _FUNC_SPECS = {
     "t_copy": lambda a: mx.transpose(_mx(a)),
     "squeeze_copy": _squeeze_copy,
     "unsqueeze_copy": lambda a, d: mx.expand_dims(_mx(a), axis=d),
-    "expand_copy": lambda a, size, implicit=False: mx.broadcast_to(_mx(a), tuple(size)),
-    "narrow_copy": lambda a, dim, s, n: _slice(a, dim, s, s + n, 1),
+    "expand_copy": lambda a, size, implicit=False: _expand(_mx(a), size),
+    "narrow_copy": lambda a, dim, s, n: _slice(
+        a, dim, s if s >= 0 else s + a.shape[dim % a.ndim],
+        (s if s >= 0 else s + a.shape[dim % a.ndim]) + n, 1),
     "diagonal": lambda a, offset=0, dim1=0, dim2=1: mx.diagonal(_mx(a), offset, dim1, dim2),
     "diagonal_copy": lambda a, offset=0, dim1=0, dim2=1: mx.diagonal(_mx(a), offset, dim1, dim2),
     "unbind_copy": lambda a, dim=0: _unbind(a, dim),
