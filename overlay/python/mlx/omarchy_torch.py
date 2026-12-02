@@ -1038,6 +1038,59 @@ def _linalg_vector_norm(a, ord=2, dim=None, keepdim=False, dtype=None):
     return _maybe_cast(out, "linalg_vector_norm dtype", dtype)
 
 
+def _linalg_qr(a, mode="reduced"):
+    # mx.linalg.qr always returns the reduced (thin) factorization;
+    # complete/R-only modes defer rather than fabricate extra columns.
+    if mode != "reduced":
+        return _raise(f"aten.linalg_qr mode {mode}")
+    return mx.linalg.qr(_mx(a))
+
+
+def _linalg_svd(a, full_matrices=True):
+    # mx.linalg.svd always returns the full-matrices factorization
+    # (torch's default); the thin mode defers.
+    if not full_matrices:
+        return _raise("aten.linalg_svd full_matrices=False")
+    return mx.linalg.svd(_mx(a))
+
+
+def _linalg_lu(a, pivot=True):
+    # torch.linalg.lu returns (P, L, U) matrices; mx.linalg.lu returns
+    # (p_vec, L, U) where p_vec is a row-permutation index vector and
+    # A = P L U with P = I[p_vec]. pivot=False defers.
+    if not pivot:
+        return _raise("aten.linalg_lu pivot=False")
+    a = _mx(a)
+    p, l, u = mx.linalg.lu(a)
+    eye = mx.eye(a.shape[-1], dtype=a.dtype)
+    perm = eye[p]
+    return perm, l, u
+
+
+def _linalg_pinv(a, atol=None, rtol=None, hermitian=False):
+    # mx.linalg.pinv takes no tolerance/hermitian args; defer non-defaults.
+    if atol is not None or rtol is not None or hermitian:
+        return _raise("aten.linalg_pinv atol/rtol/hermitian")
+    return mx.linalg.pinv(_mx(a))
+
+
+def _linalg_matrix_rank(a, atol=None, rtol=None, hermitian=False):
+    # aten.linalg_matrix_rank: count of singular values above a
+    # tolerance — defaults atol=0, rtol=max(m,n)*eps*s_max. Composed
+    # from the singular-value spectrum; the hermitian shortcut defers.
+    if hermitian:
+        return _raise("aten.linalg_matrix_rank hermitian")
+    a = _mx(a)
+    s = mx.linalg.svd(a, compute_uv=False)
+    m, n = a.shape[-2], a.shape[-1]
+    smax = s[..., 0:1]
+    eps = float(np.finfo(np.float32).eps)
+    tol = mx.maximum(
+        mx.full(smax.shape, 0.0 if atol is None else float(atol)),
+        smax * (float(rtol) if rtol is not None else max(m, n) * eps))
+    return mx.sum(s > tol, axis=-1)
+
+
 def _pnorm(a, p=2, dim=None, keepdim=False):
     # aten.norm: sum(|x|^p)^(1/p); inf/-inf take the max/min magnitude,
     # not the 2-norm.
@@ -2666,6 +2719,32 @@ _FUNC_SPECS = {
     # the linalg norm family (normalization, grad clipping), PT-NORM-b
     "linalg_vector_norm": lambda a, ord=2, dim=None, keepdim=False, *, dtype=None: _linalg_vector_norm(a, ord, dim, keepdim, dtype),
     "linalg_norm": lambda a, ord=None, dim=None, keepdim=False, *, dtype=None: _linalg_norm(a, ord, dim, keepdim, dtype),
+    # solver/decomposition family (PT-AL-o). mx.linalg covers the whole
+    # default-contract surface; mode/tolerance variants defer.
+    "det": lambda a: mx.linalg.det(_mx(a)),
+    "linalg_det": lambda a: mx.linalg.det(_mx(a)),
+    "slogdet": lambda a: mx.linalg.slogdet(_mx(a)),
+    "linalg_slogdet": lambda a: mx.linalg.slogdet(_mx(a)),
+    "inverse": lambda a: mx.linalg.inv(_mx(a)),
+    "linalg_inv": lambda a: mx.linalg.inv(_mx(a)),
+    "solve": lambda b, a: mx.linalg.solve(_mx(a), _mx(b)),
+    "linalg_solve": lambda a, b: mx.linalg.solve(_mx(a), _mx(b)),
+    "linalg_solve_triangular": lambda a, b, *, upper, left=True, unitriangular=False: (
+        mx.linalg.solve_triangular(_mx(a), _mx(b), upper=upper)
+        if left and not unitriangular else
+        _raise("aten.linalg_solve_triangular left/unitriangular")),
+    "cholesky": lambda a, upper=False: mx.linalg.cholesky(_mx(a), upper=upper),
+    "linalg_cholesky": lambda a, upper=False: mx.linalg.cholesky(_mx(a), upper=upper),
+    "linalg_qr": _linalg_qr,
+    "linalg_svd": _linalg_svd,
+    "linalg_lu": _linalg_lu,
+    "linalg_pinv": _linalg_pinv,
+    "pinverse": lambda a, rcond=1e-15: _linalg_pinv(a),
+    "linalg_matrix_rank": _linalg_matrix_rank,
+    "linalg_eigh": lambda a, UPLO="L": mx.linalg.eigh(_mx(a), UPLO=UPLO),
+    "linalg_eigvalsh": lambda a, UPLO="L": mx.linalg.eigvalsh(_mx(a), UPLO=UPLO),
+    "linalg_eig": lambda a: mx.linalg.eig(_mx(a)),
+    "linalg_eigvals": lambda a: mx.linalg.eigvals(_mx(a)),
     # pairwise distances used in metric learning (PT-PAIR-a)
     "cdist": lambda a, b, p=2.0, compute_mode=None: _cdist(a, b, p, compute_mode),
     "pdist": lambda a, p=2.0: _pdist(a, p),
