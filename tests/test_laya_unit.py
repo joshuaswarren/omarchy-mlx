@@ -298,6 +298,59 @@ class DecisionsValidationTests(unittest.TestCase):
                 self.assertEqual(self._post(self._question(qtype, **fields)), (200, {"answers": {"q": None}}))
 
 
+class DecisionsSerializationTests(unittest.TestCase):
+    """The ThreadingHTTPServer runs one handler thread per request; the
+    engine's MLX forward must still run one request at a time."""
+
+    def test_concurrent_requests_never_overlap_in_the_engine(self):
+        import threading
+        import time
+        from http.server import ThreadingHTTPServer
+        from types import SimpleNamespace
+
+        from mlx_omarchy_laya import server as srv
+
+        guard = threading.Lock()
+        seen = {"active": 0, "max": 0}
+
+        def system_one(state, questions):
+            with guard:
+                seen["active"] += 1
+                seen["max"] = max(seen["max"], seen["active"])
+            time.sleep(0.2)
+            with guard:
+                seen["active"] -= 1
+            return {"answers": {}}
+
+        state = SimpleNamespace(engine=SimpleNamespace(system_one=system_one), max_questions=64)
+        handler = srv._make_handler(state)
+        handler.log_message = lambda *args: None
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        body = json.dumps({"state": "s", "questions": {"q": {"type": "noul", "instructions": "i"}}})
+        statuses = []
+
+        def post():
+            conn = http.client.HTTPConnection(*httpd.server_address, timeout=10)
+            try:
+                conn.request("POST", "/v1/decisions", body)
+                r = conn.getresponse()
+                r.read()
+                statuses.append(r.status)
+            finally:
+                conn.close()
+
+        clients = [threading.Thread(target=post) for _ in range(4)]
+        for t in clients:
+            t.start()
+        for t in clients:
+            t.join()
+        self.assertEqual(statuses, [200] * 4)
+        self.assertEqual(seen["max"], 1)
+
+
 @unittest.skipUnless(HAS_MLX, "needs mlx (the server imports it)")
 class _FakeHandlerTests(unittest.TestCase):
     """Server mechanics with a tiny synthetic checkpoint (no download)."""
