@@ -1655,6 +1655,11 @@ enum class ComputeKernel : uint16_t {
   // Wide 256-thread (8-subgroup, 32 rows/WG) dense bf16 M=1 GEMV for large-N /
   // lm_head projections (0-ULP bit-identical to MatmulVecBF16).
   MatmulVecWideBF16,
+  // Direct 16x16x16 bf16 cooperative-matrix sorted-expert dense GatherMM
+  // (shaders/gather_mm_tile_coopmat16_bf16.comp, four 32-lane subgroups,
+  // 64x64x32 tile, both B layouts + ragged N/K). Appended before Count so
+  // earlier ComputeKernel ids stay stable.
+  GatherMmTileCoopmat16BF16,
   Count,
 };
 
