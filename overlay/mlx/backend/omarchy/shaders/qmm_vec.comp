@@ -4099,11 +4099,18 @@ if (stage == 10u) {
         STORE_VALUE(t1_); \
   } \
 }
+#ifdef QMM_BATCH_EXACT
+#define Q4_B2_IF(BT, BODY) { BODY }
+#else
+#define Q4_B2_IF(BT, BODY) if (batch > (BT)) { BODY }
+#endif
 void main() {
   uint lane = gl_LocalInvocationID.x;
   uint column_slot = lane / LANES;
   uint lane_in_slot = lane % LANES;
+#ifndef QMM_BATCH_EXACT
   uint batch = min(params.shape[0], uint(QMM_VEC_BATCH));
+#endif
   uint column =
       gl_WorkGroupID.x * COLUMNS_PER_GROUP + column_slot * uint(ROWS_PER_SLOT);
   uint n = params.matrix_n;
@@ -4114,10 +4121,16 @@ void main() {
   precise float a1_0 = 0.0, a1_1 = 0.0;
   precise float a2_0 = 0.0, a2_1 = 0.0;
   precise float a3_0 = 0.0, a3_1 = 0.0;
-#if QMM_VEC_BATCH >= 8
+#if QMM_VEC_BATCH >= 5
   precise float a4_0 = 0.0, a4_1 = 0.0;
+#endif
+#if QMM_VEC_BATCH >= 6
   precise float a5_0 = 0.0, a5_1 = 0.0;
+#endif
+#if QMM_VEC_BATCH >= 7
   precise float a6_0 = 0.0, a6_1 = 0.0;
+#endif
+#if QMM_VEC_BATCH >= 8
   precise float a7_0 = 0.0, a7_1 = 0.0;
 #endif
   if (column_active) {
@@ -4147,15 +4160,21 @@ void main() {
       float bias0 = LOAD_VALUE(biases.values[b_off0 + g]);
       float scale1 = LOAD_VALUE(scales.values[s_off1 + g]);
       float bias1 = LOAD_VALUE(biases.values[b_off1 + g]);
-      if (batch > 0u) { Q4_B2_ROW_2W(0u, a0_0, a0_1) }
-      if (batch > 1u) { Q4_B2_ROW_2W(1u, a1_0, a1_1) }
-      if (batch > 2u) { Q4_B2_ROW_2W(2u, a2_0, a2_1) }
-      if (batch > 3u) { Q4_B2_ROW_2W(3u, a3_0, a3_1) }
+      Q4_B2_IF(0u, Q4_B2_ROW_2W(0u, a0_0, a0_1))
+      Q4_B2_IF(1u, Q4_B2_ROW_2W(1u, a1_0, a1_1))
+      Q4_B2_IF(2u, Q4_B2_ROW_2W(2u, a2_0, a2_1))
+      Q4_B2_IF(3u, Q4_B2_ROW_2W(3u, a3_0, a3_1))
+#if QMM_VEC_BATCH >= 5
+      Q4_B2_IF(4u, Q4_B2_ROW_2W(4u, a4_0, a4_1))
+#endif
+#if QMM_VEC_BATCH >= 6
+      Q4_B2_IF(5u, Q4_B2_ROW_2W(5u, a5_0, a5_1))
+#endif
+#if QMM_VEC_BATCH >= 7
+      Q4_B2_IF(6u, Q4_B2_ROW_2W(6u, a6_0, a6_1))
+#endif
 #if QMM_VEC_BATCH >= 8
-      if (batch > 4u) { Q4_B2_ROW_2W(4u, a4_0, a4_1) }
-      if (batch > 5u) { Q4_B2_ROW_2W(5u, a5_0, a5_1) }
-      if (batch > 6u) { Q4_B2_ROW_2W(6u, a6_0, a6_1) }
-      if (batch > 7u) { Q4_B2_ROW_2W(7u, a7_0, a7_1) }
+      Q4_B2_IF(7u, Q4_B2_ROW_2W(7u, a7_0, a7_1))
 #endif
     }
 #elif defined(QMM_BATCH_1W_ONLY)
@@ -4171,15 +4190,21 @@ void main() {
       float bias0 = LOAD_VALUE(biases.values[b_off0 + g]);
       float scale1 = LOAD_VALUE(scales.values[s_off1 + g]);
       float bias1 = LOAD_VALUE(biases.values[b_off1 + g]);
-      if (batch > 0u) { Q4_B2_ROW_1W(0u, a0_0, a0_1) }
-      if (batch > 1u) { Q4_B2_ROW_1W(1u, a1_0, a1_1) }
-      if (batch > 2u) { Q4_B2_ROW_1W(2u, a2_0, a2_1) }
-      if (batch > 3u) { Q4_B2_ROW_1W(3u, a3_0, a3_1) }
+      Q4_B2_IF(0u, Q4_B2_ROW_1W(0u, a0_0, a0_1))
+      Q4_B2_IF(1u, Q4_B2_ROW_1W(1u, a1_0, a1_1))
+      Q4_B2_IF(2u, Q4_B2_ROW_1W(2u, a2_0, a2_1))
+      Q4_B2_IF(3u, Q4_B2_ROW_1W(3u, a3_0, a3_1))
+#if QMM_VEC_BATCH >= 5
+      Q4_B2_IF(4u, Q4_B2_ROW_1W(4u, a4_0, a4_1))
+#endif
+#if QMM_VEC_BATCH >= 6
+      Q4_B2_IF(5u, Q4_B2_ROW_1W(5u, a5_0, a5_1))
+#endif
+#if QMM_VEC_BATCH >= 7
+      Q4_B2_IF(6u, Q4_B2_ROW_1W(6u, a6_0, a6_1))
+#endif
 #if QMM_VEC_BATCH >= 8
-      if (batch > 4u) { Q4_B2_ROW_1W(4u, a4_0, a4_1) }
-      if (batch > 5u) { Q4_B2_ROW_1W(5u, a5_0, a5_1) }
-      if (batch > 6u) { Q4_B2_ROW_1W(6u, a6_0, a6_1) }
-      if (batch > 7u) { Q4_B2_ROW_1W(7u, a7_0, a7_1) }
+      Q4_B2_IF(7u, Q4_B2_ROW_1W(7u, a7_0, a7_1))
 #endif
     }
 #else
@@ -4201,15 +4226,21 @@ void main() {
         float bias0 = LOAD_VALUE(biases.values[b_off0 + g]);
         float scale1 = LOAD_VALUE(scales.values[s_off1 + g]);
         float bias1 = LOAD_VALUE(biases.values[b_off1 + g]);
-        if (batch > 0u) { Q4_B2_ROW_2W(0u, a0_0, a0_1) }
-        if (batch > 1u) { Q4_B2_ROW_2W(1u, a1_0, a1_1) }
-        if (batch > 2u) { Q4_B2_ROW_2W(2u, a2_0, a2_1) }
-        if (batch > 3u) { Q4_B2_ROW_2W(3u, a3_0, a3_1) }
+        Q4_B2_IF(0u, Q4_B2_ROW_2W(0u, a0_0, a0_1))
+        Q4_B2_IF(1u, Q4_B2_ROW_2W(1u, a1_0, a1_1))
+        Q4_B2_IF(2u, Q4_B2_ROW_2W(2u, a2_0, a2_1))
+        Q4_B2_IF(3u, Q4_B2_ROW_2W(3u, a3_0, a3_1))
+#if QMM_VEC_BATCH >= 5
+        Q4_B2_IF(4u, Q4_B2_ROW_2W(4u, a4_0, a4_1))
+#endif
+#if QMM_VEC_BATCH >= 6
+        Q4_B2_IF(5u, Q4_B2_ROW_2W(5u, a5_0, a5_1))
+#endif
+#if QMM_VEC_BATCH >= 7
+        Q4_B2_IF(6u, Q4_B2_ROW_2W(6u, a6_0, a6_1))
+#endif
 #if QMM_VEC_BATCH >= 8
-        if (batch > 4u) { Q4_B2_ROW_2W(4u, a4_0, a4_1) }
-        if (batch > 5u) { Q4_B2_ROW_2W(5u, a5_0, a5_1) }
-        if (batch > 6u) { Q4_B2_ROW_2W(6u, a6_0, a6_1) }
-        if (batch > 7u) { Q4_B2_ROW_2W(7u, a7_0, a7_1) }
+        Q4_B2_IF(7u, Q4_B2_ROW_2W(7u, a7_0, a7_1))
 #endif
       }
     } else {
@@ -4225,29 +4256,41 @@ void main() {
         float bias0 = LOAD_VALUE(biases.values[b_off0 + g]);
         float scale1 = LOAD_VALUE(scales.values[s_off1 + g]);
         float bias1 = LOAD_VALUE(biases.values[b_off1 + g]);
-        if (batch > 0u) { Q4_B2_ROW_1W(0u, a0_0, a0_1) }
-        if (batch > 1u) { Q4_B2_ROW_1W(1u, a1_0, a1_1) }
-        if (batch > 2u) { Q4_B2_ROW_1W(2u, a2_0, a2_1) }
-        if (batch > 3u) { Q4_B2_ROW_1W(3u, a3_0, a3_1) }
+        Q4_B2_IF(0u, Q4_B2_ROW_1W(0u, a0_0, a0_1))
+        Q4_B2_IF(1u, Q4_B2_ROW_1W(1u, a1_0, a1_1))
+        Q4_B2_IF(2u, Q4_B2_ROW_1W(2u, a2_0, a2_1))
+        Q4_B2_IF(3u, Q4_B2_ROW_1W(3u, a3_0, a3_1))
+#if QMM_VEC_BATCH >= 5
+        Q4_B2_IF(4u, Q4_B2_ROW_1W(4u, a4_0, a4_1))
+#endif
+#if QMM_VEC_BATCH >= 6
+        Q4_B2_IF(5u, Q4_B2_ROW_1W(5u, a5_0, a5_1))
+#endif
+#if QMM_VEC_BATCH >= 7
+        Q4_B2_IF(6u, Q4_B2_ROW_1W(6u, a6_0, a6_1))
+#endif
 #if QMM_VEC_BATCH >= 8
-        if (batch > 4u) { Q4_B2_ROW_1W(4u, a4_0, a4_1) }
-        if (batch > 5u) { Q4_B2_ROW_1W(5u, a5_0, a5_1) }
-        if (batch > 6u) { Q4_B2_ROW_1W(6u, a6_0, a6_1) }
-        if (batch > 7u) { Q4_B2_ROW_1W(7u, a7_0, a7_1) }
+        Q4_B2_IF(7u, Q4_B2_ROW_1W(7u, a7_0, a7_1))
 #endif
       }
     }
 #endif
   }
-  if (batch > 0u) { Q4_B2_STORE(0u, a0_0, a0_1) }
-  if (batch > 1u) { Q4_B2_STORE(1u, a1_0, a1_1) }
-  if (batch > 2u) { Q4_B2_STORE(2u, a2_0, a2_1) }
-  if (batch > 3u) { Q4_B2_STORE(3u, a3_0, a3_1) }
+  Q4_B2_IF(0u, Q4_B2_STORE(0u, a0_0, a0_1))
+  Q4_B2_IF(1u, Q4_B2_STORE(1u, a1_0, a1_1))
+  Q4_B2_IF(2u, Q4_B2_STORE(2u, a2_0, a2_1))
+  Q4_B2_IF(3u, Q4_B2_STORE(3u, a3_0, a3_1))
+#if QMM_VEC_BATCH >= 5
+  Q4_B2_IF(4u, Q4_B2_STORE(4u, a4_0, a4_1))
+#endif
+#if QMM_VEC_BATCH >= 6
+  Q4_B2_IF(5u, Q4_B2_STORE(5u, a5_0, a5_1))
+#endif
+#if QMM_VEC_BATCH >= 7
+  Q4_B2_IF(6u, Q4_B2_STORE(6u, a6_0, a6_1))
+#endif
 #if QMM_VEC_BATCH >= 8
-  if (batch > 4u) { Q4_B2_STORE(4u, a4_0, a4_1) }
-  if (batch > 5u) { Q4_B2_STORE(5u, a5_0, a5_1) }
-  if (batch > 6u) { Q4_B2_STORE(6u, a6_0, a6_1) }
-  if (batch > 7u) { Q4_B2_STORE(7u, a7_0, a7_1) }
+  Q4_B2_IF(7u, Q4_B2_STORE(7u, a7_0, a7_1))
 #endif
 }
 #elif ROWS_PER_SLOT > 1

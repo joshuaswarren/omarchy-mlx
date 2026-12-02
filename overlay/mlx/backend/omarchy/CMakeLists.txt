@@ -340,6 +340,9 @@ endforeach()
 omarchy_shader(scan_f32 shaders/scan_suffix.comp)
 omarchy_shader(scan_f16 shaders/scan_suffix.comp -DUSE_FP16=1)
 omarchy_shader(scan_bf16 shaders/scan_suffix.comp -DUSE_BF16=1)
+omarchy_shader(scan_rows_f32 shaders/scan_suffix_rows.comp)
+omarchy_shader(scan_rows_f16 shaders/scan_suffix_rows.comp -DUSE_FP16=1)
+omarchy_shader(scan_rows_bf16 shaders/scan_suffix_rows.comp -DUSE_BF16=1)
 omarchy_shader(searchsorted_f32 shaders/searchsorted_suffix.comp)
 omarchy_shader(searchsorted_f16 shaders/searchsorted_suffix.comp -DUSE_FP16=1)
 omarchy_shader(searchsorted_bf16 shaders/searchsorted_suffix.comp -DUSE_BF16=1)
@@ -419,6 +422,17 @@ omarchy_shader(qmm_vec_q4_word_subgroup_rows8_rope_epi_bf16 shaders/qmm_vec.comp
 # the coopmat route is reachable. Not bit-identical to the row chain.
 omarchy_shader(qmm_vec_q4_word_subgroup_batch8_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQMM_VEC_BATCH=8 -DQMM_BATCH_2W_ONLY=1)
 omarchy_shader(qmm_vec_q4_word_subgroup_batch8_w1_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQMM_VEC_BATCH=8 -DQMM_BATCH_1W_ONLY=1)
+# Wide 256-lane (R2S8, 16 cols/WG) exact-row batch-5..8 bf16 decode GEMV
+# builds: zero inner-loop batch branches and exact accumulator count per row
+# count, bit-identical to single-row QmmVecQ4WordSubgroupBF16.
+omarchy_shader(qmm_vec_q4_word_subgroup_batch5_r2s8_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=5 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch5_r2s8_w1_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=5 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_1W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch6_r2s8_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=6 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch6_r2s8_w1_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=6 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_1W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch7_r2s8_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=7 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch7_r2s8_w1_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=7 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_1W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch8_r2s8_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=8 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch8_r2s8_w1_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=8 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_1W_ONLY=1)
 # Multi-row word decode kernel for 4-bit group 32, 8-bit group 64 and
 # 8-bit group 32 affine weights (QBITS/QGROUP in qmm_vec.comp); the
 # 4-bit group-64 builds above are unchanged.

@@ -11,7 +11,8 @@
 // the split-K pair (sdpa_decode_split_p1.comp + sdpa_decode_split_p2.comp) it replaces inside its shape gate.
 //
 // Host guards (primitives.cpp): opt-in only (MLX_OMARCHY_SDPA_ONEDISP), batch 1, q_len 1, bf16, head width 128, 32 query
-// heads over 8 key-value heads, 512..640 visible keys, subgroup size 32 with arithmetic ops, contiguous last dimension,
+// heads over 8 key-value heads, 512..640 visible keys, subgroup size 32 with arithmetic ops, shaderInt16 and 16-bit
+// storage, contiguous last dimension,
 // K and V element offsets, head strides and key strides multiples of 4 (8-byte loads).
 
 #version 460

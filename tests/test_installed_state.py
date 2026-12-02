@@ -96,6 +96,17 @@ class FakeSysTreeTests(unittest.TestCase):
         )
         state.require_ane(report)
 
+    def test_m2_ane_t6021_module_counts_as_the_ane_module(self) -> None:
+        """The M2 family loads omarchy-ane's per-chip module, /sys/module/ane_t6021."""
+        root = _fake_tree(ane=True)
+        _write(root / "sys" / "module" / "ane_t6021" / "version", "8b01093\n")
+        report = state.collect(
+            sysroot=root, accel="/dev/null", home=root / "home", frontend_root=root
+        )
+        self.assertTrue(report["ane"]["module_present"])
+        self.assertEqual(report["ane"]["module_version"], "8b01093")
+        state.require_ane(report)
+
     def test_coreml_cache_and_frontend(self) -> None:
         root = _fake_tree()
         home = root / "home"

@@ -10511,11 +10511,35 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       const uint32_t kBlockRows = batch8 ? 8u : 4u;
       const bool fast_2w =
           (params.matrix_k % 512u == 0u) && (params.matrix_n % 8u == 0u);
-      const omarchy::ComputeKernel block_kernel = batch8
+      // Wide 256-lane (R2S8, 16 cols/WG) exact-row batch-5..8 builds eliminate
+      // inner-loop batch branches and dead accumulators while preserving bit
+      // identity with QmmVecQ4WordSubgroupBF16. MLX_OMARCHY_QMV_BATCH8_WIDE=0
+      // falls back to the 128-lane Batch8{,W1}BF16 kernels.
+      const bool wg256_capable =
+          caps.max_compute_work_group_invocations >= 256u &&
+          caps.max_compute_work_group_size[0] >= 256u;
+      const bool batch8_wide = batch8 && wg256_capable &&
+          decode_path_override("MLX_OMARCHY_QMV_BATCH8_WIDE") != 0;
+      if (batch8_wide) {
+        const auto& hw = encoder.device().hardware_capabilities();
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            caps,
+            wg256_capable,
+            "QmmVecQ4WordSubgroupBatch{5..8}R2S8*",
+            "max_compute_work_group_invocations>=256+work_group_size_x>=256",
+            hw.max_compute_work_group_invocations >= 256u &&
+                hw.max_compute_work_group_size[0] >= 256u);
+      }
+      const omarchy::ComputeKernel legacy_block_kernel = batch8
           ? (fast_2w ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8BF16
                      : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8W1BF16)
           : (fast_2w ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16
                      : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4W1BF16);
+      const omarchy::ComputeKernel batch4_kernel = fast_2w
+          ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16
+          : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4W1BF16;
+      const uint32_t n_groups_r2s8 = (params.matrix_n + 15u) / 16u;
       for (uint32_t row = 0u; row < params.matrix_m; row += kBlockRows) {
         uint32_t rows = std::min(kBlockRows, params.matrix_m - row);
         omarchy::ComputeParams block = params;
@@ -10524,11 +10548,42 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         block.shape[0] = rows;
         block.lhs_offset = params.lhs_offset + row * params.matrix_k;
         block.output_offset = params.output_offset + row * params.matrix_n;
+        omarchy::ComputeKernel block_kernel = legacy_block_kernel;
+        uint32_t group_x = n_groups_qmm_vec;
+        if (batch8_wide) {
+          if (rows <= 4u) {
+            block_kernel = batch4_kernel;
+          } else {
+            group_x = n_groups_r2s8;
+            switch (rows) {
+              case 5u:
+                block_kernel = fast_2w
+                    ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8BF16
+                    : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8W1BF16;
+                break;
+              case 6u:
+                block_kernel = fast_2w
+                    ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8BF16
+                    : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8W1BF16;
+                break;
+              case 7u:
+                block_kernel = fast_2w
+                    ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8BF16
+                    : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8W1BF16;
+                break;
+              default:
+                block_kernel = fast_2w
+                    ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8BF16
+                    : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8W1BF16;
+                break;
+            }
+          }
+        }
         encoder.dispatch_compute(
             block_kernel,
             bindings,
             block,
-            n_groups_qmm_vec,
+            group_x,
             1u,
             1u);
       }
@@ -14804,11 +14859,24 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
     params.output_offset = checked_item_offset(out, out.size(), "Scan", out);
     std::array<omarchy::ComputeBinding, 3> bindings{
         binding(input), binding(input), binding(out)};
-    auto kernel = select_float_kernel(
-        out.dtype(),
-        omarchy::ComputeKernel::ScanF32,
-        omarchy::ComputeKernel::ScanF16,
-        omarchy::ComputeKernel::ScanBF16);
+    // Long rows get the workgroup-per-row variant: the serial kernel walks
+    // row_length elements on one invocation (a 151936-wide vocabulary cumsum
+    // is a single thread ~60 ms), while the rows kernel splits each row into
+    // 256 lane-owned tiles and crosses them with a shared prefix pass. The
+    // group count stays the row count; the wider local size lives in the
+    // shader. Below the threshold the serial path keeps its exact summation
+    // order and wins when many short rows already fill the GPU.
+    auto kernel = row_length >= 1024
+        ? select_float_kernel(
+              out.dtype(),
+              omarchy::ComputeKernel::ScanRowsF32,
+              omarchy::ComputeKernel::ScanRowsF16,
+              omarchy::ComputeKernel::ScanRowsBF16)
+        : select_float_kernel(
+              out.dtype(),
+              omarchy::ComputeKernel::ScanF32,
+              omarchy::ComputeKernel::ScanF16,
+              omarchy::ComputeKernel::ScanBF16);
     encoder.dispatch_compute(kernel, bindings, params, output_size);
     return;
   }
@@ -21641,7 +21709,8 @@ void ScaledDotProductAttention::eval_gpu(
   // below it holds no shared-memory tile). Float32 arithmetic in a different order, so the result is not bit-equal to the
   // fused kernel (gated against a float64 reference in test_sdpa_split.cpp). Opt-in only: MLX_OMARCHY_SDPA_ONEDISP, any
   // non-empty value other than "0" selects it ahead of the routes below, "0" or unset keeps them unchanged. Needs 8-byte K
-  // and V loads (element offsets, head strides and key strides multiples of 4) and a 32-lane subgroup with arithmetic ops.
+  // and V loads (element offsets, head strides and key strides multiples of 4), a 32-lane subgroup with arithmetic ops,
+  // and 16-bit storage plus shaderInt16 (the kernel's SPIR-V declares Int16 and StorageBuffer16BitAccess).
   // Shapes or alignment outside the gate keep the old path unchanged.
   {
     const int onedisp_env = decode_path_override("MLX_OMARCHY_SDPA_ONEDISP");
@@ -21650,7 +21719,8 @@ void ScaledDotProductAttention::eval_gpu(
     const bool onedisp_device_ready = decode_caps.subgroup_size == 32u &&
         decode_caps.max_compute_work_group_invocations >= 32u &&
         decode_caps.max_compute_work_group_size[0] >= 32u &&
-        (decode_caps.subgroup_operations & kOnedispSubgroupFeatures) == kOnedispSubgroupFeatures;
+        (decode_caps.subgroup_operations & kOnedispSubgroupFeatures) == kOnedispSubgroupFeatures &&
+        decode_caps.shader_int16 && decode_caps.storage_buffer_16bit_access;
     if (onedisp_env > 0 && onedisp_device_ready &&
         (decode_env == nullptr || std::strcmp(decode_env, "0") != 0) &&
         q.dtype() == bfloat16 && k.dtype() == bfloat16 && v.dtype() == bfloat16 && out.dtype() == bfloat16 &&

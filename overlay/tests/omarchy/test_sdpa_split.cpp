@@ -52,6 +52,17 @@ bool split_device_ready() {
       caps.max_compute_work_group_size[0] >= 128u && (caps.subgroup_operations & need) == need;
 }
 
+// Exact mirror of the one-dispatch gate's device clauses in
+// primitives.cpp (issue omarchy-mlx#985): the kernel's SPIR-V declares
+// Int16 and StorageBuffer16BitAccess, so a part without them declines.
+bool onedisp_device_ready() {
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr VkSubgroupFeatureFlags need = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+  return caps.subgroup_size == 32u && caps.max_compute_work_group_invocations >= 32u &&
+      caps.max_compute_work_group_size[0] >= 32u && (caps.subgroup_operations & need) == need &&
+      caps.shader_int16 && caps.storage_buffer_16bit_access;
+}
+
 Stream gpu_stream() {
   set_default_device(Device::gpu);
   return new_stream(Device::gpu);
@@ -276,10 +287,10 @@ void check_shape(int heads, int kv_heads, int keys, int capacity, int key_start,
   Errors e_od = error_against(onedisp.out, ref);
   // On a 32-lane-subgroup device the gate is exactly one dispatch; elsewhere the flag declines and the call takes the same
   // route as the control arm (the fused kernel on Apple parts, a multi-dispatch generic path on software devices).
-  CHECK(onedisp.launched == (onedisp_shape && split_device_ready() ? 1 : fused.launched));
+  CHECK(onedisp.launched == (onedisp_shape && onedisp_device_ready() ? 1 : fused.launched));
   // Outside the gate the flag declines and the fallback output must match the control arm's bits exactly. Inside the
   // gate a one-dispatch run is proven by the launch count; its bits can coincide with the fused arm's for any input.
-  if (split_device_ready() && !onedisp_shape) {
+  if (onedisp_device_ready() && !onedisp_shape) {
     CHECK(onedisp.out == fused.out);
   }
   CHECK(e_od.max <= e_fused.max + 2.0 * rounding + 1e-6);
@@ -373,8 +384,8 @@ TEST_CASE("one-dispatch subgroup decode SDPA (issue omarchy-mlx#985): key window
     setenv("MLX_OMARCHY_SDPA_ONEDISP", "1", 1);
     Run od = run_attention(q.x, kfull.x, vfull.x, scale, "0", stream);
     unsetenv("MLX_OMARCHY_SDPA_ONEDISP");
-    CHECK(od.launched == (split_device_ready() ? 1 : fused.launched));
-    if (split_device_ready()) {
+    CHECK(od.launched == (onedisp_device_ready() ? 1 : fused.launched));
+    if (onedisp_device_ready()) {
       size_t nan_mismatch = 0;
       for (size_t i = 0; i < ref.size(); ++i) {
         if (std::isnan(ref[i])) {
@@ -1578,29 +1589,32 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
     }
   }
 
-  // 10. inkling_dyn_short_conv
+  // 10. inkling_dyn_short_conv (register-only K=4 for L=1 & L=5, plus K!=4 fallback)
   {
-    const int B = 1, C = 1024, K = 4, H = 8;
-    const float inv_scale = 1.0f / std::sqrt(static_cast<float>(2 * K + 1));
-    array st = make_arr({B, K - 1, C}, bfloat16);
-    array x = make_arr({B, 1, C}, bfloat16);
-    array dw = make_arr({B, 1, H * K}, bfloat16, 0.4f);
-    array sw = make_arr({K, C}, bfloat16, 0.4f);
+    struct DynCase { int B, L, C, K, H; };
+    for (const auto& dc_case : std::vector<DynCase>{
+             {1, 1, 1024, 4, 8}, {1, 5, 1024, 4, 8}, {1, 1, 512, 3, 4}, {1, 4, 512, 6, 4}}) {
+      const float inv_scale = 1.0f / std::sqrt(static_cast<float>(2 * dc_case.K + 1));
+      array st = make_arr({dc_case.B, dc_case.K - 1, dc_case.C}, bfloat16);
+      array x = make_arr({dc_case.B, dc_case.L, dc_case.C}, bfloat16);
+      array dw = make_arr({dc_case.B, dc_case.L, dc_case.H * dc_case.K}, bfloat16, 0.4f);
+      array sw = make_arr({dc_case.K, dc_case.C}, bfloat16, 0.4f);
 
-    setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
-    auto ref = fast::inkling_dyn_short_conv(st, x, dw, sw, H, inv_scale, stream);
-    eval(ref);
-    unsetenv("MLX_OMARCHY_INKLING_FUSE");
+      setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+      auto ref = fast::inkling_dyn_short_conv(st, x, dw, sw, dc_case.H, inv_scale, stream);
+      eval(ref);
+      unsetenv("MLX_OMARCHY_INKLING_FUSE");
 
-    const uint64_t d0 = dispatches();
-    auto fused = fast::inkling_dyn_short_conv(st, x, dw, sw, H, inv_scale, stream);
-    eval(fused);
-    omarchy::get_command_encoder(stream).synchronize();
-    const uint64_t dc = dispatches() - d0;
+      const uint64_t d0 = dispatches();
+      auto fused = fast::inkling_dyn_short_conv(st, x, dw, sw, dc_case.H, inv_scale, stream);
+      eval(fused);
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t dc = dispatches() - d0;
 
-    CHECK(max_diff(fused[0], ref[0]) < 2e-2);
-    CHECK(max_diff(fused[1], ref[1]) == 0.0);
-    if (fused_ready) CHECK(dc == 1u);
+      CHECK(max_diff(fused[0], ref[0]) < 2e-2);
+      CHECK(max_diff(fused[1], ref[1]) == 0.0);
+      if (fused_ready) CHECK(dc == 1u);
+    }
   }
 
   // 11. inkling_rms_norm_cast (weighted + unweighted)
