@@ -1611,8 +1611,9 @@ enum class ComputeKernel : uint16_t {
   InklingRmsNormCastSg32BF16,
   GatherQmmTileFpF16,
   GatherQmmTileFpBF16,
+  InklingMoeRouterTopKSg32F32,
   // Single-dispatch online-softmax affine-q8 KV decode SDPA (HD=128, SUBGROUPS=32,
-  // group_size 32 or 64) with optional additive bf16 mask and/or attention sinks
+  // group_size 64) with optional additive bf16 mask and/or attention sinks
   // (sdpa_decode_online_q8.comp). Appended so earlier ids stay stable.
   SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128,
   Count,

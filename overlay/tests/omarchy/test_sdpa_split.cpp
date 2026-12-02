@@ -1946,10 +1946,10 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
     }
   }
 
-  // 3. inkling_moe_router coalesced Sg32 (T=1, T=4, non-multiple-of-32 D=100)
+  // 3. inkling_moe_router coalesced Sg32 (T=1, T=4, E=256, non-multiple-of-32 D=100)
   {
     struct RC { int T, E, D, K; };
-    for (const auto& rc : std::vector<RC>{{1, 128, 2304, 8}, {4, 128, 2304, 8}, {2, 17, 100, 4}}) {
+    for (const auto& rc : std::vector<RC>{{1, 128, 2304, 8}, {4, 128, 2304, 8}, {1, 256, 512, 8}, {2, 17, 100, 4}}) {
       array x = make_arr({1, rc.T, rc.D}, bfloat16, 0.35f);
       array w = make_arr({rc.E, rc.D}, float32, 0.1f);
       array b = make_arr({rc.E}, float32, 0.25f);
@@ -1990,6 +1990,29 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
           }
         }
       }
+    }
+    // Exact lowest-index tie-break check for InklingMoeRouterTopK (E=128 and E=256).
+    for (int E : {128, 256}) {
+      array x = zeros({1, 1, 512}, bfloat16, stream);
+      array w = zeros({E, 512}, float32, stream);
+      std::vector<float> bv(E, 0.0f);
+      bv[3] = 2.0f;
+      bv[35] = 2.0f;
+      bv[67] = 2.0f;
+      bv[99] = 1.0f;
+      bv[E - 1] = 1.0f;
+      array b(bv.data(), {E}, float32);
+      setenv("MLX_OMARCHY_INKLING_ROUTER_SPLIT", "1", 1);
+      auto fused = fast::inkling_moe_router(x, w, b, 5, 8.0f, 1e-20f, stream);
+      eval(fused);
+      omarchy::get_command_encoder(stream).synchronize();
+      unsetenv("MLX_OMARCHY_INKLING_ROUTER_SPLIT");
+      auto fi = flat(fused[0], stream);
+      CHECK(static_cast<int>(fi[0]) == 3);
+      CHECK(static_cast<int>(fi[1]) == 35);
+      CHECK(static_cast<int>(fi[2]) == 67);
+      CHECK(static_cast<int>(fi[3]) == 99);
+      CHECK(static_cast<int>(fi[4]) == E - 1);
     }
   }
 
