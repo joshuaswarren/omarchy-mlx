@@ -4103,7 +4103,8 @@ void main() {
   uint column_slot = lane / LANES;
   uint lane_in_slot = lane % LANES;
   uint batch = min(params.shape[0], uint(QMM_VEC_BATCH));
-  uint column = gl_WorkGroupID.x * COLUMNS_PER_GROUP + column_slot * 2u;
+  uint column =
+      gl_WorkGroupID.x * COLUMNS_PER_GROUP + column_slot * uint(ROWS_PER_SLOT);
   uint n = params.matrix_n;
   bool column_active = column < n;
   uint words_per_row = params.matrix_k / 8u;
