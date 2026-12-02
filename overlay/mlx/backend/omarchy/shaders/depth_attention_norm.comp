@@ -24,8 +24,10 @@ layout(push_constant) uniform Params {
   uint shape[4]; uint in_strides[4]; uint out_strides[4];
 } params;
 
+#define S_ACC_CAP 3072u
+shared float s_acc[S_ACC_CAP];
 #ifdef USE_SG32
-shared float s_sg[8];
+shared float s_sg4[4][8];
 #else
 shared float s_red[256];
 #endif
@@ -49,15 +51,8 @@ float read_state(uint m, uint K, uint t, uint N, uint D, uint d) {
   if (m < K) return blocks_data.values[params.lhs_offset + (m * N + t) * D + d];
   return partial_data.values[params.rhs_offset + t * D + d];
 }
+#ifndef USE_SG32
 float reduce_sum_wg(uint tid, float val) {
-#ifdef USE_SG32
-  float sg_s = subgroupAdd(val);
-  if ((tid & 31u) == 0u) s_sg[tid >> 5u] = sg_s;
-  barrier();
-  float res = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3] + s_sg[4] + s_sg[5] + s_sg[6] + s_sg[7];
-  barrier();
-  return res;
-#else
   s_red[tid] = val;
   barrier();
   for (uint stride = 128u; stride > 0u; stride >>= 1u) {
@@ -67,8 +62,8 @@ float reduce_sum_wg(uint tid, float val) {
   float res = s_red[0];
   barrier();
   return res;
-#endif
 }
+#endif
 
 void main() {
   uint t = gl_WorkGroupID.x;
@@ -93,12 +88,36 @@ void main() {
       if (chunk > 2u) a2 = fma(read_state(m0 + 2u, K, t, N, D, d), qv, a2);
       if (chunk > 3u) a3 = fma(read_state(m0 + 3u, K, t, N, D, d), qv, a3);
     }
+#ifdef USE_SG32
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    float r0 = subgroupAdd(a0);
+    float r1 = (chunk > 1u) ? subgroupAdd(a1) : 0.0;
+    float r2 = (chunk > 2u) ? subgroupAdd(a2) : 0.0;
+    float r3 = (chunk > 3u) ? subgroupAdd(a3) : 0.0;
+    if (lane == 0u) {
+      s_sg4[0][sg] = r0;
+      if (chunk > 1u) s_sg4[1][sg] = r1;
+      if (chunk > 2u) s_sg4[2][sg] = r2;
+      if (chunk > 3u) s_sg4[3][sg] = r3;
+    }
+    barrier();
+    if (tid < chunk) {
+      float sum = s_sg4[tid][0] + s_sg4[tid][1] + s_sg4[tid][2] + s_sg4[tid][3] +
+                  s_sg4[tid][4] + s_sg4[tid][5] + s_sg4[tid][6] + s_sg4[tid][7];
+      s_w[m0 + tid] = sum * scale;
+    }
+    barrier();
+#else
     float r0 = reduce_sum_wg(tid, a0); if (tid == 0u) s_w[m0] = r0 * scale;
     if (chunk > 1u) { float r1 = reduce_sum_wg(tid, a1); if (tid == 0u) s_w[m0 + 1u] = r1 * scale; }
     if (chunk > 2u) { float r2 = reduce_sum_wg(tid, a2); if (tid == 0u) s_w[m0 + 2u] = r2 * scale; }
     if (chunk > 3u) { float r3 = reduce_sum_wg(tid, a3); if (tid == 0u) s_w[m0 + 3u] = r3 * scale; }
+#endif
   }
+#ifndef USE_SG32
   barrier();
+#endif
   if (tid == 0u) {
     float max_v = s_w[0];
     for (uint m = 1u; m < M; ++m) max_v = max(max_v, s_w[m]);
@@ -109,26 +128,44 @@ void main() {
   }
   barrier();
 
+  bool use_smem = (D <= S_ACC_CAP);
   uint p_base = params.rhs_offset + t * D;
   uint o_base = params.output_offset + (t * Q + q) * D;
   float w_partial = s_w[K];
-  float r_acc[16];
   float sum_sq = 0.0;
-  uint slot = 0u;
-  for (uint d = tid; d < D; d += 256u, ++slot) {
+  for (uint d = tid; d < D; d += 256u) {
     float acc = w_partial * partial_data.values[p_base + d];
     for (uint m = 0u; m < K; ++m) {
       acc = fma(s_w[m], blocks_data.values[params.lhs_offset + (m * N + t) * D + d], acc);
     }
-    r_acc[slot] = acc;
+    if (use_smem) {
+      s_acc[d] = acc;
+    }
     sum_sq = fma(acc, acc, sum_sq);
   }
+#ifdef USE_SG32
+  float sg_s = subgroupAdd(sum_sq);
+  if ((tid & 31u) == 0u) s_sg4[0][tid >> 5u] = sg_s;
+  barrier();
+  float total_sq = s_sg4[0][0] + s_sg4[0][1] + s_sg4[0][2] + s_sg4[0][3] +
+                   s_sg4[0][4] + s_sg4[0][5] + s_sg4[0][6] + s_sg4[0][7];
+#else
   float total_sq = reduce_sum_wg(tid, sum_sq);
+#endif
   float inv_rms = inversesqrt(total_sq / float(D) + params.beta);
   bool nw_bf16 = (params.flags & 1u) != 0u;
   uint nw_base = params.shape[0] + (((params.flags & 2u) != 0u) ? (q * D) : 0u);
-  slot = 0u;
-  for (uint d = tid; d < D; d += 256u, ++slot) {
-    output_data.values[o_base + d] = bf16_store(r_acc[slot] * inv_rms * load_nw(nw_base + d, nw_bf16));
+  if (use_smem) {
+    for (uint d = tid; d < D; d += 256u) {
+      output_data.values[o_base + d] = bf16_store(s_acc[d] * inv_rms * load_nw(nw_base + d, nw_bf16));
+    }
+  } else {
+    for (uint d = tid; d < D; d += 256u) {
+      float acc = w_partial * partial_data.values[p_base + d];
+      for (uint m = 0u; m < K; ++m) {
+        acc = fma(s_w[m], blocks_data.values[params.lhs_offset + (m * N + t) * D + d], acc);
+      }
+      output_data.values[o_base + d] = bf16_store(acc * inv_rms * load_nw(nw_base + d, nw_bf16));
+    }
   }
 }

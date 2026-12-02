@@ -1577,6 +1577,19 @@ inline bool gather_qmm_sub_default_part(const std::string& device_name) {
 inline bool gather_qmm_sub_fp_default_part(const std::string& device_name) {
   return gather_qmm_sub_default_part(device_name);
 }
+// Direct tiled sorted-expert FP prefill route (gather_qmm_tile_fp.comp):
+// measured +45.8% on Apple M5 Max (G17C, long512 prefill, index_count=6216)
+// and -35% on Apple M1 Max (G13C, code_250 prefill, #1473) / -2.5% on G13C
+// long512 because the 25.2 KB scalar tile under-occupies G13 relative to
+// GatherQmmFpWord*. Default on only on Apple G17C (M5 Max) so G13 and all
+// unmeasured parts keep GatherQmmFpWord*. MLX_OMARCHY_GATHER_QMM_TILE=1/0
+// overrides for tests and bisection. Pure.
+inline bool gather_qmm_tile_fp_default_part(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_TILE")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G17C") != std::string::npos;
+}
 // Row rule of the two-pass route: the dequantize pass costs one weight read and one bf16 write per call, which enough rows amortize.
 // G16S, milliseconds per call, single-kernel against two-pass (best of three runs of six calls):
 //   N x K 4096x4096: 256 rows 1.76 against 3.03, 512 rows 3.34 against 3.06, 2048 rows 12.65 against 10.66
@@ -2265,6 +2278,19 @@ inline bool greedy_word_preferred(const std::string& device_name) {
     }
   }
   return greedy_word_over_staged_part(device_name);
+}
+
+// Dense f32 cooperative-matrix tile (shaders/matmul_coopmat.comp, 32x32 output
+// tile as a 4x4 grid of 8x8 MMA accumulators): every k += 8 step stages a 32x8
+// A patch + 8x32 B patch and issues all 16 coopMatMulAdd instructions on one
+// 32-lane workgroup. When either M or N is smaller than 16 (e.g. skinny
+// decode shapes M=2..8, N=1, K=2304), >75%-99.8% of the 32x32 MMA tile is
+// masked out and small-M, N=1 dispatches collapse to grid=(1, 1, 1) on a
+// single GPU core (928 us on M1 Max / 1966 us on M5 Max). Require at least
+// 16 rows and 16 columns so coopmat keeps square/prefill GEMMs where it wins
+// while narrow shapes route to the 16x16 tiled kernel. Pure.
+inline constexpr bool matmul_f32_coopmat_admitted(uint32_t m, uint32_t n) {
+  return m >= 16u && n >= 16u;
 }
 
 // Dense bf16 matmul in the linear-layer orientation (row-major lhs, transposed rhs, alpha 1) where both the scalar-FMA kernel

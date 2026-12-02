@@ -757,6 +757,20 @@
 #include "inkling_post_mlp_conv_res_sg32_bf16.h"
 #include "depth_attention_norm_bf16.h"
 #include "depth_attention_norm_sg32_bf16.h"
+#include "inkling_rel_logits_mask_bf16.h"
+#include "inkling_message_gate_pre_down_bf16.h"
+#include "inkling_moe_router_scores_sg32_f32.h"
+#include "inkling_moe_router_topk_f32.h"
+#include "reduce_row_chunk_f32.h"
+#include "reduce_row_chunk_f16.h"
+#include "reduce_row_chunk_bf16.h"
+#include "reduce_row_combine_f32.h"
+#include "reduce_row_combine_f16.h"
+#include "reduce_row_combine_bf16.h"
+#include "depth_attention_sg32_f32.h"
+#include "inkling_rms_norm_cast_sg32_bf16.h"
+#include "gather_qmm_tile_fp_f16.h"
+#include "gather_qmm_tile_fp_bf16.h"
 #include "qmm_vec6_c4r1_f16.h"
 #include "qmm_vec6_c1r8_f16.h"
 #include "qmm_vec6_c4r1_bf16.h"
@@ -2631,6 +2645,34 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {depth_attention_norm_bf16, depth_attention_norm_bf16_size};
     case ComputeKernel::DepthAttentionNormSg32BF16:
       return {depth_attention_norm_sg32_bf16, depth_attention_norm_sg32_bf16_size};
+    case ComputeKernel::InklingRelLogitsMaskBF16:
+      return {inkling_rel_logits_mask_bf16, inkling_rel_logits_mask_bf16_size};
+    case ComputeKernel::InklingMessageGatePreDownBF16:
+      return {inkling_message_gate_pre_down_bf16, inkling_message_gate_pre_down_bf16_size};
+    case ComputeKernel::InklingMoeRouterScoresSg32F32:
+      return {inkling_moe_router_scores_sg32_f32, inkling_moe_router_scores_sg32_f32_size};
+    case ComputeKernel::InklingMoeRouterTopKF32:
+      return {inkling_moe_router_topk_f32, inkling_moe_router_topk_f32_size};
+    case ComputeKernel::ReduceRowChunkF32:
+      return {reduce_row_chunk_f32, reduce_row_chunk_f32_size};
+    case ComputeKernel::ReduceRowChunkF16:
+      return {reduce_row_chunk_f16, reduce_row_chunk_f16_size};
+    case ComputeKernel::ReduceRowChunkBF16:
+      return {reduce_row_chunk_bf16, reduce_row_chunk_bf16_size};
+    case ComputeKernel::ReduceRowCombineF32:
+      return {reduce_row_combine_f32, reduce_row_combine_f32_size};
+    case ComputeKernel::ReduceRowCombineF16:
+      return {reduce_row_combine_f16, reduce_row_combine_f16_size};
+    case ComputeKernel::ReduceRowCombineBF16:
+      return {reduce_row_combine_bf16, reduce_row_combine_bf16_size};
+    case ComputeKernel::DepthAttentionSg32F32:
+      return {depth_attention_sg32_f32, depth_attention_sg32_f32_size};
+    case ComputeKernel::InklingRmsNormCastSg32BF16:
+      return {inkling_rms_norm_cast_sg32_bf16, inkling_rms_norm_cast_sg32_bf16_size};
+    case ComputeKernel::GatherQmmTileFpF16:
+      return {gather_qmm_tile_fp_f16, gather_qmm_tile_fp_f16_size};
+    case ComputeKernel::GatherQmmTileFpBF16:
+      return {gather_qmm_tile_fp_bf16, gather_qmm_tile_fp_bf16_size};
     case ComputeKernel::QmmVec6C4R1F16:
       return {qmm_vec6_c4r1_f16, qmm_vec6_c4r1_f16_size};
     case ComputeKernel::QmmVec6C1R8F16:
@@ -3150,6 +3192,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // subgroups, same reduction tree as the 256-lane build.
     case ComputeKernel::FastRmsNormAppleBF16WG128:
     case ComputeKernel::InklingL2ClipSg32BF16:
+    case ComputeKernel::InklingMoeRouterScoresSg32F32:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and
@@ -3231,6 +3274,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::InklingPostAttnConvNormSg32BF16:
     case ComputeKernel::InklingPostMlpConvResSg32BF16:
     case ComputeKernel::DepthAttentionNormSg32BF16:
+    case ComputeKernel::DepthAttentionSg32F32:
+    case ComputeKernel::InklingRmsNormCastSg32BF16:
       return 256u;
 
     // 320-lane workgroups (SLOTS_PER_GROUP=10).
