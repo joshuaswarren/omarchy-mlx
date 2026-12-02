@@ -4800,6 +4800,17 @@ _FUNC_SPECS = {
     "miopen_batch_norm_backward": lambda x, g, w, rm, rv, sm, sv, e: _vendor_bn_bwd(x, g, w, rm, rv, sm, sv, e),
     "batch_norm_backward": lambda g, x, w, rm, rv, sm, sv, u, e, m, res: _batch_norm_backward(g, x, w, rm, rv, sm, sv, u, e, m),
     "native_group_norm_backward": lambda g, x, mu, rs, w, N, C, HW, grp, m: _native_group_norm_backward(g, x, mu, rs, w, N, C, HW, grp, m),
+    # PT-AL-au: grid sampler family — generic-D helper; mask[1] is ignored
+    # upstream (grad_grid is always returned).
+    "grid_sampler_2d": lambda x, g, m, p, a: _grid_sampler(x, g, m, p, a),
+    "grid_sampler_3d": lambda x, g, m, p, a: _grid_sampler(x, g, m, p, a),
+    "grid_sampler_2d_backward": lambda g, x, gr, m, p, a, om: _grid_sampler(
+        x, gr, m, p, a, g=g, mask=(om[0], True)),
+    "grid_sampler_3d_backward": lambda g, x, gr, m, p, a, om: _grid_sampler(
+        x, gr, m, p, a, g=g, mask=(om[0], True)),
+    "_add_relu": lambda a, b, alpha=1: mx.maximum(_mx(a) + alpha * _mx(b), 0),
+    "_add_relu_": lambda a, b, alpha=1: mx.maximum(_mx(a) + alpha * _mx(b), 0),
+    "_chunk_cat": lambda ts, dim, nc: _chunk_cat(ts, dim, nc),
 }
 
 def _bn_channel_view(v, ndim):
@@ -4914,6 +4925,189 @@ def _native_group_norm_backward(gout, x, mean, rstd, w, N, C, HxW, group, output
     db = mx.sum(gf, axis=(0, 2))
     mask = tuple(output_mask) if output_mask is not None else (True, True, True)
     return (dx if mask[0] else None, dw if mask[1] else None, db if mask[2] else None)
+
+# --- grid sampler + fused add/relu + chunk cat (PT-AL-au) ----------------------
+
+def _gs_reflect_pos(pos, lo, hi):
+    # aten reflect_coordinates on the CONTINUOUS position: triangle-wave
+    # fold about [lo, hi]. Aligned bounds are (0, s-1); unaligned (-0.5,
+    # s-0.5). Returns (reflected pos, segment sign for the grad).
+    span = hi - lo
+    if span <= 0:
+        return mx.zeros_like(pos), mx.zeros_like(pos)
+    d = mx.abs(pos - lo)
+    extra = mx.remainder(d, span)
+    flips = mx.floor(d / span)
+    odd = mx.remainder(flips, 2) == 1
+    out = mx.where(odd, hi - extra, lo + extra)
+    return out, mx.where(odd, -1.0, 1.0)
+
+
+def _gs_corners(pos, size, mode):
+    # per-axis taps: list of (int offset array, weight array, dweight/dpos)
+    if mode == 0:  # bilinear
+        lo = mx.floor(pos)
+        fr = pos - lo
+        one = mx.ones_like(fr)
+        return [(lo, 1.0 - fr, -one), (lo + 1, fr, one)]
+    if mode == 1:  # nearest: round half to even (aten lrint)
+        z = mx.zeros_like(pos)
+        o = mx.ones_like(pos)
+        return [(mx.round(pos), o, z)]
+    # bicubic: Keys convolution kernel, a = -0.75 (aten's cubic_interp1d)
+    A = -0.75
+    base = mx.floor(pos)
+    t = pos - base
+    out = []
+    for k in (-1, 0, 1, 2):
+        d = t - k
+        ad = mx.abs(d)
+        ad2, ad3 = ad * ad, ad * ad * ad
+        w = mx.where(ad <= 1, (A + 2) * ad3 - (A + 3) * ad2 + 1,
+                     A * ad3 - 5 * A * ad2 + 8 * A * ad - 4 * A)
+        w = mx.where(ad >= 2, mx.zeros_like(w), w)
+        dw = mx.where(ad <= 1, 3 * (A + 2) * ad2 - 2 * (A + 3) * ad,
+                      3 * A * ad2 - 10 * A * ad + 8 * A)
+        dw = mx.where(ad >= 2, mx.zeros_like(dw), dw) * mx.sign(d)
+        out.append((base + k, w, dw))
+    return out
+
+
+def _grid_sampler(x, grid, mode, pad, align, g=None, mask=(True, True)):
+    import itertools
+    x, grid = _mx(x), _mx(grid)
+    nd = x.ndim - 2
+    if mode == 2 and nd != 2:
+        _raise("grid_sampler bicubic 3d")
+    N, C = x.shape[0], x.shape[1]
+    S = [x.shape[2 + d] for d in range(nd)]
+    out_sp = tuple(grid.shape[1:1 + nd])
+    pos = []
+    for d in range(nd):
+        gc = grid[..., nd - 1 - d]  # aten: grid[...,0] is the last spatial axis
+        s = S[d]
+        pos.append((gc + 1.0) * (s - 1) * 0.5 if align
+                   else ((gc + 1.0) * s - 1.0) * 0.5)
+    # bicubic leaves the coordinate raw: resolve_cubic_taps folds each tap
+    # index instead, and its grid grad is the unnormalize scale alone.
+    rsign = None
+    if pad != 0 and mode != 2:
+        rsign = []
+        for d in range(nd):
+            s = S[d]
+            sg = mx.ones_like(pos[d])
+            if pad == 2:
+                lo, hi = (0.0, s - 1.0) if align else (-0.5, s - 0.5)
+                sg = mx.where(pos[d] - lo < 0.0, -1.0, 1.0)
+                pos[d], pr = _gs_reflect_pos(pos[d], lo, hi)
+                sg = sg * pr
+            pos[d] = mx.clip(pos[d], 0.0, s - 1.0)
+            # clip_coordinates_set_grad counts the borders as out of bounds:
+            # a coordinate on the rim reports zero grid grad.
+            edge = (pos[d] > 0.0) & (pos[d] < s - 1.0)
+            rsign.append(sg * mx.astype(edge, x.dtype))
+    taps = [_gs_corners(pos[d], S[d], mode) for d in range(nd)]
+    stot = 1
+    for s in S:
+        stot *= s
+    strides = []
+    acc = 1
+    for s in reversed(S):
+        strides.append(acc)
+        acc *= s
+    strides = list(reversed(strides))
+    xflat = x.reshape(N * C * stot)
+    base = mx.arange(N * C, dtype=mx.int64) * stot
+    base = base.reshape((N, C) + (1,) * nd)
+    g_m = _mx(g) if g is not None else None
+    combos = [[(d, k, off, w, dw)
+               for k, (off, w, dw) in enumerate(taps[d])]
+              for d in range(nd)]
+    out = None
+    g_in = None
+    g_grid = [None] * nd if (g is not None and mask[1]) else None
+    for combo in itertools.product(*combos):
+        flat = mx.zeros((N,) + out_sp, dtype=mx.int64)
+        w = mx.ones((N,) + out_sp, dtype=x.dtype)
+        dw_term = [mx.ones((N,) + out_sp, dtype=x.dtype) for _ in range(nd)]
+        for d, k, off, wt, dwt in combo:
+            ii = mx.astype(off, mx.int64)
+            if pad == 0:
+                valid = (ii >= 0) & (ii < S[d])
+                mi = mx.clip(ii, 0, S[d] - 1)
+            elif pad == 2 and mode == 2:
+                # bicubic resolves each tap through compute_coordinates too:
+                # the same triangle fold + clip, in index space.
+                lo, hi = (0.0, S[d] - 1.0) if align else (-0.5, S[d] - 0.5)
+                mi = mx.astype(_gs_reflect_pos(
+                    mx.astype(ii, x.dtype), lo, hi)[0], mx.int64)
+                mi = mx.clip(mi, 0, S[d] - 1)
+                valid = None
+            else:
+                valid = None
+                mi = mx.clip(ii, 0, S[d] - 1)
+            flat = flat + mi * strides[d]
+            wtd = mx.astype(wt, x.dtype)
+            dwd = mx.astype(dwt, x.dtype)
+            if valid is not None:
+                vm = mx.astype(valid, x.dtype)
+                wtd = wtd * vm
+                dwd = dwd * vm
+            w = w * wtd
+            for e in range(nd):
+                dw_term[e] = dw_term[e] * (dwd if e == d else wtd)
+        fidx = base + flat.reshape((N, 1) + out_sp)
+        vals = mx.take(xflat, fidx.reshape(-1)).reshape((N, C) + out_sp)
+        wc = w.reshape((N, 1) + out_sp)
+        if g is None:
+            part = vals * wc
+            out = part if out is None else out + part
+        else:
+            if mask[0]:
+                gi_flat = mx.zeros((N * C * stot,), dtype=x.dtype)
+                gi_flat = gi_flat.at[fidx.reshape(-1)].add(
+                    (g_m * wc).reshape(-1))
+                g_in = gi_flat if g_in is None else g_in + gi_flat
+            if g_grid is not None:
+                for d in range(nd):
+                    term = (g_m * vals * dw_term[d].reshape(
+                        (N, 1) + out_sp)).sum(axis=1)
+                    g_grid[d] = term if g_grid[d] is None else g_grid[d] + term
+    if g is None:
+        return out
+    if g_grid is not None:
+        for d in range(nd):
+            s = S[d]
+            scale = (s - 1) * 0.5 if align else s * 0.5
+            fct = scale * rsign[d] if rsign is not None else scale
+            g_grid[d] = g_grid[d] * fct
+        gg = mx.stack(g_grid[::-1], axis=-1)
+    else:
+        gg = None
+    gi = g_in.reshape(x.shape) if (g_in is not None and mask[0]) else None
+    return (gi, gg)
+
+
+def _chunk_cat(tensors, dim, num_chunks):
+    # aten._chunk_cat: pad each tensor along `dim` to a multiple of
+    # num_chunks, split into num_chunks, then for chunk j concatenate the
+    # (flattened) j-th chunk of every tensor along a single trailing axis.
+    ts = [_mx(t) for t in tensors]
+    dim = dim % ts[0].ndim
+    nc = int(num_chunks)
+    parts = []
+    for t in ts:
+        s = t.shape
+        cs = -(-s[dim] // nc)
+        pad = nc * cs - s[dim]
+        post = 1
+        for d in s[dim + 1:]:
+            post *= d
+        if pad:
+            t = mx.pad(t, [(0, 0)] * dim + [(0, pad)] + [(0, 0)] * (t.ndim - dim - 1))
+        t = t.reshape(s[:dim] + (nc, cs) + s[dim + 1:])
+        parts.append(t.reshape(s[:dim] + (nc, cs * post)))
+    return mx.concatenate(parts, axis=-1)
 
 
 def _raise(name):
