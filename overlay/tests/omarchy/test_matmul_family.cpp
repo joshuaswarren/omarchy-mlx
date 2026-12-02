@@ -7659,6 +7659,8 @@ TEST_CASE("gather_qmm mxfp4 decode: the subgroup kernel matches the scalar kerne
         auto run = [&](const char* sub, const char* direct, int64_t expected_kernel) {
           EnvGuard sub_guard("MLX_OMARCHY_GATHER_QMM_SUB");
           EnvGuard direct_guard("MLX_OMARCHY_GATHER_QMM_DIRECT");
+          EnvGuard fp4_lut_guard("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
+          unsetenv("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
           if (sub != nullptr) {
             setenv("MLX_OMARCHY_GATHER_QMM_SUB", sub, 1);
           } else {
@@ -7682,13 +7684,18 @@ TEST_CASE("gather_qmm mxfp4 decode: the subgroup kernel matches the scalar kerne
         const std::vector<float> scalar =
             run("0", nullptr, static_cast<int64_t>(c.scalar_kernel));
         // With the route on, DIRECT=0 dispatches the staged subgroup kernel
-        // and the unset default dispatches the direct word-per-lane kernel;
+        // and the unset default dispatches the direct word-per-lane kernel
+        // (GatherQmmFp4WordBF16 for BF16 MXFP4 when shared_memory >= 3072);
         // where the gate defaults it off (G18G) both stay on scalar.
         const std::vector<float> sub = has_sub
             ? run(nullptr, "0", static_cast<int64_t>(c.sub_kernel))
             : run(nullptr, "0", static_cast<int64_t>(c.scalar_kernel));
+        const auto expected_word =
+            (c.dtype == bfloat16 && caps.max_compute_shared_memory_size >= 3072u)
+            ? omarchy::ComputeKernel::GatherQmmFp4WordBF16
+            : c.word_kernel;
         const std::vector<float> word = has_direct_word
-            ? run(nullptr, nullptr, static_cast<int64_t>(c.word_kernel))
+            ? run(nullptr, nullptr, static_cast<int64_t>(expected_word))
             : (has_sub ? run(nullptr, nullptr, static_cast<int64_t>(c.sub_kernel))
                        : run(nullptr, nullptr, static_cast<int64_t>(c.scalar_kernel)));
         REQUIRE_EQ(sub.size(), reference.size());
@@ -7851,6 +7858,8 @@ TEST_CASE("gather_qmm nvfp4 and mxfp8 decode: the subgroup kernel matches the sc
           auto run = [&](const char* sub, const char* direct, int64_t expected_kernel) {
             EnvGuard sub_guard("MLX_OMARCHY_GATHER_QMM_SUB");
             EnvGuard direct_guard("MLX_OMARCHY_GATHER_QMM_DIRECT");
+            EnvGuard fp4_lut_guard("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
+            unsetenv("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
             if (sub != nullptr) {
               setenv("MLX_OMARCHY_GATHER_QMM_SUB", sub, 1);
             } else {
@@ -7880,8 +7889,13 @@ TEST_CASE("gather_qmm nvfp4 and mxfp8 decode: the subgroup kernel matches the sc
           const std::vector<float> sub = has_sub
               ? run(nullptr, "0", static_cast<int64_t>(sub_kernel))
               : run(nullptr, "0", static_cast<int64_t>(scalar_kernel));
+          const auto expected_word =
+              (c.dtype == bfloat16 && layout.bits == 4 &&
+               caps.max_compute_shared_memory_size >= 3072u)
+              ? omarchy::ComputeKernel::GatherQmmFp4WordBF16
+              : c.word_kernel;
           const std::vector<float> word = has_direct_word
-              ? run(nullptr, nullptr, static_cast<int64_t>(c.word_kernel))
+              ? run(nullptr, nullptr, static_cast<int64_t>(expected_word))
               : (has_sub ? run(nullptr, nullptr, static_cast<int64_t>(sub_kernel))
                          : run(nullptr, nullptr, static_cast<int64_t>(scalar_kernel)));
           REQUIRE_EQ(sub.size(), reference.size());
