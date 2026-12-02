@@ -52,6 +52,17 @@ bool split_device_ready() {
       caps.max_compute_work_group_size[0] >= 128u && (caps.subgroup_operations & need) == need;
 }
 
+// Exact mirror of the one-dispatch gate's device clauses in
+// primitives.cpp (issue omarchy-mlx#985): the kernel's SPIR-V declares
+// Int16 and StorageBuffer16BitAccess, so a part without them declines.
+bool onedisp_device_ready() {
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr VkSubgroupFeatureFlags need = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+  return caps.subgroup_size == 32u && caps.max_compute_work_group_invocations >= 32u &&
+      caps.max_compute_work_group_size[0] >= 32u && (caps.subgroup_operations & need) == need &&
+      caps.shader_int16 && caps.storage_buffer_16bit_access;
+}
+
 Stream gpu_stream() {
   set_default_device(Device::gpu);
   return new_stream(Device::gpu);
@@ -276,10 +287,10 @@ void check_shape(int heads, int kv_heads, int keys, int capacity, int key_start,
   Errors e_od = error_against(onedisp.out, ref);
   // On a 32-lane-subgroup device the gate is exactly one dispatch; elsewhere the flag declines and the call takes the same
   // route as the control arm (the fused kernel on Apple parts, a multi-dispatch generic path on software devices).
-  CHECK(onedisp.launched == (onedisp_shape && split_device_ready() ? 1 : fused.launched));
+  CHECK(onedisp.launched == (onedisp_shape && onedisp_device_ready() ? 1 : fused.launched));
   // Outside the gate the flag declines and the fallback output must match the control arm's bits exactly. Inside the
   // gate a one-dispatch run is proven by the launch count; its bits can coincide with the fused arm's for any input.
-  if (split_device_ready() && !onedisp_shape) {
+  if (onedisp_device_ready() && !onedisp_shape) {
     CHECK(onedisp.out == fused.out);
   }
   CHECK(e_od.max <= e_fused.max + 2.0 * rounding + 1e-6);
@@ -373,8 +384,8 @@ TEST_CASE("one-dispatch subgroup decode SDPA (issue omarchy-mlx#985): key window
     setenv("MLX_OMARCHY_SDPA_ONEDISP", "1", 1);
     Run od = run_attention(q.x, kfull.x, vfull.x, scale, "0", stream);
     unsetenv("MLX_OMARCHY_SDPA_ONEDISP");
-    CHECK(od.launched == (split_device_ready() ? 1 : fused.launched));
-    if (split_device_ready()) {
+    CHECK(od.launched == (onedisp_device_ready() ? 1 : fused.launched));
+    if (onedisp_device_ready()) {
       size_t nan_mismatch = 0;
       for (size_t i = 0; i < ref.size(); ++i) {
         if (std::isnan(ref[i])) {

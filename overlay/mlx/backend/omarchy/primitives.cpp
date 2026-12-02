@@ -21609,7 +21609,8 @@ void ScaledDotProductAttention::eval_gpu(
   // below it holds no shared-memory tile). Float32 arithmetic in a different order, so the result is not bit-equal to the
   // fused kernel (gated against a float64 reference in test_sdpa_split.cpp). Opt-in only: MLX_OMARCHY_SDPA_ONEDISP, any
   // non-empty value other than "0" selects it ahead of the routes below, "0" or unset keeps them unchanged. Needs 8-byte K
-  // and V loads (element offsets, head strides and key strides multiples of 4) and a 32-lane subgroup with arithmetic ops.
+  // and V loads (element offsets, head strides and key strides multiples of 4), a 32-lane subgroup with arithmetic ops,
+  // and 16-bit storage plus shaderInt16 (the kernel's SPIR-V declares Int16 and StorageBuffer16BitAccess).
   // Shapes or alignment outside the gate keep the old path unchanged.
   {
     const int onedisp_env = decode_path_override("MLX_OMARCHY_SDPA_ONEDISP");
@@ -21618,7 +21619,8 @@ void ScaledDotProductAttention::eval_gpu(
     const bool onedisp_device_ready = decode_caps.subgroup_size == 32u &&
         decode_caps.max_compute_work_group_invocations >= 32u &&
         decode_caps.max_compute_work_group_size[0] >= 32u &&
-        (decode_caps.subgroup_operations & kOnedispSubgroupFeatures) == kOnedispSubgroupFeatures;
+        (decode_caps.subgroup_operations & kOnedispSubgroupFeatures) == kOnedispSubgroupFeatures &&
+        decode_caps.shader_int16 && decode_caps.storage_buffer_16bit_access;
     if (onedisp_env > 0 && onedisp_device_ready &&
         (decode_env == nullptr || std::strcmp(decode_env, "0") != 0) &&
         q.dtype() == bfloat16 && k.dtype() == bfloat16 && v.dtype() == bfloat16 && out.dtype() == bfloat16 &&

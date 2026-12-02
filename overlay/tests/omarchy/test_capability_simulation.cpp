@@ -61,6 +61,7 @@ constexpr const char* kM3MaxG15C = "m3-max-g15c";
 constexpr const char* kRadvPin32 = "radv-rdna-subgroup64-pin32";
 constexpr const char* kRdna4Radv = "rdna4-radv-coopmat16";
 constexpr const char* kM5G17C = "m5-g17c";
+constexpr const char* kNo16Bit = "no-16bit-storage";
 
 std::string g_profile;
 
@@ -483,6 +484,13 @@ TEST_CASE("capability report is stamped with the active profile") {
             omarchy::qmm_prefill_coopmat16_bf16_shape()),
         h.cooperative_matrix_bf16);
     CHECK(c.cooperative_matrix_bf16 == h.cooperative_matrix_bf16);
+  } else if (profile_is(kNo16Bit)) {
+    // Both 16-bit feature fields drop; every other axis inherits the
+    // hardware report.
+    CHECK_FALSE(c.shader_int16);
+    CHECK_FALSE(c.storage_buffer_16bit_access);
+    CHECK_EQ(c.subgroup_size, h.subgroup_size);
+    CHECK(c.subgroup_operations == h.subgroup_operations);
   } else {
     FAIL("unhandled profile ", g_profile);
   }
@@ -1236,6 +1244,77 @@ TEST_CASE("bf16 decode sdpa arm routes per the workgroup and shared-memory gate"
 }
 
 
+// One-dispatch subgroup decode SDPA (issue omarchy-mlx#985): the
+// kernel's SPIR-V declares Int16 and StorageBuffer16BitAccess, so the
+// host gate refuses on a part whose features drop either field - the
+// no-16bit-storage profile drops both - and selects exactly the kernel
+// where every clause holds. Forced on (MLX_OMARCHY_SDPA_ONEDISP=1) the
+// call either dispatches SdpaDecodeOnedispBF16Hd128 or falls through to
+// whatever the routes below pick; the kernel enum is the witness. An
+// end-to-end decline run is unreachable by construction under
+// no-16bit-storage: every bf16 op (input astype included) needs the same
+// feature, so there the stamp assertions above carry the contract and
+// this case verifies the engage side wherever the path exists.
+TEST_CASE("one-dispatch decode sdpa follows the 16-bit storage gate") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& c = caps();
+  if (!c.shader_int16 || !c.storage_buffer_16bit_access) {
+    // See the header: no bf16 tensor can be built or dispatched here.
+    std::cout << "[capsim onedisp] profile=" << g_profile
+              << " drops the 16-bit path; engage leg not runnable\n";
+    return;
+  }
+  Stream stream = gpu_stream();
+  constexpr VkSubgroupFeatureFlags need =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+  const bool gate_ready = c.subgroup_size == 32u &&
+      c.max_compute_work_group_invocations >= 32u &&
+      c.max_compute_work_group_size[0] >= 32u &&
+      (c.subgroup_operations & need) == need;
+  constexpr int heads = 32;
+  constexpr int kv_heads = 8;
+  constexpr int keys = 560;
+  constexpr int width = 128;
+  array q = astype(
+      random::normal(Shape{1, heads, 1, width}, float32, std::nullopt,
+                     stream),
+      bfloat16, stream);
+  array k = astype(
+      random::normal(Shape{1, kv_heads, keys, width}, float32,
+                     std::nullopt, stream),
+      bfloat16, stream);
+  array v = astype(
+      random::normal(Shape{1, kv_heads, keys, width}, float32,
+                     std::nullopt, stream),
+      bfloat16, stream);
+  eval({q, k, v});
+  omarchy::get_command_encoder(stream).synchronize();
+  setenv("MLX_OMARCHY_SDPA_ONEDISP", "1", 1);
+  array out = fast::scaled_dot_product_attention(
+      q, k, v, 1.0f / std::sqrt(float(width)), "", {}, std::nullopt,
+      false, stream);
+  std::string error = evaluation_error(out);
+  unsetenv("MLX_OMARCHY_SDPA_ONEDISP");
+  REQUIRE_MESSAGE(error.empty(), error);
+  omarchy::get_command_encoder(stream).synchronize();
+  const int64_t kernel =
+      omarchy::trace::counters().last_dispatched_kernel.load();
+  std::cout << "[capsim onedisp] profile=" << g_profile
+            << " gate_ready=" << gate_ready << " kernel=" << kernel
+            << "\n";
+  if (gate_ready) {
+    CHECK_EQ(kernel,
+             static_cast<int64_t>(
+                 omarchy::ComputeKernel::SdpaDecodeOnedispBF16Hd128));
+  } else {
+    CHECK_NE(kernel,
+             static_cast<int64_t>(
+                 omarchy::ComputeKernel::SdpaDecodeOnedispBF16Hd128));
+  }
+}
+
 // Split-p2 dynamic fold (issue DEC-26): the reduction tail folded exactly
 // 8 subgroup partials, so 32/64-lane parts (4 or 2 subgroups) folded
 // uninitialized shared partials into the denominator and the output. Under
@@ -1815,6 +1894,17 @@ int main(int argc, char** argv) {
       std::cerr << "unit: small-shared-memory delta wrong\n";
       return 1;
     }
+    hw_report.shader_int16 = true;
+    hw_report.storage_buffer_16bit_access = true;
+    auto no16 = omarchy::capsim::apply(
+        hw_report, *omarchy::capsim::find(kNo16Bit));
+    if (no16.shader_int16 || no16.storage_buffer_16bit_access ||
+        no16.subgroup_size != hw_report.subgroup_size) {
+      std::cerr << "unit: no-16bit-storage delta wrong\n";
+      return 1;
+    }
+    hw_report.shader_int16 = false;
+    hw_report.storage_buffer_16bit_access = false;
     auto none = omarchy::capsim::apply(
         hw_report, *omarchy::capsim::find(kNoCoopmat));
     if (none.cooperative_matrix_f32_8 || none.subgroup_size != 64 ||
