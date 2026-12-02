@@ -371,6 +371,10 @@ TEST_CASE("capability report is stamped with the active profile") {
     CHECK_EQ(c.subgroup_size, 32u);
     CHECK(c.cooperative_matrix_f32_8);
     CHECK_EQ(c.max_compute_shared_memory_size, size_t{16384});
+  } else if (profile_is(kSmemPairUnmet)) {
+    CHECK_EQ(c.subgroup_size, 32u);
+    CHECK(c.cooperative_matrix_f32_8);
+    CHECK_EQ(c.max_compute_shared_memory_size, size_t{19456});
   } else if (profile_is(kNoCoopmat)) {
     CHECK_EQ(c.subgroup_size, 64u);
     CHECK_FALSE(c.cooperative_matrix_f32_8);
