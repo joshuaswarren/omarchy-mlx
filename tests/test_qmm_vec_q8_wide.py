@@ -131,16 +131,13 @@ def test_contract() -> None:
         if line.split("//")[0].strip()
     ]
     assert entries[-1] == "Count"
-    # Appended in this order before Count; later appends keep the ids stable.
-    ids = [
-        entries.index(k)
-        for k in (
-            "QmmVecWordSubgroupBF16Q8G128",
-            "QmmVecWordSubgroupBF16Q8G64R2S16W2",
-            "QmmVecWordSubgroupBF16Q8G32R2S16W2",
-        )
-    ]
-    assert ids == sorted(ids) and ids[-1] < entries.index("Count")
+    anchor = entries.index("SdpaCausalFlashCoopmat16NaxBF16")
+    for k in (
+        "QmmVecWordSubgroupBF16Q8G128",
+        "QmmVecWordSubgroupBF16Q8G64R2S16W2",
+        "QmmVecWordSubgroupBF16Q8G32R2S16W2",
+    ):
+        assert anchor < entries.index(k) < entries.index("Count")
 
 
 def test_bit_exact_w2_and_g128() -> None:

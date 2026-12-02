@@ -71,7 +71,14 @@ class ExpertStore:
     def get_many(self, layer, wanted):
         """get() for every (fc, expert) of one step; the misses are read with READERS parallel preads (wDE measured
         +18 % read rate on the Spark USB SSD and +34 % on the 13-inch NVMe with 4, omarchy-cluster#178)."""
-        missing = [k for k in dict.fromkeys(wanted) if (layer, *k) not in self.cache]
+        # Take this step's hits first: a miss inserted below may evict them from the cache.
+        pairs = {}
+        for k in dict.fromkeys(wanted):
+            hit = self.cache.get((layer, *k))
+            if hit is not None:
+                self.cache.move_to_end((layer, *k))
+                pairs[k] = hit
+        missing = [k for k in dict.fromkeys(wanted) if k not in pairs]
         for fc in {fc for fc, _ in missing}:  # open shards and parse headers before the threads share them
             stem = f"layers.{layer}.feed_forward.{_PROJ[fc]}"
             self._tensor(stem), self._tensor(stem + "_scale")
@@ -81,27 +88,20 @@ class ExpertStore:
             raw = dict(zip(missing, self._pool.map(lambda k: self._read(layer, *k), missing)))
         else:
             raw = {k: self._read(layer, *k) for k in missing}
-        out = []
-        for fc, expert in wanted:
-            key = (layer, fc, expert)
-            hit = self.cache.get(key)
-            if hit is not None:
-                self.hits += 1
-                self.cache.move_to_end(key)
-                out.append(hit)
-                continue
-            self.misses += 1
-            pair = tuple(mx.array(a) for a in raw[(fc, expert)])
+        for k in missing:
+            pair = tuple(mx.array(a) for a in raw[k])
             size = pair[0].nbytes + pair[1].nbytes
             self.read_bytes += size
-            while self.cache and self.held + size > self.cache_bytes:
-                _, old = self.cache.popitem(last=False)
-                self.held -= old[0].nbytes + old[1].nbytes
             if size <= self.cache_bytes:
-                self.cache[key] = pair
+                while self.held + size > self.cache_bytes:
+                    _, old = self.cache.popitem(last=False)
+                    self.held -= old[0].nbytes + old[1].nbytes
+                self.cache[(layer, *k)] = pair
                 self.held += size
-            out.append(pair)
-        return out
+            pairs[k] = pair
+        self.misses += len(missing)
+        self.hits += len(wanted) - len(missing)
+        return [pairs[k] for k in wanted]
 
 
 class StreamedSwitchMLP(nn.Module):

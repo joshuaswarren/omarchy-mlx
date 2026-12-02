@@ -549,10 +549,13 @@ def loaded_models_payload(model_ref: str) -> dict:
 def install_health_route(server_module) -> None:
     """GET /health with per-model queue depth and decode tok/s p50 (R71).
 
-    Wraps the handler like install_models_route; tracks a rolling window of
-    generation_tps values captured by wrapping _serve_single. The queue depth
-    is the in-flight request count (a threading server has no shared request
-    queue to poll). Zero-model / zero-request states return honest zeros."""
+    Wraps the handler like install_models_route. The decode tok/s window
+    takes one sample per finished request: the sequential path's last
+    stream_generate generation_tps (upstream _serve_single returns None and
+    sends its tokens to a queue), and the batched path's per-uid token rate
+    across BatchGenerator.next steps. The queue depth is the in-flight
+    request count (a threading server has no shared request queue to poll).
+    Zero-model / zero-request states return honest zeros."""
     import threading as _threading
     from collections import deque as _deque
 
@@ -565,21 +568,54 @@ def install_health_route(server_module) -> None:
               "disabled", file=sys.stderr)
         return
 
-    original_serve = getattr(server_module.ResponseGenerator,
-                             "_serve_single", None)
-    if callable(original_serve):
-        @functools.wraps(original_serve)
-        def serve_with_tps(self, task):
-            result = original_serve(self, task)
+    def record(tps):
+        with tracker["lock"]:
+            tracker["tps_window"].append(float(tps))
+
+    original_stream = getattr(server_module, "stream_generate", None)
+    if callable(original_stream):
+        @functools.wraps(original_stream)
+        def stream_with_tps(*args, **kwargs):
+            last = None
             try:
-                tps = getattr(result, "generation_tps", None)
-                if tps is not None and tps > 0:
-                    with tracker["lock"]:
-                        tracker["tps_window"].append(float(tps))
-            except (AttributeError, TypeError):
-                pass
-            return result
-        server_module.ResponseGenerator._serve_single = serve_with_tps
+                for last in original_stream(*args, **kwargs):
+                    yield last
+            finally:
+                # _serve_single breaks out at finish_reason, which closes
+                # this generator; the sample is taken on that close too.
+                tps = getattr(last, "generation_tps", None)
+                if isinstance(tps, (int, float)) and tps > 0:
+                    record(tps)
+        server_module.stream_generate = stream_with_tps
+
+    real_batch = getattr(server_module, "BatchGenerator", None)
+    if real_batch is not None:
+        class _TpsBatchGenerator:
+            def __init__(self, *args, **kwargs):
+                self._real = real_batch(*args, **kwargs)
+                self._decode = {}  # uid -> (first token time, tokens so far)
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+            def next(self, *args, **kwargs):
+                result = self._real.next(*args, **kwargs)
+                now = time.perf_counter()
+                for response in result[1] or []:
+                    first, tokens = self._decode.pop(response.uid, (now, 0))
+                    tokens += 1
+                    if response.finish_reason is None:
+                        self._decode[response.uid] = (first, tokens)
+                    elif tokens > 1 and now > first:
+                        record((tokens - 1) / (now - first))
+                return result
+
+            def remove(self, uids, *args, **kwargs):
+                for uid in uids:  # a cancelled request never finishes
+                    self._decode.pop(uid, None)
+                return self._real.remove(uids, *args, **kwargs)
+
+        server_module.BatchGenerator = _TpsBatchGenerator
 
     @functools.wraps(original_run)
     def run_with_health(host, port, response_generator, server_class=None,
@@ -632,6 +668,8 @@ def install_health_route(server_module) -> None:
                             server_class=server_class
                             or server_module.ThreadingHTTPServer,
                             handler_class=_HealthHandler, *args, **kwargs)
+
+    server_module._run_http_server = run_with_health
 
 
 def install_models_route(server_module) -> None:

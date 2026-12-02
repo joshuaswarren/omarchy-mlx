@@ -1661,6 +1661,17 @@ inline bool sdpa_causal_flash_coopmat16_nax_default_part(
   }
   return device_name.find("G17C") != std::string::npos;
 }
+// Inkling-2 relative-bias prefill attention on the 16x16x16 bf16 cooperative
+// matrix (inkling_rel_attention_prefill_coopmat16.comp). Default on only on
+// Apple G17C (M5 Max); every other part keeps the composed float32 route.
+// MLX_OMARCHY_INKLING_REL_ATTN=1/0 overrides for tests and bisection. Pure.
+inline bool inkling_rel_attention_default_part(
+    const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_INKLING_REL_ATTN")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G17C") != std::string::npos;
+}
 // Native-32 16x16x16 bf16 cooperative-matrix chunked GDN prefill (C=16,
 // gated_delta_prefill_coopmat16_nax.comp, Dk=Dv=128): default on only on
 // Apple G17C (M5 Max NAX fGeMM16x16x16).
@@ -1668,6 +1679,29 @@ inline bool sdpa_causal_flash_coopmat16_nax_default_part(
 inline bool gdn_prefill_coopmat16_nax_default_part(
     const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_GDN_PREFILL_NAX_BF16")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G17C") != std::string::npos;
+}
+// Fused single-pass 16x16x16 bf16 cooperative-matrix dense affine prefill
+// (qmm_prefill_coopmat16_nax_bf16.comp): default on only on Apple G17C
+// (M5 Max, native-32 + fGeMM16x16x16). MLX_OMARCHY_QMM_NAX_BF16=1/0 overrides
+// for tests and A/B bisection. Pure.
+inline bool qmm_prefill_nax_bf16_default_part(
+    const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_QMM_NAX_BF16")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G17C") != std::string::npos;
+}
+// 16x16x16 dense direct matmul (matmul_coopmat_direct.comp -DCMAT16) in
+// place of both fp32 8x8x8 routes (MatmulBF16Coopmat and the 8x8x8 direct
+// builds) for bf16/f16 operands. Default on only on Apple G17C (M5 Max),
+// where the 16x16x16 shape is the one the NAX GeMM16x16x16 units implement.
+// MLX_OMARCHY_MATMUL_NAX_C16=1/0 overrides for tests and bisection. Pure.
+inline bool matmul_direct_c16_nax_default_part(
+    const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_MATMUL_NAX_C16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G17C") != std::string::npos;

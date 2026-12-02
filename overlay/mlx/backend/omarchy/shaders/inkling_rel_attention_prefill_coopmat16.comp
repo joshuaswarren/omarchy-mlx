@@ -1,0 +1,337 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Inkling-2 prefill attention with relative-position bias, per-row sinks,
+// optional sliding window and a first visible key, on the {BF16, BF16, F32}
+// 16x16x16 subgroup cooperative matrix. Vulkan twin of mlx-lm's Metal
+// `relative_attention` kernel (models/inkling2/kernels.py): scores never reach
+// memory, which replaces the composed `_attention_reference` route that
+// materializes several float32 (Hq, L, S) tensors per layer.
+//
+// out[row, head, :] = softmax([sink, q.k * scale + bias])[1:] @ v, where for
+// key j and d = (S - L + row) - j the key is visible when d >= 0, j >= start
+// and (window == 0 or d < window), and bias = rel[row, head, d] when d < R
+// (0 otherwise).
+//
+// A 128-lane workgroup (four 32-lane subgroups) owns 16 query rows of one KV
+// head; subgroup g computes query head kv_head * rep + g (rep <= 4), so the
+// GQA group shares every staged K and V tile. Subgroups past rep only help
+// stage. Two passes over the visible 32-key tiles: pass 1 finds the exact row
+// max, pass 2 sums p = exp(s - max) and accumulates P V, so no accumulator is
+// rescaled. P is split into bf16 hi and lo parts (p_hi + p_lo carries ~16 bits
+// of p). K and V tiles take turns in one shared buffer with zero fill past S,
+// so S needs no alignment. Query rows past L shift the last workgroup back to
+// L - 16; the overlap recomputes identical rows from identical inputs and
+// stores the same bits (host guarantees L >= 16).
+//
+// Host contract: bf16 q (L rows, row stride q_rowstride), k and v (S rows),
+// head_dim 128, Hq = Hkv * rep with rep <= 4, q/k/v offsets and row/head
+// strides multiples of 8 elements, rel contiguous (L, Hq, R), sinks contiguous
+// (L, Hq), output contiguous (L, Hq, 128), batch 1.
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_bfloat16 : require
+
+const uint MAT = 16u;
+const uint HD = 128u;
+const uint DT = HD / MAT;   // 8 head-dim blocks
+const uint KT = 32u;        // keys per tile
+const uint KB = KT / MAT;   // 2 key blocks per tile
+const uint ROWS = MAT;      // 16 query rows per workgroup
+const uint SG = 4u;         // subgroups per workgroup
+const uint LANES = SG * 32u;
+const uint CH = HD / 8u;    // uvec4 chunks per head row
+const uint TILE = KT * HD;  // bf16 elements of one K or V tile
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Query { uvec4 q4[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Key { uvec4 k4[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Value { uvec4 v4[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Rel { uint16_t rel[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Sinks { uint16_t sinks[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer OutBuf { uint16_t o[]; };
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;     // q element offset
+  uint rhs_offset;     // k element offset
+  uint output_offset;  // out element offset
+  uint aux_size;
+  uint aux_offset;     // v element offset
+  uint matrix_m;       // L
+  uint matrix_n;       // S
+  uint matrix_k;       // R
+  uint flags;
+  float alpha;         // scale
+  float beta;
+  uint dims;           // Hq
+  uint shape[4];       // window, start, rel offset, sinks offset
+  uint in_strides[4];
+  uint out_strides[4];
+  uint lhs_gap;
+  uint rhs_gap;        // rep = Hq / Hkv
+  uint q_rowstride;
+  uint k_rowstride;
+  uint v_rowstride;
+  uint o_rowstride;
+  uint q_headstride;
+  uint k_headstride;
+  uint v_headstride;
+} params;
+
+shared bfloat16_t s_kv[TILE];            // K^T tile (d, key) or V tile (key, d); Q panels at start
+shared float s_s[SG * ROWS * KT];        // per-subgroup scaled scores; epilogue drain
+shared bfloat16_t s_p[SG * ROWS * KT];
+shared bfloat16_t s_pl[SG * ROWS * KT];
+
+#define ACCT coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MATA coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MATB coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+
+float bf16_load(uint16_t bits) {
+  return uintBitsToFloat(uint(bits) << 16u);
+}
+
+uint bf16_bits(float value) {
+  uint bits = floatBitsToUint(value);
+  return (bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16;
+}
+
+bfloat16_t bf16_lane(uvec4 w, uint j) {
+  uint word = w[j >> 1u];
+  return uintBitsToBFloat16EXT(uint16_t((j & 1u) != 0u ? (word >> 16u) : (word & 0xffffu)));
+}
+
+void sync_wg() {
+  memoryBarrierShared();
+  barrier();
+}
+
+void sync_sg() {
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+}
+
+// K tile -> s_kv transposed (d, key); zero past S.
+void stage_k(uint k0, uint tid, uint S, uint k_base) {
+  for (uint i = 0u; i < (KT * CH) / LANES; ++i) {
+    const uint idx = tid + i * LANES;
+    const uint key = idx / CH;
+    const uint ch = idx % CH;
+    uvec4 w = uvec4(0u);
+    if (k0 + key < S) {
+      w = k4[(k_base + (k0 + key) * params.k_rowstride) / 8u + ch];
+    }
+    for (uint j = 0u; j < 8u; ++j) {
+      s_kv[(ch * 8u + j) * KT + key] = bf16_lane(w, j);
+    }
+  }
+}
+
+// V tile -> s_kv row-major (key, d); zero past S.
+void stage_v(uint k0, uint tid, uint S, uint v_base) {
+  for (uint i = 0u; i < (KT * CH) / LANES; ++i) {
+    const uint idx = tid + i * LANES;
+    const uint key = idx / CH;
+    const uint ch = idx % CH;
+    uvec4 w = uvec4(0u);
+    if (k0 + key < S) {
+      w = v4[(v_base + (k0 + key) * params.v_rowstride) / 8u + ch];
+    }
+    for (uint j = 0u; j < 8u; ++j) {
+      s_kv[key * HD + ch * 8u + j] = bf16_lane(w, j);
+    }
+  }
+}
+
+// Scaled Q K^T of this subgroup's 16 rows against the staged 32-key tile.
+void scores_tile(in MATA qa[DT], uint sbase) {
+  for (uint c = 0u; c < KB; ++c) {
+    ACCT sc = ACCT(0.0);
+    for (uint s = 0u; s < DT; ++s) {
+      MATB kb;
+      coopMatLoad(kb, s_kv, s * MAT * KT + c * MAT, KT, gl_CooperativeMatrixLayoutRowMajor);
+      sc = coopMatMulAdd(qa[s], kb, sc);
+    }
+    ACCT scaled = sc * params.alpha;
+    coopMatStore(scaled, s_s, sbase + c * MAT, KT, gl_CooperativeMatrixLayoutRowMajor);
+  }
+}
+
+void main() {
+  const uint tid = gl_LocalInvocationID.x;
+  const uint sg = gl_SubgroupID;
+  const uint lane = gl_SubgroupInvocationID;
+  const uint L = params.matrix_m;
+  const uint S = params.matrix_n;
+  const uint R = params.matrix_k;
+  const uint HQ = params.dims;
+  const uint rep = max(params.rhs_gap, 1u);
+  const uint window = params.shape[0];
+  const uint start = params.shape[1];
+  const uint rel_off = params.shape[2];
+  const uint sink_off = params.shape[3];
+  const uint kv_head = gl_WorkGroupID.y;
+  const bool computes = sg < rep;
+  const uint head = kv_head * rep + min(sg, rep - 1u);
+
+  uint row0 = gl_WorkGroupID.x * ROWS;
+  if (row0 >= L) {
+    return;
+  }
+  row0 = min(row0, L - ROWS);
+
+  const uint q_base = params.lhs_offset + head * params.q_headstride;
+  const uint k_base = params.rhs_offset + kv_head * params.k_headstride;
+  const uint v_base = params.aux_offset + kv_head * params.v_headstride;
+  const uint sbase = sg * ROWS * KT;
+
+  // Q panels: two subgroups at a time through s_kv (16 x 128 bf16 each).
+  MATA qa[DT];
+  for (uint round = 0u; round < SG / 2u; ++round) {
+    if (sg / 2u == round) {
+      const uint panel = (sg & 1u) * ROWS * HD;
+      for (uint i = 0u; i < (ROWS * CH) / 32u; ++i) {
+        const uint idx = lane + i * 32u;
+        const uint r = idx / CH;
+        const uint ch = idx % CH;
+        const uvec4 w = q4[(q_base + (row0 + r) * params.q_rowstride) / 8u + ch];
+        for (uint j = 0u; j < 8u; ++j) {
+          s_kv[panel + r * HD + ch * 8u + j] = bf16_lane(w, j);
+        }
+      }
+      sync_sg();
+      for (uint s = 0u; s < DT; ++s) {
+        coopMatLoad(qa[s], s_kv, panel + s * MAT, HD, gl_CooperativeMatrixLayoutRowMajor);
+      }
+    }
+    sync_wg();
+  }
+
+  const uint r = lane >> 1u;          // this lane's row in the 16-row tile
+  const uint jb = (lane & 1u) * 16u;  // this lane's first key in the 32-key tile
+  const uint row = row0 + r;
+  const uint diag = S - L + row;      // key index of this row's own position
+  const uint rel_base = rel_off + (row * HQ + head) * R;
+  const float sink = bf16_load(sinks[sink_off + row * HQ + head]);
+  const uint tile_base = sbase + r * KT + jb;
+
+  // Visible key range of the 16-row tile.
+  const uint first_diag = S - L + row0;
+  const uint last_key = first_diag + ROWS - 1u;
+  uint first_key = start;
+  if (window > 0u && first_diag + 1u > window) {
+    first_key = max(first_key, first_diag + 1u - window);
+  }
+  const uint t_begin = first_key / KT;
+  const uint t_end = last_key / KT + 1u;
+
+  // Pass 1: exact row max (the sink logit is part of the softmax row).
+  float m_row = sink;
+  for (uint t = t_begin; t < t_end; ++t) {
+    const uint k0 = t * KT;
+    stage_k(k0, tid, S, k_base);
+    sync_wg();
+    if (computes) {
+      scores_tile(qa, sbase);
+      sync_sg();
+      for (uint e = 0u; e < 16u; ++e) {
+        const uint key = k0 + jb + e;
+        const uint d = diag - key;
+        if (key <= diag && key >= start && (window == 0u || d < window)) {
+          float s = s_s[tile_base + e];
+          if (d < R) {
+            s += bf16_load(rel[rel_base + d]);
+          }
+          m_row = max(m_row, s);
+        }
+      }
+    }
+    sync_wg();
+  }
+  m_row = max(m_row, subgroupShuffleXor(m_row, 1u));
+
+  // Pass 2: p = exp(s - m_row), row sums, O += P V.
+  ACCT acc[DT];
+  for (uint d = 0u; d < DT; ++d) {
+    acc[d] = ACCT(0.0);
+  }
+  float l_row = 0.0;
+  for (uint t = t_begin; t < t_end; ++t) {
+    const uint k0 = t * KT;
+    stage_k(k0, tid, S, k_base);
+    sync_wg();
+    if (computes) {
+      scores_tile(qa, sbase);
+      sync_sg();
+      for (uint e = 0u; e < 16u; ++e) {
+        const uint key = k0 + jb + e;
+        const uint d = diag - key;
+        float pe = 0.0;
+        if (key <= diag && key >= start && (window == 0u || d < window)) {
+          float s = s_s[tile_base + e];
+          if (d < R) {
+            s += bf16_load(rel[rel_base + d]);
+          }
+          pe = exp(s - m_row);
+        }
+        const uint hi = bf16_bits(pe);
+        const float p_hi = uintBitsToFloat(hi << 16u);
+        const uint lo = bf16_bits(pe - p_hi);
+        s_p[tile_base + e] = uintBitsToBFloat16EXT(uint16_t(hi));
+        s_pl[tile_base + e] = uintBitsToBFloat16EXT(uint16_t(lo));
+        l_row += p_hi + uintBitsToFloat(lo << 16u);
+      }
+    }
+    sync_wg();
+    stage_v(k0, tid, S, v_base);
+    sync_wg();
+    if (computes) {
+      for (uint c = 0u; c < KB; ++c) {
+        MATA pa;
+        MATA pb;
+        coopMatLoad(pa, s_p, sbase + c * MAT, KT, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(pb, s_pl, sbase + c * MAT, KT, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint d = 0u; d < DT; ++d) {
+          MATB vb;
+          coopMatLoad(vb, s_kv, c * MAT * HD + d * MAT, HD, gl_CooperativeMatrixLayoutRowMajor);
+          acc[d] = coopMatMulAdd(pa, vb, acc[d]);
+          acc[d] = coopMatMulAdd(pb, vb, acc[d]);
+        }
+      }
+    }
+    sync_wg();
+  }
+  if (!computes) {
+    return;
+  }
+  l_row += subgroupShuffleXor(l_row, 1u);
+  // The sink contributes exp(sink - m_row) to the denominator only.
+  const float inv_l = 1.0 / (l_row + exp(sink - m_row));
+
+  // Epilogue: drain each 16 x 16 block through this subgroup's score slab,
+  // scale its row by 1 / l, store bf16.
+  const uint out_row = params.output_offset + (row * HQ + head) * HD;
+  const uint c0 = (lane & 1u) * 8u;
+  for (uint d = 0u; d < DT; ++d) {
+    coopMatStore(acc[d], s_s, sbase, MAT, gl_CooperativeMatrixLayoutRowMajor);
+    sync_sg();
+    for (uint c = 0u; c < 8u; ++c) {
+      const float val = s_s[sbase + r * MAT + c0 + c] * inv_l;
+      o[out_row + d * MAT + c0 + c] = uint16_t(bf16_bits(val));
+    }
+    sync_sg();
+  }
+}

@@ -47,6 +47,8 @@ NAME_NORM_RE = re.compile(r"[-_.]+")
 # followed by a name or path character (mlx-omarchy/x.whl) is a path.
 NAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
                      r"(?![A-Za-z0-9._/\\-])")
+INCLUDE_RE = re.compile(r"(?:-r|-c|--requirement|--constraint)[\s=]*(\S+)$")
+COMMENT_RE = re.compile(r"(^|\s+)#.*$")  # pip's own comment rule
 
 
 def _normalized_names(line):
@@ -117,6 +119,30 @@ def _expand(args):
                 yield m, None
 
 
+def _check_file(path, seen):
+    """Check one requirements file and every -r/-c file it includes, once each."""
+    real = os.path.realpath(path)
+    if real in seen:
+        return 0
+    seen.add(real)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError as exc:
+        print(f"cannot read {path}: {exc}", file=sys.stderr)
+        return 1
+    failures = 0
+    for sev, msg in check_lines(lines, path):
+        print(msg, file=sys.stderr)
+        failures += sev == "VIOLATION"
+    for raw in lines:
+        include = INCLUDE_RE.match(COMMENT_RE.sub("", raw).strip())
+        if include:
+            target = include.group(1).strip("'\"")
+            failures += _check_file(os.path.join(os.path.dirname(path), target), seen)
+    return failures
+
+
 def main(argv):
     if argv == ["--self-test"]:
         return _self_test()
@@ -124,22 +150,14 @@ def main(argv):
         print(__doc__.strip(), file=sys.stderr)
         return 2
     failures = 0
+    seen = set()
     for target, _ in _expand(argv):
         if target == "-":
             for sev, msg in check_lines(sys.stdin.readlines(), "<stdin>"):
                 print(msg, file=sys.stderr)
                 failures += sev == "VIOLATION"
             continue
-        try:
-            with open(target, encoding="utf-8") as fh:
-                lines = fh.readlines()
-        except OSError as exc:
-            print(f"cannot read {target}: {exc}", file=sys.stderr)
-            failures += 1
-            continue
-        for sev, msg in check_lines(lines, target):
-            print(msg, file=sys.stderr)
-            failures += sev == "VIOLATION"
+        failures += _check_file(target, seen)
     if failures:
         print(f"check-wheel-pins: {failures} violation(s)", file=sys.stderr)
         return 1
