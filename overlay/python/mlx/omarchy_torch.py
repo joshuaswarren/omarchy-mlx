@@ -2516,6 +2516,77 @@ def _meshgrid(tensors, indexing="ij"):
         _raise("aten.meshgrid indexing")
     return tuple(mx.meshgrid(*[_mx(t) for t in tensors], indexing=indexing))
 
+
+def _geqrf_2d(a):
+    # LAPACK dgeqrf on one matrix: upper triangle holds R, subdiagonal
+    # holds the Householder reflector tails (v[0]=1 implicit), tau the
+    # reflector scales. A column already on e1 (norm(x[1:])==0) gets
+    # tau=0 and stays untouched — that also makes the trailing
+    # length-1 column of a square/wide input the identity.
+    m, n = a.shape
+    k = min(m, n)
+    tau = np.zeros(k)
+    for j in range(k):
+        x = a[j:, j].copy()
+        if np.linalg.norm(x[1:]) == 0.0:
+            continue
+        x0 = x[0]
+        nrm = np.linalg.norm(x)
+        alpha = -nrm if x0 >= 0 else nrm
+        tau[j] = (alpha - x0) / alpha
+        v = x / (x0 - alpha)
+        v[0] = 1.0
+        a[j:, j] = np.concatenate([[alpha], v[1:]])
+        if j + 1 < n:
+            a[j:, j + 1:] -= tau[j] * np.outer(v, v @ a[j:, j + 1:])
+    return a, tau
+
+
+def _geqrf(a):
+    # aten.geqrf(self) -> (a, tau), batched over leading dims.
+    x = _mx(a)
+    if x.ndim < 2:
+        return _raise("aten.geqrf: input must be at least 2-D")
+    if x.dtype not in (mx.float32, mx.float64):
+        return _raise("aten.geqrf dtype")
+    xa = np.array(x)
+    flat = xa.reshape(-1, xa.shape[-2], xa.shape[-1])
+    outs = [_geqrf_2d(np.ascontiguousarray(m)) for m in flat]
+    r = np.stack([o[0] for o in outs]).reshape(xa.shape)
+    t = np.stack([o[1] for o in outs]).reshape(
+        xa.shape[:-2] + (min(xa.shape[-2], xa.shape[-1]),))
+    return mx.array(r, x.dtype), mx.array(t, x.dtype)
+
+
+def _combinations(a, r=2, with_replacement=False):
+    # aten.combinations(self, r=2, with_replacement): 1-D input only;
+    # output rows are the itertools r-combinations (i<j, or i<=j with
+    # replacement). Index matrix built once on host, then one gather.
+    import itertools
+    x = _mx(a)
+    if x.ndim != 1:
+        return _raise("aten.combinations: expects a 1-D vector")
+    if r < 0:
+        return _raise("aten.combinations: r must be non-negative")
+    n = x.shape[0]
+    comb = itertools.combinations_with_replacement if with_replacement \
+        else itertools.combinations
+    idx = np.array(list(comb(range(n), r)), dtype=np.int64)
+    if idx.size == 0:
+        # r=0 produces a flat empty; r>n (no replacement) an (0, r) grid.
+        return mx.zeros((0,) if r == 0 else (0, r), x.dtype)
+    return x[mx.array(idx)]
+
+
+def _complex(re, im):
+    # aten.complex(real, imag): f32 -> complex64 is the only pair mx
+    # can express; f16 would need complex32 and f64 complex128.
+    a, b = _mx(re), _mx(im)
+    if a.dtype != mx.float32 or b.dtype != mx.float32:
+        return _raise("aten.complex dtype: mx supports float32 only")
+    return a.astype(mx.complex64) + b.astype(mx.complex64) * 1j
+
+
 _FUNC_SPECS = {
     # distance functions + meshgrid, PT-AL-s
     "dist": _dist,
@@ -2598,6 +2669,11 @@ _FUNC_SPECS = {
     "cross": _cross,
     "linalg_cross": _cross,
     "cartesian_prod": _cartesian_prod,
+    # PT-AL-w: geqrf (LAPACK QR raw form), combinations (itertools
+    # row gather), complex (f32 -> complex64 construction)
+    "geqrf": _geqrf,
+    "combinations": _combinations,
+    "complex": _complex,
     "renorm": _renorm,
     "renorm_": _renorm,
     "trapz": _trapz,
