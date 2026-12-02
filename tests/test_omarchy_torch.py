@@ -2716,6 +2716,71 @@ class TestHistogramFamily(unittest.TestCase):
         got = torch.from_numpy(np.array(
             ATEN_TABLE["sinc_"](mx.array(xs.numpy()))))
         self.assertTrue(torch.allclose(got, ref, atol=1e-6), (got, ref))
+    def test_geqrf_combinations_complex_parity(self):
+        """PT-AL-w: geqrf's LAPACK (a, tau) form (upper=R, subdiag=
+        reflector tails, tau=0 for columns already on e1), combinations
+        itertools ordering incl. with_replacement, complex f32->c64."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+        torch.manual_seed(31)
+        to_t = lambda v: torch.from_numpy(np.array(v))
+        M = lambda t: mx.array(t.numpy())
+
+        # geqrf: tall/wide/square/tiny + batched, exact (a, tau) parity
+        for shape in ((4, 3), (3, 5), (5, 5), (2, 2), (6, 2), (1, 4)):
+            a = torch.randn(*shape)
+            ga, gt = ATEN_TABLE["geqrf"](M(a))
+            ra, rt = torch.geqrf(a)
+            self.assertTrue(torch.allclose(to_t(ga), ra, atol=1e-5),
+                            (shape, ga, ra))
+            self.assertTrue(torch.allclose(to_t(gt), rt, atol=1e-5),
+                            (shape, gt, rt))
+        b = torch.randn(2, 4, 3)
+        ga, gt = ATEN_TABLE["geqrf"](M(b))
+        ra, rt = torch.geqrf(b)
+        self.assertTrue(torch.allclose(to_t(ga), ra, atol=1e-5))
+        self.assertTrue(torch.allclose(to_t(gt), rt, atol=1e-5))
+        # column already on e1 -> tau 0, column untouched
+        z = torch.zeros(3, 3); z[0, 0] = 1.0
+        ga, gt = ATEN_TABLE["geqrf"](M(z))
+        ra, rt = torch.geqrf(z)
+        self.assertTrue(torch.allclose(to_t(ga), ra, atol=1e-6))
+        self.assertTrue(torch.equal(to_t(gt), rt))
+        # reconstructed Q*R equals the input
+        a = torch.randn(4, 3)
+        ga, gt = np.array(ATEN_TABLE["geqrf"](M(a))[0]), \
+            np.array(ATEN_TABLE["geqrf"](M(a))[1])
+        m, n = a.shape
+        Q = np.eye(m, m)
+        for j in range(min(m, n)):
+            v = np.concatenate([np.zeros(j), [1.0], ga[j + 1:, j]])
+            Q = Q @ (np.eye(m) - gt[j] * np.outer(v, v))
+        self.assertTrue(np.allclose(Q @ np.triu(ga), a.numpy(), atol=1e-5))
+
+        # combinations: default/with_replacement ordering, r edges
+        x = torch.arange(5., dtype=torch.float32)
+        xm = M(x)
+        for r_, wr in ((2, False), (3, False), (2, True), (0, False),
+                       (1, False)):
+            g = to_t(ATEN_TABLE["combinations"](xm, r_, wr))
+            ref = torch.combinations(x, r=r_, with_replacement=wr)
+            self.assertEqual(tuple(g.shape), tuple(ref.shape))
+            self.assertTrue(torch.equal(g, ref), (r_, wr, g, ref))
+        # non-1-D input defers like torch's error
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["combinations"](mx.ones((2, 3)), 2, False)
+
+        # complex: f32 pair -> complex64; other dtypes defer
+        re_, im_ = torch.randn(4), torch.randn(4)
+        g = np.array(ATEN_TABLE["complex"](M(re_), M(im_)))
+        ref = torch.complex(re_, im_)
+        self.assertTrue(np.allclose(g, ref.numpy(), atol=1e-6))
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["complex"](mx.array([1, 2], mx.int32),
+                                  mx.array([3, 4], mx.int32))
 
     def test_pool_family_parity(self):
         import mlx.core as mx
