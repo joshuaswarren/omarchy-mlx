@@ -300,13 +300,15 @@ void main() {
     }
     barrier();
   }
+  float normalizer = 1.0 / s_tree[0];
   barrier();
 
   // Probs in place: exp recomputed from the stored f32 scores, exactly
   // as the normalize pass of softmax_suffix.comp does.
   if (thread < 256u) {
     for (uint index = thread; index < key_end; index += 256u) {
-      s_stream[index] = exp(s_stream[index] - row_max) / s_tree[0];
+      float p = exp(s_stream[index] - row_max) * normalizer;
+      s_stream[index] = p < 1.1754944e-38f ? 0.0 : p;
     }
   }
   barrier();
