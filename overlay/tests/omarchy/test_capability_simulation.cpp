@@ -32,6 +32,7 @@
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/qmm_prefill_select.h"
+#include "mlx/backend/omarchy/sdpa_prefill_select.h"
 #include "mlx/backend/omarchy/trace.h"
 #include "mlx/device.h"
 #include "mlx/fast.h"
@@ -1142,6 +1143,18 @@ TEST_CASE("bf16 decode sdpa arm routes per the workgroup and shared-memory gate"
       c.max_compute_work_group_size[0] >= 256u &&
       c.max_compute_shared_memory_size >= shared_needed &&
       omarchy::sdpa_decode_bf16_fused_part(c.device_name);
+  // The rows arm engages only where the composed q_len>1 route picks the
+  // f32-score chain (the MatmulF32CoopmatQk/PvBF16 attention builds);
+  // where cooperative_matrix_f32_8 is absent or SDPA_BF16_FAST is set the
+  // composed route keeps bf16 intermediates and the arm stays off.
+  const bool rows_arm_ready =
+      arm_ready && c.cooperative_matrix_f32_8 && c.subgroup_size == 32u &&
+      !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
+      !omarchy::sdpa_bf16_fast_enabled(
+          omarchy::env_str("MLX_OMARCHY_SDPA_BF16_FAST"),
+          c.cooperative_matrix_f32_8 && c.subgroup_size == 32u &&
+              !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT"),
+          true);
   setenv("MLX_OMARCHY_SDPA_DECODE_SPLIT", "0", 1);
   struct Leg {
     const char* label;
@@ -1191,10 +1204,14 @@ TEST_CASE("bf16 decode sdpa arm routes per the workgroup and shared-memory gate"
     auto [routed, kernel] = attend("1");
     auto [composed, composed_kernel] = attend("0");
     unsetenv("MLX_OMARCHY_SDPA_DECODE_NATIVE");
+    const bool leg_arm_ready =
+        leg.kernel == omarchy::ComputeKernel::SdpaDecodeRowsBF16Hd128
+            ? rows_arm_ready
+            : arm_ready;
     std::cout << "[capsim bf16-sdpa] profile=" << g_profile
-              << " leg=" << leg.label << " arm_ready=" << arm_ready
+              << " leg=" << leg.label << " arm_ready=" << leg_arm_ready
               << " kernel=" << kernel << "\n";
-    if (arm_ready) {
+    if (leg_arm_ready) {
       CHECK_EQ(kernel, static_cast<int64_t>(leg.kernel));
     } else {
       CHECK_NE(kernel, static_cast<int64_t>(leg.kernel));
