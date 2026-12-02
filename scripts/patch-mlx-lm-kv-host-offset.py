@@ -46,6 +46,10 @@ _FLAG_DEFAULT_ON = '_KV_HOST_OFFSET = os.environ.get("MLX_OMARCHY_KV_HOST_OFFSET
 _FLAG_OPT_IN = '_KV_HOST_OFFSET = os.environ.get("MLX_OMARCHY_KV_HOST_OFFSET", "0") == "1"\n'
 _STORE_OLD = "        self._offset = mx.array(host) if host is not None and _KV_HOST_OFFSET else device\n"
 _STORE_NEW = "        self._offset = mx.array(host) if host is not None else device\n"
+_COMMENT_OPT_IN = """    # offset_list mirrors offset on the host. With MLX_OMARCHY_KV_HOST_OFFSET=1
+    # in-class updates store mx.array(offset_list), which the RoPE gate reads
+    # without a host join. An outside assignment clears the mirror.
+"""
 _COMMENT_OLD = """    # offset_list mirrors offset on the host; in-class updates store
     # mx.array(offset_list) (MLX_OMARCHY_KV_HOST_OFFSET=0: the lazy device
     # array), which the RoPE gate reads without a host join. An outside
@@ -596,8 +600,13 @@ def patch_cache_source(text: str, path: str) -> tuple[str, str | None]:
             raise SystemExit(f"unrecognized patched BatchKVCache store in {path}")
         upgraded = text.replace(flag, "", 1)
         upgraded = upgraded.replace(_STORE_OLD, _STORE_NEW, 1)
-        if text.count(_COMMENT_OLD) == 1:
-            upgraded = upgraded.replace(_COMMENT_OLD, _COMMENT_NEW, 1)
+        # Either historical comment shape must go: both name the deleted
+        # variable (the opt-in-era one, and the one the in-place default-on
+        # upgrade of 1a80bc79e introduced alongside it).
+        for shape in (_COMMENT_OPT_IN, _COMMENT_OLD):
+            if upgraded.count(shape) == 1:
+                upgraded = upgraded.replace(shape, _COMMENT_NEW, 1)
+                break
         try:
             ast.parse(upgraded)
         except SyntaxError as exc:

@@ -35,11 +35,11 @@ def _load_module():
 MOD = _load_module()
 
 
-def _as_old_tree(patched: str, flag: str) -> str:
+def _as_old_tree(patched: str, flag: str, comment: str) -> str:
     """Rebuild the tree shape an earlier patcher release wrote: the mirror
-    behind the flag line with a gated store and the flagged comment."""
+    behind the flag line with a gated store and that release's comment."""
     old = patched.replace(MOD._STORE_NEW, MOD._STORE_OLD, 1)
-    old = old.replace(MOD._COMMENT_NEW, MOD._COMMENT_OLD, 1)
+    old = old.replace(MOD._COMMENT_NEW, comment, 1)
     return old.replace(MOD.FLAG_OLD, MOD.FLAG_OLD + flag, 1)
 
 
@@ -123,6 +123,19 @@ def _make_venv(
 
 
 class PatchCacheSourceTests(unittest.TestCase):
+    def _upgrade_returns_patched(self, flag, comment):
+        _, patched = MOD.patch_cache_source(_make_cache_source(), "cache.py")
+        assert patched is not None
+        old_tree = _as_old_tree(patched, flag, comment)
+        self.assertIn(comment, old_tree)
+        status, upgraded = MOD.patch_cache_source(old_tree, "cache.py")
+        self.assertEqual(status, "upgraded")
+        assert upgraded is not None
+        self.assertEqual(upgraded, patched)
+        ast.parse(upgraded)
+        self.assertIn(MOD._COMMENT_NEW, upgraded)
+        self.assertNotIn(comment, upgraded)
+
     def test_valid_patch_with_trailing_class_and_idempotence(self):
         src = _make_cache_source(include_trailing_class=True)
         status, patched = MOD.patch_cache_source(src, "cache.py")
@@ -175,18 +188,25 @@ class PatchCacheSourceTests(unittest.TestCase):
             patched2,
         )
 
+    def test_opt_in_tree_upgrades_clean(self):
+        """The first release's shape: opt-in flag line and its own comment."""
+        self._upgrade_returns_patched(MOD._FLAG_OPT_IN, MOD._COMMENT_OPT_IN)
+
+    def test_hybrid_tree_upgrades_clean(self):
+        """The in-place default-on upgrade of 1a80bc79e swapped only the flag
+        line and retained the opt-in-era comment."""
+        self._upgrade_returns_patched(MOD._FLAG_DEFAULT_ON, MOD._COMMENT_OPT_IN)
+
+    def test_default_on_tree_upgrades_clean(self):
+        """A tree patched fresh by the default-on release carries its comment."""
+        self._upgrade_returns_patched(MOD._FLAG_DEFAULT_ON, MOD._COMMENT_OLD)
+
     def test_flag_line_upgrade_and_refusals(self):
         _, patched = MOD.patch_cache_source(_make_cache_source(), "cache.py")
         assert patched is not None
-        for flag in (MOD._FLAG_DEFAULT_ON, MOD._FLAG_OPT_IN):
-            status, upgraded = MOD.patch_cache_source(_as_old_tree(patched, flag), "cache.py")
-            self.assertEqual(status, "upgraded")
-            assert upgraded is not None
-            self.assertEqual(upgraded, patched)
-            ast.parse(upgraded)
 
         # Duplicate flag line refused.
-        dup = _as_old_tree(patched, MOD._FLAG_DEFAULT_ON) + MOD._FLAG_DEFAULT_ON
+        dup = _as_old_tree(patched, MOD._FLAG_DEFAULT_ON, MOD._COMMENT_OLD) + MOD._FLAG_DEFAULT_ON
         with self.assertRaises(SystemExit) as ctx:
             MOD.patch_cache_source(dup, "cache.py")
         self.assertIn("unrecognized kv-host-offset flag line", str(ctx.exception))
@@ -198,7 +218,7 @@ class PatchCacheSourceTests(unittest.TestCase):
         self.assertIn("unrecognized kv-host-offset flag line", str(ctx2.exception))
 
         # Flag tree with a syntax error fails the upgrade syntax check cleanly.
-        bad = _as_old_tree(patched, MOD._FLAG_DEFAULT_ON) + "def broken(:\n"
+        bad = _as_old_tree(patched, MOD._FLAG_DEFAULT_ON, MOD._COMMENT_OLD) + "def broken(:\n"
         with self.assertRaises(SystemExit) as ctx3:
             MOD.patch_cache_source(bad, "cache.py")
         self.assertIn("upgraded output failed syntax check", str(ctx3.exception))
@@ -1060,7 +1080,8 @@ class CliFlowsAndResourceWarningTests(unittest.TestCase):
 
             # A flag-era tree upgrades atomically to the unconditional mirror.
             old_tree = _as_old_tree(
-                cache_py.read_text(encoding="utf-8"), MOD._FLAG_DEFAULT_ON
+                cache_py.read_text(encoding="utf-8"),
+                MOD._FLAG_DEFAULT_ON, MOD._COMMENT_OLD,
             )
             cache_py.write_text(old_tree, encoding="utf-8")
             upg = self._run_cli(str(venv))
@@ -1137,7 +1158,8 @@ class CliFlowsAndResourceWarningTests(unittest.TestCase):
                 self.assertEqual(MOD.main([str(venv)]), 0)
                 self.assertEqual(MOD.main([str(venv)]), 0)
                 old_tree = _as_old_tree(
-                    cache_py.read_text(encoding="utf-8"), MOD._FLAG_OPT_IN
+                    cache_py.read_text(encoding="utf-8"),
+                    MOD._FLAG_OPT_IN, MOD._COMMENT_OPT_IN,
                 )
                 cache_py.write_text(old_tree, encoding="utf-8")
                 self.assertEqual(MOD.main([str(venv)]), 0)
