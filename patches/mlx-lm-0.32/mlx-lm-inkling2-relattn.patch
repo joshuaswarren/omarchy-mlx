@@ -1,0 +1,32 @@
+diff --git a/mlx_lm/models/inkling2/layers.py b/mlx_lm/models/inkling2/layers.py
+--- a/mlx_lm/models/inkling2/layers.py
++++ b/mlx_lm/models/inkling2/layers.py
+@@ -551,6 +551,28 @@
+                 window=self.sliding_window,
+                 key_start=key_start,
+             )
++        if (
++            B == 1
++            and L > 16
++            and not self.training
++            and bf16
++            and not isinstance(end, mx.array)
++            and position_bias.dtype == mx.bfloat16
++            and sinks.dtype == mx.bfloat16
++            and hasattr(mx.fast, "inkling_relative_attention")
++        ):
++            # Fused Vulkan twin of relative_attention; parts without the
++            # fused route compute _attention_reference inside the op.
++            return mx.fast.inkling_relative_attention(
++                query,
++                key,
++                value,
++                position_bias,
++                sinks,
++                scale=self.scaling,
++                window=self.sliding_window,
++                key_start=max(S - int(end), 0),
++            )
+ 
+         if (
+             1 <= L <= 16

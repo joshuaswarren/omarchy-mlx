@@ -1682,6 +1682,11 @@ enum class ComputeKernel : uint16_t {
   // four 32-lane subgroups, 64x64x32 tile). Appended before Count so earlier
   // ComputeKernel ids stay stable.
   QmmPrefillCoopmat16NaxBF16,
+  // Inkling-2 prefill attention with in-kernel relative-position bias,
+  // per-row sinks, sliding window and first visible key on the 16x16x16
+  // bf16 cooperative matrix (shaders/inkling_rel_attention_prefill_coopmat16.comp,
+  // four 32-lane subgroups share one GQA group's K/V tiles). Appended before Count.
+  InklingRelAttentionPrefillCoopmat16BF16,
   Count,
 };
 
