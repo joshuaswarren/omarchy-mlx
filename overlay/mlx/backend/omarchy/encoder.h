@@ -344,12 +344,12 @@ inline constexpr size_t kBatchByteBudgetDivisor = 16;
 // owes a deferred signal first). On the M6 (G18G), where each vkQueueSubmit
 // costs driver helper work, the eval-boundary commits were ~4 submissions
 // per decode token; deferral leaves the per-token host read as the single
-// commit point. The M5 family (G17C/G17S/G17D) shares the same
-// submit-and-wait decode structure: every submission boundary lets the
-// J716C/J714C firmware standby power-gate the GPU cores between submits.
-// G17P (A18 Pro) is a different board class and stays on the old default.
-// Default on for G18G and the M5 family; MLX_OMARCHY_DEFER_COMMIT=1
-// enables it elsewhere and =0 disables it everywhere.
+// commit point. On the M5 family (G17C/G17S/G17D) the eval-boundary
+// submits were measured neutral on 2B decode (0.999x median, ids
+// identical, omarchy-mlx#1615): the 100000 batch-work row already keeps
+// a decode token inside one submit, so the default stays opt-in there —
+// MLX_OMARCHY_DEFER_COMMIT=1 enables it on any part, =0 disables it
+// everywhere.
 inline std::atomic<long long>& defer_commits_test_override() {
   static std::atomic<long long> value{-1};
   return value;
@@ -368,10 +368,7 @@ inline bool defer_commits_enabled(std::string_view device_name) {
         std::atoll(std::getenv("MLX_OMARCHY_DEFER_COMMIT"));
     return env_value != 0;
   }
-  return device_name.find("G18G") != std::string_view::npos ||
-      device_name.find("G17C") != std::string_view::npos ||
-      device_name.find("G17S") != std::string_view::npos ||
-      device_name.find("G17D") != std::string_view::npos;
+  return device_name.find("G18G") != std::string_view::npos;
 }
 
 // Greedy earliest-wave schedule for one batch: level[i] is the smallest

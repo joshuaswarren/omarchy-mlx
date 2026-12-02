@@ -2147,19 +2147,20 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
     CHECK(submission_timestamps_supported("Apple M6 (G18G B1)"));
   }
   {
-    // Deferred commits: default on for the G18G and the M5/G17 Max-class
-    // family (G17C/G17S/G17D share the submit-and-wait structure); G17P
-    // (A18 Pro) and unlisted parts keep the old default. The test
-    // override atomic is the in-process lever; env is process-cached.
+    // Deferred commits: default on for G18G only. The M5/G17 Max-class
+    // family stays opt-in (the eval-boundary submits measured neutral on
+    // 2B decode there), as does every unlisted part. The test override
+    // atomic is the in-process lever; env is process-cached.
     CHECK(defer_commits_enabled("Apple M6 (G18G B1)"));
-    CHECK(defer_commits_enabled("Apple M5 Max (G17C B1)"));
-    CHECK(defer_commits_enabled("Apple M5 Pro (G17S B1)"));
-    CHECK(defer_commits_enabled("Apple M5 Ultra (G17D B1)"));
+    CHECK(!defer_commits_enabled("Apple M5 Max (G17C B1)"));
+    CHECK(!defer_commits_enabled("Apple M5 Pro (G17S B1)"));
+    CHECK(!defer_commits_enabled("Apple M5 Ultra (G17D B1)"));
     CHECK(!defer_commits_enabled("Apple A18 Pro (G17P B1)"));
     CHECK(!defer_commits_enabled(g15g));
     defer_commits_test_override().store(0);
-    CHECK(!defer_commits_enabled("Apple M5 Max (G17C B1)"));
+    CHECK(!defer_commits_enabled("Apple M6 (G18G B1)"));
     defer_commits_test_override().store(1);
+    CHECK(defer_commits_enabled("Apple M5 Max (G17C B1)"));
     CHECK(defer_commits_enabled(g15g));
     defer_commits_test_override().store(-1);
   }
