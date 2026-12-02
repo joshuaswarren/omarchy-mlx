@@ -1,0 +1,12 @@
+mlx 0.32.4.dev202612021610+162227f67 Device(gpu, 0)
+{"L": 40, "S": 40, "Hq": 24, "Hkv": 8, "window": 0, "key_start": 0, "R": 32, "strided_q": false, "rel_l2": 0.002617020858451724, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true}
+{"L": 100, "S": 130, "Hq": 24, "Hkv": 8, "window": 48, "key_start": 10, "R": 64, "strided_q": true, "rel_l2": 0.0027413370553404093, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true}
+{"L": 17, "S": 17, "Hq": 24, "Hkv": 8, "window": 0, "key_start": 0, "R": 1024, "strided_q": false, "rel_l2": 0.0026560057885944843, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true}
+{"L": 33, "S": 33, "Hq": 8, "Hkv": 8, "window": 0, "key_start": 0, "R": 128, "strided_q": false, "rel_l2": 0.0026449316646903753, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true}
+{"L": 33, "S": 50, "Hq": 8, "Hkv": 4, "window": 0, "key_start": 3, "R": 128, "strided_q": true, "rel_l2": 0.0026959432289004326, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true}
+{"L": 48, "S": 80, "Hq": 16, "Hkv": 4, "window": 32, "key_start": 5, "R": 256, "strided_q": true, "rel_l2": 0.0041900742799043655, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true}
+{"L": 402, "S": 402, "Hq": 24, "Hkv": 8, "window": 1024, "key_start": 0, "R": 1024, "strided_q": true, "rel_l2": 0.0027005288284271955, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true}
+{"L": 1643, "S": 1643, "Hq": 24, "Hkv": 8, "window": 1024, "key_start": 0, "R": 1024, "strided_q": true, "rel_l2": 0.002698475494980812, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true}
+{"L": 1643, "S": 1643, "Hq": 24, "Hkv": 8, "window": 0, "key_start": 0, "R": 1024, "strided_q": true, "rel_l2": 0.0026826190296560526, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true}
+{"L": 600, "S": 2100, "Hq": 24, "Hkv": 8, "window": 1024, "key_start": 0, "R": 1024, "strided_q": true, "rel_l2": 0.0026654673274606466, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true}
+ALL_PASS

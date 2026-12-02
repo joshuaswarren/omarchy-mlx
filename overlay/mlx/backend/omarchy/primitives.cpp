@@ -1068,6 +1068,59 @@ void dispatch_matmul(
     coopmat = false;
   }
   bf16_fma = bf16_fma && !coopmat && !sdpa;
+  // Direct cooperative-matrix routes (shaders/matmul_coopmat_direct.comp)
+  // move element pairs along the contiguous axis, so offsets, gaps, and
+  // batch strides must be even.
+  bool direct_aligned = ((params.lhs_offset | params.rhs_offset |
+      params.output_offset | a_gap | b_gap) & 1u) == 0u;
+  for (uint32_t axis = 0; direct_aligned && axis < params.dims; ++axis) {
+    direct_aligned = ((params.in_strides[axis] |
+        params.out_strides[axis]) & 1u) == 0u;
+  }
+  const Dtype direct_dtype =
+      dtype_kernel == omarchy::ComputeKernel::MatmulF16 ? float16
+      : dtype_kernel == omarchy::ComputeKernel::MatmulBF16 ? bfloat16
+                                                           : float32;
+  // 16x16x16 dense direct route (matmul_coopmat_direct.comp -DCMAT16):
+  // the 8x8x8 direct tile geometry on the 16x16x16 shape. Drivers whose
+  // coopmat list has no fp32 8x8x8 shape (NVIDIA, ANV, RADV) take it in
+  // place of the 8x8x8 routes they can never use; Apple G17C takes it in
+  // place of the 8x8x8 routes it does advertise
+  // (matmul_direct_c16_nax_default_part). The workgroup assumes 32-lane
+  // subgroups: a driver reporting a different native size (ANV 16, RADV
+  // 64) reaches the route only when the hardware report admitted a
+  // requiredSubgroupSize 32 pin for a 128-lane workgroup, and
+  // create_pipeline pins it. Each dtype needs its exact operand shape
+  // advertised; the bf16 arm additionally requires the bf16 extension
+  // gate (cooperative_matrix_bf16). Only the bf16 build adds AddMM's
+  // beta * C (in its rounding drain), so f16 AddMM keeps matmul.comp.
+  const bool c16_subgroup = caps.subgroup_size == 32u ||
+      caps.subgroup_size_32_admitted_max_wg >= 128u;
+  bool direct16_shape = direct_dtype == float16 &&
+      omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::matmul_direct_coopmat_shape_c16(
+              omarchy::CoopmatType::Float16));
+#ifdef MLX_OMARCHY_BF16_DIRECT
+  if (direct_dtype == bfloat16 && caps.cooperative_matrix_bf16) {
+    direct16_shape = omarchy::cooperative_matrix_advertises(
+        caps.cooperative_matrix_shapes,
+        omarchy::matmul_direct_coopmat_shape_c16(
+            omarchy::CoopmatType::BFloat16));
+  }
+#endif
+  const bool direct16_legal = !sdpa && (!use_c || direct_dtype == bfloat16) &&
+      causal.second == CausalSkip::None && !coopmat_disabled &&
+      c16_subgroup && params.matrix_m >= 32u && params.matrix_n >= 32u &&
+      params.matrix_k > 0u && (params.matrix_k % 16u) == 0u &&
+      (params.matrix_n & 1u) == 0u &&
+      (!a_transposed || (params.matrix_m & 1u) == 0u) && direct_aligned &&
+      direct16_shape;
+  const bool nax16 = direct16_legal &&
+      omarchy::matmul_direct_c16_nax_default_part(caps.device_name);
+  if (nax16) {
+    coopmat = false;
+  }
   // Bit 8 tells matmul_coopmat_bf16.comp its operands are 8-byte
   // aligned, so the two word-adjacent orientations stage with uvec2
   // pair loads (one load per two bf16 pairs) instead of scalar words.
@@ -1176,21 +1229,9 @@ void dispatch_matmul(
   // 4096^3 runs 1.72 / 1.11 / 1.72 TFLOP/s for f16 / f32 / bf16 against
   // 0.60 / 0.49 / 0.60 (receipts/2026-10-06-dense-f16-gemm-direct,
   // receipts/2026-10-07-bf16-direct-gemm). Without the bf16 shape, bf16
-  // keeps MatmulBF16Coopmat. Every lane moves element pairs along the
-  // contiguous axis, so offsets, gaps, and batch strides must be even, as
-  // must n (and m for a column-major lhs: the edge tile shifts back to
-  // m - 32). The causal attention shortcuts stay on the kernels that
-  // implement them.
-  bool direct_aligned = ((params.lhs_offset | params.rhs_offset |
-      params.output_offset | a_gap | b_gap) & 1u) == 0u;
-  for (uint32_t axis = 0; direct_aligned && axis < params.dims; ++axis) {
-    direct_aligned = ((params.in_strides[axis] |
-        params.out_strides[axis]) & 1u) == 0u;
-  }
-  const Dtype direct_dtype =
-      dtype_kernel == omarchy::ComputeKernel::MatmulF16 ? float16
-      : dtype_kernel == omarchy::ComputeKernel::MatmulBF16 ? bfloat16
-                                                           : float32;
+  // keeps MatmulBF16Coopmat. Besides direct_aligned, n must be even (and
+  // m for a column-major lhs: the edge tile shifts back to m - 32). The
+  // causal attention shortcuts stay on the kernels that implement them.
   // bf16 with a transposed rhs takes the direct route only through a route
   // row: the k1 direct kernel lost to MatmulBF16Coopmat for a @ b.T on the
   // M1 Max (MatmulGap H13).
@@ -1205,7 +1246,7 @@ void dispatch_matmul(
       : direct_dtype == bfloat16
       ? caps.cooperative_matrix_bf16_8 && direct_bf16_nt_row
       : dtype_kernel == omarchy::ComputeKernel::MatmulF32;
-  const bool direct = !sdpa && !use_c &&
+  const bool direct = !nax16 && !sdpa && !use_c &&
       causal.second == CausalSkip::None && caps.cooperative_matrix_f32_8 &&
       caps.subgroup_size == 32u && !coopmat_disabled &&
       params.matrix_m >= 32u && params.matrix_n >= 32u &&
@@ -1213,40 +1254,7 @@ void dispatch_matmul(
       (params.matrix_n & 1u) == 0u &&
       (!a_transposed || (params.matrix_m & 1u) == 0u) && direct_aligned &&
       direct_shape;
-  // 16x16x16 dense direct route (matmul_coopmat_direct.comp -DCMAT16):
-  // the same tile geometry on the 16x16x16 shape for drivers whose
-  // coopmat list has no fp32 8x8x8 shape (NVIDIA, ANV, RADV) and so can
-  // never take the direct route above. The workgroup assumes 32-lane
-  // subgroups: a driver reporting a different native size (ANV 16, RADV
-  // 64) reaches the route only when the hardware report admitted a
-  // requiredSubgroupSize 32 pin for a 128-lane workgroup, and
-  // create_pipeline pins it. Each dtype needs its exact operand shape
-  // advertised; the bf16 arm additionally requires the bf16 extension
-  // gate (cooperative_matrix_bf16) that device creation chained the
-  // cooperative-matrix feature on for an f32_8-less driver.
-  const bool c16_subgroup = caps.subgroup_size == 32u ||
-      caps.subgroup_size_32_admitted_max_wg >= 128u;
-  bool direct16_shape = direct_dtype == float16 &&
-      omarchy::cooperative_matrix_advertises(
-          caps.cooperative_matrix_shapes,
-          omarchy::matmul_direct_coopmat_shape_c16(
-              omarchy::CoopmatType::Float16));
-#ifdef MLX_OMARCHY_BF16_DIRECT
-  if (direct_dtype == bfloat16 && caps.cooperative_matrix_bf16) {
-    direct16_shape = omarchy::cooperative_matrix_advertises(
-        caps.cooperative_matrix_shapes,
-        omarchy::matmul_direct_coopmat_shape_c16(
-            omarchy::CoopmatType::BFloat16));
-  }
-#endif
-  const bool direct16 = !sdpa && !use_c &&
-      causal.second == CausalSkip::None && !direct && !coopmat &&
-      !coopmat_disabled &&
-      c16_subgroup && params.matrix_m >= 32u && params.matrix_n >= 32u &&
-      params.matrix_k > 0u && (params.matrix_k % 16u) == 0u &&
-      (params.matrix_n & 1u) == 0u &&
-      (!a_transposed || (params.matrix_m & 1u) == 0u) && direct_aligned &&
-      direct16_shape;
+  const bool direct16 = direct16_legal && !direct && !coopmat;
   bf16_fma = bf16_fma && !direct && !direct16;
   uint32_t direct_tile_n = 64u;
   if (direct16) {
@@ -10018,6 +10026,36 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
+  bool use_qmm_nax_bf16 = false;
+#ifdef MLX_OMARCHY_BF16_DIRECT
+  {
+    constexpr uint32_t kQmmNaxBf16SharedBytes =
+        (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u;
+    const char* nax_bf16_env = omarchy::env_str("MLX_OMARCHY_QMM_NAX_BF16");
+    const bool nax_bf16_forced = nax_bf16_env != nullptr &&
+        nax_bf16_env[0] != '\0' && nax_bf16_env[0] != '0';
+    const int nax_min_m = nax_bf16_forced ? 8 : 16;
+    const bool nax_format_ok = (bits_ == 4 || bits_ == 8) &&
+        (group_size_ == 32 || group_size_ == 64 || group_size_ == 128);
+    use_qmm_nax_bf16 = tile_path && rb_enabled && !coopmat_disabled &&
+        transpose_ && nax_format_ok &&
+        out.dtype() == bfloat16 && x_d.dtype() == bfloat16 &&
+        scales_d.dtype() == bfloat16 && biases_d.dtype() == bfloat16 &&
+        x.ndim() >= 2 && m >= nax_min_m && n > 0 &&
+        k % 32 == 0 && k % group_size_ == 0 &&
+        omarchy::qmm_prefill_nax_bf16_default_part(coopmat_caps.device_name) &&
+        coopmat_caps.storage_buffer_16bit_access &&
+        coopmat_caps.cooperative_matrix_bf16 &&
+        omarchy::cooperative_matrix_advertises(
+            coopmat_caps.cooperative_matrix_shapes,
+            omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+        (coopmat_caps.subgroup_size == 32u ||
+         coopmat_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+        kQmmNaxBf16SharedBytes <= coopmat_caps.max_compute_shared_memory_size &&
+        encoder.device().compute().binding_limit() >= 5;
+  }
+#endif
+
   // Two-pass bf16 prefill (MLX_OMARCHY_QMM_BF16W, read live): a bf16
   // 4-bit/group-64 transposed product with enough rows
   // (omarchy::qmm_bf16w_rows_ok) against one 2D weight dequantizes the
@@ -10040,7 +10078,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           static_cast<size_t>(n), static_cast<size_t>(k))) {
     const int bf16w_env = decode_path_override("MLX_OMARCHY_QMM_BF16W");
     if (bf16w_env > 0 ||
-        (bf16w_env < 0 &&
+        (!use_qmm_nax_bf16 && bf16w_env < 0 &&
             omarchy::qmm_bf16w_default_part(coopmat_caps))) {
       array deq(Shape{n, k}, bfloat16, nullptr, {});
       dispatch_affine_dequantize(
@@ -10555,6 +10593,39 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     // coopmat block below is unaffected. Same alignment, grid and
     // contraction-class split as the f16 route.
 #ifdef MLX_OMARCHY_BF16_DIRECT
+    if (use_qmm_nax_bf16) {
+      const auto& nax_hw = encoder.device().hardware_capabilities();
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          coopmat_caps,
+          true,
+          "QmmPrefillCoopmat16NaxBF16",
+          "cooperative_matrix_bf16_16x16x16+subgroup_size==32||pin32_wg>=128",
+          nax_hw.cooperative_matrix_bf16 &&
+              omarchy::cooperative_matrix_advertises(
+                  nax_hw.cooperative_matrix_shapes,
+                  omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+              (nax_hw.subgroup_size == 32u ||
+               nax_hw.subgroup_size_32_admitted_max_wg >= 128u));
+      dispatch_qmm_out_rows(
+          encoder,
+          out,
+          bindings,
+          params,
+          [&](std::span<const omarchy::ComputeBinding> cb,
+              const omarchy::ComputeParams& cp) {
+            encoder.dispatch_compute(
+                omarchy::ComputeKernel::QmmPrefillCoopmat16NaxBF16,
+                cb,
+                cp,
+                std::min((cp.matrix_n + 63u) / 64u,
+                         omarchy::kMaxComputeGroupCountX),
+                std::min((cp.matrix_m + 63u) / 64u,
+                         omarchy::kMaxComputeGroupCountX),
+                std::min(cp.shape[0], omarchy::kMaxComputeGroupCountX));
+          });
+      return;
+    }
     // The kernel's global A-tile loads read whole 16-row blocks, so the
     // route only takes calls whose matrix_m is a multiple of the tile
     // height; other rows keep the FMA path below. !coopmat_disabled
@@ -24751,6 +24822,123 @@ void InklingRelMask::eval_gpu(
   const uint32_t gx = checked_u32((total + 255u) / 256u, tag, out);
   encoder.dispatch_compute(
       omarchy::ComputeKernel::InklingRelMaskBF16, bindings, params, gx, 1u, 1u);
+}
+
+namespace {
+// s_kv (32 x 128 bf16) + four subgroups x (16 x 32 f32 scores + 2 x 16 x 32 bf16 P).
+constexpr uint32_t kInklingRelAttnSharedBytes =
+    32u * 128u * 2u + 4u * (16u * 32u * 4u + 2u * 16u * 32u * 2u);
+
+// q, k and v rows are read as uvec4: element offsets and row/head strides must
+// be multiples of 8 and the head dimension contiguous.
+bool rel_attn_rows_aligned(const array& a) {
+  return a.ndim() == 4 && a.strides()[3] == 1 && a.offset() >= 0 &&
+      (a.offset() / static_cast<int64_t>(size_of(a.dtype()))) % 8 == 0 &&
+      a.strides()[1] % 8 == 0 && a.strides()[2] % 8 == 0;
+}
+} // namespace
+
+bool InklingRelativeAttention::use_fallback(Stream s) {
+#ifdef MLX_OMARCHY_BF16_DIRECT
+  if (!inkling_caps_ok(s, 6u, 128u, kInklingRelAttnSharedBytes)) {
+    return true;
+  }
+  const auto& caps = omarchy::device(s.device.index).capabilities();
+  return !(omarchy::inkling_rel_attention_default_part(caps.device_name) &&
+           caps.storage_buffer_16bit_access && caps.cooperative_matrix_bf16 &&
+           omarchy::cooperative_matrix_advertises(
+               caps.cooperative_matrix_shapes,
+               omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+           (caps.subgroup_size == 32u ||
+            caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+           (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u);
+#else
+  (void)s;
+  return true;
+#endif
+}
+
+void InklingRelativeAttention::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  array& out = outputs.at(0);
+  out.set_data(allocate_omarchy(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
+  std::array<std::optional<array>, 5> dense;
+  auto take = [&](size_t i, bool rows) -> const array& {
+    const array& in = inputs.at(i);
+    if (in.dtype() != bfloat16) {
+      omarchy::unsupported(tag + " bf16 dtype", out);
+    }
+    const bool ok = rows ? rel_attn_rows_aligned(in) : in.flags().row_contiguous;
+    if (!ok) {
+      dense[i] = materialize_batched_matrix(in, tag, out, s);
+      return *dense[i];
+    }
+    return in;
+  };
+  const array& q = take(0, true);
+  const array& k = take(1, true);
+  const array& v = take(2, true);
+  const array& rel = take(3, false);
+  const array& sinks = take(4, false);
+
+  const size_t L = static_cast<size_t>(q.shape(2));
+  const size_t S = static_cast<size_t>(k.shape(2));
+  const size_t Hq = static_cast<size_t>(q.shape(1));
+  const size_t Hkv = static_cast<size_t>(k.shape(1));
+  const size_t R = static_cast<size_t>(rel.shape(-1));
+
+  omarchy::ComputeParams params;
+  params.count = checked_u32(L * Hq, tag, out);
+  params.matrix_m = checked_u32(L, tag, out);
+  params.matrix_n = checked_u32(S, tag, out);
+  params.matrix_k = checked_u32(R, tag, out);
+  params.dims = checked_u32(Hq, tag, out);
+  params.alpha = scale_;
+  params.rhs_gap = checked_u32(Hq / Hkv, tag, out);
+  params.shape[0] = checked_u32(static_cast<size_t>(window_), tag, out);
+  params.shape[1] = checked_u32(static_cast<size_t>(key_start_), tag, out);
+  params.shape[2] = checked_item_offset(rel, rel.size(), tag, out);
+  params.shape[3] = checked_item_offset(sinks, sinks.size(), tag, out);
+  params.lhs_offset = checked_item_offset(q, q.size(), tag, out);
+  params.rhs_offset = checked_item_offset(k, k.size(), tag, out);
+  params.aux_offset = checked_item_offset(v, v.size(), tag, out);
+  params.output_offset = checked_item_offset(out, out.size(), tag, out);
+  params.q_rowstride = checked_u32(q.strides()[2], tag, out);
+  params.k_rowstride = checked_u32(k.strides()[2], tag, out);
+  params.v_rowstride = checked_u32(v.strides()[2], tag, out);
+  params.q_headstride = checked_u32(q.strides()[1], tag, out);
+  params.k_headstride = checked_u32(k.strides()[1], tag, out);
+  params.v_headstride = checked_u32(v.strides()[1], tag, out);
+
+  const auto& caps = encoder.device().capabilities();
+  const auto& hw = encoder.device().hardware_capabilities();
+  omarchy::capsim::require_backed(
+      encoder.device(),
+      caps,
+      true,
+      "InklingRelAttentionPrefillCoopmat16BF16",
+      "cooperative_matrix_bf16_16x16x16+subgroup_size==32||pin32_wg>=128",
+      hw.cooperative_matrix_bf16 &&
+          omarchy::cooperative_matrix_advertises(
+              hw.cooperative_matrix_shapes,
+              omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+          (hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 128u));
+  std::array<omarchy::ComputeBinding, 6> bindings{
+      binding(q), binding(k), binding(v), binding(rel), binding(sinks), binding(out)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::InklingRelAttentionPrefillCoopmat16BF16,
+      bindings,
+      params,
+      checked_u32((L + 15u) / 16u, tag, out),
+      checked_u32(Hkv, tag, out),
+      1u);
 }
 
 bool InklingDynShortConv::use_fallback(Stream s) {

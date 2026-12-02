@@ -710,6 +710,21 @@ Buffer VulkanAllocator::malloc(size_t size) {
 
   auto* buf = new VulkanBuffer{};
   buf->size = size;
+  // Any throw before the buffer is published (CreateBuffer, an OOM after
+  // the retries, BindBufferMemory, MapMemory) must release the VkBuffer
+  // and VkDeviceMemory it already holds; a caller that catches the error
+  // and retries would otherwise leak a whole allocation per attempt.
+  struct ReleaseUnpublished {
+    VulkanAllocator* self;
+    std::unique_lock<std::mutex>& lk;
+    VulkanBuffer* buf;
+    ~ReleaseUnpublished() {
+      if (buf != nullptr) {
+        lk.lock();
+        self->destroy_buffer(buf);
+      }
+    }
+  } unpublished{this, lk, buf};
 
   VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
   bci.size = size;
@@ -746,8 +761,6 @@ Buffer VulkanAllocator::malloc(size_t size) {
       buf->coherent = false;
     }
     if (type_index == UINT32_MAX) {
-      dt.DestroyBuffer(dev.handle(), buf->buffer, nullptr);
-      delete buf;
       throw std::runtime_error(
           "[omarchy] no host-visible memory type available;"
           " the backend cannot stage CPU data without one.");
@@ -793,8 +806,8 @@ Buffer VulkanAllocator::malloc(size_t size) {
     }
   }
   if (alloc_result != VK_SUCCESS) {
-    dt.DestroyBuffer(dev.handle(), buf->buffer, nullptr);
-    delete buf;
+    // A failed vkAllocateMemory leaves the output handle undefined.
+    buf->memory = VK_NULL_HANDLE;
     lk.lock();
     const std::string held = "active=" + std::to_string(active_memory_) +
         " quarantined=" + std::to_string(quarantine_bytes_);
@@ -812,6 +825,7 @@ Buffer VulkanAllocator::malloc(size_t size) {
         dev.handle(), buf->memory, 0, VK_WHOLE_SIZE, 0, &buf->data));
   }
 
+  unpublished.buf = nullptr;
   lk.lock();
   live_by_handle_[buf->buffer] = buf;
   active_memory_ += buf->size;

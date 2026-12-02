@@ -108,6 +108,26 @@ class WheelPinTests(unittest.TestCase):
     def test_self_test(self):
         self.assertEqual(pins._self_test(), 0)
 
+    def test_pin_inside_an_included_file_is_rejected(self):
+        import contextlib
+        import io
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sub").mkdir()
+            (root / "requirements.txt").write_text(
+                "numpy==1.26.0\n-r sub/support.txt\n--constraint=loop.txt\t# pinned\n")
+            (root / "sub" / "support.txt").write_text(f"mlx-omarchy @ {FILE_PIN}\n")
+            (root / "loop.txt").write_text("-r 'requirements.txt'\n-c quoted.txt\n")
+            (root / "quoted.txt").write_text("mlx-omarchy==0.1\n")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                rc = pins.main([str(root / "requirements.txt")])
+        self.assertEqual(rc, 1, err.getvalue())
+        self.assertIn("support.txt:1", err.getvalue())
+        self.assertIn("quoted.txt:1", err.getvalue())
+        self.assertIn("2 violation(s)", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
