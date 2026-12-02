@@ -11250,3 +11250,96 @@ TEST_CASE("qmm_prefill_coopmat16_nax_bf16 handles q4 and q8 ragged and batched p
  // 6-bit affine weights (the Muse lm_head format) at up to 32 activation rows
  // take the streaming decode kernel on a 32-lane subgroup device. Odd n, k
  // beyond one 32-chunk pass and every group size cover the column clamp, the
+
+TEST_CASE("SdpaFlashCoopmat16NaxBF16Gen causal+bidir hd=64 and bidir hd=128 match reference") {
+  unsetenv("MLX_OMARCHY_SDPA_FLASH_NAX_BF16");
+  CHECK(omarchy::sdpa_causal_flash_coopmat16_nax_default_part(
+      "Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(omarchy::sdpa_causal_flash_coopmat16_nax_default_part(
+      "Apple M1 Max (G13C)"));
+  setenv("MLX_OMARCHY_SDPA_FLASH_NAX_BF16", "0", 1);
+  CHECK_FALSE(omarchy::sdpa_causal_flash_coopmat16_nax_default_part(
+      "Apple M5 Max (G17C B1)"));
+  setenv("MLX_OMARCHY_SDPA_FLASH_NAX_BF16", "1", 1);
+  CHECK(omarchy::sdpa_causal_flash_coopmat16_nax_default_part(
+      "Apple M1 Max (G13C)"));
+  unsetenv("MLX_OMARCHY_SDPA_FLASH_NAX_BF16");
+
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  if (!caps.storage_buffer_16bit_access || !caps.cooperative_matrix_bf16 ||
+      !caps.vulkan_memory_model ||
+      !omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::sdpa_causal_flash_coopmat16_bf16_shape()) ||
+      !(caps.subgroup_size == 32u ||
+        caps.subgroup_size_32_admitted_max_wg >= 32u) ||
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) == 0u ||
+      caps.max_compute_work_group_invocations < 32u ||
+      caps.max_compute_work_group_size[0] < 32u ||
+      caps.max_compute_shared_memory_size < 9216u) {
+    return;
+  }
+
+  auto make_bf16 = [&](Shape shape, uint32_t seed) {
+    std::vector<float> vals(1);
+    size_t n = 1;
+    for (int d : shape) n *= static_cast<size_t>(d);
+    vals.resize(n);
+    uint32_t s = seed;
+    for (size_t i = 0; i < n; ++i) {
+      s = s * 1664525u + 1013904223u;
+      vals[i] = (static_cast<float>((s >> 16) & 0xFFFFu) / 32768.0f - 1.0f) * 0.5f;
+    }
+    array f = array(vals.data(), shape, float32);
+    return astype(f, bfloat16, stream);
+  };
+
+  auto run_case = [&](int B, int Hq, int Hkv, int Q, int K, int D, bool causal,
+                      omarchy::ComputeKernel expected_kernel) {
+    array q = make_bf16({B, Hq, Q, D}, 101u + D + (causal ? 1u : 0u));
+    array k = make_bf16({B, Hkv, K, D}, 202u + D + (causal ? 1u : 0u));
+    array v = make_bf16({B, Hkv, K, D}, 303u + D + (causal ? 1u : 0u));
+    eval(std::vector<array>{q, k, v});
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    const std::string mask_mode = causal ? "causal" : "";
+
+    auto eval_mode = [&](const char* val) {
+      setenv("MLX_OMARCHY_SDPA_FLASH_NAX_BF16", val, 1);
+      array out = fast::scaled_dot_product_attention(
+          q, k, v, scale, mask_mode, std::nullopt, std::nullopt, false, stream);
+      REQUIRE(evaluation_error(out).empty());
+      int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+      return std::make_pair(readback_f32(stream, out), kernel);
+    };
+
+    auto nax = eval_mode("1");
+    auto ref = eval_mode("0");
+    unsetenv("MLX_OMARCHY_SDPA_FLASH_NAX_BF16");
+
+    REQUIRE_EQ(nax.second, static_cast<int64_t>(expected_kernel));
+    CHECK(ref.second != static_cast<int64_t>(expected_kernel));
+
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < nax.first.size(); ++i) {
+      double d = static_cast<double>(nax.first[i]) - static_cast<double>(ref.first[i]);
+      double r = static_cast<double>(ref.first[i]);
+      num += d * d;
+      den += r * r;
+    }
+    double rel = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    CHECK(rel <= 0.01);
+  };
+
+  run_case(1, 4, 2, 37, 45, 64, true,
+           omarchy::ComputeKernel::SdpaFlashCoopmat16NaxBF16Hd64);
+  run_case(2, 4, 2, 35, 19, 64, false,
+           omarchy::ComputeKernel::SdpaFlashCoopmat16NaxBF16Hd64);
+  run_case(1, 4, 2, 37, 51, 128, false,
+           omarchy::ComputeKernel::SdpaFlashBidirCoopmat16NaxBF16Hd128);
+  run_case(2, 4, 4, 29, 17, 128, false,
+           omarchy::ComputeKernel::SdpaFlashBidirCoopmat16NaxBF16Hd128);
+}

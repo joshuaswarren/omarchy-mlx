@@ -944,6 +944,8 @@
 #include "gated_delta_prefill_coopmat16_nax_bf16.h"
 #include "qmm_prefill_coopmat16_nax_bf16.h"
 #include "inkling_rel_attention_prefill_coopmat16_bf16.h"
+#include "sdpa_prefill_flash_coopmat16_nax_bf16_hd64.h"
+#include "sdpa_prefill_flash_bidir_coopmat16_nax_bf16_hd128.h"
 #endif
 
 namespace mlx::core::omarchy {
@@ -2528,6 +2530,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           inkling_rel_attention_prefill_coopmat16_bf16,
           inkling_rel_attention_prefill_coopmat16_bf16_size};
+    case ComputeKernel::SdpaFlashCoopmat16NaxBF16Hd64:
+      return {
+          sdpa_prefill_flash_coopmat16_nax_bf16_hd64,
+          sdpa_prefill_flash_coopmat16_nax_bf16_hd64_size};
+    case ComputeKernel::SdpaFlashBidirCoopmat16NaxBF16Hd128:
+      return {
+          sdpa_prefill_flash_bidir_coopmat16_nax_bf16_hd128,
+          sdpa_prefill_flash_bidir_coopmat16_nax_bf16_hd128_size};
 #else
     case ComputeKernel::MatmulDirectBF16Nn:
     case ComputeKernel::MatmulDirectBF16Nt:
@@ -2557,6 +2567,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::GatedDeltaPrefillCoopmat16NaxBF16:
     case ComputeKernel::QmmPrefillCoopmat16NaxBF16:
     case ComputeKernel::InklingRelAttentionPrefillCoopmat16BF16:
+    case ComputeKernel::SdpaFlashCoopmat16NaxBF16Hd64:
+    case ComputeKernel::SdpaFlashBidirCoopmat16NaxBF16Hd128:
       break;
 #endif
     case ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16:
@@ -3197,6 +3209,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::InklingMoeRouterTopKSg32F32:
     case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16:
     case ComputeKernel::GatedDeltaPrefillCoopmat16NaxBF16:
+    case ComputeKernel::SdpaFlashCoopmat16NaxBF16Hd64:
+    case ComputeKernel::SdpaFlashBidirCoopmat16NaxBF16Hd128:
       return 32u;
 
     // 64-lane workgroup (qmm_coopmat16_bf16.comp).
