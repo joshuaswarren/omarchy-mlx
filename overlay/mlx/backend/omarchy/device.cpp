@@ -1708,6 +1708,7 @@ Device::Device(uint32_t physical_device_index) {
   // boolean, yet the dense CMAT16 route can claim it.
   enabled_cm.cooperativeMatrix =
       (hw.cooperative_matrix_f32_8 || hw.cooperative_matrix_bf16 ||
+       hw.cooperative_matrix_s8_16 ||
        !hw.cooperative_matrix_shapes.empty())
           ? VK_TRUE
           : VK_FALSE;
@@ -1723,7 +1724,9 @@ Device::Device(uint32_t physical_device_index) {
   // module and the device feature chain agree.
   enabled12.vulkanMemoryModel = hw.vulkan_memory_model ? VK_TRUE : VK_FALSE;
   enabled12.shaderFloat16 = hw.shader_float16 ? VK_TRUE : VK_FALSE;
-  enabled12.shaderInt8 = hw.shader_int8 ? VK_TRUE : VK_FALSE;
+  // Int8 shader capability is only consumed by the 16x16x16 s8->s32
+  // cooperative-matrix shaders; request it only when that shape is present.
+  enabled12.shaderInt8 = hw.cooperative_matrix_s8_16 ? VK_TRUE : VK_FALSE;
   VkPhysicalDeviceVulkan13Features enabled13{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
   enabled13.subgroupSizeControl =
@@ -1736,7 +1739,7 @@ Device::Device(uint32_t physical_device_index) {
   enabled12.pNext = &enabled13;
   enabled13.pNext = &enabled_fa;
   if (hw.cooperative_matrix_f32_8 || hw.cooperative_matrix_bf16 ||
-      !hw.cooperative_matrix_shapes.empty()) {
+      hw.cooperative_matrix_s8_16 || !hw.cooperative_matrix_shapes.empty()) {
     enabled_fa.pNext = &enabled_cm;
   }
 #ifdef OMARCHY_BF16_CMAT
