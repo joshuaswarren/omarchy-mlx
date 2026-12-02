@@ -3357,6 +3357,67 @@ def _pad_bwd(go, inp, pad, npairs, mode):
         np.add.at(acc, idx, gm)
         g = np.moveaxis(acc, 0, ax)
     return mx.array(g)
+def _block_diag(tensors):
+    # aten.block_diag: 1-D tensors lift to a single (1, n) row; the result
+    # is every argument on the diagonal of a zeros canvas.
+    parts = [_mx(t) for t in tensors]
+    parts = [mx.reshape(t, (1, 1)) if t.ndim == 0
+             else mx.expand_dims(t, 0) if t.ndim == 1 else t for t in parts]
+    if any(t.ndim > 2 for t in parts):
+        _raise("block_diag dims")
+    dt = parts[0].dtype
+    for t in parts[1:]:
+        dt = mx.result_type(dt, t.dtype)
+    parts = [t.astype(dt) for t in parts]
+    total = sum(t.shape[1] for t in parts)
+    rows, off = [], 0
+    for t in parts:
+        rows.append(mx.concatenate(
+            [mx.zeros((t.shape[0], off), dtype=dt), t,
+             mx.zeros((t.shape[0], total - off - t.shape[1]), dtype=dt)],
+            axis=1))
+        off += t.shape[1]
+    return mx.concatenate(rows, axis=0)
+
+
+def _channel_shuffle(x, groups):
+    # aten.channel_shuffle: split C into (groups, C/groups), transpose the
+    # two axes, flatten back — errors when groups does not divide C.
+    x = _mx(x)
+    g = int(groups)
+    b, c = x.shape[0], x.shape[1]
+    if g <= 0 or c % g:
+        _raise("channel_shuffle groups")
+    v = mx.swapaxes(mx.reshape(x, (b, g, c // g) + tuple(x.shape[2:])), 1, 2)
+    return mx.reshape(v, x.shape)
+
+
+def _repeat_interleave(a, repeats, dim=None, output_size=None):
+    # aten.repeat_interleave: dim=None flattens first; negative repeats
+    # error; output_size is only a layout hint on the aten side.
+    a = _mx(a)
+    if dim is None:
+        a = mx.reshape(a, (-1,))
+        dim = 0
+    n = a.shape[dim]
+    if isinstance(repeats, mx.array):
+        r = np.asarray(repeats, dtype=np.int64).ravel()
+        if (r < 0).any():
+            _raise("repeat_interleave negative")
+        idx = np.repeat(np.arange(n), r)
+    else:
+        if int(repeats) < 0:
+            _raise("repeat_interleave negative")
+        idx = np.repeat(np.arange(n), int(repeats))
+    return mx.take(a, mx.array(idx), axis=dim)
+
+
+def _select_copy(a, dim, idx):
+    # int indexing drops the axis, matching torch.select's rank.
+    a = _mx(a)
+    sl = [slice(None)] * a.ndim
+    sl[dim % a.ndim] = int(idx)
+    return a[tuple(sl)]
 
 
 _FUNC_SPECS = {
@@ -3437,6 +3498,15 @@ _FUNC_SPECS = {
     "unsafe_chunk": _chunk,
     "combinations": _combinations,
     "complex": _complex,
+    # PT-AL-ab: shape-op extras — block-diagonal concat, group channel
+    # interleave, per-index gather repeats, and the copy spellings that
+    # collapse under value semantics.
+    "block_diag": _block_diag,
+    "channel_shuffle": _channel_shuffle,
+    "repeat_interleave": _repeat_interleave,
+    "select_copy": _select_copy,
+    "slice_copy": _slice,
+    "masked_scatter": _masked_scatter,
     # torch's norm=None means "backward", same as mx's default (PT-AU-a)
     "fft_fft": lambda a, n=None, dim=-1, norm=None: mx.fft.fft(_mx(a), n, axis=dim, norm=norm or "backward"),
     "fft_ifft": lambda a, n=None, dim=-1, norm=None: mx.fft.ifft(_mx(a), n, axis=dim, norm=norm or "backward"),

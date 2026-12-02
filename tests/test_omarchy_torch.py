@@ -3284,6 +3284,53 @@ class TestHistogramFamily(unittest.TestCase):
                   m(x3.numpy()), m(w3t.numpy()), m(b3.numpy()), 1, 0, 0),
               torch.conv_transpose3d(x3, w3t, b3, 1, 0, 0))
 
+    def test_shape_ops_extras_parity(self):
+        """PT-AL-ab: block_diag, channel_shuffle, repeat_interleave,
+        select_copy, slice_copy, masked_scatter — parity vs torch."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(0)
+
+        def close(g, r):
+            g = torch.from_numpy(np.array(g))
+            self.assertEqual(tuple(g.shape), tuple(r.shape))
+            self.assertTrue(torch.allclose(g, r, atol=1e-5), (g, r))
+
+        x1 = torch.randn(1, 3, 10)
+        w1, b1 = torch.randn(4, 3, 3), torch.randn(4)
+        m = mx.array
+        close(ATEN_TABLE["conv1d"](m(x1.numpy()), m(w1.numpy()),
+                                   m(b1.numpy()), 2, 1),
+              torch.conv1d(x1, w1, b1, 2, 1))
+        close(ATEN_TABLE["conv1d"](m(x1.numpy()), m(w1.numpy())),
+              torch.conv1d(x1, w1))
+
+        x3 = torch.randn(1, 2, 5, 6, 7)
+        w3, b3 = torch.randn(3, 2, 3, 2, 2), torch.randn(3)
+        close(ATEN_TABLE["conv3d"](m(x3.numpy()), m(w3.numpy()),
+                                   m(b3.numpy()), [1, 2, 1], 1, 2),
+              torch.conv3d(x3, w3, b3, [1, 2, 1], 1, 2))
+
+        # transposed convs: torch weight is (I, O, *K)
+        w1t = torch.randn(3, 4, 3)
+        close(ATEN_TABLE["conv_transpose1d"](
+                  m(x1.numpy()), m(w1t.numpy()), m(b1.numpy()), 2, 1, 1),
+              torch.conv_transpose1d(x1, w1t, b1, 2, 1, 1, 1, 1))
+        x2 = torch.randn(1, 3, 8, 8)
+        w2t, b2 = torch.randn(3, 4, 3, 3), torch.randn(4)
+        close(ATEN_TABLE["conv_transpose2d"](
+                  m(x2.numpy()), m(w2t.numpy()), m(b2.numpy()),
+                  [2, 2], [1, 1], [1, 0]),
+              torch.conv_transpose2d(x2, w2t, b2, [2, 2], [1, 1], [1, 0]))
+        w3t = torch.randn(2, 3, 3, 2, 2)
+        close(ATEN_TABLE["conv_transpose3d"](
+                  m(x3.numpy()), m(w3t.numpy()), m(b3.numpy()), 1, 0, 0),
+              torch.conv_transpose3d(x3, w3t, b3, 1, 0, 0))
+
     def test_fft_variants_parity(self):
         """PT-AL-t: rfft2/rfftn/irfft2/irfftn direct, hfft/ihfft and the
         2/N-dim Hermitian variants composed via conj+norm-swap
@@ -3412,6 +3459,67 @@ class TestHistogramFamily(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             ATEN_TABLE["reflection_pad1d"](mx.array(torch.randn(1, 5).numpy()),
                                            [5, 0])
+        torch.manual_seed(13)
+        x = torch.randn(2, 3)
+        m = mx.array(x.numpy())
+
+        def got(name, *args, **kw):
+            return ATEN_TABLE[name](*args, **kw)
+
+        def eq(g, r):
+            self.assertTrue(torch.equal(
+                torch.from_numpy(np.array(g)), r), (np.array(g), r))
+
+        # block_diag: 1-D lifts to a row, mixed shapes promote dtype
+        eq(got("block_diag", [mx.array(np.ones(2)), m]),
+           torch.block_diag(torch.ones(2), x))
+        eq(got("block_diag", [m, mx.array(np.ones((1, 4))), m]),
+           torch.block_diag(x, torch.ones(1, 4), x))
+        mi = mx.array(np.array([[1, 2], [3, 4]]))
+        eq(got("block_diag", [mi, m]),
+           torch.block_diag(torch.tensor([[1, 2], [3, 4]]), x))
+        # 0-dim lifts to (1, 1); >2-dim defers like aten
+        eq(got("block_diag", [mx.array(np.array(5.0))]),
+           torch.block_diag(torch.tensor(5.0)))
+        eq(got("block_diag", [mx.array(np.array(5.0)), m]),
+           torch.block_diag(torch.tensor(5.0), x))
+        self.assertRaises(Exception, got, "block_diag",
+                          [mx.array(np.ones((2, 2, 2)))])
+
+        # channel_shuffle: group interleave over dim 1
+        c = torch.arange(24).reshape(1, 8, 3, 1).float()
+        mc = mx.array(c.numpy())
+        for g in (2, 4):
+            eq(got("channel_shuffle", mc, g), torch.channel_shuffle(c, g))
+
+        # repeat_interleave: int and tensor repeats, dim and flat
+        eq(got("repeat_interleave", m, 2), torch.repeat_interleave(x, 2))
+        eq(got("repeat_interleave", m, 2, 1), torch.repeat_interleave(x, 2, 1))
+        eq(got("repeat_interleave", m, mx.array(np.array([2, 1])), 0),
+           torch.repeat_interleave(x, torch.tensor([2, 1]), 0))
+        eq(got("repeat_interleave", m, mx.array(np.array([3])), 0),
+           torch.repeat_interleave(x, torch.tensor([3]), 0))
+        eq(got("repeat_interleave", m, 0), torch.repeat_interleave(x, 0))
+        # negative repeats error on both the int and tensor forms
+        self.assertRaises(Exception, got, "repeat_interleave", m, -1)
+        self.assertRaises(Exception, got, "repeat_interleave", m,
+                          mx.array(np.array([-1, 2])), 0)
+
+        # select/slice copies
+        eq(got("select_copy", m, 1, 2), torch.select(x, 1, 2))
+        eq(got("select_copy", m, -1, -1), torch.select(x, -1, -1))
+        eq(got("slice_copy", m, 0, 0, 1, 1), x[0:1])
+        eq(got("slice_copy", m, 1, 0, 3, 2), x[:, 0:3:2])
+
+        # masked_scatter: row-major fill, source-short defers
+        mk = torch.tensor([[True, False, True], [False, True, False]])
+        eq(got("masked_scatter", m, mx.array(mk.numpy()),
+               mx.array(np.array([9.0, 8.0, 7.0]))),
+           torch.masked_scatter(x, mk, torch.tensor([9.0, 8.0, 7.0])))
+        full = torch.tensor([[True] * 3, [True] * 3])
+        self.assertRaises(Exception, got, "masked_scatter",
+                          m, mx.array(full.numpy()),
+                          mx.array(np.array([1.0, 2.0])))
 
 
     def test_complex_elementwise_parity(self):
