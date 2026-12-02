@@ -220,9 +220,10 @@ def _dequantize_and_quantize_channelwise_i8(mod: Any) -> tuple[mx.array, mx.arra
         E = int(w.shape[0])
         q_chunks = []
         s_chunks = []
-        # Process 16 experts at a time to cap transient f32 memory (<200 MB).
-        for e0 in range(0, E, 16):
-            e1 = min(E, e0 + 16)
+        # Process 8 experts at a time and clear cache per chunk to cap transient
+        # GPU VA heap usage (<180 MB f32 intermediates, preventing BO heap exhaustion).
+        for e0 in range(0, E, 8):
+            e1 = min(E, e0 + 8)
             if gscale is not None:
                 sub = [
                     mx.dequantize(
@@ -242,6 +243,8 @@ def _dequantize_and_quantize_channelwise_i8(mod: Any) -> tuple[mx.array, mx.arra
             mx.eval(qi8, ws)
             q_chunks.append(qi8)
             s_chunks.append(ws)
+            del wf
+            mx.clear_cache()
         w_i8 = mx.concatenate(q_chunks, axis=0)
         w_scale = mx.concatenate(s_chunks, axis=0)
         mx.eval(w_i8, w_scale)
@@ -370,29 +373,44 @@ def attach_w8a8_prefill_shadow(
     _ensure_class_hooks()
     state = _W8A8ShadowState(group=group, min_prefill_tokens=min_prefill_tokens)
     t0 = time.perf_counter()
-
-    for _, mod in model.named_modules():
-        if not _is_eligible_layer(
-            mod,
-            group=group,
-            max_source_bits=max_source_bits,
-            include_dense=include_dense,
-            include_moe=include_moe,
-        ):
-            continue
-        _, N, K = _layer_dims(mod)  # type: ignore[misc]
-        eff_group = K if group <= 0 else group
-        w_i8, w_scale = _dequantize_and_quantize_channelwise_i8(mod)
-        if _is_quantized_switch(mod):
-            state.moe[id(mod)] = (w_i8, w_scale, eff_group)
-        else:
-            if "bias" in mod:
-                bias_f32 = mod["bias"].astype(mx.float32)
+    old_cache_limit = None
+    if hasattr(mx, "set_cache_limit"):
+        try:
+            old_cache_limit = mx.set_cache_limit(1024 * 1024 * 1024)
+        except Exception:
+            old_cache_limit = None
+    mx.clear_cache()
+    try:
+        for _, mod in model.named_modules():
+            if not _is_eligible_layer(
+                mod,
+                group=group,
+                max_source_bits=max_source_bits,
+                include_dense=include_dense,
+                include_moe=include_moe,
+            ):
+                continue
+            _, N, K = _layer_dims(mod)  # type: ignore[misc]
+            eff_group = K if group <= 0 else group
+            w_i8, w_scale = _dequantize_and_quantize_channelwise_i8(mod)
+            if _is_quantized_switch(mod):
+                state.moe[id(mod)] = (w_i8, w_scale, eff_group)
             else:
-                bias_f32 = mx.zeros((N,), dtype=mx.float32)
-            mx.eval(bias_f32)
-            state.dense[id(mod)] = (w_i8, w_scale, bias_f32, eff_group)
-        setattr(mod, "_w8a8_shadow_state", state)
+                if "bias" in mod:
+                    bias_f32 = mod["bias"].astype(mx.float32)
+                else:
+                    bias_f32 = mx.zeros((N,), dtype=mx.float32)
+                mx.eval(bias_f32)
+                state.dense[id(mod)] = (w_i8, w_scale, bias_f32, eff_group)
+            setattr(mod, "_w8a8_shadow_state", state)
+            mx.clear_cache()
+    finally:
+        mx.clear_cache()
+        if old_cache_limit is not None:
+            try:
+                mx.set_cache_limit(old_cache_limit)
+            except Exception:
+                pass
 
     _ACTIVE_STATES[id(model)] = state
     return plan, time.perf_counter() - t0
