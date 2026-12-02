@@ -5386,6 +5386,62 @@ _FUNC_SPECS = {
     "_add_relu": lambda a, b, alpha=1: mx.maximum(_mx(a) + alpha * _mx(b), 0),
     "_add_relu_": lambda a, b, alpha=1: mx.maximum(_mx(a) + alpha * _mx(b), 0),
     "_chunk_cat": lambda ts, dim, nc: _chunk_cat(ts, dim, nc),
+    # mutation/write spellings + arithmetic stragglers (PT-AL-al). The
+    # bridge models in-place writes functionally; each `*_` spelling
+    # shares its functional twin's lowering.
+    "add_": lambda a, b, alpha=1: _mx(a) + _mx(b) * alpha,
+    "fill": _fill, "fill_": _fill,
+    "zero": lambda a: mx.zeros_like(_mx(a)),
+    "zero_": lambda a: mx.zeros_like(_mx(a)),
+    "copy": _copy_out,
+    "float_power_": lambda a, b: mx.power(_mx(a), _mx(b)).astype(
+        mx.float32),
+    "floor_divide_": lambda a, b: mx.floor_divide(_mx(a), _mx(b)),
+    "gcd": lambda a, b: _gcd_lcm(a, b, np.gcd, "gcd"),
+    "gcd_": lambda a, b: _gcd_lcm(a, b, np.gcd, "gcd"),
+    "lcm": lambda a, b: _gcd_lcm(a, b, np.lcm, "lcm"),
+    "lcm_": lambda a, b: _gcd_lcm(a, b, np.lcm, "lcm"),
+    "cosh": mx.cosh, "sinh": mx.sinh,
+    "not_equal": lambda a, b: mx.not_equal(_mx(a), _mx(b)),
+    "bitwise_and_": lambda a, b: _bitwise_or_logical(
+        a, b, mx.bitwise_and, mx.logical_and),
+    "bitwise_or_": lambda a, b: _bitwise_or_logical(
+        a, b, mx.bitwise_or, mx.logical_or),
+    "bitwise_xor_": lambda a, b: _bitwise_or_logical(
+        a, b, mx.bitwise_xor, mx.logical_xor),
+    "bitwise_left_shift_": lambda a, b: _bitwise_shift(
+        a, b, mx.left_shift, "bitwise_left_shift", False),
+    "bitwise_right_shift_": lambda a, b: _bitwise_shift(
+        a, b, mx.right_shift, "bitwise_right_shift", True),
+    "logical_and_": lambda a, b: mx.logical_and(_mx(a), _mx(b)),
+    "logical_or_": lambda a, b: mx.logical_or(_mx(a), _mx(b)),
+    "logical_not_": lambda a: mx.logical_not(_mx(a)),
+    "clamp_": lambda a, min=None, max=None: mx.clip(
+        _mx(a), min if min is not None else -float("inf"),
+        max if max is not None else float("inf")),
+    "conj_physical_": _conj,
+    "cumsum_": lambda a, dim, dtype=None: _maybe_cast(
+        mx.cumsum(_mx(a), axis=dim), "cumsum dtype", dtype),
+    "gelu_": lambda a, approximate="none":
+        _mx(a) * mx.sigmoid(1.702 * _mx(a)) if approximate == "tanh" else
+        0.5 * _mx(a) * (1.0 + mx.erf(_mx(a) / math.sqrt(2.0))),
+    "silu_": lambda a, **k: _mx(a) * mx.sigmoid(_mx(a)),
+    "mish_": _mish,
+    "negative_": mx.negative,
+    "t_": lambda a: mx.transpose(_mx(a)) if _mx(a).ndim <= 2
+        else _raise("t_ on >2-D input"),
+    "transpose_": lambda a, d0, d1: mx.transpose(
+        _mx(a), axes=_perm_swap(_mx(a), d0, d1)),
+    "tril_": lambda a, k=0: mx.tril(_mx(a), k),
+    "triu_": lambda a, k=0: mx.triu(_mx(a), k),
+    "unsqueeze_": lambda a, d: mx.expand_dims(_mx(a), axis=d),
+    "as_strided": lambda a, size, stride, storage_offset=None:
+        mx.as_strided(_mx(a), tuple(size), tuple(stride),
+                      int(storage_offset or 0)),
+    "as_strided_": lambda a, size, stride, storage_offset=None:
+        mx.as_strided(_mx(a), tuple(size), tuple(stride),
+                      int(storage_offset or 0)),
+    "as_strided_scatter": _as_strided_scatter,
 }
 
 def _bn_channel_view(v, ndim):

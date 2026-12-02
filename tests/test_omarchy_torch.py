@@ -4923,6 +4923,133 @@ class TestHistogramFamily(unittest.TestCase):
 
 
 
+
+    def test_mutation_stragglers_parity(self):
+        """PT-AL-al: in-place/write spellings (add_, fill(.Scalar/.Tensor),
+        zero, copy, float_power_, floor_divide_, bitwise/logical *_,
+        clamp_, conj_physical_, cumsum_, gelu_, silu_, mish_, negative_,
+        t_, transpose_, tril_, triu_, unsqueeze_, as_strided,
+        as_strided_scatter) and the functional stragglers gcd/lcm/cosh/
+        sinh/not_equal — parity vs torch's in-place variants on fresh
+        tensors."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        def to_t(v):
+            return torch.from_numpy(np.array(v))
+
+        def eq(got, ref, tol=1e-6):
+            g, r = to_t(got), ref
+            self.assertTrue(torch.allclose(g.float(), r.float(),
+                                           atol=tol, equal_nan=True),
+                            (g, r))
+
+        torch.manual_seed(0)
+        x = torch.randn(3, 4)
+        m = mx.array(x.numpy())
+        xi = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+        mi = mx.array(xi.numpy())
+
+        # write spellings on fresh tensors vs aten in-place variants
+        eq(ATEN_TABLE["add_"](m, m, 2.0),
+           x.clone().add_(x, alpha=2.0))
+        eq(ATEN_TABLE["fill"](m, 7.0), torch.ops.aten.fill(x.clone(), 7.0))
+        eq(ATEN_TABLE["fill_"](m, mx.array(9.0)),
+           torch.ops.aten.fill.Tensor(x.clone(), torch.tensor(9.0)))
+        eq(ATEN_TABLE["zero"](m), torch.ops.aten.zero(x.clone()))
+        eq(ATEN_TABLE["zero_"](m), x.clone().zero_())
+        eq(ATEN_TABLE["copy"](mi, mx.array([[1.5, 2.5]])),
+           torch.ops.aten.copy(xi.clone(), torch.tensor([[1.5, 2.5]])))
+        self.assertEqual(
+            np.array(ATEN_TABLE["copy"](
+                mi, mx.array([[1.5, 2.5]]))).dtype, np.int32)
+        eq(ATEN_TABLE["float_power_"](
+               mx.array(np.array([2.0, 3.0])),
+               mx.array(np.array([3.0, 2.0]))),
+           torch.tensor([2.0, 3.0], dtype=torch.float64).float_power_(
+               torch.tensor([3.0, 2.0])))
+        eq(ATEN_TABLE["floor_divide_"](
+               mx.array(np.array([-7.0, 7.0])), mx.array(np.array([2.0]))),
+           torch.tensor([-7.0, 7.0]).floor_divide_(
+               torch.tensor([2.0, 2.0])))
+
+        # gcd/lcm are integer-only
+        eq(ATEN_TABLE["gcd"](mi, mx.array(np.array([[8, 27], [4, 6]]))),
+           torch.gcd(xi, torch.tensor([[8, 27], [4, 6]])))
+        eq(ATEN_TABLE["lcm_"](mi, mx.array(np.array([[8, 27], [4, 6]]))),
+           xi.clone().lcm_(torch.tensor([[8, 27], [4, 6]])))
+        self.assertRaises(Exception, ATEN_TABLE["gcd"],
+                          m, m)
+
+        # functional stragglers
+        eq(ATEN_TABLE["cosh"](m), torch.cosh(x))
+        eq(ATEN_TABLE["sinh"](m), torch.sinh(x))
+        eq(ATEN_TABLE["not_equal"](m, mx.zeros(x.shape)),
+           torch.not_equal(x, torch.zeros(3, 4)))
+
+        # bitwise/logical in-place spellings share the functional
+        # lowerings, incl. masked shift counts >= bitwidth
+        yi = torch.tensor([[1, 0], [0, 1]], dtype=torch.int32)
+        myi = mx.array(yi.numpy())
+        for n in ("bitwise_and", "bitwise_or", "bitwise_xor"):
+            eq(ATEN_TABLE[n + "_"](mi, myi),
+               getattr(torch.ops.aten, n + "_")(xi.clone(), yi))
+        sh = torch.tensor([[0, 33], [1, 3]], dtype=torch.int32)
+        eq(ATEN_TABLE["bitwise_left_shift_"](mi, mx.array(sh.numpy())),
+           xi.clone().bitwise_left_shift_(sh))
+        eq(ATEN_TABLE["bitwise_right_shift_"](mi, mx.array(sh.numpy())),
+           xi.clone().bitwise_right_shift_(sh))
+        xb = torch.tensor([[True, False], [False, True]])
+        mb = mx.array(xb.numpy())
+        eq(ATEN_TABLE["logical_and_"](mb, mx.array(xb.flip(0).numpy())),
+           xb.clone().logical_and_(xb.flip(0)))
+        eq(ATEN_TABLE["logical_or_"](mb, mx.array(xb.flip(0).numpy())),
+           xb.clone().logical_or_(xb.flip(0)))
+        eq(ATEN_TABLE["logical_not_"](mb), xb.clone().logical_not_())
+
+        # unary/reduce/view in-place spellings
+        eq(ATEN_TABLE["clamp_"](mx.array(np.array([-5.0, 3.0])), -1, 1),
+           torch.tensor([-5.0, 3.0]).clamp_(min=-1, max=1))
+        eq(ATEN_TABLE["conj_physical_"](m), x.clone().conj_physical_())
+        eq(ATEN_TABLE["cumsum_"](m, 1), x.clone().cumsum_(1))
+        eq(ATEN_TABLE["gelu_"](m), torch.ops.aten.gelu_(x.clone()))
+        eq(ATEN_TABLE["silu_"](m), torch.ops.aten.silu_(x.clone()))
+        eq(ATEN_TABLE["mish_"](m), torch.ops.aten.mish_(x.clone()))
+        eq(ATEN_TABLE["negative_"](m), torch.ops.aten.negative_(x.clone()))
+        # gelu_ shares functional gelu's 1.702 tanh approximation
+        self.assertTrue(np.array_equal(
+            np.array(ATEN_TABLE["gelu_"](m, approximate="tanh")),
+            np.array(ATEN_TABLE["gelu"](m, approximate="tanh"))))
+
+        x2 = torch.randn(2, 3)
+        m2 = mx.array(x2.numpy())
+        eq(ATEN_TABLE["t_"](m2), x2.clone().t_())
+        eq(ATEN_TABLE["transpose_"](m, 0, 1), x.clone().transpose_(0, 1))
+        eq(ATEN_TABLE["tril_"](m, -1), x.clone().tril_(-1))
+        eq(ATEN_TABLE["triu_"](m, 1), x.clone().triu_(1))
+        eq(ATEN_TABLE["unsqueeze_"](m, 1), x.clone().unsqueeze_(1))
+        self.assertRaises(Exception, ATEN_TABLE["t_"],
+                          mx.array(np.zeros((2, 3, 4))))
+
+        # as_strided family
+        eq(ATEN_TABLE["as_strided"](m2, (2, 2), (3, 1), 1),
+           torch.ops.aten.as_strided(x2, (2, 2), (3, 1), 1))
+        eq(ATEN_TABLE["as_strided_"](m2, (2, 2), (3, 1)),
+           x2.clone().as_strided_((2, 2), (3, 1)))
+        eq(ATEN_TABLE["as_strided_scatter"](
+               mx.zeros((4, 5)), mx.ones((2, 3)), (2, 3), (5, 1), 6),
+           torch.ops.aten.as_strided_scatter(
+               torch.zeros(4, 5), torch.ones(2, 3), (2, 3), (5, 1), 6))
+        self.assertRaises(Exception, ATEN_TABLE["as_strided_scatter"],
+                          mx.zeros((4, 5)), mx.ones((2, 3, 1)),
+                          (2, 3), (5, 1), 6)
+
+
+
+
     def test_elementwise_completeness_parity(self):
         """Alias spellings, *_ in-place spellings, and composable ops bound
         in the misc-math/comparison/log-exp sweep."""
