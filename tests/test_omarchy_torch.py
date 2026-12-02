@@ -3458,6 +3458,15 @@ class TestHistogramFamily(unittest.TestCase):
             mx.array(w4.numpy()), 0, -100, 0.0))
         ref = TF.cross_entropy(lg4, soft4, weight=w4, reduction="none")
         self.assertTrue(torch.allclose(got, ref, atol=1e-5), (got, ref))
+        # soft targets take label_smoothing too: t' = (1-eps)*t + eps/C,
+        # with and without class weights
+        for w in (None, wcls):
+            got = to_t(ATEN_TABLE["cross_entropy"](
+                mx.array(logits.numpy()), mx.array(soft.numpy()),
+                None if w is None else wm, 0, -100, 0.2))
+            ref = TF.cross_entropy(logits, soft, weight=w,
+                                   reduction="none", label_smoothing=0.2)
+            self.assertTrue(torch.allclose(got, ref, atol=1e-5), (w, got, ref))
 
         # binary cross entropy, from-probs and from-logits + pos_weight
         p = torch.sigmoid(torch.randn(6))
@@ -3474,6 +3483,15 @@ class TestHistogramFamily(unittest.TestCase):
             ref = TF.binary_cross_entropy_with_logits(
                 lg, tb, pos_weight=torch.tensor(2.0), reduction=r)
             self.assertTrue(torch.allclose(got, ref, atol=1e-5), (r,))
+        # saturated probabilities: aten clamps each log term at -100, so
+        # p in {0,1} with matching targets returns 0, never NaN
+        psat = torch.tensor([0.0, 1.0, 0.0, 1.0])
+        tsat = torch.tensor([0.0, 1.0, 1.0, 0.0])
+        got = to_t(ATEN_TABLE["binary_cross_entropy"](
+            mx.array(psat.numpy()), mx.array(tsat.numpy()), None, 0))
+        ref = TF.binary_cross_entropy(psat, tsat, reduction="none")
+        self.assertFalse(torch.isnan(got).any().item(), got)
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5), (got, ref))
 
         # kl_div 'mean' is batchmean (divides by N, not numel)
         la = torch.log_softmax(torch.randn(4, 5), dim=1)

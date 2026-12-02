@@ -13,6 +13,7 @@ op-coverage evidence for the milestone.
 """
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import operator
@@ -684,19 +685,6 @@ def _bitwise_shift(a, b, op, name, arithmetic_fill):
     over = b >= _shift_bits(res.dtype)
     fill = mx.where(a < 0, -1, 0) if arithmetic_fill else mx.array(0, dtype=res.dtype)
     return mx.where(over, fill.astype(res.dtype), res)
-
-def _combinations(a, r=2, with_replacement=False):
-    # itertools.combinations / _with_replacement over the flat element
-    # order; the combo index list gathers rows out of the flat tensor.
-    import itertools
-    x = _mx(a).reshape(-1)
-    n = x.shape[0]
-    if r == 0:
-        # torch returns a flat empty tensor for r=0
-        return x[:0]
-    gen = itertools.combinations_with_replacement if with_replacement else itertools.combinations
-    idx = mx.array(list(gen(range(n), r)), dtype=mx.int32).reshape(-1, r)
-    return x[idx.reshape(-1)].reshape(idx.shape)
 
 def _searchsorted(sorted_seq, values, out_int32=False, right=False,
                   side=None, out=None, sorter=None, **k):
@@ -1499,36 +1487,6 @@ def _pnorm(a, p=2, dim=None, keepdim=False):
         return m(mx.abs(a), axis=ax, keepdims=keepdim)
     return mx.power(mx.sum(mx.power(mx.abs(a), float(p)), axis=ax,
                                   keepdims=keepdim), 1.0 / float(p))
-
-
-def _cdist(a, b, p=2.0, compute_mode=None):
-    # aten.cdist(x1, x2, p, compute_mode): pairwise p-norm distances
-    # between the rows of [.., N, D] and [.., M, D]. Broadcast-
-    # difference covers every p; compute_mode only picks a numerics
-    # strategy in aten, the values are unchanged.
-    a, b = _mx(a), _mx(b)
-    d = a[..., :, None, :] - b[..., None, :, :]
-    fp = float(p)
-    if fp == float("inf"):
-        return mx.max(mx.abs(d), axis=-1)
-    if fp == 0:
-        return mx.sum((d != 0).astype(mx.int32), axis=-1).astype(a.dtype)
-    return mx.power(mx.sum(mx.power(mx.abs(d), fp), axis=-1), 1.0 / fp)
-
-
-def _pdist(a, p=2.0):
-    # aten.pdist(self, p): condensed i<j pairwise distances of the N
-    # row vectors. mx has no compress/nonzero, so the condense order is
-    # built arithmetically: flat positions with jj>ii key below n*n and
-    # sort first; the keys are unique so the order is exact.
-    a = _mx(a)
-    n = a.shape[-2]
-    d = _cdist(a, a, p)
-    flat = mx.arange(n * n)
-    sel = flat % n > flat // n
-    key = mx.logical_not(sel).astype(mx.int32) * (n * n) + flat
-    m = n * (n - 1) // 2
-    return mx.flatten(d)[mx.argsort(key)[:m]]
 
 
 def _flip(a, dims):
@@ -2977,6 +2935,13 @@ def _pairwise_distance(x1, x2, p=2.0, eps=1e-6, keepdim=False):
     return out
 
 
+@functools.lru_cache(maxsize=64)
+def _tri_pairs(n):
+    # torch's condensed i<j pair order for pdist/triplet; host index math
+    # only (no tensor data), cached so decode-rate calls do not rebuild it.
+    return np.triu_indices(int(n), 1)
+
+
 def _pdist(a, p=2.0):
     a = _mx(a)
     if a.ndim != 2:
@@ -2984,7 +2949,7 @@ def _pdist(a, p=2.0):
     # gather the m=n(n-1)/2 row pairs straight into the norm instead of
     # materializing an N×N matrix and masking it on the host;
     # triu_indices is exactly torch's condensed order.
-    ii, jj = np.triu_indices(a.shape[0], 1)
+    ii, jj = _tri_pairs(a.shape[0])
     rows_i = mx.take(a, mx.array(ii), axis=0)
     rows_j = mx.take(a, mx.array(jj), axis=0)
     return _pnorm_last(rows_i - rows_j, float(p))
@@ -3391,13 +3356,16 @@ def _cross_entropy(a, target, weight=None, reduction=1,
     cd = 1 if a.ndim > 1 else 0
     if t.shape == a.shape and t.dtype in (mx.float16, mx.float32, mx.bfloat16):
         lp = mx.log(mx.clip(mx.softmax(a, axis=cd), 1e-20, None))
+        # aten smooths probability targets too: t' = (1-eps)*t + eps/C.
+        C = a.shape[cd]
+        ts = t * (1.0 - label_smoothing) + label_smoothing / C
         if weight is None:
-            per = -mx.sum(t * lp, axis=cd)
+            per = -mx.sum(ts * lp, axis=cd)
         else:
             wc = _mx(weight)
-            wv = mx.reshape(wc, (1,) * cd + (a.shape[cd],)
+            wv = mx.reshape(wc, (1,) * cd + (C,)
                             + (1,) * (a.ndim - cd - 1))
-            per = -mx.sum(t * lp * wv, axis=cd)
+            per = -mx.sum(ts * lp * wv, axis=cd)
         return _reduce_loss(per, "aten.cross_entropy", reduction)
     lp = mx.log(mx.clip(mx.softmax(a, axis=cd), 1e-20, None))
     if cd == 0:
@@ -3434,7 +3402,11 @@ def _cross_entropy(a, target, weight=None, reduction=1,
 
 def _bce(a, b, weight=None, reduction=1):
     p, t = _mx(a), _mx(b)
-    loss = -(t * mx.log(p) + (1 - t) * mx.log(1 - p))
+    # aten clamps each log term at -100: saturated probs (p in {0,1})
+    # return 0, not 0 * -inf = NaN.
+    lp = mx.maximum(mx.log(p), -100.0)
+    l1p = mx.maximum(mx.log1p(-p), -100.0)
+    loss = -(t * lp + (1 - t) * l1p)
     if weight is not None:
         loss = loss * _mx(weight)
     return _reduce_loss(loss, "aten.binary_cross_entropy", reduction)
