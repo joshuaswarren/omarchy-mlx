@@ -520,14 +520,19 @@ TEST_CASE("wide R2S8 exact-row batch-5..8 GEMV dispatches per row count, honors 
     int t = 5 + i;
     CAPTURE(t);
     array x1w = mk_x(t, 2304);
+    // Default-on with MLX_OMARCHY_QMV_SMALL_T unset as well as explicit "8".
+    auto k1w_default = traced_kernels([&] { short_pass(x1w, q_1w, "", s); });
+    CHECK(ran(k1w_default, want_1w[i]));
     auto k1w = traced_kernels([&] { short_pass(x1w, q_1w, "8", s); });
     CHECK(ran(k1w, want_1w[i]));
-    CHECK(array_equal(short_pass(x1w, q_1w, "8", s), rows_one_by_one(x1w, q_1w, s), s).item<bool>());
+    CHECK(array_equal(short_pass(x1w, q_1w, "", s), rows_one_by_one(x1w, q_1w, s), s).item<bool>());
 
     array x2w = mk_x(t, 3072);
+    auto k2w_default = traced_kernels([&] { short_pass(x2w, q_2w, "", s); });
+    CHECK(ran(k2w_default, want_2w[i]));
     auto k2w = traced_kernels([&] { short_pass(x2w, q_2w, "8", s); });
     CHECK(ran(k2w, want_2w[i]));
-    CHECK(array_equal(short_pass(x2w, q_2w, "8", s), rows_one_by_one(x2w, q_2w, s), s).item<bool>());
+    CHECK(array_equal(short_pass(x2w, q_2w, "", s), rows_one_by_one(x2w, q_2w, s), s).item<bool>());
   }
   // Tail shapes (non-multiple of 16 N, odd N, non-512 K) stay bit-exact across M=5..8.
   struct ShapeCell { int n; int k; };
@@ -538,16 +543,80 @@ TEST_CASE("wide R2S8 exact-row batch-5..8 GEMV dispatches per row count, honors 
       CAPTURE(cell.k);
       CAPTURE(t);
       array x = mk_x(t, cell.k);
-      CHECK(array_equal(short_pass(x, q, "8", s), rows_one_by_one(x, q, s), s).item<bool>());
+      CHECK(array_equal(short_pass(x, q, "", s), rows_one_by_one(x, q, s), s).item<bool>());
     }
   }
-  // Kill switch MLX_OMARCHY_QMV_BATCH8_WIDE=0 restores legacy 128-lane Batch8.
+  // Multi-stream decode [B, 1, K] (B=5..8) also dispatches exact-row R2S8 by
+  // default, stays 0-ULP bit-exact against single-row GEMV, and honors kill switches.
+  auto mk_b = [&](int b, int k) {
+    array x = astype(
+        random::normal(Shape{b, 1, k}, float32, std::nullopt, s), bfloat16, s);
+    x.eval();
+    return x;
+  };
+  auto run_default_qmm = [&](const array& x, const Weight& q) {
+    unsetenv("MLX_OMARCHY_QMV_BATCH");
+    unsetenv("MLX_OMARCHY_QMV_BATCH8");
+    unsetenv("MLX_OMARCHY_QMV_BATCH8_WIDE");
+    array out = quantized_matmul(
+        x, q.w, q.scales, q.biases, true, 64, 4, "affine", s);
+    out.eval();
+    omarchy::get_command_encoder(s).synchronize();
+    return out;
+  };
+  for (int i = 0; i < 4; ++i) {
+    int b = 5 + i;
+    CAPTURE(b);
+    array bx1w = mk_b(b, 2304);
+    auto bk1w = traced_kernels([&] { run_default_qmm(bx1w, q_1w); });
+    CHECK(ran(bk1w, want_1w[i]));
+    CHECK(array_equal(run_default_qmm(bx1w, q_1w), gemv(bx1w, q_1w, false, s), s).item<bool>());
+
+    array bx2w = mk_b(b, 3072);
+    auto bk2w = traced_kernels([&] { run_default_qmm(bx2w, q_2w); });
+    CHECK(ran(bk2w, want_2w[i]));
+    CHECK(array_equal(run_default_qmm(bx2w, q_2w), gemv(bx2w, q_2w, false, s), s).item<bool>());
+  }
+  for (ShapeCell cell : {ShapeCell{24, 2304}, ShapeCell{130, 448}, ShapeCell{131, 448}}) {
+    Weight q = make_weight(cell.n, cell.k, s);
+    for (int b : {5, 6, 7, 8}) {
+      CAPTURE(cell.n);
+      CAPTURE(cell.k);
+      CAPTURE(b);
+      array bx = mk_b(b, cell.k);
+      CHECK(array_equal(run_default_qmm(bx, q), gemv(bx, q, false, s), s).item<bool>());
+    }
+  }
+  // B=9 must not enter Batch5..8.
+  {
+    auto bk9 = traced_kernels([&] { run_default_qmm(mk_b(9, 3072), q_2w); });
+    for (int i = 0; i < 4; ++i) {
+      CHECK_FALSE(ran(bk9, want_2w[i]));
+    }
+    CHECK_FALSE(ran(bk9, omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8BF16));
+  }
+  // Kill switch MLX_OMARCHY_QMV_BATCH8_WIDE=0 restores legacy 128-lane Batch8
+  // for both [1, T, K] and [B, 1, K].
   setenv("MLX_OMARCHY_QMV_BATCH8_WIDE", "0", 1);
   CHECK(ran(
-      traced_kernels([&] { short_pass(mk_x(5, 2304), q_1w, "8", s); }),
+      traced_kernels([&] { short_pass(mk_x(5, 2304), q_1w, "", s); }),
       omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8W1BF16));
   CHECK(ran(
-      traced_kernels([&] { short_pass(mk_x(5, 3072), q_2w, "8", s); }),
+      traced_kernels([&] { short_pass(mk_x(5, 3072), q_2w, "", s); }),
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8BF16));
+  CHECK(ran(
+      traced_kernels([&] { gemv(mk_b(6, 2304), q_1w, true, s); }),
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8W1BF16));
+  CHECK(ran(
+      traced_kernels([&] { gemv(mk_b(6, 3072), q_2w, true, s); }),
       omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8BF16));
   unsetenv("MLX_OMARCHY_QMV_BATCH8_WIDE");
+  // MLX_OMARCHY_QMV_BATCH8=0 disables Batch5..8 for [B, 1, K].
+  setenv("MLX_OMARCHY_QMV_BATCH8", "0", 1);
+  {
+    auto bk6_off = traced_kernels([&] { gemv(mk_b(6, 3072), q_2w, true, s); });
+    CHECK_FALSE(ran(bk6_off, omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8BF16));
+    CHECK_FALSE(ran(bk6_off, omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8BF16));
+  }
+  unsetenv("MLX_OMARCHY_QMV_BATCH8");
 }
