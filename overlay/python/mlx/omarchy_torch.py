@@ -1311,8 +1311,12 @@ def _histc(a, bins=100, min=0, max=0):
     n = int(bins)
     if n <= 0:
         return _raise("histc bins")
-    lo = float(min) if float(min) != float(max) else mx.min(a)
-    hi = float(max) if float(min) != float(max) else mx.max(a)
+    lo = float(min) if float(min) != float(max) else float(mx.min(a))
+    hi = float(max) if float(min) != float(max) else float(mx.max(a))
+    if not (math.isfinite(lo) and math.isfinite(hi)):
+        # aten: "range of [inf, inf] is not finite" — an infinite bound
+        # errors instead of reaching the degenerate expansion
+        return _raise("histc range not finite")
     if hi < lo:
         return _raise("histc range")
     if lo == hi:
@@ -1349,8 +1353,13 @@ def _histogram(a, bins=10, range=None, weight=None, density=False):
         if range is not None:
             lo, hi = float(range[0]), float(range[1])
         else:
-            lo = mx.min(mx.where(mx.isfinite(a), a, mx.array(np.inf, dtype=mx.float32)))
-            hi = mx.max(mx.where(mx.isfinite(a), a, mx.array(-np.inf, dtype=mx.float32)))
+            lo = float(mx.min(mx.where(mx.isfinite(a), a, mx.array(np.inf, dtype=mx.float32))))
+            hi = float(mx.max(mx.where(mx.isfinite(a), a, mx.array(-np.inf, dtype=mx.float32))))
+        if not (math.isfinite(lo) and math.isfinite(hi)):
+            # aten: "range of [inf, inf] is not finite" (the auto path
+            # already filtered non-finite values, so only an all-non-finite
+            # input or an explicit infinite range lands here)
+            return _raise("histogram range not finite")
         if hi < lo:
             return _raise("histogram range")
         if lo == hi:

@@ -2677,6 +2677,22 @@ class TestHistogramFamily(unittest.TestCase):
             torch.from_numpy(np.array(got_e.astype(mx.float32))), ref_e),
             (got_e, ref_e))
 
+    def test_infinite_range_raises(self):
+        """An infinite bound errors like aten ("range of [inf, inf] is
+        not finite") instead of reaching the degenerate expansion —
+        the deferral surfaces torch's own error."""
+        import mlx.core as mx
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        inf3 = mx.array(torch.full((3,), float("inf")).numpy())
+        with self.assertRaises(RuntimeError):
+            ATEN_TABLE["histc"](inf3, 4)
+        with self.assertRaises(RuntimeError):
+            ATEN_TABLE["histogram"](mx.array(torch.randn(3).numpy()), 4,
+                                    range=(float("inf"), float("inf")))
+
     @classmethod
     def setUpClass(cls):
         try:
