@@ -1,0 +1,129 @@
+"""Amazon Ergo adapter tests (CPU): logits against transformers ErgoForCausalLM on tiny random weights.
+
+fixtures/ergo/ergo_tiny_reference.json holds the fp32 logits transformers computes from the bf16-layout checkpoint of
+fixtures/ergo/weights.py (regenerate with fixtures/ergo/generate_fixture.py). The tests rebuild the same weights and load
+them through the class in the Ergo-bf16 layout and in the packed MXFP4 layout of Amazon-FMR/Ergo, then compare every
+position, one-shot and through the KV caches past the sliding window. It is not a model-quality test.
+"""
+
+import importlib
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "ergo"
+for path in (REPO / "serve", FIXTURES):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+
+mx = pytest.importorskip("mlx.core")
+pytest.importorskip("mlx_lm")
+
+import mlx_omarchy_ergo  # noqa: E402
+import weights  # noqa: E402
+
+REFERENCE = json.loads((FIXTURES / "ergo_tiny_reference.json").read_text())
+LOGITS = np.array(REFERENCE["logits"], dtype=np.float32)
+IDS = mx.array(REFERENCE["ids"])[None]
+MAX_ABS = 1e-4
+
+
+def _module():
+    mlx_omarchy_ergo.register()
+    return importlib.import_module(mlx_omarchy_ergo.MODEL_NAME)
+
+
+def _dense_model():
+    module = _module()
+    model = module.Model(module.ModelArgs.from_dict(weights.CONFIG))
+    dense, _, _ = weights.make_weights()
+    model.load_weights(list(model.sanitize({k: mx.array(v) for k, v in dense.items()}).items()), strict=True)
+    mx.eval(model.parameters())
+    return model
+
+
+def _incremental(model, prefill):
+    cache = model.make_cache()
+    out = [model(IDS[:, :prefill], cache=cache)[0]]
+    for t in range(prefill, IDS.shape[1]):
+        out.append(model(IDS[:, t : t + 1], cache=cache)[0])
+    return np.array(mx.concatenate(out, axis=0))
+
+
+class ErgoLogitsTests(unittest.TestCase):
+    def test_reference_inputs_match_the_weights(self):
+        self.assertEqual(REFERENCE["ids"], weights.make_weights()[2].tolist())
+
+    def test_one_shot_logits_match_transformers(self):
+        got = np.array(_dense_model()(IDS)[0])
+        np.testing.assert_allclose(got, LOGITS, atol=MAX_ABS, rtol=0)
+
+    def test_cached_decode_past_the_window_matches_transformers(self):
+        # 24 tokens against a window of 8: the sliding layers rotate their cache, the global layers keep everything.
+        model = _dense_model()
+        for prefill in (1, 5, 11):
+            np.testing.assert_allclose(_incremental(model, prefill), LOGITS, atol=MAX_ABS, rtol=0, err_msg=f"{prefill=}")
+
+    def _check_packed(self, state, quantization_config, mode, bits, f8_keys=()):
+        from mlx_lm.utils import load_model
+
+        _module()
+        with tempfile.TemporaryDirectory() as tmp:
+            weights.write_safetensors(f"{tmp}/model.safetensors", state, f8_keys)
+            Path(tmp, "config.json").write_text(json.dumps({**weights.CONFIG, "quantization_config": quantization_config}))
+            model, _ = load_model(Path(tmp))
+        fc1 = model.model.layers[1].mlp.switch_mlp.fc1
+        self.assertEqual((type(fc1).__name__, fc1.mode, fc1.bits, fc1.group_size), ("QuantizedSwitchLinear", mode, bits, 32))
+        self.assertEqual(model.model.layers[1].self_attn.qkv_proj.weight.dtype, mx.float32)
+        np.testing.assert_allclose(np.array(model(IDS)[0]), LOGITS, atol=MAX_ABS, rtol=0)
+        np.testing.assert_allclose(_incremental(model, 5), LOGITS, atol=MAX_ABS, rtol=0)
+
+    def test_mxfp4_checkpoint_loads_packed_and_matches(self):
+        _, mxfp4, _ = weights.make_weights()
+        self._check_packed(mxfp4, {"quant_method": "mxfp4"}, "mxfp4", 4)
+
+    def test_mxfp8_checkpoint_loads_packed_and_matches(self):
+        mxfp8 = weights.to_mxfp8(weights.make_weights()[1])
+        f8 = {k for k in mxfp8 if f"{k}_scale" in mxfp8}
+        config = {"quant_method": "mxfp8", "activation_scheme": "dynamic", "weight_block_size": [1, 32]}
+        self._check_packed(mxfp8, config, "mxfp8", 8, f8)
+
+    def test_sanitize_passes_converted_weights_through(self):
+        from mlx.utils import tree_flatten
+
+        model = _dense_model()
+        converted = dict(tree_flatten(model.parameters()))
+        self.assertEqual(model.sanitize(converted).keys(), converted.keys())
+
+    def test_pipeline_split_keeps_the_layer_numbers(self):
+        model = _dense_model()
+
+        class Group:
+            def rank(self):
+                return 0
+
+            def size(self):
+                return 2
+
+        model.model.pipeline(Group(), [3, 5])
+        self.assertEqual([model.args.is_sliding(i) for i in range(5, 8)], [layer.self_attn.is_sliding for layer in model.layers])
+        self.assertEqual(len(model.make_cache()), 3)
+        self.assertIsInstance(model.make_cache()[-1], importlib.import_module("mlx_lm.models.cache").KVCache)
+
+
+class RegistrationTests(unittest.TestCase):
+    def test_register_is_idempotent(self):
+        mlx_omarchy_ergo.register()
+        self.assertTrue(mlx_omarchy_ergo.is_registered())
+        self.assertFalse(mlx_omarchy_ergo.register())
+
+    def test_unknown_routing_is_refused(self):
+        module = _module()
+        with self.assertRaises(ValueError):
+            module.ModelArgs.from_dict({**weights.CONFIG, "moe_routing_method": "softmax_topk"})
