@@ -5353,6 +5353,10 @@ def _avg_pool_backward(gout, self, k, s, p, ceil_mode, count_include_pad,
     s = tuple(s) if isinstance(s, (list, tuple)) else (s,) * n
     p = tuple(p) if isinstance(p, (list, tuple)) else (p,) * n
     k = tuple(k)
+    if not s:
+        s = k
+    if not p:
+        p = (0,) * n
     nb = x.ndim - n
     ins = list(x.shape[nb:])
     out = list(g.shape[nb:])
@@ -5400,9 +5404,10 @@ def _max_pool_idx_backward(gout, self, indices, name):
     # backward: scatter grad into flat per-(N,C)-plane positions named by
     # indices; positions are unique so scatter-add never collides.
     x = _mx(self)
-    nsp = x.ndim - 2
+    nsp = 3 if "3d" in name else 2
+    nb = x.ndim - nsp
     hw = int(np.prod(x.shape[-nsp:]))
-    nc = x.shape[0] * x.shape[1]
+    nc = int(np.prod(x.shape[:nb]))
     g = _mx(gout).reshape(-1)
     idx = _mx(indices).reshape(-1)
     if idx.size % nc:
@@ -5501,6 +5506,7 @@ def _diagonal_backward(gout, input_sizes, offset, dim1, dim2):
     # forward sliced out (other dims keep their position; the diagonal
     # index runs over min(n1 - max(0,-offset), n2 - max(0,offset))).
     sizes = [int(s) for s in input_sizes]
+    dim1 %= len(sizes); dim2 %= len(sizes)
     g = np.array(_mx(gout))
     n1, n2 = sizes[dim1], sizes[dim2]
     i0, j0 = max(0, -offset), max(0, offset)
@@ -5525,8 +5531,9 @@ def _diagonal_backward(gout, input_sizes, offset, dim1, dim2):
 def _masked_scatter_backward(gout, mask, sizes):
     # aten fills the first count_true flat slots of the result with the
     # grad at the mask-true flat positions (order = flat mask order).
-    m = np.array(_mx(mask)).reshape(-1).astype(bool)
-    g = np.array(_mx(gout)).reshape(-1)
+    g = np.array(_mx(gout))
+    m = np.broadcast_to(np.array(_mx(mask)).astype(bool), g.shape).reshape(-1)
+    g = g.reshape(-1)
     out = np.zeros(int(np.prod(sizes)), np.float32)
     pos = np.flatnonzero(m)
     out[:pos.size] = g[pos]
@@ -5571,8 +5578,16 @@ def _upsample_nearest2d_backward(gout, output_size, input_size, scales_h=None,
     else:
         oh = int(np.floor(ih * float(scales_h)))
         ow = int(np.floor(iw * float(scales_w)))
-    hi = np.minimum((np.arange(oh) * ih // oh), ih - 1)
-    wi = np.minimum((np.arange(ow) * iw // ow), iw - 1)
+    if scales_h is not None:
+        hi = np.minimum(
+            (np.arange(oh) * (1.0 / float(scales_h))).astype(np.int64), ih - 1)
+    else:
+        hi = np.minimum((np.arange(oh) * ih // oh), ih - 1)
+    if scales_w is not None:
+        wi = np.minimum(
+            (np.arange(ow) * (1.0 / float(scales_w))).astype(np.int64), iw - 1)
+    else:
+        wi = np.minimum((np.arange(ow) * iw // ow), iw - 1)
     flat = np.broadcast_to(hi[:, None] * iw + wi[None, :], (oh, ow))
     out = np.zeros((n, c, ih, iw), np.float32)
     for b in range(n * c):

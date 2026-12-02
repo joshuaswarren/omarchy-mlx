@@ -3934,6 +3934,40 @@ class TestHistogramFamily(unittest.TestCase):
             m(g), m(mk), 2.0),
            aten.native_dropout_backward(g, mk, 2.0))
 
+        # Kilo round: empty stride defaults to kernel size
+        g = torch.randn(1, 1, 2, 2)
+        xs = torch.randn(1, 1, 4, 4)
+        ck("avg_empty_stride", ATEN_TABLE["avg_pool2d_backward"](
+            m(g), m(xs), [2, 2], [], [0, 0], False, True, None),
+           aten.avg_pool2d_backward(g, xs, [2, 2], [], [0, 0], False,
+                                    True, None))
+        # Kilo round: unbatched (C, H, W) max-pool backward
+        xu = torch.randn(3, 5, 6)
+        vu, iu = aten.max_pool2d_with_indices(xu, [2, 2], [2, 2], [0, 0],
+                                              [1, 1], False)
+        gu = torch.randn_like(vu)
+        ck("maxpool_unbatched", ATEN_TABLE["max_pool2d_with_indices_backward"](
+            m(gu), m(xu), [2, 2], [2, 2], [0, 0], [1, 1], False, m(iu)),
+           aten.max_pool2d_with_indices_backward(
+               gu, xu, [2, 2], [2, 2], [0, 0], [1, 1], False, iu))
+        # Kilo round: explicit scales use the reciprocal, not in/out
+        g = torch.randn(1, 1, 8, 8)
+        ck("nearest_bwd_scales", ATEN_TABLE["upsample_nearest2d_backward"](
+            m(g), [8, 8], [1, 1, 5, 5], 1.7, 1.7),
+           aten.upsample_nearest2d_backward(g, [8, 8], [1, 1, 5, 5],
+                                            1.7, 1.7))
+        # Kilo round: negative diag dims normalize
+        g = torch.randn(3, 2)
+        ck("diag_bwd_negdim", ATEN_TABLE["diagonal_backward"](
+            m(g), [3, 2, 2], 0, -2, -1),
+           aten.diagonal_backward(g, [3, 2, 2], 0, -2, -1))
+        # Kilo round: broadcast mask in masked_scatter_backward
+        mask = torch.tensor([[True, False, True, True]])
+        g = torch.arange(8., 0, -1).reshape(2, 4)
+        ck("msb_bcast", ATEN_TABLE["masked_scatter_backward"](
+            m(g), m(mask), [6]),
+           aten.masked_scatter_backward(g, mask, [6]))
+
         # convolution dispatcher: rank-select + transposed
         x = torch.randn(1, 2, 8); w = torch.randn(3, 2, 3)
         ck("conv1d", ATEN_TABLE["convolution"](
