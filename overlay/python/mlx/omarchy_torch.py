@@ -5261,12 +5261,12 @@ def _airy_ai(a):
         g = g + tg
     lo = 0.3550280539 * f - 0.2588194038 * g
     # x -> +inf: Ai ~ exp(-z)/(2 sqrt(pi) x^.25) sum (-1)^k u_k z^-k,
-    # z = (2/3) x^1.5, u_k = u_{k-1} (6k-5)(6k-3)(6k-1)/(216k)
+    # z = (2/3) x^1.5, u_k = u_{k-1} (6k-5)(6k-3)(6k-1)/(216k(2k-1))
     z = (2.0 / 3.0) * mx.power(a, 1.5)
     s, uk = mx.ones_like(a), 1.0
     for k in range(1, 5):
         uk = uk * (6.0 * k - 5.0) * (6.0 * k - 3.0) * (6.0 * k - 1.0) \
-            / (216.0 * k)
+            / (216.0 * k * (2.0 * k - 1.0))
         s = s + ((-1.0) ** k) * uk * mx.power(z, -k)
     hi = mx.exp(-z) / (2.0 * math.sqrt(math.pi) * mx.power(a, 0.25)) * s
     # x -> -inf: Ai ~ (sin(z) P - cos(z) Q) / (sqrt(pi) (-x)^.25),
@@ -5277,7 +5277,7 @@ def _airy_ai(a):
     pe, qe, uk = mx.ones_like(a), mx.zeros_like(a), 1.0
     for k in range(1, 9):
         uk = uk * (6.0 * k - 5.0) * (6.0 * k - 3.0) * (6.0 * k - 1.0) \
-            / (216.0 * k)
+            / (216.0 * k * (2.0 * k - 1.0))
         if k % 2 == 0:
             pe = pe + ((-1.0) ** (k // 2)) * uk * mx.power(zeta, -k)
         else:
