@@ -32,6 +32,7 @@
 // per-Dk-g or shorter inputs keep the existing routes.
 
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
@@ -113,7 +114,7 @@ void main() {
   // row (head, dv) in the f32 [B, Hv, Dv, Dk] row-contiguous state.
   uint state_base = head * Dv * DK + dv * DK + lane * SLICE;
   float st[SLICE];
-  for (uint i = 0u; i < SLICE; ++i) {
+  [[unroll]] for (uint i = 0u; i < SLICE; ++i) {
     st[i] = s_in.v[params.shape[1] + state_base + i];
   }
 
@@ -140,25 +141,25 @@ void main() {
     float v_row = bf16_load(v_buf.v[params.aux_size + act * Dv + dv]);
     float kp[SLICE];
     float qp[SLICE];
-    for (uint i = 0u; i < SLICE; ++i) {
+    [[unroll]] for (uint i = 0u; i < SLICE; ++i) {
       kp[i] = bf16_load(k_buf.v[params.rhs_offset + act * DK + kd + i]);
       qp[i] = bf16_load(q_buf.v[params.lhs_offset + act * DK + kd + i]);
     }
 
-    for (uint i = 0u; i < SLICE; ++i) {
+    [[unroll]] for (uint i = 0u; i < SLICE; ++i) {
       st[i] *= g;
     }
     float acc = 0.0f;
-    for (uint i = 0u; i < SLICE; ++i) {
+    [[unroll]] for (uint i = 0u; i < SLICE; ++i) {
       acc += st[i] * kp[i];
     }
     float kv = subgroupAdd(acc);
     float delta = (v_row - kv) * beta;
-    for (uint i = 0u; i < SLICE; ++i) {
+    [[unroll]] for (uint i = 0u; i < SLICE; ++i) {
       st[i] += kp[i] * delta;
     }
     acc = 0.0f;
-    for (uint i = 0u; i < SLICE; ++i) {
+    [[unroll]] for (uint i = 0u; i < SLICE; ++i) {
       acc += st[i] * qp[i];
     }
     // subgroupAdd must run with every lane active: reduce OUTSIDE the lane-0 branch.
@@ -169,7 +170,7 @@ void main() {
   }
 
   // Terminal state is hf (same layout the scan and decode kernels use).
-  for (uint i = 0u; i < SLICE; ++i) {
+  [[unroll]] for (uint i = 0u; i < SLICE; ++i) {
     s_out.v[params.shape[2] + state_base + i] = st[i];
   }
 }

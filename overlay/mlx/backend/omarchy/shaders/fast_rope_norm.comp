@@ -66,6 +66,7 @@
 // words with constant shifts and select chains for input, weight, and output.
 
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #ifdef APPLE_REDUCTION
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -359,7 +360,7 @@ void main() {
       v1 = rounded[d1];
     } else {
       float vals[2];
-      for (uint side = 0u; side < 2u; ++side) {
+      [[unroll]] for (uint side = 0u; side < 2u; ++side) {
         uint d = d0 + side;
         uint i = d % half_dims;
         float inv_freq = exp(-float(i) * params.beta);

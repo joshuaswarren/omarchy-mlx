@@ -27,6 +27,7 @@
 
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
 
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
@@ -116,6 +117,9 @@ const uint NSUB = NORM_WG / SIMD;
 // 256 * 8 = 2048, 256 * 10 = 2560 and 256 * 16 = 4096 take the register
 // path (16/20/32 per thread at NORM_WG=128).
 const uint MAX_READS = 4096u / NORM_WG;
+const uint N_READS_2048 = 2048u / NORM_WG;
+const uint N_READS_2560 = 2560u / NORM_WG;
+const uint N_READS_4096 = 4096u / NORM_WG;
 shared float s_partial[NSUB];
 
 // Element `index` of the weight row through the packed views; w_mode is the
@@ -174,41 +178,79 @@ void main() {
     }
     if (io_mode == 2u) {
       uint base = thread * n_reads;
-      for (uint k = 0u; k < n_reads / 8u; ++k) {
-        uvec4 w4 = input_vec.vec[(start + base) / 8u + k];
-        uint e = 8u * k;
-        reg_x[e + 0u] = load_pair_lo(w4.x);
-        reg_sq += reg_x[e + 0u] * reg_x[e + 0u];
-        reg_x[e + 1u] = load_pair_hi(w4.x);
-        reg_sq += reg_x[e + 1u] * reg_x[e + 1u];
-        reg_x[e + 2u] = load_pair_lo(w4.y);
-        reg_sq += reg_x[e + 2u] * reg_x[e + 2u];
-        reg_x[e + 3u] = load_pair_hi(w4.y);
-        reg_sq += reg_x[e + 3u] * reg_x[e + 3u];
-        reg_x[e + 4u] = load_pair_lo(w4.z);
-        reg_sq += reg_x[e + 4u] * reg_x[e + 4u];
-        reg_x[e + 5u] = load_pair_hi(w4.z);
-        reg_sq += reg_x[e + 5u] * reg_x[e + 5u];
-        reg_x[e + 6u] = load_pair_lo(w4.w);
-        reg_sq += reg_x[e + 6u] * reg_x[e + 6u];
-        reg_x[e + 7u] = load_pair_hi(w4.w);
-        reg_sq += reg_x[e + 7u] * reg_x[e + 7u];
+      // Constant-bound [[unroll]] over the admitted widths (2048/4096; 2560
+      // has n_reads%8 != 0 at WG=256 and WG=128) keeps reg_x in SSA registers
+      // with zero Function-storage spill.
+#define LOAD_VEC8_STEP(k_idx) \
+      { \
+        uvec4 w4 = input_vec.vec[(start + base) / 8u + (k_idx)]; \
+        uint e = 8u * (k_idx); \
+        reg_x[e + 0u] = load_pair_lo(w4.x); \
+        reg_sq += reg_x[e + 0u] * reg_x[e + 0u]; \
+        reg_x[e + 1u] = load_pair_hi(w4.x); \
+        reg_sq += reg_x[e + 1u] * reg_x[e + 1u]; \
+        reg_x[e + 2u] = load_pair_lo(w4.y); \
+        reg_sq += reg_x[e + 2u] * reg_x[e + 2u]; \
+        reg_x[e + 3u] = load_pair_hi(w4.y); \
+        reg_sq += reg_x[e + 3u] * reg_x[e + 3u]; \
+        reg_x[e + 4u] = load_pair_lo(w4.z); \
+        reg_sq += reg_x[e + 4u] * reg_x[e + 4u]; \
+        reg_x[e + 5u] = load_pair_hi(w4.z); \
+        reg_sq += reg_x[e + 5u] * reg_x[e + 5u]; \
+        reg_x[e + 6u] = load_pair_lo(w4.w); \
+        reg_sq += reg_x[e + 6u] * reg_x[e + 6u]; \
+        reg_x[e + 7u] = load_pair_hi(w4.w); \
+        reg_sq += reg_x[e + 7u] * reg_x[e + 7u]; \
       }
+      [[unroll]] for (uint k = 0u; k < N_READS_2048 / 8u; ++k) {
+        LOAD_VEC8_STEP(k)
+      }
+      if (n_reads == N_READS_4096) {
+        [[unroll]] for (uint k = N_READS_2048 / 8u; k < N_READS_4096 / 8u; ++k) {
+          LOAD_VEC8_STEP(k)
+        }
+      }
+#undef LOAD_VEC8_STEP
     } else if (io_mode == 1u) {
       uint base = thread * n_reads;
-      for (uint k = 0u; k < n_reads / 2u; ++k) {
-        uint wd = input_words.words[(start + base) / 2u + k];
-        uint e = 2u * k;
-        reg_x[e + 0u] = load_pair_lo(wd);
-        reg_sq += reg_x[e + 0u] * reg_x[e + 0u];
-        reg_x[e + 1u] = load_pair_hi(wd);
-        reg_sq += reg_x[e + 1u] * reg_x[e + 1u];
+#define LOAD_PAIR_STEP(k_idx) \
+      { \
+        uint wd = input_words.words[(start + base) / 2u + (k_idx)]; \
+        uint e = 2u * (k_idx); \
+        reg_x[e + 0u] = load_pair_lo(wd); \
+        reg_sq += reg_x[e + 0u] * reg_x[e + 0u]; \
+        reg_x[e + 1u] = load_pair_hi(wd); \
+        reg_sq += reg_x[e + 1u] * reg_x[e + 1u]; \
       }
+      [[unroll]] for (uint k = 0u; k < N_READS_2048 / 2u; ++k) {
+        LOAD_PAIR_STEP(k)
+      }
+      if (n_reads == N_READS_2560) {
+        [[unroll]] for (uint k = N_READS_2048 / 2u; k < N_READS_2560 / 2u; ++k) {
+          LOAD_PAIR_STEP(k)
+        }
+      } else if (n_reads == N_READS_4096) {
+        [[unroll]] for (uint k = N_READS_2048 / 2u; k < N_READS_4096 / 2u; ++k) {
+          LOAD_PAIR_STEP(k)
+        }
+      }
+#undef LOAD_PAIR_STEP
     } else if (reg_path) {
       uint base = thread * n_reads;
-      for (uint i = 0u; i < n_reads; ++i) {
+      [[unroll]] for (uint i = 0u; i < N_READS_2048; ++i) {
         reg_x[i] = LOAD_VALUE(input_data.values[start + base + i]);
         reg_sq += reg_x[i] * reg_x[i];
+      }
+      if (n_reads == N_READS_2560) {
+        [[unroll]] for (uint i = N_READS_2048; i < N_READS_2560; ++i) {
+          reg_x[i] = LOAD_VALUE(input_data.values[start + base + i]);
+          reg_sq += reg_x[i] * reg_x[i];
+        }
+      } else if (n_reads == N_READS_4096) {
+        [[unroll]] for (uint i = N_READS_2048; i < N_READS_4096; ++i) {
+          reg_x[i] = LOAD_VALUE(input_data.values[start + base + i]);
+          reg_sq += reg_x[i] * reg_x[i];
+        }
       }
     } else {
       for (uint index = thread; index < row_length; index += NORM_WG) {
@@ -237,113 +279,151 @@ void main() {
     uint obase = params.output_offset + row * row_length;
     if (io_mode == 2u) {
       uint base = thread * n_reads;
-      for (uint k = 0u; k < n_reads / 8u; ++k) {
-        uint e = 8u * k;
-        uvec4 pk;
-        {
-          uint index = base + e + 0u;
-          float weight =
-              (params.lhs_size == 1u)
-                  ? LOAD_VALUE(weight_data.values[params.rhs_offset])
-                  : weight_at(index, w_mode);
-          precise float norm_weight = norm * weight;
-          precise float result = reg_x[e + 0u] * norm_weight;
-          index = base + e + 1u;
-          weight =
-              (params.lhs_size == 1u)
-                  ? LOAD_VALUE(weight_data.values[params.rhs_offset])
-                  : weight_at(index, w_mode);
-          precise float norm_weight_b = norm * weight;
-          precise float result_b = reg_x[e + 1u] * norm_weight_b;
-          pk.x = pack_pair(result, result_b);
-        }
-        {
-          uint index = base + e + 2u;
-          float weight =
-              (params.lhs_size == 1u)
-                  ? LOAD_VALUE(weight_data.values[params.rhs_offset])
-                  : weight_at(index, w_mode);
-          precise float norm_weight = norm * weight;
-          precise float result = reg_x[e + 2u] * norm_weight;
-          index = base + e + 3u;
-          weight =
-              (params.lhs_size == 1u)
-                  ? LOAD_VALUE(weight_data.values[params.rhs_offset])
-                  : weight_at(index, w_mode);
-          precise float norm_weight_b = norm * weight;
-          precise float result_b = reg_x[e + 3u] * norm_weight_b;
-          pk.y = pack_pair(result, result_b);
-        }
-        {
-          uint index = base + e + 4u;
-          float weight =
-              (params.lhs_size == 1u)
-                  ? LOAD_VALUE(weight_data.values[params.rhs_offset])
-                  : weight_at(index, w_mode);
-          precise float norm_weight = norm * weight;
-          precise float result = reg_x[e + 4u] * norm_weight;
-          index = base + e + 5u;
-          weight =
-              (params.lhs_size == 1u)
-                  ? LOAD_VALUE(weight_data.values[params.rhs_offset])
-                  : weight_at(index, w_mode);
-          precise float norm_weight_b = norm * weight;
-          precise float result_b = reg_x[e + 5u] * norm_weight_b;
-          pk.z = pack_pair(result, result_b);
-        }
-        {
-          uint index = base + e + 6u;
-          float weight =
-              (params.lhs_size == 1u)
-                  ? LOAD_VALUE(weight_data.values[params.rhs_offset])
-                  : weight_at(index, w_mode);
-          precise float norm_weight = norm * weight;
-          precise float result = reg_x[e + 6u] * norm_weight;
-          index = base + e + 7u;
-          weight =
-              (params.lhs_size == 1u)
-                  ? LOAD_VALUE(weight_data.values[params.rhs_offset])
-                  : weight_at(index, w_mode);
-          precise float norm_weight_b = norm * weight;
-          precise float result_b = reg_x[e + 7u] * norm_weight_b;
-          pk.w = pack_pair(result, result_b);
-        }
-        output_vec.vec[(obase + base) / 8u + k] = pk;
+#define STORE_VEC8_STEP(k_idx) \
+      { \
+        uint e = 8u * (k_idx); \
+        uvec4 pk; \
+        { \
+          uint index = base + e + 0u; \
+          float weight = \
+              (params.lhs_size == 1u) \
+                  ? LOAD_VALUE(weight_data.values[params.rhs_offset]) \
+                  : weight_at(index, w_mode); \
+          precise float norm_weight = norm * weight; \
+          precise float result = reg_x[e + 0u] * norm_weight; \
+          index = base + e + 1u; \
+          weight = \
+              (params.lhs_size == 1u) \
+                  ? LOAD_VALUE(weight_data.values[params.rhs_offset]) \
+                  : weight_at(index, w_mode); \
+          precise float norm_weight_b = norm * weight; \
+          precise float result_b = reg_x[e + 1u] * norm_weight_b; \
+          pk.x = pack_pair(result, result_b); \
+        } \
+        { \
+          uint index = base + e + 2u; \
+          float weight = \
+              (params.lhs_size == 1u) \
+                  ? LOAD_VALUE(weight_data.values[params.rhs_offset]) \
+                  : weight_at(index, w_mode); \
+          precise float norm_weight = norm * weight; \
+          precise float result = reg_x[e + 2u] * norm_weight; \
+          index = base + e + 3u; \
+          weight = \
+              (params.lhs_size == 1u) \
+                  ? LOAD_VALUE(weight_data.values[params.rhs_offset]) \
+                  : weight_at(index, w_mode); \
+          precise float norm_weight_b = norm * weight; \
+          precise float result_b = reg_x[e + 3u] * norm_weight_b; \
+          pk.y = pack_pair(result, result_b); \
+        } \
+        { \
+          uint index = base + e + 4u; \
+          float weight = \
+              (params.lhs_size == 1u) \
+                  ? LOAD_VALUE(weight_data.values[params.rhs_offset]) \
+                  : weight_at(index, w_mode); \
+          precise float norm_weight = norm * weight; \
+          precise float result = reg_x[e + 4u] * norm_weight; \
+          index = base + e + 5u; \
+          weight = \
+              (params.lhs_size == 1u) \
+                  ? LOAD_VALUE(weight_data.values[params.rhs_offset]) \
+                  : weight_at(index, w_mode); \
+          precise float norm_weight_b = norm * weight; \
+          precise float result_b = reg_x[e + 5u] * norm_weight_b; \
+          pk.z = pack_pair(result, result_b); \
+        } \
+        { \
+          uint index = base + e + 6u; \
+          float weight = \
+              (params.lhs_size == 1u) \
+                  ? LOAD_VALUE(weight_data.values[params.rhs_offset]) \
+                  : weight_at(index, w_mode); \
+          precise float norm_weight = norm * weight; \
+          precise float result = reg_x[e + 6u] * norm_weight; \
+          index = base + e + 7u; \
+          weight = \
+              (params.lhs_size == 1u) \
+                  ? LOAD_VALUE(weight_data.values[params.rhs_offset]) \
+                  : weight_at(index, w_mode); \
+          precise float norm_weight_b = norm * weight; \
+          precise float result_b = reg_x[e + 7u] * norm_weight_b; \
+          pk.w = pack_pair(result, result_b); \
+        } \
+        output_vec.vec[(obase + base) / 8u + (k_idx)] = pk; \
       }
+      [[unroll]] for (uint k = 0u; k < N_READS_2048 / 8u; ++k) {
+        STORE_VEC8_STEP(k)
+      }
+      if (n_reads == N_READS_4096) {
+        [[unroll]] for (uint k = N_READS_2048 / 8u; k < N_READS_4096 / 8u; ++k) {
+          STORE_VEC8_STEP(k)
+        }
+      }
+#undef STORE_VEC8_STEP
     } else if (io_mode == 1u) {
       uint base = thread * n_reads;
-      for (uint k = 0u; k < n_reads / 2u; ++k) {
-        uint e = 2u * k;
-        uint index = base + e + 0u;
-        float weight =
-            (params.lhs_size == 1u)
-                ? LOAD_VALUE(weight_data.values[params.rhs_offset])
-                : weight_at(index, w_mode);
-        precise float norm_weight = norm * weight;
-        precise float result = reg_x[e + 0u] * norm_weight;
-        index = base + e + 1u;
-        weight =
-            (params.lhs_size == 1u)
-                ? LOAD_VALUE(weight_data.values[params.rhs_offset])
-                : weight_at(index, w_mode);
-        precise float norm_weight_b = norm * weight;
-        precise float result_b = reg_x[e + 1u] * norm_weight_b;
-        output_words.words[(obase + base) / 2u + k] =
-            pack_pair(result, result_b);
+#define STORE_PAIR_STEP(k_idx) \
+      { \
+        uint e = 2u * (k_idx); \
+        uint index = base + e + 0u; \
+        float weight = \
+            (params.lhs_size == 1u) \
+                ? LOAD_VALUE(weight_data.values[params.rhs_offset]) \
+                : weight_at(index, w_mode); \
+        precise float norm_weight = norm * weight; \
+        precise float result = reg_x[e + 0u] * norm_weight; \
+        index = base + e + 1u; \
+        weight = \
+            (params.lhs_size == 1u) \
+                ? LOAD_VALUE(weight_data.values[params.rhs_offset]) \
+                : weight_at(index, w_mode); \
+        precise float norm_weight_b = norm * weight; \
+        precise float result_b = reg_x[e + 1u] * norm_weight_b; \
+        output_words.words[(obase + base) / 2u + (k_idx)] = \
+            pack_pair(result, result_b); \
       }
+      [[unroll]] for (uint k = 0u; k < N_READS_2048 / 2u; ++k) {
+        STORE_PAIR_STEP(k)
+      }
+      if (n_reads == N_READS_2560) {
+        [[unroll]] for (uint k = N_READS_2048 / 2u; k < N_READS_2560 / 2u; ++k) {
+          STORE_PAIR_STEP(k)
+        }
+      } else if (n_reads == N_READS_4096) {
+        [[unroll]] for (uint k = N_READS_2048 / 2u; k < N_READS_4096 / 2u; ++k) {
+          STORE_PAIR_STEP(k)
+        }
+      }
+#undef STORE_PAIR_STEP
     } else if (reg_path) {
       uint base = thread * n_reads;
-      for (uint i = 0u; i < n_reads; ++i) {
-        uint index = base + i;
-        float weight =
-            (params.lhs_size == 1u)
-                ? LOAD_VALUE(weight_data.values[params.rhs_offset])
-                : LOAD_VALUE(weight_data.values[params.rhs_offset + index]);
-        precise float norm_weight = norm * weight;
-        precise float result = reg_x[i] * norm_weight;
-        output_data.values[params.output_offset + row * row_length + index] =
-            STORE_VALUE(result);
+#define STORE_SCALAR_STEP(i_idx) \
+      { \
+        uint index = base + (i_idx); \
+        float weight = \
+            (params.lhs_size == 1u) \
+                ? LOAD_VALUE(weight_data.values[params.rhs_offset]) \
+                : LOAD_VALUE(weight_data.values[params.rhs_offset + index]); \
+        precise float norm_weight = norm * weight; \
+        precise float result = reg_x[(i_idx)] * norm_weight; \
+        output_data.values[params.output_offset + row * row_length + index] = \
+            STORE_VALUE(result); \
       }
+      [[unroll]] for (uint i = 0u; i < N_READS_2048; ++i) {
+        STORE_SCALAR_STEP(i)
+      }
+      if (n_reads == N_READS_2560) {
+        [[unroll]] for (uint i = N_READS_2048; i < N_READS_2560; ++i) {
+          STORE_SCALAR_STEP(i)
+        }
+      } else if (n_reads == N_READS_4096) {
+        [[unroll]] for (uint i = N_READS_2048; i < N_READS_4096; ++i) {
+          STORE_SCALAR_STEP(i)
+        }
+      }
+#undef STORE_SCALAR_STEP
     } else {
       for (uint index = thread; index < row_length; index += NORM_WG) {
         float value = LOAD_VALUE(input_data.values[start + index]);

@@ -25,6 +25,7 @@
 
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
 
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
@@ -102,7 +103,7 @@ void main() {
     bool reg_path = (row_length == 2048u || row_length == 2560u || row_length == 4096u);
     if (reg_path) {
       uint base = thread * n_reads;
-      for (uint i = 0u; i < 8u; ++i) {
+      [[unroll]] for (uint i = 0u; i < 8u; ++i) {
         uint index = base + i;
         precise float sum = LOAD_VALUE(input_data.values[x_start + index]) +
                             LOAD_VALUE(residual_data.values[r_start + index]);
@@ -112,7 +113,7 @@ void main() {
         res_out_data.values[res_start + index] = STORE_VALUE(sum);
       }
       if (n_reads == 10u) {
-        for (uint i = 8u; i < 10u; ++i) {
+        [[unroll]] for (uint i = 8u; i < 10u; ++i) {
           uint index = base + i;
           precise float sum = LOAD_VALUE(input_data.values[x_start + index]) +
                               LOAD_VALUE(residual_data.values[r_start + index]);
@@ -122,7 +123,7 @@ void main() {
           res_out_data.values[res_start + index] = STORE_VALUE(sum);
         }
       } else if (n_reads == 16u) {
-        for (uint i = 8u; i < 16u; ++i) {
+        [[unroll]] for (uint i = 8u; i < 16u; ++i) {
           uint index = base + i;
           precise float sum = LOAD_VALUE(input_data.values[x_start + index]) +
                               LOAD_VALUE(residual_data.values[r_start + index]);
@@ -161,7 +162,7 @@ void main() {
 
     if (reg_path) {
       uint base = thread * n_reads;
-      for (uint i = 0u; i < 8u; ++i) {
+      [[unroll]] for (uint i = 0u; i < 8u; ++i) {
         uint index = base + i;
         float weight =
             (params.lhs_size == 1u)
@@ -173,7 +174,7 @@ void main() {
             STORE_VALUE(result);
       }
       if (n_reads == 10u) {
-        for (uint i = 8u; i < 10u; ++i) {
+        [[unroll]] for (uint i = 8u; i < 10u; ++i) {
           uint index = base + i;
           float weight =
               (params.lhs_size == 1u)
@@ -185,7 +186,7 @@ void main() {
               STORE_VALUE(result);
         }
       } else if (n_reads == 16u) {
-        for (uint i = 8u; i < 16u; ++i) {
+        [[unroll]] for (uint i = 8u; i < 16u; ++i) {
           uint index = base + i;
           float weight =
               (params.lhs_size == 1u)
