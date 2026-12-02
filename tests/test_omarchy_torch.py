@@ -5360,6 +5360,12 @@ class TestHistogramFamily(unittest.TestCase):
         conj_physical/angle/polar/view_as_real/view_as_complex — parity
         vs torch, including the non-complex edge cases (real identity,
         imag deferral, angle 0/pi, view_as_complex shape gate)."""
+
+    def test_loss_backwards_extras_parity(self):
+        """PT-AL-aj: the loss backward ops (nll/nll2d/mse/huber/
+        smooth_l1/soft_margin/bce), nll_loss_nd, multilabel margin
+        forward, embedding_dense_backward, and ctc_loss — parity vs
+        torch.ops.aten."""
         import mlx.core as mx
         import numpy as np
         import torch
@@ -5739,6 +5745,12 @@ class TestHistogramFamily(unittest.TestCase):
         import torch
 
         from mlx.omarchy_torch import ATEN_TABLE
+        torch.manual_seed(0)
+        aten = torch.ops.aten
+
+        def to_mx(t):
+            return mx.array(t.numpy())
+
 
         def to_t(v):
             return torch.from_numpy(np.array(v))
@@ -5877,7 +5889,136 @@ class TestHistogramFamily(unittest.TestCase):
         self.assertRaises(Exception, ATEN_TABLE["as_strided_scatter"],
                           mx.zeros((4, 5)), mx.ones((2, 3, 1)),
                           (2, 3), (5, 1), 6)
+        def ck(name, got, ref, tol=1e-5):
+            self.assertTrue(torch.allclose(to_t(got), ref, atol=tol,
+                                           equal_nan=True),
+                            (name, got, ref))
 
+        # nll_loss_backward (2-D) — all reductions, weight + ignore_index
+        x = torch.randn(4, 6); t = torch.tensor([1, 3, 0, 5])
+        w = torch.rand(6)
+        out, tw = aten.nll_loss_forward.default(x, t, w, 1, -100)
+        for red in (0, 1, 2):
+            go = torch.randn(4) if red == 0 else torch.tensor(1.3)
+            ck("nll_bwd", ATEN_TABLE["nll_loss_backward"](
+                to_mx(go), to_mx(x), to_mx(t), to_mx(w), red, -100,
+                to_mx(tw)),
+               aten.nll_loss_backward.default(go, x, t, w, red, -100, tw))
+        # nll_loss2d_backward (4-D spatial) + ignore_index
+        x2 = torch.randn(2, 4, 3, 5)
+        t2 = torch.randint(0, 4, (2, 3, 5)); w2 = torch.rand(4)
+        _, tw2 = aten.nll_loss2d_forward.default(x2, t2, w2, 1, -100)
+        for red in (0, 1, 2):
+            go = torch.randn(2, 3, 5) if red == 0 else torch.tensor(1.3)
+            ck("nll2d_bwd", ATEN_TABLE["nll_loss2d_backward"](
+                to_mx(go), to_mx(x2), to_mx(t2), to_mx(w2), red, -100,
+                to_mx(tw2)),
+               aten.nll_loss2d_backward.default(go, x2, t2, w2, red,
+                                                -100, tw2))
+        t2i = t2.clone(); t2i[0, 0, 0] = -100
+        _, tw2i = aten.nll_loss2d_forward.default(x2, t2i, w2, 1, -100)
+        ck("nll2d_ign", ATEN_TABLE["nll_loss2d_backward"](
+            to_mx(torch.tensor(1.3)), to_mx(x2), to_mx(t2i), to_mx(w2),
+            1, -100, to_mx(tw2i)),
+           aten.nll_loss2d_backward.default(torch.tensor(1.3), x2, t2i,
+                                            w2, 1, -100, tw2i))
+        # nll_loss_nd forward — reductions, weight, no-weight, ignore
+        x4 = torch.randn(2, 5, 3, 3)
+        t4 = torch.randint(0, 5, (2, 3, 3)); w4 = torch.rand(5)
+        for red in (0, 1, 2):
+            ck("nll_nd", ATEN_TABLE["nll_loss_nd"](
+                to_mx(x4), to_mx(t4), to_mx(w4), red, -100),
+               aten.nll_loss_nd.default(x4, t4, w4, red, -100))
+        t4i = t4.clone(); t4i[0, 0, 0] = -100
+        ck("nll_nd_ign", ATEN_TABLE["nll_loss_nd"](
+            to_mx(x4), to_mx(t4i), to_mx(w4), 1, -100),
+           aten.nll_loss_nd.default(x4, t4i, w4, 1, -100))
+        ck("nll_nd_nw", ATEN_TABLE["nll_loss_nd"](
+            to_mx(x4), to_mx(t4), None, 2, -100),
+           aten.nll_loss_nd.default(x4, t4, None, 2, -100))
+        # elementwise backwards
+        xm = torch.randn(3, 4); ym = torch.randn(3, 4)
+        ts = (torch.randint(0, 2, (3, 4)).float() * 2 - 1)
+        for red in (0, 1, 2):
+            go = torch.randn(3, 4) if red == 0 else torch.tensor(0.7)
+            ck("mse", ATEN_TABLE["mse_loss_backward"](
+                to_mx(go), to_mx(xm), to_mx(ym), red),
+               aten.mse_loss_backward.default(go, xm, ym, red))
+            ck("huber", ATEN_TABLE["huber_loss_backward"](
+                to_mx(go), to_mx(xm), to_mx(ym), red, 0.8),
+               aten.huber_loss_backward.default(go, xm, ym, red, 0.8))
+            ck("sl1", ATEN_TABLE["smooth_l1_loss_backward"](
+                to_mx(go), to_mx(xm), to_mx(ym), red, 0.5),
+               aten.smooth_l1_loss_backward.default(go, xm, ym, red, 0.5))
+            ck("sm", ATEN_TABLE["soft_margin_loss_backward"](
+                to_mx(go), to_mx(xm), to_mx(ts), red),
+               aten.soft_margin_loss_backward.default(go, xm, ts, red))
+        xb = torch.rand(3, 4).clamp(0.05, 0.95)
+        yb = torch.rand(3, 4); wb = torch.rand(3, 4)
+        for red in (0, 1, 2):
+            go = torch.randn(3, 4) if red == 0 else torch.tensor(0.7)
+            ck("bce", ATEN_TABLE["binary_cross_entropy_backward"](
+                to_mx(go), to_mx(xb), to_mx(yb), to_mx(wb), red),
+               aten.binary_cross_entropy_backward.default(go, xb, yb,
+                                                          wb, red))
+        ck("bce_nw", ATEN_TABLE["binary_cross_entropy_backward"](
+            to_mx(torch.tensor(0.7)), to_mx(xb), to_mx(yb), None, 1),
+           aten.binary_cross_entropy_backward.default(
+               torch.tensor(0.7), xb, yb, None, 1))
+        # multilabel_margin_loss_forward — (N,C), (C,), all reductions
+        x2m = torch.randn(2, 5)
+        t2m = torch.tensor([[0, 1, -1, -1, -1], [2, 4, -1, -1, -1]])
+        for red in (0, 1, 2):
+            o, ist = ATEN_TABLE["multilabel_margin_loss_forward"](
+                to_mx(x2m), to_mx(t2m), red)
+            o_, ist_ = aten.multilabel_margin_loss_forward.default(
+                x2m, t2m, red)
+            ck("mlml", o, o_); ck("mlml_ist", ist, ist_)
+        x1m = torch.randn(5); t1m = torch.tensor([0, 2, -1, -1, -1])
+        o, ist = ATEN_TABLE["multilabel_margin_loss_forward"](
+            to_mx(x1m), to_mx(t1m), 0)
+        o_, ist_ = aten.multilabel_margin_loss_forward.default(x1m, t1m, 0)
+        ck("mlml1d", o, o_); ck("mlml1d_ist", ist, ist_)
+        # embedding_dense_backward — freq scaling and padding_idx
+        go = torch.randn(4, 3); idx = torch.tensor([1, 2, 1, 3])
+        for sf in (False, True):
+            for pad in (-1, 1):
+                ck("edb", ATEN_TABLE["embedding_dense_backward"](
+                    to_mx(go), to_mx(idx), 5, pad, sf),
+                   aten.embedding_dense_backward.default(
+                       go, idx, 5, pad, sf))
+        # ctc_loss — both overload arg shapes, reductions, zero_infinity,
+        # empty target, repeated labels, nonzero blank
+        lp = torch.nn.functional.log_softmax(torch.randn(8, 2, 5), dim=-1)
+        tg = torch.tensor([[1, 2, 0], [3, 0, 0]])
+        il = torch.tensor([8, 5]); tl = torch.tensor([2, 1])
+        for red in (0, 1, 2):
+            ck("ctc", ATEN_TABLE["ctc_loss"](
+                to_mx(lp), to_mx(tg), to_mx(il), to_mx(tl), 0, red, False),
+               aten.ctc_loss.Tensor(lp, tg, il, tl, 0, red, False), 1e-4)
+        ck("ctc_zinf", ATEN_TABLE["ctc_loss"](
+            to_mx(lp), to_mx(tg), to_mx(il), to_mx(tl), 0, 0, True),
+           aten.ctc_loss.Tensor(lp, tg, il, tl, 0, 0, True), 1e-4)
+        ck("ctc_flat", ATEN_TABLE["ctc_loss"](
+            to_mx(lp), to_mx(torch.tensor([1, 2, 3])),
+            to_mx(il), to_mx(tl), 0, 0, False),
+           aten.ctc_loss.Tensor(lp, torch.tensor([1, 2, 3]), il, tl, 0, 0,
+                                False), 1e-4)
+        ck("ctc_ilist", ATEN_TABLE["ctc_loss"](
+            to_mx(lp), to_mx(tg), [8, 5], [2, 1], 0, 0, False),
+           aten.ctc_loss.IntList(lp, tg, [8, 5], [2, 1], 0, 0, False),
+           1e-4)
+        tl0 = torch.tensor([2, 0])
+        ck("ctc_s0", ATEN_TABLE["ctc_loss"](
+            to_mx(lp), to_mx(tg), to_mx(il), to_mx(tl0), 0, 0, False),
+           aten.ctc_loss.Tensor(lp, tg, il, tl0, 0, 0, False), 1e-4)
+        tgr = torch.tensor([[1, 1, 0], [3, 0, 0]]); tlr = torch.tensor([2, 1])
+        ck("ctc_dup", ATEN_TABLE["ctc_loss"](
+            to_mx(lp), to_mx(tgr), to_mx(il), to_mx(tlr), 0, 0, False),
+           aten.ctc_loss.Tensor(lp, tgr, il, tlr, 0, 0, False), 1e-4)
+        ck("ctc_blank", ATEN_TABLE["ctc_loss"](
+            to_mx(lp), to_mx(tg), to_mx(il), to_mx(tl), 4, 0, False),
+           aten.ctc_loss.Tensor(lp, tg, il, tl, 4, 0, False), 1e-4)
 
 
 
