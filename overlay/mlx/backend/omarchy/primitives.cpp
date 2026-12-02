@@ -17917,12 +17917,47 @@ void QuantizeInt8Act::eval_gpu(
   const uint32_t k_dim = checked_u32(static_cast<uint64_t>(xd.shape(-1)), tag, out_q);
   const uint32_t rows = checked_u32(static_cast<uint64_t>(xd.size()) / k_dim, tag, out_q);
   const uint32_t grp = checked_u32(static_cast<uint64_t>(group()), tag, out_q);
-  const uint32_t groups_per_row = k_dim / grp;
-  const uint32_t total_groups = checked_u32(
-      static_cast<uint64_t>(rows) * groups_per_row, tag, out_q);
   if (out_q.offset() % 4 != 0) {
     omarchy::unsupported(tag + " int8 word alignment", out_q);
   }
+  std::array<omarchy::ComputeBinding, 3> bindings{
+      binding(xd), binding(out_q), binding(out_scale)};
+  const int hblk = hadamard_block();
+  if (hblk > 0) {
+    const uint32_t blk = checked_u32(static_cast<uint64_t>(hblk), tag, out_q);
+    const uint32_t blocks_per_row = k_dim / blk;
+    const uint32_t total_blocks = checked_u32(
+        static_cast<uint64_t>(rows) * blocks_per_row, tag, out_q);
+    omarchy::ComputeParams params;
+    params.count = total_blocks;
+    params.reduce_size = grp;
+    params.aux_size = blk;
+    params.lhs_offset = checked_item_offset(xd, xd.size(), tag, out_q);
+    params.output_offset = checked_item_offset(out_q, out_q.size(), tag, out_q);
+    params.aux_offset = checked_item_offset(out_scale, out_scale.size(), tag, out_scale);
+    params.matrix_m = rows;
+    params.matrix_n = blocks_per_row;
+    params.matrix_k = k_dim;
+    params.flags = hadamard_signs() ? 1u : 0u;
+    params.alpha = 1.0f / std::sqrt(static_cast<float>(blk));
+    omarchy::ComputeKernel kernel = omarchy::ComputeKernel::QuantizeInt8ActRhtF32Op;
+    if (xd.dtype() == float16) {
+      kernel = omarchy::ComputeKernel::QuantizeInt8ActRhtF16Op;
+    } else if (xd.dtype() == bfloat16) {
+      kernel = omarchy::ComputeKernel::QuantizeInt8ActRhtBF16Op;
+    }
+    encoder.dispatch_compute(
+        kernel,
+        bindings,
+        params,
+        std::min(total_blocks, omarchy::kMaxComputeGroupCountX),
+        1u,
+        1u);
+    return;
+  }
+  const uint32_t groups_per_row = k_dim / grp;
+  const uint32_t total_groups = checked_u32(
+      static_cast<uint64_t>(rows) * groups_per_row, tag, out_q);
   omarchy::ComputeParams params;
   params.count = total_groups;
   params.reduce_size = grp;
@@ -17932,8 +17967,6 @@ void QuantizeInt8Act::eval_gpu(
   params.matrix_m = rows;
   params.matrix_n = groups_per_row;
   params.matrix_k = k_dim;
-  std::array<omarchy::ComputeBinding, 3> bindings{
-      binding(xd), binding(out_q), binding(out_scale)};
   omarchy::ComputeKernel kernel = omarchy::ComputeKernel::QuantizeInt8ActF32Op;
   if (xd.dtype() == float16) {
     kernel = omarchy::ComputeKernel::QuantizeInt8ActF16Op;

@@ -1,0 +1,219 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused single-pass online block-Hadamard (with optional deterministic
+// Rademacher sign flips) + symmetric-int8 activation quantization
+// (fast::QuantizeInt8Act when hadamard_block > 0).
+//
+// Reads x [rows, K] (bf16, f16, or f32) once into fp32 shared memory, applies
+// optional deterministic SplitMix32 Rademacher signs s[k] in {-1, +1}, runs an
+// orthonormal in-place Walsh-Hadamard transform over each power-of-2 block B
+// (64 <= B <= 4096, K % B == 0), then quantizes each sub-group of size `group`
+// (group % 4 == 0, B % group == 0) directly from shared memory to packed int8
+// x_q [rows, K] and float32 x_scale [rows, K / group].
+//
+// Zero intermediate global-memory buffers, zero intermediate bf16/f16 rounding,
+// zero subgroup-size assumptions, zero 8-bit storage extension required.
+
+#version 460
+#if defined(USE_FP16) || defined(USE_BF16)
+#extension GL_EXT_shader_16bit_storage : require
+#endif
+#if defined(USE_FP16)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define IN_TYPE float16_t
+#define LOAD_IN(v) float(v)
+#elif defined(USE_BF16)
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define IN_TYPE uint16_t
+#define LOAD_IN(v) uintBitsToFloat(uint(v) << 16u)
+#else
+#define IN_TYPE float
+#define LOAD_IN(v) (v)
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InX {
+  IN_TYPE values[];
+} in_x;
+layout(set = 0, binding = 1, std430) writeonly buffer OutQ {
+  uint words[];
+} out_q;
+layout(set = 0, binding = 2, std430) writeonly buffer OutScale {
+  float values[];
+} out_scale;
+
+layout(push_constant) uniform Params {
+  uint count;          // total_blocks = rows * (K / B)
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;    // group size (divides B, multiple of 4)
+  uint output_size;
+  uint lhs_offset;     // in_x element offset
+  uint rhs_offset;
+  uint output_offset;  // out_q byte offset (multiple of 4)
+  uint aux_size;       // hadamard block size B (power of 2, 64..4096)
+  uint aux_offset;     // out_scale element offset
+  uint matrix_m;       // rows
+  uint matrix_n;       // blocks_per_row = K / B
+  uint matrix_k;       // K
+  uint flags;          // bit 0: apply deterministic Rademacher sign flips
+  float alpha;         // 1.0 / sqrt(float(B))
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+shared float s_buf[4096];
+shared float s_max[256];
+
+uint rademacher_bit(uint k) {
+  uint h = k * 0x9E3779B1u;
+  h ^= h >> 16u;
+  h *= 0x85EBCA6Bu;
+  h ^= h >> 13u;
+  return h & 1u;
+}
+
+void main() {
+  const uint tid = gl_LocalInvocationID.x;
+  const uint B = params.aux_size;
+  const uint half_b = B >> 1u;
+  const uint group = params.reduce_size;
+  const uint sub_groups = B / group;
+  const uint group_words = group >> 2u;
+  const uint block_words = B >> 2u;
+  const uint blocks_per_row = params.matrix_n;
+  const uint total_blocks = params.count;
+  const uint q_word_base = params.output_offset >> 2u;
+  const bool use_signs = (params.flags & 1u) != 0u;
+  const float inv_sqrt_b = params.alpha;
+
+  for (uint bid = gl_WorkGroupID.x; bid < total_blocks; bid += gl_NumWorkGroups.x) {
+    const uint blk = bid % blocks_per_row;
+    const uint col_base = blk * B;
+    const uint elem_base = params.lhs_offset + bid * B;
+
+    // 1. Coalesced single load into fp32 shared memory + optional Rademacher signs.
+    for (uint i = tid; i < B; i += 256u) {
+      float v = LOAD_IN(in_x.values[elem_base + i]);
+      if (use_signs && rademacher_bit(col_base + i) != 0u) {
+        v = -v;
+      }
+      s_buf[i] = v;
+    }
+    barrier();
+
+    // 2. Orthonormal in-place Walsh-Hadamard transform in fp32 shared memory.
+    for (uint stride = 1u; stride < B; stride <<= 1u) {
+      const bool last_stage = (stride == half_b);
+      for (uint pair = tid; pair < half_b; pair += 256u) {
+        const uint k = pair & (stride - 1u);
+        const uint j = ((pair - k) << 1u) + k;
+        const float a = s_buf[j];
+        const float b = s_buf[j + stride];
+        float sum = a + b;
+        float diff = a - b;
+        if (last_stage) {
+          sum *= inv_sqrt_b;
+          diff *= inv_sqrt_b;
+        }
+        s_buf[j] = sum;
+        s_buf[j + stride] = diff;
+      }
+      barrier();
+    }
+
+    // 3. Symmetric-int8 quantization directly out of s_buf.
+    const uint base_gid = bid * sub_groups;
+    const uint base_word = q_word_base + bid * block_words;
+
+    if (sub_groups <= 256u) {
+      // Every divisor of power-of-2 B is a power of 2, so threads_per_sg divides 256.
+      const uint threads_per_sg = 256u / sub_groups;
+      const uint sg = tid / threads_per_sg;
+      const uint ltid = tid - sg * threads_per_sg;
+      const uint sg_base = sg * group;
+
+      float local_max = 0.0f;
+      for (uint i = ltid; i < group; i += threads_per_sg) {
+        local_max = max(local_max, abs(s_buf[sg_base + i]));
+      }
+      s_max[tid] = local_max;
+      barrier();
+
+      for (uint st = threads_per_sg >> 1u; st > 0u; st >>= 1u) {
+        if (ltid < st) {
+          s_max[tid] = max(s_max[tid], s_max[tid + st]);
+        }
+        barrier();
+      }
+
+      const float amax = max(s_max[sg * threads_per_sg], 1e-12f);
+      const float scale = amax / 127.0f;
+      const float inv_scale = 127.0f / amax;
+      if (ltid == 0u) {
+        out_scale.values[params.aux_offset + base_gid + sg] = scale;
+      }
+
+      const uint word_base = base_word + sg * group_words;
+      for (uint w = ltid; w < group_words; w += threads_per_sg) {
+        const uint k0 = sg_base + (w << 2u);
+        int q0 = int(clamp(roundEven(s_buf[k0 + 0u] * inv_scale), -127.0f, 127.0f));
+        int q1 = int(clamp(roundEven(s_buf[k0 + 1u] * inv_scale), -127.0f, 127.0f));
+        int q2 = int(clamp(roundEven(s_buf[k0 + 2u] * inv_scale), -127.0f, 127.0f));
+        int q3 = int(clamp(roundEven(s_buf[k0 + 3u] * inv_scale), -127.0f, 127.0f));
+        uint packed = (uint(q0) & 0xffu) |
+                      ((uint(q1) & 0xffu) << 8u) |
+                      ((uint(q2) & 0xffu) << 16u) |
+                      ((uint(q3) & 0xffu) << 24u);
+        out_q.words[word_base + w] = packed;
+      }
+      barrier();
+    } else {
+      // Fallback for sub_groups > 256 (e.g., B=4096 with group=4 or 8).
+      for (uint sg = 0u; sg < sub_groups; ++sg) {
+        const uint sg_base = sg * group;
+        float local_max = 0.0f;
+        for (uint i = tid; i < group; i += 256u) {
+          local_max = max(local_max, abs(s_buf[sg_base + i]));
+        }
+        s_max[tid] = local_max;
+        barrier();
+
+        for (uint st = 128u; st > 0u; st >>= 1u) {
+          if (tid < st) {
+            s_max[tid] = max(s_max[tid], s_max[tid + st]);
+          }
+          barrier();
+        }
+
+        const float amax = max(s_max[0], 1e-12f);
+        const float scale = amax / 127.0f;
+        const float inv_scale = 127.0f / amax;
+        if (tid == 0u) {
+          out_scale.values[params.aux_offset + base_gid + sg] = scale;
+        }
+
+        const uint word_base = base_word + sg * group_words;
+        for (uint w = tid; w < group_words; w += 256u) {
+          const uint k0 = sg_base + (w << 2u);
+          int q0 = int(clamp(roundEven(s_buf[k0 + 0u] * inv_scale), -127.0f, 127.0f));
+          int q1 = int(clamp(roundEven(s_buf[k0 + 1u] * inv_scale), -127.0f, 127.0f));
+          int q2 = int(clamp(roundEven(s_buf[k0 + 2u] * inv_scale), -127.0f, 127.0f));
+          int q3 = int(clamp(roundEven(s_buf[k0 + 3u] * inv_scale), -127.0f, 127.0f));
+          uint packed = (uint(q0) & 0xffu) |
+                        ((uint(q1) & 0xffu) << 8u) |
+                        ((uint(q2) & 0xffu) << 16u) |
+                        ((uint(q3) & 0xffu) << 24u);
+          out_q.words[word_base + w] = packed;
+        }
+        barrier();
+      }
+    }
+  }
+}

@@ -1,16 +1,28 @@
---- a/mlx/fast.h	2026-12-01 20:13:21.455074713 -0600
-+++ b/mlx/fast.h	2026-12-01 20:15:20.138105215 -0600
-@@ -296,6 +296,28 @@
+--- a/mlx/fast.h	2026-12-02 01:25:12.577426679 -0600
++++ b/mlx/fast.h	2026-12-02 01:25:13.094422413 -0600
+@@ -296,6 +296,40 @@
      bool swiglu,
      StreamOrDevice s = {});
  
 +// Runtime symmetric-int8 activation quantization along the last axis.
 +// Returns {x_i8, x_scale} with x_i8 int8 matching x.shape() and x_scale
-+// float32 of shape [..., K / group].
++// float32 of shape [..., K / group]. When hadamard_block > 0 (power of 2 in
++// [64, 4096], dividing K, with group dividing hadamard_block), fuses an
++// orthonormal block-Hadamard transform (and optional deterministic Rademacher
++// sign flips when hadamard_signs is true) in fp32 before quantization.
 +MLX_API std::vector<array> quantize_int8_act(
 +    const array& x,
 +    int group,
++    int hadamard_block,
++    bool hadamard_signs,
 +    StreamOrDevice s = {});
++
++inline std::vector<array> quantize_int8_act(
++    const array& x,
++    int group,
++    StreamOrDevice s = {}) {
++  return quantize_int8_act(x, group, 0, false, s);
++}
 +
 +// Expert-grouped symmetric-int8 matmul for MoE prefill (sorted or unsorted
 +// expert indices). x is int8 [..., K] (e.g. [B, 1, K] or [B, K]), xscale is
@@ -29,9 +41,9 @@
  using TemplateArg = std::variant<int, bool, Dtype>;
  using ScalarArg = std::variant<bool, int, float>;
  
---- a/mlx/fast_primitives.h	2026-12-01 20:13:21.455074713 -0600
-+++ b/mlx/fast_primitives.h	2026-12-01 20:15:20.139105207 -0600
-@@ -588,6 +588,78 @@
+--- a/mlx/fast_primitives.h	2026-12-02 01:25:12.578426671 -0600
++++ b/mlx/fast_primitives.h	2026-12-02 01:25:13.094422413 -0600
+@@ -588,6 +588,93 @@
    bool swiglu_;
  };
  
@@ -40,13 +52,26 @@
 +  QuantizeInt8Act(
 +      Stream stream,
 +      std::function<std::vector<array>(std::vector<array>)> fallback,
-+      int group)
-+      : Custom(stream, std::move(fallback)), group_(group) {}
++      int group,
++      int hadamard_block = 0,
++      bool hadamard_signs = false)
++      : Custom(stream, std::move(fallback)),
++        group_(group),
++        hadamard_block_(hadamard_block),
++        hadamard_signs_(hadamard_signs) {}
 +
 +  static bool use_fallback(Stream s);
 +
 +  int group() const {
 +    return group_;
++  }
++
++  int hadamard_block() const {
++    return hadamard_block_;
++  }
++
++  bool hadamard_signs() const {
++    return hadamard_signs_;
 +  }
 +
 +  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
@@ -60,11 +85,13 @@
 +  DEFINE_NAME(QuantizeInt8Act);
 +  bool is_equivalent(const Primitive& other) const override;
 +  auto state() const {
-+    return std::make_tuple(nullptr, group_);
++    return std::make_tuple(nullptr, group_, hadamard_block_, hadamard_signs_);
 +  }
 +
 + private:
 +  int group_;
++  int hadamard_block_;
++  bool hadamard_signs_;
 +};
 +
 +class GatherInt8Matmul : public Custom {
@@ -110,20 +137,23 @@
  class GatedDeltaUpdate : public Custom {
   public:
    GatedDeltaUpdate(
---- a/mlx/fast.cpp	2026-12-01 20:13:21.456074705 -0600
-+++ b/mlx/fast.cpp	2026-12-01 20:15:20.139105207 -0600
-@@ -2670,6 +2670,163 @@
+--- a/mlx/fast.cpp	2026-12-02 01:25:12.579426663 -0600
++++ b/mlx/fast.cpp	2026-12-02 01:25:13.095422405 -0600
+@@ -2670,6 +2670,207 @@
    return std::move(outputs[0]);
  }
  
 +bool QuantizeInt8Act::is_equivalent(const Primitive& other) const {
 +  const auto& p = static_cast<const QuantizeInt8Act&>(other);
-+  return p.group_ == group_;
++  return p.group_ == group_ && p.hadamard_block_ == hadamard_block_ &&
++      p.hadamard_signs_ == hadamard_signs_;
 +}
 +
 +std::vector<array> quantize_int8_act(
 +    const array& x,
 +    int group,
++    int hadamard_block,
++    bool hadamard_signs,
 +    StreamOrDevice s_) {
 +  auto s = to_stream(s_);
 +  if (x.ndim() < 1) {
@@ -138,11 +168,51 @@
 +    throw std::invalid_argument(
 +        "[quantize_int8_act] group must be a positive multiple of 4 dividing K.");
 +  }
++  if (hadamard_block < 0) {
++    throw std::invalid_argument(
++        "[quantize_int8_act] hadamard_block must be 0 or a power of 2 in [64, 4096].");
++  }
++  if (hadamard_block == 0 && hadamard_signs) {
++    throw std::invalid_argument(
++        "[quantize_int8_act] hadamard_signs requires hadamard_block > 0.");
++  }
++  if (hadamard_block > 0) {
++    bool is_pow2 = (hadamard_block & (hadamard_block - 1)) == 0;
++    if (!is_pow2 || hadamard_block < 64 || hadamard_block > 4096 ||
++        (k % hadamard_block) != 0 || (hadamard_block % group) != 0) {
++      throw std::invalid_argument(
++          "[quantize_int8_act] hadamard_block must be a power of 2 in [64, 4096] "
++          "dividing K and divisible by group.");
++    }
++  }
 +  Shape scale_shape(x.shape().begin(), x.shape().end() - 1);
 +  scale_shape.push_back(k / group);
-+  auto fallback = [group, s](const std::vector<array>& in) {
++  auto fallback = [group, hadamard_block, hadamard_signs, s](
++                      const std::vector<array>& in) {
 +    array xf = astype(in[0], float32, s);
 +    int k_dim = xf.shape(-1);
++    if (hadamard_block > 0) {
++      if (hadamard_signs) {
++        std::vector<float> sign_vec(static_cast<size_t>(k_dim));
++        for (uint32_t i = 0; i < static_cast<uint32_t>(k_dim); ++i) {
++          uint32_t h = i * 0x9E3779B1u;
++          h ^= h >> 16u;
++          h *= 0x85EBCA6Bu;
++          h ^= h >> 13u;
++          sign_vec[i] = (h & 1u) != 0u ? -1.0f : 1.0f;
++        }
++        array signs(sign_vec.data(), {k_dim}, float32);
++        xf = multiply(xf, signs, s);
++      }
++      int blocks = k_dim / hadamard_block;
++      Shape blocked(xf.shape().begin(), xf.shape().end() - 1);
++      blocked.push_back(blocks);
++      blocked.push_back(hadamard_block);
++      xf = reshape(
++          hadamard_transform(reshape(xf, blocked, s), std::nullopt, s),
++          in[0].shape(),
++          s);
++    }
 +    int groups = k_dim / group;
 +    Shape grouped(xf.shape().begin(), xf.shape().end() - 1);
 +    grouped.push_back(groups);
@@ -168,7 +238,8 @@
 +  return array::make_arrays(
 +      {x.shape(), std::move(scale_shape)},
 +      {int8, float32},
-+      std::make_shared<QuantizeInt8Act>(s, fallback, group),
++      std::make_shared<QuantizeInt8Act>(
++          s, fallback, group, hadamard_block, hadamard_signs),
 +      std::move(inputs));
 +}
 +
@@ -276,8 +347,8 @@
  bool Quantize::is_equivalent(const Primitive& other) const {
    const Quantize& p_other = static_cast<const Quantize&>(other);
    return (
---- a/mlx/backend/no_gpu/primitives.cpp	2026-12-01 20:13:21.456074705 -0600
-+++ b/mlx/backend/no_gpu/primitives.cpp	2026-12-01 20:15:20.139105207 -0600
+--- a/mlx/backend/no_gpu/primitives.cpp	2026-12-02 01:25:12.579426663 -0600
++++ b/mlx/backend/no_gpu/primitives.cpp	2026-12-02 01:25:13.071422603 -0600
 @@ -193,6 +193,8 @@
  namespace fast {
  NO_GPU_USE_FALLBACK(GreedyQuantizedArgmax)
@@ -287,25 +358,35 @@
  NO_GPU_USE_FALLBACK(CrossEntropy)
  NO_GPU_MULTI(CrossEntropyVJP)
  NO_GPU_USE_FALLBACK(LayerNorm)
---- a/python/src/fast.cpp	2026-12-01 20:13:21.456074705 -0600
-+++ b/python/src/fast.cpp	2026-12-01 20:15:20.140105198 -0600
-@@ -709,6 +709,48 @@
+--- a/python/src/fast.cpp	2026-12-02 01:25:12.580426655 -0600
++++ b/python/src/fast.cpp	2026-12-02 01:25:13.096422397 -0600
+@@ -709,6 +709,58 @@
          )");
  
    m.def(
 +      "quantize_int8_act",
-+      [](const mx::array& x, int group, mx::StreamOrDevice s) {
-+        auto out = mx::fast::quantize_int8_act(x, group, s);
++      [](const mx::array& x,
++         int group,
++         int hadamard_block,
++         bool hadamard_signs,
++         mx::StreamOrDevice s) {
++        auto out = mx::fast::quantize_int8_act(
++            x, group, hadamard_block, hadamard_signs, s);
 +        return std::make_pair(out[0], out[1]);
 +      },
 +      "x"_a,
 +      nb::kw_only(),
 +      "group"_a,
++      "hadamard_block"_a = 0,
++      "hadamard_signs"_a = false,
 +      "stream"_a = nb::none(),
 +      R"(
 +            Runtime symmetric-int8 activation quantization along the last axis.
 +            Returns ``(x_i8, x_scale)`` where ``x_i8`` has dtype ``int8`` and
 +            ``x_scale`` has dtype ``float32`` with shape ``[..., K // group]``.
++            When ``hadamard_block > 0``, fuses an orthonormal block-Hadamard
++            transform (and optional deterministic Rademacher sign flips when
++            ``hadamard_signs=True``) in float32 before quantization.
 +        )");
 +
 +  m.def(
