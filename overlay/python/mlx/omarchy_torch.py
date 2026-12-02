@@ -4575,13 +4575,9 @@ def _bitwise_shift(a, b, op, name, arithmetic_fill):
     return mx.where(over, fill.astype(res.dtype), res)
 
 def _float_power_inplace(a, b):
-    # aten float_power always produces float64, so the in-place form
-    # only type-checks when self is already float64; anything else is
-    # a dtype error aten raises -> defer.
-    am = _mx(a)
-    if am.dtype != mx.float64:
-        return _raise("aten.float_power_ dtype")
-    return mx.power(am, _mx(b).astype(mx.float64))
+    # aten float_power always produces float64; the backend cannot
+    # represent the in-place float64 result — defer unconditionally.
+    return _raise("aten.float_power_ unsupported")
 
 
 _FUNC_SPECS = {

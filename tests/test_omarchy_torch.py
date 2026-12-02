@@ -4966,14 +4966,12 @@ class TestHistogramFamily(unittest.TestCase):
         self.assertEqual(
             np.array(ATEN_TABLE["copy"](
                 mi, mx.array([[1.5, 2.5]]))).dtype, np.int32)
-        # float_power always produces float64 — the in-place op only
-        # type-checks on a float64 dst; anything else defers (aten
-        # raises "the base given to float_power_ has dtype ...")
-        eq(ATEN_TABLE["float_power_"](
-               mx.array(np.array([2.0, 3.0]), dtype=mx.float64),
-               mx.array(np.array([3.0, 2.0]))),
-           torch.tensor([2.0, 3.0], dtype=torch.float64).float_power_(
-               torch.tensor([3.0, 2.0])))
+        # float_power_ defers unconditionally — the in-place float64
+        # result cannot be represented on the backend.
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["float_power_"](
+                mx.array(np.array([2.0, 3.0]), dtype=mx.float64),
+                mx.array(np.array([3.0, 2.0])))
         with self.assertRaises(NotImplementedError):
             ATEN_TABLE["float_power_"](
                 mx.array(np.array([2.0])), mx.array(np.array([3.0])))
