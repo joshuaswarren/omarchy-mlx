@@ -3504,6 +3504,31 @@ class TestHistogramFamily(unittest.TestCase):
                                         mx.array(bias.numpy())))
         self.assertTrue(torch.allclose(
             got, torch.ops.aten.linear.default(xb, w, bias), atol=1e-5))
+        # w7Z: a 1-D weight is the (n,) dot-projection; >2-D raises.
+        w1 = torch.randn(4)
+        got = to_t(ATEN_TABLE["linear"](mx.array(x.numpy()),
+                                        mx.array(w1.numpy())))
+        self.assertTrue(torch.allclose(
+            got, torch.ops.aten.linear.default(x, w1), atol=1e-5))
+        self.assertRaises(NotImplementedError, ATEN_TABLE["linear"],
+                          mx.array(x.numpy()),
+                          mx.array(torch.randn(2, 4, 3).numpy()))
+        # Kilo: beta=0 ignores b — NaN/Inf in self must not propagate,
+        # functional and in-place spellings alike.
+        n22 = torch.full((2, 2), float("nan"))
+        for name, args in (
+            ("addmm", (n22, torch.ones(2, 3), torch.ones(3, 2))),
+            ("addmm_", (n22, torch.ones(2, 3), torch.ones(3, 2))),
+            ("addmv", (torch.full((2,), float("nan")), torch.ones(2, 3),
+                       torch.ones(3))),
+            ("addr", (torch.full((2, 3), float("inf")), torch.ones(2),
+                      torch.ones(3))),
+            ("addbmm", (n22, torch.ones(4, 2, 3), torch.ones(4, 3, 2))),
+        ):
+            got = to_t(ATEN_TABLE[name](*args, beta=0))
+            ref = getattr(torch.ops.aten, name.rstrip("_"))(*args, beta=0)
+            self.assertTrue(torch.allclose(got, ref, equal_nan=True),
+                            (name, got, ref))
 
 
     def test_loss_family_parity(self):

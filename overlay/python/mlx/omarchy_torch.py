@@ -3351,7 +3351,14 @@ def _block_diag(tensors):
 
 def _linear(x, w, b=None):
     # aten.linear: x @ w.T (+bias), weight is (out,in); batched x is fine.
-    y = mx.matmul(_mx(x), mx.moveaxis(_mx(w), 0, 1))
+    # A 1-D weight is the (n,) dot-projection — transpose only for 2-D.
+    w = _mx(w)
+    if w.ndim == 1:
+        y = mx.matmul(_mx(x), w)
+    elif w.ndim == 2:
+        y = mx.matmul(_mx(x), mx.moveaxis(w, 0, 1))
+    else:
+        return _raise("aten.linear weight must be 1-D or 2-D")
     return y if b is None else y + _mx(b)
 
 
@@ -3363,6 +3370,10 @@ def _blas_inplace(b, prod, beta, alpha):
     bb = _mx(b)
     if tuple(bb.shape) != tuple(prod.shape):
         _raise("aten BLAS_: self shape != out")
+    # beta=0 makes aten ignore b entirely; multiplying would still
+    # propagate NaN/Inf out of it.
+    if beta == 0:
+        return alpha * prod
     return beta * bb + alpha * prod
 
 
@@ -3664,6 +3675,12 @@ def _gaussian_nll(a, t, var, full=False, eps=1e-6, reduction=1):
         loss = loss + 0.5 * float(np.log(2 * np.pi))
     return _reduce_loss(loss, "aten.gaussian_nll_loss", reduction)
 
+
+def _blas_term(b, prod, beta, alpha):
+    # functional form: beta=0 ignores b (NaN/Inf must not propagate).
+    return alpha * prod if beta == 0 else beta * _mx(b) + alpha * prod
+
+
 _FUNC_SPECS = {
     # distance functions + meshgrid, PT-AL-s
     "dist": _dist,
@@ -3712,19 +3729,19 @@ _FUNC_SPECS = {
     "poisson_nll_loss": _poisson_nll,
     "gaussian_nll_loss": _gaussian_nll,
     "matmul": mx.matmul, "bmm": mx.matmul, "mm": mx.matmul,
-    "addmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m1, m2),
-    "addmm_": lambda b, m1, m2, beta=1, alpha=1: _blas_inplace(b, mx.matmul(m1, m2), beta, alpha),
-    "baddbmm_": lambda b, m1, m2, beta=1, alpha=1: _blas_inplace(b, mx.matmul(m1, m2), beta, alpha),
+    "addmm": lambda b, m1, m2, beta=1, alpha=1: _blas_term(b, mx.matmul(_mx(m1), _mx(m2)), beta, alpha),
+    "addmm_": lambda b, m1, m2, beta=1, alpha=1: _blas_inplace(b, mx.matmul(_mx(m1), _mx(m2)), beta, alpha),
+    "baddbmm_": lambda b, m1, m2, beta=1, alpha=1: _blas_inplace(b, mx.matmul(_mx(m1), _mx(m2)), beta, alpha),
     # BLAS extras, PT-AL-ai
-    "addbmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.sum(mx.matmul(m1, m2), axis=0),
-    "addbmm_": lambda b, m1, m2, beta=1, alpha=1: _blas_inplace(b, mx.sum(mx.matmul(m1, m2), axis=0), beta, alpha),
+    "addbmm": lambda b, m1, m2, beta=1, alpha=1: _blas_term(b, mx.sum(mx.matmul(_mx(m1), _mx(m2)), axis=0), beta, alpha),
+    "addbmm_": lambda b, m1, m2, beta=1, alpha=1: _blas_inplace(b, mx.sum(mx.matmul(_mx(m1), _mx(m2)), axis=0), beta, alpha),
     "addcmul": lambda b, t1, t2, value=1: _mx(b) + value * (_mx(t1) * _mx(t2)),
     "addcmul_": lambda b, t1, t2, value=1: _blas_inplace(b, _mx(t1) * _mx(t2), 1, value),
     "addcdiv": lambda b, t1, t2, value=1: _mx(b) + value * (_mx(t1) / _mx(t2)),
     "addcdiv_": lambda b, t1, t2, value=1: _blas_inplace(b, _mx(t1) / _mx(t2), 1, value),
-    "addmv": lambda b, m, v, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m, _mx(v)),
-    "addmv_": lambda b, m, v, beta=1, alpha=1: _blas_inplace(b, mx.matmul(m, _mx(v)), beta, alpha),
-    "addr": lambda b, v1, v2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.outer(_mx(v1), _mx(v2)),
+    "addmv": lambda b, m, v, beta=1, alpha=1: _blas_term(b, mx.matmul(_mx(m), _mx(v)), beta, alpha),
+    "addmv_": lambda b, m, v, beta=1, alpha=1: _blas_inplace(b, mx.matmul(_mx(m), _mx(v)), beta, alpha),
+    "addr": lambda b, v1, v2, beta=1, alpha=1: _blas_term(b, mx.outer(_mx(v1), _mx(v2)), beta, alpha),
     "dot": lambda a, b: mx.sum(_mx(a) * _mx(b)),
     "vdot": lambda a, b: mx.sum(mx.conj(_mx(a)) * _mx(b)),
     "mv": lambda m, v: mx.matmul(m, _mx(v)),
