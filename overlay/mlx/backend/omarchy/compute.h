@@ -1618,9 +1618,6 @@ enum class ComputeKernel : uint16_t {
   QuantizeInt8ActF32Op,
   QuantizeInt8ActF16Op,
   QuantizeInt8ActBF16Op,
-  QuantizeInt8ActRhtF32Op,
-  QuantizeInt8ActRhtF16Op,
-  QuantizeInt8ActRhtBF16Op,
   Int8MatmulF32CoopDirectOp,
   GatherInt8MatmulF32CoopOp,
   GatherInt8MatmulTileOp,
@@ -1636,6 +1633,12 @@ enum class ComputeKernel : uint16_t {
   // group_size 64) with optional additive bf16 mask and/or attention sinks
   // (sdpa_decode_online_q8.comp). Appended so earlier ids stay stable.
   SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128,
+  // Fused single-pass online block-Hadamard (RHT) + symmetric-int8 activation
+  // quantization (shaders/quantize_int8_act_rht.comp). Appended before Count
+  // so all earlier ComputeKernel ids stay stable.
+  QuantizeInt8ActRhtF32Op,
+  QuantizeInt8ActRhtF16Op,
+  QuantizeInt8ActRhtBF16Op,
   Count,
 };
 

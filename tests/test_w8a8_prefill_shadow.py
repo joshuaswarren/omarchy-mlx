@@ -231,15 +231,30 @@ def test_g17c_nax_gate_and_dense_filters(monkeypatch):
     assert plan_gdn_all.fits is True
     assert plan_gdn_all.eligible_dense == 4
 
-    # Explicit hadamard_block on an older wheel without fused QuantizeInt8ActRht is rejected.
+    # On an older wheel without fused QuantizeInt8ActRht:
+    # - Explicit hadamard_block=4096 is rejected.
+    # - Opt-in allow_gdn=True with auto hadamard (hadamard_block=None) is ALSO
+    #   rejected rather than silently attaching unprotected plain-int8 W8A8 on GDN.
     w8a8_old, FakeQL3, _ = _make_fake_env(monkeypatch, has_nax=True, has_hadamard=False)
-    model_gdn_old = DenseQwenModel()
-    model_gdn_old.mods = [
+    model_std_old = DenseQwenModel()
+    model_std_old.mods = [
         ("model.layers.0.self_attn.q_proj", FakeQL3(4096, 4096, bits=4, group_size=64)),
         ("model.layers.0.mlp.gate_proj", FakeQL3(12288, 4096, bits=4, group_size=64)),
     ]
     plan_old_hblk = w8a8_old.plan_w8a8_shadow(
-        model_gdn_old, group=0, memory_budget_bytes=100 * 1024**3, hadamard_block=4096,
+        model_std_old, group=0, memory_budget_bytes=100 * 1024**3, hadamard_block=4096,
     )
     assert plan_old_hblk.fits is False
     assert "QuantizeInt8ActRht" in plan_old_hblk.reason
+
+    model_gdn_old = DenseQwenModel()
+    model_gdn_old.mods = [
+        ("model.layers.0.self_attn.q_proj", FakeQL3(4096, 4096, bits=4, group_size=64)),
+        ("model.layers.0.linear_attn.in_proj_qkv", FakeQL3(8192, 4096, bits=4, group_size=64)),
+        ("model.layers.0.mlp.gate_proj", FakeQL3(12288, 4096, bits=4, group_size=64)),
+    ]
+    plan_old_gdn_optin = w8a8_old.plan_w8a8_shadow(
+        model_gdn_old, group=0, memory_budget_bytes=100 * 1024**3, allow_gdn=True,
+    )
+    assert plan_old_gdn_optin.fits is False
+    assert "QuantizeInt8ActRht" in plan_old_gdn_optin.reason

@@ -159,7 +159,7 @@ def _resolve_gdn_policy(
     is_gdn = _model_has_gated_deltanet(model)
     eff_hblk = (
         DEFAULT_GDN_HADAMARD_BLOCK
-        if (hadamard_block is None and is_gdn and _quantize_int8_act_supports_hadamard())
+        if (hadamard_block is None and is_gdn)
         else int(hadamard_block or 0)
     )
     eff_skip_lin = bool(is_gdn) if skip_linear_attn is None else bool(skip_linear_attn)
