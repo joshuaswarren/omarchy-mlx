@@ -1660,6 +1660,11 @@ enum class ComputeKernel : uint16_t {
   // 64x64x32 tile, both B layouts + ragged N/K). Appended before Count so
   // earlier ComputeKernel ids stay stable.
   GatherMmTileCoopmat16BF16,
+  // Native-32 16x16x16 bf16 cooperative-matrix causal flash attention prefill
+  // (shaders/sdpa_prefill_flash_causal_coopmat16_nax.comp, head_dim=128,
+  // ragged q_len/k_len, 9 KiB shmem). Appended before Count so earlier
+  // ComputeKernel ids stay stable.
+  SdpaCausalFlashCoopmat16NaxBF16,
   Count,
 };
 

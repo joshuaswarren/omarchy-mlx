@@ -91,7 +91,11 @@ def test_contract() -> None:
         if line.split("//")[0].strip()
     ]
     assert entries[-1] == "Count"
-    assert "MatmulVecWideBF16" in entries[-3:-1]
+    assert (
+        entries.index("QmmPrefillFpCoopmat16NaxBF16")
+        < entries.index("MatmulVecWideBF16")
+        < entries.index("Count")
+    )
 
 
 def test_bit_exact_slots8() -> None:

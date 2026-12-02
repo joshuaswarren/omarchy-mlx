@@ -325,7 +325,11 @@ def test_shader_and_enum_contract() -> None:
         if line.split("//")[0].strip()
     ]
     assert entries[-1] == "Count"
-    assert "QmmPrefillFpCoopmat16NaxBF16" in entries[-5:-1]
+    assert (
+        entries.index("GatherQmmFp4WordBF16")
+        < entries.index("QmmPrefillFpCoopmat16NaxBF16")
+        < entries.index("Count")
+    )
 
 
 def _run_case(
