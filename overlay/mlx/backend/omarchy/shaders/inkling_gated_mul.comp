@@ -60,7 +60,20 @@ void main() {
   if (idx >= params.count) {
     return;
   }
-  float x = bf16_load(x_data.values[params.lhs_offset + idx]);
+  uint x_idx = idx;
+  if ((params.flags & 1u) != 0u) {
+    uint L = params.shape[0];
+    uint H = params.shape[1];
+    uint D = params.shape[2];
+    uint d = idx % D;
+    uint rem = idx / D;
+    uint h = rem % H;
+    rem /= H;
+    uint l = rem % L;
+    uint b = rem / L;
+    x_idx = ((b * H + h) * L + l) * D + d;
+  }
+  float x = bf16_load(x_data.values[params.lhs_offset + x_idx]);
   float g = bf16_load(gate_data.values[params.rhs_offset + idx]);
   float sig = 1.0 / (1.0 + exp(-g));
   out_data.values[params.output_offset + idx] = bf16_store(x * sig);

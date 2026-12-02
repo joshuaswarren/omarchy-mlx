@@ -1667,12 +1667,12 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
     array rs = make_arr({24, 16}, bfloat16, 1.5f);
     for (float tau : {1.0f, 1.35f}) {
       setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
-      auto ref = fast::inkling_qkvr_norm(q, qs, k, v, r, rs, 10.0f, 10.0f, tau, 1e-6f, stream);
+      auto ref = fast::inkling_qkvr_norm(q, qs, k, v, r, rs, 10.0f, 10.0f, tau, 1e-6f, false, stream);
       eval(ref);
       unsetenv("MLX_OMARCHY_INKLING_FUSE");
 
       const uint64_t d0 = dispatches();
-      auto fused = fast::inkling_qkvr_norm(q, qs, k, v, r, rs, 10.0f, 10.0f, tau, 1e-6f, stream);
+      auto fused = fast::inkling_qkvr_norm(q, qs, k, v, r, rs, 10.0f, 10.0f, tau, 1e-6f, false, stream);
       eval(fused);
       omarchy::get_command_encoder(stream).synchronize();
       const uint64_t dc = dispatches() - d0;
@@ -2202,6 +2202,158 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
       ref.eval();
       CHECK(max_diff(out, ref) < 3e-2);
     }
+  }
+}
+
+TEST_CASE("omarchy Track A Wave 5: strided MessageGate and transpose-0213 GatedMul") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  auto make_arr = [&](Shape sh, Dtype dt, float scale = 0.25f) {
+    size_t n = 1;
+    for (int d : sh) n *= static_cast<size_t>(d);
+    std::vector<float> data(n);
+    for (size_t i = 0; i < n; ++i) {
+      data[i] = static_cast<float>(static_cast<int>((i * 41 + 17) % 29) - 14) * scale * 0.1f;
+    }
+    return astype(array(data.data(), sh, float32), dt, stream);
+  };
+  auto max_diff = [&](const array& a, const array& b) {
+    array af = astype(a, float32, stream);
+    array bf = astype(b, float32, stream);
+    af.eval();
+    bf.eval();
+    const float* pa = af.data<float>();
+    const float* pb = bf.data<float>();
+    double md = 0.0;
+    for (size_t i = 0; i < af.size(); ++i) {
+      md = std::max(md, static_cast<double>(std::fabs(pa[i] - pb[i])));
+    }
+    return md;
+  };
+
+  // 1. Strided MessageGatePreDown + MessageGatePost + MessageGatePostNorm across N=1,2,4,5,6,8
+  //    using [1, N, 3, D] / [1, N, 4, D] slices (exact Inkling attention_inputs/messages layout).
+  const int D = 512;
+  const int R = 64;
+  array w_down = make_arr({R, 2 * D}, bfloat16, 0.3f);
+  array wf = make_arr({D, R}, float32, 0.2f);
+  array wm = make_arr({D, R}, float32, 0.2f);
+  array lnw = make_arr({D}, bfloat16, 1.0f);
+  eval({w_down, wf, wm, lnw});
+
+  for (int N : {1, 2, 4, 5, 6, 8}) {
+    array h_bank = make_arr({1, N, 3, D}, float32, 0.8f);
+    array m_bank = make_arr({1, N, 4, D}, float32, 0.8f);
+    eval({h_bank, m_bank});
+
+    // Non-contiguous strided views (stride 3*D and 4*D along N)
+    array h_strided = squeeze(slice(h_bank, {0, 0, 1, 0}, {1, N, 2, D}, stream), 2, stream);
+    array m_strided = squeeze(slice(m_bank, {0, 0, 2, 0}, {1, N, 3, D}, stream), 2, stream);
+    array h_contig = contiguous(h_strided, false, stream);
+    array m_contig = contiguous(m_strided, false, stream);
+    eval({h_contig, m_contig});
+
+    // Compare multi-token strided MessageGatePreDown against single-token contiguous rows
+    array st_multi = fast::inkling_message_gate_pre_down(h_strided, m_strided, w_down, 1e-6f, stream);
+    st_multi.eval();
+    std::vector<array> st_rows;
+    for (int t = 0; t < N; ++t) {
+      array ht = slice(h_contig, {0, t, 0}, {1, t + 1, D}, stream);
+      array mt = slice(m_contig, {0, t, 0}, {1, t + 1, D}, stream);
+      st_rows.push_back(fast::inkling_message_gate_pre_down(ht, mt, w_down, 1e-6f, stream));
+    }
+    array st_ref = concatenate(st_rows, 1, stream);
+    st_ref.eval();
+    CHECK(max_diff(st_multi, st_ref) == 0.0);
+
+    // Compare multi-token strided MessageGatePost against single-token contiguous rows
+    array post_multi = fast::inkling_message_gate_post(st_multi, wf, wm, h_strided, m_strided, stream);
+    post_multi.eval();
+    std::vector<array> post_rows;
+    for (int t = 0; t < N; ++t) {
+      array stt = slice(st_ref, {0, t, 0}, {1, t + 1, R}, stream);
+      array ht = slice(h_contig, {0, t, 0}, {1, t + 1, D}, stream);
+      array mt = slice(m_contig, {0, t, 0}, {1, t + 1, D}, stream);
+      post_rows.push_back(fast::inkling_message_gate_post(stt, wf, wm, ht, mt, stream));
+    }
+    array post_ref = concatenate(post_rows, 1, stream);
+    post_ref.eval();
+    CHECK(max_diff(post_multi, post_ref) == 0.0);
+
+    // Compare strided MessageGatePostNorm against contiguous reference
+    array pn_strided = fast::inkling_message_gate_post_norm(
+        st_multi, wf, wm, h_strided, m_strided, lnw, 1e-6f, stream);
+    array pn_contig = fast::inkling_message_gate_post_norm(
+        st_ref, wf, wm, h_contig, m_contig, lnw, 1e-6f, stream);
+    eval({pn_strided, pn_contig});
+    CHECK(max_diff(pn_strided, pn_contig) == 0.0);
+  }
+
+  // 2. Transpose-0213 zero-copy InklingGatedMul ([1, H, L, D].transpose(0, 2, 1, 3))
+  for (int L : {1, 4, 5, 6, 8}) {
+    const int H = 16, Dh = 128;
+    array x_bhld = make_arr({1, H, L, Dh}, bfloat16, 0.7f);
+    array g_blhd = make_arr({1, L, H, Dh}, bfloat16, 0.7f);
+    eval({x_bhld, g_blhd});
+    array x_trans = transpose(x_bhld, {0, 2, 1, 3}, stream);
+    array x_contig = contiguous(x_trans, false, stream);
+    x_contig.eval();
+    array out_zero_copy = fast::inkling_gated_mul(x_trans, g_blhd, stream);
+    array out_contig = fast::inkling_gated_mul(x_contig, g_blhd, stream);
+    eval({out_zero_copy, out_contig});
+    CHECK(max_diff(out_zero_copy, out_contig) == 0.0);
+  }
+
+  // 3. Multi-token weight-reusing InklingMoeRouterScores (N=1,2,4,5,6,8) bit-identical to N=1
+  {
+    const int E = 128, Dr = 512, top_k = 8;
+    array rw = make_arr({E, Dr}, float32, 0.25f);
+    array rb = make_arr({E}, float32, 0.1f);
+    eval({rw, rb});
+    for (int N : {1, 2, 4, 5, 6, 8}) {
+      array rx = make_arr({1, N, Dr}, bfloat16, 0.6f);
+      rx.eval();
+      auto multi = fast::inkling_moe_router(rx, rw, rb, top_k, 8.0f, 1e-20f, stream);
+      eval(multi);
+      std::vector<array> idx_rows, wt_rows;
+      for (int t = 0; t < N; ++t) {
+        array xt = slice(rx, {0, t, 0}, {1, t + 1, Dr}, stream);
+        auto single = fast::inkling_moe_router(xt, rw, rb, top_k, 8.0f, 1e-20f, stream);
+        idx_rows.push_back(single[0]);
+        wt_rows.push_back(single[1]);
+      }
+      array idx_ref = concatenate(idx_rows, 1, stream);
+      array wt_ref = concatenate(wt_rows, 1, stream);
+      eval({idx_ref, wt_ref});
+      CHECK(max_diff(multi[0], idx_ref) == 0.0);
+      CHECK(max_diff(multi[1], wt_ref) == 0.0);
+    }
+  }
+
+  // 4. InklingQkvrNorm transpose_qkv=true outputs contiguous [1, H, L, D] bit-identical to transpose(0,2,1,3)
+  for (int L : {1, 4, 5, 6, 8}) {
+    const int Hq = 8, Hkv = 2, Dq = 128, Dr = 16;
+    array q = make_arr({1, L, Hq, Dq}, bfloat16, 0.7f);
+    array qs = make_arr({Hq, Dq}, bfloat16, 0.9f);
+    array k = make_arr({1, L, Hkv, Dq}, bfloat16, 0.7f);
+    array v = make_arr({1, L, Hkv, Dq}, bfloat16, 0.7f);
+    array r = make_arr({1, L, Hq, Dr}, bfloat16, 0.7f);
+    array rs = make_arr({Hq, Dr}, bfloat16, 0.9f);
+    eval({q, qs, k, v, r, rs});
+    auto ref = fast::inkling_qkvr_norm(q, qs, k, v, r, rs, 10.0f, 8.0f, 1.0f, 1e-6f, false, stream);
+    auto tr = fast::inkling_qkvr_norm(q, qs, k, v, r, rs, 10.0f, 8.0f, 1.0f, 1e-6f, true, stream);
+    eval(ref);
+    eval(tr);
+    CHECK(tr[0].shape() == Shape{1, Hq, L, Dq});
+    CHECK(tr[1].shape() == Shape{1, Hkv, L, Dq});
+    CHECK(tr[2].shape() == Shape{1, Hkv, L, Dq});
+    CHECK(tr[3].shape() == Shape{1, L, Hq, Dr});
+    CHECK(max_diff(tr[0], transpose(ref[0], {0, 2, 1, 3}, stream)) == 0.0);
+    CHECK(max_diff(tr[1], transpose(ref[1], {0, 2, 1, 3}, stream)) == 0.0);
+    CHECK(max_diff(tr[2], transpose(ref[2], {0, 2, 1, 3}, stream)) == 0.0);
+    CHECK(max_diff(tr[3], ref[3]) == 0.0);
   }
 }
 

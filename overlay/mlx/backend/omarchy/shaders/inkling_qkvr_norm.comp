@@ -96,13 +96,14 @@ void main() {
   uint Dq = params.matrix_n;
   uint Dr = params.in_strides[3];
   bool has_tau = (params.flags & 1u) != 0u;
+  bool tqkv = (params.flags & 2u) != 0u;
 
   if (g < Hq) {
     // Q: ScaledL2Clip + optional tau
     uint h = g;
     uint x_base = params.lhs_offset + (t * Hq + h) * Dq;
     uint s_base = params.rhs_offset + h * Dq;
-    uint o_base = params.shape[1] + (t * Hq + h) * Dq;
+    uint o_base = params.shape[1] + (tqkv ? (h * params.count + t) : (t * Hq + h)) * Dq;
     float sum_sq = 0.0;
     for (uint d = tid; d < Dq; d += 128u) {
       float v = bf16_load(q_data.values[x_base + d]) * bf16_load(qs_data.values[s_base + d]);
@@ -119,7 +120,7 @@ void main() {
     // K: L2Clip
     uint h = g - Hq;
     uint x_base = params.aux_offset + (t * Hkv + h) * Dq;
-    uint o_base = params.shape[2] + (t * Hkv + h) * Dq;
+    uint o_base = params.shape[2] + (tqkv ? (h * params.count + t) : (t * Hkv + h)) * Dq;
     float sum_sq = 0.0;
     for (uint d = tid; d < Dq; d += 128u) {
       float v = bf16_load(k_data.values[x_base + d]);
@@ -134,7 +135,7 @@ void main() {
     // V: unweighted RMSNorm(eps) in f32 -> bf16
     uint h = g - (Hq + Hkv);
     uint x_base = params.aux_size + (t * Hkv + h) * Dq;
-    uint o_base = params.shape[3] + (t * Hkv + h) * Dq;
+    uint o_base = params.shape[3] + (tqkv ? (h * params.count + t) : (t * Hkv + h)) * Dq;
     float eps = uintBitsToFloat(params.out_strides[1]);
     float sum_sq = 0.0;
     for (uint d = tid; d < Dq; d += 128u) {

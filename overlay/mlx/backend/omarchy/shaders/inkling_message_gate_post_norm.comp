@@ -52,8 +52,10 @@ void main() {
   if (tid < R) s_states[tid] = bf16_load(states_data.values[params.lhs_offset + t * R + tid]);
   barrier();
 
-  uint h_base = params.shape[0] + t * D;
-  uint m_base = params.shape[1] + t * D;
+  uint h_stride = params.in_strides[0] != 0u ? params.in_strides[0] : D;
+  uint m_stride = params.in_strides[1] != 0u ? params.in_strides[1] : D;
+  uint h_base = params.shape[0] + t * h_stride;
+  uint m_base = params.shape[1] + t * m_stride;
   uint o_base = params.output_offset + t * D;
   float sum_sq = 0.0;
 

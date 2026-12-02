@@ -2,21 +2,16 @@
 // SPDX-License-Identifier: MIT
 //
 // Fused Inkling-2 MessageGate pre-norm + down_proj (64-WG 100% coalesced across all GPU cores):
-//   h:      (N, D)     float32 (binding 0, lhs_offset)
-//   msg:    (N, D)     float32 (binding 1, rhs_offset)
+//   h:      (N, D)     float32 (binding 0, lhs_offset, row stride in_strides[0] or D)
+//   msg:    (N, D)     float32 (binding 1, rhs_offset, row stride in_strides[1] or D)
 //   down_w: (R, 2*D)   bf16    (binding 2, aux_offset)
 //   out:    (N, R)     bf16    (binding 3, output_offset)
 //
-// Replaces InklingMessageGatePreBF16 (96x) + MatmulVecBF16 down_proj (96x) = 192 -> 96 dispatches,
-// eliminating the intermediate (N, 2*D) bf16 buffer while reading down_w (55.3 MB/tok) 100%
-// unit-stride coalesced across all GPU cores.
+// Zero local-array scratch spills (re-reads L1/L2-hot h/msg vectors instead of
+// spilling hv_reg[16]/mv_reg[16] to thread-local memory) and supports strided 2D
+// rows (h_stride / m_stride) to eliminate CopyGeneralF32 staging copies.
 //
-// Computes per (t, r):
-//   nh[d] = bf16(h[t, d] * inv_rms(h[t]))
-//   nm[d] = bf16(msg[t, d] * inv_rms(msg[t]))
-//   out[t, r] = bf16(sum_{d=0..D-1} nh[d] * down_w[r, d] + nm[d] * down_w[r, D + d])
-//
-// Grid = (R, N, 1), local_size_x = 256. Pure shared-mem reduction (zero subgroup ext).
+// Grid = (R, N, 1), local_size_x = 256. Pure binary-tree shared-mem reduction.
 
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
@@ -42,14 +37,14 @@ layout(push_constant) uniform Params {
   uint aux_size;
   uint aux_offset;   // down_w element offset
   uint matrix_m;     // R (64)
-  uint matrix_n;     // D (2304)
+  uint matrix_n;     // D (2048/2304)
   uint matrix_k;
   uint flags;
   float alpha;       // eps (1e-6)
   float beta;
   uint dims;
   uint shape[4];
-  uint in_strides[4];
+  uint in_strides[4];// [h_stride, msg_stride, 0, 0]
   uint out_strides[4];
 } params;
 
@@ -75,24 +70,23 @@ void main() {
   uint tid = gl_LocalInvocationID.x;
   uint R = params.matrix_m;
   uint D = params.matrix_n;
-  if (r >= R || t >= params.count) {
+  uint N = params.count;
+  if (r >= R || t >= N) {
     return;
   }
 
-  uint h_base = params.lhs_offset + t * D;
-  uint m_base = params.rhs_offset + t * D;
+  uint h_stride = params.in_strides[0] != 0u ? params.in_strides[0] : D;
+  uint m_stride = params.in_strides[1] != 0u ? params.in_strides[1] : D;
+  uint h_base = params.lhs_offset + t * h_stride;
+  uint m_base = params.rhs_offset + t * m_stride;
+  uint w_h_base = params.aux_offset + r * (2u * D);
+  uint w_m_base = w_h_base + D;
 
-  float hv_reg[16];
-  float mv_reg[16];
-  uint n_reg = 0u;
   float sq_h = 0.0;
   float sq_m = 0.0;
   for (uint d = tid; d < D; d += 256u) {
     float hv = h_data.values[h_base + d];
     float mv = msg_data.values[m_base + d];
-    hv_reg[n_reg] = hv;
-    mv_reg[n_reg] = mv;
-    ++n_reg;
     sq_h = fma(hv, hv, sq_h);
     sq_m = fma(mv, mv, sq_m);
   }
@@ -110,14 +104,10 @@ void main() {
   float inv_m = inversesqrt(s_red1[0] / float(D) + params.alpha);
   barrier();
 
-  uint w_h_base = params.aux_offset + r * (2u * D);
-  uint w_m_base = w_h_base + D;
   float acc = 0.0;
-  uint idx_r = 0u;
   for (uint d = tid; d < D; d += 256u) {
-    float nh = bf16_load(bf16_store(hv_reg[idx_r] * inv_h));
-    float nm = bf16_load(bf16_store(mv_reg[idx_r] * inv_m));
-    ++idx_r;
+    float nh = bf16_load(bf16_store(h_data.values[h_base + d] * inv_h));
+    float nm = bf16_load(bf16_store(msg_data.values[m_base + d] * inv_m));
     acc = fma(nh, bf16_load(w_data.values[w_h_base + d]), acc);
     acc = fma(nm, bf16_load(w_data.values[w_m_base + d]), acc);
   }

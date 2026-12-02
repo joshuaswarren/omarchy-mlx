@@ -23664,6 +23664,62 @@ bool InklingMessageGatePost::use_fallback(Stream s) {
   return !inkling_caps_ok(s, 6u, 256u, 1024u);
 }
 
+static bool inkling_try_row_stride_2d(
+    const array& a,
+    size_t D,
+    size_t N,
+    uint32_t& out_stride,
+    size_t& out_span) {
+  if (a.offset() % a.itemsize() != 0) {
+    return false;
+  }
+  const uint64_t off = a.offset() / a.itemsize();
+  if (a.flags().row_contiguous) {
+    if (D > std::numeric_limits<uint32_t>::max() ||
+        !omarchy::compute_index_span_fits(off, a.size())) {
+      return false;
+    }
+    out_stride = static_cast<uint32_t>(D);
+    out_span = a.size();
+    return true;
+  }
+  if (a.ndim() < 2 || static_cast<size_t>(a.shape(-1)) != D ||
+      a.strides(-1) != 1) {
+    return false;
+  }
+  if (N <= 1) {
+    if (D > std::numeric_limits<uint32_t>::max() ||
+        !omarchy::compute_index_span_fits(off, D)) {
+      return false;
+    }
+    out_stride = static_cast<uint32_t>(D);
+    out_span = D;
+    return true;
+  }
+  if (static_cast<size_t>(a.shape(-2)) != N) {
+    return false;
+  }
+  for (int i = 0; i + 2 < a.ndim(); ++i) {
+    if (a.shape(i) != 1) {
+      return false;
+    }
+  }
+  const int64_t s2 = a.strides(-2);
+  if (s2 <= 0 ||
+      static_cast<uint64_t>(s2) > std::numeric_limits<uint32_t>::max()) {
+    return false;
+  }
+  const uint64_t span =
+      static_cast<uint64_t>(N - 1) * static_cast<uint64_t>(s2) +
+      static_cast<uint64_t>(D);
+  if (!omarchy::compute_index_span_fits(off, span)) {
+    return false;
+  }
+  out_stride = static_cast<uint32_t>(s2);
+  out_span = static_cast<size_t>(span);
+  return true;
+}
+
 void InklingMessageGatePost::eval_gpu(
     const std::vector<array>& inputs,
     std::vector<array>& outputs) {
@@ -23698,11 +23754,17 @@ void InklingMessageGatePost::eval_gpu(
   if (!wm_in.flags().row_contiguous) {
     wm_mat = materialize_batched_matrix(wm_in, tag, out, s);
   }
-  if (!h_in.flags().row_contiguous) {
+  uint32_t h_stride = 0u, m_stride = 0u;
+  size_t h_span = 0u, m_span = 0u;
+  if (!inkling_try_row_stride_2d(h_in, D, N, h_stride, h_span)) {
     h_mat = materialize_batched_matrix(h_in, tag, out, s);
+    h_stride = checked_u32(D, tag, out);
+    h_span = h_mat->size();
   }
-  if (!msg_in.flags().row_contiguous) {
+  if (!inkling_try_row_stride_2d(msg_in, D, N, m_stride, m_span)) {
     msg_mat = materialize_batched_matrix(msg_in, tag, out, s);
+    m_stride = checked_u32(D, tag, out);
+    m_span = msg_mat->size();
   }
   const array& st = st_mat ? *st_mat : st_in;
   const array& wf = wf_mat ? *wf_mat : wf_in;
@@ -23717,8 +23779,10 @@ void InklingMessageGatePost::eval_gpu(
   params.lhs_offset = checked_item_offset(st, st.size(), tag, out);
   params.rhs_offset = checked_item_offset(wf, wf.size(), tag, out);
   params.aux_offset = checked_item_offset(wm, wm.size(), tag, out);
-  params.shape[0] = checked_item_offset(h, h.size(), tag, out);
-  params.shape[1] = checked_item_offset(msg, msg.size(), tag, out);
+  params.shape[0] = checked_item_offset(h, h_span, tag, out);
+  params.shape[1] = checked_item_offset(msg, m_span, tag, out);
+  params.in_strides[0] = h_stride;
+  params.in_strides[1] = m_stride;
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
 
   std::array<omarchy::ComputeBinding, 6> bindings{
@@ -23828,8 +23892,25 @@ void InklingGatedMul::eval_gpu(
     return;
   }
   std::optional<array> x_mat, g_mat;
+  bool x_t0213 = false;
   if (!x_in.flags().row_contiguous) {
-    x_mat = materialize_batched_matrix(x_in, tag, out, s);
+    if (x_in.ndim() == 4 && x_in.offset() % x_in.itemsize() == 0 &&
+        x_in.shape(0) > 0 && x_in.shape(1) > 0 && x_in.shape(2) > 0 &&
+        x_in.shape(3) > 0) {
+      const int64_t L = x_in.shape(1);
+      const int64_t H = x_in.shape(2);
+      const int64_t D = x_in.shape(3);
+      if (x_in.strides(3) == 1 && x_in.strides(1) == D &&
+          x_in.strides(2) == L * D &&
+          (x_in.shape(0) == 1 || x_in.strides(0) == H * L * D) &&
+          omarchy::compute_index_span_fits(
+              x_in.offset() / x_in.itemsize(), x_in.size())) {
+        x_t0213 = true;
+      }
+    }
+    if (!x_t0213) {
+      x_mat = materialize_batched_matrix(x_in, tag, out, s);
+    }
   }
   if (!g_in.flags().row_contiguous) {
     g_mat = materialize_batched_matrix(g_in, tag, out, s);
@@ -23842,6 +23923,12 @@ void InklingGatedMul::eval_gpu(
   params.lhs_offset = checked_item_offset(xv, xv.size(), tag, out);
   params.rhs_offset = checked_item_offset(gv, gv.size(), tag, out);
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
+  if (x_t0213) {
+    params.flags = 1u;
+    params.shape[0] = checked_u32(static_cast<size_t>(x_in.shape(1)), tag, out);
+    params.shape[1] = checked_u32(static_cast<size_t>(x_in.shape(2)), tag, out);
+    params.shape[2] = checked_u32(static_cast<size_t>(x_in.shape(3)), tag, out);
+  }
 
   std::array<omarchy::ComputeBinding, 3> bindings{
       binding(xv), binding(gv), binding(out)};
@@ -24301,8 +24388,18 @@ void InklingMessageGatePostNorm::eval_gpu(
   if (!st_in.flags().row_contiguous) st_mat = materialize_batched_matrix(st_in, tag, out, s);
   if (!wf_in.flags().row_contiguous) wf_mat = materialize_batched_matrix(wf_in, tag, out, s);
   if (!wm_in.flags().row_contiguous) wm_mat = materialize_batched_matrix(wm_in, tag, out, s);
-  if (!h_in.flags().row_contiguous) h_mat = materialize_batched_matrix(h_in, tag, out, s);
-  if (!msg_in.flags().row_contiguous) msg_mat = materialize_batched_matrix(msg_in, tag, out, s);
+  uint32_t h_stride = 0u, m_stride = 0u;
+  size_t h_span = 0u, m_span = 0u;
+  if (!inkling_try_row_stride_2d(h_in, D, N, h_stride, h_span)) {
+    h_mat = materialize_batched_matrix(h_in, tag, out, s);
+    h_stride = checked_u32(D, tag, out);
+    h_span = h_mat->size();
+  }
+  if (!inkling_try_row_stride_2d(msg_in, D, N, m_stride, m_span)) {
+    msg_mat = materialize_batched_matrix(msg_in, tag, out, s);
+    m_stride = checked_u32(D, tag, out);
+    m_span = msg_mat->size();
+  }
   if (!lnw_in.flags().row_contiguous) lnw_mat = materialize_batched_matrix(lnw_in, tag, out, s);
   const array& st = st_mat ? *st_mat : st_in;
   const array& wf = wf_mat ? *wf_mat : wf_in;
@@ -24319,9 +24416,11 @@ void InklingMessageGatePostNorm::eval_gpu(
   params.lhs_offset = checked_item_offset(st, st.size(), tag, out);
   params.rhs_offset = checked_item_offset(wf, wf.size(), tag, out);
   params.aux_offset = checked_item_offset(wm, wm.size(), tag, out);
-  params.shape[0] = checked_item_offset(h, h.size(), tag, out);
-  params.shape[1] = checked_item_offset(msg, msg.size(), tag, out);
+  params.shape[0] = checked_item_offset(h, h_span, tag, out);
+  params.shape[1] = checked_item_offset(msg, m_span, tag, out);
   params.shape[2] = checked_item_offset(lnw, lnw.size(), tag, out);
+  params.in_strides[0] = h_stride;
+  params.in_strides[1] = m_stride;
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
 
   std::array<omarchy::ComputeBinding, 7> bindings{
@@ -24398,7 +24497,7 @@ void InklingQkvrNorm::eval_gpu(
   params.count = checked_u32(N, tag, qo);
   params.matrix_m = total_heads;
   params.matrix_n = checked_u32(Dq, tag, qo);
-  params.flags = (tau_ != 1.0f) ? 1u : 0u;
+  params.flags = ((tau_ != 1.0f) ? 1u : 0u) | (transpose_qkv_ ? 2u : 0u);
   params.alpha = qk_threshold_;
   params.beta = tau_;
   params.lhs_offset = checked_item_offset(qv, qv.size(), tag, qo);
@@ -24637,8 +24736,18 @@ void InklingMessageGatePreDown::eval_gpu(
     return;
   }
   std::optional<array> h_m, m_m, w_m;
-  if (!h_in.flags().row_contiguous) h_m = materialize_batched_matrix(h_in, tag, out, s);
-  if (!msg_in.flags().row_contiguous) m_m = materialize_batched_matrix(msg_in, tag, out, s);
+  uint32_t h_stride = 0u, m_stride = 0u;
+  size_t h_span = 0u, m_span = 0u;
+  if (!inkling_try_row_stride_2d(h_in, D, N, h_stride, h_span)) {
+    h_m = materialize_batched_matrix(h_in, tag, out, s);
+    h_stride = checked_u32(D, tag, out);
+    h_span = h_m->size();
+  }
+  if (!inkling_try_row_stride_2d(msg_in, D, N, m_stride, m_span)) {
+    m_m = materialize_batched_matrix(msg_in, tag, out, s);
+    m_stride = checked_u32(D, tag, out);
+    m_span = m_m->size();
+  }
   if (!w_in.flags().row_contiguous) w_m = materialize_batched_matrix(w_in, tag, out, s);
   const array& hv = h_m ? *h_m : h_in;
   const array& mv = m_m ? *m_m : msg_in;
@@ -24649,9 +24758,11 @@ void InklingMessageGatePreDown::eval_gpu(
   params.matrix_m = checked_u32(R, tag, out);
   params.matrix_n = checked_u32(D, tag, out);
   params.alpha = eps_;
-  params.lhs_offset = checked_item_offset(hv, hv.size(), tag, out);
-  params.rhs_offset = checked_item_offset(mv, mv.size(), tag, out);
+  params.lhs_offset = checked_item_offset(hv, h_span, tag, out);
+  params.rhs_offset = checked_item_offset(mv, m_span, tag, out);
   params.aux_offset = checked_item_offset(wv, wv.size(), tag, out);
+  params.in_strides[0] = h_stride;
+  params.in_strides[1] = m_stride;
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
 
   std::array<omarchy::ComputeBinding, 4> bindings{

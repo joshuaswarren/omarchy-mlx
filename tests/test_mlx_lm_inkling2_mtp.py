@@ -537,7 +537,12 @@ def test_mtp_fused_conv_multi_round_rewind_identical_to_greedy(monkeypatch):
         assert conv.mtp_windows is not None
         for w in conv.mtp_windows:
             if w is not None:
-                assert w.shape[1] == K_state + 4
+                if isinstance(w, tuple):
+                    prev_s, x_in = w
+                    assert prev_s.shape[1] == K_state
+                    assert x_in.shape[1] == 4
+                else:
+                    assert w.shape[1] == K_state + 4
 
     mtp_mod._rewind_kv_cache(cache_mtp, 4 - 2)
     mtp_mod._rewind_conv_states(cache_mtp, 2)
@@ -573,7 +578,12 @@ def test_mtp_fused_conv_multi_round_rewind_identical_to_greedy(monkeypatch):
         assert conv.mtp_windows is not None
         for w in conv.mtp_windows:
             if w is not None:
-                assert w.shape[1] == K_state + 4
+                if isinstance(w, tuple):
+                    prev_s, x_in = w
+                    assert prev_s.shape[1] == K_state
+                    assert x_in.shape[1] == 4
+                else:
+                    assert w.shape[1] == K_state + 4
 
     mtp_mod._rewind_kv_cache(cache_mtp, 4 - 1)
     mtp_mod._rewind_conv_states(cache_mtp, 1)

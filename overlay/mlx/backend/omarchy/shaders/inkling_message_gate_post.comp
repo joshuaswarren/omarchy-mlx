@@ -29,11 +29,14 @@ shared float s_states[256];
 float bf16_load(uint16_t raw) { return uintBitsToFloat(uint(raw) << 16u); }
 
 void main() {
-  uint t = gl_WorkGroupID.y;
   uint tid = gl_LocalInvocationID.x;
   uint D = params.matrix_m;
   uint R = params.matrix_k;
-  if (t >= params.count) return;
+  uint N = params.count;
+  uint t = gl_WorkGroupID.y;
+  if (t >= N) return;
+  uint h_stride = params.in_strides[0] != 0u ? params.in_strides[0] : D;
+  uint m_stride = params.in_strides[1] != 0u ? params.in_strides[1] : D;
   if (tid < R) s_states[tid] = bf16_load(states_data.values[params.lhs_offset + t * R + tid]);
   barrier();
 
@@ -54,8 +57,8 @@ void main() {
   dm = subgroupAdd(dm);
   if (lane == 0u) {
     out_data.values[params.output_offset + t * D + d] =
-        (1.0 - tanh(df)) * h_data.values[params.shape[0] + t * D + d] +
-        tanh(dm) * msg_data.values[params.shape[1] + t * D + d];
+        (1.0 - tanh(df)) * h_data.values[params.shape[0] + t * h_stride + d] +
+        tanh(dm) * msg_data.values[params.shape[1] + t * m_stride + d];
   }
 #else
   uint d = gl_GlobalInvocationID.x;
@@ -69,7 +72,7 @@ void main() {
     dm = fma(sv, wm_data.values[wm_base + r], dm);
   }
   out_data.values[params.output_offset + t * D + d] =
-      (1.0 - tanh(df)) * h_data.values[params.shape[0] + t * D + d] +
-      tanh(dm) * msg_data.values[params.shape[1] + t * D + d];
+      (1.0 - tanh(df)) * h_data.values[params.shape[0] + t * h_stride + d] +
+      tanh(dm) * msg_data.values[params.shape[1] + t * m_stride + d];
 #endif
 }
