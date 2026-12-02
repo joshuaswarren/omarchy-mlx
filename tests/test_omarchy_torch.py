@@ -1007,6 +1007,7 @@ class TestOmarchyTorchBackend(unittest.TestCase):
             ("reciprocal_", x, torch.reciprocal(x)),
             ("frac_", x, torch.frac(x)),
             ("rsqrt", xr, torch.rsqrt(xr)),
+            ("rsqrt_", xr, torch.rsqrt(xr)),
         ]
         for name, inp, ref in cases:
             lowering = ATEN_TABLE[name]

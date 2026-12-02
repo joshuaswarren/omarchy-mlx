@@ -8316,6 +8316,151 @@ TEST_CASE("gather_qmm sorted-expert tile route matches the f32 reference and the
   }
 }
 
+TEST_CASE("gather_qmm_tile_fp_default_part gates to G17C only") {
+  unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
+  CHECK_FALSE(omarchy::gather_qmm_tile_fp_default_part("Apple M1 Max (G13C C0)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_fp_default_part("Apple M1 (G13G B1)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_fp_default_part("Apple M2 Max (G14C C0)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_fp_default_part("Apple M5 (G18G A0)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_fp_default_part("llvmpipe (LLVM 19.1.7, 128 bits)"));
+  CHECK(omarchy::gather_qmm_tile_fp_default_part("Apple M5 Max (G17C B1)"));
+  setenv("MLX_OMARCHY_GATHER_QMM_TILE", "1", 1);
+  CHECK(omarchy::gather_qmm_tile_fp_default_part("Apple M1 Max (G13C C0)"));
+  setenv("MLX_OMARCHY_GATHER_QMM_TILE", "0", 1);
+  CHECK_FALSE(omarchy::gather_qmm_tile_fp_default_part("Apple M5 Max (G17C B1)"));
+  unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
+}
+
+TEST_CASE("gather_qmm_tile_fp handles sorted nvfp4, mxfp4, and mxfp8 prefill accurately") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr uint32_t kTileSharedBytes = (64u * 34u + 64u * 64u + 32u) * 4u;
+  if (!caps.storage_buffer_16bit_access ||
+      caps.max_compute_shared_memory_size < kTileSharedBytes ||
+      omarchy::device(0).compute().binding_limit() < 7) {
+    return;
+  }
+
+  auto run_fp_case = [&](std::vector<int> run_lengths,
+                         int n,
+                         int k,
+                         const std::string& mode,
+                         int group_size,
+                         int bits,
+                         bool with_gs,
+                         Dtype dtype,
+                         double tol) {
+    int experts = static_cast<int>(run_lengths.size());
+    int rows = 0;
+    std::vector<uint32_t> rhs_h;
+    for (int e = 0; e < experts; ++e) {
+      rows += run_lengths[e];
+      for (int i = 0; i < run_lengths[e]; ++i) {
+        rhs_h.push_back(static_cast<uint32_t>(e));
+      }
+    }
+    std::vector<float> x_h(static_cast<size_t>(rows) * k);
+    for (size_t i = 0; i < x_h.size(); ++i) {
+      x_h[i] = static_cast<float>((static_cast<int>((i * 29 + 7) % 19) - 9)) * 0.08f;
+    }
+    std::vector<float> w_h(static_cast<size_t>(experts) * n * k);
+    for (size_t i = 0; i < w_h.size(); ++i) {
+      w_h[i] = static_cast<float>((static_cast<int>((i * 37 + 13) % 23) - 11)) * 0.07f;
+    }
+    array x = astype(array(x_h.data(), Shape{rows, 1, k}, float32), dtype, stream);
+    array w_f = astype(array(w_h.data(), Shape{experts, n, k}, float32), dtype, stream);
+    std::optional<array> gs_q = std::nullopt;
+    std::optional<array> gs_gmm = std::nullopt;
+    if (with_gs) {
+      float scalar_gs = 1.25f;
+      gs_q = array(&scalar_gs, Shape{}, float32);
+      std::vector<float> gs_h(static_cast<size_t>(experts));
+      for (int e = 0; e < experts; ++e) {
+        gs_h[e] = 0.75f + 0.125f * static_cast<float>(e % 5);
+      }
+      gs_gmm = array(gs_h.data(), Shape{experts}, float32);
+    }
+    auto parts = quantize(w_f, group_size, bits, mode, gs_q, stream);
+    array rhs(rhs_h.data(), Shape{rows}, uint32);
+    REQUIRE(evaluation_error(x).empty());
+    REQUIRE(evaluation_error(parts[0]).empty());
+    REQUIRE(evaluation_error(parts[1]).empty());
+    REQUIRE(evaluation_error(rhs).empty());
+    if (gs_gmm) {
+      REQUIRE(evaluation_error(*gs_gmm).empty());
+    }
+
+    auto run_gather = [&](const char* tile_flag) {
+      if (tile_flag) {
+        setenv("MLX_OMARCHY_GATHER_QMM_TILE", tile_flag, 1);
+      } else {
+        unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
+      }
+      array out = gather_qmm(
+          x,
+          parts[0],
+          parts[1],
+          std::nullopt,
+          std::nullopt,
+          rhs,
+          /*transpose=*/true,
+          group_size,
+          bits,
+          mode,
+          gs_gmm,
+          /*sorted_indices=*/true,
+          stream);
+      REQUIRE(evaluation_error(out).empty());
+      int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+      return std::make_pair(readback_f32(stream, out), kernel);
+    };
+    auto tiled = run_gather("1");
+    auto per_row = run_gather("0");
+    auto default_run = run_gather(nullptr);
+    unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
+
+    const int64_t tile_kernel = static_cast<int64_t>(
+        dtype == float16 ? omarchy::ComputeKernel::GatherQmmTileFpF16
+                         : omarchy::ComputeKernel::GatherQmmTileFpBF16);
+    if (rows >= 64 && rows >= 4 * experts) {
+      REQUIRE_EQ(tiled.second, tile_kernel);
+      CHECK(per_row.second != tile_kernel);
+    } else {
+      CHECK(tiled.second != tile_kernel);
+    }
+    const bool expect_default_tile =
+        omarchy::gather_qmm_tile_fp_default_part(caps.device_name) &&
+        rows >= 64 && rows >= 24 * experts;
+    CHECK_EQ(default_run.second == tile_kernel, expect_default_tile);
+
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < tiled.first.size(); ++i) {
+      double d = static_cast<double>(tiled.first[i]) - static_cast<double>(per_row.first[i]);
+      double r = static_cast<double>(per_row.first[i]);
+      num += d * d;
+      den += r * r;
+    }
+    double err = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    CHECK_MESSAGE(
+        err <= tol,
+        "gather_qmm_tile_fp " << mode << " rows=" << rows << " rel_l2=" << err);
+  };
+
+  run_fp_case({50, 0, 31, 33, 64, 22}, 128, 128, "nvfp4", 16, 4, true, bfloat16, 0.01);
+  run_fp_case({4, 4, 4, 4, 4, 4, 4, 4, 32, 28}, 128, 128, "nvfp4", 16, 4, true, bfloat16, 0.01);
+  run_fp_case({24, 24, 24, 24}, 128, 128, "mxfp4", 32, 4, false, bfloat16, 0.01);
+  run_fp_case({24, 24, 24, 24}, 128, 128, "mxfp8", 32, 8, false, bfloat16, 0.01);
+  // Decode-scale (< 4 * experts) must stay off the tile route.
+  run_fp_case({1, 1, 1, 1, 1, 1, 1, 1}, 128, 128, "nvfp4", 16, 4, true, bfloat16, 0.01);
+  if (float16_available()) {
+    run_fp_case({40, 40, 40}, 128, 128, "nvfp4", 16, 4, true, float16, 0.005);
+    run_fp_case({24, 24, 24, 24}, 128, 128, "mxfp8", 32, 8, false, float16, 0.005);
+  }
+}
+
 // 6-bit affine weights (the Muse lm_head format) at up to 32 activation rows
 // take the streaming decode kernel on a 32-lane subgroup device. Odd n, k
 // beyond one 32-chunk pass and every group size cover the column clamp, the
