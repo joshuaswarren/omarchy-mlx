@@ -938,7 +938,8 @@ foreach(_capsim_profile IN ITEMS
             m3-max-g15c
             nvidia-c16-coopmat
             radv-rdna-subgroup64-pin32
-            rdna4-radv-coopmat16)
+            rdna4-radv-coopmat16
+            no-16bit-storage)
   add_test(NAME omarchy_capability_sim_tests/${_capsim_profile}
            COMMAND omarchy_capability_sim_tests ${_capsim_profile})
   set_tests_properties(omarchy_capability_sim_tests/${_capsim_profile}
