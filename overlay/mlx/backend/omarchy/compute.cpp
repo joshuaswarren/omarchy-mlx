@@ -590,6 +590,9 @@
 #include "quantize_int8_act_f32.h"
 #include "quantize_int8_act_f16.h"
 #include "quantize_int8_act_bf16.h"
+#include "quantize_int8_act_rht_f32.h"
+#include "quantize_int8_act_rht_f16.h"
+#include "quantize_int8_act_rht_bf16.h"
 #include "int8_matmul_f32coop_direct.h"
 #include "gather_int8_matmul_f32coop.h"
 #include "gather_int8_matmul_tile.h"
@@ -2696,6 +2699,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {quantize_int8_act_f16, quantize_int8_act_f16_size};
     case ComputeKernel::QuantizeInt8ActBF16Op:
       return {quantize_int8_act_bf16, quantize_int8_act_bf16_size};
+    case ComputeKernel::QuantizeInt8ActRhtF32Op:
+      return {quantize_int8_act_rht_f32, quantize_int8_act_rht_f32_size};
+    case ComputeKernel::QuantizeInt8ActRhtF16Op:
+      return {quantize_int8_act_rht_f16, quantize_int8_act_rht_f16_size};
+    case ComputeKernel::QuantizeInt8ActRhtBF16Op:
+      return {quantize_int8_act_rht_bf16, quantize_int8_act_rht_bf16_size};
     case ComputeKernel::Int8MatmulF32CoopDirectOp:
       return {int8_matmul_f32coop_direct, int8_matmul_f32coop_direct_size};
     case ComputeKernel::GatherInt8MatmulF32CoopOp:
