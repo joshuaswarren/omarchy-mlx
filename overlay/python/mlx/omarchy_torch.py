@@ -3157,6 +3157,96 @@ def _complex(re, im):
     z.imag = np.broadcast_to(np.asarray(b), z.shape)
     return mx.array(z)
 
+_LN2 = 0.6931471805599453
+
+
+def _logit(a, eps=None):
+    # aten.logit(self, eps): eps clamps the input into [eps, 1-eps] first,
+    # then returns log(x / (1-x)); None leaves the raw domain (poles -> +-inf).
+    a = _mx(a)
+    if eps is not None:
+        a = mx.clip(a, eps, 1.0 - eps)
+    return mx.log(a) - mx.log1p(mx.negative(a))
+
+
+def _logaddexp2(a, b):
+    # aten.logaddexp2 = log2(2^a + 2^b); logaddexp absorbs the base-2 scaling.
+    return mx.logaddexp(_mx(a) * _LN2, _mx(b) * _LN2) / _LN2
+
+
+def _logspace(start, end, steps, base=10.0, dtype=None, **_k):
+    # aten.logspace honors an explicit dtype kwarg (int dtypes truncate
+    # the powered values, matching the f32->int cast).
+    r = mx.power(float(base),
+                 mx.linspace(float(start), float(end), int(steps)))
+    if dtype is not None:
+        r = mx.astype(r, _mx_dtype("logspace", dtype, mx.float32))
+    return r
+
+
+def _cmp_ip(f):
+    # in-place comparisons write the boolean result into the
+    # destination, keeping self's dtype: float32.eq_ -> float32 0/1.
+    return lambda a, b: mx.astype(f(_mx(a), _mx(b)), _mx(a).dtype)
+
+
+def _hann_window(window_length, periodic=True, dtype=None, **_k):
+    # aten.hann_window: 0.5 - 0.5*cos(2*pi*i/D) with D = N (periodic) or
+    # N-1 (symmetric); N <= 1 returns ones on either form.
+    n = int(window_length)
+    dt = _mx_dtype("hann_window", dtype, mx.float32)
+    if n <= 1:
+        return mx.ones((max(n, 0),), dtype=dt)
+    denom = float(n if periodic else n - 1)
+    w = 0.5 - 0.5 * mx.cos(
+        mx.arange(n, dtype=mx.float32) * (2.0 * math.pi / denom))
+    return _maybe_cast(w, "hann_window dtype", dtype)
+
+
+def _clamp_min(a, min):
+    return mx.clip(_mx(a), _mx(min) if isinstance(min, mx.array) else min, None)
+
+
+def _clamp_max(a, max):
+    return mx.clip(_mx(a), None, _mx(max) if isinstance(max, mx.array) else max)
+
+
+def _copy_(a, src, non_blocking=False):
+    # aten.copy_(self, src): src broadcasts into self's shape and casts to
+    # self's dtype; the value result is the broadcasted src.
+    dst, s = _mx(a), _mx(src)
+    return mx.broadcast_to(s.astype(dst.dtype), dst.shape)
+
+
+def _pad_sequence(sequences, batch_first=False, padding_value=0.0):
+    # aten.pad_sequence: a list of (L, *) tensors padded to max L and stacked;
+    # batch_first picks (N, Lmax, *) over (Lmax, N, *).
+    seqs = [_mx(s) for s in sequences]
+    maxlen = max(s.shape[0] for s in seqs)
+    padded = [mx.pad(s, [(0, maxlen - s.shape[0])] + [(0, 0)] * (s.ndim - 1),
+                     constant_values=padding_value) for s in seqs]
+    return mx.stack(padded, axis=0 if batch_first else 1)
+
+
+def _empty_strided(size, stride, dtype=None, **_k):
+    # A value-semantics bridge cannot observe strides; empty -> zeros like
+    # the existing "empty" binding.
+    return mx.zeros(tuple(size), dtype=_mx_dtype("empty_strided", dtype))
+
+
+def _empty_permuted(size, physical_layout, dtype=None, **_k):
+    return mx.zeros(tuple(size), dtype=_mx_dtype("empty_permuted", dtype))
+
+
+def _new_empty_strided(a, size, stride, dtype=None, **_k):
+    # aten.new_empty_strided keeps self's dtype unless dtype is passed.
+    dt = _mx_dtype("new_empty_strided", dtype, _mx(a).dtype)
+    return mx.zeros(tuple(size), dtype=dt)
+
+
+def _broadcast_tensors(tensors):
+    return tuple(mx.broadcast_arrays(*[_mx(t) for t in tensors]))
+
 
 
 # --- FFT r/i/h variants (PT-AL-t) ----------------------------------------------
@@ -3599,6 +3689,73 @@ _FUNC_SPECS = {
     "arctan2_": lambda a, b: mx.atan2(_mx(a), _mx(b)),
     "hypot_": lambda a, b: mx.sqrt(mx.square(_mx(a)) + mx.square(_mx(b))),
     "sinc_": lambda a: mx.where(mx.equal(_mx(a), 0), mx.ones_like(_mx(a)), mx.sin(_mx(a) * math.pi) / (_mx(a) * math.pi)),
+    # Elementwise completeness: name aliases, *_ in-place spellings of
+    # bound ops, and the remaining composable pure ops.
+    "divide": lambda a, b, *k: _mx(a) / _mx(b),
+    "divide_": lambda a, b, *k: _mx(a) / _mx(b),
+    "true_divide": lambda a, b, *k: _mx(a) / _mx(b),
+    "true_divide_": lambda a, b, *k: _mx(a) / _mx(b),
+    "multiply": lambda a, b, *k: _mx(a) * _mx(b),
+    "multiply_": lambda a, b, *k: _mx(a) * _mx(b),
+    "subtract": lambda a, b, *k: _mx(a) - _mx(b),
+    "subtract_": lambda a, b, *k: _mx(a) - _mx(b),
+    "mul_": lambda a, b, *k: _mx(a) * _mx(b),
+    "div_": lambda a, b, *k: _mx(a) / _mx(b),
+    "sub_": lambda a, b, *k: _mx(a) - _mx(b),
+    "pow_": lambda a, b: mx.power(_mx(a), _mx(b)),
+    "ne_": _cmp_ip(mx.not_equal),
+    "eq_": _cmp_ip(mx.equal),
+    "ge_": _cmp_ip(mx.greater_equal),
+    "gt_": _cmp_ip(mx.greater),
+    "le_": _cmp_ip(mx.less_equal),
+    "lt_": _cmp_ip(mx.less),
+    "greater_": _cmp_ip(mx.greater),
+    "less_": _cmp_ip(mx.less),
+    "not_equal_": _cmp_ip(mx.not_equal),
+    "greater_equal": lambda a, b: mx.greater_equal(_mx(a), _mx(b)),
+    "greater_equal_": _cmp_ip(mx.greater_equal),
+    "less_equal": lambda a, b: mx.less_equal(_mx(a), _mx(b)),
+    "less_equal_": _cmp_ip(mx.less_equal),
+    "logical_xor": lambda a, b: mx.logical_xor(_mx(a), _mx(b)),
+    "logical_xor_": _cmp_ip(mx.logical_xor),
+    "isneginf": mx.isneginf, "isposinf": mx.isposinf,
+    "bitwise_not": mx.bitwise_invert, "bitwise_not_": mx.bitwise_invert,
+    "sqrt_": mx.sqrt, "exp_": mx.exp, "log_": mx.log,
+    "log2": mx.log2, "log2_": mx.log2,
+    "log10": mx.log10, "log10_": mx.log10,
+    "exp2": lambda a: mx.power(2.0, _mx(a)),
+    "exp2_": lambda a: mx.power(2.0, _mx(a)),
+    "square": mx.square, "square_": mx.square,
+    "sin_": mx.sin, "cos_": mx.cos, "sinh_": mx.sinh, "cosh_": mx.cosh,
+    "erf_": mx.erf, "neg_": mx.negative, "abs_": mx.abs,
+    "floor_": mx.floor, "ceil_": mx.ceil, "round_": mx.round,
+    "sign_": mx.sign, "sgn": mx.sign, "sgn_": mx.sign,
+    "sigmoid_": mx.sigmoid, "tanh_": mx.tanh,
+    "relu_": lambda a, inplace=False: mx.maximum(a, 0.0),
+    "relu6": lambda a: mx.clip(_mx(a), 0.0, 6.0),
+    "relu6_": lambda a: mx.clip(_mx(a), 0.0, 6.0),
+    "absolute": mx.abs, "absolute_": mx.abs,
+    "positive": mx.positive,
+    "fix": mx.trunc, "fix_": mx.trunc,
+    "remainder_": _remainder, "fmod_": _fmod,
+    "trunc_": mx.trunc,
+    "lerp_": lambda a, b, weight=1.0: _mx(a) + _mx(weight) * (_mx(b) - _mx(a)),
+    "cumprod_": lambda a, dim, dtype=None: _maybe_cast(mx.cumprod(a, axis=dim), "cumprod dtype", dtype),
+    "clip_": lambda a, min=None, max=None: mx.clip(a, min if min is not None else -float("inf"), max if max is not None else float("inf")),
+    "clamp_min": _clamp_min, "clamp_min_": _clamp_min,
+    "clamp_max": _clamp_max, "clamp_max_": _clamp_max,
+    "logit": _logit, "logit_": _logit,
+    "logaddexp2": _logaddexp2,
+    "logspace": _logspace,
+    "hann_window": _hann_window,
+    "pad_sequence": _pad_sequence,
+    "to_dense": lambda a: _mx(a),
+    "alias_copy": lambda a: _mx(a),
+    "copy_": _copy_,
+    "empty_strided": _empty_strided,
+    "empty_permuted": _empty_permuted,
+    "new_empty_strided": _new_empty_strided,
+    "broadcast_tensors": _broadcast_tensors,
     "expm1": mx.expm1, "expm1_": mx.expm1,
     "logaddexp": lambda a, b: mx.logaddexp(_mx(a), _mx(b)),
     "outer": mx.outer, "einsum": lambda *a: mx.einsum(*a),
