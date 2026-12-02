@@ -4385,7 +4385,7 @@ void dispatch_gather_qmm(
         binding(lhs_d),
         binding(rhs_d),
         gs_d ? binding(*gs_d) : binding(rhs_d)};
-    constexpr uint32_t kGatherQmmFp4LutSharedBytes = 256u * (4u + 4u);
+    constexpr uint32_t kGatherQmmFp4LutSharedBytes = 256u * (8u + 4u);
     const char* fp4_lut_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
     const bool use_fp4_lut = out.dtype() == bfloat16 && bits == 4 &&
         (fp4_lut_env == nullptr || fp4_lut_env[0] != '0') &&
@@ -4396,7 +4396,7 @@ void dispatch_gather_qmm(
           fp_caps,
           true,
           "GatherQmmFp4WordBF16",
-          "shared_memory>=2048",
+          "shared_memory>=3072",
           fp_hw.max_compute_shared_memory_size >=
               kGatherQmmFp4LutSharedBytes);
     }

@@ -7929,7 +7929,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
         omarchy::device(0).compute().binding_limit() >= 7;
   }
   const bool has_fp4_lut = has_direct_word &&
-      caps.max_compute_shared_memory_size >= 2048u;
+      caps.max_compute_shared_memory_size >= 3072u;
   std::mt19937 gen(93);
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
   std::uniform_int_distribution<uint32_t> word_dist(0u, 0xFFFFFFFFu);
@@ -8160,6 +8160,49 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
             std::abs(static_cast<double>(big_got[i]) - static_cast<double>(big_ref[i])));
       }
       CHECK_LE(big_diff, 8e-3 * big_mag);
+
+      // Extreme-activation cancellation test: x[14] = -2^127, x[15] = +2^127
+      // with weight 6.0 (nibble 0x7) and scale 1.0 (fp8 0x38). In the 2^-14
+      // scaled domain these products cancel to exact 0.0 without overflowing
+      // f32, matching GatherQmmFpWordBF16 bit for bit.
+      constexpr int ext_k = 64;
+      constexpr int ext_n = 4;
+      std::vector<float> x_ext_v(ext_k, 0.0f);
+      x_ext_v[14] = -std::ldexp(1.0f, 127);
+      x_ext_v[15] = std::ldexp(1.0f, 127);
+      array x_ext = astype(
+          array(x_ext_v.begin(), Shape{1, 1, ext_k}, float32),
+          bfloat16, stream);
+      std::vector<uint32_t> w_ext_v(static_cast<size_t>(ext_n) * (ext_k / 8), 0x77777777u);
+      array w_ext(w_ext_v.begin(), Shape{1, ext_n, ext_k / 8}, uint32);
+      std::vector<uint8_t> s_ext_v(static_cast<size_t>(ext_n) * (ext_k / 16), 0x38u);
+      array s_ext(s_ext_v.begin(), Shape{1, ext_n, ext_k / 16}, uint8);
+      array idx_zero(std::vector<uint32_t>{0u}.begin(), Shape{1}, uint32);
+
+      setenv("MLX_OMARCHY_GATHER_QMM_FP4_LUT", "0", 1);
+      array ext_leg_arr = gather_qmm(
+          x_ext, w_ext, s_ext, std::nullopt, idx_zero, idx_zero, true,
+          16, 4, "nvfp4", std::nullopt, false, stream);
+      REQUIRE(evaluation_error(ext_leg_arr).empty());
+      std::vector<float> ext_leg = readback_f32(stream, ext_leg_arr);
+
+      unsetenv("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
+      array ext_got_arr = gather_qmm(
+          x_ext, w_ext, s_ext, std::nullopt, idx_zero, idx_zero, true,
+          16, 4, "nvfp4", std::nullopt, false, stream);
+      REQUIRE(evaluation_error(ext_got_arr).empty());
+      if (has_fp4_lut) {
+        CHECK_EQ(
+            omarchy::trace::counters().last_dispatched_kernel.load(),
+            static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmFp4WordBF16));
+      }
+      std::vector<float> ext_got = readback_f32(stream, ext_got_arr);
+      REQUIRE_EQ(ext_got.size(), ext_leg.size());
+      for (size_t i = 0; i < ext_got.size(); ++i) {
+        CHECK(std::isfinite(ext_got[i]));
+        CHECK_EQ(ext_got[i], 0.0f);
+        CHECK_EQ(ext_got[i], ext_leg[i]);
+      }
     }
 
     // Scalar global scale via gather_qqmm (gs_scalar.size() == 1 at nonzero offset).
