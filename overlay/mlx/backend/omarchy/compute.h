@@ -1797,6 +1797,11 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count so earlier ComputeKernel ids stay stable.
   SdpaFlashCoopmat16NaxF16Hd64,
   SdpaFlashCoopmat16NaxF16Hd128,
+  // Fused single-pass 16x16x16 float16 cooperative-matrix dense FP quantized
+  // prefill (nvfp4/mxfp4/mxfp8, shaders/qmm_prefill_fp_coopmat16_nax_f16.comp,
+  // 12 KiB shmem, float32 e8m0 post-scale). Appended before Count so earlier
+  // ComputeKernel ids stay stable.
+  QmmPrefillFpCoopmat16NaxF16,
   Count,
 };
 
