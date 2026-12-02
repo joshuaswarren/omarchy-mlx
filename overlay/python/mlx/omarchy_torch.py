@@ -3306,6 +3306,216 @@ def _ihfftn(a, s=None, dim=None, norm=None):
     return mx.conj(mx.fft.rfftn(
         a, list(s), axes=ax,
         norm=_fft_swap_norm(norm, "aten.fft_ihfftn")))
+def _loss_elem_bwd(go, g, reduction, name):
+    # elementwise loss backward: mean divides by numel; go broadcasts
+    if reduction not in (0, 1, 2):
+        _raise("aten." + name + " reduction")
+    if reduction == 1:
+        return g * _mx(go) / g.size
+    return g * mx.broadcast_to(_mx(go), g.shape)
+
+
+def _mse_bwd(go, x, y, reduction):
+    return _loss_elem_bwd(go, 2.0 * (_mx(x) - _mx(y)), reduction, "mse_loss_backward")
+
+
+def _huber_bwd(go, x, y, reduction, delta):
+    return _loss_elem_bwd(go, mx.clip(_mx(x) - _mx(y), -delta, delta),
+                          reduction, "huber_loss_backward")
+
+
+def _smooth_l1_bwd(go, x, y, reduction, beta):
+    d = _mx(x) - _mx(y)
+    g = mx.where(mx.abs(d) < beta, d / beta, mx.sign(d))
+    return _loss_elem_bwd(go, g, reduction, "smooth_l1_loss_backward")
+
+
+def _soft_margin_bwd(go, x, y, reduction):
+    x, y = _mx(x), _mx(y)
+    return _loss_elem_bwd(go, -y * mx.sigmoid(-y * x),
+                          reduction, "soft_margin_loss_backward")
+
+
+def _bce_bwd(go, x, y, weight, reduction):
+    x, y = _mx(x), _mx(y)
+    g = (x - y) / mx.maximum(x * (1.0 - x), 1e-12)
+    if weight is not None:
+        g = g * _mx(weight)
+    return _loss_elem_bwd(go, g, reduction, "binary_cross_entropy_backward")
+
+
+def _nll_masks(self, target, weight, ignore_index):
+    # shared nll forward/backward pieces: flat (N*S, C) view, target flat
+    a = _mx(self)
+    if a.ndim < 2:
+        _raise("aten.nll_loss dims")
+    n, c = a.shape[0], a.shape[1]
+    s = int(np.prod(a.shape[2:]))
+    af = mx.reshape(a, (n, c, s))
+    af = mx.transpose(af, axes=(0, 2, 1))
+    af = mx.reshape(af, (n * s, c))
+    t = mx.reshape(_mx(target), (n * s,))
+    return af, t, (n, c, s), a.shape
+
+
+def _nll_loss_nd(self, target, weight, reduction, ignore_index):
+    af, t, (n, c, s), shape = _nll_masks(self, target, weight, ignore_index)
+    ti = _mx(t).astype(mx.int32)
+    keep = ti != ignore_index
+    tic = mx.where(keep, ti, mx.zeros_like(ti))
+    w_t = mx.take(_mx(weight), tic, axis=0) if weight is not None \
+        else mx.ones((n * s,), dtype=af.dtype)
+    v = mx.take_along_axis(af, mx.expand_dims(tic, -1), axis=1)
+    per = mx.reshape(v, (n * s,)) * w_t
+    per = mx.where(keep, per, mx.zeros_like(per))
+    if reduction == 0:
+        return mx.reshape(-per, (n,) + tuple(shape[2:]))
+    tot = -mx.sum(per)
+    if reduction == 2:
+        return tot
+    if reduction == 1:
+        tw = mx.sum(mx.where(keep, w_t, mx.zeros_like(w_t)))
+        return tot / tw
+    _raise("aten.nll_loss_nd reduction")
+
+
+def _nll_bwd(go, self, target, weight, reduction, ignore_index, total_weight, name):
+    af, t, (n, c, s), shape = _nll_masks(self, target, weight, ignore_index)
+    ti = _mx(t).astype(mx.int32)
+    keep = ti != ignore_index
+    tic = mx.where(keep, ti, mx.zeros_like(ti))
+    w_t = mx.take(_mx(weight), tic, axis=0) if weight is not None \
+        else mx.ones((n * s,), dtype=af.dtype)
+    if reduction == 1:
+        g = mx.broadcast_to(_mx(go) / _mx(total_weight), (n * s,))
+    elif reduction in (0, 2):
+        g = mx.broadcast_to(mx.reshape(_mx(go), (-1,)), (n * s,))
+    else:
+        _raise("aten." + name + " reduction")
+    g = -w_t * g
+    g = mx.where(keep, g, mx.zeros_like(g))
+    onehot = mx.arange(c) == mx.expand_dims(tic, -1)
+    gf = mx.reshape(onehot.astype(af.dtype) * mx.expand_dims(g, -1), (n, s, c))
+    gf = mx.transpose(gf, axes=(0, 2, 1))
+    return mx.reshape(gf, shape)
+
+
+def _multilabel_margin_fwd(self, target, reduction):
+    a = _mx(self)
+    squeeze = a.ndim == 1
+    if a.ndim == 1:
+        a = mx.expand_dims(a, 0)
+        tgt = mx.expand_dims(_mx(target), 0)
+    elif a.ndim == 2:
+        tgt = _mx(target)
+    else:
+        _raise("aten.multilabel_margin_loss dims")
+    n, c = a.shape
+    ti = tgt.astype(mx.int32)
+    listed = ti != -1
+    # is_target[c] = 1 iff class c appears in the row's target list
+    onehot = mx.expand_dims(mx.arange(c), 0) == mx.expand_dims(ti, -1)
+    is_target = mx.max(onehot.astype(mx.int32), axis=1).astype(a.dtype)
+    # loss row: sum over listed j, non-target i of max(0, 1 - x_j + x_i) / C
+    xj = mx.expand_dims(a, -1)  # (n, c, 1)
+    xi = mx.expand_dims(a, 1)   # (n, 1, c)
+    hinge = mx.maximum(1.0 - xj + xi, 0.0)
+    jmask = mx.expand_dims(is_target, -1)
+    imask = mx.expand_dims(1.0 - is_target, 1)
+    rows = mx.sum(hinge * jmask * imask, axis=(1, 2)) / c
+    if reduction == 0:
+        out = mx.reshape(rows, ()) if squeeze else rows
+    elif reduction == 1:
+        out = mx.mean(rows)
+    elif reduction == 2:
+        out = mx.sum(rows)
+    else:
+        _raise("aten.multilabel_margin_loss reduction")
+    return out, is_target
+
+
+def _embedding_dense_bwd(grad_output, indices, num_weights, padding_idx,
+                         scale_grad_by_freq):
+    go, idx = _mx(grad_output), _mx(indices)
+    d = go.shape[-1]
+    fi = mx.reshape(idx, (-1,)).astype(mx.int32)
+    g = mx.reshape(go, (fi.shape[0], d))
+    oh = mx.expand_dims(fi, -1) == mx.expand_dims(
+        mx.arange(int(num_weights)), 0)
+    if scale_grad_by_freq:
+        cnt = mx.maximum(mx.sum(oh.astype(g.dtype), axis=0), 1.0)
+        g = g / mx.reshape(mx.take(cnt, fi, axis=0), (-1, 1))
+    w = mx.matmul(mx.transpose(oh.astype(g.dtype)), g)
+    if padding_idx >= 0 and padding_idx < int(num_weights):
+        row = mx.zeros((1, d), dtype=w.dtype)
+        w = mx.concatenate(
+            [w[:padding_idx], row, w[padding_idx + 1:]], axis=0)
+    return w
+
+
+def _ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0,
+              reduction=1, zero_infinity=False):
+    lp = _mx(log_probs)
+    if lp.ndim != 3:
+        _raise("aten.ctc_loss dims")
+    t_max, nb, _ = lp.shape
+    if not isinstance(targets, mx.array):
+        targets = _mx(targets)
+    tg = _mx(targets).astype(mx.int32)
+    if not isinstance(input_lengths, mx.array):
+        input_lengths = mx.array(
+            input_lengths.tolist() if hasattr(input_lengths, "tolist")
+            else list(input_lengths))
+    if not isinstance(target_lengths, mx.array):
+        target_lengths = mx.array(
+            target_lengths.tolist() if hasattr(target_lengths, "tolist")
+            else list(target_lengths))
+    il = [int(v) for v in input_lengths.tolist()]
+    tl = [int(v) for v in target_lengths.tolist()]
+    if tg.ndim == 2:
+        rows = [[int(v) for v in tg[i].tolist()[:tl[i]]] for i in range(nb)]
+    else:
+        flat = [int(v) for v in tg.tolist()]
+        rows, off = [], 0
+        for l in tl:
+            rows.append(flat[off:off + l]); off += l
+    neg_inf = float("-inf")
+    losses = []
+    for b in range(nb):
+        seq = [blank]
+        for v in rows[b]:
+            seq.extend((v, blank))
+        ns = len(seq)
+        lpb = lp[:, b, :]
+        if ns > 1:
+            prev = mx.concatenate(
+                [lpb[0, seq[0:1]], lpb[0, seq[1:2]],
+                 mx.full((ns - 2,), neg_inf)])
+        else:
+            prev = mx.reshape(lpb[0, seq[0]], (1,))
+        for t in range(1, il[b]):
+            emit = mx.take(lpb[t], mx.array(seq), axis=0)
+            a1 = mx.concatenate([mx.array([neg_inf]), prev[:-1]])
+            a2 = mx.array(
+                ([neg_inf, neg_inf] + [float(v) for v in prev[:-2]])[:ns])
+            ok = [s >= 2 and seq[s] != blank and seq[s] != seq[s - 2]
+                  for s in range(ns)]
+            a2 = mx.where(mx.array(ok), a2, mx.full((ns,), neg_inf))
+            prev = emit + mx.logaddexp(mx.logaddexp(prev, a1), a2)
+        nll = (-prev[0] if ns == 1
+               else -mx.logaddexp(prev[ns - 1], prev[ns - 2]))
+        losses.append(mx.reshape(nll, ()))
+    losses = mx.stack(losses)
+    if zero_infinity:
+        losses = mx.where(mx.isinf(losses), mx.zeros_like(losses), losses)
+    if reduction == 0:
+        return losses
+    if reduction == 2:
+        return mx.sum(losses)
+    if reduction == 1:
+        return mx.mean(losses / mx.array(tl, dtype=losses.dtype))
+    _raise("aten.ctc_loss reduction")
+
 
 _FUNC_SPECS = {
     # distance functions + meshgrid, PT-AL-s
@@ -3577,6 +3787,20 @@ _FUNC_SPECS = {
     "nanmean": _nanmean,
     "group_norm": _group_norm,
     "interpolate": _interpolate,
+    # loss backwards + extras (PT-AL-aj)
+    "nll_loss_nd": _nll_loss_nd,
+    "nll_loss_backward": lambda go, s, t, w, red, ign, tw: _nll_bwd(
+        go, s, t, w, red, ign, tw, "nll_loss_backward"),
+    "nll_loss2d_backward": lambda go, s, t, w, red, ign, tw: _nll_bwd(
+        go, s, t, w, red, ign, tw, "nll_loss2d_backward"),
+    "mse_loss_backward": _mse_bwd,
+    "huber_loss_backward": _huber_bwd,
+    "smooth_l1_loss_backward": _smooth_l1_bwd,
+    "soft_margin_loss_backward": _soft_margin_bwd,
+    "binary_cross_entropy_backward": _bce_bwd,
+    "multilabel_margin_loss_forward": _multilabel_margin_fwd,
+    "embedding_dense_backward": _embedding_dense_bwd,
+    "ctc_loss": _ctc_loss,
     "softmax": _softmax,
     "_softmax": lambda a, dim, half=False: mx.softmax(a, axis=dim),
     "gelu": lambda a, approximate="none": a * mx.sigmoid(1.702 * a) if approximate == "tanh" else 0.5 * a * (1.0 + mx.erf(a / math.sqrt(2.0))),
