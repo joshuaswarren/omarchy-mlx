@@ -173,3 +173,41 @@ def write_checkpoint(directory, state, quant_method, f8_keys=()):
     (directory / "model.safetensors.index.json").write_text(json.dumps(index))
     (directory / "config.json").write_text(json.dumps({**CONFIG, "quantization_config": {"quant_method": quant_method}}))
     return directory
+
+
+# Ergo's chat format (Label<ctrl0>text<ctrl100>, turns joined by a newline, every assistant turn opens with its
+# reasoning block) reduced to what the tests send: no tools, no default system prompt.
+CHAT_TEMPLATE = (
+    "{%- set labels = {'system': 'System', 'user': 'User', 'assistant': 'Assistant'} -%}"
+    "{%- for m in messages -%}"
+    "{{- ('\\n' if not loop.first else '') ~ labels[m.role] ~ '<ctrl0>' -}}"
+    "{%- if m.role == 'assistant' -%}{{- '<ctrl1><ctrl2>' -}}{%- endif -%}"
+    "{{- m.content ~ '<ctrl100>' -}}"
+    "{%- endfor -%}"
+    "{%- if add_generation_prompt -%}{{- '\\nAssistant<ctrl0><ctrl1>' -}}{%- endif -%}"
+)
+SPECIAL = ["<pad>", "<eos>", "<bos>", "<unk>", "System", "User", "Assistant", "<ctrl0>", "<ctrl1>", "<ctrl2>", "<ctrl100>"]
+
+
+def write_tokenizer(directory):
+    """A word-level tokenizer over the CONFIG vocabulary with Ergo's control tokens at their real roles: <ctrl100>
+    (id 10 here, 248 in the release) closes a turn and stops generation like <eos>, as the release's
+    generation_config.json says. The words are t11 ... t127."""
+    import json
+    from pathlib import Path
+
+    from tokenizers import AddedToken, Tokenizer, models, pre_tokenizers
+
+    directory = Path(directory)
+    vocab = {token: i for i, token in enumerate(SPECIAL)}
+    vocab.update({f"t{i}": i for i in range(len(SPECIAL), CONFIG["vocab_size"])})
+    tok = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    tok.add_special_tokens([AddedToken(t, special=True) for t in SPECIAL if t.startswith("<")])
+    tok.save(str(directory / "tokenizer.json"))
+    (directory / "tokenizer_config.json").write_text(json.dumps({
+        "tokenizer_class": "PreTrainedTokenizerFast", "bos_token": "<bos>", "eos_token": "<ctrl100>",
+        "unk_token": "<unk>", "pad_token": "<pad>"}))
+    (directory / "chat_template.jinja").write_text(CHAT_TEMPLATE)
+    (directory / "generation_config.json").write_text(json.dumps({"eos_token_id": [1, 10]}))
+    return directory

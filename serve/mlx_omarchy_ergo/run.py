@@ -1,16 +1,21 @@
 """Run a released Ergo checkpoint on one machine, streaming the routed experts that do not fit.
 
     python -m mlx_omarchy_ergo.run MODEL_DIR --stream-gb 16 --max-tokens 32 --prompt "What is 17 * 23?"
+    python -m mlx_omarchy_ergo.run MODEL_DIR --stream-gb 16 --max-tokens 2048 --chat
 
 Every MoE layer streams its experts (--stream all, the default) or none (--stream none); the rest of the model stays
 resident: for the MXFP4 release about 47 GiB (8 GiB float32 embedding, 4 GiB head, 1.3 GiB dense layer 0 and
-0.54 GiB per MoE layer). Prints the text, the decode rate and the expert cache's hit and read counts.
+0.54 GiB per MoE layer). Sampling defaults to the model card's (temperature 1.0, top_p 0.99). Prints the reasoning, then
+the answer, the decode rate and the expert cache's hit and read counts. --chat keeps the conversation: each answer,
+without its reasoning, goes back into the next prompt.
 """
 
 import argparse
 import sys
 import time
 from pathlib import Path
+
+from . import REASONING_END, SAMPLING
 
 
 def load(path, stream="all", cache_gb=8.0):
@@ -48,32 +53,67 @@ def _provenance():
     return f"provenance: unresolved ({error})"
 
 
+def reply(model, tokenizer, prompt, max_tokens, sampler, write):
+    """Stream one completion through `write`, the answer on its own line after the reasoning. Returns (the answer, the
+    last response); the answer is empty when the reasoning did not end within max_tokens."""
+    from mlx_lm.generate import stream_generate
+
+    pieces, last = [], None
+    for last in stream_generate(model, tokenizer, prompt, max_tokens=max_tokens, sampler=sampler):
+        pieces.append(last.text)
+        write(last.text.replace(REASONING_END, "\n\n"))
+    return "".join(pieces).partition(REASONING_END)[2], last
+
+
+def _prompts():
+    while True:
+        try:
+            line = input("> ").strip()
+        except EOFError:
+            return
+        if line:
+            yield line
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("model")
     p.add_argument("--prompt", default="What is 17 * 23? Answer briefly.")
+    p.add_argument("--chat", action="store_true", help="read prompts from stdin and keep the conversation")
     p.add_argument("--max-tokens", type=int, default=32)
+    p.add_argument("--temp", type=float, default=SAMPLING["temperature"], help="0 for greedy")
+    p.add_argument("--top-p", type=float, default=SAMPLING["top_p"])
+    p.add_argument("--seed", type=int)
     p.add_argument("--stream", choices=["all", "none"], default="all")
     p.add_argument("--stream-gb", type=float, default=8.0, help="device expert cache, GiB")
     p.add_argument("--raw", action="store_true", help="send the prompt as is, without the chat template")
     a = p.parse_args(argv)
 
     import mlx.core as mx
-    from mlx_lm.generate import stream_generate
+    from mlx_lm.sample_utils import make_sampler
 
     print(_provenance(), flush=True)
     t0 = time.perf_counter()
     model, tokenizer, store = load(a.model, a.stream, a.stream_gb)
     print(f"loaded in {time.perf_counter() - t0:.1f} s, active {mx.get_active_memory() / 2**30:.2f} GiB", flush=True)
-    prompt = a.prompt if a.raw else tokenizer.apply_chat_template([{"role": "user", "content": a.prompt}], add_generation_prompt=True)
-    last = None
-    for last in stream_generate(model, tokenizer, prompt, max_tokens=a.max_tokens):
-        sys.stdout.write(last.text)
+    if a.seed is not None:
+        mx.random.seed(a.seed)
+    sampler = make_sampler(temp=a.temp, top_p=a.top_p)
+
+    def write(text):
+        sys.stdout.write(text)
         sys.stdout.flush()
-    print()
-    if last is not None:
-        print(f"prompt {last.prompt_tokens} tok at {last.prompt_tps:.3f} tok/s; generated {last.generation_tokens} tok at "
-              f"{last.generation_tps:.3f} tok/s; peak {last.peak_memory:.2f} GB")
+
+    messages = []
+    for text in _prompts() if a.chat else [a.prompt]:
+        messages.append({"role": "user", "content": text})
+        prompt = text if a.raw else tokenizer.apply_chat_template(messages, add_generation_prompt=True)
+        answer, last = reply(model, tokenizer, prompt, a.max_tokens, sampler, write)
+        messages.append({"role": "assistant", "content": answer})
+        print()
+        if last is not None:
+            print(f"prompt {last.prompt_tokens} tok at {last.prompt_tps:.3f} tok/s; generated {last.generation_tokens} tok "
+                  f"at {last.generation_tps:.3f} tok/s; peak {last.peak_memory:.2f} GB")
     if store is not None:
         print(f"expert cache: {store.hits} hits, {store.misses} misses, {store.read_bytes / 2**30:.2f} GiB read, "
               f"{store.held / 2**30:.2f} GiB held")
