@@ -3022,9 +3022,13 @@ _FUNC_SPECS = {
     "swapaxes": lambda a, d0, d1: mx.swapaxes(a, d0, d1),
     "flip": _flip, "rot90": _rot90,
     "abs": mx.abs, "sign": mx.sign,
+    # aten.sign/sgn: sign(0)=0 and sign(NaN)=0.0 — sign-bit extraction, not
+    # copysign of the value; mx.sign matches both.
+    "sgn": mx.sign,
     "maximum": mx.maximum, "minimum": mx.minimum, "fmax": mx.maximum, "fmin": mx.minimum,
     "floor": mx.floor, "ceil": mx.ceil, "round": mx.round, "floor_divide": mx.floor_divide,
     "negative": mx.negative, "isnan": mx.isnan, "isinf": mx.isinf,
+    "isposinf": mx.isposinf, "isneginf": mx.isneginf,
     "isfinite": lambda a: mx.logical_not(mx.isinf(a)),
     "linspace": lambda s, e, n, **k: mx.linspace(s, e, n),
     "arange": lambda *a, **k: mx.arange(*a),
