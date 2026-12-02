@@ -33,6 +33,21 @@ def load(path, stream="all", cache_gb=8.0):
     return model, tokenizer, store
 
 
+def _provenance():
+    """The provenance line of the loaded libmlx (AGENTS.md: printed beside every measurement)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    try:
+        from mlx_provenance import native_provenance, provenance_line
+    except ImportError as exc:
+        return f"provenance: unresolved ({exc})"
+    for kwargs in ({}, {"upstream_cpu": True}):
+        try:
+            return provenance_line(native_provenance(**kwargs))
+        except Exception as exc:  # the macOS probe fails on Linux and the reverse
+            error = exc
+    return f"provenance: unresolved ({error})"
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("model")
@@ -46,6 +61,7 @@ def main(argv=None):
     import mlx.core as mx
     from mlx_lm.generate import stream_generate
 
+    print(_provenance(), flush=True)
     t0 = time.perf_counter()
     model, tokenizer, store = load(a.model, a.stream, a.stream_gb)
     print(f"loaded in {time.perf_counter() - t0:.1f} s, active {mx.get_active_memory() / 2**30:.2f} GiB", flush=True)

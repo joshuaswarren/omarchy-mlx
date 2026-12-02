@@ -274,6 +274,7 @@ class IntegrationTests(unittest.TestCase):
             with contextlib.redirect_stdout(out):
                 run.main([str(path), "--raw", "--prompt", "t5 t9 t17", "--max-tokens", "4", "--stream-gb", "0.001"])
         self.assertIn("generated 4 tok", out.getvalue())
+        self.assertRegex(out.getvalue(), r"^provenance: mlx ")
         self.assertRegex(out.getvalue(), r"expert cache: \d+ hits, [1-9]\d* misses")
 
     def test_the_runner_refuses_a_checkpoint_with_a_missing_shard(self):
