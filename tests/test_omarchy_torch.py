@@ -3194,6 +3194,88 @@ class TestHistogramFamily(unittest.TestCase):
                   m(x3.numpy()), m(w3t.numpy()), m(b3.numpy()), 1, 0, 0),
               torch.conv_transpose3d(x3, w3t, b3, 1, 0, 0))
 
+    def test_fft_variants_parity(self):
+        """PT-AL-t: rfft2/rfftn/irfft2/irfftn direct, hfft/ihfft and the
+        2/N-dim Hermitian variants composed via conj+norm-swap
+        (hfftn = prod(s)*irfftn(conj)), fftfreq/rfftfreq — parity vs
+        torch.fft including non-default norms and explicit s."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(31)
+
+        def to_t(v):
+            return torch.from_numpy(np.array(v))
+
+        def eq(got, ref, name, tol=1e-4):
+            g = to_t(got)
+            self.assertTrue(torch.allclose(g, ref.resolve_conj()
+                                         if ref.is_conj() else ref,
+                                         atol=tol), (name, g, ref))
+
+        x = torch.randn(4, 5) + 1j * torch.randn(4, 5)
+        xm = mx.array(x.numpy())
+        xr = torch.randn(4, 5)
+        xrm = mx.array(xr.numpy())
+
+        # direct r/i variants across dims, s, and norms
+        for name, tfn, inp in (
+                ("fft_rfft2", torch.fft.rfft2, xr),
+                ("fft_irfft2", torch.fft.irfft2, x),
+                ("fft_rfftn", torch.fft.rfftn, xr),
+                ("fft_irfftn", torch.fft.irfftn, x)):
+            im = mx.array(inp.numpy())
+            eq(ATEN_TABLE[name](im), tfn(inp), name)
+            for norm in ("forward", "ortho"):
+                eq(ATEN_TABLE[name](im, None, None, norm),
+                   tfn(inp, norm=norm), f"{name}/{norm}")
+        # explicit s on the n-dim forms
+        eq(ATEN_TABLE["fft_rfftn"](xrm, [4, 8], None, None),
+           torch.fft.rfftn(xr, s=(4, 8)), "rfftn s")
+        eq(ATEN_TABLE["fft_irfftn"](xm, [4, 7], None, None),
+           torch.fft.irfftn(x, s=(4, 7)), "irfftn s")
+
+        # 1-D Hermitian pair: default n=2*(m-1), explicit n, norms
+        h = torch.randn(8) + 0j
+        hm = mx.array(h.numpy())
+        eq(ATEN_TABLE["fft_hfft"](hm), torch.fft.hfft(h), "hfft")
+        eq(ATEN_TABLE["fft_hfft"](hm, 12), torch.fft.hfft(h, 12), "hfft n")
+        eq(ATEN_TABLE["fft_hfft"](hm, None, -1, "forward"),
+           torch.fft.hfft(h, norm="forward"), "hfft fwd")
+        eq(ATEN_TABLE["fft_ihfft"](xrm), torch.fft.ihfft(xr), "ihfft")
+        eq(ATEN_TABLE["fft_ihfft"](mx.array(xr[0].numpy())),
+           torch.fft.ihfft(xr[0]), "ihfft 1d")
+        eq(ATEN_TABLE["fft_ihfft"](mx.array(xr[0].numpy()), None, -1,
+                                   "forward"),
+           torch.fft.ihfft(xr[0], norm="forward"), "ihfft fwd")
+
+        # 2/N-dim Hermitian pair
+        for name, tfn in (("fft_hfft2", torch.fft.hfft2),
+                          ("fft_hfftn", torch.fft.hfftn),
+                          ("fft_ihfft2", torch.fft.ihfft2),
+                          ("fft_ihfftn", torch.fft.ihfftn)):
+            inp = xm if name[4] == 'h' else xrm
+            tin = x if name[4] == 'h' else xr
+            eq(ATEN_TABLE[name](im if False else inp), tfn(tin), name)
+            eq(ATEN_TABLE[name](inp, None, None, "forward"),
+               tfn(tin, norm="forward"), f"{name} fwd")
+        eq(ATEN_TABLE["fft_hfftn"](xm, [4, 9], None, None),
+           torch.fft.hfftn(x, s=(4, 9)), "hfftn s")
+
+        # freq helpers
+        for name, tfn in (("fft_fftfreq", torch.fft.fftfreq),
+                          ("fft_rfftfreq", torch.fft.rfftfreq)):
+            got = to_t(ATEN_TABLE[name](8, 0.5))
+            ref = tfn(8, d=0.5)
+            self.assertTrue(torch.allclose(got, ref), (name, got, ref))
+
+        # deferral: unknown norm
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["fft_hfft"](hm, None, -1, "weird")
+
 
     def test_complex_elementwise_parity(self):
         """PT-AL-n: complex elementwise family — real/imag/conj/

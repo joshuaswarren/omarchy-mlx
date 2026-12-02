@@ -3020,6 +3020,65 @@ def _complex(re, im):
     return mx.array(z)
 
 
+
+# --- FFT r/i/h variants (PT-AL-t) ----------------------------------------------
+
+_FFT_NORM_SWAP = {"backward": "forward", "forward": "backward",
+                  "ortho": "ortho"}
+
+
+def _fft_swap_norm(norm, name):
+    norm = norm or "backward"
+    if norm not in _FFT_NORM_SWAP:
+        return _raise(f"{name} norm")
+    return _FFT_NORM_SWAP[norm]
+
+
+def _hfft(a, n=None, dim=-1, norm=None):
+    # torch.fft.hfft: numpy defines it as irfft(conj(a)) with the norm
+    # direction swapped; default n is 2*(m-1).
+    a = _mx(a)
+    d = dim % a.ndim
+    nn = n if n is not None else 2 * (a.shape[d] - 1)
+    return mx.fft.irfft(mx.conj(a), nn, axis=d,
+                        norm=_fft_swap_norm(norm, "aten.fft_hfft"))
+
+
+def _ihfft(a, n=None, dim=-1, norm=None):
+    a = _mx(a)
+    d = dim % a.ndim
+    return mx.conj(mx.fft.rfft(
+        a, n if n is not None else a.shape[d], axis=d,
+        norm=_fft_swap_norm(norm, "aten.fft_ihfft")))
+
+
+def _hfftn(a, s=None, dim=None, norm=None):
+    # torch hfftn/hfft2 = irfftn(conj(a), s) with the norm direction
+    # swapped; s defaults to the input shape with the last transformed
+    # axis 2*(m-1). No extra factor: irfftn already divides by prod(s),
+    # so prod(s) * irfftn under backward == unswapped forward.
+    a = _mx(a)
+    axes = _fft_axes(a, dim, s)
+    ax = axes if axes is not None else list(range(a.ndim))
+    if s is None:
+        s = [a.shape[x] for x in ax[:-1]] + [2 * (a.shape[ax[-1]] - 1)]
+    return mx.fft.irfftn(
+        mx.conj(a), list(s), axes=ax,
+        norm=_fft_swap_norm(norm, "aten.fft_hfftn"))
+
+
+def _ihfftn(a, s=None, dim=None, norm=None):
+    # torch ihfftn/ihfft2 = conj(rfftn(a, s)) with the norm swap; s defaults
+    # to the input shape on the transformed axes.
+    a = _mx(a)
+    axes = _fft_axes(a, dim, s)
+    ax = axes if axes is not None else list(range(a.ndim))
+    if s is None:
+        s = [a.shape[x] for x in ax]
+    return mx.conj(mx.fft.rfftn(
+        a, list(s), axes=ax,
+        norm=_fft_swap_norm(norm, "aten.fft_ihfftn")))
+
 _FUNC_SPECS = {
     # distance functions + meshgrid, PT-AL-s
     "dist": _dist,
@@ -3028,6 +3087,26 @@ _FUNC_SPECS = {
     "cdist": _cdist, "_cdist_forward": _cdist,
     "_euclidean_dist": lambda x1, x2: _cdist(x1, x2, 2.0, None),
     "meshgrid": _meshgrid,
+    # FFT r/i/h variants + freq helpers, PT-AL-t
+    "fft_rfft2": lambda a, s=None, dim=(-2, -1), norm=None: mx.fft.rfft2(
+        _mx(a), s, axes=list(dim) if dim is not None else [-2, -1],
+        norm=norm or "backward"),
+    "fft_irfft2": lambda a, s=None, dim=(-2, -1), norm=None: mx.fft.irfft2(
+        _mx(a), s, axes=list(dim) if dim is not None else [-2, -1],
+        norm=norm or "backward"),
+    "fft_rfftn": lambda a, s=None, dim=None, norm=None: mx.fft.rfftn(
+        _mx(a), s, axes=_fft_axes(_mx(a), dim, s), norm=norm or "backward"),
+    "fft_irfftn": lambda a, s=None, dim=None, norm=None: mx.fft.irfftn(
+        _mx(a), s, axes=_fft_axes(_mx(a), dim, s), norm=norm or "backward"),
+    "fft_hfft": _hfft, "fft_ihfft": _ihfft,
+    "fft_hfft2": lambda a, s=None, dim=(-2, -1), norm=None: _hfftn(
+        a, s, list(dim) if dim is not None else [-2, -1], norm),
+    "fft_hfftn": _hfftn,
+    "fft_ihfft2": lambda a, s=None, dim=(-2, -1), norm=None: _ihfftn(
+        a, s, list(dim) if dim is not None else [-2, -1], norm),
+    "fft_ihfftn": _ihfftn,
+    "fft_fftfreq": lambda n, d=1.0: mx.fft.fftfreq(n, d),
+    "fft_rfftfreq": lambda n, d=1.0: mx.fft.rfftfreq(n, d),
     "matmul": mx.matmul, "bmm": mx.matmul, "mm": mx.matmul,
     "addmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m1, m2),
     "baddbmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m1, m2),
