@@ -29,7 +29,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export VK_ICD_FILENAMES=${ICD:-${VK_ICD_FILENAMES:-}}
 
-step=${1:?usage: run-m5.sh build|props|sweep|i8|u8|u8u|s8u8|u8s8|bf16|f16|f32|f32x8|fp8|e5m2 [k4]}
+step=${1:?usage: run-m5.sh build|props|sweep|receipt|gen|i8|u8|u8u|s8u8|u8s8|bf16|f16|f32|f32x8|fp8|e5m2 [k4]}
 case "$step" in
    build)
       glslc --target-env=vulkan1.3 nax_i8.comp -o nax_i8.spv
@@ -64,6 +64,12 @@ case "$step" in
       ;;
    receipt)
       exec python3 mk-receipt.py "${2:-/dev/stdin}"
+      ;;
+   gen)
+      # ./run-m5.sh gen <spv> MxNxK aenc benc cenc [kt] — one arbitrary leg,
+      # for reproducing a sweep row by hand
+      shift
+      exec ./naxcmat "$1" gen "${@:2}"
       ;;
    i8|u8|u8u|s8u8|u8s8|bf16|f16|f32|f32x8|fp8|e5m2)
       kt=${2:-1}
