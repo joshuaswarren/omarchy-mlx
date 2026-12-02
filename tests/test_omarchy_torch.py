@@ -2338,6 +2338,89 @@ class TestHistogramFamily(unittest.TestCase):
         self.assertTrue(torch.allclose(g, r, atol=1e-6, equal_nan=True),
                         (g, r))
 
+    def test_distance_family_parity(self):
+        """PT-AL-s: dist/pairwise_distance/pdist/cdist/meshgrid parity —
+        p-norm specials (0 counts nonzeros, inf is max), eps inside
+        pairwise_distance, condensed pdist ordering, cdist batching and
+        compute_mode gate, mx.meshgrid's xy default vs torch's ij."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+        import torch.nn.functional as TF
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(23)
+
+        def to_t(v):
+            return torch.from_numpy(np.array(v))
+
+        x = torch.randn(8)
+        y = torch.randn(8)
+        xm, ym = mx.array(x.numpy()), mx.array(y.numpy())
+
+        for p in (0, 1, 2, 3.5, float("inf")):
+            got = ATEN_TABLE["dist"](xm, ym, p)
+            ref = torch.dist(x, y, p)
+            self.assertTrue(torch.allclose(to_t(got), ref, atol=1e-5),
+                            (p, got, ref))
+
+        # pairwise_distance: dim-1 norm, eps inside, keepdim
+        a2, b2 = torch.randn(5, 4), torch.randn(5, 4)
+        a2m, b2m = mx.array(a2.numpy()), mx.array(b2.numpy())
+        for p, kd in ((2.0, False), (1.0, True), (float("inf"), False)):
+            got = to_t(ATEN_TABLE["pairwise_distance"](
+                a2m, b2m, p, 1e-6, kd))
+            ref = TF.pairwise_distance(a2, b2, p=p, keepdim=kd)
+            self.assertTrue(torch.allclose(got, ref, atol=1e-5),
+                            (p, kd, got, ref))
+
+        # pdist: condensed (i<j) row-major ordering across p
+        px = torch.randn(6, 4)
+        pxm = mx.array(px.numpy())
+        for p in (0, 1, 2, float("inf")):
+            got = to_t(ATEN_TABLE["pdist"](pxm, p))
+            ref = torch.pdist(px, p=p)
+            self.assertTrue(torch.allclose(got, ref, atol=1e-4), (p,))
+
+        # cdist: batched and 2-D, several p values + compute_mode passthru
+        c1, c2 = torch.randn(2, 4, 3), torch.randn(2, 6, 3)
+        c1m, c2m = mx.array(c1.numpy()), mx.array(c2.numpy())
+        for p in (0, 1, 2.0, float("inf")):
+            for cm in (None, 0, 1, 2):
+                got = to_t(ATEN_TABLE["cdist"](c1m, c2m, p, cm))
+                ref = torch.cdist(c1, c2, p=p,
+                                  compute_mode="use_mm_for_euclid_dist_if_necessary" if cm in (None, 0)
+                                  else "donot_use_mm_for_euclid_dist" if cm == 1
+                                  else "use_mm_for_euclid_dist")
+                self.assertTrue(torch.allclose(got, ref, atol=1e-4),
+                                (p, cm))
+        self.assertTrue(torch.allclose(
+            to_t(ATEN_TABLE["_euclidean_dist"](c1m, c2m)),
+            torch.cdist(c1, c2, p=2.0), atol=1e-5))
+
+        # meshgrid: torch ij default vs mx xy default
+        t1, t2 = torch.arange(3), torch.arange(4)
+        g = ATEN_TABLE["meshgrid"](
+            [mx.array(t1.numpy()), mx.array(t2.numpy())], "ij")
+        r = torch.meshgrid(t1, t2, indexing="ij")
+        for gm, rm in zip(g, r):
+            self.assertTrue(torch.equal(to_t(gm), rm))
+        g = ATEN_TABLE["meshgrid"](
+            [mx.array(t1.numpy()), mx.array(t2.numpy())], "xy")
+        r = torch.meshgrid(t1, t2, indexing="xy")
+        for gm, rm in zip(g, r):
+            self.assertTrue(torch.equal(to_t(gm), rm))
+
+        # deferrals
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["cdist"](c1m, c2m, 2.0, 5)
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["pdist"](mx.zeros((2, 3, 4)), 2.0)
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["meshgrid"](
+                [mx.array(t1.numpy()), mx.array(t2.numpy())], "zy")
+
 
 if __name__ == "__main__":
     unittest.main()
