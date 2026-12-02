@@ -2717,6 +2717,75 @@ class TestHistogramFamily(unittest.TestCase):
             ATEN_TABLE["sinc_"](mx.array(xs.numpy()))))
         self.assertTrue(torch.allclose(got, ref, atol=1e-6), (got, ref))
 
+    def test_pool_family_parity(self):
+        import mlx.core as mx
+        import numpy as np
+        import torch
+        import torch.nn.functional as TF
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(17)
+        M = lambda t: mx.array(t.numpy())
+        to_t = lambda v: torch.from_numpy(np.array(v))
+
+        # avg_pool1d: pad/stride/ceil/include_pad/divisor shapes
+        x1 = torch.randn(2, 3, 9)
+        for k, s, p, cm, cip in ((2, 2, 0, False, True),
+                                 (3, 2, 1, False, True),
+                                 (3, 2, 1, True, False),
+                                 (3, 1, 1, False, False)):
+            g = to_t(ATEN_TABLE["avg_pool1d"](M(x1), [k], [s], [p], cm, cip))
+            r = TF.avg_pool1d(x1, k, s, p, cm, cip)
+            self.assertTrue(torch.allclose(g, r, atol=1e-6),
+                            (k, s, p, cm, cip, g, r))
+        # avg_pool2d/3d incl. divisor_override and unbatched input
+        x2 = torch.randn(2, 3, 6, 7)
+        g = to_t(ATEN_TABLE["avg_pool2d"](M(x2), [2, 3], [2, 2], [1, 1],
+                                        False, True, None))
+        r = TF.avg_pool2d(x2, (2, 3), (2, 2), (1, 1))
+        self.assertTrue(torch.allclose(g, r, atol=1e-6), (g, r))
+        g = to_t(ATEN_TABLE["avg_pool2d"](M(x2), [2, 2], [2, 2], [0, 0],
+                                        False, True, 4))
+        r = TF.avg_pool2d(x2, 2, 2, 0, False, True, 4)
+        self.assertTrue(torch.allclose(g, r, atol=1e-6), (g, r))
+        x3 = torch.randn(2, 3, 4, 5, 6)
+        g = to_t(ATEN_TABLE["avg_pool3d"](M(x3), [2, 2, 2], [2, 2, 2],
+                                        [0, 0, 0], False, True, None))
+        r = TF.avg_pool3d(x3, 2)
+        self.assertTrue(torch.allclose(g, r, atol=1e-6), (g, r))
+        xu = torch.randn(3, 8)
+        g = to_t(ATEN_TABLE["avg_pool1d"](M(xu), [2], [2], [0], False, True))
+        r = TF.avg_pool1d(xu, 2)
+        self.assertTrue(torch.allclose(g, r, atol=1e-6), (g, r))
+
+        # max_pool: values only, dilation, ceil_mode
+        xm = torch.randn(2, 3, 10)
+        g = to_t(ATEN_TABLE["max_pool1d"](M(xm), [2], [2], [0], [1], False))
+        r = TF.max_pool1d(xm, 2)
+        self.assertTrue(torch.allclose(g, r, atol=1e-6), (g, r))
+        xm2 = torch.randn(1, 2, 6, 6)
+        g = to_t(ATEN_TABLE["max_pool2d"](M(xm2), [2, 2], [2, 2], [1, 1],
+                                        [1, 1], True))
+        r = TF.max_pool2d(xm2, 2, 2, 1, 1, True)
+        self.assertTrue(torch.allclose(g, r, atol=1e-6), (g, r))
+        x33 = torch.randn(1, 2, 5, 5, 5)
+        g = to_t(ATEN_TABLE["max_pool3d"](M(x33), [2] * 3, [2] * 3,
+                                        [0] * 3, [1] * 3, False))
+        r = TF.max_pool3d(x33, 2)
+        self.assertTrue(torch.allclose(g, r, atol=1e-6), (g, r))
+        # with_indices: flat input index parity
+        g = ATEN_TABLE["max_pool2d_with_indices"](
+            M(xm2), [2, 2], [2, 2], [0, 0], [1, 1], False)
+        r = TF.max_pool2d(xm2, 2, 2, 0, 1, False, True)
+        self.assertTrue(torch.allclose(to_t(g[0]), r[0], atol=1e-6))
+        self.assertTrue(torch.equal(to_t(g[1]).long(), r[1]),
+                        (np.array(g[1]), r[1]))
+
+        # pad > k/2 defers (torch errors)
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["avg_pool1d"](M(x1), [2], [2], [2], False, True)
+
 
 if __name__ == "__main__":
     unittest.main()
