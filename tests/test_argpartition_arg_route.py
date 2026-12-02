@@ -10,10 +10,15 @@ remaining indices exactly once (the full permutation), and the values at
 the selected indices match numpy's selection.
 """
 import numpy as np
-import mlx.core as mx
 
 
 def _check(row, k):
+    try:
+        import mlx.core as mx
+    except ImportError:
+        import pytest
+
+        pytest.skip("mlx unavailable")
     ref = np.argpartition(row, -k)
     got = np.array(mx.argpartition(mx.array(row), -k))
     # the permutation property: every row index exactly once
@@ -43,6 +48,12 @@ def test_argpartition_negative_kth_router_row():
 
 def test_argpartition_negative_kth_shapes_and_dtypes():
     """Rows across the gate's envelope plus bf16, all top-k sets correct."""
+    try:
+        import mlx.core as mx
+    except ImportError:
+        import pytest
+
+        pytest.skip("mlx unavailable")
     rng = np.random.default_rng(3)
     for n in (17, 64, 256, 2048):
         for k in (1, 4, 8, 40):
