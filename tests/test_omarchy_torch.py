@@ -2409,5 +2409,74 @@ class TestHistogramFamily(unittest.TestCase):
                         (g, r))
 
 
+    def test_trig_family_parity(self):
+        """atan2/hypot keep arg order; arccos*/arcsin*/arctan* are exact
+        aliases; *_ in-place spellings bind the same pure lowering."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+        from mlx.omarchy_torch import ATEN_TABLE
+        x = torch.randn(2, 4) * 0.7
+        y = torch.randn(2, 4) * 0.7
+        unary = [
+            "tan", "acos", "asin", "atan", "acosh", "asinh", "atanh",
+            "arccos", "arcsin", "arctan", "arccosh", "arcsinh", "arctanh",
+        ]
+        for name in unary:
+            ref = getattr(torch.ops.aten, name).default(x)
+            got = torch.from_numpy(np.array(ATEN_TABLE[name](mx.array(x.numpy()))))
+            self.assertTrue(torch.allclose(got, ref, atol=1e-6, equal_nan=True),
+                            (name, got, ref))
+            # in-place spelling: same lowering, fresh arg (aten mutates)
+            ref_i = getattr(torch.ops.aten, name + "_").default(x.clone())
+            got_i = torch.from_numpy(np.array(
+                ATEN_TABLE[name + "_"](mx.array(x.numpy()))))
+            self.assertTrue(torch.allclose(got_i, ref_i, atol=1e-6,
+                                           equal_nan=True),
+                            (name + "_", got_i, ref_i))
+        for name in ("atan2", "arctan2", "hypot"):
+            ref = getattr(torch.ops.aten, name).default(y, x)
+            got = torch.from_numpy(np.array(
+                ATEN_TABLE[name](mx.array(y.numpy()), mx.array(x.numpy()))))
+            self.assertTrue(torch.allclose(got, ref, atol=1e-6, equal_nan=True),
+                            (name, got, ref))
+        for name in ("atan2_", "arctan2_", "hypot_"):
+            ref = getattr(torch.ops.aten, name).default(y.clone(), x)
+            got = torch.from_numpy(np.array(
+                ATEN_TABLE[name](mx.array(y.numpy()), mx.array(x.numpy()))))
+            self.assertTrue(torch.allclose(got, ref, atol=1e-6, equal_nan=True),
+                            (name, got, ref))
+        # domain edges: acos/asin at +-1, atanh poles, tan near pi/2,
+        # int promotion (torch promotes int->float on these ops).
+        edge = torch.tensor([-1.0, -0.5, 0.0, 0.5, 1.0])
+        for name in ("acos", "asin", "atanh", "arccos", "arcsin", "arctanh"):
+            ref = getattr(torch.ops.aten, name).default(edge)
+            got = torch.from_numpy(np.array(
+                ATEN_TABLE[name](mx.array(edge.numpy()))))
+            self.assertTrue(torch.allclose(got, ref, atol=1e-6, equal_nan=True),
+                            (name, got, ref))
+        xi = torch.tensor([-1, 0, 1])
+        for name in ("acos", "asin", "atan", "tan", "arccos"):
+            ref = getattr(torch.ops.aten, name).default(xi)
+            got = torch.from_numpy(np.array(
+                ATEN_TABLE[name](mx.array(xi.numpy()))))
+            self.assertEqual(got.dtype, ref.dtype)
+            self.assertTrue(torch.allclose(got, ref, atol=1e-6), (name,))
+        # complex64: mx and torch both handle it
+        z = torch.tensor([0.5 + 0.5j, 1.0 - 0.25j])
+        for name in ("asin", "atan", "arcsin", "arctan"):
+            ref = getattr(torch.ops.aten, name).default(z)
+            got = torch.from_numpy(np.array(
+                ATEN_TABLE[name](mx.array(z.numpy()))))
+            self.assertTrue(torch.allclose(got, ref, atol=1e-5, equal_nan=True),
+                            (name, got, ref))
+        # sinc_ binds the same lowering as sinc
+        xs = torch.tensor([0.0, 0.5, -1.5])
+        ref = torch.ops.aten.sinc_.default(xs.clone())
+        got = torch.from_numpy(np.array(
+            ATEN_TABLE["sinc_"](mx.array(xs.numpy()))))
+        self.assertTrue(torch.allclose(got, ref, atol=1e-6), (got, ref))
+
+
 if __name__ == "__main__":
     unittest.main()
