@@ -1682,6 +1682,18 @@ inline bool qmm_prefill_nax_bf16_default_part(
   }
   return device_name.find("G17C") != std::string::npos;
 }
+// 16x16x16 dense direct matmul (matmul_coopmat_direct.comp -DCMAT16) in
+// place of both fp32 8x8x8 routes (MatmulBF16Coopmat and the 8x8x8 direct
+// builds) for bf16/f16 operands. Default on only on Apple G17C (M5 Max),
+// where the 16x16x16 shape is the one the NAX GeMM16x16x16 units implement.
+// MLX_OMARCHY_MATMUL_NAX_C16=1/0 overrides for tests and bisection. Pure.
+inline bool matmul_direct_c16_nax_default_part(
+    const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_MATMUL_NAX_C16")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G17C") != std::string::npos;
+}
 // Row rule of the two-pass route: the dequantize pass costs one weight read and one bf16 write per call, which enough rows amortize.
 // G16S, milliseconds per call, single-kernel against two-pass (best of three runs of six calls):
 //   N x K 4096x4096: 256 rows 1.76 against 3.03, 512 rows 3.34 against 3.06, 2048 rows 12.65 against 10.66

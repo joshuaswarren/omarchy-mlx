@@ -724,18 +724,21 @@ TEST_CASE("cmat16 dense matmul routes per the profile") {
   }
   Stream stream = gpu_stream();
   // The CMAT16 dense direct route claims a dtype when its operand
-  // 16x16x16 shape is advertised and the fp32 8x8x8 route is absent
-  // (the gate also takes the stored shape's exact subgroup scope and
-  // k % 16, both fixed by the cell below).
+  // 16x16x16 shape is advertised and either the fp32 8x8x8 route is
+  // absent or the part prefers 16x16x16 (G17C NAX) over it (the gate
+  // also takes the stored shape's exact subgroup scope and k % 16, both
+  // fixed by the cell below).
   const auto& c = caps();
   const auto f16_shape =
       omarchy::matmul_direct_coopmat_shape_c16(omarchy::CoopmatType::Float16);
   const auto bf16_shape =
       omarchy::matmul_direct_coopmat_shape_c16(omarchy::CoopmatType::BFloat16);
-  const bool f16_claim = !c.cooperative_matrix_f32_8 &&
+  const bool over_8x8x8 = !c.cooperative_matrix_f32_8 ||
+      omarchy::matmul_direct_c16_nax_default_part(c.device_name);
+  const bool f16_claim = over_8x8x8 &&
       omarchy::cooperative_matrix_advertises(
           c.cooperative_matrix_shapes, f16_shape);
-  const bool bf16_claim = !c.cooperative_matrix_f32_8 &&
+  const bool bf16_claim = over_8x8x8 &&
       c.cooperative_matrix_bf16 &&
       omarchy::cooperative_matrix_advertises(
           c.cooperative_matrix_shapes, bf16_shape);
