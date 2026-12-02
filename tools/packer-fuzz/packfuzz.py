@@ -36,7 +36,11 @@ def main():
     ap.add_argument("--out", default=os.path.join(HERE, "out"))
     ap.add_argument("--keep-all", action="store_true",
                     help="keep every generated .comp/.spv, not just refuses")
+    ap.add_argument("--no64", action="store_true",
+                    help="generate only 32-bit shaders (control group)")
     a = ap.parse_args()
+    if a.no64:
+        os.environ["FUZZ_NO64"] = "1"
 
     work = os.path.join(a.out, "work")
     refused = os.path.join(a.out, "refused")

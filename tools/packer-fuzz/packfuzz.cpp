@@ -45,9 +45,33 @@ int main(int argc, char** argv) {
 
   float prio = 1.0f;
   VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, qfam, 1, &prio};
-  VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &qci, 0, nullptr, 0, nullptr, nullptr};
+
+  // Enable every advertised device extension + feature (the G18G bring-up
+  // path may gate SSBO pipeline creation behind device-level capability
+  // enables; a bare VkDeviceCreateInfo refuses ALL descriptor pipelines).
+  uint32_t next = 0;
+  vkEnumerateDeviceExtensionProperties(pd, nullptr, &next, nullptr);
+  std::vector<VkExtensionProperties> exts(next);
+  vkEnumerateDeviceExtensionProperties(pd, nullptr, &next, exts.data());
+  std::vector<const char*> ext_names;
+  for (auto& e : exts) ext_names.push_back(e.extensionName);
+  VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+  VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+  VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+  f11.pNext = &f12; f12.pNext = &f13;
+  VkPhysicalDeviceFeatures2 feats2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11};
+  vkGetPhysicalDeviceFeatures2(pd, &feats2);
+  VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &feats2, 0, 1, &qci, 0, nullptr,
+                         (uint32_t)ext_names.size(), ext_names.data(), nullptr};
   VkDevice dev;
-  if (vkCreateDevice(pd, &dci, nullptr, &dev) != VK_SUCCESS) { std::fprintf(stderr, "device fail\n"); return 2; }
+  if (vkCreateDevice(pd, &dci, nullptr, &dev) != VK_SUCCESS) {
+    // fall back to the bare cc4-style device (no extensions, no features)
+    VkDeviceCreateInfo dci2{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &qci, 0, nullptr, 0, nullptr, nullptr};
+    if (vkCreateDevice(pd, &dci2, nullptr, &dev) != VK_SUCCESS) { std::fprintf(stderr, "device fail\n"); return 2; }
+    std::printf("device: bare mode (feature-enabled create refused)\n");
+  } else {
+    std::printf("device: %zu extensions + all features enabled\n", ext_names.size());
+  }
 
   std::ifstream f(argv[1], std::ios::binary);
   std::vector<char> spv((std::istreambuf_iterator<char>(f)), {});

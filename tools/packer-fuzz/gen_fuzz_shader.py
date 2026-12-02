@@ -13,7 +13,12 @@
 import random
 import sys
 
-INT_TYPES = ["int64_t", "uint64_t", "int", "uint"]
+import os
+
+# FUZZ_NO64=1 restricts to 32-bit types — control group: anything refusing in
+# that mode is a NEW class (the known #662 class only covers 64-bit selects).
+INT_TYPES = ["int", "uint"] if os.environ.get("FUZZ_NO64") else \
+            ["int64_t", "uint64_t", "int", "uint"]
 BINOPS = {
     "int64_t": ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"],
     "uint64_t": ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"],
