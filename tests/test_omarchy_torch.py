@@ -4686,6 +4686,47 @@ class TestHistogramFamily(unittest.TestCase):
             self.assertTrue(torch.allclose(
                 torch.from_numpy(np.array(got)), ref, atol=1e-6))
 
+        # wEJ: zero-pad gathers the clamped edge value x zero weight, so a
+        # NaN edge leaks through OOB taps (aten skips the tap -> 0.0).
+        xn = x2.clone()
+        xn[..., 0] = float("nan")
+        goob = torch.full((2, 2, 2, 2), 3.0)
+        ref = aten.grid_sampler_2d(xn, goob, 0, 0, False)
+        got = ATEN_TABLE["grid_sampler_2d"](
+            mx.array(xn.numpy()), mx.array(goob.numpy()), 0, 0, False)
+        self.assertTrue(torch.equal(
+            torch.from_numpy(np.array(got)), ref))
+        self.assertTrue(bool(torch.eq(ref, 0.0).all()))
+        go = torch.randn(2, 3, 2, 2)
+        rg, rr = aten.grid_sampler_2d_backward(
+            go, xn, goob, 0, 0, False, [True, True])
+        gi, gg = ATEN_TABLE["grid_sampler_2d_backward"](
+            mx.array(go.numpy()), mx.array(xn.numpy()),
+            mx.array(goob.numpy()), 0, 0, False, [True, True])
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(gi)), rg, atol=1e-6))
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(gg)), rr, atol=1e-6))
+        self.assertFalse(bool(torch.isnan(gg).any()))
+
+        # wEJ: _add_relu_ rebinds its operand; a graph reading the operand
+        # after the call sees the mutated value.
+        from mlx.omarchy_torch import make_compiled_executor
+
+        class _AR(torch.nn.Module):
+            def forward(self, a, b, c):
+                torch.ops.aten._add_relu_(a, b, alpha=2.0)
+                return a + c
+
+        aa = torch.randn(3, 4)
+        bb = torch.rand(3, 4)
+        cc = torch.randn(3, 4)
+        gm = torch.fx.symbolic_trace(_AR())
+        ref = _AR()(aa.clone(), bb.clone(), cc.clone())
+        run = make_compiled_executor(gm)
+        got = run(aa.clone(), bb.clone(), cc.clone())[0]
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5))
+
         for ts, dim, nc in (
             ([torch.randn(4, 6), torch.randn(3, 6)], 0, 2),
             ([torch.randn(4, 6), torch.randn(4, 9)], 1, 2),

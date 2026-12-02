@@ -5030,6 +5030,7 @@ def _grid_sampler(x, grid, mode, pad, align, g=None, mask=(True, True)):
         flat = mx.zeros((N,) + out_sp, dtype=mx.int64)
         w = mx.ones((N,) + out_sp, dtype=x.dtype)
         dw_term = [mx.ones((N,) + out_sp, dtype=x.dtype) for _ in range(nd)]
+        combo_valid = None
         for d, k, off, wt, dwt in combo:
             ii = mx.astype(off, mx.int64)
             if pad == 0:
@@ -5053,11 +5054,20 @@ def _grid_sampler(x, grid, mode, pad, align, g=None, mask=(True, True)):
                 vm = mx.astype(valid, x.dtype)
                 wtd = wtd * vm
                 dwd = dwd * vm
+                combo_valid = valid if combo_valid is None else (
+                    combo_valid & valid)
             w = w * wtd
             for e in range(nd):
                 dw_term[e] = dw_term[e] * (dwd if e == d else wtd)
         fidx = base + flat.reshape((N, 1) + out_sp)
         vals = mx.take(xflat, fidx.reshape(-1)).reshape((N, C) + out_sp)
+        # zero-pad: an out-of-bounds tap gathers the clamped edge value and
+        # multiplies by a zero weight -> NaN*0. Select the contribution out
+        # instead, matching aten's skipped tap.
+        if combo_valid is not None:
+            vals = mx.where(
+                combo_valid.reshape((N, 1) + out_sp), vals,
+                mx.zeros_like(vals))
         wc = w.reshape((N, 1) + out_sp)
         if g is None:
             part = vals * wc
@@ -5691,6 +5701,10 @@ def make_compiled_executor(gm):
                 # in-place BLAS: rebind the operand like add_/index_copy_
                 env[n.args[0]] = ATEN_TABLE[name](
                     env[n.args[0]], *args[1:], **kwargs)
+            if name == "_add_relu_":
+                alpha = args[2] if len(args) > 2 else kwargs.get("alpha", 1)
+                env[n.args[0]] = mx.maximum(
+                    env[n.args[0]] + alpha * args[1], 0)
                 env[n] = env[n.args[0]]
                 continue
             if name == "scaled_dot_product_attention":
