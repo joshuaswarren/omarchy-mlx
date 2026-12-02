@@ -770,3 +770,70 @@ class YieldControlBodyTests(unittest.TestCase):
                        b'"ack_timeout": null}'),
             (200, {"released": True}))
         self.assertFalse(self.gate._desire)
+
+
+class HealthTpsTests(unittest.TestCase):
+    """GET /health decode_tok_s_p50 comes from requests that really ran.
+    Upstream 0.31.3 _serve_single returns None (its tokens go to rqueue) and
+    reads stream_generate from the server module; batched requests run in
+    BatchGenerator.next and never touch _serve_single."""
+
+    def _server(self):
+        mod = types.SimpleNamespace(ThreadingHTTPServer=object, APIHandler=FakeHandler)
+
+        def stream_generate(**kwargs):
+            yield types.SimpleNamespace(generation_tps=10.0, finish_reason=None)
+            yield types.SimpleNamespace(generation_tps=25.0, finish_reason="length")
+
+        class ResponseGenerator:
+            def _serve_single(self, request):
+                for _gen in mod.stream_generate(model=None):
+                    pass
+
+        class BatchGenerator:
+            def __init__(self, steps):
+                self.steps = list(steps)
+
+            def next(self):
+                time.sleep(0.01)
+                return [], self.steps.pop(0)
+
+        captured = {}
+
+        def run(host, port, response_generator, server_class=None, handler_class=None):
+            captured["handler"] = handler_class
+
+        mod.stream_generate = stream_generate
+        mod.ResponseGenerator = ResponseGenerator
+        mod.BatchGenerator = BatchGenerator
+        mod._run_http_server = run
+        shim.install_health_route(mod)
+        mod._run_http_server(1, 2, None)
+        return mod, captured
+
+    @staticmethod
+    def _health(captured):
+        h = captured["handler"](FakeGenerator("some/model"))
+        h.path = "/health"
+        h.do_GET()
+        return json.loads(h.wfile.getvalue())
+
+    def test_single_path_request_lands_in_the_window(self):
+        mod, captured = self._server()
+        mod.ResponseGenerator()._serve_single(None)
+        out = self._health(captured)
+        self.assertEqual((out["samples"], out["decode_tok_s_p50"]), (1, 25.0))
+
+    def test_batched_request_lands_in_the_window(self):
+        mod, captured = self._server()
+        resp = types.SimpleNamespace
+        gen = mod.BatchGenerator([
+            [resp(uid=7, finish_reason=None)],
+            [resp(uid=7, finish_reason=None), resp(uid=8, finish_reason=None)],
+            [resp(uid=7, finish_reason="stop")],
+        ])
+        for _ in range(3):
+            gen.next()
+        out = self._health(captured)
+        self.assertEqual(out["samples"], 1)
+        self.assertGreater(out["decode_tok_s_p50"], 0)
