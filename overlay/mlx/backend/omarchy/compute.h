@@ -1682,6 +1682,17 @@ enum class ComputeKernel : uint16_t {
   // bf16 cooperative matrix (shaders/inkling_rel_attention_prefill_coopmat16.comp,
   // four 32-lane subgroups share one GQA group's K/V tiles). Appended before Count.
   InklingRelAttentionPrefillCoopmat16BF16,
+  // Wide 256-lane (R2S8, 16 cols/WG) exact-row batch-5..8 bf16 decode GEMV
+  // builds (2W for K % 512 == 0 && N % 8 == 0, 1W otherwise). Appended to
+  // keep profile kernel ids stable.
+  QmmVecQ4WordSubgroupBatch5R2S8BF16,
+  QmmVecQ4WordSubgroupBatch5R2S8W1BF16,
+  QmmVecQ4WordSubgroupBatch6R2S8BF16,
+  QmmVecQ4WordSubgroupBatch6R2S8W1BF16,
+  QmmVecQ4WordSubgroupBatch7R2S8BF16,
+  QmmVecQ4WordSubgroupBatch7R2S8W1BF16,
+  QmmVecQ4WordSubgroupBatch8R2S8BF16,
+  QmmVecQ4WordSubgroupBatch8R2S8W1BF16,
   // Fused single-pass 16x16x16 bf16 cooperative-matrix dense affine prefill
   // (shaders/qmm_prefill_coopmat16_nax_bf16.comp, q4/q8 group 32/64/128,
   // four 32-lane subgroups, 64x64x32 tile). Appended before Count so earlier

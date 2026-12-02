@@ -10479,11 +10479,35 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       const uint32_t kBlockRows = batch8 ? 8u : 4u;
       const bool fast_2w =
           (params.matrix_k % 512u == 0u) && (params.matrix_n % 8u == 0u);
-      const omarchy::ComputeKernel block_kernel = batch8
+      // Wide 256-lane (R2S8, 16 cols/WG) exact-row batch-5..8 builds eliminate
+      // inner-loop batch branches and dead accumulators while preserving bit
+      // identity with QmmVecQ4WordSubgroupBF16. MLX_OMARCHY_QMV_BATCH8_WIDE=0
+      // falls back to the 128-lane Batch8{,W1}BF16 kernels.
+      const bool wg256_capable =
+          caps.max_compute_work_group_invocations >= 256u &&
+          caps.max_compute_work_group_size[0] >= 256u;
+      const bool batch8_wide = batch8 && wg256_capable &&
+          decode_path_override("MLX_OMARCHY_QMV_BATCH8_WIDE") != 0;
+      if (batch8_wide) {
+        const auto& hw = encoder.device().hardware_capabilities();
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            caps,
+            wg256_capable,
+            "QmmVecQ4WordSubgroupBatch{5..8}R2S8*",
+            "max_compute_work_group_invocations>=256+work_group_size_x>=256",
+            hw.max_compute_work_group_invocations >= 256u &&
+                hw.max_compute_work_group_size[0] >= 256u);
+      }
+      const omarchy::ComputeKernel legacy_block_kernel = batch8
           ? (fast_2w ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8BF16
                      : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8W1BF16)
           : (fast_2w ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16
                      : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4W1BF16);
+      const omarchy::ComputeKernel batch4_kernel = fast_2w
+          ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16
+          : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4W1BF16;
+      const uint32_t n_groups_r2s8 = (params.matrix_n + 15u) / 16u;
       for (uint32_t row = 0u; row < params.matrix_m; row += kBlockRows) {
         uint32_t rows = std::min(kBlockRows, params.matrix_m - row);
         omarchy::ComputeParams block = params;
@@ -10492,11 +10516,42 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         block.shape[0] = rows;
         block.lhs_offset = params.lhs_offset + row * params.matrix_k;
         block.output_offset = params.output_offset + row * params.matrix_n;
+        omarchy::ComputeKernel block_kernel = legacy_block_kernel;
+        uint32_t group_x = n_groups_qmm_vec;
+        if (batch8_wide) {
+          if (rows <= 4u) {
+            block_kernel = batch4_kernel;
+          } else {
+            group_x = n_groups_r2s8;
+            switch (rows) {
+              case 5u:
+                block_kernel = fast_2w
+                    ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8BF16
+                    : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8W1BF16;
+                break;
+              case 6u:
+                block_kernel = fast_2w
+                    ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8BF16
+                    : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8W1BF16;
+                break;
+              case 7u:
+                block_kernel = fast_2w
+                    ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8BF16
+                    : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8W1BF16;
+                break;
+              default:
+                block_kernel = fast_2w
+                    ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8BF16
+                    : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8W1BF16;
+                break;
+            }
+          }
+        }
         encoder.dispatch_compute(
             block_kernel,
             bindings,
             block,
-            n_groups_qmm_vec,
+            group_x,
             1u,
             1u);
       }
