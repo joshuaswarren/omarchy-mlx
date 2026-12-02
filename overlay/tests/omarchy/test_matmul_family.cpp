@@ -2896,9 +2896,9 @@ TEST_CASE("gather qmm gathers experts with scales and biases") {
     std::vector<float> nt_expected(2 * 64, 64.0f * 0.25f * 0.5f);
     expect_close_tol(readback_f32(stream, nt_out), nt_expected, 1e-5, 1e-4);
 
-    // bits=5 (byte-packed codes, unsupported on this kernel): packed width and
-    // scales must agree through the op layer equality, so k = 20*32/5 = 128
-    // with one scale per 128 columns.
+    // bits=5 is a value path (the scalar kernel's bit-stream decode): k =
+    // 20*32/5 = 128 with one scale per 128 columns. Codes are zero and every
+    // scale/bias is 0.5, so each output element is 128 * (0.25 * 0.5) == 16.
     std::vector<uint32_t> w5_values(8 * 20, 0u);
     array w5_words(w5_values.begin(), Shape{8, 20}, uint32);
     std::vector<float> x2_values(2 * 128, 0.25f);
@@ -2906,7 +2906,7 @@ TEST_CASE("gather qmm gathers experts with scales and biases") {
     std::vector<float> one_param(8 * 1, 0.5f);
     array scales_one(one_param.begin(), Shape{8, 1}, float32);
     array biases_one(one_param.begin(), Shape{8, 1}, float32);
-    std::string bits_error = evaluation_error(gather_qmm(
+    array w5_out = gather_qmm(
         x2,
         w5_words,
         scales_one,
@@ -2918,8 +2918,10 @@ TEST_CASE("gather qmm gathers experts with scales and biases") {
         5,
         "affine",
         std::nullopt, false,
-        stream));
-    CHECK(bits_error.find("GatherQMM bits") != std::string::npos);
+        stream);
+    REQUIRE(evaluation_error(w5_out).empty());
+    std::vector<float> w5_expected(w5_out.size(), 16.0f);
+    expect_close_tol(readback_f32(stream, w5_out), w5_expected, 1e-5, 1e-4);
 
     // group_size=128 is a value path now: k = 32*32/4 = 256 with two
     // scales per row. Codes are zero and every scale/bias is 0.5, so
