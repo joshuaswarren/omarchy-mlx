@@ -255,13 +255,13 @@ def _elu_backward(g, alpha, scale, input_scale, is_result, sor):
 
 
 def _hardswish_backward(g, a):
-    # aten.hardswish_backward(g, x): 0 for x < -3, g*(x/3 + 0.5) in the band, g for x > 3
+    # aten.hardswish_backward(g, x), torch 2.15 boundaries: 0 for x <= -3, g*(x/3 + 0.5) in the band, g for x >= 3
     go, f = _opmath(_mx(g))
     x = _mx(a).astype(f.dtype)
     out = mx.where(
-        x < -3.0,
+        x <= -3.0,
         mx.zeros_like(f),
-        mx.where(x <= 3.0, f * (x / 3.0 + 0.5), f),
+        mx.where(x < 3.0, f * (x / 3.0 + 0.5), f),
     )
     return out.astype(go.dtype)
 
