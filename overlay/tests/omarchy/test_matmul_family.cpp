@@ -7928,6 +7928,8 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
         omarchy::gather_qmm_sub_fp_default_part(caps.device_name) &&
         omarchy::device(0).compute().binding_limit() >= 7;
   }
+  const bool has_fp4_lut = has_direct_word && caps.shader_float16 &&
+      caps.max_compute_shared_memory_size >= 2048u;
   std::mt19937 gen(93);
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
   std::uniform_int_distribution<uint32_t> word_dist(0u, 0xFFFFFFFFu);
@@ -7982,6 +7984,8 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
 
     EnvGuard sub_guard("MLX_OMARCHY_GATHER_QMM_SUB");
     EnvGuard direct_guard("MLX_OMARCHY_GATHER_QMM_DIRECT");
+    EnvGuard fp4_lut_guard("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
+    unsetenv("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
     setenv("MLX_OMARCHY_GATHER_QMM_SUB", "0", 1);
     array out_scalar = gather_qmm(
         x, w_words, scales, std::nullopt, lhs, rhs, true,
@@ -8002,7 +8006,10 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
     const int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
     std::vector<float> got = readback_f32(stream, out_word);
     if (has_direct_word) {
-      CHECK_EQ(kernel, static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmFpWordBF16));
+      const auto expected_kernel = (sc.bits == 4 && has_fp4_lut)
+          ? omarchy::ComputeKernel::GatherQmmFp4WordBF16
+          : omarchy::ComputeKernel::GatherQmmFpWordBF16;
+      CHECK_EQ(kernel, static_cast<int64_t>(expected_kernel));
     }
     REQUIRE_EQ(got.size(), ref.size());
     double max_mag = 1e-6;
@@ -8054,6 +8061,8 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
 
     EnvGuard sub_guard("MLX_OMARCHY_GATHER_QMM_SUB");
     EnvGuard direct_guard("MLX_OMARCHY_GATHER_QMM_DIRECT");
+    EnvGuard fp4_lut_guard("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
+    unsetenv("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
     setenv("MLX_OMARCHY_GATHER_QMM_SUB", "0", 1);
     array out_scalar = gather_qmm(
         x_slice, w_slice, s_slice, std::nullopt, lhs_slice, rhs_slice, true,
@@ -8070,7 +8079,10 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
     const int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
     std::vector<float> got = readback_f32(stream, out_word);
     if (has_direct_word) {
-      CHECK_EQ(kernel, static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmFpWordBF16));
+      const auto expected_kernel = has_fp4_lut
+          ? omarchy::ComputeKernel::GatherQmmFp4WordBF16
+          : omarchy::ComputeKernel::GatherQmmFpWordBF16;
+      CHECK_EQ(kernel, static_cast<int64_t>(expected_kernel));
     }
     REQUIRE_EQ(got.size(), ref.size());
     double max_mag = 1e-6;
@@ -8080,6 +8092,68 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
       max_diff = std::max(max_diff, std::abs(static_cast<double>(got[i]) - static_cast<double>(ref[i])));
     }
     CHECK_LE(max_diff, 8e-3 * max_mag);
+
+    // Part 3: MLX_OMARCHY_GATHER_QMM_FP4_LUT=0 kill switch, mxfp4 group-32,
+    // and large-magnitude |x| >= 512 SWAR FP32 fallback safety.
+    {
+      setenv("MLX_OMARCHY_GATHER_QMM_FP4_LUT", "0", 1);
+      array out_legacy = gather_qmm(
+          x_slice, w_slice, s_slice, std::nullopt, lhs_slice, rhs_slice, true,
+          16, 4, "nvfp4", std::optional<array>(gs_slice), false, stream);
+      REQUIRE(evaluation_error(out_legacy).empty());
+      if (has_direct_word) {
+        CHECK_EQ(
+            omarchy::trace::counters().last_dispatched_kernel.load(),
+            static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmFpWordBF16));
+      }
+      unsetenv("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
+
+      std::vector<float> x_big_v(static_cast<size_t>(index_count) * k);
+      for (size_t i = 0; i < x_big_v.size(); ++i) {
+        x_big_v[i] = ((i & 1u) ? -1024.0f : 1024.0f) + dist(gen) * 256.0f;
+      }
+      array x_big = astype(
+          array(x_big_v.begin(), Shape{index_count, 1, k}, float32),
+          bfloat16, stream);
+      array lhs_0(lhs_v.begin(), Shape{index_count}, uint32);
+      array rhs_0(rhs_v.begin(), Shape{index_count}, uint32);
+      std::vector<uint32_t> w_0_v(
+          w_pad.begin(), w_pad.begin() + static_cast<size_t>(experts) * n * words_per_row);
+      array w_0(w_0_v.begin(), Shape{experts, n, words_per_row}, uint32);
+      std::vector<uint8_t> s_mx(static_cast<size_t>(experts) * n * (k / 32), 127u);
+      array s_mx_arr(s_mx.begin(), Shape{experts, n, k / 32}, uint8);
+
+      setenv("MLX_OMARCHY_GATHER_QMM_SUB", "0", 1);
+      array big_ref_arr = gather_qmm(
+          x_big, w_0, s_mx_arr, std::nullopt, lhs_0, rhs_0, true,
+          32, 4, "mxfp4", std::nullopt, false, stream);
+      REQUIRE(evaluation_error(big_ref_arr).empty());
+      std::vector<float> big_ref = readback_f32(stream, big_ref_arr);
+
+      unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
+      unsetenv("MLX_OMARCHY_GATHER_QMM_DIRECT");
+      array big_got_arr = gather_qmm(
+          x_big, w_0, s_mx_arr, std::nullopt, lhs_0, rhs_0, true,
+          32, 4, "mxfp4", std::nullopt, false, stream);
+      REQUIRE(evaluation_error(big_got_arr).empty());
+      if (has_fp4_lut) {
+        CHECK_EQ(
+            omarchy::trace::counters().last_dispatched_kernel.load(),
+            static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmFp4WordBF16));
+      }
+      std::vector<float> big_got = readback_f32(stream, big_got_arr);
+      REQUIRE_EQ(big_got.size(), big_ref.size());
+      double big_mag = 1e-6;
+      double big_diff = 0.0;
+      for (size_t i = 0; i < big_ref.size(); ++i) {
+        REQUIRE(std::isfinite(big_got[i]));
+        big_mag = std::max(big_mag, std::abs(static_cast<double>(big_ref[i])));
+        big_diff = std::max(
+            big_diff,
+            std::abs(static_cast<double>(big_got[i]) - static_cast<double>(big_ref[i])));
+      }
+      CHECK_LE(big_diff, 8e-3 * big_mag);
+    }
 
     // Scalar global scale via gather_qqmm (gs_scalar.size() == 1 at nonzero offset).
     array gs_scalar = slice(gs_full, Shape{2}, Shape{3});

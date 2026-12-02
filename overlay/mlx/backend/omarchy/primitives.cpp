@@ -4385,9 +4385,27 @@ void dispatch_gather_qmm(
         binding(lhs_d),
         binding(rhs_d),
         gs_d ? binding(*gs_d) : binding(rhs_d)};
+    constexpr uint32_t kGatherQmmFp4LutSharedBytes = 256u * (4u + 4u);
+    const char* fp4_lut_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
+    const bool use_fp4_lut = out.dtype() == bfloat16 && bits == 4 &&
+        (fp4_lut_env == nullptr || fp4_lut_env[0] != '0') &&
+        fp_caps.shader_float16 &&
+        fp_caps.max_compute_shared_memory_size >= kGatherQmmFp4LutSharedBytes;
+    if (use_fp4_lut) {
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          fp_caps,
+          true,
+          "GatherQmmFp4WordBF16",
+          "shader_float16+shared_memory>=2048",
+          fp_hw.shader_float16 &&
+              fp_hw.max_compute_shared_memory_size >=
+                  kGatherQmmFp4LutSharedBytes);
+    }
     const omarchy::ComputeKernel fp_word_kernel =
-        out.dtype() == float32 ? omarchy::ComputeKernel::GatherQmmFpWordF32
+        out.dtype() == float32   ? omarchy::ComputeKernel::GatherQmmFpWordF32
         : out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmFpWordF16
+        : use_fp4_lut            ? omarchy::ComputeKernel::GatherQmmFp4WordBF16
                                  : omarchy::ComputeKernel::GatherQmmFpWordBF16;
     const uint64_t sg_per_batch = (static_cast<uint64_t>(n) + 3u) / 4u;
     const uint64_t total_sgs = static_cast<uint64_t>(index_count) * sg_per_batch;
