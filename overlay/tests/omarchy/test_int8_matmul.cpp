@@ -643,13 +643,13 @@ TEST_CASE("quantize_int8_act matches symmetric per-group and per-row reference")
       auto x_f32 = array(host.data(), {1, rows, k}, float32);
       auto x = astype(x_f32, dt, new_stream(Device::gpu));
       auto x_round = astype(x, float32, new_stream(Device::gpu));
-      eval(x_round);
+      x_round.eval();
       const float* xr = x_round.data<float>();
 
       auto outs = fast::quantize_int8_act(x, group, new_stream(Device::gpu));
       REQUIRE(outs.size() == 2);
-      eval(outs[0]);
-      eval(outs[1]);
+      outs[0].eval();
+      outs[1].eval();
       REQUIRE(outs[0].dtype() == int8);
       REQUIRE(outs[1].dtype() == float32);
       REQUIRE(outs[0].shape() == Shape({1, rows, k}));
@@ -710,12 +710,12 @@ TEST_CASE("int8_matmul 3D prefill and direct coopmat match naive bit-for-bit") {
 
     auto out = fast::int8_matmul(
         mx_x, mx_xs, mx_w, mx_ws, mx_bias, tc.group, false, new_stream(Device::gpu));
-    eval(out);
+    out.eval();
     REQUIRE(out.shape() == Shape({tc.b, tc.t, tc.n}));
 
     auto ref = reference_linear(x, w, xs, ws, bias, rows, tc.n, tc.k, tc.group, false);
     auto flat_out = reshape(out, {rows, tc.n}, new_stream(Device::gpu));
-    eval(flat_out);
+    flat_out.eval();
     CHECK(within_one_bf16_round(flat_out, ref));
   }
 }
@@ -756,12 +756,12 @@ TEST_CASE("gather_int8_matmul matches exact int64 reference across sorted and un
 
     auto out = fast::gather_int8_matmul(
         mx_x, mx_xs, mx_w, mx_ws, mx_idx, tc.group, tc.sorted, new_stream(Device::gpu));
-    eval(out);
+    out.eval();
     REQUIRE(out.shape() == Shape({tc.B, 1, tc.N}));
     REQUIRE(out.dtype() == bfloat16);
 
     // Exact int64 CPU reference
-    std::vector<float> ref(tc.B * tc.N);
+    std::vector<double> ref(tc.B * tc.N);
     for (int b = 0; b < tc.B; ++b) {
       const uint32_t e = idx[b];
       for (int n = 0; n < tc.N; ++n) {
@@ -775,11 +775,11 @@ TEST_CASE("gather_int8_matmul matches exact int64 reference across sorted and un
           }
           acc_f += float(static_cast<int32_t>(dot)) * xs[b * gpr + g];
         }
-        ref[b * tc.N + n] = acc_f * ws[e * tc.N + n];
+        ref[b * tc.N + n] = double(acc_f * ws[e * tc.N + n]);
       }
     }
     auto flat_out = reshape(out, {tc.B, tc.N}, new_stream(Device::gpu));
-    eval(flat_out);
+    flat_out.eval();
     CHECK(within_one_bf16_round(flat_out, ref));
   }
 }
