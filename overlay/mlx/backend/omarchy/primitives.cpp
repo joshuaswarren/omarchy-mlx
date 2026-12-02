@@ -25577,12 +25577,14 @@ void InklingMessageGatePreDown::eval_gpu(
   // Kernel selection. The workgroup-per-token build does one norm
   // reduction + one staged bf16 copy per token instead of R passes over
   // both input rows (measured ~2.9x faster than the row build on G13G at
-  // N=511, D=2304, R=64: 0.41s vs 1.20s per 156 calls). The 64-token tile
+  // N=511, D=2304, R=64: 0.41s vs 1.20s per 156 calls). The two-token
+  // build halves the down_w stream per workgroup (measured ~10% faster
+  // than token on G13G: 0.37s vs 0.41s per 156 calls). The 64-token tile
   // build streams down_w once per workgroup but packs the same FLOPs into
   // N/64 workgroups - it measured ~1.4x slower than the token build on
   // G13G and is kept only behind an explicit pin for re-evaluation on
-  // other parts. MLX_OMARCHY_MG_PREDOWN=row|token|tile pins a variant;
-  // unset picks token when eligible.
+  // other parts. MLX_OMARCHY_MG_PREDOWN=row|token|tile|pair pins a
+  // variant; unset picks pair when eligible, then token.
   const char* sel_env = omarchy::env_str("MLX_OMARCHY_MG_PREDOWN");
   const std::string sel = sel_env == nullptr ? "" : std::string(sel_env);
   const auto& mg_caps = omarchy::device(s.device.index).capabilities();
@@ -25593,9 +25595,9 @@ void InklingMessageGatePreDown::eval_gpu(
   const bool can_pair = R <= 64u && D <= 2304u &&
       mg_caps.max_compute_shared_memory_size >= 20496u;
   const bool tile_ok = can_tile && sel == "tile";
-  const bool pair_ok = can_pair && sel == "pair";
+  const bool pair_ok = can_pair && (sel.empty() || sel == "pair");
   const bool token_ok = can_token &&
-      ((sel.empty() && !tile_ok && !pair_ok) || sel == "token");
+      ((sel.empty() && !pair_ok) || sel == "token");
   if (tile_ok) {
     encoder.dispatch_compute(
         omarchy::ComputeKernel::InklingMessageGatePreDownTileBF16,
