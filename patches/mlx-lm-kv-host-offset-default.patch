@@ -1,0 +1,14 @@
+--- a/mlx_lm/models/cache.py
++++ b/mlx_lm/models/cache.py
+@@ -934,10 +934,8 @@
+         self.keys = None
+         self.values = None
+         self.left_padding = mx.array(left_padding)
+-        from os import getenv
+         values = [-l for l in left_padding]
+-        enabled = getenv("MLX_OMARCHY_KV_HOST_OFFSET") == "1"
+-        self._store_offset(mx.array(values), values if enabled else None)
++        self._store_offset(mx.array(values), values)
+         self._idx = 0
+ 
+         self._right_padding = None
