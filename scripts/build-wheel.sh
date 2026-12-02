@@ -25,6 +25,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK_DIR="${MLX_OMARCHY_WORK_DIR:-$ROOT/.work}"
 VENV_DIR="$WORK_DIR/venv-build"
 DIST_DIR="$ROOT/dist"
+# The wheel is assembled and post-processed under STAGE_DIR and moved into
+# DIST_DIR only once vendoring, pin stamping and every check have passed:
+# an installer watching dist/ must never see a pre-vendor libmlx.so whose
+# bare libopenblas.so.0 NEEDED breaks `import mlx.core; import torch`
+# (the 2026-12-01 jw16 venv installed the wheel mid-build, between pip
+# wheel and openblas_isolation vendor, and every mlx_lm job died on
+# "libtorch_cpu.so: undefined symbol: sbgemm_").
+STAGE_DIR="$WORK_DIR/wheel-stage"
 
 DIAGNOSTICS=0
 for arg in "$@"; do
@@ -123,8 +131,8 @@ if [[ -z "$cmake_version" || "$(printf '%s\n' 3.25 "$cmake_version" | sort -V | 
 fi
 
 echo "== wheel build =="
-rm -rf "$DIST_DIR"
-mkdir -p "$DIST_DIR"
+rm -rf "$DIST_DIR" "$STAGE_DIR"
+mkdir -p "$DIST_DIR" "$STAGE_DIR"
 
 # A reused CMake build dir whose cache predates these CMAKE_ARGS compiles the
 # omarchy backend OUT while the python sources still reference it, and pip
@@ -205,13 +213,13 @@ case "$(uname -m)" in
 esac
 
 "$venv_python" -m pip wheel --no-build-isolation --no-deps \
-  --wheel-dir "$DIST_DIR" "$WORK_DIR/mlx"
+  --wheel-dir "$STAGE_DIR" "$WORK_DIR/mlx"
 
 shopt -s nullglob
-wheels=("$DIST_DIR"/mlx_omarchy-*.whl)
+wheels=("$STAGE_DIR"/mlx_omarchy-*.whl)
 shopt -u nullglob
 if [[ ${#wheels[@]} -ne 1 ]]; then
-  echo "expected exactly one mlx_omarchy wheel in $DIST_DIR, found ${#wheels[@]}" >&2
+  echo "expected exactly one mlx_omarchy wheel in $STAGE_DIR, found ${#wheels[@]}" >&2
   exit 1
 fi
 wheel="${wheels[0]}"
@@ -221,7 +229,7 @@ if [[ $DIAGNOSTICS -eq 1 ]]; then
   # exists when MLX_OMARCHY_GPU_PROFILING was ON) and the info tool. The
   # tool binary is staged from the wheel itself so the asset matches the
   # artifact byte for byte.
-  python3 - "$wheel" "$DIST_DIR" <<'EOF'
+  python3 - "$wheel" "$STAGE_DIR" <<'EOF'
 import sys, zipfile
 wheel, dist = sys.argv[1], sys.argv[2]
 has_profile = False
@@ -240,9 +248,9 @@ if tool is None:
 with open(f"{dist}/mlx-omarchy-info", "wb") as fh:
     fh.write(tool)
 EOF
-  chmod 755 "$DIST_DIR/mlx-omarchy-info"
+  chmod 755 "$STAGE_DIR/mlx-omarchy-info"
   echo "[receipt] profiling harness: compiled IN (MLX_OMARCHY_GPU_PROFILE literal found in wheel)"
-  echo "[receipt] staged tool: $DIST_DIR/mlx-omarchy-info"
+  echo "[receipt] staged tool: $STAGE_DIR/mlx-omarchy-info"
 fi
 
 # The ANE worker compiles inside this build, so its digest is knowable only
@@ -302,7 +310,14 @@ echo "== mlx distribution alias =="
 # `mlx-<ver>-py3-none-any.whl` next to it; standalone pip/uv users
 # install both.
 python3 "$ROOT/scripts/mlx_dist_alias.py" \
-  --emit-wheel "$wheel" --out "$DIST_DIR"
+  --emit-wheel "$wheel" --out "$STAGE_DIR"
+
+# Every artifact is now final: publish to dist/ in one move so consumers
+# only ever observe finished wheels (see STAGE_DIR above).
+echo "== publish dist/ =="
+mv "$STAGE_DIR"/* "$DIST_DIR"/
+rmdir "$STAGE_DIR"
+wheel="$DIST_DIR/$(basename "$wheel")"
 
 echo "== receipt =="
 echo "[receipt] wheel: $wheel"
