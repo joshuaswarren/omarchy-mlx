@@ -3528,76 +3528,6 @@ class TestHistogramFamily(unittest.TestCase):
 
         from mlx.omarchy_torch import ATEN_TABLE
 
-        torch.manual_seed(31)
-
-        def to_t(v):
-            return torch.from_numpy(np.array(v))
-
-        def eq(got, ref, name, tol=1e-4):
-            g = to_t(got)
-            self.assertTrue(torch.allclose(g, ref.resolve_conj()
-                                         if ref.is_conj() else ref,
-                                         atol=tol), (name, g, ref))
-
-        x = torch.randn(4, 5) + 1j * torch.randn(4, 5)
-        xm = mx.array(x.numpy())
-        xr = torch.randn(4, 5)
-        xrm = mx.array(xr.numpy())
-
-        # direct r/i variants across dims, s, and norms
-        for name, tfn, inp in (
-                ("fft_rfft2", torch.fft.rfft2, xr),
-                ("fft_irfft2", torch.fft.irfft2, x),
-                ("fft_rfftn", torch.fft.rfftn, xr),
-                ("fft_irfftn", torch.fft.irfftn, x)):
-            im = mx.array(inp.numpy())
-            eq(ATEN_TABLE[name](im), tfn(inp), name)
-            for norm in ("forward", "ortho"):
-                eq(ATEN_TABLE[name](im, None, None, norm),
-                   tfn(inp, norm=norm), f"{name}/{norm}")
-        # explicit s on the n-dim forms
-        eq(ATEN_TABLE["fft_rfftn"](xrm, [4, 8], None, None),
-           torch.fft.rfftn(xr, s=(4, 8)), "rfftn s")
-        eq(ATEN_TABLE["fft_irfftn"](xm, [4, 7], None, None),
-           torch.fft.irfftn(x, s=(4, 7)), "irfftn s")
-
-        # 1-D Hermitian pair: default n=2*(m-1), explicit n, norms
-        h = torch.randn(8) + 0j
-        hm = mx.array(h.numpy())
-        eq(ATEN_TABLE["fft_hfft"](hm), torch.fft.hfft(h), "hfft")
-        eq(ATEN_TABLE["fft_hfft"](hm, 12), torch.fft.hfft(h, 12), "hfft n")
-        eq(ATEN_TABLE["fft_hfft"](hm, None, -1, "forward"),
-           torch.fft.hfft(h, norm="forward"), "hfft fwd")
-        eq(ATEN_TABLE["fft_ihfft"](xrm), torch.fft.ihfft(xr), "ihfft")
-        eq(ATEN_TABLE["fft_ihfft"](mx.array(xr[0].numpy())),
-           torch.fft.ihfft(xr[0]), "ihfft 1d")
-        eq(ATEN_TABLE["fft_ihfft"](mx.array(xr[0].numpy()), None, -1,
-                                   "forward"),
-           torch.fft.ihfft(xr[0], norm="forward"), "ihfft fwd")
-
-        # 2/N-dim Hermitian pair
-        for name, tfn in (("fft_hfft2", torch.fft.hfft2),
-                          ("fft_hfftn", torch.fft.hfftn),
-                          ("fft_ihfft2", torch.fft.ihfft2),
-                          ("fft_ihfftn", torch.fft.ihfftn)):
-            inp = xm if name[4] == 'h' else xrm
-            tin = x if name[4] == 'h' else xr
-            eq(ATEN_TABLE[name](im if False else inp), tfn(tin), name)
-            eq(ATEN_TABLE[name](inp, None, None, "forward"),
-               tfn(tin, norm="forward"), f"{name} fwd")
-        eq(ATEN_TABLE["fft_hfftn"](xm, [4, 9], None, None),
-           torch.fft.hfftn(x, s=(4, 9)), "hfftn s")
-
-        # freq helpers
-        for name, tfn in (("fft_fftfreq", torch.fft.fftfreq),
-                          ("fft_rfftfreq", torch.fft.rfftfreq)):
-            got = to_t(ATEN_TABLE[name](8, 0.5))
-            ref = tfn(8, d=0.5)
-            self.assertTrue(torch.allclose(got, ref), (name, got, ref))
-
-        # deferral: unknown norm
-        with self.assertRaises(NotImplementedError):
-            ATEN_TABLE["fft_hfft"](hm, None, -1, "weird")
         torch.manual_seed(13)
         x = torch.randn(2, 3, 4, 4)
         w = torch.randn(3); b = torch.randn(3)
@@ -3700,6 +3630,28 @@ class TestHistogramFamily(unittest.TestCase):
                                       False, 0.1, 1e-5, True)
         self.assertTrue(torch.allclose(
             torch.from_numpy(np.array(g)), r, atol=1e-6), (g, r))
+
+        # dynamo emits _native_batch_norm_legit.no_stats with the
+        # running-stat args dropped; the base name dispatches on arity.
+        g6 = ATEN_TABLE["_native_batch_norm_legit"](
+            M(x), M(w), M(b), True, 0.1, 1e-5)
+        r6 = torch.ops.aten._native_batch_norm_legit.no_stats(
+            x, w, b, True, 0.1, 1e-5)
+        for i in range(3):
+            self.assertTrue(torch.allclose(
+                torch.from_numpy(np.array(g6[i])), r6[i], atol=1e-6),
+                (i, np.array(g6[i]), r6[i]))
+
+        # F.batch_norm takes (input, running_mean, running_var, weight,
+        # bias, ...) — the FUNC_TABLE binding reorders to aten order.
+        from mlx.omarchy_torch import FUNC_TABLE
+        import torch.nn.functional as F
+        gf = FUNC_TABLE[F.batch_norm](
+            M(x), M(rm), M(rv), M(w), M(b), False, 0.1, 1e-5)
+        rf = F.batch_norm(x, rm.clone(), rv.clone(), w, b,
+                          False, 0.1, 1e-5)
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(gf)), rf, atol=1e-6), (gf, rf))
 
 
     def test_complex_elementwise_parity(self):

@@ -3760,9 +3760,12 @@ _FUNC_SPECS = {
     "native_batch_norm": lambda a, w, b, rm, rv, training, momentum, eps:
         _bn(a, w, b, rm, rv, training, momentum, eps,
             "aten.native_batch_norm"),
-    "_native_batch_norm_legit": lambda a, w, b, rm, rv, training,
-        momentum, eps: _bn(a, w, b, rm, rv, training, momentum, eps,
-                           "aten._native_batch_norm_legit"),
+    # dynamo emits aten._native_batch_norm_legit.no_stats with the
+    # running-stat args dropped; _opname strips the overload suffix, so
+    # the 6-arg form dispatches here by arity.
+    "_native_batch_norm_legit": lambda *a: (
+        _bn_legit_no_stats(*a) if len(a) == 6 else
+        _bn(*a[:8], "aten._native_batch_norm_legit")),
     "_native_batch_norm_legit_functional":
         lambda a, w, b, rm, rv, training, momentum, eps:
             _bn(a, w, b, rm, rv, training, momentum, eps,
@@ -4202,8 +4205,8 @@ def _resolve(dotted):
 def _build_func_table():
     candidates = []
     for fn_name, lowering in _FUNC_SPECS.items():
-        if fn_name == "embedding":
-            continue  # spec is aten (weight, indices); python-order names map explicitly below
+        if fn_name in ("embedding", "batch_norm"):
+            continue  # spec is aten-order; python-order names map explicitly below
         for src in (torch, F, torch.special):
             fn = getattr(src, fn_name, None)
             if fn is not None:
@@ -4219,6 +4222,15 @@ def _build_func_table():
         ("torch.nn.functional.scaled_dot_product_attention", _sdpa),
         ("torch.nn.functional.dropout", _FUNC_SPECS["dropout"]),
         ("torch.nn.functional.embedding", lambda idx, w, *a_, **k_: _mx(w)[_int_index(idx, "torch.nn.functional.embedding")]),
+        # F.batch_norm takes (input, running_mean, running_var, weight,
+        # bias, training, momentum, eps) — the aten-order spec would bind
+        # running_mean to weight.
+        ("torch.nn.functional.batch_norm",
+         lambda x, rm, rv, w=None, b=None, training=False, momentum=0.1,
+                eps=1e-5, *a_, **k_: _bn_out_only(
+                    x, w, b, rm, rv, training, momentum, eps)),
+        # torch.batch_norm is the raw aten binding (aten arg order).
+        ("torch.batch_norm", _bn_out_only),
         ("torch.embedding", lambda idx, w, *a_, **k_: _mx(w)[_int_index(idx, "torch.embedding")]),
         ("operator.getitem", lambda t, i: _raise("operator.getitem: a bool index tensor is a mask in aten, not an int index") if _has_bool_index(i) else t[i]),
         ("operator.matmul", mx.matmul),
