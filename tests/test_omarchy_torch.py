@@ -4601,6 +4601,17 @@ class TestHistogramFamily(unittest.TestCase):
         r2 = torch.istft(spec2, 16, 4, 16, w, center=True,
                          normalized=True, onesided=False, length=256)
         self.assertTrue(torch.allclose(g2, r2, atol=1e-4), (g2, r2))
+        # return_complex=True leg (twosided only: onesided+complex
+        # output is an aten error)
+        gc3 = np.array(ATEN_TABLE["istft"](M(spec2), 16, 4, 16, wm,
+                                           True, False, False, 200, True))
+        r3 = torch.istft(spec2, 16, 4, 16, w, center=True,
+                         onesided=False, length=200, return_complex=True)
+        self.assertTrue(np.allclose(gc3, r3.numpy(), atol=1e-4),
+                        (gc3, r3))
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["istft"](M(spec), 16, 4, 16, wm,
+                                True, False, None, 200, True)
 
         torch.manual_seed(0)
 
