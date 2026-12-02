@@ -13,7 +13,7 @@ from mlx.nn.layers.distributed import shard_inplace, shard_linear, sum_gradients
 from mlx_lm.models.base import BaseModelArgs, create_attention_mask, scaled_dot_product_attention
 from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.models.pipeline import PipelineMixin
-from mlx_lm.models.switch_layers import SwitchMLP
+from mlx_lm.models.switch_layers import SwitchLinear, SwitchMLP
 
 _ROUTER_NORM_EPS = 1e-20
 
@@ -332,6 +332,7 @@ class Model(nn.Module):
         """Map the native checkpoint names to this class. Already-converted (mlx_lm.convert) weights pass through."""
         out = {}
         gates = {}
+        packed = set()
         for key, value in weights.items():
             if key.startswith(("model.", "lm_head.")):
                 out[key] = value
@@ -358,6 +359,7 @@ class Model(nn.Module):
                 elif f"{key}_scale" in weights:
                     # MXFP4 (uint8, two codes per byte) or MXFP8 (one E4M3 byte per code), [experts, out, in]
                     out[target + ".weight"] = value.view(mx.uint8).view(mx.uint32)
+                    packed.add(target)
                 else:
                     out[target + ".weight"] = value.swapaxes(1, 2)  # bf16 experts are [experts, in, out]
             else:
@@ -373,7 +375,20 @@ class Model(nn.Module):
             norm, residual = _residual_gate(parts["norm"], parts["residual"])
             out[f"model.layers.{idx}.{_GATES_NORM[branch]}.weight"] = norm
             out[f"model.layers.{idx}.{branch}_residual_scale"] = residual
+        self._quantize_packed_experts(out, packed)
         return out
+
+    def _quantize_packed_experts(self, weights, packed):
+        """Turn each expert module that arrives packed (MXFP4 or MXFP8, block 32) into its quantized form, so the load
+        does not depend on the mlx-lm version knowing the checkpoint's quant_method (mlx-lm 0.31 has no mxfp8)."""
+
+        def params(path, module):
+            if path not in packed or not isinstance(module, SwitchLinear):
+                return False
+            bits = weights[f"{path}.weight"].shape[-1] // weights[f"{path}.scales"].shape[-1]  # uint32 words per 32-code block
+            return {"group_size": 32, "bits": bits, "mode": "mxfp4" if bits == 4 else "mxfp8"}
+
+        nn.quantize(self, class_predicate=params)
 
     def shard(self, group: Optional[mx.distributed.Group] = None):
         group = group or mx.distributed.init()

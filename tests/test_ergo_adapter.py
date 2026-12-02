@@ -114,13 +114,13 @@ class ErgoLogitsTests(unittest.TestCase):
                 return 2
 
         with mock.patch.dict("os.environ", {"MLX_OMARCHY_PIPELINE_PRUNE": "1" if prune else "0"}):
-            model.model.pipeline(Group(), [3, 5])
+            model.model.pipeline(Group())  # even split: rank 0 runs layers 4-7, rank 1 layers 0-3
         return model
 
     def test_pipeline_split_keeps_the_layer_numbers(self):
         model = self._split(0, prune=False)
-        self.assertEqual([model.args.is_sliding(i) for i in range(5, 8)], [layer.self_attn.is_sliding for layer in model.layers])
-        self.assertEqual(len(model.make_cache()), 3)
+        self.assertEqual([model.args.is_sliding(i) for i in range(4, 8)], [layer.self_attn.is_sliding for layer in model.layers])
+        self.assertEqual(len(model.make_cache()), 4)
         self.assertIsInstance(model.make_cache()[-1], importlib.import_module("mlx_lm.models.cache").KVCache)
         self.assertEqual(model.model.embed_tokens.weight.shape, (128, 64))
 
