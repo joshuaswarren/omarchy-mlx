@@ -129,14 +129,28 @@ void main() {
     khead = (head / hv_b) * hk_b + (head % hv_b) / (hv_b / hk_b);
   }
 
+  // Hoist the raw bf16 q/k/v coalesced loads above gdn_compute_gates(head) so
+  // their memory latency overlaps with the gate buffer reads and exp/log math
+  // before the shared-memory barrier. Converting via bf16_load after the gate
+  // call avoids forcing a scoreboard wait before gdn_compute_gates runs and
+  // keeps only three 16-bit values live across the call (0-ULP identical).
+  uint16_t q_bits = uint16_t(0u);
+  uint16_t k_bits = uint16_t(0u);
+  uint16_t v_bits = uint16_t(0u);
+  if (tid < 128u) {
+    q_bits = q_buf.v[params.lhs_offset + khead * 128u + tid];
+    k_bits = k_buf.v[params.rhs_offset + khead * 128u + tid];
+    v_bits = v_buf.v[params.aux_size + head * 128u + tid];
+  }
+
   vec2 gates = gdn_compute_gates(head);
   float g = gates.x;
   float beta = gates.y;
 
   if (tid < 128u) {
-    float q_val = bf16_load(q_buf.v[params.lhs_offset + khead * 128u + tid]);
-    float k_val = bf16_load(k_buf.v[params.rhs_offset + khead * 128u + tid]);
-    float v_val = bf16_load(v_buf.v[params.aux_size + head * 128u + tid]);
+    float q_val = bf16_load(q_bits);
+    float k_val = bf16_load(k_bits);
+    float v_val = bf16_load(v_bits);
     sq[tid] = q_val;
     sk[tid] = k_val;
     skg[tid] = k_val * g;
