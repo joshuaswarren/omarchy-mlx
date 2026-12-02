@@ -20,14 +20,19 @@ Extend `overlay/mlx/backend/omarchy/shaders/qmm_vec.comp` (`QMM_VEC_BATCH`) with
 - Identical per-row arithmetic, quad load order, `input_sum` chain, block epilogue FMA, and 32-lane `subgroupAdd` reduction as single-row `QmmVecQ4WordSubgroupBF16` — bit-for-bit identical output.
 - Capability-gated on `max_compute_work_group_invocations >= 256 && max_compute_work_group_size[0] >= 256` (`capsim::require_backed`) alongside the existing 256-lane `subgroup_ready` check; live kill switch `MLX_OMARCHY_QMV_BATCH8_WIDE=0` restores the 128-lane `Batch8{,W1}BF16` kernels.
 
-## Build Provenance
+## Environment & Build Provenance
 
+- Hardware / Vulkan device string (runtime): `Apple M1 (G13G B1)` (`sg=32, wg_inv=1024, wg_x=1024`)
+- Kernel: `Linux 7.3.0-2-20261110.1-lab-ARCH #4 SMP PREEMPT_DYNAMIC Tue Nov 10 06:03:56 UTC 2026 aarch64 GNU/Linux`
+- Vulkan / Mesa driver: `omarchy-mlx-vulkan 0.7.54rc4-1` (`VK_ICD_FILENAMES=/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json`, `/usr/lib/omarchy-mlx/vulkan/libvulkan_asahi.so`, ICD `api_version 1.4.362`); host `mesa-aurora` / `vulkan-aurora` `1:26.3.0_devel.20261127.234134.a6853addcd0-1`
 - Source commit built into `libmlx.a`: `72333498b90836af0b5f3a9418898d572c787ab0`
 - `libmlx.a` sha256: `cdc01a905c05116346a812defb521e3ac1d7a78d0e83613b8aa08d1dd5717bff`
 - `omarchy_qmv_batch_tests` ELF BuildID: `a9303c35a661e94bee79fd1f0da1e8bba4a62259`
 - `bench_b8wide_prov` binary sha256: `754ac791d3c6e8e90d74dbfaae81123fab8dfaad6fda42035430753fda967d8c`
-- Runtime Vulkan provenance printed by `bench_b8wide_prov`:
+- Runtime provenance line printed by `bench_b8wide_prov`:
   `PROVENANCE device="Apple M1 (G13G B1)" sg=32 wg_inv=1024 wg_x=1024`
+  (This `G13G` ABBA ran via the standalone C++ binary linked directly against `libmlx.a` rather than a Python wheel; the matched `cp314` wheel M5 Max `G17C B1` E2E ABBA will append `mlx.__version__` / `libmlx.so` sha256 provenance upon completion.)
+- Timing and thermal procedure: sole-tenant GPU (`FOREIGN-GPU-USED count=0`), settled host (`SETTLE runnable=0.2120 SETTLED`), 3 warmup iterations per arm, 5 timed trials of `80 / 60 / 40 / 40 / 8` back-to-back GPU dispatches (`median` of 5 trials), interleaved 4-arm ABBA (`WIDE=0 -> WIDE=1 -> WIDE=1 -> WIDE=0`) per `(M, shape)` cell to cancel thermal/clock drift; `GPU-TIMEOUTS delta=0`.
 - Matched `cp314` wheels built for M5 Max (`G17C B1`) E2E ABBA:
   - Base `+f089a28`: `mlx_omarchy-0.32.4.dev202612021503+f089a28-cp314-cp314-linux_aarch64.whl` (`sha256: ff6b8e9d7826d711ea1fd1a22c7121bbb615e4e05da1d4636f08f10887888d1f`)
   - Cand `+7233349`: `mlx_omarchy-0.32.4.dev202612021507+7233349-cp314-cp314-linux_aarch64.whl` (`sha256: 3ca809a940fc6ec6d42ef7419cf69c9c66981b76ec40af260b65255d365c7d77`)
