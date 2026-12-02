@@ -1,0 +1,97 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Two-phase row sum reduction over the last axes of a row-contiguous float
+// input, phase 2 of 2: reduces `params.reduce_size` float32 partials produced
+// by reduce_row_chunk.comp for each output row (one 256-wide workgroup per
+// row, grid-strided when output_size > 65535) and stores the rounded output in
+// the target float dtype.
+//
+// Variants: float32 (default), -DUSE_FP16, -DUSE_BF16.
+#version 460
+
+#ifdef USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define STORAGE_TYPE float16_t
+#define STORE_OUTPUT(v) float16_t(v)
+#elif defined(USE_BF16)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define STORAGE_TYPE uint16_t
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+#define STORE_OUTPUT(v) bf16_store(v)
+#else
+#define STORAGE_TYPE float
+#define STORE_OUTPUT(v) float(v)
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Scratch {
+  float values[];
+} scratch_data;
+layout(set = 0, binding = 1, std430) writeonly buffer Output {
+  STORAGE_TYPE values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+} params;
+
+shared float partial[256];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint chunks = params.reduce_size;
+  for (uint row = gl_WorkGroupID.x; row < params.output_size;
+       row += gl_NumWorkGroups.x) {
+    uint base = row * chunks;
+    float a0 = 0.0;
+    float a1 = 0.0;
+    float a2 = 0.0;
+    float a3 = 0.0;
+    uint i = tid;
+    for (; i + 768u < chunks; i += 1024u) {
+      a0 += scratch_data.values[base + i];
+      a1 += scratch_data.values[base + i + 256u];
+      a2 += scratch_data.values[base + i + 512u];
+      a3 += scratch_data.values[base + i + 768u];
+    }
+    for (; i < chunks; i += 256u) {
+      a0 += scratch_data.values[base + i];
+    }
+    partial[tid] = ((a0 + a1) + a2) + a3;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+      if (tid < stride) {
+        partial[tid] = partial[tid] + partial[tid + stride];
+      }
+      barrier();
+    }
+    if (tid == 0u) {
+      output_data.values[params.output_offset + row] = STORE_OUTPUT(partial[0]);
+    }
+    barrier();
+  }
+}

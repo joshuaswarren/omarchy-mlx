@@ -760,6 +760,12 @@
 #include "inkling_message_gate_pre_down_bf16.h"
 #include "inkling_moe_router_scores_sg32_f32.h"
 #include "inkling_moe_router_topk_f32.h"
+#include "reduce_row_chunk_f32.h"
+#include "reduce_row_chunk_f16.h"
+#include "reduce_row_chunk_bf16.h"
+#include "reduce_row_combine_f32.h"
+#include "reduce_row_combine_f16.h"
+#include "reduce_row_combine_bf16.h"
 #include "depth_attention_sg32_f32.h"
 #include "inkling_rms_norm_cast_sg32_bf16.h"
 #include "gather_qmm_tile_fp_f16.h"
@@ -2643,6 +2649,18 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {inkling_moe_router_scores_sg32_f32, inkling_moe_router_scores_sg32_f32_size};
     case ComputeKernel::InklingMoeRouterTopKF32:
       return {inkling_moe_router_topk_f32, inkling_moe_router_topk_f32_size};
+    case ComputeKernel::ReduceRowChunkF32:
+      return {reduce_row_chunk_f32, reduce_row_chunk_f32_size};
+    case ComputeKernel::ReduceRowChunkF16:
+      return {reduce_row_chunk_f16, reduce_row_chunk_f16_size};
+    case ComputeKernel::ReduceRowChunkBF16:
+      return {reduce_row_chunk_bf16, reduce_row_chunk_bf16_size};
+    case ComputeKernel::ReduceRowCombineF32:
+      return {reduce_row_combine_f32, reduce_row_combine_f32_size};
+    case ComputeKernel::ReduceRowCombineF16:
+      return {reduce_row_combine_f16, reduce_row_combine_f16_size};
+    case ComputeKernel::ReduceRowCombineBF16:
+      return {reduce_row_combine_bf16, reduce_row_combine_bf16_size};
     case ComputeKernel::DepthAttentionSg32F32:
       return {depth_attention_sg32_f32, depth_attention_sg32_f32_size};
     case ComputeKernel::InklingRmsNormCastSg32BF16:
