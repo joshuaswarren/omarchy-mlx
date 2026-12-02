@@ -6739,6 +6739,7 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_ROWS");
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_STEPK");
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_P64_M");
+  omarchy::env_note_eval();
 
   const std::string g13g = "Apple M1 (G13G B1)";
   const std::string g16s = "Apple M4 Pro (G16S B1)";
@@ -6767,6 +6768,7 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
 
   // Kill switch ROWS=32 restores shipped 32-row K=16 on G13G.
   setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", "32", 1);
+  omarchy::env_note_eval();
   rows = coopmat_tile_rows(128u, 64u, named_caps(g13g), allow64);
   sg4 = qmm_coopmat_sg4_requested(named_caps(g13g));
   step_k = qmm_coopmat_stepk_requested(named_caps(g13g), rows, sg4);
@@ -6778,6 +6780,7 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
 
   // Kill switch ROWS=64 selects M64 K=16 on G13G.
   setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", "64", 1);
+  omarchy::env_note_eval();
   rows = coopmat_tile_rows(128u, 64u, named_caps(g13g), allow64);
   sg4 = qmm_coopmat_sg4_requested(named_caps(g13g));
   step_k = qmm_coopmat_stepk_requested(named_caps(g13g), rows, sg4);
@@ -6790,6 +6793,7 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   // Kill switch STEPK=16 keeps 64-row SG4 at K=16 on G13G.
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_ROWS");
   setenv("MLX_OMARCHY_QMM_COOPMAT_STEPK", "16", 1);
+  omarchy::env_note_eval();
   rows = coopmat_tile_rows(128u, 64u, named_caps(g13g), allow64);
   sg4 = qmm_coopmat_sg4_requested(named_caps(g13g));
   step_k = qmm_coopmat_stepk_requested(named_caps(g13g), rows, sg4);
@@ -6802,6 +6806,7 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   // Explicit opt-in STEPK=32 overrides 32-row default when asked for A/B.
   setenv("MLX_OMARCHY_QMM_COOPMAT_STEPK", "32", 1);
   setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", "32", 1);
+  omarchy::env_note_eval();
   rows = coopmat_tile_rows(128u, 64u, named_caps(g13g), allow64);
   sg4 = qmm_coopmat_sg4_requested(named_caps(g13g));
   step_k = qmm_coopmat_stepk_requested(named_caps(g13g), rows, sg4);
@@ -6813,6 +6818,7 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   // Other parts keep their existing defaults cleanly.
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_ROWS");
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_STEPK");
+  omarchy::env_note_eval();
   rows = coopmat_tile_rows(128u, 64u, named_caps(g16s), allow64);
   sg4 = qmm_coopmat_sg4_requested(named_caps(g16s));
   step_k = qmm_coopmat_stepk_requested(named_caps(g16s), rows, sg4);
@@ -6887,6 +6893,7 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   // shift-back builds; aligned M keeps the untouched FullM SPIR-V; an M below
   // one tile, or the env kill switch, keep the staged tail build.
   unsetenv("MLX_OMARCHY_QMM_SHIFT_FM");
+  omarchy::env_note_eval();
   CHECK(mlx::core::omarchy::qmm_shift_m_eligible(511u, 128u));
   CHECK(mlx::core::omarchy::qmm_shift_m_eligible(2047u, 128u));
   CHECK(mlx::core::omarchy::qmm_shift_m_eligible(65u, 64u));
@@ -6902,9 +6909,11 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   CHECK(qmm_g4_pad_ratio_kernel(128u, true, 64u, false, false, false) ==
         ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64);
   setenv("MLX_OMARCHY_QMM_SHIFT_FM", "0", 1);
+  omarchy::env_note_eval();
   CHECK_FALSE(mlx::core::omarchy::qmm_shift_m_eligible(511u, 128u));
   CHECK_FALSE(mlx::core::omarchy::qmm_shift_m_eligible(65u, 64u));
   unsetenv("MLX_OMARCHY_QMM_SHIFT_FM");
+  omarchy::env_note_eval();
   CHECK(qmm_g4_pad_ratio_kernel(rows, sg4, step_k, false, false) ==
         ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64);
 
@@ -6939,12 +6948,15 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   // parts; a larger threshold extends prefer-64 past the default gate;
   // non-Max parts are untouched (G13G keeps its 128-row receipt pick).
   setenv("MLX_OMARCHY_QMM_COOPMAT_P64_M", "0", 1);
+  omarchy::env_note_eval();
   CHECK(coopmat_tile_rows(512u, 32u, named_caps(g13c), allow64) == 128u);
   CHECK(coopmat_tile_rows(512u, 80u, named_caps(g14c), allow64) == 128u);
   setenv("MLX_OMARCHY_QMM_COOPMAT_P64_M", "4096", 1);
+  omarchy::env_note_eval();
   CHECK(coopmat_tile_rows(2048u, 80u, named_caps(g14c), allow64) == 64u);
   CHECK(coopmat_tile_rows(2048u, 32u, named_caps(g13g), allow64) == 128u);
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_P64_M");
+  omarchy::env_note_eval();
   CHECK(coopmat_tile_rows(512u, 32u, named_caps(g13g), allow64) == 128u);
   // G17C has no prefer-64 gate either: the capability probe admits the
   // 128-row pick, its own fill floor (4*32 < 38*4) is what steps it
@@ -6953,6 +6965,7 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   CHECK(coopmat_tile_rows(2048u, 80u, named_caps(g17c), allow64) == 128u);
 
   setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", "32", 1);
+  omarchy::env_note_eval();
   for (const std::string& maxpart : {g13c, g14c, g13g}) {
     rows = coopmat_tile_rows(512u, 80u, named_caps(maxpart), allow64);
     sg4 = qmm_coopmat_sg4_requested(named_caps(maxpart));
@@ -6964,6 +6977,7 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
           ComputeKernel::QmmPrefillCoopmatBF16X32FullNLdsPad);
   }
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_ROWS");
+  omarchy::env_note_eval();
 
   // G17C is unlisted in the measured table: the capability probe
   // (DEC-17) now reports it SG4-eligible (an f32 8x8x8 part with room
@@ -9132,6 +9146,44 @@ TEST_CASE("bf16 linear-layer FMA over the cooperative matrix: the env override")
   CHECK_FALSE(matmul_bf16_fma_over_coopmat_part("Apple M3 (G15G B1)"));
 }
 
+TEST_CASE("bf16 16x16x16 over the fp32 coopmat routes: the part rule") {
+  using omarchy::matmul_bf16_c16_over_coopmat_part;
+  // Pure and per call: alternating parts in either order never inherits
+  // an earlier answer.
+  for (int round = 0; round < 2; ++round) {
+    CHECK(matmul_bf16_c16_over_coopmat_part("Apple M5 Max (G17C B1)"));
+    CHECK_FALSE(matmul_bf16_c16_over_coopmat_part("Apple M1 (G13G B1)"));
+  }
+  CHECK(matmul_bf16_c16_over_coopmat_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(matmul_bf16_c16_over_coopmat_part("Apple M4 Pro (G16S B1)"));
+  CHECK_FALSE(matmul_bf16_c16_over_coopmat_part("Apple M2 Max (G14C B1)"));
+  CHECK_FALSE(matmul_bf16_c16_over_coopmat_part("Apple M4 (G16G B1)"));
+  CHECK_FALSE(matmul_bf16_c16_over_coopmat_part("Apple M6 (G18G B1)"));
+  CHECK_FALSE(matmul_bf16_c16_over_coopmat_part(""));
+}
+
+TEST_CASE("bf16 16x16x16 over the fp32 coopmat routes: the env override") {
+  using omarchy::matmul_bf16_c16_over_coopmat_part;
+  constexpr const char* kEnv = "MLX_OMARCHY_MATMUL_BF16_C16";
+  // Unset keeps the measured-parts table: G17C only.
+  unsetenv(kEnv);
+  CHECK(matmul_bf16_c16_over_coopmat_part("Apple M5 Max (G17C B1)"));
+  // =1 admits any part, including unlisted names.
+  setenv(kEnv, "1", 1);
+  for (const char* name : {"Apple M1 (G13G B1)", "Apple M4 Pro (G16S B1)",
+                           "NVIDIA GB10", ""}) {
+    CAPTURE(name);
+    CHECK(matmul_bf16_c16_over_coopmat_part(name));
+  }
+  // =0 disables everywhere, including the listed G17C.
+  setenv(kEnv, "0", 1);
+  CHECK_FALSE(matmul_bf16_c16_over_coopmat_part("Apple M5 Max (G17C B1)"));
+  // Unset restores the table.
+  unsetenv(kEnv);
+  CHECK(matmul_bf16_c16_over_coopmat_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(matmul_bf16_c16_over_coopmat_part("Apple M1 (G13G B1)"));
+}
+
 // The rule through dispatch_matmul: on a part of
 // matmul_bf16_fma_over_coopmat_part whose driver exposes the cooperative
 // matrix, a bf16 linear layer (row-major lhs, transposed rhs) runs
@@ -9284,14 +9336,14 @@ TEST_CASE("short-pass GEMV: per-part default row cap") {
 
 TEST_CASE("bf16 Q4 two-pass prefill: the part and row rules") {
   for (int round = 0; round < 2; ++round) {
-    // Measured exceptions (G16S two-pass) and capability defaults
-    // (DEC-17): an unlisted part that advertises a shape a
-    // single-kernel coopmat qmm route emits prefers that route, so the
-    // two-pass default is off for every f32-8x8x8 part - G17C, G16G
-    // and G18G included - and only a part with no coopmat shape keeps
-    // the two-pass default.
+    // Measured exceptions (G16S two-pass, G17C two-pass provisional)
+    // and capability defaults (DEC-17): an unlisted part that
+    // advertises a shape a single-kernel coopmat qmm route emits
+    // prefers that route, so the two-pass default is off for every
+    // other f32-8x8x8 part - G16G and G18G included - and only a part
+    // with no coopmat shape keeps the two-pass default.
     CHECK(omarchy::qmm_bf16w_default_part(named_caps("Apple M4 Pro (G16S B1)")));
-    CHECK_FALSE(omarchy::qmm_bf16w_default_part(named_caps("Apple M5 Max (G17C B1)")));
+    CHECK(omarchy::qmm_bf16w_default_part(named_caps("Apple M5 Max (G17C B1)")));
     CHECK_FALSE(omarchy::qmm_bf16w_default_part(named_caps("Apple M4 (G16G B1)")));
     CHECK_FALSE(omarchy::qmm_bf16w_default_part(named_caps("Apple M1 (G13G B1)")));
     CHECK_FALSE(omarchy::qmm_bf16w_default_part(named_caps("Apple M1 Max (G13C C0)")));

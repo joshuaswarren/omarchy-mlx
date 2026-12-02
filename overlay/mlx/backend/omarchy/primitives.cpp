@@ -1239,9 +1239,16 @@ void dispatch_matmul(
             omarchy::CoopmatType::BFloat16));
   }
 #endif
+  // Parts of matmul_bf16_c16_over_coopmat_part (G17C) prefer the C16
+  // tile over the fp32 8x8x8 routes as well; elsewhere the route still
+  // fills only the fp32 8x8x8 gap (NVIDIA, ANV, RADV). The preference is
+  // bf16-only: f16 keeps the shipped ordering.
+  const bool bf16_c16_over_coopmat =
+      omarchy::matmul_bf16_c16_over_coopmat_part(caps.device_name) &&
+      direct_dtype == bfloat16;
   const bool direct16 = !sdpa && !use_c &&
-      causal.second == CausalSkip::None && !direct && !coopmat &&
-      !coopmat_disabled &&
+      causal.second == CausalSkip::None && !coopmat_disabled &&
+      (bf16_c16_over_coopmat || (!direct && !coopmat)) &&
       c16_subgroup && params.matrix_m >= 32u && params.matrix_n >= 32u &&
       params.matrix_k > 0u && (params.matrix_k % 16u) == 0u &&
       (params.matrix_n & 1u) == 0u &&
@@ -1276,7 +1283,7 @@ void dispatch_matmul(
                 direct_dtype == bfloat16 ? omarchy::CoopmatType::BFloat16
                                          : omarchy::CoopmatType::Float16)));
   }
-  if (direct) {
+  if (direct && !direct16) {
     static constexpr omarchy::ComputeKernel kDirect[3][4] = {
         {omarchy::ComputeKernel::MatmulDirectF16Nn,
          omarchy::ComputeKernel::MatmulDirectF16Nt,

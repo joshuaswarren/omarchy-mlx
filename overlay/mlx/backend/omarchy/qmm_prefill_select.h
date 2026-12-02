@@ -389,14 +389,17 @@ inline omarchy::ComputeKernel qmm_g4_pad_ratio_kernel(
 // to 64 outright). MLX_OMARCHY_QMM_COOPMAT_P64_M overrides the
 // threshold; 0 restores the shipped pick exactly.
 inline uint32_t qmm_coopmat_pref64_m(const std::string& device_name) {
+  // The gate exists on the measured Max parts only; a non-gated part has
+  // no threshold to override, so the env is inert there (matmul_family's
+  // "non-Max parts are untouched" contract).
+  if (device_name.find("G13C") == std::string::npos &&
+      device_name.find("G14C") == std::string::npos) {
+    return 0u;
+  }
   if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_COOPMAT_P64_M")) {
     return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
   }
-  if (device_name.find("G13C") != std::string::npos ||
-      device_name.find("G14C") != std::string::npos) {
-    return 1024u;
-  }
-  return 0u;
+  return 1024u;
 }
 
 inline uint32_t coopmat_tile_rows(

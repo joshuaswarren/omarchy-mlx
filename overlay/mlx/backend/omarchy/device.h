@@ -1499,6 +1499,16 @@ inline bool qmm_bf16w_default_part(const CapabilityReport& caps) {
   if (device_name.find("G16S") != std::string::npos) {
     return true;
   }
+  // G17C (Apple M5 Max, Borealis): the single-kernel route measured
+  // parity against the default there (the fp32 8x8x8 tile is already a
+  // matrix path and the per-tile 4-bit dequant is the bound), so the
+  // two-pass route pays the dequant once per call and feeds the dense
+  // bf16 matmul, which the c16-over-coopmat preference sends to the
+  // 16x16x16 bf16 shape (matmul_bf16_c16_over_coopmat_part). Provisional
+  // default; the M5 prefill ABBA receipt is pending.
+  if (device_name.find("G17C") != std::string::npos) {
+    return true;
+  }
   // Capability default for unlisted parts (DEC-17): a part that can
   // dispatch a single-kernel coopmat qmm prefill route prefers it,
   // because that route is the measured winner on every part that has
@@ -2306,6 +2316,24 @@ inline bool matmul_bf16_fma_over_coopmat_part(const std::string& device_name) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G16G") != std::string::npos;
+}
+
+// Dense bf16 matmul where the fp32 8x8x8 routes (staged MatmulBF16Coopmat
+// and the 8x8x8 direct route rows) and the 16x16x16 bf16-operand shape
+// both qualify: the parts where the C16 build of matmul_coopmat_direct
+// (the fGeMM tile on AGX3C) is the default over both:
+//   G17C (Apple M5 Max, Borealis): provisional, same Max class; the M5
+//   ABBA is pending.
+// The C16 kernel keeps the matmul.comp contract (one f32 accumulator over
+// ascending k, bf16 products exact in f32), so stored bits are unchanged;
+// only the tile geometry differs. Keyed on the device name so an
+// unmeasured part keeps the fp32 routes.
+// MLX_OMARCHY_MATMUL_BF16_C16=0/1 overrides on any part. Pure.
+inline bool matmul_bf16_c16_over_coopmat_part(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_MATMUL_BF16_C16")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G17C") != std::string::npos;
 }
 
 // Forward RoPE in the half-split form with MLX_OMARCHY_NO_ROPE_HALF_SPLIT unset: the parts where the half-split builds
