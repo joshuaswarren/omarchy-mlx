@@ -4177,6 +4177,70 @@ void dispatch_gather_qmm(
             omarchy::kMaxComputeGroupCountX);
     return;
   }
+  // Direct tiled sorted-expert FP prefill route (shaders/gather_qmm_tile_fp.comp):
+  // nvfp4 (bits=4, group=16, optional out_global_scale), mxfp4 (bits=4, group=32),
+  // mxfp8 (bits=8, group=32). Dequantizes a 64x64 weight tile once per sorted
+  // expert run across up to 32 rows with zero staging copies, eliminating 15x+
+  // weight re-reads during long MoE prefill on Apple M5 Max (G17C) where it
+  // measured +45.8% at ~48 rows/expert (long512). Gated off by default on G13
+  // and all non-G17C parts (where #1473 measured -35% on code_250 and -2.5%
+  // on long512 vs GatherQmmFpWord*) and below 24 rows/expert on default runs
+  // (so code_250 at 15.6 rows/expert and decode/verify stay on
+  // GatherQmmFpWord*). MLX_OMARCHY_GATHER_QMM_TILE=1 forces it on at
+  // >= 4 rows/expert for tests.
+  const bool tile_fp_forced =
+      tile_env != nullptr && tile_env[0] != '\0' && tile_env[0] != '0';
+  const size_t tile_fp_min_per_expert = tile_fp_forced ? 4u : 24u;
+  const bool use_tile_fp = right_sorted && fp_mode && m == 1 && transpose &&
+      fp_layout_ok && index_count >= 64 &&
+      index_count >= tile_fp_min_per_expert * tile_experts &&
+      omarchy::gather_qmm_tile_fp_default_part(tile_caps.device_name) &&
+      (direct_env == nullptr || direct_env[0] != '0') &&
+      k % 64 == 0 && n % 64 == 0 &&
+      (out.dtype() == bfloat16 || out.dtype() == float16) &&
+      tile_caps.storage_buffer_16bit_access &&
+      kGatherQmmTileSharedBytes <= tile_caps.max_compute_shared_memory_size &&
+      tile_row_groups <= omarchy::kMaxComputeGroupCountX &&
+      encoder.device().compute().binding_limit() >= 7 &&
+      scales_d.size() <= std::numeric_limits<uint32_t>::max();
+  if (use_tile_fp) {
+    if (gs_d) {
+      if (gs_d->size() > 1) {
+        size_t experts = 1;
+        for (int axis = 0; axis + 2 < w.ndim(); ++axis) {
+          experts *= static_cast<size_t>(w.shape(axis));
+        }
+        if (gs_d->size() < experts) {
+          omarchy::unsupported(tag + " global scale size", out);
+        }
+        params.flags |= 2u;
+      }
+      params.flags |= 4u;
+      params.aux_size = checked_u32(gs_d->offset() / 4, tag, out);
+    }
+    params.shape[2] = checked_u32(scales_d.offset() / 4, tag, out);
+    params.in_strides[0] = checked_u32(lhs_d.offset() / 4, tag, out);
+    params.out_strides[0] = checked_u32(rhs_d.offset() / 4, tag, out);
+    std::array<omarchy::ComputeBinding, 7> fp_tile_bindings{
+        binding(x_d),
+        binding(scales_d),
+        binding(w_d),
+        binding(out),
+        binding(lhs_d),
+        binding(rhs_d),
+        gs_d ? binding(*gs_d) : binding(rhs_d)};
+    const omarchy::ComputeKernel fp_tile_kernel =
+        out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmTileFpF16
+                               : omarchy::ComputeKernel::GatherQmmTileFpBF16;
+    encoder.dispatch_compute(
+        fp_tile_kernel,
+        fp_tile_bindings,
+        params,
+        checked_u32(n / 64, tag, out),
+        tile_row_groups,
+        1u);
+    return;
+  }
   // Direct word-per-lane multi-row FP decode route (shaders/gather_qmm_fp_word.comp):
   // nvfp4 (group 16, with or without output global scale), mxfp4 (group 32),
   // mxfp8 (group 32). Binds scales, indices, and optional out_global_scale in
@@ -7898,7 +7962,8 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
       /* fp_mode = */ true,
       has_gs ? std::optional<array>(inputs[3]) : std::nullopt,
       out,
-      out.primitive().stream());
+      out.primitive().stream(),
+      right_sorted_);
 }
 
 
@@ -13962,21 +14027,96 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
       row_reduce_size *= input.shape(axes[index]);
     }
     if (row_suffix && row_reduce_size >= 256 &&
-        row_reduce_size <= (size_t(1) << 30) && out.size() > 0 &&
-        input.size() > 0) {
+        row_reduce_size <=
+            static_cast<size_t>(std::numeric_limits<uint32_t>::max() - 8u) &&
+        out.size() > 0 && input.size() > 0) {
       // The same float capability gate the general path applies below.
       require_float_input(operation_name, input, out, encoder);
       out.set_data(allocate_omarchy(out.nbytes()));
       uint32_t output_size = checked_u32(out.size(), operation_name, out);
+      uint32_t lhs_offset =
+          checked_item_offset(input, input.size(), operation_name, out);
+      uint32_t output_offset =
+          checked_item_offset(out, out.size(), operation_name, out);
+
+      // Two-phase multi-workgroup vectorized split reduction for long rows
+      // (reduce_row_chunk.comp + reduce_row_combine.comp). Without splitting,
+      // a scalar reduction (output_size == 1) over a 1 GiB bf16 buffer launches
+      // grid=(1, 1, 1) — one 256-thread workgroup on 1 GPU core (~1.9 GB/s).
+      // Chunk count depends only on row_reduce_size so an 8-aligned row keeps
+      // identical association alone, in a batch, and behind a slice offset.
+      constexpr uint32_t kRowReduceChunkTarget = 16384u;
+      constexpr uint32_t kRowReduceMaxChunks = 4096u;
+      constexpr uint64_t kRowReduceMaxScratchElems = 1ULL << 26;
+      uint32_t chunks = std::min<uint32_t>(
+          kRowReduceMaxChunks,
+          static_cast<uint32_t>(
+              (row_reduce_size + kRowReduceChunkTarget - 1) /
+              kRowReduceChunkTarget));
+      uint64_t total_partials = static_cast<uint64_t>(output_size) * chunks;
+      uint64_t max_index =
+          static_cast<uint64_t>(lhs_offset) + static_cast<uint64_t>(input.size());
+      if (chunks >= 2u && total_partials <= kRowReduceMaxScratchElems &&
+          max_index <=
+              static_cast<uint64_t>(std::numeric_limits<uint32_t>::max() - 8u)) {
+        array scratch(
+            Shape{static_cast<int>(total_partials)}, float32, nullptr, {});
+        scratch.set_data(allocate_omarchy(scratch.nbytes()));
+        encoder.add_temporary(scratch);
+
+        omarchy::ComputeParams chunk_params;
+        chunk_params.count = static_cast<uint32_t>(total_partials);
+        chunk_params.operation = 0u;
+        chunk_params.reduce_size = static_cast<uint32_t>(row_reduce_size);
+        chunk_params.output_size = output_size;
+        chunk_params.lhs_offset = lhs_offset;
+        chunk_params.output_offset = 0u;
+        chunk_params.matrix_n = chunks;
+        auto chunk_kernel = select_float_kernel(
+            out.dtype(),
+            omarchy::ComputeKernel::ReduceRowChunkF32,
+            omarchy::ComputeKernel::ReduceRowChunkF16,
+            omarchy::ComputeKernel::ReduceRowChunkBF16);
+        auto input_binding = binding(input);
+        std::array<omarchy::ComputeBinding, 3> chunk_bindings{
+            input_binding, binding(scratch), input_binding};
+        encoder.dispatch_compute(
+            chunk_kernel,
+            chunk_bindings,
+            chunk_params,
+            chunks,
+            std::min(output_size, omarchy::kMaxComputeGroupCountX),
+            1u);
+
+        omarchy::ComputeParams combine_params;
+        combine_params.count = output_size;
+        combine_params.operation = 0u;
+        combine_params.reduce_size = chunks;
+        combine_params.output_size = output_size;
+        combine_params.lhs_offset = 0u;
+        combine_params.output_offset = output_offset;
+        auto combine_kernel = select_float_kernel(
+            out.dtype(),
+            omarchy::ComputeKernel::ReduceRowCombineF32,
+            omarchy::ComputeKernel::ReduceRowCombineF16,
+            omarchy::ComputeKernel::ReduceRowCombineBF16);
+        std::array<omarchy::ComputeBinding, 2> combine_bindings{
+            binding(scratch), binding(out)};
+        encoder.dispatch_compute(
+            combine_kernel,
+            combine_bindings,
+            combine_params,
+            std::min(output_size, omarchy::kMaxComputeGroupCountX));
+        return;
+      }
+
       omarchy::ComputeParams params;
       params.count = output_size;
       params.operation = 0u;
       params.reduce_size = static_cast<uint32_t>(row_reduce_size);
       params.output_size = output_size;
-      params.lhs_offset =
-          checked_item_offset(input, input.size(), operation_name, out);
-      params.output_offset =
-          checked_item_offset(out, out.size(), operation_name, out);
+      params.lhs_offset = lhs_offset;
+      params.output_offset = output_offset;
       auto kernel = select_float_kernel(
           out.dtype(),
           omarchy::ComputeKernel::ReduceRowF32,
@@ -23102,8 +23242,10 @@ void DepthAttention::eval_gpu(
 
   std::array<omarchy::ComputeBinding, 4> bindings{
       binding(b), binding(p), binding(q), binding(out)};
+  const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
   encoder.dispatch_compute(
-      omarchy::ComputeKernel::DepthAttentionF32,
+      use_sg32 ? omarchy::ComputeKernel::DepthAttentionSg32F32
+               : omarchy::ComputeKernel::DepthAttentionF32,
       bindings,
       params,
       checked_u32(N, tag, out),
@@ -23814,8 +23956,10 @@ void InklingRmsNormCast::eval_gpu(
 
   std::array<omarchy::ComputeBinding, 3> bindings{
       binding(xv), binding(*wv), binding(out)};
+  const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
   encoder.dispatch_compute(
-      omarchy::ComputeKernel::InklingRmsNormCastBF16,
+      use_sg32 ? omarchy::ComputeKernel::InklingRmsNormCastSg32BF16
+               : omarchy::ComputeKernel::InklingRmsNormCastBF16,
       bindings,
       params,
       checked_u32(N, tag, out),

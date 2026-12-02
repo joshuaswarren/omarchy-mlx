@@ -13,10 +13,13 @@
 //   w = softmax((S @ queries[q]) * scale)                (exact float32)
 //   output[t, q, :] = sum_{m=0..K} w[m] * S[m, :]
 //
-// Grid = (N, Q, 1), local_size_x = 256. Uses pure shared-memory tree
-// reductions (1,152 B total) with no subgroup extensions required.
+// Grid = (N, Q, 1), local_size_x = 256. With USE_SG32, reduces all 4 states
+// per chunk via subgroupAdd in one barrier instead of 36 shared-memory barriers.
 
 #version 460
+#ifdef USE_SG32
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -60,7 +63,11 @@ layout(push_constant) uniform Params {
   uint out_strides[4];
 } params;
 
+#ifdef USE_SG32
+shared float s_sg4[4][8];
+#else
 shared float s_red[256];
+#endif
 shared float s_w[32];
 
 float read_state(uint m, uint K, uint t, uint N, uint D, uint d) {
@@ -70,6 +77,7 @@ float read_state(uint m, uint K, uint t, uint N, uint D, uint d) {
   return partial_data.values[params.rhs_offset + t * D + d];
 }
 
+#ifndef USE_SG32
 void reduce_and_store(uint tid, float val, uint slot, float scale) {
   s_red[tid] = val;
   barrier();
@@ -84,6 +92,7 @@ void reduce_and_store(uint tid, float val, uint slot, float scale) {
   }
   barrier();
 }
+#endif
 
 void main() {
   uint t = gl_WorkGroupID.x;
@@ -116,10 +125,32 @@ void main() {
       if (chunk > 2u) a2 = fma(read_state(m0 + 2u, K, t, N, D, d), qv, a2);
       if (chunk > 3u) a3 = fma(read_state(m0 + 3u, K, t, N, D, d), qv, a3);
     }
+#ifdef USE_SG32
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    float r0 = subgroupAdd(a0);
+    float r1 = (chunk > 1u) ? subgroupAdd(a1) : 0.0;
+    float r2 = (chunk > 2u) ? subgroupAdd(a2) : 0.0;
+    float r3 = (chunk > 3u) ? subgroupAdd(a3) : 0.0;
+    if (lane == 0u) {
+      s_sg4[0][sg] = r0;
+      if (chunk > 1u) s_sg4[1][sg] = r1;
+      if (chunk > 2u) s_sg4[2][sg] = r2;
+      if (chunk > 3u) s_sg4[3][sg] = r3;
+    }
+    barrier();
+    if (tid < chunk) {
+      float sum = s_sg4[tid][0] + s_sg4[tid][1] + s_sg4[tid][2] + s_sg4[tid][3] +
+                  s_sg4[tid][4] + s_sg4[tid][5] + s_sg4[tid][6] + s_sg4[tid][7];
+      s_w[m0 + tid] = sum * scale;
+    }
+    barrier();
+#else
     reduce_and_store(tid, a0, m0, scale);
     if (chunk > 1u) reduce_and_store(tid, a1, m0 + 1u, scale);
     if (chunk > 2u) reduce_and_store(tid, a2, m0 + 2u, scale);
     if (chunk > 3u) reduce_and_store(tid, a3, m0 + 3u, scale);
+#endif
   }
 
   // Pass 2: exact float32 softmax over M <= 32 states.
