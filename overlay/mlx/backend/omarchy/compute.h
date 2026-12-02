@@ -1652,6 +1652,9 @@ enum class ComputeKernel : uint16_t {
   // four 32-lane subgroups, 64x64x32 tile). Appended before Count so earlier
   // ComputeKernel ids stay stable.
   QmmPrefillFpCoopmat16NaxBF16,
+  // Wide 256-thread (8-subgroup, 32 rows/WG) dense bf16 M=1 GEMV for large-N /
+  // lm_head projections (0-ULP bit-identical to MatmulVecBF16).
+  MatmulVecWideBF16,
   Count,
 };
 
