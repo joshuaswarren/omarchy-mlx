@@ -32,6 +32,7 @@ except Exception:  # pragma: no cover - optional when mlx_lm is absent
 
 DEFAULT_GROUP = 128
 DEFAULT_DENSE_GROUP = 0  # per-token (group == K) for pure-dense models on NAX V4
+DEFAULT_GDN_HADAMARD_BLOCK = 4096  # fused online RHT block size for GatedDeltaNet models
 # Measured M5 Max (G17C) NAX 16x16x16 s8s8->s32 crossover & top-1 >= 99% gate:
 # - Inkling-2-Mini-4bit: L=256 -> 1.387x, long512 -> 1.080x (KLD 0.00031, 100% top1)
 # - Qwen3-4B-Instruct-2507-4bit (per-token): L=128 -> 1.164x, L=256 -> 1.561x,
@@ -39,6 +40,9 @@ DEFAULT_DENSE_GROUP = 0  # per-token (group == K) for pure-dense models on NAX V
 #   (KLD 0.00056, 100% top1, 64/64 exact). At min=128, code (217t) dropped to
 #   84.4% top-1; gating at 256 keeps short/code prompts on 4-bit (100% top-1)
 #   while capturing all long-prefill gains at >= 99% top-1 agreement.
+# - Qwen3.5-9B-MLX-4bit (hybrid GatedDeltaNet): enabled via fused online RHT
+#   (B=4096, Rademacher signs, linear_attn kept in 4-bit so delta-state inputs
+#   remain exact while MLP + self_attn run W8A8 NAX).
 DEFAULT_MIN_PREFILL_TOKENS = 256
 DEFAULT_HEADROOM_RATIO = 0.80
 DEFAULT_KV_RESERVE_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB KV + scratch floor
@@ -91,14 +95,7 @@ def _device_has_g17c_nax() -> bool:
 
 
 def _model_has_gated_deltanet(model: Any) -> bool:
-    """Return True for hybrid GatedDeltaNet (linear_attn) models (e.g. Qwen3.5).
-
-    On M5 Max NAX, Qwen3.5-9B-MLX-4bit gains +8.8% to +11.7% prefill speed under
-    W8A8 shadow quantization but exhibits elevated long-context KLD (1.49-1.59
-    mean, 78.1-87.5% top-1) because the recurrent delta-state path amplifies
-    quantization drift. Disabled by default; set MLX_OMARCHY_W8A8_ALLOW_GDN=1
-    (or pass allow_gdn=True) to opt in for testing.
-    """
+    """Return True for hybrid GatedDeltaNet (linear_attn) models (e.g. Qwen3.5)."""
     try:
         for name, _ in model.named_modules():
             if "linear_attn" in name:
@@ -106,6 +103,78 @@ def _model_has_gated_deltanet(model: Any) -> bool:
     except Exception:
         pass
     return False
+
+
+def _quantize_int8_act_supports_hadamard() -> bool:
+    """Return True when mx.fast.quantize_int8_act supports fused hadamard_block."""
+    fn = getattr(getattr(mx, "fast", None), "quantize_int8_act", None)
+    if fn is None:
+        return False
+    doc = getattr(fn, "__doc__", "") or ""
+    if "hadamard_block" in doc:
+        return True
+    try:
+        import inspect
+
+        return "hadamard_block" in inspect.signature(fn).parameters
+    except Exception:
+        return False
+
+
+def _effective_hadamard_block(k: int, requested: int) -> int:
+    """Largest power-of-2 block in [64, min(requested, 4096)] dividing k, else 0."""
+    if requested <= 0 or k <= 0:
+        return 0
+    cap = min(int(requested), 4096)
+    p2 = k & -k
+    blk = min(p2, cap)
+    # Round cap down to power of 2 if caller passed a non-power-of-2 ceiling.
+    b = 1
+    while (b << 1) <= blk:
+        b <<= 1
+    return b if b >= 64 and (k % b) == 0 else 0
+
+
+def _rademacher_signs_f32(k: int) -> mx.array:
+    """Deterministic SplitMix32 Rademacher {-1, +1} vector matching quantize_int8_act_rht.comp."""
+    idx = mx.arange(k, dtype=mx.uint32)
+    h = idx * mx.array(0x9E3779B1, dtype=mx.uint32)
+    h = h ^ (h >> mx.array(16, dtype=mx.uint32))
+    h = h * mx.array(0x85EBCA6B, dtype=mx.uint32)
+    h = h ^ (h >> mx.array(13, dtype=mx.uint32))
+    return mx.where((h & mx.array(1, dtype=mx.uint32)) == 0, 1.0, -1.0).astype(mx.float32)
+
+
+def _resolve_gdn_policy(
+    model: Any,
+    *,
+    hadamard_block: Optional[int],
+    skip_linear_attn: Optional[bool],
+    allow_gdn: Optional[bool],
+) -> tuple[bool, int, bool, bool]:
+    """Return (is_gdn, eff_hadamard_block, eff_skip_linear_attn, gdn_allowed)."""
+    is_gdn = _model_has_gated_deltanet(model)
+    eff_hblk = (
+        DEFAULT_GDN_HADAMARD_BLOCK
+        if (hadamard_block is None and is_gdn)
+        else int(hadamard_block or 0)
+    )
+    eff_skip_lin = bool(is_gdn) if skip_linear_attn is None else bool(skip_linear_attn)
+    if not is_gdn:
+        return False, eff_hblk, eff_skip_lin, True
+    if allow_gdn is False:
+        return True, eff_hblk, eff_skip_lin, False
+    if allow_gdn is True:
+        return True, eff_hblk, eff_skip_lin, True
+    # Auto mode on GDN: enabled only when fused online Hadamard is active & supported.
+    gdn_ok = eff_hblk >= 64 and _quantize_int8_act_supports_hadamard()
+    return True, eff_hblk, eff_skip_lin, gdn_ok
+
+
+def _effective_dense_group(k: int, group: int, eff_hblk: int) -> int:
+    if eff_hblk > 0:
+        return eff_hblk if group <= 0 else min(group, eff_hblk)
+    return k if group <= 0 else group
 
 
 def _is_eligible_layer(
@@ -117,8 +186,12 @@ def _is_eligible_layer(
     include_dense: bool = True,
     include_moe: bool = True,
     min_dense_out_features: int = 128,
+    skip_linear_attn: bool = False,
+    hadamard_block: int = 0,
 ) -> bool:
     if name == "lm_head" or name.endswith(".lm_head"):
+        return False
+    if skip_linear_attn and "linear_attn" in name:
         return False
     is_moe = _is_quantized_switch(mod)
     is_dense = isinstance(mod, nn.QuantizedLinear) and not is_moe
@@ -135,13 +208,21 @@ def _is_eligible_layer(
     if dims is None:
         return False
     _, N, K = dims
-    eff_group = K if group <= 0 else group
     if is_dense and N < min_dense_out_features:
         return False
     if K % 64 != 0 or N < 32:
         return False
-    if eff_group < 64 or eff_group % 64 != 0 or K % eff_group != 0:
-        return False
+    if is_dense and hadamard_block > 0:
+        eff_hblk = _effective_hadamard_block(K, hadamard_block)
+        if eff_hblk < 64:
+            return False
+        eff_group = _effective_dense_group(K, group, eff_hblk)
+        if eff_group < 64 or eff_group % 64 != 0 or eff_hblk % eff_group != 0:
+            return False
+    else:
+        eff_group = K if group <= 0 else group
+        if eff_group < 64 or eff_group % 64 != 0 or K % eff_group != 0:
+            return False
     return True
 
 
@@ -189,9 +270,17 @@ def plan_w8a8_shadow(
     headroom_ratio: float = DEFAULT_HEADROOM_RATIO,
     kv_reserve_bytes: int = DEFAULT_KV_RESERVE_BYTES,
     require_nax: bool = True,
-    allow_gdn: bool = False,
+    allow_gdn: Optional[bool] = None,
+    hadamard_block: Optional[int] = None,
+    skip_linear_attn: Optional[bool] = None,
 ) -> ShadowPlan:
     """Compute exact int8 shadow footprint and check whether it fits memory."""
+    is_gdn, eff_hblk_req, eff_skip_lin, gdn_ok = _resolve_gdn_policy(
+        model,
+        hadamard_block=hadamard_block,
+        skip_linear_attn=skip_linear_attn,
+        allow_gdn=allow_gdn,
+    )
     dense_cnt = 0
     moe_cnt = 0
     dense_bytes = 0
@@ -205,6 +294,8 @@ def plan_w8a8_shadow(
             max_source_bits=max_source_bits,
             include_dense=include_dense,
             include_moe=include_moe,
+            skip_linear_attn=eff_skip_lin,
+            hadamard_block=eff_hblk_req,
         ):
             continue
         E, N, K = _layer_dims(mod)  # type: ignore[misc]
@@ -227,12 +318,18 @@ def plan_w8a8_shadow(
             param_bytes, budget, False,
             "requires G17C NAX 16x16x16 s8s8->s32 cooperative matrix",
         )
-    if not allow_gdn and _model_has_gated_deltanet(model):
+    if is_gdn and not gdn_ok:
         return ShadowPlan(
             dense_cnt, moe_cnt, dense_bytes, moe_bytes, scale_bytes,
             param_bytes, budget, False,
-            "disabled by default on GatedDeltaNet (linear_attn) models (KLD gate); "
-            "set MLX_OMARCHY_W8A8_ALLOW_GDN=1 to test",
+            "GatedDeltaNet (linear_attn) requires fused online Hadamard support in "
+            "mx.fast.quantize_int8_act (or MLX_OMARCHY_W8A8_ALLOW_GDN=1 to override)",
+        )
+    if eff_hblk_req > 0 and not _quantize_int8_act_supports_hadamard():
+        return ShadowPlan(
+            dense_cnt, moe_cnt, dense_bytes, moe_bytes, scale_bytes,
+            param_bytes, budget, False,
+            "requested hadamard_block requires fused QuantizeInt8ActRht in installed wheel",
         )
     if total_shadow == 0:
         return ShadowPlan(
@@ -257,7 +354,12 @@ def plan_w8a8_shadow(
     )
 
 
-def _dequantize_and_quantize_channelwise_i8(mod: Any) -> tuple[mx.array, mx.array]:
+def _dequantize_and_quantize_channelwise_i8(
+    mod: Any,
+    *,
+    hadamard_block: int = 0,
+    hadamard_signs: Optional[mx.array] = None,
+) -> tuple[mx.array, mx.array]:
     """Convert a 4-bit quantized weight to symmetric per-channel int8 + f32 scale."""
     w = mod["weight"]
     s = mod["scales"]
@@ -268,6 +370,17 @@ def _dequantize_and_quantize_channelwise_i8(mod: Any) -> tuple[mx.array, mx.arra
     gscale = getattr(mod, "global_scale", None)
 
     def _quant_block(wf: mx.array) -> tuple[mx.array, mx.array]:
+        if hadamard_block > 0:
+            orig_shape = wf.shape
+            k_dim = int(orig_shape[-1])
+            if hadamard_signs is not None:
+                wf = wf * hadamard_signs
+            if hadamard_block < k_dim:
+                wf = mx.hadamard_transform(
+                    wf.reshape(*orig_shape[:-1], k_dim // hadamard_block, hadamard_block)
+                ).reshape(orig_shape)
+            else:
+                wf = mx.hadamard_transform(wf)
         amax = mx.maximum(mx.max(mx.abs(wf), axis=-1, keepdims=True), 1e-12)
         scale = (amax / 127.0).astype(mx.float32)
         qi8 = mx.clip(mx.round(wf / scale), -127.0, 127.0).astype(mx.int8)
@@ -320,7 +433,7 @@ class _W8A8ShadowState:
     def __init__(self, group: int, min_prefill_tokens: int):
         self.group = group
         self.min_prefill_tokens = min_prefill_tokens
-        self.dense: dict[int, tuple[mx.array, mx.array, mx.array, int]] = {}
+        self.dense: dict[int, tuple[mx.array, mx.array, mx.array, int, int, bool]] = {}
         self.moe: dict[int, tuple[mx.array, mx.array, int]] = {}
 
 
@@ -343,9 +456,14 @@ def _ensure_class_hooks() -> None:
             if entry is not None:
                 tokens = x.size // x.shape[-1]
                 if tokens >= state.min_prefill_tokens:
-                    w_i8, w_scale, bias_f32, grp = entry
+                    w_i8, w_scale, bias_f32, grp, hblk, use_signs = entry
                     orig_dt = x.dtype
-                    x_q, x_s = mx.fast.quantize_int8_act(x, group=grp)
+                    if hblk > 0:
+                        x_q, x_s = mx.fast.quantize_int8_act(
+                            x, group=grp, hadamard_block=hblk, hadamard_signs=use_signs,
+                        )
+                    else:
+                        x_q, x_s = mx.fast.quantize_int8_act(x, group=grp)
                     y = mx.fast.int8_matmul(
                         x_q, x_s, w_i8, w_scale, bias_f32,
                         group=grp, swiglu=False,
@@ -392,7 +510,10 @@ def attach_w8a8_prefill_shadow(
     headroom_ratio: float = DEFAULT_HEADROOM_RATIO,
     kv_reserve_bytes: int = DEFAULT_KV_RESERVE_BYTES,
     require_nax: bool = True,
-    allow_gdn: bool = False,
+    allow_gdn: Optional[bool] = None,
+    hadamard_block: Optional[int] = None,
+    hadamard_signs: bool = True,
+    skip_linear_attn: Optional[bool] = None,
     force: bool = False,
 ) -> tuple[ShadowPlan, float]:
     """Attach prefill-only W8A8 shadow weights if they fit the memory budget.
@@ -411,11 +532,18 @@ def attach_w8a8_prefill_shadow(
             memory_budget_bytes=memory_budget_bytes,
             headroom_ratio=headroom_ratio, kv_reserve_bytes=kv_reserve_bytes,
             require_nax=require_nax, allow_gdn=allow_gdn,
+            hadamard_block=hadamard_block, skip_linear_attn=skip_linear_attn,
         )
         plan.fits = False
         plan.reason = "mx.fast W8A8 kernels unavailable in installed wheel"
         return plan, 0.0
 
+    _, eff_hblk_req, eff_skip_lin, _ = _resolve_gdn_policy(
+        model,
+        hadamard_block=hadamard_block,
+        skip_linear_attn=skip_linear_attn,
+        allow_gdn=allow_gdn,
+    )
     plan = plan_w8a8_shadow(
         model,
         group=group,
@@ -427,6 +555,8 @@ def attach_w8a8_prefill_shadow(
         kv_reserve_bytes=kv_reserve_bytes,
         require_nax=require_nax,
         allow_gdn=allow_gdn,
+        hadamard_block=hadamard_block,
+        skip_linear_attn=skip_linear_attn,
     )
     if not plan.fits and not force:
         return plan, 0.0
@@ -434,6 +564,7 @@ def attach_w8a8_prefill_shadow(
     detach_w8a8_prefill_shadow(model)
     _ensure_class_hooks()
     state = _W8A8ShadowState(group=group, min_prefill_tokens=min_prefill_tokens)
+    sign_cache: dict[int, mx.array] = {}
     t0 = time.perf_counter()
     old_cache_limit = None
     if hasattr(mx, "set_cache_limit"):
@@ -451,20 +582,36 @@ def attach_w8a8_prefill_shadow(
                 max_source_bits=max_source_bits,
                 include_dense=include_dense,
                 include_moe=include_moe,
+                skip_linear_attn=eff_skip_lin,
+                hadamard_block=eff_hblk_req,
             ):
                 continue
             _, N, K = _layer_dims(mod)  # type: ignore[misc]
-            eff_group = K if group <= 0 else group
-            w_i8, w_scale = _dequantize_and_quantize_channelwise_i8(mod)
             if _is_quantized_switch(mod):
+                eff_group = K if group <= 0 else group
+                w_i8, w_scale = _dequantize_and_quantize_channelwise_i8(mod)
                 state.moe[id(mod)] = (w_i8, w_scale, eff_group)
             else:
+                eff_hblk = _effective_hadamard_block(K, eff_hblk_req)
+                eff_group = _effective_dense_group(K, group, eff_hblk)
+                use_signs = bool(hadamard_signs) and eff_hblk > 0
+                signs_arr = None
+                if use_signs:
+                    if K not in sign_cache:
+                        sign_cache[K] = _rademacher_signs_f32(K)
+                        mx.eval(sign_cache[K])
+                    signs_arr = sign_cache[K]
+                w_i8, w_scale = _dequantize_and_quantize_channelwise_i8(
+                    mod, hadamard_block=eff_hblk, hadamard_signs=signs_arr,
+                )
                 if "bias" in mod:
                     bias_f32 = mod["bias"].astype(mx.float32)
                 else:
                     bias_f32 = mx.zeros((N,), dtype=mx.float32)
                 mx.eval(bias_f32)
-                state.dense[id(mod)] = (w_i8, w_scale, bias_f32, eff_group)
+                state.dense[id(mod)] = (
+                    w_i8, w_scale, bias_f32, eff_group, eff_hblk, use_signs,
+                )
             setattr(mod, "_w8a8_shadow_state", state)
             mx.clear_cache()
     finally:
@@ -493,13 +640,15 @@ def install_w8a8_prefill_shadow(server_module: Any) -> None:
 
     Controlled by ``MLX_OMARCHY_W8A8_PREFILL``:
       * ``0`` / ``off`` / ``false``: disabled
-      * ``auto`` (default): attach on G17C NAX when shadow fits budget and model
-        passes the KLD gate (standard dense & MoE models; GatedDeltaNet models
-        such as Qwen3.5 are skipped by default)
+      * ``auto`` (default): attach on G17C NAX when shadow fits budget (uses
+        fused online block-Hadamard RHT and keeps ``linear_attn`` in 4-bit on
+        hybrid GatedDeltaNet models such as Qwen3.5)
       * ``1`` / ``force``: bypass G17C NAX gate
     Optional overrides:
-      * ``MLX_OMARCHY_W8A8_ALLOW_GDN=1``: re-enable on GatedDeltaNet models for testing
-      * ``MLX_OMARCHY_W8A8_GROUP`` (default ``auto``: 0 per-token for dense-only, 128 for MoE)
+      * ``MLX_OMARCHY_W8A8_HADAMARD`` (default ``auto``: 4096 on GDN, 0 otherwise)
+      * ``MLX_OMARCHY_W8A8_GDN_INCLUDE_LINATTN=1``: also shadow ``linear_attn`` on GDN
+      * ``MLX_OMARCHY_W8A8_ALLOW_GDN`` (default ``auto``: on via fused RHT; ``0`` disables GDN)
+      * ``MLX_OMARCHY_W8A8_GROUP`` (default ``auto``: 0 per-token/block for dense-only, 128 for MoE)
       * ``MLX_OMARCHY_W8A8_MIN_TOKENS`` (default 256; >= 99% top-1 gate)
     """
     mode = os.environ.get("MLX_OMARCHY_W8A8_PREFILL", "auto").strip().lower()
@@ -514,8 +663,23 @@ def install_w8a8_prefill_shadow(server_module: Any) -> None:
         os.environ.get("MLX_OMARCHY_W8A8_MIN_TOKENS", str(DEFAULT_MIN_PREFILL_TOKENS))
     )
     require_nax = mode not in ("1", "force", "true", "yes")
-    allow_gdn = os.environ.get("MLX_OMARCHY_W8A8_ALLOW_GDN", "0").strip().lower() in (
-        "1", "true", "yes", "on",
+    allow_gdn_env = os.environ.get("MLX_OMARCHY_W8A8_ALLOW_GDN", "auto").strip().lower()
+    if allow_gdn_env in ("0", "off", "false", "no"):
+        allow_gdn: Optional[bool] = False
+    elif allow_gdn_env in ("1", "true", "yes", "on"):
+        allow_gdn = True
+    else:
+        allow_gdn = None
+    hblk_env = os.environ.get("MLX_OMARCHY_W8A8_HADAMARD", "auto").strip().lower()
+    if hblk_env in ("", "auto"):
+        hadamard_block: Optional[int] = None
+    elif hblk_env in ("0", "off", "false", "no"):
+        hadamard_block = 0
+    else:
+        hadamard_block = int(hblk_env)
+    inc_lin_env = os.environ.get("MLX_OMARCHY_W8A8_GDN_INCLUDE_LINATTN", "").strip().lower()
+    skip_linear_attn: Optional[bool] = (
+        False if inc_lin_env in ("1", "true", "yes", "on") else None
     )
 
     def _wrapped_load(self, *args, **kwargs):
@@ -526,6 +690,7 @@ def install_w8a8_prefill_shadow(server_module: Any) -> None:
                 if group_env == "auto":
                     probe = plan_w8a8_shadow(
                         model, group=DEFAULT_GROUP, require_nax=False, allow_gdn=True,
+                        hadamard_block=0, skip_linear_attn=False,
                     )
                     eff_group = (
                         DEFAULT_DENSE_GROUP
@@ -537,6 +702,7 @@ def install_w8a8_prefill_shadow(server_module: Any) -> None:
                 plan, build_s = attach_w8a8_prefill_shadow(
                     model, group=eff_group, min_prefill_tokens=min_tokens,
                     require_nax=require_nax, allow_gdn=allow_gdn,
+                    hadamard_block=hadamard_block, skip_linear_attn=skip_linear_attn,
                 )
                 status = "enabled" if plan.fits else "skipped"
                 print(
