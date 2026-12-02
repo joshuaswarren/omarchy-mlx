@@ -24220,10 +24220,8 @@ void InklingMessageGatePreDown::eval_gpu(
 
   std::array<omarchy::ComputeBinding, 4> bindings{
       binding(hv), binding(mv), binding(wv), binding(out)};
-  const bool mgpd_sg32 = inkling_sg32_ok(encoder.device(), 256u);
   encoder.dispatch_compute(
-      mgpd_sg32 ? omarchy::ComputeKernel::InklingMessageGatePreDownSg32BF16
-                : omarchy::ComputeKernel::InklingMessageGatePreDownBF16,
+      omarchy::ComputeKernel::InklingMessageGatePreDownBF16,
       bindings,
       params,
       checked_u32(R, tag, out),
