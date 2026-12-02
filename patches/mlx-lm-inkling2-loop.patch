@@ -1717,7 +1717,7 @@ new file mode 100644
 index 00000000..90fb754
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/layers.py
-@@ -0,0 +1,1309 @@
+@@ -0,0 +1,1315 @@
 +# Copyright © 2026 Apple Inc.
 +
 +import math
@@ -2183,7 +2183,13 @@ index 00000000..90fb754
 +                cache.values[..., cache._idx : cache._idx + L, :] = value_states
 +                cache.offset += L
 +                cache._idx += L
-+                key_states, value_states = cache.keys_and_values()
++                if hasattr(cache, "keys_and_values"):
++                    key_states, value_states = cache.keys_and_values()
++                elif cache.offset < cache.max_size:
++                    key_states = cache.keys[..., : cache.offset, :]
++                    value_states = cache.values[..., : cache.offset, :]
++                else:
++                    key_states, value_states = cache.keys, cache.values
 +            else:
 +                key_states, value_states = cache.update_and_fetch(key_states, value_states)
 +        attn_output = self._attention(
