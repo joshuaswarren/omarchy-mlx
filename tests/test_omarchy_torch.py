@@ -3269,5 +3269,146 @@ class TestHistogramFamily(unittest.TestCase):
         self.assertRaises(NotImplementedError, got, "view_as_real", mxv)
 
 
+    def test_elementwise_completeness_parity(self):
+        """Alias spellings, *_ in-place spellings, and composable ops bound
+        in the misc-math/comparison/log-exp sweep."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        def hold(name, *args, **kwargs):
+            packet = getattr(torch.ops.aten, name)
+            aten_fn = getattr(packet, "default", None) or packet
+            r = aten_fn(*[a.clone() if isinstance(a, torch.Tensor) else a
+                          for a in args], **kwargs)
+            got = ATEN_TABLE[name](
+                *[mx.array(a.numpy()) if isinstance(a, torch.Tensor) else a
+                  for a in args], **kwargs)
+            g = torch.from_numpy(np.array(got))
+            self.assertEqual(g.dtype, r.dtype, (name, g.dtype, r.dtype))
+            self.assertTrue(torch.allclose(g, r, atol=1e-5, equal_nan=True),
+                            (name, g, r))
+
+        xf = torch.randn(2, 4)
+        yf = torch.randn(2, 4)
+        xi = torch.randint(-9, 10, (2, 4))
+        # name aliases + in-place spellings of bound binary ops
+        for name in ("divide", "divide_", "true_divide", "true_divide_",
+                     "multiply", "multiply_", "subtract", "subtract_",
+                     "mul_", "div_", "sub_", "pow_", "ne_", "eq_", "ge_",
+                     "gt_", "le_", "lt_", "greater_equal", "greater_equal_",
+                     "less_equal", "less_equal_", "logical_xor",
+                     "logical_xor_"):
+            self.assertIn(name, ATEN_TABLE)
+            if name in ("ne_", "eq_", "ge_", "gt_", "le_", "lt_",
+                        "greater_equal", "greater_equal_", "less_equal",
+                        "less_equal_", "logical_xor", "logical_xor_"):
+                hold(name, xf > 0, yf > 0)
+            elif name == "pow_":
+                hold(name, xf.abs() + 1, yf)
+            else:
+                hold(name, xf, yf)
+        # unary pure + in-place spellings
+        for name in ("sqrt_", "exp_", "log_", "log2", "log2_", "log10",
+                     "log10_", "exp2", "exp2_", "square", "square_",
+                     "sin_", "cos_", "sinh_", "cosh_", "erf_", "neg_",
+                     "abs_", "floor_", "ceil_", "round_", "sign_", "sgn",
+                     "sgn_", "sigmoid_", "tanh_", "relu_", "relu6",
+                     "relu6_", "absolute", "absolute_", "positive", "fix",
+                     "fix_", "trunc_", "logit", "logit_"):
+            self.assertIn(name, ATEN_TABLE)
+            arg = xf.abs() + 0.5 if name.startswith(("sqrt", "log")) or \
+                name in ("logit", "logit_") else xf
+            hold(name, arg)
+        # sgn on complex (torch.sign rejects complex; sgn is the complex op)
+        z = torch.tensor([3 + 4j, 0 + 0j])
+        ref = torch.ops.aten.sgn.default(z)
+        got = torch.from_numpy(np.array(ATEN_TABLE["sgn"](mx.array(z.numpy()))))
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5), (got, ref))
+        # binary composables
+        hold("logaddexp2", xf, yf)
+        hold("lerp_", xf, yf, 0.5)
+        hold("fmod_", xf, yf.abs() + 0.5)
+        hold("xlogy_", xf.abs() + 0.5, yf.abs() + 0.5)
+        hold("remainder_", xf, yf.abs() + 0.5)
+        # isneginf / isposinf / bitwise_not
+        inf = torch.tensor([float("-inf"), 1.0, float("inf"), float("nan")])
+        hold("isneginf", inf)
+        hold("isposinf", inf)
+        hold("bitwise_not", xi)
+        hold("bitwise_not_", xi)
+        # relu6 clamps at 6
+        hold("relu6", xf * 10)
+        # clamp_min/clamp_max scalar + tensor bounds; clip_ needs one bound
+        hold("clamp_min", xf, 0.25)
+        hold("clamp_max", xf, -0.5)
+        hold("clip_", xf, -0.5, 0.5)
+        # cumprod_ keeps dim/dtype args
+        ref = torch.ops.aten.cumprod_.default(xf.clone(), 1)
+        got = ATEN_TABLE["cumprod_"](mx.array(xf.numpy()), 1)
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(got)), ref, atol=1e-4))
+        # logit poles + eps clamp
+        hold("logit", torch.tensor([0.0, 0.5, 1.0]))
+        ref = torch.ops.aten.logit.default(
+            torch.tensor([0.0, 0.5, 1.0]), eps=1e-3)
+        got = ATEN_TABLE["logit"](
+            mx.array(np.array([0.0, 0.5, 1.0])), eps=1e-3)
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(got)), ref, atol=1e-4))
+        # logspace + hann_window (periodic and symmetric, n<=1 edge)
+        hold("logspace", 0.0, 2.0, 5)
+        for n in (1, 5, 8):
+            for periodic in (True, False):
+                ref = torch.ops.aten.hann_window.periodic(
+                    n, periodic=periodic)
+                got = ATEN_TABLE["hann_window"](n, periodic=periodic)
+                self.assertTrue(torch.allclose(
+                    torch.from_numpy(np.array(got)), ref, atol=1e-6),
+                    (n, periodic))
+        # pad_sequence batch_first both ways
+        seqs = [torch.randn(3, 2), torch.randn(1, 2), torch.randn(4, 2)]
+        ref = torch.ops.aten.pad_sequence.default(seqs, False, 0.0)
+        got = ATEN_TABLE["pad_sequence"](
+            [mx.array(s.numpy()) for s in seqs], False, 0.0)
+        self.assertTrue(torch.allclose(torch.from_numpy(np.array(got)),
+                                       ref, atol=1e-6))
+        ref = torch.ops.aten.pad_sequence.default(seqs, True, -1.0)
+        got = ATEN_TABLE["pad_sequence"](
+            [mx.array(s.numpy()) for s in seqs], True, -1.0)
+        self.assertTrue(torch.allclose(torch.from_numpy(np.array(got)),
+                                       ref, atol=1e-6))
+        # copy_ broadcasts + casts to dst dtype
+        dst = torch.zeros(2, 4)
+        src = torch.tensor([1.0, 2.0, 3.0, 4.0])
+        ref = torch.ops.aten.copy_.default(dst.clone(), src)
+        got = ATEN_TABLE["copy_"](mx.array(dst.numpy()),
+                                  mx.array(src.numpy()))
+        self.assertTrue(torch.allclose(torch.from_numpy(np.array(got)),
+                                       ref))
+        # empty_strided / empty_permuted / new_empty_strided -> zeros
+        ref = torch.ops.aten.empty_strided.default((2, 3), (3, 1))
+        got = ATEN_TABLE["empty_strided"]((2, 3), (3, 1))
+        self.assertEqual(tuple(got.shape), tuple(ref.shape))
+        self.assertTrue((np.array(got) == 0).all())
+        ref = torch.ops.aten.empty_permuted.default((2, 3), (0, 1))
+        got = ATEN_TABLE["empty_permuted"]((2, 3), (0, 1))
+        self.assertEqual(tuple(got.shape), tuple(ref.shape))
+        src_t = torch.tensor([1.5], dtype=torch.float32)
+        got = ATEN_TABLE["new_empty_strided"](
+            mx.array(src_t.numpy()), (2, 2), (2, 1))
+        self.assertEqual(got.dtype, mx.float32)
+        # broadcast_tensors takes a list, returns a tuple of broadcasts
+        r1, r2 = torch.ops.aten.broadcast_tensors.default(
+            [torch.zeros(2, 1), torch.zeros(1, 3)])
+        g1, g2 = ATEN_TABLE["broadcast_tensors"](
+            [mx.zeros((2, 1)), mx.zeros((1, 3))])
+        self.assertEqual(tuple(g1.shape), tuple(r1.shape))
+        self.assertEqual(tuple(g2.shape), tuple(r2.shape))
+        # to_dense / alias_copy are value-identical
+        hold("to_dense", xf)
+        hold("alias_copy", xf)
+
 if __name__ == "__main__":
     unittest.main()
