@@ -1,0 +1,11 @@
+--- a/mlx_lm/models/inkling2/layers.py
++++ b/mlx_lm/models/inkling2/layers.py
+@@ -515,6 +515,8 @@
+                 query_positions = _positions(end - L, L)
+                 key_positions = _key_positions(cache, S, L, end)
+                 distance = query_positions.reshape(1) - key_positions.reshape(S)
++                if position_bias is None:
++                    position_bias = self.rel_logits_proj(relative_states)
+                 R = position_bias.shape[-1]
+                 bias = mx.take(
+                     position_bias[0, 0], mx.clip(distance, 0, R - 1), axis=-1
