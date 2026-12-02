@@ -3096,6 +3096,25 @@ class TestHistogramFamily(unittest.TestCase):
               F.interpolate(x4, size=[9, 13], mode="bicubic",
                             align_corners=False), 1e-3)
 
+        # non-integer scale_factor — aten strides the source at 1/scale,
+        # not n/out, when the scale does not divide the size exactly
+        x33 = torch.randn(1, 1, 3, 3)
+        m33 = mx.array(x33.numpy())
+        close(got("upsample_nearest2d", m33, None, 1.6, 1.6),
+              F.interpolate(x33, scale_factor=1.6, mode="nearest"))
+        close(got("upsample_linear1d", m3, None, False, 1.5),
+              F.interpolate(x3, scale_factor=1.5, mode="linear",
+                            align_corners=False))
+        close(got("upsample_bilinear2d", m33, None, False, 1.5, 1.5),
+              F.interpolate(x33, scale_factor=1.5, mode="bilinear",
+                            align_corners=False))
+        close(got("upsample_trilinear3d", m5, None, False, 1.5, 1.5, 1.5),
+              F.interpolate(x5, scale_factor=1.5, mode="trilinear",
+                            align_corners=False))
+        close(got("upsample_bicubic2d", m33, None, False, 1.5, 1.5),
+              F.interpolate(x33, scale_factor=1.5, mode="bicubic",
+                            align_corners=False), 1e-3)
+
 
     def test_trig_family_parity(self):
         """atan2/hypot keep arg order; arccos*/arcsin*/arctan* are exact

@@ -3433,16 +3433,19 @@ def _up_scales(p, k, nd):
     return [v if v is not None else k.get(n) for v, n in zip(vals, names)]
 
 
-def _interp_axis(x, axis, out, mode, align):
+def _interp_axis(x, axis, out, mode, align, scale=None):
     # torch's source position for one spatial axis: align_corners maps the
     # endpoints, otherwise half-pixel centers; positions clamp to bounds.
+    # An explicit scale_factor sets the source stride to 1/scale
+    # (aten area_pixel_compute_scale); out_size uses n/out instead.
     n = x.shape[axis]
     if align and out > 1:
         pos = mx.arange(out, dtype=mx.float32) * (n - 1) / (out - 1)
     elif align:
         pos = mx.zeros((out,), dtype=mx.float32)
     else:
-        pos = (mx.arange(out, dtype=mx.float32) + 0.5) * n / out - 0.5
+        step = 1.0 / scale if scale and scale > 0 else n / out
+        pos = (mx.arange(out, dtype=mx.float32) + 0.5) * step - 0.5
         if mode != "bicubic":
             # linear/nearest clip the position; bicubic computes t from
             # the unclipped position and only clamps the tap indices.
@@ -3475,6 +3478,8 @@ def _interp_axis(x, axis, out, mode, align):
 def _upsample(a, out_size, scales, mode, align):
     # aten.upsample_*: output_size wins; otherwise out = floor(in*scale).
     x = _mx(a)
+    scales = [float(np.ravel(s)[0]) if s is not None else None
+              for s in scales]
     if out_size is not None:
         sizes = [int(s) for s in out_size]
     elif all(s is not None for s in scales):
@@ -3482,10 +3487,13 @@ def _upsample(a, out_size, scales, mode, align):
                  for i, s in enumerate(scales)]
     else:
         return _raise("upsample size")
+    have_scales = out_size is None
     if mode == "nearest":
         for i, o in enumerate(sizes):
             n = x.shape[2 + i]
-            idx = mx.clip(mx.floor(mx.arange(o, dtype=mx.float32) * (n / o))
+            s = scales[i] if have_scales else None
+            step = 1.0 / s if s and s > 0 else n / o
+            idx = mx.clip(mx.floor(mx.arange(o, dtype=mx.float32) * step)
                           .astype(mx.int32), 0, n - 1)
             x = mx.take(x, idx, axis=2 + i)
         return x
@@ -3494,7 +3502,8 @@ def _upsample(a, out_size, scales, mode, align):
     for i, o in enumerate(sizes):
         x = _interp_axis(x, 2 + i, o,
                          "bicubic" if mode == "bicubic" else "linear",
-                         bool(align))
+                         bool(align),
+                         scale=scales[i] if have_scales else None)
     return x
 
 
