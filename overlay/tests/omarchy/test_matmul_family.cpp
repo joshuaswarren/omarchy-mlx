@@ -12182,3 +12182,96 @@ TEST_CASE("SdpaFlashCoopmat16NaxBF16Gen causal+bidir hd=64 and bidir hd=128 matc
   run_case(2, 4, 4, 29, 17, 128, false,
            omarchy::ComputeKernel::SdpaFlashBidirCoopmat16NaxBF16Hd128);
 }
+TEST_CASE("GatherMmTileCoopmat16F16 matches reference for sorted FP16 MoE in both B layouts") {
+  unsetenv("MLX_OMARCHY_GATHER_MM_COOPMAT16");
+  CHECK(omarchy::gather_mm_tile_coopmat16_default_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(omarchy::gather_mm_tile_coopmat16_default_part("Apple M1 Max (G13C)"));
+  CHECK_FALSE(omarchy::gather_mm_tile_coopmat16_default_part("Apple M2 Max (G14C)"));
+
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr uint32_t kSharedBytes =
+      (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u + 64u * 4u;
+  if (!caps.storage_buffer_16bit_access || !caps.shader_float16 ||
+      !caps.vulkan_memory_model ||
+      !omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::matmul_direct_coopmat_shape_c16(
+              omarchy::CoopmatType::Float16)) ||
+      !(caps.subgroup_size == 32u ||
+        caps.subgroup_size_32_admitted_max_wg >= 128u) ||
+      caps.max_compute_work_group_invocations < 128u ||
+      caps.max_compute_work_group_size[0] < 128u ||
+      caps.max_compute_shared_memory_size < kSharedBytes ||
+      omarchy::device(0).compute().binding_limit() < 5) {
+    return;
+  }
+
+  auto run_case = [&](int rows, int experts, int n, int k, bool b_transposed) {
+    std::vector<float> a_h(static_cast<size_t>(rows) * k);
+    for (size_t i = 0; i < a_h.size(); ++i) {
+      a_h[i] = static_cast<float>((static_cast<int>((i * 29 + 7) % 19) - 9)) * 0.08f;
+    }
+    std::vector<float> b_h(static_cast<size_t>(experts) * k * n);
+    for (size_t i = 0; i < b_h.size(); ++i) {
+      b_h[i] = static_cast<float>((static_cast<int>((i * 37 + 13) % 23) - 11)) * 0.07f;
+    }
+    std::vector<uint32_t> rhs_idx(rows);
+    for (int i = 0; i < rows; ++i) {
+      rhs_idx[i] = static_cast<uint32_t>((i * experts) / rows);
+    }
+    array a = astype(array(a_h.data(), Shape{rows, 1, k}, float32), float16, stream);
+    Shape b_raw_shape = b_transposed ? Shape{experts, n, k} : Shape{experts, k, n};
+    array b_raw = astype(array(b_h.data(), b_raw_shape, float32), float16, stream);
+    array b = b_transposed ? swapaxes(b_raw, -1, -2, stream) : b_raw;
+    array ri(rhs_idx.data(), Shape{rows}, uint32);
+    eval(std::vector<array>{a, b_raw, ri});
+
+    auto eval_mode = [&](const char* env_val) {
+      if (env_val) {
+        setenv("MLX_OMARCHY_GATHER_MM_COOPMAT16", env_val, 1);
+      } else {
+        unsetenv("MLX_OMARCHY_GATHER_MM_COOPMAT16");
+      }
+      array out = gather_mm(a, b, std::nullopt, ri, true, stream);
+      REQUIRE(evaluation_error(out).empty());
+      int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+      return std::make_pair(readback_f32(stream, out), kernel);
+    };
+
+    auto nax = eval_mode("1");
+    auto ref = eval_mode("0");
+    auto def = eval_mode(nullptr);
+    unsetenv("MLX_OMARCHY_GATHER_MM_COOPMAT16");
+
+    const int64_t nax_kernel =
+        static_cast<int64_t>(omarchy::ComputeKernel::GatherMmTileCoopmat16F16);
+    REQUIRE_EQ(nax.second, nax_kernel);
+    CHECK(ref.second != nax_kernel);
+    const bool expect_default =
+        omarchy::gather_mm_tile_coopmat16_default_part(caps.device_name);
+    CHECK_EQ(def.second == nax_kernel, expect_default);
+
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < nax.first.size(); ++i) {
+      double d = static_cast<double>(nax.first[i]) - static_cast<double>(ref.first[i]);
+      double r = static_cast<double>(ref.first[i]);
+      num += d * d;
+      den += r * r;
+    }
+    double err = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    CHECK_MESSAGE(
+        err <= 0.005,
+        "GatherMmTileCoopmat16F16 rows=" << rows << " n=" << n << " k=" << k
+            << " bT=" << b_transposed << " rel_l2=" << err);
+  };
+
+  run_case(73, 4, 131, 97, false);
+  run_case(73, 4, 131, 97, true);
+  run_case(25, 3, 77, 53, false);
+  run_case(25, 3, 77, 53, true);
+}
+
