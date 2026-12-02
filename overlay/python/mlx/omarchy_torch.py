@@ -5294,84 +5294,6 @@ def _airy_ai(a):
 # PT-AL-ap: forward loss family + softmax internals
 # ---------------------------------------------------------------------------
 
-def _loss_reduce(e, reduction):
-    if reduction == 0:
-        return e
-    if reduction == 2:
-        return mx.sum(e)
-    return mx.mean(e)
-def _soft_margin_loss(x, target, reduction=1):
-    e = mx.log1p(mx.exp(-_mx(target) * _mx(x)))
-    return _loss_reduce(e, reduction)
-
-
-def _hinge_embedding_loss(x, target, margin=1.0, reduction=1):
-    x, t = _mx(x), _mx(target)
-    e = mx.where(t == 1, x, mx.maximum(margin - x, mx.zeros_like(x)))
-    return _loss_reduce(e, reduction)
-
-
-def _margin_ranking_loss(x1, x2, target, margin=0.0, reduction=1):
-    e = mx.maximum(
-        -_mx(target) * (_mx(x1) - _mx(x2)) + margin, mx.zeros_like(_mx(x1)))
-    return _loss_reduce(e, reduction)
-
-
-def _multi_margin_loss(x, target, p=1, margin=1, weight=None, reduction=1):
-    x, t = _mx(x), _mx(target)
-    unbatched = x.ndim == 1
-    xb = mx.expand_dims(x, 0) if unbatched else x
-    tb = mx.expand_dims(t, 0) if unbatched else t
-    C = xb.shape[1]
-    st = mx.take_along_axis(xb, mx.expand_dims(tb, 1), axis=1)  # (N,1)
-    hinge = mx.maximum(margin - st + xb, mx.zeros_like(xb))
-    keep = mx.arange(C) != mx.expand_dims(tb, 1)
-    hinge = mx.where(keep, hinge, mx.zeros_like(hinge))
-    if int(p) == 2:
-        hinge = mx.square(hinge)
-    if weight is not None:
-        wt = mx.take_along_axis(_mx(weight), tb)  # (N,)
-        hinge = hinge * mx.expand_dims(wt, 1)
-    e = mx.sum(hinge, axis=1) / C
-    if reduction == 0:
-        return e[0] if unbatched else e
-    if reduction == 2:
-        return mx.sum(e)
-    return mx.mean(e)
-
-
-def _nll_loss_parts(x, target, weight, ignore_index):
-    """Per-element nll loss (target-shape) + total weight (aten contract)."""
-    x, t = _mx(x), _mx(target)
-    unbatched = x.ndim == 1
-    xb = mx.expand_dims(x, 0) if unbatched else x
-    tb = mx.expand_dims(t, 0) if unbatched else t
-    N = xb.shape[0]
-    # flatten class dim=1 + any spatial dims
-    xf = xb.reshape(N, xb.shape[1], -1)          # (N,C,S)
-    tf = tb.reshape(N, -1)                        # (N,S)
-    g = mx.take_along_axis(xf, mx.expand_dims(tf, 1), axis=1)[:, 0]  # (N,S)
-    w = mx.ones((xf.shape[1],), dtype=xf.dtype) if weight is None else _mx(weight)
-    wt = w[tb.reshape(N, -1)]
-    ignored = tf == int(ignore_index)
-    loss = mx.where(ignored, mx.zeros_like(g), -g * wt)
-    tw = mx.sum(mx.where(ignored, mx.zeros_like(wt), wt))
-    return loss.reshape(tb.shape), tw, unbatched
-
-
-def _nll_loss_forward(x, target, weight=None, reduction=1, ignore_index=-100):
-    loss, tw, unbatched = _nll_loss_parts(x, target, weight, ignore_index)
-    if reduction == 0:
-        out = loss[0] if unbatched else loss
-        return out, mx.array(0.0)
-    s = mx.sum(loss)
-    out = s / mx.maximum(tw, mx.ones_like(tw)) if reduction == 1 else s
-    return (out[()] if unbatched else out), tw
-
-
-def _nll_loss(x, target, weight=None, reduction=1, ignore_index=-100):
-    out, _ = _nll_loss_forward(x, target, weight, reduction, ignore_index)
-    return out
 
 
 def _log_softmax(x, dim, half_to_float=False):
@@ -5404,12 +5326,14 @@ def _safe_softmax(x, dim, dtype=None):
 
 def _softmax_backward_data(g, out, dim, input_dtype=None):
     g, out = _mx(g), _mx(out)
-    return out * (g - mx.sum(g * out, axis=dim, keepdims=True))
+    r = out * (g - mx.sum(g * out, axis=dim, keepdims=True))
+    return _maybe_cast(r, "aten._softmax_backward_data", input_dtype)
 
 
 def _log_softmax_backward_data(g, out, dim, input_dtype=None):
     g, out = _mx(g), _mx(out)
-    return g - mx.exp(out) * mx.sum(g, axis=dim, keepdims=True)
+    r = g - mx.exp(out) * mx.sum(g, axis=dim, keepdims=True)
+    return _maybe_cast(r, "aten._log_softmax_backward_data", input_dtype)
 
 
 def _log_sigmoid_forward(x):
@@ -5479,19 +5403,9 @@ _FUNC_SPECS = {
         a, num_samples, replacement),
     "rrelu_with_noise": lambda a, noise, lower=0.125, upper=1/3,
         training=False, **k: _rrelu_with_noise(a, noise, lower, upper, training),
-    # forward loss family + softmax internals, PT-AL-ap
-    "mse_loss": _mse_loss,
-    "binary_cross_entropy": _bce,
     "binary_cross_entropy_with_logits": _bce_logits,
-    "huber_loss": _huber_loss,
-    "smooth_l1_loss": _smooth_l1_loss,
-    "soft_margin_loss": _soft_margin_loss,
-    "hinge_embedding_loss": _hinge_embedding_loss,
-    "margin_ranking_loss": _margin_ranking_loss,
-    "multi_margin_loss": _multi_margin_loss,
-    "nll_loss": _nll_loss,
-    "nll_loss_forward": _nll_loss_forward,
-    "nll_loss2d_forward": _nll_loss_forward,
+    # softmax internals, PT-AL-ap (the forward loss family itself is
+    # owned by PT-AL-r — one copy, no shadow entries here)
     "_log_softmax": _log_softmax,
     "_softmax": _softmax_int,
     "_safe_softmax": _safe_softmax,
