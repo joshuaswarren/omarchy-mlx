@@ -242,6 +242,13 @@ int main(int argc, char **argv) {
             acc += a[row * 16 + k] * b[col * 16 + k]; /* B col-major */
          ref[row * 16 + col] = acc;
       }
+   /* bf16 mode's C matrix is F32: the reference word is the float bit
+    * pattern of the integer accumulator. */
+   uint32_t ref_bits[256];
+   for (int i = 0; i < 256; i++) {
+      float f = (float)ref[i];
+      memcpy(&ref_bits[i], &f, 4);
+   }
 
    void *pa, *pb;
    vkMapMemory(dev, mems[0], 0, ab_bytes, 0, &pa);
@@ -338,15 +345,27 @@ int main(int argc, char **argv) {
    if ((r = vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE)) != VK_SUCCESS) fail("vkQueueSubmit", r);
    if ((r = vkQueueWaitIdle(q)) != VK_SUCCESS) fail("vkQueueWaitIdle", r);
 
-   int32_t *out;
+   uint32_t *out;
    vkMapMemory(dev, mems[2], 0, c_bytes, 0, (void **)&out);
    int bad = 0;
-   for (int i = 0; i < 256; i++)
-      if (out[i] != ref[i]) {
-         if (bad < 8)
-            printf("mismatch c[%d] (%d,%d): got %d want %d\n", i, i / 16, i % 16, out[i], ref[i]);
+   for (int i = 0; i < 256; i++) {
+      uint32_t want = is_i8 ? (uint32_t)ref[i] : ref_bits[i];
+      if (out[i] != want) {
+         if (bad < 8) {
+            if (is_i8)
+               printf("mismatch c[%d] (%d,%d): got %d want %d\n",
+                      i, i / 16, i % 16, (int32_t)out[i], ref[i]);
+            else {
+               float g, w;
+               memcpy(&g, &out[i], 4);
+               memcpy(&w, &want, 4);
+               printf("mismatch c[%d] (%d,%d): got %g (0x%08x) want %g (0x%08x)\n",
+                      i, i / 16, i % 16, g, out[i], w, want);
+            }
+         }
          bad++;
       }
+   }
    vkUnmapMemory(dev, mems[2]);
 
    if (bad) {
