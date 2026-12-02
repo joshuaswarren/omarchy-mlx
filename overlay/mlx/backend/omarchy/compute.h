@@ -1639,6 +1639,10 @@ enum class ComputeKernel : uint16_t {
   QuantizeInt8ActRhtF32Op,
   QuantizeInt8ActRhtF16Op,
   QuantizeInt8ActRhtBF16Op,
+  // Dedicated 1-word batch-shared bf16 decode GEMV builds (K % 512 != 0 ||
+  // N % 8 != 0). Appended to keep profile kernel ids stable.
+  QmmVecQ4WordSubgroupBatch4W1BF16,
+  QmmVecQ4WordSubgroupBatch8W1BF16,
   Count,
 };
 

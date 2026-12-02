@@ -10031,7 +10031,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         vec_kernel == omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16 &&
         batch >= 2u && batch <= 4u && transpose_ && w.ndim() == 2 &&
         scales.ndim() == 2 && biases.ndim() == 2) {
-      vec_kernel = omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16;
+      const bool fast_2w =
+          (params.matrix_k % 512u == 0u) && (params.matrix_n % 8u == 0u);
+      vec_kernel = fast_2w
+          ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16
+          : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4W1BF16;
     }
     uint32_t qmm_groups = n_groups_qmm_vec;
     if (vec_kernel == omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16) {
@@ -10186,9 +10190,13 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           qmv_small_t_device_cap(encoder, 8) >= 8 &&
           decode_path_override("MLX_OMARCHY_QMV_BATCH8") != 0;
       const uint32_t kBlockRows = batch8 ? 8u : 4u;
+      const bool fast_2w =
+          (params.matrix_k % 512u == 0u) && (params.matrix_n % 8u == 0u);
       const omarchy::ComputeKernel block_kernel = batch8
-          ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8BF16
-          : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16;
+          ? (fast_2w ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8BF16
+                     : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8W1BF16)
+          : (fast_2w ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16
+                     : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4W1BF16);
       for (uint32_t row = 0u; row < params.matrix_m; row += kBlockRows) {
         uint32_t rows = std::min(kBlockRows, params.matrix_m - row);
         omarchy::ComputeParams block = params;
