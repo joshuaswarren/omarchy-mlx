@@ -1611,6 +1611,10 @@ enum class ComputeKernel : uint16_t {
   InklingRmsNormCastSg32BF16,
   GatherQmmTileFpF16,
   GatherQmmTileFpBF16,
+  // Direct 16x16x16 bf16 cooperative-matrix tiled sorted-expert FP prefill
+  // (shaders/gather_qmm_tile_fp_coopmat16_bf16.comp, four 32-lane subgroups,
+  // 32x64x32 tile). Gated on OMARCHY_BF16_DIRECT and G17C by default.
+  GatherQmmTileFpCoopmat16BF16,
   Count,
 };
 
