@@ -1687,6 +1687,17 @@ enum class ComputeKernel : uint16_t {
   // four 32-lane subgroups, 64x64x32 tile). Appended before Count so earlier
   // ComputeKernel ids stay stable.
   QmmPrefillCoopmat16NaxBF16,
+  // Wide 256-lane (R2S8, 16 cols/WG) exact-row batch-5..8 bf16 decode GEMV
+  // builds (2W for K % 512 == 0 && N % 8 == 0, 1W otherwise). Appended to
+  // keep profile kernel ids stable.
+  QmmVecQ4WordSubgroupBatch5R2S8BF16,
+  QmmVecQ4WordSubgroupBatch5R2S8W1BF16,
+  QmmVecQ4WordSubgroupBatch6R2S8BF16,
+  QmmVecQ4WordSubgroupBatch6R2S8W1BF16,
+  QmmVecQ4WordSubgroupBatch7R2S8BF16,
+  QmmVecQ4WordSubgroupBatch7R2S8W1BF16,
+  QmmVecQ4WordSubgroupBatch8R2S8BF16,
+  QmmVecQ4WordSubgroupBatch8R2S8W1BF16,
   Count,
 };
 
