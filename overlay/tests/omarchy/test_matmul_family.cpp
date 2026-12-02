@@ -12516,3 +12516,119 @@ TEST_CASE("GatherQmmTileFpCoopmat16F16 handles nvfp4 mxfp4 and mxfp8 sorted MoE 
   run_coop_case({24, 12, 20, 8}, 131, 128, "mxfp8", 32, 8, false, 0.01);
   run_coop_case({1, 1, 1, 1, 1, 1, 1, 1}, 128, 128, "nvfp4", 16, 4, true, 0.01);
 }
+
+
+TEST_CASE("GatherQmmTileAffineCoopmat16F16 handles sorted q4 and q8 affine MoE accurately") {
+  unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
+  CHECK(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M1 Max (G13C)"));
+
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr uint32_t kSharedBytes =
+      (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u + 64u * 4u;
+  if (!caps.storage_buffer_16bit_access || !caps.shader_float16 ||
+      !caps.vulkan_memory_model ||
+      !omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::matmul_direct_coopmat_shape_c16(
+              omarchy::CoopmatType::Float16)) ||
+      !(caps.subgroup_size == 32u ||
+        caps.subgroup_size_32_admitted_max_wg >= 128u) ||
+      caps.max_compute_work_group_invocations < 128u ||
+      caps.max_compute_work_group_size[0] < 128u ||
+      caps.max_compute_shared_memory_size < kSharedBytes ||
+      omarchy::device(0).compute().binding_limit() < 7) {
+    return;
+  }
+
+  auto run_affine_case = [&](const std::vector<int>& counts,
+                             int n,
+                             int k,
+                             int group_size,
+                             int bits,
+                             double tol) {
+    const int experts = static_cast<int>(counts.size());
+    int rows = 0;
+    for (int c : counts) rows += c;
+    std::vector<uint32_t> rhs_h;
+    rhs_h.reserve(rows);
+    for (int e = 0; e < experts; ++e) {
+      for (int c = 0; c < counts[e]; ++c) {
+        rhs_h.push_back(static_cast<uint32_t>(e));
+      }
+    }
+    std::vector<float> x_h(static_cast<size_t>(rows) * k);
+    for (size_t i = 0; i < x_h.size(); ++i) {
+      x_h[i] = static_cast<float>((static_cast<int>((i * 29 + 7) % 19) - 9)) * 0.08f;
+    }
+    std::vector<float> w_h(static_cast<size_t>(experts) * n * k);
+    for (size_t i = 0; i < w_h.size(); ++i) {
+      w_h[i] = static_cast<float>((static_cast<int>((i * 37 + 13) % 23) - 11)) * 0.07f;
+    }
+    array x = astype(array(x_h.data(), Shape{rows, 1, 1, k}, float32), float16, stream);
+    array w_f = astype(array(w_h.data(), Shape{experts, n, k}, float32), float16, stream);
+    auto parts = quantize(w_f, group_size, bits, "affine", std::nullopt, stream);
+    array rhs(rhs_h.data(), Shape{rows}, uint32);
+    REQUIRE(evaluation_error(x).empty());
+    REQUIRE(evaluation_error(parts[0]).empty());
+    REQUIRE(evaluation_error(parts[1]).empty());
+    REQUIRE(evaluation_error(parts[2]).empty());
+    REQUIRE(evaluation_error(rhs).empty());
+
+    auto run_gather = [&](const char* coop_flag, const char* tile_flag) {
+      if (coop_flag) setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16", coop_flag, 1);
+      else unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
+      if (tile_flag) setenv("MLX_OMARCHY_GATHER_QMM_TILE", tile_flag, 1);
+      else unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
+      array out = gather_qmm(
+          x, parts[0], parts[1], parts[2], std::nullopt, rhs,
+          /*transpose=*/true, group_size, bits, "affine", std::nullopt,
+          /*sorted_indices=*/true, stream);
+      REQUIRE(evaluation_error(out).empty());
+      int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+      return std::make_pair(readback_f32(stream, out), kernel);
+    };
+
+    auto coop = run_gather("1", nullptr);
+    auto ref = run_gather("0", "0");
+    auto def = run_gather(nullptr, nullptr);
+    unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
+    unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
+
+    const int64_t coop_kernel =
+        static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmTileAffineCoopmat16F16);
+    if (rows >= 16) {
+      REQUIRE_EQ(coop.second, coop_kernel);
+      CHECK(ref.second != coop_kernel);
+    } else {
+      CHECK(coop.second != coop_kernel);
+    }
+    const bool expect_default_coop =
+        omarchy::gather_qmm_tile_coopmat16_default_part(caps.device_name) &&
+        rows >= 64 && rows >= 8 * experts;
+    CHECK_EQ(def.second == coop_kernel, expect_default_coop);
+
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < coop.first.size(); ++i) {
+      double d = static_cast<double>(coop.first[i]) - static_cast<double>(ref.first[i]);
+      double r = static_cast<double>(ref.first[i]);
+      num += d * d;
+      den += r * r;
+    }
+    double err = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    CHECK_MESSAGE(
+        err <= tol,
+        "GatherQmmTileAffineCoopmat16F16 b=" << bits << " g=" << group_size
+            << " rows=" << rows << " n=" << n << " rel_l2=" << err);
+  };
+
+  run_affine_case({40, 0, 25, 31}, 130, 128, 64, 4, 0.005);
+  run_affine_case({20, 12, 18, 14}, 97, 128, 32, 4, 0.005);
+  run_affine_case({24, 16, 12, 12}, 131, 128, 128, 4, 0.005);
+  run_affine_case({24, 12, 20, 8}, 129, 128, 64, 8, 0.005);
+  run_affine_case({1, 1, 1, 1, 1, 1, 1, 1}, 128, 128, 64, 4, 0.005);
+}
