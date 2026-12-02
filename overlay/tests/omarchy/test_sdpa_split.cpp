@@ -2462,7 +2462,10 @@ TEST_CASE("sdpa decode online q8 mask sinks matches float64 reference") {
   auto& dev = omarchy::get_command_encoder(stream).device();
   const auto& caps = dev.capabilities();
   constexpr uint32_t kQ8Threads = 1024u;
-  constexpr uint32_t kQ8Shared = 16640u;
+  // Mirror of the dispatch gate in primitives.cpp: shader shared usage is
+  // s_max[32] + s_sum[32] + s_o[32 * (D + 1)] with S_O_STRIDE = 129 =
+  // 4192 floats = 16,768 B (not the bf16 sibling's unpadded 16,640).
+  constexpr uint32_t kQ8Shared = 16768u;
   constexpr VkSubgroupFeatureFlags kQ8Features =
       VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
       VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
