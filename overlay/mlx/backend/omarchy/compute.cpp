@@ -733,6 +733,9 @@
 #include "qmm_vec_word_subgroup_bf16_q8g64.h"
 #include "qmm_vec_word_subgroup_f16_q8g32.h"
 #include "qmm_vec_word_subgroup_bf16_q8g32.h"
+#include "qmm_vec_word_subgroup_bf16_q8g128.h"
+#include "qmm_vec_word_subgroup_bf16_q8g64_r2s16w2.h"
+#include "qmm_vec_word_subgroup_bf16_q8g32_r2s16w2.h"
 #include "gather_qmm_sub_direct_r4_f16.h"
 #include "gather_qmm_sub_direct_r4_bf16.h"
 #include "gather_qmm_sub_direct_r8_f16.h"
@@ -2619,6 +2622,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_vec_word_subgroup_f16_q8g32, qmm_vec_word_subgroup_f16_q8g32_size};
     case ComputeKernel::QmmVecWordSubgroupBF16Q8G32:
       return {qmm_vec_word_subgroup_bf16_q8g32, qmm_vec_word_subgroup_bf16_q8g32_size};
+    case ComputeKernel::QmmVecWordSubgroupBF16Q8G128:
+      return {qmm_vec_word_subgroup_bf16_q8g128, qmm_vec_word_subgroup_bf16_q8g128_size};
+    case ComputeKernel::QmmVecWordSubgroupBF16Q8G64R2S16W2:
+      return {qmm_vec_word_subgroup_bf16_q8g64_r2s16w2, qmm_vec_word_subgroup_bf16_q8g64_r2s16w2_size};
+    case ComputeKernel::QmmVecWordSubgroupBF16Q8G32R2S16W2:
+      return {qmm_vec_word_subgroup_bf16_q8g32_r2s16w2, qmm_vec_word_subgroup_bf16_q8g32_r2s16w2_size};
     case ComputeKernel::GatherQmmSubDirectR4F16:
       return {gather_qmm_sub_direct_r4_f16, gather_qmm_sub_direct_r4_f16_size};
     case ComputeKernel::GatherQmmSubDirectR4BF16:
@@ -3298,6 +3307,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2Fast:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2FastB1:
+    case ComputeKernel::QmmVecWordSubgroupBF16Q8G128:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast3w:
@@ -3385,6 +3395,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // 512-lane workgroups (SLOTS_PER_GROUP=16).
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1:
+    case ComputeKernel::QmmVecWordSubgroupBF16Q8G64R2S16W2:
+    case ComputeKernel::QmmVecWordSubgroupBF16Q8G32R2S16W2:
     case ComputeKernel::QmmVecQ4SwigluBF16R2S16W2Fast:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S16:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S16W2:
