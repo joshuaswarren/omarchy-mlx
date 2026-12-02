@@ -1,0 +1,340 @@
+--- a/mlx/fast.h	2026-12-01 20:13:21.455074713 -0600
++++ b/mlx/fast.h	2026-12-01 20:15:20.138105215 -0600
+@@ -296,6 +296,28 @@
+     bool swiglu,
+     StreamOrDevice s = {});
+ 
++// Runtime symmetric-int8 activation quantization along the last axis.
++// Returns {x_i8, x_scale} with x_i8 int8 matching x.shape() and x_scale
++// float32 of shape [..., K / group].
++MLX_API std::vector<array> quantize_int8_act(
++    const array& x,
++    int group,
++    StreamOrDevice s = {});
++
++// Expert-grouped symmetric-int8 matmul for MoE prefill (sorted or unsorted
++// expert indices). x is int8 [..., K] (e.g. [B, 1, K] or [B, K]), xscale is
++// float32 [..., K / group], w is int8 [E, N, K], wscale is float32 [E, N],
++// rhs_indices is uint32/int32 [B]. Returns bfloat16 [..., N].
++MLX_API array gather_int8_matmul(
++    const array& x,
++    const array& xscale,
++    const array& w,
++    const array& wscale,
++    const array& rhs_indices,
++    int group,
++    bool sorted_indices = false,
++    StreamOrDevice s = {});
++
+ using TemplateArg = std::variant<int, bool, Dtype>;
+ using ScalarArg = std::variant<bool, int, float>;
+ 
+--- a/mlx/fast_primitives.h	2026-12-01 20:13:21.455074713 -0600
++++ b/mlx/fast_primitives.h	2026-12-01 20:15:20.139105207 -0600
+@@ -588,6 +588,78 @@
+   bool swiglu_;
+ };
+ 
++class QuantizeInt8Act : public Custom {
++ public:
++  QuantizeInt8Act(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      int group)
++      : Custom(stream, std::move(fallback)), group_(group) {}
++
++  static bool use_fallback(Stream s);
++
++  int group() const {
++    return group_;
++  }
++
++  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override {
++    throw std::runtime_error("NYI");
++  }
++
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override;
++
++  DEFINE_NAME(QuantizeInt8Act);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const {
++    return std::make_tuple(nullptr, group_);
++  }
++
++ private:
++  int group_;
++};
++
++class GatherInt8Matmul : public Custom {
++ public:
++  GatherInt8Matmul(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      int group,
++      bool sorted_indices)
++      : Custom(stream, std::move(fallback)),
++        group_(group),
++        sorted_indices_(sorted_indices) {}
++
++  static bool use_fallback(Stream s);
++
++  int group() const {
++    return group_;
++  }
++
++  bool sorted_indices() const {
++    return sorted_indices_;
++  }
++
++  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override {
++    throw std::runtime_error("NYI");
++  }
++
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override;
++
++  DEFINE_NAME(GatherInt8Matmul);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const {
++    return std::make_tuple(nullptr, group_, sorted_indices_);
++  }
++
++ private:
++  int group_;
++  bool sorted_indices_;
++};
++
+ class GatedDeltaUpdate : public Custom {
+  public:
+   GatedDeltaUpdate(
+--- a/mlx/fast.cpp	2026-12-01 20:13:21.456074705 -0600
++++ b/mlx/fast.cpp	2026-12-01 20:15:20.139105207 -0600
+@@ -2670,6 +2670,163 @@
+   return std::move(outputs[0]);
+ }
+ 
++bool QuantizeInt8Act::is_equivalent(const Primitive& other) const {
++  const auto& p = static_cast<const QuantizeInt8Act&>(other);
++  return p.group_ == group_;
++}
++
++std::vector<array> quantize_int8_act(
++    const array& x,
++    int group,
++    StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  if (x.ndim() < 1) {
++    throw std::invalid_argument("[quantize_int8_act] x must be at least 1D.");
++  }
++  if (x.dtype() != float32 && x.dtype() != float16 && x.dtype() != bfloat16) {
++    throw std::invalid_argument(
++        "[quantize_int8_act] x must be float32, float16, or bfloat16.");
++  }
++  int k = x.shape(-1);
++  if (group <= 0 || (group % 4) != 0 || (k % group) != 0) {
++    throw std::invalid_argument(
++        "[quantize_int8_act] group must be a positive multiple of 4 dividing K.");
++  }
++  Shape scale_shape(x.shape().begin(), x.shape().end() - 1);
++  scale_shape.push_back(k / group);
++  auto fallback = [group, s](const std::vector<array>& in) {
++    array xf = astype(in[0], float32, s);
++    int k_dim = xf.shape(-1);
++    int groups = k_dim / group;
++    Shape grouped(xf.shape().begin(), xf.shape().end() - 1);
++    grouped.push_back(groups);
++    grouped.push_back(group);
++    array xfg = reshape(xf, grouped, s);
++    array amax = max(abs(xfg, s), std::vector<int>{-1}, true, s);
++    array eps = array(1e-12f, float32);
++    amax = maximum(amax, eps, s);
++    array scale = divide(amax, array(127.0f, float32), s);
++    array inv_scale = divide(array(127.0f, float32), amax, s);
++    array qf = clip(round(multiply(xfg, inv_scale, s), s), array(-127.0f, float32), array(127.0f, float32), s);
++    array q = reshape(astype(qf, int8, s), in[0].shape(), s);
++    Shape sc_shape(in[0].shape().begin(), in[0].shape().end() - 1);
++    sc_shape.push_back(groups);
++    array sc = reshape(scale, sc_shape, s);
++    return std::vector<array>{q, sc};
++  };
++  bool routed = !QuantizeInt8Act::use_fallback(s);
++  std::vector<array> inputs{x};
++  if (!routed) {
++    return fallback(inputs);
++  }
++  return array::make_arrays(
++      {x.shape(), std::move(scale_shape)},
++      {int8, float32},
++      std::make_shared<QuantizeInt8Act>(s, fallback, group),
++      std::move(inputs));
++}
++
++bool GatherInt8Matmul::is_equivalent(const Primitive& other) const {
++  const auto& p = static_cast<const GatherInt8Matmul&>(other);
++  return p.group_ == group_ && p.sorted_indices_ == sorted_indices_;
++}
++
++array gather_int8_matmul(
++    const array& x,
++    const array& xscale,
++    const array& w,
++    const array& wscale,
++    const array& rhs_indices,
++    int group,
++    bool sorted_indices,
++    StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  if (x.ndim() < 2 || w.ndim() != 3 || wscale.ndim() != 2) {
++    throw std::invalid_argument(
++        "[gather_int8_matmul] x must be >=2D, w must be [E, N, K], wscale [E, N].");
++  }
++  int k = x.shape(-1);
++  int num_experts = w.shape(0);
++  int n = w.shape(1);
++  if (w.shape(2) != k) {
++    throw std::invalid_argument(
++        "[gather_int8_matmul] w.shape(2) must equal x.shape(-1).");
++  }
++  if (wscale.shape(0) != num_experts || wscale.shape(1) != n) {
++    throw std::invalid_argument(
++        "[gather_int8_matmul] wscale must have shape [E, N].");
++  }
++  if (group <= 0 || (group % 4) != 0 || (k % group) != 0) {
++    throw std::invalid_argument(
++        "[gather_int8_matmul] group must be a positive multiple of 4 dividing K.");
++  }
++  if (x.dtype() != int8 || w.dtype() != int8) {
++    throw std::invalid_argument(
++        "[gather_int8_matmul] x and w must be int8.");
++  }
++  if (xscale.dtype() != float32 || wscale.dtype() != float32) {
++    throw std::invalid_argument(
++        "[gather_int8_matmul] xscale and wscale must be float32.");
++  }
++  if (rhs_indices.dtype() != uint32 && rhs_indices.dtype() != int32) {
++    throw std::invalid_argument(
++        "[gather_int8_matmul] rhs_indices must be uint32 or int32.");
++  }
++  Shape lead(x.shape().begin(), x.shape().end() - 1);
++  int64_t rows = 1;
++  for (auto d : lead) {
++    rows *= d;
++  }
++  if (static_cast<int64_t>(rhs_indices.size()) != rows) {
++    throw std::invalid_argument(
++        "[gather_int8_matmul] rhs_indices.size() must equal product of leading dims of x.");
++  }
++  Shape expected_xs(lead);
++  expected_xs.push_back(k / group);
++  if (xscale.shape() != expected_xs) {
++    throw std::invalid_argument(
++        "[gather_int8_matmul] xscale must have shape [..., K / group].");
++  }
++  auto fallback = [group, n, rows, s](const std::vector<array>& in) {
++    int k_dim = in[0].shape(-1);
++    int groups = k_dim / group;
++    array xf = reshape(astype(in[0], float32, s), {static_cast<int>(rows), k_dim}, s);
++    array xsf = reshape(in[1], {static_cast<int>(rows), groups}, s);
++    array wf = astype(in[2], float32, s);
++    array wsf = in[3];
++    array idx = reshape(astype(in[4], uint32, s), {static_cast<int>(rows)}, s);
++    array w_sel = take(wf, idx, 0, s);
++    array ws_sel = take(wsf, idx, 0, s);
++    array acc = zeros({static_cast<int>(rows), n}, float32, s);
++    for (int g = 0; g < groups; ++g) {
++      array xg = slice(xf, {0, g * group}, {static_cast<int>(rows), (g + 1) * group}, s);
++      array wg = slice(w_sel, {0, 0, g * group}, {static_cast<int>(rows), n, (g + 1) * group}, s);
++      array partial = squeeze(
++          matmul(expand_dims(xg, 1, s), transpose(wg, {0, 2, 1}, s), s), 1, s);
++      array xs_g = slice(xsf, {0, g}, {static_cast<int>(rows), g + 1}, s);
++      acc = add(acc, multiply(partial, xs_g, s), s);
++    }
++    acc = multiply(acc, ws_sel, s);
++    Shape out_sh(in[0].shape().begin(), in[0].shape().end() - 1);
++    out_sh.push_back(n);
++    return std::vector<array>{reshape(astype(acc, bfloat16, s), out_sh, s)};
++  };
++  bool routed = !GatherInt8Matmul::use_fallback(s);
++  array idx_u32 = rhs_indices.dtype() == uint32 ? rhs_indices : astype(rhs_indices, uint32, s);
++  std::vector<array> inputs{x, xscale, w, wscale, idx_u32};
++  if (!routed) {
++    return fallback(inputs)[0];
++  }
++  Shape out_shape(lead);
++  out_shape.push_back(n);
++  auto outputs = array::make_arrays(
++      {std::move(out_shape)},
++      {bfloat16},
++      std::make_shared<GatherInt8Matmul>(s, fallback, group, sorted_indices),
++      std::move(inputs));
++  return std::move(outputs[0]);
++}
++
+ bool Quantize::is_equivalent(const Primitive& other) const {
+   const Quantize& p_other = static_cast<const Quantize&>(other);
+   return (
+--- a/mlx/backend/no_gpu/primitives.cpp	2026-12-01 20:13:21.456074705 -0600
++++ b/mlx/backend/no_gpu/primitives.cpp	2026-12-01 20:15:20.139105207 -0600
+@@ -193,6 +193,8 @@
+ namespace fast {
+ NO_GPU_USE_FALLBACK(GreedyQuantizedArgmax)
+ NO_GPU_USE_FALLBACK(Int8Matmul)
++NO_GPU_USE_FALLBACK(QuantizeInt8Act)
++NO_GPU_USE_FALLBACK(GatherInt8Matmul)
+ NO_GPU_USE_FALLBACK(CrossEntropy)
+ NO_GPU_MULTI(CrossEntropyVJP)
+ NO_GPU_USE_FALLBACK(LayerNorm)
+--- a/python/src/fast.cpp	2026-12-01 20:13:21.456074705 -0600
++++ b/python/src/fast.cpp	2026-12-01 20:15:20.140105198 -0600
+@@ -709,6 +709,48 @@
+         )");
+ 
+   m.def(
++      "quantize_int8_act",
++      [](const mx::array& x, int group, mx::StreamOrDevice s) {
++        auto out = mx::fast::quantize_int8_act(x, group, s);
++        return std::make_pair(out[0], out[1]);
++      },
++      "x"_a,
++      nb::kw_only(),
++      "group"_a,
++      "stream"_a = nb::none(),
++      R"(
++            Runtime symmetric-int8 activation quantization along the last axis.
++            Returns ``(x_i8, x_scale)`` where ``x_i8`` has dtype ``int8`` and
++            ``x_scale`` has dtype ``float32`` with shape ``[..., K // group]``.
++        )");
++
++  m.def(
++      "gather_int8_matmul",
++      &mx::fast::gather_int8_matmul,
++      "x"_a,
++      "xscale"_a,
++      "w"_a,
++      "wscale"_a,
++      "rhs_indices"_a,
++      nb::kw_only(),
++      "group"_a,
++      "sorted_indices"_a = false,
++      "stream"_a = nb::none(),
++      R"(
++            Expert-grouped symmetric-int8 matmul for MoE prefill.
++            Args:
++                x: int8 activations [..., K]
++                xscale: float32 activation scales [..., K // group]
++                w: int8 expert weights [E, N, K]
++                wscale: float32 expert weight scales [E, N]
++                rhs_indices: uint32/int32 expert indices matching leading dims of x
++                group: activation quantization group size dividing K
++                sorted_indices: whether rhs_indices is sorted by expert
++            Returns:
++                bfloat16 [..., N]
++        )");
++
++  m.def(
+       "gdn_conv_update",
+       &mlx::core::fast::gdn_conv_update,
+       "state"_a,

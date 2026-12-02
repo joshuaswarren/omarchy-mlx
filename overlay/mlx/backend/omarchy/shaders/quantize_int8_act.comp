@@ -1,0 +1,120 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Runtime symmetric-int8 activation quantization (fast::QuantizeInt8Act).
+// Reads x [rows, K] (bf16, f16, or f32) and produces packed int8 x_q [rows, K]
+// (written as uint32 words of 4 signed int8 bytes) and float32 x_scale
+// [rows, K / group] with scale = max(absmax(x_g), 1e-12) / 127.0 and
+// q = clamp(roundEven(x / scale), -127, 127).
+//
+// Contract: K % group == 0, group % 4 == 0, group >= 4.
+// Grid-strided over total groups (rows * (K / group)), 128 threads/WG,
+// tree-reduced in shared memory (zero subgroup-size assumptions, zero 8-bit
+// storage extension required).
+
+#version 460
+#if defined(USE_FP16) || defined(USE_BF16)
+#extension GL_EXT_shader_16bit_storage : require
+#endif
+#if defined(USE_FP16)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define IN_TYPE float16_t
+#define LOAD_IN(v) float(v)
+#elif defined(USE_BF16)
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define IN_TYPE uint16_t
+#define LOAD_IN(v) uintBitsToFloat(uint(v) << 16u)
+#else
+#define IN_TYPE float
+#define LOAD_IN(v) (v)
+#endif
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InX {
+  IN_TYPE values[];
+} in_x;
+layout(set = 0, binding = 1, std430) writeonly buffer OutQ {
+  uint words[];
+} out_q;
+layout(set = 0, binding = 2, std430) writeonly buffer OutScale {
+  float values[];
+} out_scale;
+
+layout(push_constant) uniform Params {
+  uint count;          // total groups = rows * (K / group)
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;    // group size (divides K, multiple of 4)
+  uint output_size;
+  uint lhs_offset;     // in_x element offset
+  uint rhs_offset;
+  uint output_offset;  // out_q byte offset (multiple of 4)
+  uint aux_size;
+  uint aux_offset;     // out_scale element offset
+  uint matrix_m;       // rows
+  uint matrix_n;       // groups_per_row = K / group
+  uint matrix_k;       // K
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+shared float s_max[128];
+
+void main() {
+  const uint tid = gl_LocalInvocationID.x;
+  const uint group = params.reduce_size;
+  const uint group_words = group >> 2u;
+  const uint total_groups = params.count;
+  const uint q_word_base = params.output_offset >> 2u;
+
+  for (uint gid = gl_WorkGroupID.x; gid < total_groups; gid += gl_NumWorkGroups.x) {
+    const uint elem_base = params.lhs_offset + gid * group;
+    float local_max = 0.0f;
+    for (uint i = tid; i < group; i += 128u) {
+      float v = LOAD_IN(in_x.values[elem_base + i]);
+      local_max = max(local_max, abs(v));
+    }
+    s_max[tid] = local_max;
+    barrier();
+
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+      if (tid < stride) {
+        s_max[tid] = max(s_max[tid], s_max[tid + stride]);
+      }
+      barrier();
+    }
+
+    const float amax = max(s_max[0], 1e-12f);
+    const float scale = amax / 127.0f;
+    const float inv_scale = 127.0f / amax;
+    if (tid == 0u) {
+      out_scale.values[params.aux_offset + gid] = scale;
+    }
+
+    const uint word_base = q_word_base + gid * group_words;
+    for (uint w = tid; w < group_words; w += 128u) {
+      const uint k0 = elem_base + (w << 2u);
+      float v0 = LOAD_IN(in_x.values[k0 + 0u]);
+      float v1 = LOAD_IN(in_x.values[k0 + 1u]);
+      float v2 = LOAD_IN(in_x.values[k0 + 2u]);
+      float v3 = LOAD_IN(in_x.values[k0 + 3u]);
+      int q0 = int(clamp(roundEven(v0 * inv_scale), -127.0f, 127.0f));
+      int q1 = int(clamp(roundEven(v1 * inv_scale), -127.0f, 127.0f));
+      int q2 = int(clamp(roundEven(v2 * inv_scale), -127.0f, 127.0f));
+      int q3 = int(clamp(roundEven(v3 * inv_scale), -127.0f, 127.0f));
+      uint packed = (uint(q0) & 0xffu) |
+                    ((uint(q1) & 0xffu) << 8u) |
+                    ((uint(q2) & 0xffu) << 16u) |
+                    ((uint(q3) & 0xffu) << 24u);
+      out_q.words[word_base + w] = packed;
+    }
+    barrier();
+  }
+}

@@ -148,6 +148,7 @@ struct CapabilityReport {
   // route requires both the supported bit and the device enable.
   bool vulkan_memory_model{false};
   bool shader_float16{false};
+  bool shader_int8{false};
   bool shader_int16{false};
   bool shader_int64{false};
   bool storage_buffer_16bit_access{false};
@@ -178,6 +179,10 @@ struct CapabilityReport {
   // shape; kernel selection still confirms the exact shape in
   // cooperative_matrix_shapes.
   bool cooperative_matrix_bf16{false};
+  // True when VK_KHR_cooperative_matrix + shaderInt8 are present and the
+  // device advertises a 16x16x16 SINT8xSINT8->SINT32 subgroup non-saturating
+  // shape (e.g. Apple M5 G17C NAX AGX3_MN_iGeMM16x16x16).
+  bool cooperative_matrix_s8_16{false};
   // Every cooperative-matrix shape the device advertised, recorded verbatim
   // (including mixed-operand shapes where AType != BType, which the booleans
   // above cannot express). Kernel selection confirms the exact shape a
@@ -1586,6 +1591,17 @@ inline bool gather_qmm_sub_fp_default_part(const std::string& device_name) {
 // overrides for tests and bisection. Pure.
 inline bool gather_qmm_tile_fp_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_TILE")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G17C") != std::string::npos;
+}
+// Direct 16x16x16 bf16 cooperative-matrix sorted-expert FP prefill route
+// (gather_qmm_tile_fp_coopmat16_bf16.comp): default on only on Apple G17C
+// (M5 Max, native-32 + fGeMM16x16x16). MLX_OMARCHY_GATHER_QMM_COOPMAT16=1/0
+// overrides for tests and bisection. Pure.
+inline bool gather_qmm_tile_fp_coopmat16_default_part(
+    const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G17C") != std::string::npos;
