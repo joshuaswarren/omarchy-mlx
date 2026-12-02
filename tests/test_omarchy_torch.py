@@ -2333,6 +2333,83 @@ class TestOmarchyTorchBackend(unittest.TestCase):
             with self.assertRaises(NotImplementedError):
                 thunk()
 
+    def test_pad_family_parity(self):
+        """PT-AL-p: aten.pad mode routing (constant/reflect/replicate/
+        circular), aten.constant_pad_nd, and the reflection_padNd /
+        replication_padNd fixed-dim ops — parity vs torch.nn.functional
+        pads and torch.ops.aten calls. Reflect pads defer when a pad
+        meets/exceeds its dim (mx would re-reflect where torch errors),
+        and non-constant pads defer outside torch's N+1..N+2 rank band."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        def to_t(v):
+            return torch.from_numpy(np.array(v))
+
+        F = torch.nn.functional
+        torch.manual_seed(0)
+        x3 = torch.randn(2, 3, 5)      # rank 3: pads last 1 or 2 dims
+        x4 = torch.randn(2, 3, 4, 5)   # rank 4: pads last 1..3 dims
+        m3 = mx.array(x3.numpy())
+        m4 = mx.array(x4.numpy())
+
+        # generic pad op, every mode
+        for mode in ("constant", "reflect", "replicate", "circular"):
+            for (t, m, p) in ((x3, m3, (1, 2)), (x3, m3, (0, 1, 1, 0)),
+                              (x4, m4, (2, 1, 1, 0, 0, 1))):
+                ref = F.pad(t, list(p), mode=mode,
+                            value=1.5 if mode == "constant" else 0.0)
+                got = to_t(ATEN_TABLE["pad"](
+                    m, list(p), mode=mode,
+                    value=1.5 if mode == "constant" else 0.0))
+                self.assertTrue(
+                    torch.allclose(got, ref, atol=1e-6),
+                    (mode, p, got, ref))
+
+        # circular at the wrap-once boundary: pad == dim size
+        ref = F.pad(x3, (5, 4), mode="circular")
+        got = to_t(ATEN_TABLE["pad"](m3, [5, 4], mode="circular"))
+        self.assertTrue(torch.equal(got, ref), (got.shape, ref.shape))
+
+        # constant_pad_nd honors the fill value
+        ref = F.pad(x4, (1, 2, 0, 1), value=-2.0)
+        got = to_t(ATEN_TABLE["constant_pad_nd"](m4, [1, 2, 0, 1], -2.0))
+        self.assertTrue(torch.allclose(got, ref), (got, ref))
+
+        # reflection_padNd / replication_padNd through torch.ops.aten
+        for opname, t, m, p in (
+                ("reflection_pad1d", x3[:, :, 1:4], None, (1, 1)),
+                ("reflection_pad2d", x4, None, (1, 1, 1, 1)),
+                ("reflection_pad3d", x4, None, (1, 1, 1, 1, 1, 1)),
+                ("replication_pad1d", x3[:, :, 1:4], None, (2, 0)),
+                ("replication_pad2d", x4, None, (1, 1, 0, 1)),
+                ("replication_pad3d", x4, None, (0, 1, 1, 0, 1, 1))):
+            if opname == "reflection_pad1d" or opname == "replication_pad1d":
+                t = x3[:, :, :4]  # pad must stay < dim for reflect
+                m = mx.array(t.numpy())
+            else:
+                m = mx.array(t.numpy())
+            ref = getattr(torch.ops.aten, opname)(t, list(p))
+            got = to_t(ATEN_TABLE[opname](m, list(p)))
+            self.assertTrue(
+                torch.allclose(got, ref, atol=1e-6), (opname, got, ref))
+
+        # deferrals: reflect pad >= dim, circular pad > dim, rank
+        # outside the N+1..N+2 band
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["pad"](mx.array(torch.randn(2, 3, 4).numpy()),
+                              [4, 0], mode="reflect")
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["pad"](m3, [6, 0], mode="circular")
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["reflection_pad1d"](m4, [1, 1])
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["pad"](mx.array(torch.randn(5).numpy()),
+                              [1, 1], mode="circular")
+
 
 class TestHistogramFamily(unittest.TestCase):
     """PT-HIST-a: the wheel backend lowers aten.histc and aten.histogram —
