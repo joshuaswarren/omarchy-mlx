@@ -2387,7 +2387,90 @@ def _unique_consecutive_torch(a, return_inverse=False, return_counts=False, dim=
     return out[0] if len(out) == 1 else out
 
 
+# --- Distance functions and meshgrid (PT-AL-s) ---------------------------------
+
+
+def _pnorm_last(d, p):
+    """p-norm over the last axis of |d| with torch's p={0,inf} specials."""
+    d = mx.abs(d)
+    if p == 0:
+        return mx.sum((d != 0).astype(mx.float32), axis=-1)
+    if p < 0:
+        # dist/pdist/cdist reject negative p (incl. -inf); pairwise_
+        # distance is the lone -inf-tolerant member and has its own path.
+        return _raise("aten p-norm: p must be non-negative")
+    if p == float("inf"):
+        return mx.max(d, axis=-1)
+    return mx.power(mx.sum(mx.power(d, p), axis=-1), 1.0 / p)
+
+
+def _dist(a, b, p=2):
+    # aten.dist is a scalar p-norm over the whole element difference.
+    d = _mx(a) - _mx(b)
+    return _pnorm_last(d.reshape(-1), float(p))
+
+
+def _pairwise_distance(x1, x2, p=2.0, eps=1e-6, keepdim=False):
+    # aten.pairwise_distance reduces the LAST dim with eps inside the
+    # norm (for 2-D input that is dim 1).
+    a, b = _mx(x1), _mx(x2)
+    if a.ndim < 2 or a.shape != b.shape:
+        _raise("aten.pairwise_distance shape")
+    d = mx.abs(a - b + eps)
+    if p == 0:
+        out = mx.sum((d != 0).astype(mx.float32), axis=-1)
+    elif p == float("inf"):
+        out = mx.max(d, axis=-1)
+    elif p == float("-inf"):
+        out = mx.min(d, axis=-1)
+    else:
+        out = mx.power(mx.sum(mx.power(d, p), axis=-1), 1.0 / p)
+    if keepdim:
+        out = mx.expand_dims(out, -1)
+    return out
+
+
+def _pdist(a, p=2.0):
+    a = _mx(a)
+    if a.ndim != 2:
+        _raise("aten.pdist shape")
+    diff = mx.expand_dims(a, 1) - mx.expand_dims(a, 0)  # (N,N,M)
+    d = _pnorm_last(diff, float(p))
+    n = a.shape[0]
+    mask = np.triu(np.ones((n, n), dtype=bool), k=1)
+    return mx.array(np.asarray(d)[mask])
+
+
+def _cdist(x1, x2, p=2.0, compute_mode=None):
+    a, b = _mx(x1), _mx(x2)
+    if compute_mode is not None and compute_mode not in (0, 1, 2):
+        _raise("aten.cdist compute_mode")
+    if a.ndim < 2 or b.ndim < 2 or a.shape[-1] != b.shape[-1]:
+        _raise("aten.cdist shape")
+    try:
+        bsh = mx.broadcast_shapes(a.shape[:-2], b.shape[:-2])
+    except ValueError:
+        return _raise("aten.cdist shape")
+    a = mx.broadcast_to(a, bsh + a.shape[-2:])
+    b = mx.broadcast_to(b, bsh + b.shape[-2:])
+    diff = mx.expand_dims(a, -2) - mx.expand_dims(b, -3)
+    return _pnorm_last(diff, float(p))
+
+
+def _meshgrid(tensors, indexing="ij"):
+    # torch's aten.meshgrid default is ij; mx defaults to xy.
+    if indexing not in ("ij", "xy"):
+        _raise("aten.meshgrid indexing")
+    return tuple(mx.meshgrid(*[_mx(t) for t in tensors], indexing=indexing))
+
 _FUNC_SPECS = {
+    # distance functions + meshgrid, PT-AL-s
+    "dist": _dist,
+    "pairwise_distance": _pairwise_distance,
+    "pdist": _pdist, "_pdist_forward": _pdist,
+    "cdist": _cdist, "_cdist_forward": _cdist,
+    "_euclidean_dist": lambda x1, x2: _cdist(x1, x2, 2.0, None),
+    "meshgrid": _meshgrid,
     "matmul": mx.matmul, "bmm": mx.matmul, "mm": mx.matmul,
     "addmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m1, m2),
     "baddbmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m1, m2),
