@@ -199,9 +199,9 @@ def test_g17c_nax_gate_and_dense_filters(monkeypatch):
     assert plan_nax.dense_shadow_bytes == (2560 + 9216) * 2560
 
     # Hybrid GatedDeltaNet (linear_attn) models (e.g. Qwen3.5-9B):
-    # - Disabled by default (allow_gdn=False) to uphold the >=99% vs 4-bit top-1 gate.
-    # - Opt-in (allow_gdn=True) uses fused online Hadamard (B=4096) and skips
-    #   linear_attn projections by default (MLP + self_attn run RHT W8A8).
+    # - Enabled by default (allow_gdn=True) with fused online Hadamard (B=4096)
+    #   and linear_attn projections kept in 4-bit (MLP + self_attn run RHT W8A8).
+    # - Explicit opt-out (allow_gdn=False) skips GDN cleanly.
     model_gdn = DenseQwenModel()
     model_gdn.mods = [
         ("model.layers.0.self_attn.q_proj", FakeQL2(4096, 4096, bits=4, group_size=64)),
@@ -212,29 +212,29 @@ def test_g17c_nax_gate_and_dense_filters(monkeypatch):
         ("lm_head", FakeQL2(151936, 4096, bits=4, group_size=64)),
     ]
     plan_gdn_default = w8a8_nax.plan_w8a8_shadow(model_gdn, group=0, memory_budget_bytes=100 * 1024**3)
-    assert plan_gdn_default.fits is False
-    assert "GatedDeltaNet" in plan_gdn_default.reason
-    assert "MLX_OMARCHY_W8A8_ALLOW_GDN=1" in plan_gdn_default.reason
-
-    plan_gdn_rht = w8a8_nax.plan_w8a8_shadow(
-        model_gdn, group=0, memory_budget_bytes=100 * 1024**3, allow_gdn=True,
-    )
-    assert plan_gdn_rht.fits is True
+    assert plan_gdn_default.fits is True
     # Excludes lm_head, tiny in_proj_a, AND linear_attn.in_proj_qkv by default.
-    assert plan_gdn_rht.eligible_dense == 3
-    assert plan_gdn_rht.dense_shadow_bytes == (4096 * 4096 + 12288 * 4096 + 4096 * 12288)
+    assert plan_gdn_default.eligible_dense == 3
+    assert plan_gdn_default.dense_shadow_bytes == (4096 * 4096 + 12288 * 4096 + 4096 * 12288)
+
+    plan_gdn_optout = w8a8_nax.plan_w8a8_shadow(
+        model_gdn, group=0, memory_budget_bytes=100 * 1024**3, allow_gdn=False,
+    )
+    assert plan_gdn_optout.fits is False
+    assert "GatedDeltaNet" in plan_gdn_optout.reason
+    assert "allow_gdn=False" in plan_gdn_optout.reason
 
     plan_gdn_all = w8a8_nax.plan_w8a8_shadow(
         model_gdn, group=0, memory_budget_bytes=100 * 1024**3,
-        allow_gdn=True, skip_linear_attn=False,
+        skip_linear_attn=False,
     )
     assert plan_gdn_all.fits is True
     assert plan_gdn_all.eligible_dense == 4
 
     # On an older wheel without fused QuantizeInt8ActRht:
     # - Explicit hadamard_block=4096 is rejected.
-    # - Opt-in allow_gdn=True with auto hadamard (hadamard_block=None) is ALSO
-    #   rejected rather than silently attaching unprotected plain-int8 W8A8 on GDN.
+    # - Default GDN (allow_gdn=True, hadamard_block=None) is ALSO rejected
+    #   rather than silently attaching unprotected plain-int8 W8A8 on GDN.
     w8a8_old, FakeQL3, _ = _make_fake_env(monkeypatch, has_nax=True, has_hadamard=False)
     model_std_old = DenseQwenModel()
     model_std_old.mods = [
@@ -253,8 +253,51 @@ def test_g17c_nax_gate_and_dense_filters(monkeypatch):
         ("model.layers.0.linear_attn.in_proj_qkv", FakeQL3(8192, 4096, bits=4, group_size=64)),
         ("model.layers.0.mlp.gate_proj", FakeQL3(12288, 4096, bits=4, group_size=64)),
     ]
-    plan_old_gdn_optin = w8a8_old.plan_w8a8_shadow(
-        model_gdn_old, group=0, memory_budget_bytes=100 * 1024**3, allow_gdn=True,
+    plan_old_gdn_default = w8a8_old.plan_w8a8_shadow(
+        model_gdn_old, group=0, memory_budget_bytes=100 * 1024**3,
     )
-    assert plan_old_gdn_optin.fits is False
-    assert "QuantizeInt8ActRht" in plan_old_gdn_optin.reason
+    assert plan_old_gdn_default.fits is False
+    assert "QuantizeInt8ActRht" in plan_old_gdn_default.reason
+
+
+def test_install_hook_gdn_default_and_disable_env(monkeypatch):
+    w8a8, FakeQL, _ = _make_fake_env(monkeypatch, has_nax=True, has_hadamard=True)
+
+    class FakeGDNModel:
+        def named_modules(self):
+            return [
+                ("model.layers.0.self_attn.q_proj", FakeQL(4096, 4096, bits=4, group_size=64)),
+                ("model.layers.0.linear_attn.in_proj_qkv", FakeQL(8192, 4096, bits=4, group_size=64)),
+                ("model.layers.0.mlp.gate_proj", FakeQL(12288, 4096, bits=4, group_size=64)),
+            ]
+
+        def parameters(self):
+            return [("p", _FakeArray((5 * 1024**3,), 1))]
+
+    seen_allow_gdn = []
+
+    def _spy_attach(model, **kwargs):
+        seen_allow_gdn.append(kwargs["allow_gdn"])
+        return w8a8.plan_w8a8_shadow(model, group=kwargs["group"], allow_gdn=kwargs["allow_gdn"]), 0.0
+
+    monkeypatch.setattr(w8a8, "attach_w8a8_prefill_shadow", _spy_attach)
+    monkeypatch.setenv("MLX_OMARCHY_W8A8_PREFILL", "auto")
+    monkeypatch.delenv("MLX_OMARCHY_W8A8_DISABLE_GDN", raising=False)
+
+    class FakeProviderDefault:
+        def load(self, *a, **k):
+            return (FakeGDNModel(), "tok")
+
+    w8a8.install_w8a8_prefill_shadow(types.SimpleNamespace(ModelProvider=FakeProviderDefault))
+    FakeProviderDefault().load()
+    assert seen_allow_gdn == [True]
+
+    monkeypatch.setenv("MLX_OMARCHY_W8A8_DISABLE_GDN", "1")
+
+    class FakeProviderOptOut:
+        def load(self, *a, **k):
+            return (FakeGDNModel(), "tok")
+
+    w8a8.install_w8a8_prefill_shadow(types.SimpleNamespace(ModelProvider=FakeProviderOptOut))
+    FakeProviderOptOut().load()
+    assert seen_allow_gdn == [True, False]

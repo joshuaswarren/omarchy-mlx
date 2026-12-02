@@ -40,12 +40,14 @@ DEFAULT_GDN_HADAMARD_BLOCK = 4096  # fused online RHT block size for GatedDeltaN
 #   (KLD 0.00056, 100% top1, 64/64 exact). At min=128, code (217t) dropped to
 #   84.4% top-1; gating at 256 keeps short/code prompts on 4-bit (100% top-1)
 #   while capturing all long-prefill gains at >= 99% top-1 agreement.
-# - Qwen3.5-9B-MLX-4bit (hybrid GatedDeltaNet): kept opt-in by default
-#   (MLX_OMARCHY_W8A8_ALLOW_GDN=1) because vs_4bit top-1 is 96.9% on arch2048
-#   (matching exact_fp32 vs ref_4bit's own 96.9%) and synthetic repeated
-#   long512/long2048 fail >=99% against 4-bit QMM; when opted in, uses fused
-#   online RHT (B=4096, Rademacher signs, linear_attn kept in 4-bit) for
-#   100.0% top-1 vs exact_fp32 and 64/64 exact decode vs ref_4bit.
+# - Qwen3.5-9B-MLX-4bit (hybrid GatedDeltaNet): enabled by default on G17C NAX
+#   with fused online block-Hadamard RHT (B=4096, deterministic SplitMix32
+#   Rademacher signs, linear_attn kept in 4-bit). Measured on M5 Max (matched
+#   4-arm ABBA, replicated): arch512 (656t) 57.5 -> 67.1 tok/s (1.166x; rerun
+#   1.161x), arch2048 (2064t) 60.2 -> 68.4 tok/s (1.136x; rerun 1.140x),
+#   100.0% top-1 vs exact_fp32, and 64/64 exact greedy decode-digest match vs
+#   ref_4bit across all prompts (eng/code/chat/arch512/arch2048). Fails closed
+#   on older wheels lacking fused QuantizeInt8ActRht.
 DEFAULT_MIN_PREFILL_TOKENS = 256
 DEFAULT_HEADROOM_RATIO = 0.80
 DEFAULT_KV_RESERVE_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB KV + scratch floor
@@ -267,7 +269,7 @@ def plan_w8a8_shadow(
     headroom_ratio: float = DEFAULT_HEADROOM_RATIO,
     kv_reserve_bytes: int = DEFAULT_KV_RESERVE_BYTES,
     require_nax: bool = True,
-    allow_gdn: bool = False,
+    allow_gdn: bool = True,
     hadamard_block: Optional[int] = None,
     skip_linear_attn: Optional[bool] = None,
 ) -> ShadowPlan:
@@ -319,8 +321,7 @@ def plan_w8a8_shadow(
         return ShadowPlan(
             dense_cnt, moe_cnt, dense_bytes, moe_bytes, scale_bytes,
             param_bytes, budget, False,
-            "disabled by default on GatedDeltaNet (linear_attn) models (>=99% vs 4-bit "
-            "top-1 gate); set MLX_OMARCHY_W8A8_ALLOW_GDN=1 to opt in with fused online RHT",
+            "disabled on GatedDeltaNet (linear_attn) models (allow_gdn=False)",
         )
     if eff_hblk_req > 0 and not _quantize_int8_act_supports_hadamard():
         return ShadowPlan(
@@ -507,7 +508,7 @@ def attach_w8a8_prefill_shadow(
     headroom_ratio: float = DEFAULT_HEADROOM_RATIO,
     kv_reserve_bytes: int = DEFAULT_KV_RESERVE_BYTES,
     require_nax: bool = True,
-    allow_gdn: bool = False,
+    allow_gdn: bool = True,
     hadamard_block: Optional[int] = None,
     hadamard_signs: bool = True,
     skip_linear_attn: Optional[bool] = None,
@@ -637,14 +638,14 @@ def install_w8a8_prefill_shadow(server_module: Any) -> None:
 
     Controlled by ``MLX_OMARCHY_W8A8_PREFILL``:
       * ``0`` / ``off`` / ``false``: disabled
-      * ``auto`` (default): attach on G17C NAX when shadow fits budget and model
-        clears the >= 99% vs 4-bit top-1 gate (hybrid GatedDeltaNet models stay
-        opt-in by default)
+      * ``auto`` (default): attach on G17C NAX when shadow fits budget; hybrid
+        GatedDeltaNet models run with fused online block-Hadamard RHT (B=4096,
+        Rademacher signs, linear_attn kept in 4-bit) when the installed wheel
+        provides fused ``QuantizeInt8ActRht``
       * ``1`` / ``force``: bypass G17C NAX gate
     Optional overrides:
-      * ``MLX_OMARCHY_W8A8_ALLOW_GDN=1``: opt in on GatedDeltaNet models using
-        fused online block-Hadamard RHT (B=4096, Rademacher signs, linear_attn
-        kept in 4-bit)
+      * ``MLX_OMARCHY_W8A8_DISABLE_GDN=1``: opt out on GatedDeltaNet models
+        (for correctness / A-B isolation)
       * ``MLX_OMARCHY_W8A8_HADAMARD`` (default ``auto``: 4096 on GDN, 0 otherwise)
       * ``MLX_OMARCHY_W8A8_GDN_INCLUDE_LINATTN=1``: also shadow ``linear_attn`` on GDN
       * ``MLX_OMARCHY_W8A8_GROUP`` (default ``auto``: 0 per-token/block for dense-only, 128 for MoE)
@@ -662,9 +663,10 @@ def install_w8a8_prefill_shadow(server_module: Any) -> None:
         os.environ.get("MLX_OMARCHY_W8A8_MIN_TOKENS", str(DEFAULT_MIN_PREFILL_TOKENS))
     )
     require_nax = mode not in ("1", "force", "true", "yes")
-    allow_gdn = os.environ.get("MLX_OMARCHY_W8A8_ALLOW_GDN", "0").strip().lower() in (
+    disable_gdn = os.environ.get("MLX_OMARCHY_W8A8_DISABLE_GDN", "0").strip().lower() in (
         "1", "true", "yes", "on",
     )
+    allow_gdn = not disable_gdn
     hblk_env = os.environ.get("MLX_OMARCHY_W8A8_HADAMARD", "auto").strip().lower()
     if hblk_env in ("", "auto"):
         hadamard_block: Optional[int] = None
