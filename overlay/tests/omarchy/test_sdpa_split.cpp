@@ -2787,6 +2787,8 @@ TEST_CASE("inkling_relative_attention prefill matches the composed float32 refer
       CHECK(md == 0.0);
     }
   }
+}
+
 TEST_CASE("omarchy Inkling decode glue batched loads match unfused reference across chunk/tail/smem boundaries") {
   if (!gpu::is_available()) {
     return;
