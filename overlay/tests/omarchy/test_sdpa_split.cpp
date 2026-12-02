@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "mlx/backend/gpu/device_info.h"
+#include "mlx/backend/omarchy/allocator.h"
 #include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
@@ -2178,6 +2179,103 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
       array ref = concatenate(rows, 2, stream);
       ref.eval();
       CHECK(max_diff(out, ref) < 3e-2);
+    }
+  }
+}
+
+TEST_CASE("InklingMoeRouterTopK handles top_k > E without OOB access") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = new_stream(Device::gpu);
+  auto bind_arr = [](const array& a) {
+    auto* buffer = static_cast<const omarchy::VulkanBuffer*>(a.buffer().ptr());
+    return omarchy::ComputeBinding{buffer->buffer, 0, buffer->size};
+  };
+
+  constexpr uint32_t N = 2;
+  constexpr uint32_t E = 4;
+  constexpr uint32_t K = 8; // K > E exercises win_e == 0xffffffffu sentinel
+  constexpr float route_scale = 8.0f;
+  constexpr float eps = 1e-20f;
+
+  // Row 0: distinct biased scores -> expected order 2, 0, 3, 1.
+  // Row 1: all biased scores tied at 1.0 -> lowest-index tie-break 0, 1, 2, 3.
+  const std::vector<float> scores_host = {
+      0.40f, 0.10f, 0.60f, 0.30f,
+      0.50f, 0.50f, 0.50f, 0.50f,
+  };
+  const std::vector<float> bias_host = {0.20f, 0.05f, 0.30f, 0.10f};
+  // Adjust row 1 scores so score + bias is identical (1.0f) across all 4 experts.
+  std::vector<float> scores_tied = scores_host;
+  for (uint32_t e = 0; e < E; ++e) {
+    scores_tied[E + e] = 1.0f - bias_host[e];
+  }
+
+  array scores = astype(array(scores_tied.data(), Shape{N, E}, float32), float32, stream);
+  array bias = astype(array(bias_host.data(), Shape{E}, float32), float32, stream);
+  eval({scores, bias});
+
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr VkSubgroupFeatureFlags need =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+  const bool sg32_ok =
+      caps.subgroup_size == 32u &&
+      (caps.subgroup_operations & need) == need &&
+      caps.subgroup_size_32_admitted_max_wg >= 32u;
+
+  std::vector<omarchy::ComputeKernel> kernels = {
+      omarchy::ComputeKernel::InklingMoeRouterTopKF32};
+  if (sg32_ok) {
+    kernels.push_back(omarchy::ComputeKernel::InklingMoeRouterTopKSg32F32);
+  }
+
+  const uint32_t exp_idx[2][4] = {{2u, 0u, 3u, 1u}, {0u, 1u, 2u, 3u}};
+
+  for (auto kernel : kernels) {
+    // Seed output buffers with sentinel values so unwritten slots fail immediately.
+    array idx_out = full({N, K}, 99u, uint32, stream);
+    array wt_out = full({N, K}, -1.0f, float32, stream);
+    eval({idx_out, wt_out});
+
+    omarchy::ComputeParams p2;
+    p2.count = N;
+    p2.matrix_m = E;
+    p2.matrix_k = K;
+    p2.alpha = route_scale;
+    p2.beta = eps;
+    p2.lhs_offset = 0u;
+    p2.rhs_offset = 0u;
+    p2.output_offset = 0u;
+    p2.aux_size = 0u;
+
+    std::array<omarchy::ComputeBinding, 4> b2{
+        bind_arr(scores), bind_arr(bias), bind_arr(idx_out), bind_arr(wt_out)};
+    auto& encoder = omarchy::get_command_encoder(stream);
+    encoder.dispatch_compute(kernel, b2, p2, N, 1u, 1u);
+    encoder.synchronize();
+
+    auto idx_cpu = flat(idx_out, stream);
+    auto wt_cpu = flat(wt_out, stream);
+    REQUIRE(idx_cpu.size() == N * K);
+    REQUIRE(wt_cpu.size() == N * K);
+
+    for (uint32_t row = 0; row < N; ++row) {
+      float sum_s = 0.0f;
+      for (uint32_t e = 0; e < E; ++e) {
+        sum_s += scores_tied[row * E + e];
+      }
+      const float inv_d = route_scale / (sum_s + eps);
+      for (uint32_t k = 0; k < E; ++k) {
+        const uint32_t got_e = static_cast<uint32_t>(idx_cpu[row * K + k]);
+        CHECK(got_e == exp_idx[row][k]);
+        const float exp_w = scores_tied[row * E + exp_idx[row][k]] * inv_d;
+        CHECK(std::fabs(wt_cpu[row * K + k] - exp_w) < 1e-5f);
+      }
+      for (uint32_t k = E; k < K; ++k) {
+        CHECK(static_cast<uint32_t>(idx_cpu[row * K + k]) == 0u);
+        CHECK(wt_cpu[row * K + k] == 0.0f);
+      }
     }
   }
 }

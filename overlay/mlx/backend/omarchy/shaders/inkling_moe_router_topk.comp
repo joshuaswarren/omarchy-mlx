@@ -128,6 +128,13 @@ void main() {
     float gmax = subgroupMax(lv);
     uint cand = (has_any && lv == gmax) ? le : 0xffffffffu;
     uint win_e = subgroupMin(cand);
+    if (win_e >= E) {
+      if (tid == 0u) {
+        idx_data.values[ib + k] = 0u;
+        s_picked_s[k] = 0.0;
+      }
+      continue;
+    }
 
     if (win_e == e0) { a0 = false; }
     else if (win_e == e1) { a1 = false; }
@@ -188,11 +195,16 @@ void main() {
     }
     if (tid == 0u) {
       uint win_e = s_red_e[0];
-      s_avail[win_e] = 0u;
-      idx_data.values[ib + k] = win_e;
-      float ps = s_score[win_e];
-      s_picked_s[k] = ps;
-      denom += ps;
+      if (win_e < E) {
+        s_avail[win_e] = 0u;
+        idx_data.values[ib + k] = win_e;
+        float ps = s_score[win_e];
+        s_picked_s[k] = ps;
+        denom += ps;
+      } else {
+        idx_data.values[ib + k] = 0u;
+        s_picked_s[k] = 0.0;
+      }
     }
     barrier();
   }
