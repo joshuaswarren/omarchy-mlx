@@ -3449,6 +3449,11 @@ class TestHistogramFamily(unittest.TestCase):
         """PT-AL-w: geqrf's LAPACK (a, tau) form (upper=R, subdiag=
         reflector tails, tau=0 for columns already on e1), combinations
         itertools ordering incl. with_replacement, complex f32->c64."""
+
+    def test_stft_istft_parity(self):
+        """PT-AL-x: aten::stft (center=False — the python wrapper pads
+        upstream) and istft onto mx.fft; hop/window/normalized/onesided/
+        return_complex legs, align_to_window defers."""
         import mlx.core as mx
         import numpy as np
         import torch
@@ -4546,6 +4551,56 @@ class TestHistogramFamily(unittest.TestCase):
         self.assertRaises(Exception, got, "masked_scatter",
                           m, mx.array(full.numpy()),
                           mx.array(np.array([1.0, 2.0])))
+        torch.manual_seed(41)
+        to_t = lambda v: torch.from_numpy(np.array(v))
+        M = lambda t: mx.array(t.numpy())
+
+        x = torch.randn(256)
+        xm = M(x)
+        w = torch.hann_window(16)
+        wm = M(w)
+        # aten::stft receives no center/pad args; compare center=False
+        for nf, hop, wl in ((16, 4, 16), (32, 8, 16), (64, None, None)):
+            for normalized in (False, True):
+                g = to_t(ATEN_TABLE["stft"](xm, nf, hop, wl,
+                                            None, normalized, None,
+                                            False, None))
+                r = torch.stft(x, nf, hop, wl, center=False,
+                               normalized=normalized,
+                               return_complex=False)
+                self.assertTrue(torch.allclose(g, r, atol=1e-5),
+                                (nf, hop, wl, normalized, g, r))
+        # windowed, twosided (onesided=False), complex output
+        g = to_t(ATEN_TABLE["stft"](xm, 32, 8, 16, wm, False, False,
+                                    False, None))
+        r = torch.stft(x, 32, 8, 16, w, center=False, onesided=False,
+                       return_complex=False)
+        self.assertTrue(torch.allclose(g, r, atol=1e-5), (g, r))
+        gc = np.array(ATEN_TABLE["stft"](xm, 16, 4, 16, wm, False, None,
+                                         True, None))
+        rc = torch.stft(x, 16, 4, 16, w, center=False,
+                        return_complex=True)
+        self.assertTrue(np.allclose(gc, rc.numpy(), atol=1e-5))
+        # align_to_window defers
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["stft"](xm, 16, 4, 16, None, False, None,
+                               False, 0)
+
+        # istft round trip through aten shapes
+        spec = torch.stft(x, 16, 4, 16, w, center=True,
+                          return_complex=True)
+        g = to_t(ATEN_TABLE["istft"](M(spec), 16, 4, 16, wm, True,
+                                     False, None, 200, False))
+        r = torch.istft(spec, 16, 4, 16, w, center=True, length=200)
+        self.assertTrue(torch.allclose(g, r, atol=1e-4), (g, r))
+        # twosided spectrum + normalized
+        spec2 = torch.stft(x, 16, 4, 16, w, center=True, onesided=False,
+                           return_complex=True)
+        g2 = to_t(ATEN_TABLE["istft"](M(spec2), 16, 4, 16, wm, True,
+                                      True, False, 256, False))
+        r2 = torch.istft(spec2, 16, 4, 16, w, center=True,
+                         normalized=True, onesided=False, length=256)
+        self.assertTrue(torch.allclose(g2, r2, atol=1e-4), (g2, r2))
 
         torch.manual_seed(0)
 

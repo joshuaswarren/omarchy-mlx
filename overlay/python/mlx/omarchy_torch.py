@@ -5292,6 +5292,36 @@ def _airy_ai(a):
     return r
 
 
+def _stft(a, n_fft, hop_length=None, win_length=None, window=None,
+          normalized=False, onesided=None, return_complex=None,
+          align_to_window=None):
+    # aten::stft never pads: the python wrapper's center=True lands here
+    # as a separate pad node, so center=False is the right mx mapping.
+    if align_to_window is not None:
+        return _raise("aten.stft align_to_window")
+    r = mx.fft.stft(_mx(a), int(n_fft), hop_length, win_length,
+                    None if window is None else _mx(window),
+                    center=False,
+                    norm="ortho" if normalized else "backward",
+                    onesided=onesided)
+    if return_complex is False or return_complex is None:
+        r = mx.stack([mx.real(r), mx.imag(r)], axis=-1)
+    return r
+
+
+def _istft(a, n_fft, hop_length=None, win_length=None, window=None,
+           center=True, normalized=False, onesided=None, length=None,
+           return_complex=False):
+    out = mx.fft.istft(_mx(a), n_fft=int(n_fft), hop_length=hop_length,
+                       win_length=win_length,
+                       window=None if window is None else _mx(window),
+                       center=center,
+                       norm="ortho" if normalized else "backward",
+                       onesided=onesided, length=length)
+    return out if return_complex else mx.real(out)
+
+
+
 _FUNC_SPECS = {
     # random / distributions, PT-AL-ak
     "rand": lambda size, **k: mx.random.uniform(
@@ -6218,6 +6248,9 @@ _FUNC_SPECS = {
     # numpy-style pad/crop. Shifts are axis rolls, no CPU fallback.
     "fft_fftn": lambda a, s=None, dim=None, norm=None: mx.fft.fftn(_mx(a), s, axes=_fft_axes(_mx(a), dim, s), norm=norm or "backward"),
     "fft_ifftn": lambda a, s=None, dim=None, norm=None: mx.fft.ifftn(_mx(a), s, axes=_fft_axes(_mx(a), dim, s), norm=norm or "backward"),
+    # PT-AL-x: spectral transforms — aten::stft/istft onto mx.fft
+    "stft": _stft,
+    "istft": _istft,
     "fft_fftshift": lambda a, dim=None: _fft_roll(_mx(a), dim, +1),
     "fft_ifftshift": lambda a, dim=None: _fft_roll(_mx(a), dim, -1),
     # PT-AL-at: batch/group-norm backward + internal spellings. Eval paths and
