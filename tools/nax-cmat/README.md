@@ -1,0 +1,42 @@
+# nax-cmat — M5 NAX cooperative-matrix bit-correctness kit
+
+Proves the G17C (M5 Max) neural-accelerator matrix ops (`iGeMM16x16x16` /
+`fGeMM16x16x16`) bit-correct against a CPU reference through
+`VK_KHR_cooperative_matrix`.
+
+## What runs where
+
+On the M5 lab host, from this directory:
+
+```
+./run-m5.sh build    # glslc + g++ are already installed there
+./run-m5.sh props    # list advertised cooperative-matrix shapes/types
+./run-m5.sh i8       # 16x16x16 SINT8 -> SINT32, exact compare, PASS/FAIL
+./run-m5.sh bf16     # 16x16x16 BF16 -> F32, exact compare, PASS/FAIL
+```
+
+`ICD=/path/to/icd.json ./run-m5.sh i8` side-loads a staged driver build
+without installing it — the same pattern `cmat-counts-m5.sh` used.
+
+## Expected outcome by driver
+
+- mesa-aurora `d4ad4a4dce6` (deployed, Nov 15): has `fGeMM16x16x16`
+  (fp16/bf16 16x16 path) but NOT `iGeMM16x16x16`. `props` should show
+  no SINT8/UINT8 16x16 shapes; `bf16` should pass, `i8` should fail to
+  create the pipeline or device (no SINT8 coopmat property).
+- Any build containing aurora-silicon PR #1275 (`3d2be912860`, merged
+  Nov 27) + #1313 (`1d8d5f16035`): both modes must print PASS.
+
+## Encoding reference
+
+`AGX3_MN_iGeMM16x16x16` is emitted by `agx3_matrix_encode_gemm16` in
+`src/asahi/compiler/agx3_matrix_core.c` (upstream `3d2be912860`):
+
+- 16x16x16 native SINT8/UINT8 x SINT8/UINT8 -> SINT32/UINT32 accumulate
+- per-operand signedness select bits f12 (A) / f23 (B)
+- A and B packed 8 bytes/lane, 4-half-register alignment
+- C/D 32-bit accumulators, 16-half-register alignment
+- f40 = signed 32-bit saturating accumulation
+
+Hardware-verified upstream on M5 Max J775c/G17C: vkpeak int8 matrix
+0 -> 125.6 TOPS after #1275.
