@@ -145,3 +145,4 @@ def test_install_hook_respects_disable_env(monkeypatch):
     monkeypatch.setenv("MLX_OMARCHY_W8A8_PREFILL", "auto")
     w8a8.install_w8a8_prefill_shadow(srv)
     assert getattr(FakeProvider, "_w8a8_shadow_wrapped", False)
+    assert w8a8.DEFAULT_MIN_PREFILL_TOKENS == 256

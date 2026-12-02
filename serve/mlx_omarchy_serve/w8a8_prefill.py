@@ -31,7 +31,13 @@ except Exception:  # pragma: no cover - optional when mlx_lm is absent
 
 
 DEFAULT_GROUP = 128
-DEFAULT_MIN_PREFILL_TOKENS = 16
+# Measured M5 Max (G17C) NAX 16x16x16 s8s8->s32 crossover on Inkling-2-Mini-4bit
+# with GatherQmmTileFp (#1470) active on the 4-bit baseline:
+# L=64 -> 0.693x, L=128 -> 1.014x, L=256 -> 1.387x, L=384 -> 1.098x,
+# L=512 -> 1.082x, L=1024 -> 1.070x. Gating at 256 keeps short prompts
+# (eng 46 tok, chat 50 tok, code 253 tok) on 4-bit with zero regression
+# while capturing all long-prefill gains.
+DEFAULT_MIN_PREFILL_TOKENS = 256
 DEFAULT_HEADROOM_RATIO = 0.80
 DEFAULT_KV_RESERVE_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB KV + scratch floor
 
