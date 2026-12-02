@@ -97,8 +97,8 @@ jobs:
           import xml.etree.ElementTree as ET
 
           cases = ET.parse(sys.argv[1]).findall(".//testcase")
-          if len(cases) != 44 or any(case.find("skipped") is not None for case in cases):
-              sys.exit("Expected one host-offset, two BitLinear, sixteen speculative-lookup, two transformers-advisory, one chat-torch-free, twenty kv-presize and two inkling2 q8 KV CPU regressions")
+          if len(cases) != 46 or any(case.find("skipped") is not None for case in cases):
+              sys.exit("Expected one host-offset, two BitLinear, sixteen speculative-lookup, two transformers-advisory, one chat-torch-free, twenty kv-presize and four inkling2 q8 KV CPU regressions")
           PY
       # The rank-3 port is reshape and gather on mlx arrays. It needs no
       # Vulkan device. The installer step above leaves mlx[cpu] installed

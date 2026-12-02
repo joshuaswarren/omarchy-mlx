@@ -435,11 +435,15 @@ apply mlx-lm-inkling2-mtp.patch
 # RotatingQuantizedKVCache, and inkling2 Attention routing through single-dispatch
 # mx.fast.quantized_sdpa_decode on L=1 decode).
 apply mlx-lm-inkling2-q8kv.patch
-# Q8 decode routing fix (follows mlx-lm-inkling2-q8kv.patch): the q8 decode
-# route reads position_bias.shape, but the fused inkling_rel_logits_mask op
-# leaves position_bias unset, so the first q8 decode step on an omarchy build
-# raised AttributeError. The route projects relative_states itself when the
-# fused op left it unset.
+# Q8 KV fixes (follow mlx-lm-inkling2-q8kv.patch and mlx-lm-inkling2-loop.patch):
+# the q8 decode route reads position_bias.shape, but the fused
+# inkling_rel_logits_mask op leaves position_bias unset, so the first q8 decode
+# step on an omarchy build raised AttributeError. The route projects
+# relative_states itself when the fused op left it unset. The loop patch's
+# multi-token in-place cache write shortcut also read cache.keys.shape on
+# RotatingQuantizedKVCache's packed tuple, so a multi-token call on a q8
+# rotating cache raised AttributeError; the shortcut now requires array keys
+# and quantized caches go through update_and_fetch.
 apply mlx-lm-inkling2-q8kv-routing.patch
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
