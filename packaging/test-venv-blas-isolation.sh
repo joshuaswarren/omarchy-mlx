@@ -10,7 +10,6 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 py=python3
 command -v gcc >/dev/null || { echo "SKIP: gcc missing"; exit 0; }
-command -v patchelf >/dev/null || { echo "SKIP: patchelf missing"; exit 0; }
 
 sp="$tmp/venv/lib/python3.14/site-packages"
 mkdir -p "$sp/torch/lib" "$tmp/venv/bin" "$tmp/shadow"
@@ -25,6 +24,16 @@ gcc -shared -fPIC -Wl,-soname,libopenblas.so.0 -o "$tmp/shadow/libopenblas.so.0"
 printf 'extern int omx_bundled_marker(void); int callit(void){return omx_bundled_marker();}\n' > "$tmp/n.c"
 gcc -shared -fPIC -Wl,-rpath,'$ORIGIN' -o "$sp/torch/lib/libtorch_cpu.so" "$tmp/n.c" \
   -Wl,--no-as-needed -L"$sp/torch/lib" -l:libopenblas.so.0
+
+# a provider with no patchelf to rewrite it: the named error, not a traceback
+if out=$("$py" "$root/packaging/isolate-venv-blas.py" "$tmp/venv" --patchelf "$tmp/no-patchelf" 2>&1); then
+  echo "error: isolation without patchelf exited 0" >&2
+  exit 1
+fi
+grep -q "patchelf is missing" <<<"$out" ||
+  { echo "error: no 'patchelf is missing' message: $out" >&2; exit 1; }
+echo "==> a missing patchelf fails with the named error"
+command -v patchelf >/dev/null || { echo "SKIP: patchelf missing"; exit 0; }
 
 check_load() {  # fails when the marker is absent (impostor bound)
   "$py" - "$sp/torch/lib/libtorch_cpu.so" <<'PY'
