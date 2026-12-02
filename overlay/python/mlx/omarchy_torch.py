@@ -5760,6 +5760,8 @@ def make_compiled_executor(gm):
                 # in-place BLAS: rebind the operand like add_/index_copy_
                 env[n.args[0]] = ATEN_TABLE[name](
                     env[n.args[0]], *args[1:], **kwargs)
+                env[n] = env[n.args[0]]
+                continue
             if name == "_add_relu_":
                 alpha = args[2] if len(args) > 2 else kwargs.get("alpha", 1)
                 env[n.args[0]] = mx.maximum(
