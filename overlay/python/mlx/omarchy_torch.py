@@ -69,12 +69,6 @@ def _perm_swap(a, d0, d1):
 def _wt(w):
     return mx.transpose(w, axes=_perm_swap(w, -2, -1))
 
-def _linear(x, w, b=None):
-    y = mx.matmul(x, _wt(w))
-    if b is not None:
-        b = _blas_bias(b, tuple(y.shape), "aten.linear")
-    return y + b if b is not None else y
-
 def _reshape(a, *s):
     if len(s) == 1 and isinstance(s[0], (list, tuple)):
         s = tuple(s[0])
@@ -3624,6 +3618,8 @@ def _pad_bwd(go, inp, pad, npairs, mode):
         np.add.at(acc, idx, gm)
         g = np.moveaxis(acc, 0, ax)
     return mx.array(g)
+
+
 def _block_diag(tensors):
     # aten.block_diag: 1-D tensors lift to a single (1, n) row; the result
     # is every argument on the diagonal of a zeros canvas.
@@ -3645,6 +3641,36 @@ def _block_diag(tensors):
             axis=1))
         off += t.shape[1]
     return mx.concatenate(rows, axis=0)
+
+
+def _linear(x, w, b=None):
+    # aten.linear: x @ w.T (+bias), weight is (out,in); batched x is fine.
+    # A 1-D weight is the (n,) dot-projection — transpose only for 2-D.
+    w = _mx(w)
+    if w.ndim == 1:
+        y = mx.matmul(_mx(x), w)
+    elif w.ndim == 2:
+        y = mx.matmul(_mx(x), _wt(w))
+    else:
+        return _raise("aten.linear weight must be 1-D or 2-D")
+    if b is not None:
+        b = _blas_bias(b, tuple(y.shape), "aten.linear")
+    return y + b if b is not None else y
+
+
+def _blas_inplace(b, prod, beta, alpha):
+    # aten's in-place BLAS ops ("Bad in-place call") reject a self whose
+    # shape differs from the product — broadcasting is functional-only.
+    # Checks before scaling so a mismatched b defers instead of failing
+    # the broadcast first.
+    bb = _mx(b)
+    if tuple(bb.shape) != tuple(prod.shape):
+        _raise("aten BLAS_: self shape != out")
+    # beta=0 makes aten ignore b entirely; multiplying would still
+    # propagate NaN/Inf out of it.
+    if beta == 0:
+        return alpha * prod
+    return beta * bb + alpha * prod
 
 
 def _channel_shuffle(x, groups):
@@ -4037,6 +4063,12 @@ def _gaussian_nll(a, t, var, full=False, eps=1e-6, reduction=1):
         loss = loss + 0.5 * float(np.log(2 * np.pi))
     return _reduce_loss(loss, "aten.gaussian_nll_loss", reduction)
 
+
+def _blas_term(b, prod, beta, alpha):
+    # functional form: beta=0 ignores b (NaN/Inf must not propagate).
+    return alpha * prod if beta == 0 else beta * _mx(b) + alpha * prod
+
+
 _FUNC_SPECS = {
     # distance functions + meshgrid, PT-AL-s
     "dist": _dist,
@@ -4084,9 +4116,17 @@ _FUNC_SPECS = {
     "triplet_margin_loss": _triplet_margin,
     "poisson_nll_loss": _poisson_nll,
     "gaussian_nll_loss": _gaussian_nll,
-    "matmul": mx.matmul, "bmm": mx.matmul, "mm": mx.matmul,
-    "addmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m1, m2),
-    "baddbmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m1, m2),
+    # BLAS extras, PT-AL-ai
+    "addmm_": lambda b, m1, m2, beta=1, alpha=1: _blas_inplace(b, mx.matmul(_mx(m1), _mx(m2)), beta, alpha),
+    "baddbmm_": lambda b, m1, m2, beta=1, alpha=1: _blas_inplace(b, mx.matmul(_mx(m1), _mx(m2)), beta, alpha),
+    "addbmm": lambda b, m1, m2, beta=1, alpha=1: _blas_term(b, mx.sum(mx.matmul(_mx(m1), _mx(m2)), axis=0), beta, alpha),
+    "addbmm_": lambda b, m1, m2, beta=1, alpha=1: _blas_inplace(b, mx.sum(mx.matmul(_mx(m1), _mx(m2)), axis=0), beta, alpha),
+    "addcmul": lambda b, t1, t2, value=1: _mx(b) + value * (_mx(t1) * _mx(t2)),
+    "addmv_": lambda b, m, v, beta=1, alpha=1: _blas_inplace(b, mx.matmul(_mx(m), _mx(v)), beta, alpha),
+    "addcmul_": lambda b, t1, t2, value=1: _blas_inplace(b, _mx(t1) * _mx(t2), 1, value),
+    "addcdiv": lambda b, t1, t2, value=1: _mx(b) + value * (_mx(t1) / _mx(t2)),
+    "addcdiv_": lambda b, t1, t2, value=1: _blas_inplace(b, _mx(t1) / _mx(t2), 1, value),
+    "linear": _linear,
     "matmul": mx.matmul, "bmm": _bmm, "mm": _mm, "mv": _mv,
     "dot": _dot, "vdot": _vdot,
     # the BLAS beta/alpha family: beta=0 ignores `input`, NaN included,
@@ -5450,6 +5490,13 @@ def make_compiled_executor(gm):
                 continue
             if name == "add_":
                 env[n.args[0]] = env[n.args[0]] + args[1]
+                env[n] = env[n.args[0]]
+                continue
+            if name in ("addmm_", "baddbmm_", "addbmm_", "addmv_",
+                        "addcmul_", "addcdiv_"):
+                # in-place BLAS: rebind the operand like add_/index_copy_
+                env[n.args[0]] = ATEN_TABLE[name](
+                    env[n.args[0]], *args[1:], **kwargs)
                 env[n] = env[n.args[0]]
                 continue
             if name == "scaled_dot_product_attention":
