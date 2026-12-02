@@ -1812,6 +1812,11 @@ enum class ComputeKernel : uint16_t {
   // tile, all four orientations + arbitrary alpha + ragged M/N/K). Appended
   // before Count so earlier ComputeKernel ids stay stable.
   MatmulBF16Coopmat16Nax,
+  // Direct-bound 16x16x16 float16 cooperative-matrix tiled sorted-expert FP
+  // GatherQmm prefill (nvfp4/mxfp4/mxfp8, ragged N, float32 e8m0 post-scale,
+  // shaders/gather_qmm_tile_fp_coopmat16_f16.comp, 12.5 KiB shmem). Appended
+  // before Count so earlier ComputeKernel ids stay stable.
+  GatherQmmTileFpCoopmat16F16,
   Count,
 };
 

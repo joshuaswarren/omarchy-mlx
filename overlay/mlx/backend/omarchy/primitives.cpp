@@ -4515,6 +4515,106 @@ void dispatch_gather_qmm(
     return;
   }
 #endif
+  // Direct-bound 16x16x16 FP16 NAX tiled sorted-expert FP prefill
+  // (shaders/gather_qmm_tile_fp_coopmat16_f16.comp): nvfp4, mxfp4, and mxfp8
+  // with float16 activations/outputs, arbitrary ragged N, and float32 e8m0
+  // post-scaling (zero float16 range loss). Default-on on Apple M5 Max (G17C);
+  // MLX_OMARCHY_GATHER_QMM_COOPMAT16=0 disables, =1 forces on for tests.
+  {
+    const auto& tile_f16_caps = encoder.device().capabilities();
+    constexpr uint32_t kGatherQmmTileFpCoopmat16F16SharedBytes =
+        (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u + 64u * 4u;
+    const uint32_t coopmat16_f16_row_groups =
+        static_cast<uint32_t>((index_count + 63u) / 64u);
+    const uint32_t coopmat16_f16_n_groups =
+        static_cast<uint32_t>((n + 63) / 64);
+    const char* coopmat16_f16_env =
+        omarchy::env_str("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
+    const bool coopmat16_f16_forced = coopmat16_f16_env != nullptr &&
+        coopmat16_f16_env[0] != '\0' && coopmat16_f16_env[0] != '0';
+    const bool tile_f16_env_disabled =
+        tile_env != nullptr && tile_env[0] == '0';
+    const bool coopmat16_f16_rows_ok = coopmat16_f16_forced
+        ? (index_count >= 16)
+        : (index_count >= 64 && index_count >= 8 * tile_experts);
+    const bool use_tile_fp_coopmat16_f16 = right_sorted && fp_mode && m == 1 &&
+        transpose && fp_layout_ok && coopmat16_f16_rows_ok &&
+        (coopmat16_f16_forced || !tile_f16_env_disabled) &&
+        omarchy::gather_qmm_tile_coopmat16_default_part(
+            tile_f16_caps.device_name) &&
+        (direct_env == nullptr || direct_env[0] != '0') &&
+        k % 32 == 0 && n > 0 && out.dtype() == float16 &&
+        tile_f16_caps.storage_buffer_16bit_access &&
+        tile_f16_caps.shader_float16 && tile_f16_caps.vulkan_memory_model &&
+        omarchy::cooperative_matrix_advertises(
+            tile_f16_caps.cooperative_matrix_shapes,
+            omarchy::matmul_direct_coopmat_shape_c16(
+                omarchy::CoopmatType::Float16)) &&
+        (tile_f16_caps.subgroup_size == 32u ||
+         tile_f16_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+        tile_f16_caps.max_compute_work_group_invocations >= 128u &&
+        tile_f16_caps.max_compute_work_group_size[0] >= 128u &&
+        kGatherQmmTileFpCoopmat16F16SharedBytes <=
+            tile_f16_caps.max_compute_shared_memory_size &&
+        coopmat16_f16_n_groups <= omarchy::kMaxComputeGroupCountX &&
+        coopmat16_f16_row_groups <= omarchy::kMaxComputeGroupCountX &&
+        encoder.device().compute().binding_limit() >= 7 &&
+        scales_d.size() <= std::numeric_limits<uint32_t>::max();
+    if (use_tile_fp_coopmat16_f16) {
+      const auto& coop_hw = encoder.device().hardware_capabilities();
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          tile_f16_caps,
+          true,
+          "GatherQmmTileFpCoopmat16F16",
+          "cooperative_matrix_fp16_16x16x16+subgroup_size==32||pin32_wg>=128",
+          coop_hw.storage_buffer_16bit_access && coop_hw.shader_float16 &&
+              coop_hw.vulkan_memory_model &&
+              omarchy::cooperative_matrix_advertises(
+                  coop_hw.cooperative_matrix_shapes,
+                  omarchy::matmul_direct_coopmat_shape_c16(
+                      omarchy::CoopmatType::Float16)) &&
+              (coop_hw.subgroup_size == 32u ||
+               coop_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+              coop_hw.max_compute_work_group_invocations >= 128u &&
+              coop_hw.max_compute_work_group_size[0] >= 128u &&
+              kGatherQmmTileFpCoopmat16F16SharedBytes <=
+                  coop_hw.max_compute_shared_memory_size);
+      if (gs_d) {
+        if (gs_d->size() > 1) {
+          size_t experts = 1;
+          for (int axis = 0; axis + 2 < w.ndim(); ++axis) {
+            experts *= static_cast<size_t>(w.shape(axis));
+          }
+          if (gs_d->size() < experts) {
+            omarchy::unsupported(tag + " global scale size", out);
+          }
+          params.flags |= 2u;
+        }
+        params.flags |= 4u;
+        params.aux_size = checked_u32(gs_d->offset() / 4, tag, out);
+      }
+      params.shape[2] = checked_u32(scales_d.offset() / 4, tag, out);
+      params.in_strides[0] = checked_u32(lhs_d.offset() / 4, tag, out);
+      params.out_strides[0] = checked_u32(rhs_d.offset() / 4, tag, out);
+      std::array<omarchy::ComputeBinding, 7> fp_tile_bindings{
+          binding(x_d),
+          binding(scales_d),
+          binding(w_d),
+          binding(out),
+          binding(lhs_d),
+          binding(rhs_d),
+          gs_d ? binding(*gs_d) : binding(rhs_d)};
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::GatherQmmTileFpCoopmat16F16,
+          fp_tile_bindings,
+          params,
+          coopmat16_f16_n_groups,
+          coopmat16_f16_row_groups,
+          1u);
+      return;
+    }
+  }
   // Direct tiled sorted-expert FP prefill route (shaders/gather_qmm_tile_fp.comp):
   // nvfp4 (bits=4, group=16, optional out_global_scale), mxfp4 (bits=4, group=32),
   // mxfp8 (bits=8, group=32). Dequantizes a 64x64 weight tile once per sorted
