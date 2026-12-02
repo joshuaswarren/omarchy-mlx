@@ -4527,6 +4527,78 @@ def _multinomial(a, num_samples, replacement=False, **k):
     keys = logits - mx.log(-mx.log(u))
     return mx.argsort(-keys, axis=-1)[..., :int(num_samples)].astype(
         mx.int64)
+def _gcd_lcm(a, b, op, name):
+    # aten.gcd/lcm: elementwise integer gcd/lcm. torch has no float
+    # kernel — refuse the same dtypes instead of letting np produce
+    # truncated results.
+    x, y = np.asarray(_mx(a)), np.asarray(_mx(b))
+    if x.dtype.kind not in "iu" or y.dtype.kind not in "iu":
+        _raise(name + " dtype")
+    return mx.array(op(x, y))
+
+
+def _fill(a, v):
+    # aten.fill(.Scalar/.Tensor): every cell takes the scalar value,
+    # cast to self's dtype.
+    x = _mx(a)
+    if isinstance(v, mx.array):
+        if v.ndim != 0:
+            _raise("fill.Tensor")
+        v = np.asarray(v).item()
+    return mx.full(x.shape, v, dtype=x.dtype)
+
+
+def _copy_out(a, src, non_blocking=False):
+    # aten.copy: broadcast src into self's shape and cast to self's
+    # dtype (the copy_ write modeled functionally).
+    x, s = _mx(a), _mx(src)
+    return mx.broadcast_to(s, x.shape).astype(x.dtype)
+
+
+def _as_strided_scatter(a, src, size, stride, storage_offset=None):
+    # aten.as_strided_scatter: src's row-major elements land at the
+    # strided-view cells of self; src must match the view shape exactly.
+    x = _mx(a)
+    s = np.asarray(_mx(src))
+    size = tuple(int(v) for v in size)
+    stride = tuple(int(v) for v in stride)
+    off = int(storage_offset or 0)
+    if tuple(s.shape) != size:
+        _raise("aten.as_strided_scatter: src must match the view size")
+    flat = np.asarray(x).reshape(-1).copy()
+    idx = off + np.indices(size).reshape(len(size), -1).T.dot(
+        np.array(stride, dtype=np.int64))
+    flat[idx] = s.reshape(-1)
+    return mx.array(flat.reshape(x.shape), x.dtype)
+
+
+def _bitwise_shift(a, b, op, name, arithmetic_fill):
+    # aten.bitwise_left/right_shift are integer-only — a floating input
+    # is NotImplemented in aten too. torch clamps a count >= bitwidth of
+    # the *promoted* dtype: left -> 0; right -> 0, or -1 arithmetic fill
+    # on signed negatives. mx wraps the count (x86 shl/sar semantics)
+    # — mask it to torch's.
+    a, b = _mx(a), _mx(b)
+    if not isinstance(a, mx.array):
+        a = mx.array(a)
+    if not isinstance(b, mx.array):
+        b = mx.array(b)
+    _FLOTS = (mx.float32, mx.float16, mx.bfloat16, mx.float64)
+    if a.dtype in _FLOTS or b.dtype in _FLOTS:
+        _raise(f"{name} on floating input")
+    dt = mx.result_type(a.dtype, b.dtype)
+    bits = np.asarray(mx.zeros(1, dtype=dt)).dtype.itemsize * 8
+    bn = np.asarray(b.astype(mx.int64))
+    # device shifts mask the count mod bitwidth — clipping to bits makes
+    # cnt==bits a no-op shift that returns the input. Clip only as a
+    # sane bound for the kernel, then mask the RESULT where torch
+    # overflows: 0, or -1 for arithmetic right shifts of negatives.
+    r = op(a.astype(dt), mx.array(np.clip(bn, 0, bits)))
+    over = bn >= bits
+    if over.any():
+        fill = (np.where(np.asarray(a.astype(dt)) < 0, -1, 0)
+                if arithmetic_fill else 0)
+        r = mx.array(np.where(over, fill, np.asarray(r)), dt)
 
 
 _FUNC_SPECS = {
