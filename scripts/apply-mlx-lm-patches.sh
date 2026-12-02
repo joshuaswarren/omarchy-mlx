@@ -93,6 +93,7 @@ SERIES_PATCHES=(
   mlx-lm-server-alias-key.patch
   mlx-lm-inkling2-loop.patch
   mlx-lm-inkling2-mtp.patch
+  mlx-lm-inkling2-q8kv.patch
 )
 series_already_applied() {
   local name="$1" other i=0 j
@@ -429,6 +430,10 @@ apply mlx-lm-inkling2-loop.patch
 # residual-tap capture hooks in model.py and the conv-window stash in
 # layers.py. Optional at runtime; plain generate paths are unchanged.
 apply mlx-lm-inkling2-mtp.patch
+# End-to-end q8 KV cache support for Inkling-2 (CacheList.to_quantized,
+# RotatingQuantizedKVCache, and inkling2 Attention routing through single-dispatch
+# mx.fast.quantized_sdpa_decode on L=1 decode).
+apply mlx-lm-inkling2-q8kv.patch
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
 # requested adapter per request without reloading base weights, and restore the

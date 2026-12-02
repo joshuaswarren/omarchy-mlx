@@ -1629,6 +1629,16 @@ enum class ComputeKernel : uint16_t {
   // (shaders/gather_qmm_tile_fp_coopmat16_bf16.comp, four 32-lane subgroups,
   // 64x64x32 tile). Gated on OMARCHY_BF16_DIRECT and G17C by default.
   GatherQmmTileFpCoopmat16BF16,
+  // Single-dispatch online-softmax affine-q8 KV decode SDPA (HD=128, SUBGROUPS=32,
+  // group_size 64) with optional additive bf16 mask and/or attention sinks
+  // (sdpa_decode_online_q8.comp). Appended so earlier ids stay stable.
+  SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128,
+  // Fused single-pass online block-Hadamard (RHT) + symmetric-int8 activation
+  // quantization (shaders/quantize_int8_act_rht.comp). Appended before Count
+  // so all earlier ComputeKernel ids stay stable.
+  QuantizeInt8ActRhtF32Op,
+  QuantizeInt8ActRhtF16Op,
+  QuantizeInt8ActRhtBF16Op,
   // Dedicated 1-word batch-shared bf16 decode GEMV builds (K % 512 != 0 ||
   // N % 8 != 0). Appended to keep profile kernel ids stable.
   QmmVecQ4WordSubgroupBatch4W1BF16,

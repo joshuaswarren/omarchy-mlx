@@ -783,3 +783,207 @@ TEST_CASE("gather_int8_matmul matches exact int64 reference across sorted and un
     CHECK(within_one_bf16_round(flat_out, ref));
   }
 }
+
+namespace {
+
+inline float cpu_rademacher_sign(uint32_t k) {
+  uint32_t h = k * 0x9E3779B1u;
+  h ^= h >> 16u;
+  h *= 0x85EBCA6Bu;
+  h ^= h >> 13u;
+  return (h & 1u) != 0u ? -1.0f : 1.0f;
+}
+
+void cpu_wht_inplace(std::vector<double>& v, int offset, int B) {
+  for (int stride = 1; stride < B; stride <<= 1) {
+    for (int i = 0; i < B; i += (stride << 1)) {
+      for (int j = 0; j < stride; ++j) {
+        double a = v[offset + i + j];
+        double b = v[offset + i + j + stride];
+        v[offset + i + j] = a + b;
+        v[offset + i + j + stride] = a - b;
+      }
+    }
+  }
+  const double inv = 1.0 / std::sqrt(static_cast<double>(B));
+  for (int i = 0; i < B; ++i) {
+    v[offset + i] *= inv;
+  }
+}
+
+}  // namespace
+
+TEST_CASE("quantize_int8_act fused block-Hadamard matches float64 reference") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  std::mt19937 rng(20261203);
+  std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+
+  struct Case {
+    int rows;
+    int k;
+    int block;
+    int group;
+    bool signs;
+  };
+  for (const auto& tc : std::vector<Case>{
+           {4, 256, 64, 64, false},
+           {4, 256, 64, 64, true},
+           {3, 512, 256, 128, true},
+           {2, 4096, 4096, 4096, true},
+           {2, 4096, 4096, 128, true},
+       }) {
+    std::vector<float> host(static_cast<size_t>(tc.rows) * tc.k);
+    for (int r = 0; r < tc.rows; ++r) {
+      for (int c = 0; c < tc.k; ++c) {
+        // Row 1 all-zero edge case.
+        host[r * tc.k + c] = (r == 1) ? 0.0f : dist(rng);
+      }
+    }
+    for (Dtype dt : {float32, float16, bfloat16}) {
+      auto x_f32 = array(host.data(), {1, tc.rows, tc.k}, float32);
+      auto x = astype(x_f32, dt, new_stream(Device::gpu));
+      auto x_round = astype(x, float32, new_stream(Device::gpu));
+      x_round.eval();
+      const float* xr = x_round.data<float>();
+
+      auto outs = fast::quantize_int8_act(
+          x, tc.group, tc.block, tc.signs, new_stream(Device::gpu));
+      REQUIRE(outs.size() == 2);
+      outs[0].eval();
+      outs[1].eval();
+      REQUIRE(outs[0].dtype() == int8);
+      REQUIRE(outs[1].dtype() == float32);
+      REQUIRE(outs[0].shape() == Shape({1, tc.rows, tc.k}));
+      REQUIRE(outs[1].shape() == Shape({1, tc.rows, tc.k / tc.group}));
+
+      const int8_t* q_got = outs[0].data<int8_t>();
+      const float* s_got = outs[1].data<float>();
+      const int gpr = tc.k / tc.group;
+
+      for (int r = 0; r < tc.rows; ++r) {
+        std::vector<double> ref_row(tc.k);
+        for (int c = 0; c < tc.k; ++c) {
+          double v = static_cast<double>(xr[r * tc.k + c]);
+          if (tc.signs) {
+            v *= static_cast<double>(cpu_rademacher_sign(static_cast<uint32_t>(c)));
+          }
+          ref_row[c] = v;
+        }
+        for (int b = 0; b < tc.k; b += tc.block) {
+          cpu_wht_inplace(ref_row, b, tc.block);
+        }
+        for (int g = 0; g < gpr; ++g) {
+          double amax = 0.0;
+          for (int i = 0; i < tc.group; ++i) {
+            amax = std::max(amax, std::fabs(ref_row[g * tc.group + i]));
+          }
+          double eff = std::max(amax, 1e-12);
+          double expected_scale = eff / 127.0;
+          double inv_scale = 127.0 / eff;
+          CHECK(
+              std::fabs(static_cast<double>(s_got[r * gpr + g]) - expected_scale) <=
+              1e-4 * std::max(1.0, expected_scale));
+          for (int i = 0; i < tc.group; ++i) {
+            double v = ref_row[g * tc.group + i] * inv_scale;
+            int expected_q = static_cast<int>(
+                std::clamp(std::nearbyint(v), -127.0, 127.0));
+            int got_q = static_cast<int>(q_got[r * tc.k + g * tc.group + i]);
+            CHECK(std::abs(got_q - expected_q) <= 1);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("quantize_int8_act fused RHT crushes extreme activation outliers in W8A8 matmul") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  const int M = 8;
+  const int N = 64;
+  const int K = 4096;
+  std::mt19937 rng(20261204);
+  std::normal_distribution<float> xdist(0.0f, 0.05f);
+  std::normal_distribution<float> wdist(0.0f, 0.02f);
+
+  std::vector<float> x_host(M * K);
+  for (auto& v : x_host) v = xdist(rng);
+  // Inject a 1000x crest-factor outlier in channel 17 (matches Qwen3.5-9B down_proj).
+  for (int m = 0; m < M; ++m) {
+    x_host[m * K + 17] = (m % 2 == 0) ? 50.0f : -50.0f;
+  }
+  std::vector<float> w_host(N * K);
+  for (auto& v : w_host) v = wdist(rng);
+
+  // Exact float64 Y = X @ W^T.
+  std::vector<double> ref(M * N, 0.0);
+  for (int m = 0; m < M; ++m) {
+    for (int n = 0; n < N; ++n) {
+      double acc = 0.0;
+      for (int k = 0; k < K; ++k) {
+        acc += double(x_host[m * K + k]) * double(w_host[n * K + k]);
+      }
+      ref[m * N + n] = acc;
+    }
+  }
+
+  auto s = new_stream(Device::gpu);
+  auto x_bf = astype(array(x_host.data(), {M, K}, float32), bfloat16, s);
+  auto bias0 = zeros({N}, float32, s);
+
+  // Helper to quantize rotated or unrotated weights and run int8_matmul.
+  auto run_path = [&](bool use_rht) {
+    std::vector<int8_t> wi8(N * K);
+    std::vector<float> ws(N);
+    for (int n = 0; n < N; ++n) {
+      std::vector<double> row(K);
+      for (int k = 0; k < K; ++k) {
+        double v = double(w_host[n * K + k]);
+        if (use_rht) {
+          v *= double(cpu_rademacher_sign(static_cast<uint32_t>(k)));
+        }
+        row[k] = v;
+      }
+      if (use_rht) {
+        cpu_wht_inplace(row, 0, K);
+      }
+      double amax = 1e-12;
+      for (int k = 0; k < K; ++k) amax = std::max(amax, std::fabs(row[k]));
+      ws[n] = static_cast<float>(amax / 127.0);
+      double inv = 127.0 / amax;
+      for (int k = 0; k < K; ++k) {
+        wi8[n * K + k] = static_cast<int8_t>(
+            std::clamp(std::nearbyint(row[k] * inv), -127.0, 127.0));
+      }
+    }
+    auto xq_xs = fast::quantize_int8_act(
+        x_bf, K, use_rht ? K : 0, use_rht, s);
+    auto y = fast::int8_matmul(
+        xq_xs[0], xq_xs[1],
+        array(wi8.data(), {N, K}, int8),
+        array(ws.data(), {N}, float32),
+        bias0, K, false, s);
+    auto yf = astype(y, float32, s);
+    yf.eval();
+    const float* got = yf.data<float>();
+    double err_sq = 0.0;
+    double ref_sq = 0.0;
+    for (int i = 0; i < M * N; ++i) {
+      double d = double(got[i]) - ref[i];
+      err_sq += d * d;
+      ref_sq += ref[i] * ref[i];
+    }
+    return std::sqrt(err_sq / std::max(ref_sq, 1e-12));
+  };
+
+  double rel_plain = run_path(false);
+  double rel_rht = run_path(true);
+  // Plain per-token quantization loses nearly all dynamic range to the 1000x outlier.
+  CHECK(rel_plain > 0.05);
+  // Fused RHT spreads the outlier across 4096 channels and crushes relative L2 error.
+  CHECK(rel_rht < 0.02);
+  CHECK(rel_rht * 5.0 < rel_plain);
+}

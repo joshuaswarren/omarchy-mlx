@@ -1038,6 +1038,59 @@ def _linalg_vector_norm(a, ord=2, dim=None, keepdim=False, dtype=None):
     return _maybe_cast(out, "linalg_vector_norm dtype", dtype)
 
 
+def _linalg_qr(a, mode="reduced"):
+    # mx.linalg.qr always returns the reduced (thin) factorization;
+    # complete/R-only modes defer rather than fabricate extra columns.
+    if mode != "reduced":
+        return _raise(f"aten.linalg_qr mode {mode}")
+    return mx.linalg.qr(_mx(a))
+
+
+def _linalg_svd(a, full_matrices=True):
+    # mx.linalg.svd always returns the full-matrices factorization
+    # (torch's default); the thin mode defers.
+    if not full_matrices:
+        return _raise("aten.linalg_svd full_matrices=False")
+    return mx.linalg.svd(_mx(a))
+
+
+def _linalg_lu(a, pivot=True):
+    # torch.linalg.lu returns (P, L, U) matrices; mx.linalg.lu returns
+    # (p_vec, L, U) where p_vec is a row-permutation index vector and
+    # A = P L U with P = I[p_vec]. pivot=False defers.
+    if not pivot:
+        return _raise("aten.linalg_lu pivot=False")
+    a = _mx(a)
+    p, l, u = mx.linalg.lu(a)
+    eye = mx.eye(a.shape[-1], dtype=a.dtype)
+    perm = eye[p]
+    return perm, l, u
+
+
+def _linalg_pinv(a, atol=None, rtol=None, hermitian=False):
+    # mx.linalg.pinv takes no tolerance/hermitian args; defer non-defaults.
+    if atol is not None or rtol is not None or hermitian:
+        return _raise("aten.linalg_pinv atol/rtol/hermitian")
+    return mx.linalg.pinv(_mx(a))
+
+
+def _linalg_matrix_rank(a, atol=None, rtol=None, hermitian=False):
+    # aten.linalg_matrix_rank: count of singular values above a
+    # tolerance — defaults atol=0, rtol=max(m,n)*eps*s_max. Composed
+    # from the singular-value spectrum; the hermitian shortcut defers.
+    if hermitian:
+        return _raise("aten.linalg_matrix_rank hermitian")
+    a = _mx(a)
+    s = mx.linalg.svd(a, compute_uv=False)
+    m, n = a.shape[-2], a.shape[-1]
+    smax = s[..., 0:1]
+    eps = float(np.finfo(np.float32).eps)
+    tol = mx.maximum(
+        mx.full(smax.shape, 0.0 if atol is None else float(atol)),
+        smax * (float(rtol) if rtol is not None else max(m, n) * eps))
+    return mx.sum(s > tol, axis=-1)
+
+
 def _pnorm(a, p=2, dim=None, keepdim=False):
     # aten.norm: sum(|x|^p)^(1/p); inf/-inf take the max/min magnitude,
     # not the 2-norm.
@@ -1665,6 +1718,70 @@ def _cross(a, b, dim=None):
     ], axis=-1)
     return mx.moveaxis(out, -1, dim)
 
+def _as_strided_overlaps(size, stride):
+    # True when two index tuples of this (size, stride) can name one
+    # storage offset. Size-1 dims are skipped (their index is always 0);
+    # a stride below 1 (0 = broadcast, negative = reversed) overlaps or
+    # escapes by definition; otherwise, sorting by stride descending,
+    # each stride must be at least the full span of the smaller-strided
+    # dims after it.
+    dims = [(int(s), int(st)) for s, st in zip(size, stride) if int(s) > 1]
+    for s, st in dims:
+        if st < 1:
+            return True
+    order = sorted(dims, key=lambda t: -t[1])
+    for (s0, st0), (s1, st1) in zip(order, order[1:]):
+        if st0 < s1 * st1:
+            return True
+    return False
+
+
+def _as_strided(a, size, stride, offset=0):
+    # The safe non-overlapping subset of aten.as_strided /
+    # aten.as_strided_copy: materialize the addressed elements with a
+    # gather (a copy either way, which is all as_strided_copy promises).
+    # Overlapping strides defer — the values would not be a copy.
+    if _as_strided_overlaps(size, stride):
+        return _raise("as_strided: overlapping strides")
+    flat = mx.reshape(_mx(a), (-1,))
+    offsets = mx.full(tuple(int(s) for s in size), int(offset))
+    for i, (s, st) in enumerate(zip(size, stride)):
+        shape = [1] * len(size)
+        shape[i] = int(s)
+        offsets = offsets + mx.arange(int(s)).reshape(shape) * int(st)
+    return mx.reshape(mx.take(flat, mx.reshape(offsets, (-1,))),
+                      tuple(int(s) for s in size))
+
+
+def _sum_to_size(a, *size):
+    # aten.sum_to_size(input, size): sum-reduce to the target shape.
+    # Dims beyond len(size) collapse outright; a target dim of 1 where
+    # the input is larger sums with keepdim; any other mismatch defers.
+    a = _mx(a)
+    size = tuple(size[0]) if len(size) == 1 and isinstance(
+        size[0], (list, tuple)) else tuple(int(s) for s in size)
+    if a.ndim < len(size):
+        return _raise("sum_to_size: target rank above input")
+    while a.ndim > len(size):
+        a = a.sum(axis=0)
+    dims = []
+    for i, s in enumerate(size):
+        s = int(s)
+        if a.shape[i] == s:
+            continue
+        if s == 1:
+            dims.append(i)
+        else:
+            return _raise("sum_to_size: incompatible dim")
+    if dims:
+        a = a.sum(axis=tuple(dims), keepdims=True)
+    return a
+
+
+def _equal(a, b):
+    # aten.equal: whole-tensor equality -> python bool.
+    a, b = _mx(a), _mx(b)
+    return bool(np.array(mx.array_equal(a, b)))
 
 def _erfinv(a):
     # Winitzki seed (a=0.147) + 4 Newton steps on erf(x)-y. Newton uses
@@ -2323,7 +2440,90 @@ def _unique_consecutive_torch(a, return_inverse=False, return_counts=False, dim=
     return out[0] if len(out) == 1 else out
 
 
+# --- Distance functions and meshgrid (PT-AL-s) ---------------------------------
+
+
+def _pnorm_last(d, p):
+    """p-norm over the last axis of |d| with torch's p={0,inf} specials."""
+    d = mx.abs(d)
+    if p == 0:
+        return mx.sum((d != 0).astype(mx.float32), axis=-1)
+    if p < 0:
+        # dist/pdist/cdist reject negative p (incl. -inf); pairwise_
+        # distance is the lone -inf-tolerant member and has its own path.
+        return _raise("aten p-norm: p must be non-negative")
+    if p == float("inf"):
+        return mx.max(d, axis=-1)
+    return mx.power(mx.sum(mx.power(d, p), axis=-1), 1.0 / p)
+
+
+def _dist(a, b, p=2):
+    # aten.dist is a scalar p-norm over the whole element difference.
+    d = _mx(a) - _mx(b)
+    return _pnorm_last(d.reshape(-1), float(p))
+
+
+def _pairwise_distance(x1, x2, p=2.0, eps=1e-6, keepdim=False):
+    # aten.pairwise_distance reduces the LAST dim with eps inside the
+    # norm (for 2-D input that is dim 1).
+    a, b = _mx(x1), _mx(x2)
+    if a.ndim < 2 or a.shape != b.shape:
+        _raise("aten.pairwise_distance shape")
+    d = mx.abs(a - b + eps)
+    if p == 0:
+        out = mx.sum((d != 0).astype(mx.float32), axis=-1)
+    elif p == float("inf"):
+        out = mx.max(d, axis=-1)
+    elif p == float("-inf"):
+        out = mx.min(d, axis=-1)
+    else:
+        out = mx.power(mx.sum(mx.power(d, p), axis=-1), 1.0 / p)
+    if keepdim:
+        out = mx.expand_dims(out, -1)
+    return out
+
+
+def _pdist(a, p=2.0):
+    a = _mx(a)
+    if a.ndim != 2:
+        _raise("aten.pdist shape")
+    diff = mx.expand_dims(a, 1) - mx.expand_dims(a, 0)  # (N,N,M)
+    d = _pnorm_last(diff, float(p))
+    n = a.shape[0]
+    mask = np.triu(np.ones((n, n), dtype=bool), k=1)
+    return mx.array(np.asarray(d)[mask])
+
+
+def _cdist(x1, x2, p=2.0, compute_mode=None):
+    a, b = _mx(x1), _mx(x2)
+    if compute_mode is not None and compute_mode not in (0, 1, 2):
+        _raise("aten.cdist compute_mode")
+    if a.ndim < 2 or b.ndim < 2 or a.shape[-1] != b.shape[-1]:
+        _raise("aten.cdist shape")
+    try:
+        bsh = mx.broadcast_shapes(a.shape[:-2], b.shape[:-2])
+    except ValueError:
+        return _raise("aten.cdist shape")
+    a = mx.broadcast_to(a, bsh + a.shape[-2:])
+    b = mx.broadcast_to(b, bsh + b.shape[-2:])
+    diff = mx.expand_dims(a, -2) - mx.expand_dims(b, -3)
+    return _pnorm_last(diff, float(p))
+
+
+def _meshgrid(tensors, indexing="ij"):
+    # torch's aten.meshgrid default is ij; mx defaults to xy.
+    if indexing not in ("ij", "xy"):
+        _raise("aten.meshgrid indexing")
+    return tuple(mx.meshgrid(*[_mx(t) for t in tensors], indexing=indexing))
+
 _FUNC_SPECS = {
+    # distance functions + meshgrid, PT-AL-s
+    "dist": _dist,
+    "pairwise_distance": _pairwise_distance,
+    "pdist": _pdist, "_pdist_forward": _pdist,
+    "cdist": _cdist, "_cdist_forward": _cdist,
+    "_euclidean_dist": lambda x1, x2: _cdist(x1, x2, 2.0, None),
+    "meshgrid": _meshgrid,
     "matmul": mx.matmul, "bmm": mx.matmul, "mm": mx.matmul,
     "addmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m1, m2),
     "baddbmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m1, m2),
@@ -2346,6 +2546,17 @@ _FUNC_SPECS = {
     "unsqueeze": lambda a, d: mx.expand_dims(a, axis=d),
     "squeeze": lambda a, d=None: mx.squeeze(a, axis=d) if d is not None else mx.squeeze(a),
     "expand": _expand, "expand_as": lambda a, o: mx.broadcast_to(a, o.shape),
+    # PT-AL-j: view/copy + equality helpers — broadcast_to (expand's
+    # alias at the aten level), sum_to_size (autograd's shape-restore
+    # reduction), as_strided_copy (gather-materialized, overlapping
+    # strides defer), equal (whole-tensor predicate -> bool)
+    "broadcast_to": lambda a, *s: mx.broadcast_to(
+        _mx(a),
+        tuple(s[0]) if len(s) == 1 and isinstance(s[0], (list, tuple))
+        else tuple(int(x) for x in s)),
+    "sum_to_size": _sum_to_size,
+    "as_strided_copy": _as_strided,
+    "equal": _equal,
     "cat": _cat_impl,
     "concat": _cat_impl,
     "stack": lambda t, dim=0: mx.stack([_mx(x) for x in t], axis=dim),
@@ -2568,6 +2779,21 @@ _FUNC_SPECS = {
     "lt": lambda a, b: mx.less(_mx(a), _mx(b)),
     "cos": mx.cos, "sin": mx.sin, "log": mx.log, "log1p": mx.log1p,
     "log1p_": mx.log1p,
+    "tan": mx.tan, "tan_": mx.tan,
+    "acos": mx.acos, "asin": mx.asin, "atan": mx.atan,
+    "acos_": mx.acos, "asin_": mx.asin, "atan_": mx.atan,
+    "acosh": mx.acosh, "asinh": mx.asinh, "atanh": mx.atanh,
+    "acosh_": mx.acosh, "asinh_": mx.asinh, "atanh_": mx.atanh,
+    "atan2": lambda a, b: mx.atan2(_mx(a), _mx(b)),
+    "atan2_": lambda a, b: mx.atan2(_mx(a), _mx(b)),
+    "arccos": mx.acos, "arcsin": mx.asin, "arctan": mx.atan,
+    "arccos_": mx.acos, "arcsin_": mx.asin, "arctan_": mx.atan,
+    "arccosh": mx.acosh, "arcsinh": mx.asinh, "arctanh": mx.atanh,
+    "arccosh_": mx.acosh, "arcsinh_": mx.asinh, "arctanh_": mx.atanh,
+    "arctan2": lambda a, b: mx.atan2(_mx(a), _mx(b)),
+    "arctan2_": lambda a, b: mx.atan2(_mx(a), _mx(b)),
+    "hypot_": lambda a, b: mx.sqrt(mx.square(_mx(a)) + mx.square(_mx(b))),
+    "sinc_": lambda a: mx.where(mx.equal(_mx(a), 0), mx.ones_like(_mx(a)), mx.sin(_mx(a) * math.pi) / (_mx(a) * math.pi)),
     "expm1": mx.expm1, "expm1_": mx.expm1,
     "logaddexp": lambda a, b: mx.logaddexp(_mx(a), _mx(b)),
     "outer": mx.outer, "einsum": lambda *a: mx.einsum(*a),
@@ -2666,6 +2892,34 @@ _FUNC_SPECS = {
     # the linalg norm family (normalization, grad clipping), PT-NORM-b
     "linalg_vector_norm": lambda a, ord=2, dim=None, keepdim=False, *, dtype=None: _linalg_vector_norm(a, ord, dim, keepdim, dtype),
     "linalg_norm": lambda a, ord=None, dim=None, keepdim=False, *, dtype=None: _linalg_norm(a, ord, dim, keepdim, dtype),
+    # solver/decomposition family (PT-AL-o). mx.linalg covers the whole
+    # default-contract surface; mode/tolerance variants defer.
+    "det": lambda a: mx.linalg.det(_mx(a)),
+    "linalg_det": lambda a: mx.linalg.det(_mx(a)),
+    "slogdet": lambda a: mx.linalg.slogdet(_mx(a)),
+    "linalg_slogdet": lambda a: mx.linalg.slogdet(_mx(a)),
+    "inverse": lambda a: mx.linalg.inv(_mx(a)),
+    "linalg_inv": lambda a: mx.linalg.inv(_mx(a)),
+    "solve": lambda b, a: mx.linalg.solve(_mx(a), _mx(b)),
+    "linalg_solve": lambda a, b: mx.linalg.solve(_mx(a), _mx(b)),
+    "linalg_solve_triangular": lambda a, b, *, upper, left=True, unitriangular=False: (
+        mx.linalg.solve_triangular(_mx(a), _mx(b), upper=upper)
+        if left and not unitriangular else
+        _raise("aten.linalg_solve_triangular left/unitriangular")),
+    "cholesky": lambda a, upper=False: mx.linalg.cholesky(_mx(a), upper=upper),
+    "linalg_cholesky": lambda a, upper=False: mx.linalg.cholesky(_mx(a), upper=upper),
+    "linalg_qr": _linalg_qr,
+    "linalg_svd": _linalg_svd,
+    "linalg_lu": _linalg_lu,
+    "linalg_pinv": _linalg_pinv,
+    "pinverse": lambda a, rcond=1e-15: (
+        _linalg_pinv(a) if rcond == 1e-15
+        else _raise("aten.pinverse rcond")),
+    "linalg_matrix_rank": _linalg_matrix_rank,
+    "linalg_eigh": lambda a, UPLO="L": mx.linalg.eigh(_mx(a), UPLO=UPLO),
+    "linalg_eigvalsh": lambda a, UPLO="L": mx.linalg.eigvalsh(_mx(a), UPLO=UPLO),
+    "linalg_eig": lambda a: mx.linalg.eig(_mx(a)),
+    "linalg_eigvals": lambda a: mx.linalg.eigvals(_mx(a)),
     # pairwise distances used in metric learning (PT-PAIR-a)
     "cdist": lambda a, b, p=2.0, compute_mode=None: _cdist(a, b, p, compute_mode),
     "pdist": lambda a, p=2.0: _pdist(a, p),

@@ -410,6 +410,7 @@
 #include "sdpa_decode_split_p2_hd256_bk64.h"
 #include "sdpa_decode_online_sg32_bf16_hd128.h"
 #include "sdpa_decode_online_mask_sinks_sg32_bf16_hd128.h"
+#include "sdpa_decode_online_q8_mask_sinks_sg32_bf16_hd128.h"
 #include "sdpa_decode_online_rope_sg32_bf16_hd128.h"
 #include "sdpa_decode_online_rope_sg32_bf16_hd128_g13c.h"
 #include "sdpa_decode_online_rope_sg32_bf16_hd128_g13c_b4.h"
@@ -591,6 +592,9 @@
 #include "quantize_int8_act_f32.h"
 #include "quantize_int8_act_f16.h"
 #include "quantize_int8_act_bf16.h"
+#include "quantize_int8_act_rht_f32.h"
+#include "quantize_int8_act_rht_f16.h"
+#include "quantize_int8_act_rht_bf16.h"
 #include "int8_matmul_f32coop_direct.h"
 #include "gather_int8_matmul_f32coop.h"
 #include "gather_int8_matmul_tile.h"
@@ -1609,6 +1613,9 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeOnlineMaskSinksSg32BF16Hd128:
       return {sdpa_decode_online_mask_sinks_sg32_bf16_hd128,
               sdpa_decode_online_mask_sinks_sg32_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128:
+      return {sdpa_decode_online_q8_mask_sinks_sg32_bf16_hd128,
+              sdpa_decode_online_q8_mask_sinks_sg32_bf16_hd128_size};
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128:
       return {sdpa_decode_online_rope_sg32_bf16_hd128,
               sdpa_decode_online_rope_sg32_bf16_hd128_size};
@@ -2702,6 +2709,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {quantize_int8_act_f16, quantize_int8_act_f16_size};
     case ComputeKernel::QuantizeInt8ActBF16Op:
       return {quantize_int8_act_bf16, quantize_int8_act_bf16_size};
+    case ComputeKernel::QuantizeInt8ActRhtF32Op:
+      return {quantize_int8_act_rht_f32, quantize_int8_act_rht_f32_size};
+    case ComputeKernel::QuantizeInt8ActRhtF16Op:
+      return {quantize_int8_act_rht_f16, quantize_int8_act_rht_f16_size};
+    case ComputeKernel::QuantizeInt8ActRhtBF16Op:
+      return {quantize_int8_act_rht_bf16, quantize_int8_act_rht_bf16_size};
     case ComputeKernel::Int8MatmulF32CoopDirectOp:
       return {int8_matmul_f32coop_direct, int8_matmul_f32coop_direct_size};
     case ComputeKernel::GatherInt8MatmulF32CoopOp:
@@ -3378,6 +3391,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeNativeTwoPassP2F16Hd128:
     case ComputeKernel::SdpaDecodeOnlineSg32BF16Hd128:
     case ComputeKernel::SdpaDecodeOnlineMaskSinksSg32BF16Hd128:
+    case ComputeKernel::SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128:
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128:
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13C:
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4:

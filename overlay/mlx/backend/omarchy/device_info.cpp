@@ -239,6 +239,8 @@ device_info(int device_index) {
         static_cast<size_t>(caps.storage_buffer_16bit_access ? 1 : 0);
     info["cooperative_matrix_f32_8"] =
         static_cast<size_t>(caps.cooperative_matrix_f32_8 ? 1 : 0);
+    info["cooperative_matrix_s8_16"] =
+        static_cast<size_t>(caps.cooperative_matrix_s8_16 ? 1 : 0);
     info["cooperative_matrix_f16_8"] =
         static_cast<size_t>(caps.cooperative_matrix_f16_8 ? 1 : 0);
     info["cooperative_matrix_bf16_8"] =
