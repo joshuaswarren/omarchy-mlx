@@ -245,7 +245,7 @@ void main() {
   for (uint key = thread; key < key_end; key += 256u) {
     uint k_base = k_batch + kv_head * params.shape[1] +
         key * params.shape[2];
-    float accumulator = 0.0;
+    precise float accumulator = 0.0;
     // Loads are independent of the accumulator chain: issue 16 K elements
     // before the 16 in-order FMAs (same expression order, bit-identical).
     for (uint d = 0u; d < SDPA_DIM; d += 16u) {
@@ -254,7 +254,7 @@ void main() {
         kv[i] = bf16_load(key_data.values[k_base + (d + i) * params.in_strides[0]]);
       }
       for (uint i = 0u; i < 16u; ++i) {
-        accumulator = fma(s_qrow[d + i], kv[i], accumulator);
+        accumulator += s_qrow[d + i] * kv[i];
       }
     }
     s_stream[key] = 1.0 * accumulator;
@@ -316,7 +316,7 @@ void main() {
   // exact-zero tail padding, drained by 1.0f, stored RNE bf16.
   if (thread < SDPA_DIM) {
     uint d = thread;
-    float accumulator = 0.0;
+    precise float accumulator = 0.0;
     uint key = 0u;
     uint v_base = v_batch + kv_head * params.in_strides[1] +
         d * params.in_strides[3];
@@ -329,7 +329,7 @@ void main() {
             value_data.values[v_base + (key + index) * params.in_strides[2]]);
       }
       for (uint index = 0u; index < 16u; ++index) {
-        accumulator = fma(s_stream[key + index], vv[index], accumulator);
+        accumulator += s_stream[key + index] * vv[index];
       }
     }
     for (uint index = 0u; index < 16u; ++index) {
@@ -339,7 +339,7 @@ void main() {
               kv_head * params.in_strides[1] +
               key * params.in_strides[2] +
               d * params.in_strides[3]]) : 0.0;
-      accumulator = fma(prob, value16, accumulator);
+      accumulator += prob * value16;
       ++key;
     }
 #ifdef SDPA_ROWS
