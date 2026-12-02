@@ -28,6 +28,20 @@ pytest.importorskip("mlx_lm")
 import mlx_omarchy_ergo  # noqa: E402
 import weights  # noqa: E402
 
+def setUpModule():
+    """Print which MLX binary the numbers below come from (AGENTS.md test rules)."""
+    sys.path.insert(0, str(REPO / "scripts"))
+    from mlx_provenance import native_provenance, provenance_line
+
+    for kwargs in ({}, {"upstream_cpu": True}):
+        try:
+            print(provenance_line(native_provenance(**kwargs)), flush=True)
+            return
+        except Exception as exc:  # the macOS probe fails on Linux and the reverse
+            error = exc
+    print(f"provenance: unresolved ({error})", flush=True)
+
+
 REFERENCE = json.loads((FIXTURES / "ergo_tiny_reference.json").read_text())
 LOGITS = np.array(REFERENCE["logits"], dtype=np.float32)
 IDS = mx.array(REFERENCE["ids"])[None]
