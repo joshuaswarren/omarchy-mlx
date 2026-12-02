@@ -6360,6 +6360,61 @@ _FUNC_SPECS = {
         mx.as_strided(_mx(a), tuple(size), tuple(stride),
                       int(storage_offset or 0)),
     "as_strided_scatter": _as_strided_scatter,
+    # PT-AL-as: upsample internals, embedding-bag backwards, foreach/fused.
+    # .vec overloads arrive with a scale_factors list in the first scale slot.
+    "_upsample_nearest_exact1d": lambda a, os=None, s=None: _nx_upsample(
+        a, 1, list(os) if os is not None else None,
+        list(s) if isinstance(s, (list, tuple)) else [s]),
+    "_upsample_nearest_exact2d": lambda a, os=None, s1=None, s2=None: _nx_upsample(
+        a, 2, list(os) if os is not None else None,
+        list(s1) if isinstance(s1, (list, tuple)) else [s1, s2]),
+    "_upsample_nearest_exact3d": lambda a, os=None, s1=None, s2=None, s3=None: _nx_upsample(
+        a, 3, list(os) if os is not None else None,
+        list(s1) if isinstance(s1, (list, tuple)) else [s1, s2, s3]),
+    "_upsample_nearest_exact1d_backward": lambda g, os, ins, s=None: _nx_backward(
+        g, 1, list(os), list(ins), list(s) if isinstance(s, (list, tuple)) else [s]),
+    "_upsample_nearest_exact2d_backward": lambda g, os, ins, s1=None, s2=None: _nx_backward(
+        g, 2, list(os), list(ins), list(s1) if isinstance(s1, (list, tuple)) else [s1, s2]),
+    "_upsample_nearest_exact3d_backward": lambda g, os, ins, s1=None, s2=None, s3=None: _nx_backward(
+        g, 3, list(os), list(ins), list(s1) if isinstance(s1, (list, tuple)) else [s1, s2, s3]),
+    "_upsample_bilinear2d_aa": lambda a, os=None, align=False, s1=None, s2=None: _aa_upsample(
+        a, list(os) if os is not None else None, align,
+        list(s1) if isinstance(s1, (list, tuple)) else [s1, s2], "bilinear"),
+    "_upsample_bicubic2d_aa": lambda a, os=None, align=False, s1=None, s2=None: _aa_upsample(
+        a, list(os) if os is not None else None, align,
+        list(s1) if isinstance(s1, (list, tuple)) else [s1, s2], "bicubic"),
+    "_upsample_lanczos2d_aa": lambda a, os=None, align=False, s1=None, s2=None: _aa_upsample(
+        a, list(os) if os is not None else None, align,
+        list(s1) if isinstance(s1, (list, tuple)) else [s1, s2], "lanczos"),
+    "_upsample_bilinear2d_aa_backward": lambda g, os, ins, align, s1=None, s2=None: _aa_backward(
+        g, list(os), list(ins), align,
+        list(s1) if isinstance(s1, (list, tuple)) else [s1, s2], "bilinear"),
+    "_upsample_bicubic2d_aa_backward": lambda g, os, ins, align, s1=None, s2=None: _aa_backward(
+        g, list(os), list(ins), align,
+        list(s1) if isinstance(s1, (list, tuple)) else [s1, s2], "bicubic"),
+    "_upsample_lanczos2d_aa_backward": lambda g, os, ins, align, s1=None, s2=None: _aa_backward(
+        g, list(os), list(ins), align,
+        list(s1) if isinstance(s1, (list, tuple)) else [s1, s2], "lanczos"),
+    "_embedding_bag_backward": lambda g, idx, off, o2b, bs, mi, nw, sgf, mode, sparse, psw=None, pidx=-1: (
+        _raise("sparse embedding_bag_backward") if sparse else
+        _ebag_dense_bwd(g, idx, o2b, bs, mi, nw, sgf, mode, psw, pidx)),
+    "_embedding_bag_dense_backward": lambda *a: _ebag_dense_bwd(*a),
+    "_embedding_bag_per_sample_weights_backward": lambda *a: _ebag_psw_bwd(*a),
+    "_foreach_addcdiv": lambda s, t1, t2, v=1: _foreach_term(s, t1, t2, v, "div"),
+    "_foreach_addcdiv_": lambda s, t1, t2, v=1: _foreach_term(s, t1, t2, v, "div"),
+    "_foreach_addcmul": lambda s, t1, t2, v=1: _foreach_term(s, t1, t2, v, "mul"),
+    "_foreach_addcmul_": lambda s, t1, t2, v=1: _foreach_term(s, t1, t2, v, "mul"),
+    "_foreach_norm": lambda *a, **k: _fe_norm(*a, **k),
+    "_fused_adam_": lambda s, g, m, v, mv, st, **k: _fused_adam_common(
+        s, g, m, v, mv, st, k["lr"], k["beta1"], k["beta2"],
+        k["weight_decay"], k["eps"], k["amsgrad"], k["maximize"],
+        k.get("grad_scale"), k.get("found_inf")),
+    "_fused_adamw_": lambda s, g, m, v, mv, st, **k: _fused_adam_common(
+        s, g, m, v, mv, st, k["lr"], k["beta1"], k["beta2"],
+        k["weight_decay"], k["eps"], k["amsgrad"], k["maximize"],
+        k.get("grad_scale"), k.get("found_inf"), adamw=True),
+    "_fused_dropout": lambda *a, **k: _fused_dropout(*a, **k),
+    "_amp_foreach_non_finite_check_and_unscale_": lambda *a: _amp_unscale(*a),
 }
 
 def _bn_channel_view(v, ndim):
@@ -6666,6 +6721,283 @@ def _chunk_cat(tensors, dim, num_chunks):
         t = t.reshape(s[:dim] + (nc, cs) + s[dim + 1:])
         parts.append(t.reshape(s[:dim] + (nc, cs * post)))
     return mx.concatenate(parts, axis=-1)
+
+def _aa_axis_w(n, out, mode, align, scale=None):
+    # torch's anti-aliased resample for one spatial axis: filter stretched by
+    # max(1, step) on downscale, taps weighted by filter((j-pos)*min(1,1/step))
+    # over in-range positions only, then row-normalized (torch's aa kernel).
+    # Returns idx (out, T) int32 and w (out, T) f32.
+    step = 1.0 / scale if scale and scale > 0 else \
+        ((n - 1) / (out - 1) if align and out > 1 else n / out)
+    # aten's aa kernel keeps half-pixel centers even under align_corners;
+    # align only changes the step.
+    pos = (np.arange(out) + 0.5) * step - 0.5
+    rad = {"bilinear": 1.0, "bicubic": 2.0, "lanczos": 3.0}[mode]
+    sup = rad * max(step, 1.0)
+    iscale = min(1.0, 1.0 / step)
+    lo = np.floor(pos - sup).astype(np.int64)
+    hi = np.ceil(pos + sup).astype(np.int64)
+    j = np.arange(lo.min(), hi.max())              # shared tap window
+    idx = np.clip(j[None, :], 0, n - 1)
+    d = (j[None, :] - pos[:, None]) * iscale
+    inb = (j[None, :] >= 0) & (j[None, :] < n)
+    if mode == "bilinear":
+        w = np.maximum(0.0, 1.0 - np.abs(d))
+    elif mode == "bicubic":
+        # the aa path uses the a=-0.5 cubic (verified vs aten), not the
+        # a=-0.75 Keys kernel of plain upsample_bicubic2d.
+        a, ad = -0.5, np.abs(d)
+        d2, d3 = ad * ad, ad * ad * ad
+        w = np.where(ad <= 1.0, (a + 2) * d3 - (a + 3) * d2 + 1,
+                     a * d3 - 5 * a * d2 + 8 * a * ad - 4 * a)
+        w = np.where(ad < 2.0, w, 0.0)
+    else:
+        sd, sa = np.sinc(d), np.sinc(d / 3.0)
+        w = np.where(np.abs(d) < 3.0, sd * sa, 0.0)
+    w = np.where(inb, w, 0.0)
+    wsum = w.sum(axis=1, keepdims=True)
+    w = np.where(wsum > 0, w / np.maximum(wsum, 1e-30), 0.0)
+    return idx.astype(np.int32), w.astype(np.float32)
+
+
+def _aa_axis(x, axis, out, mode, align, scale=None):
+    idx, w = _aa_axis_w(x.shape[axis], out, mode, align, scale)
+    idx = mx.array(idx); w = mx.array(w)
+    shp = [1] * x.ndim
+    shp[axis] = out
+    acc = None
+    for t in range(idx.shape[1]):
+        tk = mx.take(x, mx.take(idx, t, axis=1), axis=axis)
+        wt = mx.reshape(mx.take(w, t, axis=1), shp)
+        acc = tk * wt if acc is None else acc + tk * wt
+    return acc
+
+
+def _aa_axis_bwd(g, axis, n, mode, align, scale=None):
+    # Transpose of the aa gather: idx is the shared (T,) window, so every
+    # (row, tap) pair scatters w[i,t]*g[i] to position idx[t].
+    out = g.shape[axis]
+    idx, w = _aa_axis_w(n, out, mode, align, scale)
+    gm = mx.moveaxis(g, axis, 0)
+    rest = gm.shape[1:]
+    rp = int(np.prod(rest))
+    acc = mx.zeros((n, rp), dtype=mx.float32)
+    gf = mx.reshape(gm, (out, rp)).astype(mx.float32)
+    v = mx.reshape(mx.array(w)[:, :, None] * gf[:, None, :], (-1, rp))
+    acc = acc.at[mx.array(np.tile(idx[0], out))].add(v)
+    return mx.moveaxis(mx.reshape(acc.astype(g.dtype), (n,) + rest), 0, axis)
+
+
+def _nx_idx(n, out, scale=None):
+    # nearest_exact picks the half-pixel center floor((i+.5)*in/out), unlike
+    # legacy nearest's floor(i*in/out).
+    step = 1.0 / scale if scale and scale > 0 else n / out
+    return mx.clip(mx.floor((mx.arange(out, dtype=mx.float32) + 0.5) * step)
+                   .astype(mx.int32), 0, n - 1)
+
+
+def _nx_sizes(x, nd, out_size, scales):
+    if out_size is not None:
+        return [int(s) for s in out_size]
+    if all(s is not None for s in scales):
+        return [int(np.floor(x.shape[2 + i] * scales[i])) for i in range(nd)]
+    return _raise("nearest_exact size")
+
+
+def _nx_upsample(a, nd, out_size, scales):
+    x = _mx(a)
+    scales = [float(np.ravel(s)[0]) if s is not None else None for s in scales]
+    sizes = _nx_sizes(x, nd, out_size, scales)
+    for i, o in enumerate(sizes):
+        x = mx.take(x, _nx_idx(x.shape[2 + i], o, scales[i]), axis=2 + i)
+    return x
+
+
+def _nx_backward(g, nd, out_size, input_size, scales):
+    x = _mx(g)
+    scales = [float(np.ravel(s)[0]) if s is not None else None for s in scales]
+    sizes = _nx_sizes(x, nd, out_size, scales)
+    spatial = [int(s) for s in input_size[-nd:]]
+    for i in range(nd):
+        ax = 2 + i
+        n, o = spatial[i], sizes[i]
+        idx = _nx_idx(n, o, scales[i])
+        gm = mx.moveaxis(x, ax, 0)
+        rest = gm.shape[1:]
+        acc = mx.zeros((n, int(np.prod(rest))), dtype=mx.float32)
+        acc = acc.at[idx].add(mx.reshape(gm, (o, int(np.prod(rest))))
+                              .astype(mx.float32))
+        x = mx.moveaxis(mx.reshape(acc.astype(gm.dtype), (n,) + rest), 0, ax)
+    return x
+
+
+def _aa_upsample(a, out_size, align, scales, mode):
+    x = _mx(a)
+    scales = [float(np.ravel(s)[0]) if s is not None else None for s in scales]
+    if out_size is not None:
+        sizes = [int(s) for s in out_size]
+    elif all(s is not None for s in scales):
+        sizes = [int(np.floor(x.shape[2 + i] * s)) for i, s in enumerate(scales)]
+    else:
+        return _raise("aa upsample size")
+    if x.dtype not in (mx.float32, mx.float16, mx.bfloat16):
+        _raise("aa upsample dtype")
+    for i, o in enumerate(sizes):
+        x = _aa_axis(x, 2 + i, o, mode, align, scales[i])
+    return x
+
+
+def _aa_backward(g, out_size, input_size, align, scales, mode):
+    x = _mx(g)
+    scales = [float(np.ravel(s)[0]) if s is not None else None for s in scales]
+    if out_size is not None:
+        sizes = [int(s) for s in out_size]
+    elif all(s is not None for s in scales):
+        sizes = [int(np.floor(int(input_size[2 + i]) * s))
+                 for i, s in enumerate(scales)]
+    else:
+        return _raise("aa upsample bwd size")
+    spatial = [int(s) for s in input_size[-2:]]
+    for i in range(2):
+        x = _aa_axis_bwd(x, 2 + i, spatial[i], mode, align, scales[i])
+    return x
+
+
+def _ebag_dense_bwd(grad, indices, offset2bag, bag_size, maximum_indices,
+                    num_weights, scale_grad_by_freq, mode,
+                    per_sample_weights=None, padding_idx=-1):
+    # Dense weight grad: sum scatters g[offset2bag] to each indexed row;
+    # mean divides by bag size; max routes g[b,d] to the per-dim argmax
+    # row. scale_grad_by_freq divides by index frequency. padding_idx's
+    # row is zeroed for sum/mean; max mode ignores padding_idx.
+    g = _mx(grad)
+    idx = np.array(_mx(indices)).reshape(-1).astype(np.int64)
+    o2b = np.array(_mx(offset2bag)).reshape(-1).astype(np.int64)
+    D = g.shape[1] if g.ndim > 1 else 1
+    gw = mx.zeros((int(num_weights), D), dtype=g.dtype)
+    if mode == 2:
+        mi = np.array(_mx(maximum_indices)).reshape(-1).astype(np.int64)
+        gf = mx.reshape(g, (-1,))
+        acc = mx.zeros((int(num_weights) * D,), dtype=g.dtype)
+        cols = np.tile(np.arange(D), mi.shape[0] // D)
+        acc = acc.at[mx.array(mi * D + cols)].add(gf)
+        gw = mx.reshape(acc, (int(num_weights), D))
+    else:
+        contrib = mx.take(g, mx.array(o2b), axis=0)
+        if mode == 1:
+            bs = mx.take(_mx(bag_size).astype(g.dtype), mx.array(o2b), axis=0)
+            contrib = contrib / bs[:, None]
+        if per_sample_weights is not None:
+            contrib = contrib * _mx(per_sample_weights)[:, None]
+        if scale_grad_by_freq:
+            _, inv = np.unique(idx, return_inverse=True)
+            freq = np.bincount(inv)[inv]
+            contrib = contrib / mx.array(freq.astype(np.float32))[:, None]
+        gw = gw.at[mx.array(idx)].add(contrib)
+    if mode != 2 and 0 <= int(padding_idx) < int(num_weights):
+        keep = mx.arange(int(num_weights)) != int(padding_idx)
+        gw = gw * keep[:, None].astype(g.dtype)
+    return gw
+
+
+def _ebag_psw_bwd(grad, weight, indices, offsets, offset2bag, mode,
+                  padding_idx=-1):
+    # Per-sample-weight grad: g[offset2bag_t] · weight[indices_t] per
+    # sample, zeroed at padding_idx positions.
+    g = _mx(grad)
+    i_np = np.array(_mx(indices)).reshape(-1)
+    idx = mx.array(i_np)
+    o2b = mx.array(np.array(_mx(offset2bag)).reshape(-1))
+    contrib = mx.sum(mx.take(g, o2b, axis=0) * mx.take(_mx(weight), idx, axis=0),
+                     axis=1)
+    return contrib * mx.array(i_np != int(padding_idx)).astype(contrib.dtype)
+
+
+def _foreach_term(self, t1, t2, value, op):
+    # _foreach_addcdiv/addcmul: value is a Scalar, Scalar[] or per-element
+    # Tensor — zip it against the lists in each form.
+    s, a, b = [_mx(t) for t in self], [_mx(t) for t in t1], [_mx(t) for t in t2]
+    term = [x / y if op == "div" else x * y for x, y in zip(a, b)]
+    if isinstance(value, (list, tuple)):
+        return [si + float(v) * ti for si, ti, v in zip(s, term, value)]
+    if isinstance(value, (mx.array, torch.Tensor)):
+        v = _mx(value)
+        if v.ndim == 0 or v.size == 1:
+            return [si + v * ti for si, ti in zip(s, term)]
+        return [si + v[i] * ti for i, (si, ti) in enumerate(zip(s, term))]
+    return [si + float(value) * ti for si, ti in zip(s, term)]
+
+
+def _fused_adam_common(params, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs,
+                       state_steps, lr, beta1, beta2, weight_decay, eps,
+                       amsgrad, maximize, grad_scale=None, found_inf=None,
+                       adamw=False):
+    # aten._fused_adam(w)_: state_steps is read as-is (caller increments);
+    # adam folds weight_decay into the grad, adamw decouples it; maximize
+    # negates the grad first. found_inf>0 skips all updates; grad_scale is
+    # accepted but does not enter the update (verified vs aten). Returns
+    # the updated (params, exp_avgs, exp_avg_sqs, max_exp_avg_sqs) lists.
+    if not amsgrad and max_exp_avg_sqs:
+        raise RuntimeError("fused_adam: max_exp_avg_sqs requires amsgrad")
+    if found_inf is not None and bool(np.array(_mx(found_inf)).item()):
+        return list(params), list(exp_avgs), list(exp_avg_sqs), \
+            list(max_exp_avg_sqs)
+    lr = float(np.array(_mx(lr)).item()) if isinstance(
+        lr, (mx.array, torch.Tensor)) else float(lr)
+    out_p, out_m, out_v, out_mv = [], [], [], []
+    for p, g0, m0, v0, k in zip(params, grads, exp_avgs, exp_avg_sqs,
+                                range(len(params))):
+        p, m, v = _mx(p), _mx(m0), _mx(v0)
+        g = _mx(g0)
+        if maximize:
+            g = -g
+        if not adamw and weight_decay:
+            g = g + weight_decay * p
+        t = float(np.array(_mx(state_steps[k])).item())
+        bc1, bc2 = 1.0 - beta1 ** t, 1.0 - beta2 ** t
+        m = beta1 * m + (1 - beta1) * g
+        v = beta2 * v + (1 - beta2) * g * g
+        if amsgrad:
+            mv = mx.maximum(_mx(max_exp_avg_sqs[k]), v)
+            out_mv.append(mv)
+            denom = mx.sqrt(mv / bc2) + eps
+        else:
+            denom = mx.sqrt(v / bc2) + eps
+        q = p - lr * (m / bc1) / denom
+        if adamw and weight_decay:
+            q = q - lr * weight_decay * p
+        out_p.append(q); out_m.append(m); out_v.append(v)
+    return out_p, out_m, out_v, out_mv
+
+
+def _fused_dropout(a, p=0.5, gen=None):
+    # (result, uint8 keep-mask); CUDA-only in aten so the meta contract is
+    # the reference: mask ~ Bernoulli(1-p), out = self*mask/(1-p).
+    x = _mx(a)
+    if p == 1.0:
+        return mx.zeros_like(x), mx.zeros(x.shape, dtype=mx.uint8)
+    mask = (mx.random.uniform(shape=x.shape) < (1.0 - p)).astype(mx.uint8)
+    return x * mask.astype(x.dtype) / (1.0 - p), mask
+
+
+def _fe_norm(self, ord=2, dtype=None):
+    # Per-tensor vector norm over the flattened tensor (0/±inf included);
+    # the optional dtype casts each scalar result.
+    outs = []
+    for t in self:
+        v = mx.array(float(np.linalg.norm(np.array(_mx(t)).reshape(-1),
+                                          ord=float(ord))))
+        outs.append(_maybe_cast(v, "foreach_norm", dtype))
+    return outs
+
+
+def _amp_unscale(grads, found_inf, inv_scale):
+    # found_inf |= any(~isfinite(g)); all grads scaled by inv_scale.
+    gs = [_mx(g) for g in grads]
+    bad = mx.array(np.array(_mx(found_inf)).item() != 0)
+    for g in gs:
+        bad = bad | mx.any(~mx.isfinite(g))
+    return [g * _mx(inv_scale) for g in gs], bad.astype(mx.float32)
 
 
 def _raise(name):

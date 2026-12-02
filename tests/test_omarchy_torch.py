@@ -6026,6 +6026,262 @@ class TestBatchNormGroupNormFamily(unittest.TestCase):
         g = got("special_legendre_polynomial_p", xx, nn)
         r = ref("special_legendre_polynomial_p", xx, nn)
         self.assertTrue(torch.allclose(g, r, atol=1e-4))
+class TestUpsampleEbagOptimizerFamily(unittest.TestCase):
+    """PT-AL-as: nearest_exact gather + antialiased upsample internals and
+    their backwards, the embedding_bag backward trio, and the
+    foreach/fused-optimizer ops — all checked against the aten CPU kernels
+    where they exist (fused_dropout is CUDA-only upstream and is checked
+    on its contract)."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import mlx  # noqa: F401
+            import numpy  # noqa: F401
+            import torch  # noqa: F401
+        except ImportError as exc:
+            raise unittest.SkipTest(f"mlx/torch unavailable: {exc}")
+        import mlx.omarchy_torch  # noqa: F401  (registers ATEN_TABLE)
+
+    def test_nearest_exact_family_parity(self):
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+        aten = torch.ops.aten
+        torch.manual_seed(21)
+        # half-pixel-center gather differs from legacy nearest's floor.
+        x = torch.randn(1, 1, 6, dtype=torch.float64)
+        got = ATEN_TABLE["_upsample_nearest_exact1d"](
+            mx.array(x.numpy()), [4])
+        ref = aten._upsample_nearest_exact1d(x, [4])
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(got)).to(ref.dtype), ref, atol=1e-6))
+        got = ATEN_TABLE["_upsample_nearest_exact1d"](
+            mx.array(x.numpy()), None, [2.0])
+        ref = aten._upsample_nearest_exact1d(x, None, [2.0])
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(got)).to(ref.dtype), ref, atol=1e-6))
+        x2 = torch.randn(2, 3, 5, 7, dtype=torch.float64)
+        got = ATEN_TABLE["_upsample_nearest_exact2d"](
+            mx.array(x2.numpy()), [3, 4])
+        ref = aten._upsample_nearest_exact2d(x2, [3, 4])
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(got)).to(ref.dtype), ref, atol=1e-6))
+        # .vec form: scale_factors list drives both size and mapping.
+        got = ATEN_TABLE["_upsample_nearest_exact2d"](
+            mx.array(x2.numpy()), None, [0.5, 2.0])
+        ref = aten._upsample_nearest_exact2d(x2, None, [0.5, 2.0])
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(got)).to(ref.dtype), ref, atol=1e-6))
+        x3 = torch.randn(1, 1, 5, 6, 7, dtype=torch.float64)
+        got = ATEN_TABLE["_upsample_nearest_exact3d"](
+            mx.array(x3.numpy()), [3, 4, 5])
+        ref = aten._upsample_nearest_exact3d(x3, [3, 4, 5])
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(got)).to(ref.dtype), ref, atol=1e-6))
+        for name, gshp, osz, isz in [
+                ("_upsample_nearest_exact1d_backward", (1, 1, 4), [4], [1, 1, 6]),
+                ("_upsample_nearest_exact2d_backward", (2, 3, 3, 4),
+                 [3, 4], [2, 3, 5, 7]),
+                ("_upsample_nearest_exact3d_backward", (1, 1, 3, 4, 5),
+                 [3, 4, 5], [1, 1, 5, 6, 7])]:
+            g = torch.randn(*gshp, dtype=torch.float64)
+            got = ATEN_TABLE[name](mx.array(g.numpy()), osz, isz)
+            ref = getattr(aten, name)(g, osz, isz)
+            self.assertTrue(torch.allclose(
+                torch.from_numpy(np.array(got)).to(ref.dtype), ref, atol=1e-10), name)
+
+    def test_upsample_aa_parity(self):
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+        aten = torch.ops.aten
+        torch.manual_seed(22)
+        x = torch.randn(1, 2, 8, 9)
+        for name in ("_upsample_bilinear2d_aa", "_upsample_bicubic2d_aa",
+                     "_upsample_lanczos2d_aa"):
+            for osz, al, s in [([4, 5], False, None),
+                               ([16, 18], False, None),
+                               ([4, 5], True, None),
+                               (None, False, [0.5, 0.5])]:
+                args = (mx.array(x.numpy()), osz, al) + \
+                    (() if s is None else (s,))
+                got = ATEN_TABLE[name](*args)
+                ref = getattr(aten, name)(
+                    x, osz, al, *(() if s is None else (s,)))
+                self.assertTrue(torch.allclose(
+                    torch.from_numpy(np.array(got)), ref, atol=2e-5),
+                    (name, osz, al, s))
+            for gshp, osz in [((1, 2, 4, 5), [4, 5]),
+                              ((1, 2, 16, 18), [16, 18])]:
+                gb = torch.randn(*gshp)
+                got = ATEN_TABLE[name + "_backward"](
+                    mx.array(gb.numpy()), osz, [1, 2, 8, 9], False)
+                ref = getattr(aten, name + "_backward")(
+                    gb, osz, [1, 2, 8, 9], False)
+                self.assertTrue(torch.allclose(
+                    torch.from_numpy(np.array(got)), ref, atol=3e-5),
+                    (name, gshp))
+
+    def test_embedding_bag_backward_parity(self):
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+        aten = torch.ops.aten
+        torch.manual_seed(23)
+        w = torch.randn(6, 3, dtype=torch.float64)
+        idx = torch.tensor([0, 2, 2, 4, 0, 5])
+        off = torch.tensor([0, 3, 6])
+        mxi, mxo = mx.array(idx.numpy()), mx.array(off.numpy())
+        for mode in (0, 1, 2):
+            psw = torch.rand(6, dtype=torch.float64) if mode == 0 else None
+            out, o2b, bs, mi = aten._embedding_bag(
+                w, idx, off, False, mode, False, psw, 2)
+            g = torch.randn_like(out)
+            args = (mx.array(g.numpy()), mxi, mx.array(o2b.numpy()),
+                    mx.array(bs.numpy()), mx.array(mi.numpy()), 6, False,
+                    mode, mx.array(psw.numpy()) if psw is not None else None,
+                    2)
+            ref = aten._embedding_bag_dense_backward(
+                g, idx, o2b, bs, mi, 6, False, mode, psw, 2)
+            got = ATEN_TABLE["_embedding_bag_dense_backward"](*args)
+            self.assertTrue(torch.allclose(
+                torch.from_numpy(np.array(got)).to(ref.dtype), ref, atol=1e-5), mode)
+            got = ATEN_TABLE["_embedding_bag_backward"](
+                args[0], mxi, mxo, *args[2:8], False,
+                *args[8:])
+            self.assertTrue(torch.allclose(
+                torch.from_numpy(np.array(got)).to(ref.dtype), ref, atol=1e-5), mode)
+            if psw is not None:
+                ref = aten._embedding_bag_per_sample_weights_backward(
+                    g, w, idx, off, o2b, mode, 2)
+                got = ATEN_TABLE["_embedding_bag_per_sample_weights_backward"](
+                    mx.array(g.numpy()), mx.array(w.numpy()), mxi, mxo,
+                    mx.array(o2b.numpy()), mode, 2)
+                self.assertTrue(torch.allclose(
+                    torch.from_numpy(np.array(got)).to(ref.dtype), ref, atol=1e-5))
+        # scale_grad_by_freq divides by index frequency; padding row zeroed.
+        out, o2b, bs, mi = aten._embedding_bag(w, idx, off, False, 0, True,
+                                               None, -1)
+        g = torch.randn_like(out)
+        ref = aten._embedding_bag_dense_backward(
+            g, idx, o2b, bs, mi, 6, True, 0, None, -1)
+        got = ATEN_TABLE["_embedding_bag_dense_backward"](
+            mx.array(g.numpy()), mxi, mx.array(o2b.numpy()),
+            mx.array(bs.numpy()), mx.array(mi.numpy()), 6, True, 0, None, -1)
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(got)).to(ref.dtype), ref, atol=1e-5))
+        # sparse=True has no dense-tensor representation.
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["_embedding_bag_backward"](
+                mx.array(g.numpy()), mxi, mxo, mx.array(o2b.numpy()),
+                mx.array(bs.numpy()), mx.array(mi.numpy()), 6, False, 0,
+                True, None, -1)
+
+    def test_foreach_fused_parity(self):
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+        aten = torch.ops.aten
+        torch.manual_seed(24)
+        a = [torch.randn(3), torch.randn(2, 2)]
+        b = [torch.randn(3), torch.randn(2, 2)]
+        c = [torch.randn(3), torch.randn(2, 2)]
+        ma, mb, mc = ([mx.array(t.numpy()) for t in ts] for ts in (a, b, c))
+        for nm in ("_foreach_addcdiv", "_foreach_addcmul",
+                   "_foreach_addcdiv_", "_foreach_addcmul_"):
+            base = nm.rstrip("_")
+            for val in (2.0, [0.5, 1.5], torch.tensor([0.5, 1.5])):
+                exp = getattr(aten, base)(a, b, c, val)
+                got = ATEN_TABLE[nm](ma, mb, mc, mx.array(val.numpy())
+                                     if isinstance(val, torch.Tensor) else val)
+                for gg, ee in zip(got, exp):
+                    self.assertTrue(torch.allclose(
+                        torch.from_numpy(np.array(gg)).to(ee.dtype), ee, atol=1e-6))
+        got = ATEN_TABLE["_foreach_norm"](ma, 2)
+        ref = aten._foreach_norm(a, 2)
+        for gg, ee in zip(got, ref):
+            self.assertTrue(torch.allclose(
+                torch.from_numpy(np.array(gg)).to(ee.dtype), ee, atol=1e-6))
+        for ams in (False, True):
+            p = [torch.randn(3).double()]
+            gr = [torch.randn(3).double()]
+            m = [torch.randn(3).double()]
+            v = [torch.rand(3).double()]
+            mv = [torch.rand(3).double()] if ams else []
+            pa = [t.clone() for t in p]
+            eaa = [t.clone() for t in m]
+            eas = [t.clone() for t in v]
+            mes = [t.clone() for t in mv]
+            aten._fused_adam_(pa, gr, eaa, eas, mes, [torch.tensor(3)],
+                              lr=0.05, beta1=0.9, beta2=0.99,
+                              weight_decay=0.02, eps=1e-6, amsgrad=ams,
+                              maximize=False)
+            gp, gm, gv, gmv = ATEN_TABLE["_fused_adam_"](
+                [mx.array(t.numpy()) for t in p],
+                [mx.array(t.numpy()) for t in gr],
+                [mx.array(t.numpy()) for t in m],
+                [mx.array(t.numpy()) for t in v],
+                [mx.array(t.numpy()) for t in mv],
+                [mx.array(np.array(3.))],
+                lr=0.05, beta1=0.9, beta2=0.99, weight_decay=0.02,
+                eps=1e-6, amsgrad=ams, maximize=False)
+            self.assertTrue(torch.allclose(
+                torch.from_numpy(np.array(gp[0])).to(pa[0].dtype), pa[0], atol=1e-5))
+            self.assertTrue(torch.allclose(
+                torch.from_numpy(np.array(gm[0])).to(eaa[0].dtype), eaa[0], atol=1e-5))
+            if ams:
+                self.assertTrue(torch.allclose(
+                    torch.from_numpy(np.array(gmv[0])).to(mes[0].dtype), mes[0], atol=1e-5))
+        for mxz in (False, True):
+            p = [torch.randn(3).double()]
+            gr = [torch.randn(3).double()]
+            pa = [t.clone() for t in p]
+            aten._fused_adamw_(pa, gr, [torch.zeros(3).double()],
+                               [torch.zeros(3).double()], [],
+                               [torch.tensor(2)], lr=0.1, beta1=0.9,
+                               beta2=0.999, weight_decay=0.1, eps=1e-8,
+                               amsgrad=False, maximize=mxz)
+            gp, _, _, _ = ATEN_TABLE["_fused_adamw_"](
+                [mx.array(t.numpy()) for t in p],
+                [mx.array(t.numpy()) for t in gr],
+                [mx.array(np.zeros(3))], [mx.array(np.zeros(3))], [],
+                [mx.array(np.array(2.))],
+                lr=0.1, beta1=0.9, beta2=0.999, weight_decay=0.1,
+                eps=1e-8, amsgrad=False, maximize=mxz)
+            self.assertTrue(torch.allclose(
+                torch.from_numpy(np.array(gp[0])).to(pa[0].dtype), pa[0], atol=1e-5))
+        gs = [torch.tensor([1.0, float("inf")]), torch.tensor([2.0, 3.0])]
+        fi = torch.tensor(0.)
+        inv = torch.tensor(0.5)
+        gc = [t.clone() for t in gs]
+        aten._amp_foreach_non_finite_check_and_unscale_(gc, fi, inv)
+        gotg, gotf = ATEN_TABLE["_amp_foreach_non_finite_check_and_unscale_"](
+            [mx.array(t.numpy()) for t in gs],
+            mx.array(np.array(0., dtype=np.float32)),
+            mx.array(np.array(0.5, dtype=np.float32)))
+        for gg, ee in zip(gotg, gc):
+            self.assertTrue(torch.allclose(
+                torch.from_numpy(np.array(gg)).to(ee.dtype), ee, atol=1e-7,
+                equal_nan=True))
+        self.assertEqual(float(np.array(gotf)), float(fi))
+        # fused_dropout is CUDA-only upstream: check the (out, uint8 mask)
+        # contract — mask keeps 1-p of entries, out rescales by 1/(1-p).
+        o, m = ATEN_TABLE["_fused_dropout"](mx.array(np.ones(16)), 0.0)
+        self.assertTrue(np.all(np.array(o) == 1))
+        self.assertTrue(np.all(np.array(m) == 1))
+        self.assertEqual(m.dtype, mx.uint8)
+        o, m = ATEN_TABLE["_fused_dropout"](mx.array(np.ones(4000)), 0.5)
+        self.assertLess(abs(float(np.array(m).mean()) - 0.5), 0.03)
+        self.assertLess(abs(float(np.array(o).mean()) - 1.0), 0.05)
 
 
 if __name__ == "__main__":
