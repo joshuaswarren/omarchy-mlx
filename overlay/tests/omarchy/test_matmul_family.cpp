@@ -10690,3 +10690,91 @@ TEST_CASE("GatherMmTileCoopmat16BF16 matches reference for sorted BF16 MoE in bo
   run_case(73, 5, 97, 65, false);
   run_case(19, 3, 64, 64, true);
 }
+TEST_CASE("SdpaCausalFlashCoopmat16NaxBF16 default gate and causal prefill parity") {
+  CHECK(omarchy::sdpa_causal_flash_coopmat16_nax_default_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(omarchy::sdpa_causal_flash_coopmat16_nax_default_part("Apple M1 Max (G13C)"));
+  CHECK_FALSE(omarchy::sdpa_causal_flash_coopmat16_nax_default_part("Apple M2 Max (G14C)"));
+  setenv("MLX_OMARCHY_SDPA_FLASH_NAX_BF16", "0", 1);
+  CHECK_FALSE(omarchy::sdpa_causal_flash_coopmat16_nax_default_part("Apple M5 Max (G17C B1)"));
+  setenv("MLX_OMARCHY_SDPA_FLASH_NAX_BF16", "1", 1);
+  CHECK(omarchy::sdpa_causal_flash_coopmat16_nax_default_part("Apple M1 Max (G13C)"));
+  unsetenv("MLX_OMARCHY_SDPA_FLASH_NAX_BF16");
+
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  if (!caps.storage_buffer_16bit_access ||
+      !caps.cooperative_matrix_bf16 || !caps.vulkan_memory_model ||
+      !omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::sdpa_causal_flash_coopmat16_bf16_shape()) ||
+      !(caps.subgroup_size == 32u ||
+        caps.subgroup_size_32_admitted_max_wg >= 32u) ||
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) == 0u ||
+      caps.max_compute_shared_memory_size < 9216u) {
+    return;
+  }
+
+  auto run_sdpa = [&](int batch, int q_heads, int kv_heads, int q_len, int k_len) {
+    constexpr int hd = 128;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    std::vector<float> q_h(static_cast<size_t>(batch) * q_heads * q_len * hd);
+    std::vector<float> k_h(static_cast<size_t>(batch) * kv_heads * k_len * hd);
+    std::vector<float> v_h(static_cast<size_t>(batch) * kv_heads * k_len * hd);
+    for (size_t i = 0; i < q_h.size(); ++i) {
+      q_h[i] = static_cast<float>((static_cast<int>((i * 29 + 3) % 19) - 9)) * 0.1f;
+    }
+    for (size_t i = 0; i < k_h.size(); ++i) {
+      k_h[i] = static_cast<float>((static_cast<int>((i * 37 + 7) % 23) - 11)) * 0.1f;
+    }
+    for (size_t i = 0; i < v_h.size(); ++i) {
+      v_h[i] = static_cast<float>((static_cast<int>((i * 41 + 11) % 17) - 8)) * 0.1f;
+    }
+    array q = astype(array(q_h.data(), Shape{batch, q_heads, q_len, hd}, float32), bfloat16, stream);
+    array k = astype(array(k_h.data(), Shape{batch, kv_heads, k_len, hd}, float32), bfloat16, stream);
+    array v = astype(array(v_h.data(), Shape{batch, kv_heads, k_len, hd}, float32), bfloat16, stream);
+    eval({q, k, v});
+
+    auto eval_mode = [&](const char* flash_env, const char* nax_env) {
+      if (flash_env) setenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH", flash_env, 1);
+      else unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH");
+      if (nax_env) setenv("MLX_OMARCHY_SDPA_FLASH_NAX_BF16", nax_env, 1);
+      else unsetenv("MLX_OMARCHY_SDPA_FLASH_NAX_BF16");
+      array out = fast::scaled_dot_product_attention(
+          q, k, v, scale, "causal", std::nullopt, std::nullopt, false, stream);
+      REQUIRE(evaluation_error(out).empty());
+      int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+      return std::make_pair(readback_f32(stream, out), kernel);
+    };
+
+    auto nax = eval_mode(nullptr, "1");
+    auto ref = eval_mode("0", "0");
+    unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH");
+    unsetenv("MLX_OMARCHY_SDPA_FLASH_NAX_BF16");
+
+    const int64_t nax_kernel = static_cast<int64_t>(
+        omarchy::ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16);
+    REQUIRE_EQ(nax.second, nax_kernel);
+    CHECK(ref.second != nax_kernel);
+
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < nax.first.size(); ++i) {
+      double d = static_cast<double>(nax.first[i]) - static_cast<double>(ref.first[i]);
+      double r = static_cast<double>(ref.first[i]);
+      num += d * d;
+      den += r * r;
+    }
+    double err = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    CHECK_MESSAGE(
+        err <= 0.01,
+        "SdpaCausalFlashCoopmat16NaxBF16 q_len=" << q_len << " k_len=" << k_len
+            << " rel_l2=" << err);
+  };
+
+  // Aligned, ragged q_len/k_len, GQA repeats, and prefix-cache (k_len > q_len).
+  run_sdpa(1, 8, 2, 64, 64);
+  run_sdpa(1, 8, 2, 73, 73);
+  run_sdpa(2, 4, 2, 37, 89);
+}

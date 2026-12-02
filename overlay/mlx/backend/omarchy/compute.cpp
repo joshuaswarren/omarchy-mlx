@@ -927,6 +927,7 @@
 #include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_tail.h"
 #include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_tail.h"
 #include "sdpa_prefill_flash_causal_coopmat16_bf16.h"
+#include "sdpa_prefill_flash_causal_coopmat16_nax_bf16.h"
 #include "qmm_intel_bf16.h"
 #include "matmul_bf16_coopmat_xe16.h"
 #include "qmm_coopmat16_xe.h"
@@ -2484,6 +2485,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           sdpa_prefill_flash_causal_coopmat16_bf16,
           sdpa_prefill_flash_causal_coopmat16_bf16_size};
+    case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16:
+      return {
+          sdpa_prefill_flash_causal_coopmat16_nax_bf16,
+          sdpa_prefill_flash_causal_coopmat16_nax_bf16_size};
     case ComputeKernel::GatherQmmTileFpCoopmat16BF16:
       return {
           gather_qmm_tile_fp_coopmat16_bf16,
@@ -2518,6 +2523,7 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::QmmPrefillCoopmat16XeBF16:
     case ComputeKernel::QmmPrefillCoopmatBF16x16:
     case ComputeKernel::SdpaCausalFlashCoopmat16BF16:
+    case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16:
     case ComputeKernel::GatherQmmTileFpCoopmat16BF16:
     case ComputeKernel::QmmPrefillFpCoopmat16NaxBF16:
     case ComputeKernel::GatherMmTileCoopmat16BF16:
@@ -3153,6 +3159,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeNativeTwoPassP1F16:
     case ComputeKernel::SdpaDecodeNativeTwoPassP1F16Hd128:
     case ComputeKernel::InklingMoeRouterTopKSg32F32:
+    case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16:
       return 32u;
 
     // 64-lane workgroup (qmm_coopmat16_bf16.comp).
