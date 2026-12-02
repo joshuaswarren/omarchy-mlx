@@ -307,8 +307,7 @@ void main() {
   // as the normalize pass of softmax_suffix.comp does.
   if (thread < 256u) {
     for (uint index = thread; index < key_end; index += 256u) {
-      float p = exp(s_stream[index] - row_max) * normalizer;
-      s_stream[index] = p < 1.1754944e-38f ? 0.0 : p;
+      s_stream[index] = exp(s_stream[index] - row_max) * normalizer;
     }
   }
   barrier();

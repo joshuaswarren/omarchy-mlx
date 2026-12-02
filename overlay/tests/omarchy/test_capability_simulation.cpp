@@ -1204,11 +1204,46 @@ TEST_CASE("bf16 decode sdpa arm routes per the workgroup and shared-memory gate"
     auto b = readback_f32(stream, composed);
     REQUIRE_EQ(a.size(), b.size());
     size_t differ = 0;
+    size_t first_diff = a.size(), last_diff = 0;
+    int64_t max_ulp = 0;
+    size_t ulp_buckets[4] = {0, 0, 0, 0};
     for (size_t i = 0; i < a.size(); ++i) {
       uint32_t ab, bb;
       std::memcpy(&ab, &a[i], sizeof(ab));
       std::memcpy(&bb, &b[i], sizeof(bb));
-      differ += ab != bb ? 1 : 0;
+      if (ab == bb) {
+        continue;
+      }
+      ++differ;
+      first_diff = std::min(first_diff, i);
+      last_diff = i;
+      int64_t ka = (ab & 0x80000000u) ? int64_t(0x80000000u) - int64_t(ab & 0x7fffffffu)
+                                      : int64_t(ab);
+      int64_t kb = (bb & 0x80000000u) ? int64_t(0x80000000u) - int64_t(bb & 0x7fffffffu)
+                                      : int64_t(bb);
+      int64_t ulp = ka > kb ? ka - kb : kb - ka;
+      max_ulp = std::max(max_ulp, ulp);
+      ulp_buckets[ulp <= 1 ? 0 : ulp <= 16 ? 1 : ulp <= 4096 ? 2 : 3]++;
+    }
+    if (differ && std::getenv("MLX_OMARCHY_CAPSIM_DIFF_DUMP")) {
+      std::cout << "[capsim bf16-sdpa diff] profile=" << g_profile
+                << " leg=" << leg.label << " differ=" << differ
+                << " span=[" << first_diff << "," << last_diff << "]"
+                << " max_ulp=" << max_ulp << " ulp[<=1,<=16,<=4096,>4096]={"
+                << ulp_buckets[0] << "," << ulp_buckets[1] << ","
+                << ulp_buckets[2] << "," << ulp_buckets[3] << "}\n";
+      size_t shown = 0;
+      for (size_t i = first_diff; i < a.size() && shown < 8; ++i) {
+        uint32_t ab, bb;
+        std::memcpy(&ab, &a[i], sizeof(ab));
+        std::memcpy(&bb, &b[i], sizeof(bb));
+        if (ab != bb) {
+          std::cout << "  idx=" << i << " fused=" << a[i] << " ("
+                    << std::hex << ab << ") composed=" << b[i] << " ("
+                    << std::hex << bb << ")" << std::dec << "\n";
+          ++shown;
+        }
+      }
     }
     CHECK_EQ(differ, size_t{0});
   }
