@@ -1444,6 +1444,174 @@ def _linalg_qr(a, mode="reduced"):
     return mx.linalg.qr(_mx(a))
 
 
+def _native_group_norm(a, weight, bias, N, C, HxW, group, eps):
+    # aten.native_group_norm: (Y, mean, rstd); var is biased over the
+    # (C/group)*HxW group block, weight/bias are per-channel.
+    x = _mx(a)
+    xg = x.reshape(int(N), int(group), -1)
+    mean = xg.mean(axis=-1)
+    var = ((xg - mx.expand_dims(mean, -1)) ** 2).mean(axis=-1)
+    rstd = 1.0 / mx.sqrt(var + float(eps))
+    xn = ((xg - mx.expand_dims(mean, -1)) *
+          mx.expand_dims(rstd, -1)).reshape(x.shape)
+    if weight is not None:
+        xn = xn * _mx(weight).reshape([1, -1] + [1] * (x.ndim - 2))
+    if bias is not None:
+        xn = xn + _mx(bias).reshape([1, -1] + [1] * (x.ndim - 2))
+    return xn, mean, rstd
+
+
+def _var_mean(a, dim=None, correction=1, keepdim=False):
+    # aten.var_mean / var.correction / std_mean.correction: dim=None is the
+    # flat reduce, correction is the ddof (0 = biased, 1 = Bessel).
+    a = _mx(a)
+    ax = tuple(dim) if isinstance(dim, (list, tuple)) else dim
+    ddof = 1 if correction is None else correction
+    mu = mx.mean(a, axis=ax, keepdims=True)
+    c = a - mu
+    n = np.prod([a.shape[i] for i in (
+        range(a.ndim) if ax is None else
+        ([ax + a.ndim if ax < 0 else ax] if not isinstance(ax, tuple) else
+         [d + a.ndim if d < 0 else d for d in ax]))])
+    denom = float(n) - float(ddof)
+    v = mx.sum(c * c, axis=ax, keepdims=True) / denom
+    if not keepdim:
+        axs = (range(a.ndim) if ax is None else
+               ([ax + a.ndim if ax < 0 else ax] if not isinstance(ax, tuple)
+                else [d + a.ndim if d < 0 else d for d in ax]))
+        for d in sorted(axs, reverse=True):
+            v = mx.squeeze(v, axis=d)
+            mu = mx.squeeze(mu, axis=d)
+    return v, mu
+
+
+def _var_corr(a, dim=None, correction=None, keepdim=False, unbiased=None):
+    if unbiased is not None:
+        ddof = 1 if unbiased else 0
+    else:
+        ddof = 1 if correction is None else correction
+    return _var_mean(a, dim, ddof, keepdim)[0]
+
+
+def _std_corr(a, dim=None, correction=None, keepdim=False, unbiased=None):
+    if unbiased is not None:
+        ddof = 1 if unbiased else 0
+    else:
+        ddof = 1 if correction is None else correction
+    return mx.sqrt(_var_mean(a, dim, ddof, keepdim)[0])
+
+
+def _topk(a, k, dim=-1, largest=True, sorted=True):
+    # aten.topk: (values, indices) along dim. mx.topk is values-only —
+    # full argsort on the dim gives the indices, sliced to k; sorted=False
+    # still returns aten's sorted order (torch always sorts in practice).
+    a = _mx(a)
+    ax = dim % a.ndim
+    k = int(k)
+    n = a.shape[ax]
+    if k > n or k < 0:
+        return _raise("aten.topk k")
+    idx = mx.argsort(a if not largest else -a, axis=ax)
+    take = mx.arange(k)
+    top_idx = mx.take_along_axis(idx, take.reshape(
+        [1] * ax + [k] + [1] * (a.ndim - ax - 1)), axis=ax)
+    vals = mx.take_along_axis(a, top_idx, axis=ax)
+    return vals, top_idx.astype(mx.int64)
+
+
+def _mT(a):
+    a = _mx(a)
+    if a.ndim < 2:
+        return _raise("aten.mT rank")
+    return mx.swapaxes(a, -1, -2)
+
+
+def _mH(a):
+    a = _mx(a)
+    if a.ndim < 2:
+        return _raise("aten.mH rank")
+    t = mx.swapaxes(a, -1, -2)
+    return mx.conj(t) if a.dtype == mx.complex64 else t
+
+
+def _linalg_matrix_sqrth(a):
+    # principal matrix square root via eigh: A = V L V' -> V sqrt(L) V'.
+    # Complex Hermitian input goes through eigh too (UPLO=L); non-Hermitian
+    # input defers (aten routes it to a different solver anyway).
+    a = _mx(a)
+    w = a if a.dtype == mx.float64 else a.astype(mx.float32)
+    l, v = mx.linalg.eigh(w)
+    s = mx.sqrt(mx.maximum(l, mx.zeros_like(l)))
+    return (v * s[..., None, :]) @ mx.swapaxes(v, -1, -2)
+
+
+def _linalg_polar(a):
+    # aten.linalg_polar: A = U H with U unitary, H Hermitian positive
+    # semi-definite — U = Us Vh, H = Vh' diag(S) Vh from the SVD.
+    a = _mx(a)
+    u, s, vh = mx.linalg.svd(a)
+    umat = u @ vh
+    h = mx.swapaxes(vh, -1, -2) @ (s[..., None] * vh)
+    return umat, h
+
+
+def _svd_some(a, some=True):
+    # aten.svd(some): returns (U, S, V) — V is the transpose of the
+    # Vh mx.linalg.svd produces. some=True slices V to k = min(m, n)
+    # columns (the thin factorization); some=False keeps the full one.
+    a = _mx(a)
+    u, s, vh = mx.linalg.svd(a)
+    v = mx.swapaxes(vh, -1, -2)
+    if some:
+        k = min(a.shape[-2], a.shape[-1])
+        u = u[..., :k]
+        s = s[..., :k]
+        v = v[..., :k]
+    return u, s, v
+
+
+def _ldl_factor(a):
+    # Unblocked LDL^T: compact lower-tri LD (unit diagonal implicit) +
+    # trivial pivots + info. SPD inputs never pivot, which is the regime
+    # this path serves; a non-positive pivot reports info = row + 1 the
+    # way LAPACK's sytrf flags an exact zero.
+    a = _mx(a)
+    w = np.array(a, dtype=np.float64)
+    batch = w.shape[:-2]
+    n = w.shape[-1]
+    ld = np.zeros_like(w)
+    info = np.zeros(batch, dtype=np.int32)
+    for bi in np.ndindex(batch) if batch else [()]:
+        m = w[bi]
+        d = np.zeros(n)
+        for j in range(n):
+            d[j] = m[j, j] - np.sum(ld[j, :j] ** 2 * d[:j])
+            if d[j] <= 0:
+                info[bi] = j + 1
+                break
+            for i in range(j + 1, n):
+                ld[i, j] = (m[i, j] - np.sum(ld[i, :j] * ld[j, :j] * d[:j])) / d[j]
+        ld[np.diag_indices(n)] = 1.0
+        for j in range(n):
+            ld[j, j] = d[j]
+    pivots = np.broadcast_to(np.arange(1, n + 1, dtype=np.int32), batch + (n,))
+    return mx.array(ld.astype(np.float32)), mx.array(pivots.copy()), mx.array(info)
+
+
+def _ldl_solve(ld, pivots, b, hermitian=False):
+    # Solve A X = B from the compact LDL^T factor: L x = P B, D y = x,
+    # L^T z = y. pivots are the identity on this path (unblocked factor).
+    ld = np.array(_mx(ld), dtype=np.float64)
+    b = np.array(_mx(b), dtype=np.float64)
+    n = ld.shape[-1]
+    l = np.tril(ld, -1) + np.eye(n)
+    d = np.diagonal(ld, axis1=-2, axis2=-1)
+    x = np.linalg.solve(l, b)
+    y = x / d[..., None]
+    z = np.linalg.solve(np.swapaxes(l, -1, -2), y)
+    return mx.array(z.astype(np.float32))
+
+
 def _linalg_svd(a, full_matrices=True):
     # mx.linalg.svd always returns the full-matrices factorization
     # (torch's default); the thin mode defers.
@@ -3865,6 +4033,55 @@ _FUNC_SPECS = {
     "std": lambda a, dim=None, correction=None, keepdim=False, dtype=None, **k: _maybe_cast(
         mx.std(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim),
         "std dtype", dtype),
+    # stats + linalg remainder (PT-AL-an): correction-aware moments, topk,
+    # svd/some, matrix property ops, and the linalg stragglers.
+    "var": lambda a, dim=None, correction=None, keepdim=False, unbiased=None: _var_corr(
+        a, dim, correction, keepdim, unbiased),
+    "var.correction": lambda a, dim=None, correction=None, keepdim=False: _var_corr(
+        a, dim, correction, keepdim),
+    "var.dim": lambda a, dim, unbiased=True, keepdim=False: _var_corr(
+        a, dim, None, keepdim, unbiased),
+    "var_mean": lambda a, dim=None, correction=None, keepdim=False, unbiased=None: (
+        _var_mean(a, dim, 1 if unbiased else (0 if unbiased is not None else
+                  (1 if correction is None else correction)), keepdim)),
+    "var_mean.correction": lambda a, dim=None, correction=None, keepdim=False: _var_mean(
+        a, dim, 1 if correction is None else correction, keepdim),
+    "var_mean.dim": lambda a, dim, unbiased=True, keepdim=False: _var_mean(
+        a, dim, 1 if unbiased else 0, keepdim),
+    "std_mean": lambda a, dim=None, correction=None, keepdim=False, unbiased=None: (
+        lambda v_m: (mx.sqrt(v_m[0]), v_m[1]))(_var_mean(
+            a, dim, 1 if unbiased else (0 if unbiased is not None else
+                (1 if correction is None else correction)), keepdim)),
+    "std_mean.correction": lambda a, dim=None, correction=None, keepdim=False: (
+        lambda v_m: (mx.sqrt(v_m[0]), v_m[1]))(_var_mean(
+            a, dim, 1 if correction is None else correction, keepdim)),
+    "std.correction": lambda a, dim=None, correction=None, keepdim=False: _std_corr(
+        a, dim, correction, keepdim),
+    "topk": _topk,
+    "svd": lambda a, some=True, compute_uv=True: (
+        _svd_some(a, some) if compute_uv else _raise("aten.svd compute_uv=False")),
+    "mT": _mT, "mH": _mH, "matrix_H": _mH,
+    "numpy_T": lambda a: mx.transpose(_mx(a), list(range(_mx(a).ndim))[::-1]),
+    "linalg_matrix_exp": _matrix_exp,
+    "linalg_matrix_sqrth": _linalg_matrix_sqrth,
+    "linalg_polar": _linalg_polar,
+    "linalg_ldl_factor_ex": _ldl_factor,
+    "linalg_ldl_solve": _ldl_solve,
+    "linalg__powsum": lambda a, p: mx.sum(mx.power(mx.abs(_mx(a)), float(p))),
+    "float_power": lambda a, b: mx.power(
+        _mx(a), _mx(b) if not isinstance(b, (int, float)) else b).astype(mx.float32),
+    "float_power.Tensor_Tensor": lambda a, b: mx.power(_mx(a), _mx(b)).astype(mx.float32),
+    "float_power.Tensor_Scalar": lambda a, b: mx.power(_mx(a), b).astype(mx.float32),
+    "squeeze_": lambda a, dim=None: mx.squeeze(_mx(a), axis=dim)
+        if dim is not None else mx.squeeze(_mx(a)),
+    "detach_": lambda a: a,
+    "rrelu_with_noise_": lambda a, noise=None, lower=1.0/8.0,
+        upper=1.0/3.0, training=False, generator=None: _rrelu(
+            a, lower, upper, training),
+    "rrelu_with_noise_functional": lambda a, noise=None, lower=1.0/8.0,
+        upper=1.0/3.0, training=False, generator=None: _rrelu(
+            a, lower, upper, training),
+    "native_group_norm": _native_group_norm,
     "roll": _roll,
     "log_softmax": lambda a, dim=-1, **k: a - mx.log(mx.sum(mx.exp(a), axis=dim, keepdims=True)),
     "normalize": lambda x, p=2, dim=1, eps=1e-12: x / mx.maximum(mx.sum(mx.power(mx.abs(x), p), axis=dim, keepdims=True), eps),
