@@ -25574,12 +25574,15 @@ void InklingMessageGatePreDown::eval_gpu(
 
   std::array<omarchy::ComputeBinding, 4> bindings{
       binding(hv), binding(mv), binding(wv), binding(out)};
-  // Kernel selection, best first: the 64-token tile build streams down_w
-  // once per workgroup instead of once per token; the workgroup-per-token
-  // build still does one norm reduction + one staged bf16 copy per token
-  // instead of R passes over both input rows; the row-per-workgroup build
-  // is the original. MLX_OMARCHY_MG_PREDOWN=row|token|tile pins a variant
-  // for A/B; unset picks the fastest eligible.
+  // Kernel selection. The workgroup-per-token build does one norm
+  // reduction + one staged bf16 copy per token instead of R passes over
+  // both input rows (measured ~2.9x faster than the row build on G13G at
+  // N=511, D=2304, R=64: 0.41s vs 1.20s per 156 calls). The 64-token tile
+  // build streams down_w once per workgroup but packs the same FLOPs into
+  // N/64 workgroups - it measured ~1.4x slower than the token build on
+  // G13G and is kept only behind an explicit pin for re-evaluation on
+  // other parts. MLX_OMARCHY_MG_PREDOWN=row|token|tile pins a variant;
+  // unset picks token when eligible.
   const char* sel_env = omarchy::env_str("MLX_OMARCHY_MG_PREDOWN");
   const std::string sel = sel_env == nullptr ? "" : std::string(sel_env);
   const auto& mg_caps = omarchy::device(s.device.index).capabilities();
@@ -25587,9 +25590,12 @@ void InklingMessageGatePreDown::eval_gpu(
       mg_caps.max_compute_shared_memory_size >= 18944u;
   const bool can_token = R <= 64u && D <= 4096u &&
       mg_caps.max_compute_shared_memory_size >= 20480u;
-  const bool tile_ok = can_tile && (sel.empty() || sel == "tile");
+  const bool can_pair = R <= 64u && D <= 2304u &&
+      mg_caps.max_compute_shared_memory_size >= 20496u;
+  const bool tile_ok = can_tile && sel == "tile";
+  const bool pair_ok = can_pair && sel == "pair";
   const bool token_ok = can_token &&
-      ((sel.empty() && !tile_ok) || sel == "token");
+      ((sel.empty() && !tile_ok && !pair_ok) || sel == "token");
   if (tile_ok) {
     encoder.dispatch_compute(
         omarchy::ComputeKernel::InklingMessageGatePreDownTileBF16,
@@ -25597,6 +25603,14 @@ void InklingMessageGatePreDown::eval_gpu(
         params,
         checked_u32((N + 63u) / 64u, tag, out),
         1u,
+        1u);
+  } else if (pair_ok) {
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingMessageGatePreDownPairBF16,
+        bindings,
+        params,
+        1u,
+        checked_u32((N + 1u) / 2u, tag, out),
         1u);
   } else if (token_ok) {
     encoder.dispatch_compute(

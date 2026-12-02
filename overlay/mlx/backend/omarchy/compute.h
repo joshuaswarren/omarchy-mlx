@@ -1719,6 +1719,12 @@ enum class ComputeKernel : uint16_t {
   // 64x64 K-chunked bf16 GEMM, weights streamed once per workgroup).
   // Appended before Count so earlier ComputeKernel ids stay stable.
   InklingMessageGatePreDownTileBF16,
+  // Workgroup-per-token-pair Inkling-2 MessageGate pre-norm + down_proj
+  // (shaders/inkling_message_gate_pre_down_pair.comp, two 128-lane norm
+  // groups, both normed vectors staged in shared, one down_w stream for
+  // two accumulator chains). Requires R <= 64 and D <= 2304.
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  InklingMessageGatePreDownPairBF16,
   Count,
 };
 
