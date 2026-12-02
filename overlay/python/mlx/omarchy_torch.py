@@ -3487,11 +3487,12 @@ def _upsample(a, out_size, scales, mode, align):
                  for i, s in enumerate(scales)]
     else:
         return _raise("upsample size")
-    have_scales = out_size is None
+    # aten's default overload passes output_size AND scales; a present
+    # scale still sets the source stride (area_pixel_compute_scale).
     if mode == "nearest":
         for i, o in enumerate(sizes):
             n = x.shape[2 + i]
-            s = scales[i] if have_scales else None
+            s = scales[i]
             step = 1.0 / s if s and s > 0 else n / o
             idx = mx.clip(mx.floor(mx.arange(o, dtype=mx.float32) * step)
                           .astype(mx.int32), 0, n - 1)
@@ -3503,7 +3504,7 @@ def _upsample(a, out_size, scales, mode, align):
         x = _interp_axis(x, 2 + i, o,
                          "bicubic" if mode == "bicubic" else "linear",
                          bool(align),
-                         scale=scales[i] if have_scales else None)
+                         scale=scales[i])
     return x
 
 
