@@ -199,7 +199,7 @@ inline bool select_qmm_apple_2x8w2(std::string_view device_name) {
   return device_name.find("G13G") != std::string_view::npos ||
       device_name.find("G13C") != std::string_view::npos ||
       device_name.find("G14C") != std::string_view::npos ||
-      device_name.find("G18G") != std::string_view::npos;
+      device_name.find("G18G") != std::string_view::npos ||
       device_name.find("G17C") != std::string_view::npos;
 }
 
