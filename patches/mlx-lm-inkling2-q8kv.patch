@@ -178,9 +178,9 @@
      expand_shifts = (...,) + (None,) * (x.ndim - axis)
 --- a/mlx_lm/models/inkling2/layers.py
 +++ b/mlx_lm/models/inkling2/layers.py
-@@ -313,6 +313,48 @@
- 
-     def _attention(self, query, key, value, position_bias, sinks, cache) -> mx.array:
+@@ -439,6 +439,48 @@
+         self, query, key, value, position_bias, sinks, cache, relative_states=None
+     ) -> mx.array:
          B, _, L, _ = query.shape
 +        if isinstance(key, (tuple, list)):
 +            S = key[0].shape[2]
@@ -191,7 +191,7 @@
 +                L == 1
 +                and B == 1
 +                and bits == 8
-+                and group_size in (32, 64)
++                and group_size == 64
 +                and query.shape[-1] == 128
 +                and hasattr(mx.fast, "quantized_sdpa_decode")
 +            ):
