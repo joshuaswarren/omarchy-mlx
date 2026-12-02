@@ -1314,7 +1314,7 @@ def _index_fill(a, dim, index, value):
     idx = np.asarray(_mx(index)).reshape(-1)
     hit = mx.zeros(a.shape, mx.bool_)
     for i in idx:
-        hit = hit | (coord == int(i))
+        hit = hit | (coord == int(i) % n)
     v = value.item() if hasattr(value, "shape") else value
     return mx.where(hit, mx.array(v, a.dtype), a)
 
@@ -1326,12 +1326,10 @@ def _index_add(a, dim, index, src, alpha=1):
     a, src = _mx(a), _mx(src)
     dim = dim % a.ndim
     idx = np.asarray(_mx(index)).reshape(-1)
-    n = a.shape[dim]
-    W = np.equal.outer(np.arange(n), idx).astype(np.float64)
-    at = np.array(mx.moveaxis(a, dim, 0)).astype(np.float64)
-    st = np.array(mx.moveaxis(src, dim, 0)).astype(np.float64)
-    add = W @ st.reshape(st.shape[0], -1) * float(alpha)
-    out = at + add.reshape(at.shape)
+    at = np.array(mx.moveaxis(a, dim, 0))
+    st = np.array(mx.moveaxis(src, dim, 0))
+    out = at.astype(np.result_type(at, st, np.float32)).copy()
+    np.add.at(out, idx.astype(np.int64), st * float(alpha))
     out = np.moveaxis(out, 0, dim)
     return mx.array(out).astype(a.dtype)
 
@@ -1366,6 +1364,8 @@ def _reduce_rows(vals, op):
 
 
 def _index_reduce(a, dim, index, src, reduce, include_self=True):
+    if reduce == "sum":
+        return _raise("aten.index_reduce reduce='sum' is not supported")
     # aten.index_reduce: per output position along dim, reduce the src
     # rows whose index lands there; include_self folds a's own row into
     # the reduce, otherwise untouched positions keep self.
@@ -1397,45 +1397,53 @@ def _scatter_reduce(a, dim, index, src, reduce, include_self=True):
     it = np.asarray(mx.moveaxis(index, dim, 0)).astype(np.int64)
     st = np.array(mx.moveaxis(src, dim, 0))
     n = at.shape[0]
-    R = int(np.prod(at.shape[1:])) if at.ndim > 1 else 1
-    af = at.reshape(n, R)
+    # aten permits index/src narrower than self on the non-dim dims; map
+    # each src cell-position to its a column rather than assuming the
+    # extents match.
+    af = at.reshape(n, -1)
     sf = st.reshape(st.shape[0], -1)
     if_ = it.reshape(it.shape[0], -1)
+    if_ = np.where(if_ < 0, if_ + n, if_)
     out = af.copy()
-    inc = 1 if include_self else 0
-    for j in range(n):
-        m_ = if_ == j
-        cnt = m_.sum(0)
-        hit = cnt > 0
-        if reduce == "sum":
-            r = (sf * m_).sum(0)
-        elif reduce == "prod":
-            r = np.where(m_, sf, 1.0).prod(0)
-        elif reduce == "amax":
-            r = np.where(m_, sf, -np.inf).max(0)
-        elif reduce == "amin":
-            r = np.where(m_, sf, np.inf).min(0)
-        elif reduce == "mean":
-            r = np.where(cnt > 0, (sf * m_).sum(0) / np.maximum(cnt, 1),
-                         0.0)
-        else:
-            return _raise(f"scatter_reduce {reduce}")
-        if include_self:
+    cells = (np.ndindex(*st.shape[1:]) if st.ndim > 1 else iter([()]))
+    for cs in cells:
+        csrc = np.ravel_multi_index(cs, st.shape[1:]) if st.ndim > 1 else 0
+        cself = np.ravel_multi_index(cs, at.shape[1:]) if at.ndim > 1 else 0
+        sc = sf[:, csrc]
+        ic = if_[:, csrc]
+        acol = af[:, cself]
+        for j in range(n):
+            m_ = ic == j
+            cnt = int(m_.sum())
+            hit = cnt > 0
+            sv = sc[m_]  # mask before reducing: NaN in an unmatched
+            # src cell must not poison sum/mean
             if reduce == "sum":
-                r = r + af[j]
+                r = sv.sum(0)
             elif reduce == "prod":
-                r = np.where(hit, r * af[j], af[j])
+                r = sv.prod(0)
             elif reduce == "amax":
-                r = np.maximum(np.where(hit, r, -np.inf), af[j])
+                r = sv.max(0) if hit else -np.inf
             elif reduce == "amin":
-                r = np.minimum(np.where(hit, r, np.inf), af[j])
+                r = sv.min(0) if hit else np.inf
             elif reduce == "mean":
-                r = np.where(hit | (inc > 0),
-                             ((sf * m_).sum(0) + af[j] * inc) /
-                             np.maximum(cnt + inc, 1), af[j])
-            out[j] = r
-        else:
-            out[j] = np.where(hit, r, af[j])
+                r = sv.sum(0) / cnt if hit else 0.0
+            else:
+                return _raise(f"scatter_reduce {reduce}")
+            if include_self:
+                if reduce == "sum":
+                    r = r + acol[j]
+                elif reduce == "prod":
+                    r = r * acol[j] if hit else acol[j]
+                elif reduce == "amax":
+                    r = max(r, acol[j]) if hit else acol[j]
+                elif reduce == "amin":
+                    r = min(r, acol[j]) if hit else acol[j]
+                elif reduce == "mean":
+                    r = (sv.sum(0) + acol[j]) / (cnt + 1) if hit                         else acol[j]
+                out[j, cself] = r
+            elif hit:
+                out[j, cself] = r
     out = np.moveaxis(out.reshape(at.shape), 0, dim)
     return mx.array(out).astype(a.dtype)
 
@@ -1506,16 +1514,25 @@ def _segment_reduce(data, reduce, lengths=None, offsets=None, axis=0,
     else:
         o = np.asarray(_mx(offsets)).reshape(-1).astype(int)
         offs = np.stack([o[:-1], o[1:]], 1)
+    op = {"max": "amax", "min": "amin"}.get(reduce, reduce)
+    default_init = {"sum": 0.0, "prod": 1.0, "amax": -np.inf,
+                    "amin": np.inf, "mean": np.nan}[op]
+    init = float(initial) if initial is not None else default_init
+    fold = initial is not None  # explicit initial folds into every segment
     outs = []
     for s_, e_ in offs:
         seg = d[s_:e_]
         if seg.shape[0] == 0:
-            outs.append(np.full(d.shape[1:],
-                                float(initial) if initial is not None
-                                else 0.0))
+            outs.append(np.full(d.shape[1:], init))
+        elif op == "mean" and fold:
+            # initial is an accumulator seed: (init + sum) / k
+            outs.append((seg.sum(0) + init) / seg.shape[0])
+        elif fold:
+            outs.append(_reduce_rows(
+                np.concatenate([seg, np.full((1,) + d.shape[1:], init)]),
+                op))
         else:
-            outs.append(_reduce_rows(seg, {
-                "max": "amax", "min": "amin"}.get(reduce, reduce)))
+            outs.append(_reduce_rows(seg, op))
     return mx.array(np.stack(outs)).astype(_mx(data).dtype)
 
 

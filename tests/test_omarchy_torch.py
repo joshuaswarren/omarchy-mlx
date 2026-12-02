@@ -3541,6 +3541,48 @@ class TestHistogramFamily(unittest.TestCase):
               torch.ops.aten.segment_reduce(seg, "amax",
                                             lengths=torch.tensor([0, 5]),
                                             initial=-9.0))
+        # w98: initial folds into EVERY segment's reduction (mean divides
+        # by the real count, not count+1); the empty-segment default is
+        # op-specific (sum 0, prod 1, amax -inf, amin +inf, mean NaN)
+        close(ATEN_TABLE["segment_reduce"](seg, "mean",
+                                         lengths=torch.tensor([2, 3]),
+                                         initial=10.0),
+              torch.ops.aten.segment_reduce(seg, "mean",
+                                            lengths=torch.tensor([2, 3]),
+                                            initial=10.0))
+        close(ATEN_TABLE["segment_reduce"](seg, "prod",
+                                         lengths=torch.tensor([2, 3]),
+                                         initial=2.0),
+              torch.ops.aten.segment_reduce(seg, "prod",
+                                            lengths=torch.tensor([2, 3]),
+                                            initial=2.0))
+        for r in ("sum", "prod", "amax", "amin", "mean"):
+            got = torch.from_numpy(np.array(
+                ATEN_TABLE["segment_reduce"](seg, r,
+                                             lengths=torch.tensor([0, 5]),
+                                             unsafe=True)))
+            ref = torch.ops.aten.segment_reduce(
+                seg, r, lengths=torch.tensor([0, 5]), unsafe=True)
+            self.assertTrue(torch.allclose(got, ref, equal_nan=True),
+                            (r, got, ref))
+        # w98: index_fill wraps negative indices
+        close(ATEN_TABLE["index_fill"](a, 0, torch.tensor([-1]), 9.0),
+              torch.ops.aten.index_fill(a, 0, torch.tensor([-1]), 9.0))
+        # w98: scatter_reduce — narrower index/src on non-dim dims, and a
+        # NaN in an unmatched src cell must not poison sum/mean
+        b4 = torch.zeros(3, 4)
+        i4 = torch.zeros(3, 2, dtype=torch.int64)
+        s4 = torch.ones(3, 2)
+        close(ATEN_TABLE["scatter_reduce"](b4, 1, i4, s4, "sum"),
+              torch.ops.aten.scatter_reduce(b4, 1, i4, s4, "sum"))
+        s4n = torch.tensor([[float("nan"), 1.0], [1.0, 1.0], [1.0, 1.0]])
+        i4n = torch.tensor([[0, 0], [0, 0], [0, 0]])
+        for r in ("mean", "sum", "amax", "amin"):
+            got = torch.from_numpy(np.array(
+                ATEN_TABLE["scatter_reduce"](b4, 1, i4n, s4n, r)))
+            ref = torch.ops.aten.scatter_reduce(b4, 1, i4n, s4n, r)
+            self.assertTrue(torch.allclose(got, ref, equal_nan=True),
+                            (r, got, ref))
 
 
     def test_elementwise_completeness_parity(self):
