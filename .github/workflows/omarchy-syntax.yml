@@ -334,4 +334,5 @@ jobs:
           if grep -q 'Skipping:' .work/reduce-row.out; then
             exit 1
           fi
+          grep -Eq 'assertions: *[1-9][0-9]* \| *[1-9][0-9]* passed \| 0 failed' .work/reduce-row.out
           grep -Eq 'test cases: *8 \| *8 passed \| 0 failed' .work/reduce-row.out
