@@ -152,6 +152,114 @@ def _ln_backward(gout, x, normalized_shape, mean, rstd, weight, bias, output_mas
 
 
 
+def _pool_windows(x, k, s, p, d, ceil_mode, name, pad_val=0.0,
+                  out_override=None):
+    """Shared windowing for aten pools. Returns a strided view of shape
+    batch_dims + out_dims + k. x is padded left by `p` with pad_val and
+    right by `p` plus enough room for ceil-mode windows to read inside
+    the padded array (the extra cells are torch's clipped pad cells).
+    out_override forces the output count — a denominator pool must use
+    the value pool's count, not its own clip rule."""
+    def dimv(v, default):
+        if v is None or (not isinstance(v, int) and tuple(v) == ()):
+            v = default
+        if isinstance(v, int):
+            v = (v,)
+        v = tuple(v)
+        if len(v) != n:
+            return _raise(f"{name}: pool params must have {n} dims")
+        return v
+    k = tuple(k) if not isinstance(k, int) else (k,)
+    n = len(k)
+    s, p, d = dimv(s, k), dimv(p, (0,) * n), dimv(d, (1,) * n)
+    x = _mx(x)
+    if x.ndim != n + 2 and x.ndim != n + 1:
+        return _raise(f"{name}: expected {n}-D spatial input")
+    for i in range(n):
+        if k[i] <= 0 or s[i] <= 0 or d[i] <= 0 or p[i] < 0:
+            return _raise(f"{name}: invalid pool params")
+        if 2 * p[i] > k[i]:
+            return _raise(f"{name}: padding must be at most half of kernel")
+    nb = x.ndim - n
+    out, extra = [], []
+    for i in range(n):
+        ins, ext = x.shape[nb + i], d[i] * (k[i] - 1) + 1
+        raw = (ins + 2 * p[i] - ext) / s[i] + 1
+        o = int(np.ceil(raw)) if ceil_mode else int(np.floor(raw))
+        if o <= 0 or (ceil_mode and (o - 1) * s[i] >= ins + p[i]):
+            if o <= 0:
+                return _raise(f"{name}: output size too small")
+            o -= 1
+        out.append(o)
+        extra.append(max(0, (o - 1) * s[i] + ext - (ins + 2 * p[i])))
+    if out_override is not None:
+        out = list(out_override)
+        extra = [max(0, (o - 1) * s[i] + d[i] * (k[i] - 1) + 1
+                     - (x.shape[nb + i] + 2 * p[i]))
+                 for i, o in enumerate(out)]
+    ps = list(x.shape[:nb]) + [x.shape[nb + i] + 2 * p[i] + extra[i]
+                               for i in range(n)]
+    xp = mx.pad(x, [(0, 0)] * nb +
+                [(p[i], p[i] + extra[i]) for i in range(n)],
+                constant_values=pad_val).reshape(-1)
+    cst = [1] * len(ps)
+    for i in range(len(ps) - 2, -1, -1):
+        cst[i] = cst[i + 1] * ps[i + 1]
+    shape = list(x.shape[:nb]) + out + list(k)
+    strides = ([cst[i] for i in range(nb)] +
+               [s[i] * cst[nb + i] for i in range(n)] +
+               [d[i] * cst[nb + i] for i in range(n)])
+    return mx.as_strided(xp, shape, strides, 0)
+
+
+def _avg_pool(x, k, s, p, ceil_mode, count_include_pad, divisor_override,
+              name):
+    x = _mx(x)
+    n = len(tuple(k))
+    p = tuple(p) if not isinstance(p, int) else (p,)
+    w = _pool_windows(x, k, s, p, (1,) * n, ceil_mode, name)
+    axes = tuple(range(w.ndim - n, w.ndim))
+    sums = mx.sum(w, axis=axes)
+    if divisor_override is not None:
+        return sums / float(divisor_override)
+    if count_include_pad:
+        # divisor = window cells inside the PADDED array: pool an array
+        # that is 1 across the whole padded extent (pad cells are
+        # in-bounds); the right-extra clip cells stay 0. The window
+        # count is the value pool's — its ceil clip rule differs from a
+        # p=0 pool's ((o-1)*s >= ins+p vs >= ins+2p).
+        nb = x.ndim - n
+        o = mx.ones(list(x.shape[:nb]) +
+                    [x.shape[nb + i] + 2 * p[i] for i in range(n)],
+                    x.dtype)
+        ow = _pool_windows(o, k, s, (0,) * n, (1,) * n, ceil_mode, name,
+                           out_override=w.shape[w.ndim - 2 * n:w.ndim - n])
+    else:
+        o = mx.ones(x.shape, x.dtype)
+        ow = _pool_windows(o, k, s, p, (1,) * n, ceil_mode, name)
+    return sums / mx.sum(ow, axis=axes)
+
+
+def _max_pool_idx(x, k, s, p, d, ceil_mode, name):
+    """max_pool with torch's flat input index. The values view is padded
+    with -inf so pad cells never win; the index view is padded with -1
+    and gathers the flat input position at the argmax offset."""
+    x = _mx(x)
+    n = len(tuple(k))
+    w = _pool_windows(x, k, s, p, d, ceil_mode, name,
+                      pad_val=float("-inf"))
+    n_sp = x.shape[x.ndim - n:]
+    iw = _pool_windows(
+        mx.broadcast_to(
+            mx.arange(int(np.prod(n_sp))).reshape(n_sp), x.shape),
+        k, s, p, d, ceil_mode, name, pad_val=-1)
+    flat_w = w.reshape(w.shape[:-n] + (-1,))
+    flat_i = iw.reshape(iw.shape[:-n] + (-1,))
+    am = mx.argmax(flat_w, axis=-1)
+    vals = mx.take_along_axis(flat_w, mx.expand_dims(am, -1), axis=-1)
+    inds = mx.take_along_axis(flat_i, mx.expand_dims(am, -1), axis=-1)
+    return vals[..., 0], inds[..., 0]
+
 def _unfold(x, dim, size, step):
     """aten.unfold: gather size-window slices along dim at `step` intervals;
     the aten view replaces dim d with n_windows and appends size last:
@@ -2684,6 +2792,31 @@ _FUNC_SPECS = {
     "_to_copy": lambda a, **k_: a, "size": lambda a, d=None: a.shape[d] if d is not None else a.shape,
     "native_layer_norm": _ln_native,
     "native_layer_norm_backward": _ln_backward,
+    # PT-AL-v: pool family — strided windows over a padded input.
+    "avg_pool1d": lambda a, k, s=None, p=None, ceil_mode=False,
+        count_include_pad=True: _avg_pool(
+            a, k, s, p, ceil_mode, count_include_pad, None,
+            "aten.avg_pool1d"),
+    "avg_pool2d": lambda a, k, s=None, p=None, ceil_mode=False,
+        count_include_pad=True, divisor_override=None: _avg_pool(
+            a, k, s, p, ceil_mode, count_include_pad, divisor_override,
+            "aten.avg_pool2d"),
+    "avg_pool3d": lambda a, k, s=None, p=None, ceil_mode=False,
+        count_include_pad=True, divisor_override=None: _avg_pool(
+            a, k, s, p, ceil_mode, count_include_pad, divisor_override,
+            "aten.avg_pool3d"),
+    "max_pool1d": lambda a, k, s=None, p=None, d=None, ceil_mode=False:
+        _max_pool_idx(a, k, s, p, d, ceil_mode, "aten.max_pool1d")[0],
+    "max_pool2d": lambda a, k, s=None, p=None, d=None, ceil_mode=False:
+        _max_pool_idx(a, k, s, p, d, ceil_mode, "aten.max_pool2d")[0],
+    "max_pool3d": lambda a, k, s=None, p=None, d=None, ceil_mode=False:
+        _max_pool_idx(a, k, s, p, d, ceil_mode, "aten.max_pool3d")[0],
+    "max_pool2d_with_indices": lambda a, k, s=None, p=None, d=None,
+        ceil_mode=False: _max_pool_idx(a, k, s, p, d, ceil_mode,
+                                       "aten.max_pool2d_with_indices"),
+    "max_pool3d_with_indices": lambda a, k, s=None, p=None, d=None,
+        ceil_mode=False: _max_pool_idx(a, k, s, p, d, ceil_mode,
+                                       "aten.max_pool3d_with_indices"),
     "unfold": _unfold,
     "fold": _fold,
     "dropout": lambda a, p=0.5, training=False, *k: a,
