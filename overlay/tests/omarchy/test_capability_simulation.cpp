@@ -1397,11 +1397,12 @@ TEST_CASE("split-p2 dynamic fold matches the composed route per profile") {
   }
 }
 
-// The W8A8 int8 routes stage tiles in shared memory above the 16 KiB Vulkan
-// minimum: direct f32 coopmat 31,232 B, gather f32 coopmat 31,360 B, gather
-// 16x16x16 s8 coopmat 18,560 B, fused RHT quantizer 17,408 B. A profile that
-// reports less must not get those pipelines; the RHT quantizer has no other
-// route, so it refuses.
+// The int8 routes stage tiles in shared memory above the 16 KiB Vulkan
+// minimum: f32 coopmat 32,768 B, direct f32 coopmat 31,232 B, f32 FMA
+// 19,584 B, gather f32 coopmat 31,360 B, gather 16x16x16 s8 coopmat
+// 18,560 B, fused RHT quantizer 17,408 B. A profile that reports less must
+// not get those pipelines; the RHT quantizer has no other route, so it
+// refuses.
 TEST_CASE("w8a8 int8 routes follow the shared-memory gate") {
   if (!compute_available()) {
     return;
@@ -1430,9 +1431,16 @@ TEST_CASE("w8a8 int8 routes follow the shared-memory gate") {
   const int64_t dense_kernel = last_kernel();
   std::cout << "[capsim w8a8] profile=" << g_profile << " smem=" << smem
             << " dense=" << dense_kernel;
-  if (smem < 31232u) {
-    CHECK(dense_kernel !=
-          static_cast<int64_t>(omarchy::ComputeKernel::Int8MatmulF32CoopDirectOp));
+  struct Gate {
+    uint32_t bytes;
+    omarchy::ComputeKernel kernel;
+  };
+  for (const Gate& g : {Gate{31232u, omarchy::ComputeKernel::Int8MatmulF32CoopDirectOp},
+                        Gate{32768u, omarchy::ComputeKernel::Int8MatmulF32CoopOp},
+                        Gate{19584u, omarchy::ComputeKernel::Int8MatmulF32FmaOp}}) {
+    if (smem < g.bytes) {
+      CHECK(dense_kernel != static_cast<int64_t>(g.kernel));
+    }
   }
 
   array gathered = fast::gather_int8_matmul(
