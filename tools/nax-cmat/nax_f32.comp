@@ -7,23 +7,29 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_KHR_memory_scope_semantics : require
 
+#ifndef KT
+#define KT 1
+#endif
+
 layout(local_size_x = 32) in;
-layout(set = 0, binding = 0, std430) readonly buffer A { float32_t a[256]; };
-layout(set = 0, binding = 1, std430) readonly buffer B { float32_t b[256]; };
+layout(set = 0, binding = 0, std430) readonly buffer A { float32_t a[KT * 256]; };
+layout(set = 0, binding = 1, std430) readonly buffer B { float32_t b[KT * 256]; };
 layout(set = 0, binding = 2, std430) writeonly buffer C { float32_t c[256]; };
-shared float32_t sa[256];
-shared float32_t sb[256];
+shared float32_t sa[KT * 256];
+shared float32_t sb[KT * 256];
 
 void main() {
    uint li = gl_LocalInvocationIndex;
-   for (uint i = li; i < 256; i += 32) { sa[i] = a[i]; sb[i] = b[i]; }
+   for (uint i = li; i < KT * 256; i += 32) { sa[i] = a[i]; sb[i] = b[i]; }
    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
    coopmat<float32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
    coopmat<float32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
    coopmat<float32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC =
       coopmat<float32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
-   coopMatLoad(mA, sa, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
-   coopMatLoad(mB, sb, 0, 16, gl_CooperativeMatrixLayoutColumnMajor);
-   mC = coopMatMulAdd(mA, mB, mC);
+   for (uint kt = 0u; kt < uint(KT); ++kt) {
+      coopMatLoad(mA, sa, kt * 16u, 16u * KT, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(mB, sb, kt * 16u, 16u * KT, gl_CooperativeMatrixLayoutColumnMajor);
+      mC = coopMatMulAdd(mA, mB, mC);
+   }
    coopMatStore(mC, c, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
 }

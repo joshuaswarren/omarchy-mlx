@@ -23,6 +23,16 @@ On the M5 lab host, from this directory:
 ./run-m5.sh e5m2     # 16x16x16 E5M2 -> F32, exact compare, PASS/FAIL
 ```
 
+Any leg can run K-chained over 4 tiles with a second argument
+(`./run-m5.sh i8 k4`): the same source compiled at `-DKT=4` loops four
+16x16x16 `coopMatMulAdd` accumulations (A row-major 16x64, B col-major
+64x16), proving the accumulator chains across calls — the property the
+real prefill/decode kernels rely on. `_k4` SPIR-Vs are built by
+`run-m5.sh build`; the fp8/e5m2 k4 modules are regenerated from
+`nax_bf16_k4.spv` by `mk-fp8-spv.py` (the same retarget recipe the
+committed e5m2 leg used: Float8EXT caps, `OpTypeFloat 8` + encoding
+operand, ArrayStride 1).
+
 The u8/mixed-sign legs exercise the per-operand signedness select bits
 (f12 for A, f23 for B) and the unsigned-accumulator row. All four come
 from one source, `nax_mix.comp`, compiled with `-DATYPE/-DBTYPE/-DCTYPE`.
@@ -34,6 +44,7 @@ inputs produce identical results either way.
 
 `ICD=/path/to/icd.json ./run-m5.sh i8` side-loads a staged driver build
 without installing it — the same pattern `cmat-counts-m5.sh` used.
+`./run-m5.sh <mode> k4` runs the K-chained variant of the same leg.
 
 ## Expected outcome by driver
 

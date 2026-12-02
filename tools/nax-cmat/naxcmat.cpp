@@ -214,7 +214,7 @@ int main(int argc, char **argv) {
       return 0;
    }
    if (argc != 3) {
-      fprintf(stderr, "usage: %s <shader.spv> <mode> | --props\n", argv[0]);
+      fprintf(stderr, "usage: %s <shader.spv> <mode> [ktiles] | --props\n", argv[0]);
       return 2;
    }
    enum Enc { ENC_S8, ENC_U8, ENC_BF16, ENC_E4M3, ENC_E5M2, ENC_F16, ENC_F32 };
@@ -233,6 +233,11 @@ int main(int argc, char **argv) {
    };
    const Mode *m = nullptr;
    for (auto &x : modes) if (!strcmp(argv[2], x.name)) m = &x;
+   int kt = argc > 3 ? atoi(argv[3]) : 1;
+   if (kt < 1 || kt > 8) {
+      fprintf(stderr, "ktiles must be 1..8 (got %d)\n", kt);
+      return 2;
+   }
    if (!m) {
       fprintf(stderr, "mode must be one of:");
       for (auto &x : modes) fprintf(stderr, " %s", x.name);
@@ -339,7 +344,7 @@ int main(int argc, char **argv) {
 
    VkDeviceSize esz =
       (is_bf16 || is_f16) ? 2 : (m->aenc == ENC_F32 ? 4 : 1);
-   VkDeviceSize ab_bytes = 256 * esz, c_bytes = 256 * 4;
+   VkDeviceSize ab_bytes = 256 * (VkDeviceSize)kt * esz, c_bytes = 256 * 4;
    VkBuffer bufs[3];
    VkDeviceMemory mems[3];
    VkDeviceSize sizes[3] = {ab_bytes, ab_bytes, c_bytes};
@@ -360,20 +365,21 @@ int main(int argc, char **argv) {
    // Deterministic inputs: small ints, exactly representable in every mode.
    // For the 8-bit integer modes the reference runs on the *encoded* bytes,
    // so u8 rows see the wrapped values exactly as the hardware does.
-   std::vector<int> a(256), b(256);
-   for (int i = 0; i < 256; i++) {
+   const int ab_elems = 256 * kt, kdim = 16 * kt;
+   std::vector<int> a(ab_elems), b(ab_elems);
+   for (int i = 0; i < ab_elems; i++) {
       a[i] = ((i * 7 + 3) % 11) - 5;
       b[i] = ((i * 5 + 1) % 13) - 6;
    }
-   uint8_t ea8[256], eb8[256];
+   std::vector<uint8_t> ea8(ab_elems), eb8(ab_elems);
    uint32_t ref_bits[256];
    if (m->c_float) {
       int ref[256];
       for (int row = 0; row < 16; row++)
          for (int col = 0; col < 16; col++) {
             int acc = 0;
-            for (int k = 0; k < 16; k++)
-               acc += a[row * 16 + k] * b[col * 16 + k]; /* B col-major */
+            for (int k = 0; k < kdim; k++)
+               acc += a[row * kdim + k] * b[col * kdim + k]; /* B col-major */
             ref[row * 16 + col] = acc;
          }
       for (int i = 0; i < 256; i++) {
@@ -381,12 +387,12 @@ int main(int argc, char **argv) {
          memcpy(&ref_bits[i], &f, 4);
       }
    } else {
-      for (int i = 0; i < 256; i++) { ea8[i] = (uint8_t)a[i]; eb8[i] = (uint8_t)b[i]; }
+      for (int i = 0; i < ab_elems; i++) { ea8[i] = (uint8_t)a[i]; eb8[i] = (uint8_t)b[i]; }
       for (int row = 0; row < 16; row++)
          for (int col = 0; col < 16; col++) {
             int64_t acc = 0;
-            for (int k = 0; k < 16; k++) {
-               uint8_t xa = ea8[row * 16 + k], xb = eb8[col * 16 + k];
+            for (int k = 0; k < kdim; k++) {
+               uint8_t xa = ea8[row * kdim + k], xb = eb8[col * kdim + k];
                int64_t va = m->aenc == ENC_S8 ? (int64_t)(int8_t)xa : (int64_t)xa;
                int64_t vb = m->benc == ENC_S8 ? (int64_t)(int8_t)xb : (int64_t)xb;
                acc += va * vb;
@@ -400,15 +406,15 @@ int main(int argc, char **argv) {
    vkMapMemory(dev, mems[1], 0, ab_bytes, 0, &pb);
    if (is_fp8) {
       auto enc = m->aenc == ENC_E5M2 ? f32_to_e5m2 : f32_to_e4m3;
-      for (int i = 0; i < 256; i++) { ((uint8_t *)pa)[i] = enc((float)a[i]); ((uint8_t *)pb)[i] = enc((float)b[i]); }
+      for (int i = 0; i < ab_elems; i++) { ((uint8_t *)pa)[i] = enc((float)a[i]); ((uint8_t *)pb)[i] = enc((float)b[i]); }
    } else if (is_bf16) {
-      for (int i = 0; i < 256; i++) { ((uint16_t *)pa)[i] = (uint16_t)bf16_bits(a[i]); ((uint16_t *)pb)[i] = (uint16_t)bf16_bits(b[i]); }
+      for (int i = 0; i < ab_elems; i++) { ((uint16_t *)pa)[i] = (uint16_t)bf16_bits(a[i]); ((uint16_t *)pb)[i] = (uint16_t)bf16_bits(b[i]); }
    } else if (is_f16) {
-      for (int i = 0; i < 256; i++) { ((uint16_t *)pa)[i] = f32_to_f16((float)a[i]); ((uint16_t *)pb)[i] = f32_to_f16((float)b[i]); }
+      for (int i = 0; i < ab_elems; i++) { ((uint16_t *)pa)[i] = f32_to_f16((float)a[i]); ((uint16_t *)pb)[i] = f32_to_f16((float)b[i]); }
    } else if (m->aenc == ENC_F32) {
-      for (int i = 0; i < 256; i++) { float fa = (float)a[i], fb = (float)b[i]; memcpy((char *)pa + i * 4, &fa, 4); memcpy((char *)pb + i * 4, &fb, 4); }
+      for (int i = 0; i < ab_elems; i++) { float fa = (float)a[i], fb = (float)b[i]; memcpy((char *)pa + i * 4, &fa, 4); memcpy((char *)pb + i * 4, &fb, 4); }
    } else {
-      memcpy(pa, ea8, 256); memcpy(pb, eb8, 256);
+      memcpy(pa, ea8.data(), ab_elems); memcpy(pb, eb8.data(), ab_elems);
    }
    vkUnmapMemory(dev, mems[0]);
    vkUnmapMemory(dev, mems[1]);
@@ -524,6 +530,6 @@ int main(int argc, char **argv) {
       printf("FAIL %s: %d/256 elements differ\n", argv[2], bad);
       return 1;
    }
-   printf("PASS %s: 16x16x16 %s bit-exact vs CPU (256/256)\n", argv[2], m->desc);
+   printf("PASS %s: 16x16x%d %s bit-exact vs CPU (256/256)\n", argv[2], kdim, m->desc);
    return 0;
 }

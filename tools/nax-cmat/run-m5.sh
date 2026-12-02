@@ -14,16 +14,20 @@
 #   ./run-m5.sh f32        # run the F32 16x16x16 bit-exact proof
 #   ./run-m5.sh fp8        # run the E4M3 16x16x16 bit-exact proof
 #   ./run-m5.sh e5m2       # run the E5M2 16x16x16 bit-exact proof
+#   ./run-m5.sh i8 k4      # run any proof with K chained over 4 tiles
+#                          # (16x64x16; works for every mode)
 #   ICD=/path/icd.json ./run-m5.sh i8    # side-load a staged ICD
 #
 # nax_fp8.spv and nax_e5m2.spv are committed prebuilt: local glslc (<17)
 # has no GL_EXT_shader_explicit_arithmetic_types_float8; the .comp files
-# are the equivalent sources for reference only.
+# are the equivalent sources for reference only. The k4 fp8 variants are
+# regenerated at build time by mk-fp8-spv.py (bf16 module retargeted to
+# the Float8 component type, same recipe as the committed e5m2 leg).
 set -euo pipefail
 cd "$(dirname "$0")"
 export VK_ICD_FILENAMES=${ICD:-${VK_ICD_FILENAMES:-}}
 
-step=${1:?usage: run-m5.sh build|props|i8|u8|u8u|s8u8|u8s8|bf16|f16|f32|fp8|e5m2}
+step=${1:?usage: run-m5.sh build|props|i8|u8|u8u|s8u8|u8s8|bf16|f16|f32|fp8|e5m2 [k4]}
 case "$step" in
    build)
       glslc --target-env=vulkan1.3 nax_i8.comp -o nax_i8.spv
@@ -34,21 +38,31 @@ case "$step" in
       glslc --target-env=vulkan1.3 -DATYPE=uint8_t -DBTYPE=uint8_t -DCTYPE=uint32_t nax_mix.comp -o nax_u8u.spv
       glslc --target-env=vulkan1.3 -DATYPE=int8_t  -DBTYPE=uint8_t -DCTYPE=int32_t  nax_mix.comp -o nax_s8u8.spv
       glslc --target-env=vulkan1.3 -DATYPE=uint8_t -DBTYPE=int8_t  -DCTYPE=int32_t  nax_mix.comp -o nax_u8s8.spv
+      # K-chained variants: same sources at -DKT=4 (16x64x16).
+      glslc --target-env=vulkan1.3 -DKT=4 nax_i8.comp  -o nax_i8_k4.spv
+      glslc --target-env=vulkan1.3 -DKT=4 nax_bf16.comp -o nax_bf16_k4.spv
+      glslc --target-env=vulkan1.3 -DKT=4 nax_f16.comp  -o nax_f16_k4.spv
+      glslc --target-env=vulkan1.3 -DKT=4 nax_f32.comp  -o nax_f32_k4.spv
+      glslc --target-env=vulkan1.3 -DKT=4 -DATYPE=uint8_t -DBTYPE=uint8_t -DCTYPE=int32_t  nax_mix.comp -o nax_u8_k4.spv
+      glslc --target-env=vulkan1.3 -DKT=4 -DATYPE=uint8_t -DBTYPE=uint8_t -DCTYPE=uint32_t nax_mix.comp -o nax_u8u_k4.spv
+      glslc --target-env=vulkan1.3 -DKT=4 -DATYPE=int8_t  -DBTYPE=uint8_t -DCTYPE=int32_t  nax_mix.comp -o nax_s8u8_k4.spv
+      glslc --target-env=vulkan1.3 -DKT=4 -DATYPE=uint8_t -DBTYPE=int8_t  -DCTYPE=int32_t  nax_mix.comp -o nax_u8s8_k4.spv
+      python3 mk-fp8-spv.py nax_bf16_k4.spv nax_fp8_k4.spv e4m3
+      python3 mk-fp8-spv.py nax_bf16_k4.spv nax_e5m2_k4.spv e5m2
       g++ -O2 -o naxcmat naxcmat.cpp -lvulkan
-      echo "built: nax_i8.spv nax_{bf16,f16,f32}.spv nax_{u8,u8u,s8u8,u8s8}.spv naxcmat (nax_fp8.spv nax_e5m2.spv prebuilt)"
+      echo "built: nax_i8.spv nax_{bf16,f16,f32}.spv nax_{u8,u8u,s8u8,u8s8}.spv + _k4 variants naxcmat (nax_fp8.spv nax_e5m2.spv prebuilt)"
       ;;
    props)
       ./naxcmat --props
       ;;
-   i8)    exec ./naxcmat nax_i8.spv i8 ;;
-   u8)    exec ./naxcmat nax_u8.spv u8 ;;
-   u8u)   exec ./naxcmat nax_u8u.spv u8u ;;
-   s8u8)  exec ./naxcmat nax_s8u8.spv s8u8 ;;
-   u8s8)  exec ./naxcmat nax_u8s8.spv u8s8 ;;
-   bf16)  exec ./naxcmat nax_bf16.spv bf16 ;;
-   f16)   exec ./naxcmat nax_f16.spv f16 ;;
-   f32)   exec ./naxcmat nax_f32.spv f32 ;;
-   fp8)   exec ./naxcmat nax_fp8.spv fp8 ;;
-   e5m2)  exec ./naxcmat nax_e5m2.spv e5m2 ;;
+   i8|u8|u8u|s8u8|u8s8|bf16|f16|f32|fp8|e5m2)
+      kt=${2:-1}
+      kt=${kt#k}
+      if [ "$kt" = "1" ]; then
+         exec ./naxcmat nax_${step}.spv "$step" 1
+      else
+         exec ./naxcmat "nax_${step}_k${kt}.spv" "$step" "$kt"
+      fi
+      ;;
    *)     echo "unknown step: $step" >&2; exit 2 ;;
 esac
