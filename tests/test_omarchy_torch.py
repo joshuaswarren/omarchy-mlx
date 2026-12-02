@@ -3440,6 +3440,108 @@ class TestHistogramFamily(unittest.TestCase):
         # view_as_real defers on real input
         self.assertRaises(NotImplementedError, got, "view_as_real", mxv)
 
+    def test_index_scatter_extras_parity(self):
+        """PT-AL-ag: index_copy/fill/add/put, index_reduce and
+        scatter_reduce across all five reduces + include_self, the
+        scatter_into-position ops (diagonal/select/slice), and
+        segment_reduce over lengths and offsets."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(0)
+
+        def close(got, want, tol=2e-5):
+            g = torch.from_numpy(np.array(got))
+            self.assertTrue(
+                torch.allclose(g.float(), want.float(), atol=tol),
+                (got, want))
+
+        a = torch.zeros(3, 4)
+        idx = torch.tensor([0, 2, 1])
+        src = torch.ones(3, 4) * 2
+        close(ATEN_TABLE["index_copy"](a, 0, idx, src),
+              torch.ops.aten.index_copy(a, 0, idx, src))
+        close(ATEN_TABLE["index_copy"](a, 1, torch.tensor([1, 3]),
+                                     torch.ones(3, 2)),
+              torch.ops.aten.index_copy(a, 1, torch.tensor([1, 3]),
+                                        torch.ones(3, 2)))
+        close(ATEN_TABLE["index_fill"](a, 0, idx, 7.0),
+              torch.ops.aten.index_fill(a, 0, idx, 7.0))
+        close(ATEN_TABLE["index_fill"](a, 0, idx, torch.tensor(3.0)),
+              torch.ops.aten.index_fill.int_Tensor(a, 0, idx,
+                                                   torch.tensor(3.0)))
+        dup = torch.tensor([0, 1, 0])
+        close(ATEN_TABLE["index_add"](a, 0, dup, src),
+              torch.ops.aten.index_add(a, 0, dup, src))
+        close(ATEN_TABLE["index_add"](a, 0, idx, src, alpha=0.5),
+              torch.ops.aten.index_add(a, 0, idx, src, alpha=0.5))
+        x = torch.zeros(2, 3)
+        ip = (torch.tensor([0, 0]), torch.tensor([0, 2]))
+        close(ATEN_TABLE["index_put"](x, ip, torch.tensor([5.0, 6.0])),
+              torch.ops.aten.index_put(x, ip, torch.tensor([5.0, 6.0])))
+        ip2 = (torch.tensor([0, 0]), torch.tensor([0, 0]))
+        close(ATEN_TABLE["index_put"](x, ip2, torch.tensor([5.0, 6.0]),
+                                    True),
+              torch.ops.aten.index_put(x, ip2, torch.tensor([5.0, 6.0]),
+                                       True))
+        a2 = torch.zeros(4)
+        i2, s2 = torch.tensor([0, 0, 1]), torch.tensor([1.0, 2.0, 3.0])
+        for r in ("amax", "amin", "mean", "prod"):
+            close(ATEN_TABLE["index_reduce"](a2, 0, i2, s2, r),
+                  torch.ops.aten.index_reduce(a2, 0, i2, s2, r))
+        close(ATEN_TABLE["index_reduce"](a2 + 2, 0, i2, s2, "amax", False),
+              torch.ops.aten.index_reduce(a2 + 2, 0, i2, s2, "amax",
+                                          include_self=False))
+        b2 = torch.zeros(3, 4)
+        i3b = torch.tensor([0, 0, 2])
+        s3b = torch.arange(12.0).reshape(3, 4) + 1
+        close(ATEN_TABLE["index_reduce"](b2, 0, i3b, s3b, "amax"),
+              torch.ops.aten.index_reduce(b2, 0, i3b, s3b, "amax"))
+        a3 = torch.zeros(2, 3)
+        i3 = torch.tensor([[0, 0, 1], [1, 1, 0]])
+        s3 = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+        for r in ("amax", "amin", "mean", "sum", "prod"):
+            close(ATEN_TABLE["scatter_reduce"](a3, 1, i3, s3, r),
+                  torch.ops.aten.scatter_reduce(a3, 1, i3, s3, r))
+            close(ATEN_TABLE["scatter_reduce"](a3, 1, i3, s3, r, False),
+                  torch.ops.aten.scatter_reduce(a3, 1, i3, s3, r,
+                                                include_self=False))
+        d = torch.zeros(3, 3)
+        close(ATEN_TABLE["diagonal_scatter"](d, torch.ones(3)),
+              torch.ops.aten.diagonal_scatter(d, torch.ones(3)))
+        for off in (1, -1):
+            close(ATEN_TABLE["diagonal_scatter"](d, torch.ones(2), off),
+                  torch.ops.aten.diagonal_scatter(d, torch.ones(2), off))
+        close(ATEN_TABLE["select_scatter"](d, torch.ones(3), 1, 0),
+              torch.ops.aten.select_scatter(d, torch.ones(3), 1, 0))
+        close(ATEN_TABLE["slice_scatter"](torch.zeros(4), torch.ones(2),
+                                        0, 1, 3),
+              torch.ops.aten.slice_scatter(torch.zeros(4), torch.ones(2),
+                                           0, 1, 3))
+        close(ATEN_TABLE["slice_scatter"](torch.zeros(3, 4),
+                                        torch.ones(3, 2), 1, 0, 4, 2),
+              torch.ops.aten.slice_scatter(torch.zeros(3, 4),
+                                           torch.ones(3, 2), 1, 0, 4, 2))
+        seg = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0])
+        for r in ("amax", "amin", "mean", "sum", "prod"):
+            close(ATEN_TABLE["segment_reduce"](seg, r,
+                                             lengths=torch.tensor([2, 3])),
+                  torch.ops.aten.segment_reduce(seg, r,
+                                                lengths=torch.tensor([2, 3])))
+        close(ATEN_TABLE["segment_reduce"](seg, "sum",
+                                         offsets=torch.tensor([0, 2, 5])),
+              torch.ops.aten.segment_reduce(seg, "sum",
+                                            offsets=torch.tensor([0, 2, 5])))
+        close(ATEN_TABLE["segment_reduce"](seg, "amax",
+                                         lengths=torch.tensor([0, 5]),
+                                         initial=-9.0),
+              torch.ops.aten.segment_reduce(seg, "amax",
+                                            lengths=torch.tensor([0, 5]),
+                                            initial=-9.0))
+
 
     def test_elementwise_completeness_parity(self):
         """Alias spellings, *_ in-place spellings, and composable ops bound

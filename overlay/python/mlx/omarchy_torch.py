@@ -1291,6 +1291,232 @@ def _masked_scatter(a, mask, source):
     order = mx.cumsum(m.astype(mx.int32)) - 1
     got = src[mx.maximum(order, 0)]
     return mx.where(m, got, flat).reshape(a.shape)
+def _index_copy(a, dim, index, src):
+    # aten.index_copy: 1-D index along dim, src same shape as a except at
+    # dim where it is len(index). put_along_axis (last-wins) matches
+    # torch's row-major write order for duplicate indices.
+    a, src = _mx(a), _mx(src)
+    dim = dim % a.ndim
+    idx = _mx(index).astype(mx.int32)
+    shape = [1] * dim + [idx.shape[0]] + [1] * (a.ndim - dim - 1)
+    full = mx.broadcast_to(idx.reshape(shape), src.shape)
+    return mx.put_along_axis(a, full, src.astype(a.dtype), axis=dim)
+
+
+def _index_fill(a, dim, index, value):
+    # aten.index_fill: positions along dim listed in index get `value`
+    # (a Scalar on the int_Scalar overload, a 0-d Tensor on int_Tensor).
+    a = _mx(a)
+    dim = dim % a.ndim
+    n = a.shape[dim]
+    coord = mx.arange(n).reshape(
+        [1] * dim + [n] + [1] * (a.ndim - dim - 1))
+    idx = np.asarray(_mx(index)).reshape(-1)
+    hit = mx.zeros(a.shape, mx.bool_)
+    for i in idx:
+        hit = hit | (coord == int(i))
+    v = value.item() if hasattr(value, "shape") else value
+    return mx.where(hit, mx.array(v, a.dtype), a)
+
+
+def _index_add(a, dim, index, src, alpha=1):
+    # aten.index_add: accumulate src rows into indexed rows — a one-hot
+    # (n_out x n_src) @ src reduction handles duplicate indices in one
+    # matmul instead of a serial scatter loop.
+    a, src = _mx(a), _mx(src)
+    dim = dim % a.ndim
+    idx = np.asarray(_mx(index)).reshape(-1)
+    n = a.shape[dim]
+    W = np.equal.outer(np.arange(n), idx).astype(np.float64)
+    at = np.array(mx.moveaxis(a, dim, 0)).astype(np.float64)
+    st = np.array(mx.moveaxis(src, dim, 0)).astype(np.float64)
+    add = W @ st.reshape(st.shape[0], -1) * float(alpha)
+    out = at + add.reshape(at.shape)
+    out = np.moveaxis(out, 0, dim)
+    return mx.array(out).astype(a.dtype)
+
+
+def _index_put(a, indices, values, accumulate=False):
+    # aten.index_put: indices is a tuple of index tensors (advanced
+    # indexing). Flat assignment in numpy keeps the last-wins order for
+    # duplicates; accumulate=True is np.add.at.
+    an = np.asarray(_mx(a)).copy()
+    idx = tuple(np.asarray(_mx(i)) for i in indices)
+    vals = np.asarray(_mx(values))
+    if accumulate:
+        np.add.at(an, idx, vals.astype(an.dtype, copy=False))
+    else:
+        an[idx] = vals.astype(an.dtype, copy=False)
+    return mx.array(an)
+
+
+def _reduce_rows(vals, op):
+    # vals (k, rest...) reduced over axis 0 by the named reduce.
+    if op == "amax":
+        return vals.max(0)
+    if op == "amin":
+        return vals.min(0)
+    if op == "mean":
+        return vals.mean(0)
+    if op == "sum":
+        return vals.sum(0)
+    if op == "prod":
+        return vals.prod(0)
+    return _raise(f"index_reduce {op}")
+
+
+def _index_reduce(a, dim, index, src, reduce, include_self=True):
+    # aten.index_reduce: per output position along dim, reduce the src
+    # rows whose index lands there; include_self folds a's own row into
+    # the reduce, otherwise untouched positions keep self.
+    a, src = _mx(a), _mx(src)
+    dim = dim % a.ndim
+    idx = np.asarray(_mx(index)).reshape(-1)
+    n = a.shape[dim]
+    W = np.equal.outer(np.arange(n), idx)
+    at = np.array(mx.moveaxis(a, dim, 0))
+    st = np.array(mx.moveaxis(src, dim, 0))
+    out = at.copy()
+    for j in range(n):
+        hits = st[W[j]]
+        if include_self:
+            hits = np.concatenate([at[j:j + 1], hits])
+        if hits.shape[0]:
+            out[j] = _reduce_rows(hits, reduce)
+    out = np.moveaxis(out, 0, dim)
+    return mx.array(out).astype(a.dtype)
+
+
+def _scatter_reduce(a, dim, index, src, reduce, include_self=True):
+    # aten.scatter_reduce: index has src's shape; each destination cell
+    # along dim groups src cells whose index equals it, reduced per cell
+    # in the remaining dims — dim-first flattening + a column loop.
+    a, index, src = _mx(a), _mx(index), _mx(src)
+    dim = dim % a.ndim
+    at = np.array(mx.moveaxis(a, dim, 0))
+    it = np.asarray(mx.moveaxis(index, dim, 0)).astype(np.int64)
+    st = np.array(mx.moveaxis(src, dim, 0))
+    n = at.shape[0]
+    R = int(np.prod(at.shape[1:])) if at.ndim > 1 else 1
+    af = at.reshape(n, R)
+    sf = st.reshape(st.shape[0], -1)
+    if_ = it.reshape(it.shape[0], -1)
+    out = af.copy()
+    inc = 1 if include_self else 0
+    for j in range(n):
+        m_ = if_ == j
+        cnt = m_.sum(0)
+        hit = cnt > 0
+        if reduce == "sum":
+            r = (sf * m_).sum(0)
+        elif reduce == "prod":
+            r = np.where(m_, sf, 1.0).prod(0)
+        elif reduce == "amax":
+            r = np.where(m_, sf, -np.inf).max(0)
+        elif reduce == "amin":
+            r = np.where(m_, sf, np.inf).min(0)
+        elif reduce == "mean":
+            r = np.where(cnt > 0, (sf * m_).sum(0) / np.maximum(cnt, 1),
+                         0.0)
+        else:
+            return _raise(f"scatter_reduce {reduce}")
+        if include_self:
+            if reduce == "sum":
+                r = r + af[j]
+            elif reduce == "prod":
+                r = np.where(hit, r * af[j], af[j])
+            elif reduce == "amax":
+                r = np.maximum(np.where(hit, r, -np.inf), af[j])
+            elif reduce == "amin":
+                r = np.minimum(np.where(hit, r, np.inf), af[j])
+            elif reduce == "mean":
+                r = np.where(hit | (inc > 0),
+                             ((sf * m_).sum(0) + af[j] * inc) /
+                             np.maximum(cnt + inc, 1), af[j])
+            out[j] = r
+        else:
+            out[j] = np.where(hit, r, af[j])
+    out = np.moveaxis(out.reshape(at.shape), 0, dim)
+    return mx.array(out).astype(a.dtype)
+
+
+def _diagonal_scatter(a, src, offset=0, dim1=0, dim2=1):
+    # aten.diagonal_scatter: write src into the (offset) diagonal of the
+    # (dim1, dim2) plane — src layout is a's dims minus dim1 with the
+    # diagonal as its last dim.
+    an = np.asarray(_mx(a)).copy()
+    s = np.asarray(_mx(src))
+    nd = an.ndim
+    d1, d2 = dim1 % nd, dim2 % nd
+    n1, n2 = an.shape[d1], an.shape[d2]
+    if offset >= 0:
+        c1 = np.arange(min(n1, n2 - offset))
+        c2 = c1 + offset
+    else:
+        c2 = np.arange(min(n2, n1 + offset))
+        c1 = c2 - offset
+    other = [d for d in range(nd) if d not in (d1, d2)]
+    for pos in np.ndindex(*[an.shape[d] for d in other], len(c1)):
+        tgt = list(pos[:len(other)])
+        it = iter(tgt)
+        full = []
+        for d in range(nd):
+            if d == d1:
+                full.append(c1[pos[-1]])
+            elif d == d2:
+                full.append(c2[pos[-1]])
+            else:
+                full.append(next(it))
+        an[tuple(full)] = s[pos]
+    return mx.array(an)
+
+
+def _select_scatter(a, src, dim, index):
+    # aten.select_scatter: write src (a's shape minus dim) into the slice
+    # at index along dim.
+    an = np.asarray(_mx(a)).copy()
+    sl = [slice(None)] * an.ndim
+    sl[dim % an.ndim] = int(index)
+    an[tuple(sl)] = np.asarray(_mx(src)).astype(an.dtype, copy=False)
+    return mx.array(an)
+
+
+def _slice_scatter(a, src, dim=0, start=None, end=None, step=1):
+    # aten.slice_scatter: write src into the dim-slice [start:end:step].
+    an = np.asarray(_mx(a)).copy()
+    d = dim % an.ndim
+    st = 0 if start is None else int(start)
+    en = an.shape[d] if end is None else int(end)
+    sl = [slice(None)] * an.ndim
+    sl[d] = slice(st, en, int(step))
+    an[tuple(sl)] = np.asarray(_mx(src)).astype(an.dtype, copy=False)
+    return mx.array(an)
+
+
+def _segment_reduce(data, reduce, lengths=None, offsets=None, axis=0,
+                    initial=None, unsafe=False):
+    # aten.segment_reduce: per-segment reduction along axis; segments are
+    # given as lengths or (start, end) offset pairs; empty segments take
+    # `initial`.
+    d = np.asarray(mx.moveaxis(_mx(data), axis, 0))
+    if lengths is not None:
+        lens = np.asarray(_mx(lengths)).reshape(-1).astype(int)
+        bounds = np.concatenate([[0], np.cumsum(lens)])
+        offs = np.stack([bounds[:-1], bounds[1:]], 1)
+    else:
+        o = np.asarray(_mx(offsets)).reshape(-1).astype(int)
+        offs = np.stack([o[:-1], o[1:]], 1)
+    outs = []
+    for s_, e_ in offs:
+        seg = d[s_:e_]
+        if seg.shape[0] == 0:
+            outs.append(np.full(d.shape[1:],
+                                float(initial) if initial is not None
+                                else 0.0))
+        else:
+            outs.append(_reduce_rows(seg, {
+                "max": "amax", "min": "amin"}.get(reduce, reduce)))
+    return mx.array(np.stack(outs)).astype(_mx(data).dtype)
 
 
 def _take(a, index):
@@ -3763,6 +3989,17 @@ _FUNC_SPECS = {
     "argmin": lambda a, dim=None, keepdim=False: mx.argmin(a, axis=dim, keepdims=keepdim),
     "take": lambda a, i, dim=None: mx.take(a, _int_index(i, "aten.take"), axis=dim),
     "index_select": lambda a, dim, i: mx.take(a, _int_index(i, "aten.index_select"), axis=dim),
+    # index/scatter extras (PT-AL-ag)
+    "index_copy": _index_copy, "index_copy_": _index_copy,
+    "index_fill": _index_fill, "index_fill_": _index_fill,
+    "index_add": _index_add, "index_add_": _index_add,
+    "index_put": _index_put, "index_put_": _index_put,
+    "index_reduce": _index_reduce, "index_reduce_": _index_reduce,
+    "scatter_reduce": _scatter_reduce, "scatter_reduce_": _scatter_reduce,
+    "diagonal_scatter": _diagonal_scatter,
+    "select_scatter": _select_scatter,
+    "slice_scatter": _slice_scatter,
+    "segment_reduce": _segment_reduce,
     "gather": lambda a, dim, i: mx.take_along_axis(a, _int_index(i, "aten.gather"), axis=dim),
     "take_along_dim": lambda a, i, dim: mx.take_along_axis(a, _int_index(i, "aten.take_along_dim"), axis=dim),
     "index": _aten_index,
