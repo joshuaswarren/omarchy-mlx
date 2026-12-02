@@ -3296,6 +3296,22 @@ class TestHistogramFamily(unittest.TestCase):
         from mlx.omarchy_torch import ATEN_TABLE
 
         torch.manual_seed(31)
+    def test_loss_family_parity(self):
+        """PT-AL-r: loss functions — mse/l1/smooth_l1/huber, nll_loss
+        (weight + ignore_index, mean divides by total weight),
+        cross_entropy (hard + soft targets, label_smoothing),
+        binary_cross_entropy (+logits +pos_weight), kl_div (batchmean),
+        hinge/margin/multi_margin, soft_margin, cosine_embedding,
+        triplet_margin (swap), poisson_nll (full), gaussian_nll —
+        parity vs torch."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+        import torch.nn.functional as TF
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(17)
 
         def to_t(v):
             return torch.from_numpy(np.array(v))
@@ -3365,6 +3381,173 @@ class TestHistogramFamily(unittest.TestCase):
         # deferral: unknown norm
         with self.assertRaises(NotImplementedError):
             ATEN_TABLE["fft_hfft"](hm, None, -1, "weird")
+        x = torch.randn(4, 6)
+        y = torch.randn(4, 6)
+        xm, ym = mx.array(x.numpy()), mx.array(y.numpy())
+
+        # elementwise losses across all three reductions
+        for name, fn in (("mse_loss", TF.mse_loss),
+                         ("l1_loss", TF.l1_loss)):
+            for r, code in (("none", 0), ("mean", 1), ("sum", 2)):
+                got = to_t(ATEN_TABLE[name](xm, ym, code))
+                ref = fn(x, y, reduction=r)
+                self.assertTrue(torch.allclose(got, ref, atol=1e-5),
+                                (name, r, got, ref))
+
+        for name, fn, kw in (("smooth_l1_loss", TF.smooth_l1_loss,
+                              {"beta": 0.7}),
+                             ("huber_loss", TF.huber_loss,
+                              {"delta": 1.3})):
+            for r, code in (("none", 0), ("mean", 1), ("sum", 2)):
+                got = to_t(ATEN_TABLE[name](xm, ym, code,
+                                            next(iter(kw.values()))))
+                ref = fn(x, y, reduction=r, **kw)
+                self.assertTrue(torch.allclose(got, ref, atol=1e-5),
+                                (name, r, got, ref))
+
+        # nll_loss: weight + ignore_index, all reductions
+        logits = torch.randn(5, 4)
+        lp = torch.log_softmax(logits, dim=1)
+        lpm = mx.array(lp.numpy())
+        tgt = torch.tensor([0, 3, 1, -100, 2])
+        tm = mx.array(tgt.numpy())
+        wcls = torch.tensor([1.0, 2.0, 0.5, 1.5])
+        wm = mx.array(wcls.numpy())
+        for r, code in (("none", 0), ("mean", 1), ("sum", 2)):
+            got = to_t(ATEN_TABLE["nll_loss"](lpm, tm, wm, code, -100))
+            ref = TF.nll_loss(lp, tgt, weight=wcls, ignore_index=-100,
+                              reduction=r)
+            self.assertTrue(torch.allclose(got, ref, atol=1e-5),
+                            (r, got, ref))
+        # nll_loss_forward returns (loss, total_weight)
+        out, tw = ATEN_TABLE["nll_loss_forward"](lpm, tm, wm, 1, -100)
+        ro, rw = torch.ops.aten.nll_loss_forward(lp, tgt, wcls, 1, -100)
+        self.assertTrue(torch.allclose(to_t(out), ro, atol=1e-5))
+        self.assertTrue(torch.allclose(to_t(tw), rw, atol=1e-5))
+
+        # cross_entropy: hard targets, weight, ignore_index, smoothing
+        for ls in (0.0, 0.2):
+            for r, code in (("none", 0), ("mean", 1), ("sum", 2)):
+                got = to_t(ATEN_TABLE["cross_entropy"](
+                    mx.array(logits.numpy()), tm, wm, code, -100, ls))
+                ref = TF.cross_entropy(logits, tgt, weight=wcls,
+                                       ignore_index=-100, reduction=r,
+                                       label_smoothing=ls)
+                self.assertTrue(torch.allclose(got, ref, atol=1e-5),
+                                (ls, r, got, ref))
+        # soft (probability) targets
+        soft = torch.softmax(torch.randn(5, 4), dim=1)
+        got = to_t(ATEN_TABLE["cross_entropy"](
+            mx.array(logits.numpy()), mx.array(soft.numpy()),
+            None, 1, -100, 0.0))
+        ref = TF.cross_entropy(logits, soft)
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5), (got, ref))
+
+        # binary cross entropy, from-probs and from-logits + pos_weight
+        p = torch.sigmoid(torch.randn(6))
+        tb = torch.rand(6)
+        pm, tbm = mx.array(p.numpy()), mx.array(tb.numpy())
+        for r, code in (("none", 0), ("mean", 1), ("sum", 2)):
+            got = to_t(ATEN_TABLE["binary_cross_entropy"](pm, tbm, None, code))
+            ref = TF.binary_cross_entropy(p, tb, reduction=r)
+            self.assertTrue(torch.allclose(got, ref, atol=1e-5), (r,))
+            lg = torch.randn(6)
+            got = to_t(ATEN_TABLE["binary_cross_entropy_with_logits"](
+                mx.array(lg.numpy()), tbm, None,
+                mx.array(np.array(2.0)), code))
+            ref = TF.binary_cross_entropy_with_logits(
+                lg, tb, pos_weight=torch.tensor(2.0), reduction=r)
+            self.assertTrue(torch.allclose(got, ref, atol=1e-5), (r,))
+
+        # kl_div 'mean' is batchmean (divides by N, not numel)
+        la = torch.log_softmax(torch.randn(4, 5), dim=1)
+        lb = torch.softmax(torch.randn(4, 5), dim=1)
+        for r, code in (("none", 0), ("mean", 1), ("sum", 2)):
+            got = to_t(ATEN_TABLE["kl_div"](
+                mx.array(la.numpy()), mx.array(lb.numpy()), code, False))
+            ref = TF.kl_div(la, lb, reduction=r, log_target=False)
+            self.assertTrue(torch.allclose(got, ref, atol=1e-5), (r,))
+
+        # margin-family
+        xs = torch.randn(5); ts = torch.tensor([1., -1, 1, -1, 1])
+        got = to_t(ATEN_TABLE["hinge_embedding_loss"](
+            mx.array(xs.numpy()), mx.array(ts.numpy()), 0.7, 1))
+        ref = TF.hinge_embedding_loss(xs, ts, margin=0.7)
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5))
+
+        x1, x2 = torch.randn(5), torch.randn(5)
+        got = to_t(ATEN_TABLE["margin_ranking_loss"](
+            mx.array(x1.numpy()), mx.array(x2.numpy()),
+            mx.array(ts.numpy()), 0.2, 1))
+        ref = TF.margin_ranking_loss(x1, x2, ts, margin=0.2)
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5))
+
+        mm = torch.randn(4, 5)
+        mt = torch.tensor([0, 2, 4, 1])
+        for p_ in (1, 2):
+            got = to_t(ATEN_TABLE["multi_margin_loss"](
+                mx.array(mm.numpy()), mx.array(mt.numpy()),
+                p_, 0.9, None, 1))
+            ref = TF.multi_margin_loss(mm, mt, p=p_, margin=0.9)
+            self.assertTrue(torch.allclose(got, ref, atol=1e-5), (p_,))
+
+        got = to_t(ATEN_TABLE["soft_margin_loss"](
+            mx.array(xs.numpy()), mx.array(ts.numpy()), 1))
+        ref = TF.soft_margin_loss(xs, ts)
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5))
+
+        # cosine / triplet embedding
+        c1, c2 = torch.randn(4, 8), torch.randn(4, 8)
+        ct = torch.tensor([1., -1, 1, -1])
+        got = to_t(ATEN_TABLE["cosine_embedding_loss"](
+            mx.array(c1.numpy()), mx.array(c2.numpy()),
+            mx.array(ct.numpy()), 0.3, 1))
+        ref = TF.cosine_embedding_loss(c1, c2, ct, margin=0.3)
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5))
+
+        anc, pp, nn = torch.randn(4, 6), torch.randn(4, 6), torch.randn(4, 6)
+        for sw in (False, True):
+            got = to_t(ATEN_TABLE["triplet_margin_loss"](
+                mx.array(anc.numpy()), mx.array(pp.numpy()),
+                mx.array(nn.numpy()), 0.8, 2.0, 1e-6, sw, 1))
+            ref = TF.triplet_margin_loss(anc, pp, nn, margin=0.8,
+                                         swap=sw)
+            self.assertTrue(torch.allclose(got, ref, atol=1e-4), (sw,))
+
+        # poisson / gaussian nll
+        pi = torch.rand(4, 5) + 0.5
+        pt = torch.rand(4, 5) * 3
+        for li, fl in ((True, False), (True, True), (False, False)):
+            got = to_t(ATEN_TABLE["poisson_nll_loss"](
+                mx.array((torch.log(pi) if li else pi).numpy()),
+                mx.array(pt.numpy()), li, fl, 1e-8, 1))
+            ref = TF.poisson_nll_loss(torch.log(pi) if li else pi, pt,
+                                      log_input=li, full=fl)
+            self.assertTrue(torch.allclose(got, ref, atol=1e-4),
+                            (li, fl, got, ref))
+
+        gi = torch.randn(4, 5)
+        gv = torch.rand(4, 5) + 0.5
+        for fl in (False, True):
+            got = to_t(ATEN_TABLE["gaussian_nll_loss"](
+                mx.array(gi.numpy()), mx.array(pt.numpy()),
+                mx.array(gv.numpy()), fl, 1e-6, 1))
+            ref = TF.gaussian_nll_loss(gi, pt, gv, full=fl)
+            self.assertTrue(torch.allclose(got, ref, atol=1e-5), (fl,))
+
+        # deferrals
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["smooth_l1_loss"](xm, ym, 1, 0.0)
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["multi_margin_loss"](
+                mx.array(mm.numpy()), mx.array(mt.numpy()), 3, 1.0,
+                None, 1)
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["kl_div"](xm, mx.array(np.zeros((2, 2),
+                               dtype=np.float32)), 1, False)
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["cross_entropy"](
+                mx.array(logits.numpy()), tm, None, 1, -100, 1.5)
 
 
     def test_complex_elementwise_parity(self):
