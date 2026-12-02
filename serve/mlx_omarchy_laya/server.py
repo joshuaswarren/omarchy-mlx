@@ -38,6 +38,7 @@ import json
 import os
 import signal
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -530,6 +531,10 @@ def _criteria_error(qtype, crit):
 
 
 def _make_handler(state: LayaState):
+    # Handler threads run concurrently; MLX evaluation from several threads at
+    # once is not safe, so one request's forward runs at a time.
+    engine_lock = threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "mlx-omarchy-laya/0.1"
 
@@ -635,7 +640,8 @@ def _make_handler(state: LayaState):
                     self._send_json(400, {"error": "question %r: %s" % (qid, error)})
                     return
             try:
-                result = state.engine.system_one(req["state"], questions)
+                with engine_lock:
+                    result = state.engine.system_one(req["state"], questions)
             except ValueError as exc:  # upstream: options do not fit in head_max_len
                 self._send_json(400, {"error": str(exc)})
                 return
