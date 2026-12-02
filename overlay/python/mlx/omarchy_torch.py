@@ -665,33 +665,45 @@ def _pivot_perm(pn, m, reverse=False):
 def _lu_solve_impl(LU, piv, B, adjoint=False):
     # A = P L U (pivots 1-based, sequential swaps); solves A X = B, or
     # A^T X = B when adjoint. The pivot application is a device gather —
-    # the RHS never leaves the device.
+    # the RHS never leaves the device. Batch dims of LU/pivots and B
+    # broadcast to a common shape like aten's lu_solve.
     LU, B, piv = _mx(LU), _mx(B), _mx(piv)
     m = LU.shape[-2]
-    L = mx.tril(LU, k=-1) + mx.eye(m, dtype=LU.dtype)
-    U = mx.triu(LU)
+    lu_lead = tuple(LU.shape[:-2])
+    b_lead = tuple(B.shape[:-2])
+    common = np.broadcast_shapes(lu_lead, b_lead)
+    P = int(np.prod(common)) if common else 1
+
+    def lin_index(shape):
+        idx = np.arange(int(np.prod(shape)) if shape else 1).reshape(
+            (1,) * (len(common) - len(shape)) + tuple(shape))
+        return np.broadcast_to(idx, common).reshape(-1)
+
+    lu_lin = lin_index(lu_lead)
+    L = mx.broadcast_to(mx.tril(LU, k=-1) + mx.eye(m, dtype=LU.dtype),
+                        common + (m, m)).reshape(P, m, m)
+    U = mx.broadcast_to(mx.triu(LU), common + (m, m)).reshape(P, m, m)
+    Bb = mx.broadcast_to(B, common + tuple(B.shape[-2:])).reshape(
+        P, m, B.shape[-1])
     pn = np.asarray(piv).reshape(-1, piv.shape[-1])
-    lead = B.shape[:-2]
-    P = int(np.prod(lead)) if lead else 1
-    perm = np.stack([_pivot_perm(pn[min(i, pn.shape[0] - 1)], m,
-                                 reverse=adjoint)
+    perm = np.stack([_pivot_perm(pn[lu_lin[i]], m, reverse=adjoint)
                      for i in range(P)])
     permx = mx.array(perm.reshape(P, m))
+    tail = common + tuple(B.shape[-2:])
 
     def apply_perm(b):
-        b2 = b.reshape(P, m, b.shape[-1])
-        idx = mx.broadcast_to(permx[..., None], b2.shape)
-        return mx.take_along_axis(b2, idx, axis=1).reshape(b.shape)
+        idx = mx.broadcast_to(permx[..., None], b.shape)
+        return mx.take_along_axis(b, idx, axis=1)
 
     if adjoint:
         # A^T = U^T L^T P^T -> y = U^-T B, z = L^-T y, X = P z
-        y = mx.linalg.solve_triangular(U.mT, B, upper=False)
+        y = mx.linalg.solve_triangular(U.mT, Bb, upper=False)
         z = mx.linalg.solve_triangular(L.mT, y, upper=True)
-        return apply_perm(z)
+        return apply_perm(z).reshape(tail)
     # P L U X = B -> b' = P^-1 B (forward swaps), y = L^-1 b', X = U^-1 y
-    Bp = apply_perm(B)
+    Bp = apply_perm(Bb)
     y = mx.linalg.solve_triangular(L, Bp, upper=False)
-    return mx.linalg.solve_triangular(U, y, upper=True)
+    return mx.linalg.solve_triangular(U, y, upper=True).reshape(tail)
 
 
 def _lu_factor_ex(a, pivot=True, check_errors=False):
@@ -706,6 +718,14 @@ def _lu_factor_ex(a, pivot=True, check_errors=False):
     has = (diag == 0).astype(mx.int32)
     # argmax gives the first True; anyz gates so a clean row reports 0
     info = (mx.argmax(has, axis=-1) + 1).astype(mx.int32) *         mx.max(has, axis=-1)
+    try:
+        mx.eval(lu_, piv, info)
+    except RuntimeError:
+        # the backend LU refuses singular inputs outright; defer so the
+        # caller gets a compat error instead of a raw backend crash —
+        # covers check_errors=False, where aten still returns
+        # LU/pivots/info rather than raising
+        return _raise("lu_factor_ex backend refusal (singular)")
     if check_errors and int(mx.max(info).item()) > 0:
         # aten raises "U is singular"; defer so upstream produces it
         return _raise("lu_factor_ex singular")

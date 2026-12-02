@@ -3623,6 +3623,14 @@ class TestHistogramFamily(unittest.TestCase):
               torch.ops.aten.lu_solve(Bb, lu_b, piv_b))
         close(ATEN_TABLE["lu_unpack"](lu_b, piv_b),
               torch.ops.aten.lu_unpack(lu_b, piv_b))
+        # broadcast: batched LU with an unbatched B and vice versa —
+        # each batch must apply its own pivots (wDA finding at c4a1334f)
+        close(ATEN_TABLE["lu_solve"](B, lu_b, piv_b),
+              torch.ops.aten.lu_solve(B, lu_b, piv_b))
+        close(ATEN_TABLE["linalg_lu_solve"](lu_b, piv_b, B, adjoint=True),
+              torch.ops.aten.linalg_lu_solve(lu_b, piv_b, B, adjoint=True))
+        close(ATEN_TABLE["linalg_lu_solve"](lu_t, piv_t, Bb),
+              torch.ops.aten.linalg_lu_solve(lu_t, piv_t, Bb))
         # batched info: the second element is singular / non-PSD
         As = torch.stack([torch.eye(3), torch.diag(
             torch.tensor([1.0, 0.0, 1.0]))])
