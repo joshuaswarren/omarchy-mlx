@@ -3289,7 +3289,7 @@ class TestHistogramFamily(unittest.TestCase):
         2/N-dim Hermitian variants composed via conj+norm-swap
         (hfftn = prod(s)*irfftn(conj)), fftfreq/rfftfreq — parity vs
         torch.fft including non-default norms and explicit s."""
-    def test_pad_family_parity(self):
+    def test_pad_ah_family_parity(self):
         """PT-AL-ah: constant_pad_nd, reflection/replication pads and
         their backwards — pad pairs are last-dim-first; backwards fold
         the pad region onto edge/mirror input indices."""
