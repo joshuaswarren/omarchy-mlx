@@ -11590,9 +11590,6 @@ TEST_CASE("qmm_prefill_coopmat16_nax_bf16 handles q4 and q8 ragged and batched p
   run_nax_case(1, 4, 128, 128, 64, 4, false, 0.015);
 }
 
- // 6-bit affine weights (the Muse lm_head format) at up to 32 activation rows
- // take the streaming decode kernel on a 32-lane subgroup device. Odd n, k
- // beyond one 32-chunk pass and every group size cover the column clamp, the
 TEST_CASE("gather_qmm_tile_affine_coopmat16 handles sorted q4 and q8 affine prefill accurately") {
   if (!compute_available()) {
     return;
