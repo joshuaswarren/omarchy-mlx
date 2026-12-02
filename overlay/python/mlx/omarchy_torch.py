@@ -698,15 +698,6 @@ def _combinations(a, r=2, with_replacement=False):
     idx = mx.array(list(gen(range(n), r)), dtype=mx.int32).reshape(-1, r)
     return x[idx.reshape(-1)].reshape(idx.shape)
 
-def _complex(re, im):
-    # torch.complex maps f32->complex64, f16->complex32, f64->complex128;
-    # this build has complex64 only, so the f32 pair lowers and the rest
-    # defer to torch CPU. torch requires matching re/im dtypes.
-    r_, i_ = _mx(re), _mx(im)
-    if r_.dtype != i_.dtype or r_.dtype != mx.float32:
-        _raise(f"complex dtype {r_.dtype}/{i_.dtype}")
-    return r_.astype(mx.complex64) + i_.astype(mx.complex64) * mx.array(1j, dtype=mx.complex64)
-
 def _searchsorted(sorted_seq, values, out_int32=False, right=False,
                   side=None, out=None, sorter=None, **k):
     # torch's right/side select the insertion edge; sorter and out have no
