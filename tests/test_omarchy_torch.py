@@ -2210,6 +2210,130 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         self.assertTrue(np.isnan(got).all(), got)
 
 
+    def test_linalg_solve_decomp_parity(self):
+        """PT-AL-o: aten.det/slogdet/inverse/solve/cholesky/linalg_* solver
+        and decomposition lowerings in the wheel backend — fp32 parity vs
+        torch. Factorizations are checked by reconstruction (Q@R, U@S@Vh,
+        P@L@U, L@L^T) since signs/columns are only unique up to
+        conventions; determinants, eigenvalues and solves compare
+        directly."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        def to_t(v):
+            if isinstance(v, (tuple, list)):
+                return type(v)(to_t(x) for x in v)
+            return torch.from_numpy(np.array(v))
+
+        torch.manual_seed(0)
+        A = torch.tensor([[4.0, 2.0, 1.0],
+                          [2.0, 5.0, 3.0],
+                          [1.0, 3.0, 6.0]])  # symmetric positive definite
+        B = torch.tensor([[1.0, 0.0], [2.0, 1.0], [0.0, 1.0]])
+        am = mx.array(A.numpy())
+        bm = mx.array(B.numpy())
+
+        # scalar results
+        self.assertAlmostEqual(
+            float(ATEN_TABLE["det"](am)), float(torch.det(A)), places=5)
+        s, l = ATEN_TABLE["slogdet"](am)
+        rs = torch.linalg.slogdet(A)
+        self.assertAlmostEqual(float(s), float(rs.sign), places=6)
+        self.assertAlmostEqual(float(l), float(rs.logabsdet), places=5)
+        self.assertAlmostEqual(
+            float(ATEN_TABLE["linalg_matrix_rank"](am)),
+            float(torch.linalg.matrix_rank(A)), places=6)
+
+        # inverse / pinverse / pinv
+        for key, ref in (
+                ("inverse", torch.inverse(A)),
+                ("linalg_inv", torch.linalg.inv(A)),
+                ("linalg_pinv", torch.linalg.pinv(A)),
+                ("pinverse", torch.pinverse(A))):
+            got = to_t(ATEN_TABLE[key](am))
+            self.assertTrue(torch.allclose(got, ref, atol=1e-5), (key, got, ref))
+
+        # solve: linalg_solve(A, B); legacy aten.solve takes (b, A) with
+        # the operands swapped relative to linalg order.
+        refx = torch.linalg.solve(A, B)
+        self.assertTrue(torch.allclose(
+            to_t(ATEN_TABLE["linalg_solve"](am, bm)), refx, atol=1e-5))
+        self.assertTrue(torch.allclose(
+            to_t(ATEN_TABLE["solve"](bm, am)), refx, atol=1e-5))
+
+        # triangular solve: lower A_chol X = B
+        L = torch.linalg.cholesky(A)
+        lm = mx.array(L.numpy())
+        refx = torch.linalg.solve_triangular(L, B, upper=False)
+        self.assertTrue(torch.allclose(
+            to_t(ATEN_TABLE["linalg_solve_triangular"](
+                lm, bm, upper=False)), refx, atol=1e-5))
+
+        # cholesky: both spellings, reconstruction L @ L^T = A
+        for key in ("cholesky", "linalg_cholesky"):
+            lg = to_t(ATEN_TABLE[key](am))
+            self.assertTrue(torch.allclose(lg, L, atol=1e-5), (key, lg, L))
+
+        # qr (reduced): R upper-triangular, Q orthonormal, Q@R = A
+        q, r = ATEN_TABLE["linalg_qr"](mx.array(B.numpy()))
+        q, r = to_t(q), to_t(r)
+        self.assertTrue(torch.allclose(q @ r, B, atol=1e-5), (q @ r, B))
+        self.assertTrue(torch.allclose(
+            q.T @ q, torch.eye(2), atol=1e-5))
+        self.assertTrue(torch.allclose(
+            r, torch.linalg.qr(B).R, atol=1e-5))
+
+        # svd full matrices: singular values match; U S Vh reconstructs
+        u, sv, vh = ATEN_TABLE["linalg_svd"](mx.array(B.numpy()))
+        u, sv, vh = to_t(u), to_t(sv), to_t(vh)
+        self.assertTrue(torch.allclose(
+            sv, torch.linalg.svdvals(B), atol=1e-5), (sv,))
+        self.assertTrue(torch.allclose(
+            (u[:, :sv.shape[0]] * sv.unsqueeze(0)) @ vh, B, atol=1e-5))
+
+        # lu: P = I[p_vec] materialized; P @ L @ U = A
+        p, l2, u2 = ATEN_TABLE["linalg_lu"](am)
+        p, l2, u2 = to_t(p), to_t(l2), to_t(u2)
+        self.assertTrue(torch.allclose(p @ l2 @ u2, A, atol=1e-5),
+                        (p @ l2 @ u2, A))
+
+        # eigh: ascending eigenvalues both sides; eigvals compare sorted
+        w, v = ATEN_TABLE["linalg_eigh"](am)
+        w, v = to_t(w), to_t(v)
+        rw, rv = torch.linalg.eigh(A)
+        self.assertTrue(torch.allclose(w, rw, atol=1e-5), (w, rw))
+        self.assertTrue(torch.allclose(
+            (v * w.unsqueeze(0)) @ v.T, A, atol=1e-5))
+        self.assertTrue(torch.allclose(
+            to_t(ATEN_TABLE["linalg_eigvalsh"](am)),
+            torch.linalg.eigvalsh(A), atol=1e-5))
+        wg, vg = ATEN_TABLE["linalg_eig"](am)
+        wg, vg = to_t(wg), to_t(vg)
+        ew = torch.linalg.eigvals(A)
+        self.assertTrue(torch.allclose(
+            torch.sort(wg.real).values, torch.sort(ew.real).values,
+            atol=1e-5), (wg, ew))
+        self.assertTrue(torch.allclose(
+            torch.sort(to_t(ATEN_TABLE["linalg_eigvals"](am)).real).values,
+            torch.sort(ew.real).values, atol=1e-5))
+
+        # deferrals: non-default modes raise NotImplementedError
+        for thunk in (
+                lambda: ATEN_TABLE["linalg_qr"](am, mode="complete"),
+                lambda: ATEN_TABLE["linalg_svd"](am, full_matrices=False),
+                lambda: ATEN_TABLE["linalg_lu"](am, pivot=False),
+                lambda: ATEN_TABLE["linalg_pinv"](am, rtol=1e-4),
+                lambda: ATEN_TABLE["pinverse"](am, rcond=1e-4),
+                lambda: ATEN_TABLE["linalg_matrix_rank"](am, hermitian=True),
+                lambda: ATEN_TABLE["linalg_solve_triangular"](
+                    lm, bm, upper=False, left=False)):
+            with self.assertRaises(NotImplementedError):
+                thunk()
+
+
 class TestHistogramFamily(unittest.TestCase):
     """PT-HIST-a: the wheel backend lowers aten.histc and aten.histogram —
     bins, range and weight parameters — with fp32 and int64 parity against
