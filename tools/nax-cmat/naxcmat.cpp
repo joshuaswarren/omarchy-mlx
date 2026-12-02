@@ -119,6 +119,33 @@ static uint8_t f32_to_e5m2(float f) {
    return (sign << 7) | ((e & 0x1f) << 2) | (m2 & 3);
 }
 
+/* float32 -> f16 bits (round to nearest even via round bit, inf/nan
+ * preserved). Inputs here are small integers, exact in f16. */
+static uint16_t f32_to_f16(float f) {
+   uint32_t u;
+   memcpy(&u, &f, 4);
+   uint32_t sign = (u >> 31) & 1;
+   int exp = ((u >> 23) & 0xff);
+   uint32_t mant = u & 0x7fffff;
+   if (exp == 0 && mant == 0) return sign << 15;
+   if (exp == 255) return (sign << 15) | (mant ? 0x7e00 : 0x7c00);
+   int e = exp - 127 + 15;
+   if (e <= 0) {
+      /* subnormal: step 2^-24 */
+      float m = fabsf(f) * 16777216.0f;
+      int mi = (int)(m + 0.5f);
+      if (mi > 1023) mi = 1023;
+      return (sign << 15) | (uint16_t)mi;
+   }
+   if (e > 30) return (sign << 15) | 0x7c00;
+   uint32_t m10 = (mant >> 13) & 0x3ff;
+   if (mant & 0x1000) {
+      m10 += 1;
+      if (m10 > 1023) { m10 = 0; e += 1; if (e > 30) return (sign << 15) | 0x7c00; }
+   }
+   return (sign << 15) | ((e & 0x1f) << 10) | (m10 & 0x3ff);
+}
+
 static void fail(const char *what, VkResult r) {
    fprintf(stderr, "%s: %d\n", what, r);
    exit(2);
@@ -190,7 +217,7 @@ int main(int argc, char **argv) {
       fprintf(stderr, "usage: %s <shader.spv> <mode> | --props\n", argv[0]);
       return 2;
    }
-   enum Enc { ENC_S8, ENC_U8, ENC_BF16, ENC_E4M3, ENC_E5M2 };
+   enum Enc { ENC_S8, ENC_U8, ENC_BF16, ENC_E4M3, ENC_E5M2, ENC_F16, ENC_F32 };
    struct Mode { const char *name; Enc aenc, benc; bool c_float; const char *desc; };
    static const Mode modes[] = {
       {"i8",   ENC_S8,   ENC_S8,   false, "s8s8s32"},
@@ -201,6 +228,8 @@ int main(int argc, char **argv) {
       {"bf16", ENC_BF16, ENC_BF16, true,  "bf16bf16f32"},
       {"fp8",  ENC_E4M3, ENC_E4M3, true,  "e4m3e4m3f32"},
       {"e5m2", ENC_E5M2, ENC_E5M2, true,  "e5m2e5m2f32"},
+      {"f16",  ENC_F16,  ENC_F16,  true,  "f16f16f32"},
+      {"f32",  ENC_F32,  ENC_F32,  true,  "f32f32f32"},
    };
    const Mode *m = nullptr;
    for (auto &x : modes) if (!strcmp(argv[2], x.name)) m = &x;
@@ -211,6 +240,7 @@ int main(int argc, char **argv) {
       return 2;
    }
    bool is_bf16 = m->aenc == ENC_BF16;
+   bool is_f16 = m->aenc == ENC_F16;
    bool is_fp8 = m->aenc == ENC_E4M3 || m->aenc == ENC_E5M2;
 
    FILE *f = fopen(argv[1], "rb");
@@ -261,6 +291,7 @@ int main(int argc, char **argv) {
    f12.pNext = &f13;
    f12.storageBuffer8BitAccess = VK_TRUE;
    f12.shaderInt8 = VK_TRUE;
+   f12.shaderFloat16 = is_f16 ? VK_TRUE : VK_FALSE;
    VkPhysicalDevice16BitStorageFeatures f16s = {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
    f16s.storageBuffer16BitAccess = VK_TRUE;
@@ -306,7 +337,8 @@ int main(int argc, char **argv) {
       if ((mp.memoryTypes[i].propertyFlags & want) == want) { memtype = i; break; }
    if (memtype == ~0u) fail("no host-visible coherent memory", VK_ERROR_UNKNOWN);
 
-   VkDeviceSize esz = is_bf16 ? 2 : 1;
+   VkDeviceSize esz =
+      (is_bf16 || is_f16) ? 2 : (m->aenc == ENC_F32 ? 4 : 1);
    VkDeviceSize ab_bytes = 256 * esz, c_bytes = 256 * 4;
    VkBuffer bufs[3];
    VkDeviceMemory mems[3];
@@ -371,6 +403,10 @@ int main(int argc, char **argv) {
       for (int i = 0; i < 256; i++) { ((uint8_t *)pa)[i] = enc((float)a[i]); ((uint8_t *)pb)[i] = enc((float)b[i]); }
    } else if (is_bf16) {
       for (int i = 0; i < 256; i++) { ((uint16_t *)pa)[i] = (uint16_t)bf16_bits(a[i]); ((uint16_t *)pb)[i] = (uint16_t)bf16_bits(b[i]); }
+   } else if (is_f16) {
+      for (int i = 0; i < 256; i++) { ((uint16_t *)pa)[i] = f32_to_f16((float)a[i]); ((uint16_t *)pb)[i] = f32_to_f16((float)b[i]); }
+   } else if (m->aenc == ENC_F32) {
+      for (int i = 0; i < 256; i++) { float fa = (float)a[i], fb = (float)b[i]; memcpy((char *)pa + i * 4, &fa, 4); memcpy((char *)pb + i * 4, &fb, 4); }
    } else {
       memcpy(pa, ea8, 256); memcpy(pb, eb8, 256);
    }

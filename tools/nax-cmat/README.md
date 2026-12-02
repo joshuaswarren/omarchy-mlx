@@ -17,6 +17,8 @@ On the M5 lab host, from this directory:
 ./run-m5.sh s8u8     # 16x16x16 SINT8 x UINT8 -> SINT32
 ./run-m5.sh u8s8     # 16x16x16 UINT8 x SINT8 -> SINT32
 ./run-m5.sh bf16     # 16x16x16 BF16 -> F32, exact compare, PASS/FAIL
+./run-m5.sh f16      # 16x16x16 F16 -> F32, exact compare, PASS/FAIL
+./run-m5.sh f32      # 16x16x16 F32 -> F32, exact compare, PASS/FAIL
 ./run-m5.sh fp8      # 16x16x16 E4M3 -> F32, exact compare, PASS/FAIL
 ./run-m5.sh e5m2     # 16x16x16 E5M2 -> F32, exact compare, PASS/FAIL
 ```
@@ -37,11 +39,13 @@ without installing it — the same pattern `cmat-counts-m5.sh` used.
 
 - mesa-aurora `d4ad4a4dce6` (deployed, Nov 15): has `fGeMM16x16x16`
   (fp16/bf16 16x16 path) but NOT `iGeMM16x16x16`. `props` should show
-  no SINT8/UINT8 16x16 shapes; `bf16` should pass, `i8` should fail to
+  no SINT8/UINT8 16x16 shapes; `bf16`/`f16` should pass,
+  `i8` should fail to
   create the pipeline or device (no SINT8 coopmat property).
 - Any build containing aurora-silicon PR #1275 (`3d2be912860`, merged
-  Nov 27) + #1313 (`1d8d5f16035`): `i8`, `bf16` and all four u8/mixed-sign
-  modes must print PASS.
+  Nov 27) + #1313 (`1d8d5f16035`): `i8`, `bf16`, `f16` and all four u8/mixed-sign
+  modes must print PASS; `f32` must print PASS wherever props shows a
+  16x16x16 f32 row.
 - A build also carrying the fp8 coopmat rows (aurora-wip `e087c101e38`,
   side-loaded via `ICD=.../asahi_icd.json`): `props` shows the
   FLOAT8_E4M3/E5M2 16x16x16 -> F32 rows and both `fp8` (e4m3)
