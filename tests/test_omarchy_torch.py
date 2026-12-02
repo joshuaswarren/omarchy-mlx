@@ -2461,6 +2461,13 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         aten.unsafe_chunk (same lowering as chunk), aten.combinations
         (itertools-style flat-order combos) and aten.complex
         (f32 pair -> complex64; f16/f64 defer to torch)."""
+    def test_index_scatter_family_parity(self):
+        """PT-AL-q: aten.index_add/copy/fill, index_put, index_reduce,
+        scatter_reduce and masked_scatter lower in the wheel backend —
+        fp32/int64 parity vs torch's in-place variants on fresh tensors.
+        Accumulate modes are order-independent (duplicates covered);
+        write modes dedupe last-write-wins like torch's CPU loop;
+        include_self=False defers."""
         import mlx.core as mx
         import numpy as np
         import torch
@@ -2543,6 +2550,89 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             ATEN_TABLE["complex"](mx.array(re.numpy()).astype(mx.float16),
                                   mx.array(im.numpy()).astype(mx.float16))
+        def to_t(v):
+            return torch.from_numpy(np.array(v))
+
+        torch.manual_seed(0)
+        t3 = torch.randn(3, 4, 5)
+        m3 = mx.array(t3.numpy())
+        idx2 = mx.array([0, 2, 0])
+        it2 = torch.tensor([0, 2, 0])
+        src2 = torch.randn(3, 3, 5)
+        ms2 = mx.array(src2.numpy())
+
+        # index_add with alpha on a mid dim; duplicate index accumulates
+        ref = t3.clone().index_add_(1, it2, src2, alpha=0.5)
+        got = to_t(ATEN_TABLE["index_add"](m3, 1, idx2, ms2, 0.5))
+        self.assertTrue(torch.allclose(got, ref, atol=1e-6), (got, ref))
+
+        # index_copy / index_fill
+        ref = t3.clone().index_copy_(1, it2, src2)
+        got = to_t(ATEN_TABLE["index_copy"](m3, 1, idx2, ms2))
+        self.assertTrue(torch.allclose(got, ref, atol=1e-6), (got, ref))
+        ref = t3.clone().index_fill_(0, it2, -7.0)
+        got = to_t(ATEN_TABLE["index_fill"](m3, 0, idx2, -7.0))
+        self.assertTrue(torch.allclose(got, ref, atol=1e-6), (got, ref))
+
+        # index_put: accumulate and write paths (dup coords -> last write)
+        r_i = torch.tensor([0, 1, 0])
+        c_i = torch.tensor([1, 2, 1])
+        v_t = torch.tensor([10.0, 20.0, 30.0])
+        v_m = mx.array(v_t.numpy())
+        key_t = (r_i, c_i)
+        key_m = (mx.array(r_i.numpy()), mx.array(c_i.numpy()))
+        a = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+        am = mx.array(a.numpy())
+        ref = a.clone().index_put_(key_t, v_t, accumulate=True)
+        got = to_t(ATEN_TABLE["index_put"](am, key_m, v_m, True))
+        self.assertTrue(torch.allclose(got, ref), (got, ref))
+        ref = a.clone().index_put_(key_t, v_t, accumulate=False)
+        got = to_t(ATEN_TABLE["index_put"](am, key_m, v_m, False))
+        self.assertTrue(torch.allclose(got, ref), (got, ref))
+
+        # index_reduce across all four modes
+        for reduce in ("prod", "mean", "amin", "amax"):
+            ref = t3.clone().index_reduce_(1, it2, src2, reduce)
+            got = to_t(ATEN_TABLE["index_reduce"](
+                m3, 1, idx2, ms2, reduce))
+            self.assertTrue(torch.allclose(got, ref, atol=1e-5),
+                            (reduce, got, ref))
+
+        # scatter_reduce across all five modes on a 2-D target
+        t2 = torch.randn(4, 6)
+        m2 = mx.array(t2.numpy())
+        si_t = torch.randint(0, 6, (4, 3))
+        si_m = mx.array(si_t.numpy())
+        ss_t = torch.randn(4, 3)
+        ss_m = mx.array(ss_t.numpy())
+        for reduce in ("sum", "prod", "mean", "amin", "amax"):
+            ref = t2.clone().scatter_reduce_(1, si_t, ss_t, reduce=reduce)
+            got = to_t(ATEN_TABLE["scatter_reduce"](
+                m2, 1, si_m, ss_m, reduce))
+            self.assertTrue(torch.allclose(got, ref, atol=1e-5),
+                            (reduce, got, ref))
+
+        # masked_scatter: exact-fit and long source (tail ignored)
+        base = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+        bm = mx.array(base.numpy())
+        mask = torch.tensor([[True, False, True, False],
+                             [False, True, False, True],
+                             [True, False, False, True]])
+        mm = mx.array(mask.numpy())
+        for n in (6, 9):
+            src = torch.arange(100, 100 + n, dtype=torch.float32)
+            ref = base.clone().masked_scatter_(mask, src)
+            got = to_t(ATEN_TABLE["masked_scatter"](bm, mm, mx.array(src.numpy())))
+            self.assertTrue(torch.equal(got, ref), (n, got, ref))
+
+        # deferrals: short source errors in torch (no wrap)
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["masked_scatter"](
+                bm, mm, mx.array([1.0, 2.0]))
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["index_reduce"](m3, 1, idx2, ms2, "mean", False)
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["scatter_reduce"](m2, 1, si_m, ss_m, "sum", False)
 
 
 class TestHistogramFamily(unittest.TestCase):
