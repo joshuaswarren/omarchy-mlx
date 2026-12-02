@@ -4502,14 +4502,30 @@ def _multinomial(a, num_samples, replacement=False, **k):
     keys = logits - mx.log(-mx.log(u))
     return mx.argsort(-keys, axis=-1)[..., :int(num_samples)].astype(
         mx.int64)
-def _gcd_lcm(a, b, op, name):
+
+
+def _gcd_lcm(a, b, kind, name):
     # aten.gcd/lcm: elementwise integer gcd/lcm. torch has no float
-    # kernel — refuse the same dtypes instead of letting np produce
-    # truncated results.
-    x, y = np.asarray(_mx(a)), np.asarray(_mx(b))
-    if x.dtype.kind not in "iu" or y.dtype.kind not in "iu":
+    # kernel — refuse the same dtypes instead of truncating. Euclid's
+    # loop runs on-device; Fibonacci inputs bound it to ~92 steps for
+    # int64, so a fixed 96 keeps the worst case exact.
+    x, y = _mx(a), _mx(b)
+    if (mx.issubdtype(x.dtype, mx.floating)
+            or mx.issubdtype(y.dtype, mx.floating)):
         _raise(name + " dtype")
-    return mx.array(op(x, y))
+    dt = mx.result_type(x.dtype, y.dtype)
+    xa = mx.abs(x.astype(mx.int64))
+    xb = mx.abs(y.astype(mx.int64))
+    for _ in range(96):
+        live = xb != 0
+        xa, xb = mx.where(live, xb, xa), mx.where(
+            live, xa % mx.where(live, xb, 1), 0)
+    if kind == "gcd":
+        return xa.astype(dt)
+    # aten lcm = |a*b|/g with the product computed in the promoted
+    # dtype (overflow wraps like torch); g==0 (a==b==0) -> 0.
+    prod = mx.abs(x.astype(dt) * y.astype(dt))
+    return mx.where(xa == 0, xa, prod // xa.astype(dt)).astype(dt)
 
 
 def _fill(a, v):
@@ -4578,6 +4594,12 @@ def _float_power_inplace(a, b):
     # aten float_power always produces float64; the backend cannot
     # represent the in-place float64 result — defer unconditionally.
     return _raise("aten.float_power_ unsupported")
+
+
+def _gelu_tanh(a):
+    # aten gelu approximate="tanh": 0.5x(1 + tanh(sqrt(2/pi)(x + 0.044715x^3)))
+    return 0.5 * a * (1.0 + mx.tanh(
+        math.sqrt(2.0 / math.pi) * (a + 0.044715 * a * a * a)))
 
 
 _FUNC_SPECS = {
@@ -5018,7 +5040,7 @@ _FUNC_SPECS = {
         a, os if os is not None else output_size, _up_scales(p, k, 3), "trilinear", k.get("align_corners", ac)),
     "softmax": _softmax,
     "_softmax": lambda a, dim, half=False: mx.softmax(a, axis=dim),
-    "gelu": lambda a, approximate="none": a * mx.sigmoid(1.702 * a) if approximate == "tanh" else 0.5 * a * (1.0 + mx.erf(a / math.sqrt(2.0))),
+    "gelu": lambda a, approximate="none": _gelu_tanh(a) if approximate == "tanh" else 0.5 * a * (1.0 + mx.erf(a / math.sqrt(2.0))),
     "silu": lambda a, inplace=False: a * mx.sigmoid(a),
     "relu": lambda a, inplace=False: mx.maximum(a, 0.0),
     # softplus (T5, GDN gate) and mish (EfficientNet), PT-AL-c
@@ -5447,10 +5469,10 @@ _FUNC_SPECS = {
     "copy": _copy_out,
     "float_power_": _float_power_inplace,
     "floor_divide_": lambda a, b: mx.floor_divide(_mx(a), _mx(b)),
-    "gcd": lambda a, b: _gcd_lcm(a, b, np.gcd, "gcd"),
-    "gcd_": lambda a, b: _gcd_lcm(a, b, np.gcd, "gcd"),
-    "lcm": lambda a, b: _gcd_lcm(a, b, np.lcm, "lcm"),
-    "lcm_": lambda a, b: _gcd_lcm(a, b, np.lcm, "lcm"),
+    "gcd": lambda a, b: _gcd_lcm(a, b, "gcd", "gcd"),
+    "gcd_": lambda a, b: _gcd_lcm(a, b, "gcd", "gcd"),
+    "lcm": lambda a, b: _gcd_lcm(a, b, "lcm", "lcm"),
+    "lcm_": lambda a, b: _gcd_lcm(a, b, "lcm", "lcm"),
     "cosh": mx.cosh, "sinh": mx.sinh,
     "not_equal": lambda a, b: mx.not_equal(_mx(a), _mx(b)),
     "bitwise_and_": lambda a, b: _bitwise_or_logical(
@@ -5478,7 +5500,7 @@ _FUNC_SPECS = {
     "cumsum_": lambda a, dim, dtype=None: _maybe_cast(
         mx.cumsum(_mx(a), axis=dim), "cumsum dtype", dtype),
     "gelu_": lambda a, approximate="none":
-        _mx(a) * mx.sigmoid(1.702 * _mx(a)) if approximate == "tanh" else
+        _gelu_tanh(_mx(a)) if approximate == "tanh" else
         0.5 * _mx(a) * (1.0 + mx.erf(_mx(a) / math.sqrt(2.0))),
     "silu_": lambda a, **k: _mx(a) * mx.sigmoid(_mx(a)),
     "mish_": _mish,
