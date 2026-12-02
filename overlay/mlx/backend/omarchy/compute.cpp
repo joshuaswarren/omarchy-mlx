@@ -3207,6 +3207,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::FastRmsNormAppleBF16WG128:
     case ComputeKernel::InklingL2ClipSg32BF16:
     case ComputeKernel::InklingMoeRouterScoresSg32F32:
+    case ComputeKernel::Int8MatmulF32CoopDirectOp:
+    case ComputeKernel::GatherInt8MatmulF32CoopOp:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and
