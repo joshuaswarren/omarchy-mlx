@@ -2478,6 +2478,78 @@ class TestHistogramFamily(unittest.TestCase):
         ref = torch.histc(x.float(), bins=9, min=-50, max=50)
         self.assertTrue(torch.equal(got, ref), (got, ref))
 
+    def test_blas_overloads_parity(self):
+        """PT-AL-l: the strict BLAS overloads — aten.mm/bmm/mv/dot/vdot
+        gate the shapes mx.matmul would broadcast, and the beta/alpha
+        family (addmm/baddbmm/addmv/addr) ignores `input` at beta=0 —
+        parity vs torch including the NaN-bias and shape-error cases."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(5)
+        M = torch.randn(4, 3)
+        N = torch.randn(3, 5)
+        B1 = torch.randn(2, 4, 3)
+        B2 = torch.randn(2, 3, 5)
+        v3 = torch.randn(3)
+        v4 = torch.randn(4)
+        v5 = torch.randn(5)
+
+        def got(fn, *args):
+            return torch.from_numpy(
+                np.array(ATEN_TABLE[fn](*[mx.array(a.numpy()) for a in args])))
+
+        self.assertTrue(torch.allclose(got("mm", M, N), M @ N))
+        self.assertTrue(torch.allclose(got("bmm", B1, B2), torch.bmm(B1, B2)))
+        self.assertTrue(torch.allclose(got("mv", M, v3), torch.mv(M, v3)))
+        self.assertTrue(torch.allclose(got("dot", v3, v3), torch.dot(v3, v3)))
+        self.assertTrue(torch.allclose(got("vdot", v3, v3), torch.vdot(v3, v3)))
+        # strictness: shapes torch refuses must not lower silently.
+        for fn, args in (("mm", (B1, B2)), ("bmm", (M, N)),
+                         ("bmm", (B1, torch.randn(3, 3, 5))),
+                         ("mv", (v3, v3)), ("dot", (M, v3)), ("vdot", (M, M)),
+                         ("addmm", (v5, B1, B2)), ("addmv", (v4, B1, v3)),
+                         ("baddbmm", (v5, M, N)), ("addr", (v5, M, v5))):
+            with self.assertRaises(NotImplementedError, msg=fn):
+                ATEN_TABLE[fn](*[mx.array(a.numpy()) for a in args])
+        # the bias must broadcast to the output exactly — a wider bias
+        # is an error in torch, not a bigger output.
+        for fn, args in (("addmm", (torch.randn(2, 4, 5), M, N)),
+                         ("addmv", (torch.randn(1, 4), M, v3)),
+                         ("baddbmm", (torch.randn(2, 2, 4, 5), B1, B2)),
+                         ("addr", (torch.randn(1, 4, 5), v4, v5))):
+            with self.assertRaises(NotImplementedError, msg=fn):
+                ATEN_TABLE[fn](*[mx.array(a.numpy()) for a in args])
+        # beta/alpha family, beta=0 drops a NaN bias.
+        nan = torch.tensor(float("nan"))
+        self.assertTrue(torch.equal(
+            torch.from_numpy(np.array(ATEN_TABLE["addmm"](
+                mx.array(nan.numpy()), mx.array(M.numpy()), mx.array(N.numpy()), beta=0))),
+            torch.addmm(nan, M, N, beta=0)))
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(ATEN_TABLE["addmm"](
+                mx.array(v5.numpy()), mx.array(M.numpy()), mx.array(N.numpy()),
+                beta=0.5, alpha=2.0))),
+            torch.addmm(v5, M, N, beta=0.5, alpha=2.0)))
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(ATEN_TABLE["baddbmm"](
+                mx.array(nan.numpy()), mx.array(B1.numpy()), mx.array(B2.numpy()),
+                beta=0, alpha=1.5))),
+            torch.baddbmm(nan, B1, B2, beta=0, alpha=1.5)))
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(ATEN_TABLE["addmv"](
+                mx.array(v4.numpy()), mx.array(M.numpy()), mx.array(v3.numpy()),
+                beta=0.25, alpha=3.0))),
+            torch.addmv(v4, M, v3, beta=0.25, alpha=3.0)))
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(ATEN_TABLE["addr"](
+                mx.array(nan.numpy()), mx.array(v4.numpy()), mx.array(v5.numpy()),
+                beta=0, alpha=2.0))),
+            torch.addr(nan, v4, v5, beta=0, alpha=2.0)))
+
 
 
     def test_scan_order_stats_parity(self):

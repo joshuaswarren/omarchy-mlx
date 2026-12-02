@@ -70,7 +70,9 @@ def _wt(w):
 
 def _linear(x, w, b=None):
     y = mx.matmul(x, _wt(w))
-    return y + _mx(b) if b is not None else y
+    if b is not None:
+        b = _blas_bias(b, tuple(y.shape), "aten.linear")
+    return y + b if b is not None else y
 
 def _reshape(a, *s):
     if len(s) == 1 and isinstance(s[0], (list, tuple)):
@@ -1626,6 +1628,102 @@ def _interp_sorted(sorted_1d, k, qs, interpolation):
         return (sorted_1d[lo] + sorted_1d[hi]) / 2
     frac = pos - lo
     return sorted_1d[lo] * (1 - frac) + sorted_1d[hi] * frac
+def _blas_beta(b, beta):
+    # aten beta=0 ignores `input` entirely, NaN/inf included; a bare
+    # `beta * input` would propagate that payload into the result.
+    b = _mx(b)
+    if beta == 0:
+        return mx.zeros(b.shape, b.dtype)
+    return beta * b
+
+
+def _blas_bias(bias, out_shape, name):
+    # aten addmm/addmv/baddbmm/addr expand `input` to the exact output
+    # shape and error otherwise — even for beta=0, and even when the
+    # bias carries more dims than the result (mx would broadcast them
+    # into a larger output). Defer instead of silently enlarging.
+    b = _mx(bias)
+    try:
+        ok = tuple(mx.broadcast_shapes(tuple(b.shape), tuple(out_shape))) == tuple(out_shape)
+    except ValueError:
+        ok = False
+    if not ok:
+        return _raise(f"{name}: input not broadcastable to output")
+    return b
+
+
+def _mm(a, b):
+    # aten.mm is strict 2-D x 2-D; mx.matmul would broadcast extra
+    # leading dims where torch raises.
+    a, b = _mx(a), _mx(b)
+    if a.ndim != 2 or b.ndim != 2:
+        return _raise("aten.mm: both operands must be matrices")
+    return mx.matmul(a, b)
+
+
+def _bmm(a, b):
+    # aten.bmm is strict 3-D x 3-D with an equal batch dim; mx.matmul
+    # broadcasts batch dims where torch raises.
+    a, b = _mx(a), _mx(b)
+    if a.ndim != 3 or b.ndim != 3 or a.shape[0] != b.shape[0]:
+        return _raise("aten.bmm: 3-D operands with an equal batch dim")
+    return mx.matmul(a, b)
+
+
+def _mv(a, v):
+    a, v = _mx(a), _mx(v)
+    if a.ndim != 2 or v.ndim != 1:
+        return _raise("aten.mv: matrix x vector")
+    return mx.matmul(a, v)
+
+
+def _dot(a, b):
+    # aten.dot: strict 1-D x 1-D, no conjugation (that is vdot).
+    a, b = _mx(a), _mx(b)
+    if a.ndim != 1 or b.ndim != 1:
+        return _raise("aten.dot: 1-D tensors expected")
+    return mx.sum(a * b)
+
+
+def _vdot(a, b):
+    # aten.vdot: strict 1-D x 1-D like dot, but conjugates the first operand.
+    a, b = _mx(a), _mx(b)
+    if a.ndim != 1 or b.ndim != 1:
+        return _raise("aten.vdot: 1-D tensors expected")
+    return mx.sum(mx.conjugate(a) * b)
+
+
+def _addmm(bias, m1, m2, beta=1, alpha=1):
+    # aten.addmm shares aten.mm's strict 2-D operand rule.
+    m1, m2 = _mx(m1), _mx(m2)
+    if m1.ndim != 2 or m2.ndim != 2:
+        return _raise("aten.addmm: both mat operands must be matrices")
+    bias = _blas_bias(bias, (m1.shape[0], m2.shape[1]), "aten.addmm")
+    return _blas_beta(bias, beta) + alpha * mx.matmul(m1, m2)
+
+
+def _addmv(bias, mat, vec, beta=1, alpha=1):
+    mat, vec = _mx(mat), _mx(vec)
+    if mat.ndim != 2 or vec.ndim != 1:
+        return _raise("aten.addmv: matrix x vector")
+    bias = _blas_bias(bias, (mat.shape[0],), "aten.addmv")
+    return _blas_beta(bias, beta) + alpha * mx.matmul(mat, vec)
+
+
+def _baddbmm(bias, m1, m2, beta=1, alpha=1):
+    m1, m2 = _mx(m1), _mx(m2)
+    if m1.ndim != 3 or m2.ndim != 3 or m1.shape[0] != m2.shape[0]:
+        return _raise("aten.baddbmm: 3-D operands with an equal batch dim")
+    bias = _blas_bias(bias, (m1.shape[0], m1.shape[1], m2.shape[2]), "aten.baddbmm")
+    return _blas_beta(bias, beta) + alpha * mx.matmul(m1, m2)
+
+
+def _addr(bias, vec1, vec2, beta=1, alpha=1):
+    vec1, vec2 = _mx(vec1), _mx(vec2)
+    if vec1.ndim != 1 or vec2.ndim != 1:
+        return _raise("aten.addr: vector operands")
+    bias = _blas_bias(bias, (vec1.shape[0], vec2.shape[0]), "aten.addr")
+    return _blas_beta(bias, beta) + alpha * _ger(vec1, vec2)
 
 
 def _inner(a, b):
@@ -2807,6 +2905,14 @@ _FUNC_SPECS = {
     "matmul": mx.matmul, "bmm": mx.matmul, "mm": mx.matmul,
     "addmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m1, m2),
     "baddbmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m1, m2),
+    "matmul": mx.matmul, "bmm": _bmm, "mm": _mm, "mv": _mv,
+    "dot": _dot, "vdot": _vdot,
+    # the BLAS beta/alpha family: beta=0 ignores `input`, NaN included,
+    # so every binding goes through _blas_beta (PT-AL-l)
+    "addmm": _addmm,
+    "baddbmm": _baddbmm,
+    "addmv": _addmv,
+    "addr": _addr,
     "add": lambda a, b, *k: _mx(a) + _mx(b),
     "sub": lambda a, b, *k: _mx(a) - _mx(b),
     "mul": lambda a, b, *k: _mx(a) * _mx(b),
