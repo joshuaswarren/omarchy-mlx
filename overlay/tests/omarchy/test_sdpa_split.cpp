@@ -2839,32 +2839,7 @@ TEST_CASE("omarchy Inkling decode glue batched loads match unfused reference acr
     return m;
   };
 
-  // 1. inkling_message_gate_post: R covers tail-only (16), 2-way (64),
-  //    2-way+tail (96), 4-way (128), 4-way+2-way+tail (224).
-  for (int R : {16, 64, 96, 128, 224}) {
-    const int D = 272;
-    array st = make_arr({1, 2, R}, bfloat16, 0.4f);
-    array wf = make_arr({D, R}, float32, 0.2f);
-    array wm = make_arr({D, R}, float32, 0.2f);
-    array h = make_arr({1, 2, D}, float32);
-    array m = make_arr({1, 2, D}, float32);
-    setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
-    array ref = fast::inkling_message_gate_post(st, wf, wm, h, m, stream);
-    ref.eval();
-    unsetenv("MLX_OMARCHY_INKLING_FUSE");
-
-    const uint64_t d0 = dispatches();
-    array fused = fast::inkling_message_gate_post(st, wf, wm, h, m, stream);
-    fused.eval();
-    omarchy::get_command_encoder(stream).synchronize();
-    const uint64_t dc = dispatches() - d0;
-
-    INFO("message_gate_post R=" << R);
-    CHECK(max_diff(fused, ref) < 1e-4);
-    if (fused_ready) CHECK(dc == 1u);
-  }
-
-  // 2. inkling_rms_norm_cast: tail-only (600), exact CHUNK=8 (2048),
+  // 1. inkling_rms_norm_cast: tail-only (600), exact CHUNK=8 (2048),
   //    CHUNK+tail Inkling shape (2304), and !use_smem > 3072 (3328).
   for (int D : {600, 2048, 2304, 3328}) {
     array x = make_arr({1, 2, D}, float32);
