@@ -187,12 +187,11 @@ def test_shader_contract_and_enum_tail() -> None:
         for line in m.group(1).splitlines()
         if line.split("//")[0].strip()
     ]
-    # Appended after the Inkling prefill attention kernel; later appends keep ids stable.
+    assert entries[-1] == "Count"
     assert (
-        entries.index("InklingRelAttentionPrefillCoopmat16BF16")
+        entries.index("QmmVecWordSubgroupBF16Q8G32R2S16W2")
         < entries.index("QmmPrefillCoopmat16NaxBF16")
         < entries.index("Count")
-        == len(entries) - 1
     )
 
 

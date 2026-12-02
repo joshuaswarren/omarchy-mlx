@@ -1687,6 +1687,13 @@ enum class ComputeKernel : uint16_t {
   // four 32-lane subgroups, 64x64x32 tile). Appended before Count so earlier
   // ComputeKernel ids stay stable.
   QmmPrefillCoopmat16NaxBF16,
+  // Workgroup-per-row suffix scan for long rows
+  // (shaders/scan_suffix_rows.comp, 256 lanes, tile-per-lane two-pass with a
+  // shared Hillis-Steele prefix; float32 accumulation for every float dtype).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  ScanRowsF32,
+  ScanRowsF16,
+  ScanRowsBF16,
   // Direct 16x16x16 bf16 cooperative-matrix tiled sorted-expert affine prefill
   // (shaders/gather_qmm_tile_affine_coopmat16_bf16.comp): native 5-bit bit-stream
   // decode inside the NAX tile load. Appended before Count so earlier ids stay stable.

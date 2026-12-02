@@ -3463,6 +3463,91 @@ class TestHistogramFamily(unittest.TestCase):
                   m(x3.numpy()), m(w3t.numpy()), m(b3.numpy()), 1, 0, 0),
               torch.conv_transpose3d(x3, w3t, b3, 1, 0, 0))
 
+    def test_view_copy_extras_parity(self):
+        """PT-AL-aa: materialized-view ops — every *_copy collapses to
+        its base op under value semantics; tensor_split keeps torch's
+        cut order; squeeze(dim) no-ops on non-1 axes. Parity vs torch."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        def got(name, *args, **kw):
+            return ATEN_TABLE[name](*args, **kw)
+
+        def eq(g, r):
+            self.assertTrue(torch.equal(
+                torch.from_numpy(np.array(g)), r), (np.array(g), r))
+
+        torch.manual_seed(11)
+        x = torch.randn(3, 4)
+        m = mx.array(x.numpy())
+
+        def eq_tup(g, r):
+            self.assertEqual(len(g), len(r))
+            for gi, ri in zip(g, r):
+                eq(gi, ri)
+
+        # view/permute/transpose family
+        eq(got("view_copy", m, (2, 6)), x.view(2, 6))
+        eq(got("view_copy", m, (12,)), x.view(12))
+        eq(got("permute_copy", m, (1, 0)), x.permute(1, 0))
+        eq(got("transpose_copy", m, 0, 1), x.transpose(0, 1))
+        eq(got("t_copy", m), x.t())
+        eq(got("expand_copy", m, (2, 3, 4)), x.expand(2, 3, 4))
+        eq(got("expand_copy", m, (-1, 4)), x.expand(-1, 4))
+        eq(got("narrow_copy", m, 1, 1, 2), x.narrow(1, 1, 2))
+        eq(got("narrow_copy", m, 1, -2, 2), x.narrow(1, -2, 2))
+
+        # squeeze/unsqueeze — non-1 dims are a torch no-op, not an error
+        s = torch.randn(1, 3, 1, 4)
+        ms = mx.array(s.numpy())
+        eq(got("squeeze_copy", ms), s.squeeze())
+        eq(got("squeeze_copy", ms, 0), s.squeeze(0))
+        eq(got("squeeze_copy", ms, [0, 2]), s.squeeze((0, 2)))
+        eq(got("squeeze_copy", ms, 1), s.squeeze(1))  # size-3 dim: no-op
+        eq(got("squeeze", m, 0), x.squeeze(0))        # bound op, same rule
+        eq(got("unsqueeze_copy", m, 0), x.unsqueeze(0))
+        eq(got("unsqueeze_copy", m, -1), x.unsqueeze(-1))
+
+        # diagonal/diagonal_copy — offsets and swapped dims
+        for off in (0, 1, -2):
+            eq(got("diagonal", m, off), x.diagonal(off))
+            eq(got("diagonal_copy", m, off), x.diagonal(off))
+        xb = torch.randn(2, 3, 4)
+        mb = mx.array(xb.numpy())
+        eq(got("diagonal", mb, 1, 0, 2), xb.diagonal(1, 0, 2))
+        eq(got("diagonal_copy", mb, -1, 1, 2), xb.diagonal(-1, 1, 2))
+
+        # unbind/unfold copies
+        eq_tup(got("unbind_copy", mb, 1), xb.unbind(1))
+        eq(got("unfold_copy", m, 1, 2, 1), x.unfold(1, 2, 1))
+        eq(got("unfold_copy", m, 0, 2, 2), x.unfold(0, 2, 2))
+
+        # tensor_split — int sections, index list, wrapped/clamped index
+        x1 = torch.randn(10)
+        m1 = mx.array(x1.numpy())
+        eq_tup(got("tensor_split", m1, 3), torch.tensor_split(x1, 3))
+        eq_tup(got("tensor_split", m1, [2, 7]),
+               torch.tensor_split(x1, [2, 7]))
+        eq_tup(got("tensor_split", m1, [9]), torch.tensor_split(x1, [9]))
+        eq_tup(got("tensor_split", m1, [-3]), torch.tensor_split(x1, [-3]))
+        eq_tup(got("tensor_split", m1, [5, 2]),
+               torch.tensor_split(x1, [5, 2]))
+        x2 = torch.randn(4, 7)
+        m2 = mx.array(x2.numpy())
+        eq_tup(got("tensor_split", m2, [2], 1),
+               torch.tensor_split(x2, [2], 1))
+
+        # unsafe split/chunk twins
+        eq_tup(got("unsafe_split", m2, 2, 1), x2.split(2, 1))
+        eq_tup(got("unsafe_split_with_sizes", m2, [2, 4, 1], 1),
+               torch.split_with_sizes(x2, [2, 4, 1], 1))
+        eq_tup(got("split_with_sizes_copy", m2, [2, 4, 1], 1),
+               torch.split_with_sizes(x2, [2, 4, 1], 1))
+        eq_tup(got("unsafe_chunk", m2, 3, 1), x2.chunk(3, 1))
+
     def test_shape_ops_extras_parity(self):
         """PT-AL-ab: block_diag, channel_shuffle, repeat_interleave,
         select_copy, slice_copy, masked_scatter — parity vs torch."""
@@ -3510,11 +3595,6 @@ class TestHistogramFamily(unittest.TestCase):
                   m(x3.numpy()), m(w3t.numpy()), m(b3.numpy()), 1, 0, 0),
               torch.conv_transpose3d(x3, w3t, b3, 1, 0, 0))
 
-    def test_fft_variants_parity(self):
-        """PT-AL-t: rfft2/rfftn/irfft2/irfftn direct, hfft/ihfft and the
-        2/N-dim Hermitian variants composed via conj+norm-swap
-        (hfftn = prod(s)*irfftn(conj)), fftfreq/rfftfreq — parity vs
-        torch.fft including non-default norms and explicit s."""
     def test_pad_ah_family_parity(self):
         """PT-AL-ah: constant_pad_nd, reflection/replication pads and
         their backwards — pad pairs are last-dim-first; backwards fold
@@ -4091,6 +4171,63 @@ class TestHistogramFamily(unittest.TestCase):
                           m, mx.array(full.numpy()),
                           mx.array(np.array([1.0, 2.0])))
 
+    def test_fft_variants_parity(self):
+        """PT-AL-t: rfft2/rfftn/irfft2/irfftn direct, hfft/ihfft and the
+        2/N-dim Hermitian variants composed via conj+norm-swap
+        (hfftn = prod(s)*irfftn(conj)), fftfreq/rfftfreq — parity vs
+        torch.fft including non-default norms and explicit s."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(31)
+
+        def to_t(v):
+            return torch.from_numpy(np.array(v))
+
+        def eq(got, ref, name, tol=1e-4):
+            g = to_t(got)
+            self.assertTrue(torch.allclose(g, ref.resolve_conj()
+                                         if ref.is_conj() else ref,
+                                         atol=tol), (name, g, ref))
+        x = torch.randn(4, 5) + 1j * torch.randn(4, 5)
+        xm = mx.array(x.numpy())
+        xr = torch.randn(4, 5)
+        xrm = mx.array(xr.numpy())
+
+        # direct r/i variants across dims, s, and norms
+        for name, tfn, inp in (
+                ("fft_rfft2", torch.fft.rfft2, xr),
+                ("fft_irfft2", torch.fft.irfft2, x),
+                ("fft_rfftn", torch.fft.rfftn, xr),
+                ("fft_irfftn", torch.fft.irfftn, x)):
+            im = mx.array(inp.numpy())
+            eq(ATEN_TABLE[name](im), tfn(inp), name)
+            for norm in ("forward", "ortho"):
+                eq(ATEN_TABLE[name](im, None, None, norm),
+                   tfn(inp, norm=norm), f"{name}/{norm}")
+        # explicit s on the n-dim forms
+        eq(ATEN_TABLE["fft_rfftn"](xrm, [4, 8], None, None),
+           torch.fft.rfftn(xr, s=(4, 8)), "rfftn s")
+        eq(ATEN_TABLE["fft_irfftn"](xm, [4, 7], None, None),
+           torch.fft.irfftn(x, s=(4, 7)), "irfftn s")
+
+        # 1-D Hermitian pair: default n=2*(m-1), explicit n, norms
+        h = torch.randn(8) + 0j
+        hm = mx.array(h.numpy())
+        eq(ATEN_TABLE["fft_hfft"](hm), torch.fft.hfft(h), "hfft")
+        eq(ATEN_TABLE["fft_hfft"](hm, 12), torch.fft.hfft(h, 12), "hfft n")
+        eq(ATEN_TABLE["fft_hfft"](hm, None, -1, "forward"),
+           torch.fft.hfft(h, norm="forward"), "hfft fwd")
+        eq(ATEN_TABLE["fft_ihfft"](xrm), torch.fft.ihfft(xr), "ihfft")
+        eq(ATEN_TABLE["fft_ihfft"](mx.array(xr[0].numpy())),
+           torch.fft.ihfft(xr[0]), "ihfft 1d")
+        eq(ATEN_TABLE["fft_ihfft"](mx.array(xr[0].numpy()), None, -1,
+                                   "forward"),
+           torch.fft.ihfft(xr[0], norm="forward"), "ihfft fwd")
+
     def test_batch_norm_family_parity(self):
         import mlx.core as mx
         import numpy as np
@@ -4623,6 +4760,121 @@ class TestHistogramFamily(unittest.TestCase):
         hold("to_dense", xf)
         hold("alias_copy", xf)
 
+    def test_grid_sampler_parity(self):
+        """PT-AL-au: grid_sampler 2d/3d fwd+bwd across mode/pad/align,
+        incl. OOB folds, and the _add_relu/_chunk_cat spellings."""
+        import mlx.core as mx
+        import torch
+        from mlx.omarchy_torch import ATEN_TABLE
+        torch.manual_seed(0)
+        np = __import__("numpy")
+        aten = torch.ops.aten
+
+        x2 = torch.randn(2, 3, 5, 7)
+        g2 = torch.rand(2, 4, 6, 2) * 2 - 1
+        g2[0, 0, 0] = torch.tensor([3.0, -2.0])   # exercises the fold
+        g2[0, 1, 1] = torch.tensor([-1.02, 1.0])  # rim-adjacent reflection
+        x3 = torch.randn(2, 3, 4, 5, 6)
+        g3 = torch.rand(2, 3, 4, 5, 3) * 2 - 1
+        g3[0, 0, 0, 0] = torch.tensor([2.5, -3.0, 1.8])
+
+        for nd, x, grid in ((2, x2, g2), (3, x3, g3)):
+            fwd = getattr(aten, f"grid_sampler_{nd}d")
+            bwd = getattr(aten, f"grid_sampler_{nd}d_backward")
+            modes = (0, 1) if nd == 3 else (0, 1, 2)
+            for m in modes:
+                for p in (0, 1, 2):
+                    for al in (False, True):
+                        ref = fwd(x, grid, m, p, al)
+                        got = ATEN_TABLE[f"grid_sampler_{nd}d"](
+                            mx.array(x.numpy()), mx.array(grid.numpy()),
+                            m, p, al)
+                        self.assertTrue(torch.allclose(
+                            torch.from_numpy(np.array(got)), ref, atol=2e-5),
+                            (nd, m, p, al))
+                        go = torch.randn_like(ref)
+                        rg, rr = bwd(go, x, grid, m, p, al, [True, True])
+                        gi, gg = ATEN_TABLE[f"grid_sampler_{nd}d_backward"](
+                            mx.array(go.numpy()), mx.array(x.numpy()),
+                            mx.array(grid.numpy()), m, p, al, [True, True])
+                        tol = 4e-5 if m == 2 else 3e-4
+                        self.assertTrue(torch.allclose(
+                            torch.from_numpy(np.array(gi)), rg, atol=tol))
+                        self.assertTrue(torch.allclose(
+                            torch.from_numpy(np.array(gg)), rr, atol=tol))
+        # output_mask: mask[0]=False drops grad_input (aten returns None)
+        go = torch.randn(2, 3, 4, 6)
+        refb = aten.grid_sampler_2d_backward(go, x2, g2, 0, 0, False,
+                                             [False, True])
+        gi, gg = ATEN_TABLE["grid_sampler_2d_backward"](
+            mx.array(go.numpy()), mx.array(x2.numpy()),
+            mx.array(g2.numpy()), 0, 0, False, [False, True])
+        self.assertIsNone(gi)
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(gg)), refb[1], atol=3e-4))
+
+        a = torch.randn(3, 4)
+        b = torch.randn(3, 4)
+        for name, op in (("_add_relu", aten._add_relu),
+                         ("_add_relu_", aten._add_relu_)):
+            ref = op(a.clone(), b.clone(), alpha=2.0)
+            got = ATEN_TABLE[name](mx.array(a.numpy()), mx.array(b.numpy()),
+                                   2.0)
+            self.assertTrue(torch.allclose(
+                torch.from_numpy(np.array(got)), ref, atol=1e-6))
+
+        # wEJ: zero-pad gathers the clamped edge value x zero weight, so a
+        # NaN edge leaks through OOB taps (aten skips the tap -> 0.0).
+        xn = x2.clone()
+        xn[..., 0] = float("nan")
+        goob = torch.full((2, 2, 2, 2), 3.0)
+        ref = aten.grid_sampler_2d(xn, goob, 0, 0, False)
+        got = ATEN_TABLE["grid_sampler_2d"](
+            mx.array(xn.numpy()), mx.array(goob.numpy()), 0, 0, False)
+        self.assertTrue(torch.equal(
+            torch.from_numpy(np.array(got)), ref))
+        self.assertTrue(bool(torch.eq(ref, 0.0).all()))
+        go = torch.randn(2, 3, 2, 2)
+        rg, rr = aten.grid_sampler_2d_backward(
+            go, xn, goob, 0, 0, False, [True, True])
+        gi, gg = ATEN_TABLE["grid_sampler_2d_backward"](
+            mx.array(go.numpy()), mx.array(xn.numpy()),
+            mx.array(goob.numpy()), 0, 0, False, [True, True])
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(gi)), rg, atol=1e-6))
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(gg)), rr, atol=1e-6))
+        self.assertFalse(bool(np.isnan(np.array(gg)).any()))
+
+        # wEJ: _add_relu_ rebinds its operand; a graph reading the operand
+        # after the call sees the mutated value.
+        from mlx.omarchy_torch import make_compiled_executor
+
+        class _AR(torch.nn.Module):
+            def forward(self, a, b, c):
+                torch.ops.aten._add_relu_(a, b, alpha=2.0)
+                return (a + c,)
+
+        aa = torch.randn(3, 4)
+        bb = torch.rand(3, 4)
+        cc = torch.randn(3, 4)
+        gm = torch.fx.symbolic_trace(_AR())
+        ref = _AR()(aa.clone(), bb.clone(), cc.clone())[0]
+        run = make_compiled_executor(gm)
+        got = run(aa.clone(), bb.clone(), cc.clone())[0]
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5))
+
+        for ts, dim, nc in (
+            ([torch.randn(4, 6), torch.randn(3, 6)], 0, 2),
+            ([torch.randn(4, 6), torch.randn(4, 9)], 1, 2),
+            ([torch.randn(2, 4, 6), torch.randn(2, 4, 10)], 2, 3),
+        ):
+            ref = aten._chunk_cat(ts, dim, nc)
+            got = ATEN_TABLE["_chunk_cat"](
+                [mx.array(t.numpy()) for t in ts], dim, nc)
+            got = torch.from_numpy(np.array(got))
+            self.assertEqual(tuple(got.shape), tuple(ref.shape))
+            self.assertTrue(torch.equal(got, ref))
 
 class TestBatchNormGroupNormFamily(unittest.TestCase):
     """PT-AL-at: batch/group-norm backward and the internal BN spellings.
