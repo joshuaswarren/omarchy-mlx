@@ -2331,7 +2331,11 @@ def _pnorm_last(d, p):
     d = mx.abs(d)
     if p == 0:
         return mx.sum((d != 0).astype(mx.float32), axis=-1)
-    if p == float("inf") or p == float("-inf"):
+    if p < 0:
+        # dist/pdist/cdist reject negative p (incl. -inf); pairwise_
+        # distance is the lone -inf-tolerant member and has its own path.
+        return _raise("aten p-norm: p must be non-negative")
+    if p == float("inf"):
         return mx.max(d, axis=-1)
     return mx.power(mx.sum(mx.power(d, p), axis=-1), 1.0 / p)
 
@@ -2350,6 +2354,8 @@ def _pairwise_distance(x1, x2, p=2.0, eps=1e-6, keepdim=False):
         out = mx.sum((d != 0).astype(mx.float32), axis=1)
     elif p == float("inf"):
         out = mx.max(d, axis=1)
+    elif p == float("-inf"):
+        out = mx.min(d, axis=1)
     else:
         out = mx.power(mx.sum(mx.power(d, p), axis=1), 1.0 / p)
     if keepdim:

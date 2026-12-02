@@ -2368,13 +2368,13 @@ class TestHistogramFamily(unittest.TestCase):
         # pairwise_distance: dim-1 norm, eps inside, keepdim
         a2, b2 = torch.randn(5, 4), torch.randn(5, 4)
         a2m, b2m = mx.array(a2.numpy()), mx.array(b2.numpy())
-        for p, kd in ((2.0, False), (1.0, True), (float("inf"), False)):
+        for p, kd in ((2.0, False), (1.0, True), (float("inf"), False),
+                      (float("-inf"), False)):
             got = to_t(ATEN_TABLE["pairwise_distance"](
                 a2m, b2m, p, 1e-6, kd))
             ref = TF.pairwise_distance(a2, b2, p=p, keepdim=kd)
             self.assertTrue(torch.allclose(got, ref, atol=1e-5),
                             (p, kd, got, ref))
-
         # pdist: condensed (i<j) row-major ordering across p
         px = torch.randn(6, 4)
         pxm = mx.array(px.numpy())
@@ -2395,6 +2395,12 @@ class TestHistogramFamily(unittest.TestCase):
                                   else "use_mm_for_euclid_dist")
                 self.assertTrue(torch.allclose(got, ref, atol=1e-4),
                                 (p, cm))
+        # negative p (incl. -inf) is rejected by dist/pdist/cdist
+        for fn, args in (("dist", (xm, ym, float("-inf"))),
+                         ("pdist", (pxm, float("-inf"))),
+                         ("cdist", (c1m, c2m, float("-inf"), None))):
+            with self.assertRaises(NotImplementedError, msg=fn):
+                ATEN_TABLE[fn](*args)
         self.assertTrue(torch.allclose(
             to_t(ATEN_TABLE["_euclidean_dist"](c1m, c2m)),
             torch.cdist(c1, c2, p=2.0), atol=1e-5))
