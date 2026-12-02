@@ -1155,6 +1155,144 @@ def _scatter(a, dim, index, src, add=False):
     return cur.astype(a.dtype)
 
 
+def _axis_key(nd, dim, index):
+    key = [slice(None)] * nd
+    key[dim % nd] = index
+    return tuple(key)
+
+
+def _index_add(a, dim, index, source, alpha=1):
+    # aten.index_add(self, dim, index, source, alpha): accumulate is
+    # order-independent so .at handles duplicates and any rank.
+    a = _mx(a)
+    key = _axis_key(a.ndim, int(dim), _mx(index).astype(mx.int32))
+    return a.at[key].add(_mx(source) * alpha)
+
+
+def _slice_index_for_dim(a, dim, index):
+    # index_copy/fill take a 1-D index for one dim; put_along_axis wants
+    # the index grid broadcast over the slice it writes.
+    idx = _mx(index).astype(mx.int32)
+    shape = [1] * a.ndim
+    shape[int(dim) % a.ndim] = idx.shape[0]
+    slice_shape = list(a.shape)
+    slice_shape[int(dim) % a.ndim] = idx.shape[0]
+    return mx.broadcast_to(idx.reshape(shape), tuple(slice_shape))
+
+
+def _index_copy(a, dim, index, source):
+    # put_along_axis resolves duplicate indices last-write-wins, which is
+    # torch's index_copy behavior on CPU.
+    a = _mx(a)
+    return mx.put_along_axis(
+        a, _slice_index_for_dim(a, dim, index), _mx(source), axis=int(dim))
+
+
+def _index_fill(a, dim, index, value):
+    a = _mx(a)
+    grid = _slice_index_for_dim(a, dim, index)
+    v = mx.broadcast_to(
+        mx.array(value, dtype=a.dtype), grid.shape)
+    return mx.put_along_axis(a, grid, v, axis=int(dim))
+
+
+def _index_put(a, indices, values, accumulate=False):
+    # aten.index_put(self, indices, values, accumulate). Non-accumulating
+    # writes with duplicate coordinates are UB in torch; CPU happens to
+    # write last, so dedupe keeping the last occurrence for determinism.
+    a = _mx(a)
+    key = tuple(_mx(i).astype(mx.int32) for i in indices)
+    v = _mx(values)
+    if accumulate:
+        return a.at[key].add(v)
+    lin = np.zeros(len(key[0]), dtype=np.int64)
+    strides = np.cumprod(
+        [1] + [a.shape[d] for d in range(a.ndim)][::-1])[:-1][::-1]
+    for i, k in enumerate(key):
+        lin += np.asarray(k, dtype=np.int64) * int(strides[i])
+    _, last = np.unique(lin[::-1], return_index=True)
+    keep = sorted(len(lin) - 1 - last)
+    key = tuple(mx.array(np.asarray(k)[keep]) for k in key)
+    vn = np.asarray(v)
+    v = mx.array(vn.reshape(-1)[keep].reshape(
+        (-1,) + vn.shape[1:]) if vn.ndim > 1 else vn.reshape(-1)[keep])
+    return a.at[key].multiply(mx.zeros_like(v)).at[key].add(v)
+
+
+def _index_reduce(a, dim, index, source, reduce, include_self=True):
+    # aten.index_reduce(self, dim, index, source, reduce, include_self).
+    # Accumulate ops are order-independent; include_self=False would need
+    # a masked base so it defers.
+    if not include_self:
+        return _raise("aten.index_reduce include_self=False")
+    a = _mx(a)
+    key = _axis_key(a.ndim, int(dim), _mx(index).astype(mx.int32))
+    src = _mx(source)
+    if reduce == "prod":
+        return a.at[key].multiply(src)
+    if reduce == "amin":
+        return a.at[key].minimum(src)
+    if reduce == "amax":
+        return a.at[key].maximum(src)
+    if reduce == "mean":
+        num = a.at[key].add(src)
+        cnt = mx.ones_like(a).at[key].add(mx.ones_like(src))
+        return num / cnt
+    return _raise(f"aten.index_reduce reduce {reduce}")
+
+
+def _scatter_reduce(a, dim, index, src, reduce, include_self=True):
+    # aten.scatter_reduce(self, dim, index, src, reduce, include_self):
+    # index has src's shape; other axes get broadcast arange grids so the
+    # .at key is a full coordinate set. Reduce ops are order-independent;
+    # include_self=False defers.
+    if not include_self:
+        return _raise("aten.scatter_reduce include_self=False")
+    a, src = _mx(a), _mx(src)
+    idx = _mx(index).astype(mx.int32)
+    dim = int(dim) % a.ndim
+    key = []
+    for d in range(a.ndim):
+        if d == dim:
+            key.append(idx)
+        else:
+            shape = [1] * a.ndim
+            shape[d] = idx.shape[d]
+            key.append(mx.broadcast_to(
+                mx.arange(idx.shape[d]).reshape(shape), idx.shape))
+    if reduce == "sum":
+        return a.at[tuple(key)].add(src)
+    if reduce == "prod":
+        return a.at[tuple(key)].multiply(src)
+    if reduce == "amin":
+        return a.at[tuple(key)].minimum(src)
+    if reduce == "amax":
+        return a.at[tuple(key)].maximum(src)
+    if reduce == "mean":
+        num = a.at[tuple(key)].add(src)
+        cnt = mx.ones_like(a).at[tuple(key)].add(mx.ones_like(src))
+        return num / cnt
+    return _raise(f"aten.scatter_reduce reduce {reduce}")
+
+
+def _masked_scatter(a, mask, source):
+    # aten.masked_scatter(self, mask, source): source's flat elements fill
+    # the True positions in row-major order. torch errors when source has
+    # fewer elements than Trues — deferred, not wrapped. cumsum gives each
+    # True position its ordinal into source.
+    a = _mx(a)
+    m = _bool_mask(mask, "aten.masked_scatter").reshape(-1)
+    src = _mx(source).reshape(-1)
+    n_src = src.shape[0]
+    n_true = int(np.asarray(m).sum())
+    if n_src < n_true:
+        return _raise("aten.masked_scatter short source")
+    flat = a.reshape(-1)
+    order = mx.cumsum(m.astype(mx.int32)) - 1
+    got = src[mx.maximum(order, 0)]
+    return mx.where(m, got, flat).reshape(a.shape)
+
+
 def _take(a, index):
     # aten.take(input, index): flatten first, then gather.
     return mx.take(mx.flatten(_mx(a)), _mx(index).astype(mx.int32))
@@ -3325,6 +3463,22 @@ _FUNC_SPECS = {
     "scatter_": lambda a, dim, i, src: _scatter(a, dim, i, src),
     "scatter_add": lambda a, dim, i, src: _scatter(a, dim, i, src, add=True),
     "scatter_add_": lambda a, dim, i, src: _scatter(a, dim, i, src, add=True),
+    # indexed writes/accumulations (PT-AL-q): .at covers any rank for the
+    # order-independent reduce modes; puts dedupe last-write-wins.
+    "index_add": _index_add,
+    "index_add_": _index_add,
+    "index_copy": _index_copy,
+    "index_copy_": _index_copy,
+    "index_fill": _index_fill,
+    "index_fill_": _index_fill,
+    "index_put": _index_put,
+    "index_put_": _index_put,
+    "index_reduce": _index_reduce,
+    "index_reduce_": _index_reduce,
+    "scatter_reduce": _scatter_reduce,
+    "scatter_reduce_": _scatter_reduce,
+    "masked_scatter": _masked_scatter,
+    "masked_scatter_": _masked_scatter,
     "take": _take,
     # the histogram family (calibration), PT-HIST-a: mx has no bincount,
     # so both lower through sort + searchsorted bin boundaries.
