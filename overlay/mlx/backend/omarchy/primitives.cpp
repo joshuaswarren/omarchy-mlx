@@ -23618,9 +23618,11 @@ void InklingMoeRouter::eval_gpu(
     encoder.add_temporary(scores);
 
     omarchy::ComputeParams p1;
+    const bool scores_multi = (N >= 2u && N <= 8u);
     p1.count = checked_u32(N, tag, idx_out);
     p1.matrix_m = checked_u32(E, tag, idx_out);
     p1.matrix_n = checked_u32(D, tag, idx_out);
+    p1.flags = scores_multi ? 1u : 0u;
     p1.lhs_offset = checked_item_offset(xv, xv.size(), tag, idx_out);
     p1.rhs_offset = checked_item_offset(wt, wt.size(), tag, idx_out);
     p1.output_offset = 0u;
@@ -23631,7 +23633,7 @@ void InklingMoeRouter::eval_gpu(
         b1,
         p1,
         checked_u32((E + 3u) / 4u, tag, idx_out),
-        checked_u32(N, tag, idx_out),
+        scores_multi ? 1u : checked_u32(N, tag, idx_out),
         1u);
 
     omarchy::ComputeParams p2;
@@ -24062,7 +24064,7 @@ void InklingQkvrNorm::eval_gpu(
   params.count = checked_u32(N, tag, qo);
   params.matrix_m = total_heads;
   params.matrix_n = checked_u32(Dq, tag, qo);
-  params.flags = (tau_ != 1.0f) ? 1u : 0u;
+  params.flags = ((tau_ != 1.0f) ? 1u : 0u) | (transpose_qkv_ ? 2u : 0u);
   params.alpha = qk_threshold_;
   params.beta = tau_;
   params.lhs_offset = checked_item_offset(qv, qv.size(), tag, qo);

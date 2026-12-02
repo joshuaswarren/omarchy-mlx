@@ -78,14 +78,14 @@ void main() {
       uint h0 = params.shape[0] + d;
       uint m0 = params.shape[1] + d;
       uint o0 = params.output_offset + d;
-      out_data.values[o0] = (1.0 - tanh(df0)) * h_data.values[h0] + tanh(dm0) * msg_data.values[m0];
-      if (N > 1u) out_data.values[o0 + D] = (1.0 - tanh(df1)) * h_data.values[h0 + h_stride] + tanh(dm1) * msg_data.values[m0 + m_stride];
-      if (N > 2u) out_data.values[o0 + 2u * D] = (1.0 - tanh(df2)) * h_data.values[h0 + 2u * h_stride] + tanh(dm2) * msg_data.values[m0 + 2u * m_stride];
-      if (N > 3u) out_data.values[o0 + 3u * D] = (1.0 - tanh(df3)) * h_data.values[h0 + 3u * h_stride] + tanh(dm3) * msg_data.values[m0 + 3u * m_stride];
-      if (N > 4u) out_data.values[o0 + 4u * D] = (1.0 - tanh(df4)) * h_data.values[h0 + 4u * h_stride] + tanh(dm4) * msg_data.values[m0 + 4u * m_stride];
-      if (N > 5u) out_data.values[o0 + 5u * D] = (1.0 - tanh(df5)) * h_data.values[h0 + 5u * h_stride] + tanh(dm5) * msg_data.values[m0 + 5u * m_stride];
-      if (N > 6u) out_data.values[o0 + 6u * D] = (1.0 - tanh(df6)) * h_data.values[h0 + 6u * h_stride] + tanh(dm6) * msg_data.values[m0 + 6u * m_stride];
-      if (N > 7u) out_data.values[o0 + 7u * D] = (1.0 - tanh(df7)) * h_data.values[h0 + 7u * h_stride] + tanh(dm7) * msg_data.values[m0 + 7u * m_stride];
+      out_data.values[o0] = fma(tanh(dm0), msg_data.values[m0], (1.0 - tanh(df0)) * h_data.values[h0]);
+      if (N > 1u) out_data.values[o0 + D] = fma(tanh(dm1), msg_data.values[m0 + m_stride], (1.0 - tanh(df1)) * h_data.values[h0 + h_stride]);
+      if (N > 2u) out_data.values[o0 + 2u * D] = fma(tanh(dm2), msg_data.values[m0 + 2u * m_stride], (1.0 - tanh(df2)) * h_data.values[h0 + 2u * h_stride]);
+      if (N > 3u) out_data.values[o0 + 3u * D] = fma(tanh(dm3), msg_data.values[m0 + 3u * m_stride], (1.0 - tanh(df3)) * h_data.values[h0 + 3u * h_stride]);
+      if (N > 4u) out_data.values[o0 + 4u * D] = fma(tanh(dm4), msg_data.values[m0 + 4u * m_stride], (1.0 - tanh(df4)) * h_data.values[h0 + 4u * h_stride]);
+      if (N > 5u) out_data.values[o0 + 5u * D] = fma(tanh(dm5), msg_data.values[m0 + 5u * m_stride], (1.0 - tanh(df5)) * h_data.values[h0 + 5u * h_stride]);
+      if (N > 6u) out_data.values[o0 + 6u * D] = fma(tanh(dm6), msg_data.values[m0 + 6u * m_stride], (1.0 - tanh(df6)) * h_data.values[h0 + 6u * h_stride]);
+      if (N > 7u) out_data.values[o0 + 7u * D] = fma(tanh(dm7), msg_data.values[m0 + 7u * m_stride], (1.0 - tanh(df7)) * h_data.values[h0 + 7u * h_stride]);
     }
     return;
   }
@@ -112,9 +112,10 @@ void main() {
   df = subgroupAdd(df);
   dm = subgroupAdd(dm);
   if (lane == 0u) {
-    out_data.values[params.output_offset + t * D + d] =
-        (1.0 - tanh(df)) * h_data.values[params.shape[0] + t * h_stride + d] +
-        tanh(dm) * msg_data.values[params.shape[1] + t * m_stride + d];
+    out_data.values[params.output_offset + t * D + d] = fma(
+        tanh(dm),
+        msg_data.values[params.shape[1] + t * m_stride + d],
+        (1.0 - tanh(df)) * h_data.values[params.shape[0] + t * h_stride + d]);
   }
 #else
   uint d = gl_GlobalInvocationID.x;
