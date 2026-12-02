@@ -34,7 +34,10 @@ per row, compiles it with glslc (fp8 rows go through a bf16 base +
 (non-subgroup scope, 64-bit operands, non-32-bit accumulators, mixed fp8)
 print SKIP with the reason, and sat=1 rows print the shared-proof NOTE —
 so the sweep output is a complete account of the advertised table.
-`./run-m5.sh sweep --list` classifies without running.
+`./run-m5.sh sweep --list` classifies without running, and
+`./sweep.py --list --props-file <captured-props-log>` classifies a saved
+props dump with no GPU at all — the leg plan can be reviewed host-side
+before any hardware time is spent.
 
 After a batch, `./run-m5.sh receipt run.log` folds the captured log into
 the receipt's results section — a per-leg verdict table plus the `device:`
