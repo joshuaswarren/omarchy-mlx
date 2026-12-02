@@ -12,6 +12,7 @@ A step through a streamed layer synchronizes once, to read the router's picks. A
 import json
 import os
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import mlx.core as mx
@@ -20,6 +21,7 @@ import numpy as np
 
 _PROJ = {"fc1": "up_proj", "fc2": "down_proj"}
 _ONE_BYTE = {"U8", "F8_E4M3", "F8_E5M2"}
+READERS = 4
 
 
 class ExpertStore:
@@ -33,6 +35,7 @@ class ExpertStore:
         self.held = 0
         self.hits = self.misses = self.read_bytes = 0
         self._files = {}
+        self._pool = None
 
     def _tensor(self, name):
         """(fd, absolute byte offset, shape) of a one-byte-per-element tensor in its shard."""
@@ -48,34 +51,57 @@ class ExpertStore:
         return fd, base + info["data_offsets"][0], info["shape"]
 
     def _slice(self, name, expert, words):
+        """One expert's bytes of a tensor as numpy (thread-safe: pread on a shared fd, headers read beforehand)."""
         fd, offset, shape = self._tensor(name)
         size = int(np.prod(shape[1:]))
         raw = os.pread(fd, size, offset + expert * size)
         if len(raw) != size:
             raise OSError(f"short read of {name} expert {expert}: {len(raw)} of {size} bytes")
-        self.read_bytes += size
         array = np.frombuffer(raw, np.uint8).reshape(shape[1], -1)
-        return mx.array(array.view(np.uint32) if words else array)
+        return array.view(np.uint32) if words else array
+
+    def _read(self, layer, fc, expert):
+        stem = f"layers.{layer}.feed_forward.{_PROJ[fc]}"
+        return self._slice(stem, expert, True), self._slice(stem + "_scale", expert, False)
 
     def get(self, layer, fc, expert):
         """(weight as uint32 words, E8M0 scales) of one expert's fc1 or fc2, in the QuantizedSwitchLinear layout."""
-        key = (layer, fc, expert)
-        hit = self.cache.get(key)
-        if hit is not None:
-            self.hits += 1
-            self.cache.move_to_end(key)
-            return hit
-        self.misses += 1
-        stem = f"layers.{layer}.feed_forward.{_PROJ[fc]}"
-        pair = (self._slice(stem, expert, True), self._slice(stem + "_scale", expert, False))
-        size = pair[0].nbytes + pair[1].nbytes
-        while self.cache and self.held + size > self.cache_bytes:
-            _, old = self.cache.popitem(last=False)
-            self.held -= old[0].nbytes + old[1].nbytes
-        if size <= self.cache_bytes:
-            self.cache[key] = pair
-            self.held += size
-        return pair
+        return self.get_many(layer, [(fc, expert)])[0]
+
+    def get_many(self, layer, wanted):
+        """get() for every (fc, expert) of one step; the misses are read with READERS parallel preads (wDE measured
+        +18 % read rate on the Spark USB SSD and +34 % on the 13-inch NVMe with 4, omarchy-cluster#178)."""
+        missing = [k for k in dict.fromkeys(wanted) if (layer, *k) not in self.cache]
+        for fc in {fc for fc, _ in missing}:  # open shards and parse headers before the threads share them
+            stem = f"layers.{layer}.feed_forward.{_PROJ[fc]}"
+            self._tensor(stem), self._tensor(stem + "_scale")
+        if len(missing) > 1:
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(READERS)
+            raw = dict(zip(missing, self._pool.map(lambda k: self._read(layer, *k), missing)))
+        else:
+            raw = {k: self._read(layer, *k) for k in missing}
+        out = []
+        for fc, expert in wanted:
+            key = (layer, fc, expert)
+            hit = self.cache.get(key)
+            if hit is not None:
+                self.hits += 1
+                self.cache.move_to_end(key)
+                out.append(hit)
+                continue
+            self.misses += 1
+            pair = tuple(mx.array(a) for a in raw[(fc, expert)])
+            size = pair[0].nbytes + pair[1].nbytes
+            self.read_bytes += size
+            while self.cache and self.held + size > self.cache_bytes:
+                _, old = self.cache.popitem(last=False)
+                self.held -= old[0].nbytes + old[1].nbytes
+            if size <= self.cache_bytes:
+                self.cache[key] = pair
+                self.held += size
+            out.append(pair)
+        return out
 
 
 class StreamedSwitchMLP(nn.Module):
@@ -95,8 +121,9 @@ class StreamedSwitchMLP(nn.Module):
 
     def __call__(self, x, indices):
         picked, local = np.unique(np.array(indices), return_inverse=True)
-        for fc in _PROJ:
-            parts = [self._store.get(self._layer, fc, int(e)) for e in picked]
+        pairs = self._store.get_many(self._layer, [(fc, int(e)) for fc in _PROJ for e in picked])
+        for i, fc in enumerate(_PROJ):
+            parts = pairs[i * len(picked) : (i + 1) * len(picked)]
             linear = getattr(self.switch, fc)
             linear.weight = mx.stack([p[0] for p in parts])
             linear.scales = mx.stack([p[1] for p in parts])
