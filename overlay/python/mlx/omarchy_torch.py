@@ -778,16 +778,23 @@ def _linalg_lstsq(a, b, rcond=None, driver=None):
     U, S, Vt = mx.linalg.svd(a)
     if rcond is None:
         rcond = float(np.finfo(np.float32).eps) * max(m, n)
-    smax = float(mx.max(S).item())
+    smax = mx.max(S, axis=-1, keepdims=True)
     rank_mask = S > rcond * smax
-    rank = mx.sum(rank_mask.astype(mx.int32)).astype(mx.int64)
+    rank = mx.sum(rank_mask.astype(mx.int32), axis=-1).astype(mx.int64)
     Sinv = mx.where(rank_mask, 1.0 / mx.maximum(S, 1e-30), 0.0)
     k = min(m, n)
-    Utb = U.mT[:k] @ b
-    sol = Vt.mT[:, :k] @ (Utb * Sinv.reshape(
+    vec_rhs = b.ndim == a.ndim - 1
+    b_mat = mx.expand_dims(b, -1) if vec_rhs else b
+    Utb = U.mT[..., :k, :] @ b_mat
+    sol_mat = Vt.mT[..., :, :k] @ (Utb * Sinv.reshape(
         Sinv.shape + (1,) * (Utb.ndim - Sinv.ndim)))
-    want_res = driver in ("gelsd", "gels", "gelss") and m > n
-    residuals = mx.sum((b - a @ sol) ** 2, axis=-b.ndim) if want_res \
+    sol = sol_mat[..., 0] if vec_rhs else sol_mat
+    # aten emits residuals only when every batch matrix has full column
+    # rank under gelsd/gelss; gels (QR) computes them whenever m > n.
+    full_rank = bool(mx.min(rank).item() == n)
+    want_res = driver in ("gelsd", "gels", "gelss") and m > n \
+        and (driver == "gels" or full_rank)
+    residuals = mx.sum((b_mat - a @ sol_mat) ** 2, axis=-2) if want_res \
         else mx.zeros((0,), dtype=b.dtype)
     if driver == "gels":
         rank = mx.zeros((0,), dtype=mx.int64)

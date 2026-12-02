@@ -3697,6 +3697,21 @@ class TestHistogramFamily(unittest.TestCase):
         for drv in ("gelsd", "gels", "gelss", "gelsy"):
             close(ATEN_TABLE["linalg_lstsq"](At, bv, driver=drv),
                   torch.ops.aten.linalg_lstsq(At, bv, driver=drv))
+        # batched lstsq: per-matrix rank/cutoff, [..., :k] slices, and
+        # per-batch residuals — covers both matrix and vector rhs.
+        Als, Bls, Vls = torch.randn(3, 6, 4), torch.randn(3, 6, 2), \
+            torch.randn(3, 6)
+        for drv in ("gelsd", "gels", "gelss", "gelsy"):
+            close(ATEN_TABLE["linalg_lstsq"](Als, Bls, driver=drv),
+                  torch.ops.aten.linalg_lstsq(Als, Bls, driver=drv))
+            close(ATEN_TABLE["linalg_lstsq"](Als, Vls, driver=drv),
+                  torch.ops.aten.linalg_lstsq(Als, Vls, driver=drv))
+        # rank is per-matrix: batch 1's duplicated column drops its rank,
+        # and aten then emits empty residuals for the whole call
+        Ar = torch.randn(3, 6, 4)
+        Ar[1, :, 0] = Ar[1, :, 1]
+        close(ATEN_TABLE["linalg_lstsq"](Ar, Bls, driver="gelsd"),
+              torch.ops.aten.linalg_lstsq(Ar, Bls, driver="gelsd"))
 
         # condition numbers and matrix norms across the ord vocabulary
         for p in (None, "fro", "nuc", 1, -1, 2, -2,
