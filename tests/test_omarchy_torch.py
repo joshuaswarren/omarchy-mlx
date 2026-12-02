@@ -392,6 +392,50 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         self.assertTrue(bool(got) == torch.ops.aten.allclose.default(x23, x23))
         torch.manual_seed(1)
 
+    def test_nan_inf_sign_family(self):
+        """Q-54: isnan/isinf/isposinf/isneginf/sign/sgn with aten NaN/inf/-0.0
+        semantics in the wheel backend: sign(0)=0, sign(-0.0)=0.0,
+        sign(NaN)=0.0 (sign-bit extraction, not copysign of the value),
+        the isinf family exact on +-inf, sgn identical to sign on real
+        inputs, and non-float inputs serving natively (int -> all-false
+        masks, bool predicates all-false, bool sign the identity). Every op
+        resolves through ATEN_TABLE, so the happy path never falls back to
+        CPU."""
+        import mlx.core as mx
+        import torch
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        np = __import__("numpy")
+        vals = [0.0, -0.0, float("nan"), float("inf"), float("-inf"), 1.5,
+                -2.5]
+        x = torch.tensor(vals)
+        xi = torch.tensor([-3, 0, 5])
+        xb = torch.tensor([True, False, True])
+        cases = [
+            ("isnan", torch.ops.aten.isnan.default),
+            ("isinf", torch.ops.aten.isinf.default),
+            ("isposinf", torch.ops.aten.isposinf.default),
+            ("isneginf", torch.ops.aten.isneginf.default),
+            ("sign", torch.ops.aten.sign.default),
+            ("sgn", torch.ops.aten.sgn.default),
+        ]
+        for name, aten_fn in cases:
+            for tin in (x, xi, xb):
+                ref = aten_fn(tin).numpy()
+                mres = ATEN_TABLE[name](mx.array(tin.numpy()))
+                got = np.array(mres.astype(mx.float32))
+                self.assertTrue(np.array_equal(got, ref),
+                                (name, tin.dtype, got, ref))
+                self.assertEqual(mres.dtype == mx.bool_,
+                                 ref.dtype == np.bool_, (name, tin.dtype))
+        # point semantics per aten
+        sv = np.array(ATEN_TABLE["sign"](mx.array(vals))).tolist()
+        self.assertEqual(sv[0], 0.0)
+        self.assertEqual(sv[1], 0.0)   # sign(-0.0) = 0.0
+        self.assertEqual(sv[2], 0.0)   # aten: sign(NaN) = 0.0
+        self.assertEqual(sv[3], 1.0)
+        self.assertEqual(sv[4], -1.0)
+
     def test_log1p_expm1_logaddexp(self):
         """PT-AL-f: the wheel backend lowers aten.log1p, aten.expm1 and
         aten.logaddexp with fp32/bf16 parity against the aten CPU ops,
