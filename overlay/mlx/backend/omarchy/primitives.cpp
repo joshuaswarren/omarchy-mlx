@@ -24758,7 +24758,10 @@ bool QuantizedSdpaDecode::use_fallback(Stream s) {
   auto& dev = omarchy::device(s.device.index);
   const auto& caps = dev.capabilities();
   constexpr uint32_t kQ8Threads = 1024u;
-  constexpr uint32_t kQ8Shared = 16640u;
+  // Shader shared usage: s_max[32] + s_sum[32] + s_o[32 * (D + 1)] with
+  // S_O_STRIDE = 129 = 4192 floats = 16,768 B (the sibling bf16 kernel's
+  // 16,640 constant has an unpadded 32x128 s_o tile — do not copy it).
+  constexpr uint32_t kQ8Shared = 16768u;
   constexpr VkSubgroupFeatureFlags kQ8Features =
       VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
       VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
