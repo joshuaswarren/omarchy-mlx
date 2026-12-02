@@ -10841,3 +10841,105 @@ TEST_CASE("q8 wide uvec2 and group-128 bf16 decode GEMV match baseline exactly")
   run_q8(1056, 512, 32, 1);
   run_q8(1030, 256, 32, 1);
 }
+
+TEST_CASE("GatedDeltaPrefillCoopmat16NaxBF16 default gate and numerical parity") {
+  unsetenv("MLX_OMARCHY_GDN_PREFILL_NAX_BF16");
+  CHECK(omarchy::gdn_prefill_coopmat16_nax_default_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(omarchy::gdn_prefill_coopmat16_nax_default_part("Apple M1 Max (G13C)"));
+  CHECK_FALSE(omarchy::gdn_prefill_coopmat16_nax_default_part("Apple M2 Max (G14C)"));
+  setenv("MLX_OMARCHY_GDN_PREFILL_NAX_BF16", "0", 1);
+  CHECK_FALSE(omarchy::gdn_prefill_coopmat16_nax_default_part("Apple M5 Max (G17C B1)"));
+  setenv("MLX_OMARCHY_GDN_PREFILL_NAX_BF16", "1", 1);
+  CHECK(omarchy::gdn_prefill_coopmat16_nax_default_part("Apple M1 Max (G13C)"));
+  unsetenv("MLX_OMARCHY_GDN_PREFILL_NAX_BF16");
+
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr VkSubgroupFeatureFlags kSgFeats =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+  if (!caps.storage_buffer_16bit_access ||
+      !caps.cooperative_matrix_bf16 || !caps.vulkan_memory_model ||
+      !omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::sdpa_causal_flash_coopmat16_bf16_shape()) ||
+      !(caps.subgroup_size == 32u ||
+        caps.subgroup_size_32_admitted_max_wg >= 32u) ||
+      (caps.subgroup_operations & kSgFeats) != kSgFeats ||
+      caps.max_compute_work_group_invocations < 32u ||
+      caps.max_compute_work_group_size[0] < 32u ||
+      caps.max_compute_shared_memory_size < 12416u) {
+    return;
+  }
+
+  auto run_case = [&](int T, int Hv, bool g_f32) {
+    const int D = 128;
+    std::vector<float> q_h(static_cast<size_t>(T) * Hv * D);
+    std::vector<float> k_h(static_cast<size_t>(T) * Hv * D);
+    std::vector<float> v_h(static_cast<size_t>(T) * Hv * D);
+    std::vector<float> g_h(static_cast<size_t>(T) * Hv);
+    std::vector<float> b_h(static_cast<size_t>(T) * Hv);
+    std::vector<float> s_h(static_cast<size_t>(Hv) * D * D);
+    for (size_t i = 0; i < q_h.size(); ++i) {
+      q_h[i] = static_cast<float>((static_cast<int>((i * 29 + 3) % 19) - 9)) * 0.02f;
+      k_h[i] = static_cast<float>((static_cast<int>((i * 37 + 7) % 23) - 11)) * 0.02f;
+      v_h[i] = static_cast<float>((static_cast<int>((i * 41 + 11) % 17) - 8)) * 0.05f;
+    }
+    for (size_t i = 0; i < g_h.size(); ++i) {
+      g_h[i] = std::exp(-0.02f - 0.03f * static_cast<float>((i * 13) % 17));
+      b_h[i] = 0.1f + 0.04f * static_cast<float>((i * 7) % 19);
+    }
+    for (size_t i = 0; i < s_h.size(); ++i) {
+      s_h[i] = static_cast<float>((static_cast<int>((i * 17 + 5) % 15) - 7)) * 0.01f;
+    }
+    array q = astype(array(q_h.data(), Shape{1, T, Hv, D}, float32), bfloat16, stream);
+    array k = astype(array(k_h.data(), Shape{1, T, Hv, D}, float32), bfloat16, stream);
+    array v = astype(array(v_h.data(), Shape{1, T, Hv, D}, float32), bfloat16, stream);
+    array g = array(g_h.data(), Shape{1, T, Hv}, float32);
+    if (!g_f32) {
+      g = astype(g, bfloat16, stream);
+    }
+    array beta = astype(array(b_h.data(), Shape{1, T, Hv}, float32), bfloat16, stream);
+    array h0 = array(s_h.data(), Shape{1, Hv, D, D}, float32);
+    eval({q, k, v, g, beta, h0});
+
+    auto eval_mode = [&](const char* env_val) {
+      if (env_val) setenv("MLX_OMARCHY_GDN_PREFILL_NAX_BF16", env_val, 1);
+      else unsetenv("MLX_OMARCHY_GDN_PREFILL_NAX_BF16");
+      auto res = fast::gated_delta_update(
+          q, k, v, g, beta, h0, std::nullopt, stream);
+      REQUIRE(evaluation_error(res[0]).empty());
+      REQUIRE(evaluation_error(res[1]).empty());
+      int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+      return std::make_tuple(
+          readback_f32(stream, res[0]), readback_f32(stream, res[1]), kernel);
+    };
+
+    auto nax = eval_mode("1");
+    auto ref = eval_mode("0");
+    unsetenv("MLX_OMARCHY_GDN_PREFILL_NAX_BF16");
+
+    const int64_t nax_kernel = static_cast<int64_t>(
+        omarchy::ComputeKernel::GatedDeltaPrefillCoopmat16NaxBF16);
+    REQUIRE_EQ(std::get<2>(nax), nax_kernel);
+    CHECK(std::get<2>(ref) != nax_kernel);
+
+    auto rel_l2 = [](const std::vector<float>& a, const std::vector<float>& b) {
+      double num = 0.0, den = 0.0;
+      for (size_t i = 0; i < a.size(); ++i) {
+        double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+        double r = static_cast<double>(b[i]);
+        num += d * d;
+        den += r * r;
+      }
+      return den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    };
+    CHECK(rel_l2(std::get<0>(nax), std::get<0>(ref)) <= 0.01);
+    CHECK(rel_l2(std::get<1>(nax), std::get<1>(ref)) <= 0.01);
+  };
+
+  run_case(64, 2, true);
+  run_case(73, 2, false);
+}

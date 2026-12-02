@@ -1672,6 +1672,11 @@ enum class ComputeKernel : uint16_t {
   QmmVecWordSubgroupBF16Q8G128,
   QmmVecWordSubgroupBF16Q8G64R2S16W2,
   QmmVecWordSubgroupBF16Q8G32R2S16W2,
+  // Native-32 16x16x16 bf16 cooperative-matrix chunked GDN prefill (C=16,
+  // shaders/gated_delta_prefill_coopmat16_nax.comp, Dk=Dv=128, 12.4 KiB shmem,
+  // hi+lo bf16 split with exact float32 Tinv). Appended before Count so earlier
+  // ComputeKernel ids stay stable.
+  GatedDeltaPrefillCoopmat16NaxBF16,
   Count,
 };
 
