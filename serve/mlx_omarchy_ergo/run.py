@@ -1,0 +1,67 @@
+"""Run a released Ergo checkpoint on one machine, streaming the routed experts that do not fit.
+
+    python -m mlx_omarchy_ergo.run MODEL_DIR --stream-gb 16 --max-tokens 32 --prompt "What is 17 * 23?"
+
+Every MoE layer streams its experts (--stream all, the default) or none (--stream none); the rest of the model stays
+resident: for the MXFP4 release about 47 GiB (8 GiB float32 embedding, 4 GiB head, 1.3 GiB dense layer 0 and
+0.54 GiB per MoE layer). Prints the text, the decode rate and the expert cache's hit and read counts.
+"""
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+
+def load(path, stream="all", cache_gb=8.0):
+    """(model, tokenizer, store): the model with every MoE layer streaming (stream="all") or resident ("none")."""
+    import mlx.core as mx
+    from mlx_lm.utils import load_model, load_tokenizer
+
+    from . import register
+    from .stream import stream_experts
+
+    register()
+    path = Path(path)
+    model, config = load_model(path, lazy=True, strict=False)
+    store = None
+    if stream == "all":
+        moe = {i for i, layer in enumerate(model.model.layers) if hasattr(layer.mlp, "switch_mlp")}
+        store = stream_experts(model, path, moe, int(cache_gb * 2**30))
+    mx.eval(model.parameters())
+    tokenizer = load_tokenizer(path, {"trust_remote_code": True}, eos_token_ids=config.get("eos_token_id"))
+    return model, tokenizer, store
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("model")
+    p.add_argument("--prompt", default="What is 17 * 23? Answer briefly.")
+    p.add_argument("--max-tokens", type=int, default=32)
+    p.add_argument("--stream", choices=["all", "none"], default="all")
+    p.add_argument("--stream-gb", type=float, default=8.0, help="device expert cache, GiB")
+    p.add_argument("--raw", action="store_true", help="send the prompt as is, without the chat template")
+    a = p.parse_args(argv)
+
+    import mlx.core as mx
+    from mlx_lm.generate import stream_generate
+
+    t0 = time.perf_counter()
+    model, tokenizer, store = load(a.model, a.stream, a.stream_gb)
+    print(f"loaded in {time.perf_counter() - t0:.1f} s, active {mx.get_active_memory() / 2**30:.2f} GiB", flush=True)
+    prompt = a.prompt if a.raw else tokenizer.apply_chat_template([{"role": "user", "content": a.prompt}], add_generation_prompt=True)
+    last = None
+    for last in stream_generate(model, tokenizer, prompt, max_tokens=a.max_tokens):
+        sys.stdout.write(last.text)
+        sys.stdout.flush()
+    print()
+    if last is not None:
+        print(f"prompt {last.prompt_tokens} tok at {last.prompt_tps:.3f} tok/s; generated {last.generation_tokens} tok at "
+              f"{last.generation_tps:.3f} tok/s; peak {last.peak_memory:.2f} GB")
+    if store is not None:
+        print(f"expert cache: {store.hits} hits, {store.misses} misses, {store.read_bytes / 2**30:.2f} GiB read, "
+              f"{store.held / 2**30:.2f} GiB held")
+
+
+if __name__ == "__main__":
+    main()

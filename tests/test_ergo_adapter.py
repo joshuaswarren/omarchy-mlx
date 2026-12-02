@@ -237,3 +237,27 @@ class IntegrationTests(unittest.TestCase):
             fresh = module.Model(module.ModelArgs.from_dict(weights.CONFIG))
             fresh.load_weights(list(fresh.sanitize(converted).items()), strict=True)
             np.testing.assert_array_equal(np.array(fresh(IDS)), np.array(model(IDS)), err_msg=method)
+
+    def test_the_runner_streams_every_moe_layer_and_generates(self):
+        import contextlib
+        import io
+
+        from tokenizers import Tokenizer, models, pre_tokenizers
+
+        from mlx_omarchy_ergo import run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = weights.write_checkpoint(tmp, weights.make_weights()[1], "mxfp4")
+            tok = Tokenizer(models.WordLevel({("<unk>" if i == 0 else f"t{i}"): i for i in range(128)}, unk_token="<unk>"))
+            tok.pre_tokenizer = pre_tokenizers.Whitespace()
+            tok.save(str(path / "tokenizer.json"))
+            (path / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "PreTrainedTokenizerFast"}))
+            model, _, store = run.load(path, "all", 0.001)
+            kinds = [type(layer.mlp.switch_mlp).__name__ for layer in model.model.layers[1:]]
+            self.assertEqual(kinds, ["StreamedSwitchMLP"] * 7)
+            self.assertIsNotNone(store)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                run.main([str(path), "--raw", "--prompt", "t5 t9 t17", "--max-tokens", "4", "--stream-gb", "0.001"])
+        self.assertIn("generated 4 tok", out.getvalue())
+        self.assertRegex(out.getvalue(), r"expert cache: \d+ hits, [1-9]\d* misses")
