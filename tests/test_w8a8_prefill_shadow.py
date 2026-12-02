@@ -18,14 +18,17 @@ class _FakeArray:
         self.nbytes = self.size * itemsize
 
 
-def _make_fake_env(monkeypatch):
+def _make_fake_env(monkeypatch, *, has_nax: bool = True):
     fake_mx = types.ModuleType("mlx.core")
     fake_mx.fast = types.SimpleNamespace(
         quantize_int8_act=lambda x, group: (x, x),
         int8_matmul=lambda *a, **k: a[0],
         gather_int8_matmul=lambda *a, **k: a[0],
     )
-    fake_mx.device_info = lambda: {"max_recommended_working_set_size": 128 * 1024**3}
+    fake_mx.device_info = lambda: {
+        "max_recommended_working_set_size": 128 * 1024**3,
+        "cooperative_matrix_s8_16": 1 if has_nax else 0,
+    }
     fake_mx.clear_cache = lambda: None
 
     class FakeQL:
@@ -146,3 +149,44 @@ def test_install_hook_respects_disable_env(monkeypatch):
     w8a8.install_w8a8_prefill_shadow(srv)
     assert getattr(FakeProvider, "_w8a8_shadow_wrapped", False)
     assert w8a8.DEFAULT_MIN_PREFILL_TOKENS == 256
+
+
+def test_g17c_nax_gate_and_dense_filters(monkeypatch):
+    w8a8, FakeQL, _ = _make_fake_env(monkeypatch, has_nax=False)
+
+    class DenseQwenModel:
+        def __init__(self):
+            self.mods = [
+                ("model.layers.0.self_attn.q_proj", FakeQL(4096, 4096, bits=4, group_size=64)),
+                ("model.layers.0.linear_attn.in_proj_a", FakeQL(32, 4096, bits=4, group_size=64)),
+                ("model.layers.0.mlp.gate_proj", FakeQL(12288, 4096, bits=4, group_size=64)),
+                ("lm_head", FakeQL(151936, 4096, bits=4, group_size=64)),
+            ]
+
+        def named_modules(self):
+            return self.mods
+
+        def parameters(self):
+            return [("p", _FakeArray((5 * 1024**3,), 1))]
+
+    model = DenseQwenModel()
+    # Non-G17C device must be gated off by default
+    plan_no_nax = w8a8.plan_w8a8_shadow(model, group=128, memory_budget_bytes=100 * 1024**3)
+    assert plan_no_nax.fits is False
+    assert "G17C NAX" in plan_no_nax.reason
+    # lm_head and tiny in_proj_a (N=32 < 128) must be excluded from eligible_dense
+    assert plan_no_nax.eligible_dense == 2
+
+    # G17C NAX device fits and selects q_proj + gate_proj only
+    w8a8_nax, FakeQL2, _ = _make_fake_env(monkeypatch, has_nax=True)
+    model2 = DenseQwenModel()
+    model2.mods = [
+        ("model.layers.0.self_attn.q_proj", FakeQL2(4096, 4096, bits=4, group_size=64)),
+        ("model.layers.0.linear_attn.in_proj_a", FakeQL2(32, 4096, bits=4, group_size=64)),
+        ("model.layers.0.mlp.gate_proj", FakeQL2(12288, 4096, bits=4, group_size=64)),
+        ("lm_head", FakeQL2(151936, 4096, bits=4, group_size=64)),
+    ]
+    plan_nax = w8a8_nax.plan_w8a8_shadow(model2, group=128, memory_budget_bytes=100 * 1024**3)
+    assert plan_nax.fits is True
+    assert plan_nax.eligible_dense == 2
+    assert plan_nax.dense_shadow_bytes == (4096 + 12288) * 4096

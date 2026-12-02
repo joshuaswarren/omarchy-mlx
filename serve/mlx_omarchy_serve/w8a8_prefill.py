@@ -79,14 +79,27 @@ def _layer_dims(mod: Any) -> Optional[tuple[int, int, int]]:
     return None
 
 
+def _device_has_g17c_nax() -> bool:
+    """Return True when the active GPU reports 16x16x16 s8s8->s32 NAX coopmat."""
+    try:
+        info = mx.device_info()
+        return int(info.get("cooperative_matrix_s8_16", 0) or 0) != 0
+    except Exception:
+        return False
+
+
 def _is_eligible_layer(
     mod: Any,
     *,
+    name: str = "",
     group: int,
     max_source_bits: int = 4,
     include_dense: bool = True,
     include_moe: bool = True,
+    min_dense_out_features: int = 128,
 ) -> bool:
+    if name == "lm_head" or name.endswith(".lm_head"):
+        return False
     is_moe = _is_quantized_switch(mod)
     is_dense = isinstance(mod, nn.QuantizedLinear) and not is_moe
     if is_moe and not include_moe:
@@ -103,9 +116,11 @@ def _is_eligible_layer(
         return False
     _, N, K = dims
     eff_group = K if group <= 0 else group
-    if K % 32 != 0 or N < 32:
+    if is_dense and N < min_dense_out_features:
         return False
-    if eff_group < 32 or eff_group % 32 != 0 or K % eff_group != 0:
+    if K % 64 != 0 or N < 32:
+        return False
+    if eff_group < 64 or eff_group % 64 != 0 or K % eff_group != 0:
         return False
     return True
 
@@ -153,6 +168,7 @@ def plan_w8a8_shadow(
     memory_budget_bytes: Optional[int] = None,
     headroom_ratio: float = DEFAULT_HEADROOM_RATIO,
     kv_reserve_bytes: int = DEFAULT_KV_RESERVE_BYTES,
+    require_nax: bool = True,
 ) -> ShadowPlan:
     """Compute exact int8 shadow footprint and check whether it fits memory."""
     dense_cnt = 0
@@ -160,9 +176,10 @@ def plan_w8a8_shadow(
     dense_bytes = 0
     moe_bytes = 0
     scale_bytes = 0
-    for _, mod in model.named_modules():
+    for name, mod in model.named_modules():
         if not _is_eligible_layer(
             mod,
+            name=name,
             group=group,
             max_source_bits=max_source_bits,
             include_dense=include_dense,
@@ -183,6 +200,12 @@ def plan_w8a8_shadow(
     param_bytes = _model_param_bytes(model)
     budget = _device_memory_budget(memory_budget_bytes, headroom_ratio)
     total_shadow = dense_bytes + moe_bytes + scale_bytes
+    if require_nax and not _device_has_g17c_nax():
+        return ShadowPlan(
+            dense_cnt, moe_cnt, dense_bytes, moe_bytes, scale_bytes,
+            param_bytes, budget, False,
+            "requires G17C NAX 16x16x16 s8s8->s32 cooperative matrix",
+        )
     if total_shadow == 0:
         return ShadowPlan(
             dense_cnt, moe_cnt, dense_bytes, moe_bytes, scale_bytes,
@@ -340,6 +363,7 @@ def attach_w8a8_prefill_shadow(
     memory_budget_bytes: Optional[int] = None,
     headroom_ratio: float = DEFAULT_HEADROOM_RATIO,
     kv_reserve_bytes: int = DEFAULT_KV_RESERVE_BYTES,
+    require_nax: bool = True,
     force: bool = False,
 ) -> tuple[ShadowPlan, float]:
     """Attach prefill-only W8A8 shadow weights if they fit the memory budget.
@@ -357,6 +381,7 @@ def attach_w8a8_prefill_shadow(
             include_dense=include_dense, include_moe=include_moe,
             memory_budget_bytes=memory_budget_bytes,
             headroom_ratio=headroom_ratio, kv_reserve_bytes=kv_reserve_bytes,
+            require_nax=require_nax,
         )
         plan.fits = False
         plan.reason = "mx.fast W8A8 kernels unavailable in installed wheel"
@@ -371,6 +396,7 @@ def attach_w8a8_prefill_shadow(
         memory_budget_bytes=memory_budget_bytes,
         headroom_ratio=headroom_ratio,
         kv_reserve_bytes=kv_reserve_bytes,
+        require_nax=require_nax,
     )
     if not plan.fits and not force:
         return plan, 0.0
@@ -387,9 +413,10 @@ def attach_w8a8_prefill_shadow(
             old_cache_limit = None
     mx.clear_cache()
     try:
-        for _, mod in model.named_modules():
+        for name, mod in model.named_modules():
             if not _is_eligible_layer(
                 mod,
+                name=name,
                 group=group,
                 max_source_bits=max_source_bits,
                 include_dense=include_dense,
@@ -453,6 +480,8 @@ def install_w8a8_prefill_shadow(server_module: Any) -> None:
         os.environ.get("MLX_OMARCHY_W8A8_MIN_TOKENS", str(DEFAULT_MIN_PREFILL_TOKENS))
     )
 
+    require_nax = mode not in ("1", "force", "true", "yes")
+
     def _wrapped_load(self, *args, **kwargs):
         result = orig_load(self, *args, **kwargs)
         model = result[0] if isinstance(result, tuple) and result else result
@@ -460,6 +489,7 @@ def install_w8a8_prefill_shadow(server_module: Any) -> None:
             try:
                 plan, build_s = attach_w8a8_prefill_shadow(
                     model, group=group, min_prefill_tokens=min_tokens,
+                    require_nax=require_nax,
                 )
                 status = "enabled" if plan.fits else "skipped"
                 print(
