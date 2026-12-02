@@ -1074,32 +1074,7 @@ def _shift_bits(dt):
             if hasattr(mx, n)}
     return _SHIFT_BITS.get(dt, 64)
 
-def _bitwise_shift(a, b, op, name, arithmetic_fill):
-    # aten.bitwise_left/right_shift are integer-only — a floating input
-    # is NotImplemented in aten too. torch clamps a count >= bitwidth of
-    # the *promoted* dtype: left -> 0; right -> 0, or -1 arithmetic fill
-    # on signed negatives. mx wraps the count (x86 shl/sar semantics)
-    # — mask it to torch's.
-    a_arr = isinstance(a, mx.array)
-    b_arr = isinstance(b, mx.array)
-    a, b = _mx(a), _mx(b)
-    if not isinstance(a, mx.array):
-        a = mx.array(a)
-    if not isinstance(b, mx.array):
-        b = mx.array(b)
-    if a.dtype in (mx.float32, mx.float16, mx.bfloat16) or \
-            b.dtype in (mx.float32, mx.float16, mx.bfloat16):
-        _raise(f"{name} on floating input")
-    # torch weak typing: a Python scalar operand takes the tensor
-    # operand's dtype instead of promoting the whole op to int32.
-    if a_arr and not b_arr:
-        b = b.astype(a.dtype)
-    elif b_arr and not a_arr:
-        a = a.astype(b.dtype)
-    res = op(a, b)
-    over = b >= _shift_bits(res.dtype)
-    fill = mx.where(a < 0, -1, 0) if arithmetic_fill else mx.array(0, dtype=res.dtype)
-    return mx.where(over, fill.astype(res.dtype), res)
+
 
 def _searchsorted(sorted_seq, values, out_int32=False, right=False,
                   side=None, out=None, sorter=None, **k):
@@ -4578,28 +4553,26 @@ def _bitwise_shift(a, b, op, name, arithmetic_fill):
     # the *promoted* dtype: left -> 0; right -> 0, or -1 arithmetic fill
     # on signed negatives. mx wraps the count (x86 shl/sar semantics)
     # — mask it to torch's.
+    a_arr = isinstance(a, mx.array)
+    b_arr = isinstance(b, mx.array)
     a, b = _mx(a), _mx(b)
     if not isinstance(a, mx.array):
         a = mx.array(a)
     if not isinstance(b, mx.array):
         b = mx.array(b)
-    _FLOTS = (mx.float32, mx.float16, mx.bfloat16, mx.float64)
-    if a.dtype in _FLOTS or b.dtype in _FLOTS:
+    if a.dtype in (mx.float32, mx.float16, mx.bfloat16) or \
+            b.dtype in (mx.float32, mx.float16, mx.bfloat16):
         _raise(f"{name} on floating input")
-    dt = mx.result_type(a.dtype, b.dtype)
-    bits = np.asarray(mx.zeros(1, dtype=dt)).dtype.itemsize * 8
-    bn = np.asarray(b.astype(mx.int64))
-    # device shifts mask the count mod bitwidth — clipping to bits makes
-    # cnt==bits a no-op shift that returns the input. Clip only as a
-    # sane bound for the kernel, then mask the RESULT where torch
-    # overflows: 0, or -1 for arithmetic right shifts of negatives.
-    r = op(a.astype(dt), mx.array(np.clip(bn, 0, bits)))
-    over = bn >= bits
-    if over.any():
-        fill = (np.where(np.asarray(a.astype(dt)) < 0, -1, 0)
-                if arithmetic_fill else 0)
-        r = mx.array(np.where(over, fill, np.asarray(r)), dt)
-
+    # torch weak typing: a Python scalar operand takes the tensor
+    # operand's dtype instead of promoting the whole op to int32.
+    if a_arr and not b_arr:
+        b = b.astype(a.dtype)
+    elif b_arr and not a_arr:
+        a = a.astype(b.dtype)
+    res = op(a, b)
+    over = b >= _shift_bits(res.dtype)
+    fill = mx.where(a < 0, -1, 0) if arithmetic_fill else mx.array(0, dtype=res.dtype)
+    return mx.where(over, fill.astype(res.dtype), res)
 
 def _float_power_inplace(a, b):
     # aten float_power always produces float64, so the in-place form
