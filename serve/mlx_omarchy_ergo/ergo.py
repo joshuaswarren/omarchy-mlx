@@ -37,6 +37,29 @@ def _detach_slice(w: mx.array, lo: int, hi: int) -> mx.array:
     return mx.array(np.array(sub, copy=True))
 
 
+class _ChunkedEmbedding(nn.Module):
+    """Vocab-chunked embedding keeping every weight buffer <= max_bytes on the accelerator."""
+
+    def __init__(self, embedding: nn.Embedding, max_bytes: int):
+        super().__init__()
+        w = embedding.weight
+        self.dtype = w.dtype
+        row_bytes = max(1, w.nbytes // w.shape[0])
+        self.chunk_rows = max(1, (max_bytes // 2) // row_bytes)
+        self.slices = [_detach_slice(w, lo, min(lo + self.chunk_rows, w.shape[0]))
+                       for lo in range(0, w.shape[0], self.chunk_rows)]
+        mx.eval(*self.slices)
+
+    def __call__(self, inputs: mx.array) -> mx.array:
+        c = self.chunk_rows
+        out = mx.zeros((*inputs.shape, self.slices[0].shape[1]), dtype=self.dtype)
+        for i, s in enumerate(self.slices):
+            in_chunk = (inputs >= i * c) & (inputs < i * c + s.shape[0])
+            gathered = mx.take(s, mx.where(in_chunk, inputs - i * c, 0), axis=0)
+            out = mx.where(in_chunk[..., None], gathered, out)
+        return out
+
+
 class _ChunkedLinear(nn.Module):
     """Vocab-chunked Linear keeping every weight buffer <= max_bytes (for >2 GiB lm_head on Vulkan)."""
 
@@ -299,12 +322,12 @@ class ErgoModel(PipelineMixin, nn.Module):
     def __call__(self, inputs, cache=None, input_embeddings=None):
         if input_embeddings is not None:
             h = input_embeddings
-        elif (isinstance(self.embed_tokens, nn.Embedding)
-              and self.embed_tokens.weight.nbytes > _max_binding_bytes()):
-            # Avoid Vulkan >2 GiB Gather binding on Ergo's 8 GiB F32 embedding table; unified RAM CPU take is ~10 us.
-            h = mx.take(self.embed_tokens.weight, inputs, axis=0, stream=mx.cpu)
         else:
-            h = self.embed_tokens(inputs)
+            emb = self.embed_tokens
+            if isinstance(emb, nn.Embedding) and emb.weight.nbytes > _max_binding_bytes():
+                emb = _ChunkedEmbedding(emb, _max_binding_bytes())
+                self.embed_tokens = emb
+            h = emb(inputs)
         h = h.astype(mx.float32)
 
         layers = self.pipeline_layers

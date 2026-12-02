@@ -338,6 +338,10 @@ class IntegrationTests(unittest.TestCase):
         # Fixture embed_tokens and lm_head are 128 x 64 x 4 = 32768 bytes each; force chunking at 8192 bytes.
         with mock.patch.dict("os.environ", {"MLX_ERGO_MAX_BINDING_BYTES": "8192"}):
             got = np.array(model(IDS)[0])
+        self.assertEqual(type(model.model.embed_tokens).__name__, "_ChunkedEmbedding")
+        self.assertGreater(len(model.model.embed_tokens.slices), 1)
+        for sl in model.model.embed_tokens.slices:
+            self.assertLessEqual(sl.nbytes, 8192)
         self.assertEqual(type(model.lm_head).__name__, "_ChunkedLinear")
         self.assertGreater(len(model.lm_head.slices), 1)
         for sl in model.lm_head.slices:
