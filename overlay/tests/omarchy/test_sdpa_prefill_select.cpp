@@ -62,28 +62,35 @@ int main() {
   }
 
   // --- sdpa_causal_flash_heads2_requested ---
-  // Env-only: the BEY-06 ABBA measured a wash-to-loss on the Max parts
-  // (-6.1% ctx 4096 on G13C), so unset always leaves the twin off,
-  // eligible pair or not. (4, 32) is the Qwen3 GQA shape; (1, 32) is
-  // MHA - never eligible; (3, 30) straddles a KV group boundary.
+  // Unset defaults on only for G16S (the part with the measured win;
+  // receipts/2026-11-15-m4-pro-g16s-sdpa-flash-kvamort-heads2). The
+  // BEY-06 ABBA measured a wash-to-loss on the Max parts (-6.1% ctx 4096
+  // on G13C), so unset elsewhere leaves the twin off, eligible pair or
+  // not. (4, 32) is the Qwen3 GQA shape; (1, 32) is MHA - never
+  // eligible; (3, 30) straddles a KV group boundary.
   if (sdpa_causal_flash_heads2_requested(
           nullptr, "Apple M1 Max (G13C C0)", 4u, 32u) ||
       sdpa_causal_flash_heads2_requested(
           nullptr, "Apple M2 Max (G14C B1)", 4u, 32u) ||
       sdpa_causal_flash_heads2_requested(
-          nullptr, "Apple M2 Max (G14C B1)", 1u, 32u) ||
+          nullptr, "Apple M4 Pro (G16S B1)", 1u, 32u) ||
       sdpa_causal_flash_heads2_requested(
-          nullptr, "Apple M2 Max (G14C B1)", 3u, 30u) ||
+          nullptr, "Apple M4 Pro (G16S B1)", 3u, 30u) ||
       sdpa_causal_flash_heads2_requested(
-          nullptr, "Apple M2 Max (G14C B1)", 4u, 31u) ||
+          nullptr, "Apple M4 Pro (G16S B1)", 4u, 31u) ||
       sdpa_causal_flash_heads2_requested(
-          nullptr, "Apple M2 Max (G14C B1)", 0u, 32u) ||
+          nullptr, "Apple M4 Pro (G16S B1)", 0u, 32u) ||
       sdpa_causal_flash_heads2_requested(
           nullptr, "Apple M1 (G13G B1)", 4u, 32u) ||
-      sdpa_causal_flash_heads2_requested(
-          nullptr, "Apple M4 Pro (G16S B1)", 4u, 32u) ||
       sdpa_causal_flash_heads2_requested(nullptr, nullptr, 4u, 32u)) {
     return 8;
+  }
+  // Unset selects the twin on G16S wherever the pair is legal.
+  if (!sdpa_causal_flash_heads2_requested(
+          nullptr, "Apple M4 Pro (G16S B1)", 4u, 32u) ||
+      !sdpa_causal_flash_heads2_requested(
+          nullptr, "Apple M4 Pro (G16S B1)", 2u, 8u)) {
+    return 9;
   }
   // "heads2" forces the twin on any part where the pair is legal;
   // every other set value kills it.

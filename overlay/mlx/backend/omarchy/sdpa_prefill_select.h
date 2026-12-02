@@ -71,20 +71,27 @@ inline bool sdpa_causal_flash_tail_default(
 // count of at least 2 and an even query-head count (checked here);
 // q_len and k_len terms stay at the call site.
 // MLX_OMARCHY_SDPA_FLASH_KV semantics: "heads2" forces the twin wherever
-// the pair is legal, any other set value kills it, and unset leaves it
-// off. The BEY-06 ABBA measured it on G13C/G14C for a possible default:
-// a wash at ctx 512/2048 and -6.1% at ctx 4096 on G13C (wash on G14C),
-// bit-exact ids — it stays env-gated, and the Q_CHUNK=8 twin it stacks
-// on is required, so the caller ands !qchunk_off.
+// the pair is legal, any other set value kills it, and unset follows the
+// part default. On G16S (Apple M4 Pro) unset selects the twin: the
+// 2026-11-15 receipt measured -5.9..-8.3% isolated flash at L 2048-16384
+// and +1.26/+2.78% prefill tok/s at pf8010/pf16004, token ids identical
+// (receipts/2026-11-15-m4-pro-g16s-sdpa-flash-kvamort-heads2). The
+// BEY-06 ABBA measured a wash at ctx 512/2048 and -6.1% at ctx 4096 on
+// G13C (wash on G14C), so the Max parts and unmeasured parts stay off.
+// The Q_CHUNK=8 twin it stacks on is required, so the caller ands
+// !qchunk_off.
 inline bool sdpa_causal_flash_heads2_requested(
     const char* env,
     const char* device_name,
     uint32_t repeats,
     uint32_t heads) {
-  (void)device_name;
   const bool eligible = repeats >= 2u && (repeats % 2u) == 0u &&
       (heads % 2u) == 0u;
-  return env != nullptr && std::strcmp(env, "heads2") == 0 && eligible;
+  if (env == nullptr) {
+    return eligible && device_name != nullptr &&
+        std::strstr(device_name, "G16S") != nullptr;
+  }
+  return std::strcmp(env, "heads2") == 0 && eligible;
 }
 
 } // namespace mlx::core::omarchy
