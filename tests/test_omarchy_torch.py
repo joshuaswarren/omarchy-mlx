@@ -4842,8 +4842,9 @@ class TestHistogramFamily(unittest.TestCase):
         g = G("bernoulli", M(torch.full((2000,), 0.3)))
         self.assertTrue(0.2 < g.mean() < 0.4)
         self.assertTrue(set(np.unique(g)) <= {0.0, 1.0})
+        # aten bernoulli_ ignores the destination's contents: default p=0.5
         g = G("bernoulli_", M(torch.full((2000,), 0.7)))
-        self.assertTrue(0.6 < g.mean() < 0.8)
+        self.assertTrue(0.4 < g.mean() < 0.6)
         g = G("bernoulli.p", M(torch.empty(2000)), 0.8)
         self.assertTrue(0.72 < g.mean() < 0.88)
         g = G("bernoulli.Tensor", M(torch.empty(2000)),

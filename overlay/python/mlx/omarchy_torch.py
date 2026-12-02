@@ -4497,7 +4497,9 @@ def _log_normal(a, mean=1.0, std=2.0):
 
 
 def _rrelu_with_noise(a, noise, lower=0.125, upper=1/3, training=False, **k):
-    a, n = _mx(a), _mx(noise)
+    # aten overwrites the caller's noise buffer each training call; a
+    # stateless lowering samples fresh — same distribution either way.
+    a = _mx(a)
     if training:
         slope = mx.random.uniform(float(lower), float(upper), a.shape)
         return mx.where(a > 0, a, a * slope)
@@ -4553,8 +4555,8 @@ _FUNC_SPECS = {
         _mx_dtype("aten.randint_like dtype", k.get("dtype"), _mx(a).dtype)),
     "bernoulli": lambda a, **k: mx.random.bernoulli(
         p=_mx(a).astype(mx.float32)).astype(_mx(a).dtype),
-    "bernoulli_": lambda a, **k: mx.random.bernoulli(
-        p=_mx(a).astype(mx.float32)).astype(_mx(a).dtype),
+    "bernoulli_": lambda a, p=0.5, **k: mx.random.bernoulli(
+        p=float(p), shape=_mx(a).shape).astype(_mx(a).dtype),
     "bernoulli.p": lambda a, p, **k: mx.random.bernoulli(
         p=float(p), shape=_mx(a).shape).astype(_mx(a).dtype),
     "bernoulli.Tensor": lambda a, p, **k: mx.random.bernoulli(
