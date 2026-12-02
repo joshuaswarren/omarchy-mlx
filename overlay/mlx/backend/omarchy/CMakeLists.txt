@@ -1099,6 +1099,7 @@ omarchy_shader(reduce_row_combine_f16 shaders/reduce_row_combine.comp -DUSE_FP16
 omarchy_shader(reduce_row_combine_bf16 shaders/reduce_row_combine.comp -DUSE_BF16=1)
 omarchy_shader(depth_attention_sg32_f32 shaders/depth_attention.comp -DUSE_SG32=1)
 omarchy_shader(inkling_rms_norm_cast_sg32_bf16 shaders/inkling_rms_norm_cast.comp -DUSE_SG32=1)
+omarchy_shader(inkling_moe_router_topk_sg32_f32 shaders/inkling_moe_router_topk.comp -DUSE_SG32=1)
 omarchy_shader(gather_qmm_tile_f16 shaders/gather_qmm_tile.comp -DUSE_FP16=1)
 omarchy_shader(gather_qmm_tile_bf16 shaders/gather_qmm_tile.comp -DUSE_BF16=1)
 omarchy_shader(gather_qmm_tile_fp_f16 shaders/gather_qmm_tile_fp.comp -DUSE_FP16=1)
