@@ -177,16 +177,36 @@ def test_g17c_nax_gate_and_dense_filters(monkeypatch):
     # lm_head and tiny in_proj_a (N=32 < 128) must be excluded from eligible_dense
     assert plan_no_nax.eligible_dense == 2
 
-    # G17C NAX device fits and selects q_proj + gate_proj only
+    # G17C NAX device fits and selects q_proj + gate_proj only (standard dense model)
     w8a8_nax, FakeQL2, _ = _make_fake_env(monkeypatch, has_nax=True)
-    model2 = DenseQwenModel()
-    model2.mods = [
+    model_std = DenseQwenModel()
+    model_std.mods = [
+        ("model.layers.0.self_attn.q_proj", FakeQL2(2560, 2560, bits=4, group_size=64)),
+        ("model.layers.0.mlp.gate_proj", FakeQL2(9216, 2560, bits=4, group_size=64)),
+        ("lm_head", FakeQL2(151936, 2560, bits=4, group_size=64)),
+    ]
+    plan_nax = w8a8_nax.plan_w8a8_shadow(model_std, group=0, memory_budget_bytes=100 * 1024**3)
+    assert plan_nax.fits is True
+    assert plan_nax.eligible_dense == 2
+    assert plan_nax.dense_shadow_bytes == (2560 + 9216) * 2560
+
+    # Hybrid GatedDeltaNet (linear_attn) models (e.g. Qwen3.5-9B) are disabled
+    # by default due to long-context KLD divergence, with allow_gdn=True opt-in.
+    model_gdn = DenseQwenModel()
+    model_gdn.mods = [
         ("model.layers.0.self_attn.q_proj", FakeQL2(4096, 4096, bits=4, group_size=64)),
         ("model.layers.0.linear_attn.in_proj_a", FakeQL2(32, 4096, bits=4, group_size=64)),
         ("model.layers.0.mlp.gate_proj", FakeQL2(12288, 4096, bits=4, group_size=64)),
         ("lm_head", FakeQL2(151936, 4096, bits=4, group_size=64)),
     ]
-    plan_nax = w8a8_nax.plan_w8a8_shadow(model2, group=128, memory_budget_bytes=100 * 1024**3)
-    assert plan_nax.fits is True
-    assert plan_nax.eligible_dense == 2
-    assert plan_nax.dense_shadow_bytes == (4096 + 12288) * 4096
+    plan_gdn_default = w8a8_nax.plan_w8a8_shadow(model_gdn, group=128, memory_budget_bytes=100 * 1024**3)
+    assert plan_gdn_default.fits is False
+    assert "GatedDeltaNet" in plan_gdn_default.reason
+    assert "MLX_OMARCHY_W8A8_ALLOW_GDN=1" in plan_gdn_default.reason
+
+    plan_gdn_optin = w8a8_nax.plan_w8a8_shadow(
+        model_gdn, group=128, memory_budget_bytes=100 * 1024**3, allow_gdn=True,
+    )
+    assert plan_gdn_optin.fits is True
+    assert plan_gdn_optin.eligible_dense == 2
+    assert plan_gdn_optin.dense_shadow_bytes == (4096 + 12288) * 4096
