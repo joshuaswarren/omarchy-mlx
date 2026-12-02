@@ -4040,13 +4040,220 @@ if (stage == 10u) {
 // B and the per-slot work runs once per batch slice; each thread's
 // lane nibble and scale column stay fixed for the whole reduction.
 // FP_MODE dispatches only a single x row against a 2D w (batch = 1).
-#if ROWS_PER_SLOT > 1
+#if defined(QMM_VEC_BATCH)
+// Scalarized batch-shared GEMV (MLX_OMARCHY_QMV_BATCH / MLX_OMARCHY_QMV_SMALL_T):
+// params.shape[0] = B <= QMM_VEC_BATCH x rows against ONE 2D weight.
+// All accumulators, nibble vectors, and per-row temporaries are explicit SSA
+// scalars (zero Function-scoped arrays / thread-local scratch spills). Splitting
+// QMM_BATCH_2W_ONLY (K % 512 == 0 && N % 8 == 0) from QMM_BATCH_1W_ONLY avoids
+// dead-branch nb register inflation on non-512 K shapes (e.g. K = 2304). Per
+// row the chain is Q4_ROWS bit for bit: same quad order into dot, same
+// input_sum, same block epilogue fma, and same subgroupAdd reduction.
+#define Q4_NIB4(p) \
+  vec4(Q4_NIB((p), 0u), Q4_NIB((p), 4u), Q4_NIB((p), 8u), Q4_NIB((p), 12u))
+
+#define Q4_B2_QUAD_NIB4(N0, N1, A, B) { \
+  Q4_QUAD_LOAD(A, B) \
+  dot0 += fma(x3, (N0).w, fma(x2, (N0).z, fma(x1, (N0).y, x0 * (N0).x))); \
+  dot1 += fma(x3, (N1).w, fma(x2, (N1).z, fma(x1, (N1).y, x0 * (N1).x))); \
+}
+#define Q4_B2_ROW_2W(BT, A0, A1) { \
+  uint x_row = params.lhs_offset + (BT) * params.matrix_k; \
+  precise float dot0 = 0.0; \
+  precise float dot1 = 0.0; \
+  precise float input_sum = 0.0; \
+  uvec4 xa = OUTGATE_XWORDS(x_row + w * 8u); \
+  uvec4 xb = OUTGATE_XWORDS(x_row + w * 8u + 8u); \
+  Q4_B2_QUAD_NIB4(na0_lo, na1_lo, xa.x, xa.y) \
+  Q4_B2_QUAD_NIB4(na0_hi, na1_hi, xa.z, xa.w) \
+  Q4_B2_QUAD_NIB4(nb0_lo, nb1_lo, xb.x, xb.y) \
+  Q4_B2_QUAD_NIB4(nb0_hi, nb1_hi, xb.z, xb.w) \
+  precise float bias_term0 = input_sum * bias0; \
+  precise float bias_term1 = input_sum * bias1; \
+  (A0) += fma(scale0, dot0, bias_term0); \
+  (A1) += fma(scale1, dot1, bias_term1); \
+}
+#define Q4_B2_ROW_1W(BT, A0, A1) { \
+  uint x_row = params.lhs_offset + (BT) * params.matrix_k; \
+  precise float dot0 = 0.0; \
+  precise float dot1 = 0.0; \
+  precise float input_sum = 0.0; \
+  uvec4 xa = OUTGATE_XWORDS(x_row + w * 8u); \
+  Q4_B2_QUAD_NIB4(na0_lo, na1_lo, xa.x, xa.y) \
+  Q4_B2_QUAD_NIB4(na0_hi, na1_hi, xa.z, xa.w) \
+  precise float bias_term0 = input_sum * bias0; \
+  precise float bias_term1 = input_sum * bias1; \
+  (A0) += fma(scale0, dot0, bias_term0); \
+  (A1) += fma(scale1, dot1, bias_term1); \
+}
+#define Q4_B2_STORE(BT, A0, A1) { \
+  float t0_ = subgroupAdd(A0); \
+  float t1_ = subgroupAdd(A1); \
+  if (lane_in_slot == 0u && column < n) { \
+    output_data.values[params.output_offset + (BT) * params.matrix_n + column] = \
+        STORE_VALUE(t0_); \
+  } \
+  if (lane_in_slot == 0u && column + 1u < n) { \
+    output_data.values[params.output_offset + (BT) * params.matrix_n + column + 1u] = \
+        STORE_VALUE(t1_); \
+  } \
+}
+void main() {
+  uint lane = gl_LocalInvocationID.x;
+  uint column_slot = lane / LANES;
+  uint lane_in_slot = lane % LANES;
+  uint batch = min(params.shape[0], uint(QMM_VEC_BATCH));
+  uint column = gl_WorkGroupID.x * COLUMNS_PER_GROUP + column_slot * 2u;
+  uint n = params.matrix_n;
+  bool column_active = column < n;
+  uint words_per_row = params.matrix_k / 8u;
+  uint groups_per_row = params.matrix_k / 64u;
+  precise float a0_0 = 0.0, a0_1 = 0.0;
+  precise float a1_0 = 0.0, a1_1 = 0.0;
+  precise float a2_0 = 0.0, a2_1 = 0.0;
+  precise float a3_0 = 0.0, a3_1 = 0.0;
+#if QMM_VEC_BATCH >= 8
+  precise float a4_0 = 0.0, a4_1 = 0.0;
+  precise float a5_0 = 0.0, a5_1 = 0.0;
+  precise float a6_0 = 0.0, a6_1 = 0.0;
+  precise float a7_0 = 0.0, a7_1 = 0.0;
+#endif
+  if (column_active) {
+    uint r0 = column;
+    uint r1 = min(column + 1u, n - 1u);
+    uint w_off0 = params.rhs_offset + r0 * words_per_row;
+    uint w_off1 = params.rhs_offset + r1 * words_per_row;
+    uint s_off0 = params.aux_offset + r0 * groups_per_row;
+    uint s_off1 = params.aux_offset + r1 * groups_per_row;
+    uint b_off0 = params.aux_size + r0 * groups_per_row;
+    uint b_off1 = params.aux_size + r1 * groups_per_row;
+#if defined(QMM_BATCH_2W_ONLY)
+    for (uint w = lane_in_slot * 2u; w < words_per_row; w += LANES * 2u) {
+      uint wa0, wb0, wa1, wb1;
+      WLOAD_PAIR(input_w, w_off0 + w, wa0, wb0)
+      WLOAD_PAIR(input_w, w_off1 + w, wa1, wb1)
+      vec4 na0_lo = Q4_NIB4(wa0);
+      vec4 na0_hi = Q4_NIB4(wa0 >> 16u);
+      vec4 nb0_lo = Q4_NIB4(wb0);
+      vec4 nb0_hi = Q4_NIB4(wb0 >> 16u);
+      vec4 na1_lo = Q4_NIB4(wa1);
+      vec4 na1_hi = Q4_NIB4(wa1 >> 16u);
+      vec4 nb1_lo = Q4_NIB4(wb1);
+      vec4 nb1_hi = Q4_NIB4(wb1 >> 16u);
+      uint g = w / 8u;
+      float scale0 = LOAD_VALUE(scales.values[s_off0 + g]);
+      float bias0 = LOAD_VALUE(biases.values[b_off0 + g]);
+      float scale1 = LOAD_VALUE(scales.values[s_off1 + g]);
+      float bias1 = LOAD_VALUE(biases.values[b_off1 + g]);
+      if (batch > 0u) { Q4_B2_ROW_2W(0u, a0_0, a0_1) }
+      if (batch > 1u) { Q4_B2_ROW_2W(1u, a1_0, a1_1) }
+      if (batch > 2u) { Q4_B2_ROW_2W(2u, a2_0, a2_1) }
+      if (batch > 3u) { Q4_B2_ROW_2W(3u, a3_0, a3_1) }
+#if QMM_VEC_BATCH >= 8
+      if (batch > 4u) { Q4_B2_ROW_2W(4u, a4_0, a4_1) }
+      if (batch > 5u) { Q4_B2_ROW_2W(5u, a5_0, a5_1) }
+      if (batch > 6u) { Q4_B2_ROW_2W(6u, a6_0, a6_1) }
+      if (batch > 7u) { Q4_B2_ROW_2W(7u, a7_0, a7_1) }
+#endif
+    }
+#elif defined(QMM_BATCH_1W_ONLY)
+    for (uint w = lane_in_slot; w < words_per_row; w += LANES) {
+      uint wa0 = WLOAD(input_w, w_off0 + w);
+      uint wa1 = WLOAD(input_w, w_off1 + w);
+      vec4 na0_lo = Q4_NIB4(wa0);
+      vec4 na0_hi = Q4_NIB4(wa0 >> 16u);
+      vec4 na1_lo = Q4_NIB4(wa1);
+      vec4 na1_hi = Q4_NIB4(wa1 >> 16u);
+      uint g = w / 8u;
+      float scale0 = LOAD_VALUE(scales.values[s_off0 + g]);
+      float bias0 = LOAD_VALUE(biases.values[b_off0 + g]);
+      float scale1 = LOAD_VALUE(scales.values[s_off1 + g]);
+      float bias1 = LOAD_VALUE(biases.values[b_off1 + g]);
+      if (batch > 0u) { Q4_B2_ROW_1W(0u, a0_0, a0_1) }
+      if (batch > 1u) { Q4_B2_ROW_1W(1u, a1_0, a1_1) }
+      if (batch > 2u) { Q4_B2_ROW_1W(2u, a2_0, a2_1) }
+      if (batch > 3u) { Q4_B2_ROW_1W(3u, a3_0, a3_1) }
+#if QMM_VEC_BATCH >= 8
+      if (batch > 4u) { Q4_B2_ROW_1W(4u, a4_0, a4_1) }
+      if (batch > 5u) { Q4_B2_ROW_1W(5u, a5_0, a5_1) }
+      if (batch > 6u) { Q4_B2_ROW_1W(6u, a6_0, a6_1) }
+      if (batch > 7u) { Q4_B2_ROW_1W(7u, a7_0, a7_1) }
+#endif
+    }
+#else
+    if (params.matrix_k % 512u == 0u && n % 8u == 0u) {
+      for (uint w = lane_in_slot * 2u; w < words_per_row; w += LANES * 2u) {
+        uint wa0, wb0, wa1, wb1;
+        WLOAD_PAIR(input_w, w_off0 + w, wa0, wb0)
+        WLOAD_PAIR(input_w, w_off1 + w, wa1, wb1)
+        vec4 na0_lo = Q4_NIB4(wa0);
+        vec4 na0_hi = Q4_NIB4(wa0 >> 16u);
+        vec4 nb0_lo = Q4_NIB4(wb0);
+        vec4 nb0_hi = Q4_NIB4(wb0 >> 16u);
+        vec4 na1_lo = Q4_NIB4(wa1);
+        vec4 na1_hi = Q4_NIB4(wa1 >> 16u);
+        vec4 nb1_lo = Q4_NIB4(wb1);
+        vec4 nb1_hi = Q4_NIB4(wb1 >> 16u);
+        uint g = w / 8u;
+        float scale0 = LOAD_VALUE(scales.values[s_off0 + g]);
+        float bias0 = LOAD_VALUE(biases.values[b_off0 + g]);
+        float scale1 = LOAD_VALUE(scales.values[s_off1 + g]);
+        float bias1 = LOAD_VALUE(biases.values[b_off1 + g]);
+        if (batch > 0u) { Q4_B2_ROW_2W(0u, a0_0, a0_1) }
+        if (batch > 1u) { Q4_B2_ROW_2W(1u, a1_0, a1_1) }
+        if (batch > 2u) { Q4_B2_ROW_2W(2u, a2_0, a2_1) }
+        if (batch > 3u) { Q4_B2_ROW_2W(3u, a3_0, a3_1) }
+#if QMM_VEC_BATCH >= 8
+        if (batch > 4u) { Q4_B2_ROW_2W(4u, a4_0, a4_1) }
+        if (batch > 5u) { Q4_B2_ROW_2W(5u, a5_0, a5_1) }
+        if (batch > 6u) { Q4_B2_ROW_2W(6u, a6_0, a6_1) }
+        if (batch > 7u) { Q4_B2_ROW_2W(7u, a7_0, a7_1) }
+#endif
+      }
+    } else {
+      for (uint w = lane_in_slot; w < words_per_row; w += LANES) {
+        uint wa0 = WLOAD(input_w, w_off0 + w);
+        uint wa1 = WLOAD(input_w, w_off1 + w);
+        vec4 na0_lo = Q4_NIB4(wa0);
+        vec4 na0_hi = Q4_NIB4(wa0 >> 16u);
+        vec4 na1_lo = Q4_NIB4(wa1);
+        vec4 na1_hi = Q4_NIB4(wa1 >> 16u);
+        uint g = w / 8u;
+        float scale0 = LOAD_VALUE(scales.values[s_off0 + g]);
+        float bias0 = LOAD_VALUE(biases.values[b_off0 + g]);
+        float scale1 = LOAD_VALUE(scales.values[s_off1 + g]);
+        float bias1 = LOAD_VALUE(biases.values[b_off1 + g]);
+        if (batch > 0u) { Q4_B2_ROW_1W(0u, a0_0, a0_1) }
+        if (batch > 1u) { Q4_B2_ROW_1W(1u, a1_0, a1_1) }
+        if (batch > 2u) { Q4_B2_ROW_1W(2u, a2_0, a2_1) }
+        if (batch > 3u) { Q4_B2_ROW_1W(3u, a3_0, a3_1) }
+#if QMM_VEC_BATCH >= 8
+        if (batch > 4u) { Q4_B2_ROW_1W(4u, a4_0, a4_1) }
+        if (batch > 5u) { Q4_B2_ROW_1W(5u, a5_0, a5_1) }
+        if (batch > 6u) { Q4_B2_ROW_1W(6u, a6_0, a6_1) }
+        if (batch > 7u) { Q4_B2_ROW_1W(7u, a7_0, a7_1) }
+#endif
+      }
+    }
+#endif
+  }
+  if (batch > 0u) { Q4_B2_STORE(0u, a0_0, a0_1) }
+  if (batch > 1u) { Q4_B2_STORE(1u, a1_0, a1_1) }
+  if (batch > 2u) { Q4_B2_STORE(2u, a2_0, a2_1) }
+  if (batch > 3u) { Q4_B2_STORE(3u, a3_0, a3_1) }
+#if QMM_VEC_BATCH >= 8
+  if (batch > 4u) { Q4_B2_STORE(4u, a4_0, a4_1) }
+  if (batch > 5u) { Q4_B2_STORE(5u, a5_0, a5_1) }
+  if (batch > 6u) { Q4_B2_STORE(6u, a6_0, a6_1) }
+  if (batch > 7u) { Q4_B2_STORE(7u, a7_0, a7_1) }
+#endif
+}
+#elif ROWS_PER_SLOT > 1
 #ifndef QMM_VEC_Q4_WORD
 #error "ROWS_PER_SLOT > 1 builds on QMM_VEC_Q4_WORD"
 #endif
-// Shared scale/bias fetch for the batch-shared and small-row word kernels:
-// the per-column parameters for one weight block. Generic over the row loop
-// (bt/rows for QMM_VEC_BATCH, rt/rows for QMM_VEC_ROWS).
+// Shared scale/bias fetch for the small-row word kernels:
+// the per-column parameters for one weight block.
 #define Q4_ROWS_BATCH_PARAMS(w, S, B) \
   float scale_r[ROWS_PER_SLOT]; \
   float bias_r[ROWS_PER_SLOT]; \
@@ -4056,130 +4263,7 @@ if (stage == 10u) {
     bias_r[r] = \
         LOAD_VALUE(B.values[b_base + row_base[r] * groups_per_row + (w) / 8u]); \
   }
-#if defined(QMM_VEC_BATCH)
-// Batch-shared form (MLX_OMARCHY_QMV_BATCH, default on): params.shape[0] = B <=
-// QMM_VEC_BATCH x rows against ONE 2D weight (no per-batch weight or param
-// stride). Each block loads its weight words, scales and biases once and runs
-// every row's chain on them. Per row that chain is Q4_ROWS exactly: the same
-// quads in the same order into dot, the same input_sum, the same block
-// epilogue and the same subgroup reduction, so each row matches the
-// batch-outer main below bit for bit while the weight bytes are read once
-// instead of B times.
-#define Q4_ROWS_BATCH_ROW(w, X_WORDS) { \
-  uint x_row = params.lhs_offset + bt * params.matrix_k; \
-  precise float dot[ROWS_PER_SLOT]; \
-  precise float input_sum = 0.0; \
-  for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
-    dot[r] = 0.0; \
-  } \
-  X_WORDS \
-  for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
-    precise float bias_term = input_sum * bias_r[r]; \
-    acc[bt][r] += fma(scale_r[r], dot[r], bias_term); \
-  } \
-}
-// The eight nibble-to-float conversions of each weight word and column are
-// computed once per word and reused by every row (they used to be recomputed
-// per row, so every added row cost about one weight stream of ALU work).
-// Q4_NIB(p, 4 * j) of the word equals Q4_NIB(word >> 16, 4 * (j - 4)) for the
-// second quad, and each row's fma chain takes the same values in the same
-// order as the single-row chain, so every row matches it bit for bit.
-#define Q4_NIB_WORD(p, n) \
-  for (uint j = 0u; j < 4u; ++j) { \
-    n[j] = Q4_NIB(p, 4u * j); \
-    n[j + 4u] = Q4_NIB((p) >> 16u, 4u * j); \
-  }
-#define Q4_QUAD_ROWS_NIB(NB, OFF, a, b) { \
-  Q4_QUAD_LOAD(a, b) \
-  for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
-    dot[r] += fma(x3, NB[r][(OFF) + 3u], \
-        fma(x2, NB[r][(OFF) + 2u], \
-            fma(x1, NB[r][(OFF) + 1u], \
-                x0 * NB[r][(OFF)]))); \
-  } \
-}
-#define Q4_ROWS_BATCH(W, S, B) { \
-  uint row_base[ROWS_PER_SLOT]; \
-  for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
-    row_base[r] = min(column + r, n - 1u); \
-  } \
-  if (params.matrix_k % 512u == 0u && n % 8u == 0u) { \
-    for (uint w = lane_in_slot * 2u; w < words_per_row; \
-         w += LANES * 2u) { \
-      float na[ROWS_PER_SLOT][8]; \
-      float nb[ROWS_PER_SLOT][8]; \
-      for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
-        uint wa = WLOAD(W, w_base + row_base[r] * words_per_row + w); \
-        uint wb = WLOAD(W, w_base + row_base[r] * words_per_row + w + 1u); \
-        Q4_NIB_WORD(wa, na[r]) \
-        Q4_NIB_WORD(wb, nb[r]) \
-      } \
-      Q4_ROWS_BATCH_PARAMS(w, S, B) \
-      for (uint bt = 0u; bt < uint(QMM_VEC_BATCH); ++bt) { \
-        if (bt < batch) { \
-          Q4_ROWS_BATCH_ROW(w, \
-            uvec4 xa = OUTGATE_XWORDS(x_row + w * 8u); \
-            uvec4 xb = OUTGATE_XWORDS(x_row + w * 8u + 8u); \
-            Q4_QUAD_ROWS_NIB(na, 0u, xa.x, xa.y) \
-            Q4_QUAD_ROWS_NIB(na, 4u, xa.z, xa.w) \
-            Q4_QUAD_ROWS_NIB(nb, 0u, xb.x, xb.y) \
-            Q4_QUAD_ROWS_NIB(nb, 4u, xb.z, xb.w)) \
-        } \
-      } \
-    } \
-  } else { \
-    for (uint w = lane_in_slot; w < words_per_row; w += LANES) { \
-      float na[ROWS_PER_SLOT][8]; \
-      for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
-        uint wa = WLOAD(W, w_base + row_base[r] * words_per_row + w); \
-        Q4_NIB_WORD(wa, na[r]) \
-      } \
-      Q4_ROWS_BATCH_PARAMS(w, S, B) \
-      for (uint bt = 0u; bt < uint(QMM_VEC_BATCH); ++bt) { \
-        if (bt < batch) { \
-          Q4_ROWS_BATCH_ROW(w, \
-            uvec4 xa = OUTGATE_XWORDS(x_row + w * 8u); \
-            Q4_QUAD_ROWS_NIB(na, 0u, xa.x, xa.y) \
-            Q4_QUAD_ROWS_NIB(na, 4u, xa.z, xa.w)) \
-        } \
-      } \
-    } \
-  } \
-}
-void main() {
-  uint lane = gl_LocalInvocationID.x;
-  uint column_slot = lane / LANES;
-  uint lane_in_slot = lane % LANES;
-  uint batch = min(params.shape[0], uint(QMM_VEC_BATCH));
-  uint column = gl_WorkGroupID.x * COLUMNS_PER_GROUP +
-      column_slot * uint(ROWS_PER_SLOT);
-  uint n = params.matrix_n;
-  bool column_active = column < n;
-  uint words_per_row = params.matrix_k / 8u;
-  uint groups_per_row = params.matrix_k / 64u;
-  precise float acc[QMM_VEC_BATCH][ROWS_PER_SLOT];
-  for (uint bt = 0u; bt < uint(QMM_VEC_BATCH); ++bt) {
-    for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) {
-      acc[bt][r] = 0.0;
-    }
-  }
-  if (column_active) {
-    uint w_base = params.rhs_offset;
-    uint s_base = params.aux_offset;
-    uint b_base = params.aux_size;
-    Q4_ROWS_BATCH(input_w, scales, biases)
-  }
-  for (uint bt = 0u; bt < batch; ++bt) {
-    for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) {
-      float total = subgroupAdd(acc[bt][r]);
-      if (lane_in_slot == 0u && column + r < n) {
-        output_data.values[params.output_offset + bt * params.matrix_n +
-            column + r] = STORE_VALUE(total);
-      }
-    }
-  }
-}
-#elif defined(QMM_VEC_ROWS)
+#if defined(QMM_VEC_ROWS)
 // Q4_ROWS_ROWS is the QMM_VEC_ROWS twin of Q4_ROWS_BATCH: the row loop runs
 // rt over the rows of one [R, K] activation (x_row strided by matrix_k, the
 // same layout as the batch slices above) instead of bt over batch slices.

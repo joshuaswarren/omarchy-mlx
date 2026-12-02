@@ -426,3 +426,45 @@ TEST_CASE("the MMA rows flag routes R=4 to the coopmat tile and keeps the row ch
   CHECK(ran(on_fail, rows8));
   CHECK_FALSE(ran_either(on_fail, m16_fulln, m16_pad));
 }
+
+TEST_CASE("split 1-word batch-shared GEMV matches single-row kernel bit for bit on K%512!=0") {
+  if (!have_gpu()) return;
+  Stream s = gpu_stream();
+  Weight probe = make_weight(1024, 2304, s);
+  auto probe_x = [&](int rows) {
+    array x = astype(
+        random::normal(Shape{1, rows, 2304}, float32, std::nullopt, s),
+        bfloat16, s);
+    x.eval();
+    return x;
+  };
+  if (!ran(traced_kernels([&] { gemv(probe_x(1), probe, false, s); }),
+           omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16)) {
+    std::cout << "Skipping: the bf16 subgroup GEMV route does not engage here\n";
+    return;
+  }
+  const auto batch4_w1 = omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4W1BF16;
+  const auto batch8_w1 = omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8W1BF16;
+  CHECK(ran(traced_kernels([&] { short_pass(probe_x(4), probe, "8", s); }), batch4_w1));
+  CHECK(ran(traced_kernels([&] { short_pass(probe_x(8), probe, "8", s); }), batch8_w1));
+  struct Cell {
+    int k;
+    int n;
+  };
+  for (Cell cell : {Cell{2304, 3072}, Cell{2304, 24}, Cell{448, 130}}) {
+    for (int t : {4, 5, 6, 8}) {
+      CAPTURE(cell.k);
+      CAPTURE(cell.n);
+      CAPTURE(t);
+      random::seed(3000003u * cell.k + 131u * cell.n + 19u * t);
+      Weight q = make_weight(cell.n, cell.k, s);
+      array x = astype(
+          random::normal(Shape{1, t, cell.k}, float32, std::nullopt, s),
+          bfloat16, s);
+      x.eval();
+      array want = rows_one_by_one(x, q, s);
+      array got = short_pass(x, q, "8", s);
+      CHECK(array_equal(got, want, s).item<bool>());
+    }
+  }
+}
