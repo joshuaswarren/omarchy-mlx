@@ -17459,6 +17459,21 @@ bool int8_coopf32_disabled() {
   return env != nullptr && env[0] == '0';
 }
 
+bool int8_coopf32_direct_disabled() {
+  const char* env = omarchy::env_str("MLX_OMARCHY_INT8_COOPF32_DIRECT");
+  return env != nullptr && env[0] == '0';
+}
+
+bool gather_int8_coopf32_disabled() {
+  const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_INT8_COOPF32");
+  return env != nullptr && env[0] == '0';
+}
+
+bool int8_nax_disabled() {
+  const char* env = omarchy::env_str("MLX_OMARCHY_INT8_NAX");
+  return env != nullptr && env[0] == '0';
+}
+
 // Symmetric-int8 matmul, shaders/int8_matmul.comp. X and W are read as
 // uint word views (4 int8 bytes per word, sign extended in-shader), so the
 // route needs no 8-bit storage capability; accumulation is exact int32 per
@@ -17497,7 +17512,8 @@ void Int8Matmul::eval_gpu(
     omarchy::unsupported(tag + " int8 word alignment", out);
   }
   const bool fused = swiglu();
-  const uint32_t rows = static_cast<uint32_t>(xd.shape(0));
+  const uint32_t k_dim = checked_u32(static_cast<uint64_t>(xd.shape(-1)), tag, out);
+  const uint32_t rows = checked_u32(static_cast<uint64_t>(xd.size()) / k_dim, tag, out);
   const uint32_t n =
       fused ? static_cast<uint32_t>(wd.shape(0) / 2)
             : static_cast<uint32_t>(wd.shape(0));
@@ -17509,8 +17525,7 @@ void Int8Matmul::eval_gpu(
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
   params.matrix_m = rows;
   params.matrix_n = n;
-  params.matrix_k =
-      checked_u32(static_cast<uint64_t>(xd.shape(1)), tag, out);
+  params.matrix_k = k_dim;
   params.flags = fused ? 1u : 0u;
   params.shape[0] = checked_item_offset(xsd, xsd.size(), tag, out);
   params.shape[1] = checked_item_offset(wsd, wsd.size(), tag, out);
@@ -17581,6 +17596,51 @@ void Int8Matmul::eval_gpu(
   // raw f32 totals (flags bit1) and finishes with the epilogue kernel,
   // which applies WS/B and stores bf16(silu(gate) * value) with ONE bf16
   // rounding - the exact op sequence of the scalar swiglu kernel.
+  // Native 16x16x16 SINT8xSINT8->SINT32 cooperative-matrix route (Apple M5
+  // G17C NAX AGX3_MN_iGeMM16x16x16). Fires automatically when the device
+  // advertises the exact 16x16x16 s8s8->s32 subgroup shape; falls through to
+  // Int8MatmulF32CoopDirectOp / Int8MatmulF32FmaOp / Int8MatmulOp otherwise.
+  const bool coop_s8_16 = !fused && !int8_imad_forced() &&
+      !int8_f32fma_forced() && !int8_nax_disabled() &&
+      encoder.device().capabilities().cooperative_matrix_s8_16 &&
+      (params.matrix_k % 64u) == 0u && (params.reduce_size % 64u) == 0u &&
+      params.reduce_size >= 64u && params.reduce_size <= 131072u &&
+      params.matrix_m >= 16u && params.matrix_n >= 32u;
+  if (coop_s8_16) {
+    const uint32_t n_tiles = (params.matrix_n + 63u) / 64u;
+    const uint32_t m_tiles = (params.matrix_m + 63u) / 64u;
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::Int8MatmulS8Coop16Op,
+        bindings,
+        params,
+        std::min(n_tiles, omarchy::kMaxComputeGroupCountX),
+        std::min(m_tiles, omarchy::kMaxComputeGroupCountX),
+        1u);
+    return;
+  }
+  // Zero-staging direct-int8 f32 cooperative-matrix route
+  // (shaders/int8_matmul_f32coop_direct.comp): unpacks packed int8 tiles
+  // straight into shared float32 memory with zero global 4x VRAM staging,
+  // bit-identical to Int8MatmulNaiveOp across 32 <= group <= 131072.
+  const bool coop_f32_direct = !fused && !int8_imad_forced() &&
+      !int8_f32fma_forced() && !int8_coopf32_disabled() &&
+      !int8_coopf32_direct_disabled() &&
+      encoder.device().capabilities().cooperative_matrix_f32_8 &&
+      (params.matrix_k % 32u) == 0u && (params.reduce_size % 32u) == 0u &&
+      params.reduce_size >= 32u && params.reduce_size <= 131072u &&
+      params.matrix_m >= 16u && params.matrix_n >= 32u;
+  if (coop_f32_direct) {
+    const uint32_t n_tiles = (params.matrix_n + 63u) / 64u;
+    const uint32_t m_tiles = (params.matrix_m + 31u) / 32u;
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::Int8MatmulF32CoopDirectOp,
+        bindings,
+        params,
+        std::min(n_tiles, omarchy::kMaxComputeGroupCountX),
+        std::min(m_tiles, omarchy::kMaxComputeGroupCountX),
+        1u);
+    return;
+  }
   const bool coop_f32_base = !int8_imad_forced() && !int8_f32fma_forced() &&
       !int8_coopf32_disabled() &&
       encoder.device().capabilities().cooperative_matrix_f32_8 &&
@@ -17596,16 +17656,16 @@ void Int8Matmul::eval_gpu(
     // padded to 64-row multiples for natural block loads.
     const bool coop_chunked = params.reduce_size > 1024u;
     const auto pad64 = [](uint32_t v) { return (v + 63u) / 64u * 64u; };
-    array xf(Shape({static_cast<int>(pad64(rows)), xd.shape(1)}), float32,
+    array xf(Shape({static_cast<int>(pad64(rows)), static_cast<int>(k_dim)}), float32,
         nullptr, {});
     xf.set_data(allocate_omarchy(xf.nbytes()));
     encoder.add_temporary(xf);
     copy_gpu_inplace(
         xd,
         xf,
-        Shape({xd.shape(0), xd.shape(1)}),
-        Strides({xd.strides(0), xd.strides(1)}),
-        Strides({xd.shape(1), 1}),
+        Shape({static_cast<int>(rows), static_cast<int>(k_dim)}),
+        Strides({static_cast<int64_t>(k_dim), 1}),
+        Strides({static_cast<int64_t>(k_dim), 1}),
         0,
         0,
         CopyType::General,
@@ -17739,6 +17799,144 @@ void Int8Matmul::eval_gpu(
       params,
       std::min(n_groups, omarchy::kMaxComputeGroupCountX),
       std::min(m_groups, omarchy::kMaxComputeGroupCountX),
+      1u);
+}
+
+bool QuantizeInt8Act::use_fallback(Stream s) {
+  return s.device == Device::cpu;
+}
+
+void QuantizeInt8Act::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const array& x = inputs.at(0);
+  array& out_q = outputs.at(0);
+  array& out_scale = outputs.at(1);
+  std::optional<array> x_temp;
+  const array& xd = ensure_dense(x, x.flags().row_contiguous, x_temp, encoder, s);
+  out_q.set_data(allocate_omarchy(out_q.nbytes()));
+  out_scale.set_data(allocate_omarchy(out_scale.nbytes()));
+  if (out_q.size() == 0 || xd.size() == 0) {
+    return;
+  }
+  const uint32_t k_dim = checked_u32(static_cast<uint64_t>(xd.shape(-1)), tag, out_q);
+  const uint32_t rows = checked_u32(static_cast<uint64_t>(xd.size()) / k_dim, tag, out_q);
+  const uint32_t grp = checked_u32(static_cast<uint64_t>(group()), tag, out_q);
+  const uint32_t groups_per_row = k_dim / grp;
+  const uint32_t total_groups = checked_u32(
+      static_cast<uint64_t>(rows) * groups_per_row, tag, out_q);
+  if (out_q.offset() % 4 != 0) {
+    omarchy::unsupported(tag + " int8 word alignment", out_q);
+  }
+  omarchy::ComputeParams params;
+  params.count = total_groups;
+  params.reduce_size = grp;
+  params.lhs_offset = checked_item_offset(xd, xd.size(), tag, out_q);
+  params.output_offset = checked_item_offset(out_q, out_q.size(), tag, out_q);
+  params.aux_offset = checked_item_offset(out_scale, out_scale.size(), tag, out_scale);
+  params.matrix_m = rows;
+  params.matrix_n = groups_per_row;
+  params.matrix_k = k_dim;
+  std::array<omarchy::ComputeBinding, 3> bindings{
+      binding(xd), binding(out_q), binding(out_scale)};
+  omarchy::ComputeKernel kernel = omarchy::ComputeKernel::QuantizeInt8ActF32Op;
+  if (xd.dtype() == float16) {
+    kernel = omarchy::ComputeKernel::QuantizeInt8ActF16Op;
+  } else if (xd.dtype() == bfloat16) {
+    kernel = omarchy::ComputeKernel::QuantizeInt8ActBF16Op;
+  }
+  encoder.dispatch_compute(
+      kernel,
+      bindings,
+      params,
+      std::min(total_groups, omarchy::kMaxComputeGroupCountX),
+      1u,
+      1u);
+}
+
+bool GatherInt8Matmul::use_fallback(Stream s) {
+  return s.device == Device::cpu;
+}
+
+void GatherInt8Matmul::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const array& x = inputs.at(0);
+  const array& xscale = inputs.at(1);
+  const array& w = inputs.at(2);
+  const array& wscale = inputs.at(3);
+  const array& rhs_idx = inputs.at(4);
+  array& out = outputs.at(0);
+  std::optional<array> x_temp;
+  std::optional<array> xs_temp;
+  std::optional<array> w_temp;
+  std::optional<array> ws_temp;
+  std::optional<array> idx_temp;
+  const array& xd = ensure_dense(x, x.flags().row_contiguous, x_temp, encoder, s);
+  const array& xsd = ensure_dense(xscale, xscale.flags().row_contiguous, xs_temp, encoder, s);
+  const array& wd = ensure_dense(w, w.flags().row_contiguous, w_temp, encoder, s);
+  const array& wsd = ensure_dense(wscale, wscale.flags().row_contiguous, ws_temp, encoder, s);
+  const array& idxd = ensure_dense(rhs_idx, rhs_idx.flags().row_contiguous, idx_temp, encoder, s);
+  out.set_data(allocate_omarchy(out.nbytes()));
+  if (out.size() == 0 || xd.size() == 0) {
+    return;
+  }
+  if (xd.offset() % 4 != 0 || wd.offset() % 4 != 0) {
+    omarchy::unsupported(tag + " int8 word alignment", out);
+  }
+  const uint32_t k_dim = checked_u32(static_cast<uint64_t>(xd.shape(-1)), tag, out);
+  const uint32_t rows = checked_u32(static_cast<uint64_t>(xd.size()) / k_dim, tag, out);
+  const uint32_t num_experts = checked_u32(static_cast<uint64_t>(wd.shape(0)), tag, out);
+  const uint32_t n = checked_u32(static_cast<uint64_t>(wd.shape(1)), tag, out);
+  const uint32_t grp = checked_u32(static_cast<uint64_t>(group()), tag, out);
+  const uint64_t expert_w_words64 = (static_cast<uint64_t>(n) * k_dim) >> 2u;
+  const uint32_t expert_w_words = checked_u32(expert_w_words64, tag, out);
+
+  omarchy::ComputeParams params;
+  params.count = checked_u32(static_cast<uint64_t>(rows) * n, tag, out);
+  params.rhs_size = num_experts;
+  params.reduce_size = grp;
+  params.lhs_offset = checked_item_offset(xd, xd.size(), tag, out);
+  params.rhs_offset = checked_item_offset(wd, wd.size(), tag, out);
+  params.output_offset = checked_item_offset(out, out.size(), tag, out);
+  params.matrix_m = rows;
+  params.matrix_n = n;
+  params.matrix_k = k_dim;
+  params.shape[0] = checked_item_offset(xsd, xsd.size(), tag, out);
+  params.shape[1] = checked_item_offset(wsd, wsd.size(), tag, out);
+  params.shape[2] = checked_item_offset(idxd, idxd.size(), tag, out);
+  params.shape[3] = expert_w_words;
+
+  std::array<omarchy::ComputeBinding, 6> bindings{
+      binding(xd), binding(xsd), binding(wd), binding(wsd), binding(idxd),
+      binding(out)};
+
+  const uint32_t n_tiles = (n + 63u) / 64u;
+  const uint32_t m_tiles = (rows + 31u) / 32u;
+  const bool use_nax_s8 = !int8_nax_disabled() &&
+      encoder.device().capabilities().cooperative_matrix_s8_16 &&
+      (k_dim % 64u) == 0u && (grp % 64u) == 0u &&
+      grp >= 64u && grp <= 131072u;
+  const bool use_coop = !gather_int8_coopf32_disabled() &&
+      encoder.device().capabilities().cooperative_matrix_f32_8 &&
+      (k_dim % 32u) == 0u && (grp % 32u) == 0u &&
+      grp >= 32u && grp <= 131072u;
+  const auto g_kernel = use_nax_s8
+      ? omarchy::ComputeKernel::GatherInt8MatmulS8Coop16Op
+      : (use_coop ? omarchy::ComputeKernel::GatherInt8MatmulF32CoopOp
+                  : omarchy::ComputeKernel::GatherInt8MatmulTileOp);
+  encoder.dispatch_compute(
+      g_kernel,
+      bindings,
+      params,
+      std::min(n_tiles, omarchy::kMaxComputeGroupCountX),
+      std::min(m_tiles, omarchy::kMaxComputeGroupCountX),
       1u);
 }
 
