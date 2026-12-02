@@ -3644,11 +3644,6 @@ class TestHistogramFamily(unittest.TestCase):
         """PT-AL-aa: materialized-view ops — every *_copy collapses to
         its base op under value semantics; tensor_split keeps torch's
         cut order; squeeze(dim) no-ops on non-1 axes. Parity vs torch."""
-        import mlx.core as mx
-        import numpy as np
-        import torch
-
-        from mlx.omarchy_torch import ATEN_TABLE
 
         def got(name, *args, **kw):
             return ATEN_TABLE[name](*args, **kw)
@@ -3771,6 +3766,190 @@ class TestHistogramFamily(unittest.TestCase):
         close(ATEN_TABLE["conv_transpose3d"](
                   m(x3.numpy()), m(w3t.numpy()), m(b3.numpy()), 1, 0, 0),
               torch.conv_transpose3d(x3, w3t, b3, 1, 0, 0))
+    def test_backward_remainder_parity(self):
+        """PT-AL-ao: backward family remainder — avg/adaptive/max pool
+        backwards, native_batch_norm_backward, linear_backward,
+        log_sigmoid/logit/threshold/glu/diagonal/masked_scatter/unfold/
+        upsample_nearest2d/rrelu_with_noise backwards, the dropout trio
+        and the convolution dispatcher — parity vs aten."""
+        aten = torch.ops.aten
+
+        def m(t):
+            return mx.array(t.detach().numpy())
+
+        def ck(name, got, ref):
+            g = np.array(got)
+            r = ref.numpy()
+            self.assertTrue(np.allclose(g, r, atol=1e-4, rtol=1e-4),
+                            (name, np.abs(g - r).max()))
+
+        # avg_pool backward: pad / count_include_pad / ceil_mode
+        x = torch.randn(2, 3, 6, 6)
+        for k, st, pd, cm, cip, dv, gs in (
+            ([2, 2], [2, 2], [0, 0], False, True, None, (3, 3)),
+            ([2, 2], [2, 2], [1, 1], False, False, None, (4, 4)),
+            ([2, 2], [2, 2], [1, 1], False, True, None, (4, 4)),
+            ([3, 3], [2, 2], [1, 1], True, False, None, (4, 4)),
+        ):
+            g = torch.randn(2, 3, *gs)
+            ck("avg_pool2d_backward", ATEN_TABLE["avg_pool2d_backward"](
+                m(g), m(x), k, st, pd, cm, cip, dv),
+               aten.avg_pool2d_backward(g, x, k, st, pd, cm, cip, dv))
+        x3 = torch.randn(1, 2, 4, 4, 4)
+        g3 = torch.randn(1, 2, 2, 2, 2)
+        ck("avg_pool3d_backward", ATEN_TABLE["avg_pool3d_backward"](
+            m(g3), m(x3), [2, 2, 2], [2, 2, 2], [0, 0, 0], False, True,
+            None),
+           aten.avg_pool3d_backward(g3, x3, [2, 2, 2], [2, 2, 2],
+                                    [0, 0, 0], False, True, None))
+
+        # max/adaptive pool backwards — indices route the grad
+        x = torch.randn(2, 3, 4, 4)
+        v, i = aten.max_pool2d_with_indices(x, [2, 2])
+        g = torch.randn(2, 3, 2, 2)
+        ck("max_pool2d_bwd", ATEN_TABLE["max_pool2d_with_indices_backward"](
+            m(g), m(x), [2, 2], [2, 2], [0, 0], [1, 1], False, m(i)),
+           aten.max_pool2d_with_indices_backward(
+               g, x, [2, 2], [2, 2], [0, 0], [1, 1], False, i))
+        xa = torch.randn(1, 2, 6, 6)
+        v, i = aten.adaptive_max_pool2d(xa, [3, 3])
+        g = torch.randn(1, 2, 3, 3)
+        ck("adaptive2d_bwd",
+           ATEN_TABLE["adaptive_max_pool2d_backward"](m(g), m(xa), m(i)),
+           aten.adaptive_max_pool2d_backward(g, xa, i))
+        x3a = torch.randn(1, 2, 5, 5, 5)
+        v, i = aten.adaptive_max_pool3d(x3a, [2, 2, 2])
+        g = torch.randn(1, 2, 2, 2, 2)
+        ck("adaptive3d_bwd",
+           ATEN_TABLE["adaptive_max_pool3d_backward"](m(g), m(x3a), m(i)),
+           aten.adaptive_max_pool3d_backward(g, x3a, i))
+        x3t = torch.randn(1, 2, 4, 4, 4)
+        v3, i3 = aten.max_pool3d_with_indices(x3t, [2, 2, 2])
+        g3 = torch.randn(1, 2, 2, 2, 2)
+        ck("max_pool3d_bwd", ATEN_TABLE["max_pool3d_with_indices_backward"](
+            m(g3), m(x3t), [2, 2, 2], [2, 2, 2], [0, 0, 0], [1, 1, 1],
+            False, m(i3)),
+           aten.max_pool3d_with_indices_backward(
+               g3, x3t, [2, 2, 2], [2, 2, 2], [0, 0, 0], [1, 1, 1],
+               False, i3))
+
+        # batch_norm_backward — output_mask legs
+        x = torch.randn(4, 3, 2, 2)
+        w = torch.randn(3)
+        rm, rv = torch.randn(3), torch.rand(3) + 0.5
+        sm, si = torch.randn(3), torch.rand(3) + 0.5
+        g = torch.randn(4, 3, 2, 2)
+        for mask in ([True, True, True], [False, True, True]):
+            r = aten.native_batch_norm_backward(
+                g, x, w, rm, rv, sm, si, True, 1e-5, mask)
+            got = ATEN_TABLE["native_batch_norm_backward"](
+                m(g), m(x), m(w), m(rm), m(rv), m(sm), m(si), True,
+                1e-5, mask)
+            for j in range(3):
+                if mask[j]:
+                    ck(f"bnb_{mask}_{j}", got[j], r[j])
+
+        # linear_backward — aten has no CPU kernel; autograd reference
+        x = torch.randn(2, 3, 5, requires_grad=True)
+        w = torch.randn(4, 5, requires_grad=True)
+        b = torch.randn(4, requires_grad=True)
+        g = torch.randn(2, 3, 4)
+        torch.nn.functional.linear(x, w, b).backward(g)
+        got = ATEN_TABLE["linear_backward"](
+            m(x), m(g), m(w), [True, True, True])
+        ck("linear_bwd_in", got[0], x.grad)
+        ck("linear_bwd_w", got[1], w.grad)
+        ck("linear_bwd_b", got[2], b.grad)
+
+        # simple backwards
+        x = torch.tensor([-2., -0.5, 0.5, 3.])
+        _, buf = aten.log_sigmoid_forward(x)
+        g = torch.randn(4)
+        ck("log_sigmoid_bwd", ATEN_TABLE["log_sigmoid_backward"](
+            m(g), m(x), m(buf)), aten.log_sigmoid_backward(g, x, buf))
+        x = torch.rand(4).clamp(0.05, 0.95)
+        g = torch.randn(4)
+        ck("logit_bwd", ATEN_TABLE["logit_backward"](m(g), m(x), None),
+           aten.logit_backward(g, x, None))
+        ck("logit_bwd_eps", ATEN_TABLE["logit_backward"](m(g), m(x), 0.1),
+           aten.logit_backward(g, x, 0.1))
+        x = torch.randn(4)
+        ck("threshold_bwd",
+           ATEN_TABLE["threshold_backward"](m(g), m(x), 0.3),
+           aten.threshold_backward(g, x, 0.3))
+        x = torch.randn(2, 6)
+        g = torch.randn(2, 3)
+        ck("glu_bwd", ATEN_TABLE["glu_backward"](m(g), m(x), 1),
+           aten.glu_backward(g, x, 1))
+        g = torch.randn(2, 3)
+        ck("diag_bwd", ATEN_TABLE["diagonal_backward"](
+            m(g), [4, 2, 3], 0, 0, 2),
+           aten.diagonal_backward(g, [4, 2, 3], 0, 0, 2))
+        g = torch.randn(3)
+        ck("diag_bwd_off", ATEN_TABLE["diagonal_backward"](
+            m(g), [3, 4], 1, 0, 1),
+           aten.diagonal_backward(g, [3, 4], 1, 0, 1))
+        mask = torch.tensor([True, False, True, False])
+        g = torch.tensor([5., 7., 9., 11.])
+        ck("msb", ATEN_TABLE["masked_scatter_backward"](
+            m(g), m(mask), [4]),
+           aten.masked_scatter_backward(g, mask, [4]))
+        g = torch.ones(2, 3)
+        ck("unfold_bwd", ATEN_TABLE["unfold_backward"](
+            m(g), [6], 0, 3, 2),
+           aten.unfold_backward(g, [6], 0, 3, 2))
+        g = torch.randn(2, 2, 3)
+        ck("unfold_bwd2d", ATEN_TABLE["unfold_backward"](
+            m(g), [2, 8], 1, 3, 2),
+           aten.unfold_backward(g, [2, 8], 1, 3, 2))
+        g = torch.randn(1, 1, 6, 6)
+        ck("ups_nearest_bwd", ATEN_TABLE["upsample_nearest2d_backward"](
+            m(g), [6, 6], [1, 1, 3, 3], None, None),
+           aten.upsample_nearest2d_backward(g, [6, 6], [1, 1, 3, 3],
+                                           None, None))
+        x = torch.tensor([-1., 0.5, -2.])
+        noise = torch.tensor([0.1, 1.0, 0.3])
+        g = torch.ones(3)
+        ck("rrelu_train", ATEN_TABLE["rrelu_with_noise_backward"](
+            m(g), m(x), m(noise), 0.125, 0.333, True, False),
+           aten.rrelu_with_noise_backward(g, x, noise, 0.125, 0.333,
+                                          True, False))
+        ck("rrelu_eval", ATEN_TABLE["rrelu_with_noise_backward"](
+            m(g), m(x), m(noise), 0.125, 0.333, False, False),
+           aten.rrelu_with_noise_backward(g, x, noise, 0.125, 0.333,
+                                          False, False))
+
+        # dropouts: eval/p=0 exact, train-mode mask shape only (RNG
+        # streams can't be compared across runtimes)
+        r, mk = aten.native_dropout(torch.ones(4), 0.0, True)
+        got = ATEN_TABLE["native_dropout"](m(torch.ones(4)), 0.0, True)
+        ck("dropout_p0", got[0], r)
+        self.assertTrue(np.array(got[1]).all())
+        ck("alpha_eval", ATEN_TABLE["alpha_dropout"](
+            m(torch.ones(3) * 2), 0.5, False),
+           aten.alpha_dropout(torch.ones(3) * 2, 0.5, False))
+        g = torch.randn(4)
+        mk = torch.tensor([True, False, True, False])
+        ck("dropout_bwd", ATEN_TABLE["native_dropout_backward"](
+            m(g), m(mk), 2.0),
+           aten.native_dropout_backward(g, mk, 2.0))
+
+        # convolution dispatcher: rank-select + transposed
+        x = torch.randn(1, 2, 8); w = torch.randn(3, 2, 3)
+        ck("conv1d", ATEN_TABLE["convolution"](
+            m(x), m(w), None, [1], [0], [1], False, [0], 1),
+           aten.convolution(x, w, None, [1], [0], [1], False, [0], 1))
+        x = torch.randn(1, 3, 8); wt = torch.randn(3, 2, 3)
+        ck("convT1d", ATEN_TABLE["convolution"](
+            m(x), m(wt), None, [1], [0], [1], True, [0], 1),
+           aten.convolution(x, wt, None, [1], [0], [1], True, [0], 1))
+        x3 = torch.randn(1, 2, 4, 4, 4)
+        w3 = torch.randn(3, 2, 3, 3, 3)
+        ck("conv3d", ATEN_TABLE["convolution"](
+            m(x3), m(w3), None, [1, 1, 1], [0, 0, 0], [1, 1, 1], False,
+            [0, 0, 0], 1),
+           aten.convolution(x3, w3, None, [1, 1, 1], [0, 0, 0],
+                            [1, 1, 1], False, [0, 0, 0], 1))
 
     def test_softmax_internals_parity(self):
         """PT-AL-ap: the _softmax/_log_softmax/_safe_softmax internals with
