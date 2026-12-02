@@ -22343,9 +22343,10 @@ void ScaledDotProductAttention::eval_gpu(
             : omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8;
       }
       // K/V amortization (KV_HEADS=2): two query heads share one KV head's
-      // staged K/V tile. Env-gated only — measured a wash-to-loss on the
-      // Max parts (BEY-06). MLX_OMARCHY_SDPA_FLASH_KV=heads2 forces it
-      // where the pair is legal and any other set value kills it.
+      // staged K/V tile. Default on G16S (measured win, bit-identical);
+      // off elsewhere — the Max parts measured a wash-to-loss (BEY-06).
+      // MLX_OMARCHY_SDPA_FLASH_KV=heads2 forces it where the pair is
+      // legal and any other set value kills it.
       uint32_t cf_grid_y = static_cast<uint32_t>(heads);
       const char* kv_env = omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_KV");
       if (!qchunk_off &&
