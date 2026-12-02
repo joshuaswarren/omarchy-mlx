@@ -1397,6 +1397,70 @@ TEST_CASE("split-p2 dynamic fold matches the composed route per profile") {
   }
 }
 
+// The W8A8 int8 routes stage tiles in shared memory above the 16 KiB Vulkan
+// minimum: direct f32 coopmat 31,232 B, gather f32 coopmat 31,360 B, gather
+// 16x16x16 s8 coopmat 18,560 B, fused RHT quantizer 17,408 B. A profile that
+// reports less must not get those pipelines; the RHT quantizer has no other
+// route, so it refuses.
+TEST_CASE("w8a8 int8 routes follow the shared-memory gate") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const uint32_t smem = caps().max_compute_shared_memory_size;
+  auto last_kernel = [] {
+    return omarchy::trace::counters().last_dispatched_kernel.load();
+  };
+  constexpr int rows = 32, n = 64, k = 256, group = 128;
+  std::vector<int8_t> x(rows * k, 3), w(4 * n * k, -2);
+  std::vector<float> xs(rows * (k / group), 0.01f), ws(4 * n, 0.02f),
+      bias(n, 0.0f);
+  std::vector<uint32_t> idx(rows);
+  for (int i = 0; i < rows; ++i) {
+    idx[i] = static_cast<uint32_t>(i / 8);
+  }
+
+  array dense = fast::int8_matmul(
+      array(x.data(), {rows, k}, int8),
+      array(xs.data(), {rows, k / group}, float32),
+      array(w.data(), {n, k}, int8),
+      array(ws.data(), {n}, float32),
+      array(bias.data(), {n}, float32), group, false, stream);
+  REQUIRE(evaluation_error(dense).empty());
+  const int64_t dense_kernel = last_kernel();
+  std::cout << "[capsim w8a8] profile=" << g_profile << " smem=" << smem
+            << " dense=" << dense_kernel;
+  if (smem < 31232u) {
+    CHECK(dense_kernel !=
+          static_cast<int64_t>(omarchy::ComputeKernel::Int8MatmulF32CoopDirectOp));
+  }
+
+  array gathered = fast::gather_int8_matmul(
+      array(x.data(), {rows, 1, k}, int8),
+      array(xs.data(), {rows, 1, k / group}, float32),
+      array(w.data(), {4, n, k}, int8),
+      array(ws.data(), {4, n}, float32),
+      array(idx.data(), {rows}, uint32), group, true, stream);
+  REQUIRE(evaluation_error(gathered).empty());
+  const int64_t gather_kernel = last_kernel();
+  std::cout << " gather=" << gather_kernel;
+  if (smem < 31360u) {
+    CHECK(gather_kernel !=
+          static_cast<int64_t>(omarchy::ComputeKernel::GatherInt8MatmulF32CoopOp));
+  }
+  if (smem < 18560u) {
+    CHECK(gather_kernel !=
+          static_cast<int64_t>(omarchy::ComputeKernel::GatherInt8MatmulS8Coop16Op));
+  }
+
+  std::vector<float> act(2 * 256, 0.5f);
+  auto rht = fast::quantize_int8_act(
+      array(act.data(), {2, 256}, float32), 64, 64, true, stream);
+  const std::string rht_error = evaluation_error(rht[0]);
+  std::cout << " rht_error=" << !rht_error.empty() << "\n";
+  CHECK_EQ(rht_error.empty(), smem >= 17408u);
+}
+
 // NormApple: the Apple row-reduction kernels may be selected only under
 // subgroup_size == 32 + subgroup ARITHMETIC, and only at the measured
 // (width, rows) shapes. Under every profile the result must be the

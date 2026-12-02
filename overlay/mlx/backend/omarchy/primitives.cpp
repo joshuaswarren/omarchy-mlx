@@ -18239,7 +18239,8 @@ void Int8Matmul::eval_gpu(
       encoder.device().capabilities().cooperative_matrix_f32_8 &&
       (params.matrix_k % 32u) == 0u && (params.reduce_size % 32u) == 0u &&
       params.reduce_size >= 32u && params.reduce_size <= 131072u &&
-      params.matrix_m >= 16u && params.matrix_n >= 32u;
+      params.matrix_m >= 16u && params.matrix_n >= 32u &&
+      encoder.device().capabilities().max_compute_shared_memory_size >= 31232u;
   if (coop_f32_direct) {
     const uint32_t n_tiles = (params.matrix_n + 63u) / 64u;
     const uint32_t m_tiles = (params.matrix_m + 31u) / 32u;
@@ -18444,6 +18445,10 @@ void QuantizeInt8Act::eval_gpu(
   const int hblk = hadamard_block();
   if (hblk > 0) {
     const uint32_t blk = checked_u32(static_cast<uint64_t>(hblk), tag, out_q);
+    // s_buf[4096] + s_max[256] floats; no other route computes the RHT.
+    if (encoder.device().capabilities().max_compute_shared_memory_size < 17408u) {
+      omarchy::unsupported(tag + " fused Hadamard shared memory", out_q);
+    }
     const uint32_t blocks_per_row = k_dim / blk;
     const uint32_t total_blocks = checked_u32(
         static_cast<uint64_t>(rows) * blocks_per_row, tag, out_q);
@@ -18566,11 +18571,13 @@ void GatherInt8Matmul::eval_gpu(
   const bool use_nax_s8 = !int8_nax_disabled() &&
       encoder.device().capabilities().cooperative_matrix_s8_16 &&
       (k_dim % 64u) == 0u && (grp % 64u) == 0u &&
-      grp >= 64u && grp <= 131072u;
+      grp >= 64u && grp <= 131072u &&
+      encoder.device().capabilities().max_compute_shared_memory_size >= 18560u;
   const bool use_coop = !gather_int8_coopf32_disabled() &&
       encoder.device().capabilities().cooperative_matrix_f32_8 &&
       (k_dim % 32u) == 0u && (grp % 32u) == 0u &&
-      grp >= 32u && grp <= 131072u;
+      grp >= 32u && grp <= 131072u &&
+      encoder.device().capabilities().max_compute_shared_memory_size >= 31360u;
   const auto g_kernel = use_nax_s8
       ? omarchy::ComputeKernel::GatherInt8MatmulS8Coop16Op
       : (use_coop ? omarchy::ComputeKernel::GatherInt8MatmulF32CoopOp
