@@ -4182,13 +4182,16 @@ void dispatch_gather_qmm(
   // (shaders/gather_qmm_tile_fp_coopmat16_bf16.comp): nvfp4 (bits=4, group=16,
   // optional out_global_scale), mxfp4 (bits=4, group=32), mxfp8 (bits=8,
   // group=32). Default on only on Apple G17C (M5 Max, native-32 +
-  // fGeMM16x16x16) at >= 2 rows/expert (covering short and long prefill while
-  // decode and MTP verify stay on GatherQmmFpWord*). Scalar GatherQmmTileFp*
-  // and GatherQmmFpWord* remain intact as fallback
-  // (MLX_OMARCHY_GATHER_QMM_COOPMAT16=0 disables; =1 forces on any capable
-  // device at >= 16 rows for tests).
+  // fGeMM16x16x16) at >= 8 rows/expert (calibrated on M5 Max: 3.2 r/e is
+  // 0.75-0.94x vs GatherQmmFpWord*, 15.6 r/e is 2.43-2.98x, 48.6-84.4 r/e is
+  // 3.55-5.09x; so short chat/eng, decode, and MTP verify stay on
+  // GatherQmmFpWord*). Scalar GatherQmmTileFp* and GatherQmmFpWord* remain
+  // intact as fallback (MLX_OMARCHY_GATHER_QMM_COOPMAT16=0 disables; =1 forces
+  // on any capable device at >= 16 rows for tests).
   constexpr uint32_t kGatherQmmTileFpCoopmat16SharedBytes =
-      (32u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u + 32u * 4u;
+      (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u + 64u * 4u;
+  const uint32_t coopmat16_row_groups =
+      static_cast<uint32_t>((index_count + 63u) / 64u);
   const char* coopmat16_env =
       omarchy::env_str("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
   const bool coopmat16_forced = coopmat16_env != nullptr &&
@@ -4197,7 +4200,7 @@ void dispatch_gather_qmm(
       tile_env != nullptr && tile_env[0] == '0';
   const bool coopmat16_rows_ok = coopmat16_forced
       ? (index_count >= 16)
-      : (index_count >= 64 && index_count >= 2 * tile_experts);
+      : (index_count >= 64 && index_count >= 8 * tile_experts);
   const bool use_tile_fp_coopmat16 = right_sorted && fp_mode && m == 1 &&
       transpose && fp_layout_ok && coopmat16_rows_ok &&
       (coopmat16_forced || !tile_env_disabled) &&
@@ -4214,7 +4217,7 @@ void dispatch_gather_qmm(
        tile_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
       kGatherQmmTileFpCoopmat16SharedBytes <=
           tile_caps.max_compute_shared_memory_size &&
-      tile_row_groups <= omarchy::kMaxComputeGroupCountX &&
+      coopmat16_row_groups <= omarchy::kMaxComputeGroupCountX &&
       encoder.device().compute().binding_limit() >= 7 &&
       scales_d.size() <= std::numeric_limits<uint32_t>::max();
   if (use_tile_fp_coopmat16) {
@@ -4261,7 +4264,7 @@ void dispatch_gather_qmm(
         fp_tile_bindings,
         params,
         checked_u32(n / 64, tag, out),
-        tile_row_groups,
+        coopmat16_row_groups,
         1u);
     return;
   }

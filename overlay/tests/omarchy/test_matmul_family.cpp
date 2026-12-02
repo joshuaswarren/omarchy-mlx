@@ -8485,7 +8485,7 @@ TEST_CASE("gather_qmm_tile_fp_coopmat16 handles sorted nvfp4, mxfp4, and mxfp8 p
   Stream stream = gpu_stream();
   const auto& caps = omarchy::device(0).capabilities();
   constexpr uint32_t kCoopSharedBytes =
-      (32u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u + 32u * 4u;
+      (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u + 64u * 4u;
   if (!caps.storage_buffer_16bit_access ||
       !caps.cooperative_matrix_bf16 ||
       !omarchy::cooperative_matrix_advertises(
@@ -8592,7 +8592,7 @@ TEST_CASE("gather_qmm_tile_fp_coopmat16 handles sorted nvfp4, mxfp4, and mxfp8 p
     }
     const bool expect_default_coop =
         omarchy::gather_qmm_tile_fp_coopmat16_default_part(caps.device_name) &&
-        rows >= 64 && rows >= 2 * experts;
+        rows >= 64 && rows >= 8 * experts;
     CHECK_EQ(def.second == coop_kernel, expect_default_coop);
 
     double num = 0.0, den = 0.0;
