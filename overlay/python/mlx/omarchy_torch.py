@@ -2981,11 +2981,13 @@ def _pdist(a, p=2.0):
     a = _mx(a)
     if a.ndim != 2:
         _raise("aten.pdist shape")
-    diff = mx.expand_dims(a, 1) - mx.expand_dims(a, 0)  # (N,N,M)
-    d = _pnorm_last(diff, float(p))
-    n = a.shape[0]
-    mask = np.triu(np.ones((n, n), dtype=bool), k=1)
-    return mx.array(np.asarray(d)[mask])
+    # gather the m=n(n-1)/2 row pairs straight into the norm instead of
+    # materializing an N×N matrix and masking it on the host;
+    # triu_indices is exactly torch's condensed order.
+    ii, jj = np.triu_indices(a.shape[0], 1)
+    rows_i = mx.take(a, mx.array(ii), axis=0)
+    rows_j = mx.take(a, mx.array(jj), axis=0)
+    return _pnorm_last(rows_i - rows_j, float(p))
 
 
 def _cdist(x1, x2, p=2.0, compute_mode=None):
