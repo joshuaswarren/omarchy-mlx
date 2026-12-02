@@ -5649,6 +5649,202 @@ def _convolution(a, w, b=None, stride=None, padding=None, dilation=None,
         return _raise("aten.convolution rank")
     return _conv_nd(a, w, b, stride or 1, padding or 0, dilation or 1,
                     groups, nd, transposed, output_padding or 0)
+# ---------------------------------------------------------------------------
+# PT-AL-aq: pool/gather remainder — adaptive-avg backwards, cdist/pdist
+# backwards, weight_norm, affine_grid_generator, embedding_bag forwards
+# ---------------------------------------------------------------------------
+
+def _adaptive_windows(ins, outs):
+    return [(int(math.floor(k * ins / outs)),
+             int(math.ceil((k + 1) * ins / outs))) for k in range(outs)]
+
+
+def _adaptive_avg_pool2d_backward(g, x):
+    g, x = _mx(g), _mx(x)
+    H, W = x.shape[-2], x.shape[-1]
+    OH, OW = g.shape[-2], g.shape[-1]
+    out = mx.zeros(x.shape, dtype=g.dtype)
+    for i, (r0, r1) in enumerate(_adaptive_windows(H, OH)):
+        for j, (c0, c1) in enumerate(_adaptive_windows(W, OW)):
+            share = g[..., i, j] / ((r1 - r0) * (c1 - c0))
+            out = out.at[..., r0:r1, c0:c1].add(
+                mx.broadcast_to(share[..., None, None],
+                                share.shape + (r1 - r0, c1 - c0)))
+    return out
+
+
+def _adaptive_avg_pool3d_backward(g, x):
+    g, x = _mx(g), _mx(x)
+    D, H, W = x.shape[-3], x.shape[-2], x.shape[-1]
+    OD, OH, OW = g.shape[-3], g.shape[-2], g.shape[-1]
+    out = mx.zeros(x.shape, dtype=g.dtype)
+    for k, (d0, d1) in enumerate(_adaptive_windows(D, OD)):
+        for i, (r0, r1) in enumerate(_adaptive_windows(H, OH)):
+            for j, (c0, c1) in enumerate(_adaptive_windows(W, OW)):
+                share = g[..., k, i, j] / ((d1 - d0) * (r1 - r0) * (c1 - c0))
+                out = out.at[..., d0:d1, r0:r1, c0:c1].add(
+                    mx.broadcast_to(share[..., None, None, None],
+                                    share.shape + (d1 - d0, r1 - r0,
+                                                   c1 - c0)))
+    return out
+
+
+def _cdist_backward(g, x1, x2, p, cdist=None):
+    g, x1, x2 = _mx(g), _mx(x1), _mx(x2)
+    d = x1[:, None, :] - x2[None, :, :]
+    if float(p) == 1.0:
+        coef = mx.sign(d)
+    else:
+        dist = mx.sqrt(mx.sum(mx.square(d), axis=-1)) if float(p) == 2.0 \
+            else mx.power(mx.sum(mx.power(mx.abs(d), p), axis=-1), 1.0 / p)
+        dist = mx.maximum(dist, mx.array(1e-8, dist.dtype))
+        if float(p) == 2.0:
+            coef = d / dist[..., None]
+        else:
+            coef = (mx.power(mx.abs(d), p - 1) * mx.sign(d)
+                    / mx.power(dist, p - 1)[..., None])
+    return mx.sum(g[..., None] * coef, axis=1)
+
+
+def _pdist_backward(g, x, p, pdist=None):
+    g, x = _mx(g), _mx(x)
+    n = x.shape[0]
+    iu = mx.triu_indices(n, 1) if hasattr(mx, 'triu_indices') else None
+    if iu is None:
+        ii, jj = np.triu_indices(n, 1)
+        iu = (mx.array(ii), mx.array(jj))
+    i, j = iu
+    d = x[i] - x[j]
+    if float(p) == 1.0:
+        coef = mx.sign(d)
+    else:
+        dist = mx.sqrt(mx.sum(mx.square(d), axis=-1)) if float(p) == 2.0 \
+            else mx.power(mx.sum(mx.power(mx.abs(d), p), axis=-1), 1.0 / p)
+        dist = mx.maximum(dist, mx.array(1e-8, dist.dtype))
+        if float(p) == 2.0:
+            coef = d / dist[:, None]
+        else:
+            coef = (mx.power(mx.abs(d), p - 1) * mx.sign(d)
+                    / mx.power(dist, p - 1)[:, None])
+    step = g[:, None] * coef
+    out = mx.zeros(x.shape, dtype=x.dtype)
+    out = out.at[i].add(step)
+    out = out.at[j].add(-step)
+    return out
+
+
+def _wn_axes(ndim, dim):
+    dim = dim % ndim
+    return tuple(i for i in range(ndim) if i != dim)
+
+
+def _wn_expand(a, ndim, dim):
+    dim = dim % ndim
+    return a.reshape([a.shape[0] if i == dim else 1 for i in range(ndim)])
+
+
+def _weight_norm_interface(v, g, dim=0):
+    v, g = _mx(v), _mx(g)
+    # aten's fused kernel only runs first or last dim; elsewhere it raises
+    if dim not in (0, v.ndim - 1):
+        raise NotImplementedError("_weight_norm_interface dim")
+    n = mx.sqrt(mx.sum(mx.square(v), axis=_wn_axes(v.ndim, dim)))
+    return (_wn_expand(g, v.ndim, dim) * v
+            / _wn_expand(n, v.ndim, dim)), n
+
+
+def _weight_norm_interface_backward(gw, v, g, norms, dim):
+    gw, v, g, n = _mx(gw), _mx(v), _mx(g), _mx(norms)
+    if dim not in (0, v.ndim - 1):
+        raise NotImplementedError("_weight_norm_interface_backward dim")
+    axes = _wn_axes(v.ndim, dim)
+    ge, ne = _wn_expand(g, v.ndim, dim), _wn_expand(n, v.ndim, dim)
+    # w = g*v/n, d_v = g/n * (gw - v * <gw, v>/n^2), d_g = <gw, v>/n
+    grad_v = ge / ne * (gw - v * mx.sum(gw * v, axis=axes, keepdims=True)
+                        / (ne * ne))
+    grad_g = mx.sum(gw * v, axis=axes) / n
+    return grad_v, grad_g
+
+
+def _affine_grid_generator(theta, size, align_corners=False):
+    theta = _mx(theta)
+    N = theta.shape[0]
+    H, W = int(size[-2]), int(size[-1])
+    if align_corners:
+        ys = (mx.arange(H, dtype=mx.float32) / max(H - 1, 1)) * 2 - 1
+        xs = (mx.arange(W, dtype=mx.float32) / max(W - 1, 1)) * 2 - 1
+    else:
+        ys = (mx.arange(H, dtype=mx.float32) * 2 + 1) / H - 1
+        xs = (mx.arange(W, dtype=mx.float32) * 2 + 1) / W - 1
+    gy, gx = mx.meshgrid(ys, xs, indexing="ij")
+    base = mx.stack([gx, gy, mx.ones_like(gx)], axis=-1)  # (H,W,3)
+    out = mx.matmul(base.reshape(-1, 3),
+                    theta[:, :, :3].transpose(0, 2, 1).astype(base.dtype))
+    return out.reshape(N, H, W, 2)
+
+
+def _embedding_bag_fwd(weight, indices, offsets, scale_grad_by_freq=False,
+                       mode=0, sparse=False, per_sample_weights=None,
+                       include_last_offset=False, padding_idx=-1):
+    w, idx, off = _mx(weight), _mx(indices), _mx(offsets)
+    mode = int(mode)
+    # aten: per_sample_weights only supported with mode='sum'
+    if per_sample_weights is not None and mode != 0:
+        raise NotImplementedError("_embedding_bag per_sample_weights mode")
+    nb = len(off) - 1 if include_last_offset else len(off)
+    bounds = [int(v) for v in np.array(off)]
+    if not include_last_offset:
+        bounds.append(idx.shape[0])
+    if padding_idx is None:
+        padding_idx = -1
+    psw = None if per_sample_weights is None else _mx(per_sample_weights)
+    o2b_list = []
+    bags, bsz_list, midx_list = [], [], []
+    for b in range(nb):
+        seg = idx[bounds[b]:bounds[b + 1]]
+        o2b_list += [b] * len(seg)
+        keep_np = np.array(seg) != int(padding_idx)
+        sel_np = np.array(seg)[keep_np]
+        sel = w[mx.array(sel_np)] if len(sel_np) else None
+        if psw is not None:
+            if sel is not None:
+                sel = sel * psw[mx.array(
+                    np.arange(bounds[b], bounds[b + 1])[keep_np])][:, None]
+        if mode == 0:
+            rows = w[seg]
+            if int(padding_idx) >= 0:
+                rows = mx.where((seg == int(padding_idx))[:, None],
+                                mx.zeros_like(rows), rows)
+            if psw is not None:
+                rows = rows * psw[bounds[b]:bounds[b + 1], None]
+            bags.append(mx.sum(rows, axis=0))
+        elif mode == 1:
+            bags.append(mx.mean(sel, axis=0) if sel is not None
+                        else mx.zeros((w.shape[1],), dtype=w.dtype))
+        else:
+            if sel is not None:
+                bags.append(mx.max(sel, axis=0))
+                pos = mx.argmax(sel, axis=0)
+                midx_list.append(mx.take_along_axis(
+                    mx.array(sel_np, dtype=mx.int32),
+                    pos.astype(mx.int32), axis=0))
+            else:
+                bags.append(mx.zeros((w.shape[1],), dtype=w.dtype))
+                midx_list.append(mx.zeros((w.shape[1],), dtype=mx.int32))
+        bsz_list.append(int(keep_np.sum()))
+    out = mx.stack(bags)
+    # aten aux contract: sum leaves offset2bag/bag_size/max_indices as
+    # (0,), zeros(nb), zeros(nb); mean/max populate offset2bag+bag_size;
+    # max alone gives max_indices (nb, dim) of weight-row indices.
+    if mode == 0:
+        o2b = mx.zeros((0,), dtype=mx.int32)
+        bsz = mx.zeros((nb,), dtype=mx.int32)
+        midx = mx.zeros((nb,), dtype=mx.int32)
+    else:
+        o2b = mx.array(o2b_list, dtype=mx.int32)
+        bsz = mx.array(bsz_list, dtype=mx.int32)
+        midx = (mx.stack(midx_list) if mode == 2 else bsz)
+    return out, o2b, bsz, midx
 
 
 _FUNC_SPECS = {
@@ -5719,6 +5915,16 @@ _FUNC_SPECS = {
     "_softmax_backward_data": _softmax_backward_data,
     "_log_softmax_backward_data": _log_softmax_backward_data,
     "log_sigmoid_forward": _log_sigmoid_forward,
+    # pool/gather remainder, PT-AL-aq
+    "_adaptive_avg_pool2d_backward": _adaptive_avg_pool2d_backward,
+    "_adaptive_avg_pool3d_backward": _adaptive_avg_pool3d_backward,
+    "_cdist_backward": _cdist_backward,
+    "_pdist_backward": _pdist_backward,
+    "_weight_norm_interface": _weight_norm_interface,
+    "_weight_norm_interface_backward": _weight_norm_interface_backward,
+    "affine_grid_generator": _affine_grid_generator,
+    "_embedding_bag": _embedding_bag_fwd,
+    "_embedding_bag_forward_only": _embedding_bag_fwd,
 
     # distance functions + meshgrid, PT-AL-s
     "dist": _dist,
