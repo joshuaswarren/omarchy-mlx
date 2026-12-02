@@ -68,8 +68,9 @@ inline bool sdpa_causal_flash_tail_default(
 // one workgroup serves two query heads that share a KV head, so K and V
 // stage once per tile instead of per head. A workgroup pair (head0,
 // head0+1) must sit inside one KV group, which needs an even repeat
-// count of at least 2 and an even query-head count (checked here);
-// q_len and k_len terms stay at the call site.
+// count of at least 2 and an even query-head count, and the twin's
+// doubled score/P tiles need 18,432 B of shared memory (both checked
+// here); q_len and k_len terms stay at the call site.
 // MLX_OMARCHY_SDPA_FLASH_KV semantics: "heads2" forces the twin wherever
 // the pair is legal, any other set value kills it, and unset follows the
 // part default. On G16S (Apple M4 Pro) unset selects the twin: the
@@ -84,9 +85,10 @@ inline bool sdpa_causal_flash_heads2_requested(
     const char* env,
     const char* device_name,
     uint32_t repeats,
-    uint32_t heads) {
+    uint32_t heads,
+    uint32_t max_shared_bytes) {
   const bool eligible = repeats >= 2u && (repeats % 2u) == 0u &&
-      (heads % 2u) == 0u;
+      (heads % 2u) == 0u && max_shared_bytes >= 18432u;
   if (env == nullptr) {
     return eligible && device_name != nullptr &&
         std::strstr(device_name, "G16S") != nullptr;

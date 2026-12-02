@@ -1,0 +1,393 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Native-32 16x16x16 bf16 cooperative-matrix chunked gated-delta-rule prefill
+// (GatedDeltaUpdate, T >= 64, C = 16) targeting devices advertising
+// {BF16, BF16, F32} 16x16x16 subgroup cooperative matrix on 32-lane subgroups
+// (Apple M5 Max G17C NAX fGeMM16x16x16).
+//
+// One 32-lane subgroup (1 workgroup) per (head, Dv/16 slice) walks chunks of
+// C = 16 tokens sequentially while holding its 128x16 state slice in float32
+// shared memory (8 KiB). Every 16x16x16 matrix product runs on the bf16->f32
+// cooperative matrix unit using hi+lo bf16 splits (~15-bit mantissa precision)
+// for float32 operands (state S, Tinv, rhs, delta, masked QK^T), while raw
+// bf16 Q and K stay unscaled during matrix multiplies and row-scale factors
+// (gamma, beta*gamma, exp(gamma_C - gamma)) apply in float32 around the tile
+// products (avoiding bf16 underflow on extreme decay gates).
+//
+// Per chunk (C = 16 tokens), with gamma_log = inclusive prefix sum of
+// log(max(g, FLT_MIN)) and gamma_j = exp(gamma_log_j):
+//   1. KK^T, QK^T, K.S, Q.S via 8 steps of 16x16x16 NAX matmuls (raw bf16 Q, K
+//      and hi+lo split float32 state S).
+//   2. N = strict_lower(diag(beta) * KK^T * Gamma),
+//      Gamma[r, c] = exp(gamma_log_r - gamma_log_c) <= 1.
+//   3. Exact float32 forward substitution for Tinv = (I + N)^-1 (16 independent
+//      columns on lanes 0..15, zero bf16 rounding amplification).
+//   4. rhs = diag(beta) * V - diag(beta * gamma) * (K.S),
+//      delta = Tinv . rhs (hi+lo split NAX matmul).
+//   5. Y = tril(QK^T * Gamma) . delta + diag(gamma) * (Q.S).
+//   6. S = gamma_C * S + K^T . (diag(exp(gamma_C - gamma)) * delta).
+//
+// Total shared memory: 12,416 bytes (s_state 8192 + rt_f 1024 + s_tinv 1024 +
+// s_a 512 + s_b 512 + s_a2 512 + s_b2 512 + gamma_s 64 + beta_s 64).
+
+#version 460
+
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_bfloat16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer QBuf  { bfloat16_t v[]; } q_buf;
+layout(set = 0, binding = 1, std430) readonly buffer KBuf  { bfloat16_t v[]; } k_buf;
+layout(set = 0, binding = 2, std430) readonly buffer VBuf  { bfloat16_t v[]; } v_buf;
+layout(set = 0, binding = 3, std430) readonly buffer GBuf  { uint16_t   v[]; } g_buf;
+layout(set = 0, binding = 4, std430) readonly buffer BBuf  { uint16_t   v[]; } b_buf;
+layout(set = 0, binding = 5, std430) readonly buffer SIn   { float      v[]; } s_in;
+layout(set = 0, binding = 6, std430) writeonly buffer YBuf { uint16_t   v[]; } y_buf;
+layout(set = 0, binding = 7, std430) buffer         SOut   { float      v[]; } s_out;
+layout(set = 0, binding = 8, std430) readonly buffer MBuf  { uint8_t    v[]; } m_buf;
+layout(set = 0, binding = 9, std430) readonly buffer GBufF { float      v[]; } g_buf_f;
+layout(set = 0, binding = 10, std430) buffer         Snap  { float      v[]; } snap;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;   // Dk (dispatch gate: 128)
+  uint matrix_n;   // Dv (dispatch gate: 128)
+  uint matrix_k;   // Hv
+  uint flags;      // bit2: g is f32
+  float alpha;
+  float beta_f;
+  uint dims;       // T
+  uint shape[4];   // [0]=g offset, [1]=h0 offset, [2]=hf offset
+  uint in_strides[4];
+  uint out_strides[4];
+  uint chunk;
+  uint chunks;
+} params;
+
+const uint C = 16u;
+const uint DK = 128u;
+const uint KSTEPS = DK / 16u;  // 8
+
+shared float      s_state[KSTEPS * 256u];  // 128 x 16 float32 state, 8192 B
+shared float      rt_f[256u];              // 16 x 16 float32 scratch, 1024 B
+shared float      s_tinv[256u];            // 16 x 16 float32 (I + N)^-1, 1024 B
+shared bfloat16_t s_a[256u];               // 16 x 16 bf16 operand A / hi, 512 B
+shared bfloat16_t s_b[256u];               // 16 x 16 bf16 operand B / hi, 512 B
+shared bfloat16_t s_a2[256u];              // 16 x 16 bf16 operand A2 / lo, 512 B
+shared bfloat16_t s_b2[256u];              // 16 x 16 bf16 operand B2 / lo, 512 B
+shared float      gamma_s[16u];            // log-domain prefix sums, 64 B
+shared float      beta_s[16u];             // chunk betas, 64 B
+
+#define ACCT coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MATA coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MATB coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+
+float bf16_load(uint16_t bits) {
+  return uintBitsToFloat(uint(bits) << 16u);
+}
+
+uint16_t bf16_rne_bits(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+void split_bf16(float value, out bfloat16_t hi_out, out bfloat16_t lo_out) {
+  uint16_t hi_u = bf16_rne_bits(value);
+  float hi_f = uintBitsToFloat(uint(hi_u) << 16u);
+  float rem = isinf(value) ? 0.0 : (value - hi_f);
+  uint16_t lo_u = bf16_rne_bits(rem);
+  hi_out = uintBitsToBFloat16EXT(hi_u);
+  lo_out = uintBitsToBFloat16EXT(lo_u);
+}
+
+void sync_subgroup() {
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+}
+
+void main() {
+  const uint lane = gl_SubgroupInvocationID;
+  const uint head = gl_WorkGroupID.x;
+  const uint dv0 = gl_WorkGroupID.y * 16u;
+  const uint T = params.dims;
+  const uint hv = params.matrix_k;
+  const uint dv_total = params.matrix_n;
+
+  // Each of the 32 lanes owns 8 contiguous columns on one row of a 16x16 tile.
+  const uint r = lane >> 1u;          // 0..15
+  const uint c0 = (lane & 1u) * 8u;   // 0 or 8
+  const uint tile_base = r * 16u + c0;
+
+  const uint q_off = params.lhs_offset;
+  const uint k_off = params.rhs_offset;
+  const uint v_off = params.aux_size;
+  const uint b_off = params.aux_offset;
+  const uint g_off = params.shape[0];
+  const uint h0_off = params.shape[1];
+  const uint hf_off = params.shape[2];
+  const uint y_off = params.output_offset;
+  const bool g_f32 = (params.flags & 4u) != 0u;
+
+  // Load 128 x 16 state slice: s_state[kk*256 + r*16 + c] = h0[(head*Dv + dv0 + c)*Dk + kk*16 + r].
+  for (uint kk = 0u; kk < KSTEPS; ++kk) {
+    const uint s_off = kk * 256u + tile_base;
+    const uint k_idx = kk * 16u + r;
+    for (uint e = 0u; e < 8u; ++e) {
+      const uint idx = h0_off + (head * dv_total + dv0 + c0 + e) * DK + k_idx;
+      s_state[s_off + e] = s_in.v[idx];
+    }
+  }
+  sync_subgroup();
+
+  for (uint t0 = 0u; t0 < T; t0 += C) {
+    const uint valid = min(C, T - t0);
+
+    // Inclusive log-decay prefix sum across lanes 0..15 (lanes >= valid add 0).
+    float gv = 0.0;
+    if (lane < valid) {
+      float graw = g_f32
+          ? g_buf_f.v[g_off + (t0 + lane) * hv + head]
+          : bf16_load(g_buf.v[g_off + (t0 + lane) * hv + head]);
+      gv = log(max(graw, 1.17549435e-38f));
+    }
+    const float g_inc = subgroupInclusiveAdd(gv);
+    if (lane < C) {
+      gamma_s[lane] = g_inc;
+      beta_s[lane] = (lane < valid)
+          ? bf16_load(b_buf.v[b_off + (t0 + lane) * hv + head])
+          : 0.0f;
+    }
+    sync_subgroup();
+
+    const float gamC = exp(gamma_s[C - 1u]);
+    const float beta_r = beta_s[r];
+    const float gam_r = exp(gamma_s[r]);
+    const float bg_r = beta_r * gam_r;
+    const float dec_r = (r < valid) ? exp(gamma_s[C - 1u] - gamma_s[r]) : 0.0f;
+    const bool row_ok = r < valid;
+
+    // Loop 1: KK^T, QK^T, K.S, Q.S via 8 steps of 16x16x16 NAX matmuls.
+    ACCT kkt = ACCT(0.0);
+    ACCT qkt = ACCT(0.0);
+    ACCT ks = ACCT(0.0);
+    ACCT qs = ACCT(0.0);
+
+    for (uint kk = 0u; kk < KSTEPS; ++kk) {
+      const uint kbase = k_off + ((t0 + r) * hv + head) * DK + kk * 16u + c0;
+      const uint qbase = q_off + ((t0 + r) * hv + head) * DK + kk * 16u + c0;
+      const uint s_off = kk * 256u + tile_base;
+      for (uint e = 0u; e < 8u; ++e) {
+        s_a[tile_base + e] = row_ok ? k_buf.v[kbase + e] : bfloat16_t(0.0);
+        s_a2[tile_base + e] = row_ok ? q_buf.v[qbase + e] : bfloat16_t(0.0);
+        bfloat16_t shi, slo;
+        split_bf16(s_state[s_off + e], shi, slo);
+        s_b[tile_base + e] = shi;
+        s_b2[tile_base + e] = slo;
+      }
+      sync_subgroup();
+
+      MATA ma_k, ma_q;
+      MATB mb_kt, mb_shi, mb_slo;
+      coopMatLoad(ma_k, s_a, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(mb_kt, s_a, 0u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+      kkt = coopMatMulAdd(ma_k, mb_kt, kkt);
+
+      coopMatLoad(ma_q, s_a2, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+      qkt = coopMatMulAdd(ma_q, mb_kt, qkt);
+
+      coopMatLoad(mb_shi, s_b, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+      ks = coopMatMulAdd(ma_k, mb_shi, ks);
+      qs = coopMatMulAdd(ma_q, mb_shi, qs);
+
+      coopMatLoad(mb_slo, s_b2, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+      ks = coopMatMulAdd(ma_k, mb_slo, ks);
+      qs = coopMatMulAdd(ma_q, mb_slo, qs);
+      sync_subgroup();
+    }
+
+    // Step 2: N = strict_lower(diag(beta) * KK^T * Gamma) in float32.
+    coopMatStore(kkt, rt_f, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    sync_subgroup();
+    for (uint e = 0u; e < 8u; ++e) {
+      const uint c = c0 + e;
+      rt_f[tile_base + e] = (c < r)
+          ? (rt_f[tile_base + e] * beta_r * exp(gamma_s[r] - gamma_s[c]))
+          : 0.0f;
+    }
+    sync_subgroup();
+
+    // Step 3: Exact float32 forward substitution for Tinv = (I + N)^-1.
+    // Lanes 0..15 solve columns 0..15 independently with zero intra-loop barriers.
+    if (lane < 16u) {
+      const uint col = lane;
+      for (uint rr = 0u; rr < col; ++rr) {
+        s_tinv[rr * 16u + col] = 0.0f;
+      }
+      s_tinv[col * 16u + col] = 1.0f;
+      for (uint rr = col + 1u; rr < 16u; ++rr) {
+        float acc_v = 0.0f;
+        const uint row_off = rr * 16u;
+        for (uint jj = col; jj < rr; ++jj) {
+          acc_v -= rt_f[row_off + jj] * s_tinv[jj * 16u + col];
+        }
+        s_tinv[row_off + col] = acc_v;
+      }
+    }
+    sync_subgroup();
+
+    // Step 4: rhs = diag(beta) * V - diag(beta * gamma) * (K.S),
+    //         delta = Tinv . rhs via hi+lo split NAX matmul.
+    coopMatStore(ks, rt_f, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    sync_subgroup();
+    const uint vbase = v_off + ((t0 + r) * hv + head) * dv_total + dv0 + c0;
+    for (uint e = 0u; e < 8u; ++e) {
+      const float vv = row_ok ? float(v_buf.v[vbase + e]) : 0.0f;
+      const float rhs_v = vv * beta_r - bg_r * rt_f[tile_base + e];
+      bfloat16_t thi, tlo, rhi, rlo;
+      split_bf16(s_tinv[tile_base + e], thi, tlo);
+      split_bf16(rhs_v, rhi, rlo);
+      s_a[tile_base + e] = thi;
+      s_a2[tile_base + e] = tlo;
+      s_b[tile_base + e] = rhi;
+      s_b2[tile_base + e] = rlo;
+    }
+    sync_subgroup();
+
+    MATA ma_thi, ma_tlo;
+    MATB mb_rhi, mb_rlo;
+    coopMatLoad(ma_thi, s_a, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(ma_tlo, s_a2, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mb_rhi, s_b, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mb_rlo, s_b2, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    ACCT delta = coopMatMulAdd(ma_thi, mb_rhi, ACCT(0.0));
+    delta = coopMatMulAdd(ma_thi, mb_rlo, delta);
+    delta = coopMatMulAdd(ma_tlo, mb_rhi, delta);
+    sync_subgroup();
+
+    // Step 5: Y = tril(QK^T * Gamma) . delta + diag(gamma) * (Q.S).
+    // Stage delta (hi+lo) into s_b/s_b2 and masked QK^T (hi+lo) into s_a/s_a2.
+    coopMatStore(delta, rt_f, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    sync_subgroup();
+    for (uint e = 0u; e < 8u; ++e) {
+      const float dv = rt_f[tile_base + e];
+      bfloat16_t dhi, dlo;
+      split_bf16(dv, dhi, dlo);
+      s_b[tile_base + e] = dhi;
+      s_b2[tile_base + e] = dlo;
+      // Preserve delta in s_tinv for Step 6 state update.
+      s_tinv[tile_base + e] = dv;
+    }
+    sync_subgroup();
+
+    coopMatStore(qkt, rt_f, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    sync_subgroup();
+    for (uint e = 0u; e < 8u; ++e) {
+      const uint c = c0 + e;
+      const float qv = (c <= r)
+          ? (rt_f[tile_base + e] * exp(gamma_s[r] - gamma_s[c]))
+          : 0.0f;
+      bfloat16_t qhi, qlo;
+      split_bf16(qv, qhi, qlo);
+      s_a[tile_base + e] = qhi;
+      s_a2[tile_base + e] = qlo;
+    }
+    sync_subgroup();
+
+    MATA ma_qhi, ma_qlo;
+    MATB mb_dhi, mb_dlo;
+    coopMatLoad(ma_qhi, s_a, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(ma_qlo, s_a2, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mb_dhi, s_b, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mb_dlo, s_b2, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    ACCT y_intra = coopMatMulAdd(ma_qhi, mb_dhi, ACCT(0.0));
+    y_intra = coopMatMulAdd(ma_qhi, mb_dlo, y_intra);
+    y_intra = coopMatMulAdd(ma_qlo, mb_dhi, y_intra);
+    sync_subgroup();
+
+    coopMatStore(y_intra, rt_f, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    sync_subgroup();
+    float y_reg[8];
+    for (uint e = 0u; e < 8u; ++e) {
+      y_reg[e] = rt_f[tile_base + e];
+    }
+    sync_subgroup();
+
+    coopMatStore(qs, rt_f, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    sync_subgroup();
+    if (row_ok) {
+      const uint ybase = y_off + ((t0 + r) * hv + head) * dv_total + dv0 + c0;
+      for (uint e = 0u; e < 8u; ++e) {
+        const float yv = y_reg[e] + gam_r * rt_f[tile_base + e];
+        y_buf.v[ybase + e] = bf16_rne_bits(yv);
+      }
+    }
+    sync_subgroup();
+
+    // Step 6: State update S = gamC * S + K^T . (diag(dec) * delta).
+    for (uint e = 0u; e < 8u; ++e) {
+      const float dd = s_tinv[tile_base + e] * dec_r;
+      bfloat16_t ddhi, ddlo;
+      split_bf16(dd, ddhi, ddlo);
+      s_b[tile_base + e] = ddhi;
+      s_b2[tile_base + e] = ddlo;
+    }
+    sync_subgroup();
+
+    MATB mb_ddhi, mb_ddlo;
+    coopMatLoad(mb_ddhi, s_b, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mb_ddlo, s_b2, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    sync_subgroup();
+
+    for (uint kk = 0u; kk < KSTEPS; ++kk) {
+      const uint kbase = k_off + ((t0 + r) * hv + head) * DK + kk * 16u + c0;
+      for (uint e = 0u; e < 8u; ++e) {
+        s_a[tile_base + e] = row_ok ? k_buf.v[kbase + e] : bfloat16_t(0.0);
+      }
+      sync_subgroup();
+
+      MATA ma_kt;
+      coopMatLoad(ma_kt, s_a, 0u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+      ACCT kd = coopMatMulAdd(ma_kt, mb_ddhi, ACCT(0.0));
+      kd = coopMatMulAdd(ma_kt, mb_ddlo, kd);
+      coopMatStore(kd, rt_f, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+      sync_subgroup();
+
+      const uint s_off = kk * 256u + tile_base;
+      for (uint e = 0u; e < 8u; ++e) {
+        s_state[s_off + e] = s_state[s_off + e] * gamC + rt_f[tile_base + e];
+      }
+      sync_subgroup();
+    }
+  }
+
+  // Write terminal state slice: hf[(head*Dv + dv0 + c)*Dk + kk*16 + r].
+  for (uint kk = 0u; kk < KSTEPS; ++kk) {
+    const uint s_off = kk * 256u + tile_base;
+    const uint k_idx = kk * 16u + r;
+    for (uint e = 0u; e < 8u; ++e) {
+      const uint idx = hf_off + (head * dv_total + dv0 + c0 + e) * DK + k_idx;
+      s_out.v[idx] = s_state[s_off + e];
+    }
+  }
+}

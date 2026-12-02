@@ -14,11 +14,11 @@ this client, it only ever reads jobs from its own stdin, every submit is
 bounded by the worker's wall-clock deadline, and a failure is reported
 and ends the session -- never retried.
 
-When ``MLX_OMARCHY_PK_KEEP_WORKER=1`` AND ``MLX_OMARCHY_ANE_SOCK`` is
-set, the client first tries to attach to a long-running
-``--daemon --socket PATH`` instance (which holds the device fd and
-resident BOs across CLI invocations). On connect failure (no daemon,
-stale socket, permission refusal, timeout) the client silently falls
+When ``MLX_OMARCHY_ANE_SOCK`` is set, the client first tries to attach
+to a long-running ``--daemon --socket PATH`` instance (which holds the
+device fd and resident BOs across CLI invocations). On connect failure
+(no daemon, stale socket, permission refusal, timeout) the client
+silently falls
 back to the private-subprocess path above -- never hangs, never
 escalates to the caller. The daemon, when present, owns the device and
 the seal contract; the client never opens ``/dev/accel/accel0`` in this
@@ -156,9 +156,9 @@ class ResidentAneWorker:
     array conversion stay with the caller, exactly as with the
     one-process-per-submit path.
 
-    When ``daemon_socket`` is set (or ``MLX_OMARCHY_PK_KEEP_WORKER=1`` +
-    ``MLX_OMARCHY_ANE_SOCK`` is set), ``start()`` first tries a one-
-    second connect to the daemon. On success the session is an attach
+    When ``daemon_socket`` is set (or ``MLX_OMARCHY_ANE_SOCK`` is set),
+    ``start()`` first tries a one-second connect to the daemon. On
+    success the session is an attach
     to a long-running daemon: every submit is a wire-protocol round
     trip over the unix socket, the worker subprocess never spawns here,
     and the device fd + BOs belong to the daemon. On any connect
@@ -230,21 +230,15 @@ class ResidentAneWorker:
         }
         self.seal_libane_sha = seal_libane_sha
 
-        # Daemon attach (opt-in, default off). When the env vars are
-        # both set, ``start()`` first tries a bounded connect to the
-        # daemon at MLX_OMARCHY_ANE_SOCK; on any failure it silently
-        # falls back to the private-subprocess path. A direct
-        # ``daemon_socket=...`` parameter overrides the env for
-        # tests; passing daemon_socket="" disables the env probe even
-        # when the env vars are present.
+        # Daemon attach. When MLX_OMARCHY_ANE_SOCK is set, ``start()``
+        # first tries a bounded connect to the daemon at that path; on
+        # any failure it silently falls back to the private-subprocess
+        # path. A direct ``daemon_socket=...`` parameter overrides the
+        # env for tests; passing daemon_socket="" disables the env
+        # probe even when the env var is present.
         if daemon_socket is None:
-            env_keep = os.environ.get(
-                "MLX_OMARCHY_PK_KEEP_WORKER", ""
-            ).lower() not in ("", "0", "off", "false")
             env_sock = os.environ.get("MLX_OMARCHY_ANE_SOCK", "")
-            self.daemon_socket = (
-                Path(env_sock) if env_keep and env_sock else None
-            )
+            self.daemon_socket = Path(env_sock) if env_sock else None
         elif str(daemon_socket) == "":
             self.daemon_socket = None
         else:
@@ -303,9 +297,9 @@ class ResidentAneWorker:
     def start(self) -> None:
         if self._process is not None or self._socket is not None:
             raise ResidentWorkerError("resident session is already started")
-        # Try the daemon first when both are opted in: an existing
-        # --daemon --socket PATH instance already holds the device fd
-        # and the resident BOs, so connecting to it skips the per-CLI
+        # Try the daemon first whenever a socket is configured: an
+        # existing --daemon --socket PATH instance already holds the
+        # device fd and the resident BOs, so connecting to it skips the per-CLI
         # ~800 ms bundle-load + device-program-load cost. Any failure
         # here falls through silently to the private-subprocess path:
         # the caller does not see a refused run because the daemon

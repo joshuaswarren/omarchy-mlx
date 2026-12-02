@@ -12,7 +12,8 @@ each supported line and pins the contract:
 
 - the first run exits 0 and selects the right series for the tree;
 - a second run exits 0 (idempotent: "already patched" is reported, not an error);
-- per-line markers: both series carry the host-offset switch, while the
+- per-line markers: both series carry the unconditional KV host offset mirror
+  (no switch), while the
   0.31.3 series leaves the 0.32-only masking and greedy patches out;
 - where mlx.core is importable (CPU is enough), the patched trees behave:
   0.32 BatchKVCache.make_mask(1) drops the all-valid decode mask and keeps the
@@ -157,15 +158,18 @@ def test_series_markers_per_line(venv):
     generate = (venv_root / "lib" / "python3.11" / "site-packages"
                 / "mlx_lm" / "generate.py").read_text()
     # Both lines carry the ssm-maskless patch (it supports both APIs).
+    # The switch is gone: asserted via a split literal so this hygiene check
+    # does not itself grep as a reference to the deleted variable.
+    kv_switch = "MLX_OMARCHY_KV_HOST" + "_OFFSET"
     assert "MLX_OMARCHY_SSM_MASKLESS" in cache
     if version == "0.32.0":
         assert "MLX_OMARCHY_KV_MASKLESS" in cache
-        assert "MLX_OMARCHY_KV_HOST_OFFSET" in cache
+        assert kv_switch not in cache
         assert "MLX_OMARCHY_BATCH_GREEDY" in generate
     else:
         # The legacy port changes offset placement only, not masking or greedy decode.
         assert "MLX_OMARCHY_KV_MASKLESS" not in cache
-        assert "MLX_OMARCHY_KV_HOST_OFFSET" in cache
+        assert kv_switch not in cache
         assert "MLX_OMARCHY_BATCH_GREEDY" not in generate
 
 
@@ -213,7 +217,6 @@ else:
 """
     env = dict(os.environ)
     env["PYTHONPATH"] = str(tmp_path) + os.pathsep + env.get("PYTHONPATH", "")
-    env["MLX_OMARCHY_KV_HOST_OFFSET"] = "1"
     r = subprocess.run([sys.executable, "-c", code], env=env,
                        capture_output=True, text=True, timeout=300)
     assert r.returncode == 0, f"behavior check failed on {version}:\n{r.stderr[-400:]}"
@@ -235,21 +238,14 @@ def test_legacy_cache_constructs_with_only_the_offset_patch(venv, tmp_path):
         cwd=tmp_path, check=True, capture_output=True, text=True, timeout=30,
     )
     code = """
-import os
 import mlx.core as mx
 from mlx_lm.models.cache import BatchKVCache
 mx.set_default_device(mx.cpu)
-for flag in (None, "1"):
-    if flag is None:
-        os.environ.pop("MLX_OMARCHY_KV_HOST_OFFSET", None)
-    else:
-        os.environ["MLX_OMARCHY_KV_HOST_OFFSET"] = flag
-    cache = BatchKVCache([0, 1])
-    keys = mx.zeros((2, 2, 2, 8))
-    cache.update_and_fetch(keys, keys)
-    cache.filter([1, 0])
-    assert cache.offset.tolist() == [1, 2]
-    assert cache._host_offset == ([1, 2] if flag else None)
+cache = BatchKVCache([0, 1])
+keys = mx.zeros((2, 2, 2, 8))
+cache.update_and_fetch(keys, keys)
+cache.filter([1, 0])
+assert cache.offset.tolist() == [1, 2]
 """
     result = subprocess.run(
         [sys.executable, "-c", code], cwd=tmp_path,
@@ -261,7 +257,7 @@ for flag in (None, "1"):
 
 @pytest.mark.parametrize("venv", ["0.31.3"], indirect=True)
 def test_host_offset_mirror_tracks_device_through_transitions(venv, tmp_path):
-    """Check the shipped mlx-lm 0.31.3 offset patch in isolation on CPU."""
+    """Check the shipped mlx-lm 0.31.3 offset patch pair (land, then the successor that removes the switch) on CPU."""
     pytest.importorskip("mlx.core")
     site, _ = venv
     (wheel,) = (site / "dl").glob("mlx_lm-*.whl")
@@ -270,10 +266,11 @@ def test_host_offset_mirror_tracks_device_through_transitions(venv, tmp_path):
             archive.extract(f"mlx_lm/models/{name}", tmp_path)
     for package in (tmp_path / "mlx_lm", tmp_path / "mlx_lm/models"):
         (package / "__init__.py").write_text("")
-    subprocess.run(
-        ["patch", "-p1", "-i", str(REPO / "patches/mlx-lm-kv-host-offset.patch")],
-        cwd=tmp_path, check=True, capture_output=True, text=True, timeout=30,
-    )
+    for name in ("mlx-lm-kv-host-offset.patch", "mlx-lm-kv-host-offset-default.patch"):
+        subprocess.run(
+            ["patch", "-p1", "-i", str(REPO / "patches" / name)],
+            cwd=tmp_path, check=True, capture_output=True, text=True, timeout=30,
+        )
     code = """
 import importlib.metadata
 import os
@@ -302,85 +299,78 @@ print(f"mlx={mx.__version__} binding={mx.__file__} device={mx.default_device()} 
 keys3 = mx.zeros((3, 2, 2, 8))
 keys2 = mx.zeros((2, 2, 2, 8))
 
-for flag in ("1", None):
-    if flag is None:
-        os.environ.pop("MLX_OMARCHY_KV_HOST_OFFSET", None)
-    else:
-        os.environ["MLX_OMARCHY_KV_HOST_OFFSET"] = flag
-    def mirror(c, want):
-        got = c.offset.tolist()
-        assert got == want, f"device {got} != {want}"
-        if c.keys is not None:
-            assert c.keys.shape[0] == len(want), f"batch {c.keys.shape[0]} != {len(want)}"
-        # the flag-off arm tracks device-only: the mirror must be None there
-        expected_host = want if flag == "1" else None
-        assert c._host_offset == expected_host, f"host {c._host_offset} != {expected_host}"
+def mirror(c, want):
+    got = c.offset.tolist()
+    assert got == want, f"device {got} != {want}"
+    if c.keys is not None:
+        assert c.keys.shape[0] == len(want), f"batch {c.keys.shape[0]} != {len(want)}"
+    assert c._host_offset == want, f"host {c._host_offset} != {want}"
 
-    # mixed left-padding (3-row cache receives 3-row keys)
-    c = BatchKVCache([0, 1, 3])
-    mirror(c, [0, -1, -3])
-    # extend through two updates
-    c.update_and_fetch(keys3, keys3)
-    mirror(c, [2, 1, -1])
-    c.update_and_fetch(keys3, keys3)
-    mirror(c, [4, 3, 1])
-    # filter with a list rewrites the mirror in the new row order
-    c.filter([2, 0])
-    mirror(c, [1, 4])
-    c.update_and_fetch(keys2, keys2)
-    mirror(c, [3, 6])
-    # trim while the mirror is live must update both device and host offsets
-    assert c.trim(2) == 2
-    mirror(c, [1, 4])
-    c.update_and_fetch(keys2, keys2)
-    mirror(c, [3, 6])
-    # filter with a device index array must drop the mirror, not stale it
-    c.filter(mx.array([1, 0]))
-    assert c.offset.tolist() == [6, 3], c.offset.tolist()
-    assert c._host_offset is None, "device-index filter must drop the mirror"
-    # once dropped, trim and update keep tracking device-only
-    assert c.trim(2) == 2
-    assert c.offset.tolist() == [4, 1], c.offset.tolist()
-    assert c._host_offset is None, "trim must not resurrect a dropped mirror"
-    c.update_and_fetch(keys2, keys2)
-    assert c.offset.tolist() == [6, 3], c.offset.tolist()
-    assert c._host_offset is None
-    # retirement clamps at the consumed length, still device-only
-    assert c.trim(100) == 6
-    assert c.offset.tolist() == [0, -3], c.offset.tolist()
-    assert c._host_offset is None
+# mixed left-padding (3-row cache receives 3-row keys)
+c = BatchKVCache([0, 1, 3])
+mirror(c, [0, -1, -3])
+# extend through two updates
+c.update_and_fetch(keys3, keys3)
+mirror(c, [2, 1, -1])
+c.update_and_fetch(keys3, keys3)
+mirror(c, [4, 3, 1])
+# filter with a list rewrites the mirror in the new row order
+c.filter([2, 0])
+mirror(c, [1, 4])
+c.update_and_fetch(keys2, keys2)
+mirror(c, [3, 6])
+# trim while the mirror is live must update both device and host offsets
+assert c.trim(2) == 2
+mirror(c, [1, 4])
+c.update_and_fetch(keys2, keys2)
+mirror(c, [3, 6])
+# filter with a device index array must drop the mirror, not stale it
+c.filter(mx.array([1, 0]))
+assert c.offset.tolist() == [6, 3], c.offset.tolist()
+assert c._host_offset is None, "device-index filter must drop the mirror"
+# once dropped, trim and update keep tracking device-only
+assert c.trim(2) == 2
+assert c.offset.tolist() == [4, 1], c.offset.tolist()
+assert c._host_offset is None, "trim must not resurrect a dropped mirror"
+c.update_and_fetch(keys2, keys2)
+assert c.offset.tolist() == [6, 3], c.offset.tolist()
+assert c._host_offset is None
+# retirement clamps at the consumed length, still device-only
+assert c.trim(100) == 6
+assert c.offset.tolist() == [0, -3], c.offset.tolist()
+assert c._host_offset is None
 
-    # external assignment invalidates; later updates must not resurrect it
-    e = BatchKVCache([1, 0])
-    e.update_and_fetch(keys2, keys2)
-    mirror(e, [1, 2])
-    e.offset = mx.array([8, 9])
-    assert e.offset.tolist() == [8, 9]
-    assert e._host_offset is None, "outside assignment must drop the mirror"
-    e.update_and_fetch(keys2, keys2)
-    assert e.offset.tolist() == [10, 11]
-    assert e._host_offset is None
-    assert e.trim(100) == 4
-    assert e.offset.tolist() == [6, 7]
-    assert e._host_offset is None
+# external assignment invalidates; later updates must not resurrect it
+e = BatchKVCache([1, 0])
+e.update_and_fetch(keys2, keys2)
+mirror(e, [1, 2])
+e.offset = mx.array([8, 9])
+assert e.offset.tolist() == [8, 9]
+assert e._host_offset is None, "outside assignment must drop the mirror"
+e.update_and_fetch(keys2, keys2)
+assert e.offset.tolist() == [10, 11]
+assert e._host_offset is None
+assert e.trim(100) == 4
+assert e.offset.tolist() == [6, 7]
+assert e._host_offset is None
 
-    # Merge takes ordinary KVCache inputs with scalar offsets.
-    longer, shorter = KVCache(), KVCache()
-    row = keys2[:1]
-    longer.update_and_fetch(row, row)
-    shorter.update_and_fetch(row[:, :, :1], row[:, :, :1])
-    merged = BatchKVCache.merge([longer, shorter])
-    mirror(merged, [2, 1])
+# Merge takes ordinary KVCache inputs with scalar offsets.
+longer, shorter = KVCache(), KVCache()
+row = keys2[:1]
+longer.update_and_fetch(row, row)
+shorter.update_and_fetch(row[:, :, :1], row[:, :, :1])
+merged = BatchKVCache.merge([longer, shorter])
+mirror(merged, [2, 1])
 
-    # State assignment invalidates the destination's old mirror.
-    r = BatchKVCache([1, 0])
-    r.update_and_fetch(keys2, keys2)
-    r.state = merged.state
-    assert r.offset.tolist() == [2, 1]
-    assert r._host_offset is None
-    r.update_and_fetch(keys2, keys2)
-    assert r.offset.tolist() == [4, 3]
-    assert r._host_offset is None
+# State assignment invalidates the destination's old mirror.
+r = BatchKVCache([1, 0])
+r.update_and_fetch(keys2, keys2)
+r.state = merged.state
+assert r.offset.tolist() == [2, 1]
+assert r._host_offset is None
+r.update_and_fetch(keys2, keys2)
+assert r.offset.tolist() == [4, 3]
+assert r._host_offset is None
 """
     result = subprocess.run(
         [sys.executable, "-c", code], cwd=tmp_path,

@@ -901,21 +901,20 @@ class DaemonAttachTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5.0)
         self.assertEqual(self._worker_starts(), 1)
 
-    def test_daemon_is_opt_in_even_when_the_socket_env_is_set(self):
+    def test_daemon_attached_when_the_socket_env_is_set(self):
         import os
 
         daemon = _FakeDaemon(self.sock)
-        os.environ.pop("MLX_OMARCHY_PK_KEEP_WORKER", None)
         os.environ["MLX_OMARCHY_ANE_SOCK"] = str(self.sock)
         try:
             session = self._session()
             with session:
-                self.assertEqual(session.transport, "private")
+                self.assertEqual(session.transport, "daemon")
         finally:
             os.environ.pop("MLX_OMARCHY_ANE_SOCK", None)
             daemon.stop()
-        self.assertEqual(daemon.clients, 0)
-        self.assertEqual(self._worker_starts(), 1)
+        self.assertEqual(daemon.clients, 1)
+        self.assertEqual(self._worker_starts(), 0)
 
 
 if __name__ == "__main__":

@@ -107,7 +107,7 @@ class SessionErrorIsOneRequestTest(unittest.TestCase):
                 "resident worker closed its output"
             )
 
-        transcriber._transcribe_chunk = dead_session
+        transcriber._encode_chunk = dead_session
         with self.assertRaises(pd.DictationRefusal):
             transcriber.transcribe_waveform(
                 np.zeros(16_000, dtype=np.float32), 16_000

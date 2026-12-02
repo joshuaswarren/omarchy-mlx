@@ -3273,6 +3273,119 @@ def _ihfftn(a, s=None, dim=None, norm=None):
     return mx.conj(mx.fft.rfftn(
         a, list(s), axes=ax,
         norm=_fft_swap_norm(norm, "aten.fft_ihfftn")))
+# --- Pad ops (PT-AL-ah) ------------------------------------------------------
+
+
+def _pad_pairs(a, pad, npairs):
+    # aten pad args are pairs applied to the trailing dims in reverse
+    # order: [Wl,Wr,Ht,Hb,...]. Returns mx.pad's list-of-pairs across all
+    # axes of a.
+    pad = [int(p) for p in pad]
+    if len(pad) != 2 * npairs:
+        _raise("aten pad length")
+    pairs = [(pad[2 * i], pad[2 * i + 1]) for i in range(npairs)]
+    pairs.reverse()  # last-dim-first → axis order H then W
+    return [(0, 0)] * (a.ndim - npairs) + pairs
+
+
+def _pad_fwd(a, pad, npairs, mode, value=0.0):
+    a = _mx(a)
+    pairs = _pad_pairs(a, pad, npairs)
+    if mode == "reflect":
+        for ax, (pl, pr) in enumerate(pairs):
+            if pl >= a.shape[ax] or pr >= a.shape[ax]:
+                _raise("aten reflection_pad: pad >= dim")
+    if mode == "constant":
+        return mx.pad(a, pairs, mode="constant", constant_values=value)
+    return mx.pad(a, pairs, mode=mode)
+
+
+def _pad_bwd(go, inp, pad, npairs, mode):
+    # Folds grad_output's pad regions back onto the input coordinates:
+    # replication maps pad positions to the clamped edge index, reflection
+    # mirrors without the edge. Separable — fold one axis at a time.
+    g = np.array(go)
+    n_in = inp.shape
+    pairs = _pad_pairs(inp, pad, npairs)
+    for ax in range(-npairs, 0):
+        pl, _ = pairs[ax]
+        n = n_in[ax]
+        if pl == 0 and pairs[ax][1] == 0:
+            continue
+        if mode == "edge":
+            idx = np.clip(np.arange(g.shape[ax]) - pl, 0, n - 1)
+        else:
+            j = np.arange(g.shape[ax])
+            idx = np.where(j < pl, pl - j,
+                           np.where(j >= pl + n, 2 * (n - 1) + pl - j,
+                                    j - pl))
+        gm = np.moveaxis(g, ax, 0)
+        acc = np.zeros((n,) + gm.shape[1:], dtype=gm.dtype)
+        np.add.at(acc, idx, gm)
+        g = np.moveaxis(acc, 0, ax)
+    return mx.array(g)
+def _block_diag(tensors):
+    # aten.block_diag: 1-D tensors lift to a single (1, n) row; the result
+    # is every argument on the diagonal of a zeros canvas.
+    parts = [_mx(t) for t in tensors]
+    parts = [mx.reshape(t, (1, 1)) if t.ndim == 0
+             else mx.expand_dims(t, 0) if t.ndim == 1 else t for t in parts]
+    if any(t.ndim > 2 for t in parts):
+        _raise("block_diag dims")
+    dt = parts[0].dtype
+    for t in parts[1:]:
+        dt = mx.result_type(dt, t.dtype)
+    parts = [t.astype(dt) for t in parts]
+    total = sum(t.shape[1] for t in parts)
+    rows, off = [], 0
+    for t in parts:
+        rows.append(mx.concatenate(
+            [mx.zeros((t.shape[0], off), dtype=dt), t,
+             mx.zeros((t.shape[0], total - off - t.shape[1]), dtype=dt)],
+            axis=1))
+        off += t.shape[1]
+    return mx.concatenate(rows, axis=0)
+
+
+def _channel_shuffle(x, groups):
+    # aten.channel_shuffle: split C into (groups, C/groups), transpose the
+    # two axes, flatten back — errors when groups does not divide C.
+    x = _mx(x)
+    g = int(groups)
+    b, c = x.shape[0], x.shape[1]
+    if g <= 0 or c % g:
+        _raise("channel_shuffle groups")
+    v = mx.swapaxes(mx.reshape(x, (b, g, c // g) + tuple(x.shape[2:])), 1, 2)
+    return mx.reshape(v, x.shape)
+
+
+def _repeat_interleave(a, repeats, dim=None, output_size=None):
+    # aten.repeat_interleave: dim=None flattens first; negative repeats
+    # error; output_size is only a layout hint on the aten side.
+    a = _mx(a)
+    if dim is None:
+        a = mx.reshape(a, (-1,))
+        dim = 0
+    n = a.shape[dim]
+    if isinstance(repeats, mx.array):
+        r = np.asarray(repeats, dtype=np.int64).ravel()
+        if (r < 0).any():
+            _raise("repeat_interleave negative")
+        idx = np.repeat(np.arange(n), r)
+    else:
+        if int(repeats) < 0:
+            _raise("repeat_interleave negative")
+        idx = np.repeat(np.arange(n), int(repeats))
+    return mx.take(a, mx.array(idx), axis=dim)
+
+
+def _select_copy(a, dim, idx):
+    # int indexing drops the axis, matching torch.select's rank.
+    a = _mx(a)
+    sl = [slice(None)] * a.ndim
+    sl[dim % a.ndim] = int(idx)
+    return a[tuple(sl)]
+
 
 
 # --- Loss functions (PT-AL-r) --------------------------------------------------
@@ -3629,6 +3742,15 @@ _FUNC_SPECS = {
     "unsafe_chunk": _chunk,
     "combinations": _combinations,
     "complex": _complex,
+    # PT-AL-ab: shape-op extras — block-diagonal concat, group channel
+    # interleave, per-index gather repeats, and the copy spellings that
+    # collapse under value semantics.
+    "block_diag": _block_diag,
+    "channel_shuffle": _channel_shuffle,
+    "repeat_interleave": _repeat_interleave,
+    "select_copy": _select_copy,
+    "slice_copy": _slice,
+    "masked_scatter": _masked_scatter,
     # torch's norm=None means "backward", same as mx's default (PT-AU-a)
     "fft_fft": lambda a, n=None, dim=-1, norm=None: mx.fft.fft(_mx(a), n, axis=dim, norm=norm or "backward"),
     "fft_ifft": lambda a, n=None, dim=-1, norm=None: mx.fft.ifft(_mx(a), n, axis=dim, norm=norm or "backward"),
@@ -3821,6 +3943,21 @@ _FUNC_SPECS = {
     "nanmean": _nanmean,
     "group_norm": _group_norm,
     "interpolate": _interpolate,
+    # pad ops, PT-AL-ah — pad pairs are last-dim-first; mx 'edge' is
+    # torch's replication, mx 'reflect' is torch's reflection
+    "constant_pad_nd": lambda a, pad, value=0.0: _pad_fwd(a, pad, len(pad) // 2, "constant", value),
+    "reflection_pad1d": lambda a, pad: _pad_fwd(a, pad, 1, "reflect"),
+    "reflection_pad2d": lambda a, pad: _pad_fwd(a, pad, 2, "reflect"),
+    "reflection_pad3d": lambda a, pad: _pad_fwd(a, pad, 3, "reflect"),
+    "replication_pad1d": lambda a, pad: _pad_fwd(a, pad, 1, "edge"),
+    "replication_pad2d": lambda a, pad: _pad_fwd(a, pad, 2, "edge"),
+    "replication_pad3d": lambda a, pad: _pad_fwd(a, pad, 3, "edge"),
+    "reflection_pad1d_backward": lambda go, a, pad: _pad_bwd(go, a, pad, 1, "reflect"),
+    "reflection_pad2d_backward": lambda go, a, pad: _pad_bwd(go, a, pad, 2, "reflect"),
+    "reflection_pad3d_backward": lambda go, a, pad: _pad_bwd(go, a, pad, 3, "reflect"),
+    "replication_pad1d_backward": lambda go, a, pad: _pad_bwd(go, a, pad, 1, "edge"),
+    "replication_pad2d_backward": lambda go, a, pad: _pad_bwd(go, a, pad, 2, "edge"),
+    "replication_pad3d_backward": lambda go, a, pad: _pad_bwd(go, a, pad, 3, "edge"),
     "softmax": _softmax,
     "_softmax": lambda a, dim, half=False: mx.softmax(a, axis=dim),
     "gelu": lambda a, approximate="none": a * mx.sigmoid(1.702 * a) if approximate == "tanh" else 0.5 * a * (1.0 + mx.erf(a / math.sqrt(2.0))),

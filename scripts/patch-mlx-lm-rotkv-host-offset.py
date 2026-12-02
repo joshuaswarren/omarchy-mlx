@@ -9,12 +9,12 @@ so each sliding-window layer paid a device add (20 ElementwiseI32 dispatches per
 
 The cache now keeps `offset_list`, a host mirror of `offset`:
   * set in __init__, shifted in-class by `_shift_offset` in _update_in_place and _update_concat, where the stored offset is
-    `mx.array(offset_list)` (same int32 values; MLX_OMARCHY_KV_HOST_OFFSET=0 restores the lazy device add);
+    `mx.array(offset_list)` (same int32 values, unconditional);
   * an assignment from outside the mirror (filter, extend, merge, prepare, finalize, a state restore) clears it through the
     `offset` property setter, and the first decode step after that rebuilds it once from the device value (one host read per
     batch composition change; PromptProcessingBatch.split calls filter on every request);
   * once the window rotates, `left_padding` is stored as `mx.array(mirror)` instead of a device subtract.
-Needs patch-mlx-lm-kv-host-offset.py (defines _KV_HOST_OFFSET) and patch-mlx-lm-rotkv-maskless.py (defines _rotkv_host_list)
+Needs patch-mlx-lm-kv-host-offset.py (the BatchKVCache host offset mirror) and patch-mlx-lm-rotkv-maskless.py (defines _rotkv_host_list)
 applied first. Anchors on the mlx-lm 0.32 BatchRotatingKVCache; the 0.31.3 series is skipped by apply-mlx-lm-patches.sh.
 Usage: python3 patch-mlx-lm-rotkv-host-offset.py [venv]
 """
@@ -42,9 +42,9 @@ INIT_OLD = """    def __init__(self, max_size, left_padding: List[int]):
         self.offset = mx.array([-l for l in left_padding])
 """
 INIT_NEW = """    # BatchRotatingKVCache host offset mirror: offset_list mirrors offset on the
-    # host, in-class updates store mx.array(offset_list) instead of a device add
-    # (MLX_OMARCHY_KV_HOST_OFFSET=0 keeps the lazy device array), so the RoPE
-    # gate reads it without a host join. An outside assignment clears the mirror.
+    # host, in-class updates store mx.array(offset_list) instead of a device add,
+    # so the RoPE gate reads it without a host join. An outside assignment
+    # clears the mirror.
     @property
     def offset(self):
         return self._offset_array
@@ -55,7 +55,7 @@ INIT_NEW = """    # BatchRotatingKVCache host offset mirror: offset_list mirrors
         self.offset_list = None
 
     def _set_offset(self, device, host):
-        self._offset_array = mx.array(host) if host is not None and _KV_HOST_OFFSET else device
+        self._offset_array = mx.array(host) if host is not None else device
         self.offset_list = host
 
     def _shift_offset(self, device, delta):
@@ -86,7 +86,7 @@ START_OLD = """        B, n_kv_heads, S, k_head_dim = keys.shape
 """
 START_NEW = """        B, n_kv_heads, S, k_head_dim = keys.shape
         prev = self._offset
-        if _KV_HOST_OFFSET and self.offset_list is None:
+        if self.offset_list is None:
             self.offset_list = self.offset.tolist()
 """
 
@@ -96,7 +96,9 @@ ROTATED_OLD = """        if self.rotated:
             if mirror is not None:
                 self.left_padding_list = [p - S for p in mirror]
 """
-ROTATED_NEW = """        if self.rotated:
+# Trees patched by earlier releases guard the mirror with the flag line; the
+# upgrade deletes the guards and stores unconditionally.
+_ROTATED_PREVIOUS = """        if self.rotated:
             mirror = self.left_padding_list
             if mirror is None and _KV_HOST_OFFSET:
                 mirror = self.left_padding.tolist()
@@ -109,6 +111,34 @@ ROTATED_NEW = """        if self.rotated:
                 if mirror is not None:
                     self.left_padding_list = [p - S for p in mirror]
 """
+ROTATED_NEW = """        if self.rotated:
+            mirror = self.left_padding_list
+            if mirror is None:
+                mirror = self.left_padding.tolist()
+            mirror = [p - S for p in mirror]
+            self.left_padding = mx.array(mirror)
+            self.left_padding_list = mirror
+"""
+
+UPGRADE_REPLACEMENTS = (
+    (
+        """    # BatchRotatingKVCache host offset mirror: offset_list mirrors offset on the
+    # host, in-class updates store mx.array(offset_list) instead of a device add
+    # (MLX_OMARCHY_KV_HOST_OFFSET=0 keeps the lazy device array), so the RoPE
+    # gate reads it without a host join. An outside assignment clears the mirror.
+""",
+        INIT_NEW[: INIT_NEW.index("    @property")],
+    ),
+    (
+        "        self._offset_array = mx.array(host) if host is not None and _KV_HOST_OFFSET else device\n",
+        "        self._offset_array = mx.array(host) if host is not None else device\n",
+    ),
+    (
+        "        if _KV_HOST_OFFSET and self.offset_list is None:\n",
+        "        if self.offset_list is None:\n",
+    ),
+    (_ROTATED_PREVIOUS, ROTATED_NEW),
+)
 
 INPLACE_OLD = """        self._offset += S
         self.offset = self.offset + S
@@ -588,10 +618,29 @@ def _write_text_atomic_at(
 
 def patch_cache_source(text: str, q_path: str) -> tuple[str, str | None]:
     if MARKER in text:
-        return "already_patched", None
-    if "_KV_HOST_OFFSET" not in text:
+        if "_KV_HOST_OFFSET" not in text:
+            return "already_patched", None
+        upgraded = text
+        for old, new in UPGRADE_REPLACEMENTS:
+            if upgraded.count(old) != 1:
+                raise SystemExit(
+                    "unrecognized patched BatchRotatingKVCache content in "
+                    + q_path
+                    + " near: "
+                    + old.strip().splitlines()[0]
+                    + "; refusing to upgrade"
+                )
+            upgraded = upgraded.replace(old, new, 1)
+        try:
+            ast.parse(upgraded)
+        except (SyntaxError, ValueError) as exc:
+            raise SystemExit(
+                f"{q_path}: upgraded output failed syntax check: {exc}"
+            ) from exc
+        return "upgraded", upgraded
+    if "_set_offset" not in text:
         raise SystemExit(
-            "cache.py has no _KV_HOST_OFFSET (apply patch-mlx-lm-kv-host-offset.py first)"
+            "cache.py has no BatchKVCache host offset mirror (apply patch-mlx-lm-kv-host-offset.py first)"
         )
     if "_rotkv_host_list" not in text:
         raise SystemExit(
@@ -655,7 +704,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         assert updated is not None
         _write_text_atomic_at(models_fd, "cache.py", updated, display_path=q)
-        print("patched:", q)
+        if status == "upgraded":
+            print("upgraded (unconditional):", q)
+        else:
+            print("patched:", q)
         return 0
     finally:
         _close_fd(models_fd)

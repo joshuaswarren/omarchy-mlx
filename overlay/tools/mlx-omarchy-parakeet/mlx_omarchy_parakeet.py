@@ -665,17 +665,11 @@ def _transcribe(args) -> int:
 
     lock = ReferenceLock.load()
     cache_dir = _cache_dir(lock)
-    # Opt-in fast verify on `transcribe`. With MLX_OMARCHY_PK_TRUST_CACHE=1
-    # the sidecar stamps written by `download`/`verify` short-circuit the
-    # full SHA-256 sweep; a stamp miss, size drift, or hash drift falls
-    # through to a real hash and refreshes the stamps. Default unset keeps
-    # the strict re-hash that `download`/`verify` always used.
-    trust_stamp = os.environ.get(
-        "MLX_OMARCHY_PK_TRUST_CACHE", ""
-    ).strip().lower() not in ("", "0", "off", "false", "no")
-    ok, mismatches = verify_cache_with_stamp(
-        cache_dir, lock, trust_stamp=trust_stamp,
-    )
+    # Stamp-fast verify: the sidecar stamps written by
+    # `download`/`verify` short-circuit the full SHA-256 sweep; a stamp
+    # miss, size drift, or hash drift falls through to a real hash and
+    # refreshes the stamps.
+    ok, mismatches = verify_cache_with_stamp(cache_dir, lock)
     if not ok:
         raise TranscribeRefusal(
             "the reference cache does not verify against the lock; run "

@@ -1065,8 +1065,9 @@ uint q6_at(uint e, uint c0, uint c1, uint c2) {
     input_sum += x6; \
     input_sum += x7; \
     for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
-      uint lo = WLOAD(W, w_base + row_base[r] * row_words + 2u * w); \
-      uint hi = WLOAD(W, w_base + row_base[r] * row_words + 2u * w + 1u); \
+      uint lo; \
+      uint hi; \
+      WLOAD_PAIR(W, w_base + row_base[r] * row_words + 2u * w, lo, hi) \
       dot[r] = fma(x7, Q8_BYTE(hi, 24u), fma(x6, Q8_BYTE(hi, 16u), \
           fma(x5, Q8_BYTE(hi, 8u), fma(x4, Q8_BYTE(hi, 0u), \
           fma(x3, Q8_BYTE(lo, 24u), fma(x2, Q8_BYTE(lo, 16u), \

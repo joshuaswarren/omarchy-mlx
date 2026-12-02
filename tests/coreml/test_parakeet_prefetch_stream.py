@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Longform prefetch hands the decoder evaluated encoder output (#794).
 
-With MLX_OMARCHY_LONGFORM_PREFETCH=1, _encode_chunk runs on an executor
+Longform transcription runs _encode_chunk on an executor
 thread, and MLX GPU streams are thread-local. A lazy array built on that
 thread cannot be evaluated on the main thread. The trailing partial chunk
 of a recording that is not a 30 s multiple crossed as an unevaluated slice
@@ -132,19 +132,12 @@ def _transcriber(mx, encode_threads, decoded_frames):
     return transcriber
 
 
-def test_prefetch_decodes_a_trailing_partial_chunk(mx, monkeypatch):
+def test_prefetch_decodes_a_trailing_partial_chunk(mx):
     waveform = np.zeros(2 * CHUNK + 24_000, dtype=np.float32)  # 61.5 s
 
-    monkeypatch.delenv("MLX_OMARCHY_LONGFORM_PREFETCH", raising=False)
-    serial_frames = []
-    serial = _transcriber(mx, set(), serial_frames).transcribe_waveform(
-        waveform, 16_000)
-
-    monkeypatch.setenv("MLX_OMARCHY_LONGFORM_PREFETCH", "1")
     encode_threads, prefetch_frames = set(), []
     prefetch = _transcriber(mx, encode_threads, prefetch_frames)
-    transcript = prefetch.transcribe_waveform(waveform, 16_000)
+    prefetch.transcribe_waveform(waveform, 16_000)
 
     assert threading.get_ident() not in encode_threads
-    assert serial_frames == prefetch_frames == [WINDOW, WINDOW, 1]
-    assert transcript == serial
+    assert prefetch_frames == [WINDOW, WINDOW, 1]

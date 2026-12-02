@@ -88,12 +88,15 @@ SERIES_PATCHES=(
   mlx-lm-gdn-verify-seq.patch
   mlx-lm-spec-split-rows.patch
   mlx-lm-kv-host-offset.patch
+  mlx-lm-kv-host-offset-default.patch
   mlx-lm-readback-chunk.patch
   mlx-lm-deferred-token-yield.patch
   mlx-lm-server-alias-key.patch
   mlx-lm-inkling2-loop.patch
   mlx-lm-inkling2-mtp.patch
   mlx-lm-inkling2-q8kv.patch
+  mlx-lm-inkling2-q8kv-routing.patch
+  mlx-lm-inkling2-q8kv-multitoken.patch
 )
 series_already_applied() {
   local name="$1" other i=0 j
@@ -189,7 +192,8 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   # Batched decode host joins: BatchKVCache.offset is a lazy device array, so the
   # omarchy RoPE gate synchronizes before every RoPE call to bound it. A host
   # mirror tracks every in-class update and the offset is stored as a host-built
-  # array with the same values. Kill switch MLX_OMARCHY_KV_HOST_OFFSET=0.
+  # array with the same values. Always on (PR #520 measured it strictly ahead of
+  # the lazy device offset).
   python3 "$ROOT/scripts/patch-mlx-lm-kv-host-offset.py" "$VENV"
   # Batched sliding-window decode: BatchRotatingKVCache.make_mask returns an
   # all-True array while the window is not binding, so every sliding-window
@@ -210,13 +214,16 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   # (2026-10-20 trace census; token ids unchanged). The rotating cache now
   # keeps the same host offset mirror as BatchKVCache and the gemma-4 layer
   # passes an array offset through. Needs kv-host-offset and rotkv-maskless.
-  # Kill switch MLX_OMARCHY_KV_HOST_OFFSET=0 (the gemma-4 pass-through is
-  # value-identical either way).
+  # The gemma-4 pass-through is value-identical either way (traced 2026-10-20).
   python3 "$ROOT/scripts/patch-mlx-lm-rotkv-host-offset.py" "$VENV"
   python3 "$ROOT/scripts/patch-mlx-lm-gemma4-rope-offset.py" "$VENV"
 else
-  # Keep the legacy array mask. Only the opt-in host offset is ported to 0.31.3.
-  apply mlx-lm-kv-host-offset.patch
+  # Keep the legacy array mask. The host offset mirror is unconditional: the
+  # first patch lands the mirror (historically opt-in), the successor patch
+  # strips the opt-in gate, which also upgrades venvs patched by earlier
+  # releases (apply <old> <successor>, like the bitlinear pair below).
+  apply mlx-lm-kv-host-offset.patch mlx-lm-kv-host-offset-default.patch
+  apply mlx-lm-kv-host-offset-default.patch ""
   echo "kv-maskless/rotkv-maskless: 0.32 series only; skipped on $SERIES"
   echo "rotkv-host-offset/gemma4-rope-offset: 0.32 series only; skipped on $SERIES"
 fi
@@ -434,6 +441,18 @@ apply mlx-lm-inkling2-mtp.patch
 # RotatingQuantizedKVCache, and inkling2 Attention routing through single-dispatch
 # mx.fast.quantized_sdpa_decode on L=1 decode).
 apply mlx-lm-inkling2-q8kv.patch
+# Q8 decode routing fix (follows mlx-lm-inkling2-q8kv.patch): the q8 decode
+# route reads position_bias.shape, but the fused inkling_rel_logits_mask op
+# leaves position_bias unset, so the first q8 decode step on an omarchy build
+# raised AttributeError. The route projects relative_states itself when the
+# fused op left it unset.
+apply mlx-lm-inkling2-q8kv-routing.patch
+# Q8 multi-token fix (follows mlx-lm-inkling2-loop.patch): the multi-token
+# in-place cache write shortcut read cache.keys.shape on
+# RotatingQuantizedKVCache's packed tuple, so a multi-token call on a q8
+# rotating cache raised AttributeError. The shortcut now requires array keys;
+# quantized caches go through update_and_fetch.
+apply mlx-lm-inkling2-q8kv-multitoken.patch
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
 # requested adapter per request without reloading base weights, and restore the

@@ -190,6 +190,7 @@ omarchy_shader(matmul_complex64 shaders/matmul.comp -DUSE_COMPLEX64=1)
 omarchy_shader(matmul_vec_f32 shaders/matmul_vec.comp)
 omarchy_shader(matmul_vec_f16 shaders/matmul_vec.comp -DUSE_FP16=1)
 omarchy_shader(matmul_vec_bf16 shaders/matmul_vec.comp -DUSE_BF16=1)
+omarchy_shader(matmul_vec_wide_bf16 shaders/matmul_vec.comp -DUSE_BF16=1 -DMATMUL_VEC_SLOTS=8)
 omarchy_shader(matmul_vec_multi_bf16 shaders/matmul_vec_multi_bf16.comp)
 omarchy_shader(fill_f32 shaders/fill.comp)
 omarchy_shader(fill_f16 shaders/fill.comp -DUSE_FP16=1)
@@ -427,6 +428,9 @@ omarchy_shader(qmm_vec_word_subgroup_f16_q8g64 shaders/qmm_vec.comp -DUSE_FP16=1
 omarchy_shader(qmm_vec_word_subgroup_bf16_q8g64 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQBITS=8)
 omarchy_shader(qmm_vec_word_subgroup_f16_q8g32 shaders/qmm_vec.comp -DUSE_FP16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQBITS=8 -DQGROUP=32)
 omarchy_shader(qmm_vec_word_subgroup_bf16_q8g32 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQBITS=8 -DQGROUP=32)
+omarchy_shader(qmm_vec_word_subgroup_bf16_q8g128 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQBITS=8 -DQGROUP=128 -DQMM_W2=1)
+omarchy_shader(qmm_vec_word_subgroup_bf16_q8g64_r2s16w2 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=16 -DQBITS=8 -DQGROUP=64 -DQMM_W2=1)
+omarchy_shader(qmm_vec_word_subgroup_bf16_q8g32_r2s16w2 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=16 -DQBITS=8 -DQGROUP=32 -DQMM_W2=1)
 # DecodeFusion: the same Q4 word chain against up to three weights per
 # dispatch with an optional fused Add epilogue (QMM_VEC_MULTI).
 omarchy_shader(qmm_vec_q4_multi_f32 shaders/qmm_vec.comp -DQMM_VEC_Q4_WORD=1 -DQMM_VEC_MULTI=1)
@@ -728,11 +732,12 @@ omarchy_shader(qmm_coopmat_m16_bf16 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF
 # staged as fp16 and the dequantized B stores fp16; the accumulator
 # stays fp32. Selected only when the fp32 8x8x8 shape is absent.
 omarchy_shader(qmm_coopmat_c16_bf16 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1)
-# DEC-20 staging variants of the CMAT16 build (env-gated in
-# primitives.cpp, MLX_OMARCHY_QMM_CMAT16_ROWS/_STEPK; the default stays
-# the 32-row K16 kernel): STEP_K=32/64 dequant staging and the 64-row
-# SG4 / 128-row SG8 workgroup tiles. Same per-output ascending-k f32
-# chain as the shipped build, so all are bit-identical to it.
+# DEC-20 staging variants of the CMAT16 build (primitives.cpp makes
+# the 128-row SG8 STEP_K=32 tile the route default and falls back to
+# the 32-row K16 kernel where the device cannot back it): STEP_K=32/64
+# dequant staging and the 64-row SG4 / 128-row SG8 workgroup tiles.
+# Same per-output ascending-k f32 chain as the shipped build, so all
+# are bit-identical to it.
 omarchy_shader(qmm_coopmat_c16_bf16_k32 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1 -DSTEP_K_VAL=32)
 omarchy_shader(qmm_coopmat_c16_bf16_k64 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1 -DSTEP_K_VAL=64)
 omarchy_shader(qmm_coopmat_c16_bf16_m64 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1 -DTILE_ROWS=64 -DSG4=1)
@@ -869,7 +874,11 @@ if(OMARCHY_BF16_DIRECT)
   omarchy_shader(qmm_coopmat16_xe shaders/qmm_coopmat16_xe.comp)
   omarchy_shader(qmm_coopmat16_bf16 shaders/qmm_coopmat16_bf16.comp)
   omarchy_shader(sdpa_prefill_flash_causal_coopmat16_bf16 shaders/sdpa_prefill_flash_causal_coopmat16.comp)
+  omarchy_shader(sdpa_prefill_flash_causal_coopmat16_nax_bf16 shaders/sdpa_prefill_flash_causal_coopmat16_nax.comp)
   omarchy_shader(gather_qmm_tile_fp_coopmat16_bf16 shaders/gather_qmm_tile_fp_coopmat16_bf16.comp)
+  omarchy_shader(qmm_prefill_fp_coopmat16_nax_bf16 shaders/qmm_prefill_fp_coopmat16_nax_bf16.comp)
+  omarchy_shader(gather_mm_tile_coopmat16_bf16 shaders/gather_mm_tile_coopmat16_bf16.comp)
+  omarchy_shader(gated_delta_prefill_coopmat16_nax_bf16 shaders/gated_delta_prefill_coopmat16_nax.comp)
 endif()
 omarchy_shader(swiglu_f16 shaders/swiglu.comp -DUSE_FP16=1)
 omarchy_shader(swiglu_bf16 shaders/swiglu.comp -DUSE_BF16=1)

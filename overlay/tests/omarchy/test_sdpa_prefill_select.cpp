@@ -2,6 +2,9 @@
 
 using namespace mlx::core::omarchy;
 
+// maxComputeSharedMemorySize the Apple parts report.
+constexpr uint32_t kAppleSmem = 32768u;
+
 int main() {
   // Env pins the route either way, coopmat device or not, either shape.
   if (!sdpa_bf16_fast_enabled("1", true, true) ||
@@ -69,46 +72,59 @@ int main() {
   // not. (4, 32) is the Qwen3 GQA shape; (1, 32) is MHA - never
   // eligible; (3, 30) straddles a KV group boundary.
   if (sdpa_causal_flash_heads2_requested(
-          nullptr, "Apple M1 Max (G13C C0)", 4u, 32u) ||
+          nullptr, "Apple M1 Max (G13C C0)", 4u, 32u, kAppleSmem) ||
       sdpa_causal_flash_heads2_requested(
-          nullptr, "Apple M2 Max (G14C B1)", 4u, 32u) ||
+          nullptr, "Apple M2 Max (G14C B1)", 4u, 32u, kAppleSmem) ||
       sdpa_causal_flash_heads2_requested(
-          nullptr, "Apple M4 Pro (G16S B1)", 1u, 32u) ||
+          nullptr, "Apple M4 Pro (G16S B1)", 1u, 32u, kAppleSmem) ||
       sdpa_causal_flash_heads2_requested(
-          nullptr, "Apple M4 Pro (G16S B1)", 3u, 30u) ||
+          nullptr, "Apple M4 Pro (G16S B1)", 3u, 30u, kAppleSmem) ||
       sdpa_causal_flash_heads2_requested(
-          nullptr, "Apple M4 Pro (G16S B1)", 4u, 31u) ||
+          nullptr, "Apple M4 Pro (G16S B1)", 4u, 31u, kAppleSmem) ||
       sdpa_causal_flash_heads2_requested(
-          nullptr, "Apple M4 Pro (G16S B1)", 0u, 32u) ||
+          nullptr, "Apple M4 Pro (G16S B1)", 0u, 32u, kAppleSmem) ||
       sdpa_causal_flash_heads2_requested(
-          nullptr, "Apple M1 (G13G B1)", 4u, 32u) ||
-      sdpa_causal_flash_heads2_requested(nullptr, nullptr, 4u, 32u)) {
+          nullptr, "Apple M1 (G13G B1)", 4u, 32u, kAppleSmem) ||
+      sdpa_causal_flash_heads2_requested(nullptr, nullptr, 4u, 32u, kAppleSmem)) {
     return 8;
   }
   // Unset selects the twin on G16S wherever the pair is legal.
   if (!sdpa_causal_flash_heads2_requested(
-          nullptr, "Apple M4 Pro (G16S B1)", 4u, 32u) ||
+          nullptr, "Apple M4 Pro (G16S B1)", 4u, 32u, kAppleSmem) ||
       !sdpa_causal_flash_heads2_requested(
-          nullptr, "Apple M4 Pro (G16S B1)", 2u, 8u)) {
+          nullptr, "Apple M4 Pro (G16S B1)", 2u, 8u, kAppleSmem)) {
     return 9;
   }
   // "heads2" forces the twin on any part where the pair is legal;
   // every other set value kills it.
   if (!sdpa_causal_flash_heads2_requested(
-          "heads2", "Apple M1 (G13G B1)", 4u, 32u) ||
+          "heads2", "Apple M1 (G13G B1)", 4u, 32u, kAppleSmem) ||
       !sdpa_causal_flash_heads2_requested(
-          "heads2", "Apple M1 Max (G13C C0)", 4u, 32u) ||
+          "heads2", "Apple M1 Max (G13C C0)", 4u, 32u, kAppleSmem) ||
       sdpa_causal_flash_heads2_requested(
-          "heads2", "Apple M1 (G13G B1)", 1u, 32u) ||
+          "heads2", "Apple M1 (G13G B1)", 1u, 32u, kAppleSmem) ||
       sdpa_causal_flash_heads2_requested(
-          "heads2", "Apple M1 (G13G B1)", 3u, 30u) ||
+          "heads2", "Apple M1 (G13G B1)", 3u, 30u, kAppleSmem) ||
       sdpa_causal_flash_heads2_requested(
-          "0", "Apple M2 Max (G14C B1)", 4u, 32u) ||
+          "0", "Apple M2 Max (G14C B1)", 4u, 32u, kAppleSmem) ||
       sdpa_causal_flash_heads2_requested(
-          "off", "Apple M1 Max (G13C C0)", 4u, 32u) ||
+          "off", "Apple M1 Max (G13C C0)", 4u, 32u, kAppleSmem) ||
       sdpa_causal_flash_heads2_requested(
-          "", "Apple M2 Max (G14C B1)", 4u, 32u)) {
+          "", "Apple M2 Max (G14C B1)", 4u, 32u, kAppleSmem)) {
     return 10;
+  }
+  // The twin holds both heads' score/P tiles in shared memory (18,432 B,
+  // twice the single-head 9,216 B the route checks). A device below that
+  // never gets it, forced or by the G16S default.
+  if (sdpa_causal_flash_heads2_requested(
+          "heads2", "Apple M1 (G13G B1)", 4u, 32u, 16384u) ||
+      sdpa_causal_flash_heads2_requested(
+          "heads2", "Apple M1 (G13G B1)", 4u, 32u, 18431u) ||
+      sdpa_causal_flash_heads2_requested(
+          nullptr, "Apple M4 Pro (G16S B1)", 4u, 32u, 16384u) ||
+      !sdpa_causal_flash_heads2_requested(
+          "heads2", "Apple M1 (G13G B1)", 4u, 32u, 18432u)) {
+    return 11;
   }
   return 0;
 }

@@ -4876,16 +4876,19 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
   }
 }
 
-// CMAT16 staging variants (DEC-20): on a device whose coopmat list
-// carries the 16x16x16 fp16-operand shape and not the fp32 8x8x8 one
-// (the NVIDIA-class route), MLX_OMARCHY_QMM_CMAT16_ROWS/_STEPK select
-// the wide-tile and deep-staging builds. Every pin must dispatch its
-// named kernel id AND keep the shipped kernel's bits exactly (same
-// per-output ascending-k f32 chain, same fp16 staged values). Hosts
-// without the route skip: under a simulated nvidia-c16-coopmat profile
-// the case also skips unless the runtime hardware itself advertises
-// the shape (require_backed would refuse the dispatch by name).
-TEST_CASE("cmat16 prefill env variants dispatch the named builds bit-identically") {
+// CMAT16 default tile (DEC-20 follow-up): the NVIDIA-class route
+// dispatches the measured 128-row SG8 STEP_K=32 build by default (PR
+// #1313 on an RTX 5060 Ti: 2.04 ms vs 2.72 ms for the shipped 32-row
+// K16 kernel, about 1.25-1.33x, ~244k vs ~190k tok/s). The pin
+// asserts the named kernel id and its 128-row grid, then the
+// double-precision host bound. The variant bit-equality itself was
+// pinned on hardware in PR #1313; the shipped 32-row kernel stays
+// reachable only through the capability fallback, which this host
+// does not take. Hosts without the route skip: under a simulated
+// nvidia-c16-coopmat profile the case also skips unless the runtime
+// hardware itself advertises the shape (require_backed would refuse
+// the dispatch by name).
+TEST_CASE("cmat16 prefill default dispatches the 128-row K32 tile") {
   if (!compute_available()) {
     return;
   }
@@ -4899,10 +4902,11 @@ TEST_CASE("cmat16 prefill env variants dispatch the named builds bit-identically
       !omarchy::cooperative_matrix_advertises(
           caps.cooperative_matrix_shapes,
           omarchy::qmm_prefill_coopmat_shape()) &&
-      // Widest variant is the 256-lane SG8 build; 22528 shared bytes.
+      // The default tile is the 256-lane SG8 build; its STEP_K=32
+      // staging needs 12288 shared bytes.
       caps.max_compute_work_group_invocations >= 256u &&
       caps.max_compute_work_group_size[0] >= 256u &&
-      omarchy::qmm_cmat16_shared_bytes(128u, 64u) <=
+      omarchy::qmm_cmat16_shared_bytes(128u, 32u) <=
           caps.max_compute_shared_memory_size &&
       // Under a capability-simulation profile, dispatch is reachable
       // only where the runtime hardware also backs the shape.
@@ -4911,16 +4915,17 @@ TEST_CASE("cmat16 prefill env variants dispatch the named builds bit-identically
            hw_caps.cooperative_matrix_shapes,
            omarchy::qmm_prefill_coopmat_shape_f16x16()));
   if (!c16_route) {
-    skip("no backed CMAT16 prefill route; variant pins need the "
-         "NVIDIA-class coopmat list");
+    skip("no backed CMAT16 prefill route; the default-tile pin needs "
+         "the NVIDIA-class coopmat list");
     return;
   }
   Stream stream = gpu_stream();
   std::mt19937 gen(77);
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
 
-  // m = 200 tails every tile height (32, 64, 128 rows); n = 64 gives two
-  // column tiles; k = 256 is four 64-wide groups.
+  // m = 200 tails the 128-row tile (one full tile plus a 72-row
+  // remainder); n = 64 gives two column tiles; k = 256 is four 64-wide
+  // groups.
   const int m = 200;
   const int n = 64;
   const int k = 256;
@@ -4965,98 +4970,61 @@ TEST_CASE("cmat16 prefill env variants dispatch the named builds bit-identically
         (std::istreambuf_iterator<char>(in)),
         std::istreambuf_iterator<char>());
   };
-  auto dispatches = [](const std::string& text, uint32_t kernel_id) {
-    return text.find("[rtmod] DISPATCH kernel=" +
-                     std::to_string(kernel_id) + " ") !=
-        std::string::npos;
-  };
-  auto seen_kernels = [](const std::string& text) {
-    std::string ids;
-    for (size_t pos = text.find("kernel=");
-        pos != std::string::npos;
-        pos = text.find("kernel=", pos + 1)) {
-      size_t begin = pos + 7;
-      size_t end = text.find_first_not_of("0123456789", begin);
-      ids += text.substr(begin, end - begin) + " ";
-    }
-    return ids;
+  // The dispatch trace names the kernel id and its grid; the default
+  // 128-row tile steps m=200 into two row groups (gy=2) and n=64 into
+  // two column tiles (gx=2).
+  auto kernel_line = [](const std::string& text, uint32_t kernel_id) {
+    const size_t at = text.find(
+        "[rtmod] DISPATCH kernel=" + std::to_string(kernel_id) + " ");
+    return at == std::string::npos
+        ? std::string()
+        : text.substr(at, text.find('\n', at) - at);
   };
 
-  struct Pin {
-    const char* rows_env;
-    const char* stepk_env;
-    omarchy::ComputeKernel expected;
-    const char* label;
-  };
-  using K = omarchy::ComputeKernel;
-  const std::vector<Pin> pins{
-      {nullptr, nullptr, K::QmmPrefillCoopmat16BF16, "default"},
-      {nullptr, "32", K::QmmPrefillCoopmat16BF16K32, "K32"},
-      {nullptr, "64", K::QmmPrefillCoopmat16BF16K64, "K64"},
-      {"64", nullptr, K::QmmPrefillCoopmat16BF16M64, "M64"},
-      {"64", "32", K::QmmPrefillCoopmat16BF16M64K32, "M64K32"},
-      {"64", "64", K::QmmPrefillCoopmat16BF16M64K64, "M64K64"},
-      {"128", nullptr, K::QmmPrefillCoopmat16BF16M128, "M128"},
-      {"128", "32", K::QmmPrefillCoopmat16BF16M128K32, "M128K32"},
-      {"128", "64", K::QmmPrefillCoopmat16BF16M128K64, "M128K64"},
-  };
+  const uint32_t expected_id = static_cast<uint32_t>(
+      omarchy::ComputeKernel::QmmPrefillCoopmat16BF16M128K32);
+  std::optional<array> out_holder;
+  std::string trace = captured([&] {
+    out_holder = quantized_matmul(
+        x, w_words, scales, biases, true, group_size, bits, "affine",
+        stream);
+    out_holder->eval();
+  });
+  const std::string line = kernel_line(trace, expected_id);
+  INFO("expected kernel id ", expected_id, " trace:\n", trace);
+  REQUIRE(!line.empty());
+  INFO("kernel line: ", line);
+  CHECK(line.find("gy=2 ") != std::string::npos);
+  REQUIRE(evaluation_error(*out_holder).empty());
+  std::vector<float> got = readback_f32(stream, *out_holder);
 
-  const char* kRowsEnv = "MLX_OMARCHY_QMM_CMAT16_ROWS";
-  const char* kStepkEnv = "MLX_OMARCHY_QMM_CMAT16_STEPK";
-  const char* old_rows = std::getenv(kRowsEnv);
-  const char* old_stepk = std::getenv(kStepkEnv);
-  const std::string saved_rows = old_rows != nullptr ? old_rows : "";
-  const std::string saved_stepk = old_stepk != nullptr ? old_stepk : "";
-  auto restore_envs = [&] {
-    if (old_rows != nullptr) {
-      setenv(kRowsEnv, saved_rows.c_str(), 1);
-    } else {
-      unsetenv(kRowsEnv);
-    }
-    if (old_stepk != nullptr) {
-      setenv(kStepkEnv, saved_stepk.c_str(), 1);
-    } else {
-      unsetenv(kStepkEnv);
-    }
-  };
-  std::vector<float> reference;
-  for (const auto& pin : pins) {
-    CAPTURE(pin.label);
-    if (pin.rows_env != nullptr) {
-      setenv(kRowsEnv, pin.rows_env, 1);
-    } else {
-      unsetenv(kRowsEnv);
-    }
-    if (pin.stepk_env != nullptr) {
-      setenv(kStepkEnv, pin.stepk_env, 1);
-    } else {
-      unsetenv(kStepkEnv);
-    }
-    std::optional<array> out_holder;
-    std::string trace = captured([&] {
-      out_holder = quantized_matmul(
-          x, w_words, scales, biases, true, group_size, bits, "affine",
-          stream);
-      out_holder->eval();
-    });
-    restore_envs();
-    const uint32_t expected_id = static_cast<uint32_t>(pin.expected);
-    INFO("pin=", pin.label, " expected kernel id ", expected_id,
-        " seen ids: ", seen_kernels(trace));
-    CHECK(dispatches(trace, expected_id));
-    REQUIRE(evaluation_error(*out_holder).empty());
-    std::vector<float> got = readback_f32(stream, *out_holder);
-    if (pin.expected == K::QmmPrefillCoopmat16BF16) {
-      reference = std::move(got);
-    } else {
-      // Same per-output ascending-k f32 chain and fp16 staged values as
-      // the shipped kernel: storage-bit equality, not a tolerance.
-      REQUIRE_EQ(got.size(), reference.size());
-      INFO("pin=", pin.label, " output differs from the shipped kernel");
-      CHECK(std::memcmp(got.data(), reference.data(),
-                        got.size() * sizeof(float)) == 0);
-    }
+  // Double-precision host reference with the suite's bound derivation
+  // (one f32 chain rounding per k element plus one bf16 storage
+  // rounding per element): the variant bit-equality itself was pinned
+  // on hardware in PR #1313; the shipped 32-row kernel stays reachable
+  // only through the capability fallback, which this host does not
+  // take.
+  HostQuantizedWeights rounded = host;
+  rounded.scales = scales_rt;
+  rounded.biases = biases_rt;
+  const std::vector<float> expected =
+      host_quantized_matmul(rounded, x_rt, m, n, k, group_size, bits);
+  double m_max = 0.0;
+  for (float v : expected) {
+    m_max = std::max(m_max, static_cast<double>(std::fabs(v)));
   }
+  m_max = std::max(m_max * 2.0, 50.0);
+  const double bound = std::max(
+      static_cast<double>(k) * m_max * std::ldexp(1.0, -23) +
+          m_max * std::ldexp(1.0, -8),
+      1e-6);
+  double max_diff = 0.0;
+  for (size_t i = 0; i < expected.size(); ++i) {
+    max_diff = std::max(max_diff,
+        std::fabs(static_cast<double>(got[i]) - expected[i]));
+  }
+  INFO("diff=", max_diff, " bound=", bound);
+  CHECK(max_diff <= bound);
 }
 
 namespace {
@@ -8212,10 +8180,14 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
       }
       std::vector<float> ext_got = readback_f32(stream, ext_got_arr);
       REQUIRE_EQ(ext_got.size(), ext_leg.size());
-      for (size_t i = 0; i < ext_got.size(); ++i) {
-        CHECK(std::isfinite(ext_got[i]));
-        CHECK_EQ(ext_got[i], 0.0f);
-        CHECK_EQ(ext_got[i], ext_leg[i]);
+      // Only the word kernels sum in the 2^-14 domain. Every fallback route
+      // overflows to inf - inf = NaN, as the f32 host math does.
+      if (has_direct_word) {
+        for (size_t i = 0; i < ext_got.size(); ++i) {
+          CHECK(std::isfinite(ext_got[i]));
+          CHECK_EQ(ext_got[i], 0.0f);
+          CHECK_EQ(ext_got[i], ext_leg[i]);
+        }
       }
     }
 
@@ -8754,6 +8726,133 @@ TEST_CASE("gather_qmm_tile_fp_coopmat16 handles sorted nvfp4, mxfp4, and mxfp8 p
   run_coop_case({24, 12, 20, 8}, 128, 128, "mxfp8", 32, 8, false, 0.015);
   // Decode-scale (< 16 rows even when forced, and < 64 default) stays off coopmat16.
   run_coop_case({1, 1, 1, 1, 1, 1, 1, 1}, 128, 128, "nvfp4", 16, 4, true, 0.015);
+}
+
+TEST_CASE("qmm_prefill_fp_nax_bf16_default_part gates to G17C only") {
+  unsetenv("MLX_OMARCHY_QMM_FP_NAX_BF16");
+  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M1 Max (G13C C0)"));
+  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M1 (G13G B1)"));
+  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M2 Max (G14C C0)"));
+  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M5 (G18G A0)"));
+  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("llvmpipe (LLVM 19.1.7, 128 bits)"));
+  CHECK(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M5 Max (G17C B1)"));
+  setenv("MLX_OMARCHY_QMM_FP_NAX_BF16", "1", 1);
+  CHECK(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M1 Max (G13C C0)"));
+  setenv("MLX_OMARCHY_QMM_FP_NAX_BF16", "0", 1);
+  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M5 Max (G17C B1)"));
+  unsetenv("MLX_OMARCHY_QMM_FP_NAX_BF16");
+}
+
+TEST_CASE("qmm_prefill_fp_coopmat16_nax_bf16 handles nvfp4, mxfp4, and mxfp8 prefill accurately") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr uint32_t kFpNaxSharedBytes =
+      (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u;
+  if (!caps.storage_buffer_16bit_access ||
+      !caps.cooperative_matrix_bf16 ||
+      !omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::qmm_prefill_coopmat16_bf16_shape()) ||
+      !(caps.subgroup_size == 32u ||
+        caps.subgroup_size_32_admitted_max_wg >= 128u) ||
+      caps.max_compute_shared_memory_size < kFpNaxSharedBytes ||
+      omarchy::device(0).compute().binding_limit() < 4) {
+    return;
+  }
+
+  auto run_fp_nax = [&](int batch,
+                        int m,
+                        int n,
+                        int k,
+                        const std::string& mode,
+                        int group_size,
+                        int bits,
+                        double tol) {
+    std::vector<float> x_h(static_cast<size_t>(batch) * m * k);
+    for (size_t i = 0; i < x_h.size(); ++i) {
+      x_h[i] = static_cast<float>((static_cast<int>((i * 29 + 7) % 19) - 9)) * 0.08f;
+    }
+    std::vector<float> w_h(static_cast<size_t>(batch) * n * k);
+    for (size_t i = 0; i < w_h.size(); ++i) {
+      w_h[i] = static_cast<float>((static_cast<int>((i * 37 + 13) % 23) - 11)) * 0.07f;
+    }
+    Shape x_shape = batch > 1 ? Shape{batch, m, k} : Shape{m, k};
+    Shape w_shape = batch > 1 ? Shape{batch, n, k} : Shape{n, k};
+    array x = astype(array(x_h.data(), x_shape, float32), bfloat16, stream);
+    array w_f = astype(array(w_h.data(), w_shape, float32), bfloat16, stream);
+    std::optional<array> gs_q = std::nullopt;
+    if (mode == "nvfp4") {
+      float scalar_gs = 1.0f;
+      gs_q = array(&scalar_gs, Shape{}, float32);
+    }
+    auto parts = quantize(w_f, group_size, bits, mode, gs_q, stream);
+    REQUIRE(evaluation_error(x).empty());
+    REQUIRE(evaluation_error(parts[0]).empty());
+    REQUIRE(evaluation_error(parts[1]).empty());
+
+    auto run_qmm = [&](const char* nax_flag) {
+      if (nax_flag) {
+        setenv("MLX_OMARCHY_QMM_FP_NAX_BF16", nax_flag, 1);
+      } else {
+        unsetenv("MLX_OMARCHY_QMM_FP_NAX_BF16");
+      }
+      array out = quantized_matmul(
+          x,
+          parts[0],
+          parts[1],
+          std::nullopt,
+          /*transpose=*/true,
+          group_size,
+          bits,
+          mode,
+          stream);
+      REQUIRE(evaluation_error(out).empty());
+      int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+      return std::make_pair(readback_f32(stream, out), kernel);
+    };
+
+    auto nax = run_qmm("1");
+    auto ref = run_qmm("0");
+    auto def = run_qmm(nullptr);
+    unsetenv("MLX_OMARCHY_QMM_FP_NAX_BF16");
+
+    const int64_t nax_kernel =
+        static_cast<int64_t>(omarchy::ComputeKernel::QmmPrefillFpCoopmat16NaxBF16);
+    if (m >= 8) {
+      REQUIRE_EQ(nax.second, nax_kernel);
+      CHECK(ref.second != nax_kernel);
+    } else {
+      CHECK(nax.second != nax_kernel);
+    }
+    const bool expect_default =
+        omarchy::qmm_prefill_fp_nax_bf16_default_part(caps.device_name) && m >= 16;
+    CHECK_EQ(def.second == nax_kernel, expect_default);
+
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < nax.first.size(); ++i) {
+      double d = static_cast<double>(nax.first[i]) - static_cast<double>(ref.first[i]);
+      double r = static_cast<double>(ref.first[i]);
+      num += d * d;
+      den += r * r;
+    }
+    double err = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    CHECK_MESSAGE(
+        err <= tol,
+        "qmm_prefill_fp_coopmat16_nax_bf16 " << mode << " m=" << m << " n=" << n
+            << " k=" << k << " rel_l2=" << err);
+  };
+
+  run_fp_nax(1, 17, 96, 128, "nvfp4", 16, 4, 0.015);
+  run_fp_nax(1, 130, 192, 256, "nvfp4", 16, 4, 0.015);
+  run_fp_nax(1, 33, 128, 96, "mxfp4", 32, 4, 0.015);
+  run_fp_nax(1, 65, 130, 128, "mxfp8", 32, 8, 0.015);
+  run_fp_nax(2, 20, 128, 128, "nvfp4", 16, 4, 0.015);
+  // Decode (M=1) and small M=4 stay off QmmPrefillFpCoopmat16NaxBF16.
+  run_fp_nax(1, 1, 128, 128, "nvfp4", 16, 4, 0.015);
+  run_fp_nax(1, 4, 128, 128, "mxfp4", 32, 4, 0.015);
 }
 
 // 6-bit affine weights (the Muse lm_head format) at up to 32 activation rows
@@ -10342,6 +10441,62 @@ TEST_CASE("single-row matvec sums 1..32 exactly through the subgroup reduction")
   }
 }
 
+TEST_CASE("wide 256-thread bf16 matvec matches 32-thread MatmulVecBF16 bit-identically") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  if ((caps.subgroup_size != 32u &&
+       caps.subgroup_size_32_admitted_max_wg < 256u) ||
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) == 0 ||
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) == 0 ||
+      caps.max_compute_work_group_invocations < 256u ||
+      caps.max_compute_work_group_size[0] < 256u) {
+    skip("256-thread subgroup-32 matvec not available");
+    return;
+  }
+  Stream stream = gpu_stream();
+  // Test both N % 32 == 0 and non-32-multiple N % 4 == 0 (tail subgroup guard).
+  for (int n : {1024, 1036}) {
+    constexpr int k = 256;
+    std::mt19937 gen(static_cast<unsigned>(n * 17 + k));
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+    std::vector<float> xf(k), wf(static_cast<size_t>(n) * k);
+    for (auto& v : xf) v = dist(gen);
+    for (auto& v : wf) v = dist(gen);
+    array x = astype(array(xf.begin(), Shape{1, k}, float32), bfloat16, stream);
+    array w = transpose(
+        astype(array(wf.begin(), Shape{n, k}, float32), bfloat16, stream),
+        {1, 0},
+        stream);
+    eval({x, w});
+    omarchy::get_command_encoder(stream).synchronize();
+
+    auto& trace = omarchy::trace::counters();
+    unsetenv("MLX_OMARCHY_MATMUL_VEC_WIDE");
+    array out_wide = matmul(x, w, stream);
+    eval(out_wide);
+    omarchy::get_command_encoder(stream).synchronize();
+    CHECK_EQ(trace.last_dispatched_kernel.load(),
+             static_cast<int64_t>(omarchy::ComputeKernel::MatmulVecWideBF16));
+
+    setenv("MLX_OMARCHY_MATMUL_VEC_WIDE", "0", 1);
+    array out_base = matmul(x, w, stream);
+    eval(out_base);
+    omarchy::get_command_encoder(stream).synchronize();
+    CHECK_EQ(trace.last_dispatched_kernel.load(),
+             static_cast<int64_t>(omarchy::ComputeKernel::MatmulVecBF16));
+    unsetenv("MLX_OMARCHY_MATMUL_VEC_WIDE");
+
+    auto got = readback_f32(stream, out_wide);
+    auto base = readback_f32(stream, out_base);
+    REQUIRE_EQ(got.size(), base.size());
+    for (size_t i = 0; i < got.size(); ++i) {
+      CHECK_EQ(got[i], base[i]);
+    }
+  }
+}
+
 TEST_CASE("f32 coopmat shape gate skips narrow shapes and keeps square shapes") {
   // Pure helper boundary checks.
   CHECK_FALSE(omarchy::matmul_f32_coopmat_admitted(1, 1));
@@ -10412,4 +10567,379 @@ TEST_CASE("f32 coopmat shape gate skips narrow shapes and keeps square shapes") 
   // Square/prefill shapes keep coopmat where it wins.
   check_case(16, 16, 16, true);
   check_case(64, 64, 64, true);
+}
+
+TEST_CASE("GatherMmTileCoopmat16BF16 matches reference for sorted BF16 MoE in both B layouts") {
+  CHECK(omarchy::gather_mm_tile_coopmat16_default_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(omarchy::gather_mm_tile_coopmat16_default_part("Apple M1 Max (G13C)"));
+  CHECK_FALSE(omarchy::gather_mm_tile_coopmat16_default_part("Apple M2 Max (G14C)"));
+
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr uint32_t kSharedBytes =
+      (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u + 64u * 4u;
+  if (!caps.storage_buffer_16bit_access ||
+      !caps.cooperative_matrix_bf16 ||
+      !omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::qmm_prefill_coopmat16_bf16_shape()) ||
+      !(caps.subgroup_size == 32u ||
+        caps.subgroup_size_32_admitted_max_wg >= 128u) ||
+      caps.max_compute_work_group_invocations < 128u ||
+      caps.max_compute_work_group_size[0] < 128u ||
+      caps.max_compute_shared_memory_size < kSharedBytes ||
+      omarchy::device(0).compute().binding_limit() < 5) {
+    return;
+  }
+
+  auto run_case = [&](int rows, int experts, int n, int k, bool b_transposed) {
+    std::vector<float> a_h(static_cast<size_t>(rows) * k);
+    for (size_t i = 0; i < a_h.size(); ++i) {
+      a_h[i] = static_cast<float>((static_cast<int>((i * 29 + 7) % 19) - 9)) * 0.08f;
+    }
+    std::vector<float> b_h(static_cast<size_t>(experts) * k * n);
+    for (size_t i = 0; i < b_h.size(); ++i) {
+      b_h[i] = static_cast<float>((static_cast<int>((i * 37 + 13) % 23) - 11)) * 0.07f;
+    }
+    // No lhs indices, as mlx-lm's SwitchGLU calls it: MLX marks the rhs
+    // indices sorted only when lhs_indices is omitted, and the route
+    // requires that.
+    std::vector<uint32_t> rhs_idx(rows);
+    for (int i = 0; i < rows; ++i) {
+      rhs_idx[i] = static_cast<uint32_t>((i * experts) / rows);
+    }
+    array a = astype(array(a_h.data(), Shape{rows, 1, k}, float32), bfloat16, stream);
+    Shape b_raw_shape = b_transposed ? Shape{experts, n, k} : Shape{experts, k, n};
+    array b_raw = astype(array(b_h.data(), b_raw_shape, float32), bfloat16, stream);
+    array b = b_transposed ? swapaxes(b_raw, -1, -2, stream) : b_raw;
+    array ri(rhs_idx.data(), Shape{rows}, uint32);
+    eval({a, b_raw, ri});
+
+    auto eval_mode = [&](const char* env_val) {
+      if (env_val) {
+        setenv("MLX_OMARCHY_GATHER_MM_COOPMAT16", env_val, 1);
+      } else {
+        unsetenv("MLX_OMARCHY_GATHER_MM_COOPMAT16");
+      }
+      array out = gather_mm(a, b, std::nullopt, ri, true, stream);
+      REQUIRE(evaluation_error(out).empty());
+      int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+      return std::make_pair(readback_f32(stream, out), kernel);
+    };
+
+    auto nax = eval_mode("1");
+    auto ref = eval_mode("0");
+    auto def = eval_mode(nullptr);
+    unsetenv("MLX_OMARCHY_GATHER_MM_COOPMAT16");
+
+    const int64_t nax_kernel =
+        static_cast<int64_t>(omarchy::ComputeKernel::GatherMmTileCoopmat16BF16);
+    REQUIRE_EQ(nax.second, nax_kernel);
+    CHECK(ref.second != nax_kernel);
+    const bool expect_default =
+        omarchy::gather_mm_tile_coopmat16_default_part(caps.device_name);
+    CHECK_EQ(def.second == nax_kernel, expect_default);
+
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < nax.first.size(); ++i) {
+      double d = static_cast<double>(nax.first[i]) - static_cast<double>(ref.first[i]);
+      double r = static_cast<double>(ref.first[i]);
+      num += d * d;
+      den += r * r;
+    }
+    double err = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    CHECK_MESSAGE(
+        err <= 0.01,
+        "GatherMmTileCoopmat16BF16 rows=" << rows << " n=" << n << " k=" << k
+            << " b_t=" << b_transposed << " rel_l2=" << err);
+  };
+
+  // Both B layouts + ragged N/K + multi-expert boundary crossings within 64-row tiles.
+  run_case(85, 6, 131, 97, true);
+  run_case(73, 5, 97, 65, false);
+  run_case(19, 3, 64, 64, true);
+}
+TEST_CASE("SdpaCausalFlashCoopmat16NaxBF16 default gate and causal prefill parity") {
+  CHECK(omarchy::sdpa_causal_flash_coopmat16_nax_default_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(omarchy::sdpa_causal_flash_coopmat16_nax_default_part("Apple M1 Max (G13C)"));
+  CHECK_FALSE(omarchy::sdpa_causal_flash_coopmat16_nax_default_part("Apple M2 Max (G14C)"));
+  setenv("MLX_OMARCHY_SDPA_FLASH_NAX_BF16", "0", 1);
+  CHECK_FALSE(omarchy::sdpa_causal_flash_coopmat16_nax_default_part("Apple M5 Max (G17C B1)"));
+  setenv("MLX_OMARCHY_SDPA_FLASH_NAX_BF16", "1", 1);
+  CHECK(omarchy::sdpa_causal_flash_coopmat16_nax_default_part("Apple M1 Max (G13C)"));
+  unsetenv("MLX_OMARCHY_SDPA_FLASH_NAX_BF16");
+
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  if (!caps.storage_buffer_16bit_access ||
+      !caps.cooperative_matrix_bf16 || !caps.vulkan_memory_model ||
+      !omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::sdpa_causal_flash_coopmat16_bf16_shape()) ||
+      !(caps.subgroup_size == 32u ||
+        caps.subgroup_size_32_admitted_max_wg >= 32u) ||
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) == 0u ||
+      caps.max_compute_shared_memory_size < 9216u) {
+    return;
+  }
+
+  auto run_sdpa = [&](int batch, int q_heads, int kv_heads, int q_len, int k_len) {
+    constexpr int hd = 128;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    std::vector<float> q_h(static_cast<size_t>(batch) * q_heads * q_len * hd);
+    std::vector<float> k_h(static_cast<size_t>(batch) * kv_heads * k_len * hd);
+    std::vector<float> v_h(static_cast<size_t>(batch) * kv_heads * k_len * hd);
+    for (size_t i = 0; i < q_h.size(); ++i) {
+      q_h[i] = static_cast<float>((static_cast<int>((i * 29 + 3) % 19) - 9)) * 0.1f;
+    }
+    for (size_t i = 0; i < k_h.size(); ++i) {
+      k_h[i] = static_cast<float>((static_cast<int>((i * 37 + 7) % 23) - 11)) * 0.1f;
+    }
+    for (size_t i = 0; i < v_h.size(); ++i) {
+      v_h[i] = static_cast<float>((static_cast<int>((i * 41 + 11) % 17) - 8)) * 0.1f;
+    }
+    array q = astype(array(q_h.data(), Shape{batch, q_heads, q_len, hd}, float32), bfloat16, stream);
+    array k = astype(array(k_h.data(), Shape{batch, kv_heads, k_len, hd}, float32), bfloat16, stream);
+    array v = astype(array(v_h.data(), Shape{batch, kv_heads, k_len, hd}, float32), bfloat16, stream);
+    eval({q, k, v});
+
+    auto eval_mode = [&](const char* flash_env, const char* nax_env) {
+      if (flash_env) setenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH", flash_env, 1);
+      else unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH");
+      if (nax_env) setenv("MLX_OMARCHY_SDPA_FLASH_NAX_BF16", nax_env, 1);
+      else unsetenv("MLX_OMARCHY_SDPA_FLASH_NAX_BF16");
+      array out = fast::scaled_dot_product_attention(
+          q, k, v, scale, "causal", std::nullopt, std::nullopt, false, stream);
+      REQUIRE(evaluation_error(out).empty());
+      int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+      return std::make_pair(readback_f32(stream, out), kernel);
+    };
+
+    auto nax = eval_mode(nullptr, "1");
+    auto ref = eval_mode("0", "0");
+    unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH");
+    unsetenv("MLX_OMARCHY_SDPA_FLASH_NAX_BF16");
+
+    const int64_t nax_kernel = static_cast<int64_t>(
+        omarchy::ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16);
+    REQUIRE_EQ(nax.second, nax_kernel);
+    CHECK(ref.second != nax_kernel);
+
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < nax.first.size(); ++i) {
+      double d = static_cast<double>(nax.first[i]) - static_cast<double>(ref.first[i]);
+      double r = static_cast<double>(ref.first[i]);
+      num += d * d;
+      den += r * r;
+    }
+    double err = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    CHECK_MESSAGE(
+        err <= 0.01,
+        "SdpaCausalFlashCoopmat16NaxBF16 q_len=" << q_len << " k_len=" << k_len
+            << " rel_l2=" << err);
+  };
+
+  // Aligned, ragged q_len/k_len, GQA repeats, and prefix-cache (k_len > q_len).
+  run_sdpa(1, 8, 2, 64, 64);
+  run_sdpa(1, 8, 2, 73, 73);
+  run_sdpa(2, 4, 2, 37, 89);
+}
+
+TEST_CASE("q8 wide uvec2 and group-128 bf16 decode GEMV match baseline exactly") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  const bool sg32 =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u;
+  if (!sg32) {
+    skip("32-lane subgroup arithmetic not available; Q8 word GEMV not routed");
+    return;
+  }
+  Stream stream = gpu_stream();
+  auto run_q8 = [&](int n, int k, int group_size, int batch) {
+    std::mt19937 gen(static_cast<unsigned>(n * 31 + k * 7 + group_size + batch));
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+    std::vector<float> wf(static_cast<size_t>(n) * k);
+    for (auto& v : wf) v = dist(gen);
+    HostQuantizedWeights host = host_affine_quantize(wf, n, k, group_size, 8);
+    host.scales = round_trip(stream, host.scales, bfloat16);
+    host.biases = round_trip(stream, host.biases, bfloat16);
+    array w(host.words.begin(), Shape{n, k / 4}, uint32);
+    array scales(host.scales.begin(), Shape{n, k / group_size}, bfloat16);
+    array biases(host.biases.begin(), Shape{n, k / group_size}, bfloat16);
+    std::vector<float> xf(static_cast<size_t>(batch) * k);
+    for (auto& v : xf) v = dist(gen);
+    array x = astype(array(xf.begin(), Shape{batch, 1, k}, float32), bfloat16, stream);
+    eval({x, w, scales, biases});
+    omarchy::get_command_encoder(stream).synchronize();
+
+    auto& trace = omarchy::trace::counters();
+    // Wide / g128 default path
+    unsetenv("MLX_OMARCHY_Q8_WIDE");
+    unsetenv("MLX_OMARCHY_QMM_VEC_Q4_WORD");
+    array out_fast = quantized_matmul(
+        x, w, scales, biases, true, group_size, 8, "affine", stream);
+    eval(out_fast);
+    omarchy::get_command_encoder(stream).synchronize();
+    const auto k_fast = static_cast<omarchy::ComputeKernel>(
+        trace.last_dispatched_kernel.load());
+
+    if (group_size == 128) {
+      CHECK_EQ(k_fast, omarchy::ComputeKernel::QmmVecWordSubgroupBF16Q8G128);
+      setenv("MLX_OMARCHY_QMM_VEC_Q4_WORD", "0", 1);
+      array out_ref = quantized_matmul(
+          x, w, scales, biases, true, group_size, 8, "affine", stream);
+      eval(out_ref);
+      omarchy::get_command_encoder(stream).synchronize();
+      unsetenv("MLX_OMARCHY_QMM_VEC_Q4_WORD");
+      auto got = readback_f32(stream, out_fast);
+      auto ref = readback_f32(stream, out_ref);
+      REQUIRE_EQ(got.size(), ref.size());
+      for (size_t i = 0; i < got.size(); ++i) {
+        CHECK(std::abs(got[i] - ref[i]) <= std::max(0.05f, 0.02f * std::abs(ref[i])));
+      }
+    } else {
+      const bool can_wide =
+          caps.max_compute_work_group_invocations >= 512u &&
+          caps.max_compute_work_group_size[0] >= 512u &&
+          (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+           caps.subgroup_size_32_admitted_max_wg >= 512u);
+      if (can_wide && n >= 1024) {
+        CHECK_EQ(
+            k_fast,
+            group_size == 64
+                ? omarchy::ComputeKernel::QmmVecWordSubgroupBF16Q8G64R2S16W2
+                : omarchy::ComputeKernel::QmmVecWordSubgroupBF16Q8G32R2S16W2);
+      }
+      setenv("MLX_OMARCHY_Q8_WIDE", "0", 1);
+      array out_base = quantized_matmul(
+          x, w, scales, biases, true, group_size, 8, "affine", stream);
+      eval(out_base);
+      omarchy::get_command_encoder(stream).synchronize();
+      unsetenv("MLX_OMARCHY_Q8_WIDE");
+      auto got = readback_f32(stream, out_fast);
+      auto base = readback_f32(stream, out_base);
+      REQUIRE_EQ(got.size(), base.size());
+      for (size_t i = 0; i < got.size(); ++i) {
+        CHECK_EQ(got[i], base[i]);
+      }
+    }
+  };
+  run_q8(1056, 256, 128, 1);
+  run_q8(1030, 256, 128, 2);
+  run_q8(1056, 512, 64, 1);
+  run_q8(1030, 512, 64, 2);
+  run_q8(1056, 512, 32, 1);
+  run_q8(1030, 256, 32, 1);
+}
+
+TEST_CASE("GatedDeltaPrefillCoopmat16NaxBF16 default gate and numerical parity") {
+  unsetenv("MLX_OMARCHY_GDN_PREFILL_NAX_BF16");
+  CHECK(omarchy::gdn_prefill_coopmat16_nax_default_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(omarchy::gdn_prefill_coopmat16_nax_default_part("Apple M1 Max (G13C)"));
+  CHECK_FALSE(omarchy::gdn_prefill_coopmat16_nax_default_part("Apple M2 Max (G14C)"));
+  setenv("MLX_OMARCHY_GDN_PREFILL_NAX_BF16", "0", 1);
+  CHECK_FALSE(omarchy::gdn_prefill_coopmat16_nax_default_part("Apple M5 Max (G17C B1)"));
+  setenv("MLX_OMARCHY_GDN_PREFILL_NAX_BF16", "1", 1);
+  CHECK(omarchy::gdn_prefill_coopmat16_nax_default_part("Apple M1 Max (G13C)"));
+  unsetenv("MLX_OMARCHY_GDN_PREFILL_NAX_BF16");
+
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr VkSubgroupFeatureFlags kSgFeats =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+  if (!caps.storage_buffer_16bit_access ||
+      !caps.cooperative_matrix_bf16 || !caps.vulkan_memory_model ||
+      !omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::sdpa_causal_flash_coopmat16_bf16_shape()) ||
+      !(caps.subgroup_size == 32u ||
+        caps.subgroup_size_32_admitted_max_wg >= 32u) ||
+      (caps.subgroup_operations & kSgFeats) != kSgFeats ||
+      caps.max_compute_work_group_invocations < 32u ||
+      caps.max_compute_work_group_size[0] < 32u ||
+      caps.max_compute_shared_memory_size < 12416u) {
+    return;
+  }
+
+  auto run_case = [&](int T, int Hv, bool g_f32) {
+    const int D = 128;
+    std::vector<float> q_h(static_cast<size_t>(T) * Hv * D);
+    std::vector<float> k_h(static_cast<size_t>(T) * Hv * D);
+    std::vector<float> v_h(static_cast<size_t>(T) * Hv * D);
+    std::vector<float> g_h(static_cast<size_t>(T) * Hv);
+    std::vector<float> b_h(static_cast<size_t>(T) * Hv);
+    std::vector<float> s_h(static_cast<size_t>(Hv) * D * D);
+    for (size_t i = 0; i < q_h.size(); ++i) {
+      q_h[i] = static_cast<float>((static_cast<int>((i * 29 + 3) % 19) - 9)) * 0.02f;
+      k_h[i] = static_cast<float>((static_cast<int>((i * 37 + 7) % 23) - 11)) * 0.02f;
+      v_h[i] = static_cast<float>((static_cast<int>((i * 41 + 11) % 17) - 8)) * 0.05f;
+    }
+    for (size_t i = 0; i < g_h.size(); ++i) {
+      g_h[i] = std::exp(-0.02f - 0.03f * static_cast<float>((i * 13) % 17));
+      b_h[i] = 0.1f + 0.04f * static_cast<float>((i * 7) % 19);
+    }
+    for (size_t i = 0; i < s_h.size(); ++i) {
+      s_h[i] = static_cast<float>((static_cast<int>((i * 17 + 5) % 15) - 7)) * 0.01f;
+    }
+    array q = astype(array(q_h.data(), Shape{1, T, Hv, D}, float32), bfloat16, stream);
+    array k = astype(array(k_h.data(), Shape{1, T, Hv, D}, float32), bfloat16, stream);
+    array v = astype(array(v_h.data(), Shape{1, T, Hv, D}, float32), bfloat16, stream);
+    array g = array(g_h.data(), Shape{1, T, Hv}, float32);
+    if (!g_f32) {
+      g = astype(g, bfloat16, stream);
+    }
+    array beta = astype(array(b_h.data(), Shape{1, T, Hv}, float32), bfloat16, stream);
+    array h0 = array(s_h.data(), Shape{1, Hv, D, D}, float32);
+    eval({q, k, v, g, beta, h0});
+
+    auto eval_mode = [&](const char* env_val) {
+      if (env_val) setenv("MLX_OMARCHY_GDN_PREFILL_NAX_BF16", env_val, 1);
+      else unsetenv("MLX_OMARCHY_GDN_PREFILL_NAX_BF16");
+      auto res = fast::gated_delta_update(
+          q, k, v, g, beta, h0, std::nullopt, stream);
+      REQUIRE(evaluation_error(res[0]).empty());
+      REQUIRE(evaluation_error(res[1]).empty());
+      int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+      return std::make_tuple(
+          readback_f32(stream, res[0]), readback_f32(stream, res[1]), kernel);
+    };
+
+    auto nax = eval_mode("1");
+    auto ref = eval_mode("0");
+    unsetenv("MLX_OMARCHY_GDN_PREFILL_NAX_BF16");
+
+    const int64_t nax_kernel = static_cast<int64_t>(
+        omarchy::ComputeKernel::GatedDeltaPrefillCoopmat16NaxBF16);
+    REQUIRE_EQ(std::get<2>(nax), nax_kernel);
+    CHECK(std::get<2>(ref) != nax_kernel);
+
+    auto rel_l2 = [](const std::vector<float>& a, const std::vector<float>& b) {
+      double num = 0.0, den = 0.0;
+      for (size_t i = 0; i < a.size(); ++i) {
+        double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+        double r = static_cast<double>(b[i]);
+        num += d * d;
+        den += r * r;
+      }
+      return den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    };
+    CHECK(rel_l2(std::get<0>(nax), std::get<0>(ref)) <= 0.01);
+    CHECK(rel_l2(std::get<1>(nax), std::get<1>(ref)) <= 0.01);
+  };
+
+  run_case(64, 2, true);
+  run_case(73, 2, false);
 }

@@ -1521,8 +1521,9 @@ enum class ComputeKernel : uint16_t {
   // STEP_K=32/64 dequant staging (K32/K64 on the 32-row tile) and the
   // 64-row SG4 / 128-row SG8 workgroup tiles (shaders/qmm_coopmat.comp
   // -DCMAT16 -DSTEP_K_VAL/-DTILE_ROWS -DSG4/-DSG8). Same per-output
-  // ascending-k f32 chain as the shipped kernel; env-gated in
-  // primitives.cpp (MLX_OMARCHY_QMM_CMAT16_ROWS/_STEPK). Appended to
+  // ascending-k f32 chain as the shipped kernel; primitives.cpp makes
+  // the 128-row SG8 STEP_K=32 tile the route default, falling back to
+  // the shipped kernel where the device cannot back it. Appended to
   // keep profile kernel ids stable.
   QmmPrefillCoopmat16BF16K32,
   QmmPrefillCoopmat16BF16K64,
@@ -1647,6 +1648,35 @@ enum class ComputeKernel : uint16_t {
   // 3 KiB shared FP4/scale LUTs and bit-exact 2^-14-scaled float32 FMA order
   // (shaders/gather_qmm_fp4_word.comp). Appended to keep profile ids stable.
   GatherQmmFp4WordBF16,
+  // Fused single-pass 16x16x16 bf16 cooperative-matrix dense FP prefill
+  // (shaders/qmm_prefill_fp_coopmat16_nax_bf16.comp, nvfp4/mxfp4/mxfp8,
+  // four 32-lane subgroups, 64x64x32 tile). Appended before Count so earlier
+  // ComputeKernel ids stay stable.
+  QmmPrefillFpCoopmat16NaxBF16,
+  // Wide 256-thread (8-subgroup, 32 rows/WG) dense bf16 M=1 GEMV for large-N /
+  // lm_head projections (0-ULP bit-identical to MatmulVecBF16).
+  MatmulVecWideBF16,
+  // Direct 16x16x16 bf16 cooperative-matrix sorted-expert dense GatherMM
+  // (shaders/gather_mm_tile_coopmat16_bf16.comp, four 32-lane subgroups,
+  // 64x64x32 tile, both B layouts + ragged N/K). Appended before Count so
+  // earlier ComputeKernel ids stay stable.
+  GatherMmTileCoopmat16BF16,
+  // Native-32 16x16x16 bf16 cooperative-matrix causal flash attention prefill
+  // (shaders/sdpa_prefill_flash_causal_coopmat16_nax.comp, head_dim=128,
+  // ragged q_len/k_len, 9 KiB shmem). Appended before Count so earlier
+  // ComputeKernel ids stay stable.
+  SdpaCausalFlashCoopmat16NaxBF16,
+  // Wide 8-bit M=1 word decode GEMV variants for large-N / lm_head decode:
+  // 256-thread uvec2 group-128 word GEMV and 512-thread (16-subgroup,
+  // 32 cols/WG) uvec2 group-64/32 word GEMVs (0-ULP bit-identical to baseline).
+  QmmVecWordSubgroupBF16Q8G128,
+  QmmVecWordSubgroupBF16Q8G64R2S16W2,
+  QmmVecWordSubgroupBF16Q8G32R2S16W2,
+  // Native-32 16x16x16 bf16 cooperative-matrix chunked GDN prefill (C=16,
+  // shaders/gated_delta_prefill_coopmat16_nax.comp, Dk=Dv=128, 12.4 KiB shmem,
+  // hi+lo bf16 split with exact float32 Tinv). Appended before Count so earlier
+  // ComputeKernel ids stay stable.
+  GatedDeltaPrefillCoopmat16NaxBF16,
   Count,
 };
 

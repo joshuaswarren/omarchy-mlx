@@ -48,7 +48,8 @@ def _make_cache_source(
     parts: list[str] = ["import os\n"]
     if include_kv_host_offset:
         parts.append(
-            '_KV_HOST_OFFSET = os.environ.get("MLX_OMARCHY_KV_HOST_OFFSET", "1") != "0"\n'
+            "def _set_offset(self, device, host):\n"
+            "    pass\n"
         )
     if include_rotkv_host_list:
         parts.append(
@@ -131,6 +132,28 @@ class PatchCacheSourceTests(unittest.TestCase):
         self.assertEqual(status2, "already_patched")
         self.assertIsNone(patched2)
 
+    def test_flag_guard_upgrade_roundtrips_to_patched(self):
+        """A tree patched by an earlier release (flag-guarded mirror) upgrades
+        to exactly the current patched output."""
+        src = _make_cache_source(include_leading_class=True, include_trailing_class=True)
+        _, patched = MOD.patch_cache_source(src, "cache.py")
+        assert patched is not None
+        old_tree = patched
+        for old, new in MOD.UPGRADE_REPLACEMENTS:
+            self.assertIn(new, old_tree)
+            old_tree = old_tree.replace(new, old, 1)
+        self.assertNotEqual(old_tree, patched)
+        status, upgraded = MOD.patch_cache_source(old_tree, "cache.py")
+        self.assertEqual(status, "upgraded")
+        assert upgraded is not None
+        self.assertEqual(upgraded, patched)
+        ast.parse(upgraded)
+
+        # A rerun after the upgrade is idempotent.
+        status2, patched2 = MOD.patch_cache_source(upgraded, "cache.py")
+        self.assertEqual(status2, "already_patched")
+        self.assertIsNone(patched2)
+
     def test_last_class_at_eof_without_trailing_class(self):
         src = _make_cache_source(include_trailing_class=False)
         status, patched = MOD.patch_cache_source(src, "cache.py")
@@ -168,12 +191,13 @@ class PatchCacheSourceTests(unittest.TestCase):
         no_kv = _make_cache_source(include_kv_host_offset=False)
         with self.assertRaises(SystemExit) as ctx:
             MOD.patch_cache_source(no_kv, "cache.py")
-        self.assertIn("_KV_HOST_OFFSET", str(ctx.exception))
+        self.assertIn("BatchKVCache host offset mirror", str(ctx.exception))
         self.assertIn("patch-mlx-lm-kv-host-offset.py", str(ctx.exception))
 
         no_rotkv = (
             "import os\n"
-            '_KV_HOST_OFFSET = os.environ.get("MLX_OMARCHY_KV_HOST_OFFSET", "1") != "0"\n'
+            "def _set_offset(self, device, host):\n"
+            "    pass\n"
             "class BatchRotatingKVCache(_BaseCache):\n"
             "    pass\n"
         )
@@ -184,7 +208,7 @@ class PatchCacheSourceTests(unittest.TestCase):
 
     def test_missing_duplicate_indented_class_and_syntax_refusals(self):
         no_class = (
-            "_KV_HOST_OFFSET = True\n"
+            "def _set_offset(self, device, host):\n    pass\n"
             "def _rotkv_host_list(x): return list(x)\n"
             "class Other:\n    pass\n"
         )
@@ -201,7 +225,7 @@ class PatchCacheSourceTests(unittest.TestCase):
         self.assertIn("ambiguous BatchRotatingKVCache", str(ctx2.exception))
 
         indented_class = (
-            "_KV_HOST_OFFSET = True\n"
+            "def _set_offset(self, device, host):\n    pass\n"
             "def _rotkv_host_list(x): return list(x)\n"
             "def wrap():\n"
             "    class BatchRotatingKVCache(_BaseCache):\n"
@@ -212,7 +236,7 @@ class PatchCacheSourceTests(unittest.TestCase):
         self.assertIn("unrecognized BatchRotatingKVCache in ", str(ctx3.exception))
 
         commented_class = (
-            "_KV_HOST_OFFSET = True\n"
+            "def _set_offset(self, device, host):\n    pass\n"
             "def _rotkv_host_list(x): return list(x)\n"
             "# class BatchRotatingKVCache(_BaseCache):\n"
         )
@@ -221,7 +245,7 @@ class PatchCacheSourceTests(unittest.TestCase):
         self.assertIn("unrecognized BatchRotatingKVCache in ", str(ctx_c.exception))
 
         bad_syntax = (
-            "_KV_HOST_OFFSET = True\n"
+            "def _set_offset(self, device, host):\n    pass\n"
             "def _rotkv_host_list(x): return list(x)\n"
             "def broken(:\n"
         )

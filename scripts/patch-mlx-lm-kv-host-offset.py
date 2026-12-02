@@ -17,8 +17,8 @@ gate reads directly. offset becomes a property whose setter clears the mirror,
 so any assignment from outside the class (oMLX copies, state restores) keeps
 the assigned array and the old behavior.
 
-On by default (read once at import; MLX_OMARCHY_KV_HOST_OFFSET=0 keeps the lazy
-device offset). 16-inch M1 Max 2026-10-07: BatchGenerator B=1 13.56 -> 11.84 ms/token; with
+Always on: offset is stored as the host-built array (the same int32 values as
+the mirror list). 16-inch M1 Max 2026-10-07: BatchGenerator B=1 13.56 -> 11.84 ms/token; with
 fused RoPE vector offsets oMLX c4 70.0 -> 84.9 tok/s, c1 unchanged (A/A cell).
 Apply after patch-mlx-lm-kv-maskless.py.
 Usage: python3 patch-mlx-lm-kv-host-offset.py /path/to/venv
@@ -32,16 +32,33 @@ import secrets
 import stat
 import sys
 
-MARKER = "MLX_OMARCHY_KV_HOST_OFFSET"
+MARKER = "_shift_offset"
 MAX_SOURCE_BYTES = 16 * 1024 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
 _TMP_ATTEMPTS = 32
 
 FLAG_OLD = '_KV_MASKLESS_UNPADDED = os.environ.get("MLX_OMARCHY_KV_MASKLESS", "1") != "0"\n'
-FLAG_NEW = FLAG_OLD + '_KV_HOST_OFFSET = os.environ.get("MLX_OMARCHY_KV_HOST_OFFSET", "1") != "0"\n'
-OPT_IN_FLAG = '_KV_HOST_OFFSET = os.environ.get("MLX_OMARCHY_KV_HOST_OFFSET", "0") == "1"\n'
-_DEFAULT_ON_FLAG = FLAG_NEW[len(FLAG_OLD) :]
 _CLASS_HEADER = "class BatchKVCache(_BaseCache):\n"
+
+# Venvs patched by earlier releases carry the mirror behind a flag line in one
+# of two shapes; the upgrade deletes the line and stores unconditionally.
+_FLAG_DEFAULT_ON = '_KV_HOST_OFFSET = os.environ.get("MLX_OMARCHY_KV_HOST_OFFSET", "1") != "0"\n'
+_FLAG_OPT_IN = '_KV_HOST_OFFSET = os.environ.get("MLX_OMARCHY_KV_HOST_OFFSET", "0") == "1"\n'
+_STORE_OLD = "        self._offset = mx.array(host) if host is not None and _KV_HOST_OFFSET else device\n"
+_STORE_NEW = "        self._offset = mx.array(host) if host is not None else device\n"
+_COMMENT_OPT_IN = """    # offset_list mirrors offset on the host. With MLX_OMARCHY_KV_HOST_OFFSET=1
+    # in-class updates store mx.array(offset_list), which the RoPE gate reads
+    # without a host join. An outside assignment clears the mirror.
+"""
+_COMMENT_OLD = """    # offset_list mirrors offset on the host; in-class updates store
+    # mx.array(offset_list) (MLX_OMARCHY_KV_HOST_OFFSET=0: the lazy device
+    # array), which the RoPE gate reads without a host join. An outside
+    # assignment clears the mirror.
+"""
+_COMMENT_NEW = """    # offset_list mirrors offset on the host; in-class updates store
+    # mx.array(offset_list), which the RoPE gate reads without a host join.
+    # An outside assignment clears the mirror.
+"""
 
 PROP_OLD = """    @left_padding.setter
     def left_padding(self, value):
@@ -50,9 +67,8 @@ PROP_OLD = """    @left_padding.setter
 """
 PROP_NEW = PROP_OLD + """
     # offset_list mirrors offset on the host; in-class updates store
-    # mx.array(offset_list) (MLX_OMARCHY_KV_HOST_OFFSET=0: the lazy device
-    # array), which the RoPE gate reads without a host join. An outside
-    # assignment clears the mirror.
+    # mx.array(offset_list), which the RoPE gate reads without a host join.
+    # An outside assignment clears the mirror.
     @property
     def offset(self):
         return self._offset
@@ -63,7 +79,7 @@ PROP_NEW = PROP_OLD + """
         self.offset_list = None
 
     def _set_offset(self, device, host):
-        self._offset = mx.array(host) if host is not None and _KV_HOST_OFFSET else device
+        self._offset = mx.array(host) if host is not None else device
         self.offset_list = host
 
     def _shift_offset(self, device, delta):
@@ -569,24 +585,36 @@ def _write_text_atomic_at(
 
 
 def patch_cache_source(text: str, path: str) -> tuple[str, str | None]:
+    flag = None
+    for candidate in (_FLAG_DEFAULT_ON, _FLAG_OPT_IN):
+        if candidate in text:
+            flag = candidate
+            break
+    if flag is not None:
+        # Trees patched by earlier releases carry the mirror behind the flag
+        # line; delete it and make the store unconditional.
+        flag_pos = text.find(flag)
+        if text.count(flag) != 1 or (flag_pos > 0 and text[flag_pos - 1] != "\n"):
+            raise SystemExit(f"unrecognized kv-host-offset flag line in {path}")
+        if text.count(_STORE_OLD) != 1:
+            raise SystemExit(f"unrecognized patched BatchKVCache store in {path}")
+        upgraded = text.replace(flag, "", 1)
+        upgraded = upgraded.replace(_STORE_OLD, _STORE_NEW, 1)
+        # Either historical comment shape must go: both name the deleted
+        # variable (the opt-in-era one, and the one the in-place default-on
+        # upgrade of 1a80bc79e introduced alongside it).
+        for shape in (_COMMENT_OPT_IN, _COMMENT_OLD):
+            if upgraded.count(shape) == 1:
+                upgraded = upgraded.replace(shape, _COMMENT_NEW, 1)
+                break
+        try:
+            ast.parse(upgraded)
+        except SyntaxError as exc:
+            raise SystemExit(
+                f"{path}: upgraded output failed syntax check: {exc}"
+            ) from exc
+        return "upgraded", upgraded
     if MARKER in text:
-        # Trees patched while the switch was opt-in carry the old flag line.
-        if OPT_IN_FLAG in text:
-            opt_pos = text.find(OPT_IN_FLAG)
-            if text.count(OPT_IN_FLAG) != 1 or (
-                opt_pos > 0 and text[opt_pos - 1] != "\n"
-            ):
-                raise SystemExit(
-                    f"unrecognized opt-in kv-host-offset flag line in {path}"
-                )
-            upgraded = text.replace(OPT_IN_FLAG, _DEFAULT_ON_FLAG, 1)
-            try:
-                ast.parse(upgraded)
-            except SyntaxError as exc:
-                raise SystemExit(
-                    f"{path}: upgraded output failed syntax check: {exc}"
-                ) from exc
-            return "upgraded", upgraded
         return "already_patched", None
 
     if "MLX_OMARCHY_KV_MASKLESS" not in text:
@@ -601,7 +629,7 @@ def patch_cache_source(text: str, path: str) -> tuple[str, str | None]:
     except SyntaxError as exc:
         raise SystemExit(f"{path}: invalid Python syntax: {exc}") from exc
 
-    patched = text.replace(FLAG_OLD, FLAG_NEW, 1)
+    patched = text
     class_count = patched.count(_CLASS_HEADER)
     if class_count == 0:
         raise SystemExit("BatchKVCache not found in " + path)
@@ -651,7 +679,7 @@ def main(argv: list[str] | None = None) -> int:
         assert updated is not None
         _write_text_atomic_at(models_fd, "cache.py", updated, display_path=q)
         if status == "upgraded":
-            print("upgraded to default on:", q)
+            print("upgraded (unconditional):", q)
         else:
             print("patched:", q)
         return 0

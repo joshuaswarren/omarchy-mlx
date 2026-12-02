@@ -1,13 +1,13 @@
 # Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 # SPDX-License-Identifier: MIT
-"""Host tests for the opt-in stamp-aware cache verify on `transcribe`.
+"""Host tests for the stamp-aware cache verify on `transcribe`.
 
 `download` / `verify` keep the strict re-hash contract: presence, size
-or prior stamps are never trusted. `transcribe` may opt in to a
-sidecar-stamp short-circuit via ``MLX_OMARCHY_PK_TRUST_CACHE=1``; the
-stamp must agree with the lock AND the on-disk file size, and any
-disagreement falls through to a real hash so a corrupted cache is
-refused with the same message `verify_cache` would have produced.
+or prior stamps are never trusted. `transcribe` short-circuits the
+sweep with the sidecar stamps; the stamp must agree with the lock AND
+the on-disk file size, and any disagreement falls through to a real
+hash so a corrupted cache is refused with the same message
+`verify_cache` would have produced.
 """
 
 import json
@@ -15,6 +15,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -142,51 +143,43 @@ class TrustCacheTest(unittest.TestCase):
         # Replacing alpha (any size) bumps alpha's mtime past the
         # sidecar; trust must refuse without re-hashing the bytes.
         record_stamps(self.cache, self.lock)
+        # Filesystem mtime granularity can swallow a same-tick write;
+        # wait so the rewrite is strictly newer than the sidecar.
+        time.sleep(0.05)
         (self.cache / "alpha.bin").write_bytes(b"12345678901")
         ok, mismatches = trust_cache(self.cache, self.lock)
         self.assertFalse(ok)
         self.assertTrue(any("newer-than-stamp" in m for m in mismatches),
                         mismatches)
 
-    def test_verify_cache_with_stamp_off_is_strict(self):
-        # Without trust_stamp the wrapper is a straight verify_cache;
-        # the stamps are ignored.
-        ok, mismatches = verify_cache_with_stamp(
-            self.cache, self.lock, trust_stamp=False,
-        )
-        self.assertTrue(ok, mismatches)
-
-    def test_verify_cache_with_stamp_on_passes_without_hash(self):
+    def test_verify_cache_with_stamp_passes_without_hash(self):
         record_stamps(self.cache, self.lock)
-        ok, mismatches = verify_cache_with_stamp(
-            self.cache, self.lock, trust_stamp=True,
-        )
+        ok, mismatches = verify_cache_with_stamp(self.cache, self.lock)
         self.assertTrue(ok, mismatches)
 
     def test_verify_cache_with_stamp_on_falls_through_on_drift(self):
         record_stamps(self.cache, self.lock)
+        # Filesystem mtime granularity can swallow a same-tick write;
+        # wait so the rewrite is strictly newer than the sidecar.
+        time.sleep(0.05)
         # Replace alpha with a same-name, same-size file of different
         # bytes — the verified-hashes sidecar still records the old
         # SHA, so the fall-through hits verify_cache which re-hashes and
         # refuses.
         (self.cache / "alpha.bin").write_bytes(b"12345678901")
-        ok, mismatches = verify_cache_with_stamp(
-            self.cache, self.lock, trust_stamp=True,
-        )
+        ok, mismatches = verify_cache_with_stamp(self.cache, self.lock)
         self.assertFalse(ok)
         self.assertTrue(any("sha256-mismatch" in m for m in mismatches),
                         mismatches)
 
     def test_verify_cache_with_stamp_refreshes_stamps_after_fallthrough(self):
-        # Force a fall-through: drop all stamps, ask for trust_stamp.
+        # Force a fall-through: drop all stamps.
         # The wrapper re-hashes via verify_cache, succeeds, and leaves
         # fresh verified-hashes / manifest-stamp / sha256sums behind.
         (self.cache / CACHE_STAMP_NAME).unlink(missing_ok=True)
         (self.cache / CACHE_HASHES_NAME).unlink(missing_ok=True)
         (self.cache / CACHE_VERIFIED_NAME).unlink(missing_ok=True)
-        ok, mismatches = verify_cache_with_stamp(
-            self.cache, self.lock, trust_stamp=True,
-        )
+        ok, mismatches = verify_cache_with_stamp(self.cache, self.lock)
         self.assertTrue(ok, mismatches)
         self.assertTrue((self.cache / CACHE_STAMP_NAME).is_file())
         self.assertTrue((self.cache / CACHE_HASHES_NAME).is_file())

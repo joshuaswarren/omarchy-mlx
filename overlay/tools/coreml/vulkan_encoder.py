@@ -514,7 +514,7 @@ class AneIsland:
         ).strip().lower() not in ("1", "true", "yes", "on")
         self.session_reused = False
         # "daemon" when the session attached to a resident daemon
-        # (MLX_OMARCHY_PK_KEEP_WORKER), "private" for a worker spawned
+        # (MLX_OMARCHY_ANE_SOCK), "private" for a worker spawned
         # by this process; None until the first submit opens a session.
         self.session_transport = None
         self.session_open_ns = 0
@@ -637,9 +637,9 @@ class AneIsland:
             self._session_shared = True
             self.session_reused = session is not None
         if session is None:
-            # With MLX_OMARCHY_PK_KEEP_WORKER=1 and MLX_OMARCHY_ANE_SOCK
-            # set, start() attaches to the resident daemon and falls back
-            # to a private worker on any connect failure.
+            # With MLX_OMARCHY_ANE_SOCK set, start() attaches to the
+            # resident daemon and falls back to a private worker on any
+            # connect failure.
             session = ResidentAneWorker(
                 worker=Path(self.worker),
                 libane=Path(self.libane),

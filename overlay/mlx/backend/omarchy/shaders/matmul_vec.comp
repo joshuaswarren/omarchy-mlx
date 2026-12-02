@@ -28,7 +28,14 @@ uint16_t bf16_store(float value) {
 #define STORE_VALUE(f) STORAGE_TYPE(f)
 #endif
 
+#ifdef USE_BF16
+#ifndef MATMUL_VEC_SLOTS
+#define MATMUL_VEC_SLOTS 1
+#endif
+layout(local_size_x = 32 * MATMUL_VEC_SLOTS) in;
+#else
 layout(local_size_x = 32) in;
+#endif
 
 #ifdef USE_BF16
 layout(set = 0, binding = 0, std430) readonly buffer InputA {
@@ -104,8 +111,10 @@ void main() {
   uint b_base = params.rhs_offset + b_batch;
   uint row_groups = params.matrix_n / 4u;
   uint lane_k = gl_SubgroupInvocationID * 4u;
-  for (uint row_group = gl_WorkGroupID.x; row_group < row_groups;
-       row_group += gl_NumWorkGroups.x) {
+  uint start_rg = gl_WorkGroupID.x * uint(MATMUL_VEC_SLOTS) + gl_SubgroupID;
+  uint stride_rg = gl_NumWorkGroups.x * uint(MATMUL_VEC_SLOTS);
+  for (uint row_group = start_rg; row_group < row_groups;
+       row_group += stride_rg) {
     uint row = row_group * 4u;
     precise float accumulator0 = 0.0;
     precise float accumulator1 = 0.0;

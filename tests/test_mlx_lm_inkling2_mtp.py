@@ -622,3 +622,59 @@ def test_mtp_fused_conv_multi_round_rewind_identical_to_greedy(monkeypatch):
     assert reject_rounds >= 3
     assert from_draft >= 3
     assert toks == greedy
+
+
+def test_mtp_draft_length_policy():
+    """The per-round draft length grows on accepted text and shrinks on rejected text."""
+    from mlx_lm.models.inkling2.mtp import _DraftLength
+
+    easy = _DraftLength(7)
+    for _ in range(40):
+        k = easy.choose(7)
+        easy.update(k, k)
+    assert easy.choose(7) == 7
+    assert easy.choose(3) == 3
+
+    hard = _DraftLength(7)
+    for _ in range(40):
+        hard.update(hard.choose(7), 0)
+    assert hard.choose(7) == 1
+
+    # One accepted then a reject every round: drafting past the reject only costs.
+    half = _DraftLength(7)
+    for _ in range(40):
+        k = half.choose(7)
+        half.update(k, min(k, 1))
+    assert half.choose(7) <= 2
+
+
+def test_mtp_adaptive_draft_length_identity_and_kill_switch(monkeypatch):
+    """Default-on adaptive draft length changes the draft size, never the tokens;
+    MLX_OMARCHY_MTP_ADAPT=0 drafts the full gamma every round."""
+    from mlx_lm.models.inkling2 import mtp as mtp_mod
+
+    model, args = _micro_model()
+    mtp = _attach_micro_mtp(model, args)
+    greedy = _greedy_ids(model, MAX_TOKENS)
+    sizes = []
+    real = mtp_mod.Inkling2MTP.draft_tokens
+
+    def spy(self, anchor, anchor_pos, min_p=None, num_draft=None):
+        out = real(self, anchor, anchor_pos, min_p, num_draft)
+        assert isinstance(out, mx.array) and out.dtype == mx.uint32
+        sizes.append(out.size)
+        return out
+
+    monkeypatch.setattr(mtp_mod.Inkling2MTP, "draft_tokens", spy)
+    toks, _ = _mtp_ids(model, MAX_TOKENS)
+    assert toks == greedy
+    adaptive_sizes = list(sizes)
+    # first round already drafts fewer than gamma with tokens to spare
+    assert adaptive_sizes[0] < mtp.gamma, adaptive_sizes
+
+    sizes.clear()
+    monkeypatch.setenv("MLX_OMARCHY_MTP_ADAPT", "0")
+    toks, _ = _mtp_ids(model, MAX_TOKENS)
+    assert toks == greedy
+    # fixed gamma, shortened only by the tokens left at the end
+    assert sizes[0] == mtp.gamma and sizes == sorted(sizes, reverse=True), sizes
