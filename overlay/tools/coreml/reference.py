@@ -477,30 +477,24 @@ def trust_cache(
 def verify_cache_with_stamp(
     cache_dir: Path,
     lock: ReferenceLock,
-    *,
-    trust_stamp: bool,
 ) -> tuple[bool, list[str]]:
-    """``verify_cache`` unless ``trust_stamp`` lets the sidecar win.
+    """Stamp-fast cache verify with a full-hash fallthrough.
 
-    When ``trust_stamp`` is True and :func:`trust_cache` validates every
-    locked file from the verified-hashes sidecar's mtime and recorded
-    hash, the full SHA-256 sweep is skipped. A trust failure (missing
-    stamp, size mismatch, mtime drift, recorded-vs-lock hash drift) falls
-    through to :func:`verify_cache` and refreshes the sidecar so a
-    later stamp-only run can take it. With ``trust_stamp`` False the
-    call is a straight ``verify_cache`` and stamps are ignored — same
-    behavior as before this wrapper existed.
+    When :func:`trust_cache` validates every locked file from the
+    verified-hashes sidecar's mtime and recorded hash, the full
+    SHA-256 sweep is skipped. A trust failure (missing stamp, size
+    mismatch, mtime drift, recorded-vs-lock hash drift) falls through
+    to :func:`verify_cache` and refreshes the sidecar so the next run
+    can take the stamp path again.
     """
-    if trust_stamp:
-        ok, mismatches = trust_cache(cache_dir, lock)
-        if ok:
-            return True, []
-        ok, mismatches = verify_cache(cache_dir, lock)
-        if ok:
-            record_verified_hashes(cache_dir, lock)
-            record_stamps(cache_dir, lock)
-        return ok, mismatches
-    return verify_cache(cache_dir, lock)
+    ok, mismatches = trust_cache(cache_dir, lock)
+    if ok:
+        return True, []
+    ok, mismatches = verify_cache(cache_dir, lock)
+    if ok:
+        record_verified_hashes(cache_dir, lock)
+        record_stamps(cache_dir, lock)
+    return ok, mismatches
 
 
 def record_verified_hashes(
