@@ -1971,10 +1971,11 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
     }
   }
 
-  // 3. inkling_moe_router coalesced Sg32 (T=1, T=4, E=256, non-multiple-of-32 D=100)
+  // 3. inkling_moe_router coalesced Sg32 (T=1, T=4, E=256, non-multiple-of-32 D=100;
+  //    E=42/D=600 covers a partial last scores workgroup and the chunk tail)
   {
     struct RC { int T, E, D, K; };
-    for (const auto& rc : std::vector<RC>{{1, 128, 2304, 8}, {4, 128, 2304, 8}, {1, 256, 512, 8}, {2, 17, 100, 4}}) {
+    for (const auto& rc : std::vector<RC>{{1, 128, 2304, 8}, {4, 128, 2304, 8}, {1, 256, 512, 8}, {2, 17, 100, 4}, {3, 42, 600, 6}}) {
       array x = make_arr({1, rc.T, rc.D}, bfloat16, 0.35f);
       array w = make_arr({rc.E, rc.D}, float32, 0.1f);
       array b = make_arr({rc.E}, float32, 0.25f);
