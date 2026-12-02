@@ -648,6 +648,17 @@ AneSealedFile sealed_file_at(int directory_fd, const std::string& name) {
   return AneSealedFile(snapshot.release(), digest);
 }
 
+// The driver identity in every digest key (R99/1128 review): a sealed or
+// hashed program is only known-good for the driver that sealed it, so a
+// kernel or driver update invalidates every cached entry at once.
+std::string driver_identity() {
+    utsname system{};
+    if (::uname(&system) != 0) {
+        return "uname-unavailable";
+    }
+    return std::string(system.release);
+}
+
 struct DigestCacheKey {
   std::string path;
   uint64_t dev;
@@ -1555,17 +1566,6 @@ void store_digest_cache_disk(
     return;
   }
   output << serialized_key << ' ' << digest << '\n';
-}
-
-// The driver identity in every digest key (R99/1128 review): a sealed or
-// hashed program is only known-good for the driver that sealed it, so a
-// kernel or driver update invalidates every cached entry at once.
-std::string driver_identity() {
-    utsname system{};
-    if (::uname(&system) != 0) {
-        return "uname-unavailable";
-    }
-    return std::string(system.release);
 }
 
 // Identity key for a currently-open file: path plus the stat tuple the
