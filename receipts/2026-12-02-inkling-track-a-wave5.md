@@ -27,7 +27,15 @@ Eliminates redundant copies, sorts, and transposes in `Inkling-2-Mini-4bit` MTP 
   - `libmlx.so` SHA-256: `6f02d3e0b841732994dfd606170356dc47f0e5c995617ec40c72b6c47bbe9c3c`
 
 ## Timing and Thermal Procedure
-- Matched single-venv `A1 -> B1 -> B2 -> A2` ABBA in fresh Python 3.14 processes across 3 prompts (`chat`, `code`, `eng`), plain decode + MTP `g=4` (`L=5`), `g=5` (`L=6`), `g=7` (`L=8`), `64` greedy tokens per arm with strict `sha16` token-identity assertion (`ident=True`, `64/64` exact vs plain decode across all 4 arms).
+- **Execution order & isolation**: Matched single-venv `A1 -> B1 -> B2 -> A2` ABBA in fresh Python 3.14 processes on a single-tenant GPU (no concurrent GPU jobs, stock kernel/firmware thermal and fan management with no manual clock or fan overrides). Across 3 prompts (`chat`, `code`, `eng`), each arm runs plain decode plus MTP `g=4` (`L=5`), `g=5` (`L=6`), `g=7` (`L=8`), `64` greedy tokens per arm with strict `sha16` token-identity assertion (`ident=True`, `64/64` exact vs plain decode across all 4 arms).
+- **Warm-up & memory hygiene**: Every fresh process loads weights, attaches MTP, runs `mx.synchronize()`, and executes an untimed 16-token warmup forward (`eng` prompt prefix, `w_pids[:16]`, argmax + `mx.synchronize()`), then frees the warmup cache and calls `mx.clear_cache()`. Between prompts/workloads, each arm runs `gc.collect()` and `mx.clear_cache()`.
+- **Per-machine pacing & cooldown**:
+  - **Apple M1 Max (`G13C`)**: Back-to-back arms `A1` (`06:17:19Z`), `B1` (`06:18:34Z`), `B2` (`06:19:47Z`), `A2` (`06:20:59Z`), `~73 s`/arm, no inter-arm cooldown sleep (`~4.9 min` total ABBA window).
+  - **Apple M5 Max (`G17C`)**: Two untimed dry-run passes (`dry_A`, `dry_B`) immediately preceded back-to-back arms `A1` (`03:43:23Z`), `B1` (`03:45:22Z`), `B2` (`03:47:20Z`), `A2` (`03:49:18Z`), `~118 s`/arm, no inter-arm cooldown sleep (`~7.9 min` total ABBA window).
+- **Thermal-drift control & measured stability**: Symmetric `A1 -> B1 -> B2 -> A2` bracketing cancels linear thermal drift across the window, and per-arm repeatability confirms thermally steady execution on both machines:
+  - **Apple M1 Max (`G13C`)**: max `|A1 - A2| / mean` = `0.36%` verify / `0.61%` decode; max `|B1 - B2| / mean` = `0.16%` verify / `0.43%` decode.
+  - **Apple M5 Max (`G17C`)**: max `|A1 - A2| / mean` = `0.46%` verify / `1.46%` decode; max `|B1 - B2| / mean` = `0.36%` verify / `0.59%` decode.
+- **Timing method**: All phase timings use `time.perf_counter()` bracketed by `mx.synchronize()` around prefill, decode steps, draft, verify, and rewind. Reported verify latencies are per-arm medians (`verify_ms_med`) averaged across `A = (A1 + A2) / 2` and `B = (B1 + B2) / 2`.
 - Exact commands:
   ```bash
   PYTHONPATH="$PP_A" python bench_wave5_full.py --arm A1_main --mtp-weights mtp.safetensors --out out/ab_A1.json
