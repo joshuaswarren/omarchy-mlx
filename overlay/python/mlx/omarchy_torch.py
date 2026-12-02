@@ -18,6 +18,7 @@ import logging
 import math
 import operator
 import os
+import re
 
 import numpy as np
 import torch
@@ -580,6 +581,299 @@ def _conv_nd(a, w, b, stride, padding, dilation, groups, nd,
     if b is not None:
         y = y + _mx(b).reshape((1,) * (nd + 1) + (-1,))
     return y.transpose(0, nd + 1, *range(1, nd + 1))
+
+def _householder_q(g, tau):
+    # LAPACK reflector form: g's column i below the diagonal holds v_i's
+    # tail (v_i[i]=1 implicit), Q = H_1 H_2 ... H_k, H_i = I - tau_i v_i
+    # v_i^T. Returns the full m x m Q built by applying H_k ... H_1 to I.
+    g, tau = _mx(g), _mx(tau)
+    if g.ndim > 2:
+        flat = g.reshape(-1, *g.shape[-2:])
+        tf = tau.reshape(-1, tau.shape[-1])
+        out = [_householder_q(flat[i], tf[i]) for i in range(flat.shape[0])]
+        return mx.stack(out).reshape(*g.shape[:-2], *out[0].shape)
+    m, n = g.shape
+    Q = mx.eye(m, dtype=g.dtype)
+    for i in range(min(int(tau.shape[0]), n) - 1, -1, -1):
+        v = mx.concatenate(
+            [mx.zeros((i,), g.dtype), mx.array([1.0], g.dtype),
+             g[i + 1:, i]])
+        Q = Q - tau[i] * mx.expand_dims(v, 1) @ mx.expand_dims(v @ Q, 0)
+    return Q
+
+
+def _orgqr(a, tau):
+    # aten.orgqr / linalg_householder_product: first min(m,n) cols of Q.
+    g = _mx(a)
+    m, n = g.shape[-2], g.shape[-1]
+    if m < n:
+        return _raise("orgqr m<n")
+    Q = _householder_q(g, tau)
+    return Q[..., :min(m, n)]
+
+
+def _ormqr(a, tau, other, left=True, transpose=False):
+    # aten.ormqr: apply the full m x m Householder Q (or Q^T) to `other`.
+    g, B = _mx(a), _mx(other)
+    if g.ndim > 2 or B.ndim > 2:
+        # batch-flatten: each (n,c) plane pairs g[b] with B[b]
+        fb = B.reshape(-1, *B.shape[-2:]) if B.ndim > 2 else B[None]
+        fg = g.reshape(-1, *g.shape[-2:]) if g.ndim > 2 else g[None]
+        ft = _mx(tau).reshape(-1, _mx(tau).shape[-1]) \
+            if _mx(tau).ndim > 1 else _mx(tau)[None]
+        out = [_ormqr(fg[i], ft[i], fb[i], left, transpose)
+               for i in range(fb.shape[0])]
+        return mx.stack(out).reshape(B.shape)
+    Q = _householder_q(g, tau)
+    if transpose:
+        Q = Q.mT
+    return (Q @ B) if left else (B @ Q)
+
+
+def _lu_unpack(LU, pivots):
+    # aten.lu_unpack: packed (unit-L below diag, U on/above) + 1-based
+    # sequential LAPACK pivots -> (P, L, U) with P L U = A.
+    LU = _mx(LU)
+    m, n = LU.shape[-2], LU.shape[-1]
+    k = min(m, n)
+    piv = np.asarray(_mx(pivots)).reshape(-1, k)
+    L = mx.tril(LU[..., :k], k=-1) + mx.eye(m, k, dtype=LU.dtype)
+    U = mx.triu(LU[..., :k, :])
+    Ps = []
+    for q in range(piv.shape[0]):
+        P = np.eye(m)
+        for i in range(k - 1, -1, -1):
+            pi = int(piv[q, i]) - 1
+            P[[i, pi]] = P[[pi, i]]
+        Ps.append(P)
+    P = np.stack(Ps).reshape(LU.shape[:-2] + (m, m))
+    return mx.array(P, dtype=LU.dtype), L, U
+
+
+def _apply_pivots(b, piv, reverse=False):
+    # Apply sequential 1-based LAPACK row swaps to b's last-2-d rows;
+    # reverse walks them back-to-front (inverse permutation).
+    bp = np.asarray(_mx(b)).copy()
+    rng = range(len(piv) - 1, -1, -1) if reverse else range(len(piv))
+    for i in rng:
+        pi = int(piv[i]) - 1
+        bp[[i, pi]] = bp[[pi, i]]
+    return mx.array(bp)
+
+
+def _lu_solve_impl(LU, piv, B, adjoint=False):
+    # A = P L U (pivots 1-based, sequential swaps); solves A X = B, or
+    # A^T X = B when adjoint — forward through the factor order.
+    LU, B, piv = _mx(LU), _mx(B), _mx(piv)
+    if LU.ndim > 2 or B.ndim > 2:
+        fb = B.reshape(-1, *B.shape[-2:])
+        fl = LU.reshape(-1, *LU.shape[-2:])
+        fp = piv.reshape(-1, piv.shape[-1])
+        out = [_lu_solve_impl(fl[i], fp[i], fb[i], adjoint)
+               for i in range(fb.shape[0])]
+        return mx.stack(out).reshape(B.shape)
+    L = mx.tril(LU, k=-1) + mx.eye(LU.shape[-2], dtype=LU.dtype)
+    U = mx.triu(LU)
+    pn = np.asarray(piv)
+    if adjoint:
+        # A^T = U^T L^T P^T -> y = U^-T B, z = L^-T y, X = P z
+        y = mx.linalg.solve_triangular(U.mT, B, upper=False)
+        z = mx.linalg.solve_triangular(L.mT, y, upper=True)
+        return _apply_pivots(z, pn, reverse=True)
+    # P L U X = B -> b' = P^-1 B (forward swaps), y = L^-1 b', X = U^-1 y
+    Bp = _apply_pivots(B, pn)
+    y = mx.linalg.solve_triangular(L, Bp, upper=False)
+    return mx.linalg.solve_triangular(U, y, upper=True)
+
+
+def _lu_factor_ex(a, pivot=True, check_errors=False):
+    # aten _lu_with_info / linalg_lu_factor_ex: packed LU + 1-based pivots
+    # + info (index+1 of the first zero U diagonal, else 0).
+    if not pivot:
+        return _raise("lu pivot=False")
+    a = _mx(a)
+    lu_, piv = mx.linalg.lu_factor(a)
+    piv = piv.astype(mx.int32) + 1
+    diag = np.abs(np.array(mx.diagonal(lu_, axis1=-2, axis2=-1)))
+    info = mx.zeros(lu_.shape[:-2], dtype=mx.int32)
+    if a.ndim == 2:
+        z = np.flatnonzero(diag == 0)
+        if z.size:
+            info = mx.array(int(z[0]) + 1, dtype=mx.int32)
+    return lu_, piv, info
+
+
+def _triangular_solve(b, A, upper=True, transpose=False,
+                      unitriangular=False):
+    # aten.triangular_solve -> (solution, cloned A); unitriangular forces
+    # a unit diagonal. upper refers to A itself, before any transpose.
+    b, A0 = _mx(b), _mx(A)
+    A = A0
+    if unitriangular:
+        eye = mx.eye(A.shape[-2], dtype=A.dtype)
+        A = A * (1 - eye) + eye
+    if transpose:
+        A, upper = A.mT, not upper
+    sol = mx.linalg.solve_triangular(A, b, upper=upper)
+    return sol, A0
+
+
+def _cholesky_inverse(u, upper=False):
+    # aten.cholesky_inverse takes the FACTOR u (A = u u^T upper, L L^T
+    # lower), returns A^-1 — the mx cholesky_inv takes A itself, so build
+    # from tri_inv: lower -> inv(L)^T inv(L); upper -> inv(U) inv(U)^T.
+    u = _mx(u)
+    ui = mx.linalg.tri_inv(u, upper=upper)
+    return ui.mT @ ui if not upper else ui @ ui.mT
+
+
+def _cholesky_solve(b, u, upper=False):
+    # aten.cholesky_solve: solve A X = B using the factor — lower: L L^T
+    # X = B; upper: U^T U X = B.
+    b, u = _mx(b), _mx(u)
+    if upper:
+        y = mx.linalg.solve_triangular(u.mT, b, upper=False)
+        return mx.linalg.solve_triangular(u, y, upper=True)
+    y = mx.linalg.solve_triangular(u, b, upper=False)
+    return mx.linalg.solve_triangular(u.mT, y, upper=True)
+
+
+def _linalg_lstsq(a, b, rcond=None, driver=None):
+    # aten.linalg_lstsq: SVD min-norm solution. Driver controls which of
+    # the four outputs are populated: gelsd/gelss -> residuals(m>n), rank,
+    # sv; gels -> residuals only; gelsy/None -> rank scalar only.
+    a, b = _mx(a), _mx(b)
+    if driver not in (None, "gelsd", "gels", "gelss", "gelsy"):
+        return _raise("lstsq driver")
+    m, n = a.shape[-2], a.shape[-1]
+    U, S, Vt = mx.linalg.svd(a)
+    if rcond is None:
+        rcond = float(np.finfo(np.float32).eps) * max(m, n)
+    smax = float(mx.max(S).item())
+    rank_mask = S > rcond * smax
+    rank = mx.sum(rank_mask.astype(mx.int32)).astype(mx.int64)
+    Sinv = mx.where(rank_mask, 1.0 / mx.maximum(S, 1e-30), 0.0)
+    k = min(m, n)
+    sol = Vt.mT[:, :k] @ (Sinv[:, None] * (U.mT[:k] @ b))
+    want_res = driver in ("gelsd", "gels", "gelss") and m > n
+    residuals = mx.sum((b - a @ sol) ** 2, axis=-2) if want_res \
+        else mx.zeros((0,), dtype=b.dtype)
+    if driver == "gels":
+        rank = mx.zeros((0,), dtype=mx.int64)
+    sv = S if driver in ("gelsd", "gelss") \
+        else mx.zeros((0,), dtype=b.dtype)
+    return sol, residuals, rank, sv
+
+
+def _matrix_norm_ord(x, p, dims=(-2, -1)):
+    # Shared by linalg_cond and linalg_matrix_norm: ord in {fro,nuc,±1,±2,
+    # ±inf} applied across the dim pair.
+    x = _mx(x)
+    nd = x.ndim
+    d0, d1 = dims[0] % nd, dims[1] % nd
+    perm = [i for i in range(nd) if i not in (d0, d1)] + [d0, d1]
+    x = x.transpose(perm)
+    a = mx.abs(x)
+    if p in (None, 2):
+        return mx.max(mx.linalg.svd(x, compute_uv=False), axis=-1)
+    if p == -2:
+        return mx.min(mx.linalg.svd(x, compute_uv=False), axis=-1)
+    if p == "fro":
+        return mx.sqrt(mx.sum(a * a, axis=(-2, -1)))
+    if p == "nuc":
+        return mx.sum(mx.linalg.svd(x, compute_uv=False), axis=-1)
+    if p == 1:
+        return mx.max(mx.sum(a, axis=-2), axis=-1)
+    if p == -1:
+        return mx.min(mx.sum(a, axis=-2), axis=-1)
+    if p == float("inf"):
+        return mx.max(mx.sum(a, axis=-1), axis=-1)
+    if p == float("-inf"):
+        return mx.min(mx.sum(a, axis=-1), axis=-1)
+    return _raise("matrix norm ord")
+
+
+def _linalg_cond(a, p=None):
+    # aten.linalg_cond: ||A||_p * ||A^-1||_p per ord; ±2 are the
+    # largest/smallest singular-value ratio of A (equivalent form).
+    a = _mx(a)
+    if p in (None, 2, -2):
+        sv = mx.linalg.svd(a, compute_uv=False)
+        mxv, mnv = mx.max(sv, axis=-1), mx.min(sv, axis=-1)
+        return mxv / mnv if p != -2 else mnv / mxv
+    ai = mx.linalg.inv(a)
+    return _matrix_norm_ord(a, p) * _matrix_norm_ord(ai, p)
+
+
+def _norm_keepdim(v, dim, keepdim, nd):
+    # Re-insert size-1 axes at the reduced positions (torch keepdim form).
+    if keepdim:
+        ds = dim if isinstance(dim, (list, tuple)) else (dim,)
+        for d in sorted(set(d % nd for d in ds)):
+            v = mx.expand_dims(v, d)
+    return v
+
+
+def _matrix_power(a, n):
+    # aten matrix_power/linalg_matrix_power: n=0 -> I, n<0 -> inv powers.
+    a = _mx(a)
+    n = int(n)
+    if n == 0:
+        return mx.eye(a.shape[-1], dtype=a.dtype)
+    base = a if n > 0 else mx.linalg.inv(a)
+    out = mx.eye(a.shape[-1], dtype=a.dtype)
+    for _ in range(abs(n)):
+        out = out @ base
+    return out
+
+
+def _info_from_err(e):
+    # mx linalg failures carry the LAPACK info as "error code N".
+    mm = re.search(r"error code (\d+)", str(e))
+    return int(mm.group(1)) if mm else 1
+
+
+def _linalg_inv_ex(a, check_errors=False):
+    # aten.linalg_inv_ex -> (inv, info); info is the LAPACK pivot index of
+    # the first failed column — mx surfaces the same code at eval.
+    a = _mx(a)
+    try:
+        ai = mx.linalg.inv(a)
+        mx.eval(ai)
+        info = mx.zeros(a.shape[:-2], dtype=mx.int32)
+    except Exception as e:
+        ai = mx.full(a.shape, float("nan"), dtype=a.dtype)
+        info = mx.array(_info_from_err(e), dtype=mx.int32)
+    return ai, info
+
+
+def _linalg_cholesky_ex(a, upper=False, check_errors=False):
+    # aten.linalg_cholesky_ex -> (L, info). mx's cholesky does not fail on
+    # non-PSD input but leaves a non-positive diagonal where LAPACK potrf
+    # stops — info is that index + 1.
+    a = _mx(a)
+    L = mx.linalg.cholesky(a, upper=upper)
+    diag = np.array(mx.diagonal(L, axis1=-2, axis2=-1))
+    info = mx.zeros(a.shape[:-2], dtype=mx.int32)
+    if a.ndim == 2:
+        z = np.flatnonzero(~np.isfinite(diag) | (diag <= 0))
+        if z.size:
+            info = mx.array(int(z[0]) + 1, dtype=mx.int32)
+    return L, info
+
+
+def _linalg_solve_ex(a, b, left=True, check_errors=False):
+    # aten.linalg_solve_ex -> (solve(A,B), info); left=False solves X A=B.
+    a, b = _mx(a), _mx(b)
+    try:
+        sol = mx.linalg.solve(a.mT, b.mT).mT if not left \
+            else mx.linalg.solve(a, b)
+        mx.eval(sol)
+        info = mx.zeros(a.shape[:-2], dtype=mx.int32)
+    except Exception as e:
+        sol = mx.full(b.shape, float("nan"), dtype=b.dtype)
+        info = mx.array(_info_from_err(e), dtype=mx.int32)
+    return sol, info
 
 def _sort(a, dim=-1, descending=False, stable=False, **k):
     """aten.sort: values + indices along dim. stable=True is DEFERRED: mx
@@ -4760,6 +5054,39 @@ _FUNC_SPECS = {
     "linalg_eigvalsh": lambda a, UPLO="L": mx.linalg.eigvalsh(_mx(a), UPLO=UPLO),
     "linalg_eig": lambda a: mx.linalg.eig(_mx(a)),
     "linalg_eigvals": lambda a: mx.linalg.eigvals(_mx(a)),
+    # decomposition extras (PT-AL-af): Householder, LU, solves, ex-variants
+    "orgqr": _orgqr,
+    "ormqr": _ormqr,
+    "linalg_householder_product": _orgqr,
+    "_lu_with_info": _lu_factor_ex,
+    "lu_unpack": _lu_unpack,
+    "lu_solve": lambda b, LU, pivots: _lu_solve_impl(LU, pivots, b),
+    "linalg_lu_factor": lambda a, pivot=True: _lu_factor_ex(a, pivot)[:2],
+    "linalg_lu_factor_ex": _lu_factor_ex,
+    "linalg_lu_solve": lambda LU, pivots, B, left=True, adjoint=False:
+        _lu_solve_impl(LU, pivots, B, adjoint) if left else
+        _lu_solve_impl(LU, pivots, _mx(B).mT, not adjoint).mT,
+    "triangular_solve": _triangular_solve,
+    "cholesky_inverse": _cholesky_inverse,
+    "cholesky_solve": _cholesky_solve,
+    "linalg_lstsq": _linalg_lstsq,
+    "linalg_inv_ex": _linalg_inv_ex,
+    "linalg_cholesky_ex": _linalg_cholesky_ex,
+    "linalg_solve_ex": _linalg_solve_ex,
+    "linalg_svdvals": lambda a: mx.linalg.svd(_mx(a), compute_uv=False),
+    "linalg_cond": _linalg_cond,
+    "linalg_matrix_norm": lambda a, ord="fro", dim=(-2, -1), keepdim=False:
+        _norm_keepdim(_matrix_norm_ord(a, ord, dim), dim, keepdim, _mx(a).ndim),
+    "frobenius_norm": lambda a, dim=(-2, -1), keepdim=False:
+        mx.sqrt(mx.sum(_mx(a) ** 2, axis=tuple(dim), keepdims=keepdim)),
+    "nuclear_norm": lambda a, dim=(-2, -1), keepdim=False:
+        _norm_keepdim(_matrix_norm_ord(a, "nuc", dim), dim, keepdim, _mx(a).ndim),
+    "logdet": lambda a: mx.linalg.slogdet(_mx(a))[1],
+    "matrix_power": _matrix_power,
+    "linalg_matrix_power": _matrix_power,
+    "linalg_matmul": lambda a, b: mx.matmul(_mx(a), _mx(b)),
+    "linalg_multi_dot": lambda ts: __import__("functools").reduce(
+        mx.matmul, [_mx(t) for t in ts]),
     # pairwise distances used in metric learning (PT-PAIR-a)
     "cdist": lambda a, b, p=2.0, compute_mode=None: _cdist(a, b, p, compute_mode),
     "pdist": lambda a, p=2.0: _pdist(a, p),
