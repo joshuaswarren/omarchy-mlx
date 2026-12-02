@@ -6107,6 +6107,8 @@ class TestUpsampleEbagOptimizerFamily(unittest.TestCase):
             for osz, al, s in [([4, 5], False, None),
                                ([16, 18], False, None),
                                ([4, 5], True, None),
+                               ([1, 1], True, None),
+                               (None, True, [0.5, 0.5]),
                                (None, False, [0.5, 0.5])]:
                 args = (mx.array(x.numpy()), osz, al) + \
                     (() if s is None else (s,))
@@ -6177,6 +6179,20 @@ class TestUpsampleEbagOptimizerFamily(unittest.TestCase):
             mx.array(bs.numpy()), mx.array(mi.numpy()), 6, True, 0, None, -1)
         self.assertTrue(torch.allclose(
             torch.from_numpy(np.array(got)).to(ref.dtype), ref, atol=1e-5))
+        # mode 2 with an empty bag: its zero max_indices row gets no grad.
+        idxe = torch.tensor([0, 2, 4, 5])
+        offe = torch.tensor([0, 2, 2, 4])
+        out, o2b, bs, mi = aten._embedding_bag(
+            w, idxe, offe, False, 2, False, None, -1)
+        g = torch.randn_like(out)
+        ref = aten._embedding_bag_dense_backward(
+            g, idxe, o2b, bs, mi, 6, False, 2, None, -1)
+        got = ATEN_TABLE["_embedding_bag_dense_backward"](
+            mx.array(g.numpy()), mx.array(idxe.numpy()),
+            mx.array(o2b.numpy()), mx.array(bs.numpy()),
+            mx.array(mi.numpy()), 6, False, 2, None, -1)
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(got)).to(ref.dtype), ref, atol=1e-5))
         # sparse=True has no dense-tensor representation.
         with self.assertRaises(NotImplementedError):
             ATEN_TABLE["_embedding_bag_backward"](
@@ -6238,6 +6254,30 @@ class TestUpsampleEbagOptimizerFamily(unittest.TestCase):
                 torch.from_numpy(np.array(gp[0])).to(pa[0].dtype), pa[0], atol=1e-5))
             self.assertTrue(torch.allclose(
                 torch.from_numpy(np.array(gm[0])).to(eaa[0].dtype), eaa[0], atol=1e-5))
+            pa2 = [t.clone() for t in p]
+            eaa2 = [t.clone() for t in m]
+            eas2 = [t.clone() for t in v]
+            aten._fused_adam_(pa2, [t.clone() for t in gr], eaa2, eas2,
+                              [t.clone() for t in mv], [torch.tensor(3)],
+                              lr=0.05, beta1=0.9, beta2=0.99,
+                              weight_decay=0.02, eps=1e-6, amsgrad=ams,
+                              maximize=False,
+                              grad_scale=torch.tensor(4.0),
+                              found_inf=torch.tensor(0.0))
+            gp2, gm2, _, _ = ATEN_TABLE["_fused_adam_"](
+                [mx.array(t.numpy()) for t in p],
+                [mx.array(t.numpy()) for t in gr],
+                [mx.array(t.numpy()) for t in m],
+                [mx.array(t.numpy()) for t in v],
+                [mx.array(t.numpy()) for t in mv],
+                [mx.array(np.array(3.))],
+                lr=0.05, beta1=0.9, beta2=0.99, weight_decay=0.02,
+                eps=1e-6, amsgrad=ams, maximize=False,
+                grad_scale=mx.array(4.0), found_inf=mx.array(0.0))
+            self.assertTrue(torch.allclose(
+                torch.from_numpy(np.array(gp2[0])).to(pa2[0].dtype), pa2[0], atol=1e-5))
+            self.assertTrue(torch.allclose(
+                torch.from_numpy(np.array(gm2[0])).to(eaa2[0].dtype), eaa2[0], atol=1e-5))
             if ams:
                 self.assertTrue(torch.allclose(
                     torch.from_numpy(np.array(gmv[0])).to(mes[0].dtype), mes[0], atol=1e-5))

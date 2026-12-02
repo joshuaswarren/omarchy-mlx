@@ -6727,14 +6727,16 @@ def _aa_axis_w(n, out, mode, align, scale=None):
     # max(1, step) on downscale, taps weighted by filter((j-pos)*min(1,1/step))
     # over in-range positions only, then row-normalized (torch's aa kernel).
     # Returns idx (out, T) int32 and w (out, T) f32.
-    step = 1.0 / scale if scale and scale > 0 else \
-        ((n - 1) / (out - 1) if align and out > 1 else n / out)
+    if align:
+        step = (n - 1) / (out - 1) if out > 1 else 0.0
+    else:
+        step = 1.0 / scale if scale and scale > 0 else n / out
     # aten's aa kernel keeps half-pixel centers even under align_corners;
     # align only changes the step.
     pos = (np.arange(out) + 0.5) * step - 0.5
     rad = {"bilinear": 1.0, "bicubic": 2.0, "lanczos": 3.0}[mode]
     sup = rad * max(step, 1.0)
-    iscale = min(1.0, 1.0 / step)
+    iscale = min(1.0, 1.0 / step) if step > 0 else 1.0
     lo = np.floor(pos - sup).astype(np.int64)
     hi = np.ceil(pos + sup).astype(np.int64)
     j = np.arange(lo.min(), hi.max())              # shared tap window
@@ -6878,9 +6880,15 @@ def _ebag_dense_bwd(grad, indices, offset2bag, bag_size, maximum_indices,
     if mode == 2:
         mi = np.array(_mx(maximum_indices)).reshape(-1).astype(np.int64)
         gf = mx.reshape(g, (-1,))
+        # an empty bag reports max_indices 0 but owns no row — aten
+        # sends it no grad.
+        nbag = _mx(bag_size).reshape(-1).shape[0]
+        bs_flat = mx.repeat(
+            _mx(bag_size).reshape(-1).astype(mx.int64), D)
+        keep = mx.reshape(bs_flat != 0, (-1,)).astype(g.dtype)
         acc = mx.zeros((int(num_weights) * D,), dtype=g.dtype)
         cols = np.tile(np.arange(D), mi.shape[0] // D)
-        acc = acc.at[mx.array(mi * D + cols)].add(gf)
+        acc = acc.at[mx.array(mi * D + cols)].add(gf * keep)
         gw = mx.reshape(acc, (int(num_weights), D))
     else:
         contrib = mx.take(g, mx.array(o2b), axis=0)
@@ -6890,9 +6898,10 @@ def _ebag_dense_bwd(grad, indices, offset2bag, bag_size, maximum_indices,
         if per_sample_weights is not None:
             contrib = contrib * _mx(per_sample_weights)[:, None]
         if scale_grad_by_freq:
-            _, inv = np.unique(idx, return_inverse=True)
-            freq = np.bincount(inv)[inv]
-            contrib = contrib / mx.array(freq.astype(np.float32))[:, None]
+            cnt = mx.zeros((int(num_weights),), dtype=mx.int64).at[
+                mx.array(idx)].add(mx.ones((idx.size,), dtype=mx.int64))
+            freq = mx.take(cnt, mx.array(idx), axis=0)
+            contrib = contrib / freq.astype(contrib.dtype)[:, None]
         gw = gw.at[mx.array(idx)].add(contrib)
     if mode != 2 and 0 <= int(padding_idx) < int(num_weights):
         keep = mx.arange(int(num_weights)) != int(padding_idx)
@@ -6949,6 +6958,10 @@ def _fused_adam_common(params, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs,
                                 range(len(params))):
         p, m, v = _mx(p), _mx(m0), _mx(v0)
         g = _mx(g0)
+        if grad_scale is not None:
+            gs = _mx(grad_scale) if isinstance(
+                grad_scale, (mx.array, torch.Tensor)) else grad_scale
+            g = g / gs
         if maximize:
             g = -g
         if not adamw and weight_decay:
@@ -6983,10 +6996,18 @@ def _fused_dropout(a, p=0.5, gen=None):
 def _fe_norm(self, ord=2, dtype=None):
     # Per-tensor vector norm over the flattened tensor (0/±inf included);
     # the optional dtype casts each scalar result.
+    p = float(ord)
     outs = []
     for t in self:
-        v = mx.array(float(np.linalg.norm(np.array(_mx(t)).reshape(-1),
-                                          ord=float(ord))))
+        f = mx.abs(_mx(t)).reshape(-1).astype(mx.float32)
+        if p == 0:
+            v = mx.sum((f != 0).astype(mx.float32))
+        elif p == float("inf"):
+            v = mx.max(f)
+        elif p == float("-inf"):
+            v = mx.min(f)
+        else:
+            v = mx.power(mx.sum(mx.power(f, p)), 1.0 / p)
         outs.append(_maybe_cast(v, "foreach_norm", dtype))
     return outs
 
