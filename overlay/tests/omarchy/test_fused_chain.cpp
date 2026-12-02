@@ -2248,6 +2248,7 @@ TEST_CASE("greedy word over staged default: the part rule and overrides") {
   CHECK(omarchy::greedy_word_over_staged_part("Apple M1 (G13G B1)"));
   CHECK(omarchy::greedy_word_over_staged_part("Apple M1 Max (G13C C0)"));
   CHECK(omarchy::greedy_word_over_staged_part("Apple M6 (G18G B1)"));
+  CHECK(omarchy::greedy_word_over_staged_part("Apple M5 Max (G17C B1)"));
   CHECK(omarchy::greedy_word_over_staged_part("Apple M4 (G16G B1)"));
   CHECK_FALSE(omarchy::greedy_word_over_staged_part("Apple M4 Pro (G16S B1)"));
   CHECK_FALSE(omarchy::greedy_word_over_staged_part(""));
@@ -2260,22 +2261,26 @@ TEST_CASE("greedy word over staged default: the part rule and overrides") {
   const std::string g14c = "Apple M2 Max (G14C B1)";
   const std::string g13c = "Apple M1 Max (G13C C0)";
   const std::string g16g = "Apple M4 (G16G B1)";
+  const std::string g17c = "Apple M5 Max (G17C B1)";
   const std::string g16s = "Apple M4 Pro (G16S B1)";
   CHECK(omarchy::greedy_word_preferred(g14c));
   CHECK(omarchy::greedy_word_preferred(g13c));
   CHECK(omarchy::greedy_word_preferred(g16g));
+  CHECK(omarchy::greedy_word_preferred(g17c));
   CHECK_FALSE(omarchy::greedy_word_preferred(g16s));
 
   setenv("MLX_OMARCHY_GREEDY_WORD", "0", 1);
   CHECK_FALSE(omarchy::greedy_word_preferred(g14c));
   CHECK_FALSE(omarchy::greedy_word_preferred(g13c));
   CHECK_FALSE(omarchy::greedy_word_preferred(g16g));
+  CHECK_FALSE(omarchy::greedy_word_preferred(g17c));
   CHECK_FALSE(omarchy::greedy_word_preferred(g16s));
 
   setenv("MLX_OMARCHY_GREEDY_WORD", "1", 1);
   CHECK(omarchy::greedy_word_preferred(g14c));
   CHECK(omarchy::greedy_word_preferred(g13c));
   CHECK(omarchy::greedy_word_preferred(g16g));
+  CHECK(omarchy::greedy_word_preferred(g17c));
   CHECK(omarchy::greedy_word_preferred(g16s));
 
   if (saved) {

@@ -2381,6 +2381,7 @@ inline bool greedy_word_over_staged_part(const std::string& device_name) {
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G13C") != std::string::npos ||
       device_name.find("G16G") != std::string::npos ||
+      device_name.find("G17C") != std::string::npos ||
       device_name.find("G18G") != std::string::npos;
 }
 
