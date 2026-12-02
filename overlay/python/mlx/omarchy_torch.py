@@ -6028,6 +6028,8 @@ def _func_sym_constrain(size, min, max, dep_token):
 
 
 def _assert_scalar(self, assert_msg):
+    if not self:
+        raise AssertionError(assert_msg)
     return None
 
 

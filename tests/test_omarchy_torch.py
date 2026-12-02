@@ -6547,6 +6547,9 @@ class TestInternalAliasFamily(unittest.TestCase):
             ATEN_TABLE["_functional_sym_constrain_range"](5, 0, 10, dep)),
             np.asarray(dep)))
         self.assertIsNone(ATEN_TABLE["_assert_scalar"](3, "msg"))
+        for falsy in (0, 0.0, False):
+            with self.assertRaises(AssertionError):
+                ATEN_TABLE["_assert_scalar"](falsy, "msg")
         self.assertIsNone(ATEN_TABLE["_assert_tensor_metadata"](
             xm, size=[4, 3], dtype=torch.float32))
         with self.assertRaises(AssertionError):
