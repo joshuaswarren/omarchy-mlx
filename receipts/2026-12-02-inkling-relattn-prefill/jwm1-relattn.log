@@ -1,0 +1,17 @@
+481aacd400e7fb184f650fa15f45956632d79b8132b430fe43947b3def446ac4  cand-wheel/mlx/lib/libmlx.so
+6bc6be347fce38a3af6f12742a1c864b17101079d4580c40e55990ed99e33011  relattn_check.py
+3fe16d6d
+7.3.0-2-20261110.1-lab-ARCH
+mlx 0.32.4.dev202612021557+3f9846f93 Device(gpu, 0)
+{"L": 40, "S": 40, "window": 0, "key_start": 0, "R": 32, "strided_q": false, "rel_l2": 0.002617023652419448, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true}
+{"L": 100, "S": 130, "window": 48, "key_start": 10, "R": 64, "strided_q": true, "rel_l2": 0.002741409931331873, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true}
+{"L": 17, "S": 17, GPU-TIMEOUTS after=0 delta=0
+FOREIGN-GPU-END 2026-12-02T17:22:30Z count=0
+FOREIGN-GPU-USED count=0
+s": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true}
+{"L": 402, "S": 402, "window": 1024, "key_start": 0, "R": 1024, "strided_q": true, "rel_l2": 0.0027009742334485054, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true, "ref_ms": 17.500553999980184, "fused_ms": 19.301229999655334, "speedup": 0.9067066710407935}
+{"L": 1643, "S": 1643, "window": 1024, "key_start": 0, "R": 1024, "strided_q": true, "rel_l2": 0.002703180303797126, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true, "ref_ms": 275.6681720002234, "fused_ms": 241.02939700014758, "speedup": 1.1437118269853808}
+{"L": 1643, "S": 1643, "window": 0, "key_start": 0, "R": 1024, "strided_q": true, "rel_l2": 0.0026905019767582417, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true, "ref_ms": 274.38615600021876, "fused_ms": 276.94387399969855, "speedup": 0.9907644897049336}
+{"L": 600, "S": 2100, "window": 1024, "key_start": 0, "R": 1024, "strided_q": true, "rel_l2": 0.002669543493539095, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true, "ref_ms": 118.35251499996957, "fused_ms": 128.45315200002005, "speedup": 0.9213671533723913}
+ALL_PASS
+EXIT 0

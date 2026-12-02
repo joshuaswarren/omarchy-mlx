@@ -1,0 +1,9 @@
+ae7331840a1ac175448fcecaa7b9c823fa0fa93507594130853ea8a80f157eba  <scratch>/build-tests/tests/omarchy/omarchy_sdpa_split_tests
+== nvidia_icd.json
+[doctest] test cases:  1 |  1 passed | 0 failed | 28 skipped
+[doctest] assertions: 24 | 24 passed | 0 failed |
+[doctest] Status: SUCCESS!
+== lvp_icd.json
+[doctest] test cases: 1 | 1 passed | 0 failed | 28 skipped
+[doctest] assertions: 0 | 0 passed | 0 failed |
+[doctest] Status: SUCCESS!

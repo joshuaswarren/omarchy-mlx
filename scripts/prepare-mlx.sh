@@ -305,6 +305,10 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # the loaded bytes, not a stale word, across repeated runs.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-scalar-load-publish-test.patch"
+# Inkling-2 prefill attention with in-kernel relative bias and sinks
+# (fast::inkling_relative_attention, shaders/inkling_rel_attention_prefill_coopmat16.comp).
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-inkling-relattn.patch"
 rm -rf "$SOURCE_DIR"
 mv "$STAGING_DIR" "$SOURCE_DIR"
 trap - EXIT

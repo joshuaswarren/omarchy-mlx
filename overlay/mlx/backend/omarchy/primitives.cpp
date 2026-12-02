@@ -24792,6 +24792,123 @@ void InklingRelMask::eval_gpu(
       omarchy::ComputeKernel::InklingRelMaskBF16, bindings, params, gx, 1u, 1u);
 }
 
+namespace {
+// s_kv (32 x 128 bf16) + four subgroups x (16 x 32 f32 scores + 2 x 16 x 32 bf16 P).
+constexpr uint32_t kInklingRelAttnSharedBytes =
+    32u * 128u * 2u + 4u * (16u * 32u * 4u + 2u * 16u * 32u * 2u);
+
+// q, k and v rows are read as uvec4: element offsets and row/head strides must
+// be multiples of 8 and the head dimension contiguous.
+bool rel_attn_rows_aligned(const array& a) {
+  return a.ndim() == 4 && a.strides()[3] == 1 && a.offset() >= 0 &&
+      (a.offset() / static_cast<int64_t>(size_of(a.dtype()))) % 8 == 0 &&
+      a.strides()[1] % 8 == 0 && a.strides()[2] % 8 == 0;
+}
+} // namespace
+
+bool InklingRelativeAttention::use_fallback(Stream s) {
+#ifdef MLX_OMARCHY_BF16_DIRECT
+  if (!inkling_caps_ok(s, 6u, 128u, kInklingRelAttnSharedBytes)) {
+    return true;
+  }
+  const auto& caps = omarchy::device(s.device.index).capabilities();
+  return !(omarchy::inkling_rel_attention_default_part(caps.device_name) &&
+           caps.storage_buffer_16bit_access && caps.cooperative_matrix_bf16 &&
+           omarchy::cooperative_matrix_advertises(
+               caps.cooperative_matrix_shapes,
+               omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+           (caps.subgroup_size == 32u ||
+            caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+           (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u);
+#else
+  (void)s;
+  return true;
+#endif
+}
+
+void InklingRelativeAttention::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  array& out = outputs.at(0);
+  out.set_data(allocate_omarchy(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
+  std::array<std::optional<array>, 5> dense;
+  auto take = [&](size_t i, bool rows) -> const array& {
+    const array& in = inputs.at(i);
+    if (in.dtype() != bfloat16) {
+      omarchy::unsupported(tag + " bf16 dtype", out);
+    }
+    const bool ok = rows ? rel_attn_rows_aligned(in) : in.flags().row_contiguous;
+    if (!ok) {
+      dense[i] = materialize_batched_matrix(in, tag, out, s);
+      return *dense[i];
+    }
+    return in;
+  };
+  const array& q = take(0, true);
+  const array& k = take(1, true);
+  const array& v = take(2, true);
+  const array& rel = take(3, false);
+  const array& sinks = take(4, false);
+
+  const size_t L = static_cast<size_t>(q.shape(2));
+  const size_t S = static_cast<size_t>(k.shape(2));
+  const size_t Hq = static_cast<size_t>(q.shape(1));
+  const size_t Hkv = static_cast<size_t>(k.shape(1));
+  const size_t R = static_cast<size_t>(rel.shape(-1));
+
+  omarchy::ComputeParams params;
+  params.count = checked_u32(L * Hq, tag, out);
+  params.matrix_m = checked_u32(L, tag, out);
+  params.matrix_n = checked_u32(S, tag, out);
+  params.matrix_k = checked_u32(R, tag, out);
+  params.dims = checked_u32(Hq, tag, out);
+  params.alpha = scale_;
+  params.rhs_gap = checked_u32(Hq / Hkv, tag, out);
+  params.shape[0] = checked_u32(static_cast<size_t>(window_), tag, out);
+  params.shape[1] = checked_u32(static_cast<size_t>(key_start_), tag, out);
+  params.shape[2] = checked_item_offset(rel, rel.size(), tag, out);
+  params.shape[3] = checked_item_offset(sinks, sinks.size(), tag, out);
+  params.lhs_offset = checked_item_offset(q, q.size(), tag, out);
+  params.rhs_offset = checked_item_offset(k, k.size(), tag, out);
+  params.aux_offset = checked_item_offset(v, v.size(), tag, out);
+  params.output_offset = checked_item_offset(out, out.size(), tag, out);
+  params.q_rowstride = checked_u32(q.strides()[2], tag, out);
+  params.k_rowstride = checked_u32(k.strides()[2], tag, out);
+  params.v_rowstride = checked_u32(v.strides()[2], tag, out);
+  params.q_headstride = checked_u32(q.strides()[1], tag, out);
+  params.k_headstride = checked_u32(k.strides()[1], tag, out);
+  params.v_headstride = checked_u32(v.strides()[1], tag, out);
+
+  const auto& caps = encoder.device().capabilities();
+  const auto& hw = encoder.device().hardware_capabilities();
+  omarchy::capsim::require_backed(
+      encoder.device(),
+      caps,
+      true,
+      "InklingRelAttentionPrefillCoopmat16BF16",
+      "cooperative_matrix_bf16_16x16x16+subgroup_size==32||pin32_wg>=128",
+      hw.cooperative_matrix_bf16 &&
+          omarchy::cooperative_matrix_advertises(
+              hw.cooperative_matrix_shapes,
+              omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+          (hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 128u));
+  std::array<omarchy::ComputeBinding, 6> bindings{
+      binding(q), binding(k), binding(v), binding(rel), binding(sinks), binding(out)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::InklingRelAttentionPrefillCoopmat16BF16,
+      bindings,
+      params,
+      checked_u32((L + 15u) / 16u, tag, out),
+      checked_u32(Hkv, tag, out),
+      1u);
+}
+
 bool InklingDynShortConv::use_fallback(Stream s) {
   return !inkling_caps_ok(s, 6u, 256u, 0u);
 }

@@ -2707,3 +2707,81 @@ TEST_CASE("sdpa decode online q8 mask sinks matches float64 reference") {
     }
   }
 }
+
+TEST_CASE("inkling_relative_attention prefill matches the composed float32 reference") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::get_command_encoder(stream).device().capabilities();
+  const bool fused_capable = caps.storage_buffer_16bit_access &&
+      caps.cooperative_matrix_bf16 &&
+      omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes, omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u &&
+      split_binding_limit(stream) >= 6u;
+  const int64_t fused_kid =
+      static_cast<int64_t>(omarchy::ComputeKernel::InklingRelAttentionPrefillCoopmat16BF16);
+
+  struct Case { int Hq, Hkv, L, S, R, window, key_start; bool strided_q; };
+  const std::vector<Case> cases{
+      {24, 8, 40, 40, 32, 0, 0, false},      // causal full attention, bias past R is 0
+      {24, 8, 100, 130, 64, 48, 10, true},   // sliding window, cached prefix, first key 10
+      {8, 8, 17, 17, 1024, 0, 0, false},     // no GQA, one partial row tile, R > S
+      {6, 2, 77, 200, 16, 64, 0, true},      // window shorter than the cached prefix
+      {8, 4, 33, 33, 128, 0, 0, false},      // rep 2: two idle subgroups per workgroup
+      {16, 4, 48, 80, 256, 32, 5, true},     // rep 4: every subgroup computes
+  };
+  uint32_t seed = 11u;
+  for (const auto& c : cases) {
+    CAPTURE(c.L);
+    CAPTURE(c.S);
+    CAPTURE(c.window);
+    const int D = 128;
+    array q = c.strided_q
+        ? transpose(make_bf16(pattern(size_t(c.L) * c.Hq * D, seed++, 0.3f), {1, c.L, c.Hq, D}, stream).x,
+                    {0, 2, 1, 3}, stream)
+        : make_bf16(pattern(size_t(c.Hq) * c.L * D, seed++, 0.3f), {1, c.Hq, c.L, D}, stream).x;
+    array k = make_bf16(pattern(size_t(c.Hkv) * c.S * D, seed++, 0.3f), {1, c.Hkv, c.S, D}, stream).x;
+    array v = make_bf16(pattern(size_t(c.Hkv) * c.S * D, seed++, 1.5f), {1, c.Hkv, c.S, D}, stream).x;
+    array rel = make_bf16(pattern(size_t(c.L) * c.Hq * c.R, seed++, 2.0f), {1, c.L, c.Hq, c.R}, stream).x;
+    array sinks = make_bf16(pattern(size_t(c.L) * c.Hq, seed++, 2.0f), {1, c.L, c.Hq}, stream).x;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+    setenv("MLX_OMARCHY_INKLING_REL_ATTN", "0", 1);
+    array ref = fast::inkling_relative_attention(
+        q, k, v, rel, sinks, scale, c.window, c.key_start, stream);
+    ref.eval();
+    setenv("MLX_OMARCHY_INKLING_REL_ATTN", "1", 1);
+    array fused = fast::inkling_relative_attention(
+        q, k, v, rel, sinks, scale, c.window, c.key_start, stream);
+    fused.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const int64_t kid = omarchy::trace::counters().last_dispatched_kernel.load();
+    unsetenv("MLX_OMARCHY_INKLING_REL_ATTN");
+
+    REQUIRE(fused.shape() == Shape{1, c.L, c.Hq, D});
+    REQUIRE(ref.shape() == Shape{1, c.L, c.Hq, D});
+    CHECK_EQ(kid == fused_kid, fused_capable);
+    auto vr = flat(ref, stream);
+    auto vf = flat(fused, stream);
+    REQUIRE(vr.size() == vf.size());
+    double num = 0.0, den = 0.0, md = 0.0;
+    for (size_t i = 0; i < vr.size(); ++i) {
+      const double d = static_cast<double>(vf[i]) - vr[i];
+      num += d * d;
+      den += static_cast<double>(vr[i]) * vr[i];
+      md = std::max(md, std::fabs(d));
+    }
+    const double rel_l2 = std::sqrt(num / std::max(den, 1e-30));
+    CAPTURE(rel_l2);
+    CAPTURE(md);
+    if (fused_capable) {
+      CHECK(rel_l2 <= 5e-3);
+      CHECK(md <= 2e-2);
+    } else {
+      CHECK(md == 0.0);
+    }
+  }
+}
