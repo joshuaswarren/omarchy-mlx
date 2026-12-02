@@ -582,6 +582,7 @@ CapabilityReport collect_capabilities(
   caps.timeline_semaphore = f12.timelineSemaphore == VK_TRUE;
   caps.vulkan_memory_model = f12.vulkanMemoryModel == VK_TRUE;
   caps.shader_float16 = f12.shaderFloat16 == VK_TRUE;
+  caps.shader_int8 = f12.shaderInt8 == VK_TRUE;
   caps.shader_int16 = feats2.features.shaderInt16 == VK_TRUE;
   caps.shader_int64 = feats2.features.shaderInt64 == VK_TRUE;
   caps.storage_buffer_16bit_access = f16.storageBuffer16BitAccess == VK_TRUE;
@@ -626,6 +627,7 @@ CapabilityReport collect_capabilities(
   caps.cooperative_matrix_f32_8 = false;
   caps.cooperative_matrix_f16_8 = false;
   caps.cooperative_matrix_bf16_8 = false;
+  caps.cooperative_matrix_s8_16 = false;
   bool has_coopmat_ext = false;
 #ifdef OMARCHY_BF16_CMAT
   bool has_bf16_ext = false;
@@ -714,6 +716,10 @@ CapabilityReport collect_capabilities(
 #endif
       case VK_COMPONENT_TYPE_FLOAT32_KHR:
         return CoopmatType::Float32;
+      case VK_COMPONENT_TYPE_SINT8_KHR:
+        return CoopmatType::Sint8;
+      case VK_COMPONENT_TYPE_SINT32_KHR:
+        return CoopmatType::Sint32;
       default:
         return CoopmatType::Other;
     }
@@ -748,6 +754,16 @@ CapabilityReport collect_capabilities(
             bf16_cmat_shape = true;
           }
 #endif
+          if (p.MSize == 16 && p.NSize == 16 && p.KSize == 16 &&
+              p.AType == VK_COMPONENT_TYPE_SINT8_KHR &&
+              p.BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+              p.CType == VK_COMPONENT_TYPE_SINT32_KHR &&
+              p.ResultType == VK_COMPONENT_TYPE_SINT32_KHR &&
+              p.scope == VK_SCOPE_SUBGROUP_KHR &&
+              p.saturatingAccumulation == VK_FALSE &&
+              caps.shader_int8) {
+            caps.cooperative_matrix_s8_16 = true;
+          }
           if (p.MSize != 8 || p.NSize != 8 || p.KSize != 8 ||
               p.CType != VK_COMPONENT_TYPE_FLOAT32_KHR ||
               p.ResultType != VK_COMPONENT_TYPE_FLOAT32_KHR ||
@@ -1707,6 +1723,7 @@ Device::Device(uint32_t physical_device_index) {
   // module and the device feature chain agree.
   enabled12.vulkanMemoryModel = hw.vulkan_memory_model ? VK_TRUE : VK_FALSE;
   enabled12.shaderFloat16 = hw.shader_float16 ? VK_TRUE : VK_FALSE;
+  enabled12.shaderInt8 = hw.shader_int8 ? VK_TRUE : VK_FALSE;
   VkPhysicalDeviceVulkan13Features enabled13{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
   enabled13.subgroupSizeControl =

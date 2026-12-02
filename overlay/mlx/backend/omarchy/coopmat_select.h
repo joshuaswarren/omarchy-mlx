@@ -27,6 +27,8 @@ enum class CoopmatType : uint8_t {
   Float16,
   BFloat16,
   Float32,
+  Sint8,
+  Sint32,
   Other,
 };
 

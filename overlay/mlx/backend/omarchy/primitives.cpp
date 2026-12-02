@@ -17469,6 +17469,11 @@ bool gather_int8_coopf32_disabled() {
   return env != nullptr && env[0] == '0';
 }
 
+bool int8_nax_disabled() {
+  const char* env = omarchy::env_str("MLX_OMARCHY_INT8_NAX");
+  return env != nullptr && env[0] == '0';
+}
+
 // Symmetric-int8 matmul, shaders/int8_matmul.comp. X and W are read as
 // uint word views (4 int8 bytes per word, sign extended in-shader), so the
 // route needs no 8-bit storage capability; accumulation is exact int32 per
@@ -17591,6 +17596,28 @@ void Int8Matmul::eval_gpu(
   // raw f32 totals (flags bit1) and finishes with the epilogue kernel,
   // which applies WS/B and stores bf16(silu(gate) * value) with ONE bf16
   // rounding - the exact op sequence of the scalar swiglu kernel.
+  // Native 16x16x16 SINT8xSINT8->SINT32 cooperative-matrix route (Apple M5
+  // G17C NAX AGX3_MN_iGeMM16x16x16). Fires automatically when the device
+  // advertises the exact 16x16x16 s8s8->s32 subgroup shape; falls through to
+  // Int8MatmulF32CoopDirectOp / Int8MatmulF32FmaOp / Int8MatmulOp otherwise.
+  const bool coop_s8_16 = !fused && !int8_imad_forced() &&
+      !int8_f32fma_forced() && !int8_nax_disabled() &&
+      encoder.device().capabilities().cooperative_matrix_s8_16 &&
+      (params.matrix_k % 64u) == 0u && (params.reduce_size % 64u) == 0u &&
+      params.reduce_size >= 64u && params.reduce_size <= 131072u &&
+      params.matrix_m >= 16u && params.matrix_n >= 32u;
+  if (coop_s8_16) {
+    const uint32_t n_tiles = (params.matrix_n + 63u) / 64u;
+    const uint32_t m_tiles = (params.matrix_m + 63u) / 64u;
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::Int8MatmulS8Coop16Op,
+        bindings,
+        params,
+        std::min(n_tiles, omarchy::kMaxComputeGroupCountX),
+        std::min(m_tiles, omarchy::kMaxComputeGroupCountX),
+        1u);
+    return;
+  }
   // Zero-staging direct-int8 f32 cooperative-matrix route
   // (shaders/int8_matmul_f32coop_direct.comp): unpacks packed int8 tiles
   // straight into shared float32 memory with zero global 4x VRAM staging,
@@ -17892,13 +17919,20 @@ void GatherInt8Matmul::eval_gpu(
 
   const uint32_t n_tiles = (n + 63u) / 64u;
   const uint32_t m_tiles = (rows + 31u) / 32u;
+  const bool use_nax_s8 = !int8_nax_disabled() &&
+      encoder.device().capabilities().cooperative_matrix_s8_16 &&
+      (k_dim % 64u) == 0u && (grp % 64u) == 0u &&
+      grp >= 64u && grp <= 131072u;
   const bool use_coop = !gather_int8_coopf32_disabled() &&
       encoder.device().capabilities().cooperative_matrix_f32_8 &&
       (k_dim % 32u) == 0u && (grp % 32u) == 0u &&
       grp >= 32u && grp <= 131072u;
+  const auto g_kernel = use_nax_s8
+      ? omarchy::ComputeKernel::GatherInt8MatmulS8Coop16Op
+      : (use_coop ? omarchy::ComputeKernel::GatherInt8MatmulF32CoopOp
+                  : omarchy::ComputeKernel::GatherInt8MatmulTileOp);
   encoder.dispatch_compute(
-      use_coop ? omarchy::ComputeKernel::GatherInt8MatmulF32CoopOp
-               : omarchy::ComputeKernel::GatherInt8MatmulTileOp,
+      g_kernel,
       bindings,
       params,
       std::min(n_tiles, omarchy::kMaxComputeGroupCountX),

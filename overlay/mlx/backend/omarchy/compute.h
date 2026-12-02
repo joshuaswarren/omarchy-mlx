@@ -1620,6 +1620,10 @@ enum class ComputeKernel : uint16_t {
   Int8MatmulF32CoopDirectOp,
   GatherInt8MatmulF32CoopOp,
   GatherInt8MatmulTileOp,
+  // Native 16x16x16 SINT8xSINT8->SINT32 cooperative-matrix routes
+  // (Apple M5 G17C NAX AGX3_MN_iGeMM16x16x16).
+  Int8MatmulS8Coop16Op,
+  GatherInt8MatmulS8Coop16Op,
   Count,
 };
 
