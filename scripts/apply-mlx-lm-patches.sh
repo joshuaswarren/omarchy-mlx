@@ -94,6 +94,7 @@ SERIES_PATCHES=(
   mlx-lm-inkling2-loop.patch
   mlx-lm-inkling2-mtp.patch
   mlx-lm-inkling2-q8kv.patch
+  mlx-lm-inkling2-q8kv-routing.patch
 )
 series_already_applied() {
   local name="$1" other i=0 j
@@ -434,6 +435,12 @@ apply mlx-lm-inkling2-mtp.patch
 # RotatingQuantizedKVCache, and inkling2 Attention routing through single-dispatch
 # mx.fast.quantized_sdpa_decode on L=1 decode).
 apply mlx-lm-inkling2-q8kv.patch
+# Q8 decode routing fix (follows mlx-lm-inkling2-q8kv.patch): the q8 decode
+# route reads position_bias.shape, but the fused inkling_rel_logits_mask op
+# leaves position_bias unset, so the first q8 decode step on an omarchy build
+# raised AttributeError. The route projects relative_states itself when the
+# fused op left it unset.
+apply mlx-lm-inkling2-q8kv-routing.patch
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
 # requested adapter per request without reloading base weights, and restore the

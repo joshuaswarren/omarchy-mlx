@@ -81,12 +81,13 @@ jobs:
             tests/test_transformers_advisory.py \
             tests/test_chat_torch_free.py \
             tests/test_mlxlm_kv_presize.py \
+            tests/test_mlx_lm_inkling2_q8kv_routing.py \
             --junitxml="$RUNNER_TEMP/installer-cpu.xml"
           # pytest returns success for an all-skipped run. The speculative
           # file gates its TOY/ROUTE subprocess cases on mlx.core and
           # transformers — without them the four lookups skip silently and a
-          # faulty verify port passes CI (the #582 escape). The kv-presize
-          # cases gate on mlx.core and rebuild a pinned mlx_lm in a pristine
+          # faulty verify port passes CI (the #582 escape). The kv-presize and
+          # inkling2 q8 KV cases gate on mlx.core and rebuild a pinned mlx_lm in a pristine
           # venv; advisory and chat-torch-free gate on transformers, and the
           # chat path additionally imports jinja2 through the coordinator.
           # The advisory intentionally wants transformers WITHOUT torch —
@@ -96,8 +97,8 @@ jobs:
           import xml.etree.ElementTree as ET
 
           cases = ET.parse(sys.argv[1]).findall(".//testcase")
-          if len(cases) != 42 or any(case.find("skipped") is not None for case in cases):
-              sys.exit("Expected one host-offset, two BitLinear, sixteen speculative-lookup, two transformers-advisory, one chat-torch-free and twenty kv-presize CPU regressions")
+          if len(cases) != 44 or any(case.find("skipped") is not None for case in cases):
+              sys.exit("Expected one host-offset, two BitLinear, sixteen speculative-lookup, two transformers-advisory, one chat-torch-free, twenty kv-presize and two inkling2 q8 KV CPU regressions")
           PY
       # The rank-3 port is reshape and gather on mlx arrays. It needs no
       # Vulkan device. The installer step above leaves mlx[cpu] installed
