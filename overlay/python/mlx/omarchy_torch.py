@@ -2315,6 +2315,7 @@ _FUNC_SPECS = {
     "gt": lambda a, b: mx.greater(_mx(a), _mx(b)),
     "lt": lambda a, b: mx.less(_mx(a), _mx(b)),
     "cos": mx.cos, "sin": mx.sin, "log": mx.log, "log1p": mx.log1p,
+    "log1p_": mx.log1p,
     "expm1": mx.expm1, "expm1_": mx.expm1,
     "logaddexp": lambda a, b: mx.logaddexp(_mx(a), _mx(b)),
     "outer": mx.outer, "einsum": lambda *a: mx.einsum(*a),
