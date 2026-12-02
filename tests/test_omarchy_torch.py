@@ -2241,5 +2241,103 @@ class TestHistogramFamily(unittest.TestCase):
         self.assertTrue(torch.equal(got, ref), (got, ref))
 
 
+
+    def test_scan_order_stats_parity(self):
+        """PT-AL-m: cumulative ops and order statistics — cumprod,
+        cummax/cummin (later-tie index), logcumsumexp, prod, amax/amin/
+        aminmax, median/nanmedian (lower-middle element, not mx's
+        averaged one), quantile/nanquantile (all five interpolations) —
+        parity vs torch."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(9)
+        x = torch.randn(4, 7)
+        xi = torch.randn(6)
+        m2 = mx.array(x.numpy())
+        m1 = mx.array(xi.numpy())
+
+        def got(name, *args, **kw):
+            return ATEN_TABLE[name](*args, **kw)
+
+        # scans
+        self.assertTrue(torch.allclose(torch.from_numpy(
+            np.array(got("cumprod", m2, 1))), torch.cumprod(x, 1), atol=1e-4))
+        v, i = got("cummax", m2, 1)
+        rv, ri = torch.cummax(x, 1)
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(v)), rv))
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(i)), ri))
+        v, i = got("cummin", m2, 0)
+        rv, ri = torch.cummin(x, 0)
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(v)), rv))
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(i)), ri))
+        # ties report the later index
+        vt, it = got("cummax", mx.array([2., 1, 2, 3]), 0)
+        rvt, rit = torch.cummax(torch.tensor([2., 1, 2, 3]), 0)
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(vt)), rvt))
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(it)), rit))
+        self.assertTrue(torch.allclose(torch.from_numpy(
+            np.array(got("logcumsumexp", m2, 1))),
+            torch.logcumsumexp(x, 1), atol=1e-4))
+        # reductions
+        self.assertTrue(torch.allclose(torch.from_numpy(
+            np.array(got("prod", m2, 0))), torch.prod(x, dim=0)))
+        self.assertTrue(torch.allclose(torch.from_numpy(
+            np.array(got("amax", m2, [0, 1], True))),
+            torch.amax(x, (0, 1), keepdim=True)))
+        self.assertTrue(torch.allclose(torch.from_numpy(
+            np.array(got("amin", m2, 1))), torch.amin(x, 1)))
+        mn, mxv = got("aminmax", m2, 1, False)
+        rmn, rmx = torch.aminmax(x, dim=1)
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(mn)), rmn))
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(mxv)), rmx))
+        # median: lower middle element (mx.median averages — must not)
+        even = torch.tensor([1., 3, 2, 4])
+        self.assertEqual(float(got("median", mx.array(even.numpy()))),
+                         float(torch.median(even)))
+        ev2 = torch.tensor([[1., 3, 2, 4], [4, 0, 5, 1]])
+        v, i = got("median.dim", mx.array(ev2.numpy()), 1)
+        rv, ri = torch.median(ev2, dim=1)
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(v)), rv))
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(i)), ri))
+        v, i = got("median.dim", mx.array(ev2.numpy()), 1, True)
+        rv, ri = torch.median(ev2, dim=1, keepdim=True)
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(v)), rv))
+        # nanmedian ignores NaNs; median propagates them
+        xn = torch.tensor([[1., float("nan"), 3], [float("nan")] * 3])
+        v, i = got("nanmedian.dim", mx.array(xn.numpy()), 1)
+        rv, ri = torch.nanmedian(xn, dim=1)
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(v)), rv, equal_nan=True))
+        self.assertTrue(np.isnan(float(got("median", mx.array(xn[0].numpy())))))
+        # quantile: all interpolations, scalar and vector q, keepdim
+        for interp in ("linear", "lower", "higher", "nearest", "midpoint"):
+            g = torch.from_numpy(np.array(got(
+                "quantile", m2, mx.array(np.array([0.25, 0.5])),
+                1, False, interp)))
+            r = torch.quantile(x, torch.tensor([0.25, 0.5]), dim=1,
+                               interpolation=interp)
+            self.assertTrue(torch.allclose(g, r, atol=1e-6),
+                            (interp, g, r))
+        self.assertTrue(torch.allclose(torch.from_numpy(np.array(got(
+            "quantile", m2, mx.array(0.9), None))),
+            torch.quantile(x, 0.9), atol=1e-6))
+        g = np.array(got("quantile", m2, mx.array(np.array([0.5])), 0,
+                         True, "linear"))
+        r = torch.quantile(x, torch.tensor([0.5]), dim=0, keepdim=True)
+        self.assertEqual(g.shape, tuple(r.shape))
+        # nanquantile: same shape contract, NaN-safe
+        xq = x.clone(); xq[0, 0] = float("nan"); xq[2, :] = float("nan")
+        g = torch.from_numpy(np.array(got(
+            "nanquantile", mx.array(xq.numpy()),
+            mx.array(np.array([0.25, 0.75])), 1)))
+        r = torch.nanquantile(xq, torch.tensor([0.25, 0.75]), dim=1)
+        self.assertTrue(torch.allclose(g, r, atol=1e-6, equal_nan=True),
+                        (g, r))
+
+
 if __name__ == "__main__":
     unittest.main()

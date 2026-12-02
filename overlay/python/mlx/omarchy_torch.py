@@ -1278,6 +1278,164 @@ def _ger(a, vec2):
     return a.reshape((-1, 1)) * v.reshape((1, -1))
 
 
+def _cumextreme(a, dim, lo):
+    # torch.cummax/cummin: running extreme plus the index of the LAST
+    # position that attained it (torch reports the later index on ties).
+    a = _mx(a)
+    vals = mx.cummax(a, axis=dim) if lo == "max" else mx.cummin(a, axis=dim)
+    n = a.shape[dim]
+    a_moved = mx.moveaxis(a, dim, -1).reshape(-1, n)
+    better = (lambda x, y: x > y) if lo == "max" else (lambda x, y: x < y)
+    idx_rows = []
+    for row in np.array(a_moved):
+        last, run = 0, row[0]
+        out = np.zeros(n, dtype=np.int64)
+        for i in range(n):
+            if row[i] == run or better(row[i], run):
+                last, run = i, row[i] if better(row[i], run) else run
+            out[i] = last
+        idx_rows.append(mx.array(out))
+    idx = mx.stack(idx_rows).reshape(
+        mx.moveaxis(a, dim, -1).shape[:-1] + (n,))
+    idx = mx.moveaxis(idx, -1, dim)
+    return vals, idx
+
+
+def _order_stats(a, dim, nan_keep):
+    """Shared sort/mask for median + quantile: returns the sorted slice
+    axis and per-slice count of live (non-NaN) elements."""
+    a = _mx(a)
+    d = dim % a.ndim
+    x = mx.nan_to_num(a, nan=float("inf")) if nan_keep else a
+    s = mx.sort(x, axis=d)
+    k = mx.sum(~mx.isnan(a), axis=d) if nan_keep else mx.full(
+        [q for j, q in enumerate(a.shape) if j != d], a.shape[d], dtype=mx.int32)
+    return s, d, k
+
+
+def _median(a, dim=None, keepdim=False, nan_keep=False):
+    # torch.median takes the LOWER middle element (mx.median averages it).
+    a = _mx(a)
+    if dim is None:
+        flat = a.reshape(-1)
+        s = mx.sort(mx.nan_to_num(flat, nan=float("inf")) if nan_keep else flat)
+        k = int(mx.sum(~mx.isnan(flat)).item()) if nan_keep else flat.shape[0]
+        if k == 0 or (not nan_keep and bool(mx.isnan(flat).any().item())):
+            return mx.array(float("nan"), a.dtype)
+        return s[(k - 1) // 2]
+    s, d, k = _order_stats(a, dim, nan_keep)
+    n = a.shape[d]
+    lo = (np.array(k) - 1) // 2
+    lo = mx.array(np.asarray(lo, dtype=np.int32))
+    # gather s[..., lo[i], ...] along d
+    moved = mx.moveaxis(s, d, -1)
+    got = mx.take_along_axis(moved, mx.expand_dims(
+        mx.maximum(lo, 0), -1), axis=-1)[..., 0]
+    if nan_keep:
+        got = mx.where(k > 0, got, float("nan"))
+    else:
+        got = mx.where(mx.isnan(a).any(axis=d), float("nan"), got)
+    if keepdim:
+        got = mx.expand_dims(got, d)
+    return got
+
+
+def _median_dim(a, dim, keepdim=False):
+    # returns (values, indices) like aten.median.dim; the index is the
+    # first position along dim equal to the lower median.
+    a = _mx(a)
+    d = dim % a.ndim
+    vals = _median(a, d, keepdim=True)
+    moved = mx.moveaxis(a, d, -1)
+    tgt = mx.moveaxis(vals, d, -1)
+    eq = moved == tgt
+    # a NaN median reports the first NaN position (eq is all-False there).
+    idx = mx.where(mx.isnan(tgt[..., 0]), mx.argmax(
+        mx.isnan(moved), axis=-1),
+                   mx.argmax(eq, axis=-1)).astype(mx.int64)
+    if keepdim:
+        idx = mx.expand_dims(idx, d)
+        vals = vals
+    else:
+        vals = _median(a, d, keepdim=False)
+    return vals, idx
+
+
+def _nanmedian_dim(a, dim, keepdim=False):
+    a = _mx(a)
+    d = dim % a.ndim
+    vals = _median(a, d, keepdim=True, nan_keep=True)
+    moved = mx.moveaxis(a, d, -1)
+    tgt = mx.moveaxis(vals, d, -1)
+    eq = moved == tgt
+    idx = mx.where(mx.isnan(tgt[..., 0]), mx.argmax(
+        mx.isnan(moved), axis=-1),
+                   mx.argmax(eq, axis=-1)).astype(mx.int64)
+    if keepdim:
+        idx = mx.expand_dims(idx, d)
+    else:
+        vals = _median(a, d, keepdim=False, nan_keep=True)
+    return vals, idx
+
+
+def _quantile(a, q, dim=None, keepdim=False, interpolation="linear",
+              nan_keep=False):
+    # sort-based quantile; nan_keep sorts NaN to +inf and uses each
+    # slice's live count k (nanquantile semantics).
+    a = _mx(a)
+    qt = _mx(q)
+    if interpolation not in ("linear", "lower", "higher", "nearest",
+                             "midpoint"):
+        return _raise(f"aten.quantile interpolation {interpolation}")
+    if qt.ndim > 1:
+        return _raise("aten.quantile: q must be scalar or 1-D")
+    qs = np.array(qt, dtype=np.float64).reshape(-1)
+    if dim is None:
+        flat = a.reshape(-1)
+        s = mx.sort(mx.nan_to_num(flat, nan=float("inf"))
+                    if nan_keep else flat)
+        k = float(mx.sum(~mx.isnan(flat)).item()) if nan_keep else float(
+            flat.shape[0])
+        vals = _interp_sorted(s.reshape(-1), k, qs, interpolation)
+        out = mx.array(np.asarray(vals, dtype=np.float32))
+        return out.reshape(qt.shape) if qt.ndim else out[0]
+    s, d, k = _order_stats(a, dim, nan_keep)
+    n = a.shape[d]
+    s_np = np.moveaxis(np.array(s), d, -1)
+    k_np = np.array(k, dtype=np.float64)
+    res = np.stack([_interp_sorted(
+        np.asarray(sl).reshape(-1), float(kk), qs, interpolation)
+        for sl, kk in zip(s_np.reshape(-1, n), k_np.reshape(-1))], axis=0)
+    res = res.reshape(s_np.shape[:-1] + qs.shape)
+    out = mx.array(res.astype(np.float32))
+    if keepdim:
+        out = mx.expand_dims(out, d)
+    # aten prepends q's dims to the (possibly kept) reduced shape.
+    out = mx.moveaxis(out, -1, 0) if qt.ndim else out[..., 0]
+    return out
+
+
+def _interp_sorted(sorted_1d, k, qs, interpolation):
+    """Sorted 1-D slice, live count k, query points qs -> values."""
+    sorted_1d = np.asarray(sorted_1d)
+    n = int(k)
+    if n == 0:
+        return np.full(qs.shape, np.nan, dtype=np.float64)
+    pos = qs * (n - 1)
+    lo = np.floor(pos).astype(np.int64)
+    hi = np.ceil(pos).astype(np.int64)
+    if interpolation == "lower":
+        return sorted_1d[lo]
+    if interpolation == "higher":
+        return sorted_1d[hi]
+    if interpolation == "nearest":
+        return sorted_1d[np.round(pos).astype(np.int64)]
+    if interpolation == "midpoint":
+        return (sorted_1d[lo] + sorted_1d[hi]) / 2
+    frac = pos - lo
+    return sorted_1d[lo] * (1 - frac) + sorted_1d[hi] * frac
+
+
 def _inner(a, b):
     # aten.inner: contract the last dim of each; out shape is
     # a.shape[:-1] + b.shape[:-1].
@@ -2467,6 +2625,37 @@ _FUNC_SPECS = {
     "bucketize": lambda a, b, out_int32=False, right=False: _searchsorted(
         b, a, out_int32=out_int32, right=right),
     "cumsum": lambda a, dim, dtype=None: _maybe_cast(mx.cumsum(a, axis=dim), "cumsum dtype", dtype),
+    # scans and order statistics (PT-AL-m); torch.median takes the lower
+    # middle element, torch.cummax reports the later tie index, and
+    # quantile/nanquantile interpolate on the sorted slice.
+    "cumprod": lambda a, dim, dtype=None: _maybe_cast(mx.cumprod(a, axis=dim), "cumprod dtype", dtype),
+    "cummax": lambda a, dim: _cumextreme(a, dim, "max"),
+    "cummin": lambda a, dim: _cumextreme(a, dim, "min"),
+    "logcumsumexp": lambda a, dim: mx.logcumsumexp(a, axis=dim),
+    "prod": lambda a, dim=None, keepdim=False, dtype=None: _maybe_cast(
+        mx.prod(_mx(a), axis=dim, keepdims=keepdim), "prod dtype", dtype),
+    "amax": lambda a, dim, keepdim=False: mx.max(
+        _mx(a), axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim,
+        keepdims=keepdim),
+    "amin": lambda a, dim, keepdim=False: mx.min(
+        _mx(a), axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim,
+        keepdims=keepdim),
+    "aminmax": lambda a, dim=None, keepdim=False: (
+        mx.min(_mx(a), axis=dim, keepdims=keepdim),
+        mx.max(_mx(a), axis=dim, keepdims=keepdim)),
+    "median": lambda a, dim=None, keepdim=False: (
+        _median_dim(a, dim, keepdim) if dim is not None else _median(a)),
+    "median.dim": lambda a, dim, keepdim=False: _median_dim(a, dim, keepdim),
+    "nanmedian": lambda a, dim=None, keepdim=False: (
+        _nanmedian_dim(a, dim, keepdim) if dim is not None else
+        _median(a, nan_keep=True)),
+    "nanmedian.dim": lambda a, dim, keepdim=False: _nanmedian_dim(
+        a, dim, keepdim),
+    "quantile": lambda a, q, dim=None, keepdim=False,
+    interpolation="linear": _quantile(a, q, dim, keepdim, interpolation),
+    "nanquantile": lambda a, q, dim=None, keepdim=False,
+    interpolation="linear": _quantile(a, q, dim, keepdim, interpolation,
+                                      nan_keep=True),
     "std": lambda a, dim=None, correction=None, keepdim=False, dtype=None, **k: _maybe_cast(
         mx.std(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim),
         "std dtype", dtype),
