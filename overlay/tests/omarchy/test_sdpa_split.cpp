@@ -2276,6 +2276,10 @@ TEST_CASE("InklingMoeRouterTopK handles top_k > E without OOB access") {
         CHECK(static_cast<uint32_t>(idx_cpu[row * K + k]) == 0u);
         CHECK(wt_cpu[row * K + k] == 0.0f);
       }
+    }
+  }
+}
+
 TEST_CASE("sdpa decode online q8 mask sinks matches float64 reference") {
   if (!gpu::is_available()) {
     return;
