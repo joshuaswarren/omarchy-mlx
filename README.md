@@ -249,14 +249,13 @@ cell. The 14-inch M2 Max Qwen3-4B digests equal the 13-inch card digests
 for the same context. No new macOS run backs these rows, so they carry no
 share column.
 
-| Machine | Model (snapshot) | Context | Card decode | Newest decode | Source (merged) | Commit | Greedy SHA-256 (12 hex) |
+| Machine | Model (snapshot) | Context | Card decode | Newest decode | Source (merged) | Build | Greedy SHA-256 (12 hex) |
 |---|---|---:|---:|---:|---|---|---|
-| 13-inch M1 MacBook Pro | `SiddhJagani/Qwen3.8-2B-mlx-4Bit` (`0867d98b`) | 512 | 52.31 tok/s | **52.376 tok/s** | [`#1176`](https://github.com/joshuaswarren/omarchy-mlx/pull/1176) (2026-11-28) | `9de9d7958d` | `4784df039da0` |
-| 13-inch M1 MacBook Pro | `SiddhJagani/Qwen3.8-2B-mlx-4Bit` (`0867d98b`) | 2048 | 51.54 tok/s | **51.771 tok/s** | [`#1176`](https://github.com/joshuaswarren/omarchy-mlx/pull/1176) (2026-11-28) | `9de9d7958d` | `c5fb4074d0b5` |
-| 13-inch M1 MacBook Pro | `mlx-community/Qwen3-4B-Instruct-2507-4bit` (`50d42775`) | 512 | 24.37 tok/s | **24.489 tok/s** | [`#1176`](https://github.com/joshuaswarren/omarchy-mlx/pull/1176) (2026-11-28) | `9de9d7958d` | `a6fad159dfa9` |
+| 13-inch M1 MacBook Pro | `SiddhJagani/Qwen3.8-2B-mlx-4Bit` (`0867d98b`) | 512 | 52.31 tok/s | **52.523 tok/s** | [`#1176`](https://github.com/joshuaswarren/omarchy-mlx/pull/1176) (2026-11-28), [receipt](receipts/2026-11-27-g13g-batch-work-35000.md) | `9de9d7958d` | `4784df039da0` |
+| 13-inch M1 MacBook Pro | `SiddhJagani/Qwen3.8-2B-mlx-4Bit` (`0867d98b`) | 2048 | 51.54 tok/s | **51.376 tok/s** | [`#1176`](https://github.com/joshuaswarren/omarchy-mlx/pull/1176) (2026-11-28), [receipt](receipts/2026-11-27-g13g-batch-work-35000.md) | `9de9d7958d` | `c5fb4074d0b5` |
 | 16-inch M1 Max MacBook Pro, PMP on | `mlx-community/Qwen3-4B-Instruct-2507-4bit` (`50d42775`) | 512 | 107.16 tok/s | **107.87 tok/s** | [`#1217`](https://github.com/joshuaswarren/omarchy-mlx/pull/1217) (2026-11-28) | `cccad65` + `#1203` | `efb521ae04af` |
 | 16-inch M1 Max MacBook Pro, PMP on | `mlx-community/Qwen3.5-9B-MLX-4bit` (`938d8919`) | 512 | 63.47 tok/s | **64.09 tok/s** | [`#1217`](https://github.com/joshuaswarren/omarchy-mlx/pull/1217) (2026-11-28) | `cccad65` + `#1203` | `697272134f42` |
-| 16-inch M1 Max MacBook Pro, PMP on | `mlx-community/Qwen3.5-9B-MLX-4bit` (`938d8919`) | 2048 | 62.96 tok/s | **63.49 tok/s** (a second leg read 60.44 while the fans ramped) | [`#1217`](https://github.com/joshuaswarren/omarchy-mlx/pull/1217) (2026-11-28) | `cccad65` + `#1203` | `7dd7261b2fb8` |
+| 16-inch M1 Max MacBook Pro, PMP on | `mlx-community/Qwen3.5-9B-MLX-4bit` (`938d8919`) | 2048 | 62.96 tok/s | **63.49 tok/s** (a second leg read 60.44 tok/s while the fans ramped) | [`#1217`](https://github.com/joshuaswarren/omarchy-mlx/pull/1217) (2026-11-28) | `cccad65` + `#1203` | `7dd7261b2fb8` |
 | 14-inch M2 Max MacBook Pro | `mlx-community/Qwen3-4B-Instruct-2507-4bit` (`50d42775`) | 512 | no card row | **108.65 tok/s** | [`#1289`](https://github.com/joshuaswarren/omarchy-mlx/pull/1289) (2026-11-28) | `500fe38ff6` | `a6fad159dfa9` |
 | 14-inch M2 Max MacBook Pro | `mlx-community/Qwen3-4B-Instruct-2507-4bit` (`50d42775`) | 2048 | no card row | **96.92 tok/s** | [`#1289`](https://github.com/joshuaswarren/omarchy-mlx/pull/1289) (2026-11-28) | `500fe38ff6` | `9115b5280c1d` |
 
