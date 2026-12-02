@@ -4876,16 +4876,19 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
   }
 }
 
-// CMAT16 staging variants (DEC-20): on a device whose coopmat list
-// carries the 16x16x16 fp16-operand shape and not the fp32 8x8x8 one
-// (the NVIDIA-class route), MLX_OMARCHY_QMM_CMAT16_ROWS/_STEPK select
-// the wide-tile and deep-staging builds. Every pin must dispatch its
-// named kernel id AND keep the shipped kernel's bits exactly (same
-// per-output ascending-k f32 chain, same fp16 staged values). Hosts
-// without the route skip: under a simulated nvidia-c16-coopmat profile
-// the case also skips unless the runtime hardware itself advertises
-// the shape (require_backed would refuse the dispatch by name).
-TEST_CASE("cmat16 prefill env variants dispatch the named builds bit-identically") {
+// CMAT16 default tile (DEC-20 follow-up): the NVIDIA-class route
+// dispatches the measured 128-row SG8 STEP_K=32 build by default (PR
+// #1313 on an RTX 5060 Ti: 2.04 ms vs 2.72 ms for the shipped 32-row
+// K16 kernel, about 1.25-1.33x, ~244k vs ~190k tok/s). The pin
+// asserts the named kernel id and its 128-row grid, then the
+// double-precision host bound. The variant bit-equality itself was
+// pinned on hardware in PR #1313; the shipped 32-row kernel stays
+// reachable only through the capability fallback, which this host
+// does not take. Hosts without the route skip: under a simulated
+// nvidia-c16-coopmat profile the case also skips unless the runtime
+// hardware itself advertises the shape (require_backed would refuse
+// the dispatch by name).
+TEST_CASE("cmat16 prefill default dispatches the 128-row K32 tile") {
   if (!compute_available()) {
     return;
   }
@@ -4899,10 +4902,11 @@ TEST_CASE("cmat16 prefill env variants dispatch the named builds bit-identically
       !omarchy::cooperative_matrix_advertises(
           caps.cooperative_matrix_shapes,
           omarchy::qmm_prefill_coopmat_shape()) &&
-      // Widest variant is the 256-lane SG8 build; 22528 shared bytes.
+      // The default tile is the 256-lane SG8 build; its STEP_K=32
+      // staging needs 12288 shared bytes.
       caps.max_compute_work_group_invocations >= 256u &&
       caps.max_compute_work_group_size[0] >= 256u &&
-      omarchy::qmm_cmat16_shared_bytes(128u, 64u) <=
+      omarchy::qmm_cmat16_shared_bytes(128u, 32u) <=
           caps.max_compute_shared_memory_size &&
       // Under a capability-simulation profile, dispatch is reachable
       // only where the runtime hardware also backs the shape.
@@ -4911,16 +4915,17 @@ TEST_CASE("cmat16 prefill env variants dispatch the named builds bit-identically
            hw_caps.cooperative_matrix_shapes,
            omarchy::qmm_prefill_coopmat_shape_f16x16()));
   if (!c16_route) {
-    skip("no backed CMAT16 prefill route; variant pins need the "
-         "NVIDIA-class coopmat list");
+    skip("no backed CMAT16 prefill route; the default-tile pin needs "
+         "the NVIDIA-class coopmat list");
     return;
   }
   Stream stream = gpu_stream();
   std::mt19937 gen(77);
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
 
-  // m = 200 tails every tile height (32, 64, 128 rows); n = 64 gives two
-  // column tiles; k = 256 is four 64-wide groups.
+  // m = 200 tails the 128-row tile (one full tile plus a 72-row
+  // remainder); n = 64 gives two column tiles; k = 256 is four 64-wide
+  // groups.
   const int m = 200;
   const int n = 64;
   const int k = 256;
@@ -4965,98 +4970,61 @@ TEST_CASE("cmat16 prefill env variants dispatch the named builds bit-identically
         (std::istreambuf_iterator<char>(in)),
         std::istreambuf_iterator<char>());
   };
-  auto dispatches = [](const std::string& text, uint32_t kernel_id) {
-    return text.find("[rtmod] DISPATCH kernel=" +
-                     std::to_string(kernel_id) + " ") !=
-        std::string::npos;
-  };
-  auto seen_kernels = [](const std::string& text) {
-    std::string ids;
-    for (size_t pos = text.find("kernel=");
-        pos != std::string::npos;
-        pos = text.find("kernel=", pos + 1)) {
-      size_t begin = pos + 7;
-      size_t end = text.find_first_not_of("0123456789", begin);
-      ids += text.substr(begin, end - begin) + " ";
-    }
-    return ids;
+  // The dispatch trace names the kernel id and its grid; the default
+  // 128-row tile steps m=200 into two row groups (gy=2) and n=64 into
+  // two column tiles (gx=2).
+  auto kernel_line = [](const std::string& text, uint32_t kernel_id) {
+    const size_t at = text.find(
+        "[rtmod] DISPATCH kernel=" + std::to_string(kernel_id) + " ");
+    return at == std::string::npos
+        ? std::string()
+        : text.substr(at, text.find('\n', at) - at);
   };
 
-  struct Pin {
-    const char* rows_env;
-    const char* stepk_env;
-    omarchy::ComputeKernel expected;
-    const char* label;
-  };
-  using K = omarchy::ComputeKernel;
-  const std::vector<Pin> pins{
-      {nullptr, nullptr, K::QmmPrefillCoopmat16BF16, "default"},
-      {nullptr, "32", K::QmmPrefillCoopmat16BF16K32, "K32"},
-      {nullptr, "64", K::QmmPrefillCoopmat16BF16K64, "K64"},
-      {"64", nullptr, K::QmmPrefillCoopmat16BF16M64, "M64"},
-      {"64", "32", K::QmmPrefillCoopmat16BF16M64K32, "M64K32"},
-      {"64", "64", K::QmmPrefillCoopmat16BF16M64K64, "M64K64"},
-      {"128", nullptr, K::QmmPrefillCoopmat16BF16M128, "M128"},
-      {"128", "32", K::QmmPrefillCoopmat16BF16M128K32, "M128K32"},
-      {"128", "64", K::QmmPrefillCoopmat16BF16M128K64, "M128K64"},
-  };
+  const uint32_t expected_id = static_cast<uint32_t>(
+      omarchy::ComputeKernel::QmmPrefillCoopmat16BF16M128K32);
+  std::optional<array> out_holder;
+  std::string trace = captured([&] {
+    out_holder = quantized_matmul(
+        x, w_words, scales, biases, true, group_size, bits, "affine",
+        stream);
+    out_holder->eval();
+  });
+  const std::string line = kernel_line(trace, expected_id);
+  INFO("expected kernel id ", expected_id, " trace:\n", trace);
+  REQUIRE(!line.empty());
+  INFO("kernel line: ", line);
+  CHECK(line.find("gy=2 ") != std::string::npos);
+  REQUIRE(evaluation_error(*out_holder).empty());
+  std::vector<float> got = readback_f32(stream, *out_holder);
 
-  const char* kRowsEnv = "MLX_OMARCHY_QMM_CMAT16_ROWS";
-  const char* kStepkEnv = "MLX_OMARCHY_QMM_CMAT16_STEPK";
-  const char* old_rows = std::getenv(kRowsEnv);
-  const char* old_stepk = std::getenv(kStepkEnv);
-  const std::string saved_rows = old_rows != nullptr ? old_rows : "";
-  const std::string saved_stepk = old_stepk != nullptr ? old_stepk : "";
-  auto restore_envs = [&] {
-    if (old_rows != nullptr) {
-      setenv(kRowsEnv, saved_rows.c_str(), 1);
-    } else {
-      unsetenv(kRowsEnv);
-    }
-    if (old_stepk != nullptr) {
-      setenv(kStepkEnv, saved_stepk.c_str(), 1);
-    } else {
-      unsetenv(kStepkEnv);
-    }
-  };
-  std::vector<float> reference;
-  for (const auto& pin : pins) {
-    CAPTURE(pin.label);
-    if (pin.rows_env != nullptr) {
-      setenv(kRowsEnv, pin.rows_env, 1);
-    } else {
-      unsetenv(kRowsEnv);
-    }
-    if (pin.stepk_env != nullptr) {
-      setenv(kStepkEnv, pin.stepk_env, 1);
-    } else {
-      unsetenv(kStepkEnv);
-    }
-    std::optional<array> out_holder;
-    std::string trace = captured([&] {
-      out_holder = quantized_matmul(
-          x, w_words, scales, biases, true, group_size, bits, "affine",
-          stream);
-      out_holder->eval();
-    });
-    restore_envs();
-    const uint32_t expected_id = static_cast<uint32_t>(pin.expected);
-    INFO("pin=", pin.label, " expected kernel id ", expected_id,
-        " seen ids: ", seen_kernels(trace));
-    CHECK(dispatches(trace, expected_id));
-    REQUIRE(evaluation_error(*out_holder).empty());
-    std::vector<float> got = readback_f32(stream, *out_holder);
-    if (pin.expected == K::QmmPrefillCoopmat16BF16) {
-      reference = std::move(got);
-    } else {
-      // Same per-output ascending-k f32 chain and fp16 staged values as
-      // the shipped kernel: storage-bit equality, not a tolerance.
-      REQUIRE_EQ(got.size(), reference.size());
-      INFO("pin=", pin.label, " output differs from the shipped kernel");
-      CHECK(std::memcmp(got.data(), reference.data(),
-                        got.size() * sizeof(float)) == 0);
-    }
+  // Double-precision host reference with the suite's bound derivation
+  // (one f32 chain rounding per k element plus one bf16 storage
+  // rounding per element): the variant bit-equality itself was pinned
+  // on hardware in PR #1313; the shipped 32-row kernel stays reachable
+  // only through the capability fallback, which this host does not
+  // take.
+  HostQuantizedWeights rounded = host;
+  rounded.scales = scales_rt;
+  rounded.biases = biases_rt;
+  const std::vector<float> expected =
+      host_quantized_matmul(rounded, x_rt, m, n, k, group_size, bits);
+  double m_max = 0.0;
+  for (float v : expected) {
+    m_max = std::max(m_max, static_cast<double>(std::fabs(v)));
   }
+  m_max = std::max(m_max * 2.0, 50.0);
+  const double bound = std::max(
+      static_cast<double>(k) * m_max * std::ldexp(1.0, -23) +
+          m_max * std::ldexp(1.0, -8),
+      1e-6);
+  double max_diff = 0.0;
+  for (size_t i = 0; i < expected.size(); ++i) {
+    max_diff = std::max(max_diff,
+        std::fabs(static_cast<double>(got[i]) - expected[i]));
+  }
+  INFO("diff=", max_diff, " bound=", bound);
+  CHECK(max_diff <= bound);
 }
 
 namespace {

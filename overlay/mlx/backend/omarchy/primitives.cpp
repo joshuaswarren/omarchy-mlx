@@ -10697,16 +10697,15 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
               (c16_hw.subgroup_size == 32u ||
                c16_hw.subgroup_size_32_admitted_max_wg >= 64u));
-      // DEC-20 staging variants (env-gated A/B arms of the shipped
-      // 32-row K16 kernel; same per-output ascending-k f32 chain, same
-      // fp16 staged values, so bit-identical by construction):
-      // MLX_OMARCHY_QMM_CMAT16_ROWS=64|128 picks the SG4/SG8 wide tiles,
-      // MLX_OMARCHY_QMM_CMAT16_STEPK=32|64 the deeper K staging. A
-      // request the device cannot back (128/256-lane workgroup, or a
-      // staging tile over the shared-memory cap) keeps the shipped
-      // kernel instead of failing pipeline creation.
-      uint32_t c16_rows = omarchy::qmm_cmat16_rows_requested();
-      uint32_t c16_step_k = omarchy::qmm_cmat16_stepk_requested();
+      // DEC-20 staging variants (the route default is the measured
+      // winner, the 128-row SG8 STEP_K=32 tile; same per-output
+      // ascending-k f32 chain, same fp16 staged values as the shipped
+      // 32-row K16 kernel, so bit-identical by construction). A device
+      // that cannot back it (256-lane workgroup, or a staging tile
+      // over the shared-memory cap) keeps the shipped kernel instead
+      // of failing pipeline creation.
+      uint32_t c16_rows = omarchy::qmm_cmat16_rows_default();
+      uint32_t c16_step_k = omarchy::qmm_cmat16_stepk_default();
       const uint32_t c16_lanes = omarchy::qmm_cmat16_lanes(c16_rows);
       if (c16_lanes > coopmat_caps.max_compute_work_group_invocations ||
           c16_lanes > coopmat_caps.max_compute_work_group_size[0] ||

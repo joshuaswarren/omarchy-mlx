@@ -1521,8 +1521,9 @@ enum class ComputeKernel : uint16_t {
   // STEP_K=32/64 dequant staging (K32/K64 on the 32-row tile) and the
   // 64-row SG4 / 128-row SG8 workgroup tiles (shaders/qmm_coopmat.comp
   // -DCMAT16 -DSTEP_K_VAL/-DTILE_ROWS -DSG4/-DSG8). Same per-output
-  // ascending-k f32 chain as the shipped kernel; env-gated in
-  // primitives.cpp (MLX_OMARCHY_QMM_CMAT16_ROWS/_STEPK). Appended to
+  // ascending-k f32 chain as the shipped kernel; primitives.cpp makes
+  // the 128-row SG8 STEP_K=32 tile the route default, falling back to
+  // the shipped kernel where the device cannot back it. Appended to
   // keep profile kernel ids stable.
   QmmPrefillCoopmat16BF16K32,
   QmmPrefillCoopmat16BF16K64,
