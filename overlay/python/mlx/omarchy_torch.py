@@ -3036,9 +3036,20 @@ def _logaddexp2(a, b):
     return mx.logaddexp(_mx(a) * _LN2, _mx(b) * _LN2) / _LN2
 
 
-def _logspace(start, end, steps, base=10.0, **_k):
-    return mx.power(float(base),
-                    mx.linspace(float(start), float(end), int(steps)))
+def _logspace(start, end, steps, base=10.0, dtype=None, **_k):
+    # aten.logspace honors an explicit dtype kwarg (int dtypes truncate
+    # the powered values, matching the f32->int cast).
+    r = mx.power(float(base),
+                 mx.linspace(float(start), float(end), int(steps)))
+    if dtype is not None:
+        r = mx.astype(r, _mx_dtype("logspace", dtype, mx.float32))
+    return r
+
+
+def _cmp_ip(f):
+    # in-place comparisons write the boolean result into the
+    # destination, keeping self's dtype: float32.eq_ -> float32 0/1.
+    return lambda a, b: mx.astype(f(_mx(a), _mx(b)), _mx(a).dtype)
 
 
 def _hann_window(window_length, periodic=True, dtype=None, **_k):
@@ -3459,18 +3470,21 @@ _FUNC_SPECS = {
     "div_": lambda a, b, *k: _mx(a) / _mx(b),
     "sub_": lambda a, b, *k: _mx(a) - _mx(b),
     "pow_": lambda a, b: mx.power(_mx(a), _mx(b)),
-    "ne_": lambda a, b: mx.not_equal(_mx(a), _mx(b)),
-    "eq_": lambda a, b: mx.equal(_mx(a), _mx(b)),
-    "ge_": lambda a, b: mx.greater_equal(_mx(a), _mx(b)),
-    "gt_": lambda a, b: mx.greater(_mx(a), _mx(b)),
-    "le_": lambda a, b: mx.less_equal(_mx(a), _mx(b)),
-    "lt_": lambda a, b: mx.less(_mx(a), _mx(b)),
+    "ne_": _cmp_ip(mx.not_equal),
+    "eq_": _cmp_ip(mx.equal),
+    "ge_": _cmp_ip(mx.greater_equal),
+    "gt_": _cmp_ip(mx.greater),
+    "le_": _cmp_ip(mx.less_equal),
+    "lt_": _cmp_ip(mx.less),
+    "greater_": _cmp_ip(mx.greater),
+    "less_": _cmp_ip(mx.less),
+    "not_equal_": _cmp_ip(mx.not_equal),
     "greater_equal": lambda a, b: mx.greater_equal(_mx(a), _mx(b)),
-    "greater_equal_": lambda a, b: mx.greater_equal(_mx(a), _mx(b)),
+    "greater_equal_": _cmp_ip(mx.greater_equal),
     "less_equal": lambda a, b: mx.less_equal(_mx(a), _mx(b)),
-    "less_equal_": lambda a, b: mx.less_equal(_mx(a), _mx(b)),
+    "less_equal_": _cmp_ip(mx.less_equal),
     "logical_xor": lambda a, b: mx.logical_xor(_mx(a), _mx(b)),
-    "logical_xor_": lambda a, b: mx.logical_xor(_mx(a), _mx(b)),
+    "logical_xor_": _cmp_ip(mx.logical_xor),
     "isneginf": mx.isneginf, "isposinf": mx.isposinf,
     "bitwise_not": mx.bitwise_invert, "bitwise_not_": mx.bitwise_invert,
     "sqrt_": mx.sqrt, "exp_": mx.exp, "log_": mx.log,

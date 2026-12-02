@@ -3297,14 +3297,18 @@ class TestHistogramFamily(unittest.TestCase):
         for name in ("divide", "divide_", "true_divide", "true_divide_",
                      "multiply", "multiply_", "subtract", "subtract_",
                      "mul_", "div_", "sub_", "pow_", "ne_", "eq_", "ge_",
-                     "gt_", "le_", "lt_", "greater_equal", "greater_equal_",
+                     "gt_", "le_", "lt_", "greater_", "less_",
+                     "not_equal_", "greater_equal", "greater_equal_",
                      "less_equal", "less_equal_", "logical_xor",
                      "logical_xor_"):
             self.assertIn(name, ATEN_TABLE)
-            if name in ("ne_", "eq_", "ge_", "gt_", "le_", "lt_",
-                        "greater_equal", "greater_equal_", "less_equal",
-                        "less_equal_", "logical_xor", "logical_xor_"):
+            if name in ("greater_equal", "less_equal", "logical_xor"):
                 hold(name, xf > 0, yf > 0)
+            elif name in ("ne_", "eq_", "ge_", "gt_", "le_", "lt_",
+                          "greater_", "less_", "not_equal_",
+                          "greater_equal_", "less_equal_", "logical_xor_"):
+                # float self: in-place writes keep the destination dtype
+                hold(name, xf, yf)
             elif name == "pow_":
                 hold(name, xf.abs() + 1, yf)
             else:
@@ -3359,6 +3363,14 @@ class TestHistogramFamily(unittest.TestCase):
             torch.from_numpy(np.array(got)), ref, atol=1e-4))
         # logspace + hann_window (periodic and symmetric, n<=1 edge)
         hold("logspace", 0.0, 2.0, 5)
+        # logspace honors an explicit dtype kwarg (int64 truncates)
+        for dt in (torch.float16, torch.int64):
+            ref = torch.logspace(0.0, 2.0, 5, dtype=dt)
+            got = torch.from_numpy(np.array(
+                ATEN_TABLE["logspace"](0.0, 2.0, 5, dtype=dt)))
+            self.assertEqual(got.dtype, ref.dtype, (dt, got, ref))
+            self.assertTrue(torch.allclose(got.float(), ref.float(),
+                                           atol=1e-2), (dt, got, ref))
         for n in (1, 5, 8):
             for periodic in (True, False):
                 ref = torch.ops.aten.hann_window.periodic(
