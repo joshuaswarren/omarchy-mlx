@@ -11720,6 +11720,115 @@ TEST_CASE("QmmPrefillFpCoopmat16NaxF16 handles nvfp4 mxfp4 and mxfp8 prefill acc
   run_fp_nax(1, 1, 128, 128, "nvfp4", 16, 4, 0.01);
   run_fp_nax(1, 4, 128, 128, "mxfp4", 32, 4, 0.01);
 }
+
+
+TEST_CASE("MatmulBF16Coopmat16Nax matches reference across NN/NT/TN/TT, ragged shapes, and 3D/4D batches") {
+  CHECK(omarchy::matmul_bf16_nax_default_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(omarchy::matmul_bf16_nax_default_part("Apple M1 Max (G13C)"));
+  CHECK_FALSE(omarchy::matmul_bf16_nax_default_part("Apple M2 Max (G14C)"));
+
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr uint32_t kMatmulNaxSharedBytes =
+      (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u;
+  if (!caps.storage_buffer_16bit_access ||
+      !caps.cooperative_matrix_bf16 ||
+      !omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::qmm_prefill_coopmat16_bf16_shape()) ||
+      !(caps.subgroup_size == 32u ||
+        caps.subgroup_size_32_admitted_max_wg >= 128u) ||
+      caps.max_compute_work_group_invocations < 128u ||
+      caps.max_compute_work_group_size[0] < 128u ||
+      caps.max_compute_shared_memory_size < kMatmulNaxSharedBytes) {
+    return;
+  }
+
+  auto run_case = [&](int b0,
+                      int b1,
+                      int m,
+                      int n,
+                      int k,
+                      bool a_t,
+                      bool b_t,
+                      bool b_broadcast) {
+    int total_b = b0 * b1;
+    std::vector<float> a_h(static_cast<size_t>(total_b) * m * k);
+    for (size_t i = 0; i < a_h.size(); ++i) {
+      a_h[i] = static_cast<float>((static_cast<int>((i * 29 + 5) % 17) - 8)) * 0.08f;
+    }
+    int b_batches = b_broadcast ? 1 : total_b;
+    std::vector<float> b_h(static_cast<size_t>(b_batches) * k * n);
+    for (size_t i = 0; i < b_h.size(); ++i) {
+      b_h[i] = static_cast<float>((static_cast<int>((i * 37 + 11) % 19) - 9)) * 0.07f;
+    }
+
+    auto make_shape = [](int d0, int d1, int r, int c) -> Shape {
+      if (d0 > 1) return Shape{d0, d1, r, c};
+      if (d1 > 1) return Shape{d1, r, c};
+      return Shape{r, c};
+    };
+    Shape a_raw_shape = make_shape(b0, b1, a_t ? k : m, a_t ? m : k);
+    Shape b_raw_shape =
+        b_broadcast ? Shape{b_t ? n : k, b_t ? k : n}
+                    : make_shape(b0, b1, b_t ? n : k, b_t ? k : n);
+    array a_raw = astype(array(a_h.data(), a_raw_shape, float32), bfloat16, stream);
+    array b_raw = astype(array(b_h.data(), b_raw_shape, float32), bfloat16, stream);
+    eval({a_raw, b_raw});
+    array a = a_t ? swapaxes(a_raw, -1, -2, stream) : a_raw;
+    array b = b_t ? swapaxes(b_raw, -1, -2, stream) : b_raw;
+
+    auto eval_mode = [&](const char* env_val) {
+      if (env_val) {
+        setenv("MLX_OMARCHY_MATMUL_NAX_BF16", env_val, 1);
+      } else {
+        unsetenv("MLX_OMARCHY_MATMUL_NAX_BF16");
+      }
+      array out = matmul(a, b, stream);
+      REQUIRE(evaluation_error(out).empty());
+      int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+      return std::make_pair(readback_f32(stream, out), kernel);
+    };
+
+    auto nax = eval_mode("1");
+    auto ref = eval_mode("0");
+    auto def = eval_mode(nullptr);
+    unsetenv("MLX_OMARCHY_MATMUL_NAX_BF16");
+
+    const int64_t nax_kernel =
+        static_cast<int64_t>(omarchy::ComputeKernel::MatmulBF16Coopmat16Nax);
+    REQUIRE_EQ(nax.second, nax_kernel);
+    CHECK(ref.second != nax_kernel);
+    const bool expect_default =
+        omarchy::matmul_bf16_nax_default_part(caps.device_name);
+    CHECK_EQ(def.second == nax_kernel, expect_default);
+
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < nax.first.size(); ++i) {
+      double d = static_cast<double>(nax.first[i]) - static_cast<double>(ref.first[i]);
+      double r = static_cast<double>(ref.first[i]);
+      num += d * d;
+      den += r * r;
+    }
+    double err = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    CHECK_MESSAGE(
+        err <= 0.01,
+        "MatmulBF16Coopmat16Nax m=" << m << " n=" << n << " k=" << k
+            << " a_t=" << a_t << " b_t=" << b_t << " rel_l2=" << err);
+  };
+
+  // All 4 orientations with ragged M/N/K (including M=17 < 32 and odd N/K).
+  run_case(1, 1, 17, 97, 65, false, false, false);
+  run_case(1, 1, 65, 131, 97, false, true, false);
+  run_case(1, 1, 33, 67, 49, true, false, false);
+  run_case(1, 1, 49, 81, 63, true, true, false);
+  // 3D broadcast (shared 2D weight) and 4D SDPA-shaped Q@K^T (head_dim=256).
+  run_case(1, 3, 35, 73, 64, false, true, true);
+  run_case(2, 4, 32, 32, 256, false, true, false);
+}
 TEST_CASE("qmm_prefill_nax_bf16_default_part gates to G17C only") {
   unsetenv("MLX_OMARCHY_QMM_NAX_BF16");
   CHECK_FALSE(omarchy::qmm_prefill_nax_bf16_default_part("Apple M1 Max (G13C C0)"));

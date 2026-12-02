@@ -986,6 +986,7 @@
 #include "inkling_rel_attention_prefill_coopmat16_bf16.h"
 #include "sdpa_prefill_flash_coopmat16_nax_bf16_hd64.h"
 #include "sdpa_prefill_flash_bidir_coopmat16_nax_bf16_hd128.h"
+#include "matmul_coopmat16_nax_bf16.h"
 #endif
 
 namespace mlx::core::omarchy {
@@ -2615,6 +2616,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           sdpa_prefill_flash_bidir_coopmat16_nax_bf16_hd128,
           sdpa_prefill_flash_bidir_coopmat16_nax_bf16_hd128_size};
+    case ComputeKernel::MatmulBF16Coopmat16Nax:
+      return {
+          matmul_coopmat16_nax_bf16,
+          matmul_coopmat16_nax_bf16_size};
 #else
     case ComputeKernel::MatmulDirectBF16Nn:
     case ComputeKernel::MatmulDirectBF16Nt:
@@ -2647,6 +2652,7 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::InklingRelAttentionPrefillCoopmat16BF16:
     case ComputeKernel::SdpaFlashCoopmat16NaxBF16Hd64:
     case ComputeKernel::SdpaFlashBidirCoopmat16NaxBF16Hd128:
+    case ComputeKernel::MatmulBF16Coopmat16Nax:
       break;
 #endif
     case ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16:
@@ -3480,6 +3486,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmPrefillCoopmat16NaxBF16:
     case ComputeKernel::InklingRelAttentionPrefillCoopmat16BF16:
     case ComputeKernel::GatherMmTileCoopmat16F16:
+    case ComputeKernel::MatmulBF16Coopmat16Nax:
     // Per-token recurrent GDN prefill scan
     // (gated_delta_prefill_recur32.comp): one 128-lane workgroup per
     // four (hv, dv) rows.
