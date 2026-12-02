@@ -4,8 +4,62 @@
 - **PR**: `joshuaswarren/omarchy-mlx#1507`
 - **Base (`A`)**: `19ea53e65` (`0.32.4.dev202612020724+19ea53e`, `libmlx.so` SHA-256 `a312b48ef9c646913d2b9fae314d4864456cce66754149784dbc3cde304f845a`)
 - **Candidate (`B`)**: `6e45bf3e1` (`0.32.4.dev202612020823+6e45bf3`, `libmlx.so` SHA-256 `c8a5dca5e2fb76ae745f9d5506b8015bf581fd4506bb963a419d0b74ad062ac0`)
-- **Model**: `Inkling-2-Mini-4bit` (`bf16` activations, `Q4_G64` affine dense projections, `MTP` speculative verify at `gamma=4,5,7` -> `L=5,6,8` plus `PLAIN` `M=1` control)
+- **Model**: `mlx-community/Inkling-2-Mini-4bit` (`HF` snapshot `9c0e2960609ba7cb40daf92c6f7bf8ed56e1dd62`, `model_type: inkling2_loop`, quantization `bits=4, group_size=64, mode=affine`, `bf16` activations, `MTP` speculative verify at `gamma=4,5,7` -> `L=5,6,8` plus `PLAIN` `M=1` control)
 - **Author-Model**: `google/gemini-4-neon`
+
+## Model, Quantization, and Harness Hashes
+
+- **Model & Quantization (`mlx-community/Inkling-2-Mini-4bit`, rev `9c0e2960609ba7cb40daf92c6f7bf8ed56e1dd62`)**:
+  - `config.json` (`bits=4`, `group_size=64`, `mode=affine`): SHA-256 `df541505558c5dcc6b1268129b015a016850a42cda7bfb8739ec58420df9238f`
+  - `model.safetensors.index.json`: SHA-256 `6e2d0fbb83f4ec2488f22f521e57855375ea93b473a704da10871398f952d9f5`
+  - `tokenizer_config.json`: SHA-256 `2090107583ef1cd15a08cb644e3218dafe62f29dbadf5c8026839d13b8b24dde`
+  - `mtp.safetensors` (MTP draft weights): SHA-256 `7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2`
+- **Wheels & Native Library (`libmlx.so`)**:
+  - Base `A` wheel (`19ea53e65`): SHA-256 `ab721b3cf071673aa19402a908d41fee9096498a3c29495e3680739b589122d1`, `libmlx.so` SHA-256 `a312b48ef9c646913d2b9fae314d4864456cce66754149784dbc3cde304f845a`
+  - Candidate `B` wheel (`6e45bf3e1`): SHA-256 `024f3758b99abc39bdf350bf7098bd84e5da54b253f41f7cd1734245cf976c9d`, `libmlx.so` SHA-256 `c8a5dca5e2fb76ae745f9d5506b8015bf581fd4506bb963a419d0b74ad062ac0`
+- **Shared `mlx_lm` Overlay & Benchmark Scripts (identical across A and B)**:
+  - `mlx_lm/models/inkling2/layers.py`: SHA-256 `1a63b70c2ba12328143a54527c16eca1006c22d47d0e5ce367e3e6c5f130e7f9`
+  - `mlx_lm/models/inkling2/model.py`: SHA-256 `c42e3424c0e0af8f53378f1f41f56a4ec5dc49c912653c13508af6f883b655b8`
+  - `mlx_lm/layers/moe.py`: SHA-256 `e26139d212a10043d5cd226f04af0b4b5a509be6c2f2f0b98283a31c1e711705`
+  - `mlx_lm/models/inkling2/mtp.py`: SHA-256 `6352bc0a9a854551a2d9f4283b54d793552e0414853ace4d4a9d00e54f94a425`
+  - Harness scripts (archived in the private run bundle): `run_qmm_batch8_abba.sh` (`9078b06e7e013db6ab27475a06e9d44165d1c701da81066a0d4e0bcdc2e397a1`), `bench_wave5_full.py` (`f58e5568f0ef4d3b50491679d52f6e2f03f7176bf72bee61111f07552e4590f9`), `bench_qmm_batch8_screen.py` (`8a38dcb37bbb925ccba69f9a214b30e293887829b8eb533f4809b9b9aa16f9ae`).
+
+## Exact Benchmark Commands & Workload Specification
+
+All runs used `MLX_OMARCHY_NO_MLXLM_WARNING=1` with no other `MLX_OMARCHY_*` overrides (all routing defaults active). Base `A` (`PP_A="$WORK/mlx-A:$WORK/sp:$BASE_SP"`) and candidate `B` (`PP_B="$WORK/mlx-B:$WORK/sp:$BASE_SP"`) swapped only the unpacked `mlx` wheel directory inside the same Python 3.14 virtualenv:
+
+```bash
+# 1. Matched 4-arm ABBA (greedy 64 tokens per prompt/gamma; prompts: chat, code, eng; modes: PLAIN, g4, g5, g7)
+PYTHONPATH="$PP_A" "$BASE_PY" bench_wave5_full.py --arm A1_main    --mtp-weights "$MTP" --out "$OUT/ab_A1.json"
+PYTHONPATH="$PP_B" "$BASE_PY" bench_wave5_full.py --arm B1_b8split --mtp-weights "$MTP" --out "$OUT/ab_B1.json"
+PYTHONPATH="$PP_B" "$BASE_PY" bench_wave5_full.py --arm B2_b8split --mtp-weights "$MTP" --out "$OUT/ab_B2.json"
+PYTHONPATH="$PP_A" "$BASE_PY" bench_wave5_full.py --arm A2_main    --mtp-weights "$MTP" --out "$OUT/ab_A2.json"
+
+# 2. Verify-only dispatch traces at L=5 and L=8
+MLX_OMARCHY_TRACE_DISPATCH=1 PYTHONPATH="$PP_A" "$BASE_PY" bench_wave5_full.py --arm trace_A --mode trace_verify --trace-Ls 5,8 --out "$OUT/trace_A.json" 2>"$OUT/trace_A.err"
+MLX_OMARCHY_TRACE_DISPATCH=1 PYTHONPATH="$PP_B" "$BASE_PY" bench_wave5_full.py --arm trace_B --mode trace_verify --trace-Ls 5,8 --out "$OUT/trace_B.json" 2>"$OUT/trace_B.err"
+
+# 3. Matched per-shape kernel microbench + 54-case bit-exactness check
+#    Shapes: 3072x2304 (x96), 1024x2304 (x96), 2304x3072 (x48), 384x2304 (x48),
+#            24x2304 (x48), 32x2304 (x16), 201024x2304 (x1), 6144x2048 (x0)
+#    Weights: mx.quantize(normal((N,K), f32, seed=5000+N%997)*0.05, group_size=64, bits=4, mode="affine") with bf16 scales/biases
+#    Inputs:  normal((1,M,K), f32, seed=6000+M).astype(bf16), M in {4,5,6,8}; warmup=3, reps=7, iters=16 (4 for N>32768)
+#    Exactness: 9 shapes ({3072x2304,1024x2304,2304x3072,384x2304,24x2304,32x2304,6144x2048,520x2048,130x448}) x M={2,4,5,6,7,8}
+#               checked bit-equal (mx.array_equal) against concatenated M=1 slices
+PYTHONPATH="$PP_A" "$BASE_PY" bench_qmm_batch8_screen.py --label micro_A --skip-exact --ms 4,5,6,8 --reps 7 --iters 16 --out "$OUT/micro_A.json"
+PYTHONPATH="$PP_B" "$BASE_PY" bench_qmm_batch8_screen.py --label micro_B              --ms 4,5,6,8 --reps 7 --iters 16 --out "$OUT/micro_B.json"
+
+# 4. Fresh-process Vulkan reopen check
+PYTHONPATH="$PP_B" "$BASE_PY" -c 'import mlx.core as mx; x = mx.ones((4,), dtype=mx.float32); mx.eval(x + x); print("REOPEN_OK", mx.__version__, float((x + x)[0].item()))'
+
+# 5. In-tree C++ unit test (covers K%512!=0 W1 dispatch trace and bit-exactness vs M=1 reference)
+./omarchy_qmv_batch_tests
+```
+
+- **Prompts used in `bench_wave5_full.py` (greedy decoding, 64 generated tokens per arm)**:
+  - `chat`: `"Explain in three concise bullet points why speculative decoding speeds up autoregressive LLM inference without changing the output distribution."`
+  - `code`: `"Review this Python code for bugs, edge cases, and time complexity, then provide a corrected version:"` followed by `binary_search`, `fib`, and `merge_sort` snippets.
+  - `eng`: `"You are designing a fault-tolerant distributed key-value store with Raft consensus. Describe how log compaction via snapshots interacts with slow followers, and list two concrete invariants that prevent data loss during leader elections."`
 
 ## Summary
 
@@ -101,6 +155,8 @@ Both hosts ran the exact same wheel-only-swap harness (`run_qmm_batch8_abba.sh`,
 | `M=5` | 24.87 → 24.94 ms (+0.3%) | 1.00x | 94.6 → 95.8 us (0.99x) | 41.5 → 41.8 us (0.99x) | 84.7 → 85.9 us (0.99x) | 5298.0 → 5264.0 us (1.01x) |
 | `M=6` | 27.64 → 27.61 ms (-0.1%) | 1.00x | 104.4 → 103.8 us (1.01x) | 46.5 → 46.5 us (1.00x) | 96.1 → 96.0 us (1.00x) | 5961.0 → 5946.1 us (1.00x) |
 | `M=8` | 32.77 → 32.91 ms (+0.4%) | 1.00x | 125.4 → 125.9 us (1.00x) | 53.3 → 53.6 us (1.00x) | 115.5 → 117.5 us (0.98x) | 7312.5 → 7282.0 us (1.00x) |
+
+- **M5 Max `QMV_SMALL_T=0` coopmat control probe** (`MLX_OMARCHY_QMV_SMALL_T=0` on `6e45bf3e1`, same `bench_qmm_batch8_screen.py --skip-exact`): summed Inkling-weighted latency across `M={4,5,6,8}` was `106.38 ms` on default `QMV_SMALL_T=8` (`Batch8`) vs `204.02 ms` (`0.52x`) on `QMV_SMALL_T=0` (`QmmPrefillCoopmatM16*`), `203.44 ms` (`0.52x`) with `MLX_OMARCHY_QMM_M16_LDSPAD=1`, `198.43 ms` (`0.54x`) with `+CHUNK=1`, and `203.52 ms` (`0.52x`) with `MLX_OMARCHY_QMM_COOPMAT_WG_PER_CORE=0`. This confirms the shipped 8×8×8 FP32 coopmat route is ~2× slower than `Batch8` at `M=4..8` on M5 Max.
 
 ## Verification & Unit Tests
 
