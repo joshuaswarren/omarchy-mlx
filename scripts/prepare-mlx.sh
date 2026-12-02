@@ -160,6 +160,10 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=3 \
 # fallback in fast.cpp, Vulkan kernel via shaders/int8_matmul.comp.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-int8-matmul.patch"
+# W8A8 prefill-only shadow quant primitives (fast::QuantizeInt8Act,
+# fast::GatherInt8Matmul) paired with Int8MatmulF32CoopDirectOp.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-w8a8-prefill.patch"
 # Bonsai 1-bit / 2-bit affine decode kernels
 # (fast::BonsaiQ1AffineQmv, fast::BonsaiQmvWide, fast::BonsaiQ1Dequantize):
 # omarchy-native Vulkan equivalents of oMLX custom_kernels/bonsai. The

@@ -393,6 +393,7 @@ CapabilityReport apply(const CapabilityReport& hw, const SimulationProfile& prof
   // hardware truth, so the axis can clear it but never grant it.
   if (profile.cooperative_matrix >= 0) {
     caps.cooperative_matrix_f32_8 = profile.cooperative_matrix != 0;
+    if (profile.cooperative_matrix == 0) { caps.cooperative_matrix_s8_16 = false; }
     caps.cooperative_matrix_f16_8 = profile.cooperative_matrix != 0;
     caps.cooperative_matrix_bf16_8 =
         caps.cooperative_matrix_bf16_8 && profile.cooperative_matrix != 0;

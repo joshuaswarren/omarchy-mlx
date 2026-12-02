@@ -1303,6 +1303,15 @@ def main() -> None:
     # chat_template_kwargs. Applies to every template that honors
     # enable_thinking, not only gemma.
     install_thinking_switch(server_module)
+    # Prefill-only W8A8 shadow quantization (int8 weight x int8 activation)
+    # attaches automatically to every served model where int8 fits memory;
+    # decode stays on original 4-bit weights. Set MLX_OMARCHY_W8A8_PREFILL=0
+    # to disable.
+    try:
+        from mlx_omarchy_serve.w8a8_prefill import install_w8a8_prefill_shadow
+        install_w8a8_prefill_shadow(server_module)
+    except Exception as exc:
+        print(f"warning: w8a8 prefill shadow hook unavailable: {exc}", file=sys.stderr)
     install(server_module, limit, trained=trained)
     gate = None
     if getattr(server_module, "BatchGenerator", None) is not None and getattr(server_module, "_run_http_server", None) is not None:

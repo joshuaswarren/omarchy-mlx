@@ -1,0 +1,245 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Zero-staging direct-int8 f32 cooperative-matrix matmul (fast::Int8Matmul).
+// Reads packed int8 X [M, K] and W [N, K] directly as uint32 words (4 signed
+// int8 bytes per word) and unpacks into shared float32 tiles [32, 32] and
+// [64, 32] — eliminating the 4x global VRAM widening copies of
+// int8_matmul_f32coop.comp while staying 100% 0-ULP bit-identical to the
+// exact int32 kernel (int8_matmul_naive.comp).
+//
+// Exactness: every int8*int8 product is <= 16384; summing up to 1024 products
+// in f32 stays <= 2^24, which f32 represents exactly. For groups > 1024
+// (e.g. per-row group == K == 2304/4096), exact integer chunk sums flush every
+// 1024 K-elements into shared int Acc32[32*64], staying exact up to group <=
+// 131072. Shared memory: As (4.5 KiB) + Bs (9.0 KiB) + Drain (1.0 KiB) +
+// Total (8.0 KiB) + Acc32 (8.0 KiB) = 30.5 KiB < 32 KiB M1/M5 limit.
+// Grid-strided over both tile axes (never drops tail tiles under any clamp).
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InX {
+  uint words[];
+} in_x;
+layout(set = 0, binding = 1, std430) readonly buffer InXS {
+  float values[];
+} in_xs;
+layout(set = 0, binding = 2, std430) readonly buffer InW {
+  uint words[];
+} in_w;
+layout(set = 0, binding = 3, std430) readonly buffer InWS {
+  float values[];
+} in_ws;
+layout(set = 0, binding = 4, std430) readonly buffer InB {
+  float values[];
+} in_b;
+layout(set = 0, binding = 5, std430) writeonly buffer OutBF16 {
+  uint16_t values[];
+} out_bf16;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;    // group size (>= 32, multiple of 32, <= 131072)
+  uint output_size;
+  uint lhs_offset;     // in_x byte offset (multiple of 4)
+  uint rhs_offset;     // in_w byte offset (multiple of 4)
+  uint output_offset;  // out_bf16 element offset
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;       // rows
+  uint matrix_n;       // n
+  uint matrix_k;       // k (multiple of 32)
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];       // [0]=xs_offset, [1]=ws_offset, [2]=bias_offset
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+const uint TM = 32u;
+const uint TN = 64u;
+const uint TK = 32u;
+const uint TK4 = 8u;
+const uint S_STRIDE = TK + 4u;  // 36 floats (eliminates bank conflicts)
+const uint MAT = 8u;
+
+shared float As[TM * S_STRIDE];     // 32 * 36 * 4 = 4608 B
+shared float Bs[TN * S_STRIDE];     // 64 * 36 * 4 = 9216 B
+shared float Drain[4u * 64u];       // 4 * 64 * 4  = 1024 B
+shared float Total[TM * TN];        // 32 * 64 * 4 = 8192 B
+shared int Acc32[TM * TN];          // 32 * 64 * 4 = 8192 B (Total = 31232 B < 32 KiB)
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+void main() {
+  const uint rows = params.matrix_m;
+  const uint n = params.matrix_n;
+  const uint k_total = params.matrix_k;
+  const uint k4_total = k_total >> 2u;
+  const uint group = params.reduce_size;
+  const uint groups = k_total / group;
+  const bool chunked = group > 1024u;
+  const uint chunk_mark = chunked ? 1024u : group;
+
+  const uint tid = gl_LocalInvocationID.x;
+  const uint sg = tid >> 5u;    // 0..3
+  const uint lane = tid & 31u;  // 0..31
+  const uint sr = sg >> 1u;     // 0..1 (16 rows each)
+  const uint sc = sg & 1u;      // 0..1 (32 cols each)
+
+  const uint x_word_base = params.lhs_offset >> 2u;
+  const uint w_word_base = params.rhs_offset >> 2u;
+  const uint xs_base = params.shape[0];
+  const uint ws_base = params.shape[1];
+  const uint b_base = params.shape[2];
+
+  const uint n_tiles = (n + TN - 1u) / TN;
+  const uint m_tiles = (rows + TM - 1u) / TM;
+
+  for (uint ty = gl_WorkGroupID.y; ty < m_tiles; ty += gl_NumWorkGroups.y) {
+    const uint wg_row = ty * TM;
+    for (uint tx = gl_WorkGroupID.x; tx < n_tiles; tx += gl_NumWorkGroups.x) {
+      const uint wg_col = tx * TN;
+
+      for (uint q = tid; q < TM * TN; q += 128u) {
+        Total[q] = 0.0f;
+      }
+      barrier();
+
+      for (uint g = 0u; g < groups; ++g) {
+        if (chunked) {
+          for (uint q = tid; q < TM * TN; q += 128u) {
+            Acc32[q] = 0;
+          }
+          barrier();
+        }
+
+        coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator> acc[2][4];
+        for (uint i = 0u; i < 2u; ++i) {
+          for (uint j = 0u; j < 4u; ++j) {
+            acc[i][j] = coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(0.0f);
+          }
+        }
+
+        const uint k_group_base = g * group;
+        for (uint kb = k_group_base; kb < k_group_base + group; kb += TK) {
+          const uint kb4 = kb >> 2u;
+          // Stage A [32, 32] packed int8 -> float (256 uint32 words = 2/thread)
+          for (uint idx = tid; idx < TM * TK4; idx += 128u) {
+            uint r = idx / TK4;
+            uint k4 = idx - r * TK4;
+            uint gm = wg_row + r;
+            int wi = int((gm < rows) ? in_x.words[x_word_base + gm * k4_total + kb4 + k4] : 0u);
+            uint base = r * S_STRIDE + (k4 << 2u);
+            As[base + 0u] = float(bitfieldExtract(wi,  0, 8));
+            As[base + 1u] = float(bitfieldExtract(wi,  8, 8));
+            As[base + 2u] = float(bitfieldExtract(wi, 16, 8));
+            As[base + 3u] = float(bitfieldExtract(wi, 24, 8));
+          }
+          // Stage B [64, 32] packed int8 -> float (512 uint32 words = 4/thread)
+          for (uint idx = tid; idx < TN * TK4; idx += 128u) {
+            uint c = idx / TK4;
+            uint k4 = idx - c * TK4;
+            uint gn = wg_col + c;
+            int wi = int((gn < n) ? in_w.words[w_word_base + gn * k4_total + kb4 + k4] : 0u);
+            uint base = c * S_STRIDE + (k4 << 2u);
+            Bs[base + 0u] = float(bitfieldExtract(wi,  0, 8));
+            Bs[base + 1u] = float(bitfieldExtract(wi,  8, 8));
+            Bs[base + 2u] = float(bitfieldExtract(wi, 16, 8));
+            Bs[base + 3u] = float(bitfieldExtract(wi, 24, 8));
+          }
+          barrier();
+
+          for (uint kk = 0u; kk < TK; kk += MAT) {
+            coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> matA[2];
+            for (uint i = 0u; i < 2u; ++i) {
+              uint r0 = sr * 16u + i * MAT;
+              coopMatLoad(matA[i], As, r0 * S_STRIDE + kk, S_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            for (uint j = 0u; j < 4u; ++j) {
+              uint c0 = sc * 32u + j * MAT;
+              coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> matB;
+              coopMatLoad(matB, Bs, c0 * S_STRIDE + kk, S_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+              for (uint i = 0u; i < 2u; ++i) {
+                acc[i][j] = coopMatMulAdd(matA[i], matB, acc[i][j]);
+              }
+            }
+          }
+          barrier();
+
+          const uint done = (kb + TK) - k_group_base;
+          if (done % chunk_mark == 0u || done == group) {
+            const uint dbase = sg * 64u;
+            for (uint i = 0u; i < 2u; ++i) {
+              const uint lr0 = sr * 16u + i * MAT;
+              for (uint j = 0u; j < 4u; ++j) {
+                const uint lc0 = sc * 32u + j * MAT;
+                coopMatStore(acc[i][j], Drain, dbase, MAT, gl_CooperativeMatrixLayoutRowMajor);
+                barrier();
+                for (uint e = lane; e < 64u; e += 32u) {
+                  uint lr = lr0 + (e >> 3u);
+                  uint lc = lc0 + (e & 7u);
+                  float v = Drain[dbase + e];
+                  if (chunked) {
+                    Acc32[lr * TN + lc] += int(v);
+                  } else {
+                    uint gm = wg_row + lr;
+                    if (gm < rows) {
+                      Total[lr * TN + lc] += v * in_xs.values[xs_base + gm * groups + g];
+                    }
+                  }
+                }
+                barrier();
+                if (chunked && done < group) {
+                  acc[i][j] = coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(0.0f);
+                }
+              }
+            }
+            if (chunked && done == group) {
+              barrier();
+              for (uint q = tid; q < TM * TN; q += 128u) {
+                uint lr = q / TN;
+                uint gm = wg_row + lr;
+                if (gm < rows) {
+                  Total[q] += float(Acc32[q]) * in_xs.values[xs_base + gm * groups + g];
+                }
+              }
+              barrier();
+            }
+          }
+        }
+      }
+
+      barrier();
+      for (uint q = tid; q < TM * TN; q += 128u) {
+        uint lr = q / TN;
+        uint lc = q - lr * TN;
+        uint gm = wg_row + lr;
+        uint gn = wg_col + lc;
+        if (gm < rows && gn < n) {
+          float y = Total[q] * in_ws.values[ws_base + gn] + in_b.values[b_base + gn];
+          out_bf16.values[params.output_offset + gm * n + gn] = bf16_store(y);
+        }
+      }
+      barrier();
+    }
+  }
+}

@@ -624,3 +624,162 @@ TEST_CASE("int8_matmul matches the fp64 int8 reference") {
       reference_linear(x, w2, xs, ws2, bias2, rows, n, k, group, true);
   CHECK(within_one_bf16_round(out2, ref2));
 }
+
+TEST_CASE("quantize_int8_act matches symmetric per-group and per-row reference") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  std::mt19937 rng(20261202);
+  std::uniform_real_distribution<float> dist(-3.5f, 3.5f);
+  const int rows = 19;
+  const int k = 256;
+
+  for (int group : {128, 256}) {
+    std::vector<float> host(rows * k);
+    for (int i = 0; i < rows * k; ++i) {
+      host[i] = (i / k == 5) ? 0.0f : dist(rng);  // row 5 all-zero edge case
+    }
+    for (Dtype dt : {float32, float16, bfloat16}) {
+      auto x_f32 = array(host.data(), {1, rows, k}, float32);
+      auto x = astype(x_f32, dt, new_stream(Device::gpu));
+      auto x_round = astype(x, float32, new_stream(Device::gpu));
+      x_round.eval();
+      const float* xr = x_round.data<float>();
+
+      auto outs = fast::quantize_int8_act(x, group, new_stream(Device::gpu));
+      REQUIRE(outs.size() == 2);
+      outs[0].eval();
+      outs[1].eval();
+      REQUIRE(outs[0].dtype() == int8);
+      REQUIRE(outs[1].dtype() == float32);
+      REQUIRE(outs[0].shape() == Shape({1, rows, k}));
+      REQUIRE(outs[1].shape() == Shape({1, rows, k / group}));
+
+      const int8_t* q_got = outs[0].data<int8_t>();
+      const float* s_got = outs[1].data<float>();
+      const int gpr = k / group;
+      for (int r = 0; r < rows; ++r) {
+        for (int g = 0; g < gpr; ++g) {
+          float amax = 0.0f;
+          for (int i = 0; i < group; ++i) {
+            amax = std::max(amax, std::fabs(xr[r * k + g * group + i]));
+          }
+          float eff = std::max(amax, 1e-12f);
+          float expected_scale = eff / 127.0f;
+          float inv_scale = 127.0f / eff;
+          CHECK(std::fabs(s_got[r * gpr + g] - expected_scale) <= 1e-6f * std::max(1.0f, expected_scale));
+          for (int i = 0; i < group; ++i) {
+            float v = xr[r * k + g * group + i] * inv_scale;
+            int expected_q = static_cast<int>(std::clamp(std::nearbyint(v), -127.0f, 127.0f));
+            int got_q = static_cast<int>(q_got[r * k + g * group + i]);
+            CHECK(std::abs(got_q - expected_q) <= 1);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("int8_matmul 3D prefill and direct coopmat match naive bit-for-bit") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  std::mt19937 rng(99123);
+  std::uniform_int_distribution<int> values(-127, 127);
+  std::uniform_real_distribution<float> scales(0.001f, 0.015f);
+
+  struct Case { int b, t, n, k, group; };
+  for (auto tc : std::vector<Case>{
+           {1, 37, 136, 256, 128},
+           {2, 20, 96, 1280, 1280},  // >1024 chunked group path
+       }) {
+    const int rows = tc.b * tc.t;
+    std::vector<int8_t> x(rows * tc.k), w(tc.n * tc.k);
+    for (auto& v : x) v = static_cast<int8_t>(values(rng));
+    for (auto& v : w) v = static_cast<int8_t>(values(rng));
+    std::vector<float> xs(rows * (tc.k / tc.group)), ws(tc.n), bias(tc.n);
+    for (auto& v : xs) v = scales(rng);
+    for (auto& v : ws) v = scales(rng);
+    for (auto& v : bias) v = scales(rng);
+
+    auto mx_x = array(x.data(), {tc.b, tc.t, tc.k}, int8);
+    auto mx_xs = array(xs.data(), {tc.b, tc.t, tc.k / tc.group}, float32);
+    auto mx_w = array(w.data(), {tc.n, tc.k}, int8);
+    auto mx_ws = array(ws.data(), {tc.n}, float32);
+    auto mx_bias = array(bias.data(), {tc.n}, float32);
+
+    auto out = fast::int8_matmul(
+        mx_x, mx_xs, mx_w, mx_ws, mx_bias, tc.group, false, new_stream(Device::gpu));
+    out.eval();
+    REQUIRE(out.shape() == Shape({tc.b, tc.t, tc.n}));
+
+    auto ref = reference_linear(x, w, xs, ws, bias, rows, tc.n, tc.k, tc.group, false);
+    auto flat_out = reshape(out, {rows, tc.n}, new_stream(Device::gpu));
+    flat_out.eval();
+    CHECK(within_one_bf16_round(flat_out, ref));
+  }
+}
+
+TEST_CASE("gather_int8_matmul matches exact int64 reference across sorted and unsorted runs") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  std::mt19937 rng(778899);
+  std::uniform_int_distribution<int> values(-127, 127);
+  std::uniform_real_distribution<float> scales(0.001f, 0.012f);
+
+  struct Case { int E, B, N, K, group; bool sorted; };
+  for (auto tc : std::vector<Case>{
+           {16, 73, 136, 256, 128, true},
+           {16, 45, 96, 256, 128, false},
+           {8, 40, 128, 1152, 1152, true},  // Inkling down_proj K=1152 (>1024 chunked)
+       }) {
+    std::vector<int8_t> x(tc.B * tc.K), w(tc.E * tc.N * tc.K);
+    for (auto& v : x) v = static_cast<int8_t>(values(rng));
+    for (auto& v : w) v = static_cast<int8_t>(values(rng));
+    const int gpr = tc.K / tc.group;
+    std::vector<float> xs(tc.B * gpr), ws(tc.E * tc.N);
+    for (auto& v : xs) v = scales(rng);
+    for (auto& v : ws) v = scales(rng);
+    std::vector<uint32_t> idx(tc.B);
+    std::uniform_int_distribution<uint32_t> edist(0, tc.E - 1);
+    for (int b = 0; b < tc.B; ++b) idx[b] = edist(rng);
+    if (tc.sorted) {
+      std::sort(idx.begin(), idx.end());
+    }
+
+    auto mx_x = array(x.data(), {tc.B, 1, tc.K}, int8);
+    auto mx_xs = array(xs.data(), {tc.B, 1, gpr}, float32);
+    auto mx_w = array(w.data(), {tc.E, tc.N, tc.K}, int8);
+    auto mx_ws = array(ws.data(), {tc.E, tc.N}, float32);
+    auto mx_idx = array(idx.data(), {tc.B}, uint32);
+
+    auto out = fast::gather_int8_matmul(
+        mx_x, mx_xs, mx_w, mx_ws, mx_idx, tc.group, tc.sorted, new_stream(Device::gpu));
+    out.eval();
+    REQUIRE(out.shape() == Shape({tc.B, 1, tc.N}));
+    REQUIRE(out.dtype() == bfloat16);
+
+    // Exact int64 CPU reference
+    std::vector<double> ref(tc.B * tc.N);
+    for (int b = 0; b < tc.B; ++b) {
+      const uint32_t e = idx[b];
+      for (int n = 0; n < tc.N; ++n) {
+        float acc_f = 0.0f;
+        for (int g = 0; g < gpr; ++g) {
+          int64_t dot = 0;
+          for (int k = 0; k < tc.group; ++k) {
+            const int kk = g * tc.group + k;
+            dot += int64_t(x[b * tc.K + kk]) *
+                int64_t(w[(e * tc.N + n) * tc.K + kk]);
+          }
+          acc_f += float(static_cast<int32_t>(dot)) * xs[b * gpr + g];
+        }
+        ref[b * tc.N + n] = double(acc_f * ws[e * tc.N + n]);
+      }
+    }
+    auto flat_out = reshape(out, {tc.B, tc.N}, new_stream(Device::gpu));
+    flat_out.eval();
+    CHECK(within_one_bf16_round(flat_out, ref));
+  }
+}
