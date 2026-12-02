@@ -1,0 +1,288 @@
+"""Amazon Ergo adapter tests (CPU): logits against transformers ErgoForCausalLM on tiny random weights.
+
+fixtures/ergo/ergo_tiny_reference.json holds the fp32 logits transformers computes from the bf16-layout checkpoint of
+fixtures/ergo/weights.py (regenerate with fixtures/ergo/generate_fixture.py). The tests rebuild the same weights and load
+them through the class in the Ergo-bf16 layout and in the packed MXFP4 layout of Amazon-FMR/Ergo, then compare every
+position, one-shot and through the KV caches past the sliding window. It is not a model-quality test.
+"""
+
+import importlib
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "ergo"
+for path in (REPO / "serve", FIXTURES):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+
+mx = pytest.importorskip("mlx.core")
+pytest.importorskip("mlx_lm")
+
+import mlx_omarchy_ergo  # noqa: E402
+import weights  # noqa: E402
+
+def setUpModule():
+    """Print which MLX binary the numbers below come from (AGENTS.md test rules)."""
+    sys.path.insert(0, str(REPO / "scripts"))
+    from mlx_provenance import native_provenance, provenance_line
+
+    for kwargs in ({}, {"upstream_cpu": True}):
+        try:
+            print(provenance_line(native_provenance(**kwargs)), flush=True)
+            return
+        except Exception as exc:  # the macOS probe fails on Linux and the reverse
+            error = exc
+    print(f"provenance: unresolved ({error})", flush=True)
+
+
+REFERENCE = json.loads((FIXTURES / "ergo_tiny_reference.json").read_text())
+LOGITS = np.array(REFERENCE["logits"], dtype=np.float32)
+IDS = mx.array(REFERENCE["ids"])[None]
+MAX_ABS = 1e-4
+
+
+def _module():
+    mlx_omarchy_ergo.register()
+    return importlib.import_module(mlx_omarchy_ergo.MODEL_NAME)
+
+
+def _dense_model():
+    module = _module()
+    model = module.Model(module.ModelArgs.from_dict(weights.CONFIG))
+    dense, _, _ = weights.make_weights()
+    model.load_weights(list(model.sanitize({k: mx.array(v) for k, v in dense.items()}).items()), strict=True)
+    mx.eval(model.parameters())
+    return model
+
+
+def _incremental(model, prefill):
+    cache = model.make_cache()
+    out = [model(IDS[:, :prefill], cache=cache)[0]]
+    for t in range(prefill, IDS.shape[1]):
+        out.append(model(IDS[:, t : t + 1], cache=cache)[0])
+    return np.array(mx.concatenate(out, axis=0))
+
+
+class ErgoLogitsTests(unittest.TestCase):
+    def test_reference_inputs_match_the_weights(self):
+        self.assertEqual(REFERENCE["ids"], weights.make_weights()[2].tolist())
+
+    def test_one_shot_logits_match_transformers(self):
+        got = np.array(_dense_model()(IDS)[0])
+        np.testing.assert_allclose(got, LOGITS, atol=MAX_ABS, rtol=0)
+
+    def test_cached_decode_past_the_window_matches_transformers(self):
+        # 24 tokens against a window of 8: the sliding layers rotate their cache, the global layers keep everything.
+        model = _dense_model()
+        for prefill in (1, 5, 11):
+            np.testing.assert_allclose(_incremental(model, prefill), LOGITS, atol=MAX_ABS, rtol=0, err_msg=f"{prefill=}")
+
+    def _check_packed(self, state, quantization_config, mode, bits, f8_keys=()):
+        from mlx_lm.utils import load_model
+
+        _module()
+        with tempfile.TemporaryDirectory() as tmp:
+            weights.write_safetensors(f"{tmp}/model.safetensors", state, f8_keys)
+            Path(tmp, "config.json").write_text(json.dumps({**weights.CONFIG, "quantization_config": quantization_config}))
+            model, _ = load_model(Path(tmp))
+        fc1 = model.model.layers[1].mlp.switch_mlp.fc1
+        self.assertEqual((type(fc1).__name__, fc1.mode, fc1.bits, fc1.group_size), ("QuantizedSwitchLinear", mode, bits, 32))
+        self.assertEqual(model.model.layers[1].self_attn.qkv_proj.weight.dtype, mx.float32)
+        np.testing.assert_allclose(np.array(model(IDS)[0]), LOGITS, atol=MAX_ABS, rtol=0)
+        np.testing.assert_allclose(_incremental(model, 5), LOGITS, atol=MAX_ABS, rtol=0)
+
+    def test_mxfp4_checkpoint_loads_packed_and_matches(self):
+        _, mxfp4, _ = weights.make_weights()
+        self._check_packed(mxfp4, {"quant_method": "mxfp4"}, "mxfp4", 4)
+
+    def test_mxfp8_checkpoint_loads_packed_and_matches(self):
+        mxfp8 = weights.to_mxfp8(weights.make_weights()[1])
+        f8 = {k for k in mxfp8 if f"{k}_scale" in mxfp8}
+        config = {"quant_method": "mxfp8", "activation_scheme": "dynamic", "weight_block_size": [1, 32]}
+        self._check_packed(mxfp8, config, "mxfp8", 8, f8)
+
+    def test_sanitize_passes_converted_weights_through(self):
+        from mlx.utils import tree_flatten
+
+        model = _dense_model()
+        converted = dict(tree_flatten(model.parameters()))
+        self.assertEqual(model.sanitize(converted).keys(), converted.keys())
+
+    def _split(self, rank, prune):
+        from unittest import mock
+
+        model = _dense_model()
+
+        class Group:
+            def rank(self):
+                return rank
+
+            def size(self):
+                return 2
+
+        with mock.patch.dict("os.environ", {"MLX_OMARCHY_PIPELINE_PRUNE": "1" if prune else "0"}):
+            model.model.pipeline(Group())  # even split: rank 0 runs layers 4-7, rank 1 layers 0-3
+        return model
+
+    def test_pipeline_split_keeps_the_layer_numbers(self):
+        model = self._split(0, prune=False)
+        self.assertEqual([model.args.is_sliding(i) for i in range(4, 8)], [layer.self_attn.is_sliding for layer in model.layers])
+        self.assertEqual(len(model.make_cache()), 4)
+        self.assertIsInstance(model.make_cache()[-1], importlib.import_module("mlx_lm.models.cache").KVCache)
+        self.assertEqual(model.model.embed_tokens.weight.shape, (128, 64))
+
+    def test_pruning_drops_only_the_tensors_a_rank_never_reads(self):
+        from mlx.utils import tree_flatten
+
+        last = dict(tree_flatten(self._split(0, prune=True).parameters()))
+        self.assertIn("lm_head.weight", last)
+        self.assertNotIn("model.embed_tokens.weight", last)
+        first = self._split(1, prune=True)
+        names = dict(tree_flatten(first.parameters()))
+        self.assertIn("model.embed_tokens.weight", names)
+        self.assertEqual(names["lm_head.weight"].dtype, mx.uint8)
+        with self.assertRaises(RuntimeError):
+            first.lm_head(mx.zeros((1, 64)))
+        unpruned = dict(tree_flatten(self._split(1, prune=False).parameters()))
+        self.assertEqual(unpruned["lm_head.weight"].dtype, mx.float32)
+
+
+class RegistrationTests(unittest.TestCase):
+    def test_register_is_idempotent(self):
+        mlx_omarchy_ergo.register()
+        self.assertTrue(mlx_omarchy_ergo.is_registered())
+        self.assertFalse(mlx_omarchy_ergo.register())
+
+    def test_unknown_routing_is_refused(self):
+        module = _module()
+        with self.assertRaises(ValueError):
+            module.ModelArgs.from_dict({**weights.CONFIG, "moe_routing_method": "softmax_topk"})
+
+
+class ExpertStreamingTests(unittest.TestCase):
+    def _check(self, state, method, f8_keys=()):
+        from mlx.utils import tree_flatten
+        from mlx_lm.utils import load_model
+
+        from mlx_omarchy_ergo.stream import stream_experts
+
+        _module()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = weights.write_checkpoint(tmp, state, method, f8_keys)
+            resident, _ = load_model(path)
+            model, _ = load_model(path, lazy=True)
+            # a cache of three experts' fc1 or fc2 forces evictions: each step needs 2 experts x 2 tensors per layer
+            one = resident.model.layers[1].mlp.switch_mlp.fc1
+            per = (one.weight.nbytes + one.scales.nbytes) // weights.CONFIG["num_experts"]
+            store = stream_experts(model, path, set(range(2, 8)), cache_bytes=3 * per)
+            mx.eval(model.parameters())
+            held = dict(tree_flatten(model.parameters()))
+            self.assertEqual(held["model.layers.5.mlp.switch_mlp.switch.fc1.weight"].shape[0], 0)
+            self.assertEqual(held["model.layers.1.mlp.switch_mlp.fc1.weight"].shape[0], weights.CONFIG["num_experts"])
+            np.testing.assert_array_equal(np.array(model(IDS)), np.array(resident(IDS)))
+            np.testing.assert_array_equal(_incremental(model, 5), _incremental(resident, 5))
+        self.assertGreater(store.misses, 0)
+        self.assertLessEqual(store.held, 3 * per)
+        self.assertEqual(store.read_bytes, store.misses * per)
+
+    def test_streamed_mxfp4_layers_match_resident_layers_exactly(self):
+        self._check(weights.make_weights()[1], "mxfp4")
+
+    def test_streamed_mxfp8_layers_match_resident_layers_exactly(self):
+        mxfp8 = weights.to_mxfp8(weights.make_weights()[1])
+        self._check(mxfp8, "mxfp8", {k for k in mxfp8 if f"{k}_scale" in mxfp8})
+
+    def test_a_cache_that_holds_everything_reads_each_expert_once(self):
+        from mlx_lm.utils import load_model
+
+        from mlx_omarchy_ergo.stream import stream_experts
+
+        _module()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = weights.write_checkpoint(tmp, weights.make_weights()[1], "mxfp4")
+            model, _ = load_model(path, lazy=True)
+            store = stream_experts(model, path, set(range(8)), cache_bytes=1 << 30)
+            mx.eval(model(IDS))
+            first = store.misses
+            mx.eval(model(IDS))
+        self.assertEqual(store.misses, first)
+        self.assertGreater(store.hits, 0)
+
+    def test_the_cache_evicts_the_least_recently_used_expert(self):
+        from mlx_omarchy_ergo.stream import ExpertStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = weights.write_checkpoint(tmp, weights.make_weights()[1], "mxfp4")
+            probe = ExpertStore(path, 1 << 30)
+            per = sum(a.nbytes for a in probe.get(1, "fc1", 0))
+            store = ExpertStore(path, 2 * per)
+            for expert in (0, 1, 0, 2):
+                store.get(1, "fc1", expert)
+            self.assertEqual(list(store.cache), [(1, "fc1", 0), (1, "fc1", 2)])
+            np.testing.assert_array_equal(np.array(store.get(1, "fc1", 2)[0]), np.array(probe.get(1, "fc1", 2)[0]))
+
+
+class IntegrationTests(unittest.TestCase):
+    def test_a_head_swapped_for_a_function_is_called_with_the_hidden_state(self):
+        # omarchy-cluster's _share_token replaces lm_head with a plain function on every rank but 0
+        model = _dense_model()
+        seen = []
+        model.lm_head = lambda h: seen.append(h.dtype) or mx.zeros((*h.shape[:-1], 128))
+        mx.eval(model(IDS))
+        self.assertEqual(seen, [mx.float32])
+
+    def test_converted_packed_experts_reload(self):
+        from mlx.utils import tree_flatten
+        from mlx_lm.utils import load_model
+
+        module = _module()
+        mxfp8 = weights.to_mxfp8(weights.make_weights()[1])
+        for state, method, f8 in ((weights.make_weights()[1], "mxfp4", ()), (mxfp8, "mxfp8", {k for k in mxfp8 if f"{k}_scale" in mxfp8})):
+            with tempfile.TemporaryDirectory() as tmp:
+                model, _ = load_model(weights.write_checkpoint(tmp, state, method, f8))
+            converted = dict(tree_flatten(model.parameters()))
+            fresh = module.Model(module.ModelArgs.from_dict(weights.CONFIG))
+            fresh.load_weights(list(fresh.sanitize(converted).items()), strict=True)
+            np.testing.assert_array_equal(np.array(fresh(IDS)), np.array(model(IDS)), err_msg=method)
+
+    def test_the_runner_streams_every_moe_layer_and_generates(self):
+        import contextlib
+        import io
+
+        from tokenizers import Tokenizer, models, pre_tokenizers
+
+        from mlx_omarchy_ergo import run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = weights.write_checkpoint(tmp, weights.make_weights()[1], "mxfp4")
+            tok = Tokenizer(models.WordLevel({("<unk>" if i == 0 else f"t{i}"): i for i in range(128)}, unk_token="<unk>"))
+            tok.pre_tokenizer = pre_tokenizers.Whitespace()
+            tok.save(str(path / "tokenizer.json"))
+            (path / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "PreTrainedTokenizerFast"}))
+            model, _, store = run.load(path, "all", 0.001)
+            kinds = [type(layer.mlp.switch_mlp).__name__ for layer in model.model.layers[1:]]
+            self.assertEqual(kinds, ["StreamedSwitchMLP"] * 7)
+            self.assertIsNotNone(store)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                run.main([str(path), "--raw", "--prompt", "t5 t9 t17", "--max-tokens", "4", "--stream-gb", "0.001"])
+        self.assertIn("generated 4 tok", out.getvalue())
+        self.assertRegex(out.getvalue(), r"^provenance: mlx ")
+        self.assertRegex(out.getvalue(), r"expert cache: \d+ hits, [1-9]\d* misses")
+
+    def test_the_runner_refuses_a_checkpoint_with_a_missing_shard(self):
+        from mlx_omarchy_ergo import run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = weights.write_checkpoint(tmp, weights.make_weights()[1], "mxfp4")
+            (path / "model-00000.safetensors").unlink()  # embedding, norm and head
+            for stream in ("all", "none"):
+                with self.assertRaises(ValueError, msg=stream):
+                    run.load(path, stream, 0.001)
