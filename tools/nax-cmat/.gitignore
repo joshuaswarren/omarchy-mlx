@@ -1,0 +1,6 @@
+# built on-lab by run-m5.sh build; only the prebuilt fp8/e5m2 1-tile
+# SPVs are tracked (lab glslc cannot emit Float8EXT)
+naxcmat
+nax_*.spv
+!nax_fp8.spv
+!nax_e5m2.spv
