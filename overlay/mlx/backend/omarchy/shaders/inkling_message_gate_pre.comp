@@ -12,6 +12,7 @@
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -43,6 +44,8 @@ layout(push_constant) uniform Params {
   uint out_strides[4];
 } params;
 
+#define S_X_CAP 3072u
+shared float s_x[S_X_CAP];
 shared float s_red[256];
 
 uint16_t bf16_store(float v) {
@@ -63,17 +66,55 @@ void main() {
     return;
   }
 
+  bool use_smem = (D <= S_X_CAP);
+  const uint CHUNK = 8u;
   float sum_sq = 0.0;
   if (half_idx == 0u) {
     uint base = params.lhs_offset + t * D;
-    for (uint d = tid; d < D; d += 256u) {
+    uint d = tid;
+    for (; d + (CHUNK - 1u) * 256u < D; d += CHUNK * 256u) {
+      float xv[CHUNK];
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        xv[i] = h_data.values[base + d + i * 256u];
+      }
+      if (use_smem) {
+        [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+          s_x[d + i * 256u] = xv[i];
+        }
+      }
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        sum_sq = fma(xv[i], xv[i], sum_sq);
+      }
+    }
+    for (; d < D; d += 256u) {
       float v = h_data.values[base + d];
+      if (use_smem) {
+        s_x[d] = v;
+      }
       sum_sq = fma(v, v, sum_sq);
     }
   } else {
     uint base = params.rhs_offset + t * D;
-    for (uint d = tid; d < D; d += 256u) {
+    uint d = tid;
+    for (; d + (CHUNK - 1u) * 256u < D; d += CHUNK * 256u) {
+      float xv[CHUNK];
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        xv[i] = msg_data.values[base + d + i * 256u];
+      }
+      if (use_smem) {
+        [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+          s_x[d + i * 256u] = xv[i];
+        }
+      }
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        sum_sq = fma(xv[i], xv[i], sum_sq);
+      }
+    }
+    for (; d < D; d += 256u) {
       float v = msg_data.values[base + d];
+      if (use_smem) {
+        s_x[d] = v;
+      }
       sum_sq = fma(v, v, sum_sq);
     }
   }
@@ -89,14 +130,48 @@ void main() {
 
   float inv_rms = inversesqrt(s_red[0] / float(D) + params.alpha);
   uint o_base = params.output_offset + t * (2u * D) + half_idx * D;
-  if (half_idx == 0u) {
+  if (use_smem) {
+    uint d = tid;
+    for (; d + (CHUNK - 1u) * 256u < D; d += CHUNK * 256u) {
+      float xv[CHUNK];
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        xv[i] = s_x[d + i * 256u];
+      }
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        out_data.values[o_base + d + i * 256u] = bf16_store(xv[i] * inv_rms);
+      }
+    }
+    for (; d < D; d += 256u) {
+      out_data.values[o_base + d] = bf16_store(s_x[d] * inv_rms);
+    }
+  } else if (half_idx == 0u) {
     uint base = params.lhs_offset + t * D;
-    for (uint d = tid; d < D; d += 256u) {
+    uint d = tid;
+    for (; d + (CHUNK - 1u) * 256u < D; d += CHUNK * 256u) {
+      float xv[CHUNK];
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        xv[i] = h_data.values[base + d + i * 256u];
+      }
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        out_data.values[o_base + d + i * 256u] = bf16_store(xv[i] * inv_rms);
+      }
+    }
+    for (; d < D; d += 256u) {
       out_data.values[o_base + d] = bf16_store(h_data.values[base + d] * inv_rms);
     }
   } else {
     uint base = params.rhs_offset + t * D;
-    for (uint d = tid; d < D; d += 256u) {
+    uint d = tid;
+    for (; d + (CHUNK - 1u) * 256u < D; d += CHUNK * 256u) {
+      float xv[CHUNK];
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        xv[i] = msg_data.values[base + d + i * 256u];
+      }
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        out_data.values[o_base + d + i * 256u] = bf16_store(xv[i] * inv_rms);
+      }
+    }
+    for (; d < D; d += 256u) {
       out_data.values[o_base + d] = bf16_store(msg_data.values[base + d] * inv_rms);
     }
   }

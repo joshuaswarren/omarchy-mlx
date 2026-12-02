@@ -3,6 +3,7 @@
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
 #ifdef USE_SG32
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
@@ -48,15 +49,29 @@ uint16_t read_win(uint b, uint L, uint Km1, uint C, uint pos, uint c) {
 float compute_r(uint b, uint l, uint L, uint Km1, uint K, uint C, uint c,
                 uint x_b, uint br_b, bool add_res) {
   uint w_base = params.aux_offset + c * K;
+  const uint K_CHUNK = 4u;
+  float xv = bf16_load(x_data.values[x_b + c]);
+  float brv = add_res ? bf16_load(bres_data.values[br_b + c]) : 0.0;
   float conv = 0.0;
-  for (uint k = 0u; k < K; ++k) {
+  uint k = 0u;
+  for (; k + (K_CHUNK - 1u) < K; k += K_CHUNK) {
+    float winv[K_CHUNK];
+    float wv[K_CHUNK];
+    [[unroll]] for (uint i = 0u; i < K_CHUNK; ++i) {
+      winv[i] = bf16_load(read_win(b, L, Km1, C, l + k + i, c));
+      wv[i] = bf16_load(weight_data.values[w_base + k + i]);
+    }
+    [[unroll]] for (uint i = 0u; i < K_CHUNK; ++i) {
+      conv = fma(winv[i], wv[i], conv);
+    }
+  }
+  for (; k < K; ++k) {
     conv = fma(bf16_load(read_win(b, L, Km1, C, l + k, c)),
                bf16_load(weight_data.values[w_base + k]), conv);
   }
-  float xv = bf16_load(x_data.values[x_b + c]);
   float conv_r = bf16_load(bf16_store(conv));
   float h_bf16 = bf16_load(bf16_store((conv_r + xv) * params.alpha));
-  return add_res ? (bf16_load(bres_data.values[br_b + c]) + h_bf16) : h_bf16;
+  return add_res ? (brv + h_bf16) : h_bf16;
 }
 
 void main() {
@@ -108,7 +123,18 @@ void main() {
   float inv_rms = inversesqrt(total_sq / float(C) + params.beta);
   uint on_b = params.shape[1] + bl * C;
   if (use_smem) {
-    for (uint c = tid; c < C; c += 256u) {
+    const uint CHUNK = 8u;
+    uint c = tid;
+    for (; c + (CHUNK - 1u) * 256u < C; c += CHUNK * 256u) {
+      float sv[CHUNK];
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        sv[i] = s_vals[c + i * 256u];
+      }
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        onorm_data.values[on_b + c + i * 256u] = sv[i] * inv_rms;
+      }
+    }
+    for (; c < C; c += 256u) {
       onorm_data.values[on_b + c] = s_vals[c] * inv_rms;
     }
   } else {

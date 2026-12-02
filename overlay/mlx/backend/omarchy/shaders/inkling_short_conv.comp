@@ -46,6 +46,27 @@ void main() {
 
   // Decode fast path (L == 1): zero local arrays, zero scratch-memory spill.
   if (L == 1u) {
+    if (K == 4u) {
+      uint16_t r0 = state_data.values[st_base];
+      uint16_t r1 = state_data.values[st_base + C];
+      uint16_t r2 = state_data.values[st_base + 2u * C];
+      uint16_t xr = x_data.values[x_base];
+      float w0 = bf16_load(weight_data.values[w_base]);
+      float w1 = bf16_load(weight_data.values[w_base + 1u]);
+      float w2 = bf16_load(weight_data.values[w_base + 2u]);
+      float w3 = bf16_load(weight_data.values[w_base + 3u]);
+      float xv = bf16_load(xr);
+      float conv = fma(bf16_load(r0), w0, 0.0);
+      conv = fma(bf16_load(r1), w1, conv);
+      conv = fma(bf16_load(r2), w2, conv);
+      conv = fma(xv, w3, conv);
+      float conv_r = bf16_load(bf16_store(conv));
+      out_data.values[o_base] = bf16_store((conv_r + xv) * params.alpha);
+      new_state_data.values[nst_base] = r1;
+      new_state_data.values[nst_base + C] = r2;
+      new_state_data.values[nst_base + 2u * C] = xr;
+      return;
+    }
     uint16_t xr = x_data.values[x_base];
     float xv = bf16_load(xr);
     float conv = 0.0;
