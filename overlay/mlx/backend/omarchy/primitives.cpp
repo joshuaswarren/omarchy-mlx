@@ -4177,6 +4177,70 @@ void dispatch_gather_qmm(
             omarchy::kMaxComputeGroupCountX);
     return;
   }
+  // Direct tiled sorted-expert FP prefill route (shaders/gather_qmm_tile_fp.comp):
+  // nvfp4 (bits=4, group=16, optional out_global_scale), mxfp4 (bits=4, group=32),
+  // mxfp8 (bits=8, group=32). Dequantizes a 64x64 weight tile once per sorted
+  // expert run across up to 32 rows with zero staging copies, eliminating 15x+
+  // weight re-reads during long MoE prefill on Apple M5 Max (G17C) where it
+  // measured +45.8% at ~48 rows/expert (long512). Gated off by default on G13
+  // and all non-G17C parts (where #1473 measured -35% on code_250 and -2.5%
+  // on long512 vs GatherQmmFpWord*) and below 24 rows/expert on default runs
+  // (so code_250 at 15.6 rows/expert and decode/verify stay on
+  // GatherQmmFpWord*). MLX_OMARCHY_GATHER_QMM_TILE=1 forces it on at
+  // >= 4 rows/expert for tests.
+  const bool tile_fp_forced =
+      tile_env != nullptr && tile_env[0] != '\0' && tile_env[0] != '0';
+  const size_t tile_fp_min_per_expert = tile_fp_forced ? 4u : 24u;
+  const bool use_tile_fp = right_sorted && fp_mode && m == 1 && transpose &&
+      fp_layout_ok && index_count >= 64 &&
+      index_count >= tile_fp_min_per_expert * tile_experts &&
+      omarchy::gather_qmm_tile_fp_default_part(tile_caps.device_name) &&
+      (direct_env == nullptr || direct_env[0] != '0') &&
+      k % 64 == 0 && n % 64 == 0 &&
+      (out.dtype() == bfloat16 || out.dtype() == float16) &&
+      tile_caps.storage_buffer_16bit_access &&
+      kGatherQmmTileSharedBytes <= tile_caps.max_compute_shared_memory_size &&
+      tile_row_groups <= omarchy::kMaxComputeGroupCountX &&
+      encoder.device().compute().binding_limit() >= 7 &&
+      scales_d.size() <= std::numeric_limits<uint32_t>::max();
+  if (use_tile_fp) {
+    if (gs_d) {
+      if (gs_d->size() > 1) {
+        size_t experts = 1;
+        for (int axis = 0; axis + 2 < w.ndim(); ++axis) {
+          experts *= static_cast<size_t>(w.shape(axis));
+        }
+        if (gs_d->size() < experts) {
+          omarchy::unsupported(tag + " global scale size", out);
+        }
+        params.flags |= 2u;
+      }
+      params.flags |= 4u;
+      params.aux_size = checked_u32(gs_d->offset() / 4, tag, out);
+    }
+    params.shape[2] = checked_u32(scales_d.offset() / 4, tag, out);
+    params.in_strides[0] = checked_u32(lhs_d.offset() / 4, tag, out);
+    params.out_strides[0] = checked_u32(rhs_d.offset() / 4, tag, out);
+    std::array<omarchy::ComputeBinding, 7> fp_tile_bindings{
+        binding(x_d),
+        binding(scales_d),
+        binding(w_d),
+        binding(out),
+        binding(lhs_d),
+        binding(rhs_d),
+        gs_d ? binding(*gs_d) : binding(rhs_d)};
+    const omarchy::ComputeKernel fp_tile_kernel =
+        out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmTileFpF16
+                               : omarchy::ComputeKernel::GatherQmmTileFpBF16;
+    encoder.dispatch_compute(
+        fp_tile_kernel,
+        fp_tile_bindings,
+        params,
+        checked_u32(n / 64, tag, out),
+        tile_row_groups,
+        1u);
+    return;
+  }
   // Direct word-per-lane multi-row FP decode route (shaders/gather_qmm_fp_word.comp):
   // nvfp4 (group 16, with or without output global scale), mxfp4 (group 32),
   // mxfp8 (group 32). Binds scales, indices, and optional out_global_scale in
@@ -7898,7 +7962,8 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
       /* fp_mode = */ true,
       has_gs ? std::optional<array>(inputs[3]) : std::nullopt,
       out,
-      out.primitive().stream());
+      out.primitive().stream(),
+      right_sorted_);
 }
 
 
@@ -23177,8 +23242,10 @@ void DepthAttention::eval_gpu(
 
   std::array<omarchy::ComputeBinding, 4> bindings{
       binding(b), binding(p), binding(q), binding(out)};
+  const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
   encoder.dispatch_compute(
-      omarchy::ComputeKernel::DepthAttentionF32,
+      use_sg32 ? omarchy::ComputeKernel::DepthAttentionSg32F32
+               : omarchy::ComputeKernel::DepthAttentionF32,
       bindings,
       params,
       checked_u32(N, tag, out),
@@ -23887,8 +23954,10 @@ void InklingRmsNormCast::eval_gpu(
 
   std::array<omarchy::ComputeBinding, 3> bindings{
       binding(xv), binding(*wv), binding(out)};
+  const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
   encoder.dispatch_compute(
-      omarchy::ComputeKernel::InklingRmsNormCastBF16,
+      use_sg32 ? omarchy::ComputeKernel::InklingRmsNormCastSg32BF16
+               : omarchy::ComputeKernel::InklingRmsNormCastBF16,
       bindings,
       params,
       checked_u32(N, tag, out),

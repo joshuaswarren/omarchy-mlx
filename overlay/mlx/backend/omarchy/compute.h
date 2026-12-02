@@ -1607,6 +1607,10 @@ enum class ComputeKernel : uint16_t {
   ReduceRowCombineF32,
   ReduceRowCombineF16,
   ReduceRowCombineBF16,
+  DepthAttentionSg32F32,
+  InklingRmsNormCastSg32BF16,
+  GatherQmmTileFpF16,
+  GatherQmmTileFpBF16,
   Count,
 };
 

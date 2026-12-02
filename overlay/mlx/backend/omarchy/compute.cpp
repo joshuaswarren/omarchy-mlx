@@ -766,6 +766,10 @@
 #include "reduce_row_combine_f32.h"
 #include "reduce_row_combine_f16.h"
 #include "reduce_row_combine_bf16.h"
+#include "depth_attention_sg32_f32.h"
+#include "inkling_rms_norm_cast_sg32_bf16.h"
+#include "gather_qmm_tile_fp_f16.h"
+#include "gather_qmm_tile_fp_bf16.h"
 #include "qmm_vec6_c4r1_f16.h"
 #include "qmm_vec6_c1r8_f16.h"
 #include "qmm_vec6_c4r1_bf16.h"
@@ -2657,6 +2661,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {reduce_row_combine_f16, reduce_row_combine_f16_size};
     case ComputeKernel::ReduceRowCombineBF16:
       return {reduce_row_combine_bf16, reduce_row_combine_bf16_size};
+    case ComputeKernel::DepthAttentionSg32F32:
+      return {depth_attention_sg32_f32, depth_attention_sg32_f32_size};
+    case ComputeKernel::InklingRmsNormCastSg32BF16:
+      return {inkling_rms_norm_cast_sg32_bf16, inkling_rms_norm_cast_sg32_bf16_size};
+    case ComputeKernel::GatherQmmTileFpF16:
+      return {gather_qmm_tile_fp_f16, gather_qmm_tile_fp_f16_size};
+    case ComputeKernel::GatherQmmTileFpBF16:
+      return {gather_qmm_tile_fp_bf16, gather_qmm_tile_fp_bf16_size};
     case ComputeKernel::QmmVec6C4R1F16:
       return {qmm_vec6_c4r1_f16, qmm_vec6_c4r1_f16_size};
     case ComputeKernel::QmmVec6C1R8F16:
@@ -3258,6 +3270,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::InklingPostAttnConvNormSg32BF16:
     case ComputeKernel::InklingPostMlpConvResSg32BF16:
     case ComputeKernel::DepthAttentionNormSg32BF16:
+    case ComputeKernel::DepthAttentionSg32F32:
+    case ComputeKernel::InklingRmsNormCastSg32BF16:
       return 256u;
 
     // 320-lane workgroups (SLOTS_PER_GROUP=10).
