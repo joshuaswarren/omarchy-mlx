@@ -256,23 +256,18 @@ class IntegrationTests(unittest.TestCase):
         import contextlib
         import io
 
-        from tokenizers import Tokenizer, models, pre_tokenizers
-
         from mlx_omarchy_ergo import run
 
         with tempfile.TemporaryDirectory() as tmp:
-            path = weights.write_checkpoint(tmp, weights.make_weights()[1], "mxfp4")
-            tok = Tokenizer(models.WordLevel({("<unk>" if i == 0 else f"t{i}"): i for i in range(128)}, unk_token="<unk>"))
-            tok.pre_tokenizer = pre_tokenizers.Whitespace()
-            tok.save(str(path / "tokenizer.json"))
-            (path / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "PreTrainedTokenizerFast"}))
+            path = weights.write_tokenizer(weights.write_checkpoint(tmp, weights.make_weights()[1], "mxfp4"))
             model, _, store = run.load(path, "all", 0.001)
             kinds = [type(layer.mlp.switch_mlp).__name__ for layer in model.model.layers[1:]]
             self.assertEqual(kinds, ["StreamedSwitchMLP"] * 7)
             self.assertIsNotNone(store)
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                run.main([str(path), "--raw", "--prompt", "t5 t9 t17", "--max-tokens", "4", "--stream-gb", "0.001"])
+                run.main([str(path), "--raw", "--prompt", "t15 t19 t27", "--max-tokens", "4", "--temp", "0",
+                          "--stream-gb", "0.001"])
         self.assertIn("generated 4 tok", out.getvalue())
         self.assertRegex(out.getvalue(), r"^provenance: mlx ")
         self.assertRegex(out.getvalue(), r"expert cache: \d+ hits, [1-9]\d* misses")
@@ -286,3 +281,52 @@ class IntegrationTests(unittest.TestCase):
             for stream in ("all", "none"):
                 with self.assertRaises(ValueError, msg=stream):
                     run.load(path, stream, 0.001)
+
+    def test_a_reply_shows_the_reasoning_then_returns_the_answer_alone(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from mlx_omarchy_ergo import run
+
+        pieces = ["17 * 23", " is 391.<ctrl2>It", " is 391."]
+        fake = lambda *a, **k: (SimpleNamespace(text=t) for t in pieces)  # noqa: E731
+        shown = []
+        with mock.patch("mlx_lm.generate.stream_generate", fake):
+            answer, last = run.reply(None, None, [1], 8, None, shown.append)
+        self.assertEqual(answer, "It is 391.")
+        self.assertEqual("".join(shown), "17 * 23 is 391.\n\nIt is 391.")
+        self.assertEqual(last.text, " is 391.")
+
+    def test_chat_sends_each_answer_back_without_its_reasoning(self):
+        import contextlib
+        import io
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from mlx_lm.tokenizer_utils import load as load_tokenizer
+
+        from mlx_omarchy_ergo import run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tokenizer = load_tokenizer(weights.write_tokenizer(Path(tmp)), eos_token_ids=[1, 10])
+        prompts = []
+
+        def stream(model, tok, prompt, **kwargs):
+            prompts.append(prompt)
+            stats = dict(prompt_tokens=len(prompt), prompt_tps=1.0, generation_tokens=2, generation_tps=1.0, peak_memory=0)
+            return (SimpleNamespace(text=text, **stats) for text in ["t20<ctrl2>", "t21"])
+
+        lines = ["t15 t19", "t27"]
+
+        def ask(_):
+            if not lines:
+                raise EOFError
+            return lines.pop(0)
+
+        with mock.patch.object(run, "load", lambda *a: (None, tokenizer, None)), \
+                mock.patch("mlx_lm.generate.stream_generate", stream), mock.patch("builtins.input", ask), \
+                contextlib.redirect_stdout(io.StringIO()):
+            run.main(["unused", "--chat"])
+        first = "User <ctrl0> t15 t19 <ctrl100> Assistant <ctrl0> <ctrl1>".split()
+        second = first + "<ctrl2> t21 <ctrl100> User <ctrl0> t27 <ctrl100> Assistant <ctrl0> <ctrl1>".split()
+        self.assertEqual([tokenizer.convert_ids_to_tokens(p) for p in prompts], [first, second])
