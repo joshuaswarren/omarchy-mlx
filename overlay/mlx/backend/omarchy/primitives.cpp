@@ -25514,16 +25514,7 @@ void InklingPostAttnConvNorm::eval_gpu(
     // pass.
     array scratch(
         {static_cast<int>(B * L * nch)}, float32, nullptr, {});
-    array::Flags scratch_flags;
-    scratch_flags.contiguous = true;
-    scratch_flags.row_contiguous = true;
-    scratch_flags.col_contiguous = true;
-    scratch.set_data(
-        omarchy::allocator().malloc(scratch.nbytes()),
-        scratch.size(),
-        {1},
-        scratch_flags,
-        0);
+    scratch.set_data(allocate_omarchy(scratch.nbytes()));
     encoder.add_temporary(scratch);
     params.in_strides[0] = kSplitChunk;
     params.in_strides[1] = nch;
@@ -25638,16 +25629,7 @@ void InklingPostMlpConvRes::eval_gpu(
     // pass.
     array scratch(
         {static_cast<int>(B * L * nch)}, float32, nullptr, {});
-    array::Flags scratch_flags;
-    scratch_flags.contiguous = true;
-    scratch_flags.row_contiguous = true;
-    scratch_flags.col_contiguous = true;
-    scratch.set_data(
-        omarchy::allocator().malloc(scratch.nbytes()),
-        scratch.size(),
-        {1},
-        scratch_flags,
-        0);
+    scratch.set_data(allocate_omarchy(scratch.nbytes()));
     encoder.add_temporary(scratch);
     params.in_strides[0] = kSplitChunk;
     params.in_strides[1] = nch;
