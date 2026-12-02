@@ -1280,138 +1280,79 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         normals, subnormals (the bit path cannot use a float prescale),
         zero and inf; matrix_exp covers small- and large-norm inputs;
         cross covers dim=None's first-size-3-dim rule and broadcast."""
-def test_shift_chunk_combinations_complex_parity(self):
-    """PT-AL-k: aten.bitwise_left_shift/bitwise_right_shift
-    (integer-only family incl. the scalar-lhs/rhs overloads),
-    aten.unsafe_chunk (same lowering as chunk), aten.combinations
-    (itertools-style flat-order combos) and aten.complex
-    (f32 pair -> complex64; f16/f64 defer to torch)."""
-    import mlx.core as mx
-    import numpy as np
-    import torch
+        import mlx.core as mx
+        import numpy as np
+        import torch
 
-    from mlx.omarchy_torch import ATEN_TABLE
+        from mlx.omarchy_torch import ATEN_TABLE
 
-    def to_mx(t):
-        if t.dtype == torch.bfloat16:
-            return mx.array(t.float().numpy()).astype(mx.bfloat16)
-        return mx.array(t.numpy())
+        def to_mx(t):
+            if t.dtype == torch.bfloat16:
+                return mx.array(t.float().numpy()).astype(mx.bfloat16)
+            return mx.array(t.numpy())
 
-    torch.manual_seed(0)
-    # frexp: normals, a subnormal (1e-40 < 2^-126), zero, neg, inf
-    xf = torch.tensor([1.5, -2.0, 0.0, 1e-40, -1e-41, 0.375,
-                       float("inf"), 65536.0, -1e-30])
-    for dt in (torch.float32, torch.bfloat16):
-        x = xf.to(dt)
-        m_ref, e_ref = torch.frexp(x)
-        m_got, e_got = ATEN_TABLE["frexp"](to_mx(x))
-        # bf16 has no numpy buffer: read every dtype through f32
-        # (bf16's 8-bit mantissa fits f32 exactly)
-        m_got = torch.from_numpy(np.array(m_got.astype(mx.float32)))
-        e_got = torch.from_numpy(np.array(e_got))
-        self.assertTrue(torch.equal(m_got, m_ref.float()),
-                        (dt, m_got, m_ref))
-        self.assertTrue(torch.equal(e_got, e_ref),
-                        (dt, e_got, e_ref))
+        torch.manual_seed(0)
+        # frexp: normals, a subnormal (1e-40 < 2^-126), zero, neg, inf
+        xf = torch.tensor([1.5, -2.0, 0.0, 1e-40, -1e-41, 0.375,
+                           float("inf"), 65536.0, -1e-30])
+        for dt in (torch.float32, torch.bfloat16):
+            x = xf.to(dt)
+            m_ref, e_ref = torch.frexp(x)
+            m_got, e_got = ATEN_TABLE["frexp"](to_mx(x))
+            # bf16 has no numpy buffer: read every dtype through f32
+            # (bf16's 8-bit mantissa fits f32 exactly)
+            m_got = torch.from_numpy(np.array(m_got.astype(mx.float32)))
+            e_got = torch.from_numpy(np.array(e_got))
+            self.assertTrue(torch.equal(m_got, m_ref.float()),
+                            (dt, m_got, m_ref))
+            self.assertTrue(torch.equal(e_got, e_ref),
+                            (dt, e_got, e_ref))
 
-    # matrix_exp: identity keeps, small norm, large norm, batched
-    for mt in (torch.eye(3),
-               torch.tensor([[0.1, 0.2], [-0.3, 0.1]]),
-               torch.tensor([[1.0, 2.0, 0.5],
-                             [0.0, 1.0, 1.0],
-                             [2.0, 0.0, -1.0]]) * 4.0,
-               torch.randn(2, 3, 3)):
-        got = ATEN_TABLE["matrix_exp"](to_mx(mt))
-        ref = torch.matrix_exp(mt)
-        self.assertTrue(np.allclose(np.array(got), ref.numpy(),
-                                    atol=1e-4, rtol=1e-4),
-                        (np.array(got), ref))
-    # torch's CPU matrix_exp returns nan on bf16; the series runs in
-    # f32, so the reference is the f32 computation rounded to bf16
-    mb = torch.randn(3, 3).bfloat16()
-    got = ATEN_TABLE["matrix_exp"](to_mx(mb))
-    ref = torch.matrix_exp(mb.float()).bfloat16()
-    self.assertTrue(np.allclose(np.array(got.astype(mx.float32)),
-                                ref.float().numpy(), atol=2e-2, rtol=2e-2))
-
-    # cross: single pair, batch, dim=0, dim=None picks first size-3,
-    # broadcast (N,3) x (3,)
-    v1 = torch.tensor([1.0, 0.0, 0.0]); v2 = torch.tensor([0.0, 1.0, 0.0])
-    got = ATEN_TABLE["cross"](to_mx(v1), to_mx(v2))
-    self.assertTrue(torch.equal(torch.from_numpy(np.array(got)),
-                                torch.cross(v1, v2)))
-    a3 = torch.tensor([[1.0, 2.0, 3.0], [-1.0, 0.5, 2.0]])
-    b3 = torch.tensor([[0.0, 1.0, 0.0], [2.0, -1.0, 1.0]])
-    for dt in (torch.float32, torch.bfloat16):
-        a, b = a3.to(dt), b3.to(dt)
-        got = ATEN_TABLE["cross"](to_mx(a), to_mx(b))
-        ref = torch.cross(a, b).float()
+        # matrix_exp: identity keeps, small norm, large norm, batched
+        for mt in (torch.eye(3),
+                   torch.tensor([[0.1, 0.2], [-0.3, 0.1]]),
+                   torch.tensor([[1.0, 2.0, 0.5],
+                                 [0.0, 1.0, 1.0],
+                                 [2.0, 0.0, -1.0]]) * 4.0,
+                   torch.randn(2, 3, 3)):
+            got = ATEN_TABLE["matrix_exp"](to_mx(mt))
+            ref = torch.matrix_exp(mt)
+            self.assertTrue(np.allclose(np.array(got), ref.numpy(),
+                                        atol=1e-4, rtol=1e-4),
+                            (np.array(got), ref))
+        # torch's CPU matrix_exp returns nan on bf16; the series runs in
+        # f32, so the reference is the f32 computation rounded to bf16
+        mb = torch.randn(3, 3).bfloat16()
+        got = ATEN_TABLE["matrix_exp"](to_mx(mb))
+        ref = torch.matrix_exp(mb.float()).bfloat16()
         self.assertTrue(np.allclose(np.array(got.astype(mx.float32)),
-                                    ref.numpy(), atol=2e-2))
-    got = ATEN_TABLE["cross"](to_mx(a3.t()), to_mx(b3.t()), 0)
-    self.assertTrue(np.allclose(np.array(got),
-                                torch.cross(a3.t(), b3.t(), 0).numpy()))
-    # broadcast (N,3) x (3,): torch.cross refuses unequal dims, so
-    # the reference is the explicitly expanded second operand
-    got = ATEN_TABLE["cross"](to_mx(a3), to_mx(v2))
-    self.assertTrue(np.allclose(np.array(got),
-                                torch.cross(a3, v2.expand_as(a3)).numpy()))
-    got = ATEN_TABLE["linalg_cross"](to_mx(a3), to_mx(b3))
-    self.assertTrue(np.allclose(np.array(got),
-                                torch.linalg.cross(a3, b3).numpy()))
-    # integer shifts incl. both scalar overloads; floats defer to
-    # torch CPU (aten is NotImplemented there too, but the bridge
-    # must refuse rather than produce a cast).
-    vals = torch.tensor([[1, 3, 5, 255], [7, 11, 64, 100]],
-                        dtype=torch.int32)
-    sh = torch.tensor([[0, 1, 2, 3], [4, 1, 6, 0]], dtype=torch.int32)
-    for name, fn in (("bitwise_left_shift", torch.bitwise_left_shift),
-                     ("bitwise_right_shift", torch.bitwise_right_shift)):
-        for args in ((vals, sh), (vals, 3), (2, vals)):
-            ref = fn(*args)
-            got = np.array(ATEN_TABLE[name](*[
-                mx.array(t.numpy()) if isinstance(t, torch.Tensor) else t
-                for t in args]))
-            self.assertTrue(
-                np.array_equal(got.astype(ref.numpy().dtype), ref.numpy()),
-                (name, args, got, ref))
-        with self.assertRaises(NotImplementedError):
-            ATEN_TABLE[name](mx.array(vals.numpy().astype(np.float32)),
-                             mx.array(sh.numpy()))
+                                    ref.float().numpy(), atol=2e-2, rtol=2e-2))
 
-    # chunk family: unsafe_chunk binds the same lowering.
-    base = torch.arange(24, dtype=torch.float32).reshape(4, 6)
-    for name in ("chunk", "unsafe_chunk"):
-        got = ATEN_TABLE[name](mx.array(base.numpy()), 3, -1)
-        ref = base.chunk(3, dim=-1)
-        self.assertEqual(len(got), len(ref))
-        for g, r in zip(got, ref):
-            self.assertTrue(np.array_equal(np.array(g), r.numpy()))
-
-    # combinations: flat-order itertools semantics, both modes,
-    # plus the empty r>n case.
-    flat = torch.tensor([5, 1, 4, 2])
-    for r, repl in ((2, False), (2, True), (3, False), (5, False),
-                    (0, False)):
-        ref = torch.combinations(flat, r=r, with_replacement=repl)
-        got = np.array(ATEN_TABLE["combinations"](
-            mx.array(flat.numpy()), r, repl))
-        self.assertTrue(
-            np.array_equal(got, ref.numpy()),
-            (r, repl, got, ref))
-
-    # complex: f32 pair -> complex64 parity; f64 pair defers.
-    re = torch.tensor([[0.0, 1.5], [-2.25, 3.0]])
-    im = torch.tensor([[4.0, -1.0], [0.5, 0.0]])
-    ref = torch.complex(re, im)
-    got = np.array(ATEN_TABLE["complex"](
-        mx.array(re.numpy()), mx.array(im.numpy())))
-    self.assertTrue(
-        np.array_equal(got, ref.numpy()),
-        (got, ref))
-    with self.assertRaises(NotImplementedError):
-        ATEN_TABLE["complex"](mx.array(re.numpy()).astype(mx.float16),
-                              mx.array(im.numpy()).astype(mx.float16))
+        # cross: single pair, batch, dim=0, dim=None picks first size-3,
+        # broadcast (N,3) x (3,)
+        v1 = torch.tensor([1.0, 0.0, 0.0]); v2 = torch.tensor([0.0, 1.0, 0.0])
+        got = ATEN_TABLE["cross"](to_mx(v1), to_mx(v2))
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(got)),
+                                    torch.cross(v1, v2)))
+        a3 = torch.tensor([[1.0, 2.0, 3.0], [-1.0, 0.5, 2.0]])
+        b3 = torch.tensor([[0.0, 1.0, 0.0], [2.0, -1.0, 1.0]])
+        for dt in (torch.float32, torch.bfloat16):
+            a, b = a3.to(dt), b3.to(dt)
+            got = ATEN_TABLE["cross"](to_mx(a), to_mx(b))
+            ref = torch.cross(a, b).float()
+            self.assertTrue(np.allclose(np.array(got.astype(mx.float32)),
+                                        ref.numpy(), atol=2e-2))
+        got = ATEN_TABLE["cross"](to_mx(a3.t()), to_mx(b3.t()), 0)
+        self.assertTrue(np.allclose(np.array(got),
+                                    torch.cross(a3.t(), b3.t(), 0).numpy()))
+        # broadcast (N,3) x (3,): torch.cross refuses unequal dims, so
+        # the reference is the explicitly expanded second operand
+        got = ATEN_TABLE["cross"](to_mx(a3), to_mx(v2))
+        self.assertTrue(np.allclose(np.array(got),
+                                    torch.cross(a3, v2.expand_as(a3)).numpy()))
+        got = ATEN_TABLE["linalg_cross"](to_mx(a3), to_mx(b3))
+        self.assertTrue(np.allclose(np.array(got),
+                                    torch.linalg.cross(a3, b3).numpy()))
 
     def test_view_equality_parity(self):
         """PT-AL-j: aten.broadcast_to, aten.sum_to_size,
@@ -2513,6 +2454,72 @@ def test_shift_chunk_combinations_complex_parity(self):
         with self.assertRaises(NotImplementedError):
             ATEN_TABLE["pad"](mx.array(torch.randn(5).numpy()),
                               [1, 1], mode="circular")
+
+    def test_shift_chunk_combinations_complex_parity(self):
+        """PT-AL-k: aten.bitwise_left_shift/bitwise_right_shift
+        (integer-only family incl. the scalar-lhs/rhs overloads),
+        aten.unsafe_chunk (same lowering as chunk), aten.combinations
+        (itertools-style flat-order combos) and aten.complex
+        (f32 pair -> complex64; f16/f64 defer to torch)."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        # integer shifts incl. both scalar overloads; floats defer to
+        # torch CPU (aten is NotImplemented there too, but the bridge
+        # must refuse rather than produce a cast).
+        vals = torch.tensor([[1, 3, 5, 255], [7, 11, 64, 100]],
+                            dtype=torch.int32)
+        sh = torch.tensor([[0, 1, 2, 3], [4, 1, 6, 0]], dtype=torch.int32)
+        for name, fn in (("bitwise_left_shift", torch.bitwise_left_shift),
+                         ("bitwise_right_shift", torch.bitwise_right_shift)):
+            for args in ((vals, sh), (vals, 3), (2, vals)):
+                ref = fn(*args)
+                got = np.array(ATEN_TABLE[name](*[
+                    mx.array(t.numpy()) if isinstance(t, torch.Tensor) else t
+                    for t in args]))
+                self.assertTrue(
+                    np.array_equal(got.astype(ref.numpy().dtype), ref.numpy()),
+                    (name, args, got, ref))
+            with self.assertRaises(NotImplementedError):
+                ATEN_TABLE[name](mx.array(vals.numpy().astype(np.float32)),
+                                 mx.array(sh.numpy()))
+
+        # chunk family: unsafe_chunk binds the same lowering.
+        base = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+        for name in ("chunk", "unsafe_chunk"):
+            got = ATEN_TABLE[name](mx.array(base.numpy()), 3, -1)
+            ref = base.chunk(3, dim=-1)
+            self.assertEqual(len(got), len(ref))
+            for g, r in zip(got, ref):
+                self.assertTrue(np.array_equal(np.array(g), r.numpy()))
+
+        # combinations: flat-order itertools semantics, both modes,
+        # plus the empty r>n case.
+        flat = torch.tensor([5, 1, 4, 2])
+        for r, repl in ((2, False), (2, True), (3, False), (5, False),
+                        (0, False)):
+            ref = torch.combinations(flat, r=r, with_replacement=repl)
+            got = np.array(ATEN_TABLE["combinations"](
+                mx.array(flat.numpy()), r, repl))
+            self.assertTrue(
+                np.array_equal(got, ref.numpy()),
+                (r, repl, got, ref))
+
+        # complex: f32 pair -> complex64 parity; f64 pair defers.
+        re = torch.tensor([[0.0, 1.5], [-2.25, 3.0]])
+        im = torch.tensor([[4.0, -1.0], [0.5, 0.0]])
+        ref = torch.complex(re, im)
+        got = np.array(ATEN_TABLE["complex"](
+            mx.array(re.numpy()), mx.array(im.numpy())))
+        self.assertTrue(
+            np.array_equal(got, ref.numpy()),
+            (got, ref))
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["complex"](mx.array(re.numpy()).astype(mx.float16),
+                                  mx.array(im.numpy()).astype(mx.float16))
 
 
 class TestHistogramFamily(unittest.TestCase):
