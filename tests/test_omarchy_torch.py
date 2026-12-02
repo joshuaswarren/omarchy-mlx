@@ -4877,6 +4877,19 @@ class TestHistogramFamily(unittest.TestCase):
         g = G("multinomial", M(torch.tensor([[0.0, 1.0], [1.0, 0.0]])), 3, True)
         self.assertEqual(g.shape, (2, 3))
         self.assertTrue((g[0] == 1).all() and (g[1] == 0).all())
+        # w7Z: replacement=False needs distinct indices (Gumbel-top-k) —
+        # categorical alone can duplicate. Zero-prob entries sort last;
+        # num_samples > category count raises like aten.
+        g = G("multinomial", M(torch.tensor([0.9, 0.1, 0.0])), 3, False)
+        self.assertEqual(sorted(g.tolist()), [0, 1, 2])
+        self.assertEqual(g[-1], 2)
+        g = G("multinomial", M(torch.tensor([[0.5, 0.5, 0.0],
+                                           [0.0, 0.0, 1.0]])), 2, False)
+        self.assertEqual(g.shape, (2, 2))
+        for row in g:
+            self.assertEqual(len(set(row.tolist())), 2)
+        self.assertRaises(NotImplementedError, ATEN_TABLE["multinomial"],
+                          M(torch.tensor([0.5, 0.5, 0.0])), 4, False)
 
         # normal overloads
         g = G("normal.Tensor_float", M(torch.ones(2000)), 0.0)

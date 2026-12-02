@@ -4504,8 +4504,21 @@ def _multinomial(a, num_samples, replacement=False, **k):
     # aten: 1-D -> (n,) int64; batched (B,p) -> (B,n). mx.categorical samples
     # along the last axis from logits.
     logits = mx.log(a)
-    return mx.random.categorical(
-        logits, num_samples=int(num_samples)).astype(mx.int64)
+    if replacement:
+        return mx.random.categorical(
+            logits, num_samples=int(num_samples)).astype(mx.int64)
+    # categorical always draws WITH replacement; the no-replacement case
+    # needs distinct indices, which the Gumbel-top-k trick gives exactly:
+    # logits + gumbel noise, take the top-k positions (descending key is
+    # also torch's draw order).
+    # aten only refuses num_samples > the category count itself;
+    # zero-prob entries sort last under the same rule (key = -inf).
+    if int(num_samples) > a.shape[-1]:
+        return _raise("aten.multinomial: num_samples > categories")
+    u = mx.random.uniform(0, 1, logits.shape)
+    keys = logits - mx.log(-mx.log(u))
+    return mx.argsort(-keys, axis=-1)[..., :int(num_samples)].astype(
+        mx.int64)
 
 
 _FUNC_SPECS = {
