@@ -92,6 +92,33 @@ static uint8_t f32_to_e4m3(float f) {
    return (sign << 7) | ((e & 0xf) << 3) | (m3 & 7);
 }
 
+/* float32 -> e5m2 (round to nearest, e5m2 keeps inf/nan encodings).
+ * Only used with small-integer inputs here, but kept correct in general. */
+static uint8_t f32_to_e5m2(float f) {
+   uint32_t u;
+   memcpy(&u, &f, 4);
+   uint32_t sign = (u >> 31) & 1;
+   int exp = ((u >> 23) & 0xff);
+   uint32_t mant = u & 0x7fffff;
+   if (exp == 0 && mant == 0) return sign << 7;
+   if (exp == 255) return (sign << 7) | (mant ? 0x7f : 0x7c);
+   int e = exp - 127 + 15;
+   if (e <= 0) {
+      /* subnormal: step 2^-16, i.e. mantissa = round(|f| * 65536) */
+      float m = fabsf(f) * 65536.0f;
+      int mi = (int)(m + 0.5f);
+      if (mi > 3) mi = 3;
+      return (sign << 7) | (uint8_t)mi;
+   }
+   if (e > 30) return (sign << 7) | 0x7c; /* overflow -> inf */
+   uint32_t m2 = (mant >> 21) & 3;
+   if (mant & 0x100000) { /* round bit */
+      m2 += 1;
+      if (m2 > 3) { m2 = 0; e += 1; if (e > 30) return (sign << 7) | 0x7c; }
+   }
+   return (sign << 7) | ((e & 0x1f) << 2) | (m2 & 3);
+}
+
 static void fail(const char *what, VkResult r) {
    fprintf(stderr, "%s: %d\n", what, r);
    exit(2);
@@ -163,7 +190,7 @@ int main(int argc, char **argv) {
       fprintf(stderr, "usage: %s <shader.spv> <mode> | --props\n", argv[0]);
       return 2;
    }
-   enum Enc { ENC_S8, ENC_U8, ENC_BF16, ENC_E4M3 };
+   enum Enc { ENC_S8, ENC_U8, ENC_BF16, ENC_E4M3, ENC_E5M2 };
    struct Mode { const char *name; Enc aenc, benc; bool c_float; const char *desc; };
    static const Mode modes[] = {
       {"i8",   ENC_S8,   ENC_S8,   false, "s8s8s32"},
@@ -173,6 +200,7 @@ int main(int argc, char **argv) {
       {"u8s8", ENC_U8,   ENC_S8,   false, "u8s8s32"},
       {"bf16", ENC_BF16, ENC_BF16, true,  "bf16bf16f32"},
       {"fp8",  ENC_E4M3, ENC_E4M3, true,  "e4m3e4m3f32"},
+      {"e5m2", ENC_E5M2, ENC_E5M2, true,  "e5m2e5m2f32"},
    };
    const Mode *m = nullptr;
    for (auto &x : modes) if (!strcmp(argv[2], x.name)) m = &x;
@@ -183,7 +211,7 @@ int main(int argc, char **argv) {
       return 2;
    }
    bool is_bf16 = m->aenc == ENC_BF16;
-   bool is_fp8 = m->aenc == ENC_E4M3;
+   bool is_fp8 = m->aenc == ENC_E4M3 || m->aenc == ENC_E5M2;
 
    FILE *f = fopen(argv[1], "rb");
    if (!f) { perror("open spv"); return 2; }
@@ -339,7 +367,8 @@ int main(int argc, char **argv) {
    vkMapMemory(dev, mems[0], 0, ab_bytes, 0, &pa);
    vkMapMemory(dev, mems[1], 0, ab_bytes, 0, &pb);
    if (is_fp8) {
-      for (int i = 0; i < 256; i++) { ((uint8_t *)pa)[i] = f32_to_e4m3((float)a[i]); ((uint8_t *)pb)[i] = f32_to_e4m3((float)b[i]); }
+      auto enc = m->aenc == ENC_E5M2 ? f32_to_e5m2 : f32_to_e4m3;
+      for (int i = 0; i < 256; i++) { ((uint8_t *)pa)[i] = enc((float)a[i]); ((uint8_t *)pb)[i] = enc((float)b[i]); }
    } else if (is_bf16) {
       for (int i = 0; i < 256; i++) { ((uint16_t *)pa)[i] = (uint16_t)bf16_bits(a[i]); ((uint16_t *)pb)[i] = (uint16_t)bf16_bits(b[i]); }
    } else {

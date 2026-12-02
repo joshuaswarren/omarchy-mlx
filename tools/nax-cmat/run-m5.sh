@@ -11,16 +11,17 @@
 #   ./run-m5.sh u8s8       # run the UINT8xSINT8->SINT32 proof
 #   ./run-m5.sh bf16       # run the BF16 16x16x16 bit-exact proof
 #   ./run-m5.sh fp8        # run the E4M3 16x16x16 bit-exact proof
+#   ./run-m5.sh e5m2       # run the E5M2 16x16x16 bit-exact proof
 #   ICD=/path/icd.json ./run-m5.sh i8    # side-load a staged ICD
 #
-# nax_fp8.spv is committed prebuilt: local glslc (<17) has no
-# GL_EXT_shader_explicit_arithmetic_types_float8; nax_fp8.comp is the
-# equivalent source for reference only.
+# nax_fp8.spv and nax_e5m2.spv are committed prebuilt: local glslc (<17)
+# has no GL_EXT_shader_explicit_arithmetic_types_float8; the .comp files
+# are the equivalent sources for reference only.
 set -euo pipefail
 cd "$(dirname "$0")"
 export VK_ICD_FILENAMES=${ICD:-${VK_ICD_FILENAMES:-}}
 
-step=${1:?usage: run-m5.sh build|props|i8|u8|u8u|s8u8|u8s8|bf16|fp8}
+step=${1:?usage: run-m5.sh build|props|i8|u8|u8u|s8u8|u8s8|bf16|fp8|e5m2}
 case "$step" in
    build)
       glslc --target-env=vulkan1.3 nax_i8.comp -o nax_i8.spv
@@ -30,7 +31,7 @@ case "$step" in
       glslc --target-env=vulkan1.3 -DATYPE=int8_t  -DBTYPE=uint8_t -DCTYPE=int32_t  nax_mix.comp -o nax_s8u8.spv
       glslc --target-env=vulkan1.3 -DATYPE=uint8_t -DBTYPE=int8_t  -DCTYPE=int32_t  nax_mix.comp -o nax_u8s8.spv
       g++ -O2 -o naxcmat naxcmat.cpp -lvulkan
-      echo "built: nax_i8.spv nax_bf16.spv nax_{u8,u8u,s8u8,u8s8}.spv naxcmat (nax_fp8.spv prebuilt)"
+      echo "built: nax_i8.spv nax_bf16.spv nax_{u8,u8u,s8u8,u8s8}.spv naxcmat (nax_fp8.spv nax_e5m2.spv prebuilt)"
       ;;
    props)
       ./naxcmat --props
@@ -42,5 +43,6 @@ case "$step" in
    u8s8)  exec ./naxcmat nax_u8s8.spv u8s8 ;;
    bf16)  exec ./naxcmat nax_bf16.spv bf16 ;;
    fp8)   exec ./naxcmat nax_fp8.spv fp8 ;;
+   e5m2)  exec ./naxcmat nax_e5m2.spv e5m2 ;;
    *)     echo "unknown step: $step" >&2; exit 2 ;;
 esac

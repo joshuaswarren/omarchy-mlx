@@ -18,6 +18,7 @@ On the M5 lab host, from this directory:
 ./run-m5.sh u8s8     # 16x16x16 UINT8 x SINT8 -> SINT32
 ./run-m5.sh bf16     # 16x16x16 BF16 -> F32, exact compare, PASS/FAIL
 ./run-m5.sh fp8      # 16x16x16 E4M3 -> F32, exact compare, PASS/FAIL
+./run-m5.sh e5m2     # 16x16x16 E5M2 -> F32, exact compare, PASS/FAIL
 ```
 
 The u8/mixed-sign legs exercise the per-operand signedness select bits
@@ -43,13 +44,15 @@ without installing it — the same pattern `cmat-counts-m5.sh` used.
   modes must print PASS.
 - A build also carrying the fp8 coopmat rows (aurora-wip `e087c101e38`,
   side-loaded via `ICD=.../asahi_icd.json`): `props` shows the
-  FLOAT8_E4M3/E5M2 16x16x16 -> F32 rows and `fp8` must print PASS.
+  FLOAT8_E4M3/E5M2 16x16x16 -> F32 rows and both `fp8` (e4m3)
+  and `e5m2` must print PASS.
 
-`nax_fp8.spv` is committed prebuilt: the lab glslc predates
-`GL_EXT_shader_explicit_arithmetic_types_float8`, so the SPV was
-generated from `nax_bf16.spv` by retargeting the component type
-(Float8E4M3EXT), capabilities and array strides. `nax_fp8.comp` is the
-equivalent GLSL for reference; it needs glslang >= 17 to compile.
+`nax_fp8.spv` and `nax_e5m2.spv` are committed prebuilt: the lab
+glslc predates `GL_EXT_shader_explicit_arithmetic_types_float8`, so the
+SPVs were generated from `nax_bf16.spv` by retargeting the component
+type (Float8E4M3EXT / Float8E5M2EXT), capabilities and array strides.
+`nax_fp8.comp` and `nax_e5m2.comp` are the equivalent GLSL for
+reference; they need glslang >= 17 to compile.
 
 ## Encoding reference
 
