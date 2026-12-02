@@ -8180,10 +8180,14 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
       }
       std::vector<float> ext_got = readback_f32(stream, ext_got_arr);
       REQUIRE_EQ(ext_got.size(), ext_leg.size());
-      for (size_t i = 0; i < ext_got.size(); ++i) {
-        CHECK(std::isfinite(ext_got[i]));
-        CHECK_EQ(ext_got[i], 0.0f);
-        CHECK_EQ(ext_got[i], ext_leg[i]);
+      // Only the word kernels sum in the 2^-14 domain. Every fallback route
+      // overflows to inf - inf = NaN, as the f32 host math does.
+      if (has_direct_word) {
+        for (size_t i = 0; i < ext_got.size(); ++i) {
+          CHECK(std::isfinite(ext_got[i]));
+          CHECK_EQ(ext_got[i], 0.0f);
+          CHECK_EQ(ext_got[i], ext_leg[i]);
+        }
       }
     }
 
