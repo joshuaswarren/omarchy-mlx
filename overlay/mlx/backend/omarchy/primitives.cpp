@@ -25500,6 +25500,63 @@ void InklingPostAttnConvNorm::eval_gpu(
       binding(st), binding(xv), binding(wt), binding(br),
       binding(ores), binding(onorm), binding(nst)};
   const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
+  constexpr uint32_t kSplitChunk = 256u;
+  const uint32_t nch = static_cast<uint32_t>(
+      (C + kSplitChunk - 1u) / kSplitChunk);
+  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+  const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
+  if (use_sg32 && !split_off && nch > 1u &&
+      inkling_caps_ok(s, 8u, 256u, 64u)) {
+    // Channel-parallel split: at decode sizes the fused kernel runs as one
+    // workgroup per (b, l) row, serializing conv + RMS-norm onto a single GPU
+    // core. Split C across nch workgroups that emit raw values plus per-chunk
+    // sum-of-squares partials, then apply the unweighted RMS scale in a second
+    // pass.
+    array scratch(
+        {static_cast<int>(B * L * nch)}, float32, nullptr, {});
+    array::Flags scratch_flags;
+    scratch_flags.contiguous = true;
+    scratch_flags.row_contiguous = true;
+    scratch_flags.col_contiguous = true;
+    scratch.set_data(
+        omarchy::allocator().malloc(scratch.nbytes()),
+        scratch.size(),
+        {1},
+        scratch_flags,
+        0);
+    encoder.add_temporary(scratch);
+    params.in_strides[0] = kSplitChunk;
+    params.in_strides[1] = nch;
+    params.out_strides[0] =
+        checked_item_offset(scratch, scratch.size(), tag, ores);
+    std::array<omarchy::ComputeBinding, 8> split_bindings{
+        binding(st), binding(xv), binding(wt), binding(br),
+        binding(ores), binding(onorm), binding(nst), binding(scratch)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingPostAttnConvNormSplitSg32BF16,
+        split_bindings,
+        params,
+        checked_u32(B, tag, ores),
+        checked_u32(L, tag, ores),
+        nch);
+    omarchy::ComputeParams norm_params;
+    norm_params.count = checked_u32(B * L, tag, ores);
+    norm_params.matrix_n = checked_u32(C, tag, ores);
+    norm_params.matrix_k = nch;
+    norm_params.alpha = eps_;
+    norm_params.lhs_offset = params.out_strides[0];
+    norm_params.rhs_offset = params.shape[1];
+    std::array<omarchy::ComputeBinding, 2> norm_bindings{
+        binding(scratch), binding(onorm)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingNormApplyF32,
+        norm_bindings,
+        norm_params,
+        norm_params.count,
+        1u,
+        1u);
+    return;
+  }
   encoder.dispatch_compute(
       use_sg32 ? omarchy::ComputeKernel::InklingPostAttnConvNormSg32BF16
                : omarchy::ComputeKernel::InklingPostAttnConvNormBF16,
@@ -25567,6 +25624,63 @@ void InklingPostMlpConvRes::eval_gpu(
       binding(st), binding(xv), binding(wt), binding(rv),
       binding(nh), binding(nst), binding(nn)};
   const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
+  constexpr uint32_t kSplitChunk = 256u;
+  const uint32_t nch = static_cast<uint32_t>(
+      (C + kSplitChunk - 1u) / kSplitChunk);
+  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+  const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
+  if (use_sg32 && !split_off && nch > 1u &&
+      inkling_caps_ok(s, 8u, 256u, 64u)) {
+    // Channel-parallel split: at decode sizes the fused kernel runs as one
+    // workgroup per (b, l) row, serializing conv + RMS-norm onto a single GPU
+    // core. Split C across nch workgroups that emit raw values plus per-chunk
+    // sum-of-squares partials, then apply the unweighted RMS scale in a second
+    // pass.
+    array scratch(
+        {static_cast<int>(B * L * nch)}, float32, nullptr, {});
+    array::Flags scratch_flags;
+    scratch_flags.contiguous = true;
+    scratch_flags.row_contiguous = true;
+    scratch_flags.col_contiguous = true;
+    scratch.set_data(
+        omarchy::allocator().malloc(scratch.nbytes()),
+        scratch.size(),
+        {1},
+        scratch_flags,
+        0);
+    encoder.add_temporary(scratch);
+    params.in_strides[0] = kSplitChunk;
+    params.in_strides[1] = nch;
+    params.out_strides[0] =
+        checked_item_offset(scratch, scratch.size(), tag, nh);
+    std::array<omarchy::ComputeBinding, 8> split_bindings{
+        binding(st), binding(xv), binding(wt), binding(rv),
+        binding(nh), binding(nst), binding(nn), binding(scratch)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingPostMlpConvResSplitSg32BF16,
+        split_bindings,
+        params,
+        checked_u32(B, tag, nh),
+        checked_u32(L, tag, nh),
+        nch);
+    omarchy::ComputeParams norm_params;
+    norm_params.count = checked_u32(B * L, tag, nh);
+    norm_params.matrix_n = checked_u32(C, tag, nh);
+    norm_params.matrix_k = nch;
+    norm_params.alpha = eps_;
+    norm_params.lhs_offset = params.out_strides[0];
+    norm_params.rhs_offset = params.shape[1];
+    std::array<omarchy::ComputeBinding, 2> norm_bindings{
+        binding(scratch), binding(nn)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingNormApplyF32,
+        norm_bindings,
+        norm_params,
+        norm_params.count,
+        1u,
+        1u);
+    return;
+  }
   encoder.dispatch_compute(
       use_sg32 ? omarchy::ComputeKernel::InklingPostMlpConvResSg32BF16
                : omarchy::ComputeKernel::InklingPostMlpConvResBF16,

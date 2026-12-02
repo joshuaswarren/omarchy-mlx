@@ -796,6 +796,9 @@
 #include "inkling_message_gate_post_norm_sg32_bf16.h"
 #include "inkling_post_attn_conv_norm_sg32_bf16.h"
 #include "inkling_post_mlp_conv_res_sg32_bf16.h"
+#include "inkling_post_attn_conv_norm_split_sg32_bf16.h"
+#include "inkling_post_mlp_conv_res_split_sg32_bf16.h"
+#include "inkling_norm_apply_f32.h"
 #include "depth_attention_norm_bf16.h"
 #include "depth_attention_norm_sg32_bf16.h"
 #include "inkling_rel_logits_mask_bf16.h"
@@ -2823,6 +2826,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {inkling_post_attn_conv_norm_sg32_bf16, inkling_post_attn_conv_norm_sg32_bf16_size};
     case ComputeKernel::InklingPostMlpConvResSg32BF16:
       return {inkling_post_mlp_conv_res_sg32_bf16, inkling_post_mlp_conv_res_sg32_bf16_size};
+    case ComputeKernel::InklingPostAttnConvNormSplitSg32BF16:
+      return {inkling_post_attn_conv_norm_split_sg32_bf16, inkling_post_attn_conv_norm_split_sg32_bf16_size};
+    case ComputeKernel::InklingPostMlpConvResSplitSg32BF16:
+      return {inkling_post_mlp_conv_res_split_sg32_bf16, inkling_post_mlp_conv_res_split_sg32_bf16_size};
+    case ComputeKernel::InklingNormApplyF32:
+      return {inkling_norm_apply_f32, inkling_norm_apply_f32_size};
     case ComputeKernel::DepthAttentionNormBF16:
       return {depth_attention_norm_bf16, depth_attention_norm_bf16_size};
     case ComputeKernel::DepthAttentionNormSg32BF16:
@@ -3525,6 +3534,9 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::InklingMessageGatePostSg32F32:
     case ComputeKernel::InklingPostAttnConvNormSg32BF16:
     case ComputeKernel::InklingPostMlpConvResSg32BF16:
+    case ComputeKernel::InklingPostAttnConvNormSplitSg32BF16:
+    case ComputeKernel::InklingPostMlpConvResSplitSg32BF16:
+    case ComputeKernel::InklingNormApplyF32:
     case ComputeKernel::DepthAttentionNormSg32BF16:
     case ComputeKernel::DepthAttentionSg32F32:
     case ComputeKernel::InklingRmsNormCastSg32BF16:
