@@ -69,12 +69,6 @@ def _perm_swap(a, d0, d1):
 def _wt(w):
     return mx.transpose(w, axes=_perm_swap(w, -2, -1))
 
-def _linear(x, w, b=None):
-    y = mx.matmul(x, _wt(w))
-    if b is not None:
-        b = _blas_bias(b, tuple(y.shape), "aten.linear")
-    return y + b if b is not None else y
-
 def _reshape(a, *s):
     if len(s) == 1 and isinstance(s[0], (list, tuple)):
         s = tuple(s[0])
