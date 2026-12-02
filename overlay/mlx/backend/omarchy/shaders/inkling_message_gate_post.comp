@@ -25,15 +25,74 @@ layout(push_constant) uniform Params {
   uint shape[4]; uint in_strides[4]; uint out_strides[4];
 } params;
 
-shared float s_states[256];
+shared float s_states[512];
 float bf16_load(uint16_t raw) { return uintBitsToFloat(uint(raw) << 16u); }
 
 void main() {
-  uint t = gl_WorkGroupID.y;
   uint tid = gl_LocalInvocationID.x;
   uint D = params.matrix_m;
   uint R = params.matrix_k;
-  if (t >= params.count) return;
+  uint N = params.count;
+  uint h_stride = params.in_strides[0] != 0u ? params.in_strides[0] : D;
+  uint m_stride = params.in_strides[1] != 0u ? params.in_strides[1] : D;
+
+#ifdef USE_SG32
+  if ((params.flags & 1u) != 0u) {
+    // Multi-token weight-reusing path: 2 <= N <= 8, R <= 64, grid = (ceil(D/8), 1, 1).
+    uint nr = N * R;
+    for (uint i = tid; i < nr; i += 256u) {
+      s_states[i] = bf16_load(states_data.values[params.lhs_offset + i]);
+    }
+    barrier();
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint d = gl_WorkGroupID.x * 8u + sg;
+    if (d >= D) return;
+    uint wf_base = params.rhs_offset + d * R;
+    uint wm_base = params.aux_offset + d * R;
+    float df0 = 0.0, dm0 = 0.0, df1 = 0.0, dm1 = 0.0;
+    float df2 = 0.0, dm2 = 0.0, df3 = 0.0, dm3 = 0.0;
+    float df4 = 0.0, dm4 = 0.0, df5 = 0.0, dm5 = 0.0;
+    float df6 = 0.0, dm6 = 0.0, df7 = 0.0, dm7 = 0.0;
+    for (uint r = lane; r < R; r += 32u) {
+      float wf = wf_data.values[wf_base + r];
+      float wm = wm_data.values[wm_base + r];
+      { float sv = s_states[r]; df0 = fma(sv, wf, df0); dm0 = fma(sv, wm, dm0); }
+      if (N > 1u) { float sv = s_states[R + r]; df1 = fma(sv, wf, df1); dm1 = fma(sv, wm, dm1); }
+      if (N > 2u) { float sv = s_states[2u * R + r]; df2 = fma(sv, wf, df2); dm2 = fma(sv, wm, dm2); }
+      if (N > 3u) { float sv = s_states[3u * R + r]; df3 = fma(sv, wf, df3); dm3 = fma(sv, wm, dm3); }
+      if (N > 4u) { float sv = s_states[4u * R + r]; df4 = fma(sv, wf, df4); dm4 = fma(sv, wm, dm4); }
+      if (N > 5u) { float sv = s_states[5u * R + r]; df5 = fma(sv, wf, df5); dm5 = fma(sv, wm, dm5); }
+      if (N > 6u) { float sv = s_states[6u * R + r]; df6 = fma(sv, wf, df6); dm6 = fma(sv, wm, dm6); }
+      if (N > 7u) { float sv = s_states[7u * R + r]; df7 = fma(sv, wf, df7); dm7 = fma(sv, wm, dm7); }
+    }
+    df0 = subgroupAdd(df0); dm0 = subgroupAdd(dm0);
+    if (N > 1u) { df1 = subgroupAdd(df1); dm1 = subgroupAdd(dm1); }
+    if (N > 2u) { df2 = subgroupAdd(df2); dm2 = subgroupAdd(dm2); }
+    if (N > 3u) { df3 = subgroupAdd(df3); dm3 = subgroupAdd(dm3); }
+    if (N > 4u) { df4 = subgroupAdd(df4); dm4 = subgroupAdd(dm4); }
+    if (N > 5u) { df5 = subgroupAdd(df5); dm5 = subgroupAdd(dm5); }
+    if (N > 6u) { df6 = subgroupAdd(df6); dm6 = subgroupAdd(dm6); }
+    if (N > 7u) { df7 = subgroupAdd(df7); dm7 = subgroupAdd(dm7); }
+    if (lane == 0u) {
+      uint h0 = params.shape[0] + d;
+      uint m0 = params.shape[1] + d;
+      uint o0 = params.output_offset + d;
+      out_data.values[o0] = (1.0 - tanh(df0)) * h_data.values[h0] + tanh(dm0) * msg_data.values[m0];
+      if (N > 1u) out_data.values[o0 + D] = (1.0 - tanh(df1)) * h_data.values[h0 + h_stride] + tanh(dm1) * msg_data.values[m0 + m_stride];
+      if (N > 2u) out_data.values[o0 + 2u * D] = (1.0 - tanh(df2)) * h_data.values[h0 + 2u * h_stride] + tanh(dm2) * msg_data.values[m0 + 2u * m_stride];
+      if (N > 3u) out_data.values[o0 + 3u * D] = (1.0 - tanh(df3)) * h_data.values[h0 + 3u * h_stride] + tanh(dm3) * msg_data.values[m0 + 3u * m_stride];
+      if (N > 4u) out_data.values[o0 + 4u * D] = (1.0 - tanh(df4)) * h_data.values[h0 + 4u * h_stride] + tanh(dm4) * msg_data.values[m0 + 4u * m_stride];
+      if (N > 5u) out_data.values[o0 + 5u * D] = (1.0 - tanh(df5)) * h_data.values[h0 + 5u * h_stride] + tanh(dm5) * msg_data.values[m0 + 5u * m_stride];
+      if (N > 6u) out_data.values[o0 + 6u * D] = (1.0 - tanh(df6)) * h_data.values[h0 + 6u * h_stride] + tanh(dm6) * msg_data.values[m0 + 6u * m_stride];
+      if (N > 7u) out_data.values[o0 + 7u * D] = (1.0 - tanh(df7)) * h_data.values[h0 + 7u * h_stride] + tanh(dm7) * msg_data.values[m0 + 7u * m_stride];
+    }
+    return;
+  }
+#endif
+
+  uint t = gl_WorkGroupID.y;
+  if (t >= N) return;
   if (tid < R) s_states[tid] = bf16_load(states_data.values[params.lhs_offset + t * R + tid]);
   barrier();
 
@@ -54,8 +113,8 @@ void main() {
   dm = subgroupAdd(dm);
   if (lane == 0u) {
     out_data.values[params.output_offset + t * D + d] =
-        (1.0 - tanh(df)) * h_data.values[params.shape[0] + t * D + d] +
-        tanh(dm) * msg_data.values[params.shape[1] + t * D + d];
+        (1.0 - tanh(df)) * h_data.values[params.shape[0] + t * h_stride + d] +
+        tanh(dm) * msg_data.values[params.shape[1] + t * m_stride + d];
   }
 #else
   uint d = gl_GlobalInvocationID.x;
@@ -69,7 +128,7 @@ void main() {
     dm = fma(sv, wm_data.values[wm_base + r], dm);
   }
   out_data.values[params.output_offset + t * D + d] =
-      (1.0 - tanh(df)) * h_data.values[params.shape[0] + t * D + d] +
-      tanh(dm) * msg_data.values[params.shape[1] + t * D + d];
+      (1.0 - tanh(df)) * h_data.values[params.shape[0] + t * h_stride + d] +
+      tanh(dm) * msg_data.values[params.shape[1] + t * m_stride + d];
 #endif
 }

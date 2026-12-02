@@ -2152,8 +2152,8 @@ index 00000000..90fb754
 +            and hasattr(mx.fast, "inkling_gated_mul")
 +        ):
 +            attn_output = mx.fast.inkling_gated_mul(
-+                attn_output.reshape(B, L, -1), gate
-+            )
++                attn_output, gate.reshape(attn_output.shape)
++            ).reshape(B, L, -1)
 +            return self.o_proj(attn_output)
 +        attn_output = attn_output.reshape(B, L, -1).astype(mx.float32)
 +        attn_output = attn_output * mx.sigmoid(gate.astype(mx.float32))
