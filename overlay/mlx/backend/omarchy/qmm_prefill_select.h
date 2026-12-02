@@ -460,42 +460,25 @@ inline bool qmm_prefill_allow_rows64(bool q4_g64_transpose, bool full_n) {
   return q4_g64_transpose && full_n;
 }
 
-// CMAT16 (16x16x16 fp16-operand) staging variants, DEC-20. Opt-in
-// staging arms of the shipped 32-row K16 kernel on the NVIDIA-class
-// route: MLX_OMARCHY_QMM_CMAT16_ROWS=64|64sg4|128|128sg8 selects the
-// 64-row SG4 (128-lane) or 128-row SG8 (256-lane) tile, and
-// MLX_OMARCHY_QMM_CMAT16_STEPK=32|64 the deeper K dequant staging.
-// Every build keeps the same per-output ascending-k f32 chain and the
-// same fp16 staged values, so the pick never moves output bits; unset
-// or any other value keeps the shipped kernel exactly. Unlike the fp32
-// twins there is no per-part default: stock behavior is the 32-row K16
-// kernel on every device until a variant measures out.
-inline uint32_t qmm_cmat16_rows_requested() {
-  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_CMAT16_ROWS");
-  if (env != nullptr && env[0] != '\0') {
-    const std::string v(env);
-    if (v == "64" || v == "64sg4") {
-      return 64u;
-    }
-    if (v == "128" || v == "128sg8") {
-      return 128u;
-    }
-  }
-  return 32u;
+// CMAT16 (16x16x16 fp16-operand) staging variants, DEC-20. The
+// NVIDIA-class route (devices whose coopmat list carries the 16x16x16
+// fp16-operand shape and not the fp32 8x8x8 one) defaults to the
+// measured winner, PR #1313 on an RTX 5060 Ti: the 128-row SG8
+// (256-lane) tile with STEP_K=32 dequant staging, 2.04 ms vs 2.72 ms
+// for the shipped 32-row K16 kernel (about 1.25-1.33x, ~244k vs
+// ~190k tok/s on the q4/g64 BABA), output memcmp-exact to the shipped
+// kernel and greedy argmax0 unchanged in 20 interleaved legs. Every
+// build keeps the same per-output ascending-k f32 chain and the same
+// fp16 staged values, so the pick never moves output bits. The
+// dispatcher falls back to the shipped 32-row K16 kernel wherever the
+// device cannot back the wide tile (workgroup lanes, shared-memory
+// floor).
+inline constexpr uint32_t qmm_cmat16_rows_default() {
+  return 128u;
 }
 
-inline uint32_t qmm_cmat16_stepk_requested() {
-  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_CMAT16_STEPK");
-  if (env != nullptr && env[0] != '\0') {
-    const std::string v(env);
-    if (v == "32") {
-      return 32u;
-    }
-    if (v == "64") {
-      return 64u;
-    }
-  }
-  return 16u;
+inline constexpr uint32_t qmm_cmat16_stepk_default() {
+  return 32u;
 }
 
 // Workgroup lanes the CMAT16 row tile needs (SG4 = 128, SG8 = 256).
