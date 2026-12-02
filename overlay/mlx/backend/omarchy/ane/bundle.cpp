@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <linux/memfd.h>
 #include <sys/mman.h>
+#include <sys/utsname.h>  // the driver identity in every digest key (R99)
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -666,7 +667,7 @@ struct DigestCacheKey {
         static_cast<unsigned long long>(size),
         static_cast<unsigned long long>(mtime_ns),
         static_cast<unsigned long long>(ctime_ns));
-    return path + hex;
+    return path + hex + "|" + driver_identity();
   }
 
   bool operator<(const DigestCacheKey& rhs) const {
@@ -1556,9 +1557,21 @@ void store_digest_cache_disk(
   output << serialized_key << ' ' << digest << '\n';
 }
 
+// The driver identity in every digest key (R99/1128 review): a sealed or
+// hashed program is only known-good for the driver that sealed it, so a
+// kernel or driver update invalidates every cached entry at once.
+std::string driver_identity() {
+    utsname system{};
+    if (::uname(&system) != 0) {
+        return "uname-unavailable";
+    }
+    return std::string(system.release);
+}
+
 // Identity key for a currently-open file: path plus the stat tuple the
-// cache treats as content identity. Any in-place rewrite moves ctime_ns;
-// a replace moves inode; a truncate/append moves size and mtime_ns.
+// cache treats as content identity, plus the driver identity. Any in-place
+// rewrite moves ctime_ns; a replace moves inode; a truncate/append moves
+// size and mtime_ns; a driver update moves the whole namespace.
 DigestCacheKey digest_key_for(
     const std::filesystem::path& path,
     const struct ::stat& st) {
