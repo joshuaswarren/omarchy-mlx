@@ -1,0 +1,147 @@
+"""Unit tests for universal prefill-only W8A8 shadow quantization planner & hook."""
+from __future__ import annotations
+
+import os
+import sys
+import types
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "serve"))
+
+
+class _FakeArray:
+    def __init__(self, shape, itemsize=1):
+        self.shape = tuple(shape)
+        self.size = 1
+        for d in self.shape:
+            self.size *= d
+        self.nbytes = self.size * itemsize
+
+
+def _make_fake_env(monkeypatch):
+    fake_mx = types.ModuleType("mlx.core")
+    fake_mx.fast = types.SimpleNamespace(
+        quantize_int8_act=lambda x, group: (x, x),
+        int8_matmul=lambda *a, **k: a[0],
+        gather_int8_matmul=lambda *a, **k: a[0],
+    )
+    fake_mx.device_info = lambda: {"max_recommended_working_set_size": 128 * 1024**3}
+    fake_mx.clear_cache = lambda: None
+
+    class FakeQL:
+        def __init__(self, N, K, bits=4, group_size=64, mode="affine"):
+            self.bits = bits
+            self.group_size = group_size
+            self.mode = mode
+            self._d = {
+                "weight": _FakeArray((N, K // (32 // bits)), 4),
+                "scales": _FakeArray((N, K // group_size), 2),
+            }
+
+        def __getitem__(self, k):
+            return self._d[k]
+
+        def get(self, k, default=None):
+            return self._d.get(k, default)
+
+        def __call__(self, x):
+            return ("4bit_dense", x)
+
+    class FakeQS:
+        def __init__(self, E, N, K, bits=4, group_size=16, mode="nvfp4"):
+            self.bits = bits
+            self.group_size = group_size
+            self.mode = mode
+            self.global_scale = _FakeArray((E,), 4)
+            self._d = {
+                "weight": _FakeArray((E, N, K // (32 // bits)), 4),
+                "scales": _FakeArray((E, N, K // group_size), 1),
+            }
+
+        def __getitem__(self, k):
+            return self._d[k]
+
+        def get(self, k, default=None):
+            return self._d.get(k, default)
+
+        def __call__(self, x, indices, sorted_indices=False):
+            return ("4bit_moe", x)
+
+    fake_nn = types.ModuleType("mlx.nn")
+    fake_nn.QuantizedLinear = FakeQL
+    fake_mlx = types.ModuleType("mlx")
+    fake_mlx.core = fake_mx
+    fake_mlx.nn = fake_nn
+
+    fake_utils = types.ModuleType("mlx.utils")
+    fake_utils.tree_flatten = lambda p: p
+
+    fake_moe = types.ModuleType("mlx_lm.layers.moe")
+    fake_moe.QuantizedSwitchLinear = FakeQS
+    fake_layers = types.ModuleType("mlx_lm.layers")
+    fake_layers.moe = fake_moe
+    fake_mlxlm = types.ModuleType("mlx_lm")
+    fake_mlxlm.layers = fake_layers
+
+    for name, mod in [
+        ("mlx", fake_mlx),
+        ("mlx.core", fake_mx),
+        ("mlx.nn", fake_nn),
+        ("mlx.utils", fake_utils),
+        ("mlx_lm", fake_mlxlm),
+        ("mlx_lm.layers", fake_layers),
+        ("mlx_lm.layers.moe", fake_moe),
+    ]:
+        monkeypatch.setitem(sys.modules, name, mod)
+    sys.modules.pop("mlx_omarchy_serve.w8a8_prefill", None)
+    import mlx_omarchy_serve.w8a8_prefill as w8a8
+
+    return w8a8, FakeQL, FakeQS
+
+
+def test_plan_fits_128gb_inkling_and_rejects_16gb(monkeypatch):
+    w8a8, FakeQL, FakeQS = _make_fake_env(monkeypatch)
+
+    class FakeModel:
+        def __init__(self):
+            self.mods = [
+                ("layers.0.self_attn.q_proj", FakeQL(3072, 2304, bits=4, group_size=64)),
+                ("layers.0.mlp.experts.gate_up", FakeQS(128, 2304, 2304, bits=4, group_size=16)),
+                ("layers.0.mlp.experts.down", FakeQS(128, 2304, 1152, bits=4, group_size=16)),
+                ("layers.0.already_8bit", FakeQL(2304, 2304, bits=8, group_size=64)),
+            ]
+
+        def named_modules(self):
+            return self.mods
+
+        def parameters(self):
+            # Simulate 16 GiB 4-bit weights
+            return [("p", _FakeArray((16 * 1024**3,), 1))]
+
+    model = FakeModel()
+    plan_128 = w8a8.plan_w8a8_shadow(model, group=128, memory_budget_bytes=100 * 1024**3)
+    assert plan_128.eligible_dense == 1
+    assert plan_128.eligible_moe == 2
+    assert plan_128.fits is True
+    assert plan_128.moe_shadow_bytes == 128 * (2304 * 2304 + 2304 * 1152)
+
+    plan_16 = w8a8.plan_w8a8_shadow(model, group=128, memory_budget_bytes=12 * 1024**3)
+    assert plan_16.fits is False
+    assert "exceeds budget" in plan_16.reason
+
+
+def test_install_hook_respects_disable_env(monkeypatch):
+    w8a8, _, _ = _make_fake_env(monkeypatch)
+    monkeypatch.setenv("MLX_OMARCHY_W8A8_PREFILL", "0")
+
+    class FakeProvider:
+        def load(self, *a, **k):
+            return ("model", "tok")
+
+    srv = types.SimpleNamespace(ModelProvider=FakeProvider)
+    w8a8.install_w8a8_prefill_shadow(srv)
+    assert not getattr(FakeProvider, "_w8a8_shadow_wrapped", False)
+
+    monkeypatch.setenv("MLX_OMARCHY_W8A8_PREFILL", "auto")
+    w8a8.install_w8a8_prefill_shadow(srv)
+    assert getattr(FakeProvider, "_w8a8_shadow_wrapped", False)

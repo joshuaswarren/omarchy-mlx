@@ -1,0 +1,266 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Tiled expert-grouped symmetric-int8 matmul (fast::GatherInt8Matmul) on
+// Apple AGX 8x8x8 f32 cooperative matrix (simdgroup_matrix).
+//
+// Designed for MoE prefill with sorted expert indices (e.g. Inkling-2-Mini,
+// Nemotron-30B-A3B): x [B, K] int8, xscale [B, K/group] f32, w [E, N, K] int8,
+// wscale [E, N] f32, rhs_indices [B] uint32 -> out [B, N] bf16.
+//
+// Workgroup: 128 threads (4 subgroups of 32, capped at 128 for mesa#737
+// safety), owning 32 rows (gl_WorkGroupID.y) x 64 cols (gl_WorkGroupID.x).
+// Splits the 32 rows into contiguous runs [run_start, run_end) sharing one
+// expert e, loads w[e] ONCE per run from packed int8 -> shared float32, and
+// runs hardware 8x8x8 f32 coopMatMulAdd. Bit-identical to the exact int32
+// fallback (gather_int8_matmul_tile.comp).
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InX {
+  uint words[];
+} in_x;
+layout(set = 0, binding = 1, std430) readonly buffer InXS {
+  float values[];
+} in_xs;
+layout(set = 0, binding = 2, std430) readonly buffer InW {
+  uint words[];
+} in_w;
+layout(set = 0, binding = 3, std430) readonly buffer InWS {
+  float values[];
+} in_ws;
+layout(set = 0, binding = 4, std430) readonly buffer RhsIdx {
+  uint values[];
+} rhs_idx;
+layout(set = 0, binding = 5, std430) writeonly buffer OutBF16 {
+  uint16_t values[];
+} out_bf16;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;       // num_experts E
+  uint reduce_size;    // group size (>= 32, multiple of 32, <= 131072)
+  uint output_size;
+  uint lhs_offset;     // in_x byte offset (multiple of 4)
+  uint rhs_offset;     // in_w byte offset (multiple of 4)
+  uint output_offset;  // out_bf16 element offset
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;       // B (total routed rows)
+  uint matrix_n;       // N
+  uint matrix_k;       // K (multiple of 32)
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];       // [0]=xs_offset, [1]=ws_offset, [2]=rhs_idx_offset, [3]=expert_w_words
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+const uint TM = 32u;
+const uint TN = 64u;
+const uint TK = 32u;
+const uint TK4 = 8u;
+const uint S_STRIDE = TK + 4u;
+const uint MAT = 8u;
+
+shared float As[TM * S_STRIDE];     // 4608 B
+shared float Bs[TN * S_STRIDE];     // 9216 B
+shared float Drain[4u * 64u];       // 1024 B
+shared float Total[TM * TN];        // 8192 B
+shared int Acc32[TM * TN];          // 8192 B
+shared uint TileRhs[TM];            // 128 B (Total = 31360 B < 32 KiB)
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+void main() {
+  const uint rows = params.matrix_m;
+  const uint n = params.matrix_n;
+  const uint k_total = params.matrix_k;
+  const uint k4_total = k_total >> 2u;
+  const uint group = params.reduce_size;
+  const uint groups = k_total / group;
+  const bool chunked = group > 1024u;
+  const uint chunk_mark = chunked ? 1024u : group;
+
+  const uint tid = gl_LocalInvocationID.x;
+  const uint sg = tid >> 5u;
+  const uint lane = tid & 31u;
+  const uint sr = sg >> 1u;  // 0..1 (16 rows)
+  const uint sc = sg & 1u;   // 0..1 (32 cols)
+
+  const uint x_word_base = params.lhs_offset >> 2u;
+  const uint w_word_base = params.rhs_offset >> 2u;
+  const uint xs_base = params.shape[0];
+  const uint ws_base = params.shape[1];
+  const uint idx_base = params.shape[2];
+  const uint expert_w_words = params.shape[3];
+
+  const uint n_tiles = (n + TN - 1u) / TN;
+  const uint m_tiles = (rows + TM - 1u) / TM;
+
+  for (uint ty = gl_WorkGroupID.y; ty < m_tiles; ty += gl_NumWorkGroups.y) {
+    const uint wg_row = ty * TM;
+    const uint tile_rows = min(TM, rows - wg_row);
+    if (tid < tile_rows) {
+      TileRhs[tid] = rhs_idx.values[idx_base + wg_row + tid];
+    }
+    barrier();
+
+    for (uint tx = gl_WorkGroupID.x; tx < n_tiles; tx += gl_NumWorkGroups.x) {
+      const uint wg_col = tx * TN;
+
+      uint run_start = 0u;
+      while (run_start < tile_rows) {
+        const uint expert = TileRhs[run_start];
+        uint run_end = run_start + 1u;
+        while (run_end < tile_rows && TileRhs[run_end] == expert) {
+          run_end++;
+        }
+
+        const uint exp_w_base = w_word_base + expert * expert_w_words;
+        const uint exp_ws_base = ws_base + expert * n;
+
+        for (uint q = tid; q < TM * TN; q += 128u) {
+          Total[q] = 0.0f;
+        }
+        barrier();
+
+        for (uint g = 0u; g < groups; ++g) {
+          if (chunked) {
+            for (uint q = tid; q < TM * TN; q += 128u) {
+              Acc32[q] = 0;
+            }
+            barrier();
+          }
+
+          coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator> acc[2][4];
+          for (uint i = 0u; i < 2u; ++i) {
+            for (uint j = 0u; j < 4u; ++j) {
+              acc[i][j] = coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(0.0f);
+            }
+          }
+
+          const uint k_group_base = g * group;
+          for (uint kb = k_group_base; kb < k_group_base + group; kb += TK) {
+            const uint kb4 = kb >> 2u;
+            for (uint idx = tid; idx < TM * TK4; idx += 128u) {
+              uint r = idx / TK4;
+              uint k4 = idx - r * TK4;
+              bool in_run = (r >= run_start && r < run_end);
+              uint gm = wg_row + r;
+              int wi = int(in_run ? in_x.words[x_word_base + gm * k4_total + kb4 + k4] : 0u);
+              uint base = r * S_STRIDE + (k4 << 2u);
+              As[base + 0u] = float(bitfieldExtract(wi,  0, 8));
+              As[base + 1u] = float(bitfieldExtract(wi,  8, 8));
+              As[base + 2u] = float(bitfieldExtract(wi, 16, 8));
+              As[base + 3u] = float(bitfieldExtract(wi, 24, 8));
+            }
+            for (uint idx = tid; idx < TN * TK4; idx += 128u) {
+              uint c = idx / TK4;
+              uint k4 = idx - c * TK4;
+              uint gn = wg_col + c;
+              int wi = int((gn < n) ? in_w.words[exp_w_base + gn * k4_total + kb4 + k4] : 0u);
+              uint base = c * S_STRIDE + (k4 << 2u);
+              Bs[base + 0u] = float(bitfieldExtract(wi,  0, 8));
+              Bs[base + 1u] = float(bitfieldExtract(wi,  8, 8));
+              Bs[base + 2u] = float(bitfieldExtract(wi, 16, 8));
+              Bs[base + 3u] = float(bitfieldExtract(wi, 24, 8));
+            }
+            barrier();
+
+            for (uint kk = 0u; kk < TK; kk += MAT) {
+              coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> matA[2];
+              for (uint i = 0u; i < 2u; ++i) {
+                uint r0 = sr * 16u + i * MAT;
+                coopMatLoad(matA[i], As, r0 * S_STRIDE + kk, S_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+              }
+              for (uint j = 0u; j < 4u; ++j) {
+                uint c0 = sc * 32u + j * MAT;
+                coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> matB;
+                coopMatLoad(matB, Bs, c0 * S_STRIDE + kk, S_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                for (uint i = 0u; i < 2u; ++i) {
+                  acc[i][j] = coopMatMulAdd(matA[i], matB, acc[i][j]);
+                }
+              }
+            }
+            barrier();
+
+            const uint done = (kb + TK) - k_group_base;
+            if (done % chunk_mark == 0u || done == group) {
+              const uint dbase = sg * 64u;
+              for (uint i = 0u; i < 2u; ++i) {
+                const uint lr0 = sr * 16u + i * MAT;
+                for (uint j = 0u; j < 4u; ++j) {
+                  const uint lc0 = sc * 32u + j * MAT;
+                  coopMatStore(acc[i][j], Drain, dbase, MAT, gl_CooperativeMatrixLayoutRowMajor);
+                  subgroupBarrier();
+                  for (uint e = lane; e < 64u; e += 32u) {
+                    uint lr = lr0 + (e >> 3u);
+                    uint lc = lc0 + (e & 7u);
+                    float v = Drain[dbase + e];
+                    if (chunked) {
+                      Acc32[lr * TN + lc] += int(v);
+                    } else if (lr >= run_start && lr < run_end) {
+                      uint gm = wg_row + lr;
+                      Total[lr * TN + lc] += v * in_xs.values[xs_base + gm * groups + g];
+                    }
+                  }
+                  subgroupBarrier();
+                  if (chunked && done < group) {
+                    acc[i][j] = coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(0.0f);
+                  }
+                }
+              }
+              if (chunked && done == group) {
+                barrier();
+                for (uint q = tid; q < TM * TN; q += 128u) {
+                  uint lr = q / TN;
+                  if (lr >= run_start && lr < run_end) {
+                    uint gm = wg_row + lr;
+                    Total[q] += float(Acc32[q]) * in_xs.values[xs_base + gm * groups + g];
+                  }
+                }
+                barrier();
+              }
+            }
+          }
+        }
+
+        barrier();
+        for (uint q = tid; q < TM * TN; q += 128u) {
+          uint lr = q / TN;
+          if (lr >= run_start && lr < run_end) {
+            uint lc = q - lr * TN;
+            uint gm = wg_row + lr;
+            uint gn = wg_col + lc;
+            if (gn < n) {
+              float y = Total[q] * in_ws.values[exp_ws_base + gn];
+              out_bf16.values[params.output_offset + gm * n + gn] = bf16_store(y);
+            }
+          }
+        }
+        barrier();
+
+        run_start = run_end;
+      }
+    }
+    barrier();
+  }
+}
