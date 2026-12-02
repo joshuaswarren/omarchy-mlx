@@ -760,6 +760,8 @@
 #include "inkling_message_gate_pre_down_bf16.h"
 #include "inkling_moe_router_scores_sg32_f32.h"
 #include "inkling_moe_router_topk_f32.h"
+#include "inkling_moe_router_topk_sg32_f32.h"
+#include "inkling_message_gate_pre_down_sg32_bf16.h"
 #include "qmm_vec6_c4r1_f16.h"
 #include "qmm_vec6_c1r8_f16.h"
 #include "qmm_vec6_c4r1_bf16.h"
@@ -2639,6 +2641,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {inkling_moe_router_scores_sg32_f32, inkling_moe_router_scores_sg32_f32_size};
     case ComputeKernel::InklingMoeRouterTopKF32:
       return {inkling_moe_router_topk_f32, inkling_moe_router_topk_f32_size};
+    case ComputeKernel::InklingMoeRouterTopKSg32F32:
+      return {inkling_moe_router_topk_sg32_f32, inkling_moe_router_topk_sg32_f32_size};
+    case ComputeKernel::InklingMessageGatePreDownSg32BF16:
+      return {inkling_message_gate_pre_down_sg32_bf16, inkling_message_gate_pre_down_sg32_bf16_size};
     case ComputeKernel::QmmVec6C4R1F16:
       return {qmm_vec6_c4r1_f16, qmm_vec6_c4r1_f16_size};
     case ComputeKernel::QmmVec6C1R8F16:

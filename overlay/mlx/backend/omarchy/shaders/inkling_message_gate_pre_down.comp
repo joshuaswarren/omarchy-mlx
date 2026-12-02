@@ -7,20 +7,19 @@
 //   down_w: (R, 2*D)   bf16    (binding 2, aux_offset)
 //   out:    (N, R)     bf16    (binding 3, output_offset)
 //
-// Replaces InklingMessageGatePreBF16 (96x) + MatmulVecBF16 down_proj (96x) = 192 -> 96 dispatches,
-// eliminating the intermediate (N, 2*D) bf16 buffer while reading down_w (55.3 MB/tok) 100%
-// unit-stride coalesced across all GPU cores.
+// Reloads L1-resident h/msg (9 KB each for D=2304) in pass 2 instead of
+// caching in dynamically-indexed local arrays (eliminating 128 B/thread AGX
+// scratch spills), and uses subgroupAdd under -DUSE_SG32=1 (2 barriers vs 16).
 //
-// Computes per (t, r):
-//   nh[d] = bf16(h[t, d] * inv_rms(h[t]))
-//   nm[d] = bf16(msg[t, d] * inv_rms(msg[t]))
-//   out[t, r] = bf16(sum_{d=0..D-1} nh[d] * down_w[r, d] + nm[d] * down_w[r, D + d])
-//
-// Grid = (R, N, 1), local_size_x = 256. Pure shared-mem reduction (zero subgroup ext).
+// Grid = (R, N, 1), local_size_x = 256.
 
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#ifdef USE_SG32
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -53,8 +52,14 @@ layout(push_constant) uniform Params {
   uint out_strides[4];
 } params;
 
+#ifdef USE_SG32
+shared float s_red0[8];
+shared float s_red1[8];
+shared float s_red2[8];
+#else
 shared float s_red0[256];
 shared float s_red1[256];
+#endif
 
 float bf16_load(uint16_t raw) {
   return uintBitsToFloat(uint(raw) << 16u);
@@ -82,20 +87,32 @@ void main() {
   uint h_base = params.lhs_offset + t * D;
   uint m_base = params.rhs_offset + t * D;
 
-  float hv_reg[16];
-  float mv_reg[16];
-  uint n_reg = 0u;
   float sq_h = 0.0;
   float sq_m = 0.0;
   for (uint d = tid; d < D; d += 256u) {
     float hv = h_data.values[h_base + d];
     float mv = msg_data.values[m_base + d];
-    hv_reg[n_reg] = hv;
-    mv_reg[n_reg] = mv;
-    ++n_reg;
     sq_h = fma(hv, hv, sq_h);
     sq_m = fma(mv, mv, sq_m);
   }
+
+#ifdef USE_SG32
+  uint sg = tid >> 5u;
+  uint lane = tid & 31u;
+  float sg_h = subgroupAdd(sq_h);
+  float sg_m = subgroupAdd(sq_m);
+  if (lane == 0u) {
+    s_red0[sg] = sg_h;
+    s_red1[sg] = sg_m;
+  }
+  barrier();
+  float sum_h = (s_red0[0] + s_red0[1]) + (s_red0[2] + s_red0[3]) +
+                (s_red0[4] + s_red0[5]) + (s_red0[6] + s_red0[7]);
+  float sum_m = (s_red1[0] + s_red1[1]) + (s_red1[2] + s_red1[3]) +
+                (s_red1[4] + s_red1[5]) + (s_red1[6] + s_red1[7]);
+  float inv_h = inversesqrt(sum_h / float(D) + params.alpha);
+  float inv_m = inversesqrt(sum_m / float(D) + params.alpha);
+#else
   s_red0[tid] = sq_h;
   s_red1[tid] = sq_m;
   barrier();
@@ -109,18 +126,30 @@ void main() {
   float inv_h = inversesqrt(s_red0[0] / float(D) + params.alpha);
   float inv_m = inversesqrt(s_red1[0] / float(D) + params.alpha);
   barrier();
+#endif
 
   uint w_h_base = params.aux_offset + r * (2u * D);
   uint w_m_base = w_h_base + D;
   float acc = 0.0;
-  uint idx_r = 0u;
   for (uint d = tid; d < D; d += 256u) {
-    float nh = bf16_load(bf16_store(hv_reg[idx_r] * inv_h));
-    float nm = bf16_load(bf16_store(mv_reg[idx_r] * inv_m));
-    ++idx_r;
+    float nh = bf16_load(bf16_store(h_data.values[h_base + d] * inv_h));
+    float nm = bf16_load(bf16_store(msg_data.values[m_base + d] * inv_m));
     acc = fma(nh, bf16_load(w_data.values[w_h_base + d]), acc);
     acc = fma(nm, bf16_load(w_data.values[w_m_base + d]), acc);
   }
+
+#ifdef USE_SG32
+  float sg_acc = subgroupAdd(acc);
+  if (lane == 0u) {
+    s_red2[sg] = sg_acc;
+  }
+  barrier();
+  if (tid == 0u) {
+    float tot = (s_red2[0] + s_red2[1]) + (s_red2[2] + s_red2[3]) +
+                (s_red2[4] + s_red2[5]) + (s_red2[6] + s_red2[7]);
+    out_data.values[params.output_offset + t * R + r] = bf16_store(tot);
+  }
+#else
   s_red0[tid] = acc;
   barrier();
   for (uint stride = 128u; stride > 0u; stride >>= 1u) {
@@ -132,4 +161,5 @@ void main() {
   if (tid == 0u) {
     out_data.values[params.output_offset + t * R + r] = bf16_store(s_red0[0]);
   }
+#endif
 }
