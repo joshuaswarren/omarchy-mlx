@@ -3724,7 +3724,6 @@ class TestHistogramFamily(unittest.TestCase):
         eq_tup(got("split_with_sizes_copy", m2, [2, 4, 1], 1),
                torch.split_with_sizes(x2, [2, 4, 1], 1))
         eq_tup(got("unsafe_chunk", m2, 3, 1), x2.chunk(3, 1))
-
     def test_shape_ops_extras_parity(self):
         """PT-AL-ab: block_diag, channel_shuffle, repeat_interleave,
         select_copy, slice_copy, masked_scatter — parity vs torch."""
@@ -3771,7 +3770,161 @@ class TestHistogramFamily(unittest.TestCase):
         close(ATEN_TABLE["conv_transpose3d"](
                   m(x3.numpy()), m(w3t.numpy()), m(b3.numpy()), 1, 0, 0),
               torch.conv_transpose3d(x3, w3t, b3, 1, 0, 0))
+    def test_loss_forward_family_parity(self):
+        """PT-AL-ap: forward losses (mse, bce + logits, huber, smooth_l1,
+        soft_margin, hinge, margin/multi_margin, nll + 2d spellings),
+        the _softmax/_log_softmax/_safe_softmax internals with their
+        backward_data forms, and log_sigmoid_forward — parity vs aten."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
 
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(0)
+
+        def close(g, r):
+            g = torch.from_numpy(np.array(g))
+            self.assertEqual(tuple(g.shape), tuple(r.shape))
+            self.assertTrue(torch.allclose(g, r, atol=1e-5), (g, r))
+
+        x1 = torch.randn(1, 3, 10)
+        w1, b1 = torch.randn(4, 3, 3), torch.randn(4)
+        m = mx.array
+        close(ATEN_TABLE["conv1d"](m(x1.numpy()), m(w1.numpy()),
+                                   m(b1.numpy()), 2, 1),
+              torch.conv1d(x1, w1, b1, 2, 1))
+        close(ATEN_TABLE["conv1d"](m(x1.numpy()), m(w1.numpy())),
+              torch.conv1d(x1, w1))
+
+        x3 = torch.randn(1, 2, 5, 6, 7)
+        w3, b3 = torch.randn(3, 2, 3, 2, 2), torch.randn(3)
+        close(ATEN_TABLE["conv3d"](m(x3.numpy()), m(w3.numpy()),
+                                   m(b3.numpy()), [1, 2, 1], 1, 2),
+              torch.conv3d(x3, w3, b3, [1, 2, 1], 1, 2))
+
+        # transposed convs: torch weight is (I, O, *K)
+        w1t = torch.randn(3, 4, 3)
+        close(ATEN_TABLE["conv_transpose1d"](
+                  m(x1.numpy()), m(w1t.numpy()), m(b1.numpy()), 2, 1, 1),
+              torch.conv_transpose1d(x1, w1t, b1, 2, 1, 1, 1, 1))
+        x2 = torch.randn(1, 3, 8, 8)
+        w2t, b2 = torch.randn(3, 4, 3, 3), torch.randn(4)
+        close(ATEN_TABLE["conv_transpose2d"](
+                  m(x2.numpy()), m(w2t.numpy()), m(b2.numpy()),
+                  [2, 2], [1, 1], [1, 0]),
+              torch.conv_transpose2d(x2, w2t, b2, [2, 2], [1, 1], [1, 0]))
+        w3t = torch.randn(2, 3, 3, 2, 2)
+        close(ATEN_TABLE["conv_transpose3d"](
+                  m(x3.numpy()), m(w3t.numpy()), m(b3.numpy()), 1, 0, 0),
+              torch.conv_transpose3d(x3, w3t, b3, 1, 0, 0))
+        aten = torch.ops.aten
+
+        def m(t):
+            return mx.array(t.detach().numpy())
+
+        def ck(name, got, ref, atol=1e-5):
+            g, r = np.array(got), ref.numpy()
+            self.assertTrue(np.allclose(g, r, atol=atol, rtol=1e-4,
+                                        equal_nan=True),
+                            (name, np.abs(g - r).max()))
+
+        torch.manual_seed(0)
+        x, t = torch.randn(4, 5), torch.randn(4, 5)
+        ts = torch.sign(t)
+        for red in (0, 1, 2):
+            ck("mse", ATEN_TABLE["mse_loss"](m(x), m(t), red),
+               aten.mse_loss(x, t, red))
+            ck("huber", ATEN_TABLE["huber_loss"](m(x), m(t), red, 1.0),
+               aten.huber_loss(x, t, red, 1.0))
+            ck("sl1", ATEN_TABLE["smooth_l1_loss"](m(x), m(t), red, 0.5),
+               aten.smooth_l1_loss(x, t, red, 0.5))
+            ck("softm", ATEN_TABLE["soft_margin_loss"](m(x), m(ts), red),
+               aten.soft_margin_loss(x, ts, red))
+            ck("hinge", ATEN_TABLE["hinge_embedding_loss"](
+                m(x), m(ts), 1.0, red),
+               aten.hinge_embedding_loss(x, ts, 1.0, red))
+
+        xb = torch.rand(4, 5).clamp(0.05, 0.95)
+        tb = torch.rand(4, 5)
+        w = torch.rand(4, 5)
+        for red in (0, 1, 2):
+            ck("bce", ATEN_TABLE["binary_cross_entropy"](
+                m(xb), m(tb), m(w), red),
+               aten.binary_cross_entropy(xb, tb, w, red))
+            ck("bcewl", ATEN_TABLE["binary_cross_entropy_with_logits"](
+                m(x), m(tb), m(w), m(torch.tensor(2.)), red),
+               aten.binary_cross_entropy_with_logits(
+                   x, tb, w, torch.tensor(2.), red))
+
+        x1, x2 = torch.randn(5), torch.randn(5)
+        tg = torch.tensor([1., -1., 1., -1., 1.])
+        for red in (0, 1, 2):
+            ck("mrank", ATEN_TABLE["margin_ranking_loss"](
+                m(x1), m(x2), m(tg), 0.3, red),
+               aten.margin_ranking_loss(x1, x2, tg, 0.3, red))
+
+        sc = torch.randn(2, 4)
+        tt = torch.tensor([1, 0])
+        wc = torch.tensor([1., 2., 1., 1.])
+        for red in (0, 1, 2):
+            ck("mm1", ATEN_TABLE["multi_margin_loss"](
+                m(sc), m(tt), 1, 1.0, None, red),
+               aten.multi_margin_loss(sc, tt, 1, 1.0, None, red))
+            ck("mm2", ATEN_TABLE["multi_margin_loss"](
+                m(sc), m(tt), 2, 0.5, m(wc), red),
+               aten.multi_margin_loss(sc, tt, 2, 0.5, wc, red))
+        ck("mm_unb", ATEN_TABLE["multi_margin_loss"](
+            m(sc[0]), m(tt[0]), 1, 1.0, None, 0),
+           aten.multi_margin_loss(sc[0], tt[0], 1, 1.0, None, 0))
+
+        inp = torch.randn(3, 5).log_softmax(-1)
+        tgt = torch.tensor([0, -100, 3])
+        for red in (0, 1, 2):
+            o, tw = ATEN_TABLE["nll_loss_forward"](
+                m(inp), m(tgt), None, red, -100)
+            ro, rtw = aten.nll_loss_forward(inp, tgt, None, red, -100)
+            ck("nllf", o, ro)
+            ck("nlltw", tw, rtw)
+            ck("nll", ATEN_TABLE["nll_loss"](m(inp), m(tgt), None, red, -100),
+               aten.nll_loss(inp, tgt, None, red, -100))
+        w5 = torch.rand(5) + 0.5
+        o, tw = ATEN_TABLE["nll_loss_forward"](
+            m(inp), m(torch.tensor([0, 1, 3])), m(w5), 1, -100)
+        ro, rtw = aten.nll_loss_forward(inp, torch.tensor([0, 1, 3]), w5,
+                                        1, -100)
+        ck("nllw", o, ro)
+        ck("nllwtw", tw, rtw)
+        i4 = torch.randn(2, 4, 3, 3).log_softmax(1)
+        t4 = torch.randint(0, 4, (2, 3, 3))
+        o, tw = ATEN_TABLE["nll_loss2d_forward"](m(i4), m(t4), None, 1, -100)
+        ro, rtw = aten.nll_loss2d_forward(i4, t4, None, 1, -100)
+        ck("nll2d", o, ro)
+        ck("nll_unb", ATEN_TABLE["nll_loss"](
+            m(inp[0]), m(tgt[0]), None, 0, -100),
+           aten.nll_loss(inp[0], tgt[0], None, 0, -100))
+
+        z = torch.tensor([[float("-inf")] * 3, [1., 2., 3.], [0.5, -1., 2.]])
+        ck("lsoftmax", ATEN_TABLE["_log_softmax"](m(z), -1, False),
+           aten._log_softmax(z, -1, False))
+        ck("softmax", ATEN_TABLE["_softmax"](m(z), -1, False),
+           aten._softmax(z, -1, False))
+        ck("safe", ATEN_TABLE["_safe_softmax"](m(z), -1),
+           aten._safe_softmax(z, -1))
+        g = torch.randn(3, 3)
+        so = aten._softmax(z, -1, False)
+        ck("sm_bwd", ATEN_TABLE["_softmax_backward_data"](
+            m(g), m(so), -1, torch.float32),
+           aten._softmax_backward_data(g, so, -1, z.dtype))
+        lo = aten._log_softmax(z, -1, False)
+        ck("lsm_bwd", ATEN_TABLE["_log_softmax_backward_data"](
+            m(g), m(lo), -1, torch.float32),
+           aten._log_softmax_backward_data(g, lo, -1, z.dtype))
+        xo = torch.randn(4)
+        o, b = ATEN_TABLE["log_sigmoid_forward"](m(xo))
+        ro, rb = aten.log_sigmoid_forward(xo)
+        ck("lsig_o", o, ro)
+        ck("lsig_b", b, rb)
     def test_pad_ah_family_parity(self):
         """PT-AL-ah: constant_pad_nd, reflection/replication pads and
         their backwards — pad pairs are last-dim-first; backwards fold
