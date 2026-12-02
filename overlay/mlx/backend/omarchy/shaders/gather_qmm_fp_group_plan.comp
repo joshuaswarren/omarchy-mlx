@@ -1,0 +1,105 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Single-workgroup expert-group planner for small-batch (16 <= index_count <= 128)
+// gathered FP quantized matmul (e.g. MTP speculative verification L = 2..16).
+//
+// Scans lhs_index[0..count-1] and rhs_index[0..count-1] and packs up to 4
+// (lhs_row, out_slot) entries sharing the same expert (rhs_index) into each
+// group descriptor so GatherQmmFpWordGrouped* reads and unpacks each expert's
+// weights and scales once per group instead of once per (token, expert) pair,
+// with zero sorting and zero post-gather unsort copy.
+//
+// Plan layout (uint32 array, size = 4 + count * 10):
+//   plan[0] = num_groups
+//   For g in 0..num_groups-1, base = 4 + g * 10:
+//     plan[base + 0]     = expert_id (rhs)
+//     plan[base + 1]     = group_len (1..4)
+//     plan[base + 2..5]  = lhs_row[0..group_len-1]
+//     plan[base + 6..9]  = out_slot[0..group_len-1]
+
+#version 460
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer LhsIndex {
+  uint values[];
+} lhs_index;
+layout(set = 0, binding = 1, std430) readonly buffer RhsIndex {
+  uint values[];
+} rhs_index;
+layout(set = 0, binding = 2, std430) writeonly buffer PlanBuf {
+  uint values[];
+} plan;
+
+layout(push_constant) uniform Params {
+  uint count;        // index_count (<= 128)
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];  // [lhs_index_word_offset, 0, 0, 0]
+  uint out_strides[4]; // [rhs_index_word_offset, 0, 0, 0]
+} params;
+
+shared uint sh_lhs[128];
+shared uint sh_rhs[128];
+shared uint sh_ge[128];
+shared uint sh_glen[128];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint n = params.count;
+  if (tid < n) {
+    sh_lhs[tid] = lhs_index.values[params.in_strides[0] + tid];
+    sh_rhs[tid] = rhs_index.values[params.out_strides[0] + tid];
+  }
+  barrier();
+
+  if (tid == 0u) {
+    uint ng = 0u;
+    for (uint i = 0u; i < n; ++i) {
+      uint e = sh_rhs[i];
+      uint l = sh_lhs[i];
+      uint found = ng;
+      for (uint g = 0u; g < ng; ++g) {
+        if (sh_ge[g] == e && sh_glen[g] < 4u) {
+          found = g;
+          break;
+        }
+      }
+      if (found == ng) {
+        sh_ge[ng] = e;
+        sh_glen[ng] = 1u;
+        uint base = 4u + ng * 10u;
+        plan.values[base + 0u] = e;
+        plan.values[base + 1u] = 1u;
+        plan.values[base + 2u] = l;
+        plan.values[base + 6u] = i;
+        ng++;
+      } else {
+        uint pos = sh_glen[found];
+        sh_glen[found] = pos + 1u;
+        uint base = 4u + found * 10u;
+        plan.values[base + 1u] = pos + 1u;
+        plan.values[base + 2u + pos] = l;
+        plan.values[base + 6u + pos] = i;
+      }
+    }
+    plan.values[0u] = ng;
+  }
+}

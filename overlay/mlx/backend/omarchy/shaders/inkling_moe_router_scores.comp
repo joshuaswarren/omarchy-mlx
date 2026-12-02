@@ -7,10 +7,9 @@
 //   scores: (N, E) float32 (binding 2, output_offset)
 //
 // Computes scores[t, e] = sigmoid(dot(f32(x[t]), weight[e])) across ALL GPU cores:
-// Grid = (ceil(E / 4), N, 1) when flags == 0, or (ceil(E / 4), 1, 1) when
-// (flags & 1u) != 0u (2 <= N <= 8, single sweep over weight[e, :] across all N
-// tokens, cutting router weight DRAM traffic by Nx during speculative verify).
-// local_size_x = 128 (4 subgroups of 32 lanes).
+// Grid = (ceil(E / 4), N, 1), local_size_x = 128 (4 subgroups of 32 lanes).
+// For E=128, dispatches 32 workgroups (all 32 M1 Max cores) with 100% unit-stride
+// coalesced loads along D and zero shared-memory reduction barriers.
 
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
@@ -39,7 +38,7 @@ layout(push_constant) uniform Params {
   uint matrix_m;   // E
   uint matrix_n;   // D
   uint matrix_k;   // unused
-  uint flags;      // bit 0: multi-token (2 <= N <= 8) single-sweep weight reuse
+  uint flags;
   float alpha;
   float beta;
   uint dims;
@@ -48,78 +47,21 @@ layout(push_constant) uniform Params {
   uint out_strides[4];
 } params;
 
-shared float s_x[1024];
+shared float s_x[512];
 
 float bf16_load(uint16_t raw) {
   return uintBitsToFloat(uint(raw) << 16u);
 }
 
 void main() {
+  uint t = gl_WorkGroupID.y;
   uint tid = gl_LocalInvocationID.x;
   uint E = params.matrix_m;
   uint D = params.matrix_n;
-  uint N = params.count;
 
   uint sg = tid >> 5u;
   uint lane = tid & 31u;
   uint e = gl_WorkGroupID.x * 4u + sg;
-
-  if ((params.flags & 1u) != 0u) {
-    // Multi-token weight-reusing path: 2 <= N <= 8, grid = (ceil(E/4), 1, 1).
-    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-    float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
-    for (uint d0 = 0u; d0 < D; d0 += 128u) {
-      uint tile = min(128u, D - d0);
-      if (tid < tile) {
-        s_x[tid] = bf16_load(x_data.values[params.lhs_offset + d0 + tid]);
-        if (N > 1u) s_x[128u + tid] = bf16_load(x_data.values[params.lhs_offset + D + d0 + tid]);
-        if (N > 2u) s_x[256u + tid] = bf16_load(x_data.values[params.lhs_offset + 2u * D + d0 + tid]);
-        if (N > 3u) s_x[384u + tid] = bf16_load(x_data.values[params.lhs_offset + 3u * D + d0 + tid]);
-        if (N > 4u) s_x[512u + tid] = bf16_load(x_data.values[params.lhs_offset + 4u * D + d0 + tid]);
-        if (N > 5u) s_x[640u + tid] = bf16_load(x_data.values[params.lhs_offset + 5u * D + d0 + tid]);
-        if (N > 6u) s_x[768u + tid] = bf16_load(x_data.values[params.lhs_offset + 6u * D + d0 + tid]);
-        if (N > 7u) s_x[896u + tid] = bf16_load(x_data.values[params.lhs_offset + 7u * D + d0 + tid]);
-      }
-      barrier();
-      if (e < E) {
-        uint wb = params.rhs_offset + e * D + d0;
-        for (uint j = lane; j < tile; j += 32u) {
-          float w = w_data.values[wb + j];
-          a0 = fma(s_x[j], w, a0);
-          if (N > 1u) a1 = fma(s_x[128u + j], w, a1);
-          if (N > 2u) a2 = fma(s_x[256u + j], w, a2);
-          if (N > 3u) a3 = fma(s_x[384u + j], w, a3);
-          if (N > 4u) a4 = fma(s_x[512u + j], w, a4);
-          if (N > 5u) a5 = fma(s_x[640u + j], w, a5);
-          if (N > 6u) a6 = fma(s_x[768u + j], w, a6);
-          if (N > 7u) a7 = fma(s_x[896u + j], w, a7);
-        }
-      }
-      barrier();
-    }
-    float s0 = subgroupAdd(a0);
-    float s1 = (N > 1u) ? subgroupAdd(a1) : 0.0;
-    float s2 = (N > 2u) ? subgroupAdd(a2) : 0.0;
-    float s3 = (N > 3u) ? subgroupAdd(a3) : 0.0;
-    float s4 = (N > 4u) ? subgroupAdd(a4) : 0.0;
-    float s5 = (N > 5u) ? subgroupAdd(a5) : 0.0;
-    float s6 = (N > 6u) ? subgroupAdd(a6) : 0.0;
-    float s7 = (N > 7u) ? subgroupAdd(a7) : 0.0;
-    if (lane == 0u && e < E) {
-      uint ob = params.output_offset + e;
-      scores_data.values[ob] = 1.0 / (1.0 + exp(-s0));
-      if (N > 1u) scores_data.values[ob + E] = 1.0 / (1.0 + exp(-s1));
-      if (N > 2u) scores_data.values[ob + 2u * E] = 1.0 / (1.0 + exp(-s2));
-      if (N > 3u) scores_data.values[ob + 3u * E] = 1.0 / (1.0 + exp(-s3));
-      if (N > 4u) scores_data.values[ob + 4u * E] = 1.0 / (1.0 + exp(-s4));
-      if (N > 5u) scores_data.values[ob + 5u * E] = 1.0 / (1.0 + exp(-s5));
-      if (N > 6u) scores_data.values[ob + 6u * E] = 1.0 / (1.0 + exp(-s6));
-      if (N > 7u) scores_data.values[ob + 7u * E] = 1.0 / (1.0 + exp(-s7));
-    }
-    return;
-  }
-
-  uint t = gl_WorkGroupID.y;
   uint x_base = params.lhs_offset + t * D;
 
   float acc = 0.0;

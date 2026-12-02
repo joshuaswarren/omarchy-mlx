@@ -1611,6 +1611,9 @@ enum class ComputeKernel : uint16_t {
   InklingRmsNormCastSg32BF16,
   GatherQmmTileFpF16,
   GatherQmmTileFpBF16,
+  GatherQmmFpGroupPlan,
+  GatherQmmFpWordGroupedF16,
+  GatherQmmFpWordGroupedBF16,
   Count,
 };
 

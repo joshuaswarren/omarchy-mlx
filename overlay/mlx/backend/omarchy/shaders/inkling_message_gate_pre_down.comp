@@ -8,15 +8,10 @@
 //   out:    (N, R)     bf16    (binding 3, output_offset)
 //
 // Zero local-array scratch spills (re-reads L1/L2-hot h/msg vectors instead of
-// spilling hv_reg[16]/mv_reg[16] to thread-local memory).
+// spilling hv_reg[16]/mv_reg[16] to thread-local memory) and supports strided 2D
+// rows (h_stride / m_stride) to eliminate CopyGeneralF32 staging copies.
 //
-// When (params.flags & 1u) != 0u (2 <= N <= 8, grid = (R, 1, 1)), one workgroup
-// per output row r processes all N tokens in a single sweep over down_w[r, :],
-// cutting down_w DRAM traffic by Nx during speculative verification while
-// keeping exact per-token accumulation order.
-//
-// Grid = (R, N, 1) when flags == 0, or (R, 1, 1) when (flags & 1u) != 0u.
-// local_size_x = 256. Pure shared-mem reduction (zero subgroup ext).
+// Grid = (R, N, 1), local_size_x = 256. Pure binary-tree shared-mem reduction.
 
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
@@ -44,7 +39,7 @@ layout(push_constant) uniform Params {
   uint matrix_m;     // R (64)
   uint matrix_n;     // D (2048/2304)
   uint matrix_k;
-  uint flags;        // bit 0: multi-token (2 <= N <= 8) single-sweep down_w reuse
+  uint flags;
   float alpha;       // eps (1e-6)
   float beta;
   uint dims;
@@ -55,8 +50,6 @@ layout(push_constant) uniform Params {
 
 shared float s_red0[256];
 shared float s_red1[256];
-shared float s_inv_h[8];
-shared float s_inv_m[8];
 
 float bf16_load(uint16_t raw) {
   return uintBitsToFloat(uint(raw) << 16u);
@@ -71,165 +64,23 @@ uint16_t bf16_store(float v) {
   return uint16_t((bits + rounding_bias) >> 16u);
 }
 
-void reduce_pair(uint tid, float v0, float v1) {
-  s_red0[tid] = v0;
-  s_red1[tid] = v1;
-  barrier();
-  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-    if (tid < stride) {
-      s_red0[tid] += s_red0[tid + stride];
-      s_red1[tid] += s_red1[tid + stride];
-    }
-    barrier();
-  }
-}
-
 void main() {
   uint r = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
   uint tid = gl_LocalInvocationID.x;
   uint R = params.matrix_m;
   uint D = params.matrix_n;
   uint N = params.count;
-  if (r >= R) {
+  if (r >= R || t >= N) {
     return;
   }
 
   uint h_stride = params.in_strides[0] != 0u ? params.in_strides[0] : D;
   uint m_stride = params.in_strides[1] != 0u ? params.in_strides[1] : D;
-  uint w_h_base = params.aux_offset + r * (2u * D);
-  uint w_m_base = w_h_base + D;
-
-  if ((params.flags & 1u) != 0u) {
-    // Multi-token weight-reusing path: 2 <= N <= 8, grid = (R, 1, 1).
-    for (uint t = 0u; t < N; ++t) {
-      uint hb = params.lhs_offset + t * h_stride;
-      uint mb = params.rhs_offset + t * m_stride;
-      float sq_h = 0.0;
-      float sq_m = 0.0;
-      for (uint d = tid; d < D; d += 256u) {
-        float hv = h_data.values[hb + d];
-        float mv = msg_data.values[mb + d];
-        sq_h = fma(hv, hv, sq_h);
-        sq_m = fma(mv, mv, sq_m);
-      }
-      reduce_pair(tid, sq_h, sq_m);
-      if (tid == 0u) {
-        s_inv_h[t] = inversesqrt(s_red0[0] / float(D) + params.alpha);
-        s_inv_m[t] = inversesqrt(s_red1[0] / float(D) + params.alpha);
-      }
-      barrier();
-    }
-
-    float ih0 = s_inv_h[0], im0 = s_inv_m[0];
-    float ih1 = (N > 1u) ? s_inv_h[1] : 0.0, im1 = (N > 1u) ? s_inv_m[1] : 0.0;
-    float ih2 = (N > 2u) ? s_inv_h[2] : 0.0, im2 = (N > 2u) ? s_inv_m[2] : 0.0;
-    float ih3 = (N > 3u) ? s_inv_h[3] : 0.0, im3 = (N > 3u) ? s_inv_m[3] : 0.0;
-    float ih4 = (N > 4u) ? s_inv_h[4] : 0.0, im4 = (N > 4u) ? s_inv_m[4] : 0.0;
-    float ih5 = (N > 5u) ? s_inv_h[5] : 0.0, im5 = (N > 5u) ? s_inv_m[5] : 0.0;
-    float ih6 = (N > 6u) ? s_inv_h[6] : 0.0, im6 = (N > 6u) ? s_inv_m[6] : 0.0;
-    float ih7 = (N > 7u) ? s_inv_h[7] : 0.0, im7 = (N > 7u) ? s_inv_m[7] : 0.0;
-
-    uint hb0 = params.lhs_offset, mb0 = params.rhs_offset;
-    uint hb1 = hb0 + h_stride, mb1 = mb0 + m_stride;
-    uint hb2 = hb0 + 2u * h_stride, mb2 = mb0 + 2u * m_stride;
-    uint hb3 = hb0 + 3u * h_stride, mb3 = mb0 + 3u * m_stride;
-    uint hb4 = hb0 + 4u * h_stride, mb4 = mb0 + 4u * m_stride;
-    uint hb5 = hb0 + 5u * h_stride, mb5 = mb0 + 5u * m_stride;
-    uint hb6 = hb0 + 6u * h_stride, mb6 = mb0 + 6u * m_stride;
-    uint hb7 = hb0 + 7u * h_stride, mb7 = mb0 + 7u * m_stride;
-
-    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-    float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
-
-    for (uint d = tid; d < D; d += 256u) {
-      float wh = bf16_load(w_data.values[w_h_base + d]);
-      float wm = bf16_load(w_data.values[w_m_base + d]);
-      {
-        float nh = bf16_load(bf16_store(h_data.values[hb0 + d] * ih0));
-        float nm = bf16_load(bf16_store(msg_data.values[mb0 + d] * im0));
-        a0 = fma(nh, wh, a0);
-        a0 = fma(nm, wm, a0);
-      }
-      if (N > 1u) {
-        float nh = bf16_load(bf16_store(h_data.values[hb1 + d] * ih1));
-        float nm = bf16_load(bf16_store(msg_data.values[mb1 + d] * im1));
-        a1 = fma(nh, wh, a1);
-        a1 = fma(nm, wm, a1);
-      }
-      if (N > 2u) {
-        float nh = bf16_load(bf16_store(h_data.values[hb2 + d] * ih2));
-        float nm = bf16_load(bf16_store(msg_data.values[mb2 + d] * im2));
-        a2 = fma(nh, wh, a2);
-        a2 = fma(nm, wm, a2);
-      }
-      if (N > 3u) {
-        float nh = bf16_load(bf16_store(h_data.values[hb3 + d] * ih3));
-        float nm = bf16_load(bf16_store(msg_data.values[mb3 + d] * im3));
-        a3 = fma(nh, wh, a3);
-        a3 = fma(nm, wm, a3);
-      }
-      if (N > 4u) {
-        float nh = bf16_load(bf16_store(h_data.values[hb4 + d] * ih4));
-        float nm = bf16_load(bf16_store(msg_data.values[mb4 + d] * im4));
-        a4 = fma(nh, wh, a4);
-        a4 = fma(nm, wm, a4);
-      }
-      if (N > 5u) {
-        float nh = bf16_load(bf16_store(h_data.values[hb5 + d] * ih5));
-        float nm = bf16_load(bf16_store(msg_data.values[mb5 + d] * im5));
-        a5 = fma(nh, wh, a5);
-        a5 = fma(nm, wm, a5);
-      }
-      if (N > 6u) {
-        float nh = bf16_load(bf16_store(h_data.values[hb6 + d] * ih6));
-        float nm = bf16_load(bf16_store(msg_data.values[mb6 + d] * im6));
-        a6 = fma(nh, wh, a6);
-        a6 = fma(nm, wm, a6);
-      }
-      if (N > 7u) {
-        float nh = bf16_load(bf16_store(h_data.values[hb7 + d] * ih7));
-        float nm = bf16_load(bf16_store(msg_data.values[mb7 + d] * im7));
-        a7 = fma(nh, wh, a7);
-        a7 = fma(nm, wm, a7);
-      }
-    }
-
-    reduce_pair(tid, a0, a1);
-    if (tid == 0u) {
-      out_data.values[params.output_offset + r] = bf16_store(s_red0[0]);
-      if (N > 1u) out_data.values[params.output_offset + R + r] = bf16_store(s_red1[0]);
-    }
-    if (N > 2u) {
-      reduce_pair(tid, a2, a3);
-      if (tid == 0u) {
-        out_data.values[params.output_offset + 2u * R + r] = bf16_store(s_red0[0]);
-        if (N > 3u) out_data.values[params.output_offset + 3u * R + r] = bf16_store(s_red1[0]);
-      }
-    }
-    if (N > 4u) {
-      reduce_pair(tid, a4, a5);
-      if (tid == 0u) {
-        out_data.values[params.output_offset + 4u * R + r] = bf16_store(s_red0[0]);
-        if (N > 5u) out_data.values[params.output_offset + 5u * R + r] = bf16_store(s_red1[0]);
-      }
-    }
-    if (N > 6u) {
-      reduce_pair(tid, a6, a7);
-      if (tid == 0u) {
-        out_data.values[params.output_offset + 6u * R + r] = bf16_store(s_red0[0]);
-        if (N > 7u) out_data.values[params.output_offset + 7u * R + r] = bf16_store(s_red1[0]);
-      }
-    }
-    return;
-  }
-
-  uint t = gl_WorkGroupID.y;
-  if (t >= N) {
-    return;
-  }
-
   uint h_base = params.lhs_offset + t * h_stride;
   uint m_base = params.rhs_offset + t * m_stride;
+  uint w_h_base = params.aux_offset + r * (2u * D);
+  uint w_m_base = w_h_base + D;
 
   float sq_h = 0.0;
   float sq_m = 0.0;
@@ -239,7 +90,16 @@ void main() {
     sq_h = fma(hv, hv, sq_h);
     sq_m = fma(mv, mv, sq_m);
   }
-  reduce_pair(tid, sq_h, sq_m);
+  s_red0[tid] = sq_h;
+  s_red1[tid] = sq_m;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      s_red0[tid] += s_red0[tid + stride];
+      s_red1[tid] += s_red1[tid + stride];
+    }
+    barrier();
+  }
   float inv_h = inversesqrt(s_red0[0] / float(D) + params.alpha);
   float inv_m = inversesqrt(s_red1[0] / float(D) + params.alpha);
   barrier();
