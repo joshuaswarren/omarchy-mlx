@@ -1734,14 +1734,26 @@ enum class ComputeKernel : uint16_t {
   PartitionSmallKArgF16,
   PartitionSmallKArgBF16,
   // mxfp4 word-decode gemv (shaders/qmm_vec.comp with -DFP_MODE=1
-  // -DUSE_SUBGROUP=1 -DQMM_VEC_FP_WORD=1): a pair of weight words (16 e2m1
-  // nibbles) per lane step, e8m0 scale byte per 32 elements. Transposed
-  // fp4 group-32 layouts only; per-element products are bit-identical
-  // to the scalar fp path. Appended before Count so earlier
-  // ComputeKernel ids stay stable.
+  // -DUSE_SUBGROUP=1 -DQMM_VEC_FP_WORD=1): a pair of weight words
+  // (sixteen e2m1 nibbles) per lane step, one e8m0 scale byte per pair.
+  // Transposed fp4 group-32 layouts only; per-element products are
+  // bit-identical to the scalar fp path. Appended before Count so
+  // earlier ComputeKernel ids stay stable.
   QmmVecFp4WordSubgroupF32,
   QmmVecFp4WordSubgroupF16,
   QmmVecFp4WordSubgroupBF16,
+  // Affine 2/3-bit word-decode gemv columns (shaders/qmm_vec.comp with
+  // -DUSE_SUBGROUP=1 -DQMM_VEC_Q2_WORD=1 / -DQMM_VEC_Q3_WORD=1): two
+  // (q2) or three (q3) weight words per 32-element lane step, decoded
+  // as eight-element octs in native qmv_impl shape with the
+  // fma(scale, dot, sum * bias) block epilogue. Transposed group
+  // 32/64/128 layouts. Appended before Count for stable profile ids.
+  QmmVecQ2WordSubgroupF32,
+  QmmVecQ2WordSubgroupF16,
+  QmmVecQ2WordSubgroupBF16,
+  QmmVecQ3WordSubgroupF32,
+  QmmVecQ3WordSubgroupF16,
+  QmmVecQ3WordSubgroupBF16,
   Count,
 };
 

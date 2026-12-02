@@ -753,6 +753,12 @@
 #include "qmm_vec_word_subgroup_bf16_q8g128.h"
 #include "qmm_vec_word_subgroup_bf16_q8g64_r2s16w2.h"
 #include "qmm_vec_word_subgroup_bf16_q8g32_r2s16w2.h"
+#include "qmm_vec_q2_word_subgroup_f32.h"
+#include "qmm_vec_q2_word_subgroup_f16.h"
+#include "qmm_vec_q2_word_subgroup_bf16.h"
+#include "qmm_vec_q3_word_subgroup_f32.h"
+#include "qmm_vec_q3_word_subgroup_f16.h"
+#include "qmm_vec_q3_word_subgroup_bf16.h"
 #include "gather_qmm_sub_direct_r4_f16.h"
 #include "gather_qmm_sub_direct_r4_bf16.h"
 #include "gather_qmm_sub_direct_r8_f16.h"
@@ -2725,6 +2731,24 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_vec_word_subgroup_bf16_q8g64_r2s16w2, qmm_vec_word_subgroup_bf16_q8g64_r2s16w2_size};
     case ComputeKernel::QmmVecWordSubgroupBF16Q8G32R2S16W2:
       return {qmm_vec_word_subgroup_bf16_q8g32_r2s16w2, qmm_vec_word_subgroup_bf16_q8g32_r2s16w2_size};
+    case ComputeKernel::QmmVecQ2WordSubgroupF32:
+      return {qmm_vec_q2_word_subgroup_f32,
+              qmm_vec_q2_word_subgroup_f32_size};
+    case ComputeKernel::QmmVecQ2WordSubgroupF16:
+      return {qmm_vec_q2_word_subgroup_f16,
+              qmm_vec_q2_word_subgroup_f16_size};
+    case ComputeKernel::QmmVecQ2WordSubgroupBF16:
+      return {qmm_vec_q2_word_subgroup_bf16,
+              qmm_vec_q2_word_subgroup_bf16_size};
+    case ComputeKernel::QmmVecQ3WordSubgroupF32:
+      return {qmm_vec_q3_word_subgroup_f32,
+              qmm_vec_q3_word_subgroup_f32_size};
+    case ComputeKernel::QmmVecQ3WordSubgroupF16:
+      return {qmm_vec_q3_word_subgroup_f16,
+              qmm_vec_q3_word_subgroup_f16_size};
+    case ComputeKernel::QmmVecQ3WordSubgroupBF16:
+      return {qmm_vec_q3_word_subgroup_bf16,
+              qmm_vec_q3_word_subgroup_bf16_size};
     case ComputeKernel::GatherQmmSubDirectR4F16:
       return {gather_qmm_sub_direct_r4_f16, gather_qmm_sub_direct_r4_f16_size};
     case ComputeKernel::GatherQmmSubDirectR4BF16:
@@ -3417,6 +3441,12 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecFp4WordSubgroupF32:
     case ComputeKernel::QmmVecFp4WordSubgroupF16:
     case ComputeKernel::QmmVecFp4WordSubgroupBF16:
+    case ComputeKernel::QmmVecQ2WordSubgroupF32:
+    case ComputeKernel::QmmVecQ2WordSubgroupF16:
+    case ComputeKernel::QmmVecQ2WordSubgroupBF16:
+    case ComputeKernel::QmmVecQ3WordSubgroupF32:
+    case ComputeKernel::QmmVecQ3WordSubgroupF16:
+    case ComputeKernel::QmmVecQ3WordSubgroupBF16:
     case ComputeKernel::QmmVecQ4MultiSubgroupF32:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2Fast:
