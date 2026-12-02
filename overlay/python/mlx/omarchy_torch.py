@@ -2341,25 +2341,28 @@ def _pnorm_last(d, p):
 
 
 def _dist(a, b, p=2):
-    return _pnorm_last(_mx(a) - _mx(b), float(p))
+    # aten.dist is a scalar p-norm over the whole element difference.
+    d = _mx(a) - _mx(b)
+    return _pnorm_last(d.reshape(-1), float(p))
 
 
 def _pairwise_distance(x1, x2, p=2.0, eps=1e-6, keepdim=False):
-    # aten.pairwise_distance reduces dim 1 with eps inside the norm.
+    # aten.pairwise_distance reduces the LAST dim with eps inside the
+    # norm (for 2-D input that is dim 1).
     a, b = _mx(x1), _mx(x2)
     if a.ndim < 2 or a.shape != b.shape:
         _raise("aten.pairwise_distance shape")
     d = mx.abs(a - b + eps)
     if p == 0:
-        out = mx.sum((d != 0).astype(mx.float32), axis=1)
+        out = mx.sum((d != 0).astype(mx.float32), axis=-1)
     elif p == float("inf"):
-        out = mx.max(d, axis=1)
+        out = mx.max(d, axis=-1)
     elif p == float("-inf"):
-        out = mx.min(d, axis=1)
+        out = mx.min(d, axis=-1)
     else:
-        out = mx.power(mx.sum(mx.power(d, p), axis=1), 1.0 / p)
+        out = mx.power(mx.sum(mx.power(d, p), axis=-1), 1.0 / p)
     if keepdim:
-        out = mx.expand_dims(out, 1)
+        out = mx.expand_dims(out, -1)
     return out
 
 
@@ -2378,9 +2381,14 @@ def _cdist(x1, x2, p=2.0, compute_mode=None):
     a, b = _mx(x1), _mx(x2)
     if compute_mode is not None and compute_mode not in (0, 1, 2):
         _raise("aten.cdist compute_mode")
-    if a.ndim < 2 or b.ndim < 2 or a.shape[:-1][:-1] != b.shape[:-1][:-1] \
-            or a.shape[-1] != b.shape[-1]:
+    if a.ndim < 2 or b.ndim < 2 or a.shape[-1] != b.shape[-1]:
         _raise("aten.cdist shape")
+    try:
+        bsh = mx.broadcast_shapes(a.shape[:-2], b.shape[:-2])
+    except ValueError:
+        return _raise("aten.cdist shape")
+    a = mx.broadcast_to(a, bsh + a.shape[-2:])
+    b = mx.broadcast_to(b, bsh + b.shape[-2:])
     diff = mx.expand_dims(a, -2) - mx.expand_dims(b, -3)
     return _pnorm_last(diff, float(p))
 

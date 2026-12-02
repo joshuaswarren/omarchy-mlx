@@ -2364,6 +2364,12 @@ class TestHistogramFamily(unittest.TestCase):
             ref = torch.dist(x, y, p)
             self.assertTrue(torch.allclose(to_t(got), ref, atol=1e-5),
                             (p, got, ref))
+        # dist reduces every dim to a scalar, not just the last axis
+        m1, m2 = torch.randn(3, 4), torch.randn(3, 4)
+        got = ATEN_TABLE["dist"](mx.array(m1.numpy()),
+                                 mx.array(m2.numpy()), 2)
+        self.assertTrue(torch.allclose(to_t(got), torch.dist(m1, m2, 2),
+                                       atol=1e-5))
 
         # pairwise_distance: dim-1 norm, eps inside, keepdim
         a2, b2 = torch.randn(5, 4), torch.randn(5, 4)
@@ -2375,6 +2381,12 @@ class TestHistogramFamily(unittest.TestCase):
             ref = TF.pairwise_distance(a2, b2, p=p, keepdim=kd)
             self.assertTrue(torch.allclose(got, ref, atol=1e-5),
                             (p, kd, got, ref))
+        # pairwise_distance reduces the LAST dim on 3+D inputs
+        a3, b3 = torch.randn(2, 3, 4), torch.randn(2, 3, 4)
+        got = to_t(ATEN_TABLE["pairwise_distance"](
+            mx.array(a3.numpy()), mx.array(b3.numpy()), 2.0, 1e-6, True))
+        ref = TF.pairwise_distance(a3, b3, keepdim=True)
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5), (got, ref))
         # pdist: condensed (i<j) row-major ordering across p
         px = torch.randn(6, 4)
         pxm = mx.array(px.numpy())
@@ -2395,6 +2407,21 @@ class TestHistogramFamily(unittest.TestCase):
                                   else "use_mm_for_euclid_dist")
                 self.assertTrue(torch.allclose(got, ref, atol=1e-4),
                                 (p, cm))
+        # cdist broadcasts batch dims and lifts an unbatched operand
+        cb1, cb2 = torch.randn(2, 4, 3), torch.randn(1, 6, 3)
+        got = to_t(ATEN_TABLE["cdist"](mx.array(cb1.numpy()),
+                                       mx.array(cb2.numpy()), 2.0, None))
+        self.assertTrue(torch.allclose(got, torch.cdist(cb1, cb2, p=2.0),
+                                       atol=1e-5))
+        cu = torch.randn(4, 3)
+        got = to_t(ATEN_TABLE["cdist"](mx.array(cu.numpy()),
+                                       mx.array(cb2.numpy()), 2.0, None))
+        self.assertTrue(torch.allclose(got, torch.cdist(cu, cb2, p=2.0),
+                                       atol=1e-5))
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["cdist"](mx.array(cb1.numpy()),
+                                mx.array(torch.randn(3, 6, 3).numpy()),
+                                2.0, None)
         # negative p (incl. -inf) is rejected by dist/pdist/cdist
         for fn, args in (("dist", (xm, ym, float("-inf"))),
                          ("pdist", (pxm, float("-inf"))),
