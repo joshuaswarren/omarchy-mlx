@@ -2466,7 +2466,9 @@ class TestHistogramFamily(unittest.TestCase):
         # strictness: shapes torch refuses must not lower silently.
         for fn, args in (("mm", (B1, B2)), ("bmm", (M, N)),
                          ("bmm", (B1, torch.randn(3, 3, 5))),
-                         ("mv", (v3, v3)), ("dot", (M, v3)), ("vdot", (M, M))):
+                         ("mv", (v3, v3)), ("dot", (M, v3)), ("vdot", (M, M)),
+                         ("addmm", (v5, B1, B2)), ("addmv", (v4, B1, v3)),
+                         ("baddbmm", (v5, M, N)), ("addr", (v5, M, v5))):
             with self.assertRaises(NotImplementedError, msg=fn):
                 ATEN_TABLE[fn](*[mx.array(a.numpy()) for a in args])
         # beta/alpha family, beta=0 drops a NaN bias.

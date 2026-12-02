@@ -1537,6 +1537,14 @@ def _vdot(a, b):
     return mx.sum(mx.conjugate(a) * b)
 
 
+def _addmm(bias, m1, m2, beta=1, alpha=1):
+    # aten.addmm shares aten.mm's strict 2-D operand rule.
+    m1, m2 = _mx(m1), _mx(m2)
+    if m1.ndim != 2 or m2.ndim != 2:
+        return _raise("aten.addmm: both mat operands must be matrices")
+    return _blas_beta(bias, beta) + alpha * mx.matmul(m1, m2)
+
+
 def _addmv(bias, mat, vec, beta=1, alpha=1):
     mat, vec = _mx(mat), _mx(vec)
     if mat.ndim != 2 or vec.ndim != 1:
@@ -2600,7 +2608,7 @@ _FUNC_SPECS = {
     "dot": _dot, "vdot": _vdot,
     # the BLAS beta/alpha family: beta=0 ignores `input`, NaN included,
     # so every binding goes through _blas_beta (PT-AL-l)
-    "addmm": lambda b, m1, m2, beta=1, alpha=1: _blas_beta(b, beta) + alpha * mx.matmul(m1, m2),
+    "addmm": _addmm,
     "baddbmm": _baddbmm,
     "addmv": _addmv,
     "addr": _addr,
