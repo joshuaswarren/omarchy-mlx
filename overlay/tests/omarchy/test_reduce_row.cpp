@@ -7,9 +7,14 @@
 //     inside a float32 accumulation bound, for float32, float16 and bfloat16
 //     storage, at the decode widths 8192, 2816 and 5120 and at batched rows;
 //   - Max and Min keep the serial route (bit-equal, signed-zero ties included);
-//   - repeating one input gives identical bytes, and a row gives the same
-//     bytes alone, inside a larger batch and behind a slice offset (the
-//     order is fixed by the shader, not by the dispatch);
+//   - repeating one input gives identical bytes; on the single-pass route
+//     (row <= 16384) a row gives the same bytes alone, inside a larger batch,
+//     and behind any slice offset, and on the two-phase chunked route
+//     (row > 16384) a row gives the same bytes across 16-byte-aligned starts
+//     (8 elements for fp16/bf16, 4 elements for fp32) and identical bytes on
+//     repeated runs at any fixed misaligned offset (misaligned starts peel
+//     leading elements to align 128-bit vector loads, which may change last
+//     bits within the float32 accumulation bound);
 //   - NaN poisons the sum wherever it sits in the row; infinities follow
 //     IEEE;
 //   - rows shorter than 256 keep the serial route.
@@ -376,7 +381,10 @@ TEST_CASE("row reduce: two-phase multi-workgroup chunked sum accuracy, slices, a
     }
   }
 
-  // Unaligned slice offsets (leading & trailing scalar peel) in bf16 and f32.
+  // Unaligned slice offsets (leading & trailing scalar peel) in bf16 and f32:
+  // verifies both accuracy against float64 reference and exact repeat
+  // determinism at fixed misaligned starts (including off = 1, 3, 4, 7, 13
+  // across the 16-byte vector boundary).
   for (Dtype dtype : {float32, bfloat16}) {
     const int total = 40000;
     std::vector<float> raw = make_values(total, 777u);
@@ -385,11 +393,13 @@ TEST_CASE("row reduce: two-phase multi-workgroup chunked sum accuracy, slices, a
     base_f.eval();
     omarchy::get_command_encoder(stream).synchronize();
     const float* in = base_f.data<float>();
-    for (int off : {1, 3, 7, 13}) {
+    for (int off : {1, 3, 4, 7, 13}) {
       int end = total - off;
       array sl = slice(base, {off}, {end}, stream);
       std::vector<float> got = run(sl, {0}, 0, true, stream);
+      std::vector<float> got_repeat = run(sl, {0}, 0, true, stream);
       REQUIRE_EQ(got.size(), 1u);
+      CHECK(same_bytes(got, got_repeat));
       long double ref = 0.0L, mag = 0.0L;
       for (int i = off; i < end; ++i) {
         ref += static_cast<long double>(in[i]);
