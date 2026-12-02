@@ -2660,7 +2660,7 @@ class TestHistogramFamily(unittest.TestCase):
         got = ATEN_TABLE["histc"](mx.array(v.numpy()), 4)
         self.assertTrue(torch.equal(
             torch.from_numpy(np.array(got)), ref), (got, ref))
-        ref_h, ref_e = torch.ops.aten.histogram.default(v, 4,
+        ref_h, ref_e = torch.ops.aten.histogram.bin_ct(v, 4,
                                                         range=(5.0, 5.0))
         got_h, got_e = ATEN_TABLE["histogram"](mx.array(v.numpy()), 4,
                                                range=(5.0, 5.0))
@@ -2669,7 +2669,7 @@ class TestHistogramFamily(unittest.TestCase):
         self.assertTrue(torch.allclose(
             torch.from_numpy(np.array(got_e.astype(mx.float32))), ref_e),
             (got_e, ref_e))
-        ref_h, ref_e = torch.ops.aten.histogram.default(v, 4)
+        ref_h, ref_e = torch.ops.aten.histogram.bin_ct(v, 4)
         got_h, got_e = ATEN_TABLE["histogram"](mx.array(v.numpy()), 4)
         self.assertTrue(torch.equal(
             torch.from_numpy(np.array(got_h)), ref_h), (got_h, ref_h))
