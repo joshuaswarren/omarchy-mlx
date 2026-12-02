@@ -1595,6 +1595,17 @@ inline bool gather_qmm_tile_fp_default_part(const std::string& device_name) {
   }
   return device_name.find("G17C") != std::string::npos;
 }
+// Direct 16x16x16 bf16 cooperative-matrix sorted-expert FP prefill route
+// (gather_qmm_tile_fp_coopmat16_bf16.comp): default on only on Apple G17C
+// (M5 Max, native-32 + fGeMM16x16x16). MLX_OMARCHY_GATHER_QMM_COOPMAT16=1/0
+// overrides for tests and bisection. Pure.
+inline bool gather_qmm_tile_fp_coopmat16_default_part(
+    const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G17C") != std::string::npos;
+}
 // Row rule of the two-pass route: the dequantize pass costs one weight read and one bf16 write per call, which enough rows amortize.
 // G16S, milliseconds per call, single-kernel against two-pass (best of three runs of six calls):
 //   N x K 4096x4096: 256 rows 1.76 against 3.03, 512 rows 3.34 against 3.06, 2048 rows 12.65 against 10.66
