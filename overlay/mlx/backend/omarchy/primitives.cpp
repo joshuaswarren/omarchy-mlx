@@ -24444,13 +24444,13 @@ void DepthAttentionNorm::eval_gpu(
       1u);
 }
 // Single-dispatch online-softmax affine-q8 KV decode SDPA (HD=128, SUBGROUPS=32,
-// group_size 32 or 64) with optional additive BF16 mask and/or attention sinks
+// group_size 64) with optional additive BF16 mask and/or attention sinks
 // (shaders/sdpa_decode_online_q8.comp).
 bool QuantizedSdpaDecode::use_fallback(Stream s) {
   if (s.device == Device::cpu) {
     return true;
   }
-  const char* q8_env = omarchy::env_str("MLX_OMARCHY_Q8_SDPA");
+  const char* q8_env = omarchy::env_str("MLX_OMARCHY_Q8_SDPA_DECODE");
   if (q8_env != nullptr && std::strcmp(q8_env, "0") == 0) {
     return true;
   }

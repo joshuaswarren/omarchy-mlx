@@ -2,10 +2,10 @@
 
 `fast::QuantizedSdpaDecode` (`SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128`,
 `shaders/sdpa_decode_online_q8.comp`): one dispatch per decode step reads
-affine-q8 K/V (`uint32` packed words + bf16 scales/biases, group_size 32/64)
+affine-q8 K/V (`uint32` packed words + bf16 scales/biases, group_size 64)
 with optional additive mask and per-head attention sinks, replacing the
 unfused bf16 online-decode path. Routed only for `bits==8`,
-`group_size in {32,64}`, `batch==1`, `q_len==1`, `head_dim==128`, bf16 q;
+`group_size == 64`, `batch==1`, `q_len==1`, `head_dim==128`, bf16 q;
 every other shape falls back to the reference
 `scaled_dot_product_attention` path (`QuantizedSdpaDecode::use_fallback`
 kill switch `MLX_OMARCHY_Q8_SDPA_DECODE=0`).
@@ -45,7 +45,8 @@ drift; eng and long512 are bit-identical end to end).
   this Vulkan stack — a bench-scale limit of the base path, unrelated to q8.
 - `q8_gs32_all` runs the same kernel at group_size 32: faster than bf16
   (+22.8%/+21.1%/+6.4%) but tokens diverge on all three prompts — kept as
-  diagnostic only, not recommended.
+  diagnostic only, not recommended. The gate now routes group_size==64
+  only, so a gs32 caller gets the reference path instead of the kernel.
 - Numbers are decode-phase tok/s; the win shrinks at long512 because prefill
   (bf16, shared) dominates wall time there.
 

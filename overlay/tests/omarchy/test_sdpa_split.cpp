@@ -2345,9 +2345,9 @@ TEST_CASE("sdpa decode online q8 mask sinks matches float64 reference") {
 
     auto run_q8 = [&](const char* q8_flag) {
       if (q8_flag != nullptr) {
-        setenv("MLX_OMARCHY_Q8_SDPA", q8_flag, 1);
+        setenv("MLX_OMARCHY_Q8_SDPA_DECODE", q8_flag, 1);
       } else {
-        unsetenv("MLX_OMARCHY_Q8_SDPA");
+        unsetenv("MLX_OMARCHY_Q8_SDPA_DECODE");
       }
       unsetenv("MLX_OMARCHY_SDPA_ONLINE");
       unsetenv("MLX_OMARCHY_SDPA_DECODE");
@@ -2362,7 +2362,7 @@ TEST_CASE("sdpa decode online q8 mask sinks matches float64 reference") {
       omarchy::get_command_encoder(stream).synchronize();
       const uint64_t launched = dispatches() - before;
       const int64_t kid = omarchy::trace::counters().last_dispatched_kernel.load();
-      unsetenv("MLX_OMARCHY_Q8_SDPA");
+      unsetenv("MLX_OMARCHY_Q8_SDPA_DECODE");
       return std::tuple{flat(out, stream), launched, kid};
     };
 
@@ -2390,9 +2390,15 @@ TEST_CASE("sdpa decode online q8 mask sinks matches float64 reference") {
       CHECK(e_fast.mean <= e_base.mean + 0.25 * rounding + 1e-7);
       CHECK(e_fast.max <= 3.0 * rounding + 1e-5);
     }
-    if (q8_ready) {
+    if (q8_ready && c.group_size == 64) {
       CHECK_EQ(fast_disp, 1u);
       CHECK_EQ(fast_kid, static_cast<int64_t>(
+          omarchy::ComputeKernel::SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128));
+    }
+    if (c.group_size == 32) {
+      // gs32 is not routed to the fused kernel: its receipt arm diverged
+      // tokens on all three prompts (receipts/2026-12-01-inkling-q8kv-sdpa-online).
+      CHECK_NE(fast_kid, static_cast<int64_t>(
           omarchy::ComputeKernel::SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128));
     }
   }

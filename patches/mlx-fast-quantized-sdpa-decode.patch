@@ -10,7 +10,7 @@
  namespace distributed {
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -3560,4 +3560,91 @@
+@@ -3560,4 +3560,93 @@
        {blocks, partial, queries, norm_weight})[0];
  }
  
@@ -79,7 +79,9 @@
 +  const bool sinks_ok = !has_sinks ||
 +      (sinks->ndim() == 1 && sinks->shape(0) == heads &&
 +       sinks->dtype() == bfloat16);
-+  const bool routed = bits == 8 && (group_size == 32 || group_size == 64) &&
++  // gs32 stays on the reference path: its arm diverged tokens on all three
++  // receipt prompts and was never verified against the float64 reference.
++  const bool routed = bits == 8 && group_size == 64 &&
 +      batch == 1 && q_len == 1 && head_dim == 128 && q.dtype() == bfloat16 &&
 +      heads > 0 && kv_heads > 0 && (heads % kv_heads) == 0 && k_len > 0 &&
 +      k_q.dtype() == uint32 && k_q.shape() == Shape{1, kv_heads, k_len, 32} &&
