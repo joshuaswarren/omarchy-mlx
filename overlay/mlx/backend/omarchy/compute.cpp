@@ -3536,7 +3536,6 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::InklingPostMlpConvResSg32BF16:
     case ComputeKernel::InklingPostAttnConvNormSplitSg32BF16:
     case ComputeKernel::InklingPostMlpConvResSplitSg32BF16:
-    case ComputeKernel::InklingNormApplyF32:
     case ComputeKernel::DepthAttentionNormSg32BF16:
     case ComputeKernel::DepthAttentionSg32F32:
     case ComputeKernel::InklingRmsNormCastSg32BF16:
