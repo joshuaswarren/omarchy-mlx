@@ -3660,21 +3660,40 @@ class TestHistogramFamily(unittest.TestCase):
             self.assertTrue(torch.allclose(
                 torch.from_numpy(np.array(g[i])), r[i], atol=1e-6),
                 (i, np.array(g[i]), r[i]))
-        # training with a single value per channel raises like torch
-        one = M(torch.randn(1, 3, 1, 1))
-        raise_args = {
-            "native_batch_norm": (one, M(w), M(b), None, None, True,
-                                  0.1, 1e-5),
-            "_native_batch_norm_legit": (one, M(w), M(b), None, None,
-                                         True, 0.1, 1e-5),
-            "_native_batch_norm_legit_functional": (one, M(w), M(b),
-                M(rm), M(rv), True, 0.1, 1e-5),
-            "_native_batch_norm_legit.no_stats": (one, M(w), M(b), True,
-                                                  0.1, 1e-5),
-        }
-        for key, args in raise_args.items():
-            with self.assertRaises(RuntimeError, msg=key):
-                ATEN_TABLE[key](*args)
+        # one value per channel: aten itself returns normally (the
+        # "Expected more than 1 value per channel" raise lives in the
+        # python F.batch_norm wrapper) — output is the bias-scale
+        # value; the functional overload's updated running_var is NaN
+        one_t = torch.randn(1, 3, 1, 1)
+        one = M(one_t)
+        for key, margs, targs in (
+            ("native_batch_norm",
+             (one, M(w), M(b), None, None, True, 0.1, 1e-5),
+             (one_t, w, b, None, None, True, 0.1, 1e-5)),
+            ("_native_batch_norm_legit.no_stats",
+             (one, M(w), M(b), True, 0.1, 1e-5),
+             (one_t, w, b, True, 0.1, 1e-5)),
+        ):
+            g = ATEN_TABLE[key](*margs)
+            r = getattr(torch.ops.aten, key.split(".")[0])(
+                *targs) if "." in key else getattr(torch.ops.aten,
+                                                   key)(*targs)
+            for i in range(3):
+                # i=0: aten's own mean residue (x-mu ~1e-7) is scaled by
+                # invstd~316 with n=1 — compare looser than the stat legs
+                self.assertTrue(torch.allclose(
+                    torch.from_numpy(np.array(g[i])), r[i],
+                    atol=1e-3 if i == 0 else 1e-6),
+                    (key, i, np.array(g[i]), r[i]))
+        g = ATEN_TABLE["_native_batch_norm_legit_functional"](
+            one, M(w), M(b), M(rm), M(rv), True, 0.1, 1e-5)
+        r = torch.ops.aten._native_batch_norm_legit_functional(
+            one_t, w, b, rm.clone(), rv.clone(), True, 0.1, 1e-5)
+        for i in range(5):
+            self.assertTrue(torch.allclose(
+                torch.from_numpy(np.array(g[i])), r[i],
+                atol=1e-3 if i == 0 else 1e-6,
+                equal_nan=True), (i, np.array(g[i]), r[i]))
         g = ATEN_TABLE["batch_norm"](
             M(x), M(w), M(b), M(rm), M(rv), False, 0.1, 1e-5, True)
         r = torch.ops.aten.batch_norm(x, w, b, rm.clone(), rv.clone(),
