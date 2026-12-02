@@ -1,9 +1,9 @@
 diff --git a/mlx_lm/models/inkling2/mtp.py b/mlx_lm/models/inkling2/mtp.py
 new file mode 100644
-index 00000000..2e78dee
+index 00000000..290abe6
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/mtp.py
-@@ -0,0 +1,822 @@
+@@ -0,0 +1,889 @@
 +# Copyright © 2026 Apple Inc.
 +
 +"""DSpark multi-token-prediction draft head for Inkling 2.
@@ -542,9 +542,20 @@ index 00000000..2e78dee
 +        candidates within that fraction of the step's top probability;
 +        None keeps the plain greedy argmax.
 +        """
++        return self.draft_tokens(anchor, anchor_pos, min_p, num_draft).tolist()
++
++    def draft_tokens(
++        self,
++        anchor: int,
++        anchor_pos: int,
++        min_p: float | None = None,
++        num_draft: int | None = None,
++    ) -> mx.array:
++        """``draft`` without the host read: a lazy uint32 array of the proposals,
++        so the verify pass can consume them in the same GPU submission."""
 +        gamma = self.gamma if num_draft is None else min(int(num_draft), self.gamma)
 +        if gamma <= 0:
-+            return []
++            return mx.array([], mx.uint32)
 +        block = gamma + 1
 +        anchor_embed = self._embed(mx.array([[anchor]], dtype=mx.uint32))
 +        mask_rows = mx.broadcast_to(
@@ -615,7 +626,7 @@ index 00000000..2e78dee
 +                logits = mx.where(logits >= top + log_min_p, logits, -mx.inf)
 +            prev = mx.argmax(logits, axis=-1).astype(mx.uint32)
 +            prevs.append(prev)
-+        return mx.concatenate(prevs, axis=0).tolist()
++        return mx.concatenate(prevs, axis=0)
 +
 +
 +def _set_conv_capture(cache, on: bool):
@@ -687,10 +698,50 @@ index 00000000..2e78dee
 +    anchor_pos: int,
 +    num_draft: int,
 +    min_p: float | None,
-+) -> list[int]:
++) -> mx.array:
 +    if getattr(mtp.draft, "__func__", None) is Inkling2MTP.draft:
-+        return mtp.draft(anchor, anchor_pos, min_p=min_p, num_draft=num_draft)
-+    return mtp.draft(anchor, anchor_pos)[:num_draft]
++        return mtp.draft_tokens(anchor, anchor_pos, min_p=min_p, num_draft=num_draft)
++    return mx.array(list(mtp.draft(anchor, anchor_pos))[:num_draft], mx.uint32)
++
++
++class _DraftLength:
++    """Per-round draft length from what the verify pass costs and what it accepts.
++
++    ``p[i]`` is a running estimate of P(draft i accepted | drafts before it
++    accepted). A round drafting ``k`` returns ``1 + sum_j prod_{i<j} p[i]``
++    tokens on average and costs ``1 + ROW_COST * k`` plain decode steps (verify
++    and draft both grow about linearly in rows), so each round drafts the ``k``
++    with the most tokens per cost. Greedy output does not depend on ``k``: every
++    proposal is checked by the verify pass.
++    """
++
++    # shortcut: one row-cost ratio for every GPU, fitted from round times at
++    # k = 4, 5, 7 (M1 Max 0.21, M5 Max 0.16); time rounds online if a GPU drifts far.
++    ROW_COST = 0.18
++    PRIOR = 0.7
++    ALPHA = 0.25
++
++    def __init__(self, max_draft: int):
++        self.p = [self.PRIOR] * max_draft
++
++    def choose(self, limit: int) -> int:
++        best_k, best, expect, run = 1, -1.0, 1.0, 1.0
++        for k in range(1, min(limit, len(self.p)) + 1):
++            run *= self.p[k - 1]
++            expect += run
++            rate = expect / (1.0 + self.ROW_COST * k)
++            if rate > best:
++                best_k, best = k, rate
++        return best_k
++
++    def update(self, drafted: int, accepted: int):
++        for i in range(min(accepted + 1, drafted)):
++            hit = 1.0 if i < accepted else 0.0
++            self.p[i] += self.ALPHA * (hit - self.p[i])
++        # All accepted: position ``drafted`` was never tried; move it up so a
++        # run of easy text can grow the draft again.
++        if accepted == drafted < len(self.p):
++            self.p[drafted] += self.ALPHA * (1.0 - self.p[drafted])
 +
 +
 +def mtp_generate_step(
@@ -721,6 +772,12 @@ index 00000000..2e78dee
 +        mtp.gamma
 +        if num_draft_tokens is None
 +        else max(1, min(int(num_draft_tokens), mtp.gamma))
++    )
++    # MLX_OMARCHY_MTP_ADAPT=0 restores the fixed max_draft every round.
++    draft_len = (
++        _DraftLength(max_draft)
++        if os.environ.get("MLX_OMARCHY_MTP_ADAPT", "1") != "0"
++        else None
 +    )
 +
 +    y = prompt.astype(mx.uint32)
@@ -771,9 +828,14 @@ index 00000000..2e78dee
 +        try:
 +            while ntoks < max_tokens:
 +                num_draft = min(max_tokens - ntoks, max_draft)
-+                drafts = _call_draft(mtp, anchor, anchor_pos, num_draft, draft_min_p)
-+                num_draft = len(drafts)
-+                verify = mx.array([anchor] + drafts, mx.uint32)
++                if draft_len is not None:
++                    num_draft = draft_len.choose(num_draft)
++                draft_arr = _call_draft(mtp, anchor, anchor_pos, num_draft, draft_min_p)
++                num_draft = draft_arr.size
++                # The GPU runs the draft while the host builds the verify graph;
++                # one host read below covers both.
++                mx.async_eval(draft_arr)
++                verify = mx.concatenate([mx.array([anchor], mx.uint32), draft_arr])
 +                _set_conv_capture(model_cache, True)
 +                logits, taps = _run(verify)
 +                _set_conv_capture(model_cache, False)
@@ -781,9 +843,12 @@ index 00000000..2e78dee
 +                raw_rows = logits[0, :rows].astype(mx.float32)
 +                logprobs = raw_rows - mx.logsumexp(raw_rows, -1, keepdims=True)
 +                if is_greedy:
-+                    toks = mx.argmax(logits[0, :rows], axis=-1).tolist()
++                    toks_arr = mx.argmax(logits[0, :rows], axis=-1)
++                    mx.eval(toks_arr, draft_arr)
++                    toks = toks_arr.tolist()
 +                else:
 +                    toks = [int(sampler(r[None])[0].item()) for r in logprobs]
++                drafts = draft_arr.tolist()
 +                n = 0
 +                while n < num_draft and toks[n] == drafts[n]:
 +                    yield mx.array([toks[n]], mx.uint32), logprobs[n], True
@@ -795,6 +860,8 @@ index 00000000..2e78dee
 +                    yield mx.array([toks[n]], mx.uint32), logprobs[n], False
 +                    ntoks += 1
 +                keep = n + 1
++                if draft_len is not None:
++                    draft_len.update(num_draft, n)
 +                _rewind_kv_cache(model_cache, num_draft - n)
 +                _rewind_conv_states(model_cache, keep)
 +                mtp.observe(
