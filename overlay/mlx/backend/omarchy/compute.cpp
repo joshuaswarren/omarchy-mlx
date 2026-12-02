@@ -278,6 +278,9 @@
 #include "scan_f16.h"
 #include "scan_f32.h"
 #include "scan_general_bf16.h"
+#include "scan_rows_bf16.h"
+#include "scan_rows_f16.h"
+#include "scan_rows_f32.h"
 #include "scan_general_f16.h"
 #include "scan_general_f32.h"
 #include "scan_general_i32.h"
@@ -1127,6 +1130,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {scan_f16, scan_f16_size};
     case ComputeKernel::ScanBF16:
       return {scan_bf16, scan_bf16_size};
+    case ComputeKernel::ScanRowsF32:
+      return {scan_rows_f32, scan_rows_f32_size};
+    case ComputeKernel::ScanRowsF16:
+      return {scan_rows_f16, scan_rows_f16_size};
+    case ComputeKernel::ScanRowsBF16:
+      return {scan_rows_bf16, scan_rows_bf16_size};
     case ComputeKernel::SearchSortedF32:
       return {searchsorted_f32, searchsorted_f32_size};
     case ComputeKernel::SearchSortedF16:
