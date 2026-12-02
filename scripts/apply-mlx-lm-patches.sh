@@ -460,13 +460,7 @@ apply mlx-lm-inkling2-q8kv-multitoken.patch
 # unadapted base). Applies to both 0.31.3 and 0.32 series; kill switch
 # MLX_OMARCHY_INPLACE_ADAPTER_SWITCH=0.
 python3 "$ROOT/scripts/patch-mlx-lm-adapter-switch.py" "$VENV"
-# Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve reads this).
+# Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the
+# diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
 DIST_DIR="$(basename "$(ls -d "$SITE"/mlx_lm-*.dist-info 2>/dev/null | head -n 1)" .dist-info)"
 printf 'series=%s\nmlx_lm=%s\n' "$SERIES" "${DIST_DIR#mlx_lm-}" > "$RECORD_FILE"
-
-# d-0102 p1: stamp the venv so the diag profiling harnesses refuse an
-# unpatched mlx-lm (they read this file via scripts/mlx_patch_stamp.py).
-stamp_py="$("${VENV:-/nonexistent}/bin/python" -c 'import mlx_lm, os; print(os.path.join(os.path.dirname(mlx_lm.__file__), "__init__.py"))' 2>/dev/null || true)"
-if [ -n "$stamp_py" ]; then
-  python3 "$(dirname "$0")/mlx_patch_stamp.py" write "$stamp_py" "${SERIES:-patches}" 2>/dev/null || true
-fi

@@ -169,6 +169,12 @@ def test_prefix_layout_reaches_the_reference_count(
         f"reference is {reference_count}")
     record = (tree / "lib" / "python3.11" / "site-packages" / "mlx_lm" / ".omarchy-serve-patches").read_text()
     assert f"mlx_lm={version}\n" in record, f"no completion record for {version}: {record!r}"
+    # The profiling harnesses (profile_generate, trace_dispatch) refuse a venv the
+    # apply script did not finish; an installed prefix must satisfy them too.
+    sys.path.insert(0, str(REPO / "scripts"))
+    from mlx_patch_stamp import require_stamp
+    mlx_lm_init = tree / "lib" / "python3.11" / "site-packages" / "mlx_lm" / "__init__.py"
+    require_stamp(type("mlx_lm", (), {"__file__": str(mlx_lm_init)}))
 
 
 def test_a_failed_apply_leaves_no_completion_record(wheels, version, tmp_path):

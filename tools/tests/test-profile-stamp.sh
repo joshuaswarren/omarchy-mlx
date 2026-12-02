@@ -38,29 +38,24 @@ run_gen() { # run_gen <extra python args...>: profile_generate under the stub ve
 
 # 1. without the stamp the harness refuses before touching mlx_lm
 out=$(run_gen 2>&1); rc=$?
-if [ "$rc" = 3 ] && grep -q "omarchy-patches-stamp" <<<"$out"; then
+if [ "$rc" = 3 ] && grep -q "omarchy-serve-patches" <<<"$out"; then
   ok "no stamp: harness refuses with exit 3 and names the stamp"
 else
   bad "no stamp: rc=$rc out=$(head -c 200 <<<"$out")"
 fi
 
-# 2. with the stamp the harness proceeds past the check (the stub mlx_lm
-#    raises its own load error afterwards, which is the stub's doing)
-printf 'series=patches\nwritten=2026-11-23T12:00:00+00:00\n' > "$t/site/mlx_lm/.omarchy-patches-stamp"
+# 2. with the apply script's completion record the harness proceeds past the
+#    check (the stub mlx_lm raises its own load error afterwards, which is the
+#    stub's doing)
+printf 'series=patches\nmlx_lm=0.31.3\n' > "$t/site/mlx_lm/.omarchy-serve-patches"
 out=$(run_gen 2>&1); rc=$?
-if [ "$rc" != 3 ] && ! grep -q "omarchy-patches-stamp" <<<"$out"; then
-  ok "with stamp: the stamp refusal is gone"
+if [ "$rc" != 3 ] && ! grep -q "omarchy-serve-patches" <<<"$out"; then
+  ok "with record: the stamp refusal is gone"
 else
-  bad "with stamp: rc=$rc out=$(head -c 200 <<<"$out")"
+  bad "with record: rc=$rc out=$(head -c 200 <<<"$out")"
 fi
 
-# 3. the stamp writer lands the file next to mlx_lm
-rm -f "$t/site/mlx_lm/.omarchy-patches-stamp"
-python3 "$src/scripts/mlx_patch_stamp.py" write "$t/site/mlx_lm/__init__.py" patches >/dev/null 2>&1 &&
-  grep -q "series=patches" "$t/site/mlx_lm/.omarchy-patches-stamp" &&
-  ok "the stamp writer lands the file" || bad "the stamp writer failed"
-
-# 4. trace_dispatch carries the same refusal inside the code it runs in the
+# 3. trace_dispatch carries the same refusal inside the code it runs in the
 #    venv python (the chat phase imports mlx_lm there)
 grep -q "require_stamp" "$src/scripts/trace_dispatch.py" &&
   ok "trace_dispatch's venv code carries the stamp refusal" ||
