@@ -514,7 +514,9 @@ CapabilityReport apply(const CapabilityReport& hw, const SimulationProfile& prof
   }
   caps.simulated = true;
   caps.simulation_profile = profile.name;
-  caps.simulated_driver_variant = profile.represents_driver_variant;
+  if (profile.represents_driver_variant != nullptr) {
+    caps.simulated_driver_variant = profile.represents_driver_variant;
+  }
   return caps;
 }
 

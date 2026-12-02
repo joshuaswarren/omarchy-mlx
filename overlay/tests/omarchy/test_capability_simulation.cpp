@@ -1729,6 +1729,16 @@ int main(int argc, char** argv) {
     }
     unsetenv("MLX_OMARCHY_CAPS_SIM");
 
+    // Registry sanity: every entry carries the metadata apply() stamps.
+    // A null const char* field is a load-time crash, so this runs before
+    // any find() (its name compare would fault first).
+    for (const auto* prof : omarchy::capsim::profiles()) {
+      if (prof == nullptr || prof->name == nullptr ||
+          prof->represents_driver_variant == nullptr) {
+        std::cerr << "unit: registry entry missing a metadata field\n";
+        return 1;
+      }
+    }
     // Registry sanity: the documented profiles exist.
     for (const char* name : {kM1Fork, kM1Stock, kSubgroup64, kSmallSmem,
                              kNoCoopmat, kG13Legacy, kWorkgroup256,
