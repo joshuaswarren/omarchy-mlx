@@ -1236,11 +1236,6 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         normals, subnormals (the bit path cannot use a float prescale),
         zero and inf; matrix_exp covers small- and large-norm inputs;
         cross covers dim=None's first-size-3-dim rule and broadcast."""
-    def test_view_equality_parity(self):
-        """PT-AL-j: aten.broadcast_to, aten.sum_to_size,
-        aten.as_strided_copy and aten.equal lower in the wheel
-        backend — parity vs torch on shape manipulation and the
-        whole-tensor predicate."""
         import mlx.core as mx
         import numpy as np
         import torch
@@ -1314,6 +1309,23 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         got = ATEN_TABLE["linalg_cross"](to_mx(a3), to_mx(b3))
         self.assertTrue(np.allclose(np.array(got),
                                     torch.linalg.cross(a3, b3).numpy()))
+    def test_view_equality_parity(self):
+        """PT-AL-j: aten.broadcast_to, aten.sum_to_size,
+        aten.as_strided_copy and aten.equal lower in the wheel
+        backend — parity vs torch on shape manipulation and the
+        whole-tensor predicate."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        def to_mx(t):
+            if t.dtype == torch.bfloat16:
+                return mx.array(t.float().numpy()).astype(mx.bfloat16)
+            return mx.array(t.numpy())
+
+        torch.manual_seed(0)
         # broadcast_to: up-rank and same-rank widening, fp32 and bf16
         for dt in (torch.float32, torch.bfloat16):
             v = torch.arange(6).reshape(2, 3).to(dt)
