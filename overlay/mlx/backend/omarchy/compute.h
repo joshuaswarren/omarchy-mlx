@@ -1791,6 +1791,12 @@ enum class ComputeKernel : uint16_t {
   // before Count so earlier ComputeKernel ids stay stable.
   SdpaFlashCoopmat16NaxBF16Hd64,
   SdpaFlashBidirCoopmat16NaxBF16Hd128,
+  // Native-32 16x16x16 float16 cooperative-matrix flash attention prefill
+  // (shaders/sdpa_prefill_flash_coopmat16_nax_f16.comp, head_dim=64 and 128,
+  // causal + non-causal/bidirectional/cross-attention, 6/8 KiB shmem).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  SdpaFlashCoopmat16NaxF16Hd64,
+  SdpaFlashCoopmat16NaxF16Hd128,
   Count,
 };
 
