@@ -22725,7 +22725,8 @@ void ScaledDotProductAttention::eval_gpu(
               kv_env,
               cf_caps.device_name.c_str(),
               static_cast<uint32_t>(repeats),
-              static_cast<uint32_t>(heads))) {
+              static_cast<uint32_t>(heads),
+              cf_caps.max_compute_shared_memory_size)) {
         params.lhs_gap = checked_u32(heads, tag, out);
         cf_grid_y = static_cast<uint32_t>(heads / 2);
         cf_kernel = k_ragged
