@@ -213,41 +213,96 @@ int main(int argc, char **argv) {
       }
       return 0;
    }
-   if (argc < 3 || argc > 4) {
-      fprintf(stderr, "usage: %s <shader.spv> <mode> [ktiles] | --props\n", argv[0]);
+   if (argc < 3 || argc > 8) {
+      fprintf(stderr, "usage: %s <shader.spv> <mode> [ktiles] | --props\n"
+                      "       %s <shader.spv> gen MxNxK <aenc> <benc> <cenc> [ktiles]\n",
+              argv[0], argv[0]);
       return 2;
    }
-   enum Enc { ENC_S8, ENC_U8, ENC_BF16, ENC_E4M3, ENC_E5M2, ENC_F16, ENC_F32 };
-   struct Mode { const char *name; Enc aenc, benc; bool c_float; const char *desc; int dim; };
-   static const Mode modes[] = {
-      {"i8",    ENC_S8,   ENC_S8,   false, "s8s8s32",    16},
-      {"u8",    ENC_U8,   ENC_U8,   false, "u8u8s32",    16},
-      {"u8u",   ENC_U8,   ENC_U8,   false, "u8u8u32",    16},
-      {"s8u8",  ENC_S8,   ENC_U8,   false, "s8u8s32",    16},
-      {"u8s8",  ENC_U8,   ENC_S8,   false, "u8s8s32",    16},
-      {"bf16",  ENC_BF16, ENC_BF16, true,  "bf16bf16f32", 16},
-      {"fp8",   ENC_E4M3, ENC_E4M3, true,  "e4m3e4m3f32", 16},
-      {"e5m2",  ENC_E5M2, ENC_E5M2, true,  "e5m2e5m2f32", 16},
-      {"f16",   ENC_F16,  ENC_F16,  true,  "f16f16f32",  16},
-      {"f32",   ENC_F32,  ENC_F32,  true,  "f32f32f32",  16},
-      {"f32x8", ENC_F32,  ENC_F32,  true,  "f32f32f32",  8},
+   enum Enc { ENC_S8, ENC_U8, ENC_S16, ENC_U16, ENC_S32, ENC_U32,
+              ENC_BF16, ENC_E4M3, ENC_E5M2, ENC_F16, ENC_F32 };
+   auto enc_name = [](Enc e) -> const char * {
+      switch (e) {
+      case ENC_S8: return "s8";   case ENC_U8: return "u8";
+      case ENC_S16: return "s16"; case ENC_U16: return "u16";
+      case ENC_S32: return "s32"; case ENC_U32: return "u32";
+      case ENC_BF16: return "bf16"; case ENC_E4M3: return "e4m3";
+      case ENC_E5M2: return "e5m2"; case ENC_F16: return "f16";
+      default: return "f32";
+      }
    };
+   auto enc_parse = [&](const char *s, Enc *e) -> bool {
+      for (int i = 0; i < 11; i++)
+         if (!strcmp(s, enc_name((Enc)i))) { *e = (Enc)i; return true; }
+      return false;
+   };
+   /* byte width of one stored element; decode_int sign/zero-extends an int
+      enc stored word, float encs keep their raw int input value */
+   auto enc_esz = [](Enc e) -> int {
+      return (e == ENC_S8 || e == ENC_U8 || e == ENC_E4M3 || e == ENC_E5M2) ? 1 :
+             (e == ENC_S16 || e == ENC_U16 || e == ENC_BF16 || e == ENC_F16) ? 2 : 4;
+   };
+   auto enc_is_int = [](Enc e) -> bool {
+      return e == ENC_S8 || e == ENC_U8 || e == ENC_S16 ||
+             e == ENC_U16 || e == ENC_S32 || e == ENC_U32;
+   };
+   struct Mode { const char *name; Enc aenc, benc, cenc; char desc[32]; int md, nd, kd; };
+   static Mode modes[] = {
+      {"i8",    ENC_S8,   ENC_S8,   ENC_S32, "s8s8s32",    16, 16, 16},
+      {"u8",    ENC_U8,   ENC_U8,   ENC_S32, "u8u8s32",    16, 16, 16},
+      {"u8u",   ENC_U8,   ENC_U8,   ENC_U32, "u8u8u32",    16, 16, 16},
+      {"s8u8",  ENC_S8,   ENC_U8,   ENC_S32, "s8u8s32",    16, 16, 16},
+      {"u8s8",  ENC_U8,   ENC_S8,   ENC_S32, "u8s8s32",    16, 16, 16},
+      {"bf16",  ENC_BF16, ENC_BF16, ENC_F32, "bf16bf16f32", 16, 16, 16},
+      {"fp8",   ENC_E4M3, ENC_E4M3, ENC_F32, "e4m3e4m3f32", 16, 16, 16},
+      {"e5m2",  ENC_E5M2, ENC_E5M2, ENC_F32, "e5m2e5m2f32", 16, 16, 16},
+      {"f16",   ENC_F16,  ENC_F16,  ENC_F32, "f16f16f32",  16, 16, 16},
+      {"f32",   ENC_F32,  ENC_F32,  ENC_F32, "f32f32f32",  16, 16, 16},
+      {"f32x8", ENC_F32,  ENC_F32,  ENC_F32, "f32f32f32",  8, 8, 8},
+   };
+   Mode gen = {};
    const Mode *m = nullptr;
-   for (auto &x : modes) if (!strcmp(argv[2], x.name)) m = &x;
-   int kt = argc > 3 ? atoi(argv[3]) : 1;
+   int kt;
+   if (!strcmp(argv[2], "gen")) {
+      if (argc < 7) {
+         fprintf(stderr, "gen needs <MxNxK> <aenc> <benc> <cenc>\n");
+         return 2;
+      }
+      if (sscanf(argv[3], "%dx%dx%d", &gen.md, &gen.nd, &gen.kd) != 3 ||
+          gen.md < 1 || gen.nd < 1 || gen.kd < 1 ||
+          !enc_parse(argv[4], &gen.aenc) ||
+          !enc_parse(argv[5], &gen.benc) ||
+          !enc_parse(argv[6], &gen.cenc) ||
+          (gen.cenc != ENC_S32 && gen.cenc != ENC_U32 && gen.cenc != ENC_F32)) {
+         fprintf(stderr, "bad gen spec (c enc must be s32, u32 or f32)\n");
+         return 2;
+      }
+      snprintf(gen.desc, sizeof gen.desc, "%s%s%s",
+               enc_name(gen.aenc), enc_name(gen.benc), enc_name(gen.cenc));
+      gen.name = "gen";
+      m = &gen;
+      kt = argc > 7 ? atoi(argv[7]) : 1;
+   } else {
+      for (auto &x : modes) if (!strcmp(argv[2], x.name)) m = &x;
+      if (!m) {
+         fprintf(stderr, "mode must be one of:");
+         for (auto &x : modes) fprintf(stderr, " %s", x.name);
+         fprintf(stderr, " gen\n");
+         return 2;
+      }
+      kt = argc > 3 ? atoi(argv[3]) : 1;
+   }
    if (kt < 1 || kt > 8) {
       fprintf(stderr, "ktiles must be 1..8 (got %d)\n", kt);
       return 2;
    }
-   if (!m) {
-      fprintf(stderr, "mode must be one of:");
-      for (auto &x : modes) fprintf(stderr, " %s", x.name);
-      fprintf(stderr, "\n");
-      return 2;
-   }
-   bool is_bf16 = m->aenc == ENC_BF16;
-   bool is_f16 = m->aenc == ENC_F16;
-   bool is_fp8 = m->aenc == ENC_E4M3 || m->aenc == ENC_E5M2;
+   bool is_bf16 = m->aenc == ENC_BF16 || m->benc == ENC_BF16;
+   bool is_f16 = m->aenc == ENC_F16 || m->benc == ENC_F16;
+   bool is_fp8 = m->aenc == ENC_E4M3 || m->aenc == ENC_E5M2 ||
+                 m->benc == ENC_E4M3 || m->benc == ENC_E5M2;
+   bool is_i16 = m->aenc == ENC_S16 || m->aenc == ENC_U16 ||
+                 m->benc == ENC_S16 || m->benc == ENC_U16;
+   bool c_float = m->cenc == ENC_F32;
 
    FILE *f = fopen(argv[1], "rb");
    if (!f) { perror("open spv"); return 2; }
@@ -321,8 +376,11 @@ int main(int argc, char **argv) {
    qci.queueFamilyIndex = qi;
    qci.queueCount = 1;
    qci.pQueuePriorities = &prio;
+   VkPhysicalDeviceFeatures feats = {};
+   feats.shaderInt16 = is_i16 ? VK_TRUE : VK_FALSE;
    VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
    dci.pNext = &f12;
+   dci.pEnabledFeatures = is_i16 ? &feats : nullptr;
    dci.queueCreateInfoCount = 1;
    dci.pQueueCreateInfos = &qci;
    dci.enabledExtensionCount = (is_bf16 || is_fp8) ? 2 : 1;
@@ -343,14 +401,15 @@ int main(int argc, char **argv) {
       if ((mp.memoryTypes[i].propertyFlags & want) == want) { memtype = i; break; }
    if (memtype == ~0u) fail("no host-visible coherent memory", VK_ERROR_UNKNOWN);
 
-   const int dim = m->dim;
-   VkDeviceSize esz =
-      (is_bf16 || is_f16) ? 2 : (m->aenc == ENC_F32 ? 4 : 1);
-   VkDeviceSize ab_bytes = (VkDeviceSize)dim * dim * kt * esz,
-                c_bytes = (VkDeviceSize)dim * dim * 4;
+   const int md = m->md, nd = m->nd, kd = m->kd;
+   const int kdim = kd * kt;
+   const int a_elems = md * kdim, b_elems = nd * kdim;
+   VkDeviceSize a_bytes = (VkDeviceSize)a_elems * enc_esz(m->aenc),
+                b_bytes = (VkDeviceSize)b_elems * enc_esz(m->benc),
+                c_bytes = (VkDeviceSize)md * nd * 4;
    VkBuffer bufs[3];
    VkDeviceMemory mems[3];
-   VkDeviceSize sizes[3] = {ab_bytes, ab_bytes, c_bytes};
+   VkDeviceSize sizes[3] = {a_bytes, b_bytes, c_bytes};
    for (int i = 0; i < 3; i++) {
       VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
       bci.size = sizes[i];
@@ -366,59 +425,66 @@ int main(int argc, char **argv) {
    }
 
    // Deterministic inputs: small ints, exactly representable in every mode.
-   // For the 8-bit integer modes the reference runs on the *encoded* bytes,
+   // For the integer modes the reference runs on the *encoded* bytes,
    // so u8 rows see the wrapped values exactly as the hardware does.
-   const int ab_elems = dim * dim * kt, kdim = dim * kt;
-   std::vector<int> a(ab_elems), b(ab_elems);
-   for (int i = 0; i < ab_elems; i++) {
-      a[i] = ((i * 7 + 3) % 11) - 5;
-      b[i] = ((i * 5 + 1) % 13) - 6;
-   }
-   std::vector<uint8_t> ea8(ab_elems), eb8(ab_elems);
-   uint32_t ref_bits[256];
-   if (m->c_float) {
-      int ref[256];
-      for (int row = 0; row < dim; row++)
-         for (int col = 0; col < dim; col++) {
+   std::vector<int> a(a_elems), b(b_elems);
+   for (int i = 0; i < a_elems; i++) a[i] = ((i * 7 + 3) % 11) - 5;
+   for (int i = 0; i < b_elems; i++) b[i] = ((i * 5 + 1) % 13) - 6;
+   std::vector<uint8_t> ea8(a_elems), eb8(b_elems);
+   for (int i = 0; i < a_elems; i++) ea8[i] = (uint8_t)a[i];
+   for (int i = 0; i < b_elems; i++) eb8[i] = (uint8_t)b[i];
+   std::vector<uint32_t> ref_bits(md * nd);
+   if (c_float) {
+      for (int row = 0; row < md; row++)
+         for (int col = 0; col < nd; col++) {
             int acc = 0;
             for (int k = 0; k < kdim; k++)
                acc += a[row * kdim + k] * b[col * kdim + k]; /* B col-major */
-            ref[row * dim + col] = acc;
+            float f = (float)acc;
+            memcpy(&ref_bits[row * nd + col], &f, 4);
          }
-      for (int i = 0; i < dim * dim; i++) {
-         float f = (float)ref[i];
-         memcpy(&ref_bits[i], &f, 4);
-      }
    } else {
-      for (int i = 0; i < ab_elems; i++) { ea8[i] = (uint8_t)a[i]; eb8[i] = (uint8_t)b[i]; }
-      for (int row = 0; row < dim; row++)
-         for (int col = 0; col < dim; col++) {
+      auto dec = [](Enc e, uint32_t w) -> int64_t {
+         switch (e) {
+         case ENC_S8:  return (int8_t)w;
+         case ENC_S16: return (int16_t)w;
+         case ENC_S32: return (int32_t)w;
+         case ENC_U16: return (uint16_t)w;
+         case ENC_U32: return (uint32_t)w;
+         default:      return (uint8_t)w;
+         }
+      };
+      for (int row = 0; row < md; row++)
+         for (int col = 0; col < nd; col++) {
             int64_t acc = 0;
             for (int k = 0; k < kdim; k++) {
-               uint8_t xa = ea8[row * kdim + k], xb = eb8[col * kdim + k];
-               int64_t va = m->aenc == ENC_S8 ? (int64_t)(int8_t)xa : (int64_t)xa;
-               int64_t vb = m->benc == ENC_S8 ? (int64_t)(int8_t)xb : (int64_t)xb;
+               int64_t va = enc_is_int(m->aenc) ? dec(m->aenc, ea8[row * kdim + k]) : a[row * kdim + k];
+               int64_t vb = enc_is_int(m->benc) ? dec(m->benc, eb8[col * kdim + k]) : b[col * kdim + k];
                acc += va * vb;
             }
-            ref_bits[row * dim + col] = (uint32_t)acc;
+            ref_bits[row * nd + col] = (uint32_t)acc;
          }
    }
 
    void *pa, *pb;
-   vkMapMemory(dev, mems[0], 0, ab_bytes, 0, &pa);
-   vkMapMemory(dev, mems[1], 0, ab_bytes, 0, &pb);
-   if (is_fp8) {
-      auto enc = m->aenc == ENC_E5M2 ? f32_to_e5m2 : f32_to_e4m3;
-      for (int i = 0; i < ab_elems; i++) { ((uint8_t *)pa)[i] = enc((float)a[i]); ((uint8_t *)pb)[i] = enc((float)b[i]); }
-   } else if (is_bf16) {
-      for (int i = 0; i < ab_elems; i++) { ((uint16_t *)pa)[i] = (uint16_t)bf16_bits(a[i]); ((uint16_t *)pb)[i] = (uint16_t)bf16_bits(b[i]); }
-   } else if (is_f16) {
-      for (int i = 0; i < ab_elems; i++) { ((uint16_t *)pa)[i] = f32_to_f16((float)a[i]); ((uint16_t *)pb)[i] = f32_to_f16((float)b[i]); }
-   } else if (m->aenc == ENC_F32) {
-      for (int i = 0; i < ab_elems; i++) { float fa = (float)a[i], fb = (float)b[i]; memcpy((char *)pa + i * 4, &fa, 4); memcpy((char *)pb + i * 4, &fb, 4); }
-   } else {
-      memcpy(pa, ea8.data(), ab_elems); memcpy(pb, eb8.data(), ab_elems);
-   }
+   vkMapMemory(dev, mems[0], 0, a_bytes, 0, &pa);
+   vkMapMemory(dev, mems[1], 0, b_bytes, 0, &pb);
+   auto fill = [](Enc e, const std::vector<int> &in, const std::vector<uint8_t> &e8, void *dst) {
+      switch (e) {
+      case ENC_E4M3: for (size_t i = 0; i < in.size(); i++) ((uint8_t *)dst)[i] = f32_to_e4m3((float)in[i]); break;
+      case ENC_E5M2: for (size_t i = 0; i < in.size(); i++) ((uint8_t *)dst)[i] = f32_to_e5m2((float)in[i]); break;
+      case ENC_BF16: for (size_t i = 0; i < in.size(); i++) ((uint16_t *)dst)[i] = (uint16_t)bf16_bits(in[i]); break;
+      case ENC_F16:  for (size_t i = 0; i < in.size(); i++) ((uint16_t *)dst)[i] = f32_to_f16((float)in[i]); break;
+      case ENC_F32:  for (size_t i = 0; i < in.size(); i++) { float fv = (float)in[i]; memcpy((char *)dst + i * 4, &fv, 4); } break;
+      case ENC_S16:  for (size_t i = 0; i < in.size(); i++) ((int16_t *)dst)[i] = (int16_t)in[i]; break;
+      case ENC_U16:  for (size_t i = 0; i < in.size(); i++) ((uint16_t *)dst)[i] = (uint16_t)in[i]; break;
+      case ENC_S32:  for (size_t i = 0; i < in.size(); i++) ((int32_t *)dst)[i] = (int32_t)in[i]; break;
+      case ENC_U32:  for (size_t i = 0; i < in.size(); i++) ((uint32_t *)dst)[i] = (uint32_t)in[i]; break;
+      default:       memcpy(dst, e8.data(), in.size()); break;
+      }
+   };
+   fill(m->aenc, a, ea8, pa);
+   fill(m->benc, b, eb8, pb);
    vkUnmapMemory(dev, mems[0]);
    vkUnmapMemory(dev, mems[1]);
 
@@ -509,19 +575,19 @@ int main(int argc, char **argv) {
    uint32_t *out;
    vkMapMemory(dev, mems[2], 0, c_bytes, 0, (void **)&out);
    int bad = 0;
-   for (int i = 0; i < dim * dim; i++) {
+   for (int i = 0; i < md * nd; i++) {
       uint32_t want = ref_bits[i];
       if (out[i] != want) {
          if (bad < 8) {
-            if (m->c_float) {
+            if (c_float) {
                float g, w;
                memcpy(&g, &out[i], 4);
                memcpy(&w, &want, 4);
                printf("mismatch c[%d] (%d,%d): got %g (0x%08x) want %g (0x%08x)\n",
-                      i, i / dim, i % dim, g, out[i], w, want);
+                      i, i / nd, i % nd, g, out[i], w, want);
             } else {
                printf("mismatch c[%d] (%d,%d): got %d want %d\n",
-                      i, i / dim, i % dim, (int32_t)out[i], (int32_t)want);
+                      i, i / nd, i % nd, (int32_t)out[i], (int32_t)want);
             }
          }
          bad++;
@@ -530,10 +596,10 @@ int main(int argc, char **argv) {
    vkUnmapMemory(dev, mems[2]);
 
    if (bad) {
-      printf("FAIL %s: %d/%d elements differ\n", argv[2], bad, dim * dim);
+      printf("FAIL %s: %d/%d elements differ\n", argv[2], bad, md * nd);
       return 1;
    }
    printf("PASS %s: %dx%dx%d %s bit-exact vs CPU (%d/%d)\n", argv[2],
-          dim, dim, kdim, m->desc, dim * dim, dim * dim);
+          md, nd, kdim, m->desc, md * nd, md * nd);
    return 0;
 }

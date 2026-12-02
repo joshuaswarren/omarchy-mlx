@@ -22,7 +22,19 @@ On the M5 lab host, from this directory:
 ./run-m5.sh f32x8    # 8x8x8 F32 -> F32, the second advertised geometry
 ./run-m5.sh fp8      # 16x16x16 E4M3 -> F32, exact compare, PASS/FAIL
 ./run-m5.sh e5m2     # 16x16x16 E5M2 -> F32, exact compare, PASS/FAIL
+./run-m5.sh sweep    # one leg per advertised coopmat row, PASS/FAIL/SKIP
 ```
+
+`sweep` reads the props table and runs a leg for every row it can express —
+including shapes and type combos no named mode covers (arbitrary M/N/K,
+mixed operand types, extra geometries). It emits a `nax_gen_<spec>.comp`
+per row, compiles it with glslc (fp8 rows go through a bf16 base +
+`mk-fp8-spv.py` retarget, same recipe as the committed fp8 legs), and runs
+`./naxcmat <spv> gen MxNxK aenc benc cenc`. Rows the harness cannot express
+(non-subgroup scope, 64-bit operands, non-32-bit accumulators, mixed fp8)
+print SKIP with the reason, and sat=1 rows print the shared-proof NOTE —
+so the sweep output is a complete account of the advertised table.
+`./run-m5.sh sweep --list` classifies without running.
 
 Any leg can run K-chained over 4 tiles with a second argument
 (`./run-m5.sh i8 k4`): the same source compiled at `-DKT=4` loops four

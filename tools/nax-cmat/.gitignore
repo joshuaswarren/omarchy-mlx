@@ -2,5 +2,6 @@
 # SPVs are tracked (lab glslc cannot emit Float8EXT)
 naxcmat
 nax_*.spv
+nax_gen_*.comp
 !nax_fp8.spv
 !nax_e5m2.spv
