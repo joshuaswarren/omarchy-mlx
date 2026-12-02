@@ -1779,11 +1779,12 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
     }
   }
 
-  // 17. inkling_message_gate_pre_down
-  {
-    array h = make_arr({1, 1, 2304}, float32);
-    array m = make_arr({1, 1, 2304}, float32);
-    array w = make_arr({64, 4608}, bfloat16, 0.1f);
+  // 17. inkling_message_gate_pre_down (D=2304: chunked loop + 1-step tail;
+  //     D=600: tail only; D=2048: chunked loop only)
+  for (int D : {2304, 600, 2048}) {
+    array h = make_arr({1, 1, D}, float32);
+    array m = make_arr({1, 1, D}, float32);
+    array w = make_arr({64, 2 * D}, bfloat16, 0.1f);
     setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
     array ref = fast::inkling_message_gate_pre_down(h, m, w, 1e-6f, stream);
     ref.eval();

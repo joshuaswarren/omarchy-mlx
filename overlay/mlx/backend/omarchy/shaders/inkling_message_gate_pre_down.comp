@@ -16,6 +16,7 @@
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -51,6 +52,8 @@ layout(push_constant) uniform Params {
 shared float s_red0[256];
 shared float s_red1[256];
 
+const uint CHUNK = 8u;
+
 float bf16_load(uint16_t raw) {
   return uintBitsToFloat(uint(raw) << 16u);
 }
@@ -82,9 +85,25 @@ void main() {
   uint w_h_base = params.aux_offset + r * (2u * D);
   uint w_m_base = w_h_base + D;
 
+  // Both D loops issue CHUNK iterations' loads before their FMAs; each
+  // thread still walks d = tid, tid + 256, ... in ascending order, so the
+  // sums are the same bits as the one-load-at-a-time loops.
   float sq_h = 0.0;
   float sq_m = 0.0;
-  for (uint d = tid; d < D; d += 256u) {
+  uint d = tid;
+  for (; d + (CHUNK - 1u) * 256u < D; d += CHUNK * 256u) {
+    float hv[CHUNK];
+    float mv[CHUNK];
+    [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+      hv[i] = h_data.values[h_base + d + i * 256u];
+      mv[i] = msg_data.values[m_base + d + i * 256u];
+    }
+    [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+      sq_h = fma(hv[i], hv[i], sq_h);
+      sq_m = fma(mv[i], mv[i], sq_m);
+    }
+  }
+  for (; d < D; d += 256u) {
     float hv = h_data.values[h_base + d];
     float mv = msg_data.values[m_base + d];
     sq_h = fma(hv, hv, sq_h);
@@ -105,7 +124,26 @@ void main() {
   barrier();
 
   float acc = 0.0;
-  for (uint d = tid; d < D; d += 256u) {
+  d = tid;
+  for (; d + (CHUNK - 1u) * 256u < D; d += CHUNK * 256u) {
+    float hv[CHUNK];
+    float mv[CHUNK];
+    float wh[CHUNK];
+    float wm[CHUNK];
+    [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+      hv[i] = h_data.values[h_base + d + i * 256u];
+      mv[i] = msg_data.values[m_base + d + i * 256u];
+      wh[i] = bf16_load(w_data.values[w_h_base + d + i * 256u]);
+      wm[i] = bf16_load(w_data.values[w_m_base + d + i * 256u]);
+    }
+    [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+      float nh = bf16_load(bf16_store(hv[i] * inv_h));
+      float nm = bf16_load(bf16_store(mv[i] * inv_m));
+      acc = fma(nh, wh[i], acc);
+      acc = fma(nm, wm[i], acc);
+    }
+  }
+  for (; d < D; d += 256u) {
     float nh = bf16_load(bf16_store(h_data.values[h_base + d] * inv_h));
     float nm = bf16_load(bf16_store(msg_data.values[m_base + d] * inv_m));
     acc = fma(nh, bf16_load(w_data.values[w_h_base + d]), acc);
