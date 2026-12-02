@@ -245,7 +245,7 @@ void main() {
   for (uint key = thread; key < key_end; key += 256u) {
     uint k_base = k_batch + kv_head * params.shape[1] +
         key * params.shape[2];
-    precise float accumulator = 0.0;
+    float accumulator = 0.0;
     // Loads are independent of the accumulator chain: issue 16 K elements
     // before the 16 in-order FMAs (same expression order, bit-identical).
     for (uint d = 0u; d < SDPA_DIM; d += 16u) {
@@ -289,7 +289,7 @@ void main() {
   if (thread < 256u) {
     float local_sum = 0.0;
     for (uint index = thread; index < key_end; index += 256u) {
-      local_sum += exp(s_stream[index] - row_max);
+      local_sum += exp2((s_stream[index] - row_max) * 1.4426950408889634f);
     }
     s_tree[thread] = local_sum;
   }
@@ -307,7 +307,8 @@ void main() {
   // as the normalize pass of softmax_suffix.comp does.
   if (thread < 256u) {
     for (uint index = thread; index < key_end; index += 256u) {
-      s_stream[index] = exp(s_stream[index] - row_max) * normalizer;
+      s_stream[index] =
+          exp2((s_stream[index] - row_max) * 1.4426950408889634f) * normalizer;
     }
   }
   barrier();
@@ -316,7 +317,7 @@ void main() {
   // exact-zero tail padding, drained by 1.0f, stored RNE bf16.
   if (thread < SDPA_DIM) {
     uint d = thread;
-    precise float accumulator = 0.0;
+    float accumulator = 0.0;
     uint key = 0u;
     uint v_base = v_batch + kv_head * params.in_strides[1] +
         d * params.in_strides[3];
