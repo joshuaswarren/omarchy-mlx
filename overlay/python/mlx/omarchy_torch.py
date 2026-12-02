@@ -2739,7 +2739,9 @@ _FUNC_SPECS = {
     "linalg_svd": _linalg_svd,
     "linalg_lu": _linalg_lu,
     "linalg_pinv": _linalg_pinv,
-    "pinverse": lambda a, rcond=1e-15: _linalg_pinv(a),
+    "pinverse": lambda a, rcond=1e-15: (
+        _linalg_pinv(a) if rcond == 1e-15
+        else _raise("aten.pinverse rcond")),
     "linalg_matrix_rank": _linalg_matrix_rank,
     "linalg_eigh": lambda a, UPLO="L": mx.linalg.eigh(_mx(a), UPLO=UPLO),
     "linalg_eigvalsh": lambda a, UPLO="L": mx.linalg.eigvalsh(_mx(a), UPLO=UPLO),

@@ -2256,6 +2256,7 @@ class TestOmarchyTorchBackend(unittest.TestCase):
                 lambda: ATEN_TABLE["linalg_svd"](am, full_matrices=False),
                 lambda: ATEN_TABLE["linalg_lu"](am, pivot=False),
                 lambda: ATEN_TABLE["linalg_pinv"](am, rtol=1e-4),
+                lambda: ATEN_TABLE["pinverse"](am, rcond=1e-4),
                 lambda: ATEN_TABLE["linalg_matrix_rank"](am, hermitian=True),
                 lambda: ATEN_TABLE["linalg_solve_triangular"](
                     lm, bm, upper=False, left=False)):
