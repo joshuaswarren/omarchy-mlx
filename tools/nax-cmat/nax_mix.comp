@@ -1,0 +1,53 @@
+// NAX int8-family cooperative-matrix proof shader for M5 (G17C).
+// One 16x16x16 tile via VK_KHR_cooperative_matrix. Operand signedness and
+// the accumulator type are selected with -DATYPE/-DBTYPE/-DCTYPE so one
+// source covers every advertised int8 shape:
+//   u8u8->s32   -DATYPE=uint8_t -DBTYPE=uint8_t -DCTYPE=int32_t
+//   u8u8->u32   -DATYPE=uint8_t -DBTYPE=uint8_t -DCTYPE=uint32_t
+//   s8u8->s32   -DATYPE=int8_t  -DBTYPE=uint8_t -DCTYPE=int32_t
+//   u8s8->s32   -DATYPE=uint8_t -DBTYPE=int8_t  -DCTYPE=int32_t
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_memory_scope_semantics : require
+
+#ifndef ATYPE
+#define ATYPE int8_t
+#endif
+#ifndef BTYPE
+#define BTYPE int8_t
+#endif
+#ifndef CTYPE
+#define CTYPE int32_t
+#endif
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer A { ATYPE a[256]; };
+layout(set = 0, binding = 1, std430) readonly buffer B { BTYPE b[256]; };
+layout(set = 0, binding = 2, std430) writeonly buffer C { CTYPE c[256]; };
+
+shared ATYPE sa[16 * 16];
+shared BTYPE sb[16 * 16];
+
+void main() {
+   uint li = gl_LocalInvocationIndex;
+   for (uint i = li; i < 256; i += 32) {
+      sa[i] = a[i];
+      sb[i] = b[i];
+   }
+   controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
+                  gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+   coopmat<ATYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+   coopmat<BTYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+   coopmat<CTYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC =
+      coopmat<CTYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+
+   coopMatLoad(mA, sa, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+   coopMatLoad(mB, sb, 0, 16, gl_CooperativeMatrixLayoutColumnMajor);
+   mC = coopMatMulAdd(mA, mB, mC);
+   coopMatStore(mC, c, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+}

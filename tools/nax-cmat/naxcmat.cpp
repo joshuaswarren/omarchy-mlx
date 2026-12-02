@@ -3,8 +3,9 @@
 // Loads a SPIR-V coopmat compute shader, runs one 16x16x16 tile, and
 // compares the C output against a CPU reference element-by-element.
 //
-// Usage: naxcmat <shader.spv> <i8|bf16|fp8>
+// Usage: naxcmat <shader.spv> <mode>
 //   i8   : SINT8 A,B -> SINT32 C, exact integer compare
+//   u8 / u8u / s8u8 / u8s8 : 8-bit mixed-sign variants -> SINT32/UINT32 C
 //   bf16 : BF16 A,B (exactly-representable ints) -> F32 C, exact bit compare
 //   fp8  : E4M3 A,B (exactly-representable ints) -> F32 C, exact bit compare
 //
@@ -159,16 +160,30 @@ int main(int argc, char **argv) {
       return 0;
    }
    if (argc != 3) {
-      fprintf(stderr, "usage: %s <shader.spv> <i8|bf16|fp8> | --props\n", argv[0]);
+      fprintf(stderr, "usage: %s <shader.spv> <mode> | --props\n", argv[0]);
       return 2;
    }
-   bool is_i8 = !strcmp(argv[2], "i8");
-   bool is_bf16 = !strcmp(argv[2], "bf16");
-   bool is_fp8 = !strcmp(argv[2], "fp8");
-   if (!is_i8 && !is_bf16 && !is_fp8) {
-      fprintf(stderr, "mode must be i8, bf16 or fp8\n");
+   enum Enc { ENC_S8, ENC_U8, ENC_BF16, ENC_E4M3 };
+   struct Mode { const char *name; Enc aenc, benc; bool c_float; const char *desc; };
+   static const Mode modes[] = {
+      {"i8",   ENC_S8,   ENC_S8,   false, "s8s8s32"},
+      {"u8",   ENC_U8,   ENC_U8,   false, "u8u8s32"},
+      {"u8u",  ENC_U8,   ENC_U8,   false, "u8u8u32"},
+      {"s8u8", ENC_S8,   ENC_U8,   false, "s8u8s32"},
+      {"u8s8", ENC_U8,   ENC_S8,   false, "u8s8s32"},
+      {"bf16", ENC_BF16, ENC_BF16, true,  "bf16bf16f32"},
+      {"fp8",  ENC_E4M3, ENC_E4M3, true,  "e4m3e4m3f32"},
+   };
+   const Mode *m = nullptr;
+   for (auto &x : modes) if (!strcmp(argv[2], x.name)) m = &x;
+   if (!m) {
+      fprintf(stderr, "mode must be one of:");
+      for (auto &x : modes) fprintf(stderr, " %s", x.name);
+      fprintf(stderr, "\n");
       return 2;
    }
+   bool is_bf16 = m->aenc == ENC_BF16;
+   bool is_fp8 = m->aenc == ENC_E4M3;
 
    FILE *f = fopen(argv[1], "rb");
    if (!f) { perror("open spv"); return 2; }
@@ -263,7 +278,7 @@ int main(int argc, char **argv) {
       if ((mp.memoryTypes[i].propertyFlags & want) == want) { memtype = i; break; }
    if (memtype == ~0u) fail("no host-visible coherent memory", VK_ERROR_UNKNOWN);
 
-   VkDeviceSize esz = is_bf16 ? 2 : (is_i8 || is_fp8 ? 1 : 4);
+   VkDeviceSize esz = is_bf16 ? 2 : 1;
    VkDeviceSize ab_bytes = 256 * esz, c_bytes = 256 * 4;
    VkBuffer bufs[3];
    VkDeviceMemory mems[3];
@@ -282,37 +297,53 @@ int main(int argc, char **argv) {
       vkBindBufferMemory(dev, bufs[i], mems[i], 0);
    }
 
-   // Deterministic inputs: small ints, exactly representable in i8 and bf16.
+   // Deterministic inputs: small ints, exactly representable in every mode.
+   // For the 8-bit integer modes the reference runs on the *encoded* bytes,
+   // so u8 rows see the wrapped values exactly as the hardware does.
    std::vector<int> a(256), b(256);
    for (int i = 0; i < 256; i++) {
       a[i] = ((i * 7 + 3) % 11) - 5;
       b[i] = ((i * 5 + 1) % 13) - 6;
    }
-   int ref[256];
-   for (int row = 0; row < 16; row++)
-      for (int col = 0; col < 16; col++) {
-         int acc = 0;
-         for (int k = 0; k < 16; k++)
-            acc += a[row * 16 + k] * b[col * 16 + k]; /* B col-major */
-         ref[row * 16 + col] = acc;
-      }
-   /* bf16 mode's C matrix is F32: the reference word is the float bit
-    * pattern of the integer accumulator. */
+   uint8_t ea8[256], eb8[256];
    uint32_t ref_bits[256];
-   for (int i = 0; i < 256; i++) {
-      float f = (float)ref[i];
-      memcpy(&ref_bits[i], &f, 4);
+   if (m->c_float) {
+      int ref[256];
+      for (int row = 0; row < 16; row++)
+         for (int col = 0; col < 16; col++) {
+            int acc = 0;
+            for (int k = 0; k < 16; k++)
+               acc += a[row * 16 + k] * b[col * 16 + k]; /* B col-major */
+            ref[row * 16 + col] = acc;
+         }
+      for (int i = 0; i < 256; i++) {
+         float f = (float)ref[i];
+         memcpy(&ref_bits[i], &f, 4);
+      }
+   } else {
+      for (int i = 0; i < 256; i++) { ea8[i] = (uint8_t)a[i]; eb8[i] = (uint8_t)b[i]; }
+      for (int row = 0; row < 16; row++)
+         for (int col = 0; col < 16; col++) {
+            int64_t acc = 0;
+            for (int k = 0; k < 16; k++) {
+               uint8_t xa = ea8[row * 16 + k], xb = eb8[col * 16 + k];
+               int64_t va = m->aenc == ENC_S8 ? (int64_t)(int8_t)xa : (int64_t)xa;
+               int64_t vb = m->benc == ENC_S8 ? (int64_t)(int8_t)xb : (int64_t)xb;
+               acc += va * vb;
+            }
+            ref_bits[row * 16 + col] = (uint32_t)acc;
+         }
    }
 
    void *pa, *pb;
    vkMapMemory(dev, mems[0], 0, ab_bytes, 0, &pa);
    vkMapMemory(dev, mems[1], 0, ab_bytes, 0, &pb);
-   if (is_i8) {
-      for (int i = 0; i < 256; i++) { ((int8_t *)pa)[i] = (int8_t)a[i]; ((int8_t *)pb)[i] = (int8_t)b[i]; }
-   } else if (is_fp8) {
+   if (is_fp8) {
       for (int i = 0; i < 256; i++) { ((uint8_t *)pa)[i] = f32_to_e4m3((float)a[i]); ((uint8_t *)pb)[i] = f32_to_e4m3((float)b[i]); }
-   } else {
+   } else if (is_bf16) {
       for (int i = 0; i < 256; i++) { ((uint16_t *)pa)[i] = (uint16_t)bf16_bits(a[i]); ((uint16_t *)pb)[i] = (uint16_t)bf16_bits(b[i]); }
+   } else {
+      memcpy(pa, ea8, 256); memcpy(pb, eb8, 256);
    }
    vkUnmapMemory(dev, mems[0]);
    vkUnmapMemory(dev, mems[1]);
@@ -405,18 +436,18 @@ int main(int argc, char **argv) {
    vkMapMemory(dev, mems[2], 0, c_bytes, 0, (void **)&out);
    int bad = 0;
    for (int i = 0; i < 256; i++) {
-      uint32_t want = is_i8 ? (uint32_t)ref[i] : ref_bits[i];
+      uint32_t want = ref_bits[i];
       if (out[i] != want) {
          if (bad < 8) {
-            if (is_i8)
-               printf("mismatch c[%d] (%d,%d): got %d want %d\n",
-                      i, i / 16, i % 16, (int32_t)out[i], ref[i]);
-            else {
+            if (m->c_float) {
                float g, w;
                memcpy(&g, &out[i], 4);
                memcpy(&w, &want, 4);
                printf("mismatch c[%d] (%d,%d): got %g (0x%08x) want %g (0x%08x)\n",
                       i, i / 16, i % 16, g, out[i], w, want);
+            } else {
+               printf("mismatch c[%d] (%d,%d): got %d want %d\n",
+                      i, i / 16, i % 16, (int32_t)out[i], (int32_t)want);
             }
          }
          bad++;
@@ -428,7 +459,6 @@ int main(int argc, char **argv) {
       printf("FAIL %s: %d/256 elements differ\n", argv[2], bad);
       return 1;
    }
-   printf("PASS %s: 16x16x16 %s bit-exact vs CPU (256/256)\n", argv[2],
-          is_i8 ? "s8s8s32" : (is_fp8 ? "e4m3e4m3f32" : "bf16bf16f32"));
+   printf("PASS %s: 16x16x16 %s bit-exact vs CPU (256/256)\n", argv[2], m->desc);
    return 0;
 }

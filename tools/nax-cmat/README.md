@@ -12,9 +12,22 @@ On the M5 lab host, from this directory:
 ./run-m5.sh build    # glslc + g++ are already installed there
 ./run-m5.sh props    # list advertised cooperative-matrix shapes/types
 ./run-m5.sh i8       # 16x16x16 SINT8 -> SINT32, exact compare, PASS/FAIL
+./run-m5.sh u8       # 16x16x16 UINT8 x UINT8 -> SINT32
+./run-m5.sh u8u      # 16x16x16 UINT8 x UINT8 -> UINT32
+./run-m5.sh s8u8     # 16x16x16 SINT8 x UINT8 -> SINT32
+./run-m5.sh u8s8     # 16x16x16 UINT8 x SINT8 -> SINT32
 ./run-m5.sh bf16     # 16x16x16 BF16 -> F32, exact compare, PASS/FAIL
 ./run-m5.sh fp8      # 16x16x16 E4M3 -> F32, exact compare, PASS/FAIL
 ```
+
+The u8/mixed-sign legs exercise the per-operand signedness select bits
+(f12 for A, f23 for B) and the unsigned-accumulator row. All four come
+from one source, `nax_mix.comp`, compiled with `-DATYPE/-DBTYPE/-DCTYPE`.
+The harness reference runs on the encoded bytes, so negative inputs that
+wrap in u8 modes are compared against the wrapped values the hardware
+sees. The `sat=1` advertised rows share this proof: GLSL cooperative
+matrix cannot request saturating accumulation, and non-overflowing
+inputs produce identical results either way.
 
 `ICD=/path/to/icd.json ./run-m5.sh i8` side-loads a staged driver build
 without installing it — the same pattern `cmat-counts-m5.sh` used.
@@ -26,7 +39,8 @@ without installing it — the same pattern `cmat-counts-m5.sh` used.
   no SINT8/UINT8 16x16 shapes; `bf16` should pass, `i8` should fail to
   create the pipeline or device (no SINT8 coopmat property).
 - Any build containing aurora-silicon PR #1275 (`3d2be912860`, merged
-  Nov 27) + #1313 (`1d8d5f16035`): both modes must print PASS.
+  Nov 27) + #1313 (`1d8d5f16035`): `i8`, `bf16` and all four u8/mixed-sign
+  modes must print PASS.
 - A build also carrying the fp8 coopmat rows (aurora-wip `e087c101e38`,
   side-loaded via `ICD=.../asahi_icd.json`): `props` shows the
   FLOAT8_E4M3/E5M2 16x16x16 -> F32 rows and `fp8` must print PASS.

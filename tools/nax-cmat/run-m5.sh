@@ -5,6 +5,10 @@
 #   ./run-m5.sh build      # compile shaders + harness (needs glslc, g++)
 #   ./run-m5.sh props      # print advertised cooperative-matrix types
 #   ./run-m5.sh i8         # run the SINT8 16x16x16 bit-exact proof
+#   ./run-m5.sh u8         # run the UINT8xUINT8->SINT32 proof
+#   ./run-m5.sh u8u        # run the UINT8xUINT8->UINT32 proof
+#   ./run-m5.sh s8u8       # run the SINT8xUINT8->SINT32 proof
+#   ./run-m5.sh u8s8       # run the UINT8xSINT8->SINT32 proof
 #   ./run-m5.sh bf16       # run the BF16 16x16x16 bit-exact proof
 #   ./run-m5.sh fp8        # run the E4M3 16x16x16 bit-exact proof
 #   ICD=/path/icd.json ./run-m5.sh i8    # side-load a staged ICD
@@ -16,18 +20,26 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export VK_ICD_FILENAMES=${ICD:-${VK_ICD_FILENAMES:-}}
 
-step=${1:?usage: run-m5.sh build|props|i8|bf16|fp8}
+step=${1:?usage: run-m5.sh build|props|i8|u8|u8u|s8u8|u8s8|bf16|fp8}
 case "$step" in
    build)
       glslc --target-env=vulkan1.3 nax_i8.comp -o nax_i8.spv
       glslc --target-env=vulkan1.3 nax_bf16.comp -o nax_bf16.spv
+      glslc --target-env=vulkan1.3 -DATYPE=uint8_t -DBTYPE=uint8_t -DCTYPE=int32_t  nax_mix.comp -o nax_u8.spv
+      glslc --target-env=vulkan1.3 -DATYPE=uint8_t -DBTYPE=uint8_t -DCTYPE=uint32_t nax_mix.comp -o nax_u8u.spv
+      glslc --target-env=vulkan1.3 -DATYPE=int8_t  -DBTYPE=uint8_t -DCTYPE=int32_t  nax_mix.comp -o nax_s8u8.spv
+      glslc --target-env=vulkan1.3 -DATYPE=uint8_t -DBTYPE=int8_t  -DCTYPE=int32_t  nax_mix.comp -o nax_u8s8.spv
       g++ -O2 -o naxcmat naxcmat.cpp -lvulkan
-      echo "built: nax_i8.spv nax_bf16.spv naxcmat (nax_fp8.spv prebuilt)"
+      echo "built: nax_i8.spv nax_bf16.spv nax_{u8,u8u,s8u8,u8s8}.spv naxcmat (nax_fp8.spv prebuilt)"
       ;;
    props)
       ./naxcmat --props
       ;;
    i8)    exec ./naxcmat nax_i8.spv i8 ;;
+   u8)    exec ./naxcmat nax_u8.spv u8 ;;
+   u8u)   exec ./naxcmat nax_u8u.spv u8u ;;
+   s8u8)  exec ./naxcmat nax_s8u8.spv s8u8 ;;
+   u8s8)  exec ./naxcmat nax_u8s8.spv u8s8 ;;
    bf16)  exec ./naxcmat nax_bf16.spv bf16 ;;
    fp8)   exec ./naxcmat nax_fp8.spv fp8 ;;
    *)     echo "unknown step: $step" >&2; exit 2 ;;
