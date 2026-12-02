@@ -2641,6 +2641,42 @@ class TestHistogramFamily(unittest.TestCase):
     the torch CPU kernels (torch has no integer histogram kernel, so the
     int64 leg compares against the same input cast to float)."""
 
+    def test_degenerate_range_expands(self):
+        """A degenerate range (lo == hi, explicit or the auto-resolved
+        input extremes on a constant tensor) expands to (v - 0.5,
+        v + 0.5) like the aten CPU kernels, instead of erroring."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        v = torch.tensor([5.0, 5.0, 5.0])
+        ref = torch.ops.aten.histc.default(v, 4, 5.0, 5.0)
+        got = ATEN_TABLE["histc"](mx.array(v.numpy()), 4, 5.0, 5.0)
+        self.assertTrue(torch.equal(
+            torch.from_numpy(np.array(got)), ref), (got, ref))
+        ref = torch.ops.aten.histc.default(v, 4)
+        got = ATEN_TABLE["histc"](mx.array(v.numpy()), 4)
+        self.assertTrue(torch.equal(
+            torch.from_numpy(np.array(got)), ref), (got, ref))
+        ref_h, ref_e = torch.ops.aten.histogram.default(v, 4,
+                                                        range=(5.0, 5.0))
+        got_h, got_e = ATEN_TABLE["histogram"](mx.array(v.numpy()), 4,
+                                               range=(5.0, 5.0))
+        self.assertTrue(torch.equal(
+            torch.from_numpy(np.array(got_h)), ref_h), (got_h, ref_h))
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(got_e.astype(mx.float32))), ref_e),
+            (got_e, ref_e))
+        ref_h, ref_e = torch.ops.aten.histogram.default(v, 4)
+        got_h, got_e = ATEN_TABLE["histogram"](mx.array(v.numpy()), 4)
+        self.assertTrue(torch.equal(
+            torch.from_numpy(np.array(got_h)), ref_h), (got_h, ref_h))
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(got_e.astype(mx.float32))), ref_e),
+            (got_e, ref_e))
+
     @classmethod
     def setUpClass(cls):
         try:

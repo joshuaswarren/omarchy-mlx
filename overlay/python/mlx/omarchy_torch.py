@@ -1313,8 +1313,12 @@ def _histc(a, bins=100, min=0, max=0):
         return _raise("histc bins")
     lo = float(min) if float(min) != float(max) else mx.min(a)
     hi = float(max) if float(min) != float(max) else mx.max(a)
-    if not (float(lo) < float(hi)):
+    if hi < lo:
         return _raise("histc range")
+    if lo == hi:
+        # aten expands a degenerate range to (v - 0.5, v + 0.5)
+        lo -= 0.5
+        hi += 0.5
     valid = (a >= lo) & (a <= hi)
     data = mx.where(valid, a, mx.array(np.inf, dtype=mx.float32))
     step = (float(hi) - float(lo)) / n
@@ -1347,8 +1351,12 @@ def _histogram(a, bins=10, range=None, weight=None, density=False):
         else:
             lo = mx.min(mx.where(mx.isfinite(a), a, mx.array(np.inf, dtype=mx.float32)))
             hi = mx.max(mx.where(mx.isfinite(a), a, mx.array(-np.inf, dtype=mx.float32)))
-        if not (float(lo) < float(hi)):
+        if hi < lo:
             return _raise("histogram range")
+        if lo == hi:
+            # aten expands a degenerate range to (v - 0.5, v + 0.5)
+            lo -= 0.5
+            hi += 0.5
         # torch builds the edges through linspace; construct them in double
         # and cast so the boundary values land in the same bins.
         edges = mx.array(np.linspace(float(lo), float(hi), n + 1).astype(np.float32))
