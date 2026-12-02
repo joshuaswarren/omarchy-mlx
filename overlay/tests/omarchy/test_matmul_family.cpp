@@ -113,6 +113,28 @@ omarchy::CapabilityReport named_caps(const std::string& device_name) {
   return caps;
 }
 
+// Kernel a bf16 x @ w.T prefill product dispatches on device 0: the
+// 16x16x16 direct build where the part prefers it over the 8x8x8 routes
+// (matmul_direct_c16_nax_default_part, Apple G17C), else the staged 8x8x8 tile.
+int64_t dense_bf16_nt_kernel() {
+  const auto& c = omarchy::device(0).capabilities();
+  const bool nax = omarchy::matmul_direct_c16_nax_default_part(c.device_name) &&
+      c.cooperative_matrix_bf16 &&
+      omarchy::cooperative_matrix_advertises(
+          c.cooperative_matrix_shapes,
+          omarchy::matmul_direct_coopmat_shape_c16(omarchy::CoopmatType::BFloat16));
+  return static_cast<int64_t>(
+      nax ? omarchy::ComputeKernel::MatmulDirectBF16C16Nt
+          : omarchy::ComputeKernel::MatmulBF16Coopmat);
+}
+
+// Pins the 8x8x8 and tile matmul routes for tests that compare them bit for
+// bit: the 16x16x16 route the G17C default takes adds in its own order.
+struct NoNaxC16 {
+  NoNaxC16() { setenv("MLX_OMARCHY_MATMUL_NAX_C16", "0", 1); }
+  ~NoNaxC16() { unsetenv("MLX_OMARCHY_MATMUL_NAX_C16"); }
+};
+
 bool compute_available() {
   if (!gpu::is_available()) {
     skip(
@@ -647,6 +669,7 @@ TEST_CASE("register-blocked f16 matmul matches the 16x16 tile bit for bit") {
     return;
   }
   Stream stream = gpu_stream();
+  const NoNaxC16 no_nax;
   // The 64x64 register-blocked kernel takes matrix_m >= 32; the same
   // product over a 16-row slice of A runs the 16x16 tile. Each output
   // visits k in the same ascending order with the same zero padding
@@ -1193,6 +1216,7 @@ TEST_CASE("direct cooperative-matrix matmul matches the 16-row slices in every o
     return;
   }
   Stream stream = gpu_stream();
+  const NoNaxC16 no_nax;
   // On a cooperative-matrix device, f16 and f32 with m >= 32 take
   // MatmulDirect, and bf16 does too where the bf16 shape exists
   // (cooperative_matrix_bf16_8); every 16-row slice of A runs the 16x16
@@ -1667,8 +1691,9 @@ TEST_CASE("dense bf16 matmul matches host on every row across coopmat shapes") {
           // (or the bf16_8 shape) engages; those kernels are the same
           // 8x8x8 coopmat class, so accept the family. The Xe16 kernel
           // is the same cooperative-matrix class on ANV's 8x16x16
-          // shape. A regression to the tile or scalar-FMA kernels
-          // matches none of them.
+          // shape, and MatmulDirectBF16C16Nn on the 16x16x16 shape
+          // (NVIDIA, RADV, the G17C default). A regression to the tile or
+          // scalar-FMA kernels matches none of them.
           const std::vector<omarchy::ComputeKernel> dense_coopmat{
               omarchy::ComputeKernel::MatmulBF16Coopmat,
               omarchy::ComputeKernel::MatmulBF16CoopmatXe16,
@@ -1677,7 +1702,8 @@ TEST_CASE("dense bf16 matmul matches host on every row across coopmat shapes") {
               omarchy::ComputeKernel::MatmulDirectBF16Tn,
               omarchy::ComputeKernel::MatmulDirectBF16Tt,
               omarchy::ComputeKernel::MatmulDirectBF16NtK4S8,
-              omarchy::ComputeKernel::MatmulDirectBF16TnWS8};
+              omarchy::ComputeKernel::MatmulDirectBF16TnWS8,
+              omarchy::ComputeKernel::MatmulDirectBF16C16Nn};
           bool dispatched_dense_coopmat = false;
           for (auto kernel : dense_coopmat) {
             if (route_trace.find("[rtmod] DISPATCH kernel=" +
@@ -8504,7 +8530,9 @@ TEST_CASE("forced 16x16x16 dense matmul is exact on prefill shapes") {
       array out = matmul(a, b, stream);
       eval(out);
       omarchy::get_command_encoder(stream).synchronize();
-      INFO("dtype=" << (bf16 ? "bf16" : "f16") << " bT=" << b_transposed);
+      const std::string label =
+          std::string(bf16 ? "bf16" : "f16") + (b_transposed ? " NT" : " NN");
+      INFO(label);
       CHECK_EQ(omarchy::trace::counters().last_dispatched_kernel.load(),
                static_cast<int64_t>(
                    bf16 ? (b_transposed
@@ -8525,7 +8553,17 @@ TEST_CASE("forced 16x16x16 dense matmul is exact on prefill shapes") {
       }
       const std::vector<float> rounded = readback_f32(
           stream, astype(array(expected.data(), Shape{m, n}, float32), dtype, stream));
-      CHECK(bits_identical(readback_f32(stream, out), rounded));
+      const std::vector<float> got = readback_f32(stream, out);
+      size_t differ = 0;
+      double worst = 0.0;
+      for (size_t i = 0; i < got.size(); ++i) {
+        if (got[i] != rounded[i]) {
+          ++differ;
+          worst = std::max(worst, std::abs(static_cast<double>(got[i]) - rounded[i]));
+        }
+      }
+      MESSAGE(label, ": ", differ, " of ", got.size(), " outputs differ, max abs ", worst);
+      CHECK_EQ(differ, 0u);
     }
   }
   unsetenv("MLX_OMARCHY_MATMUL_NAX_C16");
@@ -9905,13 +9943,11 @@ TEST_CASE("bf16 Q4 two-pass prefill equals the dequantize and dense matmul compo
     REQUIRE_EQ(single.size(), expected.size());
     REQUIRE_EQ(forced.size(), expected.size());
     if (m < 512) {
-      CHECK_NE(forced_kernel,
-          static_cast<int64_t>(omarchy::ComputeKernel::MatmulBF16Coopmat));
+      CHECK_NE(forced_kernel, dense_bf16_nt_kernel());
       CHECK(forced == single);
       continue;
     }
-    CHECK_EQ(forced_kernel,
-        static_cast<int64_t>(omarchy::ComputeKernel::MatmulBF16Coopmat));
+    CHECK_EQ(forced_kernel, dense_bf16_nt_kernel());
     unsetenv("MLX_OMARCHY_QMM_BF16W");
     array deq = dequantize(
         w_words, scales, biases, group_size, bits, "affine", std::nullopt,
@@ -10066,7 +10102,7 @@ TEST_CASE("bf16 Q4 two-pass encoder scratch is n by k bf16 on forced route") {
   REQUIRE_MESSAGE(evaluation_error(out).empty(), evaluation_error(out));
   CHECK_EQ(
       omarchy::trace::counters().last_dispatched_kernel.load(),
-      static_cast<int64_t>(omarchy::ComputeKernel::MatmulBF16Coopmat));
+      dense_bf16_nt_kernel());
   unsetenv("MLX_OMARCHY_QMM_BF16W");
 }
 

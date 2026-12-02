@@ -66,6 +66,7 @@
 
 #ifdef USE_BF16
 #extension GL_EXT_bfloat16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #define ELEM bfloat16_t
 #elif defined(USE_F32)
 #define ELEM float
@@ -93,6 +94,25 @@ const uint TILE = 64u;
 #endif
 
 layout(local_size_x = 128) in;
+
+#if defined(CMAT16) && defined(USE_BF16)
+// The f32-accumulator to bf16 matrix conversion rounds toward zero on some
+// drivers (NVIDIA: half the outputs one ulp low). The CMAT16 bf16 build
+// drains each f32 tile through shared memory and rounds every element to
+// nearest even, as MLX's astype does.
+#define RNE_DRAIN 1
+shared float drain[4u * MAT * MAT];  // one 16x16 tile per subgroup
+
+uint16_t bf16_rne(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+#else
+#define RNE_DRAIN 0
+#endif
 
 layout(set = 0, binding = 0, std430) readonly buffer InputA {
   ELEM values[];
@@ -260,12 +280,27 @@ void main() {
       row_base * params.matrix_n + col_base;
   for (uint i = 0u; i < SG; ++i) {
     for (uint j = 0u; j < SG_N; ++j) {
+      uint tile_out = out_base + (i * MAT) * params.matrix_n + j * MAT;
+#if RNE_DRAIN
+      coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>
+          scaled = acc[i][j] * params.alpha;
+      coopMatStore(scaled, drain, sub * MAT * MAT, MAT,
+          gl_CooperativeMatrixLayoutRowMajor);
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+      for (uint e = gl_SubgroupInvocationID; e < MAT * MAT; e += gl_SubgroupSize) {
+        output_data.values[tile_out + (e / MAT) * params.matrix_n + e % MAT] =
+            uintBitsToBFloat16EXT(bf16_rne(drain[sub * MAT * MAT + e]));
+      }
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+#else
       coopmat<ELEM, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>
           h = coopmat<ELEM, gl_ScopeSubgroup, MAT, MAT,
               gl_MatrixUseAccumulator>(acc[i][j] * params.alpha);
-      coopMatStore(h, output_data.values,
-          out_base + (i * MAT) * params.matrix_n + j * MAT, params.matrix_n,
+      coopMatStore(h, output_data.values, tile_out, params.matrix_n,
           gl_CooperativeMatrixLayoutRowMajor);
+#endif
     }
   }
 }
