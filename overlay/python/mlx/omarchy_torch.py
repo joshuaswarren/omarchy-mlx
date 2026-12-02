@@ -4442,8 +4442,133 @@ def _blas_term(b, prod, beta, alpha):
     # functional form: beta=0 ignores b (NaN/Inf must not propagate).
     return alpha * prod if beta == 0 else beta * _mx(b) + alpha * prod
 
+# --- Random / distribution ops (PT-AL-ak) -------------------------------------
+# Random streams never match torch's MT19937, so these lowerings match the
+# contract (shape, dtype, support) rather than values; the parity test checks
+# distributions statistically.
+
+
+def _rshape(size):
+    return tuple(int(s) for s in (size.tolist() if isinstance(size, mx.array) else size))
+
+
+def _poisson(rate):
+    rate = _mx(rate).astype(mx.float32)
+    lam = float(np.max(np.array(rate)))
+    # Knuth: k = #{prod u_i > e^-lam} - vectorized with K covering the tail.
+    kk = int(lam * 4) + 64
+    u = mx.random.uniform(shape=(*rate.shape, kk))
+    tail = mx.cumprod(u, axis=-1) > mx.exp(-rate[..., None])
+    return mx.sum(tail.astype(mx.int32), axis=-1).astype(rate.dtype)
+
+
+def _uniform_(a, frm=0.0, to=1.0):
+    a = _mx(a)
+    return mx.random.uniform(frm, to, a.shape, a.dtype)
+
+
+def _cauchy(a, median=0.0, sigma=1.0):
+    a = _mx(a)
+    u = mx.random.uniform(shape=a.shape, dtype=a.dtype)
+    return median + sigma * mx.tan(math.pi * (u - 0.5))
+
+
+def _exponential(a, lambd=1.0):
+    a = _mx(a)
+    u = mx.random.uniform(shape=a.shape, dtype=a.dtype)
+    return -mx.log1p(-u) / lambd
+
+
+def _geometric(a, p):
+    a = _mx(a)
+    u = mx.random.uniform(shape=a.shape, dtype=a.dtype)
+    return (mx.floor(mx.log(u) / mx.log1p(-p)) + 1).astype(a.dtype)
+
+
+def _log_normal(a, mean=1.0, std=2.0):
+    a = _mx(a)
+    return mx.exp(mx.random.normal(a.shape, a.dtype) * std + mean)
+
+
+def _rrelu_with_noise(a, noise, lower=0.125, upper=1/3, training=False, **k):
+    a, n = _mx(a), _mx(noise)
+    if training:
+        slope = mx.random.uniform(float(lower), float(upper), a.shape)
+        return mx.where(a > 0, a, a * slope)
+    slope = (float(lower) + float(upper)) / 2
+    return mx.where(a > 0, a, a * slope)
+
+
+def _multinomial(a, num_samples, replacement=False, **k):
+    a = _mx(a).astype(mx.float32)
+    # aten: 1-D -> (n,) int64; batched (B,p) -> (B,n). mx.categorical samples
+    # along the last axis from logits.
+    logits = mx.log(a)
+    return mx.random.categorical(
+        logits, num_samples=int(num_samples)).astype(mx.int64)
+
 
 _FUNC_SPECS = {
+    # random / distributions, PT-AL-ak
+    "rand": lambda size, **k: mx.random.uniform(
+        0, 1, _rshape(size), _mx_dtype("aten.rand dtype", k.get("dtype"))),
+    "randn": lambda size, **k: mx.random.normal(
+        _rshape(size), _mx_dtype("aten.randn dtype", k.get("dtype"))),
+    "randint": lambda high, size, **k: mx.random.randint(
+        0, int(high), _rshape(size),
+        _mx_dtype("aten.randint dtype", k.get("dtype"), mx.int64)),
+    "randint.low": lambda low, high, size, **k: mx.random.randint(
+        int(low), int(high), _rshape(size),
+        _mx_dtype("aten.randint dtype", k.get("dtype"), mx.int64)),
+    "randperm": lambda n, **k: mx.random.permutation(int(n)).astype(
+        _mx_dtype("aten.randperm dtype", k.get("dtype"), mx.int64)),
+    "rand_like": lambda a, **k: mx.random.uniform(
+        0, 1, _mx(a).shape, _mx_dtype("aten.rand_like dtype", k.get("dtype"), _mx(a).dtype)),
+    "randn_like": lambda a, **k: mx.random.normal(
+        _mx(a).shape, _mx_dtype("aten.randn_like dtype", k.get("dtype"), _mx(a).dtype)),
+    "randint_like": lambda a, high, **k: mx.random.randint(
+        0, int(high), _mx(a).shape, mx.int64).astype(
+        _mx_dtype("aten.randint_like dtype", k.get("dtype"), _mx(a).dtype)),
+    "randint_like.low_dtype": lambda a, low, high, **k: mx.random.randint(
+        int(low), int(high), _mx(a).shape, mx.int64).astype(
+        _mx_dtype("aten.randint_like dtype", k.get("dtype"), _mx(a).dtype)),
+    "bernoulli": lambda a, **k: mx.random.bernoulli(
+        p=_mx(a).astype(mx.float32)).astype(_mx(a).dtype),
+    "bernoulli_": lambda a, **k: mx.random.bernoulli(
+        p=_mx(a).astype(mx.float32)).astype(_mx(a).dtype),
+    "bernoulli.p": lambda a, p, **k: mx.random.bernoulli(
+        p=float(p), shape=_mx(a).shape).astype(_mx(a).dtype),
+    "bernoulli.Tensor": lambda a, p, **k: mx.random.bernoulli(
+        p=mx.broadcast_to(_mx(p).astype(mx.float32), _mx(a).shape)).astype(_mx(a).dtype),
+    "cauchy": lambda a, median=0.0, sigma=1.0, **k: _cauchy(a, median, sigma),
+    "cauchy_": lambda a, median=0.0, sigma=1.0, **k: _cauchy(a, median, sigma),
+    "exponential": lambda a, lambd=1.0, **k: _exponential(a, lambd),
+    "exponential_": lambda a, lambd=1.0, **k: _exponential(a, lambd),
+    "geometric": lambda a, p, **k: _geometric(a, p),
+    "geometric_": lambda a, p, **k: _geometric(a, p),
+    "log_normal": lambda a, mean=1.0, std=2.0, **k: _log_normal(a, mean, std),
+    "log_normal_": lambda a, mean=1.0, std=2.0, **k: _log_normal(a, mean, std),
+    "normal": lambda a, std=1.0, **k: _mx(a) + mx.random.normal(
+        _mx(a).shape, _mx(a).dtype) * std,
+    "normal_": lambda a, mean=0.0, std=1.0, **k: mx.random.normal(
+        _mx(a).shape, _mx(a).dtype) * std + mean,
+    "normal.Tensor_float": lambda mean, std=1.0, **k: _mx(mean) + mx.random.normal(
+        _mx(mean).shape, _mx(mean).dtype) * std,
+    "normal.float_Tensor": lambda mean, std, **k: mean + mx.random.normal(
+        _mx(std).shape, _mx(std).dtype) * _mx(std),
+    "normal.Tensor_Tensor": lambda mean, std, **k: _mx(mean) + mx.random.normal(
+        _mx(mean).shape, _mx(mean).dtype) * _mx(std),
+    "normal.float_float": lambda mean, std, size, **k: mx.random.normal(
+        _rshape(size), _mx_dtype("aten.normal dtype", k.get("dtype"))) * std + mean,
+    "normal_functional": lambda a, mean=0.0, std=1.0, **k: mx.random.normal(
+        _mx(a).shape, _mx(a).dtype) * std + mean,
+    "uniform": lambda a, frm=0.0, to=1.0, **k: _uniform_(a, frm, to),
+    "uniform_": lambda a, frm=0.0, to=1.0, **k: _uniform_(a, frm, to),
+    "poisson": lambda a, **k: _poisson(a),
+    "multinomial": lambda a, num_samples, replacement=False, **k: _multinomial(
+        a, num_samples, replacement),
+    "rrelu_with_noise": lambda a, noise, lower=0.125, upper=1/3,
+        training=False, **k: _rrelu_with_noise(a, noise, lower, upper, training),
     # distance functions + meshgrid, PT-AL-s
     "dist": _dist,
     "pairwise_distance": _pairwise_distance,
