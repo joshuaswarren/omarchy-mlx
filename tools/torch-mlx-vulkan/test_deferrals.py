@@ -77,6 +77,39 @@ def test_addcmul_0dim_mixed_deferral():
     assert torch.allclose(out, ref, atol=1e-5), (out, ref)
 
 
+def test_dtype_sweep_linspace():
+    """Q-71: linspace with an unmappable dtype (complex64) defers; the
+    fallback computes the complex points aten would."""
+    ref = torch.ops.aten.linspace.default(0, 1, 5, dtype=torch.complex64)
+    out = _run(torch.ops.aten.linspace.default, (0, 1, 5), "linspace",
+               kwargs={"dtype": torch.complex64})
+    assert torch.equal(out, ref), (out, ref)
+
+
+def test_dtype_sweep_eye():
+    ref = torch.ops.aten.eye.default(3, dtype=torch.complex64)
+    out = _run(torch.ops.aten.eye.default, (3,), "eye",
+               kwargs={"dtype": torch.complex64})
+    assert torch.equal(out, ref), (out, ref)
+
+
+def test_dtype_sweep_empty_strided():
+    """Uninitialized values can't compare; assert the deferral records and
+    the fallback returns the asked-for complex64 shape/dtype."""
+    out = _run(torch.ops.aten.empty_strided.default, ((2, 3), (3, 1)),
+               "empty_strided", kwargs={"dtype": torch.complex64})
+    assert out.shape == (2, 3) and out.dtype == torch.complex64, out
+
+
+def test_dtype_sweep_new_zeros():
+    a = torch.ones(2)
+    ref = torch.ops.aten.new_zeros.default(a, (3,), dtype=torch.complex64)
+    out = _run(torch.ops.aten.new_zeros.default, (a, (3,)), "new_zeros",
+               kwargs={"dtype": torch.complex64})
+    assert torch.equal(out, ref), (out, ref)
+
+
+
 def test_inplace_guard_raises_on_bad_shape():
     rng = np.random.RandomState(25)
     dst = torch.tensor(rng.randn(4, 5).astype(np.float32))
