@@ -1705,6 +1705,10 @@ enum class ComputeKernel : uint16_t {
   ScanRowsF32,
   ScanRowsF16,
   ScanRowsBF16,
+  // Direct 16x16x16 bf16 cooperative-matrix tiled sorted-expert affine prefill
+  // (shaders/gather_qmm_tile_affine_coopmat16_bf16.comp): native 5-bit bit-stream
+  // decode inside the NAX tile load. Appended before Count so earlier ids stay stable.
+  GatherQmmTileAffineCoopmat16BF16,
   Count,
 };
 

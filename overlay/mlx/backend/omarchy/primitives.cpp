@@ -3860,12 +3860,12 @@ void dispatch_gather_qmm(
     bool right_sorted = false) {
   auto& encoder = omarchy::get_command_encoder(s);
   require_float_dtype(tag, x, out, encoder);
-  // 2- and 3-bit are the biased affine transposed layout only (the scale-only GatherQQMM and
+  // 2-, 3- and 5-bit are the biased affine transposed layout only (the scale-only GatherQQMM and
   // QQMatmul routes keep the named refusal). 2-bit packs 16 codes per word (no code straddles
-  // a word, the generic pack-factor path of the scalar kernel decodes it); 3-bit reads the
-  // K * 3 / 32 words per row as a bit stream. The sub and tile kernels stay 4-bit.
+  // a word, the generic pack-factor path of the scalar kernel decodes it); 3- and 5-bit read the
+  // K * bits / 32 words per row as a bit stream. Sorted 5-bit prefill also has the coopmat16 tile.
   if ((bits != 4 && bits != 8) &&
-      !((bits == 2 || bits == 3) && transpose && !fp_mode && biases.has_value() &&
+      !((bits == 2 || bits == 3 || bits == 5) && transpose && !fp_mode && biases.has_value() &&
         x.shape(-1) % 32 == 0)) {
     omarchy::unsupported(tag + " bits", out);
   }
@@ -4228,6 +4228,14 @@ void dispatch_gather_qmm(
   // GatherQmmFpWord*). Scalar GatherQmmTileFp* and GatherQmmFpWord* remain
   // intact as fallback (MLX_OMARCHY_GATHER_QMM_COOPMAT16=0 disables; =1 forces
   // on any capable device at >= 16 rows for tests).
+  // Affine 5-bit (bf16 scales and biases, group 32/64/128) rides the same tile
+  // through shaders/gather_qmm_tile_affine_coopmat16_bf16.comp, which decodes the
+  // 5-bit bit stream inside the tile load; without it 5-bit MoE prefill had only
+  // the scalar one-thread-per-output gather_qmm kernel. Opt-in
+  // (MLX_OMARCHY_GATHER_QMM_COOPMAT16=1) until it has been run and measured on the M5 Max.
+  const bool affine5_layout_ok = !fp_mode && bits == 5u && !no_bias &&
+      (group_size == 32 || group_size == 64 || group_size == 128) &&
+      scales_d.dtype() == bfloat16 && biases_d->dtype() == bfloat16;
   constexpr uint32_t kGatherQmmTileFpCoopmat16SharedBytes =
       (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u + 64u * 4u;
   const uint32_t coopmat16_row_groups =
@@ -4241,10 +4249,11 @@ void dispatch_gather_qmm(
   const bool coopmat16_rows_ok = coopmat16_forced
       ? (index_count >= 16)
       : (index_count >= 64 && index_count >= 8 * tile_experts);
-  const bool use_tile_fp_coopmat16 = right_sorted && fp_mode && m == 1 &&
-      transpose && fp_layout_ok && coopmat16_rows_ok &&
+  const bool use_tile_coopmat16 = right_sorted && m == 1 && transpose &&
+      ((fp_mode && fp_layout_ok) || (affine5_layout_ok && coopmat16_forced)) &&
+      coopmat16_rows_ok &&
       (coopmat16_forced || !tile_env_disabled) &&
-      omarchy::gather_qmm_tile_fp_coopmat16_default_part(
+      omarchy::gather_qmm_tile_coopmat16_default_part(
           tile_caps.device_name) &&
       (direct_env == nullptr || direct_env[0] != '0') &&
       k % 32 == 0 && n % 64 == 0 && out.dtype() == bfloat16 &&
@@ -4260,13 +4269,16 @@ void dispatch_gather_qmm(
       coopmat16_row_groups <= omarchy::kMaxComputeGroupCountX &&
       encoder.device().compute().binding_limit() >= 7 &&
       scales_d.size() <= std::numeric_limits<uint32_t>::max();
-  if (use_tile_fp_coopmat16) {
+  if (use_tile_coopmat16) {
+    const char* coop_kernel_name = fp_mode
+        ? "GatherQmmTileFpCoopmat16BF16"
+        : "GatherQmmTileAffineCoopmat16BF16";
     const auto& coop_hw = encoder.device().hardware_capabilities();
     omarchy::capsim::require_backed(
         encoder.device(),
         tile_caps,
         true,
-        "GatherQmmTileFpCoopmat16BF16",
+        coop_kernel_name,
         "cooperative_matrix_bf16_16x16x16+subgroup_size==32||pin32_wg>=128",
         coop_hw.cooperative_matrix_bf16 &&
             omarchy::cooperative_matrix_advertises(
@@ -4274,6 +4286,28 @@ void dispatch_gather_qmm(
                 omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
             (coop_hw.subgroup_size == 32u ||
              coop_hw.subgroup_size_32_admitted_max_wg >= 128u));
+    params.in_strides[0] = checked_u32(lhs_d.offset() / 4, tag, out);
+    params.out_strides[0] = checked_u32(rhs_d.offset() / 4, tag, out);
+    if (!fp_mode) {
+      params.shape[2] = checked_u32(scales_d.offset() / 2, tag, out);
+      params.shape[3] = checked_u32(biases_d->offset() / 2, tag, out);
+      std::array<omarchy::ComputeBinding, 7> affine_tile_bindings{
+          binding(x_d),
+          binding(scales_d),
+          binding(w_d),
+          binding(out),
+          binding(*biases_d),
+          binding(lhs_d),
+          binding(rhs_d)};
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::GatherQmmTileAffineCoopmat16BF16,
+          affine_tile_bindings,
+          params,
+          checked_u32(n / 64, tag, out),
+          coopmat16_row_groups,
+          1u);
+      return;
+    }
     if (gs_d) {
       if (gs_d->size() > 1) {
         size_t experts = 1;
@@ -4289,8 +4323,6 @@ void dispatch_gather_qmm(
       params.aux_size = checked_u32(gs_d->offset() / 4, tag, out);
     }
     params.shape[2] = checked_u32(scales_d.offset() / 4, tag, out);
-    params.in_strides[0] = checked_u32(lhs_d.offset() / 4, tag, out);
-    params.out_strides[0] = checked_u32(rhs_d.offset() / 4, tag, out);
     std::array<omarchy::ComputeBinding, 7> fp_tile_bindings{
         binding(x_d),
         binding(scales_d),

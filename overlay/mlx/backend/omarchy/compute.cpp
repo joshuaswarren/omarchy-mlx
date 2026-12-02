@@ -947,6 +947,7 @@
 #include "qmm_coopmat16_xe.h"
 #include "qmm_coopmat16_bf16.h"
 #include "gather_qmm_tile_fp_coopmat16_bf16.h"
+#include "gather_qmm_tile_affine_coopmat16_bf16.h"
 #include "qmm_prefill_fp_coopmat16_nax_bf16.h"
 #include "gather_mm_tile_coopmat16_bf16.h"
 #include "gated_delta_prefill_coopmat16_nax_bf16.h"
@@ -2516,6 +2517,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gather_qmm_tile_fp_coopmat16_bf16,
           gather_qmm_tile_fp_coopmat16_bf16_size};
+    case ComputeKernel::GatherQmmTileAffineCoopmat16BF16:
+      return {
+          gather_qmm_tile_affine_coopmat16_bf16,
+          gather_qmm_tile_affine_coopmat16_bf16_size};
     case ComputeKernel::QmmPrefillFpCoopmat16NaxBF16:
       return {
           qmm_prefill_fp_coopmat16_nax_bf16,
@@ -2560,6 +2565,7 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::SdpaCausalFlashCoopmat16BF16:
     case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16:
     case ComputeKernel::GatherQmmTileFpCoopmat16BF16:
+    case ComputeKernel::GatherQmmTileAffineCoopmat16BF16:
     case ComputeKernel::QmmPrefillFpCoopmat16NaxBF16:
     case ComputeKernel::GatherMmTileCoopmat16BF16:
     case ComputeKernel::GatedDeltaPrefillCoopmat16NaxBF16:
@@ -3331,6 +3337,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmFpWordBF16:
     case ComputeKernel::GatherQmmFp4WordBF16:
     case ComputeKernel::GatherQmmTileFpCoopmat16BF16:
+    case ComputeKernel::GatherQmmTileAffineCoopmat16BF16:
     case ComputeKernel::QmmPrefillFpCoopmat16NaxBF16:
     case ComputeKernel::GatherMmTileCoopmat16BF16:
     case ComputeKernel::QmmPrefillCoopmat16NaxBF16:
