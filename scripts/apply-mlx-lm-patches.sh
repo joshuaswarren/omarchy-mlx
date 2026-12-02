@@ -96,6 +96,7 @@ SERIES_PATCHES=(
   mlx-lm-inkling2-mtp.patch
   mlx-lm-inkling2-q8kv.patch
   mlx-lm-inkling2-q8kv-routing.patch
+  mlx-lm-inkling2-q8kv-multitoken.patch
 )
 series_already_applied() {
   local name="$1" other i=0 j
@@ -446,6 +447,12 @@ apply mlx-lm-inkling2-q8kv.patch
 # raised AttributeError. The route projects relative_states itself when the
 # fused op left it unset.
 apply mlx-lm-inkling2-q8kv-routing.patch
+# Q8 multi-token fix (follows mlx-lm-inkling2-loop.patch): the multi-token
+# in-place cache write shortcut read cache.keys.shape on
+# RotatingQuantizedKVCache's packed tuple, so a multi-token call on a q8
+# rotating cache raised AttributeError. The shortcut now requires array keys;
+# quantized caches go through update_and_fetch.
+apply mlx-lm-inkling2-q8kv-multitoken.patch
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
 # requested adapter per request without reloading base weights, and restore the

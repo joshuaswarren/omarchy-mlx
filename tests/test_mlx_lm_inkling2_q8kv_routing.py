@@ -112,3 +112,21 @@ def test_q8_decode_matches_with_and_without_fused_rel_mask_op(site):
     rel-logits mask op's presence (which leaves position_bias unset) does not change the result."""
     _run(DECODE, site)
 
+
+MULTI = CODE + r"""
+step = inputs(4)
+ref = attend(bf16_cache(history), step)
+cache = bf16_cache(history).to_quantized(group_size=64, bits=8)
+set_ops(True, False)
+out = attend(cache, step)
+assert isinstance(cache.keys, tuple) and cache.offset == 12, (type(cache.keys), cache.offset)
+err = mx.abs(out.astype(mx.float32) - ref.astype(mx.float32)).max().item()
+assert err < 0.02, err
+"""
+
+
+def test_multi_token_call_on_q8_rotating_cache(site):
+    """A 4-token call (second prefill chunk, MTP verify) on a q8 rotating cache keeps it
+    quantized and matches the bf16 cache within 8-bit KV error."""
+    _run(MULTI, site)
+
