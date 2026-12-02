@@ -2718,5 +2718,64 @@ class TestHistogramFamily(unittest.TestCase):
         self.assertTrue(torch.allclose(got, ref, atol=1e-6), (got, ref))
 
 
+    def test_complex_elementwise_parity(self):
+        """PT-AL-n: complex elementwise family — real/imag/conj/
+        conj_physical/angle/polar/view_as_real/view_as_complex — parity
+        vs torch, including the non-complex edge cases (real identity,
+        imag deferral, angle 0/pi, view_as_complex shape gate)."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(7)
+        c = torch.tensor([1. + 2j, -3. - 4j, 0.5 - 0.25j, -2. + 0j])
+        mc = mx.array(c.numpy())
+
+        def got(name, *args):
+            return ATEN_TABLE[name](*args)
+
+        to_t = lambda a: torch.from_numpy(np.array(a))
+        # real/imag/conj on complex
+        for name, fn in (("real", torch.real), ("imag", torch.imag),
+                         ("conj", torch.conj),
+                         ("conj_physical", torch.conj_physical)):
+            self.assertTrue(torch.equal(to_t(got(name, mc)), fn(c)), name)
+        # real is identity on non-complex input
+        x = torch.randn(5)
+        mxv = mx.array(x.numpy())
+        self.assertTrue(torch.equal(to_t(got("real", mxv)), x))
+        # imag defers on non-complex input (torch errors)
+        self.assertRaises(NotImplementedError, got, "imag", mxv)
+        # angle: complex input and the real 0/pi form
+        self.assertTrue(torch.allclose(to_t(got("angle", mc)),
+                                       torch.angle(c), atol=1e-6))
+        xr = torch.tensor([1.5, -2., 0.])
+        self.assertTrue(torch.allclose(
+            to_t(got("angle", mx.array(xr.numpy()))), torch.angle(xr)))
+        # polar round-trips through view_as_real
+        ab = torch.tensor([1., 2., 0.5])
+        th = torch.tensor([0., 1.5708, -3.0])
+        p = got("polar", mx.array(ab.numpy()), mx.array(th.numpy()))
+        pr = torch.polar(ab, th)
+        self.assertTrue(torch.allclose(to_t(p), pr, atol=1e-5), (p, pr))
+        # view_as_real / view_as_complex round-trip
+        vr = got("view_as_real", mc)
+        self.assertTrue(torch.equal(to_t(vr), torch.view_as_real(c)))
+        vc = got("view_as_complex", vr)
+        self.assertTrue(torch.equal(to_t(vc), torch.view_as_complex(
+            torch.view_as_real(c))))
+        vc2 = got("view_as_complex",
+                  mx.array(torch.tensor([[1., 2.], [3., 4.]]).numpy()))
+        self.assertTrue(torch.equal(to_t(vc2), torch.view_as_complex(
+            torch.tensor([[1., 2.], [3., 4.]]))))
+        # view_as_complex defers when last dim is not 2
+        self.assertRaises(NotImplementedError, got, "view_as_complex",
+                          mx.array(np.ones((2, 3), dtype=np.float32)))
+        # view_as_real defers on real input
+        self.assertRaises(NotImplementedError, got, "view_as_real", mxv)
+
+
 if __name__ == "__main__":
     unittest.main()

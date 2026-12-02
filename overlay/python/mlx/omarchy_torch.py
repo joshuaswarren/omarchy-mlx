@@ -2515,6 +2515,64 @@ def _meshgrid(tensors, indexing="ij"):
     if indexing not in ("ij", "xy"):
         _raise("aten.meshgrid indexing")
     return tuple(mx.meshgrid(*[_mx(t) for t in tensors], indexing=indexing))
+def _real(a):
+    # torch.real is identity on non-complex input; only complex64 exists
+    # in this build.
+    a = _mx(a)
+    return mx.real(a) if a.dtype == mx.complex64 else a
+
+
+def _imag(a):
+    # torch.imag errors on non-complex dtypes — defer, don't invent zeros.
+    a = _mx(a)
+    if a.dtype != mx.complex64:
+        return _raise("aten.imag on non-complex input")
+    return mx.imag(a)
+
+
+def _conj(a):
+    a = _mx(a)
+    return mx.conj(a) if a.dtype == mx.complex64 else a
+
+
+def _angle(a):
+    # torch.angle on real input is elementwise atan2(0, x): 0 for x >= 0,
+    # pi for x < 0.
+    a = _mx(a)
+    if a.dtype == mx.complex64:
+        return mx.atan2(mx.imag(a), mx.real(a))
+    return mx.atan2(mx.zeros_like(a), a)
+
+
+def _polar(abs_, angle):
+    # torch.polar: abs*(cos(angle) + i*sin(angle)); f64 -> complex128 is
+    # unavailable in this build, so only float16/bfloat16/float32 lower.
+    a_, g_ = _mx(abs_), _mx(angle)
+    if a_.dtype not in (mx.float32, mx.float16, mx.bfloat16):
+        return _raise(f"polar dtype {a_.dtype}")
+    re = (a_ * mx.cos(g_)).astype(mx.float32)
+    im = (a_ * mx.sin(g_)).astype(mx.float32)
+    c = mx.view(mx.stack([re, im], axis=-1), mx.complex64)
+    return c.reshape(re.shape)
+
+
+def _view_as_real(a):
+    a = _mx(a)
+    if a.dtype != mx.complex64:
+        return _raise("view_as_real on non-complex input")
+    return mx.view(a, mx.float32).reshape(a.shape + (2,))
+
+
+def _view_as_complex(a):
+    # torch.view_as_complex requires a float tensor whose last dim is 2;
+    # f64 -> complex128 is unavailable in this build.
+    a = _mx(a)
+    if a.dtype != mx.float32 or a.ndim < 1 or a.shape[-1] != 2:
+        return _raise("view_as_complex: needs float32 with last dim 2")
+    # mx.view shrinks the last axis by the byte ratio (leaving a unit
+    # axis); torch removes it.
+    return mx.view(a, mx.complex64).reshape(a.shape[:-1])
+
 
 _FUNC_SPECS = {
     # distance functions + meshgrid, PT-AL-s
@@ -2572,6 +2630,18 @@ _FUNC_SPECS = {
     # PT-AU-c: 2-D transforms (vision, spectrogram models)
     "fft_fft2": lambda a, s=None, dim=(-2, -1), norm=None: mx.fft.fft2(_mx(a), s, axes=dim, norm=norm or "backward"),
     "fft_ifft2": lambda a, s=None, dim=(-2, -1), norm=None: mx.fft.ifft2(_mx(a), s, axes=dim, norm=norm or "backward"),
+    # complex elementwise family (PT-AL-n): torch.real is identity on
+    # non-complex input, torch.imag errors, torch.angle is atan2 with a
+    # 0/pi form on reals, view_as_complex needs last-dim-2 float32
+    # (f64->complex128 is unavailable in this build and defers).
+    "real": _real,
+    "imag": _imag,
+    "conj": _conj,
+    "conj_physical": _conj,
+    "angle": _angle,
+    "polar": _polar,
+    "view_as_real": _view_as_real,
+    "view_as_complex": _view_as_complex,
     "select": lambda a, dim, i: _slice(a, dim, i % a.shape[dim % a.ndim], i % a.shape[dim % a.ndim] + 1, 1)[tuple(0 if d == dim % a.ndim else slice(None) for d in range(a.ndim))],
     "slice": _slice, "narrow": lambda a, dim, s, n: _slice(a, dim, s, s + n, 1),
     "mean": _mean, "sum": _sum,
