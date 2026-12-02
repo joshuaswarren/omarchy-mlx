@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <limits>
 #include <string>
@@ -1335,6 +1336,16 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
       caps.max_compute_work_group_invocations >= 256u &&
       caps.max_compute_work_group_size[0] >= 256u &&
       caps.max_compute_shared_memory_size >= 4096u;
+  const char* convres_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+  const bool convres_split =
+      !(convres_env != nullptr && std::strcmp(convres_env, "0") == 0) &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      dev.compute().binding_limit() >= 8u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      caps.max_compute_shared_memory_size >= 64u;
 
   uint32_t seed = 20261202u;
   auto next_val = [&](float amp = 1.2f) -> float {
@@ -1723,7 +1734,18 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
       CHECK(max_diff(fused[0], ref[0]) < 1e-2);
       CHECK(max_diff(fused[1], ref[1]) < 1e-2);
       CHECK(max_diff(fused[2], ref[2]) == 0.0);
-      if (fused_ready && dev.compute().binding_limit() >= 7u) CHECK(dc == 1u);
+      if (fused_ready && dev.compute().binding_limit() >= 7u) {
+        CHECK(dc == (convres_split ? 2u : 1u));
+      }
+    }
+    if (convres_split && dev.compute().binding_limit() >= 7u) {
+      setenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT", "0", 1);
+      const uint64_t d0 = dispatches();
+      auto nosplit = fast::inkling_post_attn_conv_norm(st, x, w, br, inv_scale, 1e-6f, true, stream);
+      eval(nosplit);
+      omarchy::get_command_encoder(stream).synchronize();
+      unsetenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+      CHECK(dispatches() - d0 == 1u);
     }
   }
 
@@ -1749,7 +1771,19 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
     CHECK(max_diff(fused[0], ref[0]) < 2e-2);
     CHECK(max_diff(fused[1], ref[1]) == 0.0);
     CHECK(max_diff(fused[2], ref[2]) < 2e-2);
-    if (fused_ready && dev.compute().binding_limit() >= 7u) CHECK(dc == 1u);
+    if (fused_ready && dev.compute().binding_limit() >= 7u) {
+      CHECK(dc == (convres_split ? 2u : 1u));
+    }
+    if (convres_split && dev.compute().binding_limit() >= 7u) {
+      setenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT", "0", 1);
+      const uint64_t d1 = dispatches();
+      auto nosplit = fast::inkling_post_mlp_conv_res(st, x, w, res, inv_scale, 1e-6f, stream);
+      eval(nosplit);
+      omarchy::get_command_encoder(stream).synchronize();
+      unsetenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+      CHECK(dispatches() - d1 == 1u);
+      CHECK(max_diff(nosplit[2], ref[2]) < 2e-2);
+    }
   }
 
   // 16. inkling_rel_logits_mask (L=1 full + rotating sliding + L=4 verify)
@@ -1902,6 +1936,16 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
       caps.max_compute_work_group_size[0] >= 1024u &&
       caps.max_compute_shared_memory_size >= 16640u &&
       (caps.subgroup_operations & kMsFeatures) == kMsFeatures;
+  const char* convres_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+  const bool convres_split =
+      !(convres_env != nullptr && std::strcmp(convres_env, "0") == 0) &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      dev.compute().binding_limit() >= 8u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      caps.max_compute_shared_memory_size >= 64u;
 
   uint32_t seed = 20261209u;
   auto next_val = [&](float amp = 1.1f) -> float {
@@ -2116,7 +2160,7 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
       CHECK(max_diff(pa_f[0], pa_ref[0]) < 2e-2);
       CHECK(max_diff(pa_f[1], pa_ref[1]) < 2e-2);
       CHECK(max_diff(pa_f[2], pa_ref[2]) == 0.0);
-      if (fused_ready) CHECK(dc_pa == 1u);
+      if (fused_ready) CHECK(dc_pa == (convres_split ? 2u : 1u));
     }
 
     // post_mlp_conv_res L=4
@@ -2133,7 +2177,7 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
     CHECK(max_diff(pm_f[0], pm_ref[0]) < 3e-2);
     CHECK(max_diff(pm_f[1], pm_ref[1]) == 0.0);
     CHECK(max_diff(pm_f[2], pm_ref[2]) < 3e-2);
-    if (fused_ready) CHECK(dc_pm == 1u);
+    if (fused_ready) CHECK(dc_pm == (convres_split ? 2u : 1u));
   }
 
   // 5. depth_attention_norm (Q=1 shared & Q=3 per-query, bf16 & f32 weight)
