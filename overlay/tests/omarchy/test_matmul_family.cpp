@@ -8745,18 +8745,18 @@ TEST_CASE("gather_qmm_tile_fp handles sorted nvfp4, mxfp4, and mxfp8 prefill acc
   }
 }
 
-TEST_CASE("gather_qmm_tile_fp_coopmat16_default_part gates to G17C only") {
+TEST_CASE("gather_qmm_tile_coopmat16_default_part gates to G17C only") {
   unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
-  CHECK_FALSE(omarchy::gather_qmm_tile_fp_coopmat16_default_part("Apple M1 Max (G13C C0)"));
-  CHECK_FALSE(omarchy::gather_qmm_tile_fp_coopmat16_default_part("Apple M1 (G13G B1)"));
-  CHECK_FALSE(omarchy::gather_qmm_tile_fp_coopmat16_default_part("Apple M2 Max (G14C C0)"));
-  CHECK_FALSE(omarchy::gather_qmm_tile_fp_coopmat16_default_part("Apple M5 (G18G A0)"));
-  CHECK_FALSE(omarchy::gather_qmm_tile_fp_coopmat16_default_part("llvmpipe (LLVM 19.1.7, 128 bits)"));
-  CHECK(omarchy::gather_qmm_tile_fp_coopmat16_default_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M1 Max (G13C C0)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M1 (G13G B1)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M2 Max (G14C C0)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M5 (G18G A0)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_coopmat16_default_part("llvmpipe (LLVM 19.1.7, 128 bits)"));
+  CHECK(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M5 Max (G17C B1)"));
   setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16", "1", 1);
-  CHECK(omarchy::gather_qmm_tile_fp_coopmat16_default_part("Apple M1 Max (G13C C0)"));
+  CHECK(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M1 Max (G13C C0)"));
   setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16", "0", 1);
-  CHECK_FALSE(omarchy::gather_qmm_tile_fp_coopmat16_default_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M5 Max (G17C B1)"));
   unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
 }
 
@@ -8873,7 +8873,7 @@ TEST_CASE("gather_qmm_tile_fp_coopmat16 handles sorted nvfp4, mxfp4, and mxfp8 p
       CHECK(coop.second != coop_kernel);
     }
     const bool expect_default_coop =
-        omarchy::gather_qmm_tile_fp_coopmat16_default_part(caps.device_name) &&
+        omarchy::gather_qmm_tile_coopmat16_default_part(caps.device_name) &&
         rows >= 64 && rows >= 8 * experts;
     CHECK_EQ(def.second == coop_kernel, expect_default_coop);
 
@@ -8898,6 +8898,220 @@ TEST_CASE("gather_qmm_tile_fp_coopmat16 handles sorted nvfp4, mxfp4, and mxfp8 p
   run_coop_case({24, 12, 20, 8}, 128, 128, "mxfp8", 32, 8, false, 0.015);
   // Decode-scale (< 16 rows even when forced, and < 64 default) stays off coopmat16.
   run_coop_case({1, 1, 1, 1, 1, 1, 1, 1}, 128, 128, "nvfp4", 16, 4, true, 0.015);
+}
+
+namespace {
+
+float round_to_bf16(float value) {
+  uint32_t u = 0;
+  std::memcpy(&u, &value, sizeof(u));
+  u = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+  std::memcpy(&value, &u, sizeof(u));
+  return value;
+}
+
+// A sorted (or not) 5-bit affine MoE case plus its host-decoded weights:
+// w_f32[e][col][kk] = scale * q + bias in f32, the value both the scalar
+// kernel and the coopmat16 tile compute before their own rounding.
+struct Affine5Case {
+  array x;
+  std::vector<array> parts;
+  array rhs;
+  std::vector<float> x_h;
+  std::vector<float> w_f32;
+  std::vector<uint32_t> rhs_h;
+  int rows;
+  int experts;
+  int n;
+  int k;
+};
+
+Affine5Case make_affine5_case(
+    const Stream& stream,
+    const std::vector<int>& run_lengths,
+    int n,
+    int k,
+    int group_size,
+    bool interleave) {
+  int experts = static_cast<int>(run_lengths.size());
+  std::vector<uint32_t> rhs_h;
+  for (int e = 0; e < experts; ++e) {
+    for (int i = 0; i < run_lengths[e]; ++i) {
+      rhs_h.push_back(static_cast<uint32_t>(e));
+    }
+  }
+  if (interleave) {
+    std::reverse(rhs_h.begin(), rhs_h.end());
+  }
+  int rows = static_cast<int>(rhs_h.size());
+  std::vector<float> x_f(static_cast<size_t>(rows) * k);
+  for (size_t i = 0; i < x_f.size(); ++i) {
+    x_f[i] = static_cast<float>((static_cast<int>((i * 29 + 7) % 19) - 9)) * 0.08f;
+  }
+  std::vector<float> w_h(static_cast<size_t>(experts) * n * k);
+  for (size_t i = 0; i < w_h.size(); ++i) {
+    w_h[i] = static_cast<float>((static_cast<int>((i * 37 + 13) % 23) - 11)) * 0.07f;
+  }
+  array x = astype(array(x_f.data(), Shape{rows, 1, k}, float32), bfloat16, stream);
+  array w_bf = astype(array(w_h.data(), Shape{experts, n, k}, float32), bfloat16, stream);
+  auto parts = quantize(w_bf, group_size, 5, "affine", std::nullopt, stream);
+  REQUIRE_EQ(parts.size(), 3u);
+  REQUIRE_EQ(parts[1].dtype(), bfloat16);
+  array rhs(rhs_h.data(), Shape{rows}, uint32);
+  eval({x, parts[0], parts[1], parts[2], rhs});
+  omarchy::get_command_encoder(stream).synchronize();
+
+  std::vector<float> scales_h = readback_f32(stream, parts[1]);
+  std::vector<float> biases_h = readback_f32(stream, parts[2]);
+  const uint32_t* words = parts[0].data<uint32_t>();
+  const size_t words_per_row = static_cast<size_t>(k) * 5 / 32;
+  const size_t groups_per_row = static_cast<size_t>(k / group_size);
+  std::vector<float> w_f32(static_cast<size_t>(experts) * n * k);
+  for (size_t row = 0; row < static_cast<size_t>(experts) * n; ++row) {
+    const uint32_t* w_row = words + row * words_per_row;
+    for (int kk = 0; kk < k; ++kk) {
+      uint32_t bit = static_cast<uint32_t>(kk) * 5u;
+      uint32_t shift = bit & 31u;
+      uint32_t q = w_row[bit >> 5u] >> shift;
+      if (shift > 27u) {
+        q |= w_row[(bit >> 5u) + 1u] << (32u - shift);
+      }
+      size_t g = row * groups_per_row + static_cast<size_t>(kk / group_size);
+      w_f32[row * k + kk] = scales_h[g] * static_cast<float>(q & 31u) + biases_h[g];
+    }
+  }
+  return Affine5Case{
+      x, parts, rhs, readback_f32(stream, x), std::move(w_f32), std::move(rhs_h),
+      rows, experts, n, k};
+}
+
+std::pair<std::vector<float>, int64_t> run_affine5_gather(
+    const Stream& stream,
+    const Affine5Case& c,
+    int group_size,
+    bool sorted,
+    const char* coop_flag) {
+  if (coop_flag) {
+    setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16", coop_flag, 1);
+  } else {
+    unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
+  }
+  array out = gather_qmm(
+      c.x,
+      c.parts[0],
+      c.parts[1],
+      c.parts[2],
+      std::nullopt,
+      c.rhs,
+      /*transpose=*/true,
+      group_size,
+      5,
+      "affine",
+      std::nullopt,
+      sorted,
+      stream);
+  REQUIRE(evaluation_error(out).empty());
+  int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+  unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
+  return {readback_f32(stream, out), kernel};
+}
+
+} // namespace
+
+TEST_CASE("gather_qmm affine 5-bit matches a host reference on the scalar route") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  auto check = [&](std::vector<int> runs, int group_size, bool sorted) {
+    Affine5Case c = make_affine5_case(stream, runs, 128, 256, group_size, !sorted);
+    auto got = run_affine5_gather(stream, c, group_size, sorted, "0");
+    CHECK(got.second !=
+          static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmTileAffineCoopmat16BF16));
+    std::vector<float> expected(static_cast<size_t>(c.rows) * c.n);
+    for (int r = 0; r < c.rows; ++r) {
+      const float* w_e = c.w_f32.data() + static_cast<size_t>(c.rhs_h[r]) * c.n * c.k;
+      for (int col = 0; col < c.n; ++col) {
+        double acc = 0.0;
+        for (int kk = 0; kk < c.k; ++kk) {
+          acc += static_cast<double>(c.x_h[static_cast<size_t>(r) * c.k + kk]) *
+              w_e[static_cast<size_t>(col) * c.k + kk];
+        }
+        expected[static_cast<size_t>(r) * c.n + col] = static_cast<float>(acc);
+      }
+    }
+    expect_close_tol(got.first, expected, 0.03, 0.01);
+  };
+  check({50, 0, 31, 33}, 64, true);
+  check({24, 12, 20, 8}, 32, true);
+  check({24, 12, 20, 8}, 128, true);
+  // Decode shape: one row per expert, unsorted.
+  check({1, 1, 1, 1, 1, 1, 1, 1}, 64, false);
+}
+
+TEST_CASE("gather_qmm_tile_affine_coopmat16 5-bit equals the bf16 gather_mm tile bit for bit") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr uint32_t kCoopSharedBytes =
+      (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u + 64u * 4u;
+  if (!caps.storage_buffer_16bit_access ||
+      !caps.cooperative_matrix_bf16 ||
+      !omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::qmm_prefill_coopmat16_bf16_shape()) ||
+      !(caps.subgroup_size == 32u ||
+        caps.subgroup_size_32_admitted_max_wg >= 128u) ||
+      caps.max_compute_shared_memory_size < kCoopSharedBytes ||
+      omarchy::device(0).compute().binding_limit() < 7) {
+    return;
+  }
+  const int64_t coop_kernel =
+      static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmTileAffineCoopmat16BF16);
+  auto check = [&](std::vector<int> runs, int group_size) {
+    Affine5Case c = make_affine5_case(stream, runs, 128, 256, group_size, false);
+    auto coop = run_affine5_gather(stream, c, group_size, true, "1");
+    auto stock = run_affine5_gather(stream, c, group_size, true, "0");
+    auto def = run_affine5_gather(stream, c, group_size, true, nullptr);
+    REQUIRE_EQ(coop.second, coop_kernel);
+    CHECK(stock.second != coop_kernel);
+    CHECK_EQ(
+        def.second == coop_kernel,
+        omarchy::gather_qmm_tile_coopmat16_default_part(caps.device_name) &&
+            c.rows >= 64 && c.rows >= 8 * c.experts);
+
+    // The tile rounds each dequantized weight to bf16 before the MMA, so the
+    // same bf16 weights through the bf16 gather_mm tile (same 16x16x16 MMA
+    // order over K) must give the identical output bits.
+    std::vector<float> w_bf16(c.w_f32.size());
+    std::transform(c.w_f32.begin(), c.w_f32.end(), w_bf16.begin(), round_to_bf16);
+    array w_deq = astype(
+        array(w_bf16.data(), Shape{c.experts, c.n, c.k}, float32), bfloat16, stream);
+    setenv("MLX_OMARCHY_GATHER_MM_COOPMAT16", "1", 1);
+    array mm = gather_mm(c.x, swapaxes(w_deq, -1, -2, stream), std::nullopt, c.rhs, true, stream);
+    REQUIRE(evaluation_error(mm).empty());
+    int64_t mm_kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+    unsetenv("MLX_OMARCHY_GATHER_MM_COOPMAT16");
+    REQUIRE_EQ(mm_kernel, static_cast<int64_t>(omarchy::ComputeKernel::GatherMmTileCoopmat16BF16));
+    CHECK(bits_identical(coop.first, readback_f32(stream, mm)));
+
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < coop.first.size(); ++i) {
+      double d = static_cast<double>(coop.first[i]) - static_cast<double>(stock.first[i]);
+      num += d * d;
+      den += static_cast<double>(stock.first[i]) * stock.first[i];
+    }
+    double err = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    CHECK_MESSAGE(err <= 0.015, "affine5 coopmat16 g" << group_size << " rel_l2=" << err);
+  };
+  // Long and partial runs, an empty expert, and every group size.
+  check({50, 0, 31, 33, 64, 22}, 64);
+  check({24, 12, 20, 8}, 32);
+  check({24, 12, 20, 8}, 128);
+  // Short runs (<= 16 rows per expert) sharing one 64-row tile.
+  check({4, 4, 4, 4, 4, 4, 4, 4, 15, 17}, 64);
 }
 
 TEST_CASE("qmm_prefill_fp_nax_bf16_default_part gates to G17C only") {
