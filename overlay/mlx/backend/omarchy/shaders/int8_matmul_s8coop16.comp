@@ -8,14 +8,15 @@
 //
 // Workgroup: 128 threads (4 subgroups of 32), owning a 64x64 output tile;
 // each subgroup owns a 32x32 quarter as 2x2 16x16 int32 accumulators.
-// Global X and W are staged as coalesced uint32 words directly into shared
-// uint arrays As_u/Bs_u (zero bitfieldExtract, zero byte stores, zero
-// storageBuffer8BitAccess). Per-subgroup Drain[sg * 256] uses subgroup-scope
-// barriers only, and cross-group totals live in per-lane registers (zero
-// Total[64*64] shared array), keeping shared memory at 12 KiB (< 16 KiB) for
-// multi-workgroup occupancy per core. When groups == 1 (per-token group == K),
-// the entire K loop accumulates in NAX int32 registers with a single final
-// drain straight to out_bf16. Bit-for-bit identical to Int8MatmulNaiveOp.
+// Global X and W are read as coalesced uint32 words (4 signed int8 bytes per
+// word, requiring no storageBuffer8BitAccess) and staged into shared int8_t
+// tiles [64, 64] and [64, 64] (matching coopmat<int8_t> element type for
+// Borealis/Honeykrisp lowering). Cross-group totals live in per-lane registers
+// (zero Total[64*64] shared array), keeping shared memory at 12 KiB (< 16 KiB)
+// for multi-workgroup occupancy per core. When groups == 1 (per-token
+// group == K <= 131072), the entire K loop accumulates in NAX int32 registers
+// with a single final drain straight to out_bf16. Bit-for-bit identical to
+// Int8MatmulNaiveOp.
 
 #version 460
 #extension GL_KHR_cooperative_matrix : require
@@ -77,9 +78,9 @@ const uint TK = 64u;
 const uint TK4 = 16u;
 const uint MAT = 16u;
 
-shared uint As_u[TM * TK4];        // 4096 B
-shared uint Bs_u[TN * TK4];        // 4096 B
-shared int32_t Drain[4u * 256u];   // 4096 B (Total = 12288 B)
+shared int8_t As[TM * TK];         // 4096 B
+shared int8_t Bs[TN * TK];         // 4096 B
+shared int32_t Drain[4u * 256u];   // 4096 B (Total = 12288 B < 16 KiB)
 
 uint16_t bf16_store(float value) {
   uint bits = floatBitsToUint(value);
@@ -136,27 +137,37 @@ void main() {
             uint r = idx >> 4u;
             uint k4 = idx & 15u;
             uint gm = wg_row + r;
-            As_u[idx] = (gm < rows) ? in_x.words[x_word_base + gm * k4_total + kb4 + k4] : 0u;
+            uint wu = (gm < rows) ? in_x.words[x_word_base + gm * k4_total + kb4 + k4] : 0u;
+            uint base = (r << 6u) + (k4 << 2u);
+            As[base + 0u] = int8_t(wu & 0xffu);
+            As[base + 1u] = int8_t((wu >> 8u) & 0xffu);
+            As[base + 2u] = int8_t((wu >> 16u) & 0xffu);
+            As[base + 3u] = int8_t(wu >> 24u);
           }
           for (uint idx = tid; idx < TN * TK4; idx += 128u) {
             uint c = idx >> 4u;
             uint k4 = idx & 15u;
             uint gn = wg_col + c;
-            Bs_u[idx] = (gn < n) ? in_w.words[w_word_base + gn * k4_total + kb4 + k4] : 0u;
+            uint wu = (gn < n) ? in_w.words[w_word_base + gn * k4_total + kb4 + k4] : 0u;
+            uint base = (c << 6u) + (k4 << 2u);
+            Bs[base + 0u] = int8_t(wu & 0xffu);
+            Bs[base + 1u] = int8_t((wu >> 8u) & 0xffu);
+            Bs[base + 2u] = int8_t((wu >> 16u) & 0xffu);
+            Bs[base + 3u] = int8_t(wu >> 24u);
           }
           controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
                          gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
-          for (uint kk4 = 0u; kk4 < TK4; kk4 += 4u) {
+          for (uint kk = 0u; kk < TK; kk += MAT) {
             coopmat<int8_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> mA[2];
             for (uint i = 0u; i < 2u; ++i) {
               uint r0 = sr * 32u + i * MAT;
-              coopMatLoad(mA[i], As_u, r0 * TK4 + kk4, TK4, gl_CooperativeMatrixLayoutRowMajor);
+              coopMatLoad(mA[i], As, r0 * TK + kk, TK, gl_CooperativeMatrixLayoutRowMajor);
             }
             for (uint j = 0u; j < 2u; ++j) {
               uint c0 = sc * 32u + j * MAT;
               coopmat<int8_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> mB;
-              coopMatLoad(mB, Bs_u, c0 * TK4 + kk4, TK4, gl_CooperativeMatrixLayoutColumnMajor);
+              coopMatLoad(mB, Bs, c0 * TK + kk, TK, gl_CooperativeMatrixLayoutColumnMajor);
               for (uint i = 0u; i < 2u; ++i) {
                 acc[i][j] = coopMatMulAdd(mA[i], mB, acc[i][j]);
               }
@@ -174,7 +185,7 @@ void main() {
           for (uint i = 0u; i < 2u; ++i) {
             const uint gr0 = wg_row + sr * 32u + i * MAT;
             coopMatStore(acc[i][j], Drain, dbase, MAT, gl_CooperativeMatrixLayoutRowMajor);
-            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+            controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
                            gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
             if (col_ok) {
               for (uint s = 0u; s < 8u; ++s) {
@@ -186,13 +197,13 @@ void main() {
                 }
               }
             }
-            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+            controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
                            gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
           }
         }
       } else {
         // Multi-group path (e.g. group = 128): accumulate per-lane totals in
-        // registers with subgroup-private Drain barriers (zero Total[] smem).
+        // registers (zero Total[64*64] shared array, keeping smem at 12 KiB).
         float tot[2][2][8];
         for (uint i = 0u; i < 2u; ++i) {
           for (uint j = 0u; j < 2u; ++j) {
@@ -217,27 +228,37 @@ void main() {
               uint r = idx >> 4u;
               uint k4 = idx & 15u;
               uint gm = wg_row + r;
-              As_u[idx] = (gm < rows) ? in_x.words[x_word_base + gm * k4_total + kb4 + k4] : 0u;
+              uint wu = (gm < rows) ? in_x.words[x_word_base + gm * k4_total + kb4 + k4] : 0u;
+              uint base = (r << 6u) + (k4 << 2u);
+              As[base + 0u] = int8_t(wu & 0xffu);
+              As[base + 1u] = int8_t((wu >> 8u) & 0xffu);
+              As[base + 2u] = int8_t((wu >> 16u) & 0xffu);
+              As[base + 3u] = int8_t(wu >> 24u);
             }
             for (uint idx = tid; idx < TN * TK4; idx += 128u) {
               uint c = idx >> 4u;
               uint k4 = idx & 15u;
               uint gn = wg_col + c;
-              Bs_u[idx] = (gn < n) ? in_w.words[w_word_base + gn * k4_total + kb4 + k4] : 0u;
+              uint wu = (gn < n) ? in_w.words[w_word_base + gn * k4_total + kb4 + k4] : 0u;
+              uint base = (c << 6u) + (k4 << 2u);
+              Bs[base + 0u] = int8_t(wu & 0xffu);
+              Bs[base + 1u] = int8_t((wu >> 8u) & 0xffu);
+              Bs[base + 2u] = int8_t((wu >> 16u) & 0xffu);
+              Bs[base + 3u] = int8_t(wu >> 24u);
             }
             controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
                            gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
-            for (uint kk4 = 0u; kk4 < TK4; kk4 += 4u) {
+            for (uint kk = 0u; kk < TK; kk += MAT) {
               coopmat<int8_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> mA[2];
               for (uint i = 0u; i < 2u; ++i) {
                 uint r0 = sr * 32u + i * MAT;
-                coopMatLoad(mA[i], As_u, r0 * TK4 + kk4, TK4, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(mA[i], As, r0 * TK + kk, TK, gl_CooperativeMatrixLayoutRowMajor);
               }
               for (uint j = 0u; j < 2u; ++j) {
                 uint c0 = sc * 32u + j * MAT;
                 coopmat<int8_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> mB;
-                coopMatLoad(mB, Bs_u, c0 * TK4 + kk4, TK4, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(mB, Bs, c0 * TK + kk, TK, gl_CooperativeMatrixLayoutColumnMajor);
                 for (uint i = 0u; i < 2u; ++i) {
                   acc[i][j] = coopMatMulAdd(mA[i], mB, acc[i][j]);
                 }
@@ -256,13 +277,13 @@ void main() {
             }
             for (uint j = 0u; j < 2u; ++j) {
               coopMatStore(acc[i][j], Drain, dbase, MAT, gl_CooperativeMatrixLayoutRowMajor);
-              controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+              controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
                              gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
               for (uint s = 0u; s < 8u; ++s) {
                 uint e = lane + (s << 5u);
                 tot[i][j][s] += float(Drain[dbase + e]) * xs_row[s];
               }
-              controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+              controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
                              gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
             }
           }
