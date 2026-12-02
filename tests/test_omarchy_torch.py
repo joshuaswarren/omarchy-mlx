@@ -3289,6 +3289,10 @@ class TestHistogramFamily(unittest.TestCase):
         2/N-dim Hermitian variants composed via conj+norm-swap
         (hfftn = prod(s)*irfftn(conj)), fftfreq/rfftfreq — parity vs
         torch.fft including non-default norms and explicit s."""
+    def test_pad_ah_family_parity(self):
+        """PT-AL-ah: constant_pad_nd, reflection/replication pads and
+        their backwards — pad pairs are last-dim-first; backwards fold
+        the pad region onto edge/mirror input indices."""
         import mlx.core as mx
         import numpy as np
         import torch
@@ -3365,6 +3369,49 @@ class TestHistogramFamily(unittest.TestCase):
         # deferral: unknown norm
         with self.assertRaises(NotImplementedError):
             ATEN_TABLE["fft_hfft"](hm, None, -1, "weird")
+        def to_t(v):
+            return torch.from_numpy(np.array(v))
+
+        a = torch.randn(3)
+        got = to_t(ATEN_TABLE["constant_pad_nd"](mx.array(a.numpy()),
+                                                 [1, 2], 9.0))
+        ref = torch.ops.aten.constant_pad_nd.default(a, [1, 2], 9.0)
+        self.assertTrue(torch.allclose(got, ref), (got, ref))
+        # multi-dim constant pad, zero-length pad pairs included
+        b = torch.randn(2, 4, 5)
+        got = to_t(ATEN_TABLE["constant_pad_nd"](mx.array(b.numpy()),
+                                                 [0, 1, 2, 0, 1, 0], -3.0))
+        ref = torch.ops.aten.constant_pad_nd.default(b, [0, 1, 2, 0, 1, 0],
+                                                     -3.0)
+        self.assertTrue(torch.allclose(got, ref), (got, ref))
+
+        cases = (
+            ("reflection_pad1d", torch.randn(1, 5), [2, 2]),
+            ("reflection_pad2d", torch.randn(1, 1, 4, 5), [1, 2, 3, 2]),
+            ("reflection_pad3d", torch.randn(1, 1, 3, 4, 5),
+             [1, 2, 1, 1, 2, 1]),
+            ("replication_pad1d", torch.randn(1, 5), [2, 2]),
+            ("replication_pad2d", torch.randn(1, 1, 4, 5), [1, 2, 3, 2]),
+            ("replication_pad3d", torch.randn(1, 1, 3, 4, 5),
+             [1, 2, 1, 1, 2, 1]),
+        )
+        for name, x, pad in cases:
+            ref = getattr(torch.ops.aten, name).default(x, pad)
+            got = to_t(ATEN_TABLE[name](mx.array(x.numpy()), pad))
+            self.assertTrue(torch.allclose(got, ref, atol=1e-6),
+                            (name, got, ref))
+            # backward folds the pad region back to input coordinates
+            go = torch.randn(ref.shape)
+            ref_b = getattr(torch.ops.aten, name + "_backward").default(
+                go, x, pad)
+            got_b = to_t(ATEN_TABLE[name + "_backward"](
+                mx.array(go.numpy()), mx.array(x.numpy()), pad))
+            self.assertTrue(torch.allclose(got_b, ref_b, atol=1e-6),
+                            (name + "_backward", got_b, ref_b))
+        # reflection pad >= dim defers (torch errors)
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["reflection_pad1d"](mx.array(torch.randn(1, 5).numpy()),
+                                           [5, 0])
 
 
     def test_complex_elementwise_parity(self):
