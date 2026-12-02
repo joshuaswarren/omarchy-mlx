@@ -1603,10 +1603,12 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
     if (fused_ready) CHECK(dc == 1u);
   }
 
-  // 11. inkling_rms_norm_cast (weighted + unweighted)
-  {
-    array x = make_arr({1, 1, 2304}, float32);
-    array w = make_arr({2304}, bfloat16, 1.5f);
+  // 11. inkling_rms_norm_cast (weighted + unweighted). D=2304: chunk + tail;
+  //     600: tail only; 1900: some threads exactly on the chunk bound;
+  //     4000: above the shared-memory cap.
+  for (int D : {2304, 600, 1900, 4000}) {
+    array x = make_arr({1, 1, D}, float32);
+    array w = make_arr({D}, bfloat16, 1.5f);
     for (bool use_w : {false, true}) {
       std::optional<array> wo = use_w ? std::optional<array>(w) : std::nullopt;
       setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
