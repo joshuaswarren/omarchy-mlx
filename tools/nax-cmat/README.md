@@ -36,6 +36,10 @@ print SKIP with the reason, and sat=1 rows print the shared-proof NOTE —
 so the sweep output is a complete account of the advertised table.
 `./run-m5.sh sweep --list` classifies without running.
 
+After a batch, `./run-m5.sh receipt run.log` folds the captured log into
+the receipt's results section — a per-leg verdict table plus the `device:`
+provenance line, ready to paste under a receipts/ heading.
+
 Any leg can run K-chained over 4 tiles with a second argument
 (`./run-m5.sh i8 k4`): the same source compiled at `-DKT=4` loops four
 `coopMatMulAdd` accumulations (A row-major 16x64, B col-major

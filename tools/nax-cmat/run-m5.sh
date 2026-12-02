@@ -62,6 +62,9 @@ case "$step" in
    sweep)
       exec python3 sweep.py "${@:2}"
       ;;
+   receipt)
+      exec python3 mk-receipt.py "${2:-/dev/stdin}"
+      ;;
    i8|u8|u8u|s8u8|u8s8|bf16|f16|f32|f32x8|fp8|e5m2)
       kt=${2:-1}
       kt=${kt#k}
