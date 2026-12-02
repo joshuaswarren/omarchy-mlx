@@ -3361,7 +3361,10 @@ def _block_diag(tensors):
     # aten.block_diag: 1-D tensors lift to a single (1, n) row; the result
     # is every argument on the diagonal of a zeros canvas.
     parts = [_mx(t) for t in tensors]
-    parts = [mx.expand_dims(t, 0) if t.ndim == 1 else t for t in parts]
+    parts = [mx.reshape(t, (1, 1)) if t.ndim == 0
+             else mx.expand_dims(t, 0) if t.ndim == 1 else t for t in parts]
+    if any(t.ndim > 2 for t in parts):
+        _raise("block_diag dims")
     dt = parts[0].dtype
     for t in parts[1:]:
         dt = mx.result_type(dt, t.dtype)
@@ -3403,6 +3406,8 @@ def _repeat_interleave(a, repeats, dim=None, output_size=None):
             _raise("repeat_interleave negative")
         idx = np.repeat(np.arange(n), r)
     else:
+        if int(repeats) < 0:
+            _raise("repeat_interleave negative")
         idx = np.repeat(np.arange(n), int(repeats))
     return mx.take(a, mx.array(idx), axis=dim)
 

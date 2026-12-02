@@ -3435,6 +3435,13 @@ class TestHistogramFamily(unittest.TestCase):
         mi = mx.array(np.array([[1, 2], [3, 4]]))
         eq(got("block_diag", [mi, m]),
            torch.block_diag(torch.tensor([[1, 2], [3, 4]]), x))
+        # 0-dim lifts to (1, 1); >2-dim defers like aten
+        eq(got("block_diag", [mx.array(np.array(5.0))]),
+           torch.block_diag(torch.tensor(5.0)))
+        eq(got("block_diag", [mx.array(np.array(5.0)), m]),
+           torch.block_diag(torch.tensor(5.0), x))
+        self.assertRaises(Exception, got, "block_diag",
+                          [mx.array(np.ones((2, 2, 2)))])
 
         # channel_shuffle: group interleave over dim 1
         c = torch.arange(24).reshape(1, 8, 3, 1).float()
@@ -3449,6 +3456,11 @@ class TestHistogramFamily(unittest.TestCase):
            torch.repeat_interleave(x, torch.tensor([2, 1]), 0))
         eq(got("repeat_interleave", m, mx.array(np.array([3])), 0),
            torch.repeat_interleave(x, torch.tensor([3]), 0))
+        eq(got("repeat_interleave", m, 0), torch.repeat_interleave(x, 0))
+        # negative repeats error on both the int and tensor forms
+        self.assertRaises(Exception, got, "repeat_interleave", m, -1)
+        self.assertRaises(Exception, got, "repeat_interleave", m,
+                          mx.array(np.array([-1, 2])), 0)
 
         # select/slice copies
         eq(got("select_copy", m, 1, 2), torch.select(x, 1, 2))
