@@ -9,14 +9,3 @@
                  R = position_bias.shape[-1]
                  bias = mx.take(
                      position_bias[0, 0], mx.clip(distance, 0, R - 1), axis=-1
---- a/mlx_lm/models/inkling2/layers.py
-+++ b/mlx_lm/models/inkling2/layers.py
-@@ -443,7 +443,7 @@
-             if (
-                 L > 1
-                 and isinstance(cache, RotatingKVCache)
--                and cache.keys is not None
-+                and isinstance(cache.keys, mx.array)
-                 and cache.offset == cache._idx
-                 and cache._idx + L <= cache.max_size
-             ):
