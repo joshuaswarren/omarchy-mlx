@@ -4019,5 +4019,165 @@ class TestHistogramFamily(unittest.TestCase):
         hold("to_dense", xf)
         hold("alias_copy", xf)
 
+
+class TestBatchNormGroupNormFamily(unittest.TestCase):
+    """PT-AL-at: batch/group-norm backward and the internal BN spellings.
+
+    Eval formulas and the update-flag stat selection verified against aten;
+    cudnn/miopen are CUDA/ROCm-only upstream so their legs assert the
+    documented contract instead of an aten cross-check."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import mlx  # noqa: F401
+            import numpy  # noqa: F401
+            import torch  # noqa: F401
+        except ImportError as exc:
+            raise unittest.SkipTest(f"mlx/torch unavailable: {exc}")
+
+    def setUp(self):
+        import mlx.core as mx
+        import torch
+        self.mx, self.torch = mx, torch
+        from mlx.omarchy_torch import ATEN_TABLE
+        self.ATEN_TABLE = ATEN_TABLE
+        torch.manual_seed(0)
+
+    def to_t(self, v):
+        import numpy as np
+        return None if v is None else self.torch.from_numpy(np.array(v))
+
+    def hold(self, got, ref, atol=1e-5):
+        if ref is None:
+            self.assertIsNone(got)
+            return
+        g = self.to_t(got).to(ref.dtype)
+        self.assertTrue(self.torch.allclose(g, ref, atol=atol),
+                        (float((g - ref).abs().max()), ref.shape))
+
+    def test_bn_eval_spellings(self):
+        mx, torch, AT = self.mx, self.torch, self.ATEN_TABLE
+        x = torch.randn(2, 4, 3, 3, dtype=torch.float64)
+        w, b = torch.randn(4, dtype=torch.float64), torch.randn(4, dtype=torch.float64)
+        rm = torch.randn(4, dtype=torch.float64)
+        rv = torch.rand(4, dtype=torch.float64) + 0.5
+        xm, wm, bm = (mx.array(t.numpy()) for t in (x, w, b))
+        rmm, rvm = mx.array(rm.numpy()), mx.array(rv.numpy())
+        for name in ("_native_batch_norm_legit_no_training", "_batch_norm_no_update"):
+            ref = getattr(torch.ops.aten, name)(x, w, b, rm, rv, 0.1, 1e-5)
+            got = AT[name](xm, wm, bm, rmm, rvm, 0.1, 1e-5)
+            self.hold(got[0], ref[0])
+            self.assertEqual(len(got), len(ref))
+            for g_, r_ in zip(got[1:], ref[1:]):
+                self.assertEqual(tuple(g_.shape), tuple(r_.shape))
+        # eval-only: running stats required
+        with self.assertRaises(RuntimeError):
+            AT["_batch_norm_no_update"](xm, wm, bm, None, None, 0.1, 1e-5)
+
+    def test_batch_norm_backward(self):
+        mx, torch, AT = self.mx, self.torch, self.ATEN_TABLE
+        x = torch.randn(2, 4, 3, 3, dtype=torch.float64)
+        w = torch.randn(4, dtype=torch.float64)
+        g = torch.randn_like(x)
+        rm = torch.randn(4, dtype=torch.float64)
+        rv = torch.rand(4, dtype=torch.float64) + 0.5
+        xm, wm, gm = (mx.array(t.numpy()) for t in (x, w, g))
+        rmm, rvm = mx.array(rm.numpy()), mx.array(rv.numpy())
+        res = torch.empty(0, dtype=torch.float64)
+        sm = x.mean((0, 2, 3))
+        sv = (x.var((0, 2, 3), unbiased=False) + 1e-5).rsqrt()
+        # update=0 uses running stats and ignores save stats; update=1 uses save
+        for upd, s_, v_, tag in ((False, rm, rv, "eval"), (True, sm, sv, "train")):
+            ref = torch.ops.aten.batch_norm_backward(
+                g, x, w, rm, rv, s_, v_, upd, 1e-5, [True] * 3, res)
+            got = AT["batch_norm_backward"](
+                gm, xm, wm, rmm, rvm, mx.array(s_.numpy()), mx.array(v_.numpy()),
+                upd, 1e-5, [True] * 3, res)
+            for g_, r_ in zip(got, ref):
+                self.hold(g_, r_, atol=1e-4)
+        # masked-off grads come back as None
+        ref = torch.ops.aten.batch_norm_backward(
+            g, x, w, rm, rv, rm, rv, False, 1e-5, [True, False, True], res)
+        got = AT["batch_norm_backward"](
+            gm, xm, wm, rmm, rvm, rmm, rvm, False, 1e-5, [True, False, True], res)
+        self.assertIsNone(got[1])
+        self.assertIsNone(ref[1])
+        self.hold(got[0], ref[0], atol=1e-4)
+        self.hold(got[2], ref[2], atol=1e-4)
+
+    def test_native_group_norm_backward(self):
+        mx, torch, AT = self.mx, self.torch, self.ATEN_TABLE
+        x = torch.randn(2, 8, 3, 3, dtype=torch.float64)
+        w = torch.randn(8, dtype=torch.float64)
+        g = torch.randn_like(x)
+        _, mean, rstd = torch.native_group_norm(x, w, None, 2, 8, 9, 2, 1e-5)
+        for mask in ([True] * 3, [True, False, True], [False, True, False]):
+            ref = torch.ops.aten.native_group_norm_backward(
+                g, x, mean, rstd, w, 2, 8, 9, 2, mask)
+            got = AT["native_group_norm_backward"](
+                mx.array(g.numpy()), mx.array(x.numpy()), mx.array(mean.numpy()),
+                mx.array(rstd.numpy()), mx.array(w.numpy()), 2, 8, 9, 2, mask)
+            for g_, r_ in zip(got, ref):
+                self.hold(g_, r_, atol=1e-4)
+        # weight=None path
+        ref = torch.ops.aten.native_group_norm_backward(
+            g, x, mean, rstd, None, 2, 8, 9, 2, [True] * 3)
+        got = AT["native_group_norm_backward"](
+            mx.array(g.numpy()), mx.array(x.numpy()), mx.array(mean.numpy()),
+            mx.array(rstd.numpy()), None, 2, 8, 9, 2, [True] * 3)
+        for g_, r_ in zip(got, ref):
+            self.hold(g_, r_, atol=1e-4)
+
+    def test_vendor_batch_norm_contract(self):
+        mx, torch, AT = self.mx, self.torch, self.ATEN_TABLE
+        # cudnn_batch_norm -> 4-tuple; miopen -> 3-tuple. Upstream is
+        # CUDA/ROCm-only; legs assert the documented contract against the
+        # verified batch_norm_backward reference.
+        x = torch.randn(2, 4, 3, 3, dtype=torch.float64)
+        w, b = torch.randn(4, dtype=torch.float64), torch.randn(4, dtype=torch.float64)
+        rm = torch.randn(4, dtype=torch.float64)
+        rv = torch.rand(4, dtype=torch.float64) + 0.5
+        xm, wm, bm = (mx.array(t.numpy()) for t in (x, w, b))
+        rmm, rvm = mx.array(rm.numpy()), mx.array(rv.numpy())
+        exp = ((x - rm.view(1, -1, 1, 1)) * (rv.view(1, -1, 1, 1) + 1e-5).rsqrt()
+               * w.view(1, -1, 1, 1) + b.view(1, -1, 1, 1))
+        m4 = AT["cudnn_batch_norm"](xm, wm, bm, rmm, rvm, False, 0.1, 1e-5)
+        m3 = AT["miopen_batch_norm"](xm, wm, bm, rmm, rvm, False, 0.1, 1e-5)
+        self.assertEqual((len(m4), len(m3)), (4, 3))
+        self.hold(m4[0], exp)
+        self.hold(m3[0], exp)
+        # training without running stats returns batch stats as saves
+        sm = x.mean((0, 2, 3))
+        sv = (x.var((0, 2, 3), unbiased=False) + 1e-5).rsqrt()
+        exptr = ((x - sm.view(1, -1, 1, 1)) * sv.view(1, -1, 1, 1)
+                 * w.view(1, -1, 1, 1) + b.view(1, -1, 1, 1))
+        mc = AT["cudnn_batch_norm"](xm, wm, bm, None, None, True, 0.1, 1e-5)
+        self.hold(mc[0], exptr)
+        self.hold(mc[1], sm)
+        self.hold(mc[2], sv)
+        # training WITH running stats defers (a! update is unmodelable)
+        with self.assertRaises(NotImplementedError):
+            AT["cudnn_batch_norm"](xm, wm, bm, rmm, rvm, True, 0.1, 1e-5)
+        with self.assertRaises(NotImplementedError):
+            AT["miopen_batch_norm"](xm, wm, bm, rmm, rvm, True, 0.1, 1e-5)
+        # vendor backwards match batch_norm_backward in the same mode
+        g = torch.randn_like(x)
+        gm = mx.array(g.numpy())
+        res = torch.empty(0, dtype=torch.float64)
+        got = AT["cudnn_batch_norm_backward"](
+            xm, gm, wm, rmm, rvm, mx.array(sm.numpy()), mx.array(sv.numpy()),
+            1e-5, mx.zeros((0,), mx.uint8))
+        ref = torch.ops.aten.batch_norm_backward(
+            g, x, w, rm, rv, sm, sv, True, 1e-5, [True] * 3, res)
+        for g_, r_ in zip(got, ref):
+            self.hold(g_, r_, atol=1e-4)
+        got = AT["miopen_batch_norm_backward"](xm, gm, wm, rmm, rvm, None, None, 1e-5)
+        ref = torch.ops.aten.batch_norm_backward(
+            g, x, w, rm, rv, None, None, False, 1e-5, [True] * 3, res)
+        for g_, r_ in zip(got, ref):
+            self.hold(g_, r_, atol=1e-4)
+
+
 if __name__ == "__main__":
     unittest.main()

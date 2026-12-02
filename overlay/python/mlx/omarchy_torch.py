@@ -4327,7 +4327,132 @@ _FUNC_SPECS = {
     "fft_ifftn": lambda a, s=None, dim=None, norm=None: mx.fft.ifftn(_mx(a), s, axes=_fft_axes(_mx(a), dim, s), norm=norm or "backward"),
     "fft_fftshift": lambda a, dim=None: _fft_roll(_mx(a), dim, +1),
     "fft_ifftshift": lambda a, dim=None: _fft_roll(_mx(a), dim, -1),
+    # PT-AL-at: batch/group-norm backward + internal spellings. Eval paths and
+    # the two stat-selection rules verified against aten; cudnn/miopen are
+    # CUDA/ROCm-only upstream so they follow the documented contract.
+    "_native_batch_norm_legit_no_training": lambda x, w, b, rm, rv, mo, e: _bn_legit_no_training(x, w, b, rm, rv, e),
+    "_batch_norm_no_update": lambda x, w, b, rm, rv, mo, e: _bn_no_update(x, w, b, rm, rv, e),
+    "cudnn_batch_norm": lambda x, w, b, rm, rv, tr, eaf, e: _vendor_batch_norm(x, w, b, rm, rv, tr, e, n_out=4),
+    "miopen_batch_norm": lambda x, w, b, rm, rv, tr, eaf, e: _vendor_batch_norm(x, w, b, rm, rv, tr, e, n_out=3),
+    "cudnn_batch_norm_backward": lambda x, g, w, rm, rv, sm, sv, e, res: _vendor_bn_bwd(x, g, w, rm, rv, sm, sv, e),
+    "miopen_batch_norm_backward": lambda x, g, w, rm, rv, sm, sv, e: _vendor_bn_bwd(x, g, w, rm, rv, sm, sv, e),
+    "batch_norm_backward": lambda g, x, w, rm, rv, sm, sv, u, e, m, res: _batch_norm_backward(g, x, w, rm, rv, sm, sv, u, e, m),
+    "native_group_norm_backward": lambda g, x, mu, rs, w, N, C, HW, grp, m: _native_group_norm_backward(g, x, mu, rs, w, N, C, HW, grp, m),
 }
+
+def _bn_channel_view(v, ndim):
+    # (C,) running/affine stats -> (1, C, 1, ...) broadcast shape
+    return mx.reshape(_mx(v), [1, -1] + [1] * (ndim - 2))
+
+
+def _bn_eval_out(x, w, b, rm, rv, eps):
+    # out = (x - running_mean) * rsqrt(running_var + eps) * w + b
+    x = _mx(x)
+    y = (x - _bn_channel_view(rm, x.ndim)) * mx.rsqrt(_bn_channel_view(rv, x.ndim) + eps)
+    if w is not None:
+        y = y * _bn_channel_view(w, x.ndim)
+    if b is not None:
+        y = y + _bn_channel_view(b, x.ndim)
+    return y
+
+
+def _bn_legit_no_training(x, w, b, rm, rv, eps):
+    x = _mx(x)
+    z = mx.zeros((0,), x.dtype)
+    return (_bn_eval_out(x, w, b, rm, rv, eps), z, z)
+
+
+def _bn_no_update(x, w, b, rm, rv, eps):
+    # aten: eval-only spelling; empty saves + an empty uint8 reserve
+    if rm is None or rv is None:
+        raise RuntimeError("running_mean must be defined in evaluation mode")
+    x = _mx(x)
+    z = mx.zeros((0,), x.dtype)
+    return (_bn_eval_out(x, w, b, rm, rv, eps), z, z, mx.zeros((0,), mx.uint8))
+
+
+def _vendor_batch_norm(x, w, b, rm, rv, training, eps, n_out):
+    # cudnn_batch_norm returns a 4-tuple (reserve last); miopen returns 3.
+    x = _mx(x)
+    if not training:
+        if rm is None or rv is None:
+            raise RuntimeError("running_mean must be defined in evaluation mode")
+        z = mx.zeros((0,), x.dtype)
+        res = _bn_eval_out(x, w, b, rm, rv, eps)
+        return (res, z, z, mx.zeros((0,), mx.uint8)) if n_out == 4 else (res, z, z)
+    if rm is not None or rv is not None:
+        # training updates the running stats in place upstream — an a! arg
+        # mutation this table cannot model, so it defers.
+        _raise("cudnn/miopen_batch_norm training running-stat update")
+    red = tuple(d for d in range(x.ndim) if d != 1)
+    mean = mx.mean(x, axis=red)
+    istd = mx.rsqrt(mx.var(x, axis=red) + eps)
+    y = (x - _bn_channel_view(mean, x.ndim)) * _bn_channel_view(istd, x.ndim)
+    if w is not None:
+        y = y * _bn_channel_view(w, x.ndim)
+    if b is not None:
+        y = y + _bn_channel_view(b, x.ndim)
+    return (y, mean, istd, mx.zeros((0,), mx.uint8)) if n_out == 4 else (y, mean, istd)
+
+
+def _bn_bwd_core(gout, x, w, mean, istd, training):
+    # dw/db reduce over every dim but the channel dim 1; dx follows the
+    # training (batch-stat) or eval (running-stat) formula.
+    x, g = _mx(x), _mx(gout)
+    cv = lambda v: _bn_channel_view(v, x.ndim)
+    xhat = (x - cv(mean)) * cv(istd)
+    ww = cv(w) if w is not None else 1.0
+    red = tuple(d for d in range(x.ndim) if d != 1)
+    if training:
+        mg = mx.mean(g, axis=red, keepdims=True)
+        mgx = mx.mean(g * xhat, axis=red, keepdims=True)
+        dx = ww * cv(istd) * (g - mg - xhat * mgx)
+    else:
+        dx = g * ww * cv(istd)
+    return dx, mx.sum(g * xhat, axis=red), mx.sum(g, axis=red)
+
+
+def _batch_norm_backward(gout, x, w, rm, rv, sm, sv, update, eps, output_mask):
+    # aten: update selects save stats (training formula), otherwise the
+    # running stats (eval formula) — save stats are ignored when update=0.
+    if update:
+        mean, istd = sm, sv
+    else:
+        mean = rm
+        istd = mx.rsqrt(_mx(rv) + eps)
+    dx, dw, db = _bn_bwd_core(gout, x, w, mean, istd, update)
+    mask = tuple(output_mask) if output_mask is not None else (True, True, True)
+    return (dx if mask[0] else None, dw if mask[1] else None, db if mask[2] else None)
+
+
+def _vendor_bn_bwd(x, gout, w, rm, rv, sm, sv, eps):
+    # cudnn/miopen take save stats when the forward ran in training.
+    if sm is not None and sv is not None:
+        return _bn_bwd_core(gout, x, w, sm, sv, True)
+    return _bn_bwd_core(gout, x, w, rm, mx.rsqrt(_mx(rv) + eps), False)
+
+
+def _native_group_norm_backward(gout, x, mean, rstd, w, N, C, HxW, group, output_mask):
+    # per-(N, group) stats over C/group * HxW; same LN-style dx formula.
+    g, x = _mx(gout), _mx(x)
+    N, C, HxW, group = int(N), int(C), int(HxW), int(group)
+    Cg = C // group
+    xr = mx.reshape(x, (N, group, Cg, HxW))
+    gr = mx.reshape(g, (N, group, Cg, HxW))
+    mu = mx.reshape(_mx(mean), (N, group, 1, 1))
+    rs = mx.reshape(_mx(rstd), (N, group, 1, 1))
+    xhat = (xr - mu) * rs
+    gw = gr if w is None else gr * mx.reshape(_mx(w), (1, group, Cg, 1))
+    dx = rs * (gw - mx.mean(gw, axis=(2, 3), keepdims=True)
+               - xhat * mx.mean(gw * xhat, axis=(2, 3), keepdims=True))
+    dx = mx.reshape(dx, x.shape)
+    xhat_f = mx.reshape(xhat, (N, C, HxW))
+    gf = mx.reshape(g, (N, C, HxW))
+    dw = mx.sum(gf * xhat_f, axis=(0, 2))
+    db = mx.sum(gf, axis=(0, 2))
+    mask = tuple(output_mask) if output_mask is not None else (True, True, True)
+    return (dx if mask[0] else None, dw if mask[1] else None, db if mask[2] else None)
+
 
 def _raise(name):
     raise NotImplementedError(name)
