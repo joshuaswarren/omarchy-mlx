@@ -9618,7 +9618,24 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               (fp_encoder.device().hardware_capabilities()
                        .subgroup_operations &
                   VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0));
-      auto vec_kernel = subgroup_ready
+      const char* fp4_word_env =
+          omarchy::env_str("MLX_OMARCHY_QMM_VEC_FP4_WORD");
+      const bool fp4_word_ok =
+          fp4_word_env == nullptr || std::strcmp(fp4_word_env, "0") != 0;
+      // mxfp4 (fp4 group 32, transposed) word decode: one weight word
+      // per lane step instead of one element. Per-element products
+      // stay bit-identical to the scalar fp kernel because the e8m0
+      // scale is a power of two; only the accumulation order moves.
+      const bool use_fp4_word = fp4_word_ok && subgroup_ready &&
+          transpose_ && bits_ == 4 && group_size_ == 32 &&
+          (params.matrix_k % 32u) == 0u;
+      auto vec_kernel = use_fp4_word
+          ? select_float_kernel(
+                out.dtype(),
+                omarchy::ComputeKernel::QmmVecFp4WordSubgroupF32,
+                omarchy::ComputeKernel::QmmVecFp4WordSubgroupF16,
+                omarchy::ComputeKernel::QmmVecFp4WordSubgroupBF16)
+          : subgroup_ready
           ? select_float_kernel(
                 out.dtype(),
                 omarchy::ComputeKernel::QmmVecSubgroupFpF32,
