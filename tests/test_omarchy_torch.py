@@ -2629,10 +2629,14 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             ATEN_TABLE["masked_scatter"](
                 bm, mm, mx.array([1.0, 2.0]))
-        with self.assertRaises(NotImplementedError):
-            ATEN_TABLE["index_reduce"](m3, 1, idx2, ms2, "mean", False)
-        with self.assertRaises(NotImplementedError):
-            ATEN_TABLE["scatter_reduce"](m2, 1, si_m, ss_m, "sum", False)
+        # include_self=False leaves untouched positions at self — parity
+        ref = t3.clone().index_reduce_(1, it2, src2, "mean", include_self=False)
+        got = to_t(ATEN_TABLE["index_reduce"](m3, 1, idx2, ms2, "mean", False))
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5), (got, ref))
+        ref = t2.clone().scatter_reduce_(1, si_t, ss_t, "sum", include_self=False)
+        got = to_t(ATEN_TABLE["scatter_reduce"](
+            m2, 1, si_m, ss_m, "sum", False))
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5), (got, ref))
 
 
 class TestHistogramFamily(unittest.TestCase):
