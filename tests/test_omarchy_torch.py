@@ -3240,6 +3240,10 @@ class TestHistogramFamily(unittest.TestCase):
         """PT-AL-ae: conv1d/conv3d + conv_transpose{1,2,3}d — NC* -> N*C
         layout swap and the (O,I,*K) / (I,O,*K) -> (O,*K,I) weight
         transposes, stride/padding/dilation/output_padding, bias."""
+
+    def test_shape_ops_extras_parity(self):
+        """PT-AL-ab: block_diag, channel_shuffle, repeat_interleave,
+        select_copy, slice_copy, masked_scatter — parity vs torch."""
         import mlx.core as mx
         import numpy as np
         import torch
@@ -3412,6 +3416,55 @@ class TestHistogramFamily(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             ATEN_TABLE["reflection_pad1d"](mx.array(torch.randn(1, 5).numpy()),
                                            [5, 0])
+        torch.manual_seed(13)
+        x = torch.randn(2, 3)
+        m = mx.array(x.numpy())
+
+        def got(name, *args, **kw):
+            return ATEN_TABLE[name](*args, **kw)
+
+        def eq(g, r):
+            self.assertTrue(torch.equal(
+                torch.from_numpy(np.array(g)), r), (np.array(g), r))
+
+        # block_diag: 1-D lifts to a row, mixed shapes promote dtype
+        eq(got("block_diag", [mx.array(np.ones(2)), m]),
+           torch.block_diag(torch.ones(2), x))
+        eq(got("block_diag", [m, mx.array(np.ones((1, 4))), m]),
+           torch.block_diag(x, torch.ones(1, 4), x))
+        mi = mx.array(np.array([[1, 2], [3, 4]]))
+        eq(got("block_diag", [mi, m]),
+           torch.block_diag(torch.tensor([[1, 2], [3, 4]]), x))
+
+        # channel_shuffle: group interleave over dim 1
+        c = torch.arange(24).reshape(1, 8, 3, 1).float()
+        mc = mx.array(c.numpy())
+        for g in (2, 4):
+            eq(got("channel_shuffle", mc, g), torch.channel_shuffle(c, g))
+
+        # repeat_interleave: int and tensor repeats, dim and flat
+        eq(got("repeat_interleave", m, 2), torch.repeat_interleave(x, 2))
+        eq(got("repeat_interleave", m, 2, 1), torch.repeat_interleave(x, 2, 1))
+        eq(got("repeat_interleave", m, mx.array(np.array([2, 1])), 0),
+           torch.repeat_interleave(x, torch.tensor([2, 1]), 0))
+        eq(got("repeat_interleave", m, mx.array(np.array([3])), 0),
+           torch.repeat_interleave(x, torch.tensor([3]), 0))
+
+        # select/slice copies
+        eq(got("select_copy", m, 1, 2), torch.select(x, 1, 2))
+        eq(got("select_copy", m, -1, -1), torch.select(x, -1, -1))
+        eq(got("slice_copy", m, 0, 0, 1, 1), x[0:1])
+        eq(got("slice_copy", m, 1, 0, 3, 2), x[:, 0:3:2])
+
+        # masked_scatter: row-major fill, source-short defers
+        mk = torch.tensor([[True, False, True], [False, True, False]])
+        eq(got("masked_scatter", m, mx.array(mk.numpy()),
+               mx.array(np.array([9.0, 8.0, 7.0]))),
+           torch.masked_scatter(x, mk, torch.tensor([9.0, 8.0, 7.0])))
+        full = torch.tensor([[True] * 3, [True] * 3])
+        self.assertRaises(Exception, got, "masked_scatter",
+                          m, mx.array(full.numpy()),
+                          mx.array(np.array([1.0, 2.0])))
 
 
     def test_complex_elementwise_parity(self):
