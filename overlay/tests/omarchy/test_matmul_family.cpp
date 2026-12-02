@@ -10604,19 +10604,19 @@ TEST_CASE("GatherMmTileCoopmat16BF16 matches reference for sorted BF16 MoE in bo
     for (size_t i = 0; i < b_h.size(); ++i) {
       b_h[i] = static_cast<float>((static_cast<int>((i * 37 + 13) % 23) - 11)) * 0.07f;
     }
-    std::vector<uint32_t> lhs_idx(rows);
+    // No lhs indices, as mlx-lm's SwitchGLU calls it: MLX marks the rhs
+    // indices sorted only when lhs_indices is omitted, and the route
+    // requires that.
     std::vector<uint32_t> rhs_idx(rows);
     for (int i = 0; i < rows; ++i) {
-      lhs_idx[i] = static_cast<uint32_t>((i * 7 + 3) % rows);
       rhs_idx[i] = static_cast<uint32_t>((i * experts) / rows);
     }
     array a = astype(array(a_h.data(), Shape{rows, 1, k}, float32), bfloat16, stream);
     Shape b_raw_shape = b_transposed ? Shape{experts, n, k} : Shape{experts, k, n};
     array b_raw = astype(array(b_h.data(), b_raw_shape, float32), bfloat16, stream);
     array b = b_transposed ? swapaxes(b_raw, -1, -2, stream) : b_raw;
-    array li(lhs_idx.data(), Shape{rows}, uint32);
     array ri(rhs_idx.data(), Shape{rows}, uint32);
-    eval({a, b_raw, li, ri});
+    eval({a, b_raw, ri});
 
     auto eval_mode = [&](const char* env_val) {
       if (env_val) {
@@ -10624,7 +10624,7 @@ TEST_CASE("GatherMmTileCoopmat16BF16 matches reference for sorted BF16 MoE in bo
       } else {
         unsetenv("MLX_OMARCHY_GATHER_MM_COOPMAT16");
       }
-      array out = gather_mm(a, b, li, ri, true, stream);
+      array out = gather_mm(a, b, std::nullopt, ri, true, stream);
       REQUIRE(evaluation_error(out).empty());
       int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
       return std::make_pair(readback_f32(stream, out), kernel);
