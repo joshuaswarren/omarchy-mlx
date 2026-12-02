@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Interleaved A/B of the 5-bit affine sorted MoE gather_qmm routes.
 
-Arm A: default routing (GatherQmmTileAffineCoopmat16BF16 on G17C).
+Arm A: MLX_OMARCHY_GATHER_QMM_COOPMAT16=1 (GatherQmmTileAffineCoopmat16BF16, opt-in).
 Arm B: MLX_OMARCHY_GATHER_QMM_COOPMAT16=0 (the scalar gather_qmm kernel).
 The route switch is read per dispatch, so both arms run in one process on
 the same weights, alternating A B B A. Shape defaults follow jundot/omlx
@@ -40,10 +40,7 @@ def build(experts, tokens, top_k, k, n, group_size, seed):
 
 
 def run(arm, args, x, wq, scales, biases, rhs):
-    if arm == "A":
-        os.environ.pop(ENV, None)
-    else:
-        os.environ[ENV] = "0"
+    os.environ[ENV] = "1" if arm == "A" else "0"
     out = mx.gather_qmm(x, wq, scales, biases, rhs_indices=rhs, transpose=True,
                         group_size=args.group_size, bits=5, sorted_indices=True)
     mx.eval(out)
