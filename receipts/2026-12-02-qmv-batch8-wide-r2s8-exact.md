@@ -1,7 +1,7 @@
 # Wide 256-lane (`R2S8`) exact-row `Batch5..8` bf16 decode GEMV
 
 Date: 2026-12-02
-Hardware: Apple M1 (`G13G B1`, Honeykrisp) — Apple M5 Max (`G17C B1`) E2E ABBA staged behind active M5 runs.
+Hardware: Apple M1 (`G13G B1`, Honeykrisp) and Apple M5 Max (`G17C B1`, Borealis).
 Base commit: `f089a282e9853c75d7865ada7d703473a6c94609` (`origin/main`, includes `#1535`).
 Candidate commit: `72333498b90836af0b5f3a9418898d572c787ab0`.
 
@@ -93,3 +93,37 @@ Each cell runs a 4-arm ABBA (`WIDE=0 -> WIDE=1 -> WIDE=1 -> WIDE=0`) through `ml
 | 8 | `o 2304x3072` (2W) | 48 | 216.3 us | 210.9 us | 1.03x | -2.5% | `eq=1` |
 | 8 | `lm 65536x2304` (1W) | 1 | 4522.3 us | 4388.9 us | 1.03x | -3.0% | `eq=1` |
 | **8** | **Weighted total** | **289** | **44.426 ms** | **43.294 ms** | **1.03x** | **-2.5%** | **all `eq=1`** |
+
+## Matched `cp314` Wheel ABBA (Apple M5 Max `G17C B1`, Borealis)
+
+- Hardware / Driver: `Apple M5 Max (G17C B1)`, `Borealis`, `Mesa 26.3.0-devel (git-d4ad4a4dce), Borealis, derived from Honeykrisp`, `Linux 7.3.0-k114c-ARCH-a3m-daily2 #1 SMP PREEMPT_DYNAMIC Wed Nov 18 17:52:07 UTC 2026 aarch64 GNU/Linux`
+- Base `A`: `0.32.4.dev202612021503+f089a28` (`libmlx.so` sha256 `8ef50e7bb5551cb731bfcb652af3d1c98ec258bdcdbe18b203e3ae57a0e6e35b`)
+- Cand `B`: `0.32.4.dev202612021507+7233349` (`libmlx.so` sha256 `c3e18be0f4dbfcf3b14757760408c9b84e74ab13582306e922d768a1b5ec8f10`)
+- Model / script provenance: `layers.py` sha256 `1a63b70c2ba12328143a54527c16eca1006c22d47d0e5ce367e3e6c5f130e7f9`, `mtp.safetensors` sha256 `7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2`
+- Protocol: sole-tenant GPU 4-arm ABBA (`A1 -> B1 -> B2 -> A2`), `ABBA_DRIFT` verify max `A=0.51%`, `B=0.68%`; `ALL_B8WIDE_ABBA_CHECKS_PASSED`; `REOPEN_OK 0.32.4.dev202612021507+7233349 2.0`.
+- Kernel dispatch trace (`total_disps = 2134`): `TRACE A` (`L=5, L=8`) ran `305` dispatches of kernel ID `920` (`Batch8`); `TRACE B` ran `305` dispatches of kernel ID `923` (`Batch5R2S8` at `L=5`) and `929` (`Batch8R2S8` at `L=8`).
+
+### M5 Max Micro-benchmark (`bench_b8wide_micro.py`, `20/20` shapes `bit_exact=True, max_abs=0.0`)
+
+| M | Base `+f089a28` | Cand `+7233349` | Speedup | Delta | Bit-exact |
+|---|---:|---:|---:|---:|---|
+| 5 | `18.99 ms` | `17.29 ms` | `1.10x` | `-9.0%` | `max_abs=0.0` |
+| 6 | `21.14 ms` | `19.59 ms` | `1.08x` | `-7.3%` | `max_abs=0.0` |
+| 7 | `23.33 ms` | `23.18 ms` | `1.01x` | `-0.7%` | `max_abs=0.0` |
+| 8 | `25.35 ms` | `24.43 ms` | `1.04x` | `-3.7%` | `max_abs=0.0` |
+
+### M5 Max End-to-End Inkling MTP ABBA (`9/9` MTP arms `ident=True`, `64/64` tokens identical)
+
+| Prompt / Arm | Verify Base `A` | Verify Cand `B` | Verify Delta | Tok/s Base `A` | Tok/s Cand `B` | Tok/s Delta | Identical |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `chat g=4 (L=5)` | `150.78 ms` | `147.97 ms` | `-1.87%` (`1.02x`) | `16.18` | `16.47` | `+1.80%` | `True` (`2f1dc7c1f83bda73`) |
+| `chat g=5 (L=6)` | `170.68 ms` | `168.24 ms` | `-1.43%` (`1.01x`) | `15.00` | `15.26` | `+1.73%` | `True` (`2f1dc7c1f83bda73`) |
+| `chat g=7 (L=8)` | `209.41 ms` | `208.35 ms` | `-0.51%` (`1.01x`) | `13.08` | `13.13` | `+0.43%` | `True` (`2f1dc7c1f83bda73`) |
+| `code g=4 (L=5)` | `153.88 ms` | `151.57 ms` | `-1.50%` (`1.02x`) | `20.75` | `21.09` | `+1.60%` | `True` (`6921e2acf6671c16`) |
+| `code g=5 (L=6)` | `174.10 ms` | `171.88 ms` | `-1.28%` (`1.01x`) | `23.26` | `23.76` | `+2.13%` | `True` (`6921e2acf6671c16`) |
+| `code g=7 (L=8)` | `213.89 ms` | `212.24 ms` | `-0.77%` (`1.01x`) | `21.19` | `21.30` | `+0.51%` | `True` (`6921e2acf6671c16`) |
+| `eng  g=4 (L=5)` | `150.95 ms` | `148.13 ms` | `-1.87%` (`1.02x`) | `16.70` | `17.00` | `+1.82%` | `True` (`cd542f5ab5b02806`) |
+| `eng  g=5 (L=6)` | `171.01 ms` | `168.50 ms` | `-1.47%` (`1.01x`) | `16.27` | `16.62` | `+2.15%` | `True` (`cd542f5ab5b02806`) |
+| `eng  g=7 (L=8)` | `209.81 ms` | `207.50 ms` | `-1.10%` (`1.01x`) | `14.40` | `14.57` | `+1.17%` | `True` (`cd542f5ab5b02806`) |
+
+Plain single-token decode (unchanged kernel path, bit-identical SHAs): `chat 14.01 -> 14.06 tok/s (+0.33%)`, `code 13.82 -> 13.80 tok/s (-0.20%)`, `eng 14.12 -> 14.01 tok/s (-0.80%)`.
