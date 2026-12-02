@@ -4255,6 +4255,14 @@ class TestHistogramFamily(unittest.TestCase):
         close_v(ATEN_TABLE["max_unpool2d"](
                     mx.array(vu.numpy()), mx.array(iu.numpy()), [4, 4]),
                 torch.ops.aten.max_unpool2d(vu, iu, [4, 4]))
+        # overlapping indices — the highest source column wins each
+        # target (at scatter time); aten's own winner is a race, so
+        # assert the contract value directly
+        vo = torch.tensor([[[[1., 2.], [3., 4.]]]])
+        io = torch.tensor([[[[0, 0], [0, 3]]]], dtype=torch.int64)
+        close_v(ATEN_TABLE["max_unpool2d"](
+                    mx.array(vo.numpy()), mx.array(io.numpy()), [2, 2]),
+                torch.tensor([[[[3., 0.], [0., 4.]]]]))
         # fractional_max_pool requires one random_samples row per plane
         with self.assertRaises(NotImplementedError):
             ATEN_TABLE["fractional_max_pool2d"](
