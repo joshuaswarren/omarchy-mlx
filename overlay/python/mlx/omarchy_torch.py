@@ -237,6 +237,137 @@ def _bn_legit_no_stats(x, weight, bias, training, momentum, eps):
                "aten._native_batch_norm_legit.no_stats")
 
 
+def _opmath(g):
+    # backward grads compute in fp32 opmath like aten: upcast 16-bit
+    # floats, leave f32/f64 as they are, and round back to the grad dtype.
+    return g, g.astype(mx.float32) if g.dtype in (mx.bfloat16, mx.float16) else g
+
+
+def _elu_backward(g, alpha, scale, input_scale, is_result, sor):
+    # aten.elu_backward(g, alpha, scale, input_scale, is_result, self_or_result)
+    go, f = _opmath(_mx(g))
+    s = _mx(sor).astype(f.dtype)
+    if is_result:
+        out = mx.where(s <= 0.0, f * input_scale * (s + alpha * scale), f * scale)
+    else:
+        out = mx.where(s <= 0.0, f * input_scale * alpha * scale * mx.exp(s * input_scale), f * scale)
+    return out.astype(go.dtype)
+
+
+def _hardswish_backward(g, a):
+    # aten.hardswish_backward(g, x): 0 for x < -3, g*(x/3 + 0.5) in the band, g for x > 3
+    go, f = _opmath(_mx(g))
+    x = _mx(a).astype(f.dtype)
+    out = mx.where(
+        x < -3.0,
+        mx.zeros_like(f),
+        mx.where(x <= 3.0, f * (x / 3.0 + 0.5), f),
+    )
+    return out.astype(go.dtype)
+
+
+def _sigmoid_backward(g, out):
+    # aten.sigmoid_backward(g, output): g * output * (1 - output)
+    go, f = _opmath(_mx(g))
+    o = _mx(out).astype(f.dtype)
+    return (f * o * (1.0 - o)).astype(go.dtype)
+
+
+def _hardsigmoid_backward(g, a):
+    # aten.hardsigmoid_backward(g, x): g/6 for -3 < x < 3, else 0
+    go, f = _opmath(_mx(g))
+    x = _mx(a).astype(f.dtype)
+    out = mx.where((x > -3.0) & (x < 3.0), f / 6.0, mx.zeros_like(f))
+    return out.astype(go.dtype)
+
+
+def _silu_backward(g, x):
+    # aten.silu_backward: g * sigmoid(x) * (1 + x*(1 - sigmoid(x))) in fp32 opmath
+    go, f = _opmath(_mx(g))
+    xf = _mx(x).astype(f.dtype)
+    sig = mx.sigmoid(xf)
+    return (f * sig * (1.0 + xf * (1.0 - sig))).astype(go.dtype)
+
+
+def _tanh_backward(g, out):
+    # aten.tanh_backward(g, output): grad * (1 - output^2) in fp32 opmath
+    go, f = _opmath(_mx(g))
+    o = _mx(out).astype(f.dtype)
+    return (f * (1.0 - o * o)).astype(go.dtype)
+
+
+def _gelu_backward(g, a, approximate="none"):
+    # aten runs this backward in fp32 opmath and rounds to the input dtype
+    go, f = _opmath(_mx(g))
+    a32 = _mx(a).astype(f.dtype)
+    if approximate == "tanh":
+        u = math.sqrt(2.0 / math.pi) * (a32 + 0.044715 * a32 * a32 * a32)
+        t = mx.tanh(u)
+        out = f * (0.5 * (1.0 + t) + 0.5 * a32 * (1.0 - t * t) * math.sqrt(2.0 / math.pi) * (1.0 + 3.0 * 0.044715 * a32 * a32))
+    else:
+        out = f * (0.5 * (1.0 + mx.erf(a32 / math.sqrt(2.0))) + a32 * mx.exp(-0.5 * a32 * a32) / math.sqrt(2.0 * math.pi))
+    return out.astype(go.dtype)
+
+
+def _hardtanh_backward(g, x, min_val, max_val):
+    # aten.hardtanh_backward: g where min_val < x < max_val, else 0
+    g, x = _mx(g), _mx(x)
+    return mx.where((x > min_val) & (x < max_val), g, mx.zeros_like(g))
+
+
+def _leaky_relu_backward(g, x, negative_slope, self_is_result):
+    # aten.leaky_relu_backward: g for x > 0, g * negative_slope otherwise
+    g, x = _mx(g), _mx(x)
+    return mx.where(x > 0, g, g * negative_slope)
+
+
+def _softplus_backward(g, a, beta=1, threshold=20):
+    # aten.softplus_backward(g, x, beta, threshold): g when x*beta > threshold, else g * sigmoid(x*beta)
+    go, f = _opmath(_mx(g))
+    z = _mx(a).astype(f.dtype) * beta
+    out = mx.where(z > threshold, f, f * mx.sigmoid(z))
+    return out.astype(go.dtype)
+
+
+def _mish_backward(g, x):
+    # d/dx x*tanh(softplus(x)) = tanh(sp) + x*sigmoid(x)*(1 - tanh(sp)^2)
+    xo, xf = _opmath(_mx(x))
+    sp = mx.logaddexp(xf, mx.zeros_like(xf))
+    tsp = mx.tanh(sp)
+    sx = mx.sigmoid(xf)
+    return (_mx(g) * (tsp + xf * sx * (1.0 - tsp * tsp))).astype(xo.dtype)
+
+
+def _select_backward(g, sizes, dim, index):
+    # aten.select_backward: grad scattered into zeros shaped like the input
+    g = _mx(g)
+    sizes = [int(s) for s in sizes]
+    dim = int(dim) % len(sizes)
+    index = int(index) % sizes[dim]
+    shape = [1] * len(sizes)
+    shape[dim] = sizes[dim]
+    mask = (mx.arange(sizes[dim]) == index).reshape(shape)
+    return mx.where(mask, mx.expand_dims(g, dim), mx.zeros((), dtype=g.dtype))
+
+
+def _slice_backward(g, input_shape, dim, start, end, step=1):
+    # aten.slice_backward: pad the grad back into the input shape along dim
+    g = _mx(g)
+    shape = tuple(input_shape)
+    dim = dim % len(shape)
+    N = shape[dim]
+    lo = min(max(start + N if start < 0 else start, 0), N)
+    hi = min(max(end + N if end < 0 else end, 0), N)
+    if step != 1 or lo >= hi:
+        _raise(f"slice_backward step={step} range={lo}:{hi}")
+    parts = []
+    if lo:
+        parts.append(mx.zeros(shape[:dim] + (lo,) + shape[dim + 1:], g.dtype))
+    parts.append(g)
+    if shape[dim] - hi:
+        parts.append(mx.zeros(shape[:dim] + (shape[dim] - hi,) + shape[dim + 1:], g.dtype))
+    return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=dim)
+
 
 def _pool_windows(x, k, s, p, d, ceil_mode, name, pad_val=0.0,
                   out_override=None):
@@ -5705,6 +5836,22 @@ _FUNC_SPECS = {
     "_native_batch_norm_legit.no_stats": _bn_legit_no_stats,
     "_batch_norm_with_update_functional": _bn_update_functional,
     "batch_norm": _bn_out_only,
+    # Q-63: the backward nodes aot_autograd emits for the covered activation
+    # and view-position forwards; reduction backwards resolve through
+    # expand/broadcast_to/sum_to_size already in the table.
+    "elu_backward": _elu_backward,
+    "hardswish_backward": _hardswish_backward,
+    "sigmoid_backward": _sigmoid_backward,
+    "hardsigmoid_backward": _hardsigmoid_backward,
+    "silu_backward": _silu_backward,
+    "tanh_backward": _tanh_backward,
+    "gelu_backward": _gelu_backward,
+    "hardtanh_backward": _hardtanh_backward,
+    "leaky_relu_backward": _leaky_relu_backward,
+    "softplus_backward": _softplus_backward,
+    "mish_backward": _mish_backward,
+    "select_backward": _select_backward,
+    "slice_backward": _slice_backward,
     "unfold": _unfold,
     "fold": _fold,
     # adaptive/fractional/unpool family, PT-AL-ad
