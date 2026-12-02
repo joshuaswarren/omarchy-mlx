@@ -912,6 +912,44 @@ TEST_CASE("float scans match host references across all flag combinations") {
   check_values(cummin(grid, 1, false, false, stream), expected_min, stream, 1e-6);
 }
 
+TEST_CASE("long suffix scans take the workgroup-per-row path") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  // Row length 4100 sits above the 1024-lane gate: tile = 17 per lane with
+  // the last lanes empty, so both the tile split and the tail guard run.
+  const size_t rows = 3;
+  const size_t n = 4100;
+  std::vector<float> raw(rows * n);
+  for (size_t i = 0; i < raw.size(); ++i) {
+    raw[i] = static_cast<float>(
+                 (static_cast<int>(i * 2654435761u % 2003) - 1000) % 97) *
+            0.25f +
+        3.0f;
+  }
+  array x(raw.begin(), Shape{static_cast<int>(rows), static_cast<int>(n)},
+          float32);
+  auto expected_inc = host_scan(raw, rows, n, 0, false, true);
+  auto expected_exc = host_scan(raw, rows, n, 0, false, false);
+  check_values(
+      cumsum(x, 1, false, true, stream), expected_inc, stream, 1e-4);
+  check_values(
+      cumsum(x, 1, false, false, stream), expected_exc, stream, 1e-4);
+
+  // A single-row vocabulary-width scan: the case a one-thread serial walk
+  // made quadratic in wall time (issue #1381 item 2).
+  const size_t vn = 151936;
+  std::vector<float> vocab(vn);
+  for (size_t i = 0; i < vn; ++i) {
+    vocab[i] = static_cast<float>(i % 977) * 1e-4f;
+  }
+  array v(vocab.begin(), Shape{static_cast<int>(vn)}, float32);
+  auto vocab_expected = host_scan(vocab, 1, vn, 0, false, true);
+  check_values(
+      cumsum(v, 0, false, true, stream), vocab_expected, stream, 1e-3);
+}
+
 TEST_CASE("int32 scans wrap and stay exact") {
   if (!compute_available()) {
     return;

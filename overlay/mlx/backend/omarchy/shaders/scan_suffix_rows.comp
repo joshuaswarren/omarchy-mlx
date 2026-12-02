@@ -1,0 +1,104 @@
+#version 460
+
+#ifdef USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define STORAGE_TYPE float16_t
+#define LOAD_VALUE(x) float(x)
+#define STORE_VALUE(f) STORAGE_TYPE(f)
+#elif defined(USE_BF16)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define STORAGE_TYPE uint16_t
+#define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+#define STORE_VALUE(f) bf16_store(f)
+#else
+#define STORAGE_TYPE float
+#define LOAD_VALUE(x) float(x)
+#define STORE_VALUE(f) STORAGE_TYPE(f)
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Input {
+  STORAGE_TYPE values[];
+} input_data;
+layout(set = 0, binding = 2, std430) writeonly buffer Output {
+  STORAGE_TYPE values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+} params;
+
+// Long-row variant of the suffix scan: one 256-lane workgroup owns one row.
+// Lane l owns the contiguous tile [l*tile, min((l+1)*tile, row_length)). Each
+// lane sums its tile, a Hillis-Steele pass over shared turns the 256 tile
+// sums into inclusive prefixes, and each lane re-walks its tile emitting the
+// scan with its exclusive prefix. The accumulator stays float32 for every
+// dtype, the same rule scan_suffix.comp follows; only the summation order
+// changes (tile-serial then cross-tile), not the storage or rounding.
+shared float tile_sums[256];
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  if (row >= params.output_size) {
+    return;
+  }
+  uint n = params.reduce_size;
+  uint start = params.lhs_offset + row * n;
+  uint out_start = params.output_offset + row * n;
+  // ceil(n / 256) without overflow at n = 2^32 - 1; lane*tile stays < 2^32.
+  uint tile = n / 256u + (n % 256u != 0u ? 1u : 0u);
+  uint t0 = gl_LocalInvocationID.x * tile;
+  // min(t0 + tile, n) without overflow when t0 + tile wraps at n = 2^32 - 1.
+  uint t1 = (t0 >= n || n - t0 <= tile) ? n : t0 + tile;
+
+  float acc = 0.0;
+  for (uint i = t0; i < t1; ++i) {
+    acc += LOAD_VALUE(input_data.values[start + i]);
+  }
+  tile_sums[gl_LocalInvocationID.x] = acc;
+  barrier();
+
+  for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+    float carry = gl_LocalInvocationID.x >= offset
+        ? tile_sums[gl_LocalInvocationID.x - offset]
+        : 0.0;
+    barrier();
+    tile_sums[gl_LocalInvocationID.x] += carry;
+    barrier();
+  }
+  // tile_sums[lane] is the inclusive prefix over tile sums; subtracting the
+  // own tile sum leaves the exclusive prefix this tile starts from.
+  float prefix = tile_sums[gl_LocalInvocationID.x] - acc;
+
+  if (params.operation == 0u) {
+    // Inclusive: the running sum covers the current element.
+    for (uint i = t0; i < t1; ++i) {
+      prefix += LOAD_VALUE(input_data.values[start + i]);
+      output_data.values[out_start + i] = STORE_VALUE(prefix);
+    }
+  } else {
+    // Exclusive: the running sum covers only earlier elements.
+    for (uint i = t0; i < t1; ++i) {
+      output_data.values[out_start + i] = STORE_VALUE(prefix);
+      prefix += LOAD_VALUE(input_data.values[start + i]);
+    }
+  }
+}

@@ -14764,11 +14764,24 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
     params.output_offset = checked_item_offset(out, out.size(), "Scan", out);
     std::array<omarchy::ComputeBinding, 3> bindings{
         binding(input), binding(input), binding(out)};
-    auto kernel = select_float_kernel(
-        out.dtype(),
-        omarchy::ComputeKernel::ScanF32,
-        omarchy::ComputeKernel::ScanF16,
-        omarchy::ComputeKernel::ScanBF16);
+    // Long rows get the workgroup-per-row variant: the serial kernel walks
+    // row_length elements on one invocation (a 151936-wide vocabulary cumsum
+    // is a single thread ~60 ms), while the rows kernel splits each row into
+    // 256 lane-owned tiles and crosses them with a shared prefix pass. The
+    // group count stays the row count; the wider local size lives in the
+    // shader. Below the threshold the serial path keeps its exact summation
+    // order and wins when many short rows already fill the GPU.
+    auto kernel = row_length >= 1024
+        ? select_float_kernel(
+              out.dtype(),
+              omarchy::ComputeKernel::ScanRowsF32,
+              omarchy::ComputeKernel::ScanRowsF16,
+              omarchy::ComputeKernel::ScanRowsBF16)
+        : select_float_kernel(
+              out.dtype(),
+              omarchy::ComputeKernel::ScanF32,
+              omarchy::ComputeKernel::ScanF16,
+              omarchy::ComputeKernel::ScanBF16);
     encoder.dispatch_compute(kernel, bindings, params, output_size);
     return;
   }
