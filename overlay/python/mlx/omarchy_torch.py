@@ -5501,43 +5501,53 @@ def _glu_backward(gout, self, dim=-1):
     return mx.concatenate([ga, gb], axis=d)
 
 
+def _scatter_dst(sizes, terms):
+    # Broadcast flat-destination index grid over `shp` = [len(t) for each
+    # term list]; term k contributes its vector at axis k * stride_k.
+    di = mx.zeros([len(t[0]) for t in terms], mx.int64)
+    for k, (v, st) in enumerate(terms):
+        di = di + mx.reshape(
+            v, [1] * k + [len(v)] + [1] * (len(terms) - k - 1)) * st
+    return di
+
+
 def _diagonal_backward(gout, input_sizes, offset, dim1, dim2):
     # zeros(input_sizes) with gout written onto the same diagonal the
     # forward sliced out (other dims keep their position; the diagonal
     # index runs over min(n1 - max(0,-offset), n2 - max(0,offset))).
+    g = _mx(gout)
     sizes = [int(s) for s in input_sizes]
-    dim1 %= len(sizes); dim2 %= len(sizes)
-    g = np.array(_mx(gout))
+    nd = len(sizes)
+    dim1 %= nd; dim2 %= nd
     n1, n2 = sizes[dim1], sizes[dim2]
     i0, j0 = max(0, -offset), max(0, offset)
     ln = min(n1 - i0, n2 - j0)
-    other = [i for i in range(len(sizes)) if i not in (dim1, dim2)]
-    out = np.zeros(sizes, np.float32)
-    for combo in np.ndindex(*(sizes[i] for i in other) or (1,)):
-        base = [0] * len(sizes)
-        gi = 0
-        for ax in range(len(sizes)):
-            if ax not in (dim1, dim2):
-                base[ax] = combo[gi]; gi += 1
-        gv = g[combo] if other else g
-        for t in range(ln):
-            pos = list(base)
-            pos[dim1] = i0 + t
-            pos[dim2] = j0 + t
-            out[tuple(pos)] = gv[t]
-    return mx.array(out, dtype=_mx(gout).dtype)
+    other = [i for i in range(nd) if i not in (dim1, dim2)]
+    strides = [1] * nd
+    for i in range(nd - 2, -1, -1):
+        strides[i] = strides[i + 1] * sizes[i + 1]
+    terms = [(mx.arange(sizes[ax], dtype=mx.int64), strides[ax])
+             for ax in other]
+    terms.append((mx.arange(ln, dtype=mx.int64),
+                  strides[dim1] + strides[dim2]))
+    di = _scatter_dst(sizes, terms) + i0 * strides[dim1] + j0 * strides[dim2]
+    out = mx.zeros(int(np.prod(sizes)) if sizes else 1, g.dtype)
+    return out.at[di.reshape(-1)].add(g.reshape(-1)).reshape(sizes)
 
 
 def _masked_scatter_backward(gout, mask, sizes):
     # aten fills the first count_true flat slots of the result with the
     # grad at the mask-true flat positions (order = flat mask order).
-    g = np.array(_mx(gout))
-    m = np.broadcast_to(np.array(_mx(mask)).astype(bool), g.shape).reshape(-1)
-    g = g.reshape(-1)
-    out = np.zeros(int(np.prod(sizes)), np.float32)
-    pos = np.flatnonzero(m)
-    out[:pos.size] = g[pos]
-    return mx.array(out.reshape(sizes), dtype=_mx(gout).dtype)
+    # cumsum gives each true slot its compacted position; masked slots
+    # dump into one junk lane that is sliced off.
+    g0 = _mx(gout)
+    g = g0.reshape(-1)
+    n = g.shape[0]
+    m = mx.broadcast_to(_mx(mask), g0.shape).reshape(-1)
+    pos = mx.cumsum(m.astype(mx.int64)) - 1
+    dst = mx.where(m, pos, mx.full((n,), n, mx.int64))
+    scratch = mx.zeros(n + 1, g.dtype).at[dst].add(g)
+    return scratch[:int(np.prod(sizes))].reshape(sizes)
 
 
 def _unfold_backward(gin, input_sizes, dim, size, step):
@@ -5548,51 +5558,47 @@ def _unfold_backward(gin, input_sizes, dim, size, step):
     sizes = [int(s) for s in input_sizes]
     d = dim if dim >= 0 else dim + len(sizes)
     nw = g.shape[d]
-    keep = [i for i in range(g.ndim - 1) if i != d]
-    gt = np.array(mx.transpose(g, keep + [d, g.ndim - 1]))
-    rest = [i for i in range(len(sizes)) if i != d]
-    out = np.zeros(sizes, np.float32)
-    for combo in np.ndindex(*(sizes[i] for i in rest) or (1,)):
-        w = gt[combo]
-        base = [0] * len(sizes)
-        gi = 0
-        for ax in range(len(sizes)):
-            if ax != d:
-                base[ax] = combo[gi]; gi += 1
-        for wi in range(nw):
-            for kk in range(size):
-                pos = list(base)
-                pos[d] = wi * step + kk
-                out[tuple(pos)] += w[wi, kk]
-    return mx.array(out, dtype=g.dtype)
+    strides = [1] * len(sizes)
+    for i in range(len(sizes) - 2, -1, -1):
+        strides[i] = strides[i + 1] * sizes[i + 1]
+    terms = []
+    for ax in range(len(sizes)):
+        if ax == d:
+            terms.append((mx.arange(nw, dtype=mx.int64) * step,
+                          strides[d]))
+        else:
+            terms.append((mx.arange(sizes[ax], dtype=mx.int64),
+                          strides[ax]))
+    terms.append((mx.arange(size, dtype=mx.int64), strides[d]))
+    di = _scatter_dst(sizes, terms)
+    out = mx.zeros(int(np.prod(sizes)), g.dtype)
+    return out.at[di.reshape(-1)].add(g.reshape(-1)).reshape(sizes)
 
 
 def _upsample_nearest2d_backward(gout, output_size, input_size, scales_h=None,
                                  scales_w=None):
     # aten.upsample_nearest2d_backward: each output cell maps to input
     # floor(o * in/out); scatter-add.
-    g = np.array(_mx(gout))
+    g = _mx(gout)
     n, c, ih, iw = [int(v) for v in input_size]
     if output_size:
         oh, ow = [int(v) for v in output_size]
     else:
         oh = int(np.floor(ih * float(scales_h)))
         ow = int(np.floor(iw * float(scales_w)))
-    if scales_h is not None:
-        hi = np.minimum(
-            (np.arange(oh) * (1.0 / float(scales_h))).astype(np.int64), ih - 1)
-    else:
-        hi = np.minimum((np.arange(oh) * ih // oh), ih - 1)
-    if scales_w is not None:
-        wi = np.minimum(
-            (np.arange(ow) * (1.0 / float(scales_w))).astype(np.int64), iw - 1)
-    else:
-        wi = np.minimum((np.arange(ow) * iw // ow), iw - 1)
-    flat = np.broadcast_to(hi[:, None] * iw + wi[None, :], (oh, ow))
-    out = np.zeros((n, c, ih, iw), np.float32)
-    for b in range(n * c):
-        np.add.at(out[b].reshape(-1), flat.reshape(-1), g[b].reshape(-1))
-    return mx.array(out, dtype=_mx(gout).dtype)
+    hi = mx.minimum((mx.arange(oh, dtype=mx.float32)
+                     * (1.0 / float(scales_h))).astype(mx.int64), ih - 1) \
+        if scales_h is not None else mx.minimum(
+            mx.arange(oh, dtype=mx.int64) * ih // oh, ih - 1)
+    wi = mx.minimum((mx.arange(ow, dtype=mx.float32)
+                     * (1.0 / float(scales_w))).astype(mx.int64), iw - 1) \
+        if scales_w is not None else mx.minimum(
+            mx.arange(ow, dtype=mx.int64) * iw // ow, iw - 1)
+    cell = (hi[:, None] * iw + wi[None, :]).reshape(1, 1, oh, ow)
+    dst = (mx.arange(n * c, dtype=mx.int64) * (ih * iw)).reshape(
+        n, c, 1, 1) + mx.broadcast_to(cell, (n, c, oh, ow))
+    out = mx.zeros(n * c * ih * iw, g.dtype)
+    return out.at[dst.reshape(-1)].add(g.reshape(-1)).reshape(n, c, ih, iw)
 
 
 def _rrelu_with_noise_backward(gout, self, noise, lower, upper, training,
