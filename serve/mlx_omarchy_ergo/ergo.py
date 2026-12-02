@@ -1,6 +1,8 @@
 # Amazon Ergo (model_type "ergo") for mlx-lm. Written from transformers models/ergo/modeling_ergo.py
 # (Apache-2.0) and the released checkpoint layout of Amazon-FMR/Ergo, Ergo-mxfp8 and Ergo-bf16.
 
+import os
+import weakref
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -200,6 +202,26 @@ class DecoderLayer(nn.Module):
         return self.post_feedforward_layernorm(h.astype(mx.float32)) + self.feedforward_residual_scale * x
 
 
+class _NoEmbed(nn.Module):
+    """Stands in for the embedding on a pipeline rank that receives its hidden state: only the shape and dtype count."""
+
+    def __init__(self, dims: int):
+        super().__init__()
+        self._dims = dims
+
+    def __call__(self, x):
+        return mx.zeros((*x.shape, self._dims), mx.float32)
+
+
+class _NoHead(nn.Module):
+    def __init__(self, vocab: int):
+        super().__init__()
+        self.weight = mx.zeros((vocab, 1), mx.uint8)  # keeps weight.shape[0] for a token-sharing swap
+
+    def __call__(self, x):
+        raise RuntimeError("lm_head was pruned: only pipeline rank 0 computes logits")
+
+
 class ErgoModel(PipelineMixin, nn.Module):
     def __init__(self, args: ModelArgs):
         super().__init__()
@@ -207,6 +229,22 @@ class ErgoModel(PipelineMixin, nn.Module):
         self.embed_tokens = nn.Embedding(args.vocab_size, args.hidden_size)
         self.layers = [DecoderLayer(args, i) for i in range(args.num_hidden_layers)]
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        self._owner = None
+
+    def pipeline(self, group, *rest):
+        """The mlx-lm split (looked up late: omarchy-cluster replaces it), then, with MLX_OMARCHY_PIPELINE_PRUNE=1, drop the
+        tensors a rank never reads: the 8.6 GB float32 embedding on every rank but the first stage (rank size-1), and the
+        4.3 GB lm_head on every rank but 0. Pruning the head is safe only when rank 0 samples and shares the token, as
+        omarchy-cluster does; plain mlx-lm pipeline generation computes logits on every rank, so it stays off by default."""
+        PipelineMixin.pipeline(self, group, *rest)
+        rank, size = self.pipeline_rank, self.pipeline_size
+        if size == 1 or os.environ.get("MLX_OMARCHY_PIPELINE_PRUNE") != "1":
+            return
+        if rank != size - 1:
+            self.embed_tokens = _NoEmbed(self.args.hidden_size)
+        owner = self._owner() if self._owner is not None else None
+        if rank != 0 and owner is not None:
+            owner.lm_head = _NoHead(self.args.vocab_size)
 
     def _masks(self, h, layers, cache):
         made = {}
@@ -283,6 +321,7 @@ class Model(nn.Module):
         self.args = args
         self.model_type = args.model_type
         self.model = ErgoModel(args)
+        self.model._owner = weakref.ref(self)
         self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
     def __call__(self, inputs, cache=None, input_embeddings=None):

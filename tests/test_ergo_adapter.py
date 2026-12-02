@@ -101,20 +101,43 @@ class ErgoLogitsTests(unittest.TestCase):
         converted = dict(tree_flatten(model.parameters()))
         self.assertEqual(model.sanitize(converted).keys(), converted.keys())
 
-    def test_pipeline_split_keeps_the_layer_numbers(self):
+    def _split(self, rank, prune):
+        from unittest import mock
+
         model = _dense_model()
 
         class Group:
             def rank(self):
-                return 0
+                return rank
 
             def size(self):
                 return 2
 
-        model.model.pipeline(Group(), [3, 5])
+        with mock.patch.dict("os.environ", {"MLX_OMARCHY_PIPELINE_PRUNE": "1" if prune else "0"}):
+            model.model.pipeline(Group(), [3, 5])
+        return model
+
+    def test_pipeline_split_keeps_the_layer_numbers(self):
+        model = self._split(0, prune=False)
         self.assertEqual([model.args.is_sliding(i) for i in range(5, 8)], [layer.self_attn.is_sliding for layer in model.layers])
         self.assertEqual(len(model.make_cache()), 3)
         self.assertIsInstance(model.make_cache()[-1], importlib.import_module("mlx_lm.models.cache").KVCache)
+        self.assertEqual(model.model.embed_tokens.weight.shape, (128, 64))
+
+    def test_pruning_drops_only_the_tensors_a_rank_never_reads(self):
+        from mlx.utils import tree_flatten
+
+        last = dict(tree_flatten(self._split(0, prune=True).parameters()))
+        self.assertIn("lm_head.weight", last)
+        self.assertNotIn("model.embed_tokens.weight", last)
+        first = self._split(1, prune=True)
+        names = dict(tree_flatten(first.parameters()))
+        self.assertIn("model.embed_tokens.weight", names)
+        self.assertEqual(names["lm_head.weight"].dtype, mx.uint8)
+        with self.assertRaises(RuntimeError):
+            first.lm_head(mx.zeros((1, 64)))
+        unpruned = dict(tree_flatten(self._split(1, prune=False).parameters()))
+        self.assertEqual(unpruned["lm_head.weight"].dtype, mx.float32)
 
 
 class RegistrationTests(unittest.TestCase):
