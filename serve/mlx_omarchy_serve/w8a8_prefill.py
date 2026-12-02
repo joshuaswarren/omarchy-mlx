@@ -302,7 +302,7 @@ def _ensure_class_hooks() -> None:
             state = getattr(self, "_w8a8_shadow_state", None)
             if state is not None:
                 entry = state.moe.get(id(self))
-                if entry is not None and indices.size >= state.min_prefill_tokens * 4:
+                if entry is not None and sorted_indices and indices.size >= state.min_prefill_tokens * 8:
                     w_i8, w_scale, grp = entry
                     orig_dt = x.dtype
                     x_q, x_s = mx.fast.quantize_int8_act(x, group=grp)

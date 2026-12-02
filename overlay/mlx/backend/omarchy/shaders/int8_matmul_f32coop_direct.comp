@@ -193,7 +193,7 @@ void main() {
               for (uint j = 0u; j < 4u; ++j) {
                 const uint lc0 = sc * 32u + j * MAT;
                 coopMatStore(acc[i][j], Drain, dbase, MAT, gl_CooperativeMatrixLayoutRowMajor);
-                subgroupBarrier();
+                barrier();
                 for (uint e = lane; e < 64u; e += 32u) {
                   uint lr = lr0 + (e >> 3u);
                   uint lc = lc0 + (e & 7u);
@@ -207,7 +207,7 @@ void main() {
                     }
                   }
                 }
-                subgroupBarrier();
+                barrier();
                 if (chunked && done < group) {
                   acc[i][j] = coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(0.0f);
                 }
