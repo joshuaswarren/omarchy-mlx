@@ -664,6 +664,8 @@ def _bitwise_shift(a, b, op, name, arithmetic_fill):
     # the *promoted* dtype: left -> 0; right -> 0, or -1 arithmetic fill
     # on signed negatives. mx wraps the count (x86 shl/sar semantics)
     # — mask it to torch's.
+    a_arr = isinstance(a, mx.array)
+    b_arr = isinstance(b, mx.array)
     a, b = _mx(a), _mx(b)
     if not isinstance(a, mx.array):
         a = mx.array(a)
@@ -672,6 +674,12 @@ def _bitwise_shift(a, b, op, name, arithmetic_fill):
     if a.dtype in (mx.float32, mx.float16, mx.bfloat16) or \
             b.dtype in (mx.float32, mx.float16, mx.bfloat16):
         _raise(f"{name} on floating input")
+    # torch weak typing: a Python scalar operand takes the tensor
+    # operand's dtype instead of promoting the whole op to int32.
+    if a_arr and not b_arr:
+        b = b.astype(a.dtype)
+    elif b_arr and not a_arr:
+        a = a.astype(b.dtype)
     res = op(a, b)
     over = b >= _shift_bits(res.dtype)
     fill = mx.where(a < 0, -1, 0) if arithmetic_fill else mx.array(0, dtype=res.dtype)
@@ -3011,7 +3019,14 @@ def _complex(re, im):
     a, b = _mx(re), _mx(im)
     if a.dtype != mx.float32 or b.dtype != mx.float32:
         return _raise("aten.complex dtype: mx supports float32 only")
-    return a.astype(mx.complex64) + b.astype(mx.complex64) * 1j
+    # pack the lanes directly: building the imaginary part as
+    # b*1j computes 0*inf = NaN into the real lane on inf/NaN im.
+    z = np.empty(np.broadcast_shapes(np.asarray(a).shape,
+                                     np.asarray(b).shape),
+                 dtype=np.complex64)
+    z.real = np.broadcast_to(np.asarray(a), z.shape)
+    z.imag = np.broadcast_to(np.asarray(b), z.shape)
+    return mx.array(z)
 
 
 _FUNC_SPECS = {

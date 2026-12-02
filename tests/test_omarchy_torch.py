@@ -2483,6 +2483,17 @@ class TestOmarchyTorchBackend(unittest.TestCase):
                 self.assertTrue(
                     np.array_equal(got.astype(ref.numpy().dtype), ref.numpy()),
                     (name, args, got, ref))
+            # weak typing: a Python scalar operand takes the narrow
+            # tensor dtype instead of promoting the op to int32
+            narrow = torch.tensor([64, -4, 30], dtype=torch.int8)
+            for args in ((narrow, 1), (2, narrow)):
+                ref = fn(*args)
+                got = np.array(ATEN_TABLE[name](*[
+                    mx.array(t.numpy()) if isinstance(t, torch.Tensor) else t
+                    for t in args]))
+                self.assertTrue(
+                    np.array_equal(got.astype(ref.numpy().dtype), ref.numpy()),
+                    (name, args, got, ref))
             with self.assertRaises(NotImplementedError):
                 ATEN_TABLE[name](mx.array(vals.numpy().astype(np.float32)),
                                  mx.array(sh.numpy()))
@@ -2517,6 +2528,18 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         self.assertTrue(
             np.array_equal(got, ref.numpy()),
             (got, ref))
+        # inf/NaN in the imaginary part must not NaN-poison the real
+        # lane (arithmetic construction computes 0*inf = NaN)
+        re2 = torch.tensor([1.0, 0.0])
+        im2 = torch.tensor([float("inf"), float("nan")])
+        ref2 = torch.complex(re2, im2)
+        got2 = np.array(ATEN_TABLE["complex"](
+            mx.array(re2.numpy()), mx.array(im2.numpy())))
+        self.assertTrue(
+            np.array_equal(got2.real, ref2.numpy().real) and
+            np.array_equal(np.isnan(got2.imag), np.isnan(ref2.numpy().imag)) and
+            np.array_equal(np.isinf(got2.imag), np.isinf(ref2.numpy().imag)),
+            (got2, ref2))
         with self.assertRaises(NotImplementedError):
             ATEN_TABLE["complex"](mx.array(re.numpy()).astype(mx.float16),
                                   mx.array(im.numpy()).astype(mx.float16))
