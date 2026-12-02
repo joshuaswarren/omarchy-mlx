@@ -400,6 +400,37 @@ def _conv2d(a, w, b=None, stride=1, padding=0, dilation=1, groups=1):
         y = y + _mx(b).reshape(1, 1, 1, -1)
     return y.transpose(0, 3, 1, 2)
 
+
+def _conv_nd(a, w, b, stride, padding, dilation, groups, nd,
+             transposed=False, output_padding=0):
+    # torch conv{1,3}d / conv_transpose{1,2,3}d: input NC* -> mx N*C;
+    # torch conv weight (O,I,*K) and conv_transpose weight (I,O,*K) both
+    # map to the mx layout (O,*K,I). mx transposed convs are groups=1 only.
+    if groups != 1:
+        return _raise("grouped conv")
+    x = _mx(a).transpose(0, *range(2, 2 + nd), 1)
+    wt = _mx(w)
+    if transposed:
+        wt = wt.transpose(1, *range(2, 2 + nd), 0)
+    else:
+        wt = wt.transpose(0, *range(2, 2 + nd), 1)
+
+    def tup(v):
+        if isinstance(v, (list, tuple)):
+            return tuple(v) if nd > 1 else int(v[0])
+        return (v,) * nd if nd > 1 else int(v)
+
+    kw = dict(stride=tup(stride), padding=tup(padding),
+              dilation=tup(dilation))
+    fn = getattr(mx, "conv%dd" % nd) if not transposed else \
+        getattr(mx, "conv_transpose%dd" % nd)
+    if transposed:
+        kw["output_padding"] = tup(output_padding)
+    y = fn(x, wt, **kw)
+    if b is not None:
+        y = y + _mx(b).reshape((1,) * (nd + 1) + (-1,))
+    return y.transpose(0, nd + 1, *range(1, nd + 1))
+
 def _sort(a, dim=-1, descending=False, stable=False, **k):
     """aten.sort: values + indices along dim. stable=True is DEFERRED: mx
     gives no stability guarantee we can check, so we refuse rather than
@@ -2899,6 +2930,21 @@ _FUNC_SPECS = {
     "im2col": _im2col,
     "col2im": _col2im,
     "conv2d": _conv2d,
+    # conv extras, PT-AL-ae — groups!=1 defers (mx transposed convs are
+    # groups=1 only, and the existing conv2d keeps the same gate)
+    "conv1d": lambda a, w, b=None, s=1, p=0, d=1, g=1:
+        _conv_nd(a, w, b, s, p, d, g, 1),
+    "conv3d": lambda a, w, b=None, s=1, p=0, d=1, g=1:
+        _conv_nd(a, w, b, s, p, d, g, 3),
+    "conv_transpose1d":
+        lambda a, w, b=None, s=1, p=0, op=0, g=1, d=1:
+            _conv_nd(a, w, b, s, p, d, g, 1, True, op),
+    "conv_transpose2d":
+        lambda a, w, b=None, s=1, p=0, op=0, g=1, d=1:
+            _conv_nd(a, w, b, s, p, d, g, 2, True, op),
+    "conv_transpose3d":
+        lambda a, w, b=None, s=1, p=0, op=0, g=1, d=1:
+            _conv_nd(a, w, b, s, p, d, g, 3, True, op),
     "sort": _sort,
     "argsort": _argsort,
     "msort": _msort,
