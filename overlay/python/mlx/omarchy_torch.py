@@ -353,6 +353,75 @@ def _pad_width(a, p):
         pairs[a.ndim - 1 - i] = (int(p[2 * i]), int(p[2 * i + 1]))
     return tuple(pairs)
 
+
+def _pad_nonconst_rank_ok(a, npairs):
+    # torch's non-constant pads (generic aten.pad and the
+    # reflection_padNd/replication_padNd ops alike) accept an input of
+    # rank exactly npairs+1 or npairs+2 — the extra rank is a
+    # batch/channel prefix, nothing more.
+    return npairs + 1 <= a.ndim <= npairs + 2
+
+
+def _pad_torch(a, p, mode="constant", value=None):
+    # aten.pad(input, pad, mode, value): pad is last-dim-first (l, r,
+    # t, b, ...). mx modes: constant -> mx.pad constant, reflect ->
+    # mx.pad reflect (same border-excluded convention), replicate ->
+    # mx.pad edge, circular -> composed index wrap (mx has no wrap mode).
+    # Divergences deferred: reflect requires each pad < dim size (mx
+    # would reflect repeatedly where torch errors), and non-constant
+    # pads honor torch's rank/pair limits.
+    a = _mx(a)
+    pairs = _pad_width(a, p)
+    if mode == "constant":
+        return mx.pad(a, pairs, mode="constant",
+                      constant_values=0 if value is None else value)
+    if mode in ("reflect", "replicate", "circular"):
+        npairs = len(p) // 2
+        if not _pad_nonconst_rank_ok(a, npairs):
+            return _raise(f"aten.pad {mode} rank {a.ndim} pairs {npairs}")
+        if mode == "reflect":
+            for i in range(npairs):
+                d = a.ndim - 1 - i
+                if pairs[d][0] >= a.shape[d] or pairs[d][1] >= a.shape[d]:
+                    return _raise("aten.pad reflect pad >= dim")
+            return mx.pad(a, pairs, mode="reflect")
+        if mode == "replicate":
+            return mx.pad(a, pairs, mode="edge")
+        out = a
+        for d in range(a.ndim):
+            lo, hi = pairs[d]
+            # torch errors when a circular pad exceeds its dim ("wraps
+            # around more than once"); defer rather than keep wrapping.
+            if lo > a.shape[d] or hi > a.shape[d]:
+                return _raise("aten.pad circular pad > dim")
+            if lo or hi:
+                idx = mx.arange(-lo, a.shape[d] + hi) % a.shape[d]
+                out = mx.take(out, idx, axis=d)
+        return out
+    return _raise(f"aten.pad mode {mode}")
+
+
+def _reflection_pad_nd(a, p):
+    # aten.reflection_padNd: N fixed trailing dims; same rank/pair and
+    # pad<dim rules as the generic reflect path.
+    a = _mx(a)
+    pairs = _pad_width(a, p)
+    npairs = len(p) // 2
+    if not _pad_nonconst_rank_ok(a, npairs):
+        return _raise(f"aten.reflection_pad{npairs}d rank {a.ndim}")
+    for d in range(a.ndim):
+        if pairs[d][0] >= a.shape[d] or pairs[d][1] >= a.shape[d]:
+            return _raise("aten.reflection_pad pad >= dim")
+    return mx.pad(a, pairs, mode="reflect")
+
+
+def _replication_pad_nd(a, p):
+    a = _mx(a)
+    npairs = len(p) // 2
+    if not _pad_nonconst_rank_ok(a, npairs):
+        return _raise(f"aten.replication_pad{npairs}d rank {a.ndim}")
+    return mx.pad(a, _pad_width(a, p), mode="edge")
+
 def _shape_of(a, k):
     if len(a) == 1:
         return tuple(a[0]) if isinstance(a[0], (list, tuple)) else (a[0],)
@@ -3248,7 +3317,17 @@ _FUNC_SPECS = {
     "take_along_dim": lambda a, i, dim: mx.take_along_axis(a, _int_index(i, "aten.take_along_dim"), axis=dim),
     "index": _aten_index,
     "tril": lambda a, k=0: mx.tril(a, k), "triu": lambda a, k=0: mx.triu(a, k),
-    "pad": lambda a, p, mode="constant", value=0: mx.pad(a, _pad_width(a, p)),
+    # padding family (PT-AL-p): mode routing + reflect/replicate/circular
+    # contracts; the generic op defers outside torch's rank/pad limits.
+    "pad": _pad_torch,
+    "constant_pad_nd": lambda a, p, value=0.0: mx.pad(
+        _mx(a), _pad_width(a, p), mode="constant", constant_values=value),
+    "reflection_pad1d": _reflection_pad_nd,
+    "reflection_pad2d": _reflection_pad_nd,
+    "reflection_pad3d": _reflection_pad_nd,
+    "replication_pad1d": _replication_pad_nd,
+    "replication_pad2d": _replication_pad_nd,
+    "replication_pad3d": _replication_pad_nd,
     "tile": lambda a, d: mx.tile(a, tuple(d)),
     "repeat": lambda a, *d: mx.tile(a, tuple(d[0]) if len(d) == 1 and isinstance(d[0], (list, tuple)) else tuple(d)),
     "movedim": lambda a, src, dst: mx.moveaxis(a, src, dst),
