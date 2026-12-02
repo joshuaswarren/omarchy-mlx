@@ -5691,19 +5691,25 @@ def _adaptive_avg_pool3d_backward(g, x):
 
 def _cdist_backward(g, x1, x2, p, cdist=None):
     g, x1, x2 = _mx(g), _mx(x1), _mx(x2)
-    d = x1[:, None, :] - x2[None, :, :]
-    if float(p) == 1.0:
+    d = x1[..., :, None, :] - x2[..., None, :, :]   # (..., P, M, D)
+    p = float(p)
+    if p == 1.0:
         coef = mx.sign(d)
+    elif p == 0.0:
+        coef = mx.zeros_like(d)
+    elif p == float("inf"):
+        dist = mx.max(mx.abs(d), axis=-1)
+        coef = mx.sign(d) * (mx.abs(d) == dist[..., None])
     else:
-        dist = mx.sqrt(mx.sum(mx.square(d), axis=-1)) if float(p) == 2.0 \
+        dist = mx.sqrt(mx.sum(mx.square(d), axis=-1)) if p == 2.0 \
             else mx.power(mx.sum(mx.power(mx.abs(d), p), axis=-1), 1.0 / p)
         dist = mx.maximum(dist, mx.array(1e-8, dist.dtype))
-        if float(p) == 2.0:
+        if p == 2.0:
             coef = d / dist[..., None]
         else:
             coef = (mx.power(mx.abs(d), p - 1) * mx.sign(d)
                     / mx.power(dist, p - 1)[..., None])
-    return mx.sum(g[..., None] * coef, axis=1)
+    return mx.sum(g[..., None] * coef, axis=-2)
 
 
 def _pdist_backward(g, x, p, pdist=None):
@@ -5771,8 +5777,11 @@ def _affine_grid_generator(theta, size, align_corners=False):
     N = theta.shape[0]
     H, W = int(size[-2]), int(size[-1])
     if align_corners:
-        ys = (mx.arange(H, dtype=mx.float32) / max(H - 1, 1)) * 2 - 1
-        xs = (mx.arange(W, dtype=mx.float32) / max(W - 1, 1)) * 2 - 1
+        # a size-1 axis degenerates to 0.0 (aten emits 0, not -1).
+        ys = mx.zeros(H, mx.float32) if H == 1 else (
+            mx.arange(H, dtype=mx.float32) / (H - 1)) * 2 - 1
+        xs = mx.zeros(W, mx.float32) if W == 1 else (
+            mx.arange(W, dtype=mx.float32) / (W - 1)) * 2 - 1
     else:
         ys = (mx.arange(H, dtype=mx.float32) * 2 + 1) / H - 1
         xs = (mx.arange(W, dtype=mx.float32) * 2 + 1) / W - 1
@@ -5791,60 +5800,70 @@ def _embedding_bag_fwd(weight, indices, offsets, scale_grad_by_freq=False,
     # aten: per_sample_weights only supported with mode='sum'
     if per_sample_weights is not None and mode != 0:
         raise NotImplementedError("_embedding_bag per_sample_weights mode")
-    nb = len(off) - 1 if include_last_offset else len(off)
-    bounds = [int(v) for v in np.array(off)]
-    if not include_last_offset:
-        bounds.append(idx.shape[0])
+    nb = off.shape[0] - 1 if include_last_offset else off.shape[0]
     if padding_idx is None:
         padding_idx = -1
     psw = None if per_sample_weights is None else _mx(per_sample_weights)
-    o2b_list = []
-    bags, bsz_list, midx_list = [], [], []
-    for b in range(nb):
-        seg = idx[bounds[b]:bounds[b + 1]]
-        o2b_list += [b] * len(seg)
-        keep_np = np.array(seg) != int(padding_idx)
-        sel_np = np.array(seg)[keep_np]
-        sel = w[mx.array(sel_np)] if len(sel_np) else None
-        if psw is not None:
-            if sel is not None:
-                sel = sel * psw[mx.array(
-                    np.arange(bounds[b], bounds[b + 1])[keep_np])][:, None]
-        if mode == 0:
-            rows = w[seg]
-            if int(padding_idx) >= 0:
-                rows = mx.where((seg == int(padding_idx))[:, None],
-                                mx.zeros_like(rows), rows)
-            if psw is not None:
-                rows = rows * psw[bounds[b]:bounds[b + 1], None]
-            bags.append(mx.sum(rows, axis=0))
-        elif mode == 1:
-            bags.append(mx.mean(sel, axis=0) if sel is not None
-                        else mx.zeros((w.shape[1],), dtype=w.dtype))
-        else:
-            if sel is not None:
-                bags.append(mx.max(sel, axis=0))
-                pos = mx.argmax(sel, axis=0)
-                midx_list.append(mx.take_along_axis(
-                    mx.array(sel_np, dtype=mx.int32),
-                    pos.astype(mx.int32), axis=0))
-            else:
-                bags.append(mx.zeros((w.shape[1],), dtype=w.dtype))
-                midx_list.append(mx.zeros((w.shape[1],), dtype=mx.int32))
-        bsz_list.append(int(keep_np.sum()))
-    out = mx.stack(bags)
-    # aten aux contract: sum leaves offset2bag/bag_size/max_indices as
-    # (0,), zeros(nb), zeros(nb); mean/max populate offset2bag+bag_size;
-    # max alone gives max_indices (nb, dim) of weight-row indices.
+    npos = idx.shape[0]
+    # bag of each flat index position: for include_last_offset the bags
+    # are off[b]..off[b+1]; otherwise bag b starts at off[b] and runs to
+    # the next offset (or the end). Positions outside every bag and the
+    # padding_idx slot scatter into a junk lane that is sliced off.
+    if include_last_offset:
+        o2b = mx.searchsorted(off[1:], mx.arange(npos, dtype=off.dtype),
+                              side="right")
+    else:
+        o2b = mx.searchsorted(off, mx.arange(npos, dtype=off.dtype),
+                              side="right") - 1
+    o2b = o2b.astype(mx.int64)
+    inbag = (o2b >= 0) & (o2b < nb)
+    kept = inbag & (idx != int(padding_idx))
+    rows = mx.take(w, idx, axis=0)
+    if psw is not None:
+        rows = rows * psw[:, None]
     if mode == 0:
-        o2b = mx.zeros((0,), dtype=mx.int32)
+        # sum includes padding positions as zeroed rows (mask them to
+        # zero but keep them in-bag, matching the old loop's where()).
+        rows = mx.where(kept[:, None], rows, mx.zeros_like(rows))
+        dst = mx.where(inbag, o2b, mx.full((npos,), nb, mx.int64))
+        out = mx.zeros((nb + 1, w.shape[1]), dtype=rows.dtype).at[
+            dst].add(rows)[:nb]
+        o2b_aux = mx.zeros((0,), dtype=mx.int32)
         bsz = mx.zeros((nb,), dtype=mx.int32)
         midx = mx.zeros((nb,), dtype=mx.int32)
-    else:
-        o2b = mx.array(o2b_list, dtype=mx.int32)
-        bsz = mx.array(bsz_list, dtype=mx.int32)
-        midx = (mx.stack(midx_list) if mode == 2 else bsz)
-    return out, o2b, bsz, midx
+        return out, o2b_aux, bsz, midx
+    dst = mx.where(kept, o2b, mx.full((npos,), nb, mx.int64))
+    cnt = mx.zeros((nb + 1,), dtype=mx.int64).at[dst].add(
+        mx.ones((npos,), dtype=mx.int64))[:nb]
+    # aten aux: offset2bag lists every covered position (padding too),
+    # bag_size counts kept positions.
+    o2b_aux = mx.where(inbag, o2b, mx.zeros_like(o2b)).astype(mx.int32)
+    bsz = cnt.astype(mx.int32)
+    if mode == 1:
+        sums = mx.zeros((nb + 1, w.shape[1]), dtype=rows.dtype).at[
+            dst].add(rows)[:nb]
+        out = sums / mx.maximum(
+            cnt.astype(sums.dtype)[:, None], mx.ones((nb, 1), sums.dtype))
+        return out, o2b_aux, bsz, bsz
+    # mode == 2 (max): scatter-max for the values, then scatter-min of
+    # the weight-row index among positions equal to the max (first tie).
+    maxv = mx.full((nb + 1, w.shape[1]), float("-inf"),
+                   dtype=rows.dtype).at[dst].maximum(rows)
+    vals = maxv[:nb]
+    empty = cnt == 0
+    vals = mx.where(empty[:, None], mx.zeros_like(vals), vals)
+    ismax = (rows == mx.take(maxv, mx.clip(dst, 0, nb), axis=0)) & kept[:, None]
+    BIG = npos + 1
+    cand = mx.where(ismax, mx.broadcast_to(
+        mx.arange(npos, dtype=mx.int64)[:, None], rows.shape),
+        mx.full(rows.shape, BIG, mx.int64))
+    cols = mx.broadcast_to(
+        mx.arange(w.shape[1], dtype=mx.int64)[None, :], rows.shape)
+    mi = mx.full((nb + 1, w.shape[1]), BIG, dtype=mx.int64).at[
+        (dst[:, None], cols)].minimum(cand)[:nb]
+    midx = mx.where(empty[:, None] | (mi == BIG),
+                    mx.zeros_like(mi), idx[mx.clip(mi, 0, npos - 1)])
+    return vals, o2b_aux, bsz, midx.astype(mx.int32)
 
 
 _FUNC_SPECS = {
