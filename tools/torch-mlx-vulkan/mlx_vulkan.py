@@ -1740,7 +1740,8 @@ def _masked_scatter_backward(g, mask, sizes):
     # gather grad_output at the mask's true positions (flat order),
     # zero-padded back out to `sizes`. The count is data-dependent,
     # so it is read eagerly.
-    g, m = _mx(g).reshape(-1), _mx(mask).reshape(-1)
+    m = _bool_mask(mask, "aten.masked_scatter_backward").reshape(-1)
+    g = _mx(g).reshape(-1)
     cnt = int(mx.sum(m.astype(mx.int32)).item())
     pos = mx.argsort(1 - m.astype(mx.int32))[:cnt]
     n = 1
@@ -4258,7 +4259,9 @@ def _diagonal_scatter(self, src, offset=0, dim1=0, dim2=1):
 
 def _masked_scatter(self, mask, source):
     t = _mx(self)
-    fm = mx.broadcast_to(_mx(mask).astype(mx.bool_), t.shape).reshape(-1)
+    # aten.masked_scatter's mask is bool by contract; defer a non-bool arg
+    # rather than astype (an int tensor is positions-ish, not a mask).
+    fm = mx.broadcast_to(_bool_mask(mask, "aten.masked_scatter"), t.shape).reshape(-1)
     src = _mx(source).reshape(-1)
     cnt = int(np.array(mx.sum(fm.astype(mx.int32))))
     rank = mx.cumsum(fm.astype(mx.int32), axis=0) - 1
@@ -4298,6 +4301,10 @@ def _scatter(self, dim, index, src):
     if dim < 0:
         dim += t.ndim
     idx = _mx(index)
+    if mx.issubdtype(idx.dtype, mx.bool_):
+        # a bool index is a mask in aten, never 0/1 positions - defer
+        # rather than write the wrong slots.
+        return _raise("aten.scatter: a bool index tensor is a mask, not an int index")
     if _scatter_dup_count(idx, dim, t.shape):
         if t.ndim == 2:
             return _scatter_ordered(t, dim, idx, src)
@@ -4323,6 +4330,8 @@ def _scatter_reduce(self, dim, index, src, reduce, include_self=True):
     if dim < 0:
         dim += t.ndim
     idx = _mx(index)
+    if mx.issubdtype(idx.dtype, mx.bool_):
+        return _raise("aten.scatter_reduce: a bool index tensor is a mask, not an int index")
     if _scatter_dup_count(idx, dim, t.shape):
         if reduce == "sum" and include_self and t.ndim == 2:
             return _scatter_ordered(t, dim, idx, src, add=True)

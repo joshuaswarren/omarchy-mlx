@@ -5130,6 +5130,31 @@ def test_bool_index_defers():
     # ...but a non-bool mask defers instead of silently astype'ing to bool
     assert raises(mlx_vulkan.ATEN_TABLE["masked_fill"], xm,
                   torch.tensor([1, 0, 1, 0], dtype=torch.int64).unsqueeze(0).expand(3, -1), -1.0)
+    # scatter family: a bool index is a mask in aten, never 0/1 positions -
+    # defer rather than write the wrong slots.
+    bidx = torch.tensor([[True, False], [False, True]])
+    assert raises(mlx_vulkan.ATEN_TABLE["scatter"], xm, 0, bidx, xm[:, :2])
+    assert raises(mlx_vulkan.ATEN_TABLE["scatter_add"], xm, 0, bidx, xm[:, :2])
+    assert raises(mlx_vulkan.ATEN_TABLE["scatter_reduce"], xm, 0, bidx,
+                  xm[:, :2], "sum")
+    # masked_scatter: the bool mask lowers; a non-bool mask defers.
+    mflat = torch.tensor([True, False, True] + [False] * 9)
+    got = mlx_vulkan.ATEN_TABLE["masked_scatter"](
+        xm, mflat, torch.tensor([7.0, 8.0, 9.0]))
+    ref = torch.ops.aten.masked_scatter(x.clone(), mflat,
+                                        torch.tensor([7.0, 8.0, 9.0]))
+    assert np.array_equal(_np(got), ref.numpy()), (_np(got), ref.numpy())
+    assert raises(mlx_vulkan.ATEN_TABLE["masked_scatter"], xm,
+                  torch.tensor([1, 0, 1] + [0] * 9, dtype=torch.int64),
+                  torch.tensor([7.0, 8.0, 9.0]))
+    assert raises(mlx_vulkan.ATEN_TABLE["masked_scatter_backward"],
+                  torch.tensor([1.0, 2.0]),
+                  torch.tensor([1, 0, 1] + [0] * 9, dtype=torch.int64), [12])
+    # index_add/copy/fill: a bool index is a mask, not an int - defer.
+    bcol = torch.tensor([True, False, True])
+    assert raises(mlx_vulkan.ATEN_TABLE["index_add"], xm, 0, bcol, xm)
+    assert raises(mlx_vulkan.ATEN_TABLE["index_copy"], xm, 0, bcol, xm)
+    assert raises(mlx_vulkan.ATEN_TABLE["index_fill"], xm, 0, bcol, -1.0)
     # the int paths still lower normally
     got = mlx_vulkan.ATEN_TABLE["index_select"](xm, 0, torch.tensor([0, 2]))
     ref = torch.index_select(x, 0, torch.tensor([0, 2]))
