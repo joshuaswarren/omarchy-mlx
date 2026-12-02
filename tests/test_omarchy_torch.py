@@ -1236,6 +1236,11 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         normals, subnormals (the bit path cannot use a float prescale),
         zero and inf; matrix_exp covers small- and large-norm inputs;
         cross covers dim=None's first-size-3-dim rule and broadcast."""
+    def test_view_equality_parity(self):
+        """PT-AL-j: aten.broadcast_to, aten.sum_to_size,
+        aten.as_strided_copy and aten.equal lower in the wheel
+        backend — parity vs torch on shape manipulation and the
+        whole-tensor predicate."""
         import mlx.core as mx
         import numpy as np
         import torch
@@ -1309,6 +1314,59 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         got = ATEN_TABLE["linalg_cross"](to_mx(a3), to_mx(b3))
         self.assertTrue(np.allclose(np.array(got),
                                     torch.linalg.cross(a3, b3).numpy()))
+        # broadcast_to: up-rank and same-rank widening, fp32 and bf16
+        for dt in (torch.float32, torch.bfloat16):
+            v = torch.arange(6).reshape(2, 3).to(dt)
+            for shape in [(4, 2, 3), (2, 3), (1, 2, 3)]:
+                ref = torch.broadcast_to(v, shape)
+                got = ATEN_TABLE["broadcast_to"](to_mx(v), list(shape))
+                self.assertEqual(tuple(got.shape), shape)
+                self.assertTrue(torch.equal(
+                    torch.from_numpy(
+                        np.array(got.astype(mx.float32))).bfloat16()
+                    if dt == torch.bfloat16 else
+                    torch.from_numpy(np.array(got)),
+                    ref.float() if dt == torch.bfloat16 else ref))
+
+        # sum_to_size: leading-dim collapse, size-1 keepdim sums, exact
+        x = torch.randn(4, 3, 2, 5)
+        for size in ([3, 2, 5], [1, 2, 5], [1, 1, 5], [2, 5]):
+            ref = torch.ops.aten.sum_to_size(x, list(size))
+            got = ATEN_TABLE["sum_to_size"](to_mx(x), list(size))
+            self.assertEqual(tuple(got.shape), tuple(size))
+            self.assertTrue(np.allclose(np.array(got), ref.numpy()))
+
+        # as_strided_copy: transpose, offset crop, step-2 slice — each
+        # is a non-overlapping view, so the gather copy matches torch
+        b = torch.arange(24).reshape(4, 6)
+        for size, stride, off in [((6, 4), (1, 6), 0),
+                                  ((2, 3), (6, 1), 7),
+                                  ((2, 3), (12, 2), 1)]:
+            ref = b.as_strided(size, stride, off)
+            got = ATEN_TABLE["as_strided_copy"](
+                to_mx(b), list(size), list(stride), off)
+            self.assertEqual(tuple(got.shape), tuple(size))
+            self.assertTrue(torch.equal(
+                torch.from_numpy(np.array(got)), ref),
+                (size, stride, off))
+        # an overlapping stride (the broadcast read 0) defers to the
+        # CPU path rather than materializing wrong values
+        self.assertRaises(
+            NotImplementedError,
+            ATEN_TABLE["as_strided_copy"],
+            to_mx(b), (4, 4), (6, 0), 0)
+
+        # equal: same content, different values, shape mismatch, bf16
+        e1 = torch.arange(12).reshape(3, 4)
+        e2 = e1.clone(); e3 = e1.clone(); e3[1, 1] = 99
+        self.assertTrue(ATEN_TABLE["equal"](to_mx(e1), to_mx(e2)))
+        self.assertFalse(ATEN_TABLE["equal"](to_mx(e1), to_mx(e3)))
+        self.assertFalse(ATEN_TABLE["equal"](to_mx(e1),
+                                             to_mx(e1.reshape(4, 3))))
+        b1 = torch.randn(5).bfloat16()
+        self.assertEqual(
+            bool(ATEN_TABLE["equal"](to_mx(b1), to_mx(b1.clone()))),
+            torch.equal(b1, b1.clone()))
 
 
     def test_im2col_col2im_parity(self):
