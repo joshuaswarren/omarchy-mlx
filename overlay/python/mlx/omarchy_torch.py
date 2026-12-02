@@ -695,11 +695,13 @@ def _lu_factor_ex(a, pivot=True, check_errors=False):
     lu_, piv = mx.linalg.lu_factor(a)
     piv = piv.astype(mx.int32) + 1
     diag = np.abs(np.array(mx.diagonal(lu_, axis1=-2, axis2=-1)))
-    info = mx.zeros(lu_.shape[:-2], dtype=mx.int32)
-    if a.ndim == 2:
-        z = np.flatnonzero(diag == 0)
+    info = np.zeros(lu_.shape[:-2], dtype=np.int32)
+    for bidx in np.ndindex(diag.shape[:-1] or (1,)):
+        row = diag if a.ndim == 2 else diag[bidx]
+        z = np.flatnonzero(row == 0)
         if z.size:
-            info = mx.array(int(z[0]) + 1, dtype=mx.int32)
+            info[bidx if a.ndim > 2 else ()] = int(z[0]) + 1
+    info = mx.array(info)
     return lu_, piv, info
 
 
@@ -754,9 +756,11 @@ def _linalg_lstsq(a, b, rcond=None, driver=None):
     rank = mx.sum(rank_mask.astype(mx.int32)).astype(mx.int64)
     Sinv = mx.where(rank_mask, 1.0 / mx.maximum(S, 1e-30), 0.0)
     k = min(m, n)
-    sol = Vt.mT[:, :k] @ (Sinv[:, None] * (U.mT[:k] @ b))
+    Utb = U.mT[:k] @ b
+    sol = Vt.mT[:, :k] @ (Utb * Sinv.reshape(
+        Sinv.shape + (1,) * (Utb.ndim - Sinv.ndim)))
     want_res = driver in ("gelsd", "gels", "gelss") and m > n
-    residuals = mx.sum((b - a @ sol) ** 2, axis=-2) if want_res \
+    residuals = mx.sum((b - a @ sol) ** 2, axis=-b.ndim) if want_res \
         else mx.zeros((0,), dtype=b.dtype)
     if driver == "gels":
         rank = mx.zeros((0,), dtype=mx.int64)
@@ -819,9 +823,9 @@ def _matrix_power(a, n):
     a = _mx(a)
     n = int(n)
     if n == 0:
-        return mx.eye(a.shape[-1], dtype=a.dtype)
+        return mx.broadcast_to(mx.eye(a.shape[-1], dtype=a.dtype), a.shape)
     base = a if n > 0 else mx.linalg.inv(a)
-    out = mx.eye(a.shape[-1], dtype=a.dtype)
+    out = mx.broadcast_to(mx.eye(a.shape[-1], dtype=a.dtype), a.shape)
     for _ in range(abs(n)):
         out = out @ base
     return out
@@ -854,11 +858,13 @@ def _linalg_cholesky_ex(a, upper=False, check_errors=False):
     a = _mx(a)
     L = mx.linalg.cholesky(a, upper=upper)
     diag = np.array(mx.diagonal(L, axis1=-2, axis2=-1))
-    info = mx.zeros(a.shape[:-2], dtype=mx.int32)
-    if a.ndim == 2:
-        z = np.flatnonzero(~np.isfinite(diag) | (diag <= 0))
+    info = np.zeros(a.shape[:-2], dtype=np.int32)
+    for bidx in np.ndindex(diag.shape[:-1] or (1,)):
+        row = diag if a.ndim == 2 else diag[bidx]
+        z = np.flatnonzero(~np.isfinite(row) | (row <= 0))
         if z.size:
-            info = mx.array(int(z[0]) + 1, dtype=mx.int32)
+            info[bidx if a.ndim > 2 else ()] = int(z[0]) + 1
+    info = mx.array(info)
     return L, info
 
 
@@ -5081,7 +5087,9 @@ _FUNC_SPECS = {
         mx.sqrt(mx.sum(_mx(a) ** 2, axis=tuple(dim), keepdims=keepdim)),
     "nuclear_norm": lambda a, dim=(-2, -1), keepdim=False:
         _norm_keepdim(_matrix_norm_ord(a, "nuc", dim), dim, keepdim, _mx(a).ndim),
-    "logdet": lambda a: mx.linalg.slogdet(_mx(a))[1],
+    "logdet": lambda a: mx.where(
+        mx.linalg.slogdet(_mx(a))[0] < 0,
+        mx.array(float("nan")), mx.linalg.slogdet(_mx(a))[1]),
     "matrix_power": _matrix_power,
     "linalg_matrix_power": _matrix_power,
     "linalg_matmul": lambda a, b: mx.matmul(_mx(a), _mx(b)),

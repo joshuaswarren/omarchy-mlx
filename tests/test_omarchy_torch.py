@@ -3623,6 +3623,17 @@ class TestHistogramFamily(unittest.TestCase):
               torch.ops.aten.lu_solve(Bb, lu_b, piv_b))
         close(ATEN_TABLE["lu_unpack"](lu_b, piv_b),
               torch.ops.aten.lu_unpack(lu_b, piv_b))
+        # batched info: the second element is singular / non-PSD
+        As = torch.stack([torch.eye(3), torch.diag(
+            torch.tensor([1.0, 0.0, 1.0]))])
+        _, _, ig = ATEN_TABLE["linalg_lu_factor_ex"](m(As.numpy()))
+        _, _, ir = torch.ops.aten.linalg_lu_factor_ex(As)
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(ig)), ir))
+        Cs = torch.stack([torch.eye(3), torch.diag(
+            torch.tensor([1.0, -1.0, 1.0]))])
+        _, ic = ATEN_TABLE["linalg_cholesky_ex"](m(Cs.numpy()))
+        _, icr = torch.ops.aten.linalg_cholesky_ex(Cs)
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(ic)), icr))
 
         # Householder reflectors (geqrf runs on torch; orgqr consumes the
         # packed form — the geqrf binding itself rides PT-AL-w)
@@ -3674,6 +3685,10 @@ class TestHistogramFamily(unittest.TestCase):
         for drv in ("gelsd", "gels", "gelss", "gelsy"):
             close(ATEN_TABLE["linalg_lstsq"](At, Bt, driver=drv),
                   torch.ops.aten.linalg_lstsq(At, Bt, driver=drv))
+        bv = torch.randn(6)
+        for drv in ("gelsd", "gels", "gelss", "gelsy"):
+            close(ATEN_TABLE["linalg_lstsq"](At, bv, driver=drv),
+                  torch.ops.aten.linalg_lstsq(At, bv, driver=drv))
 
         # condition numbers and matrix norms across the ord vocabulary
         for p in (None, "fro", "nuc", 1, -1, 2, -2,
@@ -3691,6 +3706,11 @@ class TestHistogramFamily(unittest.TestCase):
         close(ATEN_TABLE["linalg_svdvals"](am), torch.ops.aten.linalg_svdvals(A))
         close(ATEN_TABLE["logdet"](torch.tensor([[2.0, 0.5], [0.5, 1.5]])),
               torch.ops.aten.logdet(torch.tensor([[2.0, 0.5], [0.5, 1.5]])))
+        self.assertTrue(np.isnan(np.array(ATEN_TABLE["logdet"](
+            m(torch.tensor([[0.0, 1.0], [1.0, 0.0]]).numpy())))))
+        for n in (0, 2):
+            close(ATEN_TABLE["linalg_matrix_power"](m(Ab.numpy()), n),
+                  torch.ops.aten.linalg_matrix_power(Ab, n))
         for n in (0, 3, -2):
             close(ATEN_TABLE["linalg_matrix_power"](am, n),
                   torch.ops.aten.linalg_matrix_power(A, n))
