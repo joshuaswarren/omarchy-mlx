@@ -37,6 +37,9 @@
 #include <vector>
 
 namespace mlx::core::omarchy::ane {
+
+// Defined below; DigestCacheKey serializes it before the definition.
+std::string driver_identity();
 namespace {
 
 std::runtime_error bundle_error(const std::string& reason) {
