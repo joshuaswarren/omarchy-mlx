@@ -94,7 +94,7 @@ plus Laya, and it needs a 96 GB machine.
 | Chip | GPU | ANE |
 |---|---|---|
 | M1 | Tested on Linux: MacBook Pro 13-inch, 8-core GPU, Mesa Honeykrisp `53ad9af196f5`; Qwen3-4B 4-bit decode 24.37 tok/s ([matched table](#how-close-to-macos)) | Parakeet islands |
-| M1 Max | Tested on Linux: MacBook Pro 16-inch, 32-core GPU, Mesa Honeykrisp `53ad9af196f5`; Qwen3-4B 4-bit decode 98.51 tok/s on the shipped kernel (107.16 tok/s with the PMP driver on, pending [`aurora-silicon/linux#3401`](https://github.com/aurora-silicon/linux/pull/3401)) ([matched table](#how-close-to-macos)) | Whole encoder |
+| M1 Max | Tested on Linux: MacBook Pro 16-inch, 32-core GPU, Mesa Honeykrisp `53ad9af196f5`; Qwen3-4B 4-bit decode 98.51 tok/s on the shipped kernel, 107.87 tok/s with the PMP driver on ([`aurora-silicon/linux#3401`](https://github.com/aurora-silicon/linux/pull/3401), merged 2026-12-01) ([matched table](#how-close-to-macos), [newer rows](#newer-linux-decode-from-merged-pull-requests)) | Whole encoder |
 | M2 Max | [Tested on Linux](receipts/2026-11-21-m2-mesa-1650fc1-qualification/README.md): MacBook Pro 14-inch, 38-core GPU, Mesa Honeykrisp `1650fc1a33` — suite clean against the M1 Max reference, kit decode 80.75 tok/s; Qwen3.8-2B 4-bit decode 215.41 tok/s on Mesa `53ad9af196f5` ([matched table](#how-close-to-macos)) | Whole encoder (bit-exact on the M2, see [M2 Max ANE](docs/ANE-LINUX.md#m2-max-ane-measured)) ([results](receipts/2026-10-10-m2-max-ane.md)) |
 | M1 Pro | [Tested on Linux](receipts/2026-11-13-m1pro-m2-m4pro-a18pro-linux/README.md): MacBook Pro 16-inch, 16-core GPU, release wheel on Mesa Borealis `be147e3625`, Qwen3-4B 4-bit decode 31.5 tok/s | Untested |
 | M2 | [Tested on Linux](receipts/2026-11-13-m1pro-m2-m4pro-a18pro-linux/README.md): MacBook Air 13-inch, 8-core GPU, release wheel on Mesa Borealis `be147e3625`, Qwen3-4B 4-bit decode 19.4 tok/s | Untested |
@@ -225,7 +225,7 @@ Wheel commits: `0.32.4.dev202611272107+d56f6af03` on the 13-inch rows and `0.32.
 the shipped Linux kernel without the Apple PMP (`apple_pmp`) memory DVFS
 driver enabled for M1 Max (`t6001`).
 [`aurora-silicon/linux#3401`](https://github.com/aurora-silicon/linux/pull/3401)
-is the kernel change that turns it on. On the same 16-inch M1 Max and
+is the kernel change that turns it on; it merged on 2026-12-01. On the same 16-inch M1 Max and
 Mesa `53ad9af196f5` (`MLX_OMARCHY_DEFER_TOKENS=0`, 5 pairs / 25 runs,
 identical greedy SHA-256), turning `apple_pmp` on raises decode by
 +9.4% to +10.6% (verified in a three-boot A-B-A reversal on the same
@@ -239,6 +239,31 @@ build). With PMP enabled (`#1117` parity card):
 | `mlx-community/Qwen3.5-9B-MLX-4bit` (`938d8919`) | 2048 | **62.96 tok/s** | 449.39 tok/s | **110.4% (+10.4%)** | `7dd7261b2fb8` |
 
 Driver: Mesa `53ad9af196f5` with `apple_pmp` enabled; wheel `0.32.4.dev202611271843+3603d8b07` (the card's recorded build).
+
+### Newer Linux decode, from merged pull requests
+
+These rows were measured after the cards above, on the same Macs and
+Mesa `53ad9af196f5`, with `MLX_OMARCHY_DEFER_TOKENS=0` and matched A/B
+legs. The 13-inch and 16-inch digests equal the card digest of the same
+cell. The 14-inch M2 Max Qwen3-4B digests equal the 13-inch card digests
+for the same context. No new macOS run backs these rows, so they carry no
+share column.
+
+| Machine | Model (snapshot) | Context | Card decode | Newest decode | Source (merged) | Commit | Greedy SHA-256 (12 hex) |
+|---|---|---:|---:|---:|---|---|---|
+| 13-inch M1 MacBook Pro | `SiddhJagani/Qwen3.8-2B-mlx-4Bit` (`0867d98b`) | 512 | 52.31 tok/s | **52.376 tok/s** | [`#1176`](https://github.com/joshuaswarren/omarchy-mlx/pull/1176) (2026-11-28) | `9de9d7958d` | `4784df039da0` |
+| 13-inch M1 MacBook Pro | `SiddhJagani/Qwen3.8-2B-mlx-4Bit` (`0867d98b`) | 2048 | 51.54 tok/s | **51.771 tok/s** | [`#1176`](https://github.com/joshuaswarren/omarchy-mlx/pull/1176) (2026-11-28) | `9de9d7958d` | `c5fb4074d0b5` |
+| 13-inch M1 MacBook Pro | `mlx-community/Qwen3-4B-Instruct-2507-4bit` (`50d42775`) | 512 | 24.37 tok/s | **24.489 tok/s** | [`#1176`](https://github.com/joshuaswarren/omarchy-mlx/pull/1176) (2026-11-28) | `9de9d7958d` | `a6fad159dfa9` |
+| 16-inch M1 Max MacBook Pro, PMP on | `mlx-community/Qwen3-4B-Instruct-2507-4bit` (`50d42775`) | 512 | 107.16 tok/s | **107.87 tok/s** | [`#1217`](https://github.com/joshuaswarren/omarchy-mlx/pull/1217) (2026-11-28) | `cccad65` + `#1203` | `efb521ae04af` |
+| 16-inch M1 Max MacBook Pro, PMP on | `mlx-community/Qwen3.5-9B-MLX-4bit` (`938d8919`) | 512 | 63.47 tok/s | **64.09 tok/s** | [`#1217`](https://github.com/joshuaswarren/omarchy-mlx/pull/1217) (2026-11-28) | `cccad65` + `#1203` | `697272134f42` |
+| 16-inch M1 Max MacBook Pro, PMP on | `mlx-community/Qwen3.5-9B-MLX-4bit` (`938d8919`) | 2048 | 62.96 tok/s | **63.49 tok/s** (a second leg read 60.44 while the fans ramped) | [`#1217`](https://github.com/joshuaswarren/omarchy-mlx/pull/1217) (2026-11-28) | `cccad65` + `#1203` | `7dd7261b2fb8` |
+| 14-inch M2 Max MacBook Pro | `mlx-community/Qwen3-4B-Instruct-2507-4bit` (`50d42775`) | 512 | no card row | **108.65 tok/s** | [`#1289`](https://github.com/joshuaswarren/omarchy-mlx/pull/1289) (2026-11-28) | `500fe38ff6` | `a6fad159dfa9` |
+| 14-inch M2 Max MacBook Pro | `mlx-community/Qwen3-4B-Instruct-2507-4bit` (`50d42775`) | 2048 | no card row | **96.92 tok/s** | [`#1289`](https://github.com/joshuaswarren/omarchy-mlx/pull/1289) (2026-11-28) | `500fe38ff6` | `9115b5280c1d` |
+
+The 14-inch M2 Max Qwen3-4B rows were 90.67 and 77.06 tok/s before
+[`#1277`](https://github.com/joshuaswarren/omarchy-mlx/pull/1277),
+[`#1281`](https://github.com/joshuaswarren/omarchy-mlx/pull/1281),
+[`#1283`](https://github.com/joshuaswarren/omarchy-mlx/pull/1283) and `#1289`.
 
 ### Earlier M1 Max model sweep (October 2026)
 
