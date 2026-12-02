@@ -8441,6 +8441,96 @@ TEST_CASE("gather_qmm_tile_fp_default_part gates to G17C only") {
   unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
 }
 
+TEST_CASE("matmul_direct_c16_nax_default_part gates to G17C only") {
+  unsetenv("MLX_OMARCHY_MATMUL_NAX_C16");
+  CHECK_FALSE(omarchy::matmul_direct_c16_nax_default_part("Apple M1 Max (G13C C0)"));
+  CHECK_FALSE(omarchy::matmul_direct_c16_nax_default_part("Apple M2 Max (G14C C0)"));
+  CHECK_FALSE(omarchy::matmul_direct_c16_nax_default_part("Apple M4 Pro (G16S A0)"));
+  CHECK_FALSE(omarchy::matmul_direct_c16_nax_default_part("NVIDIA GB10"));
+  CHECK(omarchy::matmul_direct_c16_nax_default_part("Apple M5 Max (G17C B1)"));
+  setenv("MLX_OMARCHY_MATMUL_NAX_C16", "1", 1);
+  CHECK(omarchy::matmul_direct_c16_nax_default_part("Apple M1 Max (G13C C0)"));
+  setenv("MLX_OMARCHY_MATMUL_NAX_C16", "0", 1);
+  CHECK_FALSE(omarchy::matmul_direct_c16_nax_default_part("Apple M5 Max (G17C B1)"));
+  unsetenv("MLX_OMARCHY_MATMUL_NAX_C16");
+}
+
+// The route G17C takes by default, forced on any device advertising the
+// 16x16x16 operand shape. Inputs are multiples of 1/64 in [-2, 2], so every
+// product and every partial sum is exact in the f32 accumulator: the stored
+// value is the f64 reference rounded once to the 16-bit output, whatever
+// order the matrix unit adds in. Ragged m exercises the shifted edge tile.
+TEST_CASE("forced 16x16x16 dense matmul is exact on prefill shapes") {
+  if (!compute_available() || !float16_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  const bool c16_subgroup = caps.subgroup_size == 32u ||
+      caps.subgroup_size_32_admitted_max_wg >= 128u;
+  setenv("MLX_OMARCHY_MATMUL_NAX_C16", "1", 1);
+  for (const Dtype dtype : {bfloat16, float16}) {
+    const bool bf16 = dtype == bfloat16;
+    const bool advertised = c16_subgroup &&
+        (!bf16 || caps.cooperative_matrix_bf16) &&
+        omarchy::cooperative_matrix_advertises(
+            caps.cooperative_matrix_shapes,
+            omarchy::matmul_direct_coopmat_shape_c16(
+                bf16 ? omarchy::CoopmatType::BFloat16
+                     : omarchy::CoopmatType::Float16));
+    if (!advertised) {
+      continue;
+    }
+    for (const bool b_transposed : {true, false}) {
+      constexpr int m = 200;
+      constexpr int n = 96;
+      constexpr int k = 256;
+      std::vector<float> a_h(static_cast<size_t>(m) * k);
+      std::vector<float> w_h(static_cast<size_t>(n) * k);
+      for (size_t i = 0; i < a_h.size(); ++i) {
+        a_h[i] = static_cast<float>(static_cast<int>((i * 37 + 11) % 257) - 128) / 64.0f;
+      }
+      for (size_t i = 0; i < w_h.size(); ++i) {
+        w_h[i] = static_cast<float>(static_cast<int>((i * 53 + 5) % 251) - 125) / 64.0f;
+      }
+      // w_h is [n, k]: the linear-layer weight. b_transposed multiplies
+      // a @ w.T straight from that layout; otherwise w.T is materialized
+      // as a row-major [k, n] operand.
+      array w = astype(array(w_h.data(), Shape{n, k}, float32), dtype, stream);
+      array b = b_transposed ? transpose(w, stream)
+                             : contiguous(transpose(w, stream), false, stream);
+      array a = astype(array(a_h.data(), Shape{m, k}, float32), dtype, stream);
+      eval(b);
+      array out = matmul(a, b, stream);
+      eval(out);
+      omarchy::get_command_encoder(stream).synchronize();
+      INFO("dtype=" << (bf16 ? "bf16" : "f16") << " bT=" << b_transposed);
+      CHECK_EQ(omarchy::trace::counters().last_dispatched_kernel.load(),
+               static_cast<int64_t>(
+                   bf16 ? (b_transposed
+                               ? omarchy::ComputeKernel::MatmulDirectBF16C16Nt
+                               : omarchy::ComputeKernel::MatmulDirectBF16C16Nn)
+                        : (b_transposed
+                               ? omarchy::ComputeKernel::MatmulDirectF16C16Nt
+                               : omarchy::ComputeKernel::MatmulDirectF16C16Nn)));
+      std::vector<float> expected(static_cast<size_t>(m) * n);
+      for (int r = 0; r < m; ++r) {
+        for (int col = 0; col < n; ++col) {
+          double acc = 0.0;
+          for (int inner = 0; inner < k; ++inner) {
+            acc += static_cast<double>(a_h[r * k + inner]) * w_h[col * k + inner];
+          }
+          expected[r * n + col] = static_cast<float>(acc);
+        }
+      }
+      const std::vector<float> rounded = readback_f32(
+          stream, astype(array(expected.data(), Shape{m, n}, float32), dtype, stream));
+      CHECK(bits_identical(readback_f32(stream, out), rounded));
+    }
+  }
+  unsetenv("MLX_OMARCHY_MATMUL_NAX_C16");
+}
+
 TEST_CASE("gather_qmm_tile_fp handles sorted nvfp4, mxfp4, and mxfp8 prefill accurately") {
   if (!compute_available()) {
     return;
