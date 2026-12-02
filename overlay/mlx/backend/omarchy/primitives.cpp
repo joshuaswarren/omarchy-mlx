@@ -23741,12 +23741,13 @@ void ScaledDotProductAttention::eval_gpu(
   }
 #ifdef MLX_OMARCHY_BF16_DIRECT
   // Native-32 16x16x16 BF16 NAX causal flash prefill
-  // (shaders/sdpa_prefill_flash_causal_coopmat16_nax.comp, head_dim=128):
-  // one 32-lane subgroup per 16-row query tile, 9 KiB shared memory, handles
-  // arbitrary ragged q_len (>= 16) and k_len (>= q_len) without alignment
-  // constraints. Default ON on Apple M5 Max (G17C NAX fGeMM16x16x16), which
-  // advertises neither bf16 8x8x8 nor wave64 and previously fell out of both
-  // flash routes into O(N^2) materialized composed SDPA.
+  // (shaders/sdpa_prefill_flash_causal_coopmat16_nax.comp for head_dim=128,
+  // shaders/sdpa_prefill_flash_causal_coopmat16_nax_hd256.comp for head_dim=256):
+  // one 32-lane subgroup per 16-row query tile, handles arbitrary ragged
+  // q_len (>= 16) and k_len (>= q_len) without alignment constraints.
+  // Default ON on Apple M5 Max (G17C NAX fGeMM16x16x16), which advertises
+  // neither bf16 8x8x8 nor wave64 and previously fell out of both flash
+  // routes into O(N^2) materialized composed SDPA.
   // MLX_OMARCHY_SDPA_CAUSAL_FLASH=0 or MLX_OMARCHY_SDPA_FLASH_NAX_BF16=0
   // disables; MLX_OMARCHY_SDPA_FLASH_NAX_BF16=1 forces on for testing.
   {
@@ -23759,10 +23760,12 @@ void ScaledDotProductAttention::eval_gpu(
     const bool nax_sg32 = (nax_caps.subgroup_size == 32u ||
                            nax_caps.subgroup_size_32_admitted_max_wg >= 32u) &&
         (nax_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
-    constexpr uint32_t kSdpaNaxSharedBytes = 9216u;
+    const bool nax_hd_ok =
+        (head_dim == 128 && v_dim == 128) || (head_dim == 256 && v_dim == 256);
+    const uint32_t nax_shared_bytes = head_dim == 256 ? 25600u : 9216u;
     const uint64_t nax_q_groups_u64 =
         q_len > 0 ? (static_cast<uint64_t>(q_len) + 15ull) / 16ull : 0ull;
-    auto nax_fits_u31 = [](const array& a) -> bool {
+    auto nax_fits_u31 = [&](const array& a) -> bool {
       if (a.ndim() != 4 || a.strides()[3] != 1) {
         return false;
       }
@@ -23785,10 +23788,11 @@ void ScaledDotProductAttention::eval_gpu(
       if (m0 > (1ull << 31) || m1 > (1ull << 31) || m2 > (1ull << 31)) {
         return false;
       }
-      const uint64_t span = item_off + m0 * s0 + m1 * s1 + m2 * s2 + 128ull;
+      const uint64_t span =
+          item_off + m0 * s0 + m1 * s1 + m2 * s2 + static_cast<uint64_t>(head_dim);
       return span < (1ull << 31);
     };
-    if (!cf_killed &&
+    if (!cf_killed && nax_hd_ok &&
         omarchy::sdpa_causal_flash_coopmat16_nax_default_part(
             nax_caps.device_name) &&
         nax_caps.storage_buffer_16bit_access &&
@@ -23796,13 +23800,12 @@ void ScaledDotProductAttention::eval_gpu(
         nax_shape && nax_sg32 &&
         nax_caps.max_compute_work_group_invocations >= 32u &&
         nax_caps.max_compute_work_group_size[0] >= 32u &&
-        nax_caps.max_compute_shared_memory_size >= kSdpaNaxSharedBytes &&
+        nax_caps.max_compute_shared_memory_size >= nax_shared_bytes &&
         inputs.size() == 3 && do_causal_ && !has_sinks_ &&
         !output_logsumexp_ && batch > 0 && heads > 0 && repeats > 0 &&
         q_len >= 16 && k_len >= q_len &&
         q.dtype() == bfloat16 && k.dtype() == bfloat16 &&
         v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
-        head_dim == 128 && v_dim == 128 &&
         nax_fits_u31(q) && nax_fits_u31(k) && nax_fits_u31(v) &&
         out.strides()[3] == 1 && out.strides()[2] == v_dim &&
         out.strides()[1] == q_len * v_dim &&
@@ -23810,13 +23813,18 @@ void ScaledDotProductAttention::eval_gpu(
         nax_q_groups_u64 <= omarchy::kMaxComputeGroupCountX &&
         static_cast<uint64_t>(heads) <= omarchy::kMaxComputeGroupCountX &&
         static_cast<uint64_t>(batch) <= omarchy::kMaxComputeGroupCountX &&
-        static_cast<uint64_t>(batch) * heads * q_len * 128 < (1ull << 31)) {
+        static_cast<uint64_t>(batch) * heads * q_len * static_cast<uint64_t>(head_dim) <
+            (1ull << 31)) {
       const auto& hw = encoder.device().hardware_capabilities();
+      const auto nax_kernel = head_dim == 256
+          ? omarchy::ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16Hd256
+          : omarchy::ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16;
       omarchy::capsim::require_backed(
           encoder.device(),
           nax_caps,
           true,
-          "SdpaCausalFlashCoopmat16NaxBF16",
+          head_dim == 256 ? "SdpaCausalFlashCoopmat16NaxBF16Hd256"
+                          : "SdpaCausalFlashCoopmat16NaxBF16",
           "cooperative_matrix_bf16_16x16x16+subgroup_size==32+SHUFFLE",
           hw.storage_buffer_16bit_access && hw.cooperative_matrix_bf16 &&
               hw.vulkan_memory_model &&
@@ -23828,7 +23836,7 @@ void ScaledDotProductAttention::eval_gpu(
               (hw.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u &&
               hw.max_compute_work_group_invocations >= 32u &&
               hw.max_compute_work_group_size[0] >= 32u &&
-              hw.max_compute_shared_memory_size >= kSdpaNaxSharedBytes);
+              hw.max_compute_shared_memory_size >= nax_shared_bytes);
       const uint32_t nax_q_groups = static_cast<uint32_t>(nax_q_groups_u64);
       out.set_data(allocate_omarchy(out.nbytes()));
       omarchy::ComputeParams params;
@@ -23853,7 +23861,7 @@ void ScaledDotProductAttention::eval_gpu(
       std::array<omarchy::ComputeBinding, 4> nax_bindings{
           binding(q), binding(k), binding(v), binding(out)};
       encoder.dispatch_compute(
-          omarchy::ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16,
+          nax_kernel,
           nax_bindings,
           params,
           nax_q_groups,
