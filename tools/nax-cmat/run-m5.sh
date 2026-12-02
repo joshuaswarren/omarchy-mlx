@@ -27,7 +27,13 @@
 # the Float8 component type, same recipe as the committed e5m2 leg).
 set -euo pipefail
 cd "$(dirname "$0")"
-export VK_ICD_FILENAMES=${ICD:-${VK_ICD_FILENAMES:-}}
+# Default to the system asahi ICD: the packaged honeykrisp ICD does not
+# enumerate a device on the M5 (silent empty list from the raw binary).
+# Side-load another driver only through an explicit ICD= override.
+SYSTEM_ICD=/usr/share/vulkan/icd.d/asahi_icd.aarch64.json
+DEFAULT_ICD=""
+[ -f "$SYSTEM_ICD" ] && DEFAULT_ICD=$SYSTEM_ICD
+export VK_ICD_FILENAMES=${ICD:-${VK_ICD_FILENAMES:-$DEFAULT_ICD}}
 
 step=${1:?usage: run-m5.sh build|props|sweep|receipt|gen|selftest|i8|u8|u8u|s8u8|u8s8|bf16|f16|f32|f32x8|fp8|e5m2 [k4]}
 case "$step" in
