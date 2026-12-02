@@ -3350,10 +3350,12 @@ def _linear(x, w, b=None):
     if w.ndim == 1:
         y = mx.matmul(_mx(x), w)
     elif w.ndim == 2:
-        y = mx.matmul(_mx(x), mx.moveaxis(w, 0, 1))
+        y = mx.matmul(_mx(x), _wt(w))
     else:
         return _raise("aten.linear weight must be 1-D or 2-D")
-    return y if b is None else y + _mx(b)
+    if b is not None:
+        b = _blas_bias(b, tuple(y.shape), "aten.linear")
+    return y + b if b is not None else y
 
 
 def _blas_inplace(b, prod, beta, alpha):
@@ -3722,25 +3724,17 @@ _FUNC_SPECS = {
     "triplet_margin_loss": _triplet_margin,
     "poisson_nll_loss": _poisson_nll,
     "gaussian_nll_loss": _gaussian_nll,
-    "matmul": mx.matmul, "bmm": mx.matmul, "mm": mx.matmul,
-    "addmm": lambda b, m1, m2, beta=1, alpha=1: _blas_term(b, mx.matmul(_mx(m1), _mx(m2)), beta, alpha),
+    # BLAS extras, PT-AL-ai
     "addmm_": lambda b, m1, m2, beta=1, alpha=1: _blas_inplace(b, mx.matmul(_mx(m1), _mx(m2)), beta, alpha),
     "baddbmm_": lambda b, m1, m2, beta=1, alpha=1: _blas_inplace(b, mx.matmul(_mx(m1), _mx(m2)), beta, alpha),
-    # BLAS extras, PT-AL-ai
     "addbmm": lambda b, m1, m2, beta=1, alpha=1: _blas_term(b, mx.sum(mx.matmul(_mx(m1), _mx(m2)), axis=0), beta, alpha),
     "addbmm_": lambda b, m1, m2, beta=1, alpha=1: _blas_inplace(b, mx.sum(mx.matmul(_mx(m1), _mx(m2)), axis=0), beta, alpha),
     "addcmul": lambda b, t1, t2, value=1: _mx(b) + value * (_mx(t1) * _mx(t2)),
+    "addmv_": lambda b, m, v, beta=1, alpha=1: _blas_inplace(b, mx.matmul(_mx(m), _mx(v)), beta, alpha),
     "addcmul_": lambda b, t1, t2, value=1: _blas_inplace(b, _mx(t1) * _mx(t2), 1, value),
     "addcdiv": lambda b, t1, t2, value=1: _mx(b) + value * (_mx(t1) / _mx(t2)),
     "addcdiv_": lambda b, t1, t2, value=1: _blas_inplace(b, _mx(t1) / _mx(t2), 1, value),
-    "addmv": lambda b, m, v, beta=1, alpha=1: _blas_term(b, mx.matmul(_mx(m), _mx(v)), beta, alpha),
-    "addmv_": lambda b, m, v, beta=1, alpha=1: _blas_inplace(b, mx.matmul(_mx(m), _mx(v)), beta, alpha),
-    "addr": lambda b, v1, v2, beta=1, alpha=1: _blas_term(b, mx.outer(_mx(v1), _mx(v2)), beta, alpha),
-    "dot": lambda a, b: mx.sum(_mx(a) * _mx(b)),
-    "vdot": lambda a, b: mx.sum(mx.conj(_mx(a)) * _mx(b)),
-    "mv": lambda m, v: mx.matmul(m, _mx(v)),
     "linear": _linear,
-    "baddbmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m1, m2),
     "matmul": mx.matmul, "bmm": _bmm, "mm": _mm, "mv": _mv,
     "dot": _dot, "vdot": _vdot,
     # the BLAS beta/alpha family: beta=0 ignores `input`, NaN included,
