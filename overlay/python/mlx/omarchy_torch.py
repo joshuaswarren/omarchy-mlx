@@ -70,7 +70,9 @@ def _wt(w):
 
 def _linear(x, w, b=None):
     y = mx.matmul(x, _wt(w))
-    return y + _mx(b) if b is not None else y
+    if b is not None:
+        b = _blas_bias(b, tuple(y.shape), "aten.linear")
+    return y + b if b is not None else y
 
 def _reshape(a, *s):
     if len(s) == 1 and isinstance(s[0], (list, tuple)):
@@ -1496,6 +1498,21 @@ def _blas_beta(b, beta):
     return beta * b
 
 
+def _blas_bias(bias, out_shape, name):
+    # aten addmm/addmv/baddbmm/addr expand `input` to the exact output
+    # shape and error otherwise — even for beta=0, and even when the
+    # bias carries more dims than the result (mx would broadcast them
+    # into a larger output). Defer instead of silently enlarging.
+    b = _mx(bias)
+    try:
+        ok = tuple(mx.broadcast_shapes(tuple(b.shape), tuple(out_shape))) == tuple(out_shape)
+    except ValueError:
+        ok = False
+    if not ok:
+        return _raise(f"{name}: input not broadcastable to output")
+    return b
+
+
 def _mm(a, b):
     # aten.mm is strict 2-D x 2-D; mx.matmul would broadcast extra
     # leading dims where torch raises.
@@ -1542,6 +1559,7 @@ def _addmm(bias, m1, m2, beta=1, alpha=1):
     m1, m2 = _mx(m1), _mx(m2)
     if m1.ndim != 2 or m2.ndim != 2:
         return _raise("aten.addmm: both mat operands must be matrices")
+    bias = _blas_bias(bias, (m1.shape[0], m2.shape[1]), "aten.addmm")
     return _blas_beta(bias, beta) + alpha * mx.matmul(m1, m2)
 
 
@@ -1549,6 +1567,7 @@ def _addmv(bias, mat, vec, beta=1, alpha=1):
     mat, vec = _mx(mat), _mx(vec)
     if mat.ndim != 2 or vec.ndim != 1:
         return _raise("aten.addmv: matrix x vector")
+    bias = _blas_bias(bias, (mat.shape[0],), "aten.addmv")
     return _blas_beta(bias, beta) + alpha * mx.matmul(mat, vec)
 
 
@@ -1556,6 +1575,7 @@ def _baddbmm(bias, m1, m2, beta=1, alpha=1):
     m1, m2 = _mx(m1), _mx(m2)
     if m1.ndim != 3 or m2.ndim != 3 or m1.shape[0] != m2.shape[0]:
         return _raise("aten.baddbmm: 3-D operands with an equal batch dim")
+    bias = _blas_bias(bias, (m1.shape[0], m1.shape[1], m2.shape[2]), "aten.baddbmm")
     return _blas_beta(bias, beta) + alpha * mx.matmul(m1, m2)
 
 
@@ -1563,6 +1583,7 @@ def _addr(bias, vec1, vec2, beta=1, alpha=1):
     vec1, vec2 = _mx(vec1), _mx(vec2)
     if vec1.ndim != 1 or vec2.ndim != 1:
         return _raise("aten.addr: vector operands")
+    bias = _blas_bias(bias, (vec1.shape[0], vec2.shape[0]), "aten.addr")
     return _blas_beta(bias, beta) + alpha * _ger(vec1, vec2)
 
 

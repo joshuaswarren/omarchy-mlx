@@ -2471,6 +2471,14 @@ class TestHistogramFamily(unittest.TestCase):
                          ("baddbmm", (v5, M, N)), ("addr", (v5, M, v5))):
             with self.assertRaises(NotImplementedError, msg=fn):
                 ATEN_TABLE[fn](*[mx.array(a.numpy()) for a in args])
+        # the bias must broadcast to the output exactly — a wider bias
+        # is an error in torch, not a bigger output.
+        for fn, args in (("addmm", (torch.randn(2, 4, 5), M, N)),
+                         ("addmv", (torch.randn(1, 4), M, v3)),
+                         ("baddbmm", (torch.randn(2, 2, 4, 5), B1, B2)),
+                         ("addr", (torch.randn(1, 4, 5), v4, v5))):
+            with self.assertRaises(NotImplementedError, msg=fn):
+                ATEN_TABLE[fn](*[mx.array(a.numpy()) for a in args])
         # beta/alpha family, beta=0 drops a NaN bias.
         nan = torch.tensor(float("nan"))
         self.assertTrue(torch.equal(
