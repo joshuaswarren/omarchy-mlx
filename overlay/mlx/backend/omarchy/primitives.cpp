@@ -9757,7 +9757,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       (q4_word_env == nullptr || std::strcmp(q4_word_env, "1") == 0) &&
       transpose_ && !q4_g64_transpose &&
       ((bits_ == 4 && (group_size_ == 32 || group_size_ == 128)) ||
-       (bits_ == 8 && (group_size_ == 64 || group_size_ == 32)));
+       (bits_ == 8 &&
+        (group_size_ == 64 || group_size_ == 32 || group_size_ == 128)));
   // Prefill coopmat eligibility, resolved before operand normalization so
   // a row-contiguous x view at an odd f16-element offset is materialized
   // into an aligned buffer instead of silently rerouting to the tile
@@ -10192,6 +10193,28 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           1u);
       return;
     }
+    // 8-bit group-128 decode GEMV: 256-thread (8 subgroups, 16 cols/WG) uvec2
+    // word kernel replacing the slow generic bit-shift QmmVecSubgroupBF16 path.
+    if (use_word_format && subgroup_ready && transpose_ && bits_ == 8 &&
+        group_size_ == 128 && out.dtype() == bfloat16 &&
+        params.matrix_k % 128u == 0u &&
+        (params.rhs_offset & 1u) == 0u && (params.shape[1] & 1u) == 0u &&
+        caps.max_compute_work_group_invocations >= 256u &&
+        caps.max_compute_work_group_size[0] >= 256u &&
+        (caps.subgroup_size == 32u ||
+         caps.subgroup_size_32_admitted_max_wg >= 256u)) {
+      const uint32_t q8_g128_groups = (params.matrix_n + 15u) / 16u;
+      if (q8_g128_groups <= omarchy::kMaxComputeGroupCountX) {
+        encoder.dispatch_compute(
+            omarchy::ComputeKernel::QmmVecWordSubgroupBF16Q8G128,
+            bindings,
+            params,
+            q8_g128_groups,
+            1u,
+            1u);
+        return;
+      }
+    }
     // Eligibility was computed before dense normalization because the packed
     // f16 input view also requires a 16-byte-aligned x row.
     auto vec_kernel = subgroup_ready
@@ -10216,11 +10239,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                           : omarchy::ComputeKernel::QmmVecBF16);
     if (use_word_format && subgroup_ready &&
         (out.dtype() == float16 || out.dtype() == bfloat16) &&
-        !(bits_ == 4 && group_size_ == 128)) {
+        group_size_ != 128) {
       // Group 128 never reaches this override: bf16 took the dedicated
-      // QmmVecQ4WordSubgroupBF16G128 route above and returned, and f16 has
-      // no group-128 word build, so it must keep the generic subgroup vec
-      // kernel instead of the group-32 word kernels selected here.
+      // QmmVecQ4WordSubgroupBF16G128 / QmmVecWordSubgroupBF16Q8G128 routes
+      // above and returned, and f16 has no group-128 word build, so it keeps
+      // the generic subgroup vec kernel instead of the group-32/64 word builds.
       vec_kernel = qmm_vec_word_format_kernel(
           out.dtype() == bfloat16, bits_, group_size_);
     }
@@ -10241,6 +10264,29 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4W1BF16;
     }
     uint32_t qmm_groups = n_groups_qmm_vec;
+    // Wide 512-thread (16 subgroups, 32 cols/WG) uvec2 Q8 decode GEMV for
+    // large-N / lm_head projections (N >= 1024): cuts N=248320 workgroups from
+    // 31,040 (2x4, 8 cols/WG) to 7,760 for 4x better x L1 reuse and coalesced
+    // 64-bit weight loads while preserving the exact per-lane FMA chain (0-ULP
+    // bit-identical). MLX_OMARCHY_Q8_WIDE=0 restores the 2x4 build for A/B.
+    if ((vec_kernel == omarchy::ComputeKernel::QmmVecWordSubgroupBF16Q8G64 ||
+         vec_kernel == omarchy::ComputeKernel::QmmVecWordSubgroupBF16Q8G32) &&
+        decode_path_override("MLX_OMARCHY_Q8_WIDE") != 0 &&
+        params.matrix_n >= 1024u && params.matrix_k % 8u == 0u &&
+        (params.rhs_offset & 1u) == 0u && (params.shape[1] & 1u) == 0u &&
+        caps.max_compute_work_group_invocations >= 512u &&
+        caps.max_compute_work_group_size[0] >= 512u &&
+        (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+         caps.subgroup_size_32_admitted_max_wg >= 512u)) {
+      const uint32_t wide_groups = (params.matrix_n + 31u) / 32u;
+      if (wide_groups <= omarchy::kMaxComputeGroupCountX) {
+        vec_kernel =
+            vec_kernel == omarchy::ComputeKernel::QmmVecWordSubgroupBF16Q8G64
+            ? omarchy::ComputeKernel::QmmVecWordSubgroupBF16Q8G64R2S16W2
+            : omarchy::ComputeKernel::QmmVecWordSubgroupBF16Q8G32R2S16W2;
+        qmm_groups = wide_groups;
+      }
+    }
     if (vec_kernel == omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16) {
       const auto& geometry = qmm_geometry();
       if (!geometry.word_w2 || (params.rhs_offset % 2u == 0u &&

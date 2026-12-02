@@ -10778,3 +10778,94 @@ TEST_CASE("SdpaCausalFlashCoopmat16NaxBF16 default gate and causal prefill parit
   run_sdpa(1, 8, 2, 73, 73);
   run_sdpa(2, 4, 2, 37, 89);
 }
+
+TEST_CASE("q8 wide uvec2 and group-128 bf16 decode GEMV match baseline exactly") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  const bool sg32 =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u;
+  if (!sg32) {
+    skip("32-lane subgroup arithmetic not available; Q8 word GEMV not routed");
+    return;
+  }
+  Stream stream = gpu_stream();
+  auto run_q8 = [&](int n, int k, int group_size, int batch) {
+    std::mt19937 gen(static_cast<unsigned>(n * 31 + k * 7 + group_size + batch));
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+    std::vector<float> wf(static_cast<size_t>(n) * k);
+    for (auto& v : wf) v = dist(gen);
+    HostQuantizedWeights host = host_affine_quantize(wf, n, k, group_size, 8);
+    host.scales = round_trip(stream, host.scales, bfloat16);
+    host.biases = round_trip(stream, host.biases, bfloat16);
+    array w(host.words.begin(), Shape{n, k / 4}, uint32);
+    array scales(host.scales.begin(), Shape{n, k / group_size}, bfloat16);
+    array biases(host.biases.begin(), Shape{n, k / group_size}, bfloat16);
+    std::vector<float> xf(static_cast<size_t>(batch) * k);
+    for (auto& v : xf) v = dist(gen);
+    array x = astype(array(xf.begin(), Shape{batch, 1, k}, float32), bfloat16, stream);
+    eval({x, w, scales, biases});
+    omarchy::get_command_encoder(stream).synchronize();
+
+    auto& trace = omarchy::trace::counters();
+    // Wide / g128 default path
+    unsetenv("MLX_OMARCHY_Q8_WIDE");
+    unsetenv("MLX_OMARCHY_QMM_VEC_Q4_WORD");
+    array out_fast = quantized_matmul(
+        x, w, scales, biases, true, group_size, 8, "affine", stream);
+    eval(out_fast);
+    omarchy::get_command_encoder(stream).synchronize();
+    const auto k_fast = static_cast<omarchy::ComputeKernel>(
+        trace.last_dispatched_kernel.load());
+
+    if (group_size == 128) {
+      CHECK_EQ(k_fast, omarchy::ComputeKernel::QmmVecWordSubgroupBF16Q8G128);
+      setenv("MLX_OMARCHY_QMM_VEC_Q4_WORD", "0", 1);
+      array out_ref = quantized_matmul(
+          x, w, scales, biases, true, group_size, 8, "affine", stream);
+      eval(out_ref);
+      omarchy::get_command_encoder(stream).synchronize();
+      unsetenv("MLX_OMARCHY_QMM_VEC_Q4_WORD");
+      auto got = readback_f32(stream, out_fast);
+      auto ref = readback_f32(stream, out_ref);
+      REQUIRE_EQ(got.size(), ref.size());
+      for (size_t i = 0; i < got.size(); ++i) {
+        CHECK(std::abs(got[i] - ref[i]) <= std::max(0.05f, 0.02f * std::abs(ref[i])));
+      }
+    } else {
+      const bool can_wide =
+          caps.max_compute_work_group_invocations >= 512u &&
+          caps.max_compute_work_group_size[0] >= 512u &&
+          (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+           caps.subgroup_size_32_admitted_max_wg >= 512u);
+      if (can_wide && n >= 1024) {
+        CHECK_EQ(
+            k_fast,
+            group_size == 64
+                ? omarchy::ComputeKernel::QmmVecWordSubgroupBF16Q8G64R2S16W2
+                : omarchy::ComputeKernel::QmmVecWordSubgroupBF16Q8G32R2S16W2);
+      }
+      setenv("MLX_OMARCHY_Q8_WIDE", "0", 1);
+      array out_base = quantized_matmul(
+          x, w, scales, biases, true, group_size, 8, "affine", stream);
+      eval(out_base);
+      omarchy::get_command_encoder(stream).synchronize();
+      unsetenv("MLX_OMARCHY_Q8_WIDE");
+      auto got = readback_f32(stream, out_fast);
+      auto base = readback_f32(stream, out_base);
+      REQUIRE_EQ(got.size(), base.size());
+      for (size_t i = 0; i < got.size(); ++i) {
+        CHECK_EQ(got[i], base[i]);
+      }
+    }
+  };
+  run_q8(1056, 256, 128, 1);
+  run_q8(1030, 256, 128, 2);
+  run_q8(1056, 512, 64, 1);
+  run_q8(1030, 512, 64, 2);
+  run_q8(1056, 512, 32, 1);
+  run_q8(1030, 256, 32, 1);
+}

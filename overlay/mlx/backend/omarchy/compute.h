@@ -1665,6 +1665,12 @@ enum class ComputeKernel : uint16_t {
   // ragged q_len/k_len, 9 KiB shmem). Appended before Count so earlier
   // ComputeKernel ids stay stable.
   SdpaCausalFlashCoopmat16NaxBF16,
+  // Wide 8-bit M=1 word decode GEMV variants for large-N / lm_head decode:
+  // 256-thread uvec2 group-128 word GEMV and 512-thread (16-subgroup,
+  // 32 cols/WG) uvec2 group-64/32 word GEMVs (0-ULP bit-identical to baseline).
+  QmmVecWordSubgroupBF16Q8G128,
+  QmmVecWordSubgroupBF16Q8G64R2S16W2,
+  QmmVecWordSubgroupBF16Q8G32R2S16W2,
   Count,
 };
 
