@@ -4276,6 +4276,12 @@ def _as_strided_scatter(self, src, size, stride, storage_offset=None):
         idx = idx + mx.reshape(mx.arange(sz, dtype=mx.int32) * int(st), sh)
     flat_idx = idx.reshape(-1)
     flat_src = s.reshape(-1)
+    # aten refuses writes where two elements share one storage location;
+    # the multiply+add composition below would silently sum them.
+    srt = mx.sort(flat_idx)
+    if int(mx.sum((srt[1:] == srt[:-1]).astype(mx.int32))):
+        return _raise("aten.as_strided_scatter: duplicate write positions "
+                      "(aten refuses overlapping scatter)")
     out = t.reshape(-1)
     out = out.at[flat_idx].multiply(mx.zeros(flat_idx.shape[0], dtype=out.dtype))
     return out.at[flat_idx].add(flat_src).reshape(t.shape)

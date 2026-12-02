@@ -2757,6 +2757,24 @@ def test_write_family_dup_targets():
                     torch.tensor([10., 20., 30., 40.]))
     assert np.allclose(_np(seen), ref.numpy()), (_np(seen), ref)
     assert np.allclose(_np(got), ref.numpy()), (_np(got), ref)
+
+    # as_strided_scatter with overlapping storage (stride 0 writes every
+    # element to one position): aten refuses, so the lowering defers
+    # rather than silently summing the duplicate positions.
+    t = torch.zeros(6)
+    src = torch.arange(4, dtype=torch.float32) + 1
+    try:
+        mlx_vulkan.ATEN_TABLE["as_strided_scatter"](
+            mlx_vulkan._mx(t), mlx_vulkan._mx(src), (4,), (0,), 1)
+        raise AssertionError("as_strided_scatter should refuse dup positions")
+    except NotImplementedError:
+        pass
+    # unique positions still lower and match torch exactly
+    src2 = torch.tensor([10.0, 20.0])
+    got = mlx_vulkan.ATEN_TABLE["as_strided_scatter"](
+        mlx_vulkan._mx(t), mlx_vulkan._mx(src2), (2,), (3,), 1)
+    ref = torch.ops.aten.as_strided_scatter.default(t, src2, (2,), (3,), 1)
+    assert torch.equal(torch.as_tensor(_np(got)), ref), (got, ref)
     print("test_write_family_dup_targets PASS")
 
 
