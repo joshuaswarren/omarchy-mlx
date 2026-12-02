@@ -2641,6 +2641,16 @@ class TestStatsLinalgRemainder(unittest.TestCase):
     numpy_T), the linalg stragglers (matrix_sqrth, polar, ldl_factor_ex,
     ldl_solve, powsum) and float_power — parity vs the aten overloads."""
 
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import mlx  # noqa: F401
+            import numpy  # noqa: F401
+            import torch  # noqa: F401
+        except ImportError as exc:
+            raise unittest.SkipTest(f"mlx/torch unavailable: {exc}")
+        import mlx.omarchy_torch  # noqa: F401  (registers ATEN_TABLE)
+
     def test_stats_linalg_remainder_parity(self):
         import mlx.core as mx
         import numpy as np
