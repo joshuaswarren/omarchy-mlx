@@ -4966,11 +4966,20 @@ class TestHistogramFamily(unittest.TestCase):
         self.assertEqual(
             np.array(ATEN_TABLE["copy"](
                 mi, mx.array([[1.5, 2.5]]))).dtype, np.int32)
+        # float_power always produces float64 — the in-place op only
+        # type-checks on a float64 dst; anything else defers (aten
+        # raises "the base given to float_power_ has dtype ...")
         eq(ATEN_TABLE["float_power_"](
-               mx.array(np.array([2.0, 3.0])),
+               mx.array(np.array([2.0, 3.0]), dtype=mx.float64),
                mx.array(np.array([3.0, 2.0]))),
            torch.tensor([2.0, 3.0], dtype=torch.float64).float_power_(
                torch.tensor([3.0, 2.0])))
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["float_power_"](
+                mx.array(np.array([2.0])), mx.array(np.array([3.0])))
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["float_power_"](
+                mx.array(np.array([2])), mx.array(np.array([3])))
         eq(ATEN_TABLE["floor_divide_"](
                mx.array(np.array([-7.0, 7.0])), mx.array(np.array([2.0]))),
            torch.tensor([-7.0, 7.0]).floor_divide_(
@@ -5009,6 +5018,19 @@ class TestHistogramFamily(unittest.TestCase):
         eq(ATEN_TABLE["logical_or_"](mb, mx.array(xb.flip(0).numpy())),
            xb.clone().logical_or_(xb.flip(0)))
         eq(ATEN_TABLE["logical_not_"](mb), xb.clone().logical_not_())
+        # in-place logical on a float dst: aten casts the bool result
+        # back to self dtype (1.0/0.0), it does not produce bool
+        xf = torch.tensor([1.5, 0.0]); mf = mx.array(xf.numpy())
+        for n in ("logical_and", "logical_or"):
+            got = ATEN_TABLE[n + "_"](
+                mf, mx.array(xf.flip(0).numpy()))
+            ref = xf.clone()
+            getattr(ref, n + "_")(xf.flip(0))
+            eq(got, ref)
+            self.assertEqual(np.array(got).dtype, np.float32)
+        got = ATEN_TABLE["logical_not_"](mf)
+        self.assertEqual(np.array(got).dtype, np.float32)
+        eq(got, xf.clone().logical_not_())
 
         # unary/reduce/view in-place spellings
         eq(ATEN_TABLE["clamp_"](mx.array(np.array([-5.0, 3.0])), -1, 1),

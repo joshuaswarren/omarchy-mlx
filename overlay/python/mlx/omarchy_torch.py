@@ -4601,6 +4601,16 @@ def _bitwise_shift(a, b, op, name, arithmetic_fill):
         r = mx.array(np.where(over, fill, np.asarray(r)), dt)
 
 
+def _float_power_inplace(a, b):
+    # aten float_power always produces float64, so the in-place form
+    # only type-checks when self is already float64; anything else is
+    # a dtype error aten raises -> defer.
+    am = _mx(a)
+    if am.dtype != mx.float64:
+        return _raise("aten.float_power_ dtype")
+    return mx.power(am, _mx(b).astype(mx.float64))
+
+
 _FUNC_SPECS = {
     # random / distributions, PT-AL-ak
     "rand": lambda size, **k: mx.random.uniform(
@@ -5466,8 +5476,7 @@ _FUNC_SPECS = {
     "zero": lambda a: mx.zeros_like(_mx(a)),
     "zero_": lambda a: mx.zeros_like(_mx(a)),
     "copy": _copy_out,
-    "float_power_": lambda a, b: mx.power(_mx(a), _mx(b)).astype(
-        mx.float32),
+    "float_power_": _float_power_inplace,
     "floor_divide_": lambda a, b: mx.floor_divide(_mx(a), _mx(b)),
     "gcd": lambda a, b: _gcd_lcm(a, b, np.gcd, "gcd"),
     "gcd_": lambda a, b: _gcd_lcm(a, b, np.gcd, "gcd"),
@@ -5485,9 +5494,14 @@ _FUNC_SPECS = {
         a, b, mx.left_shift, "bitwise_left_shift", False),
     "bitwise_right_shift_": lambda a, b: _bitwise_shift(
         a, b, mx.right_shift, "bitwise_right_shift", True),
-    "logical_and_": lambda a, b: mx.logical_and(_mx(a), _mx(b)),
-    "logical_or_": lambda a, b: mx.logical_or(_mx(a), _mx(b)),
-    "logical_not_": lambda a: mx.logical_not(_mx(a)),
+    # in-place logical ops cast the bool result back to self dtype
+    # (aten writes 1.0/0.0 into a float dst, not a bool tensor).
+    "logical_and_": lambda a, b: mx.logical_and(_mx(a), _mx(b)).astype(
+        _mx(a).dtype),
+    "logical_or_": lambda a, b: mx.logical_or(_mx(a), _mx(b)).astype(
+        _mx(a).dtype),
+    "logical_not_": lambda a: mx.logical_not(_mx(a)).astype(
+        _mx(a).dtype),
     "clamp_": lambda a, min=None, max=None: mx.clip(
         _mx(a), min if min is not None else -float("inf"),
         max if max is not None else float("inf")),
