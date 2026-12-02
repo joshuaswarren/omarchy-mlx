@@ -2540,7 +2540,19 @@ def _angle(a):
     # pi for x < 0.
     a = _mx(a)
     if a.dtype == mx.complex64:
+        # atan2_impl diverges from IEEE-754 on non-finite inputs
+        # (atan2(inf,inf) -> NaN vs torch pi/4), on y=-0.0 with x<0
+        # (sign of pi flips), and on the -0.0 origin (atan2(+0,-0)=pi).
+        re, im = np.asarray(mx.real(a)), np.asarray(mx.imag(a))
+        if (~np.isfinite(re) | ~np.isfinite(im) |
+                ((re < 0) & (im == 0) & np.signbit(im)) |
+                ((re == 0) & (im == 0) & np.signbit(re))).any():
+            _raise("aten.angle non-finite or signed-zero edge input")
         return mx.atan2(mx.imag(a), mx.real(a))
+    # atan2(+0, -0.) is pi in torch; mx's x==0&&y==0 branch returns +0.
+    an = np.asarray(a)
+    if ((an == 0) & np.signbit(an)).any():
+        _raise("aten.angle -0.0 input")
     return mx.atan2(mx.zeros_like(a), a)
 
 

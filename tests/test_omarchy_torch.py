@@ -2754,6 +2754,21 @@ class TestHistogramFamily(unittest.TestCase):
         xr = torch.tensor([1.5, -2., 0.])
         self.assertTrue(torch.allclose(
             to_t(got("angle", mx.array(xr.numpy()))), torch.angle(xr)))
+        # angle: common finite cases still lower — -1+0j -> pi
+        self.assertTrue(torch.allclose(
+            to_t(got("angle", mx.array(np.array([-1+0j])))),
+            torch.angle(torch.tensor([-1+0j]))))
+        # IEEE-754 divergences in atan2_impl defer instead of lying:
+        # non-finite, y=-0.0 with x<0 (sign of pi), -0.0 origin
+        self.assertRaises(NotImplementedError, got, "angle",
+                          mx.array(np.array([complex(np.inf, 1)])))
+        self.assertRaises(NotImplementedError, got, "angle",
+                          mx.array(np.array([complex(-1, -0.0)])))
+        self.assertRaises(NotImplementedError, got, "angle",
+                          mx.array(np.array([complex(-0.0, 0.0)])))
+        # real -0.0: atan2(+0, -0) is pi in torch, +0 in the backend
+        self.assertRaises(NotImplementedError, got, "angle",
+                          mx.array(np.array([-0.0], dtype=np.float32)))
         # polar round-trips through view_as_real
         ab = torch.tensor([1., 2., 0.5])
         th = torch.tensor([0., 1.5708, -3.0])
