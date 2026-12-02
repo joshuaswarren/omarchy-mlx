@@ -18,8 +18,14 @@ def main():
     device = next((l.strip() for l in text.splitlines()
                    if l.strip().startswith("device:")), None)
     legs, notes = [], []
-    for line in text.splitlines():
-        line = line.strip()
+    for raw in text.splitlines():
+        if legs and raw[:3] == "   ":
+            # indented continuation of the previous leg's detail
+            name, verdict, detail = legs[-1]
+            legs[-1] = (name, verdict,
+                        (detail + " / " + raw.strip()).lstrip(" /"))
+            continue
+        line = raw.strip()
         m = re.match(r"PASS (\S+): (.*)", line)
         if m:
             legs.append((m.group(1), "PASS", m.group(2)))
@@ -42,6 +48,8 @@ def main():
 
     npass = sum(1 for _, v, _ in legs if v == "PASS")
     nfail = sum(1 for _, v, _ in legs if v == "FAIL")
+    nskip = sum(1 for _, v, _ in legs if v == "SKIP")
+    nnote = sum(1 for _, v, _ in legs if v == "NOTE")
     print("## Legs\n")
     if device:
         print("`%s`\n" % device)
@@ -49,7 +57,8 @@ def main():
     print("| --- | --- | --- |")
     for name, verdict, detail in legs:
         print("| %s | %s | %s |" % (name, verdict, detail))
-    print("\n%d PASS, %d FAIL over %d legs." % (npass, nfail, len(legs)))
+    print("\n%d PASS, %d FAIL, %d SKIP, %d NOTE over %d rows."
+          % (npass, nfail, nskip, nnote, len(legs)))
     if notes:
         print("\n### Mismatch details\n")
         for n in notes:
