@@ -12,10 +12,12 @@
 #   ./run-m5.sh bf16       # run the BF16 16x16x16 bit-exact proof
 #   ./run-m5.sh f16        # run the F16 16x16x16 bit-exact proof
 #   ./run-m5.sh f32        # run the F32 16x16x16 bit-exact proof
+#   ./run-m5.sh f32x8      # run the F32 8x8x8 bit-exact proof
+#                          # (the second tile geometry the driver lists)
 #   ./run-m5.sh fp8        # run the E4M3 16x16x16 bit-exact proof
 #   ./run-m5.sh e5m2       # run the E5M2 16x16x16 bit-exact proof
 #   ./run-m5.sh i8 k4      # run any proof with K chained over 4 tiles
-#                          # (16x64x16; works for every mode)
+#                          # (16x64x16, or 8x32x8 for f32x8)
 #   ICD=/path/icd.json ./run-m5.sh i8    # side-load a staged ICD
 #
 # nax_fp8.spv and nax_e5m2.spv are committed prebuilt: local glslc (<17)
@@ -27,13 +29,14 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export VK_ICD_FILENAMES=${ICD:-${VK_ICD_FILENAMES:-}}
 
-step=${1:?usage: run-m5.sh build|props|i8|u8|u8u|s8u8|u8s8|bf16|f16|f32|fp8|e5m2 [k4]}
+step=${1:?usage: run-m5.sh build|props|i8|u8|u8u|s8u8|u8s8|bf16|f16|f32|f32x8|fp8|e5m2 [k4]}
 case "$step" in
    build)
       glslc --target-env=vulkan1.3 nax_i8.comp -o nax_i8.spv
       glslc --target-env=vulkan1.3 nax_bf16.comp -o nax_bf16.spv
       glslc --target-env=vulkan1.3 nax_f16.comp -o nax_f16.spv
       glslc --target-env=vulkan1.3 nax_f32.comp -o nax_f32.spv
+      glslc --target-env=vulkan1.3 nax_f32x8.comp -o nax_f32x8.spv
       glslc --target-env=vulkan1.3 -DATYPE=uint8_t -DBTYPE=uint8_t -DCTYPE=int32_t  nax_mix.comp -o nax_u8.spv
       glslc --target-env=vulkan1.3 -DATYPE=uint8_t -DBTYPE=uint8_t -DCTYPE=uint32_t nax_mix.comp -o nax_u8u.spv
       glslc --target-env=vulkan1.3 -DATYPE=int8_t  -DBTYPE=uint8_t -DCTYPE=int32_t  nax_mix.comp -o nax_s8u8.spv
@@ -43,6 +46,7 @@ case "$step" in
       glslc --target-env=vulkan1.3 -DKT=4 nax_bf16.comp -o nax_bf16_k4.spv
       glslc --target-env=vulkan1.3 -DKT=4 nax_f16.comp  -o nax_f16_k4.spv
       glslc --target-env=vulkan1.3 -DKT=4 nax_f32.comp  -o nax_f32_k4.spv
+      glslc --target-env=vulkan1.3 -DKT=4 nax_f32x8.comp -o nax_f32x8_k4.spv
       glslc --target-env=vulkan1.3 -DKT=4 -DATYPE=uint8_t -DBTYPE=uint8_t -DCTYPE=int32_t  nax_mix.comp -o nax_u8_k4.spv
       glslc --target-env=vulkan1.3 -DKT=4 -DATYPE=uint8_t -DBTYPE=uint8_t -DCTYPE=uint32_t nax_mix.comp -o nax_u8u_k4.spv
       glslc --target-env=vulkan1.3 -DKT=4 -DATYPE=int8_t  -DBTYPE=uint8_t -DCTYPE=int32_t  nax_mix.comp -o nax_s8u8_k4.spv
@@ -55,7 +59,7 @@ case "$step" in
    props)
       ./naxcmat --props
       ;;
-   i8|u8|u8u|s8u8|u8s8|bf16|f16|f32|fp8|e5m2)
+   i8|u8|u8u|s8u8|u8s8|bf16|f16|f32|f32x8|fp8|e5m2)
       kt=${2:-1}
       kt=${kt#k}
       if [ "$kt" = "1" ]; then

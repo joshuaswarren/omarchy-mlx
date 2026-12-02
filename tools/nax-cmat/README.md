@@ -19,14 +19,15 @@ On the M5 lab host, from this directory:
 ./run-m5.sh bf16     # 16x16x16 BF16 -> F32, exact compare, PASS/FAIL
 ./run-m5.sh f16      # 16x16x16 F16 -> F32, exact compare, PASS/FAIL
 ./run-m5.sh f32      # 16x16x16 F32 -> F32, exact compare, PASS/FAIL
+./run-m5.sh f32x8    # 8x8x8 F32 -> F32, the second advertised geometry
 ./run-m5.sh fp8      # 16x16x16 E4M3 -> F32, exact compare, PASS/FAIL
 ./run-m5.sh e5m2     # 16x16x16 E5M2 -> F32, exact compare, PASS/FAIL
 ```
 
 Any leg can run K-chained over 4 tiles with a second argument
 (`./run-m5.sh i8 k4`): the same source compiled at `-DKT=4` loops four
-16x16x16 `coopMatMulAdd` accumulations (A row-major 16x64, B col-major
-64x16), proving the accumulator chains across calls — the property the
+`coopMatMulAdd` accumulations (A row-major 16x64, B col-major
+64x16; 8x32x8 for `f32x8`), proving the accumulator chains across calls — the property the
 real prefill/decode kernels rely on. `_k4` SPIR-Vs are built by
 `run-m5.sh build`; the fp8/e5m2 k4 modules are regenerated from
 `nax_bf16_k4.spv` by `mk-fp8-spv.py` (the same retarget recipe the
@@ -56,7 +57,7 @@ without installing it — the same pattern `cmat-counts-m5.sh` used.
 - Any build containing aurora-silicon PR #1275 (`3d2be912860`, merged
   Nov 27) + #1313 (`1d8d5f16035`): `i8`, `bf16`, `f16` and all four u8/mixed-sign
   modes must print PASS; `f32` must print PASS wherever props shows a
-  16x16x16 f32 row.
+  16x16x16 f32 row, and `f32x8` wherever props shows an 8x8x8 f32 row.
 - A build also carrying the fp8 coopmat rows (aurora-wip `e087c101e38`,
   side-loaded via `ICD=.../asahi_icd.json`): `props` shows the
   FLOAT8_E4M3/E5M2 16x16x16 -> F32 rows and both `fp8` (e4m3)

@@ -1,0 +1,36 @@
+// NAX fp32 cooperative-matrix proof shader for M5 (G17C).
+// One 8x8x8 F32xF32->F32 tile via VK_KHR_cooperative_matrix: the second
+// tile geometry the driver advertises beside 16x16x16.
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_memory_scope_semantics : require
+
+#ifndef KT
+#define KT 1
+#endif
+
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0, std430) readonly buffer A { float32_t a[KT * 64]; };
+layout(set = 0, binding = 1, std430) readonly buffer B { float32_t b[KT * 64]; };
+layout(set = 0, binding = 2, std430) writeonly buffer C { float32_t c[64]; };
+shared float32_t sa[KT * 64];
+shared float32_t sb[KT * 64];
+
+void main() {
+   uint li = gl_LocalInvocationIndex;
+   for (uint i = li; i < KT * 64; i += 32) { sa[i] = a[i]; sb[i] = b[i]; }
+   controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+   coopmat<float32_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> mA;
+   coopmat<float32_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mB;
+   coopmat<float32_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> mC =
+      coopmat<float32_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+   for (uint kt = 0u; kt < uint(KT); ++kt) {
+      coopMatLoad(mA, sa, kt * 8u, 8u * KT, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(mB, sb, kt * 8u, 8u * KT, gl_CooperativeMatrixLayoutColumnMajor);
+      mC = coopMatMulAdd(mA, mB, mC);
+   }
+   coopMatStore(mC, c, 0, 8, gl_CooperativeMatrixLayoutRowMajor);
+}
