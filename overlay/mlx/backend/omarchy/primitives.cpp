@@ -1060,6 +1060,65 @@ void dispatch_matmul(
     return;
   }
 #endif
+  // Dense 16x16x16 float16 NAX cooperative-matrix GEMM
+  // (shaders/matmul_coopmat16_nax_f16.comp): four 32-lane subgroups, 64x64x32
+  // tile, 12 KiB shared memory, unit-stride coalesced staging across all four
+  // orientations (NN/NT/TN/TT), arbitrary alpha and ragged M/N/K. Default-on
+  // on Apple M5 Max (G17C) so float16 dense matmuls (Whisper, Parakeet, FP16
+  // LLMs, vision encoders) use NAX fGeMM16x16x16 instead of 8x8x8 fp32
+  // MatmulF16Coopmat. MLX_OMARCHY_MATMUL_NAX_F16=0 disables; =1 forces on.
+  {
+    constexpr uint32_t kMatmulNaxF16SharedBytes =
+        (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u;
+    const bool nax_f16_shape = omarchy::cooperative_matrix_advertises(
+        caps.cooperative_matrix_shapes,
+        omarchy::matmul_direct_coopmat_shape_c16(
+            omarchy::CoopmatType::Float16));
+    const bool nax_f16_sg32 = caps.subgroup_size == 32u ||
+        caps.subgroup_size_32_admitted_max_wg >= 128u;
+    const bool nax_f16 = !sdpa && !use_c &&
+        causal.second == CausalSkip::None && !coopmat_disabled &&
+        dtype_kernel == omarchy::ComputeKernel::MatmulF16 &&
+        caps.storage_buffer_16bit_access && caps.shader_float16 &&
+        caps.vulkan_memory_model && nax_f16_shape && nax_f16_sg32 &&
+        caps.max_compute_work_group_invocations >= 128u &&
+        caps.max_compute_work_group_size[0] >= 128u &&
+        caps.max_compute_shared_memory_size >= kMatmulNaxF16SharedBytes &&
+        params.matrix_m >= 16u && params.matrix_n >= 16u &&
+        params.matrix_k >= 16u &&
+        batch_count <= omarchy::kMaxComputeGroupCountX &&
+        static_cast<uint64_t>(batch_count) * params.matrix_m * params.matrix_n <
+            (1ull << 31) &&
+        omarchy::matmul_f16_nax_default_part(caps.device_name);
+    if (nax_f16) {
+      const auto& hw = encoder.device().hardware_capabilities();
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          caps,
+          nax_f16,
+          "MatmulF16Coopmat16Nax",
+          "cooperative_matrix_fp16_16x16x16+subgroup_size==32||pin32_wg>=128",
+          hw.storage_buffer_16bit_access && hw.shader_float16 &&
+              hw.vulkan_memory_model &&
+              omarchy::cooperative_matrix_advertises(
+                  hw.cooperative_matrix_shapes,
+                  omarchy::matmul_direct_coopmat_shape_c16(
+                      omarchy::CoopmatType::Float16)) &&
+              (hw.subgroup_size == 32u ||
+               hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+              hw.max_compute_work_group_invocations >= 128u &&
+              hw.max_compute_work_group_size[0] >= 128u &&
+              hw.max_compute_shared_memory_size >= kMatmulNaxF16SharedBytes);
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::MatmulF16Coopmat16Nax,
+          bindings,
+          params,
+          matrix_group_count(params.matrix_n, 64u),
+          matrix_group_count(params.matrix_m, 64u),
+          checked_u32(batch_count, name, out));
+      return;
+    }
+  }
   const bool coopmat_base = caps.cooperative_matrix_f32_8 &&
       caps.subgroup_size == 32 && !coopmat_disabled &&
       params.matrix_m > 1u && params.matrix_k > 0u && !use_c;

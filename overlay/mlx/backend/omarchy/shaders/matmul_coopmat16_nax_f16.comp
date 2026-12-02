@@ -1,0 +1,271 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Dense float16 16x16x16 cooperative-matrix GEMM targeting native-32 (or
+// pinned-32) devices advertising {FP16, FP16, F32} 16x16x16 subgroup
+// cooperative matrix (Apple M5 Max G17C NAX fGeMM16x16x16).
+//
+// Supports all four transpose orientations (NN, NT, TN, TT), arbitrary alpha
+// scaling at the f32 drain (e.g. attention scores alpha = 1/sqrt(head_dim)),
+// arbitrary ragged M/N/K and element offsets, and full 1D-4D batched broadcast.
+//
+// Workgroup geometry: 128 lanes = four 32-lane subgroups, covering 64 rows
+// (TM) x 64 columns (TN), K tiled in steps of 32 (TK). Each subgroup owns a
+// 16-column strip (n0 + sg * 16) and runs dynamic n_m = ceil(tile_rows / 16)
+// (1..4) 16-row blocks, reusing one mat_b across all n_m blocks.
+//
+// All four orientations stage with unit-stride coalesced DRAM reads and
+// unit-stride shared stores (zero transpose in staging): row-major operands
+// stage row-major and load with RowMajor; column-major operands stage
+// column-major and load with ColumnMajor. Total shared memory: 12,288 bytes
+// (sA 4096 + sB 4096 + sDrain 4096).
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+const uint TM = 64u;
+const uint TN = 64u;
+const uint TK = 32u;
+const uint MAT = 16u;
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputA {
+  float16_t values[];
+} input_a;
+layout(set = 0, binding = 1, std430) readonly buffer InputB {
+  float16_t values[];
+} input_b;
+layout(set = 0, binding = 2, std430) readonly buffer InputC {
+  uint values[];
+} input_c;
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  float16_t values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+  uint lhs_gap;
+  uint rhs_gap;
+} params;
+
+shared float16_t sA[TM * TK];           // 64x32 (row-maj) or 32x64 (col-maj), 4 KiB
+shared float16_t sB[TK * TN];           // 32x64 (row-maj) or 64x32 (col-maj), 4 KiB
+shared float sDrain[4u * MAT * MAT];    // 4 x (16 x 16) f32 drain blocks, 4 KiB
+
+void drain_block(
+    uint drain_base,
+    uint lane,
+    uint m_off,
+    uint tile_rows,
+    uint out_slice,
+    uint m0,
+    uint N,
+    uint out_col_base) {
+  for (uint i = 0u; i < 8u; ++i) {
+    uint idx = lane + i * 32u;
+    uint r = m_off + (idx >> 4u);
+    uint c = idx & 15u;
+    if (r < tile_rows && (out_col_base + c) < N) {
+      float v = sDrain[drain_base + idx] * params.alpha;
+      output_data.values[out_slice + (m0 + r) * N + out_col_base + c] =
+          float16_t(v);
+    }
+  }
+}
+
+void main() {
+  uint t = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  uint batch_index = gl_WorkGroupID.z;
+  uint remaining = batch_index;
+  uint a_batch = 0u;
+  uint b_batch = 0u;
+  for (uint axis = params.dims; axis > 0u; --axis) {
+    uint coord = remaining % params.shape[axis - 1u];
+    remaining /= params.shape[axis - 1u];
+    a_batch += coord * params.in_strides[axis - 1u];
+    b_batch += coord * params.out_strides[axis - 1u];
+  }
+
+  uint M = params.matrix_m;
+  uint N = params.matrix_n;
+  uint K = params.matrix_k;
+  uint a_slice = params.lhs_offset + a_batch;
+  uint b_slice = params.rhs_offset + b_batch;
+  uint out_slice = params.output_offset + batch_index * (M * N);
+  bool a_colmaj = (params.flags & 4u) != 0u;
+  bool b_colmaj = (params.flags & 1u) != 0u;
+
+  uint m_tiles = (M + TM - 1u) / TM;
+  uint n_tiles = (N + TN - 1u) / TN;
+  uint drain_base = sg * (MAT * MAT);
+
+  for (uint ty = gl_WorkGroupID.y; ty < m_tiles; ty += gl_NumWorkGroups.y) {
+    uint m0 = ty * TM;
+    uint tile_rows = min(TM, M - m0);
+    uint n_m = (tile_rows + MAT - 1u) >> 4u; // 1..4
+
+    for (uint tx = gl_WorkGroupID.x; tx < n_tiles; tx += gl_NumWorkGroups.x) {
+      uint n0 = tx * TN;
+      uint out_col_base = n0 + sg * MAT;
+
+      coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator> acc0 =
+          coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(0.0);
+      coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator> acc1 =
+          coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(0.0);
+      coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator> acc2 =
+          coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(0.0);
+      coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator> acc3 =
+          coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(0.0);
+
+      for (uint k0 = 0u; k0 < K; k0 += TK) {
+        // Stage A: unit-stride coalesced loads along the stored contiguous axis.
+        if (!a_colmaj) {
+          for (uint mb = 0u; mb < n_m; ++mb) {
+            uint base_idx = mb * 512u;
+            for (uint i = 0u; i < 4u; ++i) {
+              uint idx = base_idx + t + i * 128u;
+              uint rl = idx >> 5u;
+              uint kk = idx & 31u;
+              float16_t v = float16_t(0.0);
+              if (rl < tile_rows && (k0 + kk) < K) {
+                v = input_a.values[a_slice + (m0 + rl) * params.lhs_gap + k0 + kk];
+              }
+              sA[idx] = v;
+            }
+          }
+        } else {
+          for (uint i = 0u; i < 16u; ++i) {
+            uint idx = t + i * 128u;
+            uint kk = idx >> 6u;
+            uint rl = idx & 63u;
+            float16_t v = float16_t(0.0);
+            if (rl < tile_rows && (k0 + kk) < K) {
+              v = input_a.values[a_slice + (k0 + kk) * params.lhs_gap + m0 + rl];
+            }
+            sA[idx] = v;
+          }
+        }
+
+        // Stage B: unit-stride coalesced loads along the stored contiguous axis.
+        if (!b_colmaj) {
+          for (uint i = 0u; i < 16u; ++i) {
+            uint idx = t + i * 128u;
+            uint kk = idx >> 6u;
+            uint cl = idx & 63u;
+            float16_t v = float16_t(0.0);
+            if ((k0 + kk) < K && (n0 + cl) < N) {
+              v = input_b.values[b_slice + (k0 + kk) * params.rhs_gap + n0 + cl];
+            }
+            sB[idx] = v;
+          }
+        } else {
+          for (uint i = 0u; i < 16u; ++i) {
+            uint idx = t + i * 128u;
+            uint cl = idx >> 5u;
+            uint kk = idx & 31u;
+            float16_t v = float16_t(0.0);
+            if ((n0 + cl) < N && (k0 + kk) < K) {
+              v = input_b.values[b_slice + (n0 + cl) * params.rhs_gap + k0 + kk];
+            }
+            sB[idx] = v;
+          }
+        }
+        barrier();
+
+        for (uint ks = 0u; ks < TK; ks += MAT) {
+          coopmat<float16_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> mat_b;
+          if (!b_colmaj) {
+            coopMatLoad(mat_b, sB, ks * TN + sg * MAT, TN, gl_CooperativeMatrixLayoutRowMajor);
+          } else {
+            coopMatLoad(mat_b, sB, sg * MAT * TK + ks, TK, gl_CooperativeMatrixLayoutColumnMajor);
+          }
+
+          coopmat<float16_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> mat_a;
+          if (!a_colmaj) {
+            coopMatLoad(mat_a, sA, ks, TK, gl_CooperativeMatrixLayoutRowMajor);
+            acc0 = coopMatMulAdd(mat_a, mat_b, acc0);
+            if (n_m > 1u) {
+              coopMatLoad(mat_a, sA, 1u * MAT * TK + ks, TK, gl_CooperativeMatrixLayoutRowMajor);
+              acc1 = coopMatMulAdd(mat_a, mat_b, acc1);
+            }
+            if (n_m > 2u) {
+              coopMatLoad(mat_a, sA, 2u * MAT * TK + ks, TK, gl_CooperativeMatrixLayoutRowMajor);
+              acc2 = coopMatMulAdd(mat_a, mat_b, acc2);
+            }
+            if (n_m > 3u) {
+              coopMatLoad(mat_a, sA, 3u * MAT * TK + ks, TK, gl_CooperativeMatrixLayoutRowMajor);
+              acc3 = coopMatMulAdd(mat_a, mat_b, acc3);
+            }
+          } else {
+            coopMatLoad(mat_a, sA, ks * TM, TM, gl_CooperativeMatrixLayoutColumnMajor);
+            acc0 = coopMatMulAdd(mat_a, mat_b, acc0);
+            if (n_m > 1u) {
+              coopMatLoad(mat_a, sA, ks * TM + 1u * MAT, TM, gl_CooperativeMatrixLayoutColumnMajor);
+              acc1 = coopMatMulAdd(mat_a, mat_b, acc1);
+            }
+            if (n_m > 2u) {
+              coopMatLoad(mat_a, sA, ks * TM + 2u * MAT, TM, gl_CooperativeMatrixLayoutColumnMajor);
+              acc2 = coopMatMulAdd(mat_a, mat_b, acc2);
+            }
+            if (n_m > 3u) {
+              coopMatLoad(mat_a, sA, ks * TM + 3u * MAT, TM, gl_CooperativeMatrixLayoutColumnMajor);
+              acc3 = coopMatMulAdd(mat_a, mat_b, acc3);
+            }
+          }
+        }
+        barrier();
+      }
+
+      coopMatStore(acc0, sDrain, drain_base, MAT, gl_CooperativeMatrixLayoutRowMajor);
+      barrier();
+      drain_block(drain_base, lane, 0u, tile_rows, out_slice, m0, N, out_col_base);
+      if (n_m > 1u) {
+        barrier();
+        coopMatStore(acc1, sDrain, drain_base, MAT, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        drain_block(drain_base, lane, 16u, tile_rows, out_slice, m0, N, out_col_base);
+      }
+      if (n_m > 2u) {
+        barrier();
+        coopMatStore(acc2, sDrain, drain_base, MAT, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        drain_block(drain_base, lane, 32u, tile_rows, out_slice, m0, N, out_col_base);
+      }
+      if (n_m > 3u) {
+        barrier();
+        coopMatStore(acc3, sDrain, drain_base, MAT, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        drain_block(drain_base, lane, 48u, tile_rows, out_slice, m0, N, out_col_base);
+      }
+      barrier();
+    }
+  }
+}

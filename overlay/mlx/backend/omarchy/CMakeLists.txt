@@ -882,6 +882,7 @@ omarchy_shader(matmul_direct_f16_c16_tn shaders/matmul_coopmat_direct.comp -DCMA
 omarchy_shader(matmul_direct_f16_c16_tt shaders/matmul_coopmat_direct.comp -DCMAT16=1 -DA_T=1 -DB_T=1)
 omarchy_shader(sdpa_prefill_flash_coopmat16_nax_f16_hd64 shaders/sdpa_prefill_flash_coopmat16_nax_f16.comp -DSDPA_HD=64u)
 omarchy_shader(sdpa_prefill_flash_coopmat16_nax_f16_hd128 shaders/sdpa_prefill_flash_coopmat16_nax_f16.comp -DSDPA_HD=128u)
+omarchy_shader(matmul_coopmat16_nax_f16 shaders/matmul_coopmat16_nax_f16.comp)
 if(OMARCHY_BF16_DIRECT)
   omarchy_shader(matmul_direct_bf16_nn shaders/matmul_coopmat_direct.comp -DUSE_BF16=1)
   omarchy_shader(matmul_direct_bf16_nt shaders/matmul_coopmat_direct.comp -DUSE_BF16=1 -DB_T=1)

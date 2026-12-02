@@ -11962,6 +11962,92 @@ TEST_CASE("qmm_prefill_coopmat16_nax_bf16 handles q4 and q8 ragged and batched p
   run_nax_case(1, 1, 128, 128, 64, 4, false, 0.015);
   run_nax_case(1, 4, 128, 128, 64, 4, false, 0.015);
 }
+TEST_CASE("MatmulF16Coopmat16Nax matches reference across NN NT TN TT and ragged shapes") {
+  unsetenv("MLX_OMARCHY_MATMUL_NAX_F16");
+  CHECK(omarchy::matmul_f16_nax_default_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(omarchy::matmul_f16_nax_default_part("Apple M1 Max (G13C)"));
+  CHECK_FALSE(omarchy::matmul_f16_nax_default_part("Apple M2 Max (G14C)"));
+  setenv("MLX_OMARCHY_MATMUL_NAX_F16", "0", 1);
+  CHECK_FALSE(omarchy::matmul_f16_nax_default_part("Apple M5 Max (G17C B1)"));
+  setenv("MLX_OMARCHY_MATMUL_NAX_F16", "1", 1);
+  CHECK(omarchy::matmul_f16_nax_default_part("Apple M1 Max (G13C)"));
+  unsetenv("MLX_OMARCHY_MATMUL_NAX_F16");
+
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr uint32_t kSharedBytes =
+      (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u;
+  if (!caps.storage_buffer_16bit_access || !caps.shader_float16 ||
+      !caps.vulkan_memory_model ||
+      !omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::matmul_direct_coopmat_shape_c16(
+              omarchy::CoopmatType::Float16)) ||
+      !(caps.subgroup_size == 32u ||
+        caps.subgroup_size_32_admitted_max_wg >= 128u) ||
+      caps.max_compute_work_group_invocations < 128u ||
+      caps.max_compute_work_group_size[0] < 128u ||
+      caps.max_compute_shared_memory_size < kSharedBytes) {
+    return;
+  }
+
+  auto run_case = [&](int B, int M, int N, int K, bool a_t, bool b_t) {
+    std::vector<float> a_h(static_cast<size_t>(B) * M * K);
+    std::vector<float> b_h(static_cast<size_t>(B) * K * N);
+    for (size_t i = 0; i < a_h.size(); ++i) {
+      a_h[i] = static_cast<float>((static_cast<int>((i * 29 + 3) % 19) - 9)) * 0.05f;
+    }
+    for (size_t i = 0; i < b_h.size(); ++i) {
+      b_h[i] = static_cast<float>((static_cast<int>((i * 37 + 7) % 23) - 11)) * 0.05f;
+    }
+    array a = a_t
+        ? transpose(astype(array(a_h.data(), Shape{B, K, M}, float32), float16, stream), {0, 2, 1}, stream)
+        : astype(array(a_h.data(), Shape{B, M, K}, float32), float16, stream);
+    array b = b_t
+        ? transpose(astype(array(b_h.data(), Shape{B, N, K}, float32), float16, stream), {0, 2, 1}, stream)
+        : astype(array(b_h.data(), Shape{B, K, N}, float32), float16, stream);
+    eval({a, b});
+
+    auto eval_mode = [&](const char* env_val) {
+      if (env_val) setenv("MLX_OMARCHY_MATMUL_NAX_F16", env_val, 1);
+      else unsetenv("MLX_OMARCHY_MATMUL_NAX_F16");
+      array out = matmul(a, b, stream);
+      REQUIRE(evaluation_error(out).empty());
+      int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+      return std::make_pair(readback_f32(stream, out), kernel);
+    };
+
+    auto nax = eval_mode("1");
+    auto ref = eval_mode("0");
+    unsetenv("MLX_OMARCHY_MATMUL_NAX_F16");
+
+    const int64_t nax_kernel =
+        static_cast<int64_t>(omarchy::ComputeKernel::MatmulF16Coopmat16Nax);
+    REQUIRE_EQ(nax.second, nax_kernel);
+    CHECK(ref.second != nax_kernel);
+
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < nax.first.size(); ++i) {
+      double d = static_cast<double>(nax.first[i]) - static_cast<double>(ref.first[i]);
+      double r = static_cast<double>(ref.first[i]);
+      num += d * d;
+      den += r * r;
+    }
+    double err = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    CHECK_MESSAGE(
+        err <= 0.005,
+        "MatmulF16Coopmat16Nax B=" << B << " M=" << M << " N=" << N << " K=" << K
+            << " a_t=" << a_t << " b_t=" << b_t << " rel_l2=" << err);
+  };
+
+  run_case(1, 73, 131, 97, false, false);
+  run_case(1, 73, 131, 97, false, true);
+  run_case(1, 73, 131, 97, true, false);
+  run_case(2, 37, 69, 53, true, true);
+}
 
 TEST_CASE("gather_qmm_tile_affine_coopmat16 handles sorted q4 and q8 affine prefill accurately") {
   if (!compute_available()) {
