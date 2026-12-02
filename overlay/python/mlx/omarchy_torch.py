@@ -14,6 +14,7 @@ op-coverage evidence for the milestone.
 from __future__ import annotations
 
 import functools
+import itertools
 import logging
 import math
 import operator
@@ -3390,7 +3391,6 @@ def _combinations(a, r=2, with_replacement=False):
     # aten.combinations(self, r=2, with_replacement): 1-D input only;
     # output rows are the itertools r-combinations (i<j, or i<=j with
     # replacement). Index matrix built once on host, then one gather.
-    import itertools
     x = _mx(a)
     if x.ndim != 1:
         return _raise("aten.combinations: expects a 1-D vector")
@@ -3621,6 +3621,148 @@ def _pad_bwd(go, inp, pad, npairs, mode):
         np.add.at(acc, idx, gm)
         g = np.moveaxis(acc, 0, ax)
     return mx.array(g)
+def _adaptive_bounds(ins, outs):
+    # aten adaptive pooling: start_i = floor(i*in/out),
+    # end_i = ceil((i+1)*in/out) — overlapping windows allowed.
+    return [(i * ins // outs, -(-(i + 1) * ins // outs))
+            for i in range(outs)]
+
+
+def _window_pool(x, bounds, kind):
+    # x: (1, C, *spatial); bounds[d][o] = (start, end) per output cell on
+    # each spatial dim. kind "avg" -> means; "max" -> (vals, flat idx),
+    # idx flat over the spatial plane, first max wins.
+    import itertools
+    nd = len(bounds)
+    outs = [len(b) for b in bounds]
+    n, c = x.shape[0], x.shape[1]
+    strides = [1] * nd
+    for d in range(nd - 2, -1, -1):
+        strides[d] = strides[d + 1] * x.shape[d + 3]
+    vals, idxs = [], []
+    for cell in itertools.product(*[range(o) for o in outs]):
+        sl = (slice(None), slice(None)) + tuple(
+            slice(bounds[d][cell[d]][0], bounds[d][cell[d]][1])
+            for d in range(nd))
+        w = x[sl]
+        if kind == "avg":
+            vals.append(mx.mean(w, axis=tuple(range(2, nd + 2))))
+        else:
+            flat = mx.reshape(w, (n, c, -1))
+            # local argmax is flat in the window's own layout; unravel it
+            # into per-dim offsets then re-fold through the global strides.
+            wshape = w.shape[2:]
+            loc = mx.argmax(flat, axis=-1)
+            glob = 0
+            for d in range(nd - 1, -1, -1):
+                glob = glob + (bounds[d][cell[d]][0] + loc % wshape[d]) * strides[d]
+                loc = loc // wshape[d]
+            vals.append(mx.max(flat, axis=-1))
+            idxs.append(glob)
+    v = mx.stack(vals, axis=-1).reshape((n, c) + tuple(outs))
+    if kind == "avg":
+        return v
+    return v, mx.stack(idxs, axis=-1).reshape((n, c) + tuple(outs)).astype(mx.int64)
+
+
+def _adaptive_pool(a, output_size, kind):
+    # aten adaptive_{avg,max}_pool{1,2,3}d (and _adaptive_avg_pool{2,3}d):
+    # floor/ceil window boundaries, mean or (max, i64 flat idx).
+    x = _mx(a)
+    outs = list(output_size) if isinstance(output_size, (list, tuple)) \
+        else [output_size]
+    nd = len(outs)
+    if x.ndim == nd + 1:
+        x, squeeze = mx.reshape(x, (1,) + tuple(x.shape)), True
+    elif x.ndim == nd + 2:
+        squeeze = False
+    else:
+        return _raise("adaptive_pool ndim")
+    bounds = [_adaptive_bounds(x.shape[2 + d], outs[d]) for d in range(nd)]
+    # pool each plane — bounds are identical across planes for adaptive
+    # pools, but _window_pool is shared with fractional (per-plane bounds).
+    planes = []
+    for p in range(x.shape[0] * x.shape[1]):
+        xp = x[p // x.shape[1]:p // x.shape[1] + 1,
+               p % x.shape[1]:p % x.shape[1] + 1]
+        planes.append(_window_pool(xp, bounds, kind))
+    if kind == "avg":
+        out = mx.concatenate(planes, axis=0).reshape(
+            (x.shape[0], x.shape[1]) + tuple(outs))
+        return out[0] if squeeze else out
+    vs = mx.concatenate([p[0] for p in planes], axis=0)
+    ix = mx.concatenate([p[1] for p in planes], axis=0)
+    shp = (x.shape[0], x.shape[1]) + tuple(outs)
+    v, i = mx.reshape(vs, shp), mx.reshape(ix, shp)
+    return (v[0], i[0]) if squeeze else (v, i)
+
+
+def _frac_seq(ins, outs, k, s):
+    # aten generate_intervals: seq[i] = floor((i+s)*a) - floor(s*a) with
+    # a = (in-k)/(out-1); seq[out-1] = in-k. Verified against torch 2.15
+    # (the floor applies to the whole difference, not per term).
+    if outs <= 1:
+        return [ins - k]
+    a = (ins - k) / (outs - 1)
+    return [int(math.floor((i + s) * a) - math.floor(s * a))
+            for i in range(outs - 1)] + [ins - k]
+
+
+def _fractional_max_pool(a, kernel_size, output_size, random_samples):
+    # aten fractional_max_pool{2,3}d -> (vals, i64 flat idx). Sample order
+    # differs by rank (verified on torch 2.15): 2-D consumes
+    # random_samples[..., 0]=W, [..., 1]=H; 3-D consumes [0]=D, [1]=H,
+    # [2]=W in spatial order.
+    x = _mx(a)
+    nd = len(output_size)
+    ks = list(kernel_size) if isinstance(kernel_size, (list, tuple)) \
+        else [kernel_size] * nd
+    outs = list(output_size)
+    rs = np.asarray(_mx(random_samples)).reshape(-1, nd)
+    order = ([nd - 1 - d for d in range(nd)] if nd == 2
+             else list(range(nd)))
+    squeeze = False
+    if x.ndim == nd + 1:
+        x, squeeze = mx.reshape(x, (1,) + tuple(x.shape)), True
+    elif x.ndim != nd + 2:
+        return _raise("fractional_max_pool ndim")
+    n, c = x.shape[0], x.shape[1]
+    spatial = x.shape[2:]
+    planes_v, planes_i = [], []
+    for p in range(n * c):
+        bounds = []
+        for d in range(nd):
+            s = float(rs[min(p, rs.shape[0] - 1), order[d]])
+            seq = _frac_seq(spatial[d], outs[d], ks[d], s)
+            bounds.append([(st, st + ks[d]) for st in seq])
+        xp = x[p // c:p // c + 1, p % c:p % c + 1]
+        planes_v.append(_window_pool(xp, bounds, "max"))
+    vs = mx.concatenate([pv[0] for pv in planes_v], axis=0)
+    ix = mx.concatenate([pv[1] for pv in planes_v], axis=0)
+    shp = (n, c) + tuple(outs)
+    v, i = mx.reshape(vs, shp), mx.reshape(ix, shp)
+    return (v[0], i[0]) if squeeze else (v, i)
+
+
+def _max_unpool(a, indices, output_size, stride=None, padding=None):
+    # aten max_unpool{2,3}d: scatter the pooled values into a zero output
+    # at the flat per-(N,C) indices; overlapping writes are last-wins.
+    x, idx = _mx(a), _mx(indices)
+    outs = list(output_size)
+    hw = 1
+    for d in outs:
+        hw *= int(d)
+    n, c = x.shape[0], x.shape[1]
+    fx = mx.reshape(x, (n * c, -1))
+    fi = mx.reshape(idx, (n * c, -1))
+    if fi.size and (int(mx.max(fi)) >= hw or int(mx.min(fi)) < 0):
+        # torch raises on an index outside the output volume -> defer to
+        # reproduce aten's exact error rather than clamping.
+        return _raise("max_unpool index")
+    out = mx.zeros((n * c, hw), dtype=fx.dtype)
+    for j in range(fx.shape[1]):
+        out = mx.put_along_axis(out, fi[:, j:j + 1], fx[:, j:j + 1], axis=1)
+    return mx.reshape(out, (n, c) + tuple(outs))
 
 
 def _block_diag(tensors):
@@ -4427,6 +4569,19 @@ _FUNC_SPECS = {
     "batch_norm": _bn_out_only,
     "unfold": _unfold,
     "fold": _fold,
+    # adaptive/fractional/unpool family, PT-AL-ad
+    "adaptive_avg_pool1d": lambda a, os: _adaptive_pool(a, os, "avg"),
+    "adaptive_avg_pool2d": lambda a, os: _adaptive_pool(a, os, "avg"),
+    "adaptive_avg_pool3d": lambda a, os: _adaptive_pool(a, os, "avg"),
+    "_adaptive_avg_pool2d": lambda a, os: _adaptive_pool(a, os, "avg"),
+    "_adaptive_avg_pool3d": lambda a, os: _adaptive_pool(a, os, "avg"),
+    "adaptive_max_pool1d": lambda a, os: _adaptive_pool(a, os, "max"),
+    "adaptive_max_pool2d": lambda a, os: _adaptive_pool(a, os, "max"),
+    "adaptive_max_pool3d": lambda a, os: _adaptive_pool(a, os, "max"),
+    "fractional_max_pool2d": _fractional_max_pool,
+    "fractional_max_pool3d": _fractional_max_pool,
+    "max_unpool2d": _max_unpool,
+    "max_unpool3d": _max_unpool,
     "dropout": lambda a, p=0.5, training=False, *k: a,
     "im2col": _im2col,
     "col2im": _col2im,

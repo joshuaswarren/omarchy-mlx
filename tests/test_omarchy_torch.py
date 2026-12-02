@@ -3599,6 +3599,10 @@ class TestHistogramFamily(unittest.TestCase):
         """PT-AL-ah: constant_pad_nd, reflection/replication pads and
         their backwards — pad pairs are last-dim-first; backwards fold
         the pad region onto edge/mirror input indices."""
+    def test_pool_extras_parity(self):
+        """PT-AL-ad: adaptive pools (floor/ceil bounds), fractional pools
+        (generate_intervals + rank-specific sample order), and max_unpool
+        (last-wins scatter) — values and i64 indices vs aten."""
         import mlx.core as mx
         import numpy as np
         import torch
@@ -4098,6 +4102,8 @@ class TestHistogramFamily(unittest.TestCase):
         # deferrals
         with self.assertRaises(NotImplementedError):
             ATEN_TABLE["smooth_l1_loss"](xm, ym, 1, 0.0)
+            ATEN_TABLE["reflection_pad1d"](mx.array(torch.randn(1, 5).numpy()),
+                                           [5, 0])
         with self.assertRaises(NotImplementedError):
             ATEN_TABLE["multi_margin_loss"](
                 mx.array(mm.numpy()), mx.array(mt.numpy()), 3, 1.0,
@@ -4170,6 +4176,79 @@ class TestHistogramFamily(unittest.TestCase):
         self.assertRaises(Exception, got, "masked_scatter",
                           m, mx.array(full.numpy()),
                           mx.array(np.array([1.0, 2.0])))
+
+        torch.manual_seed(0)
+
+        def to_t(a):
+            return torch.from_numpy(np.array(a))
+
+        def close_v(g, r):
+            g = to_t(g)
+            self.assertEqual(tuple(g.shape), tuple(r.shape))
+            self.assertTrue(torch.allclose(g, r, atol=1e-5), (g, r))
+
+        def close_vi(g, r):
+            gv, gi = to_t(g[0]), torch.from_numpy(
+                np.array(g[1]).astype("int64"))
+            rv, ri = r
+            self.assertEqual(tuple(gv.shape), tuple(rv.shape))
+            self.assertTrue(torch.allclose(gv, rv, atol=1e-5), (gv, rv))
+            self.assertTrue(torch.equal(gi, ri), (gi, ri))
+
+        x3 = torch.randn(1, 2, 5)
+        x4 = torch.randn(1, 2, 4, 5)
+        x5 = torch.randn(1, 2, 4, 4, 5)
+        m3, m4, m5 = (mx.array(t.numpy()) for t in (x3, x4, x5))
+
+        # adaptive avg — all ranks plus the underscore spellings
+        close_v(ATEN_TABLE["adaptive_avg_pool1d"](m3, [3]),
+                torch.ops.aten.adaptive_avg_pool1d(x3, [3]))
+        close_v(ATEN_TABLE["adaptive_avg_pool2d"](m4, [2, 3]),
+                torch.ops.aten.adaptive_avg_pool2d(x4, [2, 3]))
+        close_v(ATEN_TABLE["adaptive_avg_pool3d"](m5, [2, 2, 3]),
+                torch.ops.aten.adaptive_avg_pool3d(x5, [2, 2, 3]))
+        close_v(ATEN_TABLE["_adaptive_avg_pool2d"](m4, [3, 4]),
+                torch.ops.aten._adaptive_avg_pool2d(x4, [3, 4]))
+        close_v(ATEN_TABLE["_adaptive_avg_pool3d"](m5, [3, 3, 4]),
+                torch.ops.aten._adaptive_avg_pool3d(x5, [3, 3, 4]))
+
+        # adaptive max — values + flat per-plane indices (ties first-wins)
+        close_vi(ATEN_TABLE["adaptive_max_pool1d"](m3, [3]),
+                 torch.ops.aten.adaptive_max_pool1d(x3, [3]))
+        close_vi(ATEN_TABLE["adaptive_max_pool2d"](m4, [2, 3]),
+                 torch.ops.aten.adaptive_max_pool2d(x4, [2, 3]))
+        close_vi(ATEN_TABLE["adaptive_max_pool3d"](m5, [2, 2, 3]),
+                 torch.ops.aten.adaptive_max_pool3d(x5, [2, 2, 3]))
+        # unbatched (C, *spatial)
+        xu = torch.randn(2, 4, 5)
+        close_vi(ATEN_TABLE["adaptive_max_pool2d"](mx.array(xu.numpy()), [2, 3]),
+                 torch.ops.aten.adaptive_max_pool2d(xu, [2, 3]))
+
+        # fractional — boundary sequence + per-plane samples
+        rs2 = torch.rand(1, 2, 2)
+        rs3 = torch.rand(1, 2, 3)
+        close_vi(ATEN_TABLE["fractional_max_pool2d"](
+                     m4, [2, 2], [2, 3], mx.array(rs2.numpy())),
+                 torch.ops.aten.fractional_max_pool2d(
+                     x4, [2, 2], [2, 3], rs2))
+        close_vi(ATEN_TABLE["fractional_max_pool3d"](
+                     m5, [2, 2, 2], [2, 2, 3], mx.array(rs3.numpy())),
+                 torch.ops.aten.fractional_max_pool3d(
+                     x5, [2, 2, 2], [2, 2, 3], rs3))
+
+        # max_unpool — zeros elsewhere, last-wins on overlaps
+        x = torch.randn(1, 2, 4, 4)
+        v, i = torch.ops.aten.max_pool2d_with_indices(x, [2, 2])
+        close_v(ATEN_TABLE["max_unpool2d"](
+                    mx.array(v.numpy()), mx.array(i.numpy()), [4, 4]),
+                torch.ops.aten.max_unpool2d(v, i, [4, 4]))
+        x = torch.randn(1, 2, 4, 4, 4)
+        v, i = torch.ops.aten.max_pool3d_with_indices(x, [2, 2, 2])
+        close_v(ATEN_TABLE["max_unpool3d"](
+                    mx.array(v.numpy()), mx.array(i.numpy()),
+                    [4, 4, 4], [2, 2, 2], [1, 1, 1]),
+                torch.ops.aten.max_unpool3d(
+                    v, i, [4, 4, 4], [2, 2, 2], [1, 1, 1]))
 
     def test_fft_variants_parity(self):
         """PT-AL-t: rfft2/rfftn/irfft2/irfftn direct, hfft/ihfft and the
