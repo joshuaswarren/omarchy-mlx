@@ -547,14 +547,16 @@ TEST_CASE("split-K decode SDPA default: the part rule and its key thresholds") {
   CHECK(omarchy::sdpa_split_default("", 4096, 256));
 }
 
-TEST_CASE("fused bf16 decode SDPA: the part rule keeps the composition on G17C") {
+TEST_CASE("fused bf16 decode SDPA: the part rule re-admits G17C after re-qualification") {
   // The arm's bitwise-identity contract with the f32-score composition
   // was qualified on G13/G14/G15/G16 silicon. The first G17C run
   // (capsim m5-g17c, 2026-12-02) stored ~1.3e3 words different from
-  // the composition, so the part keeps the composition until the arm
-  // is re-qualified there.
-  CHECK_FALSE(
-      omarchy::sdpa_decode_bf16_fused_part("Apple M5 Max (G17C B1)"));
+  // the composition; the root cause was the composed q_len>1 route
+  // producing bf16 intermediates where fp32 cooperative-matrix shapes
+  // are absent, plus a contraction residue explicit fma() clears.
+  // Re-qualified at capsim m5-g17c 15/15 differ=0 with the rows route
+  // gated on the composed-f32-chain condition.
+  CHECK(omarchy::sdpa_decode_bf16_fused_part("Apple M5 Max (G17C B1)"));
   CHECK(omarchy::sdpa_decode_bf16_fused_part("Apple M1 (G13G B1)"));
   CHECK(omarchy::sdpa_decode_bf16_fused_part("Apple M1 Max (G13C C0)"));
   CHECK(omarchy::sdpa_decode_bf16_fused_part("Apple M2 Max (G14C B1)"));

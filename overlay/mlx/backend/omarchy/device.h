@@ -1480,10 +1480,14 @@ inline bool sdpa_decode_f16_without_coopmat_part(
 // Fused one-pass bf16 decode SDPA (SdpaDecodeNativeBF16Hd* and the
 // rows/batch variants routed through decode_bf16_ready): the parts
 // where the arm's bitwise-identity contract with the f32-score
-// composition holds. The contract was qualified on G13/G14/G15/G16
-// silicon; the first G17C run (Apple M5 Max B1, capsim m5-g17c,
-// 2026-12-02) stored ~1.3e3 words different from the composition, so
-// the part keeps the composition until the arm is re-qualified there.
+// composition holds. Re-qualified on G17C (Apple M5 Max B1) 2026-12-02:
+// the first capsim m5-g17c run's ~1.3e3-word differ traced to two causes
+// - the composed q_len>1 route falls back to the bf16-intermediate chain
+// where cooperative_matrix_f32_8 is absent (the driver advertised the
+// fp32 8x8x8 row meanwhile, so the composed arms match again), and one
+// fp-contraction tie the explicit fma() accumulators now pin
+// (w7Z/sdpa-bf16-g17c-bisect variant A). The rows route is additionally
+// gated on the composed-f32-chain condition in eval_gpu.
 // MLX_OMARCHY_SDPA_BF16_FUSED_PART=1 forces the arm on for
 // re-qualification; 0 forces the composition.
 // Pure.
@@ -1491,7 +1495,7 @@ inline bool sdpa_decode_bf16_fused_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_SDPA_BF16_FUSED_PART")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G17C") == std::string::npos;
+  return true;
 }
 
 // Two-pass bf16 4-bit/group-64 prefill (MLX_OMARCHY_QMM_BF16W unset): the parts where a transposed quantized_matmul with enough

@@ -21118,10 +21118,22 @@ void ScaledDotProductAttention::eval_gpu(
         const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_DECODE_ROWS");
         return env != nullptr && std::strcmp(env, "0") == 0;
       }();
+  // The arm stores the f32-score composition's words, but the composed
+  // q_len>1 route only produces that chain while cooperative_matrix_f32_8
+  // is advertised (the MatmulF32CoopmatQk/PvBF16 attention builds); absent
+  // it, or under MLX_OMARCHY_SDPA_BF16_FAST, composed keeps bf16
+  // intermediates and same-shape bit-identity is unattainable - the
+  // 2026-12-02 G17C capsim differ (~1.3e3 words on the rows4 leg) was the
+  // pre-coopmat-advertising driver running exactly that mismatch. Gate
+  // the arm on the condition that selects the f32 chain.
+  const bool sdpa_rows_composed_f32 =
+      decode_caps.cooperative_matrix_f32_8 &&
+      decode_caps.subgroup_size == 32u &&
+      !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") && !bf16_fast;
   const bool sdpa_rows_route = decode_bf16_probe && !sdpa_rows_disabled &&
       do_causal_ && batch == 1 && q_len >= 2 && q_len <= 16 &&
       head_dim == 128 && v_dim == head_dim && k_len >= q_len &&
-      k_len <= kDecodeBf16StreamKeys;
+      k_len <= kDecodeBf16StreamKeys && sdpa_rows_composed_f32;
   // Verify rows on the split-K route (bf16, causal, batch 1, q_len 2..16, width 128 or 256): one pass-1 and pass-2 pair per row over that row's key
   // prefix, so each row is bit-equal to the same token decoded alone on the split route. Default on wherever the split route itself engages
   // (MLX_OMARCHY_SDPA_DECODE_SPLIT and the per-chip key threshold): past kDecodeBf16StreamKeys the alternative is the composed route, which
