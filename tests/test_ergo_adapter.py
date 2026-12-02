@@ -150,3 +150,66 @@ class RegistrationTests(unittest.TestCase):
         module = _module()
         with self.assertRaises(ValueError):
             module.ModelArgs.from_dict({**weights.CONFIG, "moe_routing_method": "softmax_topk"})
+
+
+class ExpertStreamingTests(unittest.TestCase):
+    def _check(self, state, method, f8_keys=()):
+        from mlx.utils import tree_flatten
+        from mlx_lm.utils import load_model
+
+        from mlx_omarchy_ergo.stream import stream_experts
+
+        _module()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = weights.write_checkpoint(tmp, state, method, f8_keys)
+            resident, _ = load_model(path)
+            model, _ = load_model(path, lazy=True)
+            # a cache of three experts' fc1 or fc2 forces evictions: each step needs 2 experts x 2 tensors per layer
+            one = resident.model.layers[1].mlp.switch_mlp.fc1
+            per = (one.weight.nbytes + one.scales.nbytes) // weights.CONFIG["num_experts"]
+            store = stream_experts(model, path, set(range(2, 8)), cache_bytes=3 * per)
+            mx.eval(model.parameters())
+            held = dict(tree_flatten(model.parameters()))
+            self.assertEqual(held["model.layers.5.mlp.switch_mlp.switch.fc1.weight"].shape[0], 0)
+            self.assertEqual(held["model.layers.1.mlp.switch_mlp.fc1.weight"].shape[0], weights.CONFIG["num_experts"])
+            np.testing.assert_array_equal(np.array(model(IDS)), np.array(resident(IDS)))
+            np.testing.assert_array_equal(_incremental(model, 5), _incremental(resident, 5))
+        self.assertGreater(store.misses, 0)
+        self.assertLessEqual(store.held, 3 * per)
+        self.assertEqual(store.read_bytes, store.misses * per)
+
+    def test_streamed_mxfp4_layers_match_resident_layers_exactly(self):
+        self._check(weights.make_weights()[1], "mxfp4")
+
+    def test_streamed_mxfp8_layers_match_resident_layers_exactly(self):
+        mxfp8 = weights.to_mxfp8(weights.make_weights()[1])
+        self._check(mxfp8, "mxfp8", {k for k in mxfp8 if f"{k}_scale" in mxfp8})
+
+    def test_a_cache_that_holds_everything_reads_each_expert_once(self):
+        from mlx_lm.utils import load_model
+
+        from mlx_omarchy_ergo.stream import stream_experts
+
+        _module()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = weights.write_checkpoint(tmp, weights.make_weights()[1], "mxfp4")
+            model, _ = load_model(path, lazy=True)
+            store = stream_experts(model, path, set(range(8)), cache_bytes=1 << 30)
+            mx.eval(model(IDS))
+            first = store.misses
+            mx.eval(model(IDS))
+        self.assertEqual(store.misses, first)
+        self.assertGreater(store.hits, 0)
+
+    def test_the_cache_evicts_the_least_recently_used_expert(self):
+        from mlx_omarchy_ergo.stream import ExpertStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = weights.write_checkpoint(tmp, weights.make_weights()[1], "mxfp4")
+            probe = ExpertStore(path, 1 << 30)
+            per = sum(a.nbytes for a in probe.get(1, "fc1", 0))
+            store = ExpertStore(path, 2 * per)
+            for expert in (0, 1, 0, 2):
+                store.get(1, "fc1", expert)
+            self.assertEqual(list(store.cache), [(1, "fc1", 0), (1, "fc1", 2)])
+            np.testing.assert_array_equal(np.array(store.get(1, "fc1", 2)[0]), np.array(probe.get(1, "fc1", 2)[0]))

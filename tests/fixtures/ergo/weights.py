@@ -154,3 +154,22 @@ def write_safetensors(path, state, f8_keys=()):
     raw += b" " * (-len(raw) % 8)
     with open(path, "wb") as f:
         f.write(struct.pack("<Q", len(raw)) + raw + b"".join(blobs))
+
+
+def write_checkpoint(directory, state, quant_method, f8_keys=()):
+    """A release-style checkpoint directory: one shard per layer plus one for the rest, an index, and the config."""
+    import json
+    from pathlib import Path
+
+    directory = Path(directory)
+    shards = {}
+    for key, value in state.items():
+        name = "model-%05d.safetensors" % (int(key.split(".")[1]) + 1 if key.startswith("layers.") else 0)
+        shards.setdefault(name, {})[key] = value
+    for name, part in shards.items():
+        write_safetensors(str(directory / name), part, {k for k in f8_keys if k in part})
+    index = {"metadata": {"total_size": sum(v.nbytes for v in state.values())},
+             "weight_map": {k: n for n, part in shards.items() for k in part}}
+    (directory / "model.safetensors.index.json").write_text(json.dumps(index))
+    (directory / "config.json").write_text(json.dumps({**CONFIG, "quantization_config": {"quant_method": quant_method}}))
+    return directory
