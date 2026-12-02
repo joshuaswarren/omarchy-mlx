@@ -2416,9 +2416,11 @@ def _median_dim(a, dim, keepdim=False):
     tgt = mx.moveaxis(vals, d, -1)
     eq = moved == tgt
     # a NaN median reports the first NaN position (eq is all-False there).
+    # ArgReduce refuses a bool input; cast the masks to int32 (first-max
+    # order is preserved).
     idx = mx.where(mx.isnan(tgt[..., 0]), mx.argmax(
-        mx.isnan(moved), axis=-1),
-                   mx.argmax(eq, axis=-1)).astype(mx.int64)
+        mx.isnan(moved).astype(mx.int32), axis=-1),
+                   mx.argmax(eq.astype(mx.int32), axis=-1)).astype(mx.int64)
     if keepdim:
         idx = mx.expand_dims(idx, d)
         vals = vals
@@ -2434,9 +2436,11 @@ def _nanmedian_dim(a, dim, keepdim=False):
     moved = mx.moveaxis(a, d, -1)
     tgt = mx.moveaxis(vals, d, -1)
     eq = moved == tgt
+    # ArgReduce refuses a bool input; cast the masks to int32 (first-max
+    # order is preserved).
     idx = mx.where(mx.isnan(tgt[..., 0]), mx.argmax(
-        mx.isnan(moved), axis=-1),
-                   mx.argmax(eq, axis=-1)).astype(mx.int64)
+        mx.isnan(moved).astype(mx.int32), axis=-1),
+                   mx.argmax(eq.astype(mx.int32), axis=-1)).astype(mx.int64)
     if keepdim:
         idx = mx.expand_dims(idx, d)
     else:
