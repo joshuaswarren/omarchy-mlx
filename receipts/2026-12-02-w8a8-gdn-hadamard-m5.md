@@ -6,9 +6,11 @@ Fuses an orthonormal online block-Hadamard transform with deterministic
 SplitMix32 Rademacher sign flips directly into `fast::QuantizeInt8Act`
 (`QuantizeInt8ActRht{F32,F16,BF16}Op`, single-pass `17 KiB` shared-memory
 shader `shaders/quantize_int8_act_rht.comp`, zero extra global-memory
-round-trips or intermediate BF16 rounding), and enables W8A8 NAX prefill by
-default on hybrid GatedDeltaNet (`linear_attn`) models such as
-`mlx-community/Qwen3.5-9B-MLX-4bit` (Joshua 7890).
+round-trips or intermediate BF16 rounding), and wires fused online RHT into
+`serve/mlx_omarchy_serve/w8a8_prefill.py` for opt-in hybrid GatedDeltaNet
+(`linear_attn`) models such as `mlx-community/Qwen3.5-9B-MLX-4bit`
+(`MLX_OMARCHY_W8A8_ALLOW_GDN=1`). GatedDeltaNet models remain opt-in by default
+to uphold the `>= 99%` top-1 agreement gate against the 4-bit reference.
 
 Measured on Apple M5 Max (G17C B1) running Borealis with side-by-side NAX ICD
 (`VK_ICD_FILENAMES` only):
@@ -33,9 +35,10 @@ Measured on Apple M5 Max (G17C B1) running Borealis with side-by-side NAX ICD
     - `layers.6.linear_attn.out_proj`: `crest 423.3 -> 10.4`, `err_pt 4.10% -> 0.83%`
     - `layers.31.mlp.down_proj`: `crest 256.0 -> 10.0`, `err_pt 6.49% -> 0.93%`
     - `layers.11.self_attn.q_proj`: `crest 99.1 -> 4.0`, `err_pt 12.61% -> 0.60%`
-- **`Qwen3.5-9B-MLX-4bit` production auto-policy (`dense=128` MLP + `self_attn`,
-  `5.31 GB` shadow, `B=4096`, `group=4096`, `hadamard_signs=True`,
-  `linear_attn` kept in 4-bit, `min_prefill_tokens=256`) — Matched 4-Arm ABBA**:
+- **`Qwen3.5-9B-MLX-4bit` opt-in GDN policy (`MLX_OMARCHY_W8A8_ALLOW_GDN=1`,
+  `dense=128` MLP + `self_attn`, `5.31 GB` shadow, `B=4096`, `group=4096`,
+  `hadamard_signs=True`, `linear_attn` kept in 4-bit, `min_prefill_tokens=256`)
+  — Matched 4-Arm ABBA**:
   - **`arch512` (`656t`, non-repetitive `docs/architecture.md`)**:
     **`57.5 -> 67.1 tok/s` (`1.166x`, `11,407.4 -> 9,783.7 ms`)**, decode flat
     (`0.996x`), `vs_4bit KLD=0.00119` (`max=0.0028`), **`top1=100.0%`**,
@@ -164,12 +167,15 @@ VK_ICD_FILENAMES=<nax-icd>/asahi_icd.json python -c \
 | `qwen9b_2064x12288x4096` | `4.442 -> 1.207` (**`3.68x`**, `True`) | `74.746` | `38.774` | **`35.864`** / **`5.79`** / **`2.08x`** |
 | `qwen9b_2064x4096x12288` | `11.327 -> 3.328` (**`3.40x`**, `True`) | `77.730` | `58.476` | **`50.346`** / `4.13` / **`1.54x`** |
 
-### 3. `Qwen3.5-9B-MLX-4bit` Production Fused-RHT Matched 4-Arm ABBA (`dense=128`)
+### 3. `Qwen3.5-9B-MLX-4bit` Opt-In Fused-RHT Matched 4-Arm ABBA (`dense=128`)
 
-Production auto-policy: `eligible_dense=128` (MLP + `self_attn`; 72 `linear_attn`
-projections kept in 4-bit), `shadow=5.31 GB` (`fits: 14.64 GB <= 52.37 GB budget`),
-built in `8.76 s`, `hadamard_block=4096`, `group=4096`, `hadamard_signs=True`,
-`min_prefill_tokens=256`.
+Opt-in GDN policy (`MLX_OMARCHY_W8A8_ALLOW_GDN=1`): `eligible_dense=128` (MLP +
+`self_attn`; 72 `linear_attn` projections kept in 4-bit), `shadow=5.31 GB`
+(`fits: 14.64 GB <= 52.37 GB budget`), built in `8.76 s`, `hadamard_block=4096`,
+`group=4096`, `hadamard_signs=True`, `min_prefill_tokens=256`. GDN remains
+opt-in by default to uphold the `>= 99%` top-1 agreement gate against the 4-bit
+reference (`arch2048` `vs_4bit` is `96.9%`, matching `exact_fp32` vs `ref_4bit`'s
+own `96.9%`, while `vs_fp32` is `100.0%` and `dec64` is `64/64` against both).
 
 | Prompt (`tokens`) | 4-bit Prefill (`tok/s` / `ms`) | Fused-RHT W8A8 (`tok/s` / `ms`) | Prefill Ratio | Decode (`4-bit -> W8A8`, ratio) | `vs_4bit` KLD (`mean` / `max`) / Top-1 / Dec64 | `vs_fp32` KLD (`mean` / `max`) / Top-1 / Dec64 | 64-tok SHA (`4-bit` / `W8A8` / `fp32`) |
 | --- | --- | --- | --- | --- | --- | --- | --- |

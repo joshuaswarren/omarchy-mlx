@@ -40,9 +40,12 @@ DEFAULT_GDN_HADAMARD_BLOCK = 4096  # fused online RHT block size for GatedDeltaN
 #   (KLD 0.00056, 100% top1, 64/64 exact). At min=128, code (217t) dropped to
 #   84.4% top-1; gating at 256 keeps short/code prompts on 4-bit (100% top-1)
 #   while capturing all long-prefill gains at >= 99% top-1 agreement.
-# - Qwen3.5-9B-MLX-4bit (hybrid GatedDeltaNet): enabled via fused online RHT
-#   (B=4096, Rademacher signs, linear_attn kept in 4-bit so delta-state inputs
-#   remain exact while MLP + self_attn run W8A8 NAX).
+# - Qwen3.5-9B-MLX-4bit (hybrid GatedDeltaNet): kept opt-in by default
+#   (MLX_OMARCHY_W8A8_ALLOW_GDN=1) because vs_4bit top-1 is 96.9% on arch2048
+#   (matching exact_fp32 vs ref_4bit's own 96.9%) and synthetic repeated
+#   long512/long2048 fail >=99% against 4-bit QMM; when opted in, uses fused
+#   online RHT (B=4096, Rademacher signs, linear_attn kept in 4-bit) for
+#   100.0% top-1 vs exact_fp32 and 64/64 exact decode vs ref_4bit.
 DEFAULT_MIN_PREFILL_TOKENS = 256
 DEFAULT_HEADROOM_RATIO = 0.80
 DEFAULT_KV_RESERVE_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB KV + scratch floor
@@ -150,25 +153,19 @@ def _resolve_gdn_policy(
     *,
     hadamard_block: Optional[int],
     skip_linear_attn: Optional[bool],
-    allow_gdn: Optional[bool],
+    allow_gdn: bool,
 ) -> tuple[bool, int, bool, bool]:
     """Return (is_gdn, eff_hadamard_block, eff_skip_linear_attn, gdn_allowed)."""
     is_gdn = _model_has_gated_deltanet(model)
     eff_hblk = (
         DEFAULT_GDN_HADAMARD_BLOCK
-        if (hadamard_block is None and is_gdn)
+        if (hadamard_block is None and is_gdn and _quantize_int8_act_supports_hadamard())
         else int(hadamard_block or 0)
     )
     eff_skip_lin = bool(is_gdn) if skip_linear_attn is None else bool(skip_linear_attn)
     if not is_gdn:
         return False, eff_hblk, eff_skip_lin, True
-    if allow_gdn is False:
-        return True, eff_hblk, eff_skip_lin, False
-    if allow_gdn is True:
-        return True, eff_hblk, eff_skip_lin, True
-    # Auto mode on GDN: enabled only when fused online Hadamard is active & supported.
-    gdn_ok = eff_hblk >= 64 and _quantize_int8_act_supports_hadamard()
-    return True, eff_hblk, eff_skip_lin, gdn_ok
+    return True, eff_hblk, eff_skip_lin, bool(allow_gdn)
 
 
 def _effective_dense_group(k: int, group: int, eff_hblk: int) -> int:
@@ -270,7 +267,7 @@ def plan_w8a8_shadow(
     headroom_ratio: float = DEFAULT_HEADROOM_RATIO,
     kv_reserve_bytes: int = DEFAULT_KV_RESERVE_BYTES,
     require_nax: bool = True,
-    allow_gdn: Optional[bool] = None,
+    allow_gdn: bool = False,
     hadamard_block: Optional[int] = None,
     skip_linear_attn: Optional[bool] = None,
 ) -> ShadowPlan:
@@ -322,8 +319,8 @@ def plan_w8a8_shadow(
         return ShadowPlan(
             dense_cnt, moe_cnt, dense_bytes, moe_bytes, scale_bytes,
             param_bytes, budget, False,
-            "GatedDeltaNet (linear_attn) requires fused online Hadamard support in "
-            "mx.fast.quantize_int8_act (or MLX_OMARCHY_W8A8_ALLOW_GDN=1 to override)",
+            "disabled by default on GatedDeltaNet (linear_attn) models (>=99% vs 4-bit "
+            "top-1 gate); set MLX_OMARCHY_W8A8_ALLOW_GDN=1 to opt in with fused online RHT",
         )
     if eff_hblk_req > 0 and not _quantize_int8_act_supports_hadamard():
         return ShadowPlan(
@@ -510,7 +507,7 @@ def attach_w8a8_prefill_shadow(
     headroom_ratio: float = DEFAULT_HEADROOM_RATIO,
     kv_reserve_bytes: int = DEFAULT_KV_RESERVE_BYTES,
     require_nax: bool = True,
-    allow_gdn: Optional[bool] = None,
+    allow_gdn: bool = False,
     hadamard_block: Optional[int] = None,
     hadamard_signs: bool = True,
     skip_linear_attn: Optional[bool] = None,
@@ -640,14 +637,16 @@ def install_w8a8_prefill_shadow(server_module: Any) -> None:
 
     Controlled by ``MLX_OMARCHY_W8A8_PREFILL``:
       * ``0`` / ``off`` / ``false``: disabled
-      * ``auto`` (default): attach on G17C NAX when shadow fits budget (uses
-        fused online block-Hadamard RHT and keeps ``linear_attn`` in 4-bit on
-        hybrid GatedDeltaNet models such as Qwen3.5)
+      * ``auto`` (default): attach on G17C NAX when shadow fits budget and model
+        clears the >= 99% vs 4-bit top-1 gate (hybrid GatedDeltaNet models stay
+        opt-in by default)
       * ``1`` / ``force``: bypass G17C NAX gate
     Optional overrides:
+      * ``MLX_OMARCHY_W8A8_ALLOW_GDN=1``: opt in on GatedDeltaNet models using
+        fused online block-Hadamard RHT (B=4096, Rademacher signs, linear_attn
+        kept in 4-bit)
       * ``MLX_OMARCHY_W8A8_HADAMARD`` (default ``auto``: 4096 on GDN, 0 otherwise)
       * ``MLX_OMARCHY_W8A8_GDN_INCLUDE_LINATTN=1``: also shadow ``linear_attn`` on GDN
-      * ``MLX_OMARCHY_W8A8_ALLOW_GDN`` (default ``auto``: on via fused RHT; ``0`` disables GDN)
       * ``MLX_OMARCHY_W8A8_GROUP`` (default ``auto``: 0 per-token/block for dense-only, 128 for MoE)
       * ``MLX_OMARCHY_W8A8_MIN_TOKENS`` (default 256; >= 99% top-1 gate)
     """
@@ -663,13 +662,9 @@ def install_w8a8_prefill_shadow(server_module: Any) -> None:
         os.environ.get("MLX_OMARCHY_W8A8_MIN_TOKENS", str(DEFAULT_MIN_PREFILL_TOKENS))
     )
     require_nax = mode not in ("1", "force", "true", "yes")
-    allow_gdn_env = os.environ.get("MLX_OMARCHY_W8A8_ALLOW_GDN", "auto").strip().lower()
-    if allow_gdn_env in ("0", "off", "false", "no"):
-        allow_gdn: Optional[bool] = False
-    elif allow_gdn_env in ("1", "true", "yes", "on"):
-        allow_gdn = True
-    else:
-        allow_gdn = None
+    allow_gdn = os.environ.get("MLX_OMARCHY_W8A8_ALLOW_GDN", "0").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
     hblk_env = os.environ.get("MLX_OMARCHY_W8A8_HADAMARD", "auto").strip().lower()
     if hblk_env in ("", "auto"):
         hadamard_block: Optional[int] = None

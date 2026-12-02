@@ -199,10 +199,9 @@ def test_g17c_nax_gate_and_dense_filters(monkeypatch):
     assert plan_nax.dense_shadow_bytes == (2560 + 9216) * 2560
 
     # Hybrid GatedDeltaNet (linear_attn) models (e.g. Qwen3.5-9B):
-    # - On wheels with fused online Hadamard (QuantizeInt8ActRht), GDN is enabled
-    #   by default while skipping linear_attn projections (MLP + self_attn run RHT W8A8).
-    # - Explicit allow_gdn=False still disables GDN, and older wheels without
-    #   hadamard_block safely skip GDN by default.
+    # - Disabled by default (allow_gdn=False) to uphold the >=99% vs 4-bit top-1 gate.
+    # - Opt-in (allow_gdn=True) uses fused online Hadamard (B=4096) and skips
+    #   linear_attn projections by default (MLP + self_attn run RHT W8A8).
     model_gdn = DenseQwenModel()
     model_gdn.mods = [
         ("model.layers.0.self_attn.q_proj", FakeQL2(4096, 4096, bits=4, group_size=64)),
@@ -212,33 +211,35 @@ def test_g17c_nax_gate_and_dense_filters(monkeypatch):
         ("model.layers.0.mlp.down_proj", FakeQL2(4096, 12288, bits=4, group_size=64)),
         ("lm_head", FakeQL2(151936, 4096, bits=4, group_size=64)),
     ]
-    plan_gdn_rht = w8a8_nax.plan_w8a8_shadow(model_gdn, group=0, memory_budget_bytes=100 * 1024**3)
+    plan_gdn_default = w8a8_nax.plan_w8a8_shadow(model_gdn, group=0, memory_budget_bytes=100 * 1024**3)
+    assert plan_gdn_default.fits is False
+    assert "GatedDeltaNet" in plan_gdn_default.reason
+    assert "MLX_OMARCHY_W8A8_ALLOW_GDN=1" in plan_gdn_default.reason
+
+    plan_gdn_rht = w8a8_nax.plan_w8a8_shadow(
+        model_gdn, group=0, memory_budget_bytes=100 * 1024**3, allow_gdn=True,
+    )
     assert plan_gdn_rht.fits is True
     # Excludes lm_head, tiny in_proj_a, AND linear_attn.in_proj_qkv by default.
     assert plan_gdn_rht.eligible_dense == 3
     assert plan_gdn_rht.dense_shadow_bytes == (4096 * 4096 + 12288 * 4096 + 4096 * 12288)
 
     plan_gdn_all = w8a8_nax.plan_w8a8_shadow(
-        model_gdn, group=0, memory_budget_bytes=100 * 1024**3, skip_linear_attn=False,
+        model_gdn, group=0, memory_budget_bytes=100 * 1024**3,
+        allow_gdn=True, skip_linear_attn=False,
     )
     assert plan_gdn_all.fits is True
     assert plan_gdn_all.eligible_dense == 4
 
-    plan_gdn_disabled = w8a8_nax.plan_w8a8_shadow(
-        model_gdn, group=0, memory_budget_bytes=100 * 1024**3, allow_gdn=False,
-    )
-    assert plan_gdn_disabled.fits is False
-    assert "GatedDeltaNet" in plan_gdn_disabled.reason
-
-    # Older wheel without fused hadamard_block safely disables GDN by default.
+    # Explicit hadamard_block on an older wheel without fused QuantizeInt8ActRht is rejected.
     w8a8_old, FakeQL3, _ = _make_fake_env(monkeypatch, has_nax=True, has_hadamard=False)
     model_gdn_old = DenseQwenModel()
     model_gdn_old.mods = [
         ("model.layers.0.self_attn.q_proj", FakeQL3(4096, 4096, bits=4, group_size=64)),
-        ("model.layers.0.linear_attn.in_proj_a", FakeQL3(32, 4096, bits=4, group_size=64)),
         ("model.layers.0.mlp.gate_proj", FakeQL3(12288, 4096, bits=4, group_size=64)),
     ]
-    plan_old = w8a8_old.plan_w8a8_shadow(model_gdn_old, group=128, memory_budget_bytes=100 * 1024**3)
-    assert plan_old.fits is False
-    assert "GatedDeltaNet" in plan_old.reason
-    assert "MLX_OMARCHY_W8A8_ALLOW_GDN=1" in plan_old.reason
+    plan_old_hblk = w8a8_old.plan_w8a8_shadow(
+        model_gdn_old, group=0, memory_budget_bytes=100 * 1024**3, hadamard_block=4096,
+    )
+    assert plan_old_hblk.fits is False
+    assert "QuantizeInt8ActRht" in plan_old_hblk.reason
