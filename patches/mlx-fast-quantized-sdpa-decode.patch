@@ -1,19 +1,20 @@
 --- a/mlx/backend/no_gpu/primitives.cpp
 +++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -229,6 +229,7 @@
- NO_GPU_USE_FALLBACK(InklingPostAttnConvNorm)
- NO_GPU_USE_FALLBACK(InklingPostMlpConvRes)
+@@ -231,6 +231,7 @@
  NO_GPU_USE_FALLBACK(DepthAttentionNorm)
+ NO_GPU_USE_FALLBACK(InklingRelLogitsMask)
+ NO_GPU_USE_FALLBACK(InklingMessageGatePreDown)
 +NO_GPU_MULTI(QuantizedSdpaDecode)
  } // namespace fast
  
  namespace distributed {
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -3560,4 +3560,93 @@
-       {blocks, partial, queries, norm_weight})[0];
+@@ -3616,4 +3616,94 @@
+       {h, msg, down_w})[0];
  }
  
++
 +bool QuantizedSdpaDecode::is_equivalent(const Primitive& other) const {
 +  const auto& p = static_cast<const QuantizedSdpaDecode&>(other);
 +  return p.scale_ == scale_ && p.group_size_ == group_size_ &&
@@ -193,10 +194,11 @@
  } // namespace mlx::core::fast
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -1226,4 +1226,26 @@
-         "state"_a, "x"_a, "weight"_a, "residual"_a, "inv_scale"_a, "eps"_a = 1e-6f, nb::kw_only(), "stream"_a = nb::none());
-   m.def("depth_attention_norm", &mlx::core::fast::depth_attention_norm,
-         "blocks"_a, "partial"_a, "queries"_a, "norm_weight"_a, "scale"_a, "eps"_a = 1e-6f, nb::kw_only(), "stream"_a = nb::none());
+@@ -1230,4 +1230,27 @@
+         "rel_states"_a, "proj"_a, "q_start"_a, "key_end"_a, "rot_idx"_a, "num_keys"_a, "sliding_window"_a, "is_rotating"_a, nb::kw_only(), "stream"_a = nb::none());
+   m.def("inkling_message_gate_pre_down", &mlx::core::fast::inkling_message_gate_pre_down,
+         "h"_a, "msg"_a, "down_w"_a, "eps"_a = 1e-6f, nb::kw_only(), "stream"_a = nb::none());
++
 +
 +  m.def(
 +      "quantized_sdpa_decode",
