@@ -184,7 +184,8 @@ CHAT_TEMPLATE = (
     "{%- if m.role == 'assistant' -%}{{- '<ctrl1><ctrl2>' -}}{%- endif -%}"
     "{{- m.content ~ '<ctrl100>' -}}"
     "{%- endfor -%}"
-    "{%- if add_generation_prompt -%}{{- '\\nAssistant<ctrl0><ctrl1>' -}}{%- endif -%}"
+    "{%- if add_generation_prompt -%}{{- '\\nAssistant<ctrl0><ctrl1>' -}}"
+    "{%- if enable_thinking is defined and not enable_thinking -%}{{- '<ctrl2>' -}}{%- endif -%}{%- endif -%}"
 )
 SPECIAL = ["<pad>", "<eos>", "<bos>", "<unk>", "System", "User", "Assistant", "<ctrl0>", "<ctrl1>", "<ctrl2>", "<ctrl100>"]
 

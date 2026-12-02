@@ -327,6 +327,6 @@ class IntegrationTests(unittest.TestCase):
                 mock.patch("mlx_lm.generate.stream_generate", stream), mock.patch("builtins.input", ask), \
                 contextlib.redirect_stdout(io.StringIO()):
             run.main(["unused", "--chat"])
-        turns = [{"role": "user", "content": "t15 t19"}, {"role": "assistant", "content": "t21"},
-                 {"role": "user", "content": "t27"}]
-        self.assertEqual(prompts, [tokenizer.apply_chat_template(turns[:n], add_generation_prompt=True) for n in (1, 3)])
+        first = "User <ctrl0> t15 t19 <ctrl100> Assistant <ctrl0> <ctrl1>".split()
+        second = first + "<ctrl2> t21 <ctrl100> User <ctrl0> t27 <ctrl100> Assistant <ctrl0> <ctrl1>".split()
+        self.assertEqual([tokenizer.convert_ids_to_tokens(p) for p in prompts], [first, second])

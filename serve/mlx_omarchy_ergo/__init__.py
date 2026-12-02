@@ -25,6 +25,9 @@ MODEL_PATH = Path(__file__).with_name("ergo.py")
 SAMPLING = {"temperature": 1.0, "top_p": 0.99}
 # A chat prompt ends with "Assistant<ctrl0><ctrl1>": the model reasons, closes the reasoning with this token, then answers.
 REASONING_END = "<ctrl2>"
+# mlx-lm passes enable_thinking=False to a template whose think tokens it does not know, and Ergo's template then writes
+# REASONING_END into the prompt and the model answers without reasoning; the model card says Ergo always reasons.
+CHAT_TEMPLATE_KWARGS = {"enable_thinking": True}
 
 
 def is_registered() -> bool:
@@ -54,4 +57,4 @@ def register() -> bool:
     return True
 
 
-__all__ = ["MODEL_NAME", "MODEL_PATH", "REASONING_END", "SAMPLING", "is_registered", "register"]
+__all__ = ["CHAT_TEMPLATE_KWARGS", "MODEL_NAME", "MODEL_PATH", "REASONING_END", "SAMPLING", "is_registered", "register"]

@@ -15,7 +15,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import REASONING_END, SAMPLING
+from . import CHAT_TEMPLATE_KWARGS, REASONING_END, SAMPLING
 
 
 def load(path, stream="all", cache_gb=8.0):
@@ -88,6 +88,8 @@ def main(argv=None):
     p.add_argument("--stream-gb", type=float, default=8.0, help="device expert cache, GiB")
     p.add_argument("--raw", action="store_true", help="send the prompt as is, without the chat template")
     a = p.parse_args(argv)
+    if a.raw and a.chat:
+        p.error("--raw sends one prompt as is; --chat needs the chat template")
 
     import mlx.core as mx
     from mlx_lm.sample_utils import make_sampler
@@ -107,7 +109,8 @@ def main(argv=None):
     messages = []
     for text in _prompts() if a.chat else [a.prompt]:
         messages.append({"role": "user", "content": text})
-        prompt = text if a.raw else tokenizer.apply_chat_template(messages, add_generation_prompt=True)
+        prompt = text if a.raw else tokenizer.apply_chat_template(messages, add_generation_prompt=True,
+                                                                  **CHAT_TEMPLATE_KWARGS)
         answer, last = reply(model, tokenizer, prompt, a.max_tokens, sampler, write)
         messages.append({"role": "assistant", "content": answer})
         print()
