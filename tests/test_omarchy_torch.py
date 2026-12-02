@@ -4707,7 +4707,7 @@ class TestHistogramFamily(unittest.TestCase):
             torch.from_numpy(np.array(gi)), rg, atol=1e-6))
         self.assertTrue(torch.allclose(
             torch.from_numpy(np.array(gg)), rr, atol=1e-6))
-        self.assertFalse(bool(torch.isnan(gg).any()))
+        self.assertFalse(bool(np.isnan(np.array(gg)).any()))
 
         # wEJ: _add_relu_ rebinds its operand; a graph reading the operand
         # after the call sees the mutated value.
@@ -4716,13 +4716,13 @@ class TestHistogramFamily(unittest.TestCase):
         class _AR(torch.nn.Module):
             def forward(self, a, b, c):
                 torch.ops.aten._add_relu_(a, b, alpha=2.0)
-                return a + c
+                return (a + c,)
 
         aa = torch.randn(3, 4)
         bb = torch.rand(3, 4)
         cc = torch.randn(3, 4)
         gm = torch.fx.symbolic_trace(_AR())
-        ref = _AR()(aa.clone(), bb.clone(), cc.clone())
+        ref = _AR()(aa.clone(), bb.clone(), cc.clone())[0]
         run = make_compiled_executor(gm)
         got = run(aa.clone(), bb.clone(), cc.clone())[0]
         self.assertTrue(torch.allclose(got, ref, atol=1e-5))
