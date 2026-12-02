@@ -4223,7 +4223,8 @@ void dispatch_gather_qmm(
   // Affine 5-bit (bf16 scales and biases, group 32/64/128) rides the same tile
   // through shaders/gather_qmm_tile_affine_coopmat16_bf16.comp, which decodes the
   // 5-bit bit stream inside the tile load; without it 5-bit MoE prefill had only
-  // the scalar one-thread-per-output gather_qmm kernel. Same rows gate as FP.
+  // the scalar one-thread-per-output gather_qmm kernel. Opt-in
+  // (MLX_OMARCHY_GATHER_QMM_COOPMAT16=1) until it has been run and measured on the M5 Max.
   const bool affine5_layout_ok = !fp_mode && bits == 5u && !no_bias &&
       (group_size == 32 || group_size == 64 || group_size == 128) &&
       scales_d.dtype() == bfloat16 && biases_d->dtype() == bfloat16;
@@ -4241,7 +4242,8 @@ void dispatch_gather_qmm(
       ? (index_count >= 16)
       : (index_count >= 64 && index_count >= 8 * tile_experts);
   const bool use_tile_coopmat16 = right_sorted && m == 1 && transpose &&
-      ((fp_mode && fp_layout_ok) || affine5_layout_ok) && coopmat16_rows_ok &&
+      ((fp_mode && fp_layout_ok) || (affine5_layout_ok && coopmat16_forced)) &&
+      coopmat16_rows_ok &&
       (coopmat16_forced || !tile_env_disabled) &&
       omarchy::gather_qmm_tile_coopmat16_default_part(
           tile_caps.device_name) &&

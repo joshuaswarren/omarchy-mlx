@@ -1617,9 +1617,9 @@ inline bool gather_qmm_tile_fp_default_part(const std::string& device_name) {
   return device_name.find("G17C") != std::string::npos;
 }
 // Direct 16x16x16 bf16 cooperative-matrix sorted-expert prefill routes
-// (gather_qmm_tile_fp_coopmat16_bf16.comp for nvfp4/mxfp4/mxfp8,
-// gather_qmm_tile_affine_coopmat16_bf16.comp for affine 5-bit): default on only on Apple G17C
-// (M5 Max, native-32 + fGeMM16x16x16). MLX_OMARCHY_GATHER_QMM_COOPMAT16=1/0
+// (gather_qmm_tile_fp_coopmat16_bf16.comp for nvfp4/mxfp4/mxfp8, default on only
+// on Apple G17C, M5 Max native-32 + fGeMM16x16x16; gather_qmm_tile_affine_coopmat16_bf16.comp
+// for affine 5-bit, which the caller also requires =1 for). MLX_OMARCHY_GATHER_QMM_COOPMAT16=1/0
 // overrides for tests and bisection. Pure.
 inline bool gather_qmm_tile_coopmat16_default_part(
     const std::string& device_name) {
