@@ -433,42 +433,7 @@ int main(int argc, char **argv) {
    std::vector<uint8_t> ea8(a_elems), eb8(b_elems);
    for (int i = 0; i < a_elems; i++) ea8[i] = (uint8_t)a[i];
    for (int i = 0; i < b_elems; i++) eb8[i] = (uint8_t)b[i];
-   std::vector<uint32_t> ref_bits(md * nd);
-   if (c_float) {
-      for (int row = 0; row < md; row++)
-         for (int col = 0; col < nd; col++) {
-            int acc = 0;
-            for (int k = 0; k < kdim; k++)
-               acc += a[row * kdim + k] * b[col * kdim + k]; /* B col-major */
-            float f = (float)acc;
-            memcpy(&ref_bits[row * nd + col], &f, 4);
-         }
-   } else {
-      auto dec = [](Enc e, uint32_t w) -> int64_t {
-         switch (e) {
-         case ENC_S8:  return (int8_t)w;
-         case ENC_S16: return (int16_t)w;
-         case ENC_S32: return (int32_t)w;
-         case ENC_U16: return (uint16_t)w;
-         case ENC_U32: return (uint32_t)w;
-         default:      return (uint8_t)w;
-         }
-      };
-      for (int row = 0; row < md; row++)
-         for (int col = 0; col < nd; col++) {
-            int64_t acc = 0;
-            for (int k = 0; k < kdim; k++) {
-               int64_t va = enc_is_int(m->aenc) ? dec(m->aenc, ea8[row * kdim + k]) : a[row * kdim + k];
-               int64_t vb = enc_is_int(m->benc) ? dec(m->benc, eb8[col * kdim + k]) : b[col * kdim + k];
-               acc += va * vb;
-            }
-            ref_bits[row * nd + col] = (uint32_t)acc;
-         }
-   }
 
-   void *pa, *pb;
-   vkMapMemory(dev, mems[0], 0, a_bytes, 0, &pa);
-   vkMapMemory(dev, mems[1], 0, b_bytes, 0, &pb);
    auto fill = [](Enc e, const std::vector<int> &in, const std::vector<uint8_t> &e8, void *dst) {
       switch (e) {
       case ENC_E4M3: for (size_t i = 0; i < in.size(); i++) ((uint8_t *)dst)[i] = f32_to_e4m3((float)in[i]); break;
@@ -483,8 +448,52 @@ int main(int argc, char **argv) {
       default:       memcpy(dst, e8.data(), in.size()); break;
       }
    };
-   fill(m->aenc, a, ea8, pa);
-   fill(m->benc, b, eb8, pb);
+
+   // CPU staging carries the exact bytes the shader will read, so the
+   // reference can decode at each encoding's true element width — a u8
+   // row sees the wrapped byte, an s16 row sees the two-byte value.
+   std::vector<uint8_t> sa_bytes(a_bytes), sb_bytes(b_bytes);
+   fill(m->aenc, a, ea8, sa_bytes.data());
+   fill(m->benc, b, eb8, sb_bytes.data());
+
+   std::vector<uint32_t> ref_bits(md * nd);
+   if (c_float) {
+      for (int row = 0; row < md; row++)
+         for (int col = 0; col < nd; col++) {
+            int acc = 0;
+            for (int k = 0; k < kdim; k++)
+               acc += a[row * kdim + k] * b[col * kdim + k]; /* B col-major */
+            float f = (float)acc;
+            memcpy(&ref_bits[row * nd + col], &f, 4);
+         }
+   } else {
+      auto dec = [](Enc e, const uint8_t *p, size_t i) -> int64_t {
+         switch (e) {
+         case ENC_S16: return ((const int16_t *)p)[i];
+         case ENC_S32: return ((const int32_t *)p)[i];
+         case ENC_U16: return ((const uint16_t *)p)[i];
+         case ENC_U32: return ((const uint32_t *)p)[i];
+         case ENC_S8:  return ((const int8_t *)p)[i];
+         default:      return ((const uint8_t *)p)[i];
+         }
+      };
+      for (int row = 0; row < md; row++)
+         for (int col = 0; col < nd; col++) {
+            int64_t acc = 0;
+            for (int k = 0; k < kdim; k++) {
+               int64_t va = enc_is_int(m->aenc) ? dec(m->aenc, sa_bytes.data(), row * kdim + k) : a[row * kdim + k];
+               int64_t vb = enc_is_int(m->benc) ? dec(m->benc, sb_bytes.data(), col * kdim + k) : b[col * kdim + k];
+               acc += va * vb;
+            }
+            ref_bits[row * nd + col] = (uint32_t)acc;
+         }
+   }
+
+   void *pa, *pb;
+   vkMapMemory(dev, mems[0], 0, a_bytes, 0, &pa);
+   vkMapMemory(dev, mems[1], 0, b_bytes, 0, &pb);
+   memcpy(pa, sa_bytes.data(), a_bytes);
+   memcpy(pb, sb_bytes.data(), b_bytes);
    vkUnmapMemory(dev, mems[0]);
    vkUnmapMemory(dev, mems[1]);
 
