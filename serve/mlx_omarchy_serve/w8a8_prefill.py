@@ -31,12 +31,14 @@ except Exception:  # pragma: no cover - optional when mlx_lm is absent
 
 
 DEFAULT_GROUP = 128
-# Measured M5 Max (G17C) NAX 16x16x16 s8s8->s32 crossover on Inkling-2-Mini-4bit
-# with GatherQmmTileFp (#1470) active on the 4-bit baseline:
-# L=64 -> 0.693x, L=128 -> 1.014x, L=256 -> 1.387x, L=384 -> 1.098x,
-# L=512 -> 1.082x, L=1024 -> 1.070x. Gating at 256 keeps short prompts
-# (eng 46 tok, chat 50 tok, code 253 tok) on 4-bit with zero regression
-# while capturing all long-prefill gains.
+DEFAULT_DENSE_GROUP = 0  # per-token (group == K) for pure-dense models on NAX V4
+# Measured M5 Max (G17C) NAX 16x16x16 s8s8->s32 crossover & top-1 >= 99% gate:
+# - Inkling-2-Mini-4bit: L=256 -> 1.387x, long512 -> 1.080x (KLD 0.00031, 100% top1)
+# - Qwen3-4B-Instruct-2507-4bit (per-token): L=128 -> 1.164x, L=256 -> 1.561x,
+#   long512 -> 1.827x (KLD 0.00127, 100% top1, 64/64 exact), long2048 -> 1.643x
+#   (KLD 0.00056, 100% top1, 64/64 exact). At min=128, code (217t) dropped to
+#   84.4% top-1; gating at 256 keeps short/code prompts on 4-bit (100% top-1)
+#   while capturing all long-prefill gains at >= 99% top-1 agreement.
 DEFAULT_MIN_PREFILL_TOKENS = 256
 DEFAULT_HEADROOM_RATIO = 0.80
 DEFAULT_KV_RESERVE_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB KV + scratch floor
@@ -79,14 +81,45 @@ def _layer_dims(mod: Any) -> Optional[tuple[int, int, int]]:
     return None
 
 
+def _device_has_g17c_nax() -> bool:
+    """Return True when the active GPU reports 16x16x16 s8s8->s32 NAX coopmat."""
+    try:
+        info = mx.device_info()
+        return int(info.get("cooperative_matrix_s8_16", 0) or 0) != 0
+    except Exception:
+        return False
+
+
+def _model_has_gated_deltanet(model: Any) -> bool:
+    """Return True for hybrid GatedDeltaNet (linear_attn) models (e.g. Qwen3.5).
+
+    On M5 Max NAX, Qwen3.5-9B-MLX-4bit gains +8.8% to +11.7% prefill speed under
+    W8A8 shadow quantization but exhibits elevated long-context KLD (1.49-1.59
+    mean, 78.1-87.5% top-1) because the recurrent delta-state path amplifies
+    quantization drift. Disabled by default; set MLX_OMARCHY_W8A8_ALLOW_GDN=1
+    (or pass allow_gdn=True) to opt in for testing.
+    """
+    try:
+        for name, _ in model.named_modules():
+            if "linear_attn" in name:
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def _is_eligible_layer(
     mod: Any,
     *,
+    name: str = "",
     group: int,
     max_source_bits: int = 4,
     include_dense: bool = True,
     include_moe: bool = True,
+    min_dense_out_features: int = 128,
 ) -> bool:
+    if name == "lm_head" or name.endswith(".lm_head"):
+        return False
     is_moe = _is_quantized_switch(mod)
     is_dense = isinstance(mod, nn.QuantizedLinear) and not is_moe
     if is_moe and not include_moe:
@@ -103,9 +136,11 @@ def _is_eligible_layer(
         return False
     _, N, K = dims
     eff_group = K if group <= 0 else group
-    if K % 32 != 0 or N < 32:
+    if is_dense and N < min_dense_out_features:
         return False
-    if eff_group < 32 or eff_group % 32 != 0 or K % eff_group != 0:
+    if K % 64 != 0 or N < 32:
+        return False
+    if eff_group < 64 or eff_group % 64 != 0 or K % eff_group != 0:
         return False
     return True
 
@@ -153,6 +188,8 @@ def plan_w8a8_shadow(
     memory_budget_bytes: Optional[int] = None,
     headroom_ratio: float = DEFAULT_HEADROOM_RATIO,
     kv_reserve_bytes: int = DEFAULT_KV_RESERVE_BYTES,
+    require_nax: bool = True,
+    allow_gdn: bool = False,
 ) -> ShadowPlan:
     """Compute exact int8 shadow footprint and check whether it fits memory."""
     dense_cnt = 0
@@ -160,9 +197,10 @@ def plan_w8a8_shadow(
     dense_bytes = 0
     moe_bytes = 0
     scale_bytes = 0
-    for _, mod in model.named_modules():
+    for name, mod in model.named_modules():
         if not _is_eligible_layer(
             mod,
+            name=name,
             group=group,
             max_source_bits=max_source_bits,
             include_dense=include_dense,
@@ -183,6 +221,19 @@ def plan_w8a8_shadow(
     param_bytes = _model_param_bytes(model)
     budget = _device_memory_budget(memory_budget_bytes, headroom_ratio)
     total_shadow = dense_bytes + moe_bytes + scale_bytes
+    if require_nax and not _device_has_g17c_nax():
+        return ShadowPlan(
+            dense_cnt, moe_cnt, dense_bytes, moe_bytes, scale_bytes,
+            param_bytes, budget, False,
+            "requires G17C NAX 16x16x16 s8s8->s32 cooperative matrix",
+        )
+    if not allow_gdn and _model_has_gated_deltanet(model):
+        return ShadowPlan(
+            dense_cnt, moe_cnt, dense_bytes, moe_bytes, scale_bytes,
+            param_bytes, budget, False,
+            "disabled by default on GatedDeltaNet (linear_attn) models (KLD gate); "
+            "set MLX_OMARCHY_W8A8_ALLOW_GDN=1 to test",
+        )
     if total_shadow == 0:
         return ShadowPlan(
             dense_cnt, moe_cnt, dense_bytes, moe_bytes, scale_bytes,
@@ -340,6 +391,8 @@ def attach_w8a8_prefill_shadow(
     memory_budget_bytes: Optional[int] = None,
     headroom_ratio: float = DEFAULT_HEADROOM_RATIO,
     kv_reserve_bytes: int = DEFAULT_KV_RESERVE_BYTES,
+    require_nax: bool = True,
+    allow_gdn: bool = False,
     force: bool = False,
 ) -> tuple[ShadowPlan, float]:
     """Attach prefill-only W8A8 shadow weights if they fit the memory budget.
@@ -357,6 +410,7 @@ def attach_w8a8_prefill_shadow(
             include_dense=include_dense, include_moe=include_moe,
             memory_budget_bytes=memory_budget_bytes,
             headroom_ratio=headroom_ratio, kv_reserve_bytes=kv_reserve_bytes,
+            require_nax=require_nax, allow_gdn=allow_gdn,
         )
         plan.fits = False
         plan.reason = "mx.fast W8A8 kernels unavailable in installed wheel"
@@ -371,6 +425,8 @@ def attach_w8a8_prefill_shadow(
         memory_budget_bytes=memory_budget_bytes,
         headroom_ratio=headroom_ratio,
         kv_reserve_bytes=kv_reserve_bytes,
+        require_nax=require_nax,
+        allow_gdn=allow_gdn,
     )
     if not plan.fits and not force:
         return plan, 0.0
@@ -387,9 +443,10 @@ def attach_w8a8_prefill_shadow(
             old_cache_limit = None
     mx.clear_cache()
     try:
-        for _, mod in model.named_modules():
+        for name, mod in model.named_modules():
             if not _is_eligible_layer(
                 mod,
+                name=name,
                 group=group,
                 max_source_bits=max_source_bits,
                 include_dense=include_dense,
@@ -436,10 +493,14 @@ def install_w8a8_prefill_shadow(server_module: Any) -> None:
 
     Controlled by ``MLX_OMARCHY_W8A8_PREFILL``:
       * ``0`` / ``off`` / ``false``: disabled
-      * ``1`` / ``auto`` (default when installed): attach when shadow fits budget
+      * ``auto`` (default): attach on G17C NAX when shadow fits budget and model
+        passes the KLD gate (standard dense & MoE models; GatedDeltaNet models
+        such as Qwen3.5 are skipped by default)
+      * ``1`` / ``force``: bypass G17C NAX gate
     Optional overrides:
-      * ``MLX_OMARCHY_W8A8_GROUP`` (default 128; 0 = per-row)
-      * ``MLX_OMARCHY_W8A8_MIN_TOKENS`` (default 16)
+      * ``MLX_OMARCHY_W8A8_ALLOW_GDN=1``: re-enable on GatedDeltaNet models for testing
+      * ``MLX_OMARCHY_W8A8_GROUP`` (default ``auto``: 0 per-token for dense-only, 128 for MoE)
+      * ``MLX_OMARCHY_W8A8_MIN_TOKENS`` (default 256; >= 99% top-1 gate)
     """
     mode = os.environ.get("MLX_OMARCHY_W8A8_PREFILL", "auto").strip().lower()
     if mode in ("0", "off", "false", "no"):
@@ -448,9 +509,13 @@ def install_w8a8_prefill_shadow(server_module: Any) -> None:
     if provider_cls is None or getattr(provider_cls, "_w8a8_shadow_wrapped", False):
         return
     orig_load = provider_cls.load
-    group = int(os.environ.get("MLX_OMARCHY_W8A8_GROUP", str(DEFAULT_GROUP)))
+    group_env = os.environ.get("MLX_OMARCHY_W8A8_GROUP", "auto").strip().lower()
     min_tokens = int(
         os.environ.get("MLX_OMARCHY_W8A8_MIN_TOKENS", str(DEFAULT_MIN_PREFILL_TOKENS))
+    )
+    require_nax = mode not in ("1", "force", "true", "yes")
+    allow_gdn = os.environ.get("MLX_OMARCHY_W8A8_ALLOW_GDN", "0").strip().lower() in (
+        "1", "true", "yes", "on",
     )
 
     def _wrapped_load(self, *args, **kwargs):
@@ -458,8 +523,20 @@ def install_w8a8_prefill_shadow(server_module: Any) -> None:
         model = result[0] if isinstance(result, tuple) and result else result
         if model is not None and hasattr(model, "named_modules"):
             try:
+                if group_env == "auto":
+                    probe = plan_w8a8_shadow(
+                        model, group=DEFAULT_GROUP, require_nax=False, allow_gdn=True,
+                    )
+                    eff_group = (
+                        DEFAULT_DENSE_GROUP
+                        if probe.eligible_moe == 0 and probe.eligible_dense > 0
+                        else DEFAULT_GROUP
+                    )
+                else:
+                    eff_group = int(group_env)
                 plan, build_s = attach_w8a8_prefill_shadow(
-                    model, group=group, min_prefill_tokens=min_tokens,
+                    model, group=eff_group, min_prefill_tokens=min_tokens,
+                    require_nax=require_nax, allow_gdn=allow_gdn,
                 )
                 status = "enabled" if plan.fits else "skipped"
                 print(
