@@ -3123,6 +3123,27 @@ class TestHistogramFamily(unittest.TestCase):
         close(got("upsample_nearest2d", m33, [5, 5], 1.4, 1.4),
               torch.ops.aten.upsample_nearest2d(x33, [5, 5], 1.4, 1.4))
 
+        # positional .vec overloads — F.interpolate dispatches
+        # upsample_*.vec(x, None, [sx, sy]) ((x, None, align, [sx, sy])
+        # for the linear modes): the scale vector arrives as one
+        # list positional
+        close(got("upsample_nearest2d", m4, None, [2.0, 1.5]),
+              torch.ops.aten.upsample_nearest2d.vec(x4, None, [2.0, 1.5]))
+        close(got("upsample_bilinear2d", m4, None, False, [1.5, 1.5]),
+              torch.ops.aten.upsample_bilinear2d.vec(x4, None, False,
+                                                     [1.5, 1.5]))
+        close(got("upsample_bicubic2d", m4, None, True, [1.7, 2.0]),
+              torch.ops.aten.upsample_bicubic2d.vec(x4, None, True,
+                                                    [1.7, 2.0]), 1e-3)
+
+        # output_size by keyword
+        close(got("upsample_nearest2d", m4, output_size=[5, 7]),
+              F.interpolate(x4, size=[5, 7], mode="nearest"))
+        close(got("upsample_bilinear2d", m4, output_size=[6, 6],
+                  align_corners=True),
+              F.interpolate(x4, size=[6, 6], mode="bilinear",
+                            align_corners=True))
+
 
     def test_trig_family_parity(self):
         """atan2/hypot keep arg order; arccos*/arcsin*/arctan* are exact

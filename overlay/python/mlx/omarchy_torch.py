@@ -3425,6 +3425,10 @@ def _up_scales(p, k, nd):
     if sf is not None:
         vals = list(sf) if isinstance(sf, (list, tuple)) else [sf] * nd
         return [float(v) for v in vals]
+    # A single list/tuple positional is the vec overload's per-axis vector
+    # (F.interpolate dispatches aten.upsample_*.vec(x, None, [sx, sy])).
+    if len(p) == 1 and isinstance(p[0], (list, tuple)):
+        return [float(v) for v in p[0]]
     if nd == 1:
         return [p[-1] if p else k.get("scales")]
     names = ("scales_h", "scales_w") if nd == 2 else (
@@ -3804,20 +3808,20 @@ _FUNC_SPECS = {
     "replication_pad3d_backward": lambda go, a, pad: _pad_bwd(go, a, pad, 3, "edge"),
     # PT-AL-ac: aten upsample family — separable gather+lerp over each
     # spatial axis; bicubic is the Keys a=-0.75 kernel torch uses.
-    "upsample_nearest1d": lambda a, os, *p, **k: _upsample(
-        a, os, _up_scales(p, k, 1), "nearest", None),
-    "upsample_nearest2d": lambda a, os, *p, **k: _upsample(
-        a, os, _up_scales(p, k, 2), "nearest", None),
-    "upsample_nearest3d": lambda a, os, *p, **k: _upsample(
-        a, os, _up_scales(p, k, 3), "nearest", None),
-    "upsample_linear1d": lambda a, os, ac=False, *p, **k: _upsample(
-        a, os, _up_scales(p, k, 1), "linear", k.get("align_corners", ac)),
-    "upsample_bilinear2d": lambda a, os, ac=False, *p, **k: _upsample(
-        a, os, _up_scales(p, k, 2), "bilinear", k.get("align_corners", ac)),
-    "upsample_bicubic2d": lambda a, os, ac=False, *p, **k: _upsample(
-        a, os, _up_scales(p, k, 2), "bicubic", k.get("align_corners", ac)),
-    "upsample_trilinear3d": lambda a, os, ac=False, *p, **k: _upsample(
-        a, os, _up_scales(p, k, 3), "trilinear", k.get("align_corners", ac)),
+    "upsample_nearest1d": lambda a, os=None, *p, output_size=None, **k: _upsample(
+        a, os if os is not None else output_size, _up_scales(p, k, 1), "nearest", None),
+    "upsample_nearest2d": lambda a, os=None, *p, output_size=None, **k: _upsample(
+        a, os if os is not None else output_size, _up_scales(p, k, 2), "nearest", None),
+    "upsample_nearest3d": lambda a, os=None, *p, output_size=None, **k: _upsample(
+        a, os if os is not None else output_size, _up_scales(p, k, 3), "nearest", None),
+    "upsample_linear1d": lambda a, os=None, ac=False, *p, output_size=None, **k: _upsample(
+        a, os if os is not None else output_size, _up_scales(p, k, 1), "linear", k.get("align_corners", ac)),
+    "upsample_bilinear2d": lambda a, os=None, ac=False, *p, output_size=None, **k: _upsample(
+        a, os if os is not None else output_size, _up_scales(p, k, 2), "bilinear", k.get("align_corners", ac)),
+    "upsample_bicubic2d": lambda a, os=None, ac=False, *p, output_size=None, **k: _upsample(
+        a, os if os is not None else output_size, _up_scales(p, k, 2), "bicubic", k.get("align_corners", ac)),
+    "upsample_trilinear3d": lambda a, os=None, ac=False, *p, output_size=None, **k: _upsample(
+        a, os if os is not None else output_size, _up_scales(p, k, 3), "trilinear", k.get("align_corners", ac)),
     "softmax": _softmax,
     "_softmax": lambda a, dim, half=False: mx.softmax(a, axis=dim),
     "gelu": lambda a, approximate="none": a * mx.sigmoid(1.702 * a) if approximate == "tanh" else 0.5 * a * (1.0 + mx.erf(a / math.sqrt(2.0))),
