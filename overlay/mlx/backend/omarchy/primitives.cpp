@@ -25591,7 +25591,7 @@ void InklingMessageGatePreDown::eval_gpu(
   const bool can_tile = R <= 64u &&
       mg_caps.max_compute_shared_memory_size >= 18944u;
   const bool can_token = R <= 64u && D <= 4096u &&
-      mg_caps.max_compute_shared_memory_size >= 20480u;
+      mg_caps.max_compute_shared_memory_size >= 18432u;
   const bool can_pair = R <= 64u && D <= 2304u &&
       mg_caps.max_compute_shared_memory_size >= 20496u;
   const bool tile_ok = can_tile && sel == "tile";

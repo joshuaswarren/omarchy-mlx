@@ -50,6 +50,7 @@ constexpr const char* kM1Fork = "m1-honeykrisp-fork";
 constexpr const char* kM1Stock = "m1-stock-no-coopmat";
 constexpr const char* kSubgroup64 = "subgroup-size-64";
 constexpr const char* kSmallSmem = "small-shared-memory";
+constexpr const char* kSmemPairUnmet = "smem-pair-unmet";
 constexpr const char* kNoCoopmat = "no-cooperative-matrix";
 constexpr const char* kG13Legacy = "m1-g13-legacy";
 constexpr const char* kWorkgroup256 = "workgroup-256";
@@ -1823,9 +1824,10 @@ int main(int argc, char** argv) {
     }
     // Registry sanity: the documented profiles exist.
     for (const char* name : {kM1Fork, kM1Stock, kSubgroup64, kSmallSmem,
-                             kNoCoopmat, kG13Legacy, kWorkgroup256,
-                             kWorkgroup128, kM3G15G, kM3ProG15S, kM3MaxG15C,
-                             kNvidiaC16, kRadvPin32, kRdna4Radv, kM5G17C}) {
+                             kSmemPairUnmet, kNoCoopmat, kG13Legacy,
+                             kWorkgroup256, kWorkgroup128, kM3G15G,
+                             kM3ProG15S, kM3MaxG15C, kNvidiaC16, kRadvPin32,
+                             kRdna4Radv, kM5G17C}) {
       if (omarchy::capsim::find(name) == nullptr) {
         std::cerr << "unit: profile missing from registry: " << name
                   << "\n";
@@ -1905,6 +1907,14 @@ int main(int argc, char** argv) {
     }
     hw_report.shader_int16 = false;
     hw_report.storage_buffer_16bit_access = false;
+    auto pair_unmet = omarchy::capsim::apply(
+        hw_report, *omarchy::capsim::find(kSmemPairUnmet));
+    if (pair_unmet.max_compute_shared_memory_size != 19456 ||
+        !pair_unmet.cooperative_matrix_f32_8 ||
+        pair_unmet.subgroup_size != 32) {
+      std::cerr << "unit: smem-pair-unmet delta wrong\n";
+      return 1;
+    }
     auto none = omarchy::capsim::apply(
         hw_report, *omarchy::capsim::find(kNoCoopmat));
     if (none.cooperative_matrix_f32_8 || none.subgroup_size != 64 ||
@@ -2284,4 +2294,89 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   }
   env_bool("MLX_OMARCHY_GREEDY_WORD",
       [&] { return greedy_word_preferred(g15g); }, false);
+}
+
+// MessageGatePreDown kernel select (primitives.cpp eval_gpu):
+// MLX_OMARCHY_MG_PREDOWN pins row|token|tile|pair; unset picks pair when
+// the R/D/shared-memory floors are met, then token, then the row kernel;
+// a pinned-but-ineligible or unknown value falls back to row. At the
+// fixed test shapes the shared-memory axis the profile supplies is the
+// only mover between profiles.
+TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& c = caps();
+  const bool tile_ok = c.max_compute_shared_memory_size >= 18944u;
+  const bool token_ok = c.max_compute_shared_memory_size >= 18432u;
+  const bool pair_ok = c.max_compute_shared_memory_size >= 20496u;
+  const int64_t row_id = static_cast<int64_t>(
+      omarchy::ComputeKernel::InklingMessageGatePreDownBF16);
+  const int64_t tok_id = static_cast<int64_t>(
+      omarchy::ComputeKernel::InklingMessageGatePreDownTokenBF16);
+  const int64_t tile_id = static_cast<int64_t>(
+      omarchy::ComputeKernel::InklingMessageGatePreDownTileBF16);
+  const int64_t pair_id = static_cast<int64_t>(
+      omarchy::ComputeKernel::InklingMessageGatePreDownPairBF16);
+
+  auto run = [&](const char* sel,
+                 const array& h,
+                 const array& m,
+                 const array& w) {
+    if (sel != nullptr) {
+      setenv("MLX_OMARCHY_MG_PREDOWN", sel, 1);
+    } else {
+      unsetenv("MLX_OMARCHY_MG_PREDOWN");
+    }
+    array out = fast::inkling_message_gate_pre_down(
+        h, m, w, 1e-6f, stream);
+    std::string error = evaluation_error(out);
+    unsetenv("MLX_OMARCHY_MG_PREDOWN");
+    REQUIRE_MESSAGE(error.empty(), error);
+    omarchy::get_command_encoder(stream).synchronize();
+    return omarchy::trace::counters().last_dispatched_kernel.load();
+  };
+
+  // R=64, D=2304: the Inkling-2-Mini dims; eligibility reduces to the
+  // shared-memory floors.
+  array h = random::normal(Shape{8, 2304}, float32, std::nullopt, stream);
+  array m = random::normal(Shape{8, 2304}, float32, std::nullopt, stream);
+  array w = astype(
+      random::normal(Shape{64, 2 * 2304}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  eval({h, m, w});
+  omarchy::get_command_encoder(stream).synchronize();
+  CHECK_EQ(
+      run(nullptr, h, m, w),
+      pair_ok ? pair_id : (token_ok ? tok_id : row_id));
+  CHECK_EQ(run("pair", h, m, w), pair_ok ? pair_id : row_id);
+  CHECK_EQ(run("token", h, m, w), token_ok ? tok_id : row_id);
+  CHECK_EQ(run("tile", h, m, w), tile_ok ? tile_id : row_id);
+  CHECK_EQ(run("row", h, m, w), row_id);
+  CHECK_EQ(run("bogus", h, m, w), row_id);
+
+  // D=4096 drops pair regardless of the shared-memory budget; unset then
+  // picks token when its floor is met, else row.
+  array h4 = random::normal(Shape{8, 4096}, float32, std::nullopt, stream);
+  array m4 = random::normal(Shape{8, 4096}, float32, std::nullopt, stream);
+  array w4 = astype(
+      random::normal(Shape{64, 2 * 4096}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  eval({h4, m4, w4});
+  omarchy::get_command_encoder(stream).synchronize();
+  CHECK_EQ(run(nullptr, h4, m4, w4), token_ok ? tok_id : row_id);
+  CHECK_EQ(run("pair", h4, m4, w4), row_id);
+
+  // R=128 drops every fast variant: the row kernel stands regardless.
+  array w128 = astype(
+      random::normal(Shape{128, 2 * 2304}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  eval(w128);
+  omarchy::get_command_encoder(stream).synchronize();
+  CHECK_EQ(run(nullptr, h, m, w128), row_id);
+
+  std::cout << "[capsim mg-predown] profile=" << g_profile
+            << " smem=" << c.max_compute_shared_memory_size << " -> "
+            << (pair_ok ? "pair" : (token_ok ? "token" : "row")) << "\n";
 }
