@@ -1314,7 +1314,11 @@ def _index_fill(a, dim, index, value):
     idx = np.asarray(_mx(index)).reshape(-1)
     hit = mx.zeros(a.shape, mx.bool_)
     for i in idx:
-        hit = hit | (coord == int(i) % n)
+        i = int(i)
+        # aten accepts i in [-n, n): negatives wrap, the rest raise.
+        if i < -n or i >= n:
+            return _raise("aten.index_fill index out of bounds")
+        hit = hit | (coord == (i % n))
     v = value.item() if hasattr(value, "shape") else value
     return mx.where(hit, mx.array(v, a.dtype), a)
 
@@ -1325,11 +1329,15 @@ def _index_add(a, dim, index, src, alpha=1):
     # matmul instead of a serial scatter loop.
     a, src = _mx(a), _mx(src)
     dim = dim % a.ndim
-    idx = np.asarray(_mx(index)).reshape(-1)
+    idx = np.asarray(_mx(index)).reshape(-1).astype(np.int64)
+    n = a.shape[dim]
+    # aten requires indices in [0, n) — np.add.at would wrap negatives.
+    if idx.size and (idx.min() < 0 or idx.max() >= n):
+        return _raise("aten.index_add index out of bounds")
     at = np.array(mx.moveaxis(a, dim, 0))
     st = np.array(mx.moveaxis(src, dim, 0))
     out = at.astype(np.result_type(at, st, np.float32)).copy()
-    np.add.at(out, idx.astype(np.int64), st * float(alpha))
+    np.add.at(out, idx, st * float(alpha))
     out = np.moveaxis(out, 0, dim)
     return mx.array(out).astype(a.dtype)
 
@@ -1371,8 +1379,11 @@ def _index_reduce(a, dim, index, src, reduce, include_self=True):
     # the reduce, otherwise untouched positions keep self.
     a, src = _mx(a), _mx(src)
     dim = dim % a.ndim
-    idx = np.asarray(_mx(index)).reshape(-1)
+    idx = np.asarray(_mx(index)).reshape(-1).astype(np.int64)
     n = a.shape[dim]
+    # aten requires indices in [0, n); a silent no-match hid OOB rows.
+    if idx.size and (idx.min() < 0 or idx.max() >= n):
+        return _raise("aten.index_reduce index out of bounds")
     W = np.equal.outer(np.arange(n), idx)
     at = np.array(mx.moveaxis(a, dim, 0))
     st = np.array(mx.moveaxis(src, dim, 0))
@@ -1403,7 +1414,9 @@ def _scatter_reduce(a, dim, index, src, reduce, include_self=True):
     af = at.reshape(n, -1)
     sf = st.reshape(st.shape[0], -1)
     if_ = it.reshape(it.shape[0], -1)
-    if_ = np.where(if_ < 0, if_ + n, if_)
+    # aten requires index values in [0, n) on the reduce dim.
+    if if_.size and (if_.min() < 0 or if_.max() >= n):
+        return _raise("aten.scatter_reduce index out of bounds")
     out = af.copy()
     cells = (np.ndindex(*st.shape[1:]) if st.ndim > 1 else iter([()]))
     for cs in cells:

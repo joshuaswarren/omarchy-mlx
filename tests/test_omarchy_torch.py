@@ -3478,6 +3478,34 @@ class TestHistogramFamily(unittest.TestCase):
               torch.ops.aten.index_add(a, 0, dup, src))
         close(ATEN_TABLE["index_add"](a, 0, idx, src, alpha=0.5),
               torch.ops.aten.index_add(a, 0, idx, src, alpha=0.5))
+        # w7Z r2: index_fill accepts [-n, n) and wraps negatives; the
+        # rest of the family requires [0, n) — out-of-range raises on
+        # both sides instead of silently wrapping or never-matching.
+        close(ATEN_TABLE["index_fill"](a, 0, torch.tensor([-1, -3]), 7.0),
+              torch.ops.aten.index_fill(a, 0, torch.tensor([-1, -3]), 7.0))
+        for bad in (torch.tensor([3]), torch.tensor([-4])):
+            self.assertRaises(Exception, ATEN_TABLE["index_fill"], a, 0,
+                              bad, 7.0)
+            self.assertRaises(Exception, torch.ops.aten.index_fill, a, 0,
+                              bad, 7.0)
+        for bad in (torch.tensor([-1]), torch.tensor([3])):
+            self.assertRaises(Exception, ATEN_TABLE["index_add"], a, 0,
+                              bad, src)
+            self.assertRaises(Exception, torch.ops.aten.index_add, a, 0,
+                              bad, src)
+            self.assertRaises(Exception, ATEN_TABLE["index_reduce"],
+                              torch.zeros(3), 0, bad, torch.ones(1),
+                              "amax")
+            self.assertRaises(Exception, torch.ops.aten.index_reduce,
+                              torch.zeros(3), 0, bad, torch.ones(1),
+                              "amax")
+            badsr = torch.tensor([[0, 0, 1], [1, 1, 0]])
+            badsr[0, 0] = bad.item() * 3
+            s3x = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+            self.assertRaises(Exception, ATEN_TABLE["scatter_reduce"],
+                              torch.zeros(2, 3), 1, badsr, s3x, "amax")
+            self.assertRaises(Exception, torch.ops.aten.scatter_reduce,
+                              torch.zeros(2, 3), 1, badsr, s3x, "amax")
         x = torch.zeros(2, 3)
         ip = (torch.tensor([0, 0]), torch.tensor([0, 2]))
         close(ATEN_TABLE["index_put"](x, ip, torch.tensor([5.0, 6.0])),
