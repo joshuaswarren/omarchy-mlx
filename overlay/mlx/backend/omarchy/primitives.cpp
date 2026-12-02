@@ -1065,8 +1065,10 @@ void dispatch_matmul(
   // tile, 12 KiB shared memory, unit-stride coalesced staging across all four
   // orientations (NN/NT/TN/TT), arbitrary alpha and ragged M/N/K. Default-on
   // on Apple M5 Max (G17C) so float16 dense matmuls (Whisper, Parakeet, FP16
-  // LLMs, vision encoders) use NAX fGeMM16x16x16 instead of 8x8x8 fp32
-  // MatmulF16Coopmat. MLX_OMARCHY_MATMUL_NAX_F16=0 disables; =1 forces on.
+  // LLMs, vision encoders) use NAX fGeMM16x16x16 instead of the 8x8x8
+  // MatmulDirectF16* / MatmulDirectF16NtK2S8 routes (aligned shapes) or
+  // MatmulRbF16 / scalar MatmulF16 (ragged, unaligned, or 16..31 shapes).
+  // MLX_OMARCHY_MATMUL_NAX_F16=0 disables; =1 forces on.
   {
     constexpr uint32_t kMatmulNaxF16SharedBytes =
         (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u;
