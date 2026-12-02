@@ -1,0 +1,229 @@
+--- a/mlx_lm/models/cache.py
++++ b/mlx_lm/models/cache.py
+@@ -550,8 +550,18 @@
+         self._idx -= n
+         return n
+ 
+-    def to_quantized(self, group_size: int = 64, bits: int = 4) -> QuantizedKVCache:
+-        raise NotImplementedError("RotatingKVCache Quantization NYI")
++    def to_quantized(self, group_size: int = 64, bits: int = 4) -> "RotatingQuantizedKVCache":
++        quant_cache = RotatingQuantizedKVCache(
++            max_size=self.max_size, keep=self.keep, group_size=group_size, bits=bits
++        )
++        quant_cache.offset = self.offset
++        quant_cache._idx = self._idx
++        if self.keys is not None:
++            quant_cache.keys = mx.quantize(self.keys, group_size=group_size, bits=bits)
++            quant_cache.values = mx.quantize(
++                self.values, group_size=group_size, bits=bits
++            )
++        return quant_cache
+ 
+     def make_mask(
+         self, N: int, window_size: Optional[int] = None, return_array: bool = False
+@@ -942,6 +952,23 @@
+         return self.caches[0].empty()
+ 
+     @property
++    def offset(self):
++        return getattr(self.caches[0], "offset", 0)
++
++    def to_quantized(self, group_size: int = 64, bits: int = 4) -> "CacheList":
++        changed = False
++        out = []
++        for sub in self.caches:
++            if hasattr(sub, "to_quantized") and not isinstance(
++                sub, (QuantizedKVCache, RotatingQuantizedKVCache)
++            ):
++                out.append(sub.to_quantized(group_size=group_size, bits=bits))
++                changed = True
++            else:
++                out.append(sub)
++        return CacheList(*out) if changed else self
++
++    @property
+     def nbytes(self):
+         return sum(c.nbytes for c in self.caches)
+ 
+@@ -896,3 +896,130 @@
++class RotatingQuantizedKVCache(RotatingKVCache):
++    step = 256
++
++    def __init__(
++        self,
++        max_size: int,
++        keep: int = 0,
++        group_size: int = 64,
++        bits: int = 8,
++    ):
++        super().__init__(max_size=max_size, keep=keep)
++        self.group_size = group_size
++        self.bits = bits
++
++    def _trim_q(self, trim_size, q_tuple, append=None):
++        if append is None:
++            return tree_map(lambda v: self._trim(trim_size, v), q_tuple)
++        return tuple(self._trim(trim_size, v, a) for v, a in zip(q_tuple, append))
++
++    def _temporal_order_q(self, q_tuple):
++        return tree_map(self._temporal_order, q_tuple)
++
++    def _update_concat(self, keys, values):
++        qk = mx.quantize(keys, group_size=self.group_size, bits=self.bits)
++        qv = mx.quantize(values, group_size=self.group_size, bits=self.bits)
++        if self.keys is None:
++            self.keys = qk
++            self.values = qv
++        else:
++            self.keys = self._temporal_order_q(self.keys)
++            self.values = self._temporal_order_q(self.values)
++            self._idx = self.keys[0].shape[2]
++            trim_size = self._idx - self.max_size + 1
++            self.keys = self._trim_q(trim_size, self.keys, qk)
++            self.values = self._trim_q(trim_size, self.values, qv)
++        self.offset += keys.shape[2]
++        self._idx = self.keys[0].shape[2]
++        return self.keys, self.values
++
++    def _update_in_place(self, keys, values):
++        B, n_kv_heads, S, k_head_dim = keys.shape
++        prev = self.offset
++        if self.keys is None or (
++            prev >= self.keys[0].shape[2] and self.keys[0].shape[2] < self.max_size
++        ):
++            v_head_dim = values.shape[3]
++            new_size = min(self.step, self.max_size - prev)
++            el_per_int = 8 * mx.uint32.size // self.bits
++            shape = (B, n_kv_heads, new_size)
++
++            def init_q(dim):
++                return (
++                    mx.zeros((*shape, dim // el_per_int), dtype=mx.uint32),
++                    mx.zeros((*shape, dim // self.group_size), dtype=keys.dtype),
++                    mx.zeros((*shape, dim // self.group_size), dtype=keys.dtype),
++                )
++
++            new_k = init_q(k_head_dim)
++            new_v = init_q(v_head_dim)
++            if self.keys is not None:
++                self.keys = tuple(
++                    mx.concatenate([a, b], axis=2) for a, b in zip(self.keys, new_k)
++                )
++                self.values = tuple(
++                    mx.concatenate([a, b], axis=2) for a, b in zip(self.values, new_v)
++                )
++            else:
++                self.keys, self.values = new_k, new_v
++            self._idx = prev
++
++        trim_size = self.keys[0].shape[2] - self.max_size
++        if trim_size > 0:
++            self.keys = self._trim_q(trim_size, self.keys)
++            self.values = self._trim_q(trim_size, self.values)
++            self._idx = self.max_size
++
++        if self._idx == self.max_size:
++            self._idx = self.keep
++
++        qk = mx.quantize(keys, group_size=self.group_size, bits=self.bits)
++        qv = mx.quantize(values, group_size=self.group_size, bits=self.bits)
++        for i in range(len(self.keys)):
++            self.keys[i][..., self._idx : self._idx + S, :] = qk[i]
++            self.values[i][..., self._idx : self._idx + S, :] = qv[i]
++        self.offset += S
++        self._idx += S
++
++        if self.offset < self.max_size:
++            return (
++                tree_map(lambda x: x[..., : self.offset, :], self.keys),
++                tree_map(lambda x: x[..., : self.offset, :], self.values),
++            )
++        return self.keys, self.values
++
++    def to_quantized(self, group_size: int = 64, bits: int = 4) -> "RotatingQuantizedKVCache":
++        return self
++
++    @property
++    def state(self):
++        if self.keys is None or self.offset >= self.keys[0].shape[2]:
++            return self.keys, self.values
++        return (
++            tree_map(lambda x: x[..., : self.offset, :], self.keys),
++            tree_map(lambda x: x[..., : self.offset, :], self.values),
++        )
++
++    @state.setter
++    def state(self, v):
++        self.keys, self.values = v
++
++    @property
++    def meta_state(self):
++        return tuple(
++            map(str, (self.keep, self.max_size, self.offset, self._idx, self.group_size, self.bits))
++        )
++
++    @meta_state.setter
++    def meta_state(self, v):
++        self.keep, self.max_size, self.offset, self._idx, self.group_size, self.bits = map(int, v)
++
++    @property
++    def nbytes(self):
++        if self.keys is None:
++            return 0
++        return tree_reduce(lambda a, x: a + x.nbytes, (self.keys, self.values), 0)
++
++
+ def dynamic_roll(x, shifts, axis):
+     n = x.shape[axis]
+     expand_shifts = (...,) + (None,) * (x.ndim - axis)
+--- a/mlx_lm/models/inkling2/layers.py
++++ b/mlx_lm/models/inkling2/layers.py
+@@ -439,6 +439,48 @@
+         self, query, key, value, position_bias, sinks, cache, relative_states=None
+     ) -> mx.array:
+         B, _, L, _ = query.shape
++        if isinstance(key, (tuple, list)):
++            S = key[0].shape[2]
++            end = cache.offset if cache is not None else L
++            group_size = getattr(cache, "group_size", 64)
++            bits = getattr(cache, "bits", 8)
++            if (
++                L == 1
++                and B == 1
++                and bits == 8
++                and group_size == 64
++                and query.shape[-1] == 128
++                and hasattr(mx.fast, "quantized_sdpa_decode")
++            ):
++                query_positions = _positions(end - L, L)
++                key_positions = _key_positions(cache, S, L, end)
++                distance = query_positions.reshape(1) - key_positions.reshape(S)
++                R = position_bias.shape[-1]
++                bias = mx.take(
++                    position_bias[0, 0], mx.clip(distance, 0, R - 1), axis=-1
++                )
++                bias = mx.where(distance < R, bias, mx.zeros_like(bias))
++                visible = (distance >= 0) & (key_positions.reshape(S) >= 0)
++                if self.sliding_window:
++                    visible = visible & (distance < self.sliding_window)
++                mask = mx.where(visible, bias, -mx.inf).astype(query.dtype)
++                attn_output = mx.fast.quantized_sdpa_decode(
++                    query,
++                    key[0],
++                    key[1],
++                    key[2],
++                    value[0],
++                    value[1],
++                    value[2],
++                    scale=self.scaling,
++                    group_size=group_size,
++                    bits=bits,
++                    mask=mask[None, :, None, :],
++                    sinks=sinks[0, 0].astype(query.dtype),
++                )
++                return attn_output.transpose(0, 2, 1, 3)
++            key = mx.dequantize(*key, group_size=group_size, bits=bits)
++            value = mx.dequantize(*value, group_size=group_size, bits=bits)
+         S = key.shape[2]
+         end = cache.offset if cache is not None else L
+         bf16 = query.dtype == key.dtype == value.dtype == mx.bfloat16
