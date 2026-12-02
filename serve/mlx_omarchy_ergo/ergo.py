@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 from mlx.nn.layers.distributed import shard_inplace, shard_linear, sum_gradients
 
 from mlx_lm.models.base import BaseModelArgs, create_attention_mask, scaled_dot_product_attention
@@ -16,6 +17,43 @@ from mlx_lm.models.pipeline import PipelineMixin
 from mlx_lm.models.switch_layers import SwitchLinear, SwitchMLP
 
 _ROUTER_NORM_EPS = 1e-20
+# Vulkan maxStorageBufferRange on Apple Silicon Linux (Honeykrisp/Asahi) is 2 GiB - 1.
+# Ergo's F32 embed_tokens (8 GiB) and BF16 lm_head (4 GiB) both exceed this single-binding cap.
+_MAX_GPU_BINDING_BYTES = (1 << 31) - 1
+
+
+def _max_binding_bytes() -> int:
+    raw = os.environ.get("MLX_ERGO_MAX_BINDING_BYTES")
+    if raw and raw.strip().isdigit() and int(raw.strip()) > 0:
+        return int(raw.strip())
+    return _MAX_GPU_BINDING_BYTES
+
+
+def _detach_slice(w: mx.array, lo: int, hi: int) -> mx.array:
+    """Copy w[lo:hi] into a standalone buffer via CPU so Vulkan never binds the >2 GiB parent."""
+    sub = w[lo:hi]
+    if w.dtype == mx.bfloat16:
+        return mx.array(np.array(sub.view(mx.uint16), copy=True)).view(mx.bfloat16)
+    return mx.array(np.array(sub, copy=True))
+
+
+class _ChunkedLinear(nn.Module):
+    """Vocab-chunked Linear keeping every weight buffer <= max_bytes (for >2 GiB lm_head on Vulkan)."""
+
+    def __init__(self, linear: nn.Linear, max_bytes: int):
+        super().__init__()
+        w = linear.weight
+        self.dtype = w.dtype
+        row_bytes = max(1, w.nbytes // w.shape[0])
+        # Target half of max_bytes per chunk (e.g. <= 1 GiB) for comfortable headroom.
+        chunk_rows = max(1, (max_bytes // 2) // row_bytes)
+        self.slices = [_detach_slice(w, lo, min(lo + chunk_rows, w.shape[0]))
+                       for lo in range(0, w.shape[0], chunk_rows)]
+        mx.eval(*self.slices)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        xb = x.astype(self.dtype)
+        return mx.concatenate([xb @ s.T for s in self.slices], axis=-1)
 
 
 @dataclass
@@ -259,7 +297,14 @@ class ErgoModel(PipelineMixin, nn.Module):
         return made
 
     def __call__(self, inputs, cache=None, input_embeddings=None):
-        h = input_embeddings if input_embeddings is not None else self.embed_tokens(inputs)
+        if input_embeddings is not None:
+            h = input_embeddings
+        elif (isinstance(self.embed_tokens, nn.Embedding)
+              and self.embed_tokens.weight.nbytes > _max_binding_bytes()):
+            # Avoid Vulkan >2 GiB Gather binding on Ergo's 8 GiB F32 embedding table; unified RAM CPU take is ~10 us.
+            h = mx.take(self.embed_tokens.weight, inputs, axis=0, stream=mx.cpu)
+        else:
+            h = self.embed_tokens(inputs)
         h = h.astype(mx.float32)
 
         layers = self.pipeline_layers
@@ -328,6 +373,9 @@ class Model(nn.Module):
     def __call__(self, inputs, cache=None, input_embeddings=None):
         out = self.model(inputs, cache, input_embeddings)
         head = self.lm_head  # omarchy-cluster swaps in a plain function on ranks != 0
+        if isinstance(head, nn.Linear) and "bias" not in head and head.weight.nbytes > _max_binding_bytes():
+            head = _ChunkedLinear(head, _max_binding_bytes())
+            self.lm_head = head
         return head(out.astype(_branch_dtype(head)) if hasattr(head, "weight") else out)
 
     def sanitize(self, weights: Dict[str, Any]) -> Dict[str, Any]:
