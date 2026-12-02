@@ -4561,9 +4561,13 @@ def _bce_bwd(go, x, y, weight, reduction):
 
 
 def _nll_masks(self, target, weight, ignore_index):
-    # shared nll forward/backward pieces: flat (N*S, C) view, target flat
+    # shared nll forward/backward pieces: flat (N*S, C) view, target flat.
+    # aten also accepts unbatched (C,) input with a scalar target —
+    # normalize it to (1, C, 1).
     a = _mx(self)
-    if a.ndim < 2:
+    if a.ndim == 1:
+        a = mx.reshape(a, (1, a.shape[0], 1))
+    elif a.ndim < 2:
         _raise("aten.nll_loss dims")
     n, c = a.shape[0], a.shape[1]
     s = int(np.prod(a.shape[2:]))
@@ -4698,6 +4702,11 @@ def _ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0,
     neg_inf = float("-inf")
     losses = []
     for b in range(nb):
+        if il[b] == 0:
+            # no timesteps -> no alignment path: aten returns +inf
+            # (zeroed by zero_infinity below).
+            losses.append(mx.array(float("inf")))
+            continue
         seq = [blank]
         for v in rows[b]:
             seq.extend((v, blank))
@@ -4729,7 +4738,11 @@ def _ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0,
     if reduction == 2:
         return mx.sum(losses)
     if reduction == 1:
-        return mx.mean(losses / mx.array(tl, dtype=losses.dtype))
+        # aten divides each loss by its target length but guards the
+        # empty-target case at 1 — tl[b]==0 must not produce 0/0 = NaN.
+        denom = mx.maximum(mx.array(tl, dtype=losses.dtype),
+                           mx.ones((len(tl),), losses.dtype))
+        return mx.mean(losses / denom)
     _raise("aten.ctc_loss reduction")
 
 

@@ -6019,6 +6019,28 @@ class TestHistogramFamily(unittest.TestCase):
         ck("ctc_blank", ATEN_TABLE["ctc_loss"](
             to_mx(lp), to_mx(tg), to_mx(il), to_mx(tl), 4, 0, False),
            aten.ctc_loss.Tensor(lp, tg, il, tl, 4, 0, False), 1e-4)
+        # empty target under mean reduction — aten guards the divisor
+        # at 1 (no 0/0 NaN); zero input_length -> +inf (zero_infinity
+        # clears it to 0)
+        tg_e = torch.tensor([[1], [0]], dtype=torch.int64)
+        ck("ctc_mean_empty", ATEN_TABLE["ctc_loss"](
+            to_mx(lp), to_mx(tg_e), to_mx(il), to_mx(torch.tensor([1, 0])), 0, 1, False),
+           aten.ctc_loss.Tensor(lp, tg_e, il,
+                                torch.tensor([1, 0]), 0, 1, False), 1e-4)
+        ck("ctc_il0", ATEN_TABLE["ctc_loss"](
+            to_mx(lp), to_mx(tg), to_mx(torch.tensor([8, 0])), to_mx(tl), 0, 0, False),
+           aten.ctc_loss.Tensor(lp, tg, torch.tensor([8, 0]), tl, 0, 0,
+                                False), 1e-4)
+        ck("ctc_il0_zi", ATEN_TABLE["ctc_loss"](
+            to_mx(lp), to_mx(tg), to_mx(torch.tensor([8, 0])), to_mx(tl), 0, 0, True),
+           aten.ctc_loss.Tensor(lp, tg, torch.tensor([8, 0]), tl, 0, 0,
+                                True), 1e-4)
+        # unbatched nll_loss_nd — (C,) input, scalar target
+        x1 = torch.randn(5)
+        ck("nll_1d", ATEN_TABLE["nll_loss_nd"](
+            to_mx(x1), to_mx(torch.tensor([2])), None, 1, -100),
+           aten.nll_loss_nd.default(x1, torch.tensor(2), None, 1, -100),
+           1e-5)
 
 
 
