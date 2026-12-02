@@ -78,8 +78,8 @@ const uint TK = 64u;
 const uint TK4 = 16u;
 const uint MAT = 16u;
 
-shared int8_t As[TM * TK];         // 4096 B
-shared int8_t Bs[TN * TK];         // 4096 B
+shared uint As_u[TM * TK4];        // 4096 B (coalesced uint32 staging, zero bitfieldExtract)
+shared uint Bs_u[TN * TK4];        // 4096 B
 shared int32_t Drain[4u * 256u];   // 4096 B (Total = 12288 B < 16 KiB)
 
 uint16_t bf16_store(float value) {
@@ -137,37 +137,27 @@ void main() {
             uint r = idx >> 4u;
             uint k4 = idx & 15u;
             uint gm = wg_row + r;
-            uint wu = (gm < rows) ? in_x.words[x_word_base + gm * k4_total + kb4 + k4] : 0u;
-            uint base = (r << 6u) + (k4 << 2u);
-            As[base + 0u] = int8_t(wu & 0xffu);
-            As[base + 1u] = int8_t((wu >> 8u) & 0xffu);
-            As[base + 2u] = int8_t((wu >> 16u) & 0xffu);
-            As[base + 3u] = int8_t(wu >> 24u);
+            As_u[idx] = (gm < rows) ? in_x.words[x_word_base + gm * k4_total + kb4 + k4] : 0u;
           }
           for (uint idx = tid; idx < TN * TK4; idx += 128u) {
             uint c = idx >> 4u;
             uint k4 = idx & 15u;
             uint gn = wg_col + c;
-            uint wu = (gn < n) ? in_w.words[w_word_base + gn * k4_total + kb4 + k4] : 0u;
-            uint base = (c << 6u) + (k4 << 2u);
-            Bs[base + 0u] = int8_t(wu & 0xffu);
-            Bs[base + 1u] = int8_t((wu >> 8u) & 0xffu);
-            Bs[base + 2u] = int8_t((wu >> 16u) & 0xffu);
-            Bs[base + 3u] = int8_t(wu >> 24u);
+            Bs_u[idx] = (gn < n) ? in_w.words[w_word_base + gn * k4_total + kb4 + k4] : 0u;
           }
           controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
                          gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
-          for (uint kk = 0u; kk < TK; kk += MAT) {
+          for (uint kk4 = 0u; kk4 < TK4; kk4 += 4u) {
             coopmat<int8_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> mA[2];
             for (uint i = 0u; i < 2u; ++i) {
               uint r0 = sr * 32u + i * MAT;
-              coopMatLoad(mA[i], As, r0 * TK + kk, TK, gl_CooperativeMatrixLayoutRowMajor);
+              coopMatLoad(mA[i], As_u, r0 * TK4 + kk4, TK4, gl_CooperativeMatrixLayoutRowMajor);
             }
             for (uint j = 0u; j < 2u; ++j) {
               uint c0 = sc * 32u + j * MAT;
               coopmat<int8_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> mB;
-              coopMatLoad(mB, Bs, c0 * TK + kk, TK, gl_CooperativeMatrixLayoutColumnMajor);
+              coopMatLoad(mB, Bs_u, c0 * TK4 + kk4, TK4, gl_CooperativeMatrixLayoutColumnMajor);
               for (uint i = 0u; i < 2u; ++i) {
                 acc[i][j] = coopMatMulAdd(mA[i], mB, acc[i][j]);
               }
@@ -192,7 +182,10 @@ void main() {
                 uint e = lane + (s << 5u);
                 uint gm = gr0 + (s << 1u) + lane_r0;
                 if (gm < rows) {
-                  float y = float(Drain[dbase + e]) * in_xs.values[xs_base + gm] * ws + bv;
+                  // NoContraction on t matches Int8MatmulNaiveOp's exact
+                  // (float(acc) * xs) -> round -> * ws + bv ordering.
+                  precise float t = float(Drain[dbase + e]) * in_xs.values[xs_base + gm];
+                  float y = t * ws + bv;
                   out_bf16.values[params.output_offset + gm * n + gn] = bf16_store(y);
                 }
               }
@@ -228,37 +221,27 @@ void main() {
               uint r = idx >> 4u;
               uint k4 = idx & 15u;
               uint gm = wg_row + r;
-              uint wu = (gm < rows) ? in_x.words[x_word_base + gm * k4_total + kb4 + k4] : 0u;
-              uint base = (r << 6u) + (k4 << 2u);
-              As[base + 0u] = int8_t(wu & 0xffu);
-              As[base + 1u] = int8_t((wu >> 8u) & 0xffu);
-              As[base + 2u] = int8_t((wu >> 16u) & 0xffu);
-              As[base + 3u] = int8_t(wu >> 24u);
+              As_u[idx] = (gm < rows) ? in_x.words[x_word_base + gm * k4_total + kb4 + k4] : 0u;
             }
             for (uint idx = tid; idx < TN * TK4; idx += 128u) {
               uint c = idx >> 4u;
               uint k4 = idx & 15u;
               uint gn = wg_col + c;
-              uint wu = (gn < n) ? in_w.words[w_word_base + gn * k4_total + kb4 + k4] : 0u;
-              uint base = (c << 6u) + (k4 << 2u);
-              Bs[base + 0u] = int8_t(wu & 0xffu);
-              Bs[base + 1u] = int8_t((wu >> 8u) & 0xffu);
-              Bs[base + 2u] = int8_t((wu >> 16u) & 0xffu);
-              Bs[base + 3u] = int8_t(wu >> 24u);
+              Bs_u[idx] = (gn < n) ? in_w.words[w_word_base + gn * k4_total + kb4 + k4] : 0u;
             }
             controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
                            gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
-            for (uint kk = 0u; kk < TK; kk += MAT) {
+            for (uint kk4 = 0u; kk4 < TK4; kk4 += 4u) {
               coopmat<int8_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> mA[2];
               for (uint i = 0u; i < 2u; ++i) {
                 uint r0 = sr * 32u + i * MAT;
-                coopMatLoad(mA[i], As, r0 * TK + kk, TK, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(mA[i], As_u, r0 * TK4 + kk4, TK4, gl_CooperativeMatrixLayoutRowMajor);
               }
               for (uint j = 0u; j < 2u; ++j) {
                 uint c0 = sc * 32u + j * MAT;
                 coopmat<int8_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> mB;
-                coopMatLoad(mB, Bs, c0 * TK + kk, TK, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(mB, Bs_u, c0 * TK4 + kk4, TK4, gl_CooperativeMatrixLayoutColumnMajor);
                 for (uint i = 0u; i < 2u; ++i) {
                   acc[i][j] = coopMatMulAdd(mA[i], mB, acc[i][j]);
                 }
