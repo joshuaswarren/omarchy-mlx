@@ -1,7 +1,8 @@
 # GatherQmmTileFp + Inkling Shader Spill & Barrier Fixes — Consolidated Receipt
 
 Date: `2026-12-01`  
-Base: `origin/main` (`bf2035e0c7`)
+Base: `origin/main` (`bf2035e0c7`)  
+Source commit (rebased): `05b095c17` (ABBA hardware run measured on exact pre-rebase diff `c281eb9` vs `1a61e9c`)
 
 ## Summary
 
@@ -14,11 +15,14 @@ Base: `origin/main` (`bf2035e0c7`)
    - `inkling_rms_norm_cast.comp`: add `USE_SG32` (`InklingRmsNormCastSg32BF16`) + shared-memory `s_x[3072]` caching to avoid second global read on `D <= 3072`.
    - `inkling_short_conv.comp`: replace local `w_reg[16]`, `win_raw[16]`, `win_f[16]` arrays with zero-spill register-only `L == 1` and `K == 4` fast paths plus direct-window general fallback.
 
-## Matched Apple M5 Max (`G17C B1`, Borealis) 4-Arm ABBA Benchmark
+## Environment, Hardware & Model Provenance
 
-- **Hardware**: Apple M5 Max (`G17C B1`), `Borealis`, `Mesa 26.3.0-devel (git-d4ad4a4dce)`, Linux `7.3.0-k114c-ARCH-a3m-daily2`, `Device(gpu, 0)`
-- **Model**: `mlx-community/Inkling-2-Mini-4bit` (`nvfp4`/`mxfp8` MoE, 128 routed experts, top-8) + `mtp.safetensors` (`q4_qb4_g5`)
-- **Harness**: Matched 4-arm ABBA (`A1_before`, `B1_after`, `B2_after`, `A2_before`), identical Python/mlx-lm overlay, swapping only the `mlx_omarchy` wheel (`1a61e9c` before vs `c281eb9` after containing this exact 12-file diff prior to Wave 4 rebase)
+- **Kernel**: `Linux 7.3.0-k114c-ARCH-a3m-daily2 #1 SMP PREEMPT_DYNAMIC Wed Nov 18 17:52:07 UTC 2026 aarch64 GNU/Linux`
+- **Vulkan GPU**: `Apple M5 Max (G17C B1)`, driver `Borealis`, `Mesa 26.3.0-devel (git-d4ad4a4dce)` (`apiVersion 1.4.363`, `Device(gpu, 0)`)
+- **Model**: `mlx-community/Inkling-2-Mini-4bit` (HuggingFace snapshot `9c0e2960609ba7cb40daf92c6f7bf8ed56e1dd62`, `nvfp4` group-16 with per-expert `global_scale` + `mxfp8` group-32 routed MoE experts, 128 routed experts, top-8; dense projections 4-bit group-64 affine)
+  - `config.json` SHA256: `df541505558c5dcc6b1268129b015a016850a42cda7bfb8739ec58420df9238f`
+  - `model.safetensors.index.json` SHA256: `6e2d0fbb83f4ec2488f22f521e57855375ea93b473a704da10871398f952d9f5`
+  - `mtp.safetensors` SHA256: `7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2` (`q4_qb4_g5` speculative head)
 
 ### Wheel & Binary Provenance
 
@@ -26,9 +30,33 @@ Base: `origin/main` (`bf2035e0c7`)
 |---|---|---|---|
 | **Before (`A1`, `A2`)** | `0.32.4.dev202612012128+1a61e9c` | `a633be493c325d0de1d89868276d9f81608709b78656a6d9e2e34e10629da473` | `64c2bbb5c5703af5` |
 | **After (`B1`, `B2`)** | `0.32.4.dev202612012322+c281eb9` | `38eaed9dc4ab3dff8ebd7526234d90ab6837a0035c7db505ccd29df0d0c43d18` | `49489e0bde1db3f3` |
-| **Rebased head (`05b095c17`)** | `0.32.4.dev202612020003+05b095c` | `fe40e7c9f40ebd8579ea72bdd7f63f808d6f3e713d21de7d890dcb2437bc9f9a` | Verified on `bf2035e0c7` |
+| **Rebased head (`05b095c17`)** | `0.32.4.dev202612020003+05b095c` | `fe40e7c9f40ebd8579ea72bdd7f63f808d6f3e713d21de7d890dcb2437bc9f9a` | Built on `bf2035e0c7` |
 
-### ABBA Results (Per-Arm & Mean)
+## Reproduction Command, Timing & Thermal Procedure
+
+- **ABBA order**: 4 isolated fresh-process arms in `A1 -> B1 -> B2 -> A2` order (`23:32:47Z`–`23:35:44Z`, back-to-back on an idle host with symmetric thermal drift cancellation across `A1/A2` vs `B1/B2`). Each arm unpacks its wheel into an isolated `PYTHONPATH` over the exact same Python 3.14 interpreter and patched `mlx_lm` overlay, runs a 16-token warmup (`eng[:16]`) + `mx.synchronize()` + `mx.clear_cache()`, then times greedy prefill + decode with `time.perf_counter()` bracketed by `mx.synchronize()` and `gc.collect(); mx.clear_cache()` between prompts.
+- **Exact commands**:
+```bash
+# Matched 4-arm ABBA on Apple M5 Max (A1_before, B1_after, B2_after, A2_before):
+MLX_OMARCHY_NO_MLXLM_WARNING=1 PYTHONPATH="$WORK/mlx-before:$FAKE_SP:$BASE_SP" \
+  /opt/inkling-venv/bin/python bench_tilefp_spill_abba.py --arm A1_before --out out-m5/ab_A1_before.json
+MLX_OMARCHY_NO_MLXLM_WARNING=1 PYTHONPATH="$WORK/mlx-after:$FAKE_SP:$BASE_SP" \
+  /opt/inkling-venv/bin/python bench_tilefp_spill_abba.py --arm B1_after  --out out-m5/ab_B1_after.json
+MLX_OMARCHY_NO_MLXLM_WARNING=1 PYTHONPATH="$WORK/mlx-after:$FAKE_SP:$BASE_SP" \
+  /opt/inkling-venv/bin/python bench_tilefp_spill_abba.py --arm B2_after  --out out-m5/ab_B2_after.json
+MLX_OMARCHY_NO_MLXLM_WARNING=1 PYTHONPATH="$WORK/mlx-before:$FAKE_SP:$BASE_SP" \
+  /opt/inkling-venv/bin/python bench_tilefp_spill_abba.py --arm A2_before --out out-m5/ab_A2_before.json
+
+# Fresh-process Vulkan reopen:
+PYTHONPATH="$WORK/mlx-after:$FAKE_SP:$BASE_SP" /opt/inkling-venv/bin/python -c \
+  "import mlx.core as mx; a=mx.ones((64,64),dtype=mx.bfloat16); mx.eval(a+a); mx.synchronize(); print('REOPEN_OK', mx.__version__, float((a+a)[0,0].item()))"
+
+# C++ kernel dispatch & numerical parity verification (at rebased head 05b095c17):
+./tests/omarchy/omarchy_matmul_family_tests -tc="*gather_qmm*"
+./tests/omarchy/omarchy_sdpa_split_tests
+```
+
+## Matched Apple M5 Max (`G17C B1`, Borealis) 4-Arm ABBA Results
 
 | Workload | `A1_before` | `A2_before` | Mean Before | `B1_after` | `B2_after` | Mean After | Speedup | Exact Token SHA16 (all 4 arms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
@@ -40,6 +68,15 @@ Base: `origin/main` (`bf2035e0c7`)
 
 *Note on `code_250` vs `long512` prefill*: At `250` tokens (`~15.6` routed tokens/expert), a `TM=32` row tile spans ~2–3 experts, leaving tile work balanced against `GatherQmmFpWord`; at `777` tokens (`~48.6` routed tokens/expert), `GatherQmmTileFp` amortizes weight dequantization cleanly for a **`1.46x` (`+45.8%`)** end-to-end prefill speedup (`18,228 -> 12,502 ms`).
 
+## Backend Dispatch Trace & Routing Verification
+
+- **Kernel dispatch verification (`omarchy::trace::counters().last_dispatched_kernel` in `test_matmul_family.cpp`)**:
+  - Sorted FP prefill (`rows >= max(64, 4 * experts)`): confirmed dispatching `ComputeKernel::GatherQmmTileFpBF16` / `GatherQmmTileFpF16` (`MLX_OMARCHY_GATHER_QMM_TILE=1`) vs `GatherQmmFpWord*` (`MLX_OMARCHY_GATHER_QMM_TILE=0`) across `nvfp4` (per-expert `out_global_scale`), `mxfp4`, and `mxfp8` (`bf16` and `f16`).
+  - Decode-scale guard (`rows < 4 * experts`, `{1,1,1,1,1,1,1,1}`): confirmed staying off `GatherQmmTileFp*` on `GatherQmmFpWord*`.
+- **Prefill routing in `Inkling-2-Mini-4bit`**:
+  - `long512` (`777` tokens, `top_k=8`, `128` routed experts): `index_count = 6,216 >= 4 * 128 = 512`, `K = 2048`/`512` and `N = 1024`/`2048` (all `% 64 == 0`), routing all `96` MoE `gate_up_proj` + `down_proj` calls per prefill pass onto `GatherQmmTileFpBF16`.
+  - `eng_64` decode (`L = 1`, `index_count = 8 < 512`) and `MTP g=5` (`L = 6`, `index_count = 48 < 512`): stay on `GatherQmmFpWordBF16`; decode gain (`+1.1%` plain, `+1.9%` MTP) comes from the 6 Inkling scratch-spill and `USE_SG32` barrier reductions (`DepthAttentionSg32F32`, `InklingRmsNormCastSg32BF16`, `DepthAttentionNormSg32BF16`, `InklingPostAttnConvNormSg32BF16`, `InklingPostMlpConvResSg32BF16`, `InklingShortConvBF16`).
+
 ## Stability & Vulkan Reopen
 
 - Fresh-process Vulkan reopen after ABBA: `REOPEN_OK 0.32.4.dev202612012322+c281eb9 2.0`.
@@ -48,11 +85,10 @@ Base: `origin/main` (`bf2035e0c7`)
 ## Correctness, Static & Unit Test Verification (at Rebased Head `05b095c17`)
 
 - `python3 scripts/check_compute_kernel_wiring.py`: PASS (`900 declared, 896 referenced, 894 dispatch rows, 893 shader targets`).
-- `python3 scripts/ci/omarchy_syntax_check.py --cxx g++`: `33/33 translation units pass`.
-- `python3 scripts/ci/omarchy_syntax_check.py --cxx clang++`: `33/33 translation units pass`.
+- `python3 scripts/ci/omarchy_syntax_check.py`: `33/33` PASS on both `g++` and `clang++`.
 - `PRIVACY_REPO=. python3 scripts/privacy_check.py origin/main..HEAD`: `clean`.
-- **Vulkan `sg32` GPU (`omarchy_matmul_family_tests -tc="*gather_qmm*"`)**: `12/12` test cases, `61,972/61,972` assertions PASS (including `gather_qmm_tile_fp` covering `nvfp4` with per-expert `out_global_scale`, `mxfp4`, `mxfp8`, `bf16` & `f16`, plus decode-scale guard `< 4 * experts` staying off the tile route: `66/66` assertions PASS).
-- **Vulkan `sg32` GPU (`omarchy_sdpa_split_tests`, full suite)**: `24/24` test cases, `326,515/326,515` assertions PASS (exercises `DepthAttentionSg32F32`, `InklingRmsNormCastSg32BF16`, `DepthAttentionNormSg32BF16`, `InklingPostAttnConvNormSg32BF16`, `InklingPostMlpConvResSg32BF16`, `InklingShortConvBF16`).
+- **Vulkan `sg32` GPU (`omarchy_matmul_family_tests -tc="*gather_qmm*"`)**: `12/12` test cases, `61,972/61,972` assertions PASS (including `gather_qmm_tile_fp` covering `nvfp4` with per-expert `out_global_scale`, `mxfp4`, `mxfp8`, `bf16` & `f16`, plus decode-scale guard `< 4 * experts`: `66/66` assertions PASS).
+- **Vulkan `sg32` GPU (`omarchy_sdpa_split_tests`, full suite)**: `24/24` test cases, `326,515/326,515` assertions PASS.
 - **Lavapipe (software non-`sg32` fallback)**:
   - `omarchy_matmul_family_tests -tc="gather_qmm_tile_fp*"`: `1/1` test case, `66/66` assertions PASS.
   - `omarchy_sdpa_split_tests -tc="*depth_attention*,*inkling*,*Track A*"`: `4/4` test cases, `45,566/45,566` assertions PASS.
