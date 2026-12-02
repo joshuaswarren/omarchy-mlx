@@ -352,3 +352,20 @@ jobs:
           fi
           grep -Eq 'assertions: *[1-9][0-9]* \| *[1-9][0-9]* passed \| 0 failed' .work/gather-tile-fp.out
           grep -Eq 'test cases: *5 \| *5 passed \| 0 failed' .work/gather-tile-fp.out
+      - name: Run W8A8 activation quantize, RHT and gather int8 tests (software Vulkan)
+        env:
+          MLX_OMARCHY_ALLOW_NON_APPLE: "1"
+        run: |
+          set -o pipefail
+          cmake --build .work/build --target omarchy_int8_matmul_tests
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
+          export VK_DRIVER_FILES="${icds[0]}"
+          .work/build/tests/omarchy/omarchy_int8_matmul_tests \
+            -tc='quantize_int8_act*,gather_int8_matmul*,int8_matmul matches the fp64*,int8_matmul 3D prefill*' \
+            | tee .work/w8a8.out
+          if grep -q 'Skipping:' .work/w8a8.out; then
+            exit 1
+          fi
+          grep -Eq 'assertions: *[1-9][0-9]* \| *[1-9][0-9]* passed \| 0 failed' .work/w8a8.out
+          grep -Eq 'test cases: *6 \| *6 passed \| 0 failed' .work/w8a8.out
