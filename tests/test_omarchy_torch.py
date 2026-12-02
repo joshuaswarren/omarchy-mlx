@@ -3498,6 +3498,38 @@ class TestHistogramFamily(unittest.TestCase):
                                         mx.array(w.numpy())))
         self.assertTrue(torch.allclose(
             got, torch.ops.aten.linear.default(x, w), atol=1e-5))
+
+        # wEJ: in-place *_ spellings rebind the operand in the compiled
+        # executor — a graph reading self after the call sees the
+        # mutated value, not the stale input.
+        from mlx.omarchy_torch import make_compiled_executor
+
+        class _IAM(torch.nn.Module):
+            def forward(self, b, m1, m2, c):
+                torch.ops.aten.addmm_(b, m1, m2, beta=2.0, alpha=0.5)
+                return b + c
+
+        b0 = torch.randn(4, 3)
+        bm1, bm2, bc = (torch.randn(4, 5), torch.randn(5, 3),
+                        torch.randn(4, 3))
+        gm = torch.fx.symbolic_trace(_IAM())
+        ref = _IAM()(b0.clone(), bm1.clone(), bm2.clone(), bc.clone())
+        got = make_compiled_executor(gm)(
+            b0.clone(), bm1.clone(), bm2.clone(), bc.clone())[0]
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5))
+
+        class _ICM(torch.nn.Module):
+            def forward(self, t, u, v, c):
+                torch.ops.aten.addcmul_(t, u, v, value=2.0)
+                return t * c
+
+        t0 = torch.randn(6)
+        u0, v0, c0 = torch.randn(6), torch.randn(6), torch.randn(6)
+        gm = torch.fx.symbolic_trace(_ICM())
+        ref = _ICM()(t0.clone(), u0.clone(), v0.clone(), c0.clone())
+        got = make_compiled_executor(gm)(
+            t0.clone(), u0.clone(), v0.clone(), c0.clone())[0]
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5))
         xb = torch.randn(2, 3, 4)
         got = to_t(ATEN_TABLE["linear"](mx.array(xb.numpy()),
                                         mx.array(w.numpy()),
