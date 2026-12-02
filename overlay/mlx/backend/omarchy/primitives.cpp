@@ -23860,7 +23860,8 @@ void InklingMoeRouter::eval_gpu(
   const bool split_enabled = (split_env == nullptr || split_env[0] != '0');
   const bool use_split =
       split_enabled && inkling_sg32_ok(encoder.device(), 128u) &&
-      E >= 32u && E <= 256u && top_k_ <= 16 && D >= 512u && N <= 16u;
+      E >= 32u && E <= 256u && top_k_ <= 16 &&
+      static_cast<size_t>(top_k_) <= E && D >= 512u && N <= 16u;
   if (use_split) {
     array scores(
         Shape{static_cast<int>(N), static_cast<int>(E)}, float32, nullptr, {});
