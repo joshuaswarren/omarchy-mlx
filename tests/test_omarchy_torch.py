@@ -3463,6 +3463,91 @@ class TestHistogramFamily(unittest.TestCase):
                   m(x3.numpy()), m(w3t.numpy()), m(b3.numpy()), 1, 0, 0),
               torch.conv_transpose3d(x3, w3t, b3, 1, 0, 0))
 
+    def test_view_copy_extras_parity(self):
+        """PT-AL-aa: materialized-view ops — every *_copy collapses to
+        its base op under value semantics; tensor_split keeps torch's
+        cut order; squeeze(dim) no-ops on non-1 axes. Parity vs torch."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        def got(name, *args, **kw):
+            return ATEN_TABLE[name](*args, **kw)
+
+        def eq(g, r):
+            self.assertTrue(torch.equal(
+                torch.from_numpy(np.array(g)), r), (np.array(g), r))
+
+        torch.manual_seed(11)
+        x = torch.randn(3, 4)
+        m = mx.array(x.numpy())
+
+        def eq_tup(g, r):
+            self.assertEqual(len(g), len(r))
+            for gi, ri in zip(g, r):
+                eq(gi, ri)
+
+        # view/permute/transpose family
+        eq(got("view_copy", m, (2, 6)), x.view(2, 6))
+        eq(got("view_copy", m, (12,)), x.view(12))
+        eq(got("permute_copy", m, (1, 0)), x.permute(1, 0))
+        eq(got("transpose_copy", m, 0, 1), x.transpose(0, 1))
+        eq(got("t_copy", m), x.t())
+        eq(got("expand_copy", m, (2, 3, 4)), x.expand(2, 3, 4))
+        eq(got("expand_copy", m, (-1, 4)), x.expand(-1, 4))
+        eq(got("narrow_copy", m, 1, 1, 2), x.narrow(1, 1, 2))
+        eq(got("narrow_copy", m, 1, -2, 2), x.narrow(1, -2, 2))
+
+        # squeeze/unsqueeze — non-1 dims are a torch no-op, not an error
+        s = torch.randn(1, 3, 1, 4)
+        ms = mx.array(s.numpy())
+        eq(got("squeeze_copy", ms), s.squeeze())
+        eq(got("squeeze_copy", ms, 0), s.squeeze(0))
+        eq(got("squeeze_copy", ms, [0, 2]), s.squeeze((0, 2)))
+        eq(got("squeeze_copy", ms, 1), s.squeeze(1))  # size-3 dim: no-op
+        eq(got("squeeze", m, 0), x.squeeze(0))        # bound op, same rule
+        eq(got("unsqueeze_copy", m, 0), x.unsqueeze(0))
+        eq(got("unsqueeze_copy", m, -1), x.unsqueeze(-1))
+
+        # diagonal/diagonal_copy — offsets and swapped dims
+        for off in (0, 1, -2):
+            eq(got("diagonal", m, off), x.diagonal(off))
+            eq(got("diagonal_copy", m, off), x.diagonal(off))
+        xb = torch.randn(2, 3, 4)
+        mb = mx.array(xb.numpy())
+        eq(got("diagonal", mb, 1, 0, 2), xb.diagonal(1, 0, 2))
+        eq(got("diagonal_copy", mb, -1, 1, 2), xb.diagonal(-1, 1, 2))
+
+        # unbind/unfold copies
+        eq_tup(got("unbind_copy", mb, 1), xb.unbind(1))
+        eq(got("unfold_copy", m, 1, 2, 1), x.unfold(1, 2, 1))
+        eq(got("unfold_copy", m, 0, 2, 2), x.unfold(0, 2, 2))
+
+        # tensor_split — int sections, index list, wrapped/clamped index
+        x1 = torch.randn(10)
+        m1 = mx.array(x1.numpy())
+        eq_tup(got("tensor_split", m1, 3), torch.tensor_split(x1, 3))
+        eq_tup(got("tensor_split", m1, [2, 7]),
+               torch.tensor_split(x1, [2, 7]))
+        eq_tup(got("tensor_split", m1, [9]), torch.tensor_split(x1, [9]))
+        eq_tup(got("tensor_split", m1, [-3]), torch.tensor_split(x1, [-3]))
+        eq_tup(got("tensor_split", m1, [5, 2]),
+               torch.tensor_split(x1, [5, 2]))
+        x2 = torch.randn(4, 7)
+        m2 = mx.array(x2.numpy())
+        eq_tup(got("tensor_split", m2, [2], 1),
+               torch.tensor_split(x2, [2], 1))
+
+        # unsafe split/chunk twins
+        eq_tup(got("unsafe_split", m2, 2, 1), x2.split(2, 1))
+        eq_tup(got("unsafe_split_with_sizes", m2, [2, 4, 1], 1),
+               torch.split_with_sizes(x2, [2, 4, 1], 1))
+        eq_tup(got("split_with_sizes_copy", m2, [2, 4, 1], 1),
+               torch.split_with_sizes(x2, [2, 4, 1], 1))
+        eq_tup(got("unsafe_chunk", m2, 3, 1), x2.chunk(3, 1))
+
     def test_shape_ops_extras_parity(self):
         """PT-AL-ab: block_diag, channel_shuffle, repeat_interleave,
         select_copy, slice_copy, masked_scatter — parity vs torch."""
@@ -3510,11 +3595,6 @@ class TestHistogramFamily(unittest.TestCase):
                   m(x3.numpy()), m(w3t.numpy()), m(b3.numpy()), 1, 0, 0),
               torch.conv_transpose3d(x3, w3t, b3, 1, 0, 0))
 
-    def test_fft_variants_parity(self):
-        """PT-AL-t: rfft2/rfftn/irfft2/irfftn direct, hfft/ihfft and the
-        2/N-dim Hermitian variants composed via conj+norm-swap
-        (hfftn = prod(s)*irfftn(conj)), fftfreq/rfftfreq — parity vs
-        torch.fft including non-default norms and explicit s."""
     def test_pad_ah_family_parity(self):
         """PT-AL-ah: constant_pad_nd, reflection/replication pads and
         their backwards — pad pairs are last-dim-first; backwards fold
@@ -4090,6 +4170,63 @@ class TestHistogramFamily(unittest.TestCase):
         self.assertRaises(Exception, got, "masked_scatter",
                           m, mx.array(full.numpy()),
                           mx.array(np.array([1.0, 2.0])))
+
+    def test_fft_variants_parity(self):
+        """PT-AL-t: rfft2/rfftn/irfft2/irfftn direct, hfft/ihfft and the
+        2/N-dim Hermitian variants composed via conj+norm-swap
+        (hfftn = prod(s)*irfftn(conj)), fftfreq/rfftfreq — parity vs
+        torch.fft including non-default norms and explicit s."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(31)
+
+        def to_t(v):
+            return torch.from_numpy(np.array(v))
+
+        def eq(got, ref, name, tol=1e-4):
+            g = to_t(got)
+            self.assertTrue(torch.allclose(g, ref.resolve_conj()
+                                         if ref.is_conj() else ref,
+                                         atol=tol), (name, g, ref))
+        x = torch.randn(4, 5) + 1j * torch.randn(4, 5)
+        xm = mx.array(x.numpy())
+        xr = torch.randn(4, 5)
+        xrm = mx.array(xr.numpy())
+
+        # direct r/i variants across dims, s, and norms
+        for name, tfn, inp in (
+                ("fft_rfft2", torch.fft.rfft2, xr),
+                ("fft_irfft2", torch.fft.irfft2, x),
+                ("fft_rfftn", torch.fft.rfftn, xr),
+                ("fft_irfftn", torch.fft.irfftn, x)):
+            im = mx.array(inp.numpy())
+            eq(ATEN_TABLE[name](im), tfn(inp), name)
+            for norm in ("forward", "ortho"):
+                eq(ATEN_TABLE[name](im, None, None, norm),
+                   tfn(inp, norm=norm), f"{name}/{norm}")
+        # explicit s on the n-dim forms
+        eq(ATEN_TABLE["fft_rfftn"](xrm, [4, 8], None, None),
+           torch.fft.rfftn(xr, s=(4, 8)), "rfftn s")
+        eq(ATEN_TABLE["fft_irfftn"](xm, [4, 7], None, None),
+           torch.fft.irfftn(x, s=(4, 7)), "irfftn s")
+
+        # 1-D Hermitian pair: default n=2*(m-1), explicit n, norms
+        h = torch.randn(8) + 0j
+        hm = mx.array(h.numpy())
+        eq(ATEN_TABLE["fft_hfft"](hm), torch.fft.hfft(h), "hfft")
+        eq(ATEN_TABLE["fft_hfft"](hm, 12), torch.fft.hfft(h, 12), "hfft n")
+        eq(ATEN_TABLE["fft_hfft"](hm, None, -1, "forward"),
+           torch.fft.hfft(h, norm="forward"), "hfft fwd")
+        eq(ATEN_TABLE["fft_ihfft"](xrm), torch.fft.ihfft(xr), "ihfft")
+        eq(ATEN_TABLE["fft_ihfft"](mx.array(xr[0].numpy())),
+           torch.fft.ihfft(xr[0]), "ihfft 1d")
+        eq(ATEN_TABLE["fft_ihfft"](mx.array(xr[0].numpy()), None, -1,
+                                   "forward"),
+           torch.fft.ihfft(xr[0], norm="forward"), "ihfft fwd")
 
     def test_batch_norm_family_parity(self):
         import mlx.core as mx
