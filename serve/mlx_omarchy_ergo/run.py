@@ -23,7 +23,7 @@ def load(path, stream="all", cache_gb=8.0):
 
     register()
     path = Path(path)
-    model, config = load_model(path, lazy=True, strict=False)
+    model, config = load_model(path, lazy=True, strict=True)  # a missing shard must fail, not run initial values
     store = None
     if stream == "all":
         moe = {i for i, layer in enumerate(model.model.layers) if hasattr(layer.mlp, "switch_mlp")}

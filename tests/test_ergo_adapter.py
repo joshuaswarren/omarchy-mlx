@@ -275,3 +275,13 @@ class IntegrationTests(unittest.TestCase):
                 run.main([str(path), "--raw", "--prompt", "t5 t9 t17", "--max-tokens", "4", "--stream-gb", "0.001"])
         self.assertIn("generated 4 tok", out.getvalue())
         self.assertRegex(out.getvalue(), r"expert cache: \d+ hits, [1-9]\d* misses")
+
+    def test_the_runner_refuses_a_checkpoint_with_a_missing_shard(self):
+        from mlx_omarchy_ergo import run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = weights.write_checkpoint(tmp, weights.make_weights()[1], "mxfp4")
+            (path / "model-00000.safetensors").unlink()  # embedding, norm and head
+            for stream in ("all", "none"):
+                with self.assertRaises(ValueError, msg=stream):
+                    run.load(path, stream, 0.001)
