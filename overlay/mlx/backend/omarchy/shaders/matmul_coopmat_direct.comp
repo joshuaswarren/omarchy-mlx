@@ -99,7 +99,9 @@ layout(local_size_x = 128) in;
 // The f32-accumulator to bf16 matrix conversion rounds toward zero on some
 // drivers (NVIDIA: half the outputs one ulp low). The CMAT16 bf16 build
 // drains each f32 tile through shared memory and rounds every element to
-// nearest even, as MLX's astype does.
+// nearest even, as MLX's astype does. The drain also adds AddMM's
+// beta * C (flags bit 2) with matmul.comp's indexing: C is a trailing
+// broadcast of aux_size elements, read at output_index % aux_size.
 #define RNE_DRAIN 1
 shared float drain[4u * MAT * MAT];  // one 16x16 tile per subgroup
 
@@ -289,8 +291,17 @@ void main() {
       subgroupMemoryBarrierShared();
       subgroupBarrier();
       for (uint e = gl_SubgroupInvocationID; e < MAT * MAT; e += gl_SubgroupSize) {
-        output_data.values[tile_out + (e / MAT) * params.matrix_n + e % MAT] =
-            uintBitsToBFloat16EXT(bf16_rne(drain[sub * MAT * MAT + e]));
+        uint output_index = tile_out - params.output_offset +
+            (e / MAT) * params.matrix_n + e % MAT;
+        float value = drain[sub * MAT * MAT + e];
+        if ((params.flags & 2u) != 0u) {
+          uint c_index =
+              params.aux_size == 1u ? 0u : output_index % params.aux_size;
+          value += params.beta *
+              float(input_c.values[params.aux_offset + c_index]);
+        }
+        output_data.values[params.output_offset + output_index] =
+            uintBitsToBFloat16EXT(bf16_rne(value));
       }
       subgroupMemoryBarrierShared();
       subgroupBarrier();

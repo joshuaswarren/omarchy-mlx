@@ -8494,7 +8494,28 @@ TEST_CASE("forced 16x16x16 dense matmul is exact on prefill shapes") {
   const auto& caps = omarchy::device(0).capabilities();
   const bool c16_subgroup = caps.subgroup_size == 32u ||
       caps.subgroup_size_32_admitted_max_wg >= 128u;
-  setenv("MLX_OMARCHY_MATMUL_NAX_C16", "1", 1);
+  std::cout << "[provenance] device=" << caps.device_name
+            << " subgroup_size=" << caps.subgroup_size
+            << " cooperative_matrix_bf16=" << (caps.cooperative_matrix_bf16 ? 1 : 0)
+            << " bf16_c16_shape="
+            << (omarchy::cooperative_matrix_advertises(
+                    caps.cooperative_matrix_shapes,
+                    omarchy::matmul_direct_coopmat_shape_c16(
+                        omarchy::CoopmatType::BFloat16))
+                    ? 1
+                    : 0)
+            << " f16_c16_shape="
+            << (omarchy::cooperative_matrix_advertises(
+                    caps.cooperative_matrix_shapes,
+                    omarchy::matmul_direct_coopmat_shape_c16(
+                        omarchy::CoopmatType::Float16))
+                    ? 1
+                    : 0)
+            << "\n";
+  struct ForceNaxC16 {
+    ForceNaxC16() { setenv("MLX_OMARCHY_MATMUL_NAX_C16", "1", 1); }
+    ~ForceNaxC16() { unsetenv("MLX_OMARCHY_MATMUL_NAX_C16"); }
+  } force;
   for (const Dtype dtype : {bfloat16, float16}) {
     const bool bf16 = dtype == bfloat16;
     const bool advertised = c16_subgroup &&
@@ -8533,14 +8554,12 @@ TEST_CASE("forced 16x16x16 dense matmul is exact on prefill shapes") {
       const std::string label =
           std::string(bf16 ? "bf16" : "f16") + (b_transposed ? " NT" : " NN");
       INFO(label);
-      CHECK_EQ(omarchy::trace::counters().last_dispatched_kernel.load(),
-               static_cast<int64_t>(
-                   bf16 ? (b_transposed
-                               ? omarchy::ComputeKernel::MatmulDirectBF16C16Nt
+      const int64_t want = static_cast<int64_t>(
+          bf16 ? (b_transposed ? omarchy::ComputeKernel::MatmulDirectBF16C16Nt
                                : omarchy::ComputeKernel::MatmulDirectBF16C16Nn)
-                        : (b_transposed
-                               ? omarchy::ComputeKernel::MatmulDirectF16C16Nt
-                               : omarchy::ComputeKernel::MatmulDirectF16C16Nn)));
+               : (b_transposed ? omarchy::ComputeKernel::MatmulDirectF16C16Nt
+                               : omarchy::ComputeKernel::MatmulDirectF16C16Nn));
+      CHECK_EQ(omarchy::trace::counters().last_dispatched_kernel.load(), want);
       std::vector<float> expected(static_cast<size_t>(m) * n);
       for (int r = 0; r < m; ++r) {
         for (int col = 0; col < n; ++col) {
@@ -8553,20 +8572,45 @@ TEST_CASE("forced 16x16x16 dense matmul is exact on prefill shapes") {
       }
       const std::vector<float> rounded = readback_f32(
           stream, astype(array(expected.data(), Shape{m, n}, float32), dtype, stream));
-      const std::vector<float> got = readback_f32(stream, out);
-      size_t differ = 0;
-      double worst = 0.0;
-      for (size_t i = 0; i < got.size(); ++i) {
-        if (got[i] != rounded[i]) {
-          ++differ;
-          worst = std::max(worst, std::abs(static_cast<double>(got[i]) - rounded[i]));
+      auto differ = [&](const array& result, const std::vector<float>& ref) {
+        const std::vector<float> got = readback_f32(stream, result);
+        size_t count = 0;
+        double worst = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+          if (got[i] != ref[i]) {
+            ++count;
+            worst = std::max(worst, std::abs(static_cast<double>(got[i]) - ref[i]));
+          }
+        }
+        MESSAGE(label, ": ", count, " of ", got.size(), " outputs differ, max abs ", worst);
+        return count;
+      };
+      CHECK_EQ(differ(out, rounded), 0u);
+      if (!bf16) {
+        continue;
+      }
+      // bf16 AddMM takes the same build: alpha * (a @ b) + beta * bias, the
+      // bias broadcast over rows. Powers of two keep every value exact
+      // before the one rounding.
+      std::vector<float> bias_h(n);
+      for (int col = 0; col < n; ++col) {
+        bias_h[col] = static_cast<float>(col % 61 - 30) / 64.0f;
+      }
+      array bias = astype(array(bias_h.data(), Shape{n}, float32), dtype, stream);
+      array fused = addmm(bias, a, b, 0.5f, 2.0f, stream);
+      eval(fused);
+      omarchy::get_command_encoder(stream).synchronize();
+      CHECK_EQ(omarchy::trace::counters().last_dispatched_kernel.load(), want);
+      std::vector<float> expected_c(expected.size());
+      for (int r = 0; r < m; ++r) {
+        for (int col = 0; col < n; ++col) {
+          expected_c[r * n + col] = 0.5f * expected[r * n + col] + 2.0f * bias_h[col];
         }
       }
-      MESSAGE(label, ": ", differ, " of ", got.size(), " outputs differ, max abs ", worst);
-      CHECK_EQ(differ, 0u);
+      CHECK_EQ(differ(fused, readback_f32(stream,
+          astype(array(expected_c.data(), Shape{m, n}, float32), dtype, stream))), 0u);
     }
   }
-  unsetenv("MLX_OMARCHY_MATMUL_NAX_C16");
 }
 
 TEST_CASE("gather_qmm_tile_fp handles sorted nvfp4, mxfp4, and mxfp8 prefill accurately") {

@@ -1092,7 +1092,8 @@ void dispatch_matmul(
   // requiredSubgroupSize 32 pin for a 128-lane workgroup, and
   // create_pipeline pins it. Each dtype needs its exact operand shape
   // advertised; the bf16 arm additionally requires the bf16 extension
-  // gate (cooperative_matrix_bf16).
+  // gate (cooperative_matrix_bf16). Only the bf16 build adds AddMM's
+  // beta * C (in its rounding drain), so f16 AddMM keeps matmul.comp.
   const bool c16_subgroup = caps.subgroup_size == 32u ||
       caps.subgroup_size_32_admitted_max_wg >= 128u;
   bool direct16_shape = direct_dtype == float16 &&
@@ -1108,7 +1109,7 @@ void dispatch_matmul(
             omarchy::CoopmatType::BFloat16));
   }
 #endif
-  const bool direct16_legal = !sdpa && !use_c &&
+  const bool direct16_legal = !sdpa && (!use_c || direct_dtype == bfloat16) &&
       causal.second == CausalSkip::None && !coopmat_disabled &&
       c16_subgroup && params.matrix_m >= 32u && params.matrix_n >= 32u &&
       params.matrix_k > 0u && (params.matrix_k % 16u) == 0u &&
