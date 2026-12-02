@@ -4623,6 +4623,121 @@ class TestHistogramFamily(unittest.TestCase):
         hold("to_dense", xf)
         hold("alias_copy", xf)
 
+    def test_grid_sampler_parity(self):
+        """PT-AL-au: grid_sampler 2d/3d fwd+bwd across mode/pad/align,
+        incl. OOB folds, and the _add_relu/_chunk_cat spellings."""
+        import mlx.core as mx
+        import torch
+        from mlx.omarchy_torch import ATEN_TABLE
+        torch.manual_seed(0)
+        np = __import__("numpy")
+        aten = torch.ops.aten
+
+        x2 = torch.randn(2, 3, 5, 7)
+        g2 = torch.rand(2, 4, 6, 2) * 2 - 1
+        g2[0, 0, 0] = torch.tensor([3.0, -2.0])   # exercises the fold
+        g2[0, 1, 1] = torch.tensor([-1.02, 1.0])  # rim-adjacent reflection
+        x3 = torch.randn(2, 3, 4, 5, 6)
+        g3 = torch.rand(2, 3, 4, 5, 3) * 2 - 1
+        g3[0, 0, 0, 0] = torch.tensor([2.5, -3.0, 1.8])
+
+        for nd, x, grid in ((2, x2, g2), (3, x3, g3)):
+            fwd = getattr(aten, f"grid_sampler_{nd}d")
+            bwd = getattr(aten, f"grid_sampler_{nd}d_backward")
+            modes = (0, 1) if nd == 3 else (0, 1, 2)
+            for m in modes:
+                for p in (0, 1, 2):
+                    for al in (False, True):
+                        ref = fwd(x, grid, m, p, al)
+                        got = ATEN_TABLE[f"grid_sampler_{nd}d"](
+                            mx.array(x.numpy()), mx.array(grid.numpy()),
+                            m, p, al)
+                        self.assertTrue(torch.allclose(
+                            torch.from_numpy(np.array(got)), ref, atol=2e-5),
+                            (nd, m, p, al))
+                        go = torch.randn_like(ref)
+                        rg, rr = bwd(go, x, grid, m, p, al, [True, True])
+                        gi, gg = ATEN_TABLE[f"grid_sampler_{nd}d_backward"](
+                            mx.array(go.numpy()), mx.array(x.numpy()),
+                            mx.array(grid.numpy()), m, p, al, [True, True])
+                        tol = 4e-5 if m == 2 else 3e-4
+                        self.assertTrue(torch.allclose(
+                            torch.from_numpy(np.array(gi)), rg, atol=tol))
+                        self.assertTrue(torch.allclose(
+                            torch.from_numpy(np.array(gg)), rr, atol=tol))
+        # output_mask: mask[0]=False drops grad_input (aten returns None)
+        go = torch.randn(2, 3, 4, 6)
+        refb = aten.grid_sampler_2d_backward(go, x2, g2, 0, 0, False,
+                                             [False, True])
+        gi, gg = ATEN_TABLE["grid_sampler_2d_backward"](
+            mx.array(go.numpy()), mx.array(x2.numpy()),
+            mx.array(g2.numpy()), 0, 0, False, [False, True])
+        self.assertIsNone(gi)
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(gg)), refb[1], atol=3e-4))
+
+        a = torch.randn(3, 4)
+        b = torch.randn(3, 4)
+        for name, op in (("_add_relu", aten._add_relu),
+                         ("_add_relu_", aten._add_relu_)):
+            ref = op(a.clone(), b.clone(), alpha=2.0)
+            got = ATEN_TABLE[name](mx.array(a.numpy()), mx.array(b.numpy()),
+                                   2.0)
+            self.assertTrue(torch.allclose(
+                torch.from_numpy(np.array(got)), ref, atol=1e-6))
+
+        # wEJ: zero-pad gathers the clamped edge value x zero weight, so a
+        # NaN edge leaks through OOB taps (aten skips the tap -> 0.0).
+        xn = x2.clone()
+        xn[..., 0] = float("nan")
+        goob = torch.full((2, 2, 2, 2), 3.0)
+        ref = aten.grid_sampler_2d(xn, goob, 0, 0, False)
+        got = ATEN_TABLE["grid_sampler_2d"](
+            mx.array(xn.numpy()), mx.array(goob.numpy()), 0, 0, False)
+        self.assertTrue(torch.equal(
+            torch.from_numpy(np.array(got)), ref))
+        self.assertTrue(bool(torch.eq(ref, 0.0).all()))
+        go = torch.randn(2, 3, 2, 2)
+        rg, rr = aten.grid_sampler_2d_backward(
+            go, xn, goob, 0, 0, False, [True, True])
+        gi, gg = ATEN_TABLE["grid_sampler_2d_backward"](
+            mx.array(go.numpy()), mx.array(xn.numpy()),
+            mx.array(goob.numpy()), 0, 0, False, [True, True])
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(gi)), rg, atol=1e-6))
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(gg)), rr, atol=1e-6))
+        self.assertFalse(bool(np.isnan(np.array(gg)).any()))
+
+        # wEJ: _add_relu_ rebinds its operand; a graph reading the operand
+        # after the call sees the mutated value.
+        from mlx.omarchy_torch import make_compiled_executor
+
+        class _AR(torch.nn.Module):
+            def forward(self, a, b, c):
+                torch.ops.aten._add_relu_(a, b, alpha=2.0)
+                return (a + c,)
+
+        aa = torch.randn(3, 4)
+        bb = torch.rand(3, 4)
+        cc = torch.randn(3, 4)
+        gm = torch.fx.symbolic_trace(_AR())
+        ref = _AR()(aa.clone(), bb.clone(), cc.clone())[0]
+        run = make_compiled_executor(gm)
+        got = run(aa.clone(), bb.clone(), cc.clone())[0]
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5))
+
+        for ts, dim, nc in (
+            ([torch.randn(4, 6), torch.randn(3, 6)], 0, 2),
+            ([torch.randn(4, 6), torch.randn(4, 9)], 1, 2),
+            ([torch.randn(2, 4, 6), torch.randn(2, 4, 10)], 2, 3),
+        ):
+            ref = aten._chunk_cat(ts, dim, nc)
+            got = ATEN_TABLE["_chunk_cat"](
+                [mx.array(t.numpy()) for t in ts], dim, nc)
+            got = torch.from_numpy(np.array(got))
+            self.assertEqual(tuple(got.shape), tuple(ref.shape))
+            self.assertTrue(torch.equal(got, ref))
 
 class TestBatchNormGroupNormFamily(unittest.TestCase):
     """PT-AL-at: batch/group-norm backward and the internal BN spellings.
