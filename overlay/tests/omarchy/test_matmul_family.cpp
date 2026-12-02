@@ -8316,14 +8316,14 @@ TEST_CASE("gather_qmm sorted-expert tile route matches the f32 reference and the
   }
 }
 
-TEST_CASE("gather_qmm_tile_fp_default_part gates off G13 and enables G17/G18") {
+TEST_CASE("gather_qmm_tile_fp_default_part gates to G17C only") {
   unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
   CHECK_FALSE(omarchy::gather_qmm_tile_fp_default_part("Apple M1 Max (G13C C0)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_fp_default_part("Apple M1 (G13G B1)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_fp_default_part("Apple M2 Max (G14C C0)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_fp_default_part("Apple M5 (G18G A0)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_fp_default_part("llvmpipe (LLVM 19.1.7, 128 bits)"));
   CHECK(omarchy::gather_qmm_tile_fp_default_part("Apple M5 Max (G17C B1)"));
-  CHECK(omarchy::gather_qmm_tile_fp_default_part("Apple M5 (G18G A0)"));
   setenv("MLX_OMARCHY_GATHER_QMM_TILE", "1", 1);
   CHECK(omarchy::gather_qmm_tile_fp_default_part("Apple M1 Max (G13C C0)"));
   setenv("MLX_OMARCHY_GATHER_QMM_TILE", "0", 1);
@@ -8394,7 +8394,11 @@ TEST_CASE("gather_qmm_tile_fp handles sorted nvfp4, mxfp4, and mxfp8 prefill acc
     }
 
     auto run_gather = [&](const char* tile_flag) {
-      setenv("MLX_OMARCHY_GATHER_QMM_TILE", tile_flag, 1);
+      if (tile_flag) {
+        setenv("MLX_OMARCHY_GATHER_QMM_TILE", tile_flag, 1);
+      } else {
+        unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
+      }
       array out = gather_qmm(
           x,
           parts[0],
@@ -8415,6 +8419,7 @@ TEST_CASE("gather_qmm_tile_fp handles sorted nvfp4, mxfp4, and mxfp8 prefill acc
     };
     auto tiled = run_gather("1");
     auto per_row = run_gather("0");
+    auto default_run = run_gather(nullptr);
     unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
 
     const int64_t tile_kernel = static_cast<int64_t>(
@@ -8426,6 +8431,10 @@ TEST_CASE("gather_qmm_tile_fp handles sorted nvfp4, mxfp4, and mxfp8 prefill acc
     } else {
       CHECK(tiled.second != tile_kernel);
     }
+    const bool expect_default_tile =
+        omarchy::gather_qmm_tile_fp_default_part(caps.device_name) &&
+        rows >= 64 && rows >= 24 * experts;
+    CHECK_EQ(default_run.second == tile_kernel, expect_default_tile);
 
     double num = 0.0, den = 0.0;
     for (size_t i = 0; i < tiled.first.size(); ++i) {

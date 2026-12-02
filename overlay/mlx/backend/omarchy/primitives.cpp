@@ -4181,12 +4181,13 @@ void dispatch_gather_qmm(
   // nvfp4 (bits=4, group=16, optional out_global_scale), mxfp4 (bits=4, group=32),
   // mxfp8 (bits=8, group=32). Dequantizes a 64x64 weight tile once per sorted
   // expert run across up to 32 rows with zero staging copies, eliminating 15x+
-  // weight re-reads during long MoE prefill on Apple M5+ (G17/G18) where it
+  // weight re-reads during long MoE prefill on Apple M5 Max (G17C) where it
   // measured +45.8% at ~48 rows/expert (long512). Gated off by default on G13
-  // (where #1473 measured -35% on code_250 and -2.5% on long512 vs
-  // GatherQmmFpWord*) and below 24 rows/expert on default runs (so code_250 at
-  // 15.6 rows/expert and decode/verify stay on GatherQmmFpWord*).
-  // MLX_OMARCHY_GATHER_QMM_TILE=1 forces it on at >= 4 rows/expert for tests.
+  // and all non-G17C parts (where #1473 measured -35% on code_250 and -2.5%
+  // on long512 vs GatherQmmFpWord*) and below 24 rows/expert on default runs
+  // (so code_250 at 15.6 rows/expert and decode/verify stay on
+  // GatherQmmFpWord*). MLX_OMARCHY_GATHER_QMM_TILE=1 forces it on at
+  // >= 4 rows/expert for tests.
   const bool tile_fp_forced =
       tile_env != nullptr && tile_env[0] != '\0' && tile_env[0] != '0';
   const size_t tile_fp_min_per_expert = tile_fp_forced ? 4u : 24u;
