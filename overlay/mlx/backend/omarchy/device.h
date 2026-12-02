@@ -1577,6 +1577,19 @@ inline bool gather_qmm_sub_default_part(const std::string& device_name) {
 inline bool gather_qmm_sub_fp_default_part(const std::string& device_name) {
   return gather_qmm_sub_default_part(device_name);
 }
+// Direct tiled sorted-expert FP prefill route (gather_qmm_tile_fp.comp):
+// measured +45.8% on Apple M5 Max (G17C, long512 prefill, index_count=6216)
+// and -35% on Apple M1 Max (G13C, code_250 prefill, #1473) / -2.5% on G13C
+// long512 because the 25.2 KB scalar tile under-occupies G13 relative to
+// GatherQmmFpWord*. Default on only on Apple G17/G18 (M5+) so G13 and other
+// parts keep GatherQmmFpWord*. MLX_OMARCHY_GATHER_QMM_TILE=1/0 overrides. Pure.
+inline bool gather_qmm_tile_fp_default_part(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_TILE")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G17") != std::string::npos ||
+      device_name.find("G18") != std::string::npos;
+}
 // Row rule of the two-pass route: the dequantize pass costs one weight read and one bf16 write per call, which enough rows amortize.
 // G16S, milliseconds per call, single-kernel against two-pass (best of three runs of six calls):
 //   N x K 4096x4096: 256 rows 1.76 against 3.03, 512 rows 3.34 against 3.06, 2048 rows 12.65 against 10.66

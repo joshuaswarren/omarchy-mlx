@@ -8316,6 +8316,21 @@ TEST_CASE("gather_qmm sorted-expert tile route matches the f32 reference and the
   }
 }
 
+TEST_CASE("gather_qmm_tile_fp_default_part gates off G13 and enables G17/G18") {
+  unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
+  CHECK_FALSE(omarchy::gather_qmm_tile_fp_default_part("Apple M1 Max (G13C C0)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_fp_default_part("Apple M1 (G13G B1)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_fp_default_part("Apple M2 Max (G14C C0)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_fp_default_part("llvmpipe (LLVM 19.1.7, 128 bits)"));
+  CHECK(omarchy::gather_qmm_tile_fp_default_part("Apple M5 Max (G17C B1)"));
+  CHECK(omarchy::gather_qmm_tile_fp_default_part("Apple M5 (G18G A0)"));
+  setenv("MLX_OMARCHY_GATHER_QMM_TILE", "1", 1);
+  CHECK(omarchy::gather_qmm_tile_fp_default_part("Apple M1 Max (G13C C0)"));
+  setenv("MLX_OMARCHY_GATHER_QMM_TILE", "0", 1);
+  CHECK_FALSE(omarchy::gather_qmm_tile_fp_default_part("Apple M5 Max (G17C B1)"));
+  unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
+}
+
 TEST_CASE("gather_qmm_tile_fp handles sorted nvfp4, mxfp4, and mxfp8 prefill accurately") {
   if (!compute_available()) {
     return;
