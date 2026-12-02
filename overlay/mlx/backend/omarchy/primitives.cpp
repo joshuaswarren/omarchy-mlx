@@ -5949,15 +5949,12 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto pad_lo_axis = [&](int axis) {
     return axis_or_one(padding_lo_, axis);
   };
-  // MLX_OMARCHY_CONV_DIRECT_MM=1 gates the faster conv routes in this
-  // function: the unit-window implicit GEMM rides the cooperative-matrix
-  // direct matmul kernel dispatch_matmul picks for the identical
-  // A @ B^T shape (instead of the 16x16 one-output-per-thread tile), and
-  // symmetric-pad depthwise 1-D convs run the straight-line ConvDw1d
-  // kernel over a zero-padded copy. Flag-unset paths are byte-identical
-  // (VS-3).
-  static const bool conv_direct_mm =
-      omarchy::env_flag("MLX_OMARCHY_CONV_DIRECT_MM");
+  // The faster conv routes in this function: the unit-window implicit
+  // GEMM rides the cooperative-matrix direct matmul kernel
+  // dispatch_matmul picks for the identical A @ B^T shape (instead of
+  // the 16x16 one-output-per-thread tile), and symmetric-pad depthwise
+  // 1-D convs run the straight-line ConvDw1d kernel over a zero-padded
+  // copy. Routes engage wherever their capability checks pass.
   bool unit_window = !flip_ && groups_ == 1;
   for (int axis = 0; axis < spatial; ++axis) {
     if (kern_ext[axis] != 1 || in_ext[axis] != out.shape(1 + axis) ||
@@ -5999,57 +5996,55 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
         omarchy::ComputeKernel::MatmulBF16);
     uint32_t gemm_tile_n = 16u;
     uint32_t gemm_tile_m = 16u;
-    if (conv_direct_mm) {
-      static const bool coopmat_disabled =
-          omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT");
-      const auto& caps = encoder.device().capabilities();
-      const bool direct_aligned =
-          ((gemm.lhs_offset | gemm.rhs_offset | gemm.output_offset |
-            gemm.lhs_gap | gemm.rhs_gap) &
-           1u) == 0u;
-      const Dtype direct_dtype = out.dtype() == float16
-          ? float16
-          : out.dtype() == bfloat16 ? bfloat16 : float32;
-      const bool direct_shape = direct_dtype == float16
-          ? caps.cooperative_matrix_f16_8
-          : direct_dtype == bfloat16 ? caps.cooperative_matrix_bf16_8
-                                     : true;
-      const bool direct = caps.cooperative_matrix_f32_8 &&
-          caps.subgroup_size == 32u && !coopmat_disabled &&
-          matrix_m >= 32u && matrix_n >= 32u &&
-          (matrix_k % 8u) == 0u && (matrix_n & 1u) == 0u &&
-          direct_aligned && direct_shape;
-      if (direct) {
-        const omarchy::ComputeKernel pick =
-            direct_dtype == float16 ? omarchy::ComputeKernel::MatmulDirectF16Nt
-            : direct_dtype == bfloat16
-                ? omarchy::ComputeKernel::MatmulDirectBF16Nt
-                : omarchy::ComputeKernel::MatmulDirectF32Nt;
-        const omarchy::DirectMatmulRoute route =
-            omarchy::select_direct_matmul_route(
-                omarchy::kDirectMatmulRows,
-                caps.device_name,
-                direct_dtype,
-                false,
-                true,
-                matrix_m,
-                matrix_n,
-                {pick, 64u});
-        gemm_kernel = route.kernel;
-        gemm_tile_n = route.tile_n;
-        gemm_tile_m = 64u;
-        omarchy::capsim::require_backed(
-            encoder.device(),
-            caps,
-            direct,
-            "Convolution MatmulDirect",
-            direct_dtype == float16
-                ? "cooperative_matrix_fp32_8x8x8+cooperative_matrix_fp16_8x8x8"
-            : direct_dtype == bfloat16
-                ? "cooperative_matrix_fp32_8x8x8+cooperative_matrix_bf16_8x8x8"
-                : "cooperative_matrix_fp32_8x8x8",
-            encoder.device().hardware_capabilities().cooperative_matrix_f32_8);
-      }
+    static const bool coopmat_disabled =
+        omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT");
+    const auto& caps = encoder.device().capabilities();
+    const bool direct_aligned =
+        ((gemm.lhs_offset | gemm.rhs_offset | gemm.output_offset |
+          gemm.lhs_gap | gemm.rhs_gap) &
+         1u) == 0u;
+    const Dtype direct_dtype = out.dtype() == float16
+        ? float16
+        : out.dtype() == bfloat16 ? bfloat16 : float32;
+    const bool direct_shape = direct_dtype == float16
+        ? caps.cooperative_matrix_f16_8
+        : direct_dtype == bfloat16 ? caps.cooperative_matrix_bf16_8
+                                   : true;
+    const bool direct = caps.cooperative_matrix_f32_8 &&
+        caps.subgroup_size == 32u && !coopmat_disabled &&
+        matrix_m >= 32u && matrix_n >= 32u &&
+        (matrix_k % 8u) == 0u && (matrix_n & 1u) == 0u &&
+        direct_aligned && direct_shape;
+    if (direct) {
+      const omarchy::ComputeKernel pick =
+          direct_dtype == float16 ? omarchy::ComputeKernel::MatmulDirectF16Nt
+          : direct_dtype == bfloat16
+              ? omarchy::ComputeKernel::MatmulDirectBF16Nt
+              : omarchy::ComputeKernel::MatmulDirectF32Nt;
+      const omarchy::DirectMatmulRoute route =
+          omarchy::select_direct_matmul_route(
+              omarchy::kDirectMatmulRows,
+              caps.device_name,
+              direct_dtype,
+              false,
+              true,
+              matrix_m,
+              matrix_n,
+              {pick, 64u});
+      gemm_kernel = route.kernel;
+      gemm_tile_n = route.tile_n;
+      gemm_tile_m = 64u;
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          caps,
+          direct,
+          "Convolution MatmulDirect",
+          direct_dtype == float16
+              ? "cooperative_matrix_fp32_8x8x8+cooperative_matrix_fp16_8x8x8"
+          : direct_dtype == bfloat16
+              ? "cooperative_matrix_fp32_8x8x8+cooperative_matrix_bf16_8x8x8"
+              : "cooperative_matrix_fp32_8x8x8",
+          encoder.device().hardware_capabilities().cooperative_matrix_f32_8);
     }
     encoder.dispatch_compute(
         gemm_kernel,
@@ -6103,7 +6098,7 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
   // per-tap bound check would cost the straight-line win this route
   // exists for. Batch 1, contiguous input only; flagged with the
   // unit-window direct-GEMM route above (VS-3).
-  if (conv_direct_mm && spatial == 1 && groups_ == in_channels &&
+  if (spatial == 1 && groups_ == in_channels &&
       out_channels == in_channels && in_channels_per_group == 1 &&
       !flip_ && batch == 1 && x.flags().row_contiguous &&
       axis_or_one(kernel_strides_, 0) == 1u && pad_lo_axis(0) > 0u &&
@@ -6161,9 +6156,8 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
   // taps skipped by bounds guards — the same +0.0 terms conv.comp's
   // guards add, so the stored bits are identical. The shader indexes x
   // channels-last linearly, so this is contiguous input only (the same
-  // gate the padded dw1d route carries). Flagged with the unit-window
-  // direct-GEMM route above (VS-3 residual).
-  if (conv_direct_mm && spatial == 2 && groups_ == in_channels &&
+  // gate the padded dw1d route carries) (VS-3 residual).
+  if (spatial == 2 && groups_ == in_channels &&
       out_channels == in_channels && in_channels_per_group == 1 &&
       !flip_ && x.flags().row_contiguous &&
       axis_or_one(input_dilation_, 0) == 1u &&
@@ -6447,7 +6441,7 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
         omarchy::ComputeKernel::MatmulBF16);
     uint32_t gemm_tile_n = 16u;
     uint32_t gemm_tile_m = 16u;
-    // Flag-on (VS-3 residual): run the im2col GEMM on the direct Nt
+    // VS-3 residual: run the im2col GEMM on the direct Nt
     // kernel. When kernel_products is not a multiple of 8 (Parakeet
     // frontend 3x3, K=9), gather stays compact and a strided copy into a
     // zero-filled padded buffer adds the extra K columns as +0.0 terms —
@@ -6462,7 +6456,7 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
         ? float16
         : out.dtype() == bfloat16 ? bfloat16 : float32;
     const bool im2col_direct =
-        conv_direct_mm && caps.cooperative_matrix_f32_8 &&
+        caps.cooperative_matrix_f32_8 &&
         caps.subgroup_size == 32u && !coopmat_disabled &&
         out_cols >= 32u && (out_cols & 1u) == 0u &&
         (im2col_dtype == float32 ||
