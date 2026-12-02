@@ -700,6 +700,11 @@ def _ane_firmware(redactor, max_files=32, roots=None):
     return out
 
 
+# The ANE driver registers as `ane` on the M1 family and as `ane_t6021` on the M2 family
+# (omarchy-ane's per-chip module; install.sh's ANE smoke and runtime_worker_gate.h use the same pair).
+ANE_MODULES = ("ane", "ane_t6021")
+
+
 def _ane_port_runtime(redactor):
     """Live runtime facts about the ane driver, redacted and bounded."""
     out = {"iomem": None, "module_version": None, "srcversion": None,
@@ -713,10 +718,12 @@ def _ane_port_runtime(redactor):
         out["iomem"] = lines[:32] or None
     except OSError:
         pass
+    module = next((m for m in ANE_MODULES if os.path.isdir(os.path.join("/sys/module", m))),
+                  ANE_MODULES[0])
     for key, name in (("module_version", "version"),
                       ("srcversion", "srcversion")):
         try:
-            with open(os.path.join("/sys/module/ane", name),
+            with open(os.path.join("/sys/module", module, name),
                       "r", encoding="utf-8") as fh:
                 out[key] = redactor.apply(fh.read().strip()[:128]) or None
         except OSError:
@@ -724,7 +731,7 @@ def _ane_port_runtime(redactor):
     try:
         with open("/proc/modules", "r", encoding="utf-8") as fh:
             for line in fh:
-                if line.startswith("ane "):
+                if line.split(" ", 1)[0] in ANE_MODULES:
                     out["loaded"] = redactor.apply(line.strip()[:256])
                     break
     except OSError:

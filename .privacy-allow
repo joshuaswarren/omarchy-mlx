@@ -46,3 +46,4 @@ da3f776b216484243e4e414a9f3129813e890c10  scripts/test_collect_macos.py
 d9b398650f9df98c879bc791bed41b97d1f929c4  scripts/test_collect.py
 aa716085e79073421be972255f52ab88c13fdf32  scripts/check-wheel-pins.py
 64bfd0871db9a35979fdf79aa88cbfbc716d364d  tests/test_wheel_pins.py
+cf4e53b568b266128cbc10b1953d77a3e739b10d  scripts/test_collect.py

@@ -648,9 +648,6 @@ AneSealedFile sealed_file_at(int directory_fd, const std::string& name) {
   return AneSealedFile(snapshot.release(), digest);
 }
 
-// Defined below with the digest cache disk helpers; DigestCacheKey uses it.
-std::string driver_identity();
-
 struct DigestCacheKey {
   std::string path;
   uint64_t dev;

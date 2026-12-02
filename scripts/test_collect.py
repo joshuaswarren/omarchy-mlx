@@ -2836,6 +2836,22 @@ class OmarchyAneBlockTests(unittest.TestCase):
         self.assertEqual(out["module"]["name"], "ane_t6021")
         self.assertEqual(out["modules"], ["ane", "ane_t6021"])
 
+    def test_port_runtime_reads_the_m2_ane_t6021_module(self):
+        files = {"/sys/module/ane_t6021/version": "8b01093\n",
+                 "/proc/modules": "drm 1 0 - Live 0x0\nane_t6021 98304 0 - Live 0x0\n"}
+
+        def fake_open(path, *_args, **_kwargs):
+            if path in files:
+                return io.StringIO(files[path])
+            raise OSError(path)
+        with patch.object(cq.os.path, "isdir", side_effect=lambda p: p == "/sys/module/ane_t6021"), \
+                patch("builtins.open", side_effect=fake_open), \
+                patch.object(cq, "run_tool", return_value={"exit_code": 1, "stdout": ""}), \
+                patch.object(cq, "_ane_firmware", return_value={}):
+            out = cq._ane_port_runtime(cc.Redactor())
+        self.assertEqual(out["module_version"], "8b01093")
+        self.assertEqual(out["loaded"], "ane_t6021 98304 0 - Live 0x0")
+
     def test_untested_chip_prints_exact_owner_steps(self):
         with patch.object(cd, "_kernel_ships_ane_driver", return_value=False), \
                 patch.object(cd, "_ane_dtbs_source", return_value="overlay"):
