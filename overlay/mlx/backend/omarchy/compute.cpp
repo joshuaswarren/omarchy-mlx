@@ -586,6 +586,14 @@
 #include "int8_matmul_f32fma.h"
 #include "int8_matmul_f32coop.h"
 #include "int8_swiglu_epilogue.h"
+#include "quantize_int8_act_f32.h"
+#include "quantize_int8_act_f16.h"
+#include "quantize_int8_act_bf16.h"
+#include "int8_matmul_f32coop_direct.h"
+#include "gather_int8_matmul_f32coop.h"
+#include "gather_int8_matmul_tile.h"
+#include "int8_matmul_s8coop16.h"
+#include "gather_int8_matmul_s8coop16.h"
 #include "matmul_f32_coopmat_bf16.h"
 #include "qmm_tile_f32.h"
 #include "dequant_f32.h"
@@ -770,6 +778,7 @@
 #include "inkling_rms_norm_cast_sg32_bf16.h"
 #include "gather_qmm_tile_fp_f16.h"
 #include "gather_qmm_tile_fp_bf16.h"
+#include "inkling_moe_router_topk_sg32_f32.h"
 #include "qmm_vec6_c4r1_f16.h"
 #include "qmm_vec6_c1r8_f16.h"
 #include "qmm_vec6_c4r1_bf16.h"
@@ -2675,6 +2684,24 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_tile_fp_f16, gather_qmm_tile_fp_f16_size};
     case ComputeKernel::GatherQmmTileFpBF16:
       return {gather_qmm_tile_fp_bf16, gather_qmm_tile_fp_bf16_size};
+    case ComputeKernel::InklingMoeRouterTopKSg32F32:
+      return {inkling_moe_router_topk_sg32_f32, inkling_moe_router_topk_sg32_f32_size};
+    case ComputeKernel::QuantizeInt8ActF32Op:
+      return {quantize_int8_act_f32, quantize_int8_act_f32_size};
+    case ComputeKernel::QuantizeInt8ActF16Op:
+      return {quantize_int8_act_f16, quantize_int8_act_f16_size};
+    case ComputeKernel::QuantizeInt8ActBF16Op:
+      return {quantize_int8_act_bf16, quantize_int8_act_bf16_size};
+    case ComputeKernel::Int8MatmulF32CoopDirectOp:
+      return {int8_matmul_f32coop_direct, int8_matmul_f32coop_direct_size};
+    case ComputeKernel::GatherInt8MatmulF32CoopOp:
+      return {gather_int8_matmul_f32coop, gather_int8_matmul_f32coop_size};
+    case ComputeKernel::GatherInt8MatmulTileOp:
+      return {gather_int8_matmul_tile, gather_int8_matmul_tile_size};
+    case ComputeKernel::Int8MatmulS8Coop16Op:
+      return {int8_matmul_s8coop16, int8_matmul_s8coop16_size};
+    case ComputeKernel::GatherInt8MatmulS8Coop16Op:
+      return {gather_int8_matmul_s8coop16, gather_int8_matmul_s8coop16_size};
     case ComputeKernel::QmmVec6C4R1F16:
       return {qmm_vec6_c4r1_f16, qmm_vec6_c4r1_f16_size};
     case ComputeKernel::QmmVec6C1R8F16:
@@ -3084,6 +3111,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::MatmulVecMultiBF16:
     case ComputeKernel::SdpaDecodeNativeTwoPassP1F16:
     case ComputeKernel::SdpaDecodeNativeTwoPassP1F16Hd128:
+    case ComputeKernel::InklingMoeRouterTopKSg32F32:
       return 32u;
 
     // 64-lane workgroup (qmm_coopmat16_bf16.comp).
@@ -3196,6 +3224,10 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::FastRmsNormAppleBF16WG128:
     case ComputeKernel::InklingL2ClipSg32BF16:
     case ComputeKernel::InklingMoeRouterScoresSg32F32:
+    case ComputeKernel::Int8MatmulF32CoopDirectOp:
+    case ComputeKernel::GatherInt8MatmulF32CoopOp:
+    case ComputeKernel::Int8MatmulS8Coop16Op:
+    case ComputeKernel::GatherInt8MatmulS8Coop16Op:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and

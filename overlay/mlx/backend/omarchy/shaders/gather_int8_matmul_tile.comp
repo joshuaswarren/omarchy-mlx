@@ -1,0 +1,212 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Portable exact-int32 tiled expert-grouped symmetric-int8 matmul
+// (fast::GatherInt8Matmul fallback for Lavapipe / non-coopmat / odd K).
+// 128 threads, 32x64 output tile (4x4 per thread), contiguous expert runs,
+// bit-identical to gather_int8_matmul_f32coop.comp.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InX {
+  uint words[];
+} in_x;
+layout(set = 0, binding = 1, std430) readonly buffer InXS {
+  float values[];
+} in_xs;
+layout(set = 0, binding = 2, std430) readonly buffer InW {
+  uint words[];
+} in_w;
+layout(set = 0, binding = 3, std430) readonly buffer InWS {
+  float values[];
+} in_ws;
+layout(set = 0, binding = 4, std430) readonly buffer RhsIdx {
+  uint values[];
+} rhs_idx;
+layout(set = 0, binding = 5, std430) writeonly buffer OutBF16 {
+  uint16_t values[];
+} out_bf16;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+const uint TM = 32u;
+const uint TN = 64u;
+const uint TK4 = 8u;         // 32 int8 elements = 8 uint32 words
+const uint S_STRIDE = TK4 + 1u;
+
+shared uint As[TM * S_STRIDE];
+shared uint Bs[TN * S_STRIDE];
+shared uint TileRhs[TM];
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+int dot4_i8(uint a, uint b) {
+  int ai = int(a);
+  int bi = int(b);
+  return bitfieldExtract(ai, 0, 8) * bitfieldExtract(bi, 0, 8) +
+         bitfieldExtract(ai, 8, 8) * bitfieldExtract(bi, 8, 8) +
+         bitfieldExtract(ai, 16, 8) * bitfieldExtract(bi, 16, 8) +
+         bitfieldExtract(ai, 24, 8) * bitfieldExtract(bi, 24, 8);
+}
+
+void main() {
+  const uint rows = params.matrix_m;
+  const uint n = params.matrix_n;
+  const uint k_total = params.matrix_k;
+  const uint k4_total = k_total >> 2u;
+  const uint group = params.reduce_size;
+  const uint group4 = group >> 2u;
+  const uint groups = k_total / group;
+
+  const uint tid = gl_LocalInvocationID.x;
+  const uint tr = tid >> 4u;  // 0..7 (4 rows each -> 32)
+  const uint tc = tid & 15u;  // 0..15 (4 cols each -> 64)
+
+  const uint x_word_base = params.lhs_offset >> 2u;
+  const uint w_word_base = params.rhs_offset >> 2u;
+  const uint xs_base = params.shape[0];
+  const uint ws_base = params.shape[1];
+  const uint idx_base = params.shape[2];
+  const uint expert_w_words = params.shape[3];
+
+  const uint n_tiles = (n + TN - 1u) / TN;
+  const uint m_tiles = (rows + TM - 1u) / TM;
+
+  for (uint ty = gl_WorkGroupID.y; ty < m_tiles; ty += gl_NumWorkGroups.y) {
+    const uint wg_row = ty * TM;
+    const uint tile_rows = min(TM, rows - wg_row);
+    if (tid < tile_rows) {
+      TileRhs[tid] = rhs_idx.values[idx_base + wg_row + tid];
+    }
+    barrier();
+
+    for (uint tx = gl_WorkGroupID.x; tx < n_tiles; tx += gl_NumWorkGroups.x) {
+      const uint wg_col = tx * TN;
+
+      uint run_start = 0u;
+      while (run_start < tile_rows) {
+        const uint expert = TileRhs[run_start];
+        uint run_end = run_start + 1u;
+        while (run_end < tile_rows && TileRhs[run_end] == expert) {
+          run_end++;
+        }
+
+        const uint exp_w_base = w_word_base + expert * expert_w_words;
+        const uint exp_ws_base = ws_base + expert * n;
+
+        float total[4][4];
+        for (uint r = 0u; r < 4u; ++r) {
+          for (uint c = 0u; c < 4u; ++c) {
+            total[r][c] = 0.0f;
+          }
+        }
+
+        for (uint g = 0u; g < groups; ++g) {
+          int acc[4][4];
+          for (uint r = 0u; r < 4u; ++r) {
+            for (uint c = 0u; c < 4u; ++c) {
+              acc[r][c] = 0;
+            }
+          }
+
+          const uint g4_base = g * group4;
+          const uint g4_end = g4_base + group4;
+          for (uint kb4 = g4_base; kb4 < g4_end; kb4 += TK4) {
+            const uint chunk4 = min(TK4, g4_end - kb4);
+            for (uint idx = tid; idx < TM * TK4; idx += 128u) {
+              uint r = idx / TK4;
+              uint k4 = idx - r * TK4;
+              bool in_run = (r >= run_start && r < run_end && k4 < chunk4);
+              uint gm = wg_row + r;
+              As[r * S_STRIDE + k4] = in_run ? in_x.words[x_word_base + gm * k4_total + kb4 + k4] : 0u;
+            }
+            for (uint idx = tid; idx < TN * TK4; idx += 128u) {
+              uint c = idx / TK4;
+              uint k4 = idx - c * TK4;
+              uint gn = wg_col + c;
+              Bs[c * S_STRIDE + k4] = (gn < n && k4 < chunk4) ? in_w.words[exp_w_base + gn * k4_total + kb4 + k4] : 0u;
+            }
+            barrier();
+
+            for (uint k4 = 0u; k4 < chunk4; ++k4) {
+              uint av[4];
+              for (uint r = 0u; r < 4u; ++r) {
+                av[r] = As[(tr * 4u + r) * S_STRIDE + k4];
+              }
+              uint bv[4];
+              for (uint c = 0u; c < 4u; ++c) {
+                bv[c] = Bs[(tc * 4u + c) * S_STRIDE + k4];
+              }
+              for (uint r = 0u; r < 4u; ++r) {
+                for (uint c = 0u; c < 4u; ++c) {
+                  acc[r][c] += dot4_i8(av[r], bv[c]);
+                }
+              }
+            }
+            barrier();
+          }
+
+          for (uint r = 0u; r < 4u; ++r) {
+            uint lr = tr * 4u + r;
+            if (lr >= run_start && lr < run_end) {
+              float xs = in_xs.values[xs_base + (wg_row + lr) * groups + g];
+              for (uint c = 0u; c < 4u; ++c) {
+                total[r][c] += float(acc[r][c]) * xs;
+              }
+            }
+          }
+        }
+
+        for (uint r = 0u; r < 4u; ++r) {
+          uint lr = tr * 4u + r;
+          if (lr >= run_start && lr < run_end) {
+            uint gm = wg_row + lr;
+            for (uint c = 0u; c < 4u; ++c) {
+              uint gn = wg_col + tc * 4u + c;
+              if (gn < n) {
+                float y = total[r][c] * in_ws.values[exp_ws_base + gn];
+                out_bf16.values[params.output_offset + gm * n + gn] = bf16_store(y);
+              }
+            }
+          }
+        }
+        barrier();
+
+        run_start = run_end;
+      }
+    }
+    barrier();
+  }
+}

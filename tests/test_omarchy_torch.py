@@ -1025,6 +1025,66 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         got = np.array(ATEN_TABLE["frac"](mx.array([-2.3])))
         self.assertTrue(abs(float(got[0]) - (-0.3)) < 1e-6, got)
 
+    def test_log1p_expm1_logaddexp_parity(self):
+        """PT-AL-f: aten.log1p/expm1/logaddexp lower in the wheel
+        backend — fp32 and bf16 parity vs torch on near-zero inputs
+        where the stable forms matter (log1p(1e-8) must not collapse
+        to 0, expm1(1e-9) must not collapse to 0), the domain edges
+        (log1p(-1) = -inf, below -> nan), equal and large-gap
+        logaddexp pairs, and the in-place aliases."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        # near-zero: the naive log(1+x) / exp(x)-1 forms lose these
+        # magnitudes to cancellation; the stable primitives keep them.
+        zl = torch.tensor([[0.0, 1e-8, -1e-9, 5e-7],
+                           [-0.9999999, 3.2, -0.5, 17.0]])
+        ze = torch.tensor([[0.0, 1e-9, -1e-8, 4e-6],
+                           [88.0, -30.0, 0.5, -0.75]])
+        a2 = torch.tensor([[0.0, -1e-7, 5e-6, 40.0],
+                           [-40.0, 1.0, -3.0, 2e-5]])
+        b2 = torch.tensor([[0.0, 2e-7, -4e-6, -40.0],
+                           [40.0, -1.0, 3.0, 8e-5]])
+        cases = [
+            ("log1p", (zl,), {}, torch.log1p),
+            ("log1p_", (zl,), {}, torch.log1p),
+            ("special_log1p", (zl,), {}, torch.log1p),
+            ("expm1", (ze,), {}, torch.expm1),
+            ("expm1_", (ze,), {}, torch.expm1),
+            ("special_expm1", (ze,), {}, torch.expm1),
+            ("logaddexp", (a2, b2), {}, torch.logaddexp),
+        ]
+        for name, ins, kw, fn in cases:
+            lowering = ATEN_TABLE[name]
+            for dtype, tol in ((torch.float32, 1e-5),
+                               (torch.bfloat16, 2e-2)):
+                mins = tuple(
+                    (mx.array(t.float().numpy()).astype(mx.bfloat16)
+                     if dtype == torch.bfloat16 else mx.array(t.numpy()))
+                    for t in ins)
+                ref = fn(*[t.to(dtype) for t in ins], **kw)
+                got = torch.from_numpy(
+                    np.array(lowering(*mins, **kw).astype(mx.float32)))
+                self.assertTrue(
+                    torch.allclose(got, ref.float(), atol=tol, rtol=tol),
+                    (name, dtype,
+                     float((got - ref.float()).abs().max())))
+        # domain edges: -1 -> -inf, below -> nan (fp32 path only).
+        m = mx.array([-1.0, -1.0000001, -0.5])
+        got = np.array(ATEN_TABLE["log1p"](m))
+        self.assertTrue(float(got[0]) == float("-inf"), got)
+        self.assertTrue(bool(np.isnan(got[1])), got)
+        # stability proof: the near-zero magnitudes survive — a
+        # log(1+x)/exp(x)-1 lowering would return exact 0 here.
+        m = mx.array([1e-20, -1e-20])
+        self.assertNotEqual(
+            float(np.array(ATEN_TABLE["log1p"](m))[0]), 0.0)
+        self.assertNotEqual(
+            float(np.array(ATEN_TABLE["expm1"](m))[0]), 0.0)
+
     def test_linalg_norm_parity(self):
         """PT-NORM-b: linalg_vector_norm/linalg_norm lower in the wheel
         backend — fp32 and bf16 parity vs torch across ord=1/2/inf, dims,

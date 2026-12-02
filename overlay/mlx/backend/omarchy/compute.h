@@ -1611,6 +1611,20 @@ enum class ComputeKernel : uint16_t {
   InklingRmsNormCastSg32BF16,
   GatherQmmTileFpF16,
   GatherQmmTileFpBF16,
+  InklingMoeRouterTopKSg32F32,
+  // W8A8 prefill-only shadow quant kernels: runtime activation quantizer,
+  // zero-staging direct-int8 f32 coopmat matmul, and expert-grouped MoE
+  // gather_int8_matmul (f32 coopmat + portable int32 tile fallback).
+  QuantizeInt8ActF32Op,
+  QuantizeInt8ActF16Op,
+  QuantizeInt8ActBF16Op,
+  Int8MatmulF32CoopDirectOp,
+  GatherInt8MatmulF32CoopOp,
+  GatherInt8MatmulTileOp,
+  // Native 16x16x16 SINT8xSINT8->SINT32 cooperative-matrix routes
+  // (Apple M5 G17C NAX AGX3_MN_iGeMM16x16x16).
+  Int8MatmulS8Coop16Op,
+  GatherInt8MatmulS8Coop16Op,
   // Direct 16x16x16 bf16 cooperative-matrix tiled sorted-expert FP prefill
   // (shaders/gather_qmm_tile_fp_coopmat16_bf16.comp, four 32-lane subgroups,
   // 64x64x32 tile). Gated on OMARCHY_BF16_DIRECT and G17C by default.
