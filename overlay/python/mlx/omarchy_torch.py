@@ -3727,12 +3727,16 @@ def _fractional_max_pool(a, kernel_size, output_size, random_samples):
     elif x.ndim != nd + 2:
         return _raise("fractional_max_pool ndim")
     n, c = x.shape[0], x.shape[1]
+    # aten requires _random_samples as (N, C, nd) — one row per plane;
+    # anything else raises rather than reusing the last row.
+    if rs.shape[0] != n * c:
+        return _raise("fractional_max_pool random_samples shape")
     spatial = x.shape[2:]
     planes_v, planes_i = [], []
     for p in range(n * c):
         bounds = []
         for d in range(nd):
-            s = float(rs[min(p, rs.shape[0] - 1), order[d]])
+            s = float(rs[p, order[d]])
             seq = _frac_seq(spatial[d], outs[d], ks[d], s)
             bounds.append([(st, st + ks[d]) for st in seq])
         xp = x[p // c:p // c + 1, p % c:p % c + 1]
@@ -3747,8 +3751,15 @@ def _fractional_max_pool(a, kernel_size, output_size, random_samples):
 def _max_unpool(a, indices, output_size, stride=None, padding=None):
     # aten max_unpool{2,3}d: scatter the pooled values into a zero output
     # at the flat per-(N,C) indices; overlapping writes are last-wins.
+    # stride/padding are the pooling's geometry inputs — the flat indices
+    # already encode the output volume, so aten ignores both.
     x, idx = _mx(a), _mx(indices)
     outs = list(output_size)
+    squeeze = False
+    if x.ndim == len(outs) + 1:
+        # unbatched (C, *spatial) is a valid aten input — batch it.
+        x, idx = mx.expand_dims(x, 0), mx.expand_dims(idx, 0)
+        squeeze = True
     hw = 1
     for d in outs:
         hw *= int(d)
@@ -3762,7 +3773,8 @@ def _max_unpool(a, indices, output_size, stride=None, padding=None):
     out = mx.zeros((n * c, hw), dtype=fx.dtype)
     for j in range(fx.shape[1]):
         out = mx.put_along_axis(out, fi[:, j:j + 1], fx[:, j:j + 1], axis=1)
-    return mx.reshape(out, (n, c) + tuple(outs))
+    out = mx.reshape(out, (n, c) + tuple(outs))
+    return out[0] if squeeze else out
 
 
 def _block_diag(tensors):

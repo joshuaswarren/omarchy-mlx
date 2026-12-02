@@ -4249,6 +4249,18 @@ class TestHistogramFamily(unittest.TestCase):
                     [4, 4, 4], [2, 2, 2], [1, 1, 1]),
                 torch.ops.aten.max_unpool3d(
                     v, i, [4, 4, 4], [2, 2, 2], [1, 1, 1]))
+        # unbatched (C, H, W) input — aten accepts it as a valid shape
+        xu = torch.randn(2, 4, 4)
+        vu, iu = torch.ops.aten.max_pool2d_with_indices(xu, [2, 2])
+        close_v(ATEN_TABLE["max_unpool2d"](
+                    mx.array(vu.numpy()), mx.array(iu.numpy()), [4, 4]),
+                torch.ops.aten.max_unpool2d(vu, iu, [4, 4]))
+        # fractional_max_pool requires one random_samples row per plane
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["fractional_max_pool2d"](
+                mx.array(x.numpy()), [2, 2], [4, 4],
+                mx.array(torch.rand(1, 2).numpy()))
+
 
     def test_fft_variants_parity(self):
         """PT-AL-t: rfft2/rfftn/irfft2/irfftn direct, hfft/ihfft and the
