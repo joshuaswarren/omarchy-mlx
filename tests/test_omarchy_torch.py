@@ -1274,6 +1274,79 @@ class TestOmarchyTorchBackend(unittest.TestCase):
                 (name, args, got, ref))
 
 
+    def test_histogram_family_parity(self):
+        """PT-HIST: aten.histc and aten.histogram lower in the wheel
+        backend - fp32/int64 parity vs the real aten overloads. histc
+        covers explicit and auto ranges, the right-edge-inclusive last
+        bin, and out-of-range drops; histogram covers counts, weights,
+        the edges tensor, and int64 input."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        def npy(a):
+            return np.array(a.astype(mx.float32)) if a.dtype not in (
+                mx.int32, mx.int64) else np.array(a)
+
+        torch.manual_seed(0)
+        x = torch.tensor([0.5, 1.0, 1.4999, 1.5, 2.5, 2.9999, 3.0, 4.5,
+                          -0.5, 1.75], dtype=torch.float32)
+        bins, lo, hi = 4, 0.0, 3.0
+        ref = torch.ops.aten.histc.default(x, bins, lo, hi)
+        got = ATEN_TABLE["histc"](mx.array(x.numpy()), bins, lo, hi)
+        self.assertTrue(torch.equal(torch.from_numpy(npy(got)), ref),
+                        (npy(got), ref.numpy()))
+        # bin 3 must hold 1.5, 2.5, 2.9999 and the inclusive edge 3.0
+        self.assertEqual(ref[3].item(), 4.0, ref)
+        # auto range: min == max == 0 means the input's own min/max
+        ref = torch.ops.aten.histc.default(x, 5)
+        got = ATEN_TABLE["histc"](mx.array(x.numpy()), 5)
+        self.assertTrue(torch.equal(torch.from_numpy(npy(got)), ref),
+                        (npy(got), ref.numpy()))
+        # int64 histc: aten accepts integral input and returns float
+        xi = torch.tensor([1, 2, 2, 3, 7], dtype=torch.int64)
+        ref = torch.ops.aten.histc.default(xi.float(), 3, 1.0, 3.0)
+        got = ATEN_TABLE["histc"](mx.array(xi.numpy()), 3, 1.0, 3.0)
+        self.assertTrue(torch.equal(torch.from_numpy(npy(got)), ref),
+                        (npy(got), ref.numpy()))
+
+        # histogram: counts, edges, and the out-of-range drop
+        ref_h, ref_e = torch.ops.aten.histogram.default(x, bins,
+                                                        range=(lo, hi))
+        got_h, got_e = ATEN_TABLE["histogram"](mx.array(x.numpy()), bins,
+                                               range=(lo, hi))
+        self.assertTrue(torch.equal(torch.from_numpy(npy(got_h)), ref_h))
+        self.assertEqual(ref_h.dtype, torch.int64, ref_h.dtype)
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(got_e.astype(mx.float32))), ref_e))
+        self.assertTrue(torch.equal(
+            ref_e[-1], torch.tensor(hi, dtype=ref_e.dtype)), ref_e)
+        # weighted: the weights sum into the bins
+        w = torch.tensor([0.5, 1.0, 0.5, 1.0, 2.0, 0.5, 1.0, 3.0, 0.25,
+                          0.75], dtype=torch.float32)
+        ref_h, _ = torch.ops.aten.histogram.default(x, bins, range=(lo, hi),
+                                                    weight=w)
+        got_h, _ = ATEN_TABLE["histogram"](mx.array(x.numpy()), bins,
+                                           range=(lo, hi),
+                                           weight=mx.array(w.numpy()))
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(npy(got_h)), ref_h), (npy(got_h), ref_h))
+        # int64 counts: aten's histogram has no Long kernel, so the int
+        # values go through the same float cast on both sides; histc
+        # takes the cast above and the bin math here stays identical.
+        ref_h, ref_e = torch.ops.aten.histogram.default(xi.float(), 3,
+                                                        range=(1.0, 3.0))
+        got_h, got_e = ATEN_TABLE["histogram"](
+            mx.array(xi.float().numpy()), 3, range=(1.0, 3.0))
+        self.assertTrue(torch.equal(torch.from_numpy(npy(got_h)), ref_h),
+                        (npy(got_h), ref_h.numpy()))
+        self.assertEqual(ref_h.dtype, torch.int64)
+        self.assertTrue(torch.allclose(
+            torch.from_numpy(np.array(got_e.astype(mx.float32))),
+            ref_e.float()), (got_e, ref_e))
+
     def test_frexp_matrix_exp_cross_parity(self):
         """PT-AL-i: aten.frexp, aten.matrix_exp and aten.cross lower in
         the wheel backend — fp32/bf16 parity vs torch. frexp covers

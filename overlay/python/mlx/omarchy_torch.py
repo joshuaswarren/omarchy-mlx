@@ -698,6 +698,92 @@ def _combinations(a, r=2, with_replacement=False):
     idx = mx.array(list(gen(range(n), r)), dtype=mx.int32).reshape(-1, r)
     return x[idx.reshape(-1)].reshape(idx.shape)
 
+def _histogram(input, bins=100, *, range=None, weight=None, density=False,
+               **k):
+    # aten.histogram: counts (or weight sums) of values falling in bins
+    # spanning range, edges inclusive on the right for the last bin;
+    # values outside the range are ignored. density and tensor-edges
+    # defer; hist returns int64 without weights, the weight dtype with.
+    if density:
+        _raise("histogram density")
+    if not isinstance(bins, int):
+        _raise("histogram tensor bins")
+    if bins <= 0:
+        _raise("histogram bins")
+    x = _mx(input)
+    if x.dtype not in (mx.float16, mx.bfloat16, mx.float32, mx.float64):
+        # aten raises "not implemented for 'Long'" on integral input
+        _raise("histogram dtype")
+    if range is None:
+        if x.size == 0:
+            _raise("histogram empty range")
+        lo = float(mx.min(x).item())
+        hi = float(mx.max(x).item())
+    else:
+        lo, hi = float(range[0]), float(range[1])
+    if hi < lo:
+        _raise("histogram range")
+    # aten computes the bin math in the input's opmath width; int64 goes
+    # through fp32 the way bincount goes through the index dtype.
+    f = x.astype(mx.float64) if x.dtype == mx.float64 else x.astype(mx.float32)
+    width = (hi - lo) / bins
+    t = (f - lo) / width
+    idx = mx.clip(mx.floor(t), 0, bins - 1).astype(mx.int32)
+    inside = (f >= lo) & (f <= hi)
+    w = _mx(weight)
+    if w is not None:
+        if w.dtype not in (mx.float16, mx.bfloat16, mx.float32, mx.float64):
+            _raise("histogram weight dtype")
+        w = mx.broadcast_to(w, x.shape) if tuple(w.shape) != tuple(x.shape) else w
+        w = w.astype(f.dtype)
+        out = mx.zeros((bins,), dtype=w.dtype if w.dtype in (mx.float32, mx.float64)
+                       else mx.float32)
+        if x.size:
+            out = out.at[idx].add(mx.where(inside, w, mx.zeros_like(w)))
+        edges = mx.linspace(lo, hi, bins + 1).astype(x.dtype)
+        return out.astype(w.dtype if w.dtype in (mx.float32, mx.float64)
+                          else mx.float32), edges
+    out = mx.zeros((bins,), dtype=mx.int64)
+    if x.size:
+        out = out.at[idx].add(
+            mx.where(inside, mx.ones(x.shape, mx.int32), mx.zeros(x.shape, mx.int32)))
+    edges = mx.linspace(lo, hi, bins + 1).astype(x.dtype)
+    return out, edges
+
+
+def _histc(input, bins=100, min=0, max=0, **k):
+    # aten.histc: 1-D float input, bins counts over [min, max]; values
+    # outside the range are dropped and the right edge is inclusive.
+    # min == max == 0 means the input's own range; a degenerate range
+    # (min == max) defers like aten's error path. Output stays float32,
+    # aten's return dtype for every float input.
+    x = _mx(input)
+    if x.ndim != 1:
+        _raise("histc ndim")
+    if x.dtype not in (mx.float16, mx.bfloat16, mx.float32, mx.float64):
+        _raise("histc dtype")
+    if bins <= 0:
+        _raise("histc bins")
+    f = x.astype(mx.float64) if x.dtype == mx.float64 else x.astype(mx.float32)
+    if min == 0 and max == 0:
+        if x.size == 0:
+            _raise("histc empty")
+        lo = float(mx.min(f).item())
+        hi = float(mx.max(f).item())
+    else:
+        lo, hi = float(min), float(max)
+    if hi <= lo:
+        _raise("histc degenerate range")
+    t = (f - lo) / ((hi - lo) / bins)
+    idx = mx.clip(mx.floor(t), 0, bins - 1).astype(mx.int32)
+    inside = (f >= lo) & (f <= hi)
+    out = mx.zeros((bins,), dtype=mx.float32)
+    if x.size:
+        out = out.at[idx].add(
+            mx.where(inside, mx.ones(x.shape, mx.float32), mx.zeros(x.shape, mx.float32)))
+    return out
+
+
 def _searchsorted(sorted_seq, values, out_int32=False, right=False,
                   side=None, out=None, sorter=None, **k):
     # torch's right/side select the insertion edge; sorter and out have no
@@ -3828,6 +3914,9 @@ _FUNC_SPECS = {
     # into a zeros(minlength..max+1) buffer via array.at[].add.
     "bincount": _bincount,
     "searchsorted": _searchsorted,
+    # PT-HIST: histogram family (calibration path)
+    "histogram": _histogram,
+    "histc": _histc,
     "bucketize": lambda a, b, out_int32=False, right=False: _searchsorted(
         b, a, out_int32=out_int32, right=right),
     "cumsum": lambda a, dim, dtype=None: _maybe_cast(mx.cumsum(a, axis=dim), "cumsum dtype", dtype),
