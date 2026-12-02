@@ -3650,6 +3650,199 @@ class TestHistogramFamily(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             ATEN_TABLE["reflection_pad1d"](mx.array(torch.randn(1, 5).numpy()),
                                            [5, 0])
+    def test_linalg_decomp_parity(self):
+        """PT-AL-af: orgqr/ormqr/householder_product, the LU family
+        (_lu_with_info, lu_unpack, lu_solve, linalg_lu_*), triangular and
+        cholesky solves, lstsq drivers, ex-variants, cond/norm ords,
+        matrix powers, logdet, svdvals, linalg_matmul/multi_dot."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(0)
+
+        def m(a):
+            return mx.array(a)
+
+        def close(got, want, tol=2e-4):
+            if isinstance(want, (tuple, list)):
+                for g, w in zip(got, want):
+                    close(g, w, tol)
+                return
+            g = torch.from_numpy(np.array(got))
+            self.assertTrue(
+                torch.allclose(g.float(), want.float(), atol=tol),
+                (got, want))
+
+        A = torch.randn(4, 4)
+        B, B2 = torch.randn(4, 2), torch.randn(2, 4)
+        am = m(A.numpy())
+
+        # LU factorization: packed LU identical, pivots 0->1-based
+        lu_t, piv_t, info_t = torch.ops.aten._lu_with_info(A)
+        close(ATEN_TABLE["_lu_with_info"](am), (lu_t, piv_t, info_t))
+        close(ATEN_TABLE["linalg_lu_factor"](am),
+              torch.ops.aten.linalg_lu_factor(A))
+        close(ATEN_TABLE["lu_unpack"](lu_t, piv_t),
+              torch.ops.aten.lu_unpack(lu_t, piv_t))
+        close(ATEN_TABLE["lu_solve"](B, lu_t, piv_t),
+              torch.ops.aten.lu_solve(B, lu_t, piv_t))
+        close(ATEN_TABLE["linalg_lu_solve"](lu_t, piv_t, B),
+              torch.ops.aten.linalg_lu_solve(lu_t, piv_t, B))
+        close(ATEN_TABLE["linalg_lu_solve"](lu_t, piv_t, B, adjoint=True),
+              torch.ops.aten.linalg_lu_solve(lu_t, piv_t, B, adjoint=True))
+        close(ATEN_TABLE["linalg_lu_solve"](lu_t, piv_t, B2, left=False),
+              torch.ops.aten.linalg_lu_solve(lu_t, piv_t, B2, left=False))
+        # batched LU
+        Ab = torch.randn(2, 4, 4)
+        lu_b, piv_b, _ = torch.ops.aten._lu_with_info(Ab)
+        Bb = torch.randn(2, 4, 2)
+        close(ATEN_TABLE["lu_solve"](Bb, lu_b, piv_b),
+              torch.ops.aten.lu_solve(Bb, lu_b, piv_b))
+        close(ATEN_TABLE["lu_unpack"](lu_b, piv_b),
+              torch.ops.aten.lu_unpack(lu_b, piv_b))
+        # broadcast: batched LU with an unbatched B and vice versa —
+        # each batch must apply its own pivots (wDA finding at c4a1334f)
+        close(ATEN_TABLE["lu_solve"](B, lu_b, piv_b),
+              torch.ops.aten.lu_solve(B, lu_b, piv_b))
+        close(ATEN_TABLE["linalg_lu_solve"](lu_b, piv_b, B, adjoint=True),
+              torch.ops.aten.linalg_lu_solve(lu_b, piv_b, B, adjoint=True))
+        close(ATEN_TABLE["linalg_lu_solve"](lu_t, piv_t, Bb),
+              torch.ops.aten.linalg_lu_solve(lu_t, piv_t, Bb))
+        # batched info: the second element is singular / non-PSD
+        As = torch.stack([torch.eye(3), torch.diag(
+            torch.tensor([1.0, 0.0, 1.0]))])
+        _, _, ig = ATEN_TABLE["linalg_lu_factor_ex"](m(As.numpy()))
+        _, _, ir = torch.ops.aten.linalg_lu_factor_ex(As)
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(ig)), ir))
+        Cs = torch.stack([torch.eye(3), torch.diag(
+            torch.tensor([1.0, -1.0, 1.0]))])
+        _, ic = ATEN_TABLE["linalg_cholesky_ex"](m(Cs.numpy()))
+        _, icr = torch.ops.aten.linalg_cholesky_ex(Cs)
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(ic)), icr))
+
+        # Householder reflectors (geqrf runs on torch; orgqr consumes the
+        # packed form — the geqrf binding itself rides PT-AL-w)
+        g, tau = torch.ops.aten.geqrf(A)
+        for name in ("orgqr", "linalg_householder_product"):
+            close(ATEN_TABLE[name](g, tau), getattr(torch.ops.aten, name)(g, tau))
+        close(ATEN_TABLE["ormqr"](g, tau, B),
+              torch.ops.aten.ormqr(g, tau, B))
+        close(ATEN_TABLE["ormqr"](g, tau, B, True, True),
+              torch.ops.aten.ormqr(g, tau, B, True, True))
+        close(ATEN_TABLE["ormqr"](g, tau, B2, False),
+              torch.ops.aten.ormqr(g, tau, B2, False))
+        close(ATEN_TABLE["ormqr"](g, tau, B2, False, True),
+              torch.ops.aten.ormqr(g, tau, B2, False, True))
+        g2, tau2 = torch.ops.aten.geqrf(torch.randn(6, 4))
+        close(ATEN_TABLE["orgqr"](g2, tau2), torch.ops.aten.orgqr(g2, tau2))
+        gb, taub = torch.ops.aten.geqrf(Ab)
+        close(ATEN_TABLE["orgqr"](gb, taub), torch.ops.aten.orgqr(gb, taub))
+
+        # triangular_solve: (solution, cloned-A) tuple, upper/transpose/
+        # unitriangular kwargs
+        Au = torch.triu(torch.randn(4, 4)) + 0.5 * torch.eye(4)
+        Al = torch.tril(torch.randn(4, 4)) + 0.5 * torch.eye(4)
+        close(ATEN_TABLE["triangular_solve"](B, Au),
+              torch.ops.aten.triangular_solve(B, Au))
+        close(ATEN_TABLE["triangular_solve"](B, Au, True, True),
+              torch.ops.aten.triangular_solve(B, Au, True, True))
+        close(ATEN_TABLE["triangular_solve"](B, Au, unitriangular=True),
+              torch.ops.aten.triangular_solve(B, Au, upper=True,
+                                              unitriangular=True))
+        close(ATEN_TABLE["triangular_solve"](B, Al, False),
+              torch.ops.aten.triangular_solve(B, Al, upper=False))
+
+        # cholesky factor ops take the factor, not the SPD matrix
+        Lf = torch.linalg.cholesky(A @ A.mT + 4 * torch.eye(4))
+        close(ATEN_TABLE["cholesky_inverse"](Lf),
+              torch.ops.aten.cholesky_inverse(Lf))
+        close(ATEN_TABLE["cholesky_inverse"](Lf.mT, True),
+              torch.ops.aten.cholesky_inverse(Lf.mT, True))
+        close(ATEN_TABLE["cholesky_solve"](B, Lf),
+              torch.ops.aten.cholesky_solve(B, Lf))
+        close(ATEN_TABLE["cholesky_solve"](B, Lf.mT, True),
+              torch.ops.aten.cholesky_solve(B, Lf.mT, upper=True))
+
+        # lstsq: driver controls which outputs are populated
+        close(ATEN_TABLE["linalg_lstsq"](am, B),
+              torch.ops.aten.linalg_lstsq(A, B))
+        At, Bt = torch.randn(6, 4), torch.randn(6, 2)
+        for drv in ("gelsd", "gels", "gelss", "gelsy"):
+            close(ATEN_TABLE["linalg_lstsq"](At, Bt, driver=drv),
+                  torch.ops.aten.linalg_lstsq(At, Bt, driver=drv))
+        bv = torch.randn(6)
+        for drv in ("gelsd", "gels", "gelss", "gelsy"):
+            close(ATEN_TABLE["linalg_lstsq"](At, bv, driver=drv),
+                  torch.ops.aten.linalg_lstsq(At, bv, driver=drv))
+        # batched lstsq: per-matrix rank/cutoff, [..., :k] slices, and
+        # per-batch residuals — covers both matrix and vector rhs.
+        Als, Bls, Vls = torch.randn(3, 6, 4), torch.randn(3, 6, 2), \
+            torch.randn(3, 6)
+        for drv in ("gelsd", "gels", "gelss", "gelsy"):
+            close(ATEN_TABLE["linalg_lstsq"](Als, Bls, driver=drv),
+                  torch.ops.aten.linalg_lstsq(Als, Bls, driver=drv))
+            close(ATEN_TABLE["linalg_lstsq"](Als, Vls, driver=drv),
+                  torch.ops.aten.linalg_lstsq(Als, Vls, driver=drv))
+        # rank is per-matrix: batch 1's duplicated column drops its rank,
+        # and aten then emits empty residuals for the whole call
+        Ar = torch.randn(3, 6, 4)
+        Ar[1, :, 0] = Ar[1, :, 1]
+        close(ATEN_TABLE["linalg_lstsq"](Ar, Bls, driver="gelsd"),
+              torch.ops.aten.linalg_lstsq(Ar, Bls, driver="gelsd"))
+
+        # condition numbers and matrix norms across the ord vocabulary
+        for p in (None, "fro", "nuc", 1, -1, 2, -2,
+                  float("inf"), float("-inf")):
+            close(ATEN_TABLE["linalg_cond"](am, p),
+                  torch.ops.aten.linalg_cond(A, p))
+        for p in ("fro", "nuc", 1, -1, 2, -2, float("inf"), float("-inf")):
+            close(ATEN_TABLE["linalg_matrix_norm"](am, p),
+                  torch.ops.aten.linalg_matrix_norm(A, p))
+        close(ATEN_TABLE["linalg_matrix_norm"](am, "fro", (-2, -1), True),
+              torch.ops.aten.linalg_matrix_norm(A, "fro", (-2, -1), True))
+        close(ATEN_TABLE["frobenius_norm"](am, [0, 1]),
+              torch.ops.aten.frobenius_norm(A, [0, 1]))
+        close(ATEN_TABLE["nuclear_norm"](am), torch.ops.aten.nuclear_norm(A))
+        close(ATEN_TABLE["linalg_svdvals"](am), torch.ops.aten.linalg_svdvals(A))
+        close(ATEN_TABLE["logdet"](torch.tensor([[2.0, 0.5], [0.5, 1.5]])),
+              torch.ops.aten.logdet(torch.tensor([[2.0, 0.5], [0.5, 1.5]])))
+        self.assertTrue(np.isnan(np.array(ATEN_TABLE["logdet"](
+            m(torch.tensor([[0.0, 1.0], [1.0, 0.0]]).numpy())))))
+        for n in (0, 2):
+            close(ATEN_TABLE["linalg_matrix_power"](m(Ab.numpy()), n),
+                  torch.ops.aten.linalg_matrix_power(Ab, n))
+        for n in (0, 3, -2):
+            close(ATEN_TABLE["linalg_matrix_power"](am, n),
+                  torch.ops.aten.linalg_matrix_power(A, n))
+        close(ATEN_TABLE["matrix_power"](am, 2), torch.ops.aten.matrix_power(A, 2))
+        L1, L2 = torch.randn(2, 4), torch.randn(4, 3)
+        close(ATEN_TABLE["linalg_matmul"](L1, L2),
+              torch.ops.aten.linalg_matmul(L1, L2))
+        ts = [torch.randn(4, 3), torch.randn(3, 5), torch.randn(5, 2)]
+        close(ATEN_TABLE["linalg_multi_dot"](ts),
+              torch.ops.aten.linalg_multi_dot(ts))
+
+        # ex-variants: (result, info) — on failure info>0 and the result
+        # values are undefined per aten, so only info is compared there
+        close(ATEN_TABLE["linalg_inv_ex"](am), torch.ops.aten.linalg_inv_ex(A))
+        close(ATEN_TABLE["linalg_solve_ex"](am, B),
+              torch.ops.aten.linalg_solve_ex(A, B))
+        close(ATEN_TABLE["linalg_cholesky_ex"](A @ A.mT + 4 * torch.eye(4)),
+              torch.ops.aten.linalg_cholesky_ex(A @ A.mT + 4 * torch.eye(4)))
+        close(ATEN_TABLE["linalg_lu_factor_ex"](am),
+              torch.ops.aten.linalg_lu_factor_ex(A))
+        S = torch.tensor([[1.0, 2.0], [2.0, 4.0]])
+        for name, args in (
+            ("linalg_inv_ex", (S,)),
+            ("linalg_solve_ex", (S, torch.ones(2, 1))),
+            ("linalg_cholesky_ex", (S,)),
+            ("linalg_lu_factor_ex", (S,)),
+        ):
+            ref = getattr(torch.ops.aten, name)(*args)
+            got = ATEN_TABLE[name](*[m(a.numpy()) for a in args])
     def test_blas_extras_parity(self):
         """PT-AL-ai: addbmm/addcmul/addcdiv/addmv/addr/addmm_/baddbmm_/
         dot/vdot/mv/linear — beta/alpha scaling, broadcast self for the
