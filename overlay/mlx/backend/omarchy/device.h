@@ -1627,6 +1627,17 @@ inline bool gather_qmm_tile_fp_coopmat16_default_part(
   }
   return device_name.find("G17C") != std::string::npos;
 }
+// Fused single-pass 16x16x16 bf16 cooperative-matrix dense FP quantized
+// prefill (qmm_prefill_fp_coopmat16_nax_bf16.comp): nvfp4, mxfp4, mxfp8.
+// Default on only on Apple G17C (M5 Max NAX fGeMM16x16x16).
+// MLX_OMARCHY_QMM_FP_NAX_BF16=1/0 overrides for tests and bisection. Pure.
+inline bool qmm_prefill_fp_nax_bf16_default_part(
+    const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_QMM_FP_NAX_BF16")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G17C") != std::string::npos;
+}
 // Row rule of the two-pass route: the dequantize pass costs one weight read and one bf16 write per call, which enough rows amortize.
 // G16S, milliseconds per call, single-kernel against two-pass (best of three runs of six calls):
 //   N x K 4096x4096: 256 rows 1.76 against 3.03, 512 rows 3.34 against 3.06, 2048 rows 12.65 against 10.66
