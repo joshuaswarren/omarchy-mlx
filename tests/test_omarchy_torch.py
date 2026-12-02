@@ -3419,6 +3419,11 @@ class TestHistogramFamily(unittest.TestCase):
         """PT-AL-ae: conv1d/conv3d + conv_transpose{1,2,3}d — NC* -> N*C
         layout swap and the (O,I,*K) / (I,O,*K) -> (O,*K,I) weight
         transposes, stride/padding/dilation/output_padding, bias."""
+
+    def test_view_copy_extras_parity(self):
+        """PT-AL-aa: materialized-view ops — every *_copy collapses to
+        its base op under value semantics; tensor_split keeps torch's
+        cut order; squeeze(dim) no-ops on non-1 axes. Parity vs torch."""
         import mlx.core as mx
         import numpy as np
         import torch
@@ -3917,6 +3922,67 @@ class TestHistogramFamily(unittest.TestCase):
         self.assertRaises(Exception, got, "masked_scatter",
                           m, mx.array(full.numpy()),
                           mx.array(np.array([1.0, 2.0])))
+        def eq_tup(g, r):
+            self.assertEqual(len(g), len(r))
+            for gi, ri in zip(g, r):
+                eq(gi, ri)
+
+        # view/permute/transpose family
+        eq(got("view_copy", m, (2, 6)), x.view(2, 6))
+        eq(got("view_copy", m, (12,)), x.view(12))
+        eq(got("permute_copy", m, (1, 0)), x.permute(1, 0))
+        eq(got("transpose_copy", m, 0, 1), x.transpose(0, 1))
+        eq(got("t_copy", m), x.t())
+        eq(got("expand_copy", m, (2, 3, 4)), x.expand(2, 3, 4))
+        eq(got("narrow_copy", m, 1, 1, 2), x.narrow(1, 1, 2))
+
+        # squeeze/unsqueeze — non-1 dims are a torch no-op, not an error
+        s = torch.randn(1, 3, 1, 4)
+        ms = mx.array(s.numpy())
+        eq(got("squeeze_copy", ms), s.squeeze())
+        eq(got("squeeze_copy", ms, 0), s.squeeze(0))
+        eq(got("squeeze_copy", ms, [0, 2]), s.squeeze((0, 2)))
+        eq(got("squeeze_copy", ms, 1), s.squeeze(1))  # size-3 dim: no-op
+        eq(got("squeeze", m, 0), x.squeeze(0))        # bound op, same rule
+        eq(got("unsqueeze_copy", m, 0), x.unsqueeze(0))
+        eq(got("unsqueeze_copy", m, -1), x.unsqueeze(-1))
+
+        # diagonal/diagonal_copy — offsets and swapped dims
+        for off in (0, 1, -2):
+            eq(got("diagonal", m, off), x.diagonal(off))
+            eq(got("diagonal_copy", m, off), x.diagonal(off))
+        xb = torch.randn(2, 3, 4)
+        mb = mx.array(xb.numpy())
+        eq(got("diagonal", mb, 1, 0, 2), xb.diagonal(1, 0, 2))
+        eq(got("diagonal_copy", mb, -1, 1, 2), xb.diagonal(-1, 1, 2))
+
+        # unbind/unfold copies
+        eq_tup(got("unbind_copy", mb, 1), xb.unbind(1))
+        eq(got("unfold_copy", m, 1, 2, 1), x.unfold(1, 2, 1))
+        eq(got("unfold_copy", m, 0, 2, 2), x.unfold(0, 2, 2))
+
+        # tensor_split — int sections, index list, wrapped/clamped index
+        x1 = torch.randn(10)
+        m1 = mx.array(x1.numpy())
+        eq_tup(got("tensor_split", m1, 3), torch.tensor_split(x1, 3))
+        eq_tup(got("tensor_split", m1, [2, 7]),
+               torch.tensor_split(x1, [2, 7]))
+        eq_tup(got("tensor_split", m1, [9]), torch.tensor_split(x1, [9]))
+        eq_tup(got("tensor_split", m1, [-3]), torch.tensor_split(x1, [-3]))
+        eq_tup(got("tensor_split", m1, [5, 2]),
+               torch.tensor_split(x1, [5, 2]))
+        x2 = torch.randn(4, 7)
+        m2 = mx.array(x2.numpy())
+        eq_tup(got("tensor_split", m2, [2], 1),
+               torch.tensor_split(x2, [2], 1))
+
+        # unsafe split/chunk twins
+        eq_tup(got("unsafe_split", m2, 2, 1), x2.split(2, 1))
+        eq_tup(got("unsafe_split_with_sizes", m2, [2, 4, 1], 1),
+               torch.split_with_sizes(x2, [2, 4, 1], 1))
+        eq_tup(got("split_with_sizes_copy", m2, [2, 4, 1], 1),
+               torch.split_with_sizes(x2, [2, 4, 1], 1))
+        eq_tup(got("unsafe_chunk", m2, 3, 1), x2.chunk(3, 1))
 
     def test_batch_norm_family_parity(self):
         import mlx.core as mx

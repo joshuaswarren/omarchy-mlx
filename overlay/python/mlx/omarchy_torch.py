@@ -93,8 +93,11 @@ def _split_sizes(a, sizes, dim):
     return tuple(mx.split(a, idx, axis=dim))
 
 def _split_even(a, split_size, dim):
-    nsec = -(-a.shape[dim] // split_size)
-    return tuple(mx.split(a, nsec, axis=dim))
+    # torch.split gives a short last part when split_size does not
+    # divide the axis; mx.split(nsec) requires equal parts.
+    n = a.shape[dim]
+    sizes = [min(split_size, n - i) for i in range(0, n, split_size)]
+    return _split_sizes(a, sizes, dim)
 
 def _chunk(a, chunks, dim):
     sz = a.shape[dim]
@@ -3702,6 +3705,43 @@ def _up_scales(p, k, nd):
         "scales_d", "scales_h", "scales_w")
     vals = list(p) + [None] * (nd - len(p))
     return [v if v is not None else k.get(n) for v, n in zip(vals, names)]
+def _squeeze_copy(a, dim=None):
+    # torch.squeeze(a, dim) is a no-op on axes whose size is not 1;
+    # mx.squeeze errors there, so drop non-1 axes before the call.
+    a = _mx(a)
+    if dim is None:
+        axes = [d for d in range(a.ndim) if a.shape[d] == 1]
+    else:
+        dims = list(dim) if isinstance(dim, (list, tuple)) else [dim]
+        axes = [d % a.ndim for d in dims if a.shape[d % a.ndim] == 1]
+    return mx.squeeze(a, axis=tuple(axes)) if axes else a
+
+
+def _tensor_split(a, indices_or_sections, dim=0):
+    # aten.tensor_split: an int n gives n near-equal parts (the first
+    # len % n get one extra element); an index list cuts at each index —
+    # negatives wrap like Python indexing, out-of-range clamps, and a
+    # decreasing pair yields the empty slice (torch keeps cut order).
+    a = _mx(a)
+    dim = dim % a.ndim
+    n = a.shape[dim]
+    if isinstance(indices_or_sections, mx.array):
+        indices_or_sections = indices_or_sections.tolist()
+    if isinstance(indices_or_sections, int):
+        q, r = divmod(n, indices_or_sections)
+        return _split_sizes(a, [q + 1] * r + [q] * (indices_or_sections - r),
+                            dim)
+    cuts = [0]
+    for i in indices_or_sections:
+        i = int(i)
+        cuts.append(max(0, min(n, n + i if i < 0 else i)))
+    cuts.append(n)
+    parts = []
+    for i in range(len(cuts) - 1):
+        sl = [slice(None)] * a.ndim
+        sl[dim] = slice(cuts[i], cuts[i + 1])
+        parts.append(a[tuple(sl)])
+    return tuple(parts)
 
 
 def _interp_axis(x, axis, out, mode, align, scale=None):
@@ -4112,7 +4152,7 @@ _FUNC_SPECS = {
     "reshape": _reshape, "view": _reshape, "_unsafe_view": _reshape,
     "flatten": lambda a, start=0, end=-1: mx.reshape(a, (*a.shape[:start], int(np.prod(a.shape[start:end + 1])), *a.shape[end + 1:]) if end != -1 else (*a.shape[:start], int(np.prod(a.shape[start:])))),
     "unsqueeze": lambda a, d: mx.expand_dims(a, axis=d),
-    "squeeze": lambda a, d=None: mx.squeeze(a, axis=d) if d is not None else mx.squeeze(a),
+    "squeeze": _squeeze_copy,
     "expand": _expand, "expand_as": lambda a, o: mx.broadcast_to(a, o.shape),
     # PT-AL-j: view/copy + equality helpers — broadcast_to (expand's
     # alias at the aten level), sum_to_size (autograd's shape-restore
@@ -4131,8 +4171,7 @@ _FUNC_SPECS = {
     "split": lambda a, ss, dim=0: _split_even(a, ss, dim) if isinstance(ss, int) else _split_sizes(a, ss, dim),
     "split_with_sizes": lambda a, ss, dim=0: _split_sizes(a, ss, dim),
     "chunk": _chunk, "unbind": lambda a, dim=0: _unbind(a, dim),
-    "unsafe_chunk": _chunk,
-    "combinations": _combinations,
+        "combinations": _combinations,
     "complex": _complex,
     # PT-AL-ab: shape-op extras — block-diagonal concat, group channel
     # interleave, per-index gather repeats, and the copy spellings that
@@ -4143,6 +4182,25 @@ _FUNC_SPECS = {
     "select_copy": _select_copy,
     "slice_copy": _slice,
     "masked_scatter": _masked_scatter,
+    # PT-AL-aa: materialized-view ops — under value semantics each *copy
+    # collapses to its base op; tensor_split keeps torch's cut order.
+    "view_copy": lambda a, size, dtype=None: mx.reshape(_mx(a), tuple(size)),
+    "permute_copy": lambda a, dims: mx.transpose(_mx(a), tuple(dims)),
+    "transpose_copy": lambda a, d0, d1: mx.swapaxes(_mx(a), d0, d1),
+    "t_copy": lambda a: mx.transpose(_mx(a)),
+    "squeeze_copy": _squeeze_copy,
+    "unsqueeze_copy": lambda a, d: mx.expand_dims(_mx(a), axis=d),
+    "expand_copy": lambda a, size, implicit=False: mx.broadcast_to(_mx(a), tuple(size)),
+    "narrow_copy": lambda a, dim, s, n: _slice(a, dim, s, s + n, 1),
+    "diagonal": lambda a, offset=0, dim1=0, dim2=1: mx.diagonal(_mx(a), offset, dim1, dim2),
+    "diagonal_copy": lambda a, offset=0, dim1=0, dim2=1: mx.diagonal(_mx(a), offset, dim1, dim2),
+    "unbind_copy": lambda a, dim=0: _unbind(a, dim),
+    "unfold_copy": _unfold,
+    "tensor_split": _tensor_split,
+    "unsafe_split": lambda a, ss, dim=0: _split_even(a, ss, dim),
+    "unsafe_split_with_sizes": lambda a, ss, dim=0: _split_sizes(a, ss, dim),
+    "split_with_sizes_copy": lambda a, ss, dim=0: _split_sizes(a, ss, dim),
+    "unsafe_chunk": _chunk,
     # torch's norm=None means "backward", same as mx's default (PT-AU-a)
     "fft_fft": lambda a, n=None, dim=-1, norm=None: mx.fft.fft(_mx(a), n, axis=dim, norm=norm or "backward"),
     "fft_ifft": lambda a, n=None, dim=-1, norm=None: mx.fft.ifft(_mx(a), n, axis=dim, norm=norm or "backward"),
