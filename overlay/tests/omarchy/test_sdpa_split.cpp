@@ -1578,29 +1578,32 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
     }
   }
 
-  // 10. inkling_dyn_short_conv
+  // 10. inkling_dyn_short_conv (register-only K=4 for L=1 & L=5, plus K!=4 fallback)
   {
-    const int B = 1, C = 1024, K = 4, H = 8;
-    const float inv_scale = 1.0f / std::sqrt(static_cast<float>(2 * K + 1));
-    array st = make_arr({B, K - 1, C}, bfloat16);
-    array x = make_arr({B, 1, C}, bfloat16);
-    array dw = make_arr({B, 1, H * K}, bfloat16, 0.4f);
-    array sw = make_arr({K, C}, bfloat16, 0.4f);
+    struct DynCase { int B, L, C, K, H; };
+    for (const auto& dc_case : std::vector<DynCase>{
+             {1, 1, 1024, 4, 8}, {1, 5, 1024, 4, 8}, {1, 1, 512, 3, 4}, {1, 4, 512, 6, 4}}) {
+      const float inv_scale = 1.0f / std::sqrt(static_cast<float>(2 * dc_case.K + 1));
+      array st = make_arr({dc_case.B, dc_case.K - 1, dc_case.C}, bfloat16);
+      array x = make_arr({dc_case.B, dc_case.L, dc_case.C}, bfloat16);
+      array dw = make_arr({dc_case.B, dc_case.L, dc_case.H * dc_case.K}, bfloat16, 0.4f);
+      array sw = make_arr({dc_case.K, dc_case.C}, bfloat16, 0.4f);
 
-    setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
-    auto ref = fast::inkling_dyn_short_conv(st, x, dw, sw, H, inv_scale, stream);
-    eval(ref);
-    unsetenv("MLX_OMARCHY_INKLING_FUSE");
+      setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+      auto ref = fast::inkling_dyn_short_conv(st, x, dw, sw, dc_case.H, inv_scale, stream);
+      eval(ref);
+      unsetenv("MLX_OMARCHY_INKLING_FUSE");
 
-    const uint64_t d0 = dispatches();
-    auto fused = fast::inkling_dyn_short_conv(st, x, dw, sw, H, inv_scale, stream);
-    eval(fused);
-    omarchy::get_command_encoder(stream).synchronize();
-    const uint64_t dc = dispatches() - d0;
+      const uint64_t d0 = dispatches();
+      auto fused = fast::inkling_dyn_short_conv(st, x, dw, sw, dc_case.H, inv_scale, stream);
+      eval(fused);
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t dc = dispatches() - d0;
 
-    CHECK(max_diff(fused[0], ref[0]) < 2e-2);
-    CHECK(max_diff(fused[1], ref[1]) == 0.0);
-    if (fused_ready) CHECK(dc == 1u);
+      CHECK(max_diff(fused[0], ref[0]) < 2e-2);
+      CHECK(max_diff(fused[1], ref[1]) == 0.0);
+      if (fused_ready) CHECK(dc == 1u);
+    }
   }
 
   // 11. inkling_rms_norm_cast (weighted + unweighted)
