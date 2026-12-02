@@ -91,16 +91,16 @@ float fp8_decode(uint bits) {
   return ((bits & 128u) != 0u) ? -magnitude : magnitude;
 }
 
-vec2 fp4_pair_scaled(uint b) {
+vec2 fp4_pair_decode(uint b) {
   uint h = ((b & 0x8u) << 12u) | ((b & 0x7u) << 9u) |
            ((b & 0x80u) << 24u) | ((b & 0x70u) << 21u);
-  return unpackHalf2x16(h);
+  return unpackHalf2x16(h) * 16384.0;
 }
 
-vec2 fp8_pair_scaled(uint w16) {
+vec2 fp8_pair_decode(uint w16) {
   uint h = ((w16 & 0x80u) << 8u) | ((w16 & 0x7Fu) << 7u) |
            ((w16 & 0x8000u) << 16u) | ((w16 & 0x7F00u) << 15u);
-  return unpackHalf2x16(h);
+  return unpackHalf2x16(h) * 256.0;
 }
 
 float load_scale(uint s_byte_offset, uint s_row_byte, uint g, bool is_nvfp4) {
@@ -199,12 +199,12 @@ void main() {
             uint gn = n0 + col;
             uint wb = k_row_base + col;
             if (gn < N) {
-              float sc = load_scale(s_byte_offset, gn * groups_per_row, g, is_nvfp4) * 16384.0;
+              float sc = load_scale(s_byte_offset, gn * groups_per_row, g, is_nvfp4);
               uint word = input_w.values[params.rhs_offset + gn * words_per_row + k_word_off];
-              vec2 p0 = fp4_pair_scaled(word) * sc;
-              vec2 p1 = fp4_pair_scaled(word >> 8u) * sc;
-              vec2 p2 = fp4_pair_scaled(word >> 16u) * sc;
-              vec2 p3 = fp4_pair_scaled(word >> 24u) * sc;
+              vec2 p0 = fp4_pair_decode(word) * sc;
+              vec2 p1 = fp4_pair_decode(word >> 8u) * sc;
+              vec2 p2 = fp4_pair_decode(word >> 16u) * sc;
+              vec2 p3 = fp4_pair_decode(word >> 24u) * sc;
               sW[wb + 0u * TN] = bfloat16_t(p0.x);
               sW[wb + 1u * TN] = bfloat16_t(p0.y);
               sW[wb + 2u * TN] = bfloat16_t(p1.x);
@@ -229,13 +229,13 @@ void main() {
             uint gn = n0 + col;
             uint wb = k_row_base + col;
             if (gn < N) {
-              float sc = load_scale(s_byte_offset, gn * groups_per_row, g, false) * 256.0;
+              float sc = load_scale(s_byte_offset, gn * groups_per_row, g, false);
               uint w_off = params.rhs_offset + gn * words_per_row + k_word_off;
               for (uint j = 0u; j < 2u; ++j) {
                 uint word = input_w.values[w_off + j];
                 uint wbj = wb + j * 4u * TN;
-                vec2 p0 = fp8_pair_scaled(word) * sc;
-                vec2 p1 = fp8_pair_scaled(word >> 16u) * sc;
+                vec2 p0 = fp8_pair_decode(word) * sc;
+                vec2 p1 = fp8_pair_decode(word >> 16u) * sc;
                 sW[wbj + 0u * TN] = bfloat16_t(p0.x);
                 sW[wbj + 1u * TN] = bfloat16_t(p0.y);
                 sW[wbj + 2u * TN] = bfloat16_t(p1.x);

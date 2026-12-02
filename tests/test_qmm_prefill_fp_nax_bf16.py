@@ -64,24 +64,30 @@ def _fp8_decode(bits: int) -> float:
     return -mag if (bits & 128) else mag
 
 
-def _fp4_pair_scaled(b: int) -> tuple[float, float]:
+def _f32(val: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", float(val)))[0]
+
+
+def _fp4_pair_decode(b: int) -> tuple[float, float]:
     h = (
         ((b & 0x8) << 12)
         | ((b & 0x7) << 9)
         | ((b & 0x80) << 24)
         | ((b & 0x70) << 21)
     )
-    return _unpack_half2x16(h)
+    px, py = _unpack_half2x16(h)
+    return _f32(px * 16384.0), _f32(py * 16384.0)
 
 
-def _fp8_pair_scaled(w16: int) -> tuple[float, float]:
+def _fp8_pair_decode(w16: int) -> tuple[float, float]:
     h = (
         ((w16 & 0x80) << 8)
         | ((w16 & 0x7F) << 7)
         | ((w16 & 0x8000) << 16)
         | ((w16 & 0x7F00) << 15)
     )
-    return _unpack_half2x16(h)
+    px, py = _unpack_half2x16(h)
+    return _f32(px * 256.0), _f32(py * 256.0)
 
 
 def _ref_e2m1(nibble: int) -> float:
@@ -181,12 +187,12 @@ def _sim_shader(
                             gn = n0 + col
                             wb = k_row_base + col
                             if gn < N:
-                                sc = load_scale(gn * groups_per_row, g) * 16384.0
+                                sc = load_scale(gn * groups_per_row, g)
                                 word = w_buf[rhs_offset + gn * words_per_row + k_word_off]
                                 for pair_i in range(4):
-                                    px, py = _fp4_pair_scaled((word >> (pair_i * 8)) & 0xFF)
-                                    sW[wb + (pair_i * 2) * TN] = _bf16_round(px * sc)
-                                    sW[wb + (pair_i * 2 + 1) * TN] = _bf16_round(py * sc)
+                                    px, py = _fp4_pair_decode((word >> (pair_i * 8)) & 0xFF)
+                                    sW[wb + (pair_i * 2) * TN] = _bf16_round(_f32(px * sc))
+                                    sW[wb + (pair_i * 2 + 1) * TN] = _bf16_round(_f32(py * sc))
                     else:
                         g = k0 >> 5
                         k_word_off = (k0 >> 2) + kw * 2
@@ -196,17 +202,17 @@ def _sim_shader(
                             gn = n0 + col
                             wb = k_row_base + col
                             if gn < N:
-                                sc = load_scale(gn * groups_per_row, g) * 256.0
+                                sc = load_scale(gn * groups_per_row, g)
                                 w_off = rhs_offset + gn * words_per_row + k_word_off
                                 for j in range(2):
                                     word = w_buf[w_off + j]
                                     wbj = wb + j * 4 * TN
-                                    p0x, p0y = _fp8_pair_scaled(word & 0xFFFF)
-                                    p1x, p1y = _fp8_pair_scaled((word >> 16) & 0xFFFF)
-                                    sW[wbj + 0 * TN] = _bf16_round(p0x * sc)
-                                    sW[wbj + 1 * TN] = _bf16_round(p0y * sc)
-                                    sW[wbj + 2 * TN] = _bf16_round(p1x * sc)
-                                    sW[wbj + 3 * TN] = _bf16_round(p1y * sc)
+                                    p0x, p0y = _fp8_pair_decode(word & 0xFFFF)
+                                    p1x, p1y = _fp8_pair_decode((word >> 16) & 0xFFFF)
+                                    sW[wbj + 0 * TN] = _bf16_round(_f32(p0x * sc))
+                                    sW[wbj + 1 * TN] = _bf16_round(_f32(p0y * sc))
+                                    sW[wbj + 2 * TN] = _bf16_round(_f32(p1x * sc))
+                                    sW[wbj + 3 * TN] = _bf16_round(_f32(p1y * sc))
 
                 for sg in range(4):
                     c_off = sg * 16
@@ -241,16 +247,63 @@ def _sim_shader(
 
 def test_decode_identities() -> None:
     for nib in range(16):
-        px, _ = _fp4_pair_scaled(nib)
-        assert px * 16384.0 == _ref_e2m1(nib), f"fp4 mismatch for {nib}"
+        px, _ = _fp4_pair_decode(nib)
+        assert px == _ref_e2m1(nib), f"fp4 mismatch for {nib}"
     for b in range(256):
         if (b & 0x7F) == 0x7F:
             continue  # e4m3 NaN encoding
-        px, _ = _fp8_pair_scaled(b)
-        assert px * 256.0 == _ref_e4m3(b), f"fp8 mismatch for {b}"
+        px, _ = _fp8_pair_decode(b)
+        assert px == _ref_e4m3(b), f"fp8 mismatch for {b}"
         assert _fp8_decode(b) == _ref_e4m3(b), f"fp8 scale mismatch for {b}"
     for b in range(1, 255):
         assert _e8m0_decode(b) == _ref_e8m0(b), f"e8m0 mismatch for {b}"
+
+
+def test_extreme_mx_scales_no_overflow() -> None:
+    # mxfp4 scale byte 241 (2^114): multiplying scale by 16384 first would
+    # overflow float32 (2^128), whereas decoding weight first keeps product finite.
+    M, N, K = 16, 16, 32
+    x_fp4 = [_bf16_round(2.0**-114)] * (M * K)
+    # e2m1 code 0x2 = +1.0 -> 8 nibbles packed = 0x22222222
+    w_fp4 = [0x22222222] * (N * (K // 8))
+    s_fp4 = _pack_bytes_to_u32([241] * N)
+    out_fp4 = _sim_shader(
+        x_fp4,
+        w_fp4,
+        s_fp4,
+        M=M,
+        N=N,
+        K=K,
+        bits=4,
+        group_size=32,
+        lhs_offset=0,
+        rhs_offset=0,
+        s_byte_offset=0,
+        output_offset=0,
+    )
+    assert all(math.isfinite(v) and abs(v - 32.0) == 0.0 for v in out_fp4)
+
+    # mxfp8 scale byte 247 (2^120): multiplying scale by 256 first would
+    # overflow float32 (2^128), whereas decoding weight first keeps product finite.
+    x_fp8 = [_bf16_round(2.0**-120)] * (M * K)
+    # e4m3 code 0x38 = +1.0 -> 4 bytes packed = 0x38383838
+    w_fp8 = [0x38383838] * (N * (K // 4))
+    s_fp8 = _pack_bytes_to_u32([247] * N)
+    out_fp8 = _sim_shader(
+        x_fp8,
+        w_fp8,
+        s_fp8,
+        M=M,
+        N=N,
+        K=K,
+        bits=8,
+        group_size=32,
+        lhs_offset=0,
+        rhs_offset=0,
+        s_byte_offset=0,
+        output_offset=0,
+    )
+    assert all(math.isfinite(v) and abs(v - 32.0) == 0.0 for v in out_fp8)
 
 
 def test_shader_and_enum_contract() -> None:
@@ -382,6 +435,7 @@ def test_reference_matrix() -> None:
 
 if __name__ == "__main__":
     test_decode_identities()
+    test_extreme_mx_scales_no_overflow()
     test_shader_and_enum_contract()
     test_reference_matrix()
     print("ALL_OFF_M5_QMM_FP_NAX_BF16_TESTS_PASS")
