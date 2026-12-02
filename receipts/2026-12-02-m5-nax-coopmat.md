@@ -44,6 +44,16 @@ headers — fallbacks for pre-1.4 headers included) + `nax_i8.comp` /
 `nax_bf16.comp` (16x16x16 coopmat tiles, deterministic small-integer
 inputs exactly representable in s8 and bf16) + `run-m5.sh`.
 
+Beyond the named legs, the kit carries a `gen` harness mode
+(`./naxcmat <spv> gen MxNxK aenc benc cenc [kt]`) covering every
+operand/accumulator encoding the props table can advertise
+(s8/u8/s16/u16/s32/u32/f16/bf16/f32 operands into s32/u32/f32
+accumulators), a `sweep` step that classifies every advertised
+coopmat row and runs or explains each (`./run-m5.sh sweep`, or
+`./sweep.py --list --props-file <log>` for a zero-GPU leg-plan
+preview), and a `receipt` step folding a captured batch log into the
+per-leg verdict table below.
+
 Both shaders compile clean under `glslc --target-env=vulkan1.3`
 (glslang 16.6.0); the harness builds and correctly detects "no
 cooperative matrix" on llvmpipe.
@@ -60,7 +70,9 @@ end-to-end under a single w7C session:
    ./run-m5.sh bf16` — documents the shipped baseline (expected: no
    SINT8 shapes; bf16 16x16x16 pass if the Nov-15 build exposes it)
 2. after any driver rebuild that carries `3d2be912860`: `./run-m5.sh
-   i8` and `bf16` against the staged ICD via `ICD=...`
+   i8` and `bf16` against the staged ICD via `ICD=...`, then
+   `./run-m5.sh sweep` for the full advertised-table account and
+   `./run-m5.sh receipt run.log` for the verdict table
 
 Deliverable status: encoding decoded + kit staged + exact blocker
 named. The remaining step is one write-gated run on the M5.
