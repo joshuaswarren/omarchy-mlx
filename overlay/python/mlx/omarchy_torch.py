@@ -3324,6 +3324,8 @@ def _pad_bwd(go, inp, pad, npairs, mode):
         np.add.at(acc, idx, gm)
         g = np.moveaxis(acc, 0, ax)
     return mx.array(g)
+
+
 def _block_diag(tensors):
     # aten.block_diag: 1-D tensors lift to a single (1, n) row; the result
     # is every argument on the diagonal of a zeros canvas.
@@ -3345,6 +3347,23 @@ def _block_diag(tensors):
             axis=1))
         off += t.shape[1]
     return mx.concatenate(rows, axis=0)
+
+
+def _linear(x, w, b=None):
+    # aten.linear: x @ w.T (+bias), weight is (out,in); batched x is fine.
+    y = mx.matmul(_mx(x), mx.moveaxis(_mx(w), 0, 1))
+    return y if b is None else y + _mx(b)
+
+
+def _blas_inplace(b, prod, beta, alpha):
+    # aten's in-place BLAS ops ("Bad in-place call") reject a self whose
+    # shape differs from the product — broadcasting is functional-only.
+    # Checks before scaling so a mismatched b defers instead of failing
+    # the broadcast first.
+    bb = _mx(b)
+    if tuple(bb.shape) != tuple(prod.shape):
+        _raise("aten BLAS_: self shape != out")
+    return beta * bb + alpha * prod
 
 
 def _channel_shuffle(x, groups):
@@ -3694,6 +3713,22 @@ _FUNC_SPECS = {
     "gaussian_nll_loss": _gaussian_nll,
     "matmul": mx.matmul, "bmm": mx.matmul, "mm": mx.matmul,
     "addmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m1, m2),
+    "addmm_": lambda b, m1, m2, beta=1, alpha=1: _blas_inplace(b, mx.matmul(m1, m2), beta, alpha),
+    "baddbmm_": lambda b, m1, m2, beta=1, alpha=1: _blas_inplace(b, mx.matmul(m1, m2), beta, alpha),
+    # BLAS extras, PT-AL-ai
+    "addbmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.sum(mx.matmul(m1, m2), axis=0),
+    "addbmm_": lambda b, m1, m2, beta=1, alpha=1: _blas_inplace(b, mx.sum(mx.matmul(m1, m2), axis=0), beta, alpha),
+    "addcmul": lambda b, t1, t2, value=1: _mx(b) + value * (_mx(t1) * _mx(t2)),
+    "addcmul_": lambda b, t1, t2, value=1: _blas_inplace(b, _mx(t1) * _mx(t2), 1, value),
+    "addcdiv": lambda b, t1, t2, value=1: _mx(b) + value * (_mx(t1) / _mx(t2)),
+    "addcdiv_": lambda b, t1, t2, value=1: _blas_inplace(b, _mx(t1) / _mx(t2), 1, value),
+    "addmv": lambda b, m, v, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m, _mx(v)),
+    "addmv_": lambda b, m, v, beta=1, alpha=1: _blas_inplace(b, mx.matmul(m, _mx(v)), beta, alpha),
+    "addr": lambda b, v1, v2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.outer(_mx(v1), _mx(v2)),
+    "dot": lambda a, b: mx.sum(_mx(a) * _mx(b)),
+    "vdot": lambda a, b: mx.sum(mx.conj(_mx(a)) * _mx(b)),
+    "mv": lambda m, v: mx.matmul(m, _mx(v)),
+    "linear": _linear,
     "baddbmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m1, m2),
     "matmul": mx.matmul, "bmm": _bmm, "mm": _mm, "mv": _mv,
     "dot": _dot, "vdot": _vdot,
@@ -4877,6 +4912,13 @@ def make_compiled_executor(gm):
                 continue
             if name == "add_":
                 env[n.args[0]] = env[n.args[0]] + args[1]
+                env[n] = env[n.args[0]]
+                continue
+            if name in ("addmm_", "baddbmm_", "addbmm_", "addmv_",
+                        "addcmul_", "addcdiv_"):
+                # in-place BLAS: rebind the operand like add_/index_copy_
+                env[n.args[0]] = ATEN_TABLE[name](
+                    env[n.args[0]], *args[1:], **kwargs)
                 env[n] = env[n.args[0]]
                 continue
             if name == "scaled_dot_product_attention":

@@ -3347,6 +3347,165 @@ class TestHistogramFamily(unittest.TestCase):
         from mlx.omarchy_torch import ATEN_TABLE
 
         torch.manual_seed(31)
+
+        def to_t(v):
+            return torch.from_numpy(np.array(v))
+
+        a = torch.randn(3)
+        got = to_t(ATEN_TABLE["constant_pad_nd"](mx.array(a.numpy()),
+                                                 [1, 2], 9.0))
+        ref = torch.ops.aten.constant_pad_nd.default(a, [1, 2], 9.0)
+        self.assertTrue(torch.allclose(got, ref), (got, ref))
+        # multi-dim constant pad, zero-length pad pairs included
+        b = torch.randn(2, 4, 5)
+        got = to_t(ATEN_TABLE["constant_pad_nd"](mx.array(b.numpy()),
+                                                 [0, 1, 2, 0, 1, 0], -3.0))
+        ref = torch.ops.aten.constant_pad_nd.default(b, [0, 1, 2, 0, 1, 0],
+                                                     -3.0)
+        self.assertTrue(torch.allclose(got, ref), (got, ref))
+
+        cases = (
+            ("reflection_pad1d", torch.randn(1, 5), [2, 2]),
+            ("reflection_pad2d", torch.randn(1, 1, 4, 5), [1, 2, 3, 2]),
+            ("reflection_pad3d", torch.randn(1, 1, 3, 4, 5),
+             [1, 2, 1, 1, 2, 1]),
+            ("replication_pad1d", torch.randn(1, 5), [2, 2]),
+            ("replication_pad2d", torch.randn(1, 1, 4, 5), [1, 2, 3, 2]),
+            ("replication_pad3d", torch.randn(1, 1, 3, 4, 5),
+             [1, 2, 1, 1, 2, 1]),
+        )
+        for name, x, pad in cases:
+            ref = getattr(torch.ops.aten, name).default(x, pad)
+            got = to_t(ATEN_TABLE[name](mx.array(x.numpy()), pad))
+            self.assertTrue(torch.allclose(got, ref, atol=1e-6),
+                            (name, got, ref))
+            # backward folds the pad region back to input coordinates
+            go = torch.randn(ref.shape)
+            ref_b = getattr(torch.ops.aten, name + "_backward").default(
+                go, x, pad)
+            got_b = to_t(ATEN_TABLE[name + "_backward"](
+                mx.array(go.numpy()), mx.array(x.numpy()), pad))
+            self.assertTrue(torch.allclose(got_b, ref_b, atol=1e-6),
+                            (name + "_backward", got_b, ref_b))
+        # reflection pad >= dim defers (torch errors)
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["reflection_pad1d"](mx.array(torch.randn(1, 5).numpy()),
+                                           [5, 0])
+    def test_blas_extras_parity(self):
+        """PT-AL-ai: addbmm/addcmul/addcdiv/addmv/addr/addmm_/baddbmm_/
+        dot/vdot/mv/linear — beta/alpha scaling, broadcast self for the
+        functional ops, exact-shape self for the *_ spellings."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(31)
+
+        def to_t(v):
+            return torch.from_numpy(np.array(v))
+        v1, v2 = torch.randn(4), torch.randn(4)
+        for name in ("dot", "vdot"):
+            ref = getattr(torch.ops.aten, name).default(v1, v2)
+            got = to_t(ATEN_TABLE[name](mx.array(v1.numpy()),
+                                        mx.array(v2.numpy())))
+            self.assertTrue(torch.allclose(got, ref, atol=1e-5), (name,))
+        z1 = torch.randn(3, dtype=torch.complex64)
+        z2 = torch.randn(3, dtype=torch.complex64)
+        ref = torch.ops.aten.vdot.default(z1, z2)
+        got = to_t(ATEN_TABLE["vdot"](mx.array(z1.numpy()),
+                                      mx.array(z2.numpy())))
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5), (got, ref))
+
+        m, v = torch.randn(3, 4), torch.randn(4)
+        got = to_t(ATEN_TABLE["mv"](mx.array(m.numpy()),
+                                    mx.array(v.numpy())))
+        self.assertTrue(torch.allclose(got, torch.ops.aten.mv.default(m, v)))
+
+        # beta/alpha + broadcast self on the functional spellings
+        b = torch.randn(3)
+        got = to_t(ATEN_TABLE["addmv"](mx.array(b.numpy()),
+                                       mx.array(m.numpy()),
+                                       mx.array(v.numpy()), 2, 0.5))
+        ref = torch.ops.aten.addmv.default(b, m, v, beta=2, alpha=0.5)
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5))
+        got = to_t(ATEN_TABLE["addmv_"](mx.array(b.numpy()),
+                                        mx.array(m.numpy()),
+                                        mx.array(v.numpy()), 2, 0.5))
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5))
+
+        b2, v3, v4 = torch.randn(3, 4), torch.randn(3), torch.randn(4)
+        got = to_t(ATEN_TABLE["addr"](mx.array(b2.numpy()),
+                                      mx.array(v3.numpy()),
+                                      mx.array(v4.numpy()), 1, 2))
+        ref = torch.ops.aten.addr.default(b2, v3, v4, beta=1, alpha=2)
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5))
+
+        bb = torch.randn(4, 5)
+        m1, m2 = torch.randn(2, 4, 3), torch.randn(2, 3, 5)
+        for name in ("addbmm", "addbmm_"):
+            got = to_t(ATEN_TABLE[name](mx.array(bb.numpy()),
+                                        mx.array(m1.numpy()),
+                                        mx.array(m2.numpy()), 1, 2))
+            ref = torch.ops.aten.addbmm.default(bb, m1, m2, beta=1, alpha=2)
+            self.assertTrue(torch.allclose(got, ref, atol=1e-5), (name,))
+        bb3 = torch.randn(2, 4, 5)
+        got = to_t(ATEN_TABLE["baddbmm_"](mx.array(bb3.numpy()),
+                                          mx.array(m1.numpy()),
+                                          mx.array(m2.numpy()), 1, 2))
+        ref = torch.ops.aten.baddbmm.default(bb3, m1, m2, beta=1, alpha=2)
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5))
+
+        t1, t2 = torch.randn(6), torch.randn(6)
+        t3 = torch.randn(6).abs() + 1
+        for name, value in (("addcmul", 2), ("addcmul_", 2),
+                            ("addcdiv", 0.5), ("addcdiv_", 0.5)):
+            ref = getattr(torch.ops.aten, name.rstrip("_")).default(
+                t1, t2, t3, value=value)
+            got = to_t(ATEN_TABLE[name](mx.array(t1.numpy()),
+                                        mx.array(t2.numpy()),
+                                        mx.array(t3.numpy()), value))
+            self.assertTrue(torch.allclose(got, ref, atol=1e-5), (name,))
+
+        a4, a5 = torch.randn(4, 3), torch.randn(3, 5)
+        prod = a4 @ a5
+        got = to_t(ATEN_TABLE["addmm_"](mx.array(prod.numpy()),
+                                        mx.array(a4.numpy()),
+                                        mx.array(a5.numpy()), 2, 0.5))
+        ref = torch.ops.aten.addmm.default(prod, a4, a5, beta=2, alpha=0.5)
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5))
+
+        # *_ spellings reject a self whose shape != out (torch: Bad
+        # in-place call) — we defer
+        for name, args in (
+            ("addmm_", (mx.array(torch.randn(5).numpy()),
+                        mx.array(a4.numpy()), mx.array(a5.numpy()), 1, 1)),
+            ("addcmul_", (mx.array(torch.randn(2, 3).numpy()),
+                          mx.array(t2.numpy()), mx.array(t3.numpy()), 1)),
+        ):
+            with self.assertRaises(NotImplementedError, msg=name):
+                ATEN_TABLE[name](*args)
+
+        # linear: bias, no-bias, and batched input
+        x, w, bias = torch.randn(2, 4), torch.randn(6, 4), torch.randn(6)
+        got = to_t(ATEN_TABLE["linear"](mx.array(x.numpy()),
+                                        mx.array(w.numpy()),
+                                        mx.array(bias.numpy())))
+        self.assertTrue(torch.allclose(
+            got, torch.ops.aten.linear.default(x, w, bias), atol=1e-5))
+        got = to_t(ATEN_TABLE["linear"](mx.array(x.numpy()),
+                                        mx.array(w.numpy())))
+        self.assertTrue(torch.allclose(
+            got, torch.ops.aten.linear.default(x, w), atol=1e-5))
+        xb = torch.randn(2, 3, 4)
+        got = to_t(ATEN_TABLE["linear"](mx.array(xb.numpy()),
+                                        mx.array(w.numpy()),
+                                        mx.array(bias.numpy())))
+        self.assertTrue(torch.allclose(
+            got, torch.ops.aten.linear.default(xb, w, bias), atol=1e-5))
+
+
     def test_loss_family_parity(self):
         """PT-AL-r: loss functions — mse/l1/smooth_l1/huber, nll_loss
         (weight + ignore_index, mean divides by total weight),
@@ -3634,49 +3793,6 @@ class TestHistogramFamily(unittest.TestCase):
             ATEN_TABLE["cross_entropy"](
                 mx.array(logits.numpy()), tm, None, 1, -100, 1.5)
 
-        def to_t(v):
-            return torch.from_numpy(np.array(v))
-
-        a = torch.randn(3)
-        got = to_t(ATEN_TABLE["constant_pad_nd"](mx.array(a.numpy()),
-                                                 [1, 2], 9.0))
-        ref = torch.ops.aten.constant_pad_nd.default(a, [1, 2], 9.0)
-        self.assertTrue(torch.allclose(got, ref), (got, ref))
-        # multi-dim constant pad, zero-length pad pairs included
-        b = torch.randn(2, 4, 5)
-        got = to_t(ATEN_TABLE["constant_pad_nd"](mx.array(b.numpy()),
-                                                 [0, 1, 2, 0, 1, 0], -3.0))
-        ref = torch.ops.aten.constant_pad_nd.default(b, [0, 1, 2, 0, 1, 0],
-                                                     -3.0)
-        self.assertTrue(torch.allclose(got, ref), (got, ref))
-
-        cases = (
-            ("reflection_pad1d", torch.randn(1, 5), [2, 2]),
-            ("reflection_pad2d", torch.randn(1, 1, 4, 5), [1, 2, 3, 2]),
-            ("reflection_pad3d", torch.randn(1, 1, 3, 4, 5),
-             [1, 2, 1, 1, 2, 1]),
-            ("replication_pad1d", torch.randn(1, 5), [2, 2]),
-            ("replication_pad2d", torch.randn(1, 1, 4, 5), [1, 2, 3, 2]),
-            ("replication_pad3d", torch.randn(1, 1, 3, 4, 5),
-             [1, 2, 1, 1, 2, 1]),
-        )
-        for name, x, pad in cases:
-            ref = getattr(torch.ops.aten, name).default(x, pad)
-            got = to_t(ATEN_TABLE[name](mx.array(x.numpy()), pad))
-            self.assertTrue(torch.allclose(got, ref, atol=1e-6),
-                            (name, got, ref))
-            # backward folds the pad region back to input coordinates
-            go = torch.randn(ref.shape)
-            ref_b = getattr(torch.ops.aten, name + "_backward").default(
-                go, x, pad)
-            got_b = to_t(ATEN_TABLE[name + "_backward"](
-                mx.array(go.numpy()), mx.array(x.numpy()), pad))
-            self.assertTrue(torch.allclose(got_b, ref_b, atol=1e-6),
-                            (name + "_backward", got_b, ref_b))
-        # reflection pad >= dim defers (torch errors)
-        with self.assertRaises(NotImplementedError):
-            ATEN_TABLE["reflection_pad1d"](mx.array(torch.randn(1, 5).numpy()),
-                                           [5, 0])
         torch.manual_seed(13)
         x = torch.randn(2, 3)
         m = mx.array(x.numpy())
