@@ -24,10 +24,11 @@ def _check(row, k):
     # the permutation property: every row index exactly once
     assert sorted(got.tolist()) == list(range(len(row))), (got, row)
     # the partition property: nothing left of the boundary larger than the
-    # value at the boundary
+    # value at the boundary, and the boundary holds the k-th largest value
     vals = row[got]
     boundary = len(row) - k
     assert vals[:boundary].max(initial=-np.inf) <= vals[boundary:].min(), vals
+    assert vals[boundary] == np.sort(row)[-k], (vals[boundary], np.sort(row)[-k])
     # the tail set equals numpy's tail set (order-insensitive), and the
     # selected values match numpy's selection
     assert sorted(row[np.sort(ref[-k:])].tolist()) == sorted(
@@ -44,6 +45,10 @@ def test_argpartition_negative_kth_router_row():
     # a row with heavy ties (quantized-style repeated scores)
     row_t = np.round(rng.standard_normal(256) * 2).astype(np.float32) / 2
     _check(row_t, 8)
+    # wEK's tie repro: the threshold-tied values must sit at the boundary,
+    # so a[n-k] is the k-th largest (the backfill lands before candidates)
+    row_w = np.array([3.0, 1.0, 2.0, 2.0, 0.0], dtype=np.float32)
+    _check(row_w, 2)
 
 
 def test_argpartition_negative_kth_shapes_and_dtypes():

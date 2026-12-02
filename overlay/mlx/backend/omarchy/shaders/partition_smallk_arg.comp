@@ -276,7 +276,10 @@ void main() {
       lead++;
     } else if (key == s_threshold) {
       if (eqrank < backfill) {
-        output_data.indices[out_base + kth + s_count + eqrank] = i;
+        // The kth position must hold the k-th largest value, which is the
+        // threshold when ties reach the tail: the eq backfill lands first
+        // (numpy's argpartition([3,1,2,2,0], -2) = [1, 0, 2, 2, 3]).
+        output_data.indices[out_base + kth + eqrank] = i;
       } else {
         output_data.indices[out_base + lead] = i;
         lead++;
@@ -286,6 +289,6 @@ void main() {
   }
   barrier();
   for (uint i = tid; i < s_count; i += WG) {
-    output_data.indices[out_base + kth + i] = s_cand_idx[k - s_count + i];
+    output_data.indices[out_base + kth + backfill + i] = s_cand_idx[k - s_count + i];
   }
 }
