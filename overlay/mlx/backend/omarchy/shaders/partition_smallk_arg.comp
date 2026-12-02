@@ -112,8 +112,8 @@ shared uint s_prefix;
 shared uint s_rank;
 shared uint s_threshold;
 shared uint s_count;
-shared uint s_eq_count;
-shared uint s_below_count;
+shared uint s_tbelow[WG];
+shared uint s_teq[WG];
 shared uint s_cand_key[kMaxTopK];
 shared uint s_cand_idx[kMaxTopK];
 
@@ -175,12 +175,10 @@ void main() {
   s_threshold = prefix;
 
   // Gather: keys above the threshold are tail candidates (with their row
-  // indices); the at-threshold entries backfill and fill the middle band
-  // in row order, so ties are deterministic.
+  // indices); the rest of the window pads with the threshold key so the
+  // sort leaves the candidates at the top band [k - s_count, k).
   if (tid == 0u) {
     s_count = 0u;
-    s_eq_count = 0u;
-    s_below_count = 0u;
   }
   barrier();
   for (uint i = tid; i < n; i += WG) {
@@ -188,18 +186,6 @@ void main() {
     if (key > s_threshold) {
       uint slot = atomicAdd(s_count, 1u);
       if (slot < k) {
-        s_cand_key[slot] = key;
-        s_cand_idx[slot] = i;
-      }
-    }
-  }
-  barrier();
-  for (uint i = tid; i < n; i += WG) {
-    uint key = key_of(load_value(base + i));
-    if (key == s_threshold) {
-      uint eq_slot = atomicAdd(s_eq_count, 1u);
-      if (eq_slot < k - s_count) {
-        uint slot = s_count + eq_slot;
         s_cand_key[slot] = key;
         s_cand_idx[slot] = i;
       }
@@ -230,11 +216,12 @@ void main() {
         if (partner > i) {
           uint a = s_cand_key[i];
           uint b = s_cand_key[partner];
+          uint ia = s_cand_idx[i];
+          uint ib = s_cand_idx[partner];
           bool up = (i & size) == 0u;
-          if (up == (a > b)) {
+          if (up == (a > b || (a == b && ia > ib))) {
             s_cand_key[i] = b;
             s_cand_key[partner] = a;
-            uint ia = s_cand_idx[i];
             s_cand_idx[i] = s_cand_idx[partner];
             s_cand_idx[partner] = ia;
           }
@@ -244,37 +231,61 @@ void main() {
     }
   }
 
-  // Emit the full permutation in one pass: each element claims its
-  // destination band atomically. Sub-threshold indices fill the leading
-  // band [0, kth) in gather order (any order satisfies the partition
-  // property). At-threshold indices fill the tail backfill [kth+s_count,
-  // kth+k) first and then the middle band [kth+k, n) - the emit order is
-  // deterministic because it is a row-strided pass. Keys above the
-  // threshold cannot exist in the emit pass: the radix select picked the
-  // threshold as the k-th largest key, and the s_count above-threshold
-  // candidates are written from the sorted window afterwards.
-  if (tid == 0u) {
-    s_eq_count = 0u;
-    s_below_count = 0u;
-  }
-  barrier();
-  for (uint i = tid; i < n; i += WG) {
+  // Emit the full permutation in one pass. Each thread owns a contiguous
+  // slice of the row, so ties resolve by row index - deterministic, no
+  // atomics. The lead band [0, kth) holds everything not selected:
+  // below-threshold elements plus the tied elements past the backfill,
+  // always exactly kth of them.
+  uint slice = (n + WG - 1u) / WG;
+  uint i0 = tid * slice;
+  uint i1 = min(i0 + slice, n);
+  uint my_below = 0u;
+  uint my_eq = 0u;
+  for (uint i = i0; i < i1; ++i) {
     uint key = key_of(load_value(base + i));
     if (key < s_threshold) {
-      uint dest = atomicAdd(s_below_count, 1u);
-      output_data.indices[out_base + dest] = i;
+      my_below++;
     } else if (key == s_threshold) {
-      uint eq_slot = atomicAdd(s_eq_count, 1u);
-      uint backfill = k - s_count;
-      if (eq_slot < backfill) {
-        output_data.indices[out_base + kth + s_count + eq_slot] = i;
+      my_eq++;
+    }
+  }
+  s_tbelow[tid] = my_below;
+  s_teq[tid] = my_eq;
+  barrier();
+  if (tid == 0u) {
+    uint run_b = 0u;
+    uint run_e = 0u;
+    for (uint t = 0u; t < WG; ++t) {
+      uint tb = s_tbelow[t];
+      uint te = s_teq[t];
+      s_tbelow[t] = run_b;
+      s_teq[t] = run_e;
+      run_b += tb;
+      run_e += te;
+    }
+  }
+  barrier();
+  uint backfill = k - s_count;
+  uint lead = s_tbelow[tid] +
+      (s_teq[tid] > backfill ? s_teq[tid] - backfill : 0u);
+  uint eqrank = s_teq[tid];
+  for (uint i = i0; i < i1; ++i) {
+    uint key = key_of(load_value(base + i));
+    if (key < s_threshold) {
+      output_data.indices[out_base + lead] = i;
+      lead++;
+    } else if (key == s_threshold) {
+      if (eqrank < backfill) {
+        output_data.indices[out_base + kth + s_count + eqrank] = i;
       } else {
-        output_data.indices[out_base + kth + k + (eq_slot - backfill)] = i;
+        output_data.indices[out_base + lead] = i;
+        lead++;
       }
+      eqrank++;
     }
   }
   barrier();
   for (uint i = tid; i < s_count; i += WG) {
-    output_data.indices[out_base + kth + i] = s_cand_idx[i];
+    output_data.indices[out_base + kth + i] = s_cand_idx[k - s_count + i];
   }
 }
