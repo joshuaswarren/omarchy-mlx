@@ -4285,63 +4285,6 @@ void dispatch_gather_qmm(
     params.shape[2] = checked_u32(scales_d.offset() / 4, tag, out);
     params.in_strides[0] = checked_u32(lhs_d.offset() / 4, tag, out);
     params.out_strides[0] = checked_u32(rhs_d.offset() / 4, tag, out);
-
-    // Small-batch expert-grouped route for speculative verification (16 <=
-    // index_count <= 128, e.g. L = 2..16 x top-8): 1-WG planner packs up to 4
-    // tokens sharing the same expert into one group descriptor so the grouped
-    // word-per-lane kernel reads/unpacks each expert weight matrix once per
-    // group with zero sorting, zero unsort copy, and 0-ULP bit-identical FMA.
-    // MLX_OMARCHY_GATHER_QMM_FP_GROUPED=0 falls back to GatherQmmFpWord*.
-    const char* grouped_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP_GROUPED");
-    const bool use_fp_grouped =
-        (grouped_env == nullptr || grouped_env[0] != '0') &&
-        (out.dtype() == bfloat16 || out.dtype() == float16) &&
-        index_count >= 16u && index_count <= 128u &&
-        encoder.device().capabilities().max_compute_shared_memory_size >= 2048u;
-    if (use_fp_grouped) {
-      array plan(
-          Shape{static_cast<int>(4u + index_count * 10u)}, uint32, nullptr, {});
-      plan.set_data(allocate_omarchy(plan.nbytes()));
-      encoder.add_temporary(plan);
-
-      omarchy::ComputeParams plan_params;
-      plan_params.count = checked_u32(index_count, tag, out);
-      plan_params.in_strides[0] = params.in_strides[0];
-      plan_params.out_strides[0] = params.out_strides[0];
-      std::array<omarchy::ComputeBinding, 3> plan_bindings{
-          binding(lhs_d), binding(rhs_d), binding(plan)};
-      encoder.dispatch_compute(
-          omarchy::ComputeKernel::GatherQmmFpGroupPlan,
-          plan_bindings,
-          plan_params,
-          1u,
-          1u,
-          1u);
-
-      std::array<omarchy::ComputeBinding, 6> grouped_bindings{
-          binding(x_d),
-          binding(scales_d),
-          binding(w_d),
-          binding(out),
-          binding(plan),
-          gs_d ? binding(*gs_d) : binding(plan)};
-      const omarchy::ComputeKernel grouped_kernel =
-          out.dtype() == float16
-              ? omarchy::ComputeKernel::GatherQmmFpWordGroupedF16
-              : omarchy::ComputeKernel::GatherQmmFpWordGroupedBF16;
-      const uint64_t sg_per_group = (static_cast<uint64_t>(n) + 1u) / 2u;
-      const uint64_t max_sgs = static_cast<uint64_t>(index_count) * sg_per_group;
-      const uint64_t max_wgs64 = (max_sgs + 3u) / 4u;
-      const uint32_t max_wgs = checked_u32(max_wgs64, tag, out);
-      const uint32_t ggx = std::min(max_wgs, omarchy::kMaxComputeGroupCountX);
-      const uint32_t ggz =
-          (max_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
-          omarchy::kMaxComputeGroupCountX;
-      encoder.dispatch_compute(
-          grouped_kernel, grouped_bindings, params, ggx, 1u, ggz);
-      return;
-    }
-
     std::array<omarchy::ComputeBinding, 7> fp_direct_bindings{
         binding(x_d),
         binding(scales_d),

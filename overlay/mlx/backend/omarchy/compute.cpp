@@ -770,9 +770,6 @@
 #include "inkling_rms_norm_cast_sg32_bf16.h"
 #include "gather_qmm_tile_fp_f16.h"
 #include "gather_qmm_tile_fp_bf16.h"
-#include "gather_qmm_fp_group_plan.h"
-#include "gather_qmm_fp_word_grouped_f16.h"
-#include "gather_qmm_fp_word_grouped_bf16.h"
 #include "qmm_vec6_c4r1_f16.h"
 #include "qmm_vec6_c1r8_f16.h"
 #include "qmm_vec6_c4r1_bf16.h"
@@ -2672,12 +2669,6 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_tile_fp_f16, gather_qmm_tile_fp_f16_size};
     case ComputeKernel::GatherQmmTileFpBF16:
       return {gather_qmm_tile_fp_bf16, gather_qmm_tile_fp_bf16_size};
-    case ComputeKernel::GatherQmmFpGroupPlan:
-      return {gather_qmm_fp_group_plan, gather_qmm_fp_group_plan_size};
-    case ComputeKernel::GatherQmmFpWordGroupedF16:
-      return {gather_qmm_fp_word_grouped_f16, gather_qmm_fp_word_grouped_f16_size};
-    case ComputeKernel::GatherQmmFpWordGroupedBF16:
-      return {gather_qmm_fp_word_grouped_bf16, gather_qmm_fp_word_grouped_bf16_size};
     case ComputeKernel::QmmVec6C4R1F16:
       return {qmm_vec6_c4r1_f16, qmm_vec6_c4r1_f16_size};
     case ComputeKernel::QmmVec6C1R8F16:
@@ -3177,8 +3168,6 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmFpWordF32:
     case ComputeKernel::GatherQmmFpWordF16:
     case ComputeKernel::GatherQmmFpWordBF16:
-    case ComputeKernel::GatherQmmFpWordGroupedF16:
-    case ComputeKernel::GatherQmmFpWordGroupedBF16:
     // Per-token recurrent GDN prefill scan
     // (gated_delta_prefill_recur32.comp): one 128-lane workgroup per
     // four (hv, dv) rows.
