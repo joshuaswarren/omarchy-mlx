@@ -69,6 +69,15 @@ KNOBS = [
     ("decode", "MLX_OMARCHY_SDPA_SPLIT_QROPE", "1", "split qrope"),
     ("decode", "MLX_OMARCHY_SDPA_BF16_FUSED_PART", "1",
      "forces the fused-part arm on"),
+    ("decode", "MLX_OMARCHY_QMM_MMA_ROWS", "1",
+     "diverts 4-16 row qmm to the coopmat tile (the verify/Batch8 path); "
+     "accumulation order differs so DIVERGED is expected, judge by argmax"),
+    ("decode", "MLX_OMARCHY_GEMV_BALANCED_QKV", "1",
+     "balanced qkv gemv route, =1 enables on any part"),
+    ("decode", "MLX_OMARCHY_QMV_SMALL_T", "8",
+     "small-T GEMV cap 4->8 rows; measured negative above 4 on G13G"),
+    ("decode", "MLX_OMARCHY_QMM_DUAL_OUT", "1",
+     "dual-out grouped qmm route, opt-in"),
     # --- decode: norm/swiglu/word variants (documented bit-identical)
     ("decode", "MLX_OMARCHY_RESNORM_VEC", "1", "resnorm vec, 2x8w2 parts"),
     ("decode", "MLX_OMARCHY_RESNORM_VEC4", "1", "resnorm vec4"),
@@ -90,6 +99,11 @@ KNOBS = [
     ("decode", "MLX_OMARCHY_NORM_APPLE_128", "1", "norm apple128"),
     # --- decode: vocab tail / greedy head (once per token, wide)
     ("decode", "MLX_OMARCHY_GREEDY_WORD", "1", "greedy word-over-staged"),
+    ("decode", "MLX_OMARCHY_GREEDY_FUSE", "1",
+     "greedy head 8 stages -> 3 dispatches, opt-in"),
+    # --- inkling-specific fusions (M5 target model)
+    ("decode", "MLX_OMARCHY_INKLING_FUSE_MGNORM", "1",
+     "1-dispatch msg-gate postnorm; measured worse on M1 Max, M5 unknown"),
     # --- moe/gather (Inkling MoE path; M5 coopmat16 + NAX candidates)
     ("moe", "MLX_OMARCHY_GATHER_QMM_TILE", "1", "gather qmm tile"),
     ("moe", "MLX_OMARCHY_GATHER_QMM_COOPMAT16", "1",
@@ -97,6 +111,10 @@ KNOBS = [
     ("moe", "MLX_OMARCHY_GATHER_MM_COOPMAT16", "1", "M5 NAX gather mm"),
     ("moe", "MLX_OMARCHY_QMM_INTEL", "1", "intel-shaped coopmat prefill"),
     ("moe", "MLX_OMARCHY_QMM_BF16W", "1", "bf16w two-pass transposed qmm"),
+    ("moe", "MLX_OMARCHY_QMM_VEC_TOKEN_MULTI", "1",
+     "grouped GEMV token-multi planner opt-in"),
+    ("moe", "MLX_OMARCHY_QMM_VEC_TOKEN_FOLD", "1",
+     "grouped GEMV token-fold planner opt-in"),
     # --- attn-shape: multi-value or opt-in routes
     ("attn", "MLX_OMARCHY_SDPA_G13C_BLK", "2", "blocked-online blk=2"),
     ("attn", "MLX_OMARCHY_SDPA_G13C_BLK", "4", "blocked-online blk=4"),
