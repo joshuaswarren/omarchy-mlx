@@ -25574,13 +25574,33 @@ void InklingMessageGatePreDown::eval_gpu(
 
   std::array<omarchy::ComputeBinding, 4> bindings{
       binding(hv), binding(mv), binding(wv), binding(out)};
-  encoder.dispatch_compute(
-      omarchy::ComputeKernel::InklingMessageGatePreDownBF16,
-      bindings,
-      params,
-      checked_u32(R, tag, out),
-      checked_u32(N, tag, out),
-      1u);
+  // Workgroup-per-token variant: one norm reduction + one staged bf16 copy
+  // per token instead of R passes over both input rows. Eligible when the
+  // shared-staged normed vector (2*D packed bf16) fits and R fits the
+  // four-lanes-per-row fanout. MLX_OMARCHY_MG_PREDOWN_TOKEN=0 keeps the
+  // row-per-workgroup kernel for A/B.
+  const char* tok_env = omarchy::env_str("MLX_OMARCHY_MG_PREDOWN_TOKEN");
+  const bool token_env_off = tok_env != nullptr && std::strcmp(tok_env, "0") == 0;
+  const auto& mg_caps = omarchy::device(s.device.index).capabilities();
+  const bool token_ok = !token_env_off && R <= 64u && D <= 4096u &&
+      mg_caps.max_compute_shared_memory_size >= 20480u;
+  if (token_ok) {
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingMessageGatePreDownTokenBF16,
+        bindings,
+        params,
+        1u,
+        checked_u32(N, tag, out),
+        1u);
+  } else {
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingMessageGatePreDownBF16,
+        bindings,
+        params,
+        checked_u32(R, tag, out),
+        checked_u32(N, tag, out),
+        1u);
+  }
 }
 
 
