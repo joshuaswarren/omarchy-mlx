@@ -1477,6 +1477,23 @@ inline bool sdpa_decode_f16_without_coopmat_part(
   return sdpa_decode_f16_two_pass_blocks(keys) == 0u;
 }
 
+// Fused one-pass bf16 decode SDPA (SdpaDecodeNativeBF16Hd* and the
+// rows/batch variants routed through decode_bf16_ready): the parts
+// where the arm's bitwise-identity contract with the f32-score
+// composition holds. The contract was qualified on G13/G14/G15/G16
+// silicon; the first G17C run (Apple M5 Max B1, capsim m5-g17c,
+// 2026-12-02) stored ~1.3e3 words different from the composition, so
+// the part keeps the composition until the arm is re-qualified there.
+// MLX_OMARCHY_SDPA_BF16_FUSED_PART=1 forces the arm on for
+// re-qualification; 0 forces the composition.
+// Pure.
+inline bool sdpa_decode_bf16_fused_part(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_BF16_FUSED_PART")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G17C") == std::string::npos;
+}
+
 // Two-pass bf16 4-bit/group-64 prefill (MLX_OMARCHY_QMM_BF16W unset): the parts where a transposed quantized_matmul with enough
 // rows (qmm_bf16w_rows_ok) dequantizes the weight to bf16 once (the affine Dequant kernel) and contracts it with the dense bf16
 // matmul, instead of dequantizing to float32 tiles inside the cooperative-matrix qmm kernel. Rounding the weight to bf16 before the

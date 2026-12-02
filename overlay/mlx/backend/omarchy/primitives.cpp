@@ -21092,7 +21092,8 @@ void ScaledDotProductAttention::eval_gpu(
       decode_caps.max_compute_work_group_invocations >= 256u &&
       decode_caps.max_compute_work_group_size[0] >= 256u &&
       decode_caps.max_compute_shared_memory_size >=
-          decode_bf16_shared_required;
+          decode_bf16_shared_required &&
+      omarchy::sdpa_decode_bf16_fused_part(decode_caps.device_name);
   const bool decode_bf16_probe = q.dtype() == bfloat16;
   const bool decode_route_ready =
       decode_bf16_probe ? decode_bf16_ready : decode_subgroup_ready;
