@@ -1677,6 +1677,11 @@ enum class ComputeKernel : uint16_t {
   // hi+lo bf16 split with exact float32 Tinv). Appended before Count so earlier
   // ComputeKernel ids stay stable.
   GatedDeltaPrefillCoopmat16NaxBF16,
+  // Fused single-pass 16x16x16 bf16 cooperative-matrix dense affine prefill
+  // (shaders/qmm_prefill_coopmat16_nax_bf16.comp, q4/q8 group 32/64/128,
+  // four 32-lane subgroups, 64x64x32 tile). Appended before Count so earlier
+  // ComputeKernel ids stay stable.
+  QmmPrefillCoopmat16NaxBF16,
   Count,
 };
 

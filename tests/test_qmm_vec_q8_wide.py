@@ -136,7 +136,7 @@ def test_contract() -> None:
         "QmmVecWordSubgroupBF16Q8G64R2S16W2",
         "QmmVecWordSubgroupBF16Q8G32R2S16W2",
     ):
-        assert k in entries[-5:-1]
+        assert entries.index("SdpaCausalFlashCoopmat16NaxBF16") < entries.index(k) < entries.index("Count")
 
 
 def test_bit_exact_w2_and_g128() -> None:

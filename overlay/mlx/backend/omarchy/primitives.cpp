@@ -9986,6 +9986,36 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
+  bool use_qmm_nax_bf16 = false;
+#ifdef MLX_OMARCHY_BF16_DIRECT
+  {
+    constexpr uint32_t kQmmNaxBf16SharedBytes =
+        (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u;
+    const char* nax_bf16_env = omarchy::env_str("MLX_OMARCHY_QMM_NAX_BF16");
+    const bool nax_bf16_forced = nax_bf16_env != nullptr &&
+        nax_bf16_env[0] != '\0' && nax_bf16_env[0] != '0';
+    const int nax_min_m = nax_bf16_forced ? 8 : 16;
+    const bool nax_format_ok = (bits_ == 4 || bits_ == 8) &&
+        (group_size_ == 32 || group_size_ == 64 || group_size_ == 128);
+    use_qmm_nax_bf16 = tile_path && rb_enabled && !coopmat_disabled &&
+        transpose_ && nax_format_ok &&
+        out.dtype() == bfloat16 && x_d.dtype() == bfloat16 &&
+        scales_d.dtype() == bfloat16 && biases_d.dtype() == bfloat16 &&
+        x.ndim() >= 2 && m >= nax_min_m && n > 0 &&
+        k % 32 == 0 && k % group_size_ == 0 &&
+        omarchy::qmm_prefill_nax_bf16_default_part(coopmat_caps.device_name) &&
+        coopmat_caps.storage_buffer_16bit_access &&
+        coopmat_caps.cooperative_matrix_bf16 &&
+        omarchy::cooperative_matrix_advertises(
+            coopmat_caps.cooperative_matrix_shapes,
+            omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+        (coopmat_caps.subgroup_size == 32u ||
+         coopmat_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+        kQmmNaxBf16SharedBytes <= coopmat_caps.max_compute_shared_memory_size &&
+        encoder.device().compute().binding_limit() >= 5;
+  }
+#endif
+
   // Two-pass bf16 prefill (MLX_OMARCHY_QMM_BF16W, read live): a bf16
   // 4-bit/group-64 transposed product with enough rows
   // (omarchy::qmm_bf16w_rows_ok) against one 2D weight dequantizes the
@@ -10008,7 +10038,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           static_cast<size_t>(n), static_cast<size_t>(k))) {
     const int bf16w_env = decode_path_override("MLX_OMARCHY_QMM_BF16W");
     if (bf16w_env > 0 ||
-        (bf16w_env < 0 &&
+        (!use_qmm_nax_bf16 && bf16w_env < 0 &&
             omarchy::qmm_bf16w_default_part(coopmat_caps))) {
       array deq(Shape{n, k}, bfloat16, nullptr, {});
       dispatch_affine_dequantize(
@@ -10523,6 +10553,39 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     // coopmat block below is unaffected. Same alignment, grid and
     // contraction-class split as the f16 route.
 #ifdef MLX_OMARCHY_BF16_DIRECT
+    if (use_qmm_nax_bf16) {
+      const auto& nax_hw = encoder.device().hardware_capabilities();
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          coopmat_caps,
+          true,
+          "QmmPrefillCoopmat16NaxBF16",
+          "cooperative_matrix_bf16_16x16x16+subgroup_size==32||pin32_wg>=128",
+          nax_hw.cooperative_matrix_bf16 &&
+              omarchy::cooperative_matrix_advertises(
+                  nax_hw.cooperative_matrix_shapes,
+                  omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+              (nax_hw.subgroup_size == 32u ||
+               nax_hw.subgroup_size_32_admitted_max_wg >= 128u));
+      dispatch_qmm_out_rows(
+          encoder,
+          out,
+          bindings,
+          params,
+          [&](std::span<const omarchy::ComputeBinding> cb,
+              const omarchy::ComputeParams& cp) {
+            encoder.dispatch_compute(
+                omarchy::ComputeKernel::QmmPrefillCoopmat16NaxBF16,
+                cb,
+                cp,
+                std::min((cp.matrix_n + 63u) / 64u,
+                         omarchy::kMaxComputeGroupCountX),
+                std::min((cp.matrix_m + 63u) / 64u,
+                         omarchy::kMaxComputeGroupCountX),
+                std::min(cp.shape[0], omarchy::kMaxComputeGroupCountX));
+          });
+      return;
+    }
     // The kernel's global A-tile loads read whole 16-row blocks, so the
     // route only takes calls whose matrix_m is a multiple of the tile
     // height; other rows keep the FMA path below. !coopmat_disabled
