@@ -5040,6 +5040,258 @@ def _gelu_tanh(a):
         math.sqrt(2.0 / math.pi) * (a + 0.044715 * a * a * a)))
 
 
+def _spec_poly(a, n, p1, rec):
+    # aten.special_<polynomial>(x, n): n is a per-element degree tensor
+    # broadcasting against x (floats truncate, negatives -> 0). Every
+    # orthopoly here has p_0 = 1; the recurrence runs k=1..max(n) and
+    # each element keeps the degree its own n selects.
+    x = _mx(a)
+    nn = np.asarray(_mx(n)).astype(np.int64)
+    shape = np.broadcast_shapes(np.asarray(x).shape, nn.shape)
+    x = mx.broadcast_to(x, shape)
+    nn = np.broadcast_to(nn, shape)
+    r = mx.where(mx.array(nn == 0), mx.ones_like(x), mx.zeros_like(x))
+    pk, pkm1 = p1(x), mx.ones_like(x)
+    for k in range(1, int(nn.max(initial=0)) + 1):
+        r = mx.where(mx.array(nn == k), pk, r)
+        pk, pkm1 = rec(k, x, pk, pkm1), pk
+    return r
+
+
+def _poly_seed(a, kind):
+    # (p1(x), rec(k, x, pk, pkm1)) for each family. T/U/V/W share the
+    # 2x*pk - pkm1 recurrence and differ only in p_1.
+    two_x = lambda x: 2.0 * x
+    rec_std = lambda k, x, pk, q: 2.0 * x * pk - q
+    if kind == "t":
+        return (lambda x: x), rec_std
+    if kind == "u":
+        return (lambda x: 2.0 * x), rec_std
+    if kind == "v":
+        return (lambda x: 2.0 * x - 1.0), rec_std
+    if kind == "w":
+        return (lambda x: 2.0 * x + 1.0), rec_std
+    if kind == "h":  # physicists' Hermite
+        return (lambda x: 2.0 * x), \
+            lambda k, x, pk, q: 2.0 * x * pk - 2.0 * k * q
+    if kind == "he":  # probabilists' Hermite
+        return (lambda x: x), lambda k, x, pk, q: x * pk - k * q
+    if kind == "l":  # Laguerre
+        return (lambda x: 1.0 - x), \
+            lambda k, x, pk, q: ((2 * k + 1 - x) * pk - k * q) / (k + 1)
+    if kind == "p":  # Legendre
+        return (lambda x: x), \
+            lambda k, x, pk, q: ((2 * k + 1) * x * pk - k * q) / (k + 1)
+    return _raise(f"special polynomial {kind}")
+
+
+def _shifted_poly(a, n, kind):
+    # shifted Chebyshev = the unshifted polynomial at 2x - 1.
+    p1, rec = _poly_seed(a, kind)
+    return _spec_poly(_mx(a) * 2.0 - 1.0, n, p1, rec)
+
+
+def _bessel_series(a, nu):
+    # J_nu(x) = sum (-1)^k (x/2)^(2k+nu) / (k! Gamma(k+nu+1)); nu in {0,1}.
+    a = _mx(a).astype(mx.float32)
+    xh = a * 0.5
+    t = mx.power(xh, nu) if nu else mx.ones_like(a)
+    s = t
+    for k in range(1, 40):
+        t = -t * xh * xh / (k * (k + nu))
+        s = s + t
+    return s, a
+
+
+def _bessel_asym(a, nu, is_y):
+    # DLMF 10.17: (2/pi x)^.5 [f(omega) P - g(omega) Q], omega = x -
+    # (nu/2 + 1/4) pi; a_k = a_{k-1} (4 nu^2 - (2k-1)^2) / (8k). J uses
+    # cos/sin, Y swaps to sin/-cos. Valid x >~ 8.
+    x = mx.abs(a)
+    w = x - (nu * 0.5 + 0.25) * math.pi
+    po = mx.ones_like(x)
+    qo = mx.zeros_like(x)
+    ak = 1.0
+    for k in range(1, 13):
+        ak = ak * (4.0 * nu * nu - (2 * k - 1) ** 2) / (8.0 * k)
+        if k % 2 == 0:
+            po = po + ak * mx.power(x, -k)
+        else:
+            qo = qo + ak * mx.power(x, -k)
+    if is_y:
+        return mx.sqrt(2.0 / (math.pi * x)) * (mx.sin(w) * po
+                                               + mx.cos(w) * qo)
+    return mx.sqrt(2.0 / (math.pi * x)) * (mx.cos(w) * po
+                                           - mx.sin(w) * qo)
+
+
+def _bessel_j0(a):
+    s, a = _bessel_series(a, 0)
+    return mx.where(mx.abs(a) > 15.0, _bessel_asym(a, 0, False), s)
+
+
+def _bessel_j1(a):
+    s, a = _bessel_series(a, 1)
+    return mx.where(mx.abs(a) > 15.0, _bessel_asym(a, 1, False), s)
+
+
+def _bessel_y0(a):
+    # Y0 = (2/pi)(ln(x/2) + gamma) J0 + (2/pi) sum (-1)^(k-1) H_k
+    # (x^2/4)^k / (k!)^2 ; NaN for x <= 0, asymptotic past 15.
+    a = _mx(a).astype(mx.float32)
+    j0, _ = _bessel_series(a, 0)
+    x2 = a * a * 0.25
+    t, s, h = mx.ones_like(a), mx.zeros_like(a), 0.0
+    for k in range(1, 40):
+        h += 1.0 / k
+        t = -t * x2 / (k * k)
+        s = s + h * t
+    lo = (2.0 / math.pi) * ((mx.log(a * 0.5) + 0.5772156649) * j0 - s)
+    r = mx.where(a > 15.0, _bessel_asym(a, 0, True), lo)
+    # x==0 -> -inf, x<0 -> NaN
+    return mx.where(a == 0.0, mx.array(float("-inf"), mx.float32),
+                    mx.where(a < 0.0,
+                             mx.array(float("nan"), mx.float32), r))
+
+
+def _bessel_y1(a):
+    # DLMF 10.8.2: Y1 = -2/(pi x) + (2/pi)(ln(x/2) + gamma) J1
+    #   - (x/pi) sum (psi(k+1) + psi(k+2)) (x^2/4)^k / (k! (k+1)!)
+    # with psi(k+1) = H_k - gamma. NaN for x <= 0.
+    a = _mx(a).astype(mx.float32)
+    j1, _ = _bessel_series(a, 1)
+    x2 = a * a * 0.25
+    t, s, h = mx.ones_like(a), mx.zeros_like(a), 0.0
+    for k in range(40):
+        if k:
+            t = -t * x2 / (k * (k + 1))
+            h += 1.0 / k
+        s = s + (2.0 * h + 1.0 / (k + 1) - 2.0 * 0.5772156649) * t
+    lo = (-2.0 / (math.pi * a)
+          + (2.0 / math.pi) * mx.log(a * 0.5) * j1
+          - (a * 0.5 / math.pi) * s)
+    r = mx.where(a > 15.0, _bessel_asym(a, 1, True), lo)
+    return mx.where(a == 0.0, mx.array(float("-inf"), mx.float32),
+                    mx.where(a < 0.0,
+                             mx.array(float("nan"), mx.float32), r))
+
+
+def _k_asym(a, n):
+    # K_nu ~ e^-x sqrt(pi/2x) sum a_k/x^k with
+    # a_k = a_{k-1} (4nu^2 - (2k-1)^2)/(8k) (DLMF 10.40).
+    x = _mx(a)
+    s = mx.ones_like(x)
+    ak = 1.0
+    for k in range(1, 13):
+        ak = ak * (4.0 * n * n - (2 * k - 1) ** 2) / (8.0 * k)
+        s = s + ak * mx.power(x, -k)
+    return s * mx.sqrt(math.pi / (2.0 * x))
+
+
+def _bessel_k(a, n, scaled):
+    # DLMF 10.31: K_0 = -ln(z/2) I_0 + sum psi(k+1) (z^2/4)^k/(k!)^2;
+    # K_1 = 1/z + ln(z/2) I_1 - (z/4) sum (psi(k+1)+psi(k+2))
+    # (z^2/4)^k/(k!(k+1)!). Series to |x|<=4, asymptotic past; x<=0 NaN.
+    # Scaled multiplies the whole result by e^x (asymptotic drops e^-x).
+    a = _mx(a).astype(mx.float32)
+    x2 = a * a * 0.25
+    t, s, h = mx.ones_like(a), mx.zeros_like(a), 0.0
+    if n == 0:
+        i0 = _i0(a)
+        s = -0.5772156649 * i0
+        for k in range(1, 40):
+            t = t * x2 / (k * k)
+            h += 1.0 / k
+            s = s + h * t
+        lo = -mx.log(a * 0.5) * i0 + s
+    else:
+        for k in range(40):
+            if k:
+                t = t * x2 / (k * (k + 1))
+                h += 1.0 / k
+            s = s + (2.0 * h + 1.0 / (k + 1) - 2.0 * 0.5772156649) * t
+        lo = 1.0 / a + mx.log(a * 0.5) * _i1(a) - a * 0.25 * s
+    hi = _k_asym(a, n)
+    if scaled:
+        r = mx.where(a > 4.0, hi, mx.exp(a) * lo)
+    else:
+        r = mx.where(a > 4.0, hi * mx.exp(-a), lo)
+    return mx.where(a == 0.0, mx.array(float("inf"), mx.float32),
+                    mx.where(a < 0.0,
+                             mx.array(float("nan"), mx.float32), r))
+
+
+def _bessel_k0(a):
+    return _bessel_k(a, 0, False)
+
+
+def _bessel_k1(a):
+    return _bessel_k(a, 1, False)
+
+
+def _bessel_k0e(a):
+    return _bessel_k(a, 0, True)
+
+
+def _bessel_k1e(a):
+    return _bessel_k(a, 1, True)
+
+
+def _spherical_j0(a):
+    # j_0(x) = sin(x)/x, j_0(0) = 1.
+    a = _mx(a).astype(mx.float32)
+    return mx.where(a == 0.0, mx.ones_like(a), mx.sin(a) / a)
+
+
+def _airy_ai(a):
+    # Ai(x) = c1 f - c2 g (series, |x|<~3): f_k = prod(3j+1) x^{3k}/(3k)!,
+    # g_k = prod(3j+2) x^{3k+1}/(3k+1)!. Past that the DLMF 9.7
+    # asymptotics: decaying for x>0, sin/cos modulated for x<0.
+    a = _mx(a).astype(mx.float32)
+    x3 = a * a * a
+    # ratio-form terms (k-th = prev * x^3/((3k)(3k-1)) for f, /((3k+1)
+    # (3k)) for g) converge for all x without a large-power overflow.
+    f, tf = mx.ones_like(a), mx.ones_like(a)
+    for k in range(1, 60):
+        tf = tf * x3 / (3 * k * (3 * k - 1))
+        f = f + tf
+    g, tg = a, a
+    for k in range(1, 60):
+        tg = tg * x3 / (3 * k * (3 * k + 1))
+        g = g + tg
+    lo = 0.3550280539 * f - 0.2588194038 * g
+    # x -> +inf: Ai ~ exp(-z)/(2 sqrt(pi) x^.25) sum (-1)^k u_k z^-k,
+    # z = (2/3) x^1.5, u_k = u_{k-1} (6k-5)(6k-3)(6k-1)/(216k)
+    z = (2.0 / 3.0) * mx.power(a, 1.5)
+    s, uk = mx.ones_like(a), 1.0
+    for k in range(1, 5):
+        uk = uk * (6.0 * k - 5.0) * (6.0 * k - 3.0) * (6.0 * k - 1.0) \
+            / (216.0 * k)
+        s = s + ((-1.0) ** k) * uk * mx.power(z, -k)
+    hi = mx.exp(-z) / (2.0 * math.sqrt(math.pi) * mx.power(a, 0.25)) * s
+    # x -> -inf: Ai ~ (sin(z) P - cos(z) Q) / (sqrt(pi) (-x)^.25),
+    # z = (2/3)(-x)^1.5 + pi/4, same u_k split even/odd powers.
+    xm = -a
+    zeta = (2.0 / 3.0) * mx.power(xm, 1.5)
+    zn = zeta + math.pi / 4.0
+    pe, qe, uk = mx.ones_like(a), mx.zeros_like(a), 1.0
+    for k in range(1, 9):
+        uk = uk * (6.0 * k - 5.0) * (6.0 * k - 3.0) * (6.0 * k - 1.0) \
+            / (216.0 * k)
+        if k % 2 == 0:
+            pe = pe + ((-1.0) ** (k // 2)) * uk * mx.power(zeta, -k)
+        else:
+            qe = qe + ((-1.0) ** ((k - 1) // 2)) * uk \
+                * mx.power(zeta, -k)
+    ngi = (mx.sin(zn) * pe - mx.cos(zn) * qe) \
+        / (math.sqrt(math.pi) * mx.power(xm, 0.25))
+    # the f/g power series is f32-safe in |x| <~ 4.5 (positive-x
+    # cancellation) and x >~ -7.5 (peak-term growth); the asymptotic
+    # tails take over past those bounds at their optimal ~4 terms.
+    r = mx.where(a >= 4.5, hi, mx.where(a <= -7.5, ngi, lo))
+    return r
+
+
 _FUNC_SPECS = {
     # random / distributions, PT-AL-ak
     "rand": lambda size, **k: mx.random.uniform(
@@ -5341,6 +5593,43 @@ _FUNC_SPECS = {
     "special_log1p": lambda a: mx.log1p(_mx(a)),
     "special_round": lambda a: mx.round(_mx(a)),
     "special_sinc": _sinc_pi,
+    # PT-AL-am: special polynomial/Bessel family
+    "special_airy_ai": _airy_ai,
+    "special_bessel_j0": _bessel_j0,
+    "special_bessel_j1": _bessel_j1,
+    "special_bessel_y0": _bessel_y0,
+    "special_bessel_y1": _bessel_y1,
+    "special_chebyshev_polynomial_t":
+        lambda a, n: _spec_poly(a, n, *_poly_seed(a, "t")),
+    "special_chebyshev_polynomial_u":
+        lambda a, n: _spec_poly(a, n, *_poly_seed(a, "u")),
+    "special_chebyshev_polynomial_v":
+        lambda a, n: _spec_poly(a, n, *_poly_seed(a, "v")),
+    "special_chebyshev_polynomial_w":
+        lambda a, n: _spec_poly(a, n, *_poly_seed(a, "w")),
+    "special_shifted_chebyshev_polynomial_t":
+        lambda a, n: _shifted_poly(a, n, "t"),
+    "special_shifted_chebyshev_polynomial_u":
+        lambda a, n: _shifted_poly(a, n, "u"),
+    "special_shifted_chebyshev_polynomial_v":
+        lambda a, n: _shifted_poly(a, n, "v"),
+    "special_shifted_chebyshev_polynomial_w":
+        lambda a, n: _shifted_poly(a, n, "w"),
+    "special_hermite_polynomial_h":
+        lambda a, n: _spec_poly(a, n, *_poly_seed(a, "h")),
+    "special_hermite_polynomial_he":
+        lambda a, n: _spec_poly(a, n, *_poly_seed(a, "he")),
+    "special_laguerre_polynomial_l":
+        lambda a, n: _spec_poly(a, n, *_poly_seed(a, "l")),
+    "special_legendre_polynomial_p":
+        lambda a, n: _spec_poly(a, n, *_poly_seed(a, "p")),
+    "special_modified_bessel_i0": _i0,
+    "special_modified_bessel_i1": _i1,
+    "special_modified_bessel_k0": _bessel_k0,
+    "special_modified_bessel_k1": _bessel_k1,
+    "special_scaled_modified_bessel_k0": _bessel_k0e,
+    "special_scaled_modified_bessel_k1": _bessel_k1e,
+    "special_spherical_bessel_j0": _spherical_j0,
     "chain_matmul": _chain_matmul,
     "ravel": lambda a: _mx(a).reshape(-1),
     "linalg_vander": lambda a, N=None: _vander_like(a, N),

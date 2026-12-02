@@ -4932,6 +4932,7 @@ class TestHistogramFamily(unittest.TestCase):
         scatter_reduce across all five reduces + include_self, the
         scatter_into-position ops (diagonal/select/slice), and
         segment_reduce over lengths and offsets."""
+
         import mlx.core as mx
         import numpy as np
         import torch
@@ -5905,6 +5906,82 @@ class TestBatchNormGroupNormFamily(unittest.TestCase):
             g, x, w, rm, rv, None, None, False, 1e-5, [True] * 3, res)
         for g_, r_ in zip(got, ref):
             self.hold(g_, r_, atol=1e-4)
+
+
+    def test_special_poly_bessel_parity(self):
+        """PT-AL-am: special polynomial/Bessel family — airy_ai, Bessel
+        J/Y/I/K (+ scaled K), Chebyshev t/u/v/w + shifted variants,
+        Hermite h/he, Laguerre, Legendre, spherical j0 — parity vs the
+        aten special_* spellings, including the x<=0 Y/K domains."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        def got(name, *a):
+            ins = tuple(
+                mx.array(t.numpy()) if torch.is_tensor(t) else t
+                for t in a)
+            return torch.from_numpy(
+                np.array(ATEN_TABLE[name](*ins).astype(mx.float32)))
+
+        def ref(name, *a):
+            return getattr(torch.ops.aten, name)(*a).float()
+
+        pos = torch.tensor([0.5, 1.0, 2.5, 5.0, 10.0, 20.0])
+        wide = torch.tensor([-8.0, -1.0, 0.0, 0.5, 3.0, 10.0])
+        n = torch.tensor([0.0, 1.0, 2.0, 3.0, 4.0, 7.0])
+        cases = [
+            ("special_airy_ai",
+             (torch.tensor([-20., -10., -8., -5., -2., 0., 0.5, 2., 4.,
+                            5., 8., 20.]),), 1e-3),
+            ("special_bessel_j0", (wide,), 5e-4),
+            ("special_bessel_j1", (wide,), 5e-4),
+            ("special_bessel_y0", (pos,), 5e-4),
+            ("special_bessel_y1", (pos,), 5e-4),
+            ("special_spherical_bessel_j0", (wide,), 5e-4),
+            ("special_modified_bessel_i0", (pos,), 2e-3),
+            ("special_modified_bessel_i1", (pos,), 2e-3),
+            ("special_modified_bessel_k0", (pos,), 5e-4),
+            ("special_modified_bessel_k1", (pos,), 5e-4),
+            ("special_scaled_modified_bessel_k0", (pos,), 5e-3),
+            ("special_scaled_modified_bessel_k1", (pos,), 5e-3),
+        ]
+        for kind in "tuvw":
+            cases.append(("special_chebyshev_polynomial_" + kind,
+                          (pos, n), 1e-2))
+            cases.append(("special_shifted_chebyshev_polynomial_" + kind,
+                          (pos, n), 1e-2))
+        for kind in ("h", "he"):
+            cases.append(("special_hermite_polynomial_" + kind,
+                          (pos, n), 1e-1))
+        cases.append(("special_laguerre_polynomial_l", (pos, n), 1e-2))
+        cases.append(("special_legendre_polynomial_p", (pos, n), 1e-2))
+        for name, ins, tol in cases:
+            g, r = got(name, *ins), ref(name, *ins)
+            self.assertTrue(
+                torch.allclose(g, r, atol=tol, rtol=tol, equal_nan=True),
+                (name, float((g - r).abs().max())))
+        # Y/K domain edges: NaN below 0, +-inf at 0
+        edge = torch.tensor([-1.0, -0.5, 0.0, 0.5])
+        for name in ("special_bessel_y0", "special_bessel_y1",
+                     "special_modified_bessel_k0",
+                     "special_modified_bessel_k1",
+                     "special_scaled_modified_bessel_k0",
+                     "special_scaled_modified_bessel_k1"):
+            g, r = got(name, edge), ref(name, edge)
+            self.assertTrue(torch.equal(torch.isnan(g), torch.isnan(r)),
+                            name)
+            self.assertTrue(
+                torch.allclose(g[torch.isfinite(r)],
+                               r[torch.isfinite(r)], atol=1e-4), name)
+        # polynomial n broadcast/truncate/negative->0 edges
+        nn = torch.tensor([[-1.0], [2.9]])
+        xx = torch.tensor([[0.5, 2.0]])
+        g = got("special_legendre_polynomial_p", xx, nn)
+        r = ref("special_legendre_polynomial_p", xx, nn)
+        self.assertTrue(torch.allclose(g, r, atol=1e-4))
 
 
 if __name__ == "__main__":
