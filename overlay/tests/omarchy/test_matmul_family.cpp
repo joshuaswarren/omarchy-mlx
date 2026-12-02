@@ -11593,3 +11593,149 @@ TEST_CASE("qmm_prefill_coopmat16_nax_bf16 handles q4 and q8 ragged and batched p
  // 6-bit affine weights (the Muse lm_head format) at up to 32 activation rows
  // take the streaming decode kernel on a 32-lane subgroup device. Odd n, k
  // beyond one 32-chunk pass and every group size cover the column clamp, the
+TEST_CASE("gather_qmm_tile_affine_coopmat16 handles sorted q4 and q8 affine prefill accurately") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr uint32_t kCoopSharedBytes =
+      (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u + 64u * 4u;
+  if (!caps.storage_buffer_16bit_access ||
+      !caps.cooperative_matrix_bf16 ||
+      !omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::qmm_prefill_coopmat16_bf16_shape()) ||
+      !(caps.subgroup_size == 32u ||
+        caps.subgroup_size_32_admitted_max_wg >= 128u) ||
+      caps.max_compute_shared_memory_size < kCoopSharedBytes ||
+      omarchy::device(0).compute().binding_limit() < 7) {
+    return;
+  }
+
+  auto run_affine_case = [&](std::vector<int> run_lengths,
+                             int n,
+                             int k,
+                             int group_size,
+                             int bits,
+                             bool permute_lhs,
+                             double tol) {
+    int experts = static_cast<int>(run_lengths.size());
+    int rows = 0;
+    std::vector<uint32_t> rhs_h;
+    for (int e = 0; e < experts; ++e) {
+      rows += run_lengths[e];
+      for (int i = 0; i < run_lengths[e]; ++i) {
+        rhs_h.push_back(static_cast<uint32_t>(e));
+      }
+    }
+    std::vector<uint32_t> lhs_h(static_cast<size_t>(rows));
+    for (int r = 0; r < rows; ++r) {
+      lhs_h[r] = permute_lhs ? static_cast<uint32_t>((r * 7 + 3) % rows)
+                             : static_cast<uint32_t>(r);
+    }
+    std::vector<float> x_h(static_cast<size_t>(rows) * k);
+    for (size_t i = 0; i < x_h.size(); ++i) {
+      x_h[i] = static_cast<float>((static_cast<int>((i * 29 + 7) % 19) - 9)) * 0.08f;
+    }
+    std::vector<float> w_h(static_cast<size_t>(experts) * n * k);
+    for (size_t i = 0; i < w_h.size(); ++i) {
+      w_h[i] = static_cast<float>((static_cast<int>((i * 37 + 13) % 23) - 11)) * 0.07f;
+    }
+    array x = astype(array(x_h.data(), Shape{rows, 1, k}, float32), bfloat16, stream);
+    array w_f = astype(array(w_h.data(), Shape{experts, n, k}, float32), bfloat16, stream);
+    auto parts = quantize(w_f, group_size, bits, "affine", std::nullopt, stream);
+    REQUIRE_EQ(parts.size(), 3u);
+    array rhs(rhs_h.data(), Shape{rows}, uint32);
+    std::optional<array> lhs = std::nullopt;
+    if (permute_lhs) {
+      lhs = array(lhs_h.data(), Shape{rows}, uint32);
+      REQUIRE(evaluation_error(*lhs).empty());
+    }
+    REQUIRE(evaluation_error(x).empty());
+    REQUIRE(evaluation_error(parts[0]).empty());
+    REQUIRE(evaluation_error(parts[1]).empty());
+    REQUIRE(evaluation_error(parts[2]).empty());
+    REQUIRE(evaluation_error(rhs).empty());
+
+    auto run_gather = [&](const char* coop_flag, const char* tile_flag) {
+      if (coop_flag) {
+        setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16", coop_flag, 1);
+      } else {
+        unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
+      }
+      if (tile_flag) {
+        setenv("MLX_OMARCHY_GATHER_QMM_TILE", tile_flag, 1);
+      } else {
+        unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
+      }
+      array out = gather_qmm(
+          x,
+          parts[0],
+          parts[1],
+          parts[2],
+          lhs,
+          rhs,
+          /*transpose=*/true,
+          group_size,
+          bits,
+          "affine",
+          std::nullopt,
+          /*sorted_indices=*/true,
+          stream);
+      REQUIRE(evaluation_error(out).empty());
+      int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+      return std::make_pair(readback_f32(stream, out), kernel);
+    };
+
+    auto coop = run_gather("1", nullptr);
+    auto ref = run_gather("0", "0");
+    auto def = run_gather(nullptr, nullptr);
+    unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
+    unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
+
+    const int64_t coop_kernel =
+        static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmTileAffineCoopmat16BF16);
+    if (rows >= 16) {
+      REQUIRE_EQ(coop.second, coop_kernel);
+      CHECK(ref.second != coop_kernel);
+    } else {
+      CHECK(coop.second != coop_kernel);
+    }
+    const bool expect_default_coop =
+        omarchy::gather_qmm_tile_fp_coopmat16_default_part(caps.device_name) &&
+        rows >= 64 && rows >= 8 * experts;
+    CHECK_EQ(def.second == coop_kernel, expect_default_coop);
+
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < coop.first.size(); ++i) {
+      double d = static_cast<double>(coop.first[i]) - static_cast<double>(ref.first[i]);
+      double r = static_cast<double>(ref.first[i]);
+      num += d * d;
+      den += r * r;
+    }
+    double err = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    CHECK_MESSAGE(
+        err <= tol,
+        "gather_qmm_tile_affine_coopmat16 bits=" << bits << " g=" << group_size
+            << " rows=" << rows << " rel_l2=" << err);
+  };
+
+  // Long + partial runs exercising n_m=1..4, empty experts, and permuted lhs_indices.
+  run_affine_case({50, 0, 31, 33, 64, 22}, 128, 128, 64, 4, true, 0.015);
+  // Short-prefill runs sharing one 64-row tile.
+  run_affine_case({4, 4, 4, 4, 4, 4, 4, 4, 15, 17}, 128, 128, 64, 4, false, 0.015);
+  // group_size=32 with K % 64 != 0 (K=96, multiple of 32).
+  run_affine_case({24, 12, 20, 8}, 128, 96, 32, 4, true, 0.015);
+  // group_size=128.
+  run_affine_case({24, 12, 20, 8}, 128, 256, 128, 4, false, 0.015);
+  // Affine 8-bit group 64 and group 32.
+  run_affine_case({50, 0, 31, 33, 64, 22}, 128, 128, 64, 8, true, 0.015);
+  run_affine_case({24, 12, 20, 8}, 128, 96, 32, 8, false, 0.015);
+  // Decode-scale (< 16 rows even when forced, and < 64 default) stays off coopmat16.
+  run_affine_case({1, 1, 1, 1, 1, 1, 1, 1}, 128, 128, 64, 4, false, 0.015);
+}
+
+ // 6-bit affine weights (the Muse lm_head format) at up to 32 activation rows
+ // take the streaming decode kernel on a 32-lane subgroup device. Odd n, k
+ // beyond one 32-chunk pass and every group size cover the column clamp, the

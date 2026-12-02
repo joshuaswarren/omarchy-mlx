@@ -190,9 +190,10 @@ def test_shader_contract_and_enum_tail() -> None:
     assert entries[-1] == "Count"
     assert (
         entries.index("QmmVecWordSubgroupBF16Q8G32R2S16W2")
+        < entries.index("GatedDeltaPrefillCoopmat16NaxBF16")
         < entries.index("QmmPrefillCoopmat16NaxBF16")
         < entries.index("Count")
-    )
+    ), "QmmPrefillCoopmat16NaxBF16 must appear after QmmVecWordSubgroupBF16Q8G32R2S16W2 and GatedDeltaPrefillCoopmat16NaxBF16 and before Count"
 
 
 def test_qmm_prefill_nax_bf16_reference_cases() -> None:

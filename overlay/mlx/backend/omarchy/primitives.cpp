@@ -4163,14 +4163,27 @@ void dispatch_gather_qmm(
   // GatherQmmFpWord*). Scalar GatherQmmTileFp* and GatherQmmFpWord* remain
   // intact as fallback (MLX_OMARCHY_GATHER_QMM_COOPMAT16=0 disables; =1 forces
   // on any capable device at >= 16 rows for tests).
-  // Affine 5-bit (bf16 scales and biases, group 32/64/128) rides the same tile
-  // through shaders/gather_qmm_tile_affine_coopmat16_bf16.comp, which decodes the
-  // 5-bit bit stream inside the tile load. Opt-in (MLX_OMARCHY_GATHER_QMM_COOPMAT16=1)
-  // until it has been run and measured on the M5 Max; when it applies it takes the call
-  // ahead of the per-row direct kernels below.
-  const bool affine5_layout_ok = !fp_mode && bits == 5u && !no_bias &&
+  // Affine 4/8-bit (bf16 scales and biases, group 32/64/128) rides the same
+  // tile through shaders/gather_qmm_tile_affine_coopmat16_bf16.comp, which
+  // decodes the bit stream inside the tile load: q4/q8 (Qwen3.5-35B-A3B,
+  // Qwen3-30B-A3B, Mixtral) is default on under the same >= 8 rows/expert
+  // rule as the fp route. Affine 5-bit stays opt-in
+  // (MLX_OMARCHY_GATHER_QMM_COOPMAT16=1) until it has been run and measured
+  // on the M5 Max; when either applies it takes the call ahead of the
+  // per-row direct kernels below. The element and span guards keep a
+  // misaligned or out-of-span view off the tile instead of truncating its
+  // offset into the packed offsets below.
+  const bool affine_layout_ok = !fp_mode && !no_bias && biases_d &&
       (group_size == 32 || group_size == 64 || group_size == 128) &&
-      scales_d.dtype() == bfloat16 && biases_d->dtype() == bfloat16;
+      x_d.dtype() == bfloat16 && scales_d.dtype() == bfloat16 &&
+      biases_d->dtype() == bfloat16 &&
+      (scales_d.offset() % 2u) == 0u && (biases_d->offset() % 2u) == 0u &&
+      (lhs_d.offset() % 4u) == 0u && (rhs_d.offset() % 4u) == 0u &&
+      omarchy::compute_index_span_fits(scales_d.offset() / 2, scales_d.size()) &&
+      omarchy::compute_index_span_fits(biases_d->offset() / 2, biases_d->size());
+  const bool affine48_layout_ok = affine_layout_ok &&
+      (bits == 4u || bits == 8u);
+  const bool affine5_layout_ok = affine_layout_ok && bits == 5u;
   constexpr uint32_t kGatherQmmTileFpCoopmat16SharedBytes =
       (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u + 64u * 4u;
   const uint32_t coopmat16_row_groups =
@@ -4185,7 +4198,8 @@ void dispatch_gather_qmm(
       ? (index_count >= 16)
       : (index_count >= 64 && index_count >= 8 * tile_experts);
   const bool use_tile_coopmat16 = right_sorted && m == 1 && transpose &&
-      ((fp_mode && fp_layout_ok) || (affine5_layout_ok && coopmat16_forced)) &&
+      ((fp_mode && fp_layout_ok) || affine48_layout_ok ||
+       (affine5_layout_ok && coopmat16_forced)) &&
       coopmat16_rows_ok &&
       (coopmat16_forced || !tile_env_disabled) &&
       omarchy::gather_qmm_tile_coopmat16_default_part(
