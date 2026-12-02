@@ -1170,6 +1170,87 @@ class TestOmarchyTorchBackend(unittest.TestCase):
                 (name, args, got, ref))
 
 
+    def test_frexp_matrix_exp_cross_parity(self):
+        """PT-AL-i: aten.frexp, aten.matrix_exp and aten.cross lower in
+        the wheel backend — fp32/bf16 parity vs torch. frexp covers
+        normals, subnormals (the bit path cannot use a float prescale),
+        zero and inf; matrix_exp covers small- and large-norm inputs;
+        cross covers dim=None's first-size-3-dim rule and broadcast."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        def to_mx(t):
+            if t.dtype == torch.bfloat16:
+                return mx.array(t.float().numpy()).astype(mx.bfloat16)
+            return mx.array(t.numpy())
+
+        torch.manual_seed(0)
+        # frexp: normals, a subnormal (1e-40 < 2^-126), zero, neg, inf
+        xf = torch.tensor([1.5, -2.0, 0.0, 1e-40, -1e-41, 0.375,
+                           float("inf"), 65536.0, -1e-30])
+        for dt in (torch.float32, torch.bfloat16):
+            x = xf.to(dt)
+            m_ref, e_ref = torch.frexp(x)
+            m_got, e_got = ATEN_TABLE["frexp"](to_mx(x))
+            # bf16 has no numpy buffer: read every dtype through f32
+            # (bf16's 8-bit mantissa fits f32 exactly)
+            m_got = torch.from_numpy(np.array(m_got.astype(mx.float32)))
+            e_got = torch.from_numpy(np.array(e_got))
+            self.assertTrue(torch.equal(m_got, m_ref.float()),
+                            (dt, m_got, m_ref))
+            self.assertTrue(torch.equal(e_got, e_ref),
+                            (dt, e_got, e_ref))
+
+        # matrix_exp: identity keeps, small norm, large norm, batched
+        for mt in (torch.eye(3),
+                   torch.tensor([[0.1, 0.2], [-0.3, 0.1]]),
+                   torch.tensor([[1.0, 2.0, 0.5],
+                                 [0.0, 1.0, 1.0],
+                                 [2.0, 0.0, -1.0]]) * 4.0,
+                   torch.randn(2, 3, 3)):
+            got = ATEN_TABLE["matrix_exp"](to_mx(mt))
+            ref = torch.matrix_exp(mt)
+            self.assertTrue(np.allclose(np.array(got), ref.numpy(),
+                                        atol=1e-4, rtol=1e-4),
+                            (np.array(got), ref))
+        # torch's CPU matrix_exp returns nan on bf16; the series runs in
+        # f32, so the reference is the f32 computation rounded to bf16
+        mb = torch.randn(3, 3).bfloat16()
+        got = ATEN_TABLE["matrix_exp"](to_mx(mb))
+        ref = torch.matrix_exp(mb.float()).bfloat16()
+        self.assertTrue(np.allclose(np.array(got.astype(mx.float32)),
+                                    ref.float().numpy(), atol=2e-2, rtol=2e-2))
+
+        # cross: single pair, batch, dim=0, dim=None picks first size-3,
+        # broadcast (N,3) x (3,)
+        v1 = torch.tensor([1.0, 0.0, 0.0]); v2 = torch.tensor([0.0, 1.0, 0.0])
+        got = ATEN_TABLE["cross"](to_mx(v1), to_mx(v2))
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(got)),
+                                    torch.cross(v1, v2)))
+        a3 = torch.tensor([[1.0, 2.0, 3.0], [-1.0, 0.5, 2.0]])
+        b3 = torch.tensor([[0.0, 1.0, 0.0], [2.0, -1.0, 1.0]])
+        for dt in (torch.float32, torch.bfloat16):
+            a, b = a3.to(dt), b3.to(dt)
+            got = ATEN_TABLE["cross"](to_mx(a), to_mx(b))
+            ref = torch.cross(a, b).float()
+            self.assertTrue(np.allclose(np.array(got.astype(mx.float32)),
+                                        ref.numpy(), atol=2e-2))
+        got = ATEN_TABLE["cross"](to_mx(a3.t()), to_mx(b3.t()), 0)
+        self.assertTrue(np.allclose(np.array(got),
+                                    torch.cross(a3.t(), b3.t(), 0).numpy()))
+        # broadcast (N,3) x (3,): torch.cross refuses unequal dims, so
+        # the reference is the explicitly expanded second operand
+        got = ATEN_TABLE["cross"](to_mx(a3), to_mx(v2))
+        self.assertTrue(np.allclose(np.array(got),
+                                    torch.cross(a3, v2.expand_as(a3)).numpy()))
+        got = ATEN_TABLE["linalg_cross"](to_mx(a3), to_mx(b3))
+        self.assertTrue(np.allclose(np.array(got),
+                                    torch.linalg.cross(a3, b3).numpy()))
+
+
     def test_im2col_col2im_parity(self):
         """PT-IM-a: aten.im2col + aten.col2im lower in the wheel
         backend — fp32 parity vs torch across kernel/stride/dilation/

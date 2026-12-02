@@ -1420,6 +1420,94 @@ def _nextafter(a, b):
     return u2.view(mx.float32)
 
 
+def _frexp(a):
+    # aten.frexp(input) -> (mantissa, exponent): mantissa in (-1,-0.5] U
+    # [0.5,1) U {0} and input = mantissa * 2^exponent; inf/nan pass through
+    # with exponent 0. float32 takes the bit path (exact, subnormal-safe);
+    # other dtypes take the float path, exact modulo the prescale.
+    a = _mx(a)
+    if a.dtype == mx.float32:
+        u = a.view(mx.uint32)
+        sign = u // 2147483648
+        ebits = (u // 8388608) % 256
+        mant = u % 8388608
+        sub = (ebits == 0) & (mant != 0)
+        # top set bit of the 23-bit field: mant < 2^23 so the f32 cast is
+        # exact and its biased exponent is p + 127
+        p = ((mant.astype(mx.float32).view(mx.uint32) // 8388608) % 256
+             ).astype(mx.int32) - 127
+        two_p = ((p + 127) * 8388608).astype(mx.uint32).view(mx.float32)
+        mant_low = mant - two_p.astype(mx.uint32)
+        two_sh = ((150 - p) * 8388608).astype(mx.uint32).view(mx.float32)
+        mant_n = (mant_low * two_sh.astype(mx.uint32)) % 8388608
+        mb = (sign * 2147483648 + 1056964608
+              + mx.where(sub, mant_n, mant)).astype(mx.uint32)
+        normal = (ebits > 0) & (ebits < 255)
+        keep = normal | sub
+        e = mx.where(normal, ebits.astype(mx.int32) - 126, p - 148)
+        m = mx.where(keep, mb.view(mx.float32), a)
+        return m, mx.where(keep, e, 0).astype(mx.int32)
+    # float path: compute in f32 (f64 keeps its own width); subnormals
+    # normalize through an exact 2^25 prescale whose 25 comes back out
+    # of the exponent
+    w = a if a.dtype == mx.float64 else a.astype(mx.float32)
+    ax = mx.abs(w)
+    min_normal = (2.2250738585072014e-308 if w.dtype == mx.float64
+                  else 1.1754943508222875e-38)
+    tiny = (ax < min_normal) & (ax > 0)
+    fs = mx.where(tiny, w * 33554432.0, w)
+    e2 = mx.floor(mx.log2(mx.abs(fs))) + 1
+    m = fs / mx.power(2.0, e2)
+    e = e2 - mx.where(tiny, 25.0, 0.0)
+    keep = (ax < float("inf")) & (w != 0)
+    return (mx.where(keep, m, w).astype(a.dtype),
+            mx.where(keep, e, 0).astype(mx.int32))
+
+
+def _matrix_exp(a):
+    # aten.matrix_exp: scaling & squaring on the Taylor series — scale to
+    # ||A||_inf < ~0.4, 18 terms, then s squarings back up. Batch dims
+    # broadcast; the scale uses the batch max like the per-matrix bound
+    # (uniform scaling keeps every batch element stable).
+    a = _mx(a)
+    n = a.shape[-1]
+    w = a if a.dtype == mx.float64 else a.astype(mx.float32)
+    infn = float(np.array(mx.max(mx.sum(mx.abs(w), axis=-1))))
+    s = max(0, int(np.ceil(np.log2(infn / 0.4))) if infn > 0.4 else 0)
+    x = w / float(2 ** s)
+    e = mx.eye(n, dtype=w.dtype)
+    term = mx.eye(n, dtype=w.dtype)
+    for k in range(1, 18):
+        term = term @ x / k
+        e = e + term
+    for _ in range(s):
+        e = e @ e
+    return e.astype(a.dtype)
+
+
+def _cross(a, b, dim=None):
+    # aten.cross(input, other, dim=None): the 3-element cross product.
+    # dim=None picks the first broadcast dimension of size 3.
+    a, b = _mx(a), _mx(b)
+    a, b = mx.broadcast_arrays(a, b)
+    if dim is None:
+        cand = [i for i, s in enumerate(a.shape) if s == 3]
+        if not cand:
+            return _raise("cross: no dimension of size 3")
+        dim = cand[0]
+    dim = dim % a.ndim
+    if a.shape[dim] != 3:
+        return _raise("cross: dimension size is not 3")
+    am = mx.moveaxis(a, dim, -1)
+    bm = mx.moveaxis(b, dim, -1)
+    out = mx.stack([
+        am[..., 1] * bm[..., 2] - am[..., 2] * bm[..., 1],
+        am[..., 2] * bm[..., 0] - am[..., 0] * bm[..., 2],
+        am[..., 0] * bm[..., 1] - am[..., 1] * bm[..., 0],
+    ], axis=-1)
+    return mx.moveaxis(out, -1, dim)
+
+
 def _erfinv(a):
     # Winitzki seed (a=0.147) + 4 Newton steps on erf(x)-y. Newton uses
     # exp(+x^2); the exponent is clamped so an overshoot near |a|->1
@@ -2134,6 +2222,12 @@ _FUNC_SPECS = {
     "rad2deg_": lambda a: _mx(a) * (180.0 / math.pi),
     "ldexp": lambda a, b: (_mx(a) * mx.power(2.0, _mx(b))).astype(_mx(a).dtype),
     "ldexp_": lambda a, b: (_mx(a) * mx.power(2.0, _mx(b))).astype(_mx(a).dtype),
+    # PT-AL-i: frexp (ldexp's inverse), matrix_exp (Taylor scaling &
+    # squaring), cross/linalg_cross (3-element cross product)
+    "frexp": _frexp,
+    "matrix_exp": _matrix_exp,
+    "cross": _cross,
+    "linalg_cross": _cross,
     "cartesian_prod": _cartesian_prod,
     "renorm": _renorm,
     "renorm_": _renorm,
