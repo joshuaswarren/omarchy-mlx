@@ -181,15 +181,18 @@ def _bn(x, weight, bias, rm, rv, training, momentum, eps, name,
         return out
 
     if training:
+        n = x.size // C
+        if n <= 1:
+            raise RuntimeError("Expected more than 1 value per channel "
+                               "when training, got input size " +
+                               str(tuple(x.shape)))
         mu = mx.mean(x, axis=axes, keepdims=True)
         var = mx.mean((x - mu) ** 2, axis=axes, keepdims=True)
         istd = 1.0 / mx.sqrt(var + eps)
         out = norm(mu, istd)
         save_mean, save_istd = mu.reshape((C,)), istd.reshape((C,))
         if functional or rm is not None or rv is not None:
-            n = x.size // C
-            var_u = var.reshape((C,)) * (n / (n - 1.0)) if n > 1 \
-                else mx.full((C,), float("nan"), x.dtype)
+            var_u = var.reshape((C,)) * (n / (n - 1.0))
             if not functional:
                 # the update is an arg mutation we cannot express
                 return _raise(f"{name}: training updates running stats")

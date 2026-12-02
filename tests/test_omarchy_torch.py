@@ -3660,6 +3660,21 @@ class TestHistogramFamily(unittest.TestCase):
             self.assertTrue(torch.allclose(
                 torch.from_numpy(np.array(g[i])), r[i], atol=1e-6),
                 (i, np.array(g[i]), r[i]))
+        # training with a single value per channel raises like torch
+        one = M(torch.randn(1, 3, 1, 1))
+        raise_args = {
+            "native_batch_norm": (one, M(w), M(b), None, None, True,
+                                  0.1, 1e-5),
+            "_native_batch_norm_legit": (one, M(w), M(b), None, None,
+                                         True, 0.1, 1e-5),
+            "_native_batch_norm_legit_functional": (one, M(w), M(b),
+                M(rm), M(rv), True, 0.1, 1e-5),
+            "_native_batch_norm_legit.no_stats": (one, M(w), M(b), True,
+                                                  0.1, 1e-5),
+        }
+        for key, args in raise_args.items():
+            with self.assertRaises(RuntimeError, msg=key):
+                ATEN_TABLE[key](*args)
         g = ATEN_TABLE["batch_norm"](
             M(x), M(w), M(b), M(rm), M(rv), False, 0.1, 1e-5, True)
         r = torch.ops.aten.batch_norm(x, w, b, rm.clone(), rv.clone(),
