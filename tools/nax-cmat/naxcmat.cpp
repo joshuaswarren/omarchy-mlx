@@ -3,9 +3,10 @@
 // Loads a SPIR-V coopmat compute shader, runs one 16x16x16 tile, and
 // compares the C output against a CPU reference element-by-element.
 //
-// Usage: naxcmat <shader.spv> <i8|bf16>
+// Usage: naxcmat <shader.spv> <i8|bf16|fp8>
 //   i8   : SINT8 A,B -> SINT32 C, exact integer compare
 //   bf16 : BF16 A,B (exactly-representable ints) -> F32 C, exact bit compare
+//   fp8  : E4M3 A,B (exactly-representable ints) -> F32 C, exact bit compare
 //
 // Exit 0 = PASS (all 256 elements bit-equal), 1 = FAIL, 2 = setup error.
 
@@ -35,11 +36,24 @@ typedef struct VkPhysicalDeviceShaderBfloat16FeaturesKHR {
    VkBool32 shaderBFloat16CooperativeMatrix;
 } VkPhysicalDeviceShaderBfloat16FeaturesKHR;
 #endif
+#ifndef VK_EXT_shader_float8
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT \
+   ((VkStructureType)1000512000)
+typedef struct VkPhysicalDeviceShaderFloat8FeaturesEXT {
+   VkStructureType sType;
+   void *pNext;
+   VkBool32 shaderFloat8;
+   VkBool32 shaderFloat8CooperativeMatrix;
+   VkBool32 shaderFloat8LinearAlgebra;
+   VkBool32 shaderFloat8VectorMatrix;
+} VkPhysicalDeviceShaderFloat8FeaturesEXT;
+#endif
 
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
+#include <cmath>
 #include <vector>
 #include <string>
 
@@ -48,6 +62,33 @@ static uint32_t bf16_bits(int v) {
    uint32_t u;
    memcpy(&u, &f, 4);
    return (u >> 16) & 0xffff;
+}
+
+/* float32 -> e4m3fn (round to nearest even, saturate to +-448).
+ * Only used with small-integer inputs here, but kept correct in general. */
+static uint8_t f32_to_e4m3(float f) {
+   uint32_t u;
+   memcpy(&u, &f, 4);
+   uint32_t sign = (u >> 31) & 1;
+   int exp = ((u >> 23) & 0xff);
+   uint32_t mant = u & 0x7fffff;
+   if (exp == 0 && mant == 0) return sign << 7;
+   if (exp == 255) return (sign << 7) | 0x7f; /* inf/nan -> NaN */
+   int e = exp - 127 + 7;
+   if (e <= 0) {
+      /* subnormal: step 2^-9, i.e. mantissa = round(f * 512) */
+      float m = fabsf(f) * 512.0f;
+      int mi = (int)(m + 0.5f);
+      if (mi > 7) mi = 7;
+      return (sign << 7) | (uint8_t)mi;
+   }
+   if (e > 15) e = 15;
+   uint32_t m3 = (mant >> 20) & 7;
+   if (mant & 0x80000) { /* round bit */
+      m3 += 1;
+      if (m3 > 7) { m3 = 0; e += 1; if (e > 15) e = 15; }
+   }
+   return (sign << 7) | ((e & 0xf) << 3) | (m3 & 7);
 }
 
 static void fail(const char *what, VkResult r) {
@@ -78,12 +119,19 @@ static void print_props(VkInstance inst, VkPhysicalDevice pd) {
    for (auto &x : p) x.sType = (VkStructureType)1000506001;
    fn(pd, &n, p.data());
    printf("coopmat props: %u shapes\n", n);
-   const char *types[] = {"f16","f32","f64","s8","s16","s32","s64","u8","u16","u32","u64","bf16","e4m3","e5m2"};
+   auto tname = [](uint32_t t) -> const char * {
+      static const char *types[] = {"f16","f32","f64","s8","s16","s32","s64","u8","u16","u32","u64"};
+      if (t < 11) return types[t];
+      if (t == 1000141000u) return "bf16";   /* VK_COMPONENT_TYPE_BFLOAT16_KHR */
+      if (t == 1000492000u) return "e4m3";   /* VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT */
+      if (t == 1000492001u) return "e5m2";   /* VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT */
+      return "?";
+   };
    for (auto &x : p) {
-      const char *at = x.AType < 14 ? types[x.AType] : "?";
-      const char *bt = x.BType < 14 ? types[x.BType] : "?";
-      const char *ct = x.CType < 14 ? types[x.CType] : "?";
-      const char *rt = x.ResultType < 14 ? types[x.ResultType] : "?";
+      const char *at = tname(x.AType);
+      const char *bt = tname(x.BType);
+      const char *ct = tname(x.CType);
+      const char *rt = tname(x.ResultType);
       printf("  %ux%ux%u %s%s->%s/%s sat=%u scope=%u\n",
              x.MSize, x.NSize, x.KSize, at, bt, ct, rt,
              x.saturatingAccumulation, x.scope);
@@ -111,13 +159,14 @@ int main(int argc, char **argv) {
       return 0;
    }
    if (argc != 3) {
-      fprintf(stderr, "usage: %s <shader.spv> <i8|bf16> | --props\n", argv[0]);
+      fprintf(stderr, "usage: %s <shader.spv> <i8|bf16|fp8> | --props\n", argv[0]);
       return 2;
    }
    bool is_i8 = !strcmp(argv[2], "i8");
    bool is_bf16 = !strcmp(argv[2], "bf16");
-   if (!is_i8 && !is_bf16) {
-      fprintf(stderr, "mode must be i8 or bf16\n");
+   bool is_fp8 = !strcmp(argv[2], "fp8");
+   if (!is_i8 && !is_bf16 && !is_fp8) {
+      fprintf(stderr, "mode must be i8, bf16 or fp8\n");
       return 2;
    }
 
@@ -177,10 +226,15 @@ int main(int argc, char **argv) {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR};
    fbf16.shaderBFloat16Type = VK_TRUE;
    if (is_bf16) { f16s.pNext = &fbf16; }
+   VkPhysicalDeviceShaderFloat8FeaturesEXT ffp8 = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
+   ffp8.shaderFloat8 = VK_TRUE;
+   ffp8.shaderFloat8CooperativeMatrix = VK_TRUE;
+   if (is_fp8) { f16s.pNext = &ffp8; }
 
    const char *dev_exts[] = {
       VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME,
-      "VK_KHR_shader_bfloat16",
+      is_fp8 ? "VK_EXT_shader_float8" : "VK_KHR_shader_bfloat16",
    };
    float prio = 1.0f;
    VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -191,7 +245,7 @@ int main(int argc, char **argv) {
    dci.pNext = &f12;
    dci.queueCreateInfoCount = 1;
    dci.pQueueCreateInfos = &qci;
-   dci.enabledExtensionCount = is_bf16 ? 2 : 1;
+   dci.enabledExtensionCount = (is_bf16 || is_fp8) ? 2 : 1;
    dci.ppEnabledExtensionNames = dev_exts;
    VkDevice dev;
    VkResult r = vkCreateDevice(pd, &dci, nullptr, &dev);
@@ -209,7 +263,7 @@ int main(int argc, char **argv) {
       if ((mp.memoryTypes[i].propertyFlags & want) == want) { memtype = i; break; }
    if (memtype == ~0u) fail("no host-visible coherent memory", VK_ERROR_UNKNOWN);
 
-   VkDeviceSize esz = is_bf16 ? 2 : (is_i8 ? 1 : 4);
+   VkDeviceSize esz = is_bf16 ? 2 : (is_i8 || is_fp8 ? 1 : 4);
    VkDeviceSize ab_bytes = 256 * esz, c_bytes = 256 * 4;
    VkBuffer bufs[3];
    VkDeviceMemory mems[3];
@@ -255,6 +309,8 @@ int main(int argc, char **argv) {
    vkMapMemory(dev, mems[1], 0, ab_bytes, 0, &pb);
    if (is_i8) {
       for (int i = 0; i < 256; i++) { ((int8_t *)pa)[i] = (int8_t)a[i]; ((int8_t *)pb)[i] = (int8_t)b[i]; }
+   } else if (is_fp8) {
+      for (int i = 0; i < 256; i++) { ((uint8_t *)pa)[i] = f32_to_e4m3((float)a[i]); ((uint8_t *)pb)[i] = f32_to_e4m3((float)b[i]); }
    } else {
       for (int i = 0; i < 256; i++) { ((uint16_t *)pa)[i] = (uint16_t)bf16_bits(a[i]); ((uint16_t *)pb)[i] = (uint16_t)bf16_bits(b[i]); }
    }
@@ -373,6 +429,6 @@ int main(int argc, char **argv) {
       return 1;
    }
    printf("PASS %s: 16x16x16 %s bit-exact vs CPU (256/256)\n", argv[2],
-          is_i8 ? "s8s8s32" : "bf16bf16f32");
+          is_i8 ? "s8s8s32" : (is_fp8 ? "e4m3e4m3f32" : "bf16bf16f32"));
    return 0;
 }
