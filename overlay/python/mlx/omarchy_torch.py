@@ -6134,8 +6134,10 @@ def _linalg_svd_internal(A, full_matrices=False, compute_uv=True,
     if not compute_uv:
         return mx.zeros((0,) * 2, dtype=A.dtype), S, \
             mx.zeros((0,) * 2, dtype=A.dtype)
-    if not full_matrices and A.ndim == 2:
-        return U, S, Vh
+    if not full_matrices:
+        # mx always returns full factors; aten slices to k = min(m, n)
+        k = min(A.shape[-2], A.shape[-1])
+        return U[..., :, :k], S, Vh[..., :k, :]
     return U, S, Vh
 
 
@@ -6189,10 +6191,18 @@ def _prelu_kernel_backward(g, x, w):
 
 
 def _int_mm(a, b):
-    # aten requires int8 inputs and accumulates exactly in int32; float32
-    # accumulation is exact for int8 products while K << 2^24 / 127^2.
-    return mx.matmul(_mx(a).astype(mx.float32),
-                     _mx(b).astype(mx.float32)).astype(mx.int32)
+    # aten requires int8 inputs and accumulates in integer arithmetic.
+    # float32 keeps every int8 product and every partial sum exact while
+    # the block stays under 2^24 (1024 * 127^2 < 2^24), so accumulate
+    # 1024-column blocks in int32.
+    a = _mx(a).astype(mx.float32)
+    b = _mx(b).astype(mx.float32)
+    out = None
+    for i in range(0, a.shape[-1], 1024):
+        blk = mx.matmul(a[..., i:i + 1024], b[..., i:i + 1024, :])
+        blk = blk.astype(mx.int32)
+        out = blk if out is None else out + blk
+    return out
 
 
 def _foreach_mm(As, Bs):
@@ -6283,17 +6293,16 @@ def _histogramdd_cts(a, edges, weight=None, density=False):
     a = _mx(a)
     nd = len(edges)
     nbins = [len(e) - 1 for e in edges]
-    flat = mx.zeros((a.shape[:-1] if a.ndim > 1 else (1,)), dtype=mx.int64)
-    stride = 1
     idxs = []
     for d in range(nd):
-        e = np.asarray(edges[d], dtype=np.float64)
-        v = np.asarray(a[..., d], dtype=np.float64)
-        # torch keeps out-of-range samples at edges 0/nbins-1? no: it drops
-        # them. digitize to [0, nbins-1], mask out-of-range.
-        bi = np.clip(np.digitize(v, e[1:-1]), 0, nbins[d] - 1)
+        e = _mx(edges[d])
+        v = a[..., d]
+        # torch drops out-of-range samples: digitize against the inner
+        # edges on-device, then mask.
+        bi = mx.clip(mx.searchsorted(e[1:-1], v, side="right"), 0,
+                     nbins[d] - 1)
         inr = (v >= e[0]) & (v <= e[-1])
-        idxs.append((mx.array(bi.astype(np.int64)), mx.array(inr)))
+        idxs.append((bi.astype(mx.int64), inr))
     flat = mx.zeros(idxs[0][0].shape, dtype=mx.int64)
     keep = mx.ones(idxs[0][0].shape, dtype=getattr(mx, "bool_", mx.uint8))
     for d, (bi, inr) in enumerate(idxs):
@@ -6312,9 +6321,10 @@ def _histogramdd_cts(a, edges, weight=None, density=False):
         vol = widths[0]
         for wd in widths[1:]:
             vol = np.multiply.outer(vol, wd)
-        s = np.asarray(h)
-        nrm = s.sum() * vol
-        h = mx.array(np.where(nrm > 0, s / np.where(nrm > 0, nrm, 1), 0.0))
+        den = mx.sum(h) * mx.array(vol.astype(np.float32))
+        h = mx.where(den > 0,
+                     h / mx.where(den > 0, den, mx.ones_like(den)),
+                     mx.zeros_like(h))
     return h
 
 
@@ -6356,10 +6366,45 @@ def _segment_reduce_backward(g, output, data, reduce, lengths=None,
         c = mx.array(np.maximum(cnt[np.asarray(seg)], 1),
                      dtype=mx.float32).reshape(cshape)
         return gseg / c
+    rest = int(np.prod([data.shape[i] for i in range(data.ndim)
+                        if i != axis]))
+    segm = mx.array(np.asarray(seg))
+
+    def seg_reduce(t):
+        # scatter-add the (n, rest) flattened rows into nseg buckets.
+        tm = mx.moveaxis(t, axis, 0).reshape(n, rest)
+        return mx.zeros((nseg, rest), dtype=mx.float32).at[segm].add(
+            tm.astype(mx.float32))
+
+    def seg_gather(t):
+        # broadcast the (nseg, rest) per-segment values back per element.
+        return mx.moveaxis(
+            mx.take(t, segm, axis=0).reshape(
+                [n] + [data.shape[i] for i in range(data.ndim)
+                       if i != axis]),
+            0, axis)
+
     if reduce in ("min", "max"):
-        return mx.where(data == oseg, gseg, mx.zeros_like(gseg))
+        # aten splits the gradient among elements tied for the extremum.
+        ties = seg_gather(seg_reduce((data == oseg).astype(mx.float32)))
+        return mx.where(data == oseg,
+                        gseg / mx.maximum(ties, mx.ones_like(ties)),
+                        mx.zeros_like(gseg))
     if reduce == "prod":
-        return gseg * oseg / data
+        # grad_i = g * prod_{j != i} x_j. With zeros: one zero leaves
+        # g * prod(nonzero) at the zero position, 2+ zeros give all 0.
+        z = seg_gather(seg_reduce((data == 0).astype(mx.float32)))
+        dm = mx.moveaxis(data, axis, 0).reshape(n, rest)
+        ls = mx.zeros((nseg, rest), dtype=mx.float32).at[segm].add(
+            mx.log(mx.where(dm == 0, mx.ones_like(dm), mx.abs(dm))))
+        ng = mx.zeros((nseg, rest), dtype=mx.float32).at[segm].add(
+            (dm < 0).astype(mx.float32))
+        pnz = seg_gather(mx.exp(ls) * (1.0 - 2.0 * (ng % 2)))
+        main = gseg * oseg / mx.where(data == 0, mx.ones_like(data), data)
+        return mx.where(
+            z == 0, main,
+            mx.where((z == 1) & (data == 0), gseg * pnz,
+                     mx.zeros_like(gseg)))
     return _raise(f"aten._segment_reduce_backward {reduce}")
 
 

@@ -6822,6 +6822,48 @@ class TestInternalAliasFamily(unittest.TestCase):
             self.assertTrue(np.allclose(np.asarray(got), ref.numpy(),
                                         atol=1e-5), red)
 
+        # Kilo round: min/max backward splits grad among tied extrema
+        for data, lengths in ((torch.tensor([2., 2.]), torch.tensor([2])),
+                              (torch.tensor([[2., 1.], [2., 4.], [5., 1.]]),
+                               torch.tensor([2, 1]))):
+            out = a.segment_reduce(data, "min", lengths=lengths)
+            g = torch.ones_like(out)
+            ref = a._segment_reduce_backward(g, out, data, "min",
+                                             lengths=lengths)
+            got = ATEN_TABLE["_segment_reduce_backward"](
+                mx.array(g.numpy()), mx.array(out.numpy()),
+                mx.array(data.numpy()), "min",
+                lengths=mx.array(lengths.numpy()))
+            self.assertTrue(np.allclose(np.asarray(got), ref.numpy()))
+        # Kilo round: prod backward stays finite at zero elements
+        for data, lengths in (
+                (torch.tensor([0., 3.]), torch.tensor([2])),
+                (torch.tensor([0., 0., 5.]), torch.tensor([3])),
+                (torch.tensor([2., -3., 4.]), torch.tensor([3]))):
+            out = a.segment_reduce(data, "prod", lengths=lengths)
+            g = torch.ones_like(out)
+            ref = a._segment_reduce_backward(g, out, data, "prod",
+                                             lengths=lengths)
+            got = ATEN_TABLE["_segment_reduce_backward"](
+                mx.array(g.numpy()), mx.array(out.numpy()),
+                mx.array(data.numpy()), "prod",
+                lengths=mx.array(lengths.numpy()))
+            self.assertTrue(np.allclose(np.asarray(got), ref.numpy()))
+        # Kilo round: _int_mm accumulates exactly at K > 2^24 / 127^2
+        a8 = torch.full((3, 2049), 127, dtype=torch.int8)
+        b8 = torch.full((2049, 4), 127, dtype=torch.int8)
+        ref = a._int_mm(a8, b8)
+        got = ATEN_TABLE["_int_mm"](mx.array(a8.numpy()),
+                                    mx.array(b8.numpy()))
+        self.assertTrue(np.array_equal(np.asarray(got), ref.numpy()))
+        # Kilo round: _linalg_svd slices factors for full_matrices=False
+        A = torch.randn(4, 3)
+        ru, rs, rv = a._linalg_svd(A, full_matrices=False)
+        gu, gs, gv = ATEN_TABLE["_linalg_svd"](mx.array(A.numpy()), False)
+        self.assertEqual(tuple(gu.shape), tuple(ru.shape))
+        self.assertEqual(tuple(gv.shape), tuple(rv.shape))
+        self.assertTrue(np.allclose(np.asarray(gs), rs.numpy()))
+
 
 class TestUpsampleEbagOptimizerFamily(unittest.TestCase):
     """PT-AL-as: nearest_exact gather + antialiased upsample internals and
