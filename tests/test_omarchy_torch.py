@@ -3442,6 +3442,22 @@ class TestHistogramFamily(unittest.TestCase):
             None, 1, -100, 0.0))
         ref = TF.cross_entropy(logits, soft)
         self.assertTrue(torch.allclose(got, ref, atol=1e-5), (got, ref))
+        # soft targets + class weights: -sum_j(t_j * w_j * lp_j), and the
+        # weight view broadcasts over the class axis on N-D inputs too
+        got = to_t(ATEN_TABLE["cross_entropy"](
+            mx.array(logits.numpy()), mx.array(soft.numpy()),
+            wm, 0, -100, 0.0))
+        ref = TF.cross_entropy(logits, soft, weight=wcls,
+                               reduction="none")
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5), (got, ref))
+        lg4 = torch.randn(2, 3, 4, 4)
+        soft4 = torch.softmax(torch.randn(2, 3, 4, 4), dim=1)
+        w4 = torch.rand(3)
+        got = to_t(ATEN_TABLE["cross_entropy"](
+            mx.array(lg4.numpy()), mx.array(soft4.numpy()),
+            mx.array(w4.numpy()), 0, -100, 0.0))
+        ref = TF.cross_entropy(lg4, soft4, weight=w4, reduction="none")
+        self.assertTrue(torch.allclose(got, ref, atol=1e-5), (got, ref))
 
         # binary cross entropy, from-probs and from-logits + pos_weight
         p = torch.sigmoid(torch.randn(6))

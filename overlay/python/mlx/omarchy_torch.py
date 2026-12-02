@@ -3388,11 +3388,14 @@ def _cross_entropy(a, target, weight=None, reduction=1,
     t = _mx(target)
     cd = 1 if a.ndim > 1 else 0
     if t.shape == a.shape and t.dtype in (mx.float16, mx.float32, mx.bfloat16):
-        lp = mx.softmax(a, axis=cd)
-        lp = mx.log(mx.clip(lp, 1e-20, None))
-        per = -mx.sum(t * lp, axis=cd)
-        if weight is not None:
-            per = per * mx.sum(t * mx.expand_dims(_mx(weight), 0), axis=cd)
+        lp = mx.log(mx.clip(mx.softmax(a, axis=cd), 1e-20, None))
+        if weight is None:
+            per = -mx.sum(t * lp, axis=cd)
+        else:
+            wc = _mx(weight)
+            wv = mx.reshape(wc, (1,) * cd + (a.shape[cd],)
+                            + (1,) * (a.ndim - cd - 1))
+            per = -mx.sum(t * lp * wv, axis=cd)
         return _reduce_loss(per, "aten.cross_entropy", reduction)
     lp = mx.log(mx.clip(mx.softmax(a, axis=cd), 1e-20, None))
     if cd == 0:
