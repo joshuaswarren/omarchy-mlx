@@ -2288,7 +2288,7 @@ TEST_CASE("sdpa decode online q8 mask sinks matches float64 reference") {
   auto& dev = omarchy::get_command_encoder(stream).device();
   const auto& caps = dev.capabilities();
   constexpr uint32_t kQ8Threads = 1024u;
-  constexpr uint32_t kQ8Shared = 16640u;
+  constexpr uint32_t kQ8Shared = 16768u;
   constexpr VkSubgroupFeatureFlags kQ8Features =
       VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
       VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
