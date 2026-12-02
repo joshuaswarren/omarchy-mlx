@@ -13,6 +13,7 @@ op-coverage evidence for the milestone.
 """
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import operator
@@ -684,19 +685,6 @@ def _bitwise_shift(a, b, op, name, arithmetic_fill):
     over = b >= _shift_bits(res.dtype)
     fill = mx.where(a < 0, -1, 0) if arithmetic_fill else mx.array(0, dtype=res.dtype)
     return mx.where(over, fill.astype(res.dtype), res)
-
-def _combinations(a, r=2, with_replacement=False):
-    # itertools.combinations / _with_replacement over the flat element
-    # order; the combo index list gathers rows out of the flat tensor.
-    import itertools
-    x = _mx(a).reshape(-1)
-    n = x.shape[0]
-    if r == 0:
-        # torch returns a flat empty tensor for r=0
-        return x[:0]
-    gen = itertools.combinations_with_replacement if with_replacement else itertools.combinations
-    idx = mx.array(list(gen(range(n), r)), dtype=mx.int32).reshape(-1, r)
-    return x[idx.reshape(-1)].reshape(idx.shape)
 
 def _searchsorted(sorted_seq, values, out_int32=False, right=False,
                   side=None, out=None, sorter=None, **k):
@@ -1499,36 +1487,6 @@ def _pnorm(a, p=2, dim=None, keepdim=False):
         return m(mx.abs(a), axis=ax, keepdims=keepdim)
     return mx.power(mx.sum(mx.power(mx.abs(a), float(p)), axis=ax,
                                   keepdims=keepdim), 1.0 / float(p))
-
-
-def _cdist(a, b, p=2.0, compute_mode=None):
-    # aten.cdist(x1, x2, p, compute_mode): pairwise p-norm distances
-    # between the rows of [.., N, D] and [.., M, D]. Broadcast-
-    # difference covers every p; compute_mode only picks a numerics
-    # strategy in aten, the values are unchanged.
-    a, b = _mx(a), _mx(b)
-    d = a[..., :, None, :] - b[..., None, :, :]
-    fp = float(p)
-    if fp == float("inf"):
-        return mx.max(mx.abs(d), axis=-1)
-    if fp == 0:
-        return mx.sum((d != 0).astype(mx.int32), axis=-1).astype(a.dtype)
-    return mx.power(mx.sum(mx.power(mx.abs(d), fp), axis=-1), 1.0 / fp)
-
-
-def _pdist(a, p=2.0):
-    # aten.pdist(self, p): condensed i<j pairwise distances of the N
-    # row vectors. mx has no compress/nonzero, so the condense order is
-    # built arithmetically: flat positions with jj>ii key below n*n and
-    # sort first; the keys are unique so the order is exact.
-    a = _mx(a)
-    n = a.shape[-2]
-    d = _cdist(a, a, p)
-    flat = mx.arange(n * n)
-    sel = flat % n > flat // n
-    key = mx.logical_not(sel).astype(mx.int32) * (n * n) + flat
-    m = n * (n - 1) // 2
-    return mx.flatten(d)[mx.argsort(key)[:m]]
 
 
 def _flip(a, dims):
@@ -2977,15 +2935,24 @@ def _pairwise_distance(x1, x2, p=2.0, eps=1e-6, keepdim=False):
     return out
 
 
+@functools.lru_cache(maxsize=64)
+def _tri_pairs(n):
+    # torch's condensed i<j pair order for pdist/triplet; host index math
+    # only (no tensor data), cached so decode-rate calls do not rebuild it.
+    return np.triu_indices(int(n), 1)
+
+
 def _pdist(a, p=2.0):
     a = _mx(a)
     if a.ndim != 2:
         _raise("aten.pdist shape")
-    diff = mx.expand_dims(a, 1) - mx.expand_dims(a, 0)  # (N,N,M)
-    d = _pnorm_last(diff, float(p))
-    n = a.shape[0]
-    mask = np.triu(np.ones((n, n), dtype=bool), k=1)
-    return mx.array(np.asarray(d)[mask])
+    # gather the m=n(n-1)/2 row pairs straight into the norm instead of
+    # materializing an N×N matrix and masking it on the host;
+    # triu_indices is exactly torch's condensed order.
+    ii, jj = _tri_pairs(a.shape[0])
+    rows_i = mx.take(a, mx.array(ii), axis=0)
+    rows_j = mx.take(a, mx.array(jj), axis=0)
+    return _pnorm_last(rows_i - rows_j, float(p))
 
 
 def _cdist(x1, x2, p=2.0, compute_mode=None):
@@ -3420,6 +3387,264 @@ def _select_copy(a, dim, idx):
     return a[tuple(sl)]
 
 
+
+# --- Loss functions (PT-AL-r) --------------------------------------------------
+
+
+def _reduce_loss(x, name, reduction):
+    # aten passes the reduction enum as an int: 0 none, 1 mean, 2 sum.
+    if reduction == 0:
+        return x
+    if reduction == 2:
+        return mx.sum(x)
+    if reduction == 1:
+        return mx.mean(x)
+    return _raise(f"{name} reduction")
+
+
+def _mse_loss(a, b, reduction=1):
+    d = _mx(a) - _mx(b)
+    return _reduce_loss(d * d, "aten.mse_loss", reduction)
+
+
+def _l1_loss(a, b, reduction=1):
+    return _reduce_loss(mx.abs(_mx(a) - _mx(b)), "aten.l1_loss", reduction)
+
+
+def _smooth_l1_loss(a, b, reduction=1, beta=1.0):
+    if beta <= 0:
+        _raise("aten.smooth_l1_loss beta")
+    d = mx.abs(_mx(a) - _mx(b))
+    loss = mx.where(d < beta, 0.5 * d * d / beta, d - 0.5 * beta)
+    return _reduce_loss(loss, "aten.smooth_l1_loss", reduction)
+
+
+def _huber_loss(a, b, reduction=1, delta=1.0):
+    if delta <= 0:
+        _raise("aten.huber_loss delta")
+    d = mx.abs(_mx(a) - _mx(b))
+    loss = mx.where(d <= delta, 0.5 * d * d, delta * (d - 0.5 * delta))
+    return _reduce_loss(loss, "aten.huber_loss", reduction)
+
+
+def _nll_loss_fwd(a, target, weight=None, reduction=1, ignore_index=-100):
+    # aten.nll_loss(self log-probs (N,C,...), target (N,...), weight (C,)?,
+    # reduction, ignore_index). Mean reduction divides by the total weight
+    # of the kept classes, not the element count.
+    a = _mx(a)
+    t = _mx(target).astype(mx.int32)
+    if a.ndim < 2 or t.shape != (a.shape[0],) + a.shape[2:]:
+        _raise("aten.nll_loss target shape")
+    C = a.shape[1]
+    valid = (t >= 0) & (t < C) & (t != ignore_index)
+    tc = mx.where(valid, t, mx.zeros_like(t))
+    idx = mx.expand_dims(tc, 1)
+    lp = mx.squeeze(mx.take_along_axis(a, idx, axis=1), 1)
+    if weight is None:
+        w = valid.astype(lp.dtype)
+    else:
+        w = mx.take(_mx(weight), tc) * valid
+    loss = -w * lp
+    tw = mx.sum(w)
+    if reduction == 0:
+        out = loss
+    elif reduction == 2:
+        out = mx.sum(loss)
+    elif reduction == 1:
+        out = mx.sum(loss) / tw
+    else:
+        return _raise("aten.nll_loss reduction")
+    return out, tw
+
+
+def _cross_entropy(a, target, weight=None, reduction=1,
+                   ignore_index=-100, label_smoothing=0.0):
+    # aten.cross_entropy(self, target, weight?, reduction, ignore_index,
+    # label_smoothing). Class dim is 1 for ndim>1, else 0; float targets of
+    # self's shape are soft label distributions.
+    if not (0.0 <= label_smoothing < 1.0):
+        _raise("aten.cross_entropy label_smoothing")
+    a = _mx(a)
+    t = _mx(target)
+    cd = 1 if a.ndim > 1 else 0
+    if t.shape == a.shape and t.dtype in (mx.float16, mx.float32, mx.bfloat16):
+        lp = mx.log(mx.clip(mx.softmax(a, axis=cd), 1e-20, None))
+        # aten smooths probability targets too: t' = (1-eps)*t + eps/C.
+        C = a.shape[cd]
+        ts = t * (1.0 - label_smoothing) + label_smoothing / C
+        if weight is None:
+            per = -mx.sum(ts * lp, axis=cd)
+        else:
+            wc = _mx(weight)
+            wv = mx.reshape(wc, (1,) * cd + (C,)
+                            + (1,) * (a.ndim - cd - 1))
+            per = -mx.sum(ts * lp * wv, axis=cd)
+        return _reduce_loss(per, "aten.cross_entropy", reduction)
+    lp = mx.log(mx.clip(mx.softmax(a, axis=cd), 1e-20, None))
+    if cd == 0:
+        a2 = mx.expand_dims(lp, 0)
+        t2 = mx.reshape(t.astype(mx.int32), (1,))
+    else:
+        a2 = lp
+        t2 = t.astype(mx.int32)
+    C = a2.shape[1]
+    valid = (t2 >= 0) & (t2 < C) & (t2 != ignore_index)
+    tc = mx.where(valid, t2, mx.zeros_like(t2))
+    lp_t = mx.squeeze(mx.take_along_axis(
+        a2, mx.expand_dims(tc, 1), axis=1), 1)
+    if weight is None:
+        w = valid.astype(lp_t.dtype)
+        sm = -mx.mean(a2, axis=1)
+    else:
+        wc = _mx(weight)
+        w = mx.take(wc, tc) * valid
+        # torch's weighted smooth term is -sum_j(w_j * lp_j)/C (verified
+        # against aten 2.15; the divisor is the class count, not w.sum())
+        sm = -mx.sum(a2 * mx.reshape(wc, (1, C) + (1,) * (a2.ndim - 2)),
+                     axis=1) / C
+    per = (1.0 - label_smoothing) * w * (-lp_t) + \
+        label_smoothing * sm * valid
+    if reduction == 0:
+        return per
+    if reduction == 2:
+        return mx.sum(per)
+    if reduction == 1:
+        return mx.sum(per) / mx.sum(w)
+    return _raise("aten.cross_entropy reduction")
+
+
+def _bce(a, b, weight=None, reduction=1):
+    p, t = _mx(a), _mx(b)
+    # aten clamps each log term at -100: saturated probs (p in {0,1})
+    # return 0, not 0 * -inf = NaN.
+    lp = mx.maximum(mx.log(p), -100.0)
+    l1p = mx.maximum(mx.log1p(-p), -100.0)
+    loss = -(t * lp + (1 - t) * l1p)
+    if weight is not None:
+        loss = loss * _mx(weight)
+    return _reduce_loss(loss, "aten.binary_cross_entropy", reduction)
+
+
+def _bce_logits(a, b, weight=None, pos_weight=None, reduction=1):
+    x, t = _mx(a), _mx(b)
+    z = mx.log1p(mx.exp(-mx.abs(x))) + mx.maximum(-x, mx.zeros_like(x))
+    if pos_weight is None:
+        loss = (1 - t) * x + z
+    else:
+        loss = (1 - t) * x + (1 + (_mx(pos_weight) - 1) * t) * z
+    if weight is not None:
+        loss = loss * _mx(weight)
+    return _reduce_loss(loss, "aten.binary_cross_entropy_with_logits",
+                        reduction)
+
+
+def _kl_div(a, b, reduction=1, log_target=False):
+    # torch's aten 'mean' divides by numel (batchmean is a different op).
+    x, t = _mx(a), _mx(b)
+    if x.shape != t.shape:
+        _raise("aten.kl_div target shape")
+    if log_target:
+        pt = mx.exp(t) * (t - x)
+    else:
+        pt = mx.where(t != 0, t * (mx.log(t) - x), mx.zeros_like(t))
+    if reduction == 0:
+        return pt
+    if reduction == 2:
+        return mx.sum(pt)
+    if reduction == 1:
+        return mx.mean(pt)
+    return _raise("aten.kl_div reduction")
+
+
+def _hinge_embedding(a, t, margin=1.0, reduction=1):
+    x, y = _mx(a), _mx(t)
+    loss = mx.where(y == 1, x, mx.maximum(margin - x, mx.zeros_like(x)))
+    return _reduce_loss(loss, "aten.hinge_embedding_loss", reduction)
+
+
+def _margin_ranking(x1, x2, t, margin=0.0, reduction=1):
+    loss = mx.maximum(-_mx(t) * (_mx(x1) - _mx(x2)) + margin,
+                      mx.zeros_like(_mx(t)))
+    return _reduce_loss(loss, "aten.margin_ranking_loss", reduction)
+
+
+def _multi_margin(a, t, p=1, margin=1.0, weight=None, reduction=1):
+    if p not in (1, 2):
+        _raise("aten.multi_margin_loss p")
+    a = _mx(a)
+    t = _mx(t).astype(mx.int32)
+    if a.ndim != 2 or t.shape != (a.shape[0],):
+        _raise("aten.multi_margin_loss shape")
+    N, C = a.shape
+    xy = mx.take_along_axis(a, mx.reshape(t, (N, 1)), axis=1)
+    hinge = mx.maximum(margin - xy + a, mx.zeros_like(a))
+    mask = mx.arange(C) != mx.reshape(t, (N, 1))
+    hinge = mx.where(mask, hinge, mx.zeros_like(hinge))
+    if p == 2:
+        hinge = hinge * hinge
+    per = mx.sum(hinge, axis=1) / C
+    if weight is not None:
+        per = per * mx.take(_mx(weight), t)
+    return _reduce_loss(per, "aten.multi_margin_loss", reduction)
+
+
+def _soft_margin(a, t, reduction=1):
+    loss = mx.log1p(mx.exp(-_mx(t) * _mx(a)))
+    return _reduce_loss(loss, "aten.soft_margin_loss", reduction)
+
+
+def _cosine_embedding(x1, x2, t, margin=0.0, reduction=1):
+    a, b = _mx(x1), _mx(x2)
+    if a.ndim != 2 or a.shape != b.shape:
+        _raise("aten.cosine_embedding_loss shape")
+    num = mx.sum(a * b, axis=1)
+    den = mx.sqrt(mx.sum(a * a, axis=1)) * mx.sqrt(mx.sum(b * b, axis=1))
+    cos = num / mx.clip(den, 1e-8, None)
+    y = _mx(t)
+    loss = mx.where(y == 1, 1 - cos, mx.maximum(
+        cos - margin, mx.zeros_like(cos)))
+    return _reduce_loss(loss, "aten.cosine_embedding_loss", reduction)
+
+
+def _pdist_rows(x, y, p, eps):
+    # F.pairwise_distance adds eps inside the norm.
+    d = mx.abs(_mx(x) - _mx(y) + eps)
+    return mx.power(mx.sum(mx.power(d, p), axis=1), 1.0 / p)
+
+
+def _triplet_margin(anchor, pos, neg, margin=1.0, p=2.0, eps=1e-6,
+                    swap=False, reduction=1):
+    dp = _pdist_rows(anchor, pos, p, eps)
+    if swap:
+        dn = mx.minimum(_pdist_rows(anchor, neg, p, eps),
+                        _pdist_rows(pos, neg, p, eps))
+    else:
+        dn = _pdist_rows(anchor, neg, p, eps)
+    loss = mx.maximum(dp - dn + margin, mx.zeros_like(dp))
+    return _reduce_loss(loss, "aten.triplet_margin_loss", reduction)
+
+
+def _poisson_nll(a, t, log_input=True, full=False, eps=1e-8, reduction=1):
+    x, y = _mx(a), _mx(t)
+    if log_input:
+        loss = mx.exp(x) - y * x
+    else:
+        loss = x - y * mx.log(x + eps)
+    if full:
+        stir = mx.where(y > 1, y * mx.log(y) - y +
+                        0.5 * mx.log(2 * mx.pi * y), mx.zeros_like(y))
+        loss = loss + stir
+    return _reduce_loss(loss, "aten.poisson_nll_loss", reduction)
+
+
+def _gaussian_nll(a, t, var, full=False, eps=1e-6, reduction=1):
+    v = mx.clip(_mx(var), eps, None)
+    d = _mx(a) - _mx(t)
+    loss = 0.5 * (mx.log(v) + d * d / v)
+    if full:
+        loss = loss + 0.5 * float(np.log(2 * np.pi))
+    return _reduce_loss(loss, "aten.gaussian_nll_loss", reduction)
+
 _FUNC_SPECS = {
     # distance functions + meshgrid, PT-AL-s
     "dist": _dist,
@@ -3448,6 +3673,25 @@ _FUNC_SPECS = {
     "fft_ihfftn": _ihfftn,
     "fft_fftfreq": lambda n, d=1.0: mx.fft.fftfreq(n, d),
     "fft_rfftfreq": lambda n, d=1.0: mx.fft.rfftfreq(n, d),
+    # loss functions, PT-AL-r
+    "mse_loss": _mse_loss, "l1_loss": _l1_loss,
+    "smooth_l1_loss": _smooth_l1_loss, "huber_loss": _huber_loss,
+    "nll_loss": lambda a, t, w=None, r=1, ig=-100: _nll_loss_fwd(
+        a, t, w, r, ig)[0],
+    "nll_loss_forward": _nll_loss_fwd,
+    "nll_loss2d_forward": _nll_loss_fwd,
+    "cross_entropy": _cross_entropy,
+    "binary_cross_entropy": _bce,
+    "binary_cross_entropy_with_logits": _bce_logits,
+    "kl_div": _kl_div,
+    "hinge_embedding_loss": _hinge_embedding,
+    "margin_ranking_loss": _margin_ranking,
+    "multi_margin_loss": _multi_margin,
+    "soft_margin_loss": _soft_margin,
+    "cosine_embedding_loss": _cosine_embedding,
+    "triplet_margin_loss": _triplet_margin,
+    "poisson_nll_loss": _poisson_nll,
+    "gaussian_nll_loss": _gaussian_nll,
     "matmul": mx.matmul, "bmm": mx.matmul, "mm": mx.matmul,
     "addmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m1, m2),
     "baddbmm": lambda b, m1, m2, beta=1, alpha=1: beta * _mx(b) + alpha * mx.matmul(m1, m2),
