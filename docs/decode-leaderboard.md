@@ -6,23 +6,27 @@ macOS columns come from receipts that pair both sides; single-arm newer rows
 are footnotes, never silently mixed. Every cell cites a receipt path that
 exists in the private receipts repo (`receipts/...`, joshuaswarren/
 omarchy-mplus-private) or, for the two audit-card paths, the studio scratch
-file the audit card itself records. Models: 2B = Qwen3.8-2B-mlx-4Bit, 4B =
+file the audit card itself records. Regenerate with
+`scripts/refresh_decode_leaderboard.py` (rows: `scripts/leaderboard_rows.tsv`;
+`--check` verifies receipts and numbers without writing). Models: 2B = Qwen3.8-2B-mlx-4Bit, 4B =
 Qwen3-4B-Instruct-2507-4bit unless the cell says otherwise.
 
+<!-- LEADERBOARD:BEGIN -->
 | Rank | Mac | Linux dec tok/s | macOS dec tok/s | ratio | 2B or 4B | ctx | Receipt path |
 |---|---|---|---|---|---|---|---|
 | 1 | M6 | 3.38 | 128.17 | **0.026** | 2B | 512 | receipts/2026-11-24-m6-linux-macos-gpu-table.md (same-box pair) |
 | 2 | M5 Max | 38.9 | ~220 | **0.177** | 2B | 512 | receipts/2026-11-29-m5-g17c-decode-gap-levers.md (the ~220 macOS figure is this receipt's backlog reference) |
-| 3 | M2 Max 14" | 106.40 | 211.76 | **0.503** | 2B | 512 | receipts/2026-11-24-gapo-m2max-9b-cells.md (rel38, method-exact pair) |
-| 4 | M2 Max 14" | 61.61 | 99.87 | **0.617** | 4B | 512 | receipts/2026-11-24-gapo-m2max-9b-cells.md († rel38 cells) |
-| 5 | M3 (base, J615) | 23.32 | 37.48 | **0.622** | 4B | 512 | receipts/2026-11-24-m3-j613-j615-parity.md — cross-board pair: the receipt itself flags J615 as "a different board than the macOS baseline", so treat as a board-level signal, not a verdict |
+| 3 | M2 Max 14" | 106.40 | 211.76 | **0.502** | 2B | 512 | receipts/2026-11-24-gapo-m2max-9b-cells.md (rel38, method-exact pair) |
+| 4 | M2 Max 14" | 61.61 | 99.87 | **0.617** | 4B | 512 | receipts/2026-11-24-gapo-m2max-9b-cells.md (rel38 cells) |
+| 5 | M3 (base, J615) | 23.32 | 37.48 | **0.622** | 4B | 512 | receipts/2026-11-24-m3-j613-j615-parity.md (cross-board pair: the receipt itself flags J615 as "a different board than the macOS baseline", so treat as a board-level signal, not a verdict) |
 | 6 | M1 Max 16" | 128.45 | 182.97 | **0.702** | 2B | 2048 | receipts/2026-11-24-gapo-m2max-9b-cells.md (same-site method pair) |
-| 7 | M1 Max 16" | 74.15 | 105.16 | **0.705** | 4B | 512 | same receipt |
-| 8 | M3 Air (J613) | 27.39 | 37.48 | **0.731** | 4B | 512 | receipts/2026-11-24-m3-j613-j615-parity.md (J613 Linux coopmat-off vs J613 macOS — same board) |
-| 9 | M4 Pro (J616s) | 75.71 | 94.29 | **0.803** | 4B | — | ~/scratch/main/m4-parity-table.md (source: the #537 comment of 2026-11-21; Linux arm is stock mlx-lm 0.31.3 and predates the r4/r5 fixes) |
-| 10 | M1 13" | 21.49 | 23.51 | **0.914** | 4B | 512 | macOS arm: receipts/beat-macos/scoreboard.md (the same 23.51 scoreboard row the footnote cites); Linux arm: receipts/2026-11-30-g401-abba-decode-medians.md (4B base-arm ctx512 median from the G401 3-pair ABBA raw logs) |
-| 11 | M1 13" | 47.31 | 49.06 | **0.964** | 2B | 512 | receipts/2026-11-30-w7w-r70-jwm1-2b-card/ (10-leg ABBA on wheel v0.7.55, macOS-bit-exact) |
-| 12 | M5 Max | 16.04 | — | — | 4B | — | receipts/2026-11-28-wb4b3-m5-pstate-remaining-diffs.md (before: 16.2-16.3); macOS 4B pair pending, so unranked |
+| 7 | M1 Max 16" | 74.15 | 105.16 | **0.705** | 4B | 512 | receipts/2026-11-24-gapo-m2max-9b-cells.md (same receipt) |
+| 8 | M3 Air (J613) | 27.39 | 37.48 | **0.731** | 4B | 512 | receipts/2026-11-24-m3-j613-j615-parity.md (J613 Linux coopmat-off vs J613 macOS - same board) |
+| 9 | M4 Pro (J616s) | 75.71 | 94.29 | **0.803** | 4B | - | receipts/2026-11-21-pr537-j616s-parity.md (source: the #537 comment of 2026-11-21; Linux arm is stock mlx-lm 0.31.3 and predates the r4/r5 fixes) |
+| 10 | M1 13" | 21.49 | 23.51 | **0.914** | 4B | 512 | receipts/beat-macos/scoreboard.md;receipts/2026-11-30-g401-abba-decode-medians.md (macOS arm: scoreboard row; Linux arm: 4B base-arm ctx512 median from the G401 3-pair ABBA raw logs (second cite)) |
+| 11 | M1 13" | 49.905 | 49.062 | **1.017** | 2B | 512 | receipts/2026-12-03-r70-jwm1-2b-refresh.md (R70 refresh on wheel 5fef97a6 (2026-12-03): 49.905-50.030 vs 49.062, the only over-parity row; receipt transcribes the committed r9 cross-Mac leaderboard numbers) |
+| 12 | M5 Max | 16.04 | - | — | 4B | - | receipts/2026-11-28-wb4b3-m5-pstate-remaining-diffs.md (before: 16.2-16.3; macOS 4B pair pending, so unranked) |
+<!-- LEADERBOARD:END -->
 
 Row 5 carries a cross-board pair and its ratio is weaker evidence than the
 number alone suggests: the receipt itself flags the board mismatch. The
@@ -58,5 +62,5 @@ same-board M3 Air row (8) is the clean M3 comparison.
 
 Method: paired rows share the harness (greedy, temp 0, fixed seed, digest
 recorded) across Linux (Honeykrisp/Aurora Vulkan) and macOS (Metal) unless a
-note says otherwise. A ratio of 1.0 is parity. No >= 1.0 paired row is on file
-as of 2026-11-30.
+note says otherwise. A ratio of 1.0 is parity. As of 2026-12-03 the M1 13" 2B row is the
+first >= 1.0 paired row on file (1.017; receipts/2026-12-03-r70-jwm1-2b-refresh.md).
