@@ -1075,32 +1075,7 @@ def _shift_bits(dt):
             if hasattr(mx, n)}
     return _SHIFT_BITS.get(dt, 64)
 
-def _bitwise_shift(a, b, op, name, arithmetic_fill):
-    # aten.bitwise_left/right_shift are integer-only — a floating input
-    # is NotImplemented in aten too. torch clamps a count >= bitwidth of
-    # the *promoted* dtype: left -> 0; right -> 0, or -1 arithmetic fill
-    # on signed negatives. mx wraps the count (x86 shl/sar semantics)
-    # — mask it to torch's.
-    a_arr = isinstance(a, mx.array)
-    b_arr = isinstance(b, mx.array)
-    a, b = _mx(a), _mx(b)
-    if not isinstance(a, mx.array):
-        a = mx.array(a)
-    if not isinstance(b, mx.array):
-        b = mx.array(b)
-    if a.dtype in (mx.float32, mx.float16, mx.bfloat16) or \
-            b.dtype in (mx.float32, mx.float16, mx.bfloat16):
-        _raise(f"{name} on floating input")
-    # torch weak typing: a Python scalar operand takes the tensor
-    # operand's dtype instead of promoting the whole op to int32.
-    if a_arr and not b_arr:
-        b = b.astype(a.dtype)
-    elif b_arr and not a_arr:
-        a = a.astype(b.dtype)
-    res = op(a, b)
-    over = b >= _shift_bits(res.dtype)
-    fill = mx.where(a < 0, -1, 0) if arithmetic_fill else mx.array(0, dtype=res.dtype)
-    return mx.where(over, fill.astype(res.dtype), res)
+
 
 def _searchsorted(sorted_seq, values, out_int32=False, right=False,
                   side=None, out=None, sorter=None, **k):
@@ -4715,6 +4690,105 @@ def _multinomial(a, num_samples, replacement=False, **k):
         mx.int64)
 
 
+def _gcd_lcm(a, b, kind, name):
+    # aten.gcd/lcm: elementwise integer gcd/lcm. torch has no float
+    # kernel — refuse the same dtypes instead of truncating. Euclid's
+    # loop runs on-device; Fibonacci inputs bound it to ~92 steps for
+    # int64, so a fixed 96 keeps the worst case exact.
+    x, y = _mx(a), _mx(b)
+    if (mx.issubdtype(x.dtype, mx.floating)
+            or mx.issubdtype(y.dtype, mx.floating)):
+        _raise(name + " dtype")
+    dt = mx.result_type(x.dtype, y.dtype)
+    xa = mx.abs(x.astype(mx.int64))
+    xb = mx.abs(y.astype(mx.int64))
+    for _ in range(96):
+        live = xb != 0
+        xa, xb = mx.where(live, xb, xa), mx.where(
+            live, xa % mx.where(live, xb, 1), 0)
+    if kind == "gcd":
+        return xa.astype(dt)
+    # aten lcm = |a/g*b| — divide by the gcd first or the promoted-dtype
+    # product overflows (int32 lcm(65536,65536) -> 0); g==0 -> 0.
+    g = mx.where(xa == 0, xa + 1, xa).astype(dt)
+    prod = mx.abs(x.astype(dt) // g * y.astype(dt))
+    return mx.where(xa == 0, xa, prod).astype(dt)
+
+
+def _fill(a, v):
+    # aten.fill(.Scalar/.Tensor): every cell takes the scalar value,
+    # cast to self's dtype.
+    x = _mx(a)
+    if isinstance(v, mx.array):
+        if v.ndim != 0:
+            _raise("fill.Tensor")
+        v = np.asarray(v).item()
+    return mx.full(x.shape, v, dtype=x.dtype)
+
+
+def _copy_out(a, src, non_blocking=False):
+    # aten.copy: broadcast src into self's shape and cast to self's
+    # dtype (the copy_ write modeled functionally).
+    x, s = _mx(a), _mx(src)
+    return mx.broadcast_to(s, x.shape).astype(x.dtype)
+
+
+def _as_strided_scatter(a, src, size, stride, storage_offset=None):
+    # aten.as_strided_scatter: src's row-major elements land at the
+    # strided-view cells of self; src must match the view shape exactly.
+    x = _mx(a)
+    s = np.asarray(_mx(src))
+    size = tuple(int(v) for v in size)
+    stride = tuple(int(v) for v in stride)
+    off = int(storage_offset or 0)
+    if tuple(s.shape) != size:
+        _raise("aten.as_strided_scatter: src must match the view size")
+    flat = np.asarray(x).reshape(-1).copy()
+    idx = off + np.indices(size).reshape(len(size), -1).T.dot(
+        np.array(stride, dtype=np.int64))
+    flat[idx] = s.reshape(-1)
+    return mx.array(flat.reshape(x.shape), x.dtype)
+
+
+def _bitwise_shift(a, b, op, name, arithmetic_fill):
+    # aten.bitwise_left/right_shift are integer-only — a floating input
+    # is NotImplemented in aten too. torch clamps a count >= bitwidth of
+    # the *promoted* dtype: left -> 0; right -> 0, or -1 arithmetic fill
+    # on signed negatives. mx wraps the count (x86 shl/sar semantics)
+    # — mask it to torch's.
+    a_arr = isinstance(a, mx.array)
+    b_arr = isinstance(b, mx.array)
+    a, b = _mx(a), _mx(b)
+    if not isinstance(a, mx.array):
+        a = mx.array(a)
+    if not isinstance(b, mx.array):
+        b = mx.array(b)
+    if a.dtype in (mx.float32, mx.float16, mx.bfloat16) or \
+            b.dtype in (mx.float32, mx.float16, mx.bfloat16):
+        _raise(f"{name} on floating input")
+    # torch weak typing: a Python scalar operand takes the tensor
+    # operand's dtype instead of promoting the whole op to int32.
+    if a_arr and not b_arr:
+        b = b.astype(a.dtype)
+    elif b_arr and not a_arr:
+        a = a.astype(b.dtype)
+    res = op(a, b)
+    over = b >= _shift_bits(res.dtype)
+    fill = mx.where(a < 0, -1, 0) if arithmetic_fill else mx.array(0, dtype=res.dtype)
+    return mx.where(over, fill.astype(res.dtype), res)
+
+def _float_power_inplace(a, b):
+    # aten float_power always produces float64; the backend cannot
+    # represent the in-place float64 result — defer unconditionally.
+    return _raise("aten.float_power_ unsupported")
+
+
+def _gelu_tanh(a):
+    # aten gelu approximate="tanh": 0.5x(1 + tanh(sqrt(2/pi)(x + 0.044715x^3)))
+    return 0.5 * a * (1.0 + mx.tanh(
+        math.sqrt(2.0 / math.pi) * (a + 0.044715 * a * a * a)))
+
+
 _FUNC_SPECS = {
     # random / distributions, PT-AL-ak
     "rand": lambda size, **k: mx.random.uniform(
@@ -5166,7 +5240,7 @@ _FUNC_SPECS = {
         a, os if os is not None else output_size, _up_scales(p, k, 3), "trilinear", k.get("align_corners", ac)),
     "softmax": _softmax,
     "_softmax": lambda a, dim, half=False: mx.softmax(a, axis=dim),
-    "gelu": lambda a, approximate="none": a * mx.sigmoid(1.702 * a) if approximate == "tanh" else 0.5 * a * (1.0 + mx.erf(a / math.sqrt(2.0))),
+    "gelu": lambda a, approximate="none": _gelu_tanh(a) if approximate == "tanh" else 0.5 * a * (1.0 + mx.erf(a / math.sqrt(2.0))),
     "silu": lambda a, inplace=False: a * mx.sigmoid(a),
     "relu": lambda a, inplace=False: mx.maximum(a, 0.0),
     # softplus (T5, GDN gate) and mish (EfficientNet), PT-AL-c
@@ -5585,6 +5659,66 @@ _FUNC_SPECS = {
     "_add_relu": lambda a, b, alpha=1: mx.maximum(_mx(a) + alpha * _mx(b), 0),
     "_add_relu_": lambda a, b, alpha=1: mx.maximum(_mx(a) + alpha * _mx(b), 0),
     "_chunk_cat": lambda ts, dim, nc: _chunk_cat(ts, dim, nc),
+    # mutation/write spellings + arithmetic stragglers (PT-AL-al). The
+    # bridge models in-place writes functionally; each `*_` spelling
+    # shares its functional twin's lowering.
+    "add_": lambda a, b, alpha=1: _mx(a) + _mx(b) * alpha,
+    "fill": _fill, "fill_": _fill,
+    "zero": lambda a: mx.zeros_like(_mx(a)),
+    "zero_": lambda a: mx.zeros_like(_mx(a)),
+    "copy": _copy_out,
+    "float_power_": _float_power_inplace,
+    "floor_divide_": lambda a, b: mx.floor_divide(_mx(a), _mx(b)),
+    "gcd": lambda a, b: _gcd_lcm(a, b, "gcd", "gcd"),
+    "gcd_": lambda a, b: _gcd_lcm(a, b, "gcd", "gcd"),
+    "lcm": lambda a, b: _gcd_lcm(a, b, "lcm", "lcm"),
+    "lcm_": lambda a, b: _gcd_lcm(a, b, "lcm", "lcm"),
+    "cosh": mx.cosh, "sinh": mx.sinh,
+    "not_equal": lambda a, b: mx.not_equal(_mx(a), _mx(b)),
+    "bitwise_and_": lambda a, b: _bitwise_or_logical(
+        a, b, mx.bitwise_and, mx.logical_and),
+    "bitwise_or_": lambda a, b: _bitwise_or_logical(
+        a, b, mx.bitwise_or, mx.logical_or),
+    "bitwise_xor_": lambda a, b: _bitwise_or_logical(
+        a, b, mx.bitwise_xor, mx.logical_xor),
+    "bitwise_left_shift_": lambda a, b: _bitwise_shift(
+        a, b, mx.left_shift, "bitwise_left_shift", False),
+    "bitwise_right_shift_": lambda a, b: _bitwise_shift(
+        a, b, mx.right_shift, "bitwise_right_shift", True),
+    # in-place logical ops cast the bool result back to self dtype
+    # (aten writes 1.0/0.0 into a float dst, not a bool tensor).
+    "logical_and_": lambda a, b: mx.logical_and(_mx(a), _mx(b)).astype(
+        _mx(a).dtype),
+    "logical_or_": lambda a, b: mx.logical_or(_mx(a), _mx(b)).astype(
+        _mx(a).dtype),
+    "logical_not_": lambda a: mx.logical_not(_mx(a)).astype(
+        _mx(a).dtype),
+    "clamp_": lambda a, min=None, max=None: mx.clip(
+        _mx(a), min if min is not None else -float("inf"),
+        max if max is not None else float("inf")),
+    "conj_physical_": _conj,
+    "cumsum_": lambda a, dim, dtype=None: _maybe_cast(
+        mx.cumsum(_mx(a), axis=dim), "cumsum dtype", dtype),
+    "gelu_": lambda a, approximate="none":
+        _gelu_tanh(_mx(a)) if approximate == "tanh" else
+        0.5 * _mx(a) * (1.0 + mx.erf(_mx(a) / math.sqrt(2.0))),
+    "silu_": lambda a, **k: _mx(a) * mx.sigmoid(_mx(a)),
+    "mish_": _mish,
+    "negative_": mx.negative,
+    "t_": lambda a: mx.transpose(_mx(a)) if _mx(a).ndim <= 2
+        else _raise("t_ on >2-D input"),
+    "transpose_": lambda a, d0, d1: mx.transpose(
+        _mx(a), axes=_perm_swap(_mx(a), d0, d1)),
+    "tril_": lambda a, k=0: mx.tril(_mx(a), k),
+    "triu_": lambda a, k=0: mx.triu(_mx(a), k),
+    "unsqueeze_": lambda a, d: mx.expand_dims(_mx(a), axis=d),
+    "as_strided": lambda a, size, stride, storage_offset=None:
+        mx.as_strided(_mx(a), tuple(size), tuple(stride),
+                      int(storage_offset or 0)),
+    "as_strided_": lambda a, size, stride, storage_offset=None:
+        mx.as_strided(_mx(a), tuple(size), tuple(stride),
+                      int(storage_offset or 0)),
+    "as_strided_scatter": _as_strided_scatter,
 }
 
 def _bn_channel_view(v, ndim):
