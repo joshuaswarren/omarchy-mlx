@@ -11865,7 +11865,96 @@ TEST_CASE("gather_qmm_tile_affine_coopmat16 handles sorted q4 and q8 affine pref
   // Decode-scale (< 16 rows even when forced, and < 64 default) stays off coopmat16.
   run_affine_case({1, 1, 1, 1, 1, 1, 1, 1}, 128, 128, 64, 4, false, 0.015);
 }
+TEST_CASE("SdpaFlashCoopmat16NaxF16 default gate and causal/bidirectional parity") {
+  unsetenv("MLX_OMARCHY_SDPA_FLASH_NAX_F16");
+  CHECK(omarchy::sdpa_flash_coopmat16_nax_f16_default_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(omarchy::sdpa_flash_coopmat16_nax_f16_default_part("Apple M1 Max (G13C)"));
+  CHECK_FALSE(omarchy::sdpa_flash_coopmat16_nax_f16_default_part("Apple M2 Max (G14C)"));
+  setenv("MLX_OMARCHY_SDPA_FLASH_NAX_F16", "0", 1);
+  CHECK_FALSE(omarchy::sdpa_flash_coopmat16_nax_f16_default_part("Apple M5 Max (G17C B1)"));
+  setenv("MLX_OMARCHY_SDPA_FLASH_NAX_F16", "1", 1);
+  CHECK(omarchy::sdpa_flash_coopmat16_nax_f16_default_part("Apple M1 Max (G13C)"));
+  unsetenv("MLX_OMARCHY_SDPA_FLASH_NAX_F16");
 
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  if (!caps.storage_buffer_16bit_access || !caps.shader_float16 ||
+      !caps.vulkan_memory_model ||
+      !omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::matmul_direct_coopmat_shape_c16(
+              omarchy::CoopmatType::Float16)) ||
+      !(caps.subgroup_size == 32u ||
+        caps.subgroup_size_32_admitted_max_wg >= 32u) ||
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) == 0u ||
+      caps.max_compute_work_group_invocations < 32u ||
+      caps.max_compute_work_group_size[0] < 32u ||
+      caps.max_compute_shared_memory_size < 8192u) {
+    return;
+  }
+
+  auto run_sdpa_f16 = [&](int batch, int q_heads, int kv_heads, int q_len, int k_len, int hd, bool causal) {
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    std::vector<float> q_h(static_cast<size_t>(batch) * q_heads * q_len * hd);
+    std::vector<float> k_h(static_cast<size_t>(batch) * kv_heads * k_len * hd);
+    std::vector<float> v_h(static_cast<size_t>(batch) * kv_heads * k_len * hd);
+    for (size_t i = 0; i < q_h.size(); ++i) {
+      q_h[i] = static_cast<float>((static_cast<int>((i * 29 + 3) % 19) - 9)) * 0.08f;
+    }
+    for (size_t i = 0; i < k_h.size(); ++i) {
+      k_h[i] = static_cast<float>((static_cast<int>((i * 37 + 7) % 23) - 11)) * 0.08f;
+    }
+    for (size_t i = 0; i < v_h.size(); ++i) {
+      v_h[i] = static_cast<float>((static_cast<int>((i * 41 + 11) % 17) - 8)) * 0.1f;
+    }
+    array q = astype(array(q_h.data(), Shape{batch, q_heads, q_len, hd}, float32), float16, stream);
+    array k = astype(array(k_h.data(), Shape{batch, kv_heads, k_len, hd}, float32), float16, stream);
+    array v = astype(array(v_h.data(), Shape{batch, kv_heads, k_len, hd}, float32), float16, stream);
+    eval(std::vector<array>{q, k, v});
+
+    const std::string mask_mode = causal ? "causal" : "";
+    auto eval_mode = [&](const char* env_val) {
+      if (env_val) setenv("MLX_OMARCHY_SDPA_FLASH_NAX_F16", env_val, 1);
+      else unsetenv("MLX_OMARCHY_SDPA_FLASH_NAX_F16");
+      array out = fast::scaled_dot_product_attention(
+          q, k, v, scale, mask_mode, std::nullopt, std::nullopt, false, stream);
+      REQUIRE(evaluation_error(out).empty());
+      int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+      return std::make_pair(readback_f32(stream, out), kernel);
+    };
+
+    auto nax = eval_mode("1");
+    auto ref = eval_mode("0");
+    unsetenv("MLX_OMARCHY_SDPA_FLASH_NAX_F16");
+
+    const int64_t nax_kernel = static_cast<int64_t>(
+        hd == 128 ? omarchy::ComputeKernel::SdpaFlashCoopmat16NaxF16Hd128
+                  : omarchy::ComputeKernel::SdpaFlashCoopmat16NaxF16Hd64);
+    REQUIRE_EQ(nax.second, nax_kernel);
+    CHECK(ref.second != nax_kernel);
+
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < nax.first.size(); ++i) {
+      double d = static_cast<double>(nax.first[i]) - static_cast<double>(ref.first[i]);
+      double r = static_cast<double>(ref.first[i]);
+      num += d * d;
+      den += r * r;
+    }
+    double err = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    CHECK_MESSAGE(
+        err <= 0.005,
+        "SdpaFlashCoopmat16NaxF16 hd=" << hd << " causal=" << causal
+            << " q_len=" << q_len << " k_len=" << k_len << " rel_l2=" << err);
+  };
+
+  run_sdpa_f16(1, 8, 2, 73, 73, 64, true);
+  run_sdpa_f16(1, 8, 8, 80, 35, 64, false);
+  run_sdpa_f16(1, 8, 2, 73, 73, 128, true);
+  run_sdpa_f16(2, 4, 2, 37, 89, 128, false);
+}
  // 6-bit affine weights (the Muse lm_head format) at up to 32 activation rows
  // take the streaming decode kernel on a 32-lane subgroup device. Odd n, k
  // beyond one 32-chunk pass and every group size cover the column clamp, the

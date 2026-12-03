@@ -919,6 +919,8 @@
 #include "matmul_direct_f16_c16_nt.h"
 #include "matmul_direct_f16_c16_tn.h"
 #include "matmul_direct_f16_c16_tt.h"
+#include "sdpa_prefill_flash_coopmat16_nax_f16_hd64.h"
+#include "sdpa_prefill_flash_coopmat16_nax_f16_hd128.h"
 #include "qmm_vec_q4_word_subgroup_bf16_r2s32w2.h"
 #include "qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast.h"
 #include "qmm_vec_q4_word_subgroup_bf16_r2s4w2.h"
@@ -2494,6 +2496,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {matmul_direct_f16_c16_tn, matmul_direct_f16_c16_tn_size};
     case ComputeKernel::MatmulDirectF16C16Tt:
       return {matmul_direct_f16_c16_tt, matmul_direct_f16_c16_tt_size};
+    case ComputeKernel::SdpaFlashCoopmat16NaxF16Hd64:
+      return {
+          sdpa_prefill_flash_coopmat16_nax_f16_hd64,
+          sdpa_prefill_flash_coopmat16_nax_f16_hd64_size};
+    case ComputeKernel::SdpaFlashCoopmat16NaxF16Hd128:
+      return {
+          sdpa_prefill_flash_coopmat16_nax_f16_hd128,
+          sdpa_prefill_flash_coopmat16_nax_f16_hd128_size};
 #ifdef MLX_OMARCHY_BF16_DIRECT
     case ComputeKernel::MatmulDirectBF16Nn:
       return {matmul_direct_bf16_nn, matmul_direct_bf16_nn_size};
@@ -3353,6 +3363,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatedDeltaPrefillCoopmat16NaxBF16:
     case ComputeKernel::SdpaFlashCoopmat16NaxBF16Hd64:
     case ComputeKernel::SdpaFlashBidirCoopmat16NaxBF16Hd128:
+    case ComputeKernel::SdpaFlashCoopmat16NaxF16Hd64:
+    case ComputeKernel::SdpaFlashCoopmat16NaxF16Hd128:
       return 32u;
 
     // 64-lane workgroup (qmm_coopmat16_bf16.comp).
