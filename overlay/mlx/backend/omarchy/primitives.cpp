@@ -22960,6 +22960,105 @@ void ScaledDotProductAttention::eval_gpu(
         omarchy::ComputeParams ms_params;
         ms_params.rhs_offset = checked_item_offset(k, k.size(), tag, out);
         ms_params.aux_offset = checked_item_offset(v, v.size(), tag, out);
+        // Wave 5D: Split-K decode with mask & sinks (fixed 128-key chunks,
+        // deterministic fold, GQA K/V sharing across rep in {1,2,3,4,8}).
+        // Replaces the single-WG-per-head serial loop above at long context
+        // (default k_len >= 512; MLX_OMARCHY_SDPA_SPLIT_MS=0 disables, =1 forces).
+        const int split_ms_env = decode_path_override("MLX_OMARCHY_SDPA_SPLIT_MS");
+        const uint32_t ms_group = (kv_heads > 0 && heads % kv_heads == 0)
+            ? static_cast<uint32_t>(heads / kv_heads)
+            : 0u;
+        const bool ms_group_ok =
+            (ms_group == 1u || ms_group == 2u || ms_group == 3u ||
+             ms_group == 4u || ms_group == 8u);
+        const bool split_ms_wanted =
+            split_ms_env > 0 || (split_ms_env < 0 && k_len >= 512);
+        if (split_ms_wanted && q_len == 1 && ms_group_ok &&
+            k_len > 0 && k_len < 1048577 &&
+            (ms_params.rhs_offset % 8u) == 0u &&
+            (k.strides()[1] % 8) == 0 && (k.strides()[2] % 8) == 0 &&
+            (ms_params.aux_offset % 4u) == 0u &&
+            (v.strides()[1] % 4) == 0 && (v.strides()[2] % 4) == 0 &&
+            decode_caps.max_compute_shared_memory_size >= 12288u &&
+            decode_caps.max_compute_work_group_invocations >= 128u &&
+            decode_caps.max_compute_work_group_size[0] >= 128u &&
+            encoder.device().compute().binding_limit() >= 5) {
+          out.set_data(allocate_omarchy(out.nbytes()));
+          const uint32_t nblocks =
+              static_cast<uint32_t>((static_cast<size_t>(k_len) + 127u) / 128u);
+          array scratch(
+              Shape{static_cast<int>(heads), static_cast<int>(nblocks), 132},
+              float32,
+              nullptr,
+              {});
+          scratch.set_data(allocate_omarchy(scratch.nbytes()));
+          encoder.add_temporary(scratch);
+
+          omarchy::ComputeParams p1;
+          p1.count = checked_u32(out.size(), tag, out);
+          p1.matrix_m = checked_u32(heads, tag, out);
+          p1.matrix_n = checked_u32(kv_heads, tag, out);
+          p1.matrix_k = checked_u32(k_len, tag, out);
+          p1.alpha = scale_;
+          p1.lhs_offset = checked_item_offset(q, q.size(), tag, out);
+          p1.rhs_offset = ms_params.rhs_offset;
+          p1.aux_offset = ms_params.aux_offset;
+          p1.output_offset = 0u;
+          p1.shape[0] = checked_u32(q.strides()[1], tag, out);
+          p1.shape[1] = checked_u32(k.strides()[1], tag, out);
+          p1.shape[2] = checked_u32(k.strides()[2], tag, out);
+          p1.in_strides[1] = checked_u32(v.strides()[1], tag, out);
+          p1.in_strides[2] = checked_u32(v.strides()[2], tag, out);
+          p1.flags = mask_arr != nullptr ? 1u : 0u;
+          if (mask_arr != nullptr) {
+            p1.aux_size = checked_u32(mask_arr->offset() / 2, tag, out);
+            p1.shape[3] = mask_arr->shape(1) == 1
+                ? 0u
+                : checked_u32(mask_arr->strides()[1], tag, out);
+            p1.in_strides[0] = checked_u32(mask_arr->strides()[3], tag, out);
+          }
+          const omarchy::ComputeKernel p1_kernel =
+              ms_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitMsP1R1BF16Hd128
+              : ms_group == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitMsP1R2BF16Hd128
+              : ms_group == 3u ? omarchy::ComputeKernel::SdpaDecodeSplitMsP1R3BF16Hd128
+              : ms_group == 4u ? omarchy::ComputeKernel::SdpaDecodeSplitMsP1R4BF16Hd128
+                               : omarchy::ComputeKernel::SdpaDecodeSplitMsP1R8BF16Hd128;
+          std::array<omarchy::ComputeBinding, 5> b1{
+              binding(q),
+              binding(k),
+              binding(v),
+              binding(scratch),
+              mask_arr != nullptr ? binding(*mask_arr) : binding(q)};
+          encoder.dispatch_compute(
+              p1_kernel, b1, p1, checked_u32(kv_heads, tag, out), nblocks, 1u);
+
+          omarchy::ComputeParams p2;
+          p2.count = checked_u32(out.size(), tag, out);
+          p2.matrix_m = checked_u32(heads, tag, out);
+          p2.matrix_n = checked_u32(kv_heads, tag, out);
+          p2.matrix_k = checked_u32(k_len, tag, out);
+          p2.output_offset = checked_item_offset(out, out.size(), tag, out);
+          p2.out_strides[0] = checked_u32(out.strides()[1], tag, out);
+          p2.flags = sinks_arr != nullptr ? 2u : 0u;
+          if (sinks_arr != nullptr) {
+            p2.aux_size = checked_u32(sinks_arr->offset() / 2, tag, out);
+            p2.dims = sinks_2d
+                ? checked_u32(sinks_arr->strides()[1], tag, out)
+                : checked_u32(sinks_arr->strides()[0], tag, out);
+          }
+          std::array<omarchy::ComputeBinding, 3> b2{
+              binding(scratch),
+              binding(out),
+              sinks_arr != nullptr ? binding(*sinks_arr) : binding(scratch)};
+          encoder.dispatch_compute(
+              omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128,
+              b2,
+              p2,
+              checked_u32(heads, tag, out),
+              1u,
+              1u);
+          return;
+        }
         if ((ms_params.rhs_offset % 4u) == 0u &&
             (ms_params.aux_offset % 4u) == 0u) {
           out.set_data(allocate_omarchy(out.nbytes()));

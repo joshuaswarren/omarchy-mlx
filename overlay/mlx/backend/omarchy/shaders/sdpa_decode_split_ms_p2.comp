@@ -1,0 +1,165 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Split-K pass 2 for bf16 single-query (q_len=1) decode SDPA (head_dim=128)
+// with optional attention sinks (Wave 5D).
+//
+// Fixed-order deterministic fold over all ceil(k_len / 128) chunks produced by
+// sdpa_decode_split_ms_p1.comp, folding optional per-head bf16 sink once into
+// global_max and denominator, and guarding all-masked (-inf / sum==0) chunks
+// against NaN.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Scratch {
+  vec4 values4[];
+} scratch_data;
+layout(set = 0, binding = 1, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+layout(set = 0, binding = 2, std430) readonly buffer Sinks {
+  uint16_t values[];
+} sinks_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;  // output bf16 element offset
+  uint aux_size;       // sinks bf16 element offset
+  uint aux_offset;
+  uint matrix_m;       // heads
+  uint matrix_n;       // kv_heads
+  uint matrix_k;       // k_len
+  uint flags;          // bit 1: has_sinks
+  float alpha;
+  float beta;
+  uint dims;           // sinks head stride
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4]; // [0] = out head stride
+} params;
+
+const uint D = 128u;
+const uint BK = 128u;
+const uint STRIDE = D + 4u;
+const uint LANES = D / 4u;         // 32 lanes covering 128 dims
+const uint BLOCK_LANES = 128u / LANES; // 4 lane groups
+
+shared float s_part[16u];
+shared float s_head[2u];
+shared vec4 s_acc[128u];
+
+float bf16_load(uint16_t bits) {
+  return uintBitsToFloat(uint(bits) << 16u);
+}
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+void main() {
+  uint t = gl_LocalInvocationID.x;
+  uint head = gl_WorkGroupID.x;
+  uint nblocks = (params.matrix_k + BK - 1u) / BK;
+  uint base = head * nblocks * STRIDE;
+  uint out_head = params.out_strides[0] != 0u ? params.out_strides[0] : D;
+  uint sg = gl_SubgroupID;
+  const float NEGINF = uintBitsToFloat(0xff800000u);
+  bool has_sinks = (params.flags & 2u) != 0u;
+  float sink = has_sinks
+      ? bf16_load(sinks_data.values[params.aux_size + head * params.dims])
+      : NEGINF;
+
+  // 1. Global max across all blocks + optional sink.
+  float part_max = NEGINF;
+  for (uint b = t; b < nblocks; b += 128u) {
+    float m = scratch_data.values4[(base + b * STRIDE) / 4u + D / 4u].x;
+    part_max = isnan(m) ? uintBitsToFloat(0x7f800000u) : max(part_max, m);
+  }
+  part_max = subgroupMax(part_max);
+  if (gl_SubgroupInvocationID == 0u) {
+    s_part[sg] = part_max;
+  }
+  barrier();
+  if (t == 0u) {
+    float gmax = s_part[0u];
+    for (uint s = 1u; s < gl_NumSubgroups; ++s) {
+      gmax = max(gmax, s_part[s]);
+    }
+    if (has_sinks) {
+      gmax = isnan(sink) ? uintBitsToFloat(0x7f800000u) : max(gmax, sink);
+    }
+    s_head[0] = gmax;
+  }
+  barrier();
+  float global_max = s_head[0];
+
+  // 2. Global denominator across all non-empty blocks + optional sink.
+  float part_den = 0.0;
+  for (uint b = t; b < nblocks; b += 128u) {
+    vec4 hdr = scratch_data.values4[(base + b * STRIDE) / 4u + D / 4u];
+    if (hdr.y > 0.0) {
+      part_den += hdr.y * exp(hdr.x - global_max);
+    }
+  }
+  part_den = subgroupAdd(part_den);
+  if (gl_SubgroupInvocationID == 0u) {
+    s_part[8u + sg] = part_den;
+  }
+  barrier();
+  if (t == 0u) {
+    float gden = s_part[8u];
+    for (uint s = 1u; s < gl_NumSubgroups; ++s) {
+      gden += s_part[8u + s];
+    }
+    if (has_sinks && sink > NEGINF && global_max > NEGINF) {
+      gden += exp(sink - global_max);
+    }
+    s_head[1] = gden;
+  }
+  barrier();
+  float denominator = s_head[1];
+
+  // 3. Deterministic fixed-order merge across blocks.
+  uint b_lane = t / LANES;
+  uint dim4 = t % LANES;
+  vec4 acc = vec4(0.0);
+  for (uint b = b_lane; b < nblocks; b += BLOCK_LANES) {
+    uint at4 = (base + b * STRIDE) / 4u;
+    vec4 hdr = scratch_data.values4[at4 + D / 4u];
+    if (hdr.y > 0.0) {
+      acc += scratch_data.values4[at4 + dim4] * exp(hdr.x - global_max);
+    }
+  }
+  s_acc[t] = acc;
+  barrier();
+  if (t >= LANES) {
+    return;
+  }
+  vec4 total = s_acc[t];
+  for (uint l = 1u; l < BLOCK_LANES; ++l) {
+    total += s_acc[l * LANES + t];
+  }
+  float inv_den = denominator > 0.0 ? (1.0 / denominator) : 0.0;
+  uint out_base = params.output_offset + head * out_head + t * 4u;
+  output_data.values[out_base + 0u] = bf16_store(total[0] * inv_den);
+  output_data.values[out_base + 1u] = bf16_store(total[1] * inv_den);
+  output_data.values[out_base + 2u] = bf16_store(total[2] * inv_den);
+  output_data.values[out_base + 3u] = bf16_store(total[3] * inv_den);
+}

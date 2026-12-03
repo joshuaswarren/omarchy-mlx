@@ -1883,6 +1883,15 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count so earlier ComputeKernel ids stay stable.
   InklingMessageGatePostTileF32,
   InklingMoeRouterScoresTileF32,
+  // Split-K bf16 single-query decode SDPA (head_dim=128) with optional additive
+  // bf16 mask and/or attention sinks (Wave 5D, fixed 128-key chunks +
+  // deterministic fold; rep in {1, 2, 3, 4, 8}). Appended before Count.
+  SdpaDecodeSplitMsP1R1BF16Hd128,
+  SdpaDecodeSplitMsP1R2BF16Hd128,
+  SdpaDecodeSplitMsP1R3BF16Hd128,
+  SdpaDecodeSplitMsP1R4BF16Hd128,
+  SdpaDecodeSplitMsP1R8BF16Hd128,
+  SdpaDecodeSplitMsP2BF16Hd128,
   Count,
 };
 

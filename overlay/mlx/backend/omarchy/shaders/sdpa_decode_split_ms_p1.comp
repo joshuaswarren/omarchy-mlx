@@ -1,0 +1,225 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Split-K pass 1 for bf16 single-query (q_len=1) decode SDPA (head_dim=128)
+// with optional additive bf16 mask and/or attention sinks (Wave 5D; ports
+// TensorFold#5952 fixed-size KV-chunk parallelism to Inkling-2 & GPT-OSS
+// global decode attention at 512..128K context).
+//
+// Grid = (kv_heads, ceil(k_len / 128), 1), local_size_x = 128 (4 subgroups).
+// Reads each K and V row ONCE across all SPLIT_R query heads in a GQA group
+// (e.g. 3x less K/V DRAM for Inkling-2 Hq=24, Hkv=8) and spreads long-context
+// keys across all GPU cores with fixed 128-key chunks and deterministic merge
+// in sdpa_decode_split_ms_p2.comp.
+//
+// Value phase: 4 subgroups x 32 lanes, each lane owns 4 contiguous dims (uvec2
+// 8-byte V loads, 32 keys/subgroup -> 4x fewer V loads & shorter chain), then
+// folds the 4 subgroup partials through shared memory.
+//
+// Safe on all-masked (-inf) chunks: block_max = -inf -> p = 0, block_sum = 0,
+// zero NaNs.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef SPLIT_R
+#define SPLIT_R 3
+#endif
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Query {
+  uint16_t values[];
+} query_data;
+layout(set = 0, binding = 1, std430) readonly buffer Key {
+  uvec4 values[];
+} key_data;
+layout(set = 0, binding = 2, std430) readonly buffer Value {
+  uvec2 values[];
+} value_data;
+layout(set = 0, binding = 3, std430) writeonly buffer Scratch {
+  float values[];
+} scratch_data;
+layout(set = 0, binding = 4, std430) readonly buffer Mask {
+  uint16_t values[];
+} mask_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;     // q element offset
+  uint rhs_offset;     // k element offset (multiple of 8)
+  uint output_offset;  // scratch float offset (0)
+  uint aux_size;       // mask element offset
+  uint aux_offset;     // v element offset (multiple of 4)
+  uint matrix_m;       // heads
+  uint matrix_n;       // kv_heads
+  uint matrix_k;       // k_len
+  uint flags;          // bit 0: has_mask
+  float alpha;         // scale
+  float beta;
+  uint dims;
+  uint shape[4];       // [0]=q_head_stride, [1]=k_head_stride, [2]=k_key_stride, [3]=mask_head_stride
+  uint in_strides[4];  // [0]=mask_key_stride, [1]=v_head_stride, [2]=v_key_stride, [3]=unused
+  uint out_strides[4];
+} params;
+
+const uint D = 128u;
+const uint BK = 128u;
+const uint SUBGROUPS = 4u;
+
+shared float s_q[SPLIT_R * D];
+shared float s_p[SPLIT_R * BK];
+shared float s_max[SPLIT_R * SUBGROUPS];
+shared float s_sum[SPLIT_R * SUBGROUPS];
+// Subgroup value-phase reduction: 4 subgroups x 128 dims (2 KiB), reused per r.
+shared float s_vred[SUBGROUPS * D];
+
+float bf16_load(uint16_t bits) {
+  return uintBitsToFloat(uint(bits) << 16u);
+}
+
+void main() {
+  uint t = gl_LocalInvocationID.x;
+  uint kv_head = gl_WorkGroupID.x;
+  uint block = gl_WorkGroupID.y;
+  uint k_len = params.matrix_k;
+  uint nblocks = (k_len + BK - 1u) / BK;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  const float NEGINF = uintBitsToFloat(0xff800000u);
+
+  // 1. Load & scale Q[kv_head * SPLIT_R + r, 0..127] into shared memory.
+  [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+    uint head = kv_head * uint(SPLIT_R) + r;
+    s_q[r * D + t] = params.alpha * bf16_load(
+        query_data.values[params.lhs_offset + head * params.shape[0] + t]);
+  }
+  barrier();
+
+  // 2. Score phase: thread t owns key = block * 128 + t across all SPLIT_R heads.
+  uint key = block * BK + t;
+  bool valid = key < k_len;
+  bool has_mask = (params.flags & 1u) != 0u;
+  float score[SPLIT_R];
+  [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+    score[r] = 0.0;
+  }
+  if (valid) {
+    uint k_base = (params.rhs_offset + kv_head * params.shape[1] + key * params.shape[2]) >> 3u;
+    [[unroll]] for (uint c = 0u; c < D / 8u; ++c) {
+      uvec4 w = key_data.values[k_base + c];
+      float kf0 = uintBitsToFloat(w.x << 16u);
+      float kf1 = uintBitsToFloat(w.x & 0xffff0000u);
+      float kf2 = uintBitsToFloat(w.y << 16u);
+      float kf3 = uintBitsToFloat(w.y & 0xffff0000u);
+      float kf4 = uintBitsToFloat(w.z << 16u);
+      float kf5 = uintBitsToFloat(w.z & 0xffff0000u);
+      float kf6 = uintBitsToFloat(w.w << 16u);
+      float kf7 = uintBitsToFloat(w.w & 0xffff0000u);
+      [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+        uint qb = r * D + c * 8u;
+        score[r] = fma(s_q[qb + 0u], kf0, score[r]);
+        score[r] = fma(s_q[qb + 1u], kf1, score[r]);
+        score[r] = fma(s_q[qb + 2u], kf2, score[r]);
+        score[r] = fma(s_q[qb + 3u], kf3, score[r]);
+        score[r] = fma(s_q[qb + 4u], kf4, score[r]);
+        score[r] = fma(s_q[qb + 5u], kf5, score[r]);
+        score[r] = fma(s_q[qb + 6u], kf6, score[r]);
+        score[r] = fma(s_q[qb + 7u], kf7, score[r]);
+      }
+    }
+    if (has_mask) {
+      uint mk_base = params.aux_size + key * params.in_strides[0];
+      uint mk_hstride = params.shape[3];
+      [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+        uint head = kv_head * uint(SPLIT_R) + r;
+        float mv = bf16_load(mask_data.values[mk_base + head * mk_hstride]);
+        score[r] += mv;
+      }
+    }
+  } else {
+    [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+      score[r] = NEGINF;
+    }
+  }
+
+  // 3. Per-block max and exp-sum across 128 keys (all-masked block safe).
+  [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+    float m = subgroupMax(score[r]);
+    if (lane == 0u) {
+      s_max[r * SUBGROUPS + sg] = m;
+    }
+  }
+  barrier();
+
+  float block_max[SPLIT_R];
+  [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+    float m = max(max(s_max[r * SUBGROUPS + 0u], s_max[r * SUBGROUPS + 1u]),
+                  max(s_max[r * SUBGROUPS + 2u], s_max[r * SUBGROUPS + 3u]));
+    block_max[r] = m;
+    float p = (valid && m > NEGINF && score[r] > NEGINF) ? exp(score[r] - m) : 0.0;
+    s_p[r * BK + t] = p;
+    float ps = subgroupAdd(p);
+    if (lane == 0u) {
+      s_sum[r * SUBGROUPS + sg] = ps;
+    }
+  }
+  barrier();
+
+  // 4. Value phase: each subgroup owns 32 keys; each lane owns 4 contiguous dims
+  //    (uvec2 8-byte V loads, shared across all SPLIT_R query heads).
+  uint nk = min(BK, k_len - block * BK);
+  uint k_start = sg * 32u;
+  uint k_end = min(nk, k_start + 32u);
+  uint v_stride4 = params.in_strides[2] >> 2u;
+  uint v_base4 = ((params.aux_offset + kv_head * params.in_strides[1] +
+                   block * BK * params.in_strides[2]) >> 2u) + lane;
+
+  vec4 o[SPLIT_R];
+  [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+    o[r] = vec4(0.0);
+  }
+  for (uint kk = k_start; kk < k_end; ++kk) {
+    uvec2 vw = value_data.values[v_base4 + kk * v_stride4];
+    vec4 vv = vec4(
+        uintBitsToFloat(vw.x << 16u),
+        uintBitsToFloat(vw.x & 0xffff0000u),
+        uintBitsToFloat(vw.y << 16u),
+        uintBitsToFloat(vw.y & 0xffff0000u));
+    [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+      o[r] = fma(vec4(s_p[r * BK + kk]), vv, o[r]);
+    }
+  }
+
+  // 5. Fold 4 subgroup partials per query head and write scratch.
+  [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+    uint dst = sg * D + lane * 4u;
+    s_vred[dst + 0u] = o[r].x;
+    s_vred[dst + 1u] = o[r].y;
+    s_vred[dst + 2u] = o[r].z;
+    s_vred[dst + 3u] = o[r].w;
+    barrier();
+
+    uint head = kv_head * uint(SPLIT_R) + r;
+    uint base = (head * nblocks + block) * (D + 4u);
+    scratch_data.values[base + t] =
+        s_vred[0u * D + t] + s_vred[1u * D + t] +
+        s_vred[2u * D + t] + s_vred[3u * D + t];
+    if (t == 0u) {
+      scratch_data.values[base + D] = block_max[r];
+      scratch_data.values[base + D + 1u] =
+          s_sum[r * SUBGROUPS + 0u] + s_sum[r * SUBGROUPS + 1u] +
+          s_sum[r * SUBGROUPS + 2u] + s_sum[r * SUBGROUPS + 3u];
+    }
+    barrier();
+  }
+}
