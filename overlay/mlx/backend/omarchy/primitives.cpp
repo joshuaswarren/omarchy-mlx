@@ -26421,62 +26421,144 @@ void InklingMoeRouter::eval_gpu(
   const bool prefill_tile =
       (prefill_env == nullptr || std::strcmp(prefill_env, "0") != 0);
   const auto& router_caps = encoder.device().capabilities();
-  const bool use_tile = prefill_tile && split_enabled &&
+  const bool router_coopmat_disabled =
+      omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") ||
+      decode_path_override("MLX_OMARCHY_MOE_ROUTER_COOPMAT") == 0;
+  const uint32_t wt_elem_off = checked_item_offset(wt, wt.size(), tag, idx_out);
+  const bool use_coopmat = prefill_tile && split_enabled &&
+      !router_coopmat_disabled && N >= 128u && E >= 32u && E <= 256u &&
+      (E & 1u) == 0u && D >= 8u && (D % 8u) == 0u && top_k_ <= 16 &&
+      static_cast<size_t>(top_k_) <= E && (wt_elem_off & 1u) == 0u &&
+      router_caps.cooperative_matrix_f32_8 &&
+      router_caps.subgroup_size == 32u &&
+      router_caps.max_compute_work_group_invocations >= 256u &&
+      router_caps.max_compute_work_group_size[0] >= 256u &&
+      matrix_group_count(static_cast<uint32_t>(N), 64u) <=
+          omarchy::kMaxComputeGroupCountX &&
+      matrix_group_count(static_cast<uint32_t>(E), 64u) <=
+          omarchy::kMaxComputeGroupCountX;
+  const bool use_tile = !use_coopmat && prefill_tile && split_enabled &&
       N >= 64u && E >= 1u && E <= 256u && top_k_ <= 16 &&
       static_cast<size_t>(top_k_) <= E &&
       router_caps.max_compute_shared_memory_size >= 13312u &&
       router_caps.max_compute_work_group_invocations >= 128u &&
       router_caps.max_compute_work_group_size[0] >= 128u;
-  const bool use_split =
-      !use_tile && split_enabled && inkling_sg32_ok(encoder.device(), 128u) &&
+  const bool use_split = !use_coopmat && !use_tile && split_enabled &&
+      inkling_sg32_ok(encoder.device(), 128u) &&
       E >= 32u && E <= 256u && top_k_ <= 16 &&
       static_cast<size_t>(top_k_) <= E && D >= 512u && N <= 16u;
-  if (use_tile || use_split) {
+  if (use_coopmat || use_tile || use_split) {
     array scores(
         Shape{static_cast<int>(N), static_cast<int>(E)}, float32, nullptr, {});
     scores.set_data(allocate_omarchy(scores.nbytes()));
     encoder.add_temporary(scores);
 
-    omarchy::ComputeParams p1;
-    p1.count = checked_u32(N, tag, idx_out);
-    p1.matrix_m = checked_u32(E, tag, idx_out);
-    p1.matrix_n = checked_u32(D, tag, idx_out);
-    p1.lhs_offset = checked_item_offset(xv, xv.size(), tag, idx_out);
-    p1.rhs_offset = checked_item_offset(wt, wt.size(), tag, idx_out);
-    p1.output_offset = 0u;
-    std::array<omarchy::ComputeBinding, 3> b1{
-        binding(xv), binding(wt), binding(scores)};
-    if (use_tile) {
+    if (use_coopmat) {
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          router_caps,
+          true,
+          "InklingMoeRouter MatmulDirectF32Nt",
+          "cooperative_matrix_fp32_8x8x8",
+          encoder.device().hardware_capabilities().cooperative_matrix_f32_8);
+      array xf32(
+          Shape{static_cast<int>(N), static_cast<int>(D)}, float32, nullptr, {});
+      xf32.set_data(allocate_omarchy(xf32.nbytes()));
+      encoder.add_temporary(xf32);
+      {
+        omarchy::ComputeParams cparams;
+        cparams.count = checked_u32(xv.size(), tag, idx_out);
+        cparams.lhs_offset = checked_item_offset(xv, xv.size(), tag, idx_out);
+        cparams.output_offset = 0u;
+        std::array<omarchy::ComputeBinding, 3> cbindings{
+            binding(xv), binding(xv), binding(xf32)};
+        encoder.dispatch_compute(
+            omarchy::ComputeKernel::CastBF16F32,
+            cbindings,
+            cparams,
+            omarchy::compute_dispatch_group_count(cparams.count));
+      }
+      const uint32_t m_u = checked_u32(N, tag, idx_out);
+      const uint32_t n_u = checked_u32(E, tag, idx_out);
+      const uint32_t k_u = checked_u32(D, tag, idx_out);
+      const uint32_t total_u = checked_u32(scores.size(), tag, idx_out);
+      omarchy::ComputeParams gemm;
+      gemm.count = total_u;
+      gemm.reduce_size = k_u;
+      gemm.output_size = total_u;
+      gemm.matrix_m = m_u;
+      gemm.matrix_n = n_u;
+      gemm.matrix_k = k_u;
+      gemm.flags = 1u;
+      gemm.lhs_gap = k_u;
+      gemm.rhs_gap = k_u;
+      gemm.lhs_offset = 0u;
+      gemm.rhs_offset = wt_elem_off;
+      gemm.output_offset = 0u;
+      gemm.lhs_size = checked_u32(xf32.size(), tag, idx_out);
+      gemm.rhs_size = checked_u32(wt.size(), tag, idx_out);
+      const omarchy::DirectMatmulRoute route =
+          omarchy::select_direct_matmul_route(
+              omarchy::kDirectMatmulRows,
+              router_caps.device_name,
+              float32,
+              false,
+              true,
+              m_u,
+              n_u,
+              {omarchy::ComputeKernel::MatmulDirectF32Nt, 64u});
+      std::array<omarchy::ComputeBinding, 4> gbindings{
+          binding(xf32), binding(wt), binding(scores), binding(scores)};
       encoder.dispatch_compute(
-          omarchy::ComputeKernel::InklingMoeRouterScoresTileF32,
-          b1,
-          p1,
-          checked_u32((E + 63u) / 64u, tag, idx_out),
-          checked_u32((N + 31u) / 32u, tag, idx_out),
-          1u);
-    } else if (N >= 2u && N <= 4u &&
-               decode_path_override("MLX_OMARCHY_MOE_ROUTER_BATCH") != 0) {
-      encoder.dispatch_compute(
-          omarchy::ComputeKernel::InklingMoeRouterScoresBatchSg32F32,
-          b1,
-          p1,
-          checked_u32((E + 3u) / 4u, tag, idx_out),
-          1u,
+          route.kernel,
+          gbindings,
+          gemm,
+          matrix_group_count(n_u, route.tile_n),
+          matrix_group_count(m_u, 64u),
           1u);
     } else {
-      encoder.dispatch_compute(
-          omarchy::ComputeKernel::InklingMoeRouterScoresSg32F32,
-          b1,
-          p1,
-          checked_u32((E + 3u) / 4u, tag, idx_out),
-          checked_u32(N, tag, idx_out),
-          1u);
+      omarchy::ComputeParams p1;
+      p1.count = checked_u32(N, tag, idx_out);
+      p1.matrix_m = checked_u32(E, tag, idx_out);
+      p1.matrix_n = checked_u32(D, tag, idx_out);
+      p1.lhs_offset = checked_item_offset(xv, xv.size(), tag, idx_out);
+      p1.rhs_offset = wt_elem_off;
+      p1.output_offset = 0u;
+      std::array<omarchy::ComputeBinding, 3> b1{
+          binding(xv), binding(wt), binding(scores)};
+      if (use_tile) {
+        encoder.dispatch_compute(
+            omarchy::ComputeKernel::InklingMoeRouterScoresTileF32,
+            b1,
+            p1,
+            checked_u32((E + 63u) / 64u, tag, idx_out),
+            checked_u32((N + 31u) / 32u, tag, idx_out),
+            1u);
+      } else if (N >= 2u && N <= 4u &&
+                 decode_path_override("MLX_OMARCHY_MOE_ROUTER_BATCH") != 0) {
+        encoder.dispatch_compute(
+            omarchy::ComputeKernel::InklingMoeRouterScoresBatchSg32F32,
+            b1,
+            p1,
+            checked_u32((E + 3u) / 4u, tag, idx_out),
+            1u,
+            1u);
+      } else {
+        encoder.dispatch_compute(
+            omarchy::ComputeKernel::InklingMoeRouterScoresSg32F32,
+            b1,
+            p1,
+            checked_u32((E + 3u) / 4u, tag, idx_out),
+            checked_u32(N, tag, idx_out),
+            1u);
+      }
     }
 
     omarchy::ComputeParams p2;
     p2.count = checked_u32(N, tag, idx_out);
     p2.matrix_m = checked_u32(E, tag, idx_out);
     p2.matrix_k = checked_u32(top_k_, tag, idx_out);
+    p2.flags = use_coopmat ? 1u : 0u;
     p2.alpha = route_scale_;
     p2.beta = eps_;
     p2.lhs_offset = 0u;

@@ -45,7 +45,7 @@ layout(push_constant) uniform Params {
   uint matrix_m;     // E
   uint matrix_n;
   uint matrix_k;     // K
-  uint flags;
+  uint flags;        // bit 0: apply sigmoid(score) on load (raw logit input)
   float alpha;       // route_scale
   float beta;        // eps
   uint dims;
@@ -65,6 +65,11 @@ shared float s_red_v[256];
 shared uint s_red_e[256];
 #endif
 
+float load_score(uint idx, bool do_sigmoid) {
+  float v = scores_data.values[idx];
+  return do_sigmoid ? (1.0 / (1.0 + exp(-v))) : v;
+}
+
 void main() {
   uint t = gl_WorkGroupID.x;
   uint tid = gl_LocalInvocationID.x;
@@ -74,6 +79,7 @@ void main() {
   uint bb = params.rhs_offset;
   uint ib = params.output_offset + t * K;
   uint wb = params.aux_size + t * K;
+  bool do_sigmoid = (params.flags & 1u) != 0u;
   float neg_inf = uintBitsToFloat(0xff800000u);
 
 #ifdef USE_SG32
@@ -98,15 +104,15 @@ void main() {
   float b0 = neg_inf, b1 = neg_inf, b2 = neg_inf, b3 = neg_inf;
   float b4 = neg_inf, b5 = neg_inf, b6 = neg_inf, b7 = neg_inf;
 
-  if (a0) { float sc = scores_data.values[sb + e0]; s_score[e0] = sc; b0 = sc + bias_data.values[bb + e0]; }
-  if (a1) { float sc = scores_data.values[sb + e1]; s_score[e1] = sc; b1 = sc + bias_data.values[bb + e1]; }
-  if (a2) { float sc = scores_data.values[sb + e2]; s_score[e2] = sc; b2 = sc + bias_data.values[bb + e2]; }
-  if (a3) { float sc = scores_data.values[sb + e3]; s_score[e3] = sc; b3 = sc + bias_data.values[bb + e3]; }
+  if (a0) { float sc = load_score(sb + e0, do_sigmoid); s_score[e0] = sc; b0 = sc + bias_data.values[bb + e0]; }
+  if (a1) { float sc = load_score(sb + e1, do_sigmoid); s_score[e1] = sc; b1 = sc + bias_data.values[bb + e1]; }
+  if (a2) { float sc = load_score(sb + e2, do_sigmoid); s_score[e2] = sc; b2 = sc + bias_data.values[bb + e2]; }
+  if (a3) { float sc = load_score(sb + e3, do_sigmoid); s_score[e3] = sc; b3 = sc + bias_data.values[bb + e3]; }
   if (E > 128u) {
-    if (a4) { float sc = scores_data.values[sb + e4]; s_score[e4] = sc; b4 = sc + bias_data.values[bb + e4]; }
-    if (a5) { float sc = scores_data.values[sb + e5]; s_score[e5] = sc; b5 = sc + bias_data.values[bb + e5]; }
-    if (a6) { float sc = scores_data.values[sb + e6]; s_score[e6] = sc; b6 = sc + bias_data.values[bb + e6]; }
-    if (a7) { float sc = scores_data.values[sb + e7]; s_score[e7] = sc; b7 = sc + bias_data.values[bb + e7]; }
+    if (a4) { float sc = load_score(sb + e4, do_sigmoid); s_score[e4] = sc; b4 = sc + bias_data.values[bb + e4]; }
+    if (a5) { float sc = load_score(sb + e5, do_sigmoid); s_score[e5] = sc; b5 = sc + bias_data.values[bb + e5]; }
+    if (a6) { float sc = load_score(sb + e6, do_sigmoid); s_score[e6] = sc; b6 = sc + bias_data.values[bb + e6]; }
+    if (a7) { float sc = load_score(sb + e7, do_sigmoid); s_score[e7] = sc; b7 = sc + bias_data.values[bb + e7]; }
   }
   barrier();
 
@@ -163,7 +169,7 @@ void main() {
   }
 #else
   if (tid < E) {
-    float sc = scores_data.values[sb + tid];
+    float sc = load_score(sb + tid, do_sigmoid);
     s_score[tid] = sc;
     s_biased[tid] = sc + bias_data.values[bb + tid];
     s_avail[tid] = 1u;
