@@ -1,0 +1,17 @@
+# Per-Mac decode leaderboard rows (R68). Fields, tab-separated:
+# mac	linux_toks	macos_toks	model	ctx	receipt	note	verify
+# linux_toks/macos_toks: decode tok/s; "~" prefix = approximate; "-" = no pair.
+# receipt: path under omarchy-mplus-private/receipts/, omarchy-mlx/receipts/,
+# or an absolute/tilde path. verify: 1 = numbers must appear in the receipt text.
+M6	3.38	128.17	2B	512	receipts/2026-11-24-m6-linux-macos-gpu-table.md	same-box pair	1
+M5 Max	38.9	~220	2B	512	receipts/2026-11-29-m5-g17c-decode-gap-levers.md	the ~220 macOS figure is this receipt's backlog reference	1
+M2 Max 14"	106.40	211.76	2B	512	receipts/2026-11-24-gapo-m2max-9b-cells.md	rel38, method-exact pair	1
+M2 Max 14"	61.61	99.87	4B	512	receipts/2026-11-24-gapo-m2max-9b-cells.md	rel38 cells	1
+M3 (base, J615)	23.32	37.48	4B	512	receipts/2026-11-24-m3-j613-j615-parity.md	cross-board pair: the receipt itself flags J615 as "a different board than the macOS baseline", so treat as a board-level signal, not a verdict	1
+M1 Max 16"	128.45	182.97	2B	2048	receipts/2026-11-24-gapo-m2max-9b-cells.md	same-site method pair	1
+M1 Max 16"	74.15	105.16	4B	512	receipts/2026-11-24-gapo-m2max-9b-cells.md	same receipt	1
+M3 Air (J613)	27.39	37.48	4B	512	receipts/2026-11-24-m3-j613-j615-parity.md	J613 Linux coopmat-off vs J613 macOS - same board	1
+M4 Pro (J616s)	75.71	94.29	4B	-	~/scratch/main/m4-parity-table.md	source: the #537 comment of 2026-11-21; Linux arm is stock mlx-lm 0.31.3 and predates the r4/r5 fixes	1
+M1 13"	21.49	23.51	4B	512	receipts/beat-macos/scoreboard.md;receipts/2026-11-30-g401-abba-decode-medians.md	macOS arm: scoreboard row; Linux arm: 4B base-arm ctx512 median from the G401 3-pair ABBA raw logs (second cite)	1
+M1 13"	47.31	49.06	2B	512	receipts/2026-11-30-w7w-r70-jwm1-2b-card	10-leg ABBA on wheel v0.7.55, macOS-bit-exact	0
+M5 Max	16.04	-	4B	-	receipts/2026-11-28-wb4b3-m5-pstate-remaining-diffs.md	before: 16.2-16.3; macOS 4B pair pending, so unranked	0
