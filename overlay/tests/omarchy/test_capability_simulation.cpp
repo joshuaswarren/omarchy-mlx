@@ -1332,6 +1332,14 @@ TEST_CASE("bf16 decode sdpa arm routes per the workgroup and shared-memory gate"
               !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT"),
           true);
   setenv("MLX_OMARCHY_SDPA_DECODE_SPLIT", "0", 1);
+  // The online-sg32 route must be held off the same way: it preempts the
+  // native arm on any part whose sdpa_online_max_keys covers the leg
+  // (G13C/G13G 2304, G14C 8448, G16G/G18G), and SDPA_DECODE_NATIVE=1 does
+  // not veto it (only "0" does). On a device that can execute both arms
+  // the leg otherwise dispatches the online kernel and the composed side
+  // falls to a different association - wFK's real-hardware run measured
+  // kernel 764 in place of 484 with a 1-word differ.
+  setenv("MLX_OMARCHY_SDPA_ONLINE", "0", 1);
   struct Leg {
     const char* label;
     int batch, q_len, keys;
@@ -1406,6 +1414,7 @@ TEST_CASE("bf16 decode sdpa arm routes per the workgroup and shared-memory gate"
     CHECK_EQ(differ, size_t{0});
   }
   unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
+  unsetenv("MLX_OMARCHY_SDPA_ONLINE");
 }
 
 
@@ -1524,6 +1533,12 @@ TEST_CASE("split-p2 dynamic fold matches the composed route per profile") {
     eval({q, k, v});
     omarchy::get_command_encoder(stream).synchronize();
     auto attend = [&](const char* split) {
+      // The split="0" side is meant to read the composed route, but an
+      // unset online pin lets the single-dispatch online arm preempt it
+      // on every part whose sdpa_online_max_keys covers the leg (G13G
+      // class: k_len <= 2304) - split="1" already counts as the explicit
+      // split override that keeps the online arm off.
+      setenv("MLX_OMARCHY_SDPA_ONLINE", "0", 1);
       setenv("MLX_OMARCHY_SDPA_DECODE_SPLIT", split, 1);
       array out = fast::scaled_dot_product_attention(
           q, k, v, 1.0f / std::sqrt(float(width)), leg.causal ? "causal" : "",
@@ -1532,6 +1547,7 @@ TEST_CASE("split-p2 dynamic fold matches the composed route per profile") {
       REQUIRE_MESSAGE(error.empty(), error);
       omarchy::get_command_encoder(stream).synchronize();
       unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
+      unsetenv("MLX_OMARCHY_SDPA_ONLINE");
       return out;
     };
     array split_out = attend("1");
