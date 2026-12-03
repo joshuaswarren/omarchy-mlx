@@ -56,13 +56,15 @@ on a development machine. An example is llvmpipe. Do not set it on a
 supported machine. Receipts from a development run must record that the
 device is a development device, not Honeykrisp.
 
-Compiled tapes run by default on Apple GPUs. The stale-shape corruption
-that closed them is root-caused and fixed
-(measured 2026-10-03). The former
-`MLX_OMARCHY_ALLOW_UNSAFE_COMPILE` override was retired with the fix.
-Setting it now does nothing. To enable compilation, unset
-`MLX_DISABLE_COMPILE`. Setting it to `0` still disables compilation,
-because upstream checks its presence.
+`mx.compile` passes through to the eager graph on this backend. A
+Compiled tape replays through a recording interpreter with no codegen
+fusion and blocks EagerFusionScope at its boundary, so the uncompiled
+graph is faster on chained pointwise graphs (15.5 percent at 64 chained
+calls per eval on an M5 Max); one isolated compiled call per eval is
+about 20 percent slower. `MLX_OMARCHY_ENABLE_COMPILE=1` opts back into
+tracing for diagnostics; imported or hand-built Compiled primitives
+still evaluate through the interpreter. `MLX_DISABLE_COMPILE` changes
+nothing here because passthrough is already the default.
 
 Development builds use tiled quantized prefill by default. Set
 `MLX_OMARCHY_QMM_TILE=0` to compare with the untiled path. Single-row
@@ -74,11 +76,12 @@ calls, where no faster composed route exists; single-query decode keeps
 its fused route). Both changed generated token
 IDs on M1. The hardware gate receipt for that A/B is not in this checkout.
 
-Compiled-tape elementwise chains and exact eager SwiGLU graphs
-(`gate * sigmoid(gate) * up`) fuse into one dispatch by default. The eager
-path and compiled-tape chains support f32, f16, and bf16. Rounding is per
-instruction, to the storage dtype. Results are bit-exact against the
-per-node path (measured 2026-09-18). Set `MLX_OMARCHY_FUSED_CHAIN=0`
+Elementwise chains in the eval graph, including exact eager SwiGLU
+graphs (`gate * sigmoid(gate) * up`), fuse into one dispatch by default.
+Chains inside an opted-in Compiled tape use the same machinery. The
+eager path and compiled-tape chains support f32, f16, and bf16. Rounding
+is per instruction, to the storage dtype. Results are bit-exact against
+the per-node path (measured 2026-09-18). Set `MLX_OMARCHY_FUSED_CHAIN=0`
 to use the per-node path for every dtype.
 
 Eager single-row 4-bit/group-64 quantized projections read one x
