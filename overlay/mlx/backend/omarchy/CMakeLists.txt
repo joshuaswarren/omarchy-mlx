@@ -422,6 +422,17 @@ omarchy_shader(qmm_vec_q4_word_subgroup_rows8_rope_epi_bf16 shaders/qmm_vec.comp
 # the coopmat route is reachable. Not bit-identical to the row chain.
 omarchy_shader(qmm_vec_q4_word_subgroup_batch8_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQMM_VEC_BATCH=8 -DQMM_BATCH_2W_ONLY=1)
 omarchy_shader(qmm_vec_q4_word_subgroup_batch8_w1_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQMM_VEC_BATCH=8 -DQMM_BATCH_1W_ONLY=1)
+# Wide 256-lane (R2S8, 16 cols/WG) exact-row batch-5..8 bf16 decode GEMV
+# builds: zero inner-loop batch branches and exact accumulator count per row
+# count, bit-identical to single-row QmmVecQ4WordSubgroupBF16.
+omarchy_shader(qmm_vec_q4_word_subgroup_batch5_r2s8_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=5 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch5_r2s8_w1_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=5 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_1W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch6_r2s8_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=6 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch6_r2s8_w1_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=6 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_1W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch7_r2s8_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=7 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch7_r2s8_w1_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=7 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_1W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch8_r2s8_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=8 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch8_r2s8_w1_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=8 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_1W_ONLY=1)
 # Multi-row word decode kernel for 4-bit group 32, 8-bit group 64 and
 # 8-bit group 32 affine weights (QBITS/QGROUP in qmm_vec.comp); the
 # 4-bit group-64 builds above are unchanged.
@@ -643,6 +654,9 @@ omarchy_shader(sdpa_decode_split_p2_outgate_hd256_bk64 shaders/sdpa_decode_split
 omarchy_shader(partition_smallk_f32 shaders/partition_smallk.comp)
 omarchy_shader(partition_smallk_f16 shaders/partition_smallk.comp -DF16_IO=1)
 omarchy_shader(partition_smallk_bf16 shaders/partition_smallk.comp -DBF16_IO=1)
+omarchy_shader(partition_smallk_arg_f32 shaders/partition_smallk_arg.comp)
+omarchy_shader(partition_smallk_arg_f16 shaders/partition_smallk_arg.comp -DF16_IO=1)
+omarchy_shader(partition_smallk_arg_bf16 shaders/partition_smallk_arg.comp -DBF16_IO=1)
 omarchy_shader(gated_delta_decode_bf16 shaders/gated_delta_decode.comp -DQKV_BF16=1)
 omarchy_shader(gated_delta_decode_perrow_bf16 shaders/gated_delta_decode_perrow.comp -DQKV_BF16=1)
 omarchy_shader(gated_delta_decode_perrow_pf_bf16 shaders/gated_delta_decode_perrow_pf.comp -DQKV_BF16=1)
@@ -879,6 +893,7 @@ if(OMARCHY_BF16_DIRECT)
   omarchy_shader(sdpa_prefill_flash_causal_coopmat16_bf16 shaders/sdpa_prefill_flash_causal_coopmat16.comp)
   omarchy_shader(sdpa_prefill_flash_causal_coopmat16_nax_bf16 shaders/sdpa_prefill_flash_causal_coopmat16_nax.comp)
   omarchy_shader(gather_qmm_tile_fp_coopmat16_bf16 shaders/gather_qmm_tile_fp_coopmat16_bf16.comp)
+  omarchy_shader(gather_qmm_tile_affine_coopmat16_bf16 shaders/gather_qmm_tile_affine_coopmat16_bf16.comp)
   omarchy_shader(qmm_prefill_fp_coopmat16_nax_bf16 shaders/qmm_prefill_fp_coopmat16_nax_bf16.comp)
   omarchy_shader(gather_mm_tile_coopmat16_bf16 shaders/gather_mm_tile_coopmat16_bf16.comp)
   omarchy_shader(gated_delta_prefill_coopmat16_nax_bf16 shaders/gated_delta_prefill_coopmat16_nax.comp)
@@ -1123,6 +1138,9 @@ omarchy_shader(depth_attention_norm_bf16 shaders/depth_attention_norm.comp)
 omarchy_shader(depth_attention_norm_sg32_bf16 shaders/depth_attention_norm.comp -DUSE_SG32=1)
 omarchy_shader(inkling_rel_logits_mask_bf16 shaders/inkling_rel_logits_mask.comp)
 omarchy_shader(inkling_message_gate_pre_down_bf16 shaders/inkling_message_gate_pre_down.comp)
+omarchy_shader(inkling_message_gate_pre_down_token_bf16 shaders/inkling_message_gate_pre_down_token.comp)
+omarchy_shader(inkling_message_gate_pre_down_tile_bf16 shaders/inkling_message_gate_pre_down_tile.comp)
+omarchy_shader(inkling_message_gate_pre_down_pair_bf16 shaders/inkling_message_gate_pre_down_pair.comp)
 omarchy_shader(inkling_moe_router_scores_sg32_f32 shaders/inkling_moe_router_scores.comp)
 omarchy_shader(inkling_moe_router_topk_f32 shaders/inkling_moe_router_topk.comp)
 omarchy_shader(reduce_row_chunk_f32 shaders/reduce_row_chunk.comp)

@@ -1,0 +1,294 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Small-k wide-row ArgPartition (the mx.argpartition route with a negative
+// kth: partition(a, -k) gives the last k positions the k largest elements,
+// unordered beyond the partition property). The value kernel
+// (partition_smallk.comp) answers the value Partition in one dispatch but
+// returns values; ArgPartition's output is the index permutation, and the
+// current dispatch_sort path answers it with the full sort - about ten
+// dispatches for a 152k vocabulary row, and the router's 256-expert gate
+// row lands on the same multi-dispatch path on every MoE layer, every
+// token.
+//
+// One workgroup per row runs the identical four 8-bit radix passes over
+// the key map (so the selected threshold and the candidate set match the
+// value kernel exactly), then gathers (key, index) pairs for the
+// candidates, carries the indices through the candidate bitonic sort, and
+// writes the full index permutation: the leading region holds the
+// sub-threshold indices in row order, the middle band holds the
+// at-threshold indices that did not make the tail, and the tail k holds
+// the selected indices in ascending value order (ties broken by row
+// order, deterministically).
+//
+// Exactness contract versus the sort path: finite rows return the same
+// selected key set; the radix key is the order-preserving sign-flip map of
+// the f32 bit pattern (f16/bf16 widen exactly on load), so ties are
+// deterministic where the comparison-based sort leaves them incidental:
+// NaN keys rank above +inf and are selected first as largest; -0.0 keys
+// below +0.0. The permutation property holds: every row index appears
+// exactly once in the output.
+
+#version 460
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#ifdef BF16_IO
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef F16_IO
+layout(set = 0, binding = 0, std430) readonly buffer Source {
+  float16_t values[];
+} source_data;
+#elif defined(BF16_IO)
+layout(set = 0, binding = 0, std430) readonly buffer Source {
+  uint16_t values[];
+} source_data;
+#else
+layout(set = 0, binding = 0, std430) readonly buffer Source {
+  float values[];
+} source_data;
+#endif
+
+layout(set = 0, binding = 1, std430) writeonly buffer Output {
+  uint indices[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+const uint WG = 256u;
+const uint NSG = WG / 32u;
+const uint kMaxTopK = 256u;
+const uint kSentinelKey = 0xffffffffu;
+
+#ifdef BF16_IO
+float load_value(uint index) {
+  uint bits = uint(source_data.values[index]) << 16u;
+  return uintBitsToFloat(bits);
+}
+#elif defined(F16_IO)
+float load_value(uint index) {
+  return float(source_data.values[index]);
+}
+#else
+float load_value(uint index) {
+  return source_data.values[index];
+}
+#endif
+
+uint key_of(float value) {
+  uint bits = floatBitsToUint(value);
+  return (bits & 0x80000000u) != 0u ? ~bits : (bits | 0x80000000u);
+}
+
+shared uint s_hist[NSG * 256u];
+shared uint s_hist_row[256u];
+shared uint s_prefix;
+shared uint s_rank;
+shared uint s_threshold;
+shared uint s_count;
+shared uint s_tbelow[WG];
+shared uint s_teq[WG];
+shared uint s_cand_key[kMaxTopK];
+shared uint s_cand_idx[kMaxTopK];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint row = gl_WorkGroupID.x;
+  uint n = params.matrix_k;      // row length
+  uint kth = params.matrix_m;    // the kth position ArgPartition must place
+  uint k = params.matrix_n;      // tail size: n - kth
+  uint base = params.lhs_offset + row * n;
+  uint out_base = params.output_offset + row * n;
+
+  // Four 8-bit radix passes from the top: narrow the candidate bucket that
+  // holds the rank-th largest key until the full key is known. Identical
+  // to the value kernel, so the selected key set matches it exactly.
+  uint prefix = 0u;
+  uint rank = k;
+  for (uint pass = 0u; pass < 4u; ++pass) {
+    uint shift = 24u - 8u * pass;
+    for (uint i = tid; i < NSG * 256u; i += WG) {
+      s_hist[i] = 0u;
+    }
+    barrier();
+    uint sg = tid / 32u;
+    for (uint i = tid; i < n; i += WG) {
+      uint key = key_of(load_value(base + i));
+      bool in_prefix = pass == 0u ||
+          ((key >> (32u - 8u * pass)) == (prefix >> (32u - 8u * pass)));
+      if (in_prefix) {
+        atomicAdd(s_hist[sg * 256u + ((key >> shift) & 0xffu)], 1u);
+      }
+    }
+    barrier();
+    if (tid < 256u) {
+      uint total = 0u;
+      for (uint sgi = 0u; sgi < NSG; ++sgi) {
+        total += s_hist[sgi * 256u + tid];
+      }
+      s_hist_row[tid] = total;
+    }
+    barrier();
+    if (tid == 0u) {
+      uint seen = 0u;
+      uint bucket = 0u;
+      for (uint b = 256u; b > 0u; --b) {
+        seen += s_hist_row[b - 1u];
+        if (seen >= rank) {
+          bucket = b - 1u;
+          break;
+        }
+      }
+      s_prefix = prefix | (bucket << shift);
+      s_rank = rank - (seen - s_hist_row[bucket]);
+    }
+    barrier();
+    prefix = s_prefix;
+    rank = s_rank;
+  }
+  s_threshold = prefix;
+
+  // Gather: keys above the threshold are tail candidates (with their row
+  // indices); the rest of the window pads with the threshold key so the
+  // sort leaves the candidates at the top band [k - s_count, k).
+  if (tid == 0u) {
+    s_count = 0u;
+  }
+  barrier();
+  for (uint i = tid; i < n; i += WG) {
+    uint key = key_of(load_value(base + i));
+    if (key > s_threshold) {
+      uint slot = atomicAdd(s_count, 1u);
+      if (slot < k) {
+        s_cand_key[slot] = key;
+        s_cand_idx[slot] = i;
+      }
+    }
+  }
+  barrier();
+  for (uint i = s_count + tid; i < k; i += WG) {
+    s_cand_key[i] = s_threshold;
+    s_cand_idx[i] = 0u;
+  }
+  uint kpad = 1u;
+  while (kpad < k) {
+    kpad <<= 1u;
+  }
+  barrier();
+  for (uint i = k + tid; i < kpad; i += WG) {
+    s_cand_key[i] = kSentinelKey;
+    s_cand_idx[i] = 0u;
+  }
+  barrier();
+
+  // Bitonic sort ascending over the padded candidate window, the index
+  // carried with its key; the sentinels sort past the real candidates.
+  for (uint size = 2u; size <= kpad; size <<= 1u) {
+    for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+      for (uint i = tid; i < kpad; i += WG) {
+        uint partner = i ^ stride;
+        if (partner > i) {
+          uint a = s_cand_key[i];
+          uint b = s_cand_key[partner];
+          uint ia = s_cand_idx[i];
+          uint ib = s_cand_idx[partner];
+          bool up = (i & size) == 0u;
+          if (up == (a > b || (a == b && ia > ib))) {
+            s_cand_key[i] = b;
+            s_cand_key[partner] = a;
+            s_cand_idx[i] = s_cand_idx[partner];
+            s_cand_idx[partner] = ia;
+          }
+        }
+      }
+      barrier();
+    }
+  }
+
+  // Emit the full permutation in one pass. Each thread owns a contiguous
+  // slice of the row, so ties resolve by row index - deterministic, no
+  // atomics. The lead band [0, kth) holds everything not selected:
+  // below-threshold elements plus the tied elements past the backfill,
+  // always exactly kth of them.
+  uint slice = (n + WG - 1u) / WG;
+  uint i0 = tid * slice;
+  uint i1 = min(i0 + slice, n);
+  uint my_below = 0u;
+  uint my_eq = 0u;
+  for (uint i = i0; i < i1; ++i) {
+    uint key = key_of(load_value(base + i));
+    if (key < s_threshold) {
+      my_below++;
+    } else if (key == s_threshold) {
+      my_eq++;
+    }
+  }
+  s_tbelow[tid] = my_below;
+  s_teq[tid] = my_eq;
+  barrier();
+  if (tid == 0u) {
+    uint run_b = 0u;
+    uint run_e = 0u;
+    for (uint t = 0u; t < WG; ++t) {
+      uint tb = s_tbelow[t];
+      uint te = s_teq[t];
+      s_tbelow[t] = run_b;
+      s_teq[t] = run_e;
+      run_b += tb;
+      run_e += te;
+    }
+  }
+  barrier();
+  uint backfill = k - s_count;
+  uint lead = s_tbelow[tid] +
+      (s_teq[tid] > backfill ? s_teq[tid] - backfill : 0u);
+  uint eqrank = s_teq[tid];
+  for (uint i = i0; i < i1; ++i) {
+    uint key = key_of(load_value(base + i));
+    if (key < s_threshold) {
+      output_data.indices[out_base + lead] = i;
+      lead++;
+    } else if (key == s_threshold) {
+      if (eqrank < backfill) {
+        // The kth position must hold the k-th largest value, which is the
+        // threshold when ties reach the tail: the eq backfill lands first
+        // (numpy's argpartition([3,1,2,2,0], -2) = [1, 0, 2, 2, 3]).
+        output_data.indices[out_base + kth + eqrank] = i;
+      } else {
+        output_data.indices[out_base + lead] = i;
+        lead++;
+      }
+      eqrank++;
+    }
+  }
+  barrier();
+  for (uint i = tid; i < s_count; i += WG) {
+    output_data.indices[out_base + kth + backfill + i] = s_cand_idx[k - s_count + i];
+  }
+}

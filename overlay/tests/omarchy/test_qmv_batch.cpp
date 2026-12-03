@@ -297,6 +297,8 @@ TEST_CASE("the short-pass GEMV engages only when MLX_OMARCHY_QMV_SMALL_T covers 
   array x5 = x_pass(5);
   const auto batch4 = omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16;
   const auto batch8 = omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8BF16;
+  const auto batch8_wide =
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8BF16;
   if (!ran(traced_kernels([&] { gemv(x1, q, false, s); }),
            omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16)) {
     std::cout << "Skipping: the bf16 subgroup GEMV route does not engage here\n";
@@ -309,14 +311,18 @@ TEST_CASE("the short-pass GEMV engages only when MLX_OMARCHY_QMV_SMALL_T covers 
   const auto& dev_caps = omarchy::device(s.device.index).capabilities();
   const bool wide_cap = dev_caps.device_name.find("G13C") != std::string::npos ||
       dev_caps.device_name.find("G16S") != std::string::npos;
+  const bool wg256_ok =
+      dev_caps.max_compute_work_group_invocations >= 256u &&
+      dev_caps.max_compute_work_group_size[0] >= 256u;
+  const auto want_batch8 = wg256_ok ? batch8_wide : batch8;
   if (wide_cap) {
     // G13C and G16S default the short pass on when the variable is unset: it
     // engages through 8 rows, the range an explicit =8 covers. Up to 4 rows
-    // take the batch4 kernel; 5 to 8 rows take the one-dispatch batch8 kernel
-    // (QMV_BATCH8 default on there). =0 forces the route off.
+    // take the batch4 kernel; 5 to 8 rows take the one-dispatch batch8 route
+    // (exact-row R2S8 when 256-lane WG is supported, legacy batch8 otherwise).
     CHECK(ran(traced_kernels([&] { short_pass(x4, q, "", s); }), batch4));
-    CHECK(ran(traced_kernels([&] { short_pass(x_pass(8), q, "", s); }), batch8));
-    CHECK(ran(traced_kernels([&] { short_pass(x_pass(8), q, "8", s); }), batch8));
+    CHECK(ran(traced_kernels([&] { short_pass(x_pass(8), q, "", s); }), want_batch8));
+    CHECK(ran(traced_kernels([&] { short_pass(x_pass(8), q, "8", s); }), want_batch8));
     CHECK_FALSE(ran(traced_kernels([&] { short_pass(x_pass(8), q, "", s); }), batch4));
   } else {
     // Elsewhere the route stays opt-in: unset is off and values above 4 cap at 4.
@@ -445,14 +451,22 @@ TEST_CASE("split 1-word batch-shared GEMV matches single-row kernel bit for bit 
   }
   const auto batch4_w1 = omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4W1BF16;
   const auto batch8_w1 = omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8W1BF16;
+  const auto batch8_w1_wide =
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8W1BF16;
+  const auto& dev_caps = omarchy::device(s.device.index).capabilities();
+  const bool wg256_ok =
+      dev_caps.max_compute_work_group_invocations >= 256u &&
+      dev_caps.max_compute_work_group_size[0] >= 256u;
   CHECK(ran(traced_kernels([&] { short_pass(probe_x(4), probe, "8", s); }), batch4_w1));
-  CHECK(ran(traced_kernels([&] { short_pass(probe_x(8), probe, "8", s); }), batch8_w1));
+  CHECK(ran(
+      traced_kernels([&] { short_pass(probe_x(8), probe, "8", s); }),
+      wg256_ok ? batch8_w1_wide : batch8_w1));
   struct Cell {
     int k;
     int n;
   };
-  for (Cell cell : {Cell{2304, 3072}, Cell{2304, 24}, Cell{448, 130}}) {
-    for (int t : {4, 5, 6, 8}) {
+  for (Cell cell : {Cell{2304, 3072}, Cell{2304, 384}, Cell{2304, 24}, Cell{448, 130}}) {
+    for (int t : {4, 5, 6, 7, 8}) {
       CAPTURE(cell.k);
       CAPTURE(cell.n);
       CAPTURE(t);
@@ -467,4 +481,73 @@ TEST_CASE("split 1-word batch-shared GEMV matches single-row kernel bit for bit 
       CHECK(array_equal(got, want, s).item<bool>());
     }
   }
+}
+
+TEST_CASE("wide R2S8 exact-row batch-5..8 GEMV dispatches per row count, honors kill switch, and stays bit-exact") {
+  if (!have_gpu()) return;
+  Stream s = gpu_stream();
+  const auto& caps = omarchy::device(s.device.index).capabilities();
+  const bool sg32_ok =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  if (!sg32_ok || caps.max_compute_work_group_invocations < 256u ||
+      caps.max_compute_work_group_size[0] < 256u) {
+    std::cout << "Skipping: device cannot launch 256-lane subgroup-32 R2S8 workgroups\n";
+    return;
+  }
+  Weight q_1w = make_weight(1024, 2304, s);
+  Weight q_2w = make_weight(2304, 3072, s);
+  auto mk_x = [&](int t, int k) {
+    array x = astype(
+        random::normal(Shape{1, t, k}, float32, std::nullopt, s), bfloat16, s);
+    x.eval();
+    return x;
+  };
+  const omarchy::ComputeKernel want_1w[4] = {
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8W1BF16,
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8W1BF16,
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8W1BF16,
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8W1BF16,
+  };
+  const omarchy::ComputeKernel want_2w[4] = {
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8BF16,
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8BF16,
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8BF16,
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8BF16,
+  };
+  for (int i = 0; i < 4; ++i) {
+    int t = 5 + i;
+    CAPTURE(t);
+    array x1w = mk_x(t, 2304);
+    auto k1w = traced_kernels([&] { short_pass(x1w, q_1w, "8", s); });
+    CHECK(ran(k1w, want_1w[i]));
+    CHECK(array_equal(short_pass(x1w, q_1w, "8", s), rows_one_by_one(x1w, q_1w, s), s).item<bool>());
+
+    array x2w = mk_x(t, 3072);
+    auto k2w = traced_kernels([&] { short_pass(x2w, q_2w, "8", s); });
+    CHECK(ran(k2w, want_2w[i]));
+    CHECK(array_equal(short_pass(x2w, q_2w, "8", s), rows_one_by_one(x2w, q_2w, s), s).item<bool>());
+  }
+  // Tail shapes (non-multiple of 16 N, odd N, non-512 K) stay bit-exact across M=5..8.
+  struct ShapeCell { int n; int k; };
+  for (ShapeCell cell : {ShapeCell{24, 2304}, ShapeCell{384, 2304}, ShapeCell{130, 448}, ShapeCell{131, 448}, ShapeCell{3072, 2304}}) {
+    Weight q = make_weight(cell.n, cell.k, s);
+    for (int t : {5, 6, 7, 8}) {
+      CAPTURE(cell.n);
+      CAPTURE(cell.k);
+      CAPTURE(t);
+      array x = mk_x(t, cell.k);
+      CHECK(array_equal(short_pass(x, q, "8", s), rows_one_by_one(x, q, s), s).item<bool>());
+    }
+  }
+  // Kill switch MLX_OMARCHY_QMV_BATCH8_WIDE=0 restores legacy 128-lane Batch8.
+  setenv("MLX_OMARCHY_QMV_BATCH8_WIDE", "0", 1);
+  CHECK(ran(
+      traced_kernels([&] { short_pass(mk_x(5, 2304), q_1w, "8", s); }),
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8W1BF16));
+  CHECK(ran(
+      traced_kernels([&] { short_pass(mk_x(5, 3072), q_2w, "8", s); }),
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8BF16));
+  unsetenv("MLX_OMARCHY_QMV_BATCH8_WIDE");
 }

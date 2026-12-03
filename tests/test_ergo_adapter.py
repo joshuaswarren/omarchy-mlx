@@ -330,3 +330,96 @@ class IntegrationTests(unittest.TestCase):
         first = "User <ctrl0> t15 t19 <ctrl100> Assistant <ctrl0> <ctrl1>".split()
         second = first + "<ctrl2> t21 <ctrl100> User <ctrl0> t27 <ctrl100> Assistant <ctrl0> <ctrl1>".split()
         self.assertEqual([tokenizer.convert_ids_to_tokens(p) for p in prompts], [first, second])
+
+    def test_large_embed_and_lm_head_stay_within_binding_limit_and_match_logits(self):
+        from unittest import mock
+
+        model = _dense_model()
+        # Fixture embed_tokens and lm_head are 128 x 64 x 4 = 32768 bytes each; force chunking at 8192 bytes.
+        with mock.patch.dict("os.environ", {"MLX_ERGO_MAX_BINDING_BYTES": "8192"}):
+            got = np.array(model(IDS)[0])
+        self.assertEqual(type(model.model.embed_tokens).__name__, "_ChunkedEmbedding")
+        self.assertGreater(len(model.model.embed_tokens.slices), 1)
+        for sl in model.model.embed_tokens.slices:
+            self.assertLessEqual(sl.nbytes, 8192)
+        self.assertEqual(type(model.lm_head).__name__, "_ChunkedLinear")
+        self.assertGreater(len(model.lm_head.slices), 1)
+        for sl in model.lm_head.slices:
+            self.assertLessEqual(sl.nbytes, 8192)
+        np.testing.assert_allclose(got, LOGITS, atol=MAX_ABS, rtol=0)
+
+        # Also verify bfloat16 lm_head detachment preserves dtype and exact parity.
+        model_bf16 = _dense_model()
+        model_bf16.lm_head.weight = model_bf16.lm_head.weight.astype(mx.bfloat16)
+        mx.eval(model_bf16.parameters())
+        want_bf16 = model_bf16(IDS)[0]
+        with mock.patch.dict("os.environ", {"MLX_ERGO_MAX_BINDING_BYTES": "4096"}):
+            got_bf16 = model_bf16(IDS)[0]
+        self.assertEqual(type(model_bf16.lm_head).__name__, "_ChunkedLinear")
+        self.assertTrue(all(sl.dtype == mx.bfloat16 and sl.nbytes <= 4096 for sl in model_bf16.lm_head.slices))
+        self.assertTrue(mx.array_equal(got_bf16, want_bf16).item())
+
+    def test_large_switch_mlp_chunks_into_expert_banks_and_matches_exact(self):
+        from unittest import mock
+
+        from mlx_lm.models.switch_layers import SwitchMLP
+        from mlx_lm.utils import load_model
+
+        module = _module()
+        # 1. Unquantized SwitchMLP (both multi-token prefill and single-token cached decode).
+        model = _dense_model()
+        with mock.patch.dict("os.environ", {"MLX_ERGO_MAX_BINDING_BYTES": "8192"}):
+            got_prefill = np.array(model(IDS)[0])
+            got_inc = _incremental(model, 5)
+        smlp = model.model.layers[1].mlp.switch_mlp
+        self.assertEqual(type(smlp).__name__, "_ChunkedSwitchMLP")
+        self.assertGreater(len(smlp.fc1_banks), 1)
+        for b1, b2 in zip(smlp.fc1_banks, smlp.fc2_banks):
+            self.assertLessEqual(b1.weight.nbytes, 8192)
+            self.assertLessEqual(b2.weight.nbytes, 8192)
+        np.testing.assert_allclose(got_prefill, LOGITS, atol=MAX_ABS, rtol=0)
+        np.testing.assert_allclose(got_inc, LOGITS, atol=MAX_ABS, rtol=0)
+
+        # 2. Packed MXFP4 QuantizedSwitchLinear: exact match for prefill and decode.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = weights.write_checkpoint(tmp, weights.make_weights()[1], "mxfp4")
+            ref, _ = load_model(path)
+            chunked, _ = load_model(path)
+        limit = ref.model.layers[1].mlp.switch_mlp.fc1.weight.nbytes // 2
+        with mock.patch.dict("os.environ", {"MLX_ERGO_MAX_BINDING_BYTES": str(limit)}):
+            np.testing.assert_array_equal(np.array(chunked(IDS)), np.array(ref(IDS)))
+            np.testing.assert_array_equal(_incremental(chunked, 5), _incremental(ref, 5))
+        csmlp = chunked.model.layers[1].mlp.switch_mlp
+        self.assertEqual(type(csmlp).__name__, "_ChunkedSwitchMLP")
+        self.assertGreater(len(csmlp.fc1_banks), 1)
+        self.assertTrue(all(b.weight.nbytes <= limit for b in csmlp.fc1_banks + csmlp.fc2_banks))
+
+        # 3. Direct affine Q2/Q3(f16)/Q4 QuantizedSwitchLinear parity (1-token decode + multi-token prefill).
+        rng = mx.random.key(7)
+        for bits, gs, scale_dt in ((4, 64, mx.bfloat16), (2, 64, mx.bfloat16), (3, 64, mx.float16)):
+            raw = SwitchMLP(64, 64, 16, activation=module._relu2)
+            raw.fc1.weight = mx.random.normal((16, 64, 64), key=rng).astype(scale_dt) * 0.1
+            raw.fc2.weight = mx.random.normal((16, 64, 64), key=rng).astype(scale_dt) * 0.1
+            q_smlp = SwitchMLP(64, 64, 16, activation=module._relu2)
+            q_smlp.fc1 = raw.fc1.to_quantized(group_size=gs, bits=bits, mode="affine")
+            q_smlp.fc2 = raw.fc2.to_quantized(group_size=gs, bits=bits, mode="affine")
+            mx.eval(q_smlp.parameters())
+            banked = module._ChunkedSwitchMLP(q_smlp, max_bytes=q_smlp.fc1.weight.nbytes // 2)
+            self.assertGreater(len(banked.fc1_banks), 1)
+            # Single-token decode spanning multiple banks (bf16 input, exercising f16 auto-cast for Q3).
+            x1 = mx.random.normal((1, 1, 64), key=rng).astype(mx.bfloat16)
+            inds1 = mx.array([[[15, 2, 9, 0, 14, 5, 11, 3]]], dtype=mx.uint32)
+            want1 = q_smlp(x1.astype(scale_dt), inds1)
+            got1 = banked(x1, inds1)
+            self.assertTrue(mx.array_equal(got1, want1).item(), msg=f"decode bits={bits} gs={gs}")
+            # Single-bank decode edge case.
+            inds_one = mx.array([[[0, 1, 2, 0]]], dtype=mx.uint32)
+            self.assertTrue(mx.array_equal(banked(x1, inds_one), q_smlp(x1.astype(scale_dt), inds_one)).item())
+            # Multi-token prefill (indices.size = 12 * 8 = 96 >= 64 -> sorted path).
+            x12 = mx.random.normal((1, 12, 64), key=rng).astype(mx.bfloat16)
+            inds12 = mx.random.randint(0, 16, shape=(1, 12, 8), key=rng).astype(mx.uint32)
+            want12 = q_smlp(x12.astype(scale_dt), inds12)
+            got12 = banked(x12, inds12)
+            self.assertTrue(mx.array_equal(got12, want12).item(), msg=f"prefill bits={bits} gs={gs}")
+
+

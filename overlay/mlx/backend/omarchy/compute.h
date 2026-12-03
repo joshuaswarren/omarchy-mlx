@@ -1682,6 +1682,17 @@ enum class ComputeKernel : uint16_t {
   // bf16 cooperative matrix (shaders/inkling_rel_attention_prefill_coopmat16.comp,
   // four 32-lane subgroups share one GQA group's K/V tiles). Appended before Count.
   InklingRelAttentionPrefillCoopmat16BF16,
+  // Wide 256-lane (R2S8, 16 cols/WG) exact-row batch-5..8 bf16 decode GEMV
+  // builds (2W for K % 512 == 0 && N % 8 == 0, 1W otherwise). Appended to
+  // keep profile kernel ids stable.
+  QmmVecQ4WordSubgroupBatch5R2S8BF16,
+  QmmVecQ4WordSubgroupBatch5R2S8W1BF16,
+  QmmVecQ4WordSubgroupBatch6R2S8BF16,
+  QmmVecQ4WordSubgroupBatch6R2S8W1BF16,
+  QmmVecQ4WordSubgroupBatch7R2S8BF16,
+  QmmVecQ4WordSubgroupBatch7R2S8W1BF16,
+  QmmVecQ4WordSubgroupBatch8R2S8BF16,
+  QmmVecQ4WordSubgroupBatch8R2S8W1BF16,
   // Fused single-pass 16x16x16 bf16 cooperative-matrix dense affine prefill
   // (shaders/qmm_prefill_coopmat16_nax_bf16.comp, q4/q8 group 32/64/128,
   // four 32-lane subgroups, 64x64x32 tile). Appended before Count so earlier
@@ -1694,6 +1705,34 @@ enum class ComputeKernel : uint16_t {
   ScanRowsF32,
   ScanRowsF16,
   ScanRowsBF16,
+  // Direct 16x16x16 bf16 cooperative-matrix tiled sorted-expert affine prefill
+  // (shaders/gather_qmm_tile_affine_coopmat16_bf16.comp): native 5-bit bit-stream
+  // decode inside the NAX tile load. Appended before Count so earlier ids stay stable.
+  GatherQmmTileAffineCoopmat16BF16,
+  // Workgroup-per-token Inkling-2 MessageGate pre-norm + down_proj
+  // (shaders/inkling_message_gate_pre_down_token.comp, one norm reduction
+  // per token, shared-staged bf16 normed vector, four lanes per output
+  // row). Appended before Count so earlier ComputeKernel ids stay stable.
+  InklingMessageGatePreDownTokenBF16,
+  // 64-token tile Inkling-2 MessageGate pre-norm + down_proj
+  // (shaders/inkling_message_gate_pre_down_tile.comp, 4-lane norm groups,
+  // 64x64 K-chunked bf16 GEMM, weights streamed once per workgroup).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  InklingMessageGatePreDownTileBF16,
+  // Workgroup-per-token-pair Inkling-2 MessageGate pre-norm + down_proj
+  // (shaders/inkling_message_gate_pre_down_pair.comp, two 128-lane norm
+  // groups, both normed vectors staged in shared, one down_w stream for
+  // two accumulator chains). Requires R <= 64 and D <= 2304.
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  InklingMessageGatePreDownPairBF16,
+  // (shaders/partition_smallk_arg.comp) - the same radix select emitting
+  // the full index permutation (the mx.argpartition route with a negative
+  // kth): the router's 256-expert gate row lands here instead of the
+  // multi-dispatch sort. Appended before Count so earlier ComputeKernel
+  // ids stay stable.
+  PartitionSmallKArgF32,
+  PartitionSmallKArgF16,
+  PartitionSmallKArgBF16,
   // Native-32 16x16x16 bf16 cooperative-matrix general (causal + bidirectional
   // / cross-attention) flash attention prefill
   // (shaders/sdpa_prefill_flash_coopmat16_nax_bf16.comp, hd=64 7 KiB shmem and

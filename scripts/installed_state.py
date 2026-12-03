@@ -19,7 +19,7 @@ _SCRIPTS = Path(__file__).resolve().parent
 if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 
-from collect_quick import DT_BASE, _ane_devicetree  # noqa: E402
+from collect_quick import ANE_MODULES, DT_BASE, _ane_devicetree  # noqa: E402
 
 _REPO_COREML = (
     Path(__file__).resolve().parents[1] / "overlay" / "tools" / "coreml" / "__init__.py"
@@ -44,9 +44,12 @@ def probe_accel(path: str | os.PathLike[str]) -> dict:
 
 
 def probe_module(sysroot: str | os.PathLike[str] | None = None) -> dict:
-    base = _rooted(sysroot, "sys", "module", "ane")
     out = {"present": False, "version": None, "srcversion": None}
-    if not base.is_dir():
+    base = next(
+        (b for b in (_rooted(sysroot, "sys", "module", m) for m in ANE_MODULES) if b.is_dir()),
+        None,
+    )
+    if base is None:
         return out
     out["present"] = True
     for key in ("version", "srcversion"):

@@ -1,0 +1,275 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Direct-bound 16x16x16 BF16 cooperative-matrix tiled sorted-expert AFFINE
+// prefill kernel for native-32 (or pinned-32) devices advertising
+// {BF16, BF16, F32} 16x16x16 subgroup cooperative matrix (Apple M5 Max G17C
+// fGeMM16x16x16). Twin of gather_qmm_tile_fp_coopmat16_bf16.comp: same tile
+// geometry, run packing, MMA order and drain; only the weight decode differs.
+//
+// Affine layout (MLX quantize, mode "affine"): codes are an LSB-first bit
+// stream per weight row (8 codes per 5 bytes at 5 bits), bf16 scales and
+// biases per group, w = scale * q + bias. Each lane decodes 8 consecutive K
+// values of one column, so its bit window starts at bits * (k0 + 8 * kw):
+// a 0, 8, 16 or 24 bit shift into one word at 5 bits (two reads), one
+// whole word at 4 bits and two whole words at 8 bits. The window never
+// crosses a row and stays inside one group (group_size >= 32 = TK).
+// scale * q is exact in f32 (<= 8 + 8 significant bits), so the f32 sum
+// rounds once and the bf16 operand equals round_bf16(f32(scale * q + bias))
+// on every compiler, fused or not.
+//
+// Workgroup: 128 lanes = four 32-lane subgroups, 64 rows (gl_WorkGroupID.y)
+// x 64 columns (gl_WorkGroupID.x), K in steps of 32.
+// Shared memory: 12,544 bytes (sX 4096 + sW 4096 + sDrain 4096 + sLhs 256).
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_bfloat16 : require
+
+const uint TM = 64u;
+const uint TN = 64u;
+const uint TK = 32u;
+const uint MAT_M = 16u;
+const uint MAT_N = 16u;
+const uint MAT_K = 16u;
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX {
+  bfloat16_t values[];
+} input_x;
+layout(set = 0, binding = 1, std430) readonly buffer Scales {
+  uint16_t values[];
+} scales;
+layout(set = 0, binding = 2, std430) readonly buffer InputW {
+  uint values[];
+} input_w;
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+layout(set = 0, binding = 4, std430) readonly buffer Biases {
+  uint16_t values[];
+} biases;
+layout(set = 0, binding = 5, std430) readonly buffer LhsIndex {
+  uint values[];
+} lhs_index;
+layout(set = 0, binding = 6, std430) readonly buffer RhsIndex {
+  uint values[];
+} rhs_index;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+float bf16_load(uint h) {
+  return uintBitsToFloat(h << 16u);
+}
+
+shared bfloat16_t sX[TM * TK];           // 64 x 32 row-major bf16 activations
+shared bfloat16_t sW[TK * TN];           // 32 x 64 row-major bf16 weights
+shared float sDrain[4u * MAT_M * MAT_N]; // 4 x (16 x 16) f32 drain blocks
+shared uint sLhs[TM];
+
+void drain_block(
+    uint drain_base,
+    uint lane,
+    uint m_off,
+    uint run_len,
+    uint r0,
+    uint run_begin,
+    uint N,
+    uint out_col_base) {
+  for (uint i = 0u; i < 8u; ++i) {
+    uint idx = lane + i * 32u;
+    uint r = m_off + (idx >> 4u);
+    uint c = idx & 15u;
+    if (r < run_len) {
+      output_data.values[params.output_offset + (r0 + run_begin + r) * N + out_col_base + c] =
+          bf16_store(sDrain[drain_base + idx]);
+    }
+  }
+}
+
+// Eight codes of `bits` bits starting `sh` bits into w0, continuing into w1.
+uint code_at(uint w0, uint w1, uint sh, uint i, uint bits, uint mask) {
+  uint bit = sh + i * bits;
+  if (bit >= 32u) {
+    return (w1 >> (bit - 32u)) & mask;
+  }
+  uint code = w0 >> bit;
+  if (bit + bits > 32u) {
+    code |= w1 << (32u - bit);
+  }
+  return code & mask;
+}
+
+void main() {
+  uint t = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint n0 = gl_WorkGroupID.x * TN;
+  uint r0 = gl_WorkGroupID.y * TM;
+  uint rows_total = params.shape[0];
+  uint nrows = min(TM, rows_total - r0);
+  uint K = params.matrix_k;
+  uint N = params.matrix_n;
+  uint bits = params.operation;
+  uint mask = (1u << bits) - 1u;
+  uint group_size = params.reduce_size;
+  uint words_per_row = (K * bits) >> 5u;
+  uint groups_per_row = K / group_size;
+  uint s_base = params.shape[2];
+  uint b_base = params.shape[3];
+  uint lhs_word_base = params.in_strides[0];
+  uint rhs_word_base = params.out_strides[0];
+
+  if (t < TM) {
+    sLhs[t] = (t < nrows) ? lhs_index.values[lhs_word_base + r0 + t] : 0u;
+  }
+  barrier();
+
+  // 4 lanes per column along K, 8 codes per lane.
+  uint col_base = t >> 2u; // 0..31
+  uint kw = t & 3u;        // 0..3
+  uint drain_base = sg * (MAT_M * MAT_N);
+  uint out_col_base = n0 + sg * MAT_N;
+
+  uint run_begin = 0u;
+  while (run_begin < nrows) {
+    uint expert = rhs_index.values[rhs_word_base + r0 + run_begin];
+    uint run_end = run_begin + 1u;
+    while (run_end < nrows &&
+           rhs_index.values[rhs_word_base + r0 + run_end] == expert) {
+      ++run_end;
+    }
+    uint run_len = run_end - run_begin;
+    uint n_m = (run_len + MAT_M - 1u) >> 4u; // 1..4
+
+    coopmat<float, gl_ScopeSubgroup, MAT_M, MAT_N, gl_MatrixUseAccumulator> acc0 =
+        coopmat<float, gl_ScopeSubgroup, MAT_M, MAT_N, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, MAT_M, MAT_N, gl_MatrixUseAccumulator> acc1 =
+        coopmat<float, gl_ScopeSubgroup, MAT_M, MAT_N, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, MAT_M, MAT_N, gl_MatrixUseAccumulator> acc2 =
+        coopmat<float, gl_ScopeSubgroup, MAT_M, MAT_N, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, MAT_M, MAT_N, gl_MatrixUseAccumulator> acc3 =
+        coopmat<float, gl_ScopeSubgroup, MAT_M, MAT_N, gl_MatrixUseAccumulator>(0.0);
+
+    uint row_id0 = expert * N + (n0 + col_base);
+    uint row_id1 = row_id0 + 32u;
+
+    for (uint k0 = 0u; k0 < K; k0 += TK) {
+      for (uint mb = 0u; mb < n_m; ++mb) {
+        uint base_idx = mb * 512u;
+        for (uint i = 0u; i < 4u; ++i) {
+          uint idx = base_idx + t + i * 128u;
+          uint row_local = idx >> 5u;
+          uint kk = idx & 31u;
+          bfloat16_t v = bfloat16_t(0.0);
+          if (row_local < run_len) {
+            v = input_x.values[params.lhs_offset + sLhs[run_begin + row_local] * K + k0 + kk];
+          }
+          sX[idx] = v;
+        }
+      }
+
+      uint start_bit = bits * (k0 + kw * 8u);
+      uint g = k0 / group_size;
+      uint k_row_base = (kw * 8u) * TN;
+      for (uint p = 0u; p < 2u; ++p) {
+        uint row_id = (p == 0u) ? row_id0 : row_id1;
+        uint col = col_base + p * 32u;
+        uint w_off = params.rhs_offset + row_id * words_per_row + (start_bit >> 5u);
+        uint sh = start_bit & 31u;
+        uint w0 = input_w.values[w_off];
+        uint w1 = (sh + 8u * bits > 32u) ? input_w.values[w_off + 1u] : 0u;
+        uint sb = row_id * groups_per_row + g;
+        float sc = bf16_load(uint(scales.values[s_base + sb]));
+        float bi = bf16_load(uint(biases.values[b_base + sb]));
+        for (uint i = 0u; i < 8u; ++i) {
+          precise float wv = sc * float(code_at(w0, w1, sh, i, bits, mask)) + bi;
+          sW[k_row_base + i * TN + col] =
+              bfloat16_t(uintBitsToFloat(uint(bf16_store(wv)) << 16u));
+        }
+      }
+      barrier();
+
+      for (uint ks = 0u; ks < TK; ks += MAT_K) {
+        coopmat<bfloat16_t, gl_ScopeSubgroup, MAT_K, MAT_N, gl_MatrixUseB> mat_b;
+        coopMatLoad(mat_b, sW, ks * TN + sg * MAT_N, TN, gl_CooperativeMatrixLayoutRowMajor);
+
+        coopmat<bfloat16_t, gl_ScopeSubgroup, MAT_M, MAT_K, gl_MatrixUseA> mat_a;
+        coopMatLoad(mat_a, sX, ks, TK, gl_CooperativeMatrixLayoutRowMajor);
+        acc0 = coopMatMulAdd(mat_a, mat_b, acc0);
+
+        if (n_m > 1u) {
+          coopMatLoad(mat_a, sX, 1u * MAT_M * TK + ks, TK, gl_CooperativeMatrixLayoutRowMajor);
+          acc1 = coopMatMulAdd(mat_a, mat_b, acc1);
+        }
+        if (n_m > 2u) {
+          coopMatLoad(mat_a, sX, 2u * MAT_M * TK + ks, TK, gl_CooperativeMatrixLayoutRowMajor);
+          acc2 = coopMatMulAdd(mat_a, mat_b, acc2);
+        }
+        if (n_m > 3u) {
+          coopMatLoad(mat_a, sX, 3u * MAT_M * TK + ks, TK, gl_CooperativeMatrixLayoutRowMajor);
+          acc3 = coopMatMulAdd(mat_a, mat_b, acc3);
+        }
+      }
+      barrier();
+    }
+
+    coopMatStore(acc0, sDrain, drain_base, MAT_N, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    drain_block(drain_base, lane, 0u, run_len, r0, run_begin, N, out_col_base);
+    if (n_m > 1u) {
+      barrier();
+      coopMatStore(acc1, sDrain, drain_base, MAT_N, gl_CooperativeMatrixLayoutRowMajor);
+      barrier();
+      drain_block(drain_base, lane, 16u, run_len, r0, run_begin, N, out_col_base);
+    }
+    if (n_m > 2u) {
+      barrier();
+      coopMatStore(acc2, sDrain, drain_base, MAT_N, gl_CooperativeMatrixLayoutRowMajor);
+      barrier();
+      drain_block(drain_base, lane, 32u, run_len, r0, run_begin, N, out_col_base);
+    }
+    if (n_m > 3u) {
+      barrier();
+      coopMatStore(acc3, sDrain, drain_base, MAT_N, gl_CooperativeMatrixLayoutRowMajor);
+      barrier();
+      drain_block(drain_base, lane, 48u, run_len, r0, run_begin, N, out_col_base);
+    }
+    barrier();
+    run_begin = run_end;
+  }
+}

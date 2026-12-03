@@ -50,6 +50,7 @@ constexpr const char* kM1Fork = "m1-honeykrisp-fork";
 constexpr const char* kM1Stock = "m1-stock-no-coopmat";
 constexpr const char* kSubgroup64 = "subgroup-size-64";
 constexpr const char* kSmallSmem = "small-shared-memory";
+constexpr const char* kSmemPairUnmet = "smem-pair-unmet";
 constexpr const char* kNoCoopmat = "no-cooperative-matrix";
 constexpr const char* kG13Legacy = "m1-g13-legacy";
 constexpr const char* kWorkgroup256 = "workgroup-256";
@@ -61,6 +62,7 @@ constexpr const char* kM3MaxG15C = "m3-max-g15c";
 constexpr const char* kRadvPin32 = "radv-rdna-subgroup64-pin32";
 constexpr const char* kRdna4Radv = "rdna4-radv-coopmat16";
 constexpr const char* kM5G17C = "m5-g17c";
+constexpr const char* kNo16Bit = "no-16bit-storage";
 
 std::string g_profile;
 
@@ -369,6 +371,10 @@ TEST_CASE("capability report is stamped with the active profile") {
     CHECK_EQ(c.subgroup_size, 32u);
     CHECK(c.cooperative_matrix_f32_8);
     CHECK_EQ(c.max_compute_shared_memory_size, size_t{16384});
+  } else if (profile_is(kSmemPairUnmet)) {
+    CHECK_EQ(c.subgroup_size, 32u);
+    CHECK(c.cooperative_matrix_f32_8);
+    CHECK_EQ(c.max_compute_shared_memory_size, size_t{19456});
   } else if (profile_is(kNoCoopmat)) {
     CHECK_EQ(c.subgroup_size, 64u);
     CHECK_FALSE(c.cooperative_matrix_f32_8);
@@ -483,6 +489,13 @@ TEST_CASE("capability report is stamped with the active profile") {
             omarchy::qmm_prefill_coopmat16_bf16_shape()),
         h.cooperative_matrix_bf16);
     CHECK(c.cooperative_matrix_bf16 == h.cooperative_matrix_bf16);
+  } else if (profile_is(kNo16Bit)) {
+    // Both 16-bit feature fields drop; every other axis inherits the
+    // hardware report.
+    CHECK_FALSE(c.shader_int16);
+    CHECK_FALSE(c.storage_buffer_16bit_access);
+    CHECK_EQ(c.subgroup_size, h.subgroup_size);
+    CHECK(c.subgroup_operations == h.subgroup_operations);
   } else {
     FAIL("unhandled profile ", g_profile);
   }
@@ -1236,6 +1249,77 @@ TEST_CASE("bf16 decode sdpa arm routes per the workgroup and shared-memory gate"
 }
 
 
+// One-dispatch subgroup decode SDPA (issue omarchy-mlx#985): the
+// kernel's SPIR-V declares Int16 and StorageBuffer16BitAccess, so the
+// host gate refuses on a part whose features drop either field - the
+// no-16bit-storage profile drops both - and selects exactly the kernel
+// where every clause holds. Forced on (MLX_OMARCHY_SDPA_ONEDISP=1) the
+// call either dispatches SdpaDecodeOnedispBF16Hd128 or falls through to
+// whatever the routes below pick; the kernel enum is the witness. An
+// end-to-end decline run is unreachable by construction under
+// no-16bit-storage: every bf16 op (input astype included) needs the same
+// feature, so there the stamp assertions above carry the contract and
+// this case verifies the engage side wherever the path exists.
+TEST_CASE("one-dispatch decode sdpa follows the 16-bit storage gate") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& c = caps();
+  if (!c.shader_int16 || !c.storage_buffer_16bit_access) {
+    // See the header: no bf16 tensor can be built or dispatched here.
+    std::cout << "[capsim onedisp] profile=" << g_profile
+              << " drops the 16-bit path; engage leg not runnable\n";
+    return;
+  }
+  Stream stream = gpu_stream();
+  constexpr VkSubgroupFeatureFlags need =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+  const bool gate_ready = c.subgroup_size == 32u &&
+      c.max_compute_work_group_invocations >= 32u &&
+      c.max_compute_work_group_size[0] >= 32u &&
+      (c.subgroup_operations & need) == need;
+  constexpr int heads = 32;
+  constexpr int kv_heads = 8;
+  constexpr int keys = 560;
+  constexpr int width = 128;
+  array q = astype(
+      random::normal(Shape{1, heads, 1, width}, float32, std::nullopt,
+                     stream),
+      bfloat16, stream);
+  array k = astype(
+      random::normal(Shape{1, kv_heads, keys, width}, float32,
+                     std::nullopt, stream),
+      bfloat16, stream);
+  array v = astype(
+      random::normal(Shape{1, kv_heads, keys, width}, float32,
+                     std::nullopt, stream),
+      bfloat16, stream);
+  eval({q, k, v});
+  omarchy::get_command_encoder(stream).synchronize();
+  setenv("MLX_OMARCHY_SDPA_ONEDISP", "1", 1);
+  array out = fast::scaled_dot_product_attention(
+      q, k, v, 1.0f / std::sqrt(float(width)), "", {}, std::nullopt,
+      false, stream);
+  std::string error = evaluation_error(out);
+  unsetenv("MLX_OMARCHY_SDPA_ONEDISP");
+  REQUIRE_MESSAGE(error.empty(), error);
+  omarchy::get_command_encoder(stream).synchronize();
+  const int64_t kernel =
+      omarchy::trace::counters().last_dispatched_kernel.load();
+  std::cout << "[capsim onedisp] profile=" << g_profile
+            << " gate_ready=" << gate_ready << " kernel=" << kernel
+            << "\n";
+  if (gate_ready) {
+    CHECK_EQ(kernel,
+             static_cast<int64_t>(
+                 omarchy::ComputeKernel::SdpaDecodeOnedispBF16Hd128));
+  } else {
+    CHECK_NE(kernel,
+             static_cast<int64_t>(
+                 omarchy::ComputeKernel::SdpaDecodeOnedispBF16Hd128));
+  }
+}
+
 // Split-p2 dynamic fold (issue DEC-26): the reduction tail folded exactly
 // 8 subgroup partials, so 32/64-lane parts (4 or 2 subgroups) folded
 // uninitialized shared partials into the denominator and the output. Under
@@ -1744,9 +1828,10 @@ int main(int argc, char** argv) {
     }
     // Registry sanity: the documented profiles exist.
     for (const char* name : {kM1Fork, kM1Stock, kSubgroup64, kSmallSmem,
-                             kNoCoopmat, kG13Legacy, kWorkgroup256,
-                             kWorkgroup128, kM3G15G, kM3ProG15S, kM3MaxG15C,
-                             kNvidiaC16, kRadvPin32, kRdna4Radv, kM5G17C}) {
+                             kSmemPairUnmet, kNoCoopmat, kG13Legacy,
+                             kWorkgroup256, kWorkgroup128, kM3G15G,
+                             kM3ProG15S, kM3MaxG15C, kNvidiaC16, kRadvPin32,
+                             kRdna4Radv, kM5G17C}) {
       if (omarchy::capsim::find(name) == nullptr) {
         std::cerr << "unit: profile missing from registry: " << name
                   << "\n";
@@ -1813,6 +1898,25 @@ int main(int argc, char** argv) {
     if (small.max_compute_shared_memory_size != 16384 ||
         !small.cooperative_matrix_f32_8 || small.subgroup_size != 32) {
       std::cerr << "unit: small-shared-memory delta wrong\n";
+      return 1;
+    }
+    hw_report.shader_int16 = true;
+    hw_report.storage_buffer_16bit_access = true;
+    auto no16 = omarchy::capsim::apply(
+        hw_report, *omarchy::capsim::find(kNo16Bit));
+    if (no16.shader_int16 || no16.storage_buffer_16bit_access ||
+        no16.subgroup_size != hw_report.subgroup_size) {
+      std::cerr << "unit: no-16bit-storage delta wrong\n";
+      return 1;
+    }
+    hw_report.shader_int16 = false;
+    hw_report.storage_buffer_16bit_access = false;
+    auto pair_unmet = omarchy::capsim::apply(
+        hw_report, *omarchy::capsim::find(kSmemPairUnmet));
+    if (pair_unmet.max_compute_shared_memory_size != 19456 ||
+        !pair_unmet.cooperative_matrix_f32_8 ||
+        pair_unmet.subgroup_size != 32) {
+      std::cerr << "unit: smem-pair-unmet delta wrong\n";
       return 1;
     }
     auto none = omarchy::capsim::apply(
@@ -2149,6 +2253,24 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
     setenv("MLX_OMARCHY_SUBMIT_TIMESTAMPS", "1", 1);
     CHECK(submission_timestamps_supported("Apple M6 (G18G B1)"));
   }
+  {
+    // Deferred commits: default on for G18G only. The M5/G17 Max-class
+    // family stays opt-in (the eval-boundary submits measured neutral on
+    // 2B decode there), as does every unlisted part. The test override
+    // atomic is the in-process lever; env is process-cached.
+    CHECK(defer_commits_enabled("Apple M6 (G18G B1)"));
+    CHECK(!defer_commits_enabled("Apple M5 Max (G17C B1)"));
+    CHECK(!defer_commits_enabled("Apple M5 Pro (G17S B1)"));
+    CHECK(!defer_commits_enabled("Apple M5 Ultra (G17D B1)"));
+    CHECK(!defer_commits_enabled("Apple A18 Pro (G17P B1)"));
+    CHECK(!defer_commits_enabled(g15g));
+    defer_commits_test_override().store(0);
+    CHECK(!defer_commits_enabled("Apple M6 (G18G B1)"));
+    defer_commits_test_override().store(1);
+    CHECK(defer_commits_enabled("Apple M5 Max (G17C B1)"));
+    CHECK(defer_commits_enabled(g15g));
+    defer_commits_test_override().store(-1);
+  }
 
   // Numeric-table overrides: an explicit value wins on any part.
   auto env_num = [](const char* name, auto pred) {
@@ -2194,4 +2316,89 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   }
   env_bool("MLX_OMARCHY_GREEDY_WORD",
       [&] { return greedy_word_preferred(g15g); }, false);
+}
+
+// MessageGatePreDown kernel select (primitives.cpp eval_gpu):
+// MLX_OMARCHY_MG_PREDOWN pins row|token|tile|pair; unset picks pair when
+// the R/D/shared-memory floors are met, then token, then the row kernel;
+// a pinned-but-ineligible or unknown value falls back to row. At the
+// fixed test shapes the shared-memory axis the profile supplies is the
+// only mover between profiles.
+TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& c = caps();
+  const bool tile_ok = c.max_compute_shared_memory_size >= 18944u;
+  const bool token_ok = c.max_compute_shared_memory_size >= 18432u;
+  const bool pair_ok = c.max_compute_shared_memory_size >= 20496u;
+  const int64_t row_id = static_cast<int64_t>(
+      omarchy::ComputeKernel::InklingMessageGatePreDownBF16);
+  const int64_t tok_id = static_cast<int64_t>(
+      omarchy::ComputeKernel::InklingMessageGatePreDownTokenBF16);
+  const int64_t tile_id = static_cast<int64_t>(
+      omarchy::ComputeKernel::InklingMessageGatePreDownTileBF16);
+  const int64_t pair_id = static_cast<int64_t>(
+      omarchy::ComputeKernel::InklingMessageGatePreDownPairBF16);
+
+  auto run = [&](const char* sel,
+                 const array& h,
+                 const array& m,
+                 const array& w) {
+    if (sel != nullptr) {
+      setenv("MLX_OMARCHY_MG_PREDOWN", sel, 1);
+    } else {
+      unsetenv("MLX_OMARCHY_MG_PREDOWN");
+    }
+    array out = fast::inkling_message_gate_pre_down(
+        h, m, w, 1e-6f, stream);
+    std::string error = evaluation_error(out);
+    unsetenv("MLX_OMARCHY_MG_PREDOWN");
+    REQUIRE_MESSAGE(error.empty(), error);
+    omarchy::get_command_encoder(stream).synchronize();
+    return omarchy::trace::counters().last_dispatched_kernel.load();
+  };
+
+  // R=64, D=2304: the Inkling-2-Mini dims; eligibility reduces to the
+  // shared-memory floors.
+  array h = random::normal(Shape{8, 2304}, float32, std::nullopt, stream);
+  array m = random::normal(Shape{8, 2304}, float32, std::nullopt, stream);
+  array w = astype(
+      random::normal(Shape{64, 2 * 2304}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  eval({h, m, w});
+  omarchy::get_command_encoder(stream).synchronize();
+  CHECK_EQ(
+      run(nullptr, h, m, w),
+      pair_ok ? pair_id : (token_ok ? tok_id : row_id));
+  CHECK_EQ(run("pair", h, m, w), pair_ok ? pair_id : row_id);
+  CHECK_EQ(run("token", h, m, w), token_ok ? tok_id : row_id);
+  CHECK_EQ(run("tile", h, m, w), tile_ok ? tile_id : row_id);
+  CHECK_EQ(run("row", h, m, w), row_id);
+  CHECK_EQ(run("bogus", h, m, w), row_id);
+
+  // D=4096 drops pair regardless of the shared-memory budget; unset then
+  // picks token when its floor is met, else row.
+  array h4 = random::normal(Shape{8, 4096}, float32, std::nullopt, stream);
+  array m4 = random::normal(Shape{8, 4096}, float32, std::nullopt, stream);
+  array w4 = astype(
+      random::normal(Shape{64, 2 * 4096}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  eval({h4, m4, w4});
+  omarchy::get_command_encoder(stream).synchronize();
+  CHECK_EQ(run(nullptr, h4, m4, w4), token_ok ? tok_id : row_id);
+  CHECK_EQ(run("pair", h4, m4, w4), row_id);
+
+  // R=128 drops every fast variant: the row kernel stands regardless.
+  array w128 = astype(
+      random::normal(Shape{128, 2 * 2304}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  eval(w128);
+  omarchy::get_command_encoder(stream).synchronize();
+  CHECK_EQ(run(nullptr, h, m, w128), row_id);
+
+  std::cout << "[capsim mg-predown] profile=" << g_profile
+            << " smem=" << c.max_compute_shared_memory_size << " -> "
+            << (pair_ok ? "pair" : (token_ok ? "token" : "row")) << "\n";
 }

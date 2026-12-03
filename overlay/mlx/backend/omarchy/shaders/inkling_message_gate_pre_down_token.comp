@@ -1,0 +1,171 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused Inkling-2 MessageGate pre-norm + down_proj, workgroup-per-token layout:
+//   h:      (N, D)     float32 (binding 0, lhs_offset, row stride in_strides[0] or D)
+//   msg:    (N, D)     float32 (binding 1, rhs_offset, row stride in_strides[1] or D)
+//   down_w: (R, 2*D)   bf16    (binding 2, aux_offset)
+//   out:    (N, R)     bf16    (binding 3, output_offset)
+//
+// The row-per-workgroup build (inkling_message_gate_pre_down.comp) runs
+// grid (R, N): every token's h/msg rows are re-read once per output row
+// (R passes over both vectors for the norm reduction plus one per dot
+// product). This variant runs grid (1, N): each token's vectors are read
+// once for the norms, normed values are packed bf16 into shared, and all
+// R outputs are produced by one workgroup (four lanes per output row, 576
+// u32 pair steps each). Requires R <= 64 and D <= 4096.
+//
+// Bit behaviour vs the row-per-WG kernel: the norm reductions use the same
+// 256-lane strided order and the bf16 rounding points are identical; only
+// the per-output dot-product accumulation order differs (four 1152-element
+// partials instead of one 256-lane tree), which the op's contract allows.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer HBuf { float values[]; } h_data;
+layout(set = 0, binding = 1, std430) readonly buffer MsgBuf { float values[]; } msg_data;
+layout(set = 0, binding = 2, std430) readonly buffer DownWBuf { uint16_t values[]; } w_data;
+layout(set = 0, binding = 3, std430) writeonly buffer OutBuf { uint16_t values[]; } out_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // h element offset
+  uint rhs_offset;   // msg element offset
+  uint output_offset;// out element offset
+  uint aux_size;
+  uint aux_offset;   // down_w element offset
+  uint matrix_m;     // R (<= 64)
+  uint matrix_n;     // D (<= 4096)
+  uint matrix_k;
+  uint flags;
+  float alpha;       // eps (1e-6)
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];// [h_stride, msg_stride, 0, 0]
+  uint out_strides[4];
+} params;
+
+const uint S_NORM_PAIRS = 4096u; // u32 words, covers 2*D <= 8192
+
+shared float s_red0[256];
+shared float s_red1[256];
+shared uint s_norm[S_NORM_PAIRS];
+
+const uint CHUNK = 8u;
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+uint16_t bf16_store(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return uint16_t((bits >> 16u) | 0x0040u);
+  }
+  uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rounding_bias) >> 16u);
+}
+
+void main() {
+  uint t = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint R = params.matrix_m;
+  uint D = params.matrix_n;
+  uint N = params.count;
+  if (t >= N || R > 64u || D == 0u || D > 4096u) {
+    return;
+  }
+
+  uint h_stride = params.in_strides[0] != 0u ? params.in_strides[0] : D;
+  uint m_stride = params.in_strides[1] != 0u ? params.in_strides[1] : D;
+  uint h_base = params.lhs_offset + t * h_stride;
+  uint m_base = params.rhs_offset + t * m_stride;
+
+  // Pass A: squared-sum reductions over the h and msg rows, same strided
+  // 256-lane order as the row-per-WG kernel so the norm bits match.
+  float sq_h = 0.0;
+  float sq_m = 0.0;
+  uint d = tid;
+  for (; d + (CHUNK - 1u) * 256u < D; d += CHUNK * 256u) {
+    float hv[CHUNK];
+    float mv[CHUNK];
+    [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+      hv[i] = h_data.values[h_base + d + i * 256u];
+      mv[i] = msg_data.values[m_base + d + i * 256u];
+    }
+    [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+      sq_h = fma(hv[i], hv[i], sq_h);
+      sq_m = fma(mv[i], mv[i], sq_m);
+    }
+  }
+  for (; d < D; d += 256u) {
+    float hv = h_data.values[h_base + d];
+    float mv = msg_data.values[m_base + d];
+    sq_h = fma(hv, hv, sq_h);
+    sq_m = fma(mv, mv, sq_m);
+  }
+  s_red0[tid] = sq_h;
+  s_red1[tid] = sq_m;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      s_red0[tid] += s_red0[tid + stride];
+      s_red1[tid] += s_red1[tid + stride];
+    }
+    barrier();
+  }
+  float inv_h = inversesqrt(s_red0[0] / float(D) + params.alpha);
+  float inv_m = inversesqrt(s_red1[0] / float(D) + params.alpha);
+  barrier();
+
+  // Pass B: pack bf16(normed h | normed msg) into shared, one u32 word per
+  // element pair so the dot pass reads one word per two products.
+  uint npairs = D; // 2*D elements, always even
+  for (uint p = tid; p < npairs; p += 256u) {
+    uint k0 = 2u * p;
+    uint k1 = k0 + 1u;
+    float v0 = k0 < D ? h_data.values[h_base + k0] * inv_h
+                      : msg_data.values[m_base + k0 - D] * inv_m;
+    float v1 = k1 < D ? h_data.values[h_base + k1] * inv_h
+                      : msg_data.values[m_base + k1 - D] * inv_m;
+    s_norm[p] = uint(bf16_store(v0)) | (uint(bf16_store(v1)) << 16u);
+  }
+  barrier();
+
+  // Pass C: four lanes per output row. Lane l covers u32 pairs p = l, l+4,
+  // ... of the concatenated normed vector; the group then folds its four
+  // partials in shared and lane r writes out[t, r].
+  uint r = tid >> 2u;
+  uint l = tid & 3u;
+  float acc = 0.0;
+  if (r < R) {
+    uint w_row = params.aux_offset + r * (2u * D);
+    for (uint p = l; p < npairs; p += 4u) {
+      uint nv = s_norm[p];
+      float n0 = bf16_load(uint16_t(nv));
+      float n1 = bf16_load(uint16_t(nv >> 16u));
+      uint k = 2u * p;
+      float w0 = bf16_load(w_data.values[w_row + k]);
+      float w1 = bf16_load(w_data.values[w_row + k + 1u]);
+      acc = fma(n0, w0, fma(n1, w1, acc));
+    }
+  }
+  s_red0[tid] = acc;
+  barrier();
+  if (tid < R) {
+    float total = s_red0[tid * 4u] + s_red0[tid * 4u + 1u] +
+        s_red0[tid * 4u + 2u] + s_red0[tid * 4u + 3u];
+    out_data.values[params.output_offset + t * R + tid] = bf16_store(total);
+  }
+}

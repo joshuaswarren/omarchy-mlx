@@ -94,6 +94,24 @@ const SimulationProfile kProfiles[] = {
         -1,
     },
     {
+        "smem-pair-unmet",
+        "honeykrisp_fork",
+        "M1-fork capability set with shared_memory_limit_bytes cut to "
+        "19456: the InklingMessageGatePreDown pair budget (20496) is "
+        "unmet so the default falls to the token kernel while tile "
+        "(18944) and token (18432) stay admitted",
+        32,
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+            VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+            VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT,
+        kAllSubgroupOps,
+        1,
+        19456,
+        0,
+        0,
+        -1,
+    },
+    {
         "no-cooperative-matrix",
         "other",
         "Minimal generic device: no cooperative matrix, subgroup size "
@@ -331,6 +349,32 @@ const SimulationProfile kProfiles[] = {
         -1,
         0,
     },
+    {
+        // A part whose device features drop the 16-bit shader path the
+        // one-dispatch subgroup decode SDPA's SPIR-V declares (issue
+        // omarchy-mlx#985): the route's gate declines while every other
+        // axis inherits the runtime report.
+        "no-16bit-storage",
+        "other",
+        "Generic part without shaderInt16/storageBuffer16BitAccess: "
+        "the one-dispatch subgroup decode SDPA (issue #985) refuses "
+        "on its feature gate; every other axis inherits the runtime "
+        "report",
+        -1,
+        0,
+        kAllSubgroupOps,
+        -1,
+        0,
+        0,
+        0,
+        -1,
+        nullptr,
+        -1,
+        0,
+        -1,
+        -1,
+        0,
+    },
 };
 
 std::string lowered(const char* v) {
@@ -511,6 +555,10 @@ CapabilityReport apply(const CapabilityReport& hw, const SimulationProfile& prof
   if (profile.subgroup_pin32_max_wg >= 0) {
     caps.subgroup_size_32_admitted_max_wg =
         static_cast<uint32_t>(profile.subgroup_pin32_max_wg);
+  }
+  if (profile.storage_16bit >= 0) {
+    caps.shader_int16 = profile.storage_16bit != 0;
+    caps.storage_buffer_16bit_access = profile.storage_16bit != 0;
   }
   caps.simulated = true;
   caps.simulation_profile = profile.name;
