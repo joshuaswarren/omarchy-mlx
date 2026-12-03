@@ -3273,11 +3273,39 @@ TEST_CASE("gather qmm 2-bit bf16 decode: the default route and the scalar kernel
   }
 }
 
+namespace {
+
+// Saves and restores one environment variable so a test can pin an
+// unset state without leaking it (pattern: EnvGuard in test_runtime.cpp).
+struct EnvGuard {
+  const char* name;
+  bool had_value = false;
+  std::string value;
+  explicit EnvGuard(const char* n) : name(n) {
+    if (const char* current = std::getenv(name)) {
+      had_value = true;
+      value = current;
+    }
+  }
+  ~EnvGuard() {
+    if (had_value) {
+      setenv(name, value.c_str(), 1);
+    } else {
+      unsetenv(name);
+    }
+  }
+};
+
+}  // namespace
+
 TEST_CASE("gather qmm 3-bit f16 decode: the direct subgroup kernel matches the scalar kernel and the host reference") {
   if (!compute_available()) {
     return;
   }
   Stream stream = gpu_stream();
+  // The word-stream route claims these calls by default; this case pins the two element kernels.
+  EnvGuard word_stream("MLX_OMARCHY_GATHER_QMM_WORD_STREAM");
+  setenv("MLX_OMARCHY_GATHER_QMM_WORD_STREAM", "0", 1);
   std::mt19937 gen(977);
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
   const int group_size = 64;
@@ -6641,27 +6669,6 @@ TEST_CASE("qmm coopmat output is bit-identical across x offset alignment") {
 
 namespace {
 
-// Saves and restores one environment variable so a test can pin an
-// unset state without leaking it (pattern: EnvGuard in test_runtime.cpp).
-struct EnvGuard {
-  const char* name;
-  bool had_value = false;
-  std::string value;
-  explicit EnvGuard(const char* n) : name(n) {
-    if (const char* current = std::getenv(name)) {
-      had_value = true;
-      value = current;
-    }
-  }
-  ~EnvGuard() {
-    if (had_value) {
-      setenv(name, value.c_str(), 1);
-    } else {
-      unsetenv(name);
-    }
-  }
-};
-
 uint64_t alpha1_fnv1a64(const void* data, size_t bytes) {
   const uint8_t* p = (const uint8_t*)data;
   uint64_t h = 0xcbf29ce484222325ull;
@@ -9036,6 +9043,8 @@ TEST_CASE("gather_qmm affine 5-bit matches a host reference on the scalar route"
     return;
   }
   Stream stream = gpu_stream();
+  EnvGuard word_stream("MLX_OMARCHY_GATHER_QMM_WORD_STREAM");
+  setenv("MLX_OMARCHY_GATHER_QMM_WORD_STREAM", "0", 1);
   auto check = [&](std::vector<int> runs, int group_size, bool sorted) {
     Affine5Case c = make_affine5_case(stream, runs, 128, 256, group_size, !sorted);
     auto got = run_affine5_gather(stream, c, group_size, sorted, "0");
@@ -9640,15 +9649,16 @@ TEST_CASE("gather_qmm bf16 2-bit decode is opt-in and within 1.5 bf16 steps of f
   }
 }
 
-// The 3- and 5-bit word-per-lane route is opt-in (MLX_OMARCHY_GATHER_QMM_WORD_STREAM=1). Then
-// bf16 and f16 transposed gather_qmm at one row per index, group 32/64/128, takes
+// The 3- and 5-bit word-per-lane route is on by default (MLX_OMARCHY_GATHER_QMM_WORD_STREAM=0 turns
+// it off). Then bf16 and f16 transposed gather_qmm at one row per index, group 32/64/128, takes
 // GatherQmmWordQ{3,5}{BF16,F16} on a 32-lane subgroup device. Either way every output stays
 // within 1.5 output-dtype steps of an fp64 contraction of the stored codes, scales and biases.
-TEST_CASE("gather_qmm 3- and 5-bit word-stream decode is opt-in and within 1.5 steps of fp64") {
+TEST_CASE("gather_qmm 3- and 5-bit word-stream decode is default-on and within 1.5 steps of fp64") {
   if (!compute_available()) {
     return;
   }
   Stream stream = gpu_stream();
+  EnvGuard word_stream("MLX_OMARCHY_GATHER_QMM_WORD_STREAM");
   const auto& caps = omarchy::device(0).capabilities();
   const bool subgroup_ready =
       (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 128u) &&
@@ -9729,16 +9739,15 @@ TEST_CASE("gather_qmm 3- and 5-bit word-stream decode is opt-in and within 1.5 s
         const double tol = 1.5 * std::ldexp(1.0, std::ilogb(max_abs) - mantissa);
         for (bool switch_on : {true, false}) {
           if (switch_on) {
-            setenv("MLX_OMARCHY_GATHER_QMM_WORD_STREAM", "1", 1);
-          } else {
             unsetenv("MLX_OMARCHY_GATHER_QMM_WORD_STREAM");
+          } else {
+            setenv("MLX_OMARCHY_GATHER_QMM_WORD_STREAM", "0", 1);
           }
           array gathered = gather_qmm(
               x, w, scales, biases, lhs, rhs, true, shape.group, bits, "affine", std::nullopt, false, stream);
           gathered.eval();
           omarchy::get_command_encoder(stream).synchronize();
           const int64_t dispatched = omarchy::trace::counters().last_dispatched_kernel.load();
-          unsetenv("MLX_OMARCHY_GATHER_QMM_WORD_STREAM");
           INFO("bits=" << bits << " f16=" << (dtype == float16) << " k=" << shape.k << " n=" << shape.n
                        << " group=" << shape.group << " switch_on=" << switch_on);
           CHECK_EQ(dispatched == static_cast<int64_t>(expected), switch_on && subgroup_ready);
