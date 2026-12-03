@@ -26,6 +26,12 @@ def _max_binding_bytes() -> int:
     raw = os.environ.get("MLX_ERGO_MAX_BINDING_BYTES")
     if raw and raw.strip().isdigit() and int(raw.strip()) > 0:
         return int(raw.strip())
+    # Only Vulkan (Honeykrisp/Borealis) has the 2 GiB - 1 maxStorageBufferRange binding cap;
+    # Metal and CUDA bind multi-GiB weight buffers natively without chunking overhead.
+    if hasattr(mx, "metal") and mx.metal.is_available():
+        return 1 << 62
+    if hasattr(mx, "cuda") and mx.cuda.is_available():
+        return 1 << 62
     return _MAX_GPU_BINDING_BYTES
 
 
@@ -113,19 +119,17 @@ class _SwitchLinearBank(nn.Module):
 
     def __call__(self, x: mx.array, indices: mx.array, sorted_indices: bool = False) -> mx.array:
         if self.is_quantized:
-            out = mx.gather_qmm(
-                x,
-                self.weight,
-                self.scales,
-                self.biases,
+            kwargs = dict(
                 rhs_indices=indices,
                 transpose=True,
                 group_size=self.group_size,
                 bits=self.bits,
                 mode=self.mode,
-                global_scale=self.global_scale,
                 sorted_indices=sorted_indices,
             )
+            if self.global_scale is not None:
+                kwargs["global_scale"] = self.global_scale
+            out = mx.gather_qmm(x, self.weight, self.scales, self.biases, **kwargs)
         else:
             out = mx.gather_mm(
                 x,
