@@ -5723,6 +5723,11 @@ def _pdist_backward(g, x, p, pdist=None):
     d = x[i] - x[j]
     if float(p) == 1.0:
         coef = mx.sign(d)
+    elif float(p) == 0.0:
+        coef = mx.zeros_like(d)
+    elif float(p) == float("inf"):
+        dist = mx.max(mx.abs(d), axis=-1)
+        coef = mx.sign(d) * (mx.abs(d) == dist[:, None])
     else:
         dist = mx.sqrt(mx.sum(mx.square(d), axis=-1)) if float(p) == 2.0 \
             else mx.power(mx.sum(mx.power(mx.abs(d), p), axis=-1), 1.0 / p)

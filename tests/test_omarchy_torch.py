@@ -4115,7 +4115,7 @@ class TestHistogramFamily(unittest.TestCase):
                aten._cdist_backward(bgo, bx1, bx2, p, bd))
         s4 = torch.randn(4, 3)
         go2 = torch.randn(6)
-        for p in (1.0, 2.0):
+        for p in (1.0, 2.0, float("inf"), 0.0):
             pd = aten._pdist_forward(s4, p)
             ck(f"pdistb{p}", ATEN_TABLE["_pdist_backward"](
                 m(go2), m(s4), p, m(pd)),
