@@ -468,6 +468,7 @@ int main(int argc, char** argv) {
     }
     if (!mlx::core::omarchy::qmm_multi_upfront_default("Apple M2 Max (G14C B1)") ||
         !mlx::core::omarchy::qmm_multi_upfront_default("Apple M1 (G13G B1)") ||
+        !mlx::core::omarchy::qmm_multi_upfront_default("Apple M5 Max (G17C B1)") ||
         mlx::core::omarchy::qmm_multi_upfront_default("Apple M1 Max (G13C C0)") ||
         mlx::core::omarchy::qmm_multi_upfront_default("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: qmm_multi_upfront_default part check\n";
