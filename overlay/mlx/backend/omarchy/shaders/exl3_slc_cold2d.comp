@@ -151,8 +151,6 @@ void main() {
     // stage 6c: the 8-fold Split-K path. Fold sg owns the `steps` chunks
     // starting at chunk k_sg = sg * steps (the Metal's k_sg = sg * steps).
     const uint k_sg = sg * steps;
-    const uint m0 = g0 + hy;
-    const uint m1 = m0 + 8u;
     uint r0 = desc[d + EXP_TRELLIS] + k_sg * ks4 + tn0 * ns4;
 
     coopmat<float, gl_ScopeSubgroup, MAT, MAT2, gl_MatrixUseAccumulator> acc =
