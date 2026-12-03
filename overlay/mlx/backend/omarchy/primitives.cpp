@@ -4141,13 +4141,48 @@ void dispatch_gather_qmm(
     // switches, off by default, so the 8-output element kernel below stays the route:
     // MLX_OMARCHY_GATHER_QMM_WORD=1 (4-bit; its teacher-forced NLL gate gave verdict
     // numerics verdict REJECT) and MLX_OMARCHY_GATHER_QMM_WORD2=1 (2-bit; its
-    // hidden-state fidelity gate gave verdict WIDER).
+    // hidden-state fidelity gate gave verdict WIDER). The 3-bit form
+    // (MLX_OMARCHY_GATHER_QMM_WORD3=1) covers the f16 group-64 Muse routed-expert
+    // layout the q3 8-output kernel serves; it is new and carries no model-level
+    // numerics verdict yet, so it is opt-in like its siblings.
     const char* word_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_WORD");
     const char* word2_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_WORD2");
+    const char* word3_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_WORD3");
     const bool word4 = bits == 4 && group_size == 64 &&
         word_env != nullptr && word_env[0] == '1';
     const bool word2 = bits == 2 && (group_size == 64 || group_size == 128) &&
         word2_env != nullptr && word2_env[0] == '1';
+    const bool word3 = bits == 3 && group_size == 64 &&
+        word3_env != nullptr && word3_env[0] == '1';
+    if (use_sub_q3 && word3 && (k % 32) == 0 &&
+        params.lhs_offset % 8 == 0) {
+      const auto& word_caps = encoder.device().capabilities();
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          word_caps,
+          (word_caps.subgroup_size == 32u ||
+           word_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+              (word_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u,
+          "GatherQmmWord3F16",
+          "subgroup_size==32||pin32_wg>=128+subgroup_ops_mask[ARITHMETIC]",
+          ((encoder.device().hardware_capabilities().subgroup_size == 32u ||
+            encoder.device().hardware_capabilities()
+                    .subgroup_size_32_admitted_max_wg >= 128u) &&
+           (encoder.device().hardware_capabilities().subgroup_operations &
+            VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0));
+      params.shape[2] = static_cast<uint32_t>(scales_d.offset() / 2);
+      params.shape[3] = static_cast<uint32_t>(biases_d->offset() / 2);
+      const uint32_t word_groups = (params.count + 3u) / 4u;
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::GatherQmmWord3F16,
+          direct_bindings,
+          params,
+          std::min(word_groups, omarchy::kMaxComputeGroupCountX),
+          1u,
+          (word_groups + omarchy::kMaxComputeGroupCountX - 1) /
+              omarchy::kMaxComputeGroupCountX);
+      return;
+    }
     if (!use_sub_q3 && (word4 || word2) && out.dtype() == bfloat16 &&
         params.lhs_offset % 8 == 0) {
       const auto& word_caps = encoder.device().capabilities();

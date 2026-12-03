@@ -27,14 +27,28 @@
 // (two uvec4 of x), a lane owns word l, l + 32, ...; per word dot = sum x_j q_j and
 // the x-sum are formed in f32 and the group's contribution is scale * dot + bias * sum.
 // There is no dense 2-bit qmv to match bit for bit, so this form is gated against fp64.
+//
+// -DBITS3 -DUSE_FP16: the 3-bit form (f16, group 64, transposed - the Muse
+// routed-expert layout). Codes are a contiguous little-endian bit stream, so
+// a lane step covers three words (96 bits = four 3-byte packs = 32 elements)
+// and decodes eight-element octs in the dense QMM_VEC_Q3_WORD shape: an fma
+// dot ladder, a sequential x sum, and the per-oct epilogue
+// accumulator += fma(scale, dot, sum * bias). K must be a multiple of 32.
 
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_shader_16bit_storage : require
+#if defined(BITS2) && defined(BITS3)
+#error "one of BITS2 or BITS3"
+#endif
+#ifdef USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define STORAGE_TYPE float16_t
+#define LOAD_VALUE(x) float(x)
+#define STORE_VALUE(f) STORAGE_TYPE(f)
+#else
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
-#extension GL_EXT_control_flow_attributes : require
-
 #define STORAGE_TYPE uint16_t
 #define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
 uint16_t bf16_store(float value) {
@@ -44,6 +58,9 @@ uint16_t bf16_store(float value) {
   }
   return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
+#define STORE_VALUE(f) bf16_store(f)
+#endif
+#extension GL_EXT_control_flow_attributes : require
 
 const uint SLOTS = 4u;
 layout(local_size_x = 128) in;
@@ -129,12 +146,83 @@ layout(push_constant) uniform Params {
   accumulator += fma(scale, dot, bias_term); \
 }
 
+#ifdef BITS3
+// Code e of a three-byte pack (eight codes, qmm_vec.comp q3_at).
+uint q3_at(uint e, uint c0, uint c1, uint c2) {
+  if (e == 0u) return c0 & 0x7u;
+  if (e == 1u) return (c0 >> 3) & 0x7u;
+  if (e == 2u) return ((c0 >> 6) & 0x3u) + ((c1 & 0x1u) << 2);
+  if (e == 3u) return (c1 >> 1) & 0x7u;
+  if (e == 4u) return (c1 >> 4) & 0x7u;
+  if (e == 5u) return ((c1 >> 7) & 0x1u) + ((c2 & 0x3u) << 1);
+  if (e == 6u) return (c2 >> 2) & 0x7u;
+  return (c2 >> 5) & 0x7u;
+}
+// Exact float(q) for a code below bit 20 (qmm_vec.comp W23_Q3).
+#define Q3_CODE(code) \
+  (uintBitsToFloat((code) + (150u << 23u)) - uintBitsToFloat(150u << 23u))
+// Eight x values for one oct (one uvec4 of the packed 16-bit view).
+#ifdef USE_FP16
+#define Q3_X8(xw) \
+  float x0 = float(unpackFloat2x16((xw).x).x); \
+  float x1 = float(unpackFloat2x16((xw).x).y); \
+  float x2 = float(unpackFloat2x16((xw).y).x); \
+  float x3 = float(unpackFloat2x16((xw).y).y); \
+  float x4 = float(unpackFloat2x16((xw).z).x); \
+  float x5 = float(unpackFloat2x16((xw).z).y); \
+  float x6 = float(unpackFloat2x16((xw).w).x); \
+  float x7 = float(unpackFloat2x16((xw).w).y);
+#else
+#define Q3_X8(xw) \
+  float x0 = uintBitsToFloat(((xw).x & 0xFFFFu) << 16u); \
+  float x1 = uintBitsToFloat((xw).x & 0xFFFF0000u); \
+  float x2 = uintBitsToFloat(((xw).y & 0xFFFFu) << 16u); \
+  float x3 = uintBitsToFloat((xw).y & 0xFFFF0000u); \
+  float x4 = uintBitsToFloat(((xw).z & 0xFFFFu) << 16u); \
+  float x5 = uintBitsToFloat((xw).z & 0xFFFF0000u); \
+  float x6 = uintBitsToFloat(((xw).w & 0xFFFFu) << 16u); \
+  float x7 = uintBitsToFloat((xw).w & 0xFFFF0000u);
+#endif
+// One oct of a three-byte pack (eight codes) and its eight x values,
+// then the group's contribution (blk8 counts eight-element blocks; an
+// oct never straddles a group when group_size is a multiple of 8).
+#define Q3_OCT(blk8, c0, c1, c2) { \
+  precise float dot = 0.0; \
+  precise float input_sum = 0.0; \
+  uvec4 xw_ = input_x.values[(x_row + (blk8) * 8u) / 8u]; \
+  Q3_X8(xw_) \
+  dot += fma(x7, Q3_CODE(q3_at(7u, c0, c1, c2)), \
+      fma(x6, Q3_CODE(q3_at(6u, c0, c1, c2)), \
+          fma(x5, Q3_CODE(q3_at(5u, c0, c1, c2)), \
+              fma(x4, Q3_CODE(q3_at(4u, c0, c1, c2)), \
+                  fma(x3, Q3_CODE(q3_at(3u, c0, c1, c2)), \
+                      fma(x2, Q3_CODE(q3_at(2u, c0, c1, c2)), \
+                          fma(x1, Q3_CODE(q3_at(1u, c0, c1, c2)), \
+                              x0 * Q3_CODE(q3_at(0u, c0, c1, c2))))))))); \
+  input_sum += x0; \
+  input_sum += x1; \
+  input_sum += x2; \
+  input_sum += x3; \
+  input_sum += x4; \
+  input_sum += x5; \
+  input_sum += x6; \
+  input_sum += x7; \
+  uint group_ = ((blk8) * 8u) / params.reduce_size; \
+  float scale_ = LOAD_VALUE(scales.values[s_base + group_]); \
+  float bias_ = LOAD_VALUE(biases.values[b_base + group_]); \
+  accumulator += fma(scale_, dot, input_sum * bias_); \
+}
+#endif
+
 void main() {
   uint slot = gl_LocalInvocationID.x / 32u;
   uint lane = gl_LocalInvocationID.x % 32u;
   uint k = params.matrix_k;
   uint n = params.matrix_n;
-#ifdef BITS2
+#ifdef BITS3
+  uint words_per_row = (k * 3u) / 32u;
+  uint groups_per_row = k / params.reduce_size;
+#elif defined(BITS2)
   uint words_per_row = k / 16u;
   uint words_per_group = params.reduce_size / 16u;
   uint groups_per_row = k / params.reduce_size;
@@ -156,7 +244,20 @@ void main() {
     uint w_base = params.rhs_offset + (rhs * n + column) * words_per_row;
     uint s_base = params.shape[2] + (rhs * n + column) * groups_per_row;
     uint b_base = params.shape[3] + (rhs * n + column) * groups_per_row;
-#ifdef BITS2
+#ifdef BITS3
+    // A lane step covers three words (12 bytes = four packs = 32
+    // elements); the row's packs tile byte-contiguously and packs three
+    // and four of each step straddle word boundaries.
+    for (uint o = lane; o < k / 32u; o += 32u) {
+      uint wa = input_w.values[w_base + o * 3u];
+      uint wb = input_w.values[w_base + o * 3u + 1u];
+      uint wc = input_w.values[w_base + o * 3u + 2u];
+      Q3_OCT(o * 4u, wa & 0xFFu, (wa >> 8u) & 0xFFu, (wa >> 16u) & 0xFFu)
+      Q3_OCT(o * 4u + 1u, wa >> 24u, wb & 0xFFu, (wb >> 8u) & 0xFFu)
+      Q3_OCT(o * 4u + 2u, (wb >> 16u) & 0xFFu, wb >> 24u, wc & 0xFFu)
+      Q3_OCT(o * 4u + 3u, (wc >> 8u) & 0xFFu, (wc >> 16u) & 0xFFu, wc >> 24u)
+    }
+#elif defined(BITS2)
     for (uint w = lane; w < words_per_row; w += 32u) {
       uint word_value = input_w.values[w_base + w];
       uvec4 xa = input_x.values[(x_row + w * 16u) / 8u];
@@ -210,6 +311,6 @@ void main() {
   }
   float total = subgroupAdd(accumulator);
   if (live && gl_SubgroupInvocationID == 0u) {
-    output_data.values[params.output_offset + index] = bf16_store(total);
+    output_data.values[params.output_offset + index] = STORE_VALUE(total);
   }
 }

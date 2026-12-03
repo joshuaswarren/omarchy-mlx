@@ -1725,6 +1725,11 @@ enum class ComputeKernel : uint16_t {
   // two accumulator chains). Requires R <= 64 and D <= 2304.
   // Appended before Count so earlier ComputeKernel ids stay stable.
   InklingMessageGatePreDownPairBF16,
+  // 3-bit form of the word-per-lane gather kernel (f16, group 64, the Muse
+  // routed-expert layout): a lane step covers three words (32 elements).
+  // Opt-in developer switch MLX_OMARCHY_GATHER_QMM_WORD3=1. Appended before
+  // Count so earlier ComputeKernel ids stay stable.
+  GatherQmmWord3F16,
   Count,
 };
 
