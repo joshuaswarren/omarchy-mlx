@@ -1681,6 +1681,19 @@ inline bool gather_qmm_fp4word_rows2_part(const std::string& device_name) {
   }
   return device_name.find("G13G") != std::string::npos;
 }
+// Zero-shmem 256-thread R4S8 WG-uniform gathered FP4 (nvfp4/mxfp4) matvec
+// (gather_qmm_fp4_w2.comp): replaces the 3 KiB shared-memory LUTs with
+// interleaved branchless FP4 unpack (h04/h15/h26/h37), single xa/xb unpack
+// across 4 rows, upfront uvec2 weight loads, and MIDSB scale hiding; 0-ULP
+// bit-exact to GatherQmmFpWordBF16. Measured +31%..+40% GB/s on Apple M5 Max
+// (G17C). Default on only on Apple G17C so G13G keeps GatherQmmFp4Word2BF16.
+// MLX_OMARCHY_GATHER_QMM_FP4_W2=1/0 overrides for tests and bisection. Pure.
+inline bool gather_qmm_fp4_w2_default_part(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_FP4_W2")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G17C") != std::string::npos;
+}
 // Direct 16x16x16 bf16 cooperative-matrix sorted-expert prefill routes
 // (gather_qmm_tile_fp_coopmat16_bf16.comp for nvfp4/mxfp4/mxfp8, default on only
 // on Apple G17C, M5 Max native-32 + fGeMM16x16x16; gather_qmm_tile_affine_coopmat16_bf16.comp
