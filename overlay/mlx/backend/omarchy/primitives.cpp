@@ -4508,9 +4508,9 @@ void dispatch_gather_qmm(
     // Word-per-lane kernel (shaders/gather_qmm_word.comp): bf16, 4-bit group 64 or
     // 2-bit group 64 or 128. One 32-lane slot per output element, scales and biases
     // addressed in 16-bit elements, x read as uvec4 (x element offset a multiple of
-    // 8). The 4-bit form runs the dense qmv's per-word arithmetic, so each output
-    // equals quantized_matmul on the selected expert's slice bit for bit; the 2-bit
-    // form has no dense twin and is gated against fp64. Both are on by default
+    // 8). The bf16 4-bit form runs the dense qmv's per-word arithmetic, so each output
+    // equals quantized_matmul on the selected expert's slice bit for bit; the f16 4-bit
+    // and 2-bit forms match within output rounding / fp64 bounds. Both are on by default
     // (MLX_OMARCHY_GATHER_QMM_WORD=0 and MLX_OMARCHY_GATHER_QMM_WORD2=0 turn them off).
     // On the M5 Max 3,072-position teacher-forced NLL A/Bs on Qwen3.5-35B-A3B sat inside
     // +-0.02 nats: 4-bit, decode step 74.64 to 54.91 ms
@@ -4544,6 +4544,90 @@ void dispatch_gather_qmm(
             VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0));
       params.shape[2] = static_cast<uint32_t>(scales_d.offset() / 2);
       params.shape[3] = static_cast<uint32_t>(biases_d->offset() / 2);
+      // Wave 2 Q4 uvec2 fast-only sweep (MLX_OMARCHY_GATHER_QMM_Q4_MODE:
+      // 0=R4S4 baseline, 1=R2S8W2, 2=R2S8W2_LUT, 3=R2S16W2, 4=R2S16W2_LUT).
+      const char* q4_mode_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_Q4_MODE");
+      const int q4_mode = (q4_mode_env != nullptr && q4_mode_env[0] >= '0' && q4_mode_env[0] <= '4')
+          ? (q4_mode_env[0] - '0')
+          : 2;
+      const bool q4_eligible = !word_stream && !word2 &&
+          (out.dtype() == bfloat16 || word4_f16) && q4_mode > 0 &&
+          (k % 512) == 0 && (n % 8) == 0 && (params.rhs_offset & 1u) == 0u;
+      if (q4_eligible) {
+        const bool want_s16 = (q4_mode == 3 || q4_mode == 4);
+        const bool want_lut = (q4_mode == 2 || q4_mode == 4);
+        const uint32_t req_wg = want_s16 ? 512u : 256u;
+        const bool wg_ok =
+            (word_caps.subgroup_size == 32u || word_caps.subgroup_size_32_admitted_max_wg >= req_wg) &&
+            word_caps.max_compute_work_group_invocations >= req_wg &&
+            word_caps.max_compute_work_group_size[0] >= req_wg &&
+            (!want_lut || word_caps.max_compute_shared_memory_size >= 2048u);
+        if (wg_ok) {
+          const uint64_t cols_per_wg = want_s16 ? 32u : 16u;
+          const uint64_t wg_per_batch = (static_cast<uint64_t>(n) + cols_per_wg - 1u) / cols_per_wg;
+          const uint32_t total_wgs = checked_u32(
+              static_cast<uint64_t>(index_count) * wg_per_batch, tag, out);
+          const bool is_f16 = (out.dtype() == float16);
+          const omarchy::ComputeKernel k_q4 = want_s16
+              ? (want_lut ? (is_f16 ? omarchy::ComputeKernel::GatherQmmQ4W2S16LutF16
+                                    : omarchy::ComputeKernel::GatherQmmQ4W2S16LutBF16)
+                          : (is_f16 ? omarchy::ComputeKernel::GatherQmmQ4W2S16F16
+                                    : omarchy::ComputeKernel::GatherQmmQ4W2S16BF16))
+              : (want_lut ? (is_f16 ? omarchy::ComputeKernel::GatherQmmQ4W2S8LutF16
+                                    : omarchy::ComputeKernel::GatherQmmQ4W2S8LutBF16)
+                          : (is_f16 ? omarchy::ComputeKernel::GatherQmmQ4W2S8F16
+                                    : omarchy::ComputeKernel::GatherQmmQ4W2S8BF16));
+          encoder.dispatch_compute(
+              k_q4,
+              direct_bindings,
+              params,
+              std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
+              1u,
+              (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+                  omarchy::kMaxComputeGroupCountX);
+          return;
+        }
+      }
+      // Wave 2 Q3 coalesced shmem sweep (MLX_OMARCHY_GATHER_QMM_Q3_MODE:
+      // 0=R4S4 baseline, 1=SW_ADD, 2=SW_LUT, 3=NOSW_LUT, 4=SW_H16).
+      const char* q3_mode_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_Q3_MODE");
+      const int q3_mode = (q3_mode_env != nullptr && q3_mode_env[0] >= '0' && q3_mode_env[0] <= '4')
+          ? (q3_mode_env[0] - '0')
+          : 2;
+      const bool q3_eligible = word_stream && bits == 3 && q3_mode > 0 &&
+          (group_size == 64 || group_size == 128) && (k % 1024) == 0 &&
+          (word_caps.subgroup_size == 32u || word_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+          word_caps.max_compute_work_group_invocations >= 256u &&
+          word_caps.max_compute_work_group_size[0] >= 256u &&
+          word_caps.max_compute_shared_memory_size >= 8704u;
+      if (q3_eligible) {
+        const uint64_t wg_per_batch = (static_cast<uint64_t>(n) + 15u) / 16u;
+        const uint32_t total_wgs = checked_u32(
+            static_cast<uint64_t>(index_count) * wg_per_batch, tag, out);
+        const bool is_f16 = (out.dtype() == float16);
+        omarchy::ComputeKernel k_q3;
+        if (q3_mode == 1) {
+          k_q3 = is_f16 ? omarchy::ComputeKernel::GatherQmmQ3SwAddF16
+                        : omarchy::ComputeKernel::GatherQmmQ3SwAddBF16;
+        } else if (q3_mode == 3) {
+          k_q3 = is_f16 ? omarchy::ComputeKernel::GatherQmmQ3NoSwLutF16
+                        : omarchy::ComputeKernel::GatherQmmQ3NoSwLutBF16;
+        } else if (q3_mode == 4 && is_f16) {
+          k_q3 = omarchy::ComputeKernel::GatherQmmQ3SwH16F16;
+        } else {
+          k_q3 = is_f16 ? omarchy::ComputeKernel::GatherQmmQ3SwLutF16
+                        : omarchy::ComputeKernel::GatherQmmQ3SwLutBF16;
+        }
+        encoder.dispatch_compute(
+            k_q3,
+            direct_bindings,
+            params,
+            std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
+            1u,
+            (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+                omarchy::kMaxComputeGroupCountX);
+        return;
+      }
       const uint64_t sg_per_batch = (static_cast<uint64_t>(n) + 3u) / 4u;
       const uint64_t total_sgs = static_cast<uint64_t>(index_count) * sg_per_batch;
       const uint32_t word_groups = checked_u32((total_sgs + 3u) / 4u, tag, out);

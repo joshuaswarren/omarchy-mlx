@@ -75,17 +75,19 @@ layout(push_constant) uniform Params {
   uint dims; uint shape[4]; uint in_strides[4]; uint out_strides[4];
 } params;
 
+#define FIELD_UNIT(shift) uintBitsToFloat((150u - (shift)) << 23u)
 #define Q4_NIB(p, shift) \
-  (uintBitsToFloat((((p) >> (shift)) & 0xfu) | 0x4B000000u) - 8388608.0)
+  (uintBitsToFloat(((p) & (0xfu << (shift))) + ((150u - (shift)) << 23u)) - \
+   FIELD_UNIT(shift))
 
 #define Q3_F(p, s) \
-  (uintBitsToFloat(((p) & (7u << (s))) | ((150u - (s)) << 23u)) - \
+  (uintBitsToFloat(((p) & (7u << (s))) + ((150u - (s)) << 23u)) - \
    uintBitsToFloat((150u - (s)) << 23u))
 #define Q3_F7(p) \
-  (uintBitsToFloat((((p) >> 21u) & 7u) | 0x4B000000u) - 8388608.0)
+  (uintBitsToFloat((((p) >> 21u) & 7u) + 0x4B000000u) - 8388608.0)
 
 #define Q2_F(p, s) \
-  (uintBitsToFloat(((p) & (3u << (s))) | ((150u - (s)) << 23u)) - \
+  (uintBitsToFloat(((p) & (3u << (s))) + ((150u - (s)) << 23u)) - \
    uintBitsToFloat((150u - (s)) << 23u))
 
 #define Q3_OCT_DOT(p, x0, x1, x2, x3, x4, x5, x6, x7) \

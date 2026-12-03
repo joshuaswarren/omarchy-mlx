@@ -1,0 +1,209 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fast-only coalesced uvec2 4-bit group-64 gathered affine matvec
+// (decode shape m == 1, transposed weights, K % 512 == 0, N % 8 == 0,
+// even rhs_offset, lhs_offset % 8 == 0).
+//
+// Every workgroup owns (SUBGROUPS * 2) consecutive output rows of ONE
+// (batch, expert) pair so lhs/rhs are workgroup-uniform and all subgroups
+// share the same activation x in L1. Uses 64-bit coalesced uvec2 weight
+// loads, incremental pointers (zero multiplies in K-loop), MIDSB latency
+// hiding, and exact dense qmv left-associative summation order (0-ULP
+// bit-identical to dense quantized_matmul for bf16).
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifdef USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define STORAGE_TYPE float16_t
+#define LOAD_VALUE(x) float(x)
+#define STORE_VALUE(f) float16_t(f)
+#define UNPACK_X4(lo, hi, x0, x1, x2, x3) \
+  vec2 _p0 = unpackHalf2x16(lo); \
+  vec2 _p1 = unpackHalf2x16(hi); \
+  float x0 = _p0.x; float x1 = _p0.y; \
+  float x2 = _p1.x; float x3 = _p1.y;
+#else
+#define STORAGE_TYPE uint16_t
+#define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
+#define STORE_VALUE(f) bf16_store(f)
+#define UNPACK_X4(lo, hi, x0, x1, x2, x3) \
+  float x0 = uintBitsToFloat(((lo) & 0xFFFFu) << 16u); \
+  float x1 = uintBitsToFloat((lo) & 0xFFFF0000u); \
+  float x2 = uintBitsToFloat(((hi) & 0xFFFFu) << 16u); \
+  float x3 = uintBitsToFloat((hi) & 0xFFFF0000u);
+#endif
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+#ifndef SUBGROUPS
+#define SUBGROUPS 8u
+#endif
+const uint ROWS_PER_SG = 2u;
+const uint COLS_PER_WG = uint(SUBGROUPS) * ROWS_PER_SG;
+layout(local_size_x = SUBGROUPS * 32) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX { uvec4 values[]; } input_x;
+layout(set = 0, binding = 1, std430) readonly buffer Scales { STORAGE_TYPE values[]; } scales;
+layout(set = 0, binding = 2, std430) readonly buffer InputW { uvec2 values[]; } input_w;
+layout(set = 0, binding = 3, std430) writeonly buffer Output { STORAGE_TYPE values[]; } output_data;
+layout(set = 0, binding = 4, std430) readonly buffer Biases { STORAGE_TYPE values[]; } biases;
+layout(set = 0, binding = 5, std430) readonly buffer LhsIndex { uint values[]; } lhs_index;
+layout(set = 0, binding = 6, std430) readonly buffer RhsIndex { uint values[]; } rhs_index;
+
+layout(push_constant) uniform Params {
+  uint count; uint operation; uint lhs_size; uint rhs_size; uint reduce_size; uint output_size;
+  uint lhs_offset; uint rhs_offset; uint output_offset; uint aux_size; uint aux_offset;
+  uint matrix_m; uint matrix_n; uint matrix_k; uint flags; float alpha; float beta;
+  uint dims; uint shape[4]; uint in_strides[4]; uint out_strides[4];
+} params;
+
+#ifdef USE_LUT
+shared vec2 s_q4[256];
+#define Q4_QUAD_ACC(p, x0, x1, x2, x3, dst) { \
+  uint _pv = (p); \
+  vec2 _q01 = s_q4[_pv & 0xFFu]; \
+  vec2 _q23 = s_q4[(_pv >> 8u) & 0xFFu]; \
+  dst += fma((x3), _q23.y, fma((x2), _q23.x, fma((x1), _q01.y, (x0) * _q01.x))); \
+}
+#else
+#define FIELD_UNIT(shift) uintBitsToFloat((150u - (shift)) << 23u)
+#define Q4_NIB(p, shift) \
+  (uintBitsToFloat(((p) & (0xfu << (shift))) + ((150u - (shift)) << 23u)) - \
+   FIELD_UNIT(shift))
+#define Q4_QUAD_ACC(p, x0, x1, x2, x3, dst) { \
+  uint _pv = (p); \
+  dst += fma((x3), Q4_NIB(_pv, 12u), \
+      fma((x2), Q4_NIB(_pv, 8u), \
+          fma((x1), Q4_NIB(_pv, 4u), \
+              (x0) * Q4_NIB(_pv, 0u)))); \
+}
+#endif
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg_in_wg = tid >> 5u;
+  uint lane = tid & 31u;
+  uint k = params.matrix_k;
+  uint n = params.matrix_n;
+  uint index_count = params.shape[0];
+  uint wg_per_batch = (n + COLS_PER_WG - 1u) / COLS_PER_WG;
+  uint total_wgs = index_count * wg_per_batch;
+  uint wg_idx = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
+  if (wg_idx >= total_wgs) {
+    return;
+  }
+
+#ifdef USE_LUT
+  if (tid < 256u) {
+    s_q4[tid] = vec2(float(tid & 0xFu), float(tid >> 4u));
+  }
+  barrier();
+#endif
+
+  uint batch = wg_idx / wg_per_batch;
+  uint wg_col = (wg_idx - batch * wg_per_batch) * COLS_PER_WG;
+  uint col0 = wg_col + sg_in_wg * ROWS_PER_SG;
+  bool valid0 = col0 < n;
+  bool valid1 = (col0 + 1u) < n;
+  uint c0 = min(col0, n - 1u);
+  uint c1 = min(col0 + 1u, n - 1u);
+
+  uint lhs = lhs_index.values[params.in_strides[0] + batch];
+  uint rhs = rhs_index.values[params.out_strides[0] + batch];
+
+  uint pairs_per_row = k >> 4u;
+  uint groups_per_row = k >> 6u;
+  uint w_base_pair = params.rhs_offset >> 1u;
+  uint row0 = rhs * n + c0;
+  uint row1 = rhs * n + c1;
+  uint wp0 = w_base_pair + row0 * pairs_per_row + lane;
+  uint wp1 = w_base_pair + row1 * pairs_per_row + lane;
+  uint g0 = lane >> 2u;
+  uint sp0 = params.shape[2] + row0 * groups_per_row + g0;
+  uint sp1 = params.shape[2] + row1 * groups_per_row + g0;
+  uint sb_delta = params.shape[3] - params.shape[2];
+  uint xp = ((params.lhs_offset + lhs * k) >> 3u) + (lane << 1u);
+  uint iters = pairs_per_row >> 5u;
+
+  precise float acc0 = 0.0;
+  precise float acc1 = 0.0;
+
+  for (uint wi = 0u; wi < iters; ++wi) {
+    uvec2 wv0 = input_w.values[wp0];
+    uvec2 wv1 = input_w.values[wp1];
+    wp0 += 32u;
+    wp1 += 32u;
+
+    uvec4 xa = input_x.values[xp];
+    uvec4 xb = input_x.values[xp + 1u];
+    xp += 64u;
+
+    precise float input_sum = 0.0;
+    precise float dot0 = 0.0;
+    precise float dot1 = 0.0;
+
+    {
+      UNPACK_X4(xa.x, xa.y, x0, x1, x2, x3)
+      input_sum += ((x0 + x1) + x2) + x3;
+      Q4_QUAD_ACC(wv0.x, x0, x1, x2, x3, dot0)
+      Q4_QUAD_ACC(wv1.x, x0, x1, x2, x3, dot1)
+    }
+    {
+      UNPACK_X4(xa.z, xa.w, x0, x1, x2, x3)
+      input_sum += ((x0 + x1) + x2) + x3;
+      Q4_QUAD_ACC(wv0.x >> 16u, x0, x1, x2, x3, dot0)
+      Q4_QUAD_ACC(wv1.x >> 16u, x0, x1, x2, x3, dot1)
+    }
+
+    // MIDSB: issue scale/bias loads before xb FMAs to hide latency
+    float sc0 = LOAD_VALUE(scales.values[sp0]);
+    float bi0 = LOAD_VALUE(biases.values[sp0 + sb_delta]);
+    float sc1 = LOAD_VALUE(scales.values[sp1]);
+    float bi1 = LOAD_VALUE(biases.values[sp1 + sb_delta]);
+    sp0 += 8u;
+    sp1 += 8u;
+
+    {
+      UNPACK_X4(xb.x, xb.y, x0, x1, x2, x3)
+      input_sum += ((x0 + x1) + x2) + x3;
+      Q4_QUAD_ACC(wv0.y, x0, x1, x2, x3, dot0)
+      Q4_QUAD_ACC(wv1.y, x0, x1, x2, x3, dot1)
+    }
+    {
+      UNPACK_X4(xb.z, xb.w, x0, x1, x2, x3)
+      input_sum += ((x0 + x1) + x2) + x3;
+      Q4_QUAD_ACC(wv0.y >> 16u, x0, x1, x2, x3, dot0)
+      Q4_QUAD_ACC(wv1.y >> 16u, x0, x1, x2, x3, dot1)
+    }
+
+    precise float bt0 = input_sum * bi0;
+    precise float bt1 = input_sum * bi1;
+    acc0 += fma(sc0, dot0, bt0);
+    acc1 += fma(sc1, dot1, bt1);
+  }
+
+  float t0 = subgroupAdd(acc0);
+  float t1 = subgroupAdd(acc1);
+  if (lane == 0u) {
+    uint out_idx = params.output_offset + batch * n + col0;
+    if (valid0) {
+      output_data.values[out_idx] = STORE_VALUE(t0);
+    }
+    if (valid1) {
+      output_data.values[out_idx + 1u] = STORE_VALUE(t1);
+    }
+  }
+}

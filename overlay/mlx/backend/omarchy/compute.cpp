@@ -830,9 +830,24 @@
 #include "qmm_vec6_c1r8_bf16.h"
 #include "gather_qmm_word_bf16.h"
 #include "gather_qmm_word_f16.h"
+#include "gather_qmm_q4_w2_s8_bf16.h"
+#include "gather_qmm_q4_w2_s8_f16.h"
+#include "gather_qmm_q4_w2_s8_lut_bf16.h"
+#include "gather_qmm_q4_w2_s8_lut_f16.h"
+#include "gather_qmm_q4_w2_s16_bf16.h"
+#include "gather_qmm_q4_w2_s16_f16.h"
+#include "gather_qmm_q4_w2_s16_lut_bf16.h"
+#include "gather_qmm_q4_w2_s16_lut_f16.h"
 #include "gather_qmm_word2_bf16.h"
 #include "gather_qmm_word_q3_bf16.h"
 #include "gather_qmm_word_q3_f16.h"
+#include "gather_qmm_q3_sw_add_bf16.h"
+#include "gather_qmm_q3_sw_add_f16.h"
+#include "gather_qmm_q3_sw_lut_bf16.h"
+#include "gather_qmm_q3_sw_lut_f16.h"
+#include "gather_qmm_q3_nosw_lut_bf16.h"
+#include "gather_qmm_q3_nosw_lut_f16.h"
+#include "gather_qmm_q3_sw_h16_f16.h"
 #include "gather_qmm_word_q5_bf16.h"
 #include "gather_qmm_word_q5_f16.h"
 #include "fft_f32.h"
@@ -2998,6 +3013,36 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_word_bf16, gather_qmm_word_bf16_size};
     case ComputeKernel::GatherQmmWordF16:
       return {gather_qmm_word_f16, gather_qmm_word_f16_size};
+    case ComputeKernel::GatherQmmQ4W2S8BF16:
+      return {gather_qmm_q4_w2_s8_bf16, gather_qmm_q4_w2_s8_bf16_size};
+    case ComputeKernel::GatherQmmQ4W2S8F16:
+      return {gather_qmm_q4_w2_s8_f16, gather_qmm_q4_w2_s8_f16_size};
+    case ComputeKernel::GatherQmmQ4W2S8LutBF16:
+      return {gather_qmm_q4_w2_s8_lut_bf16, gather_qmm_q4_w2_s8_lut_bf16_size};
+    case ComputeKernel::GatherQmmQ4W2S8LutF16:
+      return {gather_qmm_q4_w2_s8_lut_f16, gather_qmm_q4_w2_s8_lut_f16_size};
+    case ComputeKernel::GatherQmmQ4W2S16BF16:
+      return {gather_qmm_q4_w2_s16_bf16, gather_qmm_q4_w2_s16_bf16_size};
+    case ComputeKernel::GatherQmmQ4W2S16F16:
+      return {gather_qmm_q4_w2_s16_f16, gather_qmm_q4_w2_s16_f16_size};
+    case ComputeKernel::GatherQmmQ4W2S16LutBF16:
+      return {gather_qmm_q4_w2_s16_lut_bf16, gather_qmm_q4_w2_s16_lut_bf16_size};
+    case ComputeKernel::GatherQmmQ4W2S16LutF16:
+      return {gather_qmm_q4_w2_s16_lut_f16, gather_qmm_q4_w2_s16_lut_f16_size};
+    case ComputeKernel::GatherQmmQ3SwAddBF16:
+      return {gather_qmm_q3_sw_add_bf16, gather_qmm_q3_sw_add_bf16_size};
+    case ComputeKernel::GatherQmmQ3SwAddF16:
+      return {gather_qmm_q3_sw_add_f16, gather_qmm_q3_sw_add_f16_size};
+    case ComputeKernel::GatherQmmQ3SwLutBF16:
+      return {gather_qmm_q3_sw_lut_bf16, gather_qmm_q3_sw_lut_bf16_size};
+    case ComputeKernel::GatherQmmQ3SwLutF16:
+      return {gather_qmm_q3_sw_lut_f16, gather_qmm_q3_sw_lut_f16_size};
+    case ComputeKernel::GatherQmmQ3NoSwLutBF16:
+      return {gather_qmm_q3_nosw_lut_bf16, gather_qmm_q3_nosw_lut_bf16_size};
+    case ComputeKernel::GatherQmmQ3NoSwLutF16:
+      return {gather_qmm_q3_nosw_lut_f16, gather_qmm_q3_nosw_lut_f16_size};
+    case ComputeKernel::GatherQmmQ3SwH16F16:
+      return {gather_qmm_q3_sw_h16_f16, gather_qmm_q3_sw_h16_f16_size};
     case ComputeKernel::ArgReduceChunkF32:
       return {argreduce_chunk_f32, argreduce_chunk_f32_size};
     case ComputeKernel::ArgReduceChunkF16:
@@ -3650,6 +3695,17 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::InklingRmsNormCastSg32BF16:
     case ComputeKernel::MatmulVecWideBF16:
     case ComputeKernel::MatmulSplitKF32:
+    case ComputeKernel::GatherQmmQ4W2S8BF16:
+    case ComputeKernel::GatherQmmQ4W2S8F16:
+    case ComputeKernel::GatherQmmQ4W2S8LutBF16:
+    case ComputeKernel::GatherQmmQ4W2S8LutF16:
+    case ComputeKernel::GatherQmmQ3SwAddBF16:
+    case ComputeKernel::GatherQmmQ3SwAddF16:
+    case ComputeKernel::GatherQmmQ3SwLutBF16:
+    case ComputeKernel::GatherQmmQ3SwLutF16:
+    case ComputeKernel::GatherQmmQ3NoSwLutBF16:
+    case ComputeKernel::GatherQmmQ3NoSwLutF16:
+    case ComputeKernel::GatherQmmQ3SwH16F16:
       return 256u;
 
     // 320-lane workgroups (SLOTS_PER_GROUP=10).
@@ -3687,6 +3743,10 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeOnlineSg16BF16Hd256:
     case ComputeKernel::SdpaDecodeOnlineOutgateSg16BF16Hd256:
     case ComputeKernel::InklingMessageGatePostNormSg32BF16:
+    case ComputeKernel::GatherQmmQ4W2S16BF16:
+    case ComputeKernel::GatherQmmQ4W2S16F16:
+    case ComputeKernel::GatherQmmQ4W2S16LutBF16:
+    case ComputeKernel::GatherQmmQ4W2S16LutF16:
       return 512u;
 
     // 1024-lane workgroups (SLOTS_PER_GROUP=32).
