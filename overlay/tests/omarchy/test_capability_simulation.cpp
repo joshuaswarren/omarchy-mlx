@@ -2634,3 +2634,52 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
             << " smem=" << c.max_compute_shared_memory_size << " -> "
             << (pair_ok ? "pair" : (token_ok ? "token" : "row")) << "\n";
 }
+
+// BEY-05 (Main 2026-12-02): the G13C lm_head probe cells need env force-on
+// for the ResNormVec4 R2S16/R2S32 routes that the device tables exclude on
+// G13C. The in-body overrides (the D4096_MIDSB pattern) must win over the
+// device tables in both directions and restore cleanly via EnvScope.
+TEST_CASE("BEY-05 G13C resnorm env force-on overrides") {
+  using namespace omarchy;
+  const std::string g13c = "Apple M1 Max (G13C C0)";
+  const std::string g14c = "Apple M2 Max (G14C B1)";
+
+  EnvScope vec4("MLX_OMARCHY_RESNORM_VEC4");
+  EnvScope r2s32("MLX_OMARCHY_RESNORM_R2S32");
+
+  // Unset: the device tables rule - 2048 off on G13C; the 4096 carve-outs on,
+  // and R2S32W2 stays G14C-only (2048 and 4096 alike).
+  unsetenv("MLX_OMARCHY_RESNORM_VEC4");
+  unsetenv("MLX_OMARCHY_RESNORM_R2S32");
+  CHECK(!qmm_resnorm_vec4_default(g13c));
+  CHECK(!qmm_resnorm_r2s32_default(g13c, 2048u));
+  // The pre-existing G13C@4096 default-on carve-outs stay on under unset
+  // env (R2S32W2 and Vec4 at the 4096 width); only 2048 is off on G13C.
+  CHECK(qmm_resnorm_r2s32_default(g13c, 4096u));
+  CHECK(qmm_resnorm_vec4_default(g13c, 4096u));
+  CHECK(qmm_resnorm_r2s32_default(g14c, 2048u));
+
+  // =0 force-disables everywhere, winning over the device tables - both
+  // overload shapes, including the two-arg vec4 route at the G13C 4096
+  // width that the device-table path would otherwise allow.
+  setenv("MLX_OMARCHY_RESNORM_VEC4", "0", 1);
+  setenv("MLX_OMARCHY_RESNORM_R2S32", "0", 1);
+  CHECK(!qmm_resnorm_vec4_default(g14c));
+  CHECK(!qmm_resnorm_r2s32_default(g14c, 2048u));
+  CHECK(!qmm_resnorm_r2s32_default(g13c, 2048u));
+  // =0 also kills the pre-existing G13C@4096 default-on carve-outs.
+  CHECK(!qmm_resnorm_vec4_default(g13c, 4096u));
+
+  // =1 force-enables on any device: the BEY-05 G13C lm_head probe cells
+  // (Vec4 alone, and R2S32W2 at the 2048 lm_head width with or without
+  // Vec4 paired).
+  setenv("MLX_OMARCHY_RESNORM_VEC4", "1", 1);
+  unsetenv("MLX_OMARCHY_RESNORM_R2S32");
+  CHECK(qmm_resnorm_vec4_default(g13c));
+  unsetenv("MLX_OMARCHY_RESNORM_VEC4");
+  setenv("MLX_OMARCHY_RESNORM_R2S32", "1", 1);
+  CHECK(qmm_resnorm_r2s32_default(g13c, 2048u));
+  CHECK(qmm_resnorm_r2s32_default(g13c, 4096u));
+  setenv("MLX_OMARCHY_RESNORM_VEC4", "1", 1);
+  CHECK(qmm_resnorm_r2s32_default(g13c, 2048u));
+}

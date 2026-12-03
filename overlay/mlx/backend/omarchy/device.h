@@ -993,8 +993,12 @@ inline bool qmm_word_r2s4_default(const std::string& device_name) {
 // RMSNorm barriers, bit-identical to fast_norm_apple.comp for 2048 and 4096).
 // Default on G14C, G13G and G16G (R2S32 stays G14C-only; G13G keeps R2S16W2, which
 // wins +0.30% on 4B and stacks in +8.19%/+8.23% 5/5 ABBA on 2B);
-// MLX_OMARCHY_RESNORM_VEC4=0 disables.
+// MLX_OMARCHY_RESNORM_VEC4=0 disables; =1 opts any device (e.g. G13C for the
+// BEY-05 lm_head probe) into the coalesced uvec4 ResNorm route.
 inline bool qmm_resnorm_vec4_default(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_VEC4")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G16G") != std::string::npos;
@@ -1011,6 +1015,9 @@ inline bool qmm_resnorm_vec4_default(const std::string& device_name) {
 inline bool qmm_resnorm_vec4_default(
     const std::string& device_name,
     uint32_t row_length) {
+  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_VEC4")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
   if (device_name.find("G14C") != std::string::npos) {
     return row_length == 2048u || row_length == 4096u;
   }
@@ -1022,8 +1029,12 @@ inline bool qmm_resnorm_vec4_default(
 // (QmmVecQ4ResNormVec4BF16R2S32W2). Cuts N=2048 from 64 WGs (2 waves on 38
 // cores) to 32 WGs (1 wave) and halves ticket.done atomic contention again.
 // Default on G14C; MLX_OMARCHY_RESNORM_R2S32=0 restores R2S16W2,
-// MLX_OMARCHY_RESNORM_VEC4=0 disables Vec4. Pure.
+// MLX_OMARCHY_RESNORM_VEC4=0 disables Vec4. =1 opts any device (the BEY-05
+// G13C@2048 lm_head probe) into R2S32W2. Pure.
 inline bool qmm_resnorm_r2s32_default(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_R2S32")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
   return device_name.find("G14C") != std::string::npos;
 }
 
@@ -1033,6 +1044,9 @@ inline bool qmm_resnorm_r2s32_default(const std::string& device_name) {
 inline bool qmm_resnorm_r2s32_default(
     const std::string& device_name,
     uint32_t row_length) {
+  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_R2S32")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
   if (device_name.find("G14C") != std::string::npos) {
     return row_length == 2048u || row_length == 4096u;
   }
