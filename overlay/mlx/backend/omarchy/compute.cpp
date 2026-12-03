@@ -775,6 +775,7 @@
 #include "gather_qmm_fp_word_f16.h"
 #include "gather_qmm_fp_word_bf16.h"
 #include "gather_qmm_fp4_word_bf16.h"
+#include "gather_qmm_fp4_word2_bf16.h"
 #include "depth_attention_f32.h"
 #include "inkling_short_conv_bf16.h"
 #include "inkling_message_gate_pre_bf16.h"
@@ -2858,6 +2859,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_fp_word_bf16, gather_qmm_fp_word_bf16_size};
     case ComputeKernel::GatherQmmFp4WordBF16:
       return {gather_qmm_fp4_word_bf16, gather_qmm_fp4_word_bf16_size};
+    case ComputeKernel::GatherQmmFp4Word2BF16:
+      return {gather_qmm_fp4_word2_bf16, gather_qmm_fp4_word2_bf16_size};
     case ComputeKernel::DepthAttentionF32:
       return {depth_attention_f32, depth_attention_f32_size};
     case ComputeKernel::InklingShortConvBF16:
@@ -3519,6 +3522,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmFpWordF16:
     case ComputeKernel::GatherQmmFpWordBF16:
     case ComputeKernel::GatherQmmFp4WordBF16:
+    case ComputeKernel::GatherQmmFp4Word2BF16:
     case ComputeKernel::GatherQmmTileFpCoopmat16BF16:
     case ComputeKernel::GatherQmmTileAffineCoopmat16BF16:
     case ComputeKernel::GatherQmmTileFpCoopmat16F16:

@@ -1665,6 +1665,22 @@ inline bool gather_qmm_q3_fast_default_part(const std::string& device_name) {
   }
   return device_name.find("G17C") != std::string::npos;
 }
+// 2-rows-per-subgroup GatherQmmFp4WordBF16 decode variant
+// (gather_qmm_fp4_word.comp -DROWS_PER_SG=2): doubles subgroup count,
+// halves per-subgroup row state. Same-wheel env-pinned A/B on Apple M1
+// (G13G, E=8 N=2304 K=2304 nvfp4 gather_qmm, bit-identical output):
+// ~397us vs ~404us for ROWS_PER_SG=4, ~1.7% faster — the kernel is
+// inner-loop latency-bound, so more subgroups hide dependent-load
+// latency (ROWS_PER_SG=8 measured ~4% slower). Unmeasured elsewhere, so
+// default-on only on Apple G13G.
+// MLX_OMARCHY_GATHER_QMM_FP4_ROWS2=1/0 overrides for tests and bisection.
+// Pure.
+inline bool gather_qmm_fp4word_rows2_part(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_FP4_ROWS2")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G13G") != std::string::npos;
+}
 // Direct 16x16x16 bf16 cooperative-matrix sorted-expert prefill routes
 // (gather_qmm_tile_fp_coopmat16_bf16.comp for nvfp4/mxfp4/mxfp8, default on only
 // on Apple G17C, M5 Max native-32 + fGeMM16x16x16; gather_qmm_tile_affine_coopmat16_bf16.comp

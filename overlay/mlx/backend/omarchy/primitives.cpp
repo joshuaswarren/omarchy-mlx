@@ -4948,12 +4948,18 @@ void dispatch_gather_qmm(
           fp_hw.max_compute_shared_memory_size >=
               kGatherQmmFp4LutSharedBytes);
     }
+    const bool use_fp4_rows2 =
+        use_fp4_lut &&
+        omarchy::gather_qmm_fp4word_rows2_part(fp_caps.device_name);
     const omarchy::ComputeKernel fp_word_kernel =
         out.dtype() == float32   ? omarchy::ComputeKernel::GatherQmmFpWordF32
         : out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmFpWordF16
+        : use_fp4_rows2          ? omarchy::ComputeKernel::GatherQmmFp4Word2BF16
         : use_fp4_lut            ? omarchy::ComputeKernel::GatherQmmFp4WordBF16
                                  : omarchy::ComputeKernel::GatherQmmFpWordBF16;
-    const uint64_t sg_per_batch = (static_cast<uint64_t>(n) + 3u) / 4u;
+    const uint64_t rows_per_sg = use_fp4_rows2 ? 2u : 4u;
+    const uint64_t sg_per_batch =
+        (static_cast<uint64_t>(n) + rows_per_sg - 1u) / rows_per_sg;
     const uint64_t total_sgs = static_cast<uint64_t>(index_count) * sg_per_batch;
     const uint64_t total_wgs64 = (total_sgs + 3u) / 4u;
     const uint32_t total_wgs = checked_u32(total_wgs64, tag, out);
