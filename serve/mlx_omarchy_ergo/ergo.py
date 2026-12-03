@@ -26,6 +26,12 @@ def _max_binding_bytes() -> int:
     raw = os.environ.get("MLX_ERGO_MAX_BINDING_BYTES")
     if raw and raw.strip().isdigit() and int(raw.strip()) > 0:
         return int(raw.strip())
+    # Only Vulkan (Honeykrisp/Borealis) has the 2 GiB - 1 maxStorageBufferRange binding cap;
+    # Metal and CUDA bind multi-GiB weight buffers natively without chunking overhead.
+    if hasattr(mx, "metal") and mx.metal.is_available():
+        return 1 << 62
+    if hasattr(mx, "cuda") and mx.cuda.is_available():
+        return 1 << 62
     return _MAX_GPU_BINDING_BYTES
 
 
@@ -77,6 +83,138 @@ class _ChunkedLinear(nn.Module):
     def __call__(self, x: mx.array) -> mx.array:
         xb = x.astype(self.dtype)
         return mx.concatenate([xb @ s.T for s in self.slices], axis=-1)
+
+
+def _switch_input_dtype(smlp: nn.Module, fallback: Optional[mx.Dtype] = None) -> Optional[mx.Dtype]:
+    """Match activation dtype to floating scales (e.g. float16 for Q3 g64 subgroup kernels)."""
+    fc1 = getattr(smlp, "fc1", None)
+    if fc1 is not None and "scales" in fc1:
+        sd = fc1["scales"].dtype
+        if mx.issubdtype(sd, mx.floating):
+            return sd
+    return fallback
+
+
+def _switch_mlp_exceeds(smlp: SwitchMLP, max_bytes: int) -> bool:
+    return smlp.fc1.weight.nbytes > max_bytes or smlp.fc2.weight.nbytes > max_bytes
+
+
+class _SwitchLinearBank(nn.Module):
+    """Detached expert slice of a SwitchLinear or QuantizedSwitchLinear keeping buffers <= max_bytes."""
+
+    def __init__(self, src: nn.Module, lo: int, hi: int):
+        super().__init__()
+        self.weight = _detach_slice(src["weight"], lo, hi)
+        self.is_quantized = "scales" in src
+        if self.is_quantized:
+            self.scales = _detach_slice(src["scales"], lo, hi)
+            self.biases = _detach_slice(src["biases"], lo, hi) if src.get("biases") is not None else None
+            gs = getattr(src, "global_scale", None)
+            self.global_scale = _detach_slice(gs, lo, hi) if gs is not None and gs.ndim >= 1 and gs.shape[0] == src["weight"].shape[0] else gs
+            self.group_size = src.group_size
+            self.bits = src.bits
+            self.mode = src.mode
+        if "bias" in src:
+            self.bias = _detach_slice(src["bias"], lo, hi)
+
+    def __call__(self, x: mx.array, indices: mx.array, sorted_indices: bool = False) -> mx.array:
+        if self.is_quantized:
+            kwargs = dict(
+                rhs_indices=indices,
+                transpose=True,
+                group_size=self.group_size,
+                bits=self.bits,
+                mode=self.mode,
+                sorted_indices=sorted_indices,
+            )
+            if self.global_scale is not None:
+                kwargs["global_scale"] = self.global_scale
+            out = mx.gather_qmm(x, self.weight, self.scales, self.biases, **kwargs)
+        else:
+            out = mx.gather_mm(
+                x,
+                self.weight.swapaxes(-1, -2),
+                rhs_indices=indices,
+                sorted_indices=sorted_indices,
+            )
+        if "bias" in self:
+            out = out + mx.expand_dims(self["bias"][indices], -2)
+        return out
+
+
+class _ChunkedSwitchMLP(nn.Module):
+    """Expert-banked SwitchMLP keeping every expert weight buffer <= max_bytes (for >2 GiB MoE on Vulkan)."""
+
+    def __init__(self, smlp: SwitchMLP, max_bytes: int):
+        super().__init__()
+        num_experts = smlp.fc1.weight.shape[0]
+        per_exp = max(1, max(smlp.fc1.weight.nbytes, smlp.fc2.weight.nbytes) // num_experts)
+        # Target <= (max_bytes + 1) // 2 per bank (1 GiB at 2 GiB - 1 cap -> 2 banks for Q2, 4 for Q3/Q4/MXFP4).
+        chunk = max(1, min(num_experts, ((max_bytes + 1) // 2) // per_exp))
+        if chunk * per_exp > max_bytes:
+            chunk = max(1, max_bytes // per_exp)
+        self.chunk_experts = chunk
+        self.activation = smlp.activation
+        self.input_dtype = _switch_input_dtype(smlp, None)
+        self.fc1_banks = [_SwitchLinearBank(smlp.fc1, lo, min(lo + chunk, num_experts))
+                          for lo in range(0, num_experts, chunk)]
+        self.fc2_banks = [_SwitchLinearBank(smlp.fc2, lo, min(lo + chunk, num_experts))
+                          for lo in range(0, num_experts, chunk)]
+        mx.eval(*[b.parameters() for b in self.fc1_banks], *[b.parameters() for b in self.fc2_banks])
+
+    def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
+        if self.input_dtype is not None and x.dtype != self.input_dtype:
+            x = x.astype(self.input_dtype)
+        indices = mx.stop_gradient(indices)
+        d = x.shape[-1]
+        if indices.size == 0:
+            return mx.zeros((*indices.shape, d), dtype=x.dtype)
+        k = indices.shape[-1]
+        c = self.chunk_experts
+
+        # Single-token decode fast path: dispatch only hit banks with exact active experts (m=1 -> gather_qmm_sub).
+        if x.size == d and indices.size < 64:
+            mx.eval(indices)
+            flat = indices.reshape(-1).tolist()
+            buckets: Dict[int, List[tuple]] = {}
+            for slot, e in enumerate(flat):
+                b = e // c
+                buckets.setdefault(b, []).append((slot, e - b * c))
+            x_in = x.reshape(1, 1, d)
+            ys = []
+            slots: List[int] = []
+            for b, pairs in buckets.items():
+                loc = mx.array([p[1] for p in pairs], dtype=mx.uint32)
+                h = self.activation(self.fc1_banks[b](x_in, loc, sorted_indices=False))
+                ys.append(self.fc2_banks[b](h, loc, sorted_indices=False))
+                slots.extend(p[0] for p in pairs)
+            if len(ys) == 1:
+                return ys[0].reshape(*indices.shape, d)
+            cat = mx.concatenate(ys, axis=0)
+            inv = [0] * k
+            for pos, slot in enumerate(slots):
+                inv[slot] = pos
+            return mx.take(cat, mx.array(inv, dtype=mx.uint32), axis=0).reshape(*indices.shape, d)
+
+        # Multi-token / prefill path: sort by expert once so each bank is a contiguous sorted slice.
+        x_flat = mx.expand_dims(x, (-2, -3)).flatten(0, -3)
+        idx_flat = indices.flatten()
+        order = mx.argsort(idx_flat)
+        inv_order = mx.argsort(order)
+        idx_sorted = idx_flat[order]
+        x_sorted = x_flat[order // k]
+        mx.eval(idx_sorted)
+        n_banks = len(self.fc1_banks)
+        edges = np.searchsorted(np.array(idx_sorted), [b * c for b in range(n_banks + 1)])
+        ys = []
+        for b in range(n_banks):
+            s0, s1 = int(edges[b]), int(edges[b + 1])
+            if s0 == s1:
+                continue
+            loc = (idx_sorted[s0:s1] - (b * c)).astype(mx.uint32)
+            h = self.activation(self.fc1_banks[b](x_sorted[s0:s1], loc, sorted_indices=True))
+            ys.append(self.fc2_banks[b](h, loc, sorted_indices=True))
+        return mx.concatenate(ys, axis=0)[inv_order].reshape(*indices.shape, d)
 
 
 @dataclass
@@ -231,7 +369,12 @@ class MoE(nn.Module):
         if self.sharding_group is not None:
             x = sum_gradients(self.sharding_group)(x)
         inds, weights = self.gate(x)
-        y = self.switch_mlp(x, inds)
+        smlp = self.switch_mlp
+        if isinstance(smlp, SwitchMLP) and _switch_mlp_exceeds(smlp, _max_binding_bytes()):
+            smlp = _ChunkedSwitchMLP(smlp, _max_binding_bytes())
+            self.switch_mlp = smlp
+        sw_dtype = _switch_input_dtype(smlp, x.dtype) if isinstance(smlp, SwitchMLP) else x.dtype
+        y = smlp(x.astype(sw_dtype) if sw_dtype != x.dtype else x, inds)
         if self.sharding_group is not None:
             # The per-expert norm needs the full output of every expert.
             y = mx.distributed.all_sum(y, group=self.sharding_group)
