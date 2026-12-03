@@ -1,0 +1,14 @@
+ImportError: [omarchy] create_res failed with VK_ERROR_UNKNOWN
+ImportError: [omarchy] create_res failed with VK_ERROR_UNKNOWN
+ImportError: [omarchy] create_res failed with VK_ERROR_UNKNOWN
+ImportError: [omarchy] create_res failed with VK_ERROR_UNKNOWN
+mlx 0.32.4.dev202612021610+162227f67 Device(gpu, 0)
+{"L": 40, "S": 40, "window": 0, "key_start": 0, "R": 32, "strided_q": false, "rel_l2": 0.002617020858451724, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true}
+{"L": 100, "S": 130, "window": 48, "key_start": 10, "R": 64, "strided_q": true, "rel_l2": 0.0027413370553404093, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true}
+{"L": 17, "S": 17, "window": 0, "key_start": 0, "R": 1024, "strided_q": false, "rel_l2": 0.0026560057885944843, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true}
+{"L": 402, "S": 402, "window": 1024, "key_start": 0, "R": 1024, "strided_q": true, "rel_l2": 0.002700774697586894, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true, "ref_ms": 10.484313999768347, "fused_ms": 3.7099060136824846, "speedup": 2.8260322393886}
+{"L": 1643, "S": 1643, "window": 1024, "key_start": 0, "R": 1024, "strided_q": true, "rel_l2": 0.0027031649369746447, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true, "ref_ms": 47.11813200265169, "fused_ms": 6.491308042313904, "speedup": 7.258649827663374}
+{"L": 1643, "S": 1643, "window": 0, "key_start": 0, "R": 1024, "strided_q": true, "rel_l2": 0.0026908074505627155, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true, "ref_ms": 48.72036003507674, "fused_ms": 6.848680961411446, "speedup": 7.113831161005921}
+{"L": 600, "S": 2100, "window": 1024, "key_start": 0, "R": 1024, "strided_q": true, "rel_l2": 0.002668648026883602, "max_abs": 0.015625, "bit_exact": false, "fallback_is_reference": true, "pass_": true, "ref_ms": 22.56738900905475, "fused_ms": 5.64381101867184, "speedup": 3.99860819832439}
+ALL_PASS
+Mem:             121         107          12           0           4          14

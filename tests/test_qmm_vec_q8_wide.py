@@ -131,12 +131,17 @@ def test_contract() -> None:
         if line.split("//")[0].strip()
     ]
     assert entries[-1] == "Count"
-    for k in (
-        "QmmVecWordSubgroupBF16Q8G128",
-        "QmmVecWordSubgroupBF16Q8G64R2S16W2",
-        "QmmVecWordSubgroupBF16Q8G32R2S16W2",
-    ):
-        assert entries.index("SdpaCausalFlashCoopmat16NaxBF16") < entries.index(k) < entries.index("Count")
+    sdpa_idx = entries.index("SdpaCausalFlashCoopmat16NaxBF16")
+    count_idx = entries.index("Count")
+    q8_indices = [
+        entries.index(k)
+        for k in (
+            "QmmVecWordSubgroupBF16Q8G128",
+            "QmmVecWordSubgroupBF16Q8G64R2S16W2",
+            "QmmVecWordSubgroupBF16Q8G32R2S16W2",
+        )
+    ]
+    assert sdpa_idx < q8_indices[0] < q8_indices[1] < q8_indices[2] < count_idx
 
 
 def test_bit_exact_w2_and_g128() -> None:

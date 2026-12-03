@@ -330,3 +330,32 @@ class IntegrationTests(unittest.TestCase):
         first = "User <ctrl0> t15 t19 <ctrl100> Assistant <ctrl0> <ctrl1>".split()
         second = first + "<ctrl2> t21 <ctrl100> User <ctrl0> t27 <ctrl100> Assistant <ctrl0> <ctrl1>".split()
         self.assertEqual([tokenizer.convert_ids_to_tokens(p) for p in prompts], [first, second])
+
+    def test_large_embed_and_lm_head_stay_within_binding_limit_and_match_logits(self):
+        from unittest import mock
+
+        model = _dense_model()
+        # Fixture embed_tokens and lm_head are 128 x 64 x 4 = 32768 bytes each; force chunking at 8192 bytes.
+        with mock.patch.dict("os.environ", {"MLX_ERGO_MAX_BINDING_BYTES": "8192"}):
+            got = np.array(model(IDS)[0])
+        self.assertEqual(type(model.model.embed_tokens).__name__, "_ChunkedEmbedding")
+        self.assertGreater(len(model.model.embed_tokens.slices), 1)
+        for sl in model.model.embed_tokens.slices:
+            self.assertLessEqual(sl.nbytes, 8192)
+        self.assertEqual(type(model.lm_head).__name__, "_ChunkedLinear")
+        self.assertGreater(len(model.lm_head.slices), 1)
+        for sl in model.lm_head.slices:
+            self.assertLessEqual(sl.nbytes, 8192)
+        np.testing.assert_allclose(got, LOGITS, atol=MAX_ABS, rtol=0)
+
+        # Also verify bfloat16 lm_head detachment preserves dtype and exact parity.
+        model_bf16 = _dense_model()
+        model_bf16.lm_head.weight = model_bf16.lm_head.weight.astype(mx.bfloat16)
+        mx.eval(model_bf16.parameters())
+        want_bf16 = model_bf16(IDS)[0]
+        with mock.patch.dict("os.environ", {"MLX_ERGO_MAX_BINDING_BYTES": "4096"}):
+            got_bf16 = model_bf16(IDS)[0]
+        self.assertEqual(type(model_bf16.lm_head).__name__, "_ChunkedLinear")
+        self.assertTrue(all(sl.dtype == mx.bfloat16 and sl.nbytes <= 4096 for sl in model_bf16.lm_head.slices))
+        self.assertTrue(mx.array_equal(got_bf16, want_bf16).item())
+

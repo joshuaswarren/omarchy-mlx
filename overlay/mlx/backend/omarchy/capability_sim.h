@@ -105,6 +105,12 @@ struct SimulationProfile {
   // gate reads subgroup_size == 64 || subgroup_size_64_admitted, so a
   // native-64 profile needs no flag and a wave32-pin64 profile sets 1.
   int subgroup_size_64_admitted = -1;
+  // Axis storage_16bit: the 16-bit shader path (shaderInt16 +
+  // storageBuffer16BitAccess) that kernels declaring the SPIR-V Int16 /
+  // StorageBuffer16BitAccess capabilities need - the one-dispatch
+  // subgroup decode SDPA (issue omarchy-mlx#985) gates on both. -1 =
+  // inherit, 0/1 = set both fields.
+  int storage_16bit = -1;
 };
 
 // The registered profiles, in registry order. docs/new-chip-bringup.md

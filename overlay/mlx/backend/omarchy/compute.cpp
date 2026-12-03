@@ -278,6 +278,9 @@
 #include "scan_f16.h"
 #include "scan_f32.h"
 #include "scan_general_bf16.h"
+#include "scan_rows_bf16.h"
+#include "scan_rows_f16.h"
+#include "scan_rows_f32.h"
 #include "scan_general_f16.h"
 #include "scan_general_f32.h"
 #include "scan_general_i32.h"
@@ -316,6 +319,14 @@
 #include "qmm_vec_q4_word_subgroup_rows8_rope_epi_bf16.h"
 #include "qmm_vec_q4_word_subgroup_batch8_bf16.h"
 #include "qmm_vec_q4_word_subgroup_batch8_w1_bf16.h"
+#include "qmm_vec_q4_word_subgroup_batch5_r2s8_bf16.h"
+#include "qmm_vec_q4_word_subgroup_batch5_r2s8_w1_bf16.h"
+#include "qmm_vec_q4_word_subgroup_batch6_r2s8_bf16.h"
+#include "qmm_vec_q4_word_subgroup_batch6_r2s8_w1_bf16.h"
+#include "qmm_vec_q4_word_subgroup_batch7_r2s8_bf16.h"
+#include "qmm_vec_q4_word_subgroup_batch7_r2s8_w1_bf16.h"
+#include "qmm_vec_q4_word_subgroup_batch8_r2s8_bf16.h"
+#include "qmm_vec_q4_word_subgroup_batch8_r2s8_w1_bf16.h"
 #include "qmm_vec_q4_word_subgroup_f16.h"
 #include "qmm_vec_q4_word_subgroup_f32.h"
 #include "qmm_vec_q4_multi_bf16.h"
@@ -939,10 +950,12 @@
 #include "qmm_coopmat16_xe.h"
 #include "qmm_coopmat16_bf16.h"
 #include "gather_qmm_tile_fp_coopmat16_bf16.h"
+#include "gather_qmm_tile_affine_coopmat16_bf16.h"
 #include "qmm_prefill_fp_coopmat16_nax_bf16.h"
 #include "gather_mm_tile_coopmat16_bf16.h"
 #include "gated_delta_prefill_coopmat16_nax_bf16.h"
 #include "qmm_prefill_coopmat16_nax_bf16.h"
+#include "inkling_rel_attention_prefill_coopmat16_bf16.h"
 #endif
 
 namespace mlx::core::omarchy {
@@ -1129,6 +1142,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {scan_f16, scan_f16_size};
     case ComputeKernel::ScanBF16:
       return {scan_bf16, scan_bf16_size};
+    case ComputeKernel::ScanRowsF32:
+      return {scan_rows_f32, scan_rows_f32_size};
+    case ComputeKernel::ScanRowsF16:
+      return {scan_rows_f16, scan_rows_f16_size};
+    case ComputeKernel::ScanRowsBF16:
+      return {scan_rows_bf16, scan_rows_bf16_size};
     case ComputeKernel::SearchSortedF32:
       return {searchsorted_f32, searchsorted_f32_size};
     case ComputeKernel::SearchSortedF16:
@@ -2507,6 +2526,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gather_qmm_tile_fp_coopmat16_bf16,
           gather_qmm_tile_fp_coopmat16_bf16_size};
+    case ComputeKernel::GatherQmmTileAffineCoopmat16BF16:
+      return {
+          gather_qmm_tile_affine_coopmat16_bf16,
+          gather_qmm_tile_affine_coopmat16_bf16_size};
     case ComputeKernel::QmmPrefillFpCoopmat16NaxBF16:
       return {
           qmm_prefill_fp_coopmat16_nax_bf16,
@@ -2523,6 +2546,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_prefill_coopmat16_nax_bf16,
           qmm_prefill_coopmat16_nax_bf16_size};
+    case ComputeKernel::InklingRelAttentionPrefillCoopmat16BF16:
+      return {
+          inkling_rel_attention_prefill_coopmat16_bf16,
+          inkling_rel_attention_prefill_coopmat16_bf16_size};
 #else
     case ComputeKernel::MatmulDirectBF16Nn:
     case ComputeKernel::MatmulDirectBF16Nt:
@@ -2547,10 +2574,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::SdpaCausalFlashCoopmat16BF16:
     case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16:
     case ComputeKernel::GatherQmmTileFpCoopmat16BF16:
+    case ComputeKernel::GatherQmmTileAffineCoopmat16BF16:
     case ComputeKernel::QmmPrefillFpCoopmat16NaxBF16:
     case ComputeKernel::GatherMmTileCoopmat16BF16:
     case ComputeKernel::GatedDeltaPrefillCoopmat16NaxBF16:
     case ComputeKernel::QmmPrefillCoopmat16NaxBF16:
+    case ComputeKernel::InklingRelAttentionPrefillCoopmat16BF16:
       break;
 #endif
     case ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16:
@@ -2577,6 +2606,38 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_word_subgroup_batch8_w1_bf16,
           qmm_vec_q4_word_subgroup_batch8_w1_bf16_size};
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8BF16:
+      return {
+          qmm_vec_q4_word_subgroup_batch5_r2s8_bf16,
+          qmm_vec_q4_word_subgroup_batch5_r2s8_bf16_size};
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8W1BF16:
+      return {
+          qmm_vec_q4_word_subgroup_batch5_r2s8_w1_bf16,
+          qmm_vec_q4_word_subgroup_batch5_r2s8_w1_bf16_size};
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8BF16:
+      return {
+          qmm_vec_q4_word_subgroup_batch6_r2s8_bf16,
+          qmm_vec_q4_word_subgroup_batch6_r2s8_bf16_size};
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8W1BF16:
+      return {
+          qmm_vec_q4_word_subgroup_batch6_r2s8_w1_bf16,
+          qmm_vec_q4_word_subgroup_batch6_r2s8_w1_bf16_size};
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8BF16:
+      return {
+          qmm_vec_q4_word_subgroup_batch7_r2s8_bf16,
+          qmm_vec_q4_word_subgroup_batch7_r2s8_bf16_size};
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8W1BF16:
+      return {
+          qmm_vec_q4_word_subgroup_batch7_r2s8_w1_bf16,
+          qmm_vec_q4_word_subgroup_batch7_r2s8_w1_bf16_size};
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8BF16:
+      return {
+          qmm_vec_q4_word_subgroup_batch8_r2s8_bf16,
+          qmm_vec_q4_word_subgroup_batch8_r2s8_bf16_size};
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8W1BF16:
+      return {
+          qmm_vec_q4_word_subgroup_batch8_r2s8_w1_bf16,
+          qmm_vec_q4_word_subgroup_batch8_r2s8_w1_bf16_size};
     case ComputeKernel::GatedDeltaPrefillRecur32MaskedBF16:
       return {
           gated_delta_prefill_recur32_masked_bf16,
@@ -3285,9 +3346,11 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmFpWordBF16:
     case ComputeKernel::GatherQmmFp4WordBF16:
     case ComputeKernel::GatherQmmTileFpCoopmat16BF16:
+    case ComputeKernel::GatherQmmTileAffineCoopmat16BF16:
     case ComputeKernel::QmmPrefillFpCoopmat16NaxBF16:
     case ComputeKernel::GatherMmTileCoopmat16BF16:
     case ComputeKernel::QmmPrefillCoopmat16NaxBF16:
+    case ComputeKernel::InklingRelAttentionPrefillCoopmat16BF16:
     // Per-token recurrent GDN prefill scan
     // (gated_delta_prefill_recur32.comp): one 128-lane workgroup per
     // four (hv, dv) rows.
@@ -3331,6 +3394,14 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2Fast:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2FastB1:
     case ComputeKernel::QmmVecWordSubgroupBF16Q8G128:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8W1BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8W1BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8W1BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8W1BF16:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast3w:

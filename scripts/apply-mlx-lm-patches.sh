@@ -97,6 +97,7 @@ SERIES_PATCHES=(
   mlx-lm-inkling2-q8kv.patch
   mlx-lm-inkling2-q8kv-routing.patch
   mlx-lm-inkling2-q8kv-multitoken.patch
+  mlx-lm-inkling2-relattn.patch
 )
 series_already_applied() {
   local name="$1" other i=0 j
@@ -453,6 +454,9 @@ apply mlx-lm-inkling2-q8kv-routing.patch
 # rotating cache raised AttributeError. The shortcut now requires array keys;
 # quantized caches go through update_and_fetch.
 apply mlx-lm-inkling2-q8kv-multitoken.patch
+# Inkling-2 prefill (L > 16) attention through mx.fast.inkling_relative_attention,
+# the fused Vulkan twin of the Metal relative_attention kernel.
+apply mlx-lm-inkling2-relattn.patch
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
 # requested adapter per request without reloading base weights, and restore the

@@ -52,6 +52,17 @@ bool split_device_ready() {
       caps.max_compute_work_group_size[0] >= 128u && (caps.subgroup_operations & need) == need;
 }
 
+// Exact mirror of the one-dispatch gate's device clauses in
+// primitives.cpp (issue omarchy-mlx#985): the kernel's SPIR-V declares
+// Int16 and StorageBuffer16BitAccess, so a part without them declines.
+bool onedisp_device_ready() {
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr VkSubgroupFeatureFlags need = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+  return caps.subgroup_size == 32u && caps.max_compute_work_group_invocations >= 32u &&
+      caps.max_compute_work_group_size[0] >= 32u && (caps.subgroup_operations & need) == need &&
+      caps.shader_int16 && caps.storage_buffer_16bit_access;
+}
+
 Stream gpu_stream() {
   set_default_device(Device::gpu);
   return new_stream(Device::gpu);
@@ -276,10 +287,10 @@ void check_shape(int heads, int kv_heads, int keys, int capacity, int key_start,
   Errors e_od = error_against(onedisp.out, ref);
   // On a 32-lane-subgroup device the gate is exactly one dispatch; elsewhere the flag declines and the call takes the same
   // route as the control arm (the fused kernel on Apple parts, a multi-dispatch generic path on software devices).
-  CHECK(onedisp.launched == (onedisp_shape && split_device_ready() ? 1 : fused.launched));
+  CHECK(onedisp.launched == (onedisp_shape && onedisp_device_ready() ? 1 : fused.launched));
   // Outside the gate the flag declines and the fallback output must match the control arm's bits exactly. Inside the
   // gate a one-dispatch run is proven by the launch count; its bits can coincide with the fused arm's for any input.
-  if (split_device_ready() && !onedisp_shape) {
+  if (onedisp_device_ready() && !onedisp_shape) {
     CHECK(onedisp.out == fused.out);
   }
   CHECK(e_od.max <= e_fused.max + 2.0 * rounding + 1e-6);
@@ -373,8 +384,8 @@ TEST_CASE("one-dispatch subgroup decode SDPA (issue omarchy-mlx#985): key window
     setenv("MLX_OMARCHY_SDPA_ONEDISP", "1", 1);
     Run od = run_attention(q.x, kfull.x, vfull.x, scale, "0", stream);
     unsetenv("MLX_OMARCHY_SDPA_ONEDISP");
-    CHECK(od.launched == (split_device_ready() ? 1 : fused.launched));
-    if (split_device_ready()) {
+    CHECK(od.launched == (onedisp_device_ready() ? 1 : fused.launched));
+    if (onedisp_device_ready()) {
       size_t nan_mismatch = 0;
       for (size_t i = 0; i < ref.size(); ++i) {
         if (std::isnan(ref[i])) {
@@ -1578,29 +1589,32 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
     }
   }
 
-  // 10. inkling_dyn_short_conv
+  // 10. inkling_dyn_short_conv (register-only K=4 for L=1 & L=5, plus K!=4 fallback)
   {
-    const int B = 1, C = 1024, K = 4, H = 8;
-    const float inv_scale = 1.0f / std::sqrt(static_cast<float>(2 * K + 1));
-    array st = make_arr({B, K - 1, C}, bfloat16);
-    array x = make_arr({B, 1, C}, bfloat16);
-    array dw = make_arr({B, 1, H * K}, bfloat16, 0.4f);
-    array sw = make_arr({K, C}, bfloat16, 0.4f);
+    struct DynCase { int B, L, C, K, H; };
+    for (const auto& dc_case : std::vector<DynCase>{
+             {1, 1, 1024, 4, 8}, {1, 5, 1024, 4, 8}, {1, 1, 512, 3, 4}, {1, 4, 512, 6, 4}}) {
+      const float inv_scale = 1.0f / std::sqrt(static_cast<float>(2 * dc_case.K + 1));
+      array st = make_arr({dc_case.B, dc_case.K - 1, dc_case.C}, bfloat16);
+      array x = make_arr({dc_case.B, dc_case.L, dc_case.C}, bfloat16);
+      array dw = make_arr({dc_case.B, dc_case.L, dc_case.H * dc_case.K}, bfloat16, 0.4f);
+      array sw = make_arr({dc_case.K, dc_case.C}, bfloat16, 0.4f);
 
-    setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
-    auto ref = fast::inkling_dyn_short_conv(st, x, dw, sw, H, inv_scale, stream);
-    eval(ref);
-    unsetenv("MLX_OMARCHY_INKLING_FUSE");
+      setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+      auto ref = fast::inkling_dyn_short_conv(st, x, dw, sw, dc_case.H, inv_scale, stream);
+      eval(ref);
+      unsetenv("MLX_OMARCHY_INKLING_FUSE");
 
-    const uint64_t d0 = dispatches();
-    auto fused = fast::inkling_dyn_short_conv(st, x, dw, sw, H, inv_scale, stream);
-    eval(fused);
-    omarchy::get_command_encoder(stream).synchronize();
-    const uint64_t dc = dispatches() - d0;
+      const uint64_t d0 = dispatches();
+      auto fused = fast::inkling_dyn_short_conv(st, x, dw, sw, dc_case.H, inv_scale, stream);
+      eval(fused);
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t dc = dispatches() - d0;
 
-    CHECK(max_diff(fused[0], ref[0]) < 2e-2);
-    CHECK(max_diff(fused[1], ref[1]) == 0.0);
-    if (fused_ready) CHECK(dc == 1u);
+      CHECK(max_diff(fused[0], ref[0]) < 2e-2);
+      CHECK(max_diff(fused[1], ref[1]) == 0.0);
+      if (fused_ready) CHECK(dc == 1u);
+    }
   }
 
   // 11. inkling_rms_norm_cast (weighted + unweighted)
@@ -2704,6 +2718,84 @@ TEST_CASE("sdpa decode online q8 mask sinks matches float64 reference") {
       // tokens on all three prompts (receipts/2026-12-01-inkling-q8kv-sdpa-online).
       CHECK_NE(fast_kid, static_cast<int64_t>(
           omarchy::ComputeKernel::SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128));
+    }
+  }
+}
+
+TEST_CASE("inkling_relative_attention prefill matches the composed float32 reference") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::get_command_encoder(stream).device().capabilities();
+  const bool fused_capable = caps.storage_buffer_16bit_access &&
+      caps.cooperative_matrix_bf16 &&
+      omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes, omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u &&
+      split_binding_limit(stream) >= 6u;
+  const int64_t fused_kid =
+      static_cast<int64_t>(omarchy::ComputeKernel::InklingRelAttentionPrefillCoopmat16BF16);
+
+  struct Case { int Hq, Hkv, L, S, R, window, key_start; bool strided_q; };
+  const std::vector<Case> cases{
+      {24, 8, 40, 40, 32, 0, 0, false},      // causal full attention, bias past R is 0
+      {24, 8, 100, 130, 64, 48, 10, true},   // sliding window, cached prefix, first key 10
+      {8, 8, 17, 17, 1024, 0, 0, false},     // no GQA, one partial row tile, R > S
+      {6, 2, 77, 200, 16, 64, 0, true},      // window shorter than the cached prefix
+      {8, 4, 33, 33, 128, 0, 0, false},      // rep 2: two idle subgroups per workgroup
+      {16, 4, 48, 80, 256, 32, 5, true},     // rep 4: every subgroup computes
+  };
+  uint32_t seed = 11u;
+  for (const auto& c : cases) {
+    CAPTURE(c.L);
+    CAPTURE(c.S);
+    CAPTURE(c.window);
+    const int D = 128;
+    array q = c.strided_q
+        ? transpose(make_bf16(pattern(size_t(c.L) * c.Hq * D, seed++, 0.3f), {1, c.L, c.Hq, D}, stream).x,
+                    {0, 2, 1, 3}, stream)
+        : make_bf16(pattern(size_t(c.Hq) * c.L * D, seed++, 0.3f), {1, c.Hq, c.L, D}, stream).x;
+    array k = make_bf16(pattern(size_t(c.Hkv) * c.S * D, seed++, 0.3f), {1, c.Hkv, c.S, D}, stream).x;
+    array v = make_bf16(pattern(size_t(c.Hkv) * c.S * D, seed++, 1.5f), {1, c.Hkv, c.S, D}, stream).x;
+    array rel = make_bf16(pattern(size_t(c.L) * c.Hq * c.R, seed++, 2.0f), {1, c.L, c.Hq, c.R}, stream).x;
+    array sinks = make_bf16(pattern(size_t(c.L) * c.Hq, seed++, 2.0f), {1, c.L, c.Hq}, stream).x;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+    setenv("MLX_OMARCHY_INKLING_REL_ATTN", "0", 1);
+    array ref = fast::inkling_relative_attention(
+        q, k, v, rel, sinks, scale, c.window, c.key_start, stream);
+    ref.eval();
+    setenv("MLX_OMARCHY_INKLING_REL_ATTN", "1", 1);
+    array fused = fast::inkling_relative_attention(
+        q, k, v, rel, sinks, scale, c.window, c.key_start, stream);
+    fused.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const int64_t kid = omarchy::trace::counters().last_dispatched_kernel.load();
+    unsetenv("MLX_OMARCHY_INKLING_REL_ATTN");
+
+    REQUIRE(fused.shape() == Shape{1, c.L, c.Hq, D});
+    REQUIRE(ref.shape() == Shape{1, c.L, c.Hq, D});
+    CHECK_EQ(kid == fused_kid, fused_capable);
+    auto vr = flat(ref, stream);
+    auto vf = flat(fused, stream);
+    REQUIRE(vr.size() == vf.size());
+    double num = 0.0, den = 0.0, md = 0.0;
+    for (size_t i = 0; i < vr.size(); ++i) {
+      const double d = static_cast<double>(vf[i]) - vr[i];
+      num += d * d;
+      den += static_cast<double>(vr[i]) * vr[i];
+      md = std::max(md, std::fabs(d));
+    }
+    const double rel_l2 = std::sqrt(num / std::max(den, 1e-30));
+    CAPTURE(rel_l2);
+    CAPTURE(md);
+    if (fused_capable) {
+      CHECK(rel_l2 <= 5e-3);
+      CHECK(md <= 2e-2);
+    } else {
+      CHECK(md == 0.0);
     }
   }
 }

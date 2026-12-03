@@ -54,27 +54,65 @@ void main() {
   uint o_base = params.output_offset + b * L * C + c;
   uint sw_base = params.shape[0] + c;
 
-  float sw_reg[16];
-  for (uint lag = 0u; lag < K; ++lag) sw_reg[lag] = load_static(sw_base + lag * C, sw_f32);
-  uint16_t win_raw[16];
-  float win_f[16];
-  for (uint k = 0u; k < Km1; ++k) {
-    uint16_t sr = state_data.values[st_base + k * C];
-    win_raw[k] = sr;
-    win_f[k] = bf16_load(sr);
+  // Register-only K == 4 path (both L == 1 decode and L > 1 verify/prefill):
+  // zero local arrays (eliminates 160 B/thread Function-storage scratch spill)
+  // and issues all static/dynamic/state loads ahead of the ascending-k FMA chain.
+  if (K == 4u) {
+    float sw0 = load_static(sw_base, sw_f32);
+    float sw1 = load_static(sw_base + C, sw_f32);
+    float sw2 = load_static(sw_base + 2u * C, sw_f32);
+    float sw3 = load_static(sw_base + 3u * C, sw_f32);
+    uint16_t r0 = state_data.values[st_base];
+    uint16_t r1 = state_data.values[st_base + C];
+    uint16_t r2 = state_data.values[st_base + 2u * C];
+    float f0 = bf16_load(r0);
+    float f1 = bf16_load(r1);
+    float f2 = bf16_load(r2);
+    for (uint l = 0u; l < L; ++l) {
+      uint dyn_base = params.aux_offset + ((b * L + l) * H + h) * 4u;
+      uint16_t xr = x_data.values[x_base + l * C];
+      float d0 = bf16_load(dyn_data.values[dyn_base]);
+      float d1 = bf16_load(dyn_data.values[dyn_base + 1u]);
+      float d2 = bf16_load(dyn_data.values[dyn_base + 2u]);
+      float d3 = bf16_load(dyn_data.values[dyn_base + 3u]);
+      float xv = bf16_load(xr);
+      float acc = xv * (sw0 + d0);
+      acc = fma(f0, sw3 + d3, acc);
+      acc = fma(f1, sw2 + d2, acc);
+      acc = fma(f2, sw1 + d1, acc);
+      out_data.values[o_base + l * C] = bf16_store((acc + xv) * params.alpha);
+      r0 = r1; f0 = f1;
+      r1 = r2; f1 = f2;
+      r2 = xr; f2 = xv;
+    }
+    new_state_data.values[nst_base] = r0;
+    new_state_data.values[nst_base + C] = r1;
+    new_state_data.values[nst_base + 2u * C] = r2;
+    return;
   }
+
+  // General fallback for arbitrary K != 4: direct window reads, zero local arrays.
   for (uint l = 0u; l < L; ++l) {
     uint dyn_base = params.aux_offset + ((b * L + l) * H + h) * K;
     uint16_t xr = x_data.values[x_base + l * C];
     float xv = bf16_load(xr);
-    float acc = xv * (sw_reg[0] + bf16_load(dyn_data.values[dyn_base]));
+    float acc = xv * (load_static(sw_base, sw_f32) + bf16_load(dyn_data.values[dyn_base]));
     for (uint k = 0u; k < Km1; ++k) {
       uint lag = Km1 - k;
-      acc = fma(win_f[k], sw_reg[lag] + bf16_load(dyn_data.values[dyn_base + lag]), acc);
+      uint pos = l + k;
+      uint16_t wr = (pos < Km1)
+          ? state_data.values[st_base + pos * C]
+          : x_data.values[x_base + (pos - Km1) * C];
+      float sw = load_static(sw_base + lag * C, sw_f32);
+      float dw = bf16_load(dyn_data.values[dyn_base + lag]);
+      acc = fma(bf16_load(wr), sw + dw, acc);
     }
     out_data.values[o_base + l * C] = bf16_store((acc + xv) * params.alpha);
-    for (uint k = 0u; k + 1u < Km1; ++k) { win_raw[k] = win_raw[k + 1u]; win_f[k] = win_f[k + 1u]; }
-    if (Km1 > 0u) { win_raw[Km1 - 1u] = xr; win_f[Km1 - 1u] = xv; }
   }
-  for (uint k = 0u; k < Km1; ++k) new_state_data.values[nst_base + k * C] = win_raw[k];
+  for (uint k = 0u; k < Km1; ++k) {
+    uint pos = L + k;
+    new_state_data.values[nst_base + k * C] = (pos < Km1)
+        ? state_data.values[st_base + pos * C]
+        : x_data.values[x_base + (pos - Km1) * C];
+  }
 }
