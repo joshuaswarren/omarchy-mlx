@@ -2552,6 +2552,41 @@ void dispatch_sort_wide(
         checked_u32(rows, name, out));
     return;
   }
+  // ArgPartition with a negative kth is the mx.argpartition top-k route
+  // (the MoE router's gates row: argpartition(gates, -top_k)). The value
+  // selection kernel above answers values, not indices; the arg kernel
+  // emits the full index permutation in one dispatch, so the router stops
+  // paying the multi-dispatch sort on every MoE layer, every token. The
+  // argsort-required and positive-kth cases keep the sort (ArgSort's
+  // output is the full sorted order; a positive kth is not the top-k
+  // convention).
+  const int64_t arg_topk = -static_cast<int64_t>(kth);
+  if (argsort && kth < 0 && arg_topk >= 1 && arg_topk <= 256 &&
+      arg_topk < static_cast<int64_t>(row_length) && selection_dtype &&
+      rows >= 1 && rows <= 256) {
+    out.set_data(allocate_omarchy(out.nbytes()));
+    omarchy::ComputeParams params;
+    params.count = checked_u32(out.size(), name, out);
+    params.matrix_m = checked_u32(
+        static_cast<uint32_t>(row_length + kth), name, out);
+    params.matrix_n = checked_u32(static_cast<uint32_t>(arg_topk), name, out);
+    params.matrix_k = checked_u32(row_length, name, out);
+    params.lhs_offset = checked_item_offset(src, src.size(), name, out);
+    params.output_offset = checked_item_offset(out, out.size(), name, out);
+    std::array<omarchy::ComputeBinding, 2> bindings{
+        binding(src), binding(out)};
+    omarchy::ComputeKernel kernel = select_float_kernel(
+        src.dtype(),
+        omarchy::ComputeKernel::PartitionSmallKArgF32,
+        omarchy::ComputeKernel::PartitionSmallKArgF16,
+        omarchy::ComputeKernel::PartitionSmallKArgBF16);
+    encoder.dispatch_compute(
+        kernel,
+        bindings,
+        params,
+        checked_u32(rows, name, out));
+    return;
+  }
   size_t padded = 1;
   while (padded < row_length) {
     padded <<= 1;

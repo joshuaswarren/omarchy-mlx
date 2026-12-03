@@ -1725,6 +1725,14 @@ enum class ComputeKernel : uint16_t {
   // two accumulator chains). Requires R <= 64 and D <= 2304.
   // Appended before Count so earlier ComputeKernel ids stay stable.
   InklingMessageGatePreDownPairBF16,
+  // (shaders/partition_smallk_arg.comp) - the same radix select emitting
+  // the full index permutation (the mx.argpartition route with a negative
+  // kth): the router's 256-expert gate row lands here instead of the
+  // multi-dispatch sort. Appended before Count so earlier ComputeKernel
+  // ids stay stable.
+  PartitionSmallKArgF32,
+  PartitionSmallKArgF16,
+  PartitionSmallKArgBF16,
   // Word-per-lane gathered affine decode for 3- and 5-bit bit-stream codes
   // (shaders/gather_qmm_word.comp -DSTREAM_BITS, 32-code chunks per lane), bf16 and f16.
   // Appended before Count so earlier ComputeKernel ids stay stable.
