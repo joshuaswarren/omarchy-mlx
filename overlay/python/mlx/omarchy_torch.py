@@ -5439,7 +5439,10 @@ def _batch_norm_backward(gout, self, weight, running_mean, running_var,
     xhat = (x - mean) * iv
     sg = mx.sum(g, axis=axes).reshape(sh)
     sgx = mx.sum(g * xhat, axis=axes).reshape(sh)
-    dx = w * iv * (g - sg / m - xhat * sgx / m) if output_mask[0] \
+    # eval mode (train=False): the forward is a fixed affine, so dx has no
+    # batch-statistic correction terms — just g scaled by w*iv.
+    dx = (w * iv * g if not train
+          else w * iv * (g - sg / m - xhat * sgx / m)) if output_mask[0] \
         else mx.zeros_like(x)
     dg = sgx.reshape(-1) if output_mask[1] \
         else mx.zeros((x.shape[1],), dtype=x.dtype)
@@ -5619,6 +5622,9 @@ def _native_dropout(a, p=0.5, train=None):
     tr = True if train is None else bool(train)
     if not tr or float(p) == 0.0:
         return x, mx.ones(x.shape, dtype=mx.bool_)
+    if float(p) == 1.0:
+        # aten fast path: nothing kept — zeros output, all-false mask.
+        return mx.zeros_like(x), mx.zeros(x.shape, dtype=mx.bool_)
     keep = 1.0 - float(p)
     mask = mx.random.uniform(shape=x.shape) < keep
     return x * mask.astype(x.dtype) / keep, mask

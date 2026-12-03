@@ -3858,6 +3858,15 @@ class TestHistogramFamily(unittest.TestCase):
             for j in range(3):
                 if mask[j]:
                     ck(f"bnb_{mask}_{j}", got[j], r[j])
+        # eval mode (train=False): the forward is a fixed affine, so dx
+        # is g*w*iv with no batch-statistic correction terms.
+        r = aten.native_batch_norm_backward(
+            g, x, w, rm, rv, sm, si, False, 1e-5, [True, True, True])
+        got = ATEN_TABLE["native_batch_norm_backward"](
+            m(g), m(x), m(w), m(rm), m(rv), m(sm), m(si), False,
+            1e-5, [True, True, True])
+        for j in range(3):
+            ck(f"bnb_eval_{j}", got[j], r[j])
 
         # linear_backward — aten has no CPU kernel; autograd reference
         x = torch.randn(2, 3, 5, requires_grad=True)
@@ -3935,6 +3944,11 @@ class TestHistogramFamily(unittest.TestCase):
         got = ATEN_TABLE["native_dropout"](m(torch.ones(4)), 0.0, True)
         ck("dropout_p0", got[0], r)
         self.assertTrue(np.array(got[1]).all())
+        # p=1.0: aten fast path — zeros output, all-false mask.
+        r, mk = aten.native_dropout(torch.ones(4), 1.0, True)
+        got = ATEN_TABLE["native_dropout"](m(torch.ones(4)), 1.0, True)
+        ck("dropout_p1", got[0], r)
+        self.assertFalse(np.array(got[1]).any())
         ck("alpha_eval", ATEN_TABLE["alpha_dropout"](
             m(torch.ones(3) * 2), 0.5, False),
            aten.alpha_dropout(torch.ones(3) * 2, 0.5, False))
