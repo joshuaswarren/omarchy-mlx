@@ -1869,6 +1869,184 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
   }
 }
 
+// Fused-split depth_attention_norm (the MLX_OMARCHY_INKLING_DEPTH_SPLIT
+// default on eligible devices): one dispatch per call for decode shapes
+// (D > 256, N*Q <= 32). Its scores phase re-associates the dot products
+// (per-subgroup stride-32 walk vs the chain's 256-thread stride-1024+tail
+// walk), so the pin follows this file's float64-reference-with-bf16-bound
+// convention rather than bit equality. Shapes outside the split gate keep
+// the fused row kernel's dispatch count and bits exactly.
+TEST_CASE("omarchy fast::depth_attention_norm fused-split matches the split chain") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr VkSubgroupFeatureFlags need = VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+  const bool fs_ready =
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & need) == need &&
+      omarchy::device(0).compute().binding_limit() >= 5u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      caps.max_compute_shared_memory_size >= 12544u;
+
+  uint32_t seed = 20261203u;
+  auto next_val = [&](float amp) -> float {
+    seed = seed * 1664525u + 1013904223u;
+    return amp * (static_cast<float>((seed >> 8) & 0xFFFFu) / 32767.5f - 1.0f);
+  };
+
+  struct Case {
+    int K;
+    int Q;
+    int N;
+    int D;
+    bool nw_bf16;
+    int nw_ndim;
+    bool eligible;
+  };
+  const std::vector<Case> cases{
+      {31, 8, 2, 2304, true, 2, true},   // the Inkling-2-Mini decode dims
+      {4, 3, 4, 2304, true, 2, true},
+      {1, 1, 1, 257, false, 1, true},
+      {31, 8, 2, 3072, false, 1, true},  // s_acc boundary (use_smem path)
+      {6, 1, 2, 3073, true, 2, true},    // D > S_ACC_CAP: recompute tail
+      {6, 1, 1, 256, true, 1, false},    // dch == 1: outside the split gate
+  };
+
+  for (const auto& c : cases) {
+    std::vector<float> b_host(static_cast<size_t>(c.K) * c.N * c.D);
+    for (auto& v : b_host) v = next_val(1.2f);
+    std::vector<float> p_host(static_cast<size_t>(c.N) * c.D);
+    for (auto& v : p_host) v = next_val(1.2f);
+    std::vector<float> q_host(static_cast<size_t>(c.Q) * c.D);
+    for (auto& v : q_host) v = next_val(0.6f);
+    const size_t nw_count =
+        c.nw_ndim == 2 ? static_cast<size_t>(c.Q) * c.D : c.D;
+    std::vector<float> nw_host(nw_count);
+    for (auto& v : nw_host) v = next_val(1.1f);
+
+    array blocks(b_host.data(), Shape{c.K, c.N, c.D}, float32);
+    array partial(p_host.data(), Shape{c.N, c.D}, float32);
+    array queries(q_host.data(), Shape{c.Q, c.D}, float32);
+    array nw_f(
+        nw_host.data(),
+        c.nw_ndim == 2 ? Shape{c.Q, c.D} : Shape{c.D},
+        float32);
+    array nw = c.nw_bf16 ? astype(nw_f, bfloat16, stream) : nw_f;
+    eval({blocks, partial, queries, nw});
+    omarchy::get_command_encoder(stream).synchronize();
+    const float scale = 1.0f / std::sqrt(static_cast<float>(c.D));
+    const float eps = 1e-6f;
+
+    // float64 reference of the whole fused math (scores, softmax, weighted
+    // sum, RMS norm, norm-weight apply) before the bf16 output rounding.
+    std::vector<double> ref(static_cast<size_t>(c.N) * c.Q * c.D);
+    for (int t = 0; t < c.N; ++t) {
+      for (int q = 0; q < c.Q; ++q) {
+        const int M = c.K + 1;
+        std::vector<double> s(M);
+        double mx = -1e300;
+        for (int m = 0; m < M; ++m) {
+          double dot = 0.0;
+          for (int d = 0; d < c.D; ++d) {
+            const double st =
+                m < c.K ? b_host[(static_cast<size_t>(m) * c.N + t) * c.D + d]
+                        : p_host[static_cast<size_t>(t) * c.D + d];
+            dot += static_cast<double>(q_host[static_cast<size_t>(q) * c.D + d]) * st;
+          }
+          s[m] = dot * scale;
+          mx = std::max(mx, s[m]);
+        }
+        double sum = 0.0;
+        for (auto& v : s) {
+          v = std::exp(v - mx);
+          sum += v;
+        }
+        const double inv_sum = 1.0 / sum;
+        const size_t o_base =
+            (static_cast<size_t>(t) * c.Q + q) * static_cast<size_t>(c.D);
+        double sum_sq = 0.0;
+        for (int d = 0; d < c.D; ++d) {
+          double acc = 0.0;
+          for (int m = 0; m < M; ++m) {
+            const double st =
+                m < c.K ? b_host[(static_cast<size_t>(m) * c.N + t) * c.D + d]
+                        : p_host[static_cast<size_t>(t) * c.D + d];
+            acc += s[m] * inv_sum * st;
+          }
+          ref[o_base + d] = acc;
+          sum_sq += acc * acc;
+        }
+        const double inv_rms = 1.0 / std::sqrt(sum_sq / c.D + eps);
+        for (int d = 0; d < c.D; ++d) {
+          const double nwv = static_cast<double>(
+              nw_host[c.nw_ndim == 2
+                          ? static_cast<size_t>(q) * c.D + d
+                          : d]);
+          ref[o_base + d] *= inv_rms * nwv;
+        }
+      }
+    }
+
+    auto run_arm = [&](const char* pin) -> Run {
+      if (pin != nullptr) {
+        setenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT", pin, 1);
+      } else {
+        unsetenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+      }
+      const uint64_t before = dispatches();
+      array out = fast::depth_attention_norm(
+          blocks, partial, queries, nw, scale, eps, stream);
+      out.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t launched = dispatches() - before;
+      if (pin != nullptr) {
+        unsetenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+      }
+      array copy = astype(out, float32, stream);
+      copy.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const float* p = copy.data<float>();
+      return {std::vector<float>(p, p + copy.size()), launched};
+    };
+
+    Run dflt = run_arm(nullptr);
+    Run chain = run_arm("split");
+    Run row = run_arm("0");
+    unsetenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+    Errors e_d = error_against(dflt.out, ref);
+    Errors e_c = error_against(chain.out, ref);
+    Errors e_r = error_against(row.out, ref);
+    double rounding = 0.0;
+    for (double r : ref) {
+      rounding = std::max(rounding, std::fabs(r) * std::ldexp(1.0, -8));
+    }
+    INFO("K " << c.K << " Q " << c.Q << " N " << c.N << " D " << c.D
+              << " eligible " << c.eligible << " default launches "
+              << dflt.launched << " max " << e_d.max << " chain max "
+              << e_c.max << " rounding " << rounding);
+    CHECK(e_c.max <= 3.0 * rounding + 1e-5);
+    CHECK(e_r.max <= 3.0 * rounding + 1e-5);
+    if (fs_ready && c.eligible) {
+      CHECK(dflt.launched == 1);
+      CHECK(chain.launched == 3);
+      CHECK(row.launched == 1);
+      // The scores re-association costs at most the bf16 bound below the
+      // chain's own error against the float64 reference.
+      CHECK(e_d.max <= e_c.max + 2.0 * rounding + 1e-6);
+      CHECK(e_d.mean <= e_c.mean + 0.25 * rounding + 1e-7);
+      CHECK(e_d.max <= 3.0 * rounding + 1e-5);
+    } else {
+      // Outside the gate the call keeps the row kernel's count and bits.
+      CHECK(dflt.launched == row.launched);
+      CHECK(dflt.out == row.out);
+    }
+  }
+}
+
 TEST_CASE("omarchy fast::depth_attention and inkling_moe_combine shape guards") {
   if (!gpu::is_available()) {
     return;
@@ -2233,8 +2411,20 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
       omarchy::get_command_encoder(stream).synchronize();
       const uint64_t dc = dispatches() - d0;
       CHECK(max_diff(fused, ref) < 3e-2);
-      if (fused_ready) CHECK(dc == (depth_split ? 3u : 1u));
+      // Default on an eligible device is the fused-split kernel: one
+      // dispatch. The scores+mix+apply chain stays behind the "split" pin
+      // (three dispatches) and "0" keeps the fused row kernel (one dispatch).
+      if (fused_ready) CHECK(dc == 1u);
       if (depth_split) {
+        setenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT", "split", 1);
+        const uint64_t ds = dispatches();
+        array chain = fast::depth_attention_norm(
+            blocks, partial, queries, nw, scale, 1e-6f, stream);
+        chain.eval();
+        omarchy::get_command_encoder(stream).synchronize();
+        unsetenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+        CHECK(dispatches() - ds == 3u);
+        CHECK(max_diff(chain, ref) < 3e-2);
         setenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT", "0", 1);
         const uint64_t dn = dispatches();
         array nosplit = fast::depth_attention_norm(
@@ -3016,7 +3206,10 @@ TEST_CASE("omarchy Inkling decode glue batched loads match unfused reference acr
           static_cast<size_t>(partial.shape(0)) * static_cast<size_t>(c.Q) <=
               32u;
       CHECK(dc_da == (split_active ? 2u : 1u));
-      CHECK(dc_dan == (split_active ? 3u : 1u));
+      // The normed route defaults to the one-dispatch fused-split kernel on
+      // every split-gate shape (and the row kernel keeps one dispatch
+      // outside the gate); the chain stays behind the "split" pin.
+      CHECK(dc_dan == 1u);
     }
   }
 
