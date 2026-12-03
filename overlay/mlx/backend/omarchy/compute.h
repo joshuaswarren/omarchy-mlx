@@ -1892,6 +1892,9 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeSplitMsP1R4BF16Hd128,
   SdpaDecodeSplitMsP1R8BF16Hd128,
   SdpaDecodeSplitMsP2BF16Hd128,
+  // Vectorized 16-byte (uvec4) axis-0 contiguous-row Take (0-ULP bitwise copy,
+  // 1 index decode per row). Appended before Count so earlier ids stay stable.
+  TakeRowVec4,
   Count,
 };
 

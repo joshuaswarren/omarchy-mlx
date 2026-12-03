@@ -1,0 +1,117 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Vectorized 16-byte (uvec4) row-gather kernel for axis-0 contiguous-row Take
+// (embeddings, MoE token sort/unsort, switch-MLP output gather).
+//
+// Replaces per-element integer divisions, repeated index decodes, and scalar
+// 2-byte load/bf16-round-trip/store with 1 index decode per row and coalesced
+// 16-byte uvec4 bitwise copies. 0-ULP bit-exact for all non-bool/non-byte
+// dtypes (bf16, f16, f32, u16, i16, u32, i32, i64, complex64) when row_bytes,
+// input byte offset, and output byte offset are multiples of 16.
+//
+// Grid = (min(num_rows, 65535), ceil(num_rows / gx), 1), local_size_x = 128.
+
+#version 460
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Table {
+  uvec4 values[];
+} input_data;
+layout(set = 0, binding = 1, std430) readonly buffer Indices {
+  int values[];
+} indices_data;
+layout(set = 0, binding = 2, std430) writeonly buffer Output {
+  uvec4 values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;          // num_rows = idx0.size()
+  uint operation;      // index_mode (0..6, identical to gather_take.comp)
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;    // table.shape(0) (axis-0 extent)
+  uint output_size;
+  uint lhs_offset;     // table uvec4 offset (in_byte_off / 16)
+  uint rhs_offset;     // indices uint32 word offset
+  uint output_offset;  // output uvec4 offset (out_byte_off / 16)
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;       // row_v4 = row_bytes / 16
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+#define BYTE_AT(word, lane)                                                   \
+  ((lane) == 0u ? ((word) & 0xFFu)                                            \
+       : (lane) == 1u ? (((word) >> 8u) & 0xFFu)                              \
+       : (lane) == 2u ? (((word) >> 16u) & 0xFFu)                             \
+                      : (((word) >> 24u) & 0xFFu))
+
+#define DECODE_INDEX(buf, base, slot, op, dim, out_index)                     \
+  {                                                                           \
+    uint decoded_index = (dim);                                               \
+    if ((op) == 3u || (op) == 4u) {                                           \
+      uint bword = uint(buf.values[(base) + ((slot) >> 2u)]);                 \
+      uint b = BYTE_AT(bword, (slot) & 3u);                                   \
+      if ((op) == 4u && (b & 0x80u) != 0u) {                                  \
+        b |= 0xFFFFFF00u;                                                     \
+      }                                                                       \
+      decoded_index = b < 0x80000000u ? b : (dim) + b;                        \
+    } else if ((op) == 5u || (op) == 6u) {                                    \
+      uint hword = uint(buf.values[(base) + ((slot) >> 1u)]);                 \
+      uint h = ((slot) & 1u) == 0u ? (hword & 0xFFFFu) : (hword >> 16u);      \
+      if ((op) == 6u && (h & 0x8000u) != 0u) {                                \
+        h |= 0xFFFF0000u;                                                     \
+      }                                                                       \
+      decoded_index = h < 0x80000000u ? h : (dim) + h;                        \
+    } else {                                                                  \
+      uint word = uint(buf.values[(base) + (slot)]);                          \
+      if ((op) == 0u) {                                                       \
+        decoded_index = word < 0x80000000u ? word : (dim) + word;             \
+      } else if ((op) == 1u) {                                                \
+        decoded_index = word;                                                 \
+      } else {                                                                \
+        uint high = uint(buf.values[(base) + (slot) + 1u]);                   \
+        if (high == 0u) {                                                     \
+          decoded_index = word;                                               \
+        } else if (high == 0xFFFFFFFFu) {                                     \
+          decoded_index = (dim) + word;                                       \
+        }                                                                     \
+      }                                                                       \
+    }                                                                         \
+    (out_index) = decoded_index;                                              \
+  }
+
+void main() {
+  uint r = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  if (r >= params.count) {
+    return;
+  }
+  uint dim = params.reduce_size;
+  uint row_v4 = params.matrix_m;
+  uint word_slot = params.operation == 2u ? (r + r) : r;
+  uint idx;
+  DECODE_INDEX(indices_data, params.rhs_offset, word_slot, params.operation, dim, idx);
+
+  uint out_base = params.output_offset + r * row_v4;
+  uint tid = gl_LocalInvocationID.x;
+  if (idx < dim) {
+    uint in_base = params.lhs_offset + idx * row_v4;
+    for (uint v = tid; v < row_v4; v += 128u) {
+      output_data.values[out_base + v] = input_data.values[in_base + v];
+    }
+  } else {
+    for (uint v = tid; v < row_v4; v += 128u) {
+      output_data.values[out_base + v] = uvec4(0u);
+    }
+  }
+}

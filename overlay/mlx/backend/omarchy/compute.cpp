@@ -78,6 +78,7 @@
 #include "elementwise_power_f16.h"
 #include "elementwise_power_f32.h"
 #include "take_bf16.h"
+#include "take_row_vec4.h"
 #include "take_f16.h"
 #include "take_f32.h"
 #include "take_multi_bf16.h"
@@ -1305,6 +1306,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {take_f16, take_f16_size};
     case ComputeKernel::TakeBF16:
       return {take_bf16, take_bf16_size};
+    case ComputeKernel::TakeRowVec4:
+      return {take_row_vec4, take_row_vec4_size};
     case ComputeKernel::TakeU32:
       return {take_u32, take_u32_size};
     case ComputeKernel::TakeU16:
