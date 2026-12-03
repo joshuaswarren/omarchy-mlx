@@ -5633,7 +5633,7 @@ def _alpha_dropout(a, p=0.5, train=False):
     b = -aa * alpha_p * float(p)
     mask = (mx.random.uniform(shape=x.shape) < 1.0 - float(p)).astype(
         x.dtype)
-    return aa * (x * mask + alpha_p * (1 - mask) + b)
+    return aa * (x * mask + alpha_p * (1 - mask)) + b
 
 
 def _convolution(a, w, b=None, stride=None, padding=None, dilation=None,

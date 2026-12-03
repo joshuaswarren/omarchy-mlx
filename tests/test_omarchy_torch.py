@@ -3772,7 +3772,12 @@ class TestHistogramFamily(unittest.TestCase):
         log_sigmoid/logit/threshold/glu/diagonal/masked_scatter/unfold/
         upsample_nearest2d/rrelu_with_noise backwards, the dropout trio
         and the convolution dispatcher — parity vs aten."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
         aten = torch.ops.aten
+
+        from mlx.omarchy_torch import ATEN_TABLE
 
         def m(t):
             return mx.array(t.detach().numpy())
@@ -3928,6 +3933,20 @@ class TestHistogramFamily(unittest.TestCase):
         ck("alpha_eval", ATEN_TABLE["alpha_dropout"](
             m(torch.ones(3) * 2), 0.5, False),
            aten.alpha_dropout(torch.ones(3) * 2, 0.5, False))
+        # alpha_dropout train: each element is x*aa+b (kept) or
+        # alpha_p*aa+b (dropped) — b = -aa*alpha_p*p is added AFTER the
+        # aa scaling, not inside it (regression: b inside the product
+        # was scaled by aa a second time).
+        p, alpha_p = 0.5, -1.7580993408473766
+        aa = (1.0 - p) ** -0.5
+        b = -aa * alpha_p * p
+        xv = torch.randn(512)
+        out = np.array(ATEN_TABLE["alpha_dropout"](m(xv), p, True))
+        keep = xv.numpy() * aa + b
+        drop = np.full(out.shape, alpha_p * aa + b)
+        ok = np.isclose(out, keep, atol=1e-5) | np.isclose(out, drop,
+                                                         atol=1e-5)
+        self.assertTrue(ok.all(), out[~ok][:4])
         g = torch.randn(4)
         mk = torch.tensor([True, False, True, False])
         ck("dropout_bwd", ATEN_TABLE["native_dropout_backward"](
