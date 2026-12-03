@@ -828,6 +828,31 @@ TEST_CASE("the small-M qmm prefill arm on G16S: the occupancy floor governs") {
   CHECK(coopmat_tile_rows(23u, 2u, named_caps(m1max), false) == 16u);
 }
 
+namespace {
+
+// Saves and restores one environment variable so a test can pin an
+// unset state without leaking it (pattern: EnvGuard in test_runtime.cpp).
+struct EnvGuard {
+  const char* name;
+  bool had_value = false;
+  std::string value;
+  explicit EnvGuard(const char* n) : name(n) {
+    if (const char* current = std::getenv(name)) {
+      had_value = true;
+      value = current;
+    }
+  }
+  ~EnvGuard() {
+    if (had_value) {
+      setenv(name, value.c_str(), 1);
+    } else {
+      unsetenv(name);
+    }
+  }
+};
+
+}  // namespace
+
 TEST_CASE("register-blocked f32 matmul matches the 16x16 tile bit for bit") {
   if (!compute_available()) {
     return;
@@ -840,6 +865,9 @@ TEST_CASE("register-blocked f32 matmul matches the 16x16 tile bit for bit") {
     return;
   }
   Stream stream = gpu_stream();
+  // The 16-row slice compares against the 16x16 tile, not the split-K route.
+  EnvGuard splitk("MLX_OMARCHY_MATMUL_SPLITK_F32");
+  setenv("MLX_OMARCHY_MATMUL_SPLITK_F32", "0", 1);
   // Without the cooperative matrix, f32 at matrix_m >= 32 runs the
   // 64x64 register-blocked tile (MatmulRbF32) and a 16-row slice of A
   // runs the 16x16 tile (MatmulF32). Both visit k in ascending order
@@ -1217,6 +1245,9 @@ TEST_CASE("direct cooperative-matrix matmul matches the 16-row slices in every o
   }
   Stream stream = gpu_stream();
   const NoNaxC16 no_nax;
+  // Tail slices under 16 f32 rows compare against the 16x16 tile, not split-K.
+  EnvGuard splitk("MLX_OMARCHY_MATMUL_SPLITK_F32");
+  setenv("MLX_OMARCHY_MATMUL_SPLITK_F32", "0", 1);
   // On a cooperative-matrix device, f16 and f32 with m >= 32 take
   // MatmulDirect, and bf16 does too where the bf16 shape exists
   // (cooperative_matrix_bf16_8); every 16-row slice of A runs the 16x16
@@ -2952,31 +2983,6 @@ TEST_CASE("gather qmm gathers experts with scales and biases") {
     expect_close_tol(readback_f32(stream, wide_out), wide_expected, 1e-5, 1e-4);
   }
 }
-
-namespace {
-
-// Saves and restores one environment variable so a test can pin an
-// unset state without leaking it (pattern: EnvGuard in test_runtime.cpp).
-struct EnvGuard {
-  const char* name;
-  bool had_value = false;
-  std::string value;
-  explicit EnvGuard(const char* n) : name(n) {
-    if (const char* current = std::getenv(name)) {
-      had_value = true;
-      value = current;
-    }
-  }
-  ~EnvGuard() {
-    if (had_value) {
-      setenv(name, value.c_str(), 1);
-    } else {
-      unsetenv(name);
-    }
-  }
-};
-
-}  // namespace
 
 TEST_CASE("gather qmm subgroup kernel matches scalar at decode shapes") {
   if (!compute_available()) {
@@ -11031,6 +11037,11 @@ TEST_CASE("f32 coopmat shape gate skips narrow shapes and keeps square shapes") 
   const auto& caps = omarchy::device(0).capabilities();
   const bool coopmat_device = caps.cooperative_matrix_f32_8 &&
       caps.subgroup_size == 32u && !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT");
+  const char* splitk_env = std::getenv("MLX_OMARCHY_MATMUL_SPLITK_F32");
+  const bool splitk_device =
+      !(splitk_env != nullptr && splitk_env[0] == '0') &&
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
 
   auto check_case = [&](int m, int k, int n, bool expect_coopmat) {
     std::vector<float> av(static_cast<size_t>(m) * k);
@@ -11062,6 +11073,8 @@ TEST_CASE("f32 coopmat shape gate skips narrow shapes and keeps square shapes") 
     } else if (m >= 32 && n >= 16 &&
                !omarchy::env_flag("MLX_OMARCHY_NO_MATMUL_RB_F32")) {
       CHECK_EQ(dispatched, omarchy::ComputeKernel::MatmulRbF32);
+    } else if (m <= 16 && k >= 32 && splitk_device) {
+      CHECK_EQ(dispatched, omarchy::ComputeKernel::MatmulSplitKF32);
     } else {
       CHECK_EQ(dispatched, omarchy::ComputeKernel::MatmulF32);
     }
@@ -11080,6 +11093,126 @@ TEST_CASE("f32 coopmat shape gate skips narrow shapes and keeps square shapes") 
   // Square/prefill shapes keep coopmat where it wins.
   check_case(16, 16, 16, true);
   check_case(64, 64, 64, true);
+}
+
+// Small-M f32 products at the Inkling-2 decode shapes (M <= 16, K 2304: the router
+// GEMV and the depth-attention scores; M 1, K 64, N 2304) run MatmulSplitKF32 on a
+// device with 32-lane subgroups, and MLX_OMARCHY_MATMUL_SPLITK_F32=0 keeps the 16x16
+// tile. Lane l sums k = l, l + 32, ... with fma and subgroupAdd folds the 32 partials,
+// so every output stays within (ceil(K / 32) + 31) unit roundoffs of sum |a_k b_k|
+// from an fp64 contraction (a chain of ceil(K / 32) fmas, then any order of 32 terms).
+// Cases cover both operand layouts, a K tail, a batch with a broadcast operand, and
+// addmm's alpha * AB + beta * C.
+TEST_CASE("small-M f32 matmul spreads K over a subgroup within the fp64 bound") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  EnvGuard splitk("MLX_OMARCHY_MATMUL_SPLITK_F32");
+  unsetenv("MLX_OMARCHY_MATMUL_SPLITK_F32");
+  const auto& caps = omarchy::device(0).capabilities();
+  const bool splitk_device =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  struct Case {
+    int batch, m, k, n;
+    bool a_transposed, b_transposed, broadcast_b, with_c;
+  };
+  for (const Case& c : {Case{1, 1, 2304, 128, false, true, false, false},
+                        Case{1, 3, 2304, 1, false, false, false, false},
+                        Case{1, 5, 2304, 1, false, true, false, false},
+                        Case{1, 4, 2304, 3, false, false, false, false},
+                        Case{1, 1, 64, 2304, false, false, false, false},
+                        Case{1, 15, 2309, 37, true, true, false, false},
+                        Case{3, 2, 1000, 9, false, false, true, false},
+                        Case{2, 4, 515, 12, false, true, false, true}}) {
+    std::vector<float> av(static_cast<size_t>(c.batch) * c.m * c.k);
+    std::vector<float> bv(static_cast<size_t>(c.broadcast_b ? 1 : c.batch) * c.k * c.n);
+    std::vector<float> cv(static_cast<size_t>(c.batch) * c.n);
+    for (size_t i = 0; i < av.size(); ++i) {
+      av[i] = std::sin(0.37f * static_cast<float>(i) + 0.1f) * 1.7f;
+    }
+    for (size_t i = 0; i < bv.size(); ++i) {
+      bv[i] = std::cos(0.71f * static_cast<float>(i)) * 0.9f;
+    }
+    for (size_t i = 0; i < cv.size(); ++i) {
+      cv[i] = 0.25f - static_cast<float>(i % 11) / 8.0f;
+    }
+    // a(batch, row, inner) and b(batch, inner, col) in their stored layouts.
+    auto a_at = [&](int batch, int row, int inner) {
+      return c.a_transposed ? av[(static_cast<size_t>(batch) * c.k + inner) * c.m + row]
+                            : av[(static_cast<size_t>(batch) * c.m + row) * c.k + inner];
+    };
+    auto b_at = [&](int batch, int inner, int col) {
+      const size_t base = c.broadcast_b ? 0 : static_cast<size_t>(batch) * c.k * c.n;
+      return c.b_transposed ? bv[base + static_cast<size_t>(col) * c.k + inner]
+                            : bv[base + static_cast<size_t>(inner) * c.n + col];
+    };
+    array a(av.begin(), c.a_transposed ? Shape{c.batch, c.k, c.m} : Shape{c.batch, c.m, c.k},
+            float32);
+    const int b_batch = c.broadcast_b ? 1 : c.batch;
+    array b(bv.begin(), c.b_transposed ? Shape{b_batch, c.n, c.k} : Shape{b_batch, c.k, c.n},
+            float32);
+    array bias(cv.begin(), Shape{c.batch, 1, c.n}, float32);
+    if (c.a_transposed) {
+      a = swapaxes(a, 1, 2, stream);
+    }
+    if (c.b_transposed) {
+      b = swapaxes(b, 1, 2, stream);
+    }
+    eval({a, b, bias});
+    const float alpha = c.with_c ? 0.5f : 1.0f;
+    const float beta = 2.0f;
+    auto run = [&]() {
+      array out = c.with_c ? addmm(bias, a, b, alpha, beta, stream) : matmul(a, b, stream);
+      eval(out);
+      omarchy::get_command_encoder(stream).synchronize();
+      return std::make_pair(readback_f32(stream, out),
+                            omarchy::trace::counters().last_dispatched_kernel.load());
+    };
+    INFO("batch=" << c.batch << " m=" << c.m << " k=" << c.k << " n=" << c.n << " aT="
+                  << c.a_transposed << " bT=" << c.b_transposed << " c=" << c.with_c);
+    const auto split_run = run();
+    setenv("MLX_OMARCHY_MATMUL_SPLITK_F32", "0", 1);
+    const auto tile_run = run();
+    unsetenv("MLX_OMARCHY_MATMUL_SPLITK_F32");
+    const std::vector<float>& split = split_run.first;
+    const std::vector<float>& tile = tile_run.first;
+    const int64_t splitk_id = static_cast<int64_t>(omarchy::ComputeKernel::MatmulSplitKF32);
+    CHECK_EQ(split_run.second == splitk_id, splitk_device);
+    CHECK_NE(tile_run.second, splitk_id);
+    REQUIRE_EQ(split.size(), static_cast<size_t>(c.batch) * c.m * c.n);
+    const double u = std::ldexp(1.0, -24);
+    const double chain = std::ceil(c.k / 32.0) + 31.0;
+    for (int batch = 0; batch < c.batch; ++batch) {
+      for (int row = 0; row < c.m; ++row) {
+        for (int col = 0; col < c.n; ++col) {
+          double sum = 0.0;
+          double magnitude = 0.0;
+          for (int inner = 0; inner < c.k; ++inner) {
+            const double p =
+                static_cast<double>(a_at(batch, row, inner)) * b_at(batch, inner, col);
+            sum += p;
+            magnitude += std::fabs(p);
+          }
+          double want = alpha * sum;
+          double bound = (chain + 1.0) * u * std::fabs(alpha) * magnitude;
+          if (c.with_c) {
+            const double term = beta * static_cast<double>(cv[batch * c.n + col]);
+            want += term;
+            bound += 2.0 * u * (std::fabs(want) + std::fabs(term));
+          }
+          const size_t at = (static_cast<size_t>(batch) * c.m + row) * c.n + col;
+          INFO("row=" << row << " col=" << col << " want=" << want << " got=" << split[at]);
+          CHECK(std::fabs(split[at] - want) <= bound);
+          CHECK(std::fabs(tile[at] - want) <=
+                2.0 * (c.k + 2.0) * u * std::fabs(alpha) * magnitude +
+                    (c.with_c ? 2.0 * u * (std::fabs(want) + 2.0 * std::fabs(cv[batch * c.n + col]))
+                              : 0.0));
+        }
+      }
+    }
+  }
 }
 
 TEST_CASE("GatherMmTileCoopmat16BF16 matches reference for sorted BF16 MoE in both B layouts") {
