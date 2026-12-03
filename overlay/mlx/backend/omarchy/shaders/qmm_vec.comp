@@ -238,7 +238,7 @@ layout(local_size_x = SLOTS_PER_GROUP * QMM_LANES) in;
 
 #if (defined(USE_FP16) || defined(USE_BF16)) && \
     (defined(QMM_VEC_Q4_WORD) || defined(QMM_VEC_Q2_WORD) || \
-     defined(QMM_VEC_Q3_WORD))
+     defined(QMM_VEC_Q3_WORD) || defined(QMM_VEC_FP_WORD))
 // Decode x rows are 16-byte aligned by dispatch. Reading eight packed halves
 // at once keeps native's half arithmetic while avoiding eight scalar loads.
 layout(set = 0, binding = 0, std430) readonly buffer InputX {
@@ -966,6 +966,72 @@ uint q6_at(uint e, uint c0, uint c1, uint c2) {
   precise float bias_term = input_sum * bias; \
   accumulator += fma(scale, dot, bias_term); \
 }
+#endif
+#ifdef QMM_VEC_FP_WORD
+// Sixteen x values for one word-pair lane step. The f16/bf16 builds
+// read two uvec4s of the packed view (x_row is 16-byte aligned by
+// dispatch) and widen to float; f32 keeps sixteen scalar loads. Every
+// value equals the scalar LOAD_VALUE, so the fma chains below stay
+// bit-identical.
+#ifdef USE_FP16
+#define FP_WORD_X16(x_base) \
+  uvec4 xw_a_ = OUTGATE_XWORDS(x_base); \
+  uvec4 xw_b_ = OUTGATE_XWORDS((x_base) + 8u); \
+  float x0 = float(unpackFloat2x16(xw_a_.x).x); \
+  float x1 = float(unpackFloat2x16(xw_a_.x).y); \
+  float x2 = float(unpackFloat2x16(xw_a_.y).x); \
+  float x3 = float(unpackFloat2x16(xw_a_.y).y); \
+  float x4 = float(unpackFloat2x16(xw_a_.z).x); \
+  float x5 = float(unpackFloat2x16(xw_a_.z).y); \
+  float x6 = float(unpackFloat2x16(xw_a_.w).x); \
+  float x7 = float(unpackFloat2x16(xw_a_.w).y); \
+  float x8 = float(unpackFloat2x16(xw_b_.x).x); \
+  float x9 = float(unpackFloat2x16(xw_b_.x).y); \
+  float x10 = float(unpackFloat2x16(xw_b_.y).x); \
+  float x11 = float(unpackFloat2x16(xw_b_.y).y); \
+  float x12 = float(unpackFloat2x16(xw_b_.z).x); \
+  float x13 = float(unpackFloat2x16(xw_b_.z).y); \
+  float x14 = float(unpackFloat2x16(xw_b_.w).x); \
+  float x15 = float(unpackFloat2x16(xw_b_.w).y);
+#elif defined(USE_BF16)
+#define FP_WORD_X16(x_base) \
+  uvec4 xw_a_ = OUTGATE_XWORDS(x_base); \
+  uvec4 xw_b_ = OUTGATE_XWORDS((x_base) + 8u); \
+  float x0 = uintBitsToFloat((xw_a_.x & 0xFFFFu) << 16u); \
+  float x1 = uintBitsToFloat(xw_a_.x & 0xFFFF0000u); \
+  float x2 = uintBitsToFloat((xw_a_.y & 0xFFFFu) << 16u); \
+  float x3 = uintBitsToFloat(xw_a_.y & 0xFFFF0000u); \
+  float x4 = uintBitsToFloat((xw_a_.z & 0xFFFFu) << 16u); \
+  float x5 = uintBitsToFloat(xw_a_.z & 0xFFFF0000u); \
+  float x6 = uintBitsToFloat((xw_a_.w & 0xFFFFu) << 16u); \
+  float x7 = uintBitsToFloat(xw_a_.w & 0xFFFF0000u); \
+  float x8 = uintBitsToFloat((xw_b_.x & 0xFFFFu) << 16u); \
+  float x9 = uintBitsToFloat(xw_b_.x & 0xFFFF0000u); \
+  float x10 = uintBitsToFloat((xw_b_.y & 0xFFFFu) << 16u); \
+  float x11 = uintBitsToFloat(xw_b_.y & 0xFFFF0000u); \
+  float x12 = uintBitsToFloat((xw_b_.z & 0xFFFFu) << 16u); \
+  float x13 = uintBitsToFloat(xw_b_.z & 0xFFFF0000u); \
+  float x14 = uintBitsToFloat((xw_b_.w & 0xFFFFu) << 16u); \
+  float x15 = uintBitsToFloat(xw_b_.w & 0xFFFF0000u);
+#else
+#define FP_WORD_X16(x_base) \
+  float x0 = LOAD_VALUE(input_x.values[(x_base)]); \
+  float x1 = LOAD_VALUE(input_x.values[(x_base) + 1u]); \
+  float x2 = LOAD_VALUE(input_x.values[(x_base) + 2u]); \
+  float x3 = LOAD_VALUE(input_x.values[(x_base) + 3u]); \
+  float x4 = LOAD_VALUE(input_x.values[(x_base) + 4u]); \
+  float x5 = LOAD_VALUE(input_x.values[(x_base) + 5u]); \
+  float x6 = LOAD_VALUE(input_x.values[(x_base) + 6u]); \
+  float x7 = LOAD_VALUE(input_x.values[(x_base) + 7u]); \
+  float x8 = LOAD_VALUE(input_x.values[(x_base) + 8u]); \
+  float x9 = LOAD_VALUE(input_x.values[(x_base) + 9u]); \
+  float x10 = LOAD_VALUE(input_x.values[(x_base) + 10u]); \
+  float x11 = LOAD_VALUE(input_x.values[(x_base) + 11u]); \
+  float x12 = LOAD_VALUE(input_x.values[(x_base) + 12u]); \
+  float x13 = LOAD_VALUE(input_x.values[(x_base) + 13u]); \
+  float x14 = LOAD_VALUE(input_x.values[(x_base) + 14u]); \
+  float x15 = LOAD_VALUE(input_x.values[(x_base) + 15u]);
+#endif
 #endif
 #ifdef QMM_VEC_Q4_WORD
 // One x quad against the low 16 bits of `packed` (nibbles low first).
@@ -5082,6 +5148,7 @@ void main() {
           float scale = e8m0_decode(byte_at(
               scale_bias.values[scale_addr >> 2u], scale_addr & 3u));
           uint xb = params.lhs_offset + b * params.matrix_k + wp * 16u;
+          FP_WORD_X16(xb)
           float v0 = scale * fp4_decode(word_lo & 0xFu);
           float v1 = scale * fp4_decode((word_lo >> 4u) & 0xFu);
           float v2 = scale * fp4_decode((word_lo >> 8u) & 0xFu);
@@ -5099,32 +5166,21 @@ void main() {
           float w6v = scale * fp4_decode((word_hi >> 24u) & 0xFu);
           float w7v = scale * fp4_decode((word_hi >> 28u) & 0xFu);
           precise float inner_lo = fma(
-              LOAD_VALUE(input_x.values[xb + 7u]), v7,
-              fma(LOAD_VALUE(input_x.values[xb + 6u]), v6,
-                  fma(LOAD_VALUE(input_x.values[xb + 5u]), v5,
-                      fma(LOAD_VALUE(input_x.values[xb + 4u]), v4,
-                          fma(LOAD_VALUE(input_x.values[xb + 3u]), v3,
-                              fma(LOAD_VALUE(input_x.values[xb + 2u]),
-                                  v2,
-                                  fma(LOAD_VALUE(
-                                          input_x.values[xb + 1u]),
-                                      v1,
-                                      LOAD_VALUE(input_x.values[xb]) *
-                                          v0)))))));
+              x7, v7,
+              fma(x6, v6,
+                  fma(x5, v5,
+                      fma(x4, v4,
+                          fma(x3, v3,
+                              fma(x2, v2,
+                                  fma(x1, v1, x0 * v0)))))));
           precise float inner_hi = fma(
-              LOAD_VALUE(input_x.values[xb + 15u]), w7v,
-              fma(LOAD_VALUE(input_x.values[xb + 14u]), w6v,
-                  fma(LOAD_VALUE(input_x.values[xb + 13u]), w5v,
-                      fma(LOAD_VALUE(input_x.values[xb + 12u]), w4v,
-                          fma(LOAD_VALUE(input_x.values[xb + 11u]), w3v,
-                              fma(LOAD_VALUE(input_x.values[xb + 10u]),
-                                  w2v,
-                                  fma(LOAD_VALUE(
-                                          input_x.values[xb + 9u]),
-                                      w1v,
-                                      LOAD_VALUE(
-                                          input_x.values[xb + 8u]) *
-                                          w0v)))))));
+              x15, w7v,
+              fma(x14, w6v,
+                  fma(x13, w5v,
+                      fma(x12, w4v,
+                          fma(x11, w3v,
+                              fma(x10, w2v,
+                                  fma(x9, w1v, x8 * w0v)))))));
           accumulator += inner_lo;
           accumulator += inner_hi;
         }
