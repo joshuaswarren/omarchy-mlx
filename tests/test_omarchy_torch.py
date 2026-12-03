@@ -528,6 +528,24 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         # rrelu in training mode samples noise — no deterministic lowering.
         with self.assertRaises(Exception):
             ATEN_TABLE["rrelu"](mx.array(x.numpy()), 0.125, 0.3333, True)
+        # rrelu_with_noise_functional returns (out, noise): eval uses the
+        # mean slope and passes noise through; training samples noise in
+        # [lower, upper] on device, so we assert range not exact draws.
+        nf = torch.full(x.shape, 9.0)
+        go, gn = ATEN_TABLE["rrelu_with_noise_functional"](
+            mx.array(x.numpy()), mx.array(nf.numpy()), 0.1, 0.5, False)
+        ro, rn = torch.ops.aten.rrelu_with_noise_functional(
+            x, nf.clone(), 0.1, 0.5, False)
+        self.assertTrue(np.allclose(np.array(go), ro.numpy(), atol=1e-6))
+        self.assertTrue(np.allclose(np.array(gn), rn.numpy(), atol=1e-6))
+        go2, gn2 = ATEN_TABLE["rrelu_with_noise_functional"](
+            mx.array(x.numpy()), mx.array(nf.numpy()), 0.1, 0.5, True)
+        gn2 = np.array(gn2)
+        xn = np.array(x.numpy())
+        self.assertTrue(((gn2 >= 0.1) & (gn2 <= 0.5)).all(), gn2)
+        self.assertTrue(np.allclose(np.array(go2),
+                                    xn * np.where(xn >= 0, 1.0, gn2),
+                                    atol=1e-6))
         # threshold at x == threshold yields `value`, not x.
         got = np.array(ATEN_TABLE["threshold"](mx.zeros((2,)), 0.0, -3.0))
         self.assertTrue((got == -3.0).all(), got)
@@ -2639,6 +2657,165 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         self.assertTrue(torch.allclose(got, ref, atol=1e-5), (got, ref))
 
 
+class TestStatsLinalgRemainder(unittest.TestCase):
+    """PT-AL-an: correction-aware moments (var/var_mean/std_mean), topk,
+    aten.svd thin/full shapes, matrix property ops (mT/mH/matrix_H/
+    numpy_T), the linalg stragglers (matrix_sqrth, polar, ldl_factor_ex,
+    ldl_solve, powsum) and float_power — parity vs the aten overloads."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import mlx  # noqa: F401
+            import numpy  # noqa: F401
+            import torch  # noqa: F401
+        except ImportError as exc:
+            raise unittest.SkipTest(f"mlx/torch unavailable: {exc}")
+        import mlx.omarchy_torch  # noqa: F401  (registers ATEN_TABLE)
+
+    def test_stats_linalg_remainder_parity(self):
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        def to_t(v):
+            return torch.from_numpy(np.array(v))
+
+        def close(name, got, ref, tol=1e-4):
+            self.assertTrue(torch.allclose(to_t(got), ref, atol=tol,
+                                           equal_nan=True), (name,))
+
+        torch.manual_seed(7)
+        m = torch.randn(4, 5)
+        mm = mx.array(m.numpy())
+
+        # moments: correction/dim/keepdim overloads
+        close("var.correction",
+              ATEN_TABLE["var.correction"](mm, dim=[0, 1], correction=1.5),
+              torch.ops.aten.var.correction(m, dim=[0, 1], correction=1.5))
+        close("var.dim", ATEN_TABLE["var.dim"](mm, 0, True),
+              torch.ops.aten.var.dim(m, 0, True))
+        close("var flat", ATEN_TABLE["var"](mm),
+              torch.ops.aten.var.default(m))
+        gv, gm = ATEN_TABLE["var_mean.correction"](mm, dim=1,
+                                                 correction=0.0)
+        rv, rm = torch.ops.aten.var_mean.correction(m, dim=1,
+                                                    correction=0.0)
+        close("var_mean v", gv, rv)
+        close("var_mean m", gm, rm)
+        gs, gm2 = ATEN_TABLE["std_mean.correction"](mm, dim=[0])
+        rs, rm2 = torch.ops.aten.std_mean.correction(m, dim=[0])
+        close("std_mean s", gs, rs)
+        close("std_mean m", gm2, rm2)
+        close("std.correction",
+              ATEN_TABLE["std.correction"](mm, dim=1, correction=0),
+              torch.ops.aten.std.correction(m, dim=1, correction=0))
+
+        # topk values + indices
+        vals, idx = ATEN_TABLE["topk"](mm, 3, dim=1)
+        rv, ri = torch.ops.aten.topk.default(m, 3)
+        close("topk vals", vals, rv)
+        self.assertTrue(torch.equal(to_t(idx), ri), (np.array(idx), ri))
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["topk"](mm, 6, dim=1)
+
+        # svd: sign-ambiguous columns — check S exactly and U S V' round
+        # trips, plus the thin/full output shapes.
+        for some in (True, False):
+            u, s, v = ATEN_TABLE["svd"](mm, some)
+            ru, rs, rv = torch.ops.aten.svd.default(m, some)
+            self.assertEqual(tuple(u.shape), tuple(ru.shape))
+            self.assertEqual(tuple(v.shape), tuple(rv.shape))
+            close("svd s", s, rs)
+            k = min(m.shape[-2], m.shape[-1])
+            rec = to_t(u)[..., :k] @ torch.diag(to_t(s)) @ to_t(v)[..., :k].T
+            self.assertTrue(torch.allclose(rec, m, atol=1e-4),
+                            (some, rec, m))
+
+        # matrix property ops
+        c = torch.randn(2, 3, dtype=torch.cfloat)
+        cm = mx.array(c.numpy())
+        close("mH", ATEN_TABLE["mH"](cm), torch.ops.aten.mH(c))
+        m2 = torch.randn(2, 3)
+        m2m = mx.array(m2.numpy())
+        close("mT", ATEN_TABLE["mT"](m2m), torch.ops.aten.mT(m2))
+        close("matrix_H", ATEN_TABLE["matrix_H"](cm),
+              torch.ops.aten.matrix_H(c))
+        t3 = torch.randn(2, 3, 4)
+        close("numpy_T", ATEN_TABLE["numpy_T"](mx.array(t3.numpy())),
+              torch.ops.aten.numpy_T(t3))
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["mT"](mx.array(torch.randn(5).numpy()))
+
+        # linalg stragglers on SPD input
+        s3 = torch.randn(3, 3)
+        s3 = s3 @ s3.T + torch.eye(3) * 3
+        s3m = mx.array(s3.numpy())
+        close("matrix_sqrth", ATEN_TABLE["linalg_matrix_sqrth"](s3m),
+              torch.ops.aten.linalg_matrix_sqrth(s3))
+        # aten silently reads one triangle on non-Hermitian input; we
+        # defer rather than silently wrong-answer.
+        nh = torch.randn(3, 3)
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["linalg_matrix_sqrth"](mx.array(nh.numpy()))
+        gu, gp = ATEN_TABLE["linalg_polar"](s3m)
+        ru, rp = torch.ops.aten.linalg_polar(s3)
+        close("polar U", gu, ru)
+        close("polar P", gp, rp)
+        gld, gpiv, ginfo = ATEN_TABLE["linalg_ldl_factor_ex"](s3m)
+        rld, rpiv, rinfo = torch.ops.aten.linalg_ldl_factor_ex.default(s3)
+        close("ldl LD", gld, rld)
+        self.assertTrue(torch.equal(to_t(gpiv), rpiv))
+        self.assertEqual(int(np.array(ginfo)[()]), int(rinfo))
+        b3 = torch.randn(3, 2)
+        close("ldl_solve",
+              ATEN_TABLE["linalg_ldl_solve"](gld, gpiv,
+                                           mx.array(b3.numpy())),
+              torch.ops.aten.linalg_ldl_solve(rld, rpiv, b3))
+        v4 = torch.randn(4)
+        close("powsum", ATEN_TABLE["linalg__powsum"](
+            mx.array(v4.numpy()), 3.0),
+              torch.ops.aten.linalg__powsum.default(v4, 3))
+        close("matrix_exp alias", ATEN_TABLE["linalg_matrix_exp"](s3m),
+              torch.ops.aten.linalg_matrix_exp(s3))
+
+        # float_power promotes to float; f64 is unrepresentable so the
+        # compare is against torch's f64 result cast down.
+        close("float_power TS",
+              ATEN_TABLE["float_power.Tensor_Scalar"](m2m, 2),
+              torch.ops.aten.float_power.Tensor_Scalar(m2, 2).float())
+        close("float_power TT",
+              ATEN_TABLE["float_power.Tensor_Tensor"](m2m, m2m),
+              torch.ops.aten.float_power.Tensor_Tensor(m2, m2).float())
+
+        # in-place / metadata spellings
+        sq = torch.randn(1, 2, 1)
+        close("squeeze_", ATEN_TABLE["squeeze_"](mx.array(sq.numpy())),
+              torch.ops.aten.squeeze_(sq))
+        self.assertTrue(np.array_equal(
+            np.array(ATEN_TABLE["detach_"](m2m)), m2.numpy()))
+
+        # native_group_norm: 4-D and 3-D, with and without affine
+        for gn in (torch.randn(2, 4, 3, 2), torch.randn(2, 4, 5)):
+            gnm = mx.array(gn.numpy())
+            N, C = gn.shape[0], gn.shape[1]
+            HxW = int(np.prod(gn.shape[2:]))
+            w, b = torch.randn(C), torch.randn(C)
+            for wf, bf in ((w, b), (None, None)):
+                ry, rm, rr = torch.ops.aten.native_group_norm(
+                    gn, wf, bf, N, C, HxW, 2, 0.1)
+                gy, gm, gr = ATEN_TABLE["native_group_norm"](
+                    gnm,
+                    mx.array(wf.numpy()) if wf is not None else None,
+                    mx.array(bf.numpy()) if bf is not None else None,
+                    N, C, HxW, 2, 0.1)
+                close("gn Y", gy, ry)
+                close("gn mean", gm, rm)
+                close("gn rstd", gr, rr)
+
+
 class TestHistogramFamily(unittest.TestCase):
     """PT-HIST-a: the wheel backend lowers aten.histc and aten.histogram —
     bins, range and weight parameters — with fp32 and int64 parity against
@@ -4088,7 +4265,7 @@ class TestHistogramFamily(unittest.TestCase):
                           ("fft_ihfftn", torch.fft.ihfftn)):
             inp = xm if name[4] == 'h' else xrm
             tin = x if name[4] == 'h' else xr
-            eq(ATEN_TABLE[name](im if False else inp), tfn(tin), name)
+            eq(ATEN_TABLE[name](inp), tfn(tin), name)
             eq(ATEN_TABLE[name](inp, None, None, "forward"),
                tfn(tin, norm="forward"), f"{name} fwd")
         eq(ATEN_TABLE["fft_hfftn"](xm, [4, 9], None, None),
