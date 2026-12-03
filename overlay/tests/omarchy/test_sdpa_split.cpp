@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <limits>
 #include <string>
@@ -1248,6 +1249,18 @@ TEST_CASE("omarchy fast::depth_attention fused shader matches fallback") {
       caps.max_compute_work_group_invocations >= 256u &&
       caps.max_compute_work_group_size[0] >= 256u &&
       caps.max_compute_shared_memory_size >= 1152u;
+  const char* sg32_env = std::getenv("MLX_OMARCHY_INKLING_SG32");
+  const bool sg32_on =
+      !(sg32_env != nullptr && std::strcmp(sg32_env, "0") == 0);
+  const char* depth_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+  const bool depth_split =
+      sg32_on &&
+      !(depth_env != nullptr && std::strcmp(depth_env, "0") == 0) &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      dev.compute().binding_limit() >= 4u &&
+      caps.max_compute_shared_memory_size >= 64u;
 
   struct Case {
     int K;
@@ -1318,7 +1331,9 @@ TEST_CASE("omarchy fast::depth_attention fused shader matches fallback") {
               << " max_abs=" << max_abs << " disp=" << disp_count);
     CHECK(max_abs < 1e-5);
     if (fused_ready && !sc.sliced) {
-      CHECK(disp_count == 1u);
+      const bool dch = (sc.D + 255) / 256 > 1;
+      const bool rows = static_cast<size_t>(sc.B) * sc.L * sc.Q <= 32u;
+      CHECK(disp_count == (depth_split && dch && rows ? 2u : 1u));
     }
   }
 }
@@ -1335,6 +1350,21 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
       caps.max_compute_work_group_invocations >= 256u &&
       caps.max_compute_work_group_size[0] >= 256u &&
       caps.max_compute_shared_memory_size >= 4096u;
+  const char* sg32_env = std::getenv("MLX_OMARCHY_INKLING_SG32");
+  const bool sg32_on =
+      !(sg32_env != nullptr && std::strcmp(sg32_env, "0") == 0);
+  const char* convres_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+  const bool convres_split =
+      sg32_on &&
+      !(convres_env != nullptr && std::strcmp(convres_env, "0") == 0) &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      dev.compute().binding_limit() >= 8u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      caps.max_compute_shared_memory_size >= 64u;
+
 
   uint32_t seed = 20261202u;
   auto next_val = [&](float amp = 1.2f) -> float {
@@ -1723,7 +1753,18 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
       CHECK(max_diff(fused[0], ref[0]) < 1e-2);
       CHECK(max_diff(fused[1], ref[1]) < 1e-2);
       CHECK(max_diff(fused[2], ref[2]) == 0.0);
-      if (fused_ready && dev.compute().binding_limit() >= 7u) CHECK(dc == 1u);
+      if (fused_ready && dev.compute().binding_limit() >= 7u) {
+        CHECK(dc == (convres_split ? 2u : 1u));
+      }
+    }
+    if (convres_split && dev.compute().binding_limit() >= 7u) {
+      setenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT", "0", 1);
+      const uint64_t d0 = dispatches();
+      auto nosplit = fast::inkling_post_attn_conv_norm(st, x, w, br, inv_scale, 1e-6f, true, stream);
+      eval(nosplit);
+      omarchy::get_command_encoder(stream).synchronize();
+      unsetenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+      CHECK(dispatches() - d0 == 1u);
     }
   }
 
@@ -1749,7 +1790,19 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
     CHECK(max_diff(fused[0], ref[0]) < 2e-2);
     CHECK(max_diff(fused[1], ref[1]) == 0.0);
     CHECK(max_diff(fused[2], ref[2]) < 2e-2);
-    if (fused_ready && dev.compute().binding_limit() >= 7u) CHECK(dc == 1u);
+    if (fused_ready && dev.compute().binding_limit() >= 7u) {
+      CHECK(dc == (convres_split ? 2u : 1u));
+    }
+    if (convres_split && dev.compute().binding_limit() >= 7u) {
+      setenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT", "0", 1);
+      const uint64_t d1 = dispatches();
+      auto nosplit = fast::inkling_post_mlp_conv_res(st, x, w, res, inv_scale, 1e-6f, stream);
+      eval(nosplit);
+      omarchy::get_command_encoder(stream).synchronize();
+      unsetenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+      CHECK(dispatches() - d1 == 1u);
+      CHECK(max_diff(nosplit[2], ref[2]) < 2e-2);
+    }
   }
 
   // 16. inkling_rel_logits_mask (L=1 full + rotating sliding + L=4 verify)
@@ -1902,6 +1955,29 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
       caps.max_compute_work_group_size[0] >= 1024u &&
       caps.max_compute_shared_memory_size >= 16640u &&
       (caps.subgroup_operations & kMsFeatures) == kMsFeatures;
+  const char* sg32_env = std::getenv("MLX_OMARCHY_INKLING_SG32");
+  const bool sg32_on =
+      !(sg32_env != nullptr && std::strcmp(sg32_env, "0") == 0);
+  const char* convres_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+  const bool convres_split =
+      sg32_on &&
+      !(convres_env != nullptr && std::strcmp(convres_env, "0") == 0) &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      dev.compute().binding_limit() >= 8u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      caps.max_compute_shared_memory_size >= 64u;
+  const char* depth_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+  const bool depth_split =
+      sg32_on &&
+      !(depth_env != nullptr && std::strcmp(depth_env, "0") == 0) &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      dev.compute().binding_limit() >= 4u &&
+      caps.max_compute_shared_memory_size >= 64u;
 
   uint32_t seed = 20261209u;
   auto next_val = [&](float amp = 1.1f) -> float {
@@ -2116,7 +2192,7 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
       CHECK(max_diff(pa_f[0], pa_ref[0]) < 2e-2);
       CHECK(max_diff(pa_f[1], pa_ref[1]) < 2e-2);
       CHECK(max_diff(pa_f[2], pa_ref[2]) == 0.0);
-      if (fused_ready) CHECK(dc_pa == 1u);
+      if (fused_ready) CHECK(dc_pa == (convres_split ? 2u : 1u));
     }
 
     // post_mlp_conv_res L=4
@@ -2133,7 +2209,7 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
     CHECK(max_diff(pm_f[0], pm_ref[0]) < 3e-2);
     CHECK(max_diff(pm_f[1], pm_ref[1]) == 0.0);
     CHECK(max_diff(pm_f[2], pm_ref[2]) < 3e-2);
-    if (fused_ready) CHECK(dc_pm == 1u);
+    if (fused_ready) CHECK(dc_pm == (convres_split ? 2u : 1u));
   }
 
   // 5. depth_attention_norm (Q=1 shared & Q=3 per-query, bf16 & f32 weight)
@@ -2157,7 +2233,18 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
       omarchy::get_command_encoder(stream).synchronize();
       const uint64_t dc = dispatches() - d0;
       CHECK(max_diff(fused, ref) < 3e-2);
-      if (fused_ready) CHECK(dc == 1u);
+      if (fused_ready) CHECK(dc == (depth_split ? 3u : 1u));
+      if (depth_split) {
+        setenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT", "0", 1);
+        const uint64_t dn = dispatches();
+        array nosplit = fast::depth_attention_norm(
+            blocks, partial, queries, nw, scale, 1e-6f, stream);
+        nosplit.eval();
+        omarchy::get_command_encoder(stream).synchronize();
+        unsetenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+        CHECK(dispatches() - dn == 1u);
+        CHECK(max_diff(nosplit, ref) < 3e-2);
+      }
     }
     // 1c. Causal multi-query (L=4) with sinks must preserve causal masking
     // (must NOT route into non-causal online decode kernel).
@@ -2797,5 +2884,188 @@ TEST_CASE("inkling_relative_attention prefill matches the composed float32 refer
     } else {
       CHECK(md == 0.0);
     }
+  }
+}
+
+TEST_CASE("omarchy Inkling decode glue batched loads match unfused reference across chunk/tail/smem boundaries") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  const Stream stream = default_stream(Device::gpu);
+  auto& dev = omarchy::device(0);
+  const auto& caps = dev.capabilities();
+  const bool fused_ready =
+      dev.compute().binding_limit() >= 7u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      caps.max_compute_shared_memory_size >= 16384u;
+  const char* sg32_env = std::getenv("MLX_OMARCHY_INKLING_SG32");
+  const bool sg32_on =
+      !(sg32_env != nullptr && std::strcmp(sg32_env, "0") == 0);
+  const char* depth_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+  const bool depth_split =
+      sg32_on &&
+      !(depth_env != nullptr && std::strcmp(depth_env, "0") == 0) &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      dev.compute().binding_limit() >= 4u &&
+      caps.max_compute_shared_memory_size >= 64u;
+  const char* convres_env =
+      std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+  const bool convres_split =
+      sg32_on &&
+      !(convres_env != nullptr && std::strcmp(convres_env, "0") == 0) &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      dev.compute().binding_limit() >= 8u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      caps.max_compute_shared_memory_size >= 64u;
+
+  uint32_t seed = 20261203u;
+  auto next_val = [&](float amp = 1.2f) -> float {
+    seed = seed * 1664525u + 1013904223u;
+    return (static_cast<float>((seed >> 8) & 0xFFFFu) / 32767.5f - 1.0f) * amp;
+  };
+  auto make_arr = [&](const Shape& shape, Dtype dt, float amp = 1.2f) -> array {
+    size_t n = 1;
+    for (auto d : shape) n *= static_cast<size_t>(d);
+    std::vector<float> buf(n);
+    for (float& v : buf) v = next_val(amp);
+    array a(buf.data(), shape, float32);
+    if (dt != float32) {
+      a = astype(a, dt, stream);
+    }
+    a.eval();
+    return a;
+  };
+  auto max_diff = [&](const array& a, const array& b) -> double {
+    auto va = flat(a, stream);
+    auto vb = flat(b, stream);
+    REQUIRE(va.size() == vb.size());
+    double m = 0.0;
+    for (size_t i = 0; i < va.size(); ++i) {
+      m = std::max(m, std::abs(double(va[i]) - double(vb[i])));
+    }
+    return m;
+  };
+
+  // 1. inkling_rms_norm_cast: tail-only (600), exact CHUNK=8 (2048),
+  //    CHUNK+tail Inkling shape (2304), and !use_smem > 3072 (3328).
+  for (int D : {600, 2048, 2304, 3328}) {
+    array x = make_arr({1, 2, D}, float32);
+    array w = make_arr({D}, bfloat16, 1.4f);
+    for (bool use_w : {false, true}) {
+      std::optional<array> wo = use_w ? std::optional<array>(w) : std::nullopt;
+      setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+      array ref = fast::inkling_rms_norm_cast(x, wo, 1e-6f, stream);
+      ref.eval();
+      unsetenv("MLX_OMARCHY_INKLING_FUSE");
+
+      const uint64_t d0 = dispatches();
+      array fused = fast::inkling_rms_norm_cast(x, wo, 1e-6f, stream);
+      fused.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t dc = dispatches() - d0;
+
+      INFO("rms_norm_cast D=" << D << " use_w=" << use_w);
+      CHECK(max_diff(fused, ref) < 2e-2);
+      if (fused_ready) CHECK(dc == 1u);
+    }
+  }
+
+  // 3. depth_attention & depth_attention_norm:
+  //    K covers chunk<4 (1, 3), exact chunk==4 / M_CHUNK=4 (4), and M_CHUNK+tail (7, 8).
+  //    D covers tail-only (600), exact D_CHUNK=4 (1024), chunk+tail (1900, 2304), !use_smem (3328).
+  struct DaCase { int K, D, Q; };
+  for (const auto& c : std::vector<DaCase>{
+           {1, 600, 1}, {3, 1024, 2}, {4, 1900, 1}, {7, 2304, 2}, {8, 3328, 1}}) {
+    const float scale = 1.0f / std::sqrt(static_cast<float>(c.D));
+    array blocks = make_arr({c.K, 1, c.D}, float32, 0.8f);
+    array partial = make_arr({1, c.D}, float32, 0.8f);
+    array queries = make_arr({c.Q, c.D}, float32, 0.4f);
+    array nw = make_arr({c.D}, bfloat16, 1.2f);
+
+    setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+    array ref_da = fast::depth_attention(blocks, partial, queries, scale, stream);
+    array ref_dan = fast::depth_attention_norm(blocks, partial, queries, nw, scale, 1e-6f, stream);
+    ref_da.eval();
+    ref_dan.eval();
+    unsetenv("MLX_OMARCHY_INKLING_FUSE");
+
+    const uint64_t d0 = dispatches();
+    array f_da = fast::depth_attention(blocks, partial, queries, scale, stream);
+    f_da.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint64_t dc_da = dispatches() - d0;
+
+    const uint64_t d1 = dispatches();
+    array f_dan = fast::depth_attention_norm(blocks, partial, queries, nw, scale, 1e-6f, stream);
+    f_dan.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint64_t dc_dan = dispatches() - d1;
+
+    INFO("depth_attention K=" << c.K << " D=" << c.D << " Q=" << c.Q);
+    CHECK(max_diff(f_da, ref_da) < 1e-4);
+    CHECK(max_diff(f_dan, ref_dan) < 2e-2);
+    if (fused_ready) {
+      const bool split_active =
+          depth_split && c.D > 256 &&
+          static_cast<size_t>(partial.shape(0)) * static_cast<size_t>(c.Q) <=
+              32u;
+      CHECK(dc_da == (split_active ? 2u : 1u));
+      CHECK(dc_dan == (split_active ? 3u : 1u));
+    }
+  }
+
+  // 4. inkling_moe_combine: K covers tail-only (1, 3), exact CHUNK=4 (4),
+  //    CHUNK+tail (6, 11), and Inkling-2-Mini top_k (8).
+  for (int K : {1, 3, 4, 6, 8, 11}) {
+    const int D = 520;
+    array ex = make_arr({1, 2, K, D}, bfloat16);
+    array wt = make_arr({1, 2, K}, float32, 0.8f);
+    setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+    array ref = fast::inkling_moe_combine(ex, wt, stream);
+    ref.eval();
+    unsetenv("MLX_OMARCHY_INKLING_FUSE");
+
+    const uint64_t d0 = dispatches();
+    array fused = fast::inkling_moe_combine(ex, wt, stream);
+    fused.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint64_t dc = dispatches() - d0;
+
+    INFO("moe_combine K=" << K);
+    CHECK(max_diff(fused, ref) < 3e-2);
+    if (fused_ready) CHECK(dc == 1u);
+  }
+
+  // 5. inkling_post_mlp_conv_res: K covers tail-only (2), exact K_CHUNK=4 (4),
+  //    and K_CHUNK+tail (6); C covers tail-only (600), Inkling (2304), !use_smem (3328).
+  struct ConvCase { int C, K; };
+  for (const auto& c : std::vector<ConvCase>{{600, 2}, {2304, 4}, {3328, 6}}) {
+    const float inv_scale = 1.0f / std::sqrt(static_cast<float>(c.K + 1));
+    array st = make_arr({1, c.K - 1, c.C}, bfloat16);
+    array x = make_arr({1, 1, c.C}, bfloat16);
+    array w = make_arr({c.C, c.K, 1}, bfloat16, 0.5f);
+    array res = make_arr({1, 1, c.C}, float32);
+    setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+    auto ref = fast::inkling_post_mlp_conv_res(st, x, w, res, inv_scale, 1e-6f, stream);
+    eval(ref);
+    unsetenv("MLX_OMARCHY_INKLING_FUSE");
+
+    const uint64_t d0 = dispatches();
+    auto fused = fast::inkling_post_mlp_conv_res(st, x, w, res, inv_scale, 1e-6f, stream);
+    eval(fused);
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint64_t dc = dispatches() - d0;
+
+    INFO("post_mlp_conv_res C=" << c.C << " K=" << c.K);
+    CHECK(max_diff(fused[0], ref[0]) < 2e-2);
+    CHECK(max_diff(fused[1], ref[1]) == 0.0);
+    CHECK(max_diff(fused[2], ref[2]) < 2e-2);
+    if (fused_ready) CHECK(dc == (convres_split ? 2u : 1u));
   }
 }

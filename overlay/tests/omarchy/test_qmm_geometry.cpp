@@ -447,6 +447,7 @@ int main(int argc, char** argv) {
     }
     if (!mlx::core::omarchy::qmm_lm_r2s32_default("Apple M2 Max (G14C B1)") ||
         !mlx::core::omarchy::qmm_lm_r2s32_default("Apple M1 (G13G B1)") ||
+        !mlx::core::omarchy::qmm_lm_r2s32_default("Apple M5 Max (G17C B1)") ||
         mlx::core::omarchy::qmm_lm_r2s32_default("Apple M1 Max (G13C C0)") ||
         mlx::core::omarchy::qmm_lm_r2s32_default("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: qmm_lm_r2s32_default part check\n";
@@ -475,6 +476,7 @@ int main(int argc, char** argv) {
     unsetenv("MLX_OMARCHY_QMM_FAST_ONLY");
     if (!mlx::core::omarchy::qmm_fast_only_default_part("Apple M1 Max (G13C C0)") ||
         !mlx::core::omarchy::qmm_fast_only_default_part("Apple M1 (G13G B1)") ||
+        !mlx::core::omarchy::qmm_fast_only_default_part("Apple M5 Max (G17C B1)") ||
         !mlx::core::omarchy::qmm_fast_only_default_part("Apple M6 (G18G B1)") ||
         mlx::core::omarchy::qmm_fast_only_default_part("Apple M2 Max (G14C B1)") ||
         mlx::core::omarchy::qmm_fast_only_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
@@ -495,6 +497,7 @@ int main(int argc, char** argv) {
     unsetenv("MLX_OMARCHY_G14C_FAST_ONLY");
     if (!mlx::core::omarchy::qmm_g14c_fast_only_default_part("Apple M2 Max (G14C B1)") ||
         !mlx::core::omarchy::qmm_g14c_fast_only_default_part("Apple M1 (G13G B1)") ||
+        !mlx::core::omarchy::qmm_g14c_fast_only_default_part("Apple M5 Max (G17C B1)") ||
         !mlx::core::omarchy::qmm_g14c_fast_only_default_part("Apple M6 (G18G B1)") ||
         mlx::core::omarchy::qmm_g14c_fast_only_default_part("Apple M1 Max (G13C C0)") ||
         mlx::core::omarchy::qmm_g14c_fast_only_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
@@ -1267,11 +1270,13 @@ int main(int argc, char** argv) {
       setenv("MLX_OMARCHY_QMM_GEOM", "2x8w2", 1);
       setenv("MLX_OMARCHY_WORD_R2S4", "0", 1);
       setenv("MLX_OMARCHY_QMM_FAST_ONLY", "1", 1);
+      setenv("MLX_OMARCHY_LM_R2S32", "0", 1);
       setenv("MLX_OMARCHY_LM_R2S16_MIDSB", "0", 1);
       int rc1 = run_child("lm_s16", base.c_str());
       setenv("MLX_OMARCHY_LM_R2S16_MIDSB", "1", 1);
       int rc2 = run_child("lm_s16", other.c_str());
       unsetenv("MLX_OMARCHY_LM_R2S16_MIDSB");
+      unsetenv("MLX_OMARCHY_LM_R2S32");
       unsetenv("MLX_OMARCHY_QMM_FAST_ONLY");
       unsetenv("MLX_OMARCHY_WORD_R2S4");
       unsetenv("MLX_OMARCHY_QMM_GEOM");
@@ -1281,6 +1286,33 @@ int main(int argc, char** argv) {
         ++failures;
       } else {
         std::cout << "ok: lm_g13c_r2s16_midsb_b1 identical\n";
+      }
+      // Large-vocab non-greedy lm_head R2S32W2FastB1 (1024t, 64 cols/WG, BATCH1)
+      // must be 0-ULP bit-identical to Word R2S8W2Fast.
+      if (caps.max_compute_work_group_invocations >= 1024u &&
+          caps.max_compute_work_group_size[0] >= 1024u) {
+        setenv("MLX_OMARCHY_QMM_GEOM", "2x8w2", 1);
+        setenv("MLX_OMARCHY_WORD_R2S4", "0", 1);
+        setenv("MLX_OMARCHY_QMM_FAST_ONLY", "1", 1);
+        setenv("MLX_OMARCHY_G14C_FAST_ONLY", "1", 1);
+        setenv("MLX_OMARCHY_LM_R2S16", "0", 1);
+        setenv("MLX_OMARCHY_LM_R2S32", "0", 1);
+        int rc3 = run_child("lm_s16", base.c_str());
+        setenv("MLX_OMARCHY_LM_R2S32", "1", 1);
+        int rc4 = run_child("lm_s16", other.c_str());
+        unsetenv("MLX_OMARCHY_LM_R2S32");
+        unsetenv("MLX_OMARCHY_LM_R2S16");
+        unsetenv("MLX_OMARCHY_G14C_FAST_ONLY");
+        unsetenv("MLX_OMARCHY_QMM_FAST_ONLY");
+        unsetenv("MLX_OMARCHY_WORD_R2S4");
+        unsetenv("MLX_OMARCHY_QMM_GEOM");
+        if (rc3 != 0 || rc4 != 0 || fnv(base) != fnv(other)) {
+          std::cout << "FAIL: lm_non_greedy_r2s32_fast_b1 differed from R2S8W2Fast (rc "
+                    << rc3 << "/" << rc4 << ")\n";
+          ++failures;
+        } else {
+          std::cout << "ok: lm_non_greedy_r2s32_fast_b1 identical\n";
+        }
       }
     }
     // G13C D=2560 ResNormVec R2S10W2Fast (320t, 20 cols/WG, 128 WGs) must be

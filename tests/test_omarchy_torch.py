@@ -528,6 +528,24 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         # rrelu in training mode samples noise — no deterministic lowering.
         with self.assertRaises(Exception):
             ATEN_TABLE["rrelu"](mx.array(x.numpy()), 0.125, 0.3333, True)
+        # rrelu_with_noise_functional returns (out, noise): eval uses the
+        # mean slope and passes noise through; training samples noise in
+        # [lower, upper] on device, so we assert range not exact draws.
+        nf = torch.full(x.shape, 9.0)
+        go, gn = ATEN_TABLE["rrelu_with_noise_functional"](
+            mx.array(x.numpy()), mx.array(nf.numpy()), 0.1, 0.5, False)
+        ro, rn = torch.ops.aten.rrelu_with_noise_functional(
+            x, nf.clone(), 0.1, 0.5, False)
+        self.assertTrue(np.allclose(np.array(go), ro.numpy(), atol=1e-6))
+        self.assertTrue(np.allclose(np.array(gn), rn.numpy(), atol=1e-6))
+        go2, gn2 = ATEN_TABLE["rrelu_with_noise_functional"](
+            mx.array(x.numpy()), mx.array(nf.numpy()), 0.1, 0.5, True)
+        gn2 = np.array(gn2)
+        xn = np.array(x.numpy())
+        self.assertTrue(((gn2 >= 0.1) & (gn2 <= 0.5)).all(), gn2)
+        self.assertTrue(np.allclose(np.array(go2),
+                                    xn * np.where(xn >= 0, 1.0, gn2),
+                                    atol=1e-6))
         # threshold at x == threshold yields `value`, not x.
         got = np.array(ATEN_TABLE["threshold"](mx.zeros((2,)), 0.0, -3.0))
         self.assertTrue((got == -3.0).all(), got)
@@ -2639,6 +2657,165 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         self.assertTrue(torch.allclose(got, ref, atol=1e-5), (got, ref))
 
 
+class TestStatsLinalgRemainder(unittest.TestCase):
+    """PT-AL-an: correction-aware moments (var/var_mean/std_mean), topk,
+    aten.svd thin/full shapes, matrix property ops (mT/mH/matrix_H/
+    numpy_T), the linalg stragglers (matrix_sqrth, polar, ldl_factor_ex,
+    ldl_solve, powsum) and float_power — parity vs the aten overloads."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import mlx  # noqa: F401
+            import numpy  # noqa: F401
+            import torch  # noqa: F401
+        except ImportError as exc:
+            raise unittest.SkipTest(f"mlx/torch unavailable: {exc}")
+        import mlx.omarchy_torch  # noqa: F401  (registers ATEN_TABLE)
+
+    def test_stats_linalg_remainder_parity(self):
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        def to_t(v):
+            return torch.from_numpy(np.array(v))
+
+        def close(name, got, ref, tol=1e-4):
+            self.assertTrue(torch.allclose(to_t(got), ref, atol=tol,
+                                           equal_nan=True), (name,))
+
+        torch.manual_seed(7)
+        m = torch.randn(4, 5)
+        mm = mx.array(m.numpy())
+
+        # moments: correction/dim/keepdim overloads
+        close("var.correction",
+              ATEN_TABLE["var.correction"](mm, dim=[0, 1], correction=1.5),
+              torch.ops.aten.var.correction(m, dim=[0, 1], correction=1.5))
+        close("var.dim", ATEN_TABLE["var.dim"](mm, 0, True),
+              torch.ops.aten.var.dim(m, 0, True))
+        close("var flat", ATEN_TABLE["var"](mm),
+              torch.ops.aten.var.default(m))
+        gv, gm = ATEN_TABLE["var_mean.correction"](mm, dim=1,
+                                                 correction=0.0)
+        rv, rm = torch.ops.aten.var_mean.correction(m, dim=1,
+                                                    correction=0.0)
+        close("var_mean v", gv, rv)
+        close("var_mean m", gm, rm)
+        gs, gm2 = ATEN_TABLE["std_mean.correction"](mm, dim=[0])
+        rs, rm2 = torch.ops.aten.std_mean.correction(m, dim=[0])
+        close("std_mean s", gs, rs)
+        close("std_mean m", gm2, rm2)
+        close("std.correction",
+              ATEN_TABLE["std.correction"](mm, dim=1, correction=0),
+              torch.ops.aten.std.correction(m, dim=1, correction=0))
+
+        # topk values + indices
+        vals, idx = ATEN_TABLE["topk"](mm, 3, dim=1)
+        rv, ri = torch.ops.aten.topk.default(m, 3)
+        close("topk vals", vals, rv)
+        self.assertTrue(torch.equal(to_t(idx), ri), (np.array(idx), ri))
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["topk"](mm, 6, dim=1)
+
+        # svd: sign-ambiguous columns — check S exactly and U S V' round
+        # trips, plus the thin/full output shapes.
+        for some in (True, False):
+            u, s, v = ATEN_TABLE["svd"](mm, some)
+            ru, rs, rv = torch.ops.aten.svd.default(m, some)
+            self.assertEqual(tuple(u.shape), tuple(ru.shape))
+            self.assertEqual(tuple(v.shape), tuple(rv.shape))
+            close("svd s", s, rs)
+            k = min(m.shape[-2], m.shape[-1])
+            rec = to_t(u)[..., :k] @ torch.diag(to_t(s)) @ to_t(v)[..., :k].T
+            self.assertTrue(torch.allclose(rec, m, atol=1e-4),
+                            (some, rec, m))
+
+        # matrix property ops
+        c = torch.randn(2, 3, dtype=torch.cfloat)
+        cm = mx.array(c.numpy())
+        close("mH", ATEN_TABLE["mH"](cm), torch.ops.aten.mH(c))
+        m2 = torch.randn(2, 3)
+        m2m = mx.array(m2.numpy())
+        close("mT", ATEN_TABLE["mT"](m2m), torch.ops.aten.mT(m2))
+        close("matrix_H", ATEN_TABLE["matrix_H"](cm),
+              torch.ops.aten.matrix_H(c))
+        t3 = torch.randn(2, 3, 4)
+        close("numpy_T", ATEN_TABLE["numpy_T"](mx.array(t3.numpy())),
+              torch.ops.aten.numpy_T(t3))
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["mT"](mx.array(torch.randn(5).numpy()))
+
+        # linalg stragglers on SPD input
+        s3 = torch.randn(3, 3)
+        s3 = s3 @ s3.T + torch.eye(3) * 3
+        s3m = mx.array(s3.numpy())
+        close("matrix_sqrth", ATEN_TABLE["linalg_matrix_sqrth"](s3m),
+              torch.ops.aten.linalg_matrix_sqrth(s3))
+        # aten silently reads one triangle on non-Hermitian input; we
+        # defer rather than silently wrong-answer.
+        nh = torch.randn(3, 3)
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["linalg_matrix_sqrth"](mx.array(nh.numpy()))
+        gu, gp = ATEN_TABLE["linalg_polar"](s3m)
+        ru, rp = torch.ops.aten.linalg_polar(s3)
+        close("polar U", gu, ru)
+        close("polar P", gp, rp)
+        gld, gpiv, ginfo = ATEN_TABLE["linalg_ldl_factor_ex"](s3m)
+        rld, rpiv, rinfo = torch.ops.aten.linalg_ldl_factor_ex.default(s3)
+        close("ldl LD", gld, rld)
+        self.assertTrue(torch.equal(to_t(gpiv), rpiv))
+        self.assertEqual(int(np.array(ginfo)[()]), int(rinfo))
+        b3 = torch.randn(3, 2)
+        close("ldl_solve",
+              ATEN_TABLE["linalg_ldl_solve"](gld, gpiv,
+                                           mx.array(b3.numpy())),
+              torch.ops.aten.linalg_ldl_solve(rld, rpiv, b3))
+        v4 = torch.randn(4)
+        close("powsum", ATEN_TABLE["linalg__powsum"](
+            mx.array(v4.numpy()), 3.0),
+              torch.ops.aten.linalg__powsum.default(v4, 3))
+        close("matrix_exp alias", ATEN_TABLE["linalg_matrix_exp"](s3m),
+              torch.ops.aten.linalg_matrix_exp(s3))
+
+        # float_power promotes to float; f64 is unrepresentable so the
+        # compare is against torch's f64 result cast down.
+        close("float_power TS",
+              ATEN_TABLE["float_power.Tensor_Scalar"](m2m, 2),
+              torch.ops.aten.float_power.Tensor_Scalar(m2, 2).float())
+        close("float_power TT",
+              ATEN_TABLE["float_power.Tensor_Tensor"](m2m, m2m),
+              torch.ops.aten.float_power.Tensor_Tensor(m2, m2).float())
+
+        # in-place / metadata spellings
+        sq = torch.randn(1, 2, 1)
+        close("squeeze_", ATEN_TABLE["squeeze_"](mx.array(sq.numpy())),
+              torch.ops.aten.squeeze_(sq))
+        self.assertTrue(np.array_equal(
+            np.array(ATEN_TABLE["detach_"](m2m)), m2.numpy()))
+
+        # native_group_norm: 4-D and 3-D, with and without affine
+        for gn in (torch.randn(2, 4, 3, 2), torch.randn(2, 4, 5)):
+            gnm = mx.array(gn.numpy())
+            N, C = gn.shape[0], gn.shape[1]
+            HxW = int(np.prod(gn.shape[2:]))
+            w, b = torch.randn(C), torch.randn(C)
+            for wf, bf in ((w, b), (None, None)):
+                ry, rm, rr = torch.ops.aten.native_group_norm(
+                    gn, wf, bf, N, C, HxW, 2, 0.1)
+                gy, gm, gr = ATEN_TABLE["native_group_norm"](
+                    gnm,
+                    mx.array(wf.numpy()) if wf is not None else None,
+                    mx.array(bf.numpy()) if bf is not None else None,
+                    N, C, HxW, 2, 0.1)
+                close("gn Y", gy, ry)
+                close("gn mean", gm, rm)
+                close("gn rstd", gr, rr)
+
+
 class TestHistogramFamily(unittest.TestCase):
     """PT-HIST-a: the wheel backend lowers aten.histc and aten.histogram —
     bins, range and weight parameters — with fp32 and int64 parity against
@@ -4088,7 +4265,7 @@ class TestHistogramFamily(unittest.TestCase):
                           ("fft_ihfftn", torch.fft.ihfftn)):
             inp = xm if name[4] == 'h' else xrm
             tin = x if name[4] == 'h' else xr
-            eq(ATEN_TABLE[name](im if False else inp), tfn(tin), name)
+            eq(ATEN_TABLE[name](inp), tfn(tin), name)
             eq(ATEN_TABLE[name](inp, None, None, "forward"),
                tfn(tin, norm="forward"), f"{name} fwd")
         eq(ATEN_TABLE["fft_hfftn"](xm, [4, 9], None, None),
@@ -4755,6 +4932,7 @@ class TestHistogramFamily(unittest.TestCase):
         scatter_reduce across all five reduces + include_self, the
         scatter_into-position ops (diagonal/select/slice), and
         segment_reduce over lengths and offsets."""
+
         import mlx.core as mx
         import numpy as np
         import torch
@@ -5354,6 +5532,106 @@ class TestHistogramFamily(unittest.TestCase):
         # to_dense / alias_copy are value-identical
         hold("to_dense", xf)
         hold("alias_copy", xf)
+    def test_reduction_variant_edges(self):
+        """Q-64: reduction-variant edge semantics — amin/amax with an
+        empty dim list reduce every dim and tolerate dim 0/-1 on a 0-d
+        tensor; aminmax takes a single optional dim; prod casts the
+        INPUT to dtype before reducing and promotes integral/bool to
+        int64; nanmedian keepdim carries the gathered size-1 axis."""
+        import sys
+        from pathlib import Path
+
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        try:
+            from mlx_provenance import native_provenance, provenance_line
+            prov = native_provenance()
+            print(provenance_line(prov), flush=True)
+            self.assertEqual(prov["verified"], "match",
+                             prov.get("mismatch") or prov.get("note"))
+        except ImportError:
+            self.fail("scripts/mlx_provenance.py missing: parity numbers "
+                      "would have no binary provenance")
+
+        def got(name, *args, **kw):
+            return ATEN_TABLE[name](*args, **kw)
+
+        x = torch.randn(4, 7)
+        m2 = mx.array(x.numpy())
+        # empty dim list reduces every dim; None does too.
+        self.assertTrue(torch.allclose(torch.from_numpy(
+            np.array(got("amin", m2, []))), torch.amin(x, [])))
+        self.assertTrue(torch.allclose(torch.from_numpy(
+            np.array(got("amax", m2, []))), torch.amax(x, [])))
+        self.assertTrue(torch.allclose(torch.from_numpy(
+            np.array(got("amin", m2, None))), torch.amin(x, (0, 1))))
+        # 0-d tensor tolerates dim 0/-1 and reduces nothing.
+        s = mx.array(5.0)
+        self.assertEqual(float(got("amin", s, [0])), 5.0)
+        self.assertEqual(float(got("amax", s, [-1])), 5.0)
+        # negative dims inside the tuple.
+        self.assertTrue(torch.allclose(torch.from_numpy(
+            np.array(got("amin", m2, [-1]))), torch.amin(x, [-1])))
+        # aminmax: scalar reduce, dim reduce, and the 0-d arm.
+        lo, hi = got("aminmax", m2)
+        rl, rh = torch.aminmax(x)
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(lo)), rl))
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(hi)), rh))
+        lo, hi = got("aminmax", m2, 1, True)
+        rl, rh = torch.aminmax(x, dim=1, keepdim=True)
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(lo)), rl))
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(hi)), rh))
+        lo, hi = got("aminmax", s, 0)
+        rl, rh = torch.aminmax(torch.tensor(5.0), dim=0)
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(lo)), rl))
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(hi)), rh))
+        # prod: integral/bool inputs promote to int64; dtype casts the
+        # INPUT before reducing (a float32 cast of int input stays int64
+        # only via the explicit dtype arg).
+        xi = torch.tensor([2, 3, 4], dtype=torch.int32)
+        gi = got("prod", mx.array(xi.numpy()))
+        self.assertEqual(gi.dtype, mx.int64)
+        self.assertEqual(int(np.array(gi)), int(torch.prod(xi)))
+        xb = torch.tensor([True, True])
+        gb = got("prod", mx.array(xb.numpy()))
+        self.assertEqual(gb.dtype, mx.int64)
+        self.assertEqual(int(np.array(gb)), int(torch.prod(xb)))
+        gd = got("prod", mx.array(xi.numpy()), dtype=torch.float32)
+        self.assertEqual(gd.dtype, mx.float32)
+        self.assertTrue(torch.allclose(torch.from_numpy(np.array(gd)),
+                                       torch.prod(xi, dtype=torch.float32)))
+        # explicit narrow dtype wraps the RESULT too: [100,2] -> int8 -56.
+        x8 = torch.tensor([100, 2], dtype=torch.int32)
+        g8 = got("prod", mx.array(x8.numpy()), dtype=torch.int8)
+        self.assertEqual(g8.dtype, mx.int8)
+        self.assertEqual(int(np.array(g8)),
+                         int(torch.prod(x8, dtype=torch.int8)))
+        # prod on a 0-d tensor returns the input.
+        self.assertEqual(float(got("prod", s)), 5.0)
+        # nanmedian keepdim keeps the gathered size-1 axis; all-NaN
+        # slice reports NaN.
+        xn = torch.tensor([[1.0, float("nan"), 3.0],
+                           [float("nan"), float("nan"), float("nan")]])
+        mn = mx.array(xn.numpy())
+        gv, gi = got("nanmedian", mn, 1, True)
+        rv, ri = torch.nanmedian(xn, dim=1, keepdim=True)
+        self.assertTrue(torch.allclose(torch.from_numpy(np.array(gv)),
+                                       rv, equal_nan=True))
+        self.assertEqual(tuple(np.array(gv).shape), tuple(rv.shape))
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(gi)), ri))
+        allnan = mx.array([float("nan"), float("nan")])
+        self.assertTrue(np.isnan(np.array(got("nanmedian", allnan))))
+        self.assertTrue(np.isnan(
+            float(torch.nanmedian(torch.full((2,), float("nan"))))))
+        # the lowerings return mlx arrays: the happy path stays on device.
+        self.assertIsInstance(got("amin", m2, [0]), mx.array)
+        self.assertIsInstance(got("prod", m2), mx.array)
+
 
     def test_grid_sampler_parity(self):
         """PT-AL-au: grid_sampler 2d/3d fwd+bwd across mode/pad/align,
@@ -5628,6 +5906,82 @@ class TestBatchNormGroupNormFamily(unittest.TestCase):
             g, x, w, rm, rv, None, None, False, 1e-5, [True] * 3, res)
         for g_, r_ in zip(got, ref):
             self.hold(g_, r_, atol=1e-4)
+
+
+    def test_special_poly_bessel_parity(self):
+        """PT-AL-am: special polynomial/Bessel family — airy_ai, Bessel
+        J/Y/I/K (+ scaled K), Chebyshev t/u/v/w + shifted variants,
+        Hermite h/he, Laguerre, Legendre, spherical j0 — parity vs the
+        aten special_* spellings, including the x<=0 Y/K domains."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        def got(name, *a):
+            ins = tuple(
+                mx.array(t.numpy()) if torch.is_tensor(t) else t
+                for t in a)
+            return torch.from_numpy(
+                np.array(ATEN_TABLE[name](*ins).astype(mx.float32)))
+
+        def ref(name, *a):
+            return getattr(torch.ops.aten, name)(*a).float()
+
+        pos = torch.tensor([0.5, 1.0, 2.5, 5.0, 10.0, 20.0])
+        wide = torch.tensor([-8.0, -1.0, 0.0, 0.5, 3.0, 10.0])
+        n = torch.tensor([0.0, 1.0, 2.0, 3.0, 4.0, 7.0])
+        cases = [
+            ("special_airy_ai",
+             (torch.tensor([-20., -10., -8., -5., -2., 0., 0.5, 2., 4.,
+                            5., 8., 20.]),), 1e-3),
+            ("special_bessel_j0", (wide,), 5e-4),
+            ("special_bessel_j1", (wide,), 5e-4),
+            ("special_bessel_y0", (pos,), 5e-4),
+            ("special_bessel_y1", (pos,), 5e-4),
+            ("special_spherical_bessel_j0", (wide,), 5e-4),
+            ("special_modified_bessel_i0", (pos,), 2e-3),
+            ("special_modified_bessel_i1", (pos,), 2e-3),
+            ("special_modified_bessel_k0", (pos,), 5e-4),
+            ("special_modified_bessel_k1", (pos,), 5e-4),
+            ("special_scaled_modified_bessel_k0", (pos,), 5e-3),
+            ("special_scaled_modified_bessel_k1", (pos,), 5e-3),
+        ]
+        for kind in "tuvw":
+            cases.append(("special_chebyshev_polynomial_" + kind,
+                          (pos, n), 1e-2))
+            cases.append(("special_shifted_chebyshev_polynomial_" + kind,
+                          (pos, n), 1e-2))
+        for kind in ("h", "he"):
+            cases.append(("special_hermite_polynomial_" + kind,
+                          (pos, n), 1e-1))
+        cases.append(("special_laguerre_polynomial_l", (pos, n), 1e-2))
+        cases.append(("special_legendre_polynomial_p", (pos, n), 1e-2))
+        for name, ins, tol in cases:
+            g, r = got(name, *ins), ref(name, *ins)
+            self.assertTrue(
+                torch.allclose(g, r, atol=tol, rtol=tol, equal_nan=True),
+                (name, float((g - r).abs().max())))
+        # Y/K domain edges: NaN below 0, +-inf at 0
+        edge = torch.tensor([-1.0, -0.5, 0.0, 0.5])
+        for name in ("special_bessel_y0", "special_bessel_y1",
+                     "special_modified_bessel_k0",
+                     "special_modified_bessel_k1",
+                     "special_scaled_modified_bessel_k0",
+                     "special_scaled_modified_bessel_k1"):
+            g, r = got(name, edge), ref(name, edge)
+            self.assertTrue(torch.equal(torch.isnan(g), torch.isnan(r)),
+                            name)
+            self.assertTrue(
+                torch.allclose(g[torch.isfinite(r)],
+                               r[torch.isfinite(r)], atol=1e-4), name)
+        # polynomial n broadcast/truncate/negative->0 edges
+        nn = torch.tensor([[-1.0], [2.9]])
+        xx = torch.tensor([[0.5, 2.0]])
+        g = got("special_legendre_polynomial_p", xx, nn)
+        r = ref("special_legendre_polynomial_p", xx, nn)
+        self.assertTrue(torch.allclose(g, r, atol=1e-4))
 
 
 if __name__ == "__main__":

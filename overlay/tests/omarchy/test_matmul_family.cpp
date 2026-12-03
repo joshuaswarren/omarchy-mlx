@@ -828,6 +828,31 @@ TEST_CASE("the small-M qmm prefill arm on G16S: the occupancy floor governs") {
   CHECK(coopmat_tile_rows(23u, 2u, named_caps(m1max), false) == 16u);
 }
 
+namespace {
+
+// Saves and restores one environment variable so a test can pin an
+// unset state without leaking it (pattern: EnvGuard in test_runtime.cpp).
+struct EnvGuard {
+  const char* name;
+  bool had_value = false;
+  std::string value;
+  explicit EnvGuard(const char* n) : name(n) {
+    if (const char* current = std::getenv(name)) {
+      had_value = true;
+      value = current;
+    }
+  }
+  ~EnvGuard() {
+    if (had_value) {
+      setenv(name, value.c_str(), 1);
+    } else {
+      unsetenv(name);
+    }
+  }
+};
+
+}  // namespace
+
 TEST_CASE("register-blocked f32 matmul matches the 16x16 tile bit for bit") {
   if (!compute_available()) {
     return;
@@ -840,6 +865,9 @@ TEST_CASE("register-blocked f32 matmul matches the 16x16 tile bit for bit") {
     return;
   }
   Stream stream = gpu_stream();
+  // The 16-row slice compares against the 16x16 tile, not the split-K route.
+  EnvGuard splitk("MLX_OMARCHY_MATMUL_SPLITK_F32");
+  setenv("MLX_OMARCHY_MATMUL_SPLITK_F32", "0", 1);
   // Without the cooperative matrix, f32 at matrix_m >= 32 runs the
   // 64x64 register-blocked tile (MatmulRbF32) and a 16-row slice of A
   // runs the 16x16 tile (MatmulF32). Both visit k in ascending order
@@ -1217,6 +1245,9 @@ TEST_CASE("direct cooperative-matrix matmul matches the 16-row slices in every o
   }
   Stream stream = gpu_stream();
   const NoNaxC16 no_nax;
+  // Tail slices under 16 f32 rows compare against the 16x16 tile, not split-K.
+  EnvGuard splitk("MLX_OMARCHY_MATMUL_SPLITK_F32");
+  setenv("MLX_OMARCHY_MATMUL_SPLITK_F32", "0", 1);
   // On a cooperative-matrix device, f16 and f32 with m >= 32 take
   // MatmulDirect, and bf16 does too where the bf16 shape exists
   // (cooperative_matrix_bf16_8); every 16-row slice of A runs the 16x16
@@ -2958,6 +2989,9 @@ TEST_CASE("gather qmm subgroup kernel matches scalar at decode shapes") {
     return;
   }
   Stream stream = gpu_stream();
+  // The bf16 arms would take the default word-per-lane route; this case pins the element kernels.
+  EnvGuard word_route("MLX_OMARCHY_GATHER_QMM_WORD");
+  setenv("MLX_OMARCHY_GATHER_QMM_WORD", "0", 1);
   std::mt19937 gen(131);
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
   std::uniform_int_distribution<uint32_t> index_w(0, 2);
@@ -3253,7 +3287,7 @@ TEST_CASE("gather qmm 2-bit bf16 decode: the default route and the scalar kernel
     };
     std::vector<float> scalar_out = run_once(false);
     std::vector<float> default_out = run_once(true);
-    // On a device with 32-lane subgroups the default route is the subgroup kernel and the sum
+    // On a device with 32-lane subgroups the default route is the word-per-lane kernel and the sum
     // order differs from the scalar kernel, so the routes are compared with the host reference
     // and with each other inside the bf16 rounding band.
     double ref_max = 0.0;
@@ -3278,6 +3312,9 @@ TEST_CASE("gather qmm 3-bit f16 decode: the direct subgroup kernel matches the s
     return;
   }
   Stream stream = gpu_stream();
+  // The word-stream route claims these calls by default; this case pins the two element kernels.
+  EnvGuard word_stream("MLX_OMARCHY_GATHER_QMM_WORD_STREAM");
+  setenv("MLX_OMARCHY_GATHER_QMM_WORD_STREAM", "0", 1);
   std::mt19937 gen(977);
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
   const int group_size = 64;
@@ -6641,27 +6678,6 @@ TEST_CASE("qmm coopmat output is bit-identical across x offset alignment") {
 
 namespace {
 
-// Saves and restores one environment variable so a test can pin an
-// unset state without leaking it (pattern: EnvGuard in test_runtime.cpp).
-struct EnvGuard {
-  const char* name;
-  bool had_value = false;
-  std::string value;
-  explicit EnvGuard(const char* n) : name(n) {
-    if (const char* current = std::getenv(name)) {
-      had_value = true;
-      value = current;
-    }
-  }
-  ~EnvGuard() {
-    if (had_value) {
-      setenv(name, value.c_str(), 1);
-    } else {
-      unsetenv(name);
-    }
-  }
-};
-
 uint64_t alpha1_fnv1a64(const void* data, size_t bytes) {
   const uint8_t* p = (const uint8_t*)data;
   uint64_t h = 0xcbf29ce484222325ull;
@@ -9036,6 +9052,8 @@ TEST_CASE("gather_qmm affine 5-bit matches a host reference on the scalar route"
     return;
   }
   Stream stream = gpu_stream();
+  EnvGuard word_stream("MLX_OMARCHY_GATHER_QMM_WORD_STREAM");
+  setenv("MLX_OMARCHY_GATHER_QMM_WORD_STREAM", "0", 1);
   auto check = [&](std::vector<int> runs, int group_size, bool sorted) {
     Affine5Case c = make_affine5_case(stream, runs, 128, 256, group_size, !sorted);
     auto got = run_affine5_gather(stream, c, group_size, sorted, "0");
@@ -9388,16 +9406,7 @@ TEST_CASE("6-bit affine decode matches a host reference at 1 to 17 rows") {
   }
 }
 
-struct GatherQmmWordGate {
-  GatherQmmWordGate() {
-    setenv("MLX_OMARCHY_GATHER_QMM_WORD", "1", 1);
-  }
-  ~GatherQmmWordGate() {
-    unsetenv("MLX_OMARCHY_GATHER_QMM_WORD");
-  }
-};
-
-// The route is opt-in (MLX_OMARCHY_GATHER_QMM_WORD=1). Then bf16 4-bit group-64 transposed
+// The route is on by default (MLX_OMARCHY_GATHER_QMM_WORD=0 turns it off). Then bf16 4-bit group-64 transposed
 // gather_qmm at one row per index (the decode shape) takes the word-per-lane kernel on a
 // 32-lane subgroup device. Each selected expert's output equals
 // quantized_matmul on that expert's slice bit for bit there. K 640 and K 1024 with N 12 take the
@@ -9410,7 +9419,8 @@ TEST_CASE("gather_qmm bf16 4-bit decode equals quantized_matmul per selected exp
     return;
   }
   Stream stream = gpu_stream();
-  GatherQmmWordGate word_route_on;
+  EnvGuard word_route("MLX_OMARCHY_GATHER_QMM_WORD");
+  unsetenv("MLX_OMARCHY_GATHER_QMM_WORD");
   const auto& caps = omarchy::device(0).capabilities();
   const bool subgroup_ready = caps.subgroup_size == 32u &&
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
@@ -9529,25 +9539,25 @@ TEST_CASE("gather_qmm bf16 4-bit decode equals quantized_matmul per selected exp
       for (size_t i = 0; i < viewed.size(); ++i) {
         CHECK(std::fabs(static_cast<double>(viewed[i]) - aligned[i]) <= 0.02 * max_abs + 0.05);
       }
+      setenv("MLX_OMARCHY_GATHER_QMM_WORD", "0", 1);
+      array off_out = gather_qmm(
+          x_aligned, w, scales, biases, lhs0, rhs_v, true, 64, 4, "affine", std::nullopt, false, stream);
+      off_out.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      CHECK_NE(omarchy::trace::counters().last_dispatched_kernel.load(),
+               static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmWordBF16));
+      unsetenv("MLX_OMARCHY_GATHER_QMM_WORD");
     }
   }
 }
 
-struct GatherQmmWord2Gate {
-  GatherQmmWord2Gate() {
-    setenv("MLX_OMARCHY_GATHER_QMM_WORD2", "1", 1);
-  }
-  ~GatherQmmWord2Gate() {
-    unsetenv("MLX_OMARCHY_GATHER_QMM_WORD2");
-  }
-};
-
-// The 2-bit route is opt-in (MLX_OMARCHY_GATHER_QMM_WORD2=1). Then bf16 2-bit group-64 and group-128
-// transposed gather_qmm at one row per index (the decode shape) takes the 2-bit word-per-lane kernel
-// on a 32-lane subgroup device. A 2-bit form has no dense twin, so each output is checked against a
-// host float64 contraction of the same bf16 inputs: within 1.5 bf16 steps of the largest output of
-// its call. With the switch unset the route must not be taken and the same bound must hold.
-TEST_CASE("gather_qmm bf16 2-bit decode is opt-in and within 1.5 bf16 steps of fp64") {
+// The 2-bit route is on by default (MLX_OMARCHY_GATHER_QMM_WORD2=0 turns it off). Then bf16 2-bit
+// group-64 and group-128 transposed gather_qmm at one row per index (the decode shape) takes the
+// 2-bit word-per-lane kernel on a 32-lane subgroup device. A 2-bit form has no dense twin, so each
+// output is checked against a host float64 contraction of the same bf16 inputs: within 1.5 bf16 steps
+// of the largest output of its call. With the switch at 0 the route must not be taken and the same
+// bound must hold.
+TEST_CASE("gather_qmm bf16 2-bit decode is default-on and within 1.5 bf16 steps of fp64") {
   if (!compute_available()) {
     return;
   }
@@ -9590,12 +9600,12 @@ TEST_CASE("gather_qmm bf16 2-bit decode is opt-in and within 1.5 bf16 steps of f
     }
     array lhs(lhs_values.begin(), Shape{top}, uint32);
     array rhs(picked.begin(), Shape{top}, uint32);
-    GatherQmmWord2Gate word2_scope;
+    EnvGuard word2_scope("MLX_OMARCHY_GATHER_QMM_WORD2");
     for (bool switch_on : {true, false}) {
       if (switch_on) {
-        setenv("MLX_OMARCHY_GATHER_QMM_WORD2", "1", 1);
-      } else {
         unsetenv("MLX_OMARCHY_GATHER_QMM_WORD2");
+      } else {
+        setenv("MLX_OMARCHY_GATHER_QMM_WORD2", "0", 1);
       }
       array gathered = gather_qmm(
           x, w, scales, biases, lhs, rhs, true, shape.group, 2, "affine", std::nullopt, false, stream);
@@ -9635,6 +9645,120 @@ TEST_CASE("gather_qmm bf16 2-bit decode is opt-in and within 1.5 bf16 steps of f
       for (size_t i = 0; i < got.size(); ++i) {
         INFO("output " << i << " want " << want[i] << " got " << got[i]);
         CHECK(std::fabs(static_cast<double>(got[i]) - want[i]) <= tol);
+      }
+    }
+  }
+}
+
+// The 3- and 5-bit word-per-lane route is on by default (MLX_OMARCHY_GATHER_QMM_WORD_STREAM=0 turns
+// it off). Then bf16 and f16 transposed gather_qmm at one row per index, group 32/64/128, takes
+// GatherQmmWordQ{3,5}{BF16,F16} on a 32-lane subgroup device. Either way every output stays
+// within 1.5 output-dtype steps of an fp64 contraction of the stored codes, scales and biases.
+TEST_CASE("gather_qmm 3- and 5-bit word-stream decode is default-on and within 1.5 steps of fp64") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  EnvGuard word_stream("MLX_OMARCHY_GATHER_QMM_WORD_STREAM");
+  const auto& caps = omarchy::device(0).capabilities();
+  const bool subgroup_ready =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  constexpr int experts = 6;
+  constexpr int top = 5;
+  struct Dims {
+    int k, n, group;
+  };
+  for (int bits : {3, 5}) {
+    for (Dtype dtype : {bfloat16, float16}) {
+      if (dtype == float16 && !float16_available()) {
+        continue;
+      }
+      const int mantissa = dtype == float16 ? 10 : 7;
+      const omarchy::ComputeKernel expected = bits == 3
+          ? (dtype == float16 ? omarchy::ComputeKernel::GatherQmmWordQ3F16
+                              : omarchy::ComputeKernel::GatherQmmWordQ3BF16)
+          : (dtype == float16 ? omarchy::ComputeKernel::GatherQmmWordQ5F16
+                              : omarchy::ComputeKernel::GatherQmmWordQ5BF16);
+      for (Dims shape : {Dims{1024, 16, 64}, Dims{1024, 21, 32}, Dims{2048, 12, 128}, Dims{96, 8, 32}}) {
+        // One extra leading expert is sliced off below, so the weight, scale and
+        // bias views the kernel sees start at a nonzero offset.
+        const int stored = experts + 1;
+        std::vector<float> matrix(static_cast<size_t>(stored) * shape.n * shape.k);
+        for (size_t i = 0; i < matrix.size(); ++i) {
+          matrix[i] = static_cast<float>(static_cast<int>((i * 41u) % 67u) - 33) * 0.03125f *
+              static_cast<float>(1 + (i / shape.group) % 5);
+        }
+        HostQuantizedWeights weights =
+            host_affine_quantize(matrix, stored * shape.n, shape.k, shape.group, bits);
+        weights.scales = round_trip(stream, weights.scales, dtype);
+        weights.biases = round_trip(stream, weights.biases, dtype);
+        const int groups = shape.k / shape.group;
+        const int words_per_row = shape.k * bits / 32;
+        auto tail = [&](array a) { return slice(a, Shape{1, 0, 0}, a.shape(), stream); };
+        array w = tail(array(weights.words.begin(), Shape{stored, shape.n, words_per_row}, uint32));
+        array scales = tail(astype(
+            array(weights.scales.begin(), Shape{stored, shape.n, groups}, float32), dtype, stream));
+        array biases = tail(astype(
+            array(weights.biases.begin(), Shape{stored, shape.n, groups}, float32), dtype, stream));
+        std::vector<float> x_values(static_cast<size_t>(top) * shape.k);
+        for (size_t i = 0; i < x_values.size(); ++i) {
+          x_values[i] = static_cast<float>(static_cast<int>((i * 53u) % 47u) - 23) * 0.0625f;
+        }
+        x_values = round_trip(stream, x_values, dtype);
+        array x = astype(array(x_values.begin(), Shape{top, 1, shape.k}, float32), dtype, stream);
+        const std::vector<uint32_t> picked{3, 0, 5, 3, 1};
+        std::vector<uint32_t> lhs_values(top);
+        for (int j = 0; j < top; ++j) {
+          lhs_values[j] = static_cast<uint32_t>(j);
+        }
+        array lhs(lhs_values.begin(), Shape{top}, uint32);
+        array rhs(picked.begin(), Shape{top}, uint32);
+        std::vector<double> want(static_cast<size_t>(top) * shape.n);
+        double max_abs = 0.0;
+        for (int j = 0; j < top; ++j) {
+          for (int c = 0; c < shape.n; ++c) {
+            const size_t row = static_cast<size_t>(picked[j] + 1) * shape.n + c;
+            double acc = 0.0;
+            for (int i = 0; i < shape.k; ++i) {
+              const uint32_t bit = static_cast<uint32_t>(i * bits);
+              const uint32_t shift = bit % 32u;
+              uint32_t q = weights.words[row * words_per_row + bit / 32u] >> shift;
+              if (shift + bits > 32u) {
+                q |= weights.words[row * words_per_row + bit / 32u + 1u] << (32u - shift);
+              }
+              q &= (1u << bits) - 1u;
+              const int g = i / shape.group;
+              acc += static_cast<double>(x_values[static_cast<size_t>(j) * shape.k + i]) *
+                  (q * static_cast<double>(weights.scales[row * groups + g]) +
+                   weights.biases[row * groups + g]);
+            }
+            want[static_cast<size_t>(j) * shape.n + c] = acc;
+            max_abs = std::max(max_abs, std::fabs(acc));
+          }
+        }
+        const double tol = 1.5 * std::ldexp(1.0, std::ilogb(max_abs) - mantissa);
+        for (bool switch_on : {true, false}) {
+          if (switch_on) {
+            unsetenv("MLX_OMARCHY_GATHER_QMM_WORD_STREAM");
+          } else {
+            setenv("MLX_OMARCHY_GATHER_QMM_WORD_STREAM", "0", 1);
+          }
+          array gathered = gather_qmm(
+              x, w, scales, biases, lhs, rhs, true, shape.group, bits, "affine", std::nullopt, false, stream);
+          gathered.eval();
+          omarchy::get_command_encoder(stream).synchronize();
+          const int64_t dispatched = omarchy::trace::counters().last_dispatched_kernel.load();
+          INFO("bits=" << bits << " f16=" << (dtype == float16) << " k=" << shape.k << " n=" << shape.n
+                       << " group=" << shape.group << " switch_on=" << switch_on);
+          CHECK_EQ(dispatched == static_cast<int64_t>(expected), switch_on && subgroup_ready);
+          auto got = readback_f32(stream, gathered);
+          REQUIRE_EQ(got.size(), want.size());
+          for (size_t i = 0; i < got.size(); ++i) {
+            INFO("output " << i << " want " << want[i] << " got " << got[i]);
+            CHECK(std::fabs(static_cast<double>(got[i]) - want[i]) <= tol);
+          }
+        }
       }
     }
   }
@@ -10913,6 +11037,11 @@ TEST_CASE("f32 coopmat shape gate skips narrow shapes and keeps square shapes") 
   const auto& caps = omarchy::device(0).capabilities();
   const bool coopmat_device = caps.cooperative_matrix_f32_8 &&
       caps.subgroup_size == 32u && !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT");
+  const char* splitk_env = std::getenv("MLX_OMARCHY_MATMUL_SPLITK_F32");
+  const bool splitk_device =
+      !(splitk_env != nullptr && splitk_env[0] == '0') &&
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
 
   auto check_case = [&](int m, int k, int n, bool expect_coopmat) {
     std::vector<float> av(static_cast<size_t>(m) * k);
@@ -10944,6 +11073,8 @@ TEST_CASE("f32 coopmat shape gate skips narrow shapes and keeps square shapes") 
     } else if (m >= 32 && n >= 16 &&
                !omarchy::env_flag("MLX_OMARCHY_NO_MATMUL_RB_F32")) {
       CHECK_EQ(dispatched, omarchy::ComputeKernel::MatmulRbF32);
+    } else if (m <= 16 && k >= 32 && splitk_device) {
+      CHECK_EQ(dispatched, omarchy::ComputeKernel::MatmulSplitKF32);
     } else {
       CHECK_EQ(dispatched, omarchy::ComputeKernel::MatmulF32);
     }
@@ -10962,6 +11093,126 @@ TEST_CASE("f32 coopmat shape gate skips narrow shapes and keeps square shapes") 
   // Square/prefill shapes keep coopmat where it wins.
   check_case(16, 16, 16, true);
   check_case(64, 64, 64, true);
+}
+
+// Small-M f32 products at the Inkling-2 decode shapes (M <= 16, K 2304: the router
+// GEMV and the depth-attention scores; M 1, K 64, N 2304) run MatmulSplitKF32 on a
+// device with 32-lane subgroups, and MLX_OMARCHY_MATMUL_SPLITK_F32=0 keeps the 16x16
+// tile. Lane l sums k = l, l + 32, ... with fma and subgroupAdd folds the 32 partials,
+// so every output stays within (ceil(K / 32) + 31) unit roundoffs of sum |a_k b_k|
+// from an fp64 contraction (a chain of ceil(K / 32) fmas, then any order of 32 terms).
+// Cases cover both operand layouts, a K tail, a batch with a broadcast operand, and
+// addmm's alpha * AB + beta * C.
+TEST_CASE("small-M f32 matmul spreads K over a subgroup within the fp64 bound") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  EnvGuard splitk("MLX_OMARCHY_MATMUL_SPLITK_F32");
+  unsetenv("MLX_OMARCHY_MATMUL_SPLITK_F32");
+  const auto& caps = omarchy::device(0).capabilities();
+  const bool splitk_device =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  struct Case {
+    int batch, m, k, n;
+    bool a_transposed, b_transposed, broadcast_b, with_c;
+  };
+  for (const Case& c : {Case{1, 1, 2304, 128, false, true, false, false},
+                        Case{1, 3, 2304, 1, false, false, false, false},
+                        Case{1, 5, 2304, 1, false, true, false, false},
+                        Case{1, 4, 2304, 3, false, false, false, false},
+                        Case{1, 1, 64, 2304, false, false, false, false},
+                        Case{1, 15, 2309, 37, true, true, false, false},
+                        Case{3, 2, 1000, 9, false, false, true, false},
+                        Case{2, 4, 515, 12, false, true, false, true}}) {
+    std::vector<float> av(static_cast<size_t>(c.batch) * c.m * c.k);
+    std::vector<float> bv(static_cast<size_t>(c.broadcast_b ? 1 : c.batch) * c.k * c.n);
+    std::vector<float> cv(static_cast<size_t>(c.batch) * c.n);
+    for (size_t i = 0; i < av.size(); ++i) {
+      av[i] = std::sin(0.37f * static_cast<float>(i) + 0.1f) * 1.7f;
+    }
+    for (size_t i = 0; i < bv.size(); ++i) {
+      bv[i] = std::cos(0.71f * static_cast<float>(i)) * 0.9f;
+    }
+    for (size_t i = 0; i < cv.size(); ++i) {
+      cv[i] = 0.25f - static_cast<float>(i % 11) / 8.0f;
+    }
+    // a(batch, row, inner) and b(batch, inner, col) in their stored layouts.
+    auto a_at = [&](int batch, int row, int inner) {
+      return c.a_transposed ? av[(static_cast<size_t>(batch) * c.k + inner) * c.m + row]
+                            : av[(static_cast<size_t>(batch) * c.m + row) * c.k + inner];
+    };
+    auto b_at = [&](int batch, int inner, int col) {
+      const size_t base = c.broadcast_b ? 0 : static_cast<size_t>(batch) * c.k * c.n;
+      return c.b_transposed ? bv[base + static_cast<size_t>(col) * c.k + inner]
+                            : bv[base + static_cast<size_t>(inner) * c.n + col];
+    };
+    array a(av.begin(), c.a_transposed ? Shape{c.batch, c.k, c.m} : Shape{c.batch, c.m, c.k},
+            float32);
+    const int b_batch = c.broadcast_b ? 1 : c.batch;
+    array b(bv.begin(), c.b_transposed ? Shape{b_batch, c.n, c.k} : Shape{b_batch, c.k, c.n},
+            float32);
+    array bias(cv.begin(), Shape{c.batch, 1, c.n}, float32);
+    if (c.a_transposed) {
+      a = swapaxes(a, 1, 2, stream);
+    }
+    if (c.b_transposed) {
+      b = swapaxes(b, 1, 2, stream);
+    }
+    eval({a, b, bias});
+    const float alpha = c.with_c ? 0.5f : 1.0f;
+    const float beta = 2.0f;
+    auto run = [&]() {
+      array out = c.with_c ? addmm(bias, a, b, alpha, beta, stream) : matmul(a, b, stream);
+      eval(out);
+      omarchy::get_command_encoder(stream).synchronize();
+      return std::make_pair(readback_f32(stream, out),
+                            omarchy::trace::counters().last_dispatched_kernel.load());
+    };
+    INFO("batch=" << c.batch << " m=" << c.m << " k=" << c.k << " n=" << c.n << " aT="
+                  << c.a_transposed << " bT=" << c.b_transposed << " c=" << c.with_c);
+    const auto split_run = run();
+    setenv("MLX_OMARCHY_MATMUL_SPLITK_F32", "0", 1);
+    const auto tile_run = run();
+    unsetenv("MLX_OMARCHY_MATMUL_SPLITK_F32");
+    const std::vector<float>& split = split_run.first;
+    const std::vector<float>& tile = tile_run.first;
+    const int64_t splitk_id = static_cast<int64_t>(omarchy::ComputeKernel::MatmulSplitKF32);
+    CHECK_EQ(split_run.second == splitk_id, splitk_device);
+    CHECK_NE(tile_run.second, splitk_id);
+    REQUIRE_EQ(split.size(), static_cast<size_t>(c.batch) * c.m * c.n);
+    const double u = std::ldexp(1.0, -24);
+    const double chain = std::ceil(c.k / 32.0) + 31.0;
+    for (int batch = 0; batch < c.batch; ++batch) {
+      for (int row = 0; row < c.m; ++row) {
+        for (int col = 0; col < c.n; ++col) {
+          double sum = 0.0;
+          double magnitude = 0.0;
+          for (int inner = 0; inner < c.k; ++inner) {
+            const double p =
+                static_cast<double>(a_at(batch, row, inner)) * b_at(batch, inner, col);
+            sum += p;
+            magnitude += std::fabs(p);
+          }
+          double want = alpha * sum;
+          double bound = (chain + 1.0) * u * std::fabs(alpha) * magnitude;
+          if (c.with_c) {
+            const double term = beta * static_cast<double>(cv[batch * c.n + col]);
+            want += term;
+            bound += 2.0 * u * (std::fabs(want) + std::fabs(term));
+          }
+          const size_t at = (static_cast<size_t>(batch) * c.m + row) * c.n + col;
+          INFO("row=" << row << " col=" << col << " want=" << want << " got=" << split[at]);
+          CHECK(std::fabs(split[at] - want) <= bound);
+          CHECK(std::fabs(tile[at] - want) <=
+                2.0 * (c.k + 2.0) * u * std::fabs(alpha) * magnitude +
+                    (c.with_c ? 2.0 * u * (std::fabs(want) + 2.0 * std::fabs(cv[batch * c.n + col]))
+                              : 0.0));
+        }
+      }
+    }
+  }
 }
 
 TEST_CASE("GatherMmTileCoopmat16BF16 matches reference for sorted BF16 MoE in both B layouts") {
@@ -11470,6 +11721,149 @@ TEST_CASE("qmm_prefill_coopmat16_nax_bf16 handles q4 and q8 ragged and batched p
   // Decode (M=1) and tiny rowbatch (M=4) stay off QmmPrefillCoopmat16NaxBF16.
   run_nax_case(1, 1, 128, 128, 64, 4, false, 0.015);
   run_nax_case(1, 4, 128, 128, 64, 4, false, 0.015);
+}
+
+TEST_CASE("gather_qmm_tile_affine_coopmat16 handles sorted q4 and q8 affine prefill accurately") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr uint32_t kCoopSharedBytes =
+      (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u + 64u * 4u;
+  if (!caps.storage_buffer_16bit_access ||
+      !caps.cooperative_matrix_bf16 ||
+      !omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::qmm_prefill_coopmat16_bf16_shape()) ||
+      !(caps.subgroup_size == 32u ||
+        caps.subgroup_size_32_admitted_max_wg >= 128u) ||
+      caps.max_compute_shared_memory_size < kCoopSharedBytes ||
+      omarchy::device(0).compute().binding_limit() < 7) {
+    return;
+  }
+
+  auto run_affine_case = [&](std::vector<int> run_lengths,
+                             int n,
+                             int k,
+                             int group_size,
+                             int bits,
+                             bool permute_lhs,
+                             double tol) {
+    int experts = static_cast<int>(run_lengths.size());
+    int rows = 0;
+    std::vector<uint32_t> rhs_h;
+    for (int e = 0; e < experts; ++e) {
+      rows += run_lengths[e];
+      for (int i = 0; i < run_lengths[e]; ++i) {
+        rhs_h.push_back(static_cast<uint32_t>(e));
+      }
+    }
+    std::vector<uint32_t> lhs_h(static_cast<size_t>(rows));
+    for (int r = 0; r < rows; ++r) {
+      lhs_h[r] = permute_lhs ? static_cast<uint32_t>((r * 7 + 3) % rows)
+                             : static_cast<uint32_t>(r);
+    }
+    std::vector<float> x_h(static_cast<size_t>(rows) * k);
+    for (size_t i = 0; i < x_h.size(); ++i) {
+      x_h[i] = static_cast<float>((static_cast<int>((i * 29 + 7) % 19) - 9)) * 0.08f;
+    }
+    std::vector<float> w_h(static_cast<size_t>(experts) * n * k);
+    for (size_t i = 0; i < w_h.size(); ++i) {
+      w_h[i] = static_cast<float>((static_cast<int>((i * 37 + 13) % 23) - 11)) * 0.07f;
+    }
+    array x = astype(array(x_h.data(), Shape{rows, 1, k}, float32), bfloat16, stream);
+    array w_f = astype(array(w_h.data(), Shape{experts, n, k}, float32), bfloat16, stream);
+    auto parts = quantize(w_f, group_size, bits, "affine", std::nullopt, stream);
+    REQUIRE_EQ(parts.size(), 3u);
+    array rhs(rhs_h.data(), Shape{rows}, uint32);
+    std::optional<array> lhs = std::nullopt;
+    if (permute_lhs) {
+      lhs = array(lhs_h.data(), Shape{rows}, uint32);
+      REQUIRE(evaluation_error(*lhs).empty());
+    }
+    REQUIRE(evaluation_error(x).empty());
+    REQUIRE(evaluation_error(parts[0]).empty());
+    REQUIRE(evaluation_error(parts[1]).empty());
+    REQUIRE(evaluation_error(parts[2]).empty());
+    REQUIRE(evaluation_error(rhs).empty());
+
+    auto run_gather = [&](const char* coop_flag, const char* tile_flag) {
+      if (coop_flag) {
+        setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16", coop_flag, 1);
+      } else {
+        unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
+      }
+      if (tile_flag) {
+        setenv("MLX_OMARCHY_GATHER_QMM_TILE", tile_flag, 1);
+      } else {
+        unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
+      }
+      array out = gather_qmm(
+          x,
+          parts[0],
+          parts[1],
+          parts[2],
+          lhs,
+          rhs,
+          /*transpose=*/true,
+          group_size,
+          bits,
+          "affine",
+          std::nullopt,
+          /*sorted_indices=*/true,
+          stream);
+      REQUIRE(evaluation_error(out).empty());
+      int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+      return std::make_pair(readback_f32(stream, out), kernel);
+    };
+
+    auto coop = run_gather("1", nullptr);
+    auto ref = run_gather("0", "0");
+    auto def = run_gather(nullptr, nullptr);
+    unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
+    unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
+
+    const int64_t coop_kernel =
+        static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmTileAffineCoopmat16BF16);
+    if (rows >= 16) {
+      REQUIRE_EQ(coop.second, coop_kernel);
+      CHECK(ref.second != coop_kernel);
+    } else {
+      CHECK(coop.second != coop_kernel);
+    }
+    const bool expect_default_coop =
+        omarchy::gather_qmm_tile_coopmat16_default_part(caps.device_name) &&
+        rows >= 64 && rows >= 8 * experts;
+    CHECK_EQ(def.second == coop_kernel, expect_default_coop);
+
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < coop.first.size(); ++i) {
+      double d = static_cast<double>(coop.first[i]) - static_cast<double>(ref.first[i]);
+      double r = static_cast<double>(ref.first[i]);
+      num += d * d;
+      den += r * r;
+    }
+    double err = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    CHECK_MESSAGE(
+        err <= tol,
+        "gather_qmm_tile_affine_coopmat16 bits=" << bits << " g=" << group_size
+            << " rows=" << rows << " rel_l2=" << err);
+  };
+
+  // Long + partial runs exercising n_m=1..4, empty experts, and permuted lhs_indices.
+  run_affine_case({50, 0, 31, 33, 64, 22}, 128, 128, 64, 4, true, 0.015);
+  // Short-prefill runs sharing one 64-row tile.
+  run_affine_case({4, 4, 4, 4, 4, 4, 4, 4, 15, 17}, 128, 128, 64, 4, false, 0.015);
+  // group_size=32 with K % 64 != 0 (K=96, multiple of 32).
+  run_affine_case({24, 12, 20, 8}, 128, 96, 32, 4, true, 0.015);
+  // group_size=128.
+  run_affine_case({24, 12, 20, 8}, 128, 256, 128, 4, false, 0.015);
+  // Affine 8-bit group 64 and group 32.
+  run_affine_case({50, 0, 31, 33, 64, 22}, 128, 128, 64, 8, true, 0.015);
+  run_affine_case({24, 12, 20, 8}, 128, 96, 32, 8, false, 0.015);
+  // Decode-scale (< 16 rows even when forced, and < 64 default) stays off coopmat16.
+  run_affine_case({1, 1, 1, 1, 1, 1, 1, 1}, 128, 128, 64, 4, false, 0.015);
 }
 
  // 6-bit affine weights (the Muse lm_head format) at up to 32 activation rows

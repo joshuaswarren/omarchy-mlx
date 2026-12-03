@@ -1,0 +1,45 @@
+NLL start 2026-12-03T01:03:32Z kernel=7.3.0-k114c-ARCH-a3m-daily2 boot=96aed770 load1=1.28
+NLL tree ~/wdn/wheels/q35-314/tree mlx 0.32.4.dev202612030030+0edf17d35 libmlx a5cb51612db8abc9
+NLL nll_pair 0d5b3d1e60a6c633 nll_cmp 2ff32652d390afce text 9de4a92904ef3d4c
+NLL == arm D4 env MLX_AB_UNUSED=1  01:03:32 memfree_g=96
+NLL arm D4 rc=0 NLL mean 0.98364 over 3072 positions; top1_digest 3d941229e17bb98a; last_logits_digest 61773bf645912be9; step_median_ms 74.64 
+NLL == arm W4 env MLX_OMARCHY_GATHER_QMM_WORD=1  01:17:01 memfree_g=92
+NLL arm W4 rc=0 NLL mean 0.98026 over 3072 positions; top1_digest 12e4e5804b656a75; last_logits_digest 78d61c8f6f0c7132; step_median_ms 54.91 
+NLL == arm D4b env MLX_AB_UNUSED=1  01:29:22 memfree_g=91
+NLL arm D4b rc=0 NLL mean 0.98364 over 3072 positions; top1_digest 3d941229e17bb98a; last_logits_digest 61773bf645912be9; step_median_ms 74.67 
+NLL == arm D2 env MLX_AB_UNUSED=1 --requant-experts 2:64 01:42:42 memfree_g=92
+NLL arm D2 rc=1 
+NLL == arm W2 env MLX_OMARCHY_GATHER_QMM_WORD2=1 --requant-experts 2:64 01:42:46 memfree_g=92
+NLL arm W2 rc=1 
+NLL compare W4 minus D4
+W4 minus D4: prefixes 48 (windows 0..47), positions 3072
+  mean NLL A 0.98026  B 0.98364
+  paired mean -0.00338  cluster SE 0.00270  interval [-0.00878, +0.00202]  position-level SE 0.00258
+  bound +-0.02: ACCEPT (interval inside)
+  VACUITY GUARD: positions with nll A != nll B 3044 of 3072; windows with any difference 48 of 48
+  argmax disagreements 101 of 3072 positions; first at (prefix, step) (0, 2)
+  top1 digest A 12e4e5804b656a75  B 3d941229e17bb98a
+  per-prefix mean differences: +0.006 +0.012 -0.015 -0.023 +0.029 -0.005 -0.001 -0.007 +0.013 -0.036 -0.005 -0.014 -0.032 -0.004 +0.034 -0.012 +0.005 -0.016 +0.011 +0.021 -0.013 -0.006 -0.048 -0.030 -0.010 -0.008 -0.010 -0.020 +0.008 +0.017 +0.026 +0.027 -0.004 +0.003 -0.001 -0.020 -0.007 +0.011 +0.003 +0.006 +0.004 +0.013 +0.028 -0.039 -0.002 +0.001 -0.025 -0.024
+NLL compare D4b minus D4
+D4b minus D4: prefixes 48 (windows 0..47), positions 3072
+  mean NLL A 0.98364  B 0.98364
+  paired mean +0.00000  cluster SE 0.00000  interval [+0.00000, +0.00000]  position-level SE 0.00000
+  bound +-0.02: ACCEPT (interval inside)
+  VACUITY GUARD: positions with nll A != nll B 0 of 3072; windows with any difference 0 of 48  (ZERO: the route switch changed nothing; the interval is VOID)
+  argmax disagreements 0 of 3072 positions; first at (prefix, step) None
+  top1 digest A 3d941229e17bb98a  B 3d941229e17bb98a
+  per-prefix mean differences: +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000 +0.000
+NLL compare W2 minus D2
+Traceback (most recent call last):
+  File "~/wdn/nll/nll_cmp.py", line 35, in <module>
+    A = load(args.a)
+  File "~/wdn/nll/nll_cmp.py", line 25, in load
+    parts = sorted((np.load(f) for f in spec.split(",")), key=lambda z: int(z["first"]))
+  File "~/wdn/nll/nll_cmp.py", line 25, in <genexpr>
+    parts = sorted((np.load(f) for f in spec.split(",")), key=lambda z: int(z["first"]))
+                    ~~~~~~~^^^
+  File "/usr/lib/omarchy-mlx/venv/lib/python3.14/site-packages/numpy/lib/_npyio_impl.py", line 454, in load
+    fid = stack.enter_context(open(os.fspath(file), "rb"))
+                              ~~~~^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '~/wdn/nll/out-96aed770/W2.npz'
+NLL end 2026-12-03T01:42:49Z

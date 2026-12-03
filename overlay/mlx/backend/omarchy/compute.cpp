@@ -164,6 +164,7 @@
 #include "matmul_vec_f16.h"
 #include "matmul_vec_f32.h"
 #include "matmul_vec_multi_bf16.h"
+#include "matmul_splitk_f32.h"
 #include "select_bf16.h"
 #include "select_f16.h"
 #include "select_f32.h"
@@ -641,6 +642,9 @@
 #include "qmm_vec_subgroup_fp_f32.h"
 #include "qmm_vec_subgroup_fp_f16.h"
 #include "qmm_vec_subgroup_fp_bf16.h"
+#include "qmm_vec_fp4_word_subgroup_f32.h"
+#include "qmm_vec_fp4_word_subgroup_f16.h"
+#include "qmm_vec_fp4_word_subgroup_bf16.h"
 #include "qmm_tile_fp_f32.h"
 #include "qmm_tile_fp_f16.h"
 #include "qmm_tile_fp_bf16.h"
@@ -750,6 +754,12 @@
 #include "qmm_vec_word_subgroup_bf16_q8g128.h"
 #include "qmm_vec_word_subgroup_bf16_q8g64_r2s16w2.h"
 #include "qmm_vec_word_subgroup_bf16_q8g32_r2s16w2.h"
+#include "qmm_vec_q2_word_subgroup_f32.h"
+#include "qmm_vec_q2_word_subgroup_f16.h"
+#include "qmm_vec_q2_word_subgroup_bf16.h"
+#include "qmm_vec_q3_word_subgroup_f32.h"
+#include "qmm_vec_q3_word_subgroup_f16.h"
+#include "qmm_vec_q3_word_subgroup_bf16.h"
 #include "gather_qmm_sub_direct_r4_f16.h"
 #include "gather_qmm_sub_direct_r4_bf16.h"
 #include "gather_qmm_sub_direct_r8_f16.h"
@@ -787,6 +797,9 @@
 #include "inkling_message_gate_post_norm_sg32_bf16.h"
 #include "inkling_post_attn_conv_norm_sg32_bf16.h"
 #include "inkling_post_mlp_conv_res_sg32_bf16.h"
+#include "inkling_post_attn_conv_norm_split_sg32_bf16.h"
+#include "inkling_post_mlp_conv_res_split_sg32_bf16.h"
+#include "inkling_norm_apply_f32.h"
 #include "depth_attention_norm_bf16.h"
 #include "depth_attention_norm_sg32_bf16.h"
 #include "inkling_rel_logits_mask_bf16.h"
@@ -803,6 +816,10 @@
 #include "reduce_row_combine_f16.h"
 #include "reduce_row_combine_bf16.h"
 #include "depth_attention_sg32_f32.h"
+#include "depth_attention_scores_sg32_f32.h"
+#include "depth_attention_mix_f32.h"
+#include "depth_attention_norm_mix_f32.h"
+#include "depth_attention_norm_apply_sg32_bf16.h"
 #include "inkling_rms_norm_cast_sg32_bf16.h"
 #include "gather_qmm_tile_fp_f16.h"
 #include "gather_qmm_tile_fp_bf16.h"
@@ -813,6 +830,10 @@
 #include "qmm_vec6_c1r8_bf16.h"
 #include "gather_qmm_word_bf16.h"
 #include "gather_qmm_word2_bf16.h"
+#include "gather_qmm_word_q3_bf16.h"
+#include "gather_qmm_word_q3_f16.h"
+#include "gather_qmm_word_q5_bf16.h"
+#include "gather_qmm_word_q5_f16.h"
 #include "fft_f32.h"
 #include "fft_real_f32.h"
 #include "fft_stage_f32.h"
@@ -1090,6 +1111,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {matmul_vec_wide_bf16, matmul_vec_wide_bf16_size};
     case ComputeKernel::MatmulVecMultiBF16:
       return {matmul_vec_multi_bf16, matmul_vec_multi_bf16_size};
+    case ComputeKernel::MatmulSplitKF32:
+      return {matmul_splitk_f32, matmul_splitk_f32_size};
     case ComputeKernel::SoftmaxF32:
       return {softmax_f32, softmax_f32_size};
     case ComputeKernel::SoftmaxF16:
@@ -2408,6 +2431,15 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_vec_subgroup_fp_f16, qmm_vec_subgroup_fp_f16_size};
     case ComputeKernel::QmmVecSubgroupFpBF16:
       return {qmm_vec_subgroup_fp_bf16, qmm_vec_subgroup_fp_bf16_size};
+    case ComputeKernel::QmmVecFp4WordSubgroupF32:
+      return {qmm_vec_fp4_word_subgroup_f32,
+              qmm_vec_fp4_word_subgroup_f32_size};
+    case ComputeKernel::QmmVecFp4WordSubgroupF16:
+      return {qmm_vec_fp4_word_subgroup_f16,
+              qmm_vec_fp4_word_subgroup_f16_size};
+    case ComputeKernel::QmmVecFp4WordSubgroupBF16:
+      return {qmm_vec_fp4_word_subgroup_bf16,
+              qmm_vec_fp4_word_subgroup_bf16_size};
     case ComputeKernel::QmmTileFpF32:
       return {qmm_tile_fp_f32, qmm_tile_fp_f32_size};
     case ComputeKernel::QmmTileFpF16:
@@ -2725,6 +2757,24 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_vec_word_subgroup_bf16_q8g64_r2s16w2, qmm_vec_word_subgroup_bf16_q8g64_r2s16w2_size};
     case ComputeKernel::QmmVecWordSubgroupBF16Q8G32R2S16W2:
       return {qmm_vec_word_subgroup_bf16_q8g32_r2s16w2, qmm_vec_word_subgroup_bf16_q8g32_r2s16w2_size};
+    case ComputeKernel::QmmVecQ2WordSubgroupF32:
+      return {qmm_vec_q2_word_subgroup_f32,
+              qmm_vec_q2_word_subgroup_f32_size};
+    case ComputeKernel::QmmVecQ2WordSubgroupF16:
+      return {qmm_vec_q2_word_subgroup_f16,
+              qmm_vec_q2_word_subgroup_f16_size};
+    case ComputeKernel::QmmVecQ2WordSubgroupBF16:
+      return {qmm_vec_q2_word_subgroup_bf16,
+              qmm_vec_q2_word_subgroup_bf16_size};
+    case ComputeKernel::QmmVecQ3WordSubgroupF32:
+      return {qmm_vec_q3_word_subgroup_f32,
+              qmm_vec_q3_word_subgroup_f32_size};
+    case ComputeKernel::QmmVecQ3WordSubgroupF16:
+      return {qmm_vec_q3_word_subgroup_f16,
+              qmm_vec_q3_word_subgroup_f16_size};
+    case ComputeKernel::QmmVecQ3WordSubgroupBF16:
+      return {qmm_vec_q3_word_subgroup_bf16,
+              qmm_vec_q3_word_subgroup_bf16_size};
     case ComputeKernel::GatherQmmSubDirectR4F16:
       return {gather_qmm_sub_direct_r4_f16, gather_qmm_sub_direct_r4_f16_size};
     case ComputeKernel::GatherQmmSubDirectR4BF16:
@@ -2799,6 +2849,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {inkling_post_attn_conv_norm_sg32_bf16, inkling_post_attn_conv_norm_sg32_bf16_size};
     case ComputeKernel::InklingPostMlpConvResSg32BF16:
       return {inkling_post_mlp_conv_res_sg32_bf16, inkling_post_mlp_conv_res_sg32_bf16_size};
+    case ComputeKernel::InklingPostAttnConvNormSplitSg32BF16:
+      return {inkling_post_attn_conv_norm_split_sg32_bf16, inkling_post_attn_conv_norm_split_sg32_bf16_size};
+    case ComputeKernel::InklingPostMlpConvResSplitSg32BF16:
+      return {inkling_post_mlp_conv_res_split_sg32_bf16, inkling_post_mlp_conv_res_split_sg32_bf16_size};
+    case ComputeKernel::InklingNormApplyF32:
+      return {inkling_norm_apply_f32, inkling_norm_apply_f32_size};
     case ComputeKernel::DepthAttentionNormBF16:
       return {depth_attention_norm_bf16, depth_attention_norm_bf16_size};
     case ComputeKernel::DepthAttentionNormSg32BF16:
@@ -2837,6 +2893,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {reduce_row_combine_bf16, reduce_row_combine_bf16_size};
     case ComputeKernel::DepthAttentionSg32F32:
       return {depth_attention_sg32_f32, depth_attention_sg32_f32_size};
+    case ComputeKernel::DepthAttentionScoresSg32F32:
+      return {depth_attention_scores_sg32_f32, depth_attention_scores_sg32_f32_size};
+    case ComputeKernel::DepthAttentionMixF32:
+      return {depth_attention_mix_f32, depth_attention_mix_f32_size};
+    case ComputeKernel::DepthAttentionNormMixF32:
+      return {depth_attention_norm_mix_f32, depth_attention_norm_mix_f32_size};
+    case ComputeKernel::DepthAttentionNormApplySg32BF16:
+      return {depth_attention_norm_apply_sg32_bf16, depth_attention_norm_apply_sg32_bf16_size};
     case ComputeKernel::InklingRmsNormCastSg32BF16:
       return {inkling_rms_norm_cast_sg32_bf16, inkling_rms_norm_cast_sg32_bf16_size};
     case ComputeKernel::GatherQmmTileFpF16:
@@ -2905,6 +2969,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {logsumexp_combine_bf16, logsumexp_combine_bf16_size};
     case ComputeKernel::GatherQmmWord2BF16:
       return {gather_qmm_word2_bf16, gather_qmm_word2_bf16_size};
+    case ComputeKernel::GatherQmmWordQ3BF16:
+      return {gather_qmm_word_q3_bf16, gather_qmm_word_q3_bf16_size};
+    case ComputeKernel::GatherQmmWordQ3F16:
+      return {gather_qmm_word_q3_f16, gather_qmm_word_q3_f16_size};
+    case ComputeKernel::GatherQmmWordQ5BF16:
+      return {gather_qmm_word_q5_bf16, gather_qmm_word_q5_bf16_size};
+    case ComputeKernel::GatherQmmWordQ5F16:
+      return {gather_qmm_word_q5_f16, gather_qmm_word_q5_f16_size};
     case ComputeKernel::QmmPrefillCoopmatBF16X32FullNLdsPadCheap:
       return {qmm_coopmat_x32_fn_g4_pad_cheap, qmm_coopmat_x32_fn_g4_pad_cheap_size};
     case ComputeKernel::QmmPrefillCoopmatBF16X32FullNLdsPadK32:
@@ -3370,6 +3442,10 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // gather_qmm_fp_word.comp): 32-lane subgroups, 128-lane workgroup.
     case ComputeKernel::GatherQmmWordBF16:
     case ComputeKernel::GatherQmmWord2BF16:
+    case ComputeKernel::GatherQmmWordQ3BF16:
+    case ComputeKernel::GatherQmmWordQ3F16:
+    case ComputeKernel::GatherQmmWordQ5BF16:
+    case ComputeKernel::GatherQmmWordQ5F16:
     case ComputeKernel::GatherQmmFpWordF32:
     case ComputeKernel::GatherQmmFpWordF16:
     case ComputeKernel::GatherQmmFpWordBF16:
@@ -3416,6 +3492,15 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecSubgroupFpF32:
     case ComputeKernel::QmmVecSubgroupFpF16:
     case ComputeKernel::QmmVecSubgroupFpBF16:
+    case ComputeKernel::QmmVecFp4WordSubgroupF32:
+    case ComputeKernel::QmmVecFp4WordSubgroupF16:
+    case ComputeKernel::QmmVecFp4WordSubgroupBF16:
+    case ComputeKernel::QmmVecQ2WordSubgroupF32:
+    case ComputeKernel::QmmVecQ2WordSubgroupF16:
+    case ComputeKernel::QmmVecQ2WordSubgroupBF16:
+    case ComputeKernel::QmmVecQ3WordSubgroupF32:
+    case ComputeKernel::QmmVecQ3WordSubgroupF16:
+    case ComputeKernel::QmmVecQ3WordSubgroupBF16:
     case ComputeKernel::QmmVecQ4MultiSubgroupF32:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2Fast:
@@ -3494,10 +3579,15 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::InklingMessageGatePostSg32F32:
     case ComputeKernel::InklingPostAttnConvNormSg32BF16:
     case ComputeKernel::InklingPostMlpConvResSg32BF16:
+    case ComputeKernel::InklingPostAttnConvNormSplitSg32BF16:
+    case ComputeKernel::InklingPostMlpConvResSplitSg32BF16:
     case ComputeKernel::DepthAttentionNormSg32BF16:
     case ComputeKernel::DepthAttentionSg32F32:
+    case ComputeKernel::DepthAttentionScoresSg32F32:
+    case ComputeKernel::DepthAttentionNormApplySg32BF16:
     case ComputeKernel::InklingRmsNormCastSg32BF16:
     case ComputeKernel::MatmulVecWideBF16:
+    case ComputeKernel::MatmulSplitKF32:
       return 256u;
 
     // 320-lane workgroups (SLOTS_PER_GROUP=10).

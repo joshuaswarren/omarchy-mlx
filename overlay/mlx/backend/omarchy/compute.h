@@ -1733,6 +1733,57 @@ enum class ComputeKernel : uint16_t {
   PartitionSmallKArgF32,
   PartitionSmallKArgF16,
   PartitionSmallKArgBF16,
+  // mxfp4 word-decode gemv (shaders/qmm_vec.comp with -DFP_MODE=1
+  // -DUSE_SUBGROUP=1 -DQMM_VEC_FP_WORD=1): a pair of weight words
+  // (sixteen e2m1 nibbles) per lane step, one e8m0 scale byte per pair.
+  // Transposed fp4 group-32 layouts only; per-element products are
+  // bit-identical to the scalar fp path. Appended before Count so
+  // earlier ComputeKernel ids stay stable.
+  QmmVecFp4WordSubgroupF32,
+  QmmVecFp4WordSubgroupF16,
+  QmmVecFp4WordSubgroupBF16,
+  // Affine 2/3-bit word-decode gemv columns (shaders/qmm_vec.comp with
+  // -DUSE_SUBGROUP=1 -DQMM_VEC_Q2_WORD=1 / -DQMM_VEC_Q3_WORD=1): two
+  // (q2) or three (q3) weight words per 32-element lane step, decoded
+  // as eight-element octs in native qmv_impl shape with the
+  // fma(scale, dot, sum * bias) block epilogue. Transposed group
+  // 32/64/128 layouts. Appended before Count for stable profile ids.
+  QmmVecQ2WordSubgroupF32,
+  QmmVecQ2WordSubgroupF16,
+  QmmVecQ2WordSubgroupBF16,
+  QmmVecQ3WordSubgroupF32,
+  QmmVecQ3WordSubgroupF16,
+  QmmVecQ3WordSubgroupBF16,
+  // Word-per-lane gathered affine decode for 3- and 5-bit bit-stream codes
+  // (shaders/gather_qmm_word.comp -DSTREAM_BITS, 32-code chunks per lane), bf16 and f16.
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  GatherQmmWordQ3BF16,
+  GatherQmmWordQ3F16,
+  GatherQmmWordQ5BF16,
+  GatherQmmWordQ5F16,
+  // Channel-parallel split variants of the Inkling-2 conv+residual kernels plus
+  // the shared normalize-apply pass
+  // (shaders/inkling_post_attn_conv_norm.comp, inkling_post_mlp_conv_res.comp
+  // with -DUSE_SPLIT=1; inkling_norm_apply_f32.comp). Appended before Count so
+  // earlier ComputeKernel ids stay stable.
+  InklingPostAttnConvNormSplitSg32BF16,
+  InklingPostMlpConvResSplitSg32BF16,
+  InklingNormApplyF32,
+  // Decode split variants of the Inkling-2 depth-attention kernels: an
+  // m-parallel scores pass plus a D-parallel mix pass
+  // (shaders/depth_attention.comp with -DINKLING_SPLIT_SCORES=1 or
+  // -DINKLING_SPLIT_MIX=1; depth_attention_norm.comp with -DUSE_SPLIT=1), and
+  // the weighted normalize-apply pass
+  // (shaders/depth_attention_norm_apply.comp). Appended before Count so
+  // earlier ComputeKernel ids stay stable.
+  DepthAttentionScoresSg32F32,
+  DepthAttentionMixF32,
+  DepthAttentionNormMixF32,
+  DepthAttentionNormApplySg32BF16,
+  // Small-M float32 matmul with the K sum spread over a 32-lane subgroup,
+  // one output per subgroup (shaders/matmul_splitk_f32.comp). Appended
+  // before Count so earlier ComputeKernel ids stay stable.
+  MatmulSplitKF32,
   // Native-32 16x16x16 bf16 cooperative-matrix general (causal + bidirectional
   // / cross-attention) flash attention prefill
   // (shaders/sdpa_prefill_flash_coopmat16_nax_bf16.comp, hd=64 7 KiB shmem and

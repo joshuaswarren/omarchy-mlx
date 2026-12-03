@@ -529,6 +529,56 @@ def _sum(a, dim=None, keepdim=False, dtype=None, **k):
     out = mx.sum(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim)
     return _maybe_cast(out, "sum dtype", dtype)
 
+def _amin(a, dim=(), keepdim=False, *a_, **k_):
+    # aten.amin(self, int[] dim=[], keepdim) — multi-dim tuple min; an
+    # empty dim list reduces every dim, and torch tolerates dim 0/-1 on a
+    # 0-d tensor and reduces nothing (same pattern as _sum).
+    a = _mx(a)
+    if a.ndim == 0:
+        return a
+    if dim is None:
+        return mx.min(a, keepdims=keepdim)
+    axis = tuple(dim) if isinstance(dim, (list, tuple)) else dim
+    return mx.min(a, axis=None if axis == () else axis, keepdims=keepdim)
+
+def _amax(a, dim=(), keepdim=False, *a_, **k_):
+    a = _mx(a)
+    if a.ndim == 0:
+        return a
+    if dim is None:
+        return mx.max(a, keepdims=keepdim)
+    axis = tuple(dim) if isinstance(dim, (list, tuple)) else dim
+    return mx.max(a, axis=None if axis == () else axis, keepdims=keepdim)
+
+def _aminmax(a, dim=None, keepdim=False):
+    # aten.aminmax(self, *, int? dim=None, keepdim) — a single optional
+    # dim: None reduces every dim to two scalars, an int reduces that
+    # axis; a 0-d tensor with a dim returns itself twice.
+    a = _mx(a)
+    if a.ndim == 0 and dim is not None:
+        return (a, a)
+    return (mx.min(a, axis=dim, keepdims=keepdim),
+            mx.max(a, axis=dim, keepdims=keepdim))
+
+def _prod(a, dim=None, keepdim=False, dtype=None, **k):
+    # aten.prod(self, dtype) and aten.prod.dim_int(self, dim, keepdim,
+    # dtype) share the opname: dim arrives positionally as an int or is
+    # absent. aten casts the INPUT before reducing, and promotes
+    # integral/bool inputs to int64 when dtype is unset (without it the
+    # product also wraps at 2**31).
+    a = _mx(a)
+    if dtype is not None:
+        a = a.astype(_mx_dtype("prod", dtype))
+    elif mx.issubdtype(a.dtype, mx.integer) or a.dtype == mx.bool_:
+        a = a.astype(mx.int64)
+    if a.ndim == 0:
+        return a
+    axis = tuple(dim) if isinstance(dim, (list, tuple)) else dim
+    out = mx.prod(a, axis=None if axis == () else axis, keepdims=keepdim)
+    # mlx promotes narrow integer products; aten keeps the requested
+    # dtype, so an explicit dtype wraps the result too ([100,2]->-56).
+    return out.astype(a.dtype) if dtype is not None else out
+
 def _sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False):
     kw = {}
     # mlx 0.32's fast binding requires scale explicitly (no default).
@@ -1385,6 +1435,21 @@ def _rrelu(a, lower=0.125, upper=1.0 / 3.0, training=False, generator=None):
     if training:
         return _raise("rrelu training")
     return _leaky_relu(a, (lower + upper) / 2.0)
+
+
+def _rrelu_with_noise(a, noise=None, lower=1.0 / 8.0, upper=1.0 / 3.0,
+                      training=False, generator=None):
+    # aten.rrelu_with_noise_functional returns (out, noise). In eval the
+    # supplied noise passes through untouched; in training aten samples
+    # fresh noise itself, so we do the same on device.
+    a = _mx(a)
+    if not training:
+        n = _mx(noise) if noise is not None else mx.zeros(
+            a.shape, dtype=a.dtype)
+        return _leaky_relu(a, (lower + upper) / 2.0), n
+    n = mx.random.uniform(float(lower), float(upper), a.shape,
+                          dtype=a.dtype)
+    return mx.where(mx.greater_equal(a, 0.0), a, a * n), n
 def _dir_stack(t, kind):
     # aten.hstack/vstack/dstack/column_stack/row_stack take Tensor[] and
     # concatenate on a fixed axis with promotion: vstack pads 1-D inputs to
@@ -2039,6 +2104,188 @@ def _linalg_qr(a, mode="reduced"):
     return mx.linalg.qr(_mx(a))
 
 
+def _native_group_norm(a, weight, bias, N, C, HxW, group, eps):
+    # aten.native_group_norm: (Y, mean, rstd); var is biased over the
+    # (C/group)*HxW group block, weight/bias are per-channel.
+    x = _mx(a)
+    xg = x.reshape(int(N), int(group), -1)
+    mean = xg.mean(axis=-1)
+    var = ((xg - mx.expand_dims(mean, -1)) ** 2).mean(axis=-1)
+    rstd = 1.0 / mx.sqrt(var + float(eps))
+    xn = ((xg - mx.expand_dims(mean, -1)) *
+          mx.expand_dims(rstd, -1)).reshape(x.shape)
+    if weight is not None:
+        xn = xn * _mx(weight).reshape([1, -1] + [1] * (x.ndim - 2))
+    if bias is not None:
+        xn = xn + _mx(bias).reshape([1, -1] + [1] * (x.ndim - 2))
+    return xn, mean, rstd
+
+
+def _var_mean(a, dim=None, correction=1, keepdim=False):
+    # aten.var_mean / var.correction / std_mean.correction: dim=None is the
+    # flat reduce, correction is the ddof (0 = biased, 1 = Bessel).
+    a = _mx(a)
+    ax = tuple(dim) if isinstance(dim, (list, tuple)) else dim
+    ddof = 1 if correction is None else correction
+    mu = mx.mean(a, axis=ax, keepdims=True)
+    c = a - mu
+    n = np.prod([a.shape[i] for i in (
+        range(a.ndim) if ax is None else
+        ([ax + a.ndim if ax < 0 else ax] if not isinstance(ax, tuple) else
+         [d + a.ndim if d < 0 else d for d in ax]))])
+    denom = float(n) - float(ddof)
+    v = mx.sum(c * c, axis=ax, keepdims=True) / denom
+    if not keepdim:
+        axs = (range(a.ndim) if ax is None else
+               ([ax + a.ndim if ax < 0 else ax] if not isinstance(ax, tuple)
+                else [d + a.ndim if d < 0 else d for d in ax]))
+        for d in sorted(axs, reverse=True):
+            v = mx.squeeze(v, axis=d)
+            mu = mx.squeeze(mu, axis=d)
+    return v, mu
+
+
+def _var_corr(a, dim=None, correction=None, keepdim=False, unbiased=None):
+    if unbiased is not None:
+        ddof = 1 if unbiased else 0
+    else:
+        ddof = 1 if correction is None else correction
+    return _var_mean(a, dim, ddof, keepdim)[0]
+
+
+def _std_corr(a, dim=None, correction=None, keepdim=False, unbiased=None):
+    if unbiased is not None:
+        ddof = 1 if unbiased else 0
+    else:
+        ddof = 1 if correction is None else correction
+    return mx.sqrt(_var_mean(a, dim, ddof, keepdim)[0])
+
+
+def _topk(a, k, dim=-1, largest=True, sorted=True):
+    # aten.topk: (values, indices) along dim. mx.topk is values-only —
+    # full argsort on the dim gives the indices, sliced to k; sorted=False
+    # still returns aten's sorted order (torch always sorts in practice).
+    a = _mx(a)
+    ax = dim % a.ndim
+    k = int(k)
+    n = a.shape[ax]
+    if k > n or k < 0:
+        return _raise("aten.topk k")
+    idx = mx.argsort(a if not largest else -a, axis=ax)
+    take = mx.arange(k)
+    top_idx = mx.take_along_axis(idx, take.reshape(
+        [1] * ax + [k] + [1] * (a.ndim - ax - 1)), axis=ax)
+    vals = mx.take_along_axis(a, top_idx, axis=ax)
+    return vals, top_idx.astype(mx.int64)
+
+
+def _mT(a):
+    a = _mx(a)
+    if a.ndim < 2:
+        return _raise("aten.mT rank")
+    return mx.swapaxes(a, -1, -2)
+
+
+def _mH(a):
+    a = _mx(a)
+    if a.ndim < 2:
+        return _raise("aten.mH rank")
+    t = mx.swapaxes(a, -1, -2)
+    return mx.conj(t) if a.dtype == mx.complex64 else t
+
+
+def _linalg_matrix_sqrth(a):
+    # principal matrix square root via eigh: A = V L V' -> V sqrt(L) V'.
+    # Complex Hermitian input goes through eigh too (UPLO=L); non-Hermitian
+    # input defers (aten routes it to a different solver anyway).
+    a = _mx(a)
+    # aten errors on non-Hermitian input (eigh only reads the lower
+    # triangle silently) — check symmetry and defer instead.
+    d = a - mx.conj(mx.swapaxes(a, -1, -2))
+    scale = max(float(mx.max(mx.abs(a))), 1.0)
+    if float(mx.max(mx.abs(d))) > 1e-5 * scale:
+        return _raise("aten.linalg_matrix_sqrth non-Hermitian")
+    w = a if a.dtype == mx.float64 else a.astype(mx.float32)
+    l, v = mx.linalg.eigh(w)
+    s = mx.sqrt(mx.maximum(l, mx.zeros_like(l)))
+    return (v * s[..., None, :]) @ mx.swapaxes(v, -1, -2)
+
+
+def _linalg_polar(a):
+    # aten.linalg_polar: A = U H with U unitary, H Hermitian positive
+    # semi-definite — U = Us Vh, H = Vh' diag(S) Vh from the SVD.
+    a = _mx(a)
+    u, s, vh = mx.linalg.svd(a)
+    umat = u @ vh
+    h = mx.swapaxes(vh, -1, -2) @ (s[..., None] * vh)
+    return umat, h
+
+
+def _svd_some(a, some=True):
+    # aten.svd(some): returns (U, S, V) — V is the transpose of the
+    # Vh mx.linalg.svd produces. some=True slices V to k = min(m, n)
+    # columns (the thin factorization); some=False keeps the full one.
+    a = _mx(a)
+    u, s, vh = mx.linalg.svd(a)
+    v = mx.swapaxes(vh, -1, -2)
+    if some:
+        k = min(a.shape[-2], a.shape[-1])
+        u = u[..., :k]
+        s = s[..., :k]
+        v = v[..., :k]
+    return u, s, v
+
+
+def _ldl_factor(a):
+    # Unblocked LDL^T: compact lower-tri LD (unit diagonal implicit) +
+    # trivial pivots + info. SPD inputs never pivot, which is the regime
+    # this path serves; a non-positive pivot reports info = row + 1 the
+    # way LAPACK's sytrf flags an exact zero. The column recurrence is
+    # sequential but every update is an mx op — the data stays on device.
+    a = _mx(a)
+    n = a.shape[-1]
+    batch = a.shape[:-2]
+    zero = mx.zeros(batch, a.dtype)
+    info = mx.zeros(batch, mx.int32)
+    dcols, lcols = [], []
+    for j in range(n):
+        lj = mx.stack(lcols, axis=-1) if j else None   # (..., n, j)
+        dp = mx.stack(dcols, axis=-1) if j else None   # (..., j)
+        dj = a[..., j, j] if j == 0 else a[..., j, j] - mx.sum(
+            mx.square(lj[..., j, :]) * dp, axis=-1)
+        dcols.append(dj)
+        info = mx.where((info == 0) & (dj <= 0),
+                        mx.full(batch, j + 1, mx.int32), info)
+        col = []
+        for i in range(n):
+            if i < j:
+                col.append(zero)
+            elif i == j:
+                col.append(dj)
+            else:
+                num = a[..., i, j] if j == 0 else a[..., i, j] - mx.sum(
+                    lj[..., i, :] * lj[..., j, :]
+                    * mx.stack(dcols[:-1], axis=-1), axis=-1)
+                col.append(num / dj)
+        lcols.append(mx.stack(col, axis=-1))
+    ld = mx.stack(lcols, axis=-1)
+    pivots = mx.broadcast_to(
+        mx.arange(1, n + 1, dtype=mx.int32), batch + (n,))
+    return ld, pivots, info
+
+
+def _ldl_solve(ld, pivots, b, hermitian=False):
+    # Solve A X = B from the compact LDL^T factor: L x = P B, D y = x,
+    # L^T z = y. pivots are the identity on this path (unblocked factor).
+    ld, b = _mx(ld), _mx(b)
+    n = ld.shape[-1]
+    l = mx.tril(ld, -1) + mx.eye(n, dtype=ld.dtype)
+    d = mx.diagonal(ld, axis1=-2, axis2=-1)
+    x = mx.linalg.solve_triangular(l, b, upper=False)
+    y = x / mx.expand_dims(d, -1)
+    return mx.linalg.solve_triangular(mx.swapaxes(l, -1, -2), y, upper=True)
+
+
 def _linalg_svd(a, full_matrices=True):
     # mx.linalg.svd always returns the full-matrices factorization
     # (torch's default); the thin mode defers.
@@ -2366,9 +2613,11 @@ def _median_dim(a, dim, keepdim=False):
     tgt = mx.moveaxis(vals, d, -1)
     eq = moved == tgt
     # a NaN median reports the first NaN position (eq is all-False there).
+    # ArgReduce refuses a bool input; cast the masks to int32 (first-max
+    # order is preserved).
     idx = mx.where(mx.isnan(tgt[..., 0]), mx.argmax(
-        mx.isnan(moved), axis=-1),
-                   mx.argmax(eq, axis=-1)).astype(mx.int64)
+        mx.isnan(moved).astype(mx.int32), axis=-1),
+                   mx.argmax(eq.astype(mx.int32), axis=-1)).astype(mx.int64)
     if keepdim:
         idx = mx.expand_dims(idx, d)
         vals = vals
@@ -2384,9 +2633,11 @@ def _nanmedian_dim(a, dim, keepdim=False):
     moved = mx.moveaxis(a, d, -1)
     tgt = mx.moveaxis(vals, d, -1)
     eq = moved == tgt
+    # ArgReduce refuses a bool input; cast the masks to int32 (first-max
+    # order is preserved).
     idx = mx.where(mx.isnan(tgt[..., 0]), mx.argmax(
-        mx.isnan(moved), axis=-1),
-                   mx.argmax(eq, axis=-1)).astype(mx.int64)
+        mx.isnan(moved).astype(mx.int32), axis=-1),
+                   mx.argmax(eq.astype(mx.int32), axis=-1)).astype(mx.int64)
     if keepdim:
         idx = mx.expand_dims(idx, d)
     else:
@@ -4789,6 +5040,258 @@ def _gelu_tanh(a):
         math.sqrt(2.0 / math.pi) * (a + 0.044715 * a * a * a)))
 
 
+def _spec_poly(a, n, p1, rec):
+    # aten.special_<polynomial>(x, n): n is a per-element degree tensor
+    # broadcasting against x (floats truncate, negatives -> 0). Every
+    # orthopoly here has p_0 = 1; the recurrence runs k=1..max(n) and
+    # each element keeps the degree its own n selects.
+    x = _mx(a)
+    nn = np.asarray(_mx(n)).astype(np.int64)
+    shape = np.broadcast_shapes(np.asarray(x).shape, nn.shape)
+    x = mx.broadcast_to(x, shape)
+    nn = np.broadcast_to(nn, shape)
+    r = mx.where(mx.array(nn == 0), mx.ones_like(x), mx.zeros_like(x))
+    pk, pkm1 = p1(x), mx.ones_like(x)
+    for k in range(1, int(nn.max(initial=0)) + 1):
+        r = mx.where(mx.array(nn == k), pk, r)
+        pk, pkm1 = rec(k, x, pk, pkm1), pk
+    return r
+
+
+def _poly_seed(a, kind):
+    # (p1(x), rec(k, x, pk, pkm1)) for each family. T/U/V/W share the
+    # 2x*pk - pkm1 recurrence and differ only in p_1.
+    two_x = lambda x: 2.0 * x
+    rec_std = lambda k, x, pk, q: 2.0 * x * pk - q
+    if kind == "t":
+        return (lambda x: x), rec_std
+    if kind == "u":
+        return (lambda x: 2.0 * x), rec_std
+    if kind == "v":
+        return (lambda x: 2.0 * x - 1.0), rec_std
+    if kind == "w":
+        return (lambda x: 2.0 * x + 1.0), rec_std
+    if kind == "h":  # physicists' Hermite
+        return (lambda x: 2.0 * x), \
+            lambda k, x, pk, q: 2.0 * x * pk - 2.0 * k * q
+    if kind == "he":  # probabilists' Hermite
+        return (lambda x: x), lambda k, x, pk, q: x * pk - k * q
+    if kind == "l":  # Laguerre
+        return (lambda x: 1.0 - x), \
+            lambda k, x, pk, q: ((2 * k + 1 - x) * pk - k * q) / (k + 1)
+    if kind == "p":  # Legendre
+        return (lambda x: x), \
+            lambda k, x, pk, q: ((2 * k + 1) * x * pk - k * q) / (k + 1)
+    return _raise(f"special polynomial {kind}")
+
+
+def _shifted_poly(a, n, kind):
+    # shifted Chebyshev = the unshifted polynomial at 2x - 1.
+    p1, rec = _poly_seed(a, kind)
+    return _spec_poly(_mx(a) * 2.0 - 1.0, n, p1, rec)
+
+
+def _bessel_series(a, nu):
+    # J_nu(x) = sum (-1)^k (x/2)^(2k+nu) / (k! Gamma(k+nu+1)); nu in {0,1}.
+    a = _mx(a).astype(mx.float32)
+    xh = a * 0.5
+    t = mx.power(xh, nu) if nu else mx.ones_like(a)
+    s = t
+    for k in range(1, 40):
+        t = -t * xh * xh / (k * (k + nu))
+        s = s + t
+    return s, a
+
+
+def _bessel_asym(a, nu, is_y):
+    # DLMF 10.17: (2/pi x)^.5 [f(omega) P - g(omega) Q], omega = x -
+    # (nu/2 + 1/4) pi; a_k = a_{k-1} (4 nu^2 - (2k-1)^2) / (8k). J uses
+    # cos/sin, Y swaps to sin/-cos. Valid x >~ 8.
+    x = mx.abs(a)
+    w = x - (nu * 0.5 + 0.25) * math.pi
+    po = mx.ones_like(x)
+    qo = mx.zeros_like(x)
+    ak = 1.0
+    for k in range(1, 13):
+        ak = ak * (4.0 * nu * nu - (2 * k - 1) ** 2) / (8.0 * k)
+        if k % 2 == 0:
+            po = po + ak * mx.power(x, -k)
+        else:
+            qo = qo + ak * mx.power(x, -k)
+    if is_y:
+        return mx.sqrt(2.0 / (math.pi * x)) * (mx.sin(w) * po
+                                               + mx.cos(w) * qo)
+    return mx.sqrt(2.0 / (math.pi * x)) * (mx.cos(w) * po
+                                           - mx.sin(w) * qo)
+
+
+def _bessel_j0(a):
+    s, a = _bessel_series(a, 0)
+    return mx.where(mx.abs(a) > 15.0, _bessel_asym(a, 0, False), s)
+
+
+def _bessel_j1(a):
+    s, a = _bessel_series(a, 1)
+    return mx.where(mx.abs(a) > 15.0, _bessel_asym(a, 1, False), s)
+
+
+def _bessel_y0(a):
+    # Y0 = (2/pi)(ln(x/2) + gamma) J0 + (2/pi) sum (-1)^(k-1) H_k
+    # (x^2/4)^k / (k!)^2 ; NaN for x <= 0, asymptotic past 15.
+    a = _mx(a).astype(mx.float32)
+    j0, _ = _bessel_series(a, 0)
+    x2 = a * a * 0.25
+    t, s, h = mx.ones_like(a), mx.zeros_like(a), 0.0
+    for k in range(1, 40):
+        h += 1.0 / k
+        t = -t * x2 / (k * k)
+        s = s + h * t
+    lo = (2.0 / math.pi) * ((mx.log(a * 0.5) + 0.5772156649) * j0 - s)
+    r = mx.where(a > 15.0, _bessel_asym(a, 0, True), lo)
+    # x==0 -> -inf, x<0 -> NaN
+    return mx.where(a == 0.0, mx.array(float("-inf"), mx.float32),
+                    mx.where(a < 0.0,
+                             mx.array(float("nan"), mx.float32), r))
+
+
+def _bessel_y1(a):
+    # DLMF 10.8.2: Y1 = -2/(pi x) + (2/pi)(ln(x/2) + gamma) J1
+    #   - (x/pi) sum (psi(k+1) + psi(k+2)) (x^2/4)^k / (k! (k+1)!)
+    # with psi(k+1) = H_k - gamma. NaN for x <= 0.
+    a = _mx(a).astype(mx.float32)
+    j1, _ = _bessel_series(a, 1)
+    x2 = a * a * 0.25
+    t, s, h = mx.ones_like(a), mx.zeros_like(a), 0.0
+    for k in range(40):
+        if k:
+            t = -t * x2 / (k * (k + 1))
+            h += 1.0 / k
+        s = s + (2.0 * h + 1.0 / (k + 1) - 2.0 * 0.5772156649) * t
+    lo = (-2.0 / (math.pi * a)
+          + (2.0 / math.pi) * mx.log(a * 0.5) * j1
+          - (a * 0.5 / math.pi) * s)
+    r = mx.where(a > 15.0, _bessel_asym(a, 1, True), lo)
+    return mx.where(a == 0.0, mx.array(float("-inf"), mx.float32),
+                    mx.where(a < 0.0,
+                             mx.array(float("nan"), mx.float32), r))
+
+
+def _k_asym(a, n):
+    # K_nu ~ e^-x sqrt(pi/2x) sum a_k/x^k with
+    # a_k = a_{k-1} (4nu^2 - (2k-1)^2)/(8k) (DLMF 10.40).
+    x = _mx(a)
+    s = mx.ones_like(x)
+    ak = 1.0
+    for k in range(1, 13):
+        ak = ak * (4.0 * n * n - (2 * k - 1) ** 2) / (8.0 * k)
+        s = s + ak * mx.power(x, -k)
+    return s * mx.sqrt(math.pi / (2.0 * x))
+
+
+def _bessel_k(a, n, scaled):
+    # DLMF 10.31: K_0 = -ln(z/2) I_0 + sum psi(k+1) (z^2/4)^k/(k!)^2;
+    # K_1 = 1/z + ln(z/2) I_1 - (z/4) sum (psi(k+1)+psi(k+2))
+    # (z^2/4)^k/(k!(k+1)!). Series to |x|<=4, asymptotic past; x<=0 NaN.
+    # Scaled multiplies the whole result by e^x (asymptotic drops e^-x).
+    a = _mx(a).astype(mx.float32)
+    x2 = a * a * 0.25
+    t, s, h = mx.ones_like(a), mx.zeros_like(a), 0.0
+    if n == 0:
+        i0 = _i0(a)
+        s = -0.5772156649 * i0
+        for k in range(1, 40):
+            t = t * x2 / (k * k)
+            h += 1.0 / k
+            s = s + h * t
+        lo = -mx.log(a * 0.5) * i0 + s
+    else:
+        for k in range(40):
+            if k:
+                t = t * x2 / (k * (k + 1))
+                h += 1.0 / k
+            s = s + (2.0 * h + 1.0 / (k + 1) - 2.0 * 0.5772156649) * t
+        lo = 1.0 / a + mx.log(a * 0.5) * _i1(a) - a * 0.25 * s
+    hi = _k_asym(a, n)
+    if scaled:
+        r = mx.where(a > 4.0, hi, mx.exp(a) * lo)
+    else:
+        r = mx.where(a > 4.0, hi * mx.exp(-a), lo)
+    return mx.where(a == 0.0, mx.array(float("inf"), mx.float32),
+                    mx.where(a < 0.0,
+                             mx.array(float("nan"), mx.float32), r))
+
+
+def _bessel_k0(a):
+    return _bessel_k(a, 0, False)
+
+
+def _bessel_k1(a):
+    return _bessel_k(a, 1, False)
+
+
+def _bessel_k0e(a):
+    return _bessel_k(a, 0, True)
+
+
+def _bessel_k1e(a):
+    return _bessel_k(a, 1, True)
+
+
+def _spherical_j0(a):
+    # j_0(x) = sin(x)/x, j_0(0) = 1.
+    a = _mx(a).astype(mx.float32)
+    return mx.where(a == 0.0, mx.ones_like(a), mx.sin(a) / a)
+
+
+def _airy_ai(a):
+    # Ai(x) = c1 f - c2 g (series, |x|<~3): f_k = prod(3j+1) x^{3k}/(3k)!,
+    # g_k = prod(3j+2) x^{3k+1}/(3k+1)!. Past that the DLMF 9.7
+    # asymptotics: decaying for x>0, sin/cos modulated for x<0.
+    a = _mx(a).astype(mx.float32)
+    x3 = a * a * a
+    # ratio-form terms (k-th = prev * x^3/((3k)(3k-1)) for f, /((3k+1)
+    # (3k)) for g) converge for all x without a large-power overflow.
+    f, tf = mx.ones_like(a), mx.ones_like(a)
+    for k in range(1, 60):
+        tf = tf * x3 / (3 * k * (3 * k - 1))
+        f = f + tf
+    g, tg = a, a
+    for k in range(1, 60):
+        tg = tg * x3 / (3 * k * (3 * k + 1))
+        g = g + tg
+    lo = 0.3550280539 * f - 0.2588194038 * g
+    # x -> +inf: Ai ~ exp(-z)/(2 sqrt(pi) x^.25) sum (-1)^k u_k z^-k,
+    # z = (2/3) x^1.5, u_k = u_{k-1} (6k-5)(6k-3)(6k-1)/(216k(2k-1))
+    z = (2.0 / 3.0) * mx.power(a, 1.5)
+    s, uk = mx.ones_like(a), 1.0
+    for k in range(1, 5):
+        uk = uk * (6.0 * k - 5.0) * (6.0 * k - 3.0) * (6.0 * k - 1.0) \
+            / (216.0 * k * (2.0 * k - 1.0))
+        s = s + ((-1.0) ** k) * uk * mx.power(z, -k)
+    hi = mx.exp(-z) / (2.0 * math.sqrt(math.pi) * mx.power(a, 0.25)) * s
+    # x -> -inf: Ai ~ (sin(z) P - cos(z) Q) / (sqrt(pi) (-x)^.25),
+    # z = (2/3)(-x)^1.5 + pi/4, same u_k split even/odd powers.
+    xm = -a
+    zeta = (2.0 / 3.0) * mx.power(xm, 1.5)
+    zn = zeta + math.pi / 4.0
+    pe, qe, uk = mx.ones_like(a), mx.zeros_like(a), 1.0
+    for k in range(1, 9):
+        uk = uk * (6.0 * k - 5.0) * (6.0 * k - 3.0) * (6.0 * k - 1.0) \
+            / (216.0 * k * (2.0 * k - 1.0))
+        if k % 2 == 0:
+            pe = pe + ((-1.0) ** (k // 2)) * uk * mx.power(zeta, -k)
+        else:
+            qe = qe + ((-1.0) ** ((k - 1) // 2)) * uk \
+                * mx.power(zeta, -k)
+    ngi = (mx.sin(zn) * pe - mx.cos(zn) * qe) \
+        / (math.sqrt(math.pi) * mx.power(xm, 0.25))
+    # the f/g power series is f32-safe in |x| <~ 4.5 (positive-x
+    # cancellation) and x >~ -7.5 (peak-term growth); the asymptotic
+    # tails take over past those bounds at their optimal ~4 terms.
+    r = mx.where(a >= 4.5, hi, mx.where(a <= -7.5, ngi, lo))
+    return r
+
+
 _FUNC_SPECS = {
     # random / distributions, PT-AL-ak
     "rand": lambda size, **k: mx.random.uniform(
@@ -5090,6 +5593,43 @@ _FUNC_SPECS = {
     "special_log1p": lambda a: mx.log1p(_mx(a)),
     "special_round": lambda a: mx.round(_mx(a)),
     "special_sinc": _sinc_pi,
+    # PT-AL-am: special polynomial/Bessel family
+    "special_airy_ai": _airy_ai,
+    "special_bessel_j0": _bessel_j0,
+    "special_bessel_j1": _bessel_j1,
+    "special_bessel_y0": _bessel_y0,
+    "special_bessel_y1": _bessel_y1,
+    "special_chebyshev_polynomial_t":
+        lambda a, n: _spec_poly(a, n, *_poly_seed(a, "t")),
+    "special_chebyshev_polynomial_u":
+        lambda a, n: _spec_poly(a, n, *_poly_seed(a, "u")),
+    "special_chebyshev_polynomial_v":
+        lambda a, n: _spec_poly(a, n, *_poly_seed(a, "v")),
+    "special_chebyshev_polynomial_w":
+        lambda a, n: _spec_poly(a, n, *_poly_seed(a, "w")),
+    "special_shifted_chebyshev_polynomial_t":
+        lambda a, n: _shifted_poly(a, n, "t"),
+    "special_shifted_chebyshev_polynomial_u":
+        lambda a, n: _shifted_poly(a, n, "u"),
+    "special_shifted_chebyshev_polynomial_v":
+        lambda a, n: _shifted_poly(a, n, "v"),
+    "special_shifted_chebyshev_polynomial_w":
+        lambda a, n: _shifted_poly(a, n, "w"),
+    "special_hermite_polynomial_h":
+        lambda a, n: _spec_poly(a, n, *_poly_seed(a, "h")),
+    "special_hermite_polynomial_he":
+        lambda a, n: _spec_poly(a, n, *_poly_seed(a, "he")),
+    "special_laguerre_polynomial_l":
+        lambda a, n: _spec_poly(a, n, *_poly_seed(a, "l")),
+    "special_legendre_polynomial_p":
+        lambda a, n: _spec_poly(a, n, *_poly_seed(a, "p")),
+    "special_modified_bessel_i0": _i0,
+    "special_modified_bessel_i1": _i1,
+    "special_modified_bessel_k0": _bessel_k0,
+    "special_modified_bessel_k1": _bessel_k1,
+    "special_scaled_modified_bessel_k0": _bessel_k0e,
+    "special_scaled_modified_bessel_k1": _bessel_k1e,
+    "special_spherical_bessel_j0": _spherical_j0,
     "chain_matmul": _chain_matmul,
     "ravel": lambda a: _mx(a).reshape(-1),
     "linalg_vander": lambda a, N=None: _vander_like(a, N),
@@ -5510,17 +6050,10 @@ _FUNC_SPECS = {
     "cummax": lambda a, dim: _cumextreme(a, dim, "max"),
     "cummin": lambda a, dim: _cumextreme(a, dim, "min"),
     "logcumsumexp": lambda a, dim: mx.logcumsumexp(a, axis=dim),
-    "prod": lambda a, dim=None, keepdim=False, dtype=None: _maybe_cast(
-        mx.prod(_mx(a), axis=dim, keepdims=keepdim), "prod dtype", dtype),
-    "amax": lambda a, dim, keepdim=False: mx.max(
-        _mx(a), axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim,
-        keepdims=keepdim),
-    "amin": lambda a, dim, keepdim=False: mx.min(
-        _mx(a), axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim,
-        keepdims=keepdim),
-    "aminmax": lambda a, dim=None, keepdim=False: (
-        mx.min(_mx(a), axis=dim, keepdims=keepdim),
-        mx.max(_mx(a), axis=dim, keepdims=keepdim)),
+    "prod": _prod,
+    "amax": _amax,
+    "amin": _amin,
+    "aminmax": _aminmax,
     "median": lambda a, dim=None, keepdim=False: (
         _median_dim(a, dim, keepdim) if dim is not None else _median(a)),
     "median.dim": lambda a, dim, keepdim=False: _median_dim(a, dim, keepdim),
@@ -5537,6 +6070,56 @@ _FUNC_SPECS = {
     "std": lambda a, dim=None, correction=None, keepdim=False, dtype=None, **k: _maybe_cast(
         mx.std(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim),
         "std dtype", dtype),
+    # stats + linalg remainder (PT-AL-an): correction-aware moments, topk,
+    # svd/some, matrix property ops, and the linalg stragglers.
+    "var": lambda a, dim=None, correction=None, keepdim=False, unbiased=None: _var_corr(
+        a, dim, correction, keepdim, unbiased),
+    "var.correction": lambda a, dim=None, correction=None, keepdim=False: _var_corr(
+        a, dim, correction, keepdim),
+    "var.dim": lambda a, dim, unbiased=True, keepdim=False: _var_corr(
+        a, dim, None, keepdim, unbiased),
+    "var_mean": lambda a, dim=None, correction=None, keepdim=False, unbiased=None: (
+        _var_mean(a, dim, 1 if unbiased else (0 if unbiased is not None else
+                  (1 if correction is None else correction)), keepdim)),
+    "var_mean.correction": lambda a, dim=None, correction=None, keepdim=False: _var_mean(
+        a, dim, 1 if correction is None else correction, keepdim),
+    "var_mean.dim": lambda a, dim, unbiased=True, keepdim=False: _var_mean(
+        a, dim, 1 if unbiased else 0, keepdim),
+    "std_mean": lambda a, dim=None, correction=None, keepdim=False, unbiased=None: (
+        lambda v_m: (mx.sqrt(v_m[0]), v_m[1]))(_var_mean(
+            a, dim, 1 if unbiased else (0 if unbiased is not None else
+                (1 if correction is None else correction)), keepdim)),
+    "std_mean.correction": lambda a, dim=None, correction=None, keepdim=False: (
+        lambda v_m: (mx.sqrt(v_m[0]), v_m[1]))(_var_mean(
+            a, dim, 1 if correction is None else correction, keepdim)),
+    "std.correction": lambda a, dim=None, correction=None, keepdim=False: _std_corr(
+        a, dim, correction, keepdim),
+    "topk": _topk,
+    "svd": lambda a, some=True, compute_uv=True: (
+        _svd_some(a, some) if compute_uv else _raise("aten.svd compute_uv=False")),
+    "mT": _mT, "mH": _mH, "matrix_H": _mH,
+    "numpy_T": lambda a: mx.transpose(_mx(a), list(range(_mx(a).ndim))[::-1]),
+    "linalg_matrix_exp": _matrix_exp,
+    "linalg_matrix_sqrth": _linalg_matrix_sqrth,
+    "linalg_polar": _linalg_polar,
+    "linalg_ldl_factor_ex": _ldl_factor,
+    "linalg_ldl_solve": _ldl_solve,
+    "linalg__powsum": lambda a, p: mx.sum(mx.power(mx.abs(_mx(a)), float(p))),
+    "float_power": lambda a, b: mx.power(
+        _mx(a), _mx(b) if not isinstance(b, (int, float)) else b).astype(mx.float32),
+    "float_power.Tensor_Tensor": lambda a, b: mx.power(_mx(a), _mx(b)).astype(mx.float32),
+    "float_power.Tensor_Scalar": lambda a, b: mx.power(_mx(a), b).astype(mx.float32),
+    "squeeze_": lambda a, dim=None: mx.squeeze(_mx(a), axis=dim)
+        if dim is not None else mx.squeeze(_mx(a)),
+    "detach_": lambda a: a,
+    "rrelu_with_noise_": lambda a, noise=None, lower=1.0/8.0,
+        upper=1.0/3.0, training=False, generator=None: _rrelu(
+            a, lower, upper, training),
+    "rrelu_with_noise_functional":
+        lambda a, noise=None, lower=1.0/8.0, upper=1.0/3.0,
+        training=False, generator=None: _rrelu_with_noise(
+            a, noise, lower, upper, training),
+    "native_group_norm": _native_group_norm,
     "roll": _roll,
     "log_softmax": lambda a, dim=-1, **k: a - mx.log(mx.sum(mx.exp(a), axis=dim, keepdims=True)),
     "normalize": lambda x, p=2, dim=1, eps=1e-12: x / mx.maximum(mx.sum(mx.power(mx.abs(x), p), axis=dim, keepdims=True), eps),

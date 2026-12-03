@@ -1,0 +1,11 @@
+PROVENANCE mlx-omarchy 0.32.4.dev202612030030+0edf17d35 device Apple M5 Max (G17C B1) libs {"libmlx.so": "a5cb51612db8abc9"} WORD unset WORD2 unset SUB unset DIRECT unset load1 0.8095703125
+TEXT sha256 9de4a92904ef3d4c5e0ff47cee9558bff07558baa861c32dc4cb5d94d26d6467 bytes 780223
+REQUANT experts to 2 bits group 64 modules 120
+IDS 162158 needed 27696 prefix windows 0 to 47
+prefix 7 running mean_nll 1.42840 step_median_ms 77.78
+prefix 15 running mean_nll 1.60131 step_median_ms 77.70
+prefix 23 running mean_nll 1.54185 step_median_ms 77.71
+prefix 31 running mean_nll 1.61673 step_median_ms 77.68
+prefix 39 running mean_nll 1.61362 step_median_ms 77.66
+prefix 47 running mean_nll 1.63345 step_median_ms 77.66
+NLL mean 1.63345 over 3072 positions; top1_digest 7c8b77edb79629f7; last_logits_digest 89c4cbd570d49816; step_median_ms 77.66

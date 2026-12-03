@@ -1,0 +1,66 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Split-path finalize for the Inkling-2 post-attention/post-MLP conv kernels
+// (inkling_post_attn_conv_norm.comp, inkling_post_mlp_conv_res.comp built with
+// -DUSE_SPLIT=1):
+//   partials: (N, CH) float32  (binding 0, lhs_offset)  per-workgroup sum-of-squares
+//   data:     (N, D)  float32  (binding 1, rhs_offset)  raw values, normalized in place
+//
+// Computes data[t, :] *= rsqrt(sum_i partials[t, i] / D + eps).
+// Grid = (N, 1, 1), local_size_x = 256.
+
+#version 460
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer PartBuf {
+  float values[];
+} part_data;
+
+layout(set = 0, binding = 1, std430) buffer DataBuf {
+  float values[];
+} data_buf;
+
+layout(push_constant) uniform Params {
+  uint count;        // N = B * L rows
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // partials element offset
+  uint rhs_offset;   // data element offset
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;     // D
+  uint matrix_k;     // CH (partial count per row)
+  uint flags;
+  float alpha;       // eps
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  if (t >= params.count) {
+    return;
+  }
+  uint D = params.matrix_n;
+  uint CH = params.matrix_k;
+  uint p_base = params.lhs_offset + t * CH;
+  float total = 0.0;
+  for (uint i = 0u; i < CH; ++i) {
+    total += part_data.values[p_base + i];
+  }
+  float inv_rms = inversesqrt(total / float(D) + params.alpha);
+  uint d_base = params.rhs_offset + t * D;
+  for (uint d = gl_LocalInvocationID.x; d < D; d += 256u) {
+    data_buf.values[d_base + d] *= inv_rms;
+  }
+}

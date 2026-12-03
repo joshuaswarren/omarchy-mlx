@@ -27,6 +27,13 @@
 // (two uvec4 of x), a lane owns word l, l + 32, ...; per word dot = sum x_j q_j and
 // the x-sum are formed in f32 and the group's contribution is scale * dot + bias * sum.
 // There is no dense 2-bit qmv to match bit for bit, so this form is gated against fp64.
+//
+// -DSTREAM_BITS=3 or 5: the bit-stream forms (transposed, group 32/64/128, K % 32 == 0).
+// Codes are a little-endian bit stream along the row, so a lane owns 32-code chunks
+// c = l, l + 32, ...: STREAM_BITS whole words, four uvec4 of x, one scale and one bias.
+// STREAM_BITS is a compile-time constant so every code's word and shift fold away.
+// Same dot / x-sum epilogue as BITS2, gated against fp64. -DUSE_FP16 reads and writes
+// f16 x, scales, biases and output instead of bf16.
 
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
@@ -35,8 +42,18 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_control_flow_attributes : require
 
+#ifdef USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define STORAGE_TYPE float16_t
+#define LOAD_VALUE(x) float(x)
+#define STORE_VALUE(f) float16_t(f)
+#define X_PAIR(u) unpackHalf2x16(u)
+#else
 #define STORAGE_TYPE uint16_t
 #define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
+#define STORE_VALUE(f) bf16_store(f)
+#define X_PAIR(u) vec2(uintBitsToFloat(((u) & 0xFFFFu) << 16u), uintBitsToFloat((u) & 0xFFFF0000u))
+#endif
 uint16_t bf16_store(float value) {
   uint bits = floatBitsToUint(value);
   if (isnan(value)) {
@@ -134,7 +151,12 @@ void main() {
   uint lane = gl_LocalInvocationID.x % 32u;
   uint k = params.matrix_k;
   uint n = params.matrix_n;
-#ifdef BITS2
+#if defined(STREAM_BITS)
+  uint chunks_per_row = k / 32u;
+  uint words_per_row = chunks_per_row * uint(STREAM_BITS);
+  uint chunks_per_group = params.reduce_size / 32u;
+  uint groups_per_row = k / params.reduce_size;
+#elif defined(BITS2)
   uint words_per_row = k / 16u;
   uint words_per_group = params.reduce_size / 16u;
   uint groups_per_row = k / params.reduce_size;
@@ -156,7 +178,39 @@ void main() {
     uint w_base = params.rhs_offset + (rhs * n + column) * words_per_row;
     uint s_base = params.shape[2] + (rhs * n + column) * groups_per_row;
     uint b_base = params.shape[3] + (rhs * n + column) * groups_per_row;
-#ifdef BITS2
+#if defined(STREAM_BITS)
+    for (uint c = lane; c < chunks_per_row; c += 32u) {
+      uint wv[STREAM_BITS];
+      [[unroll]] for (uint i = 0u; i < uint(STREAM_BITS); ++i) {
+        wv[i] = input_w.values[w_base + c * uint(STREAM_BITS) + i];
+      }
+      uint x_quad = (x_row + c * 32u) / 8u;
+      float dot = 0.0;
+      float input_sum = 0.0;
+      [[unroll]] for (uint v = 0u; v < 4u; ++v) {
+        uvec4 xw = input_x.values[x_quad + v];
+        [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+          vec2 xp = X_PAIR(xw[h]);
+          [[unroll]] for (uint e = 0u; e < 2u; ++e) {
+            uint bit = (v * 8u + h * 2u + e) * uint(STREAM_BITS);
+            uint wi = bit >> 5u;
+            uint sh = bit & 31u;
+            uint q = wv[wi] >> sh;
+            if (sh + uint(STREAM_BITS) > 32u) {
+              q |= wv[wi + 1u] << (32u - sh);
+            }
+            float xe = xp[e];
+            dot = fma(xe, float(q & ((1u << uint(STREAM_BITS)) - 1u)), dot);
+            input_sum += xe;
+          }
+        }
+      }
+      uint group = c / chunks_per_group;
+      float scale = LOAD_VALUE(scales.values[s_base + group]);
+      float bias = LOAD_VALUE(biases.values[b_base + group]);
+      accumulator += fma(scale, dot, input_sum * bias);
+    }
+#elif defined(BITS2)
     for (uint w = lane; w < words_per_row; w += 32u) {
       uint word_value = input_w.values[w_base + w];
       uvec4 xa = input_x.values[(x_row + w * 16u) / 8u];
@@ -210,6 +264,6 @@ void main() {
   }
   float total = subgroupAdd(accumulator);
   if (live && gl_SubgroupInvocationID == 0u) {
-    output_data.values[params.output_offset + index] = bf16_store(total);
+    output_data.values[params.output_offset + index] = STORE_VALUE(total);
   }
 }

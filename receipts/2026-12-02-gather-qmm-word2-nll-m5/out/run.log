@@ -1,0 +1,17 @@
+NLL start 2026-12-03T01:44:16Z kernel=7.3.0-k114c-ARCH-a3m-daily2 boot=96aed770 load1=0.81
+NLL tree ~/wdn/wheels/q35-314/tree mlx 0.32.4.dev202612030030+0edf17d35 libmlx a5cb51612db8abc9
+NLL nll_pair 208f126d8e0d8a12 nll_cmp 2ff32652d390afce text 9de4a92904ef3d4c
+NLL == arm D2 env MLX_AB_UNUSED=1 --requant-experts 2:64 01:44:16 memfree_g=91
+NLL arm D2 rc=0 REQUANT experts to 2 bits group 64 modules 120 NLL mean 1.63345 over 3072 positions; top1_digest 7c8b77edb79629f7; last_logits_digest 89c4cbd570d49816; step_median_ms 77.66 
+NLL == arm W2 env MLX_OMARCHY_GATHER_QMM_WORD2=1 --requant-experts 2:64 02:05:15 memfree_g=88
+NLL arm W2 rc=0 REQUANT experts to 2 bits group 64 modules 120 NLL mean 1.63566 over 3072 positions; top1_digest d2fc123b2a1c4804; last_logits_digest 413e95e9eb04c62c; step_median_ms 58.03 
+NLL compare W2 minus D2
+W2 minus D2: prefixes 48 (windows 0..47), positions 3072
+  mean NLL A 1.63566  B 1.63345
+  paired mean +0.00221  cluster SE 0.00312  interval [-0.00403, +0.00845]  position-level SE 0.00275
+  bound +-0.02: ACCEPT (interval inside)
+  VACUITY GUARD: positions with nll A != nll B 3069 of 3072; windows with any difference 48 of 48
+  argmax disagreements 112 of 3072 positions; first at (prefix, step) (0, 44)
+  top1 digest A d2fc123b2a1c4804  B 7c8b77edb79629f7
+  per-prefix mean differences: +0.010 -0.003 -0.002 +0.027 -0.009 +0.025 -0.003 +0.018 +0.005 +0.025 -0.019 +0.002 -0.021 -0.037 +0.078 -0.015 -0.001 +0.013 -0.037 -0.005 -0.016 +0.009 +0.039 +0.002 -0.020 +0.006 -0.025 +0.020 -0.036 -0.014 +0.000 +0.007 -0.007 +0.014 +0.006 +0.020 +0.021 +0.007 -0.009 +0.008 +0.006 -0.005 -0.000 -0.021 -0.019 +0.010 +0.004 +0.050
+NLL end 2026-12-03T02:18:11Z
