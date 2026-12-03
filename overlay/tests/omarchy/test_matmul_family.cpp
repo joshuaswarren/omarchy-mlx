@@ -9640,6 +9640,120 @@ TEST_CASE("gather_qmm bf16 2-bit decode is opt-in and within 1.5 bf16 steps of f
   }
 }
 
+// The 3- and 5-bit word-per-lane route is opt-in (MLX_OMARCHY_GATHER_QMM_WORD_STREAM=1). Then
+// bf16 and f16 transposed gather_qmm at one row per index, group 32/64/128, takes
+// GatherQmmWordQ{3,5}{BF16,F16} on a 32-lane subgroup device. Either way every output stays
+// within 1.5 output-dtype steps of an fp64 contraction of the stored codes, scales and biases.
+TEST_CASE("gather_qmm 3- and 5-bit word-stream decode is opt-in and within 1.5 steps of fp64") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  const bool subgroup_ready =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  constexpr int experts = 6;
+  constexpr int top = 5;
+  struct Dims {
+    int k, n, group;
+  };
+  for (int bits : {3, 5}) {
+    for (Dtype dtype : {bfloat16, float16}) {
+      if (dtype == float16 && !float16_available()) {
+        continue;
+      }
+      const int mantissa = dtype == float16 ? 10 : 7;
+      const omarchy::ComputeKernel expected = bits == 3
+          ? (dtype == float16 ? omarchy::ComputeKernel::GatherQmmWordQ3F16
+                              : omarchy::ComputeKernel::GatherQmmWordQ3BF16)
+          : (dtype == float16 ? omarchy::ComputeKernel::GatherQmmWordQ5F16
+                              : omarchy::ComputeKernel::GatherQmmWordQ5BF16);
+      for (Dims shape : {Dims{1024, 16, 64}, Dims{1024, 21, 32}, Dims{2048, 12, 128}, Dims{96, 8, 32}}) {
+        // One extra leading expert is sliced off below, so the weight, scale and
+        // bias views the kernel sees start at a nonzero offset.
+        const int stored = experts + 1;
+        std::vector<float> matrix(static_cast<size_t>(stored) * shape.n * shape.k);
+        for (size_t i = 0; i < matrix.size(); ++i) {
+          matrix[i] = static_cast<float>(static_cast<int>((i * 41u) % 67u) - 33) * 0.03125f *
+              static_cast<float>(1 + (i / shape.group) % 5);
+        }
+        HostQuantizedWeights weights =
+            host_affine_quantize(matrix, stored * shape.n, shape.k, shape.group, bits);
+        weights.scales = round_trip(stream, weights.scales, dtype);
+        weights.biases = round_trip(stream, weights.biases, dtype);
+        const int groups = shape.k / shape.group;
+        const int words_per_row = shape.k * bits / 32;
+        auto tail = [&](array a) { return slice(a, Shape{1, 0, 0}, a.shape(), stream); };
+        array w = tail(array(weights.words.begin(), Shape{stored, shape.n, words_per_row}, uint32));
+        array scales = tail(astype(
+            array(weights.scales.begin(), Shape{stored, shape.n, groups}, float32), dtype, stream));
+        array biases = tail(astype(
+            array(weights.biases.begin(), Shape{stored, shape.n, groups}, float32), dtype, stream));
+        std::vector<float> x_values(static_cast<size_t>(top) * shape.k);
+        for (size_t i = 0; i < x_values.size(); ++i) {
+          x_values[i] = static_cast<float>(static_cast<int>((i * 53u) % 47u) - 23) * 0.0625f;
+        }
+        x_values = round_trip(stream, x_values, dtype);
+        array x = astype(array(x_values.begin(), Shape{top, 1, shape.k}, float32), dtype, stream);
+        const std::vector<uint32_t> picked{3, 0, 5, 3, 1};
+        std::vector<uint32_t> lhs_values(top);
+        for (int j = 0; j < top; ++j) {
+          lhs_values[j] = static_cast<uint32_t>(j);
+        }
+        array lhs(lhs_values.begin(), Shape{top}, uint32);
+        array rhs(picked.begin(), Shape{top}, uint32);
+        std::vector<double> want(static_cast<size_t>(top) * shape.n);
+        double max_abs = 0.0;
+        for (int j = 0; j < top; ++j) {
+          for (int c = 0; c < shape.n; ++c) {
+            const size_t row = static_cast<size_t>(picked[j] + 1) * shape.n + c;
+            double acc = 0.0;
+            for (int i = 0; i < shape.k; ++i) {
+              const uint32_t bit = static_cast<uint32_t>(i * bits);
+              const uint32_t shift = bit % 32u;
+              uint32_t q = weights.words[row * words_per_row + bit / 32u] >> shift;
+              if (shift + bits > 32u) {
+                q |= weights.words[row * words_per_row + bit / 32u + 1u] << (32u - shift);
+              }
+              q &= (1u << bits) - 1u;
+              const int g = i / shape.group;
+              acc += static_cast<double>(x_values[static_cast<size_t>(j) * shape.k + i]) *
+                  (q * static_cast<double>(weights.scales[row * groups + g]) +
+                   weights.biases[row * groups + g]);
+            }
+            want[static_cast<size_t>(j) * shape.n + c] = acc;
+            max_abs = std::max(max_abs, std::fabs(acc));
+          }
+        }
+        const double tol = 1.5 * std::ldexp(1.0, std::ilogb(max_abs) - mantissa);
+        for (bool switch_on : {true, false}) {
+          if (switch_on) {
+            setenv("MLX_OMARCHY_GATHER_QMM_WORD_STREAM", "1", 1);
+          } else {
+            unsetenv("MLX_OMARCHY_GATHER_QMM_WORD_STREAM");
+          }
+          array gathered = gather_qmm(
+              x, w, scales, biases, lhs, rhs, true, shape.group, bits, "affine", std::nullopt, false, stream);
+          gathered.eval();
+          omarchy::get_command_encoder(stream).synchronize();
+          const int64_t dispatched = omarchy::trace::counters().last_dispatched_kernel.load();
+          unsetenv("MLX_OMARCHY_GATHER_QMM_WORD_STREAM");
+          INFO("bits=" << bits << " f16=" << (dtype == float16) << " k=" << shape.k << " n=" << shape.n
+                       << " group=" << shape.group << " switch_on=" << switch_on);
+          CHECK_EQ(dispatched == static_cast<int64_t>(expected), switch_on && subgroup_ready);
+          auto got = readback_f32(stream, gathered);
+          REQUIRE_EQ(got.size(), want.size());
+          for (size_t i = 0; i < got.size(); ++i) {
+            INFO("output " << i << " want " << want[i] << " got " << got[i]);
+            CHECK(std::fabs(static_cast<double>(got[i]) - want[i]) <= tol);
+          }
+        }
+      }
+    }
+  }
+}
+
 // Scalar-FMA bf16 Q4 prefill (shaders/qmm_fma.comp -DUSE_BF16): where the
 // cooperative-matrix qmm route is not reachable for the call (the same
 // predicate as QuantizedMatmul::eval_gpu: fp32 8x8x8 matrix, subgroup size

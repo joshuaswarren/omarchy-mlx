@@ -4152,7 +4152,22 @@ void dispatch_gather_qmm(
   // (15.9 MB per call at 128 experts) to select a few, which is 212 of
   // 493 us per call on the M2 (notebook H86).
   const char* direct_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_DIRECT");
-  if ((use_sub || use_sub_q3) && !use_tile && !no_bias &&
+  // Word-per-lane bit-stream decode (shaders/gather_qmm_word.comp -DSTREAM_BITS): 3- and
+  // 5-bit affine, bf16 or f16, group 32/64/128, one row per index. The element-per-lane
+  // kernels cost four loads per weight (word, scale, bias, x); this one loads whole words,
+  // one scale and bias per 32 codes and x as uvec4, like the fp word route. Gated against
+  // fp64; opt-in (MLX_OMARCHY_GATHER_QMM_WORD_STREAM=1) until measured on hardware.
+  const char* word_stream_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_WORD_STREAM");
+  const auto& stream_caps = encoder.device().capabilities();
+  const bool word_stream = (bits == 3 || bits == 5) && transpose && !fp_mode && m == 1 &&
+      !no_bias && word_stream_env != nullptr && word_stream_env[0] == '1' &&
+      (out.dtype() == bfloat16 || out.dtype() == float16) && x.dtype() == out.dtype() &&
+      scales_d.dtype() == out.dtype() && biases_d->dtype() == out.dtype() &&
+      (group_size == 32 || group_size == 64 || group_size == 128) && k % 32 == 0 &&
+      params.lhs_offset % 8 == 0 &&
+      (stream_caps.subgroup_size == 32u || stream_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (stream_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u;
+  if ((use_sub || use_sub_q3 || word_stream) && !use_tile && !no_bias &&
       (direct_env == nullptr || direct_env[0] != '0') &&
       encoder.device().compute().binding_limit() >= 7) {
     params.shape[2] = static_cast<uint32_t>(scales_d.offset() / 4);
@@ -4183,8 +4198,8 @@ void dispatch_gather_qmm(
         word_env != nullptr && word_env[0] == '1';
     const bool word2 = bits == 2 && (group_size == 64 || group_size == 128) &&
         word2_env != nullptr && word2_env[0] == '1';
-    if (!use_sub_q3 && (word4 || word2) && out.dtype() == bfloat16 &&
-        params.lhs_offset % 8 == 0) {
+    if (word_stream ||
+        (!use_sub_q3 && (word4 || word2) && out.dtype() == bfloat16 && params.lhs_offset % 8 == 0)) {
       const auto& word_caps = encoder.device().capabilities();
       omarchy::capsim::require_backed(
           encoder.device(),
@@ -4203,8 +4218,13 @@ void dispatch_gather_qmm(
       params.shape[3] = static_cast<uint32_t>(biases_d->offset() / 2);
       const uint32_t word_groups = (params.count + 3u) / 4u;
       encoder.dispatch_compute(
-          word2 ? omarchy::ComputeKernel::GatherQmmWord2BF16
-                : omarchy::ComputeKernel::GatherQmmWordBF16,
+          word_stream
+              ? (bits == 3 ? (out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmWordQ3F16
+                                                     : omarchy::ComputeKernel::GatherQmmWordQ3BF16)
+                           : (out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmWordQ5F16
+                                                     : omarchy::ComputeKernel::GatherQmmWordQ5BF16))
+          : word2 ? omarchy::ComputeKernel::GatherQmmWord2BF16
+                  : omarchy::ComputeKernel::GatherQmmWordBF16,
           direct_bindings,
           params,
           std::min(word_groups, omarchy::kMaxComputeGroupCountX),
@@ -9510,8 +9530,18 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     std::optional<array> x_temp;
     std::optional<array> w_temp;
     std::optional<array> scales_temp;
+    // The mxfp4 word kernel reads f16/bf16 x as uvec4: the view must
+    // start 16-byte aligned (8 halves). Misaligned views are copied to
+    // a dense buffer; if the word route never engages the copy is a
+    // harmless one-off, same convention as packed_q4_x.
+    const bool fp4_word_x =
+        (out.dtype() == float16 || out.dtype() == bfloat16) &&
+        bits_ == 4 && group_size_ == 32 && transpose_;
     const array& x_d = ensure_dense(
-        x, x.flags().row_contiguous, x_temp, fp_encoder, stream());
+        x,
+        x.flags().row_contiguous &&
+            (!fp4_word_x || x.offset() % (8 * x.itemsize()) == 0),
+        x_temp, fp_encoder, stream());
     const array& w_d = ensure_dense(
         w, w.flags().row_contiguous, w_temp, fp_encoder, stream());
     const array& scales_d = ensure_dense(
