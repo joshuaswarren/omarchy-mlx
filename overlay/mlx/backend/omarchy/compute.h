@@ -1879,6 +1879,10 @@ enum class ComputeKernel : uint16_t {
   ErgoMoeCombineBF16,
   ErgoMoeCombineF16,
   ErgoPostResNormBF16,
+  // Tiled prefill Inkling-2 MessageGate post + MoE router scores (N >= 64).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  InklingMessageGatePostTileF32,
+  InklingMoeRouterScoresTileF32,
   Count,
 };
 

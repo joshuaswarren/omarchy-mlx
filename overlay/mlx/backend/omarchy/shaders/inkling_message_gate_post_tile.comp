@@ -1,0 +1,153 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Tiled prefill Inkling-2 MessageGate post-projection + residual mix:
+//   states: (N, R) bf16    (binding 0, lhs_offset)
+//   wf:     (D, R) float32 (binding 1, rhs_offset)
+//   wm:     (D, R) float32 (binding 2, aux_offset)
+//   h:      (N, D) float32 (binding 3, shape[0], row stride in_strides[0] or D)
+//   msg:    (N, D) float32 (binding 4, shape[1], row stride in_strides[1] or D)
+//   out:    (N, D) float32 (binding 5, output_offset)
+//
+// Grid = (ceil(D / 64), ceil(N / 64), 1), local_size_x = 256 (16x16 threads).
+// Each thread computes a 4x4 (token x dim) tile in float32 registers, reusing
+// wf and wm across 64 tokens (64x less weight DRAM traffic than the per-token
+// decode kernel) and fusing tanh + mix directly in registers with zero
+// intermediate gate buffers.
+// Shared memory: 3 * 64 * 17 * 4 = 13,056 bytes (< 16 KiB).
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer StatesBuf { uint16_t values[]; } states_data;
+layout(set = 0, binding = 1, std430) readonly buffer WForgetBuf { float values[]; } wf_data;
+layout(set = 0, binding = 2, std430) readonly buffer WMsgBuf { float values[]; } wm_data;
+layout(set = 0, binding = 3, std430) readonly buffer HBuf { float values[]; } h_data;
+layout(set = 0, binding = 4, std430) readonly buffer MsgBuf { float values[]; } msg_data;
+layout(set = 0, binding = 5, std430) writeonly buffer OutBuf { float values[]; } out_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // states offset
+  uint rhs_offset;   // wf offset
+  uint output_offset;// out offset
+  uint aux_size;
+  uint aux_offset;   // wm offset
+  uint matrix_m;     // D
+  uint matrix_n;
+  uint matrix_k;     // R
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];     // [h_offset, msg_offset, 0, 0]
+  uint in_strides[4];// [h_stride, msg_stride, 0, 0]
+  uint out_strides[4];
+} params;
+
+const uint TM = 64u;
+const uint TN = 64u;
+const uint TK = 16u;
+const uint STRIDE = 17u;
+
+shared float s_st[TM * STRIDE];
+shared float s_wf[TN * STRIDE];
+shared float s_wm[TN * STRIDE];
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint D = params.matrix_m;
+  uint R = params.matrix_k;
+  uint N = params.count;
+
+  uint d0 = gl_WorkGroupID.x * TN;
+  uint t0 = gl_WorkGroupID.y * TM;
+
+  uint ty = tid >> 4u;   // 0..15 (rows t0 + ty + i*16)
+  uint tx = tid & 15u;   // 0..15 (cols d0 + tx + j*16)
+
+  float df[4][4];
+  float dm[4][4];
+  [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+      df[i][j] = 0.0;
+      dm[i][j] = 0.0;
+    }
+  }
+
+  for (uint k0 = 0u; k0 < R; k0 += TK) {
+    // Stage 64 x 16 states (bf16 -> f32) and wf/wm (f32): 1024 elems / 256 threads = 4/thread.
+    [[unroll]] for (uint p = 0u; p < 4u; ++p) {
+      uint idx = tid + p * 256u;
+      uint lr = idx >> 4u;
+      uint lc = idx & 15u;
+      uint k = k0 + lc;
+      uint t = t0 + lr;
+      uint d = d0 + lr;
+
+      s_st[lr * STRIDE + lc] = (t < N && k < R)
+          ? bf16_load(states_data.values[params.lhs_offset + t * R + k])
+          : 0.0;
+
+      bool ok_w = (d < D && k < R);
+      s_wf[lr * STRIDE + lc] = ok_w ? wf_data.values[params.rhs_offset + d * R + k] : 0.0;
+      s_wm[lr * STRIDE + lc] = ok_w ? wm_data.values[params.aux_offset + d * R + k] : 0.0;
+    }
+    barrier();
+
+    [[unroll]] for (uint k = 0u; k < TK; ++k) {
+      float stv[4];
+      float wfv[4];
+      float wmv[4];
+      [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        stv[i] = s_st[(ty + i * 16u) * STRIDE + k];
+      }
+      [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        uint w_idx = (tx + j * 16u) * STRIDE + k;
+        wfv[j] = s_wf[w_idx];
+        wmv[j] = s_wm[w_idx];
+      }
+      [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+          df[i][j] = fma(stv[i], wfv[j], df[i][j]);
+          dm[i][j] = fma(stv[i], wmv[j], dm[i][j]);
+        }
+      }
+    }
+    barrier();
+  }
+
+  uint h_stride = params.in_strides[0] != 0u ? params.in_strides[0] : D;
+  uint m_stride = params.in_strides[1] != 0u ? params.in_strides[1] : D;
+  [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+    uint t = t0 + ty + i * 16u;
+    if (t >= N) {
+      continue;
+    }
+    uint h_row = params.shape[0] + t * h_stride;
+    uint m_row = params.shape[1] + t * m_stride;
+    uint o_row = params.output_offset + t * D;
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+      uint d = d0 + tx + j * 16u;
+      if (d < D) {
+        float fg = tanh(df[i][j]);
+        float mg = tanh(dm[i][j]);
+        out_data.values[o_row + d] =
+            (1.0 - fg) * h_data.values[h_row + d] + mg * msg_data.values[m_row + d];
+      }
+    }
+  }
+}

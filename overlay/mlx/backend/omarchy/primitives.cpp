@@ -25823,6 +25823,23 @@ void InklingMessageGatePost::eval_gpu(
 
   std::array<omarchy::ComputeBinding, 6> bindings{
       binding(st), binding(wf), binding(wm), binding(h), binding(msg), binding(out)};
+  const char* prefill_env = std::getenv("MLX_OMARCHY_INKLING_PREFILL_TILE");
+  const bool prefill_tile =
+      (prefill_env == nullptr || std::strcmp(prefill_env, "0") != 0);
+  const auto& post_caps = encoder.device().capabilities();
+  if (prefill_tile && N >= 64u &&
+      post_caps.max_compute_shared_memory_size >= 13312u &&
+      post_caps.max_compute_work_group_invocations >= 256u &&
+      post_caps.max_compute_work_group_size[0] >= 256u) {
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingMessageGatePostTileF32,
+        bindings,
+        params,
+        checked_u32((D + 63u) / 64u, tag, out),
+        checked_u32((N + 63u) / 64u, tag, out),
+        1u);
+    return;
+  }
   const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
   const uint32_t gx = use_sg32
       ? checked_u32((D + 7u) / 8u, tag, out)
@@ -26074,11 +26091,21 @@ void InklingMoeRouter::eval_gpu(
 
   const char* split_env = std::getenv("MLX_OMARCHY_INKLING_ROUTER_SPLIT");
   const bool split_enabled = (split_env == nullptr || split_env[0] != '0');
+  const char* prefill_env = std::getenv("MLX_OMARCHY_INKLING_PREFILL_TILE");
+  const bool prefill_tile =
+      (prefill_env == nullptr || std::strcmp(prefill_env, "0") != 0);
+  const auto& router_caps = encoder.device().capabilities();
+  const bool use_tile = prefill_tile && split_enabled &&
+      N >= 64u && E >= 1u && E <= 256u && top_k_ <= 16 &&
+      static_cast<size_t>(top_k_) <= E &&
+      router_caps.max_compute_shared_memory_size >= 13312u &&
+      router_caps.max_compute_work_group_invocations >= 128u &&
+      router_caps.max_compute_work_group_size[0] >= 128u;
   const bool use_split =
-      split_enabled && inkling_sg32_ok(encoder.device(), 128u) &&
+      !use_tile && split_enabled && inkling_sg32_ok(encoder.device(), 128u) &&
       E >= 32u && E <= 256u && top_k_ <= 16 &&
       static_cast<size_t>(top_k_) <= E && D >= 512u && N <= 16u;
-  if (use_split) {
+  if (use_tile || use_split) {
     array scores(
         Shape{static_cast<int>(N), static_cast<int>(E)}, float32, nullptr, {});
     scores.set_data(allocate_omarchy(scores.nbytes()));
@@ -26093,13 +26120,23 @@ void InklingMoeRouter::eval_gpu(
     p1.output_offset = 0u;
     std::array<omarchy::ComputeBinding, 3> b1{
         binding(xv), binding(wt), binding(scores)};
-    encoder.dispatch_compute(
-        omarchy::ComputeKernel::InklingMoeRouterScoresSg32F32,
-        b1,
-        p1,
-        checked_u32((E + 3u) / 4u, tag, idx_out),
-        checked_u32(N, tag, idx_out),
-        1u);
+    if (use_tile) {
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::InklingMoeRouterScoresTileF32,
+          b1,
+          p1,
+          checked_u32((E + 63u) / 64u, tag, idx_out),
+          checked_u32((N + 31u) / 32u, tag, idx_out),
+          1u);
+    } else {
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::InklingMoeRouterScoresSg32F32,
+          b1,
+          p1,
+          checked_u32((E + 3u) / 4u, tag, idx_out),
+          checked_u32(N, tag, idx_out),
+          1u);
+    }
 
     omarchy::ComputeParams p2;
     p2.count = checked_u32(N, tag, idx_out);
