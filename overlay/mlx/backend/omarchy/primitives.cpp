@@ -1408,14 +1408,25 @@ void dispatch_matmul(
   // Small-M f32 products (decode router GEMVs, depth-attention scores): the
   // 16x16 tile gives each output one thread that walks K serially, so with
   // M <= 16 most of the tile idles while the live threads run K-long chains.
-  // MatmulSplitKF32 spreads each output's K over a 32-lane subgroup.
+  // MatmulSplitKF32 spreads each output's K over a 32-lane subgroup. It wins
+  // where the tile cannot fill the GPU: few outputs (M * N <= 256), or one row
+  // whose rhs rows are contiguous along K (or K short). Wider products lose:
+  // each output re-reads its rhs row, and a K-strided rhs breaks coalescing
+  // (M1: 1x4096x4096 untransposed 2426 -> 5418 us, 4x4096x4096 2479 -> 4827 us).
+  // Batched products keep the tile: the composed attention fallbacks run their
+  // f32 score and PV products batched over heads, and the fused SDPA decode
+  // kernels reproduce that composition bit for bit (their =0 kill switches
+  // rely on it), while the decode products this route targets are single.
   // MLX_OMARCHY_MATMUL_SPLITK_F32=0 keeps the tile for A/B runs.
   const char* splitk_env = omarchy::env_str("MLX_OMARCHY_MATMUL_SPLITK_F32");
-  const uint64_t splitk_groups =
-      (static_cast<uint64_t>(params.matrix_m) * params.matrix_n + 7u) / 8u;
+  const uint64_t splitk_outputs =
+      static_cast<uint64_t>(params.matrix_m) * params.matrix_n;
+  const uint64_t splitk_groups = (splitk_outputs + 7u) / 8u;
   const bool splitk_f32 = kernel == omarchy::ComputeKernel::MatmulF32 &&
-      (splitk_env == nullptr || splitk_env[0] != '0') &&
+      (splitk_env == nullptr || splitk_env[0] != '0') && batch_count == 1u &&
       params.matrix_m <= 16u && params.matrix_k >= 32u &&
+      (splitk_outputs <= 256u ||
+       (params.matrix_m == 1u && (b_transposed || params.matrix_k <= 128u))) &&
       splitk_groups <= omarchy::kMaxComputeGroupCountX &&
       (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 256u) &&
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
@@ -1435,7 +1446,7 @@ void dispatch_matmul(
         params,
         static_cast<uint32_t>(splitk_groups),
         1u,
-        checked_u32(batch_count, name, out));
+        1u);
     return;
   }
   if (bf16_fma) {
