@@ -1405,6 +1405,39 @@ void dispatch_matmul(
         checked_u32(batch_count, name, out));
     return;
   }
+  // Small-M f32 products (decode router GEMVs, depth-attention scores): the
+  // 16x16 tile gives each output one thread that walks K serially, so with
+  // M <= 16 most of the tile idles while the live threads run K-long chains.
+  // MatmulSplitKF32 spreads each output's K over a 32-lane subgroup.
+  // MLX_OMARCHY_MATMUL_SPLITK_F32=0 keeps the tile for A/B runs.
+  const char* splitk_env = omarchy::env_str("MLX_OMARCHY_MATMUL_SPLITK_F32");
+  const uint64_t splitk_groups =
+      (static_cast<uint64_t>(params.matrix_m) * params.matrix_n + 7u) / 8u;
+  const bool splitk_f32 = kernel == omarchy::ComputeKernel::MatmulF32 &&
+      (splitk_env == nullptr || splitk_env[0] != '0') &&
+      params.matrix_m <= 16u && params.matrix_k >= 32u &&
+      splitk_groups <= omarchy::kMaxComputeGroupCountX &&
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  if (splitk_f32) {
+    const auto& splitk_hw = encoder.device().hardware_capabilities();
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        caps,
+        splitk_f32,
+        "MatmulSplitKF32",
+        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]",
+        (splitk_hw.subgroup_size == 32u || splitk_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+            (splitk_hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0);
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::MatmulSplitKF32,
+        bindings,
+        params,
+        static_cast<uint32_t>(splitk_groups),
+        1u,
+        checked_u32(batch_count, name, out));
+    return;
+  }
   if (bf16_fma) {
     omarchy::ComputeKernel fma_kernel = omarchy::ComputeKernel::MatmulBf16Fma;
     encoder.dispatch_compute(

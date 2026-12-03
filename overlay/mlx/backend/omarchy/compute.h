@@ -1780,6 +1780,10 @@ enum class ComputeKernel : uint16_t {
   DepthAttentionMixF32,
   DepthAttentionNormMixF32,
   DepthAttentionNormApplySg32BF16,
+  // Small-M float32 matmul with the K sum spread over a 32-lane subgroup,
+  // one output per subgroup (shaders/matmul_splitk_f32.comp). Appended
+  // before Count so earlier ComputeKernel ids stay stable.
+  MatmulSplitKF32,
   Count,
 };
 

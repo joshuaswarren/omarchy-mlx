@@ -164,6 +164,7 @@
 #include "matmul_vec_f16.h"
 #include "matmul_vec_f32.h"
 #include "matmul_vec_multi_bf16.h"
+#include "matmul_splitk_f32.h"
 #include "select_bf16.h"
 #include "select_f16.h"
 #include "select_f32.h"
@@ -1108,6 +1109,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {matmul_vec_wide_bf16, matmul_vec_wide_bf16_size};
     case ComputeKernel::MatmulVecMultiBF16:
       return {matmul_vec_multi_bf16, matmul_vec_multi_bf16_size};
+    case ComputeKernel::MatmulSplitKF32:
+      return {matmul_splitk_f32, matmul_splitk_f32_size};
     case ComputeKernel::SoftmaxF32:
       return {softmax_f32, softmax_f32_size};
     case ComputeKernel::SoftmaxF16:
@@ -3570,6 +3573,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::DepthAttentionNormApplySg32BF16:
     case ComputeKernel::InklingRmsNormCastSg32BF16:
     case ComputeKernel::MatmulVecWideBF16:
+    case ComputeKernel::MatmulSplitKF32:
       return 256u;
 
     // 320-lane workgroups (SLOTS_PER_GROUP=10).

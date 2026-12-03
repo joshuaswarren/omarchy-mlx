@@ -1,0 +1,101 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Small-M float32 matmul with the K reduction spread over a subgroup.
+// matmul.comp gives each output one thread that walks all of K serially in
+// a 16x16 tile; at decode shapes (M <= 16, few outputs, K in the thousands)
+// most of the tile is idle and the live threads run K-long chains. Here a
+// 32-lane subgroup owns one output: lane l sums k = l, l + 32, ... and
+// subgroupAdd folds the 32 partials. A 256-lane workgroup holds 8 outputs.
+//
+// Operand addressing, batch unravel, alpha and the optional beta * C term
+// follow matmul.comp exactly (flags bit 0: rhs stored transposed, bit 1:
+// add C, bit 2: lhs stored transposed). Grid = (ceil(M * N / 8), 1, batch).
+
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputA {
+  float values[];
+} input_a;
+layout(set = 0, binding = 1, std430) readonly buffer InputB {
+  float values[];
+} input_b;
+layout(set = 0, binding = 2, std430) readonly buffer InputC {
+  float values[];
+} input_c;
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+  uint lhs_gap;
+  uint rhs_gap;
+} params;
+
+void main() {
+  uint lane = gl_LocalInvocationID.x & 31u;
+  uint output_in_matrix = gl_WorkGroupID.x * 8u + (gl_LocalInvocationID.x >> 5u);
+  uint out_matrix = params.matrix_m * params.matrix_n;
+  if (output_in_matrix >= out_matrix) {
+    return;
+  }
+  uint row = output_in_matrix / params.matrix_n;
+  uint column = output_in_matrix % params.matrix_n;
+  uint batch_index = gl_WorkGroupID.z;
+  uint remaining = batch_index;
+  uint a_batch = 0u;
+  uint b_batch = 0u;
+  for (uint axis = params.dims; axis > 0u; --axis) {
+    uint coord = remaining % params.shape[axis - 1u];
+    remaining /= params.shape[axis - 1u];
+    a_batch += coord * params.in_strides[axis - 1u];
+    b_batch += coord * params.out_strides[axis - 1u];
+  }
+  bool a_t = (params.flags & 4u) != 0u;
+  bool b_t = (params.flags & 1u) != 0u;
+  uint a_base = params.lhs_offset + a_batch + (a_t ? row : row * params.lhs_gap);
+  uint a_step = a_t ? params.lhs_gap : 1u;
+  uint b_base = params.rhs_offset + b_batch + (b_t ? column * params.rhs_gap : column);
+  uint b_step = b_t ? 1u : params.rhs_gap;
+
+  float accumulator = 0.0;
+  for (uint k = lane; k < params.matrix_k; k += 32u) {
+    accumulator = fma(input_a.values[a_base + k * a_step],
+                      input_b.values[b_base + k * b_step],
+                      accumulator);
+  }
+  float total = subgroupAdd(accumulator);
+  if (lane == 0u) {
+    uint output_index = batch_index * out_matrix + output_in_matrix;
+    float value = params.alpha * total;
+    if ((params.flags & 2u) != 0u) {
+      uint c_index = params.aux_size == 1u ? 0u : output_index % params.aux_size;
+      value += params.beta * input_c.values[params.aux_offset + c_index];
+    }
+    output_data.values[params.output_offset + output_index] = value;
+  }
+}
