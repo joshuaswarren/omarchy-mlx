@@ -15,15 +15,16 @@ Run on the Ultra Mac itself (G13D = M1 Ultra, G14D = M2 Ultra), desktop session,
 governor, no other GPU work, release wheel installed:
 
 ```bash
-export MODEL=/path/to/model   # 32 q heads / 8 kv heads of width 256
+export MODEL=/path/to/model   # 32 q heads / 8 kv heads of width 256; unset = the paste exits at the guard line
 bash <(curl -fsSL https://raw.githubusercontent.com/joshuaswarren/omarchy-mlx/main/tools/sdpa_hw256_sweep.sh)
 ```
 
 The driver fetches the bench if it is not already at `~/scratch/sdpa_bench_hw256.py`, captures
 device/OS/driver/wheel identity, runs the three arms (`.tee` files under `sweeps/`), the
-numerics gate (`numerics/gencmp.out`: the first divergent greedy token between the fused and
-split arms, against a float32 reference), the threshold extraction (`threshold.txt`), and writes
-`SHA256SUMS`. To pin a different ref, override `BENCH_URL`.
+numerics gate (`numerics/gencmp.out`), the threshold extraction (`threshold.txt`), and writes
+`SHA256SUMS`. The gate is `GATE fused-vs-split`: PASS requires identical greedy token ids between
+the fused and split arms; any first-divergence index is a FAIL. The float32-reference divergences
+are reported alongside for context and do not gate. To pin a different ref, override `BENCH_URL`.
 
 ## Threshold rule (unchanged from #418's receipts)
 
