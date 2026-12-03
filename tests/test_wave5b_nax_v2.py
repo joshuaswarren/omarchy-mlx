@@ -71,6 +71,8 @@ def run_contract_checks() -> None:
     for dead in ("V2M64K32", "V2M64K64", "v2_m64k32", "v2_m64k64"):
         assert dead not in cmake, f"stale sweep target {dead} in CMakeLists.txt"
         assert dead not in compute_h, f"stale sweep enum {dead} in compute.h"
+        assert dead not in compute_cpp, f"stale sweep ref {dead} in compute.cpp"
+        assert dead not in prims, f"stale sweep ref {dead} in primitives.cpp"
 
     # Admission guards for 256-lane WG + 26 KiB shared-memory headroom
     assert "kGatherQmmV2SharedBytes = 26624u" in prims

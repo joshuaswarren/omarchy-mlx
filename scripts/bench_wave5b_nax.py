@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import os
+import pathlib
 import sys
 import time
 import numpy as np
 import mlx.core as mx
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import mlx_provenance
 
 
 def bench_gather_qmm(label: str, rows: int, K: int, N: int, E: int, mode: str, top_k: int = 8, iters: int = 8) -> None:
@@ -91,6 +95,8 @@ def bench_qmm(label: str, M: int, K: int, N: int, bits: int = 4, gs: int = 64, i
 
 
 def main() -> int:
+    prov = mlx_provenance.installed_provenance()
+    print(mlx_provenance.provenance_line(prov), flush=True)
     bench_gather_qmm("Ink_w13_NVFP4_L512", 512 * 8, 2304, 2048, 128, "nvfp4")
     bench_gather_qmm("Ink_w2_NVFP4_L512", 512 * 8, 1024, 2304, 128, "nvfp4")
     bench_gather_qmm("Ink_w13_NVFP4_L6615", 6616 * 8, 2304, 2048, 128, "nvfp4", iters=5)
