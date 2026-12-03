@@ -11700,7 +11700,7 @@ TEST_CASE("gather_qmm_tile_affine_coopmat16 handles sorted q4 and q8 affine pref
       CHECK(coop.second != coop_kernel);
     }
     const bool expect_default_coop =
-        omarchy::gather_qmm_tile_fp_coopmat16_default_part(caps.device_name) &&
+        omarchy::gather_qmm_tile_coopmat16_default_part(caps.device_name) &&
         rows >= 64 && rows >= 8 * experts;
     CHECK_EQ(def.second == coop_kernel, expect_default_coop);
 
