@@ -1850,6 +1850,10 @@ enum class ComputeKernel : uint16_t {
   // GatherQmmWordQ3*). Appended before Count so earlier ids stay stable.
   GatherQmmWordQ3FastBF16,
   GatherQmmWordQ3FastF16,
+  // 2-rows-per-subgroup variant of the nvfp4/mxfp4 bf16 LUT gather decode
+  // (shaders/gather_qmm_fp4_word.comp -DROWS_PER_SG=2). Appended before
+  // Count so earlier ComputeKernel ids stay stable.
+  GatherQmmFp4Word2BF16,
   Count,
 };
 
