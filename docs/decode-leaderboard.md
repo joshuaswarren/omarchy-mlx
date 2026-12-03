@@ -62,5 +62,5 @@ same-board M3 Air row (8) is the clean M3 comparison.
 
 Method: paired rows share the harness (greedy, temp 0, fixed seed, digest
 recorded) across Linux (Honeykrisp/Aurora Vulkan) and macOS (Metal) unless a
-note says otherwise. A ratio of 1.0 is parity. No >= 1.0 paired row is on file
-as of 2026-11-30.
+note says otherwise. A ratio of 1.0 is parity. As of 2026-12-03 the M1 13" 2B row is the
+first >= 1.0 paired row on file (1.017; receipts/2026-12-03-r70-jwm1-2b-refresh.md).
