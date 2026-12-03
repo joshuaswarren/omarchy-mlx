@@ -4152,22 +4152,79 @@ void dispatch_gather_qmm(
   // (15.9 MB per call at 128 experts) to select a few, which is 212 of
   // 493 us per call on the M2 (notebook H86).
   const char* direct_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_DIRECT");
+#ifdef MLX_OMARCHY_BF16_DIRECT
+  // Direct 16x16x16 BF16 cooperative-matrix tiled sorted-expert FP prefill
+  // (shaders/gather_qmm_tile_fp_coopmat16_bf16.comp): nvfp4 (bits=4, group=16,
+  // optional out_global_scale), mxfp4 (bits=4, group=32), mxfp8 (bits=8,
+  // group=32). Default on only on Apple G17C (M5 Max, native-32 +
+  // fGeMM16x16x16) at >= 8 rows/expert (calibrated on M5 Max: 3.2 r/e is
+  // 0.75-0.94x vs GatherQmmFpWord*, 15.6 r/e is 2.43-2.98x, 48.6-84.4 r/e is
+  // 3.55-5.09x; so short chat/eng, decode, and MTP verify stay on
+  // GatherQmmFpWord*). Scalar GatherQmmTileFp* and GatherQmmFpWord* remain
+  // intact as fallback (MLX_OMARCHY_GATHER_QMM_COOPMAT16=0 disables; =1 forces
+  // on any capable device at >= 16 rows for tests).
+  // Affine 5-bit (bf16 scales and biases, group 32/64/128) rides the same tile
+  // through shaders/gather_qmm_tile_affine_coopmat16_bf16.comp, which decodes the
+  // 5-bit bit stream inside the tile load. Opt-in (MLX_OMARCHY_GATHER_QMM_COOPMAT16=1)
+  // until it has been run and measured on the M5 Max; when it applies it takes the call
+  // ahead of the per-row direct kernels below.
+  const bool affine5_layout_ok = !fp_mode && bits == 5u && !no_bias &&
+      (group_size == 32 || group_size == 64 || group_size == 128) &&
+      scales_d.dtype() == bfloat16 && biases_d->dtype() == bfloat16;
+  constexpr uint32_t kGatherQmmTileFpCoopmat16SharedBytes =
+      (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u + 64u * 4u;
+  const uint32_t coopmat16_row_groups =
+      static_cast<uint32_t>((index_count + 63u) / 64u);
+  const char* coopmat16_env =
+      omarchy::env_str("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
+  const bool coopmat16_forced = coopmat16_env != nullptr &&
+      coopmat16_env[0] != '\0' && coopmat16_env[0] != '0';
+  const bool tile_env_disabled =
+      tile_env != nullptr && tile_env[0] == '0';
+  const bool coopmat16_rows_ok = coopmat16_forced
+      ? (index_count >= 16)
+      : (index_count >= 64 && index_count >= 8 * tile_experts);
+  const bool use_tile_coopmat16 = right_sorted && m == 1 && transpose &&
+      ((fp_mode && fp_layout_ok) || (affine5_layout_ok && coopmat16_forced)) &&
+      coopmat16_rows_ok &&
+      (coopmat16_forced || !tile_env_disabled) &&
+      omarchy::gather_qmm_tile_coopmat16_default_part(
+          tile_caps.device_name) &&
+      (direct_env == nullptr || direct_env[0] != '0') &&
+      k % 32 == 0 && n % 64 == 0 && out.dtype() == bfloat16 &&
+      tile_caps.storage_buffer_16bit_access &&
+      tile_caps.cooperative_matrix_bf16 &&
+      omarchy::cooperative_matrix_advertises(
+          tile_caps.cooperative_matrix_shapes,
+          omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+      (tile_caps.subgroup_size == 32u ||
+       tile_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      kGatherQmmTileFpCoopmat16SharedBytes <=
+          tile_caps.max_compute_shared_memory_size &&
+      coopmat16_row_groups <= omarchy::kMaxComputeGroupCountX &&
+      encoder.device().compute().binding_limit() >= 7 &&
+      scales_d.size() <= std::numeric_limits<uint32_t>::max();
+#else
+  const bool use_tile_coopmat16 = false;
+#endif
   // Word-per-lane bit-stream decode (shaders/gather_qmm_word.comp -DSTREAM_BITS): 3- and
   // 5-bit affine, bf16 or f16, group 32/64/128, one row per index. The element-per-lane
   // kernels cost four loads per weight (word, scale, bias, x); this one loads whole words,
-  // one scale and bias per 32 codes and x as uvec4, like the fp word route. Gated against
-  // fp64; opt-in (MLX_OMARCHY_GATHER_QMM_WORD_STREAM=1) until measured on hardware.
+  // one scale and bias per 32 codes and x as uvec4, like the fp word route. Default on: on the
+  // M5 Max (G17C) it took 3-bit bf16 from 22.19 to 0.98 ms per call at K 4096, N 8192, 8 experts,
+  // with the same error against fp64 as the default route. MLX_OMARCHY_GATHER_QMM_WORD_STREAM=0
+  // turns it off.
   const char* word_stream_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_WORD_STREAM");
   const auto& stream_caps = encoder.device().capabilities();
   const bool word_stream = (bits == 3 || bits == 5) && transpose && !fp_mode && m == 1 &&
-      !no_bias && word_stream_env != nullptr && word_stream_env[0] == '1' &&
+      !no_bias && (word_stream_env == nullptr || word_stream_env[0] != '0') &&
       (out.dtype() == bfloat16 || out.dtype() == float16) && x.dtype() == out.dtype() &&
       scales_d.dtype() == out.dtype() && biases_d->dtype() == out.dtype() &&
       (group_size == 32 || group_size == 64 || group_size == 128) && k % 32 == 0 &&
       params.lhs_offset % 8 == 0 &&
       (stream_caps.subgroup_size == 32u || stream_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
       (stream_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u;
-  if ((use_sub || use_sub_q3 || word_stream) && !use_tile && !no_bias &&
+  if ((use_sub || use_sub_q3 || word_stream) && !use_tile && !use_tile_coopmat16 && !no_bias &&
       (direct_env == nullptr || direct_env[0] != '0') &&
       encoder.device().compute().binding_limit() >= 7) {
     params.shape[2] = static_cast<uint32_t>(scales_d.offset() / 4);
@@ -4273,57 +4330,6 @@ void dispatch_gather_qmm(
     return;
   }
 #ifdef MLX_OMARCHY_BF16_DIRECT
-  // Direct 16x16x16 BF16 cooperative-matrix tiled sorted-expert FP prefill
-  // (shaders/gather_qmm_tile_fp_coopmat16_bf16.comp): nvfp4 (bits=4, group=16,
-  // optional out_global_scale), mxfp4 (bits=4, group=32), mxfp8 (bits=8,
-  // group=32). Default on only on Apple G17C (M5 Max, native-32 +
-  // fGeMM16x16x16) at >= 8 rows/expert (calibrated on M5 Max: 3.2 r/e is
-  // 0.75-0.94x vs GatherQmmFpWord*, 15.6 r/e is 2.43-2.98x, 48.6-84.4 r/e is
-  // 3.55-5.09x; so short chat/eng, decode, and MTP verify stay on
-  // GatherQmmFpWord*). Scalar GatherQmmTileFp* and GatherQmmFpWord* remain
-  // intact as fallback (MLX_OMARCHY_GATHER_QMM_COOPMAT16=0 disables; =1 forces
-  // on any capable device at >= 16 rows for tests).
-  // Affine 5-bit (bf16 scales and biases, group 32/64/128) rides the same tile
-  // through shaders/gather_qmm_tile_affine_coopmat16_bf16.comp, which decodes the
-  // 5-bit bit stream inside the tile load; without it 5-bit MoE prefill had only
-  // the scalar one-thread-per-output gather_qmm kernel. Opt-in
-  // (MLX_OMARCHY_GATHER_QMM_COOPMAT16=1) until it has been run and measured on the M5 Max.
-  const bool affine5_layout_ok = !fp_mode && bits == 5u && !no_bias &&
-      (group_size == 32 || group_size == 64 || group_size == 128) &&
-      scales_d.dtype() == bfloat16 && biases_d->dtype() == bfloat16;
-  constexpr uint32_t kGatherQmmTileFpCoopmat16SharedBytes =
-      (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u + 64u * 4u;
-  const uint32_t coopmat16_row_groups =
-      static_cast<uint32_t>((index_count + 63u) / 64u);
-  const char* coopmat16_env =
-      omarchy::env_str("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
-  const bool coopmat16_forced = coopmat16_env != nullptr &&
-      coopmat16_env[0] != '\0' && coopmat16_env[0] != '0';
-  const bool tile_env_disabled =
-      tile_env != nullptr && tile_env[0] == '0';
-  const bool coopmat16_rows_ok = coopmat16_forced
-      ? (index_count >= 16)
-      : (index_count >= 64 && index_count >= 8 * tile_experts);
-  const bool use_tile_coopmat16 = right_sorted && m == 1 && transpose &&
-      ((fp_mode && fp_layout_ok) || (affine5_layout_ok && coopmat16_forced)) &&
-      coopmat16_rows_ok &&
-      (coopmat16_forced || !tile_env_disabled) &&
-      omarchy::gather_qmm_tile_coopmat16_default_part(
-          tile_caps.device_name) &&
-      (direct_env == nullptr || direct_env[0] != '0') &&
-      k % 32 == 0 && n % 64 == 0 && out.dtype() == bfloat16 &&
-      tile_caps.storage_buffer_16bit_access &&
-      tile_caps.cooperative_matrix_bf16 &&
-      omarchy::cooperative_matrix_advertises(
-          tile_caps.cooperative_matrix_shapes,
-          omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
-      (tile_caps.subgroup_size == 32u ||
-       tile_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
-      kGatherQmmTileFpCoopmat16SharedBytes <=
-          tile_caps.max_compute_shared_memory_size &&
-      coopmat16_row_groups <= omarchy::kMaxComputeGroupCountX &&
-      encoder.device().compute().binding_limit() >= 7 &&
-      scales_d.size() <= std::numeric_limits<uint32_t>::max();
   if (use_tile_coopmat16) {
     const char* coop_kernel_name = fp_mode
         ? "GatherQmmTileFpCoopmat16BF16"
