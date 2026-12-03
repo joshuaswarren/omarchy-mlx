@@ -2309,29 +2309,29 @@ TEST_CASE("apple_gpu_cores covers the M3 family and leaves other parts unchanged
 //   select_qmm_wide_2x16/apple_2x8w2  -> MLX_OMARCHY_QMM_GEOM (primitives.cpp)
 //   kBatchWorkCalibration (encoder.h) -> MLX_OMARCHY_BATCH_WORK
 //   kDirectMatmulRows (matmul_direct) -> MLX_OMARCHY_DIRECT_MATMUL
+// Restores the caller's value for later cases even when a REQUIRE throws.
+struct EnvScope {
+  const char* const name;
+  std::optional<std::string> saved;
+  explicit EnvScope(const char* n) : name(n) {
+    if (const char* v = std::getenv(n)) {
+      saved = v;
+    }
+  }
+  ~EnvScope() {
+    if (saved) {
+      setenv(name, saved->c_str(), 1);
+    } else {
+      unsetenv(name);
+    }
+  }
+};
+
 TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridable") {
   using namespace omarchy;
   const std::string g15g = "Apple M3 (G15G B1)";
   const std::string g15s = "Apple M3 Pro (G15S B1)";
   const std::string g15c = "Apple M3 Max (G15C B1)";
-
-  // Restores the caller's value for later cases even when a REQUIRE throws.
-  struct EnvScope {
-    const char* const name;
-    std::optional<std::string> saved;
-    explicit EnvScope(const char* n) : name(n) {
-      if (const char* v = std::getenv(n)) {
-        saved = v;
-      }
-    }
-    ~EnvScope() {
-      if (saved) {
-        setenv(name, saved->c_str(), 1);
-      } else {
-        unsetenv(name);
-      }
-    }
-  };
 
   // -- Designed fallbacks, unlisted on every M3 part ----------------------
   // The fused conv+delta+norm op defaults on for unlisted parts
@@ -2381,6 +2381,11 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   CHECK(!greedy_word_over_staged_part(g15g));
   CHECK(!matmul_bf16_fma_over_coopmat_part(g15g));
   CHECK(!gdn_g18g_composed_default(g15g));
+  // MessageGatePreDown pair/token builds: measured win only on G13G,
+  // row kernel stays default elsewhere (pair regressed ~27% on G17C).
+  CHECK(!inkling_mg_predown_fast_part(g15g));
+  CHECK(!inkling_mg_predown_fast_part("Apple M5 Max (G17C B1)"));
+  CHECK(inkling_mg_predown_fast_part("Apple M1 (G13G B1)"));
   // Catch-all-true rows: unlisted parts take the enabled default.
   CHECK(vocab_tail_chunked_default(g15g));
   CHECK(wave_sched_default_part(g15g));
@@ -2565,6 +2570,8 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
   const bool tile_ok = c.max_compute_shared_memory_size >= 18944u;
   const bool token_ok = c.max_compute_shared_memory_size >= 18432u;
   const bool pair_ok = c.max_compute_shared_memory_size >= 20496u;
+  const bool fast_part =
+      omarchy::inkling_mg_predown_fast_part(c.device_name);
   const int64_t row_id = static_cast<int64_t>(
       omarchy::ComputeKernel::InklingMessageGatePreDownBF16);
   const int64_t tok_id = static_cast<int64_t>(
@@ -2603,7 +2610,8 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
   omarchy::get_command_encoder(stream).synchronize();
   CHECK_EQ(
       run(nullptr, h, m, w),
-      pair_ok ? pair_id : (token_ok ? tok_id : row_id));
+      pair_ok && fast_part ? pair_id
+                           : (token_ok && fast_part ? tok_id : row_id));
   CHECK_EQ(run("pair", h, m, w), pair_ok ? pair_id : row_id);
   CHECK_EQ(run("token", h, m, w), token_ok ? tok_id : row_id);
   CHECK_EQ(run("tile", h, m, w), tile_ok ? tile_id : row_id);
@@ -2619,7 +2627,9 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
       bfloat16, stream);
   eval({h4, m4, w4});
   omarchy::get_command_encoder(stream).synchronize();
-  CHECK_EQ(run(nullptr, h4, m4, w4), token_ok ? tok_id : row_id);
+  CHECK_EQ(
+      run(nullptr, h4, m4, w4),
+      token_ok && fast_part ? tok_id : row_id);
   CHECK_EQ(run("pair", h4, m4, w4), row_id);
 
   // R=128 drops every fast variant: the row kernel stands regardless.
@@ -2632,7 +2642,9 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
 
   std::cout << "[capsim mg-predown] profile=" << g_profile
             << " smem=" << c.max_compute_shared_memory_size << " -> "
-            << (pair_ok ? "pair" : (token_ok ? "token" : "row")) << "\n";
+            << (pair_ok && fast_part ? "pair"
+                                      : (token_ok && fast_part ? "token" : "row"))
+            << "\n";
 }
 
 // BEY-05 (Main 2026-12-02): the G13C lm_head probe cells need env force-on
