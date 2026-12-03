@@ -8706,6 +8706,68 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
   if (nidx > 1) {
     bindings[2] = binding(*axis_metadata);
   }
+  // Vectorized 16-byte row-gather fast path (TakeRowVec4) for axis-0 contiguous
+  // row takes (embeddings, MoE token sort/unsort): 1 index decode per row,
+  // zero integer divisions, 16-byte uvec4 bitwise copy (0-ULP bit-exact).
+  const char* take_v4_env = std::getenv("MLX_OMARCHY_TAKE_ROW_VEC4");
+  const bool take_v4_enabled =
+      (take_v4_env == nullptr || std::strcmp(take_v4_env, "0") != 0);
+  bool full_trailing_slice =
+      nidx == 1 && axes[0] == 0 && !bool_table && !byte_table &&
+      table_d.flags().row_contiguous && table_d.ndim() >= 2 &&
+      table_d.shape(0) > 0 && slice_sizes[0] == 1 &&
+      static_cast<int>(slice_sizes.size()) == table_d.ndim() &&
+      slice_total == static_cast<size_t>(table_d.strides()[0]);
+  for (int d = 1; full_trailing_slice && d < table_d.ndim(); ++d) {
+    if (slice_sizes[d] != table_d.shape(d)) {
+      full_trailing_slice = false;
+    }
+  }
+  if (take_v4_enabled && full_trailing_slice) {
+    const uint64_t row_bytes =
+        static_cast<uint64_t>(slice_total) * out.itemsize();
+    const uint64_t in_byte_off =
+        static_cast<uint64_t>(params.lhs_offset) * out.itemsize();
+    const uint64_t out_byte_off =
+        static_cast<uint64_t>(params.output_offset) * out.itemsize();
+    const uint64_t in_total_v4 =
+        (in_byte_off + static_cast<uint64_t>(table_d.nbytes())) / 16ull;
+    const uint64_t out_total_v4 =
+        (out_byte_off + static_cast<uint64_t>(out.nbytes())) / 16ull;
+    const auto& take_caps = encoder.device().capabilities();
+    const size_t num_rows = idx0.size();
+    const uint64_t idx_words_end = static_cast<uint64_t>(params.rhs_offset) +
+        (index_mode == 2u ? 2ull : 1ull) * static_cast<uint64_t>(num_rows);
+    if (row_bytes >= 256ull && (row_bytes % 16ull) == 0ull &&
+        (in_byte_off % 16ull) == 0ull && (out_byte_off % 16ull) == 0ull &&
+        in_total_v4 <= std::numeric_limits<uint32_t>::max() &&
+        out_total_v4 <= std::numeric_limits<uint32_t>::max() &&
+        idx_words_end <= std::numeric_limits<uint32_t>::max() &&
+        num_rows <= (1ull << 30) &&
+        encoder.device().compute().binding_limit() >= 3 &&
+        take_caps.max_compute_work_group_invocations >= 128u &&
+        take_caps.max_compute_work_group_size[0] >= 128u) {
+      omarchy::ComputeParams vp;
+      vp.count = static_cast<uint32_t>(num_rows);
+      vp.operation = index_mode;
+      vp.reduce_size = params.reduce_size;
+      vp.lhs_offset = static_cast<uint32_t>(in_byte_off / 16ull);
+      vp.rhs_offset = params.rhs_offset;
+      vp.output_offset = static_cast<uint32_t>(out_byte_off / 16ull);
+      vp.matrix_m = static_cast<uint32_t>(row_bytes / 16ull);
+      const uint32_t gx = std::min<uint32_t>(
+          vp.count, omarchy::kMaxComputeGroupCountX);
+      const uint32_t gy = (vp.count + gx - 1u) / gx;
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::TakeRowVec4,
+          std::span<const omarchy::ComputeBinding>(bindings.data(), 3u),
+          vp,
+          gx,
+          gy,
+          1u);
+      return;
+    }
+  }
   auto kernel = complex_table
       ? (nidx > 1 ? omarchy::ComputeKernel::TakeMultiComplex64
                   : omarchy::ComputeKernel::TakeComplex64)
