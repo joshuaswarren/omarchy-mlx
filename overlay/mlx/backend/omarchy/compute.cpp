@@ -830,9 +830,13 @@
 #include "qmm_vec6_c1r8_bf16.h"
 #include "gather_qmm_word_bf16.h"
 #include "gather_qmm_word_f16.h"
+#include "gather_qmm_q4_w2_r4s8_bf16.h"
+#include "gather_qmm_q4_w2_r4s8_f16.h"
 #include "gather_qmm_word2_bf16.h"
 #include "gather_qmm_word_q3_bf16.h"
 #include "gather_qmm_word_q3_f16.h"
+#include "gather_qmm_word_q3_fast_bf16.h"
+#include "gather_qmm_word_q3_fast_f16.h"
 #include "gather_qmm_word_q5_bf16.h"
 #include "gather_qmm_word_q5_f16.h"
 #include "fft_f32.h"
@@ -2998,6 +3002,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_word_bf16, gather_qmm_word_bf16_size};
     case ComputeKernel::GatherQmmWordF16:
       return {gather_qmm_word_f16, gather_qmm_word_f16_size};
+    case ComputeKernel::GatherQmmQ4W2R4S8BF16:
+      return {gather_qmm_q4_w2_r4s8_bf16, gather_qmm_q4_w2_r4s8_bf16_size};
+    case ComputeKernel::GatherQmmQ4W2R4S8F16:
+      return {gather_qmm_q4_w2_r4s8_f16, gather_qmm_q4_w2_r4s8_f16_size};
     case ComputeKernel::ArgReduceChunkF32:
       return {argreduce_chunk_f32, argreduce_chunk_f32_size};
     case ComputeKernel::ArgReduceChunkF16:
@@ -3024,6 +3032,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_word_q3_bf16, gather_qmm_word_q3_bf16_size};
     case ComputeKernel::GatherQmmWordQ3F16:
       return {gather_qmm_word_q3_f16, gather_qmm_word_q3_f16_size};
+    case ComputeKernel::GatherQmmWordQ3FastBF16:
+      return {gather_qmm_word_q3_fast_bf16, gather_qmm_word_q3_fast_bf16_size};
+    case ComputeKernel::GatherQmmWordQ3FastF16:
+      return {gather_qmm_word_q3_fast_f16, gather_qmm_word_q3_fast_f16_size};
     case ComputeKernel::GatherQmmWordQ5BF16:
       return {gather_qmm_word_q5_bf16, gather_qmm_word_q5_bf16_size};
     case ComputeKernel::GatherQmmWordQ5F16:
@@ -3499,6 +3511,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmWord2BF16:
     case ComputeKernel::GatherQmmWordQ3BF16:
     case ComputeKernel::GatherQmmWordQ3F16:
+    case ComputeKernel::GatherQmmWordQ3FastBF16:
+    case ComputeKernel::GatherQmmWordQ3FastF16:
     case ComputeKernel::GatherQmmWordQ5BF16:
     case ComputeKernel::GatherQmmWordQ5F16:
     case ComputeKernel::GatherQmmFpWordF32:
@@ -3650,6 +3664,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::InklingRmsNormCastSg32BF16:
     case ComputeKernel::MatmulVecWideBF16:
     case ComputeKernel::MatmulSplitKF32:
+    case ComputeKernel::GatherQmmQ4W2R4S8BF16:
+    case ComputeKernel::GatherQmmQ4W2R4S8F16:
       return 256u;
 
     // 320-lane workgroups (SLOTS_PER_GROUP=10).

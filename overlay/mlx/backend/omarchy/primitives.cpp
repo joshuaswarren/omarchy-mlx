@@ -4508,9 +4508,9 @@ void dispatch_gather_qmm(
     // Word-per-lane kernel (shaders/gather_qmm_word.comp): bf16, 4-bit group 64 or
     // 2-bit group 64 or 128. One 32-lane slot per output element, scales and biases
     // addressed in 16-bit elements, x read as uvec4 (x element offset a multiple of
-    // 8). The 4-bit form runs the dense qmv's per-word arithmetic, so each output
-    // equals quantized_matmul on the selected expert's slice bit for bit; the 2-bit
-    // form has no dense twin and is gated against fp64. Both are on by default
+    // 8). The bf16 4-bit form runs the dense qmv's per-word arithmetic, so each output
+    // equals quantized_matmul on the selected expert's slice bit for bit; the f16 4-bit
+    // and 2-bit forms match within output rounding / fp64 bounds. Both are on by default
     // (MLX_OMARCHY_GATHER_QMM_WORD=0 and MLX_OMARCHY_GATHER_QMM_WORD2=0 turn them off).
     // On the M5 Max 3,072-position teacher-forced NLL A/Bs on Qwen3.5-35B-A3B sat inside
     // +-0.02 nats: 4-bit, decode step 74.64 to 54.91 ms
@@ -4544,11 +4544,52 @@ void dispatch_gather_qmm(
             VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0));
       params.shape[2] = static_cast<uint32_t>(scales_d.offset() / 2);
       params.shape[3] = static_cast<uint32_t>(biases_d->offset() / 2);
+      // Fast-only 256-thread R4S8 coalesced uvec2 4-bit group-64 route
+      // (shaders/gather_qmm_q4_w2.comp): 32 cols/WG per (batch, expert), zero
+      // shmem/barriers, MIDSB latency hiding, exact 0-ULP dense bf16 parity.
+      const bool use_q4_w2 = !word_stream && !word2 &&
+          (out.dtype() == bfloat16 || word4_f16) &&
+          (k % 512) == 0 && (n % 8) == 0 && (params.rhs_offset & 1u) == 0u &&
+          (word_caps.subgroup_size == 32u ||
+           word_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+          word_caps.max_compute_work_group_invocations >= 256u &&
+          word_caps.max_compute_work_group_size[0] >= 256u;
+      if (use_q4_w2) {
+        const auto& hw = encoder.device().hardware_capabilities();
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            word_caps,
+            true,
+            "GatherQmmQ4W2R4S8*",
+            "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
+            (hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+                hw.max_compute_work_group_invocations >= 256u &&
+                hw.max_compute_work_group_size[0] >= 256u);
+        const uint64_t wg_per_batch = (static_cast<uint64_t>(n) + 31u) / 32u;
+        const uint32_t total_wgs = checked_u32(
+            static_cast<uint64_t>(index_count) * wg_per_batch, tag, out);
+        encoder.dispatch_compute(
+            out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmQ4W2R4S8F16
+                                   : omarchy::ComputeKernel::GatherQmmQ4W2R4S8BF16,
+            direct_bindings,
+            params,
+            std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
+            1u,
+            (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+                omarchy::kMaxComputeGroupCountX);
+        return;
+      }
       const uint64_t sg_per_batch = (static_cast<uint64_t>(n) + 3u) / 4u;
       const uint64_t total_sgs = static_cast<uint64_t>(index_count) * sg_per_batch;
       const uint32_t word_groups = checked_u32((total_sgs + 3u) / 4u, tag, out);
+      const bool use_q3_fast = word_stream && bits == 3 &&
+          omarchy::gather_qmm_q3_fast_default_part(word_caps.device_name);
       encoder.dispatch_compute(
-          word_stream
+          use_q3_fast
+              ? (out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmWordQ3FastF16
+                                        : omarchy::ComputeKernel::GatherQmmWordQ3FastBF16)
+          : word_stream
               ? (bits == 3 ? (out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmWordQ3F16
                                                      : omarchy::ComputeKernel::GatherQmmWordQ3BF16)
                            : (out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmWordQ5F16

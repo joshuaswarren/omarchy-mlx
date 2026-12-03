@@ -9471,8 +9471,14 @@ TEST_CASE("gather_qmm bf16 4-bit decode equals quantized_matmul per selected exp
       gathered.eval();
       omarchy::get_command_encoder(stream).synchronize();
       const int64_t dispatched = omarchy::trace::counters().last_dispatched_kernel.load();
+      const bool expect_w2 = subgroup_ready && (shape.k % 512) == 0 && (shape.n % 8) == 0 &&
+          caps.max_compute_work_group_invocations >= 256u &&
+          caps.max_compute_work_group_size[0] >= 256u;
       if (subgroup_ready) {
-        CHECK_EQ(dispatched, static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmWordBF16));
+        CHECK_EQ(
+            dispatched,
+            static_cast<int64_t>(expect_w2 ? omarchy::ComputeKernel::GatherQmmQ4W2R4S8BF16
+                                           : omarchy::ComputeKernel::GatherQmmWordBF16));
       }
       auto got = readback_f32(stream, gathered);
       REQUIRE_EQ(got.size(), static_cast<size_t>(top) * shape.n);
@@ -9527,6 +9533,7 @@ TEST_CASE("gather_qmm bf16 4-bit decode equals quantized_matmul per selected exp
       const int64_t viewed_kernel = omarchy::trace::counters().last_dispatched_kernel.load();
       if (subgroup_ready) {
         CHECK_NE(viewed_kernel, static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmWordBF16));
+        CHECK_NE(viewed_kernel, static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmQ4W2R4S8BF16));
       }
       auto viewed = readback_f32(stream, viewed_out);
       auto aligned = readback_f32(stream, gather_qmm(
@@ -9546,6 +9553,8 @@ TEST_CASE("gather_qmm bf16 4-bit decode equals quantized_matmul per selected exp
       omarchy::get_command_encoder(stream).synchronize();
       CHECK_NE(omarchy::trace::counters().last_dispatched_kernel.load(),
                static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmWordBF16));
+      CHECK_NE(omarchy::trace::counters().last_dispatched_kernel.load(),
+               static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmQ4W2R4S8BF16));
       unsetenv("MLX_OMARCHY_GATHER_QMM_WORD");
     }
   }
@@ -9605,9 +9614,13 @@ TEST_CASE("gather_qmm f16 4-bit decode takes GatherQmmWordF16 and matches dense 
     gathered.eval();
     omarchy::get_command_encoder(stream).synchronize();
     if (subgroup_ready) {
+      const bool expect_w2 = (shape.k % 512) == 0 && (shape.n % 8) == 0 &&
+          caps.max_compute_work_group_invocations >= 256u &&
+          caps.max_compute_work_group_size[0] >= 256u;
       CHECK_EQ(
           omarchy::trace::counters().last_dispatched_kernel.load(),
-          static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmWordF16));
+          static_cast<int64_t>(expect_w2 ? omarchy::ComputeKernel::GatherQmmQ4W2R4S8F16
+                                         : omarchy::ComputeKernel::GatherQmmWordF16));
     }
     auto got = readback_f32(stream, gathered);
     REQUIRE_EQ(got.size(), static_cast<size_t>(top) * shape.n);
@@ -9642,6 +9655,9 @@ TEST_CASE("gather_qmm f16 4-bit decode takes GatherQmmWordF16 and matches dense 
     CHECK_NE(
         omarchy::trace::counters().last_dispatched_kernel.load(),
         static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmWordF16));
+    CHECK_NE(
+        omarchy::trace::counters().last_dispatched_kernel.load(),
+        static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmQ4W2R4S8F16));
     unsetenv("MLX_OMARCHY_GATHER_QMM_WORD");
   }
 }
@@ -9755,10 +9771,17 @@ TEST_CASE("gather_qmm 3- and 5-bit word-stream decode is default-on and within 1
   }
   Stream stream = gpu_stream();
   EnvGuard word_stream("MLX_OMARCHY_GATHER_QMM_WORD_STREAM");
+  EnvGuard q3_fast_env("MLX_OMARCHY_GATHER_QMM_Q3_FAST");
+  unsetenv("MLX_OMARCHY_GATHER_QMM_Q3_FAST");
+  CHECK(omarchy::gather_qmm_q3_fast_default_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(omarchy::gather_qmm_q3_fast_default_part("Apple M1 (G13G B1)"));
+  CHECK_FALSE(omarchy::gather_qmm_q3_fast_default_part("Apple M1 Max (G13C B1)"));
+  CHECK_FALSE(omarchy::gather_qmm_q3_fast_default_part("Apple M2 Max (G14C B1)"));
   const auto& caps = omarchy::device(0).capabilities();
   const bool subgroup_ready =
       (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 128u) &&
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  const bool q3_fast_default = omarchy::gather_qmm_q3_fast_default_part(caps.device_name);
   constexpr int experts = 6;
   constexpr int top = 5;
   struct Dims {
@@ -9771,8 +9794,11 @@ TEST_CASE("gather_qmm 3- and 5-bit word-stream decode is default-on and within 1
       }
       const int mantissa = dtype == float16 ? 10 : 7;
       const omarchy::ComputeKernel expected = bits == 3
-          ? (dtype == float16 ? omarchy::ComputeKernel::GatherQmmWordQ3F16
-                              : omarchy::ComputeKernel::GatherQmmWordQ3BF16)
+          ? (q3_fast_default
+                 ? (dtype == float16 ? omarchy::ComputeKernel::GatherQmmWordQ3FastF16
+                                     : omarchy::ComputeKernel::GatherQmmWordQ3FastBF16)
+                 : (dtype == float16 ? omarchy::ComputeKernel::GatherQmmWordQ3F16
+                                     : omarchy::ComputeKernel::GatherQmmWordQ3BF16))
           : (dtype == float16 ? omarchy::ComputeKernel::GatherQmmWordQ5F16
                               : omarchy::ComputeKernel::GatherQmmWordQ5BF16);
       for (Dims shape : {Dims{1024, 16, 64}, Dims{1024, 21, 32}, Dims{2048, 12, 128}, Dims{96, 8, 32}}) {
