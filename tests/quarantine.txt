@@ -41,7 +41,6 @@ tests/test_server_logprob_skip.py::TestWiring::test_apply_script_applies_on_032
 # gate red on unrelated overlay edits; green on main at f6fc1ab.
 tests/test_compute_kernel_wiring.py::ComputeKernelWiringGate::test_real_tree_is_wired
 
-# Red 3x across 3 PR branches, 2026-11-28 -> 12-01 (last: run 46639174912
-# on a stale base): the greedy-prune parts matrix drifted for the newer
-# chip rows; green on main at f6fc1ab.
-tests/test_greedy_prune_default.py::GreedyPruneDefaultTests::test_031_word_route_skips_k2048_token_sync_on_word_default_parts
+# (removed: G17C drift was real, not stale-base flake — fixed by adding
+# G17C to word_route in mlx-lm-greedy-prune.patch; unquarantined so the
+# drift guard reds loudly again)
