@@ -3791,17 +3791,18 @@ def _max_unpool(a, indices, output_size, stride=None, padding=None):
         # torch raises on an index outside the output volume -> defer to
         # reproduce aten's exact error rather than clamping.
         return _raise("max_unpool index")
-    # last-wins scatter as one device op: encode the write order so
-    # the highest source column wins each target, then decode it back.
-    # int32 throughout — Scatter::eval_gpu refuses int64.
+    # last-wins scatter as one device op: each (N,C) row writes its
+    # targets in source-column order, so the largest column index wins
+    # each cell. Score col+1 only — folding fi in would overflow int32
+    # once the output volume times pooled size passes 2**31.
     P, K = fx.shape
-    score = fi * (K + 1) + (mx.arange(K, dtype=mx.int32) + 1)
+    score = mx.broadcast_to(
+        mx.arange(K, dtype=mx.int32) + 1, (P, K))
     rows = mx.arange(P, dtype=mx.int32)[:, None] * hw
     best = mx.zeros((P * hw,), dtype=mx.int32)
     best = best.at[(fi + rows).reshape(-1)].maximum(score.reshape(-1))
     best = best.reshape(P, hw)
-    t = mx.arange(hw, dtype=mx.int32)
-    j = best - t * (K + 1) - 1
+    j = best - 1
     out = mx.take_along_axis(fx, mx.clip(j, 0, K - 1), axis=1)
     out = mx.where(best > 0, out, mx.zeros_like(out))
     out = mx.reshape(out, (n, c) + tuple(outs))

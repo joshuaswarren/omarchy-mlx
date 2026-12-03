@@ -4279,6 +4279,14 @@ class TestHistogramFamily(unittest.TestCase):
         close_v(ATEN_TABLE["max_unpool2d"](
                     mx.array(vo.numpy()), mx.array(io.numpy()), [2, 2]),
                 torch.tensor([[[[3., 0.], [0., 4.]]]]))
+        # large volume: output_hw * pooled_K passes 2**31 at 360x480 with
+        # a 2x2 pool — the scatter score must not fold in the target index
+        xl = torch.randn(1, 1, 180, 240)
+        il = torch.randperm(360 * 480)[:180 * 240].reshape(1, 1, 180, 240)
+        close_v(ATEN_TABLE["max_unpool2d"](
+                    mx.array(xl.numpy()), mx.array(il.numpy()),
+                    [360, 480]),
+                torch.ops.aten.max_unpool2d(xl, il, [360, 480]))
         # fractional_max_pool requires one random_samples row per plane
         with self.assertRaises(NotImplementedError):
             ATEN_TABLE["fractional_max_pool2d"](
