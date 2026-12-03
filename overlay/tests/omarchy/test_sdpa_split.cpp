@@ -1360,14 +1360,13 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
       (caps.subgroup_size == 32u ||
        caps.subgroup_size_32_admitted_max_wg >= 256u) &&
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
-      dev.compute().binding_limit() >= 8u &&
+      dev.compute().binding_limit() >= 9u &&
       caps.max_compute_work_group_invocations >= 256u &&
       caps.max_compute_work_group_size[0] >= 256u &&
       caps.max_compute_shared_memory_size >= 64u;
   const char* apply_env = std::getenv("MLX_OMARCHY_INKLING_SPLIT_APPLY");
   const bool split_apply =
-      !(apply_env != nullptr && std::strcmp(apply_env, "0") == 0) &&
-      dev.compute().binding_limit() >= 9u;
+      !(apply_env != nullptr && std::strcmp(apply_env, "0") == 0);
 
 
   uint32_t seed = 20261202u;
@@ -1969,14 +1968,13 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
       (caps.subgroup_size == 32u ||
        caps.subgroup_size_32_admitted_max_wg >= 256u) &&
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
-      dev.compute().binding_limit() >= 8u &&
+      dev.compute().binding_limit() >= 9u &&
       caps.max_compute_work_group_invocations >= 256u &&
       caps.max_compute_work_group_size[0] >= 256u &&
       caps.max_compute_shared_memory_size >= 64u;
   const char* apply_env = std::getenv("MLX_OMARCHY_INKLING_SPLIT_APPLY");
   const bool split_apply =
-      !(apply_env != nullptr && std::strcmp(apply_env, "0") == 0) &&
-      dev.compute().binding_limit() >= 9u;
+      !(apply_env != nullptr && std::strcmp(apply_env, "0") == 0);
   const char* depth_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
   const bool depth_split =
       sg32_on &&
@@ -2927,14 +2925,13 @@ TEST_CASE("omarchy Inkling decode glue batched loads match unfused reference acr
       (caps.subgroup_size == 32u ||
        caps.subgroup_size_32_admitted_max_wg >= 256u) &&
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
-      dev.compute().binding_limit() >= 8u &&
+      dev.compute().binding_limit() >= 9u &&
       caps.max_compute_work_group_invocations >= 256u &&
       caps.max_compute_work_group_size[0] >= 256u &&
       caps.max_compute_shared_memory_size >= 64u;
   const char* apply_env = std::getenv("MLX_OMARCHY_INKLING_SPLIT_APPLY");
   const bool split_apply =
-      !(apply_env != nullptr && std::strcmp(apply_env, "0") == 0) &&
-      dev.compute().binding_limit() >= 9u;
+      !(apply_env != nullptr && std::strcmp(apply_env, "0") == 0);
 
   uint32_t seed = 20261203u;
   auto next_val = [&](float amp = 1.2f) -> float {

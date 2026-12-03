@@ -26579,7 +26579,7 @@ void InklingPostAttnConvNorm::eval_gpu(
   const char* split_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
   const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
   if (use_sg32 && !split_off && nch > 1u &&
-      inkling_caps_ok(s, 8u, 256u, 64u)) {
+      inkling_caps_ok(s, 9u, 256u, 64u)) {
     // Channel-parallel split: at decode sizes the fused kernel runs as one
     // workgroup per (b, l) row, serializing conv + RMS-norm onto a single GPU
     // core. Split C across nch workgroups that emit raw values plus per-chunk
@@ -26599,8 +26599,7 @@ void InklingPostAttnConvNorm::eval_gpu(
     const char* apply_env = std::getenv("MLX_OMARCHY_INKLING_SPLIT_APPLY");
     const bool fused_apply =
         (apply_env == nullptr || std::strcmp(apply_env, "0") != 0) &&
-        B * L <= 64u &&
-        encoder.device().compute().binding_limit() >= 9u;
+        B * L <= 64u;
     params.flags = (params.flags & ~2u) | (fused_apply ? 2u : 0u);
     if (fused_apply) {
       std::array<omarchy::ComputeBinding, 9> split_bindings{
@@ -26616,9 +26615,10 @@ void InklingPostAttnConvNorm::eval_gpu(
           nch);
       return;
     }
-    std::array<omarchy::ComputeBinding, 8> split_bindings{
+    std::array<omarchy::ComputeBinding, 9> split_bindings{
         binding(st), binding(xv), binding(wt), binding(br),
-        binding(ores), binding(onorm), binding(nst), binding(scratch)};
+        binding(ores), binding(onorm), binding(nst), binding(scratch),
+        encoder.resnorm_ticket_binding()};
     encoder.dispatch_compute(
         omarchy::ComputeKernel::InklingPostAttnConvNormSplitSg32BF16,
         split_bindings,
@@ -26717,7 +26717,7 @@ void InklingPostMlpConvRes::eval_gpu(
   const char* split_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
   const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
   if (use_sg32 && !split_off && nch > 1u &&
-      inkling_caps_ok(s, 8u, 256u, 64u)) {
+      inkling_caps_ok(s, 9u, 256u, 64u)) {
     // Channel-parallel split: at decode sizes the fused kernel runs as one
     // workgroup per (b, l) row, serializing conv + RMS-norm onto a single GPU
     // core. Split C across nch workgroups that emit raw values plus per-chunk
@@ -26737,8 +26737,7 @@ void InklingPostMlpConvRes::eval_gpu(
     const char* apply_env = std::getenv("MLX_OMARCHY_INKLING_SPLIT_APPLY");
     const bool fused_apply =
         (apply_env == nullptr || std::strcmp(apply_env, "0") != 0) &&
-        B * L <= 64u &&
-        encoder.device().compute().binding_limit() >= 9u;
+        B * L <= 64u;
     params.flags = (params.flags & ~2u) | (fused_apply ? 2u : 0u);
     if (fused_apply) {
       std::array<omarchy::ComputeBinding, 9> split_bindings{
@@ -26754,9 +26753,10 @@ void InklingPostMlpConvRes::eval_gpu(
           nch);
       return;
     }
-    std::array<omarchy::ComputeBinding, 8> split_bindings{
+    std::array<omarchy::ComputeBinding, 9> split_bindings{
         binding(st), binding(xv), binding(wt), binding(rv),
-        binding(nh), binding(nst), binding(nn), binding(scratch)};
+        binding(nh), binding(nst), binding(nn), binding(scratch),
+        encoder.resnorm_ticket_binding()};
     encoder.dispatch_compute(
         omarchy::ComputeKernel::InklingPostMlpConvResSplitSg32BF16,
         split_bindings,
