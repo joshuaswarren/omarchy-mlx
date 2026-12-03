@@ -695,7 +695,13 @@ TEST_CASE("affine q2/q3 word-decode gemv names its kernel under the subgroup gat
     for (int i = 0; i < k; ++i) {
       x_values[i] = dist(gen);
     }
-    array x(x_values.begin(), Shape{1, k}, bfloat16);
+    // bf16 where the profile backs 16-bit storage (the packed uvec4
+    // x-view the route was built for); f32 under no-16bit-storage,
+    // where the F32 word build still exercises the same decode. The
+    // sim refuses bf16 tensor ops on a profile that drops the feature,
+    // so building x in bf16 unconditionally would fail before dispatch.
+    array x(x_values.begin(), Shape{1, k},
+        float16_available() ? bfloat16 : float32);
     array out = quantized_matmul(
         x, packed[0], packed[1], packed[2], true, 64, bits, "affine",
         stream);
