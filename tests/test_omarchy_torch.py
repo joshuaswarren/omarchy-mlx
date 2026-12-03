@@ -4798,6 +4798,129 @@ class TestHistogramFamily(unittest.TestCase):
             ref = torch.ops.aten.scatter_reduce(b4, 1, i4n, s4n, r)
             self.assertTrue(torch.allclose(got, ref, equal_nan=True),
                             (r, got, ref))
+    def test_random_family_parity(self):
+        """PT-AL-ak: rand/randn/randint/randperm + distribution ops lower onto
+        mx.random. Streams never match torch's, so parity is on the contract:
+        shape, dtype, support, and distribution moments."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        def M(v):
+            return mx.array(np.array(v))
+
+        def G(name, *a, **k):
+            return np.array(ATEN_TABLE[name](*a, **k))
+
+        # factories: shape + dtype + support
+        g = G("rand", (2, 3))
+        self.assertEqual(g.shape, (2, 3))
+        self.assertEqual(g.dtype, np.float32)
+        self.assertTrue(((g >= 0) & (g < 1)).all())
+        g = G("randn", (4,))
+        self.assertEqual(g.shape, (4,))
+        g = G("randint", 5, (2, 3))
+        self.assertEqual(g.dtype, np.int64)
+        self.assertTrue(((g >= 0) & (g < 5)).all())
+        g = G("randint.low", 3, 8, (4,))
+        self.assertTrue(((g >= 3) & (g < 8)).all())
+        g = G("randperm", 6)
+        self.assertEqual(sorted(g.tolist()), list(range(6)))
+
+        # *_like honor self's shape and dtype
+        self.assertEqual(G("rand_like", M(torch.empty(2, 2))).shape, (2, 2))
+        self.assertEqual(G("randn_like", M(torch.empty(3))).shape, (3,))
+        g = G("randint_like", M(torch.zeros(4, dtype=torch.int16)), 7)
+        self.assertEqual(g.dtype, np.int16)
+        self.assertTrue(g.max() < 7)
+        g = G("randint_like.low_dtype", M(torch.zeros(4)), 2, 9)
+        self.assertTrue(((g >= 2) & (g < 9)).all())
+
+        # bernoulli: distribution + in-place/Tensor/p overloads
+        g = G("bernoulli", M(torch.full((2000,), 0.3)))
+        self.assertTrue(0.2 < g.mean() < 0.4)
+        self.assertTrue(set(np.unique(g)) <= {0.0, 1.0})
+        # aten bernoulli_ ignores the destination's contents: default p=0.5
+        g = G("bernoulli_", M(torch.full((2000,), 0.7)))
+        self.assertTrue(0.4 < g.mean() < 0.6)
+        g = G("bernoulli.p", M(torch.empty(2000)), 0.8)
+        self.assertTrue(0.72 < g.mean() < 0.88)
+        g = G("bernoulli.Tensor", M(torch.empty(2000)),
+              M(torch.full((2000,), 0.9)))
+        self.assertTrue(g.mean() > 0.8)
+
+        # distributions: shape + moment sanity
+        g = G("cauchy", M(torch.empty(5000)), 0.0, 1.0)
+        self.assertTrue(abs(np.median(g)) < 0.1)
+        g = G("exponential", M(torch.empty(5000)), 2.0)
+        self.assertTrue(abs(g.mean() - 0.5) < 0.05)
+        self.assertTrue((g >= 0).all())
+        g = G("geometric", M(torch.empty(5000)), 0.5)
+        self.assertTrue(abs(g.mean() - 2.0) < 0.15)
+        self.assertTrue((g >= 1).all())
+        g = G("log_normal", M(torch.empty(5000)), 0.0, 1.0)
+        self.assertTrue((g > 0).all())
+        self.assertTrue(abs(np.log(g).mean()) < 0.08)
+        g = G("uniform", M(torch.empty(500)), 2.0, 4.0)
+        self.assertTrue((g >= 2).all() and (g < 4).all())
+
+        # poisson via vectorized Knuth (lam=4 -> mean 4)
+        g = G("poisson", M(torch.full((5000,), 4.0)))
+        self.assertTrue(abs(g.mean() - 4.0) < 0.2)
+        self.assertTrue((g >= 0).all())
+        # large rate: float32 Knuth saturates near e^-87 -> normal approx
+        g = G("poisson", M(torch.full((20000,), 200.0)))
+        self.assertTrue(abs(g.mean() - 200.0) < 8.0, g.mean())
+        self.assertTrue(abs(g.var() - 200.0) < 40.0, g.var())
+
+        # multinomial: 1-D and batched
+        g = G("multinomial", M(torch.tensor([0.0, 0.0, 1.0])), 5, True)
+        self.assertTrue((g == 2).all())
+        self.assertEqual(g.dtype, np.int64)
+        g = G("multinomial", M(torch.tensor([[0.0, 1.0], [1.0, 0.0]])), 3, True)
+        self.assertEqual(g.shape, (2, 3))
+        self.assertTrue((g[0] == 1).all() and (g[1] == 0).all())
+        # w7Z: replacement=False needs distinct indices (Gumbel-top-k) —
+        # categorical alone can duplicate. Zero-prob entries sort last;
+        # num_samples > category count raises like aten.
+        g = G("multinomial", M(torch.tensor([0.9, 0.1, 0.0])), 3, False)
+        self.assertEqual(sorted(g.tolist()), [0, 1, 2])
+        self.assertEqual(g[-1], 2)
+        g = G("multinomial", M(torch.tensor([[0.5, 0.5, 0.0],
+                                           [0.0, 0.0, 1.0]])), 2, False)
+        self.assertEqual(g.shape, (2, 2))
+        for row in g:
+            self.assertEqual(len(set(row.tolist())), 2)
+        self.assertRaises(NotImplementedError, ATEN_TABLE["multinomial"],
+                          M(torch.tensor([0.5, 0.5, 0.0])), 4, False)
+
+        # normal overloads
+        g = G("normal.Tensor_float", M(torch.ones(2000)), 0.0)
+        self.assertTrue((g == 1.0).all())
+        g = G("normal.float_Tensor", 0.0, M(torch.ones(2000)))
+        self.assertTrue(abs(g.mean()) < 0.1)
+        g = G("normal.Tensor_Tensor", M(torch.zeros(2000)),
+              M(torch.ones(2000)))
+        self.assertTrue(abs(g.mean()) < 0.1)
+        g = G("normal.float_float", 5.0, 0.0, (4,))
+        self.assertTrue((g == 5.0).all())
+        g = G("normal_functional", M(torch.zeros(2000)), 5.0, 0.0)
+        self.assertTrue((g == 5.0).all())
+        g = G("normal_", M(torch.zeros(2000)), 3.0, 0.0)
+        self.assertTrue((g == 3.0).all())
+
+        # rrelu_with_noise: train writes random slopes in [lower, upper),
+        # eval uses the midpoint constant
+        x = M(torch.tensor([-1.0, 0.5, -2.0, 1.0]))
+        g = G("rrelu_with_noise", x, M(torch.zeros(4)), 0.2, 0.4, True)
+        self.assertTrue(g[1] == 0.5 and g[3] == 1.0)
+        self.assertTrue(-0.4 <= g[0] <= -0.2 and -0.8 <= g[2] <= -0.4)
+        g = G("rrelu_with_noise", M(torch.tensor([-1.0, 1.0])),
+              M(torch.zeros(2)), 0.2, 0.4, False)
+        self.assertTrue(np.isclose(g[0], -0.3) and g[1] == 1.0)
+
 
 
     def test_elementwise_completeness_parity(self):

@@ -1,0 +1,215 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused Inkling-2 MessageGate pre-norm + down_proj, tile layout:
+//   h:      (N, D)     float32 (binding 0, lhs_offset, row stride in_strides[0] or D)
+//   msg:    (N, D)     float32 (binding 1, rhs_offset, row stride in_strides[1] or D)
+//   down_w: (R, 2*D)   bf16    (binding 2, aux_offset)
+//   out:    (N, R)     bf16    (binding 3, output_offset)
+//
+// Grid = (ceil(N/64), 1), local_size_x = 256. Each workgroup covers 64
+// tokens x all R<=64 outputs:
+//   phase 1: 64 lane-groups of 4 each reduce one token's sq_h/sq_m
+//            (four partials folded through shared) -> per-token rsqrt norms.
+//   phase 2: K-chunked GEMM over the concatenated normed vector: each chunk
+//            stages 64xKC bf16 normed activations (bf16-rounded exactly as
+//            the row/token kernels) and RxKC bf16 weights into shared, then
+//            every lane owns a 4-token x 4-output accumulator block.
+// down_w is streamed once per workgroup instead of once per token, and
+// h/msg are read once for the norms plus once more for the staged chunks.
+//
+// Numerics: same strided square-sums (grouped over 4 lanes instead of the
+// 256-lane tree, so reduction order differs within the op's 8e-2 contract),
+// identical bf16 rounding points, float32 accumulation for the products.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer HBuf { float values[]; } h_data;
+layout(set = 0, binding = 1, std430) readonly buffer MsgBuf { float values[]; } msg_data;
+layout(set = 0, binding = 2, std430) readonly buffer DownWBuf { uint16_t values[]; } w_data;
+layout(set = 0, binding = 3, std430) writeonly buffer OutBuf { uint16_t values[]; } out_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // h element offset
+  uint rhs_offset;   // msg element offset
+  uint output_offset;// out element offset
+  uint aux_size;
+  uint aux_offset;   // down_w element offset
+  uint matrix_m;     // R (<= 64)
+  uint matrix_n;     // D
+  uint matrix_k;
+  uint flags;
+  float alpha;       // eps (1e-6)
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];// [h_stride, msg_stride, 0, 0]
+  uint out_strides[4];
+} params;
+
+const uint TM = 64u;   // tokens per workgroup
+const uint KC = 64u;   // K elements per staged chunk
+
+shared float s_red0[256];
+shared float s_red1[256];
+shared float s_inv_h[TM];
+shared float s_inv_m[TM];
+shared uint16_t s_x[TM * KC];
+shared uint16_t s_w[TM * KC];
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+uint16_t bf16_store(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return uint16_t((bits >> 16u) | 0x0040u);
+  }
+  uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rounding_bias) >> 16u);
+}
+
+void main() {
+  uint tile = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint R = params.matrix_m;
+  uint D = params.matrix_n;
+  uint N = params.count;
+  if (R > 64u || D == 0u) {
+    return;
+  }
+  uint t0 = tile * TM;
+
+  uint h_stride = params.in_strides[0] != 0u ? params.in_strides[0] : D;
+  uint m_stride = params.in_strides[1] != 0u ? params.in_strides[1] : D;
+
+  // Phase 1: lane group g = tid/4 reduces token t0+g over both rows; the
+  // four lanes of a group stride by 4 so reads stay coalesced.
+  uint g = tid >> 2u;
+  uint l = tid & 3u;
+  {
+    uint t = t0 + g;
+    float sq_h = 0.0;
+    float sq_m = 0.0;
+    if (t < N) {
+      uint h_base = params.lhs_offset + t * h_stride;
+      uint m_base = params.rhs_offset + t * m_stride;
+      for (uint d = l; d < D; d += 4u) {
+        float hv = h_data.values[h_base + d];
+        float mv = msg_data.values[m_base + d];
+        sq_h = fma(hv, hv, sq_h);
+        sq_m = fma(mv, mv, sq_m);
+      }
+    }
+    s_red0[tid] = sq_h;
+    s_red1[tid] = sq_m;
+    barrier();
+    if (l == 0u) {
+      float sum_h = s_red0[tid] + s_red0[tid + 1u] + s_red0[tid + 2u] +
+          s_red0[tid + 3u];
+      float sum_m = s_red1[tid] + s_red1[tid + 1u] + s_red1[tid + 2u] +
+          s_red1[tid + 3u];
+      s_inv_h[g] = t < N ? inversesqrt(sum_h / float(D) + params.alpha) : 0.0;
+      s_inv_m[g] = t < N ? inversesqrt(sum_m / float(D) + params.alpha) : 0.0;
+    }
+    barrier();
+  }
+
+  // Phase 2: every lane owns a 4-token x 4-output accumulator block over
+  // the staged K chunks. Lane grid 16x16: token block tid/16, output
+  // block tid%16.
+  float acc[4][4];
+  [[unroll]] for (uint i = 0u; i < 4u; ++i)
+    [[unroll]] for (uint j = 0u; j < 4u; ++j)
+      acc[i][j] = 0.0;
+
+  uint tb = tid >> 4u;        // token block: rows 4*tb .. 4*tb+3
+  uint ob = tid & 15u;        // output block: cols 4*ob .. 4*ob+3
+  uint D2 = 2u * D;
+
+  for (uint k0 = 0u; k0 < D2; k0 += KC) {
+    // Stage 64xKC normed bf16 activations: TM*KC = 4096 elems -> 16/lane.
+    // Element (tl, e) of the concat vector: e < D -> h else msg.
+    for (uint idx = tid; idx < TM * KC; idx += 256u) {
+      uint tl = idx / KC;
+      uint e = idx % KC;
+      uint k = k0 + e;
+      uint t = t0 + tl;
+      float v = 0.0;
+      if (t < N && k < D2) {
+        if (k < D) {
+          v = h_data.values[params.lhs_offset + t * h_stride + k] * s_inv_h[tl];
+        } else {
+          v = msg_data.values[params.rhs_offset + t * m_stride + (k - D)] *
+              s_inv_m[tl];
+        }
+      }
+      s_x[idx] = bf16_store(v);
+    }
+    // Stage RxKC bf16 weights.
+    for (uint idx = tid; idx < TM * KC; idx += 256u) {
+      uint r = idx / KC;
+      uint e = idx % KC;
+      uint k = k0 + e;
+      uint16_t wv = uint16_t(0u);
+      if (r < R && k < D2) {
+        wv = w_data.values[params.aux_offset + r * D2 + k];
+      }
+      s_w[idx] = wv;
+    }
+    barrier();
+
+    for (uint e = 0u; e < KC; ++e) {
+      float a0 = bf16_load(s_x[(tb * 4u + 0u) * KC + e]);
+      float a1 = bf16_load(s_x[(tb * 4u + 1u) * KC + e]);
+      float a2 = bf16_load(s_x[(tb * 4u + 2u) * KC + e]);
+      float a3 = bf16_load(s_x[(tb * 4u + 3u) * KC + e]);
+      float w0 = bf16_load(s_w[(ob * 4u + 0u) * KC + e]);
+      float w1 = bf16_load(s_w[(ob * 4u + 1u) * KC + e]);
+      float w2 = bf16_load(s_w[(ob * 4u + 2u) * KC + e]);
+      float w3 = bf16_load(s_w[(ob * 4u + 3u) * KC + e]);
+      acc[0][0] = fma(a0, w0, acc[0][0]);
+      acc[0][1] = fma(a0, w1, acc[0][1]);
+      acc[0][2] = fma(a0, w2, acc[0][2]);
+      acc[0][3] = fma(a0, w3, acc[0][3]);
+      acc[1][0] = fma(a1, w0, acc[1][0]);
+      acc[1][1] = fma(a1, w1, acc[1][1]);
+      acc[1][2] = fma(a1, w2, acc[1][2]);
+      acc[1][3] = fma(a1, w3, acc[1][3]);
+      acc[2][0] = fma(a2, w0, acc[2][0]);
+      acc[2][1] = fma(a2, w1, acc[2][1]);
+      acc[2][2] = fma(a2, w2, acc[2][2]);
+      acc[2][3] = fma(a2, w3, acc[2][3]);
+      acc[3][0] = fma(a3, w0, acc[3][0]);
+      acc[3][1] = fma(a3, w1, acc[3][1]);
+      acc[3][2] = fma(a3, w2, acc[3][2]);
+      acc[3][3] = fma(a3, w3, acc[3][3]);
+    }
+    barrier();
+  }
+
+  // Store.
+  for (uint i = 0u; i < 4u; ++i) {
+    uint t = t0 + tb * 4u + i;
+    if (t >= N) continue;
+    for (uint j = 0u; j < 4u; ++j) {
+      uint r = ob * 4u + j;
+      if (r < R) {
+        out_data.values[params.output_offset + t * R + r] =
+            bf16_store(acc[i][j]);
+      }
+    }
+  }
+}

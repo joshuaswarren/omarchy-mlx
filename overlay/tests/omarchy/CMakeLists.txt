@@ -929,6 +929,7 @@ foreach(_capsim_profile IN ITEMS
             m1-stock-no-coopmat
             subgroup-size-64
             small-shared-memory
+            smem-pair-unmet
             no-cooperative-matrix
             m1-g13-legacy
             workgroup-256
