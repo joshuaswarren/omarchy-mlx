@@ -1709,6 +1709,13 @@ enum class ComputeKernel : uint16_t {
   // (shaders/gather_qmm_tile_affine_coopmat16_bf16.comp): native 5-bit bit-stream
   // decode inside the NAX tile load. Appended before Count so earlier ids stay stable.
   GatherQmmTileAffineCoopmat16BF16,
+  // Word-per-lane gathered affine decode for 3- and 5-bit bit-stream codes
+  // (shaders/gather_qmm_word.comp -DSTREAM_BITS, 32-code chunks per lane), bf16 and f16.
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  GatherQmmWordQ3BF16,
+  GatherQmmWordQ3F16,
+  GatherQmmWordQ5BF16,
+  GatherQmmWordQ5F16,
   Count,
 };
 
