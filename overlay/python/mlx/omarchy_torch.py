@@ -331,11 +331,12 @@ def _softplus_backward(g, a, beta=1, threshold=20):
 
 def _mish_backward(g, x):
     # d/dx x*tanh(softplus(x)) = tanh(sp) + x*sigmoid(x)*(1 - tanh(sp)^2)
-    xo, xf = _opmath(_mx(x))
+    go, f = _opmath(_mx(g))
+    xf = _mx(x).astype(f.dtype)
     sp = mx.logaddexp(xf, mx.zeros_like(xf))
     tsp = mx.tanh(sp)
     sx = mx.sigmoid(xf)
-    return (_mx(g) * (tsp + xf * sx * (1.0 - tsp * tsp))).astype(xo.dtype)
+    return (f * (tsp + xf * sx * (1.0 - tsp * tsp))).astype(go.dtype)
 
 
 def _select_backward(g, sizes, dim, index):

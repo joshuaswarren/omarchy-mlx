@@ -412,6 +412,10 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         self.assertIsInstance(ATEN_TABLE["sigmoid_backward"](mx_g, mx_o), mx.array)
         self.assertIsInstance(ATEN_TABLE["elu_backward"](mx_g, 1.0, 1.0, 1.0, False, mx_x), mx.array)
         self.assertIsInstance(ATEN_TABLE["select_backward"](mx_g, [4, 6], 1, 3), mx.array)
+        # the opmath contract rounds to the GRAD dtype, not the input's:
+        # mismatched dtype pins it (same-dtype cases cannot see the bug).
+        self.assertEqual(ATEN_TABLE["mish_backward"](mx_g.astype(mx.float16), mx_x).dtype, mx.float16)
+        self.assertEqual(ATEN_TABLE["mish_backward"](mx_g, mx_x.astype(mx.float16)).dtype, mx.float32)
 
     def test_predicates_sign_compare(self):
         """Predicate/sign/compare family in the wheel backend: heaviside's
