@@ -51,6 +51,9 @@ def test_contracts():
 
     cmake = CMAKE.read_text()
     assert "gather_qmm_fp4_w2_r4s8_bf16 shaders/gather_qmm_fp4_w2.comp" in cmake
+    assert "gather_qmm_nvfp4_w2_r4s8_bf16 shaders/gather_qmm_fp4_w2.comp" in cmake
+    assert "gather_qmm_mxfp4_w2_r4s8_bf16 shaders/gather_qmm_fp4_w2.comp" in cmake
+    assert "-DIS_NVFP4=1" in cmake and "-DIS_NVFP4=0" in cmake
 
     ch = COMPUTE_H.read_text()
     m = re.search(r"enum class ComputeKernel\s*:\s*uint16_t\s*\{(.*?)\};", ch, re.S)
@@ -61,10 +64,20 @@ def test_contracts():
         if line.strip() and not line.strip().startswith("//")
     ]
     assert entries[-1] == "Count"
-    assert entries.index("GatherQmmFp4W2R4S8BF16") < entries.index("Count")
+    for name in (
+        "GatherQmmFp4W2R4S8BF16",
+        "GatherQmmNvfp4W2R4S8BF16",
+        "GatherQmmMxfp4W2R4S8BF16",
+    ):
+        assert entries.index(name) < entries.index("Count")
 
     cc = COMPUTE_CPP.read_text()
-    assert cc.count("ComputeKernel::GatherQmmFp4W2R4S8BF16") >= 2
+    for name in (
+        "GatherQmmFp4W2R4S8BF16",
+        "GatherQmmNvfp4W2R4S8BF16",
+        "GatherQmmMxfp4W2R4S8BF16",
+    ):
+        assert cc.count(f"ComputeKernel::{name}") >= 2
 
     dh = DEVICE_H.read_text()
     assert "gather_qmm_fp4_w2_default_part" in dh
@@ -72,6 +85,9 @@ def test_contracts():
 
     pp = PRIMITIVES_CPP.read_text()
     assert '"GatherQmmFp4W2R4S8BF16"' in pp
+    assert "GatherQmmNvfp4W2R4S8BF16" in pp
+    assert "GatherQmmMxfp4W2R4S8BF16" in pp
+    assert "MLX_OMARCHY_GATHER_QMM_FP4_V2" not in pp
     assert "!fp4_lut_disabled" in pp
 
 
@@ -139,6 +155,13 @@ def test_scale_word_stride_exact():
                         byte_off = s_row_byte + g
                         assert sw == (byte_off >> 2), f"sw mismatch nvfp4={is_nvfp4} K={K} row={row_id} h={h}"
                         assert s_shift == ((byte_off & 3) << 3), f"shift mismatch nvfp4={is_nvfp4} K={K} row={row_id} h={h}"
+                        # Specialized path invariant: when groups_per_row % 4 == 0,
+                        # s_shift is row-independent and s_words_per_row = K >> (6 or 7).
+                        if groups_per_row % 4 == 0:
+                            s_words_per_row = K >> (6 if is_nvfp4 else 7)
+                            assert s_shift == ((g0 & 3) << 3)
+                            if h == lane:
+                                assert sw == row_id * s_words_per_row + (g0 >> 2)
                         sw += s_word_step
 
 

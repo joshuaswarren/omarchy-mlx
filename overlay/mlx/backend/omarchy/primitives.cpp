@@ -4983,11 +4983,18 @@ void dispatch_gather_qmm(
               (fp_hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
               fp_hw.max_compute_work_group_invocations >= 256u &&
               fp_hw.max_compute_work_group_size[0] >= 256u);
+      const bool is_nvfp4 = (group_size == 16);
+      const bool aligned_scales = is_nvfp4 ? ((k % 64) == 0) : ((k % 128) == 0);
+      const omarchy::ComputeKernel fp4_w2_kernel =
+          aligned_scales
+              ? (is_nvfp4 ? omarchy::ComputeKernel::GatherQmmNvfp4W2R4S8BF16
+                          : omarchy::ComputeKernel::GatherQmmMxfp4W2R4S8BF16)
+              : omarchy::ComputeKernel::GatherQmmFp4W2R4S8BF16;
       const uint64_t wg_per_batch = (static_cast<uint64_t>(n) + 31u) / 32u;
       const uint32_t total_wgs = checked_u32(
           static_cast<uint64_t>(index_count) * wg_per_batch, tag, out);
       encoder.dispatch_compute(
-          omarchy::ComputeKernel::GatherQmmFp4W2R4S8BF16,
+          fp4_w2_kernel,
           fp_direct_bindings,
           params,
           std::min(total_wgs, omarchy::kMaxComputeGroupCountX),

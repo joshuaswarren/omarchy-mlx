@@ -114,14 +114,21 @@ omarchy::CapabilityReport named_caps(const std::string& device_name) {
 }
 
 // The bf16 nvfp4/mxfp4 gather kernel a dispatch picks on device 0:
-// zero-shmem 256t R4S8 where its part/env pin selects it (default-on on G17C),
+// zero-shmem 256t R4S8 where its part/env pin selects it (default-on on G17C;
+// specialized NVFP4/MXFP4 build when groups_per_row % 4 == 0, else general),
 // else the ROWS_PER_SG=2 LUT build on G13G, else ROWS_PER_SG=4 LUT.
-omarchy::ComputeKernel expected_fp4_word_kernel() {
+omarchy::ComputeKernel expected_fp4_word_kernel(int group_size, int k) {
   const auto& caps = omarchy::device(0).capabilities();
   if (omarchy::gather_qmm_fp4_w2_default_part(caps.device_name) &&
       (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 256u) &&
       caps.max_compute_work_group_invocations >= 256u &&
       caps.max_compute_work_group_size[0] >= 256u) {
+    if (group_size == 16 && (k % 64) == 0) {
+      return omarchy::ComputeKernel::GatherQmmNvfp4W2R4S8BF16;
+    }
+    if (group_size == 32 && (k % 128) == 0) {
+      return omarchy::ComputeKernel::GatherQmmMxfp4W2R4S8BF16;
+    }
     return omarchy::ComputeKernel::GatherQmmFp4W2R4S8BF16;
   }
   if (omarchy::gather_qmm_fp4word_rows2_part(caps.device_name)) {
@@ -7722,7 +7729,7 @@ TEST_CASE("gather_qmm mxfp4 decode: the subgroup kernel matches the scalar kerne
             : run(nullptr, "0", static_cast<int64_t>(c.scalar_kernel));
         const auto expected_word =
             (c.dtype == bfloat16 && caps.max_compute_shared_memory_size >= 3072u)
-            ? expected_fp4_word_kernel()
+            ? expected_fp4_word_kernel(32, k)
             : c.word_kernel;
         const std::vector<float> word = has_direct_word
             ? run(nullptr, nullptr, static_cast<int64_t>(expected_word))
@@ -7923,7 +7930,7 @@ TEST_CASE("gather_qmm nvfp4 and mxfp8 decode: the subgroup kernel matches the sc
           const auto expected_word =
               (c.dtype == bfloat16 && layout.bits == 4 &&
                caps.max_compute_shared_memory_size >= 3072u)
-              ? expected_fp4_word_kernel()
+              ? expected_fp4_word_kernel(layout.group, k)
               : c.word_kernel;
           const std::vector<float> word = has_direct_word
               ? run(nullptr, nullptr, static_cast<int64_t>(expected_word))
@@ -8063,7 +8070,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
     std::vector<float> got = readback_f32(stream, out_word);
     if (has_direct_word) {
       const auto expected_kernel = (sc.bits == 4 && has_fp4_lut)
-          ? expected_fp4_word_kernel()
+          ? expected_fp4_word_kernel(sc.group, sc.k)
           : omarchy::ComputeKernel::GatherQmmFpWordBF16;
       CHECK_EQ(kernel, static_cast<int64_t>(expected_kernel));
     }
@@ -8137,7 +8144,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
     std::vector<float> got = readback_f32(stream, out_word);
     if (has_direct_word) {
       const auto expected_kernel = has_fp4_lut
-          ? expected_fp4_word_kernel()
+          ? expected_fp4_word_kernel(16, k)
           : omarchy::ComputeKernel::GatherQmmFpWordBF16;
       CHECK_EQ(kernel, static_cast<int64_t>(expected_kernel));
     }
@@ -8203,7 +8210,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
       if (has_fp4_lut) {
         CHECK_EQ(
             omarchy::trace::counters().last_dispatched_kernel.load(),
-            static_cast<int64_t>(expected_fp4_word_kernel()));
+            static_cast<int64_t>(expected_fp4_word_kernel(32, k)));
       }
       std::vector<float> big_got = readback_f32(stream, big_got_arr);
       REQUIRE_EQ(big_got.size(), big_ref.size());
@@ -8251,7 +8258,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
       if (has_fp4_lut) {
         CHECK_EQ(
             omarchy::trace::counters().last_dispatched_kernel.load(),
-            static_cast<int64_t>(expected_fp4_word_kernel()));
+            static_cast<int64_t>(expected_fp4_word_kernel(16, ext_k)));
       }
       std::vector<float> ext_got = readback_f32(stream, ext_got_arr);
       REQUIRE_EQ(ext_got.size(), ext_leg.size());
