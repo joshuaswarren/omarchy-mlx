@@ -9670,22 +9670,26 @@ TEST_CASE("gather_qmm 3- and 5-bit word-stream decode is opt-in and within 1.5 s
           : (dtype == float16 ? omarchy::ComputeKernel::GatherQmmWordQ5F16
                               : omarchy::ComputeKernel::GatherQmmWordQ5BF16);
       for (Dims shape : {Dims{1024, 16, 64}, Dims{1024, 21, 32}, Dims{2048, 12, 128}, Dims{96, 8, 32}}) {
-        std::vector<float> matrix(static_cast<size_t>(experts) * shape.n * shape.k);
+        // One extra leading expert is sliced off below, so the weight, scale and
+        // bias views the kernel sees start at a nonzero offset.
+        const int stored = experts + 1;
+        std::vector<float> matrix(static_cast<size_t>(stored) * shape.n * shape.k);
         for (size_t i = 0; i < matrix.size(); ++i) {
           matrix[i] = static_cast<float>(static_cast<int>((i * 41u) % 67u) - 33) * 0.03125f *
               static_cast<float>(1 + (i / shape.group) % 5);
         }
         HostQuantizedWeights weights =
-            host_affine_quantize(matrix, experts * shape.n, shape.k, shape.group, bits);
+            host_affine_quantize(matrix, stored * shape.n, shape.k, shape.group, bits);
         weights.scales = round_trip(stream, weights.scales, dtype);
         weights.biases = round_trip(stream, weights.biases, dtype);
         const int groups = shape.k / shape.group;
         const int words_per_row = shape.k * bits / 32;
-        array w(weights.words.begin(), Shape{experts, shape.n, words_per_row}, uint32);
-        array scales = astype(
-            array(weights.scales.begin(), Shape{experts, shape.n, groups}, float32), dtype, stream);
-        array biases = astype(
-            array(weights.biases.begin(), Shape{experts, shape.n, groups}, float32), dtype, stream);
+        auto tail = [&](array a) { return slice(a, Shape{1, 0, 0}, a.shape(), stream); };
+        array w = tail(array(weights.words.begin(), Shape{stored, shape.n, words_per_row}, uint32));
+        array scales = tail(astype(
+            array(weights.scales.begin(), Shape{stored, shape.n, groups}, float32), dtype, stream));
+        array biases = tail(astype(
+            array(weights.biases.begin(), Shape{stored, shape.n, groups}, float32), dtype, stream));
         std::vector<float> x_values(static_cast<size_t>(top) * shape.k);
         for (size_t i = 0; i < x_values.size(); ++i) {
           x_values[i] = static_cast<float>(static_cast<int>((i * 53u) % 47u) - 23) * 0.0625f;
@@ -9703,7 +9707,7 @@ TEST_CASE("gather_qmm 3- and 5-bit word-stream decode is opt-in and within 1.5 s
         double max_abs = 0.0;
         for (int j = 0; j < top; ++j) {
           for (int c = 0; c < shape.n; ++c) {
-            const size_t row = static_cast<size_t>(picked[j]) * shape.n + c;
+            const size_t row = static_cast<size_t>(picked[j] + 1) * shape.n + c;
             double acc = 0.0;
             for (int i = 0; i < shape.k; ++i) {
               const uint32_t bit = static_cast<uint32_t>(i * bits);
