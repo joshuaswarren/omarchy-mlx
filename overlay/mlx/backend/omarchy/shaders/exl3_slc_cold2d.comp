@@ -28,6 +28,7 @@ layout(set = 0, binding = 3, std430) readonly buffer CountsBuf  { uint counts[];
 layout(set = 0, binding = 4, std430) readonly buffer MembersBuf { uint members[]; };
 layout(set = 0, binding = 5, std430) readonly buffer WorkBuf    { uint work[]; };
 layout(set = 0, binding = 6, std430) buffer SumsBuf      { float sums[]; };
+layout(set = 0, binding = 7, std430) readonly buffer TrellisBuf { uint trellis[]; };
 
 layout(push_constant) uniform Args {  // Exl3UnitsArgs + the marshaling stride
   uint k; uint n; uint cap; uint topk; uint experts; uint hidden; uint inter;
@@ -45,13 +46,20 @@ const uint OFFSETS_WORD = 1016u;
 const uint WORK_WORDS = 8u;
 
 const uint MAT = 16u;
-shared float16_t sL[MAT][MAT];        // [16k][16m] for the current chunk
-shared float16_t sR[MAT][2u * MAT];   // [16k][32n] for the current chunk
+const uint MAT2 = 32u;
+shared float16_t sL[8u][MAT][MAT];      // per subgroup: [16k][16m]
+shared float16_t sR[8u][MAT][MAT2];  // per subgroup: [16k][32n]
 shared float16_t wt[2u][2048u];       // half4 units: 2 buffers x 4 folds x 128
 shared float part[64u * 32u];         // the Split-K staging: [64 fold-rows][32]
-shared float sT[MAT][2u * MAT];       // the coopmat store target [16m][32n]
+shared float sT[MAT * MAT2];          // the coopmat store target, [16m][32n] row-major
 
 float f16v(uint bits) { return unpackHalf2x16(bits & 0xFFFFu).x; }
+
+// the activation row for pair m: x_sorted pairs the sorted position directly.
+uint row_x(uint m, uint mbase, uint exp_off, uint x_div, bool x_sorted) {
+  if (x_sorted) return exp_off + m;
+  return members[mbase + m] / (x_div & 0x7FFFu);
+}
 
 struct Dec { uint s, s1, s2, sr; };
 
@@ -64,9 +72,9 @@ void dec_init(out Dec d, uint hy, uint lane) {
 
 // unp8: four 8-half groups via the shift table, then the codebook LUT reads.
 void unp8(const Dec d, uint cb, uint t0, out float16_t w[8]) {
-  const uint a0 = uint(work[t0 + d.s]);
-  const uint a1 = uint(work[t0 + d.s1]);
-  const uint a2 = uint(work[t0 + d.s2]);
+  const uint a0 = trellis[t0 + d.s];
+  const uint a1 = trellis[t0 + d.s1];
+  const uint a2 = trellis[t0 + d.s2];
   const uint pa = ((a0 << 24u) | (a1 >> 8u)) >> d.sr;
   const uint pb = ((a1 << 8u)  | (a2 >> 24u)) >> d.sr;
   const uint pc2 = ((a1 << 24u) | (a2 >> 8u)) >> d.sr;
@@ -137,13 +145,82 @@ void main() {
   const uint steps = K / 128u;
   const uint nblk = 8u * steps;
 
-  // the rows of this tile: x_sorted pairs the sorted position directly.
-  // row_x(m) = the activation row for pair g0+m.
-  // The path bodies land in the next commits; this foundation compiles.
   Dec dec;
   dec_init(dec, hy, lane);
   if (rem <= 16u) {
-    // stage-6c: the 8-fold Split-K path (decoded from the foundation above)
+    // stage 6c: the 8-fold Split-K path. Fold sg owns the `steps` chunks
+    // starting at chunk k_sg = sg * steps (the Metal's k_sg = sg * steps).
+    const uint k_sg = sg * steps;
+    const uint m0 = g0 + hy;
+    const uint m1 = m0 + 8u;
+    uint r0 = desc[d + EXP_TRELLIS] + k_sg * ks4 + tn0 * ns4;
+
+    coopmat<float, gl_ScopeSubgroup, MAT, MAT2, gl_MatrixUseAccumulator> acc =
+        coopmat<float, gl_ScopeSubgroup, MAT, MAT2, gl_MatrixUseAccumulator>(float(0));
+
+    for (uint step = 0u; step < steps; ++step) {
+      float16_t w[16];
+      decode16(dec, cb, r0, ns4, w);
+      r0 += ks4;
+      // stage the true operands: sL[kk][m] from X, sR[kk][n] from the decode.
+      for (uint i = lane; i < MAT * MAT; i += 32u) {
+        const uint kk = i / MAT, m = i % MAT;
+        const uint gm = g0 + m;
+        sL[sg][kk][m] = (gm < count)
+            ? float16_t(f16v(uint(X[row_x(gm, mbase, exp_off, x_div, x_sorted) * K + 16u * k_sg + step * 16u + kk])))
+            : float16_t(0.0);
+      }
+      sR[sg][hx + 0u][hy]        = w[0];  sR[sg][hx + 1u][hy]        = w[1];
+      sR[sg][hx + 2u][hy]        = w[2];  sR[sg][hx + 3u][hy]        = w[3];
+      sR[sg][hx + 0u][hy + 8u]   = w[4];  sR[sg][hx + 1u][hy + 8u]   = w[5];
+      sR[sg][hx + 2u][hy + 8u]   = w[6];  sR[sg][hx + 3u][hy + 8u]   = w[7];
+      sR[sg][hx + 0u][hy + 16u]  = w[8];  sR[sg][hx + 1u][hy + 16u]  = w[9];
+      sR[sg][hx + 2u][hy + 16u]  = w[10]; sR[sg][hx + 3u][hy + 16u]  = w[11];
+      sR[sg][hx + 0u][hy + 24u]  = w[12]; sR[sg][hx + 1u][hy + 24u]  = w[13];
+      sR[sg][hx + 2u][hy + 24u]  = w[14]; sR[sg][hx + 3u][hy + 24u]  = w[15];
+      barrier();
+      coopmat<float16_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> a;
+      coopmat<float16_t, gl_ScopeSubgroup, MAT, MAT2, gl_MatrixUseB> b;
+      coopMatLoad(a, sL[sg], 0u, MAT, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(b, sR[sg], 0u, MAT2, gl_CooperativeMatrixLayoutRowMajor);
+      acc = coopMatMulAdd(a, b, acc);
+      barrier();
+    }
+    coopMatStore(acc, sT, 0u, MAT2, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    // fold the 8 subgroups' partials: fold sg staged at rows sg*8..sg*8+7.
+    if (hy < 8u) {
+      const uint prow = sg * 8u + hy;
+      for (uint j = 0u; j < 4u; ++j) {
+        part[prow * 32u + hx + j]        = sT[hy * MAT2 + hx + j];
+        part[prow * 32u + hx + 16u + j]  = sT[hy * MAT2 + hx + 16u + j];
+      }
+    }
+    barrier();
+    // reduce rows m0 (= the sT rows 0..7): fold sum in the Metal's order.
+    if (sg < min(8u, rem)) {
+      const uint dst = exp_off + g0 + sg;
+      float v = part[sg * 32u + lane];
+      for (uint o = 1u; o < 8u; ++o) v += part[(o * 8u + sg) * 32u + lane];
+      sums[uint(dst) * pc.n + w0 + lane] = v;
+    }
+    if (rem > 8u) {
+      barrier();
+      if (hy < 8u) {
+        const uint prow = sg * 8u + hy;
+        for (uint j = 0u; j < 4u; ++j) {
+          part[prow * 32u + hx + j]        = sT[(hy + 8u) * MAT2 + hx + j];
+          part[prow * 32u + hx + 16u + j]  = sT[(hy + 8u) * MAT2 + hx + 16u + j];
+        }
+      }
+      barrier();
+      if (sg < rem - 8u) {
+        const uint dst = exp_off + g0 + 8u + sg;
+        float v = part[sg * 32u + lane];
+        for (uint o = 1u; o < 8u; ++o) v += part[(o * 8u + sg) * 32u + lane];
+        sums[uint(dst) * pc.n + w0 + lane] = v;
+      }
+    }
     return;
   }
   // stage-6d: the double-buffered overlap path
