@@ -5149,22 +5149,28 @@ void main() {
               scale_bias.values[scale_addr >> 2u], scale_addr & 3u));
           uint xb = params.lhs_offset + b * params.matrix_k + wp * 16u;
           FP_WORD_X16(xb)
-          float v0 = scale * fp4_decode(word_lo & 0xFu);
-          float v1 = scale * fp4_decode((word_lo >> 4u) & 0xFu);
-          float v2 = scale * fp4_decode((word_lo >> 8u) & 0xFu);
-          float v3 = scale * fp4_decode((word_lo >> 12u) & 0xFu);
-          float v4 = scale * fp4_decode((word_lo >> 16u) & 0xFu);
-          float v5 = scale * fp4_decode((word_lo >> 20u) & 0xFu);
-          float v6 = scale * fp4_decode((word_lo >> 24u) & 0xFu);
-          float v7 = scale * fp4_decode((word_lo >> 28u) & 0xFu);
-          float w0v = scale * fp4_decode(word_hi & 0xFu);
-          float w1v = scale * fp4_decode((word_hi >> 4u) & 0xFu);
-          float w2v = scale * fp4_decode((word_hi >> 8u) & 0xFu);
-          float w3v = scale * fp4_decode((word_hi >> 12u) & 0xFu);
-          float w4v = scale * fp4_decode((word_hi >> 16u) & 0xFu);
-          float w5v = scale * fp4_decode((word_hi >> 20u) & 0xFu);
-          float w6v = scale * fp4_decode((word_hi >> 24u) & 0xFu);
-          float w7v = scale * fp4_decode((word_hi >> 28u) & 0xFu);
+          // Deferred scale: the e8m0 factor is a power of two, so
+          // fold(scale * t_i) == scale * fold(t_i) bit for bit and the
+          // per-element products of the epilogue match the shipped
+          // kernel's x * (scale * fp4_decode(code)) chain exactly.
+          // Folding raw codes first drops sixteen scale multiplies
+          // from the lane-step dependency chain to two.
+          float v0 = fp4_decode(word_lo & 0xFu);
+          float v1 = fp4_decode((word_lo >> 4u) & 0xFu);
+          float v2 = fp4_decode((word_lo >> 8u) & 0xFu);
+          float v3 = fp4_decode((word_lo >> 12u) & 0xFu);
+          float v4 = fp4_decode((word_lo >> 16u) & 0xFu);
+          float v5 = fp4_decode((word_lo >> 20u) & 0xFu);
+          float v6 = fp4_decode((word_lo >> 24u) & 0xFu);
+          float v7 = fp4_decode((word_lo >> 28u) & 0xFu);
+          float w0v = fp4_decode(word_hi & 0xFu);
+          float w1v = fp4_decode((word_hi >> 4u) & 0xFu);
+          float w2v = fp4_decode((word_hi >> 8u) & 0xFu);
+          float w3v = fp4_decode((word_hi >> 12u) & 0xFu);
+          float w4v = fp4_decode((word_hi >> 16u) & 0xFu);
+          float w5v = fp4_decode((word_hi >> 20u) & 0xFu);
+          float w6v = fp4_decode((word_hi >> 24u) & 0xFu);
+          float w7v = fp4_decode((word_hi >> 28u) & 0xFu);
           precise float inner_lo = fma(
               x7, v7,
               fma(x6, v6,
@@ -5181,8 +5187,8 @@ void main() {
                           fma(x11, w3v,
                               fma(x10, w2v,
                                   fma(x9, w1v, x8 * w0v)))))));
-          accumulator += inner_lo;
-          accumulator += inner_hi;
+          accumulator += scale * inner_lo;
+          accumulator += scale * inner_hi;
         }
 #else
         for (uint k = lane_in_slot; k < params.matrix_k; k += LANES) {
