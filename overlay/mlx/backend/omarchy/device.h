@@ -1058,6 +1058,17 @@ inline bool qmm_resnorm_d2560_r2s10_default_part(
       device_name.find("G18G") != std::string::npos;
 }
 
+// Blocked-softmax 2-key/4-key SdpaDecodeOnlineRope route: default G13C
+// only. The shared-route default regressed G13G 2B decode ~5% (#1135
+// tuned on G13C; G13G never validated); the env explicitly opts any
+// part in (the #1135 dispatch tests set it).
+inline bool sdpa_g13c_blk_default_part(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_G13C_FAST")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G13C") != std::string::npos;
+}
+
 // G14C-gated 608-thread (19 subgroups, 38 cols/WG) upfront 8-load D=2560
 // ResNormVec kernel (QmmVecQ4ResNormBF16R2S19W2VecUpFast): yields 68 WGs
 // (fitting G14C's exact 2-wave ceiling of 68 WGs while trimming critical-path

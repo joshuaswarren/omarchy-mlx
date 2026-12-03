@@ -20153,20 +20153,27 @@ void ScaledDotProductAttention::eval_gpu(
               (rot_half & 1u) == 0u &&
               omarchy::sdpa_g14c_hd256_fast_default_part(
                   encoder.device().capabilities().device_name);
+            const bool sdpa_g13c_blk =
+                sdpa_g13c &&
+                omarchy::sdpa_g13c_blk_default_part(
+                    encoder.device().capabilities().device_name);
           const auto kernel = is_hd256
               ? (sdpa_hd256_fast
                      ? omarchy::ComputeKernel::
                            SdpaDecodeOnlineRopeSg32BF16Hd256Fast
                      : omarchy::ComputeKernel::
                            SdpaDecodeOnlineRopeSg32BF16Hd256)
-              : (sdpa_g13c
+              : (sdpa_g13c_blk
                      ? (rp.matrix_k >= 1024u
                             ? omarchy::ComputeKernel::
                                   SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4
                             : omarchy::ComputeKernel::
                                   SdpaDecodeOnlineRopeSg32BF16Hd128G13C)
-                     : omarchy::ComputeKernel::
-                           SdpaDecodeOnlineRopeSg32BF16Hd128);
+                     : (sdpa_g13c
+                            ? omarchy::ComputeKernel::
+                                  SdpaDecodeOnlineRopeSg32BF16Hd128G13C
+                            : omarchy::ComputeKernel::
+                                  SdpaDecodeOnlineRopeSg32BF16Hd128));
           encoder.dispatch_compute(kernel, rb, rp, rp.matrix_m);
           omarchy::commit_sdpa_online_rope(out);
           dispatched = true;
