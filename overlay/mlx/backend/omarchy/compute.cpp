@@ -775,6 +775,7 @@
 #include "gather_qmm_fp_word_f16.h"
 #include "gather_qmm_fp_word_bf16.h"
 #include "gather_qmm_fp4_word_bf16.h"
+#include "gather_qmm_fp4_uvec4_bf16.h"
 #include "depth_attention_f32.h"
 #include "inkling_short_conv_bf16.h"
 #include "inkling_message_gate_pre_bf16.h"
@@ -833,6 +834,8 @@
 #include "gather_qmm_word2_bf16.h"
 #include "gather_qmm_word_q3_bf16.h"
 #include "gather_qmm_word_q3_f16.h"
+#include "gather_qmm_q3_uvec4_bf16.h"
+#include "gather_qmm_q3_uvec4_f16.h"
 #include "gather_qmm_word_q5_bf16.h"
 #include "gather_qmm_word_q5_f16.h"
 #include "fft_f32.h"
@@ -2854,6 +2857,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_fp_word_bf16, gather_qmm_fp_word_bf16_size};
     case ComputeKernel::GatherQmmFp4WordBF16:
       return {gather_qmm_fp4_word_bf16, gather_qmm_fp4_word_bf16_size};
+    case ComputeKernel::GatherQmmFp4VecBF16:
+      return {gather_qmm_fp4_uvec4_bf16, gather_qmm_fp4_uvec4_bf16_size};
     case ComputeKernel::DepthAttentionF32:
       return {depth_attention_f32, depth_attention_f32_size};
     case ComputeKernel::InklingShortConvBF16:
@@ -3024,6 +3029,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_word_q3_bf16, gather_qmm_word_q3_bf16_size};
     case ComputeKernel::GatherQmmWordQ3F16:
       return {gather_qmm_word_q3_f16, gather_qmm_word_q3_f16_size};
+    case ComputeKernel::GatherQmmWordQ3VecBF16:
+      return {gather_qmm_q3_uvec4_bf16, gather_qmm_q3_uvec4_bf16_size};
+    case ComputeKernel::GatherQmmWordQ3VecF16:
+      return {gather_qmm_q3_uvec4_f16, gather_qmm_q3_uvec4_f16_size};
     case ComputeKernel::GatherQmmWordQ5BF16:
       return {gather_qmm_word_q5_bf16, gather_qmm_word_q5_bf16_size};
     case ComputeKernel::GatherQmmWordQ5F16:
@@ -3650,6 +3659,9 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::InklingRmsNormCastSg32BF16:
     case ComputeKernel::MatmulVecWideBF16:
     case ComputeKernel::MatmulSplitKF32:
+    case ComputeKernel::GatherQmmWordQ3VecBF16:
+    case ComputeKernel::GatherQmmWordQ3VecF16:
+    case ComputeKernel::GatherQmmFp4VecBF16:
       return 256u;
 
     // 320-lane workgroups (SLOTS_PER_GROUP=10).

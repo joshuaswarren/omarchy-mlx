@@ -1841,6 +1841,11 @@ enum class ComputeKernel : uint16_t {
   // (shaders/gather_qmm_word.comp -DUSE_FP16=1). Appended before Count so
   // earlier ComputeKernel ids stay stable.
   GatherQmmWordF16,
+  // 256-thread R2S8 uvec4-coalesced 3-bit (g64/g128, 128 elems/lane) and FP4
+  // (mxfp4/nvfp4, 32 elems/lane, zero shmem) gathered matvec kernels.
+  GatherQmmWordQ3VecBF16,
+  GatherQmmWordQ3VecF16,
+  GatherQmmFp4VecBF16,
   Count,
 };
 

@@ -4544,11 +4544,37 @@ void dispatch_gather_qmm(
             VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0));
       params.shape[2] = static_cast<uint32_t>(scales_d.offset() / 2);
       params.shape[3] = static_cast<uint32_t>(biases_d->offset() / 2);
-      const uint64_t sg_per_batch = (static_cast<uint64_t>(n) + 3u) / 4u;
+      const char* q3_vec_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_Q3_VEC");
+      const bool use_q3_vec = word_stream && bits == 3 &&
+          (group_size == 64 || group_size == 128) && (k % 128) == 0 &&
+          (params.rhs_offset % 4u) == 0u &&
+          (q3_vec_env == nullptr || q3_vec_env[0] != '0') &&
+          (word_caps.subgroup_size == 32u ||
+           word_caps.subgroup_size_32_admitted_max_wg >= 256u);
+      if (use_q3_vec) {
+        const auto& hw = encoder.device().hardware_capabilities();
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            word_caps,
+            true,
+            "GatherQmmWordQ3Vec*",
+            "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]",
+            (hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u);
+      }
+      const uint64_t sg_per_batch = use_q3_vec
+          ? (static_cast<uint64_t>(n) + 1u) / 2u
+          : (static_cast<uint64_t>(n) + 3u) / 4u;
       const uint64_t total_sgs = static_cast<uint64_t>(index_count) * sg_per_batch;
-      const uint32_t word_groups = checked_u32((total_sgs + 3u) / 4u, tag, out);
+      const uint32_t word_groups = checked_u32(
+          use_q3_vec ? ((total_sgs + 7u) / 8u) : ((total_sgs + 3u) / 4u),
+          tag,
+          out);
       encoder.dispatch_compute(
-          word_stream
+          use_q3_vec
+              ? (out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmWordQ3VecF16
+                                        : omarchy::ComputeKernel::GatherQmmWordQ3VecBF16)
+          : word_stream
               ? (bits == 3 ? (out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmWordQ3F16
                                                      : omarchy::ComputeKernel::GatherQmmWordQ3BF16)
                            : (out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmWordQ5F16
@@ -4893,8 +4919,24 @@ void dispatch_gather_qmm(
         binding(rhs_d),
         gs_d ? binding(*gs_d) : binding(rhs_d)};
     constexpr uint32_t kGatherQmmFp4LutSharedBytes = 256u * (8u + 4u);
+    const char* fp4_vec_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP4_VEC");
+    const bool use_fp4_vec = out.dtype() == bfloat16 && bits == 4 &&
+        (k % 32) == 0 && (params.rhs_offset % 4u) == 0u &&
+        (fp4_vec_env == nullptr || fp4_vec_env[0] != '0') &&
+        (fp_caps.subgroup_size == 32u ||
+         fp_caps.subgroup_size_32_admitted_max_wg >= 256u);
+    if (use_fp4_vec) {
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          fp_caps,
+          true,
+          "GatherQmmFp4VecBF16",
+          "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]",
+          (fp_hw.subgroup_size == 32u || fp_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+              (fp_hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u);
+    }
     const char* fp4_lut_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
-    const bool use_fp4_lut = out.dtype() == bfloat16 && bits == 4 &&
+    const bool use_fp4_lut = !use_fp4_vec && out.dtype() == bfloat16 && bits == 4 &&
         (fp4_lut_env == nullptr || fp4_lut_env[0] != '0') &&
         fp_caps.max_compute_shared_memory_size >= kGatherQmmFp4LutSharedBytes;
     if (use_fp4_lut) {
@@ -4910,11 +4952,16 @@ void dispatch_gather_qmm(
     const omarchy::ComputeKernel fp_word_kernel =
         out.dtype() == float32   ? omarchy::ComputeKernel::GatherQmmFpWordF32
         : out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmFpWordF16
+        : use_fp4_vec            ? omarchy::ComputeKernel::GatherQmmFp4VecBF16
         : use_fp4_lut            ? omarchy::ComputeKernel::GatherQmmFp4WordBF16
                                  : omarchy::ComputeKernel::GatherQmmFpWordBF16;
-    const uint64_t sg_per_batch = (static_cast<uint64_t>(n) + 3u) / 4u;
+    const uint64_t sg_per_batch = use_fp4_vec
+        ? (static_cast<uint64_t>(n) + 1u) / 2u
+        : (static_cast<uint64_t>(n) + 3u) / 4u;
     const uint64_t total_sgs = static_cast<uint64_t>(index_count) * sg_per_batch;
-    const uint64_t total_wgs64 = (total_sgs + 3u) / 4u;
+    const uint64_t total_wgs64 = use_fp4_vec
+        ? (total_sgs + 7u) / 8u
+        : (total_sgs + 3u) / 4u;
     const uint32_t total_wgs = checked_u32(total_wgs64, tag, out);
     const uint32_t gx = std::min(total_wgs, omarchy::kMaxComputeGroupCountX);
     const uint32_t gz =
