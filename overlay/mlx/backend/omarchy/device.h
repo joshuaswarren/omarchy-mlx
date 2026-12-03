@@ -213,6 +213,12 @@ struct CapabilityReport {
   // descriptors into the command buffer instead of allocating a pool
   // set, calling vkUpdateDescriptorSets and binding it.
   bool push_descriptor{false};
+  // Active shader core / compute unit count reported by the Vulkan driver via
+  // VK_AMD_shader_core_properties2::activeComputeUnitCount (0 when the
+  // extension is absent). Borealis populates this from agx_get_num_cores(),
+  // reflecting the real fused core_masks on binned Apple Silicon dies (e.g.
+  // 32 on a binned M4 Max J616c vs 40 on the full die).
+  uint32_t shader_core_count{0};
   size_t total_memory{0};
   VkDeviceSize max_allocation_size{0};
   VkDeviceSize max_buffer_size{0};
@@ -785,6 +791,20 @@ std::optional<uint64_t> cap_hk_sysmem_to_kernel_limit(
 std::string kernel_limit_heap_warning(
     uint64_t heap_bytes,
     std::optional<uint64_t> kernel_client_limit);
+
+// Resolve the GPU core count reported by device_info(): prefer the live active
+// compute-unit count reported by the Vulkan driver
+// (VK_AMD_shader_core_properties2::activeComputeUnitCount) so binned Apple
+// Silicon dies report their true core count instead of the static chip-id
+// table's top bin; fall back to |table_gpu_cores| when the driver reports 0
+// (older Mesa without the extension, or simulated profiles). Pure.
+inline size_t resolve_gpu_cores(
+    uint32_t driver_shader_cores,
+    size_t table_gpu_cores) {
+  return driver_shader_cores > 0
+      ? static_cast<size_t>(driver_shader_cores)
+      : table_gpu_cores;
+}
 
 // Default GDN prefill recurrence mode (MLX_OMARCHY_GDN_RECUR32 unset): 0 keeps the chunked coopmat/hoist routes, 1 runs the per-token
 // subgroup recurrence (GatedDeltaPrefillRecur32BF16) for T >= 64, 2 runs it for every T >= 2. Masked prefill takes mode 2 on every G13

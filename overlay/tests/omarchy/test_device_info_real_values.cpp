@@ -150,7 +150,26 @@ TEST_CASE("device_info chip identification keys") {
   REQUIRE(has_marketing == has_cores);
   if (has_cores) {
     REQUIRE(std::get<size_t>(info.at("gpu_cores")) > 0);
+    const auto& caps = mlx::core::omarchy::capability_report(0);
+    if (!caps.simulated && caps.shader_core_count > 0) {
+      CHECK(std::get<size_t>(info.at("gpu_cores")) ==
+            static_cast<size_t>(caps.shader_core_count));
+    }
   }
+}
+
+TEST_CASE("resolve_gpu_cores prefers driver active compute units over static chip table") {
+  namespace omarchy = mlx::core::omarchy;
+  // Binned M4 Max (32-core J616c vs 40-core apple,t6041 top bin).
+  CHECK(omarchy::resolve_gpu_cores(32u, 40u) == 32u);
+  // Full M4 Max die agrees with the table.
+  CHECK(omarchy::resolve_gpu_cores(40u, 40u) == 40u);
+  // Binned M2 Max (30-core vs 38-core apple,t6021 top bin).
+  CHECK(omarchy::resolve_gpu_cores(30u, 38u) == 30u);
+  // Older driver without VK_AMD_shader_core_properties2 (or simulated profile):
+  // falls back to the static chip-id table entry.
+  CHECK(omarchy::resolve_gpu_cores(0u, 40u) == 40u);
+  CHECK(omarchy::resolve_gpu_cores(0u, 8u) == 8u);
 }
 
 TEST_CASE("set_wired_limit is an honest documented no-op") {
