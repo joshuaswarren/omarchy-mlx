@@ -94,6 +94,13 @@ layout(push_constant) uniform Params {
 shared vec2 s_fp4[256];
 shared float s_scale[256];
 
+// flags bit 3 (value 8): the host guarantees matrix_k * 2B fits this staging
+// buffer (512 uvec4 = 8 KiB, k <= 4096). When every live subgroup resolves
+// the same lhs row — the decode m == 1 shape — the workgroup loads x once
+// cooperatively instead of each of the 4 subgroups re-reading the row.
+shared uint xsh_lhs[SUBGROUPS];
+shared uvec4 xsh[512];
+
 uint16_t bf16_store(float value) {
   uint bits = floatBitsToUint(value);
   if (isnan(value)) {
@@ -191,32 +198,72 @@ void main() {
   uint col0 = 0u;
   uint col_count = 0u;
   uint rhs = 0u;
+  uint lhs = 0u;
+  uint half_groups = 0u;
+  uint s_word_offset = 0u;
+  uint x_vec_base = 0u;
+  uint w_base[ROWS_PER_SG];
+  uint s_base[ROWS_PER_SG];
 
   if (live) {
     batch = sg_idx / sg_per_batch;
     col0 = (sg_idx - batch * sg_per_batch) * ROWS_PER_SG;
     col_count = min(ROWS_PER_SG, n - col0);
-    uint lhs = lhs_index.values[params.in_strides[0] + batch];
+    lhs = lhs_index.values[params.in_strides[0] + batch];
     rhs = rhs_index.values[params.out_strides[0] + batch];
 
-    uint half_groups = k >> 4u;
+    half_groups = k >> 4u;
     uint groups_per_row = is_nvfp4 ? half_groups : (half_groups >> 1u);
-    uint s_word_offset = params.shape[2];
+    s_word_offset = params.shape[2];
     uint w_uvec2_offset = params.rhs_offset >> 1u;
-    uint x_vec_base = (params.lhs_offset + lhs * k) >> 3u;
+    x_vec_base = (params.lhs_offset + lhs * k) >> 3u;
 
-    uint w_base[ROWS_PER_SG];
-    uint s_base[ROWS_PER_SG];
     [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
       uint c_r = col0 + min(r, col_count - 1u);
       uint row_id = rhs * n + c_r;
       w_base[r] = w_uvec2_offset + row_id * half_groups;
       s_base[r] = row_id * groups_per_row;
     }
+  }
 
+  // Workgroup x staging (flags bit 3): when every live subgroup resolves the
+  // same lhs row, the 128 lanes load it once into shared memory and the K
+  // loop reads it back instead of re-fetching the same words from each
+  // subgroup. Barriers sit outside `if (live)` so all 128 lanes reach them;
+  // non-uniform lhs (verify-shaped gathers) skips staging.
+  bool x_from_sh = false;
+  if ((params.flags & 8u) != 0u) {
+    xsh_lhs[sg_in_wg] = live ? lhs : 0xFFFFFFFFu;
+    barrier();
+    uint ref_lhs = 0xFFFFFFFFu;
+    bool same_lhs = true;
+    [[unroll]] for (uint s = 0u; s < SUBGROUPS; ++s) {
+      uint v = xsh_lhs[s];
+      if (v != 0xFFFFFFFFu) {
+        if (ref_lhs == 0xFFFFFFFFu) {
+          ref_lhs = v;
+        } else if (v != ref_lhs) {
+          same_lhs = false;
+        }
+      }
+    }
+    if (same_lhs && ref_lhs != 0xFFFFFFFFu) {
+      uint xsh_base = (params.lhs_offset + ref_lhs * k) >> 3u;
+      uint xsh_count = k >> 3u;
+      for (uint i = gl_LocalInvocationID.x; i < xsh_count; i += 128u) {
+        xsh[i] = input_x.values[xsh_base + i];
+      }
+      barrier();
+      x_from_sh = true;
+    }
+  }
+
+  if (live) {
     for (uint h = lane; h < half_groups; h += 32u) {
-      uvec4 xa = input_x.values[x_vec_base + h * 2u];
-      uvec4 xb = input_x.values[x_vec_base + h * 2u + 1u];
+      uvec4 xa = x_from_sh ? xsh[h * 2u]
+                           : input_x.values[x_vec_base + h * 2u];
+      uvec4 xb = x_from_sh ? xsh[h * 2u + 1u]
+                           : input_x.values[x_vec_base + h * 2u + 1u];
       uint g = is_nvfp4 ? h : (h >> 1u);
       [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
         uvec2 ww = input_w.values[w_base[r] + h];

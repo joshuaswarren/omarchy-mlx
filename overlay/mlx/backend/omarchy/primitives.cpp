@@ -4458,6 +4458,7 @@ void dispatch_gather_qmm(
         binding(rhs_d),
         gs_d ? binding(*gs_d) : binding(rhs_d)};
     constexpr uint32_t kGatherQmmFp4LutSharedBytes = 256u * (8u + 4u);
+    constexpr uint32_t kGatherQmmXSharedBytes = 512u * 16u;
     const char* fp4_lut_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
     const bool use_fp4_lut = out.dtype() == bfloat16 && bits == 4 &&
         (fp4_lut_env == nullptr || fp4_lut_env[0] != '0') &&
@@ -4471,6 +4472,26 @@ void dispatch_gather_qmm(
           "shared_memory>=3072",
           fp_hw.max_compute_shared_memory_size >=
               kGatherQmmFp4LutSharedBytes);
+    }
+    // flags bit 3: workgroup stages the shared lhs row in shared memory when
+    // the row fits the shader's fixed buffer and the device has room for it
+    // beside the fp4 LUT. Decode gathers (m == 1) then read x once per
+    // workgroup instead of once per subgroup. Only the GatherQmmFp4WordBF16
+    // variant consumes the bit — it already requires shared memory for its
+    // LUTs, so devices without workgroup shared memory never see it.
+    const char* xsh_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_XSHARED");
+    const uint32_t xsh_needed = kGatherQmmXSharedBytes + kGatherQmmFp4LutSharedBytes;
+    if (use_fp4_lut && k * 2 <= kGatherQmmXSharedBytes &&
+        (xsh_env == nullptr || xsh_env[0] != '0') &&
+        fp_caps.max_compute_shared_memory_size >= xsh_needed) {
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          fp_caps,
+          true,
+          "GatherQmmFpWordXShared",
+          "shared_memory>=xsh+lut",
+          fp_hw.max_compute_shared_memory_size >= xsh_needed);
+      params.flags |= 8u;
     }
     const omarchy::ComputeKernel fp_word_kernel =
         out.dtype() == float32   ? omarchy::ComputeKernel::GatherQmmFpWordF32
