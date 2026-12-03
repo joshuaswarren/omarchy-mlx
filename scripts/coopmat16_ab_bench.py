@@ -158,6 +158,9 @@ def main():
     ap.add_argument("--decode-tokens", type=int, default=64)
     ap.add_argument("--prompt-file", default="")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--arm-b-env", default="MLX_OMARCHY_NO_COOPMAT16=1",
+                    help="KEY=VALUE set only on arm B legs, e.g. "
+                         "MLX_OMARCHY_GATHER_QMM_COOPMAT16=0 for the 5-bit MoE tile")
     args = ap.parse_args()
 
     out = Path(args.out)
@@ -182,7 +185,7 @@ def main():
     order = ["A", "B", "B", "A"]
     for pair in range(1, args.pairs + 1):
         for idx, arm in enumerate(order):
-            env_extra = {} if arm == "A" else {"MLX_OMARCHY_NO_COOPMAT16": "1"}
+            env_extra = {} if arm == "A" else dict([args.arm_b_env.split("=", 1)])
             logits_path = str(out / f"logits_{arm}_{pair}_{idx}.npy")
             trace = pair == 1  # census on the first pair's legs
             row = run_leg(driver, env_extra, args, logits_path, trace)
