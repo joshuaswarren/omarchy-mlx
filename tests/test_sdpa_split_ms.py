@@ -44,6 +44,30 @@ def run_runtime_parity(bench: bool = False, require_verified: bool = False) -> i
     _print_provenance(require_verified=require_verified)
     scale = 1.0 / (128.0 ** 0.5)
 
+    def np_sdpa_ref(q_arr, k_arr, v_arr, mask_arr, sinks_arr):
+        # Independent float64 reference (does not share any Omarchy backend code).
+        q64 = np.asarray(q_arr.astype(mx.float32), dtype=np.float64)
+        k64 = np.asarray(k_arr.astype(mx.float32), dtype=np.float64)
+        v64 = np.asarray(v_arr.astype(mx.float32), dtype=np.float64)
+        hq_n, hkv_n = q64.shape[1], k64.shape[1]
+        rep = hq_n // hkv_n
+        k64 = np.repeat(k64, rep, axis=1)
+        v64 = np.repeat(v64, rep, axis=1)
+        scores = np.einsum("bhqd,bhkd->bhqk", q64, k64) * scale
+        if mask_arr is not None:
+            scores = scores + np.asarray(mask_arr.astype(mx.float32), dtype=np.float64)
+        if sinks_arr is not None:
+            s64 = np.asarray(sinks_arr.astype(mx.float32), dtype=np.float64).reshape(1, hq_n, 1, 1)
+            m = np.maximum(np.max(scores, axis=-1, keepdims=True), s64)
+            ex = np.where(np.isneginf(scores), 0.0, np.exp(scores - m))
+            denom = np.sum(ex, axis=-1, keepdims=True) + np.exp(s64 - m)
+        else:
+            m = np.max(scores, axis=-1, keepdims=True)
+            ex = np.where(np.isneginf(scores), 0.0, np.exp(scores - m))
+            denom = np.sum(ex, axis=-1, keepdims=True)
+        w = np.where(denom > 0.0, ex / np.where(denom > 0.0, denom, 1.0), 0.0)
+        return np.einsum("bhqk,bhkd->bhqd", w, v64)
+
     def check_case(
         hq: int,
         hkv: int,
@@ -90,13 +114,17 @@ def run_runtime_parity(bench: bool = False, require_verified: bool = False) -> i
         assert det_diff == 0.0, f"non-deterministic output diff={det_diff}"
         assert not bool(mx.any(mx.isnan(out1)).item()), "NaN detected in split-ms output!"
 
-        diff = float(mx.max(mx.abs(out1.astype(mx.float32) - ref.astype(mx.float32))).item())
+        diff_online = float(mx.max(mx.abs(out1.astype(mx.float32) - ref.astype(mx.float32))).item())
+        ref64 = np_sdpa_ref(q, k, v, mask, sinks)
+        out64 = np.asarray(out1.astype(mx.float32), dtype=np.float64)
+        diff_f64 = float(np.max(np.abs(out64 - ref64)))
         print(
             f"sdpa_split_ms Hq={hq} Hkv={hkv} K={k_len} mask={use_mask}(bcast={mask_broadcast_h},inf={all_masked_blocks}) "
-            f"sinks={use_sinks}: max_abs={diff:.6g}",
+            f"sinks={use_sinks}: vs_online={diff_online:.6g}, vs_f64={diff_f64:.6g}",
             flush=True,
         )
-        assert diff <= 2e-2, f"parity diff {diff} > 2e-2"
+        assert diff_online <= 1e-4, f"vs_online diff {diff_online} > 1e-4"
+        assert diff_f64 <= 1e-2, f"vs_f64 diff {diff_f64} > 1e-2"
 
     # Inkling-2-Mini shape (Hq=24, Hkv=8, rep=3) + rep=1,2,4,8 + ragged K + -inf chunk
     check_case(24, 8, 129, True, True, seed=10)

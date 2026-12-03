@@ -22979,7 +22979,7 @@ void ScaledDotProductAttention::eval_gpu(
             (k.strides()[1] % 8) == 0 && (k.strides()[2] % 8) == 0 &&
             (ms_params.aux_offset % 4u) == 0u &&
             (v.strides()[1] % 4) == 0 && (v.strides()[2] % 4) == 0 &&
-            decode_caps.max_compute_shared_memory_size >= 10752u &&
+            decode_caps.max_compute_shared_memory_size >= 12288u &&
             encoder.device().compute().binding_limit() >= 5) {
           out.set_data(allocate_omarchy(out.nbytes()));
           const uint32_t nblocks =
