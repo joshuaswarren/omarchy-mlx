@@ -822,6 +822,11 @@
 #include "sdpa_decode_split_ms_p1_r4_bf16_hd128.h"
 #include "sdpa_decode_split_ms_p1_r8_bf16_hd128.h"
 #include "sdpa_decode_split_ms_p2_bf16_hd128.h"
+#include "sdpa_decode_split_q8_ms_p1_r1_bf16_hd128.h"
+#include "sdpa_decode_split_q8_ms_p1_r2_bf16_hd128.h"
+#include "sdpa_decode_split_q8_ms_p1_r3_bf16_hd128.h"
+#include "sdpa_decode_split_q8_ms_p1_r4_bf16_hd128.h"
+#include "sdpa_decode_split_q8_ms_p1_r8_bf16_hd128.h"
 #include "inkling_moe_router_topk_f32.h"
 #include "reduce_row_chunk_f32.h"
 #include "reduce_row_chunk_f16.h"
@@ -2993,6 +2998,16 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {sdpa_decode_split_ms_p1_r8_bf16_hd128, sdpa_decode_split_ms_p1_r8_bf16_hd128_size};
     case ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128:
       return {sdpa_decode_split_ms_p2_bf16_hd128, sdpa_decode_split_ms_p2_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeSplitQ8MsP1R1BF16Hd128:
+      return {sdpa_decode_split_q8_ms_p1_r1_bf16_hd128, sdpa_decode_split_q8_ms_p1_r1_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeSplitQ8MsP1R2BF16Hd128:
+      return {sdpa_decode_split_q8_ms_p1_r2_bf16_hd128, sdpa_decode_split_q8_ms_p1_r2_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeSplitQ8MsP1R3BF16Hd128:
+      return {sdpa_decode_split_q8_ms_p1_r3_bf16_hd128, sdpa_decode_split_q8_ms_p1_r3_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeSplitQ8MsP1R4BF16Hd128:
+      return {sdpa_decode_split_q8_ms_p1_r4_bf16_hd128, sdpa_decode_split_q8_ms_p1_r4_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd128:
+      return {sdpa_decode_split_q8_ms_p1_r8_bf16_hd128, sdpa_decode_split_q8_ms_p1_r8_bf16_hd128_size};
     case ComputeKernel::InklingMoeRouterTopKF32:
       return {inkling_moe_router_topk_f32, inkling_moe_router_topk_f32_size};
     case ComputeKernel::ReduceRowChunkF32:
