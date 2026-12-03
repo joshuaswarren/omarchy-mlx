@@ -1,0 +1,97 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// EXL3 SLC-aware prefill, stage 5a: the cold-expert down epilogue — the port
+// of tf_exl3_slc_cold_down_bf16. Applies the 128-pt Hadamard and the expert
+// sv/bias terms to the cold GEMM's fp32 sums and writes bf16 down rows.
+// cold_work is the meta buffer viewed at the COLD_WORK section (the host
+// binds the same buffer; indices here include the section base).
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer SumsBuf   { float sums_d[]; };
+layout(set = 0, binding = 1, std430) readonly buffer DescBuf   { uint desc_d[]; };  // marshaled TfExl3Expert
+layout(set = 0, binding = 2, std430) readonly buffer CountsBuf { uint counts[]; };
+layout(set = 0, binding = 3, std430) readonly buffer ColdWorkBuf { uint cold_work[]; };
+layout(set = 0, binding = 4, std430) buffer DownBfBuf   { uint16_t down_bf[]; };
+
+layout(push_constant) uniform Args {
+  uint n;          // the down N (hidden)
+  uint exp_stride; // 18
+} pc;
+
+// marshaled TfExl3Expert slots
+const uint EXP_SV = 4u;
+const uint EXP_BIAS = 6u;
+const uint EXP_SV_SIGNS = 15u;
+const uint EXP_HAS_BIAS = 16u;
+
+const uint COLD_MAX_WORK = 1016u;
+
+uint bf16_rne(float f) {
+  uint bits = floatBitsToUint(f);
+  bits += 0x7FFFu + ((bits >> 16u) & 1u);
+  return (bits >> 16u) & 0xFFFFu;
+}
+
+float f16(uint bits) { return unpackHalf2x16(bits & 0xFFFFu).x; }
+
+float scale_at(uint base, uint c, uint signs) {
+  if (signs != 0u) return (((desc_d[base + c / 16u] >> (c % 16u)) & 1u) != 0u) ? -1.0 : 1.0;
+  return f16(uint(desc_d[base + c]));
+}
+
+// The 128-pt Hadamard: two component butterflies + five subgroup-xor stages.
+vec4 hadamard4(vec4 v, uint lane) {
+  v = vec4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+  v = vec4(v.x + v.z, v.y + v.w, v.x - v.z, v.y - v.w);
+  for (uint step = 1u; step <= 16u; step <<= 1) {
+    vec4 p = vec4(subgroupShuffleXor(v.x, step), subgroupShuffleXor(v.y, step),
+                  subgroupShuffleXor(v.z, step), subgroupShuffleXor(v.w, step));
+    v = ((lane & step) != 0u) ? (p - v) : (v + p);
+  }
+  return v;
+}
+
+void main() {
+  const uint sg = gl_LocalInvocationID.x / 32u;
+  const uint lane = gl_LocalInvocationID.x % 32u;
+  const uint tgx = gl_WorkGroupID.x;
+  const uint tgy = gl_WorkGroupID.y;
+
+  const uint entry = cold_work[tgy];
+  const uint expert = entry & 0xFFu;
+  const uint g0 = (entry >> 8) * 128u;
+  const uint count = counts[expert];
+  if (g0 >= count) return;
+  const uint exp_off = cold_work[COLD_MAX_WORK + expert];
+  const uint n0 = tgx * 128u + 4u * lane;
+
+  const uint d = expert * pc.exp_stride;
+  const uint sv_base = desc_d[d + EXP_SV];
+  const uint signs = desc_d[d + EXP_SV_SIGNS];
+  const uint hb = desc_d[d + EXP_HAS_BIAS];
+  const uint bias_base = desc_d[d + EXP_BIAS];
+  vec4 sv_v = vec4(0.0), bias_v = vec4(0.0);
+  for (uint j = 0u; j < 4u; ++j) {
+    sv_v[j] = scale_at(sv_base, n0 + j, signs);
+    if (hb != 0u) bias_v[j] = f16(uint(desc_d[bias_base + n0 + j]));
+  }
+  const uint rem = min(128u, count - g0);
+  for (uint r = sg; r < rem; r += 8u) {
+    const uint col_off = (exp_off + g0 + r) * pc.n + n0;
+    const vec4 v = hadamard4(vec4(sums_d[col_off + 0u], sums_d[col_off + 1u],
+                                  sums_d[col_off + 2u], sums_d[col_off + 3u]), lane);
+    for (uint j = 0u; j < 4u; ++j) {
+      const float o = (hb == 0u)
+          ? (v[j] * 0.08838834764831845) * sv_v[j]
+          : ((v[j] * 0.08838834764831845) * sv_v[j] + bias_v[j]);
+      down_bf[col_off + j] = uint16_t(bf16_rne(o));
+    }
+  }
+}
