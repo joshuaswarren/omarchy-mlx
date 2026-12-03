@@ -529,6 +529,56 @@ def _sum(a, dim=None, keepdim=False, dtype=None, **k):
     out = mx.sum(a, axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim, keepdims=keepdim)
     return _maybe_cast(out, "sum dtype", dtype)
 
+def _amin(a, dim=(), keepdim=False, *a_, **k_):
+    # aten.amin(self, int[] dim=[], keepdim) — multi-dim tuple min; an
+    # empty dim list reduces every dim, and torch tolerates dim 0/-1 on a
+    # 0-d tensor and reduces nothing (same pattern as _sum).
+    a = _mx(a)
+    if a.ndim == 0:
+        return a
+    if dim is None:
+        return mx.min(a, keepdims=keepdim)
+    axis = tuple(dim) if isinstance(dim, (list, tuple)) else dim
+    return mx.min(a, axis=None if axis == () else axis, keepdims=keepdim)
+
+def _amax(a, dim=(), keepdim=False, *a_, **k_):
+    a = _mx(a)
+    if a.ndim == 0:
+        return a
+    if dim is None:
+        return mx.max(a, keepdims=keepdim)
+    axis = tuple(dim) if isinstance(dim, (list, tuple)) else dim
+    return mx.max(a, axis=None if axis == () else axis, keepdims=keepdim)
+
+def _aminmax(a, dim=None, keepdim=False):
+    # aten.aminmax(self, *, int? dim=None, keepdim) — a single optional
+    # dim: None reduces every dim to two scalars, an int reduces that
+    # axis; a 0-d tensor with a dim returns itself twice.
+    a = _mx(a)
+    if a.ndim == 0 and dim is not None:
+        return (a, a)
+    return (mx.min(a, axis=dim, keepdims=keepdim),
+            mx.max(a, axis=dim, keepdims=keepdim))
+
+def _prod(a, dim=None, keepdim=False, dtype=None, **k):
+    # aten.prod(self, dtype) and aten.prod.dim_int(self, dim, keepdim,
+    # dtype) share the opname: dim arrives positionally as an int or is
+    # absent. aten casts the INPUT before reducing, and promotes
+    # integral/bool inputs to int64 when dtype is unset (without it the
+    # product also wraps at 2**31).
+    a = _mx(a)
+    if dtype is not None:
+        a = a.astype(_mx_dtype("prod", dtype))
+    elif mx.issubdtype(a.dtype, mx.integer) or a.dtype == mx.bool_:
+        a = a.astype(mx.int64)
+    if a.ndim == 0:
+        return a
+    axis = tuple(dim) if isinstance(dim, (list, tuple)) else dim
+    out = mx.prod(a, axis=None if axis == () else axis, keepdims=keepdim)
+    # mlx promotes narrow integer products; aten keeps the requested
+    # dtype, so an explicit dtype wraps the result too ([100,2]->-56).
+    return out.astype(a.dtype) if dtype is not None else out
+
 def _sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False):
     kw = {}
     # mlx 0.32's fast binding requires scale explicitly (no default).
@@ -2563,9 +2613,11 @@ def _median_dim(a, dim, keepdim=False):
     tgt = mx.moveaxis(vals, d, -1)
     eq = moved == tgt
     # a NaN median reports the first NaN position (eq is all-False there).
+    # ArgReduce refuses a bool input; cast the masks to int32 (first-max
+    # order is preserved).
     idx = mx.where(mx.isnan(tgt[..., 0]), mx.argmax(
-        mx.isnan(moved), axis=-1),
-                   mx.argmax(eq, axis=-1)).astype(mx.int64)
+        mx.isnan(moved).astype(mx.int32), axis=-1),
+                   mx.argmax(eq.astype(mx.int32), axis=-1)).astype(mx.int64)
     if keepdim:
         idx = mx.expand_dims(idx, d)
         vals = vals
@@ -2581,9 +2633,11 @@ def _nanmedian_dim(a, dim, keepdim=False):
     moved = mx.moveaxis(a, d, -1)
     tgt = mx.moveaxis(vals, d, -1)
     eq = moved == tgt
+    # ArgReduce refuses a bool input; cast the masks to int32 (first-max
+    # order is preserved).
     idx = mx.where(mx.isnan(tgt[..., 0]), mx.argmax(
-        mx.isnan(moved), axis=-1),
-                   mx.argmax(eq, axis=-1)).astype(mx.int64)
+        mx.isnan(moved).astype(mx.int32), axis=-1),
+                   mx.argmax(eq.astype(mx.int32), axis=-1)).astype(mx.int64)
     if keepdim:
         idx = mx.expand_dims(idx, d)
     else:
@@ -5707,17 +5761,10 @@ _FUNC_SPECS = {
     "cummax": lambda a, dim: _cumextreme(a, dim, "max"),
     "cummin": lambda a, dim: _cumextreme(a, dim, "min"),
     "logcumsumexp": lambda a, dim: mx.logcumsumexp(a, axis=dim),
-    "prod": lambda a, dim=None, keepdim=False, dtype=None: _maybe_cast(
-        mx.prod(_mx(a), axis=dim, keepdims=keepdim), "prod dtype", dtype),
-    "amax": lambda a, dim, keepdim=False: mx.max(
-        _mx(a), axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim,
-        keepdims=keepdim),
-    "amin": lambda a, dim, keepdim=False: mx.min(
-        _mx(a), axis=tuple(dim) if isinstance(dim, (list, tuple)) else dim,
-        keepdims=keepdim),
-    "aminmax": lambda a, dim=None, keepdim=False: (
-        mx.min(_mx(a), axis=dim, keepdims=keepdim),
-        mx.max(_mx(a), axis=dim, keepdims=keepdim)),
+    "prod": _prod,
+    "amax": _amax,
+    "amin": _amin,
+    "aminmax": _aminmax,
     "median": lambda a, dim=None, keepdim=False: (
         _median_dim(a, dim, keepdim) if dim is not None else _median(a)),
     "median.dim": lambda a, dim, keepdim=False: _median_dim(a, dim, keepdim),

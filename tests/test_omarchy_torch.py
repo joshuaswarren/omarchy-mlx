@@ -5531,6 +5531,106 @@ class TestHistogramFamily(unittest.TestCase):
         # to_dense / alias_copy are value-identical
         hold("to_dense", xf)
         hold("alias_copy", xf)
+    def test_reduction_variant_edges(self):
+        """Q-64: reduction-variant edge semantics — amin/amax with an
+        empty dim list reduce every dim and tolerate dim 0/-1 on a 0-d
+        tensor; aminmax takes a single optional dim; prod casts the
+        INPUT to dtype before reducing and promotes integral/bool to
+        int64; nanmedian keepdim carries the gathered size-1 axis."""
+        import sys
+        from pathlib import Path
+
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        try:
+            from mlx_provenance import native_provenance, provenance_line
+            prov = native_provenance()
+            print(provenance_line(prov), flush=True)
+            self.assertEqual(prov["verified"], "match",
+                             prov.get("mismatch") or prov.get("note"))
+        except ImportError:
+            self.fail("scripts/mlx_provenance.py missing: parity numbers "
+                      "would have no binary provenance")
+
+        def got(name, *args, **kw):
+            return ATEN_TABLE[name](*args, **kw)
+
+        x = torch.randn(4, 7)
+        m2 = mx.array(x.numpy())
+        # empty dim list reduces every dim; None does too.
+        self.assertTrue(torch.allclose(torch.from_numpy(
+            np.array(got("amin", m2, []))), torch.amin(x, [])))
+        self.assertTrue(torch.allclose(torch.from_numpy(
+            np.array(got("amax", m2, []))), torch.amax(x, [])))
+        self.assertTrue(torch.allclose(torch.from_numpy(
+            np.array(got("amin", m2, None))), torch.amin(x, (0, 1))))
+        # 0-d tensor tolerates dim 0/-1 and reduces nothing.
+        s = mx.array(5.0)
+        self.assertEqual(float(got("amin", s, [0])), 5.0)
+        self.assertEqual(float(got("amax", s, [-1])), 5.0)
+        # negative dims inside the tuple.
+        self.assertTrue(torch.allclose(torch.from_numpy(
+            np.array(got("amin", m2, [-1]))), torch.amin(x, [-1])))
+        # aminmax: scalar reduce, dim reduce, and the 0-d arm.
+        lo, hi = got("aminmax", m2)
+        rl, rh = torch.aminmax(x)
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(lo)), rl))
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(hi)), rh))
+        lo, hi = got("aminmax", m2, 1, True)
+        rl, rh = torch.aminmax(x, dim=1, keepdim=True)
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(lo)), rl))
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(hi)), rh))
+        lo, hi = got("aminmax", s, 0)
+        rl, rh = torch.aminmax(torch.tensor(5.0), dim=0)
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(lo)), rl))
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(hi)), rh))
+        # prod: integral/bool inputs promote to int64; dtype casts the
+        # INPUT before reducing (a float32 cast of int input stays int64
+        # only via the explicit dtype arg).
+        xi = torch.tensor([2, 3, 4], dtype=torch.int32)
+        gi = got("prod", mx.array(xi.numpy()))
+        self.assertEqual(gi.dtype, mx.int64)
+        self.assertEqual(int(np.array(gi)), int(torch.prod(xi)))
+        xb = torch.tensor([True, True])
+        gb = got("prod", mx.array(xb.numpy()))
+        self.assertEqual(gb.dtype, mx.int64)
+        self.assertEqual(int(np.array(gb)), int(torch.prod(xb)))
+        gd = got("prod", mx.array(xi.numpy()), dtype=torch.float32)
+        self.assertEqual(gd.dtype, mx.float32)
+        self.assertTrue(torch.allclose(torch.from_numpy(np.array(gd)),
+                                       torch.prod(xi, dtype=torch.float32)))
+        # explicit narrow dtype wraps the RESULT too: [100,2] -> int8 -56.
+        x8 = torch.tensor([100, 2], dtype=torch.int32)
+        g8 = got("prod", mx.array(x8.numpy()), dtype=torch.int8)
+        self.assertEqual(g8.dtype, mx.int8)
+        self.assertEqual(int(np.array(g8)),
+                         int(torch.prod(x8, dtype=torch.int8)))
+        # prod on a 0-d tensor returns the input.
+        self.assertEqual(float(got("prod", s)), 5.0)
+        # nanmedian keepdim keeps the gathered size-1 axis; all-NaN
+        # slice reports NaN.
+        xn = torch.tensor([[1.0, float("nan"), 3.0],
+                           [float("nan"), float("nan"), float("nan")]])
+        mn = mx.array(xn.numpy())
+        gv, gi = got("nanmedian", mn, 1, True)
+        rv, ri = torch.nanmedian(xn, dim=1, keepdim=True)
+        self.assertTrue(torch.allclose(torch.from_numpy(np.array(gv)),
+                                       rv, equal_nan=True))
+        self.assertEqual(tuple(np.array(gv).shape), tuple(rv.shape))
+        self.assertTrue(torch.equal(torch.from_numpy(np.array(gi)), ri))
+        allnan = mx.array([float("nan"), float("nan")])
+        self.assertTrue(np.isnan(np.array(got("nanmedian", allnan))))
+        self.assertTrue(np.isnan(
+            float(torch.nanmedian(torch.full((2,), float("nan"))))))
+        # the lowerings return mlx arrays: the happy path stays on device.
+        self.assertIsInstance(got("amin", m2, [0]), mx.array)
+        self.assertIsInstance(got("prod", m2), mx.array)
+
 
     def test_grid_sampler_parity(self):
         """PT-AL-au: grid_sampler 2d/3d fwd+bwd across mode/pad/align,
