@@ -15,6 +15,14 @@
 //
 // Grid = (N, Q, 1), local_size_x = 256. With USE_SG32, reduces all 4 states
 // per chunk via subgroupAdd in one barrier instead of 36 shared-memory barriers.
+//
+// Decode split variants (compiled from this file):
+//   -DINKLING_SPLIT_SCORES=1: grid (N, Q, ceil(M/4)); each workgroup computes
+//     up to 4 scaled dot scores over full D and writes them to the scores
+//     scratch bound at binding 3 (output_offset + (t*Q+q)*32 + m).
+//   -DINKLING_SPLIT_MIX=1: grid (N*Q, ceil(D/256)); each workgroup folds the
+//     scores (bound at binding 2 in place of queries) into softmax weights and
+//     evaluates the weighted sum for its 256-element D slice.
 
 #version 460
 #extension GL_EXT_control_flow_attributes : require
@@ -96,6 +104,140 @@ void reduce_and_store(uint tid, float val, uint slot, float scale) {
 #endif
 
 void main() {
+#if defined(INKLING_SPLIT_SCORES)
+  // Split pass 1: m-parallel dot scores. Grid (N, Q, ceil(M/4)).
+  uint t = gl_WorkGroupID.x;
+  uint q = gl_WorkGroupID.y;
+  uint m0 = gl_WorkGroupID.z * 4u;
+  uint tid = gl_LocalInvocationID.x;
+  uint N = params.count;
+  uint Q = params.matrix_m;
+  uint D = params.matrix_n;
+  uint K = params.matrix_k;
+  uint M = K + 1u;
+  if (t >= N || q >= Q || m0 >= M) {
+    return;
+  }
+  uint chunk = min(4u, M - m0);
+  uint q_base = params.aux_offset + q * D;
+  float scale = params.alpha;
+  uint o_base = params.output_offset + (t * Q + q) * 32u;
+  const uint D_CHUNK = 4u;
+  float a0 = 0.0;
+  float a1 = 0.0;
+  float a2 = 0.0;
+  float a3 = 0.0;
+  uint d = tid;
+  for (; d + (D_CHUNK - 1u) * 256u < D; d += D_CHUNK * 256u) {
+    float qv[D_CHUNK];
+    float s0[D_CHUNK];
+    float s1[D_CHUNK];
+    float s2[D_CHUNK];
+    float s3[D_CHUNK];
+    [[unroll]] for (uint i = 0u; i < D_CHUNK; ++i) {
+      uint di = d + i * 256u;
+      qv[i] = queries_data.values[q_base + di];
+      s0[i] = read_state(m0, K, t, N, D, di);
+      s1[i] = (chunk > 1u) ? read_state(m0 + 1u, K, t, N, D, di) : 0.0;
+      s2[i] = (chunk > 2u) ? read_state(m0 + 2u, K, t, N, D, di) : 0.0;
+      s3[i] = (chunk > 3u) ? read_state(m0 + 3u, K, t, N, D, di) : 0.0;
+    }
+    [[unroll]] for (uint i = 0u; i < D_CHUNK; ++i) {
+      a0 = fma(s0[i], qv[i], a0);
+      if (chunk > 1u) a1 = fma(s1[i], qv[i], a1);
+      if (chunk > 2u) a2 = fma(s2[i], qv[i], a2);
+      if (chunk > 3u) a3 = fma(s3[i], qv[i], a3);
+    }
+  }
+  for (; d < D; d += 256u) {
+    float qv = queries_data.values[q_base + d];
+    a0 = fma(read_state(m0, K, t, N, D, d), qv, a0);
+    if (chunk > 1u) a1 = fma(read_state(m0 + 1u, K, t, N, D, d), qv, a1);
+    if (chunk > 2u) a2 = fma(read_state(m0 + 2u, K, t, N, D, d), qv, a2);
+    if (chunk > 3u) a3 = fma(read_state(m0 + 3u, K, t, N, D, d), qv, a3);
+  }
+  uint sg = tid >> 5u;
+  uint lane = tid & 31u;
+  float r0 = subgroupAdd(a0);
+  float r1 = (chunk > 1u) ? subgroupAdd(a1) : 0.0;
+  float r2 = (chunk > 2u) ? subgroupAdd(a2) : 0.0;
+  float r3 = (chunk > 3u) ? subgroupAdd(a3) : 0.0;
+  if (lane == 0u) {
+    s_sg4[0][sg] = r0;
+    if (chunk > 1u) s_sg4[1][sg] = r1;
+    if (chunk > 2u) s_sg4[2][sg] = r2;
+    if (chunk > 3u) s_sg4[3][sg] = r3;
+  }
+  barrier();
+  if (tid < chunk) {
+    float sum = s_sg4[tid][0] + s_sg4[tid][1] + s_sg4[tid][2] + s_sg4[tid][3] +
+                s_sg4[tid][4] + s_sg4[tid][5] + s_sg4[tid][6] + s_sg4[tid][7];
+    output_data.values[o_base + m0 + tid] = sum * scale;
+  }
+  return;
+#elif defined(INKLING_SPLIT_MIX)
+  // Split pass 2+3: D-parallel weighted sum. Grid (N*Q, ceil(D/256)).
+  // Binding 2 carries the scores scratch in place of queries.
+  uint tq = gl_WorkGroupID.x;
+  uint dc = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint N = params.count;
+  uint Q = params.matrix_m;
+  uint D = params.matrix_n;
+  uint K = params.matrix_k;
+  uint M = K + 1u;
+  if (tq >= N * Q) {
+    return;
+  }
+  uint t = tq / Q;
+  uint d0 = dc * 256u;
+  if (d0 >= D) {
+    return;
+  }
+  uint d_end = min(d0 + 256u, D);
+  uint s_base = params.aux_offset + tq * 32u;
+  if (tid == 0u) {
+    float max_v = queries_data.values[s_base];
+    for (uint m = 1u; m < M; ++m) {
+      max_v = max(max_v, queries_data.values[s_base + m]);
+    }
+    float sum_exp = 0.0;
+    for (uint m = 0u; m < M; ++m) {
+      float e = exp(queries_data.values[s_base + m] - max_v);
+      s_w[m] = e;
+      sum_exp += e;
+    }
+    float inv_sum = 1.0 / sum_exp;
+    for (uint m = 0u; m < M; ++m) {
+      s_w[m] *= inv_sum;
+    }
+  }
+  barrier();
+  uint p_base = params.rhs_offset + t * D;
+  uint o_base = params.output_offset + tq * D;
+  float w_partial = s_w[K];
+  const uint M_CHUNK = 4u;
+  for (uint d = d0 + tid; d < d_end; d += 256u) {
+    float acc = w_partial * partial_data.values[p_base + d];
+    uint m = 0u;
+    for (; m + (M_CHUNK - 1u) < K; m += M_CHUNK) {
+      float bv[M_CHUNK];
+      float wv[M_CHUNK];
+      [[unroll]] for (uint i = 0u; i < M_CHUNK; ++i) {
+        bv[i] = blocks_data.values[params.lhs_offset + ((m + i) * N + t) * D + d];
+        wv[i] = s_w[m + i];
+      }
+      [[unroll]] for (uint i = 0u; i < M_CHUNK; ++i) {
+        acc = fma(wv[i], bv[i], acc);
+      }
+    }
+    for (; m < K; ++m) {
+      acc = fma(s_w[m], blocks_data.values[params.lhs_offset + (m * N + t) * D + d], acc);
+    }
+    output_data.values[o_base + d] = acc;
+  }
+  return;
+#else
   uint t = gl_WorkGroupID.x;
   uint q = gl_WorkGroupID.y;
   uint tid = gl_LocalInvocationID.x;
@@ -242,4 +384,5 @@ void main() {
     }
     output_data.values[o_base + d] = acc;
   }
+#endif
 }
