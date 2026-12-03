@@ -26613,9 +26613,9 @@ void InklingRelMask::eval_gpu(
 }
 
 namespace {
-// s_kv (32 x 128 bf16) + four subgroups x (16 x 32 f32 scores + 2 x 16 x 32 bf16 P).
+// s_k + s_v (2 x 32 x 136 bf16) + four subgroups x (16 x 32 f32 scores + 16 x 32 bf16 P).
 constexpr uint32_t kInklingRelAttnSharedBytes =
-    32u * 128u * 2u + 4u * (16u * 32u * 4u + 2u * 16u * 32u * 2u);
+    2u * 32u * 136u * 2u + 4u * (16u * 32u * 4u + 16u * 32u * 2u);
 
 // q, k and v rows are read as uvec4: element offsets and row/head strides must
 // be multiples of 8 and the head dimension contiguous.
