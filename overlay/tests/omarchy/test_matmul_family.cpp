@@ -5586,6 +5586,188 @@ TEST_CASE("q4g32 and q8 affine formats take the word decode and coopmat prefill 
   }
 }
 
+// 4-bit and 8-bit group-128 affine weights (transposed, f16 or bf16) take
+// the coopmat prefill builds at m > 1 (QGROUP=128 in qmm_coopmat.comp: one
+// scale and bias per two 64-wide k chunks) instead of the scalar tile
+// kernel. Every m matches the host reference within the coopmat bound of
+// the format test above, and each m > 1 case pins the kernel id so a gate
+// regression back to the tile kernel fails here. The non-transposed layout
+// is not a coopmat route; it is held to the same host bound so the gate
+// change cannot reroute it.
+TEST_CASE("group-128 affine formats take the coopmat prefill route") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  const bool coopmat =
+      caps.cooperative_matrix_f32_8 && caps.subgroup_size == 32u;
+  const bool f16_coopmat = coopmat &&
+      omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::qmm_prefill_coopmat_shape());
+  using K = omarchy::ComputeKernel;
+
+  auto trace_of = [&](const std::function<void()>& call) {
+    std::fflush(stderr);
+    int saved = ::dup(::fileno(stderr));
+    FILE* cap = std::fopen("/tmp/qmm_g128_cap.log", "w");
+    REQUIRE(cap != nullptr);
+    ::dup2(::fileno(cap), ::fileno(stderr));
+    setenv("MLX_OMARCHY_TRACE_DISPATCH", "1", 1);
+    call();
+    omarchy::get_command_encoder(stream).synchronize();
+    std::fflush(stderr);
+    ::dup2(saved, ::fileno(stderr));
+    ::close(saved);
+    std::fclose(cap);
+    unsetenv("MLX_OMARCHY_TRACE_DISPATCH");
+    std::ifstream in("/tmp/qmm_g128_cap.log");
+    return std::string((std::istreambuf_iterator<char>(in)),
+        std::istreambuf_iterator<char>());
+  };
+  auto dispatched = [](const std::string& text, K kernel) {
+    return text.find("[rtmod] DISPATCH kernel=" +
+               std::to_string(static_cast<uint32_t>(kernel)) + " ") !=
+        std::string::npos;
+  };
+  auto max_diff = [](
+      const std::vector<float>& lhs, const std::vector<float>& rhs) {
+    double result = 0.0;
+    for (size_t i = 0; i < lhs.size(); ++i) {
+      result = std::max(
+          result, std::fabs(static_cast<double>(lhs[i]) - rhs[i]));
+    }
+    return result;
+  };
+  auto max_abs = [](const std::vector<float>& values) {
+    double result = 1.0;
+    for (float v : values) {
+      REQUIRE(std::isfinite(v));
+      result = std::max(result, std::fabs(static_cast<double>(v)));
+    }
+    return result;
+  };
+  // Dequantized [rows, cols] value of a host_affine_quantize result.
+  auto dequant = [](const HostQuantizedWeights& w, int row, int col, int cols,
+                     int group_size, int bits) {
+    const int words_per_row = cols * bits / 32;
+    const int groups = cols / group_size;
+    const int bit_pos = col * bits;
+    const uint32_t code =
+        (w.words[row * words_per_row + bit_pos / 32] >> (bit_pos % 32)) &
+        ((1u << bits) - 1u);
+    return static_cast<double>(code) * w.scales[row * groups + col / group_size] +
+        w.biases[row * groups + col / group_size];
+  };
+
+  struct Format {
+    int bits;
+    std::vector<K> prefill;
+  };
+  const std::vector<Format> formats{
+      {4, {K::QmmPrefillCoopmatF16Q4G128, K::QmmPrefillCoopmatM16F16Q4G128,
+              K::QmmPrefillCoopmatBF16X32Q4G128,
+              K::QmmPrefillCoopmatM16BF16X32Q4G128,
+              K::QmmPrefillCoopmatBF16X32FullNQ4G128,
+              K::QmmPrefillCoopmatM16BF16X32FullNQ4G128,
+              K::QmmPrefillCoopmatBF16X32FullNLdsPadQ4G128}},
+      {8, {K::QmmPrefillCoopmatF16Q8G128, K::QmmPrefillCoopmatM16F16Q8G128,
+              K::QmmPrefillCoopmatBF16X32Q8G128,
+              K::QmmPrefillCoopmatM16BF16X32Q8G128,
+              K::QmmPrefillCoopmatBF16X32FullNQ8G128,
+              K::QmmPrefillCoopmatM16BF16X32FullNQ8G128,
+              K::QmmPrefillCoopmatBF16X32FullNLdsPadQ8G128}},
+  };
+  std::vector<Dtype> dtypes{bfloat16};
+  if (float16_available()) {
+    dtypes.push_back(float16);
+  }
+  // k 384: an odd group count (3) over six 64-wide chunks. n 264 is full-n;
+  // n 100 leaves a partial coopmat column tile. m 300 runs past the 16-row
+  // mapping; m 2 and 8 are the smallest prefill shapes.
+  const std::vector<std::pair<int, int>> kn{{512, 264}, {384, 100}};
+  constexpr int group_size = 128;
+  unsigned seed = 9128u;
+  for (const auto& f : formats) {
+    for (auto dtype : dtypes) {
+      const int mantissa = dtype == float16 ? 10 : 7;
+      for (bool transpose : {true, false}) {
+        for (auto [k, n] : kn) {
+          // The non-transposed layout quantizes along n.
+          if (!transpose) {
+            n = 256;
+          }
+          const int rows = transpose ? n : k;
+          const int cols = transpose ? k : n;
+          std::mt19937 gen(seed++);
+          std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+          std::vector<float> matrix(static_cast<size_t>(rows) * cols);
+          for (auto& v : matrix) v = dist(gen);
+          HostQuantizedWeights host =
+              host_affine_quantize(matrix, rows, cols, group_size, f.bits);
+          host.scales = round_trip(stream, host.scales, dtype);
+          host.biases = round_trip(stream, host.biases, dtype);
+          const int words_per_row = cols * f.bits / 32;
+          const int groups_per_row = cols / group_size;
+          array w_words(host.words.begin(), Shape{rows, words_per_row}, uint32);
+          array scales(host.scales.begin(), Shape{rows, groups_per_row}, dtype);
+          array biases(host.biases.begin(), Shape{rows, groups_per_row}, dtype);
+
+          for (int m : {1, 2, 8, 16, 100, 300}) {
+            INFO("bits=" << f.bits << " dtype=" << dtype
+                 << " transpose=" << transpose << " m=" << m << " n=" << n
+                 << " k=" << k);
+            std::vector<float> x_values(static_cast<size_t>(m) * k);
+            for (auto& v : x_values) v = dist(gen);
+            x_values = round_trip(stream, x_values, dtype);
+            std::vector<float> expected(static_cast<size_t>(m) * n);
+            for (int row = 0; row < m; ++row) {
+              for (int column = 0; column < n; ++column) {
+                double acc = 0.0;
+                for (int inner = 0; inner < k; ++inner) {
+                  const double wv = transpose
+                      ? dequant(host, column, inner, cols, group_size, f.bits)
+                      : dequant(host, inner, column, cols, group_size, f.bits);
+                  acc += static_cast<double>(x_values[row * k + inner]) * wv;
+                }
+                expected[row * n + column] = static_cast<float>(acc);
+              }
+            }
+            array x(x_values.begin(), Shape{m, k}, dtype);
+            std::vector<float> fast;
+            const std::string trace = trace_of([&] {
+              array out = quantized_matmul(x, w_words, scales, biases,
+                  transpose, group_size, f.bits, "affine", stream);
+              const auto error = evaluation_error(out);
+              REQUIRE_MESSAGE(error.empty(), error);
+              REQUIRE_EQ(out.shape(), Shape{m, n});
+              fast = readback_f32(stream, out);
+            });
+            bool hit = false;
+            for (K kernel : f.prefill) {
+              hit = hit || dispatched(trace, kernel);
+            }
+            if (transpose && m > 1 && (dtype == float16 ? f16_coopmat : coopmat)) {
+              CHECK(hit);
+            } else {
+              CHECK_FALSE(hit);
+            }
+            const double magnitude =
+                std::max(max_abs(fast), max_abs(expected)) * 2.0;
+            const double host_bound =
+                (3.0 * k + 1.0) * magnitude * std::ldexp(1.0, -23) +
+                magnitude * std::ldexp(1.0, -(mantissa + 1));
+            INFO("host_diff=" << max_diff(fast, expected)
+                 << " bound=" << host_bound);
+            CHECK(max_diff(fast, expected) <= host_bound);
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST_CASE("qmm tile covers the large-prefill arithmetic path") {
   if (!compute_available() || !float16_available()) {
     return;

@@ -771,6 +771,16 @@ and coopmat prefill routes" (`omarchy_matmul_family_tests`). It checks
 the host bound at m = 1, 16 and 100 and pins the kernel ids. Receipt:
 `receipts/2026-10-13-qmm-formats/README.md`.
 
+Group 128 joined the same prefill route on 2026-12-03 for 4-bit and 8-bit
+weights: `QmmPrefillCoopmat*{Q4G128,Q8G128}` (`QGROUP=128`, one scale and
+bias read per two 64-wide k chunks; nothing else in the build differs).
+Before, a transposed group-128 `QuantizedMatmul` with `m > 1` fell to the
+scalar tile kernel at about 1/13 the speed of group 64. Decode (`m == 1`)
+is unchanged. Regression coverage: "group-128 affine formats take the
+coopmat prefill route" (`omarchy_matmul_family_tests`): host bound at
+m = 1, 2, 8, 16, 100 and 300, both layouts, f16 and bf16, kernel ids
+pinned for transposed `m > 1`.
+
 Settled-boot parity on T8103 at the v0.7.21 ledger cells (2026-10-03):
 pf512 prefill 419.4 tok/s = 0.916x of same-machine macOS (457.6) and
 pf1024 420.9 = 0.918x (458.7), short-prompt TTFT 0.1307 s = 1.046x

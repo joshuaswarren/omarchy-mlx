@@ -748,6 +748,20 @@
 #include "qmm_coopmat_x32_fn_q8g32.h"
 #include "qmm_coopmat_m16_x32_fn_q8g32.h"
 #include "qmm_coopmat_x32_fn_g4_pad_q8g32.h"
+#include "qmm_coopmat_f16_q4g128.h"
+#include "qmm_coopmat_m16_f16_q4g128.h"
+#include "qmm_coopmat_x32_q4g128.h"
+#include "qmm_coopmat_m16_x32_q4g128.h"
+#include "qmm_coopmat_x32_fn_q4g128.h"
+#include "qmm_coopmat_m16_x32_fn_q4g128.h"
+#include "qmm_coopmat_x32_fn_g4_pad_q4g128.h"
+#include "qmm_coopmat_f16_q8g128.h"
+#include "qmm_coopmat_m16_f16_q8g128.h"
+#include "qmm_coopmat_x32_q8g128.h"
+#include "qmm_coopmat_m16_x32_q8g128.h"
+#include "qmm_coopmat_x32_fn_q8g128.h"
+#include "qmm_coopmat_m16_x32_fn_q8g128.h"
+#include "qmm_coopmat_x32_fn_g4_pad_q8g128.h"
 #include "qmm_vec_word_subgroup_f16_q4g32.h"
 #include "qmm_vec_word_subgroup_bf16_q4g32.h"
 #include "qmm_vec_word_subgroup_f16_q8g64.h"
@@ -2861,6 +2875,34 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_coopmat_m16_x32_fn_q8g32, qmm_coopmat_m16_x32_fn_q8g32_size};
     case ComputeKernel::QmmPrefillCoopmatBF16X32FullNLdsPadQ8G32:
       return {qmm_coopmat_x32_fn_g4_pad_q8g32, qmm_coopmat_x32_fn_g4_pad_q8g32_size};
+    case ComputeKernel::QmmPrefillCoopmatF16Q4G128:
+      return {qmm_coopmat_f16_q4g128, qmm_coopmat_f16_q4g128_size};
+    case ComputeKernel::QmmPrefillCoopmatM16F16Q4G128:
+      return {qmm_coopmat_m16_f16_q4g128, qmm_coopmat_m16_f16_q4g128_size};
+    case ComputeKernel::QmmPrefillCoopmatBF16X32Q4G128:
+      return {qmm_coopmat_x32_q4g128, qmm_coopmat_x32_q4g128_size};
+    case ComputeKernel::QmmPrefillCoopmatM16BF16X32Q4G128:
+      return {qmm_coopmat_m16_x32_q4g128, qmm_coopmat_m16_x32_q4g128_size};
+    case ComputeKernel::QmmPrefillCoopmatBF16X32FullNQ4G128:
+      return {qmm_coopmat_x32_fn_q4g128, qmm_coopmat_x32_fn_q4g128_size};
+    case ComputeKernel::QmmPrefillCoopmatM16BF16X32FullNQ4G128:
+      return {qmm_coopmat_m16_x32_fn_q4g128, qmm_coopmat_m16_x32_fn_q4g128_size};
+    case ComputeKernel::QmmPrefillCoopmatBF16X32FullNLdsPadQ4G128:
+      return {qmm_coopmat_x32_fn_g4_pad_q4g128, qmm_coopmat_x32_fn_g4_pad_q4g128_size};
+    case ComputeKernel::QmmPrefillCoopmatF16Q8G128:
+      return {qmm_coopmat_f16_q8g128, qmm_coopmat_f16_q8g128_size};
+    case ComputeKernel::QmmPrefillCoopmatM16F16Q8G128:
+      return {qmm_coopmat_m16_f16_q8g128, qmm_coopmat_m16_f16_q8g128_size};
+    case ComputeKernel::QmmPrefillCoopmatBF16X32Q8G128:
+      return {qmm_coopmat_x32_q8g128, qmm_coopmat_x32_q8g128_size};
+    case ComputeKernel::QmmPrefillCoopmatM16BF16X32Q8G128:
+      return {qmm_coopmat_m16_x32_q8g128, qmm_coopmat_m16_x32_q8g128_size};
+    case ComputeKernel::QmmPrefillCoopmatBF16X32FullNQ8G128:
+      return {qmm_coopmat_x32_fn_q8g128, qmm_coopmat_x32_fn_q8g128_size};
+    case ComputeKernel::QmmPrefillCoopmatM16BF16X32FullNQ8G128:
+      return {qmm_coopmat_m16_x32_fn_q8g128, qmm_coopmat_m16_x32_fn_q8g128_size};
+    case ComputeKernel::QmmPrefillCoopmatBF16X32FullNLdsPadQ8G128:
+      return {qmm_coopmat_x32_fn_g4_pad_q8g128, qmm_coopmat_x32_fn_g4_pad_q8g128_size};
     case ComputeKernel::QmmVecWordSubgroupF16Q4G32:
       return {qmm_vec_word_subgroup_f16_q4g32, qmm_vec_word_subgroup_f16_q4g32_size};
     case ComputeKernel::QmmVecWordSubgroupBF16Q4G32:

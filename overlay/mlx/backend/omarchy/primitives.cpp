@@ -10058,8 +10058,25 @@ omarchy::ComputeKernel qmm_coopmat_format_kernel(
       K::QmmPrefillCoopmatBF16X32FullNQ8G32,
       K::QmmPrefillCoopmatM16BF16X32FullNQ8G32,
       K::QmmPrefillCoopmatBF16X32FullNLdsPadQ8G32};
-  const K* table =
-      bits == 8 ? (group_size == 32 ? q8g32 : q8g64) : q4g32;
+  static constexpr K q4g128[] = {
+      K::QmmPrefillCoopmatF16Q4G128,
+      K::QmmPrefillCoopmatM16F16Q4G128,
+      K::QmmPrefillCoopmatBF16X32Q4G128,
+      K::QmmPrefillCoopmatM16BF16X32Q4G128,
+      K::QmmPrefillCoopmatBF16X32FullNQ4G128,
+      K::QmmPrefillCoopmatM16BF16X32FullNQ4G128,
+      K::QmmPrefillCoopmatBF16X32FullNLdsPadQ4G128};
+  static constexpr K q8g128[] = {
+      K::QmmPrefillCoopmatF16Q8G128,
+      K::QmmPrefillCoopmatM16F16Q8G128,
+      K::QmmPrefillCoopmatBF16X32Q8G128,
+      K::QmmPrefillCoopmatM16BF16X32Q8G128,
+      K::QmmPrefillCoopmatBF16X32FullNQ8G128,
+      K::QmmPrefillCoopmatM16BF16X32FullNQ8G128,
+      K::QmmPrefillCoopmatBF16X32FullNLdsPadQ8G128};
+  const K* table = bits == 8
+      ? (group_size == 32 ? q8g32 : group_size == 128 ? q8g128 : q8g64)
+      : (group_size == 128 ? q4g128 : q4g32);
   return table[static_cast<int>(route)];
 }
 
@@ -10671,13 +10688,13 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   const char* q4_word_env = omarchy::env_str("MLX_OMARCHY_QMM_VEC_Q4_WORD");
   bool q4_g64_transpose = transpose_ && bits_ == 4 && group_size_ == 64;
   // Coopmat prefill formats: the shipped 4-bit group 64, plus 4-bit
-  // group 32 and 8-bit groups 64 and 32 on the default routes
-  // (qmm_coopmat_format_kernel). The shader walks k in 64-wide chunks,
-  // so the group-32 formats need k % 64 == 0 (group 64 implies it).
+  // groups 32 and 128 and 8-bit groups 64, 32 and 128 on the default
+  // routes (qmm_coopmat_format_kernel). The shader walks k in 64-wide
+  // chunks, so the group-32 formats need k % 64 == 0 (groups 64 and 128
+  // imply it).
   bool coopmat_format = q4_g64_transpose ||
-      (transpose_ &&
-       ((bits_ == 4 && group_size_ == 32) ||
-        (bits_ == 8 && (group_size_ == 64 || group_size_ == 32))) &&
+      (transpose_ && (bits_ == 4 || bits_ == 8) &&
+       (group_size_ == 32 || group_size_ == 64 || group_size_ == 128) &&
        x.shape(-1) % 64 == 0);
   bool use_q4_word =
       (q4_word_env == nullptr || std::strcmp(q4_word_env, "1") == 0) &&
