@@ -1817,6 +1817,11 @@ enum class ComputeKernel : uint16_t {
   // shaders/gather_qmm_tile_fp_coopmat16_f16.comp, 12.5 KiB shmem). Appended
   // before Count so earlier ComputeKernel ids stay stable.
   GatherQmmTileFpCoopmat16F16,
+  // Direct-bound 16x16x16 float16 cooperative-matrix tiled sorted-expert affine
+  // GatherQmm prefill (q4/q8 g32/64/128, ragged N, 12.5 KiB shmem,
+  // shaders/gather_qmm_tile_affine_coopmat16_f16.comp). Appended before Count so
+  // earlier ComputeKernel ids stay stable.
+  GatherQmmTileAffineCoopmat16F16,
   Count,
 };
 
