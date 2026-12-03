@@ -2953,11 +2953,39 @@ TEST_CASE("gather qmm gathers experts with scales and biases") {
   }
 }
 
+namespace {
+
+// Saves and restores one environment variable so a test can pin an
+// unset state without leaking it (pattern: EnvGuard in test_runtime.cpp).
+struct EnvGuard {
+  const char* name;
+  bool had_value = false;
+  std::string value;
+  explicit EnvGuard(const char* n) : name(n) {
+    if (const char* current = std::getenv(name)) {
+      had_value = true;
+      value = current;
+    }
+  }
+  ~EnvGuard() {
+    if (had_value) {
+      setenv(name, value.c_str(), 1);
+    } else {
+      unsetenv(name);
+    }
+  }
+};
+
+}  // namespace
+
 TEST_CASE("gather qmm subgroup kernel matches scalar at decode shapes") {
   if (!compute_available()) {
     return;
   }
   Stream stream = gpu_stream();
+  // The bf16 arms would take the default word-per-lane route; this case pins the element kernels.
+  EnvGuard word_route("MLX_OMARCHY_GATHER_QMM_WORD");
+  setenv("MLX_OMARCHY_GATHER_QMM_WORD", "0", 1);
   std::mt19937 gen(131);
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
   std::uniform_int_distribution<uint32_t> index_w(0, 2);
@@ -3272,31 +3300,6 @@ TEST_CASE("gather qmm 2-bit bf16 decode: the default route and the scalar kernel
     CHECK(gap <= 8e-3 * ref_max);
   }
 }
-
-namespace {
-
-// Saves and restores one environment variable so a test can pin an
-// unset state without leaking it (pattern: EnvGuard in test_runtime.cpp).
-struct EnvGuard {
-  const char* name;
-  bool had_value = false;
-  std::string value;
-  explicit EnvGuard(const char* n) : name(n) {
-    if (const char* current = std::getenv(name)) {
-      had_value = true;
-      value = current;
-    }
-  }
-  ~EnvGuard() {
-    if (had_value) {
-      setenv(name, value.c_str(), 1);
-    } else {
-      unsetenv(name);
-    }
-  }
-};
-
-}  // namespace
 
 TEST_CASE("gather qmm 3-bit f16 decode: the direct subgroup kernel matches the scalar kernel and the host reference") {
   if (!compute_available()) {
@@ -9397,16 +9400,7 @@ TEST_CASE("6-bit affine decode matches a host reference at 1 to 17 rows") {
   }
 }
 
-struct GatherQmmWordGate {
-  GatherQmmWordGate() {
-    setenv("MLX_OMARCHY_GATHER_QMM_WORD", "1", 1);
-  }
-  ~GatherQmmWordGate() {
-    unsetenv("MLX_OMARCHY_GATHER_QMM_WORD");
-  }
-};
-
-// The route is opt-in (MLX_OMARCHY_GATHER_QMM_WORD=1). Then bf16 4-bit group-64 transposed
+// The route is on by default (MLX_OMARCHY_GATHER_QMM_WORD=0 turns it off). Then bf16 4-bit group-64 transposed
 // gather_qmm at one row per index (the decode shape) takes the word-per-lane kernel on a
 // 32-lane subgroup device. Each selected expert's output equals
 // quantized_matmul on that expert's slice bit for bit there. K 640 and K 1024 with N 12 take the
@@ -9419,7 +9413,8 @@ TEST_CASE("gather_qmm bf16 4-bit decode equals quantized_matmul per selected exp
     return;
   }
   Stream stream = gpu_stream();
-  GatherQmmWordGate word_route_on;
+  EnvGuard word_route("MLX_OMARCHY_GATHER_QMM_WORD");
+  unsetenv("MLX_OMARCHY_GATHER_QMM_WORD");
   const auto& caps = omarchy::device(0).capabilities();
   const bool subgroup_ready = caps.subgroup_size == 32u &&
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
@@ -9538,6 +9533,14 @@ TEST_CASE("gather_qmm bf16 4-bit decode equals quantized_matmul per selected exp
       for (size_t i = 0; i < viewed.size(); ++i) {
         CHECK(std::fabs(static_cast<double>(viewed[i]) - aligned[i]) <= 0.02 * max_abs + 0.05);
       }
+      setenv("MLX_OMARCHY_GATHER_QMM_WORD", "0", 1);
+      array off_out = gather_qmm(
+          x_aligned, w, scales, biases, lhs0, rhs_v, true, 64, 4, "affine", std::nullopt, false, stream);
+      off_out.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      CHECK_NE(omarchy::trace::counters().last_dispatched_kernel.load(),
+               static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmWordBF16));
+      unsetenv("MLX_OMARCHY_GATHER_QMM_WORD");
     }
   }
 }
