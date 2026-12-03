@@ -344,8 +344,12 @@ inline constexpr size_t kBatchByteBudgetDivisor = 16;
 // owes a deferred signal first). On the M6 (G18G), where each vkQueueSubmit
 // costs driver helper work, the eval-boundary commits were ~4 submissions
 // per decode token; deferral leaves the per-token host read as the single
-// commit point. Default on for G18G; MLX_OMARCHY_DEFER_COMMIT=1 enables it
-// elsewhere and =0 disables it everywhere.
+// commit point. On the M5 family (G17C/G17S/G17D) the eval-boundary
+// submits were measured neutral on 2B decode (0.999x median, ids
+// identical, omarchy-mlx#1615): the 100000 batch-work row already keeps
+// a decode token inside one submit, so the default stays opt-in there —
+// MLX_OMARCHY_DEFER_COMMIT=1 enables it on any part, =0 disables it
+// everywhere.
 inline std::atomic<long long>& defer_commits_test_override() {
   static std::atomic<long long> value{-1};
   return value;
