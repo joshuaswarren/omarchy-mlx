@@ -445,6 +445,16 @@ omarchy_shader(qmm_vec_word_subgroup_bf16_q8g32 shaders/qmm_vec.comp -DUSE_BF16=
 omarchy_shader(qmm_vec_word_subgroup_bf16_q8g128 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQBITS=8 -DQGROUP=128 -DQMM_W2=1)
 omarchy_shader(qmm_vec_word_subgroup_bf16_q8g64_r2s16w2 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=16 -DQBITS=8 -DQGROUP=64 -DQMM_W2=1)
 omarchy_shader(qmm_vec_word_subgroup_bf16_q8g32_r2s16w2 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=16 -DQBITS=8 -DQGROUP=32 -DQMM_W2=1)
+# Single-row word-decode columns for 2/3-bit affine weights
+# (QMM_VEC_Q2_WORD / QMM_VEC_Q3_WORD): a word pair (q2) or triple (q3)
+# per 32-element lane step replaces the scalar path's per-element word
+# reads and byte extracts.
+omarchy_shader(qmm_vec_q2_word_subgroup_f32 shaders/qmm_vec.comp -DUSE_SUBGROUP=1 -DQMM_VEC_Q2_WORD=1)
+omarchy_shader(qmm_vec_q2_word_subgroup_f16 shaders/qmm_vec.comp -DUSE_FP16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q2_WORD=1)
+omarchy_shader(qmm_vec_q2_word_subgroup_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q2_WORD=1)
+omarchy_shader(qmm_vec_q3_word_subgroup_f32 shaders/qmm_vec.comp -DUSE_SUBGROUP=1 -DQMM_VEC_Q3_WORD=1)
+omarchy_shader(qmm_vec_q3_word_subgroup_f16 shaders/qmm_vec.comp -DUSE_FP16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q3_WORD=1)
+omarchy_shader(qmm_vec_q3_word_subgroup_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q3_WORD=1)
 # DecodeFusion: the same Q4 word chain against up to three weights per
 # dispatch with an optional fused Add epilogue (QMM_VEC_MULTI).
 omarchy_shader(qmm_vec_q4_multi_f32 shaders/qmm_vec.comp -DQMM_VEC_Q4_WORD=1 -DQMM_VEC_MULTI=1)

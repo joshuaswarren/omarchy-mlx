@@ -9852,6 +9852,15 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       ((bits_ == 4 && (group_size_ == 32 || group_size_ == 128)) ||
        (bits_ == 8 &&
         (group_size_ == 64 || group_size_ == 32 || group_size_ == 128)));
+  // Transposed 2/3-bit affine GEMVs take their own word-decode columns
+  // (QMM_VEC_Q2_WORD / QMM_VEC_Q3_WORD): a lane step reads a word pair
+  // (q2) or triple (q3) once per 32 elements instead of re-reading each
+  // word per element (q2) or doing three byte extracts per element
+  // (q3). The f16/bf16 builds read x through the same packed uvec4 view.
+  bool use_q23_word =
+      (q4_word_env == nullptr || std::strcmp(q4_word_env, "1") == 0) &&
+      transpose_ && (bits_ == 2 || bits_ == 3) &&
+      (group_size_ == 32 || group_size_ == 64 || group_size_ == 128);
   // Prefill coopmat eligibility, resolved before operand normalization so
   // a row-contiguous x view at an odd f16-element offset is materialized
   // into an aligned buffer instead of silently rerouting to the tile
@@ -9996,7 +10005,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // rare row-contiguous view whose element offset is not 16-byte aligned;
   // the coopmat word-pair reader extends the same rule to a 2-byte
   // alignment (an even f16 element offset).
-  bool packed_q4_x = (use_q4_word || use_word_format) &&
+  bool packed_q4_x =
+      (use_q4_word || use_word_format || use_q23_word) &&
       (out.dtype() == float16 || out.dtype() == bfloat16) &&
       (x.ndim() < 2 || x.shape(-2) == 1 || small_t_candidate);
   // 6-bit streaming decode (shaders/qmm_vec6.comp): transposed f16 or bf16
@@ -10337,6 +10347,41 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             1u);
         return;
       }
+    }
+    // Transposed 2/3-bit decode GEMV: word-decode columns read a weight
+    // word pair (q2) or triple (q3) once per 32-element lane step in
+    // place of the generic path's per-element word reads (q2) and
+    // three-byte extracts (q3). 32-element steps require matrix_k a
+    // multiple of 32 (and of group_size so groups tile whole octs); the
+    // f16/bf16 builds read x through the packed uvec4 view, so the
+    // single-row x must sit 16-byte aligned - packed_q4_x materializes
+    // the rare unaligned view before this point. Shares the
+    // MLX_OMARCHY_QMM_VEC_Q4_WORD=0 off-switch via use_q23_word.
+    if (use_q23_word && subgroup_ready &&
+        params.matrix_k % 32u == 0u &&
+        params.matrix_k % group_size_ == 0u &&
+        (out.dtype() == float32 || (params.lhs_offset & 7u) == 0u) &&
+        n_groups_qmm_vec <= omarchy::kMaxComputeGroupCountX) {
+      omarchy::ComputeKernel w23_kernel = bits_ == 2
+          ? select_float_kernel(
+                out.dtype(),
+                omarchy::ComputeKernel::QmmVecQ2WordSubgroupF32,
+                omarchy::ComputeKernel::QmmVecQ2WordSubgroupF16,
+                omarchy::ComputeKernel::QmmVecQ2WordSubgroupBF16)
+          : select_float_kernel(
+                out.dtype(),
+                omarchy::ComputeKernel::QmmVecQ3WordSubgroupF32,
+                omarchy::ComputeKernel::QmmVecQ3WordSubgroupF16,
+                omarchy::ComputeKernel::QmmVecQ3WordSubgroupBF16);
+      if (omarchy::env_str("MLX_OMARCHY_TRACE_QMM_VEC")) {
+        std::fprintf(
+            stderr,
+            "[qmm_vec] %s dispatched\n",
+            bits_ == 2 ? "QmmVecQ2WordSubgroup" : "QmmVecQ3WordSubgroup");
+      }
+      encoder.dispatch_compute(
+          w23_kernel, bindings, params, n_groups_qmm_vec, 1u, 1u);
+      return;
     }
     // Eligibility was computed before dense normalization because the packed
     // f16 input view also requires a 16-byte-aligned x row.
