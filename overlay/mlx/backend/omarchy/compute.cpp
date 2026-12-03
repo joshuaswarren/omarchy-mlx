@@ -829,6 +829,7 @@
 #include "qmm_vec6_c4r1_bf16.h"
 #include "qmm_vec6_c1r8_bf16.h"
 #include "gather_qmm_word_bf16.h"
+#include "gather_qmm_word_f16.h"
 #include "gather_qmm_word2_bf16.h"
 #include "gather_qmm_word_q3_bf16.h"
 #include "gather_qmm_word_q3_f16.h"
@@ -2995,6 +2996,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {reduce_row_bf16, reduce_row_bf16_size};
     case ComputeKernel::GatherQmmWordBF16:
       return {gather_qmm_word_bf16, gather_qmm_word_bf16_size};
+    case ComputeKernel::GatherQmmWordF16:
+      return {gather_qmm_word_f16, gather_qmm_word_f16_size};
     case ComputeKernel::ArgReduceChunkF32:
       return {argreduce_chunk_f32, argreduce_chunk_f32_size};
     case ComputeKernel::ArgReduceChunkF16:
@@ -3492,6 +3495,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // MoE word-per-lane gather kernels (gather_qmm_word.comp,
     // gather_qmm_fp_word.comp): 32-lane subgroups, 128-lane workgroup.
     case ComputeKernel::GatherQmmWordBF16:
+    case ComputeKernel::GatherQmmWordF16:
     case ComputeKernel::GatherQmmWord2BF16:
     case ComputeKernel::GatherQmmWordQ3BF16:
     case ComputeKernel::GatherQmmWordQ3F16:
