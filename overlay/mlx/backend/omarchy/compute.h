@@ -1761,6 +1761,14 @@ enum class ComputeKernel : uint16_t {
   GatherQmmWordQ3F16,
   GatherQmmWordQ5BF16,
   GatherQmmWordQ5F16,
+  // Channel-parallel split variants of the Inkling-2 conv+residual kernels plus
+  // the shared normalize-apply pass
+  // (shaders/inkling_post_attn_conv_norm.comp, inkling_post_mlp_conv_res.comp
+  // with -DUSE_SPLIT=1; inkling_norm_apply_f32.comp). Appended before Count so
+  // earlier ComputeKernel ids stay stable.
+  InklingPostAttnConvNormSplitSg32BF16,
+  InklingPostMlpConvResSplitSg32BF16,
+  InklingNormApplyF32,
   Count,
 };
 

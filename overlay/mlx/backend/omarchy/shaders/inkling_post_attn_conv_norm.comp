@@ -16,6 +16,9 @@ layout(set = 0, binding = 3, std430) readonly buffer ResBuf { uint16_t values[];
 layout(set = 0, binding = 4, std430) writeonly buffer OutResBuf { float values[]; } ores_data;
 layout(set = 0, binding = 5, std430) writeonly buffer OutNormBuf { float values[]; } onorm_data;
 layout(set = 0, binding = 6, std430) writeonly buffer NewStateBuf { uint16_t values[]; } nst_data;
+#ifdef USE_SPLIT
+layout(set = 0, binding = 7, std430) writeonly buffer PartBuf { float values[]; } part_data;
+#endif
 
 layout(push_constant) uniform Params {
   uint count; uint operation; uint lhs_size; uint rhs_size;
@@ -27,7 +30,9 @@ layout(push_constant) uniform Params {
 } params;
 
 #define S_VALS_CAP 3072u
+#ifndef USE_SPLIT
 shared float s_vals[S_VALS_CAP];
+#endif
 #ifdef USE_SG32
 shared float s_sg[8];
 #else
@@ -59,6 +64,61 @@ float compute_r(uint b, uint l, uint L, uint Km1, uint K, uint C, uint c,
   return add_res ? (bf16_load(bres_data.values[br_b + c]) + h_bf16) : h_bf16;
 }
 
+#ifdef USE_SPLIT
+void main() {
+  uint b = gl_WorkGroupID.x;
+  uint l = gl_WorkGroupID.y;
+  uint cid = gl_WorkGroupID.z;
+  uint tid = gl_LocalInvocationID.x;
+  uint C = params.matrix_n;
+  uint K = params.matrix_k;
+  uint Km1 = K - 1u;
+  uint L = max(params.dims, 1u);
+  if (b >= params.count || l >= L) return;
+
+  uint chunk = params.in_strides[0];
+  uint nch = params.in_strides[1];
+  uint c0 = cid * chunk;
+  if (c0 >= C) return;
+  uint c1 = min(c0 + chunk, C);
+  bool add_res = (params.flags & 1u) != 0u;
+  float sum_sq = 0.0;
+  uint bl = b * L + l;
+  uint x_b = params.rhs_offset + bl * C;
+  uint br_b = params.shape[0] + bl * C;
+  uint or_b = params.output_offset + bl * C;
+  uint nst_b = params.aux_size + b * Km1 * C;
+
+  for (uint c = c0 + tid; c < c1; c += 256u) {
+    float r = compute_r(b, l, L, Km1, K, C, c, x_b, br_b, add_res);
+    if (l + 1u == L) {
+      for (uint k = 0u; k < Km1; ++k) {
+        nst_data.values[nst_b + k * C + c] = read_win(b, L, Km1, C, L + k, c);
+      }
+    }
+    ores_data.values[or_b + c] = r;
+    onorm_data.values[params.shape[1] + bl * C + c] = r;
+    sum_sq = fma(r, r, sum_sq);
+  }
+#ifdef USE_SG32
+  float sg_s = subgroupAdd(sum_sq);
+  if ((tid & 31u) == 0u) s_sg[tid >> 5u] = sg_s;
+  barrier();
+  float total_sq = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3] + s_sg[4] + s_sg[5] + s_sg[6] + s_sg[7];
+#else
+  s_red[tid] = sum_sq;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) s_red[tid] += s_red[tid + stride];
+    barrier();
+  }
+  float total_sq = s_red[0];
+#endif
+  if (tid == 0u) {
+    part_data.values[params.out_strides[0] + bl * nch + cid] = total_sq;
+  }
+}
+#else
 void main() {
   uint b = gl_WorkGroupID.x;
   uint l = gl_WorkGroupID.y;
@@ -118,3 +178,4 @@ void main() {
     }
   }
 }
+#endif
