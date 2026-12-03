@@ -9510,8 +9510,18 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     std::optional<array> x_temp;
     std::optional<array> w_temp;
     std::optional<array> scales_temp;
+    // The mxfp4 word kernel reads f16/bf16 x as uvec4: the view must
+    // start 16-byte aligned (8 halves). Misaligned views are copied to
+    // a dense buffer; if the word route never engages the copy is a
+    // harmless one-off, same convention as packed_q4_x.
+    const bool fp4_word_x =
+        (out.dtype() == float16 || out.dtype() == bfloat16) &&
+        bits_ == 4 && group_size_ == 32 && transpose_;
     const array& x_d = ensure_dense(
-        x, x.flags().row_contiguous, x_temp, fp_encoder, stream());
+        x,
+        x.flags().row_contiguous &&
+            (!fp4_word_x || x.offset() % (8 * x.itemsize()) == 0),
+        x_temp, fp_encoder, stream());
     const array& w_d = ensure_dense(
         w, w.flags().row_contiguous, w_temp, fp_encoder, stream());
     const array& scales_d = ensure_dense(
