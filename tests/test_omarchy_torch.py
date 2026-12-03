@@ -6414,27 +6414,6 @@ class TestBatchNormGroupNormFamily(unittest.TestCase):
         J/Y/I/K (+ scaled K), Chebyshev t/u/v/w + shifted variants,
         Hermite h/he, Laguerre, Legendre, spherical j0 — parity vs the
         aten special_* spellings, including the x<=0 Y/K domains."""
-
-
-class TestInternalAliasFamily(unittest.TestCase):
-    """PT-AL-ar: internal aliases, metadata, asserts and internal compute
-    spellings — dim/stride/sym_*/is_* metadata, __and__-style dunders,
-    _unsafe_index*/_reshape_* aliases, _linalg_* aux-output spellings,
-    _fft_ internals, _fused_rms_norm(+backward), _prelu_kernel(+backward),
-    _int_mm, _foreach_mm, _masked_scale, _standard_gamma, _histogramdd_*
-    and _segment_reduce_backward."""
-
-    @classmethod
-    def setUpClass(cls):
-        try:
-            import mlx  # noqa: F401
-            import numpy  # noqa: F401
-            import torch  # noqa: F401
-        except ImportError as exc:
-            raise unittest.SkipTest(f"mlx/torch unavailable: {exc}")
-        import mlx.omarchy_torch  # noqa: F401  (registers ATEN_TABLE)
-
-    def test_metadata_and_sym(self):
         import mlx.core as mx
         import numpy as np
         import torch
@@ -6504,6 +6483,32 @@ class TestInternalAliasFamily(unittest.TestCase):
         g = got("special_legendre_polynomial_p", xx, nn)
         r = ref("special_legendre_polynomial_p", xx, nn)
         self.assertTrue(torch.allclose(g, r, atol=1e-4))
+
+
+class TestInternalAliasFamily(unittest.TestCase):
+    """PT-AL-ar: internal aliases, metadata, asserts and internal compute
+    spellings — dim/stride/sym_*/is_* metadata, __and__-style dunders,
+    _unsafe_index*/_reshape_* aliases, _linalg_* aux-output spellings,
+    _fft_ internals, _fused_rms_norm(+backward), _prelu_kernel(+backward),
+    _int_mm, _foreach_mm, _masked_scale, _standard_gamma, _histogramdd_*
+    and _segment_reduce_backward."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import mlx  # noqa: F401
+            import numpy  # noqa: F401
+            import torch  # noqa: F401
+        except ImportError as exc:
+            raise unittest.SkipTest(f"mlx/torch unavailable: {exc}")
+        import mlx.omarchy_torch  # noqa: F401  (registers ATEN_TABLE)
+
+    def test_metadata_and_sym(self):
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
         a = torch.ops.aten
         x = torch.randn(4, 3)
         xm = mx.array(x.numpy())
@@ -6658,6 +6663,29 @@ class TestInternalAliasFamily(unittest.TestCase):
                                     atol=1e-4))
         self.assertTrue(np.array_equal(np.asarray(got[3]),
                                        np.asarray(ref[3])))
+        # Singular A: lu_factor tolerates the zero pivot instead of
+        # refusing, det -> 0, slogdet -> (0, -inf), info reports the
+        # 1-based first-zero-pivot index like aten.
+        As = torch.tensor([[1., 2.], [2., 4.]])
+        Asm = mx.array(As.numpy())
+        got = ATEN_TABLE["_linalg_det"](Asm)
+        ref = a._linalg_det(As)
+        self.assertTrue(np.allclose(np.asarray(got[0]), ref[0].numpy()))
+        self.assertTrue(np.allclose(np.asarray(got[1]), ref[1].numpy()))
+        self.assertTrue(np.array_equal(np.asarray(got[2]), ref[2].numpy()))
+        got = ATEN_TABLE["_linalg_slogdet"](Asm)
+        ref = a._linalg_slogdet(As)
+        self.assertEqual(float(np.asarray(got[0])), float(ref[0]))
+        self.assertEqual(float(np.asarray(got[1])), float(ref[1]))
+        got = ATEN_TABLE["_linalg_solve_ex"](
+            Asm, mx.eye(2), left=True, check_errors=False)
+        ref = a._linalg_solve_ex(As, torch.eye(2), left=True,
+                                 check_errors=False)
+        self.assertTrue(np.array_equal(np.asarray(got[3]),
+                                       np.asarray(ref[3])))
+        self.assertGreater(int(np.asarray(got[3])), 0)
+        self.assertTrue(np.allclose(np.asarray(got[0]), ref[0].numpy(),
+                                    equal_nan=True))
         got = ATEN_TABLE["_linalg_svd"](Am, False, True)
         ref = a._linalg_svd(A, False, True)
         self.assertTrue(np.allclose(np.asarray(got[1]), ref[1].numpy(),
@@ -6799,6 +6827,15 @@ class TestInternalAliasFamily(unittest.TestCase):
         ref = a._histogramdd_bin_edges(pts, [2, 2], range=[0., 2., 0., 2.])
         for g_, r_ in zip(got, ref):
             self.assertTrue(np.allclose(np.asarray(g_), r_.numpy()))
+        # range=None takes min/max per column on device; a flat column
+        # expands by +-0.5 like aten.
+        for pts2, bins2 in ((pts, [2, 2]), (torch.full((4, 2), 3.),
+                                          [3, 1])):
+            got = ATEN_TABLE["_histogramdd_bin_edges"](
+                mx.array(pts2.numpy()), bins2)
+            ref = a._histogramdd_bin_edges(pts2, bins2)
+            for g_, r_ in zip(got, ref):
+                self.assertTrue(np.allclose(np.asarray(g_), r_.numpy()))
         got = ATEN_TABLE["_histogramdd_from_bin_cts"](
             mx.array(pts.numpy()), [2, 2], range=[0., 2., 0., 2.])
         ref = a._histogramdd_from_bin_cts(pts, [2, 2],

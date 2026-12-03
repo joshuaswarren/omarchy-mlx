@@ -1088,18 +1088,10 @@ def _linalg_cholesky_ex(a, upper=False, check_errors=False):
     return L, info
 
 
-def _linalg_solve_ex(a, b, left=True, check_errors=False):
+def _linalg_solve_ex_pair(a, b, left=True, check_errors=False):
     # aten.linalg_solve_ex -> (solve(A,B), info); left=False solves X A=B.
-    a, b = _mx(a), _mx(b)
-    try:
-        sol = mx.linalg.solve(a.mT, b.mT).mT if not left \
-            else mx.linalg.solve(a, b)
-        mx.eval(sol)
-        info = mx.zeros(a.shape[:-2], dtype=mx.int32)
-    except Exception as e:
-        sol = mx.full(b.shape, float("nan"), dtype=b.dtype)
-        info = mx.array(_info_from_err(e), dtype=mx.int32)
-    return sol, info
+    res, _, _, info = _linalg_solve_ex(a, b, left, check_errors)
+    return res, info
 
 def _sort(a, dim=-1, descending=False, stable=False, **k):
     """aten.sort: values + indices along dim. stable=True is DEFERRED: mx
@@ -6090,12 +6082,64 @@ def _unsafe_masked_index_put_accumulate(a, mask, indices, values):
     return a.at[key].add(add)
 
 
+def _lu_factor_safe(A):
+    # aten's LU aux is LAPACK getrf: combined L+U plus 1-based pivot
+    # rows, and a singular A still gets its factorization (zero pivot
+    # recorded in place). The backend's lu_factor refuses the zero
+    # pivot outright, so on a refusal replay getrf on the host with the
+    # same layout.
+    try:
+        lu, piv = mx.linalg.lu_factor(A)
+        mx.eval(lu, piv)
+        return lu, piv.astype(mx.int32) + 1
+    except Exception:
+        pass
+    a = np.asarray(A, dtype=np.float64)
+    batch = a.shape[:-2]
+    m_, n_ = a.shape[-2:]
+    k = min(m_, n_)
+    lu = a.copy()
+    piv = np.empty(batch + (k,), dtype=np.int64)
+    for idx in (np.ndindex(*batch) if batch else [()]):
+        L = lu[idx]
+        for i in range(k):
+            j = i + int(np.argmax(np.abs(L[i:, i])))
+            piv[idx][i] = j + 1
+            if j != i:
+                L[[i, j]] = L[[j, i]]
+            if L[i, i] != 0:
+                L[i + 1:, i] /= L[i, i]
+                L[i + 1:, i + 1:] -= np.outer(L[i + 1:, i], L[i, i + 1:])
+    return (mx.array(lu).astype(A.dtype),
+            mx.array(piv).astype(mx.int32))
+
+
+def _lu_diag_info(lu, piv):
+    # det/slogdet and the solve_ex info word all read the same getrf
+    # output: |det| = prod|U|, sign flips once per real row swap, and
+    # info is the 1-based index of the first exact-zero pivot (0 when
+    # none, matching aten).
+    diag = mx.diagonal(lu, axis1=-2, axis2=-1)
+    k = diag.shape[-1]
+    piv0 = piv.astype(mx.int32) - 1
+    swaps = mx.sum((piv0 != mx.arange(k, dtype=mx.int32)).astype(
+        mx.int32), axis=-1)
+    parity = 1 - 2 * (swaps % 2).astype(lu.dtype)
+    zeroed = diag == 0
+    first = mx.argmax(zeroed.astype(mx.int32), axis=-1) + 1
+    info = mx.where(mx.any(zeroed, axis=-1), first,
+                    mx.zeros_like(first)).astype(mx.int32)
+    return diag, parity, info
+
+
 def _linalg_det(A):
     A = _mx(A)
     # aten's aux LU/pivots factor A^T (LAPACK column-major view) and the
-    # pivots are 1-based LAPACK indices; mx's are 0-based.
-    lu, piv = mx.linalg.lu_factor(mx.swapaxes(A, -2, -1))
-    return mx.linalg.det(A), lu, piv.astype(mx.int32) + 1
+    # pivots are 1-based LAPACK indices; mx's are 0-based. det comes off
+    # the LU diagonal so a singular A returns 0 instead of raising.
+    lu, piv = _lu_factor_safe(mx.swapaxes(A, -2, -1))
+    diag, parity, _ = _lu_diag_info(lu, piv)
+    return mx.prod(diag, axis=-1) * parity, lu, piv
 
 
 def _linalg_eigh(A, UPLO="L", compute_v=True):
@@ -6113,20 +6157,66 @@ def _linalg_eigvals(a):
 
 def _linalg_slogdet(A):
     A = _mx(A)
-    sign, logabs = mx.linalg.slogdet(A)
-    lu, piv = mx.linalg.lu_factor(mx.swapaxes(A, -2, -1))
-    return sign, logabs, lu, piv.astype(mx.int32) + 1
+    # Same singular-tolerant LU as det: sign/logabs read the diagonal
+    # (a zero pivot gives (0, -inf) like aten instead of a refusal).
+    lu, piv = _lu_factor_safe(mx.swapaxes(A, -2, -1))
+    diag, parity, _ = _lu_diag_info(lu, piv)
+    sign = mx.prod(mx.sign(diag), axis=-1) * parity
+    logabs = mx.sum(mx.log(mx.abs(diag)), axis=-1)
+    return sign.astype(A.dtype), logabs.astype(A.dtype), lu, piv
+
+
+def _host_lu_solve(A, B):
+    # Last-resort x = A^{-1} B through a host getrf; a singular U still
+    # produces LAPACK's inf/nan rows instead of raising.
+    a = np.asarray(A, dtype=np.float64)
+    b = np.asarray(B, dtype=np.float64)
+    batch = a.shape[:-2]
+    m_, n_ = a.shape[-2:]
+    k = min(m_, n_)
+    with np.errstate(all="ignore"):
+        for idx in (np.ndindex(*batch) if batch else [()]):
+            L = a[idx].copy()
+            pv = np.empty(k, dtype=np.int64)
+            for i in range(k):
+                j = i + int(np.argmax(np.abs(L[i:, i])))
+                pv[i] = j
+                if j != i:
+                    L[[i, j]] = L[[j, i]]
+                if L[i, i] != 0:
+                    L[i + 1:, i] /= L[i, i]
+                    L[i + 1:, i + 1:] -= np.outer(L[i + 1:, i],
+                                                  L[i, i + 1:])
+            x = b[idx].copy()
+            for i in range(k):
+                if pv[i] != i:
+                    x[[i, pv[i]]] = x[[pv[i], i]]
+            for i in range(k):
+                x[i + 1:] -= L[i + 1:, i, None] * x[i] \
+                    if x.ndim == 2 else L[i + 1:, i] * x[i]
+            for i in range(k - 1, -1, -1):
+                x[i] /= L[i, i]
+                x[:i] -= L[:i, i, None] * x[i] \
+                    if x.ndim == 2 else L[:i, i] * x[i]
+            b[idx] = x
+    return mx.array(b).astype(B.dtype)
 
 
 def _linalg_solve_ex(A, B, left=True, check_errors=False):
     A, B = _mx(A), _mx(B)
     # solve_ex's aux LU/pivots factor A row-major (LAPACK 1-based pivots)
-    lu, piv = mx.linalg.lu_factor(A)
-    res = mx.linalg.solve(A, B) if left else mx.swapaxes(
-        mx.linalg.solve(mx.swapaxes(A, -2, -1), mx.swapaxes(B, -2, -1)),
-        -2, -1)
-    info = mx.zeros(A.shape[:-2] + (), dtype=mx.int32)
-    return res, lu, piv.astype(mx.int32) + 1, info
+    lu, piv = _lu_factor_safe(A)
+    _, _, info = _lu_diag_info(lu, piv)
+    lhs, rhs = (A, B) if left else (
+        mx.swapaxes(A, -2, -1), mx.swapaxes(B, -2, -1))
+    try:
+        res = mx.linalg.solve(lhs, rhs)
+        mx.eval(res)
+    except Exception:
+        res = _host_lu_solve(lhs, rhs)
+    if not left:
+        res = mx.swapaxes(res, -2, -1)
+    return res, lu, piv, info
 
 
 def _linalg_svd_internal(A, full_matrices=False, compute_uv=True,
@@ -6281,8 +6371,8 @@ def _histogramdd_bin_edges(a, bins, range=None, weight=None, density=False,
         if range is not None:
             lo, hi = float(range[2 * d]), float(range[2 * d + 1])
         else:
-            col = np.asarray(a[..., d], dtype=np.float64)
-            mn, mv = float(col.min()), float(col.max())
+            col = a[..., d]
+            mn, mv = float(mx.min(col)), float(mx.max(col))
             if mn == mv:
                 mn, mv = mn - 0.5, mv + 0.5
             lo, hi = mn, mv
@@ -7361,7 +7451,7 @@ _FUNC_SPECS = {
     "linalg_lstsq": _linalg_lstsq,
     "linalg_inv_ex": _linalg_inv_ex,
     "linalg_cholesky_ex": _linalg_cholesky_ex,
-    "linalg_solve_ex": _linalg_solve_ex,
+    "linalg_solve_ex": _linalg_solve_ex_pair,
     "linalg_svdvals": lambda a: mx.linalg.svd(_mx(a), compute_uv=False),
     "linalg_cond": _linalg_cond,
     "linalg_matrix_norm": lambda a, ord="fro", dim=(-2, -1), keepdim=False:
