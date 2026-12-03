@@ -8,9 +8,10 @@
 // 32-lane subgroup owns one output: lane l sums k = l, l + 32, ... and
 // subgroupAdd folds the 32 partials. A 256-lane workgroup holds 8 outputs.
 //
-// Operand addressing, batch unravel, alpha and the optional beta * C term
-// follow matmul.comp exactly (flags bit 0: rhs stored transposed, bit 1:
-// add C, bit 2: lhs stored transposed). Grid = (ceil(M * N / 8), 1, batch).
+// One unbatched matrix (the host routes batched products to the tile).
+// Operand addressing, alpha and the optional beta * C term follow matmul.comp
+// (flags bit 0: rhs stored transposed, bit 1: add C, bit 2: lhs stored
+// transposed). Grid = (ceil(M * N / 8), 1, 1).
 
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -65,21 +66,11 @@ void main() {
   }
   uint row = output_in_matrix / params.matrix_n;
   uint column = output_in_matrix % params.matrix_n;
-  uint batch_index = gl_WorkGroupID.z;
-  uint remaining = batch_index;
-  uint a_batch = 0u;
-  uint b_batch = 0u;
-  for (uint axis = params.dims; axis > 0u; --axis) {
-    uint coord = remaining % params.shape[axis - 1u];
-    remaining /= params.shape[axis - 1u];
-    a_batch += coord * params.in_strides[axis - 1u];
-    b_batch += coord * params.out_strides[axis - 1u];
-  }
   bool a_t = (params.flags & 4u) != 0u;
   bool b_t = (params.flags & 1u) != 0u;
-  uint a_base = params.lhs_offset + a_batch + (a_t ? row : row * params.lhs_gap);
+  uint a_base = params.lhs_offset + (a_t ? row : row * params.lhs_gap);
   uint a_step = a_t ? params.lhs_gap : 1u;
-  uint b_base = params.rhs_offset + b_batch + (b_t ? column * params.rhs_gap : column);
+  uint b_base = params.rhs_offset + (b_t ? column * params.rhs_gap : column);
   uint b_step = b_t ? 1u : params.rhs_gap;
 
   float accumulator = 0.0;
@@ -90,12 +81,11 @@ void main() {
   }
   float total = subgroupAdd(accumulator);
   if (lane == 0u) {
-    uint output_index = batch_index * out_matrix + output_in_matrix;
     float value = params.alpha * total;
     if ((params.flags & 2u) != 0u) {
-      uint c_index = params.aux_size == 1u ? 0u : output_index % params.aux_size;
+      uint c_index = params.aux_size == 1u ? 0u : output_in_matrix % params.aux_size;
       value += params.beta * input_c.values[params.aux_offset + c_index];
     }
-    output_data.values[params.output_offset + output_index] = value;
+    output_data.values[params.output_offset + output_in_matrix] = value;
   }
 }

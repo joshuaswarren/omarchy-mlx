@@ -11098,11 +11098,13 @@ TEST_CASE("f32 coopmat shape gate skips narrow shapes and keeps square shapes") 
 // Small-M f32 products at the Inkling-2 decode shapes (M <= 16, K 2304: the router
 // GEMV and the depth-attention scores; M 1, K 64, N 2304) run MatmulSplitKF32 on a
 // device with 32-lane subgroups, and MLX_OMARCHY_MATMUL_SPLITK_F32=0 keeps the 16x16
-// tile. Lane l sums k = l, l + 32, ... with fma and subgroupAdd folds the 32 partials,
-// so every output stays within (ceil(K / 32) + 31) unit roundoffs of sum |a_k b_k|
-// from an fp64 contraction (a chain of ceil(K / 32) fmas, then any order of 32 terms).
-// Cases cover both operand layouts, a K tail, a batch with a broadcast operand, and
-// addmm's alpha * AB + beta * C.
+// tile. Wider products keep the tile: more than 256 outputs, unless one row with a
+// K-contiguous rhs or K <= 128, and every batched product. Lane l sums k = l, l + 32, ...
+// with fma and subgroupAdd folds the 32 partials, so every output stays within
+// (ceil(K / 32) + 31) unit roundoffs of sum |a_k b_k| from an fp64 contraction (a chain of
+// ceil(K / 32) fmas, then any order of 32 terms). Cases cover both operand layouts, a K
+// tail, batched products (tile), addmm's alpha * AB + beta * C, and both sides of the
+// output-count rule.
 TEST_CASE("small-M f32 matmul spreads K over a subgroup within the fp64 bound") {
   if (!compute_available()) {
     return;
@@ -11123,9 +11125,12 @@ TEST_CASE("small-M f32 matmul spreads K over a subgroup within the fp64 bound") 
                         Case{1, 5, 2304, 1, false, true, false, false},
                         Case{1, 4, 2304, 3, false, false, false, false},
                         Case{1, 1, 64, 2304, false, false, false, false},
-                        Case{1, 15, 2309, 37, true, true, false, false},
+                        Case{1, 15, 2309, 17, true, true, false, false},
                         Case{3, 2, 1000, 9, false, false, true, false},
-                        Case{2, 4, 515, 12, false, true, false, true}}) {
+                        Case{2, 4, 515, 12, false, true, false, true},
+                        Case{1, 1, 512, 512, false, true, false, false},
+                        Case{1, 1, 512, 512, false, false, false, false},
+                        Case{1, 4, 512, 128, false, true, false, false}}) {
     std::vector<float> av(static_cast<size_t>(c.batch) * c.m * c.k);
     std::vector<float> bv(static_cast<size_t>(c.broadcast_b ? 1 : c.batch) * c.k * c.n);
     std::vector<float> cv(static_cast<size_t>(c.batch) * c.n);
@@ -11179,7 +11184,9 @@ TEST_CASE("small-M f32 matmul spreads K over a subgroup within the fp64 bound") 
     const std::vector<float>& split = split_run.first;
     const std::vector<float>& tile = tile_run.first;
     const int64_t splitk_id = static_cast<int64_t>(omarchy::ComputeKernel::MatmulSplitKF32);
-    CHECK_EQ(split_run.second == splitk_id, splitk_device);
+    const bool expect_split = splitk_device && c.batch == 1 &&
+        (c.m * c.n <= 256 || (c.m == 1 && (c.b_transposed || c.k <= 128)));
+    CHECK_EQ(split_run.second == splitk_id, expect_split);
     CHECK_NE(tile_run.second, splitk_id);
     REQUIRE_EQ(split.size(), static_cast<size_t>(c.batch) * c.m * c.n);
     const double u = std::ldexp(1.0, -24);
