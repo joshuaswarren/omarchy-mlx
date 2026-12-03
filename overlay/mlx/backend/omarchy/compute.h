@@ -1807,6 +1807,11 @@ enum class ComputeKernel : uint16_t {
   // B[E,K,N] and transposed B[E,N,K]). Appended before Count so earlier
   // ComputeKernel ids stay stable.
   GatherMmTileCoopmat16F16,
+  // Dense 16x16x16 bf16 cooperative-matrix GEMM
+  // (shaders/matmul_coopmat16_nax_bf16.comp, four 32-lane subgroups, 64x64x32
+  // tile, all four orientations + arbitrary alpha + ragged M/N/K). Appended
+  // before Count so earlier ComputeKernel ids stay stable.
+  MatmulBF16Coopmat16Nax,
   Count,
 };
 
