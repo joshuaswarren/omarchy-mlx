@@ -1014,11 +1014,16 @@
 #include "qmm_coopmat16_xe.h"
 #include "qmm_coopmat16_bf16.h"
 #include "gather_qmm_tile_fp_coopmat16_bf16.h"
+#include "gather_qmm_tile_nvfp4_coopmat16_v2_m128k32_bf16.h"
+#include "gather_qmm_tile_mxfp4_coopmat16_v2_m128k32_bf16.h"
+#include "gather_qmm_tile_mxfp8_coopmat16_v2_m128k32_bf16.h"
 #include "gather_qmm_tile_affine_coopmat16_bf16.h"
 #include "qmm_prefill_fp_coopmat16_nax_bf16.h"
 #include "gather_mm_tile_coopmat16_bf16.h"
 #include "gated_delta_prefill_coopmat16_nax_bf16.h"
 #include "qmm_prefill_coopmat16_nax_bf16.h"
+#include "qmm_prefill_q4_coopmat16_nax_v2_m128k32_bf16.h"
+#include "qmm_prefill_q8_coopmat16_nax_v2_m128k32_bf16.h"
 #include "inkling_rel_attention_prefill_coopmat16_bf16.h"
 #include "sdpa_prefill_flash_coopmat16_nax_bf16_hd64.h"
 #include "sdpa_prefill_flash_bidir_coopmat16_nax_bf16_hd128.h"
@@ -2644,6 +2649,18 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gather_qmm_tile_fp_coopmat16_bf16,
           gather_qmm_tile_fp_coopmat16_bf16_size};
+    case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M128K32BF16:
+      return {
+          gather_qmm_tile_nvfp4_coopmat16_v2_m128k32_bf16,
+          gather_qmm_tile_nvfp4_coopmat16_v2_m128k32_bf16_size};
+    case ComputeKernel::GatherQmmTileMxfp4Coopmat16V2M128K32BF16:
+      return {
+          gather_qmm_tile_mxfp4_coopmat16_v2_m128k32_bf16,
+          gather_qmm_tile_mxfp4_coopmat16_v2_m128k32_bf16_size};
+    case ComputeKernel::GatherQmmTileMxfp8Coopmat16V2M128K32BF16:
+      return {
+          gather_qmm_tile_mxfp8_coopmat16_v2_m128k32_bf16,
+          gather_qmm_tile_mxfp8_coopmat16_v2_m128k32_bf16_size};
     case ComputeKernel::GatherQmmTileAffineCoopmat16BF16:
       return {
           gather_qmm_tile_affine_coopmat16_bf16,
@@ -2664,6 +2681,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_prefill_coopmat16_nax_bf16,
           qmm_prefill_coopmat16_nax_bf16_size};
+    case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32BF16:
+      return {
+          qmm_prefill_q4_coopmat16_nax_v2_m128k32_bf16,
+          qmm_prefill_q4_coopmat16_nax_v2_m128k32_bf16_size};
+    case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32BF16:
+      return {
+          qmm_prefill_q8_coopmat16_nax_v2_m128k32_bf16,
+          qmm_prefill_q8_coopmat16_nax_v2_m128k32_bf16_size};
     case ComputeKernel::InklingRelAttentionPrefillCoopmat16BF16:
       return {
           inkling_rel_attention_prefill_coopmat16_bf16,
@@ -2705,11 +2730,16 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16:
     case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16Hd256:
     case ComputeKernel::GatherQmmTileFpCoopmat16BF16:
+    case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M128K32BF16:
+    case ComputeKernel::GatherQmmTileMxfp4Coopmat16V2M128K32BF16:
+    case ComputeKernel::GatherQmmTileMxfp8Coopmat16V2M128K32BF16:
     case ComputeKernel::GatherQmmTileAffineCoopmat16BF16:
     case ComputeKernel::QmmPrefillFpCoopmat16NaxBF16:
     case ComputeKernel::GatherMmTileCoopmat16BF16:
     case ComputeKernel::GatedDeltaPrefillCoopmat16NaxBF16:
     case ComputeKernel::QmmPrefillCoopmat16NaxBF16:
+    case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32BF16:
+    case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::InklingRelAttentionPrefillCoopmat16BF16:
     case ComputeKernel::SdpaFlashCoopmat16NaxBF16Hd64:
     case ComputeKernel::SdpaFlashBidirCoopmat16NaxBF16Hd128:
@@ -3762,6 +3792,11 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::FastRmsNormF32Vec4:
     case ComputeKernel::GatherQmmNvfp4W2R4S8BF16:
     case ComputeKernel::GatherQmmMxfp4W2R4S8BF16:
+    case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M128K32BF16:
+    case ComputeKernel::GatherQmmTileMxfp4Coopmat16V2M128K32BF16:
+    case ComputeKernel::GatherQmmTileMxfp8Coopmat16V2M128K32BF16:
+    case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32BF16:
+    case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::ErgoMoeInvRmsBF16:
     case ComputeKernel::ErgoMoeInvRmsF16:
     case ComputeKernel::ErgoPostResNormBF16:
