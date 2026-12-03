@@ -656,6 +656,87 @@ TEST_CASE("mxfp4 word-decode gemv names its kernel under the subgroup gate") {
   expect_close(got, expected, bound, 1e-5);
 }
 
+TEST_CASE("affine q2/q3 word-decode gemv names its kernel under the subgroup gate") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+
+  // Affine 2/3-bit transposed decode GEMV: the word-decode route
+  // (QmmVecQ2WordSubgroup*/QmmVecQ3WordSubgroup*, use_q23_word in
+  // primitives.cpp) claims the affine m==1 block's subgroup axis:
+  // size 32, or the 32-wide admission, or the 32-lane pin at wg >= 256,
+  // all with ARITHMETIC. When a profile claims the axis on hardware
+  // that cannot back it the dispatch must refuse naming the word
+  // kernel - a silent pipeline failure on a real driver would
+  // otherwise ship unchecked.
+  const auto& c = caps();
+  const bool gate_claimed =
+      (c.subgroup_size == 32u || c.subgroup_size_32_wide_admitted ||
+       c.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (c.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  const auto& h = hw();
+  const bool gate_backed =
+      (h.subgroup_size == 32u || h.subgroup_size_32_wide_admitted ||
+       h.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (h.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  constexpr int n = 9; // not a multiple of 8: exercises the column tail
+  constexpr int k = 192; // k % 64 == 0 and k % 32 == 0: 3 scale groups
+  for (int bits : {2, 3}) {
+    std::mt19937 gen(20261203 + bits);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> w_values(static_cast<size_t>(n) * k);
+    for (auto& v : w_values) {
+      v = dist(gen);
+    }
+    array w(w_values.begin(), Shape{n, k}, float32);
+    auto packed = quantize(w, 64, bits, "affine", std::nullopt, stream);
+    std::vector<float> x_values(k, 0.0f);
+    for (int i = 0; i < k; ++i) {
+      x_values[i] = dist(gen);
+    }
+    array x(x_values.begin(), Shape{1, k}, bfloat16);
+    array out = quantized_matmul(
+        x, packed[0], packed[1], packed[2], true, 64, bits, "affine",
+        stream);
+    const char* family =
+        bits == 2 ? "QmmVecQ2WordSubgroup" : "QmmVecQ3WordSubgroup";
+    std::string gemv_error = evaluation_error(out);
+    if (gate_claimed && !gate_backed) {
+      std::cout << "[capsim q" << bits
+                << "-word] profile=" << g_profile
+                << " subgroup_gate=1 -> named refusal (physical subgroup"
+                << " size " << hw().subgroup_size << ")\n";
+      REQUIRE(gemv_error.find("capability simulation") !=
+          std::string::npos);
+      REQUIRE(gemv_error.find(family) != std::string::npos);
+      continue;
+    }
+    REQUIRE_MESSAGE(gemv_error.empty(), gemv_error);
+    // Real hardware: dequantized-weight float reference. The word
+    // kernel keeps the scalar path's per-element products for the
+    // half dtypes (11/8-bit mantissa against a 2- or 3-bit code), so
+    // only accumulation order drifts - the same envelope the q4 gemv
+    // case carries, plus one bf16 step of output rounding.
+    array wd = dequantize(
+        packed[0], packed[1], packed[2], 64, bits, "affine", std::nullopt,
+        float32, stream);
+    array xf = astype(x, float32, stream);
+    array ref = matmul(xf, transpose(wd, stream), stream);
+    auto expected = readback_f32(stream, ref);
+    auto got = readback_f32(stream, out);
+    float out_max = 0.0f;
+    for (const auto v : expected) {
+      out_max = std::max(out_max, std::fabs(v));
+    }
+    const float bound = out_max * 0.02f + 0.02f;
+    std::cout << "[capsim q" << bits << "-word] profile=" << g_profile
+              << " subgroup_gate=" << gate_claimed
+              << " bound=" << bound << "\n";
+    expect_close(got, expected, bound, 1e-2);
+  }
+}
+
 TEST_CASE("dense bf16 decode gemv matches the f64 bound") {
   if (!compute_available()) {
     return;
