@@ -1231,7 +1231,8 @@ inline bool qmm_lm_r2s16_midsb_default_part(const std::string& device_name) {
 inline bool qmm_lm_r2s32_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
-      device_name.find("G16G") != std::string::npos;
+      device_name.find("G16G") != std::string::npos ||
+      device_name.find("G17C") != std::string::npos;
 }
 
 // Forced key-block size for the G13C HD=128 SdpaOnlineRope fast path
@@ -1319,6 +1320,7 @@ inline bool qmm_fast_only_default_part(const std::string& device_name) {
   }
   return device_name.find("G13C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
+      device_name.find("G17C") != std::string::npos ||
       device_name.find("G18G") != std::string::npos;
 }
 
@@ -1339,6 +1341,7 @@ inline bool qmm_g14c_fast_only_default_part(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G16G") != std::string::npos ||
+      device_name.find("G17C") != std::string::npos ||
       device_name.find("G18G") != std::string::npos;
 }
 
