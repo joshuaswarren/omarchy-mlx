@@ -27,6 +27,7 @@ Usage: isolate-venv-blas.py VENV [--patchelf PATH] [--check]
 import argparse
 import hashlib
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -181,8 +182,7 @@ def main():
     changed = []
     for site in sites:
         providers, _needers = scan(site)
-        if providers and subprocess.run([args.patchelf, "--version"],
-                                        capture_output=True).returncode != 0:
+        if providers and shutil.which(args.patchelf) is None:
             sys.exit(f"error: {len(providers)} bundled {BARE_SONAME} "
                      f"provider(s) need isolation but patchelf is missing "
                      f"({args.patchelf})")
