@@ -1903,6 +1903,14 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeSplitQ8MsP1R3BF16Hd128,
   SdpaDecodeSplitQ8MsP1R4BF16Hd128,
   SdpaDecodeSplitQ8MsP1R8BF16Hd128,
+  // Wave 5B high-utilization 256-lane 128x128x32 BF16 NAX prefill kernels
+  // (column-major padded sW, bf16vec4 sX, uvec2/uvec4 W, compile-time format).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  GatherQmmTileNvfp4Coopmat16V2M128K32BF16,
+  GatherQmmTileMxfp4Coopmat16V2M128K32BF16,
+  GatherQmmTileMxfp8Coopmat16V2M128K32BF16,
+  QmmPrefillQ4Coopmat16NaxV2M128K32BF16,
+  QmmPrefillQ8Coopmat16NaxV2M128K32BF16,
   Count,
 };
 

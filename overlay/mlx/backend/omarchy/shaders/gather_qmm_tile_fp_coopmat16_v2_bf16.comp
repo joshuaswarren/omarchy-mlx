@@ -1,0 +1,493 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// High-utilization 16x16x16 BF16 cooperative-matrix sorted-expert FP prefill
+// kernel (Wave 5B) for Apple M5 Max G17C NAX (and any 32-lane BF16 16x16x16
+// cooperative-matrix device).
+//
+// Compile-time specialization:
+//   FP_VARIANT: 0 = nvfp4 (bits=4, group=16, e4m3 scale)
+//               1 = mxfp4 (bits=4, group=32, e8m0 scale)
+//               2 = mxfp8 (bits=8, group=32, e8m0 scale)
+//   TILE_M:     64 or 128 (rows per workgroup)
+//   TILE_K:     32 or 64  (K elements per barrier step)
+//
+// Key improvements over gather_qmm_tile_fp_coopmat16_bf16.comp (v1):
+//   - 256 lanes (8 subgroups in 2x4 layout) covering TILE_M x 128 outputs
+//     (2x less X DRAM traffic; TILE_M=128 also halves W dequant per FLOP).
+//   - Column-major sW[128][TILE_K+8] + padded sX[TILE_M][TILE_K+8]: zero
+//     transpose during weight staging, zero shared-memory bank conflicts.
+//   - Vectorized bf16vec4 input_x loads with hoisted per-thread sLhs lookup
+//     (zero sLhs reads inside the K-loop).
+//   - Vectorized uvec2 (TILE_K=32) / uvec4 (TILE_K=64) input_w loads with
+//     1 scale load per group and branchless fp8_decode / fp8_decode_pair.
+//   - Exact same k=0,16,32,... 16x16x16 NAX accumulation order -> 0-ULP parity.
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_bfloat16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef FP_VARIANT
+#define FP_VARIANT 0
+#endif
+#ifndef TILE_M
+#define TILE_M 64u
+#endif
+#ifndef TILE_K
+#define TILE_K 32u
+#endif
+
+const uint TM = TILE_M;
+const uint TN = 128u;
+const uint TK = TILE_K;
+const uint MAT = 16u;
+const uint SX_STRIDE = TK + 8u;
+const uint SW_STRIDE = TK + 8u;
+const uint SG_M_ROWS = TM / 2u;   // 32 (TM=64) or 64 (TM=128)
+const uint M_BLKS = SG_M_ROWS / MAT; // 2 or 4
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX {
+  bf16vec4 values[];
+} input_x;
+layout(set = 0, binding = 1, std430) readonly buffer Scales {
+  uint values[];
+} scales;
+#if TILE_K == 64 && FP_VARIANT != 2
+layout(set = 0, binding = 2, std430) readonly buffer InputW {
+  uvec4 values[];
+} input_w;
+#elif TILE_K == 32 && FP_VARIANT != 2
+layout(set = 0, binding = 2, std430) readonly buffer InputW {
+  uvec2 values[];
+} input_w;
+#else
+layout(set = 0, binding = 2, std430) readonly buffer InputW {
+  uvec4 values[];
+} input_w;
+#endif
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+layout(set = 0, binding = 4, std430) readonly buffer LhsIndex {
+  uint values[];
+} lhs_index;
+layout(set = 0, binding = 5, std430) readonly buffer RhsIndex {
+  uint values[];
+} rhs_index;
+layout(set = 0, binding = 6, std430) readonly buffer OutGlobalScale {
+  uint values[];
+} out_global_scale;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+#if FP_VARIANT == 0
+float fp8_decode_scaled(uint bits) {
+  uint h = ((bits & 0x80u) << 8u) | ((bits & 0x7Fu) << 7u);
+  return unpackHalf2x16(h).x * (256.0 * 16384.0);
+}
+vec2 fp8_decode_pair_scaled(uint s16) {
+  uint h = ((s16 & 0x80u) << 8u) | ((s16 & 0x7Fu) << 7u) |
+           ((s16 & 0x8000u) << 16u) | ((s16 & 0x7F00u) << 15u);
+  return unpackHalf2x16(h) * (256.0 * 16384.0);
+}
+#else
+float e8m0_decode(uint bits) {
+  return uintBitsToFloat(bits == 0u ? 0x400000u : bits << 23u);
+}
+#endif
+
+#if FP_VARIANT != 2
+vec2 fp4_pair(uint b) {
+  uint h = ((b & 0x8u) << 12u) | ((b & 0x7u) << 9u) |
+           ((b & 0x80u) << 24u) | ((b & 0x70u) << 21u);
+  return unpackHalf2x16(h);
+}
+#else
+vec2 fp8_pair(uint w16) {
+  uint h = ((w16 & 0x80u) << 8u) | ((w16 & 0x7Fu) << 7u) |
+           ((w16 & 0x8000u) << 16u) | ((w16 & 0x7F00u) << 15u);
+  return unpackHalf2x16(h);
+}
+#endif
+
+shared bfloat16_t sX[TM * SX_STRIDE];
+shared bfloat16_t sW[TN * SW_STRIDE];
+shared float sDrain[4u * MAT * MAT];
+shared uint sLhs[TM];
+
+#define ACC_T coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define A_T   coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define B_T   coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+
+void store_fp4_word(uint wb, uint word, float sc) {
+#if FP_VARIANT != 2
+  vec2 p0 = fp4_pair(word) * sc;
+  vec2 p1 = fp4_pair(word >> 8u) * sc;
+  vec2 p2 = fp4_pair(word >> 16u) * sc;
+  vec2 p3 = fp4_pair(word >> 24u) * sc;
+  sW[wb + 0u] = bfloat16_t(p0.x);
+  sW[wb + 1u] = bfloat16_t(p0.y);
+  sW[wb + 2u] = bfloat16_t(p1.x);
+  sW[wb + 3u] = bfloat16_t(p1.y);
+  sW[wb + 4u] = bfloat16_t(p2.x);
+  sW[wb + 5u] = bfloat16_t(p2.y);
+  sW[wb + 6u] = bfloat16_t(p3.x);
+  sW[wb + 7u] = bfloat16_t(p3.y);
+#endif
+}
+
+void store_fp8_uvec4(uint wb, uvec4 w, float sc) {
+#if FP_VARIANT == 2
+  vec2 p0 = fp8_pair(w.x) * sc;
+  vec2 p1 = fp8_pair(w.x >> 16u) * sc;
+  vec2 p2 = fp8_pair(w.y) * sc;
+  vec2 p3 = fp8_pair(w.y >> 16u) * sc;
+  vec2 p4 = fp8_pair(w.z) * sc;
+  vec2 p5 = fp8_pair(w.z >> 16u) * sc;
+  vec2 p6 = fp8_pair(w.w) * sc;
+  vec2 p7 = fp8_pair(w.w >> 16u) * sc;
+  sW[wb + 0u] = bfloat16_t(p0.x);
+  sW[wb + 1u] = bfloat16_t(p0.y);
+  sW[wb + 2u] = bfloat16_t(p1.x);
+  sW[wb + 3u] = bfloat16_t(p1.y);
+  sW[wb + 4u] = bfloat16_t(p2.x);
+  sW[wb + 5u] = bfloat16_t(p2.y);
+  sW[wb + 6u] = bfloat16_t(p3.x);
+  sW[wb + 7u] = bfloat16_t(p3.y);
+  sW[wb + 8u] = bfloat16_t(p4.x);
+  sW[wb + 9u] = bfloat16_t(p4.y);
+  sW[wb + 10u] = bfloat16_t(p5.x);
+  sW[wb + 11u] = bfloat16_t(p5.y);
+  sW[wb + 12u] = bfloat16_t(p6.x);
+  sW[wb + 13u] = bfloat16_t(p6.y);
+  sW[wb + 14u] = bfloat16_t(p7.x);
+  sW[wb + 15u] = bfloat16_t(p7.y);
+#endif
+}
+
+void drain_one(
+    ACC_T acc,
+    uint drain_base,
+    uint lane,
+    uint m_off,
+    uint run_len,
+    uint r0,
+    uint run_begin,
+    uint N,
+    uint out_col_base,
+    bool has_gs,
+    float gs_factor) {
+  coopMatStore(acc, sDrain, drain_base, MAT, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+  [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+    uint idx = lane + i * 32u;
+    uint r = m_off + (idx >> 4u);
+    uint c = idx & 15u;
+    if (r < run_len && (out_col_base + c) < N) {
+      float v = sDrain[drain_base + idx];
+      if (has_gs) {
+        v *= gs_factor;
+      }
+      output_data.values[params.output_offset + (r0 + run_begin + r) * N + out_col_base + c] =
+          bf16_store(v);
+    }
+  }
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+}
+
+void main() {
+  uint t = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint sg_m = sg >> 2u;   // 0..1
+  uint sg_n = sg & 3u;    // 0..3
+
+  uint n0 = gl_WorkGroupID.x * TN;
+  uint r0 = gl_WorkGroupID.y * TM;
+  uint rows_total = params.shape[0];
+  uint nrows = min(TM, rows_total - r0);
+  uint K = params.matrix_k;
+  uint N = params.matrix_n;
+  uint s_word_offset = params.shape[2];
+  uint lhs_word_base = params.in_strides[0];
+  uint rhs_word_base = params.out_strides[0];
+  bool has_gs = (params.flags & 4u) != 0u;
+
+  if (t < TM) {
+    sLhs[t] = (t < nrows) ? lhs_index.values[lhs_word_base + r0 + t] : 0u;
+  }
+  barrier();
+
+  // Thread -> sX assignment: every thread owns a single row_local!
+#if TILE_M == 64
+  uint x_row_local = t >> 2u;              // 0..63
+  uint x_chunk = t & 3u;                   // 0..3
+#if TILE_K == 32
+  uint x_v4_off = x_chunk * 2u;            // 2 bf16vec4s = 8 bf16s
+  const uint X_V4_PER_T = 2u;
+#else
+  uint x_v4_off = x_chunk * 4u;            // 4 bf16vec4s = 16 bf16s
+  const uint X_V4_PER_T = 4u;
+#endif
+#else
+  // TILE_M == 128, TILE_K == 32
+  uint x_row_local = t >> 1u;              // 0..127
+  uint x_chunk = t & 1u;                   // 0..1
+  uint x_v4_off = x_chunk * 4u;            // 4 bf16vec4s = 16 bf16s
+  const uint X_V4_PER_T = 4u;
+#endif
+  uint sx_write_base = x_row_local * SX_STRIDE + x_v4_off * 4u;
+
+  // Thread -> sW assignment: 2 threads per column across 128 columns.
+  uint w_col = t >> 1u;                    // 0..127
+  uint kh = t & 1u;                        // 0..1
+  uint gn = n0 + w_col;
+  bool col_ok = gn < N;
+  uint sw_write_base = w_col * SW_STRIDE + kh * (TK >> 1u);
+
+  uint drain_base = sg_n * (MAT * MAT);
+  uint sg_row_base = sg_m * SG_M_ROWS;
+  uint sg_col_local = sg_n * 32u;
+  uint out_col_base0 = n0 + sg_col_local;
+  uint out_col_base1 = out_col_base0 + 16u;
+
+#if FP_VARIANT == 0
+  uint groups_per_row = K >> 4u;
+#else
+  uint groups_per_row = K >> 5u;
+#endif
+
+#if TILE_K == 64 && FP_VARIANT != 2
+  uint w_vec_per_row = K >> 5u;            // uvec4 = 32 fp4 weights
+  uint w_vec_offset = params.rhs_offset >> 2u;
+#elif TILE_K == 32 && FP_VARIANT != 2
+  uint w_vec_per_row = K >> 4u;            // uvec2 = 16 fp4 weights
+  uint w_vec_offset = params.rhs_offset >> 1u;
+#else
+  uint w_vec_per_row = K >> 4u;            // uvec4 = 16 fp8 weights
+  uint w_vec_offset = params.rhs_offset >> 2u;
+#endif
+
+  uint run_begin = 0u;
+  while (run_begin < nrows) {
+    uint expert = rhs_index.values[rhs_word_base + r0 + run_begin];
+    uint run_end = run_begin + 1u;
+    while (run_end < nrows &&
+           rhs_index.values[rhs_word_base + r0 + run_end] == expert) {
+      ++run_end;
+    }
+    uint run_len = run_end - run_begin;
+
+    // Hoist per-thread activation row pointer once for the entire K-loop.
+    bool x_valid = x_row_local < run_len;
+    uint x_row_v4 = x_valid
+        ? ((params.lhs_offset + sLhs[run_begin + x_row_local] * K) >> 2u) + x_v4_off
+        : 0u;
+
+    uint row_id = expert * N + gn;
+    uint w_row_base = w_vec_offset + row_id * w_vec_per_row;
+    uint s_row_byte = row_id * groups_per_row;
+
+    ACC_T acc00 = ACC_T(0.0);
+    ACC_T acc01 = ACC_T(0.0);
+    ACC_T acc10 = ACC_T(0.0);
+    ACC_T acc11 = ACC_T(0.0);
+#if TILE_M == 128
+    ACC_T acc20 = ACC_T(0.0);
+    ACC_T acc21 = ACC_T(0.0);
+    ACC_T acc30 = ACC_T(0.0);
+    ACC_T acc31 = ACC_T(0.0);
+#endif
+
+    for (uint k0 = 0u; k0 < K; k0 += TK) {
+      // 1. Vectorized bf16vec4 sX staging.
+      if (x_valid) {
+        uint x_idx = x_row_v4 + (k0 >> 2u);
+        [[unroll]] for (uint i = 0u; i < X_V4_PER_T; ++i) {
+          bf16vec4 v = input_x.values[x_idx + i];
+          uint sb = sx_write_base + i * 4u;
+          sX[sb + 0u] = v.x;
+          sX[sb + 1u] = v.y;
+          sX[sb + 2u] = v.z;
+          sX[sb + 3u] = v.w;
+        }
+      } else {
+        [[unroll]] for (uint i = 0u; i < X_V4_PER_T * 4u; ++i) {
+          sX[sx_write_base + i] = bfloat16_t(0.0);
+        }
+      }
+
+      // 2. Column-major dequantized sW staging (zero transpose, zero bank conflicts).
+      if (col_ok) {
+#if FP_VARIANT == 0
+  #if TILE_K == 32
+        uint g = (k0 >> 4u) + kh;
+        uint byte_off = s_row_byte + g;
+        uint sw = scales.values[s_word_offset + (byte_off >> 2u)];
+        float sc = fp8_decode_scaled((sw >> ((byte_off & 3u) * 8u)) & 0xFFu);
+        uvec2 w2 = input_w.values[w_row_base + (k0 >> 4u) + kh];
+        store_fp4_word(sw_write_base + 0u, w2.x, sc);
+        store_fp4_word(sw_write_base + 8u, w2.y, sc);
+  #else
+        // TILE_K == 64: g0 = (k0 >> 4) + kh*2 is always even (K % 64 == 0).
+        uint g0 = (k0 >> 4u) + (kh << 1u);
+        uint byte_off = s_row_byte + g0;
+        uint sw = scales.values[s_word_offset + (byte_off >> 2u)];
+        vec2 sc = fp8_decode_pair_scaled((sw >> (kh * 16u)) & 0xFFFFu);
+        uvec4 w4 = input_w.values[w_row_base + (k0 >> 5u) + kh];
+        store_fp4_word(sw_write_base + 0u, w4.x, sc.x);
+        store_fp4_word(sw_write_base + 8u, w4.y, sc.x);
+        store_fp4_word(sw_write_base + 16u, w4.z, sc.y);
+        store_fp4_word(sw_write_base + 24u, w4.w, sc.y);
+  #endif
+#elif FP_VARIANT == 1
+  #if TILE_K == 32
+        uint g = k0 >> 5u;
+        uint byte_off = s_row_byte + g;
+        uint sw = scales.values[s_word_offset + (byte_off >> 2u)];
+        float sc = e8m0_decode((sw >> ((byte_off & 3u) * 8u)) & 0xFFu) * 16384.0;
+        uvec2 w2 = input_w.values[w_row_base + (k0 >> 4u) + kh];
+        store_fp4_word(sw_write_base + 0u, w2.x, sc);
+        store_fp4_word(sw_write_base + 8u, w2.y, sc);
+  #else
+        uint g = (k0 >> 5u) + kh;
+        uint byte_off = s_row_byte + g;
+        uint sw = scales.values[s_word_offset + (byte_off >> 2u)];
+        float sc = e8m0_decode((sw >> ((byte_off & 3u) * 8u)) & 0xFFu) * 16384.0;
+        uvec4 w4 = input_w.values[w_row_base + (k0 >> 5u) + kh];
+        store_fp4_word(sw_write_base + 0u, w4.x, sc);
+        store_fp4_word(sw_write_base + 8u, w4.y, sc);
+        store_fp4_word(sw_write_base + 16u, w4.z, sc);
+        store_fp4_word(sw_write_base + 24u, w4.w, sc);
+  #endif
+#else
+  #if TILE_K == 32
+        uint g = k0 >> 5u;
+        uint byte_off = s_row_byte + g;
+        uint sw = scales.values[s_word_offset + (byte_off >> 2u)];
+        float sc = e8m0_decode((sw >> ((byte_off & 3u) * 8u)) & 0xFFu) * 256.0;
+        uvec4 w4 = input_w.values[w_row_base + (k0 >> 4u) + kh];
+        store_fp8_uvec4(sw_write_base, w4, sc);
+  #else
+        uint g = (k0 >> 5u) + kh;
+        uint byte_off = s_row_byte + g;
+        uint sw = scales.values[s_word_offset + (byte_off >> 2u)];
+        float sc = e8m0_decode((sw >> ((byte_off & 3u) * 8u)) & 0xFFu) * 256.0;
+        uint w_idx = w_row_base + (k0 >> 4u) + (kh << 1u);
+        store_fp8_uvec4(sw_write_base + 0u, input_w.values[w_idx], sc);
+        store_fp8_uvec4(sw_write_base + 16u, input_w.values[w_idx + 1u], sc);
+  #endif
+#endif
+      } else {
+        [[unroll]] for (uint i = 0u; i < (TK >> 1u); ++i) {
+          sW[sw_write_base + i] = bfloat16_t(0.0);
+        }
+      }
+      barrier();
+
+      // 3. NAX 16x16x16 BF16 coopMatMulAdd over TK (column-major sW, row-major sX).
+      if (sg_row_base < run_len) {
+        [[unroll]] for (uint ks = 0u; ks < TK; ks += MAT) {
+          B_T b0, b1;
+          coopMatLoad(b0, sW, sg_col_local * SW_STRIDE + ks, SW_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          coopMatLoad(b1, sW, (sg_col_local + 16u) * SW_STRIDE + ks, SW_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+
+          A_T a0;
+          coopMatLoad(a0, sX, sg_row_base * SX_STRIDE + ks, SX_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+          acc00 = coopMatMulAdd(a0, b0, acc00);
+          acc01 = coopMatMulAdd(a0, b1, acc01);
+
+          if ((sg_row_base + 16u) < run_len) {
+            A_T a1;
+            coopMatLoad(a1, sX, (sg_row_base + 16u) * SX_STRIDE + ks, SX_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            acc10 = coopMatMulAdd(a1, b0, acc10);
+            acc11 = coopMatMulAdd(a1, b1, acc11);
+          }
+#if TILE_M == 128
+          if ((sg_row_base + 32u) < run_len) {
+            A_T a2;
+            coopMatLoad(a2, sX, (sg_row_base + 32u) * SX_STRIDE + ks, SX_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            acc20 = coopMatMulAdd(a2, b0, acc20);
+            acc21 = coopMatMulAdd(a2, b1, acc21);
+          }
+          if ((sg_row_base + 48u) < run_len) {
+            A_T a3;
+            coopMatLoad(a3, sX, (sg_row_base + 48u) * SX_STRIDE + ks, SX_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            acc30 = coopMatMulAdd(a3, b0, acc30);
+            acc31 = coopMatMulAdd(a3, b1, acc31);
+          }
+#endif
+        }
+      }
+      barrier();
+    }
+
+    float gs_factor = 1.0;
+    if (has_gs) {
+      uint gs_idx = params.aux_size + ((params.flags & 2u) != 0u ? expert : 0u);
+      gs_factor = uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0;
+    }
+
+    // Two-phase drain reusing 4 KiB sDrain across sg_m = 0 and sg_m = 1.
+    for (uint phase = 0u; phase < 2u; ++phase) {
+      if (sg_m == phase && sg_row_base < run_len) {
+        drain_one(acc00, drain_base, lane, sg_row_base + 0u, run_len, r0, run_begin, N, out_col_base0, has_gs, gs_factor);
+        drain_one(acc01, drain_base, lane, sg_row_base + 0u, run_len, r0, run_begin, N, out_col_base1, has_gs, gs_factor);
+        if ((sg_row_base + 16u) < run_len) {
+          drain_one(acc10, drain_base, lane, sg_row_base + 16u, run_len, r0, run_begin, N, out_col_base0, has_gs, gs_factor);
+          drain_one(acc11, drain_base, lane, sg_row_base + 16u, run_len, r0, run_begin, N, out_col_base1, has_gs, gs_factor);
+        }
+#if TILE_M == 128
+        if ((sg_row_base + 32u) < run_len) {
+          drain_one(acc20, drain_base, lane, sg_row_base + 32u, run_len, r0, run_begin, N, out_col_base0, has_gs, gs_factor);
+          drain_one(acc21, drain_base, lane, sg_row_base + 32u, run_len, r0, run_begin, N, out_col_base1, has_gs, gs_factor);
+        }
+        if ((sg_row_base + 48u) < run_len) {
+          drain_one(acc30, drain_base, lane, sg_row_base + 48u, run_len, r0, run_begin, N, out_col_base0, has_gs, gs_factor);
+          drain_one(acc31, drain_base, lane, sg_row_base + 48u, run_len, r0, run_begin, N, out_col_base1, has_gs, gs_factor);
+        }
+#endif
+      }
+      barrier();
+    }
+    run_begin = run_end;
+  }
+}
