@@ -10609,14 +10609,57 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                 encoder.device().capabilities().device_name)) {
           vec_kernel =
               omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2Fast;
-          if (batch == 1u && params.matrix_n >= 65536u &&
-              params.matrix_k >= 4096u &&
+        }
+        // Large-vocab non-greedy lm_head (batch==1, N>=65536): mirror
+        // GreedyQuantizedArgmax's R2S16W2FastMidsbB1 (G13C / MLX_OMARCHY_LM_R2S16)
+        // and 1024-thread R2S32W2FastB1 (G14C/G13G/G16G/G17C / MLX_OMARCHY_LM_R2S32)
+        // selection so sampling, logprobs, and direct lm_head dispatches use the
+        // same 0-ULP wide GEMV instead of falling back to 128t R2S4W2 or 256t R2S8W2.
+        if (batch == 1u && params.matrix_n >= 65536u &&
+            (params.rhs_offset & 1u) == 0u && (params.shape[1] & 1u) == 0u) {
+          const char* lm_r2s16_env = omarchy::env_str("MLX_OMARCHY_LM_R2S16");
+          const char* lm_r2s32_env = omarchy::env_str("MLX_OMARCHY_LM_R2S32");
+          const bool lm_r2s32_forced = lm_r2s32_env != nullptr &&
+              lm_r2s32_env[0] != '\0' && std::strcmp(lm_r2s32_env, "0") != 0;
+          const bool lm_r2s16_want =
+              (lm_r2s16_env != nullptr && lm_r2s16_env[0] != '\0')
+                  ? (std::strcmp(lm_r2s16_env, "0") != 0)
+                  : (!lm_r2s32_forced &&
+                     omarchy::qmm_lm_r2s16_midsb_default_part(caps.device_name));
+          if (lm_r2s16_want && (params.matrix_k % 512u == 0u) &&
+              (params.matrix_n % 8u == 0u) &&
+              encoder.device().hardware_capabilities().subgroup_size == 32u &&
               caps.max_compute_work_group_invocations >= 512u &&
-              caps.max_compute_work_group_size[0] >= 512u &&
-              omarchy::qmm_lm_r2s16_midsb_default_part(caps.device_name)) {
+              caps.max_compute_work_group_size[0] >= 512u) {
             vec_kernel = omarchy::ComputeKernel::
                 QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1;
             qmm_groups = (params.matrix_n + 31u) / 32u;
+          } else {
+            const bool lm_r2s32_want =
+                (lm_r2s32_env != nullptr && lm_r2s32_env[0] != '\0')
+                    ? (std::strcmp(lm_r2s32_env, "0") != 0)
+                    : omarchy::qmm_lm_r2s32_default(caps.device_name);
+            if (lm_r2s32_want && !lm_r2s16_want &&
+                encoder.device().hardware_capabilities().subgroup_size == 32u &&
+                caps.max_compute_work_group_invocations >= 1024u &&
+                caps.max_compute_work_group_size[0] >= 1024u) {
+              const bool lm_fo = (params.matrix_k % 512u == 0u) &&
+                  (params.matrix_n % 8u == 0u) &&
+                  omarchy::qmm_g14c_fast_only_default_part(caps.device_name);
+              const char* lmb1_env = omarchy::env_str("MLX_OMARCHY_LM_B1");
+              const bool lmb1_allow =
+                  (lmb1_env == nullptr || lmb1_env[0] == '\0' ||
+                   std::strcmp(lmb1_env, "0") != 0);
+              if (lm_fo && lmb1_allow) {
+                vec_kernel = omarchy::ComputeKernel::
+                    QmmVecQ4WordSubgroupBF16R2S32W2FastB1;
+              } else {
+                vec_kernel = lm_fo
+                    ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2Fast
+                    : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2;
+              }
+              qmm_groups = (params.matrix_n + 63u) / 64u;
+            }
           }
         }
       }
