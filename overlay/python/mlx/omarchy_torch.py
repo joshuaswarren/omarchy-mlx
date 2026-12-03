@@ -5403,11 +5403,9 @@ _FUNC_SPECS = {
         a, num_samples, replacement),
     "rrelu_with_noise": lambda a, noise, lower=0.125, upper=1/3,
         training=False, **k: _rrelu_with_noise(a, noise, lower, upper, training),
-    "binary_cross_entropy_with_logits": _bce_logits,
     # softmax internals, PT-AL-ap (the forward loss family itself is
     # owned by PT-AL-r — one copy, no shadow entries here)
     "_log_softmax": _log_softmax,
-    "_softmax": _softmax_int,
     "_safe_softmax": _safe_softmax,
     "_softmax_backward_data": _softmax_backward_data,
     "_log_softmax_backward_data": _log_softmax_backward_data,
@@ -5839,7 +5837,7 @@ _FUNC_SPECS = {
     "upsample_trilinear3d": lambda a, os=None, ac=False, *p, output_size=None, **k: _upsample(
         a, os if os is not None else output_size, _up_scales(p, k, 3), "trilinear", k.get("align_corners", ac)),
     "softmax": _softmax,
-    "_softmax": lambda a, dim, half=False: mx.softmax(a, axis=dim),
+    "_softmax": _softmax_int,
     "gelu": lambda a, approximate="none": _gelu_tanh(a) if approximate == "tanh" else 0.5 * a * (1.0 + mx.erf(a / math.sqrt(2.0))),
     "silu": lambda a, inplace=False: a * mx.sigmoid(a),
     "relu": lambda a, inplace=False: mx.maximum(a, 0.0),
