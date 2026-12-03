@@ -629,6 +629,7 @@ CapabilityReport collect_capabilities(
   caps.cooperative_matrix_bf16_8 = false;
   caps.cooperative_matrix_s8_16 = false;
   bool has_coopmat_ext = false;
+  bool has_shader_core_props2 = false;
 #ifdef OMARCHY_BF16_CMAT
   bool has_bf16_ext = false;
 #endif
@@ -672,6 +673,11 @@ CapabilityReport collect_capabilities(
         } else if (
             std::strcmp(e.extensionName, "VK_KHR_push_descriptor") == 0) {
           caps.push_descriptor = true;
+        } else if (
+            std::strcmp(
+                e.extensionName,
+                VK_AMD_SHADER_CORE_PROPERTIES_2_EXTENSION_NAME) == 0) {
+          has_shader_core_props2 = true;
 #ifdef OMARCHY_BF16_CMAT
         } else if (
             std::strcmp(e.extensionName, VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME) ==
@@ -681,6 +687,15 @@ CapabilityReport collect_capabilities(
         }
       }
     }
+  }
+  if (has_shader_core_props2) {
+    VkPhysicalDeviceShaderCoreProperties2AMD core_props2{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_PROPERTIES_2_AMD};
+    VkPhysicalDeviceProperties2 core_query{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    core_query.pNext = &core_props2;
+    it.GetPhysicalDeviceProperties2(pd, &core_query);
+    caps.shader_core_count = core_props2.activeComputeUnitCount;
   }
   // bf16 cooperative matrices need VK_KHR_shader_bfloat16 with both the
   // type and the cooperative-matrix feature. Its feature struct is queried

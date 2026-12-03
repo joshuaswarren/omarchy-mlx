@@ -11,8 +11,10 @@
 // `max_recommended_working_set_size` and `gpu_cores` are NOT invented. The
 // former is computed each first call from /proc/meminfo MemTotal and the
 // Vulkan-reported unified heap (see working_set_size below); the latter
-// is omitted entirely unless the device-tree compatible string matches a
-// chip-id in the static gpu_cores_for_ map.
+// prefers the Vulkan driver's live active compute-unit count
+// (VK_AMD_shader_core_properties2::activeComputeUnitCount) when available
+// and otherwise falls back to the static chip-id map (omitted entirely for
+// unknown chips).
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -258,12 +260,16 @@ device_info(int device_index) {
     info["max_storage_buffer_range"] =
         static_cast<size_t>(caps.max_storage_buffer_range);
     info["timestamp_period_ns"] = static_cast<size_t>(caps.timestamp_period);
-    // Marketing name and GPU core count come from the device tree, NOT
-    // from Honeykrisp (which does not expose GPU cores). The chip-id
-    // table is the only source: an unknown chip leaves both keys absent
-    // rather than reporting a guessed number. Compatible tokens are
-    // NUL-separated in the DT blob; interior NULs become single spaces
-    // so the reported string is a normal printable compatible list.
+    // Marketing name comes from the device tree's chip-id table (unknown chips
+    // leave both marketing_name and gpu_cores absent rather than guessing).
+    // For known chips, prefer the Vulkan driver's live active compute-unit
+    // count (VK_AMD_shader_core_properties2::activeComputeUnitCount, e.g.
+    // Borealis's agx_get_num_cores() from the kernel's fused core_masks) so
+    // binned dies report their real core count rather than the top bin in
+    // kChipIdTable; fall back to the table when the driver reports 0 or when
+    // running a simulated capability profile. Compatible tokens are
+    // NUL-separated in the DT blob; interior NULs become single spaces so the
+    // reported string is a normal printable compatible list.
     static const std::string dt_compatible_raw = read_dt_compatible();
     if (!dt_compatible_raw.empty()) {
       std::string dt_compatible = dt_compatible_raw;
@@ -271,7 +277,8 @@ device_info(int device_index) {
       info["chip_compatible"] = dt_compatible;
       if (const ChipIdEntry* chip = find_chip_entry(dt_compatible_raw)) {
         info["marketing_name"] = chip->marketing_name;
-        info["gpu_cores"] = chip->gpu_cores;
+        info["gpu_cores"] = omarchy::resolve_gpu_cores(
+            caps.simulated ? 0u : caps.shader_core_count, chip->gpu_cores);
       }
     }
     if (caps.simulated) {
