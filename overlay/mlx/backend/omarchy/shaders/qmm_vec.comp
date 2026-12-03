@@ -5149,38 +5149,68 @@ void main() {
               scale_bias.values[scale_addr >> 2u], scale_addr & 3u));
           uint xb = params.lhs_offset + b * params.matrix_k + wp * 16u;
           FP_WORD_X16(xb)
-          float v0 = scale * fp4_decode(word_lo & 0xFu);
-          float v1 = scale * fp4_decode((word_lo >> 4u) & 0xFu);
-          float v2 = scale * fp4_decode((word_lo >> 8u) & 0xFu);
-          float v3 = scale * fp4_decode((word_lo >> 12u) & 0xFu);
-          float v4 = scale * fp4_decode((word_lo >> 16u) & 0xFu);
-          float v5 = scale * fp4_decode((word_lo >> 20u) & 0xFu);
-          float v6 = scale * fp4_decode((word_lo >> 24u) & 0xFu);
-          float v7 = scale * fp4_decode((word_lo >> 28u) & 0xFu);
-          float w0v = scale * fp4_decode(word_hi & 0xFu);
-          float w1v = scale * fp4_decode((word_hi >> 4u) & 0xFu);
-          float w2v = scale * fp4_decode((word_hi >> 8u) & 0xFu);
-          float w3v = scale * fp4_decode((word_hi >> 12u) & 0xFu);
-          float w4v = scale * fp4_decode((word_hi >> 16u) & 0xFu);
-          float w5v = scale * fp4_decode((word_hi >> 20u) & 0xFu);
-          float w6v = scale * fp4_decode((word_hi >> 24u) & 0xFu);
-          float w7v = scale * fp4_decode((word_hi >> 28u) & 0xFu);
+          // Paired fp4 decode: two nibbles ride one unpackHalf2x16.
+          // The e2m1 sign bit moves to the fp16 sign position in the
+          // packed word, so the conversion produces the signed pair
+          // directly; the * 16384.0 * scale sequence keeps the scalar
+          // path's per-element product order (each step an exact
+          // power-of-two scale, so the bits match fp4_decode exactly).
+          vec2 v01 = unpackHalf2x16(
+              ((word_lo & 0x77u) << 9u & 0x0E00u) |
+              ((word_lo & 0x88u) << 12u & 0x8000u) |
+              ((word_lo & 0x77u) << 21u & 0x0E000000u) |
+              ((word_lo & 0x88u) << 24u & 0x80000000u)) * 16384.0 * scale;
+          vec2 v23 = unpackHalf2x16(
+              ((word_lo & 0x7700u) << 1u & 0x0E00u) |
+              ((word_lo & 0x8800u) << 4u & 0x8000u) |
+              ((word_lo & 0x7700u) << 13u & 0x0E000000u) |
+              ((word_lo & 0x8800u) << 16u & 0x80000000u)) * 16384.0 * scale;
+          vec2 v45 = unpackHalf2x16(
+              ((word_lo & 0x770000u) >> 7u & 0x0E00u) |
+              ((word_lo & 0x880000u) >> 4u & 0x8000u) |
+              ((word_lo & 0x770000u) << 5u & 0x0E000000u) |
+              ((word_lo & 0x880000u) << 8u & 0x80000000u)) * 16384.0 * scale;
+          vec2 v67 = unpackHalf2x16(
+              ((word_lo & 0x77000000u) >> 15u & 0x0E00u) |
+              ((word_lo & 0x88000000u) >> 12u & 0x8000u) |
+              ((word_lo & 0x77000000u) >> 3u & 0x0E000000u) |
+              ((word_lo & 0x88000000u) & 0x80000000u)) * 16384.0 * scale;
+          vec2 w01 = unpackHalf2x16(
+              ((word_hi & 0x77u) << 9u & 0x0E00u) |
+              ((word_hi & 0x88u) << 12u & 0x8000u) |
+              ((word_hi & 0x77u) << 21u & 0x0E000000u) |
+              ((word_hi & 0x88u) << 24u & 0x80000000u)) * 16384.0 * scale;
+          vec2 w23 = unpackHalf2x16(
+              ((word_hi & 0x7700u) << 1u & 0x0E00u) |
+              ((word_hi & 0x8800u) << 4u & 0x8000u) |
+              ((word_hi & 0x7700u) << 13u & 0x0E000000u) |
+              ((word_hi & 0x8800u) << 16u & 0x80000000u)) * 16384.0 * scale;
+          vec2 w45 = unpackHalf2x16(
+              ((word_hi & 0x770000u) >> 7u & 0x0E00u) |
+              ((word_hi & 0x880000u) >> 4u & 0x8000u) |
+              ((word_hi & 0x770000u) << 5u & 0x0E000000u) |
+              ((word_hi & 0x880000u) << 8u & 0x80000000u)) * 16384.0 * scale;
+          vec2 w67 = unpackHalf2x16(
+              ((word_hi & 0x77000000u) >> 15u & 0x0E00u) |
+              ((word_hi & 0x88000000u) >> 12u & 0x8000u) |
+              ((word_hi & 0x77000000u) >> 3u & 0x0E000000u) |
+              ((word_hi & 0x88000000u) & 0x80000000u)) * 16384.0 * scale;
           precise float inner_lo = fma(
-              x7, v7,
-              fma(x6, v6,
-                  fma(x5, v5,
-                      fma(x4, v4,
-                          fma(x3, v3,
-                              fma(x2, v2,
-                                  fma(x1, v1, x0 * v0)))))));
+              x7, v67.y,
+              fma(x6, v67.x,
+                  fma(x5, v45.y,
+                      fma(x4, v45.x,
+                          fma(x3, v23.y,
+                              fma(x2, v23.x,
+                                  fma(x1, v01.y, x0 * v01.x)))))));
           precise float inner_hi = fma(
-              x15, w7v,
-              fma(x14, w6v,
-                  fma(x13, w5v,
-                      fma(x12, w4v,
-                          fma(x11, w3v,
-                              fma(x10, w2v,
-                                  fma(x9, w1v, x8 * w0v)))))));
+              x15, w67.y,
+              fma(x14, w67.x,
+                  fma(x13, w45.y,
+                      fma(x12, w45.x,
+                          fma(x11, w23.y,
+                              fma(x10, w23.x,
+                                  fma(x9, w01.y, x8 * w01.x)))))));
           accumulator += inner_lo;
           accumulator += inner_hi;
         }
