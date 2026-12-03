@@ -2647,13 +2647,16 @@ TEST_CASE("BEY-05 G13C resnorm env force-on overrides") {
   EnvScope vec4("MLX_OMARCHY_RESNORM_VEC4");
   EnvScope r2s32("MLX_OMARCHY_RESNORM_R2S32");
 
-  // Unset: the device tables rule - both routes off on G13C at every width,
+  // Unset: the device tables rule - 2048 off on G13C; the 4096 carve-outs on,
   // and R2S32W2 stays G14C-only (2048 and 4096 alike).
   unsetenv("MLX_OMARCHY_RESNORM_VEC4");
   unsetenv("MLX_OMARCHY_RESNORM_R2S32");
   CHECK(!qmm_resnorm_vec4_default(g13c));
   CHECK(!qmm_resnorm_r2s32_default(g13c, 2048u));
-  CHECK(!qmm_resnorm_r2s32_default(g13c, 4096u));
+  // The pre-existing G13C@4096 default-on carve-outs stay on under unset
+  // env (R2S32W2 and Vec4 at the 4096 width); only 2048 is off on G13C.
+  CHECK(qmm_resnorm_r2s32_default(g13c, 4096u));
+  CHECK(qmm_resnorm_vec4_default(g13c, 4096u));
   CHECK(qmm_resnorm_r2s32_default(g14c, 2048u));
 
   // =0 force-disables everywhere, winning over the device tables - both
@@ -2664,6 +2667,7 @@ TEST_CASE("BEY-05 G13C resnorm env force-on overrides") {
   CHECK(!qmm_resnorm_vec4_default(g14c));
   CHECK(!qmm_resnorm_r2s32_default(g14c, 2048u));
   CHECK(!qmm_resnorm_r2s32_default(g13c, 2048u));
+  // =0 also kills the pre-existing G13C@4096 default-on carve-outs.
   CHECK(!qmm_resnorm_vec4_default(g13c, 4096u));
 
   // =1 force-enables on any device: the BEY-05 G13C lm_head probe cells
