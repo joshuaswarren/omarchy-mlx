@@ -3599,6 +3599,10 @@ class TestHistogramFamily(unittest.TestCase):
         """PT-AL-ah: constant_pad_nd, reflection/replication pads and
         their backwards — pad pairs are last-dim-first; backwards fold
         the pad region onto edge/mirror input indices."""
+    def test_pool_extras_parity(self):
+        """PT-AL-ad: adaptive pools (floor/ceil bounds), fractional pools
+        (generate_intervals + rank-specific sample order), and max_unpool
+        (last-wins scatter) — values and i64 indices vs aten."""
         import mlx.core as mx
         import numpy as np
         import torch
@@ -4291,6 +4295,8 @@ class TestHistogramFamily(unittest.TestCase):
         # deferrals
         with self.assertRaises(NotImplementedError):
             ATEN_TABLE["smooth_l1_loss"](xm, ym, 1, 0.0)
+            ATEN_TABLE["reflection_pad1d"](mx.array(torch.randn(1, 5).numpy()),
+                                           [5, 0])
         with self.assertRaises(NotImplementedError):
             ATEN_TABLE["multi_margin_loss"](
                 mx.array(mm.numpy()), mx.array(mt.numpy()), 3, 1.0,
@@ -4363,6 +4369,123 @@ class TestHistogramFamily(unittest.TestCase):
         self.assertRaises(Exception, got, "masked_scatter",
                           m, mx.array(full.numpy()),
                           mx.array(np.array([1.0, 2.0])))
+
+        torch.manual_seed(0)
+
+        def to_t(a):
+            return torch.from_numpy(np.array(a))
+
+        def close_v(g, r):
+            g = to_t(g)
+            self.assertEqual(tuple(g.shape), tuple(r.shape))
+            self.assertTrue(torch.allclose(g, r, atol=1e-5), (g, r))
+
+        def close_vi(g, r):
+            gv, gi = to_t(g[0]), torch.from_numpy(
+                np.array(g[1]).astype("int64"))
+            rv, ri = r
+            self.assertEqual(tuple(gv.shape), tuple(rv.shape))
+            self.assertTrue(torch.allclose(gv, rv, atol=1e-5), (gv, rv))
+            self.assertTrue(torch.equal(gi, ri), (gi, ri))
+
+        x3 = torch.randn(1, 2, 5)
+        x4 = torch.randn(1, 2, 4, 5)
+        x5 = torch.randn(1, 2, 4, 4, 5)
+        m3, m4, m5 = (mx.array(t.numpy()) for t in (x3, x4, x5))
+
+        # adaptive avg — all ranks plus the underscore spellings
+        close_v(ATEN_TABLE["adaptive_avg_pool1d"](m3, [3]),
+                torch.ops.aten.adaptive_avg_pool1d(x3, [3]))
+        close_v(ATEN_TABLE["adaptive_avg_pool2d"](m4, [2, 3]),
+                torch.ops.aten.adaptive_avg_pool2d(x4, [2, 3]))
+        close_v(ATEN_TABLE["adaptive_avg_pool3d"](m5, [2, 2, 3]),
+                torch.ops.aten.adaptive_avg_pool3d(x5, [2, 2, 3]))
+        close_v(ATEN_TABLE["_adaptive_avg_pool2d"](m4, [3, 4]),
+                torch.ops.aten._adaptive_avg_pool2d(x4, [3, 4]))
+        close_v(ATEN_TABLE["_adaptive_avg_pool3d"](m5, [3, 3, 4]),
+                torch.ops.aten._adaptive_avg_pool3d(x5, [3, 3, 4]))
+
+        # adaptive max — values + flat per-plane indices (ties first-wins)
+        close_vi(ATEN_TABLE["adaptive_max_pool1d"](m3, [3]),
+                 torch.ops.aten.adaptive_max_pool1d(x3, [3]))
+        close_vi(ATEN_TABLE["adaptive_max_pool2d"](m4, [2, 3]),
+                 torch.ops.aten.adaptive_max_pool2d(x4, [2, 3]))
+        close_vi(ATEN_TABLE["adaptive_max_pool3d"](m5, [2, 2, 3]),
+                 torch.ops.aten.adaptive_max_pool3d(x5, [2, 2, 3]))
+        # unbatched (C, *spatial)
+        xu = torch.randn(2, 4, 5)
+        close_vi(ATEN_TABLE["adaptive_max_pool2d"](mx.array(xu.numpy()), [2, 3]),
+                 torch.ops.aten.adaptive_max_pool2d(xu, [2, 3]))
+
+        # fractional — boundary sequence + per-plane samples
+        rs2 = torch.rand(1, 2, 2)
+        rs3 = torch.rand(1, 2, 3)
+        close_vi(ATEN_TABLE["fractional_max_pool2d"](
+                     m4, [2, 2], [2, 3], mx.array(rs2.numpy())),
+                 torch.ops.aten.fractional_max_pool2d(
+                     x4, [2, 2], [2, 3], rs2))
+        close_vi(ATEN_TABLE["fractional_max_pool3d"](
+                     m5, [2, 2, 2], [2, 2, 3], mx.array(rs3.numpy())),
+                 torch.ops.aten.fractional_max_pool3d(
+                     x5, [2, 2, 2], [2, 2, 3], rs3))
+        # generate_intervals runs in the input's scalar_t — f32 and f64
+        # diverge at in=129/out=108/k=2 for this sample (window start
+        # 116 vs 115 at out index 97)
+        s_div = 0.7322831306505554
+        for dt in (torch.float32, torch.float64):
+            xw = torch.randn(1, 1, 2, 129).to(dt)
+            rsw = torch.tensor([[[s_div, 0.5]]]).to(dt)
+            gw, rw = (ATEN_TABLE["fractional_max_pool2d"](
+                          mx.array(xw.numpy()), [1, 2], [1, 108],
+                          mx.array(rsw.numpy())),
+                      torch.ops.aten.fractional_max_pool2d(
+                          xw, [1, 2], [1, 108], rsw))
+            self.assertTrue(torch.equal(
+                torch.from_numpy(np.array(gw[1]).astype("int64")), rw[1]))
+            self.assertTrue(torch.allclose(
+                to_t(gw[0]).double(), rw[0].double(), atol=1e-5))
+
+        # max_unpool — zeros elsewhere, last-wins on overlaps
+        x = torch.randn(1, 2, 4, 4)
+        v, i = torch.ops.aten.max_pool2d_with_indices(x, [2, 2])
+        close_v(ATEN_TABLE["max_unpool2d"](
+                    mx.array(v.numpy()), mx.array(i.numpy()), [4, 4]),
+                torch.ops.aten.max_unpool2d(v, i, [4, 4]))
+        x = torch.randn(1, 2, 4, 4, 4)
+        v, i = torch.ops.aten.max_pool3d_with_indices(x, [2, 2, 2])
+        close_v(ATEN_TABLE["max_unpool3d"](
+                    mx.array(v.numpy()), mx.array(i.numpy()),
+                    [4, 4, 4], [2, 2, 2], [1, 1, 1]),
+                torch.ops.aten.max_unpool3d(
+                    v, i, [4, 4, 4], [2, 2, 2], [1, 1, 1]))
+        # unbatched (C, H, W) input — aten accepts it as a valid shape
+        xu = torch.randn(2, 4, 4)
+        vu, iu = torch.ops.aten.max_pool2d_with_indices(xu, [2, 2])
+        close_v(ATEN_TABLE["max_unpool2d"](
+                    mx.array(vu.numpy()), mx.array(iu.numpy()), [4, 4]),
+                torch.ops.aten.max_unpool2d(vu, iu, [4, 4]))
+        # overlapping indices — the highest source column wins each
+        # target (at scatter time); aten's own winner is a race, so
+        # assert the contract value directly
+        vo = torch.tensor([[[[1., 2.], [3., 4.]]]])
+        io = torch.tensor([[[[0, 0], [0, 3]]]], dtype=torch.int64)
+        close_v(ATEN_TABLE["max_unpool2d"](
+                    mx.array(vo.numpy()), mx.array(io.numpy()), [2, 2]),
+                torch.tensor([[[[3., 0.], [0., 4.]]]]))
+        # large volume: output_hw * pooled_K passes 2**31 at 360x480 with
+        # a 2x2 pool — the scatter score must not fold in the target index
+        xl = torch.randn(1, 1, 180, 240)
+        il = torch.randperm(360 * 480)[:180 * 240].reshape(1, 1, 180, 240)
+        close_v(ATEN_TABLE["max_unpool2d"](
+                    mx.array(xl.numpy()), mx.array(il.numpy()),
+                    [360, 480]),
+                torch.ops.aten.max_unpool2d(xl, il, [360, 480]))
+        # fractional_max_pool requires one random_samples row per plane
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["fractional_max_pool2d"](
+                mx.array(x.numpy()), [2, 2], [4, 4],
+                mx.array(torch.rand(1, 2).numpy()))
+
 
     def test_fft_variants_parity(self):
         """PT-AL-t: rfft2/rfftn/irfft2/irfftn direct, hfft/ihfft and the
@@ -4920,6 +5043,162 @@ class TestHistogramFamily(unittest.TestCase):
         g = G("rrelu_with_noise", M(torch.tensor([-1.0, 1.0])),
               M(torch.zeros(2)), 0.2, 0.4, False)
         self.assertTrue(np.isclose(g[0], -0.3) and g[1] == 1.0)
+
+
+
+
+    def test_mutation_stragglers_parity(self):
+        """PT-AL-al: in-place/write spellings (add_, fill(.Scalar/.Tensor),
+        zero, copy, float_power_, floor_divide_, bitwise/logical *_,
+        clamp_, conj_physical_, cumsum_, gelu_, silu_, mish_, negative_,
+        t_, transpose_, tril_, triu_, unsqueeze_, as_strided,
+        as_strided_scatter) and the functional stragglers gcd/lcm/cosh/
+        sinh/not_equal — parity vs torch's in-place variants on fresh
+        tensors."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        def to_t(v):
+            return torch.from_numpy(np.array(v))
+
+        def eq(got, ref, tol=1e-6):
+            g, r = to_t(got), ref
+            self.assertTrue(torch.allclose(g.float(), r.float(),
+                                           atol=tol, equal_nan=True),
+                            (g, r))
+
+        torch.manual_seed(0)
+        x = torch.randn(3, 4)
+        m = mx.array(x.numpy())
+        xi = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+        mi = mx.array(xi.numpy())
+
+        # write spellings on fresh tensors vs aten in-place variants
+        eq(ATEN_TABLE["add_"](m, m, 2.0),
+           x.clone().add_(x, alpha=2.0))
+        eq(ATEN_TABLE["fill"](m, 7.0), torch.ops.aten.fill(x.clone(), 7.0))
+        eq(ATEN_TABLE["fill_"](m, mx.array(9.0)),
+           torch.ops.aten.fill.Tensor(x.clone(), torch.tensor(9.0)))
+        eq(ATEN_TABLE["zero"](m), torch.ops.aten.zero(x.clone()))
+        eq(ATEN_TABLE["zero_"](m), x.clone().zero_())
+        eq(ATEN_TABLE["copy"](mi, mx.array([[1.5, 2.5]])),
+           torch.ops.aten.copy(xi.clone(), torch.tensor([[1.5, 2.5]])))
+        self.assertEqual(
+            np.array(ATEN_TABLE["copy"](
+                mi, mx.array([[1.5, 2.5]]))).dtype, np.int32)
+        # float_power_ defers unconditionally — the in-place float64
+        # result cannot be represented on the backend.
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["float_power_"](
+                mx.array(np.array([2.0, 3.0]), dtype=mx.float64),
+                mx.array(np.array([3.0, 2.0])))
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["float_power_"](
+                mx.array(np.array([2.0])), mx.array(np.array([3.0])))
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["float_power_"](
+                mx.array(np.array([2])), mx.array(np.array([3])))
+        eq(ATEN_TABLE["floor_divide_"](
+               mx.array(np.array([-7.0, 7.0])), mx.array(np.array([2.0]))),
+           torch.tensor([-7.0, 7.0]).floor_divide_(
+               torch.tensor([2.0, 2.0])))
+
+        # gcd/lcm are integer-only
+        eq(ATEN_TABLE["gcd"](mi, mx.array(np.array([[8, 27], [4, 6]]))),
+           torch.gcd(xi, torch.tensor([[8, 27], [4, 6]])))
+        eq(ATEN_TABLE["lcm_"](mi, mx.array(np.array([[8, 27], [4, 6]]))),
+           xi.clone().lcm_(torch.tensor([[8, 27], [4, 6]])))
+        # lcm divides by the gcd before multiplying — int32
+        # lcm(65536,65536) must not overflow to 0
+        lo = torch.tensor([65536, 65536, -65536, 0, 46341, 6],
+                          dtype=torch.int32)
+        ro = torch.tensor([65536, -65536, 65536, 0, 3, 15],
+                          dtype=torch.int32)
+        eq(ATEN_TABLE["lcm"](mx.array(lo.numpy()),
+                             mx.array(ro.numpy())),
+           torch.lcm(lo, ro))
+        self.assertRaises(Exception, ATEN_TABLE["gcd"],
+                          m, m)
+
+        # functional stragglers
+        eq(ATEN_TABLE["cosh"](m), torch.cosh(x))
+        eq(ATEN_TABLE["sinh"](m), torch.sinh(x))
+        eq(ATEN_TABLE["not_equal"](m, mx.zeros(x.shape)),
+           torch.not_equal(x, torch.zeros(3, 4)))
+
+        # bitwise/logical in-place spellings share the functional
+        # lowerings, incl. masked shift counts >= bitwidth
+        yi = torch.tensor([[1, 0], [0, 1]], dtype=torch.int32)
+        myi = mx.array(yi.numpy())
+        for n in ("bitwise_and", "bitwise_or", "bitwise_xor"):
+            eq(ATEN_TABLE[n + "_"](mi, myi),
+               getattr(torch.ops.aten, n + "_")(xi.clone(), yi))
+        sh = torch.tensor([[0, 33], [1, 3]], dtype=torch.int32)
+        eq(ATEN_TABLE["bitwise_left_shift_"](mi, mx.array(sh.numpy())),
+           xi.clone().bitwise_left_shift_(sh))
+        eq(ATEN_TABLE["bitwise_right_shift_"](mi, mx.array(sh.numpy())),
+           xi.clone().bitwise_right_shift_(sh))
+        xb = torch.tensor([[True, False], [False, True]])
+        mb = mx.array(xb.numpy())
+        eq(ATEN_TABLE["logical_and_"](mb, mx.array(xb.flip(0).numpy())),
+           xb.clone().logical_and_(xb.flip(0)))
+        eq(ATEN_TABLE["logical_or_"](mb, mx.array(xb.flip(0).numpy())),
+           xb.clone().logical_or_(xb.flip(0)))
+        eq(ATEN_TABLE["logical_not_"](mb), xb.clone().logical_not_())
+        # in-place logical on a float dst: aten casts the bool result
+        # back to self dtype (1.0/0.0), it does not produce bool
+        xf = torch.tensor([1.5, 0.0]); mf = mx.array(xf.numpy())
+        for n in ("logical_and", "logical_or"):
+            got = ATEN_TABLE[n + "_"](
+                mf, mx.array(xf.flip(0).numpy()))
+            ref = xf.clone()
+            getattr(ref, n + "_")(xf.flip(0))
+            eq(got, ref)
+            self.assertEqual(np.array(got).dtype, np.float32)
+        got = ATEN_TABLE["logical_not_"](mf)
+        self.assertEqual(np.array(got).dtype, np.float32)
+        eq(got, xf.clone().logical_not_())
+
+        # unary/reduce/view in-place spellings
+        eq(ATEN_TABLE["clamp_"](mx.array(np.array([-5.0, 3.0])), -1, 1),
+           torch.tensor([-5.0, 3.0]).clamp_(min=-1, max=1))
+        eq(ATEN_TABLE["conj_physical_"](m), x.clone().conj_physical_())
+        eq(ATEN_TABLE["cumsum_"](m, 1), x.clone().cumsum_(1))
+        eq(ATEN_TABLE["gelu_"](m), torch.ops.aten.gelu_(x.clone()))
+        eq(ATEN_TABLE["silu_"](m), torch.ops.aten.silu_(x.clone()))
+        eq(ATEN_TABLE["mish_"](m), torch.ops.aten.mish_(x.clone()))
+        eq(ATEN_TABLE["negative_"](m), torch.ops.aten.negative_(x.clone()))
+        # gelu_ shares functional gelu's 1.702 tanh approximation
+        self.assertTrue(np.array_equal(
+            np.array(ATEN_TABLE["gelu_"](m, approximate="tanh")),
+            np.array(ATEN_TABLE["gelu"](m, approximate="tanh"))))
+
+        x2 = torch.randn(2, 3)
+        m2 = mx.array(x2.numpy())
+        eq(ATEN_TABLE["t_"](m2), x2.clone().t_())
+        eq(ATEN_TABLE["transpose_"](m, 0, 1), x.clone().transpose_(0, 1))
+        eq(ATEN_TABLE["tril_"](m, -1), x.clone().tril_(-1))
+        eq(ATEN_TABLE["triu_"](m, 1), x.clone().triu_(1))
+        eq(ATEN_TABLE["unsqueeze_"](m, 1), x.clone().unsqueeze_(1))
+        self.assertRaises(Exception, ATEN_TABLE["t_"],
+                          mx.array(np.zeros((2, 3, 4))))
+
+        # as_strided family
+        eq(ATEN_TABLE["as_strided"](m2, (2, 2), (3, 1), 1),
+           torch.ops.aten.as_strided(x2, (2, 2), (3, 1), 1))
+        eq(ATEN_TABLE["as_strided_"](m2, (2, 2), (3, 1)),
+           x2.clone().as_strided_((2, 2), (3, 1)))
+        eq(ATEN_TABLE["as_strided_scatter"](
+               mx.zeros((4, 5)), mx.ones((2, 3)), (2, 3), (5, 1), 6),
+           torch.ops.aten.as_strided_scatter(
+               torch.zeros(4, 5), torch.ones(2, 3), (2, 3), (5, 1), 6))
+        self.assertRaises(Exception, ATEN_TABLE["as_strided_scatter"],
+                          mx.zeros((4, 5)), mx.ones((2, 3, 1)),
+                          (2, 3), (5, 1), 6)
+
 
 
 

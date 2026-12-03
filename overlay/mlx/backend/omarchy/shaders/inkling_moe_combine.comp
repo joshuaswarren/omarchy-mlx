@@ -11,6 +11,7 @@
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -67,8 +68,21 @@ void main() {
 
   uint e_base = params.lhs_offset + t * K * D + d;
   uint w_base = params.rhs_offset + t * K;
+  const uint CHUNK = 4u;
   float acc = 0.0;
-  for (uint k = 0u; k < K; ++k) {
+  uint k = 0u;
+  for (; k + (CHUNK - 1u) < K; k += CHUNK) {
+    float ev[CHUNK];
+    float wv[CHUNK];
+    [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+      ev[i] = bf16_load(exp_data.values[e_base + (k + i) * D]);
+      wv[i] = wt_data.values[w_base + k + i];
+    }
+    [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+      acc = fma(ev[i], wv[i], acc);
+    }
+  }
+  for (; k < K; ++k) {
     acc = fma(bf16_load(exp_data.values[e_base + k * D]), wt_data.values[w_base + k], acc);
   }
   out_data.values[params.output_offset + idx] = bf16_store(acc);

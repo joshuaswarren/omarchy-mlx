@@ -3,6 +3,7 @@
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
 #ifdef USE_SG32
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
@@ -78,10 +79,54 @@ void main() {
 
   uint q_base = params.aux_offset + q * D;
   float scale = params.alpha;
+  const uint D_CHUNK = 4u;
   for (uint m0 = 0u; m0 < M; m0 += 4u) {
     uint chunk = min(4u, M - m0);
     float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-    for (uint d = tid; d < D; d += 256u) {
+    uint d = tid;
+    if (chunk == 4u) {
+      for (; d + (D_CHUNK - 1u) * 256u < D; d += D_CHUNK * 256u) {
+        float qv[D_CHUNK];
+        float s0[D_CHUNK];
+        float s1[D_CHUNK];
+        float s2[D_CHUNK];
+        float s3[D_CHUNK];
+        [[unroll]] for (uint i = 0u; i < D_CHUNK; ++i) {
+          uint di = d + i * 256u;
+          qv[i] = queries_data.values[q_base + di];
+          s0[i] = read_state(m0, K, t, N, D, di);
+          s1[i] = read_state(m0 + 1u, K, t, N, D, di);
+          s2[i] = read_state(m0 + 2u, K, t, N, D, di);
+          s3[i] = read_state(m0 + 3u, K, t, N, D, di);
+        }
+        [[unroll]] for (uint i = 0u; i < D_CHUNK; ++i) {
+          a0 = fma(s0[i], qv[i], a0);
+          a1 = fma(s1[i], qv[i], a1);
+          a2 = fma(s2[i], qv[i], a2);
+          a3 = fma(s3[i], qv[i], a3);
+        }
+      }
+    } else {
+      for (; d + (D_CHUNK - 1u) * 256u < D; d += D_CHUNK * 256u) {
+        float qv[D_CHUNK];
+        float s0[D_CHUNK];
+        float s1[D_CHUNK];
+        float s2[D_CHUNK];
+        [[unroll]] for (uint i = 0u; i < D_CHUNK; ++i) {
+          uint di = d + i * 256u;
+          qv[i] = queries_data.values[q_base + di];
+          s0[i] = read_state(m0, K, t, N, D, di);
+          s1[i] = (chunk > 1u) ? read_state(m0 + 1u, K, t, N, D, di) : 0.0;
+          s2[i] = (chunk > 2u) ? read_state(m0 + 2u, K, t, N, D, di) : 0.0;
+        }
+        [[unroll]] for (uint i = 0u; i < D_CHUNK; ++i) {
+          a0 = fma(s0[i], qv[i], a0);
+          if (chunk > 1u) a1 = fma(s1[i], qv[i], a1);
+          if (chunk > 2u) a2 = fma(s2[i], qv[i], a2);
+        }
+      }
+    }
+    for (; d < D; d += 256u) {
       float qv = queries_data.values[q_base + d];
       a0 = fma(read_state(m0, K, t, N, D, d), qv, a0);
       if (chunk > 1u) a1 = fma(read_state(m0 + 1u, K, t, N, D, d), qv, a1);
@@ -132,10 +177,23 @@ void main() {
   uint p_base = params.rhs_offset + t * D;
   uint o_base = params.output_offset + (t * Q + q) * D;
   float w_partial = s_w[K];
+  const uint M_CHUNK = 4u;
   float sum_sq = 0.0;
   for (uint d = tid; d < D; d += 256u) {
     float acc = w_partial * partial_data.values[p_base + d];
-    for (uint m = 0u; m < K; ++m) {
+    uint m = 0u;
+    for (; m + (M_CHUNK - 1u) < K; m += M_CHUNK) {
+      float bv[M_CHUNK];
+      float wv[M_CHUNK];
+      [[unroll]] for (uint i = 0u; i < M_CHUNK; ++i) {
+        bv[i] = blocks_data.values[params.lhs_offset + ((m + i) * N + t) * D + d];
+        wv[i] = s_w[m + i];
+      }
+      [[unroll]] for (uint i = 0u; i < M_CHUNK; ++i) {
+        acc = fma(wv[i], bv[i], acc);
+      }
+    }
+    for (; m < K; ++m) {
       acc = fma(s_w[m], blocks_data.values[params.lhs_offset + (m * N + t) * D + d], acc);
     }
     if (use_smem) {
@@ -156,13 +214,39 @@ void main() {
   bool nw_bf16 = (params.flags & 1u) != 0u;
   uint nw_base = params.shape[0] + (((params.flags & 2u) != 0u) ? (q * D) : 0u);
   if (use_smem) {
-    for (uint d = tid; d < D; d += 256u) {
+    const uint O_CHUNK = 8u;
+    uint d = tid;
+    for (; d + (O_CHUNK - 1u) * 256u < D; d += O_CHUNK * 256u) {
+      float av[O_CHUNK];
+      float nw[O_CHUNK];
+      [[unroll]] for (uint i = 0u; i < O_CHUNK; ++i) {
+        uint di = d + i * 256u;
+        av[i] = s_acc[di];
+        nw[i] = load_nw(nw_base + di, nw_bf16);
+      }
+      [[unroll]] for (uint i = 0u; i < O_CHUNK; ++i) {
+        output_data.values[o_base + d + i * 256u] = bf16_store(av[i] * inv_rms * nw[i]);
+      }
+    }
+    for (; d < D; d += 256u) {
       output_data.values[o_base + d] = bf16_store(s_acc[d] * inv_rms * load_nw(nw_base + d, nw_bf16));
     }
   } else {
     for (uint d = tid; d < D; d += 256u) {
       float acc = w_partial * partial_data.values[p_base + d];
-      for (uint m = 0u; m < K; ++m) {
+      uint m = 0u;
+      for (; m + (M_CHUNK - 1u) < K; m += M_CHUNK) {
+        float bv[M_CHUNK];
+        float wv[M_CHUNK];
+        [[unroll]] for (uint i = 0u; i < M_CHUNK; ++i) {
+          bv[i] = blocks_data.values[params.lhs_offset + ((m + i) * N + t) * D + d];
+          wv[i] = s_w[m + i];
+        }
+        [[unroll]] for (uint i = 0u; i < M_CHUNK; ++i) {
+          acc = fma(wv[i], bv[i], acc);
+        }
+      }
+      for (; m < K; ++m) {
         acc = fma(s_w[m], blocks_data.values[params.lhs_offset + (m * N + t) * D + d], acc);
       }
       output_data.values[o_base + d] = bf16_store(acc * inv_rms * load_nw(nw_base + d, nw_bf16));

@@ -9631,11 +9631,23 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           (caps.subgroup_size == 32u ||
            caps.subgroup_size_32_admitted_max_wg >= 256u) &&
           (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+      const char* fp4_word_env =
+          omarchy::env_str("MLX_OMARCHY_QMM_VEC_FP4_WORD");
+      const bool fp4_word_ok =
+          fp4_word_env == nullptr || std::strcmp(fp4_word_env, "0") != 0;
+      // mxfp4 (fp4 group 32, transposed) word decode: a pair of weight
+      // words (sixteen e2m1 nibbles) per lane step instead of one byte.
+      // Per-element products stay bit-identical to the scalar fp kernel
+      // because the e8m0 scale is a power of two; only the accumulation
+      // order moves.
+      const bool use_fp4_word = fp4_word_ok && subgroup_ready &&
+          transpose_ && bits_ == 4 && group_size_ == 32 &&
+          (params.matrix_k % 32u) == 0u;
       omarchy::capsim::require_backed(
           fp_encoder.device(),
           caps,
           subgroup_ready,
-          "QmmVecSubgroupFp*",
+          use_fp4_word ? "QmmVecFp4WordSubgroup*" : "QmmVecSubgroupFp*",
           "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]",
           ((fp_encoder.device().hardware_capabilities().subgroup_size ==
                   32u ||
@@ -9644,7 +9656,13 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               (fp_encoder.device().hardware_capabilities()
                        .subgroup_operations &
                   VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0));
-      auto vec_kernel = subgroup_ready
+      auto vec_kernel = use_fp4_word
+          ? select_float_kernel(
+                out.dtype(),
+                omarchy::ComputeKernel::QmmVecFp4WordSubgroupF32,
+                omarchy::ComputeKernel::QmmVecFp4WordSubgroupF16,
+                omarchy::ComputeKernel::QmmVecFp4WordSubgroupBF16)
+          : subgroup_ready
           ? select_float_kernel(
                 out.dtype(),
                 omarchy::ComputeKernel::QmmVecSubgroupFpF32,
@@ -9860,6 +9878,15 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       ((bits_ == 4 && (group_size_ == 32 || group_size_ == 128)) ||
        (bits_ == 8 &&
         (group_size_ == 64 || group_size_ == 32 || group_size_ == 128)));
+  // Transposed 2/3-bit affine GEMVs take their own word-decode columns
+  // (QMM_VEC_Q2_WORD / QMM_VEC_Q3_WORD): a lane step reads a word pair
+  // (q2) or triple (q3) once per 32 elements instead of re-reading each
+  // word per element (q2) or doing three byte extracts per element
+  // (q3). The f16/bf16 builds read x through the same packed uvec4 view.
+  bool use_q23_word =
+      (q4_word_env == nullptr || std::strcmp(q4_word_env, "1") == 0) &&
+      transpose_ && (bits_ == 2 || bits_ == 3) &&
+      (group_size_ == 32 || group_size_ == 64 || group_size_ == 128);
   // Prefill coopmat eligibility, resolved before operand normalization so
   // a row-contiguous x view at an odd f16-element offset is materialized
   // into an aligned buffer instead of silently rerouting to the tile
@@ -10004,7 +10031,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // rare row-contiguous view whose element offset is not 16-byte aligned;
   // the coopmat word-pair reader extends the same rule to a 2-byte
   // alignment (an even f16 element offset).
-  bool packed_q4_x = (use_q4_word || use_word_format) &&
+  bool packed_q4_x =
+      (use_q4_word || use_word_format || use_q23_word) &&
       (out.dtype() == float16 || out.dtype() == bfloat16) &&
       (x.ndim() < 2 || x.shape(-2) == 1 || small_t_candidate);
   // 6-bit streaming decode (shaders/qmm_vec6.comp): transposed f16 or bf16
@@ -10345,6 +10373,41 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             1u);
         return;
       }
+    }
+    // Transposed 2/3-bit decode GEMV: word-decode columns read a weight
+    // word pair (q2) or triple (q3) once per 32-element lane step in
+    // place of the generic path's per-element word reads (q2) and
+    // three-byte extracts (q3). 32-element steps require matrix_k a
+    // multiple of 32 (and of group_size so groups tile whole octs); the
+    // f16/bf16 builds read x through the packed uvec4 view, so the
+    // single-row x must sit 16-byte aligned - packed_q4_x materializes
+    // the rare unaligned view before this point. Shares the
+    // MLX_OMARCHY_QMM_VEC_Q4_WORD=0 off-switch via use_q23_word.
+    if (use_q23_word && subgroup_ready &&
+        params.matrix_k % 32u == 0u &&
+        params.matrix_k % group_size_ == 0u &&
+        (out.dtype() == float32 || (params.lhs_offset & 7u) == 0u) &&
+        n_groups_qmm_vec <= omarchy::kMaxComputeGroupCountX) {
+      omarchy::ComputeKernel w23_kernel = bits_ == 2
+          ? select_float_kernel(
+                out.dtype(),
+                omarchy::ComputeKernel::QmmVecQ2WordSubgroupF32,
+                omarchy::ComputeKernel::QmmVecQ2WordSubgroupF16,
+                omarchy::ComputeKernel::QmmVecQ2WordSubgroupBF16)
+          : select_float_kernel(
+                out.dtype(),
+                omarchy::ComputeKernel::QmmVecQ3WordSubgroupF32,
+                omarchy::ComputeKernel::QmmVecQ3WordSubgroupF16,
+                omarchy::ComputeKernel::QmmVecQ3WordSubgroupBF16);
+      if (omarchy::env_str("MLX_OMARCHY_TRACE_QMM_VEC")) {
+        std::fprintf(
+            stderr,
+            "[qmm_vec] %s dispatched\n",
+            bits_ == 2 ? "QmmVecQ2WordSubgroup" : "QmmVecQ3WordSubgroup");
+      }
+      encoder.dispatch_compute(
+          w23_kernel, bindings, params, n_groups_qmm_vec, 1u, 1u);
+      return;
     }
     // Eligibility was computed before dense normalization because the packed
     // f16 input view also requires a 16-byte-aligned x row.
@@ -18300,7 +18363,8 @@ void Int8Matmul::eval_gpu(
       encoder.device().capabilities().cooperative_matrix_f32_8 &&
       (params.matrix_k % 32u) == 0u && (params.reduce_size % 32u) == 0u &&
       params.reduce_size >= 32u && params.reduce_size <= 131072u &&
-      params.matrix_m >= 16u && params.matrix_n >= 32u;
+      params.matrix_m >= 16u && params.matrix_n >= 32u &&
+      encoder.device().capabilities().max_compute_shared_memory_size >= 31232u;
   if (coop_f32_direct) {
     const uint32_t n_tiles = (params.matrix_n + 63u) / 64u;
     const uint32_t m_tiles = (params.matrix_m + 31u) / 32u;
@@ -18318,7 +18382,8 @@ void Int8Matmul::eval_gpu(
       encoder.device().capabilities().cooperative_matrix_f32_8 &&
       (params.matrix_k % 8u) == 0u && (params.reduce_size % 8u) == 0u &&
       params.reduce_size >= 32u && params.reduce_size <= 131072u &&
-      params.matrix_m >= 32u && params.matrix_n >= 32u;
+      params.matrix_m >= 32u && params.matrix_n >= 32u &&
+      encoder.device().capabilities().max_compute_shared_memory_size >= 32768u;
   const bool coop_f32_ready = coop_f32_base && !fused;
   const bool coop_f32_swiglu = coop_f32_base && fused;
   if (coop_f32_ready || coop_f32_swiglu) {
@@ -18451,7 +18516,8 @@ void Int8Matmul::eval_gpu(
   // the default stays bit-identical for every legal input;
   // MLX_OMARCHY_INT8_IMAD=1 forces the tiled kernel for A/B benchmarks.
   if (!int8_imad_forced() && (params.matrix_k % 4u) == 0u &&
-      params.reduce_size >= 32u && params.reduce_size <= 131072u) {
+      params.reduce_size >= 32u && params.reduce_size <= 131072u &&
+      encoder.device().capabilities().max_compute_shared_memory_size >= 19584u) {
     const uint32_t n_groups = (params.matrix_n + 127u) / 128u;
     const uint32_t m_groups = (params.matrix_m + 15u) / 16u;
     encoder.dispatch_compute(
@@ -18505,6 +18571,10 @@ void QuantizeInt8Act::eval_gpu(
   const int hblk = hadamard_block();
   if (hblk > 0) {
     const uint32_t blk = checked_u32(static_cast<uint64_t>(hblk), tag, out_q);
+    // s_buf[4096] + s_max[256] floats; no other route computes the RHT.
+    if (encoder.device().capabilities().max_compute_shared_memory_size < 17408u) {
+      omarchy::unsupported(tag + " fused Hadamard shared memory", out_q);
+    }
     const uint32_t blocks_per_row = k_dim / blk;
     const uint32_t total_blocks = checked_u32(
         static_cast<uint64_t>(rows) * blocks_per_row, tag, out_q);
@@ -18627,11 +18697,13 @@ void GatherInt8Matmul::eval_gpu(
   const bool use_nax_s8 = !int8_nax_disabled() &&
       encoder.device().capabilities().cooperative_matrix_s8_16 &&
       (k_dim % 64u) == 0u && (grp % 64u) == 0u &&
-      grp >= 64u && grp <= 131072u;
+      grp >= 64u && grp <= 131072u &&
+      encoder.device().capabilities().max_compute_shared_memory_size >= 18560u;
   const bool use_coop = !gather_int8_coopf32_disabled() &&
       encoder.device().capabilities().cooperative_matrix_f32_8 &&
       (k_dim % 32u) == 0u && (grp % 32u) == 0u &&
-      grp >= 32u && grp <= 131072u;
+      grp >= 32u && grp <= 131072u &&
+      encoder.device().capabilities().max_compute_shared_memory_size >= 31360u;
   const auto g_kernel = use_nax_s8
       ? omarchy::ComputeKernel::GatherInt8MatmulS8Coop16Op
       : (use_coop ? omarchy::ComputeKernel::GatherInt8MatmulF32CoopOp

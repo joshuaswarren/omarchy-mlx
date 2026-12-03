@@ -583,7 +583,7 @@ index 00000000..0005505
 +    *_, M = indices.shape
 +    indices = indices.flatten()
 +    order = mx.argsort(indices)
-+    inv_order = mx.argsort(order)
++    inv_order = mx.put_along_axis(mx.zeros_like(order), order, mx.arange(order.size, dtype=order.dtype), 0)
 +    return x.flatten(0, -3)[order // M], indices[order], inv_order
 +
 +

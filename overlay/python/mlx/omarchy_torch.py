@@ -14,6 +14,7 @@ op-coverage evidence for the milestone.
 from __future__ import annotations
 
 import functools
+import itertools
 import logging
 import math
 import operator
@@ -1074,32 +1075,7 @@ def _shift_bits(dt):
             if hasattr(mx, n)}
     return _SHIFT_BITS.get(dt, 64)
 
-def _bitwise_shift(a, b, op, name, arithmetic_fill):
-    # aten.bitwise_left/right_shift are integer-only — a floating input
-    # is NotImplemented in aten too. torch clamps a count >= bitwidth of
-    # the *promoted* dtype: left -> 0; right -> 0, or -1 arithmetic fill
-    # on signed negatives. mx wraps the count (x86 shl/sar semantics)
-    # — mask it to torch's.
-    a_arr = isinstance(a, mx.array)
-    b_arr = isinstance(b, mx.array)
-    a, b = _mx(a), _mx(b)
-    if not isinstance(a, mx.array):
-        a = mx.array(a)
-    if not isinstance(b, mx.array):
-        b = mx.array(b)
-    if a.dtype in (mx.float32, mx.float16, mx.bfloat16) or \
-            b.dtype in (mx.float32, mx.float16, mx.bfloat16):
-        _raise(f"{name} on floating input")
-    # torch weak typing: a Python scalar operand takes the tensor
-    # operand's dtype instead of promoting the whole op to int32.
-    if a_arr and not b_arr:
-        b = b.astype(a.dtype)
-    elif b_arr and not a_arr:
-        a = a.astype(b.dtype)
-    res = op(a, b)
-    over = b >= _shift_bits(res.dtype)
-    fill = mx.where(a < 0, -1, 0) if arithmetic_fill else mx.array(0, dtype=res.dtype)
-    return mx.where(over, fill.astype(res.dtype), res)
+
 
 def _searchsorted(sorted_seq, values, out_int32=False, right=False,
                   side=None, out=None, sorter=None, **k):
@@ -3724,7 +3700,6 @@ def _combinations(a, r=2, with_replacement=False):
     # aten.combinations(self, r=2, with_replacement): 1-D input only;
     # output rows are the itertools r-combinations (i<j, or i<=j with
     # replacement). Index matrix built once on host, then one gather.
-    import itertools
     x = _mx(a)
     if x.ndim != 1:
         return _raise("aten.combinations: expects a 1-D vector")
@@ -3955,6 +3930,192 @@ def _pad_bwd(go, inp, pad, npairs, mode):
         np.add.at(acc, idx, gm)
         g = np.moveaxis(acc, 0, ax)
     return mx.array(g)
+def _adaptive_bounds(ins, outs):
+    # aten adaptive pooling: start_i = floor(i*in/out),
+    # end_i = ceil((i+1)*in/out) — overlapping windows allowed.
+    return [(i * ins // outs, -(-(i + 1) * ins // outs))
+            for i in range(outs)]
+
+
+def _pool_gather(flat, bounds_list, kind, spatial):
+    # flat: (P, plane_elems); bounds_list[p][d][o] = (start, end) — one
+    # bounds set per plane (fractional) or one shared set (adaptive).
+    # The per-cell gather indices and validity mask are static ints,
+    # built on the host; the device work is one take + masked reduce.
+    P, ps = flat.shape
+    nd = len(bounds_list[0])
+    outs = [len(b) for b in bounds_list[0]]
+    ncells = int(np.prod(outs))
+    start = np.zeros((P, ncells, nd), dtype=np.int64)
+    wid = np.zeros((P, ncells, nd), dtype=np.int64)
+    shared = all(b is bounds_list[0] or b == bounds_list[0]
+                 for b in bounds_list)
+    for p in range(1 if shared else P):
+        for d in range(nd):
+            b = bounds_list[p][d]
+            st = np.fromiter((s for s, e in b), dtype=np.int64,
+                             count=outs[d])
+            en = np.fromiter((e for s, e in b), dtype=np.int64,
+                             count=outs[d])
+            pos = (np.arange(ncells)
+                   // int(np.prod(outs[d + 1:] or [1]))) % outs[d]
+            start[p, :, d] = st[pos]
+            wid[p, :, d] = en[pos] - st[pos]
+    if shared:
+        start = np.broadcast_to(start[:1], (P, ncells, nd))
+        wid = np.broadcast_to(wid[:1], (P, ncells, nd))
+    wd_max = wid.max(axis=(0, 1))
+    wmax = int(np.prod(wd_max))
+    offs = np.unravel_index(np.arange(wmax), tuple(int(v) for v in wd_max))
+    strides = np.array([int(np.prod(spatial[d + 1:]))
+                        for d in range(nd)], dtype=np.int64)
+    src = np.zeros((P, ncells, wmax), dtype=np.int64)
+    valid = np.ones((P, ncells, wmax), dtype=bool)
+    for d in range(nd):
+        o = offs[d][None, None, :]
+        src = src + (start[:, :, d:d + 1] + o) * strides[d]
+        valid = valid & (o < wid[:, :, d:d + 1])
+    # masked slots must stay in-bounds for the take; their values are
+    # discarded by the mask anyway
+    src = np.clip(src, 0, ps - 1)
+    idx = mx.array(src)
+    vm = mx.array(valid)
+    g = mx.take_along_axis(
+        flat, idx.reshape(P, -1), axis=1).reshape(P, ncells, wmax)
+    if kind == "avg":
+        cnt = mx.sum(vm.astype(flat.dtype), axis=-1)
+        return mx.sum(mx.where(vm, g, mx.zeros_like(g)),
+                      axis=-1) / cnt, None
+    # offsets in row-major order visit cells in window layout order, so
+    # argmax's first-tie rule keeps torch's first-max-wins index
+    g = mx.where(vm, g, mx.full_like(g, float("-inf")))
+    v = mx.max(g, axis=-1)
+    j = mx.argmax(g, axis=-1, keepdims=True)
+    gi = mx.take_along_axis(idx, j, axis=-1)[..., 0]
+    return v, gi.astype(mx.int64)
+
+
+def _adaptive_pool(a, output_size, kind):
+    # aten adaptive_{avg,max}_pool{1,2,3}d (and _adaptive_avg_pool{2,3}d):
+    # floor/ceil window boundaries, mean or (max, i64 flat idx).
+    x = _mx(a)
+    outs = (list(output_size) if isinstance(output_size, (list, tuple))
+            else [output_size])
+    nd = len(outs)
+    if x.ndim == nd + 1:
+        x, squeeze = mx.reshape(x, (1,) + tuple(x.shape)), True
+    elif x.ndim == nd + 2:
+        squeeze = False
+    else:
+        return _raise("adaptive_pool ndim")
+    bounds = [_adaptive_bounds(x.shape[2 + d], outs[d]) for d in range(nd)]
+    flat = mx.reshape(x, (x.shape[0] * x.shape[1], -1))
+    v, i = _pool_gather(flat, [bounds] * flat.shape[0], kind,
+                        x.shape[2:])
+    shp = (x.shape[0], x.shape[1]) + tuple(outs)
+    if kind == "avg":
+        out = mx.reshape(v, shp)
+        return out[0] if squeeze else out
+    v, i = mx.reshape(v, shp), mx.reshape(i, shp)
+    return (v[0], i[0]) if squeeze else (v, i)
+
+
+def _frac_seq(ins, outs, k, s, f64=False):
+    # aten generate_intervals: seq[i] = floor((i+s)*a) - floor(s*a) with
+    # a = (in-k)/(out-1); seq[out-1] = in-k. Verified against torch 2.15
+    # (the floor applies to the whole difference, not per term). aten
+    # computes in the input's scalar_t — emulate float32 for non-double
+    # inputs (differs from f64 at in=129, out=108, k=2).
+    if outs <= 1:
+        return [ins - k]
+    if f64:
+        a = (ins - k) / (outs - 1)
+        return [int(math.floor((i + s) * a) - math.floor(s * a))
+                for i in range(outs - 1)] + [ins - k]
+    a = np.float32(ins - k) / np.float32(outs - 1)
+    sf = np.float32(s)
+    return [int((np.float32(i) + sf) * a) - int(sf * a)
+            for i in range(outs - 1)] + [ins - k]
+
+
+def _fractional_max_pool(a, kernel_size, output_size, random_samples):
+    # aten fractional_max_pool{2,3}d -> (vals, i64 flat idx). Sample order
+    # differs by rank (verified on torch 2.15): 2-D consumes
+    # random_samples[..., 0]=W, [..., 1]=H; 3-D consumes [0]=D, [1]=H,
+    # [2]=W in spatial order.
+    x = _mx(a)
+    nd = len(output_size)
+    ks = list(kernel_size) if isinstance(kernel_size, (list, tuple)) \
+        else [kernel_size] * nd
+    outs = list(output_size)
+    rs = np.asarray(_mx(random_samples)).reshape(-1, nd)
+    order = ([nd - 1 - d for d in range(nd)] if nd == 2
+             else list(range(nd)))
+    squeeze = False
+    if x.ndim == nd + 1:
+        x, squeeze = mx.reshape(x, (1,) + tuple(x.shape)), True
+    elif x.ndim != nd + 2:
+        return _raise("fractional_max_pool ndim")
+    n, c = x.shape[0], x.shape[1]
+    # aten requires _random_samples as (N, C, nd) — one row per plane;
+    # anything else raises rather than reusing the last row.
+    if rs.shape[0] != n * c:
+        return _raise("fractional_max_pool random_samples shape")
+    spatial = x.shape[2:]
+    bounds_list = []
+    for p in range(n * c):
+        bounds = []
+        for d in range(nd):
+            s = float(rs[p, order[d]])
+            seq = _frac_seq(spatial[d], outs[d], ks[d], s,
+                            x.dtype == mx.float64)
+            bounds.append([(st, st + ks[d]) for st in seq])
+        bounds_list.append(bounds)
+    flat = mx.reshape(x, (n * c, -1))
+    v, i = _pool_gather(flat, bounds_list, "max", spatial)
+    shp = (n, c) + tuple(outs)
+    v, i = mx.reshape(v, shp), mx.reshape(i, shp)
+    return (v[0], i[0]) if squeeze else (v, i)
+
+
+def _max_unpool(a, indices, output_size, stride=None, padding=None):
+    # aten max_unpool{2,3}d: scatter the pooled values into a zero output
+    # at the flat per-(N,C) indices; overlapping writes are last-wins.
+    # stride/padding are the pooling's geometry inputs — the flat indices
+    # already encode the output volume, so aten ignores both.
+    x, idx = _mx(a), _mx(indices)
+    outs = list(output_size)
+    squeeze = False
+    if x.ndim == len(outs) + 1:
+        # unbatched (C, *spatial) is a valid aten input — batch it.
+        x, idx = mx.expand_dims(x, 0), mx.expand_dims(idx, 0)
+        squeeze = True
+    hw = 1
+    for d in outs:
+        hw *= int(d)
+    n, c = x.shape[0], x.shape[1]
+    fx = mx.reshape(x, (n * c, -1))
+    fi = mx.reshape(idx, (n * c, -1)).astype(mx.int32)
+    if fi.size and (int(mx.max(fi)) >= hw or int(mx.min(fi)) < 0):
+        # torch raises on an index outside the output volume -> defer to
+        # reproduce aten's exact error rather than clamping.
+        return _raise("max_unpool index")
+    # last-wins scatter as one device op: each (N,C) row writes its
+    # targets in source-column order, so the largest column index wins
+    # each cell. Score col+1 only — folding fi in would overflow int32
+    # once the output volume times pooled size passes 2**31.
+    P, K = fx.shape
+    score = mx.broadcast_to(
+        mx.arange(K, dtype=mx.int32) + 1, (P, K))
+    rows = mx.arange(P, dtype=mx.int32)[:, None] * hw
+    best = mx.zeros((P * hw,), dtype=mx.int32)
+    best = best.at[(fi + rows).reshape(-1)].maximum(score.reshape(-1))
+    best = best.reshape(P, hw)
+    j = best - 1
+    out = mx.take_along_axis(fx, mx.clip(j, 0, K - 1), axis=1)
+    out = mx.where(best > 0, out, mx.zeros_like(out))
+    out = mx.reshape(out, (n, c) + tuple(outs))
+    return out[0] if squeeze else out
 
 
 def _block_diag(tensors):
@@ -4529,6 +4690,105 @@ def _multinomial(a, num_samples, replacement=False, **k):
         mx.int64)
 
 
+def _gcd_lcm(a, b, kind, name):
+    # aten.gcd/lcm: elementwise integer gcd/lcm. torch has no float
+    # kernel — refuse the same dtypes instead of truncating. Euclid's
+    # loop runs on-device; Fibonacci inputs bound it to ~92 steps for
+    # int64, so a fixed 96 keeps the worst case exact.
+    x, y = _mx(a), _mx(b)
+    if (mx.issubdtype(x.dtype, mx.floating)
+            or mx.issubdtype(y.dtype, mx.floating)):
+        _raise(name + " dtype")
+    dt = mx.result_type(x.dtype, y.dtype)
+    xa = mx.abs(x.astype(mx.int64))
+    xb = mx.abs(y.astype(mx.int64))
+    for _ in range(96):
+        live = xb != 0
+        xa, xb = mx.where(live, xb, xa), mx.where(
+            live, xa % mx.where(live, xb, 1), 0)
+    if kind == "gcd":
+        return xa.astype(dt)
+    # aten lcm = |a/g*b| — divide by the gcd first or the promoted-dtype
+    # product overflows (int32 lcm(65536,65536) -> 0); g==0 -> 0.
+    g = mx.where(xa == 0, xa + 1, xa).astype(dt)
+    prod = mx.abs(x.astype(dt) // g * y.astype(dt))
+    return mx.where(xa == 0, xa, prod).astype(dt)
+
+
+def _fill(a, v):
+    # aten.fill(.Scalar/.Tensor): every cell takes the scalar value,
+    # cast to self's dtype.
+    x = _mx(a)
+    if isinstance(v, mx.array):
+        if v.ndim != 0:
+            _raise("fill.Tensor")
+        v = np.asarray(v).item()
+    return mx.full(x.shape, v, dtype=x.dtype)
+
+
+def _copy_out(a, src, non_blocking=False):
+    # aten.copy: broadcast src into self's shape and cast to self's
+    # dtype (the copy_ write modeled functionally).
+    x, s = _mx(a), _mx(src)
+    return mx.broadcast_to(s, x.shape).astype(x.dtype)
+
+
+def _as_strided_scatter(a, src, size, stride, storage_offset=None):
+    # aten.as_strided_scatter: src's row-major elements land at the
+    # strided-view cells of self; src must match the view shape exactly.
+    x = _mx(a)
+    s = np.asarray(_mx(src))
+    size = tuple(int(v) for v in size)
+    stride = tuple(int(v) for v in stride)
+    off = int(storage_offset or 0)
+    if tuple(s.shape) != size:
+        _raise("aten.as_strided_scatter: src must match the view size")
+    flat = np.asarray(x).reshape(-1).copy()
+    idx = off + np.indices(size).reshape(len(size), -1).T.dot(
+        np.array(stride, dtype=np.int64))
+    flat[idx] = s.reshape(-1)
+    return mx.array(flat.reshape(x.shape), x.dtype)
+
+
+def _bitwise_shift(a, b, op, name, arithmetic_fill):
+    # aten.bitwise_left/right_shift are integer-only — a floating input
+    # is NotImplemented in aten too. torch clamps a count >= bitwidth of
+    # the *promoted* dtype: left -> 0; right -> 0, or -1 arithmetic fill
+    # on signed negatives. mx wraps the count (x86 shl/sar semantics)
+    # — mask it to torch's.
+    a_arr = isinstance(a, mx.array)
+    b_arr = isinstance(b, mx.array)
+    a, b = _mx(a), _mx(b)
+    if not isinstance(a, mx.array):
+        a = mx.array(a)
+    if not isinstance(b, mx.array):
+        b = mx.array(b)
+    if a.dtype in (mx.float32, mx.float16, mx.bfloat16) or \
+            b.dtype in (mx.float32, mx.float16, mx.bfloat16):
+        _raise(f"{name} on floating input")
+    # torch weak typing: a Python scalar operand takes the tensor
+    # operand's dtype instead of promoting the whole op to int32.
+    if a_arr and not b_arr:
+        b = b.astype(a.dtype)
+    elif b_arr and not a_arr:
+        a = a.astype(b.dtype)
+    res = op(a, b)
+    over = b >= _shift_bits(res.dtype)
+    fill = mx.where(a < 0, -1, 0) if arithmetic_fill else mx.array(0, dtype=res.dtype)
+    return mx.where(over, fill.astype(res.dtype), res)
+
+def _float_power_inplace(a, b):
+    # aten float_power always produces float64; the backend cannot
+    # represent the in-place float64 result — defer unconditionally.
+    return _raise("aten.float_power_ unsupported")
+
+
+def _gelu_tanh(a):
+    # aten gelu approximate="tanh": 0.5x(1 + tanh(sqrt(2/pi)(x + 0.044715x^3)))
+    return 0.5 * a * (1.0 + mx.tanh(
+        math.sqrt(2.0 / math.pi) * (a + 0.044715 * a * a * a)))
+
+
 _FUNC_SPECS = {
     # random / distributions, PT-AL-ak
     "rand": lambda size, **k: mx.random.uniform(
@@ -4907,6 +5167,19 @@ _FUNC_SPECS = {
     "batch_norm": _bn_out_only,
     "unfold": _unfold,
     "fold": _fold,
+    # adaptive/fractional/unpool family, PT-AL-ad
+    "adaptive_avg_pool1d": lambda a, os: _adaptive_pool(a, os, "avg"),
+    "adaptive_avg_pool2d": lambda a, os: _adaptive_pool(a, os, "avg"),
+    "adaptive_avg_pool3d": lambda a, os: _adaptive_pool(a, os, "avg"),
+    "_adaptive_avg_pool2d": lambda a, os: _adaptive_pool(a, os, "avg"),
+    "_adaptive_avg_pool3d": lambda a, os: _adaptive_pool(a, os, "avg"),
+    "adaptive_max_pool1d": lambda a, os: _adaptive_pool(a, os, "max"),
+    "adaptive_max_pool2d": lambda a, os: _adaptive_pool(a, os, "max"),
+    "adaptive_max_pool3d": lambda a, os: _adaptive_pool(a, os, "max"),
+    "fractional_max_pool2d": _fractional_max_pool,
+    "fractional_max_pool3d": _fractional_max_pool,
+    "max_unpool2d": _max_unpool,
+    "max_unpool3d": _max_unpool,
     "dropout": lambda a, p=0.5, training=False, *k: a,
     "im2col": _im2col,
     "col2im": _col2im,
@@ -4967,7 +5240,7 @@ _FUNC_SPECS = {
         a, os if os is not None else output_size, _up_scales(p, k, 3), "trilinear", k.get("align_corners", ac)),
     "softmax": _softmax,
     "_softmax": lambda a, dim, half=False: mx.softmax(a, axis=dim),
-    "gelu": lambda a, approximate="none": a * mx.sigmoid(1.702 * a) if approximate == "tanh" else 0.5 * a * (1.0 + mx.erf(a / math.sqrt(2.0))),
+    "gelu": lambda a, approximate="none": _gelu_tanh(a) if approximate == "tanh" else 0.5 * a * (1.0 + mx.erf(a / math.sqrt(2.0))),
     "silu": lambda a, inplace=False: a * mx.sigmoid(a),
     "relu": lambda a, inplace=False: mx.maximum(a, 0.0),
     # softplus (T5, GDN gate) and mish (EfficientNet), PT-AL-c
@@ -5386,6 +5659,66 @@ _FUNC_SPECS = {
     "_add_relu": lambda a, b, alpha=1: mx.maximum(_mx(a) + alpha * _mx(b), 0),
     "_add_relu_": lambda a, b, alpha=1: mx.maximum(_mx(a) + alpha * _mx(b), 0),
     "_chunk_cat": lambda ts, dim, nc: _chunk_cat(ts, dim, nc),
+    # mutation/write spellings + arithmetic stragglers (PT-AL-al). The
+    # bridge models in-place writes functionally; each `*_` spelling
+    # shares its functional twin's lowering.
+    "add_": lambda a, b, alpha=1: _mx(a) + _mx(b) * alpha,
+    "fill": _fill, "fill_": _fill,
+    "zero": lambda a: mx.zeros_like(_mx(a)),
+    "zero_": lambda a: mx.zeros_like(_mx(a)),
+    "copy": _copy_out,
+    "float_power_": _float_power_inplace,
+    "floor_divide_": lambda a, b: mx.floor_divide(_mx(a), _mx(b)),
+    "gcd": lambda a, b: _gcd_lcm(a, b, "gcd", "gcd"),
+    "gcd_": lambda a, b: _gcd_lcm(a, b, "gcd", "gcd"),
+    "lcm": lambda a, b: _gcd_lcm(a, b, "lcm", "lcm"),
+    "lcm_": lambda a, b: _gcd_lcm(a, b, "lcm", "lcm"),
+    "cosh": mx.cosh, "sinh": mx.sinh,
+    "not_equal": lambda a, b: mx.not_equal(_mx(a), _mx(b)),
+    "bitwise_and_": lambda a, b: _bitwise_or_logical(
+        a, b, mx.bitwise_and, mx.logical_and),
+    "bitwise_or_": lambda a, b: _bitwise_or_logical(
+        a, b, mx.bitwise_or, mx.logical_or),
+    "bitwise_xor_": lambda a, b: _bitwise_or_logical(
+        a, b, mx.bitwise_xor, mx.logical_xor),
+    "bitwise_left_shift_": lambda a, b: _bitwise_shift(
+        a, b, mx.left_shift, "bitwise_left_shift", False),
+    "bitwise_right_shift_": lambda a, b: _bitwise_shift(
+        a, b, mx.right_shift, "bitwise_right_shift", True),
+    # in-place logical ops cast the bool result back to self dtype
+    # (aten writes 1.0/0.0 into a float dst, not a bool tensor).
+    "logical_and_": lambda a, b: mx.logical_and(_mx(a), _mx(b)).astype(
+        _mx(a).dtype),
+    "logical_or_": lambda a, b: mx.logical_or(_mx(a), _mx(b)).astype(
+        _mx(a).dtype),
+    "logical_not_": lambda a: mx.logical_not(_mx(a)).astype(
+        _mx(a).dtype),
+    "clamp_": lambda a, min=None, max=None: mx.clip(
+        _mx(a), min if min is not None else -float("inf"),
+        max if max is not None else float("inf")),
+    "conj_physical_": _conj,
+    "cumsum_": lambda a, dim, dtype=None: _maybe_cast(
+        mx.cumsum(_mx(a), axis=dim), "cumsum dtype", dtype),
+    "gelu_": lambda a, approximate="none":
+        _gelu_tanh(_mx(a)) if approximate == "tanh" else
+        0.5 * _mx(a) * (1.0 + mx.erf(_mx(a) / math.sqrt(2.0))),
+    "silu_": lambda a, **k: _mx(a) * mx.sigmoid(_mx(a)),
+    "mish_": _mish,
+    "negative_": mx.negative,
+    "t_": lambda a: mx.transpose(_mx(a)) if _mx(a).ndim <= 2
+        else _raise("t_ on >2-D input"),
+    "transpose_": lambda a, d0, d1: mx.transpose(
+        _mx(a), axes=_perm_swap(_mx(a), d0, d1)),
+    "tril_": lambda a, k=0: mx.tril(_mx(a), k),
+    "triu_": lambda a, k=0: mx.triu(_mx(a), k),
+    "unsqueeze_": lambda a, d: mx.expand_dims(_mx(a), axis=d),
+    "as_strided": lambda a, size, stride, storage_offset=None:
+        mx.as_strided(_mx(a), tuple(size), tuple(stride),
+                      int(storage_offset or 0)),
+    "as_strided_": lambda a, size, stride, storage_offset=None:
+        mx.as_strided(_mx(a), tuple(size), tuple(stride),
+                      int(storage_offset or 0)),
+    "as_strided_scatter": _as_strided_scatter,
 }
 
 def _bn_channel_view(v, ndim):
@@ -5549,7 +5882,6 @@ def _gs_corners(pos, size, mode):
 
 
 def _grid_sampler(x, grid, mode, pad, align, g=None, mask=(True, True)):
-    import itertools
     x, grid = _mx(x), _mx(grid)
     nd = x.ndim - 2
     if mode == 2 and nd != 2:
