@@ -10322,11 +10322,24 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
          caps.subgroup_size_32_wide_admitted ||
          caps.subgroup_size_32_admitted_max_wg >= 256u) &&
         (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+    // Name the route that would actually dispatch so a profile claiming
+    // the axis on unbacked hardware refuses naming the right kernel.
+    // The 2/3-bit shapes can only reach the q23 word column below; the
+    // other formats share the family's generic name.
+    const bool q23_word_route = use_q23_word &&
+        params.matrix_k % 32u == 0u &&
+        params.matrix_k % group_size_ == 0u &&
+        (out.dtype() == float32 || (params.lhs_offset & 7u) == 0u) &&
+        n_groups_qmm_vec <= omarchy::kMaxComputeGroupCountX;
+    const char* gemv_route = !q23_word_route
+        ? "QmmVec*Subgroup*"
+        : (bits_ == 2 ? "QmmVecQ2WordSubgroup*"
+                      : "QmmVecQ3WordSubgroup*");
     omarchy::capsim::require_backed(
         encoder.device(),
         caps,
         subgroup_ready,
-        "QmmVec*Subgroup*",
+        gemv_route,
         "subgroup_size==32||32-wide||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]",
         ((encoder.device().hardware_capabilities().subgroup_size == 32u ||
           encoder.device().hardware_capabilities()
