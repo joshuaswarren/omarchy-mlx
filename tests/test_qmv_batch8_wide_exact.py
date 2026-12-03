@@ -59,7 +59,7 @@ def _sim_single_row_q4_word(
     """Exact shader simulation of single-row QmmVecQ4WordSubgroupBF16."""
     n, words_per_row = w_u32.shape
     k = words_per_row * 8
-    use_2w = (k % 512 == 0) and (n % 8 == 0)
+    use_2w = (k % 64 == 0) and (n % 8 == 0)
     out = np.empty(n, dtype=np.uint16)
     for col in range(n):
         lane_acc = [0.0] * 32
@@ -133,7 +133,7 @@ def _sim_batch_r2s8_exact(
     assert 5 <= rows <= 8
     n, words_per_row = w_u32.shape
     assert words_per_row * 8 == k
-    fast_2w = (k % 512 == 0) and (n % 8 == 0)
+    fast_2w = (k % 64 == 0) and (n % 8 == 0)
     out = np.empty((rows, n), dtype=np.uint16)
     n_groups = (n + 15) // 16
     for wg in range(n_groups):
@@ -294,14 +294,17 @@ def test_kernel_wiring_and_default_on_contract() -> None:
 
 def test_bit_exact_simulation_matches_single_row() -> None:
     rng = np.random.default_rng(20261202)
-    # Cover 2W (K%512==0 & N%8==0), 1W (K%512!=0), non-multiple-of-16 N, and odd N.
+    # Cover 2W (K%64==0 & N%8==0, including K=2304/768/448), 1W (N%8!=0), and non-multiple-of-16 N.
     shapes = [
         (512, 16),   # 2W exact single R2S8 WG
         (512, 24),   # 2W non-multiple-of-16 N (partial second WG)
         (1024, 32),  # 2W multi-iter K
-        (448, 24),   # 1W non-512 K, non-16 N
+        (2304, 24),  # 2W K%512!=0 (Inkling-2-Mini hidden_size=2304)
+        (768, 32),   # 2W K%512!=0 (partial tail)
+        (448, 24),   # 2W sub-512 K, non-16 N
         (448, 19),   # 1W odd N
         (512, 19),   # 1W K%512==0 but N%8!=0
+        (2304, 19),  # 1W K=2304 odd N
     ]
     for k, n in shapes:
         words_per_row = k // 8

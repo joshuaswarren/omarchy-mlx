@@ -119,9 +119,8 @@ void main() {
     acc[r] = 0.0;
   }
   uint xp = ((params.lhs_offset + lhs * k) >> 3u) + (lane << 1u);
-  uint iters = pairs_per_row >> 5u;
 
-  for (uint wi = 0u; wi < iters; ++wi) {
+  for (uint p = lane; p < pairs_per_row; p += 32u) {
     uvec2 wv[ROWS_PER_SG];
     [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
       wv[r] = input_w.values[wp[r]];

@@ -4578,7 +4578,7 @@ void dispatch_gather_qmm(
       // shmem/barriers, MIDSB latency hiding, exact 0-ULP dense bf16 parity.
       const bool use_q4_w2 = !word_stream && !word2 &&
           (out.dtype() == bfloat16 || word4_f16) &&
-          (k % 512) == 0 && (n % 8) == 0 && (params.rhs_offset & 1u) == 0u &&
+          (k % 64) == 0 && (n % 8) == 0 && (params.rhs_offset & 1u) == 0u &&
           (word_caps.subgroup_size == 32u ||
            word_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
           word_caps.max_compute_work_group_invocations >= 256u &&
@@ -11308,7 +11308,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         batch >= 2u && batch <= 8u && transpose_ && w.ndim() == 2 &&
         scales.ndim() == 2 && biases.ndim() == 2) {
       const bool fast_2w =
-          (params.matrix_k % 512u == 0u) && (params.matrix_n % 8u == 0u);
+          (params.matrix_k % 64u == 0u) && (params.matrix_n % 8u == 0u);
       if (batch <= 4u) {
         if (n_groups_qmm_vec <= omarchy::kMaxComputeGroupCountX) {
           vec_kernel = fast_2w
@@ -11563,7 +11563,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           decode_path_override("MLX_OMARCHY_QMV_BATCH8") != 0;
       const uint32_t kBlockRows = batch8 ? 8u : 4u;
       const bool fast_2w =
-          (params.matrix_k % 512u == 0u) && (params.matrix_n % 8u == 0u);
+          (params.matrix_k % 64u == 0u) && (params.matrix_n % 8u == 0u);
       // Wide 256-lane (R2S8, 16 cols/WG) exact-row batch-5..8 builds eliminate
       // inner-loop batch branches and dead accumulators while preserving bit
       // identity with QmmVecQ4WordSubgroupBF16. MLX_OMARCHY_QMV_BATCH8_WIDE=0
