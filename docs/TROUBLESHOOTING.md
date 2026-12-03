@@ -16,6 +16,12 @@ Back to the [README](../README.md).
   no supported device on this chip, so the backend retried on the system
   driver named by `icd_path`. Update `omarchy-mlx-vulkan` to a build that
   knows the chip; the fallback keeps MLX working meanwhile.
+- After a `mesa-aurora` or `vulkan-aurora` upgrade, the packaged driver
+  enumerates no device and the fallback path takes over: the pinned
+  driver is built against a specific Mesa ABI, and a system Mesa
+  upgrade moves that ABI out from under it. Rebuild or re-pin
+  `omarchy-mlx-vulkan` against the new system Mesa. See
+  [docs/2026-12-03-system-mesa-upgrade-breaks-pinned-driver.md](2026-12-03-system-mesa-upgrade-breaks-pinned-driver.md).
 - The backend refuses to start and names a non-Apple GPU. The refusal
   is on purpose. Set `MLX_OMARCHY_ALLOW_NON_APPLE=1` only on a dev
   box with software Vulkan.
