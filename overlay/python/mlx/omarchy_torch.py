@@ -14,6 +14,7 @@ op-coverage evidence for the milestone.
 from __future__ import annotations
 
 import functools
+import itertools
 import logging
 import math
 import operator
@@ -3724,7 +3725,6 @@ def _combinations(a, r=2, with_replacement=False):
     # aten.combinations(self, r=2, with_replacement): 1-D input only;
     # output rows are the itertools r-combinations (i<j, or i<=j with
     # replacement). Index matrix built once on host, then one gather.
-    import itertools
     x = _mx(a)
     if x.ndim != 1:
         return _raise("aten.combinations: expects a 1-D vector")
@@ -3955,6 +3955,192 @@ def _pad_bwd(go, inp, pad, npairs, mode):
         np.add.at(acc, idx, gm)
         g = np.moveaxis(acc, 0, ax)
     return mx.array(g)
+def _adaptive_bounds(ins, outs):
+    # aten adaptive pooling: start_i = floor(i*in/out),
+    # end_i = ceil((i+1)*in/out) — overlapping windows allowed.
+    return [(i * ins // outs, -(-(i + 1) * ins // outs))
+            for i in range(outs)]
+
+
+def _pool_gather(flat, bounds_list, kind, spatial):
+    # flat: (P, plane_elems); bounds_list[p][d][o] = (start, end) — one
+    # bounds set per plane (fractional) or one shared set (adaptive).
+    # The per-cell gather indices and validity mask are static ints,
+    # built on the host; the device work is one take + masked reduce.
+    P, ps = flat.shape
+    nd = len(bounds_list[0])
+    outs = [len(b) for b in bounds_list[0]]
+    ncells = int(np.prod(outs))
+    start = np.zeros((P, ncells, nd), dtype=np.int64)
+    wid = np.zeros((P, ncells, nd), dtype=np.int64)
+    shared = all(b is bounds_list[0] or b == bounds_list[0]
+                 for b in bounds_list)
+    for p in range(1 if shared else P):
+        for d in range(nd):
+            b = bounds_list[p][d]
+            st = np.fromiter((s for s, e in b), dtype=np.int64,
+                             count=outs[d])
+            en = np.fromiter((e for s, e in b), dtype=np.int64,
+                             count=outs[d])
+            pos = (np.arange(ncells)
+                   // int(np.prod(outs[d + 1:] or [1]))) % outs[d]
+            start[p, :, d] = st[pos]
+            wid[p, :, d] = en[pos] - st[pos]
+    if shared:
+        start = np.broadcast_to(start[:1], (P, ncells, nd))
+        wid = np.broadcast_to(wid[:1], (P, ncells, nd))
+    wd_max = wid.max(axis=(0, 1))
+    wmax = int(np.prod(wd_max))
+    offs = np.unravel_index(np.arange(wmax), tuple(int(v) for v in wd_max))
+    strides = np.array([int(np.prod(spatial[d + 1:]))
+                        for d in range(nd)], dtype=np.int64)
+    src = np.zeros((P, ncells, wmax), dtype=np.int64)
+    valid = np.ones((P, ncells, wmax), dtype=bool)
+    for d in range(nd):
+        o = offs[d][None, None, :]
+        src = src + (start[:, :, d:d + 1] + o) * strides[d]
+        valid = valid & (o < wid[:, :, d:d + 1])
+    # masked slots must stay in-bounds for the take; their values are
+    # discarded by the mask anyway
+    src = np.clip(src, 0, ps - 1)
+    idx = mx.array(src)
+    vm = mx.array(valid)
+    g = mx.take_along_axis(
+        flat, idx.reshape(P, -1), axis=1).reshape(P, ncells, wmax)
+    if kind == "avg":
+        cnt = mx.sum(vm.astype(flat.dtype), axis=-1)
+        return mx.sum(mx.where(vm, g, mx.zeros_like(g)),
+                      axis=-1) / cnt, None
+    # offsets in row-major order visit cells in window layout order, so
+    # argmax's first-tie rule keeps torch's first-max-wins index
+    g = mx.where(vm, g, mx.full_like(g, float("-inf")))
+    v = mx.max(g, axis=-1)
+    j = mx.argmax(g, axis=-1, keepdims=True)
+    gi = mx.take_along_axis(idx, j, axis=-1)[..., 0]
+    return v, gi.astype(mx.int64)
+
+
+def _adaptive_pool(a, output_size, kind):
+    # aten adaptive_{avg,max}_pool{1,2,3}d (and _adaptive_avg_pool{2,3}d):
+    # floor/ceil window boundaries, mean or (max, i64 flat idx).
+    x = _mx(a)
+    outs = (list(output_size) if isinstance(output_size, (list, tuple))
+            else [output_size])
+    nd = len(outs)
+    if x.ndim == nd + 1:
+        x, squeeze = mx.reshape(x, (1,) + tuple(x.shape)), True
+    elif x.ndim == nd + 2:
+        squeeze = False
+    else:
+        return _raise("adaptive_pool ndim")
+    bounds = [_adaptive_bounds(x.shape[2 + d], outs[d]) for d in range(nd)]
+    flat = mx.reshape(x, (x.shape[0] * x.shape[1], -1))
+    v, i = _pool_gather(flat, [bounds] * flat.shape[0], kind,
+                        x.shape[2:])
+    shp = (x.shape[0], x.shape[1]) + tuple(outs)
+    if kind == "avg":
+        out = mx.reshape(v, shp)
+        return out[0] if squeeze else out
+    v, i = mx.reshape(v, shp), mx.reshape(i, shp)
+    return (v[0], i[0]) if squeeze else (v, i)
+
+
+def _frac_seq(ins, outs, k, s, f64=False):
+    # aten generate_intervals: seq[i] = floor((i+s)*a) - floor(s*a) with
+    # a = (in-k)/(out-1); seq[out-1] = in-k. Verified against torch 2.15
+    # (the floor applies to the whole difference, not per term). aten
+    # computes in the input's scalar_t — emulate float32 for non-double
+    # inputs (differs from f64 at in=129, out=108, k=2).
+    if outs <= 1:
+        return [ins - k]
+    if f64:
+        a = (ins - k) / (outs - 1)
+        return [int(math.floor((i + s) * a) - math.floor(s * a))
+                for i in range(outs - 1)] + [ins - k]
+    a = np.float32(ins - k) / np.float32(outs - 1)
+    sf = np.float32(s)
+    return [int((np.float32(i) + sf) * a) - int(sf * a)
+            for i in range(outs - 1)] + [ins - k]
+
+
+def _fractional_max_pool(a, kernel_size, output_size, random_samples):
+    # aten fractional_max_pool{2,3}d -> (vals, i64 flat idx). Sample order
+    # differs by rank (verified on torch 2.15): 2-D consumes
+    # random_samples[..., 0]=W, [..., 1]=H; 3-D consumes [0]=D, [1]=H,
+    # [2]=W in spatial order.
+    x = _mx(a)
+    nd = len(output_size)
+    ks = list(kernel_size) if isinstance(kernel_size, (list, tuple)) \
+        else [kernel_size] * nd
+    outs = list(output_size)
+    rs = np.asarray(_mx(random_samples)).reshape(-1, nd)
+    order = ([nd - 1 - d for d in range(nd)] if nd == 2
+             else list(range(nd)))
+    squeeze = False
+    if x.ndim == nd + 1:
+        x, squeeze = mx.reshape(x, (1,) + tuple(x.shape)), True
+    elif x.ndim != nd + 2:
+        return _raise("fractional_max_pool ndim")
+    n, c = x.shape[0], x.shape[1]
+    # aten requires _random_samples as (N, C, nd) — one row per plane;
+    # anything else raises rather than reusing the last row.
+    if rs.shape[0] != n * c:
+        return _raise("fractional_max_pool random_samples shape")
+    spatial = x.shape[2:]
+    bounds_list = []
+    for p in range(n * c):
+        bounds = []
+        for d in range(nd):
+            s = float(rs[p, order[d]])
+            seq = _frac_seq(spatial[d], outs[d], ks[d], s,
+                            x.dtype == mx.float64)
+            bounds.append([(st, st + ks[d]) for st in seq])
+        bounds_list.append(bounds)
+    flat = mx.reshape(x, (n * c, -1))
+    v, i = _pool_gather(flat, bounds_list, "max", spatial)
+    shp = (n, c) + tuple(outs)
+    v, i = mx.reshape(v, shp), mx.reshape(i, shp)
+    return (v[0], i[0]) if squeeze else (v, i)
+
+
+def _max_unpool(a, indices, output_size, stride=None, padding=None):
+    # aten max_unpool{2,3}d: scatter the pooled values into a zero output
+    # at the flat per-(N,C) indices; overlapping writes are last-wins.
+    # stride/padding are the pooling's geometry inputs — the flat indices
+    # already encode the output volume, so aten ignores both.
+    x, idx = _mx(a), _mx(indices)
+    outs = list(output_size)
+    squeeze = False
+    if x.ndim == len(outs) + 1:
+        # unbatched (C, *spatial) is a valid aten input — batch it.
+        x, idx = mx.expand_dims(x, 0), mx.expand_dims(idx, 0)
+        squeeze = True
+    hw = 1
+    for d in outs:
+        hw *= int(d)
+    n, c = x.shape[0], x.shape[1]
+    fx = mx.reshape(x, (n * c, -1))
+    fi = mx.reshape(idx, (n * c, -1)).astype(mx.int32)
+    if fi.size and (int(mx.max(fi)) >= hw or int(mx.min(fi)) < 0):
+        # torch raises on an index outside the output volume -> defer to
+        # reproduce aten's exact error rather than clamping.
+        return _raise("max_unpool index")
+    # last-wins scatter as one device op: each (N,C) row writes its
+    # targets in source-column order, so the largest column index wins
+    # each cell. Score col+1 only — folding fi in would overflow int32
+    # once the output volume times pooled size passes 2**31.
+    P, K = fx.shape
+    score = mx.broadcast_to(
+        mx.arange(K, dtype=mx.int32) + 1, (P, K))
+    rows = mx.arange(P, dtype=mx.int32)[:, None] * hw
+    best = mx.zeros((P * hw,), dtype=mx.int32)
+    best = best.at[(fi + rows).reshape(-1)].maximum(score.reshape(-1))
+    best = best.reshape(P, hw)
+    j = best - 1
+    out = mx.take_along_axis(fx, mx.clip(j, 0, K - 1), axis=1)
+    out = mx.where(best > 0, out, mx.zeros_like(out))
+    out = mx.reshape(out, (n, c) + tuple(outs))
+    return out[0] if squeeze else out
 
 
 def _block_diag(tensors):
@@ -4907,6 +5093,19 @@ _FUNC_SPECS = {
     "batch_norm": _bn_out_only,
     "unfold": _unfold,
     "fold": _fold,
+    # adaptive/fractional/unpool family, PT-AL-ad
+    "adaptive_avg_pool1d": lambda a, os: _adaptive_pool(a, os, "avg"),
+    "adaptive_avg_pool2d": lambda a, os: _adaptive_pool(a, os, "avg"),
+    "adaptive_avg_pool3d": lambda a, os: _adaptive_pool(a, os, "avg"),
+    "_adaptive_avg_pool2d": lambda a, os: _adaptive_pool(a, os, "avg"),
+    "_adaptive_avg_pool3d": lambda a, os: _adaptive_pool(a, os, "avg"),
+    "adaptive_max_pool1d": lambda a, os: _adaptive_pool(a, os, "max"),
+    "adaptive_max_pool2d": lambda a, os: _adaptive_pool(a, os, "max"),
+    "adaptive_max_pool3d": lambda a, os: _adaptive_pool(a, os, "max"),
+    "fractional_max_pool2d": _fractional_max_pool,
+    "fractional_max_pool3d": _fractional_max_pool,
+    "max_unpool2d": _max_unpool,
+    "max_unpool3d": _max_unpool,
     "dropout": lambda a, p=0.5, training=False, *k: a,
     "im2col": _im2col,
     "col2im": _col2im,
@@ -5549,7 +5748,6 @@ def _gs_corners(pos, size, mode):
 
 
 def _grid_sampler(x, grid, mode, pad, align, g=None, mask=(True, True)):
-    import itertools
     x, grid = _mx(x), _mx(grid)
     nd = x.ndim - 2
     if mode == 2 and nd != 2:
