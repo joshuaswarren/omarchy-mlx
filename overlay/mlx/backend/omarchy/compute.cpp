@@ -322,6 +322,7 @@
 #include "qmm_vec_q4_word_subgroup_rows8_rope_epi_bf16.h"
 #include "qmm_vec_q4_word_subgroup_batch8_bf16.h"
 #include "qmm_vec_q4_word_subgroup_batch8_w1_bf16.h"
+#include "qmm_vec_q8_g64_batch4_bf16.h"
 #include "qmm_vec_q4_word_subgroup_batch5_r2s8_bf16.h"
 #include "qmm_vec_q4_word_subgroup_batch5_r2s8_w1_bf16.h"
 #include "qmm_vec_q4_word_subgroup_batch6_r2s8_bf16.h"
@@ -814,7 +815,9 @@
 #include "inkling_message_gate_pre_down_token_bf16.h"
 #include "inkling_message_gate_pre_down_tile_bf16.h"
 #include "inkling_message_gate_pre_down_pair_bf16.h"
+#include "inkling_message_gate_pre_down_batch_bf16.h"
 #include "inkling_moe_router_scores_sg32_f32.h"
+#include "inkling_moe_router_scores_batch_sg32_f32.h"
 #include "inkling_moe_router_scores_tile_f32.h"
 #include "sdpa_decode_split_ms_p1_r1_bf16_hd128.h"
 #include "sdpa_decode_split_ms_p1_r2_bf16_hd128.h"
@@ -2770,6 +2773,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_word_subgroup_batch8_w1_bf16,
           qmm_vec_q4_word_subgroup_batch8_w1_bf16_size};
+    case ComputeKernel::QmmVecQ8G64Batch4BF16:
+      return {qmm_vec_q8_g64_batch4_bf16, qmm_vec_q8_g64_batch4_bf16_size};
     case ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8BF16:
       return {
           qmm_vec_q4_word_subgroup_batch5_r2s8_bf16,
@@ -3012,8 +3017,16 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           inkling_message_gate_pre_down_pair_bf16,
           inkling_message_gate_pre_down_pair_bf16_size};
+    case ComputeKernel::InklingMessageGatePreDownBatchBF16:
+      return {
+          inkling_message_gate_pre_down_batch_bf16,
+          inkling_message_gate_pre_down_batch_bf16_size};
     case ComputeKernel::InklingMoeRouterScoresSg32F32:
       return {inkling_moe_router_scores_sg32_f32, inkling_moe_router_scores_sg32_f32_size};
+    case ComputeKernel::InklingMoeRouterScoresBatchSg32F32:
+      return {
+          inkling_moe_router_scores_batch_sg32_f32,
+          inkling_moe_router_scores_batch_sg32_f32_size};
     case ComputeKernel::InklingMoeRouterScoresTileF32:
       return {inkling_moe_router_scores_tile_f32, inkling_moe_router_scores_tile_f32_size};
     case ComputeKernel::SdpaDecodeSplitMsP1R1BF16Hd128:
@@ -3662,6 +3675,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::FastRmsNormAppleBF16WG128:
     case ComputeKernel::InklingL2ClipSg32BF16:
     case ComputeKernel::InklingMoeRouterScoresSg32F32:
+    case ComputeKernel::InklingMoeRouterScoresBatchSg32F32:
     case ComputeKernel::Int8MatmulF32CoopDirectOp:
     case ComputeKernel::GatherInt8MatmulF32CoopOp:
     case ComputeKernel::Int8MatmulS8Coop16Op:
@@ -3706,6 +3720,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2Fast:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2FastB1:
     case ComputeKernel::QmmVecWordSubgroupBF16Q8G128:
+    case ComputeKernel::QmmVecQ8G64Batch4BF16:
     case ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8BF16:
     case ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8W1BF16:
     case ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8BF16:

@@ -76,14 +76,16 @@ uint16_t bf16_store(float value) {
 void main() {
   uint t = gl_LocalInvocationID.x;
   uint head = gl_WorkGroupID.x;
+  uint q_row = gl_WorkGroupID.y;
   uint nblocks = (params.matrix_k + BK - 1u) / BK;
-  uint base = head * nblocks * STRIDE;
+  uint base = (q_row * params.matrix_m + head) * nblocks * STRIDE;
   uint out_head = params.out_strides[0] != 0u ? params.out_strides[0] : D;
+  uint out_q_stride = params.out_strides[2] != 0u ? params.out_strides[2] : D;
   uint sg = gl_SubgroupID;
   const float NEGINF = uintBitsToFloat(0xff800000u);
   bool has_sinks = (params.flags & 2u) != 0u;
   float sink = has_sinks
-      ? bf16_load(sinks_data.values[params.aux_size + head * params.dims])
+      ? bf16_load(sinks_data.values[params.aux_size + q_row * params.out_strides[1] + head * params.dims])
       : NEGINF;
 
   // 1. Global max across all blocks + optional sink.
@@ -157,7 +159,7 @@ void main() {
     total += s_acc[l * LANES + t];
   }
   float inv_den = denominator > 0.0 ? (1.0 / denominator) : 0.0;
-  uint out_base = params.output_offset + head * out_head + t * 4u;
+  uint out_base = params.output_offset + head * out_head + q_row * out_q_stride + t * 4u;
   output_data.values[out_base + 0u] = bf16_store(total[0] * inv_den);
   output_data.values[out_base + 1u] = bf16_store(total[1] * inv_den);
   output_data.values[out_base + 2u] = bf16_store(total[2] * inv_den);

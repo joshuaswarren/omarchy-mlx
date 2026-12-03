@@ -1,0 +1,143 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Multi-token weight-sharing Pass 1 of Inkling-2 TopKRouter (2 <= N <= 4):
+//   x:      (N, D) bf16    (binding 0, lhs_offset)
+//   weight: (E, D) float32 (binding 1, rhs_offset, E <= 256)
+//   scores: (N, E) float32 (binding 2, output_offset)
+//
+// Streams weight[e] ONCE across all N tokens (2x-4x less router weight DRAM
+// traffic vs grid=(ceil(E/4), N, 1)), keeping the exact ascending
+// d = lane, lane + 32, ... FMA accumulation and subgroupAdd reduction ->
+// 0-ULP bit-identical to InklingMoeRouterScoresSg32F32.
+// Grid = (ceil(E / 4), 1, 1), local_size_x = 128 (4 subgroups of 32 lanes).
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer XBuf { uint16_t values[]; } x_data;
+layout(set = 0, binding = 1, std430) readonly buffer WBuf { float values[]; } w_data;
+layout(set = 0, binding = 2, std430) writeonly buffer ScoresBuf { float values[]; } scores_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N in [2, 4]
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;     // E
+  uint matrix_n;     // D
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+const uint CHUNK = 8u;
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint N = params.count;
+  uint E = params.matrix_m;
+  uint D = params.matrix_n;
+
+  uint sg = tid >> 5u;
+  uint lane = tid & 31u;
+  uint e = gl_WorkGroupID.x * 4u + sg;
+  if (e >= E || N == 0u || N > 4u) {
+    return;
+  }
+
+  uint w_base = params.rhs_offset + e * D;
+  uint xb0 = params.lhs_offset;
+  uint xb1 = xb0 + D;
+  uint xb2 = xb0 + 2u * D;
+  uint xb3 = xb0 + 3u * D;
+
+  float acc0 = 0.0;
+  float acc1 = 0.0;
+  float acc2 = 0.0;
+  float acc3 = 0.0;
+
+  uint d = lane;
+  for (; d + (CHUNK - 1u) * 32u < D; d += CHUNK * 32u) {
+    float wv[CHUNK];
+    [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+      wv[i] = w_data.values[w_base + d + i * 32u];
+    }
+    [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+      acc0 = fma(bf16_load(x_data.values[xb0 + d + i * 32u]), wv[i], acc0);
+    }
+    if (N >= 2u) {
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        acc1 = fma(bf16_load(x_data.values[xb1 + d + i * 32u]), wv[i], acc1);
+      }
+    }
+    if (N >= 3u) {
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        acc2 = fma(bf16_load(x_data.values[xb2 + d + i * 32u]), wv[i], acc2);
+      }
+    }
+    if (N >= 4u) {
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        acc3 = fma(bf16_load(x_data.values[xb3 + d + i * 32u]), wv[i], acc3);
+      }
+    }
+  }
+  for (; d < D; d += 32u) {
+    float wv = w_data.values[w_base + d];
+    acc0 = fma(bf16_load(x_data.values[xb0 + d]), wv, acc0);
+    if (N >= 2u) {
+      acc1 = fma(bf16_load(x_data.values[xb1 + d]), wv, acc1);
+    }
+    if (N >= 3u) {
+      acc2 = fma(bf16_load(x_data.values[xb2 + d]), wv, acc2);
+    }
+    if (N >= 4u) {
+      acc3 = fma(bf16_load(x_data.values[xb3 + d]), wv, acc3);
+    }
+  }
+
+  float s0 = subgroupAdd(acc0);
+  if (lane == 0u) {
+    scores_data.values[params.output_offset + e] = 1.0 / (1.0 + exp(-s0));
+  }
+  if (N >= 2u) {
+    float s1 = subgroupAdd(acc1);
+    if (lane == 0u) {
+      scores_data.values[params.output_offset + E + e] = 1.0 / (1.0 + exp(-s1));
+    }
+  }
+  if (N >= 3u) {
+    float s2 = subgroupAdd(acc2);
+    if (lane == 0u) {
+      scores_data.values[params.output_offset + 2u * E + e] = 1.0 / (1.0 + exp(-s2));
+    }
+  }
+  if (N >= 4u) {
+    float s3 = subgroupAdd(acc3);
+    if (lane == 0u) {
+      scores_data.values[params.output_offset + 3u * E + e] = 1.0 / (1.0 + exp(-s3));
+    }
+  }
+}

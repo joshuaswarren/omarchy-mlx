@@ -1,0 +1,188 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Batch-shared affine 8-bit group-64 bf16 decode GEMV for small M (2 <= B <= 4):
+//   x:      (B, K) bf16  (binding 0, uvec4 packed, 16-byte aligned, K % 64 == 0)
+//   w:      (N, K/4) u32 (binding 1, uvec2 packed, 8-byte aligned, transposed)
+//   scales: (N, K/64) bf16 (binding 2)
+//   biases: (N, K/64) bf16 (binding 3)
+//   out:    (B, N) bf16  (binding 4)
+//
+// Streams each uvec2 weight pair (8 uint8 codes) + scale/bias ONCE across all
+// B activation rows (2x-4x less weight DRAM traffic vs falling back to the
+// prefill coopmat tile), using 256 threads (8 subgroups x 32 lanes, 2 rows per
+// subgroup = 16 output columns/WG) and the exact Q8_X8 + Q8_BYTE FMA chain of
+// QmmVecWordSubgroupBF16Q8G64 -> 0-ULP bit-identical per row to M=1 decode.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX {
+  uvec4 values[];
+} input_x;
+layout(set = 0, binding = 1, std430) readonly buffer InputW {
+  uvec2 values[];
+} input_w;
+layout(set = 0, binding = 2, std430) readonly buffer Scales {
+  uint16_t values[];
+} scales;
+layout(set = 0, binding = 3, std430) readonly buffer Biases {
+  uint16_t values[];
+} biases;
+layout(set = 0, binding = 4, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;     // bf16 element offset (multiple of 8)
+  uint rhs_offset;     // u32 word offset (even)
+  uint output_offset;  // bf16 element offset
+  uint aux_size;       // biases bf16 element offset
+  uint aux_offset;     // scales bf16 element offset
+  uint matrix_m;
+  uint matrix_n;       // N
+  uint matrix_k;       // K (multiple of 64)
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];       // shape[0] = B in [2, 4]
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+uint16_t bf16_store(float v) {
+  uint bits = floatBitsToUint(v);
+  if (isnan(v)) {
+    return uint16_t((bits >> 16u) | 0x0040u);
+  }
+  uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rounding_bias) >> 16u);
+}
+
+#define FIELD_UNIT(shift) uintBitsToFloat((150u - (shift)) << 23u)
+#define Q8_BYTE_LOW(p, shift) \
+  (uintBitsToFloat(((p) & (0xffu << (shift))) + ((150u - (shift)) << 23u)) - \
+   FIELD_UNIT(shift))
+#define Q8_BYTE(p, shift) \
+  ((shift) < 16u ? Q8_BYTE_LOW(p, shift) : Q8_BYTE_LOW((p) >> 16u, (shift) - 16u))
+
+#define Q8_BATCH_ROW(BT, A0, A1) { \
+  uvec4 xa = input_x.values[(params.lhs_offset + (BT) * K + w * 8u) >> 3u]; \
+  float x0 = uintBitsToFloat((xa.x & 0xFFFFu) << 16u); \
+  float x1 = uintBitsToFloat(xa.x & 0xFFFF0000u); \
+  float x2 = uintBitsToFloat((xa.y & 0xFFFFu) << 16u); \
+  float x3 = uintBitsToFloat(xa.y & 0xFFFF0000u); \
+  float x4 = uintBitsToFloat((xa.z & 0xFFFFu) << 16u); \
+  float x5 = uintBitsToFloat(xa.z & 0xFFFF0000u); \
+  float x6 = uintBitsToFloat((xa.w & 0xFFFFu) << 16u); \
+  float x7 = uintBitsToFloat(xa.w & 0xFFFF0000u); \
+  precise float input_sum = 0.0; \
+  input_sum += x0; \
+  input_sum += x1; \
+  input_sum += x2; \
+  input_sum += x3; \
+  input_sum += x4; \
+  input_sum += x5; \
+  input_sum += x6; \
+  input_sum += x7; \
+  precise float dot0 = fma(x7, Q8_BYTE(w0.y, 24u), fma(x6, Q8_BYTE(w0.y, 16u), \
+      fma(x5, Q8_BYTE(w0.y, 8u), fma(x4, Q8_BYTE(w0.y, 0u), \
+      fma(x3, Q8_BYTE(w0.x, 24u), fma(x2, Q8_BYTE(w0.x, 16u), \
+      fma(x1, Q8_BYTE(w0.x, 8u), x0 * Q8_BYTE(w0.x, 0u)))))))); \
+  precise float dot1 = fma(x7, Q8_BYTE(w1.y, 24u), fma(x6, Q8_BYTE(w1.y, 16u), \
+      fma(x5, Q8_BYTE(w1.y, 8u), fma(x4, Q8_BYTE(w1.y, 0u), \
+      fma(x3, Q8_BYTE(w1.x, 24u), fma(x2, Q8_BYTE(w1.x, 16u), \
+      fma(x1, Q8_BYTE(w1.x, 8u), x0 * Q8_BYTE(w1.x, 0u)))))))); \
+  precise float bt0 = input_sum * bias0; \
+  precise float bt1 = input_sum * bias1; \
+  (A0) += fma(scale0, dot0, bt0); \
+  (A1) += fma(scale1, dot1, bt1); \
+}
+
+#define Q8_BATCH_STORE(BT, A0, A1) { \
+  float t0_ = subgroupAdd(A0); \
+  float t1_ = subgroupAdd(A1); \
+  if (lane_in_slot == 0u && column < N) { \
+    output_data.values[params.output_offset + (BT) * N + column] = bf16_store(t0_); \
+  } \
+  if (lane_in_slot == 0u && column + 1u < N) { \
+    output_data.values[params.output_offset + (BT) * N + column + 1u] = bf16_store(t1_); \
+  } \
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint slot = tid >> 5u;
+  uint lane_in_slot = tid & 31u;
+  uint B = min(params.shape[0], 4u);
+  uint N = params.matrix_n;
+  uint K = params.matrix_k;
+  uint column = gl_WorkGroupID.x * 16u + slot * 2u;
+  bool column_active = column < N && B > 0u;
+
+  uint steps_per_row = K >> 3u;   // 8 values (1 uvec2 = 2 u32 words) per step
+  uint groups_per_row = K >> 6u;  // 64 values per group
+
+  precise float a0_0 = 0.0, a0_1 = 0.0;
+  precise float a1_0 = 0.0, a1_1 = 0.0;
+  precise float a2_0 = 0.0, a2_1 = 0.0;
+  precise float a3_0 = 0.0, a3_1 = 0.0;
+
+  if (column_active) {
+    uint r0 = column;
+    uint r1 = min(column + 1u, N - 1u);
+    uint w_off0 = (params.rhs_offset >> 1u) + r0 * steps_per_row;
+    uint w_off1 = (params.rhs_offset >> 1u) + r1 * steps_per_row;
+    uint s_off0 = params.aux_offset + r0 * groups_per_row;
+    uint s_off1 = params.aux_offset + r1 * groups_per_row;
+    uint b_off0 = params.aux_size + r0 * groups_per_row;
+    uint b_off1 = params.aux_size + r1 * groups_per_row;
+
+    for (uint w = lane_in_slot; w < steps_per_row; w += 32u) {
+      uvec2 w0 = input_w.values[w_off0 + w];
+      uvec2 w1 = input_w.values[w_off1 + w];
+      uint g = w >> 3u;
+      float scale0 = bf16_load(scales.values[s_off0 + g]);
+      float bias0 = bf16_load(biases.values[b_off0 + g]);
+      float scale1 = bf16_load(scales.values[s_off1 + g]);
+      float bias1 = bf16_load(biases.values[b_off1 + g]);
+      Q8_BATCH_ROW(0u, a0_0, a0_1)
+      if (B >= 2u) {
+        Q8_BATCH_ROW(1u, a1_0, a1_1)
+      }
+      if (B >= 3u) {
+        Q8_BATCH_ROW(2u, a2_0, a2_1)
+      }
+      if (B >= 4u) {
+        Q8_BATCH_ROW(3u, a3_0, a3_1)
+      }
+    }
+  }
+
+  Q8_BATCH_STORE(0u, a0_0, a0_1)
+  if (B >= 2u) {
+    Q8_BATCH_STORE(1u, a1_0, a1_1)
+  }
+  if (B >= 3u) {
+    Q8_BATCH_STORE(2u, a2_0, a2_1)
+  }
+  if (B >= 4u) {
+    Q8_BATCH_STORE(3u, a3_0, a3_1)
+  }
+}
