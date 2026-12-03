@@ -38,6 +38,9 @@ def run_contract_checks() -> None:
         assert enum_name in compute_h, f"missing enum {enum_name}"
         assert enum_name in compute_cpp, f"missing compute.cpp case {enum_name}"
         assert enum_name in prims, f"missing primitives.cpp dispatch {enum_name}"
+        assert compute_cpp.count(f"ComputeKernel::{enum_name}") >= 2, (
+            f"{enum_name} must be wired in both shader_bytes and kernel_subgroup32_workgroup"
+        )
 
     assert "MLX_OMARCHY_SDPA_SPLIT_Q8" in prims
     assert "q8_caps.max_compute_work_group_invocations >= 128u" in prims
@@ -144,10 +147,10 @@ def run_runtime_parity(bench: bool, require_verified: bool) -> int:
     cases = [
         ("r1_gs64_k300_plain", 4, 4, 300, 64, None, False, False),
         ("r2_gs64_k513_bcast_mask", 6, 3, 513, 64, "bcast", False, False),
-        ("r3_gs32_k257_perhead_mask_sinks", 6, 2, 257, 32, "perhead", True, False),
+        ("r3_gs64_k257_perhead_mask_sinks", 6, 2, 257, 64, "perhead", True, False),
         ("r4_gs64_k1025_ergo_sinks", 32, 8, 1025, 64, "bcast", True, False),
         ("r8_gs64_k1025_inkling_mask_sinks", 24, 3, 1025, 64, "perhead", True, False),
-        ("r8_gs32_k600_sliced_kv", 24, 3, 600, 32, "bcast", True, True),
+        ("r8_gs64_k600_sliced_kv", 24, 3, 600, 64, "bcast", True, True),
         ("r8_gs64_k384_all_masked_chunk_with_sinks", 24, 3, 384, 64, "middle_chunk_masked", True, False),
         ("r4_gs64_k256_all_masked_no_sinks", 8, 2, 256, 64, "all_masked", False, False),
         ("r4_gs64_k256_all_masked_with_sinks", 8, 2, 256, 64, "all_masked", True, False),

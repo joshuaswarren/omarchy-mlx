@@ -3644,6 +3644,11 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSplitMsP1R4BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitMsP1R8BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitQ8MsP1R1BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitQ8MsP1R2BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitQ8MsP1R3BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitQ8MsP1R4BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd128:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and
