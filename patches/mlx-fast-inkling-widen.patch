@@ -1,0 +1,62 @@
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -615,6 +615,14 @@
+     float scale,
+     int window,
+     int key_start,
+     StreamOrDevice s = {});
+ 
++/** RMSNorm reading a bf16 input and writing float32, identical to
++ * x.astype(float32) + rms_norm without a materialized widen dispatch. **/
++MLX_API array inkling_rms_norm_widen(
++    const array& x,
++    const std::optional<array>& weight,
++    float eps,
++    StreamOrDevice s = {});
++
+ } // namespace mlx::core::fast
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -3990,6 +3990,31 @@
+       {Shape{1, q.shape(2), q.shape(1), q.shape(3)}}, {bfloat16},
+       std::make_shared<InklingRelativeAttention>(s, fallback, scale, window, key_start),
+       {q, k, v, rel, sinks})[0];
+ }
+ 
++array inkling_rms_norm_widen(
++    const array& x, const std::optional<array>& weight, float eps,
++    StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  const bool has_w = weight.has_value();
++  auto fallback = [eps, has_w, s](std::vector<array> in) {
++    std::optional<array> w = has_w
++        ? std::optional<array>(astype(in[1], float32, s))
++        : std::nullopt;
++    return std::vector<array>{
++        rms_norm(astype(in[0], float32, s), w, eps, s)};
++  };
++  std::vector<array> ins = has_w
++      ? std::vector<array>{x, astype(*weight, float32, s)}
++      : std::vector<array>{x, array(1, float32)};
++  if (RMSNorm::use_fallback(s) || x.ndim() < 1 || x.dtype() != bfloat16 ||
++      x.shape(-1) < 1 ||
++      (has_w && (weight->ndim() != 1 || weight->shape(0) != x.shape(-1)))) {
++    return fallback(ins)[0];
++  }
++  return array(
++      x.shape(), float32, std::make_shared<RMSNorm>(s, fallback, eps),
++      std::move(ins));
++}
++
+ } // namespace mlx::core::fast
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -1309,6 +1309,8 @@
+             Single-dispatch affine-q8 KV decode scaled dot-product attention
+             with optional additive mask and per-head attention sinks.
+         )");
+   m.def("inkling_relative_attention", &mlx::core::fast::inkling_relative_attention,
+         "q"_a, "k"_a, "v"_a, "rel"_a, "sinks"_a, "scale"_a, "window"_a, "key_start"_a, nb::kw_only(), "stream"_a = nb::none());
++  m.def("inkling_rms_norm_widen", &mlx::core::fast::inkling_rms_norm_widen,
++        "x"_a, "weight"_a.none(), "eps"_a = 1e-6f, nb::kw_only(), "stream"_a = nb::none());
+ }

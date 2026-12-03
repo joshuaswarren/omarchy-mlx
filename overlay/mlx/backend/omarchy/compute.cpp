@@ -839,6 +839,7 @@
 #include "fft_real_f32.h"
 #include "fft_stage_f32.h"
 #include "fast_rms_norm_f32.h"
+#include "fast_rms_norm_bf16_f32.h"
 #include "fast_rms_norm_f16.h"
 #include "fast_rms_norm_bf16.h"
 #include "fast_rms_norm_apple_bf16.h"
@@ -1545,6 +1546,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_nb_bf16, gather_qmm_nb_bf16_size};
     case ComputeKernel::FastRmsNormF32:
       return {fast_rms_norm_f32, fast_rms_norm_f32_size};
+    case ComputeKernel::FastRmsNormBF16F32:
+      return {fast_rms_norm_bf16_f32, fast_rms_norm_bf16_f32_size};
     case ComputeKernel::FastRmsNormF16:
       return {fast_rms_norm_f16, fast_rms_norm_f16_size};
     case ComputeKernel::FastRmsNormBF16:

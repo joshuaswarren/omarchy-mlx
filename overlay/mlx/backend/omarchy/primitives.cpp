@@ -20359,7 +20359,17 @@ void require_norm_input(
     const array& x,
     array& out,
     omarchy::CommandEncoder& encoder) {
-  require_float_dtype(tag, x, out, encoder);
+  // The widen-in-kernel path (bf16 in, f32 out) relaxes the same-dtype
+  // check but keeps the bf16 capability gate.
+  if (x.dtype() == bfloat16 && out.dtype() == float32) {
+    const auto& capabilities = encoder.device().capabilities();
+    if (!capabilities.storage_buffer_16bit_access ||
+        !capabilities.shader_int16) {
+      omarchy::unsupported(tag + " bfloat16 capability", out);
+    }
+  } else {
+    require_float_dtype(tag, x, out, encoder);
+  }
   if (!x.flags().row_contiguous) {
     omarchy::unsupported("non-contiguous " + tag, out);
   }
@@ -20503,6 +20513,11 @@ void RMSNorm::eval_gpu(
         omarchy::ComputeKernel::FastRmsNormF32,
         omarchy::ComputeKernel::FastRmsNormF16,
         omarchy::ComputeKernel::FastRmsNormBF16);
+    if (x.dtype() == bfloat16 && out.dtype() == float32) {
+      // inkling_rms_norm_widen: widen inside the norm, exact vs
+      // CastBF16F32 + FastRmsNormF32.
+      kernel = omarchy::ComputeKernel::FastRmsNormBF16F32;
+    }
     if (out.dtype() == bfloat16 &&
         apple_norm_enabled(
             encoder.device(), row_length, x.size() / row_length)) {

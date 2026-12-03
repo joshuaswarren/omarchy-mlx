@@ -326,6 +326,7 @@ enum class ComputeKernel : uint16_t {
   // workgroup with per-column accumulators. ConvertFP8 pairs travel as
   // little-endian uint32 word packs of four E4M3 bytes.
   FastRmsNormF32,
+  FastRmsNormBF16F32,
   FastRmsNormF16,
   FastRmsNormBF16,
   FastLayerNormF32,

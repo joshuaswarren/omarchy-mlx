@@ -1717,7 +1717,7 @@ new file mode 100644
 index 00000000..90fb754
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/layers.py
-@@ -0,0 +1,1315 @@
+@@ -0,0 +1,1323 @@
 +# Copyright © 2026 Apple Inc.
 +
 +import math
@@ -1769,6 +1769,14 @@ index 00000000..90fb754
 +
 +def unweighted_rms_norm(x: mx.array, eps: float = 1e-6) -> mx.array:
 +    return mx.fast.rms_norm(x, None, eps)
++
++
++def widen_rms_norm(x: mx.array, eps: float = 1e-6) -> mx.array:
++    # bf16 -> f32 norm in one dispatch: the widen is exact, so this is
++    # bit-identical to x.astype(float32) + FastRmsNormF32.
++    if x.dtype == mx.bfloat16 and hasattr(mx.fast, "inkling_rms_norm_widen"):
++        return mx.fast.inkling_rms_norm_widen(x, None, eps)
++    return mx.fast.rms_norm(x.astype(mx.float32), None, eps)
 +
 +
 +def _rms_norm_cast(ln: nn.RMSNorm, x: mx.array, dtype: mx.Dtype) -> mx.array:
@@ -2131,8 +2139,8 @@ index 00000000..90fb754
 +        else:
 +            query_states = self.q_l2_clip(query_states, tau=tau_scalar)
 +            key_states = self.k_l2_clip(key_states)
-+            value_states = unweighted_rms_norm(
-+                value_states.astype(mx.float32), self.eps
++            value_states = widen_rms_norm(
++                value_states, self.eps
 +            ).astype(value_states.dtype)
 +            relative_states = self.rel_l2_clip(relative_states, tau=tau_scalar)
 +        if tau is not None and not isinstance(tau, float):
@@ -2774,7 +2782,7 @@ index 00000000..90fb754
 +        if _LAST_NORMED[0] is block_residual and _LAST_NORMED[1] is not None:
 +            normed_residual = _LAST_NORMED[1]
 +        else:
-+            normed_residual = unweighted_rms_norm(block_residual.astype(mx.float32))
++            normed_residual = widen_rms_norm(block_residual)
 +
 +        mtp_cap = conv is not None and getattr(conv, "mtp_capture", False)
 +        attention_inputs = None
@@ -3038,7 +3046,7 @@ new file mode 100644
 index 00000000..eaf9e00
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/model.py
-@@ -0,0 +1,376 @@
+@@ -0,0 +1,377 @@
 +# Copyright © 2026 Apple Inc.
 +
 +from typing import Any, Callable
@@ -3060,6 +3068,7 @@ index 00000000..eaf9e00
 +    ShortConvolution,
 +    SlidingDecoderLayer,
 +    unweighted_rms_norm,
++    widen_rms_norm,
 +)
 +from mlx_lm.models.inkling2.vision import VisionModel
 +
@@ -3165,7 +3174,7 @@ index 00000000..eaf9e00
 +            if loop_pass > 0:
 +                bank = (
 +                    block_states[prelude[1].shape[0] + 1 :],
-+                    unweighted_rms_norm(hidden_states.astype(mx.float32)),
++                    widen_rms_norm(hidden_states),
 +                )
 +                hidden_states, block_states = prelude
 +            hidden_states, block_states = run(
@@ -3220,7 +3229,7 @@ index 00000000..eaf9e00
 +            # Only the output of rank 0 is used.
 +            hidden_states = states[0].astype(dtype)
 +        else:
-+            normed_states = unweighted_rms_norm(hidden_states.astype(mx.float32))
++            normed_states = widen_rms_norm(hidden_states)
 +            if dtype == mx.bfloat16:
 +                hidden_states = self.final_input(
 +                    block_states,
@@ -3419,7 +3428,7 @@ diff --git a/mlx_lm/utils.py b/mlx_lm/utils.py
 index ef3d266..31d9e84 100644
 --- a/mlx_lm/utils.py
 +++ b/mlx_lm/utils.py
-@@ -52,6 +52,7 @@ MODEL_REMAPPING = {
+@@ -52,7 +52,8 @@ MODEL_REMAPPING = {
      "qwen2_5_vl": "qwen2_vl",
      "minimax_m2": "minimax",
      "iquestcoder": "llama",

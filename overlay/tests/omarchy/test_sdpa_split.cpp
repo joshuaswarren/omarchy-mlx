@@ -1669,6 +1669,33 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
     }
   }
 
+  // 11b. inkling_rms_norm_widen: bf16 in -> f32 out, bit-identical to
+  // astype(f32) + rms_norm (the widen is exact, the reduce is the same
+  // fast_norm tree).
+  {
+    array x = make_arr({1, 2, 2304}, bfloat16);
+    array w = make_arr({2304}, bfloat16, 1.5f);
+    for (bool use_w : {false, true}) {
+      std::optional<array> w32 = use_w
+          ? std::optional<array>(astype(w, float32))
+          : std::nullopt;
+      array ref = fast::rms_norm(astype(x, float32), w32, 1e-6f, stream);
+      ref.eval();
+
+      std::optional<array> wo =
+          use_w ? std::optional<array>(w) : std::nullopt;
+      const uint64_t d0 = dispatches();
+      array fused = fast::inkling_rms_norm_widen(x, wo, 1e-6f, stream);
+      fused.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t dc = dispatches() - d0;
+
+      CHECK(fused.dtype() == float32);
+      CHECK(max_diff(fused, ref) == 0.0);
+      if (fused_ready) CHECK(dc == 1u);
+    }
+  }
+
   // 12. inkling_message_gate_post_norm
   {
     array st = make_arr({1, 1, 64}, bfloat16, 0.5f);

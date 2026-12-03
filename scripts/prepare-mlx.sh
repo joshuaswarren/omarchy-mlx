@@ -312,6 +312,10 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # (fast::inkling_relative_attention, shaders/inkling_rel_attention_prefill_coopmat16.comp).
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-inkling-relattn.patch"
+# Inkling-2 widen-norm: bf16 input RMSNorm emitting float32 in one dispatch
+# (fast::inkling_rms_norm_widen, fast_norm.comp -DSRC_BF16=1).
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-inkling-widen.patch"
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-compile-passthrough-omarchy.patch"
 rm -rf "$SOURCE_DIR"
