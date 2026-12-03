@@ -1015,6 +1015,9 @@ inline bool qmm_resnorm_vec4_default(const std::string& device_name) {
 inline bool qmm_resnorm_vec4_default(
     const std::string& device_name,
     uint32_t row_length) {
+  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_VEC4")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
   if (device_name.find("G14C") != std::string::npos) {
     return row_length == 2048u || row_length == 4096u;
   }

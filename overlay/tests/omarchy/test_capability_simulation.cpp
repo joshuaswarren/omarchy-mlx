@@ -2656,12 +2656,15 @@ TEST_CASE("BEY-05 G13C resnorm env force-on overrides") {
   CHECK(!qmm_resnorm_r2s32_default(g13c, 4096u));
   CHECK(qmm_resnorm_r2s32_default(g14c, 2048u));
 
-  // =0 force-disables everywhere, winning over the device tables.
+  // =0 force-disables everywhere, winning over the device tables - both
+  // overload shapes, including the two-arg vec4 route at the G13C 4096
+  // width that the device-table path would otherwise allow.
   setenv("MLX_OMARCHY_RESNORM_VEC4", "0", 1);
   setenv("MLX_OMARCHY_RESNORM_R2S32", "0", 1);
   CHECK(!qmm_resnorm_vec4_default(g14c));
   CHECK(!qmm_resnorm_r2s32_default(g14c, 2048u));
   CHECK(!qmm_resnorm_r2s32_default(g13c, 2048u));
+  CHECK(!qmm_resnorm_vec4_default(g13c, 4096u));
 
   // =1 force-enables on any device: the BEY-05 G13C lm_head probe cells
   // (Vec4 alone, and R2S32W2 at the 2048 lm_head width with or without
