@@ -20,7 +20,7 @@ set -uo pipefail
 LABEL=${1:?label required}
 WORKLOAD_PORT=${2:?workload port required}
 OUT_DIR=${3:?out dir required}
-HARNESS=<home>/agents/PairGates/worktree/harness
+HARNESS=$(cd "$(dirname "$0")" && pwd)   # derived from this script's own location, never a stale worktree path
 
 mkdir -p "$OUT_DIR"
 
