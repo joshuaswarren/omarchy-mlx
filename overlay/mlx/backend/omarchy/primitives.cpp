@@ -27665,6 +27665,7 @@ void QuantizedSdpaDecode::eval_gpu(
   array& out = outputs.at(0);
 
   const int heads = q_in.shape(1);
+  const int q_len = q_in.shape(2);
   const int kv_heads = kq_in.shape(1);
   const int k_len = kq_in.shape(2);
 
@@ -27698,13 +27699,19 @@ void QuantizedSdpaDecode::eval_gpu(
   if (mask_in != nullptr) {
     const bool m_ok = mask_in->ndim() == 4 && mask_in->offset() >= 0 &&
         (mask_in->offset() % 2) == 0 &&
-        mask_in->strides()[1] >= 0 && mask_in->strides()[3] >= 0;
+        mask_in->strides()[1] >= 0 && mask_in->strides()[2] >= 0 &&
+        mask_in->strides()[3] >= 0;
     mask = &ensure_dense(*mask_in, m_ok, mask_tmp, encoder, s);
   }
   const array* sinks = nullptr;
+  bool sinks_2d = false;
   if (sinks_in != nullptr) {
-    const bool s_ok = sinks_in->ndim() == 1 && sinks_in->offset() >= 0 &&
-        (sinks_in->offset() % 2) == 0 && sinks_in->strides()[0] >= 0;
+    sinks_2d = sinks_in->ndim() == 2;
+    const bool s_ok = sinks_in->offset() >= 0 &&
+        (sinks_in->offset() % 2) == 0 &&
+        ((!sinks_2d && sinks_in->ndim() == 1 && sinks_in->strides()[0] >= 0) ||
+         (sinks_2d && sinks_in->strides()[0] >= 0 &&
+          sinks_in->strides()[1] >= 0));
     sinks = &ensure_dense(*sinks_in, s_ok, sinks_tmp, encoder, s);
   }
 
@@ -27751,13 +27758,17 @@ void QuantizedSdpaDecode::eval_gpu(
   }
   if (sinks != nullptr) {
     p.aux_size = checked_u32(sinks->offset() / 2, tag, out);
-    p.dims = checked_u32(sinks->strides()[0], tag, out);
+    p.dims = sinks_2d
+        ? checked_u32(sinks->strides()[1], tag, out)
+        : checked_u32(sinks->strides()[0], tag, out);
   }
 
-  // Split-K affine-q8 decode SDPA with GQA K/V sharing (fixed 128-key chunks,
-  // deterministic fold via SdpaDecodeSplitMsP2BF16Hd128, rep in {1,2,3,4,8}).
-  // Replaces the single-WG-per-head serial loop below (default k_len >= 1024;
-  // MLX_OMARCHY_SDPA_SPLIT_Q8=0 disables, =1 forces).
+  // Split-K affine-q8 decode/verify SDPA with GQA K/V sharing (fixed 128-key
+  // chunks, deterministic fold via SdpaDecodeSplitMsP2BF16Hd128, rep in
+  // {1,2,3,4,8}, 1 <= q_len <= 8). Replaces the single-WG-per-head serial loop
+  // at long context (k_len >= 1024) and handles all multi-token verify passes
+  // (q_len in [2, 8]) without dequantizing K/V to bf16.
+  // MLX_OMARCHY_SDPA_SPLIT_Q8=0 disables, =1 forces.
   const int split_q8_env = decode_path_override("MLX_OMARCHY_SDPA_SPLIT_Q8");
   const uint32_t q8_group = (kv_heads > 0 && heads % kv_heads == 0)
       ? static_cast<uint32_t>(heads / kv_heads)
@@ -27766,9 +27777,11 @@ void QuantizedSdpaDecode::eval_gpu(
       (q8_group == 1u || q8_group == 2u || q8_group == 3u ||
        q8_group == 4u || q8_group == 8u);
   const bool split_q8_wanted =
-      split_q8_env > 0 || (split_q8_env < 0 && k_len >= 1024);
+      split_q8_env > 0 || (split_q8_env < 0 && k_len >= 1024) || q_len >= 2;
   const auto& q8_caps = encoder.device().capabilities();
-  if (split_q8_wanted && q8_group_ok && k_len > 0 && k_len < 1048577 &&
+  if (split_q8_wanted && q_len >= 1 && q_len <= 8 && q8_group_ok &&
+      k_len > 0 && k_len < 1048577 &&
+      out.strides()[1] >= 0 && out.strides()[2] >= 0 &&
       kv_heads > 0 && kv_heads <= 65535 && heads > 0 && heads <= 65535 &&
       q8_caps.max_compute_shared_memory_size >= 8192u &&
       q8_caps.max_compute_work_group_invocations >= 128u &&
@@ -27777,7 +27790,8 @@ void QuantizedSdpaDecode::eval_gpu(
     const uint32_t nblocks =
         static_cast<uint32_t>((static_cast<size_t>(k_len) + 127u) / 128u);
     array scratch(
-        Shape{static_cast<int>(heads), static_cast<int>(nblocks), 132},
+        Shape{static_cast<int>(q_len), static_cast<int>(heads),
+              static_cast<int>(nblocks), 132},
         float32,
         nullptr,
         {});
@@ -27787,6 +27801,10 @@ void QuantizedSdpaDecode::eval_gpu(
     omarchy::ComputeParams p1 = p;
     p1.output_offset = 0u;
     p1.flags = mask != nullptr ? 1u : 0u;
+    p1.aux_size = checked_u32(q.strides()[2], tag, out);
+    p1.dims = (mask != nullptr && mask->shape(2) > 1)
+        ? checked_u32(mask->strides()[2], tag, out)
+        : 0u;
     const omarchy::ComputeKernel p1_kernel =
         q8_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R1BF16Hd128
         : q8_group == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R2BF16Hd128
@@ -27804,7 +27822,12 @@ void QuantizedSdpaDecode::eval_gpu(
         binding(scratch),
         mask != nullptr ? binding(*mask) : binding(q)};
     encoder.dispatch_compute(
-        p1_kernel, b1, p1, nblocks, static_cast<uint32_t>(kv_heads), 1u);
+        p1_kernel,
+        b1,
+        p1,
+        nblocks,
+        static_cast<uint32_t>(kv_heads),
+        static_cast<uint32_t>(q_len));
 
     omarchy::ComputeParams p2;
     p2.count = checked_u32(out.size(), tag, out);
@@ -27816,8 +27839,12 @@ void QuantizedSdpaDecode::eval_gpu(
     if (sinks != nullptr) {
       p2.aux_size = p.aux_size;
       p2.dims = p.dims;
+      p2.out_strides[1] = sinks_2d
+          ? checked_u32(sinks->strides()[0], tag, out)
+          : 0u;
     }
     p2.out_strides[0] = checked_u32(out.strides()[1], tag, out);
+    p2.out_strides[2] = checked_u32(out.strides()[2], tag, out);
     std::array<omarchy::ComputeBinding, 3> b2{
         binding(scratch),
         binding(out),
@@ -27827,7 +27854,7 @@ void QuantizedSdpaDecode::eval_gpu(
         b2,
         p2,
         static_cast<uint32_t>(heads),
-        1u,
+        static_cast<uint32_t>(q_len),
         1u);
     return;
   }
