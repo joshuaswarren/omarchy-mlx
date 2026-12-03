@@ -1,3 +1,11 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Low-register 256-thread R2S8 uvec4-coalesced 3-bit gathered affine matvec
+// (g64/g128, K % 128 == 0, 16-byte aligned weight rows).
+// Streams v0 -> v1 -> v2 (128 3-bit weights = 1 full g128 or 2 g64 groups)
+// with deferred scale/bias epilogue loads to stay at ~24 registers/thread.
+
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -36,19 +44,13 @@
 
 uint16_t bf16_store(float value) {
   uint bits = floatBitsToUint(value);
-  if (isnan(value)) {
-    return uint16_t((bits >> 16) | 0x40u);
-  }
+  if (isnan(value)) return uint16_t((bits >> 16) | 0x40u);
   return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
 
-#ifndef ROWS_PER_SG
-#define ROWS_PER_SG 2u
-#endif
-#ifndef SUBGROUPS
-#define SUBGROUPS 8u
-#endif
-layout(local_size_x = SUBGROUPS * 32u) in;
+const uint ROWS_PER_SG = 2u;
+const uint SUBGROUPS = 8u;
+layout(local_size_x = 256) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer InputX { uvec4 values[]; } input_x;
 layout(set = 0, binding = 1, std430) readonly buffer Scales { STORAGE_TYPE values[]; } scales;
@@ -73,19 +75,23 @@ layout(push_constant) uniform Params {
    (fma((x5), Q3_F((p), 15u), (x4) * Q3_F((p), 12u)) + \
     fma((x7), Q3_F7((p)),     (x6) * Q3_F((p), 18u))))
 
-#define DO_CHUNK32(W0_ARR, W1_ARR, W2_ARR, XQ_OFF, DOT_ARR, SUM_VAR) \
-  { uvec4 xw = input_x.values[(XQ_OFF)]; UNPACK_X8(xw, x0, x1, x2, x3, x4, x5, x6, x7) \
-    SUM_VAR += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7)); \
-    [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) { DOT_ARR[r] += Q3_OCT_DOT(W0_ARR[r], x0, x1, x2, x3, x4, x5, x6, x7); } } \
-  { uvec4 xw = input_x.values[(XQ_OFF) + 1u]; UNPACK_X8(xw, x0, x1, x2, x3, x4, x5, x6, x7) \
-    SUM_VAR += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7)); \
-    [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) { uint p = (W0_ARR[r] >> 24u) | (W1_ARR[r] << 8u); DOT_ARR[r] += Q3_OCT_DOT(p, x0, x1, x2, x3, x4, x5, x6, x7); } } \
-  { uvec4 xw = input_x.values[(XQ_OFF) + 2u]; UNPACK_X8(xw, x0, x1, x2, x3, x4, x5, x6, x7) \
-    SUM_VAR += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7)); \
-    [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) { uint p = (W1_ARR[r] >> 16u) | (W2_ARR[r] << 16u); DOT_ARR[r] += Q3_OCT_DOT(p, x0, x1, x2, x3, x4, x5, x6, x7); } } \
-  { uvec4 xw = input_x.values[(XQ_OFF) + 3u]; UNPACK_X8(xw, x0, x1, x2, x3, x4, x5, x6, x7) \
-    SUM_VAR += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7)); \
-    [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) { uint p = W2_ARR[r] >> 8u; DOT_ARR[r] += Q3_OCT_DOT(p, x0, x1, x2, x3, x4, x5, x6, x7); } }
+#define DO_CHUNK32_2R(W0A, W1A, W2A, W0B, W1B, W2B, XQ, D0, D1, SSUM) \
+  { uvec4 xw = input_x.values[(XQ)]; UNPACK_X8(xw, x0, x1, x2, x3, x4, x5, x6, x7) \
+    SSUM += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7)); \
+    D0 += Q3_OCT_DOT((W0A), x0, x1, x2, x3, x4, x5, x6, x7); \
+    D1 += Q3_OCT_DOT((W0B), x0, x1, x2, x3, x4, x5, x6, x7); } \
+  { uvec4 xw = input_x.values[(XQ) + 1u]; UNPACK_X8(xw, x0, x1, x2, x3, x4, x5, x6, x7) \
+    SSUM += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7)); \
+    D0 += Q3_OCT_DOT(((W0A) >> 24u) | ((W1A) << 8u), x0, x1, x2, x3, x4, x5, x6, x7); \
+    D1 += Q3_OCT_DOT(((W0B) >> 24u) | ((W1B) << 8u), x0, x1, x2, x3, x4, x5, x6, x7); } \
+  { uvec4 xw = input_x.values[(XQ) + 2u]; UNPACK_X8(xw, x0, x1, x2, x3, x4, x5, x6, x7) \
+    SSUM += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7)); \
+    D0 += Q3_OCT_DOT(((W1A) >> 16u) | ((W2A) << 16u), x0, x1, x2, x3, x4, x5, x6, x7); \
+    D1 += Q3_OCT_DOT(((W1B) >> 16u) | ((W2B) << 16u), x0, x1, x2, x3, x4, x5, x6, x7); } \
+  { uvec4 xw = input_x.values[(XQ) + 3u]; UNPACK_X8(xw, x0, x1, x2, x3, x4, x5, x6, x7) \
+    SSUM += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7)); \
+    D0 += Q3_OCT_DOT((W2A) >> 8u, x0, x1, x2, x3, x4, x5, x6, x7); \
+    D1 += Q3_OCT_DOT((W2B) >> 8u, x0, x1, x2, x3, x4, x5, x6, x7); }
 
 void main() {
   uint sg_in_wg = gl_LocalInvocationID.x >> 5u;
@@ -97,105 +103,75 @@ void main() {
   uint uvec4_per_row = blocks128 * 3u;
   uint groups_per_row = k / params.reduce_size;
   bool is_g128 = (params.reduce_size == 128u);
-  bool is_g64 = (params.reduce_size == 64u);
 
-  uint sg_per_batch = (n + ROWS_PER_SG - 1u) / ROWS_PER_SG;
+  uint sg_per_batch = (n + 1u) >> 1u;
   uint total_sgs = index_count * sg_per_batch;
   uint wg_idx = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
   uint sg_idx = wg_idx * SUBGROUPS + sg_in_wg;
   bool live = sg_idx < total_sgs;
 
-  float acc[ROWS_PER_SG];
-  [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) acc[r] = 0.0;
+  float acc0 = 0.0;
+  float acc1 = 0.0;
+  uint batch = 0u, col0 = 0u;
+  bool has_r1 = false;
 
-  uint batch = 0u, col0 = 0u, col_count = 0u;
   if (live) {
     batch = sg_idx / sg_per_batch;
-    col0 = (sg_idx - batch * sg_per_batch) * ROWS_PER_SG;
-    col_count = min(ROWS_PER_SG, n - col0);
+    col0 = (sg_idx - batch * sg_per_batch) << 1u;
+    has_r1 = (col0 + 1u) < n;
     uint lhs = lhs_index.values[params.in_strides[0] + batch];
     uint rhs = rhs_index.values[params.out_strides[0] + batch];
     uint x_vec_base = (params.lhs_offset + lhs * k) >> 3u;
-    uint w_uvec4_off = params.rhs_offset >> 2u;
-
-    uint w_base[ROWS_PER_SG];
-    uint s_base[ROWS_PER_SG];
-    uint b_base[ROWS_PER_SG];
-    [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
-      uint c_r = col0 + min(r, col_count - 1u);
-      uint row_id = rhs * n + c_r;
-      w_base[r] = w_uvec4_off + row_id * uvec4_per_row;
-      s_base[r] = params.shape[2] + row_id * groups_per_row;
-      b_base[r] = params.shape[3] + row_id * groups_per_row;
-    }
+    uint row0 = rhs * n + col0;
+    uint dr1 = has_r1 ? 1u : 0u;
+    uint w_base0 = (params.rhs_offset >> 2u) + row0 * uvec4_per_row;
+    uint w_base1 = w_base0 + dr1 * uvec4_per_row;
+    uint s_base0 = params.shape[2] + row0 * groups_per_row;
+    uint s_base1 = s_base0 + dr1 * groups_per_row;
+    uint b_base0 = params.shape[3] + row0 * groups_per_row;
+    uint b_base1 = b_base0 + dr1 * groups_per_row;
 
     for (uint b128 = lane; b128 < blocks128; b128 += 32u) {
-      // 3 coalesced 16-byte uvec4 loads = 12 words = 128 3-bit weights per row!
-      uvec4 v0[ROWS_PER_SG], v1[ROWS_PER_SG], v2[ROWS_PER_SG];
-      [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
-        uint wo = w_base[r] + b128 * 3u;
-        v0[r] = input_w.values[wo];
-        v1[r] = input_w.values[wo + 1u];
-        v2[r] = input_w.values[wo + 2u];
-      }
+      uint wo0 = w_base0 + b128 * 3u;
+      uint wo1 = w_base1 + b128 * 3u;
       uint xq = x_vec_base + b128 * 16u;
-      if (is_g128) {
-        float sc[ROWS_PER_SG], bi[ROWS_PER_SG], dot[ROWS_PER_SG];
-        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
-          sc[r] = LOAD_VALUE(scales.values[s_base[r] + b128]);
-          bi[r] = LOAD_VALUE(biases.values[b_base[r] + b128]);
-          dot[r] = 0.0;
-        }
-        float ssum = 0.0;
-        uint c0w0[ROWS_PER_SG], c0w1[ROWS_PER_SG], c0w2[ROWS_PER_SG];
-        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) { c0w0[r] = v0[r].x; c0w1[r] = v0[r].y; c0w2[r] = v0[r].z; }
-        DO_CHUNK32(c0w0, c0w1, c0w2, xq, dot, ssum)
-        uint c1w0[ROWS_PER_SG], c1w1[ROWS_PER_SG], c1w2[ROWS_PER_SG];
-        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) { c1w0[r] = v0[r].w; c1w1[r] = v1[r].x; c1w2[r] = v1[r].y; }
-        DO_CHUNK32(c1w0, c1w1, c1w2, xq + 4u, dot, ssum)
-        uint c2w0[ROWS_PER_SG], c2w1[ROWS_PER_SG], c2w2[ROWS_PER_SG];
-        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) { c2w0[r] = v1[r].z; c2w1[r] = v1[r].w; c2w2[r] = v2[r].x; }
-        DO_CHUNK32(c2w0, c2w1, c2w2, xq + 8u, dot, ssum)
-        uint c3w0[ROWS_PER_SG], c3w1[ROWS_PER_SG], c3w2[ROWS_PER_SG];
-        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) { c3w0[r] = v2[r].y; c3w1[r] = v2[r].z; c3w2[r] = v2[r].w; }
-        DO_CHUNK32(c3w0, c3w1, c3w2, xq + 12u, dot, ssum)
-        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
-          acc[r] += fma(sc[r], dot[r], ssum * bi[r]);
-        }
-      } else if (is_g64) {
-        // Two 64-element groups per 128-element uvec4 triple (2x fewer scale/bias loads)
-        float sc0[ROWS_PER_SG], bi0[ROWS_PER_SG], sc1[ROWS_PER_SG], bi1[ROWS_PER_SG];
-        float dot0[ROWS_PER_SG], dot1[ROWS_PER_SG];
-        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
-          sc0[r] = LOAD_VALUE(scales.values[s_base[r] + b128 * 2u]);
-          bi0[r] = LOAD_VALUE(biases.values[b_base[r] + b128 * 2u]);
-          sc1[r] = LOAD_VALUE(scales.values[s_base[r] + b128 * 2u + 1u]);
-          bi1[r] = LOAD_VALUE(biases.values[b_base[r] + b128 * 2u + 1u]);
-          dot0[r] = 0.0; dot1[r] = 0.0;
-        }
-        float ssum0 = 0.0, ssum1 = 0.0;
-        uint c0w0[ROWS_PER_SG], c0w1[ROWS_PER_SG], c0w2[ROWS_PER_SG];
-        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) { c0w0[r] = v0[r].x; c0w1[r] = v0[r].y; c0w2[r] = v0[r].z; }
-        DO_CHUNK32(c0w0, c0w1, c0w2, xq, dot0, ssum0)
-        uint c1w0[ROWS_PER_SG], c1w1[ROWS_PER_SG], c1w2[ROWS_PER_SG];
-        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) { c1w0[r] = v0[r].w; c1w1[r] = v1[r].x; c1w2[r] = v1[r].y; }
-        DO_CHUNK32(c1w0, c1w1, c1w2, xq + 4u, dot0, ssum0)
-        uint c2w0[ROWS_PER_SG], c2w1[ROWS_PER_SG], c2w2[ROWS_PER_SG];
-        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) { c2w0[r] = v1[r].z; c2w1[r] = v1[r].w; c2w2[r] = v2[r].x; }
-        DO_CHUNK32(c2w0, c2w1, c2w2, xq + 8u, dot1, ssum1)
-        uint c3w0[ROWS_PER_SG], c3w1[ROWS_PER_SG], c3w2[ROWS_PER_SG];
-        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) { c3w0[r] = v2[r].y; c3w1[r] = v2[r].z; c3w2[r] = v2[r].w; }
-        DO_CHUNK32(c3w0, c3w1, c3w2, xq + 12u, dot1, ssum1)
-        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
-          acc[r] += fma(sc0[r], dot0[r], ssum0 * bi0[r]) + fma(sc1[r], dot1[r], ssum1 * bi1[r]);
-        }
+
+      // First half (elements 0..63): load v0 and v1 only (streamed -> minimal live regs!)
+      uvec4 a0 = input_w.values[wo0];
+      uvec4 b0 = input_w.values[wo1];
+      uvec4 a1 = input_w.values[wo0 + 1u];
+      uvec4 b1 = input_w.values[wo1 + 1u];
+      float d0 = 0.0, d1 = 0.0, ssum = 0.0;
+      DO_CHUNK32_2R(a0.x, a0.y, a0.z, b0.x, b0.y, b0.z, xq, d0, d1, ssum)
+      DO_CHUNK32_2R(a0.w, a1.x, a1.y, b0.w, b1.x, b1.y, xq + 4u, d0, d1, ssum)
+
+      if (!is_g128) {
+        // g64: flush first 64-element group now and reuse d0/d1/ssum registers!
+        uint g0 = b128 << 1u;
+        acc0 += fma(LOAD_VALUE(scales.values[s_base0 + g0]), d0, ssum * LOAD_VALUE(biases.values[b_base0 + g0]));
+        acc1 += fma(LOAD_VALUE(scales.values[s_base1 + g0]), d1, ssum * LOAD_VALUE(biases.values[b_base1 + g0]));
+        d0 = 0.0; d1 = 0.0; ssum = 0.0;
       }
+
+      // Second half (elements 64..127): load v2 now (a0/b0 already dead!)
+      uvec4 a2 = input_w.values[wo0 + 2u];
+      uvec4 b2 = input_w.values[wo1 + 2u];
+      DO_CHUNK32_2R(a1.z, a1.w, a2.x, b1.z, b1.w, b2.x, xq + 8u, d0, d1, ssum)
+      DO_CHUNK32_2R(a2.y, a2.z, a2.w, b2.y, b2.z, b2.w, xq + 12u, d0, d1, ssum)
+
+      uint g_end = is_g128 ? b128 : ((b128 << 1u) + 1u);
+      acc0 += fma(LOAD_VALUE(scales.values[s_base0 + g_end]), d0, ssum * LOAD_VALUE(biases.values[b_base0 + g_end]));
+      acc1 += fma(LOAD_VALUE(scales.values[s_base1 + g_end]), d1, ssum * LOAD_VALUE(biases.values[b_base1 + g_end]));
     }
   }
-  [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
-    float total = subgroupAdd(acc[r]);
-    if (live && gl_SubgroupInvocationID == 0u && r < col_count) {
-      output_data.values[params.output_offset + batch * n + col0 + r] = STORE_VALUE(total);
+
+  float t0 = subgroupAdd(acc0);
+  float t1 = subgroupAdd(acc1);
+  if (live && lane == 0u) {
+    uint out_idx = params.output_offset + batch * n + col0;
+    output_data.values[out_idx] = STORE_VALUE(t0);
+    if (has_r1) {
+      output_data.values[out_idx + 1u] = STORE_VALUE(t1);
     }
   }
 }

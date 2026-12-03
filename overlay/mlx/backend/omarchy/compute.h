@@ -1845,7 +1845,6 @@ enum class ComputeKernel : uint16_t {
   // (mxfp4/nvfp4, 32 elems/lane, zero shmem) gathered matvec kernels.
   GatherQmmWordQ3VecBF16,
   GatherQmmWordQ3VecF16,
-  GatherQmmFp4VecBF16,
   Count,
 };
 

@@ -4919,24 +4919,8 @@ void dispatch_gather_qmm(
         binding(rhs_d),
         gs_d ? binding(*gs_d) : binding(rhs_d)};
     constexpr uint32_t kGatherQmmFp4LutSharedBytes = 256u * (8u + 4u);
-    const char* fp4_vec_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP4_VEC");
-    const bool use_fp4_vec = out.dtype() == bfloat16 && bits == 4 &&
-        (k % 32) == 0 && (params.rhs_offset % 4u) == 0u &&
-        (fp4_vec_env == nullptr || fp4_vec_env[0] != '0') &&
-        (fp_caps.subgroup_size == 32u ||
-         fp_caps.subgroup_size_32_admitted_max_wg >= 256u);
-    if (use_fp4_vec) {
-      omarchy::capsim::require_backed(
-          encoder.device(),
-          fp_caps,
-          true,
-          "GatherQmmFp4VecBF16",
-          "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]",
-          (fp_hw.subgroup_size == 32u || fp_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
-              (fp_hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u);
-    }
     const char* fp4_lut_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
-    const bool use_fp4_lut = !use_fp4_vec && out.dtype() == bfloat16 && bits == 4 &&
+    const bool use_fp4_lut = out.dtype() == bfloat16 && bits == 4 &&
         (fp4_lut_env == nullptr || fp4_lut_env[0] != '0') &&
         fp_caps.max_compute_shared_memory_size >= kGatherQmmFp4LutSharedBytes;
     if (use_fp4_lut) {
@@ -4952,16 +4936,11 @@ void dispatch_gather_qmm(
     const omarchy::ComputeKernel fp_word_kernel =
         out.dtype() == float32   ? omarchy::ComputeKernel::GatherQmmFpWordF32
         : out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmFpWordF16
-        : use_fp4_vec            ? omarchy::ComputeKernel::GatherQmmFp4VecBF16
         : use_fp4_lut            ? omarchy::ComputeKernel::GatherQmmFp4WordBF16
                                  : omarchy::ComputeKernel::GatherQmmFpWordBF16;
-    const uint64_t sg_per_batch = use_fp4_vec
-        ? (static_cast<uint64_t>(n) + 1u) / 2u
-        : (static_cast<uint64_t>(n) + 3u) / 4u;
+    const uint64_t sg_per_batch = (static_cast<uint64_t>(n) + 3u) / 4u;
     const uint64_t total_sgs = static_cast<uint64_t>(index_count) * sg_per_batch;
-    const uint64_t total_wgs64 = use_fp4_vec
-        ? (total_sgs + 7u) / 8u
-        : (total_sgs + 3u) / 4u;
+    const uint64_t total_wgs64 = (total_sgs + 3u) / 4u;
     const uint32_t total_wgs = checked_u32(total_wgs64, tag, out);
     const uint32_t gx = std::min(total_wgs, omarchy::kMaxComputeGroupCountX);
     const uint32_t gz =

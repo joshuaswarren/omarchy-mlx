@@ -9756,6 +9756,9 @@ TEST_CASE("gather_qmm 3- and 5-bit word-stream decode is default-on and within 1
   const bool subgroup_ready =
       (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 128u) &&
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  const bool subgroup_ready_256 =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
   constexpr int experts = 6;
   constexpr int top = 5;
   struct Dims {
@@ -9767,12 +9770,19 @@ TEST_CASE("gather_qmm 3- and 5-bit word-stream decode is default-on and within 1
         continue;
       }
       const int mantissa = dtype == float16 ? 10 : 7;
-      const omarchy::ComputeKernel expected = bits == 3
-          ? (dtype == float16 ? omarchy::ComputeKernel::GatherQmmWordQ3F16
-                              : omarchy::ComputeKernel::GatherQmmWordQ3BF16)
-          : (dtype == float16 ? omarchy::ComputeKernel::GatherQmmWordQ5F16
-                              : omarchy::ComputeKernel::GatherQmmWordQ5BF16);
       for (Dims shape : {Dims{1024, 16, 64}, Dims{1024, 21, 32}, Dims{2048, 12, 128}, Dims{96, 8, 32}}) {
+        const int words_per_row_chk = shape.k * bits / 32;
+        const bool expect_q3_vec = bits == 3 && subgroup_ready_256 &&
+            (shape.group == 64 || shape.group == 128) && (shape.k % 128) == 0 &&
+            ((shape.n * words_per_row_chk) % 4) == 0;
+        const omarchy::ComputeKernel expected = expect_q3_vec
+            ? (dtype == float16 ? omarchy::ComputeKernel::GatherQmmWordQ3VecF16
+                                : omarchy::ComputeKernel::GatherQmmWordQ3VecBF16)
+            : bits == 3
+            ? (dtype == float16 ? omarchy::ComputeKernel::GatherQmmWordQ3F16
+                                : omarchy::ComputeKernel::GatherQmmWordQ3BF16)
+            : (dtype == float16 ? omarchy::ComputeKernel::GatherQmmWordQ5F16
+                                : omarchy::ComputeKernel::GatherQmmWordQ5BF16);
         // One extra leading expert is sliced off below, so the weight, scale and
         // bias views the kernel sees start at a nonzero offset.
         const int stored = experts + 1;
