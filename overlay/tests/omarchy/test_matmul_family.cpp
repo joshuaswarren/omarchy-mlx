@@ -11344,7 +11344,9 @@ TEST_CASE("small-M f32 matmul spreads K over a subgroup within the fp64 bound") 
     const bool expect_split = splitk_device && c.batch == 1 &&
         (c.m * c.n <= 256 || (c.m == 1 && (c.b_transposed || c.k <= 128)) ||
          (c.b_transposed && c.m <= 16 && c.n <= 512 && c.k >= 2048));
-    const bool expect_vec4 = expect_split && !c.a_transposed && c.b_transposed && (c.k % 128 == 0);
+    // A one-column rhs is contiguous both ways; the backend reads it as untransposed.
+    const bool expect_vec4 = expect_split && !c.a_transposed && c.b_transposed && c.n > 1 &&
+        (c.k % 128 == 0);
     if (expect_vec4) {
       CHECK_EQ(split_run.second, splitk_vec4_id);
     } else {
