@@ -14,7 +14,7 @@ layout(set = 0, binding = 1, std430) readonly buffer XBuf { uint16_t values[]; }
 layout(set = 0, binding = 2, std430) readonly buffer WeightBuf { uint16_t values[]; } weight_data;
 layout(set = 0, binding = 3, std430) readonly buffer ResBuf { uint16_t values[]; } bres_data;
 layout(set = 0, binding = 4, std430) writeonly buffer OutResBuf { float values[]; } ores_data;
-layout(set = 0, binding = 5, std430) coherent buffer OutNormBuf { float values[]; } onorm_data;
+layout(set = 0, binding = 5, std430) buffer OutNormBuf { float values[]; } onorm_data;
 layout(set = 0, binding = 6, std430) writeonly buffer NewStateBuf { uint16_t values[]; } nst_data;
 #ifdef USE_SPLIT
 layout(set = 0, binding = 7, std430) coherent buffer PartBuf { float values[]; } part_data;

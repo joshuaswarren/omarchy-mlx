@@ -16,7 +16,7 @@ layout(set = 0, binding = 2, std430) readonly buffer WeightBuf { uint16_t values
 layout(set = 0, binding = 3, std430) readonly buffer ResBuf { float values[]; } res_data;
 layout(set = 0, binding = 4, std430) writeonly buffer NextHBuf { uint16_t values[]; } nh_data;
 layout(set = 0, binding = 5, std430) writeonly buffer NewStateBuf { uint16_t values[]; } nst_data;
-layout(set = 0, binding = 6, std430) coherent buffer NextNormBuf { float values[]; } nn_data;
+layout(set = 0, binding = 6, std430) buffer NextNormBuf { float values[]; } nn_data;
 #ifdef USE_SPLIT
 layout(set = 0, binding = 7, std430) coherent buffer PartBuf { float values[]; } part_data;
 // flags&2: the last workgroup per (b, l) row applies the RMS scale in
