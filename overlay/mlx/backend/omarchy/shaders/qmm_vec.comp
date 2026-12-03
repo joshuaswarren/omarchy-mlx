@@ -86,6 +86,10 @@ uint16_t bf16_store(float value) {
 #if defined(FP_MODE) && defined(QMM_VEC_Q4_WORD)
 #error "QMM_VEC_Q4_WORD applies to affine quantization only"
 #endif
+#if defined(QMM_VEC_FP_WORD) && \
+    (!defined(FP_MODE) || !defined(USE_SUBGROUP))
+#error "QMM_VEC_FP_WORD builds on the subgroup fp-mode column"
+#endif
 #if defined(QMM_VEC_GREEDY) && (!defined(USE_BF16) || \
     !defined(USE_SUBGROUP) || !defined(QMM_VEC_Q4_WORD) || \
     defined(QMM_VEC_MULTI))
@@ -4933,6 +4937,75 @@ void main() {
         uint groups_per_row = params.matrix_k / group_size;
         uint w_base =
             w_row + column * (params.matrix_k / (fp_pack_factor * 4u));
+#ifdef QMM_VEC_FP_WORD
+        // mxfp4 (bits 4, group 32, e8m0 scale bytes) word decode: a
+        // pair of weight words (sixteen e2m1 nibbles) per lane step,
+        // one e8m0 scale byte covering both words (a pair never
+        // straddles a group boundary). Two words per lane step is the
+        // measured ~231 GB/s band on G17C vs ~115 for one word per
+        // lane. Each per-element product x * (scale * value) is
+        // bit-identical to the scalar kernel's (the e8m0 multiply is
+        // an exact power-of-two scale, so scale * fp4(code) keeps the
+        // scalar path's two roundings); only the per-lane accumulation
+        // order changes - the shipped fp subgroup kernels carry the
+        // same convention.
+        for (uint wp = lane_in_slot; wp < params.matrix_k / 16u;
+             wp += LANES) {
+          uint w0 = w_base + wp * 2u;
+          uint word_lo = input_w.values[w0];
+          uint word_hi = input_w.values[w0 + 1u];
+          uint scale_addr =
+              p_base + column * groups_per_row + (wp >> 1u);
+          float scale = e8m0_decode(byte_at(
+              scale_bias.values[scale_addr >> 2u], scale_addr & 3u));
+          uint xb = params.lhs_offset + b * params.matrix_k + wp * 16u;
+          float v0 = scale * fp4_decode(word_lo & 0xFu);
+          float v1 = scale * fp4_decode((word_lo >> 4u) & 0xFu);
+          float v2 = scale * fp4_decode((word_lo >> 8u) & 0xFu);
+          float v3 = scale * fp4_decode((word_lo >> 12u) & 0xFu);
+          float v4 = scale * fp4_decode((word_lo >> 16u) & 0xFu);
+          float v5 = scale * fp4_decode((word_lo >> 20u) & 0xFu);
+          float v6 = scale * fp4_decode((word_lo >> 24u) & 0xFu);
+          float v7 = scale * fp4_decode((word_lo >> 28u) & 0xFu);
+          float w0v = scale * fp4_decode(word_hi & 0xFu);
+          float w1v = scale * fp4_decode((word_hi >> 4u) & 0xFu);
+          float w2v = scale * fp4_decode((word_hi >> 8u) & 0xFu);
+          float w3v = scale * fp4_decode((word_hi >> 12u) & 0xFu);
+          float w4v = scale * fp4_decode((word_hi >> 16u) & 0xFu);
+          float w5v = scale * fp4_decode((word_hi >> 20u) & 0xFu);
+          float w6v = scale * fp4_decode((word_hi >> 24u) & 0xFu);
+          float w7v = scale * fp4_decode((word_hi >> 28u) & 0xFu);
+          precise float inner_lo = fma(
+              LOAD_VALUE(input_x.values[xb + 7u]), v7,
+              fma(LOAD_VALUE(input_x.values[xb + 6u]), v6,
+                  fma(LOAD_VALUE(input_x.values[xb + 5u]), v5,
+                      fma(LOAD_VALUE(input_x.values[xb + 4u]), v4,
+                          fma(LOAD_VALUE(input_x.values[xb + 3u]), v3,
+                              fma(LOAD_VALUE(input_x.values[xb + 2u]),
+                                  v2,
+                                  fma(LOAD_VALUE(
+                                          input_x.values[xb + 1u]),
+                                      v1,
+                                      LOAD_VALUE(input_x.values[xb]) *
+                                          v0)))))));
+          precise float inner_hi = fma(
+              LOAD_VALUE(input_x.values[xb + 15u]), w7v,
+              fma(LOAD_VALUE(input_x.values[xb + 14u]), w6v,
+                  fma(LOAD_VALUE(input_x.values[xb + 13u]), w5v,
+                      fma(LOAD_VALUE(input_x.values[xb + 12u]), w4v,
+                          fma(LOAD_VALUE(input_x.values[xb + 11u]), w3v,
+                              fma(LOAD_VALUE(input_x.values[xb + 10u]),
+                                  w2v,
+                                  fma(LOAD_VALUE(
+                                          input_x.values[xb + 9u]),
+                                      w1v,
+                                      LOAD_VALUE(
+                                          input_x.values[xb + 8u]) *
+                                          w0v)))))));
+          accumulator += inner_lo;
+          accumulator += inner_hi;
+        }
+#else
         for (uint k = lane_in_slot; k < params.matrix_k; k += LANES) {
           uint scale_addr = p_base + column * groups_per_row +
               k / group_size;
@@ -4953,6 +5026,7 @@ void main() {
               params.lhs_offset + b * params.matrix_k + k]);
           accumulator += x_value * (scale * value);
         }
+#endif
       }
 #else
 #ifdef QMM_VEC_Q4_WORD

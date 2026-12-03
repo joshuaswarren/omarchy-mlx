@@ -641,6 +641,9 @@
 #include "qmm_vec_subgroup_fp_f32.h"
 #include "qmm_vec_subgroup_fp_f16.h"
 #include "qmm_vec_subgroup_fp_bf16.h"
+#include "qmm_vec_fp4_word_subgroup_f32.h"
+#include "qmm_vec_fp4_word_subgroup_f16.h"
+#include "qmm_vec_fp4_word_subgroup_bf16.h"
 #include "qmm_tile_fp_f32.h"
 #include "qmm_tile_fp_f16.h"
 #include "qmm_tile_fp_bf16.h"
@@ -2406,6 +2409,15 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_vec_subgroup_fp_f16, qmm_vec_subgroup_fp_f16_size};
     case ComputeKernel::QmmVecSubgroupFpBF16:
       return {qmm_vec_subgroup_fp_bf16, qmm_vec_subgroup_fp_bf16_size};
+    case ComputeKernel::QmmVecFp4WordSubgroupF32:
+      return {qmm_vec_fp4_word_subgroup_f32,
+              qmm_vec_fp4_word_subgroup_f32_size};
+    case ComputeKernel::QmmVecFp4WordSubgroupF16:
+      return {qmm_vec_fp4_word_subgroup_f16,
+              qmm_vec_fp4_word_subgroup_f16_size};
+    case ComputeKernel::QmmVecFp4WordSubgroupBF16:
+      return {qmm_vec_fp4_word_subgroup_bf16,
+              qmm_vec_fp4_word_subgroup_bf16_size};
     case ComputeKernel::QmmTileFpF32:
       return {qmm_tile_fp_f32, qmm_tile_fp_f32_size};
     case ComputeKernel::QmmTileFpF16:
@@ -3402,6 +3414,9 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecSubgroupFpF32:
     case ComputeKernel::QmmVecSubgroupFpF16:
     case ComputeKernel::QmmVecSubgroupFpBF16:
+    case ComputeKernel::QmmVecFp4WordSubgroupF32:
+    case ComputeKernel::QmmVecFp4WordSubgroupF16:
+    case ComputeKernel::QmmVecFp4WordSubgroupBF16:
     case ComputeKernel::QmmVecQ4MultiSubgroupF32:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2Fast:

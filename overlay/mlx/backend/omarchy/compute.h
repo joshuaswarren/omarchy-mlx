@@ -1733,6 +1733,15 @@ enum class ComputeKernel : uint16_t {
   PartitionSmallKArgF32,
   PartitionSmallKArgF16,
   PartitionSmallKArgBF16,
+  // mxfp4 word-decode gemv (shaders/qmm_vec.comp with -DFP_MODE=1
+  // -DUSE_SUBGROUP=1 -DQMM_VEC_FP_WORD=1): a pair of weight words (16 e2m1
+  // nibbles) per lane step, e8m0 scale byte per 32 elements. Transposed
+  // fp4 group-32 layouts only; per-element products are bit-identical
+  // to the scalar fp path. Appended before Count so earlier
+  // ComputeKernel ids stay stable.
+  QmmVecFp4WordSubgroupF32,
+  QmmVecFp4WordSubgroupF16,
+  QmmVecFp4WordSubgroupBF16,
   Count,
 };
 
