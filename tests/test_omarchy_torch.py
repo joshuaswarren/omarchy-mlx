@@ -4988,6 +4988,15 @@ class TestHistogramFamily(unittest.TestCase):
            torch.gcd(xi, torch.tensor([[8, 27], [4, 6]])))
         eq(ATEN_TABLE["lcm_"](mi, mx.array(np.array([[8, 27], [4, 6]]))),
            xi.clone().lcm_(torch.tensor([[8, 27], [4, 6]])))
+        # lcm divides by the gcd before multiplying — int32
+        # lcm(65536,65536) must not overflow to 0
+        lo = torch.tensor([65536, 65536, -65536, 0, 46341, 6],
+                          dtype=torch.int32)
+        ro = torch.tensor([65536, -65536, 65536, 0, 3, 15],
+                          dtype=torch.int32)
+        eq(ATEN_TABLE["lcm"](mx.array(lo.numpy()),
+                             mx.array(ro.numpy())),
+           torch.lcm(lo, ro))
         self.assertRaises(Exception, ATEN_TABLE["gcd"],
                           m, m)
 

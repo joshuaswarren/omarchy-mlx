@@ -4522,10 +4522,11 @@ def _gcd_lcm(a, b, kind, name):
             live, xa % mx.where(live, xb, 1), 0)
     if kind == "gcd":
         return xa.astype(dt)
-    # aten lcm = |a*b|/g with the product computed in the promoted
-    # dtype (overflow wraps like torch); g==0 (a==b==0) -> 0.
-    prod = mx.abs(x.astype(dt) * y.astype(dt))
-    return mx.where(xa == 0, xa, prod // xa.astype(dt)).astype(dt)
+    # aten lcm = |a/g*b| — divide by the gcd first or the promoted-dtype
+    # product overflows (int32 lcm(65536,65536) -> 0); g==0 -> 0.
+    g = mx.where(xa == 0, xa + 1, xa).astype(dt)
+    prod = mx.abs(x.astype(dt) // g * y.astype(dt))
+    return mx.where(xa == 0, xa, prod).astype(dt)
 
 
 def _fill(a, v):
