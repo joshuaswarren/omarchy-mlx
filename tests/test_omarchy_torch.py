@@ -5630,15 +5630,17 @@ class TestHistogramFamily(unittest.TestCase):
         self.assertEqual(tuple(g.shape), tuple(r.shape))
         self.assertTrue(np.allclose(np.array(g), r.numpy(), atol=1e-5))
 
-        # batched (N,C,S) still returns (N,S) 'none' and (N,C,S) bwd
-        lp2 = torch.randn(3, 4, 6).log_softmax(1)
-        t2 = torch.randint(0, 4, (3, 6))
+        # batched (N,C,H,W) still returns (N,H,W) 'none' and (N,C,H,W)
+        # bwd — aten's spatial backward is nll_loss2d_backward.
+        lp2 = torch.randn(3, 4, 2, 3).log_softmax(1)
+        t2 = torch.randint(0, 4, (3, 2, 3))
         g = ATEN_TABLE["nll_loss_nd"](mx.array(lp2.numpy()), mx.array(t2.numpy()), None, 0, -100)
         r = torch.ops.aten.nll_loss_nd(lp2, t2, None, 0, -100)
         self.assertEqual(tuple(g.shape), tuple(r.shape))
         g = ATEN_TABLE["nll_loss_backward"](mx.array(np.array(r)), mx.array(lp2.numpy()), mx.array(t2.numpy()), None, 0, -100, mx.array(1.0))
-        r2 = torch.ops.aten.nll_loss_backward(r, lp2, t2, None, 0, -100, torch.tensor(1.0))
+        r2 = torch.ops.aten.nll_loss2d_backward(r, lp2, t2, None, 0, -100, torch.tensor(1.0))
         self.assertEqual(tuple(g.shape), tuple(r2.shape))
+        self.assertTrue(np.allclose(np.array(g), r2.numpy(), atol=1e-5))
 
     def test_index_scatter_extras_parity(self):
         """PT-AL-ag: index_copy/fill/add/put, index_reduce and
