@@ -9851,6 +9851,88 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       }
     }
 #endif
+    {
+      const auto& fp_nax_f16_caps = fp_encoder.device().capabilities();
+      constexpr uint32_t kQmmFpNaxF16SharedBytes =
+          (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u;
+      const char* fp_nax_f16_env = omarchy::env_str("MLX_OMARCHY_QMM_FP_NAX_F16");
+      const bool fp_nax_f16_forced = fp_nax_f16_env != nullptr &&
+          fp_nax_f16_env[0] != '\0' && fp_nax_f16_env[0] != '0';
+      const uint32_t fp_nax_f16_min_m = fp_nax_f16_forced ? 8u : 16u;
+      const char* tile_env_fp16 = omarchy::env_str("MLX_OMARCHY_QMM_TILE");
+      const bool tile_ok_fp16 =
+          tile_env_fp16 == nullptr || std::strcmp(tile_env_fp16, "0") != 0;
+      const bool fp_format_ok_f16 =
+          (bits_ == 4 && (group_size_ == 16 || group_size_ == 32)) ||
+          (bits_ == 8 && group_size_ == 32);
+      const bool use_fp_nax_f16 = tile_ok_fp16 && transpose_ &&
+          fp_format_ok_f16 && out.dtype() == float16 &&
+          x_d.dtype() == float16 && params.matrix_m >= fp_nax_f16_min_m &&
+          params.matrix_n > 0u && (params.matrix_k % 32u) == 0u &&
+          omarchy::qmm_prefill_fp_nax_f16_default_part(
+              fp_nax_f16_caps.device_name) &&
+          fp_nax_f16_caps.storage_buffer_16bit_access &&
+          fp_nax_f16_caps.shader_float16 &&
+          fp_nax_f16_caps.vulkan_memory_model &&
+          omarchy::cooperative_matrix_advertises(
+              fp_nax_f16_caps.cooperative_matrix_shapes,
+              omarchy::matmul_direct_coopmat_shape_c16(
+                  omarchy::CoopmatType::Float16)) &&
+          (fp_nax_f16_caps.subgroup_size == 32u ||
+           fp_nax_f16_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+          fp_nax_f16_caps.max_compute_work_group_invocations >= 128u &&
+          fp_nax_f16_caps.max_compute_work_group_size[0] >= 128u &&
+          kQmmFpNaxF16SharedBytes <=
+              fp_nax_f16_caps.max_compute_shared_memory_size &&
+          fp_encoder.device().compute().binding_limit() >= 4;
+      if (use_fp_nax_f16) {
+        const auto& fp_nax_f16_hw =
+            fp_encoder.device().hardware_capabilities();
+        omarchy::capsim::require_backed(
+            fp_encoder.device(),
+            fp_nax_f16_caps,
+            true,
+            "QmmPrefillFpCoopmat16NaxF16",
+            "cooperative_matrix_fp16_16x16x16+subgroup_size==32||pin32_wg>=128",
+            fp_nax_f16_hw.storage_buffer_16bit_access &&
+                fp_nax_f16_hw.shader_float16 &&
+                fp_nax_f16_hw.vulkan_memory_model &&
+                omarchy::cooperative_matrix_advertises(
+                    fp_nax_f16_hw.cooperative_matrix_shapes,
+                    omarchy::matmul_direct_coopmat_shape_c16(
+                        omarchy::CoopmatType::Float16)) &&
+                (fp_nax_f16_hw.subgroup_size == 32u ||
+                 fp_nax_f16_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+                fp_nax_f16_hw.max_compute_work_group_invocations >= 128u &&
+                fp_nax_f16_hw.max_compute_work_group_size[0] >= 128u &&
+                kQmmFpNaxF16SharedBytes <=
+                    fp_nax_f16_hw.max_compute_shared_memory_size);
+        const uint32_t n_tiles = (params.matrix_n + 63u) / 64u;
+        for (size_t slice = 0; slice < batch; ++slice) {
+          params.lhs_offset += slice == 0 ? 0u : lhs_step;
+          params.rhs_offset += slice == 0 ? 0u : rhs_step;
+          params.aux_offset += slice == 0 ? 0u : aux_step;
+          params.output_offset += slice == 0 ? 0u : out_step;
+          dispatch_qmm_out_rows(
+              fp_encoder,
+              out,
+              bindings,
+              params,
+              [&](std::span<const omarchy::ComputeBinding> cb,
+                  const omarchy::ComputeParams& cp) {
+                const uint32_t m_tiles = (cp.matrix_m + 63u) / 64u;
+                fp_encoder.dispatch_compute(
+                    omarchy::ComputeKernel::QmmPrefillFpCoopmat16NaxF16,
+                    cb,
+                    cp,
+                    std::min(n_tiles, omarchy::kMaxComputeGroupCountX),
+                    std::min(m_tiles, omarchy::kMaxComputeGroupCountX),
+                    1u);
+              });
+        }
+        return;
+      }
+    }
     if (const char* tile_env = omarchy::env_str("MLX_OMARCHY_QMM_TILE");
         tile_env == nullptr || std::strcmp(tile_env, "0") != 0) {
       auto tile_kernel = select_float_kernel(
