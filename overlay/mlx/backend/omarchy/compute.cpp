@@ -921,6 +921,7 @@
 #include "matmul_direct_f16_c16_tt.h"
 #include "sdpa_prefill_flash_coopmat16_nax_f16_hd64.h"
 #include "sdpa_prefill_flash_coopmat16_nax_f16_hd128.h"
+#include "matmul_coopmat16_nax_f16.h"
 #include "qmm_vec_q4_word_subgroup_bf16_r2s32w2.h"
 #include "qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast.h"
 #include "qmm_vec_q4_word_subgroup_bf16_r2s4w2.h"
@@ -2525,6 +2526,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gather_qmm_tile_affine_coopmat16_f16,
           gather_qmm_tile_affine_coopmat16_f16_size};
+    case ComputeKernel::MatmulF16Coopmat16Nax:
+      return {matmul_coopmat16_nax_f16, matmul_coopmat16_nax_f16_size};
 #ifdef MLX_OMARCHY_BF16_DIRECT
     case ComputeKernel::MatmulDirectBF16Nn:
       return {matmul_direct_bf16_nn, matmul_direct_bf16_nn_size};
@@ -3511,6 +3514,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::MatmulDirectF16C16Nt:
     case ComputeKernel::MatmulDirectF16C16Tn:
     case ComputeKernel::MatmulDirectF16C16Tt:
+    case ComputeKernel::MatmulF16Coopmat16Nax:
     case ComputeKernel::MatmulDirectBF16C16Nn:
     case ComputeKernel::MatmulDirectBF16C16Nt:
     case ComputeKernel::MatmulDirectBF16C16Tn:

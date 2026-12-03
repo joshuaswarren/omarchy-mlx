@@ -1693,6 +1693,11 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4WordSubgroupBatch7R2S8W1BF16,
   QmmVecQ4WordSubgroupBatch8R2S8BF16,
   QmmVecQ4WordSubgroupBatch8R2S8W1BF16,
+  // Dense float16 16x16x16 cooperative-matrix GEMM (four 32-lane subgroups,
+  // 64x64x32 tile, 12 KiB shmem, NN/NT/TN/TT, arbitrary alpha & ragged M/N/K,
+  // shaders/matmul_coopmat16_nax_f16.comp). Appended before Count so earlier
+  // ComputeKernel ids stay stable.
+  MatmulF16Coopmat16Nax,
   // Fused single-pass 16x16x16 bf16 cooperative-matrix dense affine prefill
   // (shaders/qmm_prefill_coopmat16_nax_bf16.comp, q4/q8 group 32/64/128,
   // four 32-lane subgroups, 64x64x32 tile). Appended before Count so earlier
