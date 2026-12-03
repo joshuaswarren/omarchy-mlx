@@ -1665,6 +1665,18 @@ inline bool gather_qmm_q3_fast_default_part(const std::string& device_name) {
   }
   return device_name.find("G17C") != std::string::npos;
 }
+// Zero-shmem 256-thread WG-uniform FP4 gather_qmm (GatherQmmFp4W2*BF16):
+// returns 0 (legacy GatherQmmFp4WordBF16), 2 (R2S8), or 4 (R4S8).
+// Default 4 (R4S8) on Apple G17C; MLX_OMARCHY_GATHER_QMM_FP4_W2=0|2|4 overrides.
+// Pure.
+inline int gather_qmm_fp4_w2_rows_part(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_FP4_W2")) {
+    if (env[0] == '2') return 2;
+    if (env[0] == '4' || env[0] == '1') return 4;
+    return 0;
+  }
+  return device_name.find("G17C") != std::string::npos ? 4 : 0;
+}
 // Direct 16x16x16 bf16 cooperative-matrix sorted-expert prefill routes
 // (gather_qmm_tile_fp_coopmat16_bf16.comp for nvfp4/mxfp4/mxfp8, default on only
 // on Apple G17C, M5 Max native-32 + fGeMM16x16x16; gather_qmm_tile_affine_coopmat16_bf16.comp
