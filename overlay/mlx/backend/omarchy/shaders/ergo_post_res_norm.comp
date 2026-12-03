@@ -1,0 +1,212 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused Ergo DecoderLayer post-branch RMSNorm + gated residual + optional next
+// pre-branch RMSNorm + bf16 cast:
+//   h:          (N, D) bf16    (binding 0, lhs_offset uvec2)
+//   x:          (N, D) float32 (binding 1, rhs_offset vec4)
+//   post_w:     (D,)   float32 (binding 2, aux_offset vec4)
+//   res_scale:  (D,)   float32 (binding 3, in_strides[0] vec4)
+//   pre_w:      (D,)   float32 (binding 4, in_strides[1] vec4; used if flags & 1)
+//   x_out:      (N, D) float32 (binding 5, output_offset vec4)
+//   pre_out:    (N, D) bf16    (binding 6, out_strides[0] uvec2; written if flags & 1)
+//
+// Computes:
+//   x_out   = rms_norm(f32(h), post_w, eps) + res_scale * x
+//   pre_out = bf16(rms_norm(x_out, pre_w, eps))   (when flags & 1 != 0)
+//
+// 256-thread WG (8 subgroups of 32), register-cached up to D <= 8192 (8 vec4s/
+// thread), collapsing 6 dispatches -> 1 (with pre_w) or 4 -> 1 (without pre_w).
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer HBuf {
+  uvec2 values[];
+} h_data;
+layout(set = 0, binding = 1, std430) readonly buffer XBuf {
+  vec4 values[];
+} x_data;
+layout(set = 0, binding = 2, std430) readonly buffer PostWBuf {
+  vec4 values[];
+} post_w_data;
+layout(set = 0, binding = 3, std430) readonly buffer ResScaleBuf {
+  vec4 values[];
+} res_scale_data;
+layout(set = 0, binding = 4, std430) readonly buffer PreWBuf {
+  vec4 values[];
+} pre_w_data;
+layout(set = 0, binding = 5, std430) buffer XOutBuf {
+  vec4 values[];
+} x_out_data;
+layout(set = 0, binding = 6, std430) writeonly buffer PreOutBuf {
+  uvec2 values[];
+} pre_out_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // h uvec2 offset
+  uint rhs_offset;   // x vec4 offset
+  uint output_offset;// x_out vec4 offset
+  uint aux_size;
+  uint aux_offset;   // post_w vec4 offset
+  uint matrix_m;
+  uint matrix_n;     // D (multiple of 4)
+  uint matrix_k;
+  uint flags;        // bit 0: has_pre_weight (also emit pre_out)
+  float alpha;       // eps
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];// [0]: res_scale vec4 offset, [1]: pre_w vec4 offset
+  uint out_strides[4];// [0]: pre_out uvec2 offset
+} params;
+
+shared float s_partial[8];
+
+vec4 unpack_bf16_4(uvec2 raw) {
+  return vec4(
+      uintBitsToFloat((raw.x & 0xFFFFu) << 16u),
+      uintBitsToFloat(raw.x & 0xFFFF0000u),
+      uintBitsToFloat((raw.y & 0xFFFFu) << 16u),
+      uintBitsToFloat(raw.y & 0xFFFF0000u));
+}
+
+uint bf16_bits(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return (bits >> 16u) | 0x0040u;
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return (bits + rb) >> 16u;
+}
+
+uvec2 pack_bf16_4(vec4 v) {
+  return uvec2(
+      bf16_bits(v.x) | (bf16_bits(v.y) << 16u),
+      bf16_bits(v.z) | (bf16_bits(v.w) << 16u));
+}
+
+float wg_reduce_sum(float local_val, uint lane, uint sg) {
+  float sub = subgroupAdd(local_val);
+  if (lane == 0u) {
+    s_partial[sg] = sub;
+  }
+  barrier();
+  if (sg == 0u) {
+    float v = (lane < 8u) ? s_partial[lane] : 0.0;
+    float tot = subgroupAdd(v);
+    if (lane == 0u) {
+      s_partial[0] = tot;
+    }
+  }
+  barrier();
+  float res = s_partial[0];
+  barrier();
+  return res;
+}
+
+void main() {
+  uint row = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
+  if (row >= params.count) {
+    return;
+  }
+  uint tid = gl_LocalInvocationID.x;
+  uint lane = tid & 31u;
+  uint sg = tid >> 5u;
+  uint D = params.matrix_n;
+  uint vecs_per_row = D >> 2u;
+  float eps = params.alpha;
+  bool has_pre = (params.flags & 1u) != 0u;
+
+  uint h_base = params.lhs_offset + row * vecs_per_row;
+  uint x_base = params.rhs_offset + row * vecs_per_row;
+  uint pw_base = params.aux_offset;
+  uint rs_base = params.in_strides[0];
+  uint prew_base = params.in_strides[1];
+  uint xo_base = params.output_offset + row * vecs_per_row;
+  uint po_base = params.out_strides[0] + row * vecs_per_row;
+
+  if (vecs_per_row <= 2048u) {
+    vec4 reg_v[8];
+    uint n_iters = (vecs_per_row + 255u) >> 8u;
+    precise float sq_h = 0.0;
+    for (uint it = 0u; it < n_iters; ++it) {
+      uint idx = tid + (it << 8u);
+      if (idx < vecs_per_row) {
+        vec4 hv = unpack_bf16_4(h_data.values[h_base + idx]);
+        reg_v[it] = hv;
+        sq_h += (hv.x * hv.x + hv.y * hv.y) + (hv.z * hv.z + hv.w * hv.w);
+      }
+    }
+    float total_h = wg_reduce_sum(sq_h, lane, sg);
+    float inv_rms_h = inversesqrt(total_h / float(D) + eps);
+
+    precise float sq_x = 0.0;
+    for (uint it = 0u; it < n_iters; ++it) {
+      uint idx = tid + (it << 8u);
+      if (idx < vecs_per_row) {
+        vec4 pw = post_w_data.values[pw_base + idx];
+        vec4 rs = res_scale_data.values[rs_base + idx];
+        vec4 xv = x_data.values[x_base + idx];
+        vec4 xn = fma(reg_v[it] * inv_rms_h, pw, rs * xv);
+        x_out_data.values[xo_base + idx] = xn;
+        if (has_pre) {
+          reg_v[it] = xn;
+          sq_x += (xn.x * xn.x + xn.y * xn.y) + (xn.z * xn.z + xn.w * xn.w);
+        }
+      }
+    }
+
+    if (has_pre) {
+      float total_x = wg_reduce_sum(sq_x, lane, sg);
+      float inv_rms_x = inversesqrt(total_x / float(D) + eps);
+      for (uint it = 0u; it < n_iters; ++it) {
+        uint idx = tid + (it << 8u);
+        if (idx < vecs_per_row) {
+          vec4 pre_w = pre_w_data.values[prew_base + idx];
+          pre_out_data.values[po_base + idx] = pack_bf16_4((reg_v[it] * inv_rms_x) * pre_w);
+        }
+      }
+    }
+  } else {
+    precise float sq_h = 0.0;
+    for (uint idx = tid; idx < vecs_per_row; idx += 256u) {
+      vec4 hv = unpack_bf16_4(h_data.values[h_base + idx]);
+      sq_h += (hv.x * hv.x + hv.y * hv.y) + (hv.z * hv.z + hv.w * hv.w);
+    }
+    float total_h = wg_reduce_sum(sq_h, lane, sg);
+    float inv_rms_h = inversesqrt(total_h / float(D) + eps);
+
+    precise float sq_x = 0.0;
+    for (uint idx = tid; idx < vecs_per_row; idx += 256u) {
+      vec4 hv = unpack_bf16_4(h_data.values[h_base + idx]);
+      vec4 pw = post_w_data.values[pw_base + idx];
+      vec4 rs = res_scale_data.values[rs_base + idx];
+      vec4 xv = x_data.values[x_base + idx];
+      vec4 xn = fma(hv * inv_rms_h, pw, rs * xv);
+      x_out_data.values[xo_base + idx] = xn;
+      if (has_pre) {
+        sq_x += (xn.x * xn.x + xn.y * xn.y) + (xn.z * xn.z + xn.w * xn.w);
+      }
+    }
+
+    if (has_pre) {
+      float total_x = wg_reduce_sum(sq_x, lane, sg);
+      float inv_rms_x = inversesqrt(total_x / float(D) + eps);
+      for (uint idx = tid; idx < vecs_per_row; idx += 256u) {
+        vec4 xn = x_out_data.values[xo_base + idx];
+        vec4 pre_w = pre_w_data.values[prew_base + idx];
+        pre_out_data.values[po_base + idx] = pack_bf16_4((xn * inv_rms_x) * pre_w);
+      }
+    }
+  }
+}

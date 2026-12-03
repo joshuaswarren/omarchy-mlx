@@ -1,0 +1,213 @@
+diff --git a/mlx/fast.h b/mlx/fast.h
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -616,4 +616,21 @@
+     int key_start,
+     StreamOrDevice s = {});
+ 
++MLX_API array ergo_moe_combine(
++    const array& experts,
++    const array& expert_norm,
++    const array& indices,
++    const array& weights,
++    float eps = 1e-12f,
++    StreamOrDevice s = {});
++
++MLX_API std::vector<array> ergo_post_res_norm(
++    const array& h,
++    const array& x,
++    const array& post_weight,
++    const array& res_scale,
++    const std::optional<array>& pre_weight = std::nullopt,
++    float eps = 1e-12f,
++    StreamOrDevice s = {});
++
+ } // namespace mlx::core::fast
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -1561,4 +1561,47 @@
+   int key_start_;
+ };
+ 
++class ErgoMoeCombine : public Custom {
++ public:
++  ErgoMoeCombine(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      float eps)
++      : Custom(stream, std::move(fallback)), eps_(eps) {}
++  static bool use_fallback(Stream s);
++  float eps() const { return eps_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
++    throw std::runtime_error("NYI");
++  }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(ErgoMoeCombine);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_pair(nullptr, eps_); }
++ private:
++  float eps_;
++};
++
++class ErgoPostResNorm : public Custom {
++ public:
++  ErgoPostResNorm(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      float eps,
++      bool has_pre)
++      : Custom(stream, std::move(fallback)), eps_(eps), has_pre_(has_pre) {}
++  static bool use_fallback(Stream s);
++  float eps() const { return eps_; }
++  bool has_pre() const { return has_pre_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
++    throw std::runtime_error("NYI");
++  }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(ErgoPostResNorm);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, eps_, has_pre_); }
++ private:
++  float eps_;
++  bool has_pre_;
++};
++
+ } // namespace mlx::core::fast
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -3983,4 +3983,108 @@
+       {q, k, v, rel, sinks})[0];
+ }
+ 
++bool ErgoMoeCombine::is_equivalent(const Primitive& other) const {
++  return static_cast<const ErgoMoeCombine&>(other).eps_ == eps_;
++}
++
++bool ErgoPostResNorm::is_equivalent(const Primitive& other) const {
++  const auto& p = static_cast<const ErgoPostResNorm&>(other);
++  return p.eps_ == eps_ && p.has_pre_ == has_pre_;
++}
++
++array ergo_moe_combine(
++    const array& experts,
++    const array& expert_norm,
++    const array& indices,
++    const array& weights,
++    float eps,
++    StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  auto fallback = [eps, s](std::vector<array> in) {
++    array y = multiply(
++        rms_norm(astype(in[0], float32, s), std::nullopt, eps, s),
++        take(in[1], in[2], 0, s),
++        s);
++    array out = astype(
++        sum(multiply(astype(y, bfloat16, s), expand_dims(in[3], -1, s), s),
++            {-2},
++            false,
++            s),
++        bfloat16,
++        s);
++    return std::vector<array>{out};
++  };
++  const bool shapes_ok = experts.ndim() >= 2 && expert_norm.ndim() == 2 &&
++      indices.ndim() == experts.ndim() - 1 &&
++      weights.ndim() == experts.ndim() - 1 &&
++      experts.shape(-1) == expert_norm.shape(1) && experts.shape(-1) > 0 &&
++      (experts.shape(-1) % 4) == 0 && expert_norm.shape(0) > 0 &&
++      experts.shape(-2) == indices.shape(-1) &&
++      experts.shape(-2) == weights.shape(-1) && experts.shape(-2) >= 1 &&
++      experts.shape(-2) <= 16 &&
++      std::equal(experts.shape().begin(), experts.shape().end() - 2, indices.shape().begin()) &&
++      std::equal(experts.shape().begin(), experts.shape().end() - 2, weights.shape().begin());
++  const bool dtypes_ok =
++      (experts.dtype() == bfloat16 || experts.dtype() == float16) &&
++      expert_norm.dtype() == float32 &&
++      (indices.dtype() == uint32 || indices.dtype() == int32) &&
++      weights.dtype() == float32;
++  if (ErgoMoeCombine::use_fallback(s) || !shapes_ok || !dtypes_ok) {
++    return fallback({experts, expert_norm, indices, weights})[0];
++  }
++  Shape out_shape = experts.shape();
++  out_shape.erase(out_shape.end() - 2);
++  return array::make_arrays(
++      {out_shape},
++      {bfloat16},
++      std::make_shared<ErgoMoeCombine>(s, fallback, eps),
++      {experts, expert_norm, indices, weights})[0];
++}
++
++std::vector<array> ergo_post_res_norm(
++    const array& h,
++    const array& x,
++    const array& post_weight,
++    const array& res_scale,
++    const std::optional<array>& pre_weight,
++    float eps,
++    StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  const bool has_pre = pre_weight.has_value();
++  auto fallback = [eps, has_pre, s](std::vector<array> in) {
++    array x_new = add(
++        rms_norm(astype(in[0], float32, s), in[2], eps, s),
++        multiply(in[3], in[1], s),
++        s);
++    if (has_pre) {
++      array pre_out = astype(rms_norm(x_new, in[4], eps, s), in[0].dtype(), s);
++      return std::vector<array>{x_new, pre_out};
++    }
++    return std::vector<array>{x_new};
++  };
++  std::vector<array> ins = has_pre
++      ? std::vector<array>{h, x, post_weight, res_scale, *pre_weight}
++      : std::vector<array>{h, x, post_weight, res_scale};
++  const bool shapes_ok = h.ndim() >= 1 && x.shape() == h.shape() &&
++      h.shape(-1) > 0 && (h.shape(-1) % 4) == 0 &&
++      post_weight.ndim() == 1 && post_weight.shape(0) == h.shape(-1) &&
++      res_scale.ndim() == 1 && res_scale.shape(0) == h.shape(-1) &&
++      (!has_pre || (pre_weight->ndim() == 1 && pre_weight->shape(0) == h.shape(-1)));
++  const bool dtypes_ok = h.dtype() == bfloat16 && x.dtype() == float32 &&
++      post_weight.dtype() == float32 && res_scale.dtype() == float32 &&
++      (!has_pre || pre_weight->dtype() == float32);
++  if (ErgoPostResNorm::use_fallback(s) || !shapes_ok || !dtypes_ok) {
++    return fallback(ins);
++  }
++  std::vector<Shape> out_shapes =
++      has_pre ? std::vector<Shape>{x.shape(), h.shape()} : std::vector<Shape>{x.shape()};
++  std::vector<Dtype> out_dtypes =
++      has_pre ? std::vector<Dtype>{float32, bfloat16} : std::vector<Dtype>{float32};
++  return array::make_arrays(
++      std::move(out_shapes),
++      std::move(out_dtypes),
++      std::make_shared<ErgoPostResNorm>(s, fallback, eps, has_pre),
++      std::move(ins));
++}
++
+ } // namespace mlx::core::fast
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -234,6 +234,8 @@
+ NO_GPU_USE_FALLBACK(InklingMessageGatePreDown)
+ NO_GPU_USE_FALLBACK(InklingRelativeAttention)
+ NO_GPU_MULTI(QuantizedSdpaDecode)
++NO_GPU_USE_FALLBACK(ErgoMoeCombine)
++NO_GPU_USE_FALLBACK(ErgoPostResNorm)
+ } // namespace fast
+ 
+ namespace distributed {
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -1307,3 +1307,9 @@
+   m.def("inkling_relative_attention", &mlx::core::fast::inkling_relative_attention,
+         "q"_a, "k"_a, "v"_a, "rel"_a, "sinks"_a, "scale"_a, "window"_a, "key_start"_a, nb::kw_only(), "stream"_a = nb::none());
++  m.def("ergo_moe_combine", &mlx::core::fast::ergo_moe_combine,
++        "experts"_a, "expert_norm"_a, "indices"_a, "weights"_a, "eps"_a = 1e-12f,
++        nb::kw_only(), "stream"_a = nb::none());
++  m.def("ergo_post_res_norm", &mlx::core::fast::ergo_post_res_norm,
++        "h"_a, "x"_a, "post_weight"_a, "res_scale"_a, "pre_weight"_a = nb::none(),
++        "eps"_a = 1e-12f, nb::kw_only(), "stream"_a = nb::none());
+ }

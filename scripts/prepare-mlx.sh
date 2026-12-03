@@ -312,6 +312,10 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # (fast::inkling_relative_attention, shaders/inkling_rel_attention_prefill_coopmat16.comp).
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-inkling-relattn.patch"
+# Fused Ergo MoE expert-combine and DecoderLayer residual-norm primitives
+# (fast::ergo_moe_combine, fast::ergo_post_res_norm).
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-ergo-fusion.patch"
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-compile-passthrough-omarchy.patch"
 rm -rf "$SOURCE_DIR"

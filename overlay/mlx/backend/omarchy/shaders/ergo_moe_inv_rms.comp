@@ -1,0 +1,98 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Pass 1 of fused Ergo MoE expert RMSNorm + weighted combine:
+//   experts: (N * K, D) bf16 (IN_BF16=1) or fp16 (IN_BF16=0), D % 4 == 0
+//   inv_rms: (N * K,)   float32
+//
+// Each 256-thread WG (8 subgroups of 32) computes inv_rms[row] =
+// inversesqrt(mean(experts[row]^2) + eps) using coalesced uvec2 (4x16b) loads
+// and a 2-barrier subgroupAdd reduction.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef IN_BF16
+#define IN_BF16 1
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer ExpBuf {
+  uvec2 values[];
+} exp_data;
+layout(set = 0, binding = 1, std430) writeonly buffer InvRmsBuf {
+  float values[];
+} inv_rms_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N * K
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // exp uvec2 offset
+  uint rhs_offset;
+  uint output_offset;// inv_rms float offset
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;     // D (multiple of 4)
+  uint matrix_k;
+  uint flags;
+  float alpha;       // eps
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+shared float s_partial[8];
+
+vec4 unpack4(uvec2 raw) {
+#if IN_BF16
+  return vec4(
+      uintBitsToFloat((raw.x & 0xFFFFu) << 16u),
+      uintBitsToFloat(raw.x & 0xFFFF0000u),
+      uintBitsToFloat((raw.y & 0xFFFFu) << 16u),
+      uintBitsToFloat(raw.y & 0xFFFF0000u));
+#else
+  return vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y));
+#endif
+}
+
+void main() {
+  uint row = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
+  if (row >= params.count) {
+    return;
+  }
+  uint tid = gl_LocalInvocationID.x;
+  uint lane = tid & 31u;
+  uint sg = tid >> 5u;
+  uint D = params.matrix_n;
+  uint vecs_per_row = D >> 2u;
+  uint row_base = params.lhs_offset + row * vecs_per_row;
+
+  precise float local_sq = 0.0;
+  for (uint idx = tid; idx < vecs_per_row; idx += 256u) {
+    vec4 v = unpack4(exp_data.values[row_base + idx]);
+    local_sq += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+  }
+
+  float sub_sum = subgroupAdd(local_sq);
+  if (lane == 0u) {
+    s_partial[sg] = sub_sum;
+  }
+  barrier();
+  if (sg == 0u) {
+    float v = (lane < 8u) ? s_partial[lane] : 0.0;
+    float tot = subgroupAdd(v);
+    if (lane == 0u) {
+      inv_rms_data.values[params.output_offset + row] =
+          inversesqrt(tot / float(D) + params.alpha);
+    }
+  }
+}

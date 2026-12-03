@@ -1,0 +1,151 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Pass 2 of fused Ergo MoE expert RMSNorm + weighted combine:
+//   experts:     (N, K, D) bf16 (IN_BF16=1) or fp16 (IN_BF16=0), D % 4 == 0
+//   expert_norm: (E, D)    float32
+//   indices:     (N, K)    uint32/int32
+//   weights:     (N, K)    float32
+//   inv_rms:     (N, K)    float32 (from ergo_moe_inv_rms.comp)
+//   out:         (N, D)    bf16
+//
+// Computes per (t, d):
+//   out[t, d] = bf16(sum_{k=0..K-1} bf16(f32(experts[t, k, d]) * inv_rms[t, k]
+//                    * expert_norm[indices[t, k], d]) * weights[t, k])
+//
+// Uses 64-thread WGs over vec4 chunks (32 WGs at L=1, D=8192 -> full multi-core
+// occupancy even for single-token decode), direct expert_norm gather (zero
+// intermediate [N, K, D] DRAM writes), and coalesced uvec2/vec4 accesses.
+
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef IN_BF16
+#define IN_BF16 1
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer ExpBuf {
+  uvec2 values[];
+} exp_data;
+layout(set = 0, binding = 1, std430) readonly buffer ExpertNormBuf {
+  vec4 values[];
+} en_data;
+layout(set = 0, binding = 2, std430) readonly buffer IndsBuf {
+  uint values[];
+} inds_data;
+layout(set = 0, binding = 3, std430) readonly buffer WtBuf {
+  float values[];
+} wt_data;
+layout(set = 0, binding = 4, std430) readonly buffer InvRmsBuf {
+  float values[];
+} inv_rms_data;
+layout(set = 0, binding = 5, std430) writeonly buffer OutBuf {
+  uvec2 values[];
+} out_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // exp uvec2 offset
+  uint rhs_offset;   // expert_norm vec4 offset
+  uint output_offset;// out uvec2 offset
+  uint aux_size;     // E (num_experts)
+  uint aux_offset;   // inv_rms float offset
+  uint matrix_m;
+  uint matrix_n;     // D (multiple of 4)
+  uint matrix_k;     // K (1..16)
+  uint flags;        // bit 0: indices are signed int32 (wrap negative indices like take)
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];// [0]: inds offset, [1]: weights offset
+  uint out_strides[4];
+} params;
+
+vec4 unpack4(uvec2 raw) {
+#if IN_BF16
+  return vec4(
+      uintBitsToFloat((raw.x & 0xFFFFu) << 16u),
+      uintBitsToFloat(raw.x & 0xFFFF0000u),
+      uintBitsToFloat((raw.y & 0xFFFFu) << 16u),
+      uintBitsToFloat(raw.y & 0xFFFF0000u));
+#else
+  return vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y));
+#endif
+}
+
+uint bf16_bits(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return (bits >> 16u) | 0x0040u;
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return (bits + rb) >> 16u;
+}
+
+vec4 bf16_round4(vec4 v) {
+  return vec4(
+      uintBitsToFloat(bf16_bits(v.x) << 16u),
+      uintBitsToFloat(bf16_bits(v.y) << 16u),
+      uintBitsToFloat(bf16_bits(v.z) << 16u),
+      uintBitsToFloat(bf16_bits(v.w) << 16u));
+}
+
+uvec2 pack_bf16_4(vec4 v) {
+  return uvec2(
+      bf16_bits(v.x) | (bf16_bits(v.y) << 16u),
+      bf16_bits(v.z) | (bf16_bits(v.w) << 16u));
+}
+
+void main() {
+  uint vecs_per_row = params.matrix_n >> 2u;
+  uint wgs_per_tok = (vecs_per_row + 63u) >> 6u;
+  uint wg_idx = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
+  uint t = wg_idx / wgs_per_tok;
+  if (t >= params.count) {
+    return;
+  }
+  uint d4 = (wg_idx - t * wgs_per_tok) * 64u + gl_LocalInvocationID.x;
+  if (d4 >= vecs_per_row) {
+    return;
+  }
+
+  uint K = params.matrix_k;
+  uint max_e = params.aux_size - 1u;
+  uint tk_base = t * K;
+  uint exp_tok_base = params.lhs_offset + tk_base * vecs_per_row + d4;
+  uint en_base = params.rhs_offset + d4;
+  uint idx_base = params.in_strides[0] + tk_base;
+  uint wt_base = params.in_strides[1] + tk_base;
+  uint ir_base = params.aux_offset + tk_base;
+
+  vec4 acc = vec4(0.0);
+  for (uint k = 0u; k < K; ++k) {
+    uint raw_e = inds_data.values[idx_base + k];
+    uint e;
+    if ((params.flags & 1u) != 0u) {
+      int se = int(raw_e);
+      if (se < 0) {
+        se += int(params.aux_size);
+      }
+      e = uint(clamp(se, 0, int(max_e)));
+    } else {
+      e = min(raw_e, max_e);
+    }
+    float ir = inv_rms_data.values[ir_base + k];
+    float w = wt_data.values[wt_base + k];
+    vec4 yv = unpack4(exp_data.values[exp_tok_base + k * vecs_per_row]);
+    vec4 en = en_data.values[en_base + e * vecs_per_row];
+    vec4 normed = bf16_round4((yv * ir) * en);
+    acc = fma(normed, vec4(w), acc);
+  }
+
+  out_data.values[params.output_offset + t * vecs_per_row + d4] = pack_bf16_4(acc);
+}

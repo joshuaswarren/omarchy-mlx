@@ -27390,6 +27390,280 @@ void QuantizedSdpaDecode::eval_gpu(
       p.matrix_m);
 }
 
+namespace {
+
+bool ergo_fusion_caps_ok(Stream s, uint32_t min_bindings) {
+  if (s.device == Device::cpu) {
+    return false;
+  }
+  const char* env = std::getenv("MLX_OMARCHY_ERGO_FUSE");
+  if (env != nullptr && std::strcmp(env, "0") == 0) {
+    return false;
+  }
+  auto& dev = omarchy::device(s.device.index);
+  const auto& caps = dev.capabilities();
+  return dev.compute().binding_limit() >= min_bindings &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      caps.max_compute_shared_memory_size >= 32u;
+}
+
+} // namespace
+
+bool ErgoMoeCombine::use_fallback(Stream s) {
+  return !ergo_fusion_caps_ok(s, 6u);
+}
+
+void ErgoMoeCombine::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const array& exp_in = inputs.at(0);
+  const array& en_in = inputs.at(1);
+  const array& idx_in = inputs.at(2);
+  const array& wt_in = inputs.at(3);
+  array& out = outputs.at(0);
+
+  const bool in_bf16 = exp_in.dtype() == bfloat16;
+  if ((!in_bf16 && exp_in.dtype() != float16) || en_in.dtype() != float32 ||
+      (idx_in.dtype() != uint32 && idx_in.dtype() != int32) ||
+      wt_in.dtype() != float32 || out.dtype() != bfloat16) {
+    omarchy::unsupported(tag + " dtype", out);
+  }
+
+  const size_t E = static_cast<size_t>(en_in.shape(0));
+  const size_t K = static_cast<size_t>(exp_in.shape(-2));
+  const size_t D = static_cast<size_t>(exp_in.shape(-1));
+  const size_t N = D > 0 ? out.size() / D : 0;
+  if (D == 0 || (D % 4u) != 0u || E == 0) {
+    omarchy::unsupported(tag + " shape", out);
+  }
+  out.set_data(allocate_omarchy(out.nbytes()));
+  if (out.size() == 0 || N == 0 || K == 0) {
+    return;
+  }
+
+  const auto& caps = encoder.device().capabilities();
+  const auto& hw = encoder.device().hardware_capabilities();
+  omarchy::capsim::require_backed(
+      encoder.device(),
+      caps,
+      true,
+      "ErgoMoeCombine",
+      "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256+shared>=32",
+      (hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+          (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+          hw.max_compute_work_group_invocations >= 256u &&
+          hw.max_compute_work_group_size[0] >= 256u &&
+          hw.max_compute_shared_memory_size >= 32u);
+
+  std::optional<array> exp_mat, en_mat, idx_mat, wt_mat;
+  if (!exp_in.flags().row_contiguous || (exp_in.offset() % 8) != 0) {
+    exp_mat = materialize_batched_matrix(exp_in, tag, out, s);
+  }
+  if (!en_in.flags().row_contiguous || (en_in.offset() % 16) != 0) {
+    en_mat = materialize_batched_matrix(en_in, tag, out, s);
+  }
+  if (!idx_in.flags().row_contiguous) {
+    idx_mat = materialize_batched_matrix(idx_in, tag, out, s);
+  }
+  if (!wt_in.flags().row_contiguous) {
+    wt_mat = materialize_batched_matrix(wt_in, tag, out, s);
+  }
+  const array& ev = exp_mat ? *exp_mat : exp_in;
+  const array& env = en_mat ? *en_mat : en_in;
+  const array& iv = idx_mat ? *idx_mat : idx_in;
+  const array& wv = wt_mat ? *wt_mat : wt_in;
+
+  const size_t total_rows = N * K;
+  array inv_rms({static_cast<int>(total_rows)}, float32, nullptr, {});
+  inv_rms.set_data(allocate_omarchy(inv_rms.nbytes()));
+  encoder.add_temporary(inv_rms);
+
+  const uint32_t exp_uvec2_off = checked_item_offset(ev, ev.size(), tag, out) >> 2u;
+  const uint32_t en_vec4_off = checked_item_offset(env, env.size(), tag, out) >> 2u;
+  const uint32_t idx_off = checked_item_offset(iv, iv.size(), tag, out);
+  const uint32_t wt_off = checked_item_offset(wv, wv.size(), tag, out);
+  const uint32_t ir_off = checked_item_offset(inv_rms, inv_rms.size(), tag, out);
+  const uint32_t out_uvec2_off = checked_item_offset(out, out.size(), tag, out) >> 2u;
+
+  // Pass 1: compute inv_rms[N * K] (one 256-thread WG per active expert row).
+  omarchy::ComputeParams p1;
+  p1.count = checked_u32(total_rows, tag, out);
+  p1.matrix_n = checked_u32(D, tag, out);
+  p1.alpha = eps_;
+  p1.lhs_offset = exp_uvec2_off;
+  p1.output_offset = ir_off;
+  std::array<omarchy::ComputeBinding, 2> b1{binding(ev), binding(inv_rms)};
+  const uint32_t p1_wgs = p1.count;
+  encoder.dispatch_compute(
+      in_bf16 ? omarchy::ComputeKernel::ErgoMoeInvRmsBF16
+              : omarchy::ComputeKernel::ErgoMoeInvRmsF16,
+      b1,
+      p1,
+      std::min(p1_wgs, omarchy::kMaxComputeGroupCountX),
+      1u,
+      (p1_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+          omarchy::kMaxComputeGroupCountX);
+
+  // Pass 2: multi-core direct expert_norm gather + weighted combine -> bf16.
+  omarchy::ComputeParams p2;
+  p2.count = checked_u32(N, tag, out);
+  p2.matrix_n = checked_u32(D, tag, out);
+  p2.matrix_k = checked_u32(K, tag, out);
+  p2.aux_size = checked_u32(E, tag, out);
+  p2.flags = (idx_in.dtype() == int32) ? 1u : 0u;
+  p2.lhs_offset = exp_uvec2_off;
+  p2.rhs_offset = en_vec4_off;
+  p2.in_strides[0] = idx_off;
+  p2.in_strides[1] = wt_off;
+  p2.aux_offset = ir_off;
+  p2.output_offset = out_uvec2_off;
+  std::array<omarchy::ComputeBinding, 6> b2{
+      binding(ev),
+      binding(env),
+      binding(iv),
+      binding(wv),
+      binding(inv_rms),
+      binding(out)};
+  const uint64_t vecs_per_row = D >> 2u;
+  const uint64_t wgs_per_tok = (vecs_per_row + 63u) >> 6u;
+  const uint32_t p2_wgs = checked_u32(N * wgs_per_tok, tag, out);
+  encoder.dispatch_compute(
+      in_bf16 ? omarchy::ComputeKernel::ErgoMoeCombineBF16
+              : omarchy::ComputeKernel::ErgoMoeCombineF16,
+      b2,
+      p2,
+      std::min(p2_wgs, omarchy::kMaxComputeGroupCountX),
+      1u,
+      (p2_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+          omarchy::kMaxComputeGroupCountX);
+}
+
+bool ErgoPostResNorm::use_fallback(Stream s) {
+  return !ergo_fusion_caps_ok(s, 7u);
+}
+
+void ErgoPostResNorm::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const array& h_in = inputs.at(0);
+  const array& x_in = inputs.at(1);
+  const array& pw_in = inputs.at(2);
+  const array& rs_in = inputs.at(3);
+  array& x_out = outputs.at(0);
+
+  if (h_in.dtype() != bfloat16 || x_in.dtype() != float32 ||
+      pw_in.dtype() != float32 || rs_in.dtype() != float32 ||
+      x_out.dtype() != float32) {
+    omarchy::unsupported(tag + " dtype", x_out);
+  }
+  if (has_pre_ &&
+      (inputs.at(4).dtype() != float32 || outputs.at(1).dtype() != bfloat16)) {
+    omarchy::unsupported(tag + " pre dtype", x_out);
+  }
+
+  const size_t D = static_cast<size_t>(h_in.shape(-1));
+  const size_t N = D > 0 ? h_in.size() / D : 0;
+  if (D == 0 || (D % 4u) != 0u) {
+    omarchy::unsupported(tag + " shape", x_out);
+  }
+  x_out.set_data(allocate_omarchy(x_out.nbytes()));
+  if (has_pre_) {
+    outputs.at(1).set_data(allocate_omarchy(outputs.at(1).nbytes()));
+  }
+  if (x_out.size() == 0 || N == 0) {
+    return;
+  }
+
+  const auto& caps = encoder.device().capabilities();
+  const auto& hw = encoder.device().hardware_capabilities();
+  omarchy::capsim::require_backed(
+      encoder.device(),
+      caps,
+      true,
+      "ErgoPostResNorm",
+      "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256+shared>=32",
+      (hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+          (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+          hw.max_compute_work_group_invocations >= 256u &&
+          hw.max_compute_work_group_size[0] >= 256u &&
+          hw.max_compute_shared_memory_size >= 32u);
+
+  std::optional<array> h_mat, x_mat, pw_mat, rs_mat, prew_mat;
+  if (!h_in.flags().row_contiguous || (h_in.offset() % 8) != 0) {
+    h_mat = materialize_batched_matrix(h_in, tag, x_out, s);
+  }
+  if (!x_in.flags().row_contiguous || (x_in.offset() % 16) != 0) {
+    x_mat = materialize_batched_matrix(x_in, tag, x_out, s);
+  }
+  if (!pw_in.flags().row_contiguous || (pw_in.offset() % 16) != 0) {
+    pw_mat = materialize_batched_matrix(pw_in, tag, x_out, s);
+  }
+  if (!rs_in.flags().row_contiguous || (rs_in.offset() % 16) != 0) {
+    rs_mat = materialize_batched_matrix(rs_in, tag, x_out, s);
+  }
+  const array& hv = h_mat ? *h_mat : h_in;
+  const array& xv = x_mat ? *x_mat : x_in;
+  const array& pwv = pw_mat ? *pw_mat : pw_in;
+  const array& rsv = rs_mat ? *rs_mat : rs_in;
+
+  const array* prewv = &pwv;
+  uint32_t prew_vec4_off = 0u;
+  const array* pre_out_ptr = &x_out;
+  uint32_t pre_out_uvec2_off = 0u;
+  if (has_pre_) {
+    const array& prew_in = inputs.at(4);
+    if (!prew_in.flags().row_contiguous || (prew_in.offset() % 16) != 0) {
+      prew_mat = materialize_batched_matrix(prew_in, tag, x_out, s);
+    }
+    prewv = prew_mat ? &(*prew_mat) : &prew_in;
+    prew_vec4_off = checked_item_offset(*prewv, prewv->size(), tag, x_out) >> 2u;
+    pre_out_ptr = &outputs.at(1);
+    pre_out_uvec2_off =
+        checked_item_offset(*pre_out_ptr, pre_out_ptr->size(), tag, x_out) >> 2u;
+  }
+
+  omarchy::ComputeParams p;
+  p.count = checked_u32(N, tag, x_out);
+  p.matrix_n = checked_u32(D, tag, x_out);
+  p.flags = has_pre_ ? 1u : 0u;
+  p.alpha = eps_;
+  p.lhs_offset = checked_item_offset(hv, hv.size(), tag, x_out) >> 2u;
+  p.rhs_offset = checked_item_offset(xv, xv.size(), tag, x_out) >> 2u;
+  p.aux_offset = checked_item_offset(pwv, pwv.size(), tag, x_out) >> 2u;
+  p.in_strides[0] = checked_item_offset(rsv, rsv.size(), tag, x_out) >> 2u;
+  p.in_strides[1] = prew_vec4_off;
+  p.output_offset = checked_item_offset(x_out, x_out.size(), tag, x_out) >> 2u;
+  p.out_strides[0] = pre_out_uvec2_off;
+
+  std::array<omarchy::ComputeBinding, 7> bindings{
+      binding(hv),
+      binding(xv),
+      binding(pwv),
+      binding(rsv),
+      binding(*prewv),
+      binding(x_out),
+      binding(*pre_out_ptr)};
+  const uint32_t wgs = p.count;
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::ErgoPostResNormBF16,
+      bindings,
+      p,
+      std::min(wgs, omarchy::kMaxComputeGroupCountX),
+      1u,
+      (wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+          omarchy::kMaxComputeGroupCountX);
+}
+
 
 } // namespace fast
 
