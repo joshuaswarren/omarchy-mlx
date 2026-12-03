@@ -3644,6 +3644,11 @@ class TestHistogramFamily(unittest.TestCase):
         """PT-AL-aa: materialized-view ops — every *_copy collapses to
         its base op under value semantics; tensor_split keeps torch's
         cut order; squeeze(dim) no-ops on non-1 axes. Parity vs torch."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
 
         def got(name, *args, **kw):
             return ATEN_TABLE[name](*args, **kw)
