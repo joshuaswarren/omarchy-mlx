@@ -5690,15 +5690,15 @@ bool qmm_residual_norm_enabled(
   }
   // Width allowlist: {256, 2048, 4096} on every part that passed the
   // subgroup-32 probe above. 2560 stays a measured exception: G13C,
-  // G14C, plus non-unified-memory devices. G13G keeps the exclusion:
-  // the isolated 5-pair jwm1 ABBA the #947 review asked for
-  // (MLX_OMARCHY_QMM_RESIDUAL_NORM =0 vs =1 on one wheel, default
-  // 2x8w2 geometry, identical greedy IDs, DEC-31 receipt
-  // 2026-11-28-g13g-resnorm2560-isolated) measures the fold at
-  // -1.3% ctx512 (0/5 pairs) and -1.2% ctx2048 (1/5) on current
-  // defaults, while the excluded arm decodes 4B at 24.23 tok/s.
+  // G14C, plus non-unified-memory devices. G13G re-measured under the
+  // R2S8W2UpfrontFast QMM default: a 10-pair interleaved jwm1 ABBA
+  // (Qwen3-4B-4bit, 48 tokens, MLX_OMARCHY_QMM_RESIDUAL_NORM =0 vs =1
+  // on one wheel, identical greedy ids) scores the fold at +1.2%
+  // median (24.62 vs 24.33 tok/s, 8/10 pairs), superseding the DEC-31
+  // -1.3% exclusion that predated UpfrontFast.
   if (norm_cols == 2560) {
     return caps.device_name.find("G13C") != std::string::npos ||
+        caps.device_name.find("G13G") != std::string::npos ||
         caps.device_name.find("G14C") != std::string::npos ||
         !caps.unified_memory;
   }
