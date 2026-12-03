@@ -1841,22 +1841,21 @@ enum class ComputeKernel : uint16_t {
   // (shaders/gather_qmm_word.comp -DUSE_FP16=1). Appended before Count so
   // earlier ComputeKernel ids stay stable.
   GatherQmmWordF16,
-  // Wave 2 sweep variants (uvec2 Q4 + coalesced shmem Q3).
-  GatherQmmQ4W2S8BF16,
-  GatherQmmQ4W2S8F16,
-  GatherQmmQ4W2S8LutBF16,
-  GatherQmmQ4W2S8LutF16,
-  GatherQmmQ4W2S16BF16,
-  GatherQmmQ4W2S16F16,
-  GatherQmmQ4W2S16LutBF16,
-  GatherQmmQ4W2S16LutF16,
-  GatherQmmQ3SwAddBF16,
-  GatherQmmQ3SwAddF16,
-  GatherQmmQ3SwLutBF16,
-  GatherQmmQ3SwLutF16,
-  GatherQmmQ3NoSwLutBF16,
-  GatherQmmQ3NoSwLutF16,
-  GatherQmmQ3SwH16F16,
+  // Wave 2 round 2 zero-shmem sweep (R2/R4/R8 x S4/S8 uvec2 Q4 + R4/R8 Q3).
+  GatherQmmQ4W2R2S8BF16,
+  GatherQmmQ4W2R2S8F16,
+  GatherQmmQ4W2R4S4BF16,
+  GatherQmmQ4W2R4S4F16,
+  GatherQmmQ4W2R4S8BF16,
+  GatherQmmQ4W2R4S8F16,
+  GatherQmmQ4W2R8S4BF16,
+  GatherQmmQ4W2R8S4F16,
+  GatherQmmWordQ3R4S8BF16,
+  GatherQmmWordQ3R4S8F16,
+  GatherQmmWordQ3R8S4BF16,
+  GatherQmmWordQ3R8S4F16,
+  GatherQmmWordQ3R8S8BF16,
+  GatherQmmWordQ3R8S8F16,
   Count,
 };
 
