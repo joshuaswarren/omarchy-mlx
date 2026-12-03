@@ -557,7 +557,7 @@ new file mode 100644
 index 00000000..0005505
 --- /dev/null
 +++ b/mlx_lm/layers/moe.py
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,302 @@
 +# Copyright © 2023 Apple Inc.
 +
 +import math
@@ -586,7 +586,8 @@ index 00000000..0005505
 +    if ramp is None:
 +        ramp = mx.arange(n, dtype=dtype) if dtype is not None else mx.arange(n)
 +        mx.eval(ramp)
-+        _ARANGE_CACHE[key] = ramp
++        if len(_ARANGE_CACHE) < 64:
++            _ARANGE_CACHE[key] = ramp
 +    return ramp
 +
 +
