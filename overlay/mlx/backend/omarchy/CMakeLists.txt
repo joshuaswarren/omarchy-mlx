@@ -722,7 +722,7 @@ omarchy_shader(qmm_coopmat_c16_bf16 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF
 # Shared bytes: r64 5/8/14 KiB, r128 12/22 KiB (x_s fp16 + w_s fp16 +
 # 2 KiB f32 drain). Capability-gated in primitives.cpp; the shipped
 # 32-row build stays the fallback (MLX_OMARCHY_NO_C16_WIDE=1).
-omarchy_shader(qmm_coopmat_c16_bf16_r64 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1 -DTILE_ROWS=64)
+omarchy_shader(qmm_coopmat_c16_bf16_r64 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1 -DTILE_ROWS=64 -DROWS_PER_SLOT=64)
 omarchy_shader(qmm_coopmat_c16_bf16_r64_k32 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1 -DTILE_ROWS=64 -DSG4=1 -DSTEP_K_VAL=32)
 omarchy_shader(qmm_coopmat_c16_bf16_r64_k64 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1 -DTILE_ROWS=64 -DSG4=1 -DSTEP_K_VAL=64)
 omarchy_shader(qmm_coopmat_c16_bf16_r128_k32 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1 -DTILE_ROWS=128 -DSG4=1 -DSTEP_K_VAL=32)

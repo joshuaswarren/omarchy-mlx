@@ -10107,17 +10107,28 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         omarchy::unsupported(tag + " coopmat16 operand alignment", out);
       }
       const auto& c16_hw = encoder.device().hardware_capabilities();
+      // Wide-tile ladder (qmm_prefill_select.h): the widest tile whose
+      // K staging fits shared memory, preferring larger TILE_ROWS then
+      // larger STEP_K, restricted to matrix_m >= TILE_ROWS. The staged
+      // path zero-fills tail rows, so any pick is tail-correct;
+      // MLX_OMARCHY_NO_C16_WIDE=1 (or an inadmissible forced variant)
+      // keeps the shipped 32-row route.
+      const omarchy::QmmCmat16Variant c16_variant =
+          omarchy::qmm_cmat16_variant(coopmat_caps, params.matrix_m);
+      const uint32_t c16_pin_wg = c16_variant.lanes;
       omarchy::capsim::require_backed(
           encoder.device(),
           coopmat_caps,
           coopmat16_reachable,
-          "QmmPrefillCoopmat16BF16",
-          "cooperative_matrix_fp16_16x16x16+subgroup_size==32||pin32_wg>=64",
+          omarchy::qmm_cmat16_kernel_name(c16_variant),
+          "cooperative_matrix_fp16_16x16x16+subgroup_size==32||pin32_wg>=" +
+              std::to_string(c16_pin_wg),
           omarchy::cooperative_matrix_advertises(
               c16_hw.cooperative_matrix_shapes,
               omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
               (c16_hw.subgroup_size == 32u ||
-               c16_hw.subgroup_size_32_admitted_max_wg >= 64u));
+               static_cast<uint32_t>(c16_hw.subgroup_size_32_admitted_max_wg) >=
+                   c16_pin_wg));
       dispatch_qmm_out_rows(
           encoder,
           out,
@@ -10126,12 +10137,13 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           [&](std::span<const omarchy::ComputeBinding> cb,
               const omarchy::ComputeParams& cp) {
             encoder.dispatch_compute(
-                omarchy::ComputeKernel::QmmPrefillCoopmat16BF16,
+                omarchy::qmm_cmat16_kernel(c16_variant),
                 cb,
                 cp,
                 std::min((cp.matrix_n + 31u) / 32u,
                          omarchy::kMaxComputeGroupCountX),
-                std::min((cp.matrix_m + 31u) / 32u,
+                std::min((cp.matrix_m + c16_variant.rows - 1u) /
+                             c16_variant.rows,
                          omarchy::kMaxComputeGroupCountX),
                 1u);
           });

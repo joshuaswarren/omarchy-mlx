@@ -6780,6 +6780,142 @@ TEST_CASE("QmmPrefillCoopmat tile family selects by capability not name") {
       qmm_bf16w_default_part(named_caps("Apple M1 Max (G13C C0)")));
 }
 
+// CMAT16 wide-tile ladder (qmm_prefill_select.h): the pure dispatch
+// pick for the fp16-operand 16x16x16 qmm prefill route. The widest tile
+// whose K staging fits shared memory, preferring larger TILE_ROWS then
+// larger STEP_K, restricted to matrix_m >= TILE_ROWS, workgroup-lane
+// admitted, and - off a native 32-lane subgroup - covered by the
+// requiredSubgroupSize = 32 pin admission bound (DEC-45). The staged
+// path zero-fills tail rows, so every pick is tail-correct and the
+// matrix_m bound is a work rule, not a safety gate.
+TEST_CASE("CMAT16 wide prefill ladder picks by capability not name") {
+  using mlx::core::omarchy::kQmmCmat16Ladder;
+  using mlx::core::omarchy::qmm_cmat16_kernel;
+  using mlx::core::omarchy::qmm_cmat16_shared_bytes;
+  using mlx::core::omarchy::qmm_cmat16_variant;
+  using Variant = mlx::core::omarchy::QmmCmat16Variant;
+
+  // Shared-byte table: fp16 x_s + fp16 w_s + 2 KiB fp32 drain tile.
+  CHECK_EQ(
+      qmm_cmat16_shared_bytes(32u, 16u), (32u * 16u + 16u * 32u) * 2u + 2048u);
+  CHECK_EQ(qmm_cmat16_shared_bytes(64u, 16u), 5120u);
+  CHECK_EQ(qmm_cmat16_shared_bytes(64u, 32u), 8192u);
+  CHECK_EQ(qmm_cmat16_shared_bytes(64u, 64u), 14336u);
+  CHECK_EQ(qmm_cmat16_shared_bytes(128u, 32u), 12288u);
+  CHECK_EQ(qmm_cmat16_shared_bytes(128u, 64u), 22528u);
+
+  // NVIDIA-shaped probe (5060 Ti class): native subgroup 32, 48 KiB
+  // shared, 1024-lane workgroups. The ladder lands on 128-row K=64 for
+  // prefill-sized m and steps down at the tile edges.
+  omarchy::CapabilityReport nv;
+  nv.device_name = "NVIDIA GeForce RTX (probe)";
+  nv.subgroup_size = 32u;
+  nv.max_compute_work_group_invocations = 1024u;
+  nv.max_compute_work_group_size = {1024u, 1024u, 1024u};
+  nv.max_compute_shared_memory_size = 49152u;
+  CHECK(qmm_cmat16_variant(nv, 512u).rows == 128u);
+  CHECK(qmm_cmat16_variant(nv, 512u).step_k == 64u);
+  CHECK(qmm_cmat16_variant(nv, 128u).rows == 128u);
+  CHECK(qmm_cmat16_variant(nv, 127u).rows == 64u);
+  CHECK(qmm_cmat16_variant(nv, 127u).step_k == 64u);
+  CHECK(qmm_cmat16_variant(nv, 64u).rows == 64u);
+  // Below the 64-row tile the shipped 32-row route stays.
+  CHECK(qmm_cmat16_variant(nv, 63u).rows == 32u);
+  CHECK(qmm_cmat16_variant(nv, 63u).step_k == 16u);
+  CHECK(qmm_cmat16_variant(nv, 63u).lanes == 64u);
+
+  // A 16 KiB shared part refuses the 128-row tiles (12/22 KiB) and the
+  // 64-row K=64 staging (14 KiB): 64-row K=32 wins.
+  omarchy::CapabilityReport small = nv;
+  small.max_compute_shared_memory_size = 16384u;
+  CHECK(qmm_cmat16_variant(small, 512u).rows == 64u);
+  CHECK(qmm_cmat16_variant(small, 512u).step_k == 32u);
+
+  // 8 KiB shared leaves the 64-lane plain twin (5 KiB).
+  omarchy::CapabilityReport tiny = nv;
+  tiny.max_compute_shared_memory_size = 8192u;
+  CHECK(qmm_cmat16_variant(tiny, 512u).rows == 64u);
+  CHECK(qmm_cmat16_variant(tiny, 512u).step_k == 16u);
+  CHECK(qmm_cmat16_variant(tiny, 512u).lanes == 64u);
+
+  // workgroup-128 class: the 256-lane SG8 twin refuses on the
+  // invocation bound and the next rung (128-row K=32, 128 lanes) wins.
+  omarchy::CapabilityReport wg128 = nv;
+  wg128.max_compute_work_group_invocations = 128u;
+  wg128.max_compute_work_group_size = {128u, 128u, 128u};
+  CHECK(qmm_cmat16_variant(wg128, 512u).rows == 128u);
+  CHECK(qmm_cmat16_variant(wg128, 512u).step_k == 32u);
+  // Its 8 KiB shared cut drops the 128-row rung: 64-row K=32.
+  wg128.max_compute_shared_memory_size = 8192u;
+  CHECK(qmm_cmat16_variant(wg128, 512u).rows == 64u);
+  CHECK(qmm_cmat16_variant(wg128, 512u).step_k == 32u);
+  // A 64-lane workgroup bound leaves only the plain 64-row twin.
+  omarchy::CapabilityReport wg64 = nv;
+  wg64.max_compute_work_group_invocations = 64u;
+  wg64.max_compute_work_group_size = {64u, 64u, 64u};
+  CHECK(qmm_cmat16_variant(wg64, 512u).rows == 64u);
+  CHECK(qmm_cmat16_variant(wg64, 512u).step_k == 16u);
+  CHECK(qmm_cmat16_variant(wg64, 512u).lanes == 64u);
+
+  // RADV-class part: native subgroup 64 with the pin-32 admission at
+  // 1024 lanes (DEC-45) - every lane count opens through the pin.
+  omarchy::CapabilityReport radv = nv;
+  radv.subgroup_size = 64u;
+  radv.subgroup_size_32_admitted_max_wg = 1024u;
+  CHECK(qmm_cmat16_variant(radv, 512u).rows == 128u);
+  // Pin admitted to 128 lanes: the SG8 twin refuses, 128-row K=32 wins.
+  radv.subgroup_size_32_admitted_max_wg = 128u;
+  CHECK(qmm_cmat16_variant(radv, 512u).rows == 128u);
+  CHECK(qmm_cmat16_variant(radv, 512u).step_k == 32u);
+  // Pin admitted only to 64 lanes: the K-staged twins refuse, the
+  // 64-lane plain twin stays.
+  radv.subgroup_size_32_admitted_max_wg = 64u;
+  CHECK(qmm_cmat16_variant(radv, 512u).rows == 64u);
+  CHECK(qmm_cmat16_variant(radv, 512u).step_k == 16u);
+  // No pin admission at all: everything wide refuses.
+  radv.subgroup_size_32_admitted_max_wg = 0u;
+  CHECK(qmm_cmat16_variant(radv, 512u).rows == 32u);
+
+  // Kill switch: the shipped route regardless of capability.
+  setenv("MLX_OMARCHY_NO_C16_WIDE", "1", 1);
+  CHECK(qmm_cmat16_variant(nv, 512u).rows == 32u);
+  CHECK(qmm_cmat16_kernel(qmm_cmat16_variant(nv, 512u)) ==
+        omarchy::ComputeKernel::QmmPrefillCoopmat16BF16);
+  unsetenv("MLX_OMARCHY_NO_C16_WIDE");
+
+  // A/B force: each named variant is honored where admissible.
+  for (const auto& c : kQmmCmat16Ladder) {
+    std::string env_name = c.rows == 128u ? std::string("128k")
+                                          : std::string("64k");
+    env_name += std::to_string(c.step_k);
+    setenv("MLX_OMARCHY_C16_WIDE", env_name.c_str(), 1);
+    const Variant picked = qmm_cmat16_variant(nv, 512u);
+    CHECK(picked.rows == c.rows);
+    CHECK(picked.step_k == c.step_k);
+  }
+  setenv("MLX_OMARCHY_C16_WIDE", "64", 1);
+  CHECK(qmm_cmat16_variant(nv, 512u).rows == 64u);
+  CHECK(qmm_cmat16_variant(nv, 512u).step_k == 16u);
+  // A forced variant the caps refuse falls back to the shipped route
+  // rather than an illegal dispatch.
+  setenv("MLX_OMARCHY_C16_WIDE", "128k64", 1);
+  CHECK(qmm_cmat16_variant(small, 512u).rows == 32u);
+  unsetenv("MLX_OMARCHY_C16_WIDE");
+
+  // Kernel id mapping (appended ids; the 32-row route stays the
+  // shipped QmmPrefillCoopmat16BF16).
+  CHECK(qmm_cmat16_kernel(Variant{64u, 16u, 64u}) ==
+        omarchy::ComputeKernel::QmmPrefillCoopmat16BF16R64);
+  CHECK(qmm_cmat16_kernel(Variant{64u, 32u, 128u}) ==
+        omarchy::ComputeKernel::QmmPrefillCoopmat16BF16R64K32);
+  CHECK(qmm_cmat16_kernel(Variant{64u, 64u, 128u}) ==
+        omarchy::ComputeKernel::QmmPrefillCoopmat16BF16R64K64);
+  CHECK(qmm_cmat16_kernel(Variant{128u, 32u, 128u}) ==
+        omarchy::ComputeKernel::QmmPrefillCoopmat16BF16R128K32);
+  CHECK(qmm_cmat16_kernel(Variant{128u, 64u, 256u}) ==
+        omarchy::ComputeKernel::QmmPrefillCoopmat16BF16R128K64);
+}
+
 TEST_CASE("MatmulBF16Coopmat alpha==1 stays bit-identical to the pre-fix drain") {
   if (!compute_available()) {
     return;
@@ -8210,6 +8346,190 @@ TEST_CASE("bf16 Q4 prefill dispatches the Xe16 coopmat build on ragged rows") {
               << " bound=" << bound << "\n";
     CHECK(max_diff <= bound);
   }
+}
+
+// QmmPrefillCoopmat16BF16 wide-tile twins (shaders/qmm_coopmat.comp
+// -DCMAT16 with TILE_ROWS 64/128, STEP_K 32/64): the NVIDIA CMAT16
+// route's ladder. Every twin keeps the shipped per-output ascending-k
+// fp16-operand chain - wider tiles only change which workgroup rows
+// share one dequantized weight tile and how many k values one dequant +
+// barrier feeds - so each arm must be bit-equal to the forced shipped
+// 32-row route and land its own kernel id. Tail-m shapes exercise the
+// zero-filled staging tail; the batch case exercises the per-batch
+// slice arithmetic; a forced 128-row variant below the matrix_m >=
+// TILE_ROWS work rule falls back to the shipped kernel.
+TEST_CASE("bf16 Q4 prefill CMAT16 wide twins are bit-identical to the 32-row route") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  const char* no_coopmat = std::getenv("MLX_OMARCHY_NO_COOPMAT");
+  const char* no_c16 = std::getenv("MLX_OMARCHY_NO_COOPMAT16");
+  const bool f32_reachable =
+      caps.cooperative_matrix_f32_8 && caps.subgroup_size == 32u &&
+      (32u * 16u + 16u * 32u) * sizeof(float) <=
+          caps.max_compute_shared_memory_size &&
+      no_coopmat == nullptr;
+  const bool c16_reachable =
+      !f32_reachable && no_coopmat == nullptr && no_c16 == nullptr &&
+      caps.cooperative_matrix_bf16 &&
+      omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 64u) &&
+      (32u * 16u + 16u * 32u) * 2u + 2u * 16u * 16u * 4u <=
+          caps.max_compute_shared_memory_size;
+  std::cout << "[provenance] device=" << caps.device_name
+            << " subgroup=" << caps.subgroup_size
+            << " c16_reachable=" << (c16_reachable ? 1 : 0) << "\n";
+  if (!c16_reachable) {
+    skip("needs a CMAT16-route device (f16-operand 16x16x16 shape, no"
+         " fp32 8x8x8 twin)");
+    return;
+  }
+  unsetenv("MLX_OMARCHY_QMM_TILE");
+  unsetenv("MLX_OMARCHY_QMM_TILE_RB");
+  Stream stream = gpu_stream();
+  const int group_size = 64, bits = 4;
+  struct Shape {
+    int batch, m, k, n;
+  };
+  const Shape shapes[] = {
+      {1, 129, 192, 130}, // 128-row tile + 1-row tail, k = 3 chunks, n tail
+      {1, 512, 128, 64},  // prefill-sized grid, full alignment
+      {1, 65, 256, 32},   // 64-row tile + tail
+      {2, 100, 64, 96},   // batch, ragged m and n
+  };
+  std::mt19937 gen(20261128);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  for (const Shape& s : shapes) {
+    std::vector<float> matrix(static_cast<size_t>(s.n) * s.k);
+    for (auto& v : matrix) {
+      v = dist(gen);
+    }
+    HostQuantizedWeights host =
+        host_affine_quantize(matrix, s.n, s.k, group_size, bits);
+    HostQuantizedWeights rounded = host;
+    rounded.scales = round_trip(stream, host.scales, bfloat16);
+    rounded.biases = round_trip(stream, host.biases, bfloat16);
+    std::vector<float> x_values(static_cast<size_t>(s.batch) * s.m * s.k);
+    for (auto& v : x_values) {
+      v = dist(gen);
+    }
+    std::vector<float> x_rt = round_trip(stream, x_values, bfloat16);
+    array x;
+    if (s.batch > 1) {
+      x = array(x_rt.begin(), Shape{s.batch, s.m, s.k}, bfloat16);
+    } else {
+      x = array(x_rt.begin(), Shape{s.m, s.k}, bfloat16);
+    }
+    array w_words(host.words.begin(), Shape{s.n, s.k * bits / 32}, uint32);
+    array scales(rounded.scales.begin(), Shape{s.n, s.k / group_size}, bfloat16);
+    array biases(rounded.biases.begin(), Shape{s.n, s.k / group_size}, bfloat16);
+    eval({x, w_words, scales, biases});
+    omarchy::get_command_encoder(stream).synchronize();
+
+    // Reference arm: the forced shipped 32-row route.
+    setenv("MLX_OMARCHY_NO_C16_WIDE", "1", 1);
+    array ref = quantized_matmul(
+        x, w_words, scales, biases, true, group_size, bits, "affine",
+        stream);
+    ref.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const int64_t ref_kernel =
+        omarchy::trace::counters().last_dispatched_kernel.load();
+    unsetenv("MLX_OMARCHY_NO_C16_WIDE");
+    INFO("shape batch=", s.batch, " m=", s.m, " k=", s.k, " n=", s.n);
+    CHECK_EQ(ref_kernel, static_cast<int64_t>(
+                             omarchy::ComputeKernel::QmmPrefillCoopmat16BF16));
+    std::vector<float> ref_bits = readback_f32(stream, ref);
+    REQUIRE_EQ(ref_bits.size(), size_t(s.batch) * s.m * s.n);
+    std::vector<float> expected(ref_bits.size());
+    for (int b = 0; b < s.batch; ++b) {
+      std::vector<float> slice_x(
+          x_rt.begin() + size_t(b) * s.m * s.k,
+          x_rt.begin() + size_t(b + 1) * s.m * s.k);
+      std::vector<float> slice_expected =
+          host_quantized_matmul(rounded, slice_x, s.m, s.n, s.k, group_size, bits);
+      std::copy(
+          slice_expected.begin(),
+          slice_expected.end(),
+          expected.begin() + size_t(b) * s.m * s.n);
+    }
+
+    // Each forced twin: its own kernel id and bit-equality with the
+    // shipped route, plus the host bound for the shipped chain.
+    struct Arm {
+      const char* env;
+      omarchy::ComputeKernel kernel;
+      uint32_t rows;
+      uint32_t step_k;
+      uint32_t lanes;
+    };
+    const Arm arms[] = {
+        {"64", omarchy::ComputeKernel::QmmPrefillCoopmat16BF16R64, 64u, 16u, 64u},
+        {"64k32", omarchy::ComputeKernel::QmmPrefillCoopmat16BF16R64K32, 64u, 32u, 128u},
+        {"64k64", omarchy::ComputeKernel::QmmPrefillCoopmat16BF16R64K64, 64u, 64u, 128u},
+        {"128k32", omarchy::ComputeKernel::QmmPrefillCoopmat16BF16R128K32, 128u, 32u, 128u},
+        {"128k64", omarchy::ComputeKernel::QmmPrefillCoopmat16BF16R128K64, 128u, 64u, 256u},
+    };
+    for (const Arm& arm : arms) {
+      // Capability mirror of qmm_cmat16_variant_admits: a twin needs its
+      // lane count admitted and its staged tile in shared memory.
+      const bool admits = s.m >= arm.rows &&
+          arm.lanes <= caps.max_compute_work_group_size[0] &&
+          arm.lanes <= caps.max_compute_work_group_invocations &&
+          ((arm.rows * arm.step_k + arm.step_k * 32u) * 2u +
+           2u * 16u * 16u * 4u) <= caps.max_compute_shared_memory_size;
+      setenv("MLX_OMARCHY_C16_WIDE", arm.env, 1);
+      array out = quantized_matmul(
+          x, w_words, scales, biases, true, group_size, bits, "affine",
+          stream);
+      out.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const int64_t dispatched =
+          omarchy::trace::counters().last_dispatched_kernel.load();
+      unsetenv("MLX_OMARCHY_C16_WIDE");
+      INFO("arm=", arm.env, " admits=", admits);
+      if (!admits) {
+        // Below the work rule the ladder keeps the shipped kernel.
+        CHECK_EQ(dispatched, ref_kernel);
+        continue;
+      }
+      CHECK_EQ(dispatched, static_cast<int64_t>(arm.kernel));
+      std::vector<float> got = readback_f32(stream, out);
+      REQUIRE_EQ(got.size(), ref_bits.size());
+      size_t differ = 0;
+      double max_diff = 0.0;
+      for (size_t i = 0; i < got.size(); ++i) {
+        differ += got[i] != ref_bits[i] ? 1 : 0;
+        max_diff = std::max(
+            max_diff,
+            std::fabs(static_cast<double>(got[i]) - expected[i]));
+      }
+      double m_max = 0.0;
+      for (float v : got) {
+        REQUIRE(std::isfinite(v));
+        m_max = std::max(m_max, std::fabs(static_cast<double>(v)));
+      }
+      const double m_bound = std::max(m_max * 2.0, 1.0);
+      // fp16 w staging: one 2^-11 relative rounding per weight against
+      // the f32 chain; the bf16 x staging is exact (bf16 subsumes into
+      // fp16 normals), plus the bf16 output store.
+      const double bound = (3.0 * s.k + 1.0) * m_bound * std::ldexp(1.0, -23) +
+          s.k * m_bound * std::ldexp(1.0, -11) +
+          m_bound * std::ldexp(1.0, -8);
+      std::cout << "[qmm-c16-wide] m=" << s.m << " n=" << s.n << " k=" << s.k
+                << " batch=" << s.batch << " arm=" << arm.env
+                << " kernel=" << dispatched << " differ=" << differ
+                << " max_diff=" << max_diff << " bound=" << bound << "\n";
+      CHECK_EQ(differ, size_t{0});
+      CHECK(max_diff <= bound);
+    }
+  }
+  unsetenv("MLX_OMARCHY_C16_WIDE");
+  unsetenv("MLX_OMARCHY_NO_C16_WIDE");
 }
 
 TEST_CASE("bf16 linear-layer FMA over the cooperative matrix: the part rule") {

@@ -884,6 +884,9 @@ TEST_CASE("bf16 q4 g64 prefill routes per the profile") {
         !omarchy::cooperative_matrix_advertises(
             hw().cooperative_matrix_shapes,
             omarchy::qmm_prefill_coopmat_shape_f16x16())) {
+      // The refusal names the ladder's pick; every wide twin's kernel
+      // string embeds the shipped route's name, and the axis carries
+      // the f16 16x16x16 shape prefix either way.
       expect_simulated_refusal(
           error, "QmmPrefillCoopmat16BF16", "cooperative_matrix_fp16_16x16x16");
       continue;
@@ -905,12 +908,15 @@ TEST_CASE("bf16 q4 g64 prefill routes per the profile") {
       CHECK_NE(kernel, id(omarchy::ComputeKernel::QmmPrefillFmaBF16));
       CHECK_NE(kernel, id(omarchy::ComputeKernel::QmmPrefillFmaPreciseBF16));
       CHECK_NE(kernel, id(omarchy::ComputeKernel::QmmTileBF16));
-    } else {
+    } else if (coopmat16_arm) {
+      // The CMAT16 route's wide-tile ladder picks per capability; mirror
+      // it with the same pure selector the dispatch calls.
       CHECK_EQ(
           kernel,
-          id(coopmat16_arm
-                 ? omarchy::ComputeKernel::QmmPrefillCoopmat16BF16
-                 : omarchy::ComputeKernel::QmmPrefillFmaBF16));
+          id(omarchy::qmm_cmat16_kernel(
+              omarchy::qmm_cmat16_variant(c, uint32_t(m)))));
+    } else {
+      CHECK_EQ(kernel, id(omarchy::ComputeKernel::QmmPrefillFmaBF16));
     }
     // The tile kernel's derived bound (matmul family qmm tile case): k-step
     // f32 rounding plus one bf16 storage rounding of the output.

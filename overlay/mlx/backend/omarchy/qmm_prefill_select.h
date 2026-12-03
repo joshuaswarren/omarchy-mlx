@@ -412,4 +412,131 @@ inline bool qmm_prefill_allow_rows64(bool q4_g64_transpose, bool full_n) {
   return q4_g64_transpose && full_n;
 }
 
+// ---------------------------------------------------------------------------
+// CMAT16 wide-tile ladder (shaders/qmm_coopmat.comp -DCMAT16 with
+// TILE_ROWS 64/128 and STEP_K 32/64). Pure so tests pin it; env-selected
+// like the fp32 family's selectors above.
+//
+// Shared bytes per variant: fp16 x_s (rows x step_k) + fp16 w_s
+// (step_k x 32) + the 2 KiB fp32 drain tile.
+constexpr uint32_t qmm_cmat16_shared_bytes(uint32_t rows, uint32_t step_k) {
+  return (rows * step_k + step_k * 32u) * 2u + 2u * 16u * 16u * 4u;
+}
+
+// One CMAT16 staged build: rows x step_k and its workgroup lane count
+// (64-lane two-subgroup layout, 128-lane SG4, 256-lane SG8). Ladder
+// order is the dispatch preference: larger TILE_ROWS, then larger
+// STEP_K.
+struct QmmCmat16Variant {
+  uint32_t rows;
+  uint32_t step_k;
+  uint32_t lanes;
+};
+
+constexpr QmmCmat16Variant kQmmCmat16Ladder[] = {
+    {128u, 64u, 256u}, // 22 KiB shared
+    {128u, 32u, 128u}, // 12 KiB
+    {64u, 64u, 128u},  // 14 KiB
+    {64u, 32u, 128u},  // 8 KiB
+    {64u, 16u, 64u},   // 5 KiB
+};
+
+// Whether the variant is admissible on |caps| for a matrix_m-row call:
+// enough rows that the tile's zero-filled tail stays a minority (the
+// staged path is tail-correct for any m, so this is a work rule, not a
+// safety gate), the staged tile in shared memory, the workgroup lane
+// count admitted both as a size and as invocations, and — on devices
+// whose native subgroup is not 32 lanes — a legal requiredSubgroupSize
+// = 32 pin for that lane count (DEC-45 admission bound).
+inline bool qmm_cmat16_variant_admits(
+    const CapabilityReport& caps,
+    uint32_t matrix_m,
+    const QmmCmat16Variant& v) {
+  return matrix_m >= v.rows &&
+      v.lanes <= caps.max_compute_work_group_size[0] &&
+      v.lanes <= caps.max_compute_work_group_invocations &&
+      qmm_cmat16_shared_bytes(v.rows, v.step_k) <=
+          caps.max_compute_shared_memory_size &&
+      (caps.subgroup_size == 32u ||
+       static_cast<uint32_t>(caps.subgroup_size_32_admitted_max_wg) >=
+           v.lanes);
+}
+
+// The picked variant: {32, 16, 64} = the shipped 32-row route. Env:
+//   MLX_OMARCHY_NO_C16_WIDE=1        force the shipped route (kill switch)
+//   MLX_OMARCHY_C16_WIDE=<64|64k32|64k64|128k32|128k64>
+//                                    force one variant for A/B, still
+//                                    subject to the capability gates
+inline QmmCmat16Variant qmm_cmat16_variant(
+    const CapabilityReport& caps, uint32_t matrix_m) {
+  const char* env = omarchy::env_str("MLX_OMARCHY_NO_C16_WIDE");
+  const bool wide_off = env != nullptr && env[0] == '1';
+  QmmCmat16Variant forced{0u, 0u, 0u};
+  const char* want = omarchy::env_str("MLX_OMARCHY_C16_WIDE");
+  if (!wide_off && want != nullptr && want[0] != '\0') {
+    const std::string v(want);
+    for (const auto& c : kQmmCmat16Ladder) {
+      std::string name =
+          c.rows == 128u ? "128k" : "64k";
+      name += std::to_string(c.step_k);
+      if (v == name || (v == "64" && c.rows == 64u && c.step_k == 16u)) {
+        forced = c;
+        break;
+      }
+    }
+  }
+  if (forced.rows != 0u) {
+    if (qmm_cmat16_variant_admits(caps, matrix_m, forced)) {
+      return forced;
+    }
+    return {32u, 16u, 64u};
+  }
+  if (!wide_off) {
+    for (const auto& c : kQmmCmat16Ladder) {
+      if (qmm_cmat16_variant_admits(caps, matrix_m, c)) {
+        return c;
+      }
+    }
+  }
+  return {32u, 16u, 64u};
+}
+
+// Kernel id and pipeline-name string for a picked variant.
+inline omarchy::ComputeKernel qmm_cmat16_kernel(
+    const QmmCmat16Variant& v) {
+  using K = omarchy::ComputeKernel;
+  if (v.rows == 128u) {
+    return v.step_k == 64u ? K::QmmPrefillCoopmat16BF16R128K64
+                           : K::QmmPrefillCoopmat16BF16R128K32;
+  }
+  if (v.rows == 64u) {
+    if (v.step_k == 64u) {
+      return K::QmmPrefillCoopmat16BF16R64K64;
+    }
+    if (v.step_k == 32u) {
+      return K::QmmPrefillCoopmat16BF16R64K32;
+    }
+    return K::QmmPrefillCoopmat16BF16R64;
+  }
+  return K::QmmPrefillCoopmat16BF16;
+}
+
+inline const char* qmm_cmat16_kernel_name(const QmmCmat16Variant& v) {
+  using K = omarchy::ComputeKernel;
+  switch (qmm_cmat16_kernel(v)) {
+    case K::QmmPrefillCoopmat16BF16R64:
+      return "QmmPrefillCoopmat16BF16R64";
+    case K::QmmPrefillCoopmat16BF16R64K32:
+      return "QmmPrefillCoopmat16BF16R64K32";
+    case K::QmmPrefillCoopmat16BF16R64K64:
+      return "QmmPrefillCoopmat16BF16R64K64";
+    case K::QmmPrefillCoopmat16BF16R128K32:
+      return "QmmPrefillCoopmat16BF16R128K32";
+    case K::QmmPrefillCoopmat16BF16R128K64:
+      return "QmmPrefillCoopmat16BF16R128K64";
+    default:
+      return "QmmPrefillCoopmat16BF16";
+  }
+}
+
 } // namespace mlx::core::omarchy
