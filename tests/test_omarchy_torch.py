@@ -5,7 +5,26 @@ Proves the product path: `import mlx.omarchy_torch` registers the
 small module end to end on the GPU. Skipped where mlx or torch is absent
 (the backend is opt-in through the omarchy wheel).
 """
+import sys
 import unittest
+from pathlib import Path
+
+
+def _assert_binary_provenance(test):
+    """Parity numbers travel with the loaded binary's identity. On Linux the
+    omarchy wheel is checked against its RECORD; native_provenance reads
+    dyld and serves only macOS."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    try:
+        import mlx_provenance
+    except ImportError:
+        test.fail("scripts/mlx_provenance.py missing: parity numbers "
+                  "would have no binary provenance")
+    prov = (mlx_provenance.native_provenance() if sys.platform == "darwin"
+            else mlx_provenance.installed_provenance())
+    print(mlx_provenance.provenance_line(prov), flush=True)
+    test.assertEqual(prov["verified"], "match",
+                     prov.get("mismatch") or prov.get("note"))
 
 
 class TestOmarchyTorchBackend(unittest.TestCase):
@@ -342,23 +361,11 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         expand/broadcast_to/sum_to_size, already in the table. Every op
         resolves through ATEN_TABLE, so the happy path never falls back
         to CPU."""
-        import sys
-        from pathlib import Path
-
         import mlx.core as mx
         import torch
         from mlx.omarchy_torch import ATEN_TABLE
 
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-        try:
-            from mlx_provenance import native_provenance, provenance_line
-            prov = native_provenance()
-            print(provenance_line(prov), flush=True)
-            self.assertEqual(prov["verified"], "match",
-                             prov.get("mismatch") or prov.get("note"))
-        except ImportError:
-            self.fail("scripts/mlx_provenance.py missing: parity numbers "
-                      "would have no binary provenance")
+        _assert_binary_provenance(self)
 
         np = __import__("numpy")
         g = torch.tensor([0.7, -1.2, 2.5, -0.3, 1.9, -0.8, 0.4])
@@ -6140,25 +6147,13 @@ class TestHistogramFamily(unittest.TestCase):
         tensor; aminmax takes a single optional dim; prod casts the
         INPUT to dtype before reducing and promotes integral/bool to
         int64; nanmedian keepdim carries the gathered size-1 axis."""
-        import sys
-        from pathlib import Path
-
         import mlx.core as mx
         import numpy as np
         import torch
 
         from mlx.omarchy_torch import ATEN_TABLE
 
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-        try:
-            from mlx_provenance import native_provenance, provenance_line
-            prov = native_provenance()
-            print(provenance_line(prov), flush=True)
-            self.assertEqual(prov["verified"], "match",
-                             prov.get("mismatch") or prov.get("note"))
-        except ImportError:
-            self.fail("scripts/mlx_provenance.py missing: parity numbers "
-                      "would have no binary provenance")
+        _assert_binary_provenance(self)
 
         def got(name, *args, **kw):
             return ATEN_TABLE[name](*args, **kw)
