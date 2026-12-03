@@ -24378,9 +24378,56 @@ void DepthAttention::eval_gpu(
   params.aux_offset = checked_item_offset(q, q.size(), tag, out);
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
 
+  const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
+  const uint32_t dch = (checked_u32(D, tag, out) + 255u) / 256u;
+  const uint32_t mch = (checked_u32(K, tag, out) + 4u) / 4u;
+  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+  const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
+  if (use_sg32 && !split_off && dch > 1u &&
+      N * static_cast<size_t>(Q) <= 32u &&
+      inkling_caps_ok(s, 4u, 256u, 64u)) {
+    // Decode split: at decode sizes the fused kernel runs one workgroup per
+    // (t, q) row, serializing M <= 32 dot scores over D plus the K * D
+    // weighted sum onto a single GPU core. Split into an m-parallel scores
+    // pass (grid N x Q x ceil(M/4)) and a D-parallel mix pass (grid
+    // N*Q x ceil(D/256)); each workgroup keeps the fused reduction order.
+    // At prefill sizes N * Q already fills the device, so stay fused.
+    array scores(
+        {static_cast<int>(N * static_cast<size_t>(Q) * 32u)},
+        float32,
+        nullptr,
+        {});
+    scores.set_data(allocate_omarchy(scores.nbytes()));
+    encoder.add_temporary(scores);
+    omarchy::ComputeParams sc_params = params;
+    sc_params.output_offset =
+        checked_item_offset(scores, scores.size(), tag, out);
+    std::array<omarchy::ComputeBinding, 4> sc_bindings{
+        binding(b), binding(p), binding(q), binding(scores)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::DepthAttentionScoresSg32F32,
+        sc_bindings,
+        sc_params,
+        checked_u32(N, tag, out),
+        checked_u32(Q, tag, out),
+        mch);
+    omarchy::ComputeParams mix_params = params;
+    mix_params.aux_offset = sc_params.output_offset;
+    mix_params.in_strides[0] = 256u;
+    mix_params.in_strides[1] = dch;
+    std::array<omarchy::ComputeBinding, 4> mix_bindings{
+        binding(b), binding(p), binding(scores), binding(out)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::DepthAttentionMixF32,
+        mix_bindings,
+        mix_params,
+        checked_u32(N * static_cast<size_t>(Q), tag, out),
+        dch,
+        1u);
+    return;
+  }
   std::array<omarchy::ComputeBinding, 4> bindings{
       binding(b), binding(p), binding(q), binding(out)};
-  const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
   encoder.dispatch_compute(
       use_sg32 ? omarchy::ComputeKernel::DepthAttentionSg32F32
                : omarchy::ComputeKernel::DepthAttentionF32,
@@ -25946,9 +25993,80 @@ void DepthAttentionNorm::eval_gpu(
   params.shape[0] = checked_item_offset(nw, nw.size(), tag, out);
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
 
+  const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
+  const uint32_t dch = (checked_u32(D, tag, out) + 255u) / 256u;
+  const uint32_t mch = (checked_u32(K, tag, out) + 4u) / 4u;
+  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+  const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
+  if (use_sg32 && !split_off && dch > 1u &&
+      N * static_cast<size_t>(Q) <= 32u &&
+      inkling_caps_ok(s, 4u, 256u, 64u)) {
+    // Decode split matching DepthAttention above: m-parallel scores pass,
+    // D-parallel mix pass that stores the raw weighted sum to scratch, then a
+    // weighted normalize-apply pass that recomputes the sum of squares in the
+    // fused reduction order (bit-identical). The rows cap also bounds the
+    // rows x D float32 accumulation scratch.
+    const size_t rows = N * static_cast<size_t>(Q);
+    array scores(
+        {static_cast<int>(rows * 32u)}, float32, nullptr, {});
+    scores.set_data(allocate_omarchy(scores.nbytes()));
+    encoder.add_temporary(scores);
+    array acc(
+        {static_cast<int>(rows * static_cast<size_t>(D))},
+        float32,
+        nullptr,
+        {});
+    acc.set_data(allocate_omarchy(acc.nbytes()));
+    encoder.add_temporary(acc);
+    omarchy::ComputeParams sc_params = params;
+    sc_params.output_offset =
+        checked_item_offset(scores, scores.size(), tag, out);
+    std::array<omarchy::ComputeBinding, 4> sc_bindings{
+        binding(blocks), binding(partial), binding(queries), binding(scores)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::DepthAttentionScoresSg32F32,
+        sc_bindings,
+        sc_params,
+        checked_u32(N, tag, out),
+        checked_u32(Q, tag, out),
+        mch);
+    omarchy::ComputeParams mix_params = params;
+    mix_params.aux_offset = sc_params.output_offset;
+    mix_params.output_offset =
+        checked_item_offset(acc, acc.size(), tag, out);
+    mix_params.in_strides[0] = 256u;
+    mix_params.in_strides[1] = dch;
+    std::array<omarchy::ComputeBinding, 4> mix_bindings{
+        binding(blocks), binding(partial), binding(scores), binding(acc)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::DepthAttentionNormMixF32,
+        mix_bindings,
+        mix_params,
+        checked_u32(rows, tag, out),
+        dch,
+        1u);
+    omarchy::ComputeParams app_params;
+    app_params.count = checked_u32(N, tag, out);
+    app_params.matrix_m = checked_u32(Q, tag, out);
+    app_params.matrix_n = checked_u32(D, tag, out);
+    app_params.flags = params.flags;
+    app_params.beta = eps_;
+    app_params.rhs_offset = mix_params.output_offset;
+    app_params.shape[0] = params.shape[0];
+    app_params.output_offset = params.output_offset;
+    std::array<omarchy::ComputeBinding, 3> app_bindings{
+        binding(acc), binding(nw), binding(out)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::DepthAttentionNormApplySg32BF16,
+        app_bindings,
+        app_params,
+        checked_u32(rows, tag, out),
+        1u,
+        1u);
+    return;
+  }
   std::array<omarchy::ComputeBinding, 5> bindings{
       binding(blocks), binding(partial), binding(queries), binding(nw), binding(out)};
-  const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
   encoder.dispatch_compute(
       use_sg32 ? omarchy::ComputeKernel::DepthAttentionNormSg32BF16
                : omarchy::ComputeKernel::DepthAttentionNormBF16,

@@ -13,8 +13,15 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer Blocks { float values[]; } blocks_data;
 layout(set = 0, binding = 1, std430) readonly buffer Partial { float values[]; } partial_data;
 layout(set = 0, binding = 2, std430) readonly buffer Queries { float values[]; } queries_data;
+#ifdef USE_SPLIT
+// Split-mix variant: binding 2 carries the scores scratch in place of
+// queries and binding 3 is the raw float32 accumulation scratch. The
+// follow-up apply pass recomputes the norm in the fused reduction order.
+layout(set = 0, binding = 3, std430) writeonly buffer AccBuf { float values[]; } acc_data;
+#else
 layout(set = 0, binding = 3, std430) readonly buffer NormW { uint words[]; } nw_data;
 layout(set = 0, binding = 4, std430) writeonly buffer Output { uint16_t values[]; } output_data;
+#endif
 
 layout(push_constant) uniform Params {
   uint count; uint operation; uint lhs_size; uint rhs_size;
@@ -26,7 +33,9 @@ layout(push_constant) uniform Params {
 } params;
 
 #define S_ACC_CAP 3072u
+#ifndef USE_SPLIT
 shared float s_acc[S_ACC_CAP];
+#endif
 #ifdef USE_SG32
 shared float s_sg4[4][8];
 #else
@@ -34,6 +43,7 @@ shared float s_red[256];
 #endif
 shared float s_w[32];
 
+#ifndef USE_SPLIT
 float bf16_load(uint16_t raw) { return uintBitsToFloat(uint(raw) << 16u); }
 uint16_t bf16_store(float v) {
   uint bits = floatBitsToUint(v);
@@ -48,6 +58,7 @@ float load_nw(uint idx, bool is_bf16) {
   }
   return uintBitsToFloat(nw_data.words[idx]);
 }
+#endif
 float read_state(uint m, uint K, uint t, uint N, uint D, uint d) {
   if (m < K) return blocks_data.values[params.lhs_offset + (m * N + t) * D + d];
   return partial_data.values[params.rhs_offset + t * D + d];
@@ -67,6 +78,72 @@ float reduce_sum_wg(uint tid, float val) {
 #endif
 
 void main() {
+#ifdef USE_SPLIT
+  // Split pass 2+3 for the normed variant: grid (N*Q, ceil(D/256)). Each
+  // workgroup folds the scores scratch into softmax weights, evaluates the
+  // weighted sum for its 256-element D slice into the acc scratch, and
+  // emits that slice's sum-of-squares partial. The norm weight is applied
+  // by the follow-up apply pass.
+  uint tq = gl_WorkGroupID.x;
+  uint dc = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint N = params.count;
+  uint Q = params.matrix_m;
+  uint D = params.matrix_n;
+  uint K = params.matrix_k;
+  uint M = K + 1u;
+  if (tq >= N * Q) {
+    return;
+  }
+  uint t = tq / Q;
+  uint d0 = dc * 256u;
+  if (d0 >= D) {
+    return;
+  }
+  uint d_end = min(d0 + 256u, D);
+  uint s_base = params.aux_offset + tq * 32u;
+  if (tid == 0u) {
+    float max_v = queries_data.values[s_base];
+    for (uint m = 1u; m < M; ++m) {
+      max_v = max(max_v, queries_data.values[s_base + m]);
+    }
+    float sum_exp = 0.0;
+    for (uint m = 0u; m < M; ++m) {
+      float e = exp(queries_data.values[s_base + m] - max_v);
+      s_w[m] = e;
+      sum_exp += e;
+    }
+    float inv_sum = 1.0 / sum_exp;
+    for (uint m = 0u; m < M; ++m) {
+      s_w[m] *= inv_sum;
+    }
+  }
+  barrier();
+  uint a_base = params.output_offset + tq * D;
+  uint p_base = params.rhs_offset + t * D;
+  float w_partial = s_w[K];
+  const uint M_CHUNK = 4u;
+  for (uint d = d0 + tid; d < d_end; d += 256u) {
+    float acc = w_partial * partial_data.values[p_base + d];
+    uint m = 0u;
+    for (; m + (M_CHUNK - 1u) < K; m += M_CHUNK) {
+      float bv[M_CHUNK];
+      float wv[M_CHUNK];
+      [[unroll]] for (uint i = 0u; i < M_CHUNK; ++i) {
+        bv[i] = blocks_data.values[params.lhs_offset + ((m + i) * N + t) * D + d];
+        wv[i] = s_w[m + i];
+      }
+      [[unroll]] for (uint i = 0u; i < M_CHUNK; ++i) {
+        acc = fma(wv[i], bv[i], acc);
+      }
+    }
+    for (; m < K; ++m) {
+      acc = fma(s_w[m], blocks_data.values[params.lhs_offset + (m * N + t) * D + d], acc);
+    }
+    acc_data.values[a_base + d] = acc;
+  }
+  return;
+#else
   uint t = gl_WorkGroupID.x;
   uint q = gl_WorkGroupID.y;
   uint tid = gl_LocalInvocationID.x;
@@ -252,4 +329,5 @@ void main() {
       output_data.values[o_base + d] = bf16_store(acc * inv_rms * load_nw(nw_base + d, nw_bf16));
     }
   }
+#endif
 }

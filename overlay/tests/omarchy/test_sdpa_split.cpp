@@ -1249,6 +1249,14 @@ TEST_CASE("omarchy fast::depth_attention fused shader matches fallback") {
       caps.max_compute_work_group_invocations >= 256u &&
       caps.max_compute_work_group_size[0] >= 256u &&
       caps.max_compute_shared_memory_size >= 1152u;
+  const char* depth_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+  const bool depth_split =
+      !(depth_env != nullptr && std::strcmp(depth_env, "0") == 0) &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      dev.compute().binding_limit() >= 4u &&
+      caps.max_compute_shared_memory_size >= 64u;
 
   struct Case {
     int K;
@@ -1319,7 +1327,9 @@ TEST_CASE("omarchy fast::depth_attention fused shader matches fallback") {
               << " max_abs=" << max_abs << " disp=" << disp_count);
     CHECK(max_abs < 1e-5);
     if (fused_ready && !sc.sliced) {
-      CHECK(disp_count == 1u);
+      const bool dch = (sc.D + 255) / 256 > 1;
+      const bool rows = static_cast<size_t>(sc.B) * sc.L * sc.Q <= 32u;
+      CHECK(disp_count == (depth_split && dch && rows ? 2u : 1u));
     }
   }
 }
@@ -1346,6 +1356,7 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
       caps.max_compute_work_group_invocations >= 256u &&
       caps.max_compute_work_group_size[0] >= 256u &&
       caps.max_compute_shared_memory_size >= 64u;
+
 
   uint32_t seed = 20261202u;
   auto next_val = [&](float amp = 1.2f) -> float {
@@ -1946,6 +1957,14 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
       caps.max_compute_work_group_invocations >= 256u &&
       caps.max_compute_work_group_size[0] >= 256u &&
       caps.max_compute_shared_memory_size >= 64u;
+  const char* depth_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+  const bool depth_split =
+      !(depth_env != nullptr && std::strcmp(depth_env, "0") == 0) &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      dev.compute().binding_limit() >= 4u &&
+      caps.max_compute_shared_memory_size >= 64u;
 
   uint32_t seed = 20261209u;
   auto next_val = [&](float amp = 1.1f) -> float {
@@ -2201,7 +2220,18 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
       omarchy::get_command_encoder(stream).synchronize();
       const uint64_t dc = dispatches() - d0;
       CHECK(max_diff(fused, ref) < 3e-2);
-      if (fused_ready) CHECK(dc == 1u);
+      if (fused_ready) CHECK(dc == (depth_split ? 3u : 1u));
+      if (depth_split) {
+        setenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT", "0", 1);
+        const uint64_t dn = dispatches();
+        array nosplit = fast::depth_attention_norm(
+            blocks, partial, queries, nw, scale, 1e-6f, stream);
+        nosplit.eval();
+        omarchy::get_command_encoder(stream).synchronize();
+        unsetenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+        CHECK(dispatches() - dn == 1u);
+        CHECK(max_diff(nosplit, ref) < 3e-2);
+      }
     }
     // 1c. Causal multi-query (L=4) with sinks must preserve causal masking
     // (must NOT route into non-causal online decode kernel).
@@ -2856,6 +2886,14 @@ TEST_CASE("omarchy Inkling decode glue batched loads match unfused reference acr
       caps.max_compute_work_group_invocations >= 256u &&
       caps.max_compute_work_group_size[0] >= 256u &&
       caps.max_compute_shared_memory_size >= 16384u;
+  const char* depth_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+  const bool depth_split =
+      !(depth_env != nullptr && std::strcmp(depth_env, "0") == 0) &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      dev.compute().binding_limit() >= 4u &&
+      caps.max_compute_shared_memory_size >= 64u;
 
   uint32_t seed = 20261203u;
   auto next_val = [&](float amp = 1.2f) -> float {
@@ -2944,8 +2982,9 @@ TEST_CASE("omarchy Inkling decode glue batched loads match unfused reference acr
     CHECK(max_diff(f_da, ref_da) < 1e-4);
     CHECK(max_diff(f_dan, ref_dan) < 2e-2);
     if (fused_ready) {
-      CHECK(dc_da == 1u);
-      CHECK(dc_dan == 1u);
+      const bool split_active = depth_split && c.D > 256 && c.Q <= 32;
+      CHECK(dc_da == (split_active ? 2u : 1u));
+      CHECK(dc_dan == (split_active ? 3u : 1u));
     }
   }
 

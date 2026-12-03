@@ -1769,6 +1769,17 @@ enum class ComputeKernel : uint16_t {
   InklingPostAttnConvNormSplitSg32BF16,
   InklingPostMlpConvResSplitSg32BF16,
   InklingNormApplyF32,
+  // Decode split variants of the Inkling-2 depth-attention kernels: an
+  // m-parallel scores pass plus a D-parallel mix pass
+  // (shaders/depth_attention.comp with -DINKLING_SPLIT_SCORES=1 or
+  // -DINKLING_SPLIT_MIX=1; depth_attention_norm.comp with -DUSE_SPLIT=1), and
+  // the weighted normalize-apply pass
+  // (shaders/depth_attention_norm_apply.comp). Appended before Count so
+  // earlier ComputeKernel ids stay stable.
+  DepthAttentionScoresSg32F32,
+  DepthAttentionMixF32,
+  DepthAttentionNormMixF32,
+  DepthAttentionNormApplySg32BF16,
   Count,
 };
 
