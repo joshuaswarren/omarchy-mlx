@@ -850,6 +850,11 @@
 #include "fast_rms_norm_f32.h"
 #include "fast_rms_norm_f32_vec4.h"
 #include "fast_rms_norm_f32_sg128.h"
+#include "ergo_moe_inv_rms_bf16.h"
+#include "ergo_moe_inv_rms_f16.h"
+#include "ergo_moe_combine_bf16.h"
+#include "ergo_moe_combine_f16.h"
+#include "ergo_post_res_norm_bf16.h"
 #include "fast_rms_norm_f16.h"
 #include "fast_rms_norm_bf16.h"
 #include "fast_rms_norm_apple_bf16.h"
@@ -2897,6 +2902,16 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {inkling_moe_router_f32, inkling_moe_router_f32_size};
     case ComputeKernel::InklingMoeCombineBF16:
       return {inkling_moe_combine_bf16, inkling_moe_combine_bf16_size};
+    case ComputeKernel::ErgoMoeInvRmsBF16:
+      return {ergo_moe_inv_rms_bf16, ergo_moe_inv_rms_bf16_size};
+    case ComputeKernel::ErgoMoeInvRmsF16:
+      return {ergo_moe_inv_rms_f16, ergo_moe_inv_rms_f16_size};
+    case ComputeKernel::ErgoMoeCombineBF16:
+      return {ergo_moe_combine_bf16, ergo_moe_combine_bf16_size};
+    case ComputeKernel::ErgoMoeCombineF16:
+      return {ergo_moe_combine_f16, ergo_moe_combine_f16_size};
+    case ComputeKernel::ErgoPostResNormBF16:
+      return {ergo_post_res_norm_bf16, ergo_post_res_norm_bf16_size};
     case ComputeKernel::InklingRelMaskBF16:
       return {inkling_rel_mask_bf16, inkling_rel_mask_bf16_size};
     case ComputeKernel::InklingDynShortConvBF16:
@@ -3694,6 +3709,9 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::FastRmsNormF32Vec4:
     case ComputeKernel::GatherQmmNvfp4W2R4S8BF16:
     case ComputeKernel::GatherQmmMxfp4W2R4S8BF16:
+    case ComputeKernel::ErgoMoeInvRmsBF16:
+    case ComputeKernel::ErgoMoeInvRmsF16:
+    case ComputeKernel::ErgoPostResNormBF16:
       return 256u;
 
     // 320-lane workgroups (SLOTS_PER_GROUP=10).

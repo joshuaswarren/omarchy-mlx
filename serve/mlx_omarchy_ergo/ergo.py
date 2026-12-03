@@ -394,8 +394,11 @@ class MoE(nn.Module):
             # The per-expert norm needs the full output of every expert.
             y = mx.distributed.all_sum(y, group=self.sharding_group)
         # Every route gets its own expert's learned RMSNorm scale before the weighted sum.
-        y = mx.fast.rms_norm(y.astype(mx.float32), None, self.eps) * self.expert_norm[inds]
-        y = (y.astype(x.dtype) * weights[..., None]).sum(axis=-2).astype(x.dtype)
+        if x.dtype == mx.bfloat16 and hasattr(mx.fast, "ergo_moe_combine"):
+            y = mx.fast.ergo_moe_combine(y, self.expert_norm, inds, weights, self.eps)
+        else:
+            y = mx.fast.rms_norm(y.astype(mx.float32), None, self.eps) * self.expert_norm[inds]
+            y = (y.astype(x.dtype) * weights[..., None]).sum(axis=-2).astype(x.dtype)
         return y + self.shared_experts(x)
 
 
@@ -421,6 +424,29 @@ class DecoderLayer(nn.Module):
         # The residual stream stays float32; each branch runs in its weights' dtype.
         dtype = _branch_dtype(self.self_attn.o_proj)
         h = self.self_attn(self.input_layernorm(x).astype(dtype), mask, cache)
+        if (
+            dtype == mx.bfloat16
+            and x.dtype == mx.float32
+            and self.post_attention_layernorm.eps == self.pre_feedforward_layernorm.eps
+            and hasattr(mx.fast, "ergo_post_res_norm")
+        ):
+            x, mlp_in = mx.fast.ergo_post_res_norm(
+                h,
+                x,
+                self.post_attention_layernorm.weight,
+                self.attention_residual_scale,
+                self.pre_feedforward_layernorm.weight,
+                self.post_attention_layernorm.eps,
+            )
+            h = self.mlp(mlp_in)
+            return mx.fast.ergo_post_res_norm(
+                h,
+                x,
+                self.post_feedforward_layernorm.weight,
+                self.feedforward_residual_scale,
+                None,
+                self.post_feedforward_layernorm.eps,
+            )[0]
         x = self.post_attention_layernorm(h.astype(mx.float32)) + self.attention_residual_scale * x
         h = self.mlp(self.pre_feedforward_layernorm(x).astype(dtype))
         return self.post_feedforward_layernorm(h.astype(mx.float32)) + self.feedforward_residual_scale * x

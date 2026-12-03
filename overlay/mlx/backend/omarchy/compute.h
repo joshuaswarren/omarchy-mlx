@@ -1871,6 +1871,14 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count so earlier ComputeKernel ids stay stable.
   GatherQmmNvfp4W2R4S8BF16,
   GatherQmmMxfp4W2R4S8BF16,
+  // Fused Ergo MoE expert RMSNorm + weighted combine (2-pass multi-core) and
+  // DecoderLayer post-branch residual + optional pre-branch RMSNorm+cast.
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  ErgoMoeInvRmsBF16,
+  ErgoMoeInvRmsF16,
+  ErgoMoeCombineBF16,
+  ErgoMoeCombineF16,
+  ErgoPostResNormBF16,
   Count,
 };
 
