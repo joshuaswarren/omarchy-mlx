@@ -1709,6 +1709,22 @@ enum class ComputeKernel : uint16_t {
   // (shaders/gather_qmm_tile_affine_coopmat16_bf16.comp): native 5-bit bit-stream
   // decode inside the NAX tile load. Appended before Count so earlier ids stay stable.
   GatherQmmTileAffineCoopmat16BF16,
+  // Workgroup-per-token Inkling-2 MessageGate pre-norm + down_proj
+  // (shaders/inkling_message_gate_pre_down_token.comp, one norm reduction
+  // per token, shared-staged bf16 normed vector, four lanes per output
+  // row). Appended before Count so earlier ComputeKernel ids stay stable.
+  InklingMessageGatePreDownTokenBF16,
+  // 64-token tile Inkling-2 MessageGate pre-norm + down_proj
+  // (shaders/inkling_message_gate_pre_down_tile.comp, 4-lane norm groups,
+  // 64x64 K-chunked bf16 GEMM, weights streamed once per workgroup).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  InklingMessageGatePreDownTileBF16,
+  // Workgroup-per-token-pair Inkling-2 MessageGate pre-norm + down_proj
+  // (shaders/inkling_message_gate_pre_down_pair.comp, two 128-lane norm
+  // groups, both normed vectors staged in shared, one down_w stream for
+  // two accumulator chains). Requires R <= 64 and D <= 2304.
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  InklingMessageGatePreDownPairBF16,
   Count,
 };
 
