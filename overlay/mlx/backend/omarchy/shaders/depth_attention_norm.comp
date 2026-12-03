@@ -79,11 +79,11 @@ float reduce_sum_wg(uint tid, float val) {
 
 void main() {
 #ifdef USE_SPLIT
-  // Split pass 2+3 for the normed variant: grid (N*Q, ceil(D/256)). Each
-  // workgroup folds the scores scratch into softmax weights, evaluates the
-  // weighted sum for its 256-element D slice into the acc scratch, and
-  // emits that slice's sum-of-squares partial. The norm weight is applied
-  // by the follow-up apply pass.
+  // Split mix pass for the normed variant: grid (N*Q, ceil(D/256)). Each
+  // workgroup folds the scores scratch into softmax weights and evaluates
+  // the weighted sum for its 256-element D slice into the acc scratch. The
+  // follow-up apply pass recomputes the sum of squares in the fused
+  // reduction order and applies the norm weight.
   uint tq = gl_WorkGroupID.x;
   uint dc = gl_WorkGroupID.y;
   uint tid = gl_LocalInvocationID.x;
