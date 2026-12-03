@@ -27570,6 +27570,84 @@ void QuantizedSdpaDecode::eval_gpu(
     p.dims = checked_u32(sinks->strides()[0], tag, out);
   }
 
+  // Split-K affine-q8 decode SDPA with GQA K/V sharing (fixed 128-key chunks,
+  // deterministic fold via SdpaDecodeSplitMsP2BF16Hd128, rep in {1,2,3,4,8}).
+  // Replaces the single-WG-per-head serial loop below (default k_len >= 1024;
+  // MLX_OMARCHY_SDPA_SPLIT_Q8=0 disables, =1 forces).
+  const int split_q8_env = decode_path_override("MLX_OMARCHY_SDPA_SPLIT_Q8");
+  const uint32_t q8_group = (kv_heads > 0 && heads % kv_heads == 0)
+      ? static_cast<uint32_t>(heads / kv_heads)
+      : 0u;
+  const bool q8_group_ok =
+      (q8_group == 1u || q8_group == 2u || q8_group == 3u ||
+       q8_group == 4u || q8_group == 8u);
+  const bool split_q8_wanted =
+      split_q8_env > 0 || (split_q8_env < 0 && k_len >= 1024);
+  const auto& q8_caps = encoder.device().capabilities();
+  if (split_q8_wanted && q8_group_ok && k_len > 0 && k_len < 1048577 &&
+      kv_heads > 0 && kv_heads <= 65535 && heads > 0 && heads <= 65535 &&
+      q8_caps.max_compute_shared_memory_size >= 8192u &&
+      q8_caps.max_compute_work_group_invocations >= 128u &&
+      q8_caps.max_compute_work_group_size[0] >= 128u &&
+      encoder.device().compute().binding_limit() >= 9) {
+    const uint32_t nblocks =
+        static_cast<uint32_t>((static_cast<size_t>(k_len) + 127u) / 128u);
+    array scratch(
+        Shape{static_cast<int>(heads), static_cast<int>(nblocks), 132},
+        float32,
+        nullptr,
+        {});
+    scratch.set_data(allocate_omarchy(scratch.nbytes()));
+    encoder.add_temporary(scratch);
+
+    omarchy::ComputeParams p1 = p;
+    p1.output_offset = 0u;
+    p1.flags = mask != nullptr ? 1u : 0u;
+    const omarchy::ComputeKernel p1_kernel =
+        q8_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R1BF16Hd128
+        : q8_group == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R2BF16Hd128
+        : q8_group == 3u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R3BF16Hd128
+        : q8_group == 4u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R4BF16Hd128
+                         : omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd128;
+    std::array<omarchy::ComputeBinding, 9> b1{
+        binding(q),
+        binding(kq),
+        binding(ks),
+        binding(kb),
+        binding(vq),
+        binding(vs),
+        binding(vb),
+        binding(scratch),
+        mask != nullptr ? binding(*mask) : binding(q)};
+    encoder.dispatch_compute(
+        p1_kernel, b1, p1, nblocks, static_cast<uint32_t>(kv_heads), 1u);
+
+    omarchy::ComputeParams p2;
+    p2.count = checked_u32(out.size(), tag, out);
+    p2.matrix_m = p.matrix_m;
+    p2.matrix_n = p.matrix_n;
+    p2.matrix_k = p.matrix_k;
+    p2.output_offset = p.output_offset;
+    p2.flags = sinks != nullptr ? 2u : 0u;
+    if (sinks != nullptr) {
+      p2.aux_size = p.aux_size;
+      p2.dims = p.dims;
+    }
+    p2.out_strides[0] = checked_u32(out.strides()[1], tag, out);
+    std::array<omarchy::ComputeBinding, 3> b2{
+        binding(scratch),
+        binding(out),
+        sinks != nullptr ? binding(*sinks) : binding(out)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128,
+        b2,
+        p2,
+        static_cast<uint32_t>(heads),
+        1u,
+        1u);
+    return;
+  }
+
   std::array<omarchy::ComputeBinding, 10> bindings{
       binding(q),
       binding(kq),

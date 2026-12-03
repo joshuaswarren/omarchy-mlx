@@ -1895,6 +1895,14 @@ enum class ComputeKernel : uint16_t {
   // Vectorized 16-byte (uvec4) axis-0 contiguous-row Take (0-ULP bitwise copy,
   // 1 index decode per row). Appended before Count so earlier ids stay stable.
   TakeRowVec4,
+  // Split-K affine-q8 KV single-query decode SDPA (head_dim=128) with GQA K/V
+  // sharing (rep in {1, 2, 3, 4, 8}), optional additive bf16 mask and sinks
+  // (reuses SdpaDecodeSplitMsP2BF16Hd128). Appended before Count.
+  SdpaDecodeSplitQ8MsP1R1BF16Hd128,
+  SdpaDecodeSplitQ8MsP1R2BF16Hd128,
+  SdpaDecodeSplitQ8MsP1R3BF16Hd128,
+  SdpaDecodeSplitQ8MsP1R4BF16Hd128,
+  SdpaDecodeSplitQ8MsP1R8BF16Hd128,
   Count,
 };
 
