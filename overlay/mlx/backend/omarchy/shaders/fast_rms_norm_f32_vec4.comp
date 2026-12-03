@@ -1,0 +1,154 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Vectorized vec4 subgroup-reduced float32 RMSNorm (row_length % 16 == 0,
+// 16-byte aligned input/weight/output offsets).
+//
+// - ROW128_SG=1 (128-thread WG = 4 subgroups = 4 rows/WG): each 32-lane
+//   subgroup owns one entire 128-float row (1 vec4/lane), zero shared memory,
+//   zero barriers, single-pass register-resident x (QK head-dim norms).
+// - Default (256-thread WG = 8 subgroups = 1 row/WG): coalesced vec4 loads
+//   and stores, 2-barrier subgroupAdd reduction (vs 10 barriers in scalar
+//   fast_norm.comp), and single-pass register caching up to row_length == 8192.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifdef ROW128_SG
+layout(local_size_x = 128) in;
+#else
+layout(local_size_x = 256) in;
+#endif
+
+layout(set = 0, binding = 0, std430) readonly buffer InputV {
+  vec4 values[];
+} input_vec;
+layout(set = 0, binding = 1, std430) readonly buffer WeightV {
+  vec4 values[];
+} weight_vec;
+layout(set = 0, binding = 2, std430) readonly buffer WeightScalar {
+  float values[];
+} weight_scalar;
+layout(set = 0, binding = 3, std430) writeonly buffer OutputV {
+  vec4 values[];
+} output_vec;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+} params;
+
+#ifndef ROW128_SG
+shared float s_partial[8];
+#endif
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint lane = tid & 31u;
+  uint sg = tid >> 5u;
+  uint row_length = params.reduce_size;
+  uint vecs_per_row = row_length >> 2u;
+  float eps = params.alpha;
+  bool scalar_w = (params.lhs_size == 1u);
+  float w_scalar = scalar_w ? weight_scalar.values[params.rhs_offset] : 0.0;
+  uint w_vec_base = params.rhs_offset >> 2u;
+
+#ifdef ROW128_SG
+  // 4 subgroups per WG, each subgroup handles one 128-element (32-vec4) row.
+  uint total_rows = params.output_size;
+  uint row_stride = gl_NumWorkGroups.x * 4u;
+  for (uint row = gl_WorkGroupID.x * 4u + sg; row < total_rows; row += row_stride) {
+    uint in_idx = (params.lhs_offset >> 2u) + row * 32u + lane;
+    uint out_idx = (params.output_offset >> 2u) + row * 32u + lane;
+    vec4 v = input_vec.values[in_idx];
+    precise float sq = (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+    float total = subgroupAdd(sq);
+    float inv_rms = inversesqrt(total / 128.0 + eps);
+    vec4 w = scalar_w ? vec4(w_scalar) : weight_vec.values[w_vec_base + lane];
+    output_vec.values[out_idx] = (v * inv_rms) * w;
+  }
+#else
+  for (uint row = gl_WorkGroupID.x; row < params.output_size;
+       row += gl_NumWorkGroups.x) {
+    uint in_base = (params.lhs_offset >> 2u) + row * vecs_per_row;
+    uint out_base = (params.output_offset >> 2u) + row * vecs_per_row;
+
+    precise float local_sq = 0.0;
+    if (vecs_per_row <= 2048u) {
+      // Cache up to 8 vec4s/thread (row_length <= 8192) in registers: single pass over X.
+      vec4 rx[8];
+      uint n_iters = (vecs_per_row + 255u) >> 8u;
+      for (uint it = 0u; it < n_iters; ++it) {
+        uint idx = tid + (it << 8u);
+        if (idx < vecs_per_row) {
+          vec4 v = input_vec.values[in_base + idx];
+          rx[it] = v;
+          local_sq += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+        }
+      }
+      float sub_sum = subgroupAdd(local_sq);
+      if (lane == 0u) {
+        s_partial[sg] = sub_sum;
+      }
+      barrier();
+      if (sg == 0u) {
+        float v = (lane < 8u) ? s_partial[lane] : 0.0;
+        float tot = subgroupAdd(v);
+        if (lane == 0u) {
+          s_partial[0] = tot;
+        }
+      }
+      barrier();
+      float inv_rms = inversesqrt(s_partial[0] / float(row_length) + eps);
+      for (uint it = 0u; it < n_iters; ++it) {
+        uint idx = tid + (it << 8u);
+        if (idx < vecs_per_row) {
+          vec4 w = scalar_w ? vec4(w_scalar) : weight_vec.values[w_vec_base + idx];
+          output_vec.values[out_base + idx] = (rx[it] * inv_rms) * w;
+        }
+      }
+    } else {
+      for (uint idx = tid; idx < vecs_per_row; idx += 256u) {
+        vec4 v = input_vec.values[in_base + idx];
+        local_sq += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+      }
+      float sub_sum = subgroupAdd(local_sq);
+      if (lane == 0u) {
+        s_partial[sg] = sub_sum;
+      }
+      barrier();
+      if (sg == 0u) {
+        float v = (lane < 8u) ? s_partial[lane] : 0.0;
+        float tot = subgroupAdd(v);
+        if (lane == 0u) {
+          s_partial[0] = tot;
+        }
+      }
+      barrier();
+      float inv_rms = inversesqrt(s_partial[0] / float(row_length) + eps);
+      for (uint idx = tid; idx < vecs_per_row; idx += 256u) {
+        vec4 v = input_vec.values[in_base + idx];
+        vec4 w = scalar_w ? vec4(w_scalar) : weight_vec.values[w_vec_base + idx];
+        output_vec.values[out_base + idx] = (v * inv_rms) * w;
+      }
+    }
+    barrier();
+  }
+#endif
+}

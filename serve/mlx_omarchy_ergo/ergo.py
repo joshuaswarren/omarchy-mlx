@@ -117,7 +117,13 @@ class _SwitchLinearBank(nn.Module):
         if "bias" in src:
             self.bias = _detach_slice(src["bias"], lo, hi)
 
-    def __call__(self, x: mx.array, indices: mx.array, sorted_indices: bool = False) -> mx.array:
+    def __call__(
+        self,
+        x: mx.array,
+        indices: mx.array,
+        sorted_indices: bool = False,
+        lhs_indices: Optional[mx.array] = None,
+    ) -> mx.array:
         if self.is_quantized:
             kwargs = dict(
                 rhs_indices=indices,
@@ -127,16 +133,16 @@ class _SwitchLinearBank(nn.Module):
                 mode=self.mode,
                 sorted_indices=sorted_indices,
             )
+            if lhs_indices is not None:
+                kwargs["lhs_indices"] = lhs_indices
             if self.global_scale is not None:
                 kwargs["global_scale"] = self.global_scale
             out = mx.gather_qmm(x, self.weight, self.scales, self.biases, **kwargs)
         else:
-            out = mx.gather_mm(
-                x,
-                self.weight.swapaxes(-1, -2),
-                rhs_indices=indices,
-                sorted_indices=sorted_indices,
-            )
+            kwargs = dict(rhs_indices=indices, sorted_indices=sorted_indices)
+            if lhs_indices is not None:
+                kwargs["lhs_indices"] = lhs_indices
+            out = mx.gather_mm(x, self.weight.swapaxes(-1, -2), **kwargs)
         if "bias" in self:
             out = out + mx.expand_dims(self["bias"][indices], -2)
         return out
@@ -173,26 +179,34 @@ class _ChunkedSwitchMLP(nn.Module):
         k = indices.shape[-1]
         c = self.chunk_experts
 
-        # Single-token decode fast path: dispatch only hit banks with exact active experts (m=1 -> gather_qmm_sub).
-        if x.size == d and indices.size < 64:
+        # Decode and small-batch speculative-verify fast path: bucket & sort the active slots
+        # on CPU (~2 us for <= 128 slots) and pass lhs_indices directly to each hit bank,
+        # avoiding GPU argsorts and the k-fold activation scatter copy.
+        if indices.size <= 128 and (x.size == d or x.size == (indices.size // k) * d):
             mx.eval(indices)
             flat = indices.reshape(-1).tolist()
+            n_tok = x.size // d
+            multi = n_tok > 1
             buckets: Dict[int, List[tuple]] = {}
             for slot, e in enumerate(flat):
                 b = e // c
                 buckets.setdefault(b, []).append((slot, e - b * c))
-            x_in = x.reshape(1, 1, d)
+            x_in = x.reshape(n_tok, 1, d)
             ys = []
             slots: List[int] = []
             for b, pairs in buckets.items():
+                if multi and len(pairs) > 1:
+                    pairs.sort(key=lambda p: p[1])
                 loc = mx.array([p[1] for p in pairs], dtype=mx.uint32)
-                h = self.activation(self.fc1_banks[b](x_in, loc, sorted_indices=False))
-                ys.append(self.fc2_banks[b](h, loc, sorted_indices=False))
+                lhs_idx = mx.array([p[0] // k for p in pairs], dtype=mx.uint32) if multi else None
+                h = self.activation(self.fc1_banks[b](x_in, loc, sorted_indices=multi, lhs_indices=lhs_idx))
+                ys.append(self.fc2_banks[b](h, loc, sorted_indices=multi))
                 slots.extend(p[0] for p in pairs)
-            if len(ys) == 1:
+            total_slots = len(flat)
+            if len(ys) == 1 and slots == list(range(total_slots)):
                 return ys[0].reshape(*indices.shape, d)
-            cat = mx.concatenate(ys, axis=0)
-            inv = [0] * k
+            cat = ys[0] if len(ys) == 1 else mx.concatenate(ys, axis=0)
+            inv = [0] * total_slots
             for pos, slot in enumerate(slots):
                 inv[slot] = pos
             return mx.take(cat, mx.array(inv, dtype=mx.uint32), axis=0).reshape(*indices.shape, d)
@@ -348,7 +362,7 @@ class Router(nn.Module):
         # The bias only steers the expert choice; the weights use the raw scores.
         choice = scores + self.e_score_correction_bias
         k = self.top_k
-        inds = mx.stop_gradient(mx.argpartition(-choice, kth=k - 1, axis=-1)[..., :k])
+        inds = mx.stop_gradient(mx.argpartition(choice, kth=-k, axis=-1)[..., -k:])
         weights = mx.take_along_axis(scores, inds, axis=-1)
         weights = weights / (weights.sum(axis=-1, keepdims=True) + _ROUTER_NORM_EPS) * self.routed_scaling_factor
         return inds, weights.astype(x.dtype).astype(mx.float32)

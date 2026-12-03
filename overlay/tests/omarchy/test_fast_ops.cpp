@@ -339,6 +339,44 @@ TEST_CASE("native RMSNorm matches host math on f32 rows") {
   require_close(got_bare, want_bare, 1e-5, "rms_norm weightless");
 }
 
+TEST_CASE("vectorized vec4 subgroup f32 RMSNorm matches host math and scalar fallback") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const float eps = 1e-6f;
+  for (auto [rows, cols] : std::vector<std::pair<size_t, size_t>>{
+           {17, 128}, {9, 256}, {5, 2048}, {3, 8192}, {2, 12288}}) {
+    auto x_data = pattern(rows * cols, static_cast<int>(cols + rows));
+    auto w_data = pattern(cols, static_cast<int>(cols + 3));
+    array x(x_data.begin(), Shape{int(rows), int(cols)}, float32);
+    array w(w_data.begin(), Shape{int(cols)}, float32);
+
+    std::vector<double> x_host = widen(x_data);
+    std::vector<double> w_host = widen(w_data);
+    std::vector<double> w_broad(rows * cols);
+    for (size_t r = 0; r < rows; ++r) {
+      for (size_t c = 0; c < cols; ++c) {
+        w_broad[r * cols + c] = w_host[c];
+      }
+    }
+    std::vector<double> zeros(rows * cols, 0.0);
+    std::vector<double> ones(rows * cols, 1.0);
+    auto want = host_norm(x_host, w_broad, zeros, rows, cols, eps, false);
+    auto want_bare = host_norm(x_host, ones, zeros, rows, cols, eps, false);
+
+    auto got = flat(fast::rms_norm(x, w, eps, stream), stream);
+    auto got_bare = flat(fast::rms_norm(x, std::nullopt, eps, stream), stream);
+    require_close(got, want, 1e-5, "rms_norm_f32_vec4 weighted");
+    require_close(got_bare, want_bare, 1e-5, "rms_norm_f32_vec4 weightless");
+
+    setenv("MLX_OMARCHY_NORM_F32_VEC4", "0", 1);
+    auto scalar = flat(fast::rms_norm(x, w, eps, stream), stream);
+    unsetenv("MLX_OMARCHY_NORM_F32_VEC4");
+    require_close(got, widen(scalar), 1e-5, "rms_norm_f32_vec4 vs scalar");
+  }
+}
+
 TEST_CASE("native LayerNorm matches host math on f32 rows") {
   if (!compute_available()) {
     return;
