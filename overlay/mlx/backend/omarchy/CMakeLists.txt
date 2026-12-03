@@ -1237,6 +1237,7 @@ omarchy_shader(depth_attention_scores_sg32_f32 shaders/depth_attention.comp -DUS
 omarchy_shader(depth_attention_mix_f32 shaders/depth_attention.comp -DINKLING_SPLIT_MIX=1)
 omarchy_shader(depth_attention_norm_mix_f32 shaders/depth_attention_norm.comp -DUSE_SPLIT=1)
 omarchy_shader(depth_attention_norm_apply_sg32_bf16 shaders/depth_attention_norm_apply.comp)
+omarchy_shader(depth_attention_norm_fused_split_sg32_bf16 shaders/depth_attention_norm.comp -DUSE_SG32=1 -DUSE_FUSED_SPLIT=1)
 omarchy_shader(inkling_rms_norm_cast_sg32_bf16 shaders/inkling_rms_norm_cast.comp -DUSE_SG32=1)
 omarchy_shader(inkling_moe_router_topk_sg32_f32 shaders/inkling_moe_router_topk.comp -DUSE_SG32=1)
 omarchy_shader(gather_qmm_tile_f16 shaders/gather_qmm_tile.comp -DUSE_FP16=1)

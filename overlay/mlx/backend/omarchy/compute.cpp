@@ -856,6 +856,7 @@
 #include "depth_attention_mix_f32.h"
 #include "depth_attention_norm_mix_f32.h"
 #include "depth_attention_norm_apply_sg32_bf16.h"
+#include "depth_attention_norm_fused_split_sg32_bf16.h"
 #include "inkling_rms_norm_cast_sg32_bf16.h"
 #include "gather_qmm_tile_fp_f16.h"
 #include "gather_qmm_tile_fp_bf16.h"
@@ -3117,6 +3118,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {depth_attention_norm_mix_f32, depth_attention_norm_mix_f32_size};
     case ComputeKernel::DepthAttentionNormApplySg32BF16:
       return {depth_attention_norm_apply_sg32_bf16, depth_attention_norm_apply_sg32_bf16_size};
+    case ComputeKernel::DepthAttentionNormFusedSplitSg32BF16:
+      return {
+          depth_attention_norm_fused_split_sg32_bf16,
+          depth_attention_norm_fused_split_sg32_bf16_size};
     case ComputeKernel::InklingRmsNormCastSg32BF16:
       return {inkling_rms_norm_cast_sg32_bf16, inkling_rms_norm_cast_sg32_bf16_size};
     case ComputeKernel::GatherQmmTileFpF16:
@@ -3840,6 +3845,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::DepthAttentionSg32F32:
     case ComputeKernel::DepthAttentionScoresSg32F32:
     case ComputeKernel::DepthAttentionNormApplySg32BF16:
+    case ComputeKernel::DepthAttentionNormFusedSplitSg32BF16:
     case ComputeKernel::InklingRmsNormCastSg32BF16:
     case ComputeKernel::MatmulVecWideBF16:
     case ComputeKernel::MatmulSplitKF32:

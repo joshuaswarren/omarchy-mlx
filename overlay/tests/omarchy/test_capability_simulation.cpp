@@ -2663,6 +2663,97 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
             << "\n";
 }
 
+// DepthAttentionNorm fused-split select (primitives.cpp eval_gpu): unset
+// MLX_OMARCHY_INKLING_DEPTH_SPLIT routes eligible decode shapes (D > 256,
+// N*Q <= 32) to the one-dispatch fused-split kernel; "split" pins the
+// scores+mix+apply chain; "0" keeps the single-dispatch fused row kernel.
+// The fused-split kernel needs a 32-lane-subgroup-admitting device with the
+// 12.5 KiB s_acc floor and five bindings; an admitted device below those
+// floors runs the chain.
+TEST_CASE("inkling depth_attention_norm fused-split selector routes per the env pins") {
+  if (!compute_available()) {
+    return;
+  }
+  EnvScope fuse_scope("MLX_OMARCHY_INKLING_FUSE");
+  EnvScope depth_scope("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+  unsetenv("MLX_OMARCHY_INKLING_FUSE");
+  unsetenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+  Stream stream = gpu_stream();
+  const auto& c = caps();
+  const bool sg32_admitted =
+      (c.subgroup_size == 32u ||
+       c.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (c.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0 &&
+      c.max_compute_work_group_invocations >= 256u &&
+      c.max_compute_work_group_size[0] >= 256u;
+  const bool fs_ready =
+      sg32_admitted &&
+      omarchy::get_command_encoder(stream)
+              .device()
+              .compute()
+              .binding_limit() >= 5u &&
+      c.max_compute_shared_memory_size >= 12544u;
+  const int64_t fs_id = static_cast<int64_t>(
+      omarchy::ComputeKernel::DepthAttentionNormFusedSplitSg32BF16);
+  const int64_t apply_id = static_cast<int64_t>(
+      omarchy::ComputeKernel::DepthAttentionNormApplySg32BF16);
+  const int64_t row_id =
+      static_cast<int64_t>(omarchy::ComputeKernel::DepthAttentionNormSg32BF16);
+  const int64_t row_f32_id =
+      static_cast<int64_t>(omarchy::ComputeKernel::DepthAttentionNormBF16);
+  const int64_t gate_expected = sg32_admitted ? apply_id : row_f32_id;
+  const int64_t default_expected = fs_ready ? fs_id : gate_expected;
+  const int64_t row_expected = sg32_admitted ? row_id : row_f32_id;
+
+  auto run = [&](const char* sel,
+                 const array& b,
+                 const array& p,
+                 const array& q,
+                 const array& w) {
+    if (sel != nullptr) {
+      setenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT", sel, 1);
+    } else {
+      unsetenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+    }
+    array out = fast::depth_attention_norm(b, p, q, w, 1.0f, 1e-6f, stream);
+    std::string error = evaluation_error(out);
+    unsetenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+    REQUIRE_MESSAGE(error.empty(), error);
+    omarchy::get_command_encoder(stream).synchronize();
+    return omarchy::trace::counters().last_dispatched_kernel.load();
+  };
+
+  // K=6, N=2, Q=1, D=2304: the split gate passes whenever the device floors
+  // do, so the shared-memory axis is the mover between profiles.
+  array b = random::normal(Shape{6, 2, 2304}, float32, std::nullopt, stream);
+  array p = random::normal(Shape{2, 2304}, float32, std::nullopt, stream);
+  array q = random::normal(Shape{1, 2304}, float32, std::nullopt, stream);
+  array w = astype(
+      random::normal(Shape{2304}, float32, std::nullopt, stream),
+      bfloat16,
+      stream);
+  eval({b, p, q, w});
+  omarchy::get_command_encoder(stream).synchronize();
+  CHECK_EQ(run(nullptr, b, p, q, w), default_expected);
+  CHECK_EQ(run("split", b, p, q, w), gate_expected);
+  CHECK_EQ(run("0", b, p, q, w), row_expected);
+  CHECK_EQ(run("bogus", b, p, q, w), default_expected);
+
+  // N*Q > 32 drops the split gate: the row kernel stands under every pin.
+  array b32 = random::normal(Shape{6, 64, 2304}, float32, std::nullopt, stream);
+  array p32 = random::normal(Shape{64, 2304}, float32, std::nullopt, stream);
+  array q32 = random::normal(Shape{1, 2304}, float32, std::nullopt, stream);
+  eval({b32, p32});
+  omarchy::get_command_encoder(stream).synchronize();
+  CHECK_EQ(run(nullptr, b32, p32, q32, w), row_expected);
+  CHECK_EQ(run("split", b32, p32, q32, w), row_expected);
+
+  std::cout << "[capsim depth-attn fused-split] profile=" << g_profile
+            << " smem=" << c.max_compute_shared_memory_size << " -> "
+            << (fs_ready ? "fused-split" : (sg32_admitted ? "chain" : "row"))
+            << "\n";
+}
+
 // BEY-05 (Main 2026-12-02): the G13C lm_head probe cells need env force-on
 // for the ResNormVec4 R2S16/R2S32 routes that the device tables exclude on
 // G13C. The in-body overrides (the D4096_MIDSB pattern) must win over the

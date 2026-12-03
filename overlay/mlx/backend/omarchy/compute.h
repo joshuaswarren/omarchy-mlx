@@ -1935,6 +1935,12 @@ enum class ComputeKernel : uint16_t {
   QmmPrefillCoopmatBF16X32FullNQ8G128,
   QmmPrefillCoopmatM16BF16X32FullNQ8G128,
   QmmPrefillCoopmatBF16X32FullNLdsPadQ8G128,
+  // Fused-split decode variant of the normed depth-attention kernel
+  // (depth_attention_norm.comp -DUSE_SG32=1 -DUSE_FUSED_SPLIT=1): grid
+  // (N*Q), scores m-parallel across the 8 subgroups, then the shipped fused
+  // softmax/weighted-sum/sum-of-squares/bf16 tail with no scratch. Appended
+  // before Count so earlier ComputeKernel ids stay stable.
+  DepthAttentionNormFusedSplitSg32BF16,
   Count,
 };
 

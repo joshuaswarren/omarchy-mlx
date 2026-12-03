@@ -8,6 +8,10 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
 
+#if defined(USE_FUSED_SPLIT) && !defined(USE_SG32)
+#error "USE_FUSED_SPLIT requires USE_SG32"
+#endif
+
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer Blocks { float values[]; } blocks_data;
@@ -144,19 +148,86 @@ void main() {
   }
   return;
 #else
-  uint t = gl_WorkGroupID.x;
-  uint q = gl_WorkGroupID.y;
   uint tid = gl_LocalInvocationID.x;
   uint N = params.count;
   uint Q = params.matrix_m;
   uint D = params.matrix_n;
   uint K = params.matrix_k;
   uint M = K + 1u;
+#if defined(USE_FUSED_SPLIT)
+  // Fused-split decode variant: grid (N*Q). One workgroup per (t, q) row;
+  // the scores phase below runs m-parallel across the 8 subgroups (up to 4
+  // scores each, stride-32 walk over full D) instead of the fused row
+  // kernel's serial chunk loop, and no scratch is written.
+  uint tq = gl_WorkGroupID.x;
+  if (tq >= N * Q) {
+    return;
+  }
+  uint t = tq / Q;
+  uint q = tq % Q;
+#else
+  uint t = gl_WorkGroupID.x;
+  uint q = gl_WorkGroupID.y;
   if (t >= N || q >= Q) return;
+#endif
 
   uint q_base = params.aux_offset + q * D;
   float scale = params.alpha;
   const uint D_CHUNK = 4u;
+#if defined(USE_FUSED_SPLIT)
+  {
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint m0 = sg * 4u;
+    if (m0 < M) {
+      uint chunk = min(4u, M - m0);
+      float a0 = 0.0;
+      float a1 = 0.0;
+      float a2 = 0.0;
+      float a3 = 0.0;
+      uint d = lane;
+      for (; d + (D_CHUNK - 1u) * 32u < D; d += D_CHUNK * 32u) {
+        float qv[D_CHUNK];
+        float s0[D_CHUNK];
+        float s1[D_CHUNK];
+        float s2[D_CHUNK];
+        float s3[D_CHUNK];
+        [[unroll]] for (uint i = 0u; i < D_CHUNK; ++i) {
+          uint di = d + i * 32u;
+          qv[i] = queries_data.values[q_base + di];
+          s0[i] = read_state(m0, K, t, N, D, di);
+          s1[i] = (chunk > 1u) ? read_state(m0 + 1u, K, t, N, D, di) : 0.0;
+          s2[i] = (chunk > 2u) ? read_state(m0 + 2u, K, t, N, D, di) : 0.0;
+          s3[i] = (chunk > 3u) ? read_state(m0 + 3u, K, t, N, D, di) : 0.0;
+        }
+        [[unroll]] for (uint i = 0u; i < D_CHUNK; ++i) {
+          a0 = fma(s0[i], qv[i], a0);
+          if (chunk > 1u) a1 = fma(s1[i], qv[i], a1);
+          if (chunk > 2u) a2 = fma(s2[i], qv[i], a2);
+          if (chunk > 3u) a3 = fma(s3[i], qv[i], a3);
+        }
+      }
+      for (; d < D; d += 32u) {
+        float qv = queries_data.values[q_base + d];
+        a0 = fma(read_state(m0, K, t, N, D, d), qv, a0);
+        if (chunk > 1u) a1 = fma(read_state(m0 + 1u, K, t, N, D, d), qv, a1);
+        if (chunk > 2u) a2 = fma(read_state(m0 + 2u, K, t, N, D, d), qv, a2);
+        if (chunk > 3u) a3 = fma(read_state(m0 + 3u, K, t, N, D, d), qv, a3);
+      }
+      float r0 = subgroupAdd(a0);
+      float r1 = (chunk > 1u) ? subgroupAdd(a1) : 0.0;
+      float r2 = (chunk > 2u) ? subgroupAdd(a2) : 0.0;
+      float r3 = (chunk > 3u) ? subgroupAdd(a3) : 0.0;
+      if (lane == 0u) {
+        s_w[m0] = r0 * scale;
+        if (chunk > 1u) s_w[m0 + 1u] = r1 * scale;
+        if (chunk > 2u) s_w[m0 + 2u] = r2 * scale;
+        if (chunk > 3u) s_w[m0 + 3u] = r3 * scale;
+      }
+    }
+  }
+  barrier();
+#else
   for (uint m0 = 0u; m0 < M; m0 += 4u) {
     uint chunk = min(4u, M - m0);
     float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
@@ -239,6 +310,7 @@ void main() {
   }
 #ifndef USE_SG32
   barrier();
+#endif
 #endif
   if (tid == 0u) {
     float max_v = s_w[0];

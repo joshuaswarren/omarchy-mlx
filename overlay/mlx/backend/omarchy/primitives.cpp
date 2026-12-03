@@ -27552,6 +27552,31 @@ void DepthAttentionNorm::eval_gpu(
     // weighted normalize-apply pass that recomputes the sum of squares in the
     // fused reduction order (bit-identical). The rows cap also bounds the
     // rows x D float32 accumulation scratch.
+    // Fused-split decode: one workgroup per (t, q) row - m-parallel subgroup
+    // scores then the fused softmax/weighted-sum/sum-of-squares/bf16 tail
+    // from s_acc. One dispatch, no scratch, instead of the scores+mix+apply
+    // chain below; the "split" pin keeps the chain for A/B arms. s_acc is
+    // S_ACC_CAP (3072) floats plus the reduce/weight scratch, so gate the
+    // 12.5 KiB floor. "0" still means the single-dispatch fused row kernel.
+    const bool chain_pin =
+        split_env != nullptr && std::strcmp(split_env, "split") == 0;
+    const bool fs_ok = !chain_pin &&
+        omarchy::device(s.device.index).capabilities()
+                .max_compute_shared_memory_size >= 12544u &&
+        inkling_caps_ok(s, 5u, 256u, 12544u);
+    if (fs_ok) {
+      std::array<omarchy::ComputeBinding, 5> fs_bindings{
+          binding(blocks), binding(partial), binding(queries), binding(nw),
+          binding(out)};
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::DepthAttentionNormFusedSplitSg32BF16,
+          fs_bindings,
+          params,
+          checked_u32(N * static_cast<size_t>(Q), tag, out),
+          1u,
+          1u);
+      return;
+    }
     const size_t rows = N * static_cast<size_t>(Q);
     array scores(
         {static_cast<int>(rows * 32u)}, float32, nullptr, {});
