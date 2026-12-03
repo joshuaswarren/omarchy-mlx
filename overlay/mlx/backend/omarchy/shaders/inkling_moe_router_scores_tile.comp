@@ -1,0 +1,142 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Tiled prefill pass 1 for Inkling-2 TopKRouter:
+//   x:      (N, D) bf16    (binding 0, lhs_offset)
+//   weight: (E, D) float32 (binding 1, rhs_offset, E <= 256)
+//   scores: (N, E) float32 (binding 2, output_offset)
+//
+// Computes scores[t, e] = sigmoid(dot(f32(x[t]), weight[e])) using a
+// 32-token x 64-expert x 32-dim shared-memory tile with 128 threads (8x16,
+// 4x4 outputs/thread). Reuses router weights across 32 tokens and x across
+// 64 experts (32x less weight traffic, 64x less activation traffic vs the
+// per-token router kernel).
+// Shared memory: (32 + 64) * 33 * 4 = 12,672 bytes (< 16 KiB).
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer XBuf { uint16_t values[]; } x_data;
+layout(set = 0, binding = 1, std430) readonly buffer WBuf { float values[]; } w_data;
+layout(set = 0, binding = 2, std430) writeonly buffer ScoresBuf { float values[]; } scores_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // x offset
+  uint rhs_offset;   // w offset
+  uint output_offset;// scores offset
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;     // E
+  uint matrix_n;     // D
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+const uint TM = 32u;
+const uint TN = 64u;
+const uint TK = 32u;
+const uint STRIDE = 33u;
+
+shared float s_x[TM * STRIDE];
+shared float s_w[TN * STRIDE];
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint N = params.count;
+  uint E = params.matrix_m;
+  uint D = params.matrix_n;
+
+  uint e0 = gl_WorkGroupID.x * TN;
+  uint t0 = gl_WorkGroupID.y * TM;
+
+  uint ty = tid >> 4u;   // 0..7  (rows t0 + ty + i*8)
+  uint tx = tid & 15u;   // 0..15 (cols e0 + tx + j*16)
+
+  float acc[4][4];
+  [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+      acc[i][j] = 0.0;
+    }
+  }
+
+  for (uint k0 = 0u; k0 < D; k0 += TK) {
+    // Stage 32 x 32 x (bf16 -> f32): 1024 elems / 128 threads = 8/thread.
+    [[unroll]] for (uint p = 0u; p < 8u; ++p) {
+      uint idx = tid + p * 128u;
+      uint lr = idx >> 5u;
+      uint lc = idx & 31u;
+      uint t = t0 + lr;
+      uint d = k0 + lc;
+      s_x[lr * STRIDE + lc] = (t < N && d < D)
+          ? bf16_load(x_data.values[params.lhs_offset + t * D + d])
+          : 0.0;
+    }
+
+    // Stage 64 x 32 weight (f32): 2048 elems / 128 threads = 16/thread.
+    [[unroll]] for (uint p = 0u; p < 16u; ++p) {
+      uint idx = tid + p * 128u;
+      uint lr = idx >> 5u;
+      uint lc = idx & 31u;
+      uint e = e0 + lr;
+      uint d = k0 + lc;
+      s_w[lr * STRIDE + lc] = (e < E && d < D)
+          ? w_data.values[params.rhs_offset + e * D + d]
+          : 0.0;
+    }
+    barrier();
+
+    for (uint k = 0u; k < TK; k += 4u) {
+      [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+        uint kk = k + u;
+        float xv[4];
+        float wv[4];
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+          xv[i] = s_x[(ty + i * 8u) * STRIDE + kk];
+        }
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+          wv[j] = s_w[(tx + j * 16u) * STRIDE + kk];
+        }
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+          [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            acc[i][j] = fma(xv[i], wv[j], acc[i][j]);
+          }
+        }
+      }
+    }
+    barrier();
+  }
+
+  [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+    uint t = t0 + ty + i * 8u;
+    if (t >= N) {
+      continue;
+    }
+    uint o_row = params.output_offset + t * E;
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+      uint e = e0 + tx + j * 16u;
+      if (e < E) {
+        scores_data.values[o_row + e] = 1.0 / (1.0 + exp(-acc[i][j]));
+      }
+    }
+  }
+}

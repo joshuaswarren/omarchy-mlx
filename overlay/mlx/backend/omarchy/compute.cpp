@@ -799,6 +799,7 @@
 #include "inkling_l2_clip_sg32_bf16.h"
 #include "inkling_moe_router_sg32_f32.h"
 #include "inkling_message_gate_post_sg32_f32.h"
+#include "inkling_message_gate_post_tile_f32.h"
 #include "inkling_message_gate_post_norm_sg32_bf16.h"
 #include "inkling_post_attn_conv_norm_sg32_bf16.h"
 #include "inkling_post_mlp_conv_res_sg32_bf16.h"
@@ -813,6 +814,7 @@
 #include "inkling_message_gate_pre_down_tile_bf16.h"
 #include "inkling_message_gate_pre_down_pair_bf16.h"
 #include "inkling_moe_router_scores_sg32_f32.h"
+#include "inkling_moe_router_scores_tile_f32.h"
 #include "inkling_moe_router_topk_f32.h"
 #include "reduce_row_chunk_f32.h"
 #include "reduce_row_chunk_f16.h"
@@ -2932,6 +2934,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {inkling_moe_router_sg32_f32, inkling_moe_router_sg32_f32_size};
     case ComputeKernel::InklingMessageGatePostSg32F32:
       return {inkling_message_gate_post_sg32_f32, inkling_message_gate_post_sg32_f32_size};
+    case ComputeKernel::InklingMessageGatePostTileF32:
+      return {inkling_message_gate_post_tile_f32, inkling_message_gate_post_tile_f32_size};
     case ComputeKernel::InklingMessageGatePostNormSg32BF16:
       return {inkling_message_gate_post_norm_sg32_bf16, inkling_message_gate_post_norm_sg32_bf16_size};
     case ComputeKernel::InklingPostAttnConvNormSg32BF16:
@@ -2966,6 +2970,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
           inkling_message_gate_pre_down_pair_bf16_size};
     case ComputeKernel::InklingMoeRouterScoresSg32F32:
       return {inkling_moe_router_scores_sg32_f32, inkling_moe_router_scores_sg32_f32_size};
+    case ComputeKernel::InklingMoeRouterScoresTileF32:
+      return {inkling_moe_router_scores_tile_f32, inkling_moe_router_scores_tile_f32_size};
     case ComputeKernel::InklingMoeRouterTopKF32:
       return {inkling_moe_router_topk_f32, inkling_moe_router_topk_f32_size};
     case ComputeKernel::ReduceRowChunkF32:
