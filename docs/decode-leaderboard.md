@@ -22,9 +22,9 @@ Qwen3-4B-Instruct-2507-4bit unless the cell says otherwise.
 | 6 | M1 Max 16" | 128.45 | 182.97 | **0.702** | 2B | 2048 | receipts/2026-11-24-gapo-m2max-9b-cells.md (same-site method pair) |
 | 7 | M1 Max 16" | 74.15 | 105.16 | **0.705** | 4B | 512 | receipts/2026-11-24-gapo-m2max-9b-cells.md (same receipt) |
 | 8 | M3 Air (J613) | 27.39 | 37.48 | **0.731** | 4B | 512 | receipts/2026-11-24-m3-j613-j615-parity.md (J613 Linux coopmat-off vs J613 macOS - same board) |
-| 9 | M4 Pro (J616s) | 75.71 | 94.29 | **0.803** | 4B | - | ~/scratch/main/m4-parity-table.md (source: the #537 comment of 2026-11-21; Linux arm is stock mlx-lm 0.31.3 and predates the r4/r5 fixes) |
+| 9 | M4 Pro (J616s) | 75.71 | 94.29 | **0.803** | 4B | - | receipts/2026-11-21-pr537-j616s-parity.md (source: the #537 comment of 2026-11-21; Linux arm is stock mlx-lm 0.31.3 and predates the r4/r5 fixes) |
 | 10 | M1 13" | 21.49 | 23.51 | **0.914** | 4B | 512 | receipts/beat-macos/scoreboard.md;receipts/2026-11-30-g401-abba-decode-medians.md (macOS arm: scoreboard row; Linux arm: 4B base-arm ctx512 median from the G401 3-pair ABBA raw logs (second cite)) |
-| 11 | M1 13" | 47.31 | 49.06 | **0.964** | 2B | 512 | receipts/2026-11-30-w7w-r70-jwm1-2b-card (10-leg ABBA on wheel v0.7.55, macOS-bit-exact) |
+| 11 | M1 13" | 49.905 | 49.062 | **1.017** | 2B | 512 | receipts/2026-12-03-r70-jwm1-2b-refresh.md (R70 refresh on wheel 5fef97a6 (2026-12-03): 49.905-50.030 vs 49.062, the only over-parity row; receipt transcribes the committed r9 cross-Mac leaderboard numbers) |
 | 12 | M5 Max | 16.04 | - | — | 4B | - | receipts/2026-11-28-wb4b3-m5-pstate-remaining-diffs.md (before: 16.2-16.3; macOS 4B pair pending, so unranked) |
 <!-- LEADERBOARD:END -->
 
