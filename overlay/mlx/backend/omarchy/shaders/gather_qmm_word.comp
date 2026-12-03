@@ -154,7 +154,7 @@ void main() {
     uint sb_delta = params.shape[3] - params.shape[2];
     uint max_dr = col_count - 1u;
 
-#if defined(STREAM_BITS) && (STREAM_BITS == 3)
+#if defined(STREAM_BITS) && (STREAM_BITS == 3) && defined(Q3_FAST_PTR)
     uint wp[ROWS_PER_SG];
     uint sp[ROWS_PER_SG];
     uint g_init = lane >> g_shift;
@@ -223,6 +223,66 @@ void main() {
         sp[r] = spr + g_step;
         float sc = LOAD_VALUE(scales.values[spr]);
         float bi = LOAD_VALUE(biases.values[spr + sb_delta]);
+        acc[r] += fma(sc, dot[r], input_sum * bi);
+      }
+    }
+#elif defined(STREAM_BITS) && (STREAM_BITS == 3)
+    // Upfront 1-wave w0/w1/w2 3-bit loop (preserves G13 1-wave memory coalescing).
+    uint b_base0 = params.shape[3] + row0 * groups_per_row;
+    for (uint c = lane; c < chunks_per_row; c += 32u) {
+      uint w_off = w_base0 + c * 3u;
+      uint group = c >> g_shift;
+      uint w0[ROWS_PER_SG];
+      uint w1[ROWS_PER_SG];
+      uint w2[ROWS_PER_SG];
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+        uint rw = w_off + min(r, max_dr) * words_per_row;
+        w0[r] = input_w.values[rw];
+        w1[r] = input_w.values[rw + 1u];
+        w2[r] = input_w.values[rw + 2u];
+      }
+      uint x_quad = x_vec_base + c * 4u;
+      float dot[ROWS_PER_SG];
+      float input_sum = 0.0;
+      {
+        uvec4 xw = input_x.values[x_quad];
+        UNPACK_X8(xw, x0, x1, x2, x3, x4, x5, x6, x7)
+        input_sum += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+        [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+          dot[r] = Q3_OCT_DOT(w0[r], x0, x1, x2, x3, x4, x5, x6, x7);
+        }
+      }
+      {
+        uvec4 xw = input_x.values[x_quad + 1u];
+        UNPACK_X8(xw, x0, x1, x2, x3, x4, x5, x6, x7)
+        input_sum += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+        [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+          uint p = (w0[r] >> 24u) | (w1[r] << 8u);
+          dot[r] += Q3_OCT_DOT(p, x0, x1, x2, x3, x4, x5, x6, x7);
+        }
+      }
+      {
+        uvec4 xw = input_x.values[x_quad + 2u];
+        UNPACK_X8(xw, x0, x1, x2, x3, x4, x5, x6, x7)
+        input_sum += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+        [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+          uint p = (w1[r] >> 16u) | (w2[r] << 16u);
+          dot[r] += Q3_OCT_DOT(p, x0, x1, x2, x3, x4, x5, x6, x7);
+        }
+      }
+      {
+        uvec4 xw = input_x.values[x_quad + 3u];
+        UNPACK_X8(xw, x0, x1, x2, x3, x4, x5, x6, x7)
+        input_sum += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+        [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+          uint p = w2[r] >> 8u;
+          dot[r] += Q3_OCT_DOT(p, x0, x1, x2, x3, x4, x5, x6, x7);
+        }
+      }
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+        uint go = min(r, max_dr) * groups_per_row + group;
+        float sc = LOAD_VALUE(scales.values[s_base0 + go]);
+        float bi = LOAD_VALUE(biases.values[b_base0 + go]);
         acc[r] += fma(sc, dot[r], input_sum * bi);
       }
     }

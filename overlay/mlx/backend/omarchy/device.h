@@ -1653,6 +1653,18 @@ inline bool gather_qmm_tile_fp_default_part(const std::string& device_name) {
   }
   return device_name.find("G17C") != std::string::npos;
 }
+// Streamed-pointer 3-bit gather_qmm_word loop (GatherQmmWordQ3Fast*):
+// measured +10.0%..+12.0% on Apple M5 Max (G17C) vs the upfront w0/w1/w2 loop,
+// and +2.4% slower on Apple M1 (G13G) where 1-wave upfront loading wins.
+// Default on only on Apple G17C so G13 and other parts keep the upfront
+// GatherQmmWordQ3* loop unchanged. MLX_OMARCHY_GATHER_QMM_Q3_FAST=1/0 overrides
+// for tests and bisection. Pure.
+inline bool gather_qmm_q3_fast_default_part(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_Q3_FAST")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G17C") != std::string::npos;
+}
 // Direct 16x16x16 bf16 cooperative-matrix sorted-expert prefill routes
 // (gather_qmm_tile_fp_coopmat16_bf16.comp for nvfp4/mxfp4/mxfp8, default on only
 // on Apple G17C, M5 Max native-32 + fGeMM16x16x16; gather_qmm_tile_affine_coopmat16_bf16.comp

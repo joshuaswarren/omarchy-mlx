@@ -1846,6 +1846,10 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count so earlier ComputeKernel ids stay stable.
   GatherQmmQ4W2R4S8BF16,
   GatherQmmQ4W2R4S8F16,
+  // Streamed-pointer 3-bit gather_qmm_word (G17C default; G13 keeps upfront
+  // GatherQmmWordQ3*). Appended before Count so earlier ids stay stable.
+  GatherQmmWordQ3FastBF16,
+  GatherQmmWordQ3FastF16,
   Count,
 };
 

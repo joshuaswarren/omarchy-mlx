@@ -4583,8 +4583,13 @@ void dispatch_gather_qmm(
       const uint64_t sg_per_batch = (static_cast<uint64_t>(n) + 3u) / 4u;
       const uint64_t total_sgs = static_cast<uint64_t>(index_count) * sg_per_batch;
       const uint32_t word_groups = checked_u32((total_sgs + 3u) / 4u, tag, out);
+      const bool use_q3_fast = word_stream && bits == 3 &&
+          omarchy::gather_qmm_q3_fast_default_part(word_caps.device_name);
       encoder.dispatch_compute(
-          word_stream
+          use_q3_fast
+              ? (out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmWordQ3FastF16
+                                        : omarchy::ComputeKernel::GatherQmmWordQ3FastBF16)
+          : word_stream
               ? (bits == 3 ? (out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmWordQ3F16
                                                      : omarchy::ComputeKernel::GatherQmmWordQ3BF16)
                            : (out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmWordQ5F16
