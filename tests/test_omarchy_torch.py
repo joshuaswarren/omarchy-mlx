@@ -4104,6 +4104,15 @@ class TestHistogramFamily(unittest.TestCase):
             ck(f"cdistb{p}", ATEN_TABLE["_cdist_backward"](
                 m(go), m(x1), m(x2), p, m(d)),
                aten._cdist_backward(go, x1, x2, p, d))
+        # batched cdist: each batch pair must stay independent
+        # (silent-mixing case) — plus the p=inf one-hot and p=0 edges
+        bx1, bx2 = torch.randn(4, 3, 4), torch.randn(4, 5, 4)
+        bgo = torch.randn(4, 3, 5)
+        for p in (1.0, 2.0, float("inf"), 0.0):
+            bd = aten._cdist_forward(bx1, bx2, p, None)
+            ck(f"cdistb_b{p}", ATEN_TABLE["_cdist_backward"](
+                m(bgo), m(bx1), m(bx2), p, m(bd)),
+               aten._cdist_backward(bgo, bx1, bx2, p, bd))
         s4 = torch.randn(4, 3)
         go2 = torch.randn(6)
         for p in (1.0, 2.0):
@@ -4136,6 +4145,13 @@ class TestHistogramFamily(unittest.TestCase):
             ck(f"aff{ac}", ATEN_TABLE["affine_grid_generator"](
                 m(th), [1, 1, 3, 4], ac),
                aten.affine_grid_generator(th, [1, 1, 3, 4], ac), 1e-6)
+        # size-1 spatial axis: aten emits 0.0 for that axis with
+        # align_corners=True and a -1..1 ramp otherwise
+        for size, ac in (([1, 1, 1, 4], True), ([1, 1, 1, 4], False),
+                         ([1, 1, 3, 1], True), ([1, 1, 3, 1], False)):
+            ck(f"aff1_{size[2]}x{size[3]}_{ac}",
+               ATEN_TABLE["affine_grid_generator"](m(th), size, ac),
+               aten.affine_grid_generator(th, size, ac), 1e-6)
 
         w = torch.randn(6, 4)
         idx = torch.tensor([0, 1, 2, 3, 4, 5, 0])
