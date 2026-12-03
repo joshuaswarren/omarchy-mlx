@@ -29,6 +29,9 @@ def run_contract_checks() -> None:
     assert "q_row * params.dims" in p1, "P1 must advance mask by q_row * dims"
     assert "q_row * params.matrix_m + head" in p1, "P1 must stride scratch by q_row * heads"
     assert "q_len >= 1 && q_len <= 8" in prims, "primitives.cpp must admit q_len in [1, 8]"
+    assert "multi-row requires Split-K q8 capabilities" in prims, (
+        "primitives.cpp must fail closed when q_len != 1 misses Split-K"
+    )
     assert "q_len >= 2 && q_len <= 8" in patch, "fast.cpp patch must admit q_len in [2, 8]"
     print("WAVE6D_Q8_SDPA_MULTITOKEN_CONTRACT_OK", flush=True)
 

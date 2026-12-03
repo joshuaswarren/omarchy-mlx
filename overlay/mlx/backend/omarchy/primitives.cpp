@@ -27859,6 +27859,14 @@ void QuantizedSdpaDecode::eval_gpu(
     return;
   }
 
+  // SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128 strictly supports q_len == 1;
+  // fail closed rather than leaving rows 1..q_len-1 uninitialized if a
+  // multi-row call somehow misses the Split-K admission gate above.
+  if (q_len != 1) {
+    omarchy::unsupported(
+        tag + " multi-row requires Split-K q8 capabilities", out);
+  }
+
   std::array<omarchy::ComputeBinding, 10> bindings{
       binding(q),
       binding(kq),
