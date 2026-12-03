@@ -98,7 +98,8 @@ uint16_t bf16_store(float value) {
     defined(QMM_VEC_Q4_WORD) || defined(QMM_VEC_MULTI) || \
     defined(QMM_VEC_BATCH) || defined(QMM_VEC_ROWS) || \
     defined(QMM_VEC_TOKENS) || defined(QMM_VEC_GREEDY) || \
-    defined(QMM_W2) || (defined(ROWS_PER_SLOT) && ROWS_PER_SLOT != 1)
+    (defined(QMM_W2) && !defined(QMM_VEC_Q2_WORD)) || \
+    (defined(ROWS_PER_SLOT) && ROWS_PER_SLOT != 1)
 #error "QMM_VEC_Q2_WORD/QMM_VEC_Q3_WORD build the affine subgroup word column"
 #endif
 #endif
@@ -568,7 +569,8 @@ layout(set = 0, binding = 7, std430) writeonly buffer Output0 {
 } output0;
 #else
 layout(set = 0, binding = 1, std430) readonly buffer InputW {
-#if defined(QMM_VEC_Q4_WORD) && \
+#if (defined(QMM_VEC_Q4_WORD) || defined(QMM_VEC_FP_WORD) || \
+     defined(QMM_VEC_Q2_WORD)) && \
     (!defined(QMM_VEC_GREEDY) || defined(QMM_VEC_GREEDY_WORD))
   WVEC_T values[];
 #else
@@ -5109,7 +5111,7 @@ void main() {
           uint byte_addr =
               w_row * 4u + k * n_bytes_per_row + col_byte;
           uint packed_byte = byte_at(
-              input_w.values[byte_addr >> 2u], byte_addr & 3u);
+              WLOAD(input_w, byte_addr >> 2u), byte_addr & 3u);
           uint code = (bits == 8u)
               ? packed_byte
               : ((nibble == 0u) ? (packed_byte & 0xFu)
@@ -5138,11 +5140,20 @@ void main() {
         // scalar path's two roundings); only the per-lane accumulation
         // order changes - the shipped fp subgroup kernels carry the
         // same convention.
+        // QMM_W2 builds view the row as uvec2: a word pair rides one
+        // load when the column base is even (rhs_offset parity is not
+        // host-gated); odd bases keep per-word WLOADs, still correct
+        // under the uvec2 view.
+        const bool w_pair = (w_base & 1u) == 0u;
         for (uint wp = lane_in_slot; wp < params.matrix_k / 16u;
              wp += LANES) {
-          uint w0 = w_base + wp * 2u;
-          uint word_lo = input_w.values[w0];
-          uint word_hi = input_w.values[w0 + 1u];
+          uint word_lo, word_hi;
+          if (w_pair) {
+            WLOAD_PAIR(input_w, w_base + wp * 2u, word_lo, word_hi)
+          } else {
+            word_lo = WLOAD(input_w, w_base + wp * 2u);
+            word_hi = WLOAD(input_w, w_base + wp * 2u + 1u);
+          }
           uint scale_addr =
               p_base + column * groups_per_row + (wp >> 1u);
           float scale = e8m0_decode(byte_at(
@@ -5232,10 +5243,18 @@ void main() {
       uint bias_base =
           params.aux_size + b * param_batch + column * groups_per_row;
       uint x_row = params.lhs_offset + b * params.matrix_k;
+      // QMM_W2: one uvec2 load per step on an even column base (see the
+      // fp word loop); odd bases keep per-word reads.
+      const bool w_pair = (w_base & 1u) == 0u;
       for (uint wp = lane_in_slot; wp < params.matrix_k / 32u;
            wp += LANES) {
-        uint lo = WLOAD(input_w, w_base + wp * 2u);
-        uint hi = WLOAD(input_w, w_base + wp * 2u + 1u);
+        uint lo, hi;
+        if (w_pair) {
+          WLOAD_PAIR(input_w, w_base + wp * 2u, lo, hi)
+        } else {
+          lo = WLOAD(input_w, w_base + wp * 2u);
+          hi = WLOAD(input_w, w_base + wp * 2u + 1u);
+        }
         {
           precise float dot = 0.0;
           precise float input_sum = 0.0;
