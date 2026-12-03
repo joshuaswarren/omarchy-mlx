@@ -214,15 +214,55 @@ void main() {
       s_base[r] = row_id * groups_per_row;
     }
 
-    for (uint h = lane; h < half_groups; h += 32u) {
-      uvec4 xa = input_x.values[x_vec_base + h * 2u];
-      uvec4 xb = input_x.values[x_vec_base + h * 2u + 1u];
-      uint g = is_nvfp4 ? h : (h >> 1u);
-      [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
-        uvec2 ww = input_w.values[w_base[r] + h];
-        float scale = load_scale_lut(s_word_offset, s_base[r], g);
-        float d = dot16_f32(xa, xb, ww);
-        acc[r] = fma(scale, d * 16384.0, acc[r]);
+    if ((params.flags & 8u) != 0u) {
+      // flags bit 3 (value 8): two h-groups in flight per iteration — each
+      // lane issues the h and h+32 weight/x loads together, doubling
+      // memory-level parallelism in the K stream. Per-lane accumulation order
+      // is unchanged (ascending h), so subgroupAdd partials are bit-identical
+      // to the single-stream loop.
+      for (uint h = lane; h < half_groups; h += 64u) {
+        uint h1 = h + 32u;
+        bool has1 = h1 < half_groups;
+        uvec4 xa0 = input_x.values[x_vec_base + h * 2u];
+        uvec4 xb0 = input_x.values[x_vec_base + h * 2u + 1u];
+        uvec4 xa1 = has1 ? input_x.values[x_vec_base + h1 * 2u]
+                         : uvec4(0u);
+        uvec4 xb1 = has1 ? input_x.values[x_vec_base + h1 * 2u + 1u]
+                         : uvec4(0u);
+        uint g0 = is_nvfp4 ? h : (h >> 1u);
+        uint g1 = is_nvfp4 ? h1 : (h1 >> 1u);
+        uvec2 ww0[ROWS_PER_SG];
+        uvec2 ww1[ROWS_PER_SG];
+        float sc0[ROWS_PER_SG];
+        float sc1[ROWS_PER_SG];
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+          ww0[r] = input_w.values[w_base[r] + h];
+          sc0[r] = load_scale_lut(s_word_offset, s_base[r], g0);
+          ww1[r] = has1 ? input_w.values[w_base[r] + h1] : uvec2(0u);
+          sc1[r] = has1 ? load_scale_lut(s_word_offset, s_base[r], g1) : 0.0;
+        }
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+          acc[r] =
+              fma(sc0[r], dot16_f32(xa0, xb0, ww0[r]) * 16384.0, acc[r]);
+        }
+        if (has1) {
+          [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+            acc[r] =
+                fma(sc1[r], dot16_f32(xa1, xb1, ww1[r]) * 16384.0, acc[r]);
+          }
+        }
+      }
+    } else {
+      for (uint h = lane; h < half_groups; h += 32u) {
+        uvec4 xa = input_x.values[x_vec_base + h * 2u];
+        uvec4 xb = input_x.values[x_vec_base + h * 2u + 1u];
+        uint g = is_nvfp4 ? h : (h >> 1u);
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+          uvec2 ww = input_w.values[w_base[r] + h];
+          float scale = load_scale_lut(s_word_offset, s_base[r], g);
+          float d = dot16_f32(xa, xb, ww);
+          acc[r] = fma(scale, d * 16384.0, acc[r]);
+        }
       }
     }
   }

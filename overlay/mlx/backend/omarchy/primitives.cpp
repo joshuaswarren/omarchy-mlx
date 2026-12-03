@@ -4507,6 +4507,17 @@ void dispatch_gather_qmm(
           fp_hw.max_compute_shared_memory_size >=
               kGatherQmmFp4LutSharedBytes);
     }
+    // flags bit 3 (value 8): the K loop issues two h-groups of weight/x loads
+    // per iteration instead of one, doubling memory-level parallelism. Pure
+    // load/ALU restructure — no extra shared memory — so it is safe on any
+    // device that already runs the LUT variant. Only GatherQmmFp4WordBF16
+    // consumes the bit.
+    const char* gqmm_unroll_env =
+        omarchy::env_str("MLX_OMARCHY_GATHER_QMM_UNROLL2");
+    if (use_fp4_lut &&
+        (gqmm_unroll_env == nullptr || gqmm_unroll_env[0] != '0')) {
+      params.flags |= 8u;
+    }
     const omarchy::ComputeKernel fp_word_kernel =
         out.dtype() == float32   ? omarchy::ComputeKernel::GatherQmmFpWordF32
         : out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmFpWordF16
