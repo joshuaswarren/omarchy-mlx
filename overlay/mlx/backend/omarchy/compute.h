@@ -1837,6 +1837,10 @@ enum class ComputeKernel : uint16_t {
   // ragged q_len/k_len, 25 KiB shmem). Appended before Count so earlier
   // ComputeKernel ids stay stable.
   SdpaCausalFlashCoopmat16NaxBF16Hd256,
+  // Multi-row word-per-lane 4-bit group-64 float16 gathered affine matvec
+  // (shaders/gather_qmm_word.comp -DUSE_FP16=1). Appended before Count so
+  // earlier ComputeKernel ids stay stable.
+  GatherQmmWordF16,
   Count,
 };
 

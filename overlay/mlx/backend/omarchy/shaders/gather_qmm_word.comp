@@ -1,39 +1,29 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// Word-per-lane gathered affine quantized matvec (decode shape m == 1,
-// bf16, 4-bit, group 64, transposed weights), arrays bound in place.
+// Multi-row word-per-lane gathered affine quantized matvec (decode shape m == 1,
+// transposed weights), arrays bound in place.
 //
-// gather_qmm_sub.comp gives a workgroup one output element and a lane one
-// weight element per step: four loads (weight word, scale, bias, x) per
-// weight. This kernel is built like qmm_vec.comp's QMM_VEC_Q4_WORD: a
-// 32-lane slot owns one output element, lane l owns word l, l + 32, ... of
-// the K row (eight weights, one uvec4 x load, one scale, one bias), the
-// word's dot and x-sum follow the dense kernel's Q4_WORD chain, the slot
-// reduces with subgroupAdd. The expert comes from the rhs index array, the
-// x row from the lhs index array. Like the dense kernel, a lane owns two
-// consecutive words per 512-wide block when K % 512 == 0 and N % 8 == 0
-// (the qmv_fast tile) and one word otherwise, so the result equals
-// quantized_matmul on the selected expert's slice bit for bit at every K.
+// Each 32-lane subgroup owns ROWS_PER_SG (4) consecutive output columns of one
+// (batch, expert) pair, loading and unpacking x and computing the affine
+// input_sum ONCE per subgroup step and sharing them across all ROWS_PER_SG rows
+// while issuing all row weight loads in parallel for memory-level parallelism.
+//
+// - Default (4-bit, group 64): runs the dense qmv_fast per-word arithmetic for
+//   each row (two consecutive words per 512-wide block when K % 512 == 0 and
+//   N % 8 == 0, one word otherwise), so every output equals quantized_matmul
+//   on the selected expert's slice bit for bit at every K. -DUSE_FP16 selects
+//   f16 x, scales, biases and output.
+// - -DBITS2: 2-bit (bf16, group 64 or 128). 16 codes per word; x and input_sum
+//   shared across all ROWS_PER_SG rows, gated against fp64.
+// - -DSTREAM_BITS=3 or 5: bit-stream forms (group 32/64/128, K % 32 == 0,
+//   bf16 or -DUSE_FP16 f16). For 3-bit, each 32-code chunk (3 words = 4 octs
+//   of 24 bits) is explicitly unrolled with shift-free IEEE-754 mantissa decode
+//   (zero dynamic array indexing, zero branches), sharing x and input_sum across
+//   all ROWS_PER_SG rows. Gated against fp64.
 //
 // Bindings: 0 x (uvec4 view, 16-byte aligned rows), 1 scales, 2 weights,
-// 3 output, 4 biases, 5 lhs indices, 6 rhs indices. Word/element offsets of
-// each array ride in push-constant fields: shape[2] / shape[3] the scales /
-// biases element offsets, in_strides[0] / out_strides[0] the lhs / rhs
-// index word offsets, lhs_offset the x element offset (multiple of 8),
-// rhs_offset the weight word offset.
-//
-// -DBITS2: the 2-bit form (bf16, group 64 or 128, transposed). A word holds 16 codes
-// (two uvec4 of x), a lane owns word l, l + 32, ...; per word dot = sum x_j q_j and
-// the x-sum are formed in f32 and the group's contribution is scale * dot + bias * sum.
-// There is no dense 2-bit qmv to match bit for bit, so this form is gated against fp64.
-//
-// -DSTREAM_BITS=3 or 5: the bit-stream forms (transposed, group 32/64/128, K % 32 == 0).
-// Codes are a little-endian bit stream along the row, so a lane owns 32-code chunks
-// c = l, l + 32, ...: STREAM_BITS whole words, four uvec4 of x, one scale and one bias.
-// STREAM_BITS is a compile-time constant so every code's word and shift fold away.
-// Same dot / x-sum epilogue as BITS2, gated against fp64. -DUSE_FP16 reads and writes
-// f16 x, scales, biases and output instead of bf16.
+// 3 output, 4 biases, 5 lhs indices, 6 rhs indices.
 
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
@@ -47,13 +37,30 @@
 #define STORAGE_TYPE float16_t
 #define LOAD_VALUE(x) float(x)
 #define STORE_VALUE(f) float16_t(f)
-#define X_PAIR(u) unpackHalf2x16(u)
+#define UNPACK_X8(xw, x0, x1, x2, x3, x4, x5, x6, x7) \
+  vec2 _p0 = unpackHalf2x16((xw).x); \
+  vec2 _p1 = unpackHalf2x16((xw).y); \
+  vec2 _p2 = unpackHalf2x16((xw).z); \
+  vec2 _p3 = unpackHalf2x16((xw).w); \
+  float x0 = _p0.x; float x1 = _p0.y; \
+  float x2 = _p1.x; float x3 = _p1.y; \
+  float x4 = _p2.x; float x5 = _p2.y; \
+  float x6 = _p3.x; float x7 = _p3.y;
 #else
 #define STORAGE_TYPE uint16_t
 #define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
 #define STORE_VALUE(f) bf16_store(f)
-#define X_PAIR(u) vec2(uintBitsToFloat(((u) & 0xFFFFu) << 16u), uintBitsToFloat((u) & 0xFFFF0000u))
+#define UNPACK_X8(xw, x0, x1, x2, x3, x4, x5, x6, x7) \
+  float x0 = uintBitsToFloat(((xw).x & 0xFFFFu) << 16u); \
+  float x1 = uintBitsToFloat((xw).x & 0xFFFF0000u); \
+  float x2 = uintBitsToFloat(((xw).y & 0xFFFFu) << 16u); \
+  float x3 = uintBitsToFloat((xw).y & 0xFFFF0000u); \
+  float x4 = uintBitsToFloat(((xw).z & 0xFFFFu) << 16u); \
+  float x5 = uintBitsToFloat((xw).z & 0xFFFF0000u); \
+  float x6 = uintBitsToFloat(((xw).w & 0xFFFFu) << 16u); \
+  float x7 = uintBitsToFloat((xw).w & 0xFFFF0000u);
 #endif
+
 uint16_t bf16_store(float value) {
   uint bits = floatBitsToUint(value);
   if (isnan(value)) {
@@ -62,7 +69,10 @@ uint16_t bf16_store(float value) {
   return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
 
-const uint SLOTS = 4u;
+#ifndef ROWS_PER_SG
+#define ROWS_PER_SG 4u
+#endif
+const uint SUBGROUPS = 4u;
 layout(local_size_x = 128) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer InputX {
@@ -111,46 +121,43 @@ layout(push_constant) uniform Params {
   uint out_strides[4];
 } params;
 
-// bf16 x quad: two words of the uvec4 carry four halves, low first; the
-// left shift by 16 is exact (qmm_vec.comp Q4_QUAD_LOAD).
-#define Q4_QUAD_LOAD(lo, hi) \
-  float x0 = uintBitsToFloat(((lo) & 0xFFFFu) << 16u); \
-  float x1 = uintBitsToFloat((lo) & 0xFFFF0000u); \
-  float x2 = uintBitsToFloat(((hi) & 0xFFFFu) << 16u); \
-  float x3 = uintBitsToFloat((hi) & 0xFFFF0000u); \
-  input_sum += ((x0 + x1) + x2) + x3;
-// Exact float(n) for a nibble n in [0, 15] (qmm_vec.comp Q4_NIB).
+// Exact float(n) for a 4-bit nibble n in [0, 15] (qmm_vec.comp Q4_NIB).
 #define Q4_NIB(p, shift) \
   (uintBitsToFloat((((p) >> (shift)) & 0xfu) | 0x4B000000u) - 8388608.0)
-#define Q4_QUAD(packed, a, b) { \
-  Q4_QUAD_LOAD(a, b) \
-  uint p = (packed); \
-  dot += fma(x3, Q4_NIB(p, 12u), \
-      fma(x2, Q4_NIB(p, 8u), \
-          fma(x1, Q4_NIB(p, 4u), \
-              x0 * Q4_NIB(p, 0u)))); \
-}
-// One packed weight word and its eight x values: the dense kernel's Q4_WORD.
-#define Q4_WORD_AT(widx) { \
-  uint word_value = input_w.values[w_base + (widx)]; \
-  uvec4 x_words = input_x.values[(x_row + (widx) * 8u) / 8u]; \
-  Q4_QUAD(word_value, x_words.x, x_words.y) \
-  Q4_QUAD(word_value >> 16u, x_words.z, x_words.w) \
-}
-// Block epilogue (every word of a lane's block sits in one group).
-#define Q4_BLOCK_FINISH(widx) { \
-  uint group = (widx) / 8u; \
-  float scale = LOAD_VALUE(scales.values[s_base + group]); \
-  float bias = LOAD_VALUE(biases.values[b_base + group]); \
-  precise float bias_term = input_sum * bias; \
-  accumulator += fma(scale, dot, bias_term); \
-}
+
+// Exact float(q) for a 3-bit field at bit offset s in {0, 3, 6, 9, 12, 15, 18}
+// (all 3 bits fit inside IEEE-754 mantissa bits 0..22 -> zero shift!).
+#define Q3_F(p, s) \
+  (uintBitsToFloat(((p) & (7u << (s))) | ((150u - (s)) << 23u)) - \
+   uintBitsToFloat((150u - (s)) << 23u))
+#define Q3_F7(p) \
+  (uintBitsToFloat((((p) >> 21u) & 7u) | 0x4B000000u) - 8388608.0)
+
+// Exact float(q) for a 2-bit field at bit offset s in {0, 2, ..., 14}.
+#define Q2_F(p, s) \
+  (uintBitsToFloat(((p) & (3u << (s))) | ((150u - (s)) << 23u)) - \
+   uintBitsToFloat((150u - (s)) << 23u))
+
+// 4-way ILP dot product of one 24-bit Q3 oct against hoisted x0..x7.
+#define Q3_OCT_DOT(p, x0, x1, x2, x3, x4, x5, x6, x7) \
+  ((fma((x1), Q3_F((p), 3u),  (x0) * Q3_F((p), 0u)) + \
+    fma((x3), Q3_F((p), 9u),  (x2) * Q3_F((p), 6u))) + \
+   (fma((x5), Q3_F((p), 15u), (x4) * Q3_F((p), 12u)) + \
+    fma((x7), Q3_F7((p)),     (x6) * Q3_F((p), 18u))))
+
+// Bit-exact dense Q4_QUAD dot of one 16-bit nibble quad against hoisted x0..x3.
+#define Q4_QUAD_DOT(p, x0, x1, x2, x3) \
+  fma((x3), Q4_NIB((p), 12u), \
+      fma((x2), Q4_NIB((p), 8u), \
+          fma((x1), Q4_NIB((p), 4u), \
+              (x0) * Q4_NIB((p), 0u))))
 
 void main() {
-  uint slot = gl_LocalInvocationID.x / 32u;
-  uint lane = gl_LocalInvocationID.x % 32u;
+  uint sg_in_wg = gl_LocalInvocationID.x >> 5u;
+  uint lane = gl_LocalInvocationID.x & 31u;
   uint k = params.matrix_k;
   uint n = params.matrix_n;
+  uint index_count = params.shape[0];
 #if defined(STREAM_BITS)
   uint chunks_per_row = k / 32u;
   uint words_per_row = chunks_per_row * uint(STREAM_BITS);
@@ -164,106 +171,265 @@ void main() {
   uint words_per_row = k / 8u;
   uint groups_per_row = k / 64u;
 #endif
-  uint group_index = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
-  uint index = group_index * SLOTS + slot;
-  // Slots past the output count still join the subgroup reduction.
-  bool live = index < params.count;
-  precise float accumulator = 0.0;
+  uint sg_per_batch = (n + ROWS_PER_SG - 1u) / ROWS_PER_SG;
+  uint total_sgs = index_count * sg_per_batch;
+  uint wg_idx = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
+  uint sg_idx = wg_idx * SUBGROUPS + sg_in_wg;
+  bool live = sg_idx < total_sgs;
+
+  precise float acc[ROWS_PER_SG];
+  [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+    acc[r] = 0.0;
+  }
+
+  uint batch = 0u;
+  uint col0 = 0u;
+  uint col_count = 0u;
+
   if (live) {
-    uint batch = index / n;
-    uint column = index - batch * n;
+    batch = sg_idx / sg_per_batch;
+    col0 = (sg_idx - batch * sg_per_batch) * ROWS_PER_SG;
+    col_count = min(ROWS_PER_SG, n - col0);
     uint lhs = lhs_index.values[params.in_strides[0] + batch];
     uint rhs = rhs_index.values[params.out_strides[0] + batch];
-    uint x_row = params.lhs_offset + lhs * k;
-    uint w_base = params.rhs_offset + (rhs * n + column) * words_per_row;
-    uint s_base = params.shape[2] + (rhs * n + column) * groups_per_row;
-    uint b_base = params.shape[3] + (rhs * n + column) * groups_per_row;
-#if defined(STREAM_BITS)
+    uint x_vec_base = (params.lhs_offset + lhs * k) >> 3u;
+
+    uint w_base[ROWS_PER_SG];
+    uint s_base[ROWS_PER_SG];
+    uint b_base[ROWS_PER_SG];
+    [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+      uint c_r = col0 + min(r, col_count - 1u);
+      uint row_id = rhs * n + c_r;
+      w_base[r] = params.rhs_offset + row_id * words_per_row;
+      s_base[r] = params.shape[2] + row_id * groups_per_row;
+      b_base[r] = params.shape[3] + row_id * groups_per_row;
+    }
+
+#if defined(STREAM_BITS) && (STREAM_BITS == 3)
     for (uint c = lane; c < chunks_per_row; c += 32u) {
-      uint wv[STREAM_BITS];
-      [[unroll]] for (uint i = 0u; i < uint(STREAM_BITS); ++i) {
-        wv[i] = input_w.values[w_base + c * uint(STREAM_BITS) + i];
+      uint w_off = c * 3u;
+      uint group = c / chunks_per_group;
+      // Pre-issue all ROWS_PER_SG weight triples + scales + biases for DRAM MLP.
+      uint w0[ROWS_PER_SG];
+      uint w1[ROWS_PER_SG];
+      uint w2[ROWS_PER_SG];
+      float sc[ROWS_PER_SG];
+      float bi[ROWS_PER_SG];
+      [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+        w0[r] = input_w.values[w_base[r] + w_off];
+        w1[r] = input_w.values[w_base[r] + w_off + 1u];
+        w2[r] = input_w.values[w_base[r] + w_off + 2u];
+        sc[r] = LOAD_VALUE(scales.values[s_base[r] + group]);
+        bi[r] = LOAD_VALUE(biases.values[b_base[r] + group]);
       }
-      uint x_quad = (x_row + c * 32u) / 8u;
-      float dot = 0.0;
+
+      uint x_quad = x_vec_base + c * 4u;
+      float dot[ROWS_PER_SG];
+      float input_sum = 0.0;
+
+      // Oct 0 (elements 0..7): bits 0..23 of w0
+      {
+        uvec4 xw = input_x.values[x_quad];
+        UNPACK_X8(xw, x0, x1, x2, x3, x4, x5, x6, x7)
+        input_sum += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+          uint p = w0[r];
+          dot[r] = Q3_OCT_DOT(p, x0, x1, x2, x3, x4, x5, x6, x7);
+        }
+      }
+      // Oct 1 (elements 8..15): bits 24..31 of w0 | bits 0..15 of w1
+      {
+        uvec4 xw = input_x.values[x_quad + 1u];
+        UNPACK_X8(xw, x0, x1, x2, x3, x4, x5, x6, x7)
+        input_sum += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+          uint p = (w0[r] >> 24u) | (w1[r] << 8u);
+          dot[r] += Q3_OCT_DOT(p, x0, x1, x2, x3, x4, x5, x6, x7);
+        }
+      }
+      // Oct 2 (elements 16..23): bits 16..31 of w1 | bits 0..7 of w2
+      {
+        uvec4 xw = input_x.values[x_quad + 2u];
+        UNPACK_X8(xw, x0, x1, x2, x3, x4, x5, x6, x7)
+        input_sum += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+          uint p = (w1[r] >> 16u) | (w2[r] << 16u);
+          dot[r] += Q3_OCT_DOT(p, x0, x1, x2, x3, x4, x5, x6, x7);
+        }
+      }
+      // Oct 3 (elements 24..31): bits 8..31 of w2
+      {
+        uvec4 xw = input_x.values[x_quad + 3u];
+        UNPACK_X8(xw, x0, x1, x2, x3, x4, x5, x6, x7)
+        input_sum += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+          uint p = w2[r] >> 8u;
+          dot[r] += Q3_OCT_DOT(p, x0, x1, x2, x3, x4, x5, x6, x7);
+        }
+      }
+
+      [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+        acc[r] += fma(sc[r], dot[r], input_sum * bi[r]);
+      }
+    }
+#elif defined(STREAM_BITS)
+    // General bit-stream path (e.g. STREAM_BITS == 5), sharing x + input_sum across ROWS_PER_SG rows.
+    for (uint c = lane; c < chunks_per_row; c += 32u) {
+      uint w_off = c * uint(STREAM_BITS);
+      uint group = c / chunks_per_group;
+      uint wv[ROWS_PER_SG][STREAM_BITS];
+      float sc[ROWS_PER_SG];
+      float bi[ROWS_PER_SG];
+      float dot[ROWS_PER_SG];
+      [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+        [[unroll]] for (uint i = 0u; i < uint(STREAM_BITS); ++i) {
+          wv[r][i] = input_w.values[w_base[r] + w_off + i];
+        }
+        sc[r] = LOAD_VALUE(scales.values[s_base[r] + group]);
+        bi[r] = LOAD_VALUE(biases.values[b_base[r] + group]);
+        dot[r] = 0.0;
+      }
+      uint x_quad = x_vec_base + c * 4u;
       float input_sum = 0.0;
       [[unroll]] for (uint v = 0u; v < 4u; ++v) {
         uvec4 xw = input_x.values[x_quad + v];
-        [[unroll]] for (uint h = 0u; h < 4u; ++h) {
-          vec2 xp = X_PAIR(xw[h]);
-          [[unroll]] for (uint e = 0u; e < 2u; ++e) {
-            uint bit = (v * 8u + h * 2u + e) * uint(STREAM_BITS);
+        UNPACK_X8(xw, x0, x1, x2, x3, x4, x5, x6, x7)
+        float xv[8] = float[8](x0, x1, x2, x3, x4, x5, x6, x7);
+        input_sum += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+          [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            uint bit = (v * 8u + j) * uint(STREAM_BITS);
             uint wi = bit >> 5u;
             uint sh = bit & 31u;
-            uint q = wv[wi] >> sh;
+            uint q = wv[r][wi] >> sh;
             if (sh + uint(STREAM_BITS) > 32u) {
-              q |= wv[wi + 1u] << (32u - sh);
+              q |= wv[r][wi + 1u] << (32u - sh);
             }
-            float xe = xp[e];
-            dot = fma(xe, float(q & ((1u << uint(STREAM_BITS)) - 1u)), dot);
-            input_sum += xe;
+            dot[r] = fma(xv[j], float(q & ((1u << uint(STREAM_BITS)) - 1u)), dot[r]);
           }
         }
       }
-      uint group = c / chunks_per_group;
-      float scale = LOAD_VALUE(scales.values[s_base + group]);
-      float bias = LOAD_VALUE(biases.values[b_base + group]);
-      accumulator += fma(scale, dot, input_sum * bias);
+      [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+        acc[r] += fma(sc[r], dot[r], input_sum * bi[r]);
+      }
     }
 #elif defined(BITS2)
     for (uint w = lane; w < words_per_row; w += 32u) {
-      uint word_value = input_w.values[w_base + w];
-      uvec4 xa = input_x.values[(x_row + w * 16u) / 8u];
-      uvec4 xb = input_x.values[(x_row + w * 16u) / 8u + 1u];
-      float xv[16];
-      xv[0] = uintBitsToFloat((xa.x & 0xFFFFu) << 16u);
-      xv[1] = uintBitsToFloat(xa.x & 0xFFFF0000u);
-      xv[2] = uintBitsToFloat((xa.y & 0xFFFFu) << 16u);
-      xv[3] = uintBitsToFloat(xa.y & 0xFFFF0000u);
-      xv[4] = uintBitsToFloat((xa.z & 0xFFFFu) << 16u);
-      xv[5] = uintBitsToFloat(xa.z & 0xFFFF0000u);
-      xv[6] = uintBitsToFloat((xa.w & 0xFFFFu) << 16u);
-      xv[7] = uintBitsToFloat(xa.w & 0xFFFF0000u);
-      xv[8] = uintBitsToFloat((xb.x & 0xFFFFu) << 16u);
-      xv[9] = uintBitsToFloat(xb.x & 0xFFFF0000u);
-      xv[10] = uintBitsToFloat((xb.y & 0xFFFFu) << 16u);
-      xv[11] = uintBitsToFloat(xb.y & 0xFFFF0000u);
-      xv[12] = uintBitsToFloat((xb.z & 0xFFFFu) << 16u);
-      xv[13] = uintBitsToFloat(xb.z & 0xFFFF0000u);
-      xv[14] = uintBitsToFloat((xb.w & 0xFFFFu) << 16u);
-      xv[15] = uintBitsToFloat(xb.w & 0xFFFF0000u);
-      float dot = 0.0;
-      float input_sum = 0.0;
-      [[unroll]] for (uint j = 0u; j < 16u; ++j) {
-        dot = fma(xv[j], float((word_value >> (2u * j)) & 3u), dot);
-        input_sum += xv[j];
-      }
       uint group = w / words_per_group;
-      float scale = LOAD_VALUE(scales.values[s_base + group]);
-      float bias = LOAD_VALUE(biases.values[b_base + group]);
-      accumulator += fma(scale, dot, input_sum * bias);
+      uint wv[ROWS_PER_SG];
+      float sc[ROWS_PER_SG];
+      float bi[ROWS_PER_SG];
+      [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+        wv[r] = input_w.values[w_base[r] + w];
+        sc[r] = LOAD_VALUE(scales.values[s_base[r] + group]);
+        bi[r] = LOAD_VALUE(biases.values[b_base[r] + group]);
+      }
+      uint x_quad = x_vec_base + w * 2u;
+      uvec4 xa = input_x.values[x_quad];
+      uvec4 xb = input_x.values[x_quad + 1u];
+      float input_sum = 0.0;
+      float dot[ROWS_PER_SG];
+      {
+        UNPACK_X8(xa, x0, x1, x2, x3, x4, x5, x6, x7)
+        input_sum += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+          uint lo = wv[r] & 0xFFFFu;
+          dot[r] = ((fma(x1, Q2_F(lo, 2u), x0 * Q2_F(lo, 0u)) +
+                     fma(x3, Q2_F(lo, 6u), x2 * Q2_F(lo, 4u))) +
+                    (fma(x5, Q2_F(lo, 10u), x4 * Q2_F(lo, 8u)) +
+                     fma(x7, Q2_F(lo, 14u), x6 * Q2_F(lo, 12u))));
+        }
+      }
+      {
+        UNPACK_X8(xb, x0, x1, x2, x3, x4, x5, x6, x7)
+        input_sum += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+          uint hi = wv[r] >> 16u;
+          dot[r] += ((fma(x1, Q2_F(hi, 2u), x0 * Q2_F(hi, 0u)) +
+                      fma(x3, Q2_F(hi, 6u), x2 * Q2_F(hi, 4u))) +
+                     (fma(x5, Q2_F(hi, 10u), x4 * Q2_F(hi, 8u)) +
+                      fma(x7, Q2_F(hi, 14u), x6 * Q2_F(hi, 12u))));
+        }
+      }
+      [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+        acc[r] += fma(sc[r], dot[r], input_sum * bi[r]);
+      }
     }
 #else
     if (k % 512u == 0u && n % 8u == 0u) {
       for (uint w = lane * 2u; w < words_per_row; w += 64u) {
-        precise float dot = 0.0;
+        uint group = w >> 3u;
+        uint wa[ROWS_PER_SG];
+        uint wb[ROWS_PER_SG];
+        float sc[ROWS_PER_SG];
+        float bi[ROWS_PER_SG];
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+          wa[r] = input_w.values[w_base[r] + w];
+          wb[r] = input_w.values[w_base[r] + w + 1u];
+          sc[r] = LOAD_VALUE(scales.values[s_base[r] + group]);
+          bi[r] = LOAD_VALUE(biases.values[b_base[r] + group]);
+        }
+        uvec4 xa = input_x.values[x_vec_base + w];
+        uvec4 xb = input_x.values[x_vec_base + w + 1u];
         precise float input_sum = 0.0;
-        Q4_WORD_AT(w)
-        Q4_WORD_AT(w + 1u)
-        Q4_BLOCK_FINISH(w)
+        precise float dot[ROWS_PER_SG];
+        {
+          UNPACK_X8(xa, x0, x1, x2, x3, x4, x5, x6, x7)
+          input_sum += ((x0 + x1) + x2) + x3;
+          input_sum += ((x4 + x5) + x6) + x7;
+          [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+            precise float d = 0.0;
+            d += Q4_QUAD_DOT(wa[r], x0, x1, x2, x3);
+            d += Q4_QUAD_DOT(wa[r] >> 16u, x4, x5, x6, x7);
+            dot[r] = d;
+          }
+        }
+        {
+          UNPACK_X8(xb, x0, x1, x2, x3, x4, x5, x6, x7)
+          input_sum += ((x0 + x1) + x2) + x3;
+          input_sum += ((x4 + x5) + x6) + x7;
+          [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+            dot[r] += Q4_QUAD_DOT(wb[r], x0, x1, x2, x3);
+            dot[r] += Q4_QUAD_DOT(wb[r] >> 16u, x4, x5, x6, x7);
+          }
+        }
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+          precise float bias_term = input_sum * bi[r];
+          acc[r] += fma(sc[r], dot[r], bias_term);
+        }
       }
     } else {
       for (uint w = lane; w < words_per_row; w += 32u) {
-        precise float dot = 0.0;
+        uint group = w >> 3u;
+        uint wa[ROWS_PER_SG];
+        float sc[ROWS_PER_SG];
+        float bi[ROWS_PER_SG];
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+          wa[r] = input_w.values[w_base[r] + w];
+          sc[r] = LOAD_VALUE(scales.values[s_base[r] + group]);
+          bi[r] = LOAD_VALUE(biases.values[b_base[r] + group]);
+        }
+        uvec4 xa = input_x.values[x_vec_base + w];
+        UNPACK_X8(xa, x0, x1, x2, x3, x4, x5, x6, x7)
         precise float input_sum = 0.0;
-        Q4_WORD_AT(w)
-        Q4_BLOCK_FINISH(w)
+        input_sum += ((x0 + x1) + x2) + x3;
+        input_sum += ((x4 + x5) + x6) + x7;
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+          precise float dot = 0.0;
+          dot += Q4_QUAD_DOT(wa[r], x0, x1, x2, x3);
+          dot += Q4_QUAD_DOT(wa[r] >> 16u, x4, x5, x6, x7);
+          precise float bias_term = input_sum * bi[r];
+          acc[r] += fma(sc[r], dot, bias_term);
+        }
       }
     }
 #endif
   }
-  float total = subgroupAdd(accumulator);
-  if (live && gl_SubgroupInvocationID == 0u) {
-    output_data.values[params.output_offset + index] = STORE_VALUE(total);
+
+  [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+    float total = subgroupAdd(acc[r]);
+    if (live && gl_SubgroupInvocationID == 0u && r < col_count) {
+      output_data.values[params.output_offset + batch * n + col0 + r] = STORE_VALUE(total);
+    }
   }
 }
