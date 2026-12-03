@@ -1918,6 +1918,16 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ8G64Batch4BF16,
   InklingMessageGatePreDownBatchBF16,
   InklingMoeRouterScoresBatchSg32F32,
+  // Wave 6A expert-aligned sorted GatherQmm tile dispatch (zero boundary
+  // straddling, single-expert WGs, M32K32 128t for short runs + M128K32 256t
+  // for long runs). Appended before Count so earlier ids stay stable.
+  GatherQmmBuildTiles,
+  GatherQmmTileNvfp4Coopmat16V2AlignedM32K32BF16,
+  GatherQmmTileMxfp4Coopmat16V2AlignedM32K32BF16,
+  GatherQmmTileMxfp8Coopmat16V2AlignedM32K32BF16,
+  GatherQmmTileNvfp4Coopmat16V2AlignedM128K32BF16,
+  GatherQmmTileMxfp4Coopmat16V2AlignedM128K32BF16,
+  GatherQmmTileMxfp8Coopmat16V2AlignedM128K32BF16,
   Count,
 };
 

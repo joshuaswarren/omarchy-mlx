@@ -1,0 +1,127 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Pass 1 for expert-aligned sorted GatherQmm tile dispatch (Wave 6A).
+//
+// Scans a monotonically non-decreasing rhs_index[0 .. rows_total - 1] with
+// expert IDs in [0, num_experts - 1] using one 256-lane workgroup (36 B shmem)
+// via O(log rows_total) binary search per expert, emitting expert-aligned
+// tiles of at most tile_m rows each:
+//   tile_table[0]          = uvec4(total_tiles, 0, 0, 0)
+//   tile_table[1 + tid]    = uvec4(expert, row_start, row_len, 0)
+//
+// Guarantees:
+//   - Every tile belongs to exactly ONE expert (zero boundary straddling,
+//     zero duplicate expert weight reads across workgroups, zero serial
+//     multi-expert loops inside the GEMM kernel).
+//   - total_tiles <= ceil(rows_total / tile_m) + num_experts.
+
+#version 460
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer RhsIndex {
+  uint values[];
+} rhs_index;
+layout(set = 0, binding = 1, std430) writeonly buffer TileTable {
+  uvec4 values[];
+} tile_table;
+
+layout(push_constant) uniform Params {
+  uint count;        // rows_total
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;   // rhs_index uint32 word offset
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;     // tile_m (e.g. 32 or 128)
+  uint matrix_n;     // num_experts (E)
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+shared uint s_sg[8];
+
+uint lower_bound_rhs(uint base, uint n, uint target) {
+  uint lo = 0u;
+  uint hi = n;
+  while (lo < hi) {
+    uint mid = lo + ((hi - lo) >> 1u);
+    if (rhs_index.values[base + mid] < target) {
+      lo = mid + 1u;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+void main() {
+  uint t = gl_LocalInvocationID.x;
+  uint sg = t >> 5u;
+  uint lane = t & 31u;
+  uint rows_total = params.count;
+  uint tile_m = params.matrix_m;
+  uint num_experts = params.matrix_n;
+  uint rhs_base = params.rhs_offset;
+
+  uint running_base = 0u;
+  for (uint chunk = 0u; chunk < num_experts; chunk += 256u) {
+    uint e = chunk + t;
+    uint start_e = 0u;
+    uint cnt_e = 0u;
+    uint nt_e = 0u;
+    if (e < num_experts && rows_total > 0u) {
+      start_e = lower_bound_rhs(rhs_base, rows_total, e);
+      uint end_e = lower_bound_rhs(rhs_base, rows_total, e + 1u);
+      if (end_e > start_e) {
+        cnt_e = end_e - start_e;
+        nt_e = (cnt_e + tile_m - 1u) / tile_m;
+      }
+    }
+
+    uint sg_excl = subgroupExclusiveAdd(nt_e);
+    uint sg_sum = subgroupAdd(nt_e);
+    if (lane == 0u) {
+      s_sg[sg] = sg_sum;
+    }
+    barrier();
+
+    uint wg_off = 0u;
+    uint chunk_total = 0u;
+    for (uint s = 0u; s < 8u; ++s) {
+      if (s < sg) {
+        wg_off += s_sg[s];
+      }
+      chunk_total += s_sg[s];
+    }
+
+    uint my_base = running_base + wg_off + sg_excl;
+    for (uint j = 0u; j < nt_e; ++j) {
+      uint r_start = start_e + j * tile_m;
+      uint r_len = min(tile_m, cnt_e - j * tile_m);
+      tile_table.values[1u + my_base + j] = uvec4(e, r_start, r_len, 0u);
+    }
+
+    running_base += chunk_total;
+    barrier();
+  }
+
+  if (t == 0u) {
+    tile_table.values[0u] = uvec4(running_base, 0u, 0u, 0u);
+  }
+}

@@ -79,6 +79,7 @@
 #include "elementwise_power_f32.h"
 #include "take_bf16.h"
 #include "take_row_vec4.h"
+#include "gather_qmm_build_tiles.h"
 #include "take_f16.h"
 #include "take_f32.h"
 #include "take_multi_bf16.h"
@@ -1020,6 +1021,12 @@
 #include "gather_qmm_tile_nvfp4_coopmat16_v2_m128k32_bf16.h"
 #include "gather_qmm_tile_mxfp4_coopmat16_v2_m128k32_bf16.h"
 #include "gather_qmm_tile_mxfp8_coopmat16_v2_m128k32_bf16.h"
+#include "gather_qmm_tile_nvfp4_coopmat16_v2_aligned_m32k32_bf16.h"
+#include "gather_qmm_tile_mxfp4_coopmat16_v2_aligned_m32k32_bf16.h"
+#include "gather_qmm_tile_mxfp8_coopmat16_v2_aligned_m32k32_bf16.h"
+#include "gather_qmm_tile_nvfp4_coopmat16_v2_aligned_m128k32_bf16.h"
+#include "gather_qmm_tile_mxfp4_coopmat16_v2_aligned_m128k32_bf16.h"
+#include "gather_qmm_tile_mxfp8_coopmat16_v2_aligned_m128k32_bf16.h"
 #include "gather_qmm_tile_affine_coopmat16_bf16.h"
 #include "qmm_prefill_fp_coopmat16_nax_bf16.h"
 #include "gather_mm_tile_coopmat16_bf16.h"
@@ -1321,6 +1328,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {take_bf16, take_bf16_size};
     case ComputeKernel::TakeRowVec4:
       return {take_row_vec4, take_row_vec4_size};
+    case ComputeKernel::GatherQmmBuildTiles:
+      return {gather_qmm_build_tiles, gather_qmm_build_tiles_size};
     case ComputeKernel::TakeU32:
       return {take_u32, take_u32_size};
     case ComputeKernel::TakeU16:
@@ -2664,6 +2673,30 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gather_qmm_tile_mxfp8_coopmat16_v2_m128k32_bf16,
           gather_qmm_tile_mxfp8_coopmat16_v2_m128k32_bf16_size};
+    case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2AlignedM32K32BF16:
+      return {
+          gather_qmm_tile_nvfp4_coopmat16_v2_aligned_m32k32_bf16,
+          gather_qmm_tile_nvfp4_coopmat16_v2_aligned_m32k32_bf16_size};
+    case ComputeKernel::GatherQmmTileMxfp4Coopmat16V2AlignedM32K32BF16:
+      return {
+          gather_qmm_tile_mxfp4_coopmat16_v2_aligned_m32k32_bf16,
+          gather_qmm_tile_mxfp4_coopmat16_v2_aligned_m32k32_bf16_size};
+    case ComputeKernel::GatherQmmTileMxfp8Coopmat16V2AlignedM32K32BF16:
+      return {
+          gather_qmm_tile_mxfp8_coopmat16_v2_aligned_m32k32_bf16,
+          gather_qmm_tile_mxfp8_coopmat16_v2_aligned_m32k32_bf16_size};
+    case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2AlignedM128K32BF16:
+      return {
+          gather_qmm_tile_nvfp4_coopmat16_v2_aligned_m128k32_bf16,
+          gather_qmm_tile_nvfp4_coopmat16_v2_aligned_m128k32_bf16_size};
+    case ComputeKernel::GatherQmmTileMxfp4Coopmat16V2AlignedM128K32BF16:
+      return {
+          gather_qmm_tile_mxfp4_coopmat16_v2_aligned_m128k32_bf16,
+          gather_qmm_tile_mxfp4_coopmat16_v2_aligned_m128k32_bf16_size};
+    case ComputeKernel::GatherQmmTileMxfp8Coopmat16V2AlignedM128K32BF16:
+      return {
+          gather_qmm_tile_mxfp8_coopmat16_v2_aligned_m128k32_bf16,
+          gather_qmm_tile_mxfp8_coopmat16_v2_aligned_m128k32_bf16_size};
     case ComputeKernel::GatherQmmTileAffineCoopmat16BF16:
       return {
           gather_qmm_tile_affine_coopmat16_bf16,
@@ -2736,6 +2769,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M128K32BF16:
     case ComputeKernel::GatherQmmTileMxfp4Coopmat16V2M128K32BF16:
     case ComputeKernel::GatherQmmTileMxfp8Coopmat16V2M128K32BF16:
+    case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2AlignedM32K32BF16:
+    case ComputeKernel::GatherQmmTileMxfp4Coopmat16V2AlignedM32K32BF16:
+    case ComputeKernel::GatherQmmTileMxfp8Coopmat16V2AlignedM32K32BF16:
+    case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2AlignedM128K32BF16:
+    case ComputeKernel::GatherQmmTileMxfp4Coopmat16V2AlignedM128K32BF16:
+    case ComputeKernel::GatherQmmTileMxfp8Coopmat16V2AlignedM128K32BF16:
     case ComputeKernel::GatherQmmTileAffineCoopmat16BF16:
     case ComputeKernel::QmmPrefillFpCoopmat16NaxBF16:
     case ComputeKernel::GatherMmTileCoopmat16BF16:
@@ -3693,6 +3732,9 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSplitQ8MsP1R3BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitQ8MsP1R4BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd128:
+    case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2AlignedM32K32BF16:
+    case ComputeKernel::GatherQmmTileMxfp4Coopmat16V2AlignedM32K32BF16:
+    case ComputeKernel::GatherQmmTileMxfp8Coopmat16V2AlignedM32K32BF16:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and
@@ -3812,6 +3854,10 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmTileMxfp8Coopmat16V2M128K32BF16:
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32BF16:
+    case ComputeKernel::GatherQmmBuildTiles:
+    case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2AlignedM128K32BF16:
+    case ComputeKernel::GatherQmmTileMxfp4Coopmat16V2AlignedM128K32BF16:
+    case ComputeKernel::GatherQmmTileMxfp8Coopmat16V2AlignedM128K32BF16:
     case ComputeKernel::ErgoMoeInvRmsBF16:
     case ComputeKernel::ErgoMoeInvRmsF16:
     case ComputeKernel::ErgoPostResNormBF16:

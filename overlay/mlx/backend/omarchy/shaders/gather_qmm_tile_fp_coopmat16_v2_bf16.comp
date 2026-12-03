@@ -47,10 +47,14 @@ const uint TK = TILE_K;
 const uint MAT = 16u;
 const uint SX_STRIDE = TK + 8u;
 const uint SW_STRIDE = TK + 8u;
+#if TILE_M == 32
+const uint SG_M_ROWS = 32u;
+layout(local_size_x = 128) in;
+#else
 const uint SG_M_ROWS = TM / 2u;   // 32 (TM=64) or 64 (TM=128)
-const uint M_BLKS = SG_M_ROWS / MAT; // 2 or 4
-
 layout(local_size_x = 256) in;
+#endif
+const uint M_BLKS = SG_M_ROWS / MAT; // 2 or 4
 
 layout(set = 0, binding = 0, std430) readonly buffer InputX {
   bf16vec4 values[];
@@ -77,9 +81,15 @@ layout(set = 0, binding = 3, std430) writeonly buffer Output {
 layout(set = 0, binding = 4, std430) readonly buffer LhsIndex {
   uint values[];
 } lhs_index;
+#ifdef ALIGNED_TILES
+layout(set = 0, binding = 5, std430) readonly buffer TileTable {
+  uvec4 values[];
+} tile_table;
+#else
 layout(set = 0, binding = 5, std430) readonly buffer RhsIndex {
   uint values[];
 } rhs_index;
+#endif
 layout(set = 0, binding = 6, std430) readonly buffer OutGlobalScale {
   uint values[];
 } out_global_scale;
@@ -149,7 +159,9 @@ vec2 fp8_pair(uint w16) {
 shared bfloat16_t sX[TM * SX_STRIDE];
 shared bfloat16_t sW[TN * SW_STRIDE];
 shared float sDrain[4u * MAT * MAT];
+#ifndef ALIGNED_TILES
 shared uint sLhs[TM];
+#endif
 
 #define ACC_T coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define A_T   coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
@@ -237,27 +249,51 @@ void main() {
   uint t = gl_LocalInvocationID.x;
   uint sg = gl_SubgroupID;
   uint lane = gl_SubgroupInvocationID;
+#if TILE_M == 32
+  uint sg_m = 0u;
+  uint sg_n = sg;         // 0..3
+#else
   uint sg_m = sg >> 2u;   // 0..1
   uint sg_n = sg & 3u;    // 0..3
+#endif
 
   uint n0 = gl_WorkGroupID.x * TN;
-  uint r0 = gl_WorkGroupID.y * TM;
-  uint rows_total = params.shape[0];
-  uint nrows = min(TM, rows_total - r0);
   uint K = params.matrix_k;
   uint N = params.matrix_n;
   uint s_word_offset = params.shape[2];
   uint lhs_word_base = params.in_strides[0];
-  uint rhs_word_base = params.out_strides[0];
   bool has_gs = (params.flags & 4u) != 0u;
+
+#ifdef ALIGNED_TILES
+  uint tile_id = gl_WorkGroupID.y;
+  if (tile_id >= tile_table.values[0u].x) {
+    return;
+  }
+  uvec4 td = tile_table.values[1u + tile_id];
+  uint expert = td.x;
+  uint r0 = td.y;
+  uint run_len = td.z;
+  uint run_begin = 0u;
+#else
+  uint r0 = gl_WorkGroupID.y * TM;
+  uint rows_total = params.shape[0];
+  uint nrows = min(TM, rows_total - r0);
+  uint rhs_word_base = params.out_strides[0];
 
   if (t < TM) {
     sLhs[t] = (t < nrows) ? lhs_index.values[lhs_word_base + r0 + t] : 0u;
   }
   barrier();
+#endif
 
   // Thread -> sX assignment: every thread owns a single row_local!
-#if TILE_M == 64
+#if TILE_M == 32
+  // 128 lanes, 4 threads per row -> 2 bf16vec4s = 8 bf16s per thread.
+  uint x_row_local = t >> 2u;              // 0..31
+  uint x_chunk = t & 3u;                   // 0..3
+  uint x_v4_off = x_chunk * 2u;
+  const uint X_V4_PER_T = 2u;
+#elif TILE_M == 64
   uint x_row_local = t >> 2u;              // 0..63
   uint x_chunk = t & 3u;                   // 0..3
 #if TILE_K == 32
@@ -276,12 +312,21 @@ void main() {
 #endif
   uint sx_write_base = x_row_local * SX_STRIDE + x_v4_off * 4u;
 
-  // Thread -> sW assignment: 2 threads per column across 128 columns.
+  // Thread -> sW assignment across 128 columns.
+#if TILE_M == 32
+  // 128 lanes: 1 thread owns 1 full column across all TK=32 elements.
+  uint w_col = t;                          // 0..127
+  uint gn = n0 + w_col;
+  bool col_ok = gn < N;
+  uint sw_write_base = w_col * SW_STRIDE;
+#else
+  // 256 lanes: 2 threads per column across 128 columns.
   uint w_col = t >> 1u;                    // 0..127
   uint kh = t & 1u;                        // 0..1
   uint gn = n0 + w_col;
   bool col_ok = gn < N;
   uint sw_write_base = w_col * SW_STRIDE + kh * (TK >> 1u);
+#endif
 
   uint drain_base = sg_n * (MAT * MAT);
   uint sg_row_base = sg_m * SG_M_ROWS;
@@ -306,6 +351,7 @@ void main() {
   uint w_vec_offset = params.rhs_offset >> 2u;
 #endif
 
+#ifndef ALIGNED_TILES
   uint run_begin = 0u;
   while (run_begin < nrows) {
     uint expert = rhs_index.values[rhs_word_base + r0 + run_begin];
@@ -315,12 +361,19 @@ void main() {
       ++run_end;
     }
     uint run_len = run_end - run_begin;
+#endif
 
     // Hoist per-thread activation row pointer once for the entire K-loop.
     bool x_valid = x_row_local < run_len;
+#ifdef ALIGNED_TILES
+    uint x_row_v4 = x_valid
+        ? ((params.lhs_offset + lhs_index.values[lhs_word_base + r0 + x_row_local] * K) >> 2u) + x_v4_off
+        : 0u;
+#else
     uint x_row_v4 = x_valid
         ? ((params.lhs_offset + sLhs[run_begin + x_row_local] * K) >> 2u) + x_v4_off
         : 0u;
+#endif
 
     uint row_id = expert * N + gn;
     uint w_row_base = w_vec_offset + row_id * w_vec_per_row;
@@ -357,7 +410,42 @@ void main() {
 
       // 2. Column-major dequantized sW staging (zero transpose, zero bank conflicts).
       if (col_ok) {
-#if FP_VARIANT == 0
+#if TILE_M == 32
+  #if FP_VARIANT == 0
+        // 1 thread loads both group-16 halves (K % 32 == 0 -> byte_off is even).
+        uint g0 = k0 >> 4u;
+        uint byte_off = s_row_byte + g0;
+        uint sw = scales.values[s_word_offset + (byte_off >> 2u)];
+        vec2 sc = fp8_decode_pair_scaled((sw >> ((byte_off & 2u) * 8u)) & 0xFFFFu);
+        uint wi = w_row_base + (k0 >> 4u);
+        uvec2 w0 = input_w.values[wi + 0u];
+        uvec2 w1 = input_w.values[wi + 1u];
+        store_fp4_word(sw_write_base + 0u, w0.x, sc.x);
+        store_fp4_word(sw_write_base + 8u, w0.y, sc.x);
+        store_fp4_word(sw_write_base + 16u, w1.x, sc.y);
+        store_fp4_word(sw_write_base + 24u, w1.y, sc.y);
+  #elif FP_VARIANT == 1
+        uint g = k0 >> 5u;
+        uint byte_off = s_row_byte + g;
+        uint sw = scales.values[s_word_offset + (byte_off >> 2u)];
+        float sc = e8m0_decode((sw >> ((byte_off & 3u) * 8u)) & 0xFFu) * 16384.0;
+        uint wi = w_row_base + (k0 >> 4u);
+        uvec2 w0 = input_w.values[wi + 0u];
+        uvec2 w1 = input_w.values[wi + 1u];
+        store_fp4_word(sw_write_base + 0u, w0.x, sc);
+        store_fp4_word(sw_write_base + 8u, w0.y, sc);
+        store_fp4_word(sw_write_base + 16u, w1.x, sc);
+        store_fp4_word(sw_write_base + 24u, w1.y, sc);
+  #else
+        uint g = k0 >> 5u;
+        uint byte_off = s_row_byte + g;
+        uint sw = scales.values[s_word_offset + (byte_off >> 2u)];
+        float sc = e8m0_decode((sw >> ((byte_off & 3u) * 8u)) & 0xFFu) * 256.0;
+        uint wi = w_row_base + (k0 >> 4u);
+        store_fp8_uvec4(sw_write_base + 0u, input_w.values[wi + 0u], sc);
+        store_fp8_uvec4(sw_write_base + 16u, input_w.values[wi + 1u], sc);
+  #endif
+#elif FP_VARIANT == 0
   #if TILE_K == 32
         uint g = (k0 >> 4u) + kh;
         uint byte_off = s_row_byte + g;
@@ -417,9 +505,15 @@ void main() {
   #endif
 #endif
       } else {
+#if TILE_M == 32
+        [[unroll]] for (uint i = 0u; i < TK; ++i) {
+          sW[sw_write_base + i] = bfloat16_t(0.0);
+        }
+#else
         [[unroll]] for (uint i = 0u; i < (TK >> 1u); ++i) {
           sW[sw_write_base + i] = bfloat16_t(0.0);
         }
+#endif
       }
       barrier();
 
@@ -466,6 +560,17 @@ void main() {
       gs_factor = uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0;
     }
 
+#if TILE_M == 32
+    // Single-phase drain: all 4 subgroups have dedicated sDrain slots (zero WG barrier).
+    if (sg_row_base < run_len) {
+      drain_one(acc00, drain_base, lane, sg_row_base + 0u, run_len, r0, run_begin, N, out_col_base0, has_gs, gs_factor);
+      drain_one(acc01, drain_base, lane, sg_row_base + 0u, run_len, r0, run_begin, N, out_col_base1, has_gs, gs_factor);
+      if ((sg_row_base + 16u) < run_len) {
+        drain_one(acc10, drain_base, lane, sg_row_base + 16u, run_len, r0, run_begin, N, out_col_base0, has_gs, gs_factor);
+        drain_one(acc11, drain_base, lane, sg_row_base + 16u, run_len, r0, run_begin, N, out_col_base1, has_gs, gs_factor);
+      }
+    }
+#else
     // Two-phase drain reusing 4 KiB sDrain across sg_m = 0 and sg_m = 1.
     for (uint phase = 0u; phase < 2u; ++phase) {
       if (sg_m == phase && sg_row_base < run_len) {
@@ -488,6 +593,9 @@ void main() {
       }
       barrier();
     }
+#endif
+#ifndef ALIGNED_TILES
     run_begin = run_end;
   }
+#endif
 }

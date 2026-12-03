@@ -4758,6 +4758,89 @@ void dispatch_gather_qmm(
     if (nax_v2_enabled && v2_wg256_ok && v2_fmt_ok && (k % 32 == 0) &&
         v2_w_align_ok &&
         tile_caps.max_compute_shared_memory_size >= kGatherQmmV2SharedBytes) {
+      // Wave 6A: Expert-aligned sorted GatherQmm tile dispatch (default-on;
+      // MLX_OMARCHY_GQMM_ALIGNED=0 restores unaligned Wave 5B, =32 / =128 pins
+      // tile_m). Eliminates expert-boundary weight re-reads and serial
+      // multi-expert WG loops; uses 128-lane 32x128 tiles for short per-expert
+      // runs (avg <= 48 rows/expert, e.g. L=512) and 256-lane 128x128 for long.
+      const char* aligned_env = omarchy::env_str("MLX_OMARCHY_GQMM_ALIGNED");
+      const bool aligned_enabled =
+          (aligned_env == nullptr || std::strcmp(aligned_env, "0") != 0);
+      const bool pin_m32 =
+          aligned_env != nullptr && std::strcmp(aligned_env, "32") == 0;
+      const bool pin_m128 =
+          aligned_env != nullptr && std::strcmp(aligned_env, "128") == 0;
+      const bool use_m32 = pin_m32 ||
+          (!pin_m128 && index_count <= 48u * tile_experts);
+      const uint32_t aligned_tm = use_m32 ? 32u : 128u;
+      const uint64_t max_tiles =
+          (index_count + aligned_tm - 1u) / aligned_tm + tile_experts;
+      const uint32_t aligned_req_shmem = use_m32 ? 18432u : kGatherQmmV2SharedBytes;
+      if (aligned_enabled && tile_experts > 0 && tile_experts <= 4096 &&
+          max_tiles <= omarchy::kMaxComputeGroupCountX &&
+          (tile_caps.subgroup_operations &
+           VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+          tile_caps.max_compute_shared_memory_size >= aligned_req_shmem) {
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            tile_caps,
+            true,
+            use_m32 ? "GatherQmmTileFpCoopmat16V2AlignedM32K32BF16"
+                    : "GatherQmmTileFpCoopmat16V2AlignedM128K32BF16",
+            "cooperative_matrix_bf16_16x16x16+subgroup_size==32||pin32_wg>=256+subgroup_arithmetic+max_wg>=256",
+            coop_hw.cooperative_matrix_bf16 &&
+                omarchy::cooperative_matrix_advertises(
+                    coop_hw.cooperative_matrix_shapes,
+                    omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+                (coop_hw.subgroup_size == 32u ||
+                 coop_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                (coop_hw.subgroup_operations &
+                 VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+                coop_hw.max_compute_work_group_invocations >= 256u &&
+                coop_hw.max_compute_work_group_size[0] >= 256u &&
+                coop_hw.max_compute_shared_memory_size >= aligned_req_shmem);
+        array tile_table(
+            Shape{static_cast<int>(max_tiles + 1u), 4}, uint32, nullptr, {});
+        tile_table.set_data(allocate_omarchy(tile_table.nbytes()));
+        encoder.add_temporary(tile_table);
+
+        omarchy::ComputeParams bt_params;
+        bt_params.count = checked_u32(index_count, tag, out);
+        bt_params.matrix_m = aligned_tm;
+        bt_params.matrix_n = checked_u32(tile_experts, tag, out);
+        bt_params.rhs_offset = params.out_strides[0];
+        std::array<omarchy::ComputeBinding, 2> bt_bindings{
+            binding(rhs_d), binding(tile_table)};
+        encoder.dispatch_compute(
+            omarchy::ComputeKernel::GatherQmmBuildTiles,
+            bt_bindings,
+            bt_params,
+            1u,
+            1u,
+            1u);
+
+        const omarchy::ComputeKernel aligned_kernel = use_m32
+            ? (v2_is_nvfp4
+                   ? omarchy::ComputeKernel::GatherQmmTileNvfp4Coopmat16V2AlignedM32K32BF16
+                   : (v2_is_mxfp4
+                          ? omarchy::ComputeKernel::GatherQmmTileMxfp4Coopmat16V2AlignedM32K32BF16
+                          : omarchy::ComputeKernel::GatherQmmTileMxfp8Coopmat16V2AlignedM32K32BF16))
+            : (v2_is_nvfp4
+                   ? omarchy::ComputeKernel::GatherQmmTileNvfp4Coopmat16V2AlignedM128K32BF16
+                   : (v2_is_mxfp4
+                          ? omarchy::ComputeKernel::GatherQmmTileMxfp4Coopmat16V2AlignedM128K32BF16
+                          : omarchy::ComputeKernel::GatherQmmTileMxfp8Coopmat16V2AlignedM128K32BF16));
+        std::array<omarchy::ComputeBinding, 7> aligned_bindings = fp_tile_bindings;
+        aligned_bindings[5] = binding(tile_table);
+        encoder.dispatch_compute(
+            aligned_kernel,
+            aligned_bindings,
+            params,
+            checked_u32((n + 127u) / 128u, tag, out),
+            static_cast<uint32_t>(max_tiles),
+            1u);
+        return;
+      }
       omarchy::capsim::require_backed(
           encoder.device(),
           tile_caps,
