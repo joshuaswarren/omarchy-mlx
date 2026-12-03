@@ -1911,6 +1911,13 @@ enum class ComputeKernel : uint16_t {
   GatherQmmTileMxfp8Coopmat16V2M128K32BF16,
   QmmPrefillQ4Coopmat16NaxV2M128K32BF16,
   QmmPrefillQ8Coopmat16NaxV2M128K32BF16,
+  // Wave 6C MTP T=2..4 verify cliff fixes (all 0-ULP bit-exact per row vs T=1):
+  // batch-shared affine Q8 g64 GEMV (256-lane uvec2, B in 2..4), multi-token
+  // weight-sharing MessageGate pre_down (N in 2..4), and weight-sharing MoE
+  // router scores (N in 2..4). Appended before Count so earlier ids stay stable.
+  QmmVecQ8G64Batch4BF16,
+  InklingMessageGatePreDownBatchBF16,
+  InklingMoeRouterScoresBatchSg32F32,
   Count,
 };
 

@@ -1,0 +1,187 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Multi-token weight-sharing Inkling-2 MessageGate pre-norm + down_proj
+// (2 <= N <= 4, grid = (R, 1, 1), local_size_x = 256).
+//
+// Streams down_w[r, 0..2*D-1] ONCE across all N tokens (2x-4x less down_w DRAM
+// traffic and 1x workgroup count vs grid=(R, N, 1)), while keeping the exact
+// ascending d = tid, tid + 256, ... accumulation and 256-lane binary-tree
+// reduction order per token -> 0-ULP bit-identical to InklingMessageGatePreDownBF16.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer HBuf { float values[]; } h_data;
+layout(set = 0, binding = 1, std430) readonly buffer MsgBuf { float values[]; } msg_data;
+layout(set = 0, binding = 2, std430) readonly buffer DownWBuf { uint16_t values[]; } w_data;
+layout(set = 0, binding = 3, std430) writeonly buffer OutBuf { uint16_t values[]; } out_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N in [2, 4]
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // h element offset
+  uint rhs_offset;   // msg element offset
+  uint output_offset;// out element offset
+  uint aux_size;
+  uint aux_offset;   // down_w element offset
+  uint matrix_m;     // R (64)
+  uint matrix_n;     // D (2048/2304)
+  uint matrix_k;
+  uint flags;
+  float alpha;       // eps (1e-6)
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];// [h_stride, msg_stride, 0, 0]
+  uint out_strides[4];
+} params;
+
+shared float s_red0[256];
+shared float s_red1[256];
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+uint16_t bf16_store(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return uint16_t((bits >> 16u) | 0x0040u);
+  }
+  uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rounding_bias) >> 16u);
+}
+
+void main() {
+  uint r = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint R = params.matrix_m;
+  uint D = params.matrix_n;
+  uint N = params.count;
+  if (r >= R || N == 0u || N > 4u) {
+    return;
+  }
+
+  uint h_stride = params.in_strides[0] != 0u ? params.in_strides[0] : D;
+  uint m_stride = params.in_strides[1] != 0u ? params.in_strides[1] : D;
+  uint w_h_base = params.aux_offset + r * (2u * D);
+  uint w_m_base = w_h_base + D;
+
+  // Phase 1: Per-token RMS inv_h and inv_m using exact ascending d + binary tree.
+  float inv_h[4];
+  float inv_m[4];
+  for (uint t = 0u; t < N; ++t) {
+    uint h_base = params.lhs_offset + t * h_stride;
+    uint m_base = params.rhs_offset + t * m_stride;
+    float sq_h = 0.0;
+    float sq_m = 0.0;
+    for (uint d = tid; d < D; d += 256u) {
+      float hv = h_data.values[h_base + d];
+      float mv = msg_data.values[m_base + d];
+      sq_h = fma(hv, hv, sq_h);
+      sq_m = fma(mv, mv, sq_m);
+    }
+    s_red0[tid] = sq_h;
+    s_red1[tid] = sq_m;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+      if (tid < stride) {
+        s_red0[tid] += s_red0[tid + stride];
+        s_red1[tid] += s_red1[tid + stride];
+      }
+      barrier();
+    }
+    inv_h[t] = inversesqrt(s_red0[0] / float(D) + params.alpha);
+    inv_m[t] = inversesqrt(s_red1[0] / float(D) + params.alpha);
+    barrier();
+  }
+
+  // Phase 2: Stream down_w[r] ONCE across all N tokens.
+  float acc0 = 0.0;
+  float acc1 = 0.0;
+  float acc2 = 0.0;
+  float acc3 = 0.0;
+  uint hb0 = params.lhs_offset;
+  uint mb0 = params.rhs_offset;
+  uint hb1 = hb0 + h_stride;
+  uint mb1 = mb0 + m_stride;
+  uint hb2 = hb0 + 2u * h_stride;
+  uint mb2 = mb0 + 2u * m_stride;
+  uint hb3 = hb0 + 3u * h_stride;
+  uint mb3 = mb0 + 3u * m_stride;
+
+  for (uint d = tid; d < D; d += 256u) {
+    float wh = bf16_load(w_data.values[w_h_base + d]);
+    float wm = bf16_load(w_data.values[w_m_base + d]);
+
+    float hv0 = bf16_load(bf16_store(h_data.values[hb0 + d] * inv_h[0]));
+    float mv0 = bf16_load(bf16_store(msg_data.values[mb0 + d] * inv_m[0]));
+    acc0 = fma(hv0, wh, acc0);
+    acc0 = fma(mv0, wm, acc0);
+
+    if (N >= 2u) {
+      float hv1 = bf16_load(bf16_store(h_data.values[hb1 + d] * inv_h[1]));
+      float mv1 = bf16_load(bf16_store(msg_data.values[mb1 + d] * inv_m[1]));
+      acc1 = fma(hv1, wh, acc1);
+      acc1 = fma(mv1, wm, acc1);
+    }
+    if (N >= 3u) {
+      float hv2 = bf16_load(bf16_store(h_data.values[hb2 + d] * inv_h[2]));
+      float mv2 = bf16_load(bf16_store(msg_data.values[mb2 + d] * inv_m[2]));
+      acc2 = fma(hv2, wh, acc2);
+      acc2 = fma(mv2, wm, acc2);
+    }
+    if (N >= 4u) {
+      float hv3 = bf16_load(bf16_store(h_data.values[hb3 + d] * inv_h[3]));
+      float mv3 = bf16_load(bf16_store(msg_data.values[mb3 + d] * inv_m[3]));
+      acc3 = fma(hv3, wh, acc3);
+      acc3 = fma(mv3, wm, acc3);
+    }
+  }
+
+  // Phase 3: Reduce pairs in s_red0/s_red1 with exact binary tree.
+  s_red0[tid] = acc0;
+  s_red1[tid] = acc1;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      s_red0[tid] += s_red0[tid + stride];
+      s_red1[tid] += s_red1[tid + stride];
+    }
+    barrier();
+  }
+  if (tid == 0u) {
+    out_data.values[params.output_offset + 0u * R + r] = bf16_store(s_red0[0]);
+    if (N >= 2u) {
+      out_data.values[params.output_offset + 1u * R + r] = bf16_store(s_red1[0]);
+    }
+  }
+  if (N >= 3u) {
+    barrier();
+    s_red0[tid] = acc2;
+    s_red1[tid] = acc3;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+      if (tid < stride) {
+        s_red0[tid] += s_red0[tid + stride];
+        s_red1[tid] += s_red1[tid + stride];
+      }
+      barrier();
+    }
+    if (tid == 0u) {
+      out_data.values[params.output_offset + 2u * R + r] = bf16_store(s_red0[0]);
+      if (N >= 4u) {
+        out_data.values[params.output_offset + 3u * R + r] = bf16_store(s_red1[0]);
+      }
+    }
+  }
+}

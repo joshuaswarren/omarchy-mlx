@@ -428,6 +428,7 @@ omarchy_shader(qmm_vec_q4_word_subgroup_batch8_w1_bf16 shaders/qmm_vec.comp -DUS
 # Wide 256-lane (R2S8, 16 cols/WG) exact-row batch-5..8 bf16 decode GEMV
 # builds: zero inner-loop batch branches and exact accumulator count per row
 # count, bit-identical to single-row QmmVecQ4WordSubgroupBF16.
+omarchy_shader(qmm_vec_q8_g64_batch4_bf16 shaders/qmm_vec_q8_batch.comp)
 omarchy_shader(qmm_vec_q4_word_subgroup_batch5_r2s8_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=5 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1)
 omarchy_shader(qmm_vec_q4_word_subgroup_batch5_r2s8_w1_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=5 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_1W_ONLY=1)
 omarchy_shader(qmm_vec_q4_word_subgroup_batch6_r2s8_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=6 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1)
@@ -1194,7 +1195,9 @@ omarchy_shader(inkling_message_gate_pre_down_bf16 shaders/inkling_message_gate_p
 omarchy_shader(inkling_message_gate_pre_down_token_bf16 shaders/inkling_message_gate_pre_down_token.comp)
 omarchy_shader(inkling_message_gate_pre_down_tile_bf16 shaders/inkling_message_gate_pre_down_tile.comp)
 omarchy_shader(inkling_message_gate_pre_down_pair_bf16 shaders/inkling_message_gate_pre_down_pair.comp)
+omarchy_shader(inkling_message_gate_pre_down_batch_bf16 shaders/inkling_message_gate_pre_down_batch.comp)
 omarchy_shader(inkling_moe_router_scores_sg32_f32 shaders/inkling_moe_router_scores.comp)
+omarchy_shader(inkling_moe_router_scores_batch_sg32_f32 shaders/inkling_moe_router_scores_batch.comp)
 omarchy_shader(inkling_moe_router_scores_tile_f32 shaders/inkling_moe_router_scores_tile.comp)
 omarchy_shader(sdpa_decode_split_ms_p1_r1_bf16_hd128 shaders/sdpa_decode_split_ms_p1.comp -DSPLIT_R=1)
 omarchy_shader(sdpa_decode_split_ms_p1_r2_bf16_hd128 shaders/sdpa_decode_split_ms_p1.comp -DSPLIT_R=2)

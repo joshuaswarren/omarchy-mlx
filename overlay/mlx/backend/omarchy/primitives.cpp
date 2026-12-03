@@ -10839,6 +10839,16 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       x.size() == static_cast<size_t>(small_t_rows) * x.shape(-1) &&
       w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
       decode_path_override("MLX_OMARCHY_QMV_BATCH") != 0;
+  // Short-pass 8-bit group-64 GEMV (2 <= T <= 4, bf16): replaces the padded
+  // prefill coopmat tile (~2.4x-2.66x slower at T=2..4 on Apple GPU) with a
+  // 256-lane uvec2 batch-shared GEMV that is 0-ULP bit-identical per row to
+  // single-row QmmVecWordSubgroupBF16Q8G64. MLX_OMARCHY_QMV_Q8_BATCH=0 disables.
+  const bool q8_small_t_candidate = use_word_format && bits_ == 8 &&
+      group_size_ == 64 && transpose_ && out.dtype() == bfloat16 &&
+      small_t_rows >= 2 && small_t_rows <= 4 &&
+      x.size() == static_cast<size_t>(small_t_rows) * x.shape(-1) &&
+      w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
+      decode_path_override("MLX_OMARCHY_QMV_Q8_BATCH") != 0;
   // The f16 Q4 shader reads eight halves as one uvec4. Materialize only the
   // rare row-contiguous view whose element offset is not 16-byte aligned;
   // the coopmat word-pair reader extends the same rule to a 2-byte
@@ -10846,7 +10856,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   bool packed_q4_x =
       (use_q4_word || use_word_format || use_q23_word) &&
       (out.dtype() == float16 || out.dtype() == bfloat16) &&
-      (x.ndim() < 2 || x.shape(-2) == 1 || small_t_candidate);
+      (x.ndim() < 2 || x.shape(-2) == 1 || small_t_candidate ||
+       q8_small_t_candidate);
   // 6-bit streaming decode (shaders/qmm_vec6.comp): transposed f16 or bf16
   // weights read x through uvec4 loads, so a view must start 16-byte aligned.
   static const bool qmm6_stream_disabled =
@@ -11592,6 +11603,49 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             1u,
             1u);
       }
+      return;
+    }
+  }
+  // Wave 6C: Short-pass 8-bit group-64 batch-shared GEMV (2 <= T <= 4, bf16):
+  // streams each uvec2 weight pair once across all T rows (0-ULP bit-identical
+  // per row to QmmVecWordSubgroupBF16Q8G64).
+  if (!qmm_mma_rows && q8_small_t_candidate && batch == 1u &&
+      (params.matrix_k % 64u) == 0u &&
+      (params.rhs_offset & 1u) == 0u && (params.lhs_offset & 7u) == 0u) {
+    const auto& caps = encoder.device().capabilities();
+    const uint32_t q8_groups = (params.matrix_n + 15u) / 16u;
+    const bool q8_ready =
+        (caps.subgroup_size == 32u ||
+         caps.subgroup_size_32_wide_admitted ||
+         caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+        (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0 &&
+        caps.max_compute_work_group_invocations >= 256u &&
+        caps.max_compute_work_group_size[0] >= 256u &&
+        q8_groups <= omarchy::kMaxComputeGroupCountX;
+    if (q8_ready) {
+      const auto& hw = encoder.device().hardware_capabilities();
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          caps,
+          true,
+          "QmmVecQ8G64Batch4BF16",
+          "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
+          (hw.subgroup_size == 32u || hw.subgroup_size_32_wide_admitted ||
+           hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+              (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0 &&
+              hw.max_compute_work_group_invocations >= 256u &&
+              hw.max_compute_work_group_size[0] >= 256u);
+      omarchy::ComputeParams block = params;
+      block.count = params.matrix_m * params.matrix_n;
+      block.shape[0] = params.matrix_m;
+      block.matrix_m = 1u;
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::QmmVecQ8G64Batch4BF16,
+          bindings,
+          block,
+          q8_groups,
+          1u,
+          1u);
       return;
     }
   }
@@ -23117,10 +23171,11 @@ void ScaledDotProductAttention::eval_gpu(
         omarchy::ComputeParams ms_params;
         ms_params.rhs_offset = checked_item_offset(k, k.size(), tag, out);
         ms_params.aux_offset = checked_item_offset(v, v.size(), tag, out);
-        // Wave 5D: Split-K decode with mask & sinks (fixed 128-key chunks,
-        // deterministic fold, GQA K/V sharing across rep in {1,2,3,4,8}).
-        // Replaces the single-WG-per-head serial loop above at long context
-        // (default k_len >= 512; MLX_OMARCHY_SDPA_SPLIT_MS=0 disables, =1 forces).
+        // Wave 5D/6C: Split-K decode with mask & sinks (fixed 128-key chunks,
+        // deterministic fold, GQA K/V sharing across rep in {1,2,3,4,8},
+        // q_len in [1, 8]). Replaces the 1024-thread serial loop at long
+        // context (k_len >= 512) and multi-token verify (q_len >= 2, k_len >= 64).
+        // MLX_OMARCHY_SDPA_SPLIT_MS=0 disables, =1 forces.
         const int split_ms_env = decode_path_override("MLX_OMARCHY_SDPA_SPLIT_MS");
         const uint32_t ms_group = (kv_heads > 0 && heads % kv_heads == 0)
             ? static_cast<uint32_t>(heads / kv_heads)
@@ -23129,9 +23184,10 @@ void ScaledDotProductAttention::eval_gpu(
             (ms_group == 1u || ms_group == 2u || ms_group == 3u ||
              ms_group == 4u || ms_group == 8u);
         const bool split_ms_wanted =
-            split_ms_env > 0 || (split_ms_env < 0 && k_len >= 512);
-        if (split_ms_wanted && q_len == 1 && ms_group_ok &&
+            split_ms_env > 0 || (split_ms_env < 0 && k_len >= 32);
+        if (split_ms_wanted && q_len >= 1 && q_len <= 8 && ms_group_ok &&
             k_len > 0 && k_len < 1048577 &&
+            out.strides()[1] >= 0 && out.strides()[2] >= 0 &&
             (ms_params.rhs_offset % 8u) == 0u &&
             (k.strides()[1] % 8) == 0 && (k.strides()[2] % 8) == 0 &&
             (ms_params.aux_offset % 4u) == 0u &&
@@ -23144,7 +23200,8 @@ void ScaledDotProductAttention::eval_gpu(
           const uint32_t nblocks =
               static_cast<uint32_t>((static_cast<size_t>(k_len) + 127u) / 128u);
           array scratch(
-              Shape{static_cast<int>(heads), static_cast<int>(nblocks), 132},
+              Shape{static_cast<int>(q_len), static_cast<int>(heads),
+                    static_cast<int>(nblocks), 132},
               float32,
               nullptr,
               {});
@@ -23166,6 +23223,7 @@ void ScaledDotProductAttention::eval_gpu(
           p1.shape[2] = checked_u32(k.strides()[2], tag, out);
           p1.in_strides[1] = checked_u32(v.strides()[1], tag, out);
           p1.in_strides[2] = checked_u32(v.strides()[2], tag, out);
+          p1.in_strides[3] = checked_u32(q.strides()[2], tag, out);
           p1.flags = mask_arr != nullptr ? 1u : 0u;
           if (mask_arr != nullptr) {
             p1.aux_size = checked_u32(mask_arr->offset() / 2, tag, out);
@@ -23173,6 +23231,9 @@ void ScaledDotProductAttention::eval_gpu(
                 ? 0u
                 : checked_u32(mask_arr->strides()[1], tag, out);
             p1.in_strides[0] = checked_u32(mask_arr->strides()[3], tag, out);
+            p1.out_strides[1] = mask_arr->shape(2) == 1
+                ? 0u
+                : checked_u32(mask_arr->strides()[2], tag, out);
           }
           const omarchy::ComputeKernel p1_kernel =
               ms_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitMsP1R1BF16Hd128
@@ -23187,7 +23248,12 @@ void ScaledDotProductAttention::eval_gpu(
               binding(scratch),
               mask_arr != nullptr ? binding(*mask_arr) : binding(q)};
           encoder.dispatch_compute(
-              p1_kernel, b1, p1, checked_u32(kv_heads, tag, out), nblocks, 1u);
+              p1_kernel,
+              b1,
+              p1,
+              checked_u32(kv_heads, tag, out),
+              nblocks,
+              checked_u32(q_len, tag, out));
 
           omarchy::ComputeParams p2;
           p2.count = checked_u32(out.size(), tag, out);
@@ -23196,12 +23262,16 @@ void ScaledDotProductAttention::eval_gpu(
           p2.matrix_k = checked_u32(k_len, tag, out);
           p2.output_offset = checked_item_offset(out, out.size(), tag, out);
           p2.out_strides[0] = checked_u32(out.strides()[1], tag, out);
+          p2.out_strides[2] = checked_u32(out.strides()[2], tag, out);
           p2.flags = sinks_arr != nullptr ? 2u : 0u;
           if (sinks_arr != nullptr) {
             p2.aux_size = checked_u32(sinks_arr->offset() / 2, tag, out);
             p2.dims = sinks_2d
                 ? checked_u32(sinks_arr->strides()[1], tag, out)
                 : checked_u32(sinks_arr->strides()[0], tag, out);
+            p2.out_strides[1] = sinks_2d
+                ? checked_u32(sinks_arr->strides()[0], tag, out)
+                : 0u;
           }
           std::array<omarchy::ComputeBinding, 3> b2{
               binding(scratch),
@@ -23212,7 +23282,7 @@ void ScaledDotProductAttention::eval_gpu(
               b2,
               p2,
               checked_u32(heads, tag, out),
-              1u,
+              checked_u32(q_len, tag, out),
               1u);
           return;
         }
@@ -26384,6 +26454,15 @@ void InklingMoeRouter::eval_gpu(
           checked_u32((E + 63u) / 64u, tag, idx_out),
           checked_u32((N + 31u) / 32u, tag, idx_out),
           1u);
+    } else if (N >= 2u && N <= 4u &&
+               decode_path_override("MLX_OMARCHY_MOE_ROUTER_BATCH") != 0) {
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::InklingMoeRouterScoresBatchSg32F32,
+          b1,
+          p1,
+          checked_u32((E + 3u) / 4u, tag, idx_out),
+          1u,
+          1u);
     } else {
       encoder.dispatch_compute(
           omarchy::ComputeKernel::InklingMoeRouterScoresSg32F32,
@@ -27338,12 +27417,22 @@ void InklingMessageGatePreDown::eval_gpu(
       (sel == "pair" || (sel.empty() && fast_part));
   const bool token_ok = can_token &&
       (sel == "token" || (sel.empty() && fast_part && !pair_ok));
+  const bool batch_ok = (N >= 2u && N <= 4u) &&
+      (sel == "batch" || (sel.empty() && !fast_part));
   if (tile_ok) {
     encoder.dispatch_compute(
         omarchy::ComputeKernel::InklingMessageGatePreDownTileBF16,
         bindings,
         params,
         checked_u32((N + 63u) / 64u, tag, out),
+        1u,
+        1u);
+  } else if (batch_ok) {
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingMessageGatePreDownBatchBF16,
+        bindings,
+        params,
+        checked_u32(R, tag, out),
         1u,
         1u);
   } else if (pair_ok) {

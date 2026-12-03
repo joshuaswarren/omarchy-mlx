@@ -91,17 +91,19 @@ void main() {
   uint t = gl_LocalInvocationID.x;
   uint kv_head = gl_WorkGroupID.x;
   uint block = gl_WorkGroupID.y;
+  uint q_row = gl_WorkGroupID.z;
   uint k_len = params.matrix_k;
   uint nblocks = (k_len + BK - 1u) / BK;
   uint sg = gl_SubgroupID;
   uint lane = gl_SubgroupInvocationID;
   const float NEGINF = uintBitsToFloat(0xff800000u);
 
-  // 1. Load & scale Q[kv_head * SPLIT_R + r, 0..127] into shared memory.
+  // 1. Load & scale Q[kv_head * SPLIT_R + r, q_row, 0..127] into shared memory.
+  uint q_row_off = q_row * params.in_strides[3];
   [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
     uint head = kv_head * uint(SPLIT_R) + r;
     s_q[r * D + t] = params.alpha * bf16_load(
-        query_data.values[params.lhs_offset + head * params.shape[0] + t]);
+        query_data.values[params.lhs_offset + head * params.shape[0] + q_row_off + t]);
   }
   barrier();
 
@@ -138,7 +140,7 @@ void main() {
       }
     }
     if (has_mask) {
-      uint mk_base = params.aux_size + key * params.in_strides[0];
+      uint mk_base = params.aux_size + q_row * params.out_strides[1] + key * params.in_strides[0];
       uint mk_hstride = params.shape[3];
       [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
         uint head = kv_head * uint(SPLIT_R) + r;
@@ -210,7 +212,7 @@ void main() {
     barrier();
 
     uint head = kv_head * uint(SPLIT_R) + r;
-    uint base = (head * nblocks + block) * (D + 4u);
+    uint base = ((q_row * params.matrix_m + head) * nblocks + block) * (D + 4u);
     scratch_data.values[base + t] =
         s_vred[0u * D + t] + s_vred[1u * D + t] +
         s_vred[2u * D + t] + s_vred[3u * D + t];
