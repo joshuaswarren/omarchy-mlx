@@ -5377,7 +5377,7 @@ def _avg_pool_backward(gout, self, k, s, p, ceil_mode, count_include_pad,
                      if lim(i, oidx[i] * s[i] + dd - p[i]))
         div[oidx] = c
     if divisor_override is not None:
-        div[:] = int(divisor_override)
+        div[:] = float(divisor_override)
     real_idx = np.zeros(tuple(out) + tuple(k), np.int64)
     inb = np.ones(tuple(out) + tuple(k), bool)
     for i in range(n):
@@ -5635,7 +5635,7 @@ def _alpha_dropout(a, p=0.5, train=False):
     if not train or float(p) == 0.0:
         return x
     alpha_p = -1.7580993408473766
-    aa = (1.0 - float(p)) ** -0.5
+    aa = ((alpha_p * alpha_p * float(p) + 1.0) * (1.0 - float(p))) ** -0.5
     b = -aa * alpha_p * float(p)
     mask = (mx.random.uniform(shape=x.shape) < 1.0 - float(p)).astype(
         x.dtype)

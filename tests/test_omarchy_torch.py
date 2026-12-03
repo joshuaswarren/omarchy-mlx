@@ -3800,6 +3800,8 @@ class TestHistogramFamily(unittest.TestCase):
             ([2, 2], [2, 2], [1, 1], False, False, None, (4, 4)),
             ([2, 2], [2, 2], [1, 1], False, True, None, (4, 4)),
             ([3, 3], [2, 2], [1, 1], True, False, None, (4, 4)),
+            # fractional divisor_override — aten takes a double
+            ([2, 2], [2, 2], [0, 0], False, True, 2.5, (3, 3)),
         ):
             g = torch.randn(2, 3, *gs)
             ck("avg_pool2d_backward", ATEN_TABLE["avg_pool2d_backward"](
@@ -3957,7 +3959,7 @@ class TestHistogramFamily(unittest.TestCase):
         # aa scaling, not inside it (regression: b inside the product
         # was scaled by aa a second time).
         p, alpha_p = 0.5, -1.7580993408473766
-        aa = (1.0 - p) ** -0.5
+        aa = ((alpha_p * alpha_p * p + 1.0) * (1.0 - p)) ** -0.5
         b = -aa * alpha_p * p
         xv = torch.randn(512)
         out = np.array(ATEN_TABLE["alpha_dropout"](m(xv), p, True))
