@@ -4244,15 +4244,16 @@ void dispatch_gather_qmm(
     // addressed in 16-bit elements, x read as uvec4 (x element offset a multiple of
     // 8). The 4-bit form runs the dense qmv's per-word arithmetic, so each output
     // equals quantized_matmul on the selected expert's slice bit for bit; the 2-bit
-    // form has no dense twin and is gated against fp64. Both are opt-in developer
-    // switches, off by default, so the 8-output element kernel below stays the route:
-    // MLX_OMARCHY_GATHER_QMM_WORD=1 (4-bit; its teacher-forced NLL gate gave verdict
-    // numerics verdict REJECT) and MLX_OMARCHY_GATHER_QMM_WORD2=1 (2-bit; its
-    // hidden-state fidelity gate gave verdict WIDER).
+    // form has no dense twin and is gated against fp64. The 4-bit form is on by default
+    // (MLX_OMARCHY_GATHER_QMM_WORD=0 turns it off): on the M5 Max its 3,072-position
+    // teacher-forced NLL A/B on Qwen3.5-35B-A3B-4bit sat inside +-0.02 nats and the decode
+    // step went from 74.64 to 54.91 ms (receipts/2026-12-02-gather-qmm-word4-nll-m5/).
+    // The 2-bit form stays opt-in (MLX_OMARCHY_GATHER_QMM_WORD2=1; its hidden-state
+    // fidelity gate gave verdict WIDER).
     const char* word_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_WORD");
     const char* word2_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_WORD2");
     const bool word4 = bits == 4 && group_size == 64 &&
-        word_env != nullptr && word_env[0] == '1';
+        (word_env == nullptr || word_env[0] != '0');
     const bool word2 = bits == 2 && (group_size == 64 || group_size == 128) &&
         word2_env != nullptr && word2_env[0] == '1';
     if (word_stream ||
