@@ -25403,7 +25403,13 @@ void DepthAttention::eval_gpu(
 
   const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
   const uint32_t dch = (checked_u32(D, tag, out) + 255u) / 256u;
-  const uint32_t mch = (checked_u32(K, tag, out) + 4u) / 4u;
+  const uint32_t sc_mc = omarchy::inkling_depth_scores_mchunk(
+      encoder.device().capabilities().device_name);
+  const uint32_t mch = (checked_u32(K, tag, out) + sc_mc) / sc_mc;
+  const omarchy::ComputeKernel scores_kernel =
+      sc_mc == 1u ? omarchy::ComputeKernel::DepthAttentionScoresSg32M1F32
+      : sc_mc == 2u ? omarchy::ComputeKernel::DepthAttentionScoresSg32M2F32
+                    : omarchy::ComputeKernel::DepthAttentionScoresSg32F32;
   const char* split_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
   const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
   if (use_sg32 && !split_off && dch > 1u &&
@@ -25412,7 +25418,7 @@ void DepthAttention::eval_gpu(
     // Decode split: at decode sizes the fused kernel runs one workgroup per
     // (t, q) row, serializing M <= 32 dot scores over D plus the K * D
     // weighted sum onto a single GPU core. Split into an m-parallel scores
-    // pass (grid N x Q x ceil(M/4)) and a D-parallel mix pass (grid
+    // pass (grid N x Q x ceil(M/mc)) and a D-parallel mix pass (grid
     // N*Q x ceil(D/256)); each workgroup keeps the fused reduction order.
     // At prefill sizes N * Q already fills the device, so stay fused.
     array scores(
@@ -25428,7 +25434,7 @@ void DepthAttention::eval_gpu(
     std::array<omarchy::ComputeBinding, 4> sc_bindings{
         binding(b), binding(p), binding(q), binding(scores)};
     encoder.dispatch_compute(
-        omarchy::ComputeKernel::DepthAttentionScoresSg32F32,
+        scores_kernel,
         sc_bindings,
         sc_params,
         checked_u32(N, tag, out),
@@ -27023,7 +27029,13 @@ void DepthAttentionNorm::eval_gpu(
 
   const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
   const uint32_t dch = (checked_u32(D, tag, out) + 255u) / 256u;
-  const uint32_t mch = (checked_u32(K, tag, out) + 4u) / 4u;
+  const uint32_t sc_mc = omarchy::inkling_depth_scores_mchunk(
+      encoder.device().capabilities().device_name);
+  const uint32_t mch = (checked_u32(K, tag, out) + sc_mc) / sc_mc;
+  const omarchy::ComputeKernel scores_kernel =
+      sc_mc == 1u ? omarchy::ComputeKernel::DepthAttentionScoresSg32M1F32
+      : sc_mc == 2u ? omarchy::ComputeKernel::DepthAttentionScoresSg32M2F32
+                    : omarchy::ComputeKernel::DepthAttentionScoresSg32F32;
   const char* split_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
   const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
   if (use_sg32 && !split_off && dch > 1u &&
@@ -27052,7 +27064,7 @@ void DepthAttentionNorm::eval_gpu(
     std::array<omarchy::ComputeBinding, 4> sc_bindings{
         binding(blocks), binding(partial), binding(queries), binding(scores)};
     encoder.dispatch_compute(
-        omarchy::ComputeKernel::DepthAttentionScoresSg32F32,
+        scores_kernel,
         sc_bindings,
         sc_params,
         checked_u32(N, tag, out),

@@ -105,10 +105,16 @@ void reduce_and_store(uint tid, float val, uint slot, float scale) {
 
 void main() {
 #if defined(INKLING_SPLIT_SCORES)
-  // Split pass 1: m-parallel dot scores. Grid (N, Q, ceil(M/4)).
+  // Split pass 1: m-parallel dot scores. Grid (N, Q, ceil(M/MCHUNK)). The
+  // m-chunk width is a compile-time constant: a narrower chunk raises the
+  // workgroup count for latency-bound decode shapes without changing any
+  // dot's 256-lane element partition or reduction order (bit-identical).
+#ifndef INKLING_SCORES_MCHUNK
+#define INKLING_SCORES_MCHUNK 4u
+#endif
   uint t = gl_WorkGroupID.x;
   uint q = gl_WorkGroupID.y;
-  uint m0 = gl_WorkGroupID.z * 4u;
+  uint m0 = gl_WorkGroupID.z * INKLING_SCORES_MCHUNK;
   uint tid = gl_LocalInvocationID.x;
   uint N = params.count;
   uint Q = params.matrix_m;
@@ -118,7 +124,7 @@ void main() {
   if (t >= N || q >= Q || m0 >= M) {
     return;
   }
-  uint chunk = min(4u, M - m0);
+  uint chunk = min(INKLING_SCORES_MCHUNK, M - m0);
   uint q_base = params.aux_offset + q * D;
   float scale = params.alpha;
   uint o_base = params.output_offset + (t * Q + q) * 32u;

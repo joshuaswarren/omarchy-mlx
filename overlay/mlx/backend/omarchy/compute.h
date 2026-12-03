@@ -1854,6 +1854,14 @@ enum class ComputeKernel : uint16_t {
   // (shaders/gather_qmm_fp4_word.comp -DROWS_PER_SG=2). Appended before
   // Count so earlier ComputeKernel ids stay stable.
   GatherQmmFp4Word2BF16,
+  // Narrower m-chunk decode scores passes (shaders/depth_attention.comp with
+  // -DINKLING_SPLIT_SCORES=1 -DINKLING_SCORES_MCHUNK=2u/1u): each workgroup
+  // computes 2 or 1 of the M dot scores instead of 4, doubling/quadrupling
+  // the workgroup count at decode sizes without changing any dot's element
+  // partition or reduction order. Appended before Count so earlier
+  // ComputeKernel ids stay stable.
+  DepthAttentionScoresSg32M2F32,
+  DepthAttentionScoresSg32M1F32,
   Count,
 };
 

@@ -2583,4 +2583,27 @@ inline bool inkling_mg_predown_fast_part(const std::string& device_name) {
   return device_name.find("G13G") != std::string::npos;
 }
 
+// DepthAttentionScoresSg32 m-chunk width for the decode split scores pass
+// (depth_attention.comp -DINKLING_SCORES_MCHUNK): 4, 2 or 1 scores per
+// workgroup. Every width keeps each dot's 256-lane element partition and
+// reduction order, so the outputs are bit-identical across widths; only
+// the workgroup count changes. G17C (Apple M5 Max) defaults to 2 — its 40
+// cores want more in-flight workgroups at the latency-bound decode shapes
+// (N*Q <= 32). MLX_OMARCHY_INKLING_DEPTH_SCORES_MC pins 1/2/4 everywhere
+// for ABBA arms; other values and unset keep the part default. Pure.
+inline uint32_t inkling_depth_scores_mchunk(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_SCORES_MC")) {
+    if (std::strcmp(env, "1") == 0) {
+      return 1u;
+    }
+    if (std::strcmp(env, "2") == 0) {
+      return 2u;
+    }
+    if (std::strcmp(env, "4") == 0) {
+      return 4u;
+    }
+  }
+  return device_name.find("G17C") != std::string::npos ? 2u : 4u;
+}
+
 } // namespace mlx::core::omarchy

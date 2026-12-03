@@ -818,6 +818,8 @@
 #include "reduce_row_combine_bf16.h"
 #include "depth_attention_sg32_f32.h"
 #include "depth_attention_scores_sg32_f32.h"
+#include "depth_attention_scores_sg32_m2_f32.h"
+#include "depth_attention_scores_sg32_m1_f32.h"
 #include "depth_attention_mix_f32.h"
 #include "depth_attention_norm_mix_f32.h"
 #include "depth_attention_norm_apply_sg32_bf16.h"
@@ -2951,6 +2953,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {depth_attention_sg32_f32, depth_attention_sg32_f32_size};
     case ComputeKernel::DepthAttentionScoresSg32F32:
       return {depth_attention_scores_sg32_f32, depth_attention_scores_sg32_f32_size};
+    case ComputeKernel::DepthAttentionScoresSg32M2F32:
+      return {depth_attention_scores_sg32_m2_f32, depth_attention_scores_sg32_m2_f32_size};
+    case ComputeKernel::DepthAttentionScoresSg32M1F32:
+      return {depth_attention_scores_sg32_m1_f32, depth_attention_scores_sg32_m1_f32_size};
     case ComputeKernel::DepthAttentionMixF32:
       return {depth_attention_mix_f32, depth_attention_mix_f32_size};
     case ComputeKernel::DepthAttentionNormMixF32:
@@ -3664,6 +3670,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::DepthAttentionNormSg32BF16:
     case ComputeKernel::DepthAttentionSg32F32:
     case ComputeKernel::DepthAttentionScoresSg32F32:
+    case ComputeKernel::DepthAttentionScoresSg32M2F32:
+    case ComputeKernel::DepthAttentionScoresSg32M1F32:
     case ComputeKernel::DepthAttentionNormApplySg32BF16:
     case ComputeKernel::InklingRmsNormCastSg32BF16:
     case ComputeKernel::MatmulVecWideBF16:
