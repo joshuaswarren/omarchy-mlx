@@ -4068,6 +4068,126 @@ class TestHistogramFamily(unittest.TestCase):
         ro, rb = aten.log_sigmoid_forward(xo)
         ck("lsig_o", o, ro)
         ck("lsig_b", b, rb)
+    def test_misc_gather_backward_parity(self):
+        """PT-AL-aq: adaptive avg-pool backwards, cdist/pdist backwards,
+        _weight_norm_interface(+backward), affine_grid_generator and the
+        _embedding_bag forward tuple — parity vs aten."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+        aten = torch.ops.aten
+
+        def m(t):
+            return mx.array(t.detach().numpy())
+
+        def ck(name, got, ref, atol=1e-4):
+            g, r = np.array(got), ref.numpy()
+            self.assertTrue(np.allclose(g, r, atol=atol, rtol=1e-4,
+                                        equal_nan=True), (name,))
+
+        torch.manual_seed(0)
+        x = torch.randn(2, 2, 7, 9)
+        g = torch.randn(2, 2, 3, 5)
+        ck("aap2d", ATEN_TABLE["_adaptive_avg_pool2d_backward"](
+            m(g), m(x)), aten._adaptive_avg_pool2d_backward(g, x))
+        x3 = torch.randn(1, 2, 5, 6, 7)
+        g3 = torch.randn(1, 2, 2, 3, 4)
+        ck("aap3d", ATEN_TABLE["_adaptive_avg_pool3d_backward"](
+            m(g3), m(x3)), aten._adaptive_avg_pool3d_backward(g3, x3))
+
+        x1, x2 = torch.randn(3, 4), torch.randn(5, 4)
+        go = torch.randn(3, 5)
+        for p in (1.0, 2.0, 3.0):
+            d = aten._cdist_forward(x1, x2, p, None)
+            ck(f"cdistb{p}", ATEN_TABLE["_cdist_backward"](
+                m(go), m(x1), m(x2), p, m(d)),
+               aten._cdist_backward(go, x1, x2, p, d))
+        # batched cdist: each batch pair must stay independent
+        # (silent-mixing case) — plus the p=inf one-hot and p=0 edges
+        bx1, bx2 = torch.randn(4, 3, 4), torch.randn(4, 5, 4)
+        bgo = torch.randn(4, 3, 5)
+        for p in (1.0, 2.0, float("inf"), 0.0):
+            bd = aten._cdist_forward(bx1, bx2, p, None)
+            ck(f"cdistb_b{p}", ATEN_TABLE["_cdist_backward"](
+                m(bgo), m(bx1), m(bx2), p, m(bd)),
+               aten._cdist_backward(bgo, bx1, bx2, p, bd))
+        s4 = torch.randn(4, 3)
+        go2 = torch.randn(6)
+        for p in (1.0, 2.0, float("inf"), 0.0):
+            pd = aten._pdist_forward(s4, p)
+            ck(f"pdistb{p}", ATEN_TABLE["_pdist_backward"](
+                m(go2), m(s4), p, m(pd)),
+               aten._pdist_backward(go2, s4, p, pd))
+
+        v = torch.randn(3, 4)
+        for d, gs in ((0, 3), (1, 4)):
+            gwt = torch.rand(gs) + 0.5
+            w, n = ATEN_TABLE["_weight_norm_interface"](m(v), m(gwt), d)
+            rw, rn = aten._weight_norm_interface(v, gwt, d)
+            ck(f"wn_w{d}", w, rw)
+            ck(f"wn_n{d}", n, rn)
+            gw = torch.randn(3, 4)
+            gv, gg = ATEN_TABLE["_weight_norm_interface_backward"](
+                m(gw), m(v), m(gwt), m(rn), d)
+            rgv, rgg = aten._weight_norm_interface_backward(
+                gw, v, gwt, rn, d)
+            ck(f"wnb_v{d}", gv, rgv)
+            ck(f"wnb_g{d}", gg, rgg)
+        # fused kernel only covers first/last dim — middle/negative defers
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["_weight_norm_interface"](
+                m(v), m(torch.rand(4)), -1)
+
+        th = torch.tensor([[[1., 0., 0.5], [0., 1., 0.]]])
+        for ac in (True, False):
+            ck(f"aff{ac}", ATEN_TABLE["affine_grid_generator"](
+                m(th), [1, 1, 3, 4], ac),
+               aten.affine_grid_generator(th, [1, 1, 3, 4], ac), 1e-6)
+        # size-1 spatial axis: aten emits 0.0 for that axis with
+        # align_corners=True and a -1..1 ramp otherwise
+        for size, ac in (([1, 1, 1, 4], True), ([1, 1, 1, 4], False),
+                         ([1, 1, 3, 1], True), ([1, 1, 3, 1], False)):
+            ck(f"aff1_{size[2]}x{size[3]}_{ac}",
+               ATEN_TABLE["affine_grid_generator"](m(th), size, ac),
+               aten.affine_grid_generator(th, size, ac), 1e-6)
+
+        w = torch.randn(6, 4)
+        idx = torch.tensor([0, 1, 2, 3, 4, 5, 0])
+        off = torch.tensor([0, 3])
+        for mode in (0, 1, 2):
+            got = ATEN_TABLE["_embedding_bag"](
+                m(w), m(idx), m(off), False, mode, False, None, False, -1)
+            ref = aten._embedding_bag(w, idx, off, False, mode, False,
+                                      None, False, -1)
+            for i in range(4):
+                gi, ri = np.array(got[i]), ref[i].numpy()
+                self.assertEqual(gi.shape, ri.shape)
+                self.assertTrue(np.allclose(gi, ri, atol=1e-5),
+                                (mode, i))
+        psw = torch.tensor([1., 2., 1., 1., 1., 1., 1.])
+        got = ATEN_TABLE["_embedding_bag"](
+            m(w), m(idx), m(off), False, 0, False, m(psw), False, -1)
+        ref = aten._embedding_bag(w, idx, off, False, 0, False, psw,
+                                  False, -1)
+        ck("ebpsw", got[0], ref[0])
+        got = ATEN_TABLE["_embedding_bag"](
+            m(w), m(idx), m(off), False, 1, False, None, False, 1)
+        ref = aten._embedding_bag(w, idx, off, False, 1, False, None,
+                                  False, 1)
+        ck("ebpad", got[0], ref[0])
+        ck("ebpadbs", got[2], ref[2])
+        off2 = torch.tensor([0, 3, 7])
+        got = ATEN_TABLE["_embedding_bag"](
+            m(w), m(idx), m(off2), False, 0, False, None, True, -1)
+        ref = aten._embedding_bag(w, idx, off2, False, 0, False, None,
+                                  True, -1)
+        ck("ebilo", got[0], ref[0])
+        with self.assertRaises(NotImplementedError):
+            ATEN_TABLE["_embedding_bag"](
+                m(w), m(idx), m(off), False, 1, False,
+                m(torch.ones(7)), False, -1)
 
     def test_pad_ah_family_parity(self):
         """PT-AL-ah: constant_pad_nd, reflection/replication pads and
