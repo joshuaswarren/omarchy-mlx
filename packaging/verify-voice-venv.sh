@@ -76,19 +76,19 @@ print(f"ok: {len(modules)} voice modules import offline; en_core_web_sm loads")
 PY
 
 # The shipped sbgemm_ failure is an impostor libopenblas.so.0 binding
-# libtorch_cpu.so's need ahead of torch's bundled copy — the venv's torch
+# libtorch_cpu.so ahead of the torch bundled copy — the venv torch
 # must survive both shadow mechanisms after the soname rename.
 cc_bin=$(command -v cc || command -v gcc || true)
 if [[ -n $cc_bin ]]; then
   mkdir -p "$4/shadow"
-  printf 'int omx_shadow_stub(void){return 0;}\n' >"$4/shadow/stub.c"
+  printf "int omx_shadow_stub(void){return 0;}\n" >"$4/shadow/stub.c"
   "$cc_bin" -shared -fPIC -Wl,-soname,libopenblas.so.0 \
     -o "$4/shadow/libopenblas.so.0" "$4/shadow/stub.c"
-  env "LD_LIBRARY_PATH=$4/shadow" "$4/venv/bin/python" -c 'import torch' \
+  env "LD_LIBRARY_PATH=$4/shadow" "$4/venv/bin/python" -c "import torch" \
     >"$4/shadow-ldpath.log" 2>&1 ||
     { cat "$4/shadow-ldpath.log" >&2; exit 1; }
   env "LD_PRELOAD=$4/shadow/libopenblas.so.0" "$4/venv/bin/python" \
-    -c 'import torch' >"$4/shadow-preload.log" 2>&1 ||
+    -c "import torch" >"$4/shadow-preload.log" 2>&1 ||
     { cat "$4/shadow-preload.log" >&2; exit 1; }
   echo "==> import torch survives a libopenblas.so.0 shadow (LD_LIBRARY_PATH + LD_PRELOAD)"
 else
