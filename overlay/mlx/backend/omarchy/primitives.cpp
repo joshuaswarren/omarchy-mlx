@@ -11408,6 +11408,77 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     }
   }
   if (tile_path) {
+    // Fused single-pass 16x16x16 float16 NAX cooperative-matrix dense affine
+    // QMM prefill (shaders/qmm_prefill_coopmat16_nax_f16.comp): q4/q8
+    // g32/64/128, four 32-lane subgroups, 64x64x32 tile, 12 KiB shmem,
+    // arbitrary ragged M/N and batched 3D weights. Default ON on Apple M5 Max
+    // (G17C), replacing 8x8x8 fp32 coopmat and scalar FMA for float16
+    // quantized models. MLX_OMARCHY_QMM_NAX_F16=0 disables; =1 forces on.
+    {
+      constexpr uint32_t kQmmNaxF16SharedBytes =
+          (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u;
+      const char* nax_f16_env = omarchy::env_str("MLX_OMARCHY_QMM_NAX_F16");
+      const bool nax_f16_forced = nax_f16_env != nullptr &&
+          nax_f16_env[0] != '\0' && nax_f16_env[0] != '0';
+      const int nax_min_m = nax_f16_forced ? 8 : 16;
+      const bool nax_format_ok = (bits_ == 4 || bits_ == 8) &&
+          (group_size_ == 32 || group_size_ == 64 || group_size_ == 128);
+      const bool use_qmm_nax_f16 = rb_enabled && !coopmat_disabled &&
+          transpose_ && nax_format_ok &&
+          out.dtype() == float16 && x_d.dtype() == float16 &&
+          scales_d.dtype() == float16 && biases_d.dtype() == float16 &&
+          x.ndim() >= 2 && m >= nax_min_m && n > 0 &&
+          k > 0 && k % 32 == 0 && k % group_size_ == 0 &&
+          omarchy::qmm_prefill_nax_f16_default_part(coopmat_caps.device_name) &&
+          coopmat_caps.storage_buffer_16bit_access &&
+          coopmat_caps.shader_float16 && coopmat_caps.vulkan_memory_model &&
+          omarchy::cooperative_matrix_advertises(
+              coopmat_caps.cooperative_matrix_shapes,
+              omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
+          (coopmat_caps.subgroup_size == 32u ||
+           coopmat_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+          coopmat_caps.max_compute_work_group_invocations >= 128u &&
+          coopmat_caps.max_compute_work_group_size[0] >= 128u &&
+          kQmmNaxF16SharedBytes <= coopmat_caps.max_compute_shared_memory_size &&
+          encoder.device().compute().binding_limit() >= 5;
+      if (use_qmm_nax_f16) {
+        const auto& nax_hw = encoder.device().hardware_capabilities();
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            coopmat_caps,
+            true,
+            "QmmPrefillCoopmat16NaxF16",
+            "cooperative_matrix_fp16_16x16x16+subgroup_size==32||pin32_wg>=128",
+            nax_hw.storage_buffer_16bit_access && nax_hw.shader_float16 &&
+                nax_hw.vulkan_memory_model &&
+                omarchy::cooperative_matrix_advertises(
+                    nax_hw.cooperative_matrix_shapes,
+                    omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
+                (nax_hw.subgroup_size == 32u ||
+                 nax_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+                nax_hw.max_compute_work_group_invocations >= 128u &&
+                nax_hw.max_compute_work_group_size[0] >= 128u &&
+                nax_hw.max_compute_shared_memory_size >= kQmmNaxF16SharedBytes);
+        dispatch_qmm_out_rows(
+            encoder,
+            out,
+            bindings,
+            params,
+            [&](std::span<const omarchy::ComputeBinding> cb,
+                const omarchy::ComputeParams& cp) {
+              encoder.dispatch_compute(
+                  omarchy::ComputeKernel::QmmPrefillCoopmat16NaxF16,
+                  cb,
+                  cp,
+                  std::min((cp.matrix_n + 63u) / 64u,
+                           omarchy::kMaxComputeGroupCountX),
+                  std::min((cp.matrix_m + 63u) / 64u,
+                           omarchy::kMaxComputeGroupCountX),
+                  std::min(cp.shape[0], omarchy::kMaxComputeGroupCountX));
+            });
+        return;
+      }
+    }
     // bf16-activation scalar-FMA prefill: the bf16 build of the f16 FMA
     // kernel, wherever the cooperative route is not reachable for this
     // call (qmm_fma_reachable above requires !coopmat_reachable, which
