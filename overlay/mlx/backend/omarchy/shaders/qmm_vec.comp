@@ -972,7 +972,7 @@ uint q6_at(uint e, uint c0, uint c1, uint c2) {
 // shared-memory read per nibble replaces the multi-op unpackHalf2x16
 // decode chain on the lane-step critical path. Initialized once per
 // workgroup before the batch loop (see main()).
-shared float s_fp4_lut[16];
+shared vec2 s_fp4_lut[256];
 #endif
 
 #ifdef QMM_VEC_FP_WORD
@@ -5089,8 +5089,12 @@ void main() {
   uint column = gl_WorkGroupID.x * COLUMNS_PER_GROUP + column_slot;
   bool column_active = column < params.matrix_n;
 #ifdef QMM_VEC_FP_WORD
-  if (lane < 16u) {
-    s_fp4_lut[lane] = fp4_decode(lane);
+  // 256-entry byte-pair table: s_fp4_lut[b] holds both decoded nibbles
+  // of byte b (low nibble in .x, high in .y), so one shared read
+  // produces two elements. Four writes per lane cover the table once
+  // per workgroup.
+  for (uint i = lane; i < 256u; i += gl_WorkGroupSize.x) {
+    s_fp4_lut[i] = vec2(fp4_decode(i & 0xFu), fp4_decode(i >> 4u));
   }
   barrier();
 #endif
@@ -5169,22 +5173,30 @@ void main() {
           // kernel's x * (scale * fp4_decode(code)) chain exactly.
           // Folding raw codes first drops sixteen scale multiplies
           // from the lane-step dependency chain to two.
-          float v0 = s_fp4_lut[word_lo & 0xFu];
-          float v1 = s_fp4_lut[(word_lo >> 4u) & 0xFu];
-          float v2 = s_fp4_lut[(word_lo >> 8u) & 0xFu];
-          float v3 = s_fp4_lut[(word_lo >> 12u) & 0xFu];
-          float v4 = s_fp4_lut[(word_lo >> 16u) & 0xFu];
-          float v5 = s_fp4_lut[(word_lo >> 20u) & 0xFu];
-          float v6 = s_fp4_lut[(word_lo >> 24u) & 0xFu];
-          float v7 = s_fp4_lut[(word_lo >> 28u) & 0xFu];
-          float w0v = s_fp4_lut[word_hi & 0xFu];
-          float w1v = s_fp4_lut[(word_hi >> 4u) & 0xFu];
-          float w2v = s_fp4_lut[(word_hi >> 8u) & 0xFu];
-          float w3v = s_fp4_lut[(word_hi >> 12u) & 0xFu];
-          float w4v = s_fp4_lut[(word_hi >> 16u) & 0xFu];
-          float w5v = s_fp4_lut[(word_hi >> 20u) & 0xFu];
-          float w6v = s_fp4_lut[(word_hi >> 24u) & 0xFu];
-          float w7v = s_fp4_lut[(word_hi >> 28u) & 0xFu];
+          vec2 p0 = s_fp4_lut[word_lo & 0xFFu];
+          vec2 p1 = s_fp4_lut[(word_lo >> 8u) & 0xFFu];
+          vec2 p2 = s_fp4_lut[(word_lo >> 16u) & 0xFFu];
+          vec2 p3 = s_fp4_lut[word_lo >> 24u];
+          vec2 p4 = s_fp4_lut[word_hi & 0xFFu];
+          vec2 p5 = s_fp4_lut[(word_hi >> 8u) & 0xFFu];
+          vec2 p6 = s_fp4_lut[(word_hi >> 16u) & 0xFFu];
+          vec2 p7 = s_fp4_lut[word_hi >> 24u];
+          float v0 = p0.x;
+          float v1 = p0.y;
+          float v2 = p1.x;
+          float v3 = p1.y;
+          float v4 = p2.x;
+          float v5 = p2.y;
+          float v6 = p3.x;
+          float v7 = p3.y;
+          float w0v = p4.x;
+          float w1v = p4.y;
+          float w2v = p5.x;
+          float w3v = p5.y;
+          float w4v = p6.x;
+          float w5v = p6.y;
+          float w6v = p7.x;
+          float w7v = p7.y;
           precise float inner_lo = fma(
               x7, v7,
               fma(x6, v6,
