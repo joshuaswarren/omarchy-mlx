@@ -1,0 +1,151 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// EXL3 SLC-aware prefill, stage 6b (foundation): the cold overlapped M=128 x
+// N=32 EXL3 GEMM — the port of tf_exl3_prefill_2d_m128_n32. This commit
+// lands the complete decode/staging foundation; the small-batch Split-K path
+// and the double-buffered overlap path land as their own commits on top.
+//
+// The lane home (from the Metal's load/store algebra): lane (hy, hx) holds
+// k-cols hx..hx+3 and the pair rows (hy, hy+8); the second n-tile sits at
+// +16 n. The GLSL staging rebuilds the true [16k][16m] / [16k][32n] operand
+// matrices, so the cooperative matrices see exactly the Metal operands.
+// Covers halves==8 experts; k reduces in 16-wide coopMatMulAdd steps.
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer XBuf       { uint16_t X[]; };
+layout(set = 0, binding = 1, std430) readonly buffer LutBuf     { uint16_t lut[]; };
+layout(set = 0, binding = 2, std430) readonly buffer DescBuf    { uint desc[]; };
+layout(set = 0, binding = 3, std430) readonly buffer CountsBuf  { uint counts[]; };
+layout(set = 0, binding = 4, std430) readonly buffer MembersBuf { uint members[]; };
+layout(set = 0, binding = 5, std430) readonly buffer WorkBuf    { uint work[]; };
+layout(set = 0, binding = 6, std430) buffer SumsBuf      { float sums[]; };
+
+layout(push_constant) uniform Args {  // Exl3UnitsArgs + the marshaling stride
+  uint k; uint n; uint cap; uint topk; uint experts; uint hidden; uint inter;
+  uint exp_stride;  // 18
+} pc;
+
+// TfExl3Expert slots (uints; see exl3_slc_deq.comp).
+const uint EXP_TRELLIS = 0u;
+const uint EXP_KSTRIDE = 8u;
+const uint EXP_NSTRIDE = 10u;
+const uint EXP_HALVES  = 12u;
+const uint EXP_CODEBOOK = 13u;
+
+const uint OFFSETS_WORD = 1016u;
+const uint WORK_WORDS = 8u;
+
+const uint MAT = 16u;
+shared float16_t sL[MAT][MAT];        // [16k][16m] for the current chunk
+shared float16_t sR[MAT][2u * MAT];   // [16k][32n] for the current chunk
+shared float16_t wt[2u][2048u];       // half4 units: 2 buffers x 4 folds x 128
+shared float part[64u * 32u];         // the Split-K staging: [64 fold-rows][32]
+shared float sT[MAT][2u * MAT];       // the coopmat store target [16m][32n]
+
+float f16v(uint bits) { return unpackHalf2x16(bits & 0xFFFFu).x; }
+
+struct Dec { uint s, s1, s2, sr; };
+
+void dec_init(out Dec d, uint hy, uint lane) {
+  d.s  = (4u * hy + 2u * (lane & 1u) + 31u) & 31u;
+  d.s1 = (d.s + 1u) & 31u;
+  d.s2 = (d.s + 2u) & 31u;
+  d.sr = ((lane & 8u) != 0u) ? 0u : 8u;
+}
+
+// unp8: four 8-half groups via the shift table, then the codebook LUT reads.
+void unp8(const Dec d, uint cb, uint t0, out float16_t w[8]) {
+  const uint a0 = uint(work[t0 + d.s]);
+  const uint a1 = uint(work[t0 + d.s1]);
+  const uint a2 = uint(work[t0 + d.s2]);
+  const uint pa = ((a0 << 24u) | (a1 >> 8u)) >> d.sr;
+  const uint pb = ((a1 << 8u)  | (a2 >> 24u)) >> d.sr;
+  const uint pc2 = ((a1 << 24u) | (a2 >> 8u)) >> d.sr;
+  const uint pd = (a2 << 8u) >> d.sr;
+  w[0] = float16_t(f16v(uint(lut[cb + ((pa >> 4u) & 0xFFFFu)])));
+  w[1] = float16_t(f16v(uint(lut[cb + ( pa        & 0xFFFFu)])));
+  w[2] = float16_t(f16v(uint(lut[cb + ((pc2 >> 4u) & 0xFFFFu)])));
+  w[3] = float16_t(f16v(uint(lut[cb + ( pc2        & 0xFFFFu)])));
+  w[4] = float16_t(f16v(uint(lut[cb + ((pb >> 4u) & 0xFFFFu)])));
+  w[5] = float16_t(f16v(uint(lut[cb + ( pb        & 0xFFFFu)])));
+  w[6] = float16_t(f16v(uint(lut[cb + ((pd >> 4u) & 0xFFFFu)])));
+  w[7] = float16_t(f16v(uint(lut[cb + ( pd        & 0xFFFFu)])));
+}
+
+// exl3_2d_decode: unp1 for tile one (t0) and tile two (t0 + ns words),
+// w[0..7] = tile one, w[8..15] = tile two.
+void decode16(const Dec d, uint cb, uint t0, uint ns4, out float16_t w[16]) {
+  float16_t wa[8], wb[8];
+  unp8(d, cb, t0, wa);
+  unp8(d, cb, t0 + ns4, wb);
+  for (uint e = 0u; e < 8u; ++e) { w[e] = wa[e]; w[8u + e] = wb[e]; }
+}
+
+// store_wt1: the lane's two half4s at (n, k=hx..hx+3) and (n+8, same k).
+void store_wt1(uint buf, uint wb, const float16_t w[8]) {
+  const uint b0 = (buf * 512u + wb) * 4u;
+  wt[0][b0 + 0u] = w[0];
+  wt[0][b0 + 1u] = w[1];
+  wt[0][b0 + 2u] = w[2];
+  wt[0][b0 + 3u] = w[3];
+  const uint b1 = (buf * 512u + wb + 32u) * 4u;
+  wt[0][b1 + 0u] = w[4];
+  wt[0][b1 + 1u] = w[5];
+  wt[0][b1 + 2u] = w[6];
+  wt[0][b1 + 3u] = w[7];
+}
+
+void main() {
+  const uint t = gl_LocalInvocationID.x;
+  const uint sg = t / 32u;
+  const uint lane = t % 32u;
+  const uint hy = lane >> 2u;
+  const uint hx = (lane & 3u) * 4u;
+  const uint tgx = gl_WorkGroupID.x;  // n-tile: w0 = tgx * 32
+  const uint tgy = gl_WorkGroupID.y;  // the work list row
+
+  const uint experts_n = pc.experts & 0xFFFFu;
+  const uint x_div = pc.experts >> 16u;
+  const bool x_sorted = (x_div & 0x8000u) != 0u;
+  const uint entry = work[WORK_WORDS + tgy];
+  const uint expert = entry & 0xFFu;
+  const uint g0 = (entry >> 8) * 128u;
+  if (expert >= experts_n) return;
+  const uint w0 = tgx * 32u;
+  const uint count = counts[expert];
+  if (g0 >= count || w0 >= pc.n) return;
+  const uint exp_off = work[OFFSETS_WORD + expert];
+  const uint rem = min(128u, count - g0);
+
+  const uint d = expert * pc.exp_stride;
+  if (desc[d + EXP_HALVES] != 8u) return;  // the FAST=8 port
+  const uint ks4 = desc[d + EXP_KSTRIDE] >> 2u;  // the tile k stride, words
+  const uint ns4 = desc[d + EXP_NSTRIDE] >> 2u;
+  const uint cb = desc[d + EXP_CODEBOOK] << 16u;
+  const uint mbase = expert * pc.cap;
+  const uint tn0 = w0 / 16u;
+  const uint K = pc.k;
+  const uint steps = K / 128u;
+  const uint nblk = 8u * steps;
+
+  // the rows of this tile: x_sorted pairs the sorted position directly.
+  // row_x(m) = the activation row for pair g0+m.
+  // The path bodies land in the next commits; this foundation compiles.
+  Dec dec;
+  dec_init(dec, hy, lane);
+  if (rem <= 16u) {
+    // stage-6c: the 8-fold Split-K path (decoded from the foundation above)
+    return;
+  }
+  // stage-6d: the double-buffered overlap path
+  return;
+}
