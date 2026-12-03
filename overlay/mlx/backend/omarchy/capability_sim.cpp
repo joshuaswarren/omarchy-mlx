@@ -94,6 +94,24 @@ const SimulationProfile kProfiles[] = {
         -1,
     },
     {
+        "smem-pair-unmet",
+        "honeykrisp_fork",
+        "M1-fork capability set with shared_memory_limit_bytes cut to "
+        "19456: the InklingMessageGatePreDown pair budget (20496) is "
+        "unmet so the default falls to the token kernel while tile "
+        "(18944) and token (18432) stay admitted",
+        32,
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+            VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+            VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT,
+        kAllSubgroupOps,
+        1,
+        19456,
+        0,
+        0,
+        -1,
+    },
+    {
         "no-cooperative-matrix",
         "other",
         "Minimal generic device: no cooperative matrix, subgroup size "
