@@ -122,12 +122,72 @@ void main() {
   uint q_base = params.aux_offset + q * D;
   float scale = params.alpha;
   uint o_base = params.output_offset + (t * Q + q) * 32u;
-  const uint D_CHUNK = 4u;
   float a0 = 0.0;
   float a1 = 0.0;
   float a2 = 0.0;
   float a3 = 0.0;
   uint d = tid;
+  if (chunk == 4u && m0 + 3u < K) {
+    // Fast path: all four rows live in blocks. Hoist the row bases (one mul
+    // total), drop the per-element m<K select and chunk predicates, and run
+    // an 8-wide load block so more loads are in flight. The per-accumulator
+    // fma order stays element-ascending, so the reduction is bit-identical.
+    uint nd = N * D;
+    uint b0 = params.lhs_offset + (m0 * N + t) * D;
+    uint b1 = b0 + nd;
+    uint b2 = b1 + nd;
+    uint b3 = b2 + nd;
+    for (; d + 7u * 256u < D; d += 8u * 256u) {
+      float qv[8];
+      float s0[8];
+      float s1[8];
+      float s2[8];
+      float s3[8];
+      [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        uint di = d + i * 256u;
+        qv[i] = queries_data.values[q_base + di];
+        s0[i] = blocks_data.values[b0 + di];
+        s1[i] = blocks_data.values[b1 + di];
+        s2[i] = blocks_data.values[b2 + di];
+        s3[i] = blocks_data.values[b3 + di];
+      }
+      [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        a0 = fma(s0[i], qv[i], a0);
+        a1 = fma(s1[i], qv[i], a1);
+        a2 = fma(s2[i], qv[i], a2);
+        a3 = fma(s3[i], qv[i], a3);
+      }
+    }
+    for (; d + 3u * 256u < D; d += 4u * 256u) {
+      float qv[4];
+      float s0[4];
+      float s1[4];
+      float s2[4];
+      float s3[4];
+      [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        uint di = d + i * 256u;
+        qv[i] = queries_data.values[q_base + di];
+        s0[i] = blocks_data.values[b0 + di];
+        s1[i] = blocks_data.values[b1 + di];
+        s2[i] = blocks_data.values[b2 + di];
+        s3[i] = blocks_data.values[b3 + di];
+      }
+      [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        a0 = fma(s0[i], qv[i], a0);
+        a1 = fma(s1[i], qv[i], a1);
+        a2 = fma(s2[i], qv[i], a2);
+        a3 = fma(s3[i], qv[i], a3);
+      }
+    }
+    for (; d < D; d += 256u) {
+      float qv = queries_data.values[q_base + d];
+      a0 = fma(blocks_data.values[b0 + d], qv, a0);
+      a1 = fma(blocks_data.values[b1 + d], qv, a1);
+      a2 = fma(blocks_data.values[b2 + d], qv, a2);
+      a3 = fma(blocks_data.values[b3 + d], qv, a3);
+    }
+  } else {
+  const uint D_CHUNK = 4u;
   for (; d + (D_CHUNK - 1u) * 256u < D; d += D_CHUNK * 256u) {
     float qv[D_CHUNK];
     float s0[D_CHUNK];
@@ -155,6 +215,7 @@ void main() {
     if (chunk > 1u) a1 = fma(read_state(m0 + 1u, K, t, N, D, d), qv, a1);
     if (chunk > 2u) a2 = fma(read_state(m0 + 2u, K, t, N, D, d), qv, a2);
     if (chunk > 3u) a3 = fma(read_state(m0 + 3u, K, t, N, D, d), qv, a3);
+  }
   }
   uint sg = tid >> 5u;
   uint lane = tid & 31u;
