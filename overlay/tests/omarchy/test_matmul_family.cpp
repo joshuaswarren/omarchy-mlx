@@ -3281,7 +3281,7 @@ TEST_CASE("gather qmm 2-bit bf16 decode: the default route and the scalar kernel
     };
     std::vector<float> scalar_out = run_once(false);
     std::vector<float> default_out = run_once(true);
-    // On a device with 32-lane subgroups the default route is the subgroup kernel and the sum
+    // On a device with 32-lane subgroups the default route is the word-per-lane kernel and the sum
     // order differs from the scalar kernel, so the routes are compared with the host reference
     // and with each other inside the bf16 rounding band.
     double ref_max = 0.0;
@@ -9545,21 +9545,13 @@ TEST_CASE("gather_qmm bf16 4-bit decode equals quantized_matmul per selected exp
   }
 }
 
-struct GatherQmmWord2Gate {
-  GatherQmmWord2Gate() {
-    setenv("MLX_OMARCHY_GATHER_QMM_WORD2", "1", 1);
-  }
-  ~GatherQmmWord2Gate() {
-    unsetenv("MLX_OMARCHY_GATHER_QMM_WORD2");
-  }
-};
-
-// The 2-bit route is opt-in (MLX_OMARCHY_GATHER_QMM_WORD2=1). Then bf16 2-bit group-64 and group-128
-// transposed gather_qmm at one row per index (the decode shape) takes the 2-bit word-per-lane kernel
-// on a 32-lane subgroup device. A 2-bit form has no dense twin, so each output is checked against a
-// host float64 contraction of the same bf16 inputs: within 1.5 bf16 steps of the largest output of
-// its call. With the switch unset the route must not be taken and the same bound must hold.
-TEST_CASE("gather_qmm bf16 2-bit decode is opt-in and within 1.5 bf16 steps of fp64") {
+// The 2-bit route is on by default (MLX_OMARCHY_GATHER_QMM_WORD2=0 turns it off). Then bf16 2-bit
+// group-64 and group-128 transposed gather_qmm at one row per index (the decode shape) takes the
+// 2-bit word-per-lane kernel on a 32-lane subgroup device. A 2-bit form has no dense twin, so each
+// output is checked against a host float64 contraction of the same bf16 inputs: within 1.5 bf16 steps
+// of the largest output of its call. With the switch at 0 the route must not be taken and the same
+// bound must hold.
+TEST_CASE("gather_qmm bf16 2-bit decode is default-on and within 1.5 bf16 steps of fp64") {
   if (!compute_available()) {
     return;
   }
@@ -9602,12 +9594,12 @@ TEST_CASE("gather_qmm bf16 2-bit decode is opt-in and within 1.5 bf16 steps of f
     }
     array lhs(lhs_values.begin(), Shape{top}, uint32);
     array rhs(picked.begin(), Shape{top}, uint32);
-    GatherQmmWord2Gate word2_scope;
+    EnvGuard word2_scope("MLX_OMARCHY_GATHER_QMM_WORD2");
     for (bool switch_on : {true, false}) {
       if (switch_on) {
-        setenv("MLX_OMARCHY_GATHER_QMM_WORD2", "1", 1);
-      } else {
         unsetenv("MLX_OMARCHY_GATHER_QMM_WORD2");
+      } else {
+        setenv("MLX_OMARCHY_GATHER_QMM_WORD2", "0", 1);
       }
       array gathered = gather_qmm(
           x, w, scales, biases, lhs, rhs, true, shape.group, 2, "affine", std::nullopt, false, stream);
