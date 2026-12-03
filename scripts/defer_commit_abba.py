@@ -79,7 +79,10 @@ def run_leg(arm, env_name, arms, model, prompt, tokens, wheel, extra):
         cmd += ["--wheel", str(wheel)]
     cmd += list(extra)
     env = dict(os.environ)
-    env[env_name] = arms[arm]
+    if arms[arm] == "unset":
+        env.pop(env_name, None)
+    else:
+        env[env_name] = arms[arm]
     proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if proc.returncode != 0:
         tail = "\n".join((proc.stderr or proc.stdout).splitlines()[-10:])
@@ -172,8 +175,11 @@ def main():
     ap.add_argument("--wheel", help="wheel file for provenance assertion")
     ap.add_argument("--arm-env", default="MLX_OMARCHY_DEFER_COMMIT",
                     help="env var the A/B arms set (default: defer commit)")
-    ap.add_argument("--a", default="0", help="value for arm A")
-    ap.add_argument("--b", default="1", help="value for arm B")
+    ap.add_argument("--a", default="0",
+                    help="value for arm A; 'unset' pops the variable so "
+                    "the leg runs the shipped default")
+    ap.add_argument("--b", default="1",
+                    help="value for arm B; 'unset' pops the variable")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("extra", nargs="*", help="extra bench_decode.py args")
     args = ap.parse_args()

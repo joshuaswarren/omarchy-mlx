@@ -3,11 +3,14 @@
 
 Every gate row in device.h that lacks a G17 device string defaults its
 fast path OFF on M5; each row reads an env override (getenv, set-nonzero
-means on) so one wheel can measure every path. This driver runs
-defer_commit_abba.py once per knob — arm A pins the value off, arm B
-pins it on — and appends one TSV row per measurement. A knob that wins
-on hardware is a candidate for a measured G17 default row; the receipts
-behind the G14C/G13C/G18G rows came out of sweeps like this.
+means on) so one wheel can measure every path. A few envs read outside
+device.h ship ON or valued on M5 (e.g. MLX_OMARCHY_QMV_SMALL_T's cap,
+MLX_OMARCHY_GDN_CONV_DELTA's fused op) — so this driver runs
+defer_commit_abba.py once per knob with arm A UNSET (the shipped
+default, whatever it is) and arm B pinning the candidate value, and
+appends one TSV row per measurement. A knob that wins on hardware is a
+candidate for a measured G17 default row; the receipts behind the
+G14C/G13C/G18G rows came out of sweeps like this.
 
 The ABBA asserts identical ids_sha256_16 across all legs. Most R2S/pure
 variants are documented bit-identical, so a divergence means the knob
@@ -140,9 +143,12 @@ KNOBS = [
 ]
 
 
+ARM_A = "unset"
+
+
 def run_abba(env_name, value, args):
     cmd = [sys.executable, str(ABBA), "--arm-env", env_name,
-           "--a", "0", "--b", value, "--model", args.model,
+           "--a", ARM_A, "--b", value, "--model", args.model,
            "--prompt", args.prompt, "--tokens", str(args.tokens),
            "--cycles", str(args.cycles)]
     if args.wheel:
@@ -203,7 +209,7 @@ def main():
     with out_path.open("a") as out:
         if new_file:
             out.write("tier\tenv\tvalue\ta_median\tb_median\tspeedup\t"
-                      "identical\tstatus\n")
+                      "identical\tstatus\ta_arm\n")
         for tier, env_name, value, note in rows:
             if (env_name, value) in done:
                 print(f"skip {env_name}={value} (already in {args.out})")
@@ -223,7 +229,7 @@ def main():
                 print(tail, file=sys.stderr)
             out.write(f"{tier}\t{env_name}\t{value}\t"
                       f"{a_m or ''}\t{b_m or ''}\t{sp or ''}\t"
-                      f"{ident}\t{status}\n")
+                      f"{ident}\t{status}\t{ARM_A}\n")
             out.flush()
             print(f"   -> speedup={sp} identical={ident} {status}",
                   flush=True)
