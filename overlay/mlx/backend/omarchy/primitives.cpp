@@ -1541,12 +1541,41 @@ void dispatch_matmul(
       (splitk_env == nullptr || splitk_env[0] != '0') && batch_count == 1u &&
       params.matrix_m <= 16u && params.matrix_k >= 32u &&
       (splitk_outputs <= 256u ||
-       (params.matrix_m == 1u && (b_transposed || params.matrix_k <= 128u))) &&
+       (params.matrix_m == 1u && (b_transposed || params.matrix_k <= 128u)) ||
+       (b_transposed && params.matrix_n <= 512u && params.matrix_k >= 2048u)) &&
       splitk_groups <= omarchy::kMaxComputeGroupCountX &&
       (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 256u) &&
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
   if (splitk_f32) {
     const auto& splitk_hw = encoder.device().hardware_capabilities();
+    const uint64_t vec4_col_groups =
+        (static_cast<uint64_t>(params.matrix_n) + 3u) / 4u;
+    const uint64_t vec4_row_groups =
+        (static_cast<uint64_t>(params.matrix_m) + 3u) / 4u;
+    const bool use_splitk_vec4 = !a_transposed && b_transposed &&
+        (params.matrix_k % 128u) == 0u && (params.lhs_offset % 4u) == 0u &&
+        (params.rhs_offset % 4u) == 0u && (params.lhs_gap % 4u) == 0u &&
+        (params.rhs_gap % 4u) == 0u &&
+        vec4_col_groups <= omarchy::kMaxComputeGroupCountX &&
+        (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 128u);
+    if (use_splitk_vec4) {
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          caps,
+          use_splitk_vec4,
+          "MatmulSplitKVec4F32",
+          "subgroup_size==32||pin32_wg>=128+subgroup_ops_mask[ARITHMETIC]",
+          (splitk_hw.subgroup_size == 32u || splitk_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+              (splitk_hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0);
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::MatmulSplitKVec4F32,
+          bindings,
+          params,
+          static_cast<uint32_t>(vec4_col_groups),
+          static_cast<uint32_t>(vec4_row_groups),
+          1u);
+      return;
+    }
     omarchy::capsim::require_backed(
         encoder.device(),
         caps,
@@ -4572,6 +4601,31 @@ void dispatch_gather_qmm(
         encoder.dispatch_compute(
             out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmQ4W2R4S8F16
                                    : omarchy::ComputeKernel::GatherQmmQ4W2R4S8BF16,
+            direct_bindings,
+            params,
+            std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
+            1u,
+            (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+                omarchy::kMaxComputeGroupCountX);
+        return;
+      }
+      const char* q3_uvec4_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_Q3_UVEC4");
+      const bool use_q3_uvec4 = word_stream && bits == 3 &&
+          (group_size == 64 || group_size == 128) &&
+          q3_uvec4_env != nullptr && q3_uvec4_env[0] == '1' &&
+          (k % 128) == 0 && (params.rhs_offset & 3u) == 0u &&
+          (params.lhs_offset % 8u) == 0u &&
+          (word_caps.subgroup_size == 32u ||
+           word_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+          word_caps.max_compute_work_group_invocations >= 256u &&
+          word_caps.max_compute_work_group_size[0] >= 256u;
+      if (use_q3_uvec4) {
+        const uint64_t wg_per_batch = (static_cast<uint64_t>(n) + 15u) / 16u;
+        const uint32_t total_wgs = checked_u32(
+            static_cast<uint64_t>(index_count) * wg_per_batch, tag, out);
+        encoder.dispatch_compute(
+            out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmQ3Vec4F16
+                                   : omarchy::ComputeKernel::GatherQmmQ3Vec4BF16,
             direct_bindings,
             params,
             std::min(total_wgs, omarchy::kMaxComputeGroupCountX),

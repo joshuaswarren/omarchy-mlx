@@ -1850,6 +1850,13 @@ enum class ComputeKernel : uint16_t {
   // GatherQmmWordQ3*). Appended before Count so earlier ids stay stable.
   GatherQmmWordQ3FastBF16,
   GatherQmmWordQ3FastF16,
+  // Vectorized vec4 small-M float32 split-K GEMV with 4-row B reuse
+  // (shaders/matmul_splitk_vec4_f32.comp, 128-lane WG). Appended before Count.
+  MatmulSplitKVec4F32,
+  // 256-thread R2S8 uvec4-coalesced 3-bit gathered affine matvec
+  // (shaders/gather_qmm_q3_uvec4.comp). Appended before Count.
+  GatherQmmQ3Vec4BF16,
+  GatherQmmQ3Vec4F16,
   Count,
 };
 

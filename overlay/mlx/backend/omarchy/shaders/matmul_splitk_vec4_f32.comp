@@ -1,0 +1,154 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Vectorized vec4 small-M float32 matmul with K spread over a 32-lane subgroup
+// (untransposed A [M, K], transposed B [N, K], K % 128 == 0, 16-byte aligned
+// offsets and row strides).
+//
+// Each 32-lane subgroup owns one output column and up to 4 rows of A, sharing
+// every 16-byte vec4 load of B across the active rows (4x fewer B reads at
+// M >= 4, 4x fewer loads and loop iterations than scalar matmul_splitk_f32.comp).
+// 128-thread workgroup (4 columns/WG) gives 64 WGs on N=256 (filling 40-core
+// GPUs even at M=1). Grid = (ceil(N / 4), ceil(M / 4), 1).
+
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputA {
+  vec4 values[];
+} input_a;
+layout(set = 0, binding = 1, std430) readonly buffer InputB {
+  vec4 values[];
+} input_b;
+layout(set = 0, binding = 2, std430) readonly buffer InputC {
+  float values[];
+} input_c;
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+  uint lhs_gap;
+  uint rhs_gap;
+} params;
+
+void store_out(uint row, uint col, float total) {
+  uint out_idx = row * params.matrix_n + col;
+  float value = params.alpha * total;
+  if ((params.flags & 2u) != 0u) {
+    uint c_index = params.aux_size == 1u ? 0u : out_idx % params.aux_size;
+    value += params.beta * input_c.values[params.aux_offset + c_index];
+  }
+  output_data.values[params.output_offset + out_idx] = value;
+}
+
+void main() {
+  uint lane = gl_LocalInvocationID.x & 31u;
+  uint col = gl_WorkGroupID.x * 4u + (gl_LocalInvocationID.x >> 5u);
+  uint row0 = gl_WorkGroupID.y * 4u;
+  if (col >= params.matrix_n || row0 >= params.matrix_m) {
+    return;
+  }
+  uint r_cnt = min(4u, params.matrix_m - row0);
+  uint k_vecs = params.matrix_k >> 2u;
+  uint bp = ((params.rhs_offset + col * params.rhs_gap) >> 2u) + lane;
+  uint ap0 = ((params.lhs_offset + row0 * params.lhs_gap) >> 2u) + lane;
+
+  if (r_cnt == 1u) {
+    vec4 acc0 = vec4(0.0);
+    for (uint k = lane; k < k_vecs; k += 32u) {
+      acc0 = fma(input_a.values[ap0], input_b.values[bp], acc0);
+      ap0 += 32u;
+      bp += 32u;
+    }
+    float total0 = subgroupAdd((acc0.x + acc0.y) + (acc0.z + acc0.w));
+    if (lane == 0u) {
+      store_out(row0, col, total0);
+    }
+    return;
+  }
+
+  uint a_stride = params.lhs_gap >> 2u;
+  uint ap1 = ap0 + a_stride;
+  if (r_cnt == 4u) {
+    uint ap2 = ap1 + a_stride;
+    uint ap3 = ap2 + a_stride;
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    vec4 acc2 = vec4(0.0);
+    vec4 acc3 = vec4(0.0);
+    for (uint k = lane; k < k_vecs; k += 32u) {
+      vec4 bv = input_b.values[bp];
+      acc0 = fma(input_a.values[ap0], bv, acc0);
+      acc1 = fma(input_a.values[ap1], bv, acc1);
+      acc2 = fma(input_a.values[ap2], bv, acc2);
+      acc3 = fma(input_a.values[ap3], bv, acc3);
+      ap0 += 32u;
+      ap1 += 32u;
+      ap2 += 32u;
+      ap3 += 32u;
+      bp += 32u;
+    }
+    float total0 = subgroupAdd((acc0.x + acc0.y) + (acc0.z + acc0.w));
+    float total1 = subgroupAdd((acc1.x + acc1.y) + (acc1.z + acc1.w));
+    float total2 = subgroupAdd((acc2.x + acc2.y) + (acc2.z + acc2.w));
+    float total3 = subgroupAdd((acc3.x + acc3.y) + (acc3.z + acc3.w));
+    if (lane == 0u) {
+      store_out(row0, col, total0);
+      store_out(row0 + 1u, col, total1);
+      store_out(row0 + 2u, col, total2);
+      store_out(row0 + 3u, col, total3);
+    }
+    return;
+  }
+
+  uint ap2 = r_cnt == 3u ? (ap1 + a_stride) : ap1;
+  vec4 acc0 = vec4(0.0);
+  vec4 acc1 = vec4(0.0);
+  vec4 acc2 = vec4(0.0);
+  for (uint k = lane; k < k_vecs; k += 32u) {
+    vec4 bv = input_b.values[bp];
+    acc0 = fma(input_a.values[ap0], bv, acc0);
+    acc1 = fma(input_a.values[ap1], bv, acc1);
+    if (r_cnt == 3u) {
+      acc2 = fma(input_a.values[ap2], bv, acc2);
+    }
+    ap0 += 32u;
+    ap1 += 32u;
+    ap2 += 32u;
+    bp += 32u;
+  }
+  float total0 = subgroupAdd((acc0.x + acc0.y) + (acc0.z + acc0.w));
+  float total1 = subgroupAdd((acc1.x + acc1.y) + (acc1.z + acc1.w));
+  float total2 = r_cnt == 3u ? subgroupAdd((acc2.x + acc2.y) + (acc2.z + acc2.w)) : 0.0;
+  if (lane == 0u) {
+    store_out(row0, col, total0);
+    store_out(row0 + 1u, col, total1);
+    if (r_cnt == 3u) {
+      store_out(row0 + 2u, col, total2);
+    }
+  }
+}

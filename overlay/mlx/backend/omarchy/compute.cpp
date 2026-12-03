@@ -165,6 +165,7 @@
 #include "matmul_vec_f32.h"
 #include "matmul_vec_multi_bf16.h"
 #include "matmul_splitk_f32.h"
+#include "matmul_splitk_vec4_f32.h"
 #include "select_bf16.h"
 #include "select_f16.h"
 #include "select_f32.h"
@@ -837,6 +838,8 @@
 #include "gather_qmm_word_q3_f16.h"
 #include "gather_qmm_word_q3_fast_bf16.h"
 #include "gather_qmm_word_q3_fast_f16.h"
+#include "gather_qmm_q3_uvec4_bf16.h"
+#include "gather_qmm_q3_uvec4_f16.h"
 #include "gather_qmm_word_q5_bf16.h"
 #include "gather_qmm_word_q5_f16.h"
 #include "fft_f32.h"
@@ -1128,6 +1131,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {matmul_vec_multi_bf16, matmul_vec_multi_bf16_size};
     case ComputeKernel::MatmulSplitKF32:
       return {matmul_splitk_f32, matmul_splitk_f32_size};
+    case ComputeKernel::MatmulSplitKVec4F32:
+      return {matmul_splitk_vec4_f32, matmul_splitk_vec4_f32_size};
     case ComputeKernel::SoftmaxF32:
       return {softmax_f32, softmax_f32_size};
     case ComputeKernel::SoftmaxF16:
@@ -3036,6 +3041,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_word_q3_fast_bf16, gather_qmm_word_q3_fast_bf16_size};
     case ComputeKernel::GatherQmmWordQ3FastF16:
       return {gather_qmm_word_q3_fast_f16, gather_qmm_word_q3_fast_f16_size};
+    case ComputeKernel::GatherQmmQ3Vec4BF16:
+      return {gather_qmm_q3_uvec4_bf16, gather_qmm_q3_uvec4_bf16_size};
+    case ComputeKernel::GatherQmmQ3Vec4F16:
+      return {gather_qmm_q3_uvec4_f16, gather_qmm_q3_uvec4_f16_size};
     case ComputeKernel::GatherQmmWordQ5BF16:
       return {gather_qmm_word_q5_bf16, gather_qmm_word_q5_bf16_size};
     case ComputeKernel::GatherQmmWordQ5F16:
@@ -3557,6 +3566,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherInt8MatmulF32CoopOp:
     case ComputeKernel::Int8MatmulS8Coop16Op:
     case ComputeKernel::GatherInt8MatmulS8Coop16Op:
+    case ComputeKernel::MatmulSplitKVec4F32:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and
@@ -3666,6 +3676,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::MatmulSplitKF32:
     case ComputeKernel::GatherQmmQ4W2R4S8BF16:
     case ComputeKernel::GatherQmmQ4W2R4S8F16:
+    case ComputeKernel::GatherQmmQ3Vec4BF16:
+    case ComputeKernel::GatherQmmQ3Vec4F16:
       return 256u;
 
     // 320-lane workgroups (SLOTS_PER_GROUP=10).
