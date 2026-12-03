@@ -4522,8 +4522,12 @@ void dispatch_gather_qmm(
         (word_env == nullptr || word_env[0] != '0');
     const bool word2 = bits == 2 && (group_size == 64 || group_size == 128) &&
         (word2_env == nullptr || word2_env[0] != '0');
+    const bool word4_f16 = word4 && out.dtype() == float16 &&
+        x.dtype() == float16 && scales_d.dtype() == float16 &&
+        biases_d->dtype() == float16;
     if (word_stream ||
-        (!use_sub_q3 && (word4 || word2) && out.dtype() == bfloat16 && params.lhs_offset % 8 == 0)) {
+        (!use_sub_q3 && (((word4 || word2) && out.dtype() == bfloat16) || word4_f16) &&
+         params.lhs_offset % 8 == 0)) {
       const auto& word_caps = encoder.device().capabilities();
       omarchy::capsim::require_backed(
           encoder.device(),
@@ -4540,15 +4544,18 @@ void dispatch_gather_qmm(
             VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0));
       params.shape[2] = static_cast<uint32_t>(scales_d.offset() / 2);
       params.shape[3] = static_cast<uint32_t>(biases_d->offset() / 2);
-      const uint32_t word_groups = (params.count + 3u) / 4u;
+      const uint64_t sg_per_batch = (static_cast<uint64_t>(n) + 3u) / 4u;
+      const uint64_t total_sgs = static_cast<uint64_t>(index_count) * sg_per_batch;
+      const uint32_t word_groups = checked_u32((total_sgs + 3u) / 4u, tag, out);
       encoder.dispatch_compute(
           word_stream
               ? (bits == 3 ? (out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmWordQ3F16
                                                      : omarchy::ComputeKernel::GatherQmmWordQ3BF16)
                            : (out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmWordQ5F16
                                                      : omarchy::ComputeKernel::GatherQmmWordQ5BF16))
-          : word2 ? omarchy::ComputeKernel::GatherQmmWord2BF16
-                  : omarchy::ComputeKernel::GatherQmmWordBF16,
+          : word2     ? omarchy::ComputeKernel::GatherQmmWord2BF16
+          : word4_f16 ? omarchy::ComputeKernel::GatherQmmWordF16
+                      : omarchy::ComputeKernel::GatherQmmWordBF16,
           direct_bindings,
           params,
           std::min(word_groups, omarchy::kMaxComputeGroupCountX),

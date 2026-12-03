@@ -9551,6 +9551,101 @@ TEST_CASE("gather_qmm bf16 4-bit decode equals quantized_matmul per selected exp
   }
 }
 
+TEST_CASE("gather_qmm f16 4-bit decode takes GatherQmmWordF16 and matches dense quantized_matmul") {
+  if (!compute_available() || !float16_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  EnvGuard word_env("MLX_OMARCHY_GATHER_QMM_WORD");
+  unsetenv("MLX_OMARCHY_GATHER_QMM_WORD");
+  const auto& caps = omarchy::device(0).capabilities();
+  const bool subgroup_ready =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0 &&
+      caps.storage_buffer_16bit_access &&
+      omarchy::gather_qmm_sub_default_part(caps.device_name);
+  constexpr int experts = 6;
+  constexpr int top = 5;
+  struct Dims {
+    int k, n;
+  };
+  for (Dims shape : {Dims{512, 21}, Dims{1024, 16}}) {
+    std::vector<float> matrix(static_cast<size_t>(experts) * shape.n * shape.k);
+    for (size_t i = 0; i < matrix.size(); ++i) {
+      matrix[i] = static_cast<float>(static_cast<int>((i * 37u) % 61u) - 30) * 0.03125f;
+    }
+    HostQuantizedWeights weights =
+        host_affine_quantize(matrix, experts * shape.n, shape.k, 64, 4);
+    weights.scales = round_trip(stream, weights.scales, float16);
+    weights.biases = round_trip(stream, weights.biases, float16);
+    array w(weights.words.begin(), Shape{experts, shape.n, shape.k / 8}, uint32);
+    array scales = astype(
+        array(weights.scales.begin(), Shape{experts, shape.n, shape.k / 64}, float32),
+        float16,
+        stream);
+    array biases = astype(
+        array(weights.biases.begin(), Shape{experts, shape.n, shape.k / 64}, float32),
+        float16,
+        stream);
+    std::vector<float> x_values(static_cast<size_t>(top) * shape.k);
+    for (size_t i = 0; i < x_values.size(); ++i) {
+      x_values[i] = static_cast<float>(static_cast<int>((i * 43u) % 53u) - 26) * 0.0625f;
+    }
+    x_values = round_trip(stream, x_values, float16);
+    array x = astype(array(x_values.begin(), Shape{top, 1, shape.k}, float32), float16, stream);
+    std::vector<uint32_t> lhs_values(top);
+    for (int j = 0; j < top; ++j) {
+      lhs_values[j] = static_cast<uint32_t>(j);
+    }
+    const std::vector<uint32_t> picked{3, 0, 5, 3, 1};
+    array lhs(lhs_values.begin(), Shape{top}, uint32);
+    array rhs(picked.begin(), Shape{top}, uint32);
+    array gathered = gather_qmm(
+        x, w, scales, biases, lhs, rhs, true, 64, 4, "affine", std::nullopt, false, stream);
+    gathered.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    if (subgroup_ready) {
+      CHECK_EQ(
+          omarchy::trace::counters().last_dispatched_kernel.load(),
+          static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmWordF16));
+    }
+    auto got = readback_f32(stream, gathered);
+    REQUIRE_EQ(got.size(), static_cast<size_t>(top) * shape.n);
+    for (int j = 0; j < top; ++j) {
+      const int e = static_cast<int>(picked[j]);
+      array w_e = slice(w, {e, 0, 0}, {e + 1, shape.n, shape.k / 8}, stream);
+      array s_e = slice(scales, {e, 0, 0}, {e + 1, shape.n, shape.k / 64}, stream);
+      array b_e = slice(biases, {e, 0, 0}, {e + 1, shape.n, shape.k / 64}, stream);
+      array x_j = slice(x, {j, 0, 0}, {j + 1, 1, shape.k}, stream);
+      auto dense = readback_f32(
+          stream,
+          quantized_matmul(
+              reshape(x_j, Shape{1, shape.k}, stream),
+              reshape(w_e, Shape{shape.n, shape.k / 8}, stream),
+              reshape(s_e, Shape{shape.n, shape.k / 64}, stream),
+              reshape(b_e, Shape{shape.n, shape.k / 64}, stream),
+              true, 64, 4, "affine", stream));
+      double max_abs = 1e-6;
+      for (float v : dense) {
+        max_abs = std::max(max_abs, std::fabs(static_cast<double>(v)));
+      }
+      for (int c = 0; c < shape.n; ++c) {
+        CHECK(std::fabs(static_cast<double>(got[j * shape.n + c]) - dense[c]) <=
+              2e-3 * max_abs + 2e-3);
+      }
+    }
+    setenv("MLX_OMARCHY_GATHER_QMM_WORD", "0", 1);
+    array off_out = gather_qmm(
+        x, w, scales, biases, lhs, rhs, true, 64, 4, "affine", std::nullopt, false, stream);
+    off_out.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    CHECK_NE(
+        omarchy::trace::counters().last_dispatched_kernel.load(),
+        static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmWordF16));
+    unsetenv("MLX_OMARCHY_GATHER_QMM_WORD");
+  }
+}
+
 // The 2-bit route is on by default (MLX_OMARCHY_GATHER_QMM_WORD2=0 turns it off). Then bf16 2-bit
 // group-64 and group-128 transposed gather_qmm at one row per index (the decode shape) takes the
 // 2-bit word-per-lane kernel on a 32-lane subgroup device. A 2-bit form has no dense twin, so each
