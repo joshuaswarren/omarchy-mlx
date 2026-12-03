@@ -4981,6 +4981,18 @@ def _gaussian_nll(a, t, var, full=False, eps=1e-6, reduction=1):
         loss = loss + 0.5 * float(np.log(2 * np.pi))
     return _reduce_loss(loss, "aten.gaussian_nll_loss", reduction)
 
+def _stft_window(n_fft, win_length, window, x):
+    # aten centers a win_length window inside the n_fft frame; a missing
+    # window is rectangular.
+    wl = n_fft if win_length is None else int(win_length)
+    if wl > n_fft:
+        _raise("stft: win_length > n_fft")
+    wtype = mx.float32 if x.dtype == mx.complex64 else x.dtype
+    w = mx.ones((wl,), wtype) if window is None else _mx(window)
+    left = (n_fft - wl) // 2
+    if left or wl != n_fft:
+        w = mx.pad(w, [(left, n_fft - wl - left)])
+    return w
 
 def _blas_term(b, prod, beta, alpha):
     # functional form: beta=0 ignores b (NaN/Inf must not propagate).
@@ -6003,6 +6015,108 @@ def _embedding_bag_fwd(weight, indices, offsets, scale_grad_by_freq=False,
     return vals, o2b_aux, bsz, midx.astype(mx.int32)
 
 
+def _stft(a, n_fft, hop_length=None, win_length=None, window=None,
+          normalized=False, onesided=None, return_complex=None,
+          align_to_window=None):
+    # aten::stft never pads: the python wrapper's center=True lands here
+    # as a separate pad node, so center=False is the right mapping.
+    if align_to_window is not None:
+        return _raise("aten.stft align_to_window")
+    x = _mx(a)
+    n_fft = int(n_fft)
+    T = x.shape[-1]
+    if T < n_fft:
+        return _raise("aten.stft: signal shorter than n_fft")
+    complex_in = x.dtype == mx.complex64
+    if onesided is None:
+        onesided = not complex_in
+    if onesided and complex_in:
+        return _raise("aten.stft: onesided complex input")
+    hop = n_fft // 4 if hop_length is None else int(hop_length)
+    w = _stft_window(n_fft, win_length, window, x)
+    n_frames = 1 + (T - n_fft) // hop
+    starts = mx.arange(n_frames)[:, None] * hop + mx.arange(n_fft)[None, :]
+    frames = mx.take(x.reshape((-1, T)), starts.reshape(-1), axis=1)
+    frames = frames.reshape(x.shape[:-1] + (n_frames, n_fft))
+    frames = frames * w
+    if onesided:
+        spec = mx.fft.rfft(frames, n=n_fft, axis=-1)
+    else:
+        spec = mx.fft.fft(frames, n=n_fft, axis=-1)
+    # aten emits (..., n_freq, n_frame)
+    spec = mx.moveaxis(spec, -1, -2)
+    if normalized:
+        spec = spec * (n_fft ** -0.5)
+    if return_complex is False or return_complex is None:
+        spec = mx.stack([mx.real(spec), mx.imag(spec)], axis=-1)
+    return spec
+
+
+def _istft(a, n_fft, hop_length=None, win_length=None, window=None,
+           center=True, normalized=False, onesided=None, length=None,
+           return_complex=False):
+    spec = _mx(a)
+    n_fft = int(n_fft)
+    if spec.dtype != mx.complex64:
+        return _raise("aten.istft: input must be complex")
+    n_freq = spec.shape[-2]
+    if onesided is None:
+        onesided = n_freq == n_fft // 2 + 1
+    if onesided and n_freq != n_fft // 2 + 1:
+        return _raise("aten.istft: onesided freq count")
+    if onesided and return_complex:
+        # aten: "Cannot have onesided output if window or input is complex"
+        return _raise("aten.istft: onesided complex output")
+    hop = n_fft // 4 if hop_length is None else int(hop_length)
+    w = _stft_window(n_fft, win_length, window, spec)
+    # frames back to (..., n_frame, n_fft)
+    frames = mx.moveaxis(spec, -2, -1)
+    if onesided:
+        tdom = mx.fft.irfft(frames, n=n_fft, axis=-1)
+    elif return_complex:
+        tdom = mx.fft.ifft(frames, n=n_fft, axis=-1)
+    else:
+        tdom = mx.real(mx.fft.ifft(frames, n=n_fft, axis=-1))
+    tdom = tdom * w
+    n_frames = spec.shape[-1]
+    expected = n_fft + hop * (n_frames - 1)
+    lead = spec.shape[:-2]
+    flat = tdom.reshape((-1, n_frames, n_fft))
+    B = flat.shape[0]
+    pos = mx.arange(n_frames)[:, None] * hop + mx.arange(n_fft)[None, :]
+    fidx = mx.arange(B)[:, None, None] * expected + pos[None, :, :]
+    y = mx.zeros((B * expected,), tdom.dtype)
+    y = y.at[fidx.reshape(-1)].add(flat.reshape(-1))
+    env = mx.zeros((expected,), w.dtype)
+    env = env.at[pos.reshape(-1)].add(
+        mx.broadcast_to((w * w).reshape((1, n_fft)),
+                        (n_frames, n_fft)).reshape(-1))
+    # aten emits buffer[start, start+length) — center drops only the
+    # leading n_fft//2 pad samples, so an explicit length can pull real
+    # overlap-added samples from the tail. NOLA (threshold 1e-11) is
+    # checked over exactly the emitted slice of the envelope.
+    start = n_fft // 2 if center else 0
+    if length is None:
+        emit_end = expected - start if center else expected
+    else:
+        emit_end = min(start + int(length), expected)
+    if emit_end > start and             float(mx.min(env[start:emit_end]).item()) <= 1e-11:
+        return _raise("aten.istft: window overlap add min")
+    y = y.reshape(lead + (expected,)) / env
+    if length is None:
+        y = y[..., start:expected - start] if center else y
+    else:
+        ln = int(length)
+        y = y[..., start:emit_end]
+        if emit_end - start < ln:
+            y = mx.pad(y, [(0, 0)] * (y.ndim - 1)
+                       + [(0, ln - (emit_end - start))])
+    if normalized:
+        y = y * (n_fft ** 0.5)
+    return y if return_complex else mx.real(y)
+
+
+
 _FUNC_SPECS = {
     # random / distributions, PT-AL-ak
     "rand": lambda size, **k: mx.random.uniform(
@@ -6998,6 +7112,9 @@ _FUNC_SPECS = {
     # numpy-style pad/crop. Shifts are axis rolls, no CPU fallback.
     "fft_fftn": lambda a, s=None, dim=None, norm=None: mx.fft.fftn(_mx(a), s, axes=_fft_axes(_mx(a), dim, s), norm=norm or "backward"),
     "fft_ifftn": lambda a, s=None, dim=None, norm=None: mx.fft.ifftn(_mx(a), s, axes=_fft_axes(_mx(a), dim, s), norm=norm or "backward"),
+    # PT-AL-x: spectral transforms — aten::stft/istft onto mx.fft
+    "stft": _stft,
+    "istft": _istft,
     "fft_fftshift": lambda a, dim=None: _fft_roll(_mx(a), dim, +1),
     "fft_ifftshift": lambda a, dim=None: _fft_roll(_mx(a), dim, -1),
     # PT-AL-at: batch/group-norm backward + internal spellings. Eval paths and
