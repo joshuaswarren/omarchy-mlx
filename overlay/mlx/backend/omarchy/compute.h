@@ -1832,6 +1832,11 @@ enum class ComputeKernel : uint16_t {
   // four 32-lane subgroups, 64x64x32 tile, 12 KiB shmem). Appended before
   // Count so earlier ComputeKernel ids stay stable.
   QmmPrefillCoopmat16NaxF16,
+  // Native-32 16x16x16 bf16 cooperative-matrix causal flash attention prefill
+  // (shaders/sdpa_prefill_flash_causal_coopmat16_nax_hd256.comp, head_dim=256,
+  // ragged q_len/k_len, 25 KiB shmem). Appended before Count so earlier
+  // ComputeKernel ids stay stable.
+  SdpaCausalFlashCoopmat16NaxBF16Hd256,
   Count,
 };
 
