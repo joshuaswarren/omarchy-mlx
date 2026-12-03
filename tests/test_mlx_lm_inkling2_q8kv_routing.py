@@ -43,6 +43,19 @@ def q8_decode(q, kq, ks, kb, vq, vs, vb, scale, group_size, bits, mask, sinks):
     calls.append("quantized_sdpa_decode")
     k = mx.dequantize(kq, ks, kb, group_size=group_size, bits=bits)
     v = mx.dequantize(vq, vs, vb, group_size=group_size, bits=bits)
+    if sinks is not None and sinks.ndim == 2:
+        rows = [
+            mx.fast.scaled_dot_product_attention(
+                q[:, :, i : i + 1, :],
+                k,
+                v,
+                scale=scale,
+                mask=mask[:, :, i : i + 1, :] if mask is not None else None,
+                sinks=sinks[i],
+            )
+            for i in range(q.shape[2])
+        ]
+        return mx.concatenate(rows, axis=2)
     return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask, sinks=sinks)
 
 def rel_logits_mask(*a):
@@ -116,12 +129,18 @@ def test_q8_decode_matches_with_and_without_fused_rel_mask_op(site):
 MULTI = CODE + r"""
 step = inputs(4)
 ref = attend(bf16_cache(history), step)
-cache = bf16_cache(history).to_quantized(group_size=64, bits=8)
-set_ops(True, False)
-out = attend(cache, step)
-assert isinstance(cache.keys, tuple) and cache.offset == 12, (type(cache.keys), cache.offset)
-err = mx.abs(out.astype(mx.float32) - ref.astype(mx.float32)).max().item()
-assert err < 0.02, err
+outs = []
+for rel in (False, True):
+    cache = bf16_cache(history).to_quantized(group_size=64, bits=8)
+    set_ops(True, rel)
+    calls.clear()
+    out = attend(cache, step)
+    assert calls == ["quantized_sdpa_decode"], (rel, calls)
+    assert isinstance(cache.keys, tuple) and cache.offset == 12, (type(cache.keys), cache.offset)
+    err = mx.abs(out.astype(mx.float32) - ref.astype(mx.float32)).max().item()
+    assert err < 0.02, (rel, err)
+    outs.append(out)
+assert mx.array_equal(outs[0], outs[1]).item()
 """
 
 
