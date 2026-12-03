@@ -4,6 +4,7 @@
 #   <RECEIPT>/identity.txt   device, OS, driver, wheel/python pins
 #   <RECEIPT>/sweeps/*.tee   the three arms' SDPA256 lines
 #   <RECEIPT>/numerics/      greedy-generation compare, fused vs split vs float32 reference
+#   <RECEIPT>/threshold.txt  smallest key length where split beats fused in BOTH shapes
 #   <RECEIPT>/SHA256SUMS     manifest of everything captured
 # Prereqs: the release wheel installed (mlx-lm with the patch-venv series), a model path in
 # $MODEL (Qwen3-4B-4bit-class, 32 query heads over 8 KV heads of width 256), schedutil
@@ -14,7 +15,8 @@ RECEIPT="${RECEIPT:-$HOME/scratch/hw256-sweep-$(date -u +%Y%m%dT%H%MZ)}"
 MODEL="${MODEL:?set MODEL to the model path before pasting}"
 REPEATS="${REPEATS:-7}"
 BENCH="${BENCH:-$HOME/scratch/sdpa_bench_hw256.py}"
-mkdir -p "$RECEIPT/sweeps" "$RECEIPT/numerics"
+BENCH_URL="${BENCH_URL:-https://raw.githubusercontent.com/joshuaswarren/omarchy-mlx/main/tools/sdpa_bench_hw256.py}"
+mkdir -p "$RECEIPT/sweeps" "$RECEIPT/numerics" "$(dirname "$BENCH")"
 
 echo "== identity"
 {
@@ -27,8 +29,10 @@ echo "== identity"
   echo "governor: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown)"
 } | tee "$RECEIPT/identity.txt"
 
-command -v curl >/dev/null || true
-[ -f "$BENCH" ] || curl -sSL -o "$BENCH" "${BENCH_URL:-https://raw.githubusercontent.com/joshuaswarren/omarchy-mlx/W7K-BRANCH/tools/sdpa_bench_hw256.py}"
+if [ ! -f "$BENCH" ]; then
+  command -v curl >/dev/null || { echo "FATAL: $BENCH missing and curl absent"; exit 1; }
+  curl -fsSL -o "$BENCH" "$BENCH_URL"
+fi
 python3 -m py_compile "$BENCH"
 
 echo "== sweeps (three arms)"
@@ -43,42 +47,90 @@ for arm in default split pv; do
 done
 unset MLX_OMARCHY_SDPA_DECODE_SPLIT MLX_OMARCHY_SDPA_SPLIT_PV || true
 
-echo "== numerics gate (greedy 64 tokens, fused vs split vs float32 reference)"
-NUMERICS="${NUMERICS:-}"
-if [ -z "$NUMERICS" ]; then
-  cat > "$RECEIPT/numerics/gen.py" <<'PYGEN'
+echo "== numerics gate (greedy 64 tokens + top-2 logprob gaps, fused vs split vs float32 reference)"
+cat > "$RECEIPT/numerics/gen.py" <<'PYGEN'
+"""Greedy generation, token ids and the top-2 log-probability gap per step, JSON out.
+usage: gen.py MODEL OUT.json [float32]   (vendored pattern from
+receipts/2026-10-23-sdpa-split-decode/scripts/gen_tokens.py)"""
 import json, sys
-from mlx_lm import load, generate
-model_path, out_path = sys.argv[1], sys.argv[2]
-ref32 = out_path.endswith("ref32.json")
-model, tokenizer = load(model_path)
-if ref32:
-    import mlx.core as mx
-    model = model.astype(mx.float32)
-text, toks = generate(model, tokenizer, prompt="Repeat after me: the head width is two hundred fifty six and the", max_tokens=64, verbose=False)
-json.dump({"model_path": model_path, "tokens": list(toks), "top2_gap": [], "text": text}, open(out_path, "w"))
-print("generated", len(toks), "tokens ref32=", ref32)
+import mlx.core as mx
+from mlx_lm import load, stream_generate
+
+model_dir, out = sys.argv[1], sys.argv[2]
+model, tok = load(model_dir)
+if len(sys.argv) > 3 and sys.argv[3] == "float32":
+    model.set_dtype(mx.float32)
+text = "Repeat after me: the head width is two hundred fifty six and the"
+ids = tok.encode(text)
+for _ in stream_generate(model, tok, tok.encode("Warm up the GPU."), max_tokens=8):
+    pass
+tokens, gaps = [], []
+for r in stream_generate(model, tok, ids, max_tokens=64):
+    tokens.append(int(r.token))
+    top = sorted(mx.topk(r.logprobs.astype(mx.float32), 2).tolist())
+    gaps.append(top[1] - top[0])
+with open(out, "w") as f:
+    json.dump({"prompt_tokens": len(ids), "tokens": tokens, "top2_gap": gaps}, f)
+print("GEN done", len(ids), len(tokens), flush=True)
 PYGEN
-  NUMERICS="$RECEIPT/numerics/gen.py"
-fi
-for arm in default split ref32; do
+for arm in fused split ref32; do
   case $arm in
-    default) unset MLX_OMARCHY_SDPA_DECODE_SPLIT || true ;;
-    split)   export MLX_OMARCHY_SDPA_DECODE_SPLIT=0 || true ;;
-    ref32)   unset MLX_OMARCHY_SDPA_DECODE_SPLIT || true ;;
+    fused) export MLX_OMARCHY_SDPA_DECODE_SPLIT=0; unset MLX_OMARCHY_SDPA_SPLIT_PV || true ;;
+    split) export MLX_OMARCHY_SDPA_DECODE_SPLIT=1; unset MLX_OMARCHY_SDPA_SPLIT_PV || true ;;
+    ref32) export MLX_OMARCHY_SDPA_DECODE_SPLIT=0; unset MLX_OMARCHY_SDPA_SPLIT_PV || true ;;
   esac
-  REF=""
-  [ "$arm" = ref32 ] && REF=".ref32"
-  python3 "$NUMERICS" "$MODEL" "$RECEIPT/numerics/$arm$REF.json" 2>&1 | tail -2
+  EXTRA=""
+  if [ "$arm" = ref32 ]; then EXTRA=float32; fi
+  python3 "$RECEIPT/numerics/gen.py" "$MODEL" "$RECEIPT/numerics/$arm.json" $EXTRA 2>&1 | tail -2
 done
-python3 - <<'PYCMP' 2>&1 | tee "$RECEIPT/numerics/gencmp.out"
+unset MLX_OMARCHY_SDPA_DECODE_SPLIT MLX_OMARCHY_SDPA_SPLIT_PV || true
+python3 - "$RECEIPT/numerics" <<'PYCMP' 2>&1 | tee "$RECEIPT/numerics/gencmp.out"
 import json, sys
-d = json.load(open(sys.argv[1])); b = json.load(open(sys.argv[2]))
-first = next((i for i in range(min(len(d["tokens"]), len(b["tokens"]))) if d["tokens"][i] != b["tokens"][i]), None)
-print("GENCMP first divergence:", first if first is not None else "none (default vs split identical)")
+d = sys.argv[1]
+def div(a, b):
+    ta, tb = a["tokens"], b["tokens"]
+    return next((i for i in range(min(len(ta), len(tb))) if ta[i] != tb[i]), None)
+fused = json.load(open(d + "/fused.json"))
+split = json.load(open(d + "/split.json"))
+ref32 = json.load(open(d + "/ref32.json"))
+fs = div(fused, split)
+print("GENCMP fused vs split: first divergence at token", fs if fs is not None else "none (identical)")
+print("GENCMP fused vs ref32: first divergence at token", div(fused, ref32))
+print("GENCMP split vs ref32: first divergence at token", div(split, ref32))
+print("GATE fused-vs-split:", "PASS" if fs is None else "FAIL")
 PYCMP
-echo numerics-done
+
+echo "== threshold (smallest kv where split beats default in BOTH shapes of work)"
+python3 - "$RECEIPT/sweeps" <<'PYTH' | tee "$RECEIPT/threshold.txt"
+import re, sys
+ROW = re.compile(r"kv (\d+): independent ([\d.]+) us per call .*; chain ([\d.]+) us per call")
+def collect(path):
+    out = {}
+    for line in open(path, encoding="utf-8", errors="replace"):
+        m = ROW.search(line)
+        if m:
+            out[int(m.group(1))] = (float(m.group(2)), float(m.group(3)))
+    return out
+base = collect(sys.argv[1] + "/hw256-default.tee")
+splt = collect(sys.argv[1] + "/hw256-split.tee")
+pv = collect(sys.argv[1] + "/hw256-pv.tee")
+thresh = None
+for kv in sorted(set(base) & set(splt)):
+    fi, fc = base[kv]
+    si, sc = splt[kv]
+    ok = si <= fi and sc <= fc
+    extra = ""
+    if kv in pv:
+        pi, pc = pv[kv]
+        extra = f" pv {pi}/{pc}"
+    print(f"kv {kv}: fused {fi}/{fc} us, split {si}/{sc} us{extra} -> {'WIN' if ok else 'loss'}")
+    if ok and thresh is None:
+        thresh = kv
+print("THRESHOLD (smallest kv where split <= fused on independent AND chain):", thresh)
+PYTH
 
 echo "== manifest"
-( cd "$RECEIPT" && find . -type f ! -name SHA256SUMS -exec sha256sum {} \; > SHA256SUMS )
+( cd "$RECEIPT" && find . -type f ! -name SHA256SUMS -print0 | xargs -0 \
+    sh -c 'if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi' _ \
+    > SHA256SUMS )
 echo "receipt: $RECEIPT"

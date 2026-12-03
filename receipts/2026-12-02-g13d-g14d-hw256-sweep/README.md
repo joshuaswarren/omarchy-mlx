@@ -16,13 +16,14 @@ governor, no other GPU work, release wheel installed:
 
 ```bash
 export MODEL=/path/to/model   # 32 q heads / 8 kv heads of width 256
-export BENCH_URL=https://raw.githubusercontent.com/joshuaswarren/omarchy-mlx/<BRANCH>/tools/sdpa_bench_hw256.py
-bash <(curl -sSL https://raw.githubusercontent.com/joshuawarren/omarchy-mlx/<BRANCH>/tools/sdpa_hw256_sweep.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/joshuaswarren/omarchy-mlx/main/tools/sdpa_hw256_sweep.sh)
 ```
 
-The driver captures device/OS/driver/wheel identity, runs the three arms (`.tee` files under
-`sweeps/`), the numerics gate (`numerics/gencmp.out`: the first divergent greedy token between
-the fused and split arms, against a float32 reference), and writes `SHA256SUMS`.
+The driver fetches the bench if it is not already at `~/scratch/sdpa_bench_hw256.py`, captures
+device/OS/driver/wheel identity, runs the three arms (`.tee` files under `sweeps/`), the
+numerics gate (`numerics/gencmp.out`: the first divergent greedy token between the fused and
+split arms, against a float32 reference), the threshold extraction (`threshold.txt`), and writes
+`SHA256SUMS`. To pin a different ref, override `BENCH_URL`.
 
 ## Threshold rule (unchanged from #418's receipts)
 
