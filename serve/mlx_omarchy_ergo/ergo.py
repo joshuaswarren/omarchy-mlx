@@ -149,13 +149,11 @@ class _ChunkedSwitchMLP(nn.Module):
         super().__init__()
         num_experts = smlp.fc1.weight.shape[0]
         per_exp = max(1, max(smlp.fc1.weight.nbytes, smlp.fc2.weight.nbytes) // num_experts)
-        # Use the minimum balanced bank count keeping every buffer <= max_bytes
-        # (2 banks of 128 experts = 1.5 GiB for Q3, 3 banks of 86 experts <= 1.34 GiB for Q4/MXFP4).
-        max_per_bank = max(1, max_bytes // per_exp)
-        n_banks = max(1, (num_experts + max_per_bank - 1) // max_per_bank)
-        chunk = max(1, (num_experts + n_banks - 1) // n_banks)
-        while chunk > 1 and chunk * per_exp > max_bytes:
-            chunk -= 1
+        # Keep each bank <= (max_bytes + 1) // 2 (<= 1 GiB at 2 GiB - 1 cap): MLX Vulkan's power-of-2
+        # buffer allocator pools >1 GiB tensors into a 2 GiB VkBuffer, exceeding maxStorageBufferRange by 1 byte.
+        chunk = max(1, min(num_experts, ((max_bytes + 1) // 2) // per_exp))
+        if chunk * per_exp > max_bytes:
+            chunk = max(1, max_bytes // per_exp)
         self.chunk_experts = chunk
         self.activation = smlp.activation
         self.input_dtype = _switch_input_dtype(smlp, None)
