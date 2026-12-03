@@ -23,17 +23,28 @@ layout(set = 0, binding = 2) readonly buffer MetaBuf    { uint meta[]; };
 layout(set = 0, binding = 3) writeonly buffer XBatchBuf { uvec4 x_batch[]; };
 
 layout(push_constant) uniform GatherArgs {
-  uint k;      // row length in halves; k/8 uint4s per row
-  uint cap;    // per-expert routing capacity
-  uint topk;   // topk divisor: members row = position / topk
-  uint batch;  // the selected batch
-  uint nb_max; // batch-expert pairs per batch (12)
-  uint npairs; // rows in this batch
+  uint k;         // row length in halves; k/8 uint4s per row
+  uint cap;       // per-expert routing capacity
+  uint topk;      // topk divisor: members row = position / topk
+  uint batch;     // the selected batch
+  uint nb_max;    // batch-expert pairs per batch (12)
+  uint b_max_exp; // host passes EXL3_SLC_MAX_B_EXP (6)
+  uint npairs;    // rows in this batch
 } pc;
 
 // Meta offsets, mirroring the Metal file's EXL3_SLC_* chain.
-const uint B_EXPS = 12u * 4u + 12u * 128u + 12u * 128u + 12u * 1016u;
-const uint B_EOFF = B_EXPS + 12u * 128u;
+const uint IND_GATH    = 0u;
+const uint IND_DEQ_GU  = 12u * 4u;
+const uint IND_DEQ_DN  = IND_DEQ_GU + 12u * 4u;
+const uint IND_GU      = IND_DEQ_DN + 12u * 4u;
+const uint IND_DN      = IND_GU + 12u * 4u;
+const uint IND_COLD_GU = IND_DN + 12u * 4u;
+const uint IND_COLD_SW = IND_COLD_GU + 4u;
+const uint IND_COLD_DN = IND_COLD_SW + 4u;
+const uint IND_COLD_BF = IND_COLD_DN + 4u;
+const uint B_EXPS      = IND_COLD_BF + 4u;
+const uint B_EOFF      = B_EXPS + 12u * 6u;   // NB * MAX_B_EXP
+const uint B_INFO      = B_EOFF + 12u * 6u;   // NB * MAX_B_EXP
 
 void main() {
   const uint tg = gl_WorkGroupID.x;
@@ -54,7 +65,7 @@ void main() {
   const uint dst4 = pos * (pc.k >> 3u);
   const uint n8 = pc.k >> 3u;
   uint i = lane;
-  for (; i + 96u < n8; i += 96u) {
+  for (; i + 64u < n8; i += 96u) {
     x_batch[dst4 + i] = rot_x[row4 + i];
     x_batch[dst4 + i + 32u] = rot_x[row4 + i + 32u];
     x_batch[dst4 + i + 64u] = rot_x[row4 + i + 64u];

@@ -53,10 +53,10 @@ const uint IND_COLD_SW = IND_COLD_GU + 4u;
 const uint IND_COLD_DN = IND_COLD_SW + 4u;
 const uint IND_COLD_BF = IND_COLD_DN + 4u;
 const uint B_EXPS      = IND_COLD_BF + 4u;
-const uint B_EOFF      = B_EXPS + 12u * 128u;
-const uint B_INFO      = B_EOFF + 12u * 128u;
+const uint B_EOFF      = B_EXPS + 12u * 6u;    // NB * MAX_B_EXP
+const uint B_INFO      = B_EOFF + 12u * 6u;    // NB * MAX_B_EXP
 const uint B_WORK      = B_INFO + 12u * 4u;
-const uint COLD_WORK   = B_WORK + 12u * 1016u;
+const uint COLD_WORK   = B_WORK + 12u * 160u;  // NB * MAX_WORK
 
 shared uint key_cnt[128];
 shared uint key_id[128];
@@ -119,8 +119,8 @@ void main() {
   const uint sc = key_cnt[t];
   const bool is_hot_cand = (t < E) && (sc > pc.hot_thresh) && (t < 12u * 6u);
   uint nhot_tot = 0u, hot_pairs_tot = 0u;
-  (void)pref128(is_hot_cand ? 1u : 0u, sg, lane, sg_tot, nhot_tot);
-  (void)pref128(is_hot_cand ? sc : 0u, sg, lane, sg_tot, hot_pairs_tot);
+  pref128(is_hot_cand ? 1u : 0u, sg, lane, nhot_tot);
+  pref128(is_hot_cand ? sc : 0u, sg, lane, hot_pairs_tot);
   barrier();
 
   if (sg == 0u) {
@@ -159,11 +159,11 @@ void main() {
       meta[B_INFO + b * 4u + 2u] = my_nw;
       meta[B_INFO + b * 4u + 3u] = 0u;
       const uint gx = (my_off > 0u) ? ((my_off + 7u) >> 3u) : 0u;
-      set_ind(meta + IND_GATH + b * 4u, gx, gx > 0u ? 1u : 0u, gx > 0u ? 1u : 0u);
-      set_ind(meta + IND_DEQ_GU + b * 4u, my_ne > 0u ? (pc.inter / 128u) : 0u, my_ne > 0u ? 8u : 0u, my_ne);
-      set_ind(meta + IND_DEQ_DN + b * 4u, my_ne > 0u ? (pc.hidden / 128u) : 0u, my_ne > 0u ? 8u : 0u, my_ne);
-      set_ind(meta + IND_GU + b * 4u, my_nw > 0u ? (pc.inter / 128u) : 0u, my_nw, my_nw > 0u ? 1u : 0u);
-      set_ind(meta + IND_DN + b * 4u, my_nw > 0u ? (pc.hidden / 128u) : 0u, my_nw, my_nw > 0u ? 1u : 0u);
+      set_ind(IND_GATH + b * 4u, gx, gx > 0u ? 1u : 0u, gx > 0u ? 1u : 0u);
+      set_ind(IND_DEQ_GU + b * 4u, my_ne > 0u ? (pc.inter / 128u) : 0u, my_ne > 0u ? 8u : 0u, my_ne);
+      set_ind(IND_DEQ_DN + b * 4u, my_ne > 0u ? (pc.hidden / 128u) : 0u, my_ne > 0u ? 8u : 0u, my_ne);
+      set_ind(IND_GU + b * 4u, my_nw > 0u ? (pc.inter / 128u) : 0u, my_nw, my_nw > 0u ? 1u : 0u);
+      set_ind(IND_DN + b * 4u, my_nw > 0u ? (pc.hidden / 128u) : 0u, my_nw, my_nw > 0u ? 1u : 0u);
     }
   }
   barrier();
@@ -173,14 +173,14 @@ void main() {
   const bool is_cold = (t < E) && (sc > 0u) && (e_id < E) && (b >= 12u);
   const uint cold_tiles = is_cold ? ((sc + 127u) >> 7u) : 0u;
   uint ncold_tot = 0u;
-  const uint cold_w0 = pref128(cold_tiles, sg, lane, sg_tot, ncold_tot);
+  const uint cold_w0 = pref128(cold_tiles, sg, lane, ncold_tot);
   if (t == 0u) {
     const uint nc = min(ncold_tot, pc.cold_max_work);
     const uint nz = nc > 0u ? 1u : 0u;
-    set_ind(meta + IND_COLD_GU, nc > 0u ? (pc.inter / 64u) : 0u, nc, nz);
-    set_ind(meta + IND_COLD_SW, nc > 0u ? (pc.inter / 128u) : 0u, nc, nz);
-    set_ind(meta + IND_COLD_DN, nc > 0u ? (pc.hidden / 32u) : 0u, nc, nz);
-    set_ind(meta + IND_COLD_BF, nc > 0u ? (pc.hidden / 128u) : 0u, nc, nz);
+    set_ind(IND_COLD_GU, nc > 0u ? (pc.inter / 64u) : 0u, nc, nz);
+    set_ind(IND_COLD_SW, nc > 0u ? (pc.inter / 128u) : 0u, nc, nz);
+    set_ind(IND_COLD_DN, nc > 0u ? (pc.hidden / 32u) : 0u, nc, nz);
+    set_ind(IND_COLD_BF, nc > 0u ? (pc.hidden / 128u) : 0u, nc, nz);
   }
   if (t < E && b < 12u) {
     const uint bi = exp_bi[t], tiles = (sc + 63u) >> 6u, w0 = exp_w0[t];
