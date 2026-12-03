@@ -4563,8 +4563,10 @@ def _bce_bwd(go, x, y, weight, reduction):
 def _nll_masks(self, target, weight, ignore_index):
     # shared nll forward/backward pieces: flat (N*S, C) view, target flat.
     # aten also accepts unbatched (C,) input with a scalar target —
-    # normalize it to (1, C, 1).
+    # normalize it to (1, C, 1) internally, but return the ORIGINAL
+    # shape so callers emit aten's output shapes.
     a = _mx(self)
+    oshape = a.shape
     if a.ndim == 1:
         a = mx.reshape(a, (1, a.shape[0], 1))
     elif a.ndim < 2:
@@ -4575,7 +4577,7 @@ def _nll_masks(self, target, weight, ignore_index):
     af = mx.transpose(af, axes=(0, 2, 1))
     af = mx.reshape(af, (n * s, c))
     t = mx.reshape(_mx(target), (n * s,))
-    return af, t, (n, c, s), a.shape
+    return af, t, (n, c, s), oshape
 
 
 def _nll_loss_nd(self, target, weight, reduction, ignore_index):
@@ -4589,7 +4591,9 @@ def _nll_loss_nd(self, target, weight, reduction, ignore_index):
     per = mx.reshape(v, (n * s,)) * w_t
     per = mx.where(keep, per, mx.zeros_like(per))
     if reduction == 0:
-        return mx.reshape(-per, (n,) + tuple(shape[2:]))
+        # aten's 'none' loss carries the TARGET's shape: (N,*S) batched,
+        # () for an unbatched (C,) input.
+        return mx.reshape(-per, _mx(target).shape)
     tot = -mx.sum(per)
     if reduction == 2:
         return tot

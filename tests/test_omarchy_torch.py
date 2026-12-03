@@ -5603,6 +5603,43 @@ class TestHistogramFamily(unittest.TestCase):
            aten.nll_loss_nd.default(x1, torch.tensor(2), None, 1, -100),
            1e-5)
 
+    def test_nll_unbatched_shapes_parity(self):
+        """Q-63 regression: unbatched (C,) input keeps aten shapes —
+        nll_loss_nd reduction='none' returns the scalar () shape and
+        nll_loss_backward returns (C,), not the (1,C,1) normalize
+        artifact. Parity vs torch.ops.aten shapes + values."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        torch.manual_seed(3)
+        lp = torch.randn(5).log_softmax(0)
+        tgt = torch.tensor(2)
+
+        # nll_loss_nd 'none' on unbatched input -> scalar ()
+        g = ATEN_TABLE["nll_loss_nd"](mx.array(lp.numpy()), mx.array(2), None, 0, -100)
+        r = torch.ops.aten.nll_loss_nd(lp, tgt, None, 0, -100)
+        self.assertEqual(tuple(g.shape), tuple(r.shape))
+        self.assertTrue(np.allclose(np.array(g), r.numpy(), atol=1e-5))
+
+        # nll_loss_backward on unbatched input -> (C,) grad
+        g = ATEN_TABLE["nll_loss_backward"](mx.array(1.0), mx.array(lp.numpy()), mx.array(2), None, 1, -100, mx.array(1.0))
+        r = torch.ops.aten.nll_loss_backward(torch.tensor(1.0), lp, tgt, None, 1, -100, torch.tensor(1.0))
+        self.assertEqual(tuple(g.shape), tuple(r.shape))
+        self.assertTrue(np.allclose(np.array(g), r.numpy(), atol=1e-5))
+
+        # batched (N,C,S) still returns (N,S) 'none' and (N,C,S) bwd
+        lp2 = torch.randn(3, 4, 6).log_softmax(1)
+        t2 = torch.randint(0, 4, (3, 6))
+        g = ATEN_TABLE["nll_loss_nd"](mx.array(lp2.numpy()), mx.array(t2.numpy()), None, 0, -100)
+        r = torch.ops.aten.nll_loss_nd(lp2, t2, None, 0, -100)
+        self.assertEqual(tuple(g.shape), tuple(r.shape))
+        g = ATEN_TABLE["nll_loss_backward"](mx.array(np.array(r)), mx.array(lp2.numpy()), mx.array(t2.numpy()), None, 0, -100, mx.array(1.0))
+        r2 = torch.ops.aten.nll_loss_backward(r, lp2, t2, None, 0, -100, torch.tensor(1.0))
+        self.assertEqual(tuple(g.shape), tuple(r2.shape))
+
     def test_index_scatter_extras_parity(self):
         """PT-AL-ag: index_copy/fill/add/put, index_reduce and
         scatter_reduce across all five reduces + include_self, the
