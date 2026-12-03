@@ -59,8 +59,9 @@ device is a development device, not Honeykrisp.
 `mx.compile` passes through to the eager graph on this backend. A
 Compiled tape replays through a recording interpreter with no codegen
 fusion and blocks EagerFusionScope at its boundary, so the uncompiled
-graph is faster on every measured path (3.1x on Inkling-2 decode,
-measured 2026-12-03). `MLX_OMARCHY_ENABLE_COMPILE=1` opts back into
+graph is faster on chained pointwise graphs (15.5 percent at 64 chained
+calls per eval on an M5 Max); one isolated compiled call per eval is
+about 20 percent slower. `MLX_OMARCHY_ENABLE_COMPILE=1` opts back into
 tracing for diagnostics; imported or hand-built Compiled primitives
 still evaluate through the interpreter. `MLX_DISABLE_COMPILE` changes
 nothing here because passthrough is already the default.
