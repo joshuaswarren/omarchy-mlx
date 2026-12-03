@@ -4235,6 +4235,22 @@ class TestHistogramFamily(unittest.TestCase):
                      m5, [2, 2, 2], [2, 2, 3], mx.array(rs3.numpy())),
                  torch.ops.aten.fractional_max_pool3d(
                      x5, [2, 2, 2], [2, 2, 3], rs3))
+        # generate_intervals runs in the input's scalar_t — f32 and f64
+        # diverge at in=129/out=108/k=2 for this sample (window start
+        # 116 vs 115 at out index 97)
+        s_div = 0.7322831306505554
+        for dt in (torch.float32, torch.float64):
+            xw = torch.randn(1, 1, 2, 129).to(dt)
+            rsw = torch.tensor([[[s_div, 0.5]]]).to(dt)
+            gw, rw = (ATEN_TABLE["fractional_max_pool2d"](
+                          mx.array(xw.numpy()), [1, 2], [1, 108],
+                          mx.array(rsw.numpy())),
+                      torch.ops.aten.fractional_max_pool2d(
+                          xw, [1, 2], [1, 108], rsw))
+            self.assertTrue(torch.equal(
+                torch.from_numpy(np.array(gw[1]).astype("int64")), rw[1]))
+            self.assertTrue(torch.allclose(
+                to_t(gw[0]).double(), rw[0].double(), atol=1e-5))
 
         # max_unpool — zeros elsewhere, last-wins on overlaps
         x = torch.randn(1, 2, 4, 4)

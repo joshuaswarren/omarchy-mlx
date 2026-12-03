@@ -3711,14 +3711,21 @@ def _adaptive_pool(a, output_size, kind):
     return (v[0], i[0]) if squeeze else (v, i)
 
 
-def _frac_seq(ins, outs, k, s):
+def _frac_seq(ins, outs, k, s, f64=False):
     # aten generate_intervals: seq[i] = floor((i+s)*a) - floor(s*a) with
     # a = (in-k)/(out-1); seq[out-1] = in-k. Verified against torch 2.15
-    # (the floor applies to the whole difference, not per term).
+    # (the floor applies to the whole difference, not per term). aten
+    # computes in the input's scalar_t — emulate float32 for non-double
+    # inputs (differs from f64 at in=129, out=108, k=2).
     if outs <= 1:
         return [ins - k]
-    a = (ins - k) / (outs - 1)
-    return [int(math.floor((i + s) * a) - math.floor(s * a))
+    if f64:
+        a = (ins - k) / (outs - 1)
+        return [int(math.floor((i + s) * a) - math.floor(s * a))
+                for i in range(outs - 1)] + [ins - k]
+    a = np.float32(ins - k) / np.float32(outs - 1)
+    sf = np.float32(s)
+    return [int((np.float32(i) + sf) * a) - int(sf * a)
             for i in range(outs - 1)] + [ins - k]
 
 
@@ -3751,7 +3758,8 @@ def _fractional_max_pool(a, kernel_size, output_size, random_samples):
         bounds = []
         for d in range(nd):
             s = float(rs[p, order[d]])
-            seq = _frac_seq(spatial[d], outs[d], ks[d], s)
+            seq = _frac_seq(spatial[d], outs[d], ks[d], s,
+                            x.dtype == mx.float64)
             bounds.append([(st, st + ks[d]) for st in seq])
         bounds_list.append(bounds)
     flat = mx.reshape(x, (n * c, -1))
@@ -3778,20 +3786,21 @@ def _max_unpool(a, indices, output_size, stride=None, padding=None):
         hw *= int(d)
     n, c = x.shape[0], x.shape[1]
     fx = mx.reshape(x, (n * c, -1))
-    fi = mx.reshape(idx, (n * c, -1)).astype(mx.int64)
+    fi = mx.reshape(idx, (n * c, -1)).astype(mx.int32)
     if fi.size and (int(mx.max(fi)) >= hw or int(mx.min(fi)) < 0):
         # torch raises on an index outside the output volume -> defer to
         # reproduce aten's exact error rather than clamping.
         return _raise("max_unpool index")
     # last-wins scatter as one device op: encode the write order so
-    # the highest source column wins each target, then decode it back
+    # the highest source column wins each target, then decode it back.
+    # int32 throughout — Scatter::eval_gpu refuses int64.
     P, K = fx.shape
-    score = fi * (K + 1) + (mx.arange(K, dtype=mx.int64) + 1)
-    rows = mx.arange(P, dtype=mx.int64)[:, None] * hw
-    best = mx.zeros((P * hw,), dtype=mx.int64)
+    score = fi * (K + 1) + (mx.arange(K, dtype=mx.int32) + 1)
+    rows = mx.arange(P, dtype=mx.int32)[:, None] * hw
+    best = mx.zeros((P * hw,), dtype=mx.int32)
     best = best.at[(fi + rows).reshape(-1)].maximum(score.reshape(-1))
     best = best.reshape(P, hw)
-    t = mx.arange(hw, dtype=mx.int64)
+    t = mx.arange(hw, dtype=mx.int32)
     j = best - t * (K + 1) - 1
     out = mx.take_along_axis(fx, mx.clip(j, 0, K - 1), axis=1)
     out = mx.where(best > 0, out, mx.zeros_like(out))
