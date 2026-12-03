@@ -11282,7 +11282,10 @@ TEST_CASE("small-M f32 matmul spreads K over a subgroup within the fp64 bound") 
                         Case{2, 4, 515, 12, false, true, false, true},
                         Case{1, 1, 512, 512, false, true, false, false},
                         Case{1, 1, 512, 512, false, false, false, false},
-                        Case{1, 4, 512, 128, false, true, false, false}}) {
+                        Case{1, 4, 512, 128, false, true, false, false},
+                        Case{1, 8, 2048, 256, false, true, false, false},
+                        Case{1, 3, 2048, 128, false, true, false, true},
+                        Case{1, 2, 2048, 64, false, true, false, false}}) {
     std::vector<float> av(static_cast<size_t>(c.batch) * c.m * c.k);
     std::vector<float> bv(static_cast<size_t>(c.broadcast_b ? 1 : c.batch) * c.k * c.n);
     std::vector<float> cv(static_cast<size_t>(c.batch) * c.n);
@@ -11336,10 +11339,19 @@ TEST_CASE("small-M f32 matmul spreads K over a subgroup within the fp64 bound") 
     const std::vector<float>& split = split_run.first;
     const std::vector<float>& tile = tile_run.first;
     const int64_t splitk_id = static_cast<int64_t>(omarchy::ComputeKernel::MatmulSplitKF32);
+    const int64_t splitk_vec4_id =
+        static_cast<int64_t>(omarchy::ComputeKernel::MatmulSplitKVec4F32);
     const bool expect_split = splitk_device && c.batch == 1 &&
-        (c.m * c.n <= 256 || (c.m == 1 && (c.b_transposed || c.k <= 128)));
-    CHECK_EQ(split_run.second == splitk_id, expect_split);
+        (c.m * c.n <= 256 || (c.m == 1 && (c.b_transposed || c.k <= 128)) ||
+         (c.b_transposed && c.m <= 16 && c.n <= 512 && c.k >= 2048));
+    const bool expect_vec4 = expect_split && !c.a_transposed && c.b_transposed && (c.k % 128 == 0);
+    if (expect_vec4) {
+      CHECK_EQ(split_run.second, splitk_vec4_id);
+    } else {
+      CHECK_EQ(split_run.second == splitk_id, expect_split);
+    }
     CHECK_NE(tile_run.second, splitk_id);
+    CHECK_NE(tile_run.second, splitk_vec4_id);
     REQUIRE_EQ(split.size(), static_cast<size_t>(c.batch) * c.m * c.n);
     const double u = std::ldexp(1.0, -24);
     const double chain = std::ceil(c.k / 32.0) + 31.0;

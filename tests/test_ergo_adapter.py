@@ -463,11 +463,17 @@ class IntegrationTests(unittest.TestCase):
             # Single-bank decode edge case.
             inds_one = mx.array([[[0, 1, 2, 0]]], dtype=mx.uint32)
             self.assertTrue(mx.array_equal(banked(x1, inds_one), q_smlp(x1.astype(scale_dt), inds_one)).item())
-            # Multi-token prefill (indices.size = 12 * 8 = 96 >= 64 -> sorted path).
+            # Small-batch multi-token verify (indices.size = 12 * 8 = 96 <= 128 -> CPU-bucketed lhs_indices path).
             x12 = mx.random.normal((1, 12, 64), key=rng).astype(mx.bfloat16)
             inds12 = mx.random.randint(0, 16, shape=(1, 12, 8), key=rng).astype(mx.uint32)
             want12 = q_smlp(x12.astype(scale_dt), inds12)
             got12 = banked(x12, inds12)
-            self.assertTrue(mx.array_equal(got12, want12).item(), msg=f"prefill bits={bits} gs={gs}")
+            self.assertTrue(mx.array_equal(got12, want12).item(), msg=f"verify bits={bits} gs={gs}")
+            # Larger prefill (indices.size = 20 * 8 = 160 > 128 -> GPU-sorted path).
+            x20 = mx.random.normal((1, 20, 64), key=rng).astype(mx.bfloat16)
+            inds20 = mx.random.randint(0, 16, shape=(1, 20, 8), key=rng).astype(mx.uint32)
+            want20 = q_smlp(x20.astype(scale_dt), inds20)
+            got20 = banked(x20, inds20)
+            self.assertTrue(mx.array_equal(got20, want20).item(), msg=f"prefill bits={bits} gs={gs}")
 
 

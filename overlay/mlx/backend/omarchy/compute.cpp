@@ -165,6 +165,7 @@
 #include "matmul_vec_f32.h"
 #include "matmul_vec_multi_bf16.h"
 #include "matmul_splitk_f32.h"
+#include "matmul_splitk_vec4_f32.h"
 #include "select_bf16.h"
 #include "select_f16.h"
 #include "select_f32.h"
@@ -845,6 +846,8 @@
 #include "fft_real_f32.h"
 #include "fft_stage_f32.h"
 #include "fast_rms_norm_f32.h"
+#include "fast_rms_norm_f32_vec4.h"
+#include "fast_rms_norm_f32_sg128.h"
 #include "fast_rms_norm_f16.h"
 #include "fast_rms_norm_bf16.h"
 #include "fast_rms_norm_apple_bf16.h"
@@ -1130,6 +1133,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {matmul_vec_multi_bf16, matmul_vec_multi_bf16_size};
     case ComputeKernel::MatmulSplitKF32:
       return {matmul_splitk_f32, matmul_splitk_f32_size};
+    case ComputeKernel::MatmulSplitKVec4F32:
+      return {matmul_splitk_vec4_f32, matmul_splitk_vec4_f32_size};
     case ComputeKernel::SoftmaxF32:
       return {softmax_f32, softmax_f32_size};
     case ComputeKernel::SoftmaxF16:
@@ -1551,6 +1556,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_nb_bf16, gather_qmm_nb_bf16_size};
     case ComputeKernel::FastRmsNormF32:
       return {fast_rms_norm_f32, fast_rms_norm_f32_size};
+    case ComputeKernel::FastRmsNormF32Vec4:
+      return {fast_rms_norm_f32_vec4, fast_rms_norm_f32_vec4_size};
+    case ComputeKernel::FastRmsNormF32Sg128:
+      return {fast_rms_norm_f32_sg128, fast_rms_norm_f32_sg128_size};
     case ComputeKernel::FastRmsNormF16:
       return {fast_rms_norm_f16, fast_rms_norm_f16_size};
     case ComputeKernel::FastRmsNormBF16:
@@ -3564,6 +3573,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherInt8MatmulF32CoopOp:
     case ComputeKernel::Int8MatmulS8Coop16Op:
     case ComputeKernel::GatherInt8MatmulS8Coop16Op:
+    case ComputeKernel::MatmulSplitKVec4F32:
+    case ComputeKernel::FastRmsNormF32Sg128:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and
@@ -3674,6 +3685,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmQ4W2R4S8BF16:
     case ComputeKernel::GatherQmmQ4W2R4S8F16:
     case ComputeKernel::GatherQmmFp4W2R4S8BF16:
+    case ComputeKernel::FastRmsNormF32Vec4:
       return 256u;
 
     // 320-lane workgroups (SLOTS_PER_GROUP=10).

@@ -1858,6 +1858,13 @@ enum class ComputeKernel : uint16_t {
   // interleaved branchless FP4 unpack and MIDSB scale hiding (G17C default).
   // Appended before Count so earlier ComputeKernel ids stay stable.
   GatherQmmFp4W2R4S8BF16,
+  // Vectorized vec4 small-M float32 split-K GEMV with 4-row B reuse
+  // (shaders/matmul_splitk_vec4_f32.comp, 128-lane WG). Appended before Count.
+  MatmulSplitKVec4F32,
+  // Vectorized vec4 subgroup-reduced float32 RMSNorm (256t register-cached up
+  // to D=8192 and 128t 4-row/WG zero-barrier head-dim D=128). Appended before Count.
+  FastRmsNormF32Vec4,
+  FastRmsNormF32Sg128,
   Count,
 };
 
