@@ -5197,22 +5197,17 @@ void main() {
           float w5v = p6.y;
           float w6v = p7.x;
           float w7v = p7.y;
-          precise float inner_lo = fma(
-              x7, v7,
-              fma(x6, v6,
-                  fma(x5, v5,
-                      fma(x4, v4,
-                          fma(x3, v3,
-                              fma(x2, v2,
-                                  fma(x1, v1, x0 * v0)))))));
-          precise float inner_hi = fma(
-              x15, w7v,
-              fma(x14, w6v,
-                  fma(x13, w5v,
-                      fma(x12, w4v,
-                          fma(x11, w3v,
-                              fma(x10, w2v,
-                                  fma(x9, w1v, x8 * w0v)))))));
+          // q4-shaped fold: four independent 4-deep fma quads (the
+          // Q4_QUAD shape) instead of two strict 8-deep ladders. Same
+          // per-element products, regrouped per-lane association - the
+          // convention the word kernels already carry vs the scalar
+          // path.
+          precise float inner_lo =
+              fma(x3, v3, fma(x2, v2, fma(x1, v1, x0 * v0))) +
+              fma(x7, v7, fma(x6, v6, fma(x5, v5, x4 * v4)));
+          precise float inner_hi =
+              fma(x11, w3v, fma(x10, w2v, fma(x9, w1v, x8 * w0v))) +
+              fma(x15, w7v, fma(x14, w6v, fma(x13, w5v, x12 * w4v)));
           accumulator += scale * inner_lo;
           accumulator += scale * inner_hi;
         }
