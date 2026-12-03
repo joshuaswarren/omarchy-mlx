@@ -143,15 +143,63 @@ class ErgoLogitsTests(unittest.TestCase):
 
         last = dict(tree_flatten(self._split(0, prune=True).parameters()))
         self.assertIn("lm_head.weight", last)
+        self.assertIn("model.norm.weight", last)
         self.assertNotIn("model.embed_tokens.weight", last)
         first = self._split(1, prune=True)
         names = dict(tree_flatten(first.parameters()))
         self.assertIn("model.embed_tokens.weight", names)
+        self.assertNotIn("model.norm.weight", names)
         self.assertEqual(names["lm_head.weight"].dtype, mx.uint8)
         with self.assertRaises(RuntimeError):
             first.lm_head(mx.zeros((1, 64)))
         unpruned = dict(tree_flatten(self._split(1, prune=False).parameters()))
+        self.assertIn("model.norm.weight", unpruned)
         self.assertEqual(unpruned["lm_head.weight"].dtype, mx.float32)
+
+    def test_pruned_pipeline_skips_redundant_hidden_all_gather(self):
+        from unittest import mock
+
+        r1 = self._split(1, prune=True)
+        r0 = self._split(0, prune=True)
+        r1.lm_head = lambda h: h
+        sent = {}
+        gathers = []
+
+        def fake_send(x, dst):
+            sent[dst] = x
+            return x
+
+        def fake_recv_like(x, src):
+            return sent[0]
+
+        def fake_all_gather(x):
+            gathers.append(x.shape)
+            return x
+
+        with mock.patch.object(mx.distributed, "send", fake_send), \
+                mock.patch.object(mx.distributed, "recv_like", fake_recv_like), \
+                mock.patch.object(mx.distributed, "all_gather", fake_all_gather):
+            mx.eval(r1(IDS))
+            got = np.array(r0(IDS)[0])
+        self.assertEqual(gathers, [])
+        np.testing.assert_allclose(got, LOGITS, atol=MAX_ABS, rtol=0)
+
+        # Opt-out env restores hidden-state all_gather when explicitly requested.
+        class Group:
+            def __init__(self, r):
+                self._r = r
+            def rank(self):
+                return self._r
+            def size(self):
+                return 2
+
+        m_opt = _dense_model()
+        with mock.patch.dict("os.environ", {"MLX_OMARCHY_PIPELINE_PRUNE": "1", "MLX_OMARCHY_PIPELINE_GATHER": "1"}):
+            m_opt.model.pipeline(Group(0))
+        with mock.patch.object(mx.distributed, "recv_like", fake_recv_like), \
+                mock.patch.object(mx.distributed, "all_gather", fake_all_gather):
+            mx.eval(m_opt(IDS))
+        self.assertEqual(len(gathers), 1)
 
 
 class RegistrationTests(unittest.TestCase):
@@ -405,7 +453,11 @@ class IntegrationTests(unittest.TestCase):
             q_smlp.fc2 = raw.fc2.to_quantized(group_size=gs, bits=bits, mode="affine")
             mx.eval(q_smlp.parameters())
             banked = module._ChunkedSwitchMLP(q_smlp, max_bytes=q_smlp.fc1.weight.nbytes // 2)
-            self.assertGreater(len(banked.fc1_banks), 1)
+            self.assertEqual(len(banked.fc1_banks), 2)
+            # 3/2 ratio (matches Ergo Q3 3.0 GiB under 2 GiB cap) packs into 2 balanced banks, not 4.
+            banked_32 = module._ChunkedSwitchMLP(q_smlp, max_bytes=(q_smlp.fc1.weight.nbytes * 2) // 3)
+            self.assertEqual(len(banked_32.fc1_banks), 2)
+            self.assertTrue(all(b.weight.nbytes <= (q_smlp.fc1.weight.nbytes * 2) // 3 for b in banked_32.fc1_banks))
             # Single-token decode spanning multiple banks (bf16 input, exercising f16 auto-cast for Q3).
             x1 = mx.random.normal((1, 1, 64), key=rng).astype(mx.bfloat16)
             inds1 = mx.array([[[15, 2, 9, 0, 14, 5, 11, 3]]], dtype=mx.uint32)

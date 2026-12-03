@@ -149,10 +149,13 @@ class _ChunkedSwitchMLP(nn.Module):
         super().__init__()
         num_experts = smlp.fc1.weight.shape[0]
         per_exp = max(1, max(smlp.fc1.weight.nbytes, smlp.fc2.weight.nbytes) // num_experts)
-        # Target <= (max_bytes + 1) // 2 per bank (1 GiB at 2 GiB - 1 cap -> 2 banks for Q2, 4 for Q3/Q4/MXFP4).
-        chunk = max(1, min(num_experts, ((max_bytes + 1) // 2) // per_exp))
-        if chunk * per_exp > max_bytes:
-            chunk = max(1, max_bytes // per_exp)
+        # Use the minimum balanced bank count keeping every buffer <= max_bytes
+        # (2 banks of 128 experts = 1.5 GiB for Q3, 3 banks of 86 experts <= 1.34 GiB for Q4/MXFP4).
+        max_per_bank = max(1, max_bytes // per_exp)
+        n_banks = max(1, (num_experts + max_per_bank - 1) // max_per_bank)
+        chunk = max(1, (num_experts + n_banks - 1) // n_banks)
+        while chunk > 1 and chunk * per_exp > max_bytes:
+            chunk -= 1
         self.chunk_experts = chunk
         self.activation = smlp.activation
         self.input_dtype = _switch_input_dtype(smlp, None)
@@ -431,6 +434,13 @@ class _NoHead(nn.Module):
         raise RuntimeError("lm_head was pruned: only pipeline rank 0 computes logits")
 
 
+class _NoNorm(nn.Module):
+    """Parameter-free final norm stand-in for pipeline ranks != 0 (avoids fetching shard 0/1)."""
+
+    def __call__(self, x):
+        return x
+
+
 class ErgoModel(PipelineMixin, nn.Module):
     def __init__(self, args: ModelArgs):
         super().__init__()
@@ -439,21 +449,26 @@ class ErgoModel(PipelineMixin, nn.Module):
         self.layers = [DecoderLayer(args, i) for i in range(args.num_hidden_layers)]
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self._owner = None
+        self._skip_all_gather = False
 
     def pipeline(self, group, *rest):
         """The mlx-lm split (looked up late: omarchy-cluster replaces it), then, with MLX_OMARCHY_PIPELINE_PRUNE=1, drop the
         tensors a rank never reads: the 8.6 GB float32 embedding on every rank but the first stage (rank size-1), and the
-        4.3 GB lm_head on every rank but 0. Pruning the head is safe only when rank 0 samples and shares the token, as
-        omarchy-cluster does; plain mlx-lm pipeline generation computes logits on every rank, so it stays off by default."""
+        final norm + 4.3 GB lm_head on every rank but 0. Because ranks != 0 no longer compute logits, skip the redundant
+        hidden-state all_gather (N * L * 32 KB per step) unless MLX_OMARCHY_PIPELINE_GATHER=1 is explicitly set."""
         PipelineMixin.pipeline(self, group, *rest)
         rank, size = self.pipeline_rank, self.pipeline_size
         if size == 1 or os.environ.get("MLX_OMARCHY_PIPELINE_PRUNE") != "1":
+            self._skip_all_gather = False
             return
+        self._skip_all_gather = os.environ.get("MLX_OMARCHY_PIPELINE_GATHER") != "1"
         if rank != size - 1:
             self.embed_tokens = _NoEmbed(self.args.hidden_size)
         owner = self._owner() if self._owner is not None else None
-        if rank != 0 and owner is not None:
-            owner.lm_head = _NoHead(self.args.vocab_size)
+        if rank != 0:
+            self.norm = _NoNorm()
+            if owner is not None:
+                owner.lm_head = _NoHead(self.args.vocab_size)
 
     def _masks(self, h, layers, cache):
         made = {}
@@ -493,7 +508,7 @@ class ErgoModel(PipelineMixin, nn.Module):
             h = mx.distributed.send(h, (rank - 1) % size)
             if cache[-1] is not None:
                 cache[-1].keys = mx.depends(cache[-1].keys, h)
-        if size > 1:
+        if size > 1 and not getattr(self, "_skip_all_gather", False):
             h = mx.distributed.all_gather(h)[: h.shape[0]]
 
         return self.norm(h)
