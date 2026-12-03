@@ -1,14 +1,14 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// Two-phase Split-K pass 1 for affine-q8 KV single-query (q_len=1) decode SDPA
-// (head_dim=128, group_size=32 or 64, bits=8) with optional additive BF16 mask.
+// Two-phase Split-K pass 1 for affine-q8 KV decode/verify SDPA (1 <= q_len <= 8,
+// head_dim=128, group_size=32 or 64, bits=8) with optional additive BF16 mask.
 // Feeds directly into sdpa_decode_split_ms_p2.comp (which folds optional
-// per-head BF16 attention sinks and guards all-masked chunks against NaN).
+// 1D/2D BF16 attention sinks and guards all-masked chunks against NaN).
 //
 // Compile-time specialization: SPLIT_R in {1, 2, 3, 4, 8} (GQA repeats = Hq / Hkv).
 //
-// Grid = (ceil(k_len / 128), kv_heads, 1), local_size_x = 128 (4 subgroups of 32).
+// Grid = (ceil(k_len / 128), kv_heads, q_len), local_size_x = 128 (4 subgroups of 32).
 // - Phase 1 (Score): each subgroup walks 32 contiguous keys with coalesced
 //   128-byte K reads, dequantizing K once across all SPLIT_R query heads and
 //   storing scores in s_p (only Q[SPLIT_R] live -> zero register spill).
@@ -70,7 +70,7 @@ layout(push_constant) uniform Params {
   uint lhs_offset;     // q_offset (uint16 elements)
   uint rhs_offset;     // kq_offset (uint32 elements)
   uint output_offset;  // unused (scratch starts at 0)
-  uint aux_size;       // unused
+  uint aux_size;       // q_q_stride (uint16 elements, stride along q_len axis)
   uint aux_offset;     // ks_offset (uint16 elements)
   uint matrix_m;       // heads
   uint matrix_n;       // kv_heads
@@ -78,7 +78,7 @@ layout(push_constant) uniform Params {
   uint flags;          // bit 0: has_mask
   float alpha;         // scale (natural log)
   float beta;
-  uint dims;           // unused
+  uint dims;           // mask_q_stride (uint16 elements, 0 if broadcast along q_len)
   uint shape[4];       // [0]=q_head_stride, [1]=kq_head_stride, [2]=kq_key_stride, [3]=mask_offset
   uint in_strides[4];  // [0]=mask_head_stride, [1]=ks_head_stride, [2]=ks_key_stride, [3]=mask_key_stride
   uint out_strides[4]; // [0]=vq_head_stride, [1]=kb_offset, [2]=vq_key_stride, [3]=vb_offset
@@ -100,6 +100,7 @@ float bf16_load(uint16_t raw) {
 void main() {
   uint block = gl_WorkGroupID.x;
   uint kv_head = gl_WorkGroupID.y;
+  uint q_row = gl_WorkGroupID.z;
   uint k_len = params.matrix_k;
   uint nblocks = (k_len + BK - 1u) / BK;
   if (block >= nblocks || kv_head >= params.matrix_n) {
@@ -124,7 +125,8 @@ void main() {
     vec4 q[SPLIT_R];
     float scale = params.alpha;
     [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
-      uint q_base = params.lhs_offset + (head0 + r) * params.shape[0] + lane * 4u;
+      uint q_base = params.lhs_offset + (head0 + r) * params.shape[0] +
+          q_row * params.aux_size + lane * 4u;
       q[r] = vec4(
           bf16_load(query_data.values[q_base + 0u]),
           bf16_load(query_data.values[q_base + 1u]),
@@ -135,7 +137,7 @@ void main() {
     bool has_mask = (params.flags & 1u) != 0u;
     uint mask_h_stride = params.in_strides[0];
     uint mask_k_stride = params.in_strides[3];
-    uint mask_base = params.shape[3] + head0 * mask_h_stride;
+    uint mask_base = params.shape[3] + head0 * mask_h_stride + q_row * params.dims;
     bool bcast_mask = has_mask && (mask_h_stride == 0u);
 
     uint kq_step = params.shape[2];
@@ -278,7 +280,7 @@ void main() {
     barrier();
 
     uint head = head0 + r;
-    uint base = (head * nblocks + block) * (D + 4u);
+    uint base = ((q_row * params.matrix_m + head) * nblocks + block) * (D + 4u);
     scratch_data.values[base + t] =
         s_o[0u * D + t] + s_o[1u * D + t] +
         s_o[2u * D + t] + s_o[3u * D + t];

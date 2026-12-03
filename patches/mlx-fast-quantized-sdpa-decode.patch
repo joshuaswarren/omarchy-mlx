@@ -10,7 +10,7 @@
  namespace distributed {
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -3616,4 +3616,94 @@
+@@ -3616,4 +3616,108 @@
        {h, msg, down_w})[0];
  }
  
@@ -75,15 +75,29 @@
 +  const bool mask_ok = !has_mask ||
 +      (mask->ndim() == 4 && mask->shape(0) == 1 &&
 +       (mask->shape(1) == 1 || mask->shape(1) == heads) &&
-+       mask->shape(2) == 1 && mask->shape(3) == k_len &&
++       (mask->shape(2) == 1 || mask->shape(2) == q_len) &&
++       mask->shape(3) == k_len &&
 +       mask->dtype() == bfloat16);
 +  const bool sinks_ok = !has_sinks ||
-+      (sinks->ndim() == 1 && sinks->shape(0) == heads &&
-+       sinks->dtype() == bfloat16);
++      (sinks->dtype() == bfloat16 &&
++       ((sinks->ndim() == 1 && sinks->shape(0) == heads) ||
++        (q_len >= 2 && sinks->ndim() == 2 && sinks->shape(0) == q_len &&
++         sinks->shape(1) == heads)));
++  const int q8_group =
++      (kv_heads > 0 && (heads % kv_heads) == 0) ? (heads / kv_heads) : 0;
++  const char* split_q8_env = std::getenv("MLX_OMARCHY_SDPA_SPLIT_Q8");
++  const bool split_q8_off =
++      split_q8_env != nullptr && split_q8_env[0] == '0' &&
++      split_q8_env[1] == '\0';
++  const bool q_len_ok = (q_len == 1) ||
++      (q_len >= 2 && q_len <= 8 && !split_q8_off &&
++       (q8_group == 1 || q8_group == 2 || q8_group == 3 ||
++        q8_group == 4 || q8_group == 8) &&
++       k_len < 1048577 && heads <= 65535 && kv_heads <= 65535);
 +  // gs32 stays on the reference path: its arm diverged tokens on all three
 +  // receipt prompts and was never verified against the float64 reference.
 +  const bool routed = bits == 8 && group_size == 64 &&
-+      batch == 1 && q_len == 1 && head_dim == 128 && q.dtype() == bfloat16 &&
++      batch == 1 && q_len_ok && head_dim == 128 && q.dtype() == bfloat16 &&
 +      heads > 0 && kv_heads > 0 && (heads % kv_heads) == 0 && k_len > 0 &&
 +      k_q.dtype() == uint32 && k_q.shape() == Shape{1, kv_heads, k_len, 32} &&
 +      v_q.dtype() == uint32 && v_q.shape() == Shape{1, kv_heads, k_len, 32} &&
