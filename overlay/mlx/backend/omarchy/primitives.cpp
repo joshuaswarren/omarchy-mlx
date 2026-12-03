@@ -4592,6 +4592,17 @@ void dispatch_gather_qmm(
           fp_hw.max_compute_shared_memory_size >=
               kGatherQmmFp4LutSharedBytes);
     }
+    // flags bit 3 (value 8): W4 pair-step experiment — each lane steps over
+    // contiguous group pairs with adjacent uvec2 weight reads, doubling the
+    // outstanding weight-stream bytes per lane step. Only
+    // GatherQmmFp4WordBF16 consumes the bit. A/B only: the lane->group remap
+    // changes subgroupAdd operand order, so output is not bit-identical to
+    // the flag-off path. Default off; =1 enables.
+    const char* gqmm_w4_env =
+        omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP4_W4");
+    if (use_fp4_lut && gqmm_w4_env != nullptr && gqmm_w4_env[0] == '1') {
+      params.flags |= 8u;
+    }
     const omarchy::ComputeKernel fp_word_kernel =
         out.dtype() == float32   ? omarchy::ComputeKernel::GatherQmmFpWordF32
         : out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmFpWordF16

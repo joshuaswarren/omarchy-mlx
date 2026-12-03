@@ -214,6 +214,50 @@ void main() {
       s_base[r] = row_id * groups_per_row;
     }
 
+    if ((params.flags & 8u) != 0u) {
+      // flags bit 3 (W4): each lane steps over CONTIGUOUS group pairs
+      // (2*pp, 2*pp+1) with adjacent uvec2 weight reads, doubling the
+      // outstanding weight-stream bytes per lane step. Per-lane accumulation
+      // stays ascending-k and each dot16 fold is unchanged, but the
+      // lane->group remap changes subgroupAdd operand order, so output is
+      // not bit-identical to the flag-off path. Odd half_groups tail is
+      // handled by lane (half_groups - 1) & 31 as the last (largest) group.
+      const uint pairs = half_groups >> 1u;
+      for (uint pp = lane; pp < pairs; pp += 32u) {
+        const uint h = pp << 1u;
+        uvec4 xa0 = input_x.values[x_vec_base + h * 2u];
+        uvec4 xb0 = input_x.values[x_vec_base + h * 2u + 1u];
+        uvec4 xa1 = input_x.values[x_vec_base + h * 2u + 2u];
+        uvec4 xb1 = input_x.values[x_vec_base + h * 2u + 3u];
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+          uvec2 w0 = input_w.values[w_base[r] + h];
+          uvec2 w1 = input_w.values[w_base[r] + h + 1u];
+          float s0 = load_scale_lut(
+              s_word_offset, s_base[r], is_nvfp4 ? h : pp);
+          float d0 = dot16_f32(xa0, xb0, w0);
+          acc[r] = fma(s0, d0 * 16384.0, acc[r]);
+          float s1 = is_nvfp4
+              ? load_scale_lut(s_word_offset, s_base[r], h + 1u)
+              : s0;
+          float d1 = dot16_f32(xa1, xb1, w1);
+          acc[r] = fma(s1, d1 * 16384.0, acc[r]);
+        }
+      }
+      if ((half_groups & 1u) != 0u) {
+        const uint h = half_groups - 1u;
+        if (lane == (h & 31u)) {
+          uvec4 xa = input_x.values[x_vec_base + h * 2u];
+          uvec4 xb = input_x.values[x_vec_base + h * 2u + 1u];
+          uint g = is_nvfp4 ? h : (h >> 1u);
+          [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+            uvec2 ww = input_w.values[w_base[r] + h];
+            float scale = load_scale_lut(s_word_offset, s_base[r], g);
+            float d = dot16_f32(xa, xb, ww);
+            acc[r] = fma(scale, d * 16384.0, acc[r]);
+          }
+        }
+      }
+    } else {
     for (uint h = lane; h < half_groups; h += 32u) {
       uvec4 xa = input_x.values[x_vec_base + h * 2u];
       uvec4 xb = input_x.values[x_vec_base + h * 2u + 1u];
@@ -224,6 +268,7 @@ void main() {
         float d = dot16_f32(xa, xb, ww);
         acc[r] = fma(scale, d * 16384.0, acc[r]);
       }
+    }
     }
   }
 
