@@ -26900,10 +26900,14 @@ void InklingMessageGatePreDown::eval_gpu(
   // build streams down_w once per workgroup but packs the same FLOPs into
   // N/64 workgroups - it measured ~1.4x slower than the token build on
   // G13G and is kept only behind an explicit pin for re-evaluation on
-  // other parts. MLX_OMARCHY_MG_PREDOWN=row|token|tile|pair pins a
-  // variant; unset picks pair when eligible, then token, only on parts
-  // where the fast builds measured a win (G13G) - elsewhere the row
-  // kernel stays default (pair regressed ~27% on G17C).
+  // other parts. The single-subgroup build (one 32-lane workgroup per
+  // (row, token), zero shared memory and zero barrier) keeps every
+  // output bit-identical to row while giving G17C's wide core count 8x
+  // the resident workgroups; it defaults on there. MLX_OMARCHY_MG_PREDOWN=
+  // row|token|tile|pair|sub pins a variant; unset picks sub on G17C,
+  // pair then token on parts where the fast builds measured a win
+  // (G13G) - elsewhere the row kernel stays default (pair regressed
+  // ~27% on G17C).
   const char* sel_env = omarchy::env_str("MLX_OMARCHY_MG_PREDOWN");
   const std::string sel = sel_env == nullptr ? "" : std::string(sel_env);
   const auto& mg_caps = omarchy::device(s.device.index).capabilities();
@@ -26915,12 +26919,32 @@ void InklingMessageGatePreDown::eval_gpu(
       mg_caps.max_compute_shared_memory_size >= 20496u;
   const bool fast_part =
       omarchy::inkling_mg_predown_fast_part(mg_caps.device_name);
+  // The 32-lane single-subgroup build needs a pinned 32-lane subgroup
+  // (or a native one) with SHUFFLE; it is bit-identical to the row
+  // build, so it is safe anywhere the caps hold.
+  const bool sub_caps =
+      (mg_caps.subgroup_size == 32u ||
+       mg_caps.subgroup_size_32_wide_admitted ||
+       mg_caps.subgroup_size_32_admitted_max_wg >= 32u) &&
+      (mg_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
+  const bool sub_part =
+      omarchy::inkling_mg_predown_sub_part(mg_caps.device_name);
+  const bool sub_ok = sub_caps &&
+      (sel == "sub" || (sel.empty() && sub_part));
   const bool tile_ok = can_tile && sel == "tile";
   const bool pair_ok = can_pair &&
       (sel == "pair" || (sel.empty() && fast_part));
   const bool token_ok = can_token &&
       (sel == "token" || (sel.empty() && fast_part && !pair_ok));
-  if (tile_ok) {
+  if (sub_ok) {
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingMessageGatePreDownSubBF16,
+        bindings,
+        params,
+        checked_u32(R, tag, out),
+        checked_u32(N, tag, out),
+        1u);
+  } else if (tile_ok) {
     encoder.dispatch_compute(
         omarchy::ComputeKernel::InklingMessageGatePreDownTileBF16,
         bindings,

@@ -1,0 +1,184 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused Inkling-2 MessageGate pre-norm + down_proj — single-subgroup build
+// (32 lanes = one subgroup per workgroup, zero shared memory, zero barrier()):
+//   h:      (N, D)     float32 (binding 0, lhs_offset, row stride in_strides[0] or D)
+//   msg:    (N, D)     float32 (binding 1, rhs_offset, row stride in_strides[1] or D)
+//   down_w: (R, 2*D)   bf16    (binding 2, aux_offset)
+//   out:    (N, R)     bf16    (binding 3, output_offset)
+//
+// The 256-thread row build pays a shared-memory binary tree twice per
+// workgroup; on G17C the wide core count wants more resident workgroups,
+// not bigger ones, so each real lane replays 8 virtual lanes: lane tid
+// computes the exact partials the row build's threads tid + 32*k
+// (k = 0..7) produced - same per-partial element sets, same ascending
+// fma order. The 256->32 halving stays in-thread (stride-128 pairs are
+// virtual lanes k/k+4, stride-64 k/k+2, stride-32 k/k+1, all on one
+// lane) and the remaining 32->1 tree is subgroupShuffleXor, so every
+// output is bit-identical to the row build.
+//
+// Grid = (R, N, 1), local_size_x = 32. Requires a 32-lane subgroup
+// (device subgroup_size == 32 or an admitted requiredSubgroupSize pin);
+// subgroup ops must include SHUFFLE.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer HBuf { float values[]; } h_data;
+layout(set = 0, binding = 1, std430) readonly buffer MsgBuf { float values[]; } msg_data;
+layout(set = 0, binding = 2, std430) readonly buffer DownWBuf { uint16_t values[]; } w_data;
+layout(set = 0, binding = 3, std430) writeonly buffer OutBuf { uint16_t values[]; } out_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // h element offset
+  uint rhs_offset;   // msg element offset
+  uint output_offset;// out element offset
+  uint aux_size;
+  uint aux_offset;   // down_w element offset
+  uint matrix_m;     // R (64)
+  uint matrix_n;     // D (2048/2304)
+  uint matrix_k;
+  uint flags;
+  float alpha;       // eps (1e-6)
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];// [h_stride, msg_stride, 0, 0]
+  uint out_strides[4];
+} params;
+
+const uint VIRTUAL = 8u;  // 256 row-build lanes / 32 real lanes
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+uint16_t bf16_store(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return uint16_t((bits >> 16u) | 0x0040u);
+  }
+  uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rounding_bias) >> 16u);
+}
+
+void main() {
+  uint r = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint R = params.matrix_m;
+  uint D = params.matrix_n;
+  uint N = params.count;
+  if (r >= R || t >= N) {
+    return;
+  }
+
+  uint h_stride = params.in_strides[0] != 0u ? params.in_strides[0] : D;
+  uint m_stride = params.in_strides[1] != 0u ? params.in_strides[1] : D;
+  uint h_base = params.lhs_offset + t * h_stride;
+  uint m_base = params.rhs_offset + t * m_stride;
+  uint w_h_base = params.aux_offset + r * (2u * D);
+  uint w_m_base = w_h_base + D;
+
+  // Norm pass: virtual lane v = tid + 32*k walks d = v, v + 256, ... in
+  // ascending order - the same element set and fma order as the row
+  // build's thread v. Loads for all 8 virtual lanes issue first, then
+  // the FMAs, mirroring the row build's CHUNK batching.
+  float sq_h[VIRTUAL];
+  float sq_m[VIRTUAL];
+  [[unroll]] for (uint k = 0u; k < VIRTUAL; ++k) {
+    sq_h[k] = 0.0;
+    sq_m[k] = 0.0;
+  }
+  const uint jmax = (D + 255u) / 256u;
+  for (uint j = 0u; j < jmax; ++j) {
+    float hv[VIRTUAL];
+    float mv[VIRTUAL];
+    uint d0 = tid + 256u * j;
+    [[unroll]] for (uint k = 0u; k < VIRTUAL; ++k) {
+      uint d = d0 + 32u * k;
+      uint e = (d < D) ? d : (D - 1u);
+      hv[k] = h_data.values[h_base + e];
+      mv[k] = msg_data.values[m_base + e];
+    }
+    [[unroll]] for (uint k = 0u; k < VIRTUAL; ++k) {
+      if (d0 + 32u * k < D) {
+        sq_h[k] = fma(hv[k], hv[k], sq_h[k]);
+        sq_m[k] = fma(mv[k], mv[k], sq_m[k]);
+      }
+    }
+  }
+  // 256->32 in-thread (stride 128 pairs k/k+4, stride 64 k/k+2, stride
+  // 32 k/k+1 - the row tree's first three levels never leave this lane),
+  // then 32->1 across the subgroup with the same addend order.
+  [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+    sq_h[k] += sq_h[k + 4u];
+    sq_m[k] += sq_m[k + 4u];
+  }
+  [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+    sq_h[k] += sq_h[k + 2u];
+    sq_m[k] += sq_m[k + 2u];
+  }
+  sq_h[0] += sq_h[1];
+  sq_m[0] += sq_m[1];
+  [[unroll]] for (uint s = 16u; s > 0u; s >>= 1u) {
+    sq_h[0] += subgroupShuffleXor(sq_h[0], s);
+    sq_m[0] += subgroupShuffleXor(sq_m[0], s);
+  }
+  float inv_h = inversesqrt(sq_h[0] / float(D) + params.alpha);
+  float inv_m = inversesqrt(sq_m[0] / float(D) + params.alpha);
+
+  float acc[VIRTUAL];
+  [[unroll]] for (uint k = 0u; k < VIRTUAL; ++k) {
+    acc[k] = 0.0;
+  }
+  for (uint j = 0u; j < jmax; ++j) {
+    float hv[VIRTUAL];
+    float mv[VIRTUAL];
+    float wh[VIRTUAL];
+    float wm[VIRTUAL];
+    uint d0 = tid + 256u * j;
+    [[unroll]] for (uint k = 0u; k < VIRTUAL; ++k) {
+      uint d = d0 + 32u * k;
+      uint e = (d < D) ? d : (D - 1u);
+      hv[k] = h_data.values[h_base + e];
+      mv[k] = msg_data.values[m_base + e];
+      wh[k] = bf16_load(w_data.values[w_h_base + e]);
+      wm[k] = bf16_load(w_data.values[w_m_base + e]);
+    }
+    [[unroll]] for (uint k = 0u; k < VIRTUAL; ++k) {
+      if (d0 + 32u * k < D) {
+        float nh = bf16_load(bf16_store(hv[k] * inv_h));
+        float nm = bf16_load(bf16_store(mv[k] * inv_m));
+        acc[k] = fma(nh, wh[k], acc[k]);
+        acc[k] = fma(nm, wm[k], acc[k]);
+      }
+    }
+  }
+  [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+    acc[k] += acc[k + 4u];
+  }
+  [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+    acc[k] += acc[k + 2u];
+  }
+  acc[0] += acc[1];
+  [[unroll]] for (uint s = 16u; s > 0u; s >>= 1u) {
+    acc[0] += subgroupShuffleXor(acc[0], s);
+  }
+  if (tid == 0u) {
+    out_data.values[params.output_offset + t * R + r] = bf16_store(acc[0]);
+  }
+}

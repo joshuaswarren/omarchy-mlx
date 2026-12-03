@@ -2556,11 +2556,12 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
 }
 
 // MessageGatePreDown kernel select (primitives.cpp eval_gpu):
-// MLX_OMARCHY_MG_PREDOWN pins row|token|tile|pair; unset picks pair when
-// the R/D/shared-memory floors are met, then token, then the row kernel;
-// a pinned-but-ineligible or unknown value falls back to row. At the
-// fixed test shapes the shared-memory axis the profile supplies is the
-// only mover between profiles.
+// MLX_OMARCHY_MG_PREDOWN pins row|token|tile|pair|sub; unset picks the
+// 32-lane single-subgroup build on G17C (bit-identical to row), pair
+// when the R/D/shared-memory floors are met, then token, then the row
+// kernel; a pinned-but-ineligible or unknown value falls back to row.
+// The sub build carries no R/D/shared-memory floor - only the 32-lane
+// subgroup + SHUFFLE capability gate.
 TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
   if (!compute_available()) {
     return;
@@ -2572,6 +2573,12 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
   const bool pair_ok = c.max_compute_shared_memory_size >= 20496u;
   const bool fast_part =
       omarchy::inkling_mg_predown_fast_part(c.device_name);
+  const bool sub_caps =
+      (c.subgroup_size == 32u || c.subgroup_size_32_wide_admitted ||
+       c.subgroup_size_32_admitted_max_wg >= 32u) &&
+      (c.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
+  const bool sub_default =
+      sub_caps && omarchy::inkling_mg_predown_sub_part(c.device_name);
   const int64_t row_id = static_cast<int64_t>(
       omarchy::ComputeKernel::InklingMessageGatePreDownBF16);
   const int64_t tok_id = static_cast<int64_t>(
@@ -2580,6 +2587,8 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
       omarchy::ComputeKernel::InklingMessageGatePreDownTileBF16);
   const int64_t pair_id = static_cast<int64_t>(
       omarchy::ComputeKernel::InklingMessageGatePreDownPairBF16);
+  const int64_t sub_id = static_cast<int64_t>(
+      omarchy::ComputeKernel::InklingMessageGatePreDownSubBF16);
 
   auto run = [&](const char* sel,
                  const array& h,
@@ -2610,8 +2619,11 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
   omarchy::get_command_encoder(stream).synchronize();
   CHECK_EQ(
       run(nullptr, h, m, w),
-      pair_ok && fast_part ? pair_id
-                           : (token_ok && fast_part ? tok_id : row_id));
+      sub_default ? sub_id
+                  : (pair_ok && fast_part
+                         ? pair_id
+                         : (token_ok && fast_part ? tok_id : row_id)));
+  CHECK_EQ(run("sub", h, m, w), sub_caps ? sub_id : row_id);
   CHECK_EQ(run("pair", h, m, w), pair_ok ? pair_id : row_id);
   CHECK_EQ(run("token", h, m, w), token_ok ? tok_id : row_id);
   CHECK_EQ(run("tile", h, m, w), tile_ok ? tile_id : row_id);
@@ -2629,21 +2641,26 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
   omarchy::get_command_encoder(stream).synchronize();
   CHECK_EQ(
       run(nullptr, h4, m4, w4),
-      token_ok && fast_part ? tok_id : row_id);
+      sub_default ? sub_id
+                  : (token_ok && fast_part ? tok_id : row_id));
   CHECK_EQ(run("pair", h4, m4, w4), row_id);
 
-  // R=128 drops every fast variant: the row kernel stands regardless.
+  // R=128 drops the fast pair/token variants; the row kernel stands
+  // unless the single-subgroup build is this part's default (it has no
+  // R bound - one 32-lane workgroup per output row).
   array w128 = astype(
       random::normal(Shape{128, 2 * 2304}, float32, std::nullopt, stream),
       bfloat16, stream);
   eval(w128);
   omarchy::get_command_encoder(stream).synchronize();
-  CHECK_EQ(run(nullptr, h, m, w128), row_id);
+  CHECK_EQ(run(nullptr, h, m, w128), sub_default ? sub_id : row_id);
 
   std::cout << "[capsim mg-predown] profile=" << g_profile
             << " smem=" << c.max_compute_shared_memory_size << " -> "
-            << (pair_ok && fast_part ? "pair"
-                                      : (token_ok && fast_part ? "token" : "row"))
+            << (sub_default ? "sub"
+                            : (pair_ok && fast_part
+                                   ? "pair"
+                                   : (token_ok && fast_part ? "token" : "row")))
             << "\n";
 }
 

@@ -1850,6 +1850,13 @@ enum class ComputeKernel : uint16_t {
   // GatherQmmWordQ3*). Appended before Count so earlier ids stay stable.
   GatherQmmWordQ3FastBF16,
   GatherQmmWordQ3FastF16,
+  // Single-subgroup (32-lane) Inkling-2 MessageGate pre-norm + down_proj
+  // (shaders/inkling_message_gate_pre_down_sub.comp): each lane replays 8
+  // virtual lanes of the row build's tree, zero shared memory, zero
+  // barrier(), bit-identical to InklingMessageGatePreDownBF16. Requires a
+  // 32-lane subgroup with SHUFFLE. Appended before Count so earlier
+  // ComputeKernel ids stay stable.
+  InklingMessageGatePreDownSubBF16,
   Count,
 };
 

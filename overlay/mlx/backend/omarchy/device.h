@@ -2561,10 +2561,21 @@ inline int rope_half_split_setting(const char* value) {
 // MessageGatePreDown pair/token builds (inkling_message_gate_pre_down_*.comp):
 // measured faster only on Apple G13G (M1); on G17C (M5 Max) the pair build
 // regressed decode ~27% vs the row kernel. Unset MLX_OMARCHY_MG_PREDOWN keeps
-// the row kernel off measured parts; row|token|tile|pair pins still apply
+// the row kernel off measured parts; row|token|tile|pair|sub pins still apply
 // everywhere for re-evaluation. Pure.
 inline bool inkling_mg_predown_fast_part(const std::string& device_name) {
   return device_name.find("G13G") != std::string::npos;
+}
+
+// MessageGatePreDown single-subgroup build
+// (inkling_message_gate_pre_down_sub.comp, 32 lanes, zero shmem/barrier):
+// G17C's wide core count wants more lightweight workgroups, so the sub
+// build defaults on there while every other part keeps row. Outputs are
+// bit-identical to the row build (each lane replays the row tree's
+// virtual lanes t + 32k verbatim). MLX_OMARCHY_MG_PREDOWN=sub pins it
+// anywhere the subgroup caps hold. Pure.
+inline bool inkling_mg_predown_sub_part(const std::string& device_name) {
+  return device_name.find("G17C") != std::string::npos;
 }
 
 } // namespace mlx::core::omarchy
