@@ -312,6 +312,8 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # (fast::inkling_relative_attention, shaders/inkling_rel_attention_prefill_coopmat16.comp).
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-inkling-relattn.patch"
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-compile-passthrough-omarchy.patch"
 rm -rf "$SOURCE_DIR"
 mv "$STAGING_DIR" "$SOURCE_DIR"
 trap - EXIT

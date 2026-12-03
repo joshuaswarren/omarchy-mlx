@@ -1177,3 +1177,77 @@ TEST_CASE("compiled RMS norm pieces match eager at [1, 24, 256] float32") {
         {x, w}, float32, stream, 1e-5);
   }
 }
+
+TEST_CASE("mx.compile passes through and records zero tape node evals") {
+  // The omarchy Compiled tape path replays through a recording
+  // interpreter with no codegen fusion, and a Compiled primitive blocks
+  // EagerFusionScope at its boundary: the uncompiled graph is faster on
+  // every measured path. skip_compile() therefore passes mx.compile
+  // through to the eager graph on this backend (same semantics as
+  // MLX_DISABLE_COMPILE=1), and MLX_OMARCHY_ENABLE_COMPILE=1 opts back
+  // in for diagnostics. This case compiles a pointwise chain and
+  // requires that no tape node evaluations are recorded; under
+  // MLX_OMARCHY_ENABLE_COMPILE=1 it correctly fails (passthrough is
+  // off), proving the counter is a real tripwire.
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+
+  auto pointwise_mix = [](const std::vector<array>& inputs) {
+    array n0 = multiply(inputs[0], sigmoid(inputs[0]));
+    array n1 = add(n0, multiply(inputs[1], tanh(n0)));
+    array wide = astype(n1, float32);
+    return std::vector<array>{
+        divide(wide, add(sqrt(abs(wide)), array(1.0f)))};
+  };
+
+  auto make_input = [](int rows, int cols, float phase) {
+    std::vector<float> data(rows * cols);
+    for (size_t i = 0; i < data.size(); ++i) {
+      data[i] = static_cast<float>((i % 29) - 14) * 0.03125f + phase;
+    }
+    return array(data.begin(), Shape{rows, cols}, float32);
+  };
+
+  set_compile_mode(CompileMode::enabled);
+  auto compiled_fn = compile(pointwise_mix, /*shapeless=*/true);
+
+  for (const Shape& shape : {Shape{3, 64}, Shape{1, 256}, Shape{7, 33}}) {
+    std::vector<array> inputs = {
+        make_input(shape[0], shape[1], 0.125f),
+        make_input(shape[0], shape[1], -0.5f)};
+
+    uint64_t tape_evals_t0 =
+        omarchy::trace::counters().compiled_tape_node_evaluations.load();
+    std::vector<array> compiled_out = compiled_fn(inputs);
+    for (auto& out : compiled_out) {
+      out.eval();
+    }
+    sync_stream(stream);
+    uint64_t tape_evals =
+        omarchy::trace::counters().compiled_tape_node_evaluations.load() -
+        tape_evals_t0;
+
+    std::vector<array> eager_out = pointwise_mix(inputs);
+    for (auto& out : eager_out) {
+      out.eval();
+    }
+    sync_stream(stream);
+
+    CHECK_EQ(tape_evals, 0);
+    REQUIRE_EQ(compiled_out.size(), eager_out.size());
+    for (size_t j = 0; j < compiled_out.size(); ++j) {
+      REQUIRE_EQ(compiled_out[j].shape(), eager_out[j].shape());
+      const float* compiled = compiled_out[j].data<float>();
+      const float* eager = eager_out[j].data<float>();
+      for (size_t index = 0; index < compiled_out[j].size(); ++index) {
+        INFO(
+            "shape ", shape[0], "x", shape[1], " index ", index,
+            " compiled=", compiled[index], " eager=", eager[index]);
+        CHECK(compiled[index] == doctest::Approx(eager[index]).epsilon(1e-6));
+      }
+    }
+  }
+  set_compile_mode(CompileMode::disabled);
+}

@@ -1,0 +1,22 @@
+--- a/mlx/compile.cpp
++++ b/mlx/compile.cpp
+@@ -1108,6 +1108,19 @@
+ }
+ 
+ bool skip_compile() {
++#ifdef MLX_OMARCHY_BACKEND
++  // Compiled tapes replay through a recording interpreter on this
++  // backend: there is no codegen fusion to win, a Compiled primitive
++  // blocks EagerFusionScope at its boundary, and the interpreter adds
++  // per-node overhead on every eval (3.1x slower than the uncompiled
++  // graph on Inkling-2 decode; nocompile also beat both tape paths on
++  // every chained pointwise microbench shape). Passthrough is the
++  // correct default; MLX_OMARCHY_ENABLE_COMPILE=1 opts back in.
++  const char* enable = std::getenv("MLX_OMARCHY_ENABLE_COMPILE");
++  if (enable == nullptr || enable[0] != '1') {
++    return true;
++  }
++#endif
+   return compile_mode() == CompileMode::disabled ||
+       !(compile_available_for_device(default_device()));
+ }
