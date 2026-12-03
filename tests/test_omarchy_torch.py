@@ -333,6 +333,90 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         self.assertIsInstance(ATEN_TABLE["remainder"](mx_x, mx_d), mx.array)
         self.assertIsInstance(ATEN_TABLE["trunc"](mx_x), mx.array)
 
+    def test_backward_family(self):
+        """Q-63 slot: the aten backward nodes aot_autograd emits for the
+        covered activation and view-position forwards - elu/hardswish/
+        sigmoid/hardsigmoid/silu/tanh/gelu/hardtanh/leaky_relu/softplus/
+        mish/select/slice backward - each lowered with the fp32-opmath
+        contract where aten rounds. Reduction backwards resolve through
+        expand/broadcast_to/sum_to_size, already in the table. Every op
+        resolves through ATEN_TABLE, so the happy path never falls back
+        to CPU."""
+        import sys
+        from pathlib import Path
+
+        import mlx.core as mx
+        import torch
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        try:
+            from mlx_provenance import native_provenance, provenance_line
+            prov = native_provenance()
+            print(provenance_line(prov), flush=True)
+            self.assertEqual(prov["verified"], "match",
+                             prov.get("mismatch") or prov.get("note"))
+        except ImportError:
+            self.fail("scripts/mlx_provenance.py missing: parity numbers "
+                      "would have no binary provenance")
+
+        np = __import__("numpy")
+        g = torch.tensor([0.7, -1.2, 2.5, -0.3, 1.9, -0.8, 0.4])
+        x = torch.tensor([-4.0, -3.0, -1.0, 0.0, 1.0, 3.0, 4.0])
+        mx_g = mx.array(g.numpy())
+        mx_x = mx.array(x.numpy())
+        s = torch.nn.functional.softplus(x, beta=1.0, threshold=20.0)
+        mx_s = mx.array(s.numpy())
+        o = torch.sigmoid(x)
+        mx_o = mx.array(o.numpy())
+        t = torch.tanh(x)
+        mx_t = mx.array(t.numpy())
+        cases = [
+            ("sigmoid_backward", torch.ops.aten.sigmoid_backward.default, (g, o), (mx_g, mx_o)),
+            ("tanh_backward", torch.ops.aten.tanh_backward.default, (g, t), (mx_g, mx_t)),
+            ("silu_backward", torch.ops.aten.silu_backward.default, (g, x), (mx_g, mx_x)),
+            ("hardswish_backward", torch.ops.aten.hardswish_backward.default, (g, x), (mx_g, mx_x)),
+            ("hardsigmoid_backward", torch.ops.aten.hardsigmoid_backward.default, (g, x), (mx_g, mx_x)),
+            ("gelu_backward", torch.ops.aten.gelu_backward.default, (g, x), (mx_g, mx_x), {"approximate": "none"}),
+            ("gelu_backward", torch.ops.aten.gelu_backward.default, (g, x), (mx_g, mx_x), {"approximate": "tanh"}),
+            ("hardtanh_backward", torch.ops.aten.hardtanh_backward.default, (g, x, -1.0, 1.0), (mx_g, mx_x, -1.0, 1.0)),
+            ("leaky_relu_backward", torch.ops.aten.leaky_relu_backward.default, (g, x, 0.01, False), (mx_g, mx_x, 0.01, False)),
+            ("softplus_backward", torch.ops.aten.softplus_backward.default, (g, x, 1.0, 20.0), (mx_g, mx_x, 1.0, 20.0)),
+            ("mish_backward", torch.ops.aten.mish_backward.default, (g, x), (mx_g, mx_x)),
+            # elu_backward's self_or_result carries the activation input
+            # when is_result is False, the output when True; exercise both.
+            ("elu_backward", torch.ops.aten.elu_backward.default, (g, 1.0, 1.0, 1.0, False, x), (mx_g, 1.0, 1.0, 1.0, False, mx_x)),
+            ("elu_backward", torch.ops.aten.elu_backward.default, (g, 1.0, 1.0, 1.0, True, s), (mx_g, 1.0, 1.0, 1.0, True, mx_s)),
+        ]
+        for name, aten_fn, targs, margs, *rest in cases:
+            kwargs = rest[0] if rest else {}
+            ref = aten_fn(*targs, **kwargs).numpy()
+            got = np.array(ATEN_TABLE[name](*margs, **kwargs).astype(mx.float32))
+            self.assertTrue(np.allclose(got, ref, atol=1e-6), (name, got, ref))
+        # select_backward scatters the grad into a zeros frame of the input
+        # shape; slice_backward pads it back into the sliced range. Both are
+        # shape ops: equal-not-close to pin exact zero positions.
+        g2 = torch.ones(4)
+        ref = torch.ops.aten.select_backward.default(g2, [4, 6], 1, 3).numpy()
+        got = np.array(ATEN_TABLE["select_backward"](mx.array(g2.numpy()), [4, 6], 1, 3).astype(mx.float32))
+        self.assertTrue(np.array_equal(got, ref), ("select_backward", got, ref))
+        gs = torch.ones(2, 6)
+        ref = torch.ops.aten.slice_backward.default(gs, [4, 6], 0, 1, 3, 1).numpy()
+        got = np.array(ATEN_TABLE["slice_backward"](mx.array(gs.numpy()), [4, 6], 0, 1, 3, 1).astype(mx.float32))
+        self.assertTrue(np.array_equal(got, ref), ("slice_backward", got, ref))
+        gs2 = torch.ones(4, 2)
+        ref = torch.ops.aten.slice_backward.default(gs2, [4, 6], 1, -2, 6, 1).numpy()
+        got = np.array(ATEN_TABLE["slice_backward"](mx.array(gs2.numpy()), [4, 6], 1, -2, 6, 1).astype(mx.float32))
+        self.assertTrue(np.array_equal(got, ref), ("slice_backward", got, ref))
+        # the lowerings return mlx arrays: the happy path stays on device.
+        self.assertIsInstance(ATEN_TABLE["sigmoid_backward"](mx_g, mx_o), mx.array)
+        self.assertIsInstance(ATEN_TABLE["elu_backward"](mx_g, 1.0, 1.0, 1.0, False, mx_x), mx.array)
+        self.assertIsInstance(ATEN_TABLE["select_backward"](mx_g, [4, 6], 1, 3), mx.array)
+        # the opmath contract rounds to the GRAD dtype, not the input's:
+        # mismatched dtype pins it (same-dtype cases cannot see the bug).
+        self.assertEqual(ATEN_TABLE["mish_backward"](mx_g.astype(mx.float16), mx_x).dtype, mx.float16)
+        self.assertEqual(ATEN_TABLE["mish_backward"](mx_g, mx_x.astype(mx.float16)).dtype, mx.float32)
+
     def test_predicates_sign_compare(self):
         """Predicate/sign/compare family in the wheel backend: heaviside's
         a==0 -> values contract, copysign's IEEE sign bit (incl -0.0 via
