@@ -1857,6 +1857,10 @@ enum class ComputeKernel : uint16_t {
   // (shaders/gather_qmm_q3_uvec4.comp). Appended before Count.
   GatherQmmQ3Vec4BF16,
   GatherQmmQ3Vec4F16,
+  // Vectorized vec4 subgroup-reduced float32 RMSNorm (256t register-cached up
+  // to D=8192 and 128t 4-row/WG zero-barrier head-dim D=128). Appended before Count.
+  FastRmsNormF32Vec4,
+  FastRmsNormF32Sg128,
   Count,
 };
 

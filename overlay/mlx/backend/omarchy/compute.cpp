@@ -846,6 +846,8 @@
 #include "fft_real_f32.h"
 #include "fft_stage_f32.h"
 #include "fast_rms_norm_f32.h"
+#include "fast_rms_norm_f32_vec4.h"
+#include "fast_rms_norm_f32_sg128.h"
 #include "fast_rms_norm_f16.h"
 #include "fast_rms_norm_bf16.h"
 #include "fast_rms_norm_apple_bf16.h"
@@ -1554,6 +1556,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_nb_bf16, gather_qmm_nb_bf16_size};
     case ComputeKernel::FastRmsNormF32:
       return {fast_rms_norm_f32, fast_rms_norm_f32_size};
+    case ComputeKernel::FastRmsNormF32Vec4:
+      return {fast_rms_norm_f32_vec4, fast_rms_norm_f32_vec4_size};
+    case ComputeKernel::FastRmsNormF32Sg128:
+      return {fast_rms_norm_f32_sg128, fast_rms_norm_f32_sg128_size};
     case ComputeKernel::FastRmsNormF16:
       return {fast_rms_norm_f16, fast_rms_norm_f16_size};
     case ComputeKernel::FastRmsNormBF16:
@@ -3567,6 +3573,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::Int8MatmulS8Coop16Op:
     case ComputeKernel::GatherInt8MatmulS8Coop16Op:
     case ComputeKernel::MatmulSplitKVec4F32:
+    case ComputeKernel::FastRmsNormF32Sg128:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and
@@ -3678,6 +3685,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmQ4W2R4S8F16:
     case ComputeKernel::GatherQmmQ3Vec4BF16:
     case ComputeKernel::GatherQmmQ3Vec4F16:
+    case ComputeKernel::FastRmsNormF32Vec4:
       return 256u;
 
     // 320-lane workgroups (SLOTS_PER_GROUP=10).

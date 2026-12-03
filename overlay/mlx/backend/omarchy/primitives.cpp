@@ -20587,6 +20587,8 @@ void RMSNorm::eval_gpu(
   std::array<omarchy::ComputeBinding, 4> bindings{
       binding(x), binding(w), binding(w), binding(out)};
   omarchy::ComputeKernel kernel;
+  uint32_t dispatch_groups =
+      std::min(params.output_size, omarchy::kMaxComputeGroupCountX);
   if (out.dtype() == float16 &&
       omarchy::fused_trio_enabled(encoder.device())) {
     // Trio pipeline: the near-copied RMS row body on the shared decode
@@ -20598,6 +20600,55 @@ void RMSNorm::eval_gpu(
         omarchy::ComputeKernel::FastRmsNormF32,
         omarchy::ComputeKernel::FastRmsNormF16,
         omarchy::ComputeKernel::FastRmsNormBF16);
+    if (out.dtype() == float32) {
+      // Vectorized vec4 subgroup float32 RMSNorm (fast_rms_norm_f32_vec4.comp):
+      // ROW128_SG gives 4 head-dim rows/WG with 0 barriers (vs 10 barriers and
+      // 50% idle lanes in fast_norm.comp); Vec4 gives 2-barrier subgroupAdd and
+      // single-pass register caching up to row_length == 8192.
+      // MLX_OMARCHY_NORM_F32_VEC4=0 restores scalar FastRmsNormF32.
+      const char* f32_vec4_env = omarchy::env_str("MLX_OMARCHY_NORM_F32_VEC4");
+      const bool f32_vec4_allowed =
+          f32_vec4_env == nullptr || f32_vec4_env[0] != '0';
+      const auto& norm_caps = encoder.device().capabilities();
+      const auto& norm_hw = encoder.device().hardware_capabilities();
+      const bool f32_aligned =
+          ((params.lhs_offset | params.output_offset) & 3u) == 0u &&
+          (params.lhs_size == 1u || (params.rhs_offset & 3u) == 0u);
+      const bool f32_sub_arith =
+          (norm_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u;
+      if (f32_vec4_allowed && f32_aligned && f32_sub_arith) {
+        if (row_length == 128u &&
+            (norm_caps.subgroup_size == 32u ||
+             norm_caps.subgroup_size_32_admitted_max_wg >= 128u)) {
+          omarchy::capsim::require_backed(
+              encoder.device(),
+              norm_caps,
+              true,
+              "FastRmsNormF32Sg128",
+              "subgroup_size==32||pin32_wg>=128+subgroup_ops_mask[ARITHMETIC]",
+              (norm_hw.subgroup_size == 32u ||
+               norm_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+                  (norm_hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u);
+          kernel = omarchy::ComputeKernel::FastRmsNormF32Sg128;
+          dispatch_groups = std::min(
+              (params.output_size + 3u) / 4u,
+              omarchy::kMaxComputeGroupCountX);
+        } else if (row_length >= 256u && (row_length & 15u) == 0u &&
+            (norm_caps.subgroup_size == 32u ||
+             norm_caps.subgroup_size_32_admitted_max_wg >= 256u)) {
+          omarchy::capsim::require_backed(
+              encoder.device(),
+              norm_caps,
+              true,
+              "FastRmsNormF32Vec4",
+              "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]",
+              (norm_hw.subgroup_size == 32u ||
+               norm_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                  (norm_hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u);
+          kernel = omarchy::ComputeKernel::FastRmsNormF32Vec4;
+        }
+      }
+    }
     if (out.dtype() == bfloat16 &&
         apple_norm_enabled(
             encoder.device(), row_length, x.size() / row_length)) {
@@ -20619,7 +20670,7 @@ void RMSNorm::eval_gpu(
       kernel,
       bindings,
       params,
-      std::min(params.output_size, omarchy::kMaxComputeGroupCountX));
+      dispatch_groups);
 }
 
 bool RMSNormGated::use_fallback(Stream s) {

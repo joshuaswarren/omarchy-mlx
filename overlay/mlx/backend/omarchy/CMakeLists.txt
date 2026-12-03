@@ -1226,6 +1226,8 @@ omarchy_shader(linalg_inverse_f32_g18 shaders/linalg_inverse.comp -DLINALG_WG=12
 omarchy_shader(linalg_qr_f32_g18 shaders/linalg_qr.comp -DLINALG_WG=128)
 omarchy_shader(linalg_eig_f32_g18 shaders/linalg_eig.comp -DLINALG_WG=128)
 omarchy_shader(fast_rms_norm_f32 shaders/fast_norm.comp)
+omarchy_shader(fast_rms_norm_f32_vec4 shaders/fast_rms_norm_f32_vec4.comp)
+omarchy_shader(fast_rms_norm_f32_sg128 shaders/fast_rms_norm_f32_vec4.comp -DROW128_SG=1)
 omarchy_shader(fast_rms_norm_f16 shaders/fast_norm.comp -DUSE_FP16=1)
 omarchy_shader(fast_rms_norm_bf16 shaders/fast_norm.comp -DUSE_BF16=1)
 omarchy_shader(fast_rms_norm_apple_bf16 shaders/fast_norm_apple.comp -DUSE_BF16=1)
