@@ -119,6 +119,9 @@ omarchy::CapabilityReport named_caps(const std::string& device_name) {
 omarchy::ComputeKernel expected_fp4_word_kernel() {
   const std::string& name =
       omarchy::device(0).capabilities().device_name;
+  if (omarchy::gather_qmm_fp4word_rows1_part(name)) {
+    return omarchy::ComputeKernel::GatherQmmFp4Word1BF16;
+  }
   if (omarchy::gather_qmm_fp4word_rows2_part(name)) {
     return omarchy::ComputeKernel::GatherQmmFp4Word2BF16;
   }
@@ -7685,6 +7688,7 @@ TEST_CASE("gather_qmm mxfp4 decode: the subgroup kernel matches the scalar kerne
           EnvGuard direct_guard("MLX_OMARCHY_GATHER_QMM_DIRECT");
           EnvGuard fp4_lut_guard("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
           EnvGuard rows2_guard("MLX_OMARCHY_GATHER_QMM_FP4_ROWS2");
+          EnvGuard rows1_guard("MLX_OMARCHY_GATHER_QMM_FP4_ROWS1");
           unsetenv("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
           if (sub != nullptr) {
             setenv("MLX_OMARCHY_GATHER_QMM_SUB", sub, 1);
@@ -7885,6 +7889,7 @@ TEST_CASE("gather_qmm nvfp4 and mxfp8 decode: the subgroup kernel matches the sc
             EnvGuard direct_guard("MLX_OMARCHY_GATHER_QMM_DIRECT");
             EnvGuard fp4_lut_guard("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
           EnvGuard rows2_guard("MLX_OMARCHY_GATHER_QMM_FP4_ROWS2");
+          EnvGuard rows1_guard("MLX_OMARCHY_GATHER_QMM_FP4_ROWS1");
             unsetenv("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
             if (sub != nullptr) {
               setenv("MLX_OMARCHY_GATHER_QMM_SUB", sub, 1);
@@ -7971,7 +7976,9 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
   const bool has_fp4_lut = has_direct_word &&
       caps.max_compute_shared_memory_size >= 3072u;
   EnvGuard rows2_env("MLX_OMARCHY_GATHER_QMM_FP4_ROWS2");
+  EnvGuard rows1_env("MLX_OMARCHY_GATHER_QMM_FP4_ROWS1");
   unsetenv("MLX_OMARCHY_GATHER_QMM_FP4_ROWS2");
+  unsetenv("MLX_OMARCHY_GATHER_QMM_FP4_ROWS1");
   CHECK(omarchy::gather_qmm_fp4word_rows2_part("Apple M1 (G13G B1)"));
   CHECK_FALSE(omarchy::gather_qmm_fp4word_rows2_part("Apple M1 Max (G13C B1)"));
   CHECK_FALSE(omarchy::gather_qmm_fp4word_rows2_part("Apple M5 Max (G17C B1)"));
@@ -8031,6 +8038,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
     EnvGuard direct_guard("MLX_OMARCHY_GATHER_QMM_DIRECT");
     EnvGuard fp4_lut_guard("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
           EnvGuard rows2_guard("MLX_OMARCHY_GATHER_QMM_FP4_ROWS2");
+          EnvGuard rows1_guard("MLX_OMARCHY_GATHER_QMM_FP4_ROWS1");
     unsetenv("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
     setenv("MLX_OMARCHY_GATHER_QMM_SUB", "0", 1);
     array out_scalar = gather_qmm(
@@ -8109,6 +8117,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
     EnvGuard direct_guard("MLX_OMARCHY_GATHER_QMM_DIRECT");
     EnvGuard fp4_lut_guard("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
           EnvGuard rows2_guard("MLX_OMARCHY_GATHER_QMM_FP4_ROWS2");
+          EnvGuard rows1_guard("MLX_OMARCHY_GATHER_QMM_FP4_ROWS1");
     unsetenv("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
     setenv("MLX_OMARCHY_GATHER_QMM_SUB", "0", 1);
     array out_scalar = gather_qmm(

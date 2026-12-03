@@ -1681,6 +1681,16 @@ inline bool gather_qmm_fp4word_rows2_part(const std::string& device_name) {
   }
   return device_name.find("G13G") != std::string::npos;
 }
+// ROWS_PER_SG=1 probe (scratch): maximum subgroup fan-out to find where
+// the latency-bound curve saturates. Default-off on all parts.
+// MLX_OMARCHY_GATHER_QMM_FP4_ROWS1=1/0 overrides for tests and bisection.
+// Pure.
+inline bool gather_qmm_fp4word_rows1_part(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_FP4_ROWS1")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return false;
+}
 // Direct 16x16x16 bf16 cooperative-matrix sorted-expert prefill routes
 // (gather_qmm_tile_fp_coopmat16_bf16.comp for nvfp4/mxfp4/mxfp8, default on only
 // on Apple G17C, M5 Max native-32 + fGeMM16x16x16; gather_qmm_tile_affine_coopmat16_bf16.comp

@@ -1854,6 +1854,8 @@ enum class ComputeKernel : uint16_t {
   // (shaders/gather_qmm_fp4_word.comp -DROWS_PER_SG=2). Appended before
   // Count so earlier ComputeKernel ids stay stable.
   GatherQmmFp4Word2BF16,
+  // ROWS_PER_SG=1 probe variant (default-off everywhere).
+  GatherQmmFp4Word1BF16,
   Count,
 };
 

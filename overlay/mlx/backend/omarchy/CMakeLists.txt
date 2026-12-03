@@ -1146,6 +1146,7 @@ omarchy_shader(gather_qmm_fp_word_bf16 shaders/gather_qmm_fp_word.comp -DUSE_BF1
 # shared FP4/scale LUTs and bit-exact float32 FMA order.
 omarchy_shader(gather_qmm_fp4_word_bf16 shaders/gather_qmm_fp4_word.comp)
 omarchy_shader(gather_qmm_fp4_word2_bf16 shaders/gather_qmm_fp4_word.comp -DROWS_PER_SG=2u)
+omarchy_shader(gather_qmm_fp4_word1_bf16 shaders/gather_qmm_fp4_word.comp -DROWS_PER_SG=1u)
 omarchy_shader(depth_attention_f32 shaders/depth_attention.comp)
 omarchy_shader(inkling_short_conv_bf16 shaders/inkling_short_conv.comp)
 omarchy_shader(inkling_message_gate_pre_bf16 shaders/inkling_message_gate_pre.comp)
