@@ -26860,7 +26860,9 @@ void InklingMessageGatePreDown::eval_gpu(
   // N/64 workgroups - it measured ~1.4x slower than the token build on
   // G13G and is kept only behind an explicit pin for re-evaluation on
   // other parts. MLX_OMARCHY_MG_PREDOWN=row|token|tile|pair pins a
-  // variant; unset picks pair when eligible, then token.
+  // variant; unset picks pair when eligible, then token, only on parts
+  // where the fast builds measured a win (G13G) - elsewhere the row
+  // kernel stays default (pair regressed ~27% on G17C).
   const char* sel_env = omarchy::env_str("MLX_OMARCHY_MG_PREDOWN");
   const std::string sel = sel_env == nullptr ? "" : std::string(sel_env);
   const auto& mg_caps = omarchy::device(s.device.index).capabilities();
@@ -26870,10 +26872,13 @@ void InklingMessageGatePreDown::eval_gpu(
       mg_caps.max_compute_shared_memory_size >= 18432u;
   const bool can_pair = R <= 64u && D <= 2304u &&
       mg_caps.max_compute_shared_memory_size >= 20496u;
+  const bool fast_part =
+      omarchy::inkling_mg_predown_fast_part(mg_caps.device_name);
   const bool tile_ok = can_tile && sel == "tile";
-  const bool pair_ok = can_pair && (sel.empty() || sel == "pair");
+  const bool pair_ok = can_pair &&
+      (sel == "pair" || (sel.empty() && fast_part));
   const bool token_ok = can_token &&
-      ((sel.empty() && !pair_ok) || sel == "token");
+      (sel == "token" || (sel.empty() && fast_part && !pair_ok));
   if (tile_ok) {
     encoder.dispatch_compute(
         omarchy::ComputeKernel::InklingMessageGatePreDownTileBF16,
