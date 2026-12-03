@@ -75,13 +75,17 @@ def test_contracts():
         if line.strip() and not line.strip().startswith("//")
     ]
     assert entries[-1] == "Count"
+    word_f16_idx = entries.index("GatherQmmWordF16")
+    count_idx = entries.index("Count")
     for sym in (
         "GatherQmmQ4W2R4S8BF16",
         "GatherQmmQ4W2R4S8F16",
         "GatherQmmWordQ3FastBF16",
         "GatherQmmWordQ3FastF16",
     ):
-        assert sym in entries[-6:], f"{sym} must sit immediately before Count"
+        assert word_f16_idx < entries.index(sym) < count_idx, (
+            f"{sym} must remain after GatherQmmWordF16 and before Count"
+        )
 
     cc = COMPUTE_CPP.read_text()
     for sym in (

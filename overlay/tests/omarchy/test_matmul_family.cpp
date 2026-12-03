@@ -113,13 +113,18 @@ omarchy::CapabilityReport named_caps(const std::string& device_name) {
   return caps;
 }
 
-// The bf16 nvfp4/mxfp4 LUT gather kernel a dispatch picks on device 0:
-// the ROWS_PER_SG=2 build where its part/env pin selects it (default-on
-// on G13G), else ROWS_PER_SG=4.
+// The bf16 nvfp4/mxfp4 gather kernel a dispatch picks on device 0:
+// zero-shmem 256t R4S8 where its part/env pin selects it (default-on on G17C),
+// else the ROWS_PER_SG=2 LUT build on G13G, else ROWS_PER_SG=4 LUT.
 omarchy::ComputeKernel expected_fp4_word_kernel() {
-  const std::string& name =
-      omarchy::device(0).capabilities().device_name;
-  if (omarchy::gather_qmm_fp4word_rows2_part(name)) {
+  const auto& caps = omarchy::device(0).capabilities();
+  if (omarchy::gather_qmm_fp4_w2_default_part(caps.device_name) &&
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u) {
+    return omarchy::ComputeKernel::GatherQmmFp4W2R4S8BF16;
+  }
+  if (omarchy::gather_qmm_fp4word_rows2_part(caps.device_name)) {
     return omarchy::ComputeKernel::GatherQmmFp4Word2BF16;
   }
   return omarchy::ComputeKernel::GatherQmmFp4WordBF16;
@@ -7971,10 +7976,15 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
   const bool has_fp4_lut = has_direct_word &&
       caps.max_compute_shared_memory_size >= 3072u;
   EnvGuard rows2_env("MLX_OMARCHY_GATHER_QMM_FP4_ROWS2");
+  EnvGuard fp4_w2_env("MLX_OMARCHY_GATHER_QMM_FP4_W2");
   unsetenv("MLX_OMARCHY_GATHER_QMM_FP4_ROWS2");
+  unsetenv("MLX_OMARCHY_GATHER_QMM_FP4_W2");
   CHECK(omarchy::gather_qmm_fp4word_rows2_part("Apple M1 (G13G B1)"));
   CHECK_FALSE(omarchy::gather_qmm_fp4word_rows2_part("Apple M1 Max (G13C B1)"));
   CHECK_FALSE(omarchy::gather_qmm_fp4word_rows2_part("Apple M5 Max (G17C B1)"));
+  CHECK(omarchy::gather_qmm_fp4_w2_default_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(omarchy::gather_qmm_fp4_w2_default_part("Apple M1 (G13G B1)"));
+  CHECK_FALSE(omarchy::gather_qmm_fp4_w2_default_part("Apple M1 Max (G13C B1)"));
   std::mt19937 gen(93);
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
   std::uniform_int_distribution<uint32_t> word_dist(0u, 0xFFFFFFFFu);

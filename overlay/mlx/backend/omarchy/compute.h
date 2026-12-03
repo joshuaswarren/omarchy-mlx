@@ -1854,6 +1854,10 @@ enum class ComputeKernel : uint16_t {
   // (shaders/gather_qmm_fp4_word.comp -DROWS_PER_SG=2). Appended before
   // Count so earlier ComputeKernel ids stay stable.
   GatherQmmFp4Word2BF16,
+  // Zero-shmem 256-thread WG-uniform gathered FP4 (nvfp4/mxfp4) matvec with
+  // interleaved branchless FP4 unpack and MIDSB scale hiding (G17C default).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  GatherQmmFp4W2R4S8BF16,
   Count,
 };
 

@@ -4935,8 +4935,40 @@ void dispatch_gather_qmm(
         gs_d ? binding(*gs_d) : binding(rhs_d)};
     constexpr uint32_t kGatherQmmFp4LutSharedBytes = 256u * (8u + 4u);
     const char* fp4_lut_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
+    const bool fp4_lut_disabled = fp4_lut_env != nullptr && fp4_lut_env[0] == '0';
+    const bool use_fp4_w2 = out.dtype() == bfloat16 && bits == 4 &&
+        !fp4_lut_disabled &&
+        omarchy::gather_qmm_fp4_w2_default_part(fp_caps.device_name) &&
+        (fp_caps.subgroup_size == 32u ||
+         fp_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+        fp_caps.max_compute_work_group_invocations >= 256u &&
+        fp_caps.max_compute_work_group_size[0] >= 256u;
+    if (use_fp4_w2) {
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          fp_caps,
+          true,
+          "GatherQmmFp4W2R4S8BF16",
+          "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
+          (fp_hw.subgroup_size == 32u || fp_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+              (fp_hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+              fp_hw.max_compute_work_group_invocations >= 256u &&
+              fp_hw.max_compute_work_group_size[0] >= 256u);
+      const uint64_t wg_per_batch = (static_cast<uint64_t>(n) + 31u) / 32u;
+      const uint32_t total_wgs = checked_u32(
+          static_cast<uint64_t>(index_count) * wg_per_batch, tag, out);
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::GatherQmmFp4W2R4S8BF16,
+          fp_direct_bindings,
+          params,
+          std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
+          1u,
+          (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+              omarchy::kMaxComputeGroupCountX);
+      return;
+    }
     const bool use_fp4_lut = out.dtype() == bfloat16 && bits == 4 &&
-        (fp4_lut_env == nullptr || fp4_lut_env[0] != '0') &&
+        !fp4_lut_disabled &&
         fp_caps.max_compute_shared_memory_size >= kGatherQmmFp4LutSharedBytes;
     if (use_fp4_lut) {
       omarchy::capsim::require_backed(
