@@ -557,7 +557,7 @@ new file mode 100644
 index 00000000..0005505
 --- /dev/null
 +++ b/mlx_lm/layers/moe.py
-@@ -0,0 +1,290 @@
+@@ -0,0 +1,301 @@
 +# Copyright © 2023 Apple Inc.
 +
 +import math
@@ -577,13 +577,24 @@ index 00000000..0005505
 +
 +_LHS_ZERO_CACHE: dict[int, mx.array] = {}
 +_LHS_ARANGE_CACHE: dict[int, mx.array] = {}
++_ARANGE_CACHE: dict = {}
++
++
++def _cached_arange(n, dtype=None):
++    key = (n, dtype)
++    ramp = _ARANGE_CACHE.get(key)
++    if ramp is None:
++        ramp = mx.arange(n, dtype=dtype) if dtype is not None else mx.arange(n)
++        mx.eval(ramp)
++        _ARANGE_CACHE[key] = ramp
++    return ramp
 +
 +
 +def _gather_sort(x, indices):
 +    *_, M = indices.shape
 +    indices = indices.flatten()
 +    order = mx.argsort(indices)
-+    inv_order = mx.put_along_axis(mx.zeros_like(order), order, mx.arange(order.size, dtype=order.dtype), 0)
++    inv_order = mx.put_along_axis(mx.zeros_like(order), order, _cached_arange(order.size, order.dtype), 0)
 +    return x.flatten(0, -3)[order // M], indices[order], inv_order
 +
 +
@@ -1729,7 +1740,7 @@ index 00000000..90fb754
 +from mlx.nn.layers.distributed import sum_gradients
 +
 +from mlx_lm.kernels.expert_routing import expert_routing
-+from mlx_lm.layers.moe import SwitchLinear, _gather_sort, _scatter_unsort
++from mlx_lm.layers.moe import SwitchLinear, _cached_arange, _gather_sort, _scatter_unsort
 +from mlx_lm.models.cache import BatchRotatingKVCache, RotatingKVCache
 +from mlx_lm.models.inkling2.config import TextArgs
 +from mlx_lm.models.inkling2.kernels import depth_attention, relative_attention
@@ -1866,7 +1877,7 @@ index 00000000..90fb754
 +        pos = mx.arange(window.shape[1] - n, window.shape[1])[None, :, None]
 +    else:
 +        ends = mx.clip(lengths, 0, window.shape[1] - n)
-+        pos = (ends[:, None] + mx.arange(n))[..., None]
++        pos = (ends[:, None] + _cached_arange(n))[..., None]
 +    # A gather copies, so the state does not keep the input in memory.
 +    return mx.take_along_axis(window, pos, axis=1)
 +
@@ -1968,14 +1979,14 @@ index 00000000..90fb754
 +
 +
 +def _positions(offset, length: int) -> mx.array:
-+    pos = mx.arange(length)
++    pos = _cached_arange(length)
 +    if isinstance(offset, mx.array):
 +        return offset[:, None] + pos
 +    return pos + offset
 +
 +
 +def _key_positions(cache: Any, num_keys: int, num_queries: int, end) -> mx.array:
-+    k = mx.arange(num_keys)
++    k = _cached_arange(num_keys)
 +    if num_queries == 1 and isinstance(cache, (RotatingKVCache, BatchRotatingKVCache)):
 +        # A decode step writes in place, so the keys can be rotated.
 +        k = (k - cache._idx) % num_keys
