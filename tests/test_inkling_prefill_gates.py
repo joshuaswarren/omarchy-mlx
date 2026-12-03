@@ -2,11 +2,11 @@
 """Parity and microbench test for Wave 5A Inkling-2 prefill gates.
 
 Verifies:
-  1. mx.fast.inkling_message_gate_pre_down (N >= 16 -> pre + matmul GEMM)
-  2. mx.fast.inkling_message_gate_post (N >= 16 -> InklingMessageGatePostTileF32)
-  3. mx.fast.inkling_moe_router (N >= 16 -> InklingMoeRouterScoresTileF32 + TopK)
+  1. mx.fast.inkling_message_gate_pre_down (N >= 64 -> pre + matmul GEMM)
+  2. mx.fast.inkling_message_gate_post (N >= 64 -> InklingMessageGatePostTileF32)
+  3. mx.fast.inkling_moe_router (N >= 64 -> InklingMoeRouterScoresTileF32 + TopK)
 against MLX_OMARCHY_INKLING_PREFILL_TILE=0 (decode kernels) and pure-MLX references,
-including boundary sizes (N=15, 16, 17, 63, 64, 65, 512) and strided h/msg views.
+including boundary sizes (N=1, 8, 29, 63, 64, 65, 127, 128, 257) and strided h/msg views.
 """
 
 from __future__ import annotations
@@ -23,26 +23,20 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 
-def print_provenance() -> None:
-    try:
-        from mlx_provenance import native_provenance, provenance_line  # type: ignore
-    except Exception as exc:
-        print(f"provenance: unavailable ({exc})", flush=True)
-        return
-    for kwargs in ({}, {"upstream_cpu": True}):
-        try:
-            print(provenance_line(native_provenance(**kwargs)), flush=True)
-            return
-        except Exception as exc:
-            err = exc
-    print(f"provenance: unresolved ({err})", flush=True)
+def print_provenance(require_verified: bool = False) -> None:
+    from mlx_provenance import installed_provenance, provenance_line  # type: ignore
+
+    prov = installed_provenance()
+    print(provenance_line(prov), flush=True)
+    if require_verified and prov.get("verified") != "match":
+        raise RuntimeError(f"provenance not verified ({prov.get('verified')}): {prov.get('mismatch')}")
 
 
-def run_runtime_parity(bench: bool = False) -> int:
+def run_runtime_parity(bench: bool = False, require_verified: bool = False) -> int:
     import mlx.core as mx
     import numpy as np
 
-    print_provenance()
+    print_provenance(require_verified=require_verified)
     for name in (
         "inkling_message_gate_pre_down",
         "inkling_message_gate_post",
@@ -75,7 +69,7 @@ def run_runtime_parity(bench: bool = False) -> int:
         os.environ.pop("MLX_OMARCHY_INKLING_PREFILL_TILE", None)
 
         diff = float(mx.max(mx.abs(out_fast.astype(mx.float32) - out_old.astype(mx.float32))).item())
-        limit = 0.0 if N < 16 else 0.08
+        limit = 0.0 if N < 64 else 0.08
         print(f"predown N={N} strided={strided}: max_abs={diff:.6g} (limit={limit})", flush=True)
         assert diff <= limit, f"predown N={N} strided={strided} diff={diff} > {limit}"
 
@@ -104,7 +98,7 @@ def run_runtime_parity(bench: bool = False) -> int:
         os.environ.pop("MLX_OMARCHY_INKLING_PREFILL_TILE", None)
 
         diff = float(mx.max(mx.abs(out_fast - out_old)).item())
-        limit = 0.0 if N < 16 else 1e-5
+        limit = 0.0 if N < 64 else 1e-5
         print(f"post N={N} strided={strided}: max_abs={diff:.6g} (limit={limit})", flush=True)
         assert diff <= limit, f"post N={N} strided={strided} diff={diff} > {limit}"
 
@@ -126,7 +120,7 @@ def run_runtime_parity(bench: bool = False) -> int:
 
         idx_mismatch = int(mx.sum(idx_fast != idx_old).item())
         wt_diff = float(mx.max(mx.abs(wt_fast - wt_old)).item())
-        limit = 0.0 if N < 16 else 1e-5
+        limit = 0.0 if N < 64 else 1e-5
         print(
             f"router N={N}: idx_mismatch={idx_mismatch}, wt_max_abs={wt_diff:.6g} (limit={limit})",
             flush=True,
@@ -134,18 +128,18 @@ def run_runtime_parity(bench: bool = False) -> int:
         assert idx_mismatch == 0, f"router N={N} idx_mismatch={idx_mismatch}"
         assert wt_diff <= limit, f"router N={N} wt_diff={wt_diff} > {limit}"
 
-    for N in (1, 8, 15, 16, 17, 63, 64, 65, 257):
+    for N in (1, 8, 29, 63, 64, 65, 127, 128, 257):
         check_predown(N, strided=False)
         check_post(N, strided=False)
         check_router(N)
-    for N in (16, 65):
+    for N in (64, 65):
         check_predown(N, strided=True)
         check_post(N, strided=True)
 
-    # Also test non-multiple-of-64 D and non-multiple-of-16 R/E
-    check_predown(33, D=300, R=29)
-    check_post(33, D=300, R=29)
-    check_router(33, D=300, E=70, top_k=6)
+    # Also test non-multiple-of-64 D and non-multiple-of-16 R/E at N>=64
+    check_predown(73, D=300, R=29)
+    check_post(73, D=300, R=29)
+    check_router(73, D=300, E=70, top_k=6)
 
     if bench:
         N, D, R, E, top_k = 512, 2304, 64, 128, 8
@@ -219,7 +213,7 @@ def main() -> int:
             return 2
         print(f"RUNTIME_SKIPPED (contract-only): {exc}", flush=True)
         return 0
-    return run_runtime_parity(bench=args.bench)
+    return run_runtime_parity(bench=args.bench, require_verified=args.require_runtime)
 
 
 if __name__ == "__main__":

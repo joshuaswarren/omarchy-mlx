@@ -25826,8 +25826,11 @@ void InklingMessageGatePost::eval_gpu(
   const char* prefill_env = std::getenv("MLX_OMARCHY_INKLING_PREFILL_TILE");
   const bool prefill_tile =
       (prefill_env == nullptr || std::strcmp(prefill_env, "0") != 0);
-  if (prefill_tile && N >= 16u &&
-      encoder.device().capabilities().max_compute_shared_memory_size >= 13312u) {
+  const auto& post_caps = encoder.device().capabilities();
+  if (prefill_tile && N >= 64u &&
+      post_caps.max_compute_shared_memory_size >= 13312u &&
+      post_caps.max_compute_work_group_invocations >= 256u &&
+      post_caps.max_compute_work_group_size[0] >= 256u) {
     encoder.dispatch_compute(
         omarchy::ComputeKernel::InklingMessageGatePostTileF32,
         bindings,
@@ -26091,10 +26094,13 @@ void InklingMoeRouter::eval_gpu(
   const char* prefill_env = std::getenv("MLX_OMARCHY_INKLING_PREFILL_TILE");
   const bool prefill_tile =
       (prefill_env == nullptr || std::strcmp(prefill_env, "0") != 0);
+  const auto& router_caps = encoder.device().capabilities();
   const bool use_tile = prefill_tile && split_enabled &&
-      N >= 16u && E >= 1u && E <= 256u && top_k_ <= 16 &&
+      N >= 64u && E >= 1u && E <= 256u && top_k_ <= 16 &&
       static_cast<size_t>(top_k_) <= E &&
-      encoder.device().capabilities().max_compute_shared_memory_size >= 13312u;
+      router_caps.max_compute_shared_memory_size >= 13312u &&
+      router_caps.max_compute_work_group_invocations >= 128u &&
+      router_caps.max_compute_work_group_size[0] >= 128u;
   const bool use_split =
       !use_tile && split_enabled && inkling_sg32_ok(encoder.device(), 128u) &&
       E >= 32u && E <= 256u && top_k_ <= 16 &&

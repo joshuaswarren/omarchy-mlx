@@ -131,7 +131,7 @@ index 88e67af..836a854 100644
 +  const bool prefill_gemm =
 +      (mg_pin == nullptr || mg_pin[0] == '\0') &&
 +      (prefill_env == nullptr || std::strcmp(prefill_env, "0") != 0) &&
-+      n_rows >= 16;
++      n_rows >= 64;
 +  if (InklingMessageGatePreDown::use_fallback(s) || prefill_gemm || h.ndim() < 1 || h.size() == 0 ||
 +      h.shape() != msg.shape() || down_w.ndim() != 2 ||
 +      h.dtype() != float32 || msg.dtype() != float32 || down_w.dtype() != bfloat16 ||

@@ -1593,7 +1593,6 @@ enum class ComputeKernel : uint16_t {
   InklingL2ClipSg32BF16,
   InklingMoeRouterSg32F32,
   InklingMessageGatePostSg32F32,
-  InklingMessageGatePostTileF32,
   InklingMessageGatePostNormSg32BF16,
   InklingPostAttnConvNormSg32BF16,
   InklingPostMlpConvResSg32BF16,
@@ -1602,7 +1601,6 @@ enum class ComputeKernel : uint16_t {
   InklingRelLogitsMaskBF16,
   InklingMessageGatePreDownBF16,
   InklingMoeRouterScoresSg32F32,
-  InklingMoeRouterScoresTileF32,
   InklingMoeRouterTopKF32,
   ReduceRowChunkF32,
   ReduceRowChunkF16,
@@ -1881,6 +1879,10 @@ enum class ComputeKernel : uint16_t {
   ErgoMoeCombineBF16,
   ErgoMoeCombineF16,
   ErgoPostResNormBF16,
+  // Tiled prefill Inkling-2 MessageGate post + MoE router scores (N >= 64).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  InklingMessageGatePostTileF32,
+  InklingMoeRouterScoresTileF32,
   Count,
 };
 
