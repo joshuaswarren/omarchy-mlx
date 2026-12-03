@@ -1865,6 +1865,12 @@ enum class ComputeKernel : uint16_t {
   // to D=8192 and 128t 4-row/WG zero-barrier head-dim D=128). Appended before Count.
   FastRmsNormF32Vec4,
   FastRmsNormF32Sg128,
+  // Compile-time specialized zero-shmem 256-thread R4S8 FP4 gather matvecs
+  // (shaders/gather_qmm_fp4_w2.comp -DIS_NVFP4=1/0, single-register s_shift,
+  // MIDSB xa+scales hiding, 0-ULP bit-exact to GatherQmmFpWordBF16).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  GatherQmmNvfp4W2R4S8BF16,
+  GatherQmmMxfp4W2R4S8BF16,
   Count,
 };
 

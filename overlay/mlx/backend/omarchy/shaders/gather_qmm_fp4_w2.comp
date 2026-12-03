@@ -9,14 +9,18 @@
 // - Eliminates the 3 KiB shared-memory LUTs (s_fp4[256] + s_scale[256]) and
 //   workgroup barrier (which suffer 32-lane bank conflicts and cut occupancy on
 //   Apple G17C).
-// - Interleaved 2-nibble branchless FP4 E2M1 unpack (h04/h15/h26/h37) using
-//   full-rate integer ADD + unpackHalf2x16 in the exact 2^-14-scaled domain,
-//   preserving 0-ULP bit-exact right-nested FMA parity with GatherQmmFpWordBF16
-//   (including exact extreme-activation cancellation at +-2^127).
+// - Interleaved 2-nibble branchless FP4 E2M1 unpack (p37/p26/p15/p04) using
+//   full-rate integer ADD + unpackHalf2x16 in the exact 2^-14-scaled domain
+//   with tight register live ranges, preserving 0-ULP bit-exact right-nested
+//   FMA parity with GatherQmmFpWordBF16 (including exact extreme-activation
+//   cancellation at +-2^127).
 // - Unpacks xa/xb bf16->f32 ONCE per K-step and reuses across all ROWS_PER_SG.
 // - 256-thread WG (SUBGROUPS=8) with WG-uniform (batch, expert), upfront 1-wave
-//   uvec2 weight loads, MIDSB scale latency hiding, and loop-invariant scale
-//   word stride + bit shift.
+//   uvec2 weight loads, MIDSB xa + scale latency hiding, and compile-time
+//   IS_NVFP4 specialization (1 = nvfp4 g16 with K % 64 == 0, 0 = mxfp4 g32 with
+//   K % 128 == 0) giving a single-register lane-invariant s_shift and zero
+//   runtime format branching. Unspecialized build handles tiny K where
+//   groups_per_row % 4 != 0.
 
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
@@ -88,13 +92,53 @@ uint16_t bf16_store(float value) {
   return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
 
+#if !defined(IS_NVFP4) || (IS_NVFP4 == 0)
 float e8m0_decode(uint bits) {
   return uintBitsToFloat(bits == 0u ? 0x400000u : (bits << 23u));
 }
+#endif
 
+#if !defined(IS_NVFP4) || (IS_NVFP4 != 0)
 float fp8_decode(uint bits) {
   return unpackHalf2x16(((bits & 0x80u) << 8u) + ((bits & 0x7Fu) << 7u)).x * 256.0;
 }
+#endif
+
+// Right-nested 8-element FP4 dot matching GatherQmmFpWordBF16 bit-for-bit,
+// consuming p37/p26/p15/p04 in tight live ranges (4 live floats peak).
+#define FP4_DOT8_INIT(W, X0, X1, X2, X3, X4, X5, X6, X7, OUT_D) { \
+  uint _w = (W); \
+  vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
+  vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+  float _dr = fma((X6), _p26.y, (X7) * _p37.y); \
+  vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
+  vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
+  _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
+  _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
+  OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
+}
+
+#define FP4_DOT8_CHAIN(W, X0, X1, X2, X3, X4, X5, X6, X7, IN_D, OUT_D) { \
+  uint _w = (W); \
+  vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
+  vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+  float _dr = fma((X6), _p26.y, fma((X7), _p37.y, (IN_D))); \
+  vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
+  vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
+  _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
+  _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
+  OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
+}
+
+#define UNPACK_BF16_8(XV, X0, X1, X2, X3, X4, X5, X6, X7) \
+  float X0 = uintBitsToFloat(((XV).x & 0xFFFFu) << 16u); \
+  float X1 = uintBitsToFloat((XV).x & 0xFFFF0000u); \
+  float X2 = uintBitsToFloat(((XV).y & 0xFFFFu) << 16u); \
+  float X3 = uintBitsToFloat((XV).y & 0xFFFF0000u); \
+  float X4 = uintBitsToFloat(((XV).z & 0xFFFFu) << 16u); \
+  float X5 = uintBitsToFloat((XV).z & 0xFFFF0000u); \
+  float X6 = uintBitsToFloat(((XV).w & 0xFFFFu) << 16u); \
+  float X7 = uintBitsToFloat((XV).w & 0xFFFF0000u);
 
 void main() {
   uint lid = gl_LocalInvocationID.x;
@@ -118,93 +162,96 @@ void main() {
 
   uint lhs = lhs_index.values[params.in_strides[0] + batch];
   uint rhs = rhs_index.values[params.out_strides[0] + batch];
-  bool is_nvfp4 = (params.reduce_size == 16u);
   uint half_groups = k >> 4u;
-  uint groups_per_row = is_nvfp4 ? half_groups : (half_groups >> 1u);
   uint s_word_offset = params.shape[2];
   uint w_uvec2_offset = params.rhs_offset >> 1u;
   uint xp = ((params.lhs_offset + lhs * k) >> 3u) + (lane << 1u);
+
+#ifdef IS_NVFP4
+  // Specialized path: groups_per_row % 4 == 0 (K % 64 == 0 for nvfp4,
+  // K % 128 == 0 for mxfp4), so every row starts on a 4-byte scale word
+  // boundary and s_shift is a single register reused across all ROWS_PER_SG.
+#if IS_NVFP4
+  uint s_words_per_row = k >> 6u;
+  uint g0 = lane;
+  const uint s_word_step = 8u;
+#else
+  uint s_words_per_row = k >> 7u;
+  uint g0 = lane >> 1u;
+  const uint s_word_step = 4u;
+#endif
+  uint s_word_init = g0 >> 2u;
+  uint s_shift = (g0 & 3u) << 3u;
+#else
+  bool is_nvfp4 = (params.reduce_size == 16u);
+  uint groups_per_row = is_nvfp4 ? half_groups : (half_groups >> 1u);
   uint g0 = is_nvfp4 ? lane : (lane >> 1u);
   uint s_word_step = is_nvfp4 ? 8u : 4u;
+  uint s_shift[ROWS_PER_SG];
+#endif
 
   uint wp[ROWS_PER_SG];
   uint sw[ROWS_PER_SG];
-  uint s_shift[ROWS_PER_SG];
   float acc[ROWS_PER_SG];
   [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
     uint c_r = min(col0 + r, n - 1u);
     uint row_id = rhs * n + c_r;
     wp[r] = w_uvec2_offset + row_id * half_groups + lane;
+#ifdef IS_NVFP4
+    sw[r] = s_word_offset + row_id * s_words_per_row + s_word_init;
+#else
     uint b0 = row_id * groups_per_row + g0;
     sw[r] = s_word_offset + (b0 >> 2u);
     s_shift[r] = (b0 & 3u) << 3u;
+#endif
     acc[r] = 0.0;
   }
 
   for (uint h = lane; h < half_groups; h += 32u) {
-    // Wave 1: issue all row weight loads + activation pair upfront.
+    // Wave 1: issue all row weight loads upfront.
     uvec2 ww[ROWS_PER_SG];
     [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
       ww[r] = input_w.values[wp[r]];
       wp[r] += 32u;
     }
-    uvec4 xa = input_x.values[xp];
-    uvec4 xb = input_x.values[xp + 1u];
-    xp += 64u;
-
-    // Unpack xb ONCE across all ROWS_PER_SG rows.
-    float xb0 = uintBitsToFloat((xb.x & 0xFFFFu) << 16u);
-    float xb1 = uintBitsToFloat(xb.x & 0xFFFF0000u);
-    float xb2 = uintBitsToFloat((xb.y & 0xFFFFu) << 16u);
-    float xb3 = uintBitsToFloat(xb.y & 0xFFFF0000u);
-    float xb4 = uintBitsToFloat((xb.z & 0xFFFFu) << 16u);
-    float xb5 = uintBitsToFloat(xb.z & 0xFFFF0000u);
-    float xb6 = uintBitsToFloat((xb.w & 0xFFFFu) << 16u);
-    float xb7 = uintBitsToFloat(xb.w & 0xFFFF0000u);
 
     float d[ROWS_PER_SG];
-    [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
-      uint w = ww[r].y;
-      vec2 p04 = unpackHalf2x16(((w & 0x00080008u) << 12u) + ((w & 0x00070007u) << 9u));
-      vec2 p15 = unpackHalf2x16(((w & 0x00800080u) << 8u)  + ((w & 0x00700070u) << 5u));
-      vec2 p26 = unpackHalf2x16(((w & 0x08000800u) << 4u)  + ((w & 0x07000700u) << 1u));
-      vec2 p37 = unpackHalf2x16((w & 0x80008000u)          + ((w & 0x70007000u) >> 3u));
-      float dr = fma(xb6, p26.y, xb7 * p37.y);
-      dr = fma(xb4, p04.y, fma(xb5, p15.y, dr));
-      dr = fma(xb2, p26.x, fma(xb3, p37.x, dr));
-      d[r] = fma(xb0, p04.x, fma(xb1, p15.x, dr));
+    {
+      uvec4 xb = input_x.values[xp + 1u];
+      UNPACK_BF16_8(xb, x0, x1, x2, x3, x4, x5, x6, x7)
+      [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+        FP4_DOT8_INIT(ww[r].y, x0, x1, x2, x3, x4, x5, x6, x7, d[r])
+      }
     }
 
-    // MIDSB: issue all scale word loads now while xa FMAs hide latency.
+    // MIDSB: issue scale word loads + xa now so xa FMAs hide scale latency
+    // while keeping xa out of registers during xb FMAs.
     uint sw_val[ROWS_PER_SG];
     [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
       sw_val[r] = scales.values[sw[r]];
       sw[r] += s_word_step;
     }
 
-    // Unpack xa ONCE across all ROWS_PER_SG rows (xb0..xb7 are dead).
-    float xa0 = uintBitsToFloat((xa.x & 0xFFFFu) << 16u);
-    float xa1 = uintBitsToFloat(xa.x & 0xFFFF0000u);
-    float xa2 = uintBitsToFloat((xa.y & 0xFFFFu) << 16u);
-    float xa3 = uintBitsToFloat(xa.y & 0xFFFF0000u);
-    float xa4 = uintBitsToFloat((xa.z & 0xFFFFu) << 16u);
-    float xa5 = uintBitsToFloat(xa.z & 0xFFFF0000u);
-    float xa6 = uintBitsToFloat((xa.w & 0xFFFFu) << 16u);
-    float xa7 = uintBitsToFloat(xa.w & 0xFFFF0000u);
-
-    [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
-      uint w = ww[r].x;
-      vec2 p04 = unpackHalf2x16(((w & 0x00080008u) << 12u) + ((w & 0x00070007u) << 9u));
-      vec2 p15 = unpackHalf2x16(((w & 0x00800080u) << 8u)  + ((w & 0x00700070u) << 5u));
-      vec2 p26 = unpackHalf2x16(((w & 0x08000800u) << 4u)  + ((w & 0x07000700u) << 1u));
-      vec2 p37 = unpackHalf2x16((w & 0x80008000u)          + ((w & 0x70007000u) >> 3u));
-      float dr = fma(xa6, p26.y, fma(xa7, p37.y, d[r]));
-      dr = fma(xa4, p04.y, fma(xa5, p15.y, dr));
-      dr = fma(xa2, p26.x, fma(xa3, p37.x, dr));
-      dr = fma(xa0, p04.x, fma(xa1, p15.x, dr));
-      uint sb = (sw_val[r] >> s_shift[r]) & 0xFFu;
-      float scale = is_nvfp4 ? fp8_decode(sb) : e8m0_decode(sb);
-      acc[r] = fma(scale, dr * 16384.0, acc[r]);
+    {
+      uvec4 xa = input_x.values[xp];
+      xp += 64u;
+      UNPACK_BF16_8(xa, x0, x1, x2, x3, x4, x5, x6, x7)
+      [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+        float dr;
+        FP4_DOT8_CHAIN(ww[r].x, x0, x1, x2, x3, x4, x5, x6, x7, d[r], dr)
+#ifdef IS_NVFP4
+        uint sb = (sw_val[r] >> s_shift) & 0xFFu;
+#if IS_NVFP4
+        float scale = fp8_decode(sb);
+#else
+        float scale = e8m0_decode(sb);
+#endif
+#else
+        uint sb = (sw_val[r] >> s_shift[r]) & 0xFFu;
+        float scale = is_nvfp4 ? fp8_decode(sb) : e8m0_decode(sb);
+#endif
+        acc[r] = fma(scale, dr * 16384.0, acc[r]);
+      }
     }
   }
 
