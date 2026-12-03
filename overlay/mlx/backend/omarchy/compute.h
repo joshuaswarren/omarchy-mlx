@@ -1918,6 +1918,23 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ8G64Batch4BF16,
   InklingMessageGatePreDownBatchBF16,
   InklingMoeRouterScoresBatchSg32F32,
+  // Default coopmat prefill routes for 4-bit and 8-bit group-128 affine
+  // weights (QGROUP=128 builds of qmm_coopmat.comp). Appended before Count
+  // so earlier ComputeKernel ids stay stable.
+  QmmPrefillCoopmatF16Q4G128,
+  QmmPrefillCoopmatM16F16Q4G128,
+  QmmPrefillCoopmatBF16X32Q4G128,
+  QmmPrefillCoopmatM16BF16X32Q4G128,
+  QmmPrefillCoopmatBF16X32FullNQ4G128,
+  QmmPrefillCoopmatM16BF16X32FullNQ4G128,
+  QmmPrefillCoopmatBF16X32FullNLdsPadQ4G128,
+  QmmPrefillCoopmatF16Q8G128,
+  QmmPrefillCoopmatM16F16Q8G128,
+  QmmPrefillCoopmatBF16X32Q8G128,
+  QmmPrefillCoopmatM16BF16X32Q8G128,
+  QmmPrefillCoopmatBF16X32FullNQ8G128,
+  QmmPrefillCoopmatM16BF16X32FullNQ8G128,
+  QmmPrefillCoopmatBF16X32FullNLdsPadQ8G128,
   Count,
 };
 

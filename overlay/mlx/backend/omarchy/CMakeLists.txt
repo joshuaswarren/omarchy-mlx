@@ -806,7 +806,8 @@ omarchy_shader(qmm_coopmat_x32_fn_g4_chunk shaders/qmm_coopmat.comp -DX_F32=1 -D
 omarchy_shader(qmm_coopmat_x32_fn_g4_pad shaders/qmm_coopmat.comp -DX_F32=1 -DOUT_BF16=1 -DFULL_N=1 -DRASTER_GM=4 -DLDS_PAD=1)
 omarchy_shader(qmm_coopmat_x32_fn_g4_chunk_pad shaders/qmm_coopmat.comp -DX_F32=1 -DOUT_BF16=1 -DFULL_N=1 -DRASTER_GM=4 -DCHUNK_DEQ=1 -DLDS_PAD=1)
 # Other affine formats on the default coopmat prefill routes: 4-bit group 32,
-# 8-bit group 64 and 8-bit group 32 (QBITS/QGROUP in the shader). Only the
+# 8-bit group 64, 8-bit group 32, and 4-bit and 8-bit group 128
+# (QBITS/QGROUP in the shader). Only the
 # unpack and the scale index differ from the 4-bit group-64 builds above;
 # the k chain, tiles and drain are shared. Env-selected twins stay 4-bit/64.
 omarchy_shader(qmm_coopmat_f16_q4g32 shaders/qmm_coopmat.comp -DQGROUP=32)
@@ -830,6 +831,20 @@ omarchy_shader(qmm_coopmat_m16_x32_q8g32 shaders/qmm_coopmat.comp -DX_F32=1 -DOU
 omarchy_shader(qmm_coopmat_x32_fn_q8g32 shaders/qmm_coopmat.comp -DX_F32=1 -DOUT_BF16=1 -DFULL_N=1 -DQBITS=8 -DQGROUP=32)
 omarchy_shader(qmm_coopmat_m16_x32_fn_q8g32 shaders/qmm_coopmat.comp -DX_F32=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DFULL_N=1 -DQBITS=8 -DQGROUP=32)
 omarchy_shader(qmm_coopmat_x32_fn_g4_pad_q8g32 shaders/qmm_coopmat.comp -DX_F32=1 -DOUT_BF16=1 -DFULL_N=1 -DRASTER_GM=4 -DLDS_PAD=1 -DQBITS=8 -DQGROUP=32)
+omarchy_shader(qmm_coopmat_f16_q4g128 shaders/qmm_coopmat.comp -DQGROUP=128)
+omarchy_shader(qmm_coopmat_m16_f16_q4g128 shaders/qmm_coopmat.comp -DTILE_ROWS=16 -DQGROUP=128)
+omarchy_shader(qmm_coopmat_x32_q4g128 shaders/qmm_coopmat.comp -DX_F32=1 -DOUT_BF16=1 -DQGROUP=128)
+omarchy_shader(qmm_coopmat_m16_x32_q4g128 shaders/qmm_coopmat.comp -DX_F32=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DQGROUP=128)
+omarchy_shader(qmm_coopmat_x32_fn_q4g128 shaders/qmm_coopmat.comp -DX_F32=1 -DOUT_BF16=1 -DFULL_N=1 -DQGROUP=128)
+omarchy_shader(qmm_coopmat_m16_x32_fn_q4g128 shaders/qmm_coopmat.comp -DX_F32=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DFULL_N=1 -DQGROUP=128)
+omarchy_shader(qmm_coopmat_x32_fn_g4_pad_q4g128 shaders/qmm_coopmat.comp -DX_F32=1 -DOUT_BF16=1 -DFULL_N=1 -DRASTER_GM=4 -DLDS_PAD=1 -DQGROUP=128)
+omarchy_shader(qmm_coopmat_f16_q8g128 shaders/qmm_coopmat.comp -DQBITS=8 -DQGROUP=128)
+omarchy_shader(qmm_coopmat_m16_f16_q8g128 shaders/qmm_coopmat.comp -DTILE_ROWS=16 -DQBITS=8 -DQGROUP=128)
+omarchy_shader(qmm_coopmat_x32_q8g128 shaders/qmm_coopmat.comp -DX_F32=1 -DOUT_BF16=1 -DQBITS=8 -DQGROUP=128)
+omarchy_shader(qmm_coopmat_m16_x32_q8g128 shaders/qmm_coopmat.comp -DX_F32=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DQBITS=8 -DQGROUP=128)
+omarchy_shader(qmm_coopmat_x32_fn_q8g128 shaders/qmm_coopmat.comp -DX_F32=1 -DOUT_BF16=1 -DFULL_N=1 -DQBITS=8 -DQGROUP=128)
+omarchy_shader(qmm_coopmat_m16_x32_fn_q8g128 shaders/qmm_coopmat.comp -DX_F32=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DFULL_N=1 -DQBITS=8 -DQGROUP=128)
+omarchy_shader(qmm_coopmat_x32_fn_g4_pad_q8g128 shaders/qmm_coopmat.comp -DX_F32=1 -DOUT_BF16=1 -DFULL_N=1 -DRASTER_GM=4 -DLDS_PAD=1 -DQBITS=8 -DQGROUP=128)
 # Dequant:matmad ratio experiments (env-gated, default unchanged).
 # STEP_K=32|64, TILE_ROWS=64, SG4 (128-lane 64-row), CHEAP_DEQ (bit-identical
 # nibble->f32). All are X_F32 FullN G4+LdsPad twins of the landed default.
