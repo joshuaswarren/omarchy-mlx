@@ -17,23 +17,26 @@ fi
 printf '%s  %s\n' "$MLX_ARCHIVE_SHA256" "$ARCHIVE" | sha256sum --check --status
 
 STAGING_DIR="$(mktemp -d "$WORK_DIR/.mlx.XXXXXX")"
+# Per-run list file: a fixed /tmp name is shared by every concurrent run on
+# the host (and by other users' leftovers), so one run truncated another's list.
+OVERLAY_LIST="$STAGING_DIR.overlay-files"
 cleanup() {
-  rm -rf "$STAGING_DIR"
+  rm -rf "$STAGING_DIR" "$OVERLAY_LIST"
 }
 trap cleanup EXIT
 
 tar --extract --gzip --file "$ARCHIVE" --strip-components=1 \
   --directory "$STAGING_DIR"
 
-find "$ROOT/overlay" -type f -print0 > /tmp/overlay_files.tmp
+find "$ROOT/overlay" -type f -print0 > "$OVERLAY_LIST"
 while IFS= read -r -d '' file; do
   relative="${file#"$ROOT/overlay/"}"
   if [[ -e "$STAGING_DIR/$relative" ]]; then
     echo "overlay path already exists upstream: $relative" >&2
     exit 1
   fi
-done < /tmp/overlay_files.tmp
-rm -f /tmp/overlay_files.tmp
+done < "$OVERLAY_LIST"
+rm -f "$OVERLAY_LIST"
 
 # Copy modes and contents but NOT timestamps. `cp -a` preserved overlay
 # mtimes, which silently dropped edits from builds: a freshly edited
