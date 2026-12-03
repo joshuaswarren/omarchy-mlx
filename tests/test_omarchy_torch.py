@@ -3590,6 +3590,24 @@ class TestHistogramFamily(unittest.TestCase):
                          onesided=False, length=200, return_complex=True)
         self.assertTrue(np.allclose(gc3, r3.numpy(), atol=1e-4),
                         (gc3, r3))
+        # defaults match aten: hop_length=None is n_fft//4 (not n_fft//2)
+        specd = torch.stft(x, 16, window=w, center=True,
+                           return_complex=True)
+        gd = to_t(ATEN_TABLE["istft"](M(specd), 16, None, None, wm,
+                                      True, False, None, None, False))
+        rd = torch.istft(specd, 16, window=w, center=True)
+        self.assertTrue(torch.allclose(gd, rd, atol=1e-4), (gd, rd))
+        # window=None with explicit hop: the default rectangular window
+        # is real — the complex spectrum dtype must not leak into it
+        gr2 = to_t(ATEN_TABLE["istft"](M(specd), 16, 4, None, None,
+                                       True, False, None, None, False))
+        rr2 = torch.istft(specd, 16, hop_length=4, center=True)
+        self.assertTrue(torch.allclose(gr2, rr2, atol=1e-4), (gr2, rr2))
+        # both defaults together
+        gr = to_t(ATEN_TABLE["istft"](M(specd), 16, None, None, None,
+                                      True, False, None, None, False))
+        rr = torch.istft(specd, 16, center=True)
+        self.assertTrue(torch.allclose(gr, rr, atol=1e-4), (gr, rr))
         with self.assertRaises(NotImplementedError):
             ATEN_TABLE["istft"](M(spec), 16, 4, 16, wm,
                                 True, False, None, 200, True)

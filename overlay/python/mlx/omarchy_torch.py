@@ -4855,7 +4855,8 @@ def _stft_window(n_fft, win_length, window, x):
     wl = n_fft if win_length is None else int(win_length)
     if wl > n_fft:
         _raise("stft: win_length > n_fft")
-    w = mx.ones((wl,), x.dtype) if window is None else _mx(window)
+    wtype = mx.float32 if x.dtype == mx.complex64 else x.dtype
+    w = mx.ones((wl,), wtype) if window is None else _mx(window)
     left = (n_fft - wl) // 2
     if left or wl != n_fft:
         w = mx.pad(w, [(left, n_fft - wl - left)])
@@ -5355,7 +5356,7 @@ def _istft(a, n_fft, hop_length=None, win_length=None, window=None,
     if onesided and return_complex:
         # aten: "Cannot have onesided output if window or input is complex"
         return _raise("aten.istft: onesided complex output")
-    hop = n_fft // 2 if hop_length is None else int(hop_length)
+    hop = n_fft // 4 if hop_length is None else int(hop_length)
     w = _stft_window(n_fft, win_length, window, spec)
     # frames back to (..., n_frame, n_fft)
     frames = mx.moveaxis(spec, -2, -1)
