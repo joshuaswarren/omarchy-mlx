@@ -15,7 +15,7 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0, std430) readonly buffer ExpBuf { uint16_t values[]; } exp_data;
+layout(set = 0, binding = 0, std430) readonly buffer ExpBuf { uint values[]; } exp_data;
 layout(set = 0, binding = 1, std430) readonly buffer WtBuf { float values[]; } wt_data;
 layout(set = 0, binding = 2, std430) writeonly buffer OutBuf { uint16_t values[]; } out_data;
 
@@ -56,13 +56,62 @@ uint16_t bf16_store(float v) {
   return uint16_t((bits + rounding_bias) >> 16u);
 }
 
+float exp_load(uint e) {
+  uint w = exp_data.values[e >> 1u];
+  return ((e & 1u) == 0u) ? uintBitsToFloat(w << 16u)
+                        : uintBitsToFloat(w & 0xffff0000u);
+}
+
 void main() {
   uint idx = gl_GlobalInvocationID.x;
+  uint D = params.matrix_n;
+  uint K = params.matrix_k;
+  if ((params.flags & 1u) != 0u) {
+    // flags bit 0: paired path. One thread computes outputs (d, d+1);
+    // each expert read is one u32 carrying both bf16 halves. Requires
+    // D even and lhs_offset even so every pair shares a word (host gate).
+    uint halfD = D >> 1u;
+    uint npairs = params.count >> 1u;
+    if (idx >= npairs) {
+      return;
+    }
+    uint t = idx / halfD;
+    uint d = (idx - t * halfD) * 2u;
+    uint e_base = params.lhs_offset + t * K * D + d;
+    uint w_base = params.rhs_offset + t * K;
+    const uint CHUNK = 4u;
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    uint k = 0u;
+    for (; k + (CHUNK - 1u) < K; k += CHUNK) {
+      float e0[CHUNK];
+      float e1[CHUNK];
+      float wv[CHUNK];
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        uint e32 = exp_data.values[(e_base + (k + i) * D) >> 1u];
+        e0[i] = uintBitsToFloat(e32 << 16u);
+        e1[i] = uintBitsToFloat(e32 & 0xffff0000u);
+        wv[i] = wt_data.values[w_base + k + i];
+      }
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        acc0 = fma(e0[i], wv[i], acc0);
+        acc1 = fma(e1[i], wv[i], acc1);
+      }
+    }
+    for (; k < K; ++k) {
+      uint e32 = exp_data.values[(e_base + k * D) >> 1u];
+      float w = wt_data.values[w_base + k];
+      acc0 = fma(uintBitsToFloat(e32 << 16u), w, acc0);
+      acc1 = fma(uintBitsToFloat(e32 & 0xffff0000u), w, acc1);
+    }
+    uint o = params.output_offset + t * D + d;
+    out_data.values[o] = bf16_store(acc0);
+    out_data.values[o + 1u] = bf16_store(acc1);
+    return;
+  }
   if (idx >= params.count) {
     return;
   }
-  uint D = params.matrix_n;
-  uint K = params.matrix_k;
   uint t = idx / D;
   uint d = idx - t * D;
 
@@ -75,7 +124,7 @@ void main() {
     float ev[CHUNK];
     float wv[CHUNK];
     [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
-      ev[i] = bf16_load(exp_data.values[e_base + (k + i) * D]);
+      ev[i] = exp_load(e_base + (k + i) * D);
       wv[i] = wt_data.values[w_base + k + i];
     }
     [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
@@ -83,7 +132,7 @@ void main() {
     }
   }
   for (; k < K; ++k) {
-    acc = fma(bf16_load(exp_data.values[e_base + k * D]), wt_data.values[w_base + k], acc);
+    acc = fma(exp_load(e_base + k * D), wt_data.values[w_base + k], acc);
   }
   out_data.values[params.output_offset + idx] = bf16_store(acc);
 }

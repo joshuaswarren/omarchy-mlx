@@ -14,7 +14,7 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0, std430) readonly buffer GateUpBuf { uint16_t values[]; } gu_data;
+layout(set = 0, binding = 0, std430) readonly buffer GateUpBuf { uint values[]; } gu_data;
 layout(set = 0, binding = 1, std430) writeonly buffer OutBuf { uint16_t values[]; } out_data;
 
 layout(push_constant) uniform Params {
@@ -60,8 +60,18 @@ void main() {
     return;
   }
   uint in_idx = params.lhs_offset + idx * 2u;
-  float g = bf16_load(gu_data.values[in_idx]);
-  float u = bf16_load(gu_data.values[in_idx + 1u]);
+  float g, u;
+  if ((in_idx & 1u) == 0u) {
+    // The (gate, up) pair shares one u32 word.
+    uint p = gu_data.values[in_idx >> 1u];
+    g = uintBitsToFloat(p << 16u);
+    u = uintBitsToFloat(p & 0xffff0000u);
+  } else {
+    uint w0 = gu_data.values[in_idx >> 1u];
+    uint w1 = gu_data.values[(in_idx + 1u) >> 1u];
+    g = uintBitsToFloat(w0 & 0xffff0000u);
+    u = uintBitsToFloat(w1 << 16u);
+  }
   float g_cap = tanh(g / params.alpha) * params.alpha;
   float u_cap = tanh(u / params.beta) * params.beta;
   float sig = 1.0 / (1.0 + exp(-g));

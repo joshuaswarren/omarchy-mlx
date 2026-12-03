@@ -26062,10 +26062,16 @@ void InklingMoeCombine::eval_gpu(
   params.lhs_offset = checked_item_offset(ev, ev.size(), tag, out);
   params.rhs_offset = checked_item_offset(wv, wv.size(), tag, out);
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
+  // flags bit 0: paired path, one thread per (d, d+1) with u32 expert
+  // loads. Needs every (d, d+1) pair inside one u32 word: D even and an
+  // even element offset into the experts buffer.
+  const bool vec2 = (D % 2u == 0u) && (params.lhs_offset % 2u == 0u);
+  params.flags = vec2 ? 1u : 0u;
 
   std::array<omarchy::ComputeBinding, 3> bindings{
       binding(ev), binding(wv), binding(out)};
-  const uint32_t gx = checked_u32((total + 255u) / 256u, tag, out);
+  const size_t threads = vec2 ? total / 2u : total;
+  const uint32_t gx = checked_u32((threads + 255u) / 256u, tag, out);
   encoder.dispatch_compute(
       omarchy::ComputeKernel::InklingMoeCombineBF16, bindings, params, gx, 1u, 1u);
 }
