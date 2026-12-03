@@ -1784,6 +1784,13 @@ enum class ComputeKernel : uint16_t {
   // one output per subgroup (shaders/matmul_splitk_f32.comp). Appended
   // before Count so earlier ComputeKernel ids stay stable.
   MatmulSplitKF32,
+  // Native-32 16x16x16 bf16 cooperative-matrix general (causal + bidirectional
+  // / cross-attention) flash attention prefill
+  // (shaders/sdpa_prefill_flash_coopmat16_nax_bf16.comp, hd=64 7 KiB shmem and
+  // hd=128 bidirectional/cross-attn 9 KiB shmem, ragged q_len/k_len). Appended
+  // before Count so earlier ComputeKernel ids stay stable.
+  SdpaFlashCoopmat16NaxBF16Hd64,
+  SdpaFlashBidirCoopmat16NaxBF16Hd128,
   Count,
 };
 
