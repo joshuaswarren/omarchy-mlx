@@ -45,3 +45,12 @@ tests/test_compute_kernel_wiring.py::ComputeKernelWiringGate::test_real_tree_is_
 # on a stale base): the greedy-prune parts matrix drifted for the newer
 # chip rows; green on main at f6fc1ab.
 tests/test_greedy_prune_default.py::GreedyPruneDefaultTests::test_031_word_route_skips_k2048_token_sync_on_word_default_parts
+
+# Sweep issue: https://github.com/joshuaswarren/omarchy-mlx/issues/1657
+
+# Red 52 legs across 13 PR branches, 2026-12-02 -> 12-03, identical
+# message ("QmmPrefillCoopmat16NaxBF16 must sit at tail right before
+# Count"): the fixed enum-tail assertion fails every branch that
+# appends a ComputeKernel entry, no matter what its diff does. Green
+# on main; muted so parallel kernel work cannot red the fleet.
+tests/test_qmm_prefill_nax_bf16.py::test_shader_contract_and_enum_tail
