@@ -5290,7 +5290,6 @@ def _airy_ai(a):
     # tails take over past those bounds at their optimal ~4 terms.
     r = mx.where(a >= 4.5, hi, mx.where(a <= -7.5, ngi, lo))
     return r
-# ---------------------------------------------------------------------------
 # PT-AL-ap: forward loss family + softmax internals
 # ---------------------------------------------------------------------------
 
@@ -5340,6 +5339,316 @@ def _log_sigmoid_forward(x):
     x = _mx(x)
     return (mx.minimum(x, mx.zeros_like(x)) - mx.log1p(mx.exp(-mx.abs(x))),
             mx.exp(-mx.abs(x)))
+def _avg_pool_backward(gout, self, k, s, p, ceil_mode, count_include_pad,
+                       divisor_override, name):
+    # aten.avg_pool{2,3}d_backward: dx[c] = sum over output windows o that
+    # contain real cell c of gout[o] / divisor(o). Rebuilds the forward
+    # window geometry, then scatter-adds the broadcast quotient into the
+    # flat input volume.
+    x = _mx(self)
+    n = len(tuple(k))
+    g = _mx(gout)
+    if g.ndim != n + 2 and g.ndim != n + 1:
+        return _raise(f"{name}: expected {n}-D spatial grad")
+    s = tuple(s) if isinstance(s, (list, tuple)) else (s,) * n
+    p = tuple(p) if isinstance(p, (list, tuple)) else (p,) * n
+    k = tuple(k)
+    if not s:
+        s = k
+    if not p:
+        p = (0,) * n
+    nb = x.ndim - n
+    ins = list(x.shape[nb:])
+    out = list(g.shape[nb:])
+    nc = int(np.prod(x.shape[:nb]))
+    coords = [np.arange(out[i])[:, None] * s[i]
+              + np.arange(k[i])[None, :] - p[i] for i in range(n)]
+    valid = [(c >= 0) & (c < ins[i]) for i, c in enumerate(coords)]
+    # divisor per output cell — mirrors the forward's ones-pool rule:
+    # count_include_pad counts cells inside the PADDED extent, else
+    # inside the real extent.
+    lim = ((lambda i, v: -p[i] <= v < ins[i] + p[i]) if count_include_pad
+           else (lambda i, v: 0 <= v < ins[i]))
+    div = np.zeros(out)
+    for oidx in np.ndindex(*out):
+        c = 1
+        for i in range(n):
+            c *= sum(1 for dd in range(k[i])
+                     if lim(i, oidx[i] * s[i] + dd - p[i]))
+        div[oidx] = c
+    if divisor_override is not None:
+        div[:] = float(divisor_override)
+    real_idx = np.zeros(tuple(out) + tuple(k), np.int64)
+    inb = np.ones(tuple(out) + tuple(k), bool)
+    for i in range(n):
+        sh = [1] * (2 * n); sh[i] = out[i]; sh[n + i] = k[i]
+        real_idx += coords[i].reshape(sh) * int(np.prod(ins[i + 1:]))
+        inb &= valid[i].reshape(sh)
+    flat = (np.arange(nc) * int(np.prod(ins))).reshape((nc,) + (1,) * 2 * n) \
+        + real_idx[None]
+    divb = mx.array(div.astype(np.float32)).reshape(
+        (1,) * nb + tuple(out) + (1,) * n)
+    gv = g.reshape(g.shape[:nb] + tuple(out) + (1,) * n) / divb
+    mask = np.broadcast_to(inb[None], flat.shape)
+    vals = mx.broadcast_to(
+        gv, g.shape[:nb] + tuple(out) + tuple(k)).reshape(-1)
+    vals = mx.where(mx.array(mask.reshape(-1)), vals,
+                    mx.zeros(vals.shape, vals.dtype))
+    flat_m = mx.array(np.where(mask, flat, 0).reshape(-1))
+    dx = mx.zeros((int(x.size),), dtype=g.dtype).at[flat_m].add(vals)
+    return dx.reshape(x.shape)
+
+
+def _max_pool_idx_backward(gout, self, indices, name):
+    # aten.max_pool{2,3}d_with_indices_backward and adaptive_max_pool*d_
+    # backward: scatter grad into flat per-(N,C)-plane positions named by
+    # indices; positions are unique so scatter-add never collides.
+    x = _mx(self)
+    nsp = 3 if "3d" in name else 2
+    nb = x.ndim - nsp
+    hw = int(np.prod(x.shape[-nsp:]))
+    nc = int(np.prod(x.shape[:nb]))
+    g = _mx(gout).reshape(-1)
+    idx = _mx(indices).reshape(-1)
+    if idx.size % nc:
+        return _raise(f"{name}: index count mismatch")
+    per = idx.size // nc
+    planes = mx.reshape(mx.broadcast_to(
+        (mx.arange(nc) * hw).reshape(nc, 1), (nc, per)), (-1,))
+    dx = mx.zeros((int(x.size),), dtype=g.dtype).at[idx + planes].add(g)
+    return dx.reshape(x.shape)
+
+
+def _batch_norm_backward(gout, self, weight, running_mean, running_var,
+                         save_mean, save_invstd, train, eps, output_mask):
+    # aten.native_batch_norm_backward -> (dx, dgamma, dbeta) under
+    # output_mask; reduce over every non-channel axis.
+    g, x = _mx(gout), _mx(self)
+    axes = tuple(i for i in range(x.ndim) if i != 1)
+    sh = [1] * x.ndim; sh[1] = x.shape[1]
+    mean = (save_mean if save_mean is not None
+            else (running_mean if running_mean is not None
+                  else mx.mean(x, axis=axes))).reshape(sh)
+    iv = (save_invstd if save_invstd is not None
+          else (1.0 / mx.sqrt((running_var if running_var is not None
+                               else mx.var(x, axis=axes,
+                                           correction=0)) + eps))).reshape(sh)
+    w = (weight if weight is not None
+         else mx.ones((x.shape[1],), dtype=x.dtype)).reshape(sh)
+    m = float(np.prod([x.shape[i] for i in axes]))
+    xhat = (x - mean) * iv
+    sg = mx.sum(g, axis=axes).reshape(sh)
+    sgx = mx.sum(g * xhat, axis=axes).reshape(sh)
+    # eval mode (train=False): the forward is a fixed affine, so dx has no
+    # batch-statistic correction terms — just g scaled by w*iv.
+    dx = (w * iv * g if not train
+          else w * iv * (g - sg / m - xhat * sgx / m)) if output_mask[0] \
+        else mx.zeros_like(x)
+    dg = sgx.reshape(-1) if output_mask[1] \
+        else mx.zeros((x.shape[1],), dtype=x.dtype)
+    db = sg.reshape(-1) if output_mask[2] \
+        else mx.zeros((x.shape[1],), dtype=x.dtype)
+    return dx, dg, db
+
+
+def _linear_backward(self, gout, weight, output_mask):
+    # aten.linear_backward -> (dinput, dweight, dbias), each gated by
+    # output_mask; contracts over all leading dims of self/grad.
+    x, g, w = _mx(self), _mx(gout), _mx(weight)
+    n_vec = int(np.prod(g.shape[:-1])) if g.ndim > 1 else 1
+    g2 = g.reshape(n_vec, g.shape[-1])
+    x2 = x.reshape(n_vec, x.shape[-1])
+    din = (g2 @ w).reshape(g.shape[:-1] + (w.shape[-1],)) \
+        if output_mask[0] else mx.zeros_like(x)
+    dw = (g2.T @ x2).reshape(w.shape) if output_mask[1] \
+        else mx.zeros_like(w)
+    db = mx.sum(g2, axis=0) if output_mask[2] \
+        else mx.zeros((w.shape[0],), dtype=g.dtype)
+    return din, dw, db
+
+
+def _log_sigmoid_backward(gout, self, buffer):
+    # aten stores exp(-|x|) in the forward's buffer; 1-sigmoid(x) is
+    # buffer/(1+buffer) for x >= 0 and 1/(1+buffer) for x < 0.
+    g, x, b = _mx(gout), _mx(self), _mx(buffer)
+    return g * mx.where(x >= 0, b / (1 + b), 1 / (1 + b))
+
+
+def _logit_backward(gout, self, eps=None):
+    # logit'(x) = 1/(x(1-x)); with eps clamping the forward is constant
+    # outside [eps, 1-eps] so the derivative there is 0.
+    g, x = _mx(gout), _mx(self)
+    d = x * (1 - x)
+    if eps is not None:
+        e = float(eps)
+        return g * mx.where((x >= e) & (x <= 1 - e), 1.0 / d,
+                            mx.zeros_like(d))
+    return g / d
+
+
+def _threshold_backward(gout, self, threshold):
+    return _mx(gout) * (_mx(self) > float(threshold))
+
+
+def _glu_backward(gout, self, dim=-1):
+    x, g = _mx(self), _mx(gout)
+    d = dim if dim >= 0 else dim + x.ndim
+    if x.shape[d] % 2:
+        return _raise("glu dim parity")
+    half = x.shape[d] // 2
+    a = mx.take(x, mx.arange(half), axis=d)
+    b = mx.take(x, mx.arange(half, 2 * half), axis=d)
+    sig = mx.sigmoid(b)
+    ga = g * sig
+    gb = g * a * sig * (1 - sig)
+    return mx.concatenate([ga, gb], axis=d)
+
+
+def _scatter_dst(sizes, terms):
+    # Broadcast flat-destination index grid over `shp` = [len(t) for each
+    # term list]; term k contributes its vector at axis k * stride_k.
+    di = mx.zeros([len(t[0]) for t in terms], mx.int64)
+    for k, (v, st) in enumerate(terms):
+        di = di + mx.reshape(
+            v, [1] * k + [len(v)] + [1] * (len(terms) - k - 1)) * st
+    return di
+
+
+def _diagonal_backward(gout, input_sizes, offset, dim1, dim2):
+    # zeros(input_sizes) with gout written onto the same diagonal the
+    # forward sliced out (other dims keep their position; the diagonal
+    # index runs over min(n1 - max(0,-offset), n2 - max(0,offset))).
+    g = _mx(gout)
+    sizes = [int(s) for s in input_sizes]
+    nd = len(sizes)
+    dim1 %= nd; dim2 %= nd
+    n1, n2 = sizes[dim1], sizes[dim2]
+    i0, j0 = max(0, -offset), max(0, offset)
+    ln = min(n1 - i0, n2 - j0)
+    other = [i for i in range(nd) if i not in (dim1, dim2)]
+    strides = [1] * nd
+    for i in range(nd - 2, -1, -1):
+        strides[i] = strides[i + 1] * sizes[i + 1]
+    terms = [(mx.arange(sizes[ax], dtype=mx.int64), strides[ax])
+             for ax in other]
+    terms.append((mx.arange(ln, dtype=mx.int64),
+                  strides[dim1] + strides[dim2]))
+    di = _scatter_dst(sizes, terms) + i0 * strides[dim1] + j0 * strides[dim2]
+    out = mx.zeros(int(np.prod(sizes)) if sizes else 1, g.dtype)
+    return out.at[di.reshape(-1)].add(g.reshape(-1)).reshape(sizes)
+
+
+def _masked_scatter_backward(gout, mask, sizes):
+    # aten fills the first count_true flat slots of the result with the
+    # grad at the mask-true flat positions (order = flat mask order).
+    # cumsum gives each true slot its compacted position; masked slots
+    # dump into one junk lane that is sliced off.
+    g0 = _mx(gout)
+    g = g0.reshape(-1)
+    n = g.shape[0]
+    m = mx.broadcast_to(_mx(mask), g0.shape).reshape(-1)
+    pos = mx.cumsum(m.astype(mx.int64)) - 1
+    dst = mx.where(m, pos, mx.full((n,), n, mx.int64))
+    scratch = mx.zeros(n + 1, g.dtype).at[dst].add(g)
+    return scratch[:int(np.prod(sizes))].reshape(sizes)
+
+
+def _unfold_backward(gin, input_sizes, dim, size, step):
+    # aten.unfold_backward: scatter-add each step-window of grad_in back
+    # into the unfolded dimension. grad_in layout is the aten.unfold view:
+    # dims with dim->n_windows in place, size appended last.
+    g = _mx(gin)
+    sizes = [int(s) for s in input_sizes]
+    d = dim if dim >= 0 else dim + len(sizes)
+    nw = g.shape[d]
+    strides = [1] * len(sizes)
+    for i in range(len(sizes) - 2, -1, -1):
+        strides[i] = strides[i + 1] * sizes[i + 1]
+    terms = []
+    for ax in range(len(sizes)):
+        if ax == d:
+            terms.append((mx.arange(nw, dtype=mx.int64) * step,
+                          strides[d]))
+        else:
+            terms.append((mx.arange(sizes[ax], dtype=mx.int64),
+                          strides[ax]))
+    terms.append((mx.arange(size, dtype=mx.int64), strides[d]))
+    di = _scatter_dst(sizes, terms)
+    out = mx.zeros(int(np.prod(sizes)), g.dtype)
+    return out.at[di.reshape(-1)].add(g.reshape(-1)).reshape(sizes)
+
+
+def _upsample_nearest2d_backward(gout, output_size, input_size, scales_h=None,
+                                 scales_w=None):
+    # aten.upsample_nearest2d_backward: each output cell maps to input
+    # floor(o * in/out); scatter-add.
+    g = _mx(gout)
+    n, c, ih, iw = [int(v) for v in input_size]
+    if output_size:
+        oh, ow = [int(v) for v in output_size]
+    else:
+        oh = int(np.floor(ih * float(scales_h)))
+        ow = int(np.floor(iw * float(scales_w)))
+    hi = mx.minimum((mx.arange(oh, dtype=mx.float32)
+                     * (1.0 / float(scales_h))).astype(mx.int64), ih - 1) \
+        if scales_h is not None else mx.minimum(
+            mx.arange(oh, dtype=mx.int64) * ih // oh, ih - 1)
+    wi = mx.minimum((mx.arange(ow, dtype=mx.float32)
+                     * (1.0 / float(scales_w))).astype(mx.int64), iw - 1) \
+        if scales_w is not None else mx.minimum(
+            mx.arange(ow, dtype=mx.int64) * iw // ow, iw - 1)
+    cell = (hi[:, None] * iw + wi[None, :]).reshape(1, 1, oh, ow)
+    dst = (mx.arange(n * c, dtype=mx.int64) * (ih * iw)).reshape(
+        n, c, 1, 1) + mx.broadcast_to(cell, (n, c, oh, ow))
+    out = mx.zeros(n * c * ih * iw, g.dtype)
+    return out.at[dst.reshape(-1)].add(g.reshape(-1)).reshape(n, c, ih, iw)
+
+
+def _rrelu_with_noise_backward(gout, self, noise, lower, upper, training,
+                               self_is_result):
+    # Training mode is grad*noise outright — the forward wrote the
+    # sampled slopes (1 at positive positions) into noise. Eval mode has
+    # no noise: the slope is the (lower+upper)/2 mean for x < 0.
+    g = _mx(gout)
+    if training:
+        return g * _mx(noise)
+    slope = (float(lower) + float(upper)) / 2
+    return g * mx.where(_mx(self) >= 0, mx.ones((), g.dtype),
+                        mx.full((), slope, g.dtype))
+
+
+def _native_dropout(a, p=0.5, train=None):
+    x = _mx(a)
+    tr = True if train is None else bool(train)
+    if not tr or float(p) == 0.0:
+        return x, mx.ones(x.shape, dtype=mx.bool_)
+    if float(p) == 1.0:
+        # aten fast path: nothing kept — zeros output, all-false mask.
+        return mx.zeros_like(x), mx.zeros(x.shape, dtype=mx.bool_)
+    keep = 1.0 - float(p)
+    mask = mx.random.uniform(shape=x.shape) < keep
+    return x * mask.astype(x.dtype) / keep, mask
+
+
+def _alpha_dropout(a, p=0.5, train=False):
+    x = _mx(a)
+    if not train or float(p) == 0.0:
+        return x
+    alpha_p = -1.7580993408473766
+    aa = ((alpha_p * alpha_p * float(p) + 1.0) * (1.0 - float(p))) ** -0.5
+    b = -aa * alpha_p * float(p)
+    mask = (mx.random.uniform(shape=x.shape) < 1.0 - float(p)).astype(
+        x.dtype)
+    return aa * (x * mask + alpha_p * (1 - mask)) + b
+
+
+def _convolution(a, w, b=None, stride=None, padding=None, dilation=None,
+                 transposed=False, output_padding=None, groups=1):
+    nd = _mx(a).ndim - 2
+    if nd < 1 or nd > 3:
+        return _raise("aten.convolution rank")
+    return _conv_nd(a, w, b, stride or 1, padding or 0, dilation or 1,
+                    groups, nd, transposed, output_padding or 0)
 
 
 _FUNC_SPECS = {
@@ -5782,6 +6091,41 @@ _FUNC_SPECS = {
     "im2col": _im2col,
     "col2im": _col2im,
     "conv2d": _conv2d,
+    "convolution": _convolution,
+    # PT-AL-ao: backward family remainder — pools, batchnorm, linear and
+    # misc backward ops plus the dropout trio.
+    "avg_pool2d_backward": lambda g, x, k, s, p, cm, cip, dv: \
+        _avg_pool_backward(g, x, k, s, p, cm, cip, dv,
+                           "avg_pool2d_backward"),
+    "avg_pool3d_backward": lambda g, x, k, s, p, cm, cip, dv: \
+        _avg_pool_backward(g, x, k, s, p, cm, cip, dv,
+                           "avg_pool3d_backward"),
+    "adaptive_max_pool2d_backward": lambda g, x, i: \
+        _max_pool_idx_backward(g, x, i, "adaptive_max_pool2d_backward"),
+    "adaptive_max_pool3d_backward": lambda g, x, i: \
+        _max_pool_idx_backward(g, x, i, "adaptive_max_pool3d_backward"),
+    "max_pool2d_with_indices_backward": \
+        lambda g, x, k, s, p, d, cm, i: _max_pool_idx_backward(
+            g, x, i, "max_pool2d_with_indices_backward"),
+    "max_pool3d_with_indices_backward": \
+        lambda g, x, k, s, p, d, cm, i: _max_pool_idx_backward(
+            g, x, i, "max_pool3d_with_indices_backward"),
+    "native_batch_norm_backward": _batch_norm_backward,
+    "linear_backward": _linear_backward,
+    "log_sigmoid_backward": _log_sigmoid_backward,
+    "logit_backward": _logit_backward,
+    "threshold_backward": _threshold_backward,
+    "glu_backward": _glu_backward,
+    "diagonal_backward": _diagonal_backward,
+    "masked_scatter_backward": _masked_scatter_backward,
+    "unfold_backward": _unfold_backward,
+    "upsample_nearest2d_backward": _upsample_nearest2d_backward,
+    "rrelu_with_noise_backward": _rrelu_with_noise_backward,
+    "alpha_dropout": _alpha_dropout,
+    "native_dropout": _native_dropout,
+    "native_dropout_backward": lambda g, m, s: _mx(g) * _mx(m).astype(
+        _mx(g).dtype) * s,
+
     # conv extras, PT-AL-ae — groups!=1 defers (mx transposed convs are
     # groups=1 only, and the existing conv2d keeps the same gate)
     "conv1d": lambda a, w, b=None, s=1, p=0, d=1, g=1:
