@@ -221,6 +221,100 @@ void main() {
     }
     return;
   }
-  // stage-6d: the double-buffered overlap path
+  // stage-6d: the double-buffered overlap path. Fold sg_k = sg>>1 decodes
+  // chunk 4*block + sg_k of tile-half sg_h16 = sg&1 into wt; every live
+  // subgroup multiplies the current buffer while the next decodes, folding
+  // each K-slice of `steps` chunks into tot (first slice copies, later
+  // slices add - the same fp32 element order). All subgroups run the same
+  // staging sequence so every barrier stays uniform; the subgroups whose
+  // M-slice is past count stage zeros.
+  const uint m_base = g0 + sg * 16u;
+  const bool mine = m_base < count;
+  const uint sg_k = sg >> 1u;
+  const uint sg_h16 = sg & 1u;
+  const uint wb_dec = sg_k * 128u + sg_h16 * 64u + lane;
+  const uint step4 = 4u * ks4;
+  uint r0 = desc[d + EXP_TRELLIS] + sg_k * ks4 + (tn0 + sg_h16) * ns4;
+
+  coopmat<float, gl_ScopeSubgroup, MAT, MAT2, gl_MatrixUseAccumulator> acc =
+      coopmat<float, gl_ScopeSubgroup, MAT, MAT2, gl_MatrixUseAccumulator>(float(0));
+  coopmat<float, gl_ScopeSubgroup, MAT, MAT2, gl_MatrixUseAccumulator> tot =
+      coopmat<float, gl_ScopeSubgroup, MAT, MAT2, gl_MatrixUseAccumulator>(float(0));
+  bool first_slice = true;
+  uint slice_end = steps;
+
+  { // the initial decode into buffer 0
+    float16_t w[8];
+    unp8(dec, cb, r0, w);
+    r0 += step4;
+    store_wt1(0u, wb_dec, w);
+  }
+  barrier();
+
+  for (uint c0 = 0u; c0 < nblk; c0 += 4u) {
+    const uint cur = (c0 >> 2) & 1u;
+    const uint nxt = cur ^ 1u;
+    const bool has_next = (c0 + 4u < nblk);
+    if (has_next) r0 += step4;
+
+    for (uint i = 0u; i < 4u; ++i) {
+      // stage the true operands for chunk c0+i (zeros past count).
+      for (uint ii = lane; ii < MAT * MAT; ii += 32u) {
+        const uint kk = ii / MAT, m = ii % MAT;
+        const uint gm = m_base + m;
+        sL[sg][kk][m] = (mine && gm < count)
+            ? float16_t(f16v(uint(X[row_x(gm, mbase, exp_off, x_div, x_sorted) * K + (c0 + i) * 16u + kk])))
+            : float16_t(0.0);
+      }
+      const uint w4 = (i * 128u + lane) * 4u;
+      sR[sg][hx + 0u][hy]       = wt[cur][w4 + 0u];
+      sR[sg][hx + 1u][hy]       = wt[cur][w4 + 1u];
+      sR[sg][hx + 2u][hy]       = wt[cur][w4 + 2u];
+      sR[sg][hx + 3u][hy]       = wt[cur][w4 + 3u];
+      sR[sg][hx + 0u][hy + 8u]  = wt[cur][w4 + 128u + 0u];
+      sR[sg][hx + 1u][hy + 8u]  = wt[cur][w4 + 128u + 1u];
+      sR[sg][hx + 2u][hy + 8u]  = wt[cur][w4 + 128u + 2u];
+      sR[sg][hx + 3u][hy + 8u]  = wt[cur][w4 + 128u + 3u];
+      sR[sg][hx + 0u][hy + 16u] = wt[cur][w4 + 256u + 0u];
+      sR[sg][hx + 1u][hy + 16u] = wt[cur][w4 + 256u + 1u];
+      sR[sg][hx + 2u][hy + 16u] = wt[cur][w4 + 256u + 2u];
+      sR[sg][hx + 3u][hy + 16u] = wt[cur][w4 + 256u + 3u];
+      sR[sg][hx + 0u][hy + 24u] = wt[cur][w4 + 384u + 0u];
+      sR[sg][hx + 1u][hy + 24u] = wt[cur][w4 + 384u + 1u];
+      sR[sg][hx + 2u][hy + 24u] = wt[cur][w4 + 384u + 2u];
+      sR[sg][hx + 3u][hy + 24u] = wt[cur][w4 + 384u + 3u];
+      barrier();
+      coopmat<float16_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> a;
+      coopmat<float16_t, gl_ScopeSubgroup, MAT, MAT2, gl_MatrixUseB> b;
+      coopMatLoad(a, sL[sg], 0u, MAT, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(b, sR[sg], 0u, MAT2, gl_CooperativeMatrixLayoutRowMajor);
+      acc = coopMatMulAdd(a, b, acc);
+      if (c0 + i + 1u == slice_end) {
+        if (first_slice) {
+          tot = acc;
+          first_slice = false;
+        } else {
+          tot = tot + acc;
+        }
+        acc = coopmat<float, gl_ScopeSubgroup, MAT, MAT2, gl_MatrixUseAccumulator>(float(0));
+        slice_end += steps;
+      }
+      barrier();
+    }
+    if (has_next) {
+      float16_t wn[8];
+      unp8(dec, cb, r0 - step4, wn);
+      store_wt1(nxt, wb_dec, wn);
+      barrier();
+    }
+  }
+  // scatter tot into sums for this subgroup's 16-row M-slice.
+  coopMatStore(tot, sT, 0u, MAT2, gl_CooperativeMatrixLayoutRowMajor);
+  barrier();
+  for (uint ii = lane; ii < MAT * MAT2; ii += 32u) {
+    const uint m = ii / MAT2, nn = ii % MAT2;
+    const uint gm = m_base + m;
+    if (gm < count) sums[(exp_off + gm) * pc.n + w0 + nn] = sT[m * MAT2 + nn];
+  }
   return;
 }
