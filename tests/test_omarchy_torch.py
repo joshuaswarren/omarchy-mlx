@@ -6584,6 +6584,428 @@ class TestBatchNormGroupNormFamily(unittest.TestCase):
         g = got("special_legendre_polynomial_p", xx, nn)
         r = ref("special_legendre_polynomial_p", xx, nn)
         self.assertTrue(torch.allclose(g, r, atol=1e-4))
+
+
+class TestInternalAliasFamily(unittest.TestCase):
+    """PT-AL-ar: internal aliases, metadata, asserts and internal compute
+    spellings — dim/stride/sym_*/is_* metadata, __and__-style dunders,
+    _unsafe_index*/_reshape_* aliases, _linalg_* aux-output spellings,
+    _fft_ internals, _fused_rms_norm(+backward), _prelu_kernel(+backward),
+    _int_mm, _foreach_mm, _masked_scale, _standard_gamma, _histogramdd_*
+    and _segment_reduce_backward."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import mlx  # noqa: F401
+            import numpy  # noqa: F401
+            import torch  # noqa: F401
+        except ImportError as exc:
+            raise unittest.SkipTest(f"mlx/torch unavailable: {exc}")
+        import mlx.omarchy_torch  # noqa: F401  (registers ATEN_TABLE)
+
+    def test_metadata_and_sym(self):
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+        a = torch.ops.aten
+        x = torch.randn(4, 3)
+        xm = mx.array(x.numpy())
+        self.assertEqual(ATEN_TABLE["dim"](xm), a.dim(x))
+        self.assertEqual(ATEN_TABLE["stride"](xm), a.stride(x))
+        self.assertEqual(ATEN_TABLE["storage_offset"](xm),
+                         a.storage_offset(x))
+        self.assertTrue(ATEN_TABLE["is_contiguous"](xm))
+        self.assertFalse(ATEN_TABLE["is_complex"](xm))
+        self.assertTrue(ATEN_TABLE["is_same_size"](xm, xm))
+        self.assertFalse(ATEN_TABLE["is_same_size"](xm, mx.zeros((3,))))
+        self.assertTrue(ATEN_TABLE["is_non_overlapping_and_dense"](xm))
+        self.assertFalse(ATEN_TABLE["is_pinned"](xm))
+        self.assertTrue(np.allclose(np.asarray(
+            ATEN_TABLE["pin_memory"](xm)), x.numpy()))
+        self.assertTrue(np.allclose(np.asarray(
+            ATEN_TABLE["_pin_memory"](xm)), x.numpy()))
+        self.assertEqual(ATEN_TABLE["dense_dim"](xm), a.dense_dim(x))
+        self.assertEqual(ATEN_TABLE["sparse_dim"](xm), 0)
+        self.assertFalse(ATEN_TABLE["is_strides_like_format"](xm, 0))
+        self.assertEqual(ATEN_TABLE["sym_numel"](xm), int(a.sym_numel(x)))
+        self.assertEqual(list(ATEN_TABLE["sym_size"](xm)),
+                         list(a.sym_size(x)))
+        self.assertEqual(ATEN_TABLE["sym_stride"](xm), list(a.sym_stride(x)))
+        self.assertEqual(ATEN_TABLE["sym_storage_offset"](xm),
+                         int(a.sym_storage_offset(x)))
+
+    def test_asserts_and_constraints(self):
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+        x = torch.randn(4, 3)
+        xm = mx.array(x.numpy())
+        with self.assertRaises(AssertionError):
+            ATEN_TABLE["sym_constrain_range"](50, min=0, max=10)
+        self.assertIsNone(ATEN_TABLE["sym_constrain_range"](5, min=0, max=10))
+        dep = mx.array([7])
+        self.assertTrue(np.array_equal(np.asarray(
+            ATEN_TABLE["_functional_sym_constrain_range"](5, 0, 10, dep)),
+            np.asarray(dep)))
+        self.assertIsNone(ATEN_TABLE["_assert_scalar"](3, "msg"))
+        for falsy in (0, 0.0, False):
+            with self.assertRaises(AssertionError):
+                ATEN_TABLE["_assert_scalar"](falsy, "msg")
+        self.assertIsNone(ATEN_TABLE["_assert_tensor_metadata"](
+            xm, size=[4, 3], dtype=torch.float32))
+        with self.assertRaises(AssertionError):
+            ATEN_TABLE["_assert_tensor_metadata"](xm, size=[5, 3])
+        self.assertIsNone(ATEN_TABLE["_assert_async"](mx.array([1])))
+        with self.assertRaises(RuntimeError):
+            ATEN_TABLE["_assert_async"](mx.array([0]))
+        self.assertTrue(np.array_equal(np.asarray(
+            ATEN_TABLE["_functional_assert_async"](
+                mx.array([1]), "boom", dep)), np.asarray(dep)))
+
+    def test_aliases_and_dunders(self):
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+        a = torch.ops.aten
+        x = torch.arange(12.0).reshape(4, 3)
+        xm = mx.array(x.numpy())
+        self.assertTrue(np.allclose(np.asarray(ATEN_TABLE["lift"](xm)),
+                                    x.numpy()))
+        self.assertAlmostEqual(ATEN_TABLE["_local_scalar_dense"](
+            mx.array(3.5)), 3.5, places=6)
+        self.assertEqual(list(np.asarray(
+            ATEN_TABLE["_list_to_tensor"]([1, 2, 3]))), [1, 2, 3])
+        self.assertEqual(tuple(ATEN_TABLE["_reshape_alias"](
+            xm, [6, 2], [2, 1]).shape), (6, 2))
+        self.assertEqual(tuple(ATEN_TABLE["_reshape_copy"](
+            xm, [12]).shape), (12,))
+        m = torch.tensor([[True, False, True], [False, True, False],
+                          [True, True, True], [False, False, True]])
+        idx = [torch.tensor([3, 2, 1, 0]), None]
+        got = ATEN_TABLE["_unsafe_masked_index"](
+            xm, mx.array(m.numpy()), [mx.array(idx[0].numpy()), None], -9.0)
+        ref = a._unsafe_masked_index(x, m, idx, -9.0)
+        self.assertTrue(np.allclose(np.asarray(got), ref.numpy()))
+        got = ATEN_TABLE["_unsafe_masked_index_put_accumulate"](
+            xm, mx.array(m.numpy()), [mx.array(idx[0].numpy()), None],
+            mx.ones((4, 3)))
+        ref = a._unsafe_masked_index_put_accumulate(
+            x.clone(), m, idx, torch.ones(4, 3))
+        self.assertTrue(np.allclose(np.asarray(got), ref.numpy()))
+        got = ATEN_TABLE["_unsafe_index"](xm, [mx.array([2, 0])])
+        ref = a._unsafe_index.Tensor(x, [torch.tensor([2, 0])])
+        self.assertTrue(np.allclose(np.asarray(got), ref.numpy()))
+        got = ATEN_TABLE["_unsafe_index_put"](
+            xm, [mx.array([0, 2])], mx.ones((2, 3)), True)
+        ref = a._unsafe_index_put(
+            x.clone(), [torch.tensor([0, 2])], torch.ones(2, 3), True)
+        self.assertTrue(np.allclose(np.asarray(got), ref.numpy()))
+        xi = torch.randint(0, 8, (4,), dtype=torch.int32)
+        yi = torch.randint(0, 8, (4,), dtype=torch.int32)
+        for name, ref in [("__and__", xi & yi), ("__or__", xi | yi),
+                          ("__xor__", xi ^ yi), ("__iand__", xi & yi),
+                          ("__ior__", xi | yi), ("__ixor__", xi ^ yi)]:
+            got = ATEN_TABLE[name](mx.array(xi.numpy()),
+                                   mx.array(yi.numpy()))
+            self.assertTrue(np.array_equal(np.asarray(got), ref.numpy()))
+        for name, ref in [("__lshift__", xi << 1), ("__rshift__", xi >> 1),
+                          ("__ilshift__", xi << 1), ("__irshift__", xi >> 1)]:
+            got = ATEN_TABLE[name](mx.array(xi.numpy()), 1)
+            self.assertTrue(np.array_equal(np.asarray(got), ref.numpy()))
+
+    def test_linalg_internals(self):
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+        a = torch.ops.aten
+        torch.manual_seed(0)
+        A = torch.randn(4, 4)
+        Am = mx.array(A.numpy())
+        got = ATEN_TABLE["_linalg_det"](Am)
+        ref = a._linalg_det(A)
+        self.assertTrue(np.allclose(np.asarray(got[0]), ref[0].numpy(),
+                                    atol=1e-5))
+        self.assertTrue(np.allclose(np.asarray(got[1]), ref[1].numpy(),
+                                    atol=1e-5))
+        self.assertTrue(np.array_equal(np.asarray(got[2]), ref[2].numpy()))
+        B = torch.randn(4, 4)
+        B = B @ B.T
+        got = ATEN_TABLE["_linalg_eigh"](mx.array(B.numpy()), "L", True)
+        ref = a._linalg_eigh(B, "L", True)
+        self.assertTrue(np.allclose(np.asarray(got[0]), ref[0].numpy(),
+                                    atol=1e-4))
+        recon = np.asarray(got[1] @ mx.diag(got[0]) @ got[1].T)
+        self.assertTrue(np.allclose(recon, B.numpy(), atol=1e-4))
+        got = ATEN_TABLE["_linalg_eigvals"](Am)
+        ref = a._linalg_eigvals(A)
+        self.assertTrue(np.allclose(np.sort_complex(np.asarray(got)),
+                                    np.sort_complex(ref.numpy()),
+                                    atol=1e-4))
+        got = ATEN_TABLE["_linalg_slogdet"](Am)
+        ref = a._linalg_slogdet(A)
+        self.assertTrue(np.allclose(np.asarray(got[0]), ref[0].numpy(),
+                                    atol=1e-5))
+        self.assertTrue(np.allclose(np.asarray(got[1]), ref[1].numpy(),
+                                    atol=1e-4))
+        C = torch.randn(4, 3)
+        got = ATEN_TABLE["_linalg_solve_ex"](Am, mx.array(C.numpy()),
+                                           left=True, check_errors=False)
+        ref = a._linalg_solve_ex(A, C, left=True, check_errors=False)
+        self.assertTrue(np.allclose(np.asarray(got[0]), ref[0].numpy(),
+                                    atol=1e-4))
+        self.assertTrue(np.array_equal(np.asarray(got[3]),
+                                       np.asarray(ref[3])))
+        # Singular A: lu_factor tolerates the zero pivot instead of
+        # refusing, det -> 0, slogdet -> (0, -inf), info reports the
+        # 1-based first-zero-pivot index like aten.
+        As = torch.tensor([[1., 2.], [2., 4.]])
+        Asm = mx.array(As.numpy())
+        got = ATEN_TABLE["_linalg_det"](Asm)
+        ref = a._linalg_det(As)
+        self.assertTrue(np.allclose(np.asarray(got[0]), ref[0].numpy()))
+        self.assertTrue(np.allclose(np.asarray(got[1]), ref[1].numpy()))
+        self.assertTrue(np.array_equal(np.asarray(got[2]), ref[2].numpy()))
+        got = ATEN_TABLE["_linalg_slogdet"](Asm)
+        ref = a._linalg_slogdet(As)
+        self.assertEqual(float(np.asarray(got[0])), float(ref[0]))
+        self.assertEqual(float(np.asarray(got[1])), float(ref[1]))
+        got = ATEN_TABLE["_linalg_solve_ex"](
+            Asm, mx.eye(2), left=True, check_errors=False)
+        ref = a._linalg_solve_ex(As, torch.eye(2), left=True,
+                                 check_errors=False)
+        self.assertTrue(np.array_equal(np.asarray(got[3]),
+                                       np.asarray(ref[3])))
+        self.assertGreater(int(np.asarray(got[3])), 0)
+        self.assertTrue(np.allclose(np.asarray(got[0]), ref[0].numpy(),
+                                    equal_nan=True))
+        got = ATEN_TABLE["_linalg_svd"](Am, False, True)
+        ref = a._linalg_svd(A, False, True)
+        self.assertTrue(np.allclose(np.asarray(got[1]), ref[1].numpy(),
+                                    atol=1e-4))
+
+    def test_fft_internals(self):
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+        a = torch.ops.aten
+        torch.manual_seed(0)
+        x = torch.randn(3, 4) + 1j * torch.randn(3, 4)
+        xm = mx.array(x.numpy())
+        for norm in (0, 1, 2):
+            for fwd in (True, False):
+                got = ATEN_TABLE["_fft_c2c"](xm, [0, 1], norm, fwd)
+                ref = a._fft_c2c(x, [0, 1], norm, fwd)
+                self.assertTrue(np.allclose(np.asarray(got), ref.numpy(),
+                                            atol=1e-4),
+                                (norm, fwd))
+        xr = torch.randn(3, 8)
+        got = ATEN_TABLE["_fft_r2c"](mx.array(xr.numpy()), [1], 0, True)
+        ref = a._fft_r2c(xr, [1], 0, True)
+        self.assertTrue(np.allclose(np.asarray(got), ref.numpy(),
+                                    atol=1e-4))
+        hc = torch.fft.rfft(xr, dim=-1)
+        got = ATEN_TABLE["_fft_c2r"](mx.array(hc.numpy()), [1], 0, 8)
+        ref = a._fft_c2r(hc, [1], 0, 8)
+        self.assertTrue(np.allclose(np.asarray(got), ref.numpy(),
+                                    atol=1e-4))
+
+    def test_compute_internals(self):
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+        a = torch.ops.aten
+        torch.manual_seed(0)
+        s = torch.randn(2, 3)
+        m1 = torch.randn(2, 4)
+        m2 = torch.randn(4, 3)
+        for ug in (False, True):
+            got = ATEN_TABLE["_addmm_activation"](
+                mx.array(s.numpy()), mx.array(m1.numpy()),
+                mx.array(m2.numpy()), 1.0, 1.0, ug)
+            ref = a._addmm_activation(s, m1, m2, beta=1, alpha=1,
+                                      use_gelu=ug)
+            self.assertTrue(np.allclose(np.asarray(got), ref.numpy(),
+                                        atol=1e-4))
+        x = torch.randn(2, 3, 4, 4)
+        w = torch.randn(1, 3, 1, 1)
+        got = ATEN_TABLE["_prelu_kernel"](mx.array(x.numpy()),
+                                          mx.array(w.numpy()))
+        ref = a._prelu_kernel(x, w)
+        self.assertTrue(np.allclose(np.asarray(got), ref.numpy(),
+                                    atol=1e-5))
+        g = torch.randn_like(x)
+        got = ATEN_TABLE["_prelu_kernel_backward"](
+            mx.array(g.numpy()), mx.array(x.numpy()), mx.array(w.numpy()))
+        ref = a._prelu_kernel_backward(g, x, w)
+        self.assertTrue(np.allclose(np.asarray(got[0]), ref[0].numpy(),
+                                    atol=1e-4))
+        self.assertTrue(np.allclose(np.asarray(got[1]), ref[1].numpy(),
+                                    atol=1e-4))
+        ai = torch.randint(-5, 5, (3, 4), dtype=torch.int8)
+        bi = torch.randint(-5, 5, (4, 5), dtype=torch.int8)
+        got = ATEN_TABLE["_int_mm"](mx.array(ai.numpy()),
+                                    mx.array(bi.numpy()))
+        self.assertTrue(np.array_equal(np.asarray(got),
+                                       a._int_mm(ai, bi).numpy()))
+        As = [torch.randn(2, 3), torch.randn(4, 5)]
+        Bs = [torch.randn(3, 4), torch.randn(5, 6)]
+        got = ATEN_TABLE["_foreach_mm"](
+            [mx.array(t.numpy()) for t in As],
+            [mx.array(t.numpy()) for t in Bs])
+        ref = a._foreach_mm(As, Bs)
+        for g_, r_ in zip(got, ref):
+            self.assertTrue(np.allclose(np.asarray(g_), r_.numpy(),
+                                        atol=1e-5))
+        xf = torch.randn(4)
+        mf = torch.tensor([1.0, 0.0, 1.0, 1.0])
+        got = ATEN_TABLE["_masked_scale"](mx.array(xf.numpy()),
+                                          mx.array(mf.numpy()), 2.0)
+        self.assertTrue(np.allclose(np.asarray(got),
+                                    (xf * mf * 2).numpy()))
+
+    def test_rms_norm_family(self):
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+        a = torch.ops.aten
+        torch.manual_seed(0)
+        x = torch.randn(2, 4)
+        w = torch.randn(4)
+        got = ATEN_TABLE["_fused_rms_norm"](mx.array(x.numpy()), [4],
+                                            mx.array(w.numpy()), None)
+        ref = a._fused_rms_norm(x, [4], w, None)
+        self.assertTrue(np.allclose(np.asarray(got[0]), ref[0].numpy(),
+                                    atol=1e-4))
+        self.assertTrue(np.allclose(np.asarray(got[1]), ref[1].numpy(),
+                                    atol=1e-5))
+        # backward is CUDA-only in aten — compare against torch autograd.
+        xt = torch.randn(2, 4, requires_grad=True)
+        wt = torch.randn(4, requires_grad=True)
+        go = torch.randn(2, 4)
+        rstd = (xt.pow(2).mean(-1, keepdim=True) + 1e-6).rsqrt()
+        (xt * rstd * wt).backward(go)
+        got = ATEN_TABLE["_fused_rms_norm_backward"](
+            mx.array(go.numpy()), mx.array(xt.detach().numpy()), [4],
+            mx.array(rstd.detach().numpy()), mx.array(wt.detach().numpy()),
+            [True, True])
+        self.assertTrue(np.allclose(np.asarray(got[0]), xt.grad.numpy(),
+                                    atol=1e-4))
+        self.assertTrue(np.allclose(np.asarray(got[1]), wt.grad.numpy(),
+                                    atol=1e-4))
+
+    def test_gamma_histogramdd_segment(self):
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+        a = torch.ops.aten
+        torch.manual_seed(0)
+        mx.random.seed(0)
+        for alpha in (0.5, 2.0, 5.0):
+            smp = np.asarray(ATEN_TABLE["_standard_gamma"](
+                mx.full((8000,), alpha)))
+            self.assertGreaterEqual(smp.min(), 0)
+            self.assertAlmostEqual(smp.mean(), alpha, delta=0.15)
+        pts = torch.tensor([[0.5, 0.5], [1.5, 1.5], [0.2, 0.9]])
+        got = ATEN_TABLE["_histogramdd_bin_edges"](
+            mx.array(pts.numpy()), [2, 2], range=[0., 2., 0., 2.])
+        ref = a._histogramdd_bin_edges(pts, [2, 2], range=[0., 2., 0., 2.])
+        for g_, r_ in zip(got, ref):
+            self.assertTrue(np.allclose(np.asarray(g_), r_.numpy()))
+        # range=None takes min/max per column on device; a flat column
+        # expands by +-0.5 like aten.
+        for pts2, bins2 in ((pts, [2, 2]), (torch.full((4, 2), 3.),
+                                          [3, 1])):
+            got = ATEN_TABLE["_histogramdd_bin_edges"](
+                mx.array(pts2.numpy()), bins2)
+            ref = a._histogramdd_bin_edges(pts2, bins2)
+            for g_, r_ in zip(got, ref):
+                self.assertTrue(np.allclose(np.asarray(g_), r_.numpy()))
+        got = ATEN_TABLE["_histogramdd_from_bin_cts"](
+            mx.array(pts.numpy()), [2, 2], range=[0., 2., 0., 2.])
+        ref = a._histogramdd_from_bin_cts(pts, [2, 2],
+                                        range=[0., 2., 0., 2.])
+        self.assertTrue(np.allclose(np.asarray(got), ref.numpy()))
+        edges_ref = a._histogramdd_bin_edges(pts, [2, 2],
+                                             range=[0., 2., 0., 2.])
+        got = ATEN_TABLE["_histogramdd_from_bin_tensors"](
+            mx.array(pts.numpy()),
+            [mx.array(np.asarray(e.numpy())) for e in edges_ref])
+        ref = a._histogramdd_from_bin_tensors(pts, list(edges_ref))
+        self.assertTrue(np.allclose(np.asarray(got), ref.numpy()))
+        data = torch.tensor([1., 2., 3., 4., 5., 6.])
+        lengths = torch.tensor([2, 1, 3])
+        for red in ("sum", "mean", "min", "max", "prod"):
+            out = a.segment_reduce(data, red, lengths=lengths)
+            g = torch.tensor([1., 0.5, -1.])
+            ref = a._segment_reduce_backward(g, out, data, red,
+                                             lengths=lengths)
+            got = ATEN_TABLE["_segment_reduce_backward"](
+                mx.array(g.numpy()), mx.array(out.numpy()),
+                mx.array(data.numpy()), red,
+                lengths=mx.array(lengths.numpy()))
+            self.assertTrue(np.allclose(np.asarray(got), ref.numpy(),
+                                        atol=1e-5), red)
+
+        # Kilo round: min/max backward splits grad among tied extrema
+        for data, lengths in ((torch.tensor([2., 2.]), torch.tensor([2])),
+                              (torch.tensor([[2., 1.], [2., 4.], [5., 1.]]),
+                               torch.tensor([2, 1]))):
+            out = a.segment_reduce(data, "min", lengths=lengths)
+            g = torch.ones_like(out)
+            ref = a._segment_reduce_backward(g, out, data, "min",
+                                             lengths=lengths)
+            got = ATEN_TABLE["_segment_reduce_backward"](
+                mx.array(g.numpy()), mx.array(out.numpy()),
+                mx.array(data.numpy()), "min",
+                lengths=mx.array(lengths.numpy()))
+            self.assertTrue(np.allclose(np.asarray(got), ref.numpy()))
+        # Kilo round: prod backward stays finite at zero elements
+        for data, lengths in (
+                (torch.tensor([0., 3.]), torch.tensor([2])),
+                (torch.tensor([0., 0., 5.]), torch.tensor([3])),
+                (torch.tensor([2., -3., 4.]), torch.tensor([3]))):
+            out = a.segment_reduce(data, "prod", lengths=lengths)
+            g = torch.ones_like(out)
+            ref = a._segment_reduce_backward(g, out, data, "prod",
+                                             lengths=lengths)
+            got = ATEN_TABLE["_segment_reduce_backward"](
+                mx.array(g.numpy()), mx.array(out.numpy()),
+                mx.array(data.numpy()), "prod",
+                lengths=mx.array(lengths.numpy()))
+            self.assertTrue(np.allclose(np.asarray(got), ref.numpy()))
+        # Kilo round: _int_mm accumulates exactly at K > 2^24 / 127^2
+        a8 = torch.full((3, 2049), 127, dtype=torch.int8)
+        b8 = torch.full((2049, 4), 127, dtype=torch.int8)
+        ref = a._int_mm(a8, b8)
+        got = ATEN_TABLE["_int_mm"](mx.array(a8.numpy()),
+                                    mx.array(b8.numpy()))
+        self.assertTrue(np.array_equal(np.asarray(got), ref.numpy()))
+        # Kilo round: _linalg_svd slices factors for full_matrices=False
+        A = torch.randn(4, 3)
+        ru, rs, rv = a._linalg_svd(A, full_matrices=False)
+        gu, gs, gv = ATEN_TABLE["_linalg_svd"](mx.array(A.numpy()), False)
+        self.assertEqual(tuple(gu.shape), tuple(ru.shape))
+        self.assertEqual(tuple(gv.shape), tuple(rv.shape))
+        self.assertTrue(np.allclose(np.asarray(gs), rs.numpy()))
+
+
 class TestUpsampleEbagOptimizerFamily(unittest.TestCase):
     """PT-AL-as: nearest_exact gather + antialiased upsample internals and
     their backwards, the embedding_bag backward trio, and the
@@ -6880,6 +7302,8 @@ class TestUpsampleEbagOptimizerFamily(unittest.TestCase):
         o, m = ATEN_TABLE["_fused_dropout"](mx.array(np.ones(4000)), 0.5)
         self.assertLess(abs(float(np.array(m).mean()) - 0.5), 0.03)
         self.assertLess(abs(float(np.array(o).mean()) - 1.0), 0.05)
+
+
 
 
 if __name__ == "__main__":

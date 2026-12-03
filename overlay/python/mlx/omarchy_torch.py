@@ -1088,18 +1088,10 @@ def _linalg_cholesky_ex(a, upper=False, check_errors=False):
     return L, info
 
 
-def _linalg_solve_ex(a, b, left=True, check_errors=False):
+def _linalg_solve_ex_pair(a, b, left=True, check_errors=False):
     # aten.linalg_solve_ex -> (solve(A,B), info); left=False solves X A=B.
-    a, b = _mx(a), _mx(b)
-    try:
-        sol = mx.linalg.solve(a.mT, b.mT).mT if not left \
-            else mx.linalg.solve(a, b)
-        mx.eval(sol)
-        info = mx.zeros(a.shape[:-2], dtype=mx.int32)
-    except Exception as e:
-        sol = mx.full(b.shape, float("nan"), dtype=b.dtype)
-        info = mx.array(_info_from_err(e), dtype=mx.int32)
-    return sol, info
+    res, _, _, info = _linalg_solve_ex(a, b, left, check_errors)
+    return res, info
 
 def _sort(a, dim=-1, descending=False, stable=False, **k):
     """aten.sort: values + indices along dim. stable=True is DEFERRED: mx
@@ -6014,6 +6006,511 @@ def _embedding_bag_fwd(weight, indices, offsets, scale_grad_by_freq=False,
                     mx.zeros_like(mi), idx[mx.clip(mi, 0, npos - 1)])
     return vals, o2b_aux, bsz, midx.astype(mx.int32)
 
+# ---------------------------------------------------------------------------
+# PT-AL-ar: internal aliases, metadata, asserts and internal compute spellings
+# ---------------------------------------------------------------------------
+
+def _contig_strides(shape):
+    out = [0] * len(shape)
+    acc = 1
+    for i in range(len(shape) - 1, -1, -1):
+        out[i] = acc
+        acc *= shape[i]
+    return out
+
+
+def _sym_constrain(size, min=None, max=None):
+    v = int(size)
+    if (min is not None and v < min) or (max is not None and v > max):
+        raise AssertionError(
+            f"Invalid value range for {v} between [{min}, {max}].")
+
+
+def _func_sym_constrain(size, min, max, dep_token):
+    _sym_constrain(size, min, max)
+    return dep_token
+
+
+def _assert_scalar(self, assert_msg):
+    if not self:
+        raise AssertionError(assert_msg)
+    return None
+
+
+def _assert_tensor_metadata(a, size=None, stride=None, dtype=None, *,
+                            device=None, layout=None):
+    a = _mx(a)
+    if size is not None and list(a.shape) != list(size):
+        raise AssertionError(
+            f"Tensor sizes mismatch! Expected: {list(size)}, Got: {list(a.shape)}")
+    if stride is not None and _contig_strides(a.shape) != list(stride):
+        raise AssertionError(
+            f"Tensor strides mismatch! Expected: {list(stride)}, "
+            f"Got: {_contig_strides(a.shape)}")
+    if dtype is not None:
+        dt = _mx_dtype("_assert_tensor_metadata", dtype)
+        if a.dtype != dt:
+            raise AssertionError(
+                f"Tensor dtype mismatch! Expected: {dt}, Got: {a.dtype}")
+    return None
+
+
+def _assert_async(a):
+    if not bool(np.asarray(_mx(a), dtype=bool).all()):
+        raise RuntimeError("Assertion `_assert_async` failed!")
+    return None
+
+
+def _functional_assert_async(a, assert_msg, dep_token):
+    if not bool(np.asarray(_mx(a), dtype=bool).all()):
+        raise RuntimeError(assert_msg)
+    return dep_token
+
+
+def _local_scalar_dense(a):
+    a = _mx(a)
+    if a.size != 1:
+        return _raise("aten._local_scalar_dense: single-element tensor expected")
+    return a.item()
+
+
+def _unsafe_masked_index(a, mask, indices, fill):
+    # out[p] = a[i0[p], i1[p], ...] where mask[p], else fill — index tensors
+    # broadcast together per aten advanced-indexing rules.
+    a = _mx(a)
+    m = _mx(mask)
+    key = tuple(slice(None) if i is None else _mx(i) for i in indices)
+    g = a[key]
+    return mx.where(m, g, mx.array(fill, dtype=g.dtype))
+
+
+def _unsafe_masked_index_put_accumulate(a, mask, indices, values):
+    # scatter-add values into a[key] at masked positions only.
+    a = _mx(a)
+    m = _mx(mask)
+    key = tuple(slice(None) if i is None else _mx(i) for i in indices)
+    v = _mx(values)
+    add = mx.where(m, v, mx.zeros_like(v))
+    return a.at[key].add(add)
+
+
+def _lu_factor_safe(A):
+    # aten's LU aux is LAPACK getrf: combined L+U plus 1-based pivot
+    # rows, and a singular A still gets its factorization (zero pivot
+    # recorded in place). The backend's lu_factor refuses the zero
+    # pivot outright, so on a refusal replay getrf on the host with the
+    # same layout.
+    try:
+        lu, piv = mx.linalg.lu_factor(A)
+        mx.eval(lu, piv)
+        return lu, piv.astype(mx.int32) + 1
+    except Exception:
+        pass
+    a = np.asarray(A, dtype=np.float64)
+    batch = a.shape[:-2]
+    m_, n_ = a.shape[-2:]
+    k = min(m_, n_)
+    lu = a.copy()
+    piv = np.empty(batch + (k,), dtype=np.int64)
+    for idx in (np.ndindex(*batch) if batch else [()]):
+        L = lu[idx]
+        for i in range(k):
+            j = i + int(np.argmax(np.abs(L[i:, i])))
+            piv[idx][i] = j + 1
+            if j != i:
+                L[[i, j]] = L[[j, i]]
+            if L[i, i] != 0:
+                L[i + 1:, i] /= L[i, i]
+                L[i + 1:, i + 1:] -= np.outer(L[i + 1:, i], L[i, i + 1:])
+    return (mx.array(lu).astype(A.dtype),
+            mx.array(piv).astype(mx.int32))
+
+
+def _lu_diag_info(lu, piv):
+    # det/slogdet and the solve_ex info word all read the same getrf
+    # output: |det| = prod|U|, sign flips once per real row swap, and
+    # info is the 1-based index of the first exact-zero pivot (0 when
+    # none, matching aten).
+    diag = mx.diagonal(lu, axis1=-2, axis2=-1)
+    k = diag.shape[-1]
+    piv0 = piv.astype(mx.int32) - 1
+    swaps = mx.sum((piv0 != mx.arange(k, dtype=mx.int32)).astype(
+        mx.int32), axis=-1)
+    parity = 1 - 2 * (swaps % 2).astype(lu.dtype)
+    zeroed = diag == 0
+    first = mx.argmax(zeroed.astype(mx.int32), axis=-1) + 1
+    info = mx.where(mx.any(zeroed, axis=-1), first,
+                    mx.zeros_like(first)).astype(mx.int32)
+    return diag, parity, info
+
+
+def _linalg_det(A):
+    A = _mx(A)
+    # aten's aux LU/pivots factor A^T (LAPACK column-major view) and the
+    # pivots are 1-based LAPACK indices; mx's are 0-based. det comes off
+    # the LU diagonal so a singular A returns 0 instead of raising.
+    lu, piv = _lu_factor_safe(mx.swapaxes(A, -2, -1))
+    diag, parity, _ = _lu_diag_info(lu, piv)
+    return mx.prod(diag, axis=-1) * parity, lu, piv
+
+
+def _linalg_eigh(A, UPLO="L", compute_v=True):
+    A = _mx(A)
+    if compute_v:
+        w, v = mx.linalg.eigh(A, UPLO=UPLO)
+        return w, v
+    w = mx.linalg.eigvalsh(A, UPLO=UPLO)
+    return w, mx.zeros(A.shape[:-1] + (0,), dtype=A.dtype)
+
+
+def _linalg_eigvals(a):
+    return mx.linalg.eigvals(_mx(a))
+
+
+def _linalg_slogdet(A):
+    A = _mx(A)
+    # Same singular-tolerant LU as det: sign/logabs read the diagonal
+    # (a zero pivot gives (0, -inf) like aten instead of a refusal).
+    lu, piv = _lu_factor_safe(mx.swapaxes(A, -2, -1))
+    diag, parity, _ = _lu_diag_info(lu, piv)
+    sign = mx.prod(mx.sign(diag), axis=-1) * parity
+    logabs = mx.sum(mx.log(mx.abs(diag)), axis=-1)
+    return sign.astype(A.dtype), logabs.astype(A.dtype), lu, piv
+
+
+def _host_lu_solve(A, B):
+    # Last-resort x = A^{-1} B through a host getrf; a singular U still
+    # produces LAPACK's inf/nan rows instead of raising.
+    a = np.asarray(A, dtype=np.float64)
+    b = np.asarray(B, dtype=np.float64)
+    batch = a.shape[:-2]
+    m_, n_ = a.shape[-2:]
+    k = min(m_, n_)
+    with np.errstate(all="ignore"):
+        for idx in (np.ndindex(*batch) if batch else [()]):
+            L = a[idx].copy()
+            pv = np.empty(k, dtype=np.int64)
+            for i in range(k):
+                j = i + int(np.argmax(np.abs(L[i:, i])))
+                pv[i] = j
+                if j != i:
+                    L[[i, j]] = L[[j, i]]
+                if L[i, i] != 0:
+                    L[i + 1:, i] /= L[i, i]
+                    L[i + 1:, i + 1:] -= np.outer(L[i + 1:, i],
+                                                  L[i, i + 1:])
+            x = b[idx].copy()
+            for i in range(k):
+                if pv[i] != i:
+                    x[[i, pv[i]]] = x[[pv[i], i]]
+            for i in range(k):
+                x[i + 1:] -= L[i + 1:, i, None] * x[i] \
+                    if x.ndim == 2 else L[i + 1:, i] * x[i]
+            for i in range(k - 1, -1, -1):
+                x[i] /= L[i, i]
+                x[:i] -= L[:i, i, None] * x[i] \
+                    if x.ndim == 2 else L[:i, i] * x[i]
+            b[idx] = x
+    return mx.array(b).astype(B.dtype)
+
+
+def _linalg_solve_ex(A, B, left=True, check_errors=False):
+    A, B = _mx(A), _mx(B)
+    # solve_ex's aux LU/pivots factor A row-major (LAPACK 1-based pivots)
+    lu, piv = _lu_factor_safe(A)
+    _, _, info = _lu_diag_info(lu, piv)
+    lhs, rhs = (A, B) if left else (
+        mx.swapaxes(A, -2, -1), mx.swapaxes(B, -2, -1))
+    try:
+        res = mx.linalg.solve(lhs, rhs)
+        mx.eval(res)
+    except Exception:
+        res = _host_lu_solve(lhs, rhs)
+    if not left:
+        res = mx.swapaxes(res, -2, -1)
+    return res, lu, piv, info
+
+
+def _linalg_svd_internal(A, full_matrices=False, compute_uv=True,
+                         driver=None):
+    A = _mx(A)
+    U, S, Vh = mx.linalg.svd(A)
+    if not compute_uv:
+        return mx.zeros((0,) * 2, dtype=A.dtype), S, \
+            mx.zeros((0,) * 2, dtype=A.dtype)
+    if not full_matrices:
+        # mx always returns full factors; aten slices to k = min(m, n)
+        k = min(A.shape[-2], A.shape[-1])
+        return U[..., :, :k], S, Vh[..., :k, :]
+    return U, S, Vh
+
+
+_FFT_NORM = {0: "backward", 1: "ortho", 2: "forward"}
+
+
+def _fft_c2c(a, dim, normalization, forward):
+    a = _mx(a)
+    norm = _FFT_NORM[int(normalization)]
+    if not forward:
+        # aten by_n on the inverse is mx's default backward normalization
+        norm = {0: "forward", 1: "ortho", 2: "backward"}[int(normalization)]
+        return mx.fft.ifftn(a, axes=list(dim), norm=norm)
+    return mx.fft.fftn(a, axes=list(dim), norm=norm)
+
+
+def _fft_c2r(a, dim, normalization, last_dim_size):
+    a = _mx(a)
+    norm = {0: "forward", 1: "ortho", 2: "backward"}[int(normalization)]
+    s = [a.shape[d] for d in dim]
+    s[-1] = int(last_dim_size)
+    return mx.fft.irfftn(a, s=s, axes=list(dim), norm=norm)
+
+
+def _fft_r2c(a, dim, normalization, onesided):
+    a = _mx(a)
+    norm = _FFT_NORM[int(normalization)]
+    if onesided:
+        return mx.fft.rfftn(a, axes=list(dim), norm=norm)
+    return mx.fft.fftn(a.astype(mx.complex64), axes=list(dim), norm=norm)
+
+
+def _addmm_activation(s, m1, m2, beta=1, alpha=1, use_gelu=False):
+    r = _mx(s) * float(beta) + mx.matmul(_mx(m1), _mx(m2)) * float(alpha)
+    if use_gelu:
+        return 0.5 * r * (1.0 + mx.erf(r / math.sqrt(2.0)))
+    return mx.maximum(r, mx.array(0, r.dtype))
+
+
+def _prelu_kernel(x, w):
+    x, w = _mx(x), _mx(w)
+    return mx.where(x > 0, x, w * x)
+
+
+def _prelu_kernel_backward(g, x, w):
+    # aten returns dw unreduced at input shape — the caller collapses the
+    # broadcast dims itself.
+    g, x, w = _mx(g), _mx(x), _mx(w)
+    dx = mx.where(x > 0, g, w * g)
+    return dx, mx.where(x <= 0, g * x, mx.zeros_like(g))
+
+
+def _int_mm(a, b):
+    # aten requires int8 inputs and accumulates in integer arithmetic.
+    # float32 keeps every int8 product and every partial sum exact while
+    # the block stays under 2^24 (1024 * 127^2 < 2^24), so accumulate
+    # 1024-column blocks in int32.
+    a = _mx(a).astype(mx.float32)
+    b = _mx(b).astype(mx.float32)
+    out = None
+    for i in range(0, a.shape[-1], 1024):
+        blk = mx.matmul(a[..., i:i + 1024], b[..., i:i + 1024, :])
+        blk = blk.astype(mx.int32)
+        out = blk if out is None else out + blk
+    return out
+
+
+def _foreach_mm(As, Bs):
+    return [mx.matmul(_mx(a), _mx(b)) for a, b in zip(As, Bs)]
+
+
+def _fused_rms_norm(x, normalized_shape, weight=None, eps=None):
+    x = _mx(x)
+    nd = len(normalized_shape)
+    if list(x.shape[-nd:]) != list(normalized_shape):
+        return _raise("aten._fused_rms_norm: normalized_shape mismatch")
+    e = 1e-6 if eps is None else float(eps)
+    axs = tuple(range(x.ndim - nd, x.ndim))
+    rstd = mx.rsqrt(mx.mean(x * x, axis=axs, keepdims=True) + e)
+    y = x * rstd
+    if weight is not None:
+        y = y * _mx(weight)
+    return y, rstd
+
+
+def _fused_rms_norm_backward(g, x, normalized_shape, rstd, weight,
+                             output_mask):
+    g, x, rstd = _mx(g), _mx(x), _mx(rstd)
+    nd = len(normalized_shape)
+    axs = tuple(range(x.ndim - nd, x.ndim))
+    w = mx.ones(tuple(normalized_shape), dtype=x.dtype) \
+        if weight is None else _mx(weight)
+    t = g * w
+    dx = rstd * t - x * mx.mean(t * x, axis=axs, keepdims=True) * rstd ** 3
+    baxs = tuple(range(x.ndim - nd))
+    dw = (g * x * rstd).sum(axis=baxs) if baxs else g * x * rstd
+    if not output_mask[0]:
+        dx = mx.zeros_like(x)
+    if not output_mask[1]:
+        dw = mx.zeros_like(dw)
+    return dx, dw
+
+
+def _standard_gamma(a, generator=None):
+    # Marsaglia-Tsang: alpha >= 1 via squeeze rejection; alpha < 1 via the
+    # gamma(a+1)*u^(1/a) power boost.
+    al = _mx(a).astype(mx.float32)
+    if not bool(np.asarray(al > 0).all()):
+        return _raise("aten._standard_gamma: alpha must be > 0")
+
+    def _ge1(x):
+        d = x - 1.0 / 3.0
+        c = mx.rsqrt(9.0 * d)
+        out = mx.zeros_like(x)
+        pending = mx.ones(x.shape, dtype=getattr(mx, "bool_", mx.uint8))
+        for _ in range(64):
+            z = mx.random.normal(x.shape)
+            v = (1 + c * z) ** 3
+            v = mx.where(v <= 0, mx.array(1e-30, x.dtype), v)
+            u = mx.random.uniform(shape=x.shape) + 1e-30
+            ok = (mx.log(u) < 0.5 * z * z + d - d * v + d * mx.log(v))
+            out = mx.where(pending & ok, d * v, out)
+            pending = pending & ~ok
+            if not bool(np.asarray(pending).any()):
+                break
+        return out
+
+    base = _ge1(mx.where(al < 1.0, al + 1.0, al))
+    boost = mx.random.uniform(shape=al.shape) + 1e-30
+    return mx.where(al < 1.0, base * boost ** (1.0 / al), base)
+
+
+def _histogramdd_bin_edges(a, bins, range=None, weight=None, density=False,
+                           _range=range):
+    a = _mx(a)
+    nd = a.shape[-1]
+    edges = []
+    for d in _range(nd):
+        if range is not None:
+            lo, hi = float(range[2 * d]), float(range[2 * d + 1])
+        else:
+            col = a[..., d]
+            mn, mv = float(mx.min(col)), float(mx.max(col))
+            if mn == mv:
+                mn, mv = mn - 0.5, mv + 0.5
+            lo, hi = mn, mv
+        edges.append(mx.array(
+            np.linspace(lo, hi, int(bins[d]) + 1), dtype=a.dtype))
+    return edges
+
+
+def _histogramdd_cts(a, edges, weight=None, density=False):
+    a = _mx(a)
+    nd = len(edges)
+    nbins = [len(e) - 1 for e in edges]
+    idxs = []
+    for d in range(nd):
+        e = _mx(edges[d])
+        v = a[..., d]
+        # torch drops out-of-range samples: digitize against the inner
+        # edges on-device, then mask.
+        bi = mx.clip(mx.searchsorted(e[1:-1], v, side="right"), 0,
+                     nbins[d] - 1)
+        inr = (v >= e[0]) & (v <= e[-1])
+        idxs.append((bi.astype(mx.int64), inr))
+    flat = mx.zeros(idxs[0][0].shape, dtype=mx.int64)
+    keep = mx.ones(idxs[0][0].shape, dtype=getattr(mx, "bool_", mx.uint8))
+    for d, (bi, inr) in enumerate(idxs):
+        flat = flat * nbins[d] + bi
+        keep = keep & inr
+    total = nbins[0]
+    for n in nbins[1:]:
+        total *= n
+    vals = _mx(weight) if weight is not None \
+        else mx.ones(flat.shape, dtype=mx.float32)
+    h = mx.zeros((total,), dtype=mx.float32).at[flat.reshape(-1)].add(
+        mx.where(keep.reshape(-1), vals.reshape(-1), mx.array(0, mx.float32)))
+    h = h.reshape(nbins)
+    if density:
+        widths = [np.diff(np.asarray(e, dtype=np.float64)) for e in edges]
+        vol = widths[0]
+        for wd in widths[1:]:
+            vol = np.multiply.outer(vol, wd)
+        den = mx.sum(h) * mx.array(vol.astype(np.float32))
+        h = mx.where(den > 0,
+                     h / mx.where(den > 0, den, mx.ones_like(den)),
+                     mx.zeros_like(h))
+    return h
+
+
+def _histogramdd_from_bin_cts(a, bins, range=None, weight=None, density=False):
+    edges = _histogramdd_bin_edges(a, bins, range=range)
+    return _histogramdd_cts(a, edges, weight=weight, density=density)
+
+
+def _histogramdd_from_bin_tensors(a, bins, weight=None, density=False):
+    return _histogramdd_cts(a, [ _mx(b) for b in bins ],
+                            weight=weight, density=density)
+
+
+def _segment_reduce_backward(g, output, data, reduce, lengths=None,
+                             offsets=None, axis=0, initial=None):
+    g, output, data = _mx(g), _mx(output), _mx(data)
+    axis = axis % data.ndim
+    n = data.shape[axis]
+    if lengths is not None:
+        ln = np.asarray(_mx(lengths), dtype=np.int64)
+        seg = np.repeat(np.arange(len(ln)), ln)
+    else:
+        off = np.asarray(_mx(offsets), dtype=np.int64)
+        seg = np.zeros(n, dtype=np.int64)
+        for s in range(len(off) - 1):
+            seg[off[s]:off[s + 1]] = s
+    seg = mx.array(seg)
+    nseg = (len(ln) if lengths is not None else len(off) - 1)
+    shape_g = list(g.shape)
+    gseg = mx.take(g, seg, axis=axis)
+    oseg = mx.take(output, seg, axis=axis)
+    if reduce in ("sum",):
+        return gseg
+    if reduce == "mean":
+        cnt = np.zeros(nseg)
+        np.add.at(cnt, np.asarray(seg), 1)
+        cshape = [1] * gseg.ndim
+        cshape[axis] = n
+        c = mx.array(np.maximum(cnt[np.asarray(seg)], 1),
+                     dtype=mx.float32).reshape(cshape)
+        return gseg / c
+    rest = int(np.prod([data.shape[i] for i in range(data.ndim)
+                        if i != axis]))
+    segm = mx.array(np.asarray(seg))
+
+    def seg_reduce(t):
+        # scatter-add the (n, rest) flattened rows into nseg buckets.
+        tm = mx.moveaxis(t, axis, 0).reshape(n, rest)
+        return mx.zeros((nseg, rest), dtype=mx.float32).at[segm].add(
+            tm.astype(mx.float32))
+
+    def seg_gather(t):
+        # broadcast the (nseg, rest) per-segment values back per element.
+        return mx.moveaxis(
+            mx.take(t, segm, axis=0).reshape(
+                [n] + [data.shape[i] for i in range(data.ndim)
+                       if i != axis]),
+            0, axis)
+
+    if reduce in ("min", "max"):
+        # aten splits the gradient among elements tied for the extremum.
+        ties = seg_gather(seg_reduce((data == oseg).astype(mx.float32)))
+        return mx.where(data == oseg,
+                        gseg / mx.maximum(ties, mx.ones_like(ties)),
+                        mx.zeros_like(gseg))
+    if reduce == "prod":
+        # grad_i = g * prod_{j != i} x_j. With zeros: one zero leaves
+        # g * prod(nonzero) at the zero position, 2+ zeros give all 0.
+        z = seg_gather(seg_reduce((data == 0).astype(mx.float32)))
+        dm = mx.moveaxis(data, axis, 0).reshape(n, rest)
+        ls = mx.zeros((nseg, rest), dtype=mx.float32).at[segm].add(
+            mx.log(mx.where(dm == 0, mx.ones_like(dm), mx.abs(dm))))
+        ng = mx.zeros((nseg, rest), dtype=mx.float32).at[segm].add(
+            (dm < 0).astype(mx.float32))
+        pnz = seg_gather(mx.exp(ls) * (1.0 - 2.0 * (ng % 2)))
+        main = gseg * oseg / mx.where(data == 0, mx.ones_like(data), data)
+        return mx.where(
+            z == 0, main,
+            mx.where((z == 1) & (data == 0), gseg * pnz,
+                     mx.zeros_like(gseg)))
+    return _raise(f"aten._segment_reduce_backward {reduce}")
+
 
 def _stft(a, n_fft, hop_length=None, win_length=None, window=None,
           normalized=False, onesided=None, return_complex=None,
@@ -7068,7 +7565,7 @@ _FUNC_SPECS = {
     "linalg_lstsq": _linalg_lstsq,
     "linalg_inv_ex": _linalg_inv_ex,
     "linalg_cholesky_ex": _linalg_cholesky_ex,
-    "linalg_solve_ex": _linalg_solve_ex,
+    "linalg_solve_ex": _linalg_solve_ex_pair,
     "linalg_svdvals": lambda a: mx.linalg.svd(_mx(a), compute_uv=False),
     "linalg_cond": _linalg_cond,
     "linalg_matrix_norm": lambda a, ord="fro", dim=(-2, -1), keepdim=False:
@@ -7254,6 +7751,98 @@ _FUNC_SPECS = {
         k.get("grad_scale"), k.get("found_inf"), adamw=True),
     "_fused_dropout": lambda *a, **k: _fused_dropout(*a, **k),
     "_amp_foreach_non_finite_check_and_unscale_": lambda *a: _amp_unscale(*a),
+
+    # ------------------------------------------------------------------
+    # PT-AL-ar: metadata, asserts, aliases and internal compute spellings
+    # ------------------------------------------------------------------
+    "dim": lambda a: _mx(a).ndim,
+    "stride": lambda a, dim=None: (_contig_strides(_mx(a).shape)
+                                   if dim is None else
+                                   _contig_strides(_mx(a).shape)[dim]),
+    "storage_offset": lambda a: 0,
+    "is_contiguous": lambda a, memory_format=0: True,
+    "is_complex": lambda a: _mx(a).dtype == getattr(mx, "complex64", None),
+    "is_same_size": lambda a, b: tuple(_mx(a).shape) == tuple(_mx(b).shape),
+    "is_non_overlapping_and_dense": lambda a: True,
+    "is_pinned": lambda a, device=None: False,
+    "pin_memory": lambda a, device=None: _mx(a),
+    "_pin_memory": lambda a, device=None: _mx(a),
+    "dense_dim": lambda a: _mx(a).ndim,
+    "sparse_dim": lambda a: 0,
+    "is_strides_like_format": lambda a, memory_format: False,
+    "sym_numel": lambda a: _mx(a).size,
+    "sym_size": lambda a, dim=None: (list(_mx(a).shape) if dim is None
+                                     else _mx(a).shape[dim]),
+    "sym_stride": lambda a, dim=None: (_contig_strides(_mx(a).shape)
+                                       if dim is None else
+                                       _contig_strides(_mx(a).shape)[dim]),
+    "sym_storage_offset": lambda a: 0,
+    "sym_constrain_range": lambda size, min=None, max=None: _sym_constrain(
+        size, min, max),
+    "sym_constrain_range_for_size": lambda size, min=None, max=None:
+        _sym_constrain(size, min, max),
+    "_functional_sym_constrain_range": _func_sym_constrain,
+    "_functional_sym_constrain_range_for_size": _func_sym_constrain,
+    "_assert_scalar": _assert_scalar,
+    "_assert_tensor_metadata": _assert_tensor_metadata,
+    "_assert_async": _assert_async,
+    "_functional_assert_async": _functional_assert_async,
+    "lift": lambda a: _mx(a),
+    "_local_scalar_dense": _local_scalar_dense,
+    "_list_to_tensor": lambda a: mx.array(list(a), mx.int64),
+    "_reshape_alias": lambda a, size, stride=None: mx.reshape(
+        _mx(a), tuple(int(s) for s in size)),
+    "_reshape_copy": lambda a, size: mx.reshape(
+        _mx(a), tuple(int(s) for s in size)),
+    "_unsafe_index": _aten_index,
+    "_unsafe_index_put": _index_put,
+    "_unsafe_masked_index": _unsafe_masked_index,
+    "_unsafe_masked_index_put_accumulate": _unsafe_masked_index_put_accumulate,
+    "__and__": lambda a, b: _bitwise_or_logical(
+        a, b, mx.bitwise_and, mx.logical_and),
+    "__or__": lambda a, b: _bitwise_or_logical(
+        a, b, mx.bitwise_or, mx.logical_or),
+    "__xor__": lambda a, b: _bitwise_or_logical(
+        a, b, mx.bitwise_xor, mx.bitwise_xor),
+    "__iand__": lambda a, b: _bitwise_or_logical(
+        a, b, mx.bitwise_and, mx.logical_and),
+    "__ior__": lambda a, b: _bitwise_or_logical(
+        a, b, mx.bitwise_or, mx.logical_or),
+    "__ixor__": lambda a, b: _bitwise_or_logical(
+        a, b, mx.bitwise_xor, mx.bitwise_xor),
+    "__lshift__": lambda a, b: _bitwise_shift(
+        a, b, mx.left_shift, "__lshift__", False),
+    "__rshift__": lambda a, b: _bitwise_shift(
+        a, b, mx.right_shift, "__rshift__", True),
+    "__ilshift__": lambda a, b: _bitwise_shift(
+        a, b, mx.left_shift, "__ilshift__", False),
+    "__irshift__": lambda a, b: _bitwise_shift(
+        a, b, mx.right_shift, "__irshift__", True),
+    "_print": lambda s: print(s),
+    "_linalg_det": _linalg_det,
+    "_linalg_eigh": _linalg_eigh,
+    "_linalg_eigvals": _linalg_eigvals,
+    "_linalg_slogdet": _linalg_slogdet,
+    "_linalg_solve_ex": _linalg_solve_ex,
+    "_linalg_svd": _linalg_svd_internal,
+    "_fft_c2c": _fft_c2c,
+    "_fft_c2r": _fft_c2r,
+    "_fft_r2c": _fft_r2c,
+    "_addmm_activation": _addmm_activation,
+    "_masked_scale": lambda a, mask, scale: mx.where(
+        _mx(mask) != 0, _mx(a) * float(scale),
+        mx.array(0, _mx(a).dtype)),
+    "_prelu_kernel": _prelu_kernel,
+    "_prelu_kernel_backward": _prelu_kernel_backward,
+    "_int_mm": _int_mm,
+    "_foreach_mm": _foreach_mm,
+    "_fused_rms_norm": _fused_rms_norm,
+    "_fused_rms_norm_backward": _fused_rms_norm_backward,
+    "_standard_gamma": _standard_gamma,
+    "_histogramdd_bin_edges": _histogramdd_bin_edges,
+    "_histogramdd_from_bin_cts": _histogramdd_from_bin_cts,
+    "_histogramdd_from_bin_tensors": _histogramdd_from_bin_tensors,
+    "_segment_reduce_backward": _segment_reduce_backward,
 }
 
 def _bn_channel_view(v, ndim):
