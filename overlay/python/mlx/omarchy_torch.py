@@ -5290,6 +5290,56 @@ def _airy_ai(a):
     # tails take over past those bounds at their optimal ~4 terms.
     r = mx.where(a >= 4.5, hi, mx.where(a <= -7.5, ngi, lo))
     return r
+# ---------------------------------------------------------------------------
+# PT-AL-ap: forward loss family + softmax internals
+# ---------------------------------------------------------------------------
+
+
+
+def _log_softmax(x, dim, half_to_float=False):
+    x = _mx(x)
+    if half_to_float and x.dtype in (mx.float16, mx.bfloat16):
+        x = x.astype(mx.float32)
+    m = mx.max(x, axis=dim, keepdims=True)
+    z = x - m
+    return z - mx.log(mx.sum(mx.exp(z), axis=dim, keepdims=True))
+
+
+def _softmax_int(x, dim, half_to_float=False):
+    x = _mx(x)
+    if half_to_float and x.dtype in (mx.float16, mx.bfloat16):
+        x = x.astype(mx.float32)
+    m = mx.max(x, axis=dim, keepdims=True)
+    e = mx.exp(x - m)
+    return e / mx.sum(e, axis=dim, keepdims=True)
+
+
+def _safe_softmax(x, dim, dtype=None):
+    x = _mx(x)
+    if dtype is not None:
+        x = x.astype(_mx_dtype("_safe_softmax", dtype))
+    m = mx.max(x, axis=dim, keepdims=True)
+    e = mx.exp(x - m)
+    s = mx.sum(e, axis=dim, keepdims=True)
+    return mx.where(mx.isinf(m), mx.zeros_like(e), e / s)
+
+
+def _softmax_backward_data(g, out, dim, input_dtype=None):
+    g, out = _mx(g), _mx(out)
+    r = out * (g - mx.sum(g * out, axis=dim, keepdims=True))
+    return _maybe_cast(r, "aten._softmax_backward_data", input_dtype)
+
+
+def _log_softmax_backward_data(g, out, dim, input_dtype=None):
+    g, out = _mx(g), _mx(out)
+    r = g - mx.exp(out) * mx.sum(g, axis=dim, keepdims=True)
+    return _maybe_cast(r, "aten._log_softmax_backward_data", input_dtype)
+
+
+def _log_sigmoid_forward(x):
+    x = _mx(x)
+    return (mx.minimum(x, mx.zeros_like(x)) - mx.log1p(mx.exp(-mx.abs(x))),
+            mx.exp(-mx.abs(x)))
 
 
 _FUNC_SPECS = {
@@ -5353,6 +5403,14 @@ _FUNC_SPECS = {
         a, num_samples, replacement),
     "rrelu_with_noise": lambda a, noise, lower=0.125, upper=1/3,
         training=False, **k: _rrelu_with_noise(a, noise, lower, upper, training),
+    # softmax internals, PT-AL-ap (the forward loss family itself is
+    # owned by PT-AL-r — one copy, no shadow entries here)
+    "_log_softmax": _log_softmax,
+    "_safe_softmax": _safe_softmax,
+    "_softmax_backward_data": _softmax_backward_data,
+    "_log_softmax_backward_data": _log_softmax_backward_data,
+    "log_sigmoid_forward": _log_sigmoid_forward,
+
     # distance functions + meshgrid, PT-AL-s
     "dist": _dist,
     "pairwise_distance": _pairwise_distance,
@@ -5779,7 +5837,7 @@ _FUNC_SPECS = {
     "upsample_trilinear3d": lambda a, os=None, ac=False, *p, output_size=None, **k: _upsample(
         a, os if os is not None else output_size, _up_scales(p, k, 3), "trilinear", k.get("align_corners", ac)),
     "softmax": _softmax,
-    "_softmax": lambda a, dim, half=False: mx.softmax(a, axis=dim),
+    "_softmax": _softmax_int,
     "gelu": lambda a, approximate="none": _gelu_tanh(a) if approximate == "tanh" else 0.5 * a * (1.0 + mx.erf(a / math.sqrt(2.0))),
     "silu": lambda a, inplace=False: a * mx.sigmoid(a),
     "relu": lambda a, inplace=False: mx.maximum(a, 0.0),

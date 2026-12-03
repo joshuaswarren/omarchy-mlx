@@ -3772,6 +3772,50 @@ class TestHistogramFamily(unittest.TestCase):
                   m(x3.numpy()), m(w3t.numpy()), m(b3.numpy()), 1, 0, 0),
               torch.conv_transpose3d(x3, w3t, b3, 1, 0, 0))
 
+    def test_softmax_internals_parity(self):
+        """PT-AL-ap: the _softmax/_log_softmax/_safe_softmax internals with
+        their backward_data forms (input_dtype honored), and
+        log_sigmoid_forward — parity vs aten. The forward loss family
+        itself is covered by PT-AL-r (one copy)."""
+        import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+        aten = torch.ops.aten
+
+        def m(t):
+            return mx.array(t.detach().numpy())
+
+        def ck(name, got, ref, atol=1e-5):
+            g, r = np.array(got), ref.numpy()
+            self.assertTrue(np.allclose(g, r, atol=atol, rtol=1e-4,
+                                        equal_nan=True),
+                            (name, np.abs(g - r).max()))
+
+        torch.manual_seed(0)
+        z = torch.tensor([[float("-inf")] * 3, [1., 2., 3.], [0.5, -1., 2.]])
+        ck("lsoftmax", ATEN_TABLE["_log_softmax"](m(z), -1, False),
+           aten._log_softmax(z, -1, False))
+        ck("softmax", ATEN_TABLE["_softmax"](m(z), -1, False),
+           aten._softmax(z, -1, False))
+        ck("safe", ATEN_TABLE["_safe_softmax"](m(z), -1),
+           aten._safe_softmax(z, -1))
+        g = torch.randn(3, 3)
+        so = aten._softmax(z, -1, False)
+        ck("sm_bwd", ATEN_TABLE["_softmax_backward_data"](
+            m(g), m(so), -1, torch.float32),
+           aten._softmax_backward_data(g, so, -1, z.dtype))
+        lo = aten._log_softmax(z, -1, False)
+        ck("lsm_bwd", ATEN_TABLE["_log_softmax_backward_data"](
+            m(g), m(lo), -1, torch.float32),
+           aten._log_softmax_backward_data(g, lo, -1, z.dtype))
+        xo = torch.randn(4)
+        o, b = ATEN_TABLE["log_sigmoid_forward"](m(xo))
+        ro, rb = aten.log_sigmoid_forward(xo)
+        ck("lsig_o", o, ro)
+        ck("lsig_b", b, rb)
+
     def test_pad_ah_family_parity(self):
         """PT-AL-ah: constant_pad_nd, reflection/replication pads and
         their backwards — pad pairs are last-dim-first; backwards fold
