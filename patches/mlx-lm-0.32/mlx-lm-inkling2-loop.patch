@@ -1979,14 +1979,14 @@ index 00000000..90fb754
 +
 +
 +def _positions(offset, length: int) -> mx.array:
-+    pos = _cached_arange(length)
++    pos = mx.arange(length)
 +    if isinstance(offset, mx.array):
 +        return offset[:, None] + pos
 +    return pos + offset
 +
 +
 +def _key_positions(cache: Any, num_keys: int, num_queries: int, end) -> mx.array:
-+    k = _cached_arange(num_keys)
++    k = mx.arange(num_keys)
 +    if num_queries == 1 and isinstance(cache, (RotatingKVCache, BatchRotatingKVCache)):
 +        # A decode step writes in place, so the keys can be rotated.
 +        k = (k - cache._idx) % num_keys
