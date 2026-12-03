@@ -16,9 +16,12 @@ layout(set = 0, binding = 2, std430) readonly buffer WeightBuf { uint16_t values
 layout(set = 0, binding = 3, std430) readonly buffer ResBuf { float values[]; } res_data;
 layout(set = 0, binding = 4, std430) writeonly buffer NextHBuf { uint16_t values[]; } nh_data;
 layout(set = 0, binding = 5, std430) writeonly buffer NewStateBuf { uint16_t values[]; } nst_data;
-layout(set = 0, binding = 6, std430) writeonly buffer NextNormBuf { float values[]; } nn_data;
+layout(set = 0, binding = 6, std430) buffer NextNormBuf { float values[]; } nn_data;
 #ifdef USE_SPLIT
-layout(set = 0, binding = 7, std430) writeonly buffer PartBuf { float values[]; } part_data;
+layout(set = 0, binding = 7, std430) buffer PartBuf { float values[]; } part_data;
+// flags&2: the last workgroup per (b, l) row applies the RMS scale in
+// place, replacing the trailing InklingNormApplyF32 dispatch.
+layout(set = 0, binding = 8, std430) buffer TicketBuf { uint done[]; } ticket;
 #endif
 
 layout(push_constant) uniform Params {
@@ -38,6 +41,9 @@ shared float s_vals[S_VALS_CAP];
 shared float s_sg[8];
 #else
 shared float s_red[256];
+#endif
+#ifdef USE_SPLIT
+shared uint s_last_wg;
 #endif
 
 float bf16_load(uint16_t raw) { return uintBitsToFloat(uint(raw) << 16u); }
@@ -131,6 +137,33 @@ void main() {
 #endif
   if (tid == 0u) {
     part_data.values[params.out_strides[0] + bl * nch + cid] = total_sq;
+  }
+  if ((params.flags & 2u) == 0u) {
+    return;
+  }
+  barrier();
+  memoryBarrierBuffer();
+  if (tid == 0u) {
+    uint prev = atomicAdd(ticket.done[bl], 1u);
+    s_last_wg = (prev == nch - 1u) ? 1u : 0u;
+  }
+  barrier();
+  if (s_last_wg == 0u) {
+    return;
+  }
+  if (tid == 0u) {
+    ticket.done[bl] = 0u;
+  }
+  memoryBarrierBuffer();
+  barrier();
+  // Same math as inkling_norm_apply_f32.comp, run by the last workgroup.
+  float total = 0.0;
+  for (uint i = 0u; i < nch; ++i) {
+    total += part_data.values[params.out_strides[0] + bl * nch + i];
+  }
+  float inv_rms = inversesqrt(total / float(C) + params.beta);
+  for (uint c = tid; c < C; c += 256u) {
+    nn_data.values[params.shape[1] + bl * C + c] *= inv_rms;
   }
 }
 #else

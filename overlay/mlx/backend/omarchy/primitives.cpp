@@ -26593,6 +26593,29 @@ void InklingPostAttnConvNorm::eval_gpu(
     params.in_strides[1] = nch;
     params.out_strides[0] =
         checked_item_offset(scratch, scratch.size(), tag, ores);
+    // Last-workgroup fused apply: the ticket-electing chunk applies the
+    // unweighted RMS scale in place, removing the NormApply dispatch.
+    // The ticket slice is one 256-byte slot (64 uints, one per row).
+    const char* apply_env = std::getenv("MLX_OMARCHY_INKLING_SPLIT_APPLY");
+    const bool fused_apply =
+        (apply_env == nullptr || std::strcmp(apply_env, "0") != 0) &&
+        B * L <= 64u &&
+        encoder.device().compute().binding_limit() >= 9u;
+    params.flags = (params.flags & ~2u) | (fused_apply ? 2u : 0u);
+    if (fused_apply) {
+      std::array<omarchy::ComputeBinding, 9> split_bindings{
+          binding(st), binding(xv), binding(wt), binding(br),
+          binding(ores), binding(onorm), binding(nst), binding(scratch),
+          encoder.resnorm_ticket_binding()};
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::InklingPostAttnConvNormSplitSg32BF16,
+          split_bindings,
+          params,
+          checked_u32(B, tag, ores),
+          checked_u32(L, tag, ores),
+          nch);
+      return;
+    }
     std::array<omarchy::ComputeBinding, 8> split_bindings{
         binding(st), binding(xv), binding(wt), binding(br),
         binding(ores), binding(onorm), binding(nst), binding(scratch)};
@@ -26708,6 +26731,29 @@ void InklingPostMlpConvRes::eval_gpu(
     params.in_strides[1] = nch;
     params.out_strides[0] =
         checked_item_offset(scratch, scratch.size(), tag, nh);
+    // Last-workgroup fused apply: the ticket-electing chunk applies the
+    // unweighted RMS scale in place, removing the NormApply dispatch.
+    // The ticket slice is one 256-byte slot (64 uints, one per row).
+    const char* apply_env = std::getenv("MLX_OMARCHY_INKLING_SPLIT_APPLY");
+    const bool fused_apply =
+        (apply_env == nullptr || std::strcmp(apply_env, "0") != 0) &&
+        B * L <= 64u &&
+        encoder.device().compute().binding_limit() >= 9u;
+    params.flags = (params.flags & ~2u) | (fused_apply ? 2u : 0u);
+    if (fused_apply) {
+      std::array<omarchy::ComputeBinding, 9> split_bindings{
+          binding(st), binding(xv), binding(wt), binding(rv),
+          binding(nh), binding(nst), binding(nn), binding(scratch),
+          encoder.resnorm_ticket_binding()};
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::InklingPostMlpConvResSplitSg32BF16,
+          split_bindings,
+          params,
+          checked_u32(B, tag, nh),
+          checked_u32(L, tag, nh),
+          nch);
+      return;
+    }
     std::array<omarchy::ComputeBinding, 8> split_bindings{
         binding(st), binding(xv), binding(wt), binding(rv),
         binding(nh), binding(nst), binding(nn), binding(scratch)};
