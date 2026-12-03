@@ -516,6 +516,26 @@ int main(int argc, char** argv) {
       ++failures;
     }
     unsetenv("MLX_OMARCHY_G14C_FAST_ONLY");
+    unsetenv("MLX_OMARCHY_G17C_LOWFAST");
+    if (!mlx::core::omarchy::qmm_g17c_lowfast_default_part("Apple M5 Max (G17C B1)") ||
+        mlx::core::omarchy::qmm_g17c_lowfast_default_part("Apple M1 Max (G13C C0)") ||
+        mlx::core::omarchy::qmm_g17c_lowfast_default_part("Apple M2 Max (G14C B1)") ||
+        mlx::core::omarchy::qmm_g17c_lowfast_default_part("Apple M4 (G16G)") ||
+        mlx::core::omarchy::qmm_g17c_lowfast_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
+      std::cout << "FAIL: qmm_g17c_lowfast_default_part part check\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_G17C_LOWFAST", "0", 1);
+    if (mlx::core::omarchy::qmm_g17c_lowfast_default_part("Apple M5 Max (G17C B1)")) {
+      std::cout << "FAIL: qmm_g17c_lowfast_default_part =0 override\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_G17C_LOWFAST", "1", 1);
+    if (!mlx::core::omarchy::qmm_g17c_lowfast_default_part("Apple M1 Max (G13C C0)")) {
+      std::cout << "FAIL: qmm_g17c_lowfast_default_part =1 override\n";
+      ++failures;
+    }
+    unsetenv("MLX_OMARCHY_G17C_LOWFAST");
     unsetenv("MLX_OMARCHY_RESNORM_D4096_MIDSB");
     if (!mlx::core::omarchy::qmm_resnorm_vec4_default("Apple M1 Max (G13C C0)", 4096u) ||
         mlx::core::omarchy::qmm_resnorm_vec4_default("Apple M1 Max (G13C C0)", 2560u) ||

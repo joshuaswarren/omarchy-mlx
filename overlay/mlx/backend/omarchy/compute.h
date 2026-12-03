@@ -1858,6 +1858,12 @@ enum class ComputeKernel : uint16_t {
   // interleaved branchless FP4 unpack and MIDSB scale hiding (G17C default).
   // Appended before Count so earlier ComputeKernel ids stay stable.
   GatherQmmFp4W2R4S8BF16,
+  // G17C fast-tile-only low-register Multi GEMV: same schedule as the plain
+  // R2S8W2 in-shader fast path (x quads split, scale/bias sunk after quads)
+  // with the unreachable slow-path CFG trimmed (0-ULP bit-identical).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmVecQ4MultiSubgroupBF16R2S8W2LowFast,
+  QmmVecQ4MultiSubgroupBF16R2S8W2LowFast3w,
   Count,
 };
 

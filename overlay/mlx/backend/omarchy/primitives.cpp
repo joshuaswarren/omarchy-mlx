@@ -14073,6 +14073,12 @@ bool dispatch_quantized_gemv_group(
         kernel = (members.size() <= 3u)
             ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast3w
             : ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast;
+        if (omarchy::qmm_g17c_lowfast_default_part(
+                encoder.device().capabilities().device_name)) {
+          kernel = (members.size() <= 3u)
+              ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2LowFast3w
+              : ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2LowFast;
+        }
       } else if (kernel ==
                      ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Upfront &&
           omarchy::qmm_g14c_fast_only_default_part(
