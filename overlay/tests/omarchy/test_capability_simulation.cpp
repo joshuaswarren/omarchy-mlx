@@ -2386,6 +2386,10 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   CHECK(!inkling_mg_predown_fast_part(g15g));
   CHECK(!inkling_mg_predown_fast_part("Apple M5 Max (G17C B1)"));
   CHECK(inkling_mg_predown_fast_part("Apple M1 (G13G B1)"));
+  // MessageGatePreDown quad build: default only on G17C (M5 Max).
+  CHECK(!inkling_mg_predown_quad_part(g15g));
+  CHECK(inkling_mg_predown_quad_part("Apple M5 Max (G17C B1)"));
+  CHECK(!inkling_mg_predown_quad_part("Apple M1 (G13G B1)"));
   // Catch-all-true rows: unlisted parts take the enabled default.
   CHECK(vocab_tail_chunked_default(g15g));
   CHECK(wave_sched_default_part(g15g));
@@ -2556,8 +2560,9 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
 }
 
 // MessageGatePreDown kernel select (primitives.cpp eval_gpu):
-// MLX_OMARCHY_MG_PREDOWN pins row|token|tile|pair; unset picks pair when
-// the R/D/shared-memory floors are met, then token, then the row kernel;
+// MLX_OMARCHY_MG_PREDOWN pins row|token|tile|pair|quad; unset picks quad
+// on quad parts (G17C) when R % 4 == 0, pair when the R/D/shared-memory
+// floors are met on fast parts, then token, then the row kernel;
 // a pinned-but-ineligible or unknown value falls back to row. At the
 // fixed test shapes the shared-memory axis the profile supplies is the
 // only mover between profiles.
@@ -2572,6 +2577,8 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
   const bool pair_ok = c.max_compute_shared_memory_size >= 20496u;
   const bool fast_part =
       omarchy::inkling_mg_predown_fast_part(c.device_name);
+  const bool quad_part =
+      omarchy::inkling_mg_predown_quad_part(c.device_name);
   const int64_t row_id = static_cast<int64_t>(
       omarchy::ComputeKernel::InklingMessageGatePreDownBF16);
   const int64_t tok_id = static_cast<int64_t>(
@@ -2580,6 +2587,8 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
       omarchy::ComputeKernel::InklingMessageGatePreDownTileBF16);
   const int64_t pair_id = static_cast<int64_t>(
       omarchy::ComputeKernel::InklingMessageGatePreDownPairBF16);
+  const int64_t quad_id = static_cast<int64_t>(
+      omarchy::ComputeKernel::InklingMessageGatePreDownQuadBF16);
 
   auto run = [&](const char* sel,
                  const array& h,
@@ -2610,16 +2619,20 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
   omarchy::get_command_encoder(stream).synchronize();
   CHECK_EQ(
       run(nullptr, h, m, w),
-      pair_ok && fast_part ? pair_id
-                           : (token_ok && fast_part ? tok_id : row_id));
+      quad_part ? quad_id
+                : (pair_ok && fast_part ? pair_id
+                                        : (token_ok && fast_part ? tok_id
+                                                                 : row_id)));
+  CHECK_EQ(run("quad", h, m, w), quad_id);
   CHECK_EQ(run("pair", h, m, w), pair_ok ? pair_id : row_id);
   CHECK_EQ(run("token", h, m, w), token_ok ? tok_id : row_id);
   CHECK_EQ(run("tile", h, m, w), tile_ok ? tile_id : row_id);
   CHECK_EQ(run("row", h, m, w), row_id);
   CHECK_EQ(run("bogus", h, m, w), row_id);
 
-  // D=4096 drops pair regardless of the shared-memory budget; unset then
-  // picks token when its floor is met, else row.
+  // D=4096 drops pair regardless of the shared-memory budget; quad has no
+  // D ceiling, so unset picks quad on quad parts, else token when its
+  // floor is met, else row.
   array h4 = random::normal(Shape{8, 4096}, float32, std::nullopt, stream);
   array m4 = random::normal(Shape{8, 4096}, float32, std::nullopt, stream);
   array w4 = astype(
@@ -2629,21 +2642,35 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
   omarchy::get_command_encoder(stream).synchronize();
   CHECK_EQ(
       run(nullptr, h4, m4, w4),
-      token_ok && fast_part ? tok_id : row_id);
+      quad_part ? quad_id : (token_ok && fast_part ? tok_id : row_id));
   CHECK_EQ(run("pair", h4, m4, w4), row_id);
+  CHECK_EQ(run("quad", h4, m4, w4), quad_id);
 
-  // R=128 drops every fast variant: the row kernel stands regardless.
+  // R=128 drops every fast variant; quad still applies (128 % 4 == 0) on
+  // quad parts, the row kernel elsewhere.
   array w128 = astype(
       random::normal(Shape{128, 2 * 2304}, float32, std::nullopt, stream),
       bfloat16, stream);
   eval(w128);
   omarchy::get_command_encoder(stream).synchronize();
-  CHECK_EQ(run(nullptr, h, m, w128), row_id);
+  CHECK_EQ(run(nullptr, h, m, w128), quad_part ? quad_id : row_id);
+
+  // R=66 fails quad's R % 4 floor: the quad pin falls back to row and
+  // unset keeps whatever the part default routes to.
+  array w66 = astype(
+      random::normal(Shape{66, 2 * 2304}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  eval(w66);
+  omarchy::get_command_encoder(stream).synchronize();
+  CHECK_EQ(run("quad", h, m, w66), row_id);
 
   std::cout << "[capsim mg-predown] profile=" << g_profile
             << " smem=" << c.max_compute_shared_memory_size << " -> "
-            << (pair_ok && fast_part ? "pair"
-                                      : (token_ok && fast_part ? "token" : "row"))
+            << (quad_part ? "quad"
+                          : (pair_ok && fast_part ? "pair"
+                                                  : (token_ok && fast_part
+                                                         ? "token"
+                                                         : "row")))
             << "\n";
 }
 

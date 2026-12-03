@@ -1,0 +1,186 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused Inkling-2 MessageGate pre-norm + down_proj, quad-row workgroup
+// layout for wide parts (G17C): same op contract and same per-output
+// arithmetic as inkling_message_gate_pre_down.comp, grid
+// (R/4, N): each workgroup covers 4 consecutive down-projection rows so the
+// squared-sum norm pass and the normed h/msg re-stream are amortized over 4
+// outputs instead of paid once per output (the row build's dominant term on
+// G17C, where the pair/token builds lose on workgroup starvation).
+//
+//   h:      (N, D)     float32 (binding 0, lhs_offset, row stride in_strides[0] or D)
+//   msg:    (N, D)     float32 (binding 1, rhs_offset, row stride in_strides[1] or D)
+//   down_w: (R, 2*D)   bf16    (binding 2, aux_offset)
+//   out:    (N, R)     bf16    (binding 3, output_offset)
+//
+// Bit behaviour: identical to the row build output for output. Pass A is the
+// same 256-lane strided squared-sum reduction; pass B walks the same d =
+// tid, tid + 256, ... order per row, applies the same bf16 store/load
+// rounding to normed h/msg, accumulates each row's dot in the same (nh,wh)
+// then (nm,wm) fma alternation, and folds each acc through the same
+// binary-tree shared-mem reduce - so every output element is bit-identical
+// to the row kernel and to single-token calls.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer HBuf { float values[]; } h_data;
+layout(set = 0, binding = 1, std430) readonly buffer MsgBuf { float values[]; } msg_data;
+layout(set = 0, binding = 2, std430) readonly buffer DownWBuf { uint16_t values[]; } w_data;
+layout(set = 0, binding = 3, std430) writeonly buffer OutBuf { uint16_t values[]; } out_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // h element offset
+  uint rhs_offset;   // msg element offset
+  uint output_offset;// out element offset
+  uint aux_size;
+  uint aux_offset;   // down_w element offset
+  uint matrix_m;     // R (64, must be a multiple of ROWS_PER_WG)
+  uint matrix_n;     // D (2048/2304)
+  uint matrix_k;
+  uint flags;
+  float alpha;       // eps (1e-6)
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];// [h_stride, msg_stride, 0, 0]
+  uint out_strides[4];
+} params;
+
+shared float s_red0[256];
+shared float s_red1[256];
+
+const uint CHUNK = 8u;
+#ifndef ROWS_PER_WG
+#define ROWS_PER_WG 4u
+#endif
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+uint16_t bf16_store(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return uint16_t((bits >> 16u) | 0x0040u);
+  }
+  uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rounding_bias) >> 16u);
+}
+
+void main() {
+  uint rg = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint R = params.matrix_m;
+  uint D = params.matrix_n;
+  uint N = params.count;
+  uint r0 = rg * uint(ROWS_PER_WG);
+  if (r0 + uint(ROWS_PER_WG) > R || t >= N) {
+    return;
+  }
+
+  uint h_stride = params.in_strides[0] != 0u ? params.in_strides[0] : D;
+  uint m_stride = params.in_strides[1] != 0u ? params.in_strides[1] : D;
+  uint h_base = params.lhs_offset + t * h_stride;
+  uint m_base = params.rhs_offset + t * m_stride;
+  uint w_row_base = params.aux_offset + r0 * (2u * D);
+
+  // Pass A: same 256-lane strided squared-sum reduction as the row build;
+  // one norm pass now serves all ROWS_PER_WG output rows.
+  float sq_h = 0.0;
+  float sq_m = 0.0;
+  uint d = tid;
+  for (; d + (CHUNK - 1u) * 256u < D; d += CHUNK * 256u) {
+    float hv[CHUNK];
+    float mv[CHUNK];
+    [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+      hv[i] = h_data.values[h_base + d + i * 256u];
+      mv[i] = msg_data.values[m_base + d + i * 256u];
+    }
+    [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+      sq_h = fma(hv[i], hv[i], sq_h);
+      sq_m = fma(mv[i], mv[i], sq_m);
+    }
+  }
+  for (; d < D; d += 256u) {
+    float hv = h_data.values[h_base + d];
+    float mv = msg_data.values[m_base + d];
+    sq_h = fma(hv, hv, sq_h);
+    sq_m = fma(mv, mv, sq_m);
+  }
+  s_red0[tid] = sq_h;
+  s_red1[tid] = sq_m;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      s_red0[tid] += s_red0[tid + stride];
+      s_red1[tid] += s_red1[tid + stride];
+    }
+    barrier();
+  }
+  float inv_h = inversesqrt(s_red0[0] / float(D) + params.alpha);
+  float inv_m = inversesqrt(s_red1[0] / float(D) + params.alpha);
+  barrier();
+
+  // Pass B: one h/msg stream + one bf16(normed) recompute per chunk feeds
+  // all ROWS_PER_WG rows; each acc[j] sees the same element sequence and
+  // fma order as the row kernel's acc.
+  float acc[ROWS_PER_WG];
+  [[unroll]] for (uint j = 0u; j < uint(ROWS_PER_WG); ++j) {
+    acc[j] = 0.0;
+  }
+  d = tid;
+  for (; d + (CHUNK - 1u) * 256u < D; d += CHUNK * 256u) {
+    float nh[CHUNK];
+    float nm[CHUNK];
+    [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+      nh[i] = bf16_load(bf16_store(h_data.values[h_base + d + i * 256u] * inv_h));
+      nm[i] = bf16_load(bf16_store(msg_data.values[m_base + d + i * 256u] * inv_m));
+    }
+    [[unroll]] for (uint j = 0u; j < uint(ROWS_PER_WG); ++j) {
+      uint whb = w_row_base + j * (2u * D) + d;
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        acc[j] = fma(nh[i], bf16_load(w_data.values[whb + i * 256u]), acc[j]);
+        acc[j] = fma(nm[i], bf16_load(w_data.values[whb + D + i * 256u]), acc[j]);
+      }
+    }
+  }
+  for (; d < D; d += 256u) {
+    float nh = bf16_load(bf16_store(h_data.values[h_base + d] * inv_h));
+    float nm = bf16_load(bf16_store(msg_data.values[m_base + d] * inv_m));
+    [[unroll]] for (uint j = 0u; j < uint(ROWS_PER_WG); ++j) {
+      uint whb = w_row_base + j * (2u * D) + d;
+      acc[j] = fma(nh, bf16_load(w_data.values[whb]), acc[j]);
+      acc[j] = fma(nm, bf16_load(w_data.values[whb + D]), acc[j]);
+    }
+  }
+
+  // Fold each row's acc through the same binary-tree reduce and store.
+  [[unroll]] for (uint j = 0u; j < uint(ROWS_PER_WG); ++j) {
+    s_red0[tid] = acc[j];
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+      if (tid < stride) {
+        s_red0[tid] += s_red0[tid + stride];
+      }
+      barrier();
+    }
+    if (tid == 0u) {
+      out_data.values[params.output_offset + t * R + r0 + j] =
+          bf16_store(s_red0[0]);
+    }
+    barrier();
+  }
+}

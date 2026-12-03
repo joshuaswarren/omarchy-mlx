@@ -26859,10 +26859,14 @@ void InklingMessageGatePreDown::eval_gpu(
   // build streams down_w once per workgroup but packs the same FLOPs into
   // N/64 workgroups - it measured ~1.4x slower than the token build on
   // G13G and is kept only behind an explicit pin for re-evaluation on
-  // other parts. MLX_OMARCHY_MG_PREDOWN=row|token|tile|pair pins a
-  // variant; unset picks pair when eligible, then token, only on parts
-  // where the fast builds measured a win (G13G) - elsewhere the row
-  // kernel stays default (pair regressed ~27% on G17C).
+  // other parts. The quad build keeps the row kernel's exact per-output
+  // arithmetic but shares each workgroup's norm pass + h/msg stream across
+  // 4 output rows (R/4 WGs per token, bit-identical outputs) - default on
+  // G17C where the row build's duplicated norm/stream work is the dominant
+  // term and pair/token starve the wide core count (pair regressed ~27%).
+  // MLX_OMARCHY_MG_PREDOWN=row|token|tile|pair|quad pins a
+  // variant; unset picks quad on G17C, pair then token on G13G, and the
+  // row kernel elsewhere.
   const char* sel_env = omarchy::env_str("MLX_OMARCHY_MG_PREDOWN");
   const std::string sel = sel_env == nullptr ? "" : std::string(sel_env);
   const auto& mg_caps = omarchy::device(s.device.index).capabilities();
@@ -26874,11 +26878,16 @@ void InklingMessageGatePreDown::eval_gpu(
       mg_caps.max_compute_shared_memory_size >= 20496u;
   const bool fast_part =
       omarchy::inkling_mg_predown_fast_part(mg_caps.device_name);
+  const bool quad_part =
+      omarchy::inkling_mg_predown_quad_part(mg_caps.device_name);
+  const bool can_quad = (R % 4u) == 0u;
   const bool tile_ok = can_tile && sel == "tile";
   const bool pair_ok = can_pair &&
-      (sel == "pair" || (sel.empty() && fast_part));
+      (sel == "pair" || (sel.empty() && fast_part && !quad_part));
   const bool token_ok = can_token &&
       (sel == "token" || (sel.empty() && fast_part && !pair_ok));
+  const bool quad_ok = can_quad &&
+      (sel == "quad" || (sel.empty() && quad_part));
   if (tile_ok) {
     encoder.dispatch_compute(
         omarchy::ComputeKernel::InklingMessageGatePreDownTileBF16,
@@ -26901,6 +26910,14 @@ void InklingMessageGatePreDown::eval_gpu(
         bindings,
         params,
         1u,
+        checked_u32(N, tag, out),
+        1u);
+  } else if (quad_ok) {
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingMessageGatePreDownQuadBF16,
+        bindings,
+        params,
+        checked_u32(R / 4u, tag, out),
         checked_u32(N, tag, out),
         1u);
   } else {

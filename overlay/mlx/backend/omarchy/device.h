@@ -2555,4 +2555,14 @@ inline bool inkling_mg_predown_fast_part(const std::string& device_name) {
   return device_name.find("G13G") != std::string::npos;
 }
 
+// MessageGatePreDown quad build (inkling_message_gate_pre_down_quad.comp):
+// 4 output rows per workgroup sharing one norm pass and one h/msg stream,
+// bit-identical to the row build. Default on only on Apple G17C (M5 Max),
+// where the row build's per-output norm + stream duplication is the dominant
+// term and the pair/token builds starve the wide core count; all other parts
+// keep their existing defaults. Pure.
+inline bool inkling_mg_predown_quad_part(const std::string& device_name) {
+  return device_name.find("G17C") != std::string::npos;
+}
+
 } // namespace mlx::core::omarchy

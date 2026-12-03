@@ -1841,6 +1841,12 @@ enum class ComputeKernel : uint16_t {
   // (shaders/gather_qmm_word.comp -DUSE_FP16=1). Appended before Count so
   // earlier ComputeKernel ids stay stable.
   GatherQmmWordF16,
+  // Quad-row Inkling-2 MessageGate pre-norm + down_proj for wide parts
+  // (shaders/inkling_message_gate_pre_down_quad.comp -DROWS_PER_WG=4): one
+  // norm pass and one h/msg stream per 4 consecutive output rows, same
+  // per-output arithmetic as the row build (bit-identical).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  InklingMessageGatePreDownQuadBF16,
   Count,
 };
 
