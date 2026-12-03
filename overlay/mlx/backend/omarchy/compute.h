@@ -1841,6 +1841,11 @@ enum class ComputeKernel : uint16_t {
   // (shaders/gather_qmm_word.comp -DUSE_FP16=1). Appended before Count so
   // earlier ComputeKernel ids stay stable.
   GatherQmmWordF16,
+  // 256-thread R4S8 fast-only coalesced uvec2 4-bit group-64 gathered affine
+  // matvec (shaders/gather_qmm_q4_w2.comp -DROWS_PER_SG=4 -DSUBGROUPS=8).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  GatherQmmQ4W2R4S8BF16,
+  GatherQmmQ4W2R4S8F16,
   Count,
 };
 
