@@ -9605,11 +9605,23 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           (caps.subgroup_size == 32u ||
            caps.subgroup_size_32_admitted_max_wg >= 256u) &&
           (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+      const char* fp4_word_env =
+          omarchy::env_str("MLX_OMARCHY_QMM_VEC_FP4_WORD");
+      const bool fp4_word_ok =
+          fp4_word_env == nullptr || std::strcmp(fp4_word_env, "0") != 0;
+      // mxfp4 (fp4 group 32, transposed) word decode: a pair of weight
+      // words (sixteen e2m1 nibbles) per lane step instead of one byte.
+      // Per-element products stay bit-identical to the scalar fp kernel
+      // because the e8m0 scale is a power of two; only the accumulation
+      // order moves.
+      const bool use_fp4_word = fp4_word_ok && subgroup_ready &&
+          transpose_ && bits_ == 4 && group_size_ == 32 &&
+          (params.matrix_k % 32u) == 0u;
       omarchy::capsim::require_backed(
           fp_encoder.device(),
           caps,
           subgroup_ready,
-          "QmmVecSubgroupFp*",
+          use_fp4_word ? "QmmVecFp4WordSubgroup*" : "QmmVecSubgroupFp*",
           "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]",
           ((fp_encoder.device().hardware_capabilities().subgroup_size ==
                   32u ||
@@ -9618,17 +9630,6 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               (fp_encoder.device().hardware_capabilities()
                        .subgroup_operations &
                   VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0));
-      const char* fp4_word_env =
-          omarchy::env_str("MLX_OMARCHY_QMM_VEC_FP4_WORD");
-      const bool fp4_word_ok =
-          fp4_word_env == nullptr || std::strcmp(fp4_word_env, "0") != 0;
-      // mxfp4 (fp4 group 32, transposed) word decode: one weight word
-      // per lane step instead of one element. Per-element products
-      // stay bit-identical to the scalar fp kernel because the e8m0
-      // scale is a power of two; only the accumulation order moves.
-      const bool use_fp4_word = fp4_word_ok && subgroup_ready &&
-          transpose_ && bits_ == 4 && group_size_ == 32 &&
-          (params.matrix_k % 32u) == 0u;
       auto vec_kernel = use_fp4_word
           ? select_float_kernel(
                 out.dtype(),

@@ -583,6 +583,79 @@ TEST_CASE("q4 g64 decode gemv matches the f64 host reference") {
   expect_close(got, expected, bound, 1e-5);
 }
 
+TEST_CASE("mxfp4 word-decode gemv names its kernel under the subgroup gate") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+
+  // mxfp4 group-32 transposed decode GEMV: the word-decode route
+  // (QmmVecFp4WordSubgroup*, use_fp4_word in primitives.cpp) claims the
+  // same subgroup32+ARITHMETIC axis as the generic fp subgroup column,
+  // plus the 32-lane pin admission at wg >= 256. When a profile claims
+  // the axis on hardware that cannot back it the dispatch must refuse
+  // naming the word kernel - a silent pipeline failure on a real driver
+  // would otherwise ship unchecked.
+  const auto& c = caps();
+  const bool gate_claimed =
+      (c.subgroup_size == 32u || c.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (c.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  const auto& h = hw();
+  const bool gate_backed =
+      (h.subgroup_size == 32u || h.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (h.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  constexpr int n = 9; // not a multiple of 8: exercises the column tail
+  constexpr int k = 64; // k % 32 == 0, two e8m0 scale groups
+  std::mt19937 gen(20261202);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  std::vector<float> w_values(static_cast<size_t>(n) * k);
+  for (auto& v : w_values) {
+    v = dist(gen);
+  }
+  array w(w_values.begin(), Shape{n, k}, float32);
+  auto packed = quantize(w, 32, 4, "mxfp4", std::nullopt, stream);
+  std::vector<float> x_values(k, 0.0f);
+  for (int i = 0; i < k; ++i) {
+    x_values[i] = dist(gen);
+  }
+  array x(x_values.begin(), Shape{1, k}, float32);
+  array out = quantized_matmul(
+      x, packed[0], packed[1], std::nullopt, true, 32, 4, "mxfp4",
+      stream);
+  std::string gemv_error = evaluation_error(out);
+  if (gate_claimed && !gate_backed) {
+    std::cout << "[capsim fp4-word] profile=" << g_profile
+              << " subgroup_gate=1 -> named refusal (physical subgroup"
+              << " size " << hw().subgroup_size << ")\n";
+    REQUIRE(gemv_error.find("capability simulation") !=
+        std::string::npos);
+    REQUIRE(gemv_error.find("QmmVecFp4WordSubgroup") !=
+        std::string::npos);
+    return;
+  }
+  REQUIRE_MESSAGE(gemv_error.empty(), gemv_error);
+  // Real hardware: dequantized-weight float reference, same envelope
+  // the q4 gemv case uses - the word kernel only changes accumulation
+  // order on top of bit-identical products.
+  array wd = dequantize(
+      packed[0], packed[1], std::nullopt, 32, 4, "mxfp4", std::nullopt,
+      float32, stream);
+  array ref = matmul(x, transpose(wd, stream), stream);
+  auto expected = readback_f32(stream, ref);
+  auto got = readback_f32(stream, out);
+  float out_max = 0.0f;
+  for (const auto v : expected) {
+    out_max = std::max(out_max, std::fabs(v));
+  }
+  const float steps = 3.0f * k / 32.0f + 32.0f;
+  const float bound =
+      out_max * (steps * 4.5f * 0x1p-23f + 2.0f / 2048.0f) * 1.5f;
+  std::cout << "[capsim fp4-word] profile=" << g_profile
+            << " subgroup_gate=" << gate_claimed
+            << " bound=" << bound << "\n";
+  expect_close(got, expected, bound, 1e-5);
+}
+
 TEST_CASE("dense bf16 decode gemv matches the f64 bound") {
   if (!compute_available()) {
     return;
