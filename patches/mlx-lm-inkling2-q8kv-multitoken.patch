@@ -18,14 +18,14 @@
                  and B == 1
                  and bits == 8
                  and group_size == 64
-@@ -514,18 +514,41 @@
+@@ -514,18 +514,66 @@
              ):
-                 query_positions = _positions(end - L, L)
-                 key_positions = _key_positions(cache, S, L, end)
+-                query_positions = _positions(end - L, L)
+-                key_positions = _key_positions(cache, S, L, end)
 -                distance = query_positions.reshape(1) - key_positions.reshape(S)
-                 if position_bias is None:
-                     position_bias = self.rel_logits_proj(relative_states)
-                 R = position_bias.shape[-1]
+-                if position_bias is None:
+-                    position_bias = self.rel_logits_proj(relative_states)
+-                R = position_bias.shape[-1]
 -                bias = mx.take(
 -                    position_bias[0, 0], mx.clip(distance, 0, R - 1), axis=-1
 -                )
@@ -34,42 +34,72 @@
 -                if self.sliding_window:
 -                    visible = visible & (distance < self.sliding_window)
 -                mask = mx.where(visible, bias, -mx.inf).astype(query.dtype)
-+                if L == 1:
-+                    distance = query_positions.reshape(1) - key_positions.reshape(S)
-+                    bias = mx.take(
-+                        position_bias[0, 0], mx.clip(distance, 0, R - 1), axis=-1
++                if (
++                    relative_states is not None
++                    and not self.training
++                    and not isinstance(end, mx.array)
++                    and query.dtype == mx.bfloat16
++                    and relative_states.dtype == mx.bfloat16
++                    and self.rel_logits_proj.proj.dtype == mx.bfloat16
++                    and hasattr(mx.fast, "inkling_rel_logits_mask")
++                ):
++                    is_rot = (L == 1) and isinstance(
++                        cache, (RotatingKVCache, BatchRotatingKVCache)
 +                    )
-+                    bias = mx.where(distance < R, bias, mx.zeros_like(bias))
-+                    visible = (distance >= 0) & (key_positions.reshape(S) >= 0)
-+                    if self.sliding_window:
-+                        visible = visible & (distance < self.sliding_window)
-+                    mask = mx.where(visible, bias, -mx.inf).astype(query.dtype)[
-+                        None, :, None, :
-+                    ]
-+                    sink_in = sinks[0, 0].astype(query.dtype)
++                    rot_idx = int(cache._idx) if is_rot else 0
++                    mask = mx.fast.inkling_rel_logits_mask(
++                        relative_states[0],
++                        self.rel_logits_proj.proj,
++                        int(end) - L,
++                        int(end),
++                        rot_idx,
++                        S,
++                        self.sliding_window,
++                        is_rot,
++                    )
++                    sink_in = (sinks[0, 0] if L == 1 else sinks[0]).astype(query.dtype)
 +                else:
-+                    qpos = query_positions.reshape(L, 1)
-+                    kpos = key_positions.reshape(1, S)
-+                    distance = qpos - kpos
-+                    Hq = query.shape[1]
-+                    idx = mx.broadcast_to(
-+                        mx.clip(distance[:, None, :], 0, R - 1), (L, Hq, S)
-+                    )
-+                    bias = mx.take_along_axis(position_bias[0], idx, axis=-1)
-+                    bias = mx.where(distance[:, None, :] < R, bias, mx.zeros_like(bias))
-+                    visible = (distance >= 0) & (kpos >= 0)
-+                    if self.sliding_window:
-+                        visible = visible & (distance < self.sliding_window)
-+                    mask = (
-+                        mx.where(visible[:, None, :], bias, -mx.inf)
-+                        .astype(query.dtype)
-+                        .transpose(1, 0, 2)[None]
-+                    )
-+                    sink_in = sinks[0].astype(query.dtype)
++                    query_positions = _positions(end - L, L)
++                    key_positions = _key_positions(cache, S, L, end)
++                    if position_bias is None:
++                        position_bias = self.rel_logits_proj(relative_states)
++                    R = position_bias.shape[-1]
++                    if L == 1:
++                        distance = query_positions.reshape(1) - key_positions.reshape(S)
++                        bias = mx.take(
++                            position_bias[0, 0], mx.clip(distance, 0, R - 1), axis=-1
++                        )
++                        bias = mx.where(distance < R, bias, mx.zeros_like(bias))
++                        visible = (distance >= 0) & (key_positions.reshape(S) >= 0)
++                        if self.sliding_window:
++                            visible = visible & (distance < self.sliding_window)
++                        mask = mx.where(visible, bias, -mx.inf).astype(query.dtype)[
++                            None, :, None, :
++                        ]
++                        sink_in = sinks[0, 0].astype(query.dtype)
++                    else:
++                        qpos = query_positions.reshape(L, 1)
++                        kpos = key_positions.reshape(1, S)
++                        distance = qpos - kpos
++                        Hq = query.shape[1]
++                        idx = mx.broadcast_to(
++                            mx.clip(distance[:, None, :], 0, R - 1), (L, Hq, S)
++                        )
++                        bias = mx.take_along_axis(position_bias[0], idx, axis=-1)
++                        bias = mx.where(distance[:, None, :] < R, bias, mx.zeros_like(bias))
++                        visible = (distance >= 0) & (kpos >= 0)
++                        if self.sliding_window:
++                            visible = visible & (distance < self.sliding_window)
++                        mask = (
++                            mx.where(visible[:, None, :], bias, -mx.inf)
++                            .astype(query.dtype)
++                            .transpose(1, 0, 2)[None]
++                        )
++                        sink_in = sinks[0].astype(query.dtype)
                  attn_output = mx.fast.quantized_sdpa_decode(
                      query,
                      key[0],
-@@ -537,8 +560,8 @@
+@@ -537,8 +585,8 @@
                      scale=self.scaling,
                      group_size=group_size,
                      bits=bits,

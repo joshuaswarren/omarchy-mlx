@@ -2,8 +2,8 @@
 
 Stock CPU MLX has no omarchy fast ops, so the subprocess stands in for the two
 the q8 decode route reads: `quantized_sdpa_decode` as dequantize + SDPA, and
-`inkling_rel_logits_mask` as a presence flag that must not be called on the
-q8 route. Everything else is the patched inkling2 code."""
+`inkling_rel_logits_mask` as the exact fused relative-logits + causal/window
+mask op. Everything else is the patched inkling2 code."""
 import os
 import subprocess
 import sys
@@ -58,8 +58,24 @@ def q8_decode(q, kq, ks, kb, vq, vs, vb, scale, group_size, bits, mask, sinks):
         return mx.concatenate(rows, axis=2)
     return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask, sinks=sinks)
 
-def rel_logits_mask(*a):
-    raise AssertionError("the q8 route must not call inkling_rel_logits_mask")
+def rel_logits_mask(rel_states, proj, q_start, key_end, rot_idx, S, window, is_rot):
+    calls.append("inkling_rel_logits_mask")
+    L, Hq, Dr = rel_states.shape
+    R = proj.shape[1]
+    logits = mx.matmul(rel_states.astype(mx.float32), proj.astype(mx.float32)).astype(rel_states.dtype)
+    qpos = mx.arange(q_start, q_start + L, dtype=mx.int32)[:, None]
+    k = mx.arange(S, dtype=mx.int32)
+    if is_rot and L == 1:
+        k = (k - int(rot_idx)) % S
+    kpos = (k + (int(key_end) - S))[None, :]
+    dist = qpos - kpos
+    idx = mx.broadcast_to(mx.clip(dist[:, None, :], 0, R - 1), (L, Hq, S))
+    bias = mx.take_along_axis(logits, idx, axis=-1)
+    bias = mx.where(dist[:, None, :] < R, bias, mx.zeros_like(bias))
+    vis = (dist >= 0) & (kpos >= 0)
+    if window:
+        vis = vis & (dist < int(window))
+    return mx.where(vis[:, None, :], bias, -mx.inf).astype(rel_states.dtype).transpose(1, 0, 2)[None]
 
 def set_ops(q8, rel):
     for name, fn, on in (("quantized_sdpa_decode", q8_decode, q8),
@@ -95,8 +111,23 @@ for rel in (False, True):
     set_ops(True, rel)
     calls.clear()
     outs.append(attend(cache, step))
-    assert calls == ["quantized_sdpa_decode"], (rel, calls)
+    want = ["inkling_rel_logits_mask", "quantized_sdpa_decode"] if rel else ["quantized_sdpa_decode"]
+    assert calls == want, (rel, calls)
 assert mx.array_equal(outs[0], outs[1]).item()
+
+# Also verify post-wrap rotating cache (offset > max_size, non-zero ring rot_idx).
+wrapped_hist = [inputs(1) for _ in range(70)]
+wrapped_base = bf16_cache(wrapped_hist)
+assert wrapped_base.offset == 70 and wrapped_base._idx != 0 and wrapped_base._idx != 64
+wrapped_outs = []
+for rel in (False, True):
+    cache = wrapped_base.to_quantized(group_size=64, bits=8)
+    set_ops(True, rel)
+    calls.clear()
+    wrapped_outs.append(attend(cache, step))
+    want = ["inkling_rel_logits_mask", "quantized_sdpa_decode"] if rel else ["quantized_sdpa_decode"]
+    assert calls == want, (rel, calls)
+assert mx.array_equal(wrapped_outs[0], wrapped_outs[1]).item()
 """
 
 
@@ -135,7 +166,8 @@ for rel in (False, True):
     set_ops(True, rel)
     calls.clear()
     out = attend(cache, step)
-    assert calls == ["quantized_sdpa_decode"], (rel, calls)
+    want = ["inkling_rel_logits_mask", "quantized_sdpa_decode"] if rel else ["quantized_sdpa_decode"]
+    assert calls == want, (rel, calls)
     assert isinstance(cache.keys, tuple) and cache.offset == 12, (type(cache.keys), cache.offset)
     err = mx.abs(out.astype(mx.float32) - ref.astype(mx.float32)).max().item()
     assert err < 0.02, (rel, err)
