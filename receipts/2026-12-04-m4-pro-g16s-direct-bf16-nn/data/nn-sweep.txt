@@ -1,0 +1,23 @@
+# kernel=7.3.0-1-41-ARCH
+# arm=0: MLX_OMARCHY_DIRECT_MATMUL=0 (MatmulDirectBF16Nn)
+# arm=1: MLX_OMARCHY_DIRECT_MATMUL=1 (MatmulDirectBF16NnK6S8)
+M= 256 arm=base layer= 15.60ms per=[0.57 1.45 3.77 4.01]
+M= 256 arm=k6s8 layer= 15.71ms per=[0.56 1.44 3.77 4.17] bit_equal=True
+M= 256 arm=k6s8 layer= 15.51ms per=[0.57 1.44 3.72 4.05]
+M= 256 arm=base layer= 15.68ms per=[0.60 1.43 3.78 4.08]
+M= 512 arm=base layer= 29.05ms per=[0.93 2.59 7.24 7.54]
+M= 512 arm=k6s8 layer= 28.23ms per=[0.85 2.56 7.05 7.29] bit_equal=True
+M= 512 arm=k6s8 layer= 28.16ms per=[0.87 2.56 7.04 7.22]
+M= 512 arm=base layer= 28.95ms per=[0.94 2.59 7.20 7.48]
+M= 768 arm=base layer= 42.04ms per=[1.16 3.72 10.68 10.93]
+M= 768 arm=k6s8 layer= 41.35ms per=[1.12 3.70 10.45 10.81] bit_equal=True
+M= 768 arm=k6s8 layer= 41.24ms per=[1.09 3.70 10.45 10.77]
+M= 768 arm=base layer= 42.32ms per=[1.16 3.80 10.68 11.04]
+M=1023 arm=base layer= 55.49ms per=[1.47 4.93 14.13 14.43]
+M=1023 arm=k6s8 layer= 54.21ms per=[1.44 4.83 13.78 14.10] bit_equal=True
+M=1023 arm=k6s8 layer= 54.13ms per=[1.44 4.82 13.77 14.09]
+M=1023 arm=base layer= 55.49ms per=[1.46 4.93 14.15 14.41]
+M=2048 arm=base layer=108.12ms per=[2.58 9.51 27.87 28.21]
+M=2048 arm=k6s8 layer=105.96ms per=[2.58 9.33 27.29 27.56] bit_equal=True
+M=2048 arm=k6s8 layer=106.05ms per=[2.60 9.36 27.27 27.58]
+M=2048 arm=base layer=108.38ms per=[2.64 9.50 27.93 28.24]
