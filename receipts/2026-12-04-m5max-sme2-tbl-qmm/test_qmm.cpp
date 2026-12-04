@@ -131,7 +131,7 @@ int main() {
       ref_qmm_t(r2, x2, w2, s2, b2, 1, N2, K2, 64);
       auto t3 = std::chrono::steady_clock::now();
       double ms2 = std::chrono::duration<double, std::milli>(t3 - t2).count();
-      volatile float sink = r2[N2 - 1] + r2[12345];
+      volatile float sink = r2[N2 - 1] + r2[1234];
       (void)sink;
       printf("scalar ref 3072x3072 q4: %.1f ms  %.3f GFLOP/s\n", ms2,
              2.0 * N2 * K2 / (ms2 * 1e6));
