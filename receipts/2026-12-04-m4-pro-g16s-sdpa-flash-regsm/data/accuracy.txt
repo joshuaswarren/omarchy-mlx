@@ -1,0 +1,11 @@
+# Teacher-forced NLL, Qwen3-8B-4bit, 4096 tokens of this repository's README.md + docs/kernel-flags.md,
+# greedy top-1 kept. Both arms with the G16S causal flash tail default (#1722) on.
+# Chunk 2048 and chunk 1023 (every chunk after the first has a ragged k_len).
+chunk 2048  shared-memory softmax (=0)  NLL mean 2.29745 ppl 9.9488
+chunk 2048  register softmax (this)     NLL mean 2.29722 ppl 9.9465
+chunk 2048  top-1 agreement             98.54 %
+chunk 1023  shared-memory softmax (=0)  NLL mean 2.29701 ppl 9.9444
+chunk 1023  register softmax (this)     NLL mean 2.29746 ppl 9.9489
+chunk 1023  top-1 agreement             98.24 %
+# Reference spread: changing only the chunk size on main (1023 vs 2048) gives 98.66 % top-1 agreement;
+# NLL moves by +-0.0005 between arms and chunkings.

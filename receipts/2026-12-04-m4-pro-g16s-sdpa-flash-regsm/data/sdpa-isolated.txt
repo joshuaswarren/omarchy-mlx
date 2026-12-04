@@ -1,0 +1,31 @@
+# tools/sdpa_isolated.py: causal SDPA, batch 1, 32 query heads, 8 KV heads, head_dim 128, bf16,
+# q_len = k_len = L, mean of 10 runs after 3 warm-up runs; max/mean error vs a float32 reference.
+# Tail twins on for ragged L in every arm.
+# G16S default (KV_HEADS=2), shared-memory softmax (MLX_OMARCHY_SDPA_FLASH_REGSM=0)
+L=1023 max_err=7.812e-03 mean_err=1.072e-04 ms=2.76 TF=3.11
+L=2047 max_err=7.593e-03 mean_err=7.779e-05 ms=10.30 TF=3.33
+L=2048 max_err=7.716e-03 mean_err=7.806e-05 ms=10.09 TF=3.40
+L=4095 max_err=7.787e-03 mean_err=5.550e-05 ms=41.36 TF=3.32
+L=4096 max_err=7.726e-03 mean_err=5.532e-05 ms=40.81 TF=3.37
+L=8192 max_err=7.795e-03 mean_err=3.976e-05 ms=167.62 TF=3.28
+# G16S default (KV_HEADS=2), register softmax (this change)
+L=1023 max_err=7.812e-03 mean_err=1.072e-04 ms=2.17 TF=3.94
+L=2047 max_err=7.593e-03 mean_err=7.779e-05 ms=7.87 TF=4.36
+L=2048 max_err=7.716e-03 mean_err=7.806e-05 ms=7.71 TF=4.46
+L=4095 max_err=7.787e-03 mean_err=5.550e-05 ms=31.42 TF=4.37
+L=4096 max_err=7.726e-03 mean_err=5.532e-05 ms=30.84 TF=4.46
+L=8192 max_err=7.795e-03 mean_err=3.975e-05 ms=124.05 TF=4.43
+# KV_HEADS=1 (MLX_OMARCHY_SDPA_FLASH_KV=0), shared-memory softmax
+L=1023 max_err=7.812e-03 mean_err=1.072e-04 ms=3.12 TF=2.75
+L=2047 max_err=7.593e-03 mean_err=7.779e-05 ms=11.96 TF=2.87
+L=2048 max_err=7.716e-03 mean_err=7.806e-05 ms=11.96 TF=2.87
+L=4095 max_err=7.787e-03 mean_err=5.550e-05 ms=47.50 TF=2.89
+L=4096 max_err=7.726e-03 mean_err=5.532e-05 ms=47.72 TF=2.88
+L=8192 max_err=7.795e-03 mean_err=3.976e-05 ms=194.97 TF=2.82
+# KV_HEADS=1 (MLX_OMARCHY_SDPA_FLASH_KV=0), register softmax
+L=1023 max_err=7.812e-03 mean_err=1.072e-04 ms=2.30 TF=3.72
+L=2047 max_err=7.593e-03 mean_err=7.779e-05 ms=8.80 TF=3.90
+L=2048 max_err=7.716e-03 mean_err=7.806e-05 ms=8.57 TF=4.01
+L=4095 max_err=7.787e-03 mean_err=5.550e-05 ms=35.62 TF=3.86
+L=4096 max_err=7.726e-03 mean_err=5.532e-05 ms=34.59 TF=3.97
+L=8192 max_err=7.795e-03 mean_err=3.975e-05 ms=145.78 TF=3.77

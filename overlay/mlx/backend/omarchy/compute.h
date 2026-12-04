@@ -2036,6 +2036,15 @@ enum class ComputeKernel : uint16_t {
   Exl3SlcCold2d,
   Exl3SlcColdDown,
   Exl3SlcCombine,
+  // Register-resident softmax twins of the Q_CHUNK=8 causal flash kernels
+  // (-DREGSM=1): scores, max, sum and P stay in the cooperative-matrix
+  // registers and P feeds the PV product as an f32 A operand. Default on
+  // G16S (omarchy::sdpa_causal_flash_regsm_requested). Appended before
+  // Count so earlier ComputeKernel ids stay stable.
+  SdpaCausalFlashCoopmatBF16Qchunk8Rs,
+  SdpaCausalFlashCoopmatBF16Qchunk8Heads2Rs,
+  SdpaCausalFlashCoopmatBF16Qchunk8RsTail,
+  SdpaCausalFlashCoopmatBF16Qchunk8Heads2RsTail,
   Count,
 };
 
