@@ -106,9 +106,9 @@ bool profile_is(const char* name) {
 // per-op cases prove the outcome the table predicts.
 struct GateExpectations {
   bool coopmat_claim;
-  bool subgroup32_arithmetic; // qmm vec subgroup gate
-  bool bf16_gemv_gate;        // subgroup32 + SHUFFLE_RELATIVE
-  bool sdpa_native_gate;      // (coopmat or G16S / G15S one-pass)+32+wg>=1024+smem+ops
+  bool subgroup32_arithmetic; // qmm vec subgroup gate (32||wide||pin32>=256)
+  bool bf16_gemv_gate;        // subgroup32||pin32>=32 + SHUFFLE_RELATIVE
+  bool sdpa_native_gate;      // (coopmat or G16S / G15S one-pass)+32||pin32>=1024+wg+smem+ops
 };
 
 GateExpectations expectations(uint32_t sdpa_keys = 64u) {
@@ -119,15 +119,18 @@ GateExpectations expectations(uint32_t sdpa_keys = 64u) {
   GateExpectations e;
   e.coopmat_claim = c.cooperative_matrix_f32_8 && c.subgroup_size == 32u;
   e.subgroup32_arithmetic =
-      c.subgroup_size == 32u &&
+      (c.subgroup_size == 32u || c.subgroup_size_32_wide_admitted ||
+       c.subgroup_size_32_admitted_max_wg >= 256u) &&
       (c.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
   e.bf16_gemv_gate =
-      c.subgroup_size == 32u &&
+      (c.subgroup_size == 32u ||
+       c.subgroup_size_32_admitted_max_wg >= 32u) &&
       (c.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) != 0;
   e.sdpa_native_gate = (c.cooperative_matrix_f32_8 ||
                         omarchy::sdpa_decode_f16_without_coopmat_part(
                             c.device_name, sdpa_keys)) &&
-      c.subgroup_size == 32u &&
+      (c.subgroup_size == 32u ||
+       c.subgroup_size_32_admitted_max_wg >= 1024u) &&
       c.max_compute_work_group_invocations >= 1024u &&
       c.max_compute_work_group_size[0] >= 1024u &&
       c.max_compute_shared_memory_size >= (32u * 32u + 2u * 128u + 128u * 32u) *
@@ -293,7 +296,8 @@ bool sdpa_native_backed(uint32_t keys) {
   const auto& c = hw();
   return (c.cooperative_matrix_f32_8 ||
           omarchy::sdpa_decode_f16_without_coopmat_part(c.device_name, keys)) &&
-      c.subgroup_size == 32u &&
+      (c.subgroup_size == 32u ||
+       c.subgroup_size_32_admitted_max_wg >= 1024u) &&
       c.max_compute_work_group_invocations >= 1024u &&
       c.max_compute_work_group_size[0] >= 1024u &&
       c.max_compute_shared_memory_size >= (32u * 32u + 2u * 128u + 128u * 32u) *
@@ -552,10 +556,12 @@ TEST_CASE("q4 g64 decode gemv matches the f64 host reference") {
   // below is the production proof; otherwise the fallback must hold
   // the documented GEMV envelope (test_matmul_family derives it).
   std::string gemv_error = evaluation_error(out);
-  if (e.subgroup32_arithmetic &&
-      !(hw().subgroup_size == 32u &&
-          (hw().subgroup_operations &
-              VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0)) {
+  const auto& h = hw();
+  const bool gate_backed =
+      (h.subgroup_size == 32u || h.subgroup_size_32_wide_admitted ||
+       h.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (h.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  if (e.subgroup32_arithmetic && !gate_backed) {
     std::cout << "[capsim q4-gemv] profile=" << g_profile
               << " subgroup_gate=1 -> named refusal (physical subgroup"
               << " size " << hw().subgroup_size << ")\n";
@@ -748,6 +754,13 @@ TEST_CASE("dense bf16 decode gemv matches the f64 bound") {
     return;
   }
   Stream stream = gpu_stream();
+  const auto& c = caps();
+  if (!c.shader_int16 || !c.storage_buffer_16bit_access) {
+    // the operands are cast to bf16 on the GPU stream
+    std::cout << "[capsim bf16-gemv] profile=" << g_profile
+              << " no 16-bit storage, composed route only\n";
+    return;
+  }
   const auto e = expectations();
 
   // Operands pre-quantized to the bf16 grid; the f64 reference sums
@@ -814,7 +827,9 @@ TEST_CASE("dense bf16 decode gemv matches the f64 bound") {
   // silently producing wrong numbers (that silent trap is exactly what
   // the simulation exists to keep impossible). On real 32-lane
   // hardware the bound check below is the production proof.
-  bool hw_backs = hw().subgroup_size == 32u &&
+  bool hw_backs =
+      (hw().subgroup_size == 32u ||
+       hw().subgroup_size_32_admitted_max_wg >= 32u) &&
       (hw().subgroup_operations &
           VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) != 0;
   if (!hw_backs) {
@@ -908,10 +923,14 @@ TEST_CASE("cmat16 dense matmul routes per the profile") {
       omarchy::matmul_direct_coopmat_shape_c16(omarchy::CoopmatType::BFloat16);
   const bool over_8x8x8 = !c.cooperative_matrix_f32_8 ||
       omarchy::matmul_direct_c16_nax_default_part(c.device_name);
-  const bool f16_claim = over_8x8x8 &&
+  // direct16_legal also needs the 32-lane workgroup axis the 128-lane
+  // C16 build assumes: native 32 or an admitted pin32 at wg >= 128.
+  const bool c16_subgroup = c.subgroup_size == 32u ||
+      c.subgroup_size_32_admitted_max_wg >= 128u;
+  const bool f16_claim = over_8x8x8 && c16_subgroup &&
       omarchy::cooperative_matrix_advertises(
           c.cooperative_matrix_shapes, f16_shape);
-  const bool bf16_claim = over_8x8x8 &&
+  const bool bf16_claim = over_8x8x8 && c16_subgroup &&
       c.cooperative_matrix_bf16 &&
       omarchy::cooperative_matrix_advertises(
           c.cooperative_matrix_shapes, bf16_shape);
@@ -1052,8 +1071,14 @@ TEST_CASE("bf16 q4 g64 prefill routes per the profile") {
   if (!compute_available()) {
     return;
   }
-  Stream stream = gpu_stream();
   const auto& c = caps();
+  if (!c.shader_int16 || !c.storage_buffer_16bit_access) {
+    // no-16bit-storage: no bf16 tensor can be built or dispatched.
+    std::cout << "[capsim bf16-q4-prefill] profile=" << g_profile
+              << " drops the 16-bit path; not runnable\n";
+    return;
+  }
+  Stream stream = gpu_stream();
   const bool coopmat_reachable = c.cooperative_matrix_f32_8 &&
       c.subgroup_size == 32u &&
       (32u * 16u + 16u * 32u) * sizeof(float) <=
@@ -1425,6 +1450,12 @@ TEST_CASE("bf16 decode sdpa arm routes per the workgroup and shared-memory gate"
   }
   Stream stream = gpu_stream();
   const auto& c = caps();
+  if (!c.shader_int16 || !c.storage_buffer_16bit_access) {
+    // the legs cast f32 activations to bf16 on the GPU stream
+    std::cout << "[capsim bf16-sdpa] profile=" << g_profile
+              << " no 16-bit storage, composed route only\n";
+    return;
+  }
   if (expectations().coopmat_claim && !coopmat_backed()) {
     // The composition this case compares against runs its score matmuls on
     // the cooperative matrix the profile claims; without it in the runtime
@@ -1623,6 +1654,12 @@ TEST_CASE("split-p2 dynamic fold matches the composed route per profile") {
   }
   Stream stream = gpu_stream();
   const auto& c = caps();
+  if (!c.shader_int16 || !c.storage_buffer_16bit_access) {
+    // the legs cast f32 activations to bf16 on the GPU stream
+    std::cout << "[capsim split-p2] profile=" << g_profile
+              << " no 16-bit storage, composed route only\n";
+    return;
+  }
   const bool split_ready = c.subgroup_size >= 16u &&
       (c.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0 &&
       c.max_compute_work_group_size[0] >= 128u;
@@ -1638,6 +1675,13 @@ TEST_CASE("split-p2 dynamic fold matches the composed route per profile") {
       {"ctx512", 512, false},
       {"ctx2048", 2048, true},
   };
+  // The split kernels run one 32-lane subgroup per 128-lane workgroup
+  // (kernel_subgroup32_workgroup), so a runtime device reporting a
+  // different subgroup_size reaches them only through a legal
+  // requiredSubgroupSize = 32 pin. On profiles whose selection never
+  // engages the split arm the forced leg silently composes instead.
+  const bool hw_split_backed = hw().subgroup_size == 32u ||
+      hw().subgroup_size_32_admitted_max_wg >= 128u;
   for (const auto& leg : legs) {
     INFO("leg=", leg.label, " profile=", g_profile);
     array q = astype(
@@ -1654,7 +1698,7 @@ TEST_CASE("split-p2 dynamic fold matches the composed route per profile") {
         bfloat16, stream);
     eval({q, k, v});
     omarchy::get_command_encoder(stream).synchronize();
-    auto attend = [&](const char* split) {
+    auto attend = [&](const char* split, std::string* error) {
       // The split="0" side is meant to read the composed route, but an
       // unset online pin lets the single-dispatch online arm preempt it
       // on every part whose sdpa_online_max_keys covers the leg (G13G
@@ -1665,15 +1709,30 @@ TEST_CASE("split-p2 dynamic fold matches the composed route per profile") {
       array out = fast::scaled_dot_product_attention(
           q, k, v, 1.0f / std::sqrt(float(width)), leg.causal ? "causal" : "",
           {}, std::nullopt, false, stream);
-      std::string error = evaluation_error(out);
-      REQUIRE_MESSAGE(error.empty(), error);
+      *error = evaluation_error(out);
       omarchy::get_command_encoder(stream).synchronize();
       unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
       unsetenv("MLX_OMARCHY_SDPA_ONLINE");
       return out;
     };
-    array split_out = attend("1");
-    array composed_out = attend("0");
+    std::string split_error;
+    array split_out = attend("1", &split_error);
+    if (!split_error.empty()) {
+      // The only legal refusal is the unpinable subgroupSize = 32 in a
+      // 128-lane workgroup on a runtime device that cannot back it; a
+      // refusal on backing hardware, or any other error, is a bug.
+      REQUIRE_MESSAGE(
+          split_error.find("subgroupSize = 32") != std::string::npos,
+          split_error);
+      REQUIRE_MESSAGE(!hw_split_backed, split_error);
+      std::cout << "[capsim split-p2] profile=" << g_profile
+                << " leg=" << leg.label << " split pin unbacked (hw"
+                << " subgroup_size " << hw().subgroup_size << ")\n";
+      continue;
+    }
+    std::string composed_error;
+    array composed_out = attend("0", &composed_error);
+    REQUIRE_MESSAGE(composed_error.empty(), composed_error);
     auto a = readback_f32(stream, split_out);
     auto b = readback_f32(stream, composed_out);
     REQUIRE_EQ(a.size(), b.size());
@@ -1706,6 +1765,14 @@ TEST_CASE("w8a8 int8 routes follow the shared-memory gate") {
     return;
   }
   Stream stream = gpu_stream();
+  if (expectations().coopmat_claim && !coopmat_backed()) {
+    // the dense arm dispatches a cooperative-matrix pipeline the runtime
+    // hardware lacks; it refuses by contract before any smem gate reads
+    std::cout << "[capsim w8a8] profile=" << g_profile
+              << " claims a cooperative matrix the hardware lacks; the"
+              << " dense arm refuses by contract\n";
+    return;
+  }
   const uint32_t smem = caps().max_compute_shared_memory_size;
   auto last_kernel = [] {
     return omarchy::trace::counters().last_dispatched_kernel.load();
@@ -1779,10 +1846,20 @@ TEST_CASE("apple norm selection follows the subgroup gate") {
   }
   Stream stream = gpu_stream();
   const auto& c = caps();
+  if (!c.shader_int16 || !c.storage_buffer_16bit_access) {
+    // the norm weight and activations are cast to bf16 on the GPU stream
+    std::cout << "[capsim apple-norm] profile=" << g_profile
+              << " no 16-bit storage, composed route only\n";
+    return;
+  }
   const auto& h = hw();
-  const bool claimed_ready = c.subgroup_size == 32u &&
+  const bool claimed_ready =
+      (c.subgroup_size == 32u || c.subgroup_size_32_wide_admitted ||
+       c.subgroup_size_32_admitted_max_wg >= 256u) &&
       (c.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
-  const bool hw_ready = h.subgroup_size == 32u &&
+  const bool hw_ready =
+      (h.subgroup_size == 32u || h.subgroup_size_32_wide_admitted ||
+       h.subgroup_size_32_admitted_max_wg >= 256u) &&
       (h.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
 
   auto lattice = [](size_t count, uint32_t seed) {
@@ -2705,11 +2782,32 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
   }
   Stream stream = gpu_stream();
   const auto& c = caps();
+  if (!c.shader_int16 || !c.storage_buffer_16bit_access) {
+    // down_w is bf16: the fused kernels and the dtype cast need 16-bit
+    // storage
+    std::cout << "[capsim mg-predown] profile=" << g_profile
+              << " no 16-bit storage, composed route only\n";
+    return;
+  }
+  if (c.max_compute_work_group_invocations < 256u ||
+      c.max_compute_work_group_size[0] < 256u ||
+      c.max_compute_shared_memory_size < 2048u) {
+    // use_fallback composes the op below these floors; no custom kernel
+    // stamps.
+    std::cout << "[capsim mg-predown] profile=" << g_profile
+              << " fused kernels unbacked, composed route\n";
+    return;
+  }
   const bool tile_ok = c.max_compute_shared_memory_size >= 18944u;
   const bool token_ok = c.max_compute_shared_memory_size >= 18432u;
   const bool pair_ok = c.max_compute_shared_memory_size >= 20496u;
   const bool fast_part =
       omarchy::inkling_mg_predown_fast_part(c.device_name);
+  // Wave 8B: the N=2..8 batch build preempts the row default under an
+  // unset selector on every part that is not the measured-fast G13G
+  // (the dispatch's batch_ok: N in [2,8] and (sel=="batch" or unset &&
+  // !fast_part)). Every unset-selector cell below uses N=8.
+  const bool batch_picks = !fast_part;
   const int64_t row_id = static_cast<int64_t>(
       omarchy::ComputeKernel::InklingMessageGatePreDownBF16);
   const int64_t tok_id = static_cast<int64_t>(
@@ -2718,6 +2816,8 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
       omarchy::ComputeKernel::InklingMessageGatePreDownTileBF16);
   const int64_t pair_id = static_cast<int64_t>(
       omarchy::ComputeKernel::InklingMessageGatePreDownPairBF16);
+  const int64_t batch_id = static_cast<int64_t>(
+      omarchy::ComputeKernel::InklingMessageGatePreDownBatchBF16);
 
   auto run = [&](const char* sel,
                  const array& h,
@@ -2748,16 +2848,20 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
   omarchy::get_command_encoder(stream).synchronize();
   CHECK_EQ(
       run(nullptr, h, m, w),
-      pair_ok && fast_part ? pair_id
-                           : (token_ok && fast_part ? tok_id : row_id));
+      batch_picks ? batch_id
+                  : (pair_ok && fast_part ? pair_id
+                                          : (token_ok && fast_part ? tok_id
+                                                                  : row_id)));
   CHECK_EQ(run("pair", h, m, w), pair_ok ? pair_id : row_id);
   CHECK_EQ(run("token", h, m, w), token_ok ? tok_id : row_id);
   CHECK_EQ(run("tile", h, m, w), tile_ok ? tile_id : row_id);
+  CHECK_EQ(run("batch", h, m, w), batch_id);
   CHECK_EQ(run("row", h, m, w), row_id);
   CHECK_EQ(run("bogus", h, m, w), row_id);
 
   // D=4096 drops pair regardless of the shared-memory budget; unset then
-  // picks token when its floor is met, else row.
+  // picks token when its floor is met, else row (batch still preempts
+  // both on non-fast parts).
   array h4 = random::normal(Shape{8, 4096}, float32, std::nullopt, stream);
   array m4 = random::normal(Shape{8, 4096}, float32, std::nullopt, stream);
   array w4 = astype(
@@ -2767,21 +2871,26 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
   omarchy::get_command_encoder(stream).synchronize();
   CHECK_EQ(
       run(nullptr, h4, m4, w4),
-      token_ok && fast_part ? tok_id : row_id);
+      batch_picks ? batch_id : (token_ok && fast_part ? tok_id : row_id));
   CHECK_EQ(run("pair", h4, m4, w4), row_id);
 
-  // R=128 drops every fast variant: the row kernel stands regardless.
+  // R=128 drops every fast variant: the row kernel stands on the
+  // measured-fast part, and the batch arm still preempts elsewhere
+  // (batch_ok has no R bound).
   array w128 = astype(
       random::normal(Shape{128, 2 * 2304}, float32, std::nullopt, stream),
       bfloat16, stream);
   eval(w128);
   omarchy::get_command_encoder(stream).synchronize();
-  CHECK_EQ(run(nullptr, h, m, w128), row_id);
+  CHECK_EQ(run(nullptr, h, m, w128), batch_picks ? batch_id : row_id);
 
   std::cout << "[capsim mg-predown] profile=" << g_profile
             << " smem=" << c.max_compute_shared_memory_size << " -> "
-            << (pair_ok && fast_part ? "pair"
-                                      : (token_ok && fast_part ? "token" : "row"))
+            << (batch_picks ? "batch"
+                            : (pair_ok && fast_part ? "pair"
+                                                    : (token_ok && fast_part
+                                                           ? "token"
+                                                           : "row")))
             << "\n";
 }
 
