@@ -644,7 +644,6 @@
 #include "quantize_f32.h"
 #include "quantize_f16.h"
 #include "dequant_bf16.h"
-#include "dequant_q4_bf16_v.h"
 #include "quantize_bf16.h"
 #include "gather_dequant_f32.h"
 #include "gather_dequant_f16.h"
@@ -1034,6 +1033,7 @@
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s16w2_up_fast_3m.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s32w2_up_fast_3m.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r4s8w2_up_fast_3m.h"
+#include "qwen4_router_scores_f32.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s31w2_up_fast_3m.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s31w2_fast_d4096_t512.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s15w2_up_fast_4m.h"
@@ -1063,7 +1063,6 @@
 #include "matmul_direct_bf16_tt.h"
 #include "matmul_direct_bf16_tn_ws8.h"
 #include "matmul_direct_bf16_nt_k4s8.h"
-#include "matmul_direct_bf16_nn_k6s8.h"
 #include "qmm_direct_q4_bf16.h"
 #include "matmul_direct_bf16_c16_nn.h"
 #include "matmul_direct_bf16_c16_nt.h"
@@ -1611,8 +1610,6 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {quantize_bf16, quantize_bf16_size};
     case ComputeKernel::DequantBF16:
       return {dequant_bf16, dequant_bf16_size};
-    case ComputeKernel::DequantQ4BF16V:
-      return {dequant_q4_bf16_v, dequant_q4_bf16_v_size};
     case ComputeKernel::GatherDequantF32:
       return {gather_dequant_f32, gather_dequant_f32_size};
     case ComputeKernel::GatherDequantF16:
@@ -2695,8 +2692,6 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {matmul_direct_bf16_tn_ws8, matmul_direct_bf16_tn_ws8_size};
     case ComputeKernel::MatmulDirectBF16NtK4S8:
       return {matmul_direct_bf16_nt_k4s8, matmul_direct_bf16_nt_k4s8_size};
-    case ComputeKernel::MatmulDirectBF16NnK6S8:
-      return {matmul_direct_bf16_nn_k6s8, matmul_direct_bf16_nn_k6s8_size};
     case ComputeKernel::QmmDirectQ4BF16:
       return {qmm_direct_q4_bf16, qmm_direct_q4_bf16_size};
     case ComputeKernel::MatmulDirectBF16C16Nn:
@@ -2838,7 +2833,6 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::MatmulDirectBF16Tt:
     case ComputeKernel::MatmulDirectBF16TnWS8:
     case ComputeKernel::MatmulDirectBF16NtK4S8:
-    case ComputeKernel::MatmulDirectBF16NnK6S8:
     case ComputeKernel::QmmDirectQ4BF16:
     case ComputeKernel::MatmulDirectBF16C16Nn:
     case ComputeKernel::MatmulDirectBF16C16Nt:
@@ -3696,6 +3690,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_multi_subgroup_bf16_r4s8w2_up_fast_3m,
           qmm_vec_q4_multi_subgroup_bf16_r4s8w2_up_fast_3m_size};
+    case ComputeKernel::Qwen4RouterScoresF32:
+      return {qwen4_router_scores_f32, qwen4_router_scores_f32_size};
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M:
       return {
           qmm_vec_q4_multi_subgroup_bf16_r2s31w2_up_fast_3m,
@@ -3969,6 +3965,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSplitQ8MsP1R4BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd128:
     case ComputeKernel::GatherQmmExpertGroup4:
+    // 128-lane workgroups (four 32-lane subgroups, four experts per WG).
+    case ComputeKernel::Qwen4RouterScoresF32:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and

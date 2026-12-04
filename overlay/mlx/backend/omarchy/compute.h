@@ -2049,8 +2049,9 @@ enum class ComputeKernel : uint16_t {
   // plain Multi GEMV (four rows per 32-lane slot).
   QmmVecQ4MultiSubgroupBF16R4S8W2UpfrontFast3M,
   QmmDirectQ4BF16,
-  DequantQ4BF16V,
-  MatmulDirectBF16NnK6S8,
+  // Fused Qwen4 MoE router scores (F32 x/W, raw logits, one dispatch per
+  // 4 experts). Appended before Count so earlier ids stay stable.
+  Qwen4RouterScoresF32,
   Count,
 };
 

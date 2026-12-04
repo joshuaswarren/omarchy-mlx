@@ -995,6 +995,50 @@ void dispatch_matmul(
 
   std::array<omarchy::ComputeBinding, 4> bindings{
       binding(bound_a), binding(bound_b), binding(bound_c), binding(out)};
+  // Qwen4 MoE router scores (R28 A2-1): the decode-shape float32 router
+  // GEMV (m == 1, few outputs, M1 Max/M2 Max census: 0.35 ms per dispatch
+  // x 40 tokens on the 35B hybrid) runs the four-expert-per-workgroup
+  // subgroup kernel (qwen4_router_scores_f32.comp) instead of the F32
+  // Matmul. Raw logits; the graph's argpartition/softmax follow unchanged.
+  // The accumulation order differs from the Matmul kernel's (lane-chunked
+  // FMAs + subgroup combine) - shipped under the routed-expert numerics
+  // gate. MLX_OMARCHY_ROUTER_SCORES=0 disables.
+  if (out.dtype() == float32 && m == 1 && n <= 256u && k >= 256u &&
+      (k % 32u) == 0u && params.lhs_offset == 0u &&
+      params.rhs_offset == 0u && params.output_offset == 0u) {
+    static const int router_env = [] {
+      const char* e = omarchy::env_str("MLX_OMARCHY_ROUTER_SCORES");
+      return e == nullptr ? 1 : (std::strcmp(e, "0") != 0);
+    }();
+    const auto& rcaps = encoder.device().capabilities();
+    const auto& rhw = encoder.device().hardware_capabilities();
+    const bool sg_ok = (rhw.subgroup_size == 32u ||
+                        rhw.subgroup_size_32_admitted_max_wg >= 128u) &&
+        (rhw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+        rcaps.storage_buffer_16bit_access;
+    if (router_env != 0 && sg_ok) {
+      std::array<omarchy::ComputeBinding, 3> router_bindings{
+          binding(bound_a), binding(bound_b), binding(out)};
+      omarchy::ComputeParams rp;
+      rp.count = checked_u32(n, name, out);
+      rp.lhs_size = checked_u32(a.size(), name, out);
+      rp.rhs_size = checked_u32(b.size(), name, out);
+      rp.output_size = checked_u32(out.size(), name, out);
+      rp.lhs_offset = params.lhs_offset;
+      rp.rhs_offset = params.rhs_offset;
+      rp.output_offset = params.output_offset;
+      rp.matrix_m = checked_u32(n, name, out);
+      rp.matrix_n = checked_u32(k, name, out);
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::Qwen4RouterScoresF32,
+          router_bindings,
+          rp,
+          checked_u32((n + 3u) / 4u, name, out),
+          1u,
+          1u);
+      return;
+    }
+  }
   auto kernel = out.dtype() == complex64
       ? omarchy::ComputeKernel::MatmulComplex64
       : select_float_kernel(
@@ -4041,27 +4085,6 @@ void dispatch_affine_dequantize(
   params.matrix_k = checked_u32(groups_per_row, tag, out);
   std::array<omarchy::ComputeBinding, 4> bindings{
       binding(w), binding(scales), binding(biases), binding(out)};
-  // Vectorized 4-bit/group-64 bf16 twin (MLX_OMARCHY_DEQUANT_VEC, read
-  // live; unset or any value but 0 selects it): one uvec4 of codes in,
-  // four uvec4 of bf16 out, bit-identical to the scalar kernel. Needs
-  // rows of whole uvec4 and uvec4-aligned weight and output offsets.
-  // G16S, Qwen3-8B layer weights: 4.15 -> 3.11 ms per layer
-  // (receipts/2026-12-04-m4-pro-q4-dequant-vec).
-  if (bits == 4 && group_size == 64 && out.dtype() == bfloat16 &&
-      scales.dtype() == bfloat16 && biases.dtype() == bfloat16 &&
-      words_per_row % 4 == 0 && params.lhs_offset % 4 == 0 &&
-      params.output_offset % 8 == 0 &&
-      [] {
-        const char* env = omarchy::env_str("MLX_OMARCHY_DEQUANT_VEC");
-        return env == nullptr || std::strcmp(env, "0") != 0;
-      }()) {
-    omarchy::ComputeParams vp = params;
-    vp.count = checked_u32(w.size() / 4u, tag, out);
-    vp.matrix_n = checked_u32(words_per_row / 4u, tag, out);
-    encoder.dispatch_compute(omarchy::ComputeKernel::DequantQ4BF16V, bindings,
-        vp, omarchy::compute_dispatch_group_count(vp.count));
-    return;
-  }
   auto kernel = select_float_kernel(
       out.dtype(),
       omarchy::ComputeKernel::DequantF32,
