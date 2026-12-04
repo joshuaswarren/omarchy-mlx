@@ -453,6 +453,9 @@
 #include "sdpa_decode_online_outgate_sg32_bf16_hd128.h"
 #include "sdpa_decode_online_outgate_sg32_bf16_hd256.h"
 #include "sdpa_decode_online_outgate_sg16_bf16_hd256.h"
+#include "indexer_score_bf16.h"
+#include "indexer_score_f32.h"
+#include "indexer_expand.h"
 #include "sdpa_decode_split_p2_outgate_hd128.h"
 #include "sdpa_decode_split_p2_outgate_hd256.h"
 #include "sdpa_decode_split_p2_outgate_hd256_bk32.h"
@@ -1811,6 +1814,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeIndexedSg32BF16Hd256:
       return {sdpa_decode_indexed_sg32_bf16_hd256,
               sdpa_decode_indexed_sg32_bf16_hd256_size};
+    case ComputeKernel::IndexerScoreBF16:
+      return {indexer_score_bf16, indexer_score_bf16_size};
+    case ComputeKernel::IndexerScoreF32:
+      return {indexer_score_f32, indexer_score_f32_size};
+    case ComputeKernel::IndexerExpand:
+      return {indexer_expand, indexer_expand_size};
     case ComputeKernel::SdpaDecodeOnlineSg16BF16Hd256:
       return {sdpa_decode_online_sg16_bf16_hd256,
               sdpa_decode_online_sg16_bf16_hd256_size};

@@ -22696,6 +22696,137 @@ void IndexedAttention::eval_gpu(
   outputs.at(0).copy_shared_buffer(result.at(0));
 }
 
+void IndexerScore::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  // q [B, H, S, D] f32 (possibly a transpose view), block_keys [B, nb, D]
+  // f32 or bf16 (the strided ::r cache slice). One thread per (b, s, n)
+  // writes scale * sum_h relu(q . k) or -inf past the causal block bound.
+  const array& q = inputs.at(0);
+  const array& bk = inputs.at(1);
+  array& out = outputs.at(0);
+  const auto& caps = encoder.device().capabilities();
+  const int B = q.shape(0);
+  const int H = q.shape(1);
+  const int S = q.shape(2);
+  const int D = q.shape(3);
+  const int nb = bk.shape(1);
+  const bool supported =
+      decode_path_override("MLX_OMARCHY_INDEXER_SCORE") != 0 &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      encoder.device().compute().binding_limit() >= 3u &&
+      q.dtype() == float32 &&
+      (bk.dtype() == float32 ||
+       (bk.dtype() == bfloat16 && caps.storage_buffer_16bit_access)) &&
+      q.strides()[3] == 1 && bk.strides()[2] == 1 &&
+      q.strides()[0] >= 0 && q.strides()[1] >= 0 && q.strides()[2] >= 0 &&
+      bk.strides()[0] >= 0 && bk.strides()[1] >= 0 &&
+      compress_ratio_ > 0 && offset_ >= 0;
+  if (supported) {
+    // Span from the view base to the last reachable element, so strided
+    // transpose/slice views cannot index past UINT32_MAX.
+    const size_t q_span = static_cast<size_t>(q.strides()[0]) * (B - 1) +
+        static_cast<size_t>(q.strides()[1]) * (H - 1) +
+        static_cast<size_t>(q.strides()[2]) * (S - 1) + D;
+    const size_t bk_span = static_cast<size_t>(bk.strides()[0]) * (B - 1) +
+        static_cast<size_t>(bk.strides()[1]) * (nb - 1) + D;
+    omarchy::ComputeParams ip;
+    ip.lhs_offset = checked_item_offset(q, q_span, tag, out);
+    ip.rhs_offset = checked_item_offset(bk, bk_span, tag, out);
+    ip.operation = checked_u32(offset_, tag, out);
+    ip.matrix_m = checked_u32(H, tag, out);
+    ip.matrix_n = checked_u32(nb, tag, out);
+    ip.matrix_k = checked_u32(D, tag, out);
+    ip.reduce_size = checked_u32(S, tag, out);
+    ip.dims = checked_u32(compress_ratio_, tag, out);
+    ip.alpha = scale_;
+    ip.shape[0] = checked_u32(q.strides()[0], tag, out);
+    ip.shape[1] = checked_u32(q.strides()[1], tag, out);
+    ip.shape[2] = checked_u32(q.strides()[2], tag, out);
+    ip.in_strides[0] = checked_u32(bk.strides()[0], tag, out);
+    ip.in_strides[1] = checked_u32(bk.strides()[1], tag, out);
+    out.set_data(allocate_omarchy(out.nbytes()));
+    ip.count = checked_u32(out.size(), tag, out);
+    ip.output_offset = checked_item_offset(out, out.size(), tag, out);
+    std::array<omarchy::ComputeBinding, 3> bindings{
+        binding(q), binding(bk), binding(out)};
+    encoder.dispatch_compute(
+        bk.dtype() == bfloat16 ? omarchy::ComputeKernel::IndexerScoreBF16
+                               : omarchy::ComputeKernel::IndexerScoreF32,
+        bindings,
+        ip,
+        omarchy::compute_dispatch_group_count(ip.count));
+    return;
+  }
+  auto result = fallback_(inputs);
+  settle(result);
+  encoder.synchronize("indexer_score_fallback");
+  outputs.at(0).copy_shared_buffer(result.at(0));
+}
+
+void IndexerExpand::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  // scores [B, S, nb] f32 (indexer_scores output), top [B, S, k] int32 or
+  // uint32 (argpartition column list). Outputs: tok [B, S, (k+1)*r] int32
+  // and valid [B, S, (k+1)*r] bool, four elements per thread so the bool
+  // array lands as whole-word writes.
+  const array& scores = inputs.at(0);
+  const array& top = inputs.at(1);
+  array& tok = outputs.at(0);
+  array& valid = outputs.at(1);
+  const auto& caps = encoder.device().capabilities();
+  const int B = scores.shape(0);
+  const int S = scores.shape(1);
+  const int nb = scores.shape(2);
+  const int k = top.shape(2);
+  const bool supported =
+      decode_path_override("MLX_OMARCHY_INDEXER_EXPAND") != 0 &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      encoder.device().compute().binding_limit() >= 4u &&
+      scores.dtype() == float32 &&
+      (top.dtype() == int32 || top.dtype() == uint32) &&
+      scores.flags().row_contiguous && top.flags().row_contiguous &&
+      compress_ratio_ > 0 && kv_len_ >= S && offset_ >= 0;
+  if (supported) {
+    omarchy::ComputeParams ip;
+    ip.lhs_offset = checked_item_offset(scores, scores.size(), tag, tok);
+    ip.rhs_offset = checked_item_offset(top, top.size(), tag, tok);
+    ip.operation = checked_u32(offset_, tag, tok);
+    ip.matrix_m = checked_u32(k, tag, tok);
+    ip.matrix_n = checked_u32(nb, tag, tok);
+    ip.matrix_k = checked_u32(S, tag, tok);
+    ip.flags = checked_u32(compress_ratio_, tag, tok);
+    ip.dims = checked_u32(kv_len_, tag, tok);
+    tok.set_data(allocate_omarchy(tok.nbytes()));
+    valid.set_data(allocate_omarchy(valid.nbytes()));
+    ip.count = checked_u32(tok.size(), tag, tok);
+    ip.output_offset = checked_item_offset(tok, tok.size(), tag, tok);
+    ip.aux_offset = checked_item_offset(valid, valid.size(), tag, valid);
+    std::array<omarchy::ComputeBinding, 4> bindings{
+        binding(scores), binding(top), binding(tok), binding(valid)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::IndexerExpand,
+        bindings,
+        ip,
+        omarchy::compute_dispatch_group_count((ip.count + 3u) / 4u));
+    return;
+  }
+  auto result = fallback_(inputs);
+  settle(result);
+  encoder.synchronize("indexer_expand_fallback");
+  outputs.at(0).copy_shared_buffer(result.at(0));
+  outputs.at(1).copy_shared_buffer(result.at(1));
+}
+
 void ScaledDotProductAttention::eval_gpu(
     const std::vector<array>& inputs,
     std::vector<array>& outputs) {

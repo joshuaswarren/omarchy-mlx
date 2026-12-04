@@ -1,0 +1,118 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Qwen4 QSA indexer pick expansion: turns a top-k block column list into
+// the token-index and visibility-mask pair attention consumes. Element
+// i of the [B, S, (k + 1) * r] outputs decodes as
+//   l   = i / ((k + 1) * r)          flat (b, s) row
+//   blk = (i % ((k + 1) * r)) / r    picked column, or k = own block
+//   j   = i % r                    position inside the block
+//   tok = min(col(blk) * r + j, kv_len - 1)
+//   ok  = col(blk) < k ? scores[l, col(blk)] > -inf : true
+//   msk = ok && col(blk) * r + j <= kv_len - S + s
+// where col(blk) is top[l, blk] for blk < k and n_complete(l) =
+// (offset + 1 + s) / r for the query's own partial block. Equivalent to
+// the composed concat + take_along_axis + arange arithmetic + repeat +
+// compare + clamp tail (~9 dispatches) in one.
+//
+// Bool output packs four bytes per word: thread t owns output elements
+// 4t..4t+3 and writes one word, so no byte-addressed store is needed and
+// the page-rounded tail word is always inside the allocation.
+//
+// Host guards (primitives.cpp IndexerExpand::eval_gpu): f32 scores
+// [B, S, nb], int32/uint32 top [B, S, k], both row-contiguous, kv_len
+// >= S, r >= 1.
+
+#version 460
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Scores {
+  float values[];
+} score_data;
+layout(set = 0, binding = 1, std430) readonly buffer Top {
+  int values[];
+} top_data;
+layout(set = 0, binding = 2, std430) writeonly buffer Tokens {
+  int values[];
+} token_data;
+layout(set = 0, binding = 3, std430) writeonly buffer Valid {
+  uint words[];
+} valid_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+#define NEG_INF uintBitsToFloat(0xff800000u)
+
+void main() {
+  uint t = gl_GlobalInvocationID.x;
+  if (t * 4u >= params.count) {
+    return;
+  }
+  uint k = params.matrix_m;
+  uint nb = params.matrix_n;
+  uint rows = params.matrix_k;
+  uint ratio = params.flags;
+  uint kv_len = params.dims;
+  uint offset = params.operation;
+  uint row_len = (k + 1u) * ratio;
+
+  int toks[4];
+  uint vword = 0u;
+  uint wrote = 0u;
+  for (uint j = 0u; j < 4u; ++j) {
+    uint i = t * 4u + j;
+    if (i >= params.count) {
+      break;
+    }
+    uint l = i / row_len;
+    uint rem = i - l * row_len;
+    uint blk = rem / ratio;
+    uint jj = rem - blk * ratio;
+    uint s = l % rows;
+
+    uint col;
+    bool ok;
+    if (blk < k) {
+      col = uint(top_data.values[params.rhs_offset + l * k + blk]);
+      ok = score_data.values[params.lhs_offset + l * nb + col] > NEG_INF;
+    } else {
+      col = (offset + 1u + s) / ratio;
+      ok = true;
+    }
+    uint raw = col * ratio + jj;
+    toks[j] = int(min(raw, kv_len - 1u));
+    if (ok && raw <= kv_len - rows + s) {
+      vword |= 1u << (j * 8u);
+    }
+    ++wrote;
+  }
+  for (uint j = 0u; j < wrote; ++j) {
+    token_data.values[params.output_offset + t * 4u + j] = toks[j];
+  }
+  if (wrote != 0u) {
+    valid_data.words[(params.aux_offset >> 2u) + t] = vword;
+  }
+}

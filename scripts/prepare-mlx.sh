@@ -327,6 +327,11 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # decode shader (sdpa_decode_indexed.comp).
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-indexed-attention.patch"
+# indexer_scores + indexer_expand: Qwen4 sparse-attention indexer block
+# scoring and top-k pick expansion; the omarchy backend runs
+# indexer_score.comp and indexer_expand.comp.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-indexer-select.patch"
 rm -rf "$SOURCE_DIR"
 mv "$STAGING_DIR" "$SOURCE_DIR"
 trap - EXIT
