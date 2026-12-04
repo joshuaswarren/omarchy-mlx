@@ -2036,6 +2036,9 @@ enum class ComputeKernel : uint16_t {
   Exl3SlcCold2d,
   Exl3SlcColdDown,
   Exl3SlcCombine,
+  // Wave 10B: 256-thread batch-4 W2 with once-per-pair nibble pre-unpack
+  // (the S4 B4 strategy) — the "4x nibble unpack" fix arm for L=4.
+  QmmVecQ4Batch4W2S8BF16,
   Count,
 };
 

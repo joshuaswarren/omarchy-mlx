@@ -896,6 +896,7 @@
 #include "qmm_vec_q4_batch2_w2_s8_bf16.h"
 #include "qmm_vec_q4_batch3_w2_s8_bf16.h"
 #include "qmm_vec_q4_batch4_w2_inline_s8_bf16.h"
+#include "qmm_vec_q4_batch4_w2_s8_bf16.h"
 #include "inkling_message_gate_pre_down_r2_vec4_sg32_bf16.h"
 #include "inkling_message_gate_pre_down_batch4_r2_vec4_sg32_bf16.h"
 #include "inkling_message_gate_post_r64_vec2_sg32_f32.h"
@@ -3278,6 +3279,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_batch4_w2_inline_s8_bf16,
           qmm_vec_q4_batch4_w2_inline_s8_bf16_size};
+    case ComputeKernel::QmmVecQ4Batch4W2S8BF16:
+      return {
+          qmm_vec_q4_batch4_w2_s8_bf16,
+          qmm_vec_q4_batch4_w2_s8_bf16_size};
     case ComputeKernel::InklingMessageGatePreDownR2Vec4Sg32BF16:
       return {
           inkling_message_gate_pre_down_r2_vec4_sg32_bf16,
@@ -4060,6 +4065,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4Batch2W2S8BF16:
     case ComputeKernel::QmmVecQ4Batch3W2S8BF16:
     case ComputeKernel::QmmVecQ4Batch4W2InlineS8BF16:
+    case ComputeKernel::QmmVecQ4Batch4W2S8BF16:
     case ComputeKernel::GatherQmmMxfp4W2R4S8BF16:
     case ComputeKernel::GatherQmmMxfp8W4R4S8BF16:
     case ComputeKernel::GatherQmmNvfp4W2Group4BF16:
