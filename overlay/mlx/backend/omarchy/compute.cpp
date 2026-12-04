@@ -1035,6 +1035,7 @@
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s16w2_up_fast_3m.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s32w2_up_fast_3m.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r4s8w2_up_fast_3m.h"
+#include "qwen4_router_scores_f32.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s31w2_up_fast_3m.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s31w2_fast_d4096_t512.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s15w2_up_fast_4m.h"
@@ -3699,6 +3700,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_multi_subgroup_bf16_r4s8w2_up_fast_3m,
           qmm_vec_q4_multi_subgroup_bf16_r4s8w2_up_fast_3m_size};
+    case ComputeKernel::Qwen4RouterScoresF32:
+      return {qwen4_router_scores_f32, qwen4_router_scores_f32_size};
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M:
       return {
           qmm_vec_q4_multi_subgroup_bf16_r2s31w2_up_fast_3m,
@@ -3972,6 +3975,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSplitQ8MsP1R4BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd128:
     case ComputeKernel::GatherQmmExpertGroup4:
+    // 128-lane workgroups (four 32-lane subgroups, four experts per WG).
+    case ComputeKernel::Qwen4RouterScoresF32:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and

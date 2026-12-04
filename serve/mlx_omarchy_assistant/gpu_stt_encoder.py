@@ -32,6 +32,13 @@ on jwm2 pins token equality on the production checkpoint.
 
 from __future__ import annotations
 
+# In "auto" mode the fast encoder is used only for mel inputs at or below
+# this many frames. The jwm2 A/B sweep (R42, head d6d1c3928) measured the
+# fast path faster through T=1500 (-9.0% at T=352 to -2.2% at T=1500) and
+# slower from T=2000 (+0.3%), so the gate sits a little above the last
+# winning point and well below the first losing one.
+AUTO_MAX_MEL_FRAMES = 1536
+
 
 def supports(model: object) -> bool:
     """True only for a rel_pos dw_striding Conformer we can rewrite exactly."""
