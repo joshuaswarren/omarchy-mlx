@@ -1864,8 +1864,8 @@ inline bool qmm_bf16w_rows_ok(size_t rows, size_t n, size_t k) {
 // the padded row count, or 0 to keep the shape. Unset: on for G16S;
 // 0 off; any other non-empty value on for every part.
 //   G16S, one Qwen3-8B layer's four projections (q/k/v/o, gate/up, down),
-//   milliseconds, plain against padded: 9 rows 4.74 against 3.02,
-//   24 rows 6.57 against 3.97, 48 rows 8.38 against 6.39, 80 rows 10.04
+//   milliseconds, plain against padded: 9 rows 4.61 against 2.97,
+//   24 rows 6.42 against 3.86, 48 rows 8.46 against 6.65, 80 rows 10.04
 //   against 8.80, 160 rows 17.28 against 14.45, 200 rows 20.05 against
 //   18.63; 256 rows and up gain nothing
 //   (receipts/2026-12-04-m4-pro-g16s-qmm-pad-rows). Pure.
