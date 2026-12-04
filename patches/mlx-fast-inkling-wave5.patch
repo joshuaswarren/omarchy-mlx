@@ -1,0 +1,82 @@
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -548,6 +548,7 @@
+     const array& static_w,
+     int num_heads,
+     float inv_scale,
++    const std::optional<array>& conv_mask = std::nullopt,
+     StreamOrDevice s = {});
+ 
+ MLX_API array inkling_rms_norm_cast(
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -3716,7 +3716,8 @@
+ 
+ std::vector<array> inkling_dyn_short_conv(
+     const array& state, const array& x, const array& dyn_w, const array& static_w,
+-    int num_heads, float inv_scale, StreamOrDevice s_) {
++    int num_heads, float inv_scale, const std::optional<array>& conv_mask,
++    StreamOrDevice s_) {
+   auto s = to_stream(s_);
+   auto fallback = [num_heads, inv_scale, s](std::vector<array> in) {
+     array st = in[0], xv = in[1], dw = in[2], sw = in[3];
+@@ -3725,7 +3726,11 @@
+     array dwf = reshape(astype(dw, float32, s), {B, L, H, 1, K}, s);
+     array swf = reshape(transpose(astype(sw, float32, s), s), {H, hd, K}, s);
+     array w = add(swf, dwf, s);
+-    array win = concatenate({st, xv}, 1, s);
++    array xw = xv;
++    if (in.size() > 4) {
++      xw = where(expand_dims(in[4], -1, s), xv, zeros_like(xv, s), s);
++    }
++    array win = concatenate({st, xw}, 1, s);
+     std::vector<array> lags;
+     for (int lag = 0; lag < K; ++lag) {
+       lags.push_back(slice(win, Shape{0, K - 1 - lag, 0}, Shape{B, K - 1 - lag + L, C}, s));
+@@ -3736,8 +3741,11 @@
+     array ns = slice(win, Shape{0, L, 0}, Shape{B, L + K - 1, C}, s);
+     return std::vector<array>{out, ns};
+   };
++  const bool mask_ok = !conv_mask ||
++      (conv_mask->ndim() == 2 && conv_mask->dtype() == bool_ &&
++       conv_mask->shape(0) == x.shape(0) && conv_mask->shape(1) == x.shape(1));
+   if (InklingDynShortConv::use_fallback(s) || state.ndim() != 3 || x.ndim() != 3 ||
+-      dyn_w.ndim() != 3 || static_w.ndim() != 2 ||
++      dyn_w.ndim() != 3 || static_w.ndim() != 2 || !mask_ok ||
+       x.shape(1) < 1 || x.shape(1) > 16 || dyn_w.shape(1) != x.shape(1) ||
+       state.shape(0) != x.shape(0) || dyn_w.shape(0) != x.shape(0) ||
+       state.shape(2) != x.shape(2) || static_w.shape(1) != x.shape(2) ||
+@@ -3747,12 +3755,20 @@
+       state.dtype() != bfloat16 || x.dtype() != bfloat16 ||
+       dyn_w.dtype() != bfloat16 ||
+       (static_w.dtype() != bfloat16 && static_w.dtype() != float32)) {
+-    return fallback({state, x, dyn_w, static_w});
++    std::vector<array> fin{state, x, dyn_w, static_w};
++    if (conv_mask) {
++      fin.push_back(*conv_mask);
++    }
++    return fallback(fin);
++  }
++  std::vector<array> in{state, x, dyn_w, static_w};
++  if (conv_mask) {
++    in.push_back(*conv_mask);
+   }
+   return array::make_arrays(
+       {x.shape(), state.shape()}, {bfloat16, bfloat16},
+       std::make_shared<InklingDynShortConv>(s, fallback, num_heads, inv_scale),
+-      {state, x, dyn_w, static_w});
++      std::move(in));
+ }
+ 
+ bool InklingRmsNormCast::is_equivalent(const Primitive& other) const {
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -1317,7 +1317,7 @@
+   m.def("inkling_rel_mask", &mlx::core::fast::inkling_rel_mask,
+         "pos_bias"_a, "query_pos"_a, "key_end"_a, "rot_idx"_a, "num_keys"_a, "sliding_window"_a, "is_rotating"_a, nb::kw_only(), "stream"_a = nb::none());
+   m.def("inkling_dyn_short_conv", &mlx::core::fast::inkling_dyn_short_conv,
+-        "state"_a, "x"_a, "dyn_w"_a, "static_w"_a, "num_heads"_a, "inv_scale"_a, nb::kw_only(), "stream"_a = nb::none());
++        "state"_a, "x"_a, "dyn_w"_a, "static_w"_a, "num_heads"_a, "inv_scale"_a, "conv_mask"_a.none() = nb::none(), nb::kw_only(), "stream"_a = nb::none());
+   m.def("inkling_rms_norm_cast", &mlx::core::fast::inkling_rms_norm_cast,
+         "x"_a, "weight"_a.none(), "eps"_a = 1e-6f, nb::kw_only(), "stream"_a = nb::none());
+   m.def("inkling_message_gate_post_norm", &mlx::core::fast::inkling_message_gate_post_norm,

@@ -293,6 +293,10 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # Track A Wave 4: fused RelLogits+RelMask (-48) and MessageGate pre-norm+down_proj (-96).
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-inkling-wave4.patch"
+# Track A Wave 5: optional [B, L] bool conv_mask input on
+# inkling_dyn_short_conv (verify/prefill DSC fusion).
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-inkling-wave5.patch"
 # Single-dispatch affine-q8 KV online decode SDPA with optional additive mask
 # and attention sinks (fast::QuantizedSdpaDecode, shaders/sdpa_decode_online_q8.comp).
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \

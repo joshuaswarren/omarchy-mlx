@@ -1930,8 +1930,7 @@ index 00000000..90fb754
 +        B, L, C = hidden_states.shape
 +        K, H = self.kernel_size, self.num_heads
 +        if (
-+            conv_mask is None
-+            and conv_state is not None
++            conv_state is not None
 +            and 1 <= L <= 16
 +            and conv_state.shape[1] == K - 1
 +            and hidden_states.dtype == mx.bfloat16
@@ -1948,6 +1947,7 @@ index 00000000..90fb754
 +                    self.static_weight,
 +                    H,
 +                    1.0 / math.sqrt(2 * K + 1),
++                    conv_mask=conv_mask,
 +                )
 +                if mtp_capture:
 +                    return out, (conv_state, hidden_states, new_state)
