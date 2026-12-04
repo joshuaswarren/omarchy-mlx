@@ -24,10 +24,13 @@ layout(set = 0, binding = 2) readonly buffer MetaBuf    { uint meta[]; };
 layout(set = 0, binding = 3) writeonly buffer WBatchBuf { uint w_batch[]; };
 layout(set = 0, binding = 4) readonly buffer TrellisBuf { uint trellis[]; };
 
-layout(push_constant) uniform Args {  // Exl3SlcArgs
-  uint k; uint n; uint steps; uint cap; uint topk; uint batch;
-  float gate_cap; float up_cap;
-  uint b_max_exp;  // host passes EXL3_SLC_MAX_B_EXP (6)
+// Push-constant ABI: the dispatch layer's fixed ComputeParams block.
+//   operation = k          matrix_m = steps      matrix_n = batch
+//   lhs_size   = n         matrix_k = b_max_exp (EXL3_SLC_MAX_B_EXP)
+layout(push_constant) uniform Params {
+  uint count; uint operation; uint lhs_size; uint rhs_size; uint reduce_size;
+  uint output_size; uint lhs_offset; uint rhs_offset; uint output_offset;
+  uint aux_size; uint aux_offset; uint matrix_m; uint matrix_n; uint matrix_k;
 } pc;
 
 // meta section chain, mirroring exl3_slc_plan.comp (the Metal's
@@ -61,15 +64,15 @@ void main() {
   const uint bi = gl_WorkGroupID.z;
   const uint sg = gl_LocalInvocationID.x / 32u;
   const uint lane = gl_LocalInvocationID.x % 32u;
-  if (bi >= meta[B_INFO + pc.batch * 4u + 0u]) return;
+  if (bi >= meta[B_INFO + pc.matrix_n * 4u + 0u]) return;
 
-  const uint d = meta[B_EXPS + pc.batch * pc.b_max_exp + bi] * EXP_STRIDE;
+  const uint d = meta[B_EXPS + pc.matrix_n * pc.matrix_k + bi] * EXP_STRIDE;
   if (desc[d + EXP_HALVES] != 8u) return;  // 8-half experts only tonight
 
   const uint ks4 = desc[d + EXP_KSTRIDE] >> 2u;  // tile k stride, uint words
   const uint ns4 = desc[d + EXP_NSTRIDE] >> 2u;
   const uint cb = desc[d + EXP_CODEBOOK] << 16u;
-  const uint k_slice = pc.steps * 16u;
+  const uint k_slice = pc.matrix_m * 16u;
 
   const uint hx = (lane & 3u) * 4u;  // frag_home: 8 rows x 4 half4 cols
   const uint hy = lane >> 2u;
@@ -80,11 +83,11 @@ void main() {
   const uint s2 = (s + 2u) & 31u;
   const uint sr = ((lane & 8u) != 0u) ? 0u : 8u;
 
-  const uint base = desc[d + EXP_TRELLIS] + sl * pc.steps * ks4 + (nt * 8u + sg) * ns4;
-  const uint dst_half = ((bi * (pc.n / 128u) + nt) * 128u + sg * 16u + hy) * pc.k
+  const uint base = desc[d + EXP_TRELLIS] + sl * pc.matrix_m * ks4 + (nt * 8u + sg) * ns4;
+  const uint dst_half = ((bi * (pc.lhs_size / 128u) + nt) * 128u + sg * 16u + hy) * pc.operation
                         + sl * k_slice + hx;
 
-  for (uint k = 0u; k < pc.steps; ++k) {
+  for (uint k = 0u; k < pc.matrix_m; ++k) {
     // pref1: the three stream words the FAST=8 machine reads.
     const uint t0 = base + k * ks4;
     const uint a0 = trellis[t0 + s];
@@ -106,7 +109,7 @@ void main() {
     // half4 stores: w[0..3] at dst + k*16, w[4..7] 8 rows down; each half4
     // is two uints (raw u16 halves, little-endian pair).
     const uint u0 = (dst_half + k * 16u) >> 1u;
-    const uint u1 = (dst_half + 8u * pc.k + k * 16u) >> 1u;
+    const uint u1 = (dst_half + 8u * pc.operation + k * 16u) >> 1u;
     w_batch[u0]     = w0 | (w1 << 16u);
     w_batch[u0 + 1u] = w2 | (w3 << 16u);
     w_batch[u1]     = w4 | (w5 << 16u);

@@ -39,14 +39,14 @@ layout(set = 0, binding = 6, std430) readonly buffer DescDBuf  { uint desc_d[]; 
 layout(set = 0, binding = 7, std430) buffer RgBatchBuf  { uint16_t rg_batch[]; };
 layout(set = 0, binding = 8, std430) buffer DxBatchBuf  { uint16_t dx_batch[]; };
 layout(set = 0, binding = 9, std430) buffer DownBfBuf   { uint16_t down_bf[]; };
+// the SwiGLU caps ride a tiny bound buffer (the push ABI has no float slots):
+// caps[0] = floatBitsToUint(gate_cap), caps[1] = floatBitsToUint(up_cap)
+layout(set = 0, binding = 10, std430) readonly buffer CapsBuf { uint caps[]; };
 
-layout(push_constant) uniform Args {  // Exl3SlcArgs + port extras
-  uint k; uint n; uint steps; uint cap; uint topk; uint batch;
-  float gate_cap; float up_cap;
-  uint mode;        // 0 gate, 1 up+swiglu, 2 down
-  uint b_max_exp;   // 6
-  uint b_max_work;  // 160
-  uint exp_stride;  // 18
+layout(push_constant) uniform Params {
+  uint count; uint operation; uint lhs_size; uint rhs_size; uint reduce_size;
+  uint output_size; uint lhs_offset; uint rhs_offset; uint output_offset;
+  uint aux_size; uint aux_offset; uint matrix_m; uint matrix_n; uint matrix_k;
 } pc;
 
 const uint IND_GATH    = 0u;
@@ -120,18 +120,18 @@ void main() {
   const uint lane = t % 32u;
   const uint tgx = gl_WorkGroupID.x;  // n-tile: n0 = tgx * 128
   const uint tgy = gl_WorkGroupID.y;  // B_WORK row
-  const uint mode = pc.mode;
+  const uint mode = pc.aux_size;
   const bool is_dn = (mode == 2u);
 
-  if (tgy >= meta[B_INFO + pc.batch * 4u + 2u]) return;
-  const uint entry = meta[B_WORK + pc.batch * pc.b_max_work + tgy];
+  if (tgy >= meta[B_INFO + pc.output_offset * 4u + 2u]) return;
+  const uint entry = meta[B_WORK + pc.output_offset * pc.matrix_m + tgy];
   const uint bi = entry & 0xFFu;
   const uint expert = (entry >> 8) & 0xFFu;
   const uint g0 = (entry >> 16) * 64u;
   const uint count = counts[expert];
   if (g0 >= count) return;
   const uint rem = min(64u, count - g0);
-  const uint boff = meta[B_EOFF + pc.batch * pc.b_max_exp + bi];
+  const uint boff = meta[B_EOFF + pc.output_offset * pc.aux_offset + bi];
   const uint goff = g_eoff[expert];
   const uint n0 = tgx * 128u;
 
@@ -190,7 +190,7 @@ void main() {
   barrier();
 
   // Epilogue: scales/bias hoist for this tile's 128 columns.
-  const uint d = expert * pc.exp_stride;
+  const uint d = expert * pc.matrix_n;
   const uint sv_base = desc[d + EXP_SV];
   const uint signs = desc[d + EXP_SV_SIGNS];
   const uint hb = desc[d + EXP_HAS_BIAS];
@@ -201,7 +201,7 @@ void main() {
     sv_v[j] = scale_at(sv_base, c, signs);
     if (hb != 0u) bias_v[j] = f16(uint(desc[bias_base + c]));
     if (mode == 1u) {
-      const uint dd = expert * pc.exp_stride;
+      const uint dd = expert * pc.matrix_n;
       sd_v[j] = scale_at(desc_d[dd + 2u], c, desc_d[dd + 14u]);  // su, su_signs
     }
   }
@@ -221,7 +221,7 @@ void main() {
         term[j] = (hb == 0u) ? (v[j] * 0.08838834764831845) * sv_v[j]
                              : term_hoist(v[j], sv_v[j], bias_v[j], hb);
       for (uint j = 0u; j < 4u; ++j)
-        act[j] = bf16_rne(epi_swiglu(gate[j], term[j], pc.gate_cap, pc.up_cap));
+        act[j] = bf16_rne(epi_swiglu(gate[j], term[j], unpackHalf2x16(caps[0] << 16).x * 0.0 + uintBitsToFloat(caps[0]), uintBitsToFloat(caps[1])));
       vec4 rv;
       rv[0] = unpackHalf2x16(act[0] << 16).x * sd_v[0];
       rv[1] = unpackHalf2x16(act[1] << 16).x * sd_v[1];

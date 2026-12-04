@@ -19,8 +19,10 @@ layout(set = 0, binding = 2, std430) readonly buffer GammasBuf { float gammas[];
 layout(set = 0, binding = 3, std430) buffer OutBuf      { uint16_t out_bf[]; };
 layout(set = 0, binding = 4, std430) readonly buffer InvPosBuf { uint inv_pos[]; };
 
-layout(push_constant) uniform Args {  // Exl3EpiCombineArgs
-  uint rows; uint topk; uint hidden; uint experts;
+layout(push_constant) uniform Params {
+  uint count; uint operation; uint lhs_size; uint rhs_size; uint reduce_size;
+  uint output_size; uint lhs_offset; uint rhs_offset; uint output_offset;
+  uint aux_size; uint aux_offset; uint matrix_m; uint matrix_n; uint matrix_k;
 } pc;
 
 uint bf16_rne(float f) {
@@ -57,20 +59,20 @@ void main() {
   const uint sg = gl_LocalInvocationID.x / 32u;
   const uint lane = gl_LocalInvocationID.x % 32u;
   const uint row = gl_WorkGroupID.y * 4u + sg;
-  if (row >= pc.rows) return;
+  if (row >= pc.operation) return;
   const uint n0 = gl_WorkGroupID.x * 128u + 4u * lane;
-  const uint routes = row * pc.topk;
+  const uint routes = row * pc.lhs_size;
   const uint order = subgroupBroadcast(
-      (lane == 0u) ? route_order(routes, pc.topk, pc.experts) : 0u, 0u);
-  const uint limit = min(pc.topk, 8u);
+      (lane == 0u) ? route_order(routes, pc.lhs_size, pc.matrix_m) : 0u, 0u);
+  const uint limit = min(pc.lhs_size, 8u);
   vec4 acc = vec4(0.0);
   const uint slot0 = (limit > 0u) ? (order & 0xFu) : 0xFu;
   if (slot0 != 0xFu) {
     const uint pair0 = routes + slot0;
-    vec4 cur_v = vec4(bf16_f(uint(down_bf[inv_pos[pair0] * pc.hidden + n0 + 0u])),
-                      bf16_f(uint(down_bf[inv_pos[pair0] * pc.hidden + n0 + 1u])),
-                      bf16_f(uint(down_bf[inv_pos[pair0] * pc.hidden + n0 + 2u])),
-                      bf16_f(uint(down_bf[inv_pos[pair0] * pc.hidden + n0 + 3u])));
+    vec4 cur_v = vec4(bf16_f(uint(down_bf[inv_pos[pair0] * pc.rhs_size + n0 + 0u])),
+                      bf16_f(uint(down_bf[inv_pos[pair0] * pc.rhs_size + n0 + 1u])),
+                      bf16_f(uint(down_bf[inv_pos[pair0] * pc.rhs_size + n0 + 2u])),
+                      bf16_f(uint(down_bf[inv_pos[pair0] * pc.rhs_size + n0 + 3u])));
     float cur_w = gammas[pair0];
     for (uint rank = 0u; rank < limit; ++rank) {
       const uint next_slot = (rank + 1u < limit) ? ((order >> (4u * (rank + 1u))) & 0xFu) : 0xFu;
@@ -78,7 +80,7 @@ void main() {
       float next_w = 0.0;
       if (next_slot != 0xFu) {
         const uint next_pair = routes + next_slot;
-        const uint nb = inv_pos[next_pair] * pc.hidden + n0;
+        const uint nb = inv_pos[next_pair] * pc.rhs_size + n0;
         next_v = vec4(bf16_f(uint(down_bf[nb + 0u])), bf16_f(uint(down_bf[nb + 1u])),
                       bf16_f(uint(down_bf[nb + 2u])), bf16_f(uint(down_bf[nb + 3u])));
         next_w = gammas[next_pair];
@@ -92,7 +94,7 @@ void main() {
       cur_w = next_w;
     }
   }
-  const uint ob = row * pc.hidden + n0;
+  const uint ob = row * pc.rhs_size + n0;
   out_bf[ob + 0u] = uint16_t(bf16_rne(acc[0]));
   out_bf[ob + 1u] = uint16_t(bf16_rne(acc[1]));
   out_bf[ob + 2u] = uint16_t(bf16_rne(acc[2]));

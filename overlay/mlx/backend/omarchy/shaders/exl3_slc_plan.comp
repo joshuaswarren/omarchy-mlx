@@ -30,16 +30,10 @@ layout(set = 0, binding = 0) readonly buffer CountsBuf { uint counts[]; };
 layout(set = 0, binding = 1) readonly buffer GOffBuf  { uint g_eoff[]; };
 layout(set = 0, binding = 2) writeonly buffer MetaBuf { uint meta[]; };
 
-layout(push_constant) uniform PlanArgs {
-  uint experts;
-  uint inter;
-  uint hidden;
-  uint hot_thresh;
-  uint max_b_pairs;
-  uint cold_max_work;
-  uint nb_max;
-  uint b_max_exp;
-  uint b_max_work;
+layout(push_constant) uniform Params {
+  uint count; uint operation; uint lhs_size; uint rhs_size; uint reduce_size;
+  uint output_size; uint lhs_offset; uint rhs_offset; uint output_offset;
+  uint aux_size; uint aux_offset; uint matrix_m; uint matrix_n; uint matrix_k;
 } pc;
 
 // Offsets inside meta, mirroring the Metal file's EXL3_SLC_IND_* chain.
@@ -90,7 +84,7 @@ void main() {
   const uint t = gl_LocalInvocationID.x;
   const uint sg = t / 32u;
   const uint lane = t % 32u;
-  const uint E = min(pc.experts, 128u);
+  const uint E = min(pc.operation, 128u);
 
   const uint my_c = (t < E) ? counts[t] : 0u;
   key_cnt[t] = my_c;
@@ -117,7 +111,7 @@ void main() {
   }
 
   const uint sc = key_cnt[t];
-  const bool is_hot_cand = (t < E) && (sc > pc.hot_thresh) && (t < 12u * 6u);
+  const bool is_hot_cand = (t < E) && (sc > pc.reduce_size) && (t < 12u * 6u);
   uint nhot_tot = 0u, hot_pairs_tot = 0u;
   pref128(is_hot_cand ? 1u : 0u, sg, lane, nhot_tot);
   pref128(is_hot_cand ? sc : 0u, sg, lane, hot_pairs_tot);
@@ -127,17 +121,17 @@ void main() {
     const uint nhot = sg_tot[4];
     uint nb_target = 0u;
     if (nhot > 0u) {
-      const uint by_exp = (nhot + pc.b_max_exp - 1u) / pc.b_max_exp;
-      const uint by_pairs = (hot_pairs_tot + max(pc.max_b_pairs, 1u) - 1u) / max(pc.max_b_pairs, 1u);
-      nb_target = min(pc.nb_max, max(1u, max(by_exp, by_pairs)));
-      if (key_cnt[0] > 1500u && nb_target < pc.nb_max && nb_target < nhot) nb_target++;
+      const uint by_exp = (nhot + pc.matrix_k - 1u) / pc.matrix_k;
+      const uint by_pairs = (hot_pairs_tot + max(pc.output_size, 1u) - 1u) / max(pc.output_size, 1u);
+      nb_target = min(pc.matrix_m, max(1u, max(by_exp, by_pairs)));
+      if (key_cnt[0] > 1500u && nb_target < pc.matrix_m && nb_target < nhot) nb_target++;
     }
     uint my_ne = 0u, my_off = 0u, my_nw = 0u;
     for (uint k = 0u; k < nhot; ++k) {
       const uint c = key_cnt[k];
       const uint tiles = (c + 63u) >> 6u;
-      const bool fits = (lane < 12u) && (my_ne < pc.b_max_exp) &&
-                        (my_off + c <= pc.max_b_pairs) && (my_nw + tiles <= pc.b_max_work);
+      const bool fits = (lane < 12u) && (my_ne < pc.matrix_k) &&
+                        (my_off + c <= pc.output_size) && (my_nw + tiles <= pc.matrix_n);
       const uint key = fits ? ((lane < nb_target) ? ((my_off << 5u) | lane) : (0x80000000u | lane)) : 0xffffffffu;
       const uint win = subgroupMin(key);
       if (win != 0xffffffffu) {
@@ -150,9 +144,9 @@ void main() {
     }
     if (lane < 12u) {
       const uint b = lane;
-      for (uint bi = my_ne; bi < pc.b_max_exp; ++bi) {
-        meta[B_EXPS + b * pc.b_max_exp + bi] = 0u;
-        meta[B_EOFF + b * pc.b_max_exp + bi] = my_off;
+      for (uint bi = my_ne; bi < pc.matrix_k; ++bi) {
+        meta[B_EXPS + b * pc.matrix_k + bi] = 0u;
+        meta[B_EOFF + b * pc.matrix_k + bi] = my_off;
       }
       meta[B_INFO + b * 4u + 0u] = my_ne;
       meta[B_INFO + b * 4u + 1u] = my_off;
@@ -160,10 +154,10 @@ void main() {
       meta[B_INFO + b * 4u + 3u] = 0u;
       const uint gx = (my_off > 0u) ? ((my_off + 7u) >> 3u) : 0u;
       set_ind(IND_GATH + b * 4u, gx, gx > 0u ? 1u : 0u, gx > 0u ? 1u : 0u);
-      set_ind(IND_DEQ_GU + b * 4u, my_ne > 0u ? (pc.inter / 128u) : 0u, my_ne > 0u ? 8u : 0u, my_ne);
-      set_ind(IND_DEQ_DN + b * 4u, my_ne > 0u ? (pc.hidden / 128u) : 0u, my_ne > 0u ? 8u : 0u, my_ne);
-      set_ind(IND_GU + b * 4u, my_nw > 0u ? (pc.inter / 128u) : 0u, my_nw, my_nw > 0u ? 1u : 0u);
-      set_ind(IND_DN + b * 4u, my_nw > 0u ? (pc.hidden / 128u) : 0u, my_nw, my_nw > 0u ? 1u : 0u);
+      set_ind(IND_DEQ_GU + b * 4u, my_ne > 0u ? (pc.lhs_size / 128u) : 0u, my_ne > 0u ? 8u : 0u, my_ne);
+      set_ind(IND_DEQ_DN + b * 4u, my_ne > 0u ? (pc.rhs_size / 128u) : 0u, my_ne > 0u ? 8u : 0u, my_ne);
+      set_ind(IND_GU + b * 4u, my_nw > 0u ? (pc.lhs_size / 128u) : 0u, my_nw, my_nw > 0u ? 1u : 0u);
+      set_ind(IND_DN + b * 4u, my_nw > 0u ? (pc.rhs_size / 128u) : 0u, my_nw, my_nw > 0u ? 1u : 0u);
     }
   }
   barrier();
@@ -175,23 +169,23 @@ void main() {
   uint ncold_tot = 0u;
   const uint cold_w0 = pref128(cold_tiles, sg, lane, ncold_tot);
   if (t == 0u) {
-    const uint nc = min(ncold_tot, pc.cold_max_work);
+    const uint nc = min(ncold_tot, pc.aux_size);
     const uint nz = nc > 0u ? 1u : 0u;
-    set_ind(IND_COLD_GU, nc > 0u ? (pc.inter / 64u) : 0u, nc, nz);
-    set_ind(IND_COLD_SW, nc > 0u ? (pc.inter / 128u) : 0u, nc, nz);
-    set_ind(IND_COLD_DN, nc > 0u ? (pc.hidden / 32u) : 0u, nc, nz);
-    set_ind(IND_COLD_BF, nc > 0u ? (pc.hidden / 128u) : 0u, nc, nz);
+    set_ind(IND_COLD_GU, nc > 0u ? (pc.lhs_size / 64u) : 0u, nc, nz);
+    set_ind(IND_COLD_SW, nc > 0u ? (pc.lhs_size / 128u) : 0u, nc, nz);
+    set_ind(IND_COLD_DN, nc > 0u ? (pc.rhs_size / 32u) : 0u, nc, nz);
+    set_ind(IND_COLD_BF, nc > 0u ? (pc.rhs_size / 128u) : 0u, nc, nz);
   }
   if (t < E && b < 12u) {
     const uint bi = exp_bi[t], tiles = (sc + 63u) >> 6u, w0 = exp_w0[t];
-    meta[B_EXPS + b * pc.b_max_exp + bi] = e_id;
-    meta[B_EOFF + b * pc.b_max_exp + bi] = exp_boff[t];
+    meta[B_EXPS + b * pc.matrix_k + bi] = e_id;
+    meta[B_EOFF + b * pc.matrix_k + bi] = exp_boff[t];
     for (uint ti = 0u; ti < tiles; ++ti)
-      meta[B_WORK + b * pc.b_max_work + w0 + ti] = bi | (e_id << 8u) | (ti << 16u);
+      meta[B_WORK + b * pc.matrix_n + w0 + ti] = bi | (e_id << 8u) | (ti << 16u);
   } else if (is_cold) {
     for (uint ti = 0u; ti < cold_tiles; ++ti) {
       const uint pos = cold_w0 + ti;
-      if (pos < pc.cold_max_work) meta[COLD_WORK + pos] = e_id | (ti << 8u);
+      if (pos < pc.aux_size) meta[COLD_WORK + pos] = e_id | (ti << 8u);
     }
   }
 }

@@ -13,10 +13,10 @@ layout(local_size_x = 32) in;
 layout(set = 0, binding = 0, std430) readonly buffer CountsBuf { uint counts[]; };
 layout(set = 0, binding = 1, std430) buffer MetaBuf { uint meta[]; };
 
-layout(push_constant) uniform Args {  // Exl3CompactArgs
-  uint experts;    // experts | (x_div << 16)
-  uint gu_tiles;
-  uint down_tiles;
+layout(push_constant) uniform Params {
+  uint count; uint operation; uint lhs_size; uint rhs_size; uint reduce_size;
+  uint output_size; uint lhs_offset; uint rhs_offset; uint output_offset;
+  uint aux_size; uint aux_offset; uint matrix_m; uint matrix_n; uint matrix_k;
 } pc;
 
 const uint OFFSETS_WORD = 1016u;  // 1024 - 8
@@ -28,16 +28,16 @@ void main() {
   const uint lane = gl_LocalInvocationID.x;
   if (lane != 0u) return;
   uint n = 0u, off = 0u;
-  for (uint e = 0u; e < pc.experts; ++e) {
+  for (uint e = 0u; e < pc.operation; ++e) {
     const uint c = counts[e];
     meta[OFFSETS_WORD + e] = off;
     off += c;
     const uint tiles = (c + 127u) >> 7;
     for (uint g = 0u; g < tiles && n < MAX_WORK; ++g) meta[WORK_WORDS + n++] = e | (g << 8);
   }
-  meta[0] = pc.gu_tiles; meta[1] = n; meta[2] = 1u; meta[3] = 0u;
-  meta[4] = pc.down_tiles; meta[5] = n; meta[6] = 1u; meta[7] = 0u;
-  meta[SWIGLU_ARG] = pc.gu_tiles >> 1u;
+  meta[0] = pc.matrix_m; meta[1] = n; meta[2] = 1u; meta[3] = 0u;
+  meta[4] = pc.lhs_size; meta[5] = n; meta[6] = 1u; meta[7] = 0u;
+  meta[SWIGLU_ARG] = pc.matrix_m >> 1u;
   meta[SWIGLU_ARG + 1u] = n;
   meta[SWIGLU_ARG + 2u] = 1u;
   meta[SWIGLU_ARG + 3u] = 0u;

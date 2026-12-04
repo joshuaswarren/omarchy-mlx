@@ -20,9 +20,10 @@ layout(set = 0, binding = 2, std430) readonly buffer CountsBuf { uint counts[]; 
 layout(set = 0, binding = 3, std430) readonly buffer ColdWorkBuf { uint cold_work[]; };
 layout(set = 0, binding = 4, std430) buffer DownBfBuf   { uint16_t down_bf[]; };
 
-layout(push_constant) uniform Args {
-  uint n;          // the down N (hidden)
-  uint exp_stride; // 18
+layout(push_constant) uniform Params {
+  uint count; uint operation; uint lhs_size; uint rhs_size; uint reduce_size;
+  uint output_size; uint lhs_offset; uint rhs_offset; uint output_offset;
+  uint aux_size; uint aux_offset; uint matrix_m; uint matrix_n; uint matrix_k;
 } pc;
 
 // marshaled TfExl3Expert slots
@@ -72,7 +73,7 @@ void main() {
   const uint exp_off = cold_work[COLD_MAX_WORK + expert];
   const uint n0 = tgx * 128u + 4u * lane;
 
-  const uint d = expert * pc.exp_stride;
+  const uint d = expert * pc.matrix_k;
   const uint sv_base = desc_d[d + EXP_SV];
   const uint signs = desc_d[d + EXP_SV_SIGNS];
   const uint hb = desc_d[d + EXP_HAS_BIAS];
@@ -84,7 +85,7 @@ void main() {
   }
   const uint rem = min(128u, count - g0);
   for (uint r = sg; r < rem; r += 8u) {
-    const uint col_off = (exp_off + g0 + r) * pc.n + n0;
+    const uint col_off = (exp_off + g0 + r) * pc.lhs_size + n0;
     const vec4 v = hadamard4(vec4(sums_d[col_off + 0u], sums_d[col_off + 1u],
                                   sums_d[col_off + 2u], sums_d[col_off + 3u]), lane);
     for (uint j = 0u; j < 4u; ++j) {

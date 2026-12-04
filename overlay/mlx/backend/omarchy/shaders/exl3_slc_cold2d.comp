@@ -30,9 +30,10 @@ layout(set = 0, binding = 5, std430) readonly buffer WorkBuf    { uint work[]; }
 layout(set = 0, binding = 6, std430) buffer SumsBuf      { float sums[]; };
 layout(set = 0, binding = 7, std430) readonly buffer TrellisBuf { uint trellis[]; };
 
-layout(push_constant) uniform Args {  // Exl3UnitsArgs + the marshaling stride
-  uint k; uint n; uint cap; uint topk; uint experts; uint hidden; uint inter;
-  uint exp_stride;  // 18
+layout(push_constant) uniform Params {
+  uint count; uint operation; uint lhs_size; uint rhs_size; uint reduce_size;
+  uint output_size; uint lhs_offset; uint rhs_offset; uint output_offset;
+  uint aux_size; uint aux_offset; uint matrix_m; uint matrix_n; uint matrix_k;
 } pc;
 
 // TfExl3Expert slots (uints; see exl3_slc_deq.comp).
@@ -121,8 +122,8 @@ void main() {
   const uint tgx = gl_WorkGroupID.x;  // n-tile: w0 = tgx * 32
   const uint tgy = gl_WorkGroupID.y;  // the work list row
 
-  const uint experts_n = pc.experts & 0xFFFFu;
-  const uint x_div = pc.experts >> 16u;
+  const uint experts_n = pc.matrix_m & 0xFFFFu;
+  const uint x_div = pc.matrix_m >> 16u;
   const bool x_sorted = (x_div & 0x8000u) != 0u;
   const uint entry = work[WORK_WORDS + tgy];
   const uint expert = entry & 0xFFu;
@@ -130,18 +131,18 @@ void main() {
   if (expert >= experts_n) return;
   const uint w0 = tgx * 32u;
   const uint count = counts[expert];
-  if (g0 >= count || w0 >= pc.n) return;
+  if (g0 >= count || w0 >= pc.lhs_size) return;
   const uint exp_off = work[OFFSETS_WORD + expert];
   const uint rem = min(128u, count - g0);
 
-  const uint d = expert * pc.exp_stride;
+  const uint d = expert * pc.matrix_k;
   if (desc[d + EXP_HALVES] != 8u) return;  // the FAST=8 port
   const uint ks4 = desc[d + EXP_KSTRIDE] >> 2u;  // the tile k stride, words
   const uint ns4 = desc[d + EXP_NSTRIDE] >> 2u;
   const uint cb = desc[d + EXP_CODEBOOK] << 16u;
-  const uint mbase = expert * pc.cap;
+  const uint mbase = expert * pc.rhs_size;
   const uint tn0 = w0 / 16u;
-  const uint K = pc.k;
+  const uint K = pc.operation;
   const uint steps = K / 128u;
   const uint nblk = 8u * steps;
 
@@ -200,7 +201,7 @@ void main() {
       const uint dst = exp_off + g0 + sg;
       float v = part[sg * 32u + lane];
       for (uint o = 1u; o < 8u; ++o) v += part[(o * 8u + sg) * 32u + lane];
-      sums[uint(dst) * pc.n + w0 + lane] = v;
+      sums[uint(dst) * pc.lhs_size + w0 + lane] = v;
     }
     if (rem > 8u) {
       barrier();
@@ -216,7 +217,7 @@ void main() {
         const uint dst = exp_off + g0 + 8u + sg;
         float v = part[sg * 32u + lane];
         for (uint o = 1u; o < 8u; ++o) v += part[(o * 8u + sg) * 32u + lane];
-        sums[uint(dst) * pc.n + w0 + lane] = v;
+        sums[uint(dst) * pc.lhs_size + w0 + lane] = v;
       }
     }
     return;
@@ -314,7 +315,7 @@ void main() {
   for (uint ii = lane; ii < MAT * MAT2; ii += 32u) {
     const uint m = ii / MAT2, nn = ii % MAT2;
     const uint gm = m_base + m;
-    if (gm < count) sums[(exp_off + gm) * pc.n + w0 + nn] = sT[m * MAT2 + nn];
+    if (gm < count) sums[(exp_off + gm) * pc.lhs_size + w0 + nn] = sT[m * MAT2 + nn];
   }
   return;
 }

@@ -22,14 +22,10 @@ layout(set = 0, binding = 1) readonly buffer MembersBuf { uint members[]; };
 layout(set = 0, binding = 2) readonly buffer MetaBuf    { uint meta[]; };
 layout(set = 0, binding = 3) writeonly buffer XBatchBuf { uvec4 x_batch[]; };
 
-layout(push_constant) uniform GatherArgs {
-  uint k;         // row length in halves; k/8 uint4s per row
-  uint cap;       // per-expert routing capacity
-  uint topk;      // topk divisor: members row = position / topk
-  uint batch;     // the selected batch
-  uint nb_max;    // batch-expert pairs per batch (12)
-  uint b_max_exp; // host passes EXL3_SLC_MAX_B_EXP (6)
-  uint npairs;    // rows in this batch
+layout(push_constant) uniform Params {
+  uint count; uint operation; uint lhs_size; uint rhs_size; uint reduce_size;
+  uint output_size; uint lhs_offset; uint rhs_offset; uint output_offset;
+  uint aux_size; uint aux_offset; uint matrix_m; uint matrix_n; uint matrix_k;
 } pc;
 
 // Meta offsets, mirroring the Metal file's EXL3_SLC_* chain.
@@ -50,20 +46,20 @@ void main() {
   const uint tg = gl_WorkGroupID.x;
   const uint sg = gl_LocalInvocationID.x / 32u;
   const uint lane = gl_LocalInvocationID.x % 32u;
-  const uint ne = meta[B_INFO + pc.batch * 4u + 0u];
-  const uint npairs = meta[B_INFO + pc.batch * 4u + 1u];
+  const uint ne = meta[B_INFO + pc.matrix_n * 4u + 0u];
+  const uint npairs = meta[B_INFO + pc.matrix_n * 4u + 1u];
   const uint pos = tg * 8u + sg;
   if (pos >= npairs) return;
-  const uint b_eoff_base = B_EOFF + pc.batch * pc.b_max_exp;
+  const uint b_eoff_base = B_EOFF + pc.matrix_n * pc.matrix_k;
   uint bi = 0u;
-  for (uint j = 1u; j < pc.b_max_exp; ++j) {
-    if (j < ne && pos >= meta[B_EOFF + pc.batch * pc.b_max_exp + j]) bi = j;
+  for (uint j = 1u; j < pc.matrix_k; ++j) {
+    if (j < ne && pos >= meta[B_EOFF + pc.matrix_n * pc.matrix_k + j]) bi = j;
   }
-  const uint expert = meta[B_EXPS + pc.batch * pc.b_max_exp + bi];
-  const uint src_row = members[uint(expert) * pc.cap + (pos - meta[B_EOFF + pc.batch * pc.b_max_exp + bi])] / pc.topk;
-  const uint row4 = src_row * (pc.k >> 3u);
-  const uint dst4 = pos * (pc.k >> 3u);
-  const uint n8 = pc.k >> 3u;
+  const uint expert = meta[B_EXPS + pc.matrix_n * pc.matrix_k + bi];
+  const uint src_row = members[uint(expert) * pc.lhs_size + (pos - meta[B_EOFF + pc.matrix_n * pc.matrix_k + bi])] / pc.rhs_size;
+  const uint row4 = src_row * (pc.operation >> 3u);
+  const uint dst4 = pos * (pc.operation >> 3u);
+  const uint n8 = pc.operation >> 3u;
   uint i = lane;
   for (; i + 64u < n8; i += 96u) {
     x_batch[dst4 + i] = rot_x[row4 + i];
