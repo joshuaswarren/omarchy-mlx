@@ -644,6 +644,7 @@
 #include "quantize_f32.h"
 #include "quantize_f16.h"
 #include "dequant_bf16.h"
+#include "dequant_q4_bf16_v.h"
 #include "quantize_bf16.h"
 #include "gather_dequant_f32.h"
 #include "gather_dequant_f16.h"
@@ -1063,6 +1064,7 @@
 #include "matmul_direct_bf16_tt.h"
 #include "matmul_direct_bf16_tn_ws8.h"
 #include "matmul_direct_bf16_nt_k4s8.h"
+#include "matmul_direct_bf16_nn_k6s8.h"
 #include "qmm_direct_q4_bf16.h"
 #include "matmul_direct_bf16_c16_nn.h"
 #include "matmul_direct_bf16_c16_nt.h"
@@ -1610,6 +1612,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {quantize_bf16, quantize_bf16_size};
     case ComputeKernel::DequantBF16:
       return {dequant_bf16, dequant_bf16_size};
+    case ComputeKernel::DequantQ4BF16V:
+      return {dequant_q4_bf16_v, dequant_q4_bf16_v_size};
     case ComputeKernel::GatherDequantF32:
       return {gather_dequant_f32, gather_dequant_f32_size};
     case ComputeKernel::GatherDequantF16:
@@ -2692,6 +2696,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {matmul_direct_bf16_tn_ws8, matmul_direct_bf16_tn_ws8_size};
     case ComputeKernel::MatmulDirectBF16NtK4S8:
       return {matmul_direct_bf16_nt_k4s8, matmul_direct_bf16_nt_k4s8_size};
+    case ComputeKernel::MatmulDirectBF16NnK6S8:
+      return {matmul_direct_bf16_nn_k6s8, matmul_direct_bf16_nn_k6s8_size};
     case ComputeKernel::QmmDirectQ4BF16:
       return {qmm_direct_q4_bf16, qmm_direct_q4_bf16_size};
     case ComputeKernel::MatmulDirectBF16C16Nn:
@@ -2833,6 +2839,7 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::MatmulDirectBF16Tt:
     case ComputeKernel::MatmulDirectBF16TnWS8:
     case ComputeKernel::MatmulDirectBF16NtK4S8:
+    case ComputeKernel::MatmulDirectBF16NnK6S8:
     case ComputeKernel::QmmDirectQ4BF16:
     case ComputeKernel::MatmulDirectBF16C16Nn:
     case ComputeKernel::MatmulDirectBF16C16Nt:

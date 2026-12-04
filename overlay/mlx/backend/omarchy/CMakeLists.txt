@@ -924,6 +924,7 @@ if(OMARCHY_BF16_DIRECT)
   omarchy_shader(matmul_direct_bf16_c16_tt shaders/matmul_coopmat_direct.comp -DUSE_BF16=1 -DCMAT16=1 -DA_T=1 -DB_T=1)
   omarchy_shader(matmul_direct_bf16_tn_ws8 shaders/matmul_coopmat_direct.comp -DUSE_BF16=1 -DA_T=1 -DWIDE_N=1 -DSWIZZLE_ROWS=8)
   omarchy_shader(matmul_direct_bf16_nt_k4s8 shaders/matmul_coopmat_direct.comp -DUSE_BF16=1 -DB_T=1 -DK_UNROLL=4 -DSWIZZLE_ROWS=8)
+  omarchy_shader(matmul_direct_bf16_nn_k6s8 shaders/matmul_coopmat_direct.comp -DUSE_BF16=1 -DK_UNROLL=6 -DSWIZZLE_ROWS=8)
   omarchy_shader(qmm_direct_q4_bf16 shaders/qmm_coopmat_direct_q4.comp)
   omarchy_shader(sdpa_prefill_flash_causal_coopmat_bf16 shaders/sdpa_prefill_flash_causal_coopmat.comp)
   omarchy_shader(sdpa_prefill_flash_causal_coopmat_bf16_qchunk8 shaders/sdpa_prefill_flash_causal_coopmat.comp -DQ_CHUNK=8)
@@ -976,6 +977,7 @@ omarchy_shader(quantize_f32 shaders/quantize.comp)
 omarchy_shader(quantize_f16 shaders/quantize.comp -DUSE_FP16=1)
 omarchy_shader(quantize_bf16 shaders/quantize.comp -DUSE_BF16=1)
 omarchy_shader(dequant_bf16 shaders/dequant.comp -DUSE_BF16=1)
+omarchy_shader(dequant_q4_bf16_v shaders/dequant_q4_bf16_v.comp)
 # Gather + affine dequantize fold for the quantized-embedding prologue:
 # one dispatch reads the token-id row through an index buffer. Word
 # packs only; byte-pack and fp modes keep the ordinary path.

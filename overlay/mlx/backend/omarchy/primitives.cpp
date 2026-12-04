@@ -4085,6 +4085,27 @@ void dispatch_affine_dequantize(
   params.matrix_k = checked_u32(groups_per_row, tag, out);
   std::array<omarchy::ComputeBinding, 4> bindings{
       binding(w), binding(scales), binding(biases), binding(out)};
+  // Vectorized 4-bit/group-64 bf16 twin (MLX_OMARCHY_DEQUANT_VEC, read
+  // live; unset or any value but 0 selects it): one uvec4 of codes in,
+  // four uvec4 of bf16 out, bit-identical to the scalar kernel. Needs
+  // rows of whole uvec4 and uvec4-aligned weight and output offsets.
+  // G16S, Qwen3-8B layer weights: 4.15 -> 3.11 ms per layer
+  // (receipts/2026-12-04-m4-pro-q4-dequant-vec).
+  if (bits == 4 && group_size == 64 && out.dtype() == bfloat16 &&
+      scales.dtype() == bfloat16 && biases.dtype() == bfloat16 &&
+      words_per_row % 4 == 0 && params.lhs_offset % 4 == 0 &&
+      params.output_offset % 8 == 0 &&
+      [] {
+        const char* env = omarchy::env_str("MLX_OMARCHY_DEQUANT_VEC");
+        return env == nullptr || std::strcmp(env, "0") != 0;
+      }()) {
+    omarchy::ComputeParams vp = params;
+    vp.count = checked_u32(w.size() / 4u, tag, out);
+    vp.matrix_n = checked_u32(words_per_row / 4u, tag, out);
+    encoder.dispatch_compute(omarchy::ComputeKernel::DequantQ4BF16V, bindings,
+        vp, omarchy::compute_dispatch_group_count(vp.count));
+    return;
+  }
   auto kernel = select_float_kernel(
       out.dtype(),
       omarchy::ComputeKernel::DequantF32,
