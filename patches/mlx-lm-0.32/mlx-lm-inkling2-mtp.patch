@@ -3,7 +3,7 @@ new file mode 100644
 index 00000000..290abe6
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/mtp.py
-@@ -0,0 +1,889 @@
+@@ -0,0 +1,967 @@
 +# Copyright © 2026 Apple Inc.
 +
 +"""DSpark multi-token-prediction draft head for Inkling 2.
@@ -161,9 +161,11 @@ index 00000000..290abe6
 +        window: int | None = None,
 +        *,
 +        cached_kv: tuple[mx.array, mx.array] | None = None,
-+        mask: mx.array | None = None,
++        ctx_len: int | None = None,
++        return_kv: bool = False,
++        mask: mx.array | str | None = None,
 +        anchor_pos: int | None = None,
-+    ) -> mx.array:
++    ):
 +        """``x`` (B, L, H) is the block; ``cached_kv`` or ``ctx`` is the context prefix."""
 +        B, L = x.shape[0], x.shape[1]
 +        nh, nkv, hd = self.num_heads, self.num_kv_heads, self.head_dim
@@ -180,36 +182,63 @@ index 00000000..290abe6
 +            k = _rope(k.transpose(0, 2, 1, 3), blk_positions, self.rope_theta).transpose(
 +                0, 2, 1, 3
 +            )
++        updated_kv = cached_kv
 +        if cached_kv is not None:
 +            k_ctx, v_ctx = cached_kv
-+            C = k_ctx.shape[2]
++            if (
++                ctx_len is not None
++                and B == 1
++                and k_ctx is not None
++                and k_ctx.shape[2] >= ctx_len + L
++            ):
++                C = ctx_len
++                k_ctx[:, :, C : C + L, :] = k
++                v_ctx[:, :, C : C + L, :] = v
++                keys = k_ctx[:, :, : C + L, :]
++                values = v_ctx[:, :, : C + L, :]
++                updated_kv = (k_ctx, v_ctx)
++            elif k_ctx is None:
++                C = 0
++                keys, values = k, v
++            else:
++                if ctx_len is not None and k_ctx.shape[2] != ctx_len:
++                    k_ctx = k_ctx[:, :, :ctx_len, :]
++                    v_ctx = v_ctx[:, :, :ctx_len, :]
++                C = k_ctx.shape[2]
++                if B > 1 and k_ctx.shape[0] == 1:
++                    k_ctx = mx.broadcast_to(k_ctx, (B, nkv, C, hd))
++                    v_ctx = mx.broadcast_to(v_ctx, (B, nkv, C, hd))
++                keys = mx.concatenate([k_ctx, k], axis=2)
++                values = mx.concatenate([v_ctx, v], axis=2)
 +        else:
 +            k_ctx, v_ctx = self.project_ctx(ctx, ctx_positions)
 +            C = ctx.shape[0]
-+        if B > 1 and k_ctx.shape[0] == 1:
-+            k_ctx = mx.broadcast_to(k_ctx, (B, nkv, C, hd))
-+            v_ctx = mx.broadcast_to(v_ctx, (B, nkv, C, hd))
-+        keys = mx.concatenate([k_ctx, k], axis=2)
-+        values = mx.concatenate([v_ctx, v], axis=2)
++            if B > 1 and k_ctx.shape[0] == 1:
++                k_ctx = mx.broadcast_to(k_ctx, (B, nkv, C, hd))
++                v_ctx = mx.broadcast_to(v_ctx, (B, nkv, C, hd))
++            keys = mx.concatenate([k_ctx, k], axis=2)
++            values = mx.concatenate([v_ctx, v], axis=2)
 +        if mask is None:
-+            # Block row i attends all context plus block rows 0..i.
-+            allowed = mx.concatenate(
-+                [
-+                    mx.ones((L, C), mx.bool_),
-+                    mx.tril(mx.ones((L, L), mx.bool_)),
-+                ],
-+                axis=1,
-+            )
 +            if window is not None and self.local:
++                # Block row i attends all context plus block rows 0..i.
++                allowed = mx.concatenate(
++                    [
++                        mx.ones((L, C), mx.bool_),
++                        mx.tril(mx.ones((L, L), mx.bool_)),
++                    ],
++                    axis=1,
++                )
 +                if blk_positions is None:
 +                    blk_positions = anchor_pos + mx.arange(L, dtype=mx.int32)
 +                ctx_rel = blk_positions[:, None] - ctx_positions[None, :]
 +                allowed[:, :C] &= (ctx_rel >= 0) & (ctx_rel < window)
-+            mask = mx.where(
-+                allowed[None, None],
-+                mx.array(0.0, x.dtype),
-+                mx.array(-mx.inf, x.dtype),
-+            )
++                mask = mx.where(
++                    allowed[None, None],
++                    mx.array(0.0, x.dtype),
++                    mx.array(-mx.inf, x.dtype),
++                )
++            else:
++                mask = "causal"
 +        out = mx.fast.scaled_dot_product_attention(
 +            q,
 +            keys,
@@ -217,7 +246,10 @@ index 00000000..290abe6
 +            scale=hd**-0.5,
 +            mask=mask,
 +        )
-+        return self.o_proj(out.transpose(0, 2, 1, 3).reshape(B, L, nh * hd))
++        proj_out = self.o_proj(out.transpose(0, 2, 1, 3).reshape(B, L, nh * hd))
++        if return_kv:
++            return proj_out, updated_kv
++        return proj_out
 +
 +
 +class MTPMLP(nn.Module):
@@ -254,19 +286,28 @@ index 00000000..290abe6
 +        window=None,
 +        *,
 +        cached_kv=None,
++        ctx_len=None,
++        return_kv=False,
 +        mask=None,
 +        anchor_pos=None,
 +    ):
-+        x = x + self.self_attn(
++        attn_res = self.self_attn(
 +            self.input_layernorm(x),
 +            ctx,
 +            ctx_positions,
 +            blk_positions,
 +            window,
 +            cached_kv=cached_kv,
++            ctx_len=ctx_len,
++            return_kv=return_kv,
 +            mask=mask,
 +            anchor_pos=anchor_pos,
 +        )
++        if return_kv:
++            attn_out, updated_kv = attn_res
++            x = x + attn_out
++            return x + self.mlp(self.post_attention_layernorm(x)), updated_kv
++        x = x + attn_res
 +        return x + self.mlp(self.post_attention_layernorm(x))
 +
 +
@@ -464,6 +505,11 @@ index 00000000..290abe6
 +        window = self.args.sliding_window_size
 +        eps = self.args.rms_norm_eps
 +
++        cur = self._ctx_len
++        new_len = cur + n
++        step = 256
++        slack = self.gamma + 1
++        max_cap = window + slack
 +        for i, layer in enumerate(self.layers):
 +            ctx = _mix_rmsnorm(
 +                taps, self._fuse_alpha[i], layer.dflare_norm.weight, eps
@@ -471,15 +517,36 @@ index 00000000..290abe6
 +            k_new, v_new = layer.self_attn.project_ctx(
 +                ctx, positions, start_pos=start_pos
 +            )
-+            if self._ctx_k[i] is None:
-+                self._ctx_k[i] = k_new
-+                self._ctx_v[i] = v_new
++            if new_len <= window:
++                need = new_len + slack
++                if self._ctx_k[i] is None or need > self._ctx_k[i].shape[2]:
++                    cap = min(max_cap, ((need + step - 1) // step) * step)
++                    nkv, hd = k_new.shape[1], k_new.shape[3]
++                    buf_k = mx.zeros((1, nkv, cap, hd), dtype=k_new.dtype)
++                    buf_v = mx.zeros((1, nkv, cap, hd), dtype=v_new.dtype)
++                    if cur > 0:
++                        buf_k[:, :, :cur, :] = self._ctx_k[i][:, :, :cur, :]
++                        buf_v[:, :, :cur, :] = self._ctx_v[i][:, :, :cur, :]
++                    self._ctx_k[i] = buf_k
++                    self._ctx_v[i] = buf_v
++                self._ctx_k[i][:, :, cur:new_len, :] = k_new
++                self._ctx_v[i][:, :, cur:new_len, :] = v_new
 +            else:
-+                self._ctx_k[i] = mx.concatenate([self._ctx_k[i], k_new], axis=2)
-+                self._ctx_v[i] = mx.concatenate([self._ctx_v[i], v_new], axis=2)
-+            if self._ctx_k[i].shape[2] > window:
-+                self._ctx_k[i] = self._ctx_k[i][:, :, -window:, :]
-+                self._ctx_v[i] = self._ctx_v[i][:, :, -window:, :]
++                nkv, hd = k_new.shape[1], k_new.shape[3]
++                buf_k = mx.zeros((1, nkv, max_cap, hd), dtype=k_new.dtype)
++                buf_v = mx.zeros((1, nkv, max_cap, hd), dtype=v_new.dtype)
++                if n >= window:
++                    buf_k[:, :, :window, :] = k_new[:, :, -window:, :]
++                    buf_v[:, :, :window, :] = v_new[:, :, -window:, :]
++                else:
++                    drop = new_len - window
++                    keep_old = cur - drop
++                    buf_k[:, :, :keep_old, :] = self._ctx_k[i][:, :, drop:cur, :]
++                    buf_v[:, :, :keep_old, :] = self._ctx_v[i][:, :, drop:cur, :]
++                    buf_k[:, :, keep_old:window, :] = k_new
++                    buf_v[:, :, keep_old:window, :] = v_new
++                self._ctx_k[i] = buf_k
++                self._ctx_v[i] = buf_v
 +
 +        if self._ctx_pos is None:
 +            self._ctx_pos = positions
@@ -565,30 +632,36 @@ index 00000000..290abe6
 +
 +        C = self._ctx_len
 +        window = self.args.sliding_window_size
-+        tril = mx.tril(mx.ones((block, block), mx.bool_))
-+        global_allowed = mx.concatenate([mx.ones((block, C), mx.bool_), tril], axis=1)
-+        zero = mx.array(0.0, x.dtype)
-+        ninf = mx.array(-mx.inf, x.dtype)
-+        global_mask = mx.where(global_allowed[None, None], zero, ninf)
++        global_mask = "causal"
 +
 +        need_local_clip = True
 +        if self._ctx_start_pos is not None:
 +            newest_blk_pos = anchor_pos + block - 1
 +            need_local_clip = (newest_blk_pos - self._ctx_start_pos) >= window
 +        if need_local_clip and any(layer.self_attn.local for layer in self.layers):
++            tril = mx.tril(mx.ones((block, block), mx.bool_))
 +            blk_pos = anchor_pos + mx.arange(block, dtype=mx.int32)
 +            ctx_rel = blk_pos[:, None] - self._ctx_pos[None, :]
 +            local_ctx = (ctx_rel >= 0) & (ctx_rel < window)
 +            local_allowed = mx.concatenate([local_ctx, tril], axis=1)
-+            local_mask = mx.where(local_allowed[None, None], zero, ninf)
++            local_mask = mx.where(
++                local_allowed[None, None],
++                mx.array(0.0, x.dtype),
++                mx.array(-mx.inf, x.dtype),
++            )
 +        else:
 +            local_mask = global_mask
 +
 +        for i, layer in enumerate(self.layers):
 +            mask = local_mask if layer.self_attn.local else global_mask
-+            x = layer(
++            k_buf, v_buf = self._ctx_k[i], self._ctx_v[i]
++            self._ctx_k[i] = None
++            self._ctx_v[i] = None
++            x, (self._ctx_k[i], self._ctx_v[i]) = layer(
 +                x,
-+                cached_kv=(self._ctx_k[i], self._ctx_v[i]),
++                cached_kv=(k_buf, v_buf),
++                ctx_len=C,
++                return_kv=True,
 +                mask=mask,
 +                anchor_pos=anchor_pos,
 +            )
@@ -684,10 +757,15 @@ index 00000000..290abe6
 +            and kv.keys is not None
 +            and kv.offset > kv.max_size
 +        ):
-+            kv.keys = kv.keys[..., :-rejected, :]
-+            kv.values = kv.values[..., :-rejected, :]
++            if isinstance(kv.keys, tuple):
++                kv.keys = tuple(x[..., :-rejected, :] for x in kv.keys)
++                kv.values = tuple(x[..., :-rejected, :] for x in kv.values)
++                kv._idx = kv.keys[0].shape[2]
++            else:
++                kv.keys = kv.keys[..., :-rejected, :]
++                kv.values = kv.values[..., :-rejected, :]
++                kv._idx = kv.keys.shape[2]
 +            kv.offset -= rejected
-+            kv._idx = kv.keys.shape[2]
 +        else:
 +            kv.trim(rejected)
 +
