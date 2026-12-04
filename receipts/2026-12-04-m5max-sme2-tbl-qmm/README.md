@@ -37,7 +37,7 @@ taskset -c 8 ./test_qmm
 ## Source commits
 
 - base: `453603a54` (origin/main at measurement time)
-- head: `SRC_COMMIT_SHA` (branch w7r/sme2-tbl-qmm)
+- head: `5ff47cc47186007d8cc604f2c4b49a4a5f490e5e` (branch w7r/sme2-tbl-qmm)
 - test binary sha256 head: `43cf82561a56d9fa10df341f4e4d5305f191eddb069d699a982c497df2d4992f`
 - test binary sha256 base: `97a52e7794258f56dc777bdef560a4f7a54400efead64b532de407816802722f`
 
