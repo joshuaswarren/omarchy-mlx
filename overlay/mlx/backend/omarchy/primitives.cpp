@@ -13657,6 +13657,7 @@ bool dispatch_quantized_gemv_group(
   bool multi_r2s16_trim3_active = false;
   bool multi_r2s31_trim3_active = false;
   bool multi_r2s32_trim3_active = false;
+  bool multi_r4s8_trim3_active = false;
   bool multi_r2s15_trim4_active = false;
   bool multi_r2s8_trim3_active = false;
   if (!res_norm_active && !dedicated_swiglu_active && !swiglu_out &&
@@ -13696,6 +13697,12 @@ bool dispatch_quantized_gemv_group(
             encoder.device().capabilities().max_compute_work_group_size[0] >= 992u &&
             omarchy::qmm_g14c_multi_3m_r2s31_default_part(qmm_dev_name, total_n)) {
           multi_r2s31_trim3_active = true;
+        } else if (multi_r2s16_trim3_active && all_n64 && (total_n % 2048u) == 0u &&
+            encoder.device().hardware_capabilities().subgroup_size == 32u &&
+            encoder.device().capabilities().max_compute_work_group_invocations >= 1024u &&
+            encoder.device().capabilities().max_compute_work_group_size[0] >= 1024u &&
+            omarchy::qmm_g13c_multi_3m_r4s8_default_part(qmm_dev_name, total_n)) {
+          multi_r4s8_trim3_active = true;
         } else if (multi_r2s16_trim3_active && all_n64 && (total_n % 2048u) == 0u &&
             encoder.device().hardware_capabilities().subgroup_size == 32u &&
             encoder.device().capabilities().max_compute_work_group_invocations >= 1024u &&
@@ -13747,7 +13754,7 @@ bool dispatch_quantized_gemv_group(
       ? swiglu_cols
       : ((!token_route && outgate == nullptr && dtype == bfloat16 &&
           subgroup_ready)
-             ? (multi_r2s31_trim3_active ? 62u : multi_r2s32_trim3_active ? 64u : multi_r2s15_trim4_active ? 30u : multi_r2s16_active ? 32u : (geom.multi_columns != 0u ? geom.multi_columns : geom.columns))
+             ? (multi_r2s31_trim3_active ? 62u : multi_r4s8_trim3_active ? 32u : multi_r2s32_trim3_active ? 64u : multi_r2s15_trim4_active ? 30u : multi_r2s16_active ? 32u : (geom.multi_columns != 0u ? geom.multi_columns : geom.columns))
              : 8u);
   for (size_t i = 0; i < members.size(); ++i) {
     const array& node = members[i].node;
@@ -14599,13 +14606,15 @@ bool dispatch_quantized_gemv_group(
     encoder.dispatch_compute(
         multi_r2s31_trim3_active
             ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M
-            : (multi_r2s32_trim3_active
-                   ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M
-                   : (multi_r2s16_trim3_active
-                          ? ComputeKernel::
-                                QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M
-                          : ComputeKernel::
-                                QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast3M)),
+            : (multi_r4s8_trim3_active
+                   ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R4S8W2UpfrontFast3M
+                   : (multi_r2s32_trim3_active
+                          ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M
+                          : (multi_r2s16_trim3_active
+                                 ? ComputeKernel::
+                                       QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M
+                                 : ComputeKernel::
+                                       QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast3M))),
         bindings3m,
         params,
         total_groups,
