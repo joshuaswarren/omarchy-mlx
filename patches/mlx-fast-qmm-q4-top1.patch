@@ -1,0 +1,155 @@
+diff --git a/mlx/fast.h b/mlx/fast.h
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -633,4 +633,15 @@
+     float eps = 1e-12f,
+     StreamOrDevice s = {});
+ 
++MLX_API array qmm_q4_top1(
++    const array& x,
++    const array& w,
++    const array& scales,
++    const array& biases,
++    int group_size = 64,
++    int bits = 4,
++    int unpadded_n = 0,
++    float softcap = 0.0f,
++    StreamOrDevice s = {});
++
+ } // namespace mlx::core::fast
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -1604,4 +1604,35 @@
+   bool has_pre_;
+ };
+ 
++class QmmQ4Top1 : public Custom {
++ public:
++  QmmQ4Top1(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      int group_size,
++      int bits,
++      int unpadded_n,
++      float softcap)
++      : Custom(stream, std::move(fallback)),
++        group_size_(group_size),
++        bits_(bits),
++        unpadded_n_(unpadded_n),
++        softcap_(softcap) {}
++  static bool use_fallback(Stream s);
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
++    throw std::runtime_error("NYI");
++  }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(QmmQ4Top1);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const {
++    return std::make_tuple(nullptr, group_size_, bits_, unpadded_n_, softcap_);
++  }
++ private:
++  int group_size_;
++  int bits_;
++  int unpadded_n_;
++  float softcap_;
++};
++
+ } // namespace mlx::core::fast
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -4087,4 +4087,66 @@
+       std::move(ins));
+ }
+ 
++bool QmmQ4Top1::is_equivalent(const Primitive& other) const {
++  const auto& p = static_cast<const QmmQ4Top1&>(other);
++  return p.group_size_ == group_size_ && p.bits_ == bits_ &&
++      p.unpadded_n_ == unpadded_n_ && p.softcap_ == softcap_;
++}
++
++array qmm_q4_top1(
++    const array& x,
++    const array& w,
++    const array& scales,
++    const array& biases,
++    int group_size,
++    int bits,
++    int unpadded_n,
++    float softcap,
++    StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  if (w.ndim() != 2 || x.ndim() < 1) {
++    throw std::invalid_argument(
++        "[qmm_q4_top1] w must be 2D and x at least 1D.");
++  }
++  auto fallback = [group_size, bits, unpadded_n, softcap, s](
++                      std::vector<array> in) {
++    array logits = quantized_matmul(
++        in[0], in[1], in[2], in[3], true, group_size, bits, "affine", s);
++    if (softcap > 0.0f) {
++      array sc = array(softcap, float32);
++      logits = multiply(
++          tanh(divide(astype(logits, float32, s), sc, s), s), sc, s);
++    }
++    const int n = in[1].shape(0);
++    if (unpadded_n > 0 && unpadded_n < n) {
++      Shape starts(logits.ndim(), 0);
++      Shape stops = logits.shape();
++      stops.back() = unpadded_n;
++      logits = slice(logits, starts, stops, s);
++    }
++    return std::vector<array>{argmax(logits, -1, false, s)};
++  };
++  const int n = w.shape(0);
++  const int k = x.shape(-1);
++  const int active_n = (unpadded_n > 0 && unpadded_n < n) ? unpadded_n : n;
++  const size_t batch = k > 0 ? x.size() / static_cast<size_t>(k) : 0;
++  const Shape param_shape{n, k / 64};
++  const bool routed = bits == 4 && group_size == 64 && k > 0 && (k % 64) == 0 &&
++      n > 0 && active_n > 0 && active_n <= 65535 * 16 &&
++      batch >= 1 && batch <= 65535 &&
++      x.dtype() == bfloat16 && w.dtype() == uint32 && w.shape(1) == k / 8 &&
++      scales.dtype() == bfloat16 && biases.dtype() == bfloat16 &&
++      scales.shape() == param_shape && biases.shape() == param_shape &&
++      !std::isnan(softcap) && !QmmQ4Top1::use_fallback(s);
++  if (!routed) {
++    return fallback({x, w, scales, biases})[0];
++  }
++  Shape out_shape(x.shape().begin(), x.shape().end() - 1);
++  return array::make_arrays(
++      {std::move(out_shape)},
++      {uint32},
++      std::make_shared<QmmQ4Top1>(s, fallback, group_size, bits, unpadded_n, softcap),
++      {x, w, scales, biases})[0];
++}
++
+ } // namespace mlx::core::fast
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -236,6 +236,7 @@
+ NO_GPU_MULTI(QuantizedSdpaDecode)
+ NO_GPU_USE_FALLBACK(ErgoMoeCombine)
+ NO_GPU_USE_FALLBACK(ErgoPostResNorm)
++NO_GPU_USE_FALLBACK(QmmQ4Top1)
+ } // namespace fast
+ 
+ namespace distributed {
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -1313,4 +1313,12 @@
+   m.def("ergo_post_res_norm", &mlx::core::fast::ergo_post_res_norm,
+         "h"_a, "x"_a, "post_weight"_a, "res_scale"_a, "pre_weight"_a = nb::none(),
+         "eps"_a = 1e-12f, nb::kw_only(), "stream"_a = nb::none());
++  m.def("qmm_q4_top1", &mlx::core::fast::qmm_q4_top1,
++        "x"_a, "w"_a, "scales"_a, "biases"_a,
++        nb::kw_only(),
++        "group_size"_a = 64,
++        "bits"_a = 4,
++        "unpadded_n"_a = 0,
++        "softcap"_a = 0.0f,
++        "stream"_a = nb::none());
+ }

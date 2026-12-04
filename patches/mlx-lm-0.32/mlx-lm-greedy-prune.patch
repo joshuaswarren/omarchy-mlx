@@ -1,6 +1,6 @@
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -301,6 +301,88 @@
+@@ -301,6 +301,142 @@
              prompt_cache[e] = c.to_quantized(group_size=kv_group_size, bits=kv_bits)
  
  
@@ -14,7 +14,62 @@
 +    import os
 +
 +    no_prune = os.environ.get("MLX_OMARCHY_NO_GREEDY_PRUNE")
-+    if no_prune == "1" or not hasattr(mx.fast, "greedy_quantized_argmax"):
++    if no_prune == "1":
++        return None
++    text = getattr(model, "language_model", model)
++    qlinear_cls = getattr(nn, "QuantizedLinear", None)
++    lm_head = getattr(text, "lm_head", None)
++    if (
++        qlinear_cls is not None
++        and isinstance(lm_head, qlinear_cls)
++        and lm_head.bits == 4
++        and lm_head.group_size == 64
++        and getattr(lm_head, "mode", "affine") == "affine"
++        and "biases" in lm_head
++        and "bias" not in lm_head
++        and lm_head.weight.shape[1] % 8 == 0
++        and getattr(text, "sharding_group", None) is None
++        and hasattr(mx.fast, "qmm_q4_top1")
++    ):
++        body = getattr(text, "model", None)
++        if body is not None and hasattr(body, "language_model"):
++            body = body.language_model
++        if body is not None:
++            raw_args = getattr(text, "args", None)
++            text_args = getattr(raw_args, "text", raw_args)
++            softcap = float(getattr(text_args, "final_logit_softcapping", 0.0) or 0.0)
++            unpadded_n = int(getattr(text_args, "unpadded_vocab_size", 0) or 0)
++
++            def untied_token(hidden):
++                return mx.fast.qmm_q4_top1(
++                    hidden,
++                    lm_head.weight,
++                    lm_head.scales,
++                    lm_head.biases,
++                    group_size=64,
++                    bits=4,
++                    unpadded_n=unpadded_n,
++                    softcap=softcap,
++                )
++
++            def untied_logits(hidden):
++                logits = lm_head(hidden)
++                if softcap > 0.0:
++                    logits = mx.tanh(logits.astype(mx.float32) / softcap) * softcap
++                if 0 < unpadded_n < lm_head.weight.shape[0]:
++                    logits = logits[..., :unpadded_n]
++                return logits
++
++            def untied_head(hidden):
++                token = untied_token(hidden)
++                logits = untied_logits(hidden)
++                return token, (logits - mx.logsumexp(logits, keepdims=True)).squeeze(0)
++
++            untied_head.body = body
++            untied_head.token = untied_token
++            untied_head.logits = untied_logits
++            return untied_head
++    if not hasattr(mx.fast, "greedy_quantized_argmax"):
 +        return None
 +    # M1D-2 (13-inch M1, G13G): the greedy head is a net loss on 2B and 4B
 +    # decode (5-pair ABBA on jwm1, bit-identical ids: +6.26% 2B / +4.99% 4B
@@ -28,7 +83,6 @@
 +            dev_name = ""
 +        if "G13G" in dev_name:
 +            return None
-+    text = getattr(model, "language_model", model)
 +    # The structural guards are the contract: a TIED 4-bit group-64 affine
 +    # embedding head, any model class (the dense Qwen3-4B qualifies the same
 +    # way the qwen3_5 line does - the fast op is model-agnostic).

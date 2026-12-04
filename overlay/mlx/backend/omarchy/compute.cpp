@@ -822,6 +822,9 @@
 #include "inkling_moe_router_sg32_f32.h"
 #include "inkling_message_gate_post_sg32_f32.h"
 #include "inkling_message_gate_post_batch_sg32_f32.h"
+#include "qmm_vec_q4_top1_s8_bf16.h"
+#include "qmm_vec_q4_top1_s16_bf16.h"
+#include "qmm_vec_q4_top1_merge.h"
 #include "inkling_message_gate_post_tile_f32.h"
 #include "inkling_message_gate_post_norm_sg32_bf16.h"
 #include "inkling_post_attn_conv_norm_sg32_bf16.h"
@@ -3048,6 +3051,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           inkling_message_gate_post_batch_sg32_f32,
           inkling_message_gate_post_batch_sg32_f32_size};
+    case ComputeKernel::QmmVecQ4Top1S8BF16:
+      return {qmm_vec_q4_top1_s8_bf16, qmm_vec_q4_top1_s8_bf16_size};
+    case ComputeKernel::QmmVecQ4Top1S16BF16:
+      return {qmm_vec_q4_top1_s16_bf16, qmm_vec_q4_top1_s16_bf16_size};
+    case ComputeKernel::QmmVecQ4Top1Merge:
+      return {qmm_vec_q4_top1_merge, qmm_vec_q4_top1_merge_size};
     case ComputeKernel::InklingMessageGatePostTileF32:
       return {inkling_message_gate_post_tile_f32, inkling_message_gate_post_tile_f32_size};
     case ComputeKernel::InklingMessageGatePostNormSg32BF16:
@@ -3856,6 +3865,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::InklingMoeRouterSg32F32:
     case ComputeKernel::InklingMessageGatePostSg32F32:
     case ComputeKernel::InklingMessageGatePostBatchSg32F32:
+    case ComputeKernel::QmmVecQ4Top1S8BF16:
     case ComputeKernel::InklingPostAttnConvNormSg32BF16:
     case ComputeKernel::InklingPostMlpConvResSg32BF16:
     case ComputeKernel::InklingPostAttnConvNormSplitSg32BF16:
@@ -3922,6 +3932,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeOnlineSg16BF16Hd256:
     case ComputeKernel::SdpaDecodeOnlineOutgateSg16BF16Hd256:
     case ComputeKernel::InklingMessageGatePostNormSg32BF16:
+    case ComputeKernel::QmmVecQ4Top1S16BF16:
       return 512u;
 
     // 1024-lane workgroups (SLOTS_PER_GROUP=32).

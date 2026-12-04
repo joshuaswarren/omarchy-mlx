@@ -316,6 +316,10 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # (fast::ergo_moe_combine, fast::ergo_post_res_norm).
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-ergo-fusion.patch"
+# Fused 2-pass zero-logits-write 4-bit/group-64 affine quantized GEMV + top-1 argmax
+# (fast::qmm_q4_top1, shaders/qmm_vec_q4_top1.comp + qmm_vec_q4_top1_merge.comp).
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-qmm-q4-top1.patch"
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-compile-passthrough-omarchy.patch"
 rm -rf "$SOURCE_DIR"

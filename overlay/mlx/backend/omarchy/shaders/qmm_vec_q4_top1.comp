@@ -1,0 +1,231 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Pass 1 of fused 2-pass 4-bit/group-64 affine quantized GEMV + top-1 argmax
+// (zero logits buffer write, zero high_bits memory overhead).
+//
+// Computes the exact QmmVecQ4WordSubgroupBF16 dot product per vocab row,
+// rounds to bfloat16 (matching QuantizedMatmul output bit-for-bit), optionally
+// applies final_logit_softcapping (tanh(v / alpha) * alpha when alpha > 0),
+// and reduces the workgroup's SLOTS_PER_GROUP * 2 rows in shared memory to a
+// single (val, idx) pair per workgroup. Tie-breaks by lowest row index with
+// ArgMax first-NaN semantics.
+//
+// Requires:
+//   - bits == 4, group_size == 64, mode == "affine", transpose == true
+//   - K % 64 == 0, (lhs_offset & 7u) == 0u (16-byte aligned bf16 x)
+//   - (rhs_offset & 1u) == 0u (8-byte aligned uint32 packed w)
+//   - 32-lane subgroup arithmetic (subgroupAdd)
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef SLOTS_PER_GROUP
+#define SLOTS_PER_GROUP 8u
+#endif
+#define LANES 32u
+#define ROWS_PER_SLOT 2u
+#define COLUMNS_PER_GROUP (SLOTS_PER_GROUP * ROWS_PER_SLOT)
+
+layout(local_size_x = SLOTS_PER_GROUP * LANES, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX {
+  uvec4 values[];
+} input_x;
+layout(set = 0, binding = 1, std430) readonly buffer InputW {
+  uvec2 values[];
+} input_w;
+layout(set = 0, binding = 2, std430) readonly buffer Scales {
+  uint16_t values[];
+} scales;
+layout(set = 0, binding = 3, std430) readonly buffer Biases {
+  uint16_t values[];
+} biases;
+layout(set = 0, binding = 4, std430) writeonly buffer PartVals {
+  float values[];
+} part_vals;
+layout(set = 0, binding = 5, std430) writeonly buffer PartIdxs {
+  uint values[];
+} part_idxs;
+
+layout(push_constant) uniform Params {
+  uint count;          // batch B
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;     // bf16 element offset into x (multiple of 8)
+  uint rhs_offset;     // uint32 word offset into w (multiple of 2)
+  uint output_offset;  // number of WGs per batch row (num_groups)
+  uint aux_size;       // bf16 element offset into biases
+  uint aux_offset;     // bf16 element offset into scales
+  uint matrix_m;       // total weight rows N
+  uint matrix_n;       // active vocab rows active_n (<= N)
+  uint matrix_k;       // hidden dim K (multiple of 64)
+  uint flags;
+  float alpha;         // softcap (> 0.0 enables tanh(v / alpha) * alpha)
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+shared float s_vals[SLOTS_PER_GROUP];
+shared uint s_idxs[SLOTS_PER_GROUP];
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+uint16_t bf16_store(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return uint16_t((bits >> 16u) | 0x0040u);
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rb) >> 16u);
+}
+
+#define FIELD_UNIT(shift) uintBitsToFloat((150u - (shift)) << 23u)
+#define Q4_NIB(p, shift) \
+  (uintBitsToFloat(((p) & (0xfu << (shift))) + ((150u - (shift)) << 23u)) - \
+   FIELD_UNIT(shift))
+#define Q4_NIB4(p) \
+  vec4(Q4_NIB((p), 0u), Q4_NIB((p), 4u), Q4_NIB((p), 8u), Q4_NIB((p), 12u))
+
+#define Q4_QUAD_ACC(N0, N1, LO, HI) { \
+  float x0 = uintBitsToFloat(((LO) & 0xFFFFu) << 16u); \
+  float x1 = uintBitsToFloat((LO) & 0xFFFF0000u); \
+  float x2 = uintBitsToFloat(((HI) & 0xFFFFu) << 16u); \
+  float x3 = uintBitsToFloat((HI) & 0xFFFF0000u); \
+  input_sum += ((x0 + x1) + x2) + x3; \
+  dot0 += fma(x3, (N0).w, fma(x2, (N0).z, fma(x1, (N0).y, x0 * (N0).x))); \
+  dot1 += fma(x3, (N1).w, fma(x2, (N1).z, fma(x1, (N1).y, x0 * (N1).x))); \
+}
+
+bool challenger_wins(float mine, uint mine_i, float theirs, uint theirs_i) {
+  return isnan(theirs)
+      ? (!isnan(mine) || theirs_i < mine_i)
+      : (!isnan(mine) && (theirs > mine ||
+                          (theirs == mine && theirs_i < mine_i)));
+}
+
+void main() {
+  uint lane = gl_LocalInvocationID.x;
+  uint slot = lane / LANES;
+  uint lane_in_slot = lane % LANES;
+  uint wg_x = gl_WorkGroupID.x;
+  uint batch_idx = gl_WorkGroupID.y;
+  uint active_n = params.matrix_n;
+  uint num_groups = params.output_offset;
+  if (batch_idx >= params.count || wg_x >= num_groups) {
+    return;
+  }
+
+  uint col = wg_x * COLUMNS_PER_GROUP + slot * ROWS_PER_SLOT;
+  uint k_vecs = params.matrix_k >> 3u;     // K / 8 (uvec4 count per x row)
+  uint words_per_row = params.matrix_k >> 3u;
+  uint groups_per_row = params.matrix_k >> 6u;
+  uint x_vec_row = (params.lhs_offset >> 3u) + batch_idx * k_vecs;
+
+  precise float a0 = 0.0;
+  precise float a1 = 0.0;
+  if (col < active_n) {
+    uint r0 = col;
+    uint r1 = min(col + 1u, active_n - 1u);
+    uint w_pair0 = (params.rhs_offset + r0 * words_per_row) >> 1u;
+    uint w_pair1 = (params.rhs_offset + r1 * words_per_row) >> 1u;
+    uint s_off0 = params.aux_offset + r0 * groups_per_row;
+    uint s_off1 = params.aux_offset + r1 * groups_per_row;
+    uint b_off0 = params.aux_size + r0 * groups_per_row;
+    uint b_off1 = params.aux_size + r1 * groups_per_row;
+
+    for (uint w = lane_in_slot * 2u; w < words_per_row; w += LANES * 2u) {
+      uint wp = w >> 1u;
+      uvec2 pair0 = input_w.values[w_pair0 + wp];
+      uvec2 pair1 = input_w.values[w_pair1 + wp];
+      vec4 na0_lo = Q4_NIB4(pair0.x);
+      vec4 na0_hi = Q4_NIB4(pair0.x >> 16u);
+      vec4 nb0_lo = Q4_NIB4(pair0.y);
+      vec4 nb0_hi = Q4_NIB4(pair0.y >> 16u);
+      vec4 na1_lo = Q4_NIB4(pair1.x);
+      vec4 na1_hi = Q4_NIB4(pair1.x >> 16u);
+      vec4 nb1_lo = Q4_NIB4(pair1.y);
+      vec4 nb1_hi = Q4_NIB4(pair1.y >> 16u);
+
+      uvec4 xa = input_x.values[x_vec_row + w];
+      uvec4 xb = input_x.values[x_vec_row + w + 1u];
+
+      precise float dot0 = 0.0;
+      precise float dot1 = 0.0;
+      precise float input_sum = 0.0;
+      Q4_QUAD_ACC(na0_lo, na1_lo, xa.x, xa.y)
+      Q4_QUAD_ACC(na0_hi, na1_hi, xa.z, xa.w)
+      Q4_QUAD_ACC(nb0_lo, nb1_lo, xb.x, xb.y)
+      Q4_QUAD_ACC(nb0_hi, nb1_hi, xb.z, xb.w)
+
+      uint g = w >> 3u;
+      float scale0 = bf16_load(scales.values[s_off0 + g]);
+      float bias0 = bf16_load(biases.values[b_off0 + g]);
+      float scale1 = bf16_load(scales.values[s_off1 + g]);
+      float bias1 = bf16_load(biases.values[b_off1 + g]);
+      precise float bias_term0 = input_sum * bias0;
+      precise float bias_term1 = input_sum * bias1;
+      a0 += fma(scale0, dot0, bias_term0);
+      a1 += fma(scale1, dot1, bias_term1);
+    }
+  }
+
+  float t0 = subgroupAdd(a0);
+  float t1 = subgroupAdd(a1);
+
+  if (lane_in_slot == 0u) {
+    float best_v = uintBitsToFloat(0xFF800000u);  // -inf
+    uint best_i = 0xFFFFFFFFu;
+    if (col < active_n) {
+      float v0 = bf16_load(bf16_store(t0));
+      if (params.alpha > 0.0) {
+        v0 = tanh(v0 / params.alpha) * params.alpha;
+      }
+      best_v = v0;
+      best_i = col;
+      if (col + 1u < active_n) {
+        float v1 = bf16_load(bf16_store(t1));
+        if (params.alpha > 0.0) {
+          v1 = tanh(v1 / params.alpha) * params.alpha;
+        }
+        if (challenger_wins(best_v, best_i, v1, col + 1u)) {
+          best_v = v1;
+          best_i = col + 1u;
+        }
+      }
+    }
+    s_vals[slot] = best_v;
+    s_idxs[slot] = best_i;
+  }
+
+  barrier();
+
+  if (lane == 0u) {
+    float best_v = s_vals[0];
+    uint best_i = s_idxs[0];
+    for (uint s = 1u; s < SLOTS_PER_GROUP; ++s) {
+      uint ci = s_idxs[s];
+      if (ci == 0xFFFFFFFFu) {
+        continue;
+      }
+      float cv = s_vals[s];
+      if (best_i == 0xFFFFFFFFu || challenger_wins(best_v, best_i, cv, ci)) {
+        best_v = cv;
+        best_i = ci;
+      }
+    }
+    uint out_pos = batch_idx * num_groups + wg_x;
+    part_vals.values[out_pos] = best_v;
+    part_idxs.values[out_pos] = best_i;
+  }
+}

@@ -341,7 +341,7 @@ def main():
         pass  # hardware identity is best-effort; provenance stays exact
     from mlx_lm.sample_utils import make_sampler
     mx.random.seed(args.seed)
-    sampler = make_sampler(temp=args.temp)
+    sampler = None if args.temp == 0.0 else make_sampler(temp=args.temp)
 
     prompt = args.prompt
     if not args.raw_prompt and hasattr(tokenizer, "apply_chat_template"):

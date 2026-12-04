@@ -1961,6 +1961,12 @@ enum class ComputeKernel : uint16_t {
   // tile's k chain on rows that do not exist. Bit-identical per output to
   // QmmPrefillFmaBF16. Appended before Count so earlier ids stay stable.
   QmmPrefillFmaRows8BF16,
+  // Wave 8D 2-pass zero-logits-write 4-bit/group-64 affine quantized GEMV +
+  // top-1 argmax (optional softcap + unpadded_vocab_size, 0 MB extra RAM).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmVecQ4Top1S8BF16,
+  QmmVecQ4Top1S16BF16,
+  QmmVecQ4Top1Merge,
   Count,
 };
 
