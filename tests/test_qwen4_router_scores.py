@@ -20,8 +20,10 @@ import subprocess
 import sys
 import unittest
 
-import mlx.core as mx
-import numpy as np
+import pytest
+
+mx = pytest.importorskip("mlx.core", reason="mlx (and the omarchy Vulkan device) unavailable on this runner")
+np = pytest.importorskip("numpy")
 
 E = 256
 D = 2048
