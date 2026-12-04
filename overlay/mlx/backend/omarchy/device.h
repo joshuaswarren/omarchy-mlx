@@ -1882,9 +1882,7 @@ inline bool qmm_bf16w_rows_ok(size_t rows, size_t n, size_t k) {
 // matmul kernel (shaders/qmm_coopmat_direct_q4.comp, 128x64 tiles) instead of writing the whole bf16 weight first. Each weight
 // element is rounded to bf16 as in the two-pass route. Unset or 0: off (superseded on G16S by the K x N two-pass layout,
 // receipts/2026-12-04-m4-pro-g16s-qmm-bf16w-kn); any other non-empty value: opt-in at every row count the two-pass gate admits. Pure.
-inline bool qmm_fused_q4_use(const std::string& device_name, size_t rows) {
-  (void)device_name;
-  (void)rows;
+inline bool qmm_fused_q4_use(const std::string&, size_t) {
   if (const char* env = std::getenv("MLX_OMARCHY_QMM_FUSED_Q4")) {
     if (env[0] != '\0') {
       return std::strcmp(env, "0") != 0;
