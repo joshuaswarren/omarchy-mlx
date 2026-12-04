@@ -1,0 +1,17 @@
+--- a/mlx/array.h
++++ b/mlx/array.h
+@@ -307,6 +307,14 @@
+         array_desc_->data->donatable;
+   }
+ 
++  /** Number of array handles sharing this array's descriptor. A graph
++   * pass can compare it with the references it can account for (tape
++   * entry plus consumer input edges) to tell whether a node is still
++   * held outside the graph. */
++  long desc_use_count() const {
++    return array_desc_.use_count();
++  }
++
+   /** The array's siblings. */
+   const std::vector<array>& siblings() const {
+     return array_desc_->siblings;

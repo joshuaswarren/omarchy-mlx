@@ -4998,3 +4998,69 @@ TEST_CASE("dispatch_rope_pair two-arg overload links and matches unfused rope") 
     expect_bit_exact(k_ref, kr, stream);
   }
 }
+
+// The RMSNorm -> RoPE fold computes the norm inside the rope dispatch and
+// never gives the norm or the view between them a buffer. A caller that
+// keeps that view and ropes it again in a later eval must still read it:
+// the planner folds only nodes that nothing outside the graph holds.
+TEST_CASE("rope norm fold leaves a caller-held norm view readable") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  unsetenv("MLX_OMARCHY_ROPE_NORM_FOLD");
+  array x = astype(
+      random::normal(Shape{1, 16, 8, 128}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array w = astype(
+      random::normal(Shape{128}, float32, std::nullopt, stream), bfloat16,
+      stream);
+  eval({x, w});
+  sync_stream(stream);
+  auto normed_view = [&] {
+    return transpose(fast::rms_norm(x, w, 1e-6f, stream), {0, 2, 1, 3}, stream);
+  };
+  auto rope_of = [&](const array& in) {
+    return fast::rope(in, 128, false, 1e6f, 1.0f, 0, std::nullopt, stream);
+  };
+
+  // Reference: the norm view materialised in an eval of its own.
+  array ref_in = normed_view();
+  eval({ref_in});
+  sync_stream(stream);
+  array ref = rope_of(ref_in);
+  eval({ref});
+  sync_stream(stream);
+
+  // Nothing outside the graph holds the view: the fold may fire.
+  array folded = rope_of(normed_view());
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({folded});
+  sync_stream(stream);
+  const uint64_t folded_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  // The caller holds the view across two evals (this crashed when the
+  // fold claimed it: the second rope read a buffer-less input).
+  array held = normed_view();
+  array first = rope_of(held);
+  before = counters().vk_compute_dispatches.load();
+  eval({first});
+  sync_stream(stream);
+  const uint64_t held_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+  CHECK(held.data_shared_ptr() != nullptr);
+  array second = rope_of(held);
+  eval({second});
+  sync_stream(stream);
+
+  MESSAGE("[rope-norm fold] dispatches folded ", folded_dispatches,
+          " held ", held_dispatches);
+  CHECK_LT(folded_dispatches, held_dispatches);
+  expect_bit_exact(ref, first, stream);
+  expect_bit_exact(ref, second, stream);
+  // The fused path matches the materialised norm at bf16 granularity.
+  CHECK(allclose(ref, folded, 1e-2, 1e-2, false, stream).item<bool>());
+}
