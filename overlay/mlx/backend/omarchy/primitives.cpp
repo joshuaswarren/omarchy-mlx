@@ -6097,6 +6097,13 @@ static int qmv_small_t_device_cap(omarchy::CommandEncoder& encoder, int requeste
 static omarchy::ComputeKernel select_qmv_batch8_wide_kernel(
     uint32_t rows,
     bool fast_2w) {
+  // MLX_OMARCHY_QMV_B8_XSTAGE=1 swaps in the shared-staged-x variant of the
+  // batch8 2W kernel (one x window read per workgroup instead of one per
+  // slot; bit-identical output). Experimental, off by default.
+  if (fast_2w && rows == 8u &&
+      decode_path_override("MLX_OMARCHY_QMV_B8_XSTAGE") > 0) {
+    return omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8XsBF16;
+  }
   switch (rows) {
     case 5u:
       return fast_2w

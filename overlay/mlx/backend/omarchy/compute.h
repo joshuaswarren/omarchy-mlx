@@ -2076,6 +2076,11 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4Batch3LowRegL16S8BF16,
   QmmVecQ4Batch4LowRegL16S8BF16,
   QmmVecQ4Batch4LowRegL32S8BF16,
+  // Wave 10D: shared-staged-x variant of the batch-8 R2S8 2W decode GEMV
+  // (double-buffered 64-word x windows staged cooperatively into shared
+  // memory, one barrier per window; bit-identical output). Env-gated
+  // (MLX_OMARCHY_QMV_B8_XSTAGE). Appended before Count.
+  QmmVecQ4WordSubgroupBatch8R2S8XsBF16,
   Count,
 };
 
