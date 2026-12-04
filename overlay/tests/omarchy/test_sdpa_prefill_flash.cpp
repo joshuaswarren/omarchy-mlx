@@ -834,8 +834,10 @@ TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal ro
       cf_caps.max_compute_shared_memory_size >= 6144u;
   const bool flash_engages = cf8 || cf16;
   // The hoisted-tail twins (k_len % 8 != 0) default on only where measured:
-  // G13C. MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL=1 forces them on any 8x8 part.
-  const bool cf_tail = cf_caps.device_name.find("G13C") != std::string::npos;
+  // G13C and G16S (any k_len there). MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL=1
+  // forces them on any 8x8 part.
+  const bool cf_tail = cf_caps.device_name.find("G13C") != std::string::npos ||
+      cf_caps.device_name.find("G16S") != std::string::npos;
   struct Case {
     int heads;
     int kv_heads;

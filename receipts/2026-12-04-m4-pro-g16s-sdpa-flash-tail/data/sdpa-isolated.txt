@@ -1,0 +1,11 @@
+# tools/sdpa_isolated.py: causal SDPA, batch 1, 32 query heads, 8 KV heads, head_dim 128, bf16,
+# q_len = k_len = L, mean of 10 runs after 3 warm-up runs; max/mean error vs a float32 reference.
+# main (ragged L takes the composed route)
+L=1023 max_err=7.642e-03 mean_err=1.066e-04 ms=6.29
+L=2047 max_err=7.759e-03 mean_err=7.724e-05 ms=21.44
+L=4095 max_err=7.792e-03 mean_err=5.517e-05 ms=81.31
+L=4096 max_err=7.738e-03 mean_err=5.542e-05 ms=34.06   (aligned, flash route in both arms)
+# this change (ragged L takes the TAIL_K=1 flash twin)
+L=1023 max_err=7.812e-03 mean_err=1.072e-04 ms=2.77
+L=2047 max_err=7.593e-03 mean_err=7.779e-05 ms=10.30
+L=4095 max_err=7.774e-03 mean_err=5.512e-05 ms=40.90
