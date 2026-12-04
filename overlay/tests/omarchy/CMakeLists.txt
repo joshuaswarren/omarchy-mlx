@@ -8,7 +8,9 @@ target_include_directories(omarchy_exl3_slc_deq_lavapipe_tests PRIVATE
                            ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
 target_include_directories(omarchy_exl3_slc_deq_lavapipe_tests PRIVATE
                            ${CMAKE_BINARY_DIR}/overlay/mlx/backend/omarchy)
-add_dependencies(omarchy_exl3_slc_deq_lavapipe_tests omarchy_shaders)
+if(TARGET omarchy_shaders)
+  add_dependencies(omarchy_exl3_slc_deq_lavapipe_tests omarchy_shaders)
+endif()
 add_test(NAME omarchy_exl3_slc_deq_lavapipe_tests COMMAND omarchy_exl3_slc_deq_lavapipe_tests)
 
 add_executable(omarchy_sdpa_prefill_select_tests test_sdpa_prefill_select.cpp)
