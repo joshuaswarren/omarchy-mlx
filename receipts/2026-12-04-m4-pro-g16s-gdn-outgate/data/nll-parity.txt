@@ -1,0 +1,17 @@
+=== Qwen3.5-4B 64-tok decode NLL (128 prompt): CPU ref vs GPU BASE vs GPU GDN_COAL+OUTGATE ===
+  CPU_REF         NLL=2.675070 ppl=14.5134
+  GPU_BASE        NLL=2.676086 ppl=14.5281
+  GPU_OUTGATE     NLL=2.676086 ppl=14.5281
+  GPU_GDN_COAL    NLL=2.678220 ppl=14.5592
+  agree vs CPU_REF GPU_BASE      : 0.9531 (61/64)
+  agree vs CPU_REF GPU_OUTGATE   : 0.9531 (61/64)
+  agree vs CPU_REF GPU_GDN_COAL  : 0.9844 (63/64)
+
+=== Qwen3.5-4B 128-tok decode NLL (512 prompt): BASE vs SDPA_OUTGATE vs GDN_DEC_COALESCED ===
+  BASE            decode128 NLL=2.129481 ppl=8.4105
+  OUTGATE         decode128 NLL=2.129481 ppl=8.4105
+  GDN_DEC_COAL    decode128 NLL=2.127661 ppl=8.3952
+  BOTH            decode128 NLL=2.127661 ppl=8.3952
+  top1_agree OUTGATE vs BASE: 1.0000 (128/128)
+  top1_agree GDN_DEC_COAL vs BASE: 0.9922 (127/128)
+  top1_agree BOTH vs BASE: 0.9922 (127/128)
