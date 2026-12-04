@@ -26149,9 +26149,29 @@ void DepthAttention::eval_gpu(
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
 
   const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
+  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+  const bool split_forced =
+      split_env != nullptr && std::strcmp(split_env, "1") == 0;
+  const char* vec4_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_VEC4");
+  const bool vec4_on =
+      !(vec4_env != nullptr && std::strcmp(vec4_env, "0") == 0);
+  if (use_sg32 && vec4_on && !split_forced && D <= 3072 && (D & 3) == 0 &&
+      (params.lhs_offset & 3u) == 0u && (params.rhs_offset & 3u) == 0u &&
+      (params.aux_offset & 3u) == 0u && (params.output_offset & 3u) == 0u &&
+      inkling_caps_ok(s, 4u, 256u, 1152u)) {
+    std::array<omarchy::ComputeBinding, 4> bindings{
+        binding(b), binding(p), binding(q), binding(out)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::DepthAttentionVec4Sg32F32,
+        bindings,
+        params,
+        checked_u32(N, tag, out),
+        checked_u32(Q, tag, out),
+        1u);
+    return;
+  }
   const uint32_t dch = (checked_u32(D, tag, out) + 255u) / 256u;
   const uint32_t mch = (checked_u32(K, tag, out) + 4u) / 4u;
-  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
   const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
   if (use_sg32 && !split_off && dch > 1u &&
       N * static_cast<size_t>(Q) <= 32u &&
@@ -27970,9 +27990,34 @@ void DepthAttentionNorm::eval_gpu(
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
 
   const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
+  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+  const bool split_forced =
+      split_env != nullptr && std::strcmp(split_env, "1") == 0;
+  const char* vec4_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_VEC4");
+  const bool vec4_on =
+      !(vec4_env != nullptr && std::strcmp(vec4_env, "0") == 0);
+  if (use_sg32 && vec4_on && !split_forced && D <= 3072 && (D & 3) == 0 &&
+      (params.lhs_offset & 3u) == 0u && (params.rhs_offset & 3u) == 0u &&
+      (params.aux_offset & 3u) == 0u && (params.shape[0] & 3u) == 0u &&
+      (params.output_offset & 3u) == 0u &&
+      inkling_caps_ok(s, 5u, 256u, 1152u)) {
+    std::array<omarchy::ComputeBinding, 5> bindings{
+        binding(blocks),
+        binding(partial),
+        binding(queries),
+        binding(nw),
+        binding(out)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::DepthAttentionNormVec4Sg32BF16,
+        bindings,
+        params,
+        checked_u32(N, tag, out),
+        checked_u32(Q, tag, out),
+        1u);
+    return;
+  }
   const uint32_t dch = (checked_u32(D, tag, out) + 255u) / 256u;
   const uint32_t mch = (checked_u32(K, tag, out) + 4u) / 4u;
-  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
   const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
   if (use_sg32 && !split_off && dch > 1u &&
       N * static_cast<size_t>(Q) <= 32u &&
