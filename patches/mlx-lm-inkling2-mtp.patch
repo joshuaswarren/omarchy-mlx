@@ -1,9 +1,9 @@
 diff --git a/mlx_lm/models/inkling2/mtp.py b/mlx_lm/models/inkling2/mtp.py
 new file mode 100644
-index 00000000..290abe6
+index 00000000..10a4b64
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/mtp.py
-@@ -0,0 +1,967 @@
+@@ -0,0 +1,982 @@
 +# Copyright © 2026 Apple Inc.
 +
 +"""DSpark multi-token-prediction draft head for Inkling 2.
@@ -454,7 +454,14 @@ index 00000000..290abe6
 +
 +        if quant_bits is None:
 +            env_q = os.environ.get("MLX_OMARCHY_MTP_QUANT_BITS", "").strip()
-+            quant_bits = int(env_q) if env_q in ("4", "8") else 0
++            if env_q in ("0", "4", "8"):
++                quant_bits = int(env_q)
++            else:
++                # Default 4-bit quantization for the MTP draft transformer layers
++                # (523.7 MB BF16 -> ~138 MB Q4) when the draft head is quantized;
++                # target verify preserves exact greedy tokens. Opt out via
++                # MLX_OMARCHY_MTP_QUANT_BITS=0.
++                quant_bits = 4 if mode in ("q4", "q8") else 0
 +        if quant_bits in (4, 8) and self.args.hidden_size % 64 == 0:
 +            for layer in self.layers:
 +                nn.quantize(
@@ -903,6 +910,12 @@ index 00000000..290abe6
 +        yield mx.array([anchor], mx.uint32), logprobs, False
 +
 +        ntoks = 1
++        # Early first-batch flush around synchronous MTP verify rounds so the
++        # GPU starts layer 0 while the host encodes the rest of the graph
++        # (restored on exit; honors any explicit MLX_OMARCHY_BATCH_FIRST).
++        _bf_set = "MLX_OMARCHY_BATCH_FIRST" not in os.environ
++        if _bf_set:
++            os.environ["MLX_OMARCHY_BATCH_FIRST"] = "64"
 +        try:
 +            while ntoks < max_tokens:
 +                num_draft = min(max_tokens - ntoks, max_draft)
@@ -950,6 +963,8 @@ index 00000000..290abe6
 +                mtp.stage_f_rnn(taps[keep - 1])
 +                anchor, anchor_pos = toks[n], anchor_pos + keep
 +        finally:
++            if _bf_set:
++                os.environ.pop("MLX_OMARCHY_BATCH_FIRST", None)
 +            _set_conv_capture(model_cache, False)
 +
 +

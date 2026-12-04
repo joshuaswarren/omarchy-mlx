@@ -1,0 +1,196 @@
+diff --git a/mlx_lm/models/inkling2/layers.py b/mlx_lm/models/inkling2/layers.py
+--- a/mlx_lm/models/inkling2/layers.py
++++ b/mlx_lm/models/inkling2/layers.py
+@@ -1,6 +1,7 @@
+ # Copyright © 2026 Apple Inc.
+ 
+ import math
++import os
+ from functools import partial
+ from typing import Any
+ 
+@@ -340,6 +341,58 @@
+         )
+         self.eps = args.rms_norm_eps
+ 
++    def _ensure_packed_qkvrg(self):
++        if self.training or os.environ.get("MLX_OMARCHY_INKLING_FUSED_QKV", "1") == "0":
++            return None, None
++        projs = (
++            self.q_proj,
++            self.r_proj,
++            self.gate_proj,
++            self.sink_proj,
++            self.k_proj,
++            self.v_proj,
++        )
++        if not all(
++            isinstance(p, nn.QuantizedLinear)
++            and p.bits == 4
++            and p.group_size == 64
++            and getattr(p, "mode", "affine") == "affine"
++            and getattr(p, "bias", None) is None
++            and p.weight.ndim == 2
++            for p in projs
++        ):
++            return None, None
++        sig = tuple((id(p.weight), id(p.scales), id(p.biases)) for p in projs)
++        if getattr(self, "_packed_qkvrg_sig", None) == sig:
++            return self._packed_qkvrg, self._packed_qrgs
++        if (
++            len({(p.weight.dtype, p.scales.dtype, p.biases.dtype) for p in projs}) != 1
++            or len({(p.weight.shape[1], p.scales.shape[1], p.biases.shape[1]) for p in projs}) != 1
++        ):
++            return None, None
++        w = mx.concatenate([p.weight for p in projs], axis=0)
++        s = mx.concatenate([p.scales for p in projs], axis=0)
++        b = mx.concatenate([p.biases for p in projs], axis=0)
++        mx.eval(w, s, b)
++        offs = [0]
++        for p in projs:
++            offs.append(offs[-1] + p.weight.shape[0])
++        for i, p in enumerate(projs):
++            p.weight = w[offs[i] : offs[i + 1]]
++            p.scales = s[offs[i] : offs[i + 1]]
++            p.biases = b[offs[i] : offs[i + 1]]
++        self._packed_qkvrg = (w, s, b, tuple(offs))
++        self._packed_qrgs = (
++            w[: offs[4]],
++            s[: offs[4]],
++            b[: offs[4]],
++            tuple(offs[:5]),
++        )
++        self._packed_qkvrg_sig = tuple(
++            (id(p.weight), id(p.scales), id(p.biases)) for p in projs
++        )
++        return self._packed_qkvrg, self._packed_qrgs
++
+     def _attend(
+         self,
+         hidden_states: mx.array,
+@@ -349,10 +402,15 @@
+         relative_states: mx.array,
+         cache: Any | None,
+         tau: mx.array | None = None,
++        *,
++        gate: mx.array | None = None,
++        sinks: mx.array | None = None,
+     ) -> mx.array:
+         B, L, _ = hidden_states.shape
+-        gate = self.gate_proj(hidden_states)
+-        sinks = self.sink_proj(hidden_states)
++        if gate is None:
++            gate = self.gate_proj(hidden_states)
++        if sinks is None:
++            sinks = self.sink_proj(hidden_states)
+ 
+         query_states = query_states.reshape(B, L, self.num_heads, -1)
+         key_states = key_states.reshape(B, L, self.num_key_value_heads, -1)
+@@ -786,6 +844,66 @@
+     ) -> mx.array:
+         kv_cache = cache[0] if cache is not None else None
+         mtp_cap = cache is not None and getattr(cache[1], "mtp_capture", False)
++        if hidden_states.shape[0] == 1 and hidden_states.shape[1] == 1:
++            packed_all, packed_qrgs = self._ensure_packed_qkvrg()
++            if (
++                packed_all is not None
++                and hidden_states is key_hidden_states
++                and hidden_states is value_hidden_states
++            ):
++                w, s, b, offs = packed_all
++                fused = mx.quantized_matmul(
++                    hidden_states, w, scales=s, biases=b, transpose=True, group_size=64, bits=4
++                )
++                key_states, conv_states[0] = self.k_sconv(
++                    fused[..., offs[4] : offs[5]],
++                    conv_states[0],
++                    conv_mask,
++                    mtp_capture=mtp_cap,
++                )
++                value_states, conv_states[1] = self.v_sconv(
++                    fused[..., offs[5] : offs[6]],
++                    conv_states[1],
++                    conv_mask,
++                    mtp_capture=mtp_cap,
++                )
++                return self._attend(
++                    hidden_states,
++                    fused[..., offs[0] : offs[1]],
++                    key_states,
++                    value_states,
++                    fused[..., offs[1] : offs[2]],
++                    kv_cache,
++                    gate=fused[..., offs[2] : offs[3]],
++                    sinks=fused[..., offs[3] : offs[4]],
++                )
++            if packed_qrgs is not None:
++                w, s, b, offs = packed_qrgs
++                qrgs = mx.quantized_matmul(
++                    hidden_states, w, scales=s, biases=b, transpose=True, group_size=64, bits=4
++                )
++                key_states, conv_states[0] = self.k_sconv(
++                    self.k_proj(key_hidden_states),
++                    conv_states[0],
++                    conv_mask,
++                    mtp_capture=mtp_cap,
++                )
++                value_states, conv_states[1] = self.v_sconv(
++                    self.v_proj(value_hidden_states),
++                    conv_states[1],
++                    conv_mask,
++                    mtp_capture=mtp_cap,
++                )
++                return self._attend(
++                    hidden_states,
++                    qrgs[..., offs[0] : offs[1]],
++                    key_states,
++                    value_states,
++                    qrgs[..., offs[1] : offs[2]],
++                    kv_cache,
++                    gate=qrgs[..., offs[2] : offs[3]],
++                    sinks=qrgs[..., offs[3] : offs[4]],
++                )
+         key_states, conv_states[0] = self.k_sconv(
+             self.k_proj(key_hidden_states),
+             conv_states[0],
+@@ -846,17 +964,38 @@
+         )
+ 
+         offset = kv_cache.offset if kv_cache is not None else 0
+-        if hidden_states.shape[1] == 1 and not isinstance(offset, mx.array):
++        seq_len = hidden_states.shape[1]
++        if not isinstance(offset, mx.array) and (offset + seq_len) <= self.log_scaling_n_floor:
++            tau = 1.0
++        elif seq_len == 1 and not isinstance(offset, mx.array):
+             tau = 1.0 + self.log_scaling_alpha * math.log(
+                 max((offset + 1) / self.log_scaling_n_floor, 1.0)
+             )
+         else:
+-            position_ids = _positions(offset, hidden_states.shape[1]).astype(mx.float32)
++            position_ids = _positions(offset, seq_len).astype(mx.float32)
+             tau = (
+                 1.0
+                 + self.log_scaling_alpha
+                 * mx.log(mx.maximum((position_ids + 1) / self.log_scaling_n_floor, 1.0))
+             )[..., None, None]
++        if hidden_states.shape[0] == 1 and seq_len == 1:
++            _, packed_qrgs = self._ensure_packed_qkvrg()
++            if packed_qrgs is not None:
++                w, s, b, offs = packed_qrgs
++                qrgs = mx.quantized_matmul(
++                    hidden_states, w, scales=s, biases=b, transpose=True, group_size=64, bits=4
++                )
++                return self._attend(
++                    hidden_states,
++                    qrgs[..., offs[0] : offs[1]],
++                    key_states,
++                    value_states,
++                    qrgs[..., offs[1] : offs[2]],
++                    kv_cache,
++                    tau=tau,
++                    gate=qrgs[..., offs[2] : offs[3]],
++                    sinks=qrgs[..., offs[3] : offs[4]],
++                )
+         return self._attend(
+             hidden_states,
+             self.q_proj(hidden_states),

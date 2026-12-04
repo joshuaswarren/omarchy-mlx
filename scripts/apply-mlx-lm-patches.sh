@@ -101,6 +101,7 @@ SERIES_PATCHES=(
   mlx-lm-inkling2-q8kv-routing.patch
   mlx-lm-inkling2-q8kv-multitoken.patch
   mlx-lm-inkling2-relattn.patch
+  mlx-lm-inkling2-qkvrg-tau.patch
 )
 series_already_applied() {
   local name="$1"
@@ -570,6 +571,11 @@ apply mlx-lm-inkling2-q8kv-multitoken.patch
 # Inkling-2 prefill (L > 16) attention through mx.fast.inkling_relative_attention,
 # the fused Vulkan twin of the Metal relative_attention kernel.
 apply mlx-lm-inkling2-relattn.patch
+# Inkling-2 Wave 10A structural dispatch collapse: zero-extra-RAM packed Q4
+# QKVRGS single-dispatch projection at B=1, L=1 (6->1 on shared-input sliding
+# layers, 4->1 on split-input layers; opt out MLX_OMARCHY_INKLING_FUSED_QKV=0)
+# plus FullAttention tau=1.0 scalar fast path whenever offset + L <= n_floor.
+apply mlx-lm-inkling2-qkvrg-tau.patch
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
 # requested adapter per request without reloading base weights, and restore the
