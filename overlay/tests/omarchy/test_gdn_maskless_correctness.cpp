@@ -509,3 +509,42 @@ TEST_CASE("GDN recur32 masked prefill skips masked tokens (left padding and hole
     }
   }
 }
+
+TEST_CASE("GDN recur8 lanes_8 route matches fp64 reference") {
+  if (!compute_available()) return;
+  // The recur8 kernel (llama.cpp#33645 lanes_8 port) runs inside the
+  // recur32 route for the maskless T >= 128 shape; RECUR8=1 makes the
+  // selection explicit in case a build defaults it off. T=127 keeps the
+  // recur32 kernel - the fallback leg of the same gate.
+  EnvGuard guard32("MLX_OMARCHY_GDN_RECUR32", "1");
+  EnvGuard guard8("MLX_OMARCHY_GDN_RECUR8", "1");
+  Stream stream = gpu_stream();
+  for (int rep : {1, 2, 3}) {
+    for (int T : {127, 128, 129, 192, 352, 512, 519}) {
+      CAPTURE(T);
+      CAPTURE(rep);
+      check_case(T, rep, stream);
+    }
+  }
+  for (int rep : {1, 2}) {
+    for (int T : {128, 512, 519}) {
+      check_case_nonzero_state(T, rep, stream);
+    }
+  }
+}
+
+TEST_CASE("GDN recur8 disabled falls back to recur32 unchanged") {
+  if (!compute_available()) return;
+  // RECUR8=0 restores the 32-lane recur32 kernel for the same shapes;
+  // the sweep must still meet the fp64 tolerance.
+  EnvGuard guard32("MLX_OMARCHY_GDN_RECUR32", "1");
+  EnvGuard guard8("MLX_OMARCHY_GDN_RECUR8", "0");
+  Stream stream = gpu_stream();
+  for (int rep : {1, 2}) {
+    for (int T : {128, 352, 512}) {
+      CAPTURE(T);
+      CAPTURE(rep);
+      check_case(T, rep, stream);
+    }
+  }
+}
