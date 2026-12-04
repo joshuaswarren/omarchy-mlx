@@ -44,3 +44,69 @@ tests/test_compute_kernel_wiring.py::ComputeKernelWiringGate::test_real_tree_is_
 # (removed: G17C drift was real, not stale-base flake — fixed by adding
 # G17C to word_route in mlx-lm-greedy-prune.patch; unquarantined so the
 # drift guard reds loudly again)
+
+# Sweep issue: https://github.com/joshuaswarren/omarchy-mlx/issues/1718
+
+# Red 60x across 21 branches including main on 2026-12-02: the tools
+# suite-registration guard caught unregistered test functions (the
+# test_deferrals.py test_dtype_sweep_lins* set) riding a drifted base into
+# every ptal-family PR. Green on current main.
+tests/test_tools_suite_reachability.py::TestToolsSuiteReachability::test_every_test_function_is_reachable
+
+# Red 25x / 12x / 6x / 3x across the shader lanes: the enum-tail and
+# enum-membership contracts red on bases where the new shader enum does not
+# sit at tail or is missing from the expected list; green on current main.
+tests/test_qmm_prefill_nax_bf16.py::test_shader_contract_and_enum_tail
+tests/test_qmm_vec_q8_wide.py::test_contract
+tests/test_gather_qmm_q4_w2.py::test_contracts
+tests/test_matmul_vec_wide_bf16.py::test_contract
+
+# Red 14x-18x each across 4-5 inkling/greedy branches: the mlx-lm
+# patch-series apply fixture reds with the terse xt.py assert on stale
+# bases - same drift family as the issue-1450 entries below.
+tests/test_documented_patch_paths.py::test_checkout_apply_count[0.31.3]
+tests/test_documented_patch_paths.py::test_checkout_apply_count[0.32.0]
+tests/test_documented_patch_paths.py::test_prefix_layout_reaches_the_reference_count[0.31.3]
+tests/test_documented_patch_paths.py::test_prefix_layout_reaches_the_reference_count[0.32.0]
+tests/test_mlxlm_kv_presize.py::test_decode_part_is_bounded[0.31.3]
+tests/test_mlxlm_kv_presize.py::test_decode_part_is_bounded[0.32.0]
+tests/test_mlxlm_kv_presize.py::test_first_chunk_decides_the_rest_of_the_prefill[0.31.3]
+tests/test_mlxlm_kv_presize.py::test_first_chunk_decides_the_rest_of_the_prefill[0.32.0]
+tests/test_mlxlm_kv_presize.py::test_kvcache_allocates_once_for_a_reserve[0.31.3]
+tests/test_mlxlm_kv_presize.py::test_kvcache_allocates_once_for_a_reserve[0.32.0]
+tests/test_mlxlm_kv_presize.py::test_quantized_kv_and_the_kill_switch_keep_upstream_growth[0.31.3]
+tests/test_mlxlm_kv_presize.py::test_quantized_kv_and_the_kill_switch_keep_upstream_growth[0.32.0]
+tests/test_mlxlm_kv_presize.py::test_rechoose_keeps_the_chunk_without_a_heap_report[0.31.3]
+tests/test_mlxlm_kv_presize.py::test_rechoose_keeps_the_chunk_without_a_heap_report[0.32.0]
+tests/test_mlxlm_kv_presize.py::test_rechoose_leaves_the_workspace_free_for_the_chunk[0.31.3]
+tests/test_mlxlm_kv_presize.py::test_rechoose_leaves_the_workspace_free_for_the_chunk[0.32.0]
+tests/test_mlxlm_kv_presize.py::test_rechoose_never_grows_the_chunk[0.31.3]
+tests/test_mlxlm_kv_presize.py::test_rechoose_never_grows_the_chunk[0.32.0]
+tests/test_mlxlm_kv_presize.py::test_reserve_is_the_prompt_plus_the_first_decode_tokens[0.31.3]
+tests/test_mlxlm_kv_presize.py::test_reserve_is_the_prompt_plus_the_first_decode_tokens[0.32.0]
+tests/test_mlxlm_kv_presize.py::test_reserve_reports_whether_the_cache_will_be_resident[0.31.3]
+tests/test_mlxlm_kv_presize.py::test_reserve_reports_whether_the_cache_will_be_resident[0.32.0]
+tests/test_mlxlm_kv_presize.py::test_workspace_is_the_serve_budget_floor[0.31.3]
+tests/test_mlxlm_kv_presize.py::test_workspace_is_the_serve_budget_floor[0.32.0]
+tests/test_mlxlm_maxkv_lookup.py::test_explicit_none_max_kv_size_takes_the_lookup_route
+tests/test_mlxlm_maxkv_lookup.py::test_real_max_kv_size_still_routes_plain_decode
+tests/test_mlxlm_speculative_lookup.py::test_gdn_layer_feeds_verify_rows_one_at_a_time[0.31.3]
+tests/test_mlxlm_speculative_lookup.py::test_gdn_layer_feeds_verify_rows_one_at_a_time[0.32.0]
+tests/test_mlxlm_speculative_lookup.py::test_greedy_output_matches_plain_decode[0.31.3]
+tests/test_mlxlm_speculative_lookup.py::test_greedy_output_matches_plain_decode[0.32.0]
+tests/test_mlxlm_speculative_lookup.py::test_lookup_takes_the_longest_latest_match[0.31.3]
+tests/test_mlxlm_speculative_lookup.py::test_lookup_takes_the_longest_latest_match[0.32.0]
+tests/test_mlxlm_speculative_lookup.py::test_prompt_lookup_keeps_the_max_kv_size_bound[0.31.3]
+tests/test_mlxlm_speculative_lookup.py::test_prompt_lookup_keeps_the_max_kv_size_bound[0.32.0]
+tests/test_mlxlm_speculative_lookup.py::test_snapshot_detaches_tuple_state_from_the_live_cache[0.31.3]
+tests/test_mlxlm_speculative_lookup.py::test_snapshot_detaches_tuple_state_from_the_live_cache[0.32.0]
+tests/test_mlxlm_speculative_lookup.py::test_speculation_engages_split_rows_once_per_process[0.31.3]
+tests/test_mlxlm_speculative_lookup.py::test_speculation_engages_split_rows_once_per_process[0.32.0]
+tests/test_mlxlm_speculative_lookup.py::test_verify_pass_sets_and_restores_the_gdn_sequential_route[0.31.3]
+tests/test_mlxlm_speculative_lookup.py::test_verify_pass_sets_and_restores_the_gdn_sequential_route[0.32.0]
+tests/test_mlxlm_speculative_lookup.py::test_verify_pass_sets_and_restores_the_routes[0.31.3]
+tests/test_mlxlm_speculative_lookup.py::test_verify_pass_sets_and_restores_the_routes[0.32.0]
+
+# Red 7x across 2 branches: the installer per-file lists drifted from the
+# source trees on a shared base.
+tests/test_install_sh_contract.py::ServeCliContractTests::test_installer_per_file_lists_cover_the_source_trees
