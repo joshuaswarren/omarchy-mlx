@@ -31,7 +31,7 @@ uint bf16_rne(float f) {
   return (bits >> 16u) & 0xFFFFu;
 }
 
-float bf16_f(uint bits) { return unpackHalf2x16(bits << 16).x; }
+float bf16_f(uint bits) { return uintBitsToFloat(bits << 16); }
 
 // Stable selection sort of the routed slots by expert id ascending; unrouted
 // ids (>= experts) stop the walk. Nibble slots, 0xf-terminated.

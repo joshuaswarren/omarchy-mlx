@@ -19,6 +19,7 @@ layout(set = 0, binding = 1, std430) readonly buffer DescBuf   { uint desc_d[]; 
 layout(set = 0, binding = 2, std430) readonly buffer CountsBuf { uint counts[]; };
 layout(set = 0, binding = 3, std430) readonly buffer ColdWorkBuf { uint cold_work[]; };
 layout(set = 0, binding = 4, std430) buffer DownBfBuf   { uint16_t down_bf[]; };
+layout(set = 0, binding = 5, std430) readonly buffer LutBuf    { uint16_t lut[]; };
 
 layout(push_constant) uniform Params {
   uint count; uint operation; uint lhs_size; uint rhs_size; uint reduce_size;
@@ -43,8 +44,9 @@ uint bf16_rne(float f) {
 float f16(uint bits) { return unpackHalf2x16(bits & 0xFFFFu).x; }
 
 float scale_at(uint base, uint c, uint signs) {
-  if (signs != 0u) return (((desc_d[base + c / 16u] >> (c % 16u)) & 1u) != 0u) ? -1.0 : 1.0;
-  return f16(uint(desc_d[base + c]));
+  // the marshaled sv/bias offsets address the bound LUT buffer
+  if (signs != 0u) return (((uint(lut[base + c / 16u]) >> (c % 16u)) & 1u) != 0u) ? -1.0 : 1.0;
+  return f16(uint(lut[base + c]));
 }
 
 // The 128-pt Hadamard: two component butterflies + five subgroup-xor stages.
@@ -81,7 +83,7 @@ void main() {
   vec4 sv_v = vec4(0.0), bias_v = vec4(0.0);
   for (uint j = 0u; j < 4u; ++j) {
     sv_v[j] = scale_at(sv_base, n0 + j, signs);
-    if (hb != 0u) bias_v[j] = f16(uint(desc_d[bias_base + n0 + j]));
+    if (hb != 0u) bias_v[j] = f16(uint(lut[bias_base + n0 + j]));
   }
   const uint rem = min(128u, count - g0);
   for (uint r = sg; r < rem; r += 8u) {

@@ -19,7 +19,7 @@ layout(push_constant) uniform Params {
   uint aux_size; uint aux_offset; uint matrix_m; uint matrix_n; uint matrix_k;
 } pc;
 
-const uint OFFSETS_WORD = 1016u;  // 1024 - 8
+const uint OFFSETS_WORD = 1024u;  // 1024 keeps WORK_WORDS clear of the offsets under saturation
 const uint WORK_WORDS = 8u;
 const uint MAX_WORK = 1016u;
 const uint SWIGLU_ARG = 1152u;

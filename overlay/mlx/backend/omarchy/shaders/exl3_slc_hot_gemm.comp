@@ -39,6 +39,7 @@ layout(set = 0, binding = 6, std430) readonly buffer DescDBuf  { uint desc_d[]; 
 layout(set = 0, binding = 7, std430) buffer RgBatchBuf  { uint16_t rg_batch[]; };
 layout(set = 0, binding = 8, std430) buffer DxBatchBuf  { uint16_t dx_batch[]; };
 layout(set = 0, binding = 9, std430) buffer DownBfBuf   { uint16_t down_bf[]; };
+layout(set = 0, binding = 11, std430) readonly buffer LutBufHot { uint16_t lut[]; };
 // the SwiGLU caps ride a tiny bound buffer (the push ABI has no float slots):
 // caps[0] = floatBitsToUint(gate_cap), caps[1] = floatBitsToUint(up_cap)
 layout(set = 0, binding = 10, std430) readonly buffer CapsBuf { uint caps[]; };
@@ -80,8 +81,9 @@ shared float16_t sB0[8u][MAT * MAT], sB1[8u][MAT * MAT];
 float f16(uint bits) { return unpackHalf2x16(bits & 0xFFFFu).x; }
 
 float scale_at(uint base, uint c, uint signs) {
-  if (signs != 0u) return (((desc[base + c / 16u] >> (c % 16u)) & 1u) != 0u) ? -1.0 : 1.0;
-  return f16(uint(desc[base + c]));
+  // the marshaled su/sv/bias offsets address the bound LUT buffer
+  if (signs != 0u) return (((uint(lut[base + c / 16u]) >> (c % 16u)) & 1u) != 0u) ? -1.0 : 1.0;
+  return f16(uint(lut[base + c]));
 }
 
 uint bf16_rne(float f) {
@@ -142,10 +144,18 @@ void main() {
   const uint sg_n = sg & 3u;
   const uint my_m0 = sg_m * 32u;
   const uint my_rem = (my_m0 < rem) ? min(32u, rem - my_m0) : 0u;
-  const uint w_nt = ((bi * (N_FIX / 128u)) + tgx) * (128u * K_FIX);
+  const uint w_nt = ((bi * (N_FIX / 128u)) + tgx) * 128u;  // the row base; the *K_FIX happens at the element index
 
   // GEMM: all subgroups run the staging loop (A rows past rem load zero)
   // so every barrier is uniform; the tail strips just accumulate zeros.
+  coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator> acc00 =
+      coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(float(0));
+  coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator> acc01 =
+      coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(float(0));
+  coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator> acc10 =
+      coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(float(0));
+  coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator> acc11 =
+      coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(float(0));
   for (uint sl = 0u; sl < 8u; ++sl) {
     const uint k0 = sl * KSL;
     for (uint kk = 0u; kk < KSL; kk += MAT) {
@@ -168,14 +178,6 @@ void main() {
       coopMatLoad(a1, sA1[sg], 0u, MAT, gl_CooperativeMatrixLayoutRowMajor);
       coopMatLoad(b0, sB0[sg], 0u, MAT, gl_CooperativeMatrixLayoutRowMajor);
       coopMatLoad(b1, sB1[sg], 0u, MAT, gl_CooperativeMatrixLayoutRowMajor);
-      coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator> acc00 =
-          coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(float(0));
-      coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator> acc01 =
-          coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(float(0));
-      coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator> acc10 =
-          coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(float(0));
-      coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator> acc11 =
-          coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(float(0));
       acc00 = coopMatMulAdd(a0, b0, acc00);
       acc01 = coopMatMulAdd(a0, b1, acc01);
       acc10 = coopMatMulAdd(a1, b0, acc10);
@@ -199,7 +201,7 @@ void main() {
   for (uint j = 0u; j < 4u; ++j) {
     const uint c = n0 + 4u * lane + j;
     sv_v[j] = scale_at(sv_base, c, signs);
-    if (hb != 0u) bias_v[j] = f16(uint(desc[bias_base + c]));
+    if (hb != 0u) bias_v[j] = f16(uint(lut[bias_base + c]));
     if (mode == 1u) {
       const uint dd = expert * pc.matrix_n;
       sd_v[j] = scale_at(desc_d[dd + 2u], c, desc_d[dd + 14u]);  // su, su_signs
@@ -213,20 +215,20 @@ void main() {
       const uint bo = (boff + g0 + r) * N_FIX + n0 + 4u * lane;
       float gate[4], term[4];
       uint act[4];
-      gate[0] = unpackHalf2x16(uint(rg_batch[bo + 0u]) << 16).x;  // bf16 bits -> f32
-      gate[1] = unpackHalf2x16(uint(rg_batch[bo + 1u]) << 16).x;
-      gate[2] = unpackHalf2x16(uint(rg_batch[bo + 2u]) << 16).x;
-      gate[3] = unpackHalf2x16(uint(rg_batch[bo + 3u]) << 16).x;
+      gate[0] = uintBitsToFloat(uint(rg_batch[bo + 0u]) << 16);  // bf16 bits -> f32
+      gate[1] = uintBitsToFloat(uint(rg_batch[bo + 1u]) << 16);
+      gate[2] = uintBitsToFloat(uint(rg_batch[bo + 2u]) << 16);
+      gate[3] = uintBitsToFloat(uint(rg_batch[bo + 3u]) << 16);
       for (uint j = 0u; j < 4u; ++j)
         term[j] = (hb == 0u) ? (v[j] * 0.08838834764831845) * sv_v[j]
                              : term_hoist(v[j], sv_v[j], bias_v[j], hb);
       for (uint j = 0u; j < 4u; ++j)
         act[j] = bf16_rne(epi_swiglu(gate[j], term[j], unpackHalf2x16(caps[0] << 16).x * 0.0 + uintBitsToFloat(caps[0]), uintBitsToFloat(caps[1])));
       vec4 rv;
-      rv[0] = unpackHalf2x16(act[0] << 16).x * sd_v[0];
-      rv[1] = unpackHalf2x16(act[1] << 16).x * sd_v[1];
-      rv[2] = unpackHalf2x16(act[2] << 16).x * sd_v[2];
-      rv[3] = unpackHalf2x16(act[3] << 16).x * sd_v[3];
+      rv[0] = uintBitsToFloat(act[0] << 16) * sd_v[0];
+      rv[1] = uintBitsToFloat(act[1] << 16) * sd_v[1];
+      rv[2] = uintBitsToFloat(act[2] << 16) * sd_v[2];
+      rv[3] = uintBitsToFloat(act[3] << 16) * sd_v[3];
       rv = hadamard4(rv, lane);
       dx_batch[bo + 0u] = uint16_t(packHalf2x16(vec2(rv[0] * 0.08838834764831845, 0.0)) & 0xFFFFu);
       dx_batch[bo + 1u] = uint16_t(packHalf2x16(vec2(rv[1] * 0.08838834764831845, 0.0)) & 0xFFFFu);

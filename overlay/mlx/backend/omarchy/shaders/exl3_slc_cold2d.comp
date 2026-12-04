@@ -43,7 +43,7 @@ const uint EXP_NSTRIDE = 10u;
 const uint EXP_HALVES  = 12u;
 const uint EXP_CODEBOOK = 13u;
 
-const uint OFFSETS_WORD = 1016u;
+const uint OFFSETS_WORD = 1024u;  // 1024 leaves WORK_WORDS=8 clear of the offsets under saturation
 const uint WORK_WORDS = 8u;
 
 const uint MAT = 16u;
@@ -52,7 +52,7 @@ shared float16_t sL[8u][MAT][MAT];      // per subgroup: [16k][16m]
 shared float16_t sR[8u][MAT][MAT2];  // per subgroup: [16k][32n]
 shared float16_t wt[2u][2048u];       // half4 units: 2 buffers x 4 folds x 128
 shared float part[64u * 32u];         // the Split-K staging: [64 fold-rows][32]
-shared float sT[MAT * MAT2];          // the coopmat store target, [16m][32n] row-major
+shared float sT[8u][MAT * MAT2];      // per-subgroup coopmat store targets, [16m][32n] row-major
 
 float f16v(uint bits) { return unpackHalf2x16(bits & 0xFFFFu).x; }
 
@@ -165,7 +165,7 @@ void main() {
       for (uint i = lane; i < MAT * MAT; i += 32u) {
         const uint kk = i / MAT, m = i % MAT;
         const uint gm = g0 + m;
-        sL[sg][kk][m] = (gm < count)
+        sL[sg][m][kk] = (gm < count)
             ? float16_t(f16v(uint(X[row_x(gm, mbase, exp_off, x_div, x_sorted) * K + 16u * k_sg + step * 16u + kk])))
             : float16_t(0.0);
       }
@@ -185,14 +185,14 @@ void main() {
       acc = coopMatMulAdd(a, b, acc);
       barrier();
     }
-    coopMatStore(acc, sT, 0u, MAT2, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc, sT[sg], 0u, MAT2, gl_CooperativeMatrixLayoutRowMajor);
     barrier();
     // fold the 8 subgroups' partials: fold sg staged at rows sg*8..sg*8+7.
     if (hy < 8u) {
       const uint prow = sg * 8u + hy;
       for (uint j = 0u; j < 4u; ++j) {
-        part[prow * 32u + hx + j]        = sT[hy * MAT2 + hx + j];
-        part[prow * 32u + hx + 16u + j]  = sT[hy * MAT2 + hx + 16u + j];
+        part[prow * 32u + hx + j]        = sT[sg][hy * MAT2 + hx + j];
+        part[prow * 32u + hx + 16u + j]  = sT[sg][hy * MAT2 + hx + 16u + j];
       }
     }
     barrier();
@@ -208,8 +208,8 @@ void main() {
       if (hy < 8u) {
         const uint prow = sg * 8u + hy;
         for (uint j = 0u; j < 4u; ++j) {
-          part[prow * 32u + hx + j]        = sT[(hy + 8u) * MAT2 + hx + j];
-          part[prow * 32u + hx + 16u + j]  = sT[(hy + 8u) * MAT2 + hx + 16u + j];
+          part[prow * 32u + hx + j]        = sT[sg][(hy + 8u) * MAT2 + hx + j];
+          part[prow * 32u + hx + 16u + j]  = sT[sg][(hy + 8u) * MAT2 + hx + 16u + j];
         }
       }
       barrier();
@@ -263,7 +263,7 @@ void main() {
       for (uint ii = lane; ii < MAT * MAT; ii += 32u) {
         const uint kk = ii / MAT, m = ii % MAT;
         const uint gm = m_base + m;
-        sL[sg][kk][m] = (mine && gm < count)
+        sL[sg][m][kk] = (mine && gm < count)
             ? float16_t(f16v(uint(X[row_x(gm, mbase, exp_off, x_div, x_sorted) * K + (c0 + i) * 16u + kk])))
             : float16_t(0.0);
       }
@@ -310,12 +310,12 @@ void main() {
     }
   }
   // scatter tot into sums for this subgroup's 16-row M-slice.
-  coopMatStore(tot, sT, 0u, MAT2, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatStore(tot, sT[sg], 0u, MAT2, gl_CooperativeMatrixLayoutRowMajor);
   barrier();
   for (uint ii = lane; ii < MAT * MAT2; ii += 32u) {
     const uint m = ii / MAT2, nn = ii % MAT2;
     const uint gm = m_base + m;
-    if (gm < count) sums[(exp_off + gm) * pc.lhs_size + w0 + nn] = sT[m * MAT2 + nn];
+    if (gm < count) sums[(exp_off + gm) * pc.lhs_size + w0 + nn] = sT[sg][m * MAT2 + nn];
   }
   return;
 }

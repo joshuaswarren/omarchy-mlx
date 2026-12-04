@@ -118,7 +118,7 @@ void main() {
   barrier();
 
   if (sg == 0u) {
-    const uint nhot = sg_tot[4];
+    const uint nhot = nhot_tot;
     uint nb_target = 0u;
     if (nhot > 0u) {
       const uint by_exp = (nhot + pc.matrix_k - 1u) / pc.matrix_k;
