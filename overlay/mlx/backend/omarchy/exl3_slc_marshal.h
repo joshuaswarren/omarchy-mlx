@@ -5,7 +5,9 @@
 // records (exl3_projection.metal: 4 pointers + 2 ulong strides + 6 uints,
 // 72 bytes) become 18-uint device records the SLC shaders consume, with the
 // pointers replaced by uint-word offsets into the single bound trellis and
-// lut buffers (byte offset >> 2). The layout mirrors
+// the lut buffer (the su/sv/bias as halfword offsets: byte >> 1, since the
+// lut binds as uint16_t[]; the trellis as word offsets: byte >> 2, since
+// the trellis binds as uint[]). The layout mirrors
 // docs/exl3-slc-dispatch-plan.md on this branch.
 
 #pragma once
@@ -57,11 +59,11 @@ inline std::vector<uint32_t> marshal_exl3_slc_descriptors(
     uint32_t* d = out.data() + e * kExl3SlcExpStride;
     d[kExl3SlcExpTrellis] = static_cast<uint32_t>(x.trellis >> 2);
     d[kExl3SlcExpTrellis + 1] = 0;  // the word offsets fit 32 bits tonight
-    d[kExl3SlcExpSu] = static_cast<uint32_t>(x.su >> 2);
+    d[kExl3SlcExpSu] = static_cast<uint32_t>(x.su >> 1);
     d[kExl3SlcExpSu + 1] = 0;
-    d[kExl3SlcExpSv] = static_cast<uint32_t>(x.sv >> 2);
+    d[kExl3SlcExpSv] = static_cast<uint32_t>(x.sv >> 1);
     d[kExl3SlcExpSv + 1] = 0;
-    d[kExl3SlcExpBias] = static_cast<uint32_t>(x.bias >> 2);
+    d[kExl3SlcExpBias] = static_cast<uint32_t>(x.bias >> 1);
     d[kExl3SlcExpBias + 1] = 0;
     d[kExl3SlcExpKstride] = static_cast<uint32_t>(x.tile_k_stride);
     d[kExl3SlcExpKstride + 1] =
