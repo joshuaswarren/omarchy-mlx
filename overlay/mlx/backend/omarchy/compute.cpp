@@ -879,6 +879,11 @@
 #include "inkling_norm_apply_vec4_f32.h"
 #include "inkling_qkvr_norm_sg32_bf16.h"
 #include "inkling_rel_logits_mask_2d_bf16.h"
+#include "sdpa_decode_single_ms_bf16_hd128.h"
+#include "gather_qmm_nvfp4_w2_r2s8_bf16.h"
+#include "qmm_vec_q4_batch2_w2_s8_bf16.h"
+#include "qmm_vec_q4_batch3_w2_s8_bf16.h"
+#include "qmm_vec_q4_batch4_w2_inline_s8_bf16.h"
 #include "depth_attention_scores_sg32_f32.h"
 #include "depth_attention_mix_f32.h"
 #include "depth_attention_norm_mix_f32.h"
@@ -3212,6 +3217,26 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           inkling_rel_logits_mask_2d_bf16,
           inkling_rel_logits_mask_2d_bf16_size};
+    case ComputeKernel::SdpaDecodeSingleMsBF16Hd128:
+      return {
+          sdpa_decode_single_ms_bf16_hd128,
+          sdpa_decode_single_ms_bf16_hd128_size};
+    case ComputeKernel::GatherQmmNvfp4W2R2S8BF16:
+      return {
+          gather_qmm_nvfp4_w2_r2s8_bf16,
+          gather_qmm_nvfp4_w2_r2s8_bf16_size};
+    case ComputeKernel::QmmVecQ4Batch2W2S8BF16:
+      return {
+          qmm_vec_q4_batch2_w2_s8_bf16,
+          qmm_vec_q4_batch2_w2_s8_bf16_size};
+    case ComputeKernel::QmmVecQ4Batch3W2S8BF16:
+      return {
+          qmm_vec_q4_batch3_w2_s8_bf16,
+          qmm_vec_q4_batch3_w2_s8_bf16_size};
+    case ComputeKernel::QmmVecQ4Batch4W2InlineS8BF16:
+      return {
+          qmm_vec_q4_batch4_w2_inline_s8_bf16,
+          qmm_vec_q4_batch4_w2_inline_s8_bf16_size};
     case ComputeKernel::DepthAttentionScoresSg32F32:
       return {depth_attention_scores_sg32_f32, depth_attention_scores_sg32_f32_size};
     case ComputeKernel::DepthAttentionMixF32:
@@ -3837,6 +3862,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSplitMsP1R1BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitMsP1R2BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitMsP1R3BF16Hd128:
+    case ComputeKernel::SdpaDecodeSingleMsBF16Hd128:
     case ComputeKernel::SdpaDecodeSplitMsP1R4BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitMsP1R8BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128:
@@ -3969,6 +3995,10 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmFp4W2R4S8BF16:
     case ComputeKernel::FastRmsNormF32Vec4:
     case ComputeKernel::GatherQmmNvfp4W2R4S8BF16:
+    case ComputeKernel::GatherQmmNvfp4W2R2S8BF16:
+    case ComputeKernel::QmmVecQ4Batch2W2S8BF16:
+    case ComputeKernel::QmmVecQ4Batch3W2S8BF16:
+    case ComputeKernel::QmmVecQ4Batch4W2InlineS8BF16:
     case ComputeKernel::GatherQmmMxfp4W2R4S8BF16:
     case ComputeKernel::GatherQmmMxfp8W4R4S8BF16:
     case ComputeKernel::GatherQmmNvfp4W2Group4BF16:

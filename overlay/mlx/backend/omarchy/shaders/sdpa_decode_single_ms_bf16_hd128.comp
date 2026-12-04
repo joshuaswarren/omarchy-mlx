@@ -1,0 +1,232 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Single-dispatch, zero-scratch bf16 decode SDPA (head_dim=128, q_len in 1..8,
+// k_len <= 256) with optional additive bf16 mask and/or attention sinks.
+//
+// Replaces the 2-dispatch SdpaDecodeSplitMsP1 + scratch + barrier + P2 path
+// for short-context and 256-token sliding-window layers:
+// - Grid = (heads, q_len, 1), local_size_x = 128 (4 subgroups): 3x more WGs
+//   than SPLIT_R=3 at L=1 (24 WGs vs 8 on Inkling-2) while keeping K/V L2-hot.
+// - Eliminates per-layer scratch allocation, P1->P2 pipeline barrier, and P2
+//   dispatch (48 dispatches + 48 barriers removed per Inkling-2 forward pass).
+// - For k_len <= 128 (1 block): 0-ULP bit-exact to SdpaDecodeSplitMsP1 + P2.
+// - For 129 <= k_len <= 256 (2 blocks): online-softmax merge in float32 with
+//   exact sink folding and all-masked (-inf / sum==0) NaN protection.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Query {
+  uint16_t values[];
+} query_data;
+layout(set = 0, binding = 1, std430) readonly buffer Key {
+  uvec4 values[];
+} key_data;
+layout(set = 0, binding = 2, std430) readonly buffer Value {
+  uvec2 values[];
+} value_data;
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+layout(set = 0, binding = 4, std430) readonly buffer Mask {
+  uint16_t values[];
+} mask_data;
+layout(set = 0, binding = 5, std430) readonly buffer Sinks {
+  uint16_t values[];
+} sinks_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;       // sinks bf16 element offset
+  uint rhs_size;
+  uint reduce_size;    // sinks q_row stride (0 for 1D sinks)
+  uint output_size;
+  uint lhs_offset;     // q element offset
+  uint rhs_offset;     // k element offset (multiple of 8)
+  uint output_offset;  // out element offset
+  uint aux_size;       // mask element offset
+  uint aux_offset;     // v element offset (multiple of 4)
+  uint matrix_m;       // heads
+  uint matrix_n;       // kv_heads
+  uint matrix_k;       // k_len (1..256)
+  uint flags;          // bit 0: has_mask, bit 1: has_sinks
+  float alpha;         // scale
+  float beta;
+  uint dims;           // sinks head stride
+  uint shape[4];       // [0]=q_head_stride, [1]=k_head_stride, [2]=k_key_stride, [3]=mask_head_stride
+  uint in_strides[4];  // [0]=mask_key_stride, [1]=v_head_stride, [2]=v_key_stride, [3]=q_row_stride
+  uint out_strides[4]; // [0]=out_head_stride, [1]=mask_q_stride, [2]=out_q_stride, [3]=gqa_group
+} params;
+
+const uint D = 128u;
+const uint BK = 128u;
+const uint SUBGROUPS = 4u;
+
+shared float s_q[D];
+shared float s_p[BK];
+shared float s_max[SUBGROUPS];
+shared float s_sum[SUBGROUPS];
+shared float s_vred[SUBGROUPS * D];
+
+float bf16_load(uint16_t bits) {
+  return uintBitsToFloat(uint(bits) << 16u);
+}
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+void main() {
+  uint t = gl_LocalInvocationID.x;
+  uint head = gl_WorkGroupID.x;
+  uint q_row = gl_WorkGroupID.y;
+  uint k_len = params.matrix_k;
+  uint gqa_group = max(params.out_strides[3], 1u);
+  uint kv_head = head / gqa_group;
+  uint nblocks = (k_len + BK - 1u) / BK;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  const float NEGINF = uintBitsToFloat(0xff800000u);
+  const float POSINF = uintBitsToFloat(0x7f800000u);
+
+  // 1. Load & scale Q[head, q_row, 0..127] into shared memory once.
+  s_q[t] = params.alpha * bf16_load(
+      query_data.values[params.lhs_offset + head * params.shape[0] +
+                        q_row * params.in_strides[3] + t]);
+  barrier();
+
+  bool has_mask = (params.flags & 1u) != 0u;
+  bool has_sinks = (params.flags & 2u) != 0u;
+  uint k_head_off = params.rhs_offset + kv_head * params.shape[1];
+  uint v_head_off = params.aux_offset + kv_head * params.in_strides[1];
+  uint v_stride4 = params.in_strides[2] >> 2u;
+  uint mk_head_base = params.aux_size + q_row * params.out_strides[1] + head * params.shape[3];
+
+  float g_max = NEGINF;
+  float g_sum = 0.0;
+  vec4 g_o = vec4(0.0);
+
+  for (uint block = 0u; block < nblocks; ++block) {
+    if (block > 0u) {
+      barrier();
+    }
+
+    // 2. Score phase: thread t owns key = block * 128 + t.
+    uint key = block * BK + t;
+    bool valid = key < k_len;
+    float score = 0.0;
+    if (valid) {
+      uint k_base = (k_head_off + key * params.shape[2]) >> 3u;
+      [[unroll]] for (uint c = 0u; c < D / 8u; ++c) {
+        uvec4 w = key_data.values[k_base + c];
+        uint qb = c * 8u;
+        score = fma(s_q[qb + 0u], uintBitsToFloat(w.x << 16u), score);
+        score = fma(s_q[qb + 1u], uintBitsToFloat(w.x & 0xffff0000u), score);
+        score = fma(s_q[qb + 2u], uintBitsToFloat(w.y << 16u), score);
+        score = fma(s_q[qb + 3u], uintBitsToFloat(w.y & 0xffff0000u), score);
+        score = fma(s_q[qb + 4u], uintBitsToFloat(w.z << 16u), score);
+        score = fma(s_q[qb + 5u], uintBitsToFloat(w.z & 0xffff0000u), score);
+        score = fma(s_q[qb + 6u], uintBitsToFloat(w.w << 16u), score);
+        score = fma(s_q[qb + 7u], uintBitsToFloat(w.w & 0xffff0000u), score);
+      }
+      if (has_mask) {
+        score += bf16_load(mask_data.values[mk_head_base + key * params.in_strides[0]]);
+      }
+    } else {
+      score = NEGINF;
+    }
+
+    // 3. Per-block max and exp-sum across 128 keys.
+    float sg_m = subgroupMax(score);
+    if (lane == 0u) {
+      s_max[sg] = sg_m;
+    }
+    barrier();
+
+    float b_max = max(max(s_max[0u], s_max[1u]), max(s_max[2u], s_max[3u]));
+    float p = (valid && b_max > NEGINF && score > NEGINF) ? exp(score - b_max) : 0.0;
+    s_p[t] = p;
+    float sg_s = subgroupAdd(p);
+    if (lane == 0u) {
+      s_sum[sg] = sg_s;
+    }
+    barrier();
+
+    float b_sum = s_sum[0u] + s_sum[1u] + s_sum[2u] + s_sum[3u];
+
+    // 4. Value phase: 4 subgroups x 32 keys; each lane owns 4 contiguous dims.
+    uint nk = min(BK, k_len - block * BK);
+    uint k_start = sg * 32u;
+    uint k_end = min(nk, k_start + 32u);
+    uint v_base4 = ((v_head_off + block * BK * params.in_strides[2]) >> 2u) + lane;
+    vec4 o_blk = vec4(0.0);
+    for (uint kk = k_start; kk < k_end; ++kk) {
+      uvec2 vw = value_data.values[v_base4 + kk * v_stride4];
+      vec4 vv = vec4(
+          uintBitsToFloat(vw.x << 16u),
+          uintBitsToFloat(vw.x & 0xffff0000u),
+          uintBitsToFloat(vw.y << 16u),
+          uintBitsToFloat(vw.y & 0xffff0000u));
+      o_blk = fma(vec4(s_p[kk]), vv, o_blk);
+    }
+
+    if (block == 0u) {
+      g_max = b_max;
+      g_sum = b_sum;
+      g_o = o_blk;
+    } else {
+      float m_old = isnan(g_max) ? POSINF : g_max;
+      float m_cur = isnan(b_max) ? POSINF : b_max;
+      float m_new = max(m_old, m_cur);
+      float sc_old = (g_sum > 0.0 && m_new > NEGINF) ? exp(g_max - m_new) : 0.0;
+      float sc_cur = (b_sum > 0.0 && m_new > NEGINF) ? exp(b_max - m_new) : 0.0;
+      g_o = g_o * sc_old + o_blk * sc_cur;
+      g_sum = g_sum * sc_old + b_sum * sc_cur;
+      g_max = m_new;
+    }
+  }
+
+  // 5. Fold 4 subgroup partials, apply optional sink, normalize, and store bf16.
+  uint dst = sg * D + lane * 4u;
+  s_vred[dst + 0u] = g_o.x;
+  s_vred[dst + 1u] = g_o.y;
+  s_vred[dst + 2u] = g_o.z;
+  s_vred[dst + 3u] = g_o.w;
+  barrier();
+
+  float val = s_vred[0u * D + t] + s_vred[1u * D + t] +
+              s_vred[2u * D + t] + s_vred[3u * D + t];
+
+  float final_max = isnan(g_max) ? POSINF : g_max;
+  float sink = NEGINF;
+  if (has_sinks) {
+    sink = bf16_load(
+        sinks_data.values[params.lhs_size + q_row * params.reduce_size + head * params.dims]);
+    final_max = isnan(sink) ? POSINF : max(final_max, sink);
+  }
+  float sc_val = (g_sum > 0.0) ? exp(g_max - final_max) : 0.0;
+  precise float gden = (g_sum > 0.0) ? (g_sum * sc_val) : 0.0;
+  if (has_sinks && sink > NEGINF && final_max > NEGINF) {
+    gden = gden + exp(sink - final_max);
+  }
+  float inv_den = gden > 0.0 ? (1.0 / gden) : 0.0;
+  precise float scaled_val = (g_sum > 0.0) ? (val * sc_val) : 0.0;
+  float out_val = scaled_val * inv_den;
+
+  uint out_head = params.out_strides[0] != 0u ? params.out_strides[0] : D;
+  uint out_q_stride = params.out_strides[2] != 0u ? params.out_strides[2] : D;
+  output_data.values[params.output_offset + head * out_head + q_row * out_q_stride + t] =
+      bf16_store(out_val);
+}
