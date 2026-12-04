@@ -1,24 +1,20 @@
-# R65: 13-inch M1 (G13G) elementwise chain audit - the chain table and the fusion candidates
+# R65: 13-inch (G13G, the 13-inch M1) elementwise chain audit — the chain table and the fusion candidates
 
-> Imported from the private receipts repo (2026-12-04): the chain table is the
-> shared basis for the fusion work (residual-add-into-norm, the o_proj gate
-> fold, the fused gate_up qmm). Raw ring dump rides along as steps.ndjson.
-
-Date: 2026-11-29. Machine: 13-inch M1 (G13G). Workload: Qwen3.8-2B-4bit
-(`Qwen3.8-2B-mlx-4Bit`, snapshot `0867d98b`), ctx512, greedy
+Date: 2026-11-29. Host: the 13-inch M1 (13-inch M1, G13G). Workload: Qwen3.8-2B-4bit
+(``Qwen3.8-2B-mlx-4Bit``, snapshot `0867d98b`), ctx512, greedy
 decode. Wheel: `0.32.4.dev202611271621+aeb462a` (the installed system
 wheel, libmlx.so sha16 `5005f5ccf32dafb5`), HF_HUB_OFFLINE=1.
 
 ## Measured envelope (release wheel, no ring)
 
-| Metric | Value |
-|---|---|
-| Decode rate | 41.43 tok/s (24.1 ms/token median, min 21.5) |
-| Dispatches / token | 124 |
-| Submissions / token | 3 |
-| Barriers / token | 127 |
-| Copies / fills | 0 / 0 |
-| Prefill | 413.6 tok/s |
+| Metric | Value | Source |
+|---|---|---|
+| Decode rate | 41.43 tok/s (24.1 ms/token median, min 21.5) | decode probe |
+| Prefill | 413.6 tok/s | decode probe |
+| Submits / token batch | 1.008 (792 submits / 786 batches) | STEP_TIMELINE ring |
+| wave_emit / batch | 1 (786/786) | STEP_TIMELINE ring |
+| Dispatches / token | NOT MEASURED by this capture | the release ring has no per-kernel events |
+| Barriers / token | NOT MEASURED by this capture | the release ring has no barrier events |
 
 Per-op dispatch cost on this chip (micro-bench, same wheel): a chain of
 dependent tiny elementwise ops costs **10.9-14.7 us per dispatch**
@@ -28,13 +24,14 @@ throughput itself is 55.6 GB/s (no bandwidth problem).
 
 ## Submit structure (MLX_OMARCHY_STEP_TIMELINE ring, 786 batches captured)
 
-Median **1 submit per token** (max 2): the whole decode token - every
-kernel, every elementwise chain member - rides one submit and is
-serialized inside it by **1 barrier per dispatch** (127 barriers / 124
-dispatches). The chains are intra-submit serial dependencies; the host
-timeline_wait (10.8 ms mean, 956 waits) confirms the GPU busy time
-dominates the token cost. 2358 wave_emit host-records at 43 us mean =
-the host encode is not the bottleneck.
+Median **1 submit per token batch** (792 vk_queue_submit over 786
+batch_open events = 1.008/batch; one wave_schedule + one wave_emit per
+batch): the whole decode token rides one submit. The chains are
+intra-submit serial dependencies; the host timeline_wait (10.8 ms mean,
+956 waits, p95 46.5 ms) confirms the GPU busy time dominates the token
+cost. The ring counts no dispatch or barrier events (see the caveat),
+so the per-token dispatch total and the barrier count are NOT measured
+here.
 
 ## The chain table (per decoder layer, 24 layers, Qwen3_5 + the omarchy patches)
 
@@ -53,13 +50,17 @@ the host encode is not the bottleneck.
 | 11 | down_proj | qmm | 1 | |
 | 12 | residual add out = h + mlp | elementwise add | 1 | **fold into the next layer's input_layernorm read** |
 
-Dispatch accounting at this head: 24 layers x (3 qmm + 2 norm-rope + 1-2
-attention + 3 elementwise chain members + 2 fused norms) + the
-embed/lm_head tail + the per-token bookkeeping = the measured 124.
-Elementwise chain members that still dispatch separately: **~3/layer
-(the attention gate mul + the two residual adds) = ~72/layer-set** of
-the 124 (58 percent), matching the 60-74 percent chain-share estimate
-the R65 row names, with the barrier per member the serialization cost.
+Dispatch accounting (model-graph read, not a ring measurement): 24
+layers x (7 qmm + 2 norm-rope + 2 fused norms + 1-2 attention + 1 gate
+mul + 2 residual adds) + the embed/lm_head tail = roughly 400
+dispatches/token by the graph. The only WHEEL-MEASURED dispatch count on
+record is the 2026-11-21 batch-work audit's 867/token (older wheel,
+pre-budget-fix route); this capture's ring cannot measure dispatches at
+all, so the true count at this head is open until one diag-wheel run.
+The graph reads **~3 chainable elementwise members/layer (the attention
+gate mul + the two residual adds) = ~72 of the ~400 (~18 percent)**; the
+R65 row's 60-74 percent chain-share figure is a TIME-share estimate that
+needs that same diag run to confirm or correct.
 
 ## Fusion candidates (ranked)
 
@@ -74,19 +75,23 @@ the R65 row names, with the barrier per member the serialization cost.
    gate/up weight instead of two. Removes 24 (may already partially
    fold; verify against the weight layout).
 
-Combined ceiling: -96 dispatches/token (124 -> ~28), and at the 13-inch's
-10.9-14.7 us per-dispatch fixed cost the dispatch-overhead saving alone
-is ~1.0-1.4 ms/token of the 24.1 ms budget, before any GPU-side
-kernel-time win from removing the barrier round-trips (1 barrier per
-removed dispatch, 127 -> ~31).
+Combined ceiling: -96 dispatches/token by the graph read (72 chainable
+elementwise members + the 24 gate_up folds). At the measured 10.9-14.7 us
+per-dispatch fixed cost (the 200/800-op chain micro-bench, independent of
+the token total), the dispatch-overhead saving alone is ~1.0-1.4 ms/token
+of the 24.1 ms budget, before any GPU-side kernel-time win from removing
+the barrier round-trips. Both the saving and the post-fusion total
+sharpen once the diag-wheel run pins the real per-token dispatch count.
 
 ## Instrument caveat
 
 The installed release wheel's STEP_TIMELINE ring records the host
-envelope (submits, wave_emit, waits) but not per-kernel names - the
-kernel-name trace needs a diag wheel. The chain table above is the
-model graph (mlx_lm qwen3_5 with the omarchy patches, read from the
-installed source) reconciled against the measured 124/127/3 counters;
-the per-kernel GPU-time split (how much of the 24.1 ms is inside the
-elementwise kernels vs the qmm/attention kernels) needs one diag-wheel
-run on the 13-inch M1 to close.
+envelope only: batch_open, vk_queue_submit, wave_schedule/wave_emit,
+timeline_wait, pipeline_lookup/desc_write, readback. It records NO
+dispatch events, NO barrier events, and NO per-kernel names - the
+earlier draft's "124 dispatches / 127 barriers / 3 submissions per
+token" was not derivable from this dump and is retracted. The chain
+table above is the model graph (mlx_lm qwen3_5 with the omarchy patches,
+read from the installed source) - structure only. One diag-wheel run on
+the 13-inch M1 closes the real per-token dispatch count, the per-kernel
+GPU-time split, and the chain time-share together.
