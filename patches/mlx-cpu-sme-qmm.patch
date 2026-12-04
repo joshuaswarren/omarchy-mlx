@@ -73,3 +73,19 @@ diff -uNr a/mlx/backend/cpu/quantized.cpp b/mlx/backend/cpu/quantized.cpp
        _qmm_t_simd<T, bits, group_size>(result, x, w, scales, biases, M, N, K);
      } else {
        _qmm_t<T, bits, group_size>(result, x, w, scales, biases, M, N, K);
+@@ -646,6 +646,15 @@
+   if (transposed_w) {
+     // the simd size must be a multiple of the number of elements per word
+     if constexpr (simd::max_size<T> % 8 == 0) {
++      // On ARM SoCs with SME2 but no SVE (Apple M6), offload fp-mode bf16
++      // transposed-w kernels to the LUTI4 (e2m1) and e4m3-convert paths in
++      // sme_qmm.cpp. The gate returns false on every other platform.
++      if constexpr (std::is_same_v<T, bfloat16_t>) {
++        if (cpu::sme::fp_qmm_t_sme_bf16(
++                result, x, w, scales, M, N, K, group_size, bits)) {
++          return;
++        }
++      }
+       fp_qmm_t_simd<T, group_size, bits>(result, x, w, scales, M, N, K);
+     } else {
+       fp_qmm_t<T, group_size, bits>(result, x, w, scales, M, N, K);

@@ -1232,6 +1232,7 @@ TEST_CASE("direct matmul route: every row starts at its measured m floor") {
       {"Apple M2 Max (G14C B1)", float16, false, true, 1024u, 4096u, ComputeKernel::MatmulDirectF16NtK2S8},
       {"Apple M2 Max (G14C B1)", bfloat16, false, true, 512u, 4096u, ComputeKernel::MatmulDirectBF16NtK4S8},
       {"Apple M2 Max (G14C B1)", bfloat16, true, false, 4096u, 4096u, ComputeKernel::MatmulDirectBF16TnWS8},
+      {"Apple M4 Pro (G16S B1)", bfloat16, false, false, 512u, 1024u, ComputeKernel::MatmulDirectBF16NnK6S8},
       {"Apple M4 Pro (G16S B1)", bfloat16, false, true, 512u, 1024u, ComputeKernel::MatmulDirectBF16NtK4S8},
       {"Apple M4 Pro (G16S B1)", bfloat16, true, false, 1024u, 1024u, ComputeKernel::MatmulDirectBF16TnWS8},
       {"Apple M4 Pro (G16S B1)", bfloat16, true, false, 512u, 12288u, ComputeKernel::MatmulDirectBF16TnWS8},
@@ -1258,6 +1259,52 @@ TEST_CASE("direct matmul route: every row starts at its measured m floor") {
   }
   // One floors entry per table row: a row added without its entry fails here.
   CHECK_EQ(std::size(floors), omarchy::kDirectMatmulRows.size());
+}
+
+TEST_CASE("direct bf16 NN K_UNROLL=6 SWIZZLE_ROWS=8 matches the base direct kernel bit for bit") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  if (!caps.cooperative_matrix_bf16_8 || !caps.cooperative_matrix_f32_8 ||
+      caps.subgroup_size != 32 || omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT")) {
+    skip("requires bf16 8x8x8 direct cooperative-matrix matmul");
+    return;
+  }
+  EnvGuard direct_guard("MLX_OMARCHY_DIRECT_MATMUL");
+  const NoNaxC16 no_nax;
+  Stream stream = gpu_stream();
+  std::mt19937 gen(20261204);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  // Cover both K divisible by 48 (6*8) and a non-multiple tail (K=400).
+  for (int k : {384, 400}) {
+    const int m = 512, n = 1024;
+    std::vector<float> av(static_cast<size_t>(m) * k);
+    std::vector<float> bv(static_cast<size_t>(k) * n);
+    for (auto& v : av) v = dist(gen);
+    for (auto& v : bv) v = dist(gen);
+    array a(av.begin(), Shape{m, k}, bfloat16);
+    array b(bv.begin(), Shape{k, n}, bfloat16);
+    eval({a, b});
+    auto run = [&](const char* env_val) {
+      setenv("MLX_OMARCHY_DIRECT_MATMUL", env_val, 1);
+      omarchy::env_note_eval();
+      array out = matmul(a, b, stream);
+      out.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      REQUIRE_MESSAGE(evaluation_error(out).empty(), evaluation_error(out));
+      const int64_t dispatched =
+          omarchy::trace::counters().last_dispatched_kernel.load();
+      return std::pair{readback_f32(stream, out), dispatched};
+    };
+    CAPTURE(k);
+    auto [base_out, base_kernel] = run("0");
+    auto [k6s8_out, k6s8_kernel] = run("G16S");
+    CHECK_EQ(base_kernel, static_cast<int64_t>(omarchy::ComputeKernel::MatmulDirectBF16Nn));
+    CHECK_EQ(k6s8_kernel, static_cast<int64_t>(omarchy::ComputeKernel::MatmulDirectBF16NnK6S8));
+    REQUIRE_EQ(k6s8_out.size(), base_out.size());
+    CHECK(k6s8_out == base_out);
+  }
 }
 
 TEST_CASE("direct cooperative-matrix matmul matches the 16-row slices in every orientation") {

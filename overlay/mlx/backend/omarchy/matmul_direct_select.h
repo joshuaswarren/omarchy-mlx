@@ -46,9 +46,11 @@ struct DirectMatmulRow {
 // f32), receipts/2026-10-08-direct-gemm-floors (M2 Max rows, lower m floors)
 // and receipts/2026-10-08-g13g-f32-matmul-row-removal (the G13G f32 a @ b row
 // removed). G16S (Apple M4 Pro) rows: receipts/2026-11-15-m4-pro-g16s-direct-rows
-// (bf16 NT needs aurora-silicon/mesa#350). A bf16 a @ b.T takes the direct
-// route only through a row here.
-inline constexpr std::array<DirectMatmulRow, 23> kDirectMatmulRows{{
+// (bf16 NT needs aurora-silicon/mesa#350) and
+// receipts/2026-12-04-m4-pro-g16s-direct-bf16-nn (bf16 NN K_UNROLL=6,
+// SWIZZLE_ROWS=8). A bf16 a @ b.T takes the direct route only through a
+// row here.
+inline constexpr std::array<DirectMatmulRow, 24> kDirectMatmulRows{{
     {"G13C", float16, false, true, 512u, 4096u,
      {ComputeKernel::MatmulDirectF16NtK4S8, 64u}},
     {"G13C", float16, true, false, 4096u, 4096u,
@@ -79,6 +81,8 @@ inline constexpr std::array<DirectMatmulRow, 23> kDirectMatmulRows{{
      {ComputeKernel::MatmulDirectBF16NtK4S8, 64u}},
     {"G14C", float16, false, true, 1024u, 4096u,
      {ComputeKernel::MatmulDirectF16NtK2S8, 64u}},
+    {"G16S", bfloat16, false, false, 512u, 1024u,
+     {ComputeKernel::MatmulDirectBF16NnK6S8, 64u}},
     {"G16S", bfloat16, false, true, 512u, 1024u,
      {ComputeKernel::MatmulDirectBF16NtK4S8, 64u}},
     {"G16S", bfloat16, true, false, 1024u, 1024u,
