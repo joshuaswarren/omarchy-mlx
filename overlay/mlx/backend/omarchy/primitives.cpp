@@ -27560,7 +27560,14 @@ void DepthAttentionNorm::eval_gpu(
     // 12.5 KiB floor. "0" still means the single-dispatch fused row kernel.
     const bool chain_pin =
         split_env != nullptr && std::strcmp(split_env, "split") == 0;
+    // Measured-parts default (the bb3f19f82 pattern): the fused-split build
+    // won on G13G (jwm1 gate) but regressed decode -3% short / -5% at 8K
+    // prefill on G17C (w7C M5 Max A/B, 2026-12-03), so it defaults on
+    // measured-win parts only; "split" still pins the chain everywhere for
+    // re-evaluation and "0" the fused row kernel.
     const bool fs_ok = !chain_pin &&
+        omarchy::inkling_mg_predown_fast_part(
+            omarchy::device(s.device.index).capabilities().device_name) &&
         omarchy::device(s.device.index).capabilities()
                 .max_compute_shared_memory_size >= 12544u &&
         inkling_caps_ok(s, 5u, 256u, 12544u);
