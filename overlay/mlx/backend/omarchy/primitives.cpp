@@ -5843,6 +5843,31 @@ static int qmv_small_t_max_rows() {
   return std::min(rows, 8);
 }
 
+// 32-row-per-workgroup arm of the scalar-FMA bf16 prefill kernel
+// (shaders/qmm_fma.comp -DUSE_BF16=1 -DROWS=8, read live): on drivers
+// without the cooperative-matrix route the shipped 64-row tile still runs
+// its full k chain on rows that do not exist (masked loads return zero but
+// the FMAs execute), so at matrix_m <= the cap the ROWS=8 build keeps the
+// same single m-band and weight stream while halving the dead-row work at
+// m <= 32. Above 32 a second m band would re-read the weight for no row
+// savings, so the cap sits at 32. The per-output ascending-k chain is
+// unchanged: bit-identical to the 64-row build. Unset or malformed keeps
+// the default 32; 0 restores the shipped pick exactly. The G401 audit
+// named this arm - the 23-token prompt behind issue #537's 69.9 tok/s
+// J616s row pays 41 dead rows per workgroup on the stock-ICD FMA route.
+static uint32_t qmm_fma_rows8_max_m() {
+  const char* v = omarchy::env_str("MLX_OMARCHY_QMM_FMA_R8_MAX_M");
+  if (v == nullptr || *v == '\0') {
+    return 32u;
+  }
+  char* end = nullptr;
+  unsigned long parsed = std::strtoul(v, &end, 10);
+  if (end == v || *end != '\0') {
+    return 32u;
+  }
+  return static_cast<uint32_t>(std::min<unsigned long>(parsed, 64u));
+}
+
 static int qmv_small_t_device_cap(omarchy::CommandEncoder& encoder, int requested_max) {
   if (requested_max < 2) return 0;
   if (const char* env = omarchy::env_str("MLX_OMARCHY_QMV_SMALL_T_CAP")) {
@@ -12313,9 +12338,12 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           (params.output_offset & 1u) != 0u) {
         omarchy::unsupported(tag + " fma operand alignment", out);
       }
+      const uint32_t fma_rows8_max_m = qmm_fma_rows8_max_m();
       omarchy::ComputeKernel fma_kernel =
           params.matrix_m >= 1024u
               ? omarchy::ComputeKernel::QmmPrefillFmaPreciseBF16
+          : params.matrix_m <= fma_rows8_max_m
+              ? omarchy::ComputeKernel::QmmPrefillFmaRows8BF16
               : omarchy::ComputeKernel::QmmPrefillFmaBF16;
       dispatch_qmm_out_rows(
           encoder,
@@ -12324,13 +12352,17 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           params,
           [&](std::span<const omarchy::ComputeBinding> cb,
               const omarchy::ComputeParams& cp) {
+            const uint32_t wg_rows =
+                fma_kernel == omarchy::ComputeKernel::QmmPrefillFmaRows8BF16
+                    ? 32u
+                    : 64u;
             encoder.dispatch_compute(
                 fma_kernel,
                 cb,
                 cp,
                 std::min((cp.matrix_n + 63u) / 64u,
                          omarchy::kMaxComputeGroupCountX),
-                std::min((cp.matrix_m + 63u) / 64u,
+                std::min((cp.matrix_m + wg_rows - 1u) / wg_rows,
                          omarchy::kMaxComputeGroupCountX),
                 1u);
           });
