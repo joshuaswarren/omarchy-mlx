@@ -1189,7 +1189,11 @@ inline bool qmm_g13c_multi_3m_r2s32_default_part(
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   if (device_name.find("G13C") != std::string::npos) {
-    return (total_n % 2048u) == 0u;
+    // G13C 3-member default moved to R2S16W2UpfrontFast3M: clean 5-pair
+    // ABBA at the 4B QKV shape has R2S16 over R2S32 10/10 pairs (tok/s
+    // med 68.86 vs 67.04 ctx512, 63.21 vs 61.60 ctx2048; receipts/
+    // 2026-12-04-wAQ-dec05-qkv-r4s8.md). =1 opts back in.
+    return false;
   }
   if (device_name.find("G14C") != std::string::npos) {
     return total_n == 6144u;
@@ -1203,17 +1207,18 @@ inline bool qmm_g13c_multi_3m_r2s32_default_part(
 // arms, which is the single-wave QKV shape's limiter (four qmm_vec.comp
 // k-walk schedule, bit-exact per-row order). Screened at the 4B QKV shape
 // (k=2560, 4096+1024+1024): wall 0.82-0.96x of R2S8W2Fast3w, decode profile
-// receipts/2026-12-04-wAQ-dec05. Default on G13C (replacing R2S32W2 as the
-// 3-member arm); MLX_OMARCHY_MULTI_3M_R4S8=0/1 overrides. Pure.
+// receipts/2026-12-04-wAQ-dec05-qkv-r4s8.md. Opt-in only (MLX_OMARCHY_
+// MULTI_3M_R4S8=1): the clean 5-pair ABBA has R2S16W2UpfrontFast3M over
+// R4S8 10/10 pairs (-0.76/-0.99% tok/s), so the G13C 3-member default is
+// R2S16. Pure.
 inline bool qmm_g13c_multi_3m_r4s8_default_part(
     const std::string& device_name,
     uint64_t total_n = 6144u) {
   if (const char* env = std::getenv("MLX_OMARCHY_MULTI_3M_R4S8")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  if (device_name.find("G13C") != std::string::npos) {
-    return (total_n % 2048u) == 0u;
-  }
+  (void)device_name;
+  (void)total_n;
   return false;
 }
 

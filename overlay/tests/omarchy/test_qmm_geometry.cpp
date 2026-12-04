@@ -120,8 +120,8 @@ int scenario(const std::string& name, const std::string& out) {
   } else if (name == "qkv3m") {
     auto x = make_x(2048, rng);
     auto a = make_lin(4096, 2048, rng);
-    auto b = make_lin(512, 2048, rng);
-    auto c = make_lin(512, 2048, rng);
+    auto b = make_lin(1024, 2048, rng);
+    auto c = make_lin(1024, 2048, rng);
     eval(x, a.w, a.s, a.b, b.w, b.s, b.b, c.w, c.s, c.b);
     auto oa = qmm(x, a);
     auto ob = qmm(x, b);
@@ -1370,11 +1370,13 @@ int main(int argc, char** argv) {
       std::string other = "/tmp/w7p-geom-other.bin";
       setenv("MLX_OMARCHY_QMM_GEOM", "2x8w2", 1);
       setenv("MLX_OMARCHY_MULTI_R2S16", "1", 1);
+      setenv("MLX_OMARCHY_MULTI_3M_R4S8", "0", 1);
       setenv("MLX_OMARCHY_MULTI_3M_R2S32", "0", 1);
       int rc1 = run_child("qkv3m", base.c_str());
       setenv("MLX_OMARCHY_MULTI_3M_R2S32", "1", 1);
       int rc2 = run_child("qkv3m", other.c_str());
       unsetenv("MLX_OMARCHY_MULTI_3M_R2S32");
+      unsetenv("MLX_OMARCHY_MULTI_3M_R4S8");
       unsetenv("MLX_OMARCHY_MULTI_R2S16");
       unsetenv("MLX_OMARCHY_QMM_GEOM");
       if (rc1 != 0 || rc2 != 0 || fnv(base) != fnv(other)) {
