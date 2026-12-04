@@ -4744,3 +4744,126 @@ TEST_CASE("issue 1023: rms_norm_scaled runs the composed path on a CPU stream") 
   }
   require_close(got, want, 1e-4, "rms_norm_scaled cpu stream");
 }
+
+// R86 — rope position-index edge cases (0, 1, max_ctx). The kernel
+// rotates each position t of the T axis by theta = (offset + t) * scale
+// * base^(-i/(dims/2)) per frequency pair i; the edge offsets pin the
+// rotation's endpoints: position 0 is the exact identity (theta == 0
+// everywhere on row 0), position 1 is the smallest non-zero step, and
+// max_ctx - 1 is the largest index a context-length-trained model feeds
+// it. "host math" reference in double below implements the fast.cpp
+// algebra: traditional pairs (2i, 2i+1), non-traditional pairs
+// (i, i + dims/2), elements past `dims` pass through unchanged.
+TEST_CASE("rope position-index edges: 0, 1, and max_ctx") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+
+  auto rope_ref = [](const std::vector<float>& x,
+                     int B,
+                     int N,
+                     int T,
+                     int D,
+                     int dims,
+                     bool traditional,
+                     double base,
+                     double scale,
+                     double offset) {
+    std::vector<double> out(x.begin(), x.end());
+    const int half = dims / 2;
+    for (int b = 0; b < B; ++b) {
+      for (int n = 0; n < N; ++n) {
+        for (int t = 0; t < T; ++t) {
+          const double pos = (offset + t) * scale;
+          const size_t row =
+              ((size_t(b) * N + n) * T + t) * size_t(D);
+          for (int i = 0; i < half; ++i) {
+            const double theta =
+                pos * std::pow(base, -double(i) / double(half));
+            const double c = std::cos(theta);
+            const double s = std::sin(theta);
+            const size_t ia = traditional ? row + 2 * i : row + i;
+            const size_t ib =
+                traditional ? row + 2 * i + 1 : row + half + i;
+            const double a = out[ia];
+            const double bb = out[ib];
+            out[ia] = a * c - bb * s;
+            out[ib] = a * s + bb * c;
+          }
+        }
+      }
+    }
+    return out;
+  };
+
+  const int B = 1;
+  const int N = 2;
+  const int T = 4;
+  const int D = 128;
+  const int max_ctx = 4096;
+  const float base = 10000.0f;
+  struct Edge {
+    int offset;
+    const char* name;
+  };
+  const std::vector<Edge> edges = {
+      {0, "pos0"}, {1, "pos1"}, {max_ctx - 1, "max_ctx"}};
+  for (bool traditional : {false, true}) {
+    for (int dims : {64, 128}) {
+      for (const Edge& edge : edges) {
+        auto x_data =
+            pattern(size_t(B * N * T * D), 61u + uint32_t(dims) +
+                                             uint32_t(traditional) * 7u);
+        array x(
+            x_data.data(), Shape{B, N, T, D}, float32);
+        array y = fast::rope(
+            x,
+            dims,
+            traditional,
+            base,
+            1.0f,
+            edge.offset,
+            std::nullopt,
+            stream);
+        std::vector<float> got = flat(y, stream);
+        std::vector<double> want = rope_ref(
+            x_data,
+            B,
+            N,
+            T,
+            D,
+            dims,
+            traditional,
+            double(base),
+            1.0,
+            double(edge.offset));
+        INFO(
+            "traditional=", traditional,
+            " dims=", dims,
+            " offset=", edge.offset);
+        require_close(
+            got,
+            want,
+            2e-4,
+            std::string("rope edge ") + edge.name);
+      }
+    }
+  }
+  // Position 0 must be the exact identity: theta == 0 for every
+  // frequency on row 0, so out row 0 equals in row 0 bit for bit.
+  {
+    auto x_data = pattern(size_t(B * N * T * D), 331u);
+    array x(x_data.data(), Shape{B, N, T, D}, float32);
+    array y = fast::rope(
+        x, D, false, base, 1.0f, 0, std::nullopt, stream);
+    std::vector<float> got = flat(y, stream);
+    for (int n = 0; n < N; ++n) {
+      const size_t row = size_t(n) * T * D;
+      for (int c = 0; c < D; ++c) {
+        INFO("n=", n, " c=", c);
+        CHECK_EQ(got[row + c], x_data[row + c]);
+      }
+    }
+  }
+}
