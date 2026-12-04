@@ -21,9 +21,9 @@
 // Runtime gate: qmm_sme_available() checks HWCAP2_SME|SME2; M1/M2/x86 return
 // false and keep the existing NEON/cblas paths untouched.
 
-#if defined(__aarch64__) && defined(__ARM_FEATURE_SME)
-
 #include "mlx/backend/cpu/sme/sme_qmm.h"
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SME)
 
 #include <arm_neon.h>
 #include <arm_sme.h>
@@ -50,6 +50,13 @@ constexpr int kSvlS = 16; // SVL_s on Apple M6 (512-bit stream)
 unsigned long hwcap2() {
   static const unsigned long v = getauxval(AT_HWCAP2);
   return v;
+}
+
+// Streaming vector length in bytes. Called from non-streaming code through a
+// noinline boundary (an inlined cntb in a normal-mode caller SIGILLs on
+// SME-without-SVE silicon).
+__attribute__((noinline)) int svl_bytes() __arm_streaming {
+  return (int)svcntb();
 }
 
 // ---------------------------------------------------------------------------
@@ -146,7 +153,7 @@ __attribute__((noinline)) void gemv_bf16(
     for (int m = 0; m < M; m++) {
       const bfloat16_t* xr = x + (size_t)m * K;
       svfloat32_t acc = svdup_f32(0.0f);
-      for (int k = 0; k < K; k += 32) {
+      for (int k = 0; k < K; k += svcnth()) {
         svbfloat16_t wd_v = svld1_bf16(pg16, wd + k);
         svbfloat16_t x_v = svld1_bf16(pg16, xr + k);
         acc = svbfdot_f32(acc, wd_v, x_v);
@@ -374,7 +381,10 @@ bool qmm_sme_lutv2_available() {
 bool qmm_t_sme_bf16(
     void* result, const void* x, const uint32_t* w, const void* scales,
     const void* biases, int M, int N, int K, int group_size) {
-  if (!qmm_sme_available() || M <= 0 || (K % 64) != 0 ||
+  // Every inner loop below is written for SVL = 512-bit (32 bf16 / 64 u8
+  // lanes: lut windows, dequant64 blocks and MOPA tile sizing all assume it).
+  // A shorter-SVL SME part must fall back rather than run them half-read.
+  if (!qmm_sme_available() || svl_bytes() != 64 || M <= 0 || (K % 64) != 0 ||
       (group_size % 64) != 0) {
     return false;
   }
@@ -397,6 +407,29 @@ bool qmm_t_sme_bf16(
     return true;
   }
   return gemm_bf16(r, xv, w, s, b, M, N, K, group_size);
+}
+
+} // namespace mlx::core::cpu::sme
+
+#else // __aarch64__ && __ARM_FEATURE_SME
+
+// Non-SME hosts (x86, M1/M2-era aarch64, or compilers without +sme2): keep
+// the symbols so quantized.cpp's unconditional call site links, and always
+// decline so the existing simd/cblas paths run.
+namespace mlx::core::cpu::sme {
+
+bool qmm_sme_available() {
+  return false;
+}
+
+bool qmm_sme_lutv2_available() {
+  return false;
+}
+
+bool qmm_t_sme_bf16(
+    void*, const void*, const uint32_t*, const void*, const void*, int, int,
+    int, int) {
+  return false;
 }
 
 } // namespace mlx::core::cpu::sme

@@ -9,7 +9,7 @@ diff -uNr a/mlx/backend/cpu/CMakeLists.txt b/mlx/backend/cpu/CMakeLists.txt
            ${CMAKE_CURRENT_SOURCE_DIR}/select.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/softmax.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/logsumexp.cpp
-@@ -82,6 +83,15 @@
+@@ -82,6 +83,35 @@
                               ${CMAKE_CURRENT_SOURCE_DIR}/gemms/simd_bf16.cpp)
  endif()
  
@@ -17,9 +17,29 @@ diff -uNr a/mlx/backend/cpu/CMakeLists.txt b/mlx/backend/cpu/CMakeLists.txt
 +  # M6 implements SME2 without SVE: every SVE-encoded instruction is legal
 +  # only in streaming mode, so this TU must not emit non-streaming SVE
 +  # (compiler-generated cntw/cntd otherwise SIGILLs, even in callers).
-+  set_source_files_properties(
-+    ${CMAKE_CURRENT_SOURCE_DIR}/sme/sme_qmm.cpp
-+    PROPERTIES COMPILE_OPTIONS "-march=armv9-a+nosve+sme+sme2+sme-lutv2")
++  # Probe the exact feature string + intrinsics so toolchains without
++  # +sme2/+sme-lutv2 (clang <= 22, gcc <= 14) compile the TU as a no-op
++  # stub instead of erroring on -march.
++  include(CheckCXXSourceCompiles)
++  set(CMAKE_REQUIRED_FLAGS "-march=armv9-a+nosve+sme+sme2+sme-lutv2")
++  check_cxx_source_compiles("
++    #include <arm_sme.h>
++    __arm_new(\"zt0\") int probe() __arm_streaming {
++      svbool_t pg = svptrue_b8();
++      svuint8_t idx = svdup_n_u8(0);
++      (void)idx;
++      svbfloat16_t t = svluti4_lane_zt_bf16(0, idx, 0);
++      (void)t;
++      return svcntb();
++    }
++    int main() { return probe() == 64 ? 0 : 0; }
++  " MLX_CPU_SME2_LUTV2)
++  unset(CMAKE_REQUIRED_FLAGS)
++  if(MLX_CPU_SME2_LUTV2)
++    set_source_files_properties(
++      ${CMAKE_CURRENT_SOURCE_DIR}/sme/sme_qmm.cpp
++      PROPERTIES COMPILE_OPTIONS "-march=armv9-a+nosve+sme+sme2+sme-lutv2")
++  endif()
 +endif()
 +
  if(IOS)
