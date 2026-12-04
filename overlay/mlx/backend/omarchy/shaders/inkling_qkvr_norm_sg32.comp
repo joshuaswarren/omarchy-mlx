@@ -1,0 +1,206 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Zero-barrier, zero-shmem, single-pass subgroup-32 Inkling-2 Attention._attend
+// Q/K/V/Rel head normalization (local_size_x = 32, grid = (N, 2*Hq + 2*Hkv, 1)):
+//   q:       (N, Hq, Dq)  bf16 (binding 0, uvec2, 4-elem aligned lhs_offset)
+//   q_scale: (Hq, Dq)     bf16 (binding 1, uvec2, 4-elem aligned rhs_offset)
+//   k:       (N, Hkv, Dq) bf16 (binding 2, uvec2, 4-elem aligned aux_offset)
+//   v:       (N, Hkv, Dq) bf16 (binding 3, uvec2, 4-elem aligned aux_size)
+//   r:       (N, Hq, Dr)  bf16 (binding 4, uint16_t, output_offset)
+//   r_scale: (Hq, Dr)     bf16 (binding 5, uint16_t, shape[0])
+//   q_out:   (N, Hq, Dq)  bf16 (binding 6, uvec2, 4-elem aligned shape[1])
+//   k_out:   (N, Hkv, Dq) bf16 (binding 7, uvec2, 4-elem aligned shape[2])
+//   v_out:   (N, Hkv, Dq) bf16 (binding 8, uvec2, 4-elem aligned shape[3])
+//   r_out:   (N, Hq, Dr)  bf16 (binding 9, uint16_t, in_strides[0])
+//
+// Replaces the 128-thread 8-barrier 2-pass shared-memory tree in
+// InklingQkvrNormBF16 with 1 subgroup (32 lanes), 8-byte coalesced uvec2
+// loads/stores, register-cached values (single DRAM pass for Dq <= 256,
+// Dr <= 32), and a single hardware subgroupAdd.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer QBuf { uvec2 values[]; } q_data;
+layout(set = 0, binding = 1, std430) readonly buffer QSBuf { uvec2 values[]; } qs_data;
+layout(set = 0, binding = 2, std430) readonly buffer KBuf { uvec2 values[]; } k_data;
+layout(set = 0, binding = 3, std430) readonly buffer VBuf { uvec2 values[]; } v_data;
+layout(set = 0, binding = 4, std430) readonly buffer RBuf { uint16_t values[]; } r_data;
+layout(set = 0, binding = 5, std430) readonly buffer RSBuf { uint16_t values[]; } rs_data;
+layout(set = 0, binding = 6, std430) writeonly buffer QOBuf { uvec2 values[]; } qo_data;
+layout(set = 0, binding = 7, std430) writeonly buffer KOBuf { uvec2 values[]; } ko_data;
+layout(set = 0, binding = 8, std430) writeonly buffer VOBuf { uvec2 values[]; } vo_data;
+layout(set = 0, binding = 9, std430) writeonly buffer ROBuf { uint16_t values[]; } ro_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // q_off (divisible by 4)
+  uint rhs_offset;   // q_scale_off (divisible by 4)
+  uint output_offset;// r_off
+  uint aux_size;     // v_off (divisible by 4)
+  uint aux_offset;   // k_off (divisible by 4)
+  uint matrix_m;     // total_heads = 2*Hq + 2*Hkv
+  uint matrix_n;     // Dq (divisible by 4, <= 256)
+  uint matrix_k;
+  uint flags;        // bit 0: has_tau, bit 1: transpose_qkv
+  float alpha;       // qk_threshold
+  float beta;        // tau
+  uint dims;
+  uint shape[4];     // [r_scale_off, q_out_off, k_out_off, v_out_off]
+  uint in_strides[4];// [r_out_off, Hq, Hkv, Dr]
+  uint out_strides[4];// [floatBitsToUint(rel_threshold), floatBitsToUint(eps), 0, 0]
+} params;
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+vec4 unpack_bf16_vec4(uvec2 p) {
+  return vec4(
+      uintBitsToFloat((p.x & 0xffffu) << 16u),
+      uintBitsToFloat(p.x & 0xffff0000u),
+      uintBitsToFloat((p.y & 0xffffu) << 16u),
+      uintBitsToFloat(p.y & 0xffff0000u));
+}
+
+uint bf16_bits(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return (bits >> 16u) | 0x0040u;
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return (bits + rb) >> 16u;
+}
+
+uint16_t bf16_store(float v) {
+  return uint16_t(bf16_bits(v));
+}
+
+float bf16_round_f32(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return uintBitsToFloat((bits & 0xffff0000u) | 0x00400000u);
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uintBitsToFloat((bits + rb) & 0xffff0000u);
+}
+
+vec4 bf16_round_vec4(vec4 v) {
+  return vec4(
+      bf16_round_f32(v.x),
+      bf16_round_f32(v.y),
+      bf16_round_f32(v.z),
+      bf16_round_f32(v.w));
+}
+
+uvec2 pack_bf16_vec4(vec4 v) {
+  uint b0 = bf16_bits(v.x);
+  uint b1 = bf16_bits(v.y);
+  uint b2 = bf16_bits(v.z);
+  uint b3 = bf16_bits(v.w);
+  return uvec2(b0 | (b1 << 16u), b2 | (b3 << 16u));
+}
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint g = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  if (t >= params.count || g >= params.matrix_m) {
+    return;
+  }
+
+  uint Hq = params.in_strides[1];
+  uint Hkv = params.in_strides[2];
+  uint Dq = params.matrix_n;
+  uint Dq4 = Dq >> 2u;
+  uint Dr = params.in_strides[3];
+  bool has_tau = (params.flags & 1u) != 0u;
+  bool tqkv = (params.flags & 2u) != 0u;
+
+  bool a0 = tid < Dq4;
+  bool a1 = (tid + 32u) < Dq4;
+
+  if (g < Hq) {
+    // Q: ScaledL2Clip + optional tau
+    uint h = g;
+    uint x4_base = (params.lhs_offset >> 2u) + (t * Hq + h) * Dq4;
+    uint s4_base = (params.rhs_offset >> 2u) + h * Dq4;
+    uint o4_base = (params.shape[1] >> 2u) +
+        (tqkv ? (h * params.count + t) : (t * Hq + h)) * Dq4;
+    vec4 v0 = a0
+        ? (unpack_bf16_vec4(q_data.values[x4_base + tid]) *
+           unpack_bf16_vec4(qs_data.values[s4_base + tid]))
+        : vec4(0.0);
+    vec4 v1 = a1
+        ? (unpack_bf16_vec4(q_data.values[x4_base + tid + 32u]) *
+           unpack_bf16_vec4(qs_data.values[s4_base + tid + 32u]))
+        : vec4(0.0);
+    float tot = subgroupAdd(dot(v0, v0) + dot(v1, v1));
+    float factor = min(params.alpha / (sqrt(tot) + 1e-6), 1.0);
+    if (a0) {
+      vec4 r0 = v0 * factor;
+      if (has_tau) r0 = bf16_round_vec4(r0) * params.beta;
+      qo_data.values[o4_base + tid] = pack_bf16_vec4(r0);
+    }
+    if (a1) {
+      vec4 r1 = v1 * factor;
+      if (has_tau) r1 = bf16_round_vec4(r1) * params.beta;
+      qo_data.values[o4_base + tid + 32u] = pack_bf16_vec4(r1);
+    }
+  } else if (g < Hq + Hkv) {
+    // K: L2Clip
+    uint h = g - Hq;
+    uint x4_base = (params.aux_offset >> 2u) + (t * Hkv + h) * Dq4;
+    uint o4_base = (params.shape[2] >> 2u) +
+        (tqkv ? (h * params.count + t) : (t * Hkv + h)) * Dq4;
+    vec4 v0 = a0 ? unpack_bf16_vec4(k_data.values[x4_base + tid]) : vec4(0.0);
+    vec4 v1 = a1 ? unpack_bf16_vec4(k_data.values[x4_base + tid + 32u]) : vec4(0.0);
+    float tot = subgroupAdd(dot(v0, v0) + dot(v1, v1));
+    float factor = min(params.alpha / (sqrt(tot) + 1e-6), 1.0);
+    if (a0) ko_data.values[o4_base + tid] = pack_bf16_vec4(v0 * factor);
+    if (a1) ko_data.values[o4_base + tid + 32u] = pack_bf16_vec4(v1 * factor);
+  } else if (g < Hq + 2u * Hkv) {
+    // V: unweighted RMSNorm(eps) in f32 -> bf16
+    uint h = g - (Hq + Hkv);
+    uint x4_base = (params.aux_size >> 2u) + (t * Hkv + h) * Dq4;
+    uint o4_base = (params.shape[3] >> 2u) +
+        (tqkv ? (h * params.count + t) : (t * Hkv + h)) * Dq4;
+    float eps = uintBitsToFloat(params.out_strides[1]);
+    vec4 v0 = a0 ? unpack_bf16_vec4(v_data.values[x4_base + tid]) : vec4(0.0);
+    vec4 v1 = a1 ? unpack_bf16_vec4(v_data.values[x4_base + tid + 32u]) : vec4(0.0);
+    float tot = subgroupAdd(dot(v0, v0) + dot(v1, v1));
+    float inv_rms = inversesqrt(tot / float(Dq) + eps);
+    if (a0) vo_data.values[o4_base + tid] = pack_bf16_vec4(v0 * inv_rms);
+    if (a1) vo_data.values[o4_base + tid + 32u] = pack_bf16_vec4(v1 * inv_rms);
+  } else {
+    // Rel: ScaledL2Clip + optional tau (Dr <= 32)
+    uint h = g - (Hq + 2u * Hkv);
+    uint x_base = params.output_offset + (t * Hq + h) * Dr;
+    uint s_base = params.shape[0] + h * Dr;
+    uint o_base = params.in_strides[0] + (t * Hq + h) * Dr;
+    float rel_thresh = uintBitsToFloat(params.out_strides[0]);
+    bool ar = tid < Dr;
+    float v = ar
+        ? (bf16_load(r_data.values[x_base + tid]) *
+           bf16_load(rs_data.values[s_base + tid]))
+        : 0.0;
+    float tot = subgroupAdd(v * v);
+    float factor = min(rel_thresh / (sqrt(tot) + 1e-6), 1.0);
+    if (ar) {
+      uint16_t c = bf16_store(v * factor);
+      if (has_tau) c = bf16_store(bf16_load(c) * params.beta);
+      ro_data.values[o_base + tid] = c;
+    }
+  }
+}

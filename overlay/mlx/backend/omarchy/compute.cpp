@@ -877,6 +877,8 @@
 #include "inkling_moe_router_scores_batch4_vec4_sg32_f32.h"
 #include "inkling_moe_router_scores_batch8_vec4_sg32_f32.h"
 #include "inkling_norm_apply_vec4_f32.h"
+#include "inkling_qkvr_norm_sg32_bf16.h"
+#include "inkling_rel_logits_mask_2d_bf16.h"
 #include "depth_attention_scores_sg32_f32.h"
 #include "depth_attention_mix_f32.h"
 #include "depth_attention_norm_mix_f32.h"
@@ -3204,6 +3206,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
           inkling_moe_router_scores_batch8_vec4_sg32_f32_size};
     case ComputeKernel::InklingNormApplyVec4F32:
       return {inkling_norm_apply_vec4_f32, inkling_norm_apply_vec4_f32_size};
+    case ComputeKernel::InklingQkvrNormSg32BF16:
+      return {inkling_qkvr_norm_sg32_bf16, inkling_qkvr_norm_sg32_bf16_size};
+    case ComputeKernel::InklingRelLogitsMask2DBF16:
+      return {
+          inkling_rel_logits_mask_2d_bf16,
+          inkling_rel_logits_mask_2d_bf16_size};
     case ComputeKernel::DepthAttentionScoresSg32F32:
       return {depth_attention_scores_sg32_f32, depth_attention_scores_sg32_f32_size};
     case ComputeKernel::DepthAttentionMixF32:
@@ -3677,6 +3685,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaFlashCoopmat16NaxF16Hd64:
     case ComputeKernel::SdpaFlashCoopmat16NaxF16Hd128:
     case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16Hd256:
+    case ComputeKernel::InklingQkvrNormSg32BF16:
       return 32u;
 
     // 64-lane workgroup (qmm_coopmat16_bf16.comp, router vec4 sg32).

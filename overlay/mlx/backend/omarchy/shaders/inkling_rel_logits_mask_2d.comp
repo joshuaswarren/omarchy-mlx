@@ -1,0 +1,149 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// 2D-grid, uniform-rel-loaded Inkling-2 RelativeLogits + causal/sliding mask
+// (0-ULP bit-identical to InklingRelLogitsMaskBF16):
+//   rel_states: (L, Hq, Dr)   bf16 (binding 0, uvec2, 4-elem aligned lhs_offset)
+//   proj:       (Dr, R)       bf16 (binding 1, uint16_t, rhs_offset)
+//   mask:       (1, Hq, L, S) bf16 (binding 2, uint16_t, output_offset)
+//
+// Replaces the 1D 256-thread grid (only 6 WGs at L=1, Hq=24, S=64) and
+// per-thread 2-byte rel_states reads with a 2D grid (ceil(S/32), Hq*L, 1) of
+// 32-thread workgroups where every thread in a workgroup shares the same
+// (h, l) rel_states row loaded via coalesced 8-byte uvec2 uniform reads,
+// preserving the exact ascending FMA order d = 0..Dr-1.
+//
+// Preconditions (enforced by host dispatch):
+//   Dr > 0, Dr <= 32, Dr % 4 == 0, (lhs_offset % 4) == 0,
+//   ceil(S / 32) <= 65535, Hq * L <= 65535.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer RelBuf { uvec2 values[]; } rel_data;
+layout(set = 0, binding = 1, std430) readonly buffer ProjBuf { uint16_t values[]; } proj_data;
+layout(set = 0, binding = 2, std430) writeonly buffer MaskBuf { uint16_t values[]; } mask_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // Hq * L * S
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // rel_states element offset (divisible by 4)
+  uint rhs_offset;   // proj element offset
+  uint output_offset;// mask element offset
+  uint aux_size;     // L (query len, 1..16)
+  uint aux_offset;   // Dr (4..32, divisible by 4)
+  uint matrix_m;     // Hq
+  uint matrix_n;     // S (num_keys)
+  uint matrix_k;     // R (rel_extent)
+  uint flags;        // bit 0: is_rotating (only when L == 1)
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];     // [q_start (int), key_end (int), rot_idx (int), sliding_window (uint)]
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+vec4 unpack_bf16_vec4(uvec2 p) {
+  return vec4(
+      uintBitsToFloat((p.x & 0xffffu) << 16u),
+      uintBitsToFloat(p.x & 0xffff0000u),
+      uintBitsToFloat((p.y & 0xffffu) << 16u),
+      uintBitsToFloat(p.y & 0xffff0000u));
+}
+
+uint16_t bf16_store(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return uint16_t((bits >> 16u) | 0x0040u);
+  }
+  uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rounding_bias) >> 16u);
+}
+
+void main() {
+  uint s = gl_GlobalInvocationID.x;
+  uint hl = gl_WorkGroupID.y;
+  uint L = params.aux_size;
+  uint Hq = params.matrix_m;
+  uint S = params.matrix_n;
+  if (s >= S || hl >= Hq * L) {
+    return;
+  }
+
+  uint Dr = params.aux_offset;
+  uint R = params.matrix_k;
+  uint h = hl / L;
+  uint l = hl - h * L;
+
+  int qpos = int(params.shape[0]) + int(l);
+  int key_end = int(params.shape[1]);
+  int rot_idx = int(params.shape[2]);
+  int window = int(params.shape[3]);
+  int Si = int(S);
+
+  int k = int(s);
+  if ((params.flags & 1u) != 0u && L == 1u) {
+    k = (k - rot_idx) % Si;
+    if (k < 0) k += Si;
+  }
+  int kpos = k + (key_end - Si);
+  int dist = qpos - kpos;
+  bool vis = (dist >= 0) && (kpos >= 0) && (window == 0 || dist < window);
+
+  uint16_t out_val;
+  if (!vis) {
+    out_val = uint16_t(0xff80u);  // -inf in bf16
+  } else if (dist < int(R)) {
+    uint Dr4 = Dr >> 2u;
+    uint r4_base = (params.lhs_offset >> 2u) + (l * Hq + h) * Dr4;
+    uint p_col = params.rhs_offset + uint(dist);
+    float acc = 0.0;
+    if (Dr == 16u) {
+      vec4 r0 = unpack_bf16_vec4(rel_data.values[r4_base + 0u]);
+      vec4 r1 = unpack_bf16_vec4(rel_data.values[r4_base + 1u]);
+      vec4 r2 = unpack_bf16_vec4(rel_data.values[r4_base + 2u]);
+      vec4 r3 = unpack_bf16_vec4(rel_data.values[r4_base + 3u]);
+      acc = fma(r0.x, bf16_load(proj_data.values[p_col + 0u * R]), acc);
+      acc = fma(r0.y, bf16_load(proj_data.values[p_col + 1u * R]), acc);
+      acc = fma(r0.z, bf16_load(proj_data.values[p_col + 2u * R]), acc);
+      acc = fma(r0.w, bf16_load(proj_data.values[p_col + 3u * R]), acc);
+      acc = fma(r1.x, bf16_load(proj_data.values[p_col + 4u * R]), acc);
+      acc = fma(r1.y, bf16_load(proj_data.values[p_col + 5u * R]), acc);
+      acc = fma(r1.z, bf16_load(proj_data.values[p_col + 6u * R]), acc);
+      acc = fma(r1.w, bf16_load(proj_data.values[p_col + 7u * R]), acc);
+      acc = fma(r2.x, bf16_load(proj_data.values[p_col + 8u * R]), acc);
+      acc = fma(r2.y, bf16_load(proj_data.values[p_col + 9u * R]), acc);
+      acc = fma(r2.z, bf16_load(proj_data.values[p_col + 10u * R]), acc);
+      acc = fma(r2.w, bf16_load(proj_data.values[p_col + 11u * R]), acc);
+      acc = fma(r3.x, bf16_load(proj_data.values[p_col + 12u * R]), acc);
+      acc = fma(r3.y, bf16_load(proj_data.values[p_col + 13u * R]), acc);
+      acc = fma(r3.z, bf16_load(proj_data.values[p_col + 14u * R]), acc);
+      acc = fma(r3.w, bf16_load(proj_data.values[p_col + 15u * R]), acc);
+    } else {
+      for (uint g = 0u; g < Dr4; ++g) {
+        vec4 rv = unpack_bf16_vec4(rel_data.values[r4_base + g]);
+        uint d0 = g << 2u;
+        acc = fma(rv.x, bf16_load(proj_data.values[p_col + (d0 + 0u) * R]), acc);
+        acc = fma(rv.y, bf16_load(proj_data.values[p_col + (d0 + 1u) * R]), acc);
+        acc = fma(rv.z, bf16_load(proj_data.values[p_col + (d0 + 2u) * R]), acc);
+        acc = fma(rv.w, bf16_load(proj_data.values[p_col + (d0 + 3u) * R]), acc);
+      }
+    }
+    out_val = bf16_store(acc);
+  } else {
+    out_val = uint16_t(0x0000u);  // 0.0 in bf16
+  }
+  mask_data.values[params.output_offset + hl * S + s] = out_val;
+}
