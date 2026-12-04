@@ -1971,6 +1971,11 @@ enum class ComputeKernel : uint16_t {
   // pre-norm + down_proj (2 <= N <= 8, 5 barriers vs 59..119, 0-ULP bit-exact
   // to InklingMessageGatePreDownBF16 / BatchBF16). Appended before Count.
   InklingMessageGatePreDownBatchSg32BF16,
+  // Wave 9C low-register coalesced uvec2/uvec4 exact-row batch-2..4 Q4 GEMV
+  // (128-lane R2S4W2, 0-ULP bit-exact to QmmVecQ4WordSubgroupBF16 / Batch4BF16).
+  QmmVecQ4Batch2W2S4BF16,
+  QmmVecQ4Batch3W2S4BF16,
+  QmmVecQ4Batch4W2S4BF16,
   Count,
 };
 

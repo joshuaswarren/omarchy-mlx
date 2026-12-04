@@ -410,6 +410,9 @@ omarchy_shader(qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast_b1 shaders/qmm_vec.com
 # against one 2D weight, weight words read once per block.
 omarchy_shader(qmm_vec_q4_word_subgroup_batch4_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQMM_VEC_BATCH=4 -DQMM_BATCH_2W_ONLY=1)
 omarchy_shader(qmm_vec_q4_word_subgroup_batch4_w1_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQMM_VEC_BATCH=4 -DQMM_BATCH_1W_ONLY=1)
+omarchy_shader(qmm_vec_q4_batch2_w2_s4_bf16 shaders/qmm_vec_q4_batch_w2.comp -DBATCH_ROWS=2 -DSLOTS_PER_GROUP=4u)
+omarchy_shader(qmm_vec_q4_batch3_w2_s4_bf16 shaders/qmm_vec_q4_batch_w2.comp -DBATCH_ROWS=3 -DSLOTS_PER_GROUP=4u)
+omarchy_shader(qmm_vec_q4_batch4_w2_s4_bf16 shaders/qmm_vec_q4_batch_w2.comp -DBATCH_ROWS=4 -DSLOTS_PER_GROUP=4u)
 # Small-row decode (default on, MLX_OMARCHY_QMM_ROWS=0 disables): up to eight
 # rows of one [R, K] activation against one 2D weight, weight words read once
 # per block; m in 9..16 runs as two host passes of <= 8.

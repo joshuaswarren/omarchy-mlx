@@ -11529,9 +11529,20 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           (params.matrix_k % 64u == 0u) && (params.matrix_n % 8u == 0u);
       if (batch <= 4u) {
         if (n_groups_qmm_vec <= omarchy::kMaxComputeGroupCountX) {
-          vec_kernel = fast_2w
-              ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16
-              : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4W1BF16;
+          const bool w2_ok = fast_2w && (params.lhs_offset & 7u) == 0u &&
+              (params.rhs_offset & 1u) == 0u &&
+              decode_path_override("MLX_OMARCHY_QMV_BATCH_W2") != 0;
+          if (w2_ok) {
+            vec_kernel = (batch == 2u)
+                ? omarchy::ComputeKernel::QmmVecQ4Batch2W2S4BF16
+                : (batch == 3u
+                       ? omarchy::ComputeKernel::QmmVecQ4Batch3W2S4BF16
+                       : omarchy::ComputeKernel::QmmVecQ4Batch4W2S4BF16);
+          } else {
+            vec_kernel = fast_2w
+                ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16
+                : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4W1BF16;
+          }
         }
       } else if (
           qmv_small_t_device_cap(encoder, 8) >= 8 &&
@@ -11812,6 +11823,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       const omarchy::ComputeKernel batch4_kernel = fast_2w
           ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16
           : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4W1BF16;
+      const bool w2_s4_ok = fast_2w && (params.lhs_offset & 7u) == 0u &&
+          (params.rhs_offset & 1u) == 0u &&
+          n_groups_qmm_vec <= omarchy::kMaxComputeGroupCountX &&
+          decode_path_override("MLX_OMARCHY_QMV_BATCH_W2") != 0;
       for (uint32_t row = 0u; row < params.matrix_m; row += kBlockRows) {
         uint32_t rows = std::min(kBlockRows, params.matrix_m - row);
         omarchy::ComputeParams block = params;
@@ -11822,7 +11837,13 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         block.output_offset = params.output_offset + row * params.matrix_n;
         omarchy::ComputeKernel block_kernel = legacy_block_kernel;
         uint32_t group_x = n_groups_qmm_vec;
-        if (batch8_wide) {
+        if (rows >= 2u && rows <= 4u && w2_s4_ok) {
+          block_kernel = (rows == 2u)
+              ? omarchy::ComputeKernel::QmmVecQ4Batch2W2S4BF16
+              : (rows == 3u
+                     ? omarchy::ComputeKernel::QmmVecQ4Batch3W2S4BF16
+                     : omarchy::ComputeKernel::QmmVecQ4Batch4W2S4BF16);
+        } else if (batch8_wide) {
           if (rows <= 4u) {
             block_kernel = batch4_kernel;
           } else {
