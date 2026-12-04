@@ -4265,8 +4265,13 @@ if (stage == 10u) {
   dot0 += fma(x3, (N0).w, fma(x2, (N0).z, fma(x1, (N0).y, x0 * (N0).x))); \
   dot1 += fma(x3, (N1).w, fma(x2, (N1).z, fma(x1, (N1).y, x0 * (N1).x))); \
 }
+// Element row gap between x batch rows: params.in_strides[0] carries the
+// strided-view gap when the host accepted a non-contiguous [B, 1, K] x
+// (verify-time slices), and 0 falls back to the packed row width.
+#define X_ROW_STRIDE \
+    (params.in_strides[0] == 0u ? params.matrix_k : params.in_strides[0])
 #define Q4_B2_ROW_2W(BT, A0, A1) { \
-  uint x_row = params.lhs_offset + (BT) * params.matrix_k; \
+  uint x_row = params.lhs_offset + (BT) * X_ROW_STRIDE; \
   precise float dot0 = 0.0; \
   precise float dot1 = 0.0; \
   precise float input_sum = 0.0; \
@@ -4282,7 +4287,7 @@ if (stage == 10u) {
   (A1) += fma(scale1, dot1, bias_term1); \
 }
 #define Q4_B2_ROW_1W(BT, A0, A1) { \
-  uint x_row = params.lhs_offset + (BT) * params.matrix_k; \
+  uint x_row = params.lhs_offset + (BT) * X_ROW_STRIDE; \
   precise float dot0 = 0.0; \
   precise float dot1 = 0.0; \
   precise float input_sum = 0.0; \
@@ -4331,7 +4336,7 @@ shared uvec4 s_xstage[2][QMM_VEC_BATCH][64];
     uint sx_w = (w0) + sx_j; \
     if (sx_t < uint(QMM_VEC_BATCH) && sx_w < words_per_row) { \
       s_xstage[xb][sx_t][sx_j] = OUTGATE_XWORDS( \
-          params.lhs_offset + sx_t * params.matrix_k + sx_w * 8u); \
+          params.lhs_offset + sx_t * X_ROW_STRIDE + sx_w * 8u); \
     } \
   } \
 }

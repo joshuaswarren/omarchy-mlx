@@ -11321,6 +11321,43 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       (!coopmat_reachable || x.offset() % (2 * x.itemsize()) == 0) &&
       (!coopmat16_reachable || x.offset() % (2 * x.itemsize()) == 0) &&
       (!qmm_fma_reachable || x.offset() % (8 * x.itemsize()) == 0);
+  // A strided [8, 1, K] x view (verify-time activation slices) needs no
+  // dense repack when the batch-8 wide 2W route is guaranteed to fire:
+  // those kernels address each batch row through params.in_strides[0]
+  // as an element row gap, so the same elements land in the same fma
+  // order and the CopyGeneral dispatch disappears. The predicate mirrors
+  // the batch8_wide selection below (env gates, caps, fast_2w, group
+  // count) so a strided x can only skip the copy when an R2S8 kernel is
+  // what actually dispatches.
+  uint32_t x_b8_row_stride = 0u;
+  if (!x_dense && use_q4_word && out.dtype() == bfloat16 &&
+      x.ndim() == 3 && x.shape(0) == 8 && x.shape(1) == 1 &&
+      x.strides(-1) == 1 && x.strides(0) >= x.shape(-1) &&
+      x.strides(0) % 8 == 0 && x.offset() % (8 * x.itemsize()) == 0 &&
+      w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
+      x.shape(-1) % 64 == 0 && out.shape(-1) % 8 == 0 &&
+      qmv_small_t_device_cap(encoder, 8) >= 8 &&
+      decode_path_override("MLX_OMARCHY_QMV_BATCH") != 0 &&
+      decode_path_override("MLX_OMARCHY_QMV_BATCH8") != 0 &&
+      decode_path_override("MLX_OMARCHY_QMV_BATCH8_WIDE") != 0 &&
+      decode_path_override("MLX_OMARCHY_QMV_B8_XSTRIDE") != 0) {
+    const auto& b8_caps = encoder.device().capabilities();
+    const bool b8_subgroup =
+        (b8_caps.subgroup_size == 32u ||
+         b8_caps.subgroup_size_32_wide_admitted ||
+         b8_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+        (b8_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+    if (b8_subgroup &&
+        b8_caps.max_compute_work_group_invocations >= 256u &&
+        b8_caps.max_compute_work_group_size[0] >= 256u &&
+        (static_cast<uint64_t>(out.shape(-1)) + 15u) / 16u <=
+            omarchy::kMaxComputeGroupCountX &&
+        x.strides(0) <=
+            static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+      x_b8_row_stride = static_cast<uint32_t>(x.strides(0));
+      x_dense = true;
+    }
+  }
   std::optional<array> x_temp;
   std::optional<array> w_temp;
   std::optional<array> scales_temp;
@@ -11570,6 +11607,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   params.shape[2] =
       checked_u32(scales.ndim() == 3 ? scales_d.size() / batch : 0, tag, out);
   params.flags = transpose_ ? 0u : 1u;
+  // Element row gap for the batch-8 wide kernels (0 = packed row width).
+  params.in_strides[0] = x_b8_row_stride;
   std::array<omarchy::ComputeBinding, 5> bindings{
       binding(x_d),
       binding(w_d),
