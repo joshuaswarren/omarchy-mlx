@@ -1,0 +1,5 @@
+=== NLL STEEL=0 (Heads2Rs) ===
+NLL mean 2.29722 ppl 9.9465 first2k 2.52573 last2k 2.06872
+=== NLL STEEL=1 (Steel) ===
+NLL mean 2.29731 ppl 9.9474 first2k 2.52607 last2k 2.06855
+top1_agree: 0.984863 (4034/4096) first2k=0.985352 last2k=0.984375
