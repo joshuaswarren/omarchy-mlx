@@ -873,6 +873,10 @@
 #include "inkling_rms_norm_cast_vec4_sg32_bf16.h"
 #include "inkling_message_gate_pre_down_vec4_sg32_bf16.h"
 #include "inkling_message_gate_pre_down_batch4_vec4_sg32_bf16.h"
+#include "inkling_moe_router_scores_vec4_sg32_f32.h"
+#include "inkling_moe_router_scores_batch4_vec4_sg32_f32.h"
+#include "inkling_moe_router_scores_batch8_vec4_sg32_f32.h"
+#include "inkling_norm_apply_vec4_f32.h"
 #include "depth_attention_scores_sg32_f32.h"
 #include "depth_attention_mix_f32.h"
 #include "depth_attention_norm_mix_f32.h"
@@ -3186,6 +3190,20 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           inkling_message_gate_pre_down_batch4_vec4_sg32_bf16,
           inkling_message_gate_pre_down_batch4_vec4_sg32_bf16_size};
+    case ComputeKernel::InklingMoeRouterScoresVec4Sg32F32:
+      return {
+          inkling_moe_router_scores_vec4_sg32_f32,
+          inkling_moe_router_scores_vec4_sg32_f32_size};
+    case ComputeKernel::InklingMoeRouterScoresBatch4Vec4Sg32F32:
+      return {
+          inkling_moe_router_scores_batch4_vec4_sg32_f32,
+          inkling_moe_router_scores_batch4_vec4_sg32_f32_size};
+    case ComputeKernel::InklingMoeRouterScoresBatch8Vec4Sg32F32:
+      return {
+          inkling_moe_router_scores_batch8_vec4_sg32_f32,
+          inkling_moe_router_scores_batch8_vec4_sg32_f32_size};
+    case ComputeKernel::InklingNormApplyVec4F32:
+      return {inkling_norm_apply_vec4_f32, inkling_norm_apply_vec4_f32_size};
     case ComputeKernel::DepthAttentionScoresSg32F32:
       return {depth_attention_scores_sg32_f32, depth_attention_scores_sg32_f32_size};
     case ComputeKernel::DepthAttentionMixF32:
@@ -3661,8 +3679,11 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16Hd256:
       return 32u;
 
-    // 64-lane workgroup (qmm_coopmat16_bf16.comp).
+    // 64-lane workgroup (qmm_coopmat16_bf16.comp, router vec4 sg32).
     case ComputeKernel::QmmPrefillCoopmat16BF16:
+    case ComputeKernel::InklingMoeRouterScoresVec4Sg32F32:
+    case ComputeKernel::InklingMoeRouterScoresBatch4Vec4Sg32F32:
+    case ComputeKernel::InklingMoeRouterScoresBatch8Vec4Sg32F32:
       return 64u;
 
     // 128-lane workgroups (SLOTS_PER_GROUP=4 or ROPE_NORM_THREADS=128).

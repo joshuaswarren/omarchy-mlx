@@ -1,0 +1,250 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Vectorized uvec2/vec4 subgroup-32 Pass 1 of Inkling-2 TopKRouter:
+//   x:      (N, D) bf16    (binding 0, 4-elem aligned lhs_offset)
+//   weight: (E, D) float32 (binding 1, 4-elem aligned rhs_offset)
+//   scores: (N, E) float32 (binding 2, output_offset)
+//
+// Compiled with -DBATCH_MAX=1 (grid=(ceil(E/2), N, 1)), -DBATCH_MAX=4
+// (2 <= N <= 4, grid=(ceil(E/2), 1, 1)), and -DBATCH_MAX=8 (5 <= N <= 8,
+// grid=(ceil(E/2), 1, 1)). local_size_x = 64 (2 subgroups of 32 lanes) gives
+// 64 workgroups at E=128 (2 WGs/core on 32-core GPUs) with 0 shmem and 0
+// barriers. All three specializations execute the exact same ascending
+// d4 = lane, lane + 32, ... vec4 dot + subgroupAdd order -> 0.0 float32 diff
+// between multi-token (N=2..8) and single-token (N=1) execution.
+//
+// Preconditions (enforced by host dispatch):
+//   D > 0, D % 4 == 0, (lhs_offset & 3) == 0, (rhs_offset & 3) == 0,
+//   subgroup_size == 32 (or pin32 >= 64) + VK_SUBGROUP_FEATURE_ARITHMETIC_BIT.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef BATCH_MAX
+#define BATCH_MAX 1
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer XBuf {
+  uvec2 values[];
+} x_data;
+
+layout(set = 0, binding = 1, std430) readonly buffer WBuf {
+  vec4 values[];
+} w_data;
+
+layout(set = 0, binding = 2, std430) writeonly buffer ScoresBuf {
+  float values[];
+} scores_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // x element offset (divisible by 4)
+  uint rhs_offset;   // weight element offset (divisible by 4)
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;     // E
+  uint matrix_n;     // D (divisible by 4)
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+vec4 unpack_bf16_vec4(uvec2 p) {
+  return vec4(
+      uintBitsToFloat((p.x & 0xffffu) << 16u),
+      uintBitsToFloat(p.x & 0xffff0000u),
+      uintBitsToFloat((p.y & 0xffffu) << 16u),
+      uintBitsToFloat(p.y & 0xffff0000u));
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = tid >> 5u;
+  uint lane = tid & 31u;
+  uint N = params.count;
+  uint E = params.matrix_m;
+  uint D = params.matrix_n;
+  uint e = gl_WorkGroupID.x * 2u + sg;
+  if (e >= E || N == 0u || D == 0u) {
+    return;
+  }
+
+  uint D4 = D >> 2u;
+  uint w4_base = (params.rhs_offset >> 2u) + e * D4;
+
+#if BATCH_MAX == 1
+  uint t = gl_WorkGroupID.y;
+  if (t >= N) {
+    return;
+  }
+  uint x4_base = (params.lhs_offset >> 2u) + t * D4;
+  float acc = 0.0;
+  uint d4 = lane;
+  for (; d4 + 3u * 32u < D4; d4 += 4u * 32u) {
+    vec4 w0 = w_data.values[w4_base + d4];
+    vec4 w1 = w_data.values[w4_base + d4 + 32u];
+    vec4 w2 = w_data.values[w4_base + d4 + 64u];
+    vec4 w3 = w_data.values[w4_base + d4 + 96u];
+    vec4 x0 = unpack_bf16_vec4(x_data.values[x4_base + d4]);
+    vec4 x1 = unpack_bf16_vec4(x_data.values[x4_base + d4 + 32u]);
+    vec4 x2 = unpack_bf16_vec4(x_data.values[x4_base + d4 + 64u]);
+    vec4 x3 = unpack_bf16_vec4(x_data.values[x4_base + d4 + 96u]);
+    acc += dot(x0, w0);
+    acc += dot(x1, w1);
+    acc += dot(x2, w2);
+    acc += dot(x3, w3);
+  }
+  for (; d4 < D4; d4 += 32u) {
+    acc += dot(unpack_bf16_vec4(x_data.values[x4_base + d4]),
+               w_data.values[w4_base + d4]);
+  }
+  float s = subgroupAdd(acc);
+  if (lane == 0u) {
+    scores_data.values[params.output_offset + t * E + e] = 1.0 / (1.0 + exp(-s));
+  }
+#else
+  if (N > uint(BATCH_MAX)) {
+    return;
+  }
+  uint xb0 = params.lhs_offset >> 2u;
+  uint xb1 = xb0 + D4;
+  uint xb2 = xb0 + 2u * D4;
+  uint xb3 = xb0 + 3u * D4;
+#if BATCH_MAX >= 8
+  uint xb4 = xb0 + 4u * D4;
+  uint xb5 = xb0 + 5u * D4;
+  uint xb6 = xb0 + 6u * D4;
+  uint xb7 = xb0 + 7u * D4;
+#endif
+
+  float acc0 = 0.0;
+  float acc1 = 0.0;
+  float acc2 = 0.0;
+  float acc3 = 0.0;
+#if BATCH_MAX >= 8
+  float acc4 = 0.0;
+  float acc5 = 0.0;
+  float acc6 = 0.0;
+  float acc7 = 0.0;
+#endif
+
+#if BATCH_MAX == 4
+  uint d4 = lane;
+  for (; d4 + 3u * 32u < D4; d4 += 4u * 32u) {
+    vec4 w0 = w_data.values[w4_base + d4];
+    vec4 w1 = w_data.values[w4_base + d4 + 32u];
+    vec4 w2 = w_data.values[w4_base + d4 + 64u];
+    vec4 w3 = w_data.values[w4_base + d4 + 96u];
+    acc0 += dot(unpack_bf16_vec4(x_data.values[xb0 + d4]), w0);
+    acc0 += dot(unpack_bf16_vec4(x_data.values[xb0 + d4 + 32u]), w1);
+    acc0 += dot(unpack_bf16_vec4(x_data.values[xb0 + d4 + 64u]), w2);
+    acc0 += dot(unpack_bf16_vec4(x_data.values[xb0 + d4 + 96u]), w3);
+    if (N >= 2u) {
+      acc1 += dot(unpack_bf16_vec4(x_data.values[xb1 + d4]), w0);
+      acc1 += dot(unpack_bf16_vec4(x_data.values[xb1 + d4 + 32u]), w1);
+      acc1 += dot(unpack_bf16_vec4(x_data.values[xb1 + d4 + 64u]), w2);
+      acc1 += dot(unpack_bf16_vec4(x_data.values[xb1 + d4 + 96u]), w3);
+    }
+    if (N >= 3u) {
+      acc2 += dot(unpack_bf16_vec4(x_data.values[xb2 + d4]), w0);
+      acc2 += dot(unpack_bf16_vec4(x_data.values[xb2 + d4 + 32u]), w1);
+      acc2 += dot(unpack_bf16_vec4(x_data.values[xb2 + d4 + 64u]), w2);
+      acc2 += dot(unpack_bf16_vec4(x_data.values[xb2 + d4 + 96u]), w3);
+    }
+    if (N >= 4u) {
+      acc3 += dot(unpack_bf16_vec4(x_data.values[xb3 + d4]), w0);
+      acc3 += dot(unpack_bf16_vec4(x_data.values[xb3 + d4 + 32u]), w1);
+      acc3 += dot(unpack_bf16_vec4(x_data.values[xb3 + d4 + 64u]), w2);
+      acc3 += dot(unpack_bf16_vec4(x_data.values[xb3 + d4 + 96u]), w3);
+    }
+  }
+  for (; d4 < D4; d4 += 32u) {
+    vec4 wv = w_data.values[w4_base + d4];
+    acc0 += dot(unpack_bf16_vec4(x_data.values[xb0 + d4]), wv);
+    if (N >= 2u) acc1 += dot(unpack_bf16_vec4(x_data.values[xb1 + d4]), wv);
+    if (N >= 3u) acc2 += dot(unpack_bf16_vec4(x_data.values[xb2 + d4]), wv);
+    if (N >= 4u) acc3 += dot(unpack_bf16_vec4(x_data.values[xb3 + d4]), wv);
+  }
+#else
+  uint d4 = lane;
+  for (; d4 + 32u < D4; d4 += 64u) {
+    vec4 w0 = w_data.values[w4_base + d4];
+    vec4 w1 = w_data.values[w4_base + d4 + 32u];
+    acc0 += dot(unpack_bf16_vec4(x_data.values[xb0 + d4]), w0);
+    acc0 += dot(unpack_bf16_vec4(x_data.values[xb0 + d4 + 32u]), w1);
+    if (N >= 2u) {
+      acc1 += dot(unpack_bf16_vec4(x_data.values[xb1 + d4]), w0);
+      acc1 += dot(unpack_bf16_vec4(x_data.values[xb1 + d4 + 32u]), w1);
+    }
+    if (N >= 3u) {
+      acc2 += dot(unpack_bf16_vec4(x_data.values[xb2 + d4]), w0);
+      acc2 += dot(unpack_bf16_vec4(x_data.values[xb2 + d4 + 32u]), w1);
+    }
+    if (N >= 4u) {
+      acc3 += dot(unpack_bf16_vec4(x_data.values[xb3 + d4]), w0);
+      acc3 += dot(unpack_bf16_vec4(x_data.values[xb3 + d4 + 32u]), w1);
+    }
+    if (N >= 5u) {
+      acc4 += dot(unpack_bf16_vec4(x_data.values[xb4 + d4]), w0);
+      acc4 += dot(unpack_bf16_vec4(x_data.values[xb4 + d4 + 32u]), w1);
+    }
+    if (N >= 6u) {
+      acc5 += dot(unpack_bf16_vec4(x_data.values[xb5 + d4]), w0);
+      acc5 += dot(unpack_bf16_vec4(x_data.values[xb5 + d4 + 32u]), w1);
+    }
+    if (N >= 7u) {
+      acc6 += dot(unpack_bf16_vec4(x_data.values[xb6 + d4]), w0);
+      acc6 += dot(unpack_bf16_vec4(x_data.values[xb6 + d4 + 32u]), w1);
+    }
+    if (N >= 8u) {
+      acc7 += dot(unpack_bf16_vec4(x_data.values[xb7 + d4]), w0);
+      acc7 += dot(unpack_bf16_vec4(x_data.values[xb7 + d4 + 32u]), w1);
+    }
+  }
+  for (; d4 < D4; d4 += 32u) {
+    vec4 wv = w_data.values[w4_base + d4];
+    acc0 += dot(unpack_bf16_vec4(x_data.values[xb0 + d4]), wv);
+    if (N >= 2u) acc1 += dot(unpack_bf16_vec4(x_data.values[xb1 + d4]), wv);
+    if (N >= 3u) acc2 += dot(unpack_bf16_vec4(x_data.values[xb2 + d4]), wv);
+    if (N >= 4u) acc3 += dot(unpack_bf16_vec4(x_data.values[xb3 + d4]), wv);
+    if (N >= 5u) acc4 += dot(unpack_bf16_vec4(x_data.values[xb4 + d4]), wv);
+    if (N >= 6u) acc5 += dot(unpack_bf16_vec4(x_data.values[xb5 + d4]), wv);
+    if (N >= 7u) acc6 += dot(unpack_bf16_vec4(x_data.values[xb6 + d4]), wv);
+    if (N >= 8u) acc7 += dot(unpack_bf16_vec4(x_data.values[xb7 + d4]), wv);
+  }
+#endif
+
+#define EMIT_SCORE(T, A) { \
+  float _s = subgroupAdd(A); \
+  if (lane == 0u) { \
+    scores_data.values[params.output_offset + (T) * E + e] = 1.0 / (1.0 + exp(-_s)); \
+  } \
+}
+  EMIT_SCORE(0u, acc0)
+  if (N >= 2u) { EMIT_SCORE(1u, acc1) }
+  if (N >= 3u) { EMIT_SCORE(2u, acc2) }
+  if (N >= 4u) { EMIT_SCORE(3u, acc3) }
+#if BATCH_MAX >= 8
+  if (N >= 5u) { EMIT_SCORE(4u, acc4) }
+  if (N >= 6u) { EMIT_SCORE(5u, acc5) }
+  if (N >= 7u) { EMIT_SCORE(6u, acc6) }
+  if (N >= 8u) { EMIT_SCORE(7u, acc7) }
+#endif
+#endif
+}
