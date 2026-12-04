@@ -99,8 +99,8 @@ float e8m0_decode(uint bits) {
 #endif
 
 #if !defined(IS_NVFP4) || (IS_NVFP4 != 0)
-float fp8_decode(uint bits) {
-  return unpackHalf2x16(((bits & 0x80u) << 8u) + ((bits & 0x7Fu) << 7u)).x * 256.0;
+float fp8_decode_scaled(uint bits) {
+  return unpackHalf2x16(((bits & 0x80u) << 8u) + ((bits & 0x7Fu) << 7u)).x * 4194304.0;
 }
 #endif
 
@@ -242,15 +242,18 @@ void main() {
 #ifdef IS_NVFP4
         uint sb = (sw_val[r] >> s_shift) & 0xFFu;
 #if IS_NVFP4
-        float scale = fp8_decode(sb);
+        acc[r] = fma(fp8_decode_scaled(sb), dr, acc[r]);
 #else
-        float scale = e8m0_decode(sb);
+        acc[r] = fma(e8m0_decode(sb), dr * 16384.0, acc[r]);
 #endif
 #else
         uint sb = (sw_val[r] >> s_shift[r]) & 0xFFu;
-        float scale = is_nvfp4 ? fp8_decode(sb) : e8m0_decode(sb);
+        if (is_nvfp4) {
+          acc[r] = fma(fp8_decode_scaled(sb), dr, acc[r]);
+        } else {
+          acc[r] = fma(e8m0_decode(sb), dr * 16384.0, acc[r]);
+        }
 #endif
-        acc[r] = fma(scale, dr * 16384.0, acc[r]);
       }
     }
   }
