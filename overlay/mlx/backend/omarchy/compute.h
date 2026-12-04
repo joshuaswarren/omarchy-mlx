@@ -2049,6 +2049,7 @@ enum class ComputeKernel : uint16_t {
   // plain Multi GEMV (four rows per 32-lane slot).
   QmmVecQ4MultiSubgroupBF16R4S8W2UpfrontFast3M,
   QmmDirectQ4BF16,
+  DequantQ4BF16V,
   MatmulDirectBF16NnK6S8,
   Count,
 };

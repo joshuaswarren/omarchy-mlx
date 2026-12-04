@@ -977,6 +977,7 @@ omarchy_shader(quantize_f32 shaders/quantize.comp)
 omarchy_shader(quantize_f16 shaders/quantize.comp -DUSE_FP16=1)
 omarchy_shader(quantize_bf16 shaders/quantize.comp -DUSE_BF16=1)
 omarchy_shader(dequant_bf16 shaders/dequant.comp -DUSE_BF16=1)
+omarchy_shader(dequant_q4_bf16_v shaders/dequant_q4_bf16_v.comp)
 # Gather + affine dequantize fold for the quantized-embedding prologue:
 # one dispatch reads the token-id row through an index buffer. Word
 # packs only; byte-pack and fp modes keep the ordinary path.

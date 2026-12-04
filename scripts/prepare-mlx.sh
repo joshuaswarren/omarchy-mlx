@@ -336,6 +336,12 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # indexer_score.comp and indexer_expand.comp.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-indexer-select.patch"
+# M6 SME2 + LUTv2 bf16 q4 quantized matmul: try-gate inside
+# _qmm_dispatch_transpose (bf16 + 4-bit + transposed, runtime HWCAP2 +
+# SVL check) plus the cpu CMake source/march wiring. sme_qmm.cpp is the
+# +nosve TU; the #else stub keeps non-SME builds linkable.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-cpu-sme-qmm.patch"
 rm -rf "$SOURCE_DIR"
 mv "$STAGING_DIR" "$SOURCE_DIR"
 trap - EXIT

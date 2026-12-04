@@ -1,0 +1,93 @@
+# Arms: B = MLX_OMARCHY_DEQUANT_VEC=0 (scalar Dequant), V = unset (this change). Same build; prompt_tps in tok/s.
+# Run 1: V B B V
+## arm V
+T=2048 rep0 n=2048 prompt_tps=449.4
+T=2048 rep1 n=2048 prompt_tps=453.9
+T=2048 rep2 n=2048 prompt_tps=457.0
+T=4096 rep0 n=4096 prompt_tps=427.4
+T=4096 rep1 n=4096 prompt_tps=428.4
+T=4096 rep2 n=4096 prompt_tps=428.2
+## arm B
+T=2048 rep0 n=2048 prompt_tps=445.5
+T=2048 rep1 n=2048 prompt_tps=452.2
+T=2048 rep2 n=2048 prompt_tps=451.3
+T=4096 rep0 n=4096 prompt_tps=425.1
+T=4096 rep1 n=4096 prompt_tps=426.0
+T=4096 rep2 n=4096 prompt_tps=426.4
+## arm B
+T=2048 rep0 n=2048 prompt_tps=444.9
+T=2048 rep1 n=2048 prompt_tps=449.7
+T=2048 rep2 n=2048 prompt_tps=450.4
+T=4096 rep0 n=4096 prompt_tps=424.2
+T=4096 rep1 n=4096 prompt_tps=426.0
+T=4096 rep2 n=4096 prompt_tps=424.9
+## arm V
+T=2048 rep0 n=2048 prompt_tps=449.4
+T=2048 rep1 n=2048 prompt_tps=454.4
+T=2048 rep2 n=2048 prompt_tps=455.3
+T=4096 rep0 n=4096 prompt_tps=426.4
+T=4096 rep1 n=4096 prompt_tps=428.4
+T=4096 rep2 n=4096 prompt_tps=428.7
+ALL_DONE
+
+# Run 2: B V V B
+## arm B
+T=2048 rep0 n=2048 prompt_tps=445.0
+T=2048 rep1 n=2048 prompt_tps=450.9
+T=2048 rep2 n=2048 prompt_tps=451.2
+T=4096 rep0 n=4096 prompt_tps=426.1
+T=4096 rep1 n=4096 prompt_tps=425.1
+T=4096 rep2 n=4096 prompt_tps=425.9
+## arm V
+T=2048 rep0 n=2048 prompt_tps=449.8
+T=2048 rep1 n=2048 prompt_tps=454.5
+T=2048 rep2 n=2048 prompt_tps=454.1
+T=4096 rep0 n=4096 prompt_tps=426.5
+T=4096 rep1 n=4096 prompt_tps=426.9
+T=4096 rep2 n=4096 prompt_tps=428.1
+## arm V
+T=2048 rep0 n=2048 prompt_tps=450.7
+T=2048 rep1 n=2048 prompt_tps=455.1
+T=2048 rep2 n=2048 prompt_tps=453.5
+T=4096 rep0 n=4096 prompt_tps=427.3
+T=4096 rep1 n=4096 prompt_tps=428.0
+T=4096 rep2 n=4096 prompt_tps=428.6
+## arm B
+T=2048 rep0 n=2048 prompt_tps=445.3
+T=2048 rep1 n=2048 prompt_tps=450.8
+T=2048 rep2 n=2048 prompt_tps=450.4
+T=4096 rep0 n=4096 prompt_tps=424.2
+T=4096 rep1 n=4096 prompt_tps=426.9
+T=4096 rep2 n=4096 prompt_tps=425.5
+ALL_DONE
+
+# Earlier run (B V V B), the V visits hit a slow device state that B did not reproduce (see README)
+## arm B
+T=2048 rep0 n=2048 prompt_tps=445.8
+T=2048 rep1 n=2048 prompt_tps=450.7
+T=2048 rep2 n=2048 prompt_tps=450.4
+T=4096 rep0 n=4096 prompt_tps=424.4
+T=4096 rep1 n=4096 prompt_tps=423.9
+T=4096 rep2 n=4096 prompt_tps=417.3
+## arm V
+T=2048 rep0 n=2048 prompt_tps=446.3
+T=2048 rep1 n=2048 prompt_tps=444.9
+T=2048 rep2 n=2048 prompt_tps=444.3
+T=4096 rep0 n=4096 prompt_tps=416.5
+T=4096 rep1 n=4096 prompt_tps=401.5
+T=4096 rep2 n=4096 prompt_tps=379.0
+## arm V
+T=2048 rep0 n=2048 prompt_tps=404.9
+T=2048 rep1 n=2048 prompt_tps=406.8
+T=2048 rep2 n=2048 prompt_tps=406.1
+T=4096 rep0 n=4096 prompt_tps=387.6
+T=4096 rep1 n=4096 prompt_tps=400.8
+T=4096 rep2 n=4096 prompt_tps=410.0
+## arm B
+T=2048 rep0 n=2048 prompt_tps=448.5
+T=2048 rep1 n=2048 prompt_tps=451.2
+T=2048 rep2 n=2048 prompt_tps=454.4
+T=4096 rep0 n=4096 prompt_tps=428.7
+T=4096 rep1 n=4096 prompt_tps=427.7
+T=4096 rep2 n=4096 prompt_tps=428.0
+ALL_DONE
