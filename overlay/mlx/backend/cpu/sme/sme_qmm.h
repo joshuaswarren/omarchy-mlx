@@ -36,4 +36,25 @@ bool qmm_t_sme_bf16(
     int K,
     int group_size);
 
+// Transposed-layout fp-quantized matmul, bf16 activations:
+//   bits == 4: e2m1 elements (FP4_LUT), 2 per byte; scales are e4m3 when
+//     group_size == 16 (Nvfp4) and e8m0 when group_size == 32 (Mxfp4).
+//   bits == 8: e4m3 elements, 1 per byte; scales are e8m0 (Mxfp8, g32).
+// w is packed uint32, row n holding K/2 bytes (bits 4) or K bytes (bits 8);
+// scales are [N][K/group_size] uint8. No biases: the dequant is
+// scale * element, accumulated in f32 and rounded once at the end.
+// Returns false (caller falls back) when SME2 is absent, when bits/group_size
+// are outside the fp-mode set, or when K % 64 (K % group_size also required).
+// The fp4 paths additionally require HWCAP2_SME_LUTV2 (ZT0 per-group tables).
+bool fp_qmm_t_sme_bf16(
+    void* result,
+    const void* x,
+    const uint32_t* w,
+    const uint8_t* scales,
+    int M,
+    int N,
+    int K,
+    int group_size,
+    int bits);
+
 } // namespace mlx::core::cpu::sme
