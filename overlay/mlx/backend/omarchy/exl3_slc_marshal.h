@@ -8,7 +8,7 @@
 // the lut buffer (the su/sv/bias as halfword offsets: byte >> 1, since the
 // lut binds as uint16_t[]; the trellis as word offsets: byte >> 2, since
 // the trellis binds as uint[]). The layout mirrors
-// docs/exl3-slc-dispatch-plan.md on this branch.
+// the shaders' kExl3SlcExp* constants.
 
 #pragma once
 

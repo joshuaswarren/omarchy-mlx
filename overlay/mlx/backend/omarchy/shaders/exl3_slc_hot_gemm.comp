@@ -223,7 +223,7 @@ void main() {
         term[j] = (hb == 0u) ? (v[j] * 0.08838834764831845) * sv_v[j]
                              : term_hoist(v[j], sv_v[j], bias_v[j], hb);
       for (uint j = 0u; j < 4u; ++j)
-        act[j] = bf16_rne(epi_swiglu(gate[j], term[j], unpackHalf2x16(caps[0] << 16).x * 0.0 + uintBitsToFloat(caps[0]), uintBitsToFloat(caps[1])));
+        act[j] = bf16_rne(epi_swiglu(gate[j], term[j], uintBitsToFloat(caps[0]), uintBitsToFloat(caps[1])));
       vec4 rv;
       rv[0] = uintBitsToFloat(act[0] << 16) * sd_v[0];
       rv[1] = uintBitsToFloat(act[1] << 16) * sd_v[1];
