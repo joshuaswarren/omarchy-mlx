@@ -56,13 +56,16 @@ if [[ "${MLX_OMARCHY_CONV_RING:-0}" == 1 && "$SERIES" != "patches" ]]; then
   echo "error: conv-ring has no mlx-lm 0.32 port (experimental, off by default); unset MLX_OMARCHY_CONV_RING" >&2
   exit 6
 fi
-# A patch whose own reverse no longer matches can still be proven applied:
-# a LATER patch of this series reverse-matching is content evidence the
-# series already ran on this tree (later patches insert into the same
-# regions and rewrite earlier patches' added lines, so exact reverse
-# matching only survives for the last patch per region). No later reverse
-# match means this tree never got that far and the loud error stands,
-# which is what catches a wrong mlx-lm version.
+# A patch whose own reverse no longer matches can still be proven applied,
+# file by file:
+# - Any file NOT touched by a later patch in SERIES_PATCHES must still match
+#   this patch directly (exact content for newly created files such as
+#   mlx_lm/models/inkling2/mtp.py, or a clean single-file reverse dry-run for
+#   modified files). That catches stale/drifted files in an existing venv
+#   instead of letting an unrelated later patch mask them.
+# - Any file touched by a later patch in SERIES_PATCHES may be accounted for
+#   by a later patch touching that same file whose reverse dry-run matches
+#   (later patches rewrite earlier hunks in the same region).
 SERIES_PATCHES=(
   mlx-lm-tool-call-arguments.patch
   mlx-lm-qwen3-coder-untyped-args.patch
@@ -100,18 +103,128 @@ SERIES_PATCHES=(
   mlx-lm-inkling2-relattn.patch
 )
 series_already_applied() {
-  local name="$1" other i=0 j
-  for j in "${SERIES_PATCHES[@]}"; do
-    [[ "$j" == "$name" ]] && break
-    i=$((i + 1))
-  done
-  for ((j = i + 1; j < ${#SERIES_PATCHES[@]}; j++)); do
-    other="$ROOT/$SERIES/${SERIES_PATCHES[$j]}"
-    [[ -f "$other" ]] || continue
-    patch --dry-run --directory="$SITE" --strip=1 --reverse \
-      < "$other" >/dev/null 2>&1 && return 0
-  done
-  return 1
+  local name="$1"
+  python3 - "$ROOT/$SERIES" "$SITE" "$name" "${SERIES_PATCHES[@]}" <<'PY'
+import pathlib, subprocess, sys
+
+series_dir = pathlib.Path(sys.argv[1])
+site_dir = pathlib.Path(sys.argv[2])
+target_name = sys.argv[3]
+series_patches = sys.argv[4:]
+
+def parse_patch(patch_path: pathlib.Path):
+    text = patch_path.read_text(encoding="utf-8", errors="surrogateescape")
+    lines = text.splitlines(keepends=True)
+    sections = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        start = i
+        if lines[i].startswith("diff --git "):
+            i += 1
+            while i < n and not lines[i].startswith("--- ") and not lines[i].startswith("diff --git "):
+                i += 1
+        if i + 1 < n and lines[i].startswith("--- ") and lines[i + 1].startswith("+++ "):
+            a_path = lines[i][4:].split("\t", 1)[0].strip()
+            b_path = lines[i + 1][4:].split("\t", 1)[0].strip()
+            is_new = (a_path == "/dev/null")
+            is_del = (b_path == "/dev/null")
+            rel = a_path if is_del else b_path
+            if rel.startswith(("a/", "b/")):
+                rel = rel[2:]
+            j = i + 2
+            while j < n:
+                if lines[j].startswith("diff --git "):
+                    break
+                if j + 1 < n and lines[j].startswith("--- ") and lines[j + 1].startswith("+++ "):
+                    break
+                j += 1
+            sections.append((rel, is_new, is_del, "".join(lines[start:j])))
+            i = j
+        else:
+            i += 1
+    return sections
+
+def new_file_content(section_text: str) -> str:
+    out = []
+    in_hunk = False
+    for line in section_text.splitlines(keepends=True):
+        if line.startswith("@@ "):
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if line.startswith("+"):
+            out.append(line[1:])
+        elif line.startswith("\\ No newline at end of file"):
+            if out and out[-1].endswith("\n"):
+                out[-1] = out[-1][:-1]
+    return "".join(out)
+
+def reverse_dry_run(patch_text: str) -> bool:
+    r = subprocess.run(
+        [
+            "patch",
+            "--batch",
+            "--force",
+            "--dry-run",
+            f"--directory={site_dir}",
+            "--strip=1",
+            "--reverse",
+            "--fuzz=0",
+        ],
+        input=patch_text,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        encoding="utf-8",
+        errors="surrogateescape",
+    )
+    return r.returncode == 0
+
+try:
+    target_idx = series_patches.index(target_name)
+except ValueError:
+    sys.exit(1)
+
+target_sections = parse_patch(series_dir / target_name)
+if not target_sections:
+    sys.exit(1)
+
+later_by_file: dict[str, list[str]] = {}
+for later_name in series_patches[target_idx + 1 :]:
+    later_path = series_dir / later_name
+    if not later_path.is_file():
+        continue
+    for rel, _is_new, _is_del, sec_text in parse_patch(later_path):
+        later_by_file.setdefault(rel, []).append(sec_text)
+
+for rel, is_new, is_del, sec_text in target_sections:
+    disk_path = site_dir / rel
+    if is_new:
+        file_ok = disk_path.is_file() and (
+            disk_path.read_text(encoding="utf-8", errors="surrogateescape")
+            == new_file_content(sec_text)
+        )
+    elif is_del:
+        file_ok = not disk_path.exists()
+    else:
+        file_ok = reverse_dry_run(sec_text)
+    if file_ok:
+        continue
+
+    later_touchers = later_by_file.get(rel, [])
+    if later_touchers and any(reverse_dry_run(l_sec) for l_sec in later_touchers):
+        continue
+
+    if not later_touchers:
+        sys.stderr.write(
+            f"error: drifted or stale file in {target_name}: {rel} does not match "
+            f"the current patch (reinstall mlx-lm cleanly and rerun apply-mlx-lm-patches.sh)\n"
+        )
+    sys.exit(1)
+
+sys.exit(0)
+PY
 }
 apply() {
   local name="$1" successor="${2:-}"

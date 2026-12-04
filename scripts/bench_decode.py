@@ -358,7 +358,9 @@ def main():
         if args.mtp:
             def mtp_iter():
                 for y, _lp, from_draft in mtp_generate_step(
-                        prompt_ids, model, max_tokens=n):
+                        prompt_ids, model,
+                        stream=mx.default_stream(mx.default_device()),
+                        max_tokens=n):
                     mtp_stats["from_draft"] = (
                         mtp_stats.get("from_draft", 0) + int(bool(from_draft)))
                     yield int(y[0])
