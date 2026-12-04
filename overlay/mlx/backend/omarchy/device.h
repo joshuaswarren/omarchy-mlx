@@ -1870,6 +1870,41 @@ inline bool qmm_fused_q4_use(const std::string& device_name, size_t rows) {
   return device_name.find("G16S") != std::string::npos && rows < 1536;
 }
 
+// Row padding for the bf16 4-bit/group-64 transposed qmm with a 2D
+// weight (MLX_OMARCHY_QMM_PAD_ROWS, read live): the single-kernel routes
+// below the two-pass threshold run whole row tiles fast and a partial
+// last tile slowly, so 9..255 rows are padded up to the next row count
+// that ran fast (16, 32, 64, 96, 128, 192, 256). x is copied into the
+// padded rows, the product runs on the padded shape, and the output is
+// the leading rows of the padded result (output rows depend only on
+// their own x row, so the padding rows never reach them). Returns
+// the padded row count, or 0 to keep the shape. Unset: on for G16S;
+// 0 off; any other non-empty value on for every part.
+//   G16S, one Qwen3-8B layer's four projections (q/k/v/o, gate/up, down),
+//   milliseconds, plain against padded: 9 rows 4.61 against 2.97,
+//   24 rows 6.42 against 3.86, 48 rows 8.46 against 6.65, 80 rows 10.04
+//   against 8.80, 160 rows 17.28 against 14.45, 200 rows 20.05 against
+//   18.63; 256 rows and up gain nothing
+//   (receipts/2026-12-04-m4-pro-g16s-qmm-pad-rows). Pure.
+inline int qmm_pad_rows_for(bool enabled, size_t rows) {
+  if (!enabled || rows < 9 || rows > 255) {
+    return 0;
+  }
+  constexpr int kFastRows[] = {16, 32, 64, 96, 128, 192, 256};
+  for (int fast : kFastRows) {
+    if (rows <= static_cast<size_t>(fast)) {
+      return rows == static_cast<size_t>(fast) ? 0 : fast;
+    }
+  }
+  return 0;
+}
+inline bool qmm_pad_rows_enabled(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_QMM_PAD_ROWS")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G16S") != std::string::npos;
+}
+
 // Split-K bf16 decode attention, head width 128 and 256 (MLX_OMARCHY_SDPA_DECODE_SPLIT unset; the thresholds were measured at head width 128; width 256 uses the same rule, receipts/2026-10-28-sdpa-split-hd256, except on the parts with their own sdpa_split_wide_min_keys row): the smallest cache length, in keys, from which the route is the default on a part.
 // 0 means the fused kernel stays the default. The route costs 79 to 90 microseconds per call up to 512 keys (two dispatches) and 89 to 113 at 1024 keys, and it wins by more as the cache grows,
 // so a short cache keeps the fused kernel. Per part, the smallest length of the measured sweep (128 to 1024 keys, 36-call chains and 36 independent
