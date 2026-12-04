@@ -1,0 +1,214 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Small-M (M in 2..8) dense BF16 NT transposed matmul (out = A @ B.T):
+// 8 subgroups of 32 lanes (256 threads), 2 output columns per subgroup (16
+// output columns per workgroup). Loads B's uvec2 (4x bf16) weights ONCE per
+// 128-element K-stride and reuses them across all M input rows in scalar
+// registers (zero local arrays, zero shared memory).
+//
+// Exact per-row FMA + subgroupAdd + bf16_store order matches MatmulVecBF16 /
+// MatmulVecWideBF16 at 0 ULP for every row m in 0..M-1.
+//
+// Specializations:
+//   -DMATMUL_BATCH_MAX=4  -> M in 2..4 (8 fp32 accumulators)
+//   -DMATMUL_BATCH_MAX=8  -> M in 5..8 (16 fp32 accumulators)
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef MATMUL_BATCH_MAX
+#define MATMUL_BATCH_MAX 4
+#endif
+#define SLOTS 8u
+#define COLS_PER_WG (SLOTS * 2u)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputA {
+  uvec2 values[];
+} input_a;
+layout(set = 0, binding = 1, std430) readonly buffer InputB {
+  uvec2 values[];
+} input_b;
+layout(set = 0, binding = 2, std430) readonly buffer InputC {
+  uint16_t values[];
+} input_c;
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+  uint lhs_gap;
+  uint rhs_gap;
+} params;
+
+vec4 unpack_bf16x4(uvec2 packed) {
+  return vec4(
+      uintBitsToFloat((packed.x & 0xffffu) << 16u),
+      uintBitsToFloat(packed.x & 0xffff0000u),
+      uintBitsToFloat((packed.y & 0xffffu) << 16u),
+      uintBitsToFloat(packed.y & 0xffff0000u));
+}
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+#define ACC_ROW(A0, A1, X_VEC) \
+  (A0) = fma(w0.x, (X_VEC).x, (A0)); \
+  (A0) = fma(w0.y, (X_VEC).y, (A0)); \
+  (A0) = fma(w0.z, (X_VEC).z, (A0)); \
+  (A0) = fma(w0.w, (X_VEC).w, (A0)); \
+  (A1) = fma(w1.x, (X_VEC).x, (A1)); \
+  (A1) = fma(w1.y, (X_VEC).y, (A1)); \
+  (A1) = fma(w1.z, (X_VEC).z, (A1)); \
+  (A1) = fma(w1.w, (X_VEC).w, (A1));
+
+#define EMIT_ROW(M_IDX, A0, A1) { \
+  float t0 = subgroupAdd(A0); \
+  float t1 = subgroupAdd(A1); \
+  if (lane == 0u) { \
+    uint o = out_batch + (M_IDX) * N + col0; \
+    output_data.values[o] = bf16_store(t0); \
+    if (col0 + 1u < N) { \
+      output_data.values[o + 1u] = bf16_store(t1); \
+    } \
+  } \
+}
+
+void main() {
+  uint batch_index = gl_WorkGroupID.z;
+  uint remaining = batch_index;
+  uint a_batch = 0u;
+  uint b_batch = 0u;
+  for (uint axis = params.dims; axis > 0u; --axis) {
+    uint coord = remaining % params.shape[axis - 1u];
+    remaining /= params.shape[axis - 1u];
+    a_batch += coord * params.in_strides[axis - 1u];
+    b_batch += coord * params.out_strides[axis - 1u];
+  }
+
+  uint M = params.matrix_m;
+  uint N = params.matrix_n;
+  uint K = params.matrix_k;
+  uint k_vecs = K >> 2u;
+  uint a_stride_v = params.lhs_gap >> 2u;
+  uint b_stride_v = params.rhs_gap >> 2u;
+  uint a_base_v = (params.lhs_offset + a_batch) >> 2u;
+  uint b_base_v = (params.rhs_offset + b_batch) >> 2u;
+  uint out_batch = params.output_offset + batch_index * M * N;
+
+  uint lane = gl_SubgroupInvocationID;
+  uint sg = gl_SubgroupID;
+  uint start_rg = gl_WorkGroupID.x * SLOTS + sg;
+  uint stride_rg = gl_NumWorkGroups.x * SLOTS;
+  uint total_rg = (N + 1u) >> 1u;
+
+  for (uint rg = start_rg; rg < total_rg; rg += stride_rg) {
+    uint col0 = rg << 1u;
+    uint col1 = min(col0 + 1u, N - 1u);
+    uint bp0 = b_base_v + col0 * b_stride_v;
+    uint bp1 = b_base_v + col1 * b_stride_v;
+
+    precise float a0_0 = 0.0, a1_0 = 0.0;
+    precise float a0_1 = 0.0, a1_1 = 0.0;
+    precise float a0_2 = 0.0, a1_2 = 0.0;
+    precise float a0_3 = 0.0, a1_3 = 0.0;
+#if MATMUL_BATCH_MAX > 4
+    precise float a0_4 = 0.0, a1_4 = 0.0;
+    precise float a0_5 = 0.0, a1_5 = 0.0;
+    precise float a0_6 = 0.0, a1_6 = 0.0;
+    precise float a0_7 = 0.0, a1_7 = 0.0;
+#endif
+
+    for (uint kv = lane; kv < k_vecs; kv += 32u) {
+      vec4 w0 = unpack_bf16x4(input_b.values[bp0 + kv]);
+      vec4 w1 = unpack_bf16x4(input_b.values[bp1 + kv]);
+
+      vec4 x0 = unpack_bf16x4(input_a.values[a_base_v + kv]);
+      ACC_ROW(a0_0, a1_0, x0)
+
+      vec4 x1 = unpack_bf16x4(input_a.values[a_base_v + a_stride_v + kv]);
+      ACC_ROW(a0_1, a1_1, x1)
+
+      if (M >= 3u) {
+        vec4 x2 = unpack_bf16x4(input_a.values[a_base_v + 2u * a_stride_v + kv]);
+        ACC_ROW(a0_2, a1_2, x2)
+      }
+      if (M >= 4u) {
+        vec4 x3 = unpack_bf16x4(input_a.values[a_base_v + 3u * a_stride_v + kv]);
+        ACC_ROW(a0_3, a1_3, x3)
+      }
+#if MATMUL_BATCH_MAX > 4
+      if (M >= 5u) {
+        vec4 x4 = unpack_bf16x4(input_a.values[a_base_v + 4u * a_stride_v + kv]);
+        ACC_ROW(a0_4, a1_4, x4)
+      }
+      if (M >= 6u) {
+        vec4 x5 = unpack_bf16x4(input_a.values[a_base_v + 5u * a_stride_v + kv]);
+        ACC_ROW(a0_5, a1_5, x5)
+      }
+      if (M >= 7u) {
+        vec4 x6 = unpack_bf16x4(input_a.values[a_base_v + 6u * a_stride_v + kv]);
+        ACC_ROW(a0_6, a1_6, x6)
+      }
+      if (M >= 8u) {
+        vec4 x7 = unpack_bf16x4(input_a.values[a_base_v + 7u * a_stride_v + kv]);
+        ACC_ROW(a0_7, a1_7, x7)
+      }
+#endif
+    }
+
+    EMIT_ROW(0u, a0_0, a1_0)
+    EMIT_ROW(1u, a0_1, a1_1)
+    if (M >= 3u) {
+      EMIT_ROW(2u, a0_2, a1_2)
+    }
+    if (M >= 4u) {
+      EMIT_ROW(3u, a0_3, a1_3)
+    }
+#if MATMUL_BATCH_MAX > 4
+    if (M >= 5u) {
+      EMIT_ROW(4u, a0_4, a1_4)
+    }
+    if (M >= 6u) {
+      EMIT_ROW(5u, a0_5, a1_5)
+    }
+    if (M >= 7u) {
+      EMIT_ROW(6u, a0_6, a1_6)
+    }
+    if (M >= 8u) {
+      EMIT_ROW(7u, a0_7, a1_7)
+    }
+#endif
+  }
+}

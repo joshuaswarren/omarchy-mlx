@@ -1458,6 +1458,45 @@ void dispatch_matmul(
     bf16_vec_aligned = ((params.in_strides[axis] |
         params.out_strides[axis]) & 3u) == 0u;
   }
+  const bool bf16_vec_batch_enabled = [] {
+    const char* env = omarchy::env_str("MLX_OMARCHY_MATMUL_VEC_BATCH");
+    return env == nullptr || env[0] == '\0' || std::strcmp(env, "0") != 0;
+  }();
+  const bool bf16_vec_batch = bf16_vec_batch_enabled && !sdpa &&
+      causal.second == CausalSkip::None && out.dtype() == bfloat16 &&
+      params.matrix_m >= 2u && params.matrix_m <= 8u &&
+      b_transposed && !a_transposed && !use_c && alpha == 1.0f &&
+      params.matrix_k >= 64u && (params.matrix_k & 3u) == 0u &&
+      params.matrix_n >= 64u && (params.lhs_gap & 3u) == 0u &&
+      bf16_vec_aligned &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u;
+  if (bf16_vec_batch) {
+    const auto& hw = encoder.device().hardware_capabilities();
+    const bool use_b8 = params.matrix_m > 4u;
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        caps,
+        bf16_vec_batch,
+        use_b8 ? "MatmulVecBatch8BF16" : "MatmulVecBatch4BF16",
+        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
+        (hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+            (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+            hw.max_compute_work_group_invocations >= 256u &&
+            hw.max_compute_work_group_size[0] >= 256u);
+    encoder.dispatch_compute(
+        use_b8 ? omarchy::ComputeKernel::MatmulVecBatch8BF16
+               : omarchy::ComputeKernel::MatmulVecBatch4BF16,
+        bindings,
+        params,
+        matrix_group_count(params.matrix_n, 16u),
+        1u,
+        checked_u32(batch_count, name, out));
+    return;
+  }
   const bool bf16_vec = !sdpa && out.dtype() == bfloat16 &&
       params.matrix_m == 1u &&
       b_transposed && !a_transposed && !use_c && alpha == 1.0f &&

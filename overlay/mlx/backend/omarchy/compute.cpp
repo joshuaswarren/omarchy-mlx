@@ -162,6 +162,8 @@
 #include "matmul_complex64.h"
 #include "matmul_vec_bf16.h"
 #include "matmul_vec_wide_bf16.h"
+#include "matmul_vec_batch4_bf16.h"
+#include "matmul_vec_batch8_bf16.h"
 #include "matmul_vec_f16.h"
 #include "matmul_vec_f32.h"
 #include "matmul_vec_multi_bf16.h"
@@ -1186,6 +1188,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {matmul_vec_bf16, matmul_vec_bf16_size};
     case ComputeKernel::MatmulVecWideBF16:
       return {matmul_vec_wide_bf16, matmul_vec_wide_bf16_size};
+    case ComputeKernel::MatmulVecBatch4BF16:
+      return {matmul_vec_batch4_bf16, matmul_vec_batch4_bf16_size};
+    case ComputeKernel::MatmulVecBatch8BF16:
+      return {matmul_vec_batch8_bf16, matmul_vec_batch8_bf16_size};
     case ComputeKernel::MatmulVecMultiBF16:
       return {matmul_vec_multi_bf16, matmul_vec_multi_bf16_size};
     case ComputeKernel::MatmulSplitKF32:
@@ -3895,6 +3901,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::DepthAttentionNormApplySg32BF16:
     case ComputeKernel::InklingRmsNormCastSg32BF16:
     case ComputeKernel::MatmulVecWideBF16:
+    case ComputeKernel::MatmulVecBatch4BF16:
+    case ComputeKernel::MatmulVecBatch8BF16:
     case ComputeKernel::MatmulSplitKF32:
     case ComputeKernel::GatherQmmQ4W2R4S8BF16:
     case ComputeKernel::GatherQmmQ4W2R4S8F16:
