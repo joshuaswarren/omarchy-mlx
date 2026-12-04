@@ -1,0 +1,78 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Qwen4 MoE router scores: x (1, K) float32 times weight (E, K) float32,
+// raw float32 logits out (1, E) - no sigmoid, no bias, no selection; the
+// graph's argpartition/softmax follow on the logits. One 128-lane
+// workgroup covers four experts (32 lanes per expert, chunked fp32 FMAs
+// with the loads ahead of the math, subgroupAdd combine) - the Inkling
+// router-scores schedule with float32 inputs and linear scoring. The
+// accumulation order differs from the F32 Matmul kernel's, so logits can
+// differ by an ulp near ties; shipped under the routed-expert numerics
+// gate (fp64 error + greedy token agreement), like the gather kernels.
+// Admitted from the Matmul float32 decode shape (m == 1, E <= 256,
+// K % 32 == 0) via MLX_OMARCHY_ROUTER_SCORES (default on, =0 off).
+
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer XBuf { float values[]; } x_data;
+layout(set = 0, binding = 1, std430) readonly buffer WBuf { float values[]; } w_data;
+layout(set = 0, binding = 2, std430) writeonly buffer ScoresBuf { float values[]; } scores_data;
+
+layout(push_constant) uniform Params {
+  uint count; uint operation; uint lhs_size; uint rhs_size;
+  uint reduce_size; uint output_size; uint lhs_offset; uint rhs_offset;
+  uint output_offset; uint aux_size; uint aux_offset;
+  uint matrix_m;   // E
+  uint matrix_n;   // K
+  uint matrix_k;   // unused
+  uint flags;
+  float alpha; float beta;
+  uint dims;
+  uint shape[4]; uint in_strides[4]; uint out_strides[4];
+} params;
+
+const uint CHUNK = 16u;
+
+void main() {
+  uint t = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint E = params.matrix_m;
+  uint D = params.matrix_n;
+
+  uint sg = tid >> 5u;
+  uint lane = tid & 31u;
+  uint e = gl_WorkGroupID.x * 4u + sg;
+  if (e >= E) {
+    return;
+  }
+  uint x_base = params.lhs_offset + t * D;
+  uint w_base = params.rhs_offset + e * D;
+
+  float acc = 0.0;
+  uint d = lane;
+  for (; d + (CHUNK - 1u) * 32u < D; d += CHUNK * 32u) {
+    float xv[CHUNK];
+    float wv[CHUNK];
+    [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+      xv[i] = x_data.values[x_base + d + i * 32u];
+      wv[i] = w_data.values[w_base + d + i * 32u];
+    }
+    [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+      acc = fma(xv[i], wv[i], acc);
+    }
+  }
+  for (; d < D; d += 32u) {
+    acc = fma(x_data.values[x_base + d], w_data.values[w_base + d], acc);
+  }
+
+  float sum = subgroupAdd(acc);
+  if (lane == 0u) {
+    scores_data.values[params.output_offset + t * E + e] = sum;
+  }
+}
