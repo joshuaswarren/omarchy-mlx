@@ -62,7 +62,14 @@ void eval_compiled_tape(
   // pre-chain per-node loop byte for byte. Per-node submission is a
   // batching bisector and owns the evaluation when set.
   const bool per_node_submit = env_flag("MLX_OMARCHY_TAPE_PER_NODE_SUBMIT");
-  const bool fusion_enabled = fused_chain_enabled() && !per_node_submit;
+  // Prefill-scale tapes: the fused-chain interpreter's O(tape) shape/
+  // alias/consumer analysis plus chain-split scheduling cost ~20% on
+  // isolated compiled prefill calls while decode-scale tapes (~10
+  // nodes) are exactly where the fused chains win (R70, omarchy-mlx
+  // #1381, v0.7.55..v0.7.56). Route by tape size, no flags: large
+  // tapes run the pre-chain per-node path byte for byte.
+  const bool fusion_enabled = fused_chain_enabled() && !per_node_submit &&
+      tape.size() <= 128;
   // Nodes consumed by MORE than one tape consumer (or surfaced as tape
   // outputs) must keep a materialized value, so a fused chain closes
   // after them; only single-consumer nodes may stay interior. This is
