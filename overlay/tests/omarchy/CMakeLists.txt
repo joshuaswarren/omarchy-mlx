@@ -501,6 +501,19 @@ doctest_discover_tests(omarchy_indexed_attention_tests)
 add_test(NAME omarchy_indexed_attention_tests
          COMMAND omarchy_indexed_attention_tests)
 
+# Qwen4 QSA indexer select (fast::indexer_scores + fast::indexer_expand):
+# block scoring and top-k pick expansion against the composed chain.
+add_executable(omarchy_indexer_select_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_indexer_select.cpp)
+target_link_libraries(omarchy_indexer_select_tests PRIVATE mlx doctest)
+target_compile_options(omarchy_indexer_select_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_indexer_select_tests
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
+doctest_discover_tests(omarchy_indexer_select_tests)
+add_test(NAME omarchy_indexer_select_tests
+         COMMAND omarchy_indexer_select_tests)
+
 # Batch-shared bf16 decode GEMV (MLX_OMARCHY_QMV_BATCH, default on): per-row bit
 # identity over many random datasets, plus trace-proven engagement.
 add_executable(omarchy_qmv_batch_tests

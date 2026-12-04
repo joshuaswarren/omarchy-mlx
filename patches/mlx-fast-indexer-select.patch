@@ -1,0 +1,336 @@
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -270,6 +270,34 @@
+     float scale,
+     StreamOrDevice s = {});
+ 
++// Per-block relevance scores for the Qwen4 sparse-attention indexer:
++// out[b, s, n] = n < (offset + 1 + s) / compress_ratio
++//   ? scale * sum_h relu(q[b, h, s] . block_keys[b, n])
++//   : -inf
++// Equivalent to relu(q @ block_keys^T).sum(heads) * scale under a causal
++// block mask, which is what the fallback composes.
++MLX_API array indexer_scores(
++    const array& q,
++    const array& block_keys,
++    int offset,
++    int compress_ratio,
++    float scale,
++    StreamOrDevice s = {});
++
++// Expand a top-k block-column pick into the token-index and visibility
++// mask pair sparse attention consumes: for output column blk * r + j of
++// row (b, s), tok = min(col * r + j, kv_len - 1) and valid marks the pick
++// unmasked (-inf score) and inside the query's causal range. Column k is
++// the query's own partial block at (offset + 1 + s) / compress_ratio.
++// Returns {tok [B, S, (k+1)*r] int32, valid [B, S, (k+1)*r] bool}.
++MLX_API std::vector<array> indexer_expand(
++    const array& scores,
++    const array& top,
++    int offset,
++    int kv_len,
++    int compress_ratio,
++    StreamOrDevice s = {});
++
+ // Greedy token of a transposed affine-quantized projection: the index
+ // argmax(logits - logsumexp(logits, -1, keepdims=true), -1) selects, with
+ // logits = quantized_matmul(x, w, scales, biases, transpose=true).
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -2523,6 +2523,133 @@
+       /* inputs */ inputs)[0];
+ }
+ 
++array indexer_scores(
++    const array& q,
++    const array& block_keys,
++    int offset,
++    int compress_ratio,
++    float scale,
++    StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  if (q.ndim() != 4 || block_keys.ndim() != 3 || q.shape(0) != block_keys.shape(0) ||
++      q.shape(3) != block_keys.shape(2) || compress_ratio < 1 || offset < 0) {
++    throw std::invalid_argument(
++        "[indexer_scores] q [B,H,S,D], block_keys [B,nb,D], r>=1, offset>=0");
++  }
++  auto fallback = [s, offset, compress_ratio, scale](
++                      std::vector<array> in) {
++    auto& q = in[0];
++    auto& bk = in[1];
++    const int B = q.shape(0);
++    const int S = q.shape(2);
++    const int nb = bk.shape(1);
++    // scores = relu(q . bk^T) summed over heads, times scale.
++    auto sc = matmul(
++        q,
++        astype(swapaxes(expand_dims(bk, 1, s), -1, -2, s), float32, s),
++        s); // [B, H, S, nb]
++    sc = sum(maximum(sc, array(0.0f), s), /* axes */ {1}, false, s);
++    sc = multiply(sc, array(scale), s);
++    // Block columns past the query's complete blocks score -inf.
++    auto cols = reshape(
++        arange(0, nb, 1, int32, s), {1, 1, nb}, s);
++    auto n_complete = broadcast_to(
++        floor_divide(
++            arange(offset + 1, offset + 1 + S, 1, int32, s),
++            array(compress_ratio, int32),
++            s),
++        {B, S},
++        s);
++    return std::vector<array>{where(
++        less(cols, reshape(n_complete, {B, S, 1}, s), s),
++        sc,
++        array(-std::numeric_limits<float>::infinity()),
++        s)};
++  };
++  std::vector<array> inputs{q, block_keys};
++  if (IndexerScore::use_fallback(inputs, s)) {
++    return fallback(inputs)[0];
++  }
++  const int B = q.shape(0);
++  const int S = q.shape(2);
++  const int nb = block_keys.shape(1);
++  return array::make_arrays(
++      /* output shapes */ {Shape{B, S, nb}},
++      /* dtypes */ {float32},
++      /* primitive */
++      std::make_shared<IndexerScore>(
++          s, std::move(fallback), offset, compress_ratio, scale),
++      /* inputs */ inputs)[0];
++}
++
++std::vector<array> indexer_expand(
++    const array& scores,
++    const array& top,
++    int offset,
++    int kv_len,
++    int compress_ratio,
++    StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  if (scores.ndim() != 3 || top.ndim() != 3 ||
++      scores.shape(0) != top.shape(0) || scores.shape(1) != top.shape(1) ||
++      compress_ratio < 1 || kv_len < scores.shape(1) || offset < 0) {
++    throw std::invalid_argument(
++        "[indexer_expand] scores [B,S,nb] f32, top [B,S,k], r>=1, kv_len>=S");
++  }
++  const int B = scores.shape(0);
++  const int S = scores.shape(1);
++  const int k = top.shape(2);
++  const int r = compress_ratio;
++  auto fallback = [s, offset, kv_len, r](std::vector<array> in) {
++    auto& scores = in[0];
++    auto& top = in[1];
++    const int B = scores.shape(0);
++    const int S = scores.shape(1);
++    const int k = top.shape(2);
++    auto n_complete = floor_divide(
++        arange(offset + 1, offset + 1 + S, 1, int32, s),
++        array(r, int32),
++        s);
++    n_complete = broadcast_to(n_complete, {B, S}, s);
++    auto picked = greater(
++        take_along_axis(scores, top, 2, s),
++        array(-std::numeric_limits<float>::infinity()),
++        s);
++    auto ids = concatenate(
++        {astype(top, int32, s), expand_dims(n_complete, -1, s)}, -1, s);
++    auto tok = reshape(
++        add(
++            expand_dims(ids, -1, s) * r,
++            reshape(arange(0, r, 1, int32, s), {1, 1, 1, r}, s),
++            s),
++        {B, S, (k + 1) * r},
++        s);
++    auto ones = broadcast_to(array(true), {B, S, 1}, s);
++    auto valid = logical_and(
++        repeat(
++            concatenate({picked, ones}, -1, s), r, -1, s),
++        less_equal(
++            tok,
++            reshape(
++                arange(kv_len - S, kv_len, 1, int32, s), {1, S, 1}, s),
++            s),
++        s);
++    return std::vector<array>{
++        minimum(tok, array(kv_len - 1, int32), s), valid};
++  };
++  std::vector<array> inputs{scores, top};
++  if (IndexerExpand::use_fallback(inputs, s)) {
++    return fallback(inputs);
++  }
++  return array::make_arrays(
++      /* output shapes */ {Shape{B, S, (k + 1) * r}, Shape{B, S, (k + 1) * r}},
++      /* dtypes */ {int32, bool_},
++      /* primitive */
++      std::make_shared<IndexerExpand>(
++          s, std::move(fallback), offset, kv_len, compress_ratio),
++      /* inputs */ inputs);
++}
++
+ std::vector<array> GatedDeltaUpdate::vjp(
+     const std::vector<array>& primals,
+     const std::vector<array>& cotangents,
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -943,6 +943,116 @@
+   float scale_;
+ };
+ 
++// Per-block relevance scores for the Qwen4 sparse-attention indexer.
++// Inputs: q [B, H, S, D] f32 (transpose views allowed), block_keys
++// [B, nb, D] f32 or bf16 (strided cache slice, contiguous last dim).
++// Output: [B, S, nb] f32. The omarchy backend runs indexer_score.comp;
++// everything else composes matmul + relu-head-sum + causal mask.
++class IndexerScore : public Custom {
++ public:
++  IndexerScore(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      int offset,
++      int compress_ratio,
++      float scale)
++      : Custom(stream, std::move(fallback)),
++        offset_(offset),
++        compress_ratio_(compress_ratio),
++        scale_(scale) {}
++
++  static bool use_fallback(const std::vector<array>& in, Stream s) {
++    if (s.device == Device::cpu || in.size() != 2) {
++      return true;
++    }
++    const array& q = in[0];
++    const array& bk = in[1];
++    if (q.ndim() != 4 || bk.ndim() != 3) {
++      return true;
++    }
++    return q.dtype() != float32 ||
++        (bk.dtype() != bfloat16 && bk.dtype() != float32) ||
++        q.shape(0) != bk.shape(0) || q.shape(3) != bk.shape(2);
++  }
++  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override {
++    throw std::runtime_error("NYI");
++  }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override;
++  std::vector<Shape> output_shapes(
++      const std::vector<array>& inputs) override {
++    return {
++        {inputs[0].shape(0), inputs[0].shape(2), inputs[1].shape(1)}};
++  }
++  DEFINE_NAME(IndexerScore)
++  auto state() const {
++    return std::make_tuple(offset_, compress_ratio_, scale_);
++  }
++
++ private:
++  int offset_;
++  int compress_ratio_;
++  float scale_;
++};
++
++// Qwen4 sparse-attention indexer pick expansion: turns the top-k block
++// column list into the (token index, visibility mask) pair. Inputs:
++// scores [B, S, nb] f32 and top [B, S, k] int32/uint32; outputs tok and
++// valid, both [B, S, (k+1)*r]. The omarchy backend runs
++// indexer_expand.comp; everything else composes take + concat + repeat
++// + compare + clamp.
++class IndexerExpand : public Custom {
++ public:
++  IndexerExpand(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      int offset,
++      int kv_len,
++      int compress_ratio)
++      : Custom(stream, std::move(fallback)),
++        offset_(offset),
++        kv_len_(kv_len),
++        compress_ratio_(compress_ratio) {}
++
++  static bool use_fallback(const std::vector<array>& in, Stream s) {
++    if (s.device == Device::cpu || in.size() != 2) {
++      return true;
++    }
++    const array& scores = in[0];
++    const array& top = in[1];
++    if (scores.ndim() != 3 || top.ndim() != 3) {
++      return true;
++    }
++    return scores.dtype() != float32 ||
++        (top.dtype() != int32 && top.dtype() != uint32) ||
++        scores.shape(0) != top.shape(0) || scores.shape(1) != top.shape(1);
++  }
++  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override {
++    throw std::runtime_error("NYI");
++  }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override;
++  std::vector<Shape> output_shapes(
++      const std::vector<array>& inputs) override {
++    const int out_last =
++        (inputs[1].shape(2) + 1) * compress_ratio_;
++    return {
++        {inputs[0].shape(0), inputs[0].shape(1), out_last},
++        {inputs[0].shape(0), inputs[0].shape(1), out_last}};
++  }
++  DEFINE_NAME(IndexerExpand)
++  auto state() const {
++    return std::make_tuple(offset_, kv_len_, compress_ratio_);
++  }
++
++ private:
++  int offset_;
++  int kv_len_;
++  int compress_ratio_;
++};
++
+ class GatedDeltaUpdateVJP : public Custom {
+  public:
+   GatedDeltaUpdateVJP(
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -848,6 +848,41 @@
+             without the fused kernel compose exactly that.
+         )");
+   m.def(
++      "indexer_scores",
++      &mlx::core::fast::indexer_scores,
++      "q"_a,
++      "block_keys"_a,
++      "offset"_a,
++      "compress_ratio"_a,
++      "scale"_a,
++      "stream"_a = nb::none(), // optional, defaults to None
++      R"(
++            Per-block relevance scores for the Qwen4 sparse-attention
++            indexer. q is [B, H, S, D] float32, block_keys [B, nb, D]
++            float32 or bfloat16 (the strided per-r cache view). Returns
++            [B, S, nb] float32 where column n is
++            scale * sum_h relu(q . k_n) for blocks in the query's past,
++            -inf otherwise. Backends without the fused kernel compose
++            exactly that.
++        )");
++  m.def(
++      "indexer_expand",
++      &mlx::core::fast::indexer_expand,
++      "scores"_a,
++      "top"_a,
++      "offset"_a,
++      "kv_len"_a,
++      "compress_ratio"_a,
++      "stream"_a = nb::none(), // optional, defaults to None
++      R"(
++            Expand a top-k block pick into the token index + visibility
++            mask pair sparse attention consumes. scores is [B, S, nb]
++            float32, top the [B, S, k] int column list into nb. Returns
++            (tok, valid), both [B, S, (k + 1) * r]; column k is the
++            query's own partial block. Backends without the fused kernel
++            compose gather + concat + repeat + compare + clamp.
++        )");
++  m.def(
+       "metal_kernel",
+       [](const std::string& name,
+          const std::vector<std::string>& input_names,

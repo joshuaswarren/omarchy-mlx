@@ -2018,6 +2018,14 @@ enum class ComputeKernel : uint16_t {
   InklingMessageGatePreDownBatch4R2Vec4Sg32BF16,
   InklingMessageGatePostR64Vec2Sg32F32,
   InklingMessageGatePostBatch4R64Vec2Sg32F32,
+  // Qwen4 QSA indexer: per-block relevance scores (matmul + relu-head-sum
+  // + causal mask in one dispatch) and the top-k pick expansion into
+  // (token indices, visibility mask). 256-lane workgroups, no subgroup
+  // requirements. Appended before Count so earlier ComputeKernel ids
+  // stay stable.
+  IndexerScoreBF16,
+  IndexerScoreF32,
+  IndexerExpand,
   Count,
 };
 

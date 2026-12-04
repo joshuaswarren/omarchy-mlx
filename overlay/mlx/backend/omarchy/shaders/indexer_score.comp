@@ -1,0 +1,113 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Qwen4 QSA indexer block scoring, one thread per (batch, query, block):
+//   out[b, s, n] = n < n_complete(b, s)
+//       ? scale * sum_h relu(q[b, h, s] . block_keys[b, n])
+//       : -inf
+// with n_complete(b, s) = (offset + 1 + s) / r derived in-shader, matching
+// the composed relu(q @ K^T).sum(heads) / sqrt(D) + causal mask exactly.
+// Replaces matmul + fused relu-sum + arange + where (~4 dispatches) with
+// one; the block_keys input is the strided ::r cache view, read in place.
+//
+// Host guards (primitives.cpp IndexerScore::eval_gpu): f32 q [B, H, S, D]
+// and f32 or bf16 block_keys [B, nb, D], contiguous last dimension on both,
+// int offset, r >= 1. No subgroup or shared-memory requirement, so the
+// kernel runs wherever compute dispatch exists.
+
+#version 460
+
+#ifdef BK_BF16
+#extension GL_EXT_shader_16bit_storage : require
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Query {
+  float values[];
+} query_data;
+#ifdef BK_BF16
+layout(set = 0, binding = 1, std430) readonly buffer BlockKeys {
+  uint16_t values[];
+} key_data;
+#else
+layout(set = 0, binding = 1, std430) readonly buffer BlockKeys {
+  float values[];
+} key_data;
+#endif
+layout(set = 0, binding = 2, std430) writeonly buffer Output {
+  float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+#define NEG_INF uintBitsToFloat(0xff800000u)
+
+float bk_load(uint index) {
+#ifdef BK_BF16
+  return uintBitsToFloat(uint(key_data.values[index]) << 16u);
+#else
+  return key_data.values[index];
+#endif
+}
+
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= params.count) {
+    return;
+  }
+  uint heads = params.matrix_m;
+  uint nb = params.matrix_n;
+  uint width = params.matrix_k;
+  uint rows = params.reduce_size;
+  uint ratio = params.dims;
+  uint offset = params.operation;
+
+  uint rem = i % (rows * nb);
+  uint s = rem / nb;
+  uint n = rem - s * nb;
+  uint b = i / (rows * nb);
+
+  uint n_complete = (offset + 1u + s) / ratio;
+  if (n >= n_complete) {
+    output_data.values[params.output_offset + i] = NEG_INF;
+    return;
+  }
+
+  uint key_base =
+      params.rhs_offset + b * params.in_strides[0] + n * params.in_strides[1];
+  uint query_base = params.lhs_offset + b * params.shape[0] +
+      s * params.shape[2];
+  float acc = 0.0;
+  for (uint h = 0u; h < heads; ++h) {
+    float dot = 0.0;
+    uint q0 = query_base + h * params.shape[1];
+    for (uint d = 0u; d < width; ++d) {
+      dot += query_data.values[q0 + d] * bk_load(key_base + d);
+    }
+    acc += max(dot, 0.0);
+  }
+  output_data.values[params.output_offset + i] = acc * params.alpha;
+}
