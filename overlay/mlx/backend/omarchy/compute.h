@@ -1981,6 +1981,11 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count so earlier ComputeKernel ids stay stable.
   MatmulVecBatch4BF16,
   MatmulVecBatch8BF16,
+  // Wave 9D single-dispatch 4-state-pipelined vec4 subgroup-32 fused depth
+  // attention and depth_attention_norm (D <= 3072, D % 4 == 0, 1152 B shmem,
+  // 2/3 barriers, <3e-7 vs float64). Appended before Count.
+  DepthAttentionVec4Sg32F32,
+  DepthAttentionNormVec4Sg32BF16,
   Count,
 };
 

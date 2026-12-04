@@ -1331,9 +1331,17 @@ TEST_CASE("omarchy fast::depth_attention fused shader matches fallback") {
               << " max_abs=" << max_abs << " disp=" << disp_count);
     CHECK(max_abs < 1e-5);
     if (fused_ready && !sc.sliced) {
+      const char* vec4_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_VEC4");
+      const bool vec4_on =
+          !(vec4_env != nullptr && std::strcmp(vec4_env, "0") == 0);
+      const bool split_forced =
+          depth_env != nullptr && std::strcmp(depth_env, "1") == 0;
+      const bool vec4_active = depth_split && vec4_on && !split_forced &&
+          sc.D <= 3072 && (sc.D & 3) == 0 &&
+          caps.max_compute_shared_memory_size >= 1152u;
       const bool dch = (sc.D + 255) / 256 > 1;
       const bool rows = static_cast<size_t>(sc.B) * sc.L * sc.Q <= 32u;
-      CHECK(disp_count == (depth_split && dch && rows ? 2u : 1u));
+      CHECK(disp_count == (!vec4_active && depth_split && dch && rows ? 2u : 1u));
     }
   }
 }
@@ -2233,7 +2241,15 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
       omarchy::get_command_encoder(stream).synchronize();
       const uint64_t dc = dispatches() - d0;
       CHECK(max_diff(fused, ref) < 3e-2);
-      if (fused_ready) CHECK(dc == (depth_split ? 3u : 1u));
+      const char* vec4_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_VEC4");
+      const bool vec4_on =
+          !(vec4_env != nullptr && std::strcmp(vec4_env, "0") == 0);
+      const bool split_forced =
+          depth_env != nullptr && std::strcmp(depth_env, "1") == 0;
+      const bool vec4_active = depth_split && vec4_on && !split_forced &&
+          dev.compute().binding_limit() >= 5u &&
+          caps.max_compute_shared_memory_size >= 1152u;
+      if (fused_ready) CHECK(dc == (!vec4_active && depth_split ? 3u : 1u));
       if (depth_split) {
         setenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT", "0", 1);
         const uint64_t dn = dispatches();
@@ -3011,12 +3027,26 @@ TEST_CASE("omarchy Inkling decode glue batched loads match unfused reference acr
     CHECK(max_diff(f_da, ref_da) < 1e-4);
     CHECK(max_diff(f_dan, ref_dan) < 2e-2);
     if (fused_ready) {
-      const bool split_active =
-          depth_split && c.D > 256 &&
+      const char* vec4_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_VEC4");
+      const bool vec4_on =
+          !(vec4_env != nullptr && std::strcmp(vec4_env, "0") == 0);
+      const bool split_forced =
+          depth_env != nullptr && std::strcmp(depth_env, "1") == 0;
+      const bool vec4_active = depth_split && vec4_on && !split_forced &&
+          c.D <= 3072 && (c.D & 3) == 0 &&
+          caps.max_compute_shared_memory_size >= 1152u;
+      const bool vec4_norm_active =
+          vec4_active && dev.compute().binding_limit() >= 5u;
+      const bool split_da =
+          !vec4_active && depth_split && c.D > 256 &&
           static_cast<size_t>(partial.shape(0)) * static_cast<size_t>(c.Q) <=
               32u;
-      CHECK(dc_da == (split_active ? 2u : 1u));
-      CHECK(dc_dan == (split_active ? 3u : 1u));
+      const bool split_dan =
+          !vec4_norm_active && depth_split && c.D > 256 &&
+          static_cast<size_t>(partial.shape(0)) * static_cast<size_t>(c.Q) <=
+              32u;
+      CHECK(dc_da == (split_da ? 2u : 1u));
+      CHECK(dc_dan == (split_dan ? 3u : 1u));
     }
   }
 

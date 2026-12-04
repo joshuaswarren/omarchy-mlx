@@ -1,0 +1,316 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Single-dispatch vec4 subgroup-32 fused depth attention + RMSNorm + bf16 cast
+// (Inkling-2 BlockAttentionResidual + input/post-attention RMSNorm):
+//   blocks:  (K, N, D) float32       (binding 0, vec4-aligned lhs_offset)
+//   partial: (N, D) float32          (binding 1, vec4-aligned rhs_offset)
+//   queries: (Q, D) float32          (binding 2, vec4-aligned aux_offset)
+//   nw:      (D,) or (Q, D) bf16/f32 (binding 3, 4-elem aligned shape[0])
+//   output:  (N, Q, D) bfloat16      (binding 4, 4-elem aligned output_offset)
+//
+// Preconditions (enforced by host dispatch):
+//   K in 1..31 (M = K + 1 <= 32), Q in 1..8, D > 0, D % 4 == 0, D <= 3072,
+//   all five element offsets divisible by 4, subgroup_size == 32 with
+//   VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, workgroup >= 256, smem >= 1152 B.
+//
+// Key optimizations vs 3-dispatch DepthAttentionNorm split (Scores+Mix+Apply):
+// - 1 dispatch instead of 3 (eliminates scores + acc temp buffers and 2 global
+//   pipeline barriers).
+// - Keeps all <= 3 vec4 accumulators (acc0, acc1, acc2) in registers across
+//   RMSNorm reduction, eliminating the 12 KiB s_acc[3072] shared memory array.
+// - Pipelines 4 states per iteration in Pass 1 and Pass 3 with 16-byte vec4
+//   float32 loads and 8-byte uvec2 bf16 norm-weight loads and outputs.
+// - 3 workgroup barriers total.
+
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Blocks {
+  vec4 values[];
+} blocks_data;
+
+layout(set = 0, binding = 1, std430) readonly buffer Partial {
+  vec4 values[];
+} partial_data;
+
+layout(set = 0, binding = 2, std430) readonly buffer Queries {
+  vec4 values[];
+} queries_data;
+
+layout(set = 0, binding = 3, std430) readonly buffer NormW {
+  uvec2 words[];
+} nw_data;
+
+layout(set = 0, binding = 4, std430) writeonly buffer Output {
+  uvec2 words[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N = partial.size / D
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // blocks float element offset (divisible by 4)
+  uint rhs_offset;   // partial float element offset (divisible by 4)
+  uint output_offset;// output bf16 element offset (divisible by 4)
+  uint aux_size;
+  uint aux_offset;   // queries float element offset (divisible by 4)
+  uint matrix_m;     // Q (1..8)
+  uint matrix_n;     // D (divisible by 4, <= 3072)
+  uint matrix_k;     // K (1..31, M = K + 1 <= 32)
+  uint flags;        // bit 0: nw is bf16; bit 1: nw is per-query (Q, D)
+  float alpha;       // scale
+  float beta;        // eps
+  uint dims;
+  uint shape[4];     // shape[0]: nw element offset (divisible by 4)
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+shared float s_sg[32][8];
+shared float s_w[32];
+
+uint bf16_bits(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return (bits >> 16u) | 0x0040u;
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return (bits + rb) >> 16u;
+}
+
+uvec2 pack_bf16_vec4(vec4 v) {
+  uint b0 = bf16_bits(v.x);
+  uint b1 = bf16_bits(v.y);
+  uint b2 = bf16_bits(v.z);
+  uint b3 = bf16_bits(v.w);
+  return uvec2(b0 | (b1 << 16u), b2 | (b3 << 16u));
+}
+
+vec4 load_nw4(uint idx4, bool is_bf16) {
+  if (is_bf16) {
+    uvec2 w = nw_data.words[idx4];
+    return vec4(
+        uintBitsToFloat((w.x & 0xffffu) << 16u),
+        uintBitsToFloat(w.x & 0xffff0000u),
+        uintBitsToFloat((w.y & 0xffffu) << 16u),
+        uintBitsToFloat(w.y & 0xffff0000u));
+  }
+  uvec2 w0 = nw_data.words[idx4 << 1u];
+  uvec2 w1 = nw_data.words[(idx4 << 1u) + 1u];
+  return vec4(
+      uintBitsToFloat(w0.x),
+      uintBitsToFloat(w0.y),
+      uintBitsToFloat(w1.x),
+      uintBitsToFloat(w1.y));
+}
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint q = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint N = params.count;
+  uint Q = params.matrix_m;
+  uint D = params.matrix_n;
+  uint K = params.matrix_k;
+  uint M = K + 1u;
+  if (t >= N || q >= Q) {
+    return;
+  }
+
+  uint D4 = D >> 2u;
+  uint b4_base = (params.lhs_offset >> 2u) + t * D4;
+  uint b4_stride = N * D4;
+  uint p4_base = (params.rhs_offset >> 2u) + t * D4;
+  uint q4_base = (params.aux_offset >> 2u) + q * D4;
+  uint o4_base = (params.output_offset >> 2u) + (t * Q + q) * D4;
+
+  uint i0 = tid;
+  uint i1 = tid + 256u;
+  uint i2 = tid + 512u;
+  bool a0 = i0 < D4;
+  bool a1 = i1 < D4;
+  bool a2 = i2 < D4;
+
+  vec4 q0 = a0 ? queries_data.values[q4_base + i0] : vec4(0.0);
+  vec4 q1 = a1 ? queries_data.values[q4_base + i1] : vec4(0.0);
+  vec4 q2 = a2 ? queries_data.values[q4_base + i2] : vec4(0.0);
+
+  uint sg = tid >> 5u;
+  uint lane = tid & 31u;
+
+  // Pass 1: 4-state pipelined dot products S[m] . queries[q].
+  uint m = 0u;
+  for (; m + 3u < K; m += 4u) {
+    uint bm0 = b4_base + m * b4_stride;
+    uint bm1 = bm0 + b4_stride;
+    uint bm2 = bm1 + b4_stride;
+    uint bm3 = bm2 + b4_stride;
+
+    float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+    if (a0) {
+      vec4 x0 = blocks_data.values[bm0 + i0];
+      vec4 x1 = blocks_data.values[bm1 + i0];
+      vec4 x2 = blocks_data.values[bm2 + i0];
+      vec4 x3 = blocks_data.values[bm3 + i0];
+      d0 = dot(x0, q0);
+      d1 = dot(x1, q0);
+      d2 = dot(x2, q0);
+      d3 = dot(x3, q0);
+    }
+    if (a1) {
+      vec4 x0 = blocks_data.values[bm0 + i1];
+      vec4 x1 = blocks_data.values[bm1 + i1];
+      vec4 x2 = blocks_data.values[bm2 + i1];
+      vec4 x3 = blocks_data.values[bm3 + i1];
+      d0 += dot(x0, q1);
+      d1 += dot(x1, q1);
+      d2 += dot(x2, q1);
+      d3 += dot(x3, q1);
+    }
+    if (a2) {
+      vec4 x0 = blocks_data.values[bm0 + i2];
+      vec4 x1 = blocks_data.values[bm1 + i2];
+      vec4 x2 = blocks_data.values[bm2 + i2];
+      vec4 x3 = blocks_data.values[bm3 + i2];
+      d0 += dot(x0, q2);
+      d1 += dot(x1, q2);
+      d2 += dot(x2, q2);
+      d3 += dot(x3, q2);
+    }
+    float s0 = subgroupAdd(d0);
+    float s1 = subgroupAdd(d1);
+    float s2 = subgroupAdd(d2);
+    float s3 = subgroupAdd(d3);
+    if (lane == 0u) {
+      s_sg[m][sg] = s0;
+      s_sg[m + 1u][sg] = s1;
+      s_sg[m + 2u][sg] = s2;
+      s_sg[m + 3u][sg] = s3;
+    }
+  }
+  for (; m < K; ++m) {
+    uint bm = b4_base + m * b4_stride;
+    vec4 s0 = a0 ? blocks_data.values[bm + i0] : vec4(0.0);
+    vec4 s1 = a1 ? blocks_data.values[bm + i1] : vec4(0.0);
+    vec4 s2 = a2 ? blocks_data.values[bm + i2] : vec4(0.0);
+    float sg_sum = subgroupAdd(dot(s0, q0) + dot(s1, q1) + dot(s2, q2));
+    if (lane == 0u) {
+      s_sg[m][sg] = sg_sum;
+    }
+  }
+  {
+    vec4 p0 = a0 ? partial_data.values[p4_base + i0] : vec4(0.0);
+    vec4 p1 = a1 ? partial_data.values[p4_base + i1] : vec4(0.0);
+    vec4 p2 = a2 ? partial_data.values[p4_base + i2] : vec4(0.0);
+    float sg_sum = subgroupAdd(dot(p0, q0) + dot(p1, q1) + dot(p2, q2));
+    if (lane == 0u) {
+      s_sg[K][sg] = sg_sum;
+    }
+  }
+  barrier();
+
+  // Pass 2: exact float32 softmax over M <= 32 states in Subgroup 0.
+  if (tid < 32u) {
+    uint mi = min(tid, M - 1u);
+    float sc =
+        (s_sg[mi][0] + s_sg[mi][1] + s_sg[mi][2] + s_sg[mi][3] +
+         s_sg[mi][4] + s_sg[mi][5] + s_sg[mi][6] + s_sg[mi][7]) *
+        params.alpha;
+    float max_v = subgroupMax(sc);
+    float e = (tid < M) ? exp(sc - max_v) : 0.0;
+    float sum_exp = subgroupAdd(e);
+    if (tid < M) {
+      s_w[tid] = e / sum_exp;
+    }
+  }
+  barrier();
+
+  // Pass 3: 4-state pipelined weighted sum in registers (zero s_acc shmem).
+  vec4 wp = vec4(s_w[K]);
+  vec4 acc0 = a0 ? wp * partial_data.values[p4_base + i0] : vec4(0.0);
+  vec4 acc1 = a1 ? wp * partial_data.values[p4_base + i1] : vec4(0.0);
+  vec4 acc2 = a2 ? wp * partial_data.values[p4_base + i2] : vec4(0.0);
+
+  m = 0u;
+  for (; m + 3u < K; m += 4u) {
+    vec4 w0 = vec4(s_w[m]);
+    vec4 w1 = vec4(s_w[m + 1u]);
+    vec4 w2 = vec4(s_w[m + 2u]);
+    vec4 w3 = vec4(s_w[m + 3u]);
+    uint bm0 = b4_base + m * b4_stride;
+    uint bm1 = bm0 + b4_stride;
+    uint bm2 = bm1 + b4_stride;
+    uint bm3 = bm2 + b4_stride;
+    if (a0) {
+      vec4 x0 = blocks_data.values[bm0 + i0];
+      vec4 x1 = blocks_data.values[bm1 + i0];
+      vec4 x2 = blocks_data.values[bm2 + i0];
+      vec4 x3 = blocks_data.values[bm3 + i0];
+      acc0 = fma(w3, x3, fma(w2, x2, fma(w1, x1, fma(w0, x0, acc0))));
+    }
+    if (a1) {
+      vec4 x0 = blocks_data.values[bm0 + i1];
+      vec4 x1 = blocks_data.values[bm1 + i1];
+      vec4 x2 = blocks_data.values[bm2 + i1];
+      vec4 x3 = blocks_data.values[bm3 + i1];
+      acc1 = fma(w3, x3, fma(w2, x2, fma(w1, x1, fma(w0, x0, acc1))));
+    }
+    if (a2) {
+      vec4 x0 = blocks_data.values[bm0 + i2];
+      vec4 x1 = blocks_data.values[bm1 + i2];
+      vec4 x2 = blocks_data.values[bm2 + i2];
+      vec4 x3 = blocks_data.values[bm3 + i2];
+      acc2 = fma(w3, x3, fma(w2, x2, fma(w1, x1, fma(w0, x0, acc2))));
+    }
+  }
+  for (; m < K; ++m) {
+    vec4 wm = vec4(s_w[m]);
+    uint bm = b4_base + m * b4_stride;
+    if (a0) {
+      acc0 = fma(wm, blocks_data.values[bm + i0], acc0);
+    }
+    if (a1) {
+      acc1 = fma(wm, blocks_data.values[bm + i1], acc1);
+    }
+    if (a2) {
+      acc2 = fma(wm, blocks_data.values[bm + i2], acc2);
+    }
+  }
+
+  float sum_sq = dot(acc0, acc0) + dot(acc1, acc1) + dot(acc2, acc2);
+  float sg_sq = subgroupAdd(sum_sq);
+  if (lane == 0u) {
+    s_sg[0][sg] = sg_sq;
+  }
+  barrier();
+
+  float total_sq =
+      s_sg[0][0] + s_sg[0][1] + s_sg[0][2] + s_sg[0][3] +
+      s_sg[0][4] + s_sg[0][5] + s_sg[0][6] + s_sg[0][7];
+  float inv_rms = inversesqrt(total_sq / float(D) + params.beta);
+
+  bool nw_bf16 = (params.flags & 1u) != 0u;
+  uint nw4_base = (params.shape[0] >> 2u) +
+      (((params.flags & 2u) != 0u) ? (q * D4) : 0u);
+
+  if (a0) {
+    output_data.words[o4_base + i0] =
+        pack_bf16_vec4(acc0 * inv_rms * load_nw4(nw4_base + i0, nw_bf16));
+  }
+  if (a1) {
+    output_data.words[o4_base + i1] =
+        pack_bf16_vec4(acc1 * inv_rms * load_nw4(nw4_base + i1, nw_bf16));
+  }
+  if (a2) {
+    output_data.words[o4_base + i2] =
+        pack_bf16_vec4(acc2 * inv_rms * load_nw4(nw4_base + i2, nw_bf16));
+  }
+}
