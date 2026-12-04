@@ -2045,6 +2045,7 @@ enum class ComputeKernel : uint16_t {
   SdpaCausalFlashCoopmatBF16Qchunk8Heads2Rs,
   SdpaCausalFlashCoopmatBF16Qchunk8RsTail,
   SdpaCausalFlashCoopmatBF16Qchunk8Heads2RsTail,
+  DequantQ4BF16V,
   Count,
 };
 
