@@ -1197,6 +1197,26 @@ inline bool qmm_g13c_multi_3m_r2s32_default_part(
   return false;
 }
 
+// G13C-gated 256-thread (32 cols/WG) 3-member plain Multi decode kernel
+// (QmmVecQ4MultiSubgroupBF16R4S8W2UpfrontFast3M): four rows per 32-lane slot
+// quadruple the independent weight loads in flight per thread over the R2
+// arms, which is the single-wave QKV shape's limiter (four qmm_vec.comp
+// k-walk schedule, bit-exact per-row order). Screened at the 4B QKV shape
+// (k=2560, 4096+1024+1024): wall 0.82-0.96x of R2S8W2Fast3w, decode profile
+// receipts/2026-12-04-wAQ-dec05. Default on G13C (replacing R2S32W2 as the
+// 3-member arm); MLX_OMARCHY_MULTI_3M_R4S8=0/1 overrides. Pure.
+inline bool qmm_g13c_multi_3m_r4s8_default_part(
+    const std::string& device_name,
+    uint64_t total_n = 6144u) {
+  if (const char* env = std::getenv("MLX_OMARCHY_MULTI_3M_R4S8")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  if (device_name.find("G13C") != std::string::npos) {
+    return (total_n % 2048u) == 0u;
+  }
+  return false;
+}
+
 // G13C-gated 480-thread (30 cols/WG) 17-binding 4-member plain Multi decode
 // kernel (QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M): strips unused
 // addend/sum/outgate/view bindings and CFG for 4-member plain groups whose
