@@ -1,0 +1,21 @@
+# kernel=7.3.0-1-41-ARCH base=39d36442 (#1729 DequantQ4BF16V in nk arm)
+# Pass 1
+M= 512 nk= 31.38 fused= 30.48 kn= 30.68 ms
+M= 576 nk= 34.92 fused= 37.72 kn= 34.12 ms
+M= 768 nk= 45.24 fused= 44.58 kn= 44.14 ms
+M=1023 nk= 58.54 fused= 58.19 kn= 57.32 ms
+M=1152 nk= 65.48 fused= 65.56 kn= 63.91 ms
+M=1280 nk= 72.24 fused= 72.52 kn= 70.61 ms
+M=1408 nk= 79.40 fused= 79.47 kn= 76.98 ms
+M=1536 nk= 85.68 fused= 86.52 kn= 83.78 ms
+M=2048 nk=112.79 fused=113.80 kn=110.07 ms
+# Pass 2
+M= 512 nk= 31.33 fused= 30.57 kn= 30.84 ms
+M= 576 nk= 35.09 fused= 37.78 kn= 34.10 ms
+M= 768 nk= 45.19 fused= 44.41 kn= 44.01 ms
+M=1023 nk= 58.62 fused= 58.20 kn= 57.27 ms
+M=1152 nk= 65.36 fused= 65.65 kn= 63.89 ms
+M=1280 nk= 72.35 fused= 72.31 kn= 70.43 ms
+M=1408 nk= 79.40 fused= 79.52 kn= 76.97 ms
+M=1536 nk= 85.79 fused= 86.61 kn= 83.90 ms
+M=2048 nk=112.79 fused=114.01 kn=110.17 ms

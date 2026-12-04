@@ -11349,8 +11349,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         (!use_qmm_nax_bf16 && bf16w_env < 0 &&
             omarchy::qmm_bf16w_default_part(coopmat_caps))) {
 #ifdef MLX_OMARCHY_BF16_DIRECT
-      // One-pass route (omarchy::qmm_fused_q4_use): the weight panel is
-      // dequantized to bf16 in shared memory inside the matmul kernel.
+      // One-pass route (omarchy::qmm_fused_q4_use): opt-in via
+      // MLX_OMARCHY_QMM_FUSED_Q4=1; superseded as default on G16S by the
+      // K x N two-pass layout below.
       const size_t fused_rows = batch * static_cast<size_t>(m);
       if (n % 64 == 0 && k % 64 == 0 && fused_rows >= 32 &&
           x_d.flags().row_contiguous && scales_d.dtype() == bfloat16 &&
@@ -11378,6 +11379,58 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         return;
       }
 #endif
+      // K x N layout (MLX_OMARCHY_QMM_BF16W_KN, read live; unset or any
+      // value but 0): DequantQ4BF16T writes the weight transposed, as a
+      // row-major [K, N] bf16 matrix, and the dense matmul takes it as a
+      // plain (non-transposed) right operand. Its cooperative-matrix
+      // fragments then load each lane's pair of n values as one 32-bit
+      // word instead of two 16-bit loads a row of K apart. Same values,
+      // same products: the output equals the [N, K] route's.
+      // G16S, Qwen3-8B layer qmm 112.8 -> 110.3 ms at 2048 rows
+      // (receipts/2026-12-04-m4-pro-g16s-qmm-bf16w-kn).
+      if (n % 64 == 0 && k % 64 == 0 && scales_d.dtype() == bfloat16 &&
+          biases_d.dtype() == bfloat16 && w_d.flags().row_contiguous &&
+          scales_d.flags().row_contiguous && biases_d.flags().row_contiguous &&
+          [] {
+            const char* env = omarchy::env_str("MLX_OMARCHY_QMM_BF16W_KN");
+            return env == nullptr || std::strcmp(env, "0") != 0;
+          }()) {
+        omarchy::ComputeParams tp{};
+        tp.lhs_offset = checked_item_offset(w_d, w_d.size(), tag, out);
+        if (tp.lhs_offset % 2 == 0) {
+          array deq_kn(Shape{k, n}, bfloat16, nullptr, {});
+          deq_kn.set_data(allocate_omarchy(deq_kn.nbytes()));
+          tp.count = checked_u32(deq_kn.size(), tag, out);
+          tp.output_size = tp.count;
+          tp.matrix_n = checked_u32(n, tag, out);
+          tp.matrix_k = checked_u32(k, tag, out);
+          tp.rhs_offset =
+              checked_item_offset(scales_d, scales_d.size(), tag, out);
+          tp.aux_offset =
+              checked_item_offset(biases_d, biases_d.size(), tag, out);
+          tp.output_offset = 0;
+          std::array<omarchy::ComputeBinding, 4> tb{binding(w_d),
+              binding(scales_d), binding(biases_d), binding(deq_kn)};
+          encoder.dispatch_compute(omarchy::ComputeKernel::DequantQ4BF16T, tb,
+              tp, tp.matrix_n / 64u, tp.matrix_k / 64u);
+          encoder.add_temporary(deq_kn);
+          // [.., K, N] row-major view, leading size-1 axes to match x's
+          // rank; the matmul broadcasts them over x's batch.
+          Shape kn_shape(x_d.ndim(), 1);
+          Strides kn_strides(x_d.ndim(), static_cast<int64_t>(n) * k);
+          kn_shape[x_d.ndim() - 2] = k;
+          kn_shape[x_d.ndim() - 1] = n;
+          kn_strides[x_d.ndim() - 2] = n;
+          kn_strides[x_d.ndim() - 1] = 1;
+          array kn_view(std::move(kn_shape), bfloat16, nullptr, {});
+          kn_view.copy_shared_buffer(
+              deq_kn, kn_strides, {true, true, false}, deq_kn.size(), 0);
+          encoder.add_temporary(kn_view);
+          dispatch_matmul(
+              tag, {x_d, kn_view}, out, 1.0f, 0.0f, false, stream());
+          return;
+        }
+      }
       array deq(Shape{n, k}, bfloat16, nullptr, {});
       dispatch_affine_dequantize(
           tag, w_d, scales_d, biases_d, deq, bits_, group_size_, stream());

@@ -2050,6 +2050,7 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4MultiSubgroupBF16R4S8W2UpfrontFast3M,
   QmmDirectQ4BF16,
   DequantQ4BF16V,
+  DequantQ4BF16T,
   Count,
 };
 

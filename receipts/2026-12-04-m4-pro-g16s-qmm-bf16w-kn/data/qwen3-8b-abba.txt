@@ -1,0 +1,46 @@
+# 18:15:50 kn-proto EXACT, B=DEQUANT_T=0, V=unset
+## arm V
+T=1024 rep0 n=1024 prompt_tps=438.4 wall=2395ms cb=0 calls=3
+T=1024 rep1 n=1024 prompt_tps=448.7 wall=2342ms cb=0 calls=3
+T=1024 rep2 n=1024 prompt_tps=446.7 wall=2352ms cb=0 calls=3
+T=2048 rep0 n=2048 prompt_tps=462.8 wall=4481ms cb=0 calls=3
+T=2048 rep1 n=2048 prompt_tps=464.2 wall=4471ms cb=0 calls=3
+T=2048 rep2 n=2048 prompt_tps=463.1 wall=4483ms cb=0 calls=3
+T=4096 rep0 n=4096 prompt_tps=436.6 wall=9438ms cb=0 calls=4
+T=4096 rep1 n=4096 prompt_tps=436.4 wall=9445ms cb=0 calls=4
+T=4096 rep2 n=4096 prompt_tps=437.4 wall=9424ms cb=0 calls=4
+PROBE_DONE
+## arm B
+T=1024 rep0 n=1024 prompt_tps=439.8 wall=2387ms cb=0 calls=3
+T=1024 rep1 n=1024 prompt_tps=450.3 wall=2333ms cb=0 calls=3
+T=1024 rep2 n=1024 prompt_tps=449.2 wall=2339ms cb=0 calls=3
+T=2048 rep0 n=2048 prompt_tps=447.9 wall=4629ms cb=0 calls=3
+T=2048 rep1 n=2048 prompt_tps=442.3 wall=4691ms cb=0 calls=3
+T=2048 rep2 n=2048 prompt_tps=443.2 wall=4681ms cb=0 calls=3
+T=4096 rep0 n=4096 prompt_tps=416.4 wall=9896ms cb=0 calls=4
+T=4096 rep1 n=4096 prompt_tps=416.4 wall=9896ms cb=0 calls=4
+T=4096 rep2 n=4096 prompt_tps=416.8 wall=9887ms cb=0 calls=4
+PROBE_DONE
+## arm B
+T=1024 rep0 n=1024 prompt_tps=438.8 wall=2392ms cb=0 calls=3
+T=1024 rep1 n=1024 prompt_tps=450.0 wall=2336ms cb=0 calls=3
+T=1024 rep2 n=1024 prompt_tps=449.8 wall=2337ms cb=0 calls=3
+T=2048 rep0 n=2048 prompt_tps=451.2 wall=4599ms cb=0 calls=3
+T=2048 rep1 n=2048 prompt_tps=452.1 wall=4590ms cb=0 calls=3
+T=2048 rep2 n=2048 prompt_tps=453.0 wall=4582ms cb=0 calls=3
+T=4096 rep0 n=4096 prompt_tps=428.2 wall=9623ms cb=0 calls=4
+T=4096 rep1 n=4096 prompt_tps=428.7 wall=9615ms cb=0 calls=4
+T=4096 rep2 n=4096 prompt_tps=427.6 wall=9639ms cb=0 calls=4
+PROBE_DONE
+## arm V
+T=1024 rep0 n=1024 prompt_tps=439.1 wall=2388ms cb=0 calls=3
+T=1024 rep1 n=1024 prompt_tps=448.8 wall=2344ms cb=0 calls=3
+T=1024 rep2 n=1024 prompt_tps=448.0 wall=2347ms cb=0 calls=3
+T=2048 rep0 n=2048 prompt_tps=463.2 wall=4480ms cb=0 calls=3
+T=2048 rep1 n=2048 prompt_tps=464.4 wall=4471ms cb=0 calls=3
+T=2048 rep2 n=2048 prompt_tps=463.7 wall=4477ms cb=0 calls=3
+T=4096 rep0 n=4096 prompt_tps=435.0 wall=9475ms cb=0 calls=4
+T=4096 rep1 n=4096 prompt_tps=437.2 wall=9430ms cb=0 calls=4
+T=4096 rep2 n=4096 prompt_tps=435.9 wall=9457ms cb=0 calls=4
+PROBE_DONE
+ALL_DONE
