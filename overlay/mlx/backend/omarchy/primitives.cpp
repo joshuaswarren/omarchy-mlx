@@ -14426,9 +14426,8 @@ bool dispatch_quantized_gemv_group(
             resnorm_kernel = ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2Fast;
           }
         } else {
-          const bool spec_opt_in =
-              (spec_env != nullptr && spec_env[0] != '\0' &&
-               std::strcmp(spec_env, "0") != 0);
+          const bool spec_opt_in = omarchy::qmm_resnorm_r2s16_spec_default(
+              encoder.device().capabilities().device_name);
           if (spec_opt_in) {
             resnorm_kernel = (params.shape[0] == 2048u)
                 ? ComputeKernel::QmmVecQ4ResNormVec4BF16R2S16W2FastD2048

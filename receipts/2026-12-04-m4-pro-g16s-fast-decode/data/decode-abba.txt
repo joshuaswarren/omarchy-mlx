@@ -1,0 +1,31 @@
+=== MODEL mlx-community/Qwen3-8B-4bit ===
+--- arm A ---
+model=mlx-community/Qwen3-8B-4bit T=1024 gen=128 gen_tps=51.76 sha=534cd1309bf5
+model=mlx-community/Qwen3-8B-4bit T=4096 gen=128 gen_tps=47.36 sha=fffd60f18187
+--- arm B ---
+model=mlx-community/Qwen3-8B-4bit T=1024 gen=128 gen_tps=52.73 sha=534cd1309bf5
+model=mlx-community/Qwen3-8B-4bit T=4096 gen=128 gen_tps=48.22 sha=fffd60f18187
+--- arm B ---
+model=mlx-community/Qwen3-8B-4bit T=1024 gen=128 gen_tps=52.67 sha=534cd1309bf5
+model=mlx-community/Qwen3-8B-4bit T=4096 gen=128 gen_tps=48.17 sha=fffd60f18187
+--- arm A ---
+model=mlx-community/Qwen3-8B-4bit T=1024 gen=128 gen_tps=51.74 sha=534cd1309bf5
+model=mlx-community/Qwen3-8B-4bit T=4096 gen=128 gen_tps=47.32 sha=fffd60f18187
+=== MODEL mlx-community/Qwen3.5-4B-MLX-4bit ===
+--- arm A ---
+model=mlx-community/Qwen3.5-4B-MLX-4bit T=1024 gen=128 gen_tps=78.22 sha=ecb23fb0af92
+--- arm B ---
+model=mlx-community/Qwen3.5-4B-MLX-4bit T=1024 gen=128 gen_tps=79.75 sha=ecb23fb0af92
+--- arm B ---
+model=mlx-community/Qwen3.5-4B-MLX-4bit T=1024 gen=128 gen_tps=79.88 sha=ecb23fb0af92
+--- arm A ---
+model=mlx-community/Qwen3.5-4B-MLX-4bit T=1024 gen=128 gen_tps=78.32 sha=ecb23fb0af92
+=== MODEL mlx-community/gemma-3-4b-it-qat-4bit ===
+--- arm A ---
+model=mlx-community/gemma-3-4b-it-qat-4bit T=1024 gen=128 gen_tps=73.31 sha=baa1bd0b2d3c
+--- arm B ---
+model=mlx-community/gemma-3-4b-it-qat-4bit T=1024 gen=128 gen_tps=74.84 sha=baa1bd0b2d3c
+--- arm B ---
+model=mlx-community/gemma-3-4b-it-qat-4bit T=1024 gen=128 gen_tps=75.24 sha=baa1bd0b2d3c
+--- arm A ---
+model=mlx-community/gemma-3-4b-it-qat-4bit T=1024 gen=128 gen_tps=73.31 sha=baa1bd0b2d3c

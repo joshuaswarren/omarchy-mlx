@@ -1004,7 +1004,8 @@ inline bool qmm_swiglu_r1s4_default(const std::string& device_name) {
 inline bool qmm_word_r2s4_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
-      device_name.find("G16G") != std::string::npos;
+      device_name.find("G16G") != std::string::npos ||
+      device_name.find("G16S") != std::string::npos;
 }
 
 // Coalesced 128-bit uvec4 ResNorm epilogue with 512-thread workgroups
@@ -1042,7 +1043,21 @@ inline bool qmm_resnorm_vec4_default(
     return row_length == 2048u || row_length == 4096u;
   }
   return qmm_resnorm_vec4_default(device_name) ||
-      (device_name.find("G13C") != std::string::npos && row_length == 4096u);
+      (device_name.find("G13C") != std::string::npos && row_length == 4096u) ||
+      (device_name.find("G16S") != std::string::npos &&
+       (row_length == 2048u || row_length == 4096u));
+}
+
+// Compile-time D2048/D4096 specialization of the 512-thread ResNormVec4
+// fast-only kernel (QmmVecQ4ResNormVec4BF16R2S16W2FastD2048/D4096).
+// Default on G16S; MLX_OMARCHY_RESNORM_SPEC=0/1 overrides on any part. Pure.
+inline bool qmm_resnorm_r2s16_spec_default(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_SPEC")) {
+    if (env[0] != '\0') {
+      return std::strcmp(env, "0") != 0;
+    }
+  }
+  return device_name.find("G16S") != std::string::npos;
 }
 
 // 1024-thread (32 subgroups, 64 cols/WG) coalesced uvec4 ResNormVec4
@@ -1399,6 +1414,7 @@ inline bool qmm_g14c_fast_only_default_part(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G16G") != std::string::npos ||
+      device_name.find("G16S") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||
       device_name.find("G18G") != std::string::npos;
 }
