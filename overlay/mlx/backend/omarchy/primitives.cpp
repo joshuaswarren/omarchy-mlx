@@ -22623,6 +22623,79 @@ const array* cast_sinks_in_eval(
   return &*holder;
 }
 
+void IndexedAttention::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  // q [1, H, 1, 256] bf16, k/v [1, Hkv, T, 256] bf16, indices [1, S] int32
+  // (-1 = masked). The fused kernel walks the index list inside the decode
+  // shader; everything else composes gather + masked SDPA through fallback_.
+  const array& q = inputs.at(0);
+  const array& k = inputs.at(1);
+  const array& v = inputs.at(2);
+  const array& idx = inputs.at(3);
+  array& out = outputs.at(0);
+  const auto& decode_caps = encoder.device().capabilities();
+  constexpr VkSubgroupFeatureFlags kIdxSgFeatures =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+  constexpr uint32_t kIdxAlign = 8u;
+  const int heads = q.shape(1);
+  const int kv_heads = k.shape(1);
+  const int sel = idx.shape(1);
+  const bool supported =
+      decode_path_override("MLX_OMARCHY_INDEXED_ATTENTION") != 0 &&
+      (decode_caps.subgroup_size == 32u ||
+       decode_caps.subgroup_size_32_admitted_max_wg >= 1024u) &&
+      decode_caps.max_compute_work_group_invocations >= 1024u &&
+      decode_caps.max_compute_work_group_size[0] >= 1024u &&
+      decode_caps.max_compute_shared_memory_size >= 16768u &&
+      (decode_caps.subgroup_operations & kIdxSgFeatures) == kIdxSgFeatures &&
+      encoder.device().compute().binding_limit() >= 5u &&
+      q.flags().row_contiguous && k.flags().row_contiguous &&
+      v.flags().row_contiguous && idx.flags().row_contiguous &&
+      q.strides()[3] == 1 && k.strides()[3] == 1 && v.strides()[3] == 1 &&
+      k.strides()[1] % kIdxAlign == 0 && k.strides()[2] % kIdxAlign == 0 &&
+      v.strides()[1] % kIdxAlign == 0 && v.strides()[2] % kIdxAlign == 0;
+  if (supported) {
+    omarchy::ComputeParams ip;
+    ip.lhs_offset = checked_item_offset(q, q.size(), tag, out);
+    ip.rhs_offset = checked_item_offset(k, k.size(), tag, out);
+    ip.aux_offset = checked_item_offset(v, v.size(), tag, out);
+    ip.lhs_size = checked_item_offset(idx, idx.size(), tag, out);
+    if (ip.rhs_offset % kIdxAlign == 0u && ip.aux_offset % kIdxAlign == 0u) {
+      ip.matrix_m = checked_u32(heads, tag, out);
+      ip.matrix_n = checked_u32(kv_heads, tag, out);
+      ip.matrix_k = checked_u32(sel, tag, out);
+      ip.dims = checked_u32(k.shape(2), tag, out);
+      ip.alpha = scale_;
+      ip.shape[0] = checked_u32(q.strides()[1], tag, out);
+      ip.shape[1] = checked_u32(k.strides()[1], tag, out);
+      ip.shape[2] = checked_u32(k.strides()[2], tag, out);
+      ip.in_strides[1] = checked_u32(v.strides()[1], tag, out);
+      ip.in_strides[2] = checked_u32(v.strides()[2], tag, out);
+      out.set_data(allocate_omarchy(out.nbytes()));
+      ip.count = checked_u32(out.size(), tag, out);
+      ip.output_offset = checked_item_offset(out, out.size(), tag, out);
+      ip.out_strides[0] = checked_u32(out.strides()[1], tag, out);
+      std::array<omarchy::ComputeBinding, 5> idx_bindings{
+          binding(q), binding(k), binding(v), binding(out), binding(idx)};
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::SdpaDecodeIndexedSg32BF16Hd256,
+          idx_bindings,
+          ip,
+          ip.matrix_m);
+      return;
+    }
+  }
+  auto result = fallback_(inputs);
+  settle(result);
+  encoder.synchronize("indexed_attention_fallback");
+  outputs.at(0).copy_shared_buffer(result.at(0));
+}
+
 void ScaledDotProductAttention::eval_gpu(
     const std::vector<array>& inputs,
     std::vector<array>& outputs) {

@@ -661,6 +661,7 @@ omarchy_shader(sdpa_decode_online_rope_sg32_bf16_hd256_coh shaders/sdpa_decode_o
 omarchy_shader(sdpa_decode_online_rope_outgate_sg32_bf16_hd256_coh shaders/sdpa_decode_online_rope.comp -DSUBGROUPS=32 -DHD=256 -DSDPA_OUTGATE=1 -DSDPA_COHERENT_KV=1)
 omarchy_shader(sdpa_decode_online_rope_outgate_sg32_bf16_hd256_split_coh shaders/sdpa_decode_online_rope.comp -DSUBGROUPS=32 -DHD=256 -DSDPA_OUTGATE=1 -DSDPA_SPLIT_K=1 -DSDPA_COHERENT_KV=1)
 omarchy_shader(sdpa_decode_online_sg32_bf16_hd256 shaders/sdpa_decode_online.comp -DSUBGROUPS=32 -DHD=256)
+omarchy_shader(sdpa_decode_indexed_sg32_bf16_hd256 shaders/sdpa_decode_indexed.comp -DSUBGROUPS=32 -DHD=256)
 omarchy_shader(sdpa_decode_online_sg16_bf16_hd256 shaders/sdpa_decode_online.comp -DSUBGROUPS=16 -DHD=256)
 omarchy_shader(sdpa_decode_online_outgate_sg32_bf16_hd128 shaders/sdpa_decode_online.comp -DSUBGROUPS=32 -DHD=128 -DSDPA_OUTGATE=1)
 omarchy_shader(sdpa_decode_online_outgate_sg32_bf16_hd256 shaders/sdpa_decode_online.comp -DSUBGROUPS=32 -DHD=256 -DSDPA_OUTGATE=1)

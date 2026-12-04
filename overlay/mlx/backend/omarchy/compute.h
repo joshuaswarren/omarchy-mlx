@@ -1318,6 +1318,7 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeOnlineSg32BF16Hd128,
   SdpaDecodeOnlineRopeSg32BF16Hd128,
   SdpaDecodeOnlineSg32BF16Hd256,
+  SdpaDecodeIndexedSg32BF16Hd256,
   SdpaDecodeOnlineSg16BF16Hd256,
   // Fused residual Add + RMSNorm, Apple-tree reduction (M2D-2): one
   // dispatch replaces BinaryVecBF16(Add) -> FastRmsNormAppleBF16 for
