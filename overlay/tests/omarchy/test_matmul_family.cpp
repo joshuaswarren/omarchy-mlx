@@ -10538,6 +10538,101 @@ TEST_CASE("short-pass GEMV: per-part default row cap") {
   CHECK(omarchy::qmv_small_t_default_part("") == 8);
 }
 
+TEST_CASE("bf16 Q4 one-pass prefill: rule, kernel and bit-equal to the two-pass route") {
+  EnvGuard fused_guard("MLX_OMARCHY_QMM_FUSED_Q4");
+  EnvGuard bf16w_guard("MLX_OMARCHY_QMM_BF16W");
+  unsetenv("MLX_OMARCHY_QMM_FUSED_Q4");
+  CHECK(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 512));
+  CHECK(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1023));
+  CHECK(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1535));
+  CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1536));
+  CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 2048));
+  CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M1 Max (G13C)", 1023));
+  CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 (G16G)", 1023));
+  setenv("MLX_OMARCHY_QMM_FUSED_Q4", "0", 1);
+  CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1023));
+  setenv("MLX_OMARCHY_QMM_FUSED_Q4", "1", 1);
+  CHECK(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 4096));
+  CHECK(omarchy::qmm_fused_q4_use("Apple M1 Max (G13C)", 1023));
+  setenv("MLX_OMARCHY_QMM_FUSED_Q4", "", 1);
+  CHECK(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1023));
+
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  const bool coopmat_reachable = caps.cooperative_matrix_f32_8 &&
+      caps.subgroup_size == 32 && !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
+      (32u * 16u + 16u * 32u) * sizeof(float) <=
+          caps.max_compute_shared_memory_size;
+  if (!coopmat_reachable) {
+    skip("the one-pass route sits behind the cooperative-matrix qmm route");
+    return;
+  }
+  Stream stream = gpu_stream();
+  const int group_size = 64, bits = 4, k = 512, n = 640;
+  std::mt19937 gen(20261204);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::vector<float> matrix(static_cast<size_t>(n) * k);
+  for (auto& v : matrix) {
+    v = dist(gen);
+  }
+  HostQuantizedWeights host =
+      host_affine_quantize(matrix, n, k, group_size, bits);
+  host.scales = round_trip(stream, host.scales, bfloat16);
+  host.biases = round_trip(stream, host.biases, bfloat16);
+  array w_words(host.words.begin(), Shape{n, k * bits / 32}, uint32);
+  array scales(host.scales.begin(), Shape{n, k / group_size}, bfloat16);
+  array biases(host.biases.begin(), Shape{n, k / group_size}, bfloat16);
+  setenv("MLX_OMARCHY_QMM_BF16W", "1", 1);
+  auto run = [&](const array& x, const char* fused) {
+    setenv("MLX_OMARCHY_QMM_FUSED_Q4", fused, 1);
+    array out = quantized_matmul(
+        x, w_words, scales, biases, true, group_size, bits, "affine", stream);
+    out.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const int64_t dispatched =
+        omarchy::trace::counters().last_dispatched_kernel.load();
+    REQUIRE_MESSAGE(evaluation_error(out).empty(), evaluation_error(out));
+    return std::pair{readback_f32(stream, out), dispatched};
+  };
+  // 520 / 600 / 1023 rows leave a partial 128-row tile; {2, 300} is a
+  // batched x of 600 rows against the one 2D weight.
+  for (Shape shape : {Shape{520, k}, Shape{600, k}, Shape{1023, k},
+                      Shape{2, 300, k}}) {
+    size_t elems = 1;
+    for (int d : shape) {
+      elems *= static_cast<size_t>(d);
+    }
+    std::vector<float> x_values(elems);
+    for (auto& v : x_values) {
+      v = dist(gen);
+    }
+    array x(x_values.begin(), shape, bfloat16);
+    eval({x, w_words, scales, biases});
+    auto [two_pass, two_pass_kernel] = run(x, "0");
+    auto [one_pass, one_pass_kernel] = run(x, "1");
+    INFO("rows=" << elems / k << " n=" << n << " k=" << k);
+    CHECK_NE(two_pass_kernel,
+        static_cast<int64_t>(omarchy::ComputeKernel::QmmDirectQ4BF16));
+    if (one_pass_kernel !=
+        static_cast<int64_t>(omarchy::ComputeKernel::QmmDirectQ4BF16)) {
+      MESSAGE("one-pass kernel not built (no bf16 cooperative-matrix shaders)");
+      continue;
+    }
+    REQUIRE_EQ(one_pass.size(), two_pass.size());
+    // Same bf16-rounded weights and the same f32 accumulation order (k
+    // ascending, 8 at a time) as the dense kernel: bit-equal outputs.
+    size_t unequal = 0;
+    for (size_t i = 0; i < one_pass.size(); ++i) {
+      unequal += one_pass[i] != two_pass[i];
+    }
+    std::cout << "[qmm-fused-q4] rows=" << elems / k << " unequal=" << unequal
+              << "/" << one_pass.size() << "\n";
+    CHECK_EQ(unequal, 0u);
+  }
+}
+
 TEST_CASE("bf16 Q4 two-pass prefill: the part and row rules") {
   for (int round = 0; round < 2; ++round) {
     // Measured exceptions (G16S two-pass) and capability defaults
@@ -10679,6 +10774,8 @@ TEST_CASE("intel QMM prefill: the part and env rules") {
 // one bf16 step of the weight; 0 keeps the single-kernel route, and a short
 // pass under the row rule keeps it with the flag set.
 TEST_CASE("bf16 Q4 two-pass prefill equals the dequantize and dense matmul composition") {
+  EnvGuard fused_guard("MLX_OMARCHY_QMM_FUSED_Q4");
+  setenv("MLX_OMARCHY_QMM_FUSED_Q4", "0", 1);  // the two-pass route itself
   if (!compute_available()) {
     return;
   }
@@ -10792,6 +10889,8 @@ TEST_CASE("bf16 Q4 two-pass prefill equals the dequantize and dense matmul compo
 }
 
 TEST_CASE("bf16 Q4 two-pass prefill rank-2 x and batched x match composition") {
+  EnvGuard fused_guard("MLX_OMARCHY_QMM_FUSED_Q4");
+  setenv("MLX_OMARCHY_QMM_FUSED_Q4", "0", 1);  // the two-pass route itself
   if (!compute_available()) {
     return;
   }
@@ -10861,6 +10960,8 @@ TEST_CASE("bf16 Q4 two-pass prefill rank-2 x and batched x match composition") {
 }
 
 TEST_CASE("bf16 Q4 two-pass encoder scratch is n by k bf16 on forced route") {
+  EnvGuard fused_guard("MLX_OMARCHY_QMM_FUSED_Q4");
+  setenv("MLX_OMARCHY_QMM_FUSED_Q4", "0", 1);  // the two-pass route itself
   const int n = 4096;
   const int k = 4096;
   const int m = 1024;

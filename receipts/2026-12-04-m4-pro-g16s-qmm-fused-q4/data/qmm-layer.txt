@@ -1,0 +1,59 @@
+# layer qmm, ms (Qwen3-8B q, o, gate, up, down, k, v); arm two-pass = the two-pass route, arm one-pass = this change's kernel forced on
+arm=two-pass M=768 per-shape=4.15 11.70 12.39 1.24 layer=46.57ms relmax=3.66e-03
+arm=two-pass M=1280 per-shape=6.52 18.84 19.72 1.87 layer=74.17ms relmax=3.28e-03
+arm=two-pass M=1536 per-shape=7.63 22.35 22.96 2.16 layer=87.25ms relmax=3.41e-03
+arm=two-pass M=1792 per-shape=8.83 25.92 26.78 2.45 layer=101.18ms relmax=3.24e-03
+arm=one-pass M=768 per-shape=4.00 11.17 11.86 1.21 layer=44.62ms relmax=3.36e-03
+arm=one-pass M=1280 per-shape=6.44 18.61 19.23 1.85 layer=73.01ms relmax=3.50e-03
+arm=one-pass M=1536 per-shape=7.65 22.22 22.78 2.14 layer=86.80ms relmax=3.60e-03
+arm=one-pass M=1792 per-shape=8.94 26.12 26.93 2.50 layer=102.05ms relmax=3.66e-03
+arm=two-pass M=768 per-shape=4.12 11.81 12.41 1.24 layer=46.75ms relmax=2.54e-03
+arm=two-pass M=1280 per-shape=6.52 18.83 19.70 1.82 layer=74.06ms relmax=3.33e-03
+arm=two-pass M=1536 per-shape=7.69 22.39 22.99 2.18 layer=87.51ms relmax=3.57e-03
+arm=two-pass M=1792 per-shape=8.86 25.92 26.67 2.46 layer=101.15ms relmax=3.52e-03
+arm=one-pass M=768 per-shape=4.01 11.25 11.96 1.21 layer=44.91ms relmax=3.17e-03
+arm=one-pass M=1280 per-shape=6.48 18.67 19.31 1.86 layer=73.33ms relmax=3.37e-03
+arm=one-pass M=1536 per-shape=7.75 22.30 23.05 2.11 layer=87.39ms relmax=3.61e-03
+arm=one-pass M=1792 per-shape=8.95 26.13 26.96 2.52 layer=102.14ms relmax=3.80e-03
+arm=two-pass M=1023 per-shape=5.32 15.30 15.78 1.52 layer=60.05ms relmax=2.94e-03
+arm=two-pass M=2048 per-shape=10.04 29.45 30.08 2.75 layer=114.54ms relmax=3.32e-03
+arm=two-pass M=512 per-shape=2.91 8.21 8.55 0.93 layer=32.66ms relmax=2.79e-03
+arm=one-pass M=1023 per-shape=5.22 14.94 15.45 1.55 layer=58.88ms relmax=3.87e-03
+arm=one-pass M=2048 per-shape=10.07 29.64 29.98 2.80 layer=115.00ms relmax=3.45e-03
+arm=one-pass M=512 per-shape=2.72 7.69 7.98 0.99 layer=30.79ms relmax=3.27e-03
+arm=two-pass M=1023 per-shape=5.29 15.30 15.73 1.51 layer=59.93ms relmax=3.06e-03
+arm=two-pass M=2048 per-shape=10.05 29.44 29.96 2.74 layer=114.42ms relmax=3.76e-03
+arm=two-pass M=512 per-shape=2.93 8.18 8.54 0.95 layer=32.67ms relmax=3.10e-03
+arm=one-pass M=1023 per-shape=5.14 14.88 15.33 1.59 layer=58.57ms relmax=2.86e-03
+arm=one-pass M=2048 per-shape=10.10 29.63 30.27 2.76 layer=115.25ms relmax=2.83e-03
+arm=one-pass M=512 per-shape=2.72 7.61 7.89 0.99 layer=30.53ms relmax=3.30e-03
+# dense matmul alone and dequantize alone (layer sums)
+M=1023 dense-only layer=56.89ms dequant-only=4.20ms
+M=2048 dense-only layer=111.51ms dequant-only=4.24ms
+# rejected variants: 128 lanes 64x64 tile (32 = k 32, 64 = k 64, v = packed stores), 256 lanes k 64 (w64)
+arm=w64 M=1023 per-shape=5.94 16.67 17.63 1.99 layer=66.82ms relmax=2.87e-03
+arm=w64 M=2048 per-shape=11.50 33.03 34.19 3.22 layer=129.70ms relmax=3.54e-03
+arm=w64 M=512 per-shape=3.23 8.56 9.23 1.15 layer=35.11ms relmax=2.70e-03
+arm=w64 M=1023 per-shape=5.88 16.76 17.48 2.00 layer=66.76ms relmax=3.32e-03
+arm=w64 M=2048 per-shape=11.40 32.59 33.91 3.25 layer=128.40ms relmax=3.45e-03
+arm=w64 M=512 per-shape=3.28 8.74 9.35 1.13 layer=35.66ms relmax=3.60e-03
+arm=v32 M=1023 per-shape=5.34 15.36 15.81 1.58 layer=60.35ms relmax=2.80e-03
+arm=v32 M=2048 per-shape=10.38 30.30 30.88 2.86 layer=117.98ms relmax=3.36e-03
+arm=v64 M=1023 per-shape=5.65 16.27 16.99 1.66 layer=64.16ms relmax=3.37e-03
+arm=v64 M=2048 per-shape=11.09 32.44 33.11 3.03 layer=126.23ms relmax=3.49e-03
+arm=32 M=1023 per-shape=5.36 15.45 15.98 1.56 layer=60.73ms relmax=3.08e-03
+arm=32 M=2048 per-shape=10.43 30.44 31.07 2.84 layer=118.49ms relmax=3.39e-03
+arm=v32 M=1023 per-shape=5.34 15.35 15.79 1.57 layer=60.31ms relmax=2.64e-03
+arm=v32 M=2048 per-shape=10.36 30.22 30.95 2.87 layer=117.86ms relmax=3.57e-03
+arm=v64 M=1023 per-shape=5.67 16.30 16.93 1.63 layer=64.13ms relmax=3.29e-03
+arm=v64 M=2048 per-shape=11.07 32.45 33.40 3.06 layer=126.58ms relmax=3.32e-03
+arm=32 M=1023 per-shape=5.35 15.39 16.05 1.60 layer=60.72ms relmax=3.46e-03
+arm=32 M=2048 per-shape=10.41 30.32 31.12 2.86 layer=118.28ms relmax=3.48e-03
+arm=32 M=1023 per-shape=5.33 15.40 15.95 1.64 layer=60.67ms relmax=2.11e-03
+arm=32 M=2048 per-shape=10.34 30.44 31.08 2.86 layer=118.35ms relmax=3.40e-03
+arm=64 M=1023 per-shape=5.68 16.35 17.08 1.63 layer=64.42ms relmax=3.28e-03
+arm=64 M=2048 per-shape=11.08 32.67 33.38 3.09 layer=127.05ms relmax=3.48e-03
+arm=32 M=1023 per-shape=5.35 15.41 16.10 1.63 layer=60.89ms relmax=3.32e-03
+arm=32 M=2048 per-shape=10.40 30.38 31.10 2.87 layer=118.40ms relmax=3.27e-03
+arm=64 M=1023 per-shape=5.71 16.31 17.05 1.62 layer=64.34ms relmax=3.82e-03
+arm=64 M=2048 per-shape=11.12 32.58 33.48 3.07 layer=127.03ms relmax=3.57e-03

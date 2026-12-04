@@ -113,6 +113,10 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-python-package.patch"
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-io-device.patch"
+# desc_use_count: lets the fused planner refuse to fold away a node that
+# is still held outside the graph (RMSNorm -> RoPE fold).
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-array-desc-use-count.patch"
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-export-dense-constants.patch"
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
