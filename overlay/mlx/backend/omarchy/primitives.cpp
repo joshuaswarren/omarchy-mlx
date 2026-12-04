@@ -5031,6 +5031,8 @@ void dispatch_gather_qmm(
         index_count >= 16 && index_count <= 128 &&
         (fp_caps.subgroup_size == 32u ||
          fp_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+        (fp_caps.subgroup_operations &
+         VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
         fp_caps.max_compute_work_group_invocations >= 256u &&
         fp_caps.max_compute_work_group_size[0] >= 256u &&
         fp_caps.max_compute_shared_memory_size >=
@@ -5149,6 +5151,8 @@ void dispatch_gather_qmm(
         index_count >= 16 && index_count <= 128 &&
         (fp_caps.subgroup_size == 32u ||
          fp_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+        (fp_caps.subgroup_operations &
+         VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
         fp_caps.max_compute_work_group_invocations >= 256u &&
         fp_caps.max_compute_work_group_size[0] >= 256u &&
         fp_caps.max_compute_shared_memory_size >=
@@ -27766,14 +27770,48 @@ void InklingMessageGatePreDown::eval_gpu(
       (sel == "pair" || (sel.empty() && fast_part));
   const bool token_ok = can_token &&
       (sel == "token" || (sel.empty() && fast_part && !pair_ok));
+  constexpr uint32_t kMgPreDownBatchSg32SharedBytes = (8u * 256u + 16u) * 4u;
+  const bool can_batch_sg32 = (N >= 2u && N <= 8u) &&
+      (mg_caps.subgroup_size == 32u ||
+       mg_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (mg_caps.subgroup_operations &
+       VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) != 0u &&
+      mg_caps.max_compute_work_group_invocations >= 256u &&
+      mg_caps.max_compute_work_group_size[0] >= 256u &&
+      mg_caps.max_compute_shared_memory_size >= kMgPreDownBatchSg32SharedBytes;
+  const bool batch_sg32_ok = can_batch_sg32 &&
+      (sel == "batch_sg32" || (sel.empty() && !fast_part && N >= 3u));
   const bool batch_ok = (N >= 2u && N <= 8u) &&
-      (sel == "batch" || (sel.empty() && !fast_part));
+      (sel == "batch" || (sel.empty() && !fast_part && !batch_sg32_ok));
   if (tile_ok) {
     encoder.dispatch_compute(
         omarchy::ComputeKernel::InklingMessageGatePreDownTileBF16,
         bindings,
         params,
         checked_u32((N + 63u) / 64u, tag, out),
+        1u,
+        1u);
+  } else if (batch_sg32_ok) {
+    const auto& mg_hw = omarchy::device(s.device.index).hardware_capabilities();
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        mg_caps,
+        true,
+        "InklingMessageGatePreDownBatchSg32BF16",
+        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[SHUFFLE_RELATIVE]+max_wg>=256+shared_memory>=8256",
+        (mg_hw.subgroup_size == 32u ||
+         mg_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+            (mg_hw.subgroup_operations &
+             VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) != 0u &&
+            mg_hw.max_compute_work_group_invocations >= 256u &&
+            mg_hw.max_compute_work_group_size[0] >= 256u &&
+            mg_hw.max_compute_shared_memory_size >=
+                kMgPreDownBatchSg32SharedBytes);
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingMessageGatePreDownBatchSg32BF16,
+        bindings,
+        params,
+        checked_u32(R, tag, out),
         1u,
         1u);
   } else if (batch_ok) {

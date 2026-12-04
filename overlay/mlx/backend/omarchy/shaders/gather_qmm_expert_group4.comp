@@ -6,6 +6,13 @@
 // rhs_index experts into groups of up to 4 items so Pass 2 reads each expert's
 // weight matrix and dequantizes its weights once across all grouped tokens.
 //
+// Parallel 128-thread implementation: every lane tid < m computes its duplicate
+// occurrence rank occ among earlier indices j < tid in parallel (O(M) per lane
+// vs O(M^2) on thread 0). A lane starts a group iff (occ & 3) == 0; subgroup
+// exclusive prefix sum assigns each head's group id g in ascending head order,
+// and all group heads pack their 1..4 entries into group_table in parallel.
+// Output group_table is bit-identical to the sequential scan for every input.
+//
 // Output layout in group_table (uint32[]):
 //   group_table[0] = group_count
 //   group_table[1 + g * 10 + 0] = expert_id (rhs)
@@ -16,6 +23,8 @@
 // Dispatched as a single workgroup (1, 1, 1) with local_size_x = 128.
 
 #version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout(local_size_x = 128) in;
 
@@ -55,59 +64,86 @@ layout(push_constant) uniform Params {
 
 shared uint s_lhs[128];
 shared uint s_rhs[128];
-shared uint s_used[128];
+shared uint s_sg_sum[4];
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
   uint m = params.shape[0];
+  uint e = 0u;
   if (tid < m) {
     s_lhs[tid] = lhs_index.values[params.in_strides[0] + tid];
-    s_rhs[tid] = rhs_index.values[params.out_strides[0] + tid];
-    s_used[tid] = 0u;
+    e = rhs_index.values[params.out_strides[0] + tid];
+    s_rhs[tid] = e;
   }
   barrier();
 
-  if (tid == 0u) {
-    uint g = 0u;
-    for (uint i = 0u; i < m; ++i) {
-      if (s_used[i] != 0u) {
-        continue;
+  uint is_head = 0u;
+  if (tid < m) {
+    uint occ = 0u;
+    for (uint j = 0u; j < tid; ++j) {
+      if (s_rhs[j] == e) {
+        occ += 1u;
       }
-      uint expert = s_rhs[i];
-      uint l0 = s_lhs[i];
-      uint g_lhs[4];
-      uint g_out[4];
-      g_lhs[0] = l0;
-      g_lhs[1] = l0;
-      g_lhs[2] = l0;
-      g_lhs[3] = l0;
-      g_out[0] = i;
-      g_out[1] = i;
-      g_out[2] = i;
-      g_out[3] = i;
-      s_used[i] = 1u;
-      uint cnt = 1u;
-      for (uint j = i + 1u; j < m && cnt < 4u; ++j) {
-        if (s_used[j] == 0u && s_rhs[j] == expert) {
-          g_lhs[cnt] = s_lhs[j];
-          g_out[cnt] = j;
-          s_used[j] = 1u;
-          cnt += 1u;
-        }
-      }
-      uint base = 1u + g * 10u;
-      group_table.values[base + 0u] = expert;
-      group_table.values[base + 1u] = cnt;
-      group_table.values[base + 2u] = g_lhs[0];
-      group_table.values[base + 3u] = g_lhs[1];
-      group_table.values[base + 4u] = g_lhs[2];
-      group_table.values[base + 5u] = g_lhs[3];
-      group_table.values[base + 6u] = g_out[0];
-      group_table.values[base + 7u] = g_out[1];
-      group_table.values[base + 8u] = g_out[2];
-      group_table.values[base + 9u] = g_out[3];
-      g += 1u;
     }
-    group_table.values[0] = g;
+    is_head = ((occ & 3u) == 0u) ? 1u : 0u;
+  }
+
+  uint sg = tid >> 5u;
+  uint lane = tid & 31u;
+  uint sg_excl = subgroupExclusiveAdd(is_head);
+  if (lane == 31u) {
+    s_sg_sum[sg] = sg_excl + is_head;
+  }
+  barrier();
+
+  uint sg_base = 0u;
+  if (sg >= 1u) sg_base += s_sg_sum[0];
+  if (sg >= 2u) sg_base += s_sg_sum[1];
+  if (sg >= 3u) sg_base += s_sg_sum[2];
+  uint g = sg_base + sg_excl;
+
+  if (tid == 0u) {
+    group_table.values[0] =
+        s_sg_sum[0] + s_sg_sum[1] + s_sg_sum[2] + s_sg_sum[3];
+  }
+
+  if (is_head != 0u) {
+    uint l0 = s_lhs[tid];
+    uint g_lhs0 = l0;
+    uint g_lhs1 = l0;
+    uint g_lhs2 = l0;
+    uint g_lhs3 = l0;
+    uint g_out0 = tid;
+    uint g_out1 = tid;
+    uint g_out2 = tid;
+    uint g_out3 = tid;
+    uint cnt = 1u;
+    for (uint j = tid + 1u; j < m && cnt < 4u; ++j) {
+      if (s_rhs[j] == e) {
+        uint lj = s_lhs[j];
+        if (cnt == 1u) {
+          g_lhs1 = lj;
+          g_out1 = j;
+        } else if (cnt == 2u) {
+          g_lhs2 = lj;
+          g_out2 = j;
+        } else {
+          g_lhs3 = lj;
+          g_out3 = j;
+        }
+        cnt += 1u;
+      }
+    }
+    uint base = 1u + g * 10u;
+    group_table.values[base + 0u] = e;
+    group_table.values[base + 1u] = cnt;
+    group_table.values[base + 2u] = g_lhs0;
+    group_table.values[base + 3u] = g_lhs1;
+    group_table.values[base + 4u] = g_lhs2;
+    group_table.values[base + 5u] = g_lhs3;
+    group_table.values[base + 6u] = g_out0;
+    group_table.values[base + 7u] = g_out1;
+    group_table.values[base + 8u] = g_out2;
+    group_table.values[base + 9u] = g_out3;
   }
 }
