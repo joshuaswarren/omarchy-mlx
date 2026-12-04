@@ -72,3 +72,23 @@ commit 9c8f6d635cb (#1297) adds `encoder_thread_exiting()` +
 `EncoderExitSentinel` so the thread-local encoder destructor skips the
 teardown synchronize. No new code needed for item (b); the daemon-worker
 workaround in overlap_bench.py remains valid for wheels older than #1297.
+
+## Binary provenance (AGENTS.md measurement rule)
+
+Every number above carries the identity of the binary that produced it,
+verified with `scripts/mlx_provenance.py --expect-wheel` inside the
+measuring venv (`/tmp/sme-tu/venv-sme2` on M6, 2026-12-04):
+
+- **SME2 wheel** (SME2 rows): `mlx_omarchy-0.32.4.dev202612030205+4e34b79-cp314-cp314-linux_aarch64.whl`,
+  wheel sha256 `d08c95105a2d1e04a51185e872c07ea3a786c3353a854413913d2b7f9a9e02c5`,
+  built on M6 from the patched `.work/mlx` tree of this PR family.
+  Loaded `mlx/lib/libmlx.so` sha256 `299506d084776bb6db78db034b3e862a7e42de45de96f958bf106521885143d5`
+  matches the installed wheel RECORD; `mlx.core` extension matches;
+  `mx.__version__ == dist_version` (`version_match: true`).
+- **SME2-linkage evidence**: the loaded libmlx.so contains 55 `luti`
+  strings (the LUTv2 path is compiled in), and the standalone `test_qmm`
+  driver linked against the same tree reproduces the 8.8 ms GEMV / 72.5
+  GFLOP/s MOPA numbers outside Python - a stale NEON-only wheel cannot
+  produce either.
+- **NEON baseline rows**: stock wheel `0.32.4.dev202611262041+57672019b`
+  from the release stream, measured on the same host the same day.
