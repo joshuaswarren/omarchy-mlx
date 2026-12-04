@@ -759,6 +759,17 @@ struct NormNormPair {
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
 
+// The RMSNorm -> RoPE fold never gives the norm (or the view between it
+// and the rope) a buffer, so eval leaves those nodes evaluated without
+// data. That is only safe when nothing outside this eval can read them:
+// the references to each must be exactly the tape entry plus one per
+// consumer input edge. A caller that still holds the normed tensor (and
+// ropes it again in a later eval) adds a handle, and folding it would
+// hand that later eval a buffer-less input.
+static bool rope_norm_fold_node_private(const array& a, size_t consumer_edges) {
+  return a.desc_use_count() == static_cast<long>(consumer_edges) + 1;
+}
+
 // A planned RMSNorm -> RoPE fold: the norm's only consumer is a plain
 // two-input RoPE, reached directly or through one view op. Pending
 // until the rope evaluates, then done (one FastRopeNorm dispatch read
@@ -2818,6 +2829,11 @@ bool instantiate_fold_plan(
     const array& rope = tape[ft.rope_idx];
     const array& x = ft.x.resolve(tape);
     const array& w = ft.w.resolve(tape);
+    if (!rope_norm_fold_node_private(n, 1) ||
+        (ft.view_idx >= 0 &&
+         !rope_norm_fold_node_private(tape[ft.view_idx], 1))) {
+      return false;
+    }
     std::optional<array> view_opt;
     std::shared_ptr<Primitive> view_prim;
     if (ft.view_idx >= 0) {
@@ -4736,7 +4752,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       if (norm_p == nullptr || !is_op(norm_p, typeid(fast::RMSNorm)) ||
           norm_p->inputs().size() != 2 || uses[norm_p->id()] != 1 ||
-          uses[in.id()] != 1 || claimed.count(norm_p->id()) ||
+          uses[in.id()] != 1 || !rope_norm_fold_node_private(*norm_p, 1) ||
+          (view_p != nullptr && !rope_norm_fold_node_private(in, 1)) ||
+          claimed.count(norm_p->id()) ||
           claimed.count(in.id()) || claimed.count(node.id()) ||
           in.dtype() != bfloat16) {
         if (trace && fold_trace < 4) {
