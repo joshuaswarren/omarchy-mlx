@@ -1,0 +1,30 @@
+# Qwen3-8B-4bit prefill, exact prompt lengths, one process per run, arm order A B B A
+# A: MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL=0 behaviour (main), B: this change (tail twins on)
+## arm A
+T=1024 rep0 n=1024 prompt_tps=401.8
+T=1024 rep1 n=1024 prompt_tps=411.3
+T=2048 rep0 n=2048 prompt_tps=406.1
+T=2048 rep1 n=2048 prompt_tps=405.7
+T=4096 rep0 n=4096 prompt_tps=370.7
+T=4096 rep1 n=4096 prompt_tps=372.1
+## arm B
+T=1024 rep0 n=1024 prompt_tps=424.0
+T=1024 rep1 n=1024 prompt_tps=433.9
+T=2048 rep0 n=2048 prompt_tps=441.6
+T=2048 rep1 n=2048 prompt_tps=441.2
+T=4096 rep0 n=4096 prompt_tps=409.1
+T=4096 rep1 n=4096 prompt_tps=409.7
+## arm B
+T=1024 rep0 n=1024 prompt_tps=422.0
+T=1024 rep1 n=1024 prompt_tps=434.3
+T=2048 rep0 n=2048 prompt_tps=441.5
+T=2048 rep1 n=2048 prompt_tps=442.3
+T=4096 rep0 n=4096 prompt_tps=409.1
+T=4096 rep1 n=4096 prompt_tps=410.1
+## arm A
+T=1024 rep0 n=1024 prompt_tps=402.5
+T=1024 rep1 n=1024 prompt_tps=412.1
+T=2048 rep0 n=2048 prompt_tps=406.4
+T=2048 rep1 n=2048 prompt_tps=405.2
+T=4096 rep0 n=4096 prompt_tps=370.8
+T=4096 rep1 n=4096 prompt_tps=373.0

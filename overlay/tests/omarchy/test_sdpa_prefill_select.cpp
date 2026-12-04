@@ -42,10 +42,10 @@ int main() {
       sdpa_causal_flash_tail_default("0", "Apple M2 Max (G14C B1)", 511u)) {
     return 5;
   }
-  // Unset defaults the tail twins on only for the measured parts
-  // (G13C, G14C) and only for ragged k_len <= 1024 (BEY-06: +4.2% ctx
-  // 512 on G14C but -2.8% at 2048 / -3.0% on G13C). Every other part
-  // keeps the aligned-only gate.
+  // Unset defaults the tail twins on for the measured parts: G13C and
+  // G14C only for ragged k_len <= 1024 (BEY-06: +4.2% ctx 512 on G14C
+  // but -2.8% at 2048 / -3.0% on G13C), G16S at any k_len. Every other
+  // part keeps the aligned-only gate.
   if (!sdpa_causal_flash_tail_default(nullptr, "Apple M1 Max (G13C C0)", 511u) ||
       !sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 511u) ||
       !sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 1024u) ||
@@ -54,10 +54,16 @@ int main() {
       sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 2047u) ||
       sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 4095u) ||
       sdpa_causal_flash_tail_default(nullptr, "Apple M1 (G13G B1)", 511u) ||
-      sdpa_causal_flash_tail_default(nullptr, "Apple M4 Pro (G16S B1)", 511u) ||
       sdpa_causal_flash_tail_default(nullptr, nullptr, 511u) ||
       sdpa_causal_flash_tail_default(nullptr, "NVIDIA", 511u)) {
     return 6;
+  }
+  if (!sdpa_causal_flash_tail_default(nullptr, "Apple M4 Pro (G16S B1)", 511u) ||
+      !sdpa_causal_flash_tail_default(nullptr, "Apple M4 Pro (G16S B1)", 1023u) ||
+      !sdpa_causal_flash_tail_default(nullptr, "Apple M4 Pro (G16S B1)", 2047u) ||
+      !sdpa_causal_flash_tail_default(nullptr, "Apple M4 Pro (G16S B1)", 4095u) ||
+      sdpa_causal_flash_tail_default("0", "Apple M4 Pro (G16S B1)", 1023u)) {
+    return 12;
   }
   // An empty env value behaves like any non-"1" set value: off.
   if (sdpa_causal_flash_tail_default("", "Apple M2 Max (G14C B1)", 511u)) {

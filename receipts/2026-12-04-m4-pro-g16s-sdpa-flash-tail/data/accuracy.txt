@@ -1,0 +1,6 @@
+# Teacher-forced NLL, Qwen3-8B-4bit, 4096 tokens of this repository's README.md + docs/kernel-flags.md,
+# prefilled through the model in 1023-token chunks (k_len 1023, 2046, 3069, 4092: all ragged), greedy top-1 kept.
+main (composed route for ragged k_len)   NLL mean 2.29726 ppl 9.9469
+this change (TAIL_K=1 flash twins)       NLL mean 2.29701 ppl 9.9444
+top-1 agreement this change vs main      98.46 %
+reference spread: main in 1023-token chunks vs main in 2048-token chunks (aligned, flash in both): top-1 agreement 98.66 %
