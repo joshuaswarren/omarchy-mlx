@@ -7,20 +7,25 @@
 //   down_w: (R, 2*D) bf16    (binding 2, 4-elem aligned aux_offset)
 //   out:    (N, R)   bf16    (binding 3, output_offset)
 //
-// Compiled twice:
-//   -DBATCH_MODE=0: N == 1, D <= 3072, register-caches <= 3 vec4s of h & msg per
-//                   thread (single DRAM pass over h & msg), 96 B shmem, 2 barriers.
-//   -DBATCH_MODE=1: 2 <= N <= 4, any D % 4 == 0, streams down_w ONCE across all
-//                   N tokens with 16-byte vec4 h/msg loads and 8-byte uvec2
-//                   down_w loads, 384 B shmem (vs 8256 B), 2 barriers total.
+// Compiled for:
+//   -DBATCH_MODE=0 (-DROWS_PER_WG=1|2): N == 1, D <= 3072, register-caches
+//                   <= 3 vec4s of h & msg per thread (single DRAM pass over
+//                   h & msg), 96 B (R1) / 128 B (R2) shmem, 2 barriers.
+//   -DBATCH_MODE=1 (-DROWS_PER_WG=1|2): 2 <= N <= 4, any D % 4 == 0, streams
+//                   down_w ONCE across all N tokens with 16-byte vec4 h/msg
+//                   loads and 8-byte uvec2 down_w loads, 384 B (R1) / 512 B (R2)
+//                   shmem (vs 8256 B), 2 barriers total.
+//   ROWS_PER_WG=2 computes 2 output rows per WG (grid = ceil(R / 2)), halving
+//   h/msg loads, RMS-norm reductions, and bf16_round_vec4 ALU while keeping
+//   0-ULP bit-identity with ROWS_PER_WG=1.
 //
 // Preconditions (enforced by host dispatch):
 //   D > 0, D % 4 == 0, (lhs_offset | rhs_offset | aux_offset | h_stride | m_stride) % 4 == 0,
 //   BATCH_MODE==0: N == 1 && D <= 3072; BATCH_MODE==1: 2 <= N <= 4.
 //   subgroup_size == 32 (or pinned 32 at wg >= 256) with
-//   VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, workgroup >= 256, smem >= 384 B.
+//   VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, workgroup >= 256, smem >= 384 B (R1) / 512 B (R2).
 //
-// Grid = (R, 1, 1), local_size_x = 256 (8 subgroups of 32 lanes).
+// Grid = (R, 1, 1) for R1 or (ceil(R / 2), 1, 1) for R2, local_size_x = 256 (8 subgroups of 32 lanes).
 
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
@@ -30,6 +35,9 @@
 
 #ifndef BATCH_MODE
 #define BATCH_MODE 0
+#endif
+#ifndef ROWS_PER_WG
+#define ROWS_PER_WG 1
 #endif
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -76,10 +84,18 @@ layout(push_constant) uniform Params {
 
 #if BATCH_MODE == 0
 shared float s_red[2][8];
+#if ROWS_PER_WG == 2
+shared float s_out[2][8];
+#else
 shared float s_out[8];
+#endif
 #else
 shared float s_red[8][8];
+#if ROWS_PER_WG == 2
+shared float s_out[8][8];
+#else
 shared float s_out[4][8];
+#endif
 #endif
 
 vec4 unpack_bf16_vec4(uvec2 p) {
@@ -122,7 +138,11 @@ float sum8_row(float a0, float a1, float a2, float a3,
 }
 
 void main() {
+#if ROWS_PER_WG == 2
+  uint r = gl_WorkGroupID.x * 2u;
+#else
   uint r = gl_WorkGroupID.x;
+#endif
   uint tid = gl_LocalInvocationID.x;
   uint sg = tid >> 5u;
   uint lane = tid & 31u;
@@ -136,6 +156,11 @@ void main() {
   uint D4 = D >> 2u;
   uint wh4_base = (params.aux_offset >> 2u) + r * (2u * D4);
   uint wm4_base = wh4_base + D4;
+#if ROWS_PER_WG == 2
+  bool has_r1 = (r + 1u) < R;
+  uint wh4_base1 = wh4_base + 2u * D4;
+  uint wm4_base1 = wh4_base1 + D4;
+#endif
   float fD = float(D);
 
 #if BATCH_MODE == 0
@@ -179,26 +204,75 @@ void main() {
   float inv_m = inversesqrt(tot_m / fD + params.alpha);
 
   float acc = 0.0;
+#if ROWS_PER_WG == 2
+  float acc1_r = 0.0;
+#endif
   if (a0) {
+    vec4 rh = bf16_round_vec4(hv0 * inv_h);
+    vec4 rm = bf16_round_vec4(mv0 * inv_m);
     vec4 wh = unpack_bf16_vec4(w_data.values[wh4_base + i0]);
     vec4 wm = unpack_bf16_vec4(w_data.values[wm4_base + i0]);
-    acc += dot(bf16_round_vec4(hv0 * inv_h), wh) +
-           dot(bf16_round_vec4(mv0 * inv_m), wm);
+    acc += dot(rh, wh) + dot(rm, wm);
+#if ROWS_PER_WG == 2
+    if (has_r1) {
+      vec4 wh1 = unpack_bf16_vec4(w_data.values[wh4_base1 + i0]);
+      vec4 wm1 = unpack_bf16_vec4(w_data.values[wm4_base1 + i0]);
+      acc1_r += dot(rh, wh1) + dot(rm, wm1);
+    }
+#endif
   }
   if (a1) {
+    vec4 rh = bf16_round_vec4(hv1 * inv_h);
+    vec4 rm = bf16_round_vec4(mv1 * inv_m);
     vec4 wh = unpack_bf16_vec4(w_data.values[wh4_base + i1]);
     vec4 wm = unpack_bf16_vec4(w_data.values[wm4_base + i1]);
-    acc += dot(bf16_round_vec4(hv1 * inv_h), wh) +
-           dot(bf16_round_vec4(mv1 * inv_m), wm);
+    acc += dot(rh, wh) + dot(rm, wm);
+#if ROWS_PER_WG == 2
+    if (has_r1) {
+      vec4 wh1 = unpack_bf16_vec4(w_data.values[wh4_base1 + i1]);
+      vec4 wm1 = unpack_bf16_vec4(w_data.values[wm4_base1 + i1]);
+      acc1_r += dot(rh, wh1) + dot(rm, wm1);
+    }
+#endif
   }
   if (a2) {
+    vec4 rh = bf16_round_vec4(hv2 * inv_h);
+    vec4 rm = bf16_round_vec4(mv2 * inv_m);
     vec4 wh = unpack_bf16_vec4(w_data.values[wh4_base + i2]);
     vec4 wm = unpack_bf16_vec4(w_data.values[wm4_base + i2]);
-    acc += dot(bf16_round_vec4(hv2 * inv_h), wh) +
-           dot(bf16_round_vec4(mv2 * inv_m), wm);
+    acc += dot(rh, wh) + dot(rm, wm);
+#if ROWS_PER_WG == 2
+    if (has_r1) {
+      vec4 wh1 = unpack_bf16_vec4(w_data.values[wh4_base1 + i2]);
+      vec4 wm1 = unpack_bf16_vec4(w_data.values[wm4_base1 + i2]);
+      acc1_r += dot(rh, wh1) + dot(rm, wm1);
+    }
+#endif
   }
 
   float sg_a = subgroupAdd(acc);
+#if ROWS_PER_WG == 2
+  float sg_a1 = subgroupAdd(acc1_r);
+  if (lane == 0u) {
+    s_out[0][sg] = sg_a;
+    if (has_r1) {
+      s_out[1][sg] = sg_a1;
+    }
+  }
+  barrier();
+
+  if (tid == 0u) {
+    float tot = sum8_row(
+        s_out[0][0], s_out[0][1], s_out[0][2], s_out[0][3],
+        s_out[0][4], s_out[0][5], s_out[0][6], s_out[0][7]);
+    out_data.values[params.output_offset + r] = bf16_store(tot);
+  } else if (tid == 1u && has_r1) {
+    float tot1 = sum8_row(
+        s_out[1][0], s_out[1][1], s_out[1][2], s_out[1][3],
+        s_out[1][4], s_out[1][5], s_out[1][6], s_out[1][7]);
+    out_data.values[params.output_offset + r + 1u] = bf16_store(tot1);
+  }
+#else
   if (lane == 0u) {
     s_out[sg] = sg_a;
   }
@@ -210,6 +284,7 @@ void main() {
         s_out[4], s_out[5], s_out[6], s_out[7]);
     out_data.values[params.output_offset + r] = bf16_store(tot);
   }
+#endif
 #else
   if (N > 4u) {
     return;
@@ -319,29 +394,59 @@ void main() {
   float acc1 = 0.0;
   float acc2 = 0.0;
   float acc3 = 0.0;
+#if ROWS_PER_WG == 2
+  float acc0_r1 = 0.0;
+  float acc1_r1 = 0.0;
+  float acc2_r1 = 0.0;
+  float acc3_r1 = 0.0;
+#endif
 
   for (uint d4 = tid; d4 < D4; d4 += 256u) {
     vec4 wh = unpack_bf16_vec4(w_data.values[wh4_base + d4]);
     vec4 wm = unpack_bf16_vec4(w_data.values[wm4_base + d4]);
+#if ROWS_PER_WG == 2
+    vec4 wh1 = has_r1 ? unpack_bf16_vec4(w_data.values[wh4_base1 + d4]) : vec4(0.0);
+    vec4 wm1 = has_r1 ? unpack_bf16_vec4(w_data.values[wm4_base1 + d4]) : vec4(0.0);
+#endif
 
     vec4 hv0 = bf16_round_vec4(h_data.values[hb0 + d4] * ih0);
     vec4 mv0 = bf16_round_vec4(msg_data.values[mb0 + d4] * im0);
     acc0 += dot(hv0, wh) + dot(mv0, wm);
+#if ROWS_PER_WG == 2
+    if (has_r1) {
+      acc0_r1 += dot(hv0, wh1) + dot(mv0, wm1);
+    }
+#endif
 
     if (N >= 2u) {
       vec4 hv1 = bf16_round_vec4(h_data.values[hb1 + d4] * ih1);
       vec4 mv1 = bf16_round_vec4(msg_data.values[mb1 + d4] * im1);
       acc1 += dot(hv1, wh) + dot(mv1, wm);
+#if ROWS_PER_WG == 2
+      if (has_r1) {
+        acc1_r1 += dot(hv1, wh1) + dot(mv1, wm1);
+      }
+#endif
     }
     if (N >= 3u) {
       vec4 hv2 = bf16_round_vec4(h_data.values[hb2 + d4] * ih2);
       vec4 mv2 = bf16_round_vec4(msg_data.values[mb2 + d4] * im2);
       acc2 += dot(hv2, wh) + dot(mv2, wm);
+#if ROWS_PER_WG == 2
+      if (has_r1) {
+        acc2_r1 += dot(hv2, wh1) + dot(mv2, wm1);
+      }
+#endif
     }
     if (N >= 4u) {
       vec4 hv3 = bf16_round_vec4(h_data.values[hb3 + d4] * ih3);
       vec4 mv3 = bf16_round_vec4(msg_data.values[mb3 + d4] * im3);
       acc3 += dot(hv3, wh) + dot(mv3, wm);
+#if ROWS_PER_WG == 2
+      if (has_r1) {
+        acc3_r1 += dot(hv3, wh1) + dot(mv3, wm1);
+      }
+#endif
     }
   }
 
@@ -349,11 +454,25 @@ void main() {
   float g_a1 = (N >= 2u) ? subgroupAdd(acc1) : 0.0;
   float g_a2 = (N >= 3u) ? subgroupAdd(acc2) : 0.0;
   float g_a3 = (N >= 4u) ? subgroupAdd(acc3) : 0.0;
+#if ROWS_PER_WG == 2
+  float g_a0_r1 = has_r1 ? subgroupAdd(acc0_r1) : 0.0;
+  float g_a1_r1 = (has_r1 && N >= 2u) ? subgroupAdd(acc1_r1) : 0.0;
+  float g_a2_r1 = (has_r1 && N >= 3u) ? subgroupAdd(acc2_r1) : 0.0;
+  float g_a3_r1 = (has_r1 && N >= 4u) ? subgroupAdd(acc3_r1) : 0.0;
+#endif
   if (lane == 0u) {
     s_out[0][sg] = g_a0;
     if (N >= 2u) s_out[1][sg] = g_a1;
     if (N >= 3u) s_out[2][sg] = g_a2;
     if (N >= 4u) s_out[3][sg] = g_a3;
+#if ROWS_PER_WG == 2
+    if (has_r1) {
+      s_out[4][sg] = g_a0_r1;
+      if (N >= 2u) s_out[5][sg] = g_a1_r1;
+      if (N >= 3u) s_out[6][sg] = g_a2_r1;
+      if (N >= 4u) s_out[7][sg] = g_a3_r1;
+    }
+#endif
   }
   barrier();
 
@@ -363,5 +482,14 @@ void main() {
         s_out[tid][4], s_out[tid][5], s_out[tid][6], s_out[tid][7]);
     out_data.values[params.output_offset + tid * R + r] = bf16_store(tot);
   }
+#if ROWS_PER_WG == 2
+  else if (has_r1 && tid >= N && tid < 2u * N) {
+    uint t = tid - N;
+    float tot1 = sum8_row(
+        s_out[4u + t][0], s_out[4u + t][1], s_out[4u + t][2], s_out[4u + t][3],
+        s_out[4u + t][4], s_out[4u + t][5], s_out[4u + t][6], s_out[4u + t][7]);
+    out_data.values[params.output_offset + t * R + r + 1u] = bf16_store(tot1);
+  }
+#endif
 #endif
 }

@@ -2012,6 +2012,12 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4Batch2W2S8BF16,
   QmmVecQ4Batch3W2S8BF16,
   QmmVecQ4Batch4W2InlineS8BF16,
+  // Wave 9I: 2-row/WG MessageGate pre-down vec4 sg32 and zero-shmem vec2 R=64
+  // MessageGate post sg32. Appended right before Count.
+  InklingMessageGatePreDownR2Vec4Sg32BF16,
+  InklingMessageGatePreDownBatch4R2Vec4Sg32BF16,
+  InklingMessageGatePostR64Vec2Sg32F32,
+  InklingMessageGatePostBatch4R64Vec2Sg32F32,
   Count,
 };
 

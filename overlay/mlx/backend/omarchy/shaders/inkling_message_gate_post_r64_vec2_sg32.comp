@@ -1,0 +1,162 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Zero-shmem, zero-barrier, 8-byte vec2 Inkling-2 MessageGate post for R == 64
+// (BATCH_MODE=0: N == 1; BATCH_MODE=1: 2 <= N <= 4).
+//
+// Each 32-lane subgroup handles 1 output row d (8 rows/WG, grid = ceil(D/8),
+// local_size_x = 256):
+//   - Each lane 0..31 loads 1 vec2 (2 f32s) of wf and wm (100% coalesced 256 B
+//     row in a single instruction) and 1 uint32 (2 bf16s) of states per token
+//     directly from L1 cache, covering all R=64 elements with zero shared
+//     memory, zero barriers, zero loops, and hardware subgroupAdd.
+//   - Eliminates the 8 KiB s_states[2048] shmem allocation, barrier, inner
+//     loop, and dead df4..7/dm4..7 registers of InklingMessageGatePostBatchSg32F32.
+//
+// Preconditions (enforced by host dispatch):
+//   R == 64, (lhs_offset | rhs_offset | aux_offset) % 2 == 0,
+//   BATCH_MODE==0: N == 1; BATCH_MODE==1: 2 <= N <= 4.
+//   subgroup_size == 32 (or pinned 32 at wg >= 256) with
+//   VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, workgroup >= 256.
+//
+// Grid = (ceil(D / 8), 1, 1), local_size_x = 256.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef BATCH_MODE
+#define BATCH_MODE 0
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer StatesBuf {
+  uint values[];
+} states_data;
+
+layout(set = 0, binding = 1, std430) readonly buffer WForgetBuf {
+  vec2 values[];
+} wf_data;
+
+layout(set = 0, binding = 2, std430) readonly buffer WMsgBuf {
+  vec2 values[];
+} wm_data;
+
+layout(set = 0, binding = 3, std430) readonly buffer HBuf {
+  float values[];
+} h_data;
+
+layout(set = 0, binding = 4, std430) readonly buffer MsgBuf {
+  float values[];
+} msg_data;
+
+layout(set = 0, binding = 5, std430) writeonly buffer OutBuf {
+  float values[];
+} out_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // states bf16 element offset (divisible by 2)
+  uint rhs_offset;   // wf f32 element offset (divisible by 2)
+  uint output_offset;// out f32 element offset
+  uint aux_size;
+  uint aux_offset;   // wm f32 element offset (divisible by 2)
+  uint matrix_m;     // D
+  uint matrix_n;
+  uint matrix_k;     // R == 64
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];     // [h_offset, msg_offset, 0, 0]
+  uint in_strides[4];// [h_stride, msg_stride, 0, 0]
+  uint out_strides[4];
+} params;
+
+vec2 unpack_bf16_vec2(uint p) {
+  return vec2(
+      uintBitsToFloat((p & 0xffffu) << 16u),
+      uintBitsToFloat(p & 0xffff0000u));
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = tid >> 5u;
+  uint lane = tid & 31u;
+
+  uint D = params.matrix_m;
+  uint N = params.count;
+  uint d = gl_WorkGroupID.x * 8u + sg;
+  if (d >= D) {
+    return;
+  }
+
+  uint st2_base = (params.lhs_offset >> 1u) + lane;
+  uint wf2_idx = (params.rhs_offset >> 1u) + d * 32u + lane;
+  uint wm2_idx = (params.aux_offset >> 1u) + d * 32u + lane;
+
+  vec2 wf_v = wf_data.values[wf2_idx];
+  vec2 wm_v = wm_data.values[wm2_idx];
+
+#if BATCH_MODE == 0
+  vec2 sv0 = unpack_bf16_vec2(states_data.values[st2_base]);
+  float df0 = subgroupAdd(fma(sv0.x, wf_v.x, sv0.y * wf_v.y));
+  float dm0 = subgroupAdd(fma(sv0.x, wm_v.x, sv0.y * wm_v.y));
+  if (lane == 0u) {
+    out_data.values[params.output_offset + d] =
+        (1.0 - tanh(df0)) * h_data.values[params.shape[0] + d] +
+        tanh(dm0) * msg_data.values[params.shape[1] + d];
+  }
+#else
+  uint h_stride = params.in_strides[0] != 0u ? params.in_strides[0] : D;
+  uint m_stride = params.in_strides[1] != 0u ? params.in_strides[1] : D;
+
+  vec2 sv0 = unpack_bf16_vec2(states_data.values[st2_base]);
+  float df0 = subgroupAdd(fma(sv0.x, wf_v.x, sv0.y * wf_v.y));
+  float dm0 = subgroupAdd(fma(sv0.x, wm_v.x, sv0.y * wm_v.y));
+  if (lane == 0u) {
+    out_data.values[params.output_offset + d] =
+        (1.0 - tanh(df0)) * h_data.values[params.shape[0] + d] +
+        tanh(dm0) * msg_data.values[params.shape[1] + d];
+  }
+
+  if (N >= 2u) {
+    vec2 sv1 = unpack_bf16_vec2(states_data.values[st2_base + 32u]);
+    float df1 = subgroupAdd(fma(sv1.x, wf_v.x, sv1.y * wf_v.y));
+    float dm1 = subgroupAdd(fma(sv1.x, wm_v.x, sv1.y * wm_v.y));
+    if (lane == 0u) {
+      out_data.values[params.output_offset + D + d] =
+          (1.0 - tanh(df1)) * h_data.values[params.shape[0] + h_stride + d] +
+          tanh(dm1) * msg_data.values[params.shape[1] + m_stride + d];
+    }
+  }
+
+  if (N >= 3u) {
+    vec2 sv2 = unpack_bf16_vec2(states_data.values[st2_base + 64u]);
+    float df2 = subgroupAdd(fma(sv2.x, wf_v.x, sv2.y * wf_v.y));
+    float dm2 = subgroupAdd(fma(sv2.x, wm_v.x, sv2.y * wm_v.y));
+    if (lane == 0u) {
+      out_data.values[params.output_offset + 2u * D + d] =
+          (1.0 - tanh(df2)) * h_data.values[params.shape[0] + 2u * h_stride + d] +
+          tanh(dm2) * msg_data.values[params.shape[1] + 2u * m_stride + d];
+    }
+  }
+
+  if (N >= 4u) {
+    vec2 sv3 = unpack_bf16_vec2(states_data.values[st2_base + 96u]);
+    float df3 = subgroupAdd(fma(sv3.x, wf_v.x, sv3.y * wf_v.y));
+    float dm3 = subgroupAdd(fma(sv3.x, wm_v.x, sv3.y * wm_v.y));
+    if (lane == 0u) {
+      out_data.values[params.output_offset + 3u * D + d] =
+          (1.0 - tanh(df3)) * h_data.values[params.shape[0] + 3u * h_stride + d] +
+          tanh(dm3) * msg_data.values[params.shape[1] + 3u * m_stride + d];
+    }
+  }
+#endif
+}

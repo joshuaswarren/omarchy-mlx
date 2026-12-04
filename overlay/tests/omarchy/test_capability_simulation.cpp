@@ -2842,7 +2842,12 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
       omarchy::ComputeKernel::InklingMessageGatePreDownVec4Sg32BF16);
   const int64_t batch4_vec4_id = static_cast<int64_t>(
       omarchy::ComputeKernel::InklingMessageGatePreDownBatch4Vec4Sg32BF16);
+  const int64_t vec4_r2_id = static_cast<int64_t>(
+      omarchy::ComputeKernel::InklingMessageGatePreDownR2Vec4Sg32BF16);
+  const int64_t batch4_vec4_r2_id = static_cast<int64_t>(
+      omarchy::ComputeKernel::InklingMessageGatePreDownBatch4R2Vec4Sg32BF16);
   constexpr uint32_t kMgPreDownVec4SharedBytes = 384u;
+  constexpr uint32_t kMgPreDownVec4R2SharedBytes = 512u;
   const bool vec4_claimed =
       (c.subgroup_size == 32u || c.subgroup_size_32_admitted_max_wg >= 256u) &&
       (c.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
@@ -2856,7 +2861,14 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
       h_caps.max_compute_work_group_invocations >= 256u &&
       h_caps.max_compute_work_group_size[0] >= 256u &&
       h_caps.max_compute_shared_memory_size >= kMgPreDownVec4SharedBytes;
+  const bool vec4_r2_claimed =
+      vec4_claimed &&
+      c.max_compute_shared_memory_size >= kMgPreDownVec4R2SharedBytes;
+  const bool vec4_r2_backed =
+      vec4_backed &&
+      h_caps.max_compute_shared_memory_size >= kMgPreDownVec4R2SharedBytes;
   const bool vec4_picks = vec4_claimed && !fast_part;
+  const bool vec4_r2_picks = vec4_r2_claimed && !fast_part;
 
   auto run = [&](const char* sel,
                  const array& h,
@@ -2945,26 +2957,31 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
     REQUIRE(error.find(kname) != std::string::npos);
   };
 
-  // Wave 9E: N=2 uses batch4_vec4 when sg32+ARITHMETIC+wg>=256+smem>=384 on
-  // non-fast parts (or explicit "batch4_vec4"), falling back to legacy batch
-  // when unbacked/unclaimed or when MLX_OMARCHY_INKLING_MG_PREDOWN_VEC4=0.
+  // Wave 9E/9I: N=2 uses batch4_vec4_r2 (when R>=2 and smem>=512) or
+  // batch4_vec4 on non-fast parts, falling back to legacy batch when unbacked
+  // or disabled.
   array h2 = random::normal(Shape{2, 2304}, float32, std::nullopt, stream);
   array m2 = random::normal(Shape{2, 2304}, float32, std::nullopt, stream);
   eval({h2, m2});
   omarchy::get_command_encoder(stream).synchronize();
-  if (vec4_picks && !vec4_backed) {
+  if (vec4_r2_picks && !vec4_r2_backed) {
+    check_vec4_refusal(
+        nullptr, "InklingMessageGatePreDownBatch4R2Vec4Sg32BF16", h2, m2, w);
+  } else if (!vec4_r2_picks && vec4_picks && !vec4_backed) {
     check_vec4_refusal(
         nullptr, "InklingMessageGatePreDownBatch4Vec4Sg32BF16", h2, m2, w);
   } else {
     CHECK_EQ(
         run(nullptr, h2, m2, w),
-        vec4_picks
-            ? batch4_vec4_id
-            : (!fast_part
-                   ? batch_id
-                   : (pair_ok && fast_part
-                          ? pair_id
-                          : (token_ok && fast_part ? tok_id : row_id))));
+        vec4_r2_picks
+            ? batch4_vec4_r2_id
+            : (vec4_picks
+                   ? batch4_vec4_id
+                   : (!fast_part
+                          ? batch_id
+                          : (pair_ok && fast_part
+                                 ? pair_id
+                                 : (token_ok && fast_part ? tok_id : row_id)))));
   }
   if (vec4_claimed && !vec4_backed) {
     check_vec4_refusal(
@@ -2978,22 +2995,27 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
         run("batch4_vec4", h2, m2, w),
         vec4_claimed ? batch4_vec4_id : row_id);
   }
-  // N=1 uses vec4 when claimed on non-fast parts (or explicit "vec4").
+  // N=1 uses vec4_r2 (when R>=2 and smem>=512) or vec4 on non-fast parts.
   array h1 = random::normal(Shape{1, 2304}, float32, std::nullopt, stream);
   array m1 = random::normal(Shape{1, 2304}, float32, std::nullopt, stream);
   eval({h1, m1});
   omarchy::get_command_encoder(stream).synchronize();
-  if (vec4_picks && !vec4_backed) {
+  if (vec4_r2_picks && !vec4_r2_backed) {
+    check_vec4_refusal(
+        nullptr, "InklingMessageGatePreDownR2Vec4Sg32BF16", h1, m1, w);
+  } else if (!vec4_r2_picks && vec4_picks && !vec4_backed) {
     check_vec4_refusal(
         nullptr, "InklingMessageGatePreDownVec4Sg32BF16", h1, m1, w);
   } else {
     CHECK_EQ(
         run(nullptr, h1, m1, w),
-        vec4_picks
-            ? vec4_id
-            : (pair_ok && fast_part
-                   ? pair_id
-                   : (token_ok && fast_part ? tok_id : row_id)));
+        vec4_r2_picks
+            ? vec4_r2_id
+            : (vec4_picks
+                   ? vec4_id
+                   : (pair_ok && fast_part
+                          ? pair_id
+                          : (token_ok && fast_part ? tok_id : row_id))));
   }
   if (vec4_claimed && !vec4_backed) {
     check_vec4_refusal(
