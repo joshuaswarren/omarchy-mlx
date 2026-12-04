@@ -2026,6 +2026,16 @@ enum class ComputeKernel : uint16_t {
   IndexerScoreBF16,
   IndexerScoreF32,
   IndexerExpand,
+  // EXL3 SLC-aware prefill pipeline (shaders/exl3_slc_*.comp). Appended
+  // before Count so earlier ComputeKernel ids stay stable.
+  Exl3SlcPlan,
+  Exl3SlcCold2dCompact,
+  Exl3SlcGatherBatch,
+  Exl3SlcDeq,
+  Exl3SlcHotGemm,
+  Exl3SlcCold2d,
+  Exl3SlcColdDown,
+  Exl3SlcCombine,
   Count,
 };
 

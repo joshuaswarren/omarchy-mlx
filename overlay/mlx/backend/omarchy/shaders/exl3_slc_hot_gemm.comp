@@ -1,0 +1,259 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// EXL3 SLC-aware prefill, stage 4: the hot-expert batched GEMM — the port of
+// exl3_slc_gemm_m64 (gate / up+swiglu / down via the push-constant mode).
+//
+// Workgroup: 256 lanes = 8 subgroups = 2 row strips (sg>>2, 32 rows each) ×
+// 4 col strips (sg&3, 32 cols each); each subgroup owns a 32x32 output tile
+// built from 2x2 16x16 fp16 cooperative matrices with fp32 accumulators.
+// K runs in 8 slices of KSL (144 down / 288 gate-up) summed k-ascending in
+// 16-wide coopMatMulAdd steps; every subgroup runs the same staging loop
+// (A rows past rem load as zero) so all barriers stay uniform.
+//
+// Numerics: the epilogue (Hadamard, scales, bias, SwiGLU, rotate-in, bf16
+// rounding) mirrors the Metal ops in the same fp32 order. The GEMM's k
+// reduction groups as 16-wide hardware steps; the mpp K=128 op's internal
+// grouping is opaque, so the fp32 sum order can differ within a 128-chunk —
+// model-level equivalent, stated honestly rather than claimed bit-exact.
+// x_batch/w_batch are fp16 halves; rg_batch/down_bf are bf16; dx_batch fp16.
+// Covers K_FIX 2304/1152 (the GLM dims the upstream hardcodes).
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer XBatchBuf { uint16_t x_batch[]; };
+layout(set = 0, binding = 1, std430) readonly buffer WBatchBuf { uint16_t w_batch[]; };
+layout(set = 0, binding = 2, std430) readonly buffer MetaBuf   { uint meta[]; };
+layout(set = 0, binding = 3, std430) readonly buffer CountsBuf { uint counts[]; };
+layout(set = 0, binding = 4, std430) readonly buffer GeoffBuf  { uint g_eoff[]; };
+layout(set = 0, binding = 5, std430) readonly buffer DescBuf   { uint desc[]; };
+layout(set = 0, binding = 6, std430) readonly buffer DescDBuf  { uint desc_d[]; };
+layout(set = 0, binding = 7, std430) buffer RgBatchBuf  { uint16_t rg_batch[]; };
+layout(set = 0, binding = 8, std430) buffer DxBatchBuf  { uint16_t dx_batch[]; };
+layout(set = 0, binding = 9, std430) buffer DownBfBuf   { uint16_t down_bf[]; };
+layout(set = 0, binding = 11, std430) readonly buffer LutBufHot { uint16_t lut[]; };
+// the SwiGLU caps ride a tiny bound buffer (the push ABI has no float slots):
+// caps[0] = floatBitsToUint(gate_cap), caps[1] = floatBitsToUint(up_cap)
+layout(set = 0, binding = 10, std430) readonly buffer CapsBuf { uint caps[]; };
+
+layout(push_constant) uniform Params {
+  uint count; uint operation; uint lhs_size; uint rhs_size; uint reduce_size;
+  uint output_size; uint lhs_offset; uint rhs_offset; uint output_offset;
+  uint aux_size; uint aux_offset; uint matrix_m; uint matrix_n; uint matrix_k;
+} pc;
+
+const uint IND_GATH    = 0u;
+const uint IND_DEQ_GU  = 12u * 4u;
+const uint IND_DEQ_DN  = IND_DEQ_GU + 12u * 4u;
+const uint IND_GU      = IND_DEQ_DN + 12u * 4u;
+const uint IND_DN      = IND_GU + 12u * 4u;
+const uint IND_COLD_GU = IND_DN + 12u * 4u;
+const uint IND_COLD_SW = IND_COLD_GU + 4u;
+const uint IND_COLD_DN = IND_COLD_SW + 4u;
+const uint IND_COLD_BF = IND_COLD_DN + 4u;
+const uint B_EXPS      = IND_COLD_BF + 4u;
+const uint B_EOFF      = B_EXPS + 12u * 6u;
+const uint B_INFO      = B_EOFF + 12u * 6u;
+const uint B_WORK      = B_INFO + 12u * 4u;
+
+// marshaled TfExl3Expert slots (uints): trellis lo/hi, su lo/hi, sv lo/hi,
+// bias lo/hi, kstride lo/hi, nstride lo/hi, halves, codebook, su_signs,
+// sv_signs, has_bias, reserved
+const uint EXP_SV = 4u;
+const uint EXP_BIAS = 6u;
+const uint EXP_SV_SIGNS = 15u;
+const uint EXP_HAS_BIAS = 16u;
+
+const uint MAT = 16u;
+shared float tg_f32[64u * 128u];
+// per-subgroup staging: no cross-strip races, uniform barriers
+shared float16_t sA0[8u][MAT * MAT], sA1[8u][MAT * MAT];
+shared float16_t sB0[8u][MAT * MAT], sB1[8u][MAT * MAT];
+
+float f16(uint bits) { return unpackHalf2x16(bits & 0xFFFFu).x; }
+
+float scale_at(uint base, uint c, uint signs) {
+  // the marshaled su/sv/bias offsets address the bound LUT buffer
+  if (signs != 0u) return (((uint(lut[base + c / 16u]) >> (c % 16u)) & 1u) != 0u) ? -1.0 : 1.0;
+  return f16(uint(lut[base + c]));
+}
+
+uint bf16_rne(float f) {
+  uint bits = floatBitsToUint(f);
+  bits += 0x7FFFu + ((bits >> 16u) & 1u);
+  return (bits >> 16u) & 0xFFFFu;
+}
+
+// The 128-pt Hadamard: two component butterflies + five subgroup-xor stages.
+vec4 hadamard4(vec4 v, uint lane) {
+  v = vec4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+  v = vec4(v.x + v.z, v.y + v.w, v.x - v.z, v.y - v.w);
+  for (uint step = 1u; step <= 16u; step <<= 1) {
+    vec4 p = vec4(subgroupShuffleXor(v.x, step), subgroupShuffleXor(v.y, step),
+                      subgroupShuffleXor(v.z, step), subgroupShuffleXor(v.w, step));
+    v = ((lane & step) != 0u) ? (p - v) : (v + p);
+  }
+  return v;
+}
+
+float term_hoist(float v, float scale, float bias_val, uint has_bias) {
+  float o = (v * 0.08838834764831845) * scale;
+  if (has_bias != 0u) o += bias_val;
+  return o;
+}
+
+float epi_swiglu(float g, float u, float cap_g, float cap_u) {
+  const float sg = clamp(g, -cap_g, cap_g);
+  const float su = clamp(u, -cap_u, cap_u);
+  return sg * (su / (1.0 + exp(-su)));
+}
+
+void main() {
+  const uint t = gl_LocalInvocationID.x;
+  const uint sg = t / 32u;
+  const uint lane = t % 32u;
+  const uint tgx = gl_WorkGroupID.x;  // n-tile: n0 = tgx * 128
+  const uint tgy = gl_WorkGroupID.y;  // B_WORK row
+  const uint mode = pc.aux_size;
+  const bool is_dn = (mode == 2u);
+
+  if (tgy >= meta[B_INFO + pc.output_offset * 4u + 2u]) return;
+  const uint entry = meta[B_WORK + pc.output_offset * pc.matrix_m + tgy];
+  const uint bi = entry & 0xFFu;
+  const uint expert = (entry >> 8) & 0xFFu;
+  const uint g0 = (entry >> 16) * 64u;
+  const uint count = counts[expert];
+  if (g0 >= count) return;
+  const uint rem = min(64u, count - g0);
+  const uint boff = meta[B_EOFF + pc.output_offset * pc.aux_offset + bi];
+  const uint goff = g_eoff[expert];
+  const uint n0 = tgx * 128u;
+
+  const uint K_FIX = is_dn ? 1152u : 2304u;
+  const uint N_FIX = is_dn ? 2304u : 1152u;
+  const uint KSL = is_dn ? 144u : 288u;
+  const uint sg_m = sg >> 2u;
+  const uint sg_n = sg & 3u;
+  const uint my_m0 = sg_m * 32u;
+  const uint my_rem = (my_m0 < rem) ? min(32u, rem - my_m0) : 0u;
+  const uint w_nt = ((bi * (N_FIX / 128u)) + tgx) * 128u;  // the row base; the *K_FIX happens at the element index
+
+  // GEMM: all subgroups run the staging loop (A rows past rem load zero)
+  // so every barrier is uniform; the tail strips just accumulate zeros.
+  coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator> acc00 =
+      coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(float(0));
+  coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator> acc01 =
+      coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(float(0));
+  coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator> acc10 =
+      coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(float(0));
+  coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator> acc11 =
+      coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(float(0));
+  for (uint sl = 0u; sl < 8u; ++sl) {
+    const uint k0 = sl * KSL;
+    for (uint kk = 0u; kk < KSL; kk += MAT) {
+      const uint kg = k0 + kk;
+      for (uint i = lane; i < MAT * MAT; i += 32u) {
+        const uint m = i / MAT, kq = i % MAT;
+        const bool ok0 = (my_m0 + m) < rem;
+        const bool ok1 = (my_m0 + 16u + m) < rem;
+        sA0[sg][m * MAT + kq] = ok0 ? float16_t(f16(uint(x_batch[(boff + g0 + my_m0 + m) * K_FIX + kg + kq]))) : float16_t(0.0);
+        sA1[sg][m * MAT + kq] = ok1 ? float16_t(f16(uint(x_batch[(boff + g0 + my_m0 + 16u + m) * K_FIX + kg + kq]))) : float16_t(0.0);
+        sB0[sg][kq * MAT + m] = float16_t(f16(uint(w_batch[(w_nt + sg_n * 32u + m) * K_FIX + kg + kq])));
+        sB1[sg][kq * MAT + m] = float16_t(f16(uint(w_batch[(w_nt + sg_n * 32u + 16u + m) * K_FIX + kg + kq])));
+      }
+      barrier();
+      coopmat<float16_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> a0;
+      coopmat<float16_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> a1;
+      coopmat<float16_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> b0;
+      coopmat<float16_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> b1;
+      coopMatLoad(a0, sA0[sg], 0u, MAT, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(a1, sA1[sg], 0u, MAT, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(b0, sB0[sg], 0u, MAT, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(b1, sB1[sg], 0u, MAT, gl_CooperativeMatrixLayoutRowMajor);
+      acc00 = coopMatMulAdd(a0, b0, acc00);
+      acc01 = coopMatMulAdd(a0, b1, acc01);
+      acc10 = coopMatMulAdd(a1, b0, acc10);
+      acc11 = coopMatMulAdd(a1, b1, acc11);
+      coopMatStore(acc00, tg_f32, my_m0 * 128u + sg_n * 32u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatStore(acc01, tg_f32, my_m0 * 128u + sg_n * 32u + MAT, 128u, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatStore(acc10, tg_f32, (my_m0 + MAT) * 128u + sg_n * 32u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatStore(acc11, tg_f32, (my_m0 + MAT) * 128u + sg_n * 32u + MAT, 128u, gl_CooperativeMatrixLayoutRowMajor);
+      barrier();
+    }
+  }
+  barrier();
+
+  // Epilogue: scales/bias hoist for this tile's 128 columns.
+  const uint d = expert * pc.matrix_n;
+  const uint sv_base = desc[d + EXP_SV];
+  const uint signs = desc[d + EXP_SV_SIGNS];
+  const uint hb = desc[d + EXP_HAS_BIAS];
+  const uint bias_base = desc[d + EXP_BIAS];
+  vec4 sv_v = vec4(0.0), bias_v = vec4(0.0), sd_v = vec4(0.0);
+  for (uint j = 0u; j < 4u; ++j) {
+    const uint c = n0 + 4u * lane + j;
+    sv_v[j] = scale_at(sv_base, c, signs);
+    if (hb != 0u) bias_v[j] = f16(uint(lut[bias_base + c]));
+    if (mode == 1u) {
+      const uint dd = expert * pc.matrix_n;
+      sd_v[j] = scale_at(desc_d[dd + 2u], c, desc_d[dd + 14u]);  // su, su_signs
+    }
+  }
+  for (uint r = sg; r < rem; r += 8u) {
+    const uint fo = r * 128u + 4u * lane;
+    const vec4 v = hadamard4(vec4(tg_f32[fo + 0u], tg_f32[fo + 1u],
+                                      tg_f32[fo + 2u], tg_f32[fo + 3u]), lane);
+    if (mode == 1u) {
+      const uint bo = (boff + g0 + r) * N_FIX + n0 + 4u * lane;
+      float gate[4], term[4];
+      uint act[4];
+      gate[0] = uintBitsToFloat(uint(rg_batch[bo + 0u]) << 16);  // bf16 bits -> f32
+      gate[1] = uintBitsToFloat(uint(rg_batch[bo + 1u]) << 16);
+      gate[2] = uintBitsToFloat(uint(rg_batch[bo + 2u]) << 16);
+      gate[3] = uintBitsToFloat(uint(rg_batch[bo + 3u]) << 16);
+      for (uint j = 0u; j < 4u; ++j)
+        term[j] = (hb == 0u) ? (v[j] * 0.08838834764831845) * sv_v[j]
+                             : term_hoist(v[j], sv_v[j], bias_v[j], hb);
+      for (uint j = 0u; j < 4u; ++j)
+        act[j] = bf16_rne(epi_swiglu(gate[j], term[j], uintBitsToFloat(caps[0]), uintBitsToFloat(caps[1])));
+      vec4 rv;
+      rv[0] = uintBitsToFloat(act[0] << 16) * sd_v[0];
+      rv[1] = uintBitsToFloat(act[1] << 16) * sd_v[1];
+      rv[2] = uintBitsToFloat(act[2] << 16) * sd_v[2];
+      rv[3] = uintBitsToFloat(act[3] << 16) * sd_v[3];
+      rv = hadamard4(rv, lane);
+      dx_batch[bo + 0u] = uint16_t(packHalf2x16(vec2(rv[0] * 0.08838834764831845, 0.0)) & 0xFFFFu);
+      dx_batch[bo + 1u] = uint16_t(packHalf2x16(vec2(rv[1] * 0.08838834764831845, 0.0)) & 0xFFFFu);
+      dx_batch[bo + 2u] = uint16_t(packHalf2x16(vec2(rv[2] * 0.08838834764831845, 0.0)) & 0xFFFFu);
+      dx_batch[bo + 3u] = uint16_t(packHalf2x16(vec2(rv[3] * 0.08838834764831845, 0.0)) & 0xFFFFu);
+    } else {
+      uint o[4];
+      for (uint j = 0u; j < 4u; ++j) {
+        const float term = (hb == 0u) ? (v[j] * 0.08838834764831845) * sv_v[j]
+                                      : term_hoist(v[j], sv_v[j], bias_v[j], hb);
+        o[j] = bf16_rne(term);
+      }
+      if (mode == 0u) {
+        const uint bo = (boff + g0 + r) * N_FIX + n0 + 4u * lane;
+        rg_batch[bo + 0u] = uint16_t(o[0]);
+        rg_batch[bo + 1u] = uint16_t(o[1]);
+        rg_batch[bo + 2u] = uint16_t(o[2]);
+        rg_batch[bo + 3u] = uint16_t(o[3]);
+      } else {
+        const uint bo = (goff + g0 + r) * N_FIX + n0 + 4u * lane;
+        down_bf[bo + 0u] = uint16_t(o[0]);
+        down_bf[bo + 1u] = uint16_t(o[1]);
+        down_bf[bo + 2u] = uint16_t(o[2]);
+        down_bf[bo + 3u] = uint16_t(o[3]);
+      }
+    }
+  }
+}

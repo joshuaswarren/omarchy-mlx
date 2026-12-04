@@ -1,0 +1,191 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// EXL3 SLC-aware prefill, stage 1 of the port of ashhart/TensorFold#5791
+// (zig/kernels/metal/inkling2_exl3/experts_exl3_prefill_slc.metal,
+// tf_exl3_slc_plan_batches). Pure compute: counts in, plan meta out.
+//
+// Per launch (one 128-thread workgroup over E = min(experts, 128)):
+//   1. counting sort of the routed-expert token counts, descending,
+//      stable by expert id (bitonic network over threadgroup arrays);
+//   2. hot/cold classification at hot_thresh - hot experts (counts above
+//      the threshold, up to 12 batch-expert pairs x 6 experts each) are
+//      packed into at most 12 per-batch slots under the per-pair and
+//      per-work caps, cold experts (any count) pack into the overlapped
+//      cold work list;
+//   3. the plan meta: per-pair expert/offset tables, per-batch dispatch
+//      indices for the gather / dequant-gate-up / dequant-down /
+//      gate-up / down / cold gate-up / cold swiglu / cold down / cold
+//      bf16 stages, and the cold work list.
+//
+// Zero flags, exact: this stage moves and compares integers only.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer CountsBuf { uint counts[]; };
+layout(set = 0, binding = 1) readonly buffer GOffBuf  { uint g_eoff[]; };
+layout(set = 0, binding = 2) writeonly buffer MetaBuf { uint meta[]; };
+
+layout(push_constant) uniform Params {
+  uint count; uint operation; uint lhs_size; uint rhs_size; uint reduce_size;
+  uint output_size; uint lhs_offset; uint rhs_offset; uint output_offset;
+  uint aux_size; uint aux_offset; uint matrix_m; uint matrix_n; uint matrix_k;
+} pc;
+
+// Offsets inside meta, mirroring the Metal file's EXL3_SLC_IND_* chain.
+const uint IND_GATH    = 0u;
+const uint IND_DEQ_GU  = 12u * 4u;
+const uint IND_DEQ_DN  = IND_DEQ_GU + 12u * 4u;
+const uint IND_GU      = IND_DEQ_DN + 12u * 4u;
+const uint IND_DN      = IND_GU + 12u * 4u;
+const uint IND_COLD_GU = IND_DN + 12u * 4u;
+const uint IND_COLD_SW = IND_COLD_GU + 4u;
+const uint IND_COLD_DN = IND_COLD_SW + 4u;
+const uint IND_COLD_BF = IND_COLD_DN + 4u;
+const uint B_EXPS      = IND_COLD_BF + 4u;
+const uint B_EOFF      = B_EXPS + 12u * 6u;    // NB * MAX_B_EXP
+const uint B_INFO      = B_EOFF + 12u * 6u;    // NB * MAX_B_EXP
+const uint B_WORK      = B_INFO + 12u * 4u;
+const uint COLD_WORK   = B_WORK + 12u * 160u;  // NB * MAX_WORK
+
+shared uint key_cnt[128];
+shared uint key_id[128];
+shared uint exp_batch[128];
+shared uint exp_bi[128];
+shared uint exp_boff[128];
+shared uint exp_w0[128];
+shared uint sg_tot[8];
+
+void set_ind(uint base, uint x, uint y, uint z) {
+  meta[base] = x;
+  meta[base + 1u] = y;
+  meta[base + 2u] = z;
+}
+
+// WG-wide exclusive prefix over 4 subgroups plus the total, mirroring
+// the Metal file's exl3_slc_prefix128. sg_tot[0..3] is scratch.
+uint pref128(uint v, uint sg, uint lane, out uint total) {
+  const uint loc = subgroupExclusiveAdd(v);
+  const uint ssum = subgroupAdd(v);
+  if (lane == 0u) sg_tot[sg] = ssum;
+  barrier();
+  uint base = 0u;
+  for (uint s = 0u; s < sg; ++s) base += sg_tot[s];
+  total = sg_tot[0] + sg_tot[1] + sg_tot[2] + sg_tot[3];
+  barrier();
+  return base + loc;
+}
+
+void main() {
+  const uint t = gl_LocalInvocationID.x;
+  const uint sg = t / 32u;
+  const uint lane = t % 32u;
+  const uint E = min(pc.operation, 128u);
+
+  const uint my_c = (t < E) ? counts[t] : 0u;
+  key_cnt[t] = my_c;
+  key_id[t] = t;
+  exp_batch[t] = 13u;
+  if (t < E) meta[COLD_WORK + 1016u + t] = g_eoff[t];
+  barrier();
+
+  for (uint k = 2u; k <= 128u; k <<= 1u) {
+    for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+      const uint ixj = t ^ j;
+      if (ixj > t) {
+        const bool desc = ((t & k) == 0u);
+        const uint c0 = key_cnt[t], i0 = key_id[t];
+        const uint c1 = key_cnt[ixj], i1 = key_id[ixj];
+        const bool ge = (c0 > c1) || (c0 == c1 && i0 < i1);
+        if (desc ? (!ge) : ge) {
+          key_cnt[t] = c1; key_id[t] = i1;
+          key_cnt[ixj] = c0; key_id[ixj] = i0;
+        }
+      }
+      barrier();
+    }
+  }
+
+  const uint sc = key_cnt[t];
+  const bool is_hot_cand = (t < E) && (sc > pc.reduce_size) && (t < 12u * 6u);
+  uint nhot_tot = 0u, hot_pairs_tot = 0u;
+  pref128(is_hot_cand ? 1u : 0u, sg, lane, nhot_tot);
+  pref128(is_hot_cand ? sc : 0u, sg, lane, hot_pairs_tot);
+  barrier();
+
+  if (sg == 0u) {
+    const uint nhot = nhot_tot;
+    uint nb_target = 0u;
+    if (nhot > 0u) {
+      const uint by_exp = (nhot + pc.matrix_k - 1u) / pc.matrix_k;
+      const uint by_pairs = (hot_pairs_tot + max(pc.output_size, 1u) - 1u) / max(pc.output_size, 1u);
+      nb_target = min(pc.matrix_m, max(1u, max(by_exp, by_pairs)));
+      if (key_cnt[0] > 1500u && nb_target < pc.matrix_m && nb_target < nhot) nb_target++;
+    }
+    uint my_ne = 0u, my_off = 0u, my_nw = 0u;
+    for (uint k = 0u; k < nhot; ++k) {
+      const uint c = key_cnt[k];
+      const uint tiles = (c + 63u) >> 6u;
+      const bool fits = (lane < 12u) && (my_ne < pc.matrix_k) &&
+                        (my_off + c <= pc.output_size) && (my_nw + tiles <= pc.matrix_n);
+      const uint key = fits ? ((lane < nb_target) ? ((my_off << 5u) | lane) : (0x80000000u | lane)) : 0xffffffffu;
+      const uint win = subgroupMin(key);
+      if (win != 0xffffffffu) {
+        const uint best = win & 31u;
+        if (lane == best) {
+          exp_batch[k] = best; exp_bi[k] = my_ne; exp_boff[k] = my_off; exp_w0[k] = my_nw;
+          my_ne++; my_off += c; my_nw += tiles;
+        }
+      }
+    }
+    if (lane < 12u) {
+      const uint b = lane;
+      for (uint bi = my_ne; bi < pc.matrix_k; ++bi) {
+        meta[B_EXPS + b * pc.matrix_k + bi] = 0u;
+        meta[B_EOFF + b * pc.matrix_k + bi] = my_off;
+      }
+      meta[B_INFO + b * 4u + 0u] = my_ne;
+      meta[B_INFO + b * 4u + 1u] = my_off;
+      meta[B_INFO + b * 4u + 2u] = my_nw;
+      meta[B_INFO + b * 4u + 3u] = 0u;
+      const uint gx = (my_off > 0u) ? ((my_off + 7u) >> 3u) : 0u;
+      set_ind(IND_GATH + b * 4u, gx, gx > 0u ? 1u : 0u, gx > 0u ? 1u : 0u);
+      set_ind(IND_DEQ_GU + b * 4u, my_ne > 0u ? ((pc.lhs_size + 127u) / 128u) : 0u, my_ne > 0u ? 8u : 0u, my_ne);
+      set_ind(IND_DEQ_DN + b * 4u, my_ne > 0u ? ((pc.rhs_size + 127u) / 128u) : 0u, my_ne > 0u ? 8u : 0u, my_ne);
+      set_ind(IND_GU + b * 4u, my_nw > 0u ? ((pc.lhs_size + 127u) / 128u) : 0u, my_nw, my_nw > 0u ? 1u : 0u);
+      set_ind(IND_DN + b * 4u, my_nw > 0u ? ((pc.rhs_size + 127u) / 128u) : 0u, my_nw, my_nw > 0u ? 1u : 0u);
+    }
+  }
+  barrier();
+
+  const uint b = exp_batch[t];
+  const uint e_id = key_id[t];
+  const bool is_cold = (t < E) && (sc > 0u) && (e_id < E) && (b >= 12u);
+  const uint cold_tiles = is_cold ? ((sc + 127u) >> 7u) : 0u;
+  uint ncold_tot = 0u;
+  const uint cold_w0 = pref128(cold_tiles, sg, lane, ncold_tot);
+  if (t == 0u) {
+    const uint nc = min(ncold_tot, pc.aux_size);
+    const uint nz = nc > 0u ? 1u : 0u;
+    set_ind(IND_COLD_GU, nc > 0u ? ((pc.lhs_size + 31u) / 32u) : 0u, nc, nz);  // the ceiling: the cold2d covers 32 cols per WG
+    set_ind(IND_COLD_SW, nc > 0u ? ((pc.lhs_size + 127u) / 128u) : 0u, nc, nz);
+    set_ind(IND_COLD_DN, nc > 0u ? ((pc.rhs_size + 31u) / 32u) : 0u, nc, nz);
+    set_ind(IND_COLD_BF, nc > 0u ? ((pc.rhs_size + 127u) / 128u) : 0u, nc, nz);
+  }
+  if (t < E && b < 12u) {
+    const uint bi = exp_bi[t], tiles = (sc + 63u) >> 6u, w0 = exp_w0[t];
+    meta[B_EXPS + b * pc.matrix_k + bi] = e_id;
+    meta[B_EOFF + b * pc.matrix_k + bi] = exp_boff[t];
+    for (uint ti = 0u; ti < tiles; ++ti)
+      meta[B_WORK + b * pc.matrix_n + w0 + ti] = bi | (e_id << 8u) | (ti << 16u);
+  } else if (is_cold) {
+    for (uint ti = 0u; ti < cold_tiles; ++ti) {
+      const uint pos = cold_w0 + ti;
+      if (pos < pc.aux_size) meta[COLD_WORK + pos] = e_id | (ti << 8u);
+    }
+  }
+}

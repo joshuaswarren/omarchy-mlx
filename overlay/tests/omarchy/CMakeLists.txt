@@ -1,3 +1,19 @@
+add_executable(omarchy_exl3_slc_route_order_tests test_exl3_slc_route_order.cpp)
+target_include_directories(omarchy_exl3_slc_route_order_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
+add_test(NAME omarchy_exl3_slc_route_order_tests COMMAND omarchy_exl3_slc_route_order_tests)
+
+add_executable(omarchy_exl3_slc_deq_lavapipe_tests test_exl3_slc_deq_lavapipe.cpp)
+target_include_directories(omarchy_exl3_slc_deq_lavapipe_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
+target_include_directories(omarchy_exl3_slc_deq_lavapipe_tests PRIVATE
+                           ${CMAKE_BINARY_DIR}/mlx/backend/omarchy/shaders)
+if(TARGET omarchy_shaders)
+  add_dependencies(omarchy_exl3_slc_deq_lavapipe_tests omarchy_shaders)
+endif()
+add_test(NAME omarchy_exl3_slc_deq_lavapipe_tests COMMAND omarchy_exl3_slc_deq_lavapipe_tests)
+set_tests_properties(omarchy_exl3_slc_deq_lavapipe_tests PROPERTIES TIMEOUT 300)
+
 add_executable(omarchy_sdpa_prefill_select_tests test_sdpa_prefill_select.cpp)
 target_include_directories(omarchy_sdpa_prefill_select_tests PRIVATE
                            ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)

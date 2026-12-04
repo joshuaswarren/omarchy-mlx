@@ -1,0 +1,70 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// EXL3 SLC-aware prefill, stage 2: per-batch x gather (the port of
+// tf_exl3_slc_gather_batch). For the selected batch, copies each routed
+// token's rotated-x row into the packed x_batch buffer as raw uint4s -
+// bit-exact, no unpacking (the Metal kernel reinterpret-casts the half
+// buffer the same way). The batch's rows are addressed through the plan
+// meta: pair offsets (B_EOFF) find the owning batch-expert, B_EXPS names
+// the expert, members maps (expert, position) to the source row through
+// the capacity stride. Grid: one 256-thread workgroup per 8 rows
+// (8 rows per workgroup, one row per 32-lane subgroup), 96-lane strided
+// uint4 copies (3 x 32-lane passes cover a 2304-half row) plus a
+// 32-lane tail.
+
+#version 460
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer RotXBuf    { uvec4 rot_x[]; };
+layout(set = 0, binding = 1) readonly buffer MembersBuf { uint members[]; };
+layout(set = 0, binding = 2) readonly buffer MetaBuf    { uint meta[]; };
+layout(set = 0, binding = 3) writeonly buffer XBatchBuf { uvec4 x_batch[]; };
+
+layout(push_constant) uniform Params {
+  uint count; uint operation; uint lhs_size; uint rhs_size; uint reduce_size;
+  uint output_size; uint lhs_offset; uint rhs_offset; uint output_offset;
+  uint aux_size; uint aux_offset; uint matrix_m; uint matrix_n; uint matrix_k;
+} pc;
+
+// Meta offsets, mirroring the Metal file's EXL3_SLC_* chain.
+const uint IND_GATH    = 0u;
+const uint IND_DEQ_GU  = 12u * 4u;
+const uint IND_DEQ_DN  = IND_DEQ_GU + 12u * 4u;
+const uint IND_GU      = IND_DEQ_DN + 12u * 4u;
+const uint IND_DN      = IND_GU + 12u * 4u;
+const uint IND_COLD_GU = IND_DN + 12u * 4u;
+const uint IND_COLD_SW = IND_COLD_GU + 4u;
+const uint IND_COLD_DN = IND_COLD_SW + 4u;
+const uint IND_COLD_BF = IND_COLD_DN + 4u;
+const uint B_EXPS      = IND_COLD_BF + 4u;
+const uint B_EOFF      = B_EXPS + 12u * 6u;   // NB * MAX_B_EXP
+const uint B_INFO      = B_EOFF + 12u * 6u;   // NB * MAX_B_EXP
+
+void main() {
+  const uint tg = gl_WorkGroupID.x;
+  const uint sg = gl_LocalInvocationID.x / 32u;
+  const uint lane = gl_LocalInvocationID.x % 32u;
+  const uint ne = meta[B_INFO + pc.matrix_n * 4u + 0u];
+  const uint npairs = meta[B_INFO + pc.matrix_n * 4u + 1u];
+  const uint pos = tg * 8u + sg;
+  if (pos >= npairs) return;
+  const uint b_eoff_base = B_EOFF + pc.matrix_n * pc.matrix_k;
+  uint bi = 0u;
+  for (uint j = 1u; j < pc.matrix_k; ++j) {
+    if (j < ne && pos >= meta[B_EOFF + pc.matrix_n * pc.matrix_k + j]) bi = j;
+  }
+  const uint expert = meta[B_EXPS + pc.matrix_n * pc.matrix_k + bi];
+  const uint src_row = members[uint(expert) * pc.lhs_size + (pos - meta[B_EOFF + pc.matrix_n * pc.matrix_k + bi])] / pc.rhs_size;
+  const uint row4 = src_row * (pc.operation >> 3u);
+  const uint dst4 = pos * (pc.operation >> 3u);
+  const uint n8 = pc.operation >> 3u;
+  uint i = lane;
+  for (; i + 64u < n8; i += 96u) {
+    x_batch[dst4 + i] = rot_x[row4 + i];
+    x_batch[dst4 + i + 32u] = rot_x[row4 + i + 32u];
+    x_batch[dst4 + i + 64u] = rot_x[row4 + i + 64u];
+  }
+  for (; i < n8; i += 32u) x_batch[dst4 + i] = rot_x[row4 + i];
+}
