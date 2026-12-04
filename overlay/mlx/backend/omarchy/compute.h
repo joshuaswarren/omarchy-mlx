@@ -1946,6 +1946,10 @@ enum class ComputeKernel : uint16_t {
   GatherQmmExpertGroup4,
   GatherQmmNvfp4W2Group4BF16,
   GatherQmmMxfp4W2Group4BF16,
+  // Wave 8B multi-token weight-sharing Inkling-2 MessageGate post (2 <= N <= 8,
+  // R <= 256, 256-lane 8-subgroup WG, 0-ULP bit-exact to
+  // InklingMessageGatePostSg32F32). Appended before Count.
+  InklingMessageGatePostBatchSg32F32,
   Count,
 };
 

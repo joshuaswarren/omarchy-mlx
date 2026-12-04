@@ -1,12 +1,12 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// Multi-token weight-sharing Pass 1 of Inkling-2 TopKRouter (2 <= N <= 4):
+// Multi-token weight-sharing Pass 1 of Inkling-2 TopKRouter (2 <= N <= 8):
 //   x:      (N, D) bf16    (binding 0, lhs_offset)
 //   weight: (E, D) float32 (binding 1, rhs_offset, E <= 256)
 //   scores: (N, E) float32 (binding 2, output_offset)
 //
-// Streams weight[e] ONCE across all N tokens (2x-4x less router weight DRAM
+// Streams weight[e] ONCE across all N tokens (2x-8x less router weight DRAM
 // traffic vs grid=(ceil(E/4), N, 1)), keeping the exact ascending
 // d = lane, lane + 32, ... FMA accumulation and subgroupAdd reduction ->
 // 0-ULP bit-identical to InklingMoeRouterScoresSg32F32.
@@ -26,7 +26,7 @@ layout(set = 0, binding = 1, std430) readonly buffer WBuf { float values[]; } w_
 layout(set = 0, binding = 2, std430) writeonly buffer ScoresBuf { float values[]; } scores_data;
 
 layout(push_constant) uniform Params {
-  uint count;        // N in [2, 4]
+  uint count;        // N in [2, 8]
   uint operation;
   uint lhs_size;
   uint rhs_size;
@@ -64,7 +64,7 @@ void main() {
   uint sg = tid >> 5u;
   uint lane = tid & 31u;
   uint e = gl_WorkGroupID.x * 4u + sg;
-  if (e >= E || N == 0u || N > 4u) {
+  if (e >= E || N == 0u || N > 8u) {
     return;
   }
 
@@ -73,11 +73,19 @@ void main() {
   uint xb1 = xb0 + D;
   uint xb2 = xb0 + 2u * D;
   uint xb3 = xb0 + 3u * D;
+  uint xb4 = xb0 + 4u * D;
+  uint xb5 = xb0 + 5u * D;
+  uint xb6 = xb0 + 6u * D;
+  uint xb7 = xb0 + 7u * D;
 
   float acc0 = 0.0;
   float acc1 = 0.0;
   float acc2 = 0.0;
   float acc3 = 0.0;
+  float acc4 = 0.0;
+  float acc5 = 0.0;
+  float acc6 = 0.0;
+  float acc7 = 0.0;
 
   uint d = lane;
   for (; d + (CHUNK - 1u) * 32u < D; d += CHUNK * 32u) {
@@ -103,6 +111,26 @@ void main() {
         acc3 = fma(bf16_load(x_data.values[xb3 + d + i * 32u]), wv[i], acc3);
       }
     }
+    if (N >= 5u) {
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        acc4 = fma(bf16_load(x_data.values[xb4 + d + i * 32u]), wv[i], acc4);
+      }
+    }
+    if (N >= 6u) {
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        acc5 = fma(bf16_load(x_data.values[xb5 + d + i * 32u]), wv[i], acc5);
+      }
+    }
+    if (N >= 7u) {
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        acc6 = fma(bf16_load(x_data.values[xb6 + d + i * 32u]), wv[i], acc6);
+      }
+    }
+    if (N >= 8u) {
+      [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+        acc7 = fma(bf16_load(x_data.values[xb7 + d + i * 32u]), wv[i], acc7);
+      }
+    }
   }
   for (; d < D; d += 32u) {
     float wv = w_data.values[w_base + d];
@@ -116,28 +144,32 @@ void main() {
     if (N >= 4u) {
       acc3 = fma(bf16_load(x_data.values[xb3 + d]), wv, acc3);
     }
+    if (N >= 5u) {
+      acc4 = fma(bf16_load(x_data.values[xb4 + d]), wv, acc4);
+    }
+    if (N >= 6u) {
+      acc5 = fma(bf16_load(x_data.values[xb5 + d]), wv, acc5);
+    }
+    if (N >= 7u) {
+      acc6 = fma(bf16_load(x_data.values[xb6 + d]), wv, acc6);
+    }
+    if (N >= 8u) {
+      acc7 = fma(bf16_load(x_data.values[xb7 + d]), wv, acc7);
+    }
   }
 
-  float s0 = subgroupAdd(acc0);
-  if (lane == 0u) {
-    scores_data.values[params.output_offset + e] = 1.0 / (1.0 + exp(-s0));
+  #define EMIT_SCORE(T, ACC) { \
+    float _s = subgroupAdd(ACC); \
+    if (lane == 0u) { \
+      scores_data.values[params.output_offset + (T) * E + e] = 1.0 / (1.0 + exp(-_s)); \
+    } \
   }
-  if (N >= 2u) {
-    float s1 = subgroupAdd(acc1);
-    if (lane == 0u) {
-      scores_data.values[params.output_offset + E + e] = 1.0 / (1.0 + exp(-s1));
-    }
-  }
-  if (N >= 3u) {
-    float s2 = subgroupAdd(acc2);
-    if (lane == 0u) {
-      scores_data.values[params.output_offset + 2u * E + e] = 1.0 / (1.0 + exp(-s2));
-    }
-  }
-  if (N >= 4u) {
-    float s3 = subgroupAdd(acc3);
-    if (lane == 0u) {
-      scores_data.values[params.output_offset + 3u * E + e] = 1.0 / (1.0 + exp(-s3));
-    }
-  }
+  EMIT_SCORE(0u, acc0)
+  if (N >= 2u) { EMIT_SCORE(1u, acc1) }
+  if (N >= 3u) { EMIT_SCORE(2u, acc2) }
+  if (N >= 4u) { EMIT_SCORE(3u, acc3) }
+  if (N >= 5u) { EMIT_SCORE(4u, acc4) }
+  if (N >= 6u) { EMIT_SCORE(5u, acc5) }
+  if (N >= 7u) { EMIT_SCORE(6u, acc6) }
+  if (N >= 8u) { EMIT_SCORE(7u, acc7) }
 }

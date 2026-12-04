@@ -819,6 +819,7 @@
 #include "inkling_l2_clip_sg32_bf16.h"
 #include "inkling_moe_router_sg32_f32.h"
 #include "inkling_message_gate_post_sg32_f32.h"
+#include "inkling_message_gate_post_batch_sg32_f32.h"
 #include "inkling_message_gate_post_tile_f32.h"
 #include "inkling_message_gate_post_norm_sg32_bf16.h"
 #include "inkling_post_attn_conv_norm_sg32_bf16.h"
@@ -3037,6 +3038,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {inkling_moe_router_sg32_f32, inkling_moe_router_sg32_f32_size};
     case ComputeKernel::InklingMessageGatePostSg32F32:
       return {inkling_message_gate_post_sg32_f32, inkling_message_gate_post_sg32_f32_size};
+    case ComputeKernel::InklingMessageGatePostBatchSg32F32:
+      return {
+          inkling_message_gate_post_batch_sg32_f32,
+          inkling_message_gate_post_batch_sg32_f32_size};
     case ComputeKernel::InklingMessageGatePostTileF32:
       return {inkling_message_gate_post_tile_f32, inkling_message_gate_post_tile_f32_size};
     case ComputeKernel::InklingMessageGatePostNormSg32BF16:
@@ -3844,6 +3849,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherDequantNormBF16:
     case ComputeKernel::InklingMoeRouterSg32F32:
     case ComputeKernel::InklingMessageGatePostSg32F32:
+    case ComputeKernel::InklingMessageGatePostBatchSg32F32:
     case ComputeKernel::InklingPostAttnConvNormSg32BF16:
     case ComputeKernel::InklingPostMlpConvResSg32BF16:
     case ComputeKernel::InklingPostAttnConvNormSplitSg32BF16:
