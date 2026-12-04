@@ -215,7 +215,7 @@ void main() {
       float bias1 = bf16_load(biases.values[b_off1 + g]);
       uint x_off = p << 1u;
 
-#if BATCH_ROWS >= 4
+#if BATCH_ROWS >= 4 && !defined(INLINE_B4)
       vec4 na0_lo = Q4_NIB4(wv0.x);
       vec4 na0_hi = Q4_NIB4(wv0.x >> 16u);
       vec4 nb0_lo = Q4_NIB4(wv0.y);
@@ -233,6 +233,9 @@ void main() {
       Q4_BATCH_W2_ROW(1u, a1_0, a1_1)
 #if BATCH_ROWS >= 3
       Q4_BATCH_W2_ROW(2u, a2_0, a2_1)
+#endif
+#if BATCH_ROWS >= 4
+      Q4_BATCH_W2_ROW(3u, a3_0, a3_1)
 #endif
 #endif
     }

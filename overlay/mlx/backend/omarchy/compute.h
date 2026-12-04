@@ -2004,6 +2004,13 @@ enum class ComputeKernel : uint16_t {
   // 2D-grid uniform-rel-loaded 0-ULP InklingRelLogitsMask. Appended before Count.
   InklingQkvrNormSg32BF16,
   InklingRelLogitsMask2DBF16,
+  // Wave 9H: single-dispatch zero-scratch SDPA decode (mask+sinks, k_len<=256),
+  // 2-row/SG zero-shmem NVFP4 gather GEMV, and 256-lane low-reg Q4 batch 2..4.
+  SdpaDecodeSingleMsBF16Hd128,
+  GatherQmmNvfp4W2R2S8BF16,
+  QmmVecQ4Batch2W2S8BF16,
+  QmmVecQ4Batch3W2S8BF16,
+  QmmVecQ4Batch4W2InlineS8BF16,
   Count,
 };
 
