@@ -1986,6 +1986,12 @@ enum class ComputeKernel : uint16_t {
   // 2/3 barriers, <3e-7 vs float64). Appended before Count.
   DepthAttentionVec4Sg32F32,
   DepthAttentionNormVec4Sg32BF16,
+  // Wave 9E vectorized vec4/uvec2 subgroup-32 Inkling-2 RMSNorm+cast and
+  // MessageGate pre-norm + down_proj (N=1 register-cached 96 B shmem; N=2..4
+  // streaming 384 B shmem, 2 barriers total). Appended before Count.
+  InklingRmsNormCastVec4Sg32BF16,
+  InklingMessageGatePreDownVec4Sg32BF16,
+  InklingMessageGatePreDownBatch4Vec4Sg32BF16,
   Count,
 };
 
