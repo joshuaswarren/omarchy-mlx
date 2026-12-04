@@ -1935,6 +1935,10 @@ enum class ComputeKernel : uint16_t {
   QmmPrefillCoopmatBF16X32FullNQ8G128,
   QmmPrefillCoopmatM16BF16X32FullNQ8G128,
   QmmPrefillCoopmatBF16X32FullNLdsPadQ8G128,
+  // Wave 7C dedicated zero-shmem 256-thread WG-uniform gathered MXFP8 matvec
+  // (shaders/gather_qmm_mxfp8_w4.comp: uvec4 weight loads, MIDSB scales,
+  // 0-ULP bit-exact to GatherQmmFpWordBF16). Appended before Count.
+  GatherQmmMxfp8W4R4S8BF16,
   Count,
 };
 

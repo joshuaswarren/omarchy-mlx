@@ -5056,6 +5056,42 @@ void dispatch_gather_qmm(
               omarchy::kMaxComputeGroupCountX);
       return;
     }
+    const char* mxfp8_w4_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_MXFP8_W4");
+    const bool mxfp8_w4_disabled =
+        mxfp8_w4_env != nullptr && mxfp8_w4_env[0] == '0';
+    const bool use_mxfp8_w4 = out.dtype() == bfloat16 && bits == 8 &&
+        group_size == 32 && !mxfp8_w4_disabled && (k % 128) == 0 &&
+        (params.rhs_offset % 4u) == 0u &&
+        (fp_caps.subgroup_size == 32u ||
+         fp_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+        fp_caps.max_compute_work_group_invocations >= 256u &&
+        fp_caps.max_compute_work_group_size[0] >= 256u;
+    if (use_mxfp8_w4) {
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          fp_caps,
+          true,
+          "GatherQmmMxfp8W4R4S8BF16",
+          "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
+          (fp_hw.subgroup_size == 32u ||
+           fp_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+              (fp_hw.subgroup_operations &
+               VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+              fp_hw.max_compute_work_group_invocations >= 256u &&
+              fp_hw.max_compute_work_group_size[0] >= 256u);
+      const uint64_t wg_per_batch = (static_cast<uint64_t>(n) + 31u) / 32u;
+      const uint32_t total_wgs = checked_u32(
+          static_cast<uint64_t>(index_count) * wg_per_batch, tag, out);
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::GatherQmmMxfp8W4R4S8BF16,
+          fp_direct_bindings,
+          params,
+          std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
+          1u,
+          (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+              omarchy::kMaxComputeGroupCountX);
+      return;
+    }
     const bool use_fp4_lut = out.dtype() == bfloat16 && bits == 4 &&
         !fp4_lut_disabled &&
         fp_caps.max_compute_shared_memory_size >= kGatherQmmFp4LutSharedBytes;
