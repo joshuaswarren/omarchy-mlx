@@ -87,9 +87,10 @@ def run_generation(gen_iter, ids=None, stats=None):
 
 
 def result_line(decode_tps, ids, prefill_ns, prompt_tokens=None,
-                device=None, defer_tokens=None, mtp_from_draft=None):
+                device=None, defer_tokens=None, mtp_from_draft=None,
+                kv_bits=None):
     """One machine-readable JSON line per run (parse with json.loads)."""
-    return json.dumps({
+    payload = {
         "engine": "bench_decode",
         "decode_tps": round(decode_tps, 4),
         "defer_tokens": defer_tokens,
@@ -103,12 +104,15 @@ def result_line(decode_tps, ids, prefill_ns, prompt_tokens=None,
         "prefill_tps": (round(prompt_tokens / (prefill_ns / 1e9), 4)
                         if prompt_tokens and prefill_ns else None),
         "device": device,
-    }, sort_keys=True)
+    }
+    if kv_bits is not None:
+        payload["kv_bits"] = kv_bits
+    return json.dumps(payload, sort_keys=True)
 
 
 def report(prefill_ns, token_times, requested, ids=None,
            prompt_tokens=None, device=None, defer_tokens=None,
-           mtp_from_draft=None):
+           mtp_from_draft=None, kv_bits=None):
     """Print prefill and pinned-length decode rates, or fail loudly."""
     if defer_tokens is None:
         defer_tokens = defer_tokens_guard.require_defer_tokens("bench_decode")
@@ -148,7 +152,8 @@ def report(prefill_ns, token_times, requested, ids=None,
         print(result_line(decode_tps, ids, prefill_ns,
                           prompt_tokens=prompt_tokens, device=device,
                           defer_tokens=defer_tokens,
-                          mtp_from_draft=mtp_from_draft))
+                          mtp_from_draft=mtp_from_draft,
+                          kv_bits=kv_bits))
     return decode_tps
 
 
@@ -254,6 +259,11 @@ def main():
                          "decodes through mtp_generate_step. Requires "
                          "--temp 0; the emitted IDs are the greedy-exact "
                          "contract the --no-mtp arm is compared against")
+    ap.add_argument("--kv-bits", type=int, default=None,
+                    help="quantize the KV cache to N bits (e.g. 8) for both "
+                         "plain decode and --mtp")
+    ap.add_argument("--kv-group-size", type=int, default=64,
+                    help="group size for --kv-bits KV quantization (default 64)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--warmup-tokens", type=int, default=4,
                     help="untimed tokens generated first")
@@ -356,17 +366,31 @@ def main():
     def generate(n):
         detokenizer.reset()
         if args.mtp:
+            prompt_cache = None
+            if args.kv_bits is not None:
+                prompt_cache = [
+                    c.to_quantized(
+                        group_size=args.kv_group_size, bits=args.kv_bits)
+                    if hasattr(c, "to_quantized") else c
+                    for c in model.make_cache()
+                ]
             def mtp_iter():
                 for y, _lp, from_draft in mtp_generate_step(
                         prompt_ids, model,
                         stream=mx.default_stream(mx.default_device()),
+                        prompt_cache=prompt_cache,
                         max_tokens=n):
                     mtp_stats["from_draft"] = (
                         mtp_stats.get("from_draft", 0) + int(bool(from_draft)))
                     yield int(y[0])
             return mtp_iter()
+        gen_kwargs = {"max_tokens": n, "sampler": sampler}
+        if args.kv_bits is not None:
+            gen_kwargs["kv_bits"] = args.kv_bits
+            gen_kwargs["kv_group_size"] = args.kv_group_size
+            gen_kwargs["quantized_kv_start"] = 0
         return stream_generate(
-            model, tokenizer, prompt_ids, max_tokens=n, sampler=sampler)
+            model, tokenizer, prompt_ids, **gen_kwargs)
 
     if args.warmup_tokens:
         for _ in generate(args.warmup_tokens):
@@ -383,7 +407,8 @@ def main():
            prompt_tokens=run_stats.get("prompt_tokens"), device=device,
            defer_tokens=defer_tokens,
            mtp_from_draft=(mtp_stats.get("from_draft") if args.mtp
-                           else None))
+                           else None),
+           kv_bits=args.kv_bits)
 
 
 if __name__ == "__main__":
