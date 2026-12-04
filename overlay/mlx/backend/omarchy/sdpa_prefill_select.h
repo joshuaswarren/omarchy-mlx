@@ -96,4 +96,31 @@ inline bool sdpa_causal_flash_heads2_requested(
   return std::strcmp(env, "heads2") == 0 && eligible;
 }
 
+// Dispatch decision for the register-resident softmax twins of the
+// Q_CHUNK=8 causal flash kernels (-DREGSM=1, the *_rs builds): the scores,
+// running max and sum and P stay in the cooperative-matrix registers (row
+// reductions are two xor shuffles in the Apple 8x8 register layout) and P
+// feeds PV as an f32 A operand, so the shared-memory score round trip and
+// the bf16 hi/lo P split go away. On G16S (Apple M4 Pro) unset selects
+// them: isolated KV_HEADS=2 flash -24% at L 2048 / 4096 (-21% at 1023,
+// -26% at 8192) and Qwen3-8B-4bit prefill +1.5 / +4.1% at 2048 / 4096
+// prompt tokens, ranges disjoint
+// (receipts/2026-12-04-m4-pro-g16s-sdpa-flash-regsm). The element layout
+// they rely on is the Honeykrisp driver's, so "1" forces them only on Apple
+// parts with the f32 8x8 cooperative-matrix shape; any other set value
+// kills them. The caller also requires the Q_CHUNK=8 route.
+inline bool sdpa_causal_flash_regsm_requested(
+    const char* env,
+    const char* device_name,
+    bool f32_coopmat_8) {
+  if (!f32_coopmat_8 || device_name == nullptr) {
+    return false;
+  }
+  if (env == nullptr) {
+    return std::strstr(device_name, "G16S") != nullptr;
+  }
+  return std::strcmp(env, "1") == 0 &&
+      std::strstr(device_name, "Apple") != nullptr;
+}
+
 } // namespace mlx::core::omarchy

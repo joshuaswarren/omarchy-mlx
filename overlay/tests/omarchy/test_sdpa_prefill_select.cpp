@@ -126,5 +126,25 @@ int main() {
           "heads2", "Apple M1 (G13G B1)", 4u, 32u, 18432u)) {
     return 11;
   }
+
+  // --- sdpa_causal_flash_regsm_requested ---
+  // Unset selects the register-softmax twins on G16S only, and only with
+  // the f32 8x8 cooperative-matrix shape.
+  if (!sdpa_causal_flash_regsm_requested(nullptr, "Apple M4 Pro (G16S B1)", true) ||
+      sdpa_causal_flash_regsm_requested(nullptr, "Apple M4 Pro (G16S B1)", false) ||
+      sdpa_causal_flash_regsm_requested(nullptr, "Apple M1 Max (G13C C0)", true) ||
+      sdpa_causal_flash_regsm_requested(nullptr, "Apple M1 (G13G B1)", true) ||
+      sdpa_causal_flash_regsm_requested(nullptr, nullptr, true)) {
+    return 12;
+  }
+  // "1" forces them on Apple parts with the f32 shape; any other set
+  // value kills them, and non-Apple devices never take them.
+  if (!sdpa_causal_flash_regsm_requested("1", "Apple M1 Max (G13C C0)", true) ||
+      sdpa_causal_flash_regsm_requested("1", "Apple M1 Max (G13C C0)", false) ||
+      sdpa_causal_flash_regsm_requested("1", "NVIDIA GeForce", true) ||
+      sdpa_causal_flash_regsm_requested("0", "Apple M4 Pro (G16S B1)", true) ||
+      sdpa_causal_flash_regsm_requested("", "Apple M4 Pro (G16S B1)", true)) {
+    return 13;
+  }
   return 0;
 }

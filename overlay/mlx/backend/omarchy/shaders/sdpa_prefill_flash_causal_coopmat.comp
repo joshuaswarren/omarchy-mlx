@@ -47,6 +47,47 @@
 #ifndef KV_HEADS
 #define KV_HEADS 1
 #endif
+#ifndef REGSM
+#define REGSM 0
+#endif
+#if REGSM && !Q_CHUNK
+#error "REGSM needs Q_CHUNK (one 8-row Q panel per subgroup)"
+#endif
+
+#define REGSM_MAX(SC, ACC, MRUN, LRUN, MNEW) \
+    { \
+      float mt = NEGINF; \
+      for (uint c = 0u; c < KB; ++c) { \
+        for (uint e = 0u; e < 2u; ++e) { \
+          const uint key = k0 + c * MAT + rs_col0 + e; \
+          float sv = SC[0][c][e] * params.alpha; \
+          sv = (k0 + c * MAT <= LOOP_LAST_KEY && key <= rs_visible) ? sv : NEGINF; \
+          SC[0][c][e] = sv; \
+          mt = max(mt, sv); \
+        } \
+      } \
+      mt = max(mt, subgroupShuffleXor(mt, 1u)); \
+      mt = max(mt, subgroupShuffleXor(mt, 8u)); \
+      MNEW = max(MRUN[0], mt); \
+      const float corr = (MNEW == MRUN[0]) ? 1.0 : exp(MRUN[0] - MNEW); \
+      LRUN[0] *= corr; \
+      MRUN[0] = MNEW; \
+      if (corr != 1.0) { \
+        for (uint d = 0u; d < DT; ++d) { \
+          for (uint e = 0u; e < 2u; ++e) { \
+            ACC[0][d][e] *= corr; \
+          } \
+        } \
+      } \
+    }
+#define REGSM_EXP(SC, C, MNEW, LSUM, PF) \
+    { \
+      for (uint e = 0u; e < 2u; ++e) { \
+        const float pe = exp(SC[0][C][e] - MNEW); \
+        PF[e] = pe; \
+        LSUM += pe; \
+      } \
+    }
 #ifndef TAIL_K
 #define TAIL_K 0
 #endif
@@ -261,6 +302,11 @@ void main() {
 #endif
 #endif
   const uint sbase = sub * uint(ROWP);
+#if REGSM
+  const uint rs_row = ((lane >> 1u) & 1u) | (((lane >> 2u) & 1u) << 1u) | (((lane >> 4u) & 1u) << 2u);
+  const uint rs_col0 = ((lane & 1u) << 1u) | (((lane >> 3u) & 1u) << 2u);
+  const uint rs_visible = row0 + rs_row + koff;
+#endif
 
   for (uint t = 0u; t < tiles; ++t) {
     const uint k0 = t * KT;
@@ -310,6 +356,7 @@ void main() {
         }
       }
     }
+#if !REGSM
     for (uint p = 0u; p < uint(ROWP); ++p) {
       for (uint c = 0u; c < KB; ++c) {
         ACCT scaled = sc[p][c] * params.alpha;
@@ -320,6 +367,7 @@ void main() {
 #endif
       }
     }
+#endif
 #else
     ACCT sc[ROWP][KB];
     for (uint p = 0u; p < uint(ROWP); ++p) {
@@ -365,6 +413,48 @@ void main() {
       }
     }
 #endif
+#if REGSM
+    // Register-resident online softmax. On this driver every use of an 8x8
+    // cooperative matrix shares one register layout: element e of lane l is
+    // row ((l>>1)&1)|(((l>>2)&1)<<1)|(((l>>4)&1)<<2), column e|((l&1)<<1)|(((l>>3)&1)<<2).
+    // A row lives in the lanes that differ in bits 0 and 3, so row reductions
+    // are two xor shuffles and P goes to the A operand element by element.
+    {
+      float mn0, ls0 = 0.0;
+      REGSM_MAX(sc, acc, m_run, l_run, mn0)
+#if KV_HEADS > 1
+      float mn1, ls1 = 0.0;
+      REGSM_MAX(sc1, acc1, m_run1, l_run1, mn1)
+#endif
+      for (uint c = 0u; c < KB; ++c) {
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> pf;
+        REGSM_EXP(sc, c, mn0, ls0, pf)
+#if KV_HEADS > 1
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> pf1;
+        REGSM_EXP(sc1, c, mn1, ls1, pf1)
+#endif
+        if (k0 + c * MAT <= LOOP_LAST_KEY) {
+          for (uint d = 0u; d < DT; ++d) {
+            coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> vb;
+            coopMatLoad(vb, v, v_base + (k0 + c * MAT) * vs + d * MAT, vs, gl_CooperativeMatrixLayoutRowMajor);
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> vf = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>(vb);
+            acc[0][d] = coopMatMulAdd(pf, vf, acc[0][d]);
+#if KV_HEADS > 1
+            acc1[0][d] = coopMatMulAdd(pf1, vf, acc1[0][d]);
+#endif
+          }
+        }
+      }
+      ls0 += subgroupShuffleXor(ls0, 1u);
+      ls0 += subgroupShuffleXor(ls0, 8u);
+      l_run[0] += ls0;
+#if KV_HEADS > 1
+      ls1 += subgroupShuffleXor(ls1, 1u);
+      ls1 += subgroupShuffleXor(ls1, 8u);
+      l_run1[0] += ls1;
+#endif
+    }
+#else
     sync_subgroup();
 
     for (uint p = 0u; p < uint(ROWP); ++p) {
@@ -485,6 +575,7 @@ void main() {
         }
       }
     }
+#endif
     sync_subgroup();
 #if KV_HEADS > 1
     }  // sg_live
@@ -545,6 +636,64 @@ void main() {
       }
       sync_subgroup();
     }
+#if REGSM
+#define REGSM_TAIL_SM(SCT, ACC, MRUN, LRUN, PF) \
+    { \
+      float sv[2]; \
+      float mt = NEGINF; \
+      for (uint e = 0u; e < 2u; ++e) { \
+        const uint key = full_k_end + rs_col0 + e; \
+        sv[e] = (key < lk && key <= rs_visible) ? SCT[0][e] * params.alpha : NEGINF; \
+        mt = max(mt, sv[e]); \
+      } \
+      mt = max(mt, subgroupShuffleXor(mt, 1u)); \
+      mt = max(mt, subgroupShuffleXor(mt, 8u)); \
+      const float m_new = max(MRUN[0], mt); \
+      const float corr = (m_new == MRUN[0]) ? 1.0 : exp(MRUN[0] - m_new); \
+      float sum = 0.0; \
+      for (uint e = 0u; e < 2u; ++e) { \
+        const float pe = exp(sv[e] - m_new); \
+        PF[e] = pe; \
+        sum += pe; \
+      } \
+      sum += subgroupShuffleXor(sum, 1u); \
+      sum += subgroupShuffleXor(sum, 8u); \
+      LRUN[0] = LRUN[0] * corr + sum; \
+      MRUN[0] = m_new; \
+      if (corr != 1.0) { \
+        for (uint d = 0u; d < DT; ++d) { \
+          for (uint e = 0u; e < 2u; ++e) { \
+            ACC[0][d][e] *= corr; \
+          } \
+        } \
+      } \
+    }
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> pft;
+    REGSM_TAIL_SM(sc_t, acc, m_run, l_run, pft)
+#if KV_HEADS > 1
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> pft1;
+    REGSM_TAIL_SM(sc_t1, acc1, m_run1, l_run1, pft1)
+#endif
+    for (uint d = 0u; d < DT; ++d) {
+      for (uint i = 0u; i < 2u; ++i) {
+        const uint idx = lane + i * 32u;
+        const uint kl = idx >> 3u;
+        const uint dl = idx & 7u;
+        s_p[st_base + idx] = (full_k_end + kl < lk)
+            ? v[v_base + (full_k_end + kl) * vs + d * MAT + dl]
+            : bfloat16_t(0.0);
+      }
+      sync_subgroup();
+      coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> vb;
+      coopMatLoad(vb, s_p, st_base, MAT, gl_CooperativeMatrixLayoutRowMajor);
+      coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> vf = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>(vb);
+      acc[0][d] = coopMatMulAdd(pft, vf, acc[0][d]);
+#if KV_HEADS > 1
+      acc1[0][d] = coopMatMulAdd(pft1, vf, acc1[0][d]);
+#endif
+      sync_subgroup();
+    }
+#else
     for (uint p = 0u; p < uint(ROWP); ++p) {
       ACCT scaled = sc_t[p] * params.alpha;
       coopMatStore(scaled, s_s, (sbase + p) * (MAT * KT), KT, gl_CooperativeMatrixLayoutRowMajor);
@@ -676,12 +825,35 @@ void main() {
       }
       sync_subgroup();
     }
+#endif
   }
 #endif
 
 #if KV_HEADS > 1
   if (sg_live) {
 #endif
+#if REGSM
+  {
+    const float inv_l = 1.0 / l_run[0];
+    for (uint d = 0u; d < DT; ++d) {
+      ACCT scaled = acc[0][d];
+      for (uint e = 0u; e < 2u; ++e) scaled[e] *= inv_l;
+      coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> h =
+          coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(scaled);
+      coopMatStore(h, o, o_base + row0 * os + d * MAT, os, gl_CooperativeMatrixLayoutRowMajor);
+    }
+#if KV_HEADS > 1
+    const float inv_l1 = 1.0 / l_run1[0];
+    for (uint d = 0u; d < DT; ++d) {
+      ACCT scaled = acc1[0][d];
+      for (uint e = 0u; e < 2u; ++e) scaled[e] *= inv_l1;
+      coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> h =
+          coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(scaled);
+      coopMatStore(h, o, o_base1 + row0 * os + d * MAT, os, gl_CooperativeMatrixLayoutRowMajor);
+    }
+#endif
+  }
+#else
   for (uint p = 0u; p < uint(ROWP); ++p) {
     const float inv_l = 1.0 / l_run[p];
     const uint cbase = (sbase + p) * (MAT * MAT) + r * MAT + (lane & 3u) * 2u;
@@ -717,6 +889,7 @@ void main() {
       coopMatStore(h, o, o_base1 + (row0 + p * MAT) * os + d * MAT, os, gl_CooperativeMatrixLayoutRowMajor);
     }
   }
+#endif
 #endif
 #if KV_HEADS > 1
   }  // sg_live
