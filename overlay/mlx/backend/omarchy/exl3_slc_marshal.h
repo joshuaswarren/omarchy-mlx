@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <cstddef>
 #include <vector>
 
 namespace mlx::core::omarchy {
@@ -49,6 +50,21 @@ constexpr size_t kExl3SlcExpCodebook = 13;
 constexpr size_t kExl3SlcExpSuSigns = 14;
 constexpr size_t kExl3SlcExpSvSigns = 15;
 constexpr size_t kExl3SlcExpHasBias = 16;
+
+// the compile-time layout proof: the host struct must match the Metal
+// record's 72-byte layout exactly, or the offsets below misread
+static_assert(sizeof(TfExl3ExpertHost) == 72, "TfExl3Expert layout drift");
+static_assert(offsetof(TfExl3ExpertHost, trellis) == 0, "offset drift");
+static_assert(offsetof(TfExl3ExpertHost, su) == 8, "offset drift");
+static_assert(offsetof(TfExl3ExpertHost, sv) == 16, "offset drift");
+static_assert(offsetof(TfExl3ExpertHost, bias) == 24, "offset drift");
+static_assert(offsetof(TfExl3ExpertHost, tile_k_stride) == 32, "offset drift");
+static_assert(offsetof(TfExl3ExpertHost, tile_n_stride) == 40, "offset drift");
+static_assert(offsetof(TfExl3ExpertHost, halves) == 48, "offset drift");
+static_assert(offsetof(TfExl3ExpertHost, codebook) == 52, "offset drift");
+static_assert(offsetof(TfExl3ExpertHost, su_signs) == 56, "offset drift");
+static_assert(offsetof(TfExl3ExpertHost, sv_signs) == 60, "offset drift");
+static_assert(offsetof(TfExl3ExpertHost, has_bias) == 64, "offset drift");
 
 inline std::vector<uint32_t> marshal_exl3_slc_descriptors(
     const TfExl3ExpertHost* experts,
