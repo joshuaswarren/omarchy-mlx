@@ -60,48 +60,42 @@ __attribute__((noinline)) int svl_bytes() __arm_streaming {
 }
 
 // ---------------------------------------------------------------------------
-// dequant 32 packed bytes (64 nibbles) -> 64 bf16: out = nibble * scale + bias
-// Byte j of a row holds elements 2j (low nibble) and 2j+1 (high nibble).
-// Caller guarantees out has >=64 elems and group_size % 64 == 0.
+// svtbl dequant: out = nibble * scale + bias (same bf16 values the scalar
+// reference and the LUTV2 tables produce), but the 16-entry table lives in a
+// plain vector register (byte-split into lo/hi tables), so no ZT0 write and
+// no arithmetic unpack chain. Runs on any SME2 part.
+// Caller guarantees out has >=count elems, count % 64 == 0.
 // ---------------------------------------------------------------------------
 
-__attribute__((noinline)) void dequant64_bf16(
-    bfloat16_t* out, const uint8_t* packed, float scale, float bias)
+__attribute__((noinline)) void dequant_bf16_tbl(
+    bfloat16_t* out, const uint8_t* packed, float scale, float bias, int count)
     __arm_streaming {
-  // SVL is 512-bit on M6: 32 packed bytes -> 64 nibbles -> 64 bf16.
-  // svcvt_bf16_f32 writes each result into the low half of a 32-bit
-  // container (even bf16 lanes), so a uzp1 compacts to 16 lanes per block.
   svbool_t pg8h = svwhilelt_b8_u64(0, 32);
-  svbool_t pg16h = svwhilelt_b16_u64(0, 16);
+  svbool_t pg8 = svptrue_b8();
+  svbool_t pg16 = svptrue_b16();
   svbool_t pg32 = svptrue_b32();
-  svuint8_t bytes = svld1_u8(pg8h, packed);
-  svuint8_t nib_lo = svand_n_u8_x(svptrue_b8(), bytes, 0x0f);
-  svuint8_t nib_hi = svlsr_n_u8_x(svptrue_b8(), bytes, 4);
-  svuint8_t nibs = svzip1_u8(nib_lo, nib_hi); // e0..e63 in element order
-  svuint16_t w16lo = svunpklo_u16(nibs);      // e0..31
-  svuint16_t w16hi = svunpkhi_u16(nibs);      // e32..63
-  svfloat32_t biasv = svdup_n_f32(bias);
-  svfloat32_t f;
-  f = svmla_n_f32_x(
-      pg32, biasv, svcvt_f32_u32_x(pg32, svunpklo_u32(w16lo)), scale);
-  svst1_bf16(
-      pg16h, out + 0,
-      svuzp1_bf16(svcvt_bf16_f32_x(pg32, f), svcvt_bf16_f32_x(pg32, f)));
-  f = svmla_n_f32_x(
-      pg32, biasv, svcvt_f32_u32_x(pg32, svunpkhi_u32(w16lo)), scale);
-  svst1_bf16(
-      pg16h, out + 16,
-      svuzp1_bf16(svcvt_bf16_f32_x(pg32, f), svcvt_bf16_f32_x(pg32, f)));
-  f = svmla_n_f32_x(
-      pg32, biasv, svcvt_f32_u32_x(pg32, svunpklo_u32(w16hi)), scale);
-  svst1_bf16(
-      pg16h, out + 32,
-      svuzp1_bf16(svcvt_bf16_f32_x(pg32, f), svcvt_bf16_f32_x(pg32, f)));
-  f = svmla_n_f32_x(
-      pg32, biasv, svcvt_f32_u32_x(pg32, svunpkhi_u32(w16hi)), scale);
-  svst1_bf16(
-      pg16h, out + 48,
-      svuzp1_bf16(svcvt_bf16_f32_x(pg32, f), svcvt_bf16_f32_x(pg32, f)));
+  svfloat32_t vf = svcvt_f32_u32_x(
+      pg32, svunpklo_u32(svindex_u16(0, 1)));
+  vf = svmla_n_f32_x(pg32, svdup_n_f32(bias), vf, scale);
+  svuint8_t tabb =
+      svreinterpret_u8_bf16(svuzp1_bf16(svcvt_bf16_f32_x(pg32, vf),
+                                      svcvt_bf16_f32_x(pg32, vf)));
+  svuint8_t lo_tab = svuzp1_u8(tabb, tabb);
+  svuint8_t hi_tab = svuzp2_u8(tabb, tabb);
+  for (int i = 0; i < count; i += 64) {
+    svuint8_t w8 = svld1_u8(pg8h, packed + i / 2);
+    svuint8_t nlo = svand_n_u8_x(pg8, w8, 0x0f);
+    svuint8_t nhi = svlsr_n_u8_x(pg8, w8, 4);
+    svuint8_t nib = svzip1_u8(nlo, nhi); // e0..e63 indices in order
+    svuint8_t lob = svtbl_u8(lo_tab, nib);
+    svuint8_t hib = svtbl_u8(hi_tab, nib);
+    svst1_bf16(
+        pg16, out + i,
+        svreinterpret_bf16_u8(svzip1_u8(lob, hib)));
+    svst1_bf16(
+        pg16, out + i + 32,
+        svreinterpret_bf16_u8(svzip2_u8(lob, hib)));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -143,11 +137,9 @@ __attribute__((noinline)) void gemv_bf16(
           svst1_bf16(pg16, dst + 32, svluti4_lane_zt_bf16(0, idx, 1));
         }
       } else {
-        for (int c = 0; c < chunks; c++) {
-          dequant64_bf16(
-              wd + g * group_size + c * 64,
-              wrow + g * (group_size / 2) + c * 32, s, b);
-        }
+        dequant_bf16_tbl(
+            wd + g * group_size, wrow + g * (group_size / 2), s, b,
+            group_size);
       }
     }
     for (int m = 0; m < M; m++) {
@@ -248,6 +240,136 @@ __attribute__((noinline)) void gemv1_bf16_lut(
                          svld1_bf16(pg16, xp));
         a0 = svbfdot_f32(a0, svluti4_lane_zt_bf16(0, idx, 1),
                          svld1_bf16(pg16, xp + 32));
+      }
+    }
+    result[nb] = (bfloat16_t)svaddv_f32(pg32, a0);
+  }
+}
+
+// M == 1 fused path without ZT0: same table values as gemv1_bf16_lut but the
+// 16 bf16 entries live in plain vector registers as lo/hi byte tables and
+// svtbl does the lookup. No serializing ZT0 write, works on any SME2 part.
+// Order is g -> c -> r (tables for all 4 rows live in registers at once, and
+// the two x loads per (g, c) are shared across all four rows).
+static inline void bf16_byte_tabs(
+    svuint8_t* lt, svuint8_t* ht, svfloat32_t vidx, float s, float b,
+    svbool_t pg32) __arm_streaming {
+  svfloat32_t vf = svmla_n_f32_x(pg32, svdup_n_f32(b), vidx, s);
+  svuint8_t tabb =
+      svreinterpret_u8_bf16(svuzp1_bf16(svcvt_bf16_f32_x(pg32, vf),
+                                      svcvt_bf16_f32_x(pg32, vf)));
+  *lt = svuzp1_u8(tabb, tabb);
+  *ht = svuzp2_u8(tabb, tabb);
+}
+
+__attribute__((noinline)) void gemv1_bf16_tbl(
+    bfloat16_t* result, const bfloat16_t* x, const uint32_t* w,
+    const bfloat16_t* scales, const bfloat16_t* biases,
+    int N, int K, int group_size) __arm_streaming {
+  const int groups = K / group_size;
+  const int chunks = group_size / 64;
+  svbool_t pg8h = svwhilelt_b8_u64(0, 32);
+  svbool_t pg8 = svptrue_b8();
+  svbool_t pg16 = svptrue_b16();
+  svbool_t pg32 = svptrue_b32();
+  const svfloat32_t vidx =
+      svcvt_f32_u32_x(pg32, svunpklo_u32(svindex_u16(0, 1)));
+  const size_t rowk = K / 2;
+  const bfloat16_t* srow = scales;
+  const bfloat16_t* brow = biases;
+  int nb = 0;
+  for (; nb + 4 <= N; nb += 4) {
+    svfloat32_t a0 = svdup_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;
+    for (int g = 0; g < groups; g++) {
+      const size_t go = (size_t)nb * groups + g;
+      svuint8_t lt0, lt1, lt2, lt3, ht0, ht1, ht2, ht3;
+      bf16_byte_tabs(&lt0, &ht0, vidx, (float)srow[go + 0 * groups],
+                     (float)brow[go + 0 * groups], pg32);
+      bf16_byte_tabs(&lt1, &ht1, vidx, (float)srow[go + 1 * groups],
+                     (float)brow[go + 1 * groups], pg32);
+      bf16_byte_tabs(&lt2, &ht2, vidx, (float)srow[go + 2 * groups],
+                     (float)brow[go + 2 * groups], pg32);
+      bf16_byte_tabs(&lt3, &ht3, vidx, (float)srow[go + 3 * groups],
+                     (float)brow[go + 3 * groups], pg32);
+      for (int c = 0; c < chunks; c++) {
+        const bfloat16_t* xp = x + g * group_size + c * 64;
+        svbfloat16_t x0 = svld1_bf16(pg16, xp);
+        svbfloat16_t x1 = svld1_bf16(pg16, xp + 32);
+        const uint8_t* gp =
+            (const uint8_t*)w + g * (group_size / 2) + c * 32;
+        for (int r = 0; r < 4; r++) {
+          svuint8_t w8 = svld1_u8(pg8h, gp + (size_t)(nb + r) * rowk);
+          svuint8_t nib = svzip1_u8(
+              svand_n_u8_x(pg8, w8, 0x0f), svlsr_n_u8_x(pg8, w8, 4));
+          svuint8_t lob, hib;
+          switch (r) {
+            case 0:
+              lob = svtbl_u8(lt0, nib);
+              hib = svtbl_u8(ht0, nib);
+              a0 = svbfdot_f32(
+                  svbfdot_f32(
+                      a0, svreinterpret_bf16_u8(svzip1_u8(lob, hib)), x0),
+                  svreinterpret_bf16_u8(svzip2_u8(lob, hib)), x1);
+              break;
+            case 1:
+              lob = svtbl_u8(lt1, nib);
+              hib = svtbl_u8(ht1, nib);
+              a1 = svbfdot_f32(
+                  svbfdot_f32(
+                      a1, svreinterpret_bf16_u8(svzip1_u8(lob, hib)), x0),
+                  svreinterpret_bf16_u8(svzip2_u8(lob, hib)), x1);
+              break;
+            case 2:
+              lob = svtbl_u8(lt2, nib);
+              hib = svtbl_u8(ht2, nib);
+              a2 = svbfdot_f32(
+                  svbfdot_f32(
+                      a2, svreinterpret_bf16_u8(svzip1_u8(lob, hib)), x0),
+                  svreinterpret_bf16_u8(svzip2_u8(lob, hib)), x1);
+              break;
+            default:
+              lob = svtbl_u8(lt3, nib);
+              hib = svtbl_u8(ht3, nib);
+              a3 = svbfdot_f32(
+                  svbfdot_f32(
+                      a3, svreinterpret_bf16_u8(svzip1_u8(lob, hib)), x0),
+                  svreinterpret_bf16_u8(svzip2_u8(lob, hib)), x1);
+              break;
+          }
+        }
+      }
+    }
+    result[nb + 0] = (bfloat16_t)svaddv_f32(pg32, a0);
+    result[nb + 1] = (bfloat16_t)svaddv_f32(pg32, a1);
+    result[nb + 2] = (bfloat16_t)svaddv_f32(pg32, a2);
+    result[nb + 3] = (bfloat16_t)svaddv_f32(pg32, a3);
+  }
+  for (; nb < N; nb++) {
+    svfloat32_t a0 = svdup_f32(0.0f);
+    const uint8_t* wrow = (const uint8_t*)w + (size_t)nb * rowk;
+    const bfloat16_t* srow = scales + (size_t)nb * groups;
+    const bfloat16_t* brow = biases + (size_t)nb * groups;
+    for (int g = 0; g < groups; g++) {
+      float s = (float)srow[g], b = (float)brow[g];
+      svfloat32_t vf = svmla_n_f32_x(pg32, svdup_n_f32(b), vidx, s);
+      svuint8_t tabb = svreinterpret_u8_bf16(
+          svuzp1_bf16(svcvt_bf16_f32_x(pg32, vf), svcvt_bf16_f32_x(pg32, vf)));
+      svuint8_t lt = svuzp1_u8(tabb, tabb);
+      svuint8_t ht = svuzp2_u8(tabb, tabb);
+      for (int c = 0; c < chunks; c++) {
+        const bfloat16_t* xp = x + g * group_size + c * 64;
+        svuint8_t w8 =
+            svld1_u8(pg8h, wrow + g * (group_size / 2) + c * 32);
+        svuint8_t nib = svzip1_u8(
+            svand_n_u8_x(pg8, w8, 0x0f), svlsr_n_u8_x(pg8, w8, 4));
+        svuint8_t lob = svtbl_u8(lt, nib);
+        svuint8_t hib = svtbl_u8(ht, nib);
+        a0 = svbfdot_f32(
+            a0, svreinterpret_bf16_u8(svzip1_u8(lob, hib)),
+            svld1_bf16(pg16, xp));
+        a0 = svbfdot_f32(
+            a0, svreinterpret_bf16_u8(svzip2_u8(lob, hib)),
+            svld1_bf16(pg16, xp + 32));
       }
     }
     result[nb] = (bfloat16_t)svaddv_f32(pg32, a0);
@@ -740,8 +862,12 @@ bool qmm_t_sme_bf16(
   const bfloat16_t* s = (const bfloat16_t*)scales;
   const bfloat16_t* b = (const bfloat16_t*)biases;
   const bool lutv2 = qmm_sme_lutv2_available();
-  if (M == 1 && lutv2) {
-    gemv1_bf16_lut(r, xv, w, s, b, N, K, group_size);
+  if (M == 1) {
+    if (lutv2) {
+      gemv1_bf16_lut(r, xv, w, s, b, N, K, group_size);
+    } else {
+      gemv1_bf16_tbl(r, xv, w, s, b, N, K, group_size);
+    }
     return true;
   }
   if (M <= kSvlS) {

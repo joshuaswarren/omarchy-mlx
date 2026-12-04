@@ -107,17 +107,24 @@ def _stages_enabled() -> bool:
         "1", "on", "true", "yes")
 
 
-def _fast_encoder_enabled() -> bool:
-    """Opt-in switch for the fewer-dispatch Conformer encoder (default off).
+def _fast_encoder_mode() -> str:
+    """"off" | "auto" | "on" for the fewer-dispatch Conformer encoder.
 
     The R42 probe on jwm2 measured ~150us per eager dispatch on the
     Honeykrisp path; the reference encoder issues ~30-35 primitives per
     conformer block. ``gpu_stt_encoder.fast_conformer_encode`` produces the
-    same output with fewer dispatches and ships opt-in until the jwm2 A/B
-    receipt is on file.
+    same output with fewer dispatches. The matched 350-clip FLEURS receipt
+    on jwm2 pins corpus WER equality and measured the fast path faster for
+    mel inputs up to ~1500 frames and slower on very long clips, so "auto"
+    (the default) applies it only below that crossover. "on" forces it for
+    every input; "off" disables it.
     """
-    return os.environ.get("MLX_OMARCHY_GPU_STT_FAST_ENCODER", "").strip().lower() in (
-        "1", "on", "true", "yes")
+    value = os.environ.get("MLX_OMARCHY_GPU_STT_FAST_ENCODER", "").strip().lower()
+    if value == "" or value == "auto":
+        return "auto"
+    if value in ("1", "on", "true", "yes", "always"):
+        return "on"
+    return "off"
 
 
 def _install_fast_encoder(model) -> None:
@@ -125,10 +132,12 @@ def _install_fast_encoder(model) -> None:
 
     Every call tries the fast path first and falls back to the reference
     encoder on any unexpected failure — the same per-call contract
-    ``generate_with_model`` keeps for the batched TDT decoder. Default off:
-    ``MLX_OMARCHY_GPU_STT_FAST_ENCODER`` gates the swap.
+    ``generate_with_model`` keeps for the batched TDT decoder. In "auto"
+    mode calls longer than ``AUTO_MAX_MEL_FRAMES`` mel frames go straight
+    to the reference encoder, where the fast path measures slower.
     """
-    if not _fast_encoder_enabled():
+    mode = _fast_encoder_mode()
+    if mode == "off":
         return
     from mlx_omarchy_assistant import gpu_stt_encoder
     if not gpu_stt_encoder.supports(model):
@@ -136,6 +145,10 @@ def _install_fast_encoder(model) -> None:
     encoder = model.encoder
 
     def _fast_encode(*a, **k):
+        if (mode == "auto" and a and hasattr(a[0], "shape")
+                and len(a[0].shape) >= 2
+                and a[0].shape[-2] > gpu_stt_encoder.AUTO_MAX_MEL_FRAMES):
+            return encoder(*a, **k)
         try:
             return gpu_stt_encoder.fast_conformer_encode(encoder, *a, **k)
         except Exception as exc:
@@ -266,6 +279,21 @@ def generate_with_model(model, audio, stages: _StageTimers | None = None) -> str
                 return text
             except Exception as exc:  # pragma: no cover - safety fallback
                 print(f"fast tdt decode fell back: {exc}", file=sys.stderr, flush=True)
+        if stages is not None and gpu_stt_tdt.supports(model):
+            # Same calls model.generate makes — cast to bf16, then
+            # decode_chunk's log_mel_spectrogram + decode — split at the mel
+            # seam. 0.5.6 models have no _log_mel_spectrogram hook, so the
+            # _instrument_model mel wrap never fires and mel time would
+            # otherwise land inside encoder_ms.
+            import mlx.core as mx
+            from mlx_audio.stt.models.parakeet.audio import log_mel_spectrogram
+
+            audio_data = audio if audio.dtype == mx.bfloat16 else audio.astype(mx.bfloat16)
+            t_mel = time.perf_counter()
+            mel = log_mel_spectrogram(audio_data, model.preprocessor_config)
+            _sync_eval(mel)
+            stages.mel_ms += (time.perf_counter() - t_mel) * 1000
+            return str(getattr(model.decode(mel)[0], "text", "") or "")
         return str(getattr(model.generate(audio, verbose=False), "text", "") or "")
     finally:
         if stages is not None:

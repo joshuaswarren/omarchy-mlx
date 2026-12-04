@@ -2051,6 +2051,9 @@ enum class ComputeKernel : uint16_t {
   QmmDirectQ4BF16,
   DequantQ4BF16V,
   MatmulDirectBF16NnK6S8,
+  // Fused Qwen4 MoE router scores (F32 x/W, raw logits, one dispatch per
+  // 4 experts). Appended before Count so earlier ids stay stable.
+  Qwen4RouterScoresF32,
   // Shared-KV 256-thread (64 Q rows, 24-key tiles) causal flash prefill with
   // register-resident Q/softmax and bf16 P*V (handles aligned and ragged k_len).
   SdpaCausalFlashCoopmatBF16Steel,
