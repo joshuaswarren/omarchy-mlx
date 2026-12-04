@@ -1950,6 +1950,11 @@ enum class ComputeKernel : uint16_t {
   // R <= 256, 256-lane 8-subgroup WG, 0-ULP bit-exact to
   // InklingMessageGatePostSg32F32). Appended before Count.
   InklingMessageGatePostBatchSg32F32,
+  // Wave 8C grouped duplicate-expert MXFP8 gather matvec (16 <= index_count <= 128,
+  // reuses GatherQmmExpertGroup4, 0-ULP bit-exact to GatherQmmFpWordBF16 and
+  // GatherQmmMxfp8W4R4S8BF16). Appended before Count so earlier ComputeKernel
+  // ids stay stable.
+  GatherQmmMxfp8W4Group4BF16,
   Count,
 };
 

@@ -800,6 +800,7 @@
 #include "gather_qmm_expert_group4.h"
 #include "gather_qmm_nvfp4_w2_group4_bf16.h"
 #include "gather_qmm_mxfp4_w2_group4_bf16.h"
+#include "gather_qmm_mxfp8_w4_group4_bf16.h"
 #include "depth_attention_f32.h"
 #include "inkling_short_conv_bf16.h"
 #include "inkling_message_gate_pre_bf16.h"
@@ -2990,6 +2991,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_nvfp4_w2_group4_bf16, gather_qmm_nvfp4_w2_group4_bf16_size};
     case ComputeKernel::GatherQmmMxfp4W2Group4BF16:
       return {gather_qmm_mxfp4_w2_group4_bf16, gather_qmm_mxfp4_w2_group4_bf16_size};
+    case ComputeKernel::GatherQmmMxfp8W4Group4BF16:
+      return {gather_qmm_mxfp8_w4_group4_bf16, gather_qmm_mxfp8_w4_group4_bf16_size};
     case ComputeKernel::DepthAttentionF32:
       return {depth_attention_f32, depth_attention_f32_size};
     case ComputeKernel::InklingShortConvBF16:
@@ -3870,6 +3873,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmMxfp8W4R4S8BF16:
     case ComputeKernel::GatherQmmNvfp4W2Group4BF16:
     case ComputeKernel::GatherQmmMxfp4W2Group4BF16:
+    case ComputeKernel::GatherQmmMxfp8W4Group4BF16:
     case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M128K32BF16:
     case ComputeKernel::GatherQmmTileMxfp4Coopmat16V2M128K32BF16:
     case ComputeKernel::GatherQmmTileMxfp8Coopmat16V2M128K32BF16:
