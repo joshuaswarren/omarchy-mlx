@@ -1,0 +1,55 @@
+diff -uNr a/mlx/backend/cpu/CMakeLists.txt b/mlx/backend/cpu/CMakeLists.txt
+--- a/mlx/backend/cpu/CMakeLists.txt
++++ b/mlx/backend/cpu/CMakeLists.txt
+@@ -60,6 +60,7 @@
+           ${CMAKE_CURRENT_SOURCE_DIR}/quantized.cpp
+           ${CMAKE_CURRENT_SOURCE_DIR}/reduce.cpp
+           ${CMAKE_CURRENT_SOURCE_DIR}/scan.cpp
++          ${CMAKE_CURRENT_SOURCE_DIR}/sme/sme_qmm.cpp
+           ${CMAKE_CURRENT_SOURCE_DIR}/select.cpp
+           ${CMAKE_CURRENT_SOURCE_DIR}/softmax.cpp
+           ${CMAKE_CURRENT_SOURCE_DIR}/logsumexp.cpp
+@@ -82,6 +83,15 @@
+                              ${CMAKE_CURRENT_SOURCE_DIR}/gemms/simd_bf16.cpp)
+ endif()
+ 
++if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
++  # M6 implements SME2 without SVE: every SVE-encoded instruction is legal
++  # only in streaming mode, so this TU must not emit non-streaming SVE
++  # (compiler-generated cntw/cntd otherwise SIGILLs, even in callers).
++  set_source_files_properties(
++    ${CMAKE_CURRENT_SOURCE_DIR}/sme/sme_qmm.cpp
++    PROPERTIES COMPILE_OPTIONS "-march=armv9-a+nosve+sme+sme2+sme-lutv2")
++endif()
++
+ if(IOS)
+   target_sources(mlx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../no_cpu/compiled.cpp)
+ else()
+diff -uNr a/mlx/backend/cpu/quantized.cpp b/mlx/backend/cpu/quantized.cpp
+--- a/mlx/backend/cpu/quantized.cpp
++++ b/mlx/backend/cpu/quantized.cpp
+@@ -5,6 +5,7 @@
+ #include "mlx/backend/cpu/copy.h"
+ #include "mlx/backend/cpu/encoder.h"
+ #include "mlx/backend/cpu/simd/simd.h"
++#include "mlx/backend/cpu/sme/sme_qmm.h"
+ #include "mlx/backend/cpu/unary.h"
+ #include "mlx/backend/cpu/unary_ops.h"
+ #include "mlx/fast_primitives.h"
+@@ -316,6 +317,16 @@
+   if (transposed_w) {
+     // the simd size must be a multiple of the number of elements per word
+     if constexpr (32 % bits == 0 && simd::max_size<T> % (32 / bits) == 0) {
++      // On ARM SoCs with SME2 but no SVE (Apple M6), offload 4-bit bf16
++      // transposed-w kernels to ZA-tile MOPA / widening-dot paths that
++      // dequantize each weight once per call. The gate reads HWCAP2 and
++      // returns false on every other platform, keeping the simd path.
++      if constexpr (bits == 4 && std::is_same_v<T, bfloat16_t>) {
++        if (cpu::sme::qmm_t_sme_bf16(
++                result, x, w, scales, biases, M, N, K, group_size)) {
++          return;
++        }
++      }
+       _qmm_t_simd<T, bits, group_size>(result, x, w, scales, biases, M, N, K);
+     } else {
+       _qmm_t<T, bits, group_size>(result, x, w, scales, biases, M, N, K);
