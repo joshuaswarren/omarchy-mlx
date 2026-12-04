@@ -108,9 +108,10 @@ __attribute__((noinline)) void dequant64_bf16(
 // GEMV path, bf16 in/out: result[m,n] = sum_k x[m,k] * w[n,k], M <= 16.
 // Requires K % 64 == 0 and group_size % 64 == 0.
 // When LUTV2 is present, the group's 16-entry lookup table lives in ZT0:
-// entries sit in even bf16 lanes (32-bit slots), so a single
-// svcvt_bf16_f32 of the v*s+b ramp writes the table directly and each
-// svluti4_lane call turns 16 packed bytes into 32 in-order bf16 elements.
+// nibbles index bf16 lanes 0-15 directly and each index byte emits
+// {lane[lo], lane[hi]}, so a single svcvt_bf16_f32 of the v*s+b ramp
+// writes the table and one svluti4_lane_zt_bf16_x4 call turns 64 packed
+// bytes into 128 in-order bf16 elements (x2 covers a 32-byte tail).
 // ---------------------------------------------------------------------------
 
 __arm_new("zt0")
@@ -121,6 +122,8 @@ __attribute__((noinline)) void gemv_bf16(
     __arm_streaming {
   const int groups = K / group_size;
   const int chunks = group_size / 64;
+  const int packed = group_size / 2;
+  svbool_t pg8f = svptrue_b8();
   svbool_t pg8h = svwhilelt_b8_u64(0, 32);
   svbool_t pg16 = svptrue_b16();
   svbool_t pg32 = svptrue_b32();
@@ -135,12 +138,23 @@ __attribute__((noinline)) void gemv_bf16(
             pg32, svunpklo_u32(svindex_u16(0, 1)));
         vf = svmla_n_f32_x(pg32, svdup_n_f32(b), vf, s);
         svwrite_zt_bf16(0, svcvt_bf16_f32_x(pg32, vf));
-        const uint8_t* gp = wrow + g * (group_size / 2);
-        for (int c = 0; c < chunks; c++) {
-          svuint8_t idx = svld1_u8(pg8h, gp + c * 32);
-          bfloat16_t* dst = wd + g * group_size + c * 64;
-          svst1_bf16(pg16, dst, svluti4_lane_zt_bf16(0, idx, 0));
-          svst1_bf16(pg16, dst + 32, svluti4_lane_zt_bf16(0, idx, 1));
+        const uint8_t* gp = wrow + g * packed;
+        int c = 0;
+        for (; c + 64 <= packed; c += 64) {
+          svuint8_t idx = svld1_u8(pg8f, gp + c);
+          svbfloat16x4_t r4 = svluti4_lane_zt_bf16_x4(0, idx, 0);
+          bfloat16_t* dst = wd + g * group_size + c * 2;
+          svst1_bf16(pg16, dst, svget4_bf16(r4, 0));
+          svst1_bf16(pg16, dst + 32, svget4_bf16(r4, 1));
+          svst1_bf16(pg16, dst + 64, svget4_bf16(r4, 2));
+          svst1_bf16(pg16, dst + 96, svget4_bf16(r4, 3));
+        }
+        if (c < packed) {
+          svuint8_t idx = svld1_u8(pg8h, gp + c);
+          svbfloat16x2_t r2 = svluti4_lane_zt_bf16_x2(0, idx, 0);
+          bfloat16_t* dst = wd + g * group_size + c * 2;
+          svst1_bf16(pg16, dst, svget2_bf16(r2, 0));
+          svst1_bf16(pg16, dst + 32, svget2_bf16(r2, 1));
         }
       } else {
         for (int c = 0; c < chunks; c++) {
@@ -172,7 +186,8 @@ __attribute__((noinline)) void gemv1_bf16_lut(
     const bfloat16_t* scales, const bfloat16_t* biases,
     int N, int K, int group_size) __arm_streaming {
   const int groups = K / group_size;
-  const int chunks = group_size / 64;
+  const int packed = group_size / 2;
+  svbool_t pg8f = svptrue_b8();
   svbool_t pg8h = svwhilelt_b8_u64(0, 32);
   svbool_t pg16 = svptrue_b16();
   svbool_t pg32 = svptrue_b32();
@@ -181,6 +196,7 @@ __attribute__((noinline)) void gemv1_bf16_lut(
   int nb = 0;
   for (; nb + 4 <= N; nb += 4) {
     svfloat32_t a0 = bias0, a1 = bias0, a2 = bias0, a3 = bias0;
+    svfloat32_t b0 = bias0, b1 = bias0, b2 = bias0, b3 = bias0;
     // ZT0 bf16 tables can only live at base 0: one group's table at a time,
     // so the order is g -> row -> chunk (a row's table must cover all its
     // chunks for that group). Four accumulators keep bfdot chains parallel.
@@ -194,41 +210,74 @@ __attribute__((noinline)) void gemv1_bf16_lut(
             svcvt_f32_u32_x(pg32, svunpklo_u32(vidx)), s);
         svwrite_zt_bf16(0, svcvt_bf16_f32_x(pg32, vf));
         const uint8_t* rp =
-            (const uint8_t*)w + (size_t)(nb + r) * rowk + g * (group_size / 2);
-        for (int c = 0; c < chunks; c++) {
-          const bfloat16_t* xp = x + g * group_size + c * 64;
-          svuint8_t idx = svld1_u8(pg8h, rp + c * 32);
-          svbfloat16_t o0 = svluti4_lane_zt_bf16(0, idx, 0);
-          svbfloat16_t o1 = svluti4_lane_zt_bf16(0, idx, 1);
+            (const uint8_t*)w + (size_t)(nb + r) * rowk + g * packed;
+        int c = 0;
+        for (; c + 64 <= packed; c += 64) {
+          const bfloat16_t* xp = x + g * group_size + c * 2;
+          svuint8_t idx = svld1_u8(pg8f, rp + c);
+          svbfloat16x4_t r4 = svluti4_lane_zt_bf16_x4(0, idx, 0);
+          svbfloat16_t d0 = svld1_bf16(pg16, xp);
+          svbfloat16_t d1 = svld1_bf16(pg16, xp + 32);
+          svbfloat16_t d2 = svld1_bf16(pg16, xp + 64);
+          svbfloat16_t d3 = svld1_bf16(pg16, xp + 96);
           switch (r) {
             case 0:
-              a0 = svbfdot_f32(
-                  svbfdot_f32(a0, o0, svld1_bf16(pg16, xp)),
-                  o1, svld1_bf16(pg16, xp + 32));
+              a0 = svbfdot_f32(a0, svget4_bf16(r4, 0), d0);
+              b0 = svbfdot_f32(b0, svget4_bf16(r4, 1), d1);
+              a0 = svbfdot_f32(a0, svget4_bf16(r4, 2), d2);
+              b0 = svbfdot_f32(b0, svget4_bf16(r4, 3), d3);
               break;
             case 1:
-              a1 = svbfdot_f32(
-                  svbfdot_f32(a1, o0, svld1_bf16(pg16, xp)),
-                  o1, svld1_bf16(pg16, xp + 32));
+              a1 = svbfdot_f32(a1, svget4_bf16(r4, 0), d0);
+              b1 = svbfdot_f32(b1, svget4_bf16(r4, 1), d1);
+              a1 = svbfdot_f32(a1, svget4_bf16(r4, 2), d2);
+              b1 = svbfdot_f32(b1, svget4_bf16(r4, 3), d3);
               break;
             case 2:
-              a2 = svbfdot_f32(
-                  svbfdot_f32(a2, o0, svld1_bf16(pg16, xp)),
-                  o1, svld1_bf16(pg16, xp + 32));
+              a2 = svbfdot_f32(a2, svget4_bf16(r4, 0), d0);
+              b2 = svbfdot_f32(b2, svget4_bf16(r4, 1), d1);
+              a2 = svbfdot_f32(a2, svget4_bf16(r4, 2), d2);
+              b2 = svbfdot_f32(b2, svget4_bf16(r4, 3), d3);
               break;
             default:
-              a3 = svbfdot_f32(
-                  svbfdot_f32(a3, o0, svld1_bf16(pg16, xp)),
-                  o1, svld1_bf16(pg16, xp + 32));
+              a3 = svbfdot_f32(a3, svget4_bf16(r4, 0), d0);
+              b3 = svbfdot_f32(b3, svget4_bf16(r4, 1), d1);
+              a3 = svbfdot_f32(a3, svget4_bf16(r4, 2), d2);
+              b3 = svbfdot_f32(b3, svget4_bf16(r4, 3), d3);
+              break;
+          }
+        }
+        if (c < packed) {
+          const bfloat16_t* xp = x + g * group_size + c * 2;
+          svuint8_t idx = svld1_u8(pg8h, rp + c);
+          svbfloat16x2_t r2 = svluti4_lane_zt_bf16_x2(0, idx, 0);
+          svbfloat16_t d0 = svld1_bf16(pg16, xp);
+          svbfloat16_t d1 = svld1_bf16(pg16, xp + 32);
+          switch (r) {
+            case 0:
+              a0 = svbfdot_f32(a0, svget2_bf16(r2, 0), d0);
+              b0 = svbfdot_f32(b0, svget2_bf16(r2, 1), d1);
+              break;
+            case 1:
+              a1 = svbfdot_f32(a1, svget2_bf16(r2, 0), d0);
+              b1 = svbfdot_f32(b1, svget2_bf16(r2, 1), d1);
+              break;
+            case 2:
+              a2 = svbfdot_f32(a2, svget2_bf16(r2, 0), d0);
+              b2 = svbfdot_f32(b2, svget2_bf16(r2, 1), d1);
+              break;
+            default:
+              a3 = svbfdot_f32(a3, svget2_bf16(r2, 0), d0);
+              b3 = svbfdot_f32(b3, svget2_bf16(r2, 1), d1);
               break;
           }
         }
       }
     }
-    result[nb + 0] = (bfloat16_t)svaddv_f32(pg32, a0);
-    result[nb + 1] = (bfloat16_t)svaddv_f32(pg32, a1);
-    result[nb + 2] = (bfloat16_t)svaddv_f32(pg32, a2);
-    result[nb + 3] = (bfloat16_t)svaddv_f32(pg32, a3);
+    result[nb + 0] = (bfloat16_t)svaddv_f32(pg32, svadd_f32_x(pg32, a0, b0));
+    result[nb + 1] = (bfloat16_t)svaddv_f32(pg32, svadd_f32_x(pg32, a1, b1));
+    result[nb + 2] = (bfloat16_t)svaddv_f32(pg32, svadd_f32_x(pg32, a2, b2));
+    result[nb + 3] = (bfloat16_t)svaddv_f32(pg32, svadd_f32_x(pg32, a3, b3));
   }
   for (; nb < N; nb++) {
     svfloat32_t a0 = bias0;
@@ -240,14 +289,27 @@ __attribute__((noinline)) void gemv1_bf16_lut(
       svfloat32_t vf = svmla_n_f32_x(
           pg32, svdup_n_f32(b), svcvt_f32_u32_x(pg32, svunpklo_u32(vidx)), s);
       svwrite_zt_bf16(0, svcvt_bf16_f32_x(pg32, vf));
-      for (int c = 0; c < chunks; c++) {
-        const bfloat16_t* xp = x + g * group_size + c * 64;
-        svuint8_t idx =
-            svld1_u8(pg8h, wrow + g * (group_size / 2) + c * 32);
-        a0 = svbfdot_f32(a0, svluti4_lane_zt_bf16(0, idx, 0),
-                         svld1_bf16(pg16, xp));
-        a0 = svbfdot_f32(a0, svluti4_lane_zt_bf16(0, idx, 1),
+      const uint8_t* rp = wrow + g * packed;
+      int c = 0;
+      for (; c + 64 <= packed; c += 64) {
+        const bfloat16_t* xp = x + g * group_size + c * 2;
+        svuint8_t idx = svld1_u8(pg8f, rp + c);
+        svbfloat16x4_t r4 = svluti4_lane_zt_bf16_x4(0, idx, 0);
+        a0 = svbfdot_f32(a0, svget4_bf16(r4, 0), svld1_bf16(pg16, xp));
+        a0 = svbfdot_f32(a0, svget4_bf16(r4, 1),
                          svld1_bf16(pg16, xp + 32));
+        a0 = svbfdot_f32(a0, svget4_bf16(r4, 2),
+                         svld1_bf16(pg16, xp + 64));
+        a0 = svbfdot_f32(a0, svget4_bf16(r4, 3),
+                         svld1_bf16(pg16, xp + 96));
+      }
+      if (c < packed) {
+        const bfloat16_t* xp = x + g * group_size + c * 2;
+        svuint8_t idx = svld1_u8(pg8h, rp + c);
+        svbfloat16x2_t r2 = svluti4_lane_zt_bf16_x2(0, idx, 0);
+        a0 = svbfdot_f32(svbfdot_f32(a0, svget2_bf16(r2, 0),
+                                     svld1_bf16(pg16, xp)),
+                         svget2_bf16(r2, 1), svld1_bf16(pg16, xp + 32));
       }
     }
     result[nb] = (bfloat16_t)svaddv_f32(pg32, a0);
