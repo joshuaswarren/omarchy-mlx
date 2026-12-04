@@ -388,6 +388,7 @@ def main():
         if args.kv_bits is not None:
             gen_kwargs["kv_bits"] = args.kv_bits
             gen_kwargs["kv_group_size"] = args.kv_group_size
+            gen_kwargs["quantized_kv_start"] = 0
         return stream_generate(
             model, tokenizer, prompt_ids, **gen_kwargs)
 

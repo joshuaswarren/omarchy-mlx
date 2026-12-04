@@ -72,6 +72,7 @@ class Wave7EMtpKv8ContractTests(unittest.TestCase):
         src = BENCH_DECODE.read_text(encoding="utf-8")
         self.assertIn('"--kv-bits"', src)
         self.assertIn('"--kv-group-size"', src)
+        self.assertIn('gen_kwargs["quantized_kv_start"] = 0', src)
         self.assertIn("to_quantized(", src)
 
         sys.path.insert(0, str(ROOT / "scripts"))
