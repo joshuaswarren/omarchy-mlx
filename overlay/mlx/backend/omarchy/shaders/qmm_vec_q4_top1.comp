@@ -4,12 +4,14 @@
 // Pass 1 of fused 2-pass 4-bit/group-64 affine quantized GEMV + top-1 argmax
 // (zero logits buffer write, zero high_bits memory overhead).
 //
-// Computes the exact QmmVecQ4WordSubgroupBF16 dot product per vocab row,
-// rounds to bfloat16 (matching QuantizedMatmul output bit-for-bit), optionally
-// applies final_logit_softcapping (tanh(v / alpha) * alpha when alpha > 0),
-// and reduces the workgroup's SLOTS_PER_GROUP * 2 rows in shared memory to a
-// single (val, idx) pair per workgroup. Tie-breaks by lowest row index with
-// ArgMax first-NaN semantics.
+// Computes the exact QmmVecQ4WordSubgroupBF16 dot product per vocab row
+// (2-word 16-elem pair loop when N % 8 == 0, single-word 8-elem fallback loop
+// when N % 8 != 0, matching qmm_vec.comp Q4_ROW/Q4_ROWS bit-for-bit for every
+// K % 64 == 0 and any N), rounds to bfloat16 (matching QuantizedMatmul output
+// bit-for-bit), optionally applies final_logit_softcapping (tanh(v / alpha) *
+// alpha when alpha > 0), and reduces the workgroup's SLOTS_PER_GROUP * 2 rows
+// in shared memory to a single (val, idx) pair per workgroup. Tie-breaks by
+// lowest row index with ArgMax first-NaN semantics.
 //
 // Requires:
 //   - bits == 4, group_size == 64, mode == "affine", transpose == true
@@ -144,39 +146,71 @@ void main() {
     uint b_off0 = params.aux_size + r0 * groups_per_row;
     uint b_off1 = params.aux_size + r1 * groups_per_row;
 
-    for (uint w = lane_in_slot * 2u; w < words_per_row; w += LANES * 2u) {
-      uint wp = w >> 1u;
-      uvec2 pair0 = input_w.values[w_pair0 + wp];
-      uvec2 pair1 = input_w.values[w_pair1 + wp];
-      vec4 na0_lo = Q4_NIB4(pair0.x);
-      vec4 na0_hi = Q4_NIB4(pair0.x >> 16u);
-      vec4 nb0_lo = Q4_NIB4(pair0.y);
-      vec4 nb0_hi = Q4_NIB4(pair0.y >> 16u);
-      vec4 na1_lo = Q4_NIB4(pair1.x);
-      vec4 na1_hi = Q4_NIB4(pair1.x >> 16u);
-      vec4 nb1_lo = Q4_NIB4(pair1.y);
-      vec4 nb1_hi = Q4_NIB4(pair1.y >> 16u);
+    if ((params.matrix_m & 7u) == 0u) {
+      for (uint w = lane_in_slot * 2u; w < words_per_row; w += LANES * 2u) {
+        uint wp = w >> 1u;
+        uvec2 pair0 = input_w.values[w_pair0 + wp];
+        uvec2 pair1 = input_w.values[w_pair1 + wp];
+        vec4 na0_lo = Q4_NIB4(pair0.x);
+        vec4 na0_hi = Q4_NIB4(pair0.x >> 16u);
+        vec4 nb0_lo = Q4_NIB4(pair0.y);
+        vec4 nb0_hi = Q4_NIB4(pair0.y >> 16u);
+        vec4 na1_lo = Q4_NIB4(pair1.x);
+        vec4 na1_hi = Q4_NIB4(pair1.x >> 16u);
+        vec4 nb1_lo = Q4_NIB4(pair1.y);
+        vec4 nb1_hi = Q4_NIB4(pair1.y >> 16u);
 
-      uvec4 xa = input_x.values[x_vec_row + w];
-      uvec4 xb = input_x.values[x_vec_row + w + 1u];
+        uvec4 xa = input_x.values[x_vec_row + w];
+        uvec4 xb = input_x.values[x_vec_row + w + 1u];
 
-      precise float dot0 = 0.0;
-      precise float dot1 = 0.0;
-      precise float input_sum = 0.0;
-      Q4_QUAD_ACC(na0_lo, na1_lo, xa.x, xa.y)
-      Q4_QUAD_ACC(na0_hi, na1_hi, xa.z, xa.w)
-      Q4_QUAD_ACC(nb0_lo, nb1_lo, xb.x, xb.y)
-      Q4_QUAD_ACC(nb0_hi, nb1_hi, xb.z, xb.w)
+        precise float dot0 = 0.0;
+        precise float dot1 = 0.0;
+        precise float input_sum = 0.0;
+        Q4_QUAD_ACC(na0_lo, na1_lo, xa.x, xa.y)
+        Q4_QUAD_ACC(na0_hi, na1_hi, xa.z, xa.w)
+        Q4_QUAD_ACC(nb0_lo, nb1_lo, xb.x, xb.y)
+        Q4_QUAD_ACC(nb0_hi, nb1_hi, xb.z, xb.w)
 
-      uint g = w >> 3u;
-      float scale0 = bf16_load(scales.values[s_off0 + g]);
-      float bias0 = bf16_load(biases.values[b_off0 + g]);
-      float scale1 = bf16_load(scales.values[s_off1 + g]);
-      float bias1 = bf16_load(biases.values[b_off1 + g]);
-      precise float bias_term0 = input_sum * bias0;
-      precise float bias_term1 = input_sum * bias1;
-      a0 += fma(scale0, dot0, bias_term0);
-      a1 += fma(scale1, dot1, bias_term1);
+        uint g = w >> 3u;
+        float scale0 = bf16_load(scales.values[s_off0 + g]);
+        float bias0 = bf16_load(biases.values[b_off0 + g]);
+        float scale1 = bf16_load(scales.values[s_off1 + g]);
+        float bias1 = bf16_load(biases.values[b_off1 + g]);
+        precise float bias_term0 = input_sum * bias0;
+        precise float bias_term1 = input_sum * bias1;
+        a0 += fma(scale0, dot0, bias_term0);
+        a1 += fma(scale1, dot1, bias_term1);
+      }
+    } else {
+      for (uint w = lane_in_slot; w < words_per_row; w += LANES) {
+        uint wp = w >> 1u;
+        uvec2 pair0 = input_w.values[w_pair0 + wp];
+        uvec2 pair1 = input_w.values[w_pair1 + wp];
+        uint w0 = ((w & 1u) == 0u) ? pair0.x : pair0.y;
+        uint w1 = ((w & 1u) == 0u) ? pair1.x : pair1.y;
+        vec4 na0_lo = Q4_NIB4(w0);
+        vec4 na0_hi = Q4_NIB4(w0 >> 16u);
+        vec4 na1_lo = Q4_NIB4(w1);
+        vec4 na1_hi = Q4_NIB4(w1 >> 16u);
+
+        uvec4 xa = input_x.values[x_vec_row + w];
+
+        precise float dot0 = 0.0;
+        precise float dot1 = 0.0;
+        precise float input_sum = 0.0;
+        Q4_QUAD_ACC(na0_lo, na1_lo, xa.x, xa.y)
+        Q4_QUAD_ACC(na0_hi, na1_hi, xa.z, xa.w)
+
+        uint g = w >> 3u;
+        float scale0 = bf16_load(scales.values[s_off0 + g]);
+        float bias0 = bf16_load(biases.values[b_off0 + g]);
+        float scale1 = bf16_load(scales.values[s_off1 + g]);
+        float bias1 = bf16_load(biases.values[b_off1 + g]);
+        precise float bias_term0 = input_sum * bias0;
+        precise float bias_term1 = input_sum * bias1;
+        a0 += fma(scale0, dot0, bias_term0);
+        a1 += fma(scale1, dot1, bias_term1);
+      }
     }
   }
 

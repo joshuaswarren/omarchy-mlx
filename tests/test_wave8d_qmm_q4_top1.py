@@ -58,6 +58,8 @@ class Wave8DQmmQ4Top1ContractTests(unittest.TestCase):
         self.assertIn("challenger_wins", p1)
         self.assertIn("bf16_store", p1)
         self.assertIn("tanh(", p1)
+        self.assertIn("(params.matrix_m & 7u) == 0u", p1)
+        self.assertIn("for (uint w = lane_in_slot; w < words_per_row; w += LANES)", p1)
         self.assertIn("challenger_wins", p2)
         self.assertNotIn("subgroup", p2)
 
@@ -344,6 +346,87 @@ print("JSON:" + json.dumps(out))
         if edges["sat"] != edges["sat_ref"]:
             raise AssertionError(f"{label} saturation tie mismatch: {edges}")
         print(f"PASS {label}: {len(cases)}/{len(cases)} shapes + tie/cut/saturation bit-exact")
+
+    # 0-ULP exact logit bracket probe across K % 512 != 0 (K=2304, K=128) and
+    # both N % 8 == 0 (2-word pair loop) and N % 8 != 0 (single-word else loop).
+    # For each random row, we read baseline quantized_matmul's exact bf16 logit L0
+    # and run two tie-bracket probes against an exact zero-weight probe row whose
+    # logit is bit-exact L0 (x[0]=1, x[1:64]=0, bias_probe[0]=L0):
+    #   Probe A (random at idx 0, probe at idx 1) must pick 0 -> top1 >= L0
+    #   Probe B (probe at idx 0, random at idx 1) must pick 0 -> top1 <= L0
+    # Passing both proves 0-ULP bit-for-bit bf16 logit identity vs QuantizedMatmul.
+    bracket_script = r"""
+import json, numpy as np, mlx.core as mx
+shapes = [
+    ("k2304_n256_mod8_0", 256, 2304),
+    ("k2304_n77_mod8_5", 77, 2304),
+    ("k128_n128_mod8_0", 128, 128),
+    ("k128_n13_mod8_5", 13, 128),
+]
+results = {}
+for name, N, K in shapes:
+    g = K // 64
+    checked = 0
+    for seed in range(8):
+        rng = np.random.default_rng(1000 + seed * 31 + N * 7 + K)
+        wq_np = rng.integers(0, 2**32, size=(N, K // 8), dtype=np.uint32)
+        sc_np = rng.uniform(0.01, 0.05, size=(N, g)).astype(np.float32)
+        bi_np = rng.uniform(-0.15, 0.15, size=(N, g)).astype(np.float32)
+        x_np = rng.standard_normal((1, K)).astype(np.float32)
+        x_np[0, 0] = 1.0
+        x_np[0, 1:64] = 0.0
+
+        # Push rows 2..N-1 far negative so only rows 0 and 1 compete.
+        wq_np[2:, :] = 0
+        sc_np[2:, :] = 0.0
+        bi_np[2:, :] = 0.0
+        bi_np[2:, 0] = -1000.0
+
+        # Compute exact baseline QuantizedMatmul bf16 logit for row 0.
+        wq_ref = mx.array(wq_np)
+        sc_ref = mx.array(sc_np).astype(mx.bfloat16)
+        bi_ref = mx.array(bi_np).astype(mx.bfloat16)
+        x = mx.array(x_np).astype(mx.bfloat16)
+        y_ref = mx.quantized_matmul(
+            x, wq_ref, sc_ref, bi_ref, transpose=True, group_size=64, bits=4, mode="affine"
+        )
+        mx.eval(y_ref)
+        L0 = float(y_ref[0, 0].astype(mx.float32).item())
+
+        # Probe A: row 0 = random, row 1 = exact-L0 probe -> tie breaks to 0 iff top1 >= L0
+        wq_a = wq_np.copy(); sc_a = sc_np.copy(); bi_a = bi_np.copy()
+        wq_a[1, :] = 0; sc_a[1, :] = 0.0; bi_a[1, :] = 0.0; bi_a[1, 0] = L0
+        # Probe B: row 0 = exact-L0 probe, row 1 = random -> tie breaks to 0 iff top1 <= L0
+        wq_b = wq_np.copy(); sc_b = sc_np.copy(); bi_b = bi_np.copy()
+        wq_b[1, :] = wq_np[0, :]; sc_b[1, :] = sc_np[0, :]; bi_b[1, :] = bi_np[0, :]
+        wq_b[0, :] = 0; sc_b[0, :] = 0.0; bi_b[0, :] = 0.0; bi_b[0, 0] = L0
+
+        for softcap in (0.0, 30.0):
+            ta = mx.fast.qmm_q4_top1(
+                x, mx.array(wq_a), mx.array(sc_a).astype(mx.bfloat16), mx.array(bi_a).astype(mx.bfloat16),
+                group_size=64, bits=4, unpadded_n=0, softcap=softcap,
+            )
+            tb = mx.fast.qmm_q4_top1(
+                x, mx.array(wq_b), mx.array(sc_b).astype(mx.bfloat16), mx.array(bi_b).astype(mx.bfloat16),
+                group_size=64, bits=4, unpadded_n=0, softcap=softcap,
+            )
+            mx.eval(ta, tb)
+            if int(ta[0]) != 0 or int(tb[0]) != 0:
+                raise AssertionError(
+                    f"0-ULP bracket mismatch on {name} seed={seed} softcap={softcap} L0={L0}: "
+                    f"probeA={int(ta[0])} probeB={int(tb[0])}"
+                )
+        checked += 1
+    results[name] = checked
+print("JSON:" + json.dumps(results))
+"""
+    for label, env_extra in [
+        ("S16-default", {}),
+        ("S8-forced", {"MLX_OMARCHY_Q4_TOP1_S8": "1"}),
+        ("fallback", {"MLX_OMARCHY_Q4_TOP1": "0"}),
+    ]:
+        br = _run_gpu_child(env_extra, bracket_script)
+        print(f"PASS {label} 0-ULP exact logit bracket: {br}")
 
     # Independent float64 NumPy reference
     f64_script = r"""
