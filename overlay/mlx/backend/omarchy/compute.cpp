@@ -884,6 +884,10 @@
 #include "qmm_vec_q4_batch2_w2_s8_bf16.h"
 #include "qmm_vec_q4_batch3_w2_s8_bf16.h"
 #include "qmm_vec_q4_batch4_w2_inline_s8_bf16.h"
+#include "inkling_message_gate_pre_down_r2_vec4_sg32_bf16.h"
+#include "inkling_message_gate_pre_down_batch4_r2_vec4_sg32_bf16.h"
+#include "inkling_message_gate_post_r64_vec2_sg32_f32.h"
+#include "inkling_message_gate_post_batch4_r64_vec2_sg32_f32.h"
 #include "depth_attention_scores_sg32_f32.h"
 #include "depth_attention_mix_f32.h"
 #include "depth_attention_norm_mix_f32.h"
@@ -3237,6 +3241,22 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_batch4_w2_inline_s8_bf16,
           qmm_vec_q4_batch4_w2_inline_s8_bf16_size};
+    case ComputeKernel::InklingMessageGatePreDownR2Vec4Sg32BF16:
+      return {
+          inkling_message_gate_pre_down_r2_vec4_sg32_bf16,
+          inkling_message_gate_pre_down_r2_vec4_sg32_bf16_size};
+    case ComputeKernel::InklingMessageGatePreDownBatch4R2Vec4Sg32BF16:
+      return {
+          inkling_message_gate_pre_down_batch4_r2_vec4_sg32_bf16,
+          inkling_message_gate_pre_down_batch4_r2_vec4_sg32_bf16_size};
+    case ComputeKernel::InklingMessageGatePostR64Vec2Sg32F32:
+      return {
+          inkling_message_gate_post_r64_vec2_sg32_f32,
+          inkling_message_gate_post_r64_vec2_sg32_f32_size};
+    case ComputeKernel::InklingMessageGatePostBatch4R64Vec2Sg32F32:
+      return {
+          inkling_message_gate_post_batch4_r64_vec2_sg32_f32,
+          inkling_message_gate_post_batch4_r64_vec2_sg32_f32_size};
     case ComputeKernel::DepthAttentionScoresSg32F32:
       return {depth_attention_scores_sg32_f32, depth_attention_scores_sg32_f32_size};
     case ComputeKernel::DepthAttentionMixF32:
@@ -3983,6 +4003,10 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::InklingRmsNormCastVec4Sg32BF16:
     case ComputeKernel::InklingMessageGatePreDownVec4Sg32BF16:
     case ComputeKernel::InklingMessageGatePreDownBatch4Vec4Sg32BF16:
+    case ComputeKernel::InklingMessageGatePreDownR2Vec4Sg32BF16:
+    case ComputeKernel::InklingMessageGatePreDownBatch4R2Vec4Sg32BF16:
+    case ComputeKernel::InklingMessageGatePostR64Vec2Sg32F32:
+    case ComputeKernel::InklingMessageGatePostBatch4R64Vec2Sg32F32:
     case ComputeKernel::DepthAttentionScoresSg32F32:
     case ComputeKernel::DepthAttentionNormApplySg32BF16:
     case ComputeKernel::InklingRmsNormCastSg32BF16:

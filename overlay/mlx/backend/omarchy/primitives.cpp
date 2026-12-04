@@ -26632,6 +26632,50 @@ void InklingMessageGatePost::eval_gpu(
     return;
   }
   const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
+  const char* post_vec2_env =
+      omarchy::env_str("MLX_OMARCHY_INKLING_MG_POST_VEC2");
+  const bool post_vec2_on =
+      post_vec2_env == nullptr || std::strcmp(post_vec2_env, "0") != 0;
+  const bool post_vec2_aligned = (R == 64u) &&
+      (params.lhs_offset & 1u) == 0u &&
+      (params.rhs_offset & 1u) == 0u &&
+      (params.aux_offset & 1u) == 0u;
+  const bool use_post_r64_vec2 = post_vec2_on && post_vec2_aligned &&
+      N >= 1u && N <= 4u &&
+      (post_caps.subgroup_size == 32u ||
+       post_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (post_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+          0u &&
+      post_caps.max_compute_work_group_invocations >= 256u &&
+      post_caps.max_compute_work_group_size[0] >= 256u &&
+      (N == 1u || decode_path_override("MLX_OMARCHY_MG_POST_BATCH") != 0);
+  if (use_post_r64_vec2) {
+    const auto& post_hw = encoder.device().hardware_capabilities();
+    const bool is_batch = N >= 2u;
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        post_caps,
+        true,
+        is_batch ? "InklingMessageGatePostBatch4R64Vec2Sg32F32"
+                 : "InklingMessageGatePostR64Vec2Sg32F32",
+        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
+        (post_hw.subgroup_size == 32u ||
+         post_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+            (post_hw.subgroup_operations &
+             VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+            post_hw.max_compute_work_group_invocations >= 256u &&
+            post_hw.max_compute_work_group_size[0] >= 256u);
+    encoder.dispatch_compute(
+        is_batch
+            ? omarchy::ComputeKernel::InklingMessageGatePostBatch4R64Vec2Sg32F32
+            : omarchy::ComputeKernel::InklingMessageGatePostR64Vec2Sg32F32,
+        bindings,
+        params,
+        checked_u32((D + 7u) / 8u, tag, out),
+        1u,
+        1u);
+    return;
+  }
   const bool use_post_batch = use_sg32 && N >= 2u && N <= 8u && R <= 256u &&
       post_caps.max_compute_shared_memory_size >= 8192u &&
       post_caps.max_compute_work_group_invocations >= 256u &&
@@ -28128,7 +28172,10 @@ void InklingMessageGatePreDown::eval_gpu(
   const char* vec4_env = omarchy::env_str("MLX_OMARCHY_INKLING_MG_PREDOWN_VEC4");
   const bool vec4_disabled =
       vec4_env != nullptr && std::strcmp(vec4_env, "0") == 0;
+  const char* r2_env = omarchy::env_str("MLX_OMARCHY_INKLING_MG_PREDOWN_R2");
+  const bool r2_disabled = r2_env != nullptr && std::strcmp(r2_env, "0") == 0;
   constexpr uint32_t kMgPreDownVec4SharedBytes = 384u;
+  constexpr uint32_t kMgPreDownVec4R2SharedBytes = 512u;
   const bool vec4_aligned = D > 0u && (D & 3u) == 0u &&
       (params.lhs_offset & 3u) == 0u &&
       (params.rhs_offset & 3u) == 0u &&
@@ -28146,10 +28193,21 @@ void InklingMessageGatePreDown::eval_gpu(
   const bool can_vec4 = (N == 1u) && D <= 3072u && vec4_aligned && vec4_caps_ok;
   const bool can_batch4_vec4 =
       (N >= 2u && N <= 4u) && vec4_aligned && vec4_caps_ok;
-  const bool vec4_ok = can_vec4 &&
+  const bool can_vec4_r2 = can_vec4 && R >= 2u &&
+      mg_caps.max_compute_shared_memory_size >= kMgPreDownVec4R2SharedBytes;
+  const bool can_batch4_vec4_r2 = can_batch4_vec4 && R >= 2u &&
+      mg_caps.max_compute_shared_memory_size >= kMgPreDownVec4R2SharedBytes;
+  const bool vec4_r2_ok = can_vec4_r2 &&
+      (sel == "vec4_r2" ||
+       (sel.empty() && !fast_part && !vec4_disabled && !r2_disabled));
+  const bool batch4_vec4_r2_ok = can_batch4_vec4_r2 &&
+      (sel == "batch4_vec4_r2" ||
+       (sel.empty() && !fast_part && !vec4_disabled && !r2_disabled));
+  const bool vec4_ok = can_vec4 && !vec4_r2_ok &&
       (sel == "vec4" || (sel.empty() && !fast_part && !vec4_disabled));
-  const bool batch4_vec4_ok = can_batch4_vec4 &&
+  const bool batch4_vec4_ok = can_batch4_vec4 && !batch4_vec4_r2_ok &&
       (sel == "batch4_vec4" || (sel.empty() && !fast_part && !vec4_disabled));
+  const bool any_batch4_vec4 = batch4_vec4_r2_ok || batch4_vec4_ok;
   constexpr uint32_t kMgPreDownBatchSg32SharedBytes = (8u * 256u + 16u) * 4u;
   const bool can_batch_sg32 = (N >= 2u && N <= 8u) &&
       (mg_caps.subgroup_size == 32u ||
@@ -28161,16 +28219,45 @@ void InklingMessageGatePreDown::eval_gpu(
       mg_caps.max_compute_shared_memory_size >= kMgPreDownBatchSg32SharedBytes;
   const bool batch_sg32_ok = can_batch_sg32 &&
       (sel == "batch_sg32" ||
-       (sel.empty() && !fast_part && !batch4_vec4_ok && N >= 3u));
+       (sel.empty() && !fast_part && !any_batch4_vec4 && N >= 3u));
   const bool batch_ok = (N >= 2u && N <= 8u) &&
       (sel == "batch" ||
-       (sel.empty() && !fast_part && !batch4_vec4_ok && !batch_sg32_ok));
+       (sel.empty() && !fast_part && !any_batch4_vec4 && !batch_sg32_ok));
   if (tile_ok) {
     encoder.dispatch_compute(
         omarchy::ComputeKernel::InklingMessageGatePreDownTileBF16,
         bindings,
         params,
         checked_u32((N + 63u) / 64u, tag, out),
+        1u,
+        1u);
+  } else if (batch4_vec4_r2_ok || vec4_r2_ok) {
+    const auto& mg_hw = omarchy::device(s.device.index).hardware_capabilities();
+    const char* kname = batch4_vec4_r2_ok
+        ? "InklingMessageGatePreDownBatch4R2Vec4Sg32BF16"
+        : "InklingMessageGatePreDownR2Vec4Sg32BF16";
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        mg_caps,
+        true,
+        kname,
+        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256+shared_memory>=512",
+        (mg_hw.subgroup_size == 32u ||
+         mg_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+            (mg_hw.subgroup_operations &
+             VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+            mg_hw.max_compute_work_group_invocations >= 256u &&
+            mg_hw.max_compute_work_group_size[0] >= 256u &&
+            mg_hw.max_compute_shared_memory_size >=
+                kMgPreDownVec4R2SharedBytes);
+    encoder.dispatch_compute(
+        batch4_vec4_r2_ok
+            ? omarchy::ComputeKernel::
+                  InklingMessageGatePreDownBatch4R2Vec4Sg32BF16
+            : omarchy::ComputeKernel::InklingMessageGatePreDownR2Vec4Sg32BF16,
+        bindings,
+        params,
+        checked_u32((R + 1u) / 2u, tag, out),
         1u,
         1u);
   } else if (batch4_vec4_ok || vec4_ok) {
