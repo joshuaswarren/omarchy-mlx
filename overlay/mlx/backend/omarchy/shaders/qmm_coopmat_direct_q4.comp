@@ -1,0 +1,165 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_bfloat16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// One-pass bf16 4-bit/group-64 transposed qmm: out[M,N] = x[M,K] @ dequant(w)[N,K]^T.
+// 256 lanes (8 subgroups) per 128(m) x 64(n) output tile; each subgroup owns a
+// 32x32 quarter as 4x4 8x8 f32 accumulators. A tiles load straight from x. The
+// 64(n) x 32(k) weight panel is dequantized once per k step by the whole
+// workgroup into a double-buffered shared panel (n-major, padded rows, written
+// as packed uvec4) and read as column-major B tiles. Each weight element is
+// rounded to bf16 after the affine dequantize, as the two-pass route (affine
+// Dequant + dense bf16 matmul) does, and accumulated in f32.
+// Gate (QuantizedMatmul::eval_gpu): n % 64 == 0, k % 64 == 0, m >= 32,
+// row-contiguous x, bf16 scales and biases.
+
+const uint KG = 32u;               // k per panel
+const uint MAT = 8u;
+const uint SG = 4u;
+const uint TILE_N = 64u;
+const uint TILE_M = 128u;
+const uint LANES = 256u;
+const uint LD = KG + 8u;           // padded panel row, bf16 elements
+const uint LDV = LD / 8u;          // the same row in uvec4 (8 bf16) units
+const uint KU = KG / MAT;
+#ifndef SWIZZLE_ROWS
+#define SWIZZLE_ROWS 8
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX { bfloat16_t values[]; } input_x;
+layout(set = 0, binding = 1, std430) readonly buffer InputW { uint values[]; } input_w;
+layout(set = 0, binding = 2, std430) readonly buffer InputS { uint16_t values[]; } input_s;
+layout(set = 0, binding = 3, std430) readonly buffer InputB { uint16_t values[]; } input_b;
+layout(set = 0, binding = 4, std430) writeonly buffer Output { bfloat16_t values[]; } output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+  uint lhs_gap;
+  uint rhs_gap;
+} params;
+
+shared uvec4 panel[2][TILE_N * LDV];
+
+float bf16_to_f32(uint16_t v) { return uintBitsToFloat(uint(v) << 16); }
+
+// Round to nearest even, as the bf16 conversion of the Dequant kernel.
+uint bf16_bits(float f) {
+  uint u = floatBitsToUint(f);
+  return (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+}
+
+uint pack2(float s, float b, uint w, uint e) {
+  return bf16_bits(s * float((w >> (4u * e)) & 15u) + b) |
+         (bf16_bits(s * float((w >> (4u * (e + 1u))) & 15u) + b) << 16);
+}
+
+// 64 x 32 panel = 128 lane steps of 16 consecutive k (two words) of one n row.
+void stage(uint buf, uint n_tile0, uint k0) {
+  const uint per_row = KG / 16u;
+  uint idx = gl_LocalInvocationIndex;
+  if (idx < TILE_N * per_row) {
+    uint n_local = idx / per_row;
+    uint k_local = (idx % per_row) * 16u;
+    uint n = n_tile0 + n_local;
+    uint kk = k0 + k_local;
+    uint wi = params.rhs_offset + n * (params.matrix_k / 8u) + kk / 8u;
+    uint w0 = input_w.values[wi];
+    uint w1 = input_w.values[wi + 1u];
+    uint gi = n * (params.matrix_k / 64u) + kk / 64u;
+    float s = bf16_to_f32(input_s.values[params.aux_offset + gi]);
+    float b = bf16_to_f32(input_b.values[params.aux_size + gi]);
+    uint vb = n_local * LDV + k_local / 8u;
+    panel[buf][vb] = uvec4(pack2(s, b, w0, 0u), pack2(s, b, w0, 2u), pack2(s, b, w0, 4u),
+                           pack2(s, b, w0, 6u));
+    panel[buf][vb + 1u] = uvec4(pack2(s, b, w1, 0u), pack2(s, b, w1, 2u), pack2(s, b, w1, 4u),
+                                pack2(s, b, w1, 6u));
+  }
+}
+
+void main() {
+  uint sub = gl_SubgroupID;
+  uint grid_x = gl_NumWorkGroups.x;
+  uint linear = gl_WorkGroupID.y * grid_x + gl_WorkGroupID.x;
+  uint band = linear / (SWIZZLE_ROWS * grid_x);
+  uint band_rows = min(uint(SWIZZLE_ROWS), gl_NumWorkGroups.y - band * SWIZZLE_ROWS);
+  uint in_band = linear - band * SWIZZLE_ROWS * grid_x;
+  uint tile_row = band * SWIZZLE_ROWS + in_band % band_rows;
+  uint tile_col = in_band / band_rows;
+  uint row0 = tile_row * TILE_M + (sub / 2u) * (SG * MAT);
+  uint n_tile0 = tile_col * TILE_N;
+  uint col_sub = (sub % 2u) * (SG * MAT);
+  // Subgroups past m recompute the last 32 rows (the same values, stored
+  // twice) instead of returning early: every lane stages and meets the
+  // barriers.
+  uint row_base = min(row0, params.matrix_m - SG * MAT);
+  uint a_off = params.lhs_offset + row_base * params.matrix_k;
+
+  coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator> acc[SG][SG];
+  for (uint i = 0u; i < SG; ++i)
+    for (uint j = 0u; j < SG; ++j)
+      acc[i][j] = coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(0.0);
+
+  uint steps = params.matrix_k / KG;
+  stage(0u, n_tile0, 0u);
+  memoryBarrierShared();
+  barrier();
+  for (uint g = 0u; g < steps; ++g) {
+    uint cur = g & 1u;
+    if (g + 1u < steps) {
+      stage(cur ^ 1u, n_tile0, (g + 1u) * KG);
+    }
+    coopmat<bfloat16_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> ga[SG][KU];
+    coopmat<bfloat16_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> gb[SG][KU];
+    for (uint i = 0u; i < SG; ++i)
+      for (uint u = 0u; u < KU; ++u)
+        coopMatLoad(ga[i][u], input_x.values,
+            a_off + i * MAT * params.matrix_k + g * KG + u * MAT, params.matrix_k,
+            gl_CooperativeMatrixLayoutRowMajor);
+    for (uint j = 0u; j < SG; ++j)
+      for (uint u = 0u; u < KU; ++u)
+        coopMatLoad(gb[j][u], panel[cur], (col_sub + j * MAT) * LDV + u, LDV,
+            gl_CooperativeMatrixLayoutColumnMajor);
+    for (uint u = 0u; u < KU; ++u)
+      for (uint i = 0u; i < SG; ++i)
+        for (uint j = 0u; j < SG; ++j)
+          acc[i][j] = coopMatMulAdd(ga[i][u], gb[j][u], acc[i][j]);
+    memoryBarrierShared();
+    barrier();
+  }
+
+  uint out_base = params.output_offset + row_base * params.matrix_n + n_tile0 + col_sub;
+  for (uint i = 0u; i < SG; ++i)
+    for (uint j = 0u; j < SG; ++j) {
+      coopmat<bfloat16_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator> h =
+          coopmat<bfloat16_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(acc[i][j]);
+      coopMatStore(h, output_data.values, out_base + (i * MAT) * params.matrix_n + j * MAT,
+          params.matrix_n, gl_CooperativeMatrixLayoutRowMajor);
+    }
+}

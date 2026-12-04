@@ -2036,6 +2036,7 @@ enum class ComputeKernel : uint16_t {
   Exl3SlcCold2d,
   Exl3SlcColdDown,
   Exl3SlcCombine,
+  QmmDirectQ4BF16,
   Count,
 };
 

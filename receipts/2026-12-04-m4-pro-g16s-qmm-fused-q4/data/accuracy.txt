@@ -1,0 +1,6 @@
+teacher-forced NLL, 4096 tokens prefilled in 1023-token chunks
+-- CH=1023 FUSED=0
+NLL mean 2.29746 ppl 9.9489 first2k 2.52638 last2k 2.06855
+-- CH=1023 one-pass kernel forced on
+NLL mean 2.29746 ppl 9.9489 first2k 2.52638 last2k 2.06855
+top-1 agreement one-pass vs two-pass 1.0

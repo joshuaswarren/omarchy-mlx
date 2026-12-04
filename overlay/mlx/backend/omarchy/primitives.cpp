@@ -11284,6 +11284,36 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     if (bf16w_env > 0 ||
         (!use_qmm_nax_bf16 && bf16w_env < 0 &&
             omarchy::qmm_bf16w_default_part(coopmat_caps))) {
+#ifdef MLX_OMARCHY_BF16_DIRECT
+      // One-pass route (omarchy::qmm_fused_q4_use): the weight panel is
+      // dequantized to bf16 in shared memory inside the matmul kernel.
+      const size_t fused_rows = batch * static_cast<size_t>(m);
+      if (n % 64 == 0 && k % 64 == 0 && fused_rows >= 32 &&
+          x_d.flags().row_contiguous && scales_d.dtype() == bfloat16 &&
+          biases_d.dtype() == bfloat16 &&
+          omarchy::qmm_fused_q4_use(coopmat_caps.device_name, fused_rows)) {
+        out.set_data(allocate_omarchy(out.nbytes()));
+        omarchy::ComputeParams fp{};
+        fp.count = checked_u32(out.size(), tag, out);
+        fp.output_size = fp.count;
+        fp.matrix_m = checked_u32(fused_rows, tag, out);
+        fp.matrix_n = checked_u32(n, tag, out);
+        fp.matrix_k = checked_u32(k, tag, out);
+        fp.lhs_offset = checked_item_offset(x_d, x_d.size(), tag, out);
+        fp.rhs_offset = checked_item_offset(w_d, w_d.size(), tag, out);
+        fp.aux_offset =
+            checked_item_offset(scales_d, scales_d.size(), tag, out);
+        fp.aux_size = checked_item_offset(biases_d, biases_d.size(), tag, out);
+        fp.output_offset = checked_item_offset(out, out.size(), tag, out);
+        fp.alpha = 1.0f;
+        std::array<omarchy::ComputeBinding, 5> fb{
+            binding(x_d), binding(w_d), binding(scales_d), binding(biases_d),
+            binding(out)};
+        encoder.dispatch_compute(omarchy::ComputeKernel::QmmDirectQ4BF16, fb,
+            fp, fp.matrix_n / 64u, (fp.matrix_m + 127u) / 128u);
+        return;
+      }
+#endif
       array deq(Shape{n, k}, bfloat16, nullptr, {});
       dispatch_affine_dequantize(
           tag, w_d, scales_d, biases_d, deq, bits_, group_size_, stream());
