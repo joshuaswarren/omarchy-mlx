@@ -1189,11 +1189,35 @@ inline bool qmm_g13c_multi_3m_r2s32_default_part(
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   if (device_name.find("G13C") != std::string::npos) {
-    return (total_n % 2048u) == 0u;
+    // G13C 3-member default moved to R2S16W2UpfrontFast3M: clean 5-pair
+    // ABBA at the 4B QKV shape has R2S16 over R2S32 10/10 pairs (tok/s
+    // med 68.86 vs 67.04 ctx512, 63.21 vs 61.60 ctx2048; receipts/
+    // 2026-12-04-wAQ-dec05-qkv-r4s8.md). =1 opts back in.
+    return false;
   }
   if (device_name.find("G14C") != std::string::npos) {
     return total_n == 6144u;
   }
+  return false;
+}
+
+// G13C-gated 256-thread (32 cols/WG) 3-member plain Multi decode kernel
+// (QmmVecQ4MultiSubgroupBF16R4S8W2UpfrontFast3M): four rows per 32-lane slot
+// quadruple the independent weight loads in flight per thread over the R2
+// arms, which is the single-wave QKV shape's limiter (four qmm_vec.comp
+// k-walk schedule, bit-exact per-row order). Screened at the 4B QKV shape
+// (k=2560, 4096+1024+1024): wall 0.82-0.96x of R2S8W2Fast3w, decode profile
+// receipts/2026-12-04-wAQ-dec05-qkv-r4s8.md. Opt-in only (MLX_OMARCHY_
+// MULTI_3M_R4S8=1): the clean 5-pair ABBA has R2S16W2UpfrontFast3M over
+// R4S8 10/10 pairs (-0.76/-0.99% tok/s), so the G13C 3-member default is
+// R2S16. Pure.
+inline bool qmm_g13c_multi_3m_r4s8_default_part(
+    const std::string& device_name,
+    uint64_t total_n = 6144u) {
+  if (const char* env = std::getenv("MLX_OMARCHY_MULTI_3M_R4S8")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  (void)device_name, (void)total_n;
   return false;
 }
 
@@ -1851,6 +1875,41 @@ inline bool qmm_bf16w_rows_ok(size_t rows, size_t n, size_t k) {
   }
   constexpr size_t max_elems = size_t{1} << 26;
   return n <= max_elems / k;
+}
+
+// Row padding for the bf16 4-bit/group-64 transposed qmm with a 2D
+// weight (MLX_OMARCHY_QMM_PAD_ROWS, read live): the single-kernel routes
+// below the two-pass threshold run whole row tiles fast and a partial
+// last tile slowly, so 9..255 rows are padded up to the next row count
+// that ran fast (16, 32, 64, 96, 128, 192, 256). x is copied into the
+// padded rows, the product runs on the padded shape, and the output is
+// the leading rows of the padded result (output rows depend only on
+// their own x row, so the padding rows never reach them). Returns
+// the padded row count, or 0 to keep the shape. Unset: on for G16S;
+// 0 off; any other non-empty value on for every part.
+//   G16S, one Qwen3-8B layer's four projections (q/k/v/o, gate/up, down),
+//   milliseconds, plain against padded: 9 rows 4.61 against 2.97,
+//   24 rows 6.42 against 3.86, 48 rows 8.46 against 6.65, 80 rows 10.04
+//   against 8.80, 160 rows 17.28 against 14.45, 200 rows 20.05 against
+//   18.63; 256 rows and up gain nothing
+//   (receipts/2026-12-04-m4-pro-g16s-qmm-pad-rows). Pure.
+inline int qmm_pad_rows_for(bool enabled, size_t rows) {
+  if (!enabled || rows < 9 || rows > 255) {
+    return 0;
+  }
+  constexpr int kFastRows[] = {16, 32, 64, 96, 128, 192, 256};
+  for (int fast : kFastRows) {
+    if (rows <= static_cast<size_t>(fast)) {
+      return rows == static_cast<size_t>(fast) ? 0 : fast;
+    }
+  }
+  return 0;
+}
+inline bool qmm_pad_rows_enabled(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_QMM_PAD_ROWS")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G16S") != std::string::npos;
 }
 
 // Split-K bf16 decode attention, head width 128 and 256 (MLX_OMARCHY_SDPA_DECODE_SPLIT unset; the thresholds were measured at head width 128; width 256 uses the same rule, receipts/2026-10-28-sdpa-split-hd256, except on the parts with their own sdpa_split_wide_min_keys row): the smallest cache length, in keys, from which the route is the default on a part.

@@ -1,0 +1,26 @@
+M=   8 pad=0 layer_qmm=2.22ms relmaxerr=3.69e-03
+M=   9 pad=0 layer_qmm=4.61ms relmaxerr=3.14e-03
+M=  12 pad=0 layer_qmm=4.67ms relmaxerr=3.04e-03
+M=  24 pad=0 layer_qmm=6.42ms relmaxerr=3.59e-03
+M=  31 pad=0 layer_qmm=7.13ms relmaxerr=2.82e-03
+M=  40 pad=0 layer_qmm=8.03ms relmaxerr=3.61e-03
+M=  80 pad=0 layer_qmm=9.78ms relmaxerr=3.54e-03
+M= 100 pad=0 layer_qmm=11.88ms relmaxerr=3.60e-03
+M= 160 pad=0 layer_qmm=17.32ms relmaxerr=3.69e-03
+M= 200 pad=0 layer_qmm=20.13ms relmaxerr=3.41e-03
+M= 255 pad=0 layer_qmm=24.53ms relmaxerr=3.62e-03
+M= 256 pad=0 layer_qmm=18.19ms relmaxerr=3.47e-03
+M=1023 pad=0 layer_qmm=59.80ms relmaxerr=3.21e-03
+M=   8 pad=unset layer_qmm=2.23ms relmaxerr=2.82e-03
+M=   9 pad=unset layer_qmm=2.97ms relmaxerr=3.60e-03
+M=  12 pad=unset layer_qmm=2.98ms relmaxerr=4.02e-03
+M=  24 pad=unset layer_qmm=3.86ms relmaxerr=3.06e-03
+M=  31 pad=unset layer_qmm=3.89ms relmaxerr=3.45e-03
+M=  40 pad=unset layer_qmm=6.30ms relmaxerr=3.60e-03
+M=  80 pad=unset layer_qmm=8.45ms relmaxerr=3.12e-03
+M= 100 pad=unset layer_qmm=10.46ms relmaxerr=3.48e-03
+M= 160 pad=unset layer_qmm=14.36ms relmaxerr=4.18e-03
+M= 200 pad=unset layer_qmm=18.53ms relmaxerr=3.84e-03
+M= 255 pad=unset layer_qmm=18.56ms relmaxerr=3.81e-03
+M= 256 pad=unset layer_qmm=18.34ms relmaxerr=3.51e-03
+M=1023 pad=unset layer_qmm=59.81ms relmaxerr=3.31e-03

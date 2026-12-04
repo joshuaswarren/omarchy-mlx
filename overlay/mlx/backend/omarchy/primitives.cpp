@@ -11214,6 +11214,49 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               static_cast<size_t>(n)) {
     omarchy::unsupported(tag + " shape", out);
   }
+  // Small-M row padding (omarchy::qmm_pad_rows_for): 9..255 rows of a
+  // bf16 4-bit/group-64 transposed product with one 2D weight run on the
+  // next fast row count. The padded x rows past m are never read back:
+  // each output row depends only on its own x row, and out aliases the
+  // leading m rows of the padded product.
+  if (transpose_ && bits_ == 4 && group_size_ == 64 && batch == 1 &&
+      out.dtype() == bfloat16 && x_d.dtype() == bfloat16 &&
+      w_d.ndim() == 2 && scales_d.ndim() == 2 && biases_d.ndim() == 2 &&
+      x_d.flags().row_contiguous && out.size() > 0) {
+    const int padded_m = omarchy::qmm_pad_rows_for(
+        omarchy::qmm_pad_rows_enabled(
+            encoder.device().capabilities().device_name),
+        static_cast<size_t>(m));
+    if (padded_m > 0) {
+      array xp(Shape{padded_m, k}, bfloat16, nullptr, {});
+      xp.set_data(allocate_omarchy(xp.nbytes()));
+      encoder.add_temporary(xp);
+      copy_gpu_inplace(
+          x_d,
+          xp,
+          Shape{m, k},
+          Strides{k, 1},
+          Strides{k, 1},
+          /*i_offset=*/0,
+          /*o_offset=*/0,
+          CopyType::GeneralGeneral,
+          stream());
+      array op(Shape{padded_m, n}, bfloat16, out.primitive_ptr(), {});
+      eval_gpu({xp, w_d, scales_d, biases_d}, op);
+      encoder.add_temporary(op);
+      Strides out_strides(out.ndim(), 0);
+      int64_t stride = 1;
+      for (int i = out.ndim() - 1; i >= 0; --i) {
+        out_strides[i] = stride;
+        stride *= out.shape(i);
+      }
+      out.copy_shared_buffer(
+          op, out_strides, {true, true, out.size() == 1 || n == 1},
+          out.size(), 0);
+      return;
+    }
+  }
+
   // The bf16 non-transposed tile routes diverge from the dense bf16
   // matmul reference by one output ULP (2^-9 at the relevant magnitude;
   // upstream tolerance 1.5e-3) on the K <= 128 shapes (up to two 64-wide
@@ -13635,6 +13678,7 @@ bool dispatch_quantized_gemv_group(
   bool multi_r2s16_trim3_active = false;
   bool multi_r2s31_trim3_active = false;
   bool multi_r2s32_trim3_active = false;
+  bool multi_r4s8_trim3_active = false;
   bool multi_r2s15_trim4_active = false;
   bool multi_r2s8_trim3_active = false;
   if (!res_norm_active && !dedicated_swiglu_active && !swiglu_out &&
@@ -13674,6 +13718,12 @@ bool dispatch_quantized_gemv_group(
             encoder.device().capabilities().max_compute_work_group_size[0] >= 992u &&
             omarchy::qmm_g14c_multi_3m_r2s31_default_part(qmm_dev_name, total_n)) {
           multi_r2s31_trim3_active = true;
+        } else if (multi_r2s16_trim3_active && all_n64 && (total_n % 2048u) == 0u &&
+            encoder.device().hardware_capabilities().subgroup_size == 32u &&
+            encoder.device().capabilities().max_compute_work_group_invocations >= 1024u &&
+            encoder.device().capabilities().max_compute_work_group_size[0] >= 1024u &&
+            omarchy::qmm_g13c_multi_3m_r4s8_default_part(qmm_dev_name, total_n)) {
+          multi_r4s8_trim3_active = true;
         } else if (multi_r2s16_trim3_active && all_n64 && (total_n % 2048u) == 0u &&
             encoder.device().hardware_capabilities().subgroup_size == 32u &&
             encoder.device().capabilities().max_compute_work_group_invocations >= 1024u &&
@@ -13725,7 +13775,7 @@ bool dispatch_quantized_gemv_group(
       ? swiglu_cols
       : ((!token_route && outgate == nullptr && dtype == bfloat16 &&
           subgroup_ready)
-             ? (multi_r2s31_trim3_active ? 62u : multi_r2s32_trim3_active ? 64u : multi_r2s15_trim4_active ? 30u : multi_r2s16_active ? 32u : (geom.multi_columns != 0u ? geom.multi_columns : geom.columns))
+             ? (multi_r2s31_trim3_active ? 62u : multi_r4s8_trim3_active ? 32u : multi_r2s32_trim3_active ? 64u : multi_r2s15_trim4_active ? 30u : multi_r2s16_active ? 32u : (geom.multi_columns != 0u ? geom.multi_columns : geom.columns))
              : 8u);
   for (size_t i = 0; i < members.size(); ++i) {
     const array& node = members[i].node;
@@ -14577,13 +14627,15 @@ bool dispatch_quantized_gemv_group(
     encoder.dispatch_compute(
         multi_r2s31_trim3_active
             ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M
-            : (multi_r2s32_trim3_active
-                   ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M
-                   : (multi_r2s16_trim3_active
-                          ? ComputeKernel::
-                                QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M
-                          : ComputeKernel::
-                                QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast3M)),
+            : (multi_r4s8_trim3_active
+                   ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R4S8W2UpfrontFast3M
+                   : (multi_r2s32_trim3_active
+                          ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M
+                          : (multi_r2s16_trim3_active
+                                 ? ComputeKernel::
+                                       QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M
+                                 : ComputeKernel::
+                                       QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast3M))),
         bindings3m,
         params,
         total_groups,
