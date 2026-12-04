@@ -1,0 +1,113 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Pass 1 of grouped duplicate-expert GatherQmm (index_count in 1..128):
+// scans (lhs_index[i], rhs_index[i]) in shared memory and packs identical
+// rhs_index experts into groups of up to 4 items so Pass 2 reads each expert's
+// weight matrix and dequantizes its weights once across all grouped tokens.
+//
+// Output layout in group_table (uint32[]):
+//   group_table[0] = group_count
+//   group_table[1 + g * 10 + 0] = expert_id (rhs)
+//   group_table[1 + g * 10 + 1] = cnt (1..4)
+//   group_table[1 + g * 10 + 2..5] = lhs_idx[0..3] (unused padded with lhs[0])
+//   group_table[1 + g * 10 + 6..9] = out_batch[0..3] (original item index 0..M-1)
+//
+// Dispatched as a single workgroup (1, 1, 1) with local_size_x = 128.
+
+#version 460
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer LhsIndex {
+  uint values[];
+} lhs_index;
+layout(set = 0, binding = 1, std430) readonly buffer RhsIndex {
+  uint values[];
+} rhs_index;
+layout(set = 0, binding = 2, std430) writeonly buffer GroupTable {
+  uint values[];
+} group_table;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+shared uint s_lhs[128];
+shared uint s_rhs[128];
+shared uint s_used[128];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint m = params.shape[0];
+  if (tid < m) {
+    s_lhs[tid] = lhs_index.values[params.in_strides[0] + tid];
+    s_rhs[tid] = rhs_index.values[params.out_strides[0] + tid];
+    s_used[tid] = 0u;
+  }
+  barrier();
+
+  if (tid == 0u) {
+    uint g = 0u;
+    for (uint i = 0u; i < m; ++i) {
+      if (s_used[i] != 0u) {
+        continue;
+      }
+      uint expert = s_rhs[i];
+      uint l0 = s_lhs[i];
+      uint g_lhs[4];
+      uint g_out[4];
+      g_lhs[0] = l0;
+      g_lhs[1] = l0;
+      g_lhs[2] = l0;
+      g_lhs[3] = l0;
+      g_out[0] = i;
+      g_out[1] = i;
+      g_out[2] = i;
+      g_out[3] = i;
+      s_used[i] = 1u;
+      uint cnt = 1u;
+      for (uint j = i + 1u; j < m && cnt < 4u; ++j) {
+        if (s_used[j] == 0u && s_rhs[j] == expert) {
+          g_lhs[cnt] = s_lhs[j];
+          g_out[cnt] = j;
+          s_used[j] = 1u;
+          cnt += 1u;
+        }
+      }
+      uint base = 1u + g * 10u;
+      group_table.values[base + 0u] = expert;
+      group_table.values[base + 1u] = cnt;
+      group_table.values[base + 2u] = g_lhs[0];
+      group_table.values[base + 3u] = g_lhs[1];
+      group_table.values[base + 4u] = g_lhs[2];
+      group_table.values[base + 5u] = g_lhs[3];
+      group_table.values[base + 6u] = g_out[0];
+      group_table.values[base + 7u] = g_out[1];
+      group_table.values[base + 8u] = g_out[2];
+      group_table.values[base + 9u] = g_out[3];
+      g += 1u;
+    }
+    group_table.values[0] = g;
+  }
+}
