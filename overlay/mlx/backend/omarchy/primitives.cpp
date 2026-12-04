@@ -1021,8 +1021,8 @@ void dispatch_matmul(
           binding(bound_a), binding(bound_b), binding(out)};
       omarchy::ComputeParams rp;
       rp.count = checked_u32(n, name, out);
-      rp.lhs_size = checked_u32(a.size(), name, out);
-      rp.rhs_size = checked_u32(b.size(), name, out);
+      rp.lhs_size = checked_u32(bound_a.size(), name, out);
+      rp.rhs_size = checked_u32(bound_b.size(), name, out);
       rp.output_size = checked_u32(out.size(), name, out);
       rp.lhs_offset = params.lhs_offset;
       rp.rhs_offset = params.rhs_offset;
