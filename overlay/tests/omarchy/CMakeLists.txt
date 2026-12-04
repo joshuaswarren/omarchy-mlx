@@ -488,6 +488,19 @@ doctest_discover_tests(omarchy_gdn_conv_delta_tests)
 add_test(NAME omarchy_gdn_conv_delta_tests
          COMMAND omarchy_gdn_conv_delta_tests)
 
+# Indexed decode attention (fast::indexed_attention): the gathered masked
+# SDPA's values from one dispatch over the index list.
+add_executable(omarchy_indexed_attention_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_indexed_attention.cpp)
+target_link_libraries(omarchy_indexed_attention_tests PRIVATE mlx doctest)
+target_compile_options(omarchy_indexed_attention_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_indexed_attention_tests
+                     PRIVATE ${SANITIZER_LINK_FLAGS})
+doctest_discover_tests(omarchy_indexed_attention_tests)
+add_test(NAME omarchy_indexed_attention_tests
+         COMMAND omarchy_indexed_attention_tests)
+
 # Batch-shared bf16 decode GEMV (MLX_OMARCHY_QMV_BATCH, default on): per-row bit
 # identity over many random datasets, plus trace-proven engagement.
 add_executable(omarchy_qmv_batch_tests

@@ -322,6 +322,11 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-qmm-q4-top1.patch"
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-compile-passthrough-omarchy.patch"
+# indexed_attention: decode attention over a selected K/V row list (Qwen4
+# sparse attention); the omarchy backend reads the index list inside the
+# decode shader (sdpa_decode_indexed.comp).
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-indexed-attention.patch"
 rm -rf "$SOURCE_DIR"
 mv "$STAGING_DIR" "$SOURCE_DIR"
 trap - EXIT

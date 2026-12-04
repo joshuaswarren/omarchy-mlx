@@ -1,0 +1,177 @@
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -257,6 +257,19 @@
+     float norm_eps = 0.0f,
+     StreamOrDevice s = {});
+ 
++// Decode attention of each query over a selected list of K/V cache rows:
++// softmax(q . K[rows[i]] * scale) . V[rows[i]] with rows[i] < 0 masked out
++// (Qwen4 sparse attention). Equivalent to gather + masked
++// scaled_dot_product_attention over the picked rows, which is what the
++// fallback composes.
++MLX_API array indexed_attention(
++    const array& q,
++    const array& keys,
++    const array& values,
++    const array& indices,
++    float scale,
++    StreamOrDevice s = {});
++
+ // Greedy token of a transposed affine-quantized projection: the index
+ // argmax(logits - logsumexp(logits, -1, keepdims=true), -1) selects, with
+ // logits = quantized_matmul(x, w, scales, biases, transpose=true).
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -2463,6 +2463,65 @@
+       /* inputs */ inputs);
+ }
+ 
++array indexed_attention(
++    const array& q,
++    const array& keys,
++    const array& values,
++    const array& indices,
++    float scale,
++    StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  if (q.ndim() != 4 || keys.ndim() != 4 || values.ndim() != 4 ||
++      indices.ndim() != 2) {
++    throw std::invalid_argument(
++        "[indexed_attention] q [B,H,S,D], keys/values [B,Hkv,T,D], indices [B,S]");
++  }
++  // The composition the model runs today: gather the picked rows out of the
++  // flat cache buffers, then a masked attention over the selected length.
++  // A picked index of -1 selects row 0 and is masked out.
++  auto fallback = [s, scale](std::vector<array> in) {
++    auto& q = in[0];
++    auto& k = in[1];
++    auto& v = in[2];
++    auto& idx = in[3];
++    const int B = q.shape(0);
++    const int Hkv = k.shape(1);
++    const int T = k.shape(2);
++    const int S = idx.shape(1);
++    const int D = k.shape(3);
++    auto clipped = maximum(
++        minimum(idx, array(T - 1, idx.dtype()), s), array(0, idx.dtype()), s);
++    auto first =
++        reshape(arange(0, B * Hkv, 1, int32, s) * T, {B, Hkv, 1}, s);
++    auto rows = first + reshape(clipped, {B, 1, S}, s);
++    auto flat = Shape{B * Hkv * T, D};
++    auto kg = take(reshape(k, flat, s), rows, 0, s);
++    auto vg = take(reshape(v, flat, s), rows, 0, s);
++    auto mask = astype(
++        reshape(
++            where(
++                greater_equal(idx, array(0, idx.dtype()), s),
++                array(0.0f),
++                array(-std::numeric_limits<float>::infinity()),
++                s),
++            {B, 1, 1, S},
++            s),
++        q.dtype(),
++        s);
++    return std::vector<array>{scaled_dot_product_attention(
++        q, kg, vg, scale, "", mask, std::nullopt, false, s)};
++  };
++  std::vector<array> inputs{q, keys, values, indices};
++  if (IndexedAttention::use_fallback(inputs, s)) {
++    return fallback(inputs)[0];
++  }
++  return array::make_arrays(
++      /* output shapes */ {q.shape()},
++      /* dtypes */ {q.dtype()},
++      /* primitive */
++      std::make_shared<IndexedAttention>(s, std::move(fallback), scale),
++      /* inputs */ inputs)[0];
++}
+ 
+ std::vector<array> GatedDeltaUpdate::vjp(
+     const std::vector<array>& primals,
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -891,6 +891,58 @@
+   float norm_eps_;
+ };
+ 
++// Decode attention over a selected K/V row list (Qwen4 sparse attention).
++// Inputs: q [1, H, 1, D] bf16, keys/values [1, Hkv, T, D] bf16, indices
++// [1, S] int32/uint32 with -1 marking masked slots. The omarchy backend runs
++// the indexed decode kernel (sdpa_decode_indexed.comp, HD=256); everything
++// else composes gather + masked scaled_dot_product_attention.
++class IndexedAttention : public Custom {
++ public:
++  IndexedAttention(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      float scale)
++      : Custom(stream, std::move(fallback)), scale_(scale) {}
++
++  static bool use_fallback(const std::vector<array>& in, Stream s) {
++    if (s.device == Device::cpu || in.size() != 4) {
++      return true;
++    }
++    const array& q = in[0];
++    const array& k = in[1];
++    const array& v = in[2];
++    const array& idx = in[3];
++    if (q.ndim() != 4 || k.ndim() != 4 || v.ndim() != 4 || idx.ndim() != 2) {
++      return true;
++    }
++    return q.shape(0) != 1 || q.shape(2) != 1 || q.shape(3) != 256 ||
++        k.shape(0) != 1 || v.shape(0) != 1 || idx.shape(0) != 1 ||
++        q.dtype() != bfloat16 || k.dtype() != bfloat16 ||
++        v.dtype() != bfloat16 ||
++        (idx.dtype() != int32 && idx.dtype() != uint32) ||
++        k.shape(1) != v.shape(1) || k.shape(2) != v.shape(2) ||
++        k.shape(3) != v.shape(3) || q.shape(3) != k.shape(3) ||
++        q.shape(1) % k.shape(1) != 0;
++  }
++  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override {
++    throw std::runtime_error("NYI");
++  }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override;
++  float scale() const {
++    return scale_;
++  }
++  DEFINE_NAME(IndexedAttention)
++  DEFINE_INPUT_OUTPUT_SHAPE()
++  auto state() const {
++    return std::make_pair(nullptr, scale_);
++  }
++
++ private:
++  float scale_;
++};
++
+ class GatedDeltaUpdateVJP : public Custom {
+  public:
+   GatedDeltaUpdateVJP(
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -831,6 +831,23 @@
+             state [B, Hv, Dv, Dk], conv carry-out state [B, K-1, C]).
+         )");
+   m.def(
++      "indexed_attention",
++      &mlx::core::fast::indexed_attention,
++      "q"_a,
++      "keys"_a,
++      "values"_a,
++      "indices"_a,
++      "scale"_a,
++      "stream"_a = nb::none(), // optional, defaults to None
++      R"(
++            Decode attention over a selected K/V row list (Qwen4 sparse
++            attention). q is [B, H, 1, D], keys/values the [B, Hkv, T, D]
++            cache buffers, indices [B, S] int32 rows into T with -1 for
++            masked slots. Equivalent to gather + masked
++            scaled_dot_product_attention over the picked rows; backends
++            without the fused kernel compose exactly that.
++        )");
++  m.def(
+       "metal_kernel",
+       [](const std::string& name,
+          const std::vector<std::string>& input_names,

@@ -447,6 +447,7 @@
 #include "sdpa_decode_online_rope_sg32_bf16_hd256_coh.h"
 #include "sdpa_decode_online_rope_outgate_sg32_bf16_hd256_coh.h"
 #include "sdpa_decode_online_rope_outgate_sg32_bf16_hd256_split_coh.h"
+#include "sdpa_decode_indexed_sg32_bf16_hd256.h"
 #include "sdpa_decode_online_sg32_bf16_hd256.h"
 #include "sdpa_decode_online_sg16_bf16_hd256.h"
 #include "sdpa_decode_online_outgate_sg32_bf16_hd128.h"
@@ -1803,6 +1804,9 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeOnlineSg32BF16Hd256:
       return {sdpa_decode_online_sg32_bf16_hd256,
               sdpa_decode_online_sg32_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeIndexedSg32BF16Hd256:
+      return {sdpa_decode_indexed_sg32_bf16_hd256,
+              sdpa_decode_indexed_sg32_bf16_hd256_size};
     case ComputeKernel::SdpaDecodeOnlineSg16BF16Hd256:
       return {sdpa_decode_online_sg16_bf16_hd256,
               sdpa_decode_online_sg16_bf16_hd256_size};
@@ -4075,6 +4079,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13C:
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4:
     case ComputeKernel::SdpaDecodeOnlineSg32BF16Hd256:
+    case ComputeKernel::SdpaDecodeIndexedSg32BF16Hd256:
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd256:
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd256Fast:
     case ComputeKernel::SdpaDecodeOnlineOutgateSg32BF16Hd128:
