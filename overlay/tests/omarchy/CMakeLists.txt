@@ -1,3 +1,8 @@
+add_executable(omarchy_exl3_slc_route_order_tests test_exl3_slc_route_order.cpp)
+target_include_directories(omarchy_exl3_slc_route_order_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
+add_test(NAME omarchy_exl3_slc_route_order_tests COMMAND omarchy_exl3_slc_route_order_tests)
+
 add_executable(omarchy_sdpa_prefill_select_tests test_sdpa_prefill_select.cpp)
 target_include_directories(omarchy_sdpa_prefill_select_tests PRIVATE
                            ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
