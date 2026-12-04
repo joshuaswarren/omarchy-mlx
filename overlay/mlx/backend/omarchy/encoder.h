@@ -669,7 +669,7 @@ class MLX_API CommandEncoder
   // then set by the device at the head of the next command buffer. It is not
   // destroyed with the encoder because a watchdog error can leave it pending;
   // vkDestroyDevice releases it with the command pool.
-  static constexpr int kInFlightCommandBuffers = 4;
+  static constexpr int kInFlightCommandBuffers = 8;
   struct Slot {
     VkCommandBuffer cmd{VK_NULL_HANDLE};
     VkEvent started{VK_NULL_HANDLE};
