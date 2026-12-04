@@ -28508,6 +28508,178 @@ void ErgoPostResNorm::eval_gpu(
           omarchy::kMaxComputeGroupCountX);
 }
 
+bool QmmQ4Top1::use_fallback(Stream s) {
+  if (s.device == Device::cpu) {
+    return true;
+  }
+  const char* env = omarchy::env_str("MLX_OMARCHY_Q4_TOP1");
+  if (env != nullptr && env[0] == '0') {
+    return true;
+  }
+  auto& dev = omarchy::device(s.device.index);
+  const auto& caps = dev.capabilities();
+  return !(
+      dev.compute().binding_limit() >= 6u &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      caps.max_compute_shared_memory_size >= 2048u);
+}
+
+void QmmQ4Top1::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const auto& caps = encoder.device().capabilities();
+  const auto& hw = encoder.device().hardware_capabilities();
+
+  const array& x_in = inputs.at(0);
+  const array& w_in = inputs.at(1);
+  const array& sc_in = inputs.at(2);
+  const array& bi_in = inputs.at(3);
+  array& token = outputs.at(0);
+  token.set_data(allocate_omarchy(token.nbytes()));
+  if (token.size() == 0) {
+    return;
+  }
+
+  std::optional<array> x_mat, w_mat, sc_mat, bi_mat;
+  // array::offset() is in bytes: uvec4 x requires 16-byte alignment (8 bf16
+  // elements), and uvec2 w requires 8-byte alignment (2 uint32 words).
+  if (!x_in.flags().row_contiguous || (x_in.offset() & 15u) != 0u) {
+    x_mat = materialize_batched_matrix(x_in, tag, token, s);
+  }
+  if (!w_in.flags().row_contiguous || (w_in.offset() & 7u) != 0u) {
+    w_mat = materialize_batched_matrix(w_in, tag, token, s);
+  }
+  if (!sc_in.flags().row_contiguous) {
+    sc_mat = materialize_batched_matrix(sc_in, tag, token, s);
+  }
+  if (!bi_in.flags().row_contiguous) {
+    bi_mat = materialize_batched_matrix(bi_in, tag, token, s);
+  }
+  const array& xv = x_mat ? *x_mat : x_in;
+  const array& wv = w_mat ? *w_mat : w_in;
+  const array& scv = sc_mat ? *sc_mat : sc_in;
+  const array& biv = bi_mat ? *bi_mat : bi_in;
+
+  const uint32_t n = checked_u32(static_cast<size_t>(wv.shape(0)), tag, token);
+  const uint32_t k = checked_u32(static_cast<size_t>(xv.shape(-1)), tag, token);
+  const uint32_t active_n =
+      (unpadded_n_ > 0 && static_cast<uint32_t>(unpadded_n_) < n)
+      ? static_cast<uint32_t>(unpadded_n_)
+      : n;
+  const uint32_t batch =
+      checked_u32(xv.size() / static_cast<size_t>(k), tag, token);
+
+  const char* s8_env = omarchy::env_str("MLX_OMARCHY_Q4_TOP1_S8");
+  const bool force_s8 = s8_env != nullptr && s8_env[0] == '1';
+  const bool s16_caps =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 512u) &&
+      caps.max_compute_work_group_invocations >= 512u &&
+      caps.max_compute_work_group_size[0] >= 512u;
+  const bool use_s16 = !force_s8 && active_n >= 4096u && s16_caps;
+
+  if (use_s16) {
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        caps,
+        true,
+        "QmmVecQ4Top1S16BF16",
+        "subgroup_size==32||32-wide||pin32_wg>=512+subgroup_ops_mask[ARITHMETIC]+max_wg>=512+shared_memory>=2048",
+        (hw.subgroup_size == 32u || hw.subgroup_size_32_wide_admitted ||
+         hw.subgroup_size_32_admitted_max_wg >= 512u) &&
+            (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+                0u &&
+            hw.max_compute_work_group_invocations >= 512u &&
+            hw.max_compute_work_group_size[0] >= 512u &&
+            hw.max_compute_shared_memory_size >= 2048u);
+  } else {
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        caps,
+        true,
+        "QmmVecQ4Top1S8BF16",
+        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256+shared_memory>=2048",
+        (hw.subgroup_size == 32u ||
+         hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+            (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+                0u &&
+            hw.max_compute_work_group_invocations >= 256u &&
+            hw.max_compute_work_group_size[0] >= 256u &&
+            hw.max_compute_shared_memory_size >= 2048u);
+  }
+
+  const uint32_t cols_per_wg = use_s16 ? 32u : 16u;
+  const uint32_t num_groups = (active_n + cols_per_wg - 1u) / cols_per_wg;
+  if (num_groups > omarchy::kMaxComputeGroupCountX ||
+      batch > omarchy::kMaxComputeGroupCountX) {
+    omarchy::unsupported(tag + " dispatch grid exceeds Vulkan limits", token);
+  }
+
+  auto make_scratch = [&](Dtype dt, size_t elems) {
+    array a(Shape{static_cast<int>(elems)}, dt, nullptr, {});
+    array::Flags f;
+    f.contiguous = true;
+    f.row_contiguous = true;
+    f.col_contiguous = true;
+    a.set_data(allocate_omarchy(a.nbytes()), a.size(), Strides{1}, f, 0);
+    encoder.add_temporary(a);
+    return a;
+  };
+  const size_t part_elems =
+      static_cast<size_t>(batch) * static_cast<size_t>(num_groups);
+  array part_vals = make_scratch(float32, part_elems);
+  array part_idxs = make_scratch(uint32, part_elems);
+
+  omarchy::ComputeParams p1;
+  p1.count = batch;
+  p1.matrix_m = n;
+  p1.matrix_n = active_n;
+  p1.matrix_k = k;
+  p1.lhs_offset = checked_item_offset(xv, xv.size(), tag, token);
+  p1.rhs_offset = checked_item_offset(wv, wv.size(), tag, token);
+  p1.aux_offset = checked_item_offset(scv, scv.size(), tag, token);
+  p1.aux_size = checked_item_offset(biv, biv.size(), tag, token);
+  p1.output_offset = num_groups;
+  p1.alpha = softcap_ > 0.0f ? softcap_ : 0.0f;
+
+  std::array<omarchy::ComputeBinding, 6> p1_bindings{
+      binding(xv),
+      binding(wv),
+      binding(scv),
+      binding(biv),
+      binding(part_vals),
+      binding(part_idxs)};
+  encoder.dispatch_compute(
+      use_s16 ? omarchy::ComputeKernel::QmmVecQ4Top1S16BF16
+              : omarchy::ComputeKernel::QmmVecQ4Top1S8BF16,
+      p1_bindings,
+      p1,
+      num_groups,
+      batch,
+      1u);
+
+  omarchy::ComputeParams p2;
+  p2.count = batch;
+  p2.reduce_size = num_groups;
+  p2.output_offset = checked_item_offset(token, token.size(), tag, token);
+  std::array<omarchy::ComputeBinding, 3> p2_bindings{
+      binding(part_vals), binding(part_idxs), binding(token)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::QmmVecQ4Top1Merge,
+      p2_bindings,
+      p2,
+      batch,
+      1u,
+      1u);
+}
+
 
 } // namespace fast
 

@@ -1,0 +1,104 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Pass 2 of fused 2-pass 4-bit/group-64 affine quantized GEMV + top-1 argmax.
+// Reduces num_groups per-workgroup (val, idx) winners to one uint32 token per
+// batch row with ArgMax first-NaN and lowest-index tie-breaking.
+
+#version 460
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer PartVals {
+  float values[];
+} part_vals;
+layout(set = 0, binding = 1, std430) readonly buffer PartIdxs {
+  uint values[];
+} part_idxs;
+layout(set = 0, binding = 2, std430) writeonly buffer OutTokens {
+  uint values[];
+} out_tokens;
+
+layout(push_constant) uniform Params {
+  uint count;          // batch B
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;    // num_groups per batch row
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+shared float s_vals[256];
+shared uint s_idxs[256];
+
+bool challenger_wins(float mine, uint mine_i, float theirs, uint theirs_i) {
+  return isnan(theirs)
+      ? (!isnan(mine) || theirs_i < mine_i)
+      : (!isnan(mine) && (theirs > mine ||
+                          (theirs == mine && theirs_i < mine_i)));
+}
+
+void main() {
+  uint batch_idx = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  if (batch_idx >= params.count) {
+    return;
+  }
+
+  uint num_groups = params.reduce_size;
+  uint base = batch_idx * num_groups;
+
+  float best_v = uintBitsToFloat(0xFF800000u);  // -inf
+  uint best_i = 0xFFFFFFFFu;
+
+  for (uint i = tid; i < num_groups; i += 256u) {
+    uint ci = part_idxs.values[base + i];
+    if (ci == 0xFFFFFFFFu) {
+      continue;
+    }
+    float cv = part_vals.values[base + i];
+    if (best_i == 0xFFFFFFFFu || challenger_wins(best_v, best_i, cv, ci)) {
+      best_v = cv;
+      best_i = ci;
+    }
+  }
+
+  s_vals[tid] = best_v;
+  s_idxs[tid] = best_i;
+  barrier();
+
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      uint ci = s_idxs[tid + stride];
+      if (ci != 0xFFFFFFFFu) {
+        uint mi = s_idxs[tid];
+        float cv = s_vals[tid + stride];
+        if (mi == 0xFFFFFFFFu || challenger_wins(s_vals[tid], mi, cv, ci)) {
+          s_vals[tid] = cv;
+          s_idxs[tid] = ci;
+        }
+      }
+    }
+    barrier();
+  }
+
+  if (tid == 0u) {
+    out_tokens.values[params.output_offset + batch_idx] =
+        (s_idxs[0] == 0xFFFFFFFFu) ? 0u : s_idxs[0];
+  }
+}
