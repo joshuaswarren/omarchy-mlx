@@ -380,7 +380,7 @@ void main() {
       }
     }
 #else
-    if (k % 512u == 0u && n % 8u == 0u) {
+    if (k % 64u == 0u && n % 8u == 0u) {
       for (uint w = lane * 2u; w < words_per_row; w += 64u) {
         uint group = w >> 3u;
         uint wa[ROWS_PER_SG];
