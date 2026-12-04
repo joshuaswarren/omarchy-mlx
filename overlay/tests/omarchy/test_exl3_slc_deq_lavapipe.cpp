@@ -301,7 +301,7 @@ TEST_CASE("exl3_slc_deq executes on lavapipe and matches the host decode") {
 
   VkComputePipelineCreateInfo cpi{};
   cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-  cpi.stage.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+  cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
   cpi.stage.module = module;
   cpi.stage.pName = "main";

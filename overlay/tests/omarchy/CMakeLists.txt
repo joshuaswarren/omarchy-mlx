@@ -12,6 +12,7 @@ if(TARGET omarchy_shaders)
   add_dependencies(omarchy_exl3_slc_deq_lavapipe_tests omarchy_shaders)
 endif()
 add_test(NAME omarchy_exl3_slc_deq_lavapipe_tests COMMAND omarchy_exl3_slc_deq_lavapipe_tests)
+set_tests_properties(omarchy_exl3_slc_deq_lavapipe_tests PROPERTIES TIMEOUT 300)
 
 add_executable(omarchy_sdpa_prefill_select_tests test_sdpa_prefill_select.cpp)
 target_include_directories(omarchy_sdpa_prefill_select_tests PRIVATE
