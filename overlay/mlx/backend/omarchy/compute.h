@@ -1967,6 +1967,10 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4Top1S8BF16,
   QmmVecQ4Top1S16BF16,
   QmmVecQ4Top1Merge,
+  // Wave 9A subgroup-32 multi-token weight-sharing Inkling-2 MessageGate
+  // pre-norm + down_proj (2 <= N <= 8, 5 barriers vs 59..119, 0-ULP bit-exact
+  // to InklingMessageGatePreDownBF16 / BatchBF16). Appended before Count.
+  InklingMessageGatePreDownBatchSg32BF16,
   Count,
 };
 

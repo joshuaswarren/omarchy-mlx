@@ -2803,11 +2803,29 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
   const bool pair_ok = c.max_compute_shared_memory_size >= 20496u;
   const bool fast_part =
       omarchy::inkling_mg_predown_fast_part(c.device_name);
-  // Wave 8B: the N=2..8 batch build preempts the row default under an
-  // unset selector on every part that is not the measured-fast G13G
-  // (the dispatch's batch_ok: N in [2,8] and (sel=="batch" or unset &&
-  // !fast_part)). Every unset-selector cell below uses N=8.
-  const bool batch_picks = !fast_part;
+  // Wave 9A: on non-fast parts at N >= 3, subgroup-32 batch_sg32 preempts
+  // legacy batch when the profile claims sg32 + SHUFFLE_RELATIVE + wg>=256 +
+  // smem>=8256 (throwing a named capsim refusal if hardware cannot back it);
+  // legacy batch takes N=2..8 only when !batch_sg32_ok. Every unset-selector
+  // cell below uses N=8 (plus an explicit N=2 check for legacy batch).
+  const auto& h_caps = hw();
+  constexpr uint32_t kMgPreDownBatchSg32SharedBytes = (8u * 256u + 16u) * 4u;
+  const bool batch_sg32_claimed =
+      (c.subgroup_size == 32u || c.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (c.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) != 0u &&
+      c.max_compute_work_group_invocations >= 256u &&
+      c.max_compute_work_group_size[0] >= 256u &&
+      c.max_compute_shared_memory_size >= kMgPreDownBatchSg32SharedBytes;
+  const bool batch_sg32_backed =
+      (h_caps.subgroup_size == 32u ||
+       h_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (h_caps.subgroup_operations &
+       VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) != 0u &&
+      h_caps.max_compute_work_group_invocations >= 256u &&
+      h_caps.max_compute_work_group_size[0] >= 256u &&
+      h_caps.max_compute_shared_memory_size >= kMgPreDownBatchSg32SharedBytes;
+  const bool batch_sg32_picks = batch_sg32_claimed && !fast_part;
+  const bool batch_picks = !fast_part && !batch_sg32_picks;
   const int64_t row_id = static_cast<int64_t>(
       omarchy::ComputeKernel::InklingMessageGatePreDownBF16);
   const int64_t tok_id = static_cast<int64_t>(
@@ -2818,6 +2836,8 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
       omarchy::ComputeKernel::InklingMessageGatePreDownPairBF16);
   const int64_t batch_id = static_cast<int64_t>(
       omarchy::ComputeKernel::InklingMessageGatePreDownBatchBF16);
+  const int64_t batch_sg32_id = static_cast<int64_t>(
+      omarchy::ComputeKernel::InklingMessageGatePreDownBatchSg32BF16);
 
   auto run = [&](const char* sel,
                  const array& h,
@@ -2837,6 +2857,24 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
     return omarchy::trace::counters().last_dispatched_kernel.load();
   };
 
+  auto check_sg32_refusal = [&](const char* sel,
+                                const array& h,
+                                const array& m,
+                                const array& w) {
+    if (sel != nullptr) {
+      setenv("MLX_OMARCHY_MG_PREDOWN", sel, 1);
+    } else {
+      unsetenv("MLX_OMARCHY_MG_PREDOWN");
+    }
+    array out = fast::inkling_message_gate_pre_down(
+        h, m, w, 1e-6f, stream);
+    std::string error = evaluation_error(out);
+    unsetenv("MLX_OMARCHY_MG_PREDOWN");
+    REQUIRE(error.find("capability simulation") != std::string::npos);
+    REQUIRE(error.find("InklingMessageGatePreDownBatchSg32BF16") !=
+        std::string::npos);
+  };
+
   // R=64, D=2304: the Inkling-2-Mini dims; eligibility reduces to the
   // shared-memory floors.
   array h = random::normal(Shape{8, 2304}, float32, std::nullopt, stream);
@@ -2846,12 +2884,23 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
       bfloat16, stream);
   eval({h, m, w});
   omarchy::get_command_encoder(stream).synchronize();
-  CHECK_EQ(
-      run(nullptr, h, m, w),
-      batch_picks ? batch_id
-                  : (pair_ok && fast_part ? pair_id
-                                          : (token_ok && fast_part ? tok_id
-                                                                  : row_id)));
+  if (batch_sg32_picks && !batch_sg32_backed) {
+    check_sg32_refusal(nullptr, h, m, w);
+  } else {
+    CHECK_EQ(
+        run(nullptr, h, m, w),
+        batch_sg32_picks
+            ? batch_sg32_id
+            : (batch_picks ? batch_id
+                           : (pair_ok && fast_part
+                                  ? pair_id
+                                  : (token_ok && fast_part ? tok_id : row_id))));
+  }
+  if (batch_sg32_claimed && !batch_sg32_backed) {
+    check_sg32_refusal("batch_sg32", h, m, w);
+  } else {
+    CHECK_EQ(run("batch_sg32", h, m, w), batch_sg32_claimed ? batch_sg32_id : row_id);
+  }
   CHECK_EQ(run("pair", h, m, w), pair_ok ? pair_id : row_id);
   CHECK_EQ(run("token", h, m, w), token_ok ? tok_id : row_id);
   CHECK_EQ(run("tile", h, m, w), tile_ok ? tile_id : row_id);
@@ -2859,9 +2908,20 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
   CHECK_EQ(run("row", h, m, w), row_id);
   CHECK_EQ(run("bogus", h, m, w), row_id);
 
+  // N=2 stays on legacy batch under unset selector (default batch_sg32 requires N >= 3).
+  array h2 = random::normal(Shape{2, 2304}, float32, std::nullopt, stream);
+  array m2 = random::normal(Shape{2, 2304}, float32, std::nullopt, stream);
+  eval({h2, m2});
+  omarchy::get_command_encoder(stream).synchronize();
+  CHECK_EQ(
+      run(nullptr, h2, m2, w),
+      !fast_part ? batch_id
+                 : (pair_ok && fast_part ? pair_id
+                                         : (token_ok && fast_part ? tok_id : row_id)));
+
   // D=4096 drops pair regardless of the shared-memory budget; unset then
-  // picks token when its floor is met, else row (batch still preempts
-  // both on non-fast parts).
+  // picks token when its floor is met, else row (batch_sg32/batch still
+  // preempt both on non-fast parts).
   array h4 = random::normal(Shape{8, 4096}, float32, std::nullopt, stream);
   array m4 = random::normal(Shape{8, 4096}, float32, std::nullopt, stream);
   array w4 = astype(
@@ -2869,28 +2929,43 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
       bfloat16, stream);
   eval({h4, m4, w4});
   omarchy::get_command_encoder(stream).synchronize();
-  CHECK_EQ(
-      run(nullptr, h4, m4, w4),
-      batch_picks ? batch_id : (token_ok && fast_part ? tok_id : row_id));
+  if (batch_sg32_picks && !batch_sg32_backed) {
+    check_sg32_refusal(nullptr, h4, m4, w4);
+  } else {
+    CHECK_EQ(
+        run(nullptr, h4, m4, w4),
+        batch_sg32_picks
+            ? batch_sg32_id
+            : (batch_picks ? batch_id
+                           : (token_ok && fast_part ? tok_id : row_id)));
+  }
   CHECK_EQ(run("pair", h4, m4, w4), row_id);
 
   // R=128 drops every fast variant: the row kernel stands on the
-  // measured-fast part, and the batch arm still preempts elsewhere
-  // (batch_ok has no R bound).
+  // measured-fast part, and batch_sg32/batch still preempt elsewhere
+  // (neither has an R bound).
   array w128 = astype(
       random::normal(Shape{128, 2 * 2304}, float32, std::nullopt, stream),
       bfloat16, stream);
   eval(w128);
   omarchy::get_command_encoder(stream).synchronize();
-  CHECK_EQ(run(nullptr, h, m, w128), batch_picks ? batch_id : row_id);
+  if (batch_sg32_picks && !batch_sg32_backed) {
+    check_sg32_refusal(nullptr, h, m, w128);
+  } else {
+    CHECK_EQ(
+        run(nullptr, h, m, w128),
+        batch_sg32_picks ? batch_sg32_id : (batch_picks ? batch_id : row_id));
+  }
 
   std::cout << "[capsim mg-predown] profile=" << g_profile
             << " smem=" << c.max_compute_shared_memory_size << " -> "
-            << (batch_picks ? "batch"
-                            : (pair_ok && fast_part ? "pair"
-                                                    : (token_ok && fast_part
-                                                           ? "token"
-                                                           : "row")))
+            << (batch_sg32_picks
+                    ? (batch_sg32_backed ? "batch_sg32" : "batch_sg32(refused)")
+                    : (batch_picks ? "batch"
+                                   : (pair_ok && fast_part
+                                          ? "pair"
+                                          : (token_ok && fast_part ? "token"
+                                                                   : "row"))))
             << "\n";
 }
 

@@ -840,6 +840,7 @@
 #include "inkling_message_gate_pre_down_tile_bf16.h"
 #include "inkling_message_gate_pre_down_pair_bf16.h"
 #include "inkling_message_gate_pre_down_batch_bf16.h"
+#include "inkling_message_gate_pre_down_batch_sg32_bf16.h"
 #include "inkling_moe_router_scores_sg32_f32.h"
 #include "inkling_moe_router_scores_batch_sg32_f32.h"
 #include "inkling_moe_router_scores_tile_f32.h"
@@ -3095,6 +3096,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           inkling_message_gate_pre_down_batch_bf16,
           inkling_message_gate_pre_down_batch_bf16_size};
+    case ComputeKernel::InklingMessageGatePreDownBatchSg32BF16:
+      return {
+          inkling_message_gate_pre_down_batch_sg32_bf16,
+          inkling_message_gate_pre_down_batch_sg32_bf16_size};
     case ComputeKernel::InklingMoeRouterScoresSg32F32:
       return {inkling_moe_router_scores_sg32_f32, inkling_moe_router_scores_sg32_f32_size};
     case ComputeKernel::InklingMoeRouterScoresBatchSg32F32:
@@ -3767,6 +3772,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSplitQ8MsP1R3BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitQ8MsP1R4BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd128:
+    case ComputeKernel::GatherQmmExpertGroup4:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and
@@ -3866,6 +3872,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::InklingMessageGatePostSg32F32:
     case ComputeKernel::InklingMessageGatePostBatchSg32F32:
     case ComputeKernel::QmmVecQ4Top1S8BF16:
+    case ComputeKernel::InklingMessageGatePreDownBatchSg32BF16:
     case ComputeKernel::InklingPostAttnConvNormSg32BF16:
     case ComputeKernel::InklingPostMlpConvResSg32BF16:
     case ComputeKernel::InklingPostAttnConvNormSplitSg32BF16:
