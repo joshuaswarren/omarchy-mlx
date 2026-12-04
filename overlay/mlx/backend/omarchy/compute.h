@@ -2036,7 +2036,6 @@ enum class ComputeKernel : uint16_t {
   Exl3SlcCold2d,
   Exl3SlcColdDown,
   Exl3SlcCombine,
-<<<<<<< HEAD
   // Register-resident softmax twins of the Q_CHUNK=8 causal flash kernels
   // (-DREGSM=1): scores, max, sum and P stay in the cooperative-matrix
   // registers and P feeds the PV product as an f32 A operand. Default on
@@ -2046,11 +2045,9 @@ enum class ComputeKernel : uint16_t {
   SdpaCausalFlashCoopmatBF16Qchunk8Heads2Rs,
   SdpaCausalFlashCoopmatBF16Qchunk8RsTail,
   SdpaCausalFlashCoopmatBF16Qchunk8Heads2RsTail,
-=======
   // Appended to keep profile kernel ids stable: G13C 256-thread 3-member
   // plain Multi GEMV (four rows per 32-lane slot).
   QmmVecQ4MultiSubgroupBF16R4S8W2UpfrontFast3M,
->>>>>>> 8475fb977 (omarchy: G13C default 3-member Multi R4S8W2UpfrontFast3M decode arm (QmmVecQ4MultiSubgroupBF16R4S8W2UpfrontFast3M))
   Count,
 };
 
