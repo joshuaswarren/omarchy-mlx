@@ -27526,6 +27526,41 @@ void InklingQkvrNorm::eval_gpu(
   std::array<omarchy::ComputeBinding, 10> bindings{
       binding(qv), binding(qsv), binding(kv), binding(vv), binding(rv),
       binding(rsv), binding(qo), binding(ko), binding(vo), binding(ro)};
+  const bool use_qkvr_sg32 = Dq > 0u && Dq <= 256u && (Dq & 3u) == 0u &&
+      Dr > 0u && Dr <= 32u &&
+      (params.lhs_offset & 3u) == 0u &&
+      (params.rhs_offset & 3u) == 0u &&
+      (params.aux_offset & 3u) == 0u &&
+      (params.aux_size & 3u) == 0u &&
+      (params.shape[1] & 3u) == 0u &&
+      (params.shape[2] & 3u) == 0u &&
+      (params.shape[3] & 3u) == 0u &&
+      inkling_sg32_ok(encoder.device(), 32u) &&
+      decode_path_override("MLX_OMARCHY_INKLING_QKVR_SG32") != 0;
+  if (use_qkvr_sg32) {
+    const auto& qk_caps = encoder.device().capabilities();
+    const auto& qk_hw = encoder.device().hardware_capabilities();
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        qk_caps,
+        true,
+        "InklingQkvrNormSg32BF16",
+        "subgroup_size==32||pin32_wg>=32+subgroup_ops_mask[ARITHMETIC]+max_wg>=32",
+        (qk_hw.subgroup_size == 32u ||
+         qk_hw.subgroup_size_32_admitted_max_wg >= 32u) &&
+            (qk_hw.subgroup_operations &
+             VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+            qk_hw.max_compute_work_group_invocations >= 32u &&
+            qk_hw.max_compute_work_group_size[0] >= 32u);
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingQkvrNormSg32BF16,
+        bindings,
+        params,
+        checked_u32(N, tag, qo),
+        total_heads,
+        1u);
+    return;
+  }
   encoder.dispatch_compute(
       omarchy::ComputeKernel::InklingQkvrNormBF16,
       bindings,
@@ -27844,6 +27879,22 @@ void InklingRelLogitsMask::eval_gpu(
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
 
   std::array<omarchy::ComputeBinding, 3> bindings{binding(rs), binding(pr), binding(out)};
+  const size_t gx2d = (S + 31u) / 32u;
+  const size_t gy2d = Hq * L;
+  const bool use_rel_mask_2d = Dr > 0u && Dr <= 32u && (Dr & 3u) == 0u &&
+      (params.lhs_offset & 3u) == 0u &&
+      gx2d > 0u && gy2d > 0u && gx2d <= 65535u && gy2d <= 65535u &&
+      decode_path_override("MLX_OMARCHY_INKLING_REL_MASK_2D") != 0;
+  if (use_rel_mask_2d) {
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingRelLogitsMask2DBF16,
+        bindings,
+        params,
+        static_cast<uint32_t>(gx2d),
+        static_cast<uint32_t>(gy2d),
+        1u);
+    return;
+  }
   const uint32_t gx = checked_u32((total + 255u) / 256u, tag, out);
   encoder.dispatch_compute(
       omarchy::ComputeKernel::InklingRelLogitsMaskBF16, bindings, params, gx, 1u, 1u);

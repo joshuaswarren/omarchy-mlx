@@ -2000,6 +2000,10 @@ enum class ComputeKernel : uint16_t {
   InklingMoeRouterScoresBatch4Vec4Sg32F32,
   InklingMoeRouterScoresBatch8Vec4Sg32F32,
   InklingNormApplyVec4F32,
+  // Wave 9G: zero-barrier single-pass subgroup-32 uvec2 InklingQkvrNorm +
+  // 2D-grid uniform-rel-loaded 0-ULP InklingRelLogitsMask. Appended before Count.
+  InklingQkvrNormSg32BF16,
+  InklingRelLogitsMask2DBF16,
   Count,
 };
 
