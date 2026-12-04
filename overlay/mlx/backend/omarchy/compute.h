@@ -1955,6 +1955,12 @@ enum class ComputeKernel : uint16_t {
   // GatherQmmMxfp8W4R4S8BF16). Appended before Count so earlier ComputeKernel
   // ids stay stable.
   GatherQmmMxfp8W4Group4BF16,
+  // 32-row-per-workgroup build of the scalar-FMA bf16 prefill kernel
+  // (shaders/qmm_fma.comp -DUSE_BF16=1 -DROWS=8): the small-m arm of the
+  // non-coopmat route, so a prompt under 33 rows does not run the 64-row
+  // tile's k chain on rows that do not exist. Bit-identical per output to
+  // QmmPrefillFmaBF16. Appended before Count so earlier ids stay stable.
+  QmmPrefillFmaRows8BF16,
   Count,
 };
 

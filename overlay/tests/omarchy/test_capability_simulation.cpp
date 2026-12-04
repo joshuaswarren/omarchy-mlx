@@ -1190,6 +1190,128 @@ TEST_CASE("bf16 q4 g64 prefill routes per the profile") {
   unsetenv("MLX_OMARCHY_QMM_TILE_RB");
 }
 
+// Small-m arm of the scalar-FMA bf16 prefill (qmm_fma.comp -DROWS=8,
+// MLX_OMARCHY_QMM_FMA_R8_MAX_M): where the FMA route is the profile's pick
+// a matrix_m <= 32 dispatches the 32-row workgroup build instead of the
+// 64-row one, the env off-switch restores the shipped pick, and both
+// builds return bit-identical outputs (the per-output ascending-k chain
+// does not depend on ROWS). The J616s receipt shape behind G401's audit
+// is m=23, where the 64-row tile pays 41 dead rows per workgroup.
+TEST_CASE("bf16 q4 g64 small-m prefill takes the 32-row FMA arm") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& c = caps();
+  if (!c.shader_int16 || !c.storage_buffer_16bit_access) {
+    // no-16bit-storage: no bf16 tensor can be built or dispatched.
+    std::cout << "[capsim fma-smallm] profile=" << g_profile
+              << " drops the 16-bit path; not runnable\n";
+    return;
+  }
+  Stream stream = gpu_stream();
+  const bool coopmat_reachable = c.cooperative_matrix_f32_8 &&
+      c.subgroup_size == 32u &&
+      (32u * 16u + 16u * 32u) * sizeof(float) <=
+          c.max_compute_shared_memory_size;
+  const bool coopmat16_arm = !coopmat_reachable &&
+      !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
+      c.cooperative_matrix_bf16 &&
+      omarchy::cooperative_matrix_advertises(
+          c.cooperative_matrix_shapes,
+          omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
+      c.subgroup_size == 32u &&
+      (32u * 16u + 16u * 32u) * 2u + 2u * 16u * 16u * 4u <=
+          c.max_compute_shared_memory_size;
+  const bool coopmat16_wave64_arm = !coopmat_reachable &&
+      !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
+      omarchy::env_str("MLX_OMARCHY_NO_COOPMAT16") == nullptr &&
+      (c.subgroup_size == 64u || c.subgroup_size_64_admitted) &&
+      omarchy::cooperative_matrix_advertises(
+          c.cooperative_matrix_shapes,
+          omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+      (16u * 32u * 2u + 16u * 16u * 4u) <=
+          c.max_compute_shared_memory_size;
+  if (coopmat_reachable || coopmat16_arm || coopmat16_wave64_arm) {
+    skip("profile reaches a cooperative-matrix prefill arm; FMA not picked");
+    return;
+  }
+  constexpr int k = 128;
+  constexpr int n = 32;
+  std::mt19937 gen(12);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::vector<float> matrix(static_cast<size_t>(n) * k);
+  for (auto& v : matrix) {
+    v = dist(gen);
+  }
+  auto host = host_affine_quantize(matrix, n, k, 64, 4);
+  HostQuantizedWeights rounded = host;
+  rounded.scales = round_trip(stream, host.scales, bfloat16);
+  rounded.biases = round_trip(stream, host.biases, bfloat16);
+  array w_words(host.words.begin(), Shape{n, k / 8}, uint32);
+  array scales(rounded.scales.begin(), Shape{n, k / 64}, bfloat16);
+  array biases(rounded.biases.begin(), Shape{n, k / 64}, bfloat16);
+  const auto id = [](omarchy::ComputeKernel k_) {
+    return static_cast<int64_t>(k_);
+  };
+  // m=23 (the J616s receipt prompt): default cap takes the 32-row build.
+  {
+    constexpr int m = 23;
+    std::vector<float> x_values(static_cast<size_t>(m) * k);
+    for (auto& v : x_values) {
+      v = dist(gen);
+    }
+    auto x_rt = round_trip(stream, x_values, bfloat16);
+    array x(x_rt.begin(), Shape{m, k}, bfloat16);
+    unsetenv("MLX_OMARCHY_QMM_FMA_R8_MAX_M");
+    array out_small = quantized_matmul(
+        x, w_words, scales, biases, true, 64, 4, "affine", stream);
+    std::string error = evaluation_error(out_small);
+    REQUIRE_MESSAGE(error.empty(), error);
+    omarchy::get_command_encoder(stream).synchronize();
+    CHECK_EQ(
+        omarchy::trace::counters().last_dispatched_kernel.load(),
+        id(omarchy::ComputeKernel::QmmPrefillFmaRows8BF16));
+    // Env off-switch restores the shipped 64-row pick.
+    setenv("MLX_OMARCHY_QMM_FMA_R8_MAX_M", "0", 1);
+    array out_shipped = quantized_matmul(
+        x, w_words, scales, biases, true, 64, 4, "affine", stream);
+    error = evaluation_error(out_shipped);
+    REQUIRE_MESSAGE(error.empty(), error);
+    omarchy::get_command_encoder(stream).synchronize();
+    CHECK_EQ(
+        omarchy::trace::counters().last_dispatched_kernel.load(),
+        id(omarchy::ComputeKernel::QmmPrefillFmaBF16));
+    unsetenv("MLX_OMARCHY_QMM_FMA_R8_MAX_M");
+    // bf16 values widen to f32 exactly, so element equality here is the
+    // two builds' outputs bit for bit.
+    auto got_small = readback_f32(stream, out_small);
+    auto got_shipped = readback_f32(stream, out_shipped);
+    REQUIRE_EQ(got_small.size(), got_shipped.size());
+    for (size_t i = 0; i < got_small.size(); ++i) {
+      CHECK_EQ(got_small[i], got_shipped[i]);
+    }
+  }
+  // m=33 sits past the default cap: the shipped 64-row pick stays.
+  {
+    constexpr int m = 33;
+    std::vector<float> x_values(static_cast<size_t>(m) * k);
+    for (auto& v : x_values) {
+      v = dist(gen);
+    }
+    auto x_rt = round_trip(stream, x_values, bfloat16);
+    array x(x_rt.begin(), Shape{m, k}, bfloat16);
+    array out = quantized_matmul(
+        x, w_words, scales, biases, true, 64, 4, "affine", stream);
+    std::string error = evaluation_error(out);
+    REQUIRE_MESSAGE(error.empty(), error);
+    omarchy::get_command_encoder(stream).synchronize();
+    CHECK_EQ(
+        omarchy::trace::counters().last_dispatched_kernel.load(),
+        id(omarchy::ComputeKernel::QmmPrefillFmaBF16));
+  }
+  unsetenv("MLX_OMARCHY_QMM_FMA_R8_MAX_M");
+}
+
 TEST_CASE("sdpa decode routes per the profile") {
   if (!compute_available() || !float16_available()) {
     return;
