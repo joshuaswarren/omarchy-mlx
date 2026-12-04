@@ -1173,6 +1173,7 @@ omarchy_shader(gather_qmm_fp4_w2_r4s8_bf16 shaders/gather_qmm_fp4_w2.comp -DROWS
 omarchy_shader(gather_qmm_nvfp4_w2_r4s8_bf16 shaders/gather_qmm_fp4_w2.comp -DROWS_PER_SG=4u -DSUBGROUPS=8u -DIS_NVFP4=1)
 omarchy_shader(gather_qmm_mxfp4_w2_r4s8_bf16 shaders/gather_qmm_fp4_w2.comp -DROWS_PER_SG=4u -DSUBGROUPS=8u -DIS_NVFP4=0)
 omarchy_shader(gather_qmm_mxfp8_w4_r4s8_bf16 shaders/gather_qmm_mxfp8_w4.comp -DROWS_PER_SG=4u -DSUBGROUPS=8u)
+omarchy_shader(gather_qmm_mxfp8_w4_group4_bf16 shaders/gather_qmm_mxfp8_w4_group4.comp -DROWS_PER_SG=4u -DSUBGROUPS=8u)
 omarchy_shader(gather_qmm_expert_group4 shaders/gather_qmm_expert_group4.comp)
 omarchy_shader(gather_qmm_nvfp4_w2_group4_bf16 shaders/gather_qmm_fp4_w2_group4.comp -DROWS_PER_SG=4u -DSUBGROUPS=8u -DIS_NVFP4=1)
 omarchy_shader(gather_qmm_mxfp4_w2_group4_bf16 shaders/gather_qmm_fp4_w2_group4.comp -DROWS_PER_SG=4u -DSUBGROUPS=8u -DIS_NVFP4=0)
