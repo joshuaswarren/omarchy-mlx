@@ -1976,6 +1976,11 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4Batch2W2S4BF16,
   QmmVecQ4Batch3W2S4BF16,
   QmmVecQ4Batch4W2S4BF16,
+  // Wave 9B small-M (2..8) dense BF16 NT transposed matmul (256-lane 8-SG
+  // uvec2 weight-sharing GEMV, 0-ULP bit-exact to MatmulVecBF16 row-by-row).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  MatmulVecBatch4BF16,
+  MatmulVecBatch8BF16,
   Count,
 };
 
