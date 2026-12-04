@@ -74,6 +74,10 @@ void main() {
   if (g0 >= count) return;
   const uint exp_off = cold_work[COLD_MAX_WORK + expert];
   const uint n0 = tgx * 128u + 4u * lane;
+  // bounds: a 128-aligned lhs_size makes n0 < lhs_size for every tgx the
+  // grid launches; assert the contract so an over-dispatch or a
+  // non-aligned size cannot alias into the next row
+  if (pc.lhs_size % 128u != 0u || n0 >= pc.lhs_size) return;
 
   const uint d = expert * pc.matrix_k;
   const uint sv_base = desc_d[d + EXP_SV];

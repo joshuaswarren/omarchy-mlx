@@ -154,10 +154,10 @@ void main() {
       meta[B_INFO + b * 4u + 3u] = 0u;
       const uint gx = (my_off > 0u) ? ((my_off + 7u) >> 3u) : 0u;
       set_ind(IND_GATH + b * 4u, gx, gx > 0u ? 1u : 0u, gx > 0u ? 1u : 0u);
-      set_ind(IND_DEQ_GU + b * 4u, my_ne > 0u ? (pc.lhs_size / 128u) : 0u, my_ne > 0u ? 8u : 0u, my_ne);
-      set_ind(IND_DEQ_DN + b * 4u, my_ne > 0u ? (pc.rhs_size / 128u) : 0u, my_ne > 0u ? 8u : 0u, my_ne);
-      set_ind(IND_GU + b * 4u, my_nw > 0u ? (pc.lhs_size / 128u) : 0u, my_nw, my_nw > 0u ? 1u : 0u);
-      set_ind(IND_DN + b * 4u, my_nw > 0u ? (pc.rhs_size / 128u) : 0u, my_nw, my_nw > 0u ? 1u : 0u);
+      set_ind(IND_DEQ_GU + b * 4u, my_ne > 0u ? ((pc.lhs_size + 127u) / 128u) : 0u, my_ne > 0u ? 8u : 0u, my_ne);
+      set_ind(IND_DEQ_DN + b * 4u, my_ne > 0u ? ((pc.rhs_size + 127u) / 128u) : 0u, my_ne > 0u ? 8u : 0u, my_ne);
+      set_ind(IND_GU + b * 4u, my_nw > 0u ? ((pc.lhs_size + 127u) / 128u) : 0u, my_nw, my_nw > 0u ? 1u : 0u);
+      set_ind(IND_DN + b * 4u, my_nw > 0u ? ((pc.rhs_size + 127u) / 128u) : 0u, my_nw, my_nw > 0u ? 1u : 0u);
     }
   }
   barrier();
@@ -172,9 +172,9 @@ void main() {
     const uint nc = min(ncold_tot, pc.aux_size);
     const uint nz = nc > 0u ? 1u : 0u;
     set_ind(IND_COLD_GU, nc > 0u ? ((pc.lhs_size + 31u) / 32u) : 0u, nc, nz);  // the ceiling: the cold2d covers 32 cols per WG
-    set_ind(IND_COLD_SW, nc > 0u ? (pc.lhs_size / 128u) : 0u, nc, nz);
-    set_ind(IND_COLD_DN, nc > 0u ? (pc.rhs_size / 32u) : 0u, nc, nz);
-    set_ind(IND_COLD_BF, nc > 0u ? (pc.rhs_size / 128u) : 0u, nc, nz);
+    set_ind(IND_COLD_SW, nc > 0u ? ((pc.lhs_size + 127u) / 128u) : 0u, nc, nz);
+    set_ind(IND_COLD_DN, nc > 0u ? ((pc.rhs_size + 31u) / 32u) : 0u, nc, nz);
+    set_ind(IND_COLD_BF, nc > 0u ? ((pc.rhs_size + 127u) / 128u) : 0u, nc, nz);
   }
   if (t < E && b < 12u) {
     const uint bi = exp_bi[t], tiles = (sc + 63u) >> 6u, w0 = exp_w0[t];
