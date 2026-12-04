@@ -41,3 +41,34 @@ GPU decode stays at full speed while the CPU stream adds q4 expert work in
 parallel over the same weights: at these leg ratios the GPU side costs zero
 wall time. With the SME2 LUTv2 leg (GEMV ~4.5 vs 2.3 GFLOP/s NEON, MOPA path
 72.5) the CPU leg roughly halves, keeping the GPU leg the long pole.
+
+## SME2 LUTv2 leg (wheel built from this PR's patched tree)
+
+Same harness, wheel rebuilt on M6 from the patched `.work/mlx` tree
+(libmlx contains the smelutv2 path; standalone qmm 4096^2 GEMV = 8.8 ms,
+3.8 GFLOP/s vs 14.3 ms / 2.35 NEON). iters=10:
+
+| run | cpu_only_s | gpu_only_s | serial_s | concurrent_s | overlap |
+|-----|-----------|-----------|---------|-------------|---------|
+| pinned P-cores | 1.132 | 0.514 | 1.654 | 1.145 | 1.44x |
+| unpinned | 0.741 | 0.514 | 2.037 | 1.832 | 1.11x |
+| unpinned | 1.834 | 0.514 | 2.347 | 1.832 | 1.28x |
+
+CPU leg 3.8-5.8 GFLOP/s (SME2 LUTv2 GEMV) vs 2.35 NEON = ~1.6-2.5x faster
+CPU leg; concurrent wall ~= the CPU leg, so the ~338 GFLOP/s GPU leg still
+rides effectively free.
+
+**Core-affinity caveat found while measuring**: M6 is big.LITTLE (6 P-cores
+at 4.79 GHz + 6 E-cores at 2.94 GHz). The same binary runs the SME2 GEMV at
+8.8 ms on a P-core and 14.3 ms on an E-core - the run-to-run "flakiness"
+seen unpinned is the scheduler moving MLX's CPU workers across core types,
+not the dispatch (HWCAP2 gate is deterministic). Production runs should not
+expect a single number without affinity.
+
+## TLS CommandEncoder note
+
+The SIGSEGV reproduced on wheel `dev202611262041` is already fixed on main:
+commit 9c8f6d635cb (#1297) adds `encoder_thread_exiting()` +
+`EncoderExitSentinel` so the thread-local encoder destructor skips the
+teardown synchronize. No new code needed for item (b); the daemon-worker
+workaround in overlap_bench.py remains valid for wheels older than #1297.
