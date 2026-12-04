@@ -55,9 +55,12 @@ regions at `codebook << 16`.
 
 ## Validation bar before the PR
 
-- `glslangValidator --target-env vulkan1.3` clean on all 8 (done for
-  every commit so far).
-- spirv-val with `--target-env vulkan1.3` on the compiled SPIR-V.
+- [x] `glslangValidator --target-env vulkan1.3` clean on all 8 (every
+  commit so far; the coopmat pair on jwm1's glslang 16.6, the rest also
+  on the studio's 12.0).
+- [x] Full `-V` compile + `spirv-val --target-env vulkan1.3` on the
+  compiled SPIR-V for all 8 on jwm1 (2026-12-04): compile=0, val=0 for
+  every kernel.
 - The unit tests: the decode fixtures (the known trellis words -> the
   known weights, bit-exact vs the Metal reference tables), the plan's
   section writes (the golden meta images), and the combine's route
