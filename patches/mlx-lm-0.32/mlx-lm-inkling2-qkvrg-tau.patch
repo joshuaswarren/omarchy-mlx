@@ -90,7 +90,7 @@ diff --git a/mlx_lm/models/inkling2/layers.py b/mlx_lm/models/inkling2/layers.py
      ) -> mx.array:
          kv_cache = cache[0] if cache is not None else None
          mtp_cap = cache is not None and getattr(cache[1], "mtp_capture", False)
-+        if hidden_states.shape[0] == 1 and hidden_states.shape[1] == 1:
++        if hidden_states.shape[0] == 1 and hidden_states.shape[1] <= 8:
 +            packed_all, packed_qrgs = self._ensure_packed_qkvrg()
 +            if (
 +                packed_all is not None
@@ -173,7 +173,7 @@ diff --git a/mlx_lm/models/inkling2/layers.py b/mlx_lm/models/inkling2/layers.py
                  + self.log_scaling_alpha
                  * mx.log(mx.maximum((position_ids + 1) / self.log_scaling_n_floor, 1.0))
              )[..., None, None]
-+        if hidden_states.shape[0] == 1 and seq_len == 1:
++        if hidden_states.shape[0] == 1 and seq_len <= 8:
 +            _, packed_qrgs = self._ensure_packed_qkvrg()
 +            if packed_qrgs is not None:
 +                w, s, b, offs = packed_qrgs
