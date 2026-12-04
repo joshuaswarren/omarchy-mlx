@@ -659,8 +659,10 @@ int main(int argc, char** argv) {
       ++failures;
     }
     unsetenv("MLX_OMARCHY_MULTI_3M_R2S32");
-    if (!mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M1 Max (G13C C0)", 6144u) ||
-        !mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M1 Max (G13C C0)", 10240u) ||
+    // G13C 3-member default moved to R2S16W2UpfrontFast3M; R2S32 stays
+    // default-on for G14C only (=1 opts G13C back in).
+    if (mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M1 Max (G13C C0)", 6144u) ||
+        mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M1 Max (G13C C0)", 10240u) ||
         !mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M2 Max (G14C B1)", 6144u) ||
         mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M2 Max (G14C B1)", 10240u) ||
         mlx::core::omarchy::qmm_g13c_multi_3m_r2s32_default_part("Apple M1 (G13G B1)", 6144u) ||
@@ -681,8 +683,9 @@ int main(int argc, char** argv) {
     }
     unsetenv("MLX_OMARCHY_MULTI_3M_R2S32");
     unsetenv("MLX_OMARCHY_MULTI_3M_R4S8");
-    if (!mlx::core::omarchy::qmm_g13c_multi_3m_r4s8_default_part("Apple M1 Max (G13C C0)", 6144u) ||
-        !mlx::core::omarchy::qmm_g13c_multi_3m_r4s8_default_part("Apple M1 Max (G13C C0)", 10240u) ||
+    // R4S8 is pure env opt-in: off everywhere without the env.
+    if (mlx::core::omarchy::qmm_g13c_multi_3m_r4s8_default_part("Apple M1 Max (G13C C0)", 6144u) ||
+        mlx::core::omarchy::qmm_g13c_multi_3m_r4s8_default_part("Apple M1 Max (G13C C0)", 10240u) ||
         mlx::core::omarchy::qmm_g13c_multi_3m_r4s8_default_part("Apple M2 Max (G14C B1)", 6144u) ||
         mlx::core::omarchy::qmm_g13c_multi_3m_r4s8_default_part("Apple M1 (G13G B1)", 6144u) ||
         mlx::core::omarchy::qmm_g13c_multi_3m_r4s8_default_part("llvmpipe (LLVM 15.0.6, 256 bits)", 6144u)) {
