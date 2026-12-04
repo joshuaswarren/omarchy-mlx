@@ -11374,6 +11374,81 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       x_dense = true;
     }
   }
+  // Batch-2..4 qmm_vec_q4_batch_w2.comp kernels (W2S4, W2S8, InlineS8)
+  // address x rows through params.in_strides[0] the same way the batch-8
+  // wide builds do, so a strided x view can ride them without a dense
+  // repack. Two layouts qualify:
+  //  [T, 1, K] - m == 1, batch == 2..4, vec-path batch branch
+  //  [1, T, K] - 2 <= T <= 4, batch == 1, small_t block path
+  // The predicate mirrors the resolved-kernel test at both dispatch
+  // sites: a strided x skips the repack only when a batch_w2.comp build
+  // is what actually dispatches, never a LowReg L{8,16,32}S8 or
+  // WordSubgroupBatch{4,W1} fallback.
+  const bool b24_shape_rows = x.ndim() == 3 && x.shape(0) == 1 &&
+      x.shape(-2) >= 2 && x.shape(-2) <= 4;
+  const bool b24_shape_batch = x.ndim() == 3 && x.shape(0) >= 2 &&
+      x.shape(0) <= 4 && x.shape(1) == 1;
+  const int64_t b24_gap = b24_shape_rows ? x.strides(-2)
+      : b24_shape_batch                ? x.strides(0)
+                                       : 0;
+  if (x_b8_row_stride == 0u && !x_dense && use_q4_word &&
+      out.dtype() == bfloat16 && transpose_ &&
+      (b24_shape_rows || b24_shape_batch) && x.strides(-1) == 1 &&
+      b24_gap >= x.shape(-1) && b24_gap % 8 == 0 &&
+      x.offset() % (8 * x.itemsize()) == 0 &&
+      w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
+      x.shape(-1) % 64 == 0 && out.shape(-1) % 8 == 0 &&
+      w.offset() % (2 * w.itemsize()) == 0 &&
+      (static_cast<uint64_t>(out.shape(-1)) + 7u) / 8u <=
+          omarchy::kMaxComputeGroupCountX &&
+      decode_path_override("MLX_OMARCHY_QMV_BATCH") != 0 &&
+      decode_path_override("MLX_OMARCHY_QMV_BATCH_W2") != 0 &&
+      decode_path_override("MLX_OMARCHY_QMV_B8_XSTRIDE") != 0 &&
+      (b24_shape_batch ||
+       (small_t_candidate &&
+        decode_path_override("MLX_OMARCHY_QMM_MMA_ROWS") <= 0 &&
+        out.shape(-1) <= omarchy::kMaxComputeGroupCountX * 8u))) {
+    const auto& c4 = encoder.device().capabilities();
+    const bool sg32 = c4.subgroup_size == 32u ||
+        c4.subgroup_size_32_admitted_max_wg >= 256u;
+    const bool arith_ok =
+        (c4.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u;
+    const bool shuffle_ok =
+        (c4.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
+    const bool wg256 = c4.max_compute_work_group_invocations >= 256u &&
+        c4.max_compute_work_group_size[0] >= 256u;
+    const bool wg256_ok = sg32 && wg256 &&
+        (static_cast<uint64_t>(out.shape(-1)) + 15u) / 16u <=
+            omarchy::kMaxComputeGroupCountX &&
+        decode_path_override("MLX_OMARCHY_QMV_BATCH_S8") != 0;
+    const char* lanes_str = omarchy::env_str("MLX_OMARCHY_QMV_B4_LANES");
+    int b4_lanes = c4.device_name.find("G17C") != std::string::npos ? 8 : 0;
+    if (lanes_str != nullptr && lanes_str[0] != '\0') {
+      if (std::strcmp(lanes_str, "0") == 0) {
+        b4_lanes = 0;
+      } else if (std::strcmp(lanes_str, "16") == 0) {
+        b4_lanes = 16;
+      } else if (std::strcmp(lanes_str, "32") == 0) {
+        b4_lanes = 32;
+      } else if (std::strcmp(lanes_str, "inline") == 0) {
+        b4_lanes = 1;
+      }
+    }
+    const uint32_t b24_rows = b24_shape_rows
+        ? static_cast<uint32_t>(x.shape(-2))
+        : static_cast<uint32_t>(x.shape(0));
+    const bool lowreg_resolves = wg256_ok &&
+        ((shuffle_ok && (b4_lanes == 8 || b4_lanes == 16)) ||
+         (b4_lanes == 32 && b24_rows == 4u));
+    const bool batch_route_ok = b24_shape_rows ||
+        ((sg32 || c4.subgroup_size_32_wide_admitted) && arith_ok);
+    if (!lowreg_resolves && batch_route_ok &&
+        b24_gap <=
+            static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+      x_b8_row_stride = static_cast<uint32_t>(b24_gap);
+      x_dense = true;
+    }
+  }
   std::optional<array> x_temp;
   std::optional<array> w_temp;
   std::optional<array> scales_temp;
