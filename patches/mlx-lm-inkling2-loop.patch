@@ -1887,8 +1887,7 @@ index 00000000..90fb754
 +    ) -> tuple[mx.array, mx.array | tuple]:
 +        K = self.kernel_size
 +        if (
-+            conv_mask is None
-+            and conv_state is not None
++            conv_state is not None
 +            and 1 <= hidden_states.shape[1] <= 16
 +            and conv_state.shape[1] == K - 1
 +            and hidden_states.dtype == mx.bfloat16
@@ -1897,7 +1896,11 @@ index 00000000..90fb754
 +            and hasattr(mx.fast, "inkling_short_conv")
 +        ):
 +            out, new_state = mx.fast.inkling_short_conv(
-+                conv_state, hidden_states, self.conv1d.weight, 1.0 / math.sqrt(K + 1)
++                conv_state,
++                hidden_states,
++                self.conv1d.weight,
++                1.0 / math.sqrt(K + 1),
++                conv_mask=conv_mask,
 +            )
 +            if mtp_capture:
 +                return out, (conv_state, hidden_states, new_state)

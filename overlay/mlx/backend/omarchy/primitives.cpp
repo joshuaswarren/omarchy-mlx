@@ -26576,7 +26576,7 @@ void DepthAttention::eval_gpu(
 }
 
 bool InklingShortConv::use_fallback(Stream s) {
-  return !inkling_caps_ok(s, 5u, 256u, 0u);
+  return !inkling_caps_ok(s, 6u, 256u, 0u);
 }
 
 void InklingShortConv::eval_gpu(
@@ -26605,7 +26605,16 @@ void InklingShortConv::eval_gpu(
   if (total == 0) {
     return;
   }
-  std::optional<array> st_mat, x_mat, w_mat;
+  const bool has_mask = inputs.size() > 3;
+  if (has_mask) {
+    const array& m_in = inputs.at(3);
+    if (m_in.dtype() != bool_ || m_in.ndim() != 2 ||
+        m_in.shape(0) != static_cast<int>(B) ||
+        m_in.shape(1) != static_cast<int>(L)) {
+      omarchy::unsupported(tag + " conv_mask", out);
+    }
+  }
+  std::optional<array> st_mat, x_mat, w_mat, m_mat;
   if (!st_in.flags().row_contiguous) {
     st_mat = materialize_batched_matrix(st_in, tag, out, s);
   }
@@ -26614,6 +26623,9 @@ void InklingShortConv::eval_gpu(
   }
   if (!w_in.flags().row_contiguous) {
     w_mat = materialize_batched_matrix(w_in, tag, out, s);
+  }
+  if (has_mask && !inputs.at(3).flags().row_contiguous) {
+    m_mat = materialize_batched_matrix(inputs.at(3), tag, out, s);
   }
   const array& st = st_mat ? *st_mat : st_in;
   const array& xv = x_mat ? *x_mat : x_in;
@@ -26625,12 +26637,24 @@ void InklingShortConv::eval_gpu(
   params.matrix_n = checked_u32(C, tag, out);
   params.matrix_k = checked_u32(K, tag, out);
   params.dims = checked_u32(L, tag, out);
+  params.flags = has_mask ? 1u : 0u;
   params.alpha = inv_scale_;
   params.lhs_offset = checked_item_offset(st, st.size(), tag, out);
   params.rhs_offset = checked_item_offset(xv, xv.size(), tag, out);
   params.aux_offset = checked_item_offset(wt, wt.size(), tag, out);
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
   params.aux_size = checked_item_offset(nst, nst.size(), tag, out);
+  if (has_mask) {
+    const array& m = m_mat ? *m_mat : inputs.at(3);
+    params.shape[2] = checked_item_offset(m, m.size(), tag, out);
+    std::array<omarchy::ComputeBinding, 6> bindings{
+        binding(st), binding(xv), binding(wt), binding(out), binding(nst),
+        binding(m)};
+    const uint32_t gx = checked_u32((total + 255u) / 256u, tag, out);
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingShortConvBF16, bindings, params, gx, 1u, 1u);
+    return;
+  }
 
   std::array<omarchy::ComputeBinding, 5> bindings{
       binding(st), binding(xv), binding(wt), binding(out), binding(nst)};

@@ -11,6 +11,9 @@ layout(set = 0, binding = 1, std430) readonly buffer XBuf { uint16_t values[]; }
 layout(set = 0, binding = 2, std430) readonly buffer WeightBuf { uint16_t values[]; } weight_data;
 layout(set = 0, binding = 3, std430) writeonly buffer OutBuf { uint16_t values[]; } out_data;
 layout(set = 0, binding = 4, std430) writeonly buffer NewStateBuf { uint16_t values[]; } new_state_data;
+// Optional [B, L] bool mask (flags bit 0): masked x feeds the conv window and
+// new_state; the residual add keeps the unmasked x.
+layout(set = 0, binding = 5, std430) readonly buffer MaskBuf { uint words[]; } mask_data;
 
 layout(push_constant) uniform Params {
   uint count; uint operation; uint lhs_size; uint rhs_size;
@@ -28,6 +31,9 @@ uint16_t bf16_store(float v) {
   uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
   return uint16_t((bits + rb) >> 16u);
 }
+bool mask_at(uint i) {
+  return ((mask_data.words[i >> 2u] >> ((i & 3u) << 3u)) & 0xFFu) != 0u;
+}
 
 void main() {
   uint idx = gl_GlobalInvocationID.x;
@@ -43,11 +49,14 @@ void main() {
   uint x_base = params.rhs_offset + b * L * C + c;
   uint o_base = params.output_offset + b * L * C + c;
   uint w_base = params.aux_offset + c * K;
+  bool has_mask = (params.flags & 1u) != 0u;
+  uint m_base = params.shape[2] + b * L;
 
   // Decode fast path (L == 1): zero local arrays, zero scratch-memory spill.
   if (L == 1u) {
     uint16_t xr = x_data.values[x_base];
-    float xv = bf16_load(xr);
+    uint16_t xm = (has_mask && !mask_at(m_base)) ? uint16_t(0) : xr;
+    float xv = bf16_load(xm);
     float conv = 0.0;
     for (uint k = 0u; k < Km1; ++k) {
       uint16_t sr = state_data.values[st_base + k * C];
@@ -58,9 +67,9 @@ void main() {
     }
     conv = fma(xv, bf16_load(weight_data.values[w_base + Km1]), conv);
     float conv_r = bf16_load(bf16_store(conv));
-    out_data.values[o_base] = bf16_store((conv_r + xv) * params.alpha);
+    out_data.values[o_base] = bf16_store((conv_r + bf16_load(xr)) * params.alpha);
     if (Km1 > 0u) {
-      new_state_data.values[nst_base + (Km1 - 1u) * C] = xr;
+      new_state_data.values[nst_base + (Km1 - 1u) * C] = xm;
     }
     return;
   }
@@ -79,16 +88,17 @@ void main() {
     float f2 = bf16_load(r2);
     for (uint l = 0u; l < L; ++l) {
       uint16_t xr = x_data.values[x_base + l * C];
-      float xv = bf16_load(xr);
+      uint16_t xm = (has_mask && !mask_at(m_base + l)) ? uint16_t(0) : xr;
+      float xv = bf16_load(xm);
       float conv = fma(f0, w0, 0.0);
       conv = fma(f1, w1, conv);
       conv = fma(f2, w2, conv);
       conv = fma(xv, w3, conv);
       float conv_r = bf16_load(bf16_store(conv));
-      out_data.values[o_base + l * C] = bf16_store((conv_r + xv) * params.alpha);
+      out_data.values[o_base + l * C] = bf16_store((conv_r + bf16_load(xr)) * params.alpha);
       r0 = r1; f0 = f1;
       r1 = r2; f1 = f2;
-      r2 = xr; f2 = xv;
+      r2 = xm; f2 = xv;
     }
     new_state_data.values[nst_base] = r0;
     new_state_data.values[nst_base + C] = r1;
@@ -99,22 +109,25 @@ void main() {
   // General fallback for arbitrary K != 4 and L > 1 (direct window reads, no local arrays).
   for (uint l = 0u; l < L; ++l) {
     uint16_t xr = x_data.values[x_base + l * C];
-    float xv = bf16_load(xr);
     float conv = 0.0;
     for (uint k = 0u; k < K; ++k) {
       uint pos = l + k;
       uint16_t wr = (pos < Km1)
           ? state_data.values[st_base + pos * C]
-          : x_data.values[x_base + (pos - Km1) * C];
+          : ((has_mask && !mask_at(m_base + pos - Km1))
+                 ? uint16_t(0)
+                 : x_data.values[x_base + (pos - Km1) * C]);
       conv = fma(bf16_load(wr), bf16_load(weight_data.values[w_base + k]), conv);
     }
     float conv_r = bf16_load(bf16_store(conv));
-    out_data.values[o_base + l * C] = bf16_store((conv_r + xv) * params.alpha);
+    out_data.values[o_base + l * C] = bf16_store((conv_r + bf16_load(xr)) * params.alpha);
   }
   for (uint k = 0u; k < Km1; ++k) {
     uint pos = L + k;
     new_state_data.values[nst_base + k * C] = (pos < Km1)
         ? state_data.values[st_base + pos * C]
-        : x_data.values[x_base + (pos - Km1) * C];
+        : ((has_mask && !mask_at(m_base + pos - Km1))
+               ? uint16_t(0)
+               : x_data.values[x_base + (pos - Km1) * C]);
   }
 }

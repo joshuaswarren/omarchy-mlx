@@ -1413,12 +1413,12 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
       array w = make_arr({C, K, 1}, bfloat16, 0.5f);
 
       setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
-      auto ref = fast::inkling_short_conv(st, x, w, inv_scale, stream);
+      auto ref = fast::inkling_short_conv(st, x, w, inv_scale, std::nullopt, stream);
       eval(ref);
       unsetenv("MLX_OMARCHY_INKLING_FUSE");
 
       const uint64_t d0 = dispatches();
-      auto fused = fast::inkling_short_conv(st, x, w, inv_scale, stream);
+      auto fused = fast::inkling_short_conv(st, x, w, inv_scale, std::nullopt, stream);
       eval(fused);
       omarchy::get_command_encoder(stream).synchronize();
       const uint64_t dc = dispatches() - d0;
@@ -1639,12 +1639,12 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
       array sw = make_arr({dc_case.K, dc_case.C}, bfloat16, 0.4f);
 
       setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
-      auto ref = fast::inkling_dyn_short_conv(st, x, dw, sw, dc_case.H, inv_scale, stream);
+      auto ref = fast::inkling_dyn_short_conv(st, x, dw, sw, dc_case.H, inv_scale, std::nullopt, stream);
       eval(ref);
       unsetenv("MLX_OMARCHY_INKLING_FUSE");
 
       const uint64_t d0 = dispatches();
-      auto fused = fast::inkling_dyn_short_conv(st, x, dw, sw, dc_case.H, inv_scale, stream);
+      auto fused = fast::inkling_dyn_short_conv(st, x, dw, sw, dc_case.H, inv_scale, std::nullopt, stream);
       eval(fused);
       omarchy::get_command_encoder(stream).synchronize();
       const uint64_t dc = dispatches() - d0;
@@ -2155,11 +2155,11 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
 
     // short_conv L=4
     setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
-    auto sc_ref = fast::inkling_short_conv(st, x, w, inv_s, stream);
+    auto sc_ref = fast::inkling_short_conv(st, x, w, inv_s, std::nullopt, stream);
     eval(sc_ref);
     unsetenv("MLX_OMARCHY_INKLING_FUSE");
     uint64_t d0 = dispatches();
-    auto sc_f = fast::inkling_short_conv(st, x, w, inv_s, stream);
+    auto sc_f = fast::inkling_short_conv(st, x, w, inv_s, std::nullopt, stream);
     eval(sc_f);
     omarchy::get_command_encoder(stream).synchronize();
     uint64_t dc_sc = dispatches() - d0;
@@ -2167,16 +2167,32 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
     CHECK(max_diff(sc_f[1], sc_ref[1]) == 0.0);
     if (fused_ready) CHECK(dc_sc == 1u);
 
+    // short_conv L=4 with a [B, L] bool conv_mask (verify path): the window and
+    // new_state see masked x; the residual keeps raw x.
+    array mask = array({true, false, true, true}, Shape{B, L});
+    setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+    auto scm_ref = fast::inkling_short_conv(st, x, w, inv_s, mask, stream);
+    eval(scm_ref);
+    unsetenv("MLX_OMARCHY_INKLING_FUSE");
+    d0 = dispatches();
+    auto scm_f = fast::inkling_short_conv(st, x, w, inv_s, mask, stream);
+    eval(scm_f);
+    omarchy::get_command_encoder(stream).synchronize();
+    uint64_t dc_scm = dispatches() - d0;
+    CHECK(max_diff(scm_f[0], scm_ref[0]) < 2e-2);
+    CHECK(max_diff(scm_f[1], scm_ref[1]) == 0.0);
+    if (fused_ready) CHECK(dc_scm == 1u);
+
     // dyn_short_conv L=4 (bf16 & f32 static_w)
     array dw = make_arr({B, L, H * K}, bfloat16, 0.4f);
     for (Dtype sw_dt : {bfloat16, float32}) {
       array sw = make_arr({K, C}, sw_dt, 0.4f);
       setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
-      auto dc_ref = fast::inkling_dyn_short_conv(st, x, dw, sw, H, inv_d, stream);
+      auto dc_ref = fast::inkling_dyn_short_conv(st, x, dw, sw, H, inv_d, std::nullopt, stream);
       eval(dc_ref);
       unsetenv("MLX_OMARCHY_INKLING_FUSE");
       d0 = dispatches();
-      auto dc_f = fast::inkling_dyn_short_conv(st, x, dw, sw, H, inv_d, stream);
+      auto dc_f = fast::inkling_dyn_short_conv(st, x, dw, sw, H, inv_d, std::nullopt, stream);
       eval(dc_f);
       omarchy::get_command_encoder(stream).synchronize();
       uint64_t dc_dyn = dispatches() - d0;

@@ -80,3 +80,98 @@
    m.def("inkling_rms_norm_cast", &mlx::core::fast::inkling_rms_norm_cast,
          "x"_a, "weight"_a.none(), "eps"_a = 1e-6f, nb::kw_only(), "stream"_a = nb::none());
    m.def("inkling_message_gate_post_norm", &mlx::core::fast::inkling_message_gate_post_norm,
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -483,6 +483,7 @@ MLX_API std::vector<array> inkling_short_conv(
+     const array& x,
+     const array& weight,
+     float inv_scale,
++    const std::optional<array>& conv_mask = std::nullopt,
+     StreamOrDevice s = {});
+ 
+ MLX_API array inkling_message_gate_pre(
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -3460,12 +3460,17 @@ array depth_attention(
+ }
+ 
+ std::vector<array> inkling_short_conv(
+-    const array& state, const array& x, const array& weight, float inv_scale, StreamOrDevice s_) {
++    const array& state, const array& x, const array& weight, float inv_scale,
++    const std::optional<array>& conv_mask, StreamOrDevice s_) {
+   auto s = to_stream(s_);
+   auto fallback = [inv_scale, s](std::vector<array> in) {
+     array st = in[0], xv = in[1], wt = in[2];
+     int K = wt.shape(1);
+-    array win = concatenate({st, xv}, 1, s);
++    array xw = xv;
++    if (in.size() > 3) {
++      xw = where(expand_dims(in[3], -1, s), xv, zeros_like(xv, s), s);
++    }
++    array win = concatenate({st, xw}, 1, s);
+     array c = conv1d(astype(win, wt.dtype(), s), wt, 1, 0, 1, wt.shape(0), s);
+     array res = multiply(add(astype(c, float32, s), astype(xv, float32, s), s), array(inv_scale, float32), s);
+     array out = astype(res, xv.dtype(), s);
+@@ -3473,18 +3478,30 @@ std::vector<array> inkling_short_conv(
+     array ns = slice(win, Shape{0, L, 0}, Shape{win.shape(0), L + K - 1, win.shape(2)}, s);
+     return std::vector<array>{out, ns};
+   };
++  const bool mask_ok = !conv_mask ||
++      (conv_mask->ndim() == 2 && conv_mask->dtype() == bool_ &&
++       conv_mask->shape(0) == x.shape(0) && conv_mask->shape(1) == x.shape(1));
+   if (InklingShortConv::use_fallback(s) || state.ndim() != 3 || x.ndim() != 3 ||
+-      weight.ndim() != 3 || x.shape(1) < 1 || x.shape(1) > 16 || weight.shape(2) != 1 ||
++      weight.ndim() != 3 || !mask_ok ||
++      x.shape(1) < 1 || x.shape(1) > 16 || weight.shape(2) != 1 ||
+       state.shape(0) != x.shape(0) || state.shape(2) != x.shape(2) ||
+       weight.shape(0) != x.shape(2) || state.shape(1) != weight.shape(1) - 1 ||
+       weight.shape(1) < 2 || weight.shape(1) > 16 ||
+       state.dtype() != bfloat16 || x.dtype() != bfloat16 || weight.dtype() != bfloat16) {
+-    return fallback({state, x, weight});
++    std::vector<array> fin{state, x, weight};
++    if (conv_mask) {
++      fin.push_back(*conv_mask);
++    }
++    return fallback(fin);
++  }
++  std::vector<array> in{state, x, weight};
++  if (conv_mask) {
++    in.push_back(*conv_mask);
+   }
+   return array::make_arrays(
+       {x.shape(), state.shape()}, {bfloat16, bfloat16},
+       std::make_shared<InklingShortConv>(s, fallback, inv_scale),
+-      {state, x, weight});
++      std::move(in));
+ }
+ 
+ array inkling_message_gate_pre(
+@@ -3883,7 +3900,7 @@ std::vector<array> inkling_post_attn_conv_norm(
+     float inv_scale, float eps, bool add_res, StreamOrDevice s_) {
+   auto s = to_stream(s_);
+   auto fallback = [inv_scale, eps, add_res, s](std::vector<array> in) {
+-    auto cv = inkling_short_conv(in[0], in[1], in[2], inv_scale, s);
++    auto cv = inkling_short_conv(in[0], in[1], in[2], inv_scale, std::nullopt, s);
+     array h = astype(cv[0], float32, s);
+     array res = add_res ? add(astype(in[3], float32, s), h, s) : h;
+     array nrm = rms_norm(res, std::nullopt, eps, s);
+@@ -3910,7 +3927,7 @@ std::vector<array> inkling_post_mlp_conv_res(
+     float inv_scale, float eps, StreamOrDevice s_) {
+   auto s = to_stream(s_);
+   auto fallback = [inv_scale, eps, s](std::vector<array> in) {
+-    auto cv = inkling_short_conv(in[0], in[1], in[2], inv_scale, s);
++    auto cv = inkling_short_conv(in[0], in[1], in[2], inv_scale, std::nullopt, s);
+     array nh = astype(add(in[3], astype(cv[0], float32, s), s), bfloat16, s);
+     array nn = rms_norm(astype(nh, float32, s), std::nullopt, eps, s);
+     return std::vector<array>{nh, cv[1], nn};
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -1299,7 +1299,7 @@ void init_fast(nb::module_& parent_module) {
+   m.def("depth_attention", &mlx::core::fast::depth_attention,
+         "blocks"_a, "partial"_a, "queries"_a, "scale"_a, nb::kw_only(), "stream"_a = nb::none());
+   m.def("inkling_short_conv", &mlx::core::fast::inkling_short_conv,
+-        "state"_a, "x"_a, "weight"_a, "inv_scale"_a, nb::kw_only(), "stream"_a = nb::none());
++        "state"_a, "x"_a, "weight"_a, "inv_scale"_a, "conv_mask"_a.none() = nb::none(), nb::kw_only(), "stream"_a = nb::none());
+   m.def("inkling_message_gate_pre", &mlx::core::fast::inkling_message_gate_pre,
+         "h"_a, "msg"_a, "eps"_a = 1e-6f, nb::kw_only(), "stream"_a = nb::none());
+   m.def("inkling_message_gate_post", &mlx::core::fast::inkling_message_gate_post,
