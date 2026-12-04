@@ -1,0 +1,42 @@
+# Arms: T = MLX_OMARCHY_QMM_FUSED_Q4=0 (two-pass, what this change selects at these rows), F = one-pass (what the previous rule selected). Same build, vectorized dequantize on; prompt_tps in tok/s.
+## arm T
+T=833 rep0 n=833 prompt_tps=412.9
+T=833 rep1 n=833 prompt_tps=433.5
+T=833 rep2 n=833 prompt_tps=432.2
+T=961 rep0 n=961 prompt_tps=435.4
+T=961 rep1 n=961 prompt_tps=435.6
+T=961 rep2 n=961 prompt_tps=436.3
+T=1057 rep0 n=1057 prompt_tps=443.8
+T=1057 rep1 n=1057 prompt_tps=442.9
+T=1057 rep2 n=1057 prompt_tps=441.8
+## arm F
+T=833 rep0 n=833 prompt_tps=398.6
+T=833 rep1 n=833 prompt_tps=415.7
+T=833 rep2 n=833 prompt_tps=413.1
+T=961 rep0 n=961 prompt_tps=423.7
+T=961 rep1 n=961 prompt_tps=423.6
+T=961 rep2 n=961 prompt_tps=425.0
+T=1057 rep0 n=1057 prompt_tps=415.4
+T=1057 rep1 n=1057 prompt_tps=415.5
+T=1057 rep2 n=1057 prompt_tps=415.1
+## arm F
+T=833 rep0 n=833 prompt_tps=400.9
+T=833 rep1 n=833 prompt_tps=413.9
+T=833 rep2 n=833 prompt_tps=414.9
+T=961 rep0 n=961 prompt_tps=425.4
+T=961 rep1 n=961 prompt_tps=426.7
+T=961 rep2 n=961 prompt_tps=424.0
+T=1057 rep0 n=1057 prompt_tps=413.9
+T=1057 rep1 n=1057 prompt_tps=414.8
+T=1057 rep2 n=1057 prompt_tps=416.4
+## arm T
+T=833 rep0 n=833 prompt_tps=413.1
+T=833 rep1 n=833 prompt_tps=431.9
+T=833 rep2 n=833 prompt_tps=430.7
+T=961 rep0 n=961 prompt_tps=435.1
+T=961 rep1 n=961 prompt_tps=430.7
+T=961 rep2 n=961 prompt_tps=429.9
+T=1057 rep0 n=1057 prompt_tps=431.0
+T=1057 rep1 n=1057 prompt_tps=431.1
+T=1057 rep2 n=1057 prompt_tps=431.0
+ALL_DONE

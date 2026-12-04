@@ -10544,7 +10544,15 @@ TEST_CASE("bf16 Q4 one-pass prefill: rule, kernel and bit-equal to the two-pass 
   unsetenv("MLX_OMARCHY_QMM_FUSED_Q4");
   CHECK(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 512));
   CHECK(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1023));
-  CHECK(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1535));
+  CHECK(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1024));
+  CHECK(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1217));
+  CHECK(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1408));
+  // A last 128-row tile at most half full goes two-pass.
+  CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 576));
+  CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1025));
+  CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1088));
+  CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1409));
+  CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1535));
   CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1536));
   CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 2048));
   CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M1 Max (G13C)", 1023));

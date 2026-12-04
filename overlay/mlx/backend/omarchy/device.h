@@ -1880,18 +1880,28 @@ inline bool qmm_bf16w_rows_ok(size_t rows, size_t n, size_t k) {
 // One-pass bf16 4-bit/group-64 prefill inside the two-pass gate (MLX_OMARCHY_QMM_FUSED_Q4, read live): a product that
 // qmm_bf16w_rows_ok sends to the two-pass route dequantizes each 64x32 weight panel into shared memory inside a cooperative-matrix
 // matmul kernel (shaders/qmm_coopmat_direct_q4.comp, 128x64 tiles) instead of writing the whole bf16 weight first. Each weight
-// element is rounded to bf16 as in the two-pass route. Unset: G16S below 1536 rows; 0: off; any other value: every row count
-// the two-pass gate admits. G16S, Qwen3-8B layer qmm (q, o, gate, up, down, k, v), milliseconds, two-pass against one-pass:
-//   512 rows 32.7 against 30.6, 768 rows 46.7 against 44.8, 1023 rows 60.0 against 58.5, 1280 rows 74.1 against 73.2,
-//   1536 rows 87.4 against 87.1, 1792 rows 101.2 against 102.1, 2048 rows 114.5 against 115.3
-// (receipts/2026-12-04-m4-pro-g16s-qmm-fused-q4). Pure.
+// element is rounded to bf16 as in the two-pass route. Unset: G16S up to 1408 rows when the rows fill the last 128-row tile
+// past its half (rows % 128 == 0 or > 64); 0: off; any other value: every row count the two-pass gate admits. With the
+// vectorized dequantize the two-pass route runs 64-row tiles plus a 3.1 ms dequantize per layer and the one-pass kernel
+// 128-row tiles, so a last tile at most half full costs the one-pass kernel more than the dequantize saves.
+// G16S, Qwen3-8B layer qmm (q, o, gate, up, down, k, v), milliseconds, two-pass against one-pass:
+//   one-pass rows: 768 45.4 against 44.9, 1023 58.8 against 58.6, 1152 66.8 against 66.1, 1280 73.8 against 73.3,
+//   1408 81.0 against 80.0;
+//   two-pass rows: 576 36.4 against 37.9, 704 43.3 against 44.6, 832 50.4 against 51.9, 960 57.2 against 58.6,
+//   1056 62.2 against 66.1, 1088 63.5 against 65.9, 1216 70.4 against 73.1, 1344 77.7 against 80.0,
+//   1536 86.2 against 87.3, 2048 113.2 against 114.8
+// (receipts/2026-12-04-m4-pro-g16s-qmm-fused-q4, receipts/2026-12-04-m4-pro-g16s-qmm-fused-cut). Pure.
 inline bool qmm_fused_q4_use(const std::string& device_name, size_t rows) {
   if (const char* env = std::getenv("MLX_OMARCHY_QMM_FUSED_Q4")) {
     if (env[0] != '\0') {
       return std::strcmp(env, "0") != 0;
     }
   }
-  return device_name.find("G16S") != std::string::npos && rows < 1536;
+  if (device_name.find("G16S") == std::string::npos || rows > 1408) {
+    return false;
+  }
+  const size_t tail = rows % 128;
+  return tail == 0 || tail > 64;
 }
 
 // Row padding for the bf16 4-bit/group-64 transposed qmm with a 2D
