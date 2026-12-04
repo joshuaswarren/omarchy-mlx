@@ -212,6 +212,93 @@ class FastEncoderFallbackTest(unittest.TestCase):
         fast.assert_called_once()
         self.assertIn("fell back", err.getvalue())
 
+    def test_auto_mode_gates_long_inputs_to_reference(self):
+        import os
+        import types
+        from unittest import mock
+
+        worker = self._worker()
+        enc_mod = self._encoder_module()
+        calls = []
+
+        def reference(mel, lengths=None):
+            calls.append("ref")
+            return "reference-out"
+
+        model = type("M", (), {})()
+        model.encoder = reference
+        env = {k: v for k, v in os.environ.items()
+               if k != "MLX_OMARCHY_GPU_STT_FAST_ENCODER"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(enc_mod, "supports", return_value=True), \
+             mock.patch.object(enc_mod, "fast_conformer_encode",
+                               side_effect=lambda e, *a, **k: calls.append("fast")
+                               or "fast-out") as fast:
+            worker._install_fast_encoder(model)
+            long_mel = types.SimpleNamespace(
+                shape=(1, enc_mod.AUTO_MAX_MEL_FRAMES + 1, 128))
+            short_mel = types.SimpleNamespace(
+                shape=(1, enc_mod.AUTO_MAX_MEL_FRAMES - 100, 128))
+            self.assertEqual(model.encoder(long_mel), "reference-out")
+            self.assertEqual(model.encoder(short_mel), "fast-out")
+        self.assertEqual(calls, ["ref", "fast"])
+        fast.assert_called_once()
+
+    def test_on_mode_ignores_the_length_gate(self):
+        import os
+        import types
+        from unittest import mock
+
+        worker = self._worker()
+        enc_mod = self._encoder_module()
+        calls = []
+
+        def reference(mel, lengths=None):
+            calls.append("ref")
+            return "reference-out"
+
+        model = type("M", (), {})()
+        model.encoder = reference
+        with mock.patch.dict(os.environ, {"MLX_OMARCHY_GPU_STT_FAST_ENCODER": "on"}), \
+             mock.patch.object(enc_mod, "supports", return_value=True), \
+             mock.patch.object(enc_mod, "fast_conformer_encode",
+                               side_effect=lambda e, *a, **k: calls.append("fast")
+                               or "fast-out") as fast:
+            worker._install_fast_encoder(model)
+            long_mel = types.SimpleNamespace(
+                shape=(1, enc_mod.AUTO_MAX_MEL_FRAMES + 1, 128))
+            self.assertEqual(model.encoder(long_mel), "fast-out")
+        self.assertEqual(calls, ["fast"])
+        fast.assert_called_once()
+
+    def test_off_mode_leaves_reference(self):
+        import os
+        from unittest import mock
+
+        worker = self._worker()
+        enc_mod = self._encoder_module()
+        model = type("M", (), {})()
+        sentinel = object()
+        model.encoder = sentinel
+        with mock.patch.dict(os.environ, {"MLX_OMARCHY_GPU_STT_FAST_ENCODER": "off"}), \
+             mock.patch.object(enc_mod, "supports", return_value=True):
+            worker._install_fast_encoder(model)
+        self.assertIs(model.encoder, sentinel)
+
+    def test_unrecognized_mode_leaves_reference(self):
+        import os
+        from unittest import mock
+
+        worker = self._worker()
+        enc_mod = self._encoder_module()
+        model = type("M", (), {})()
+        sentinel = object()
+        model.encoder = sentinel
+        with mock.patch.dict(os.environ, {"MLX_OMARCHY_GPU_STT_FAST_ENCODER": "sometimes"}), \
+             mock.patch.object(enc_mod, "supports", return_value=True):
+            worker._install_fast_encoder(model)
+        self.assertIs(model.encoder, sentinel)
+
     def test_default_off_leaves_reference(self):
         import os
         from unittest import mock
