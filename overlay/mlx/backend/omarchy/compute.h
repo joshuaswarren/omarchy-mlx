@@ -2048,6 +2048,7 @@ enum class ComputeKernel : uint16_t {
   // Appended to keep profile kernel ids stable: G13C 256-thread 3-member
   // plain Multi GEMV (four rows per 32-lane slot).
   QmmVecQ4MultiSubgroupBF16R4S8W2UpfrontFast3M,
+  QmmDirectQ4BF16,
   Count,
 };
 
