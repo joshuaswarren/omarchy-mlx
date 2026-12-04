@@ -197,6 +197,14 @@
 #include "exl3_decode_bf16.h"
 #include "exl3_decode_f16.h"
 #include "exl3_decode_f32.h"
+#include "exl3_slc_plan.h"
+#include "exl3_slc_cold2d_compact.h"
+#include "exl3_slc_gather_batch.h"
+#include "exl3_slc_deq.h"
+#include "exl3_slc_hot_gemm.h"
+#include "exl3_slc_cold2d.h"
+#include "exl3_slc_cold_down.h"
+#include "exl3_slc_combine.h"
 #include "anyall_bf16.h"
 #include "anyall_f16.h"
 #include "anyall_f32.h"
@@ -1375,6 +1383,22 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {exl3_decode_f16, exl3_decode_f16_size};
     case ComputeKernel::Exl3DecodeBF16:
       return {exl3_decode_bf16, exl3_decode_bf16_size};
+    case ComputeKernel::Exl3SlcPlan:
+      return {exl3_slc_plan, exl3_slc_plan_size};
+    case ComputeKernel::Exl3SlcCold2dCompact:
+      return {exl3_slc_cold2d_compact, exl3_slc_cold2d_compact_size};
+    case ComputeKernel::Exl3SlcGatherBatch:
+      return {exl3_slc_gather_batch, exl3_slc_gather_batch_size};
+    case ComputeKernel::Exl3SlcDeq:
+      return {exl3_slc_deq, exl3_slc_deq_size};
+    case ComputeKernel::Exl3SlcHotGemm:
+      return {exl3_slc_hot_gemm, exl3_slc_hot_gemm_size};
+    case ComputeKernel::Exl3SlcCold2d:
+      return {exl3_slc_cold2d, exl3_slc_cold2d_size};
+    case ComputeKernel::Exl3SlcColdDown:
+      return {exl3_slc_cold_down, exl3_slc_cold_down_size};
+    case ComputeKernel::Exl3SlcCombine:
+      return {exl3_slc_combine, exl3_slc_combine_size};
     case ComputeKernel::TakeF32:
       return {take_f32, take_f32_size};
     case ComputeKernel::TakeF16:

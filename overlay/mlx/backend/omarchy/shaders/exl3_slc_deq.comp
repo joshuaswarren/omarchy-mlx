@@ -1,0 +1,118 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// EXL3 SLC-aware prefill, stage 3: per-(n-tile, k-slice, batch-expert)
+// trellis dequant — the port of tf_exl3_slc_deq_rm with the FAST=8 (8-half)
+// subset of the upstream 2d decode helpers. Bit-exact: the codebook LUT
+// halves pass through as raw u16 words, the same 32-word state machine and
+// unp8 shift table as the Metal kernel. Covers halves==8 experts (the EXL3
+// w8 case); the upstream generic 4/6/other-halves paths are out of scope
+// for this stage. Requires k even (the half4/uint pairing, same as the
+// Metal's 8-byte half4 alignment).
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// Marshaled TfExl3Expert (exl3_projection.metal), 18 uints per expert.
+// The upstream 64-bit byte pointers arrive as uint-word offsets into the
+// single bound trellis/lut buffers (host fills byte offset >> 2).
+layout(set = 0, binding = 0) readonly buffer DescBuf    { uint desc[]; };
+layout(set = 0, binding = 1) readonly buffer LutBuf     { uint16_t lut[]; };
+layout(set = 0, binding = 2) readonly buffer MetaBuf    { uint meta[]; };
+layout(set = 0, binding = 3) writeonly buffer WBatchBuf { uint w_batch[]; };
+layout(set = 0, binding = 4) readonly buffer TrellisBuf { uint trellis[]; };
+
+// Push-constant ABI: the dispatch layer's fixed ComputeParams block.
+//   operation = k          matrix_m = steps      matrix_n = batch
+//   lhs_size   = n         matrix_k = b_max_exp (EXL3_SLC_MAX_B_EXP)
+layout(push_constant) uniform Params {
+  uint count; uint operation; uint lhs_size; uint rhs_size; uint reduce_size;
+  uint output_size; uint lhs_offset; uint rhs_offset; uint output_offset;
+  uint aux_size; uint aux_offset; uint matrix_m; uint matrix_n; uint matrix_k;
+} pc;
+
+// meta section chain, mirroring exl3_slc_plan.comp (the Metal's
+// NB*MAX_B_EXP / NB*MAX_WORK strides).
+const uint IND_GATH    = 0u;
+const uint IND_DEQ_GU  = 12u * 4u;
+const uint IND_DEQ_DN  = IND_DEQ_GU + 12u * 4u;
+const uint IND_GU      = IND_DEQ_DN + 12u * 4u;
+const uint IND_DN      = IND_GU + 12u * 4u;
+const uint IND_COLD_GU = IND_DN + 12u * 4u;
+const uint IND_COLD_SW = IND_COLD_GU + 4u;
+const uint IND_COLD_DN = IND_COLD_SW + 4u;
+const uint IND_COLD_BF = IND_COLD_DN + 4u;
+const uint B_EXPS      = IND_COLD_BF + 4u;
+const uint B_EOFF      = B_EXPS + 12u * 6u;
+const uint B_INFO      = B_EOFF + 12u * 6u;
+
+// TfExl3Expert slot map (uints): trellis off lo/hi, su lo/hi, sv lo/hi,
+// bias lo/hi, kstride lo/hi, nstride lo/hi, halves, codebook, su_signs,
+// sv_signs, has_bias, reserved.
+const uint EXP_STRIDE = 18u;
+const uint EXP_TRELLIS = 0u;
+const uint EXP_KSTRIDE = 8u;
+const uint EXP_NSTRIDE = 10u;
+const uint EXP_HALVES  = 12u;
+const uint EXP_CODEBOOK = 13u;
+
+void main() {
+  const uint nt = gl_WorkGroupID.x;
+  const uint sl = gl_WorkGroupID.y;
+  const uint bi = gl_WorkGroupID.z;
+  const uint sg = gl_LocalInvocationID.x / 32u;
+  const uint lane = gl_LocalInvocationID.x % 32u;
+  if (bi >= meta[B_INFO + pc.matrix_n * 4u + 0u]) return;
+
+  const uint d = meta[B_EXPS + pc.matrix_n * pc.matrix_k + bi] * EXP_STRIDE;
+  if (desc[d + EXP_HALVES] != 8u) return;  // 8-half experts only tonight
+
+  const uint ks4 = desc[d + EXP_KSTRIDE] >> 2u;  // tile k stride, uint words
+  const uint ns4 = desc[d + EXP_NSTRIDE] >> 2u;
+  const uint cb = desc[d + EXP_CODEBOOK] << 16u;
+  const uint k_slice = pc.matrix_m * 16u;
+
+  const uint hx = (lane & 3u) * 4u;  // frag_home: 8 rows x 4 half4 cols
+  const uint hy = lane >> 2u;
+
+  // FAST=8 decoder state.
+  const uint s  = (4u * hy + 2u * (lane & 1u) + 31u) & 31u;
+  const uint s1 = (s + 1u) & 31u;
+  const uint s2 = (s + 2u) & 31u;
+  const uint sr = ((lane & 8u) != 0u) ? 0u : 8u;
+
+  const uint base = desc[d + EXP_TRELLIS] + sl * pc.matrix_m * ks4 + (nt * 8u + sg) * ns4;
+  const uint dst_half = ((bi * (pc.lhs_size / 128u) + nt) * 128u + sg * 16u + hy) * pc.operation
+                        + sl * k_slice + hx;
+
+  for (uint k = 0u; k < pc.matrix_m; ++k) {
+    // pref1: the three stream words the FAST=8 machine reads.
+    const uint t0 = base + k * ks4;
+    const uint a0 = trellis[t0 + s];
+    const uint a1 = trellis[t0 + s1];
+    const uint a2 = trellis[t0 + s2];
+    // unp8: four 8-half groups via the shift table, then the LUT reads.
+    const uint pa = ((a0 << 24u) | (a1 >> 8u)) >> sr;
+    const uint pb = ((a1 << 8u)  | (a2 >> 24u)) >> sr;
+    const uint pcc = ((a1 << 24u) | (a2 >> 8u)) >> sr;
+    const uint pd = (a2 << 8u) >> sr;
+    const uint w0 = uint(lut[cb + ((pa >> 4u) & 0xFFFFu)]);
+    const uint w1 = uint(lut[cb + ( pa        & 0xFFFFu)]);
+    const uint w2 = uint(lut[cb + ((pcc >> 4u) & 0xFFFFu)]);
+    const uint w3 = uint(lut[cb + ( pcc        & 0xFFFFu)]);
+    const uint w4 = uint(lut[cb + ((pb >> 4u) & 0xFFFFu)]);
+    const uint w5 = uint(lut[cb + ( pb        & 0xFFFFu)]);
+    const uint w6 = uint(lut[cb + ((pd >> 4u) & 0xFFFFu)]);
+    const uint w7 = uint(lut[cb + ( pd        & 0xFFFFu)]);
+    // half4 stores: w[0..3] at dst + k*16, w[4..7] 8 rows down; each half4
+    // is two uints (raw u16 halves, little-endian pair).
+    const uint u0 = (dst_half + k * 16u) >> 1u;
+    const uint u1 = (dst_half + 8u * pc.operation + k * 16u) >> 1u;
+    w_batch[u0]     = w0 | (w1 << 16u);
+    w_batch[u0 + 1u] = w2 | (w3 << 16u);
+    w_batch[u1]     = w4 | (w5 << 16u);
+    w_batch[u1 + 1u] = w6 | (w7 << 16u);
+  }
+}

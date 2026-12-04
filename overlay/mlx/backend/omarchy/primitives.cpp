@@ -25180,9 +25180,9 @@ void ScaledDotProductAttention::eval_gpu(
     const bool cf_on = cf_forced_on || !cf_forced_off;
     // Ragged k_len (k_len % 8 != 0, e.g. mlx-lm prefilling prompt[:-1]) runs
     // the separate -DTAIL_K=1 twins whose hoisted partial-block epilogue leaves
-    // the aligned SPIR-V untouched. Default on where measured (G13C, G14C) for
-    // ragged k_len <= 1024; MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL=1/0 forces it
-    // on/off elsewhere.
+    // the aligned SPIR-V untouched. Default on where measured: G13C and G14C
+    // for ragged k_len <= 1024, G16S at any k_len;
+    // MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL=1/0 forces it on/off elsewhere.
     const char* cf_tail_env = omarchy::env_str("MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL");
     const bool cf_tail_ok = omarchy::sdpa_causal_flash_tail_default(
         cf_tail_env, cf_caps.device_name.c_str(), k_len);

@@ -47,9 +47,14 @@ inline bool sdpa_bf16_fast_enabled(
 // (-3.0% on G13C), ids bit-exact — the epilogue pays only on short
 // prompts, so the default holds the twins to ragged k_len <= 1024 and
 // longer ragged K keeps the composed route. Unset env applies that
-// default on the measured parts (G13C, G14C);
-// MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL=1 forces it on anywhere at any
-// k_len, =0 keeps the aligned-only gate.
+// default on the measured parts (G13C, G14C). On G16S (Apple M4 Pro) the
+// twins win at every measured length, so unset turns them on there at
+// any k_len: isolated causal SDPA (32 query / 8 KV heads, hd 128) drops
+// from 6.29 / 21.44 / 81.3 ms to 2.77 / 10.30 / 40.9 ms at k_len 1023 /
+// 2047 / 4095, and Qwen3-8B-4bit prefill of a 1024-token prompt (one
+// 1023-token chunk) gains +5.3% (receipts/2026-12-04-m4-pro-g16s-
+// sdpa-flash-tail). MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL=1 forces it on
+// anywhere at any k_len, =0 keeps the aligned-only gate.
 inline bool sdpa_causal_flash_tail_default(
     const char* env,
     const char* device_name,
@@ -57,9 +62,14 @@ inline bool sdpa_causal_flash_tail_default(
   if (env != nullptr) {
     return env[0] == '1';
   }
-  return device_name != nullptr &&
-      (std::strstr(device_name, "G13C") != nullptr ||
-       std::strstr(device_name, "G14C") != nullptr) &&
+  if (device_name == nullptr) {
+    return false;
+  }
+  if (std::strstr(device_name, "G16S") != nullptr) {
+    return true;
+  }
+  return (std::strstr(device_name, "G13C") != nullptr ||
+          std::strstr(device_name, "G14C") != nullptr) &&
       k_len <= 1024u;
 }
 

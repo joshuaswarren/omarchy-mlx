@@ -2026,6 +2026,16 @@ enum class ComputeKernel : uint16_t {
   IndexerScoreBF16,
   IndexerScoreF32,
   IndexerExpand,
+  // EXL3 SLC-aware prefill pipeline (shaders/exl3_slc_*.comp). Appended
+  // before Count so earlier ComputeKernel ids stay stable.
+  Exl3SlcPlan,
+  Exl3SlcCold2dCompact,
+  Exl3SlcGatherBatch,
+  Exl3SlcDeq,
+  Exl3SlcHotGemm,
+  Exl3SlcCold2d,
+  Exl3SlcColdDown,
+  Exl3SlcCombine,
   // Register-resident softmax twins of the Q_CHUNK=8 causal flash kernels
   // (-DREGSM=1): scores, max, sum and P stay in the cooperative-matrix
   // registers and P feeds the PV product as an f32 A operand. Default on
