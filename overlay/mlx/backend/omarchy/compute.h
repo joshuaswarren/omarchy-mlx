@@ -1939,6 +1939,13 @@ enum class ComputeKernel : uint16_t {
   // (shaders/gather_qmm_mxfp8_w4.comp: uvec4 weight loads, MIDSB scales,
   // 0-ULP bit-exact to GatherQmmFpWordBF16). Appended before Count.
   GatherQmmMxfp8W4R4S8BF16,
+  // Wave 8A grouped duplicate-expert FP4 gather matvec for multi-token decode /
+  // MTP verify (16 <= index_count <= 128, cnt in 1..4 tokens per expert group,
+  // 0-ULP bit-exact to GatherQmmFpWordBF16 and GatherQmmNvfp4W2R4S8BF16).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  GatherQmmExpertGroup4,
+  GatherQmmNvfp4W2Group4BF16,
+  GatherQmmMxfp4W2Group4BF16,
   Count,
 };
 

@@ -5016,8 +5016,88 @@ void dispatch_gather_qmm(
         binding(rhs_d),
         gs_d ? binding(*gs_d) : binding(rhs_d)};
     constexpr uint32_t kGatherQmmFp4LutSharedBytes = 256u * (8u + 4u);
+    constexpr uint32_t kGatherQmmExpertGroup4SharedBytes = 128u * 3u * 4u;
     const char* fp4_lut_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
     const bool fp4_lut_disabled = fp4_lut_env != nullptr && fp4_lut_env[0] == '0';
+    const char* fp4_group4_env =
+        omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP4_GROUP4");
+    const bool fp4_group4_enabled =
+        fp4_group4_env == nullptr || fp4_group4_env[0] != '0';
+    const bool is_nvfp4_direct = (group_size == 16);
+    const bool aligned_fp4_scales =
+        is_nvfp4_direct ? ((k % 64) == 0) : ((k % 128) == 0);
+    const bool use_fp4_group4 = out.dtype() == bfloat16 && bits == 4 &&
+        !fp4_lut_disabled && fp4_group4_enabled && aligned_fp4_scales &&
+        index_count >= 16 && index_count <= 128 &&
+        (fp_caps.subgroup_size == 32u ||
+         fp_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+        fp_caps.max_compute_work_group_invocations >= 256u &&
+        fp_caps.max_compute_work_group_size[0] >= 256u &&
+        fp_caps.max_compute_shared_memory_size >=
+            kGatherQmmExpertGroup4SharedBytes;
+    if (use_fp4_group4) {
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          fp_caps,
+          true,
+          is_nvfp4_direct ? "GatherQmmNvfp4W2Group4BF16"
+                          : "GatherQmmMxfp4W2Group4BF16",
+          "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256+shared_memory>=1536",
+          (fp_hw.subgroup_size == 32u ||
+           fp_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+              (fp_hw.subgroup_operations &
+               VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+              fp_hw.max_compute_work_group_invocations >= 256u &&
+              fp_hw.max_compute_work_group_size[0] >= 256u &&
+              fp_hw.max_compute_shared_memory_size >=
+                  kGatherQmmExpertGroup4SharedBytes);
+      array group_table(
+          Shape{static_cast<int>(1 + 10 * index_count)}, uint32, nullptr, {});
+      array::Flags gt_flags;
+      gt_flags.contiguous = true;
+      gt_flags.row_contiguous = true;
+      gt_flags.col_contiguous = true;
+      group_table.set_data(
+          allocate_omarchy(group_table.nbytes()),
+          group_table.size(),
+          Strides{1},
+          gt_flags,
+          0);
+      encoder.add_temporary(group_table);
+      std::array<omarchy::ComputeBinding, 3> group_p1_bindings{
+          binding(lhs_d),
+          binding(rhs_d),
+          binding(group_table)};
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::GatherQmmExpertGroup4,
+          group_p1_bindings,
+          params,
+          1u,
+          1u,
+          1u);
+      std::array<omarchy::ComputeBinding, 6> group_p2_bindings{
+          binding(x_d),
+          binding(scales_d),
+          binding(w_d),
+          binding(out),
+          binding(group_table),
+          gs_d ? binding(*gs_d) : binding(rhs_d)};
+      const omarchy::ComputeKernel fp4_group4_kernel = is_nvfp4_direct
+          ? omarchy::ComputeKernel::GatherQmmNvfp4W2Group4BF16
+          : omarchy::ComputeKernel::GatherQmmMxfp4W2Group4BF16;
+      const uint64_t wg_per_batch = (static_cast<uint64_t>(n) + 31u) / 32u;
+      const uint32_t total_wgs = checked_u32(
+          static_cast<uint64_t>(index_count) * wg_per_batch, tag, out);
+      encoder.dispatch_compute(
+          fp4_group4_kernel,
+          group_p2_bindings,
+          params,
+          std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
+          1u,
+          (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+              omarchy::kMaxComputeGroupCountX);
+      return;
+    }
     const bool use_fp4_w2 = out.dtype() == bfloat16 && bits == 4 &&
         !fp4_lut_disabled &&
         omarchy::gather_qmm_fp4_w2_default_part(fp_caps.device_name) &&
