@@ -2063,6 +2063,19 @@ enum class ComputeKernel : uint16_t {
   // vec4-aligned h0/hf offsets; MLX_OMARCHY_GDN_RECUR8=0 keeps recur32.
   // Append-only profile id.
   GatedDeltaPrefillRecur8BF16,
+  // Wave 10C: 1-row/lane low-register zero-tail-waste NVFP4 gather GEMV and
+  // split-half pre-unpacked Q4 batch-2..4 GEMV. Appended before Count.
+  GatherQmmNvfp4L8S8BF16,
+  GatherQmmNvfp4L16S8BF16,
+  GatherQmmNvfp4Group4L8S8BF16,
+  GatherQmmNvfp4Group4L16S8BF16,
+  QmmVecQ4Batch2LowRegL8S8BF16,
+  QmmVecQ4Batch3LowRegL8S8BF16,
+  QmmVecQ4Batch4LowRegL8S8BF16,
+  QmmVecQ4Batch2LowRegL16S8BF16,
+  QmmVecQ4Batch3LowRegL16S8BF16,
+  QmmVecQ4Batch4LowRegL16S8BF16,
+  QmmVecQ4Batch4LowRegL32S8BF16,
   Count,
 };
 
