@@ -1217,8 +1217,7 @@ inline bool qmm_g13c_multi_3m_r4s8_default_part(
   if (const char* env = std::getenv("MLX_OMARCHY_MULTI_3M_R4S8")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  (void)device_name;
-  (void)total_n;
+  (void)device_name, (void)total_n;
   return false;
 }
 
