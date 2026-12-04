@@ -48,8 +48,8 @@ const uint WORK_WORDS = 8u;
 
 const uint MAT = 16u;
 const uint MAT2 = 32u;
-shared float16_t sL[8u][MAT][MAT];      // per subgroup: [16k][16m]
-shared float16_t sR[8u][MAT][MAT2];  // per subgroup: [16k][32n]
+shared float16_t sL[8u][MAT * MAT];      // per subgroup: [16k][16m] row-major
+shared float16_t sR[8u][MAT * MAT2];  // per subgroup: [16k][32n] row-major
 shared float16_t wt[2u][2048u];       // half4 units: 2 buffers x 4 folds x 128
 shared float part[64u * 32u];         // the Split-K staging: [64 fold-rows][32]
 shared float sT[8u][MAT * MAT2];      // per-subgroup coopmat store targets, [16m][32n] row-major
@@ -165,18 +165,18 @@ void main() {
       for (uint i = lane; i < MAT * MAT; i += 32u) {
         const uint kk = i / MAT, m = i % MAT;
         const uint gm = g0 + m;
-        sL[sg][m][kk] = (gm < count)
+        sL[sg][m * MAT + kk] = (gm < count)
             ? float16_t(f16v(uint(X[row_x(gm, mbase, exp_off, x_div, x_sorted) * K + 16u * k_sg + step * 16u + kk])))
             : float16_t(0.0);
       }
-      sR[sg][hx + 0u][hy]        = w[0];  sR[sg][hx + 1u][hy]        = w[1];
-      sR[sg][hx + 2u][hy]        = w[2];  sR[sg][hx + 3u][hy]        = w[3];
-      sR[sg][hx + 0u][hy + 8u]   = w[4];  sR[sg][hx + 1u][hy + 8u]   = w[5];
-      sR[sg][hx + 2u][hy + 8u]   = w[6];  sR[sg][hx + 3u][hy + 8u]   = w[7];
-      sR[sg][hx + 0u][hy + 16u]  = w[8];  sR[sg][hx + 1u][hy + 16u]  = w[9];
-      sR[sg][hx + 2u][hy + 16u]  = w[10]; sR[sg][hx + 3u][hy + 16u]  = w[11];
-      sR[sg][hx + 0u][hy + 24u]  = w[12]; sR[sg][hx + 1u][hy + 24u]  = w[13];
-      sR[sg][hx + 2u][hy + 24u]  = w[14]; sR[sg][hx + 3u][hy + 24u]  = w[15];
+      sR[sg][(hx + 0u) * MAT2 + (hy)]        = w[0];  sR[sg][(hx + 1u) * MAT2 + (hy)]        = w[1];
+      sR[sg][(hx + 2u) * MAT2 + (hy)]        = w[2];  sR[sg][(hx + 3u) * MAT2 + (hy)]        = w[3];
+      sR[sg][(hx + 0u) * MAT2 + (hy + 8u)]   = w[4];  sR[sg][(hx + 1u) * MAT2 + (hy + 8u)]   = w[5];
+      sR[sg][(hx + 2u) * MAT2 + (hy + 8u)]   = w[6];  sR[sg][(hx + 3u) * MAT2 + (hy + 8u)]   = w[7];
+      sR[sg][(hx + 0u) * MAT2 + (hy + 16u)]  = w[8];  sR[sg][(hx + 1u) * MAT2 + (hy + 16u)]  = w[9];
+      sR[sg][(hx + 2u) * MAT2 + (hy + 16u)]  = w[10]; sR[sg][(hx + 3u) * MAT2 + (hy + 16u)]  = w[11];
+      sR[sg][(hx + 0u) * MAT2 + (hy + 24u)]  = w[12]; sR[sg][(hx + 1u) * MAT2 + (hy + 24u)]  = w[13];
+      sR[sg][(hx + 2u) * MAT2 + (hy + 24u)]  = w[14]; sR[sg][(hx + 3u) * MAT2 + (hy + 24u)]  = w[15];
       barrier();
       coopmat<float16_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> a;
       coopmat<float16_t, gl_ScopeSubgroup, MAT, MAT2, gl_MatrixUseB> b;
@@ -263,27 +263,27 @@ void main() {
       for (uint ii = lane; ii < MAT * MAT; ii += 32u) {
         const uint kk = ii / MAT, m = ii % MAT;
         const uint gm = m_base + m;
-        sL[sg][m][kk] = (mine && gm < count)
+        sL[sg][m * MAT + kk] = (mine && gm < count)
             ? float16_t(f16v(uint(X[row_x(gm, mbase, exp_off, x_div, x_sorted) * K + (c0 + i) * 16u + kk])))
             : float16_t(0.0);
       }
       const uint w4 = (i * 128u + lane) * 4u;
-      sR[sg][hx + 0u][hy]       = wt[cur][w4 + 0u];
-      sR[sg][hx + 1u][hy]       = wt[cur][w4 + 1u];
-      sR[sg][hx + 2u][hy]       = wt[cur][w4 + 2u];
-      sR[sg][hx + 3u][hy]       = wt[cur][w4 + 3u];
-      sR[sg][hx + 0u][hy + 8u]  = wt[cur][w4 + 128u + 0u];
-      sR[sg][hx + 1u][hy + 8u]  = wt[cur][w4 + 128u + 1u];
-      sR[sg][hx + 2u][hy + 8u]  = wt[cur][w4 + 128u + 2u];
-      sR[sg][hx + 3u][hy + 8u]  = wt[cur][w4 + 128u + 3u];
-      sR[sg][hx + 0u][hy + 16u] = wt[cur][w4 + 256u + 0u];
-      sR[sg][hx + 1u][hy + 16u] = wt[cur][w4 + 256u + 1u];
-      sR[sg][hx + 2u][hy + 16u] = wt[cur][w4 + 256u + 2u];
-      sR[sg][hx + 3u][hy + 16u] = wt[cur][w4 + 256u + 3u];
-      sR[sg][hx + 0u][hy + 24u] = wt[cur][w4 + 384u + 0u];
-      sR[sg][hx + 1u][hy + 24u] = wt[cur][w4 + 384u + 1u];
-      sR[sg][hx + 2u][hy + 24u] = wt[cur][w4 + 384u + 2u];
-      sR[sg][hx + 3u][hy + 24u] = wt[cur][w4 + 384u + 3u];
+      sR[sg][(hx + 0u) * MAT2 + (hy)]       = wt[cur][w4 + 0u];
+      sR[sg][(hx + 1u) * MAT2 + (hy)]       = wt[cur][w4 + 1u];
+      sR[sg][(hx + 2u) * MAT2 + (hy)]       = wt[cur][w4 + 2u];
+      sR[sg][(hx + 3u) * MAT2 + (hy)]       = wt[cur][w4 + 3u];
+      sR[sg][(hx + 0u) * MAT2 + (hy + 8u)]  = wt[cur][w4 + 128u + 0u];
+      sR[sg][(hx + 1u) * MAT2 + (hy + 8u)]  = wt[cur][w4 + 128u + 1u];
+      sR[sg][(hx + 2u) * MAT2 + (hy + 8u)]  = wt[cur][w4 + 128u + 2u];
+      sR[sg][(hx + 3u) * MAT2 + (hy + 8u)]  = wt[cur][w4 + 128u + 3u];
+      sR[sg][(hx + 0u) * MAT2 + (hy + 16u)] = wt[cur][w4 + 256u + 0u];
+      sR[sg][(hx + 1u) * MAT2 + (hy + 16u)] = wt[cur][w4 + 256u + 1u];
+      sR[sg][(hx + 2u) * MAT2 + (hy + 16u)] = wt[cur][w4 + 256u + 2u];
+      sR[sg][(hx + 3u) * MAT2 + (hy + 16u)] = wt[cur][w4 + 256u + 3u];
+      sR[sg][(hx + 0u) * MAT2 + (hy + 24u)] = wt[cur][w4 + 384u + 0u];
+      sR[sg][(hx + 1u) * MAT2 + (hy + 24u)] = wt[cur][w4 + 384u + 1u];
+      sR[sg][(hx + 2u) * MAT2 + (hy + 24u)] = wt[cur][w4 + 384u + 2u];
+      sR[sg][(hx + 3u) * MAT2 + (hy + 24u)] = wt[cur][w4 + 384u + 3u];
       barrier();
       coopmat<float16_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> a;
       coopmat<float16_t, gl_ScopeSubgroup, MAT, MAT2, gl_MatrixUseB> b;
