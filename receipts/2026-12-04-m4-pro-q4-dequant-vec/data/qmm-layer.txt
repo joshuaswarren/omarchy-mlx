@@ -1,0 +1,13 @@
+# Layer qmm on the two-pass route (one-pass off), ms; arm 0 = this change
+arm=0 M=1280 per-shape=6.39 18.56 19.48 1.78 layer=72.95ms relmax=3.49e-03
+arm=0 M=1536 per-shape=7.52 22.07 22.66 2.15 layer=86.13ms relmax=3.30e-03
+arm=0 M=2048 per-shape=9.92 29.10 29.84 2.72 layer=113.33ms relmax=3.62e-03
+arm=0 M=1280 per-shape=6.33 18.55 19.04 1.80 layer=72.41ms relmax=3.11e-03
+arm=0 M=1536 per-shape=7.54 22.10 22.70 2.13 layer=86.24ms relmax=3.53e-03
+arm=0 M=2048 per-shape=9.90 29.16 29.55 2.69 layer=113.06ms relmax=3.53e-03
+arm=0 M=768 per-shape=4.00 11.51 12.12 1.21 layer=45.56ms relmax=3.14e-03
+arm=0 M=1023 per-shape=5.20 15.01 15.49 1.51 layer=58.90ms relmax=3.16e-03
+arm=0 M=1152 per-shape=5.75 16.69 17.28 1.66 layer=65.49ms relmax=3.54e-03
+arm=0 M=768 per-shape=3.99 11.45 12.18 1.20 layer=45.44ms relmax=3.57e-03
+arm=0 M=1023 per-shape=5.17 14.98 15.52 1.49 layer=58.79ms relmax=3.37e-03
+arm=0 M=1152 per-shape=5.78 16.80 17.46 1.70 layer=66.03ms relmax=3.55e-03

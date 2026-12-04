@@ -1,0 +1,71 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// 4-bit/group-64 affine dequantize to bf16, vectorized twin of dequant.comp:
+// one thread reads one uvec4 (32 consecutive codes of one row, half a
+// group) and writes four uvec4 (32 bf16 values). Same arithmetic and
+// round-to-nearest-even as dequant.comp's bf16_store, so the output is
+// bit-identical for finite values. Push constants follow dispatch_affine_
+// dequantize, except count = uvec4 units and matrix_n = uvec4 units per row;
+// the caller guarantees uvec4-aligned weight and output offsets.
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputW { uvec4 values[]; } input_w;
+layout(set = 0, binding = 1, std430) readonly buffer Scales { uint16_t values[]; } scales_data;
+layout(set = 0, binding = 2, std430) readonly buffer Biases { uint16_t values[]; } biases_data;
+layout(set = 0, binding = 3, std430) writeonly buffer Output { uvec4 values[]; } output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+uint bf16_bits(float f) {
+  uint u = floatBitsToUint(f);
+  return (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+}
+uint pack2(float s, float b, uint w, uint e) {
+  return bf16_bits(s * float((w >> (4u * e)) & 15u) + b) |
+         (bf16_bits(s * float((w >> (4u * (e + 1u))) & 15u) + b) << 16);
+}
+uvec4 word8(float s, float b, uint w) {
+  return uvec4(pack2(s, b, w, 0u), pack2(s, b, w, 2u), pack2(s, b, w, 4u), pack2(s, b, w, 6u));
+}
+
+void main() {
+  // matrix_n = uvec4 units per row, matrix_k = groups per row
+  uint stride = gl_NumWorkGroups.x * 256u;
+  for (uint unit = gl_GlobalInvocationID.x; unit < params.count; unit += stride) {
+    uint row = unit / params.matrix_n;
+    uint col = unit - row * params.matrix_n;
+    uint gi = row * params.matrix_k + col / 2u;
+    float s = uintBitsToFloat(uint(scales_data.values[params.rhs_offset + gi]) << 16);
+    float b = uintBitsToFloat(uint(biases_data.values[params.aux_offset + gi]) << 16);
+    uvec4 w = input_w.values[params.lhs_offset / 4u + unit];
+    uint o = params.output_offset / 8u + unit * 4u;
+    output_data.values[o] = word8(s, b, w.x);
+    output_data.values[o + 1u] = word8(s, b, w.y);
+    output_data.values[o + 2u] = word8(s, b, w.z);
+    output_data.values[o + 3u] = word8(s, b, w.w);
+  }
+}

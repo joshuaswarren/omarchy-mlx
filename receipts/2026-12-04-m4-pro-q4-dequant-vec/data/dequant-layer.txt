@@ -1,0 +1,5 @@
+rep=0 DEQUANT_VEC=0 layer=4.15ms
+rep=0 DEQUANT_VEC=1 layer=3.07ms
+rep=1 DEQUANT_VEC=0 layer=4.18ms
+rep=1 DEQUANT_VEC=1 layer=3.13ms
+bit_equal=True

@@ -6223,6 +6223,82 @@ TEST_CASE("quantize matches the pinned Metal-source affine reference") {
 }
 
 
+TEST_CASE("bf16 Q4 group-64 dequantize: the vectorized kernel equals the scalar kernel") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  if (!caps.storage_buffer_16bit_access) {
+    skip("Vulkan device lacks 16-bit storage.");
+    return;
+  }
+  const char* saved = std::getenv("MLX_OMARCHY_DEQUANT_VEC");
+  const std::string saved_value = saved ? saved : "";
+  Stream stream = gpu_stream();
+  std::mt19937 gen(20261204);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  auto run = [&](const array& wq, const array& s, const array& b,
+                 const char* flag) {
+    setenv("MLX_OMARCHY_DEQUANT_VEC", flag, 1);
+    array out = dequantize(wq, s, b, 64, 4, "affine", std::nullopt,
+        std::nullopt, stream);
+    out.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const int64_t dispatched =
+        omarchy::trace::counters().last_dispatched_kernel.load();
+    REQUIRE_MESSAGE(evaluation_error(out).empty(), evaluation_error(out));
+    return std::pair{readback_f32(stream, out), dispatched};
+  };
+  const int64_t vec_kernel =
+      static_cast<int64_t>(omarchy::ComputeKernel::DequantQ4BF16V);
+  // [rows, k] and a batched [2, rows, k] weight; k = 64 is half a uvec4
+  // row pair, k = 4096 a model row.
+  for (Shape shape : {Shape{96, 4096}, Shape{2, 40, 512}, Shape{7, 64}}) {
+    size_t elems = 1;
+    for (int d : shape) {
+      elems *= static_cast<size_t>(d);
+    }
+    std::vector<float> values(elems);
+    for (auto& v : values) {
+      v = dist(gen);
+    }
+    array w(values.begin(), shape, bfloat16);
+    std::vector<array> q = quantize(w, 64, 4, "affine", std::nullopt, stream);
+    eval(q);
+    INFO("shape rank " << shape.size() << " k " << shape.back());
+    auto [scalar, scalar_kernel] = run(q[0], q[1], q[2], "0");
+    auto [vec, vec_kernel_seen] = run(q[0], q[1], q[2], "1");
+    CHECK_NE(scalar_kernel, vec_kernel);
+    // k = 64 is 8 words per row: whole uvec4 rows, so vectorized too.
+    CHECK_EQ(vec_kernel_seen, vec_kernel);
+    REQUIRE_EQ(vec.size(), scalar.size());
+    CHECK(vec == scalar);
+  }
+  {
+    // A column slice of the words (offset 2 words): whichever kernel the
+    // gate picks for the view, the values must match the scalar kernel.
+    std::vector<float> values(static_cast<size_t>(9) * 128);
+    for (auto& v : values) {
+      v = dist(gen);
+    }
+    array w(values.begin(), Shape{9, 128}, bfloat16);
+    std::vector<array> q = quantize(w, 64, 4, "affine", std::nullopt, stream);
+    eval(q);
+    array wq = slice(q[0], {0, 2}, {9, 10}, stream);
+    array sq = slice(q[1], {0, 1}, {9, 2}, stream);
+    array bq = slice(q[2], {0, 1}, {9, 2}, stream);
+    auto [scalar, scalar_kernel] = run(wq, sq, bq, "0");
+    auto [vec, vec_kernel_seen] = run(wq, sq, bq, "1");
+    REQUIRE_EQ(vec.size(), scalar.size());
+    CHECK(vec == scalar);
+  }
+  if (saved) {
+    setenv("MLX_OMARCHY_DEQUANT_VEC", saved_value.c_str(), 1);
+  } else {
+    unsetenv("MLX_OMARCHY_DEQUANT_VEC");
+  }
+}
+
 TEST_CASE("quantize and dequantize pin named errors outside the affine gate") {
   if (!compute_available()) {
     return;
