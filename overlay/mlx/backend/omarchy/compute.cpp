@@ -1063,6 +1063,7 @@
 #include "matmul_direct_bf16_tt.h"
 #include "matmul_direct_bf16_tn_ws8.h"
 #include "matmul_direct_bf16_nt_k4s8.h"
+#include "matmul_direct_bf16_nn_k6s8.h"
 #include "qmm_direct_q4_bf16.h"
 #include "matmul_direct_bf16_c16_nn.h"
 #include "matmul_direct_bf16_c16_nt.h"
@@ -2694,6 +2695,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {matmul_direct_bf16_tn_ws8, matmul_direct_bf16_tn_ws8_size};
     case ComputeKernel::MatmulDirectBF16NtK4S8:
       return {matmul_direct_bf16_nt_k4s8, matmul_direct_bf16_nt_k4s8_size};
+    case ComputeKernel::MatmulDirectBF16NnK6S8:
+      return {matmul_direct_bf16_nn_k6s8, matmul_direct_bf16_nn_k6s8_size};
     case ComputeKernel::QmmDirectQ4BF16:
       return {qmm_direct_q4_bf16, qmm_direct_q4_bf16_size};
     case ComputeKernel::MatmulDirectBF16C16Nn:
@@ -2835,6 +2838,7 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::MatmulDirectBF16Tt:
     case ComputeKernel::MatmulDirectBF16TnWS8:
     case ComputeKernel::MatmulDirectBF16NtK4S8:
+    case ComputeKernel::MatmulDirectBF16NnK6S8:
     case ComputeKernel::QmmDirectQ4BF16:
     case ComputeKernel::MatmulDirectBF16C16Nn:
     case ComputeKernel::MatmulDirectBF16C16Nt:
