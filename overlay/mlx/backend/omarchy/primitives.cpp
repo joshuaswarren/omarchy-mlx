@@ -26300,6 +26300,35 @@ void InklingMessageGatePost::eval_gpu(
     return;
   }
   const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
+  const bool use_post_batch = use_sg32 && N >= 2u && N <= 8u && R <= 256u &&
+      post_caps.max_compute_shared_memory_size >= 8192u &&
+      post_caps.max_compute_work_group_invocations >= 256u &&
+      post_caps.max_compute_work_group_size[0] >= 256u &&
+      decode_path_override("MLX_OMARCHY_MG_POST_BATCH") != 0;
+  if (use_post_batch) {
+    const auto& post_hw = encoder.device().hardware_capabilities();
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        post_caps,
+        true,
+        "InklingMessageGatePostBatchSg32F32",
+        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256+shared_memory>=8192",
+        (post_hw.subgroup_size == 32u ||
+         post_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+            (post_hw.subgroup_operations &
+             VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+            post_hw.max_compute_work_group_invocations >= 256u &&
+            post_hw.max_compute_work_group_size[0] >= 256u &&
+            post_hw.max_compute_shared_memory_size >= 8192u);
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingMessageGatePostBatchSg32F32,
+        bindings,
+        params,
+        checked_u32((D + 7u) / 8u, tag, out),
+        1u,
+        1u);
+    return;
+  }
   const uint32_t gx = use_sg32
       ? checked_u32((D + 7u) / 8u, tag, out)
       : checked_u32((D + 255u) / 256u, tag, out);
@@ -26667,7 +26696,7 @@ void InklingMoeRouter::eval_gpu(
             checked_u32((E + 63u) / 64u, tag, idx_out),
             checked_u32((N + 31u) / 32u, tag, idx_out),
             1u);
-      } else if (N >= 2u && N <= 4u &&
+      } else if (N >= 2u && N <= 8u &&
                  decode_path_override("MLX_OMARCHY_MOE_ROUTER_BATCH") != 0) {
         encoder.dispatch_compute(
             omarchy::ComputeKernel::InklingMoeRouterScoresBatchSg32F32,
@@ -27632,7 +27661,7 @@ void InklingMessageGatePreDown::eval_gpu(
       (sel == "pair" || (sel.empty() && fast_part));
   const bool token_ok = can_token &&
       (sel == "token" || (sel.empty() && fast_part && !pair_ok));
-  const bool batch_ok = (N >= 2u && N <= 4u) &&
+  const bool batch_ok = (N >= 2u && N <= 8u) &&
       (sel == "batch" || (sel.empty() && !fast_part));
   if (tile_ok) {
     encoder.dispatch_compute(

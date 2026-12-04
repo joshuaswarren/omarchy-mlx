@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MIT
 //
 // Multi-token weight-sharing Inkling-2 MessageGate pre-norm + down_proj
-// (2 <= N <= 4, grid = (R, 1, 1), local_size_x = 256).
+// (2 <= N <= 8, grid = (R, 1, 1), local_size_x = 256).
 //
-// Streams down_w[r, 0..2*D-1] ONCE across all N tokens (2x-4x less down_w DRAM
+// Streams down_w[r, 0..2*D-1] ONCE across all N tokens (2x-8x less down_w DRAM
 // traffic and 1x workgroup count vs grid=(R, N, 1)), while keeping the exact
 // ascending d = tid, tid + 256, ... accumulation and 256-lane binary-tree
 // reduction order per token -> 0-ULP bit-identical to InklingMessageGatePreDownBF16.
@@ -22,7 +22,7 @@ layout(set = 0, binding = 2, std430) readonly buffer DownWBuf { uint16_t values[
 layout(set = 0, binding = 3, std430) writeonly buffer OutBuf { uint16_t values[]; } out_data;
 
 layout(push_constant) uniform Params {
-  uint count;        // N in [2, 4]
+  uint count;        // N in [2, 8]
   uint operation;
   uint lhs_size;
   uint rhs_size;
@@ -67,7 +67,7 @@ void main() {
   uint R = params.matrix_m;
   uint D = params.matrix_n;
   uint N = params.count;
-  if (r >= R || N == 0u || N > 4u) {
+  if (r >= R || N == 0u || N > 8u) {
     return;
   }
 
@@ -77,8 +77,8 @@ void main() {
   uint w_m_base = w_h_base + D;
 
   // Phase 1: Per-token RMS inv_h and inv_m using exact ascending d + binary tree.
-  float inv_h[4];
-  float inv_m[4];
+  float inv_h[8];
+  float inv_m[8];
   for (uint t = 0u; t < N; ++t) {
     uint h_base = params.lhs_offset + t * h_stride;
     uint m_base = params.rhs_offset + t * m_stride;
@@ -110,6 +110,10 @@ void main() {
   float acc1 = 0.0;
   float acc2 = 0.0;
   float acc3 = 0.0;
+  float acc4 = 0.0;
+  float acc5 = 0.0;
+  float acc6 = 0.0;
+  float acc7 = 0.0;
   uint hb0 = params.lhs_offset;
   uint mb0 = params.rhs_offset;
   uint hb1 = hb0 + h_stride;
@@ -118,6 +122,14 @@ void main() {
   uint mb2 = mb0 + 2u * m_stride;
   uint hb3 = hb0 + 3u * h_stride;
   uint mb3 = mb0 + 3u * m_stride;
+  uint hb4 = hb0 + 4u * h_stride;
+  uint mb4 = mb0 + 4u * m_stride;
+  uint hb5 = hb0 + 5u * h_stride;
+  uint mb5 = mb0 + 5u * m_stride;
+  uint hb6 = hb0 + 6u * h_stride;
+  uint mb6 = mb0 + 6u * m_stride;
+  uint hb7 = hb0 + 7u * h_stride;
+  uint mb7 = mb0 + 7u * m_stride;
 
   for (uint d = tid; d < D; d += 256u) {
     float wh = bf16_load(w_data.values[w_h_base + d]);
@@ -146,42 +158,62 @@ void main() {
       acc3 = fma(hv3, wh, acc3);
       acc3 = fma(mv3, wm, acc3);
     }
+    if (N >= 5u) {
+      float hv4 = bf16_load(bf16_store(h_data.values[hb4 + d] * inv_h[4]));
+      float mv4 = bf16_load(bf16_store(msg_data.values[mb4 + d] * inv_m[4]));
+      acc4 = fma(hv4, wh, acc4);
+      acc4 = fma(mv4, wm, acc4);
+    }
+    if (N >= 6u) {
+      float hv5 = bf16_load(bf16_store(h_data.values[hb5 + d] * inv_h[5]));
+      float mv5 = bf16_load(bf16_store(msg_data.values[mb5 + d] * inv_m[5]));
+      acc5 = fma(hv5, wh, acc5);
+      acc5 = fma(mv5, wm, acc5);
+    }
+    if (N >= 7u) {
+      float hv6 = bf16_load(bf16_store(h_data.values[hb6 + d] * inv_h[6]));
+      float mv6 = bf16_load(bf16_store(msg_data.values[mb6 + d] * inv_m[6]));
+      acc6 = fma(hv6, wh, acc6);
+      acc6 = fma(mv6, wm, acc6);
+    }
+    if (N >= 8u) {
+      float hv7 = bf16_load(bf16_store(h_data.values[hb7 + d] * inv_h[7]));
+      float mv7 = bf16_load(bf16_store(msg_data.values[mb7 + d] * inv_m[7]));
+      acc7 = fma(hv7, wh, acc7);
+      acc7 = fma(mv7, wm, acc7);
+    }
   }
 
   // Phase 3: Reduce pairs in s_red0/s_red1 with exact binary tree.
-  s_red0[tid] = acc0;
-  s_red1[tid] = acc1;
-  barrier();
-  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-    if (tid < stride) {
-      s_red0[tid] += s_red0[tid + stride];
-      s_red1[tid] += s_red1[tid + stride];
-    }
-    barrier();
+  #define REDUCE_PAIR(A, B, T0, T1) { \
+    s_red0[tid] = (A); \
+    s_red1[tid] = (B); \
+    barrier(); \
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) { \
+      if (tid < stride) { \
+        s_red0[tid] += s_red0[tid + stride]; \
+        s_red1[tid] += s_red1[tid + stride]; \
+      } \
+      barrier(); \
+    } \
+    if (tid == 0u) { \
+      out_data.values[params.output_offset + (T0) * R + r] = bf16_store(s_red0[0]); \
+      if (N > (T1)) { \
+        out_data.values[params.output_offset + (T1) * R + r] = bf16_store(s_red1[0]); \
+      } \
+    } \
   }
-  if (tid == 0u) {
-    out_data.values[params.output_offset + 0u * R + r] = bf16_store(s_red0[0]);
-    if (N >= 2u) {
-      out_data.values[params.output_offset + 1u * R + r] = bf16_store(s_red1[0]);
-    }
-  }
+  REDUCE_PAIR(acc0, acc1, 0u, 1u)
   if (N >= 3u) {
     barrier();
-    s_red0[tid] = acc2;
-    s_red1[tid] = acc3;
+    REDUCE_PAIR(acc2, acc3, 2u, 3u)
+  }
+  if (N >= 5u) {
     barrier();
-    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-      if (tid < stride) {
-        s_red0[tid] += s_red0[tid + stride];
-        s_red1[tid] += s_red1[tid + stride];
-      }
-      barrier();
-    }
-    if (tid == 0u) {
-      out_data.values[params.output_offset + 2u * R + r] = bf16_store(s_red0[0]);
-      if (N >= 4u) {
-        out_data.values[params.output_offset + 3u * R + r] = bf16_store(s_red1[0]);
-      }
-    }
+    REDUCE_PAIR(acc4, acc5, 4u, 5u)
+  }
+  if (N >= 7u) {
+    barrier();
+    REDUCE_PAIR(acc6, acc7, 6u, 7u)
   }
 }
