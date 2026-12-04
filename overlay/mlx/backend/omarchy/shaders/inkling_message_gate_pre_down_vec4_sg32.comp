@@ -1,0 +1,367 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Vectorized vec4/uvec2 subgroup-32 Inkling-2 MessageGate pre-norm + down_proj:
+//   h:      (N, D)   float32 (binding 0, 4-elem aligned lhs_offset & h_stride)
+//   msg:    (N, D)   float32 (binding 1, 4-elem aligned rhs_offset & m_stride)
+//   down_w: (R, 2*D) bf16    (binding 2, 4-elem aligned aux_offset)
+//   out:    (N, R)   bf16    (binding 3, output_offset)
+//
+// Compiled twice:
+//   -DBATCH_MODE=0: N == 1, D <= 3072, register-caches <= 3 vec4s of h & msg per
+//                   thread (single DRAM pass over h & msg), 96 B shmem, 2 barriers.
+//   -DBATCH_MODE=1: 2 <= N <= 4, any D % 4 == 0, streams down_w ONCE across all
+//                   N tokens with 16-byte vec4 h/msg loads and 8-byte uvec2
+//                   down_w loads, 384 B shmem (vs 8256 B), 2 barriers total.
+//
+// Preconditions (enforced by host dispatch):
+//   D > 0, D % 4 == 0, (lhs_offset | rhs_offset | aux_offset | h_stride | m_stride) % 4 == 0,
+//   BATCH_MODE==0: N == 1 && D <= 3072; BATCH_MODE==1: 2 <= N <= 4.
+//   subgroup_size == 32 (or pinned 32 at wg >= 256) with
+//   VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, workgroup >= 256, smem >= 384 B.
+//
+// Grid = (R, 1, 1), local_size_x = 256 (8 subgroups of 32 lanes).
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef BATCH_MODE
+#define BATCH_MODE 0
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer HBuf {
+  vec4 values[];
+} h_data;
+
+layout(set = 0, binding = 1, std430) readonly buffer MsgBuf {
+  vec4 values[];
+} msg_data;
+
+layout(set = 0, binding = 2, std430) readonly buffer DownWBuf {
+  uvec2 values[];
+} w_data;
+
+layout(set = 0, binding = 3, std430) writeonly buffer OutBuf {
+  uint16_t values[];
+} out_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // h element offset (divisible by 4)
+  uint rhs_offset;   // msg element offset (divisible by 4)
+  uint output_offset;// out element offset
+  uint aux_size;
+  uint aux_offset;   // down_w element offset (divisible by 4)
+  uint matrix_m;     // R (64)
+  uint matrix_n;     // D (divisible by 4)
+  uint matrix_k;
+  uint flags;
+  float alpha;       // eps (1e-6)
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];// [h_stride, msg_stride, 0, 0] (each 0 or divisible by 4)
+  uint out_strides[4];
+} params;
+
+#if BATCH_MODE == 0
+shared float s_red[2][8];
+shared float s_out[8];
+#else
+shared float s_red[8][8];
+shared float s_out[4][8];
+#endif
+
+vec4 unpack_bf16_vec4(uvec2 p) {
+  return vec4(
+      uintBitsToFloat((p.x & 0xffffu) << 16u),
+      uintBitsToFloat(p.x & 0xffff0000u),
+      uintBitsToFloat((p.y & 0xffffu) << 16u),
+      uintBitsToFloat(p.y & 0xffff0000u));
+}
+
+float bf16_round_f32(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return uintBitsToFloat((bits & 0xffff0000u) | 0x00400000u);
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uintBitsToFloat((bits + rb) & 0xffff0000u);
+}
+
+vec4 bf16_round_vec4(vec4 v) {
+  return vec4(
+      bf16_round_f32(v.x),
+      bf16_round_f32(v.y),
+      bf16_round_f32(v.z),
+      bf16_round_f32(v.w));
+}
+
+uint16_t bf16_store(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return uint16_t((bits >> 16u) | 0x0040u);
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rb) >> 16u);
+}
+
+float sum8_row(float a0, float a1, float a2, float a3,
+               float a4, float a5, float a6, float a7) {
+  return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+}
+
+void main() {
+  uint r = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = tid >> 5u;
+  uint lane = tid & 31u;
+  uint R = params.matrix_m;
+  uint D = params.matrix_n;
+  uint N = params.count;
+  if (r >= R || N == 0u || D == 0u) {
+    return;
+  }
+
+  uint D4 = D >> 2u;
+  uint wh4_base = (params.aux_offset >> 2u) + r * (2u * D4);
+  uint wm4_base = wh4_base + D4;
+  float fD = float(D);
+
+#if BATCH_MODE == 0
+  if (N != 1u || D > 3072u) {
+    return;
+  }
+  uint h4_base = params.lhs_offset >> 2u;
+  uint m4_base = params.rhs_offset >> 2u;
+
+  uint i0 = tid;
+  uint i1 = tid + 256u;
+  uint i2 = tid + 512u;
+  bool a0 = i0 < D4;
+  bool a1 = i1 < D4;
+  bool a2 = i2 < D4;
+
+  vec4 hv0 = a0 ? h_data.values[h4_base + i0] : vec4(0.0);
+  vec4 mv0 = a0 ? msg_data.values[m4_base + i0] : vec4(0.0);
+  vec4 hv1 = a1 ? h_data.values[h4_base + i1] : vec4(0.0);
+  vec4 mv1 = a1 ? msg_data.values[m4_base + i1] : vec4(0.0);
+  vec4 hv2 = a2 ? h_data.values[h4_base + i2] : vec4(0.0);
+  vec4 mv2 = a2 ? msg_data.values[m4_base + i2] : vec4(0.0);
+
+  float sq_h = dot(hv0, hv0) + dot(hv1, hv1) + dot(hv2, hv2);
+  float sq_m = dot(mv0, mv0) + dot(mv1, mv1) + dot(mv2, mv2);
+  float sg_h = subgroupAdd(sq_h);
+  float sg_m = subgroupAdd(sq_m);
+  if (lane == 0u) {
+    s_red[0][sg] = sg_h;
+    s_red[1][sg] = sg_m;
+  }
+  barrier();
+
+  float tot_h = sum8_row(
+      s_red[0][0], s_red[0][1], s_red[0][2], s_red[0][3],
+      s_red[0][4], s_red[0][5], s_red[0][6], s_red[0][7]);
+  float tot_m = sum8_row(
+      s_red[1][0], s_red[1][1], s_red[1][2], s_red[1][3],
+      s_red[1][4], s_red[1][5], s_red[1][6], s_red[1][7]);
+  float inv_h = inversesqrt(tot_h / fD + params.alpha);
+  float inv_m = inversesqrt(tot_m / fD + params.alpha);
+
+  float acc = 0.0;
+  if (a0) {
+    vec4 wh = unpack_bf16_vec4(w_data.values[wh4_base + i0]);
+    vec4 wm = unpack_bf16_vec4(w_data.values[wm4_base + i0]);
+    acc += dot(bf16_round_vec4(hv0 * inv_h), wh) +
+           dot(bf16_round_vec4(mv0 * inv_m), wm);
+  }
+  if (a1) {
+    vec4 wh = unpack_bf16_vec4(w_data.values[wh4_base + i1]);
+    vec4 wm = unpack_bf16_vec4(w_data.values[wm4_base + i1]);
+    acc += dot(bf16_round_vec4(hv1 * inv_h), wh) +
+           dot(bf16_round_vec4(mv1 * inv_m), wm);
+  }
+  if (a2) {
+    vec4 wh = unpack_bf16_vec4(w_data.values[wh4_base + i2]);
+    vec4 wm = unpack_bf16_vec4(w_data.values[wm4_base + i2]);
+    acc += dot(bf16_round_vec4(hv2 * inv_h), wh) +
+           dot(bf16_round_vec4(mv2 * inv_m), wm);
+  }
+
+  float sg_a = subgroupAdd(acc);
+  if (lane == 0u) {
+    s_out[sg] = sg_a;
+  }
+  barrier();
+
+  if (tid == 0u) {
+    float tot = sum8_row(
+        s_out[0], s_out[1], s_out[2], s_out[3],
+        s_out[4], s_out[5], s_out[6], s_out[7]);
+    out_data.values[params.output_offset + r] = bf16_store(tot);
+  }
+#else
+  if (N > 4u) {
+    return;
+  }
+  uint h_stride4 = (params.in_strides[0] != 0u ? params.in_strides[0] : D) >> 2u;
+  uint m_stride4 = (params.in_strides[1] != 0u ? params.in_strides[1] : D) >> 2u;
+  uint hb0 = params.lhs_offset >> 2u;
+  uint mb0 = params.rhs_offset >> 2u;
+  uint hb1 = hb0 + h_stride4;
+  uint mb1 = mb0 + m_stride4;
+  uint hb2 = hb0 + 2u * h_stride4;
+  uint mb2 = mb0 + 2u * m_stride4;
+  uint hb3 = hb0 + 3u * h_stride4;
+  uint mb3 = mb0 + 3u * m_stride4;
+
+  float sh0 = 0.0, sm0 = 0.0;
+  float sh1 = 0.0, sm1 = 0.0;
+  float sh2 = 0.0, sm2 = 0.0;
+  float sh3 = 0.0, sm3 = 0.0;
+
+  for (uint d4 = tid; d4 < D4; d4 += 256u) {
+    vec4 hv0 = h_data.values[hb0 + d4];
+    vec4 mv0 = msg_data.values[mb0 + d4];
+    sh0 += dot(hv0, hv0);
+    sm0 += dot(mv0, mv0);
+    if (N >= 2u) {
+      vec4 hv1 = h_data.values[hb1 + d4];
+      vec4 mv1 = msg_data.values[mb1 + d4];
+      sh1 += dot(hv1, hv1);
+      sm1 += dot(mv1, mv1);
+    }
+    if (N >= 3u) {
+      vec4 hv2 = h_data.values[hb2 + d4];
+      vec4 mv2 = msg_data.values[mb2 + d4];
+      sh2 += dot(hv2, hv2);
+      sm2 += dot(mv2, mv2);
+    }
+    if (N >= 4u) {
+      vec4 hv3 = h_data.values[hb3 + d4];
+      vec4 mv3 = msg_data.values[mb3 + d4];
+      sh3 += dot(hv3, hv3);
+      sm3 += dot(mv3, mv3);
+    }
+  }
+
+  float g_sh0 = subgroupAdd(sh0);
+  float g_sm0 = subgroupAdd(sm0);
+  float g_sh1 = (N >= 2u) ? subgroupAdd(sh1) : 0.0;
+  float g_sm1 = (N >= 2u) ? subgroupAdd(sm1) : 0.0;
+  float g_sh2 = (N >= 3u) ? subgroupAdd(sh2) : 0.0;
+  float g_sm2 = (N >= 3u) ? subgroupAdd(sm2) : 0.0;
+  float g_sh3 = (N >= 4u) ? subgroupAdd(sh3) : 0.0;
+  float g_sm3 = (N >= 4u) ? subgroupAdd(sm3) : 0.0;
+  if (lane == 0u) {
+    s_red[0][sg] = g_sh0;
+    s_red[1][sg] = g_sm0;
+    if (N >= 2u) {
+      s_red[2][sg] = g_sh1;
+      s_red[3][sg] = g_sm1;
+    }
+    if (N >= 3u) {
+      s_red[4][sg] = g_sh2;
+      s_red[5][sg] = g_sm2;
+    }
+    if (N >= 4u) {
+      s_red[6][sg] = g_sh3;
+      s_red[7][sg] = g_sm3;
+    }
+  }
+  barrier();
+
+  float ih0 = inversesqrt(
+      sum8_row(s_red[0][0], s_red[0][1], s_red[0][2], s_red[0][3],
+               s_red[0][4], s_red[0][5], s_red[0][6], s_red[0][7]) / fD + params.alpha);
+  float im0 = inversesqrt(
+      sum8_row(s_red[1][0], s_red[1][1], s_red[1][2], s_red[1][3],
+               s_red[1][4], s_red[1][5], s_red[1][6], s_red[1][7]) / fD + params.alpha);
+  float ih1 = 0.0, im1 = 0.0;
+  float ih2 = 0.0, im2 = 0.0;
+  float ih3 = 0.0, im3 = 0.0;
+  if (N >= 2u) {
+    ih1 = inversesqrt(
+        sum8_row(s_red[2][0], s_red[2][1], s_red[2][2], s_red[2][3],
+                 s_red[2][4], s_red[2][5], s_red[2][6], s_red[2][7]) / fD + params.alpha);
+    im1 = inversesqrt(
+        sum8_row(s_red[3][0], s_red[3][1], s_red[3][2], s_red[3][3],
+                 s_red[3][4], s_red[3][5], s_red[3][6], s_red[3][7]) / fD + params.alpha);
+  }
+  if (N >= 3u) {
+    ih2 = inversesqrt(
+        sum8_row(s_red[4][0], s_red[4][1], s_red[4][2], s_red[4][3],
+                 s_red[4][4], s_red[4][5], s_red[4][6], s_red[4][7]) / fD + params.alpha);
+    im2 = inversesqrt(
+        sum8_row(s_red[5][0], s_red[5][1], s_red[5][2], s_red[5][3],
+                 s_red[5][4], s_red[5][5], s_red[5][6], s_red[5][7]) / fD + params.alpha);
+  }
+  if (N >= 4u) {
+    ih3 = inversesqrt(
+        sum8_row(s_red[6][0], s_red[6][1], s_red[6][2], s_red[6][3],
+                 s_red[6][4], s_red[6][5], s_red[6][6], s_red[6][7]) / fD + params.alpha);
+    im3 = inversesqrt(
+        sum8_row(s_red[7][0], s_red[7][1], s_red[7][2], s_red[7][3],
+                 s_red[7][4], s_red[7][5], s_red[7][6], s_red[7][7]) / fD + params.alpha);
+  }
+
+  float acc0 = 0.0;
+  float acc1 = 0.0;
+  float acc2 = 0.0;
+  float acc3 = 0.0;
+
+  for (uint d4 = tid; d4 < D4; d4 += 256u) {
+    vec4 wh = unpack_bf16_vec4(w_data.values[wh4_base + d4]);
+    vec4 wm = unpack_bf16_vec4(w_data.values[wm4_base + d4]);
+
+    vec4 hv0 = bf16_round_vec4(h_data.values[hb0 + d4] * ih0);
+    vec4 mv0 = bf16_round_vec4(msg_data.values[mb0 + d4] * im0);
+    acc0 += dot(hv0, wh) + dot(mv0, wm);
+
+    if (N >= 2u) {
+      vec4 hv1 = bf16_round_vec4(h_data.values[hb1 + d4] * ih1);
+      vec4 mv1 = bf16_round_vec4(msg_data.values[mb1 + d4] * im1);
+      acc1 += dot(hv1, wh) + dot(mv1, wm);
+    }
+    if (N >= 3u) {
+      vec4 hv2 = bf16_round_vec4(h_data.values[hb2 + d4] * ih2);
+      vec4 mv2 = bf16_round_vec4(msg_data.values[mb2 + d4] * im2);
+      acc2 += dot(hv2, wh) + dot(mv2, wm);
+    }
+    if (N >= 4u) {
+      vec4 hv3 = bf16_round_vec4(h_data.values[hb3 + d4] * ih3);
+      vec4 mv3 = bf16_round_vec4(msg_data.values[mb3 + d4] * im3);
+      acc3 += dot(hv3, wh) + dot(mv3, wm);
+    }
+  }
+
+  float g_a0 = subgroupAdd(acc0);
+  float g_a1 = (N >= 2u) ? subgroupAdd(acc1) : 0.0;
+  float g_a2 = (N >= 3u) ? subgroupAdd(acc2) : 0.0;
+  float g_a3 = (N >= 4u) ? subgroupAdd(acc3) : 0.0;
+  if (lane == 0u) {
+    s_out[0][sg] = g_a0;
+    if (N >= 2u) s_out[1][sg] = g_a1;
+    if (N >= 3u) s_out[2][sg] = g_a2;
+    if (N >= 4u) s_out[3][sg] = g_a3;
+  }
+  barrier();
+
+  if (tid < N) {
+    float tot = sum8_row(
+        s_out[tid][0], s_out[tid][1], s_out[tid][2], s_out[tid][3],
+        s_out[tid][4], s_out[tid][5], s_out[tid][6], s_out[tid][7]);
+    out_data.values[params.output_offset + tid * R + r] = bf16_store(tot);
+  }
+#endif
+}

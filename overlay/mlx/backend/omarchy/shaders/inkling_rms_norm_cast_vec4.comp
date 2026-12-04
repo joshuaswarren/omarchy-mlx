@@ -1,0 +1,150 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Single-dispatch register-cached vec4 subgroup-32 Inkling-2 mixed-dtype
+// RMSNorm + BF16 cast:
+//   x:      (N, D) float32  (binding 0, 4-elem aligned lhs_offset)
+//   weight: (D,)   bf16     (binding 1, 4-elem aligned rhs_offset when flags&1)
+//   out:    (N, D) bf16     (binding 2, 4-elem aligned output_offset)
+//
+// Preconditions (enforced by host dispatch):
+//   1 <= D <= 3072, D % 4 == 0, 4-elem aligned offsets, subgroup_size == 32
+//   with VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, workgroup >= 256, smem >= 32 B.
+//
+// Key optimizations vs InklingRmsNormCastSg32BF16:
+// - Keeps <= 3 vec4 values per thread in registers, eliminating the 12 KiB
+//   s_x[3072] shared memory array (32 B shmem total).
+// - 16-byte coalesced vec4 float32 loads, 8-byte uvec2 bf16 weight loads and
+//   bf16 output stores.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer XBuf {
+  vec4 values[];
+} x_data;
+
+layout(set = 0, binding = 1, std430) readonly buffer WBuf {
+  uvec2 words[];
+} w_data;
+
+layout(set = 0, binding = 2, std430) writeonly buffer OutBuf {
+  uvec2 words[];
+} out_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // x element offset (divisible by 4)
+  uint rhs_offset;   // weight element offset (divisible by 4 when flags&1)
+  uint output_offset;// out element offset (divisible by 4)
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;     // D (divisible by 4, <= 3072)
+  uint matrix_k;
+  uint flags;        // bit 0: has_weight (bf16)
+  float alpha;       // eps
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+shared float s_sg[8];
+
+vec4 unpack_bf16_vec4(uvec2 w) {
+  return vec4(
+      uintBitsToFloat((w.x & 0xffffu) << 16u),
+      uintBitsToFloat(w.x & 0xffff0000u),
+      uintBitsToFloat((w.y & 0xffffu) << 16u),
+      uintBitsToFloat(w.y & 0xffff0000u));
+}
+
+uint bf16_bits(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return (bits >> 16u) | 0x0040u;
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return (bits + rb) >> 16u;
+}
+
+uvec2 pack_bf16_vec4(vec4 v) {
+  uint b0 = bf16_bits(v.x);
+  uint b1 = bf16_bits(v.y);
+  uint b2 = bf16_bits(v.z);
+  uint b3 = bf16_bits(v.w);
+  return uvec2(b0 | (b1 << 16u), b2 | (b3 << 16u));
+}
+
+void main() {
+  uint t = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint D = params.matrix_n;
+  if (t >= params.count) {
+    return;
+  }
+
+  uint D4 = D >> 2u;
+  uint x4_base = (params.lhs_offset >> 2u) + t * D4;
+  uint o4_base = (params.output_offset >> 2u) + t * D4;
+  uint w4_base = params.rhs_offset >> 2u;
+  bool has_weight = (params.flags & 1u) != 0u;
+
+  uint i0 = tid;
+  uint i1 = tid + 256u;
+  uint i2 = tid + 512u;
+  bool a0 = i0 < D4;
+  bool a1 = i1 < D4;
+  bool a2 = i2 < D4;
+
+  vec4 x0 = a0 ? x_data.values[x4_base + i0] : vec4(0.0);
+  vec4 x1 = a1 ? x_data.values[x4_base + i1] : vec4(0.0);
+  vec4 x2 = a2 ? x_data.values[x4_base + i2] : vec4(0.0);
+
+  float sum_sq = dot(x0, x0) + dot(x1, x1) + dot(x2, x2);
+  float sg_s = subgroupAdd(sum_sq);
+  if ((tid & 31u) == 0u) {
+    s_sg[tid >> 5u] = sg_s;
+  }
+  barrier();
+
+  float total_sq =
+      s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3] +
+      s_sg[4] + s_sg[5] + s_sg[6] + s_sg[7];
+  float inv_rms = inversesqrt(total_sq / float(D) + params.alpha);
+
+  if (has_weight) {
+    if (a0) {
+      out_data.words[o4_base + i0] =
+          pack_bf16_vec4((x0 * inv_rms) * unpack_bf16_vec4(w_data.words[w4_base + i0]));
+    }
+    if (a1) {
+      out_data.words[o4_base + i1] =
+          pack_bf16_vec4((x1 * inv_rms) * unpack_bf16_vec4(w_data.words[w4_base + i1]));
+    }
+    if (a2) {
+      out_data.words[o4_base + i2] =
+          pack_bf16_vec4((x2 * inv_rms) * unpack_bf16_vec4(w_data.words[w4_base + i2]));
+    }
+  } else {
+    if (a0) {
+      out_data.words[o4_base + i0] = pack_bf16_vec4(x0 * inv_rms);
+    }
+    if (a1) {
+      out_data.words[o4_base + i1] = pack_bf16_vec4(x1 * inv_rms);
+    }
+    if (a2) {
+      out_data.words[o4_base + i2] = pack_bf16_vec4(x2 * inv_rms);
+    }
+  }
+}

@@ -2838,6 +2838,25 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
       omarchy::ComputeKernel::InklingMessageGatePreDownBatchBF16);
   const int64_t batch_sg32_id = static_cast<int64_t>(
       omarchy::ComputeKernel::InklingMessageGatePreDownBatchSg32BF16);
+  const int64_t vec4_id = static_cast<int64_t>(
+      omarchy::ComputeKernel::InklingMessageGatePreDownVec4Sg32BF16);
+  const int64_t batch4_vec4_id = static_cast<int64_t>(
+      omarchy::ComputeKernel::InklingMessageGatePreDownBatch4Vec4Sg32BF16);
+  constexpr uint32_t kMgPreDownVec4SharedBytes = 384u;
+  const bool vec4_claimed =
+      (c.subgroup_size == 32u || c.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (c.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      c.max_compute_work_group_invocations >= 256u &&
+      c.max_compute_work_group_size[0] >= 256u &&
+      c.max_compute_shared_memory_size >= kMgPreDownVec4SharedBytes;
+  const bool vec4_backed =
+      (h_caps.subgroup_size == 32u ||
+       h_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (h_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      h_caps.max_compute_work_group_invocations >= 256u &&
+      h_caps.max_compute_work_group_size[0] >= 256u &&
+      h_caps.max_compute_shared_memory_size >= kMgPreDownVec4SharedBytes;
+  const bool vec4_picks = vec4_claimed && !fast_part;
 
   auto run = [&](const char* sel,
                  const array& h,
@@ -2908,16 +2927,80 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
   CHECK_EQ(run("row", h, m, w), row_id);
   CHECK_EQ(run("bogus", h, m, w), row_id);
 
-  // N=2 stays on legacy batch under unset selector (default batch_sg32 requires N >= 3).
+  auto check_vec4_refusal = [&](const char* sel,
+                                const char* kname,
+                                const array& h,
+                                const array& m,
+                                const array& w) {
+    if (sel != nullptr) {
+      setenv("MLX_OMARCHY_MG_PREDOWN", sel, 1);
+    } else {
+      unsetenv("MLX_OMARCHY_MG_PREDOWN");
+    }
+    array out = fast::inkling_message_gate_pre_down(
+        h, m, w, 1e-6f, stream);
+    std::string error = evaluation_error(out);
+    unsetenv("MLX_OMARCHY_MG_PREDOWN");
+    REQUIRE(error.find("capability simulation") != std::string::npos);
+    REQUIRE(error.find(kname) != std::string::npos);
+  };
+
+  // Wave 9E: N=2 uses batch4_vec4 when sg32+ARITHMETIC+wg>=256+smem>=384 on
+  // non-fast parts (or explicit "batch4_vec4"), falling back to legacy batch
+  // when unbacked/unclaimed or when MLX_OMARCHY_INKLING_MG_PREDOWN_VEC4=0.
   array h2 = random::normal(Shape{2, 2304}, float32, std::nullopt, stream);
   array m2 = random::normal(Shape{2, 2304}, float32, std::nullopt, stream);
   eval({h2, m2});
   omarchy::get_command_encoder(stream).synchronize();
-  CHECK_EQ(
-      run(nullptr, h2, m2, w),
-      !fast_part ? batch_id
-                 : (pair_ok && fast_part ? pair_id
-                                         : (token_ok && fast_part ? tok_id : row_id)));
+  if (vec4_picks && !vec4_backed) {
+    check_vec4_refusal(
+        nullptr, "InklingMessageGatePreDownBatch4Vec4Sg32BF16", h2, m2, w);
+  } else {
+    CHECK_EQ(
+        run(nullptr, h2, m2, w),
+        vec4_picks
+            ? batch4_vec4_id
+            : (!fast_part
+                   ? batch_id
+                   : (pair_ok && fast_part
+                          ? pair_id
+                          : (token_ok && fast_part ? tok_id : row_id))));
+  }
+  if (vec4_claimed && !vec4_backed) {
+    check_vec4_refusal(
+        "batch4_vec4",
+        "InklingMessageGatePreDownBatch4Vec4Sg32BF16",
+        h2,
+        m2,
+        w);
+  } else {
+    CHECK_EQ(
+        run("batch4_vec4", h2, m2, w),
+        vec4_claimed ? batch4_vec4_id : row_id);
+  }
+  // N=1 uses vec4 when claimed on non-fast parts (or explicit "vec4").
+  array h1 = random::normal(Shape{1, 2304}, float32, std::nullopt, stream);
+  array m1 = random::normal(Shape{1, 2304}, float32, std::nullopt, stream);
+  eval({h1, m1});
+  omarchy::get_command_encoder(stream).synchronize();
+  if (vec4_picks && !vec4_backed) {
+    check_vec4_refusal(
+        nullptr, "InklingMessageGatePreDownVec4Sg32BF16", h1, m1, w);
+  } else {
+    CHECK_EQ(
+        run(nullptr, h1, m1, w),
+        vec4_picks
+            ? vec4_id
+            : (pair_ok && fast_part
+                   ? pair_id
+                   : (token_ok && fast_part ? tok_id : row_id)));
+  }
+  if (vec4_claimed && !vec4_backed) {
+    check_vec4_refusal(
+        "vec4", "InklingMessageGatePreDownVec4Sg32BF16", h1, m1, w);
+  } else {
+    CHECK_EQ(run("vec4", h1, m1, w), vec4_claimed ? vec4_id : row_id);
+  }
 
   // D=4096 drops pair regardless of the shared-memory budget; unset then
   // picks token when its floor is met, else row (batch_sg32/batch still
