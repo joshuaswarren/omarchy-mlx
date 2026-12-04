@@ -1,7 +1,11 @@
-# R65: 13-inch (G13G, jwm1) elementwise chain audit — the chain table and the fusion candidates
+# R65: 13-inch M1 (G13G) elementwise chain audit - the chain table and the fusion candidates
 
-Date: 2026-11-29. Host: jwm1 (13-inch M1, G13G). Workload: Qwen3.8-2B-4bit
-(`SiddhJagani/Qwen3.8-2B-mlx-4Bit`, snapshot `0867d98b`), ctx512, greedy
+> Imported from the private receipts repo (2026-12-04): the chain table is the
+> shared basis for the fusion work (residual-add-into-norm, the o_proj gate
+> fold, the fused gate_up qmm). Raw ring dump rides along as steps.ndjson.
+
+Date: 2026-11-29. Machine: 13-inch M1 (G13G). Workload: Qwen3.8-2B-4bit
+(`Qwen3.8-2B-mlx-4Bit`, snapshot `0867d98b`), ctx512, greedy
 decode. Wheel: `0.32.4.dev202611271621+aeb462a` (the installed system
 wheel, libmlx.so sha16 `5005f5ccf32dafb5`), HF_HUB_OFFLINE=1.
 
@@ -19,7 +23,7 @@ wheel, libmlx.so sha16 `5005f5ccf32dafb5`), HF_HUB_OFFLINE=1.
 Per-op dispatch cost on this chip (micro-bench, same wheel): a chain of
 dependent tiny elementwise ops costs **10.9-14.7 us per dispatch**
 (800-op chain: 8.7 ms = 10.9 us/op; 200-op chain: 14.7 us/op) - the
-per-dispatch fixed cost jwm1 pays for every chain member. Elementwise
+per-dispatch fixed cost the 13-inch M1 pays for every chain member. Elementwise
 throughput itself is 55.6 GB/s (no bandwidth problem).
 
 ## Submit structure (MLX_OMARCHY_STEP_TIMELINE ring, 786 batches captured)
@@ -70,7 +74,7 @@ the R65 row names, with the barrier per member the serialization cost.
    gate/up weight instead of two. Removes 24 (may already partially
    fold; verify against the weight layout).
 
-Combined ceiling: -96 dispatches/token (124 -> ~28), and at jwm1's
+Combined ceiling: -96 dispatches/token (124 -> ~28), and at the 13-inch's
 10.9-14.7 us per-dispatch fixed cost the dispatch-overhead saving alone
 is ~1.0-1.4 ms/token of the 24.1 ms budget, before any GPU-side
 kernel-time win from removing the barrier round-trips (1 barrier per
@@ -85,4 +89,4 @@ model graph (mlx_lm qwen3_5 with the omarchy patches, read from the
 installed source) reconciled against the measured 124/127/3 counters;
 the per-kernel GPU-time split (how much of the 24.1 ms is inside the
 elementwise kernels vs the qmm/attention kernels) needs one diag-wheel
-run on jwm1 to close.
+run on the 13-inch M1 to close.
