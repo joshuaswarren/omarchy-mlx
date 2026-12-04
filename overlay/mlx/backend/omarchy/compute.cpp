@@ -1072,6 +1072,10 @@
 #include "sdpa_prefill_flash_causal_coopmat_bf16_tail.h"
 #include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_tail.h"
 #include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_tail.h"
+#include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs.h"
+#include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_rs.h"
+#include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs_tail.h"
+#include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_rs_tail.h"
 #include "sdpa_prefill_flash_causal_coopmat16_bf16.h"
 #include "sdpa_prefill_flash_causal_coopmat16_nax_bf16.h"
 #include "sdpa_prefill_flash_causal_coopmat16_nax_hd256_bf16.h"
@@ -2724,6 +2728,22 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_tail,
           sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_tail_size};
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Rs:
+      return {
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs,
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs_size};
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2Rs:
+      return {
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_rs,
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_rs_size};
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8RsTail:
+      return {
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs_tail,
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs_tail_size};
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2RsTail:
+      return {
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_rs_tail,
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_rs_tail_size};
     case ComputeKernel::QmmPrefillIntelBF16:
       return {qmm_intel_bf16, qmm_intel_bf16_size};
     case ComputeKernel::MatmulBF16CoopmatXe16:
@@ -2822,6 +2842,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Tail:
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Tail:
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2Tail:
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Rs:
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2Rs:
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8RsTail:
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2RsTail:
     case ComputeKernel::QmmPrefillIntelBF16:
     case ComputeKernel::MatmulBF16CoopmatXe16:
     case ComputeKernel::QmmPrefillCoopmat16XeBF16:

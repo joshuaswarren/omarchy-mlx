@@ -1,0 +1,31 @@
+# Qwen3-8B-4bit prefill, exact prompt lengths, one process per run, arm order A B B A
+# Both arms have the G16S causal flash tail default (#1722) on.
+# A: MLX_OMARCHY_SDPA_FLASH_REGSM=0 (shared-memory softmax), B: this change (unset = register softmax on G16S)
+## arm A
+T=1024 rep0 n=1024 prompt_tps=420.9
+T=1024 rep1 n=1024 prompt_tps=428.2
+T=2048 rep0 n=2048 prompt_tps=437.3
+T=2048 rep1 n=2048 prompt_tps=432.5
+T=4096 rep0 n=4096 prompt_tps=399.2
+T=4096 rep1 n=4096 prompt_tps=400.7
+## arm B
+T=1024 rep0 n=1024 prompt_tps=424.0
+T=1024 rep1 n=1024 prompt_tps=431.1
+T=2048 rep0 n=2048 prompt_tps=441.2
+T=2048 rep1 n=2048 prompt_tps=440.2
+T=4096 rep0 n=4096 prompt_tps=416.2
+T=4096 rep1 n=4096 prompt_tps=418.1
+## arm B
+T=1024 rep0 n=1024 prompt_tps=424.2
+T=1024 rep1 n=1024 prompt_tps=435.1
+T=2048 rep0 n=2048 prompt_tps=448.0
+T=2048 rep1 n=2048 prompt_tps=447.8
+T=4096 rep0 n=4096 prompt_tps=421.1
+T=4096 rep1 n=4096 prompt_tps=422.0
+## arm A
+T=1024 rep0 n=1024 prompt_tps=423.0
+T=1024 rep1 n=1024 prompt_tps=430.0
+T=2048 rep0 n=2048 prompt_tps=438.6
+T=2048 rep1 n=2048 prompt_tps=438.5
+T=4096 rep0 n=4096 prompt_tps=405.7
+T=4096 rep1 n=4096 prompt_tps=407.2

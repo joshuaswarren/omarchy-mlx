@@ -25301,6 +25301,32 @@ void ScaledDotProductAttention::eval_gpu(
             ? omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2Tail
             : omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2;
       }
+      // Register-resident softmax twins of the Q_CHUNK=8 kernels: default on
+      // G16S; MLX_OMARCHY_SDPA_FLASH_REGSM=0 keeps the shared-memory softmax,
+      // =1 forces the twins on other Apple parts with the f32 8x8 shape.
+      if (!qchunk_off &&
+          omarchy::sdpa_causal_flash_regsm_requested(
+              omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_REGSM"),
+              cf_caps.device_name.c_str(),
+              cf_caps.cooperative_matrix_f32_8)) {
+        using K = omarchy::ComputeKernel;
+        switch (cf_kernel) {
+          case K::SdpaCausalFlashCoopmatBF16Qchunk8:
+            cf_kernel = K::SdpaCausalFlashCoopmatBF16Qchunk8Rs;
+            break;
+          case K::SdpaCausalFlashCoopmatBF16Qchunk8Heads2:
+            cf_kernel = K::SdpaCausalFlashCoopmatBF16Qchunk8Heads2Rs;
+            break;
+          case K::SdpaCausalFlashCoopmatBF16Qchunk8Tail:
+            cf_kernel = K::SdpaCausalFlashCoopmatBF16Qchunk8RsTail;
+            break;
+          case K::SdpaCausalFlashCoopmatBF16Qchunk8Heads2Tail:
+            cf_kernel = K::SdpaCausalFlashCoopmatBF16Qchunk8Heads2RsTail;
+            break;
+          default:
+            break;
+        }
+      }
       encoder.dispatch_compute(
           cf_kernel,
           cf_bindings,
