@@ -171,7 +171,7 @@ void main() {
   if (t == 0u) {
     const uint nc = min(ncold_tot, pc.aux_size);
     const uint nz = nc > 0u ? 1u : 0u;
-    set_ind(IND_COLD_GU, nc > 0u ? (pc.lhs_size / 32u) : 0u, nc, nz);  // the cold2d covers 32 cols per WG
+    set_ind(IND_COLD_GU, nc > 0u ? ((pc.lhs_size + 31u) / 32u) : 0u, nc, nz);  // the ceiling: the cold2d covers 32 cols per WG
     set_ind(IND_COLD_SW, nc > 0u ? (pc.lhs_size / 128u) : 0u, nc, nz);
     set_ind(IND_COLD_DN, nc > 0u ? (pc.rhs_size / 32u) : 0u, nc, nz);
     set_ind(IND_COLD_BF, nc > 0u ? (pc.rhs_size / 128u) : 0u, nc, nz);
