@@ -11193,6 +11193,49 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               static_cast<size_t>(n)) {
     omarchy::unsupported(tag + " shape", out);
   }
+  // Small-M row padding (omarchy::qmm_pad_rows_for): 9..255 rows of a
+  // bf16 4-bit/group-64 transposed product with one 2D weight run on the
+  // next fast row count. The padded x rows past m are never read back:
+  // each output row depends only on its own x row, and out aliases the
+  // leading m rows of the padded product.
+  if (transpose_ && bits_ == 4 && group_size_ == 64 && batch == 1 &&
+      out.dtype() == bfloat16 && x_d.dtype() == bfloat16 &&
+      w_d.ndim() == 2 && scales_d.ndim() == 2 && biases_d.ndim() == 2 &&
+      x_d.flags().row_contiguous && out.size() > 0) {
+    const int padded_m = omarchy::qmm_pad_rows_for(
+        omarchy::qmm_pad_rows_enabled(
+            encoder.device().capabilities().device_name),
+        static_cast<size_t>(m));
+    if (padded_m > 0) {
+      array xp(Shape{padded_m, k}, bfloat16, nullptr, {});
+      xp.set_data(allocate_omarchy(xp.nbytes()));
+      encoder.add_temporary(xp);
+      copy_gpu_inplace(
+          x_d,
+          xp,
+          Shape{m, k},
+          Strides{k, 1},
+          Strides{k, 1},
+          /*i_offset=*/0,
+          /*o_offset=*/0,
+          CopyType::GeneralGeneral,
+          stream());
+      array op(Shape{padded_m, n}, bfloat16, out.primitive_ptr(), {});
+      eval_gpu({xp, w_d, scales_d, biases_d}, op);
+      encoder.add_temporary(op);
+      Strides out_strides(out.ndim(), 0);
+      int64_t stride = 1;
+      for (int i = out.ndim() - 1; i >= 0; --i) {
+        out_strides[i] = stride;
+        stride *= out.shape(i);
+      }
+      out.copy_shared_buffer(
+          op, out_strides, {true, true, out.size() == 1 || n == 1},
+          out.size(), 0);
+      return;
+    }
+  }
+
   // The bf16 non-transposed tile routes diverge from the dense bf16
   // matmul reference by one output ULP (2^-9 at the relevant magnitude;
   // upstream tolerance 1.5e-3) on the K <= 128 shapes (up to two 64-wide

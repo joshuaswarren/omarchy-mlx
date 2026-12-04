@@ -10567,6 +10567,73 @@ TEST_CASE("bf16 Q4 two-pass prefill: the part and row rules") {
       512, std::numeric_limits<size_t>::max() / 2 + 1, 2));
 }
 
+// Small-M row padding: the rule (rows 9..255 go to the next fast row
+// count; exact fast counts and everything outside stay), the part
+// default and the env override, then on the device: the padded route's
+// leading rows are bit-identical to the same product run unpadded on an
+// x the caller padded itself, for row counts in each padding band.
+TEST_CASE("bf16 Q4 small-M row padding: rule, default and padded rows") {
+  CHECK_EQ(omarchy::qmm_pad_rows_for(true, 8), 0);
+  CHECK_EQ(omarchy::qmm_pad_rows_for(true, 9), 16);
+  CHECK_EQ(omarchy::qmm_pad_rows_for(true, 15), 16);
+  CHECK_EQ(omarchy::qmm_pad_rows_for(true, 16), 0);
+  CHECK_EQ(omarchy::qmm_pad_rows_for(true, 17), 32);
+  CHECK_EQ(omarchy::qmm_pad_rows_for(true, 33), 64);
+  CHECK_EQ(omarchy::qmm_pad_rows_for(true, 65), 96);
+  CHECK_EQ(omarchy::qmm_pad_rows_for(true, 96), 0);
+  CHECK_EQ(omarchy::qmm_pad_rows_for(true, 97), 128);
+  CHECK_EQ(omarchy::qmm_pad_rows_for(true, 129), 192);
+  CHECK_EQ(omarchy::qmm_pad_rows_for(true, 255), 256);
+  CHECK_EQ(omarchy::qmm_pad_rows_for(true, 256), 0);
+  CHECK_EQ(omarchy::qmm_pad_rows_for(true, 300), 0);
+  CHECK_EQ(omarchy::qmm_pad_rows_for(false, 12), 0);
+  constexpr auto flag = "MLX_OMARCHY_QMM_PAD_ROWS";
+  unsetenv(flag);
+  CHECK(omarchy::qmm_pad_rows_enabled("Apple M4 Pro (G16S B1)"));
+  CHECK_FALSE(omarchy::qmm_pad_rows_enabled("Apple M1 Max (G13C C0)"));
+  CHECK_FALSE(omarchy::qmm_pad_rows_enabled("NVIDIA GeForce RTX 4090"));
+  setenv(flag, "0", 1);
+  CHECK_FALSE(omarchy::qmm_pad_rows_enabled("Apple M4 Pro (G16S B1)"));
+  setenv(flag, "1", 1);
+  CHECK(omarchy::qmm_pad_rows_enabled("Apple M1 Max (G13C C0)"));
+
+  if (compute_available()) {
+    Stream stream = gpu_stream();
+    constexpr int K = 1024;
+    constexpr int N = 512;
+    array w = astype(
+        random::normal(Shape{N, K}, float32, std::nullopt, stream),
+        bfloat16, stream);
+    auto q = quantize(w, 64, 4, "affine", std::nullopt, stream);
+    eval(q);
+    for (int rows : {9, 24, 40, 80, 100, 160, 200}) {
+      CAPTURE(rows);
+      const int padded = omarchy::qmm_pad_rows_for(true, rows);
+      REQUIRE_GT(padded, rows);
+      array x = astype(
+          random::normal(Shape{rows, K}, float32, std::nullopt, stream),
+          bfloat16, stream);
+      array x_padded = concatenate(
+          {x, zeros(Shape{padded - rows, K}, bfloat16, stream)}, 0, stream);
+      eval({x, x_padded});
+      setenv(flag, "1", 1);
+      array y = quantized_matmul(
+          x, q[0], q[1], q[2], true, 64, 4, "affine", stream);
+      eval({y});
+      setenv(flag, "0", 1);
+      array y_ref = slice(
+          quantized_matmul(
+              x_padded, q[0], q[1], q[2], true, 64, 4, "affine", stream),
+          {0, 0}, {rows, N}, stream);
+      eval({y_ref});
+      synchronize(stream);
+      CHECK_EQ(y.shape(), Shape{rows, N});
+      CHECK(array_equal(y, y_ref, false, stream).item<bool>());
+    }
+  }
+  unsetenv(flag);
+}
+
 // The Intel-shaped bf16 coopmat QMM prefill (QmmPrefillIntelBF16) is
 // default-on only for the Intel Arc parts it was measured on: Apple
 // and NVIDIA names keep the shipped default, so their dispatch paths
