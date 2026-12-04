@@ -11321,26 +11321,42 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       (!coopmat_reachable || x.offset() % (2 * x.itemsize()) == 0) &&
       (!coopmat16_reachable || x.offset() % (2 * x.itemsize()) == 0) &&
       (!qmm_fma_reachable || x.offset() % (8 * x.itemsize()) == 0);
-  // A strided [8, 1, K] x view (verify-time activation slices) needs no
-  // dense repack when the batch-8 wide 2W route is guaranteed to fire:
-  // those kernels address each batch row through params.in_strides[0]
-  // as an element row gap, so the same elements land in the same fma
-  // order and the CopyGeneral dispatch disappears. The predicate mirrors
-  // the batch8_wide selection below (env gates, caps, fast_2w, group
-  // count) so a strided x can only skip the copy when an R2S8 kernel is
-  // what actually dispatches.
+  // A strided x view (verify-time activation slices) needs no dense
+  // repack when the batch-8 wide 2W route is guaranteed to fire: those
+  // kernels address each x row through params.in_strides[0] as an
+  // element row gap, so the same elements land in the same fma order
+  // and the CopyGeneral dispatch disappears. Two layouts qualify:
+  //  [8, 1, K] - m == 1, batch == 8, vec-path batch8 branch
+  //  [1, T, K] - 5 <= T <= 8, batch == 1, small_t block path whose
+  //              kBlockRows=8 single chunk lands on the same R2S8 build
+  // The predicate mirrors the batch8_wide selection below (env gates,
+  // caps, fast_2w, group count) plus the small_t block's entry
+  // conditions for the T-row case, so a strided x can only skip the
+  // copy when an R2S8 kernel is what actually dispatches.
+  const bool b8_shape_batch = x.ndim() == 3 && x.shape(0) == 8 &&
+      x.shape(1) == 1;
+  const bool b8_shape_rows = x.ndim() == 3 && x.shape(0) == 1 &&
+      x.shape(1) >= 5 && x.shape(1) <= 8;
+  const int64_t b8_gap = b8_shape_batch ? x.strides(0)
+      : b8_shape_rows                ? x.strides(-2)
+                                     : 0;
   uint32_t x_b8_row_stride = 0u;
   if (!x_dense && use_q4_word && out.dtype() == bfloat16 &&
-      x.ndim() == 3 && x.shape(0) == 8 && x.shape(1) == 1 &&
-      x.strides(-1) == 1 && x.strides(0) >= x.shape(-1) &&
-      x.strides(0) % 8 == 0 && x.offset() % (8 * x.itemsize()) == 0 &&
+      (b8_shape_batch || b8_shape_rows) &&
+      x.strides(-1) == 1 && b8_gap >= x.shape(-1) && b8_gap % 8 == 0 &&
+      x.offset() % (8 * x.itemsize()) == 0 &&
       w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
       x.shape(-1) % 64 == 0 && out.shape(-1) % 8 == 0 &&
       qmv_small_t_device_cap(encoder, 8) >= 8 &&
-      decode_path_override("MLX_OMARCHY_QMV_BATCH") != 0 &&
       decode_path_override("MLX_OMARCHY_QMV_BATCH8") != 0 &&
       decode_path_override("MLX_OMARCHY_QMV_BATCH8_WIDE") != 0 &&
-      decode_path_override("MLX_OMARCHY_QMV_B8_XSTRIDE") != 0) {
+      decode_path_override("MLX_OMARCHY_QMV_B8_XSTRIDE") != 0 &&
+      (b8_shape_batch ||
+       (small_t_candidate &&
+        decode_path_override("MLX_OMARCHY_QMM_MMA_ROWS") <= 0 &&
+        out.shape(-1) <= omarchy::kMaxComputeGroupCountX * 8u)) &&
+      (b8_shape_rows ||
+       decode_path_override("MLX_OMARCHY_QMV_BATCH") != 0)) {
     const auto& b8_caps = encoder.device().capabilities();
     const bool b8_subgroup =
         (b8_caps.subgroup_size == 32u ||
@@ -11352,9 +11368,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         b8_caps.max_compute_work_group_size[0] >= 256u &&
         (static_cast<uint64_t>(out.shape(-1)) + 15u) / 16u <=
             omarchy::kMaxComputeGroupCountX &&
-        x.strides(0) <=
+        b8_gap <=
             static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
-      x_b8_row_stride = static_cast<uint32_t>(x.strides(0));
+      x_b8_row_stride = static_cast<uint32_t>(b8_gap);
       x_dense = true;
     }
   }
@@ -12285,7 +12301,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         block.count = rows * params.matrix_n;
         block.matrix_m = 1u;
         block.shape[0] = rows;
-        block.lhs_offset = params.lhs_offset + row * params.matrix_k;
+        block.lhs_offset = params.lhs_offset +
+            row * (params.in_strides[0] == 0u ? params.matrix_k
+                                              : params.in_strides[0]);
         block.output_offset = params.output_offset + row * params.matrix_n;
         omarchy::ComputeKernel block_kernel = legacy_block_kernel;
         uint32_t group_x = n_groups_qmm_vec;
