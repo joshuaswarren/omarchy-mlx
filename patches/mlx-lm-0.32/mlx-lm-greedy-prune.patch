@@ -1,6 +1,6 @@
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -301,6 +301,142 @@
+@@ -301,6 +301,141 @@
              prompt_cache[e] = c.to_quantized(group_size=kv_group_size, bits=kv_bits)
  
  
@@ -39,36 +39,35 @@
 +            text_args = getattr(raw_args, "text", raw_args)
 +            softcap = float(getattr(text_args, "final_logit_softcapping", 0.0) or 0.0)
 +            unpadded_n = int(getattr(text_args, "unpadded_vocab_size", 0) or 0)
++            if softcap > 0.0:
++                def untied_token(hidden):
++                    return mx.fast.qmm_q4_top1(
++                        hidden,
++                        lm_head.weight,
++                        lm_head.scales,
++                        lm_head.biases,
++                        group_size=64,
++                        bits=4,
++                        unpadded_n=unpadded_n,
++                        softcap=softcap,
++                    )
 +
-+            def untied_token(hidden):
-+                return mx.fast.qmm_q4_top1(
-+                    hidden,
-+                    lm_head.weight,
-+                    lm_head.scales,
-+                    lm_head.biases,
-+                    group_size=64,
-+                    bits=4,
-+                    unpadded_n=unpadded_n,
-+                    softcap=softcap,
-+                )
-+
-+            def untied_logits(hidden):
-+                logits = lm_head(hidden)
-+                if softcap > 0.0:
++                def untied_logits(hidden):
++                    logits = lm_head(hidden)
 +                    logits = mx.tanh(logits.astype(mx.float32) / softcap) * softcap
-+                if 0 < unpadded_n < lm_head.weight.shape[0]:
-+                    logits = logits[..., :unpadded_n]
-+                return logits
++                    if 0 < unpadded_n < lm_head.weight.shape[0]:
++                        logits = logits[..., :unpadded_n]
++                    return logits
 +
-+            def untied_head(hidden):
-+                token = untied_token(hidden)
-+                logits = untied_logits(hidden)
-+                return token, (logits - mx.logsumexp(logits, keepdims=True)).squeeze(0)
++                def untied_head(hidden):
++                    token = untied_token(hidden)
++                    logits = untied_logits(hidden)
++                    return token, (logits - mx.logsumexp(logits, keepdims=True)).squeeze(0)
 +
-+            untied_head.body = body
-+            untied_head.token = untied_token
-+            untied_head.logits = untied_logits
-+            return untied_head
++                untied_head.body = body
++                untied_head.token = untied_token
++                untied_head.logits = untied_logits
++                return untied_head
 +    if not hasattr(mx.fast, "greedy_quantized_argmax"):
 +        return None
 +    # M1D-2 (13-inch M1, G13G): the greedy head is a net loss on 2B and 4B

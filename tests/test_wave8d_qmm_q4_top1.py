@@ -86,6 +86,8 @@ class Wave8DQmmQ4Top1ContractTests(unittest.TestCase):
         prims = (OMARCHY_DIR / "primitives.cpp").read_text(encoding="utf-8")
         self.assertIn("bool QmmQ4Top1::use_fallback(", prims)
         self.assertIn("void QmmQ4Top1::eval_gpu(", prims)
+        self.assertIn("(x_in.offset() & 15u) != 0u", prims)
+        self.assertIn("(w_in.offset() & 7u) != 0u", prims)
         self.assertIn("MLX_OMARCHY_Q4_TOP1", prims)
         self.assertIn("QmmVecQ4Top1S16BF16", prims)
         self.assertIn("QmmVecQ4Top1S8BF16", prims)
@@ -154,13 +156,13 @@ class Wave8DQmmQ4Top1ContractTests(unittest.TestCase):
                 return x
 
         class FakeInklingModel:
-            def __init__(self, sharding_group=None, has_bias=False):
+            def __init__(self, sharding_group=None, has_bias=False, softcap=30.0):
                 self.lm_head = FakeQLinear(has_bias=has_bias)
                 self.sharding_group = sharding_group
                 self.model = types.SimpleNamespace(language_model="lm_body")
                 self.args = types.SimpleNamespace(
                     text=types.SimpleNamespace(
-                        final_logit_softcapping=30.0,
+                        final_logit_softcapping=softcap,
                         unpadded_vocab_size=200058,
                     )
                 )
@@ -194,9 +196,10 @@ class Wave8DQmmQ4Top1ContractTests(unittest.TestCase):
                     pass
                 self.assertEqual(calls, [(64, 4, 200058, 30.0)])
 
-                # Guard rails: sharded, biased, or opt-out must return None
+                # Guard rails: sharded, biased, non-softcapped bf16, or opt-out must return None
                 self.assertIsNone(ns["_greedy_head"](FakeInklingModel(sharding_group="g")))
                 self.assertIsNone(ns["_greedy_head"](FakeInklingModel(has_bias=True)))
+                self.assertIsNone(ns["_greedy_head"](FakeInklingModel(softcap=0.0)))
                 os.environ["MLX_OMARCHY_NO_GREEDY_PRUNE"] = "1"
                 self.assertIsNone(ns["_greedy_head"](FakeInklingModel()))
         finally:
@@ -284,7 +287,8 @@ for name, B, N, K, unpadded_n, softcap in cases:
         logits = mx.tanh(logits.astype(mx.float32) / softcap) * softcap
     if 0 < unpadded_n < N:
         logits = logits[..., :unpadded_n]
-    tok_ref = mx.argmax(logits, axis=-1)
+    ref_in = (logits - mx.logsumexp(logits, keepdims=True)) if softcap > 0.0 else logits
+    tok_ref = mx.argmax(ref_in, axis=-1)
     mx.eval(tok_fast, tok_ref)
     out[name] = {{
         "fast": np.array(tok_fast).tolist(),

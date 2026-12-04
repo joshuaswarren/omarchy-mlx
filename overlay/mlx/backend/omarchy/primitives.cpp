@@ -28548,10 +28548,12 @@ void QmmQ4Top1::eval_gpu(
   }
 
   std::optional<array> x_mat, w_mat, sc_mat, bi_mat;
-  if (!x_in.flags().row_contiguous || (x_in.offset() & 7u) != 0u) {
+  // array::offset() is in bytes: uvec4 x requires 16-byte alignment (8 bf16
+  // elements), and uvec2 w requires 8-byte alignment (2 uint32 words).
+  if (!x_in.flags().row_contiguous || (x_in.offset() & 15u) != 0u) {
     x_mat = materialize_batched_matrix(x_in, tag, token, s);
   }
-  if (!w_in.flags().row_contiguous || (w_in.offset() & 1u) != 0u) {
+  if (!w_in.flags().row_contiguous || (w_in.offset() & 7u) != 0u) {
     w_mat = materialize_batched_matrix(w_in, tag, token, s);
   }
   if (!sc_in.flags().row_contiguous) {
