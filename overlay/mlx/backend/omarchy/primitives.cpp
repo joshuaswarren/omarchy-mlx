@@ -5132,7 +5132,13 @@ void dispatch_gather_qmm(
         is_nvfp4_direct ? ((k % 64) == 0) : ((k % 128) == 0);
     const char* fp4_lanes_str =
         omarchy::env_str("MLX_OMARCHY_GATHER_NVFP4_LANES");
-    int fp4_lanes_mode = 8;
+    // Default on only on Apple G17C (M5 Max), where the low-register
+    // lanes-per-row layout targets Group4 register pressure; the 2026-12-04
+    // M1 Max sweep measured the lanes kernels slower than the W2 path
+    // (gather 504 vs 550/610 us). MLX_OMARCHY_GATHER_NVFP4_LANES=8/16 forces
+    // a lanes kernel, =0/32 keeps the W2 kernels, on any part.
+    int fp4_lanes_mode =
+        fp_caps.device_name.find("G17C") != std::string::npos ? 8 : 32;
     if (fp4_lanes_str != nullptr && fp4_lanes_str[0] != '\0') {
       if (std::strcmp(fp4_lanes_str, "0") == 0 ||
           std::strcmp(fp4_lanes_str, "32") == 0) {
@@ -11821,7 +11827,14 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               const auto& hw = encoder.device().hardware_capabilities();
               const char* b4_lanes_str =
                   omarchy::env_str("MLX_OMARCHY_QMV_B4_LANES");
-              int b4_lanes = 8;
+              // Default on only on Apple G17C (M5 Max): the lowreg batch
+              // kernels lost the 2026-12-04 M1 Max microbench to the W2S8
+              // path (14140 vs >=15444 us); they exist for the G17C
+              // register-pressure thesis pending the M5 ABBA.
+              // MLX_OMARCHY_QMV_B4_LANES=8/16/32 forces a variant, =0 or
+              // =inline selects the existing kernels, on any part.
+              int b4_lanes =
+                  caps.device_name.find("G17C") != std::string::npos ? 8 : 0;
               if (b4_lanes_str != nullptr && b4_lanes_str[0] != '\0') {
                 if (std::strcmp(b4_lanes_str, "0") == 0) {
                   b4_lanes = 0;
@@ -12202,7 +12215,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           decode_path_override("MLX_OMARCHY_QMV_BATCH_S8") != 0;
       const char* small_t_lanes_str =
           omarchy::env_str("MLX_OMARCHY_QMV_B4_LANES");
-      int small_t_lanes = 8;
+      // Same G17C-only default as the batched path above: measured slower
+      // than the W2S4 kernels on M1 Max, so small_t keeps the existing
+      // kernels everywhere except Apple G17C pending the M5 ABBA.
+      int small_t_lanes =
+          caps.device_name.find("G17C") != std::string::npos ? 8 : 0;
       if (small_t_lanes_str != nullptr && small_t_lanes_str[0] != '\0') {
         if (std::strcmp(small_t_lanes_str, "0") == 0) {
           small_t_lanes = 0;
