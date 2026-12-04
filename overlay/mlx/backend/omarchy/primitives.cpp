@@ -26885,6 +26885,46 @@ void InklingMoeRouter::eval_gpu(
             checked_u32((E + 63u) / 64u, tag, idx_out),
             checked_u32((N + 31u) / 32u, tag, idx_out),
             1u);
+      } else if (D > 0u && (D & 3u) == 0u &&
+                 (p1.lhs_offset & 3u) == 0u &&
+                 (p1.rhs_offset & 3u) == 0u &&
+                 inkling_sg32_ok(encoder.device(), 64u) &&
+                 decode_path_override("MLX_OMARCHY_INKLING_ROUTER_VEC4") != 0) {
+        const auto& rt_caps = encoder.device().capabilities();
+        const auto& rt_hw = encoder.device().hardware_capabilities();
+        const bool allow_batch =
+            decode_path_override("MLX_OMARCHY_MOE_ROUTER_BATCH") != 0;
+        const bool use_b4 = allow_batch && N >= 2u && N <= 4u;
+        const bool use_b8 = allow_batch && N >= 5u && N <= 8u;
+        const char* kname = use_b8
+            ? "InklingMoeRouterScoresBatch8Vec4Sg32F32"
+            : (use_b4 ? "InklingMoeRouterScoresBatch4Vec4Sg32F32"
+                      : "InklingMoeRouterScoresVec4Sg32F32");
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            rt_caps,
+            true,
+            kname,
+            "subgroup_size==32||pin32_wg>=64+subgroup_ops_mask[ARITHMETIC]+max_wg>=64",
+            (rt_hw.subgroup_size == 32u ||
+             rt_hw.subgroup_size_32_admitted_max_wg >= 64u) &&
+                (rt_hw.subgroup_operations &
+                 VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+                rt_hw.max_compute_work_group_invocations >= 64u &&
+                rt_hw.max_compute_work_group_size[0] >= 64u);
+        encoder.dispatch_compute(
+            use_b8
+                ? omarchy::ComputeKernel::InklingMoeRouterScoresBatch8Vec4Sg32F32
+                : (use_b4
+                       ? omarchy::ComputeKernel::
+                             InklingMoeRouterScoresBatch4Vec4Sg32F32
+                       : omarchy::ComputeKernel::
+                             InklingMoeRouterScoresVec4Sg32F32),
+            b1,
+            p1,
+            checked_u32((E + 1u) / 2u, tag, idx_out),
+            (use_b4 || use_b8) ? 1u : checked_u32(N, tag, idx_out),
+            1u);
       } else if (N >= 2u && N <= 8u &&
                  decode_path_override("MLX_OMARCHY_MOE_ROUTER_BATCH") != 0) {
         encoder.dispatch_compute(
@@ -27592,13 +27632,29 @@ void InklingPostAttnConvNorm::eval_gpu(
     norm_params.rhs_offset = params.shape[1];
     std::array<omarchy::ComputeBinding, 2> norm_bindings{
         binding(scratch), binding(onorm)};
-    encoder.dispatch_compute(
-        omarchy::ComputeKernel::InklingNormApplyF32,
-        norm_bindings,
-        norm_params,
-        norm_params.count,
-        1u,
-        1u);
+    const bool use_na_vec4 = norm_params.matrix_n > 0u &&
+        (norm_params.matrix_n & 3u) == 0u &&
+        (norm_params.rhs_offset & 3u) == 0u &&
+        norm_params.count <= omarchy::kMaxComputeGroupCountX &&
+        decode_path_override("MLX_OMARCHY_INKLING_NORM_APPLY_VEC4") != 0;
+    if (use_na_vec4) {
+      const uint32_t d4 = norm_params.matrix_n >> 2u;
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::InklingNormApplyVec4F32,
+          norm_bindings,
+          norm_params,
+          (d4 + 255u) / 256u,
+          norm_params.count,
+          1u);
+    } else {
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::InklingNormApplyF32,
+          norm_bindings,
+          norm_params,
+          norm_params.count,
+          1u,
+          1u);
+    }
     return;
   }
   encoder.dispatch_compute(
@@ -27707,13 +27763,29 @@ void InklingPostMlpConvRes::eval_gpu(
     norm_params.rhs_offset = params.shape[1];
     std::array<omarchy::ComputeBinding, 2> norm_bindings{
         binding(scratch), binding(nn)};
-    encoder.dispatch_compute(
-        omarchy::ComputeKernel::InklingNormApplyF32,
-        norm_bindings,
-        norm_params,
-        norm_params.count,
-        1u,
-        1u);
+    const bool use_na_vec4 = norm_params.matrix_n > 0u &&
+        (norm_params.matrix_n & 3u) == 0u &&
+        (norm_params.rhs_offset & 3u) == 0u &&
+        norm_params.count <= omarchy::kMaxComputeGroupCountX &&
+        decode_path_override("MLX_OMARCHY_INKLING_NORM_APPLY_VEC4") != 0;
+    if (use_na_vec4) {
+      const uint32_t d4 = norm_params.matrix_n >> 2u;
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::InklingNormApplyVec4F32,
+          norm_bindings,
+          norm_params,
+          (d4 + 255u) / 256u,
+          norm_params.count,
+          1u);
+    } else {
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::InklingNormApplyF32,
+          norm_bindings,
+          norm_params,
+          norm_params.count,
+          1u,
+          1u);
+    }
     return;
   }
   encoder.dispatch_compute(

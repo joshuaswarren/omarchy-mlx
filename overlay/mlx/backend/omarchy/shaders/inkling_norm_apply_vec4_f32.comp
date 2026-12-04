@@ -1,0 +1,70 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Vectorized 16-byte vec4 multi-WG finalize for Inkling-2 split post-attn /
+// post-MLP conv-norm kernels (0-ULP bit-identical to InklingNormApplyF32):
+//   partials: (N, CH) float32  (binding 0, lhs_offset)  per-WG sum-of-squares
+//   data:     (N, D)  float32  (binding 1, 4-elem aligned rhs_offset)
+//
+// Computes data[t, :] *= rsqrt(sum_i partials[t, i] / D + eps) in identical
+// ascending CH sum order and exact IEEE-754 elementwise multiply.
+// Grid = (ceil((D / 4) / 256), N, 1), local_size_x = 256.
+// Preconditions: D > 0, D % 4 == 0, (rhs_offset & 3) == 0.
+
+#version 460
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer PartBuf {
+  float values[];
+} part_data;
+
+layout(set = 0, binding = 1, std430) buffer DataBuf {
+  vec4 values[];
+} data_buf;
+
+layout(push_constant) uniform Params {
+  uint count;        // N = B * L rows
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // partials element offset
+  uint rhs_offset;   // data element offset (divisible by 4)
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;     // D (divisible by 4)
+  uint matrix_k;     // CH (partial count per row)
+  uint flags;
+  float alpha;       // eps
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+void main() {
+  uint t = gl_WorkGroupID.y;
+  if (t >= params.count) {
+    return;
+  }
+  uint D = params.matrix_n;
+  uint D4 = D >> 2u;
+  uint d4 = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+  if (d4 >= D4) {
+    return;
+  }
+  uint CH = params.matrix_k;
+  uint p_base = params.lhs_offset + t * CH;
+  float total = 0.0;
+  for (uint i = 0u; i < CH; ++i) {
+    total += part_data.values[p_base + i];
+  }
+  float inv_rms = inversesqrt(total / float(D) + params.alpha);
+  uint d4_base = (params.rhs_offset >> 2u) + t * D4;
+  data_buf.values[d4_base + d4] *= inv_rms;
+}

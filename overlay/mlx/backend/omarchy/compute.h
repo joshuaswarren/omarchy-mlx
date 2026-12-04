@@ -1992,6 +1992,14 @@ enum class ComputeKernel : uint16_t {
   InklingRmsNormCastVec4Sg32BF16,
   InklingMessageGatePreDownVec4Sg32BF16,
   InklingMessageGatePreDownBatch4Vec4Sg32BF16,
+  // Wave 9F vectorized uvec2/vec4 subgroup-32 Inkling-2 MoE router scores
+  // (64-lane 2-SG, 0 shmem, 0 barriers, exact BATCH_MAX=1/4/8 specializations
+  // with 0.0 multi-vs-single float32 diff) and 0-ULP vec4 multi-WG
+  // InklingNormApplyVec4F32. Appended before Count.
+  InklingMoeRouterScoresVec4Sg32F32,
+  InklingMoeRouterScoresBatch4Vec4Sg32F32,
+  InklingMoeRouterScoresBatch8Vec4Sg32F32,
+  InklingNormApplyVec4F32,
   Count,
 };
 
