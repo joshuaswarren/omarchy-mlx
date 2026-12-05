@@ -930,6 +930,8 @@
 #include "gather_qmm_mxfp4_l16s8_bf16.h"
 #include "gather_qmm_nvfp4_group4_l8s8_bf16.h"
 #include "gather_qmm_nvfp4_group4_l16s8_bf16.h"
+#include "gather_qmm_mxfp4_group4_l8s8_bf16.h"
+#include "gather_qmm_mxfp4_group4_l16s8_bf16.h"
 #include "qmm_vec_q4_batch2_w2_s8_bf16.h"
 #include "qmm_vec_q4_batch3_w2_s8_bf16.h"
 #include "qmm_vec_q4_batch4_w2_inline_s8_bf16.h"
@@ -3475,6 +3477,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gather_qmm_nvfp4_group4_l16s8_bf16,
           gather_qmm_nvfp4_group4_l16s8_bf16_size};
+    case ComputeKernel::GatherQmmMxfp4Group4L8S8BF16:
+      return {
+          gather_qmm_mxfp4_group4_l8s8_bf16,
+          gather_qmm_mxfp4_group4_l8s8_bf16_size};
+    case ComputeKernel::GatherQmmMxfp4Group4L16S8BF16:
+      return {
+          gather_qmm_mxfp4_group4_l16s8_bf16,
+          gather_qmm_mxfp4_group4_l16s8_bf16_size};
     case ComputeKernel::QmmVecQ4Batch2W2S8BF16:
       return {
           qmm_vec_q4_batch2_w2_s8_bf16,
@@ -4342,6 +4352,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmMxfp4L16S8BF16:
     case ComputeKernel::GatherQmmNvfp4Group4L8S8BF16:
     case ComputeKernel::GatherQmmNvfp4Group4L16S8BF16:
+    case ComputeKernel::GatherQmmMxfp4Group4L8S8BF16:
+    case ComputeKernel::GatherQmmMxfp4Group4L16S8BF16:
     case ComputeKernel::QmmVecQ4Batch2W2S8BF16:
     case ComputeKernel::QmmVecQ4Batch3W2S8BF16:
     case ComputeKernel::QmmVecQ4Batch4W2InlineS8BF16:

@@ -8366,6 +8366,203 @@ TEST_CASE("gather_qmm nvfp4 and mxfp8 decode: the subgroup kernel matches the sc
   }
 }
 
+TEST_CASE("gather_qmm fp4 Group4 lanes kernels match a host reference in the 16-128 index band") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  // Mirrors the use_fp4_group4 gate in primitives.cpp: bf16 out, bits 4,
+  // aligned scales (mxfp4 K%128, nvfp4 K%64), index_count in [16,128].
+  const bool has_group4 =
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      caps.max_compute_shared_memory_size >= 128u * 3u * 4u;
+  const bool has_lanes = has_group4 &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
+  if (!has_group4) {
+    return;
+  }
+  std::mt19937 gen(117);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::uniform_int_distribution<uint32_t> word_dist(0u, 0xFFFFFFFFu);
+  std::uniform_int_distribution<int> e8m0_dist(120, 132);
+  std::uniform_int_distribution<int> fp8_scale_dist(0x28, 0x48);
+  std::uniform_real_distribution<float> gs_dist(2000.0f, 2688.0f);
+  const int experts = 16;
+  const int index_count = 64; // in [16,128] -> the Group4 site
+  const int n = 64;
+  // Duplicate experts across the index stream so pass-1 groups hit cnt>1.
+  std::vector<uint32_t> rhs_v(index_count);
+  for (int b = 0; b < index_count; ++b) {
+    rhs_v[b] = static_cast<uint32_t>((b * 7 + b / 4) % experts);
+  }
+  std::vector<uint32_t> lhs_v(index_count);
+  for (int b = 0; b < index_count; ++b) {
+    lhs_v[b] = static_cast<uint32_t>(b);
+  }
+  struct Layout {
+    const char* mode;
+    int group;
+    bool global_scale;
+    const char* env;
+    omarchy::ComputeKernel w2_kernel;
+    omarchy::ComputeKernel l8_kernel;
+    omarchy::ComputeKernel l16_kernel;
+  };
+  const std::vector<Layout> layouts{
+      {"mxfp4", 32, false, "MLX_OMARCHY_GATHER_MXFP4_GROUP4_LANES",
+       omarchy::ComputeKernel::GatherQmmMxfp4W2Group4BF16,
+       omarchy::ComputeKernel::GatherQmmMxfp4Group4L8S8BF16,
+       omarchy::ComputeKernel::GatherQmmMxfp4Group4L16S8BF16},
+      {"nvfp4", 16, true, "MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES",
+       omarchy::ComputeKernel::GatherQmmNvfp4W2Group4BF16,
+       omarchy::ComputeKernel::GatherQmmNvfp4Group4L8S8BF16,
+       omarchy::ComputeKernel::GatherQmmNvfp4Group4L16S8BF16},
+  };
+  std::vector<float> gs_v(experts);
+  for (auto& g : gs_v) {
+    g = gs_dist(gen);
+  }
+  array gs(gs_v.begin(), Shape{experts}, float32);
+  array lhs(lhs_v.begin(), Shape{index_count}, uint32);
+  array rhs(rhs_v.begin(), Shape{index_count}, uint32);
+  for (const Layout& layout : layouts) {
+    for (int k : {384, 1152}) {
+      const int words_per_row = k / 8;
+      const int groups = k / layout.group;
+      std::vector<uint32_t> w_all(static_cast<size_t>(experts) * n * words_per_row);
+      for (auto& w : w_all) {
+        w = word_dist(gen);
+      }
+      std::vector<uint8_t> s_all(static_cast<size_t>(experts) * n * groups);
+      for (auto& s : s_all) {
+        s = static_cast<uint8_t>(
+            layout.group == 16 ? fp8_scale_dist(gen) : e8m0_dist(gen));
+      }
+      std::vector<float> x_all(static_cast<size_t>(index_count) * k);
+      for (auto& v : x_all) {
+        v = dist(gen);
+      }
+      array w_words(w_all.begin(), Shape{experts, n, words_per_row}, uint32);
+      array scales(s_all.begin(), Shape{experts, n, groups}, uint8);
+      array x = astype(
+          array(x_all.begin(), Shape{index_count, 1, k}, float32),
+          bfloat16,
+          stream);
+      std::vector<float> x_stored = readback_f32(stream, x);
+      std::vector<double> reference(static_cast<size_t>(index_count) * n);
+      double scale_of_output = 1e-6;
+      for (int b = 0; b < index_count; ++b) {
+        for (int col = 0; col < n; ++col) {
+          const size_t row = (static_cast<size_t>(rhs_v[b]) * n + col);
+          double sum = 0.0;
+          for (int kk = 0; kk < k; ++kk) {
+            uint32_t word = w_all[row * words_per_row + kk / 8];
+            uint8_t code = static_cast<uint8_t>((word >> ((kk % 8) * 4)) & 0xFu);
+            float scale = layout.group == 16
+                ? host_fp8_decode(s_all[row * groups + kk / layout.group])
+                : host_e8m0_decode(s_all[row * groups + kk / layout.group]);
+            sum += static_cast<double>(x_stored[static_cast<size_t>(b) * k + kk]) *
+                static_cast<double>(scale * host_fp4_decode(code));
+          }
+          if (layout.global_scale) {
+            sum *= static_cast<double>(gs_v[rhs_v[b]]) / 2688.0;
+          }
+          reference[static_cast<size_t>(b) * n + col] = sum;
+          scale_of_output = std::max(scale_of_output, std::abs(sum));
+        }
+      }
+      auto run = [&](const char* lanes, int64_t expected_kernel) {
+        EnvGuard g4_guard(layout.env);
+        EnvGuard lut_guard("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
+        EnvGuard sub_guard("MLX_OMARCHY_GATHER_QMM_SUB");
+        EnvGuard direct_guard("MLX_OMARCHY_GATHER_QMM_DIRECT");
+        EnvGuard rows2_guard("MLX_OMARCHY_GATHER_QMM_FP4_ROWS2");
+        EnvGuard nv_guard("MLX_OMARCHY_GATHER_NVFP4_LANES");
+        EnvGuard mx_guard("MLX_OMARCHY_GATHER_MXFP4_LANES");
+        unsetenv("MLX_OMARCHY_GATHER_NVFP4_LANES");
+        unsetenv("MLX_OMARCHY_GATHER_MXFP4_LANES");
+        if (lanes != nullptr) {
+          setenv(layout.env, lanes, 1);
+        } else {
+          unsetenv(layout.env);
+        }
+        array out = gather_qmm(
+            x, w_words, scales, std::nullopt, lhs, rhs, true,
+            layout.group, 4, layout.mode,
+            layout.global_scale ? std::optional<array>(gs) : std::nullopt,
+            false, stream);
+        REQUIRE(evaluation_error(out).empty());
+        const int64_t kernel =
+            omarchy::trace::counters().last_dispatched_kernel.load();
+        std::vector<float> values = readback_f32(stream, out);
+        CHECK_EQ(kernel, expected_kernel);
+        return values;
+      };
+      INFO("mode=" << layout.mode << " k=" << k);
+      const std::vector<float> w2 =
+          run("32", static_cast<int64_t>(layout.w2_kernel));
+      const double tolerance = 8e-3 * scale_of_output;
+      for (const auto& arm : {std::pair<const char*, omarchy::ComputeKernel>{"8", layout.l8_kernel},
+                              {"16", layout.l16_kernel}}) {
+        if (!has_lanes) {
+          break;
+        }
+        const std::vector<float> got =
+            run(arm.first, static_cast<int64_t>(arm.second));
+        REQUIRE_EQ(got.size(), reference.size());
+        double worst = 0.0;
+        double worst_vs_w2 = 0.0;
+        for (size_t i = 0; i < reference.size(); ++i) {
+          worst = std::max(worst, std::abs(static_cast<double>(got[i]) - reference[i]));
+          worst_vs_w2 = std::max(worst_vs_w2, std::abs(static_cast<double>(got[i]) - static_cast<double>(w2[i])));
+        }
+        CHECK_LE(worst, tolerance);
+        CHECK_LE(worst_vs_w2, tolerance);
+      }
+      REQUIRE_EQ(w2.size(), reference.size());
+      double worst_w2 = 0.0;
+      for (size_t i = 0; i < reference.size(); ++i) {
+        worst_w2 = std::max(worst_w2, std::abs(static_cast<double>(w2[i]) - reference[i]));
+      }
+      CHECK_LE(worst_w2, tolerance);
+      // Default-resolution guard: with the env unset the site must pick
+      // the measured part default — mxfp4 lanes-8 on G13G only, nvfp4
+      // lanes-8 on G13G/G13C/G17C, W2 everywhere else. A revert of the
+      // default would fail this arm.
+      const bool is_g13g =
+          caps.device_name.find("G13G") != std::string::npos;
+      const bool nv_default_lanes =
+          is_g13g ||
+          caps.device_name.find("G17C") != std::string::npos ||
+          caps.device_name.find("G13C") != std::string::npos;
+      int64_t expected_default;
+      if (layout.group == 32) {
+        expected_default = (is_g13g && has_lanes)
+            ? static_cast<int64_t>(layout.l8_kernel)
+            : static_cast<int64_t>(layout.w2_kernel);
+      } else {
+        expected_default = (nv_default_lanes && has_lanes)
+            ? static_cast<int64_t>(layout.l8_kernel)
+            : static_cast<int64_t>(layout.w2_kernel);
+      }
+      const std::vector<float> deflt = run(nullptr, expected_default);
+      REQUIRE_EQ(deflt.size(), reference.size());
+      double worst_def = 0.0;
+      for (size_t i = 0; i < reference.size(); ++i) {
+        worst_def = std::max(
+            worst_def,
+            std::abs(static_cast<double>(deflt[i]) - reference[i]));
+      }
+      CHECK_LE(worst_def, tolerance);
+    }
+  }
+}
+
 TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonzero offsets, scalar global scale") {
   if (!compute_available()) {
     return;

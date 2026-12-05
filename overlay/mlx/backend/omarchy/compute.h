@@ -2136,6 +2136,12 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count.
   GatherQmmMxfp4L8S8BF16,
   GatherQmmMxfp4L16S8BF16,
+  // MXFP4 (group-32 e8m0) port of the grouped duplicate-expert lanes kernels
+  // (shaders/gather_qmm_mxfp4_group4_lanes.comp): same group-table contract
+  // as the NVFP4 Group4 lanes kernels, e8m0 scale addressing. Appended before
+  // Count.
+  GatherQmmMxfp4Group4L8S8BF16,
+  GatherQmmMxfp4Group4L16S8BF16,
   GegluBF16,
   DequantQ4BF16T,
   // Shared-KV 256-thread (64 Q rows, 16-key tiles) causal flash prefill for
