@@ -414,6 +414,10 @@
 #include "sdpa_decode_split_p1_g2.h"
 #include "sdpa_decode_split_p1_g4.h"
 #include "sdpa_decode_split_p1_g8.h"
+#include "sdpa_decode_split_p1_g3.h"
+#include "sdpa_decode_split_p1_g5.h"
+#include "sdpa_decode_split_p1_g6.h"
+#include "sdpa_decode_split_p1_g7.h"
 #include "sdpa_decode_split_p1v_g1.h"
 #include "sdpa_decode_split_p1v_g2.h"
 #include "sdpa_decode_split_p1v_g4.h"
@@ -2525,6 +2529,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {sdpa_decode_split_p1_g4, sdpa_decode_split_p1_g4_size};
     case ComputeKernel::SdpaDecodeSplitP1R8BF16Hd128:
       return {sdpa_decode_split_p1_g8, sdpa_decode_split_p1_g8_size};
+    case ComputeKernel::SdpaDecodeSplitP1R3BF16Hd128:
+      return {sdpa_decode_split_p1_g3, sdpa_decode_split_p1_g3_size};
+    case ComputeKernel::SdpaDecodeSplitP1R5BF16Hd128:
+      return {sdpa_decode_split_p1_g5, sdpa_decode_split_p1_g5_size};
+    case ComputeKernel::SdpaDecodeSplitP1R6BF16Hd128:
+      return {sdpa_decode_split_p1_g6, sdpa_decode_split_p1_g6_size};
+    case ComputeKernel::SdpaDecodeSplitP1R7BF16Hd128:
+      return {sdpa_decode_split_p1_g7, sdpa_decode_split_p1_g7_size};
     case ComputeKernel::SdpaDecodeSplitP1VR1BF16Hd128:
       return {sdpa_decode_split_p1v_g1, sdpa_decode_split_p1v_g1_size};
     case ComputeKernel::SdpaDecodeSplitP1VR2BF16Hd128:
@@ -3962,6 +3974,10 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSplitP1R2BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitP1R4BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitP1R8BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1R3BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1R5BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1R6BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1R7BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitP1VR1BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitP1VR2BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitP1VR4BF16Hd128:

@@ -2100,6 +2100,14 @@ enum class ComputeKernel : uint16_t {
   // prefill shapes (shaders/fast_add_rms_norm_bf16_vec4.comp, 256 threads,
   // single-pass register cache up to row_length == 8192).
   FastAddRmsNormBF16Vec4,
+  // Same head-width-128 split-K pass 1 for the remaining integer GQA
+  // ratios (3, 5, 6 and 7 query heads per key-value head;
+  // sdpa_decode_split_p1.comp -DSPLIT_R=N). No value-phase variant:
+  // groups outside {1,2,4,8} ride the plain pass 1. Appended before Count.
+  SdpaDecodeSplitP1R3BF16Hd128,
+  SdpaDecodeSplitP1R5BF16Hd128,
+  SdpaDecodeSplitP1R6BF16Hd128,
+  SdpaDecodeSplitP1R7BF16Hd128,
   Count,
 };
 

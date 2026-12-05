@@ -25013,7 +25013,11 @@ void ScaledDotProductAttention::eval_gpu(
         q.dtype() == bfloat16 && k.dtype() == bfloat16 && v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
         inputs.size() == 3 && !has_sinks_ && !output_logsumexp_ && batch == 1 && (q_len == 1 || split_rows_route) &&
         (head_dim == 128 || head_dim == 256) && v_dim == head_dim && k_len > 0 && 1048577 > k_len &&
-        (split_group == 1u || split_group == 2u || split_group == 4u || split_group == 8u) &&
+        split_group >= 1u && split_group <= 8u &&
+        // Width 256 has pass-1 builds for groups {1,2,4,8} only; width 128
+        // covers every integer ratio up to 8.
+        (head_dim == 128 || split_group == 1u || split_group == 2u ||
+         split_group == 4u || split_group == 8u) &&
         q.strides()[3] == 1 && k.strides()[3] == 1 && v.strides()[3] == 1 &&
         k.strides()[1] % 8 == 0 && k.strides()[2] % 8 == 0 && v.strides()[1] % 2 == 0 && v.strides()[2] % 2 == 0) {
       omarchy::ComputeParams split_params;
@@ -25039,7 +25043,11 @@ void ScaledDotProductAttention::eval_gpu(
         // unset or empty follows omarchy::sdpa_split_pv_default. Needs V element offset, head stride and key stride multiples of 4.
         const int pv_env = decode_path_override("MLX_OMARCHY_SDPA_SPLIT_PV");
         const bool pv_aligned = split_params.aux_offset % 4u == 0u && v.strides()[1] % 4 == 0 && v.strides()[2] % 4 == 0;
-        const bool pv = !split_wide && pv_aligned && (pv_env > 0 || (pv_env < 0 && omarchy::sdpa_split_pv_default(decode_caps.device_name, static_cast<uint32_t>(k_len))));
+        // The value-phase pass 1 has builds for groups {1,2,4,8} only; a
+        // forced select on another ratio still rides the plain pass 1.
+        const bool pv = !split_wide && pv_aligned &&
+            (split_group == 1u || split_group == 2u || split_group == 4u || split_group == 8u) &&
+            (pv_env > 0 || (pv_env < 0 && omarchy::sdpa_split_pv_default(decode_caps.device_name, static_cast<uint32_t>(k_len))));
         // 64-key blocks (twice the workgroups, half the K-load chain per thread; sdpa_decode_split_p1v_bk64.comp): MLX_OMARCHY_SDPA_SPLIT_BK64, any non-empty value other than "0" selects it,
         // unset or empty follows omarchy::sdpa_split_bk64_default. Value-phase variant with four query heads per key-value head only.
         const int bk64_env = decode_path_override("MLX_OMARCHY_SDPA_SPLIT_BK64");
@@ -25067,6 +25075,14 @@ void ScaledDotProductAttention::eval_gpu(
           split_p1 = pv ? omarchy::ComputeKernel::SdpaDecodeSplitP1VR2BF16Hd128 : omarchy::ComputeKernel::SdpaDecodeSplitP1R2BF16Hd128;
         } else if (split_group == 8u) {
           split_p1 = pv ? omarchy::ComputeKernel::SdpaDecodeSplitP1VR8BF16Hd128 : omarchy::ComputeKernel::SdpaDecodeSplitP1R8BF16Hd128;
+        } else if (split_group == 3u) {
+          split_p1 = omarchy::ComputeKernel::SdpaDecodeSplitP1R3BF16Hd128;
+        } else if (split_group == 5u) {
+          split_p1 = omarchy::ComputeKernel::SdpaDecodeSplitP1R5BF16Hd128;
+        } else if (split_group == 6u) {
+          split_p1 = omarchy::ComputeKernel::SdpaDecodeSplitP1R6BF16Hd128;
+        } else if (split_group == 7u) {
+          split_p1 = omarchy::ComputeKernel::SdpaDecodeSplitP1R7BF16Hd128;
         }
         if (bk64) {
           split_p1 = omarchy::ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128;
