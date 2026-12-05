@@ -310,6 +310,9 @@ TEST_CASE("a maskless prefill takes the recur32 kernel only when asked") {
   if (caps.subgroup_size != 32 || !env_free) return;
   const int64_t recur32 =
       static_cast<int64_t>(omarchy::ComputeKernel::GatedDeltaPrefillRecur32BF16);
+  const int64_t recur8 =
+      static_cast<int64_t>(omarchy::ComputeKernel::GatedDeltaPrefillRecur8BF16);
+  auto is_recur = [&](int64_t k) { return k == recur32 || k == recur8; };
   auto last_kernel = [&]() {
     dispatches(one, s);
     return counters().last_dispatched_kernel.load();
@@ -320,11 +323,20 @@ TEST_CASE("a maskless prefill takes the recur32 kernel only when asked") {
   unsetenv("MLX_OMARCHY_GDN_RECUR32");
   std::cout << "[gdn_maskless_route] " << caps.device_name << " default kernel "
             << by_default << ", forced 2 kernel " << forced_two
-            << ", recur32 kernel id " << recur32 << "\n";
-  CHECK_MESSAGE(forced_two == recur32, "RECUR32=2 did not select the recur32"
+            << ", recur32/recur8 kernel ids " << recur32 << "/" << recur8
+            << "\n";
+  CHECK_MESSAGE(is_recur(forced_two), "RECUR32=2 did not select a recur"
                 " kernel (last kernel ", forced_two, ")");
-  CHECK_MESSAGE(by_default != recur32, "a maskless prefill took the recur32"
-                " kernel by default on ", caps.device_name);
+  const bool expect_default_recur32 =
+      omarchy::gdn_recur32_default_mode(caps.device_name, false, false) != 0;
+  if (expect_default_recur32) {
+    CHECK_MESSAGE(is_recur(by_default), "a maskless prefill did not take the"
+                  " calibrated default recur kernel on ", caps.device_name,
+                  " (last kernel ", by_default, ")");
+  } else {
+    CHECK_MESSAGE(!is_recur(by_default), "a maskless prefill took a recur"
+                  " kernel by default on ", caps.device_name);
+  }
 }
 
 // A masked row takes the single-pass per-token route (recur32, one dispatch per
@@ -362,9 +374,11 @@ TEST_CASE("masked prefill takes the single-pass route") {
   const bool env_free = std::getenv("MLX_OMARCHY_GDN_RECUR32") == nullptr &&
       std::getenv("MLX_OMARCHY_NO_COOPMAT_GDN") == nullptr;
   const auto& caps = omarchy::device(0).capabilities();
-  if (caps.device_name.find("G13") != std::string::npos && env_free) {
+  if (omarchy::gdn_recur32_default_mode(caps.device_name, true, false) == 2 &&
+      env_free) {
     CHECK_MESSAGE(padded == 1, "a masked row took ", padded,
-                  " dispatches on the default route (one expected on G13)");
+                  " dispatches on the default route (one expected on ",
+                  caps.device_name, ")");
     CHECK_MESSAGE(padded_batch <= 4 * padded + 16, "B=4 masked prefill took ",
                   padded_batch, " dispatches against ", padded, " for one row");
   }
