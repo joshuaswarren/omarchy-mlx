@@ -2095,6 +2095,7 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count.
   FastRopeNormPairSg128BF16,
   MoeWeightedSumBF16,
+  MoeSoftmaxTopkRenormBF16,
   // Fused vectorized uvec4 residual Add + subgroup-reduced bf16 RMSNorm for
   // prefill shapes (shaders/fast_add_rms_norm_bf16_vec4.comp, 256 threads,
   // single-pass register cache up to row_length == 8192).
