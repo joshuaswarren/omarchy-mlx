@@ -26137,7 +26137,15 @@ void ScaledDotProductAttention::eval_gpu(
             decode_caps.max_compute_work_group_invocations >= 128u &&
             decode_caps.max_compute_work_group_size[0] >= 128u &&
             encoder.device().compute().binding_limit() >= 5) {
-          out.set_data(allocate_omarchy(out.nbytes()));
+          std::optional<ResolvedSdpaOutgate> og = resolve_sdpa_outgate();
+          if (og.has_value()) {
+            array& tail_out = *og->tail;
+            tail_out.set_data(allocate_omarchy(tail_out.nbytes()));
+            encoder.add_temporary(tail_out);
+            encoder.add_temporary(*og->gate);
+          } else {
+            out.set_data(allocate_omarchy(out.nbytes()));
+          }
           const uint32_t nblocks =
               static_cast<uint32_t>((static_cast<size_t>(k_len) + 127u) / 128u);
           array scratch(
@@ -26197,14 +26205,24 @@ void ScaledDotProductAttention::eval_gpu(
               checked_u32(q_len, tag, out));
 
           omarchy::ComputeParams p2;
-          p2.count = checked_u32(out.size(), tag, out);
+          array& p2_out = og.has_value() ? *og->tail : out;
+          p2.count = checked_u32(p2_out.size(), tag, out);
           p2.matrix_m = checked_u32(heads, tag, out);
           p2.matrix_n = checked_u32(kv_heads, tag, out);
           p2.matrix_k = checked_u32(k_len, tag, out);
-          p2.output_offset = checked_item_offset(out, out.size(), tag, out);
-          p2.out_strides[0] = checked_u32(out.strides()[1], tag, out);
-          p2.out_strides[2] = checked_u32(out.strides()[2], tag, out);
-          p2.flags = sinks_arr != nullptr ? 2u : 0u;
+          p2.output_offset = checked_item_offset(p2_out, p2_out.size(), tag, out);
+          p2.out_strides[0] = og.has_value()
+              ? checked_u32(head_dim, tag, out)
+              : checked_u32(out.strides()[1], tag, out);
+          p2.out_strides[2] = og.has_value()
+              ? checked_u32(head_dim, tag, out)
+              : checked_u32(out.strides()[2], tag, out);
+          p2.flags = (sinks_arr != nullptr ? 2u : 0u) |
+              (og.has_value() ? (4u | (og->gatedmul_tail ? 8u : 0u)) : 0u);
+          if (og.has_value()) {
+            p2.rhs_size = og->gate_offset;
+            p2.output_size = og->gate_head_stride;
+          }
           if (sinks_arr != nullptr) {
             p2.aux_size = checked_u32(sinks_arr->offset() / 2, tag, out);
             p2.dims = sinks_2d
@@ -26214,10 +26232,11 @@ void ScaledDotProductAttention::eval_gpu(
                 ? checked_u32(sinks_arr->strides()[0], tag, out)
                 : 0u;
           }
-          std::array<omarchy::ComputeBinding, 3> b2{
+          std::array<omarchy::ComputeBinding, 4> b2{
               binding(scratch),
-              binding(out),
-              sinks_arr != nullptr ? binding(*sinks_arr) : binding(scratch)};
+              binding(p2_out),
+              sinks_arr != nullptr ? binding(*sinks_arr) : binding(scratch),
+              og.has_value() ? binding(*og->gate) : binding(scratch)};
           encoder.dispatch_compute(
               omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128,
               b2,
@@ -26225,6 +26244,9 @@ void ScaledDotProductAttention::eval_gpu(
               checked_u32(heads, tag, out),
               checked_u32(q_len, tag, out),
               1u);
+          if (og.has_value()) {
+            omarchy::commit_sdpa_outgate(out);
+          }
           return;
         }
         if ((ms_params.rhs_offset % 4u) == 0u &&
@@ -31776,10 +31798,11 @@ void QuantizedSdpaDecode::eval_gpu(
     }
     p2.out_strides[0] = checked_u32(out.strides()[1], tag, out);
     p2.out_strides[2] = checked_u32(out.strides()[2], tag, out);
-    std::array<omarchy::ComputeBinding, 3> b2{
+    std::array<omarchy::ComputeBinding, 4> b2{
         binding(scratch),
         binding(out),
-        sinks != nullptr ? binding(*sinks) : binding(out)};
+        sinks != nullptr ? binding(*sinks) : binding(out),
+        binding(scratch)};
     encoder.dispatch_compute(
         omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128,
         b2,
