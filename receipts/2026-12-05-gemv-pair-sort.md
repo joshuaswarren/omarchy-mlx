@@ -16,15 +16,19 @@ instead of failing both stride-2 probes and dispatching all four singly.
   - pairsort: `mlx_omarchy 0.32.4.dev202612051425+049f483` (PR #1816 head)
 - Model: `SiddhJagani/Qwen3.8-2B-mlx-4Bit` snapshot
   `0867d98bfb174b042d88461c0e7c97b86b34b381`
-- Harness: `~/scratch/gemv-pair-sort-ab/probe2.py` — 512 random ids (seed 292),
-  `prefill_step_size=512`, 32 decode tokens, sha256 of emitted ids, real
-  wall timings, no GPU profiler. Cloned production venvs swapped per wheel.
+- Harness: in-process probe — `mlx_lm.load(snapshot)` of the model above,
+  prompt = 512 random ids (`random.Random(292)`),
+  `generate_step(prompt, max_tokens=32, prefill_step_size=512)`, 3 reps per
+  process; per rep: first-token (prefill) ms, remaining decode ms, and a
+  sha256 over emitted ids. Real wall timings, no GPU profiler. Two cloned
+  production venvs, one per wheel.
 
 ## Method
 
-`run-ps-ab.sh`: 3 rounds × {base, ps} interleaved under `/tmp/m2-gpu.lock`,
-each arm running 3 reps in-process. rep0 carries first-process shader
-compile; warm cells (rep1, rep2) are the steady state.
+3 rounds × {base, pairsort} interleaved under the GPU lock
+(`flock /tmp/m2-gpu.lock`), each arm running 3 reps in-process. rep0
+carries first-process shader compile; warm cells (rep1, rep2) are the
+steady state.
 
 ## Results
 
@@ -52,14 +56,23 @@ measured ~2%. Earlier per-dispatch-mode "41% idle" was a profiler
 instrumentation artifact (the mode inserts a barrier + 2 timestamps per
 dispatch; corrected and reported separately).
 
-## Command
+## Commands
+
+Exact A/B invocation (per arm, run under the GPU lock):
 
 ```bash
-# on the G14C host-linux
-bash ~/scratch/gemv-pair-sort-ab/mk-ps-venvs.sh   # clone prod venv ×2, install each wheel via `python -m pip`
-bash ~/scratch/gemv-pair-sort-ab/run-ps-ab.sh     # interleaved A/B under /tmp/m2-gpu.lock
+exec 9>/tmp/m2-gpu.lock && flock 9
+export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/asahi_icd.aarch64.json
+# venv per arm: cloned production venv with `python -m pip install
+#   --force-reinstall --no-deps <wheel>` for the arm's wheel
+venv-<arm>/bin/python probe2.py <model snapshot path>
+# probe2.py: mlx_lm.load(snapshot); prompt = 512 random ids
+#   (random.Random(292)); for rep in range(3):
+#   generate_step(prompt, max_tokens=32, prefill_step_size=512);
+#   prints rep prefill_ms decode_ms ids=<sha256 of emitted ids>
 ```
 
-Raw log: `~/scratch/gemv-pair-sort-ab/out-psab.log` (the G14C host).
-Buffer-mode census: `~/scratch/gemv-pair-sort-ab/out-prof/profile-buf.jsonl` +
-`markers-buf.jsonl`; wave diag `census3-wave.err`.
+Buffer-mode census: `MLX_OMARCHY_GPU_PROFILE=<out>` +
+`MLX_OMARCHY_GPU_PROFILE_DISPATCH=0` on the same probe with marker writes
+(`time.monotonic_ns()`) bracketing prefill and decode; wave-size
+diagnostics via `MLX_OMARCHY_WAVE_DIAG=1`.
