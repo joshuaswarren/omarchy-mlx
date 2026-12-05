@@ -290,6 +290,13 @@ inline uint32_t qmm_coopmat_stepk_requested(
       device_name.find("G13G") != std::string::npos) {
     return 32u;
   }
+  // M4 Pro (G16S): 64-row non-SG4 STEP_K=32 beats STEP_K=16 on M=128..256
+  // across dense and MoE models (Gemma3-4B c256 +7.3%, Qwen3-8B c256 +5.5%,
+  // c128 +3.6%, bit-exact SHA1, 0 new kernels).
+  if (rows == 64u && !sg4 &&
+      device_name.find("G16S") != std::string::npos) {
+    return 32u;
+  }
   // Capability ladder for unlisted parts on 64-row SG4: the largest
   // staged tile the shared-memory budget admits, matching the Max-class
   // measured pick (K=64) down to the base-part pick (K=32).
