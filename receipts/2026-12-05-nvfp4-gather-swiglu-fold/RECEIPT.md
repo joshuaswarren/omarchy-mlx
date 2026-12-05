@@ -10,12 +10,13 @@ bf16 boundary. Epilogue is byte-identical to
 `inkling_swiglu_interleaved.comp` (`g_cap=tanh(g/α)*α`,
 `u_cap=tanh(u/β)*β`, `sig=1/(1+exp(-g))`, `out=g_cap*sig*u_cap`).
 
-- Source commits (ancestors of PR head `460c33fcc`): `01a991eda` (fold),
-  `fcb432d99` (route test + anchor fix), `6b8cc26b6` (receipt),
-  `460c33fcc` (review fixes), on main `b2fc9a9d1`. Timings/profiles were
-  taken at pre-rebase `6c3dd53e3` — the rebase and review fixes touch
-  plumbing, tests, and plan-cache keying only; the shader and dispatch
-  contract are unchanged.
+- Source commits (ancestors of PR head `0dbb90e28`): `858b6c337` (fold),
+  `f0f6433c8` (route test + anchor fix), `3ba2e65f8` (receipt),
+  `86f875650` + `e7b3a6ca3` (review fixes: replay/plan-cache, fold-attr
+  hashing, receipt scrub), merge `0dbb90e28` onto main `1b05880a6`.
+  Timings/profiles were taken at pre-rebase `6c3dd53e3` — the rebase
+  and review fixes touch plumbing, tests, and plan-cache keying only;
+  the shader and dispatch contract are unchanged.
 - Route gate: tail `fast::InklingSwigluInterleaved` (1-input, bf16);
   producer `GatherQMM` single-use bf16 same-stream; nvfp4 bits=4 gs=16
   transpose; 5–6 inputs (has_gs); x bf16 m==1; lhs/rhs uint32; scales
