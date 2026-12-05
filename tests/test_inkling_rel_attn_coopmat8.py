@@ -73,6 +73,13 @@ class TestInklingRelAttnCoopmat8(unittest.TestCase):
         self._check(64, 192, 24, 8, 64, window=128, key_start=16, seed=5)
         self._check(16, 144, 16, 4, 32, window=0, key_start=8, seed=6)
 
+    def test_small_l_uses_fallback(self):
+        # shapes_ok requires L >= 16, so these must take the composed route:
+        # both sides compute identical bits, and the fused kernel's row
+        # clamp (row0 = min(row0, L - ROWS)) is never reached.
+        self._check(4, 4, 24, 6, 16, window=0, key_start=0, seed=7)
+        self._check(12, 40, 24, 6, 32, window=0, key_start=0, seed=8)
+
     def test_dispatch_fires(self):
         code = (
             "import mlx.core as mx\n"
