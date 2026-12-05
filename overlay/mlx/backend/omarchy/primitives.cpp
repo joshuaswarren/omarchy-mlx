@@ -30451,6 +30451,9 @@ namespace {
 // s_kv (32 x 128 bf16) + four subgroups x (16 x 32 f32 scores + 2 x 16 x 32 bf16 P).
 constexpr uint32_t kInklingRelAttnSharedBytes =
     32u * 128u * 2u + 4u * (16u * 32u * 4u + 2u * 16u * 32u * 2u);
+// 8x8x8 variant: s_kv (32 x 128 bf16) + four subgroups x (8 x 32 f32 + 2 x 8 x 32 bf16).
+constexpr uint32_t kInklingRelAttnCoopmat8SharedBytes =
+    32u * 128u * 2u + 4u * (8u * 32u * 4u + 2u * 8u * 32u * 2u);
 
 // q, k and v rows are read as uvec4: element offsets and row/head strides must
 // be multiples of 8 and the head dimension contiguous.
@@ -30463,18 +30466,31 @@ bool rel_attn_rows_aligned(const array& a) {
 
 bool InklingRelativeAttention::use_fallback(Stream s) {
 #ifdef MLX_OMARCHY_BF16_DIRECT
-  if (!inkling_caps_ok(s, 6u, 128u, kInklingRelAttnSharedBytes)) {
+  if (s.device == Device::cpu || inkling_fuse_disabled()) {
     return true;
   }
   const auto& caps = omarchy::device(s.device.index).capabilities();
-  return !(omarchy::inkling_rel_attention_default_part(caps.device_name) &&
-           caps.storage_buffer_16bit_access && caps.cooperative_matrix_bf16 &&
-           omarchy::cooperative_matrix_advertises(
-               caps.cooperative_matrix_shapes,
-               omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
-           (caps.subgroup_size == 32u ||
-            caps.subgroup_size_32_admitted_max_wg >= 128u) &&
-           (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u);
+  const bool sg32_ok = (caps.subgroup_size == 32u ||
+                        caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
+  if (!caps.storage_buffer_16bit_access || !sg32_ok) {
+    return true;
+  }
+  const bool cm16_ok =
+      inkling_caps_ok(s, 6u, 128u, kInklingRelAttnSharedBytes) &&
+      omarchy::inkling_rel_attention_default_part(caps.device_name) &&
+      caps.cooperative_matrix_bf16 &&
+      omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::qmm_prefill_coopmat16_bf16_shape());
+  if (cm16_ok) {
+    return false;
+  }
+  const bool cm8_ok =
+      inkling_caps_ok(s, 6u, 128u, kInklingRelAttnCoopmat8SharedBytes) &&
+      omarchy::inkling_rel_attention_coopmat8_default_part(caps.device_name) &&
+      caps.cooperative_matrix_bf16_8;
+  return !cm8_ok;
 #else
   (void)s;
   return true;
@@ -30542,24 +30558,49 @@ void InklingRelativeAttention::eval_gpu(
 
   const auto& caps = encoder.device().capabilities();
   const auto& hw = encoder.device().hardware_capabilities();
+  const bool use_cm16 =
+      inkling_caps_ok(s, 6u, 128u, kInklingRelAttnSharedBytes) &&
+      omarchy::inkling_rel_attention_default_part(caps.device_name) &&
+      caps.cooperative_matrix_bf16 &&
+      omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::qmm_prefill_coopmat16_bf16_shape());
+  std::array<omarchy::ComputeBinding, 6> bindings{
+      binding(q), binding(k), binding(v), binding(rel), binding(sinks), binding(out)};
+  if (use_cm16) {
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        caps,
+        true,
+        "InklingRelAttentionPrefillCoopmat16BF16",
+        "cooperative_matrix_bf16_16x16x16+subgroup_size==32||pin32_wg>=128",
+        hw.cooperative_matrix_bf16 &&
+            omarchy::cooperative_matrix_advertises(
+                hw.cooperative_matrix_shapes,
+                omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+            (hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 128u));
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingRelAttentionPrefillCoopmat16BF16,
+        bindings,
+        params,
+        checked_u32((L + 15u) / 16u, tag, out),
+        checked_u32(Hkv, tag, out),
+        1u);
+    return;
+  }
   omarchy::capsim::require_backed(
       encoder.device(),
       caps,
       true,
-      "InklingRelAttentionPrefillCoopmat16BF16",
-      "cooperative_matrix_bf16_16x16x16+subgroup_size==32||pin32_wg>=128",
-      hw.cooperative_matrix_bf16 &&
-          omarchy::cooperative_matrix_advertises(
-              hw.cooperative_matrix_shapes,
-              omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+      "InklingRelAttentionPrefillCoopmat8BF16",
+      "cooperative_matrix_bf16_8x8x8+subgroup_size==32||pin32_wg>=128",
+      hw.cooperative_matrix_bf16_8 &&
           (hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 128u));
-  std::array<omarchy::ComputeBinding, 6> bindings{
-      binding(q), binding(k), binding(v), binding(rel), binding(sinks), binding(out)};
   encoder.dispatch_compute(
-      omarchy::ComputeKernel::InklingRelAttentionPrefillCoopmat16BF16,
+      omarchy::ComputeKernel::InklingRelAttentionPrefillCoopmat8BF16,
       bindings,
       params,
-      checked_u32((L + 15u) / 16u, tag, out),
+      checked_u32((L + 7u) / 8u, tag, out),
       checked_u32(Hkv, tag, out),
       1u);
 }

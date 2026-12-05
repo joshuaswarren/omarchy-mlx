@@ -1162,6 +1162,7 @@
 #include "qmm_prefill_q4_coopmat16_nax_v2_m128k32_bf16.h"
 #include "qmm_prefill_q8_coopmat16_nax_v2_m128k32_bf16.h"
 #include "inkling_rel_attention_prefill_coopmat16_bf16.h"
+#include "inkling_rel_attention_prefill_coopmat8_bf16.h"
 #include "sdpa_prefill_flash_coopmat16_nax_bf16_hd64.h"
 #include "sdpa_prefill_flash_bidir_coopmat16_nax_bf16_hd128.h"
 #include "matmul_coopmat16_nax_bf16.h"
@@ -2973,6 +2974,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           inkling_rel_attention_prefill_coopmat16_bf16,
           inkling_rel_attention_prefill_coopmat16_bf16_size};
+    case ComputeKernel::InklingRelAttentionPrefillCoopmat8BF16:
+      return {
+          inkling_rel_attention_prefill_coopmat8_bf16,
+          inkling_rel_attention_prefill_coopmat8_bf16_size};
     case ComputeKernel::SdpaFlashCoopmat16NaxBF16Hd64:
       return {
           sdpa_prefill_flash_coopmat16_nax_bf16_hd64,
@@ -3032,6 +3037,7 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::InklingRelAttentionPrefillCoopmat16BF16:
+    case ComputeKernel::InklingRelAttentionPrefillCoopmat8BF16:
     case ComputeKernel::SdpaFlashCoopmat16NaxBF16Hd64:
     case ComputeKernel::SdpaFlashBidirCoopmat16NaxBF16Hd128:
     case ComputeKernel::MatmulBF16Coopmat16Nax:
@@ -4200,6 +4206,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherMmTileCoopmat16BF16:
     case ComputeKernel::QmmPrefillCoopmat16NaxBF16:
     case ComputeKernel::InklingRelAttentionPrefillCoopmat16BF16:
+    case ComputeKernel::InklingRelAttentionPrefillCoopmat8BF16:
     case ComputeKernel::GatherMmTileCoopmat16F16:
     case ComputeKernel::MatmulBF16Coopmat16Nax:
     // Per-token recurrent GDN prefill scan
