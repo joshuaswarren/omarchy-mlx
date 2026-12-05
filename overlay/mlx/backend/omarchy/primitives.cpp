@@ -766,6 +766,31 @@ std::optional<NhStrides> strided_nh(const array& v) {
   return NhStrides{static_cast<uint32_t>(n), static_cast<uint32_t>(h)};
 }
 
+// Per-dim strided-view check for shaders that index through an explicit
+// strides array: every stride in [0, stride_cap], element-aligned
+// offset, and the max reachable element offset bounded by the strides
+// fits uint32. Innermost-dim contiguity is NOT required here - callers
+// that read `+d` directly check it themselves.
+bool flat_strided_ok(const array& v, int64_t stride_cap) {
+  if (v.offset() % v.itemsize() != 0 ||
+      !omarchy::compute_index_span_fits(
+          v.offset() / v.itemsize(), v.size())) {
+    return false;
+  }
+  uint64_t span = static_cast<uint64_t>(v.offset() / v.itemsize());
+  for (int i = 0; i < v.ndim(); ++i) {
+    const int64_t st = v.strides()[i];
+    if (st < 0 || st > stride_cap) {
+      return false;
+    }
+    if (v.shape(i) > 0) {
+      span += static_cast<uint64_t>(v.shape(i) - 1) *
+          static_cast<uint64_t>(st);
+    }
+  }
+  return span <= std::numeric_limits<uint32_t>::max();
+}
+
 // Classifies a matmul operand's inner 2-D layout: row-major (column
 // stride 1, row gap = the axis -2 stride) or column-major (row stride
 // 1, column gap = the axis -1 stride). A size-1 inner axis never
@@ -2897,24 +2922,19 @@ void dispatch_sort_wide(
         checked_u32(rows, name, out));
     return;
   }
-  // ArgPartition with a negative kth is the mx.argpartition top-k route
-  // (the MoE router's gates row: argpartition(gates, -top_k)). The value
-  // selection kernel above answers values, not indices; the arg kernel
-  // emits the full index permutation in one dispatch, so the router stops
-  // paying the multi-dispatch sort on every MoE layer, every token. The
-  // argsort-required and positive-kth cases keep the sort (ArgSort's
-  // output is the full sorted order; a positive kth is not the top-k
-  // convention).
-  const int64_t arg_topk = -static_cast<int64_t>(kth);
-  if (argsort && kth < 0 && arg_topk >= 1 && arg_topk <= 256 &&
-      arg_topk < static_cast<int64_t>(row_length) && selection_dtype &&
-      rows >= 1 && rows <= 256) {
+  // ArgPartition with a small top-k tail (e.g. mx.argpartition(a, -k),
+  // normalized by mlx/ops.cpp to kth = row_length - k in [0, row_length)):
+  // emit the full index permutation in one dispatch instead of running the
+  // multi-dispatch wide-row bitonic sort. ArgSort passes kth = -1 and keeps
+  // the full sort; small-kth partitions (topk > 256) keep the full sort too.
+  if (argsort && kth >= 0 && kth < static_cast<int>(row_length) &&
+      selection_dtype &&
+      rows >= 1 && rows <= 256 && topk >= 1 && topk <= 256) {
     out.set_data(allocate_omarchy(out.nbytes()));
     omarchy::ComputeParams params;
     params.count = checked_u32(out.size(), name, out);
-    params.matrix_m = checked_u32(
-        static_cast<uint32_t>(row_length + kth), name, out);
-    params.matrix_n = checked_u32(static_cast<uint32_t>(arg_topk), name, out);
+    params.matrix_m = checked_u32(static_cast<uint32_t>(kth), name, out);
+    params.matrix_n = checked_u32(static_cast<uint32_t>(topk), name, out);
     params.matrix_k = checked_u32(row_length, name, out);
     params.lhs_offset = checked_item_offset(src, src.size(), name, out);
     params.output_offset = checked_item_offset(out, out.size(), name, out);
@@ -9119,8 +9139,16 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
     }
   }
   std::optional<array> table_temp;
+  // The take shaders already walk the table through per-dim in_strides
+  // plus the gathered-axis stride in matrix_m, so a rank<=4 table rides
+  // its real strides instead of materializing; rank>4 and out-of-range
+  // strides still need the dense copy (the rank collapse requires a
+  // dense base).
+  const bool table_dense_ok = table.flags().row_contiguous ||
+      (inkling_strided_ok() && table.ndim() <= 4 &&
+       flat_strided_ok(table, std::numeric_limits<int>::max()));
   const array& table_d = ensure_dense(
-      table, table.flags().row_contiguous, table_temp, encoder, stream());
+      table, table_dense_ok, table_temp, encoder, stream());
   // Rank collapse for single-index takes: a dense row-contiguous
   // table reduces exactly to three dims - the dims before the
   // gathered axis fold into one flat prefix extent with the last
@@ -16097,19 +16125,62 @@ bool dispatch_rope_pair(
                   encoder.device(),
                   static_cast<size_t>(params.reduce_size),
                   static_cast<size_t>(params.count));
+    // D == 128 rows on G16S (or MLX_OMARCHY_ROPE_NORM_PAIR_SG128=1) run the
+    // zero-barrier 64-thread (2x subgroup-32) butterfly-tree kernel, which is
+    // 0-ULP bit-identical to FastRopeNormBF16W128 and FastRopeNormPairBF16W64
+    // with zero shared memory and zero barriers.
+    const auto& rp_caps = encoder.device().capabilities();
+    const char* sg128_env =
+        omarchy::env_str("MLX_OMARCHY_ROPE_NORM_PAIR_SG128");
+    const bool sg128_want =
+        (sg128_env != nullptr && sg128_env[0] != '\0')
+            ? (std::strcmp(sg128_env, "0") != 0)
+            : omarchy::rope_norm_pair_sg128_default_part(rp_caps.device_name);
+    constexpr VkSubgroupFeatureFlags kSg128PairFeatures =
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+    const bool pair_sg128 = !apple_pair && sg128_want &&
+        params.reduce_size == 128u && params.dims == 64u &&
+        (params.flags & 2u) == 0u && params.shape[0] > 0u &&
+        params.shape[1] > 0u &&
+        (params.lhs_size / params.shape[0]) ==
+            (params.rhs_size / params.shape[1]) &&
+        (rp_caps.subgroup_size == 32u ||
+         rp_caps.subgroup_size_32_wide_admitted ||
+         rp_caps.subgroup_size_32_admitted_max_wg >= 64u) &&
+        (rp_caps.subgroup_operations & kSg128PairFeatures) ==
+            kSg128PairFeatures &&
+        ((params.lhs_offset | params.rhs_offset | params.output_offset |
+          params.aux_size | params.matrix_n | params.matrix_k |
+          params.in_strides[0] | params.in_strides[1] | params.in_strides[2] |
+          params.in_strides[3] | params.out_strides[0] |
+          params.out_strides[1] | params.out_strides[2] |
+          params.out_strides[3]) &
+         1u) == 0u;
     // D <= 128 rows run the 64-thread two-elements-per-thread build (M2D-3)
-    // when the Apple norm path is not selected: the composed chain selects
-    // the shared-tree norm at these widths, so the W64 tree over
+    // when neither the Apple nor Sg128 path is selected: the composed chain
+    // selects the shared-tree norm at these widths, so the W64 tree over
     // ROW_CAP=128 keeps the identical association.
-    const bool pair_w64 =
-        !apple_pair && static_cast<size_t>(params.reduce_size) <= 128u;
+    const bool pair_w64 = !apple_pair && !pair_sg128 &&
+        static_cast<size_t>(params.reduce_size) <= 128u;
+    uint32_t pair_groups =
+        std::min(params.count, omarchy::kMaxComputeGroupCountX);
+    if (pair_sg128) {
+      const uint32_t sg_jobs = params.shape[2] >= 16u
+          ? (params.lhs_size / params.shape[0])
+          : params.count;
+      pair_groups =
+          std::min((sg_jobs + 1u) / 2u, omarchy::kMaxComputeGroupCountX);
+    }
     encoder.dispatch_compute(
-        apple_pair ? ComputeKernel::FastRopeNormPairAppleBF16
+        apple_pair
+            ? ComputeKernel::FastRopeNormPairAppleBF16
+            : (pair_sg128
+                   ? ComputeKernel::FastRopeNormPairSg128BF16
                    : (pair_w64 ? ComputeKernel::FastRopeNormPairBF16W64
-                               : ComputeKernel::FastRopeNormPairBF16),
+                               : ComputeKernel::FastRopeNormPairBF16)),
         bindings,
         params,
-        std::min(params.count, omarchy::kMaxComputeGroupCountX));
+        pair_groups);
     if (kv_window) {
       commit_rope_kv_redirect(k_node);
     }
@@ -27831,11 +27902,33 @@ void InklingGatedMul::eval_gpu(
         x_t0213 = true;
       }
     }
-    if (!x_t0213) {
-      x_mat = materialize_batched_matrix(x_in, tag, out, s);
+  }
+  // flags bit 1 (value 2): general per-dim strides - the shader
+  // unravels the flat output index over out.shape and applies
+  // in_strides (x) and out_strides (g). Dense operands pass natural
+  // row-major strides, so a single strided side costs no copies.
+  // t0213 keeps its dedicated remap when g is dense; otherwise the
+  // general walk covers it too.
+  bool strided = false;
+  std::array<uint32_t, 4> x_st{}, g_st{};
+  if (inkling_strided_ok() && out.ndim() <= 4 &&
+      (!x_in.flags().row_contiguous || !g_in.flags().row_contiguous) &&
+      !(x_t0213 && g_in.flags().row_contiguous) &&
+      x_in.ndim() == out.ndim() && g_in.ndim() == out.ndim() &&
+      x_in.shape() == out.shape() && g_in.shape() == out.shape() &&
+      flat_strided_ok(x_in, std::numeric_limits<uint32_t>::max()) &&
+      flat_strided_ok(g_in, std::numeric_limits<uint32_t>::max())) {
+    strided = true;
+    x_t0213 = false;
+    for (int i = 0; i < out.ndim(); ++i) {
+      x_st[i] = static_cast<uint32_t>(x_in.strides()[i]);
+      g_st[i] = static_cast<uint32_t>(g_in.strides()[i]);
     }
   }
-  if (!g_in.flags().row_contiguous) {
+  if (!x_in.flags().row_contiguous && !x_t0213 && !strided) {
+    x_mat = materialize_batched_matrix(x_in, tag, out, s);
+  }
+  if (!g_in.flags().row_contiguous && !strided) {
     g_mat = materialize_batched_matrix(g_in, tag, out, s);
   }
   const array& xv = x_mat ? *x_mat : x_in;
@@ -27851,6 +27944,16 @@ void InklingGatedMul::eval_gpu(
     params.shape[0] = checked_u32(static_cast<size_t>(x_in.shape(1)), tag, out);
     params.shape[1] = checked_u32(static_cast<size_t>(x_in.shape(2)), tag, out);
     params.shape[2] = checked_u32(static_cast<size_t>(x_in.shape(3)), tag, out);
+  } else if (strided) {
+    params.flags = 2u;
+    params.dims = checked_u32(static_cast<size_t>(out.ndim()), tag, out);
+    for (int i = 0; i < 4; ++i) {
+      params.shape[i] = i < out.ndim()
+          ? checked_u32(static_cast<size_t>(out.shape(i)), tag, out)
+          : 1u;
+      params.in_strides[i] = x_st[i];
+      params.out_strides[i] = g_st[i];
+    }
   }
 
   std::array<omarchy::ComputeBinding, 3> bindings{
@@ -28430,16 +28533,44 @@ void InklingDynShortConv::eval_gpu(
     return;
   }
   std::optional<array> st_mat, x_mat, dw_mat, sw_mat;
-  if (!st_in.flags().row_contiguous) {
+  // flags bit 1 (value 2): all four operands ride real strides. The
+  // shader reads channel and lag indexes directly, so each operand's
+  // innermost stride must be 1; the rest arrive via
+  // in_strides = {st_b, st_k, x_b, x_l} and
+  // out_strides = {dw_b, dw_l, dw_h, sw_k}. Dense operands pass their
+  // natural strides so a single strided side costs no copies.
+  bool strided = false;
+  if (inkling_strided_ok() &&
+      (!st_in.flags().row_contiguous || !x_in.flags().row_contiguous ||
+       !dw_in.flags().row_contiguous || !sw_in.flags().row_contiguous) &&
+      st_in.ndim() == 3 && st_in.shape(0) == static_cast<int>(B) &&
+      st_in.shape(1) + 1 == static_cast<int>(K) &&
+      st_in.shape(2) == static_cast<int>(C) &&
+      x_in.ndim() == 3 &&
+      ((dw_in.ndim() == 3 && dw_in.shape(2) == static_cast<int>(H * K) &&
+        dw_in.strides()[2] == 1) ||
+       (dw_in.ndim() == 4 && dw_in.shape(3) == static_cast<int>(K) &&
+        dw_in.strides()[3] == 1)) &&
+      sw_in.ndim() == 2 &&
+      sw_in.shape(1) == static_cast<int>(C) &&
+      (C <= 1 || (st_in.strides()[2] == 1 && x_in.strides()[2] == 1 &&
+                  sw_in.strides()[1] == 1)) &&
+      flat_strided_ok(st_in, std::numeric_limits<uint32_t>::max()) &&
+      flat_strided_ok(x_in, std::numeric_limits<uint32_t>::max()) &&
+      flat_strided_ok(dw_in, std::numeric_limits<uint32_t>::max()) &&
+      flat_strided_ok(sw_in, std::numeric_limits<uint32_t>::max())) {
+    strided = true;
+  }
+  if (!st_in.flags().row_contiguous && !strided) {
     st_mat = materialize_batched_matrix(st_in, tag, out, s);
   }
-  if (!x_in.flags().row_contiguous) {
+  if (!x_in.flags().row_contiguous && !strided) {
     x_mat = materialize_batched_matrix(x_in, tag, out, s);
   }
-  if (!dw_in.flags().row_contiguous) {
+  if (!dw_in.flags().row_contiguous && !strided) {
     dw_mat = materialize_batched_matrix(dw_in, tag, out, s);
   }
-  if (!sw_in.flags().row_contiguous) {
+  if (!sw_in.flags().row_contiguous && !strided) {
     sw_mat = materialize_batched_matrix(sw_in, tag, out, s);
   }
   const array& st = st_mat ? *st_mat : st_in;
@@ -28454,6 +28585,20 @@ void InklingDynShortConv::eval_gpu(
   params.matrix_k = checked_u32(K, tag, out);
   params.dims = checked_u32(L, tag, out);
   params.flags = (sw_in.dtype() == float32) ? 1u : 0u;
+  if (strided) {
+    params.flags |= 2u;
+    params.in_strides[0] = static_cast<uint32_t>(st_in.strides()[0]);
+    params.in_strides[1] = static_cast<uint32_t>(st_in.strides()[1]);
+    params.in_strides[2] = static_cast<uint32_t>(x_in.strides()[0]);
+    params.in_strides[3] = static_cast<uint32_t>(x_in.strides()[1]);
+    params.out_strides[0] = static_cast<uint32_t>(dw_in.strides()[0]);
+    params.out_strides[1] = static_cast<uint32_t>(dw_in.strides()[1]);
+    // 3-D dw packs (h,k) into one innermost-contiguous dim; its h stride
+    // is K. A 4-D dw carries its own h stride.
+    params.out_strides[2] = static_cast<uint32_t>(
+        dw_in.ndim() == 3 ? K : dw_in.strides()[2]);
+    params.out_strides[3] = static_cast<uint32_t>(sw_in.strides()[0]);
+  }
   params.alpha = inv_scale_;
   params.lhs_offset = checked_item_offset(st, st.size(), tag, out);
   params.rhs_offset = checked_item_offset(xv, xv.size(), tag, out);
