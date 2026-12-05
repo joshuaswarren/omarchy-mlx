@@ -766,6 +766,31 @@ std::optional<NhStrides> strided_nh(const array& v) {
   return NhStrides{static_cast<uint32_t>(n), static_cast<uint32_t>(h)};
 }
 
+// Per-dim strided-view check for shaders that index through an explicit
+// strides array: every stride in [0, stride_cap], element-aligned
+// offset, and the max reachable element offset bounded by the strides
+// fits uint32. Innermost-dim contiguity is NOT required here - callers
+// that read `+d` directly check it themselves.
+bool flat_strided_ok(const array& v, int64_t stride_cap) {
+  if (v.offset() % v.itemsize() != 0 ||
+      !omarchy::compute_index_span_fits(
+          v.offset() / v.itemsize(), v.size())) {
+    return false;
+  }
+  uint64_t span = static_cast<uint64_t>(v.offset() / v.itemsize());
+  for (int i = 0; i < v.ndim(); ++i) {
+    const int64_t st = v.strides()[i];
+    if (st < 0 || st > stride_cap) {
+      return false;
+    }
+    if (v.shape(i) > 0) {
+      span += static_cast<uint64_t>(v.shape(i) - 1) *
+          static_cast<uint64_t>(st);
+    }
+  }
+  return span <= std::numeric_limits<uint32_t>::max();
+}
+
 // Classifies a matmul operand's inner 2-D layout: row-major (column
 // stride 1, row gap = the axis -2 stride) or column-major (row stride
 // 1, column gap = the axis -1 stride). A size-1 inner axis never
@@ -9114,8 +9139,16 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
     }
   }
   std::optional<array> table_temp;
+  // The take shaders already walk the table through per-dim in_strides
+  // plus the gathered-axis stride in matrix_m, so a rank<=4 table rides
+  // its real strides instead of materializing; rank>4 and out-of-range
+  // strides still need the dense copy (the rank collapse requires a
+  // dense base).
+  const bool table_dense_ok = table.flags().row_contiguous ||
+      (inkling_strided_ok() && table.ndim() <= 4 &&
+       flat_strided_ok(table, std::numeric_limits<int>::max()));
   const array& table_d = ensure_dense(
-      table, table.flags().row_contiguous, table_temp, encoder, stream());
+      table, table_dense_ok, table_temp, encoder, stream());
   // Rank collapse for single-index takes: a dense row-contiguous
   // table reduces exactly to three dims - the dims before the
   // gathered axis fold into one flat prefix extent with the last
@@ -27826,11 +27859,33 @@ void InklingGatedMul::eval_gpu(
         x_t0213 = true;
       }
     }
-    if (!x_t0213) {
-      x_mat = materialize_batched_matrix(x_in, tag, out, s);
+  }
+  // flags bit 1 (value 2): general per-dim strides - the shader
+  // unravels the flat output index over out.shape and applies
+  // in_strides (x) and out_strides (g). Dense operands pass natural
+  // row-major strides, so a single strided side costs no copies.
+  // t0213 keeps its dedicated remap when g is dense; otherwise the
+  // general walk covers it too.
+  bool strided = false;
+  std::array<uint32_t, 4> x_st{}, g_st{};
+  if (inkling_strided_ok() && out.ndim() <= 4 &&
+      (!x_in.flags().row_contiguous || !g_in.flags().row_contiguous) &&
+      !(x_t0213 && g_in.flags().row_contiguous) &&
+      x_in.ndim() == out.ndim() && g_in.ndim() == out.ndim() &&
+      x_in.shape() == out.shape() && g_in.shape() == out.shape() &&
+      flat_strided_ok(x_in, std::numeric_limits<uint32_t>::max()) &&
+      flat_strided_ok(g_in, std::numeric_limits<uint32_t>::max())) {
+    strided = true;
+    x_t0213 = false;
+    for (int i = 0; i < out.ndim(); ++i) {
+      x_st[i] = static_cast<uint32_t>(x_in.strides()[i]);
+      g_st[i] = static_cast<uint32_t>(g_in.strides()[i]);
     }
   }
-  if (!g_in.flags().row_contiguous) {
+  if (!x_in.flags().row_contiguous && !x_t0213 && !strided) {
+    x_mat = materialize_batched_matrix(x_in, tag, out, s);
+  }
+  if (!g_in.flags().row_contiguous && !strided) {
     g_mat = materialize_batched_matrix(g_in, tag, out, s);
   }
   const array& xv = x_mat ? *x_mat : x_in;
@@ -27846,6 +27901,16 @@ void InklingGatedMul::eval_gpu(
     params.shape[0] = checked_u32(static_cast<size_t>(x_in.shape(1)), tag, out);
     params.shape[1] = checked_u32(static_cast<size_t>(x_in.shape(2)), tag, out);
     params.shape[2] = checked_u32(static_cast<size_t>(x_in.shape(3)), tag, out);
+  } else if (strided) {
+    params.flags = 2u;
+    params.dims = checked_u32(static_cast<size_t>(out.ndim()), tag, out);
+    for (int i = 0; i < 4; ++i) {
+      params.shape[i] = i < out.ndim()
+          ? checked_u32(static_cast<size_t>(out.shape(i)), tag, out)
+          : 1u;
+      params.in_strides[i] = x_st[i];
+      params.out_strides[i] = g_st[i];
+    }
   }
 
   std::array<omarchy::ComputeBinding, 3> bindings{
@@ -28425,16 +28490,44 @@ void InklingDynShortConv::eval_gpu(
     return;
   }
   std::optional<array> st_mat, x_mat, dw_mat, sw_mat;
-  if (!st_in.flags().row_contiguous) {
+  // flags bit 1 (value 2): all four operands ride real strides. The
+  // shader reads channel and lag indexes directly, so each operand's
+  // innermost stride must be 1; the rest arrive via
+  // in_strides = {st_b, st_k, x_b, x_l} and
+  // out_strides = {dw_b, dw_l, dw_h, sw_k}. Dense operands pass their
+  // natural strides so a single strided side costs no copies.
+  bool strided = false;
+  if (inkling_strided_ok() &&
+      (!st_in.flags().row_contiguous || !x_in.flags().row_contiguous ||
+       !dw_in.flags().row_contiguous || !sw_in.flags().row_contiguous) &&
+      st_in.ndim() == 3 && st_in.shape(0) == static_cast<int>(B) &&
+      st_in.shape(1) + 1 == static_cast<int>(K) &&
+      st_in.shape(2) == static_cast<int>(C) &&
+      x_in.ndim() == 3 &&
+      ((dw_in.ndim() == 3 && dw_in.shape(2) == static_cast<int>(H * K) &&
+        dw_in.strides()[2] == 1) ||
+       (dw_in.ndim() == 4 && dw_in.shape(3) == static_cast<int>(K) &&
+        dw_in.strides()[3] == 1)) &&
+      sw_in.ndim() == 2 &&
+      sw_in.shape(1) == static_cast<int>(C) &&
+      (C <= 1 || (st_in.strides()[2] == 1 && x_in.strides()[2] == 1 &&
+                  sw_in.strides()[1] == 1)) &&
+      flat_strided_ok(st_in, std::numeric_limits<uint32_t>::max()) &&
+      flat_strided_ok(x_in, std::numeric_limits<uint32_t>::max()) &&
+      flat_strided_ok(dw_in, std::numeric_limits<uint32_t>::max()) &&
+      flat_strided_ok(sw_in, std::numeric_limits<uint32_t>::max())) {
+    strided = true;
+  }
+  if (!st_in.flags().row_contiguous && !strided) {
     st_mat = materialize_batched_matrix(st_in, tag, out, s);
   }
-  if (!x_in.flags().row_contiguous) {
+  if (!x_in.flags().row_contiguous && !strided) {
     x_mat = materialize_batched_matrix(x_in, tag, out, s);
   }
-  if (!dw_in.flags().row_contiguous) {
+  if (!dw_in.flags().row_contiguous && !strided) {
     dw_mat = materialize_batched_matrix(dw_in, tag, out, s);
   }
-  if (!sw_in.flags().row_contiguous) {
+  if (!sw_in.flags().row_contiguous && !strided) {
     sw_mat = materialize_batched_matrix(sw_in, tag, out, s);
   }
   const array& st = st_mat ? *st_mat : st_in;
@@ -28449,6 +28542,20 @@ void InklingDynShortConv::eval_gpu(
   params.matrix_k = checked_u32(K, tag, out);
   params.dims = checked_u32(L, tag, out);
   params.flags = (sw_in.dtype() == float32) ? 1u : 0u;
+  if (strided) {
+    params.flags |= 2u;
+    params.in_strides[0] = static_cast<uint32_t>(st_in.strides()[0]);
+    params.in_strides[1] = static_cast<uint32_t>(st_in.strides()[1]);
+    params.in_strides[2] = static_cast<uint32_t>(x_in.strides()[0]);
+    params.in_strides[3] = static_cast<uint32_t>(x_in.strides()[1]);
+    params.out_strides[0] = static_cast<uint32_t>(dw_in.strides()[0]);
+    params.out_strides[1] = static_cast<uint32_t>(dw_in.strides()[1]);
+    // 3-D dw packs (h,k) into one innermost-contiguous dim; its h stride
+    // is K. A 4-D dw carries its own h stride.
+    params.out_strides[2] = static_cast<uint32_t>(
+        dw_in.ndim() == 3 ? K : dw_in.strides()[2]);
+    params.out_strides[3] = static_cast<uint32_t>(sw_in.strides()[0]);
+  }
   params.alpha = inv_scale_;
   params.lhs_offset = checked_item_offset(st, st.size(), tag, out);
   params.rhs_offset = checked_item_offset(xv, xv.size(), tag, out);
