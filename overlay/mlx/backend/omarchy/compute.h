@@ -2009,6 +2009,11 @@ enum class ComputeKernel : uint16_t {
   // Wave 9H: single-dispatch zero-scratch SDPA decode (mask+sinks, k_len<=256),
   // 2-row/SG zero-shmem NVFP4 gather GEMV, and 256-lane low-reg Q4 batch 2..4.
   SdpaDecodeSingleMsBF16Hd128,
+  // SdpaDecodeSingleMsBF16Hd128 + fused InklingGatedMul out-gate epilogue
+  // (same bf16/sigmoid/bf16 elementwise arithmetic, gate at binding 6,
+  // gate element offset in rhs_size, gate head stride in output_size).
+  // Appended before Count.
+  SdpaDecodeSingleMsOutgateBF16Hd128,
   GatherQmmNvfp4W2R2S8BF16,
   QmmVecQ4Batch2W2S8BF16,
   QmmVecQ4Batch3W2S8BF16,

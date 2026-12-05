@@ -1329,6 +1329,7 @@ omarchy_shader(inkling_norm_apply_vec4_f32 shaders/inkling_norm_apply_vec4_f32.c
 omarchy_shader(inkling_qkvr_norm_sg32_bf16 shaders/inkling_qkvr_norm_sg32.comp)
 omarchy_shader(inkling_rel_logits_mask_2d_bf16 shaders/inkling_rel_logits_mask_2d.comp)
 omarchy_shader(sdpa_decode_single_ms_bf16_hd128 shaders/sdpa_decode_single_ms_bf16_hd128.comp)
+omarchy_shader(sdpa_decode_single_ms_outgate_bf16_hd128 shaders/sdpa_decode_single_ms_bf16_hd128.comp -DSDPA_OUTGATE=1)
 omarchy_shader(gather_qmm_nvfp4_w2_r2s8_bf16 shaders/gather_qmm_fp4_w2.comp -DROWS_PER_SG=2u -DSUBGROUPS=8u -DIS_NVFP4=1)
 omarchy_shader(gather_qmm_nvfp4_l8s8_bf16 shaders/gather_qmm_nvfp4_lanes.comp -DLANES_PER_ROW=8 -DSUBGROUPS=8)
 omarchy_shader(gather_qmm_nvfp4_l16s8_bf16 shaders/gather_qmm_nvfp4_lanes.comp -DLANES_PER_ROW=16 -DSUBGROUPS=8)
