@@ -2095,6 +2095,12 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count.
   FastRopeNormPairSg128BF16,
   MoeWeightedSumBF16,
+  // Single-dispatch 4-pass 8-bit LSD stable radix ArgSort for wide uint32 /
+  // int32 rows (shaders/argsort_radix.comp): skips constant byte lanes via
+  // OR/AND diff_mask and writes output directly on the last active pass.
+  // Bit-identical to ArgSortMergeU32/I32; appended before Count.
+  ArgSortRadixU32,
+  ArgSortRadixI32,
   Count,
 };
 
