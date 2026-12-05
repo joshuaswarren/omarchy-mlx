@@ -2100,12 +2100,21 @@ enum class ComputeKernel : uint16_t {
   // prefill shapes (shaders/fast_add_rms_norm_bf16_vec4.comp, 256 threads,
   // single-pass register cache up to row_length == 8192).
   FastAddRmsNormBF16Vec4,
+  // Same head-width-128 split-K pass 1 for the remaining integer GQA
+  // ratios (3, 5, 6 and 7 query heads per key-value head;
+  // sdpa_decode_split_p1.comp -DSPLIT_R=N). No value-phase variant:
+  // groups outside {1,2,4,8} ride the plain pass 1. Appended before Count.
+  SdpaDecodeSplitP1R3BF16Hd128,
+  SdpaDecodeSplitP1R5BF16Hd128,
+  SdpaDecodeSplitP1R6BF16Hd128,
+  SdpaDecodeSplitP1R7BF16Hd128,
   // Single-dispatch 4-pass 8-bit LSD stable radix ArgSort for wide uint32 /
   // int32 rows (shaders/argsort_radix.comp): skips constant byte lanes via
   // OR/AND diff_mask and writes output directly on the last active pass.
   // Bit-identical to ArgSortMergeU32/I32; appended before Count.
   ArgSortRadixU32,
   ArgSortRadixI32,
+  GegluBF16,
   // Zero-barrier 128-thread (4x subgroup-32, 4 rows/WG) bf16 RMSNorm + scale
   // and RMSNorm + SwiGLU gate for row_length == 128 (0-ULP bit-identical to
   // FastNormGatedBF16 / FastNormGatedOnlyBF16). Appended before Count.
