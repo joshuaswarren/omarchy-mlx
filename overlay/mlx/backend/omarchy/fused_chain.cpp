@@ -2051,6 +2051,9 @@ FoldPlanKey compute_fold_plan_key_impl(
       const auto& sp = static_cast<const fast::InklingSwigluInterleaved&>(p);
       h.mix_float(sp.gate_cap());
       h.mix_float(sp.up_cap());
+    } else if (*ti == typeid(fast::InklingMessageGatePreDown)) {
+      h.mix_float(
+          static_cast<const fast::InklingMessageGatePreDown&>(p).eps());
     } else if (*ti == typeid(fast::RMSNorm)) {
       h.mix_float(static_cast<const fast::RMSNorm&>(p).state().second);
     } else if (*ti == typeid(fast::RoPE)) {
@@ -2234,6 +2237,7 @@ struct SdpaOutgateTmpl {
 struct InklingMgBatchTmpl {
   std::array<uint32_t, 3> pre_idx;
   std::array<uint32_t, 3> post_idx;
+  float eps{0.f};
 };
 
 struct SdpaOnlineRopeTmpl {
@@ -2863,6 +2867,7 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
       tmpl.inkling_mg_batch_folds[fi].pre_idx[ch] = *p_idx;
       tmpl.inkling_mg_batch_folds[fi].post_idx[ch] = *o_idx;
     }
+    tmpl.inkling_mg_batch_folds[fi].eps = f.plan.eps;
   }
 
   // 7. Add -> RMSNorm pairs.
@@ -3734,10 +3739,22 @@ bool instantiate_fold_plan(
       mg_plan.pre_prim[ch] = pre.primitive_ptr();
       mg_plan.post_prim[ch] = post.primitive_ptr();
     }
-    mg_plan.eps =
-        static_cast<const fast::InklingMessageGatePreDown&>(
-            tape[ft.pre_idx[0]].primitive())
-            .eps();
+    // Each channel carries its own eps; the plan applies one value to
+    // all three, so a cached template is only valid when every
+    // channel agrees with the serialized value.
+    bool eps_ok = true;
+    for (int ch = 0; ch < 3 && eps_ok; ++ch) {
+      eps_ok =
+          is_op(&tape[ft.pre_idx[ch]],
+                typeid(fast::InklingMessageGatePreDown)) &&
+          static_cast<const fast::InklingMessageGatePreDown&>(
+              tape[ft.pre_idx[ch]].primitive())
+                  .eps() == ft.eps;
+    }
+    if (!eps_ok) {
+      continue;
+    }
+    mg_plan.eps = ft.eps;
     state.inkling_mg_batch_folds.push_back(InklingMgBatchFold{
         std::move(mg_plan), InklingMgBatchFold::State::pending});
     for (int ch = 0; ch < 3; ++ch) {
@@ -6782,7 +6799,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           pre0.inputs()[2].ndim() != 2 ||
           pre0.inputs()[2].shape(0) != 64 ||
           pre0.inputs()[2].shape(1) != 2 * mg_D ||
-          pre0.size() != 64) {
+          pre0.size() != 64 || !h0.flags().row_contiguous ||
+          !pre0.inputs()[1].flags().row_contiguous ||
+          !pre0.inputs()[2].flags().row_contiguous) {
         continue;
       }
       const float mg_eps =
@@ -6810,6 +6829,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             cand.inputs()[1].shape() == cand.inputs()[0].shape() &&
             cand.inputs()[2].dtype() == bfloat16 &&
             cand.inputs()[2].shape() == pre0.inputs()[2].shape() &&
+            cand.inputs()[0].flags().row_contiguous &&
+            cand.inputs()[1].flags().row_contiguous &&
+            cand.inputs()[2].flags().row_contiguous &&
             static_cast<const fast::InklingMessageGatePreDown&>(
                 cand.primitive())
                     .eps() == mg_eps) {
@@ -6839,6 +6861,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             post->inputs()[1].shape(1) != 64 ||
             post->inputs()[2].dtype() != float32 ||
             post->inputs()[2].shape() != post->inputs()[1].shape() ||
+            !post->inputs()[1].flags().row_contiguous ||
+            !post->inputs()[2].flags().row_contiguous ||
             post->inputs()[3].id() != pres[ch]->inputs()[0].id() ||
             post->inputs()[4].id() != pres[ch]->inputs()[1].id() ||
             post->primitive().stream() != pre0.primitive().stream()) {
@@ -11539,6 +11563,13 @@ bool dispatch_inkling_mg_batch(
     const array& wm = fold.plan.post_in[ch][2];
     if (!settle(h) || !settle(msg) || !settle(w) || !settle(wf) ||
         !settle(wm)) {
+      return false;
+    }
+    // The x3 kernels index each bound range densely; a strided view
+    // that merely lands on an aligned offset would read garbage.
+    if (!h.flags().row_contiguous || !msg.flags().row_contiguous ||
+        !w.flags().row_contiguous || !wf.flags().row_contiguous ||
+        !wm.flags().row_contiguous) {
       return false;
     }
     auto ho = u32(h);

@@ -5620,3 +5620,159 @@ TEST_CASE("eager message gate pair stays unbatched") {
   sync_stream(stream);
   CHECK_EQ(counters().vk_compute_dispatches.load() - before, 4);
 }
+
+TEST_CASE("eager message gate channel batch declines on per-channel eps") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int D = 128;
+  const int R = 64;
+  const float eps[3] = {1e-6f, 1e-5f, 1e-6f};
+  std::vector<array> h, w, wf, wm;
+  for (int i = 0; i < 3; ++i) {
+    h.push_back(add(
+        random::normal(Shape{1, 1, D}, float32, std::nullopt, stream),
+        full(Shape{1, 1, 1}, 1.0f, float32, stream),
+        stream));
+    w.push_back(astype(
+        random::normal(Shape{R, 2 * D}, float32, std::nullopt, stream),
+        bfloat16, stream));
+    wf.push_back(random::normal(Shape{D, R}, float32, std::nullopt, stream));
+    wm.push_back(random::normal(Shape{D, R}, float32, std::nullopt, stream));
+  }
+  array messages = reshape(
+      add(random::normal(Shape{3 * D}, float32, std::nullopt, stream),
+          full(Shape{1}, 1.0f, float32, stream),
+          stream),
+      Shape{1, 3, D},
+      stream);
+  for (int i = 0; i < 3; ++i) {
+    w[i].eval();
+    wf[i].eval();
+    wm[i].eval();
+  }
+  sync_stream(stream);
+
+  auto forward = [&] {
+    std::vector<array> outs;
+    for (int i = 0; i < 3; ++i) {
+      array msg = slice(
+          messages, Shape{0, i, 0}, Shape{1, i + 1, D}, stream);
+      array st = fast::inkling_message_gate_pre_down(
+          h[i], msg, w[i], eps[i], stream);
+      outs.push_back(fast::inkling_message_gate_post(
+          st, wf[i], wm[i], h[i], msg, stream));
+    }
+    return outs;
+  };
+
+  setenv("MLX_OMARCHY_INKLING_MG_BATCH", "0", 1);
+  omarchy::clear_fold_plan_cache();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1], baseline[2]});
+  sync_stream(stream);
+  const uint64_t solo = counters().vk_compute_dispatches.load() - before;
+
+  setenv("MLX_OMARCHY_INKLING_MG_BATCH", "1", 1);
+  omarchy::clear_fold_plan_cache();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1], candidate[2]});
+  sync_stream(stream);
+  const uint64_t folded =
+      counters().vk_compute_dispatches.load() - before;
+  // Channel 1 carries a different eps, so the triple must stay solo
+  // (the x3 pair would dispatch exactly twice).
+  CHECK_GT(folded, 2);
+  for (size_t i = 0; i < 3; ++i) {
+    INFO("channel ", i);
+    expect_bit_exact(baseline[i], candidate[i], stream);
+  }
+  unsetenv("MLX_OMARCHY_INKLING_MG_BATCH");
+}
+
+TEST_CASE("eager message gate channel batch declines non-contiguous input") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int D = 128;
+  const int R = 64;
+  std::vector<array> h, w, wf, wm;
+  for (int i = 0; i < 3; ++i) {
+    h.push_back(add(
+        random::normal(Shape{1, 1, D}, float32, std::nullopt, stream),
+        full(Shape{1, 1, 1}, 1.0f, float32, stream),
+        stream));
+    w.push_back(astype(
+        random::normal(Shape{R, 2 * D}, float32, std::nullopt, stream),
+        bfloat16, stream));
+    wf.push_back(random::normal(Shape{D, R}, float32, std::nullopt, stream));
+    wm.push_back(random::normal(Shape{D, R}, float32, std::nullopt, stream));
+  }
+  // Channel 1 reads a transposed down-weight view: the base is
+  // realized first so the transpose stays a strided {1,D} view.
+  array w1_dense = astype(
+      random::normal(Shape{2 * D, R}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  w1_dense.eval();
+  w[1] = transpose(w1_dense, {1, 0}, stream);
+  array messages = reshape(
+      add(random::normal(Shape{3 * D}, float32, std::nullopt, stream),
+          full(Shape{1}, 1.0f, float32, stream),
+          stream),
+      Shape{1, 3, D},
+      stream);
+  for (int i = 0; i < 3; ++i) {
+    w[i].eval();
+    wf[i].eval();
+    wm[i].eval();
+  }
+  sync_stream(stream);
+  CHECK(!w[1].flags().row_contiguous);
+
+  auto forward = [&] {
+    std::vector<array> outs;
+    for (int i = 0; i < 3; ++i) {
+      array msg = slice(
+          messages, Shape{0, i, 0}, Shape{1, i + 1, D}, stream);
+      array st = fast::inkling_message_gate_pre_down(
+          h[i], msg, w[i], 1e-6f, stream);
+      outs.push_back(fast::inkling_message_gate_post(
+          st, wf[i], wm[i], h[i], msg, stream));
+    }
+    return outs;
+  };
+
+  setenv("MLX_OMARCHY_INKLING_MG_BATCH", "0", 1);
+  omarchy::clear_fold_plan_cache();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1], baseline[2]});
+  sync_stream(stream);
+  const uint64_t solo = counters().vk_compute_dispatches.load() - before;
+
+  setenv("MLX_OMARCHY_INKLING_MG_BATCH", "1", 1);
+  omarchy::clear_fold_plan_cache();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1], candidate[2]});
+  sync_stream(stream);
+  const uint64_t folded =
+      counters().vk_compute_dispatches.load() - before;
+  // The x3 kernels index bound ranges densely, so the batch must
+  // decline and replay all three pairs solo (the x3 pair would
+  // dispatch exactly twice).
+  CHECK_GT(folded, 2);
+  for (size_t i = 0; i < 3; ++i) {
+    INFO("channel ", i);
+    expect_bit_exact(baseline[i], candidate[i], stream);
+  }
+  unsetenv("MLX_OMARCHY_INKLING_MG_BATCH");
+}
