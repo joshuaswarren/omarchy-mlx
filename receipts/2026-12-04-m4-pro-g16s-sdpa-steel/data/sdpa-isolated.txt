@@ -1,0 +1,16 @@
+=== isolated STEEL=0 (Heads2Rs) ===
+L=512 max_err=7.777e-03 mean_err=1.461e-04 ms=0.71 TF=3.01
+L=1023 max_err=7.768e-03 mean_err=1.066e-04 ms=2.17 TF=3.95
+L=2047 max_err=7.638e-03 mean_err=7.766e-05 ms=7.94 TF=4.32
+L=2048 max_err=7.770e-03 mean_err=7.651e-05 ms=7.69 TF=4.47
+L=4095 max_err=7.810e-03 mean_err=5.540e-05 ms=30.49 TF=4.51
+L=4096 max_err=7.494e-03 mean_err=5.548e-05 ms=30.15 TF=4.56
+L=8192 max_err=- mean_err=- ms=124.83 TF=4.40
+=== isolated STEEL=1 (Steel) ===
+L=512 max_err=8.923e-03 mean_err=2.062e-04 ms=0.54 TF=4.00
+L=1023 max_err=9.083e-03 mean_err=1.535e-04 ms=1.66 TF=5.18
+L=2047 max_err=8.311e-03 mean_err=1.137e-04 ms=6.01 TF=5.71
+L=2048 max_err=7.770e-03 mean_err=1.129e-04 ms=6.03 TF=5.70
+L=4095 max_err=7.810e-03 mean_err=8.286e-05 ms=23.01 TF=5.97
+L=4096 max_err=7.494e-03 mean_err=8.292e-05 ms=22.96 TF=5.99
+L=8192 max_err=- mean_err=- ms=90.41 TF=6.08
