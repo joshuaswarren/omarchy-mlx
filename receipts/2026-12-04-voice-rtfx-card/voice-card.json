@@ -1,0 +1,16 @@
+{
+  "row": "R102",
+  "voice": "af_heart",
+  "phrase": "The quick brown fox jumps over the lazy dog.",
+  "reps": 2,
+  "synth_ms_best": 11504.7,
+  "synth_ms_all": [
+    11504.7,
+    11692.5
+  ],
+  "audio_s": 3.475,
+  "RTFx": 0.3,
+  "sample_rate": 24000,
+  "wav": "/tmp/voice-rtfx-card/voice-card.wav",
+  "assets": "/home/joshuawarren/.local/share/mlx-omarchy/voice/kokoro-82m-bf16"
+}
