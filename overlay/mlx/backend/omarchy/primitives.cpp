@@ -17674,9 +17674,9 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
     omarchy::unsupported("Scan rank", out);
   }
 
-  bool suffix_float_sum = reduce_type == Scan::Sum && !reverse &&
-      scan_float && input.flags().row_contiguous &&
-      axis == input.ndim() - 1;
+  bool suffix_float_sum = reduce_type == Scan::Sum && scan_float &&
+      input.flags().row_contiguous && axis == input.ndim() - 1 &&
+      (!reverse || input.shape(-1) >= 1024);
   if (suffix_float_sum) {
     size_t row_length = input.shape(-1);
     size_t rows = row_length == 0 ? 0 : input.size() / row_length;
@@ -17701,6 +17701,7 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
     params.output_size = output_size;
     params.lhs_offset = checked_item_offset(input, input.size(), "Scan", out);
     params.output_offset = checked_item_offset(out, out.size(), "Scan", out);
+    params.flags = reverse ? 1u : 0u;
     std::array<omarchy::ComputeBinding, 3> bindings{
         binding(input), binding(input), binding(out)};
     // Long rows get the workgroup-per-row variant: the serial kernel walks
@@ -17709,7 +17710,11 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
     // 256 lane-owned tiles and crosses them with a shared prefix pass. The
     // group count stays the row count; the wider local size lives in the
     // shader. Below the threshold the serial path keeps its exact summation
-    // order and wins when many short rows already fill the GPU.
+    // order and wins when many short rows already fill the GPU. The rows
+    // kernel also takes reverse scans (flags bit 0): its cross-tile pass
+    // builds suffix sums and each lane walks its tile high to low. Short
+    // reverse rows keep the general stride-walking path, since the serial
+    // suffix kernel has no reverse mode.
     auto kernel = row_length >= 1024
         ? select_float_kernel(
               out.dtype(),
