@@ -1,0 +1,7 @@
+RESULT n1 N=1 wall=1.2s total_gen=64 aggregate_tok_s=53.14
+RESULT n1 per-stream tok/s: [63.73]
+RESULT n1 mean per-stream: 63.73
+RESULT n8 N=8 wall=3.6s total_gen=512 aggregate_tok_s=142.41
+RESULT n8 per-stream tok/s: [26.88, 26.85, 26.82, 26.92, 31.28, 26.79, 26.78, 31.3]
+RESULT n8 mean per-stream: 27.95
+R97-DONE
