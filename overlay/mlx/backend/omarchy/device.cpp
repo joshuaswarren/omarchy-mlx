@@ -2016,6 +2016,14 @@ Device::Device(uint32_t physical_device_index) {
       std::min(
           caps_.max_per_stage_descriptor_storage_buffers,
           caps_.max_descriptor_set_storage_buffers));
+  // MLX_OMARCHY_BINDING_LIMIT shrinks the budget further (clamp-only) so
+  // route tests can exercise small-budget fallbacks on any hardware.
+  if (const char* bl = std::getenv("MLX_OMARCHY_BINDING_LIMIT")) {
+    const long v = std::strtol(bl, nullptr, 10);
+    if (v > 0) {
+      binding_limit = std::min(binding_limit, static_cast<uint32_t>(v));
+    }
+  }
   compute_ = std::make_unique<ComputeRuntime>(
       device_,
       binding_limit,

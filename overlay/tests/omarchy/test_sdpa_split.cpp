@@ -1784,7 +1784,7 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
       CHECK(max_diff(fused[1], ref[1]) < 1e-2);
       CHECK(max_diff(fused[2], ref[2]) == 0.0);
       if (fused_ready && dev.compute().binding_limit() >= 7u) {
-        CHECK(dc == (convres_split ? 2u : 1u));
+        { const uint64_t want = (convres_split && dev.compute().binding_limit() < 9u) ? 2u : 1u; CHECK(dc == want); }
       }
     }
     if (convres_split && dev.compute().binding_limit() >= 7u) {
@@ -1821,7 +1821,7 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
     CHECK(max_diff(fused[1], ref[1]) == 0.0);
     CHECK(max_diff(fused[2], ref[2]) < 2e-2);
     if (fused_ready && dev.compute().binding_limit() >= 7u) {
-      CHECK(dc == (convres_split ? 2u : 1u));
+      { const uint64_t want = (convres_split && dev.compute().binding_limit() < 9u) ? 2u : 1u; CHECK(dc == want); }
     }
     if (convres_split && dev.compute().binding_limit() >= 7u) {
       setenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT", "0", 1);
@@ -1896,6 +1896,259 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
 
     CHECK(max_diff(fused, ref) < 8e-2);
     if (fused_ready) CHECK(dc == 1u);
+  }
+}
+
+TEST_CASE("omarchy inkling fused convres/router route contract") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  auto& dev = omarchy::device(stream.device.index);
+  const auto& caps = dev.capabilities();
+  const uint32_t blimit = dev.compute().binding_limit();
+  auto last_kernel = []() {
+    return omarchy::trace::counters().last_dispatched_kernel.load();
+  };
+  uint64_t seed = 999331u;
+  auto next_val = [&](float amp) {
+    seed = seed * 1664525u + 1013904223u;
+    return (static_cast<float>((seed >> 8) & 0xFFFFu) / 32767.5f - 1.0f) *
+        amp;
+  };
+  auto make_arr = [&](const Shape& shape, Dtype dt, float amp = 1.2f) {
+    size_t n = 1;
+    for (auto d : shape) {
+      n *= static_cast<size_t>(d);
+    }
+    std::vector<float> buf(n);
+    for (float& v : buf) {
+      v = next_val(amp);
+    }
+    array a(buf.data(), shape, float32);
+    if (dt != float32) {
+      a = astype(a, dt, stream);
+    }
+    a.eval();
+    return a;
+  };
+  const bool sg32_256 =
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+          0u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      caps.max_compute_shared_memory_size >= 64u;
+  const bool sg32_64 =
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 64u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+          0u &&
+      caps.max_compute_work_group_invocations >= 64u &&
+      caps.max_compute_work_group_size[0] >= 64u;
+  const char* cs_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+  const bool convres_split = sg32_256 && blimit >= 8u &&
+      !(cs_env != nullptr && std::strcmp(cs_env, "0") == 0);
+  const int64_t kNormApplyVec4 = static_cast<int64_t>(
+      omarchy::ComputeKernel::InklingNormApplyVec4F32);
+  const int64_t kNormApply =
+      static_cast<int64_t>(omarchy::ComputeKernel::InklingNormApplyF32);
+
+  // Post-attn conv+norm fused-apply: one 9-binding SplitApply dispatch
+  // vs split body + NormApply (>= 8), monolithic under 7, primitive
+  // fallback below that.
+  if (blimit >= 7u && sg32_256) {
+    const int B = 1, C = 2304, K = 4;
+    const float inv_scale = 1.0f / std::sqrt(static_cast<float>(K + 1));
+    array st = make_arr({B, K - 1, C}, bfloat16);
+    array x = make_arr({B, 1, C}, bfloat16);
+    array w = make_arr({C, K, 1}, bfloat16, 0.5f);
+    array br = make_arr({B, 1, C}, bfloat16);
+    auto run = [&]() {
+      const uint64_t d0 = dispatches();
+      auto out = fast::inkling_post_attn_conv_norm(
+          st, x, w, br, inv_scale, 1e-6f, true, stream);
+      eval(out);
+      omarchy::get_command_encoder(stream).synchronize();
+      return std::pair<uint64_t, int64_t>{
+          dispatches() - d0, last_kernel()};
+    };
+
+    const auto [dc_def, last_def] = run();
+    if (convres_split && blimit >= 9u) {
+      CHECK(dc_def == 1u);
+      CHECK(
+          last_def ==
+          static_cast<int64_t>(
+              omarchy::ComputeKernel::
+                  InklingPostAttnConvNormSplitApplySg32BF16));
+    } else if (convres_split) {
+      CHECK(dc_def == 2u);
+      CHECK((last_def == kNormApplyVec4 || last_def == kNormApply));
+    }
+
+    setenv("MLX_OMARCHY_INKLING_CONVRES_FUSED", "0", 1);
+    const auto [dc_veto, last_veto] = run();
+    unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
+    if (convres_split) {
+      CHECK(dc_veto == 2u);
+      CHECK((last_veto == kNormApplyVec4 || last_veto == kNormApply));
+    } else {
+      CHECK(dc_veto == dc_def);
+      CHECK(last_veto == last_def);
+    }
+  }
+
+  // Post-mlp conv+residual fused-apply: same route shape.
+  if (blimit >= 7u && sg32_256) {
+    const int B = 1, C = 2304, K = 4;
+    const float inv_scale = 1.0f / std::sqrt(static_cast<float>(K + 1));
+    array st = make_arr({B, K - 1, C}, bfloat16);
+    array x = make_arr({B, 1, C}, bfloat16);
+    array w = make_arr({C, K, 1}, bfloat16, 0.5f);
+    array res = make_arr({B, 1, C}, float32);
+    auto run = [&]() {
+      const uint64_t d0 = dispatches();
+      auto out = fast::inkling_post_mlp_conv_res(
+          st, x, w, res, inv_scale, 1e-6f, stream);
+      eval(out);
+      omarchy::get_command_encoder(stream).synchronize();
+      return std::pair<uint64_t, int64_t>{
+          dispatches() - d0, last_kernel()};
+    };
+
+    const auto [dc_def, last_def] = run();
+    if (convres_split && blimit >= 9u) {
+      CHECK(dc_def == 1u);
+      CHECK(
+          last_def ==
+          static_cast<int64_t>(
+              omarchy::ComputeKernel::
+                  InklingPostMlpConvResSplitApplySg32BF16));
+    } else if (convres_split) {
+      CHECK(dc_def == 2u);
+      CHECK((last_def == kNormApplyVec4 || last_def == kNormApply));
+    }
+
+    setenv("MLX_OMARCHY_INKLING_CONVRES_FUSED", "0", 1);
+    const auto [dc_veto, last_veto] = run();
+    unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
+    if (convres_split) {
+      CHECK(dc_veto == 2u);
+      CHECK((last_veto == kNormApplyVec4 || last_veto == kNormApply));
+    } else {
+      CHECK(dc_veto == dc_def);
+      CHECK(last_veto == last_def);
+    }
+  }
+
+  // Fused router topk: 7 bindings -> scores+topk under 6 or vetoed.
+  if (sg32_64 && blimit >= 5u) {
+    array x = make_arr({1, 1, 2304}, bfloat16, 0.35f);
+    array w = make_arr({128, 2304}, float32, 0.1f);
+    array b = make_arr({128}, float32, 0.25f);
+    auto run = [&]() {
+      const uint64_t d0 = dispatches();
+      auto out = fast::inkling_moe_router(x, w, b, 8, 8.0f, 1e-20f, stream);
+      eval(out);
+      omarchy::get_command_encoder(stream).synchronize();
+      return std::pair<uint64_t, int64_t>{
+          dispatches() - d0, last_kernel()};
+    };
+    const auto [dc_def, last_def] = run();
+    if (blimit >= 7u) {
+      CHECK(dc_def == 1u);
+      CHECK(
+          last_def ==
+          static_cast<int64_t>(
+              omarchy::ComputeKernel::InklingMoeRouterFusedVec4Sg32F32));
+    } else {
+      CHECK(dc_def == 2u);
+      CHECK(
+          (last_def ==
+               static_cast<int64_t>(
+                   omarchy::ComputeKernel::InklingMoeRouterTopKSg32F32) ||
+           last_def ==
+               static_cast<int64_t>(
+                   omarchy::ComputeKernel::InklingMoeRouterTopKF32)));
+    }
+
+    setenv("MLX_OMARCHY_INKLING_ROUTER_FUSED", "0", 1);
+    const auto [dc_veto, last_veto] = run();
+    unsetenv("MLX_OMARCHY_INKLING_ROUTER_FUSED");
+    CHECK(dc_veto == 2u);
+    CHECK(
+        (last_veto ==
+             static_cast<int64_t>(
+                 omarchy::ComputeKernel::InklingMoeRouterTopKSg32F32) ||
+         last_veto ==
+             static_cast<int64_t>(
+                 omarchy::ComputeKernel::InklingMoeRouterTopKF32)));
+  }
+
+  // GatherQmmNvfp4 -> InklingSwigluInterleaved fused-chain fold: 7
+  // bindings -> unfused gather + swiglu under 6 or vetoed.
+  if (sg32_64 && blimit >= 6u && caps.storage_buffer_16bit_access &&
+      caps.shader_int16 &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) !=
+          0u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u) {
+    constexpr int kK = 64, kN = 64, kI = 4, kE = 4;
+    array x = make_arr({1, 1, kK}, bfloat16, 0.35f);
+    array w = make_arr({kE, kN, kK / 8}, uint32, 0.02f);
+    std::vector<uint8_t> scv(kE * kN * (kK / 16), 60u);
+    array sc(scv.data(), {kE, kN, kK / 16}, uint8);
+    sc.eval();
+    std::vector<float> gsv(kE, 1.0f);
+    array gs(gsv.data(), {kE}, float32);
+    gs.eval();
+    std::vector<uint32_t> idx(kI);
+    for (int i = 0; i < kI; ++i) {
+      idx[i] = static_cast<uint32_t>(i % kE);
+    }
+    array lhs(idx.data(), {kI}, uint32);
+    array rhs(idx.data(), {kI}, uint32);
+    lhs.eval();
+    rhs.eval();
+    auto run = [&]() {
+      const uint64_t d0 = dispatches();
+      array gu = gather_qmm(
+          x, w, sc, std::nullopt, lhs, rhs, true, 16, 4, "nvfp4", gs,
+          false, stream);
+      array out =
+          fast::inkling_swiglu_interleaved(gu, 4.0f, 25.0f, stream);
+      eval(out);
+      omarchy::get_command_encoder(stream).synchronize();
+      return std::pair<uint64_t, int64_t>{
+          dispatches() - d0, last_kernel()};
+    };
+    const int64_t fused_kid = static_cast<int64_t>(
+        (caps.device_name.find("G17C") != std::string::npos ||
+         caps.device_name.find("G13C") != std::string::npos)
+            ? omarchy::ComputeKernel::GatherQmmNvfp4L8S8SwigluBF16
+            : omarchy::ComputeKernel::GatherQmmNvfp4L16S8SwigluBF16);
+    const auto [dc_def, last_def] = run();
+    if (blimit >= 7u) {
+      CHECK(dc_def == 1u);
+      CHECK(last_def == fused_kid);
+    } else {
+      CHECK(dc_def == 2u);
+      CHECK(
+          last_def ==
+          static_cast<int64_t>(
+              omarchy::ComputeKernel::InklingSwigluInterleavedBF16));
+    }
+
+    setenv("MLX_OMARCHY_INKLING_SWIGLU_FOLD", "0", 1);
+    const auto [dc_veto, last_veto] = run();
+    unsetenv("MLX_OMARCHY_INKLING_SWIGLU_FOLD");
+    CHECK(dc_veto == 2u);
+    CHECK(
+        last_veto ==
+        static_cast<int64_t>(
+            omarchy::ComputeKernel::InklingSwigluInterleavedBF16));
   }
 }
 
@@ -2222,7 +2475,7 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
       CHECK(max_diff(pa_f[0], pa_ref[0]) < 2e-2);
       CHECK(max_diff(pa_f[1], pa_ref[1]) < 2e-2);
       CHECK(max_diff(pa_f[2], pa_ref[2]) == 0.0);
-      if (fused_ready) CHECK(dc_pa == (convres_split ? 2u : 1u));
+      if (fused_ready) { const uint64_t want = (convres_split && dev.compute().binding_limit() < 9u) ? 2u : 1u; CHECK(dc_pa == want); }
     }
 
     // post_mlp_conv_res L=4
@@ -2239,7 +2492,7 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
     CHECK(max_diff(pm_f[0], pm_ref[0]) < 3e-2);
     CHECK(max_diff(pm_f[1], pm_ref[1]) == 0.0);
     CHECK(max_diff(pm_f[2], pm_ref[2]) < 3e-2);
-    if (fused_ready) CHECK(dc_pm == (convres_split ? 2u : 1u));
+    if (fused_ready) { const uint64_t want = (convres_split && dev.compute().binding_limit() < 9u) ? 2u : 1u; CHECK(dc_pm == want); }
   }
 
   // 5. depth_attention_norm (Q=1 shared & Q=3 per-query, bf16 & f32 weight)
@@ -2713,7 +2966,7 @@ TEST_CASE("omarchy inkling ops: strided operands ride in_strides, no materialize
         CHECK(max_diff(got[j], ref[j]) == 0.0);
       }
       if (fused_ready) {
-        CHECK(dc == (convres_split ? 2u : 1u));
+        { const uint64_t want = (convres_split && dev.compute().binding_limit() < 9u) ? 2u : 1u; CHECK(dc == want); }
       }
     }
 
@@ -2730,7 +2983,7 @@ TEST_CASE("omarchy inkling ops: strided operands ride in_strides, no materialize
       CHECK(max_diff(got[j], ref[j]) == 0.0);
     }
     if (fused_ready) {
-      CHECK(dc == (convres_split ? 2u : 1u));
+      { const uint64_t want = (convres_split && dev.compute().binding_limit() < 9u) ? 2u : 1u; CHECK(dc == want); }
     }
   }
 
@@ -3439,6 +3692,6 @@ TEST_CASE("omarchy Inkling decode glue batched loads match unfused reference acr
     CHECK(max_diff(fused[0], ref[0]) < 2e-2);
     CHECK(max_diff(fused[1], ref[1]) == 0.0);
     CHECK(max_diff(fused[2], ref[2]) < 2e-2);
-    if (fused_ready) CHECK(dc == (convres_split ? 2u : 1u));
+    if (fused_ready) { const uint64_t want = (convres_split && dev.compute().binding_limit() < 9u) ? 2u : 1u; CHECK(dc == want); }
   }
 }

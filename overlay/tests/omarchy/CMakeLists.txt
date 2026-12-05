@@ -849,6 +849,20 @@ target_link_options(omarchy_sdpa_split_tests
 add_test(NAME omarchy_sdpa_split_tests
          COMMAND omarchy_sdpa_split_tests)
 
+# Binding-budget route fallback: MLX_OMARCHY_BINDING_LIMIT clamps the live
+# budget at device init so the fused convres apply (9 bindings) and the
+# fused router topk (7 bindings) must take their unfused routes. Each
+# entry runs only the route-contract case against a shrunken budget.
+foreach(_blimit 8 6)
+  add_test(NAME omarchy_sdpa_split_tests/route-contract-b${_blimit}
+           COMMAND omarchy_sdpa_split_tests
+                   --test-case="omarchy inkling fused convres/router route contract")
+  set_tests_properties(omarchy_sdpa_split_tests/route-contract-b${_blimit}
+                       PROPERTIES
+                       ENVIRONMENT "MLX_OMARCHY_BINDING_LIMIT=${_blimit}"
+                       TIMEOUT 600)
+endforeach()
+
 # RoPE position-index edge cases (0, 1, max_ctx): the fused and the composed
 # rope_rms_norm/rope chains must agree bit-for-bit and match the host-double
 # reference at every position boundary.
