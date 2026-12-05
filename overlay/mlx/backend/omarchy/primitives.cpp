@@ -17163,6 +17163,71 @@ bool dispatch_add_norm_pair(
 // the two FastRmsNormBF16 dispatches it replaces (see the shader).
 // Contract mirrors the plan-time guards; any refusal leaves both
 // arrays unallocated so their ordinary primitives run unchanged.
+bool dispatch_norm_gated_bf16(
+    const array& x,
+    const array& w,
+    const array& gate,
+    array& out,
+    float eps,
+    bool sigmoid_only,
+    const Stream& stream) {
+  if (x.data_shared_ptr() == nullptr || w.data_shared_ptr() == nullptr ||
+      gate.data_shared_ptr() == nullptr || x.dtype() != bfloat16 ||
+      w.dtype() != bfloat16 || gate.dtype() != bfloat16 ||
+      out.dtype() != bfloat16 || !x.flags().row_contiguous ||
+      !w.flags().row_contiguous || !gate.flags().row_contiguous ||
+      x.ndim() == 0 || x.shape() != gate.shape() || x.shape() != out.shape() ||
+      (x.offset() % 2u) != 0u || (w.offset() % 2u) != 0u ||
+      (gate.offset() % 2u) != 0u) {
+    return false;
+  }
+  const size_t row_length = static_cast<size_t>(x.shape(-1));
+  if (row_length == 0 || (w.size() != 1 && w.size() != row_length) ||
+      out.size() % row_length != 0) {
+    return false;
+  }
+  const size_t rows = out.size() / row_length;
+  const uint64_t max32 = std::numeric_limits<uint32_t>::max();
+  if (rows == 0 || row_length > max32 || rows > max32 ||
+      (x.offset() / 2u + x.size()) > max32 ||
+      (w.offset() / 2u + w.size()) > max32 ||
+      (gate.offset() / 2u + gate.size()) > max32 ||
+      out.size() > max32) {
+    return false;
+  }
+  auto& encoder = get_command_encoder(stream);
+  const auto& caps = encoder.device().capabilities();
+  if (!caps.storage_buffer_16bit_access || !caps.shader_int16) {
+    return false;
+  }
+  out.set_data(allocate_omarchy(out.nbytes()));
+  encoder.add_temporary(x);
+  encoder.add_temporary(w);
+  encoder.add_temporary(gate);
+  ComputeParams params{};
+  params.count = static_cast<uint32_t>(out.size());
+  params.operation = 0u;
+  params.lhs_size = static_cast<uint32_t>(w.size());
+  params.reduce_size = static_cast<uint32_t>(row_length);
+  params.output_size = static_cast<uint32_t>(rows);
+  params.lhs_offset = static_cast<uint32_t>(x.offset() / 2u);
+  params.rhs_offset = static_cast<uint32_t>(w.offset() / 2u);
+  params.output_offset = static_cast<uint32_t>(out.offset() / 2u);
+  params.aux_offset = static_cast<uint32_t>(gate.offset() / 2u);
+  params.flags = sigmoid_only ? 1u : 0u;
+  params.alpha = eps;
+  std::array<ComputeBinding, 4> bindings{
+      binding(x), binding(w), binding(gate), binding(out)};
+  const bool apple_norm = apple_norm_enabled(encoder.device(), row_length, rows);
+  encoder.dispatch_compute(
+      apple_norm ? ComputeKernel::FastNormGatedOnlyAppleBF16
+                 : ComputeKernel::FastNormGatedOnlyBF16,
+      bindings,
+      params,
+      std::min(params.output_size, kMaxComputeGroupCountX));
+  return true;
+}
+
 bool dispatch_norm_norm_pair(
     std::array<array, 2>& nodes,
     const Stream& stream) {
