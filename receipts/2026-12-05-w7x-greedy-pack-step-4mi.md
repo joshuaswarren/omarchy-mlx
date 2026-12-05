@@ -1,4 +1,4 @@
-# w7X: greedy high-bits repack — correct the bound to 4M packed words
+# Greedy high-bits repack — correct the bound to 4M packed words
 
 Amend to `2026-12-05-w7x-greedy-pack-step.md` (merged `65bed9493e`): that
 receipt's step formula `max(4096, 8Mi // cols)` overshoots. Post-merge
@@ -9,7 +9,7 @@ This change ships `max(4096, 4 * 1024 * 1024 // emb.weight.shape[1])`
 
 ## Why the first receipt measured wrong
 
-The original A/B ran interleaved under w9C's thermal soak. Under that
+The original A/B ran interleaved under a foreign thermal soak. Under that
 contention each per-chunk `mx.eval` drain stalls behind foreign GPU work, so
 fewer drains (bigger chunks) win — 32768 beat 16384. Uncontended the picture
 inverts: per-chunk drains pipeline host-emit against GPU-exec, and the larger
@@ -18,7 +18,7 @@ of first prefill. The 8Mi bound optimized for the artificial regime.
 
 ## Environment
 
-- Host: jwm2 (Apple M2 Max, G14C), kernel `7.3.0-6-1-egpu-ARCH`
+- Host: <m2-max-host> (Apple M2 Max, G14C), kernel `7.3.0-6-1-egpu-ARCH`
 - Driver: Borealis (Honeykrisp-derived), Mesa `26.3.0-devel` git-`a47a8a6766`
   (`mesa-aurora 1:26.3.0_devel.20261201.234660.a47a8a6766b-1`), ICD
   `asahi_icd.aarch64.json`
@@ -32,7 +32,7 @@ of first prefill. The 8Mi bound optimized for the artificial regime.
   env knobs in generate.py (sha256 `b4af03bb58a4`) — identical code path,
   identical verified wheel
 - Model: `SiddhJagani/Qwen3.8-2B-mlx-4Bit` snapshot `0867d98bfb174b042d88461c0e7c97b86b34b381` — embed_tokens.weight `[248320, 256] U32`
-- Harness: `probe2.py` — 3 prefills in-process; rep0 includes the one-time
+- Harness: an in-process probe — 3 prefills; rep0 includes the one-time
   repack, rep1/rep2 exclude it. rep0−rep1 isolates the repack footprint.
 - All cells below share decode_ms ~106-109 (uniform light foreign load);
   ids `3eb8025d80c0` identical in every cell.
@@ -72,11 +72,10 @@ only remaining upside; deferred as a separate change.
 
     MLX_GREEDY_REPACK_STEP=$step MLX_GREEDY_REPACK_EVAL=$ev \
     env VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/asahi_icd.aarch64.json \
-      venv-tune/bin/python probe2.py $MODEL
+      python probe.py --model $MODEL
 
-via: ssh jwm2, `tune3.sh` (2B matrix) / `tune4b.sh` (4B sweep) under
-`~/scratch/w7x-par96arms/`; logs in `out/t3-*.r*.out`, `out/t4-*.r*.out`,
-`out-tune3.log`, `out-tune4b.log`.
+Interleaved over the measurement host's GPU lock; the step sweep ran as a
+per-round rotating matrix so foreign load is shared across cells.
 
 ## Patch apply check
 
