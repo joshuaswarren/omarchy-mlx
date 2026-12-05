@@ -2095,6 +2095,7 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count.
   FastRopeNormPairSg128BF16,
   MoeWeightedSumBF16,
+  MoeSoftmaxTopkRenormBF16,
   // Boolean-mask 256-thread (64 Q rows, 16-key tiles, 16,384 B s_k+s_v) flash
   // prefill for head_dim == 256 with empty-tile skipping
   // (shaders/sdpa_prefill_flash_steel_hd256_mask.comp). Appended before Count.
