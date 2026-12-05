@@ -153,7 +153,7 @@ class GreedyPruneDefaultTests(unittest.TestCase):
 
     def test_repack_step_covers_rows_in_bounded_chunks(self):
         """The repack loop slices weight rows by the cols-scaled step
-        (8M packed words) and covers every row once."""
+        (4M packed words) and covers every row once."""
         for patch_path in PATCH_PATHS:
             src = _extract_greedy_head_source(patch_path)
             for rows, cols in ((5000, 2048), (50000, 256)):
@@ -252,7 +252,7 @@ class GreedyPruneDefaultTests(unittest.TestCase):
                         else:
                             os.environ["MLX_OMARCHY_NO_GREEDY_PRUNE"] = prev
 
-                    step = max(4096, 8 * 1024 * 1024 // cols)
+                    step = max(4096, 4 * 1024 * 1024 // cols)
                     expected = []
                     r = 0
                     while r < rows:

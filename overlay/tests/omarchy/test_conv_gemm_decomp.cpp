@@ -181,3 +181,121 @@ TEST_CASE("conv1d gemm decomposition agrees with direct gpu path") {
   }
   CHECK(max_err < 1e-3);
 }
+TEST_CASE("conv1d gemm decomposition matches cpu reference with dilation") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream gpu = new_stream(Device::gpu);
+  Stream cpu = new_stream(Device::cpu);
+  struct Case {
+    int L, ci, co, k, pad, dil;
+  };
+  std::vector<Case> cases{
+      {64, 8, 16, 5, 4, 2},    // typical dilated block
+      {37, 5, 9, 3, 2, 3},     // odd extents
+      {48, 8, 8, 7, 6, 2},     // longer kernel
+      {16, 4, 4, 5, 8, 4},     // dilated window wider than the input
+  };
+  std::mt19937 rng(31);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  for (const auto& c : cases) {
+    std::vector<float> xd(c.L * c.ci);
+    std::vector<float> wd(c.co * c.k * c.ci);
+    for (auto& v : xd) v = dist(rng);
+    for (auto& v : wd) v = 0.1f * dist(rng);
+    array x(xd.begin(), Shape{1, c.L, c.ci}, float32);
+    array w(wd.begin(), Shape{c.co, c.k, c.ci}, float32);
+    array got = conv1d(
+        x, w, /*stride=*/1, /*padding=*/c.pad, /*dilation=*/c.dil,
+        /*groups=*/1, Stream(gpu));
+    array want = conv1d(
+        x, w, /*stride=*/1, /*padding=*/c.pad, /*dilation=*/c.dil,
+        /*groups=*/1, Stream(cpu));
+    auto got_v = flat(got, Stream(gpu));
+    auto want_v = flat(want, Stream(cpu));
+    CHECK_EQ(got_v.size(), want_v.size());
+    double max_err = 0.0;
+    for (size_t i = 0; i < want_v.size() && i < got_v.size(); ++i) {
+      max_err = std::max(
+          max_err,
+          static_cast<double>(std::abs(got_v[i] - want_v[i])));
+    }
+    CHECK_MESSAGE(
+        max_err < 1e-3,
+        "dilated conv1d max_err ",
+        max_err,
+        " for L=",
+        c.L,
+        " ci=",
+        c.ci,
+        " co=",
+        c.co,
+        " k=",
+        c.k,
+        " pad=",
+        c.pad,
+        " dil=",
+        c.dil);
+  }
+}
+
+TEST_CASE("conv_transpose1d gemm decomposition matches cpu reference") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream gpu = new_stream(Device::gpu);
+  Stream cpu = new_stream(Device::cpu);
+  // conv_transpose1d lowers to flip + input_dilation=stride; the per-tap
+  // route scatters T_j into plane rows t*stride + j + pad - (k-1).
+  struct Case {
+    int L, ci, co, k, stride, pad;
+  };
+  std::vector<Case> cases{
+      {32, 8, 16, 4, 2, 0},     // k = 2*stride, no padding
+      {40, 16, 8, 8, 4, 3},     // k = 2*stride with padding
+      {24, 8, 8, 5, 3, 1},      // k not a multiple of stride
+      {10, 4, 8, 6, 4, 2},      // few input rows, wide stride
+      {64, 32, 32, 6, 2, 1},    // medium interior
+  };
+  std::mt19937 rng(47);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  for (const auto& c : cases) {
+    std::vector<float> xd(c.L * c.ci);
+    std::vector<float> wd(c.co * c.k * c.ci);
+    for (auto& v : xd) v = dist(rng);
+    for (auto& v : wd) v = 0.1f * dist(rng);
+    array x(xd.begin(), Shape{1, c.L, c.ci}, float32);
+    array w(wd.begin(), Shape{c.co, c.k, c.ci}, float32);
+    array got = conv_transpose1d(
+        x, w, /*stride=*/c.stride, /*padding=*/c.pad, /*dilation=*/1,
+        /*output_padding=*/0, /*groups=*/1, Stream(gpu));
+    array want = conv_transpose1d(
+        x, w, /*stride=*/c.stride, /*padding=*/c.pad, /*dilation=*/1,
+        /*output_padding=*/0, /*groups=*/1, Stream(cpu));
+    auto got_v = flat(got, Stream(gpu));
+    auto want_v = flat(want, Stream(cpu));
+    CHECK_EQ(got_v.size(), want_v.size());
+    double max_err = 0.0;
+    for (size_t i = 0; i < want_v.size() && i < got_v.size(); ++i) {
+      max_err = std::max(
+          max_err,
+          static_cast<double>(std::abs(got_v[i] - want_v[i])));
+    }
+    CHECK_MESSAGE(
+        max_err < 1e-3,
+        "conv_transpose1d max_err ",
+        max_err,
+        " for L=",
+        c.L,
+        " ci=",
+        c.ci,
+        " co=",
+        c.co,
+        " k=",
+        c.k,
+        " stride=",
+        c.stride,
+        " pad=",
+        c.pad);
+  }
+}

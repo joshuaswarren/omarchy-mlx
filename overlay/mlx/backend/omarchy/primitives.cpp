@@ -7826,10 +7826,23 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
   // 1-D k-tap GEMM decomposition (2026-10-01 OpCost receipt): the direct
   // conv.comp kernel is memory-bound per output element and measured
   // 22-121 ms on the Kokoro vocoder shapes while the same convolution as
-  // k shifted (L_out x C_in) @ (C_in x C_out) matmuls measures 1.7-9.3 ms
-  // (13x) with max_abs_err ~1e-5 at fp32. Rank-1, groups=1, unit stride,
-  // unit kernel and input dilation, no kernel flip, fp32, batch 1:
-  // out[l, o] = sum_j x[l + j - pad, :] @ w[:, j, :]^T.
+  // k shifted (L_in/L_out x C_in) @ (C_in x C_out) matmuls measures
+  // 1.7-9.3 ms (13x) with max_abs_err ~1e-5 at fp32. Rank-1, groups=1,
+  // unit stride, fp32, batch 1, in two modes:
+  //
+  //   conv (no flip, kernel dilation kd):
+  //     out[l, o] = sum_j x[l + j*kd - pad, :] @ w[:, j, :]^T
+  //     — tap j's lhs rows stay contiguous in x (the dilation only shifts
+  //     each tap's window start), so the same per-tap matmul carries
+  //     dilated convs that otherwise take the direct kernel.
+  //
+  //   conv_transpose1d (flip, input dilation s > 1, kd = 1):
+  //     out[t*s + j + pad - (k-1), o] += x[t, :] @ w[:, j, :]^T
+  //     — the index the flag-16 gather computes with k_window = k-1-j on
+  //     the s-dilated grid. The im2col route gathers k*ci columns per
+  //     output row and ~1 - ceil(k/s)/k of the taps land off-grid, so it
+  //     does ~s times the real MAC work; per-tap does each input row's k
+  //     real contributions once and scatters them at stride s.
   //
   // Built as plain graph ops (slice/reshape/transpose/matmul/
   // concatenate/add — the validated python prototype's graph) and driven
@@ -7837,19 +7850,22 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
   // dispatch_matmul path instead of hand-set params. Edge rows keep
   // fewer taps via per-tap slice bounds; the zero pads are raw
   // allocate+fill_buffer because mx::zeros inside eval_gpu hits the
-  // GPU-in-flight scalar-fill guard. Anything else (2-D/3-D, flip,
-  // strides, dilations, non-f32) takes the im2col route below, and groups
-  // other than 1 the direct kernel.
-  if (spatial == 1 && groups_ == 1 && !flip_ && out.dtype() == float32 &&
+  // GPU-in-flight scalar-fill guard. Anything else (2-D/3-D, strides,
+  // non-f32, grouped) takes the im2col or direct route below.
+  if (spatial == 1 && groups_ == 1 && out.dtype() == float32 &&
       batch == 1 && axis_or_one(kernel_strides_, 0) == 1u &&
-      axis_or_one(kernel_dilation_, 0) == 1u &&
-      axis_or_one(input_dilation_, 0) == 1u && kern_ext[0] >= 2) {
+      kern_ext[0] >= 2 &&
+      ((!flip_ && axis_or_one(input_dilation_, 0) == 1u) ||
+       (flip_ && axis_or_one(kernel_dilation_, 0) == 1u &&
+        axis_or_one(input_dilation_, 0) > 1u))) {
     const int L_in = in_ext[0];
     const int L_out = out.shape(1);
     const int k = kern_ext[0];
     const int pad = pad_lo_axis(0);
     const int ci = in_channels;
     const int co = out_channels;
+    const int kd = axis_or_one(kernel_dilation_, 0);
+    const int s = axis_or_one(input_dilation_, 0);
     // Scratch cap: the k planes cost k * L_out * co * 4 bytes live at
     // once. Above the cap (MLX_OMARCHY_CONV_GEMM_MAX_SCRATCH_BYTES,
     // default 1 GiB) fall back to the im2col route instead of
@@ -7879,14 +7895,38 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
 
     auto matmul_kernel = omarchy::ComputeKernel::MatmulF32;
     for (int j = 0; j < k; ++j) {
-      const int off = j - pad;
-      const int lo = std::max(-off, 0);
-      const int hi = std::min(L_out, L_in - off);
-      const int rows = hi - lo;
-      if (rows <= 0) {
-        continue;
+      int rows;
+      int x_lo;    // input row start for the tap's lhs slice
+      int row_lo;  // output row start inside the plane
+      int dst_row_stride;  // output row step between consecutive lhs rows
+      if (flip_) {
+        // Transposed: input row t lands at output row t*s + off.
+        const int off = j + pad - (k - 1);
+        const int t_lo = off < 0 ? (-off + s - 1) / s : 0;
+        const int last_row = L_out - 1 - off;
+        if (last_row < 0 || t_lo >= L_in) {
+          continue;
+        }
+        const int t_hi = std::min(L_in, last_row / s + 1);
+        rows = t_hi - t_lo;
+        if (rows <= 0) {
+          continue;
+        }
+        x_lo = t_lo;
+        row_lo = t_lo * s + off;
+        dst_row_stride = s;
+      } else {
+        const int off = j * kd - pad;
+        const int lo = std::max(-off, 0);
+        const int hi = std::min(L_out, L_in - off);
+        rows = hi - lo;
+        if (rows <= 0) {
+          continue;
+        }
+        x_lo = lo + off;
+        row_lo = lo;
+        dst_row_stride = 1;
       }
-      const int x_lo = lo + off;  // input-coordinate row start
       array tmp(
           Shape{rows, co}, float32, nullptr, {});
       tmp.set_data(allocate_omarchy(tmp.nbytes()));
@@ -7924,15 +7964,17 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
           matrix_group_count(mm.matrix_n),
           matrix_group_count(mm.matrix_m),
           1u);
-      // Move the compact result into its plane rows.
+      // Move the compact result into its plane rows. Transposed convs
+      // scatter at row stride s (contiguous dst otherwise).
       copy_gpu_inplace(
           tmp,
           scratch,
           Shape{rows, co},
           Strides{co, 1},
-          Strides{co, 1},
+          Strides{dst_row_stride * co, 1},
           0,
-          static_cast<int64_t>(j) * plane + static_cast<int64_t>(lo) * co,
+          static_cast<int64_t>(j) * plane +
+              static_cast<int64_t>(row_lo) * co,
           CopyType::General,
           out.primitive().stream());
     }
@@ -22810,6 +22852,40 @@ void RMSNormGated::eval_gpu(
       binding(x), binding(w), binding(gate), binding(out)};
   const bool apple_norm = apple_norm_enabled(
       encoder.device(), row_length, out.size() / row_length);
+  const auto& ng_caps = encoder.device().capabilities();
+  constexpr VkSubgroupFeatureFlags kNgSgOps =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+      VK_SUBGROUP_FEATURE_BALLOT_BIT;
+  const char* ng_sg128_env = omarchy::env_str("MLX_OMARCHY_NORM_GATED_SG128");
+  const bool ng_sg128_req = ng_sg128_env != nullptr
+      ? omarchy::env_flag("MLX_OMARCHY_NORM_GATED_SG128")
+      : (ng_caps.device_name.find("G16S") != std::string::npos);
+  const bool ng_sg128 = !apple_norm && row_length == 128 && ng_sg128_req &&
+      ng_caps.storage_buffer_16bit_access &&
+      (ng_caps.subgroup_size == 32u ||
+       ng_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (ng_caps.subgroup_operations & kNgSgOps) == kNgSgOps;
+  if (ng_sg128) {
+    const auto& hw = encoder.device().hardware_capabilities();
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        ng_caps,
+        true,
+        "FastNormGatedOnlySg128BF16",
+        "storage_buffer_16bit_access+subgroup32+SHUFFLE+BALLOT",
+        hw.storage_buffer_16bit_access &&
+            (hw.subgroup_size == 32u ||
+             hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+            (hw.subgroup_operations & kNgSgOps) == kNgSgOps);
+    const uint32_t wg_x = std::min(
+        (params.output_size - 1u) / 4u + 1u, omarchy::kMaxComputeGroupCountX);
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::FastNormGatedOnlySg128BF16,
+        bindings,
+        params,
+        wg_x);
+    return;
+  }
   encoder.dispatch_compute(
       apple_norm ? omarchy::ComputeKernel::FastNormGatedOnlyAppleBF16
                  : omarchy::ComputeKernel::FastNormGatedOnlyBF16,
@@ -22864,6 +22940,40 @@ void RMSNormScaled::eval_gpu(
       binding(x), binding(w), binding(out), binding(out)};
   const bool apple_norm = apple_norm_enabled(
       encoder.device(), row_length, out.size() / row_length);
+  const auto& ns_caps = encoder.device().capabilities();
+  constexpr VkSubgroupFeatureFlags kNsSgOps =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+      VK_SUBGROUP_FEATURE_BALLOT_BIT;
+  const char* ns_sg128_env = omarchy::env_str("MLX_OMARCHY_NORM_GATED_SG128");
+  const bool ns_sg128_req = ns_sg128_env != nullptr
+      ? omarchy::env_flag("MLX_OMARCHY_NORM_GATED_SG128")
+      : (ns_caps.device_name.find("G16S") != std::string::npos);
+  const bool ns_sg128 = !apple_norm && row_length == 128 && ns_sg128_req &&
+      ns_caps.storage_buffer_16bit_access &&
+      (ns_caps.subgroup_size == 32u ||
+       ns_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (ns_caps.subgroup_operations & kNsSgOps) == kNsSgOps;
+  if (ns_sg128) {
+    const auto& hw = encoder.device().hardware_capabilities();
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        ns_caps,
+        true,
+        "FastNormGatedSg128BF16",
+        "storage_buffer_16bit_access+subgroup32+SHUFFLE+BALLOT",
+        hw.storage_buffer_16bit_access &&
+            (hw.subgroup_size == 32u ||
+             hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+            (hw.subgroup_operations & kNsSgOps) == kNsSgOps);
+    const uint32_t wg_x = std::min(
+        (params.output_size - 1u) / 4u + 1u, omarchy::kMaxComputeGroupCountX);
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::FastNormGatedSg128BF16,
+        bindings,
+        params,
+        wg_x);
+    return;
+  }
   encoder.dispatch_compute(
       apple_norm ? omarchy::ComputeKernel::FastNormGatedAppleBF16
                  : omarchy::ComputeKernel::FastNormGatedBF16,
