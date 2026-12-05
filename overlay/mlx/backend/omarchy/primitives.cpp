@@ -5267,6 +5267,22 @@ void dispatch_gather_qmm(
         fp4_g4_lanes_mode = 8;
       }
     }
+    // The MXFP4 (group-32 e8m0) lanes site steers independently:
+    // MLX_OMARCHY_GATHER_MXFP4_LANES overrides whatever
+    // MLX_OMARCHY_GATHER_NVFP4_LANES/default resolved for the direct path.
+    int fp4_mx_lanes_mode = fp4_lanes_mode;
+    const char* fp4_mx_lanes_str =
+        omarchy::env_str("MLX_OMARCHY_GATHER_MXFP4_LANES");
+    if (fp4_mx_lanes_str != nullptr && fp4_mx_lanes_str[0] != '\0') {
+      if (std::strcmp(fp4_mx_lanes_str, "0") == 0 ||
+          std::strcmp(fp4_mx_lanes_str, "32") == 0) {
+        fp4_mx_lanes_mode = 32;
+      } else if (std::strcmp(fp4_mx_lanes_str, "16") == 0) {
+        fp4_mx_lanes_mode = 16;
+      } else if (std::strcmp(fp4_mx_lanes_str, "8") == 0) {
+        fp4_mx_lanes_mode = 8;
+      }
+    }
     const bool use_fp4_group4 = out.dtype() == bfloat16 && bits == 4 &&
         !fp4_lut_disabled && fp4_group4_enabled && aligned_fp4_scales &&
         index_count >= 16 && index_count <= 128 &&
@@ -5401,6 +5417,48 @@ void dispatch_gather_qmm(
           ? omarchy::ComputeKernel::GatherQmmNvfp4L8S8BF16
           : omarchy::ComputeKernel::GatherQmmNvfp4L16S8BF16;
       const uint64_t l1_cols = (fp4_lanes_mode == 8) ? 32u : 16u;
+      const uint64_t wg_per_batch =
+          (static_cast<uint64_t>(n) + l1_cols - 1u) / l1_cols;
+      const uint32_t total_wgs = checked_u32(
+          static_cast<uint64_t>(index_count) * wg_per_batch, tag, out);
+      encoder.dispatch_compute(
+          lanes_kernel,
+          fp_direct_bindings,
+          params,
+          std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
+          1u,
+          (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+              omarchy::kMaxComputeGroupCountX);
+      return;
+    }
+    // MXFP4 (group-32 e8m0) lanes route: the same 1-row/lane schedule as the
+    // NVFP4 lanes kernels on a shared-word scale stream (one u32 per 128
+    // codes). Replaces GatherQmmMxfp4W2R4S8BF16 where lanes measured faster.
+    const bool use_mxfp4_lanes = !fp4_lut_disabled && out.dtype() == bfloat16 &&
+        bits == 4 && !is_nvfp4 && aligned_scales && fp4_shuffle_ok &&
+        (fp4_mx_lanes_mode == 8 || fp4_mx_lanes_mode == 16) &&
+        (fp_caps.subgroup_size == 32u ||
+         fp_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+        fp_caps.max_compute_work_group_invocations >= 256u &&
+        fp_caps.max_compute_work_group_size[0] >= 256u;
+    if (use_mxfp4_lanes) {
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          fp_caps,
+          true,
+          fp4_mx_lanes_mode == 8 ? "GatherQmmMxfp4L8S8BF16"
+                                 : "GatherQmmMxfp4L16S8BF16",
+          "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[SHUFFLE]+max_wg>=256",
+          (fp_hw.subgroup_size == 32u ||
+           fp_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+              (fp_hw.subgroup_operations &
+               VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u &&
+              fp_hw.max_compute_work_group_invocations >= 256u &&
+              fp_hw.max_compute_work_group_size[0] >= 256u);
+      const omarchy::ComputeKernel lanes_kernel = (fp4_mx_lanes_mode == 8)
+          ? omarchy::ComputeKernel::GatherQmmMxfp4L8S8BF16
+          : omarchy::ComputeKernel::GatherQmmMxfp4L16S8BF16;
+      const uint64_t l1_cols = (fp4_mx_lanes_mode == 8) ? 32u : 16u;
       const uint64_t wg_per_batch =
           (static_cast<uint64_t>(n) + l1_cols - 1u) / l1_cols;
       const uint32_t total_wgs = checked_u32(
