@@ -8566,6 +8566,53 @@ TEST_CASE("gather_qmm tile route stays off below four rows per expert") {
   CHECK(kernel != static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmTileF16));
 }
 
+// The tile route lost its break-even after the per-row kernels got faster
+// (M1 Max, Qwen3-30B-A3B dims: 0.29x-0.53x at 16-64 rows/expert), so the
+// default is the per-row route and the tile route is opt-in only.
+TEST_CASE("gather_qmm tile route is opt-in at tile-eligible shapes") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  // 128 rows over 8 experts: 16 rows per expert, above every tile gate
+  // (index_count >= 64 and >= 4 * experts, K/N multiples of 64).
+  const int experts = 8;
+  const int rows = 128;
+  const int n = 64;
+  const int k = 64;
+  std::vector<uint32_t> rhs_v;
+  for (int e = 0; e < experts; ++e) {
+    rhs_v.insert(rhs_v.end(), rows / experts, static_cast<uint32_t>(e));
+  }
+  array w = astype(
+      random::normal({experts, n, k}, float32, 0.0f, 1.0f, std::nullopt, stream),
+      bfloat16,
+      stream);
+  auto parts = quantize(w, 64, 4, "affine", std::nullopt, stream);
+  array x = astype(
+      random::normal({rows, 1, k}, float32, 0.0f, 1.0f, std::nullopt, stream),
+      bfloat16,
+      stream);
+  array rhs(rhs_v.begin(), Shape{rows}, uint32);
+  const int64_t tile_kernel = static_cast<int64_t>(
+      omarchy::ComputeKernel::GatherQmmTileBF16);
+
+  unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
+  array out_default = gather_qmm(
+      x, parts[0], parts[1], parts[2], std::nullopt, rhs, true, 64, 4, "affine",
+      std::nullopt, true, stream);
+  REQUIRE(evaluation_error(out_default).empty());
+  CHECK(omarchy::trace::counters().last_dispatched_kernel.load() != tile_kernel);
+
+  setenv("MLX_OMARCHY_GATHER_QMM_TILE", "1", 1);
+  array out_opt_in = gather_qmm(
+      x, parts[0], parts[1], parts[2], std::nullopt, rhs, true, 64, 4, "affine",
+      std::nullopt, true, stream);
+  REQUIRE(evaluation_error(out_opt_in).empty());
+  CHECK(omarchy::trace::counters().last_dispatched_kernel.load() == tile_kernel);
+  unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
+}
+
 // Sorted-expert prefill route of gather_qmm (shaders/gather_qmm_tile.comp):
 // x is [B, 1, K] with one expert id per row and the ids sorted, the shape
 // mlx-lm's SwitchLinear passes at N*k >= 64 rows. The tile kernel must equal

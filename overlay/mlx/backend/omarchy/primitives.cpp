@@ -4551,8 +4551,8 @@ void dispatch_gather_qmm(
   // every row of a run re-reads the same expert's weights in the kernels
   // above. gather_qmm_tile.comp dequantizes a weight tile once per run of
   // up to 32 rows. Gated to the proven layout class of the subgroup kernel
-  // plus K, N multiples of 64; MLX_OMARCHY_GATHER_QMM_TILE=0 turns it off.
-  // Correct for any index order; only a sorted promise makes it fast.
+  // plus K, N multiples of 64. Correct for any index order; only a sorted
+  // promise makes it fast.
   // sX 64 x 34 floats + sW 64 x 64 floats + sLhs 32 words (shaders/gather_qmm_tile.comp);
   // the Vulkan minimum maxComputeSharedMemorySize is 16384, so a small-limit
   // driver falls through to the per-row kernels instead of failing pipeline creation.
@@ -4566,13 +4566,20 @@ void dispatch_gather_qmm(
   // M1 Max, Qwen3-30B-A3B, the route loses at 1 row per expert (0.55x) and 2 (0.81x) and wins
   // at 4 (1.36x) and 8 (2.06x) (notebook H71). 3 is unmeasured and stays on the per-row route.
   // Real routing is not uniform, so this average is a proxy for run length.
+  // Default off: that threshold predates the current per-row kernels and no
+  // longer holds. Measured on M1 Max (G13C) at Qwen3-30B-A3B dims
+  // (E=128, K=2048, N=768, sorted): tile loses at 16 rows/expert
+  // (18.38 ms vs 5.25 ms, 0.29x), at 32 (24.80 vs 10.23 ms, 0.41x) and at 64
+  // (37.78 vs 20.16 ms, 0.53x). MLX_OMARCHY_GATHER_QMM_TILE=1 re-enables the
+  // route for re-tuning on other parts.
   size_t tile_experts = 1;
   for (int axis = 0; axis + 2 < w.ndim(); ++axis) {
     tile_experts *= static_cast<size_t>(w.shape(axis));
   }
   const bool use_tile = right_sorted && !fp_mode && !no_bias && m == 1 && index_count >= 64 &&
       index_count >= 4 * tile_experts &&
-      (tile_env == nullptr || tile_env[0] != '0') && transpose && bits == 4 &&
+      tile_env != nullptr && tile_env[0] != '\0' && tile_env[0] != '0' &&
+      transpose && bits == 4 &&
       group_size == 64 && k % 64 == 0 && n % 64 == 0 &&
       (out.dtype() == bfloat16 || out.dtype() == float16) &&
       tile_caps.storage_buffer_16bit_access &&
