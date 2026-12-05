@@ -74,6 +74,77 @@ print(json.dumps(out))
         for k in d_off:
             self.assertEqual(d_off[k], d_on[k], f"0-ULP mismatch on {k}")
 
+    def test_bit_exact_f32_topk_softmax(self):
+        try:
+            import mlx.core as mx  # noqa: F401
+            import numpy as np  # noqa: F401
+        except ImportError:
+            self.skipTest("mlx unavailable")
+
+        script = r"""
+import json, numpy as np, mlx.core as mx
+
+def router_f32(logits, k, use_sg):
+    idx = mx.argpartition(-logits, k - 1, axis=-1)[..., :k]
+    if use_sg:
+        idx = mx.stop_gradient(idx)
+    w = mx.softmax(mx.take_along_axis(logits, idx, axis=-1), axis=-1)
+    return idx, w
+
+mx.random.seed(99)
+out = {}
+for name, sh, k, mode in [
+    ("qwen4_t1_sg", (1, 1, 256), 8, "sg"),
+    ("qwen4_t64_sg", (1, 64, 256), 8, "sg"),
+    ("qwen4_t1_nosg", (1, 1, 256), 8, "nosg"),
+    ("batched_e128_k8", (2, 16, 128), 8, "sg"),
+    ("nonpow2_e60_k4", (1, 16, 60), 4, "sg"),
+    ("k16_e256", (1, 8, 256), 16, "sg"),
+    ("ties_and_zeros", (1, 4, 256), 8, "ties"),
+    ("neg_logits", (1, 8, 256), 8, "neg"),
+]:
+    if mode == "ties":
+        arr = np.round(np.random.default_rng(11).standard_normal(sh).astype(np.float32) * 2.0) / 2.0
+        arr[..., 0] = -0.0
+        arr[..., 1] = 0.0
+        x = mx.array(arr)
+        use_sg = True
+    elif mode == "neg":
+        x = (-mx.abs(mx.random.normal(sh)) - 10.0).astype(mx.float32)
+        use_sg = True
+    else:
+        x = mx.random.normal(sh).astype(mx.float32)
+        use_sg = (mode == "sg")
+    mx.eval(x)
+    inds, scores = router_f32(x, k, use_sg)
+    mx.eval(inds, scores)
+    out[name + "_inds"] = np.array(inds).tobytes().hex()
+    out[name + "_scores"] = np.array(scores.view(mx.uint32)).tobytes().hex()
+print(json.dumps(out))
+"""
+        env_off = os.environ.copy()
+        env_off["MLX_OMARCHY_MOE_ROUTER_FUSE"] = "0"
+        env_on = os.environ.copy()
+        env_on["MLX_OMARCHY_MOE_ROUTER_FUSE"] = "1"
+        r_off = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env_off,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        r_on = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env_on,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        d_off = json.loads(r_off.stdout)
+        d_on = json.loads(r_on.stdout)
+        for k in d_off:
+            self.assertEqual(d_off[k], d_on[k], f"0-ULP mismatch on {k}")
+
 
 if __name__ == "__main__":
     unittest.main()

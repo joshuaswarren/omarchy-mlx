@@ -79,6 +79,8 @@ class TestGatherQmmCoopmat8(unittest.TestCase):
 
     def test_broadcast_x_and_large_moe_shapes(self):
         self._check_case(E=8, B=75, K=128, N=128, bits=4, gs=64, seed=401, broadcast_x=True)
+        self._check_case(E=8, B=75, K=128, N=64, bits=4, gs=64, seed=404)
+        self._check_case(E=8, B=75, K=128, N=192, bits=4, gs=64, seed=405)
         self._check_case(E=32, B=512, K=2048, N=512, bits=4, gs=64, seed=402)
         self._check_case(E=32, B=512, K=512, N=2048, bits=4, gs=64, seed=403)
 

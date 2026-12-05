@@ -290,6 +290,7 @@ enum class ComputeKernel : uint16_t {
   TakeMultiBool,
   TakeMultiComplex64,
   ClearU32,
+  GreedyHighBitsU32,
   BlockMaskF32,
   GatherMmF32,
   GatherMmF16,
@@ -2008,6 +2009,11 @@ enum class ComputeKernel : uint16_t {
   // Wave 9H: single-dispatch zero-scratch SDPA decode (mask+sinks, k_len<=256),
   // 2-row/SG zero-shmem NVFP4 gather GEMV, and 256-lane low-reg Q4 batch 2..4.
   SdpaDecodeSingleMsBF16Hd128,
+  // SdpaDecodeSingleMsBF16Hd128 + fused InklingGatedMul out-gate epilogue
+  // (same bf16/sigmoid/bf16 elementwise arithmetic, gate at binding 6,
+  // gate element offset in rhs_size, gate head stride in output_size).
+  // Appended before Count.
+  SdpaDecodeSingleMsOutgateBF16Hd128,
   GatherQmmNvfp4W2R2S8BF16,
   QmmVecQ4Batch2W2S8BF16,
   QmmVecQ4Batch3W2S8BF16,
@@ -2135,6 +2141,12 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count.
   GatherQmmMxfp4L8S8BF16,
   GatherQmmMxfp4L16S8BF16,
+  // MXFP4 (group-32 e8m0) port of the grouped duplicate-expert lanes kernels
+  // (shaders/gather_qmm_mxfp4_group4_lanes.comp): same group-table contract
+  // as the NVFP4 Group4 lanes kernels, e8m0 scale addressing. Appended before
+  // Count.
+  GatherQmmMxfp4Group4L8S8BF16,
+  GatherQmmMxfp4Group4L16S8BF16,
   GegluBF16,
   DequantQ4BF16T,
   // Shared-KV 256-thread (64 Q rows, 16-key tiles) causal flash prefill for
@@ -2183,8 +2195,18 @@ enum class ComputeKernel : uint16_t {
   // FastNormGatedBF16 / FastNormGatedOnlyBF16). Appended before Count.
   FastNormGatedSg128BF16,
   FastNormGatedOnlySg128BF16,
+  // Single-input twin of FastRopeNormPairSg128BF16
+  // (shaders/fast_rope_norm_sg128_bf16.comp): 256-thread (8x subgroup-32)
+  // zero-barrier fused bf16 RMSNorm + full-width half-split RoPE for
+  // head_dim == 128 rows. Exact subgroupShuffleXor 128-element tree
+  // reduction, 0-ULP bit-identical to FastRopeNormBF16W128, 8 rows per
+  // workgroup. Appended before Count.
+  FastRopeNormSg128BF16,
+  // Vectorized uvec4 subgroup-reduced bf16 RMSNorm (shaders/fast_rms_norm_bf16_vec4.comp,
+  // 256 threads, single-pass register cache up to row_length == 8192). Appended before Count.
+  FastRmsNormBF16Vec4,
   // Direct-bound 8x8x8 BF16 cooperative-matrix tiled sorted-expert FP prefill
-  // kernel (shaders/gather_qmm_tile_fp_coopmat8_bf16.comp): 32x64x32 tile
+  // kernel (shaders/gather_qmm_tile_fp_coopmat8_bf16.comp): 32x128x32 tile
   // covering nvfp4 (with optional out_global_scale), mxfp4, and mxfp8 for
   // devices advertising {BF16, BF16, F32} 8x8x8 cooperative matrix.
   // Appended before Count.
