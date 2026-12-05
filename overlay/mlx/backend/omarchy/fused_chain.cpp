@@ -4890,9 +4890,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           continue;
         }
         const uint32_t hk = static_cast<uint32_t>(q_in.shape(2));
-        const bool pow2_gqa = (hk != 0u && hv != 0u &&
-            (hk & (hk - 1u)) == 0u && (hv & (hv - 1u)) == 0u && hv >= hk);
-        if (!pow2_gqa) {
+        if (hk == 0u || hv % hk != 0u) {
           continue;
         }
         const uint32_t key_dim = hk * 128u;

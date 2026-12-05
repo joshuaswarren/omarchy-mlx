@@ -170,6 +170,9 @@ class TestGdnEagerConvFuse(unittest.TestCase):
     def test_gqa_f32_alog_sigmoid(self):
         self._check_case(16, 32, mx.float32, "sigmoid_f32")
 
+    def test_gqa_nonpow2_sigmoid(self):
+        self._check_case(2, 6, mx.bfloat16, "sigmoid_f32")
+
     def test_equal_heads_silu_f32(self):
         self._check_case(16, 16, mx.bfloat16, "silu_f32")
 
