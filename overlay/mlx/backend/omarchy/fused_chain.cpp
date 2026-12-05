@@ -1836,6 +1836,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_FP_SWIGLU"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_Q4_WSUM"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_WORD"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_SWIGLU_PAIR_EXTRACT"));
 }
 
 constexpr uint32_t kExternalSlotBit = 0x80000000u;
@@ -4563,18 +4564,89 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     }
     group_list.push_back(&node);
   }
+  const char* swiglu_pair_env =
+      omarchy::env_str("MLX_OMARCHY_SWIGLU_PAIR_EXTRACT");
+  const bool swiglu_pair_extract_enabled =
+      swiglu_pair_env == nullptr || swiglu_pair_env[0] == '\0' ||
+      std::strcmp(swiglu_pair_env, "0") != 0;
   for (auto x_id : x_order) {
-    const auto& nodes = *by_x.find(x_id);
+    const auto& raw_nodes = *by_x.find(x_id);
     auto plan_it = outgate_plans.find(x_id);
     bool x_has_plan = plan_it != outgate_plans.end();
     // Token rows share the single-token group planner; the out-gate
     // prologue is the one fold the token column does not carry, so a
     // multi-row x never adopts an outgate plan (a dispatch-time refusal
     // after adoption is fatal by contract).
-    const int x_rows = nodes.empty() ? 1 : nodes.front()->inputs()[0].shape(-2);
+    const int x_rows =
+        raw_nodes.empty() ? 1 : raw_nodes.front()->inputs()[0].shape(-2);
     if (x_rows > 1) {
       x_has_plan = false;
     }
+    // Extract SwiGLU (gate, up) pairs out of 3+-way shared-input GEMV windows
+    // (e.g., shared_expert_gate [N=1] + gate_proj [N=512] + up_proj [N=512] in
+    // shared-expert MoE blocks) so the SwiGLU store-epilogue fold attaches
+    // across all chips (M1-M6) while the remaining projection(s) stay normal.
+    std::vector<const array*> extracted_rem;
+    const std::vector<const array*>* nodes_ptr = &raw_nodes;
+    if (swiglu_pair_extract_enabled && x_rows == 1 && !x_has_plan &&
+        raw_nodes.size() >= 3 && !swiglu_plans.empty()) {
+      std::vector<bool> taken(raw_nodes.size(), false);
+      bool any_taken = false;
+      for (const auto& sp : swiglu_plans) {
+        size_t gi_pos = raw_nodes.size();
+        size_t ui_pos = raw_nodes.size();
+        for (size_t k = 0; k < raw_nodes.size(); ++k) {
+          if (taken[k]) continue;
+          if (raw_nodes[k]->id() == sp.gate_id) gi_pos = k;
+          if (raw_nodes[k]->id() == sp.up_id) ui_pos = k;
+        }
+        if (gi_pos == raw_nodes.size() || ui_pos == raw_nodes.size() ||
+            gi_pos == ui_pos) {
+          continue;
+        }
+        const array* gnode = raw_nodes[gi_pos];
+        const array* unode = raw_nodes[ui_pos];
+        if (gnode->dtype() != bfloat16 && gnode->dtype() != float16) {
+          continue;
+        }
+        if (gnode->dtype() != unode->dtype() ||
+            gnode->primitive().stream() != unode->primitive().stream() ||
+            gnode->inputs()[1].shape(0) != unode->inputs()[1].shape(0)) {
+          continue;
+        }
+        auto* gu = uses.find(gnode->id());
+        auto* uu = uses.find(unode->id());
+        if (gu == nullptr || *gu != 2 || uu == nullptr || *uu != 1) {
+          continue;
+        }
+        const Device* gdev = stream_device(*gnode);
+        if (gdev == nullptr || !fused_gemv_swiglu_enabled(*gdev)) {
+          continue;
+        }
+        taken[gi_pos] = true;
+        taken[ui_pos] = true;
+        any_taken = true;
+        GemvGroup pair;
+        pair.members.push_back(GemvFusionMember{*gnode, std::nullopt, std::nullopt});
+        pair.members.push_back(GemvFusionMember{*unode, std::nullopt, std::nullopt});
+        const size_t pair_index = state->gemv_groups.size();
+        state->gemv_roles.put_if_absent(gnode->id(), pair_index);
+        state->gemv_roles.put_if_absent(unode->id(), pair_index);
+        claimed.put_if_absent(gnode->id(), 1);
+        claimed.put_if_absent(unode->id(), 1);
+        state->gemv_groups.push_back(std::move(pair));
+      }
+      if (any_taken) {
+        extracted_rem.reserve(raw_nodes.size());
+        for (size_t k = 0; k < raw_nodes.size(); ++k) {
+          if (!taken[k]) {
+            extracted_rem.push_back(raw_nodes[k]);
+          }
+        }
+        nodes_ptr = &extracted_rem;
+      }
+    }
+    const auto& nodes = *nodes_ptr;
     // The multi-token Add epilogue fold has one deterministic divergence
     // on the AGX subgroup column (k=896 n=512 tokens=16, one element);
     // until root-caused the token route plans WITHOUT epilogues and the
@@ -4668,14 +4740,16 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             // so an asymmetric window never folds as one group while
             // its balanced pairs still fuse (members outside a passing
             // pair stay on the per-node path).
-            for (size_t p = 0; p + 1 < group.members.size(); p += 2) {
+            for (size_t p = 0; p + 1 < group.members.size(); ) {
               if (!gemv_balanced_pair_widths_ok(widths[p], widths[p + 1])) {
+                ++p;
                 continue;
               }
               GemvGroup pair;
               pair.members.push_back(std::move(group.members[p]));
               pair.members.push_back(std::move(group.members[p + 1]));
               pair_groups.push_back(std::move(pair));
+              p += 2;
             }
           }
         }
