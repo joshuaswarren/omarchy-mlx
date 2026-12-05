@@ -587,6 +587,15 @@ class ErgoModel(PipelineMixin, nn.Module):
                 packed[:, -1] = out[0].astype(dtype)
             if size > 1:
                 packed = mx.distributed.all_sum(packed)
+                # Order the tap collective strictly behind this forward's hop
+                # ops: a follower's pack depends only on the pre-send taps, so
+                # an eager submit could queue the all_sum ahead of the send on
+                # the ring comm stream — rank 0 blocked in recv while the
+                # follower blocks in all_sum deadlocks the ring. depends forces
+                # the send to resolve first, and async_eval(h) puts the hop on
+                # the stream now rather than at the next _sync.
+                packed = mx.depends(packed, h)
+                mx.async_eval(h)
             # Submit the pack now: it rides the stream right after this forward's hops instead of waiting
             # for the next round's _sync, so the collective overlaps the leader's sample/broadcast work.
             # Every rank appends — the shim's sync still evaluates it in lockstep (followers discard the

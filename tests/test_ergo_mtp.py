@@ -526,6 +526,39 @@ class DSparkRingTests(unittest.TestCase):
                     os.environ["MLX_OMARCHY_MTP_TAP_BF16"] = old
             self.assertEqual(model.model._mtp_capture[0].dtype, mx.bfloat16)
 
+    def test_capture_pack_submit_orders_after_hop_send(self):
+        # Codex P1: a follower's pack depends only on the pre-send taps, so an
+        # eager submit could queue the tap all_sum ahead of the hop send on the
+        # ring comm stream — rank 0 blocked in recv while the follower blocks
+        # in all_sum deadlocks the ring. The hop tensor must be submitted
+        # (and depended on) before the pack.
+        with tempfile.TemporaryDirectory() as td:
+            model, _ = self._follower_draft(td)
+            inner = model.model
+            inner._skip_all_gather = True
+            sent, submitted = {}, []
+            orig_send = mx.distributed.send
+            orig_sum = mx.distributed.all_sum
+            orig_ae = mx.async_eval
+
+            def fake_send(x, dst):
+                sent["h"] = x * 1.0  # distinct lazy array standing in for the hop op
+                return sent["h"]
+
+            mx.distributed.send = fake_send
+            mx.distributed.all_sum = lambda x, **k: x
+            mx.async_eval = lambda *a: (submitted.extend(a), orig_ae(*a))[1]
+            try:
+                out = model(mx.array([[3]]), cache=model.make_cache())
+                mx.eval(out)
+            finally:
+                mx.distributed.send = orig_send
+                mx.distributed.all_sum = orig_sum
+                mx.async_eval = orig_ae
+            pack = inner._mtp_capture[-1]
+            self.assertIs(submitted[-2], sent["h"])
+            self.assertIs(submitted[-1], pack)
+
     def _spec_step_verify_rows(self, model, draft, max_tokens, bad_id):
         """Run pipeline_spec_step with a draft that always proposes bad_id;
         return (verify row counts, emitted tokens, from_draft flags). The row
