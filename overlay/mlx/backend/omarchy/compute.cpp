@@ -263,6 +263,8 @@
 #include "argsort_merge_c64.h"
 #include "argsort_merge_i32.h"
 #include "argsort_merge_u32.h"
+#include "argsort_radix_i32.h"
+#include "argsort_radix_u32.h"
 #include "logical_or_bool.h"
 #include "compare_bool.h"
 #include "scan_bf16.h"
@@ -1576,6 +1578,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {argsort_merge_i32, argsort_merge_i32_size};
     case ComputeKernel::ArgSortMergeU32:
       return {argsort_merge_u32, argsort_merge_u32_size};
+    case ComputeKernel::ArgSortRadixI32:
+      return {argsort_radix_i32, argsort_radix_i32_size};
+    case ComputeKernel::ArgSortRadixU32:
+      return {argsort_radix_u32, argsort_radix_u32_size};
     case ComputeKernel::RandomBitsU32:
       return {random_bits_u32, random_bits_u32_size};
     case ComputeKernel::QmmF32:
@@ -4162,6 +4168,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmSubF32:
     case ComputeKernel::GatherQmmSubF16:
     case ComputeKernel::GatherQmmSubBF16:
+    case ComputeKernel::ArgSortRadixU32:
+    case ComputeKernel::ArgSortRadixI32:
     case ComputeKernel::GatherQmmNbSubF32:
     case ComputeKernel::GatherQmmNbSubF16:
     case ComputeKernel::GatherQmmNbSubBF16:
