@@ -960,6 +960,38 @@ TEST_CASE("long suffix scans take the workgroup-per-row path") {
   auto vocab_rev_expected = host_scan(vocab, 1, vn, 0, true, true);
   check_values(
       cumsum(v, 0, true, true, stream), vocab_rev_expected, stream, 1e-3);
+
+  // Tile-carry cancellation: the cross-tile carry must come from the
+  // neighbor lane's inclusive sum, not from subtracting the own tile sum
+  // - fl(a + b) - a erases b, and opposite-signed tile sums flip the
+  // carry's sign. 1024 elements => 4-element tiles; lane 254 owns
+  // [1016, 1020) and lane 255 owns [1020, 1024).
+  {
+    const size_t cn = 1024;
+    std::vector<float> rev(cn, 0.0f);
+    rev[1016] = 1e8f;
+    rev[1020] = 1.0f;
+    array xr(rev.begin(), Shape{static_cast<int>(cn)}, float32);
+    auto rev_expected = host_scan(rev, 1, cn, 0, true, true);
+    check_values(
+        cumsum(xr, 0, true, true, stream), rev_expected, stream, std::numeric_limits<double>::min());
+
+    // Forward: lane 254 sums to -1e8 and lane 253 to 1e8, so lane 255's
+    // true carry is 0; fl((1e8 - 1e8 + 20) - 20) through the inclusive
+    // sum and subtraction gives -20 instead. Placed in the last tiles so
+    // downstream lanes (whose tile sums absorb the cancellation in an
+    // order the serial reference cannot reproduce) do not matter.
+    std::vector<float> fwd(cn, 0.0f);
+    fwd[1012] = 1e8f;
+    fwd[1016] = -1e8f;
+    for (size_t i = 1020; i < 1024; ++i) {
+      fwd[i] = 5.0f;
+    }
+    array xf(fwd.begin(), Shape{static_cast<int>(cn)}, float32);
+    auto fwd_expected = host_scan(fwd, 1, cn, 0, false, true);
+    check_values(
+        cumsum(xf, 0, false, true, stream), fwd_expected, stream, std::numeric_limits<double>::min());
+  }
 }
 
 TEST_CASE("int32 scans wrap and stay exact") {
