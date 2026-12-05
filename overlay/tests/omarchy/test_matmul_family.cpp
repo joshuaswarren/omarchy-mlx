@@ -1077,7 +1077,16 @@ TEST_CASE("qwen4 router scores gate: only the decode-shape transposed GEMV dispa
   for (size_t i = 0; i < wv.size(); ++i) {
     wv[i] = std::cos(0.31f * static_cast<float>(i)) * 0.02f;
   }
-  const std::vector<float> ref_wt = host_matmul(xv, wv, 1, 1, k, n);
+  // wv is row-major (n, k): x @ w.T means out[c] = sum xv[inner] * wv[c * k + inner].
+  std::vector<float> ref_wt(1 * n);
+  for (int c = 0; c < n; ++c) {
+    double acc = 0.0;
+    for (int inner = 0; inner < k; ++inner) {
+      acc += static_cast<double>(xv[inner]) *
+          static_cast<double>(wv[static_cast<size_t>(c) * k + inner]);
+    }
+    ref_wt[static_cast<size_t>(c)] = static_cast<float>(acc);
+  }
   const auto kernel_of = [&](array out) {
     eval(out);
     omarchy::get_command_encoder(stream).synchronize();
@@ -1104,7 +1113,7 @@ TEST_CASE("qwen4 router scores gate: only the decode-shape transposed GEMV dispa
            static_cast<int64_t>(
                sg_ok && router_on ? omarchy::ComputeKernel::Qwen4RouterScoresF32
                                   : omarchy::ComputeKernel::MatmulF32));
-  CHECK_LT(close_to(routed, ref_wt), 0.1f);
+  CHECK_LT(close_to(routed, ref_wt), 1e-3f);
 
   // Non-transposed f32 (k, n): the weight read would index [k, n] as
   // [n, k].
@@ -1112,7 +1121,7 @@ TEST_CASE("qwen4 router scores gate: only the decode-shape transposed GEMV dispa
   array out_nt = matmul(x, b_nt, stream);
   CHECK_NE(kernel_of(out_nt),
            static_cast<int64_t>(omarchy::ComputeKernel::Qwen4RouterScoresF32));
-  CHECK_LT(close_to(out_nt, host_matmul(xv, wv, 1, 1, k, n)), 0.1f);
+  CHECK_LT(close_to(out_nt, host_matmul(xv, wv, 1, 1, k, n)), 1e-3f);
 
   // A bf16 (n, k) weight promotes .T to a contiguous (k, n) f32 buffer:
   // the live Qwen4 router shape (#1798).

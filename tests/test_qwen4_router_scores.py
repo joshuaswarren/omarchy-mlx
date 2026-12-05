@@ -155,7 +155,7 @@ class Qwen4RouterScoresGate(unittest.TestCase):
         x = mx.array(r.standard_normal((3, 1, D)).astype(np.float32))
         w = mx.array((r.standard_normal((E, D)) * 0.02).astype(np.float32))
         got = mx.matmul(x, w.T, stream=mx.gpu)
-        ref = np.array(x).astype(np.float64) @ np.array(w).astype(np.float64).transpose(0, 2, 1)
+        ref = np.array(x).astype(np.float64) @ np.array(w).astype(np.float64).T
         self._check(got, ref, "batched (3,1,D) @ w.T")
 
     def test_addmm_excluded(self):
