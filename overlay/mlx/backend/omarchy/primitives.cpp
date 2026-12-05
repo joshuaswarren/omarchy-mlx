@@ -25094,7 +25094,12 @@ void ScaledDotProductAttention::eval_gpu(
         // build) or the plain 128-key pass 1 (qrope builds for every GQA
         // repeat the route admits). The 128-key value-phase pass 1 has no
         // qrope build, so a pv selection without bk64 stays unfused.
-        // MLX_OMARCHY_SDPA_SPLIT_QROPE=0 keeps the unfused replay.
+        // This is a veto, not the on/off gate: find_sdpa_split_qrope only
+        // returns a ctx for a q_fold_only plan, and the plan scan admits
+        // those solely through sdpa_split_qrope_enabled
+        // (sdpa_split_qrope_default = off). An unset env reads -1 and
+        // means "no dispatch veto"; MLX_OMARCHY_SDPA_SPLIT_QROPE=0 keeps
+        // the unfused replay for a plan that was opted in.
         const int qrope_env =
             decode_path_override("MLX_OMARCHY_SDPA_SPLIT_QROPE");
         if (qrope_env != 0 && (bk64 || !pv) && !split_wide &&
