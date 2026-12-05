@@ -2095,6 +2095,7 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count.
   FastRopeNormPairSg128BF16,
   MoeWeightedSumBF16,
+  GegluBF16,
   Count,
 };
 
