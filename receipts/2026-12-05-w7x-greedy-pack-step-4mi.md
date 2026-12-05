@@ -23,8 +23,14 @@ of first prefill. The 8Mi bound optimized for the artificial regime.
   (`mesa-aurora 1:26.3.0_devel.20261201.234660.a47a8a6766b-1`), ICD
   `asahi_icd.aarch64.json`
 - Wheel: `mlx_omarchy 0.32.4.dev202611300127+399b30372196ba8dc0345eebe881ef91a22656b2` (require-stamp `399b3037` asserted every run)
+- Binary provenance (same venv, `scripts/mlx_provenance.py`, captured this
+  session): `verified: "match"`, `version_match: true` —
+  `mlx/lib/libmlx.so` sha256 `963629f2bde53bb1a91fe6b1480e8d62d2141cb5c34c8b9246291fc24d6ddea3`
+  == wheel RECORD hash; `mlx/core.cpython-314` so
+  `1b611ac52216026f7130b2bd4faa2db027748ffff85383c01098da1fbd33e1e7` == RECORD.
 - Differentiator: single venv, `MLX_GREEDY_REPACK_STEP` / `MLX_GREEDY_REPACK_EVAL`
-  env knobs in generate.py — identical code path, identical wheel
+  env knobs in generate.py (sha256 `b4af03bb58a4`) — identical code path,
+  identical verified wheel
 - Model: `SiddhJagani/Qwen3.8-2B-mlx-4Bit` snapshot `0867d98bfb174b042d88461c0e7c97b86b34b381` — embed_tokens.weight `[248320, 256] U32`
 - Harness: `probe2.py` — 3 prefills in-process; rep0 includes the one-time
   repack, rep1/rep2 exclude it. rep0−rep1 isolates the repack footprint.
