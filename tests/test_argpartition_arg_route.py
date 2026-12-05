@@ -62,11 +62,49 @@ def test_argpartition_negative_kth_shapes_and_dtypes():
     rng = np.random.default_rng(3)
     for n in (17, 64, 256, 2048):
         for k in (1, 4, 8, 40):
+            if k >= n:
+                continue
             row = rng.standard_normal(n).astype(np.float32)
             _check(row, k)
     row = rng.standard_normal(512).astype(np.float32)
     bf = mx.array(row).astype(mx.bfloat16)
     got = np.array(mx.argpartition(bf, -8))
     assert sorted(got.tolist()) == list(range(512))
-    vals = np.array(bf[got[-8:]].astype(mx.float32))
-    assert vals.min() >= np.array(bf[got[:-8]].astype(mx.float32)).max() - 0.02
+    bf_f32 = np.array(bf.astype(mx.float32))
+    vals = bf_f32[got[-8:]]
+    assert vals.min() >= bf_f32[got[:-8]].max() - 0.02
+
+
+def test_wide_argpartition_small_k_and_argsort_correctness():
+    """Wide rows (> 1024): ArgPartition hits PartitionSmallKArg and ArgSort sorts fully."""
+    try:
+        import mlx.core as mx
+    except ImportError:
+        import pytest
+
+        pytest.skip("mlx unavailable")
+    rng = np.random.default_rng(19)
+    # Wide ArgPartition across f32, f16, bf16 (with ties)
+    for n in (2048, 4096):
+        row = rng.standard_normal(n).astype(np.float32)
+        for k in (1, 8, 64, 256):
+            _check(row, k)
+        row_ties = np.round(rng.standard_normal(n) * 4).astype(np.float32) / 4
+        _check(row_ties, 8)
+        for dt in (mx.float16, mx.bfloat16):
+            a = mx.array(row).astype(dt)
+            a_f32 = np.array(a.astype(mx.float32))
+            got = np.array(mx.argpartition(a, -8))
+            assert sorted(got.tolist()) == list(range(n))
+            vals = a_f32[got]
+            assert vals[:-8].max() <= vals[-8:].min()
+            assert vals[-8] == np.sort(a_f32)[-8]
+    # Wide ArgSort (kth = -1 in eval_gpu) must run the full sort, not PartitionSmallKArg
+    for dt in (mx.float32, mx.float16, mx.bfloat16):
+        a = mx.array(rng.standard_normal((2, 2048)).astype(np.float32)).astype(dt)
+        idx = np.array(mx.argsort(a, axis=-1))
+        a_f32 = np.array(a.astype(mx.float32))
+        for r in range(2):
+            assert sorted(idx[r].tolist()) == list(range(2048))
+            sorted_vals = a_f32[r][idx[r]]
+            assert np.all(sorted_vals[:-1] <= sorted_vals[1:])

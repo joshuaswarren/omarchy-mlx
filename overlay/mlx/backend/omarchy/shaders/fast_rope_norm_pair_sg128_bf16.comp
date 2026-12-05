@@ -1,0 +1,362 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Zero-barrier subgroup-per-row paired fused q/k RMSNorm + full-width
+// half-split RoPE for bf16 head_dim == 128 (dims == 128, half_dims == 64,
+// non-traditional, non-passthrough, even offsets and strides).
+//
+// Uses an exact 128-element butterfly reduction via subgroupShuffleXor
+// (strides 64->32->16->8->4->2->1 with precise ops) so the RMS reduction
+// tree is 0-ULP bit-identical to FastRopeNormBF16W128 and
+// FastRopeNormPairBF16W64 with zero shared memory and zero barriers.
+//
+// 64-thread WG = 2 subgroups (requiredSubgroupSize = 32):
+// - When time >= 16 (prefill): each subgroup owns one (b, t) position,
+//   computes (cos, sin) ONCE, and loops across all Q heads and all K heads
+//   at that position (40x less trig ALU for 32Q+8K GQA).
+// - When time < 16 (decode / short prompt): each subgroup owns one Q or K
+//   row (40 rows -> 20 WGs, filling all 20 cores of G16S in a single wave).
+
+#version 460
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_GOOGLE_include_directive : require
+#include "omarchy_trig.h"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InQ {
+  uint values[];
+} in_q;
+layout(set = 0, binding = 1, std430) readonly buffer InK {
+  uint values[];
+} in_k;
+layout(set = 0, binding = 2, std430) writeonly buffer OutQ {
+  uint values[];
+} out_q;
+layout(set = 0, binding = 3, std430) writeonly buffer OutK {
+  uint values[];
+} out_k;
+layout(set = 0, binding = 4, std430) readonly buffer WeightQ {
+  uint values[];
+} weight_q;
+layout(set = 0, binding = 5, std430) readonly buffer WeightK {
+  uint values[];
+} weight_k;
+layout(set = 0, binding = 6, std430) readonly buffer Offsets {
+  int values[];
+} offset_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+float bf16_lo(uint w) {
+  return uintBitsToFloat(w << 16u);
+}
+
+float bf16_hi(uint w) {
+  return uintBitsToFloat(w & 0xffff0000u);
+}
+
+uint bf16_bits(float value) {
+  uint bits = floatBitsToUint(value);
+  return isnan(value)
+      ? ((bits >> 16u) | 0x40u)
+      : ((bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u);
+}
+
+float rope_round(float value) {
+  return uintBitsToFloat(bf16_bits(value) << 16u);
+}
+
+// Exact 128-element binary-tree sum of squares matching fast_norm.comp
+// (strides 64, 32, 16, 8, 4, 2, 1) with zero barriers and zero shared memory.
+// IEEE-754 float addition is commutative, so every lane computes the exact
+// same bit-identical tree root as block_values[0].
+float tree_sum_128(float x0, float x1, float x2, float x3) {
+  precise float sq0 = x0 * x0;
+  precise float sq1 = x1 * x1;
+  precise float sq2 = x2 * x2;
+  precise float sq3 = x3 * x3;
+  // Stride 64: pair element i with element i + 64
+  precise float s0 = sq0 + sq2;
+  precise float s1 = sq1 + sq3;
+  // Strides 32, 16, 8, 4, 2: pair element i with element i + 2*k (lane ^ k)
+  s0 = s0 + subgroupShuffleXor(s0, 16u);
+  s1 = s1 + subgroupShuffleXor(s1, 16u);
+  s0 = s0 + subgroupShuffleXor(s0, 8u);
+  s1 = s1 + subgroupShuffleXor(s1, 8u);
+  s0 = s0 + subgroupShuffleXor(s0, 4u);
+  s1 = s1 + subgroupShuffleXor(s1, 4u);
+  s0 = s0 + subgroupShuffleXor(s0, 2u);
+  s1 = s1 + subgroupShuffleXor(s1, 2u);
+  s0 = s0 + subgroupShuffleXor(s0, 1u);
+  s1 = s1 + subgroupShuffleXor(s1, 1u);
+  // Stride 1: pair even and odd tree halves
+  precise float total = s0 + s1;
+  return total;
+}
+
+void process_row_q(
+    uint in_w,
+    uint out_w,
+    uint lane,
+    float eps,
+    bool forward,
+    float wt0,
+    float wt1,
+    float wt2,
+    float wt3,
+    float cos0,
+    float sin0,
+    float cos1,
+    float sin1) {
+  uint iw0 = in_q.values[in_w + lane];
+  uint iw1 = in_q.values[in_w + lane + 32u];
+  precise float x0 = bf16_lo(iw0);
+  precise float x1 = bf16_hi(iw0);
+  precise float x2 = bf16_lo(iw1);
+  precise float x3 = bf16_hi(iw1);
+
+  float row_sum = tree_sum_128(x0, x1, x2, x3);
+  precise float mean_sq = row_sum / 128.0;
+  precise float norm = inversesqrt(mean_sq + eps);
+
+  precise float wn0 = wt0 * norm;
+  precise float wn1 = wt1 * norm;
+  precise float wn2 = wt2 * norm;
+  precise float wn3 = wt3 * norm;
+
+  float r0 = rope_round(x0 * wn0);
+  float r1 = rope_round(x1 * wn1);
+  float r2 = rope_round(x2 * wn2);
+  float r3 = rope_round(x3 * wn3);
+
+  float o0, o1, o2, o3;
+  if (forward) {
+    o0 = rope_round(r0 * cos0) - rope_round(r2 * sin0);
+    o1 = rope_round(r1 * cos1) - rope_round(r3 * sin1);
+    o2 = rope_round(r0 * sin0) + rope_round(r2 * cos0);
+    o3 = rope_round(r1 * sin1) + rope_round(r3 * cos1);
+  } else {
+    o0 = rope_round(r2 * sin0) + rope_round(r0 * cos0);
+    o1 = rope_round(r3 * sin1) + rope_round(r1 * cos1);
+    o2 = rope_round(r2 * cos0) - rope_round(r0 * sin0);
+    o3 = rope_round(r3 * cos1) - rope_round(r1 * sin1);
+  }
+
+  out_q.values[out_w + lane] = bf16_bits(o0) | (bf16_bits(o1) << 16u);
+  out_q.values[out_w + lane + 32u] = bf16_bits(o2) | (bf16_bits(o3) << 16u);
+}
+
+void process_row_k(
+    uint in_w,
+    uint out_w,
+    uint lane,
+    float eps,
+    bool forward,
+    float wt0,
+    float wt1,
+    float wt2,
+    float wt3,
+    float cos0,
+    float sin0,
+    float cos1,
+    float sin1) {
+  uint iw0 = in_k.values[in_w + lane];
+  uint iw1 = in_k.values[in_w + lane + 32u];
+  precise float x0 = bf16_lo(iw0);
+  precise float x1 = bf16_hi(iw0);
+  precise float x2 = bf16_lo(iw1);
+  precise float x3 = bf16_hi(iw1);
+
+  float row_sum = tree_sum_128(x0, x1, x2, x3);
+  precise float mean_sq = row_sum / 128.0;
+  precise float norm = inversesqrt(mean_sq + eps);
+
+  precise float wn0 = wt0 * norm;
+  precise float wn1 = wt1 * norm;
+  precise float wn2 = wt2 * norm;
+  precise float wn3 = wt3 * norm;
+
+  float r0 = rope_round(x0 * wn0);
+  float r1 = rope_round(x1 * wn1);
+  float r2 = rope_round(x2 * wn2);
+  float r3 = rope_round(x3 * wn3);
+
+  float o0, o1, o2, o3;
+  if (forward) {
+    o0 = rope_round(r0 * cos0) - rope_round(r2 * sin0);
+    o1 = rope_round(r1 * cos1) - rope_round(r3 * sin1);
+    o2 = rope_round(r0 * sin0) + rope_round(r2 * cos0);
+    o3 = rope_round(r1 * sin1) + rope_round(r3 * cos1);
+  } else {
+    o0 = rope_round(r2 * sin0) + rope_round(r0 * cos0);
+    o1 = rope_round(r3 * sin1) + rope_round(r1 * cos1);
+    o2 = rope_round(r2 * cos0) - rope_round(r0 * sin0);
+    o3 = rope_round(r3 * cos1) - rope_round(r1 * sin1);
+  }
+
+  out_k.values[out_w + lane] = bf16_bits(o0) | (bf16_bits(o1) << 16u);
+  out_k.values[out_w + lane + 32u] = bf16_bits(o2) | (bf16_bits(o3) << 16u);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint lane = tid & 31u;
+  uint sg = tid >> 5u;
+
+  uint heads_q = params.shape[0];
+  uint heads_k = params.shape[1];
+  uint time = params.shape[2];
+  bool forward = (params.flags & 1u) != 0u;
+  bool q_tr = (params.flags & 4u) != 0u;
+  bool k_tr = (params.flags & 8u) != 0u;
+  float eps = uintBitsToFloat(params.operation);
+
+  float inv0 = exp(-float(2u * lane) * params.beta);
+  float inv1 = exp(-float(2u * lane + 1u) * params.beta);
+
+  uint sg_stride = gl_NumWorkGroups.x * 2u;
+  uint sg_idx = gl_WorkGroupID.x * 2u + sg;
+
+  if (time >= 16u) {
+    uint wq_w = params.matrix_n >> 1u;
+    uint wqw0 = weight_q.values[wq_w + lane];
+    uint wqw1 = weight_q.values[wq_w + lane + 32u];
+    precise float wqt0 = bf16_lo(wqw0);
+    precise float wqt1 = bf16_hi(wqw0);
+    precise float wqt2 = bf16_lo(wqw1);
+    precise float wqt3 = bf16_hi(wqw1);
+
+    uint wk_w = params.matrix_k >> 1u;
+    uint wkw0 = weight_k.values[wk_w + lane];
+    uint wkw1 = weight_k.values[wk_w + lane + 32u];
+    precise float wkt0 = bf16_lo(wkw0);
+    precise float wkt1 = bf16_hi(wkw0);
+    precise float wkt2 = bf16_lo(wkw1);
+    precise float wkt3 = bf16_hi(wkw1);
+
+    uint bt_count = params.lhs_size / heads_q;
+    uint q_in_s0_w = params.in_strides[0] >> 1u;
+    uint q_out_s0_w = params.out_strides[0] >> 1u;
+    uint k_in_s0_w = params.in_strides[2] >> 1u;
+    uint k_out_s0_w = params.out_strides[2] >> 1u;
+
+    for (uint bt = sg_idx; bt < bt_count; bt += sg_stride) {
+      uint b = bt / time;
+      uint t = bt - b * time;
+      float offset = float(offset_data.values[params.aux_offset + b * params.matrix_m]);
+      float position = params.alpha * (float(t) + offset);
+      float cos0 = rope_round(omarchy_trig_cos(position * inv0));
+      float sin0 = rope_round(omarchy_trig_sin(position * inv0));
+      float cos1 = rope_round(omarchy_trig_cos(position * inv1));
+      float sin1 = rope_round(omarchy_trig_sin(position * inv1));
+
+      uint q_mat0 = b * heads_q;
+      uint q_in_base0 = q_tr
+          ? (b * (time * params.in_strides[1]) + t * params.in_strides[1])
+          : (t * params.in_strides[1] + q_mat0 * params.in_strides[0]);
+      uint q_out_base0 = t * params.out_strides[1] + q_mat0 * params.out_strides[0];
+      uint q_in_w = (params.lhs_offset + q_in_base0) >> 1u;
+      uint q_out_w = (params.output_offset + q_out_base0) >> 1u;
+      for (uint h = 0u; h < heads_q; ++h) {
+        process_row_q(
+            q_in_w, q_out_w, lane, eps, forward,
+            wqt0, wqt1, wqt2, wqt3, cos0, sin0, cos1, sin1);
+        q_in_w += q_in_s0_w;
+        q_out_w += q_out_s0_w;
+      }
+
+      uint k_mat0 = b * heads_k;
+      uint k_in_base0 = k_tr
+          ? (b * (time * params.in_strides[3]) + t * params.in_strides[3])
+          : (t * params.in_strides[3] + k_mat0 * params.in_strides[2]);
+      uint k_out_base0 = t * params.out_strides[3] + k_mat0 * params.out_strides[2];
+      uint k_in_w = (params.rhs_offset + k_in_base0) >> 1u;
+      uint k_out_w = (params.aux_size + k_out_base0) >> 1u;
+      for (uint h = 0u; h < heads_k; ++h) {
+        process_row_k(
+            k_in_w, k_out_w, lane, eps, forward,
+            wkt0, wkt1, wkt2, wkt3, cos0, sin0, cos1, sin1);
+        k_in_w += k_in_s0_w;
+        k_out_w += k_out_s0_w;
+      }
+    }
+  } else {
+    for (uint row = sg_idx; row < params.count; row += sg_stride) {
+      bool q_side = row < params.lhs_size;
+      uint srow = q_side ? row : (row - params.lhs_size);
+      uint heads = q_side ? heads_q : heads_k;
+      bool tr = q_side ? q_tr : k_tr;
+      uint in_mat_stride = q_side ? params.in_strides[0] : params.in_strides[2];
+      uint in_time_stride = q_side ? params.in_strides[1] : params.in_strides[3];
+      uint out_mat_stride = q_side ? params.out_strides[0] : params.out_strides[2];
+      uint out_time_stride = q_side ? params.out_strides[1] : params.out_strides[3];
+      uint in_offset = q_side ? params.lhs_offset : params.rhs_offset;
+      uint out_offset = q_side ? params.output_offset : params.aux_size;
+
+      uint mat = srow / time;
+      uint t = srow - mat * time;
+      uint b = mat / heads;
+      uint head = mat - b * heads;
+
+      uint in_base = tr
+          ? (b * (time * in_time_stride) + t * in_time_stride + head * in_mat_stride)
+          : (t * in_time_stride + mat * in_mat_stride);
+      uint out_row = t * out_time_stride + mat * out_mat_stride;
+
+      float offset = float(offset_data.values[params.aux_offset + b * params.matrix_m]);
+      float position = params.alpha * (float(t) + offset);
+      float cos0 = rope_round(omarchy_trig_cos(position * inv0));
+      float sin0 = rope_round(omarchy_trig_sin(position * inv0));
+      float cos1 = rope_round(omarchy_trig_cos(position * inv1));
+      float sin1 = rope_round(omarchy_trig_sin(position * inv1));
+
+      if (q_side) {
+        uint w_w = params.matrix_n >> 1u;
+        uint ww0 = weight_q.values[w_w + lane];
+        uint ww1 = weight_q.values[w_w + lane + 32u];
+        process_row_q(
+            (in_offset + in_base) >> 1u,
+            (out_offset + out_row) >> 1u,
+            lane, eps, forward,
+            bf16_lo(ww0), bf16_hi(ww0), bf16_lo(ww1), bf16_hi(ww1),
+            cos0, sin0, cos1, sin1);
+      } else {
+        uint w_w = params.matrix_k >> 1u;
+        uint ww0 = weight_k.values[w_w + lane];
+        uint ww1 = weight_k.values[w_w + lane + 32u];
+        process_row_k(
+            (in_offset + in_base) >> 1u,
+            (out_offset + out_row) >> 1u,
+            lane, eps, forward,
+            bf16_lo(ww0), bf16_hi(ww0), bf16_lo(ww1), bf16_hi(ww1),
+            cos0, sin0, cos1, sin1);
+      }
+    }
+  }
+}

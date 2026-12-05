@@ -2678,6 +2678,86 @@ TEST_CASE("omarchy inkling ops: strided operands ride in_strides, no materialize
       CHECK(dc == (convres_split ? 2u : 1u));
     }
   }
+
+  // 4. inkling_gated_mul with padded channel-slice operands: x and g ride
+  //    in_strides/out_strides under flags bit 1 (non-t0213 strides).
+  for (int L : {1, 4}) {
+    const int B = 2, C = 9216, pad = 6;
+    array x_bank = make_arr({B, L, C + pad}, bfloat16);
+    array g_bank = make_arr({B, L, C + pad}, bfloat16, 1.5f);
+    eval({x_bank, g_bank});
+    array x_v = slice(x_bank, {0, 0, 0}, {B, L, C}, stream);
+    array g_v = slice(g_bank, {0, 0, 0}, {B, L, C}, stream);
+    array x_c = contiguous(x_v, false, stream);
+    array g_c = contiguous(g_v, false, stream);
+    eval({x_c, g_c});
+
+    array ref = fast::inkling_gated_mul(x_c, g_c, stream);
+    ref.eval();
+    const uint64_t d0 = dispatches();
+    array got = fast::inkling_gated_mul(x_v, g_v, stream);
+    got.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint64_t dc = dispatches() - d0;
+    CHECK(max_diff(got, ref) == 0.0);
+    if (fused_ready) CHECK(dc == 1u);
+  }
+
+  // 5. take: a padded-slice table rides per-dim in_strides + the gathered
+  //    axis stride in matrix_m; the dense indices are unchanged.
+  {
+    const int R = 8, C = 72, pad = 5;
+    array tab_bank = make_arr({R, C + pad}, bfloat16);
+    tab_bank.eval();
+    array tab_v = slice(tab_bank, {0, 0}, {R, C}, stream);
+    array tab_c = contiguous(tab_v, false, stream);
+    array idx = array({2, 0, 5, 1, 7, 3}, int32);
+    eval({tab_c, idx});
+
+    array ref = take(tab_c, idx, 0, stream);
+    ref.eval();
+    const uint64_t d0 = dispatches();
+    array got = take(tab_v, idx, 0, stream);
+    got.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint64_t dc = dispatches() - d0;
+    CHECK(max_diff(got, ref) == 0.0);
+    if (fused_ready) CHECK(dc == 1u);
+  }
+
+  // 6. inkling_dyn_short_conv with all four operands as padded slices:
+  //    st/x/dw/sw each ride their real strides under flags bit 1.
+  for (int L : {1, 4}) {
+    const int B = 2, C = 1024, K = 4, H = 8, pad = 6;
+    const float inv_s = 1.0f / std::sqrt(static_cast<float>(2 * K + 1));
+    array st_bank = make_arr({B, K - 1, C + pad}, bfloat16);
+    array x_bank = make_arr({B, L, C + pad}, bfloat16);
+    array dw_bank = make_arr({B, L, H * K + pad}, bfloat16, 0.4f);
+    array sw_bank = make_arr({K, C + pad}, bfloat16, 0.4f);
+    eval({st_bank, x_bank, dw_bank, sw_bank});
+    array st_v = slice(st_bank, {0, 0, 0}, {B, K - 1, C}, stream);
+    array x_v = slice(x_bank, {0, 0, 0}, {B, L, C}, stream);
+    array dw_v = slice(dw_bank, {0, 0, 0}, {B, L, H * K}, stream);
+    array sw_v = slice(sw_bank, {0, 0}, {K, C}, stream);
+    array st_c = contiguous(st_v, false, stream);
+    array x_c = contiguous(x_v, false, stream);
+    array dw_c = contiguous(dw_v, false, stream);
+    array sw_c = contiguous(sw_v, false, stream);
+    eval({st_c, x_c, dw_c, sw_c});
+
+    auto ref = fast::inkling_dyn_short_conv(
+        st_c, x_c, dw_c, sw_c, H, inv_s, stream);
+    eval(ref);
+    const uint64_t d0 = dispatches();
+    auto got = fast::inkling_dyn_short_conv(
+        st_v, x_v, dw_v, sw_v, H, inv_s, stream);
+    eval(got);
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint64_t dc = dispatches() - d0;
+    CHECK(max_diff(got[0], ref[0]) == 0.0);
+    CHECK(max_diff(got[1], ref[1]) == 0.0);
+    if (fused_ready) CHECK(dc == 1u);
+  }
 }
 
 TEST_CASE("InklingMoeRouterTopK handles top_k > E without OOB access") {
