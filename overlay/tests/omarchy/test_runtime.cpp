@@ -2650,6 +2650,53 @@ TEST_CASE("coalesced signals on one event dedup to a single submission") {
   omarchy::allocator().free(buf);
 }
 
+TEST_CASE("submit packing merges consecutive budget-closed batches into one vkQueueSubmit") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  // A one-node work budget closes every node on its own via
+  // "batch_over_budget" — the only close reason the packer stages, so
+  // the whole chain is pack-eligible.
+  omarchy::batch_work_budget_test_override().store(1);
+  Stream s = new_stream(Device::gpu);
+  auto run_chain = [&]() {
+    auto x = ones({64}, float32, s);
+    for (int i = 0; i < 16; ++i) {
+      x = add(x, ones({64}, float32, s), s);
+    }
+    x.eval();
+    synchronize(s);
+    return x;
+  };
+
+  ::setenv("MLX_OMARCHY_SUBMIT_PACK", "1", 1);
+  const uint64_t subs0 = omarchy::trace::counters().vk_submissions.load();
+  auto a = run_chain();
+  const uint64_t solo =
+      omarchy::trace::counters().vk_submissions.load() - subs0;
+
+  ::setenv("MLX_OMARCHY_SUBMIT_PACK", "2", 1);
+  const uint64_t merged0 =
+      omarchy::trace::counters().submit_pack_merged.load();
+  const uint64_t subs1 = omarchy::trace::counters().vk_submissions.load();
+  auto b = run_chain();
+  const uint64_t packed =
+      omarchy::trace::counters().vk_submissions.load() - subs1;
+  const uint64_t merged =
+      omarchy::trace::counters().submit_pack_merged.load() - merged0;
+
+  omarchy::batch_work_budget_test_override().store(-1);
+  ::unsetenv("MLX_OMARCHY_SUBMIT_PACK");
+
+  CHECK(merged > 0);
+  CHECK(packed < solo);
+  // Roughly half the submits when every batch pairs up (plus the
+  // finalize flush both arms pay).
+  CHECK(packed <= solo / 2 + 2);
+  CHECK(allclose(a, b).item<bool>());
+}
+
 TEST_CASE("handler-only commit runs handlers after prior queue work") {
   if (!gpu::is_available()) {
     skip("no qualifying Vulkan device.");

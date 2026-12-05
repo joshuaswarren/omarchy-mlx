@@ -20,6 +20,11 @@ struct Counters {
   std::atomic<uint64_t> gpu_primitive_dispatches{0};
   // Number of vkQueueSubmit calls made by the backend.
   std::atomic<uint64_t> vk_submissions{0};
+  // Command buffers submitted packed into a vkQueueSubmit that carried
+  // more than one of them (MLX_OMARCHY_SUBMIT_PACK). Each merged call
+  // increments once per covered command buffer beyond the first, so
+  // vk_submissions + submit_pack_merged tracks total batches closed.
+  std::atomic<uint64_t> submit_pack_merged{0};
   // Number of recorded vkCmdCopyBuffer commands.
   std::atomic<uint64_t> vk_buffer_copies{0};
   // Number of recorded vkCmdFillBuffer commands.

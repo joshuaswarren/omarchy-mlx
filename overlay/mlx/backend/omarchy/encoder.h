@@ -492,7 +492,7 @@ class MLX_API CommandEncoder
 
   bool needs_commit() const {
     std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
-    return node_count_ > 0;
+    return node_count_ > 0 || !staged_.empty();
   }
 
   // Deferred event signals (defer_commits_enabled): an Event::signal that
@@ -556,7 +556,7 @@ class MLX_API CommandEncoder
     std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
     return !recording_ && pending_.empty() && wait_semaphores_.empty() &&
         signal_semaphores_.empty() && completed_handlers_.empty() &&
-        batch_buffers_.empty();
+        batch_buffers_.empty() && staged_.empty();
   }
 
   // Record a device-to-device buffer copy. Both buffers must have
@@ -666,7 +666,7 @@ class MLX_API CommandEncoder
   // work. Host reads of input bytes are then sound.
   bool synchronized() const {
     std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
-    return node_count_ == 0 &&
+    return node_count_ == 0 && staged_.empty() &&
         (last_completion_ == 0 ||
          device_.completions().drained_value() >= last_completion_);
   }
@@ -721,6 +721,36 @@ class MLX_API CommandEncoder
     VkEvent started{VK_NULL_HANDLE};
     uint64_t in_flight{0};
   };
+  // in_flight sentinel for a slot whose command buffer is closed but
+  // still staged (packed-submit pending): not reusable, and never a
+  // valid wait target because no completion value exists for it yet.
+  static constexpr uint64_t kStagedInFlight = UINT64_MAX;
+
+  // A closed batch held back from vkQueueSubmit so the next submission
+  // can carry several command buffers in one call (Borealis joins them
+  // into a single kernel ioctl, halving the per-boundary transition
+  // cost at the ~125 us floor). No completion value is reserved at
+  // stage time: reservations happen contiguously inside the queue lock
+  // at flush so timeline signal order always matches queue order.
+  struct StagedSubmit {
+    VkCommandBuffer cmd{VK_NULL_HANDLE};
+    int slot{-1};
+    int resnorm_slot{-1};
+    std::unordered_set<VulkanBuffer*> batch_buffers;
+    std::vector<VkSemaphore> wait_sems;
+    std::vector<uint64_t> wait_values;
+    std::vector<VkSemaphore> signal_sems;
+    std::vector<uint64_t> signal_values;
+    std::vector<PendingSemaphore> pending_signals;
+    std::vector<std::shared_ptr<void>> keepalive;
+    std::vector<std::function<void()>> handlers;
+    VkEvent started{VK_NULL_HANDLE};
+  };
+  std::vector<StagedSubmit> staged_;
+  // Max command buffers per vkQueueSubmit (MLX_OMARCHY_SUBMIT_PACK,
+  // default 2; 1 restores one-buffer-per-submit behavior).
+  static int submit_pack_limit();
+  void reset_batch_state();
 
   // Descriptor-set pool cache: sets are allocated from a large pool that
   // is created once per kDescriptorSetsPerPool dispatches instead of a

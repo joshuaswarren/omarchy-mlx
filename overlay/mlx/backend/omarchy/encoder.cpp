@@ -409,6 +409,12 @@ void CommandEncoder::join_last_completion(const char* reason) {
   uint64_t value;
   {
     std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
+    // Staged (packed) batches carry work the joiner may be about to read:
+    // flush them onto the queue before evaluating the join target so the
+    // host wait below covers them.
+    if (!staged_.empty()) {
+      submit("staged_join_flush");
+    }
     value = last_completion_;
   }
   if (env_set("MLX_OMARCHY_TRACE_DISPATCH")) {
@@ -460,21 +466,36 @@ void CommandEncoder::ensure_recording() {
   // 2026-09-02 profile attributed to per-record joins.
   auto& completions = device_.completions();
   int chosen = -1;
-  uint64_t oldest_value = UINT64_MAX;
-  int oldest = -1;
-  for (int i = 0; i < kInFlightCommandBuffers; ++i) {
-    uint64_t value = slots_[i].in_flight;
-    if (value == 0 || completions.drained_value() >= value) {
-      slots_[i].in_flight = 0;
-      chosen = i;
+  // Staged (packed-submit pending) slots are neither reusable nor
+  // waitable: they have no completion value until their merged submit.
+  // When every free slot is either in flight or staged, flush the stage
+  // so the join below can only block on real submissions — never on a
+  // value that does not exist yet.
+  for (int attempt = 0; attempt < 2 && chosen < 0; ++attempt) {
+    uint64_t oldest_value = UINT64_MAX;
+    int oldest = -1;
+    for (int i = 0; i < kInFlightCommandBuffers; ++i) {
+      uint64_t value = slots_[i].in_flight;
+      if (value == kStagedInFlight) {
+        continue;
+      }
+      if (value == 0 || completions.drained_value() >= value) {
+        slots_[i].in_flight = 0;
+        chosen = i;
+        break;
+      }
+      if (value < oldest_value) {
+        oldest_value = value;
+        oldest = i;
+      }
+    }
+    if (chosen >= 0) {
       break;
     }
-    if (value < oldest_value) {
-      oldest_value = value;
-      oldest = i;
+    if (attempt == 0 && !staged_.empty()) {
+      submit("staged_slot_flush");
+      continue;
     }
-  }
-  if (chosen < 0) {
     {
       timeline::ScopedEvent tl_slot(
           timeline::Kind::CmdBegin,
@@ -501,6 +522,29 @@ void CommandEncoder::ensure_recording() {
     VKX_CHECK(vk::device_table().BeginCommandBuffer(cmd_, &bi));
     vk::device_table().CmdSetEvent(
         cmd_, slots_[chosen].started, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    if (!staged_.empty()) {
+      // This command buffer will be packed into the same vkQueueSubmit
+      // as the staged sibling(s). CBs in one submit get execution order
+      // but no implicit memory dependency: the sibling's timeline wait
+      // that used to carry visibility is gone, so emit the equivalent
+      // dependency at the head before any dispatch records.
+      VkMemoryBarrier head{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+      head.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+      head.dstAccessMask =
+          VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+      vk::device_table().CmdPipelineBarrier(
+          cmd_,
+          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+          0,
+          1,
+          &head,
+          0,
+          nullptr,
+          0,
+          nullptr);
+      trace::counters().barriers_emitted++;
+    }
   }
   prof::get().on_begin(
       this, chosen, cmd_, begin_t0 != 0 ? prof::host_ns() - begin_t0 : 0);
@@ -753,21 +797,32 @@ ComputeBinding CommandEncoder::resnorm_ticket_binding() {
   if (resnorm_ticket_slot_ < 0) {
     auto& completions = device_.completions();
     int chosen = -1;
-    uint64_t oldest_value = UINT64_MAX;
-    int oldest = 0;
-    for (int i = 0; i < kInFlightCommandBuffers; ++i) {
-      uint64_t value = resnorm_ticket_in_flight_[i];
-      if (value == 0 || completions.drained_value() >= value) {
-        resnorm_ticket_in_flight_[i] = 0;
-        chosen = i;
+    // Staged tickets carry the sentinel: busy, but not yet waitable.
+    for (int attempt = 0; attempt < 2 && chosen < 0; ++attempt) {
+      uint64_t oldest_value = UINT64_MAX;
+      int oldest = 0;
+      for (int i = 0; i < kInFlightCommandBuffers; ++i) {
+        uint64_t value = resnorm_ticket_in_flight_[i];
+        if (value == kStagedInFlight) {
+          continue;
+        }
+        if (value == 0 || completions.drained_value() >= value) {
+          resnorm_ticket_in_flight_[i] = 0;
+          chosen = i;
+          break;
+        }
+        if (value < oldest_value) {
+          oldest_value = value;
+          oldest = i;
+        }
+      }
+      if (chosen >= 0) {
         break;
       }
-      if (value < oldest_value) {
-        oldest_value = value;
-        oldest = i;
+      if (attempt == 0 && !staged_.empty()) {
+        submit("staged_ticket_flush");
+        continue;
       }
-    }
-    if (chosen < 0) {
       completions.wait(oldest_value);
       resnorm_ticket_in_flight_[oldest] = 0;
       chosen = oldest;
@@ -1719,7 +1774,8 @@ void CommandEncoder::commit(const char* reason) {
     std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
 
   if (!recording_ && pending_.empty() && wait_semaphores_.empty() &&
-      signal_semaphores_.empty() && completed_handlers_.empty()) {
+      signal_semaphores_.empty() && completed_handlers_.empty() &&
+      staged_.empty()) {
     trace::counters().commit_calls_noop++;
     if (env_set("MLX_OMARCHY_TRACE_DISPATCH")) {
       fprintf(stderr, "[rtmod] COMMIT-NOOP\n");
@@ -1776,6 +1832,43 @@ ComputeBinding CommandEncoder::sdpa_merge_counters(uint32_t heads) {
   auto* vb = static_cast<VulkanBuffer*>(sdpa_counter_buf_.ptr());
   return ComputeBinding{
       vb->buffer, 0u, static_cast<VkDeviceSize>(sdpa_counter_words_) * sizeof(uint32_t), vb};
+}
+
+int CommandEncoder::submit_pack_limit() {
+  const char* e = env_str("MLX_OMARCHY_SUBMIT_PACK");
+  if (!e) {
+    return 2;
+  }
+  int v = atoi(e);
+  return v < 1 ? 1 : v;
+}
+
+void CommandEncoder::reset_batch_state() {
+  recording_ = false;
+  node_count_ = 0;
+  batch_work_ = 0;
+  batch_has_prefill_ = false;
+  batch_has_moe_gather_ = false;
+  pending_.clear();
+  // Phase-1 records have no consumer yet; bound the vector at the batch
+  // boundary like every other per-batch list.
+  dep_records_.clear();
+  wait_semaphores_.clear();
+  signal_semaphores_.clear();
+  completed_handlers_.clear();
+  // Drop the tracker at the submission boundary (M2D-6, phase 3): every
+  // submission already waits on this stream's previous completion at
+  // ALL_COMMANDS, so a carried range can never be a live hazard - it can
+  // only alias a recycled VkBuffer and false-fire the next head barrier.
+  // That is the 9B stall map's ResNorm -> Word edge: the decode loop
+  // closes a submission between them each layer and the carried set
+  // barriered 100% of the time on provably-dead ranges. Cleared state
+  // means the next head always rides the in-order wait. Clears the
+  // PAR-96 widen cache too: its entries were noted against this batch's
+  // tracker epochs and pending nodes, so a survivor can only hit on a
+  // recycled VkBuffer handle and return a stale f32 activation.
+  reset_dependency_tracking();
+  transfer_since_barrier_ = false;
 }
 
 void CommandEncoder::submit(const char* reason) {
@@ -1845,20 +1938,6 @@ void CommandEncoder::submit(const char* reason) {
     wait_sems.push_back(pending.semaphore);
     wait_values.push_back(pending.value);
   }
-  wait_stages.assign(wait_sems.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-
-  VkTimelineSemaphoreSubmitInfo timeline{
-      VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
-  timeline.waitSemaphoreValueCount = static_cast<uint32_t>(wait_values.size());
-  timeline.pWaitSemaphoreValues = wait_values.data();
-
-  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-  si.pNext = &timeline;
-  si.waitSemaphoreCount = static_cast<uint32_t>(wait_sems.size());
-  si.pWaitSemaphores = wait_sems.data();
-  si.pWaitDstStageMask = wait_stages.data();
-  si.commandBufferCount = recording_ ? 1u : 0u;
-  si.pCommandBuffers = recording_ ? &cmd_ : nullptr;
 
   // Every submission also signals the device completion timeline; user
   // (event) signals ride along in the same submission, in order.
@@ -1888,6 +1967,11 @@ void CommandEncoder::submit(const char* reason) {
       signal_values.push_back(pending.value);
     }
   }
+  // This batch's own signal list (no staged merges, no completion
+  // signal): the resubmit-retain payload below needs the per-batch view
+  // even when this vkQueueSubmit covers several batches.
+  std::vector<VkSemaphore> own_signal_sems = signal_sems;
+  std::vector<uint64_t> own_signal_values = signal_values;
 
   // Ownership moves to the dispatcher entry: each pending-semaphore
   // keepalive keeps its Event alive, and handlers run on the completion
@@ -1907,6 +1991,103 @@ void CommandEncoder::submit(const char* reason) {
     keepalive.push_back(std::move(pending.keepalive));
   }
 
+  // Submit packing (MLX_OMARCHY_SUBMIT_PACK, default 2): a batch closed
+  // only by the work budget stages instead of submitting on its own.
+  // The next submission carries every staged command buffer in the same
+  // vkQueueSubmit, which Borealis joins into a single kernel ioctl —
+  // one ~125 us queue-side transition per pack instead of one per
+  // batch. Hard boundaries still drain the stage: every non-budget
+  // submit reaches the merge below, and the join/slot-pressure paths
+  // call submit() with nothing new recorded to flush it first.
+  if (was_recording && strcmp(reason, "batch_over_budget") == 0 &&
+      static_cast<int>(staged_.size()) + 1 < submit_pack_limit()) {
+    StagedSubmit st;
+    st.cmd = cmd_;
+    st.slot = current_slot_;
+    st.resnorm_slot = resnorm_ticket_slot_;
+    st.batch_buffers.swap(batch_buffers_);
+    st.wait_sems = std::move(wait_sems);
+    st.wait_values = std::move(wait_values);
+    st.signal_sems = std::move(signal_sems);
+    st.signal_values = std::move(signal_values);
+    st.pending_signals = std::move(signal_semaphores_);
+    st.keepalive = std::move(keepalive);
+    st.handlers = std::move(completed_handlers_);
+    st.started = slots_[current_slot_].started;
+    staged_.push_back(std::move(st));
+    slots_[current_slot_].in_flight = kStagedInFlight;
+    if (resnorm_ticket_slot_ >= 0) {
+      resnorm_ticket_in_flight_[resnorm_ticket_slot_] = kStagedInFlight;
+      resnorm_ticket_slot_ = -1;
+    }
+    trace::counters().submit_pack_merged++;
+    // deferred_signals_pending_ stays set: the staged entry still owes
+    // its signals a submission, and the registry flush path must keep
+    // reaching this encoder until the merged submit publishes them.
+    reset_batch_state();
+    prof::get().on_submit_boundary(0, close_t, 0, 0);
+    prof::get().on_submit_end(
+        this,
+        0,
+        submit_t0 != 0 ? prof::host_ns() - submit_t0 : 0,
+        -1);
+    return;
+  }
+
+  // Merge staged batches ahead of this submission, in stage order.
+  // Every staged wait value predates this submission (the covered
+  // completion values do not exist until reserved below), so a merged
+  // submit can never wait on itself; order inside the wait array is
+  // irrelevant to correctness.
+  std::vector<VkCommandBuffer> pack_cmds;
+  if (!staged_.empty()) {
+    pack_cmds.reserve(staged_.size() + 1);
+    for (auto& st : staged_) {
+      pack_cmds.push_back(st.cmd);
+      wait_sems.insert(
+          wait_sems.end(), st.wait_sems.begin(), st.wait_sems.end());
+      wait_values.insert(
+          wait_values.end(), st.wait_values.begin(), st.wait_values.end());
+      for (size_t i = 0; i < st.signal_sems.size(); ++i) {
+        bool merged = false;
+        for (size_t j = 0; j < signal_sems.size(); ++j) {
+          if (signal_sems[j] == st.signal_sems[i]) {
+            if (st.signal_values[i] > signal_values[j]) {
+              signal_values[j] = st.signal_values[i];
+            }
+            merged = true;
+            break;
+          }
+        }
+        if (!merged) {
+          signal_sems.push_back(st.signal_sems[i]);
+          signal_values.push_back(st.signal_values[i]);
+        }
+      }
+    }
+  }
+  if (was_recording) {
+    pack_cmds.push_back(cmd_);
+  }
+  wait_stages.assign(wait_sems.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+
+  VkTimelineSemaphoreSubmitInfo timeline{
+      VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+  timeline.waitSemaphoreValueCount = static_cast<uint32_t>(wait_values.size());
+  timeline.pWaitSemaphoreValues = wait_values.data();
+
+  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  si.pNext = &timeline;
+  si.waitSemaphoreCount = static_cast<uint32_t>(wait_sems.size());
+  si.pWaitSemaphores = wait_sems.data();
+  si.pWaitDstStageMask = wait_stages.data();
+  si.commandBufferCount = static_cast<uint32_t>(pack_cmds.size());
+  si.pCommandBuffers = pack_cmds.empty() ? nullptr : pack_cmds.data();
+
+  // One reserved completion value per covered batch (staged + current),
+  // filled inside the queue lock; only the last is signaled so signal
+  // order along the queue always matches queue order.
+  std::vector<uint64_t> pack_values;
   {
     // VkQueue is externally synchronized: the lock covers completion-value
     // assignment (timeline signals must increase along the queue) through
@@ -1929,7 +2110,12 @@ void CommandEncoder::submit(const char* reason) {
           encoder_id_);
       omarchy::allocator().flush_noncoherent(device_.handle());
     }
-    uint64_t completion_value = device_.completions().reserve();
+    pack_values.clear();
+    pack_values.reserve(staged_.size() + 1);
+    for (size_t i = 0; i <= staged_.size(); ++i) {
+      pack_values.push_back(device_.completions().reserve());
+    }
+    uint64_t completion_value = pack_values.back();
     // GPU work is now in flight: keep the CPU complex out of the deep idle
     // state while it runs (T8103 GPU performance state; cpu_pd_hold.h).
     cpu_pd_hold_note_submit(device_, completion_value);
@@ -1944,6 +2130,10 @@ void CommandEncoder::submit(const char* reason) {
           timeline::SubKind::StampBatch,
           encoder_id_,
           static_cast<uint64_t>(batch_buffers_.size()));
+      for (size_t i = 0; i < staged_.size(); ++i) {
+        omarchy::allocator().stamp_batch(
+            staged_[i].batch_buffers, pack_values[i]);
+      }
       omarchy::allocator().stamp_batch(batch_buffers_, completion_value);
     }
     batch_buffers_.clear();
@@ -2078,12 +2268,15 @@ void CommandEncoder::submit(const char* reason) {
       completed_handlers_.clear();
       deferred_signals_pending_ = false;
       reset_dependency_tracking();
+      staged_.clear();
       // The reserved completion value can never signal GPU-side: without
       // a pending entry, later joins would block on drained_value_
       // forever. Publish the empty entry - its waiters get the typed
       // watchdog error instead of an unbounded join (reserved values must
       // always have a completion entry).
-      device_.completions().enqueue(completion_value, {}, {});
+      for (auto covered_value : pack_values) {
+        device_.completions().enqueue(covered_value, {}, {});
+      }
       throw;
     }
     // Publish only after the submit: the dispatcher must never wait on a
@@ -2091,14 +2284,45 @@ void CommandEncoder::submit(const char* reason) {
     // Retain everything the batch put on the queue so the watchdog's
     // recovery ladder can resubmit it if Honeykrisp drops the submission
     // (erased when the completion drains).
+    for (size_t i = 0; i < staged_.size(); ++i) {
+      auto& st = staged_[i];
+      CompletionDispatcher::ResubmitBatch batch;
+      batch.value = pack_values[i];
+      batch.cmd = st.cmd;
+      batch.wait_sems = st.wait_sems;
+      batch.wait_values = st.wait_values;
+      batch.signal_sems = st.signal_sems;
+      batch.signal_values = st.signal_values;
+      batch.signal_sems.push_back(completion_sem);
+      batch.signal_values.push_back(pack_values[i]);
+      device_.completions().retain_for_resubmit(
+          pack_values[i], std::move(batch));
+      for (auto& pending : st.pending_signals) {
+        if (pending.on_submit) {
+          pending.on_submit(pack_values[i]);
+        }
+      }
+      device_.completions().enqueue(
+          pack_values[i],
+          std::move(st.keepalive),
+          std::move(st.handlers),
+          st.started);
+      slots_[st.slot].in_flight = pack_values[i];
+      if (st.resnorm_slot >= 0) {
+        resnorm_ticket_in_flight_[st.resnorm_slot] = pack_values[i];
+      }
+    }
+    staged_.clear();
     {
       CompletionDispatcher::ResubmitBatch batch;
       batch.value = completion_value;
       batch.cmd = recording_ ? cmd_ : VK_NULL_HANDLE;
       batch.wait_sems = wait_sems;
       batch.wait_values = wait_values;
-      batch.signal_sems = signal_sems;
-      batch.signal_values = signal_values;
+      batch.signal_sems = own_signal_sems;
+      batch.signal_values = own_signal_values;
+      batch.signal_sems.push_back(completion_sem);
+      batch.signal_values.push_back(completion_value);
       device_.completions().retain_for_resubmit(
           completion_value, std::move(batch));
     }
@@ -2142,32 +2366,8 @@ void CommandEncoder::submit(const char* reason) {
     }
   }
 
-  recording_ = false;
-  node_count_ = 0;
-  batch_work_ = 0;
-  batch_has_prefill_ = false;
-  batch_has_moe_gather_ = false;
-  pending_.clear();
-  // Phase-1 records have no consumer yet; bound the vector at the batch
-  // boundary like every other per-batch list.
-  dep_records_.clear();
-  wait_semaphores_.clear();
-  signal_semaphores_.clear();
-  completed_handlers_.clear();
+  reset_batch_state();
   deferred_signals_pending_ = false;
-  // Drop the tracker at the submission boundary (M2D-6, phase 3): every
-  // submission already waits on this stream's previous completion at
-  // ALL_COMMANDS, so a carried range can never be a live hazard - it can
-  // only alias a recycled VkBuffer and false-fire the next head barrier.
-  // That is the 9B stall map's ResNorm -> Word edge: the decode loop
-  // closes a submission between them each layer and the carried set
-  // barriered 100% of the time on provably-dead ranges. Cleared state
-  // means the next head always rides the in-order wait. Clears the
-  // PAR-96 widen cache too: its entries were noted against this batch's
-  // tracker epochs and pending nodes, so a survivor can only hit on a
-  // recycled VkBuffer handle and return a stale f32 activation.
-  reset_dependency_tracking();
-  transfer_since_barrier_ = false;
   prof::get().on_submit_boundary(submitted, close_t, queue_t0, queue_t1);
   prof::get().on_submit_end(
       this,
