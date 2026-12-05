@@ -113,6 +113,11 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-python-package.patch"
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-io-device.patch"
+# io read batches: 32 MiB batches left every sub-32 MiB weight tensor read
+# serial (~2.3 GB/s vs ~15 GB/s over the shared pread pool); 2 MiB batches
+# parallelize the per-layer materialization reads on the eval thread.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-io-read-batches.patch"
 # desc_use_count: lets the fused planner refuse to fold away a node that
 # is still held outside the graph (RMSNorm -> RoPE fold).
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
