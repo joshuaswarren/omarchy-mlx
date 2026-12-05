@@ -1030,6 +1030,8 @@ struct UnitWeightFold {
   std::shared_ptr<Primitive> prim;
   std::vector<array> inputs;
   enum class State : uint8_t { pending, done, replayed } state{State::pending};
+};
+
 // Fused MoE GatherQMM(gate) + GatherQMM(up) + SwiGLU:
 //   gate = GatherQMM(x, gate_w, gate_s, gate_b, lhs, rhs, bits=4, gs=64, T)
 //   up   = GatherQMM(x, up_w,   up_s,   up_b,   lhs, rhs, bits=4, gs=64, T)
@@ -2949,6 +2951,8 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
       return std::nullopt;
     }
     tmpl.unit_weight_folds.push_back(UnitWeightTmpl{*add_idx, *base_ref});
+  }
+
   // 13. GatherQMM SwiGLU folds.
   tmpl.gather_swiglu_folds.reserve(state.gather_swiglu_folds.size());
   for (const auto& f : state.gather_swiglu_folds) {
@@ -3624,6 +3628,8 @@ bool instantiate_fold_plan(
         add_node.primitive_ptr(),
         add_node.inputs(),
         UnitWeightFold::State::pending});
+  }
+
   // 13. GatherQMM SwiGLU folds.
   state.gather_swiglu_folds.reserve(tmpl.gather_swiglu_folds.size());
   for (size_t fi = 0; fi < tmpl.gather_swiglu_folds.size(); ++fi) {
