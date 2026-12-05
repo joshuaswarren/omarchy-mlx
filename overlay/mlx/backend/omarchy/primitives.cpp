@@ -13869,7 +13869,8 @@ bool dispatch_quantized_gemv_group(
     ResNormPlan* res_norm,
     bool* res_norm_done,
     RopeEpiPlan* rope_epi,
-    bool* rope_epi_done) {
+    bool* rope_epi_done,
+    const GegluParams* geglu) {
   if (res_norm_done) {
     *res_norm_done = false;
   }
@@ -13894,6 +13895,10 @@ bool dispatch_quantized_gemv_group(
   if (swiglu_out &&
       (members.size() != 2 || members[0].epilogue || members[1].epilogue ||
        members[0].node.dtype() == float32)) {
+    return false;
+  }
+  if (geglu != nullptr &&
+      (!swiglu_out || members[0].node.dtype() != bfloat16)) {
     return false;
   }
   auto& encoder = get_command_encoder(stream);
@@ -14618,6 +14623,11 @@ bool dispatch_quantized_gemv_group(
     // of both weights, so the gate count is weight 0's alone.
     total_groups = (params.shape[0] + group_columns - 1u) / group_columns;
     params.flags |= 65536u;
+    if (geglu != nullptr) {
+      params.flags |= 0x2000000u;
+      params.alpha = geglu->c_cubic;
+      params.beta = geglu->c_sqrt2pi;
+    }
   }
   if (total_groups > kMaxComputeGroupCountX) {
     return false;

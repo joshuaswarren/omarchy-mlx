@@ -836,6 +836,9 @@ struct GemvGroup {
   // exactly a chain's gate and up projections. The one dispatch writes
   // silu(gate) * up into this array and no swiglu dispatch exists.
   std::optional<array> swiglu_out;
+  // Approximate GeGLU epilogue parameters when the paired epilogue computes
+  // gelu_approx(gate) * up instead of silu(gate) * up.
+  std::optional<GegluParams> geglu;
   // Out-gate prologue fold: set at plan time when the group's shared x
   // is the deleted Multiply(Sigmoid(gate), out) output. The one
   // dispatch reads gate and out directly and rebuilds x per workgroup.
@@ -1660,6 +1663,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(std::getenv("MLX_OMARCHY_PROLOGUE_NORM"));
   mix_env(omarchy::env_str("MLX_OMARCHY_MOE_WEIGHTED_SUM"));
   mix_env(omarchy::env_str("MLX_OMARCHY_MOE_ROUTER_FUSE"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_QMM_GEGLU_FUSION"));
   mix_env(omarchy::env_str("MLX_OMARCHY_RMSNORM_UNIT_WEIGHT"));
 }
 
@@ -1735,6 +1739,14 @@ FoldPlanKey compute_fold_plan_key_impl(
         h.mix(static_cast<uint64_t>(inp.ndim()));
         for (int ax = 0; ax < inp.ndim(); ++ax) {
           h.mix(static_cast<uint64_t>(inp.shape(ax)));
+        }
+        if (inp.size() == 1 && !inp.has_primitive() &&
+            inp.data_shared_ptr() != nullptr) {
+          if (inp.dtype() == bfloat16) {
+            h.mix(0x5ca1bf16ull ^ static_cast<uint64_t>(inp.data<uint16_t>()[0]));
+          } else if (inp.dtype() == float32) {
+            h.mix(0x5ca1f320ull ^ static_cast<uint64_t>(inp.data<uint32_t>()[0]));
+          }
         }
       }
     }
@@ -1894,6 +1906,7 @@ struct GemvGroupTmpl {
   std::vector<GemvMemberTmpl> members;
   int32_t swiglu_out_idx{-1};
   std::vector<uint32_t> swiglu_role_indices;
+  std::optional<GegluParams> geglu;
   std::optional<OutgateTmpl> outgate;
   std::optional<ResNormTmpl> res_norm;
   std::optional<RopeEpiTmpl> rope_epi;
@@ -2228,6 +2241,7 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
       }
       gt.swiglu_out_idx = static_cast<int32_t>(*sw_idx);
       gt.swiglu_role_indices = std::move(extra_gemv_roles[gi]);
+      gt.geglu = g.geglu;
     }
     if (g.outgate) {
       auto x_idx = find_tape_pos(g.outgate->x.id(), id_map);
@@ -2817,7 +2831,21 @@ bool instantiate_fold_plan(
       group.members.push_back(std::move(member));
     }
     if (gt.swiglu_out_idx >= 0) {
+      if (gt.geglu) {
+        if (gt.members.size() != 2 ||
+            !rope_norm_fold_node_private(tape[gt.members[0].node_idx], 4) ||
+            !rope_norm_fold_node_private(tape[gt.members[1].node_idx], 2)) {
+          return false;
+        }
+        for (uint32_t ri : gt.swiglu_role_indices) {
+          if (static_cast<int32_t>(ri) != gt.swiglu_out_idx &&
+              !rope_norm_fold_node_private(tape[ri], 1)) {
+            return false;
+          }
+        }
+      }
       group.swiglu_out = tape[gt.swiglu_out_idx];
+      group.geglu = gt.geglu;
       for (uint32_t ri : gt.swiglu_role_indices) {
         state.gemv_roles.put_if_absent(tape[ri].id(), gi);
       }
@@ -4160,6 +4188,248 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           state->gemv_roles.put_if_absent(id, gi);
         }
         break;
+      }
+    }
+  }
+  // Approximate GeGLU epilogue attachment on 2-member bf16 decode GEMV groups:
+  //   gate = QMM(x, W_gate), up = QMM(x, W_up)
+  //   out  = ((0.5 * gate) * (1.0 + tanh(c_sqrt2pi * (gate + c_cubic * gate^3)))) * up
+  // Fuses gate_proj + up_proj + all 9 GeGLU ops into ONE paired GEMV dispatch
+  // (QmmVecQ4Swiglu / QmmVecQ4Multi with flags bit 25, 0-ULP bit-identical).
+  // Default ON; MLX_OMARCHY_QMM_GEGLU_FUSION=0 disables.
+  {
+    const char* qg_env = omarchy::env_str("MLX_OMARCHY_QMM_GEGLU_FUSION");
+    const bool qg_enabled =
+        (qg_env == nullptr || qg_env[0] == '\0' || std::strcmp(qg_env, "0") != 0);
+    if (qg_enabled && !state->gemv_groups.empty()) {
+      auto use_count = [&](const array& value) {
+        auto* it = uses.find(value.id());
+        return it == nullptr ? size_t{0} : *it;
+      };
+      auto read_bf16_scalar = [&](const array& ref, float& out_val) -> bool {
+        const array* src = &ref;
+        if (const array* n = lookup(ref);
+            n != nullptr && is_op(n, typeid(Broadcast)) &&
+            n->inputs().size() == 1) {
+          src = &n->inputs()[0];
+        }
+        if (src->size() != 1 || src->has_primitive() ||
+            src->data_shared_ptr() == nullptr) {
+          return false;
+        }
+        if (src->dtype() == bfloat16) {
+          uint16_t raw = src->data<uint16_t>()[0];
+          uint32_t bits = static_cast<uint32_t>(raw) << 16u;
+          std::memcpy(&out_val, &bits, sizeof(float));
+          return std::isfinite(out_val);
+        }
+        if (src->dtype() == float32) {
+          out_val = src->data<float>()[0];
+          return std::isfinite(out_val);
+        }
+        return false;
+      };
+      auto is_private_geglu_node = [&](const array* n, const array& anchor) -> bool {
+        return n != nullptr && !claimed.count(n->id()) &&
+            n->dtype() == bfloat16 && n->shape() == anchor.shape() &&
+            n->primitive().stream() == anchor.primitive().stream() &&
+            use_count(*n) == 1 && rope_norm_fold_node_private(*n, 1);
+      };
+      struct GemvGegluPlan {
+        std::uintptr_t gate_id;
+        std::uintptr_t up_id;
+        array out;
+        float c_cubic;
+        float c_sqrt2pi;
+        std::array<std::uintptr_t, 9> role_ids;
+      };
+      std::vector<GemvGegluPlan> geglu_plans;
+      bool has_eligible_group = false;
+      for (const auto& group : state->gemv_groups) {
+        if (group.members.size() == 2 && !group.swiglu_out &&
+            !group.members[0].epilogue && !group.members[1].epilogue &&
+            group.members[0].node.dtype() == bfloat16 &&
+            group.members[0].node.inputs()[1].shape(0) ==
+                group.members[1].node.inputs()[1].shape(0)) {
+          has_eligible_group = true;
+          break;
+        }
+      }
+      if (has_eligible_group) {
+        for (const auto& u_node : tape) {
+          if (!is_op(&u_node, typeid(Multiply)) || claimed.count(u_node.id()) ||
+              u_node.dtype() != bfloat16 || u_node.inputs().size() != 2) {
+            continue;
+          }
+          const Device* td = stream_device(u_node);
+          if (td == nullptr || !fused_gemv_swiglu_enabled(*td)) {
+            continue;
+          }
+          for (int side = 0; side < 2; ++side) {
+            const array* s_node = lookup(u_node.inputs()[side]);
+            const array& up_ref = u_node.inputs()[1 - side];
+            if (!is_op(s_node, typeid(Multiply)) ||
+                !is_private_geglu_node(s_node, u_node) ||
+                s_node->inputs().size() != 2) {
+              continue;
+            }
+            const array* s0 = lookup(s_node->inputs()[0]);
+            const array* s1 = lookup(s_node->inputs()[1]);
+            const array* d_node = nullptr;
+            const array* r_node = nullptr;
+            if (is_op(s0, typeid(Multiply)) && is_op(s1, typeid(Add))) {
+              d_node = s0;
+              r_node = s1;
+            } else if (is_op(s1, typeid(Multiply)) && is_op(s0, typeid(Add))) {
+              d_node = s1;
+              r_node = s0;
+            } else {
+              continue;
+            }
+            if (!is_private_geglu_node(d_node, u_node) ||
+                !is_private_geglu_node(r_node, u_node) ||
+                d_node->inputs().size() != 2 || r_node->inputs().size() != 2) {
+              continue;
+            }
+            float c_half = 0.0f;
+            const array* gate_ref = nullptr;
+            if (read_bf16_scalar(d_node->inputs()[0], c_half) && c_half == 0.5f) {
+              gate_ref = &d_node->inputs()[1];
+            } else if (read_bf16_scalar(d_node->inputs()[1], c_half) &&
+                       c_half == 0.5f) {
+              gate_ref = &d_node->inputs()[0];
+            } else {
+              continue;
+            }
+            float c_one = 0.0f;
+            const array* o_node = nullptr;
+            if (read_bf16_scalar(r_node->inputs()[0], c_one) && c_one == 1.0f) {
+              o_node = lookup(r_node->inputs()[1]);
+            } else if (read_bf16_scalar(r_node->inputs()[1], c_one) &&
+                       c_one == 1.0f) {
+              o_node = lookup(r_node->inputs()[0]);
+            } else {
+              continue;
+            }
+            if (!is_op(o_node, typeid(Tanh)) ||
+                !is_private_geglu_node(o_node, u_node) ||
+                o_node->inputs().size() != 1) {
+              continue;
+            }
+            const array* n_node = lookup(o_node->inputs()[0]);
+            if (!is_op(n_node, typeid(Multiply)) ||
+                !is_private_geglu_node(n_node, u_node) ||
+                n_node->inputs().size() != 2) {
+              continue;
+            }
+            float c_sqrt2pi = 0.0f;
+            const array* k_node = nullptr;
+            if (read_bf16_scalar(n_node->inputs()[0], c_sqrt2pi)) {
+              k_node = lookup(n_node->inputs()[1]);
+            } else if (read_bf16_scalar(n_node->inputs()[1], c_sqrt2pi)) {
+              k_node = lookup(n_node->inputs()[0]);
+            } else {
+              continue;
+            }
+            if (!is_op(k_node, typeid(Add)) ||
+                !is_private_geglu_node(k_node, u_node) ||
+                k_node->inputs().size() != 2) {
+              continue;
+            }
+            const array* j_node = nullptr;
+            if (k_node->inputs()[0].id() == gate_ref->id()) {
+              j_node = lookup(k_node->inputs()[1]);
+            } else if (k_node->inputs()[1].id() == gate_ref->id()) {
+              j_node = lookup(k_node->inputs()[0]);
+            } else {
+              continue;
+            }
+            if (!is_op(j_node, typeid(Multiply)) ||
+                !is_private_geglu_node(j_node, u_node) ||
+                j_node->inputs().size() != 2) {
+              continue;
+            }
+            float c_cubic = 0.0f;
+            const array* g_node = nullptr;
+            if (read_bf16_scalar(j_node->inputs()[0], c_cubic)) {
+              g_node = lookup(j_node->inputs()[1]);
+            } else if (read_bf16_scalar(j_node->inputs()[1], c_cubic)) {
+              g_node = lookup(j_node->inputs()[0]);
+            } else {
+              continue;
+            }
+            if (!is_op(g_node, typeid(Power)) ||
+                !is_private_geglu_node(g_node, u_node) ||
+                g_node->inputs().size() != 2 ||
+                g_node->inputs()[0].id() != gate_ref->id()) {
+              continue;
+            }
+            float c_exp = 0.0f;
+            if (!read_bf16_scalar(g_node->inputs()[1], c_exp) || c_exp != 3.0f) {
+              continue;
+            }
+            if (gate_ref->id() == up_ref.id() ||
+                gate_ref->shape() != u_node.shape() ||
+                up_ref.shape() != u_node.shape()) {
+              continue;
+            }
+            geglu_plans.push_back(GemvGegluPlan{
+                gate_ref->id(),
+                up_ref.id(),
+                u_node,
+                c_cubic,
+                c_sqrt2pi,
+                {d_node->id(),
+                 g_node->id(),
+                 j_node->id(),
+                 k_node->id(),
+                 n_node->id(),
+                 o_node->id(),
+                 r_node->id(),
+                 s_node->id(),
+                 u_node.id()}});
+            break;
+          }
+        }
+        for (size_t gi = 0; gi < state->gemv_groups.size(); ++gi) {
+          auto& group = state->gemv_groups[gi];
+          if (group.members.size() != 2 || group.swiglu_out ||
+              group.members[0].epilogue || group.members[1].epilogue ||
+              group.members[0].node.dtype() != bfloat16 ||
+              group.members[0].node.inputs()[1].shape(0) !=
+                  group.members[1].node.inputs()[1].shape(0)) {
+            continue;
+          }
+          const std::uintptr_t m0_id = group.members[0].node.id();
+          const std::uintptr_t m1_id = group.members[1].node.id();
+          for (const auto& plan : geglu_plans) {
+            bool straight = plan.gate_id == m0_id && plan.up_id == m1_id;
+            bool swapped = plan.gate_id == m1_id && plan.up_id == m0_id;
+            if (!straight && !swapped) {
+              continue;
+            }
+            const array& gate_node = swapped ? group.members[1].node
+                                             : group.members[0].node;
+            const array& up_node = swapped ? group.members[0].node
+                                           : group.members[1].node;
+            if (use_count(gate_node) != 3 ||
+                !rope_norm_fold_node_private(gate_node, 4) ||
+                use_count(up_node) != 1 ||
+                !rope_norm_fold_node_private(up_node, 2)) {
+              continue;
+            }
+            if (swapped) {
+              std::swap(group.members[0], group.members[1]);
+            }
+            group.swiglu_out = plan.out;
+            group.geglu = GegluParams{plan.c_cubic, plan.c_sqrt2pi};
+            for (std::uintptr_t id : plan.role_ids) {
+              state->gemv_roles.put_if_absent(id, gi);
+              claimed.put_if_absent(id, 1);
+            }
+            break;
+          }
+        }
       }
     }
   }
@@ -8125,7 +8395,8 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
                         group.res_norm ? &*group.res_norm : nullptr,
                         &group.res_norm_done,
                         group.rope_epi ? &*group.rope_epi : nullptr,
-                        &group.rope_epi_done)
+                        &group.rope_epi_done,
+                        group.geglu ? &*group.geglu : nullptr)
           ? GemvGroup::State::done
           : GemvGroup::State::failed;
       if (group.state == GemvGroup::State::failed && group.outgate) {
