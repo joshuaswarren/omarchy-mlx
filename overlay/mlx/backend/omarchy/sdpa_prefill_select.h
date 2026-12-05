@@ -133,4 +133,33 @@ inline bool sdpa_causal_flash_regsm_requested(
       std::strstr(device_name, "Apple") != nullptr;
 }
 
+// Dispatch decision for the shared-KV 256-thread causal flash prefill kernel
+// (SdpaCausalFlashCoopmatBF16Steel, shaders/sdpa_prefill_flash_steel.comp):
+// 8 subgroups cover 64 query rows per workgroup, cooperatively staging 24-key
+// bf16 K and V tiles into 13,056 B of padded shared memory, keeping Q and
+// online softmax (exp2) in registers and running bf16 P*V on the 8x8x8 matrix
+// unit. Handles both aligned and ragged k_len in one kernel with zero register
+// spills on G16S. Unset selects it on G16S (when no legacy twin override is
+// explicitly set); "1" forces it on Apple parts meeting the capability bounds,
+// and "0" (or any other value) disables it. Pure.
+inline bool sdpa_causal_flash_steel_requested(
+    const char* env,
+    const char* device_name,
+    bool f32_coopmat_8,
+    uint32_t max_wg_invocations,
+    uint32_t max_wg_size_x,
+    uint32_t max_shared_bytes) {
+  const bool eligible = f32_coopmat_8 && device_name != nullptr &&
+      max_wg_invocations >= 256u && max_wg_size_x >= 256u &&
+      max_shared_bytes >= 13056u;
+  if (!eligible) {
+    return false;
+  }
+  if (env == nullptr) {
+    return std::strstr(device_name, "G16S") != nullptr;
+  }
+  return std::strcmp(env, "1") == 0 &&
+      std::strstr(device_name, "Apple") != nullptr;
+}
+
 } // namespace mlx::core::omarchy

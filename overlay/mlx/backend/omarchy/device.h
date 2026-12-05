@@ -1471,14 +1471,16 @@ inline bool sdpa_g13c_fast_default_part(const std::string& device_name) {
 // G14C-gated HD=256 non-split SdpaOnlineRope fast path (parallel Phase-A
 // sg 16..19 RoPE trig + 2-barrier subgroupShuffleDown K pack via disjoint
 // s_q[256] + single 1/denom epilogue). Bit-identical (0 ULP) to the default
-// HD=256 kernel. Default on for G14C and G18G
-// (receipts/2026-11-29-g18g-fastdecode); MLX_OMARCHY_SDPA_HD256_FAST=0/1
-// overrides on any part. Pure.
+// HD=256 kernel. Default on for G14C, G16S, and G18G
+// (receipts/2026-11-29-g18g-fastdecode,
+// receipts/2026-12-05-m4-pro-g16s-d2560-resnorm-hd256-online-rope);
+// MLX_OMARCHY_SDPA_HD256_FAST=0/1 overrides on any part. Pure.
 inline bool sdpa_g14c_hd256_fast_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_SDPA_HD256_FAST")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G14C") != std::string::npos ||
+      device_name.find("G16S") != std::string::npos ||
       device_name.find("G18G") != std::string::npos;
 }
 
@@ -2297,6 +2299,15 @@ inline uint32_t sdpa_online_rope_max_keys(
   if (device_name.find("G16G") != std::string::npos) {
     if (head_dim == 128) return 1024u;
     if (head_dim == 256 && has_outgate) return 4096u;
+  }
+  // G16S (Apple M4 Pro, 20 GPU cores): HD=256 with fused outgate epilogue
+  // (split=1) beats the unfused native path below sdpa_split_wide_min_keys
+  // (768 keys) on both Qwen3.5-4B (+4.0% at ctx 512) and Qwen3.6-35B-A3B
+  // (+5.0% at ctx 512), 0-ULP bit-identical, while Split-K stays active from
+  // 768 keys up and for HD=128.
+  if (device_name.find("G16S") != std::string::npos) {
+    if (head_dim == 256 && has_outgate) return 768u;
+    return 0u;
   }
   return 0u;
 }

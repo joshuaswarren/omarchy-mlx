@@ -25794,13 +25794,27 @@ void ScaledDotProductAttention::eval_gpu(
     const char* cf_tail_env = omarchy::env_str("MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL");
     const bool cf_tail_ok = omarchy::sdpa_causal_flash_tail_default(
         cf_tail_env, cf_caps.device_name.c_str(), k_len);
+    const char* steel_env = omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_STEEL");
+    const char* qchunk_env = omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_QCHUNK");
+    const char* kv_env = omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_KV");
+    const char* regsm_env = omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_REGSM");
+    const bool legacy_override =
+        qchunk_env != nullptr || kv_env != nullptr || regsm_env != nullptr;
+    const bool steel_selected = (steel_env != nullptr || !legacy_override) &&
+        omarchy::sdpa_causal_flash_steel_requested(
+            steel_env,
+            cf_caps.device_name.c_str(),
+            cf_caps.cooperative_matrix_f32_8,
+            cf_caps.max_compute_work_group_invocations,
+            cf_caps.max_compute_work_group_size[0],
+            cf_caps.max_compute_shared_memory_size);
     if (cf_on &&
         cf_caps.cooperative_matrix_bf16_8 && cf_caps.subgroup_size == 32u &&
         cf_caps.max_compute_work_group_invocations >= 128u &&
         cf_caps.max_compute_shared_memory_size >= 9216u &&
         inputs.size() == 3 && do_causal_ && !has_sinks_ &&
         !output_logsumexp_ && q_len >= 64 && k_len >= q_len &&
-        (k_len % 8 == 0 || cf_tail_ok) && q.dtype() == bfloat16 &&
+        (k_len % 8 == 0 || cf_tail_ok || steel_selected) && q.dtype() == bfloat16 &&
         k.dtype() == bfloat16 &&
         v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
         head_dim == 128 && v_dim == 128 && q.strides()[3] == 1 &&
@@ -25842,6 +25856,17 @@ void ScaledDotProductAttention::eval_gpu(
       params.v_batchstride = checked_u32(v.strides()[0], tag, out);
       std::array<omarchy::ComputeBinding, 4> cf_bindings{
           binding(q), binding(k), binding(v), binding(out)};
+      if (steel_selected) {
+        constexpr uint32_t kSteelWgRows = 64u;
+        encoder.dispatch_compute(
+            omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Steel,
+            cf_bindings,
+            params,
+            (static_cast<uint32_t>(q_len) + kSteelWgRows - 1u) / kSteelWgRows,
+            static_cast<uint32_t>(heads),
+            static_cast<uint32_t>(batch));
+        return;
+      }
       // Q_CHUNK=8 twin (eight Q panels live, reused across the four
       // key-blocks of a tile; same add order, so output is bit-identical).
       // MLX_OMARCHY_SDPA_FLASH_QCHUNK=0 restores the 16-panel kernel.
@@ -25852,7 +25877,6 @@ void ScaledDotProductAttention::eval_gpu(
       omarchy::ComputeKernel cf_kernel = k_ragged
           ? omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Tail
           : omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16;
-      const char* qchunk_env = omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_QCHUNK");
       const bool qchunk_off = qchunk_env != nullptr && qchunk_env[0] == '0';
       if (!qchunk_off) {
         cf_kernel = k_ragged
@@ -25865,7 +25889,6 @@ void ScaledDotProductAttention::eval_gpu(
       // MLX_OMARCHY_SDPA_FLASH_KV=heads2 forces it where the pair is
       // legal and any other set value kills it.
       uint32_t cf_grid_y = static_cast<uint32_t>(heads);
-      const char* kv_env = omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_KV");
       if (!qchunk_off &&
           omarchy::sdpa_causal_flash_heads2_requested(
               kv_env,
@@ -25884,7 +25907,7 @@ void ScaledDotProductAttention::eval_gpu(
       // =1 forces the twins on other Apple parts with the f32 8x8 shape.
       if (!qchunk_off &&
           omarchy::sdpa_causal_flash_regsm_requested(
-              omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_REGSM"),
+              regsm_env,
               cf_caps.device_name.c_str(),
               cf_caps.cooperative_matrix_f32_8)) {
         using K = omarchy::ComputeKernel;

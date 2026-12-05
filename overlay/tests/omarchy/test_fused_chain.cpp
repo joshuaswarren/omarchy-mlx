@@ -2060,6 +2060,9 @@ TEST_CASE("sdpa online rope default: G13G is off") {
   CHECK(omarchy::sdpa_online_rope_max_keys("Apple M1 Max (G13C C0)", 128, false) != 0u);
   CHECK(omarchy::sdpa_online_rope_max_keys("Apple M2 Max (G14C B1)", 128, false) != 0u);
   CHECK(omarchy::sdpa_online_rope_max_keys("Apple M6 (G18G B1)", 128, false) != 0u);
+  CHECK_EQ(omarchy::sdpa_online_rope_max_keys("Apple M4 Pro (G16S B1)", 128, false), 0u);
+  CHECK_EQ(omarchy::sdpa_online_rope_max_keys("Apple M4 Pro (G16S B1)", 256, false), 0u);
+  CHECK_EQ(omarchy::sdpa_online_rope_max_keys("Apple M4 Pro (G16S B1)", 256, true), 768u);
   CHECK_FALSE(omarchy::sdpa_online_rope_default("Apple M1 (G13G B1)", 128));
 }
 
@@ -2156,6 +2159,8 @@ TEST_CASE("qmm residual norm default: shape, device capabilities and overrides")
   apple.device_name = "Apple M1 Max (G13C)";
   CHECK(omarchy::qmm_residual_norm_enabled(apple, 2560, false));
   apple.device_name = "Apple M2 Max (G14C B1)";
+  CHECK(omarchy::qmm_residual_norm_enabled(apple, 2560, false));
+  apple.device_name = "Apple M4 Pro (G16S B1)";
   CHECK(omarchy::qmm_residual_norm_enabled(apple, 2560, false));
 
   auto g13g_caps = caps;

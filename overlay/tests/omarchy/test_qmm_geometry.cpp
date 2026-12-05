@@ -819,6 +819,7 @@ int main(int argc, char** argv) {
     unsetenv("MLX_OMARCHY_SDPA_HD256_FAST");
     if (!mlx::core::omarchy::sdpa_g14c_hd256_fast_default_part("Apple M2 Max (G14C B1)") ||
         mlx::core::omarchy::sdpa_g14c_hd256_fast_default_part("Apple M1 Max (G13C C0)") ||
+        !mlx::core::omarchy::sdpa_g14c_hd256_fast_default_part("Apple M4 Pro (G16S B1)") ||
         !mlx::core::omarchy::sdpa_g14c_hd256_fast_default_part("Apple M6 (G18G B1)") ||
         mlx::core::omarchy::sdpa_g14c_hd256_fast_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: sdpa_g14c_hd256_fast_default_part part check\n";
