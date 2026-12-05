@@ -1432,3 +1432,95 @@ TEST_CASE("causal flash register-softmax twins match the shared-memory twins") {
   unsetenv("MLX_OMARCHY_SDPA_FLASH_KV");
   unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL");
 }
+
+// Shared-KV 256-thread causal flash prefill (SdpaCausalFlashCoopmatBF16Steel):
+// eight 32-lane subgroups cover 64 query rows per workgroup, staging 24-key
+// bf16 K/V tiles into padded shared memory, keeping Q and online softmax
+// (exp2) in registers, and running bf16 P*V on the 8x8x8 matrix unit. Handles
+// both aligned and ragged k_len in one kernel. Because P rounds to bf16 before
+// PV (same quantization step as standard bf16 flash attention), check against
+// the fp64 reference on normal and outlier inputs across aligned, ragged,
+// prefix-offset, GQA, and MHA shapes.
+TEST_CASE("causal flash shared-KV steel kernel matches fp64 reference") {
+  if (!compute_available() || !causal_flash_route_available()) return;
+  Stream stream = gpu_stream();
+  const auto& caps =
+      omarchy::get_command_encoder(stream).device().capabilities();
+  if (!omarchy::sdpa_causal_flash_steel_requested(
+          "1",
+          caps.device_name.c_str(),
+          caps.cooperative_matrix_f32_8,
+          caps.max_compute_work_group_invocations,
+          caps.max_compute_work_group_size[0],
+          caps.max_compute_shared_memory_size)) {
+    return;
+  }
+  unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH");
+  unsetenv("MLX_OMARCHY_SDPA_FLASH_QCHUNK");
+  unsetenv("MLX_OMARCHY_SDPA_FLASH_KV");
+  unsetenv("MLX_OMARCHY_SDPA_FLASH_REGSM");
+  unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL");
+  struct Case {
+    int q_heads;
+    int kv_heads;
+    int q_len;
+    int k_len;
+    const char* what;
+  };
+  const Case cases[] = {
+      {8, 2, 64, 64, "repeats 4, min q_len=64"},
+      {8, 2, 256, 256, "repeats 4, square"},
+      {8, 2, 511, 511, "repeats 4, ragged square"},
+      {8, 4, 300, 1003, "repeats 2, ragged k_len, key offset 703"},
+      {4, 4, 65, 97, "MHA repeats 1, ragged q_len and k_len, key offset 32"},
+      {8, 2, 1024, 1024, "repeats 4, square L=1024"},
+  };
+  using K = omarchy::ComputeKernel;
+  uint32_t seed = 2027u;
+  for (bool outlier : {false, true}) {
+    for (const auto& c : cases) {
+      CAPTURE(outlier);
+      CAPTURE(c.q_len);
+      CAPTURE(c.k_len);
+      auto make = outlier ? make_bf16_outlier : make_bf16;
+      array q = make({1, c.q_heads, c.q_len, kHd}, seed++, stream);
+      array k = make({1, c.kv_heads, c.k_len, kHd}, seed++, stream);
+      array v = make_bf16({1, c.kv_heads, c.k_len, kHd}, seed++, stream);
+      array kw = repeat(k, c.q_heads / c.kv_heads, 1, stream);
+      array vw = repeat(v, c.q_heads / c.kv_heads, 1, stream);
+      auto ref = fp64_reference(q, kw, vw, stream, true);
+      setenv("MLX_OMARCHY_SDPA_FLASH_STEEL", "1", 1);
+      array out = sdpa_causal(q, k, v, stream);
+      out.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const int64_t dispatched =
+          omarchy::trace::counters().last_dispatched_kernel.load();
+      const auto got = flat(out, stream);
+      CHECK_EQ(dispatched,
+               static_cast<int64_t>(K::SdpaCausalFlashCoopmatBF16Steel));
+      bool finite = true;
+      for (float x : got) {
+        finite = finite && std::isfinite(x);
+      }
+      CHECK(finite);
+      const double max_err = max_abs_error(got, ref);
+      const double l2_err = rel_l2_error(got, ref);
+      MESSAGE("[steel] ", std::string(c.what), " outlier ", outlier,
+              ": max abs ", max_err, " rel-L2 ", l2_err);
+      CHECK_MESSAGE(max_err <= 0.02, "steel max abs ", max_err);
+      CHECK_MESSAGE(l2_err <= 0.01, "steel rel-L2 ", l2_err);
+    }
+  }
+  // Confirm MLX_OMARCHY_SDPA_FLASH_STEEL=0 falls back cleanly off the steel
+  // kernel.
+  array q = make_bf16({1, 8, 128, kHd}, 9991u, stream);
+  array k = make_bf16({1, 2, 128, kHd}, 9992u, stream);
+  array v = make_bf16({1, 2, 128, kHd}, 9993u, stream);
+  setenv("MLX_OMARCHY_SDPA_FLASH_STEEL", "0", 1);
+  array out_off = sdpa_causal(q, k, v, stream);
+  out_off.eval();
+  omarchy::get_command_encoder(stream).synchronize();
+  CHECK_NE(omarchy::trace::counters().last_dispatched_kernel.load(),
+           static_cast<int64_t>(K::SdpaCausalFlashCoopmatBF16Steel));
+  unsetenv("MLX_OMARCHY_SDPA_FLASH_STEEL");
+}
