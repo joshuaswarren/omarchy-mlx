@@ -2114,6 +2114,12 @@ enum class ComputeKernel : uint16_t {
   // Bit-identical to ArgSortMergeU32/I32; appended before Count.
   ArgSortRadixU32,
   ArgSortRadixI32,
+
+  QmmPrefillCoopmatBF16Xbf16FullN,
+  QmmPrefillCoopmatM16BF16Xbf16FullN,
+  QmmPrefillCoopmatBF16Xbf16FullNQ4G32,
+  QmmPrefillCoopmatM16BF16Xbf16FullNQ4G32,
+>>>>>>> origin/w85/qmm-xbf16-stage
   Count,
 };
 
