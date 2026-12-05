@@ -70,12 +70,19 @@ only remaining upside; deferred as a separate change.
 
 ## Command
 
-    MLX_GREEDY_REPACK_STEP=$step MLX_GREEDY_REPACK_EVAL=$ev \
-    env VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/asahi_icd.aarch64.json \
-      python probe.py --model $MODEL
+Each cell ran one in-process probe: the model above loaded once, then three
+prefill+decode reps (512-token prompt, prefill_step_size 512, 128 decode
+tokens, no sampler — the greedy head engages), reporting prefill_ms,
+decode_ms and the generated ids hash per rep. The probe read
+`MLX_GREEDY_REPACK_STEP` (chunk rows) and `MLX_GREEDY_REPACK_EVAL`
+(per-chunk drain on/off) from the environment of the same installed
+generate.py, under
+`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/asahi_icd.aarch64.json`.
 
-Interleaved over the measurement host's GPU lock; the step sweep ran as a
-per-round rotating matrix so foreign load is shared across cells.
+Interleaving: three rounds; each round ran the six cells in the fixed order
+4096/16384/32768 with eval=1 then 16384/32768/4096 with eval=0, each cell
+taking the measurement host's GPU lock for its run. Decode_ms ~106-109 in
+every cell shows foreign load stayed uniform across the matrix.
 
 ## Patch apply check
 
