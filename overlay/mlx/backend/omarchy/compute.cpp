@@ -705,6 +705,7 @@
 #include "matmul_f32_coopmat_qk.h"
 #include "matmul_f32_coopmat_pv.h"
 #include "clear_u32.h"
+#include "greedy_high_bits_u32.h"
 #include "gather_axis_bf16.h"
 #include "gather_axis_f16.h"
 #include "gather_axis_i64.h"
@@ -1654,6 +1655,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {masked_scatter_bool, masked_scatter_bool_size};
     case ComputeKernel::ClearU32:
       return {clear_u32, clear_u32_size};
+    case ComputeKernel::GreedyHighBitsU32:
+      return {greedy_high_bits_u32, greedy_high_bits_u32_size};
     case ComputeKernel::QmmF16:
       return {qmm_f16, qmm_f16_size};
     case ComputeKernel::QmmBF16:

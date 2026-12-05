@@ -1,6 +1,6 @@
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -304,6 +304,165 @@
+@@ -304,6 +304,169 @@
              prompt_cache[e] = c.to_quantized(group_size=kv_group_size, bits=kv_bits)
  
  
@@ -116,32 +116,36 @@
 +        ).all().item():
 +            return None
 +        # q >> 1 of every code, code e of a 64-code group at bit 3e of
-+        # its six words (shaders/qmm_vec.comp QMM_VEC_GREEDY).
-+        nib = mx.arange(0, 32, 4, dtype=mx.uint32)
-+        sh = [mx.arange(o, o + 30, 3, dtype=mx.uint32) for o in (0, 1, 2)]
-+        # Step bounds the nibble plane near 128 MiB (rows * cols * 8 u32) —
-+        # a memory bound, not a correctness bound. The 4096 floor keeps the
-+        # old chunk size where the cap would shrink it (cols=1024 -> 4096
-+        # rows, cols=2048 -> 2048 rows without it). Packed-vocab weights are
-+        # 256-320 cols in practice, so the floor never fires there. 128 MiB
-+        # is the measured sweet spot: larger chunks stall first-prefill on
-+        # transient allocs, smaller ones pay per-dispatch emit cost.
-+        step = max(4096, 4 * 1024 * 1024 // emb.weight.shape[1])
-+        parts = []
-+        for r in range(0, emb.weight.shape[0], step):
-+            c = emb.weight[r : r + step]
-+            a = (((c[..., None] >> nib) & 15) >> 1).reshape(c.shape[0], -1, 32)
-+            w0 = (a[..., 0:10] << sh[0]).sum(-1) + ((a[..., 10] & 3) << 30)
-+            w1 = (
-+                (a[..., 10] >> 2)
-+                + (a[..., 11:21] << sh[1]).sum(-1)
-+                + ((a[..., 21] & 1) << 31)
-+            )
-+            w2 = (a[..., 21] >> 1) + (a[..., 22:32] << sh[2]).sum(-1)
-+            p = mx.stack([w0, w1, w2], -1).reshape(c.shape[0], -1)
-+            parts.append(p.astype(mx.uint32))
-+            mx.eval(parts[-1])
-+        high = mx.concatenate(parts)
++        # its six words (shaders/qmm_vec.comp QMM_VEC_GREEDY). The
++        # dedicated primitive builds the plane in one dispatch; the
++        # chunked op chain is the fallback on builds without it.
++        if hasattr(mx.fast, "greedy_high_bits"):
++            high = mx.fast.greedy_high_bits(emb.weight, group_size=64, bits=4)
++        else:
++            nib = mx.arange(0, 32, 4, dtype=mx.uint32)
++            sh = [mx.arange(o, o + 30, 3, dtype=mx.uint32) for o in (0, 1, 2)]
++            # Step bounds the nibble plane near 128 MiB (rows * cols * 8
++            # u32) — a memory bound, not a correctness bound. The 4096
++            # floor keeps the old chunk size where the cap would shrink
++            # it (cols=1024 -> 4096 rows, cols=2048 -> 2048 rows without
++            # it). Packed-vocab weights are 256-320 cols in practice, so
++            # the floor never fires there.
++            step = max(4096, 4 * 1024 * 1024 // emb.weight.shape[1])
++            parts = []
++            for r in range(0, emb.weight.shape[0], step):
++                c = emb.weight[r : r + step]
++                a = (((c[..., None] >> nib) & 15) >> 1).reshape(c.shape[0], -1, 32)
++                w0 = (a[..., 0:10] << sh[0]).sum(-1) + ((a[..., 10] & 3) << 30)
++                w1 = (
++                    (a[..., 10] >> 2)
++                    + (a[..., 11:21] << sh[1]).sum(-1)
++                    + ((a[..., 21] & 1) << 31)
++                )
++                w2 = (a[..., 21] >> 1) + (a[..., 22:32] << sh[2]).sum(-1)
++                p = mx.stack([w0, w1, w2], -1).reshape(c.shape[0], -1)
++                parts.append(p.astype(mx.uint32))
++                mx.eval(parts[-1])
++            high = mx.concatenate(parts)
 +        mx.eval(high)
 +        object.__setattr__(emb, "_greedy_high_bits", high)
 +
