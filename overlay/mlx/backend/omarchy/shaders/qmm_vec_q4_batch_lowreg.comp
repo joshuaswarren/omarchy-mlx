@@ -1,0 +1,200 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Low-register, 1-row/lane split-half pre-unpacked batch-2..4 affine 4-bit /
+// group-64 quantized GEMV (transpose=true, bf16 activations/scales/biases/out,
+// K % 64 == 0, (lhs_offset & 7) == 0, (rhs_offset & 1) == 0, any N).
+//
+// Key improvements over QmmVecQ4Batch{2,3,4}W2*S8BF16 (ROWS_PER_SLOT=2, 32 lanes/row):
+// - 1 output row per lane + split-half Q4_NIB4 pre-unpack (8 nibble floats live
+//   at a time instead of 32) cuts peak register footprint well below Apple GPU's
+//   104-half-reg occupancy cliff while eliminating 4x redundant inline Q4_NIB ALU.
+// - LANES_PER_ROW=8 (128 elems/iter) or 16 (256 elems/iter) eliminates the 50%
+//   tail-lane idle waste on K=2304 (144 pairs = 18*8 = 9*16) and shares input_x
+//   across 4 (or 2) distinct output rows per 32-lane subgroup.
+// - LANES_PER_ROW=32 uses subgroupAdd (no SHUFFLE_BIT needed, 0-ULP bit-exact).
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#if !defined(LANES_PER_ROW) || (LANES_PER_ROW == 32)
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#else
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+
+#ifndef SUBGROUPS
+#define SUBGROUPS 8
+#endif
+#ifndef LANES_PER_ROW
+#define LANES_PER_ROW 8
+#endif
+#ifndef BATCH_ROWS
+#define BATCH_ROWS 4
+#endif
+
+const uint kLanesPerRow = uint(LANES_PER_ROW);
+const uint ROWS_PER_SG = 32u / kLanesPerRow;
+const uint COLS_PER_WG = uint(SUBGROUPS) * ROWS_PER_SG;
+layout(local_size_x = SUBGROUPS * 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX {
+  uvec4 values[];
+} input_x;
+layout(set = 0, binding = 1, std430) readonly buffer InputW {
+  uvec2 values[];
+} input_w;
+layout(set = 0, binding = 2, std430) readonly buffer Scales {
+  uint16_t values[];
+} scales;
+layout(set = 0, binding = 3, std430) readonly buffer Biases {
+  uint16_t values[];
+} biases;
+layout(set = 0, binding = 4, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+#define FIELD_UNIT(shift) uintBitsToFloat((150u - (shift)) << 23u)
+#define Q4_NIB(p, shift) \
+  (uintBitsToFloat(((p) & (0xfu << (shift))) + ((150u - (shift)) << 23u)) - \
+   FIELD_UNIT(shift))
+#define Q4_NIB4(p) \
+  vec4(Q4_NIB((p), 0u), Q4_NIB((p), 4u), Q4_NIB((p), 8u), Q4_NIB((p), 12u))
+
+void main() {
+  uint lid = gl_LocalInvocationID.x;
+  uint sg = lid >> 5u;
+  uint lane = lid & 31u;
+  uint row_in_sg = lane / kLanesPerRow;
+  uint lane_r = lane & (kLanesPerRow - 1u);
+
+  uint n = params.matrix_n;
+  uint sg_col0 = gl_WorkGroupID.x * COLS_PER_WG + sg * ROWS_PER_SG;
+  if (sg_col0 >= n) {
+    return;
+  }
+
+  uint col = sg_col0 + row_in_sg;
+  uint r = min(col, n - 1u);
+
+  uint k_vecs = params.matrix_k >> 3u;
+  uint pairs_per_row = params.matrix_k >> 4u;
+  uint groups_per_row = params.matrix_k >> 6u;
+  uint x_vec_base = params.lhs_offset >> 3u;
+
+  uint w_pair = (params.rhs_offset >> 1u) + r * pairs_per_row;
+  uint s_off = params.aux_offset + r * groups_per_row;
+  uint b_off = params.aux_size + r * groups_per_row;
+
+  float acc[BATCH_ROWS];
+  [[unroll]] for (uint t = 0u; t < BATCH_ROWS; ++t) {
+    acc[t] = 0.0;
+  }
+
+  for (uint p = lane_r; p < pairs_per_row; p += kLanesPerRow) {
+    uvec2 wv = input_w.values[w_pair + p];
+    uint g = p >> 2u;
+    float scale = bf16_load(scales.values[s_off + g]);
+    float bias = bf16_load(biases.values[b_off + g]);
+    uint x_off = p << 1u;
+
+    float dot_t[BATCH_ROWS];
+    float isum_t[BATCH_ROWS];
+    {
+      vec4 n_lo = Q4_NIB4(wv.x);
+      vec4 n_hi = Q4_NIB4(wv.x >> 16u);
+      [[unroll]] for (uint t = 0u; t < BATCH_ROWS; ++t) {
+        uvec4 xa = input_x.values[x_vec_base + t * k_vecs + x_off];
+        float x0 = uintBitsToFloat((xa.x & 0xFFFFu) << 16u);
+        float x1 = uintBitsToFloat(xa.x & 0xFFFF0000u);
+        float x2 = uintBitsToFloat((xa.y & 0xFFFFu) << 16u);
+        float x3 = uintBitsToFloat(xa.y & 0xFFFF0000u);
+        float s0 = ((x0 + x1) + x2) + x3;
+        float d0 = fma(x3, n_lo.w, fma(x2, n_lo.z, fma(x1, n_lo.y, x0 * n_lo.x)));
+        float x4 = uintBitsToFloat((xa.z & 0xFFFFu) << 16u);
+        float x5 = uintBitsToFloat(xa.z & 0xFFFF0000u);
+        float x6 = uintBitsToFloat((xa.w & 0xFFFFu) << 16u);
+        float x7 = uintBitsToFloat(xa.w & 0xFFFF0000u);
+        isum_t[t] = s0 + (((x4 + x5) + x6) + x7);
+        dot_t[t] = d0 + fma(x7, n_hi.w, fma(x6, n_hi.z, fma(x5, n_hi.y, x4 * n_hi.x)));
+      }
+    }
+    {
+      vec4 n_lo = Q4_NIB4(wv.y);
+      vec4 n_hi = Q4_NIB4(wv.y >> 16u);
+      [[unroll]] for (uint t = 0u; t < BATCH_ROWS; ++t) {
+        uvec4 xb = input_x.values[x_vec_base + t * k_vecs + x_off + 1u];
+        float x0 = uintBitsToFloat((xb.x & 0xFFFFu) << 16u);
+        float x1 = uintBitsToFloat(xb.x & 0xFFFF0000u);
+        float x2 = uintBitsToFloat((xb.y & 0xFFFFu) << 16u);
+        float x3 = uintBitsToFloat(xb.y & 0xFFFF0000u);
+        float s1 = isum_t[t] + (((x0 + x1) + x2) + x3);
+        float d1 = dot_t[t] + fma(x3, n_lo.w, fma(x2, n_lo.z, fma(x1, n_lo.y, x0 * n_lo.x)));
+        float x4 = uintBitsToFloat((xb.z & 0xFFFFu) << 16u);
+        float x5 = uintBitsToFloat(xb.z & 0xFFFF0000u);
+        float x6 = uintBitsToFloat((xb.w & 0xFFFFu) << 16u);
+        float x7 = uintBitsToFloat(xb.w & 0xFFFF0000u);
+        float isum = s1 + (((x4 + x5) + x6) + x7);
+        float dot = d1 + fma(x7, n_hi.w, fma(x6, n_hi.z, fma(x5, n_hi.y, x4 * n_hi.x)));
+        acc[t] += fma(scale, dot, isum * bias);
+      }
+    }
+  }
+
+  [[unroll]] for (uint t = 0u; t < BATCH_ROWS; ++t) {
+#if LANES_PER_ROW == 32
+    float total = subgroupAdd(acc[t]);
+#else
+    float total = acc[t];
+#if LANES_PER_ROW >= 16
+    total += subgroupShuffleXor(total, 8u);
+#endif
+#if LANES_PER_ROW >= 8
+    total += subgroupShuffleXor(total, 4u);
+#endif
+    total += subgroupShuffleXor(total, 2u);
+    total += subgroupShuffleXor(total, 1u);
+#endif
+    if (lane_r == 0u && col < n) {
+      output_data.values[params.output_offset + t * n + col] = bf16_store(total);
+    }
+  }
+}

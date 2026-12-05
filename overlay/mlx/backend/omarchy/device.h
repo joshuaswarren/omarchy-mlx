@@ -1127,6 +1127,7 @@ inline bool qmm_resnorm_d2560_r2s10_default_part(
   return device_name.find("G13C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G14C") != std::string::npos ||
+      device_name.find("G16S") != std::string::npos ||
       device_name.find("G18G") != std::string::npos;
 }
 
@@ -1381,13 +1382,15 @@ inline bool resnorm_vec_default_part(const std::string& device_name) {
   return device_name.find("G13C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G14C") != std::string::npos ||
+      device_name.find("G16S") != std::string::npos ||
       device_name.find("G18G") != std::string::npos;
 }
 
 // Fast-tile-only R2S8W2 Q4 decode variants (K % 512 == 0, N % 8 == 0, even
 // w_base): trims unreachable slow-path fallback loops to cut SPIR-V CFG size
 // and AGX register pressure (0-ULP bit-identical). Default on for G13C, G13G,
-// and G18G (receipts/2026-11-29-g18g-fastdecode);
+// G16S, G17C, and G18G (receipts/2026-11-29-g18g-fastdecode,
+// receipts/2026-12-05-m4-pro-g16s-2x8w2-decode);
 // MLX_OMARCHY_QMM_FAST_ONLY=1/0 overrides on any qualifying 2x8w2 part.
 // Pure.
 inline bool qmm_fast_only_default_part(const std::string& device_name) {
@@ -1396,6 +1399,7 @@ inline bool qmm_fast_only_default_part(const std::string& device_name) {
   }
   return device_name.find("G13C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
+      device_name.find("G16S") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||
       device_name.find("G18G") != std::string::npos;
 }

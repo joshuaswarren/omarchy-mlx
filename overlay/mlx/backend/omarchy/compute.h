@@ -2063,6 +2063,24 @@ enum class ComputeKernel : uint16_t {
   // vec4-aligned h0/hf offsets; MLX_OMARCHY_GDN_RECUR8=0 keeps recur32.
   // Append-only profile id.
   GatedDeltaPrefillRecur8BF16,
+  // Wave 10C: 1-row/lane low-register zero-tail-waste NVFP4 gather GEMV and
+  // split-half pre-unpacked Q4 batch-2..4 GEMV. Appended before Count.
+  GatherQmmNvfp4L8S8BF16,
+  GatherQmmNvfp4L16S8BF16,
+  GatherQmmNvfp4Group4L8S8BF16,
+  GatherQmmNvfp4Group4L16S8BF16,
+  QmmVecQ4Batch2LowRegL8S8BF16,
+  QmmVecQ4Batch3LowRegL8S8BF16,
+  QmmVecQ4Batch4LowRegL8S8BF16,
+  QmmVecQ4Batch2LowRegL16S8BF16,
+  QmmVecQ4Batch3LowRegL16S8BF16,
+  QmmVecQ4Batch4LowRegL16S8BF16,
+  QmmVecQ4Batch4LowRegL32S8BF16,
+  // Wave 10D: shared-staged-x variant of the batch-8 R2S8 2W decode GEMV
+  // (double-buffered 64-word x windows staged cooperatively into shared
+  // memory, one barrier per window; bit-identical output). Env-gated
+  // (MLX_OMARCHY_QMV_B8_XSTAGE). Appended before Count.
+  QmmVecQ4WordSubgroupBatch8R2S8XsBF16,
   // Shared-KV 256-thread (64 Q rows, 24-key tiles) causal flash prefill with
   // register-resident Q/softmax and bf16 P*V (handles aligned and ragged k_len).
   SdpaCausalFlashCoopmatBF16Steel,
