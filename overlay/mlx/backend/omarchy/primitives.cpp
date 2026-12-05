@@ -5508,7 +5508,7 @@ void dispatch_gather_qmm(
     // MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES overrides whatever
     // MLX_OMARCHY_GATHER_NVFP4_LANES/default resolved for the direct path.
     // Apple G13G (base M1) exception: the Group4 lanes-8 pass-2 kernel
-    // measured ~2.1x faster than W2Group4 on jwm1 (782us vs 1635us at
+    // measured ~2.1x faster than W2Group4 on G13G (782us vs 1635us at
     // I64/K2048/N768; lanes-16 is 3987us and loses badly), while the nvfp4
     // direct lanes site loses on G13G. Default Group4 lanes-8 on G13G
     // regardless of what the direct site resolved.
@@ -5532,7 +5532,7 @@ void dispatch_gather_qmm(
     // Default on lanes-16 on Apple G17C (M5 Max), G13C (M1 Max), and G13G
     // (base M1): the 2026-12-05 M1 Max matched A/B measured lanes-16 ~10%
     // faster than Fp4W2R4S8 (and ~6% over lanes-8) at mxfp4 decode shapes,
-    // and the same-day jwm1 (G13G) sweep measured lanes-16 ~45% faster
+    // and the same-day G13G sweep measured lanes-16 ~45% faster
     // than W2 (374us vs 685us at I8/K2048/N768). The group-32 e8m0 scale
     // layout makes 16 lanes/row profitable where the nvfp4 group-16 e4m3
     // path prefers 8. MLX_OMARCHY_GATHER_MXFP4_LANES=8/16 forces a lanes
@@ -5560,7 +5560,7 @@ void dispatch_gather_qmm(
     // The MXFP4 Group4 site steers independently via
     // MLX_OMARCHY_GATHER_MXFP4_GROUP4_LANES and defaults ON only where
     // measured: Apple G13G (base M1) lanes-8 measured ~2.2x faster than
-    // W2Group4 on jwm1 (728us vs 1618us at I64/K2048/N768). On G13C
+    // W2Group4 on G13G (728us vs 1618us at I64/K2048/N768). On G13C
     // (M1 Max) the same kernels measured slower than W2 (337-465us vs
     // 316-403us across I32-128), so the default stays W2 off G13G.
     int fp4_mx_g4_lanes_mode =

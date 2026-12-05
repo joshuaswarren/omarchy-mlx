@@ -1,7 +1,7 @@
 # G13G (base M1) gather_qmm fp4 lanes A/B — 2026-12-05
 
 Host: lab M1 13" (G13G), Asahi/Borealis Vulkan, kernel 7.3.0-6-1-ARCH
-Source: 6313140cd (branch w7t/mxfp4-g4-lanes), wheel
+Source: 6313140cd (branch mxfp4-g4-lanes), wheel
   mlx_omarchy-0.32.4.dev202612051204+6313140cd-cp314-cp314-linux_aarch64.whl
 Qualification:
 - Hardware: lab 13-inch MacBook Pro M1 (G13G), 16 GB, Omarchy (Arch ARM),
@@ -15,13 +15,39 @@ Qualification:
   arm, median reported, /tmp/m1-gpu.lock held for the whole run, arms
   interleaved by per-process env. Timing noise on this box is high
   (occasional 2-10x outliers from co-tenant load); medians tracked mins.
-- Reproduce: bench_g4.py / bench_nv.py harnesses (kept off-repo with the
-  lane notes): mx.gather_qmm(x, qw, qs, transpose=True, group_size=32|16,
-  bits=4, mode="mxfp4"|"nvfp4", lhs_indices, rhs_indices,
-  sorted_indices=True); arms steered by
-  MLX_OMARCHY_GATHER_MXFP4_LANES / _GROUP4_LANES and
-  MLX_OMARCHY_GATHER_NVFP4_LANES / _GROUP4_LANES = 8|16|32.
-  Default-resolution check ran with all four envs unset.
+- Reproduce: harness scripts bench_g4.py (mxfp4) / bench_nv.py (nvfp4)
+  kept off-repo with the lane notes. Core call:
+      mx.gather_qmm(x, qw, qs, transpose=True, group_size=GS, bits=4,
+                    mode=MODE, lhs_indices=lhs, rhs_indices=rhs,
+                    sorted_indices=True)
+  Exact arm invocations (per process):
+      # mxfp4 Group4 band
+      MLX_OMARCHY_GATHER_MXFP4_GROUP4_LANES={8|16|32} I=64 K=2048 N=768 \
+          python3 bench_g4.py
+      # mxfp4 direct band
+      MLX_OMARCHY_GATHER_MXFP4_LANES={8|16|32} I=8 K=2048 N=768 \
+          python3 bench_g4.py
+      # nvfp4 Group4 band
+      MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES={8|16|32} I=64 K=2048 N=768 \
+          python3 bench_nv.py
+      # nvfp4 direct band
+      MLX_OMARCHY_GATHER_NVFP4_LANES={8|16|32} I=8 K=2048 N=768 \
+          python3 bench_nv.py
+      # default-resolution run: all four envs unset, same four commands.
+  Each arm ran under `flock /tmp/m1-gpu.lock` with GPU otherwise idle.
+- Dispatch-trace evidence: TEST_CASE "gather_qmm fp4 Group4 lanes
+  kernels match a host reference in the 16-128 index band" asserts
+  omarchy::trace::counters().last_dispatched_kernel per forced arm —
+  GatherQmmMxfp4Group4L8S8BF16 / L16S8BF16 / Mxfp4W2Group4BF16 and
+  GatherQmmNvfp4Group4L8S8BF16 / L16S8BF16 / Nvfp4W2Group4BF16 each
+  observed at index_count=64 — 56/56 assertions pass on a lab M1 Max
+  (G13C) at this head. On G13G the default-resolution run reproduced
+  each site's intended kernel's output sha (mxfp4 G4 lanes-8 arm sha
+  7216836585977209437, nvfp4 G4 lanes-8 arm sha 17662009145583974833).
+- Device reopen: every timed arm ran in a fresh python3 process;
+  the device was reopened 12+ times across the sweep plus the
+  default-resolution pass, all clean (no init failures, no NaN,
+  output sums stable across opens).
 
 ## Measured (median us/dispatch)
 
@@ -61,5 +87,5 @@ mxfp4 Group4 lanes are slower than W2 on G13C (337-465us vs 316-403us)
 while faster on G13G — register pressure vs bandwidth balance differs
 between the parts, so the Group4 lanes default is G13G-only.
 
-## G13C control (same branch, jw16)
+## G13C control (same branch, a lab M1 Max (G13C))
 mxfp4 G4 lanes vs W2 measured on M1 Max — W2 wins; G13C keeps W2 default.
