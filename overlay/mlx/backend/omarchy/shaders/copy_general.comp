@@ -56,6 +56,14 @@
 #define STORAGE_TYPE uint64_t
 #define LOAD_VALUE(x) (x)
 #define STORE_VALUE(x) (x)
+#elif defined(USE_U128)
+// 16-byte raw-bit transport for same-dtype strided copies whose innermost
+// dimension has stride 1 on both sides and extent/offsets/outer-strides are
+// aligned to 16 bytes. Bit-identical to per-element copy with 2x..16x fewer
+// threads and index unravels.
+#define STORAGE_TYPE uvec4
+#define LOAD_VALUE(x) (x)
+#define STORE_VALUE(x) (x)
 #else
 #define STORAGE_TYPE float
 #define LOAD_VALUE(x) float(x)

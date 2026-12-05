@@ -135,12 +135,14 @@
 #include "copy_general_f16.h"
 #include "slice_update_pair_f16.h"
 #include "slice_update_pair_bf16.h"
+#include "slice_update_pair_u128.h"
 #include "copy_general_f32.h"
 #include "copy_general_u32.h"
 #include "copy_general_bool.h"
 #include "copy_general_u8.h"
 #include "copy_general_u16.h"
 #include "copy_general_u64.h"
+#include "copy_general_u128.h"
 #include "fill_bf16.h"
 #include "fill_f16.h"
 #include "fill_f32.h"
@@ -1496,6 +1498,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {slice_update_pair_f16, slice_update_pair_f16_size};
     case ComputeKernel::SliceUpdatePairBF16:
       return {slice_update_pair_bf16, slice_update_pair_bf16_size};
+    case ComputeKernel::SliceUpdatePairU128:
+      return {slice_update_pair_u128, slice_update_pair_u128_size};
     case ComputeKernel::CopyGeneralBF16:
       return {copy_general_bf16, copy_general_bf16_size};
     case ComputeKernel::CopyGeneralU32:
@@ -1508,6 +1512,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {copy_general_u16, copy_general_u16_size};
     case ComputeKernel::CopyGeneralU64:
       return {copy_general_u64, copy_general_u64_size};
+    case ComputeKernel::CopyGeneralU128:
+      return {copy_general_u128, copy_general_u128_size};
     case ComputeKernel::ArgSortF32:
       return {argsort_f32, argsort_f32_size};
     case ComputeKernel::ArgSortF16:

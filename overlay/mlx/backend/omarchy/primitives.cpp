@@ -16499,14 +16499,55 @@ SliceUpdatePairDispatch dispatch_slice_update_pair(
   for (auto& node : nodes) {
     copy_gpu(node.inputs()[0], node, CopyType::Vector, stream);
   }
+  const bool copy_u128_enabled = omarchy::env_set("MLX_OMARCHY_COPY_U128")
+      ? omarchy::env_flag("MLX_OMARCHY_COPY_U128")
+      : true;
+  uint32_t in_b_strides[4] = {
+      params.operation, params.lhs_size, params.rhs_size, params.reduce_size};
+  const int last_axis = static_cast<int>(params.dims) - 1;
+  bool use_u128 = copy_u128_enabled &&
+      nodes[0].offset() == 0 && nodes[1].offset() == 0 &&
+      (params.shape[last_axis] % 8u == 0u) &&
+      params.in_strides[last_axis] == 1u &&
+      in_b_strides[last_axis] == 1u &&
+      params.out_strides[last_axis] == 1u &&
+      (params.lhs_offset % 8u == 0u) &&
+      (params.rhs_offset % 8u == 0u) &&
+      (params.output_offset % 8u == 0u);
+  for (int axis = 0; use_u128 && axis < last_axis; ++axis) {
+    if ((params.in_strides[axis] % 8u != 0u) ||
+        (in_b_strides[axis] % 8u != 0u) ||
+        (params.out_strides[axis] % 8u != 0u)) {
+      use_u128 = false;
+    }
+  }
+  ComputeKernel slice_kernel = nodes[0].dtype() == bfloat16
+      ? ComputeKernel::SliceUpdatePairBF16
+      : ComputeKernel::SliceUpdatePairF16;
+  if (use_u128) {
+    params.count /= 8u;
+    params.shape[last_axis] /= 8u;
+    params.lhs_offset /= 8u;
+    params.rhs_offset /= 8u;
+    params.output_offset /= 8u;
+    for (int axis = 0; axis < last_axis; ++axis) {
+      params.in_strides[axis] /= 8u;
+      in_b_strides[axis] /= 8u;
+      params.out_strides[axis] /= 8u;
+    }
+    params.operation = in_b_strides[0];
+    params.lhs_size = in_b_strides[1];
+    params.rhs_size = in_b_strides[2];
+    params.reduce_size = in_b_strides[3];
+    slice_kernel = ComputeKernel::SliceUpdatePairU128;
+  }
   std::array<ComputeBinding, 4> bindings{
       binding(nodes[0].inputs()[1]),
       binding(nodes[1].inputs()[1]),
       binding(nodes[0]),
       binding(nodes[1])};
   encoder.dispatch_compute(
-      nodes[0].dtype() == bfloat16 ? ComputeKernel::SliceUpdatePairBF16
-                                   : ComputeKernel::SliceUpdatePairF16,
+      slice_kernel,
       bindings,
       params,
       compute_dispatch_group_count(params.count));
