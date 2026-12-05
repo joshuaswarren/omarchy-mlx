@@ -44,7 +44,7 @@ nonzero. `=0` restores the single-dispatch route.
 
 ## Correctness
 
-Python check (`~/scratch/w7t-split-verify.py`): for T in {96, 100, 352, 360},
+Python check (`verify/split_verify.py`): for T in {96, 100, 352, 360},
 Hv in {16, 32}, seeds {10, 20}, `MLX_OMARCHY_GDN_SPLIT=0` vs `=1` outputs
 compare byte-identical on y (bf16) and final_state (f32) - 16/16 combos,
 `BIT_IDENTICAL: True`.
