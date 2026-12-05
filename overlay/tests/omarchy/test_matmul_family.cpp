@@ -7270,6 +7270,44 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   }
 }
 
+TEST_CASE("G13C deep-K n-fastest RASTER_GM=1 twin default and env overrides") {
+  using mlx::core::omarchy::ComputeKernel;
+  using mlx::core::omarchy::qmm_g4_pad_ratio_kernel;
+  using mlx::core::omarchy::qmm_k64_n1_requested;
+  EnvGuard n1_guard("MLX_OMARCHY_QMM_N1");
+  unsetenv("MLX_OMARCHY_QMM_N1");
+
+  // The GM=4 raster keeps four row bands of A live per wave
+  // (4 * 128 * K * 4B); at K >= 8192 that live set thrashes the f32 A
+  // panel on G13C, so deep-K 128-row SG8 K64 GEMMs take the n-fastest
+  // GM=1 twin. Below 8192 and on unmeasured parts the shipped GM=4
+  // pick stands.
+  const std::string g13c = "Apple M1 Max (G13C)";
+  CHECK(qmm_k64_n1_requested(g13c, 8192u));
+  CHECK(qmm_k64_n1_requested(g13c, 9728u));
+  CHECK_FALSE(qmm_k64_n1_requested(g13c, 4096u));
+  CHECK_FALSE(qmm_k64_n1_requested("Apple M2 Max (G14C)", 9728u));
+  CHECK_FALSE(qmm_k64_n1_requested("Apple M3 Pro (G13G)", 9728u));
+
+  // The twin binds only inside the 128-row K64 family and mirrors the
+  // FullM/ShiftM split.
+  CHECK(qmm_g4_pad_ratio_kernel(128u, true, 64u, false, true, false, true) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1);
+  CHECK(qmm_g4_pad_ratio_kernel(128u, true, 64u, false, false, true, true) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1);
+  CHECK(qmm_g4_pad_ratio_kernel(128u, true, 64u, false, true, false, false) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM);
+  CHECK(qmm_g4_pad_ratio_kernel(64u, true, 64u, false, true, false, true) ==
+        ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullM);
+
+  // Env override: 1 opts any deep-K device in, 0 restores GM=4.
+  setenv("MLX_OMARCHY_QMM_N1", "1", 1);
+  CHECK(qmm_k64_n1_requested("Apple M3 Pro (G13G)", 9728u));
+  CHECK(qmm_k64_n1_requested(g13c, 4096u));
+  setenv("MLX_OMARCHY_QMM_N1", "0", 1);
+  CHECK_FALSE(qmm_k64_n1_requested(g13c, 9728u));
+}
+
 TEST_CASE("QmmPrefillCoopmat tile family selects by capability not name") {
   using mlx::core::omarchy::coopmat_tile_rows;
   using mlx::core::omarchy::qmm_bf16w_default_part;
