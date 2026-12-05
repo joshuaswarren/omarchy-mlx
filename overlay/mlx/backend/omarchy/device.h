@@ -1765,6 +1765,17 @@ inline bool gather_qmm_tile_coopmat16_default_part(
   }
   return device_name.find("G17C") != std::string::npos;
 }
+// Direct 8x8x8 bf16 cooperative-matrix tiled sorted-expert affine prefill
+// (gather_qmm_tile_affine_coopmat8_bf16.comp): default on for Apple M4 Pro
+// (G16S, 8x8x8 bf16 coopmat). MLX_OMARCHY_GATHER_QMM_COOPMAT8=1/0 overrides
+// for tests and bisection. Pure.
+inline bool gather_qmm_tile_coopmat8_default_part(
+    const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G16S") != std::string::npos;
+}
 // Fused single-pass 16x16x16 bf16 cooperative-matrix dense FP quantized
 // prefill (qmm_prefill_fp_coopmat16_nax_bf16.comp): nvfp4, mxfp4, mxfp8.
 // Default on only on Apple G17C (M5 Max NAX fGeMM16x16x16).
@@ -1913,18 +1924,15 @@ inline bool qmm_bf16w_rows_ok(size_t rows, size_t n, size_t k) {
 // One-pass bf16 4-bit/group-64 prefill inside the two-pass gate (MLX_OMARCHY_QMM_FUSED_Q4, read live): a product that
 // qmm_bf16w_rows_ok sends to the two-pass route dequantizes each 64x32 weight panel into shared memory inside a cooperative-matrix
 // matmul kernel (shaders/qmm_coopmat_direct_q4.comp, 128x64 tiles) instead of writing the whole bf16 weight first. Each weight
-// element is rounded to bf16 as in the two-pass route. Unset: G16S below 1536 rows; 0: off; any other value: every row count
-// the two-pass gate admits. G16S, Qwen3-8B layer qmm (q, o, gate, up, down, k, v), milliseconds, two-pass against one-pass:
-//   512 rows 32.7 against 30.6, 768 rows 46.7 against 44.8, 1023 rows 60.0 against 58.5, 1280 rows 74.1 against 73.2,
-//   1536 rows 87.4 against 87.1, 1792 rows 101.2 against 102.1, 2048 rows 114.5 against 115.3
-// (receipts/2026-12-04-m4-pro-g16s-qmm-fused-q4). Pure.
-inline bool qmm_fused_q4_use(const std::string& device_name, size_t rows) {
+// element is rounded to bf16 as in the two-pass route. Unset or 0: off (superseded on G16S by the K x N two-pass layout,
+// receipts/2026-12-04-m4-pro-g16s-qmm-bf16w-kn); any other non-empty value: opt-in at every row count the two-pass gate admits. Pure.
+inline bool qmm_fused_q4_use(const std::string&, size_t) {
   if (const char* env = std::getenv("MLX_OMARCHY_QMM_FUSED_Q4")) {
     if (env[0] != '\0') {
       return std::strcmp(env, "0") != 0;
     }
   }
-  return device_name.find("G16S") != std::string::npos && rows < 1536;
+  return false;
 }
 
 // Row padding for the bf16 4-bit/group-64 transposed qmm with a 2D
@@ -1960,6 +1968,28 @@ inline bool qmm_pad_rows_enabled(const std::string& device_name) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G16S") != std::string::npos;
+}
+
+// Dense bf16 matmul small-M row padding (MLX_OMARCHY_MATMUL_PAD_ROWS):
+// every cooperative-matrix route in dispatch_matmul needs matrix_m >= 32,
+// so a 2..31-row product runs the 16x16 scalar tile. Padding the lhs to
+// 32 rows, running the same dispatch and aliasing the leading rows back
+// costs one copy. G16C: omarchy-mlx#1381 measured pad-to-32 roughly
+// halving a @ b (bf16, K=2048, N=6144: M=8 ~2.9 ms and M=24 ~4.9 ms
+// against M=32 ~1.5 ms). G13C: pending receipt. 1 row keeps the GEMV
+// route; 32 and up already reach a tile. Pure.
+inline int matmul_pad_rows_for(bool enabled, size_t rows) {
+  if (!enabled || rows < 2 || rows > 31) {
+    return 0;
+  }
+  return 32;
+}
+inline bool matmul_pad_rows_enabled(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_MATMUL_PAD_ROWS")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G16C") != std::string::npos ||
+      device_name.find("G13C") != std::string::npos;
 }
 
 // Split-K bf16 decode attention, head width 128 and 256 (MLX_OMARCHY_SDPA_DECODE_SPLIT unset; the thresholds were measured at head width 128; width 256 uses the same rule, receipts/2026-10-28-sdpa-split-hd256, except on the parts with their own sdpa_split_wide_min_keys row): the smallest cache length, in keys, from which the route is the default on a part.
@@ -2243,6 +2273,16 @@ inline uint32_t sdpa_online_max_keys(
   if (device_name.find("G16G") != std::string::npos) {
     return (head_dim == 128 || head_dim == 256) ? 1024u : 0u;
   }
+  // G16S (Apple M4 Pro, 20 GPU cores): single-dispatch online-softmax covers
+  // cache lengths strictly below the calibrated Split-K handoff
+  // (sdpa_split_min_keys=320 for HD=128, sdpa_split_wide_min_keys=768 for
+  // HD=256), replacing the slower native decode kernel without displacing
+  // Split-K at longer contexts.
+  if (device_name.find("G16S") != std::string::npos) {
+    if (head_dim == 128) return 319u;
+    if (head_dim == 256) return 767u;
+    return 0u;
+  }
   return 0u;
 }
 
@@ -2311,25 +2351,31 @@ inline uint32_t sdpa_online_rope_max_keys(
   // G16S (Apple M4 Pro, 20 GPU cores): HD=256 with fused outgate epilogue
   // (split=1) beats the unfused native path below sdpa_split_wide_min_keys
   // (768 keys) on both Qwen3.5-4B (+4.0% at ctx 512) and Qwen3.6-35B-A3B
-  // (+5.0% at ctx 512), 0-ULP bit-identical, while Split-K stays active from
-  // 768 keys up and for HD=128.
+  // (+5.0% at ctx 512), 0-ULP bit-identical; plain HD=256 without outgate
+  // also beats separate RoPE + SdpaDecodeOnline below 768 keys (Gemma-3-4B),
+  // while Split-K stays active from 768 keys up and for HD=128.
   if (device_name.find("G16S") != std::string::npos) {
-    if (head_dim == 256 && has_outgate) return 768u;
+    if (head_dim == 256) return has_outgate ? 768u : 767u;
     return 0u;
   }
   return 0u;
 }
 
 // Q-only rope fold into the 64-key value-phase split-K pass 1
-// (sdpa_decode_split_p1v_bk64.comp -DSDPA_QROPE): the query's rope_rms_norm
-// runs inside the attention dispatch, deleting the rope dispatch and the Q
-// round-trip once per layer. Measured NEGATIVE on G14C (M2D-4, 5-pair ABBA
-// Qwen3-4B, bit-identical ids in all cells): -4.24% decode tok/s in the
-// production window (k_len 1025..1088, the band between the online ceiling
-// and the bk64 ceiling), -4.69% at ctx512 forced onto split+bk64, -5.51% at
-// ctx2048 forced onto bk64 — the fold re-ropes the same four query rows in
-// every 64-key block workgroup, and that redundant work costs more than the
-// 36 saved rope dispatches. Default off on every part;
+// (sdpa_decode_split_p1v_bk64.comp -DSDPA_QROPE) or the plain 128-key
+// pass 1 (sdpa_decode_split_p1.comp -DSDPA_QROPE): the query's
+// rope_rms_norm runs inside the attention dispatch, deleting the rope
+// dispatch and the Q round-trip once per layer. Measured NEGATIVE on
+// G14C (M2D-4, 5-pair ABBA Qwen3-4B, bit-identical ids in all cells):
+// -4.24% decode tok/s in the production window (k_len 1025..1088, the
+// band between the online ceiling and the bk64 ceiling), -4.69% at
+// ctx512 forced onto split+bk64, -5.51% at ctx2048 forced onto bk64 —
+// the fold re-ropes the same four query rows in every 64-key block
+// workgroup, and that redundant work costs more than the 36 saved rope
+// dispatches. The plain-P1 hd128 variants measured NEGATIVE on G13C the
+// same way (w85, 5-pair ABBA Qwen3-4B-4bit at ctx ~3.1k, ids identical):
+// -2.5% decode tok/s (69.96 vs 71.79 mean) — 25 block workgroups re-rope
+// the same query rows. Default off on every part;
 // MLX_OMARCHY_SDPA_SPLIT_QROPE=0/1 overrides at plan scan time. Pure.
 inline bool sdpa_split_qrope_default(
     const std::string& /*device_name*/,

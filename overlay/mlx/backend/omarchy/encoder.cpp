@@ -393,6 +393,10 @@ CommandEncoder::~CommandEncoder() {
       omarchy::allocator().free(resnorm_ticket_buf_);
       resnorm_ticket_buf_ = mlx::core::allocator::Buffer{nullptr};
     }
+    if (split_ticket_buf_.ptr()) {
+      omarchy::allocator().free(split_ticket_buf_);
+      split_ticket_buf_ = mlx::core::allocator::Buffer{nullptr};
+    }
   } catch (const std::exception&) {
   }
 }
@@ -777,6 +781,46 @@ ComputeBinding CommandEncoder::resnorm_ticket_binding() {
   return ComputeBinding{
       vb->buffer,
       static_cast<VkDeviceSize>(resnorm_ticket_slot_) * kResNormTicketStride,
+      kResNormTicketStride,
+      vb};
+}
+
+ComputeBinding CommandEncoder::split_ticket_binding() {
+  if (!split_ticket_buf_.ptr()) {
+    split_ticket_buf_ = omarchy::allocator().malloc(
+        kInFlightCommandBuffers * kResNormTicketStride);
+    auto* vb = static_cast<VulkanBuffer*>(split_ticket_buf_.ptr());
+    fill_buffer(
+        vb->buffer, 0u, kInFlightCommandBuffers * kResNormTicketStride, 0u);
+  }
+  auto* vb = static_cast<VulkanBuffer*>(split_ticket_buf_.ptr());
+  if (split_ticket_slot_ < 0) {
+    auto& completions = device_.completions();
+    int chosen = -1;
+    uint64_t oldest_value = UINT64_MAX;
+    int oldest = 0;
+    for (int i = 0; i < kInFlightCommandBuffers; ++i) {
+      uint64_t value = split_ticket_in_flight_[i];
+      if (value == 0 || completions.drained_value() >= value) {
+        split_ticket_in_flight_[i] = 0;
+        chosen = i;
+        break;
+      }
+      if (value < oldest_value) {
+        oldest_value = value;
+        oldest = i;
+      }
+    }
+    if (chosen < 0) {
+      completions.wait(oldest_value);
+      split_ticket_in_flight_[oldest] = 0;
+      chosen = oldest;
+    }
+    split_ticket_slot_ = chosen;
+  }
+  return ComputeBinding{
+      vb->buffer,
+      static_cast<VkDeviceSize>(split_ticket_slot_) * kResNormTicketStride,
       kResNormTicketStride,
       vb};
 }
@@ -2069,6 +2113,7 @@ void CommandEncoder::submit(const char* reason) {
       dep_records_.clear();
       recording_ = false;
       resnorm_ticket_slot_ = -1;
+      split_ticket_slot_ = -1;
       node_count_ = 0;
       batch_work_ = 0;
       batch_has_prefill_ = false;
@@ -2123,6 +2168,10 @@ void CommandEncoder::submit(const char* reason) {
     if (resnorm_ticket_slot_ >= 0) {
       resnorm_ticket_in_flight_[resnorm_ticket_slot_] = completion_value;
       resnorm_ticket_slot_ = -1;
+    }
+    if (split_ticket_slot_ >= 0) {
+      split_ticket_in_flight_[split_ticket_slot_] = completion_value;
+      split_ticket_slot_ = -1;
     }
     if (was_recording) {
       slots_[current_slot_].in_flight = completion_value;

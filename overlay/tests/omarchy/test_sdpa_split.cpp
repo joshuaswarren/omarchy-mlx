@@ -1243,9 +1243,19 @@ TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 referenc
       CHECK(e_fast.max <= 3.0 * rounding + 1e-5);
     }
     if (online_ms_ready) {
-      CHECK_EQ(fast_disp, 1u);
-      CHECK_EQ(fast_kid, static_cast<int64_t>(
-          omarchy::ComputeKernel::SdpaDecodeOnlineMaskSinksSg32BF16Hd128));
+      // Route table (q_len==1): k_len<=256 -> Wave 9H single-dispatch Ms
+      // kernel; k_len>=512 -> Wave 5D/6C split-Ms (P1+P2), which replaced
+      // the serial online kernel. The composed online MaskSinks kernel is
+      // the fallback when both Ms routes decline.
+      if (c.keys <= 256) {
+        CHECK_EQ(fast_disp, 1u);
+        CHECK_EQ(fast_kid, static_cast<int64_t>(
+            omarchy::ComputeKernel::SdpaDecodeSingleMsBF16Hd128));
+      } else {
+        CHECK_EQ(fast_disp, 2u);
+        CHECK_EQ(fast_kid, static_cast<int64_t>(
+            omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128));
+      }
     }
   }
 }
@@ -2426,6 +2436,39 @@ TEST_CASE("omarchy Track A Wave 5: strided MessageGate and transpose-0213 GatedM
     CHECK(max_diff(pn_strided, pn_contig) == 0.0);
   }
 
+  // 1b. Odd-offset operands at R=64: the N=1 reference takes the plain
+  //     Sg32 walk (not the vec2 kernel), so the batch kernel must match
+  //     that order too (flag bit 0 clear).
+  for (int N : {2, 5}) {
+    array st_bank = make_arr({1, N * R + 1}, bfloat16, 0.5f);
+    array wf_bank = make_arr({1, D * R + 1}, float32, 0.2f);
+    array wm_bank = make_arr({1, D * R + 1}, float32, 0.2f);
+    array h_bank = make_arr({1, N, 3, D}, float32, 0.8f);
+    array m_bank = make_arr({1, N, 4, D}, float32, 0.8f);
+    eval({st_bank, wf_bank, wm_bank, h_bank, m_bank});
+    array st_odd =
+        reshape(slice(st_bank, {0, 1}, {1, N * R + 1}, stream), {1, N, R}, stream);
+    array wf_odd =
+        reshape(slice(wf_bank, {0, 1}, {1, D * R + 1}, stream), {D, R}, stream);
+    array wm_odd =
+        reshape(slice(wm_bank, {0, 1}, {1, D * R + 1}, stream), {D, R}, stream);
+    array h_strided = squeeze(slice(h_bank, {0, 0, 1, 0}, {1, N, 2, D}, stream), 2, stream);
+    array m_strided = squeeze(slice(m_bank, {0, 0, 2, 0}, {1, N, 3, D}, stream), 2, stream);
+    array post_multi = fast::inkling_message_gate_post(
+        st_odd, wf_odd, wm_odd, h_strided, m_strided, stream);
+    post_multi.eval();
+    std::vector<array> post_rows;
+    for (int t = 0; t < N; ++t) {
+      array stt = slice(st_odd, {0, t, 0}, {1, t + 1, R}, stream);
+      array ht = slice(h_strided, {0, t, 0}, {1, t + 1, D}, stream);
+      array mt = slice(m_strided, {0, t, 0}, {1, t + 1, D}, stream);
+      post_rows.push_back(fast::inkling_message_gate_post(stt, wf_odd, wm_odd, ht, mt, stream));
+    }
+    array post_ref = concatenate(post_rows, 1, stream);
+    post_ref.eval();
+    CHECK(max_diff(post_multi, post_ref) == 0.0);
+  }
+
   // 2. Transpose-0213 zero-copy InklingGatedMul ([1, H, L, D].transpose(0, 2, 1, 3))
   for (int L : {1, 4, 5, 6, 8}) {
     const int H = 16, Dh = 128;
@@ -3104,9 +3147,17 @@ TEST_CASE("sdpa decode online q8 mask sinks matches float64 reference") {
       CHECK(e_fast.max <= 3.0 * rounding + 1e-5);
     }
     if (q8_ready && c.group_size == 64) {
-      CHECK_EQ(fast_disp, 1u);
-      CHECK_EQ(fast_kid, static_cast<int64_t>(
-          omarchy::ComputeKernel::SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128));
+      // At short k_len the fused online q8 kernel wins; past the Ms window
+      // decode splits into the Wave 5D/6C Ms path (P1+P2).
+      if (c.keys <= 256) {
+        CHECK_EQ(fast_disp, 1u);
+        CHECK_EQ(fast_kid, static_cast<int64_t>(
+            omarchy::ComputeKernel::SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128));
+      } else {
+        CHECK_EQ(fast_disp, 2u);
+        CHECK_EQ(fast_kid, static_cast<int64_t>(
+            omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128));
+      }
     }
     if (c.group_size == 32) {
       // gs32 is not routed to the fused kernel: its receipt arm diverged

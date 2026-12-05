@@ -331,15 +331,41 @@ inline bool qmm_shift_m_eligible(uint32_t matrix_m, uint32_t rows) {
 //
 // shift_m selects the ragged-M twin of the K64 FullM builds (see
 // qmm_shift_m_eligible); it is ignored where no such twin exists.
+// Pure n-fastest (RASTER_GM=1) twin of the SG8 K64 builds for deep-K
+// prefill GEMMs: the shipped GM=4 raster keeps four row bands of A live
+// per workgroup wave (4 * TILE_M * matrix_k * 4 bytes); at matrix_k
+// 9728 that is ~20 MB and the streamed A panel thrashes, costing the
+// down-projection ~25% vs its siblings. GM=1 confines a wave to ~1.6
+// bands. Bit-identical per-output ascending-k chain. Gated to G13C
+// (the measured part) at matrix_k >= 8192;
+// MLX_OMARCHY_QMM_N1=1/0 overrides. Pure.
+inline bool qmm_k64_n1_requested(
+    const std::string& device_name,
+    uint32_t matrix_k) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_N1")) {
+    return env[0] == '1';
+  }
+  return device_name.find("G13C") != std::string::npos && matrix_k >= 8192u;
+}
+
 inline omarchy::ComputeKernel qmm_g4_pad_ratio_kernel(
     uint32_t rows,
     bool sg4,
     uint32_t step_k,
     bool cheap,
     bool full_m = false,
-    bool shift_m = false) {
+    bool shift_m = false,
+    bool n1 = false) {
   using K = omarchy::ComputeKernel;
   if (rows == 128u) {
+    // N1 twins exist only in FullM/ShiftM builds; a ragged M with the
+    // shift path disabled has no N1 tile and keeps the staged-tail
+    // K64 build (a FullM pick there would read past the activation).
+    if (n1 && (full_m || shift_m)) {
+      return shift_m
+          ? K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1
+          : K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1;
+    }
     if (shift_m) {
       return K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM;
     }
@@ -387,13 +413,13 @@ inline omarchy::ComputeKernel qmm_g4_pad_ratio_kernel(
 // M < 1024. The gate lives on the measured parts only (G13G's 128-row
 // receipt measured the opposite direction at prefill512, G16S defaults
 // to 64 outright). MLX_OMARCHY_QMM_COOPMAT_P64_M overrides the
-// threshold; 0 restores the shipped pick exactly.
+// threshold on those parts only; 0 restores the shipped pick exactly.
 inline uint32_t qmm_coopmat_pref64_m(const std::string& device_name) {
-  if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_COOPMAT_P64_M")) {
-    return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
-  }
   if (device_name.find("G13C") != std::string::npos ||
       device_name.find("G14C") != std::string::npos) {
+    if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_COOPMAT_P64_M")) {
+      return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
+    }
     return 1024u;
   }
   return 0u;
