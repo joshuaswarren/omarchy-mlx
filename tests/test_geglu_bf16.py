@@ -100,6 +100,31 @@ print(h.hexdigest())
         d_on = self._run_with_env("1", script)
         self.assertEqual(d_off, d_on)
 
+    def test_plan_cache_scalar_distinct_0ulp(self):
+        script = """
+import hashlib, math, numpy as np, mlx.core as mx
+mx.random.seed(11)
+g = mx.random.normal((1, 1, 10240)).astype(mx.bfloat16)
+u = mx.random.normal((1, 1, 10240)).astype(mx.bfloat16)
+mx.eval(g, u)
+s2pi = math.sqrt(2.0 / math.pi)
+digests = []
+for c_val in (0.044715, 0.055, 0.044715):
+    c = mx.array(c_val, dtype=mx.bfloat16)
+    s = mx.array(s2pi, dtype=mx.bfloat16)
+    half = mx.array(0.5, dtype=mx.bfloat16)
+    one = mx.array(1.0, dtype=mx.bfloat16)
+    three = mx.array(3.0, dtype=mx.bfloat16)
+    mx.eval(c, s, half, one, three)
+    y = (half * g) * (one + mx.tanh(s * (g + c * (g ** three)))) * u
+    mx.eval(y)
+    digests.append(hashlib.sha256(np.asarray(y.view(mx.uint16)).tobytes()).hexdigest()[:16])
+print(",".join(digests))
+"""
+        d_off = self._run_with_env("0", script)
+        d_on = self._run_with_env("1", script)
+        self.assertEqual(d_off, d_on)
+
 
 if __name__ == "__main__":
     unittest.main()

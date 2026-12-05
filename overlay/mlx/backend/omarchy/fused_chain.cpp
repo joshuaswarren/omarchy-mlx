@@ -1750,7 +1750,7 @@ FoldPlanKey compute_fold_plan_key_impl(
         for (int ax = 0; ax < inp.ndim(); ++ax) {
           h.mix(static_cast<uint64_t>(inp.shape(ax)));
         }
-        if (inp.size() == 1 && !inp.has_primitive() &&
+        if (inp.data_size() == 1 && !inp.has_primitive() &&
             inp.data_shared_ptr() != nullptr) {
           if (inp.dtype() == bfloat16) {
             h.mix(0x5ca1bf16ull ^ static_cast<uint64_t>(inp.data<uint16_t>()[0]));
