@@ -74,6 +74,8 @@ cases = [
     ("nvfp4_nogs", "nvfp4", 4, 16, 4, 73, 512, 256, "none", 3),
     ("mxfp4", "mxfp4", 4, 32, 4, 81, 512, 256, "none", 4),
     ("mxfp8", "mxfp8", 8, 32, 4, 77, 1152, 512, "none", 5),
+    ("nvfp4_n192", "nvfp4", 4, 16, 4, 73, 512, 192, "per_expert", 8),
+    ("mxfp8_n64", "mxfp8", 8, 32, 4, 73, 512, 64, "none", 9),
 ]
 out = {}
 for name, *args in cases:

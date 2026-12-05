@@ -12,16 +12,18 @@
 // dequantized weight fits in bfloat16 with zero rounding loss (<=6 significant
 // bits vs bf16's 8).
 //
-// Workgroup geometry: 128 lanes = four 32-lane subgroups (1x4 M/N grid),
-// covering 32 rows (gl_WorkGroupID.y) x 64 columns (gl_WorkGroupID.x), K
+// Workgroup geometry (v8): 128 lanes = four 32-lane subgroups (1x4 M/N grid),
+// covering 32 rows (gl_WorkGroupID.y) x 128 columns (gl_WorkGroupID.x), K
 // tiled in steps of 32. All 128 threads stage 32x32 of X (1 uvec4/thread) and
-// dequantize 64x32 of W (16 K-elements of one column per thread, sharing a
-// single scale decode across both 8-element uvec4 stores) into N-major
-// bank-conflict-free LDS (LD=40 bf16 = 5 uvec4s). Each subgroup owns 32 rows x
-// 16 cols (4x2 8x8 tiles = 8 f32 accumulators), keeping all 4 subgroups active
-// for every run_len >= 1 with zero duplicate sW loads.
-// Shared memory: 8,960 B (sX 2560 + sW 5120 + sDrain 1024 + sLhs 128 +
-// sRhs 128), fitting 3 WGs/core on 32 KiB LDS parts.
+// dequantize 128x32 of W (1 column x 32 K-elements per thread = 1 uvec4 load
+// for 4-bit, 2 uvec4 loads for 8-bit, and 1 uint32 scale word covering both
+// 16-element nvfp4 groups) into N-major bank-conflict-free LDS (LD=40 bf16 =
+// 5 uvec4s). Each subgroup owns 32 rows x 32 cols (4x4 8x8 tiles = 16 f32
+// accumulators, 2.0 FMAs/coopMatLoad), keeping all 4 subgroups active for
+// every run_len >= 1 with zero duplicate sW loads and half the sX traffic vs
+// TN=64.
+// Shared memory: 14,080 B (sX 2560 + sW 10240 + sDrain 1024 + sLhs 128 +
+// sRhs 128), fitting 2 WGs/core on 32 KiB LDS parts.
 
 #version 460
 #extension GL_KHR_cooperative_matrix : require
@@ -32,7 +34,7 @@
 #extension GL_EXT_bfloat16 : require
 
 const uint TM = 32u;
-const uint TN = 64u;
+const uint TN = 128u;
 const uint TK = 32u;
 const uint LD = TK + 8u;   // 40 bf16 elements (avoids LDS bank conflicts)
 const uint LDV = LD / 8u;  // 5 uvec4s per padded row
@@ -46,7 +48,7 @@ layout(set = 0, binding = 1, std430) readonly buffer Scales {
   uint values[];
 } scales;
 layout(set = 0, binding = 2, std430) readonly buffer InputW {
-  uint values[];
+  uvec4 values[];
 } input_w;
 layout(set = 0, binding = 3, std430) writeonly buffer Output {
   bfloat16_t values[];
@@ -93,9 +95,6 @@ uint bf16_bits_safe(float value) {
   return (bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u;
 }
 
-// Every finite nvfp4/mxfp4/mxfp8 dequantized weight has <=6 significant bits
-// (<=5 explicit mantissa bits vs bf16's 7), so float32 bits [15:0] are zero
-// and direct high-half packing is exact without RNE rounding.
 uint bf16_pair_exact(vec2 p) {
   return (floatBitsToUint(p.x) >> 16u) | (floatBitsToUint(p.y) & 0xFFFF0000u);
 }
@@ -121,15 +120,8 @@ vec2 fp8_pair_scaled(uint w16) {
   return unpackHalf2x16(h);
 }
 
-float load_scale(uint s_word_offset, uint s_row_byte, uint g, bool is_nvfp4) {
-  uint byte_off = s_row_byte + g;
-  uint word = scales.values[s_word_offset + (byte_off >> 2u)];
-  uint b = (word >> ((byte_off & 3u) * 8u)) & 0xFFu;
-  return is_nvfp4 ? fp8_decode(b) : e8m0_decode(b);
-}
-
 shared uvec4 sX[TM * LDV];        // 32 x 40 bf16 row-major activations (2560 B)
-shared uvec4 sW[TN * LDV];        // 64 x 40 bf16 N-major weights (5120 B)
+shared uvec4 sW[TN * LDV];        // 128 x 40 bf16 N-major weights (10240 B)
 shared float sDrain[4u * 64u];    // 4 x (8 x 8) f32 tail-drain blocks (1024 B)
 shared uint sLhs[TM];             // 32 row indices (128 B)
 shared uint sRhs[TM];             // 32 expert indices (128 B)
@@ -156,23 +148,33 @@ shared uint sRhs[TM];             // 32 expert indices (128 B)
     subgroupBarrier();                                                                    \
   } while (false)
 
-#define DRAIN_PAIR(A0, A1, MOFF)                                                          \
+#define DRAIN_QUAD(A0, A1, A2, A3, MOFF)                                                  \
   do {                                                                                    \
     if ((MOFF) + 8u <= run_len) {                                                         \
       if (has_gs) {                                                                       \
         (A0) *= gs_factor;                                                                \
         (A1) *= gs_factor;                                                                \
+        (A2) *= gs_factor;                                                                \
+        (A3) *= gs_factor;                                                                \
       }                                                                                   \
       coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> h0 =           \
           coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(A0);       \
       coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> h1 =           \
           coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(A1);       \
+      coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> h2 =           \
+          coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(A2);       \
+      coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> h3 =           \
+          coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(A3);       \
       uint ob = params.output_offset + (r0 + run_begin + (MOFF)) * N + out_col_base;      \
       coopMatStore(h0, output_data.values, ob, N, gl_CooperativeMatrixLayoutRowMajor);    \
       coopMatStore(h1, output_data.values, ob + 8u, N, gl_CooperativeMatrixLayoutRowMajor); \
+      coopMatStore(h2, output_data.values, ob + 16u, N, gl_CooperativeMatrixLayoutRowMajor); \
+      coopMatStore(h3, output_data.values, ob + 24u, N, gl_CooperativeMatrixLayoutRowMajor); \
     } else {                                                                              \
       DRAIN_TAIL_BLOCK(A0, MOFF, 0u);                                                     \
       DRAIN_TAIL_BLOCK(A1, MOFF, 8u);                                                     \
+      DRAIN_TAIL_BLOCK(A2, MOFF, 16u);                                                    \
+      DRAIN_TAIL_BLOCK(A3, MOFF, 24u);                                                    \
     }                                                                                     \
   } while (false)
 
@@ -191,7 +193,8 @@ void main() {
   uint bits = params.operation;
   uint group_size = params.reduce_size;
   bool is_nvfp4 = (group_size == 16u);
-  uint words_per_row = (bits == 4u) ? (K >> 3u) : (K >> 2u);
+  uint w_uvec4_offset = params.rhs_offset >> 2u;
+  uint uvec4_per_row = (bits == 4u) ? (K >> 5u) : (K >> 4u);
   uint groups_per_row = K / group_size;
   uint s_word_offset = params.shape[2];
   uint lhs_word_base = params.in_strides[0];
@@ -205,13 +208,14 @@ void main() {
   }
   barrier();
 
-  uint x_row = t >> 2u;    // 0..31
-  uint x_kv = t & 3u;      // 0..3
-  uint col = t >> 1u;      // 0..63
-  uint kh = t & 1u;        // 0..1 (16 K-elements per thread = 2 uvec4s)
-  uint sg_n0 = sg * 16u;
+  uint x_row = t >> 2u;     // 0..31
+  uint x_kv = t & 3u;       // 0..3
+  uint col = t;             // 0..127 (1 column x 32 K-elements per thread)
+  uint sg_n0 = sg * 32u;    // 0, 32, 64, 96
   uint out_col_base = n0 + sg_n0;
   uint drain_base = sg * 64u;
+  bool col_valid = (n0 + col) < N;
+  uint clamped_col = min(n0 + col, N - 1u);
 
   uint run_begin = 0u;
   while (run_begin < nrows) {
@@ -228,21 +232,37 @@ void main() {
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc01 =
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc02 =
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc03 =
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc10 =
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc11 =
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc12 =
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc13 =
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc20 =
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc21 =
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc22 =
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc23 =
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc30 =
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc31 =
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc32 =
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc33 =
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
 
-    uint row_id = expert * N + (n0 + col);
-    uint w_base = params.rhs_offset + row_id * words_per_row;
+    uint row_id = expert * N + clamped_col;
+    uint w_base = w_uvec4_offset + row_id * uvec4_per_row;
     uint s_row = row_id * groups_per_row;
 
     for (uint k0 = 0u; k0 < K; k0 += TK) {
@@ -253,39 +273,87 @@ void main() {
       }
 
       if (bits == 4u) {
-        uint g = is_nvfp4 ? ((k0 >> 4u) + kh) : (k0 >> 5u);
-        uint k_word_off = (k0 >> 3u) + kh * 2u;
-        float sc = load_scale(s_word_offset, s_row, g, is_nvfp4) * 16384.0;
-        uint w0 = input_w.values[w_base + k_word_off];
-        uint w1 = input_w.values[w_base + k_word_off + 1u];
-        sW[col * LDV + kh * 2u] = uvec4(
-            bf16_pair_exact(fp4_pair_scaled(w0) * sc),
-            bf16_pair_exact(fp4_pair_scaled(w0 >> 8u) * sc),
-            bf16_pair_exact(fp4_pair_scaled(w0 >> 16u) * sc),
-            bf16_pair_exact(fp4_pair_scaled(w0 >> 24u) * sc));
-        sW[col * LDV + kh * 2u + 1u] = uvec4(
-            bf16_pair_exact(fp4_pair_scaled(w1) * sc),
-            bf16_pair_exact(fp4_pair_scaled(w1 >> 8u) * sc),
-            bf16_pair_exact(fp4_pair_scaled(w1 >> 16u) * sc),
-            bf16_pair_exact(fp4_pair_scaled(w1 >> 24u) * sc));
+        uvec4 ww = input_w.values[w_base + (k0 >> 5u)];
+        if (is_nvfp4) {
+          // K % 32 == 0 => groups_per_row is even and g0 = k0/16 is even,
+          // so g0 and g0+1 always sit in adjacent bytes of the same uint32 word.
+          uint byte_off = s_row + (k0 >> 4u);
+          uint sword = scales.values[s_word_offset + (byte_off >> 2u)];
+          uint sh = (byte_off & 2u) * 8u;
+          float sc0 = fp8_decode((sword >> sh) & 0xFFu) * 16384.0;
+          float sc1 = fp8_decode((sword >> (sh + 8u)) & 0xFFu) * 16384.0;
+          sW[col * LDV + 0u] = uvec4(
+              bf16_pair_exact(fp4_pair_scaled(ww.x) * sc0),
+              bf16_pair_exact(fp4_pair_scaled(ww.x >> 8u) * sc0),
+              bf16_pair_exact(fp4_pair_scaled(ww.x >> 16u) * sc0),
+              bf16_pair_exact(fp4_pair_scaled(ww.x >> 24u) * sc0));
+          sW[col * LDV + 1u] = uvec4(
+              bf16_pair_exact(fp4_pair_scaled(ww.y) * sc0),
+              bf16_pair_exact(fp4_pair_scaled(ww.y >> 8u) * sc0),
+              bf16_pair_exact(fp4_pair_scaled(ww.y >> 16u) * sc0),
+              bf16_pair_exact(fp4_pair_scaled(ww.y >> 24u) * sc0));
+          sW[col * LDV + 2u] = uvec4(
+              bf16_pair_exact(fp4_pair_scaled(ww.z) * sc1),
+              bf16_pair_exact(fp4_pair_scaled(ww.z >> 8u) * sc1),
+              bf16_pair_exact(fp4_pair_scaled(ww.z >> 16u) * sc1),
+              bf16_pair_exact(fp4_pair_scaled(ww.z >> 24u) * sc1));
+          sW[col * LDV + 3u] = uvec4(
+              bf16_pair_exact(fp4_pair_scaled(ww.w) * sc1),
+              bf16_pair_exact(fp4_pair_scaled(ww.w >> 8u) * sc1),
+              bf16_pair_exact(fp4_pair_scaled(ww.w >> 16u) * sc1),
+              bf16_pair_exact(fp4_pair_scaled(ww.w >> 24u) * sc1));
+        } else {
+          uint byte_off = s_row + (k0 >> 5u);
+          uint sword = scales.values[s_word_offset + (byte_off >> 2u)];
+          float sc = e8m0_decode((sword >> ((byte_off & 3u) * 8u)) & 0xFFu) * 16384.0;
+          sW[col * LDV + 0u] = uvec4(
+              bf16_pair_exact(fp4_pair_scaled(ww.x) * sc),
+              bf16_pair_exact(fp4_pair_scaled(ww.x >> 8u) * sc),
+              bf16_pair_exact(fp4_pair_scaled(ww.x >> 16u) * sc),
+              bf16_pair_exact(fp4_pair_scaled(ww.x >> 24u) * sc));
+          sW[col * LDV + 1u] = uvec4(
+              bf16_pair_exact(fp4_pair_scaled(ww.y) * sc),
+              bf16_pair_exact(fp4_pair_scaled(ww.y >> 8u) * sc),
+              bf16_pair_exact(fp4_pair_scaled(ww.y >> 16u) * sc),
+              bf16_pair_exact(fp4_pair_scaled(ww.y >> 24u) * sc));
+          sW[col * LDV + 2u] = uvec4(
+              bf16_pair_exact(fp4_pair_scaled(ww.z) * sc),
+              bf16_pair_exact(fp4_pair_scaled(ww.z >> 8u) * sc),
+              bf16_pair_exact(fp4_pair_scaled(ww.z >> 16u) * sc),
+              bf16_pair_exact(fp4_pair_scaled(ww.z >> 24u) * sc));
+          sW[col * LDV + 3u] = uvec4(
+              bf16_pair_exact(fp4_pair_scaled(ww.w) * sc),
+              bf16_pair_exact(fp4_pair_scaled(ww.w >> 8u) * sc),
+              bf16_pair_exact(fp4_pair_scaled(ww.w >> 16u) * sc),
+              bf16_pair_exact(fp4_pair_scaled(ww.w >> 24u) * sc));
+        }
       } else {
-        uint g = k0 >> 5u;
-        uint k_word_off = (k0 >> 2u) + kh * 4u;
-        float sc = load_scale(s_word_offset, s_row, g, false) * 256.0;
-        uint w0_a = input_w.values[w_base + k_word_off];
-        uint w0_b = input_w.values[w_base + k_word_off + 1u];
-        uint w1_a = input_w.values[w_base + k_word_off + 2u];
-        uint w1_b = input_w.values[w_base + k_word_off + 3u];
-        sW[col * LDV + kh * 2u] = uvec4(
-            bf16_pair_exact(fp8_pair_scaled(w0_a) * sc),
-            bf16_pair_exact(fp8_pair_scaled(w0_a >> 16u) * sc),
-            bf16_pair_exact(fp8_pair_scaled(w0_b) * sc),
-            bf16_pair_exact(fp8_pair_scaled(w0_b >> 16u) * sc));
-        sW[col * LDV + kh * 2u + 1u] = uvec4(
-            bf16_pair_exact(fp8_pair_scaled(w1_a) * sc),
-            bf16_pair_exact(fp8_pair_scaled(w1_a >> 16u) * sc),
-            bf16_pair_exact(fp8_pair_scaled(w1_b) * sc),
-            bf16_pair_exact(fp8_pair_scaled(w1_b >> 16u) * sc));
+        uint byte_off = s_row + (k0 >> 5u);
+        uint sword = scales.values[s_word_offset + (byte_off >> 2u)];
+        float sc = e8m0_decode((sword >> ((byte_off & 3u) * 8u)) & 0xFFu) * 256.0;
+        uint w_idx = w_base + (k0 >> 4u);
+        uvec4 wa = input_w.values[w_idx];
+        uvec4 wb = input_w.values[w_idx + 1u];
+        sW[col * LDV + 0u] = uvec4(
+            bf16_pair_exact(fp8_pair_scaled(wa.x) * sc),
+            bf16_pair_exact(fp8_pair_scaled(wa.x >> 16u) * sc),
+            bf16_pair_exact(fp8_pair_scaled(wa.y) * sc),
+            bf16_pair_exact(fp8_pair_scaled(wa.y >> 16u) * sc));
+        sW[col * LDV + 1u] = uvec4(
+            bf16_pair_exact(fp8_pair_scaled(wa.z) * sc),
+            bf16_pair_exact(fp8_pair_scaled(wa.z >> 16u) * sc),
+            bf16_pair_exact(fp8_pair_scaled(wa.w) * sc),
+            bf16_pair_exact(fp8_pair_scaled(wa.w >> 16u) * sc));
+        sW[col * LDV + 2u] = uvec4(
+            bf16_pair_exact(fp8_pair_scaled(wb.x) * sc),
+            bf16_pair_exact(fp8_pair_scaled(wb.x >> 16u) * sc),
+            bf16_pair_exact(fp8_pair_scaled(wb.y) * sc),
+            bf16_pair_exact(fp8_pair_scaled(wb.y >> 16u) * sc));
+        sW[col * LDV + 3u] = uvec4(
+            bf16_pair_exact(fp8_pair_scaled(wb.z) * sc),
+            bf16_pair_exact(fp8_pair_scaled(wb.z >> 16u) * sc),
+            bf16_pair_exact(fp8_pair_scaled(wb.w) * sc),
+            bf16_pair_exact(fp8_pair_scaled(wb.w >> 16u) * sc));
       }
       memoryBarrierShared();
       barrier();
@@ -293,28 +361,40 @@ void main() {
       for (uint u = 0u; u < 4u; ++u) {
         coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mat_b0;
         coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mat_b1;
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mat_b2;
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mat_b3;
         coopMatLoad(mat_b0, sW, sg_n0 * LDV + u, LDV, gl_CooperativeMatrixLayoutColumnMajor);
         coopMatLoad(mat_b1, sW, (sg_n0 + 8u) * LDV + u, LDV, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(mat_b2, sW, (sg_n0 + 16u) * LDV + u, LDV, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(mat_b3, sW, (sg_n0 + 24u) * LDV + u, LDV, gl_CooperativeMatrixLayoutColumnMajor);
 
         coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> mat_a;
         coopMatLoad(mat_a, sX, u, LDV, gl_CooperativeMatrixLayoutRowMajor);
         acc00 = coopMatMulAdd(mat_a, mat_b0, acc00);
         acc01 = coopMatMulAdd(mat_a, mat_b1, acc01);
+        acc02 = coopMatMulAdd(mat_a, mat_b2, acc02);
+        acc03 = coopMatMulAdd(mat_a, mat_b3, acc03);
 
         if (my_nm > 1u) {
           coopMatLoad(mat_a, sX, 8u * LDV + u, LDV, gl_CooperativeMatrixLayoutRowMajor);
           acc10 = coopMatMulAdd(mat_a, mat_b0, acc10);
           acc11 = coopMatMulAdd(mat_a, mat_b1, acc11);
+          acc12 = coopMatMulAdd(mat_a, mat_b2, acc12);
+          acc13 = coopMatMulAdd(mat_a, mat_b3, acc13);
         }
         if (my_nm > 2u) {
           coopMatLoad(mat_a, sX, 16u * LDV + u, LDV, gl_CooperativeMatrixLayoutRowMajor);
           acc20 = coopMatMulAdd(mat_a, mat_b0, acc20);
           acc21 = coopMatMulAdd(mat_a, mat_b1, acc21);
+          acc22 = coopMatMulAdd(mat_a, mat_b2, acc22);
+          acc23 = coopMatMulAdd(mat_a, mat_b3, acc23);
         }
         if (my_nm > 3u) {
           coopMatLoad(mat_a, sX, 24u * LDV + u, LDV, gl_CooperativeMatrixLayoutRowMajor);
           acc30 = coopMatMulAdd(mat_a, mat_b0, acc30);
           acc31 = coopMatMulAdd(mat_a, mat_b1, acc31);
+          acc32 = coopMatMulAdd(mat_a, mat_b2, acc32);
+          acc33 = coopMatMulAdd(mat_a, mat_b3, acc33);
         }
       }
       memoryBarrierShared();
@@ -327,10 +407,12 @@ void main() {
       gs_factor = uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0;
     }
 
-    DRAIN_PAIR(acc00, acc01, 0u);
-    if (my_nm > 1u) { DRAIN_PAIR(acc10, acc11, 8u); }
-    if (my_nm > 2u) { DRAIN_PAIR(acc20, acc21, 16u); }
-    if (my_nm > 3u) { DRAIN_PAIR(acc30, acc31, 24u); }
+    if (out_col_base < N) {
+      DRAIN_QUAD(acc00, acc01, acc02, acc03, 0u);
+      if (my_nm > 1u) { DRAIN_QUAD(acc10, acc11, acc12, acc13, 8u); }
+      if (my_nm > 2u) { DRAIN_QUAD(acc20, acc21, acc22, acc23, 16u); }
+      if (my_nm > 3u) { DRAIN_QUAD(acc30, acc31, acc32, acc33, 24u); }
+    }
     barrier();
     run_begin = run_end;
   }

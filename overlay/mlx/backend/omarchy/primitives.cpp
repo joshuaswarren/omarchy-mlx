@@ -4819,14 +4819,14 @@ void dispatch_gather_qmm(
       encoder.device().compute().binding_limit() >= 7 &&
       scales_d.size() <= std::numeric_limits<uint32_t>::max();
   constexpr uint32_t kGatherQmmTileFpCoopmat8SharedBytes =
-      (32u * 5u + 64u * 5u) * 16u + 4u * 64u * 4u + 32u * 8u;
+      (32u * 5u + 128u * 5u) * 16u + 4u * 64u * 4u + 32u * 8u;
   const char* fp_coopmat8_env =
       omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP_COOPMAT8");
   const bool fp_coopmat8_disabled =
       fp_coopmat8_env != nullptr && fp_coopmat8_env[0] == '0';
   const bool fp_coopmat8_forced = fp_coopmat8_env != nullptr &&
       fp_coopmat8_env[0] != '\0' && fp_coopmat8_env[0] != '0';
-  const size_t fp_coopmat8_min_rpe = (bits == 4 && group_size == 16) ? 10u : 6u;
+  const size_t fp_coopmat8_min_rpe = 6u;
   const bool fp_coopmat8_rows_ok = fp_coopmat8_forced
       ? (index_count >= 16)
       : (index_count >= 64 && index_count >= fp_coopmat8_min_rpe * tile_experts);
@@ -4840,7 +4840,8 @@ void dispatch_gather_qmm(
       scales_d.dtype() == uint8 && (scales_d.offset() % 4u) == 0u &&
       (lhs_d.offset() % 4u) == 0u && (rhs_d.offset() % 4u) == 0u &&
       (!gs_d || ((gs_d->offset() % 4u) == 0u && gs_d->dtype() == float32)) &&
-      (params.lhs_offset % 8u) == 0u && (params.output_offset % 8u) == 0u &&
+      (params.lhs_offset % 8u) == 0u && (params.rhs_offset % 4u) == 0u &&
+      (params.output_offset % 8u) == 0u &&
       omarchy::compute_index_span_fits(
           scales_d.offset() / 4, (scales_d.size() + 3) / 4) &&
       tile_caps.storage_buffer_16bit_access &&
@@ -5325,7 +5326,7 @@ void dispatch_gather_qmm(
         omarchy::ComputeKernel::GatherQmmTileFpCoopmat8BF16,
         fp_tile_bindings,
         params,
-        checked_u32(n / 64, tag, out),
+        checked_u32((n + 127) / 128, tag, out),
         tile_row_groups,
         1u);
     return;
