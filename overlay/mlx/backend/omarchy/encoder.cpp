@@ -468,34 +468,29 @@ void CommandEncoder::ensure_recording() {
   int chosen = -1;
   // Staged (packed-submit pending) slots are neither reusable nor
   // waitable: they have no completion value until their merged submit.
-  // When every free slot is either in flight or staged, flush the stage
-  // so the join below can only block on real submissions — never on a
-  // value that does not exist yet.
-  for (int attempt = 0; attempt < 2 && chosen < 0; ++attempt) {
-    uint64_t oldest_value = UINT64_MAX;
-    int oldest = -1;
-    for (int i = 0; i < kInFlightCommandBuffers; ++i) {
-      uint64_t value = slots_[i].in_flight;
-      if (value == kStagedInFlight) {
-        continue;
-      }
-      if (value == 0 || completions.drained_value() >= value) {
-        slots_[i].in_flight = 0;
-        chosen = i;
-        break;
-      }
-      if (value < oldest_value) {
-        oldest_value = value;
-        oldest = i;
-      }
-    }
-    if (chosen >= 0) {
-      break;
-    }
-    if (attempt == 0 && !staged_.empty()) {
-      submit("staged_slot_flush");
+  // The stage is capped below kInFlightCommandBuffers, so at least one
+  // slot always carries a real (or drained) value — the join below can
+  // only ever block on a submission that exists. Flushing the stage here
+  // instead would re-enter submit() while emit_pending runs inside it
+  // and self-deadlock on pending_sem_mutex_.
+  uint64_t oldest_value = UINT64_MAX;
+  int oldest = -1;
+  for (int i = 0; i < kInFlightCommandBuffers; ++i) {
+    uint64_t value = slots_[i].in_flight;
+    if (value == kStagedInFlight) {
       continue;
     }
+    if (value == 0 || completions.drained_value() >= value) {
+      slots_[i].in_flight = 0;
+      chosen = i;
+      break;
+    }
+    if (value < oldest_value) {
+      oldest_value = value;
+      oldest = i;
+    }
+  }
+  if (chosen < 0) {
     {
       timeline::ScopedEvent tl_slot(
           timeline::Kind::CmdBegin,
@@ -798,31 +793,27 @@ ComputeBinding CommandEncoder::resnorm_ticket_binding() {
     auto& completions = device_.completions();
     int chosen = -1;
     // Staged tickets carry the sentinel: busy, but not yet waitable.
-    for (int attempt = 0; attempt < 2 && chosen < 0; ++attempt) {
-      uint64_t oldest_value = UINT64_MAX;
-      int oldest = 0;
-      for (int i = 0; i < kInFlightCommandBuffers; ++i) {
-        uint64_t value = resnorm_ticket_in_flight_[i];
-        if (value == kStagedInFlight) {
-          continue;
-        }
-        if (value == 0 || completions.drained_value() >= value) {
-          resnorm_ticket_in_flight_[i] = 0;
-          chosen = i;
-          break;
-        }
-        if (value < oldest_value) {
-          oldest_value = value;
-          oldest = i;
-        }
-      }
-      if (chosen >= 0) {
-        break;
-      }
-      if (attempt == 0 && !staged_.empty()) {
-        submit("staged_ticket_flush");
+    // The stage cap keeps at least one ticket non-sentinel, so the join
+    // below always waits on a submission that exists — no re-entrant
+    // submit() (this runs inside emit_pending, under pending_sem_mutex_).
+    uint64_t oldest_value = UINT64_MAX;
+    int oldest = 0;
+    for (int i = 0; i < kInFlightCommandBuffers; ++i) {
+      uint64_t value = resnorm_ticket_in_flight_[i];
+      if (value == kStagedInFlight) {
         continue;
       }
+      if (value == 0 || completions.drained_value() >= value) {
+        resnorm_ticket_in_flight_[i] = 0;
+        chosen = i;
+        break;
+      }
+      if (value < oldest_value) {
+        oldest_value = value;
+        oldest = i;
+      }
+    }
+    if (chosen < 0) {
       completions.wait(oldest_value);
       resnorm_ticket_in_flight_[oldest] = 0;
       chosen = oldest;
@@ -1997,10 +1988,16 @@ void CommandEncoder::submit(const char* reason) {
   // vkQueueSubmit, which Borealis joins into a single kernel ioctl —
   // one ~125 us queue-side transition per pack instead of one per
   // batch. Hard boundaries still drain the stage: every non-budget
-  // submit reaches the merge below, and the join/slot-pressure paths
-  // call submit() with nothing new recorded to flush it first.
+  // submit reaches the merge below, and join_last_completion flushes it
+  // before reading the join target so a join can never miss staged work.
+  // The stage is also capped below the command-buffer ring depth: a
+  // staged slot is neither reusable nor waitable, so at least one slot
+  // must always carry a real submission for ensure_recording's and the
+  // resnorm ticket's reclaim scans to join — they cannot flush the stage
+  // themselves without re-entering submit() under pending_sem_mutex_.
   if (was_recording && strcmp(reason, "batch_over_budget") == 0 &&
-      static_cast<int>(staged_.size()) + 1 < submit_pack_limit()) {
+      staged_.size() + 1 < static_cast<size_t>(submit_pack_limit()) &&
+      staged_.size() + 1 < kInFlightCommandBuffers) {
     StagedSubmit st;
     st.cmd = cmd_;
     st.slot = current_slot_;
