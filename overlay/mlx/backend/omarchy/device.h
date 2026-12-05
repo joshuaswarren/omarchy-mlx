@@ -2239,6 +2239,16 @@ inline uint32_t sdpa_online_max_keys(
   if (device_name.find("G16G") != std::string::npos) {
     return (head_dim == 128 || head_dim == 256) ? 1024u : 0u;
   }
+  // G16S (Apple M4 Pro, 20 GPU cores): single-dispatch online-softmax covers
+  // cache lengths strictly below the calibrated Split-K handoff
+  // (sdpa_split_min_keys=320 for HD=128, sdpa_split_wide_min_keys=768 for
+  // HD=256), replacing the slower native decode kernel without displacing
+  // Split-K at longer contexts.
+  if (device_name.find("G16S") != std::string::npos) {
+    if (head_dim == 128) return 319u;
+    if (head_dim == 256) return 767u;
+    return 0u;
+  }
   return 0u;
 }
 
@@ -2307,10 +2317,11 @@ inline uint32_t sdpa_online_rope_max_keys(
   // G16S (Apple M4 Pro, 20 GPU cores): HD=256 with fused outgate epilogue
   // (split=1) beats the unfused native path below sdpa_split_wide_min_keys
   // (768 keys) on both Qwen3.5-4B (+4.0% at ctx 512) and Qwen3.6-35B-A3B
-  // (+5.0% at ctx 512), 0-ULP bit-identical, while Split-K stays active from
-  // 768 keys up and for HD=128.
+  // (+5.0% at ctx 512), 0-ULP bit-identical; plain HD=256 without outgate
+  // also beats separate RoPE + SdpaDecodeOnline below 768 keys (Gemma-3-4B),
+  // while Split-K stays active from 768 keys up and for HD=128.
   if (device_name.find("G16S") != std::string::npos) {
-    if (head_dim == 256 && has_outgate) return 768u;
+    if (head_dim == 256) return has_outgate ? 768u : 767u;
     return 0u;
   }
   return 0u;
