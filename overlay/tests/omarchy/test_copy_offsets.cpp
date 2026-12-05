@@ -1590,3 +1590,131 @@ TEST_CASE("concatenate along an inner axis writes every element") {
   }
   CHECK(values_equal(c, expected));
 }
+
+TEST_CASE("CopyGeneralU128 and SliceUpdatePairU128 are bit-identical to scalar paths") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  Stream s = gpu_stream();
+
+  struct ScopedCopyU128Env {
+    std::optional<std::string> prev;
+    explicit ScopedCopyU128Env(const char* val) {
+      if (const char* old = std::getenv("MLX_OMARCHY_COPY_U128")) {
+        prev = old;
+      }
+      setenv("MLX_OMARCHY_COPY_U128", val, 1);
+    }
+    ~ScopedCopyU128Env() {
+      if (prev) {
+        setenv("MLX_OMARCHY_COPY_U128", prev->c_str(), 1);
+      } else {
+        unsetenv("MLX_OMARCHY_COPY_U128");
+      }
+    }
+  };
+
+  auto raw_bytes = [&](const array& a) {
+    omarchy::get_command_encoder(s).synchronize();
+    const auto* p = static_cast<const uint8_t*>(a.data<void>());
+    return std::vector<uint8_t>(p, p + a.nbytes());
+  };
+
+  auto check_case = [&](const char* label, auto make_output) {
+    std::vector<uint8_t> ref_bytes;
+    std::vector<uint8_t> got_bytes;
+    {
+      ScopedCopyU128Env off("0");
+      array out = make_output();
+      out.eval();
+      ref_bytes = raw_bytes(out);
+    }
+    {
+      ScopedCopyU128Env on("1");
+      array out = make_output();
+      out.eval();
+      got_bytes = raw_bytes(out);
+    }
+    INFO(label);
+    REQUIRE(got_bytes.size() == ref_bytes.size());
+    CHECK(got_bytes == ref_bytes);
+  };
+
+  // 4D SDPA output transpose + reshape across bf16, f16, f32, u8, u16, u32, u64.
+  for (Dtype dt : {bfloat16, float16, float32, uint8, uint16, uint32, uint64}) {
+    const int n = 1 * 4 * 16 * 32;
+    array src = reshape(astype(arange(0, n, int32, s), dt, s), {1, 4, 16, 32}, s);
+    src.eval();
+    check_case("4D SDPA transpose", [&]() {
+      return reshape(transpose(src, {0, 2, 1, 3}, s), {1, 16, 128}, s);
+    });
+  }
+
+  // Negative outer stride (flip outer dim) with 16B-aligned contiguous inner dim.
+  {
+    array src = reshape(astype(arange(0, 8 * 16, int32, s), bfloat16, s), {8, 16}, s);
+    src.eval();
+    check_case("negative outer stride bf16", [&]() {
+      array f = flip(src, 0, s);
+      return full(f.shape(), f, s);
+    });
+  }
+
+  // Non-zero 16B-aligned input offset + transpose.
+  {
+    array base = reshape(astype(arange(0, 4 * 16 * 32, int32, s), bfloat16, s), {4, 16, 32}, s);
+    base.eval();
+    check_case("aligned offset transpose bf16", [&]() {
+      array sub = slice(base, {1, 2, 0}, {3, 10, 32}, s);
+      return reshape(transpose(sub, {1, 0, 2}, s), {8, 64}, s);
+    });
+  }
+
+  // Rank > 4 (axis_metadata path).
+  {
+    array src = reshape(
+        astype(arange(0, 2 * 3 * 2 * 4 * 16, int32, s), bfloat16, s),
+        {2, 3, 2, 4, 16},
+        s);
+    src.eval();
+    check_case("rank-5 transpose bf16", [&]() {
+      return reshape(transpose(src, {2, 0, 3, 1, 4}, s), {2, 2, 4, 48}, s);
+    });
+  }
+
+  // Unaligned inner dim (fallback to scalar path).
+  {
+    array src = reshape(astype(arange(0, 4 * 8 * 12, int32, s), bfloat16, s), {4, 8, 12}, s);
+    src.eval();
+    check_case("unaligned inner dim fallback bf16", [&]() {
+      return reshape(transpose(src, {1, 0, 2}, s), {8, 48}, s);
+    });
+  }
+
+  // Paired KV SliceUpdate (bf16 and f16, contiguous and transposed updates).
+  for (Dtype dt : {bfloat16, float16}) {
+    array k_base = zeros({1, 4, 32, 32}, dt, s);
+    array v_base = zeros({1, 4, 32, 32}, dt, s);
+    array k_upd = reshape(astype(arange(1, 1 + 4 * 12 * 32, int32, s), dt, s), {1, 4, 12, 32}, s);
+    array v_upd = transpose(
+        reshape(astype(arange(100, 100 + 12 * 4 * 32, int32, s), dt, s), {1, 12, 4, 32}, s),
+        {0, 2, 1, 3},
+        s);
+    eval({k_base, v_base, k_upd, v_upd});
+    auto run_pair = [&](const char* val) {
+      ScopedCopyU128Env env(val);
+      array ko = slice_update(
+          k_base, k_upd, Shape{0, 0, 8, 0}, Shape{1, 4, 20, 32}, s);
+      array vo = slice_update(
+          v_base, v_upd, Shape{0, 0, 8, 0}, Shape{1, 4, 20, 32}, s);
+      eval({ko, vo});
+      return std::pair<std::vector<uint8_t>, std::vector<uint8_t>>{
+          raw_bytes(ko), raw_bytes(vo)};
+    };
+    auto ref = run_pair("0");
+    auto got = run_pair("1");
+    CHECK(got.first == ref.first);
+    CHECK(got.second == ref.second);
+  }
+}

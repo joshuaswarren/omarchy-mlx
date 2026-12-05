@@ -692,6 +692,80 @@ array materialize_batched_matrix(
   return materialized;
 }
 
+// Inkling strided-input fast path. Several inkling consumers produce
+// channel-slice views whose innermost dim is contiguous but whose batch
+// and row strides differ from the dense layout; materializing them
+// costs a CopyGeneral dispatch per operand per call. The fused shaders
+// carry the two operand strides in push constants instead, so the view
+// feeds the kernel directly. These helpers classify whether a view's
+// strides can ride that path; anything else still materializes.
+// Env kill switch: MLX_OMARCHY_INKLING_STRIDED=0 restores the old
+// materialize-always behavior (also the ABBA B arm).
+bool inkling_strided_ok() {
+  const char* env = std::getenv("MLX_OMARCHY_INKLING_STRIDED");
+  return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+// (batch_stride, row_stride) for a rank-3 view [B, L, C] whose last dim
+// is contiguous (or has extent <= 1). Size-1 axes report their natural
+// stride since the shader never indexes them. nullopt: negative or
+// >u32 strides, wrong rank, or a non-contiguous innermost dim.
+struct BlStrides {
+  uint32_t b;
+  uint32_t l;
+};
+std::optional<BlStrides> strided_bl(const array& v) {
+  if (v.ndim() != 3 || (v.shape(2) > 1 && v.strides()[2] != 1)) {
+    return std::nullopt;
+  }
+  const int64_t C = v.shape(2);
+  const int64_t L = v.shape(1);
+  const int64_t sl = (L <= 1) ? C : v.strides()[1];
+  const int64_t sb = (v.shape(0) <= 1) ? L * sl : v.strides()[0];
+  if (sl < 0 || sb < 0 || sl > UINT32_MAX || sb > UINT32_MAX) {
+    return std::nullopt;
+  }
+  return BlStrides{static_cast<uint32_t>(sb), static_cast<uint32_t>(sl)};
+}
+
+// (n_stride, h_stride) for a trailing-contiguous view whose leading
+// dims collapse into one flat batch index t: the innermost leading
+// axis supplies the flat stride and each outer leading axis must
+// extend it contiguously (size-1 axes are don't-care). Rank-2 views
+// get n_stride 0 (broadcast over t). nullopt when the view cannot be
+// expressed that way.
+struct NhStrides {
+  uint32_t n;
+  uint32_t h;
+};
+std::optional<NhStrides> strided_nh(const array& v) {
+  const int nd = v.ndim();
+  if (nd < 2 || (v.shape(-1) > 1 && v.strides()[nd - 1] != 1)) {
+    return std::nullopt;
+  }
+  const int64_t h =
+      (v.shape(-2) <= 1) ? v.shape(-1) : v.strides()[nd - 2];
+  if (h < 0 || h > UINT32_MAX) {
+    return std::nullopt;
+  }
+  if (nd == 2) {
+    return NhStrides{0u, static_cast<uint32_t>(h)};
+  }
+  const int64_t n =
+      (v.shape(-3) <= 1) ? v.shape(-2) * h : v.strides()[nd - 3];
+  if (n < 0 || n > UINT32_MAX) {
+    return std::nullopt;
+  }
+  int64_t expected = n;
+  for (int i = nd - 4; i >= 0; --i) {
+    expected *= v.shape(i + 1);
+    if (v.shape(i) > 1 && v.strides()[i] != expected) {
+      return std::nullopt;
+    }
+  }
+  return NhStrides{static_cast<uint32_t>(n), static_cast<uint32_t>(h)};
+}
+
 // Classifies a matmul operand's inner 2-D layout: row-major (column
 // stride 1, row gap = the axis -2 stride) or column-major (row stride
 // 1, column gap = the axis -1 stride). A size-1 inner axis never
@@ -16425,14 +16499,55 @@ SliceUpdatePairDispatch dispatch_slice_update_pair(
   for (auto& node : nodes) {
     copy_gpu(node.inputs()[0], node, CopyType::Vector, stream);
   }
+  const bool copy_u128_enabled = omarchy::env_set("MLX_OMARCHY_COPY_U128")
+      ? omarchy::env_flag("MLX_OMARCHY_COPY_U128")
+      : true;
+  uint32_t in_b_strides[4] = {
+      params.operation, params.lhs_size, params.rhs_size, params.reduce_size};
+  const int last_axis = static_cast<int>(params.dims) - 1;
+  bool use_u128 = copy_u128_enabled &&
+      nodes[0].offset() == 0 && nodes[1].offset() == 0 &&
+      (params.shape[last_axis] % 8u == 0u) &&
+      params.in_strides[last_axis] == 1u &&
+      in_b_strides[last_axis] == 1u &&
+      params.out_strides[last_axis] == 1u &&
+      (params.lhs_offset % 8u == 0u) &&
+      (params.rhs_offset % 8u == 0u) &&
+      (params.output_offset % 8u == 0u);
+  for (int axis = 0; use_u128 && axis < last_axis; ++axis) {
+    if ((params.in_strides[axis] % 8u != 0u) ||
+        (in_b_strides[axis] % 8u != 0u) ||
+        (params.out_strides[axis] % 8u != 0u)) {
+      use_u128 = false;
+    }
+  }
+  ComputeKernel slice_kernel = nodes[0].dtype() == bfloat16
+      ? ComputeKernel::SliceUpdatePairBF16
+      : ComputeKernel::SliceUpdatePairF16;
+  if (use_u128) {
+    params.count /= 8u;
+    params.shape[last_axis] /= 8u;
+    params.lhs_offset /= 8u;
+    params.rhs_offset /= 8u;
+    params.output_offset /= 8u;
+    for (int axis = 0; axis < last_axis; ++axis) {
+      params.in_strides[axis] /= 8u;
+      in_b_strides[axis] /= 8u;
+      params.out_strides[axis] /= 8u;
+    }
+    params.operation = in_b_strides[0];
+    params.lhs_size = in_b_strides[1];
+    params.rhs_size = in_b_strides[2];
+    params.reduce_size = in_b_strides[3];
+    slice_kernel = ComputeKernel::SliceUpdatePairU128;
+  }
   std::array<ComputeBinding, 4> bindings{
       binding(nodes[0].inputs()[1]),
       binding(nodes[1].inputs()[1]),
       binding(nodes[0]),
       binding(nodes[1])};
   encoder.dispatch_compute(
-      nodes[0].dtype() == bfloat16 ? ComputeKernel::SliceUpdatePairBF16
-                                   : ComputeKernel::SliceUpdatePairF16,
+      slice_kernel,
       bindings,
       params,
       compute_dispatch_group_count(params.count));
@@ -27244,10 +27359,13 @@ void InklingShortConv::eval_gpu(
     return;
   }
   std::optional<array> st_mat, x_mat, w_mat;
-  if (!st_in.flags().row_contiguous) {
+  const bool strided = inkling_strided_ok();
+  const auto st_bls = strided ? strided_bl(st_in) : std::nullopt;
+  const auto x_bls = strided ? strided_bl(x_in) : std::nullopt;
+  if (!st_in.flags().row_contiguous && !st_bls) {
     st_mat = materialize_batched_matrix(st_in, tag, out, s);
   }
-  if (!x_in.flags().row_contiguous) {
+  if (!x_in.flags().row_contiguous && !x_bls) {
     x_mat = materialize_batched_matrix(x_in, tag, out, s);
   }
   if (!w_in.flags().row_contiguous) {
@@ -27267,6 +27385,17 @@ void InklingShortConv::eval_gpu(
   params.lhs_offset = checked_item_offset(st, st.size(), tag, out);
   params.rhs_offset = checked_item_offset(xv, xv.size(), tag, out);
   params.aux_offset = checked_item_offset(wt, wt.size(), tag, out);
+  // Operand strides in elements: [x batch, x row, st batch, st row].
+  // Dense operands carry the natural strides so the shader reads the
+  // same offsets either way.
+  params.in_strides[0] = checked_u32(
+      x_bls && !x_mat ? x_bls->b : L * C, tag, out);
+  params.in_strides[1] = checked_u32(
+      x_bls && !x_mat ? x_bls->l : C, tag, out);
+  params.in_strides[2] = checked_u32(
+      st_bls && !st_mat ? st_bls->b : (K - 1u) * C, tag, out);
+  params.in_strides[3] = checked_u32(
+      st_bls && !st_mat ? st_bls->l : C, tag, out);
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
   params.aux_size = checked_item_offset(nst, nst.size(), tag, out);
 
@@ -28511,12 +28640,23 @@ void InklingQkvrNorm::eval_gpu(
     return;
   }
   std::optional<array> q_m, qs_m, k_m, v_m, r_m, rs_m;
-  if (!q_in.flags().row_contiguous) q_m = materialize_batched_matrix(q_in, tag, qo, s);
-  if (!qs_in.flags().row_contiguous) qs_m = materialize_batched_matrix(qs_in, tag, qo, s);
-  if (!k_in.flags().row_contiguous) k_m = materialize_batched_matrix(k_in, tag, qo, s);
-  if (!v_in.flags().row_contiguous) v_m = materialize_batched_matrix(v_in, tag, qo, s);
-  if (!r_in.flags().row_contiguous) r_m = materialize_batched_matrix(r_in, tag, qo, s);
-  if (!rs_in.flags().row_contiguous) rs_m = materialize_batched_matrix(rs_in, tag, qo, s);
+  const bool strided = inkling_strided_ok();
+  const auto q_s = strided ? strided_nh(q_in) : std::nullopt;
+  // qs/rs are [H, D] head scales - the shader scale bases carry no batch
+  // term, so anything past rank 2 keeps the materialize path.
+  const auto qs_s =
+      strided && qs_in.ndim() <= 2 ? strided_nh(qs_in) : std::nullopt;
+  const auto k_s = strided ? strided_nh(k_in) : std::nullopt;
+  const auto v_s = strided ? strided_nh(v_in) : std::nullopt;
+  const auto r_s = strided ? strided_nh(r_in) : std::nullopt;
+  const auto rs_s =
+      strided && rs_in.ndim() <= 2 ? strided_nh(rs_in) : std::nullopt;
+  if (!q_in.flags().row_contiguous && !q_s) q_m = materialize_batched_matrix(q_in, tag, qo, s);
+  if (!qs_in.flags().row_contiguous && !qs_s) qs_m = materialize_batched_matrix(qs_in, tag, qo, s);
+  if (!k_in.flags().row_contiguous && !k_s) k_m = materialize_batched_matrix(k_in, tag, qo, s);
+  if (!v_in.flags().row_contiguous && !v_s) v_m = materialize_batched_matrix(v_in, tag, qo, s);
+  if (!r_in.flags().row_contiguous && !r_s) r_m = materialize_batched_matrix(r_in, tag, qo, s);
+  if (!rs_in.flags().row_contiguous && !rs_s) rs_m = materialize_batched_matrix(rs_in, tag, qo, s);
   const array& qv = q_m ? *q_m : q_in;
   const array& qsv = qs_m ? *qs_m : qs_in;
   const array& kv = k_m ? *k_m : k_in;
@@ -28551,12 +28691,36 @@ void InklingQkvrNorm::eval_gpu(
   params.in_strides[3] = checked_u32(Dr, tag, qo);
   params.out_strides[0] = rel_thresh_bits;
   params.out_strides[1] = eps_bits;
+  // Per-operand (flat-batch, head) strides in elements, packed into the
+  // trailing push-constant fields. Dense operands carry the natural
+  // strides so both shader variants read identical offsets.
+  //   q  -> q_rowstride / q_headstride      qs -> q_batchstride / o_rowstride
+  //   k  -> k_rowstride / k_headstride      r  -> k_batchstride / lhs_gap
+  //   v  -> v_rowstride / v_headstride      rs -> v_batchstride / rhs_gap
+  params.q_rowstride = checked_u32(q_s ? q_s->n : Hq * Dq, tag, qo);
+  params.q_headstride = checked_u32(q_s ? q_s->h : Dq, tag, qo);
+  params.q_batchstride = checked_u32(qs_s ? qs_s->n : 0u, tag, qo);
+  params.o_rowstride = checked_u32(qs_s ? qs_s->h : Dq, tag, qo);
+  params.k_rowstride = checked_u32(k_s ? k_s->n : Hkv * Dq, tag, qo);
+  params.k_headstride = checked_u32(k_s ? k_s->h : Dq, tag, qo);
+  params.k_batchstride = checked_u32(r_s ? r_s->n : Hq * Dr, tag, qo);
+  params.lhs_gap = checked_u32(r_s ? r_s->h : Dr, tag, qo);
+  params.v_rowstride = checked_u32(v_s ? v_s->n : Hkv * Dq, tag, qo);
+  params.v_headstride = checked_u32(v_s ? v_s->h : Dq, tag, qo);
+  params.v_batchstride = checked_u32(rs_s ? rs_s->n : 0u, tag, qo);
+  params.rhs_gap = checked_u32(rs_s ? rs_s->h : Dr, tag, qo);
 
   std::array<omarchy::ComputeBinding, 10> bindings{
       binding(qv), binding(qsv), binding(kv), binding(vv), binding(rv),
       binding(rsv), binding(qo), binding(ko), binding(vo), binding(ro)};
   const bool use_qkvr_sg32 = Dq > 0u && Dq <= 256u && (Dq & 3u) == 0u &&
       Dr > 0u && Dr <= 32u &&
+      // vec4 operand loads need 4-aligned strides on strided inputs
+      // (r/rs are scalar-indexed so they are exempt)
+      (!q_s || ((q_s->n | q_s->h) & 3u) == 0u) &&
+      (!k_s || ((k_s->n | k_s->h) & 3u) == 0u) &&
+      (!v_s || ((v_s->n | v_s->h) & 3u) == 0u) &&
+      (!qs_s || (qs_s->h & 3u) == 0u) &&
       (params.lhs_offset & 3u) == 0u &&
       (params.rhs_offset & 3u) == 0u &&
       (params.aux_offset & 3u) == 0u &&
@@ -28627,10 +28791,14 @@ void InklingPostAttnConvNorm::eval_gpu(
     return;
   }
   std::optional<array> st_m, x_m, w_m, br_m;
-  if (!st_in.flags().row_contiguous) st_m = materialize_batched_matrix(st_in, tag, ores, s);
-  if (!x_in.flags().row_contiguous) x_m = materialize_batched_matrix(x_in, tag, ores, s);
+  const bool strided = inkling_strided_ok();
+  const auto st_bls = strided ? strided_bl(st_in) : std::nullopt;
+  const auto x_bls = strided ? strided_bl(x_in) : std::nullopt;
+  const auto br_bls = strided ? strided_bl(br_in) : std::nullopt;
+  if (!st_in.flags().row_contiguous && !st_bls) st_m = materialize_batched_matrix(st_in, tag, ores, s);
+  if (!x_in.flags().row_contiguous && !x_bls) x_m = materialize_batched_matrix(x_in, tag, ores, s);
   if (!w_in.flags().row_contiguous) w_m = materialize_batched_matrix(w_in, tag, ores, s);
-  if (!br_in.flags().row_contiguous) br_m = materialize_batched_matrix(br_in, tag, ores, s);
+  if (!br_in.flags().row_contiguous && !br_bls) br_m = materialize_batched_matrix(br_in, tag, ores, s);
   const array& st = st_m ? *st_m : st_in;
   const array& xv = x_m ? *x_m : x_in;
   const array& wt = w_m ? *w_m : w_in;
@@ -28649,6 +28817,22 @@ void InklingPostAttnConvNorm::eval_gpu(
   params.rhs_offset = checked_item_offset(xv, xv.size(), tag, ores);
   params.aux_offset = checked_item_offset(wt, wt.size(), tag, ores);
   params.shape[0] = checked_item_offset(br, br.size(), tag, ores);
+  // Operand strides in elements: in_strides[2..3] = st batch/row,
+  // out_strides[1..2] = x batch/row, out_strides[3] = br batch,
+  // lhs_gap = br row. (in_strides[0..1] and out_strides[0] belong to
+  // the channel-split path.) Dense operands carry natural strides.
+  params.in_strides[2] = checked_u32(
+      st_bls ? st_bls->b : (K - 1u) * C, tag, ores);
+  params.in_strides[3] = checked_u32(
+      st_bls ? st_bls->l : C, tag, ores);
+  params.out_strides[1] = checked_u32(
+      x_bls ? x_bls->b : L * C, tag, ores);
+  params.out_strides[2] = checked_u32(
+      x_bls ? x_bls->l : C, tag, ores);
+  params.out_strides[3] = checked_u32(
+      br_bls ? br_bls->b : L * C, tag, ores);
+  params.lhs_gap = checked_u32(
+      br_bls ? br_bls->l : C, tag, ores);
   params.output_offset = checked_item_offset(ores, ores.size(), tag, ores);
   params.shape[1] = checked_item_offset(onorm, onorm.size(), tag, ores);
   params.aux_size = checked_item_offset(nst, nst.size(), tag, ores);
@@ -28759,10 +28943,14 @@ void InklingPostMlpConvRes::eval_gpu(
     return;
   }
   std::optional<array> st_m, x_m, w_m, r_m;
-  if (!st_in.flags().row_contiguous) st_m = materialize_batched_matrix(st_in, tag, nh, s);
-  if (!x_in.flags().row_contiguous) x_m = materialize_batched_matrix(x_in, tag, nh, s);
+  const bool strided = inkling_strided_ok();
+  const auto st_bls = strided ? strided_bl(st_in) : std::nullopt;
+  const auto x_bls = strided ? strided_bl(x_in) : std::nullopt;
+  const auto rv_bls = strided ? strided_bl(res_in) : std::nullopt;
+  if (!st_in.flags().row_contiguous && !st_bls) st_m = materialize_batched_matrix(st_in, tag, nh, s);
+  if (!x_in.flags().row_contiguous && !x_bls) x_m = materialize_batched_matrix(x_in, tag, nh, s);
   if (!w_in.flags().row_contiguous) w_m = materialize_batched_matrix(w_in, tag, nh, s);
-  if (!res_in.flags().row_contiguous) r_m = materialize_batched_matrix(res_in, tag, nh, s);
+  if (!res_in.flags().row_contiguous && !rv_bls) r_m = materialize_batched_matrix(res_in, tag, nh, s);
   const array& st = st_m ? *st_m : st_in;
   const array& xv = x_m ? *x_m : x_in;
   const array& wt = w_m ? *w_m : w_in;
@@ -28780,6 +28968,22 @@ void InklingPostMlpConvRes::eval_gpu(
   params.rhs_offset = checked_item_offset(xv, xv.size(), tag, nh);
   params.aux_offset = checked_item_offset(wt, wt.size(), tag, nh);
   params.shape[0] = checked_item_offset(rv, rv.size(), tag, nh);
+  // Operand strides in elements: in_strides[2..3] = st batch/row,
+  // out_strides[1..2] = x batch/row, out_strides[3] = res batch,
+  // lhs_gap = res row. (in_strides[0..1] and out_strides[0] belong to
+  // the channel-split path.) Dense operands carry natural strides.
+  params.in_strides[2] = checked_u32(
+      st_bls ? st_bls->b : (K - 1u) * C, tag, nh);
+  params.in_strides[3] = checked_u32(
+      st_bls ? st_bls->l : C, tag, nh);
+  params.out_strides[1] = checked_u32(
+      x_bls ? x_bls->b : L * C, tag, nh);
+  params.out_strides[2] = checked_u32(
+      x_bls ? x_bls->l : C, tag, nh);
+  params.out_strides[3] = checked_u32(
+      rv_bls ? rv_bls->b : L * C, tag, nh);
+  params.lhs_gap = checked_u32(
+      rv_bls ? rv_bls->l : C, tag, nh);
   params.output_offset = checked_item_offset(nh, nh.size(), tag, nh);
   params.aux_size = checked_item_offset(nst, nst.size(), tag, nh);
   params.shape[1] = checked_item_offset(nn, nn.size(), tag, nh);

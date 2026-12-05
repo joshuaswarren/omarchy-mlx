@@ -21,6 +21,7 @@
 #include "mlx/primitives.h"
 #include "mlx/backend/gpu/copy.h"
 #include "mlx/backend/omarchy/allocator.h"
+#include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/trace.h"
 #include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/encoder.h"
@@ -721,6 +722,59 @@ void copy_gpu_inplace(
                 static_cast<int64_t>(params.output_offset)) {
       omarchy::unsupported("strided copy index span", out);
     }
+    const bool copy_u128_enabled = omarchy::env_set("MLX_OMARCHY_COPY_U128")
+        ? omarchy::env_flag("MLX_OMARCHY_COPY_U128")
+        : true;
+    const size_t itemsize = in.itemsize();
+    bool use_u128 = copy_u128_enabled &&
+        in.dtype() == out.dtype() &&
+        itemsize > 0 && (16 % itemsize == 0) &&
+        rank >= 1 && count > 0;
+    const uint32_t u128_elems =
+        use_u128 ? static_cast<uint32_t>(16 / itemsize) : 1u;
+    if (use_u128) {
+      const size_t last = rank - 1;
+      if (collapsed_shape[last] % static_cast<int>(u128_elems) != 0 ||
+          collapsed_strides[0][last] != 1 ||
+          collapsed_strides[1][last] != 1 ||
+          params.lhs_offset % u128_elems != 0 ||
+          params.output_offset % u128_elems != 0) {
+        use_u128 = false;
+      }
+      for (size_t axis = 0; use_u128 && axis < last; ++axis) {
+        const int64_t is = collapsed_strides[0][axis];
+        const int64_t os = collapsed_strides[1][axis];
+        if (is < std::numeric_limits<int32_t>::min() ||
+            is > std::numeric_limits<int32_t>::max() ||
+            os < std::numeric_limits<int32_t>::min() ||
+            os > std::numeric_limits<int32_t>::max() ||
+            is % static_cast<int64_t>(u128_elems) != 0 ||
+            os % static_cast<int64_t>(u128_elems) != 0) {
+          use_u128 = false;
+        }
+      }
+    }
+    if (use_u128) {
+      const size_t last = rank - 1;
+      count /= u128_elems;
+      params.count = count;
+      params.lhs_offset /= u128_elems;
+      params.output_offset /= u128_elems;
+      collapsed_shape[last] /= static_cast<int>(u128_elems);
+      for (size_t axis = 0; axis < last; ++axis) {
+        collapsed_strides[0][axis] /= static_cast<int64_t>(u128_elems);
+        collapsed_strides[1][axis] /= static_cast<int64_t>(u128_elems);
+      }
+      if (rank <= 4) {
+        params.shape[last] = static_cast<uint32_t>(collapsed_shape[last]);
+        for (size_t axis = 0; axis < last; ++axis) {
+          params.in_strides[axis] =
+              static_cast<uint32_t>(collapsed_strides[0][axis]);
+          params.out_strides[axis] =
+              static_cast<uint32_t>(collapsed_strides[1][axis]);
+        }
+      }
+    }
     std::optional<array> axis_metadata;
     if (rank > 4) {
       axis_metadata =
@@ -734,7 +788,8 @@ void copy_gpu_inplace(
         binding(axis_metadata ? *axis_metadata : out)};
     omarchy::ComputeKernel kernel;
     if (in.dtype() == out.dtype()) {
-      kernel = copy_general_kernel(in.dtype(), out);
+      kernel = use_u128 ? omarchy::ComputeKernel::CopyGeneralU128
+                        : copy_general_kernel(in.dtype(), out);
     } else {
       auto cast_kernel = cast_numeric_kernel(in.dtype(), out.dtype(), capabilities);
       if (!cast_kernel) {
