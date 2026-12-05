@@ -154,7 +154,8 @@ bool simulated_legacy() {
   REQUIRE(it != info.end());
   const auto& name = std::get<std::string>(it->second);
   const bool legacy = name.find("G13") != std::string::npos &&
-      name.find("G13C") == std::string::npos;
+      name.find("G13C") == std::string::npos &&
+      name.find("G13D") == std::string::npos;
   REQUIRE_MESSAGE(legacy,
                   "capability simulation did not apply the legacy device "
                   "name; got '", name, "'");

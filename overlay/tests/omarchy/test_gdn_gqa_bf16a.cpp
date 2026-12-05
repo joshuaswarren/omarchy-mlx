@@ -380,7 +380,7 @@ TEST_CASE("gdn raw decode f32 A_log: the default kernel by part, the switches an
   provenance("gdn_pf_gqa_default");
   const std::string& device = omarchy::device(0).capabilities().device_name;
   const bool measured = omarchy::gdn_pf_gqa_default_part(device);
-  const bool legacy = device.find("G13") != std::string::npos && device.find("G13C") == std::string::npos;
+  const bool legacy = device.find("G13") != std::string::npos && device.find("G13C") == std::string::npos && device.find("G13D") == std::string::npos;
   using K = omarchy::ComputeKernel;
   const EnvVar no_tile{"MLX_OMARCHY_GDN_DECODE_TILE", nullptr};
   const EnvVar no_flag{"MLX_OMARCHY_GDN_PF_GQA", nullptr};
@@ -479,7 +479,7 @@ TEST_CASE("gdn raw decode bf16 A_log: the default kernel by part, the switches a
   const bool measured2 = omarchy::gdn_bf16a_untiled_default(device, 16, 32);
   const bool measured3 = omarchy::gdn_bf16a_untiled_default(device, 16, 48);
   const bool measured1 = omarchy::gdn_bf16a_untiled_default(device, 16, 16);
-  const bool legacy = device.find("G13") != std::string::npos && device.find("G13C") == std::string::npos;
+  const bool legacy = device.find("G13") != std::string::npos && device.find("G13C") == std::string::npos && device.find("G13D") == std::string::npos;
   using K = omarchy::ComputeKernel;
   const EnvVar no_tile{"MLX_OMARCHY_GDN_DECODE_TILE", nullptr};
   const EnvVar no_flag{"MLX_OMARCHY_GDN_PF_GQA", nullptr};
@@ -579,7 +579,7 @@ TEST_CASE("gdn raw decode bf16 A_log: MLX_OMARCHY_GDN_PF=0 keeps the tiled defau
   }
   using K = omarchy::ComputeKernel;
   const std::string& device = omarchy::device(0).capabilities().device_name;
-  const bool legacy = device.find("G13") != std::string::npos && device.find("G13C") == std::string::npos;
+  const bool legacy = device.find("G13") != std::string::npos && device.find("G13C") == std::string::npos && device.find("G13D") == std::string::npos;
   const EnvVar no_tile{"MLX_OMARCHY_GDN_DECODE_TILE", nullptr};
   const EnvVar no_flag{"MLX_OMARCHY_GDN_PF_GQA", nullptr};
   const EnvVar no_bf16a{"MLX_OMARCHY_GDN_GQA_BF16A", nullptr};

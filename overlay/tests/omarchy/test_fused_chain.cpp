@@ -5068,7 +5068,8 @@ TEST_CASE(
       caps.max_compute_shared_memory_size >= 16896u &&
       (caps.subgroup_operations & kFeatures) == kFeatures;
   const bool is_g13c =
-      caps.device_name.find("G13C") != std::string::npos;
+      caps.device_name.find("G13C") != std::string::npos ||
+      caps.device_name.find("G13D") != std::string::npos;
   Stream stream = gpu_stream();
   enable_fusion();
   set_compile_mode(CompileMode::disabled);

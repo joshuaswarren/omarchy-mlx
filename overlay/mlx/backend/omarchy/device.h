@@ -945,7 +945,7 @@ inline bool gdn_conv_coalesced_default(
 // Default on G14C, G13C, G16G, and G16S; MLX_OMARCHY_GDN_COALESCED=0 disables.
 inline bool gdn_conv_coalesced_f32a_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
-      device_name.find("G13C") != std::string::npos ||
+      (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G16G") != std::string::npos ||
       device_name.find("G16S") != std::string::npos;
 }
@@ -961,7 +961,7 @@ inline bool gdn_conv_coalesced_f32a_default(const std::string& device_name) {
 inline bool gdn_conv_sg32_fast_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
-      device_name.find("G13C") != std::string::npos ||
+      (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G16G") != std::string::npos ||
       device_name.find("G16S") != std::string::npos;
 }
@@ -990,7 +990,7 @@ inline bool gdn_conv_dvsplit_default(const std::string& device_name) {
 inline bool gdn_decode_coalesced_default(
     const std::string& device_name, int hk, int hv) {
   return (device_name.find("G14C") != std::string::npos ||
-          device_name.find("G13C") != std::string::npos ||
+          (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
           device_name.find("G16G") != std::string::npos ||
           device_name.find("G16S") != std::string::npos) &&
       hk != hv;
@@ -1006,7 +1006,7 @@ inline bool gdn_decode_coalesced_default(
 inline bool qmm_swiglu_r1_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
-      device_name.find("G13C") != std::string::npos ||
+      (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G16G") != std::string::npos ||
       device_name.find("G16S") != std::string::npos;
 }
@@ -1067,7 +1067,7 @@ inline bool qmm_resnorm_vec4_default(
     return row_length == 2048u || row_length == 4096u;
   }
   return qmm_resnorm_vec4_default(device_name) ||
-      (device_name.find("G13C") != std::string::npos && row_length == 4096u) ||
+      ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) && row_length == 4096u) ||
       (device_name.find("G16S") != std::string::npos &&
        (row_length == 2048u || row_length == 4096u));
 }
@@ -1110,7 +1110,7 @@ inline bool qmm_resnorm_r2s32_default(
     return row_length == 2048u || row_length == 4096u;
   }
   return qmm_resnorm_r2s32_default(device_name) ||
-      (device_name.find("G13C") != std::string::npos && row_length == 4096u);
+      ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) && row_length == 4096u);
 }
 
 // G13C-gated D=4096 ResNormVec4 R2S32W2 fast-only mid-loop scale/bias variant
@@ -1123,7 +1123,7 @@ inline bool qmm_resnorm_d4096_midsb_default_part(
   if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D4096_MIDSB")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G13C") != std::string::npos;
+  return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos);
 }
 
 // G13C-gated D=2560 ResNormVec R2S10W2 fast-only mid-loop scale/bias variant
@@ -1145,7 +1145,7 @@ inline bool qmm_resnorm_d2560_r2s10_default_part(
   if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D2560_R2S10")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G13C") != std::string::npos ||
+  return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G14C") != std::string::npos ||
       device_name.find("G16S") != std::string::npos ||
@@ -1228,7 +1228,7 @@ inline bool qmm_g13c_multi_3m_r2s32_default_part(
   if (const char* env = std::getenv("MLX_OMARCHY_MULTI_3M_R2S32")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  if (device_name.find("G13C") != std::string::npos) {
+  if ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos)) {
     // G13C 3-member default moved to R2S16W2UpfrontFast3M: clean 5-pair
     // ABBA at the 4B QKV shape has R2S16 over R2S32 10/10 pairs (tok/s
     // med 68.86 vs 67.04 ctx512, 63.21 vs 61.60 ctx2048; receipts/
@@ -1274,7 +1274,7 @@ inline bool qmm_g13c_multi_4m_r2s15_default_part(
   if (const char* env = std::getenv("MLX_OMARCHY_MULTI_4M_R2S15")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G13C") != std::string::npos;
+  return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos);
 }
 
 // G13C-gated 512-thread (32 cols/WG) dedicated SwiGLU decode kernel
@@ -1290,7 +1290,7 @@ inline bool qmm_swiglu_r2s16_default_part(
   if (const char* env = std::getenv("MLX_OMARCHY_SWIGLU_R2S16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G13C") != std::string::npos && (n % 1024u) == 0u;
+  return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) && (n % 1024u) == 0u;
 }
 
 // G13C-gated 608-thread (38 cols/WG) dedicated SwiGLU decode kernel
@@ -1305,7 +1305,7 @@ inline bool qmm_swiglu_r2s19_default_part(
   if (const char* env = std::getenv("MLX_OMARCHY_SWIGLU_R2S19")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G13C") != std::string::npos && (n % 1216u) == 0u;
+  return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) && (n % 1216u) == 0u;
 }
 
 // G13C-gated 512-thread (32 cols/WG) large-vocab lm_head Q4 word decode kernel
@@ -1317,7 +1317,7 @@ inline bool qmm_lm_r2s16_midsb_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_LM_R2S16_MIDSB")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G13C") != std::string::npos;
+  return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos);
 }
 
 // 1024-thread (32 subgroups, 64 cols/WG) Q4 word decode GEMV for large
@@ -1400,7 +1400,7 @@ inline bool resnorm_vec_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_VEC")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G13C") != std::string::npos ||
+  return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G14C") != std::string::npos ||
       device_name.find("G16S") != std::string::npos ||
@@ -1418,7 +1418,7 @@ inline bool qmm_fast_only_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_QMM_FAST_ONLY")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G13C") != std::string::npos ||
+  return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G16S") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||
@@ -1461,7 +1461,7 @@ inline bool qmm_g14c_multi_r2s16_default_part(const std::string& device_name) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G14C") != std::string::npos ||
-         device_name.find("G13C") != std::string::npos;
+         (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos);
 }
 
 // HD=128 SdpaOnlineRope fast path (parallel Phase-A sg 2..3 RoPE
@@ -1484,7 +1484,7 @@ inline bool sdpa_g13c_fast_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_SDPA_G13C_FAST")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G13C") != std::string::npos ||
+  return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G14C") != std::string::npos ||
       device_name.find("G18G") != std::string::npos;
 }
@@ -1625,7 +1625,7 @@ inline bool qmm_bf16w_default_part(const CapabilityReport& caps) {
   // two-pass route its receipt was produced through.
   const std::string& device_name = caps.device_name;
   if (device_name.find("G13G") != std::string::npos ||
-      device_name.find("G13C") != std::string::npos ||
+      (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G14C") != std::string::npos) {
     return false;
   }
@@ -2042,7 +2042,7 @@ inline uint32_t sdpa_split_min_keys(const std::string& device_name) {
   // G13C: 5-pair ABBA Qwen3-4B decode (all three split knobs vs default) wins at ctx 256
   // (+9.32%, 5/5, k_len ~264..328), bit-identical tokens; ctx below 256 unmeasured,
   // so the threshold sits at the measured boundary.
-  if (device_name.find("G13C") != std::string::npos) return 256;
+  if ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos)) return 256;
   // G14C: with SdpaDecodeOnlineRopeSg32BF16Hd128G13C enabled, non-split beats
   // Split-K on Qwen3-4B through ctx=512 (+1.42%, bit-exact) while Split-K
   // crosses over at ctx=768 (98.86 vs 98.73 tok/s) and dominates ctx=2048.
@@ -2091,7 +2091,7 @@ inline uint32_t sdpa_split_wide_min_keys(const std::string& device_name) {
   if (device_name.find("G16S") != std::string::npos) return 768;
   if (device_name.find("G15S") != std::string::npos) return 1408;
   // G13C head width 256 is unmeasured, so it keeps the previous effective 320 instead of following min_keys down to 256.
-  if (device_name.find("G13C") != std::string::npos) return 320;
+  if ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos)) return 320;
   return sdpa_split_min_keys(device_name);
 }
 
@@ -2140,7 +2140,7 @@ inline uint32_t sdpa_split_pv_max_keys(const std::string& device_name) {
   // G13C: 5-pair ABBA Qwen3-4B decode (value-phase variant vs default) wins at ctx 512
   // (+5.37%, 5/5) and ctx 1024 (+4.80%, 5/5, k_len ~1032..1096) and loses at ctx 2048
   // (-8.71%, 0/3 screen); 9 * 128 = 1152 keys, bit-identical tokens.
-  if (device_name.find("G13C") != std::string::npos) return 1152;
+  if ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos)) return 1152;
   // G17C: the exact G14C measured value (same Max class), M5 ABBA pending.
   if (device_name.find("G17C") != std::string::npos) return 2176;
   if (device_name.find("G16S") != std::string::npos) return 16384;
@@ -2179,7 +2179,7 @@ inline uint32_t sdpa_split_bk64_max_keys(const std::string& device_name) {
   // G13C: 5-pair ABBA Qwen3-4B decode (64-key blocks vs default) wins at ctx 512
   // (+3.25%, 5/5, k_len ~520..584) and loses at ctx 1024 (-4.52%, 0/3 screen);
   // 10 * 64 = 640 keys, bit-identical tokens.
-  if (device_name.find("G13C") != std::string::npos) return 640;
+  if ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos)) return 640;
   // G17C: the exact G14C measured value (same Max class), M5 ABBA pending.
   if (device_name.find("G17C") != std::string::npos) return 1088;
   if (device_name.find("G16S") != std::string::npos) return 512;
@@ -2269,7 +2269,7 @@ inline uint32_t sdpa_online_max_keys(
   if (const char* env = std::getenv("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS")) {
     return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
   }
-  if (device_name.find("G13C") != std::string::npos ||
+  if ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G13G") != std::string::npos) {
     return head_dim == 128 ? 2304u : 0u;
   }
@@ -2338,7 +2338,7 @@ inline uint32_t sdpa_online_rope_max_keys(
           std::getenv("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS")) {
     return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
   }
-  if (device_name.find("G13C") != std::string::npos) {
+  if ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos)) {
     if (head_dim == 128) return 2304u;
     if (head_dim == 256 && has_outgate) return 4096u;
     return 0u;
@@ -2441,7 +2441,7 @@ inline uint32_t sdpa_online_rope_split_default(
       device_name.find("G18G") != std::string::npos) {
     return (heads <= 10u && k_len >= 128u) ? 2u : 1u;
   }
-  if (device_name.find("G13C") != std::string::npos) {
+  if ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos)) {
     return (heads > 10u && heads <= 20u && k_len >= 64u) ? 2u : 1u;
   }
   if (device_name.find("G14C") == std::string::npos) {
@@ -2481,7 +2481,7 @@ inline uint32_t sdpa_online_rope_split_default(
 inline bool sdpa_outgate_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
-      device_name.find("G13C") != std::string::npos ||
+      (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G16G") != std::string::npos ||
       device_name.find("G16S") != std::string::npos ||
       device_name.find("G18G") != std::string::npos;
@@ -2520,7 +2520,7 @@ inline uint32_t sdpa_split_pv_wide_max_workgroups(const std::string& device_name
     return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
   }
   if (device_name.find("G13G") != std::string::npos) return 16u;
-  if (device_name.find("G13C") != std::string::npos) return 64u;
+  if ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos)) return 64u;
   if (device_name.find("G14C") != std::string::npos) return 68u;
   if (device_name.find("G17C") != std::string::npos) return 68u;  // initial value matching G14C (same Max class) pending calibration on M5
   if (device_name.find("G15S") != std::string::npos) return 36u;
@@ -2630,7 +2630,7 @@ inline bool norm_apple_128_default_part(
     const std::string& device_name,
     VkPhysicalDeviceType physical_type =
         VK_PHYSICAL_DEVICE_TYPE_OTHER) {
-  return device_name.find("G13C") != std::string::npos ||
+  return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G18G") != std::string::npos ||
       physical_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
@@ -2713,7 +2713,7 @@ inline bool greedy_prune_enabled(const std::string& device_name) {
 inline bool greedy_word_over_staged_part(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
-      device_name.find("G13C") != std::string::npos ||
+      (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G16G") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||
       device_name.find("G18G") != std::string::npos;

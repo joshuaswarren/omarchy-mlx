@@ -188,7 +188,7 @@ inline bool qmm_coopmat_rows128_requested(const CapabilityReport& caps) {
   // 1f854b9b85).
   const std::string& device_name = caps.device_name;
   if (device_name.find("G13G") != std::string::npos ||
-      device_name.find("G13C") != std::string::npos ||
+      (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G14C") != std::string::npos) {
     return true;
   }
@@ -217,7 +217,7 @@ inline bool qmm_coopmat_rows64_requested(const CapabilityReport& caps) {
   const std::string& device_name = caps.device_name;
   if (device_name.find("G16S") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
-      device_name.find("G13C") != std::string::npos ||
+      (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G14C") != std::string::npos) {
     return true;
   }
@@ -243,7 +243,7 @@ inline bool qmm_coopmat_sg4_requested(const CapabilityReport& caps) {
   }
   const std::string& device_name = caps.device_name;
   if (device_name.find("G13G") != std::string::npos ||
-      device_name.find("G13C") != std::string::npos ||
+      (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G14C") != std::string::npos) {
     return true;
   }
@@ -280,7 +280,7 @@ inline uint32_t qmm_coopmat_stepk_requested(
   }
   const std::string& device_name = caps.device_name;
   if (rows == 64u && sg4 &&
-      (device_name.find("G13C") != std::string::npos ||
+      ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
        device_name.find("G14C") != std::string::npos)) {
     return 64u;
   }
@@ -423,6 +423,7 @@ inline omarchy::ComputeKernel qmm_g4_pad_ratio_kernel(
 // threshold on those parts only; 0 restores the shipped pick exactly.
 inline uint32_t qmm_coopmat_pref64_m(const std::string& device_name) {
   if (device_name.find("G13C") != std::string::npos ||
+      device_name.find("G13D") != std::string::npos ||
       device_name.find("G14C") != std::string::npos) {
     if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_COOPMAT_P64_M")) {
       return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
@@ -466,7 +467,7 @@ inline uint32_t coopmat_tile_rows(
       matrix_m >= 128u) {
     uint32_t m_groups_64 = (matrix_m + 63u) / 64u;
     const bool max_class_sg4 =
-        device_name.find("G13C") != std::string::npos ||
+        (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
         device_name.find("G14C") != std::string::npos;
     uint32_t r64_per_core = (per_core != 0u && max_class_sg4)
         ? std::min(per_core, 4u)
