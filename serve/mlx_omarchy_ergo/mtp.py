@@ -324,14 +324,19 @@ class ErgoMTPDraft(nn.Module):
             del sink[:]
 
     def __call__(self, tokens, cache=None):
-        if (
-            self._pending
-            and self._served
-            and int(tokens.reshape(-1)[-1]) != self._served[-1]
+        sink = getattr(self._inner(), "_mtp_capture", None) or []
+        if self._pending and (
+            sink
+            or (self._served and int(tokens.reshape(-1)[-1]) != self._served[-1])
         ):
-            # A new verify round started: the caller's token is the next
-            # anchor, not the continuation of the block we served — the
-            # leftover proposals are stale, so drop them and re-sync.
+            # A verify round finished since this block was drafted: either
+            # the target forwarded (a new tap capture is queued — fires even
+            # when the next anchor coincidentally equals the last served
+            # proposal), or the caller's token is the next anchor rather
+            # than the continuation of the block we served. The leftovers
+            # are stale against the advanced ctx, so drop them and re-sync.
+            # num_draft < block_size (adaptive EMA) is what leaves _pending
+            # populated here.
             self._pending.clear()
         if not self._pending:
             self._sync(tokens)

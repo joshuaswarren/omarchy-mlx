@@ -212,6 +212,42 @@ class DSparkShimTests(unittest.TestCase):
             # keep >= 1 (the anchor row always commits).
             self.assertGreaterEqual(draft._pos, ctx_after_prefill + 1)
 
+    def test_shim_discards_leftovers_at_round_boundary(self):
+        """num_draft < block_size (adaptive EMA) leaves _pending populated
+        when the verify round finishes; the next round must discard those
+        leftovers and consume the new capture instead of serving stale
+        proposals."""
+        with tempfile.TemporaryDirectory() as td:
+            model, draft = self._model_with_draft(td)
+            prompt = mx.array([[3, 4, 5, 6]])
+            draft.make_cache()
+            model(prompt, cache=model.make_cache())
+            draft(prompt[:, -1:])  # prefill sync -> full block queued
+            block_size = draft.args.block_size
+            num_draft = 2
+            for _ in range(num_draft):  # draft calls of this round
+                mx.eval(draft(mx.array([[draft._served[-1]]], mx.int32)))
+            leftovers = list(draft._pending)
+            self.assertEqual(len(leftovers), block_size - (num_draft + 1))
+            # Verify round: target forwards [anchor | proposals], capture lands.
+            proposals = draft._served[: num_draft + 1]
+            verify = mx.concatenate(
+                [prompt[:, -1:], mx.array(proposals, mx.int32)[None]], axis=1
+            )
+            model(verify, cache=model.make_cache())
+            mx.eval(model.model._mtp_capture)
+            pos_before = draft._pos
+            # The fed-back token is the last served proposal, so the anchor
+            # continuity check alone does NOT fire — the new capture must.
+            mx.eval(draft(mx.array([[draft._served[-1]]], mx.int32)))
+            # A fresh full block was queued (minus the token just served),
+            # not the stale leftovers (which would leave block_size -
+            # num_draft - 2 remaining).
+            self.assertEqual(len(draft._pending), block_size - 1)
+            # The verify taps were observed: ctx advanced past the anchor row.
+            self.assertGreaterEqual(draft._pos, pos_before + 1)
+            self.assertFalse(model.model._mtp_capture)
+
     def test_draft_prefill_calls_are_inert(self):
         with tempfile.TemporaryDirectory() as td:
             model, draft = self._model_with_draft(td)
