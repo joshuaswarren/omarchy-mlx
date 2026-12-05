@@ -16,6 +16,7 @@ accepts only on exact token match anyway — and degrades gracefully (lower
 acceptance, never wrong output) for samplers that stray from argmax.
 """
 
+import functools
 import json
 import os
 import weakref
@@ -71,12 +72,12 @@ class DSparkArgs:
             rms_norm_eps=cfg.get("rms_norm_eps", 1e-5),
             rope_theta=rope.get("rope_theta", cfg.get("rope_theta", 1e4)),
             block_size=int(pick("block_size", 8)),
-            markov_rank=int(pick("markov_rank", 0)),
+            markov_rank=int(pick("markov_rank", 256)),
             markov_head_type=pick("markov_head_type", "vanilla"),
-            target_layer_ids=[int(i) for i in pick("target_layer_ids", [])],
-            mask_token_id=int(pick("mask_token_id", 0)),
-            vocab_size=cfg.get("vocab_size", cfg.get("draft_vocab_size", 0)),
-            sliding_window_size=int(cfg.get("sliding_window", pick("sliding_window", 0) or 0)),
+            target_layer_ids=[int(i) for i in pick("target_layer_ids", [1, 16, 31, 46, 61])],
+            mask_token_id=int(pick("mask_token_id", 4)),
+            vocab_size=int(pick("vocab_size", pick("draft_vocab_size", 0)) or 0),
+            sliding_window_size=int(cfg.get("sliding_window", pick("sliding_window", 32768))),
             attention_bias=cfg.get("attention_bias", False),
             enable_confidence_head=bool(pick("enable_confidence_head", True)),
             confidence_head_with_markov=bool(pick("confidence_head_with_markov", True)),
@@ -323,6 +324,15 @@ class ErgoMTPDraft(nn.Module):
             del sink[:]
 
     def __call__(self, tokens, cache=None):
+        if (
+            self._pending
+            and self._served
+            and int(tokens.reshape(-1)[-1]) != self._served[-1]
+        ):
+            # A new verify round started: the caller's token is the next
+            # anchor, not the continuation of the block we served — the
+            # leftover proposals are stale, so drop them and re-sync.
+            self._pending.clear()
         if not self._pending:
             self._sync(tokens)
         if self._pending:
@@ -369,14 +379,233 @@ class ErgoMTPDraft(nn.Module):
             else:
                 props = list(self.head.draft(self._anchor, self._pos))[: self.args.block_size]
         else:
+            # Followers hold no head, but each drained pack carries the
+            # per-forward tap all_sum as a lazy op: evaluating it here keeps
+            # every rank's collective sequence identical (rank 0 evaluates
+            # the same packs while observing).
+            for packed in entries:
+                mx.eval(packed)
             props = []
-        # Broadcast the proposal block from rank 0 (all_sum: followers add zeros).
-        pad = self._anchor if self._anchor is not None else 0
-        block = mx.array(props + [pad] * (self.args.block_size - len(props)), mx.int32)
+        # Broadcast the proposal block from rank 0 (all_sum: followers must
+        # contribute literal zeros — any pad value would be summed into the
+        # received proposals).
+        if self.head is not None:
+            pad = self._anchor if self._anchor is not None else 0
+            block = mx.array(props + [pad] * (self.args.block_size - len(props)), mx.int32)
+        else:
+            block = mx.zeros((self.args.block_size,), mx.int32)
         if self._world > 1:
             block = mx.distributed.all_sum(block)
         for tok in block.tolist():
             self._pending.append(tok)
+
+    def pipeline_spec_step(
+        self,
+        prompt: mx.array,
+        model: nn.Module,
+        draft_model,  # self again — stream_generate passes draft_model positionally
+        stream,
+        *,
+        num_draft_tokens: int = 2,
+        max_tokens: int = 256,
+        sampler=None,
+        logits_processors=None,
+        prompt_cache=None,
+        prefill_step_size: int = 512,
+        kv_bits=None,
+        kv_group_size: int = 64,
+        quantized_kv_start=None,
+    ):
+        """Ring-aware ``speculative_generate_step`` for pipeline worlds > 1.
+
+        Stock ``speculative_generate_step`` has no distributed plumbing, so
+        in a pipeline ring every rank runs this mirror of it in lockstep.
+        Rank 0 (``self.head is not None``) samples from its real lm_head and
+        broadcasts ``[n_accept, n_emitted, emitted_ids]`` through one extra
+        ``all_sum`` per verify cycle; followers replay the broadcast, so
+        cache rewinds, anchors, and ``ntoks`` stay identical. A follower's
+        verify forward is evaluated only through its cache states
+        (recv -> layers -> send are depended into ``cache[-1].keys``); its
+        swapped follow-head logits are never evaluated, so no unmatched
+        token gather ever issues.
+        """
+        from mlx_lm.models.cache import (
+            can_trim_prompt_cache,
+            make_prompt_cache,
+            trim_prompt_cache,
+        )
+        from mlx_lm.sample_utils import greedy_sampler
+
+        try:
+            from mlx_lm.generate import (
+                DEFAULT_QUANTIZED_KV_START,
+                maybe_quantize_kv_cache,
+            )
+        except ImportError:
+            from mlx_lm.models.cache import maybe_quantize_kv_cache
+
+            DEFAULT_QUANTIZED_KV_START = 5000
+        if quantized_kv_start is None:
+            quantized_kv_start = DEFAULT_QUANTIZED_KV_START
+
+        leader = self.head is not None
+        draft = self
+        y = prompt.astype(mx.uint32)
+        prev_tokens = None
+
+        if prompt_cache is None:
+            model_cache = make_prompt_cache(model)
+            draft_cache = self.make_cache()
+        else:
+            model_cache = prompt_cache[: len(model.layers)]
+            draft_cache = prompt_cache[len(model.layers) :]
+            self._reset()
+
+        if not can_trim_prompt_cache(model_cache):
+            types = {type(c).__name__ for c in model_cache if not c.is_trimmable()}
+            raise ValueError(
+                "Speculative decoding requires a trimmable prompt cache "
+                f"(got {types})."
+            )
+
+        sampler = sampler or greedy_sampler
+        quantize_cache_fn = functools.partial(
+            maybe_quantize_kv_cache,
+            quantized_kv_start=quantized_kv_start,
+            kv_group_size=kv_group_size,
+            kv_bits=kv_bits,
+        )
+
+        def _process_and_sample(tokens, logits):
+            if logits_processors:
+                for processor in logits_processors:
+                    logits = processor(tokens, logits)
+            logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+            return sampler(logprobs), logprobs
+
+        def _step(m, cache, y, n_predict=1):
+            logits = m(y[None], cache=cache)
+            logits = logits[:, -n_predict:, :]
+            quantize_cache_fn(cache)
+            if logits_processors:
+                nonlocal prev_tokens
+                out_y, out_logprobs = [], []
+                if n_predict > 1:
+                    y = y[: -(n_predict - 1)]
+                for i in range(n_predict):
+                    prev_tokens = (
+                        mx.concatenate([prev_tokens, y])
+                        if prev_tokens is not None
+                        else y
+                    )
+                    y, logprobs = _process_and_sample(prev_tokens, logits[:, i, :])
+                    out_y.append(y)
+                    out_logprobs.append(logprobs)
+                return mx.concatenate(out_y, axis=0), mx.concatenate(
+                    out_logprobs, axis=0
+                )
+            return _process_and_sample(None, logits.squeeze(0))
+
+        def _prefill(m, cache, y):
+            while y.size > 1:
+                n_to_process = min(prefill_step_size, y.size - 1)
+                m(y[:n_to_process][None], cache=cache)
+                quantize_cache_fn(cache)
+                mx.eval([c.state for c in cache])
+                y = y[n_to_process:]
+                mx.clear_cache()
+            return y
+
+        def _rewind_cache(num_draft, num_accept):
+            trim_prompt_cache(model_cache, num_draft - num_accept)
+            trim_prompt_cache(draft_cache, max(num_draft - num_accept - 1, 0))
+
+        def _draft_generate(y, num_draft):
+            if num_draft == 0:
+                return mx.array([], mx.uint32)
+            ys = []
+            for _ in range(num_draft):
+                y, _ = _step(draft, draft_cache, y)
+                mx.async_eval(y)
+                ys.append(y)
+            return mx.concatenate(ys)
+
+        buf_n = self.args.block_size + 3
+        with mx.stream(stream):
+            draft_y = _prefill(draft, draft_cache, y)
+            # Discard the prefill block's leftovers: the first decode round
+            # must sync against the (now-filled) target capture, not serve
+            # stale anchor pads.
+            draft._pending.clear()
+            y = _prefill(model, model_cache, y)
+
+            ntoks = 0
+            num_draft = 0
+            n = 0
+            emitted = []
+            try:
+                while True:
+                    num_draft = min(max_tokens - ntoks, num_draft_tokens)
+                    draft_tokens = _draft_generate(draft_y, num_draft)
+                    if prev_tokens is not None:
+                        prev_tokens = prev_tokens[
+                            : prev_tokens.size - y.size - num_draft + 1
+                        ]
+                    y = mx.concatenate([y, draft_tokens])
+                    if leader:
+                        tokens, logprobs = _step(
+                            model, model_cache, y, num_draft + 1
+                        )
+                        mx.eval(tokens, draft_tokens)
+                        draft_list = draft_tokens.tolist()
+                        tok_list = tokens.tolist()
+                        emitted = []
+                        n = 0
+                        while n < num_draft:
+                            tn, dtn = tok_list[n], draft_list[n]
+                            if tn != dtn:
+                                break
+                            n += 1
+                            emitted.append((tn, logprobs[n]))
+                            if ntoks + len(emitted) == max_tokens:
+                                break
+                        if ntoks + len(emitted) < max_tokens:
+                            emitted.append((tok_list[n], logprobs[n]))
+                        payload = [n, len(emitted)] + [t for t, _ in emitted]
+                        buf = mx.zeros((buf_n,), mx.int32)
+                        buf[: len(payload)] = mx.array(payload, mx.int32)
+                    else:
+                        # Forward + commit KV; the follow-head logits stay
+                        # unevaluated so their token gather never issues.
+                        model(y[None], cache=model_cache)
+                        quantize_cache_fn(model_cache)
+                        mx.eval([c.state for c in model_cache])
+                        buf = mx.zeros((buf_n,), mx.int32)
+                    if self._world > 1:
+                        buf = mx.distributed.all_sum(buf)
+                    vals = buf.tolist()
+                    n, e = vals[0], vals[1]
+                    for i in range(e):
+                        lp = emitted[i][1] if leader else mx.zeros((1,), mx.float32)
+                        ntoks += 1
+                        yield vals[2 + i], lp, i < n
+                    if ntoks == max_tokens:
+                        break
+
+                    y = mx.array([vals[1 + e]], mx.uint32)
+                    draft_y = y
+                    if n == num_draft:
+                        draft_y = mx.concatenate(
+                            [mx.array(draft_tokens[-1:], mx.uint32), draft_y]
+                        )
+                    if prev_tokens is not None:
+                        prev_tokens = prev_tokens[: -max(num_draft - n, 1)]
+                    _rewind_cache(num_draft, n)
+                    # Leftover proposals belong to the old anchor; discard so
+                    # the next round syncs a fresh block on every rank.
+                    draft._pending.clear()
+            finally:
+                _rewind_cache(num_draft, n)
 
 
 def _find_head(model_path: Path):
@@ -413,6 +642,16 @@ def load_mtp(model, model_path):
         return None
     inner = model.model
     args = DSparkArgs.from_dict(cfg)
+    if args.vocab_size <= 0:
+        emb = inner.embed_tokens
+        if hasattr(emb, "slices"):
+            args.vocab_size = int(sum(s.shape[0] for s in emb.slices))
+        elif hasattr(emb, "weight"):
+            args.vocab_size = int(emb.weight.shape[0])
+        else:
+            raise ValueError(
+                "DSpark head config lacks vocab_size and the target embedding cannot supply it"
+            )
     tap_ids = list(args.target_layer_ids)
     inner._mtp_tap_ids = tap_ids
     inner._mtp_tap_slots = {lid: i for i, lid in enumerate(tap_ids)}

@@ -205,7 +205,8 @@ class DSparkShimTests(unittest.TestCase):
             model(verify, cache=model.make_cache())
             mx.eval(model.model._mtp_capture)
             while draft._pending:  # the rest of this round's draft calls
-                draft(verify[:, -1:])
+                # The real loop feeds the popped token back in; mirror it.
+                draft(mx.array([[draft._served[-1]]], mx.int32))
             draft(verify[:, -1:])  # next round's first call: triggers sync of the verify entry
             # keep >= 1 (the anchor row always commits).
             self.assertGreaterEqual(draft._pos, ctx_after_prefill + 1)
@@ -259,6 +260,146 @@ class DSparkShimTests(unittest.TestCase):
             self.assertEqual(draft._pos, 0)
             for layer in model.mtp.layers:
                 self.assertIsNone(layer.self_attn._ck)
+
+
+class DSparkRingTests(unittest.TestCase):
+    """Multi-rank lockstep pieces, simulated single-process by faking
+    ``pipeline_rank``/``_world`` and spying on ``mx.distributed``/``mx.eval``."""
+
+    def _model_with_draft(self, td):
+        model = _dense_model()
+        draft = model.load_mtp(_stage(td))
+        return model, draft
+
+    def _follower_draft(self, td):
+        model = _dense_model()
+        inner = model.model
+        inner.pipeline_rank = 1
+        inner.pipeline_size = 2
+        draft = model.load_mtp(_stage(td))
+        self.assertIsNone(draft.head)
+        return model, draft
+
+    def test_follower_broadcasts_zero_block(self):
+        # Kilo CRITICAL: a follower that pads with its anchor poisons the
+        # all_sum — the contribution must be literal zeros.
+        with tempfile.TemporaryDirectory() as td:
+            _, draft = self._follower_draft(td)
+            draft.make_cache()
+            seen = []
+            orig = mx.distributed.all_sum
+            mx.distributed.all_sum = lambda x, **k: (seen.append(x.tolist()), x)[1]
+            try:
+                logits = draft(mx.array([[9]]))
+                mx.eval(logits)
+            finally:
+                mx.distributed.all_sum = orig
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0], [0] * draft.args.block_size)
+
+    def test_leader_broadcasts_real_block(self):
+        with tempfile.TemporaryDirectory() as td:
+            model = _dense_model()
+            draft = model.load_mtp(_stage(td))
+            draft._world = 2  # fake a ring; rank stays 0 so no ring ops run
+            draft.make_cache()
+            model(mx.array([[3, 4, 5, 6]]), cache=model.make_cache())
+            mx.eval(model.model._mtp_capture)
+            seen = []
+            orig = mx.distributed.all_sum
+            mx.distributed.all_sum = lambda x, **k: (seen.append(x.tolist()), x)[1]
+            try:
+                logits = draft(mx.array([[6]]))
+                mx.eval(logits)
+            finally:
+                mx.distributed.all_sum = orig
+            self.assertEqual(len(seen), 1)
+            # The broadcast block is exactly what the shim queued/served.
+            self.assertEqual(
+                seen[0], draft._served + list(draft._pending)
+            )
+
+    def test_follower_evals_drained_packs(self):
+        # Codex P1: the tap all_sum inside each captured pack is a lazy op;
+        # a follower that never evaluates it would leave rank 0 hanging.
+        with tempfile.TemporaryDirectory() as td:
+            model, draft = self._follower_draft(td)
+            draft.make_cache()
+            sentinel = mx.array([[1.0]]) + mx.array([[2.0]])
+            model.model._mtp_capture.append(sentinel)
+            evals = []
+            orig_eval = mx.eval
+            orig_sum = mx.distributed.all_sum
+            mx.eval = lambda *a: (evals.append(a), orig_eval(*a))[1]
+            mx.distributed.all_sum = lambda x, **k: x
+            try:
+                logits = draft(mx.array([[9]]))
+                orig_eval(logits)
+            finally:
+                mx.eval = orig_eval
+                mx.distributed.all_sum = orig_sum
+            self.assertTrue(any(a and a[0] is sentinel for a in evals))
+
+    def test_stale_block_discarded_on_new_anchor(self):
+        # Codex P2: leftovers from an old anchor must not be served into the
+        # next round — the first call whose token isn't the served
+        # continuation drops them.
+        with tempfile.TemporaryDirectory() as td:
+            model, draft = self._model_with_draft(td)
+            draft.make_cache()
+            draft._pending.extend([11, 12, 13])
+            draft._served = [42]
+            logits = draft(mx.array([[7]]))  # 7 != 42 -> stale block dropped
+            mx.eval(logits)
+            self.assertNotIn(11, list(draft._pending))
+            self.assertNotIn(12, list(draft._pending))
+            self.assertNotIn(13, list(draft._pending))
+            self.assertEqual(draft._served[-1], 7)
+            # Negative control: a matching continuation pops normally.
+            draft._pending.clear()
+            draft._pending.extend([21, 22])
+            logits = draft(mx.array([[7]]))  # == served[-1] -> keep pending
+            mx.eval(logits)
+            self.assertEqual(draft._served[-1], 21)
+            self.assertEqual(list(draft._pending), [22])
+
+    def test_pipeline_spec_step_matches_stock_single_rank(self):
+        # World-size-1 leader path must emit the identical greedy rollout the
+        # stock step produces (spec decode never changes the target's tokens).
+        from mlx_lm.generate import generation_stream, speculative_generate_step
+        from mlx_lm.sample_utils import greedy_sampler
+
+        prompt = mx.array([3, 4, 5, 6, 7])
+        with tempfile.TemporaryDirectory() as tda:
+            model_a, draft_a = self._model_with_draft(tda)
+        with tempfile.TemporaryDirectory() as tdb:
+            model_b, draft_b = self._model_with_draft(tdb)
+        stock = [
+            t
+            for t, _lp, _fd in speculative_generate_step(
+                prompt,
+                model=model_a,
+                draft_model=draft_a,
+                num_draft_tokens=draft_a.num_draft_tokens,
+                max_tokens=8,
+                sampler=greedy_sampler,
+                prefill_step_size=4,
+            )
+        ]
+        ours = [
+            t
+            for t, _lp, _fd in draft_b.pipeline_spec_step(
+                prompt,
+                model_b,
+                draft_b,
+                generation_stream,
+                num_draft_tokens=draft_b.num_draft_tokens,
+                max_tokens=8,
+                sampler=greedy_sampler,
+                prefill_step_size=4,
+            )
+        ]
+        self.assertEqual([int(t) for t in stock], [int(t) for t in ours])
 
 
 if __name__ == "__main__":

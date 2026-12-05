@@ -506,7 +506,10 @@ class ErgoModel(PipelineMixin, nn.Module):
         self._skip_all_gather = os.environ.get("MLX_OMARCHY_PIPELINE_GATHER") != "1"
         if rank != size - 1:
             # The DSpark draft head runs on rank 0 and needs the target embedding for anchor/MASK rows.
-            keep_mtp = int(os.environ.get("OMARCHY_MTP_DRAFT_TOKENS", "0") or 0) > 0
+            try:
+                keep_mtp = int(os.environ.get("OMARCHY_MTP_DRAFT_TOKENS", "0") or 0) > 0
+            except ValueError:
+                keep_mtp = False
             if not (rank == 0 and keep_mtp):
                 self.embed_tokens = _NoEmbed(self.args.hidden_size)
         owner = self._owner() if self._owner is not None else None
@@ -547,7 +550,10 @@ class ErgoModel(PipelineMixin, nn.Module):
             h = mx.distributed.recv_like(h, rank + 1)
 
         capture = self._mtp_capture
-        taps = [] if capture is not None else None
+        # Tap capture is batch-1 only: a batched forward would put more than
+        # one row into each tap slot and corrupt the draft's context ring.
+        armed = capture is not None and h.shape[0] == 1
+        taps = [] if armed else None
         for i, (layer, c) in enumerate(zip(layers, cache)):
             h = layer(h, masks[layer.self_attn.is_sliding], c)
             if taps is not None:
@@ -563,7 +569,7 @@ class ErgoModel(PipelineMixin, nn.Module):
             h = mx.distributed.all_gather(h)[: h.shape[0]]
 
         out = self.norm(h)
-        if capture is not None:
+        if armed:
             # One packed [rows, taps+1, hidden] buffer: tap slots per owned layer, last slot = normed out (rank 0 only).
             packed = mx.zeros(
                 (h.shape[-2], len(self._mtp_tap_ids) + 1, self.args.hidden_size), mx.float32
@@ -574,8 +580,10 @@ class ErgoModel(PipelineMixin, nn.Module):
                 packed[:, -1] = out[0]
             if size > 1:
                 packed = mx.distributed.all_sum(packed)
-            if rank == 0:
-                capture.append(packed)
+            # Append on every rank: the all_sum above is lazy, and followers
+            # must keep a reference so the shim's sync can evaluate it in
+            # lockstep (they discard the values; rank 0 observes them).
+            capture.append(packed)
         return out
 
 
