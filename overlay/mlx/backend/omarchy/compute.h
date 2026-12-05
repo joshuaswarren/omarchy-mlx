@@ -2096,6 +2096,10 @@ enum class ComputeKernel : uint16_t {
   FastRopeNormPairSg128BF16,
   MoeWeightedSumBF16,
   MoeSoftmaxTopkRenormBF16,
+  // Fused vectorized uvec4 residual Add + subgroup-reduced bf16 RMSNorm for
+  // prefill shapes (shaders/fast_add_rms_norm_bf16_vec4.comp, 256 threads,
+  // single-pass register cache up to row_length == 8192).
+  FastAddRmsNormBF16Vec4,
   // Direct-bound 8x8x8 BF16 cooperative-matrix tiled sorted-expert affine
   // prefill kernel (shaders/gather_qmm_tile_affine_coopmat8_bf16.comp):
   // 32x64x32 tile with N-major uvec4 weight dequant and 128-bit uvec4 X
