@@ -263,7 +263,11 @@ inline uint64_t calibrated_moe_decode_batch_work(std::string_view device_name) {
 // True when a ComputeKernel name belongs to a multi-token prefill or tiled
 // matrix-multiply family (never 1-token decode GEMV/SDPA/GDN kernels). Used
 // with BatchWorkCalibration::prefill_budget so a board can keep single-submit
-// decode without enlarging prefill submissions.
+// decode without enlarging prefill submissions. Including GatherQmmTile* also
+// routes tiled MoE prefill batches to prefill_budget on boards where
+// prefill_budget differs from budget (e.g. G13G: 35000 -> 20000, intended
+// narrowing in the direction prefill_budget exists to enforce; unmeasured on
+// G13G, measured on G16S where prefill_budget == budget == 15000).
 inline constexpr bool is_prefill_work_kernel_name(std::string_view name) {
   return name.starts_with("QmmPrefill") ||
       name.starts_with("GatherQmmTile") ||

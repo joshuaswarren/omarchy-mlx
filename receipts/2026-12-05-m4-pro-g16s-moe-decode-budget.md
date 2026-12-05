@@ -17,7 +17,7 @@ Set `G16S` in `kBatchWorkCalibration` to **`{"G16S", 15000, 0, 60000}`** (`budge
 - Peak device memory is unchanged (`19404.8 MB -> 19404.8 MB`, `0.0 MB` delta).
 - Greedy decode token stream is bit-identical across every tested cell (`SHA1 65794eb6a1`).
 - Dense decode controls (`Qwen3-8B-4bit`, `Qwen3.5-4B-MLX-4bit`) show `0.00%` / `-0.02%` delta.
-- All other boards keep `moe_decode_budget = 0` (reusing `budget`).
+- All other boards keep `moe_decode_budget = 0` (reusing `budget`). Note: adding `GatherQmmTile*` to `is_prefill_work_kernel_name()` also routes tiled MoE prefill batches to `prefill_budget` on boards where `prefill_budget > 0` differs from `budget` (such as `G13G`: `35000 -> 20000`, narrowing submissions in the direction `prefill_budget` exists to enforce; intended and unmeasured on `G13G`, measured on `G16S` where `prefill_budget == budget == 15000`).
 
 ## 1. Procedure
 
