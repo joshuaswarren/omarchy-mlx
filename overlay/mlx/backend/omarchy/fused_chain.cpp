@@ -5887,10 +5887,13 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           continue;
         }
         // Check optional renorm: scores / scores.sum(axis=-1, keepdims=True).
+        // Check privacy before copying *ga into post_skips (copying bumps
+        // ga->desc_use_count() by 1).
         const array* scores_out = ga;
         bool renorm = false;
-        std::vector<array> post_skips;
-        post_skips.push_back(*ga);
+        const array* renorm_sum = nullptr;
+        const array* renorm_bcast = nullptr;
+        const array* renorm_div = nullptr;
         if (use_count(*ga) == 2 && rope_norm_fold_node_private(*ga, 2)) {
           if (const auto* ga_cons = get_consumers(*ga);
               ga_cons != nullptr && ga_cons->size() == 2) {
@@ -5927,14 +5930,21 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
                       div_node->shape() == ga->shape()) {
                     renorm = true;
                     scores_out = div_node;
-                    post_skips.push_back(*sum_node);
-                    post_skips.push_back(*bcast);
-                    post_skips.push_back(*div_node);
+                    renorm_sum = sum_node;
+                    renorm_bcast = bcast;
+                    renorm_div = div_node;
                   }
                 }
               }
             }
           }
+        }
+        std::vector<array> post_skips;
+        post_skips.push_back(*ga);
+        if (renorm) {
+          post_skips.push_back(*renorm_sum);
+          post_skips.push_back(*renorm_bcast);
+          post_skips.push_back(*renorm_div);
         }
         const size_t fi = state->moe_router_folds.size();
         std::vector<MoeRouterFold::ReplayStep> pre_replay;

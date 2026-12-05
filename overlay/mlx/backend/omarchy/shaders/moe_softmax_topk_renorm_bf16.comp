@@ -13,12 +13,14 @@
 //   if (flags & 1) scores = scores / sum(scores, axis=-1, keepdims=True)
 //
 // One 256-thread (8 x subgroup-32) workgroup per token row.
-// Softmax reduction uses an exact binary tree matching softmax_suffix.comp
-// (0-ULP parity on finite inputs) and multiplies by (1.0 / row_sum) before
-// bf16 rounding. Top-K selection uses unsigned key packing
-// ((bf16_bits << 16) | (0xffff - tid)) with ping-ponged s_sg_key[2][8]
-// (1 barrier per top-K round) and writes outputs in ascending value order
-// (ties broken deterministically by lowest expert index).
+// Softmax reduction uses the exact 256-thread halving tree of
+// softmax_suffix.comp (strides 128, 64, 32 across columns in s_exp[256],
+// then 16, 8, 4, 2, 1 via subgroupShuffleDown in subgroup 0) for provable
+// 0-ULP parity on finite inputs for all E in [1, 256], multiplying by
+// (1.0 / row_sum) before bf16 rounding. Top-K selection uses unsigned key
+// packing ((bf16_bits << 16) | (tid + 1)) with ping-ponged s_sg_key[2][8]
+// (1 barrier per top-K round) and writes outputs in ascending (prob, idx)
+// order matching ArgSort.
 
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
@@ -68,7 +70,8 @@ layout(push_constant) uniform Params {
 const uint NSG = 8u;
 
 shared float s_max[NSG];
-shared float s_sum[NSG];
+shared float s_exp[256];
+shared float s_row_sum;
 shared uint s_sg_key[2][NSG];
 shared uint s_top_idx[16];
 shared float s_top_val[16];
@@ -113,22 +116,30 @@ void main() {
       max(max(s_max[1], s_max[5]), max(s_max[3], s_max[7])));
 
   float ex = active_lane ? exp(x - row_max) : 0.0;
-  // Exact 32-lane binary tree reduction matching strides 16, 8, 4, 2, 1.
-  float s_acc = ex;
-  s_acc += subgroupShuffleXor(s_acc, 16u);
-  s_acc += subgroupShuffleXor(s_acc, 8u);
-  s_acc += subgroupShuffleXor(s_acc, 4u);
-  s_acc += subgroupShuffleXor(s_acc, 2u);
-  s_acc += subgroupShuffleXor(s_acc, 1u);
-  if (lane == 0u) {
-    s_sum[sg] = s_acc;
+  // Exact 256-thread halving tree matching softmax_suffix.comp:
+  // strides 128, 64, 32 per residue column (lane = 0..31), then
+  // strides 16, 8, 4, 2, 1 via subgroupShuffleDown in subgroup 0.
+  s_exp[tid] = ex;
+  barrier();
+  if (sg == 0u) {
+    precise float a0 = s_exp[lane] + s_exp[lane + 128u];
+    precise float a1 = s_exp[lane + 32u] + s_exp[lane + 160u];
+    precise float a2 = s_exp[lane + 64u] + s_exp[lane + 192u];
+    precise float a3 = s_exp[lane + 96u] + s_exp[lane + 224u];
+    precise float b0 = a0 + a2;
+    precise float b1 = a1 + a3;
+    precise float col_sum = b0 + b1;
+    col_sum = col_sum + subgroupShuffleDown(col_sum, 16u);
+    col_sum = col_sum + subgroupShuffleDown(col_sum, 8u);
+    col_sum = col_sum + subgroupShuffleDown(col_sum, 4u);
+    col_sum = col_sum + subgroupShuffleDown(col_sum, 2u);
+    col_sum = col_sum + subgroupShuffleDown(col_sum, 1u);
+    if (lane == 0u) {
+      s_row_sum = col_sum;
+    }
   }
   barrier();
-  // Exact 8-subgroup binary tree matching strides 128, 64, 32.
-  float row_sum =
-      ((s_sum[0] + s_sum[4]) + (s_sum[2] + s_sum[6])) +
-      ((s_sum[1] + s_sum[5]) + (s_sum[3] + s_sum[7]));
-  float normalizer = 1.0 / row_sum;
+  precise float normalizer = 1.0 / s_row_sum;
 
   // Round softmax probability to bf16 to match unfused Softmax -> GatherAxis.
   uint p_bits = active_lane ? bf16_round_bits(ex * normalizer) : 0u;

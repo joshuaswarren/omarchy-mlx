@@ -35,6 +35,8 @@ for name, sh, k, mode in [
     ("nonpow2_e60_k4_ren", (1, 16, 60), 4, True),
     ("k16_e256_ren", (1, 8, 256), 16, True),
     ("ties_e256_k8_ren", (1, 4, 256), 8, "ties"),
+    ("stress_e64_k8_n2000", (1, 2000, 64), 8, True),
+    ("stress_e256_k8_n2000", (1, 2000, 256), 8, True),
 ]:
     if mode == "ties":
         x = mx.array(np.round(np.random.default_rng(7).standard_normal(sh) * 2.0) / 2.0).astype(mx.bfloat16)
