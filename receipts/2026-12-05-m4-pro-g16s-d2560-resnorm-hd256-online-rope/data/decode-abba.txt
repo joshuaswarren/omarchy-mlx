@@ -1,0 +1,18 @@
+=== Qwen3.5-4B-MLX-4bit (3-pair ABBA: A=baseline-off, B=new-G16S-default) ===
+Qwen3.5-4B-MLX_0_A               | tg512= 84.31(65794eb6a1) | tg1024= 87.16(65794eb6a1) | tg4096= 84.03(65794eb6a1)
+Qwen3.5-4B-MLX_1_B               | tg512= 90.11(65794eb6a1) | tg1024= 90.10(65794eb6a1) | tg4096= 86.29(65794eb6a1)
+Qwen3.5-4B-MLX_2_B               | tg512= 90.13(65794eb6a1) | tg1024= 89.58(65794eb6a1) | tg4096= 86.35(65794eb6a1)
+Qwen3.5-4B-MLX_3_A               | tg512= 84.30(65794eb6a1) | tg1024= 87.48(65794eb6a1) | tg4096= 84.04(65794eb6a1)
+Qwen3.5-4B-MLX_4_A               | tg512= 84.30(65794eb6a1) | tg1024= 87.43(65794eb6a1) | tg4096= 83.97(65794eb6a1)
+Qwen3.5-4B-MLX_5_B               | tg512= 90.02(65794eb6a1) | tg1024= 90.04(65794eb6a1) | tg4096= 86.28(65794eb6a1)
+SUMMARY Qwen3.5-4B-MLX-4bit tg512: A=84.30 [84.30..84.31]  B=90.11 [90.02..90.13]  delta=+6.89%  disjoint=True  shas=['65794eb6a1']
+SUMMARY Qwen3.5-4B-MLX-4bit tg1024: A=87.43 [87.16..87.48]  B=90.04 [89.58..90.10]  delta=+2.99%  disjoint=True  shas=['65794eb6a1']
+SUMMARY Qwen3.5-4B-MLX-4bit tg4096: A=84.03 [83.97..84.04]  B=86.29 [86.28..86.35]  delta=+2.69%  disjoint=True  shas=['65794eb6a1']
+=== Qwen3.6-35B-A3B-4bit (3-pair ABBA: A=baseline-off, B=new-G16S-default) ===
+Qwen3.6-35B-A3_0_A               | tg512= 86.58(65794eb6a1)
+Qwen3.6-35B-A3_1_B               | tg512= 90.73(65794eb6a1)
+Qwen3.6-35B-A3_2_B               | tg512= 90.80(65794eb6a1)
+Qwen3.6-35B-A3_3_A               | tg512= 86.67(65794eb6a1)
+Qwen3.6-35B-A3_4_A               | tg512= 86.77(65794eb6a1)
+Qwen3.6-35B-A3_5_B               | tg512= 90.96(65794eb6a1)
+SUMMARY Qwen3.6-35B-A3B-4bit tg512: A=86.67 [86.58..86.77]  B=90.80 [90.73..90.96]  delta=+4.77%  disjoint=True  shas=['65794eb6a1']
