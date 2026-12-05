@@ -715,6 +715,15 @@ enum class ComputeKernel : uint16_t {
   // MLX_OMARCHY_GDN_HOIST=0.
   GatedDeltaPrefillKktqkt,
   GatedDeltaPrefillCoopmatHoistBF16,
+  // Two-dispatch split of the batch coopmat prefill kernel: pass A
+  // (SplitPrep) computes each chunk's state-independent tiles (K.K^T,
+  // Q.K^T, N, (I+N)^-1 Neumann, QKt_tri, diag(beta)V) in parallel;
+  // pass B (SplitWalk) runs the serial recurrence with those tiles
+  // consumed from scratch. Identical per-element arithmetic and order -
+  // outputs are bit-identical to GatedDeltaPrefillCoopmatBatchBF16.
+  // Selected by MLX_OMARCHY_GDN_SPLIT (default ON). Append-only ids.
+  GatedDeltaPrefillCoopmatSplitPrepBF16,
+  GatedDeltaPrefillCoopmatSplitWalkBF16,
   // macOS-shape per-token recurrent prefill scan (Metal gated_delta_step
   // shape): one 32-lane subgroup per (hv, dv) row holds the row's
   // Dk/32 = 4 f32 state elements in registers and walks the token axis
