@@ -2211,6 +2211,19 @@ enum class ComputeKernel : uint16_t {
   // devices advertising {BF16, BF16, F32} 8x8x8 cooperative matrix.
   // Appended before Count.
   GatherQmmTileFpCoopmat8BF16,
+  // 4-way Dv-split GDN decode conv+delta
+  // (shaders/gated_delta_decode_conv_coalesced.comp -DGDN_DVSPLIT4):
+  // 4 workgroups per head (8 subgroups x 4 rows, 256 threads) restore core
+  // occupancy at small B*Hv where one workgroup per head idles half the GPU.
+  // Stages bf16-rounded outs in y_buf and per-row f32 ssq partials; the
+  // gated-RMSNorm epilogue moves to GatedDeltaNormApplyBF16Sg32, which replays
+  // the fused kernel's exact reduction order (bit-identical). Appended before Count.
+  GatedDeltaDecodeConvNormSplit4BF16Sg32Fast,
+  // Per-head gated-RMSNorm apply for the split4 kernel's staged outputs
+  // (shaders/gdn_norm_apply_bf16_sg32.comp): 128 threads per (batch, head),
+  // reads raw bf16 out + f32 ssq partials, writes normed bf16 in place.
+  // Appended before Count.
+  GatedDeltaNormApplyBF16Sg32,
   Count,
 };
 

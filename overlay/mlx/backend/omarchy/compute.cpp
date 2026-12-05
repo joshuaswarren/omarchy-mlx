@@ -503,6 +503,8 @@
 #include "gated_delta_decode_bf16_sg32.h"
 #include "gated_delta_decode_conv_norm_bf16_sg32.h"
 #include "gated_delta_decode_conv_norm_bf16_sg32_fast.h"
+#include "gated_delta_decode_conv_norm_split4_bf16_sg32_fast.h"
+#include "gdn_norm_apply_bf16_sg32.h"
 #include "gated_delta_decode_conv_norm_ba_bf16_sg32.h"
 #include "gated_delta_decode_perrow_bf16.h"
 #include "gated_delta_decode_perrow_pf_bf16.h"
@@ -3826,6 +3828,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gated_delta_decode_conv_norm_ba_bf16_sg32,
           gated_delta_decode_conv_norm_ba_bf16_sg32_size};
+    case ComputeKernel::GatedDeltaDecodeConvNormSplit4BF16Sg32Fast:
+      return {
+          gated_delta_decode_conv_norm_split4_bf16_sg32_fast,
+          gated_delta_decode_conv_norm_split4_bf16_sg32_fast_size};
+    case ComputeKernel::GatedDeltaNormApplyBF16Sg32:
+      return {
+          gdn_norm_apply_bf16_sg32,
+          gdn_norm_apply_bf16_sg32_size};
     case ComputeKernel::GatedDeltaDecodeBF16Sg32:
       return {
           gated_delta_decode_bf16_sg32,
@@ -4483,6 +4493,12 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatedDeltaDecodeConvNormBF16Sg32Fast:
     case ComputeKernel::GatedDeltaDecodeConvNormBaBF16Sg32:
       return 1024u;
+
+    case ComputeKernel::GatedDeltaDecodeConvNormSplit4BF16Sg32Fast:
+      return 256u;
+
+    case ComputeKernel::GatedDeltaNormApplyBF16Sg32:
+      return 128u;
 
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M:
       return 480u;

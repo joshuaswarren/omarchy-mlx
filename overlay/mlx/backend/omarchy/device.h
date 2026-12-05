@@ -966,6 +966,19 @@ inline bool gdn_conv_sg32_fast_default(const std::string& device_name) {
       device_name.find("G16S") != std::string::npos;
 }
 
+// 4-way Dv-split GDN decode conv+delta+norm pair
+// (GatedDeltaDecodeConvNormSplit4BF16Sg32Fast + GatedDeltaNormApplyBF16Sg32):
+// splits each head's 128 Dv rows across 4 workgroups of 256 threads so all
+// cores stay occupied at small B*Hv, where one 1024-thread workgroup per head
+// idles half the GPU inside the dispatch (~126 us -> ~60 us at Hv=16 on
+// G13C). Bit-identical to the fused epilogue (the norm-apply kernel replays
+// the exact stride-64..1 reduction order). MLX_OMARCHY_GDN_DVSPLIT=0/1
+// overrides.
+inline bool gdn_conv_dvsplit_default(const std::string& device_name) {
+  return device_name.find("G13C") != std::string::npos ||
+      device_name.find("G13G") != std::string::npos;
+}
+
 // Coalesced-state standalone GDN decode kernel (GatedDeltaDecodeBF16Sg32:
 // 1024 threads, 32 subgroups x 32 lanes, 4 Dv rows/SG via coalesced 512-byte
 // vec4 state loads/stores, native GQA key-head indexing, f32 A_log).

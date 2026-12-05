@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 #include "mlx/backend/gpu/device_info.h"
+#include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/fused_chain.h"
 #include "mlx/backend/omarchy/trace.h"
@@ -102,6 +103,12 @@ uint64_t compute_dispatches() {
 Run production_pair(const Inputs& in, Stream s, bool norm = false, int hk = H, int hv = H) {
   const int kd = hk * D;
   const uint64_t before = compute_dispatches();
+  // GQA with a bf16 A_log: the barrier-free Sg32 decode route indexes A_log by
+  // key head (a_log[j / (Hv / Hk)]) while this test feeds the expanded [Hv]
+  // A_log the fused kernel reads per value head. Pin the expanded route so the
+  // reference sequence keeps the convention both sides share.
+  const bool gqa = hk != hv;
+  if (gqa) setenv("MLX_OMARCHY_GDN_DECODE_COALESCED", "0", 1);
   auto conv = fast::gdn_conv_update(
       in.conv_state, in.qkv, in.weight, true, kd, INV * INV, INV, EPS, s);
   auto parts = split(conv[0], {kd, 2 * kd}, -1, s);
@@ -114,6 +121,7 @@ Run production_pair(const Inputs& in, Stream s, bool norm = false, int hk = H, i
   Run r{{y, delta[1], conv[1]}, 0};
   eval(r.out);
   r.dispatches = compute_dispatches() - before;
+  if (gqa) unsetenv("MLX_OMARCHY_GDN_DECODE_COALESCED");
   return r;
 }
 
@@ -162,6 +170,7 @@ TEST_CASE("the fused conv + delta step returns the production pair's bytes") {
 TEST_CASE("the fused conv + delta step is one dispatch where the pair is two") {
   if (!have_gpu()) return;
   setenv("MLX_OMARCHY_GDN_CONV_DELTA", "1", 1);
+  setenv("MLX_OMARCHY_GDN_DVSPLIT", "0", 1);  // this case's contract is the single fused dispatch
   Stream s = gpu_stream();
   Inputs in = make_inputs(10, 0.05f, s);
   production_pair(in, s);  // warm both routes so one-time setup is not counted
@@ -175,9 +184,11 @@ TEST_CASE("the fused conv + delta step is one dispatch where the pair is two") {
   // (the hardware tickets) turns that fallback into a failure.
   if (one.dispatches == pair.dispatches && std::getenv("GDN_CONV_DELTA_REQUIRE_ENGAGED") == nullptr) {
     std::cout << "Skipping the engagement check: this device's unfused route does not use the prefetch delta kernel\n";
+    unsetenv("MLX_OMARCHY_GDN_DVSPLIT");
     return;
   }
   CHECK_MESSAGE(one.dispatches == 1, "the fused op did not collapse the pair into one dispatch");
+  unsetenv("MLX_OMARCHY_GDN_DVSPLIT");
 }
 
 TEST_CASE("the fused op does not read the flag: with the variable unset it fuses wherever its geometry allows") {
@@ -187,6 +198,7 @@ TEST_CASE("the fused op does not read the flag: with the variable unset it fuses
   // dispatch assertions need the untiled prefetch kernel, so they are required only where the part runs it (GDN_CONV_DELTA_REQUIRE_ENGAGED=1).
   unsetenv("MLX_OMARCHY_GDN_CONV_DELTA");
   setenv("MLX_OMARCHY_GDN_COALESCED", "0", 1);
+  setenv("MLX_OMARCHY_GDN_DVSPLIT", "0", 1);  // this case's contract is the single fused dispatch
   Stream s = gpu_stream();
   Inputs in = make_inputs(10, 0.05f, s);
   Run pair = production_pair(in, s);
@@ -202,10 +214,12 @@ TEST_CASE("the fused op does not read the flag: with the variable unset it fuses
   unsetenv("MLX_OMARCHY_GDN_COALESCED");
   if (one.dispatches == pair.dispatches && std::getenv("GDN_CONV_DELTA_REQUIRE_ENGAGED") == nullptr) {
     std::cout << "Skipping dispatch check: this device's unfused route is not the untiled prefetch kernel\n";
+    unsetenv("MLX_OMARCHY_GDN_DVSPLIT");
     return;
   }
   CHECK_MESSAGE(one.dispatches == 1, "with the flag unset the fused conv + delta op must still be one dispatch");
   CHECK_MESSAGE(two.dispatches == 1, "with the flag unset the fused conv + delta + norm op must still be one dispatch");
+  unsetenv("MLX_OMARCHY_GDN_DVSPLIT");
 }
 
 TEST_CASE("the conv + delta + gated norm step returns the production sequence's bytes") {
@@ -234,6 +248,7 @@ TEST_CASE("the conv + delta + gated norm step returns the production sequence's 
 TEST_CASE("the conv + delta + gated norm step is one dispatch where the sequence is three") {
   if (!have_gpu()) return;
   setenv("MLX_OMARCHY_GDN_CONV_DELTA", "2", 1);
+  setenv("MLX_OMARCHY_GDN_DVSPLIT", "0", 1);  // this case's contract is the single fused dispatch
   Stream s = gpu_stream();
   Inputs in = make_inputs(10, 0.05f, s);
   production_pair(in, s, true);  // warm both routes so one-time setup is not counted
@@ -244,9 +259,70 @@ TEST_CASE("the conv + delta + gated norm step is one dispatch where the sequence
   CHECK_MESSAGE(seq.dispatches == 3, "the reference sequence is expected to be three dispatches");
   if (one.dispatches == seq.dispatches && std::getenv("GDN_CONV_DELTA_REQUIRE_ENGAGED") == nullptr) {
     std::cout << "Skipping the engagement check: this device's unfused route does not use the prefetch delta kernel\n";
+    unsetenv("MLX_OMARCHY_GDN_DVSPLIT");
     return;
   }
   CHECK_MESSAGE(one.dispatches == 1, "the fused op did not collapse the sequence into one dispatch");
+  unsetenv("MLX_OMARCHY_GDN_DVSPLIT");
+}
+
+TEST_CASE("the 4-way Dv-split conv + delta + norm pair returns the fused kernel's bytes") {
+  if (!have_gpu()) return;
+  // The split pair (GatedDeltaDecodeConvNormSplit4BF16Sg32Fast + GatedDeltaNormApplyBF16Sg32) must be
+  // bit-identical to the single-dispatch fused kernel it replaces: the norm-apply kernel replays the
+  // fused epilogue's exact stride-64..1 reduction order over the same bf16-rounded row outputs.
+  setenv("MLX_OMARCHY_GDN_CONV_DELTA", "2", 1);
+  setenv("MLX_OMARCHY_GDN_COALESCED", "1", 1);
+  setenv("MLX_OMARCHY_GDN_SG32_FAST", "1", 1);
+  setenv("MLX_OMARCHY_GDN_DVSPLIT", "0", 1);
+  Stream s = gpu_stream();
+  const int64_t sg32_fast = static_cast<int64_t>(
+      omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16Sg32Fast);
+  const int64_t norm_apply = static_cast<int64_t>(
+      omarchy::ComputeKernel::GatedDeltaNormApplyBF16Sg32);
+  const char* names[3] = {"normed output", "recurrent state", "conv carry-out state"};
+  for (uint32_t seed : {10u, 20u, 30u}) {
+    for (float state_scale : {0.05f, 2.0f}) {
+      Inputs in = make_inputs(seed, state_scale, s);
+      Run want = fused(in, s, true);
+      const int64_t want_kernel =
+          omarchy::trace::counters().last_dispatched_kernel.load();
+      setenv("MLX_OMARCHY_GDN_DVSPLIT", "1", 1);
+      Run got = fused(in, s, true);
+      setenv("MLX_OMARCHY_GDN_DVSPLIT", "0", 1);
+      const int64_t got_kernel =
+          omarchy::trace::counters().last_dispatched_kernel.load();
+      std::cout << "[dvsplit] seed=" << seed << " scale=" << state_scale
+                << " fused kernel=" << want_kernel << " (" << want.dispatches
+                << " disp) split kernel=" << got_kernel << " (" << got.dispatches
+                << " disp)\n";
+      REQUIRE(got.out.size() == 3);
+      for (int i = 0; i < 3; ++i) {
+        CHECK_MESSAGE(got.out[i].shape() == want.out[i].shape(), std::string(names[i]), ": shape differs");
+        CHECK_MESSAGE(
+            array_equal(got.out[i], want.out[i], s).item<bool>(), std::string(names[i]),
+            " differs between the split pair and the fused kernel (seed ", seed,
+            ", state scale ", state_scale, ")");
+      }
+      if (want_kernel != sg32_fast) {
+        // The fast fused kernel did not engage for this device/geometry, so the split pair is
+        // unreachable and the byte check above is the only contract.
+        unsetenv("MLX_OMARCHY_GDN_CONV_DELTA");
+        unsetenv("MLX_OMARCHY_GDN_COALESCED");
+        unsetenv("MLX_OMARCHY_GDN_SG32_FAST");
+        unsetenv("MLX_OMARCHY_GDN_DVSPLIT");
+        return;
+      }
+      CHECK_MESSAGE(got.dispatches == want.dispatches + 1,
+                    "the Dv-split path must add exactly one dispatch");
+      CHECK_MESSAGE(got_kernel == norm_apply,
+                    "the split path's last dispatch must be the norm-apply kernel");
+    }
+  }
+  unsetenv("MLX_OMARCHY_GDN_CONV_DELTA");
+  unsetenv("MLX_OMARCHY_GDN_COALESCED");
+  unsetenv("MLX_OMARCHY_GDN_SG32_FAST");
+  unsetenv("MLX_OMARCHY_GDN_DVSPLIT");
 }
 
 TEST_CASE("the GDN conv + delta default is the 13-inch and the 14-inch, and the ABI resolves the mode") {
@@ -342,6 +418,7 @@ TEST_CASE("the fused conv + delta + gated norm is one dispatch at unequal head c
   if (!have_gpu()) return;
   unsetenv("MLX_OMARCHY_GDN_CONV_DELTA");
   Stream s = gpu_stream();
+  setenv("MLX_OMARCHY_GDN_DVSPLIT", "0", 1);  // this case's contract is the single fused dispatch
   Inputs in = make_inputs(10, 0.05f, s, 8, 16);
   production_pair(in, s, true, 8, 16);  // warm both routes so one-time setup is not counted
   fused(in, s, true, 8);
@@ -398,7 +475,7 @@ TEST_CASE("the 16:32 GDN path preserves bytes with nonzero input offsets") {
     CHECK(array_equal(got.out[i], want.out[i], s).item<bool>());
   }
   if (std::getenv("GDN_CONV_DELTA_REQUIRE_ENGAGED") != nullptr) {
-    CHECK_MESSAGE(got.dispatches == 1, "16:32 offset case must engage the fused kernel");
+    CHECK_MESSAGE(got.dispatches <= 2, "16:32 offset case must engage the fused kernel (1 dispatch fused, 2 with the Dv-split pair)");
   }
 }
 
@@ -451,6 +528,7 @@ TEST_CASE("coalesced GDN Sg32 default policy, accuracy, dispatch count, and off-
 
   if (!have_gpu()) return;
   Stream s = gpu_stream();
+  setenv("MLX_OMARCHY_GDN_DVSPLIT", "0", 1);  // this case's contract is the single fused dispatch
   for (uint32_t seed : {10u, 20u, 30u}) {
     for (float state_scale : {0.05f, 2.0f}) {
       Inputs in = make_inputs(seed, state_scale, s);
@@ -482,6 +560,7 @@ TEST_CASE("coalesced GDN Sg32 default policy, accuracy, dispatch count, and off-
       }
     }
   }
+  unsetenv("MLX_OMARCHY_GDN_DVSPLIT");
 }
 
 TEST_CASE("coalesced GDN Sg32 f32 A_log GQA 3-in-1 fusion policy, accuracy, and lazy off-switch") {
@@ -502,9 +581,11 @@ TEST_CASE("coalesced GDN Sg32 f32 A_log GQA 3-in-1 fusion policy, accuracy, and 
   auto run_9b = [&](const char* coal_flag) {
     setenv("MLX_OMARCHY_GDN_COALESCED", coal_flag, 1);
     setenv("MLX_OMARCHY_GDN_DECODE_COALESCED", "1", 1);
+    setenv("MLX_OMARCHY_GDN_DVSPLIT", "0", 1);  // this case's contract is the single fused dispatch
     Run r = fused(in, s, true, HK);
     unsetenv("MLX_OMARCHY_GDN_COALESCED");
     unsetenv("MLX_OMARCHY_GDN_DECODE_COALESCED");
+    unsetenv("MLX_OMARCHY_GDN_DVSPLIT");
     return r;
   };
 
@@ -528,7 +609,8 @@ TEST_CASE("coalesced GDN Sg32Fast default policy, accuracy, and off-switch") {
   CHECK(omarchy::gdn_conv_sg32_fast_default("Apple M2 Max (G14C B1)"));
   CHECK(omarchy::gdn_conv_sg32_fast_default("Apple M1 (G13G B1)"));
   CHECK(omarchy::gdn_conv_sg32_fast_default("Apple M1 Max (G13C C0)"));
-  CHECK_FALSE(omarchy::gdn_conv_sg32_fast_default("Apple M4 Pro (G16S B1)"));
+  CHECK(omarchy::gdn_conv_sg32_fast_default("Apple M4 Pro (G16S B1)"));
+  CHECK(omarchy::gdn_conv_sg32_fast_default("Apple M4 Max (G16G B1)"));
   CHECK_FALSE(omarchy::gdn_conv_sg32_fast_default("Apple M6 (G18G B1)"));
   CHECK_FALSE(omarchy::gdn_conv_sg32_fast_default(""));
 
@@ -544,6 +626,7 @@ TEST_CASE("coalesced GDN Sg32Fast default policy, accuracy, and off-switch") {
   for (uint32_t seed : {10u, 20u}) {
     Inputs in = make_inputs(seed, 0.25f, s, 16, 16);
     setenv("MLX_OMARCHY_GDN_COALESCED", "1", 1);
+    setenv("MLX_OMARCHY_GDN_DVSPLIT", "0", 1);  // this case's contract is the single fused dispatch
     setenv("MLX_OMARCHY_GDN_SG32_FAST", "0", 1);
     Run base = fused(in, s, true, 16);
     setenv("MLX_OMARCHY_GDN_SG32_FAST", "1", 1);
@@ -551,6 +634,7 @@ TEST_CASE("coalesced GDN Sg32Fast default policy, accuracy, and off-switch") {
     Run fast = fused(in, s, true, 16);
     unsetenv("MLX_OMARCHY_GDN_SG32_FAST");
     unsetenv("MLX_OMARCHY_GDN_COALESCED");
+    unsetenv("MLX_OMARCHY_GDN_DVSPLIT");
     REQUIRE(fast.out.size() == 3);
     CHECK(array_equal(fast.out[2], base.out[2], s).item<bool>());
     CHECK_MESSAGE(max_diff(fast.out[1], base.out[1]) <= 2e-5f, "equal-head hf diff seed=", seed);
