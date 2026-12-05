@@ -288,6 +288,7 @@
 #include "fast_rope_norm_pair_apple_bf16.h"
 #include "fast_rope_norm_pair_bf16_w64.h"
 #include "fast_rope_norm_pair_sg128_bf16.h"
+#include "fast_rope_norm_sg128_bf16.h"
 #include "fast_rope_norm_bf16_w128.h"
 #include "fast_rope_norm_apple_bf16_w128.h"
 
