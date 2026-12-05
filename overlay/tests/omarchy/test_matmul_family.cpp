@@ -113,16 +113,38 @@ omarchy::CapabilityReport named_caps(const std::string& device_name) {
   return caps;
 }
 
-// The bf16 nvfp4/mxfp4 gather kernel a dispatch picks on device 0:
-// zero-shmem 256t R4S8 where its part/env pin selects it (default-on on G17C;
-// specialized NVFP4/MXFP4 build when groups_per_row % 4 == 0, else general),
-// else the ROWS_PER_SG=2 LUT build on G13G, else ROWS_PER_SG=4 LUT.
-omarchy::ComputeKernel expected_fp4_word_kernel(int group_size, int k) {
+// The bf16 fp gather kernel a dispatch picks on device 0 at decode-band
+// index counts (below the 16-128 Group4 window), in primitives.cpp order:
+// the lanes routes where a part pins lanes on by default (nvfp4 lanes-8 on
+// G13C/G17C, mxfp4 lanes-16 on G13C/G17C/G13G), else the zero-shmem 256t
+// R4S8 W2 builds on their part pin (G17C/G13G; specialized NVFP4/MXFP4
+// build when groups_per_row % 4 == 0, else general), else the mxfp8 W4
+// build for aligned 8-bit, else the ROWS_PER_SG=2/4 LUT builds on capable
+// shared memory, else the generic FpWord fallback.
+omarchy::ComputeKernel expected_fp4_word_kernel(int bits, int group_size, int k) {
   const auto& caps = omarchy::device(0).capabilities();
-  if (omarchy::gather_qmm_fp4_w2_default_part(caps.device_name) &&
-      (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+  const bool fast_part =
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
       caps.max_compute_work_group_invocations >= 256u &&
-      caps.max_compute_work_group_size[0] >= 256u) {
+      caps.max_compute_work_group_size[0] >= 256u;
+  const bool shuffle_ok =
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
+  const auto& dev = caps.device_name;
+  const auto is = [&dev](const char* part) {
+    return dev.find(part) != std::string::npos;
+  };
+  if (bits == 4 && fast_part && shuffle_ok) {
+    if (group_size == 16 && (k % 64) == 0 && (is("G13C") || is("G17C"))) {
+      return omarchy::ComputeKernel::GatherQmmNvfp4L8S8BF16;
+    }
+    if (group_size == 32 && (k % 128) == 0 &&
+        (is("G13C") || is("G17C") || is("G13G"))) {
+      return omarchy::ComputeKernel::GatherQmmMxfp4L16S8BF16;
+    }
+  }
+  if (bits == 4 && fast_part &&
+      omarchy::gather_qmm_fp4_w2_default_part(caps.device_name)) {
     if (group_size == 16 && (k % 64) == 0) {
       return omarchy::ComputeKernel::GatherQmmNvfp4W2R4S8BF16;
     }
@@ -131,10 +153,18 @@ omarchy::ComputeKernel expected_fp4_word_kernel(int group_size, int k) {
     }
     return omarchy::ComputeKernel::GatherQmmFp4W2R4S8BF16;
   }
-  if (omarchy::gather_qmm_fp4word_rows2_part(caps.device_name)) {
+  if (bits == 8 && group_size == 32 && (k % 128) == 0 && fast_part) {
+    return omarchy::ComputeKernel::GatherQmmMxfp8W4R4S8BF16;
+  }
+  const bool fp4_lut = caps.max_compute_shared_memory_size >= 3072u;
+  if (bits == 4 && fp4_lut &&
+      omarchy::gather_qmm_fp4word_rows2_part(caps.device_name)) {
     return omarchy::ComputeKernel::GatherQmmFp4Word2BF16;
   }
-  return omarchy::ComputeKernel::GatherQmmFp4WordBF16;
+  if (bits == 4 && fp4_lut) {
+    return omarchy::ComputeKernel::GatherQmmFp4WordBF16;
+  }
+  return omarchy::ComputeKernel::GatherQmmFpWordBF16;
 }
 
 // Kernel a bf16 x @ w.T prefill product dispatches on device 0: the
@@ -8131,8 +8161,8 @@ TEST_CASE("gather_qmm mxfp4 decode: the subgroup kernel matches the scalar kerne
             ? run(nullptr, "0", static_cast<int64_t>(c.sub_kernel))
             : run(nullptr, "0", static_cast<int64_t>(c.scalar_kernel));
         const auto expected_word =
-            (c.dtype == bfloat16 && caps.max_compute_shared_memory_size >= 3072u)
-            ? expected_fp4_word_kernel(32, k)
+            (c.dtype == bfloat16)
+            ? expected_fp4_word_kernel(4, 32, k)
             : c.word_kernel;
         const std::vector<float> word = has_direct_word
             ? run(nullptr, nullptr, static_cast<int64_t>(expected_word))
@@ -8331,9 +8361,8 @@ TEST_CASE("gather_qmm nvfp4 and mxfp8 decode: the subgroup kernel matches the sc
               ? run(nullptr, "0", static_cast<int64_t>(sub_kernel))
               : run(nullptr, "0", static_cast<int64_t>(scalar_kernel));
           const auto expected_word =
-              (c.dtype == bfloat16 && layout.bits == 4 &&
-               caps.max_compute_shared_memory_size >= 3072u)
-              ? expected_fp4_word_kernel(layout.group, k)
+              (c.dtype == bfloat16)
+              ? expected_fp4_word_kernel(layout.bits, layout.group, k)
               : c.word_kernel;
           const std::vector<float> word = has_direct_word
               ? run(nullptr, nullptr, static_cast<int64_t>(expected_word))
@@ -8393,7 +8422,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
   CHECK_FALSE(omarchy::gather_qmm_fp4word_rows2_part("Apple M1 Max (G13C B1)"));
   CHECK_FALSE(omarchy::gather_qmm_fp4word_rows2_part("Apple M5 Max (G17C B1)"));
   CHECK(omarchy::gather_qmm_fp4_w2_default_part("Apple M5 Max (G17C B1)"));
-  CHECK_FALSE(omarchy::gather_qmm_fp4_w2_default_part("Apple M1 (G13G B1)"));
+  CHECK(omarchy::gather_qmm_fp4_w2_default_part("Apple M1 (G13G B1)"));
   CHECK_FALSE(omarchy::gather_qmm_fp4_w2_default_part("Apple M1 Max (G13C B1)"));
   std::mt19937 gen(93);
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
@@ -8472,9 +8501,8 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
     const int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
     std::vector<float> got = readback_f32(stream, out_word);
     if (has_direct_word) {
-      const auto expected_kernel = (sc.bits == 4 && has_fp4_lut)
-          ? expected_fp4_word_kernel(sc.group, sc.k)
-          : omarchy::ComputeKernel::GatherQmmFpWordBF16;
+      const auto expected_kernel =
+          expected_fp4_word_kernel(sc.bits, sc.group, sc.k);
       CHECK_EQ(kernel, static_cast<int64_t>(expected_kernel));
     }
     REQUIRE_EQ(got.size(), ref.size());
@@ -8546,9 +8574,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
     const int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
     std::vector<float> got = readback_f32(stream, out_word);
     if (has_direct_word) {
-      const auto expected_kernel = has_fp4_lut
-          ? expected_fp4_word_kernel(16, k)
-          : omarchy::ComputeKernel::GatherQmmFpWordBF16;
+      const auto expected_kernel = expected_fp4_word_kernel(4, 16, k);
       CHECK_EQ(kernel, static_cast<int64_t>(expected_kernel));
     }
     REQUIRE_EQ(got.size(), ref.size());
@@ -8613,7 +8639,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
       if (has_fp4_lut) {
         CHECK_EQ(
             omarchy::trace::counters().last_dispatched_kernel.load(),
-            static_cast<int64_t>(expected_fp4_word_kernel(32, k)));
+            static_cast<int64_t>(expected_fp4_word_kernel(4, 32, k)));
       }
       std::vector<float> big_got = readback_f32(stream, big_got_arr);
       REQUIRE_EQ(big_got.size(), big_ref.size());
@@ -8661,7 +8687,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
       if (has_fp4_lut) {
         CHECK_EQ(
             omarchy::trace::counters().last_dispatched_kernel.load(),
-            static_cast<int64_t>(expected_fp4_word_kernel(16, ext_k)));
+            static_cast<int64_t>(expected_fp4_word_kernel(4, 16, ext_k)));
       }
       std::vector<float> ext_got = readback_f32(stream, ext_got_arr);
       REQUIRE_EQ(ext_got.size(), ext_leg.size());
@@ -9959,7 +9985,7 @@ TEST_CASE("gather_qmm bf16 4-bit decode equals quantized_matmul per selected exp
       gathered.eval();
       omarchy::get_command_encoder(stream).synchronize();
       const int64_t dispatched = omarchy::trace::counters().last_dispatched_kernel.load();
-      const bool expect_w2 = subgroup_ready && (shape.k % 512) == 0 && (shape.n % 8) == 0 &&
+      const bool expect_w2 = subgroup_ready && (shape.k % 64) == 0 && (shape.n % 8) == 0 &&
           caps.max_compute_work_group_invocations >= 256u &&
           caps.max_compute_work_group_size[0] >= 256u;
       if (subgroup_ready) {
