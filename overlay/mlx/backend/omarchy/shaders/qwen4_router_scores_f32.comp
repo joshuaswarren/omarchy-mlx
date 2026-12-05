@@ -1,17 +1,16 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// Qwen4 MoE router scores: x (1, K) float32 times weight (E, K) float32,
-// raw float32 logits out (1, E) - no sigmoid, no bias, no selection; the
-// graph's argpartition/softmax follow on the logits. One 128-lane
-// workgroup covers four experts (32 lanes per expert, chunked fp32 FMAs
-// with the loads ahead of the math, subgroupAdd combine) - the Inkling
-// router-scores schedule with float32 inputs and linear scoring. The
-// accumulation order differs from the F32 Matmul kernel's, so logits can
-// differ by an ulp near ties; shipped under the routed-expert numerics
-// gate (fp64 error + greedy token agreement), like the gather kernels.
-// Admitted from the Matmul float32 decode shape (m == 1, E <= 256,
-// K % 32 == 0) via MLX_OMARCHY_ROUTER_SCORES (default on, =0 off).
+// Qwen4 MoE router scores:
+//   Mode 0 (flags & 1 == 0): x (M, K) f32 times weight (E, K) f32 -> logits (M, E) f32.
+//   Mode 1 (flags & 1 != 0): x (M, K) bf16 times weight (E, K) bf16 -> logits (M, E) f32
+//     using 16-byte uvec4 loads (8 bf16/load) and exact bf16->f32 widening,
+//     avoiding materializing transposed/cast f32 weights. Processes up to 4
+//     token rows per WG along gl_WorkGroupID.y for weight reuse in prefill.
+//
+// One 128-lane workgroup covers four experts (32 lanes per expert, subgroupAdd
+// combine). Admitted from Matmul f32 decode (Mode 0) and eager bf16->f32
+// router matmul fold (Mode 1, MLX_OMARCHY_ROUTER_BF16W_FUSE=0 disables).
 
 #version 460
 #extension GL_EXT_control_flow_attributes : require
@@ -21,7 +20,9 @@
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer XBuf { float values[]; } x_data;
+layout(set = 0, binding = 0, std430) readonly buffer XBufV { uvec4 values[]; } x_vec;
 layout(set = 0, binding = 1, std430) readonly buffer WBuf { float values[]; } w_data;
+layout(set = 0, binding = 1, std430) readonly buffer WBufV { uvec4 values[]; } w_vec;
 layout(set = 0, binding = 2, std430) writeonly buffer ScoresBuf { float values[]; } scores_data;
 
 layout(push_constant) uniform Params {
@@ -29,9 +30,9 @@ layout(push_constant) uniform Params {
   uint reduce_size; uint output_size; uint lhs_offset; uint rhs_offset;
   uint output_offset; uint aux_size; uint aux_offset;
   uint matrix_m;   // E
-  uint matrix_n;   // K
-  uint matrix_k;   // unused
-  uint flags;
+  uint matrix_n;   // Mode 0: K (f32 elems); Mode 1: K / 8 (uvec4 elems)
+  uint matrix_k;   // Mode 1: M (rows)
+  uint flags;      // bit 0: bf16 uvec4 inputs -> f32 outputs
   float alpha; float beta;
   uint dims;
   uint shape[4]; uint in_strides[4]; uint out_strides[4];
@@ -39,18 +40,85 @@ layout(push_constant) uniform Params {
 
 const uint CHUNK = 16u;
 
+float dot_bf16_uvec4(uvec4 a, uvec4 b, float acc) {
+  acc = fma(uintBitsToFloat((a.x & 0xffffu) << 16u), uintBitsToFloat((b.x & 0xffffu) << 16u), acc);
+  acc = fma(uintBitsToFloat(a.x & 0xffff0000u), uintBitsToFloat(b.x & 0xffff0000u), acc);
+  acc = fma(uintBitsToFloat((a.y & 0xffffu) << 16u), uintBitsToFloat((b.y & 0xffffu) << 16u), acc);
+  acc = fma(uintBitsToFloat(a.y & 0xffff0000u), uintBitsToFloat(b.y & 0xffff0000u), acc);
+  acc = fma(uintBitsToFloat((a.z & 0xffffu) << 16u), uintBitsToFloat((b.z & 0xffffu) << 16u), acc);
+  acc = fma(uintBitsToFloat(a.z & 0xffff0000u), uintBitsToFloat(b.z & 0xffff0000u), acc);
+  acc = fma(uintBitsToFloat((a.w & 0xffffu) << 16u), uintBitsToFloat((b.w & 0xffffu) << 16u), acc);
+  acc = fma(uintBitsToFloat(a.w & 0xffff0000u), uintBitsToFloat(b.w & 0xffff0000u), acc);
+  return acc;
+}
+
 void main() {
-  uint t = gl_WorkGroupID.y;
   uint tid = gl_LocalInvocationID.x;
   uint E = params.matrix_m;
-  uint D = params.matrix_n;
-
   uint sg = tid >> 5u;
   uint lane = tid & 31u;
   uint e = gl_WorkGroupID.x * 4u + sg;
   if (e >= E) {
     return;
   }
+
+  if ((params.flags & 1u) != 0u) {
+    uint d8 = params.matrix_n;
+    uint M = params.matrix_k;
+    uint w_base = params.rhs_offset + e * d8;
+    if (M == 1u) {
+      uint x_base = params.lhs_offset;
+      float acc = 0.0;
+      uint k = lane;
+      for (; k + 32u < d8; k += 64u) {
+        uvec4 x0 = x_vec.values[x_base + k];
+        uvec4 w0 = w_vec.values[w_base + k];
+        uvec4 x1 = x_vec.values[x_base + k + 32u];
+        uvec4 w1 = w_vec.values[w_base + k + 32u];
+        acc = dot_bf16_uvec4(x0, w0, acc);
+        acc = dot_bf16_uvec4(x1, w1, acc);
+      }
+      if (k < d8) {
+        acc = dot_bf16_uvec4(x_vec.values[x_base + k], w_vec.values[w_base + k], acc);
+      }
+      float sum = subgroupAdd(acc);
+      if (lane == 0u) {
+        scores_data.values[params.output_offset + e] = sum;
+      }
+      return;
+    }
+    uint t0 = gl_WorkGroupID.y * 4u;
+    if (t0 >= M) {
+      return;
+    }
+    uint rows = min(4u, M - t0);
+    uint xb0 = params.lhs_offset + t0 * d8;
+    uint xb1 = params.lhs_offset + (t0 + min(1u, rows - 1u)) * d8;
+    uint xb2 = params.lhs_offset + (t0 + min(2u, rows - 1u)) * d8;
+    uint xb3 = params.lhs_offset + (t0 + min(3u, rows - 1u)) * d8;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    for (uint k = lane; k < d8; k += 32u) {
+      uvec4 wv = w_vec.values[w_base + k];
+      a0 = dot_bf16_uvec4(x_vec.values[xb0 + k], wv, a0);
+      if (rows > 1u) a1 = dot_bf16_uvec4(x_vec.values[xb1 + k], wv, a1);
+      if (rows > 2u) a2 = dot_bf16_uvec4(x_vec.values[xb2 + k], wv, a2);
+      if (rows > 3u) a3 = dot_bf16_uvec4(x_vec.values[xb3 + k], wv, a3);
+    }
+    float s0 = subgroupAdd(a0);
+    float s1 = rows > 1u ? subgroupAdd(a1) : 0.0;
+    float s2 = rows > 2u ? subgroupAdd(a2) : 0.0;
+    float s3 = rows > 3u ? subgroupAdd(a3) : 0.0;
+    if (lane == 0u) {
+      scores_data.values[params.output_offset + (t0 + 0u) * E + e] = s0;
+      if (rows > 1u) scores_data.values[params.output_offset + (t0 + 1u) * E + e] = s1;
+      if (rows > 2u) scores_data.values[params.output_offset + (t0 + 2u) * E + e] = s2;
+      if (rows > 3u) scores_data.values[params.output_offset + (t0 + 3u) * E + e] = s3;
+    }
+    return;
+  }
+
+  uint t = gl_WorkGroupID.y;
+  uint D = params.matrix_n;
   uint x_base = params.lhs_offset + t * D;
   uint w_base = params.rhs_offset + e * D;
 

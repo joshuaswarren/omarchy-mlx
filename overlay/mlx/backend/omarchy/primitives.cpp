@@ -1102,8 +1102,10 @@ void dispatch_matmul(
   // The accumulation order differs from the Matmul kernel's (lane-chunked
   // FMAs + subgroup combine) - shipped under the routed-expert numerics
   // gate. MLX_OMARCHY_ROUTER_SCORES=0 disables.
-  if (out.dtype() == float32 && m == 1 && n <= 256u && k >= 256u &&
-      (k % 32u) == 0u && params.lhs_offset == 0u &&
+  if (!use_c && !sdpa && causal.second == CausalSkip::None && alpha == 1.0f &&
+      out.dtype() == float32 && params.count == 1u && m == 1 && n <= 256u &&
+      k >= 256u && (k % 32u) == 0u && !a_transposed && b_transposed &&
+      a_gap == k && b_gap == k && params.lhs_offset == 0u &&
       params.rhs_offset == 0u && params.output_offset == 0u) {
     static const int router_env = [] {
       const char* e = omarchy::env_str("MLX_OMARCHY_ROUTER_SCORES");
