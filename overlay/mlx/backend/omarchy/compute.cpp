@@ -3983,6 +3983,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // 64-lane workgroup (qmm_coopmat16_bf16.comp, router vec4 sg32).
     case ComputeKernel::QmmPrefillCoopmat16BF16:
     case ComputeKernel::InklingMoeRouterScoresVec4Sg32F32:
+    case ComputeKernel::InklingMoeRouterFusedVec4Sg32F32:
     case ComputeKernel::InklingMoeRouterScoresBatch4Vec4Sg32F32:
     case ComputeKernel::InklingMoeRouterScoresBatch8Vec4Sg32F32:
       return 64u;
@@ -4263,6 +4264,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::InklingPostMlpConvResSg32BF16:
     case ComputeKernel::InklingPostAttnConvNormSplitSg32BF16:
     case ComputeKernel::InklingPostMlpConvResSplitSg32BF16:
+    case ComputeKernel::InklingPostAttnConvNormSplitApplySg32BF16:
+    case ComputeKernel::InklingPostMlpConvResSplitApplySg32BF16:
     case ComputeKernel::DepthAttentionNormSg32BF16:
     case ComputeKernel::DepthAttentionSg32F32:
     case ComputeKernel::DepthAttentionVec4Sg32F32:

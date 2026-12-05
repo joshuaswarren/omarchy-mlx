@@ -28793,6 +28793,7 @@ void InklingMoeRouter::eval_gpu(
                 rt_hw.max_compute_work_group_size[0] >= 64u);
         const bool fused_topk = !use_b4 && !use_b8 && (E & 1u) == 0u &&
             N <= 64u &&
+            encoder.device().compute().binding_limit() >= 7u &&
             decode_path_override("MLX_OMARCHY_INKLING_ROUTER_FUSED") != 0;
         if (fused_topk) {
           p1.aux_offset = checked_item_offset(bi, bi.size(), tag, idx_out);
@@ -29647,6 +29648,7 @@ void InklingPostAttnConvNorm::eval_gpu(
     params.out_strides[0] =
         checked_item_offset(scratch, scratch.size(), tag, ores);
     const bool fused_apply = B * L <= 64u &&
+        encoder.device().compute().binding_limit() >= 9u &&
         decode_path_override("MLX_OMARCHY_INKLING_CONVRES_FUSED") != 0;
     if (fused_apply) {
       std::array<omarchy::ComputeBinding, 9> fused_bindings{
@@ -29814,6 +29816,7 @@ void InklingPostMlpConvRes::eval_gpu(
     params.out_strides[0] =
         checked_item_offset(scratch, scratch.size(), tag, nh);
     const bool fused_apply = B * L <= 64u &&
+        encoder.device().compute().binding_limit() >= 9u &&
         decode_path_override("MLX_OMARCHY_INKLING_CONVRES_FUSED") != 0;
     if (fused_apply) {
       std::array<omarchy::ComputeBinding, 9> fused_bindings{
