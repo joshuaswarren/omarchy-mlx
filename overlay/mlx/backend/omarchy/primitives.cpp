@@ -26516,7 +26516,7 @@ void ScaledDotProductAttention::eval_gpu(
   // 32-token sha identical. MLX_OMARCHY_SDPA_CAUSAL_FLASH=0 is the kill
   // switch back to composed; =1 still forces the route on any eligible
   // part.
-  // Contract: causal, bf16, hd 128, k_len >= q_len (k_len % 8 == 0, or ragged
+  // Contract: causal, bf16, hd 128 (or hd 256 via SteelHd256), k_len >= q_len (k_len % 8 == 0, or ragged
   // via the tail twins below), no sinks,
   // no logsumexp, no array mask, 8-element aligned strides; anything else
   // keeps the composed route.
@@ -26561,7 +26561,11 @@ void ScaledDotProductAttention::eval_gpu(
         (k_len % 8 == 0 || cf_tail_ok || steel_selected) && q.dtype() == bfloat16 &&
         k.dtype() == bfloat16 &&
         v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
-        head_dim == 128 && v_dim == 128 && q.strides()[3] == 1 &&
+        head_dim == v_dim &&
+        (head_dim == 128 ||
+         (steel_selected && head_dim == 256 &&
+          cf_caps.max_compute_shared_memory_size >= 16384u)) &&
+        q.strides()[3] == 1 &&
         k.strides()[3] == 1 && v.strides()[3] == 1 &&
         out.strides()[3] == 1 && out.strides()[2] == v_dim &&
         q.strides()[0] % 8 == 0 && q.strides()[1] % 8 == 0 &&
@@ -26573,7 +26577,9 @@ void ScaledDotProductAttention::eval_gpu(
         checked_item_offset(k, k.size(), tag, out) % 8 == 0 &&
         checked_item_offset(v, v.size(), tag, out) % 8 == 0 &&
         checked_item_offset(out, out.size(), tag, out) % 8 == 0 &&
-        static_cast<uint64_t>(batch) * heads * q_len * 128 < (1ull << 31) &&
+        static_cast<uint64_t>(batch) * heads * q_len *
+                static_cast<uint64_t>(head_dim) <
+            (1ull << 31) &&
         static_cast<uint64_t>(k.shape(0)) * k.strides()[0] < (1ull << 31) &&
         static_cast<uint64_t>(v.shape(0)) * v.strides()[0] < (1ull << 31) &&
         static_cast<uint64_t>(q.shape(0)) * q.strides()[0] < (1ull << 31)) {
@@ -26597,6 +26603,9 @@ void ScaledDotProductAttention::eval_gpu(
       params.v_batchstride = checked_u32(v.strides()[0], tag, out);
       if (steel_selected) {
         constexpr uint32_t kSteelWgRows = 64u;
+        const omarchy::ComputeKernel steel_kernel = head_dim == 256
+            ? omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16SteelHd256
+            : omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Steel;
         const uint32_t wg_x =
             (static_cast<uint32_t>(q_len) + kSteelWgRows - 1u) / kSteelWgRows;
         if (batch == 1) {
@@ -26617,7 +26626,7 @@ void ScaledDotProductAttention::eval_gpu(
             std::array<omarchy::ComputeBinding, 4> transpose_bindings{
                 binding(q), binding(k), binding(v), binding(transpose_out)};
             encoder.dispatch_compute(
-                omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Steel,
+                steel_kernel,
                 transpose_bindings,
                 params,
                 wg_x,
@@ -26633,7 +26642,7 @@ void ScaledDotProductAttention::eval_gpu(
         std::array<omarchy::ComputeBinding, 4> cf_bindings{
             binding(q), binding(k), binding(v), binding(out)};
         encoder.dispatch_compute(
-            omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Steel,
+            steel_kernel,
             cf_bindings,
             params,
             wg_x,
@@ -28791,6 +28800,29 @@ void InklingMoeRouter::eval_gpu(
                  VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
                 rt_hw.max_compute_work_group_invocations >= 64u &&
                 rt_hw.max_compute_work_group_size[0] >= 64u);
+        const bool fused_topk = !use_b4 && !use_b8 && (E & 1u) == 0u &&
+            N <= 64u &&
+            encoder.device().compute().binding_limit() >= 7u &&
+            decode_path_override("MLX_OMARCHY_INKLING_ROUTER_FUSED") != 0;
+        if (fused_topk) {
+          p1.aux_offset = checked_item_offset(bi, bi.size(), tag, idx_out);
+          p1.in_strides[0] = checked_item_offset(idx_out, idx_out.size(), tag, idx_out);
+          p1.in_strides[1] = checked_item_offset(wt_out, wt_out.size(), tag, idx_out);
+          p1.matrix_k = checked_u32(top_k_, tag, idx_out);
+          p1.alpha = route_scale_;
+          p1.beta = eps_;
+          std::array<omarchy::ComputeBinding, 7> fbindings{
+              binding(xv), binding(wt), binding(scores), binding(bi),
+              binding(idx_out), binding(wt_out), encoder.split_ticket_binding()};
+          encoder.dispatch_compute(
+              omarchy::ComputeKernel::InklingMoeRouterFusedVec4Sg32F32,
+              fbindings,
+              p1,
+              checked_u32((E + 1u) / 2u, tag, idx_out),
+              checked_u32(N, tag, idx_out),
+              1u);
+          return;
+        }
         encoder.dispatch_compute(
             use_b8
                 ? omarchy::ComputeKernel::InklingMoeRouterScoresBatch8Vec4Sg32F32
@@ -29624,6 +29656,23 @@ void InklingPostAttnConvNorm::eval_gpu(
     params.in_strides[1] = nch;
     params.out_strides[0] =
         checked_item_offset(scratch, scratch.size(), tag, ores);
+    const bool fused_apply = B * L <= 64u &&
+        encoder.device().compute().binding_limit() >= 9u &&
+        decode_path_override("MLX_OMARCHY_INKLING_CONVRES_FUSED") != 0;
+    if (fused_apply) {
+      std::array<omarchy::ComputeBinding, 9> fused_bindings{
+          binding(st), binding(xv), binding(wt), binding(br),
+          binding(ores), binding(onorm), binding(nst), binding(scratch),
+          encoder.split_ticket_binding()};
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::InklingPostAttnConvNormSplitApplySg32BF16,
+          fused_bindings,
+          params,
+          checked_u32(B, tag, ores),
+          checked_u32(L, tag, ores),
+          nch);
+      return;
+    }
     std::array<omarchy::ComputeBinding, 8> split_bindings{
         binding(st), binding(xv), binding(wt), binding(br),
         binding(ores), binding(onorm), binding(nst), binding(scratch)};
@@ -29775,6 +29824,23 @@ void InklingPostMlpConvRes::eval_gpu(
     params.in_strides[1] = nch;
     params.out_strides[0] =
         checked_item_offset(scratch, scratch.size(), tag, nh);
+    const bool fused_apply = B * L <= 64u &&
+        encoder.device().compute().binding_limit() >= 9u &&
+        decode_path_override("MLX_OMARCHY_INKLING_CONVRES_FUSED") != 0;
+    if (fused_apply) {
+      std::array<omarchy::ComputeBinding, 9> fused_bindings{
+          binding(st), binding(xv), binding(wt), binding(rv),
+          binding(nh), binding(nst), binding(nn), binding(scratch),
+          encoder.split_ticket_binding()};
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::InklingPostMlpConvResSplitApplySg32BF16,
+          fused_bindings,
+          params,
+          checked_u32(B, tag, nh),
+          checked_u32(L, tag, nh),
+          nch);
+      return;
+    }
     std::array<omarchy::ComputeBinding, 8> split_bindings{
         binding(st), binding(xv), binding(wt), binding(rv),
         binding(nh), binding(nst), binding(nn), binding(scratch)};
