@@ -2611,15 +2611,18 @@ TEST_CASE("omarchy inkling ops: strided operands ride in_strides, no materialize
     array st_bank = make_arr({B, K - 1, C + pad}, bfloat16);
     array x_bank = make_arr({B, L, C + pad}, bfloat16);
     array br_bank = make_arr({B, L, C + pad}, bfloat16);
+    array rs_bank = make_arr({B, L, C + pad}, float32);
     array w = make_arr({C, K, 1}, bfloat16, 0.5f);
-    eval({st_bank, x_bank, br_bank, w});
+    eval({st_bank, x_bank, br_bank, rs_bank, w});
     array st_v = slice(st_bank, {0, 0, 0}, {B, K - 1, C}, stream);
     array x_v = slice(x_bank, {0, 0, 0}, {B, L, C}, stream);
     array br_v = slice(br_bank, {0, 0, 0}, {B, L, C}, stream);
+    array rs_v = slice(rs_bank, {0, 0, 0}, {B, L, C}, stream);
     array st_c = contiguous(st_v, false, stream);
     array x_c = contiguous(x_v, false, stream);
     array br_c = contiguous(br_v, false, stream);
-    eval({st_c, x_c, br_c});
+    array rs_c = contiguous(rs_v, false, stream);
+    eval({st_c, x_c, br_c, rs_c});
 
     for (bool add_res : {false, true}) {
       auto ref = fast::inkling_post_attn_conv_norm(
@@ -2640,11 +2643,11 @@ TEST_CASE("omarchy inkling ops: strided operands ride in_strides, no materialize
     }
 
     auto ref = fast::inkling_post_mlp_conv_res(
-        st_c, x_c, w, br_c, inv_s, 1e-6f, stream);
+        st_c, x_c, w, rs_c, inv_s, 1e-6f, stream);
     eval(ref);
     const uint64_t d0 = dispatches();
     auto got = fast::inkling_post_mlp_conv_res(
-        st_v, x_v, w, br_v, inv_s, 1e-6f, stream);
+        st_v, x_v, w, rs_v, inv_s, 1e-6f, stream);
     eval(got);
     omarchy::get_command_encoder(stream).synchronize();
     const uint64_t dc = dispatches() - d0;
