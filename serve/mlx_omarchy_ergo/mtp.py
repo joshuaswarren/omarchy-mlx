@@ -272,13 +272,22 @@ class ErgoMTPDraft(nn.Module):
 
     Serves DSpark block proposals as peaked logits through the stock
     draft contract; the target-verified acceptance loop is unchanged.
+
+    In a pipeline ring every rank runs ``speculative_generate_step`` in
+    lockstep, so the shim attaches on every rank: rank 0 holds the head
+    (``head`` is a ``DSparkDraft``) and computes proposals, then pushes
+    them through one ``all_sum`` per block — follower ranks contribute
+    zeros and receive the same padded block, so every rank queues the
+    identical draft tokens for the verify batch. ``head`` is ``None``
+    on followers.
     """
 
     is_dspark_mtp = True
 
-    def __init__(self, head: DSparkDraft, target):
+    def __init__(self, head, target, args: DSparkArgs):
         super().__init__()
-        self.head = head
+        self.head = head  # DSparkDraft on pipeline rank 0, None on followers
+        self.args = args
         self._mtp_target = weakref.ref(target)
         self._inner = weakref.ref(target.model)
         self._pending = deque()
@@ -286,11 +295,12 @@ class ErgoMTPDraft(nn.Module):
         self._pos = 0
         self._anchor = None
         self._prefilled = False
-        self.num_draft_tokens = head.block_size
+        self.num_draft_tokens = args.block_size
+        self._world = getattr(target.model, "pipeline_size", 1)
         emb = target.model.embed_tokens
         head_ok = not type(target.lm_head).__name__.startswith("_No")
         emb_ok = isinstance(emb, (nn.Embedding,)) or type(emb).__name__ == "_ChunkedEmbedding"
-        self.supports_pipeline = emb_ok and head_ok
+        self.supports_pipeline = (emb_ok and head_ok) if head is not None else True
 
     @property
     def layers(self):
@@ -306,7 +316,8 @@ class ErgoMTPDraft(nn.Module):
         self._pos = 0
         self._anchor = None
         self._prefilled = False
-        self.head.reset()
+        if self.head is not None:
+            self.head.reset()
         sink = getattr(self._inner(), "_mtp_capture", None)
         if sink is not None:
             del sink[:]
@@ -321,7 +332,7 @@ class ErgoMTPDraft(nn.Module):
             tok = self._anchor
         else:
             tok = 0
-        vocab = self.head.args.vocab_size
+        vocab = self.args.vocab_size
         return mx.where(mx.arange(vocab, dtype=mx.int32) == tok, 30.0, -1e9).astype(mx.float32)[None, None, :]
 
     def _sync(self, tokens):
@@ -331,30 +342,40 @@ class ErgoMTPDraft(nn.Module):
         sink = self._inner()._mtp_capture
         entries = list(sink)
         del sink[:]
-        lm_head = self._mtp_target().lm_head
-        for packed in entries:
-            rows = packed.shape[0]
-            taps = packed[:, :-1, :]
-            out = packed[:, -1, :]
-            if not self._prefilled:
-                self.head.observe(taps, self._pos)
-                self._pos += rows
-                continue
-            toks = mx.argmax(lm_head(out).astype(mx.float32), axis=-1).tolist()
-            n = 0
-            while n < len(served) and n < rows and served[n] == toks[n]:
-                n += 1
-            keep = min(n + 1, rows)
-            self.head.observe(taps[:keep], self._pos)
-            self._pos += keep
-        self._prefilled = self._prefilled or self._pos > 0
         ids = tokens.reshape(-1)
         self._anchor = int(ids[-1])
-        if self._pos == 0:
-            # Draft-side prefill: the target has not forwarded yet, so there is no
-            # context — serving the anchor itself can never wrongly match.
-            return
-        for tok in self.head.draft(self._anchor, self._pos):
+        if self.head is not None:
+            lm_head = self._mtp_target().lm_head
+            for packed in entries:
+                rows = packed.shape[0]
+                taps = packed[:, :-1, :]
+                out = packed[:, -1, :]
+                if not self._prefilled:
+                    self.head.observe(taps, self._pos)
+                    self._pos += rows
+                    continue
+                toks = mx.argmax(lm_head(out).astype(mx.float32), axis=-1).tolist()
+                n = 0
+                while n < len(served) and n < rows and served[n] == toks[n]:
+                    n += 1
+                keep = min(n + 1, rows)
+                self.head.observe(taps[:keep], self._pos)
+                self._pos += keep
+            self._prefilled = self._prefilled or self._pos > 0
+            if self._pos == 0:
+                # Draft-side prefill: the target has not forwarded yet, so there
+                # is no context — serving the anchor can never wrongly match.
+                props = []
+            else:
+                props = list(self.head.draft(self._anchor, self._pos))[: self.args.block_size]
+        else:
+            props = []
+        # Broadcast the proposal block from rank 0 (all_sum: followers add zeros).
+        pad = self._anchor if self._anchor is not None else 0
+        block = mx.array(props + [pad] * (self.args.block_size - len(props)), mx.int32)
+        if self._world > 1:
+            block = mx.distributed.all_sum(block)
+        for tok in block.tolist():
             self._pending.append(tok)
 
 
@@ -380,8 +401,11 @@ def load_mtp(model, model_path):
     """Stage the DSpark head onto an Ergo ``Model``.
 
     Runs on every rank: the capture taps are armed inside ``ErgoModel`` on
-    all ranks (the packed-tap ``all_sum`` is lockstep), while ``model.mtp``
-    and ``model.mtp_draft`` attach only on pipeline rank 0.
+    all ranks (the packed-tap ``all_sum`` is lockstep), and the
+    ``ErgoMTPDraft`` shim attaches as ``model.mtp_draft`` on all ranks so
+    every rank runs ``speculative_generate_step`` in lockstep — rank 0
+    holds the head weights (``model.mtp``) and computes proposals that
+    the shim broadcasts; followers serve the broadcast block.
     """
     model_path = Path(model_path)
     cfg, weights_path = _find_head(model_path)
@@ -394,11 +418,13 @@ def load_mtp(model, model_path):
     inner._mtp_tap_slots = {lid: i for i, lid in enumerate(tap_ids)}
     inner._mtp_capture = []
     if getattr(inner, "pipeline_rank", 0) != 0:
-        return None
+        draft = ErgoMTPDraft(None, model, args)
+        model.mtp_draft = draft
+        return draft
     head = DSparkDraft(args)
     head.load_weights(list(mx.load(str(weights_path)).items()), strict=True)
     head.attach(model)
-    draft = ErgoMTPDraft(head, model)
+    draft = ErgoMTPDraft(head, model, args)
     model.mtp = head
     model.mtp_draft = draft
     return draft

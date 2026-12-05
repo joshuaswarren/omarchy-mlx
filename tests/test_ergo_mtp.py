@@ -216,8 +216,10 @@ class DSparkShimTests(unittest.TestCase):
             draft.make_cache()
             logits = draft(mx.array([[3, 4]]))  # target has not forwarded yet
             mx.eval(logits)
-            self.assertFalse(draft._pending)
             self.assertEqual(draft._pos, 0)
+            # No context yet: the served block is the anchor (harmless —
+            # an anchor that matches is a genuinely correct proposal).
+            self.assertEqual(list(draft._pending), [4] * (draft.args.block_size - 1))
 
     def test_speculative_generate_step_end_to_end(self):
         from mlx_lm.generate import speculative_generate_step
