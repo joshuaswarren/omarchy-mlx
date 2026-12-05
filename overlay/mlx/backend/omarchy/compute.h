@@ -2205,6 +2205,12 @@ enum class ComputeKernel : uint16_t {
   // Vectorized uvec4 subgroup-reduced bf16 RMSNorm (shaders/fast_rms_norm_bf16_vec4.comp,
   // 256 threads, single-pass register cache up to row_length == 8192). Appended before Count.
   FastRmsNormBF16Vec4,
+  // Direct-bound 8x8x8 BF16 cooperative-matrix tiled sorted-expert FP prefill
+  // kernel (shaders/gather_qmm_tile_fp_coopmat8_bf16.comp): 32x128x32 tile
+  // covering nvfp4 (with optional out_global_scale), mxfp4, and mxfp8 for
+  // devices advertising {BF16, BF16, F32} 8x8x8 cooperative matrix.
+  // Appended before Count.
+  GatherQmmTileFpCoopmat8BF16,
   Count,
 };
 
