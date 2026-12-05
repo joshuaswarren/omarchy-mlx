@@ -25264,9 +25264,9 @@ void ScaledDotProductAttention::eval_gpu(
         // (sdpa_split_qrope_default = off). An unset env reads -1 and
         // means "no dispatch veto"; MLX_OMARCHY_SDPA_SPLIT_QROPE=0 keeps
         // the unfused replay for a plan that was opted in.
-        const int qrope_env =
-            decode_path_override("MLX_OMARCHY_SDPA_SPLIT_QROPE");
-        if (qrope_env != 0 && (bk64 || !pv) && !split_wide &&
+        const bool qrope_vetoed =
+            decode_path_override("MLX_OMARCHY_SDPA_SPLIT_QROPE") == 0;
+        if (!qrope_vetoed && (bk64 || !pv) && !split_wide &&
             split_rows == 1u && !split_merge &&
             encoder.device().compute().binding_limit() >= 6u) {
           const auto* rctx = omarchy::find_sdpa_split_qrope(out, s);
