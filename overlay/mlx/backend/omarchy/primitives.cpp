@@ -29647,7 +29647,7 @@ void InklingPostAttnConvNorm::eval_gpu(
     params.out_strides[0] =
         checked_item_offset(scratch, scratch.size(), tag, ores);
     const bool fused_apply = B * L <= 64u &&
-        decode_path_override("MLX_OMARCHY_INKLING_CONVRES_APPLY") != 0;
+        decode_path_override("MLX_OMARCHY_INKLING_CONVRES_FUSED") != 0;
     if (fused_apply) {
       std::array<omarchy::ComputeBinding, 9> fused_bindings{
           binding(st), binding(xv), binding(wt), binding(br),
@@ -29814,7 +29814,7 @@ void InklingPostMlpConvRes::eval_gpu(
     params.out_strides[0] =
         checked_item_offset(scratch, scratch.size(), tag, nh);
     const bool fused_apply = B * L <= 64u &&
-        decode_path_override("MLX_OMARCHY_INKLING_CONVRES_APPLY") != 0;
+        decode_path_override("MLX_OMARCHY_INKLING_CONVRES_FUSED") != 0;
     if (fused_apply) {
       std::array<omarchy::ComputeBinding, 9> fused_bindings{
           binding(st), binding(xv), binding(wt), binding(rv),
