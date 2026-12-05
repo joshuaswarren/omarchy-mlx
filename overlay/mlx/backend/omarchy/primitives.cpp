@@ -30457,6 +30457,9 @@ bool rel_attn_rows_aligned(const array& a) {
 
 bool InklingRelativeAttention::use_fallback(Stream s) {
 #ifdef MLX_OMARCHY_BF16_DIRECT
+  if (s.device == Device::cpu || inkling_fuse_disabled()) {
+    return true;
+  }
   const auto& caps = omarchy::device(s.device.index).capabilities();
   const bool sg32_ok = (caps.subgroup_size == 32u ||
                         caps.subgroup_size_32_admitted_max_wg >= 128u) &&

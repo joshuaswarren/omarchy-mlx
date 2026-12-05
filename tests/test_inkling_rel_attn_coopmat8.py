@@ -80,6 +80,42 @@ class TestInklingRelAttnCoopmat8(unittest.TestCase):
         self._check(4, 4, 24, 6, 16, window=0, key_start=0, seed=7)
         self._check(12, 40, 24, 6, 32, window=0, key_start=0, seed=8)
 
+    def test_cpu_stream_falls_back(self):
+        # A cpu-stream call must take the composed route without throwing:
+        # use_fallback may not dereference the device table before the
+        # Device::cpu check (GPU-less installs have no device there).
+        mx.random.seed(9)
+        hd = 128
+        q = (mx.random.normal((1, 24, 32, hd)) * 0.5).astype(mx.bfloat16)
+        k = (mx.random.normal((1, 6, 32, hd)) * 0.5).astype(mx.bfloat16)
+        v = (mx.random.normal((1, 6, 32, hd)) * 0.5).astype(mx.bfloat16)
+        rel = (mx.random.normal((1, 32, 24, 16)) * 0.3).astype(mx.bfloat16)
+        sinks = (mx.random.normal((1, 32, 24)) * 0.5).astype(mx.bfloat16)
+        mx.eval(q, k, v, rel, sinks)
+        prev = os.environ.get("MLX_OMARCHY_INKLING_REL_ATTN")
+        try:
+            os.environ["MLX_OMARCHY_INKLING_REL_ATTN"] = "1"
+            with mx.stream(mx.cpu):
+                out = mx.fast.inkling_relative_attention(
+                    q, k, v, rel, sinks, hd**-0.5, 0, 0
+                )
+                mx.eval(out)
+            ref = mx.fast.inkling_relative_attention(
+                q, k, v, rel, sinks, hd**-0.5, 0, 0
+            )
+            mx.eval(ref)
+        finally:
+            if prev is None:
+                os.environ.pop("MLX_OMARCHY_INKLING_REL_ATTN", None)
+            else:
+                os.environ["MLX_OMARCHY_INKLING_REL_ATTN"] = prev
+        self.assertEqual(out.shape, ref.shape)
+        np.testing.assert_allclose(
+            np.array(out.astype(mx.float32)),
+            np.array(ref.astype(mx.float32)),
+            atol=2e-2,
+        )
+
     def test_dispatch_fires(self):
         code = (
             "import mlx.core as mx\n"
