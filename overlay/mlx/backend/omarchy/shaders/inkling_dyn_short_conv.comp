@@ -48,9 +48,20 @@ void main() {
   uint b = idx / C;
   uint c = idx - b * C;
   uint h = c / head_dim;
-  uint st_base = params.lhs_offset + b * Km1 * C + c;
+  // flags bit 1: operands ride real strides (dense defaults otherwise).
+  bool strided = (params.flags & 2u) != 0u;
+  uint st_b = strided ? params.in_strides[0] : Km1 * C;
+  uint st_k = strided ? params.in_strides[1] : C;
+  uint x_b = strided ? params.in_strides[2] : L * C;
+  uint x_l = strided ? params.in_strides[3] : C;
+  uint dw_b = strided ? params.out_strides[0] : L * H * K;
+  uint dw_l = strided ? params.out_strides[1] : H * K;
+  uint dw_h = strided ? params.out_strides[2] : K;
+  uint sw_k = strided ? params.out_strides[3] : C;
+
+  uint st_base = params.lhs_offset + b * st_b + c;
   uint nst_base = params.aux_size + b * Km1 * C + c;
-  uint x_base = params.rhs_offset + b * L * C + c;
+  uint x_base = params.rhs_offset + b * x_b + c;
   uint o_base = params.output_offset + b * L * C + c;
   uint sw_base = params.shape[0] + c;
 
@@ -59,18 +70,18 @@ void main() {
   // and issues all static/dynamic/state loads ahead of the ascending-k FMA chain.
   if (K == 4u) {
     float sw0 = load_static(sw_base, sw_f32);
-    float sw1 = load_static(sw_base + C, sw_f32);
-    float sw2 = load_static(sw_base + 2u * C, sw_f32);
-    float sw3 = load_static(sw_base + 3u * C, sw_f32);
+    float sw1 = load_static(sw_base + sw_k, sw_f32);
+    float sw2 = load_static(sw_base + 2u * sw_k, sw_f32);
+    float sw3 = load_static(sw_base + 3u * sw_k, sw_f32);
     uint16_t r0 = state_data.values[st_base];
-    uint16_t r1 = state_data.values[st_base + C];
-    uint16_t r2 = state_data.values[st_base + 2u * C];
+    uint16_t r1 = state_data.values[st_base + st_k];
+    uint16_t r2 = state_data.values[st_base + 2u * st_k];
     float f0 = bf16_load(r0);
     float f1 = bf16_load(r1);
     float f2 = bf16_load(r2);
     for (uint l = 0u; l < L; ++l) {
-      uint dyn_base = params.aux_offset + ((b * L + l) * H + h) * 4u;
-      uint16_t xr = x_data.values[x_base + l * C];
+      uint dyn_base = params.aux_offset + b * dw_b + l * dw_l + h * dw_h;
+      uint16_t xr = x_data.values[x_base + l * x_l];
       float d0 = bf16_load(dyn_data.values[dyn_base]);
       float d1 = bf16_load(dyn_data.values[dyn_base + 1u]);
       float d2 = bf16_load(dyn_data.values[dyn_base + 2u]);
@@ -93,17 +104,17 @@ void main() {
 
   // General fallback for arbitrary K != 4: direct window reads, zero local arrays.
   for (uint l = 0u; l < L; ++l) {
-    uint dyn_base = params.aux_offset + ((b * L + l) * H + h) * K;
-    uint16_t xr = x_data.values[x_base + l * C];
+    uint dyn_base = params.aux_offset + b * dw_b + l * dw_l + h * dw_h;
+    uint16_t xr = x_data.values[x_base + l * x_l];
     float xv = bf16_load(xr);
     float acc = xv * (load_static(sw_base, sw_f32) + bf16_load(dyn_data.values[dyn_base]));
     for (uint k = 0u; k < Km1; ++k) {
       uint lag = Km1 - k;
       uint pos = l + k;
       uint16_t wr = (pos < Km1)
-          ? state_data.values[st_base + pos * C]
-          : x_data.values[x_base + (pos - Km1) * C];
-      float sw = load_static(sw_base + lag * C, sw_f32);
+          ? state_data.values[st_base + pos * st_k]
+          : x_data.values[x_base + (pos - Km1) * x_l];
+      float sw = load_static(sw_base + lag * sw_k, sw_f32);
       float dw = bf16_load(dyn_data.values[dyn_base + lag]);
       acc = fma(bf16_load(wr), sw + dw, acc);
     }
@@ -112,7 +123,7 @@ void main() {
   for (uint k = 0u; k < Km1; ++k) {
     uint pos = L + k;
     new_state_data.values[nst_base + k * C] = (pos < Km1)
-        ? state_data.values[st_base + pos * C]
-        : x_data.values[x_base + (pos - Km1) * C];
+        ? state_data.values[st_base + pos * st_k]
+        : x_data.values[x_base + (pos - Km1) * x_l];
   }
 }
