@@ -869,6 +869,9 @@
 #include "inkling_post_attn_conv_norm_sg32_bf16.h"
 #include "inkling_post_mlp_conv_res_sg32_bf16.h"
 #include "inkling_post_attn_conv_norm_split_sg32_bf16.h"
+#include "inkling_post_attn_conv_norm_split_apply_sg32_bf16.h"
+#include "inkling_post_mlp_conv_res_split_apply_sg32_bf16.h"
+#include "inkling_moe_router_fused_vec4_sg32_f32.h"
 #include "inkling_post_mlp_conv_res_split_sg32_bf16.h"
 #include "inkling_norm_apply_f32.h"
 #include "depth_attention_norm_bf16.h"
@@ -1119,6 +1122,7 @@
 #include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs_tail.h"
 #include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_rs_tail.h"
 #include "sdpa_prefill_flash_causal_coopmat_bf16_steel.h"
+#include "sdpa_prefill_flash_causal_coopmat_bf16_steel_hd256.h"
 #include "sdpa_prefill_flash_causal_coopmat16_bf16.h"
 #include "sdpa_prefill_flash_causal_coopmat16_nax_bf16.h"
 #include "sdpa_prefill_flash_causal_coopmat16_nax_hd256_bf16.h"
@@ -2847,6 +2851,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           sdpa_prefill_flash_causal_coopmat_bf16_steel,
           sdpa_prefill_flash_causal_coopmat_bf16_steel_size};
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16SteelHd256:
+      return {
+          sdpa_prefill_flash_causal_coopmat_bf16_steel_hd256,
+          sdpa_prefill_flash_causal_coopmat_bf16_steel_hd256_size};
     case ComputeKernel::QmmPrefillIntelBF16:
       return {qmm_intel_bf16, qmm_intel_bf16_size};
     case ComputeKernel::MatmulBF16CoopmatXe16:
@@ -2955,6 +2963,7 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8RsTail:
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2RsTail:
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Steel:
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16SteelHd256:
     case ComputeKernel::QmmPrefillIntelBF16:
     case ComputeKernel::MatmulBF16CoopmatXe16:
     case ComputeKernel::QmmPrefillCoopmat16XeBF16:
@@ -3290,6 +3299,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {inkling_post_attn_conv_norm_split_sg32_bf16, inkling_post_attn_conv_norm_split_sg32_bf16_size};
     case ComputeKernel::InklingPostMlpConvResSplitSg32BF16:
       return {inkling_post_mlp_conv_res_split_sg32_bf16, inkling_post_mlp_conv_res_split_sg32_bf16_size};
+    case ComputeKernel::InklingPostAttnConvNormSplitApplySg32BF16:
+      return {inkling_post_attn_conv_norm_split_apply_sg32_bf16, inkling_post_attn_conv_norm_split_apply_sg32_bf16_size};
+    case ComputeKernel::InklingPostMlpConvResSplitApplySg32BF16:
+      return {inkling_post_mlp_conv_res_split_apply_sg32_bf16, inkling_post_mlp_conv_res_split_apply_sg32_bf16_size};
+    case ComputeKernel::InklingMoeRouterFusedVec4Sg32F32:
+      return {inkling_moe_router_fused_vec4_sg32_f32, inkling_moe_router_fused_vec4_sg32_f32_size};
     case ComputeKernel::InklingNormApplyF32:
       return {inkling_norm_apply_f32, inkling_norm_apply_f32_size};
     case ComputeKernel::DepthAttentionNormBF16:
@@ -3979,6 +3994,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // 64-lane workgroup (qmm_coopmat16_bf16.comp, router vec4 sg32).
     case ComputeKernel::QmmPrefillCoopmat16BF16:
     case ComputeKernel::InklingMoeRouterScoresVec4Sg32F32:
+    case ComputeKernel::InklingMoeRouterFusedVec4Sg32F32:
     case ComputeKernel::InklingMoeRouterScoresBatch4Vec4Sg32F32:
     case ComputeKernel::InklingMoeRouterScoresBatch8Vec4Sg32F32:
       return 64u;
@@ -4260,6 +4276,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::InklingPostMlpConvResSg32BF16:
     case ComputeKernel::InklingPostAttnConvNormSplitSg32BF16:
     case ComputeKernel::InklingPostMlpConvResSplitSg32BF16:
+    case ComputeKernel::InklingPostAttnConvNormSplitApplySg32BF16:
+    case ComputeKernel::InklingPostMlpConvResSplitApplySg32BF16:
     case ComputeKernel::DepthAttentionNormSg32BF16:
     case ComputeKernel::DepthAttentionSg32F32:
     case ComputeKernel::DepthAttentionVec4Sg32F32:
