@@ -4776,6 +4776,22 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           balanced_qkv = group.members.size() == 3 &&
               gemv_balanced_qkv_widths_ok(widths);
           if (!balanced_qkv) {
+            // Width order before pairing: members sharing one x are
+            // hazard-free siblings, so the window can be reordered to
+            // sit like-sized members adjacent. A tape order such as
+            // [2048, 16, 16, 6144] otherwise tests (2048,16) and
+            // (16,6144), refuses both, and leaves the GDN in_proj
+            // window unfused.
+            std::stable_sort(
+                group.members.begin(), group.members.end(),
+                [](const GemvFusionMember& a, const GemvFusionMember& b) {
+                  return a.node.inputs()[1].shape(0) >
+                      b.node.inputs()[1].shape(0);
+                });
+            widths.clear();
+            for (const auto& m : group.members) {
+              widths.push_back(m.node.inputs()[1].shape(0));
+            }
             // Split-pair admission: each consecutive member pair whose
             // widths sit within a 4:1 ratio plans as its own dispatch,
             // so an asymmetric window never folds as one group while
