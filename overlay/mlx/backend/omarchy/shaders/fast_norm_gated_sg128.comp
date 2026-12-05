@@ -80,8 +80,10 @@ uint16_t emit_elem(
 #ifdef GATED_ONLY
   float gate = bf16_load(gate_data.values[params.aux_offset + row * 128u + idx]);
   float sigmoid_value = 1.0 / (1.0 + exp(-gate));
-  precise float silu = gate * sigmoid_value;
-  precise float prod = silu * normed;
+  precise float act = ((params.flags & 1u) != 0u)
+      ? sigmoid_value
+      : (gate * sigmoid_value);
+  precise float prod = act * normed;
   return bf16_store(prod);
 #else
   return bf16_store(normed * scale);
