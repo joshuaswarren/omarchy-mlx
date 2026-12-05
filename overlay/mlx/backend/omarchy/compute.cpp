@@ -579,6 +579,10 @@
 #include "qmm_coopmat_m16_x32_fn_ldspad.h"
 #include "qmm_coopmat_m16_x32_fn_chunk.h"
 #include "qmm_coopmat_m16_x32_fn_chunk_pad.h"
+#include "qmm_coopmat_xbf16_fn.h"
+#include "qmm_coopmat_m16_xbf16_fn.h"
+#include "qmm_coopmat_xbf16_fn_q4g32.h"
+#include "qmm_coopmat_m16_xbf16_fn_q4g32.h"
 #include "qmm_coopmat_x32_fn_rswap.h"
 #include "qmm_coopmat_x32_fn_g2.h"
 #include "qmm_coopmat_x32_fn_g4.h"
@@ -656,6 +660,7 @@
 #include "quantize_f16.h"
 #include "dequant_bf16.h"
 #include "dequant_q4_bf16_v.h"
+#include "dequant_q4_bf16_t.h"
 #include "quantize_bf16.h"
 #include "gather_dequant_f32.h"
 #include "gather_dequant_f16.h"
@@ -907,6 +912,8 @@
 #include "gather_qmm_nvfp4_w2_r2s8_bf16.h"
 #include "gather_qmm_nvfp4_l8s8_bf16.h"
 #include "gather_qmm_nvfp4_l16s8_bf16.h"
+#include "gather_qmm_mxfp4_l8s8_bf16.h"
+#include "gather_qmm_mxfp4_l16s8_bf16.h"
 #include "gather_qmm_nvfp4_group4_l8s8_bf16.h"
 #include "gather_qmm_nvfp4_group4_l16s8_bf16.h"
 #include "qmm_vec_q4_batch2_w2_s8_bf16.h"
@@ -1650,6 +1657,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {dequant_bf16, dequant_bf16_size};
     case ComputeKernel::DequantQ4BF16V:
       return {dequant_q4_bf16_v, dequant_q4_bf16_v_size};
+    case ComputeKernel::DequantQ4BF16T:
+      return {dequant_q4_bf16_t, dequant_q4_bf16_t_size};
     case ComputeKernel::GatherDequantF32:
       return {gather_dequant_f32, gather_dequant_f32_size};
     case ComputeKernel::GatherDequantF16:
@@ -2192,6 +2201,18 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_coopmat_m16_x32_fn_chunk_pad,
           qmm_coopmat_m16_x32_fn_chunk_pad_size};
+    case ComputeKernel::QmmPrefillCoopmatBF16Xbf16FullN:
+      return {qmm_coopmat_xbf16_fn, qmm_coopmat_xbf16_fn_size};
+    case ComputeKernel::QmmPrefillCoopmatM16BF16Xbf16FullN:
+      return {
+          qmm_coopmat_m16_xbf16_fn, qmm_coopmat_m16_xbf16_fn_size};
+    case ComputeKernel::QmmPrefillCoopmatBF16Xbf16FullNQ4G32:
+      return {
+          qmm_coopmat_xbf16_fn_q4g32, qmm_coopmat_xbf16_fn_q4g32_size};
+    case ComputeKernel::QmmPrefillCoopmatM16BF16Xbf16FullNQ4G32:
+      return {
+          qmm_coopmat_m16_xbf16_fn_q4g32,
+          qmm_coopmat_m16_xbf16_fn_q4g32_size};
     case ComputeKernel::QmmPrefillCoopmatBF16X32FullNRasterSwap:
       return {qmm_coopmat_x32_fn_rswap, qmm_coopmat_x32_fn_rswap_size};
     case ComputeKernel::QmmPrefillCoopmatBF16X32FullNRasterG2:
@@ -3379,6 +3400,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gather_qmm_nvfp4_l16s8_bf16,
           gather_qmm_nvfp4_l16s8_bf16_size};
+    case ComputeKernel::GatherQmmMxfp4L8S8BF16:
+      return {
+          gather_qmm_mxfp4_l8s8_bf16,
+          gather_qmm_mxfp4_l8s8_bf16_size};
+    case ComputeKernel::GatherQmmMxfp4L16S8BF16:
+      return {
+          gather_qmm_mxfp4_l16s8_bf16,
+          gather_qmm_mxfp4_l16s8_bf16_size};
     case ComputeKernel::GatherQmmNvfp4Group4L8S8BF16:
       return {
           gather_qmm_nvfp4_group4_l8s8_bf16,
@@ -4234,6 +4263,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmNvfp4W2R2S8BF16:
     case ComputeKernel::GatherQmmNvfp4L8S8BF16:
     case ComputeKernel::GatherQmmNvfp4L16S8BF16:
+    case ComputeKernel::GatherQmmMxfp4L8S8BF16:
+    case ComputeKernel::GatherQmmMxfp4L16S8BF16:
     case ComputeKernel::GatherQmmNvfp4Group4L8S8BF16:
     case ComputeKernel::GatherQmmNvfp4Group4L16S8BF16:
     case ComputeKernel::QmmVecQ4Batch2W2S8BF16:
