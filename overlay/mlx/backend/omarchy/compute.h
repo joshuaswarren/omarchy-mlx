@@ -2211,6 +2211,12 @@ enum class ComputeKernel : uint16_t {
   // devices advertising {BF16, BF16, F32} 8x8x8 cooperative matrix.
   // Appended before Count.
   GatherQmmTileFpCoopmat8BF16,
+  // Inkling-2 prefill attention with in-kernel relative-position bias,
+  // per-row sinks, sliding window and first visible key on the 8x8x8 bf16
+  // cooperative matrix (shaders/inkling_rel_attention_prefill_coopmat8.comp,
+  // four 32-lane subgroups, 8 query rows x 32 keys, 16 KiB shmem). Appended
+  // before Count.
+  InklingRelAttentionPrefillCoopmat8BF16,
   Count,
 };
 
