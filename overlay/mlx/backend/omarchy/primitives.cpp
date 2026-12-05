@@ -16125,19 +16125,62 @@ bool dispatch_rope_pair(
                   encoder.device(),
                   static_cast<size_t>(params.reduce_size),
                   static_cast<size_t>(params.count));
+    // D == 128 rows on G16S (or MLX_OMARCHY_ROPE_NORM_PAIR_SG128=1) run the
+    // zero-barrier 64-thread (2x subgroup-32) butterfly-tree kernel, which is
+    // 0-ULP bit-identical to FastRopeNormBF16W128 and FastRopeNormPairBF16W64
+    // with zero shared memory and zero barriers.
+    const auto& rp_caps = encoder.device().capabilities();
+    const char* sg128_env =
+        omarchy::env_str("MLX_OMARCHY_ROPE_NORM_PAIR_SG128");
+    const bool sg128_want =
+        (sg128_env != nullptr && sg128_env[0] != '\0')
+            ? (std::strcmp(sg128_env, "0") != 0)
+            : omarchy::rope_norm_pair_sg128_default_part(rp_caps.device_name);
+    constexpr VkSubgroupFeatureFlags kSg128PairFeatures =
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+    const bool pair_sg128 = !apple_pair && sg128_want &&
+        params.reduce_size == 128u && params.dims == 64u &&
+        (params.flags & 2u) == 0u && params.shape[0] > 0u &&
+        params.shape[1] > 0u &&
+        (params.lhs_size / params.shape[0]) ==
+            (params.rhs_size / params.shape[1]) &&
+        (rp_caps.subgroup_size == 32u ||
+         rp_caps.subgroup_size_32_wide_admitted ||
+         rp_caps.subgroup_size_32_admitted_max_wg >= 64u) &&
+        (rp_caps.subgroup_operations & kSg128PairFeatures) ==
+            kSg128PairFeatures &&
+        ((params.lhs_offset | params.rhs_offset | params.output_offset |
+          params.aux_size | params.matrix_n | params.matrix_k |
+          params.in_strides[0] | params.in_strides[1] | params.in_strides[2] |
+          params.in_strides[3] | params.out_strides[0] |
+          params.out_strides[1] | params.out_strides[2] |
+          params.out_strides[3]) &
+         1u) == 0u;
     // D <= 128 rows run the 64-thread two-elements-per-thread build (M2D-3)
-    // when the Apple norm path is not selected: the composed chain selects
-    // the shared-tree norm at these widths, so the W64 tree over
+    // when neither the Apple nor Sg128 path is selected: the composed chain
+    // selects the shared-tree norm at these widths, so the W64 tree over
     // ROW_CAP=128 keeps the identical association.
-    const bool pair_w64 =
-        !apple_pair && static_cast<size_t>(params.reduce_size) <= 128u;
+    const bool pair_w64 = !apple_pair && !pair_sg128 &&
+        static_cast<size_t>(params.reduce_size) <= 128u;
+    uint32_t pair_groups =
+        std::min(params.count, omarchy::kMaxComputeGroupCountX);
+    if (pair_sg128) {
+      const uint32_t sg_jobs = params.shape[2] >= 16u
+          ? (params.lhs_size / params.shape[0])
+          : params.count;
+      pair_groups =
+          std::min((sg_jobs + 1u) / 2u, omarchy::kMaxComputeGroupCountX);
+    }
     encoder.dispatch_compute(
-        apple_pair ? ComputeKernel::FastRopeNormPairAppleBF16
+        apple_pair
+            ? ComputeKernel::FastRopeNormPairAppleBF16
+            : (pair_sg128
+                   ? ComputeKernel::FastRopeNormPairSg128BF16
                    : (pair_w64 ? ComputeKernel::FastRopeNormPairBF16W64
-                               : ComputeKernel::FastRopeNormPairBF16),
+                               : ComputeKernel::FastRopeNormPairBF16)),
         bindings,
         params,
-        std::min(params.count, omarchy::kMaxComputeGroupCountX));
+        pair_groups);
     if (kv_window) {
       commit_rope_kv_redirect(k_node);
     }
