@@ -227,3 +227,4 @@ equivalence (≤ 2 bf16 quanta) is.
   outgate-dispatching shape needs a re-run with the split bits before any
   "no win" claim covers that shape
   (`receipts/2026-11-26-dec44-qkv-dispatch-order.md`).
+- `MLX_OMARCHY_ADD_NORM_BF16_VEC4`: `0` disables / `1` enables `FastAddRmsNormBF16Vec4` (fused `uvec4` residual Add + subgroup-reduced bf16 RMSNorm for prefill `rows > 64`, `row_length >= 256`, `row_length % 8 == 0`, 16-byte aligned offsets; default on for Apple M4 Pro G16S).
