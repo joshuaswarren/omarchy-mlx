@@ -2084,6 +2084,7 @@ enum class ComputeKernel : uint16_t {
   // Shared-KV 256-thread (64 Q rows, 24-key tiles) causal flash prefill with
   // register-resident Q/softmax and bf16 P*V (handles aligned and ragged k_len).
   SdpaCausalFlashCoopmatBF16Steel,
+  MoeSoftmaxTopkRenormBF16,
   Count,
 };
 

@@ -1,0 +1,77 @@
+"""Bit-exactness regression test for MoeSoftmaxTopkRenormBF16 eager fusion."""
+import json
+import os
+import subprocess
+import sys
+import unittest
+
+
+class TestMoeRouterFuse(unittest.TestCase):
+    def test_bit_exact_inds_and_scores(self):
+        try:
+            import mlx.core as mx  # noqa: F401
+            import numpy as np  # noqa: F401
+        except ImportError:
+            self.skipTest("mlx unavailable")
+
+        script = r"""
+import json, numpy as np, mlx.core as mx
+
+def router(x, k, renorm):
+    g = mx.softmax(x, axis=-1, precise=True)
+    i = mx.argpartition(g, kth=-k, axis=-1)[..., -k:]
+    s = mx.take_along_axis(g, i, axis=-1)
+    if renorm:
+        s = s / s.sum(axis=-1, keepdims=True)
+    return i, s
+
+mx.random.seed(77)
+out = {}
+for name, sh, k, mode in [
+    ("qwen36_t1_renorm", (1, 1, 256), 8, True),
+    ("qwen36_t64_renorm", (1, 64, 256), 8, True),
+    ("qwen3_e128_k8_noren", (2, 16, 128), 8, False),
+    ("mixtral_e8_k2_ren", (1, 32, 8), 2, True),
+    ("nonpow2_e60_k4_ren", (1, 16, 60), 4, True),
+    ("k16_e256_ren", (1, 8, 256), 16, True),
+    ("ties_e256_k8_ren", (1, 4, 256), 8, "ties"),
+]:
+    if mode == "ties":
+        x = mx.array(np.round(np.random.default_rng(7).standard_normal(sh) * 2.0) / 2.0).astype(mx.bfloat16)
+        renorm = True
+    else:
+        x = mx.random.normal(sh).astype(mx.bfloat16)
+        renorm = mode
+    mx.eval(x)
+    inds, scores = router(x, k, renorm)
+    mx.eval(inds, scores)
+    out[name + "_inds"] = np.array(inds).tobytes().hex()
+    out[name + "_scores"] = np.array(scores.view(mx.uint16)).tobytes().hex()
+print(json.dumps(out))
+"""
+        env_off = os.environ.copy()
+        env_off["MLX_OMARCHY_MOE_ROUTER_FUSE"] = "0"
+        env_on = os.environ.copy()
+        env_on["MLX_OMARCHY_MOE_ROUTER_FUSE"] = "1"
+        r_off = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env_off,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        r_on = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env_on,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        d_off = json.loads(r_off.stdout)
+        d_on = json.loads(r_on.stdout)
+        for k in d_off:
+            self.assertEqual(d_off[k], d_on[k], f"0-ULP mismatch on {k}")
+
+
+if __name__ == "__main__":
+    unittest.main()

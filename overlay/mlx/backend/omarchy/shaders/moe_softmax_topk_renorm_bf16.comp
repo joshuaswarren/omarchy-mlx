@@ -1,0 +1,184 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused MoE softmax + top-K selection + optional top-K renormalization:
+//   logits: (N, E) bf16, row-contiguous, 1 <= E <= 256, 1 <= K <= 16, K < E
+//   inds:   (N, K) uint32, row-contiguous
+//   scores: (N, K) bf16, row-contiguous
+//
+// Replaces the 5-dispatch router chain:
+//   gates  = softmax(logits, axis=-1, precise=True)
+//   inds   = argpartition(gates, kth=-K, axis=-1)[..., -K:]
+//   scores = take_along_axis(gates, inds, axis=-1)
+//   if (flags & 1) scores = scores / sum(scores, axis=-1, keepdims=True)
+//
+// One 256-thread (8 x subgroup-32) workgroup per token row.
+// Softmax reduction uses an exact binary tree matching softmax_suffix.comp
+// (0-ULP parity on finite inputs) and multiplies by (1.0 / row_sum) before
+// bf16 rounding. Top-K selection uses unsigned key packing
+// ((bf16_bits << 16) | (0xffff - tid)) with ping-ponged s_sg_key[2][8]
+// (1 barrier per top-K round) and writes outputs in ascending value order
+// (ties broken deterministically by lowest expert index).
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer LogitBuf {
+  uint16_t values[];
+} logit_data;
+layout(set = 0, binding = 1, std430) writeonly buffer IndsBuf {
+  uint values[];
+} inds_data;
+layout(set = 0, binding = 2, std430) writeonly buffer ScoreBuf {
+  uint16_t values[];
+} score_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N (rows)
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // logits uint16 offset
+  uint rhs_offset;   // inds uint32 offset
+  uint output_offset;// scores uint16 offset
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;     // N
+  uint matrix_n;     // E (1..256)
+  uint matrix_k;     // K (1..16)
+  uint flags;        // bit 0: renormalize top-K scores by their sum
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+const uint NSG = 8u;
+
+shared float s_max[NSG];
+shared float s_sum[NSG];
+shared uint s_sg_key[2][NSG];
+shared uint s_top_idx[16];
+shared float s_top_val[16];
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+uint bf16_round_bits(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return (bits >> 16u) | 0x0040u;
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return (bits + rb) >> 16u;
+}
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  if (row >= params.matrix_m) {
+    return;
+  }
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = tid >> 5u;
+  uint lane = tid & 31u;
+  uint E = params.matrix_n;
+  uint K = params.matrix_k;
+
+  bool active_lane = tid < E;
+  float x = active_lane
+      ? bf16_load(logit_data.values[params.lhs_offset + row * E + tid])
+      : uintBitsToFloat(0xff800000u);
+
+  // Step 1: exact fp32 softmax matching softmax_suffix.comp.
+  float sg_max = subgroupMax(x);
+  if (lane == 0u) {
+    s_max[sg] = sg_max;
+  }
+  barrier();
+  float row_max = max(
+      max(max(s_max[0], s_max[4]), max(s_max[2], s_max[6])),
+      max(max(s_max[1], s_max[5]), max(s_max[3], s_max[7])));
+
+  float ex = active_lane ? exp(x - row_max) : 0.0;
+  // Exact 32-lane binary tree reduction matching strides 16, 8, 4, 2, 1.
+  float s_acc = ex;
+  s_acc += subgroupShuffleXor(s_acc, 16u);
+  s_acc += subgroupShuffleXor(s_acc, 8u);
+  s_acc += subgroupShuffleXor(s_acc, 4u);
+  s_acc += subgroupShuffleXor(s_acc, 2u);
+  s_acc += subgroupShuffleXor(s_acc, 1u);
+  if (lane == 0u) {
+    s_sum[sg] = s_acc;
+  }
+  barrier();
+  // Exact 8-subgroup binary tree matching strides 128, 64, 32.
+  float row_sum =
+      ((s_sum[0] + s_sum[4]) + (s_sum[2] + s_sum[6])) +
+      ((s_sum[1] + s_sum[5]) + (s_sum[3] + s_sum[7]));
+  float normalizer = 1.0 / row_sum;
+
+  // Round softmax probability to bf16 to match unfused Softmax -> GatherAxis.
+  uint p_bits = active_lane ? bf16_round_bits(ex * normalizer) : 0u;
+  // Softmax probabilities are non-negative; pack ((p_bits << 16) | (tid + 1))
+  // so larger probability wins and equal probabilities pick larger expert index
+  // first (placed at slot K-1-r -> ascending (prob, idx) order matching ArgSort).
+  // Adding 1 keeps active zero-probability lanes strictly above the 0u sentinel.
+  uint my_key = active_lane ? ((p_bits << 16u) | (tid + 1u)) : 0u;
+  bool taken = !active_lane;
+
+  // Step 2: K-round subgroupMax top-K selection (K <= 16), 1 barrier/round
+  // via ping-ponged s_sg_key[2][8].
+  for (uint r = 0u; r < K; ++r) {
+    uint buf = r & 1u;
+    uint cand = taken ? 0u : my_key;
+    uint sk = subgroupMax(cand);
+    if (lane == 0u) {
+      s_sg_key[buf][sg] = sk;
+    }
+    barrier();
+    uint best = max(
+        max(max(s_sg_key[buf][0], s_sg_key[buf][4]),
+            max(s_sg_key[buf][2], s_sg_key[buf][6])),
+        max(max(s_sg_key[buf][1], s_sg_key[buf][5]),
+            max(s_sg_key[buf][3], s_sg_key[buf][7])));
+    uint best_tid = (best & 0xffffu) - 1u;
+    if (tid == best_tid) {
+      taken = true;
+    }
+    if (tid == 0u) {
+      uint dst = K - 1u - r;
+      s_top_idx[dst] = best_tid;
+      s_top_val[dst] = uintBitsToFloat((best >> 16u) << 16u);
+    }
+  }
+  barrier();
+
+  // Step 3: write inds and (optionally renormalized) scores.
+  if (tid < K) {
+    uint idx_val = s_top_idx[tid];
+    float sc = s_top_val[tid];
+    if ((params.flags & 1u) != 0u) {
+      float ssum = 0.0;
+      for (uint i = 0u; i < K; ++i) {
+        ssum += s_top_val[i];
+      }
+      float ssum_bf16 = uintBitsToFloat(bf16_round_bits(ssum) << 16u);
+      sc = sc / ssum_bf16;
+    }
+    inds_data.values[params.rhs_offset + row * K + tid] = idx_val;
+    score_data.values[params.output_offset + row * K + tid] = uint16_t(bf16_round_bits(sc));
+  }
+}
