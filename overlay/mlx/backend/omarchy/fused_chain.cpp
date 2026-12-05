@@ -952,10 +952,14 @@ struct GdnInProjBaFold {
 };
 
 // Fused MoE weighted expert combination:
-//   out = Reduce(Sum, Multiply(experts, Broadcast([ExpandDims|Reshape](scores))), axis=-2)
-//   [optional: + addend]
-// Replaces 2-3 dispatches (Multiply + ReduceSum [+ Add]) with one uvec4
-// MoeWeightedSumBF16 dispatch (0-ULP bit-exact).
+// Fused MoE weighted sum (bf16 experts x bf16 or f32 scores -> bf16):
+//   bf16 scores:
+//     out = Reduce(Sum, Multiply(experts, Broadcast([ExpandDims|Reshape](scores))), axis=-2)
+//     [optional: -> Squeeze] [optional: + addend]
+//   f32 scores:
+//     out = AsType(bf16, Reduce(Sum, Multiply(AsType(f32, experts), Broadcast([ExpandDims|Reshape](scores_f32))), axis=-2))
+//     [optional: -> Squeeze] [optional: + addend]
+// Replaces 2-5 dispatches with one uvec4 MoeWeightedSumBF16 dispatch (0-ULP bit-exact).
 struct MoeWeightedSumFold {
   struct ReplayStep {
     array node;
@@ -970,6 +974,7 @@ struct MoeWeightedSumFold {
   uint32_t n_rows{0};
   uint32_t k_experts{0};
   uint32_t d_dim{0};
+  bool scores_f32{false};
   std::vector<ReplayStep> replay;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
@@ -2237,6 +2242,7 @@ struct MoeWeightedSumTmpl {
   uint32_t n_rows{0};
   uint32_t k_experts{0};
   uint32_t d_dim{0};
+  bool scores_f32{false};
   std::vector<uint32_t> replay_indices;
 };
 
@@ -3018,6 +3024,7 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
         f.n_rows,
         f.k_experts,
         f.d_dim,
+        f.scores_f32,
         std::move(replay_indices)});
   }
 
@@ -3769,6 +3776,9 @@ bool instantiate_fold_plan(
     replay.reserve(mt.replay_indices.size());
     for (uint32_t ri : mt.replay_indices) {
       const array& step_node = tape[ri];
+      if (!rope_norm_fold_node_private(step_node, 1)) {
+        return false;
+      }
       replay.push_back(MoeWeightedSumFold::ReplayStep{
           step_node, step_node.primitive_ptr(), step_node.inputs()});
       state.moe_wsum_skip_roles.put_if_absent(step_node.id(), fi);
@@ -3787,6 +3797,7 @@ bool instantiate_fold_plan(
         mt.n_rows,
         mt.k_experts,
         mt.d_dim,
+        mt.scores_f32,
         std::move(replay),
         MoeWeightedSumFold::State::pending});
   }
@@ -7604,11 +7615,13 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         return it == single_consumer.end() ? nullptr : it->second;
       };
       for (const auto& red : tape) {
-        if (!is_op(&red, typeid(Reduce)) || red.dtype() != bfloat16 ||
+        if (!is_op(&red, typeid(Reduce)) ||
+            (red.dtype() != bfloat16 && red.dtype() != float32) ||
             claimed.count(red.id()) || red.ndim() < 2 ||
             red.inputs().size() != 1) {
           continue;
         }
+        const bool is_f32_acc = (red.dtype() == float32);
         const auto& red_prim = static_cast<const Reduce&>(red.primitive());
         const auto& [reduce_type, axes] = red_prim.state();
         if (reduce_type != Reduce::Sum) {
@@ -7619,7 +7632,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         }
         const array* mul = lookup(red.inputs()[0]);
         if (mul == nullptr || !is_op(mul, typeid(Multiply)) ||
-            claimed.count(mul->id()) || mul->dtype() != bfloat16 ||
+            claimed.count(mul->id()) || mul->dtype() != red.dtype() ||
             mul->ndim() != red.ndim() || mul->inputs().size() != 2 ||
             use_count(*mul) != 1 || !rope_norm_fold_node_private(*mul, 1)) {
           continue;
@@ -7641,6 +7654,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             !dev->capabilities().shader_int16) {
           continue;
         }
+        const Dtype score_dt = is_f32_acc ? float32 : bfloat16;
         // Identify (experts, scores) among mul's two inputs.
         auto match_scores = [&](const array& inp,
                                 const array*& out_scores,
@@ -7651,7 +7665,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             return false;
           }
           const array& bsrc = bcast->inputs()[0];
-          if (bsrc.dtype() != bfloat16 || bsrc.ndim() != mul->ndim() ||
+          if (bsrc.dtype() != score_dt || bsrc.ndim() != mul->ndim() ||
               bsrc.shape(-1) != 1 || bsrc.shape(-2) != k_exp ||
               bsrc.size() != n_rows * k_exp) {
             return false;
@@ -7661,7 +7675,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           if (mid != nullptr &&
               (is_op(mid, typeid(ExpandDims)) || is_op(mid, typeid(Reshape))) &&
               mid->inputs().size() == 1 &&
-              mid->inputs()[0].dtype() == bfloat16 &&
+              mid->inputs()[0].dtype() == score_dt &&
               mid->inputs()[0].size() == n_rows * k_exp) {
             out_scores = &mid->inputs()[0];
             out_parent_id = mid->id();
@@ -7672,26 +7686,73 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           return true;
         };
         const array* scores = nullptr;
-        const array* experts = nullptr;
+        const array* experts_in = nullptr;
         std::uintptr_t scores_parent_id = 0;
         if (match_scores(mul->inputs()[1], scores, scores_parent_id)) {
-          experts = &mul->inputs()[0];
+          experts_in = &mul->inputs()[0];
         } else if (match_scores(mul->inputs()[0], scores, scores_parent_id)) {
-          experts = &mul->inputs()[1];
+          experts_in = &mul->inputs()[1];
         } else {
           continue;
+        }
+        const array* experts = experts_in;
+        const array* cast_exp = nullptr;
+        if (is_f32_acc) {
+          // F32 accumulation path requires experts to come from AsType(bf16 -> f32).
+          cast_exp = lookup(*experts_in);
+          if (cast_exp == nullptr || !is_op(cast_exp, typeid(AsType)) ||
+              claimed.count(cast_exp->id()) || cast_exp->inputs().size() != 1 ||
+              use_count(*cast_exp) != 1 ||
+              !rope_norm_fold_node_private(*cast_exp, 1)) {
+            continue;
+          }
+          experts = &cast_exp->inputs()[0];
         }
         if (experts->dtype() != bfloat16 || experts->shape() != mul->shape()) {
           continue;
         }
-        // Check optional trailing [Squeeze ->] Add(..., addend).
-        const array* out_node = &red;
-        std::optional<array> addend;
         std::vector<MoeWeightedSumFold::ReplayStep> replay;
+        if (cast_exp != nullptr) {
+          replay.push_back(MoeWeightedSumFold::ReplayStep{
+              *cast_exp, cast_exp->primitive_ptr(), cast_exp->inputs()});
+        }
         replay.push_back(MoeWeightedSumFold::ReplayStep{
             *mul, mul->primitive_ptr(), mul->inputs()});
-        if (use_count(red) == 1 && rope_norm_fold_node_private(red, 1)) {
-          const array* c1 = get_single_consumer(red);
+        const array* bf16_sum_node = &red;
+        if (is_f32_acc) {
+          // F32 Reduce must feed [optional Squeeze ->] AsType(f32 -> bf16).
+          if (use_count(red) != 1 || !rope_norm_fold_node_private(red, 1)) {
+            continue;
+          }
+          const array* c0 = get_single_consumer(red);
+          const array* pre_sqz = nullptr;
+          const array* cast_cand = c0;
+          if (c0 != nullptr && is_op(c0, typeid(Squeeze)) &&
+              !claimed.count(c0->id()) && use_count(*c0) == 1 &&
+              rope_norm_fold_node_private(*c0, 1)) {
+            pre_sqz = c0;
+            cast_cand = get_single_consumer(*c0);
+          }
+          if (cast_cand == nullptr || !is_op(cast_cand, typeid(AsType)) ||
+              claimed.count(cast_cand->id()) ||
+              cast_cand->dtype() != bfloat16 ||
+              cast_cand->size() != red.size()) {
+            continue;
+          }
+          replay.push_back(MoeWeightedSumFold::ReplayStep{
+              red, red.primitive_ptr(), red.inputs()});
+          if (pre_sqz != nullptr) {
+            replay.push_back(MoeWeightedSumFold::ReplayStep{
+                *pre_sqz, pre_sqz->primitive_ptr(), pre_sqz->inputs()});
+          }
+          bf16_sum_node = cast_cand;
+        }
+        // Check optional trailing [Squeeze ->] Add(..., addend).
+        const array* out_node = bf16_sum_node;
+        std::optional<array> addend;
+        if (use_count(*bf16_sum_node) == 1 &&
+            rope_norm_fold_node_private(*bf16_sum_node, 1)) {
+          const array* c1 = get_single_consumer(*bf16_sum_node);
           const array* sqz = nullptr;
           const array* add_cand = c1;
           if (c1 != nullptr && is_op(c1, typeid(Squeeze)) &&
@@ -7700,7 +7761,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             sqz = c1;
             add_cand = get_single_consumer(*c1);
           }
-          const array* tail = sqz != nullptr ? sqz : &red;
+          const array* tail = sqz != nullptr ? sqz : bf16_sum_node;
           if (add_cand != nullptr && is_op(add_cand, typeid(Add)) &&
               !claimed.count(add_cand->id()) && add_cand->dtype() == bfloat16 &&
               add_cand->size() == red.size() && add_cand->inputs().size() == 2) {
@@ -7714,7 +7775,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
                 other->shape() == add_cand->shape() &&
                 other->id() != tail->id()) {
               replay.push_back(MoeWeightedSumFold::ReplayStep{
-                  red, red.primitive_ptr(), red.inputs()});
+                  *bf16_sum_node,
+                  bf16_sum_node->primitive_ptr(),
+                  bf16_sum_node->inputs()});
               if (sqz != nullptr) {
                 replay.push_back(MoeWeightedSumFold::ReplayStep{
                     *sqz, sqz->primitive_ptr(), sqz->inputs()});
@@ -7740,6 +7803,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             static_cast<uint32_t>(n_rows),
             static_cast<uint32_t>(k_exp),
             static_cast<uint32_t>(d_dim),
+            is_f32_acc,
             std::move(replay),
             MoeWeightedSumFold::State::pending});
       }
@@ -9757,10 +9821,12 @@ bool dispatch_moe_weighted_sum_fold(
     const Stream& stream) {
   const array& experts = fold.experts;
   const array& scores = fold.scores;
+  const uint32_t score_align = fold.scores_f32 ? 4u : 2u;
   if (experts.data_shared_ptr() == nullptr ||
       scores.data_shared_ptr() == nullptr ||
       !experts.flags().row_contiguous || !scores.flags().row_contiguous ||
-      (experts.offset() % 16u) != 0u || (scores.offset() % 2u) != 0u) {
+      (experts.offset() % 16u) != 0u ||
+      (scores.offset() % score_align) != 0u) {
     return false;
   }
   const bool has_add = fold.addend.has_value();
@@ -9799,7 +9865,7 @@ bool dispatch_moe_weighted_sum_fold(
   params.matrix_m = fold.n_rows;
   params.matrix_n = static_cast<uint32_t>(d8);
   params.matrix_k = fold.k_experts;
-  params.flags = has_add ? 1u : 0u;
+  params.flags = (has_add ? 1u : 0u) | (fold.scores_f32 ? 2u : 0u);
   std::array<ComputeBinding, 4> bindings{
       binding(experts),
       binding(scores),
