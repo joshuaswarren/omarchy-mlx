@@ -532,6 +532,8 @@
 #include "gated_delta_prefill_bf16.h"
 #include "gated_delta_prefill_coopmat_bf16.h"
 #include "gated_delta_prefill_coopmat_batch_bf16.h"
+#include "gated_delta_prefill_coopmat_split_prep_bf16.h"
+#include "gated_delta_prefill_coopmat_split_walk_bf16.h"
 #include "gated_delta_prefill_kktqkt.h"
 #include "gated_delta_prefill_coopmat_hoist_bf16.h"
 #include "gated_delta_prefill_recur32_bf16.h"
@@ -2304,6 +2306,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gated_delta_prefill_coopmat_batch_bf16,
           gated_delta_prefill_coopmat_batch_bf16_size};
+    case ComputeKernel::GatedDeltaPrefillCoopmatSplitPrepBF16:
+      return {
+          gated_delta_prefill_coopmat_split_prep_bf16,
+          gated_delta_prefill_coopmat_split_prep_bf16_size};
+    case ComputeKernel::GatedDeltaPrefillCoopmatSplitWalkBF16:
+      return {
+          gated_delta_prefill_coopmat_split_walk_bf16,
+          gated_delta_prefill_coopmat_split_walk_bf16_size};
     case ComputeKernel::GatedDeltaPrefillKktqkt:
       return {
           gated_delta_prefill_kktqkt,

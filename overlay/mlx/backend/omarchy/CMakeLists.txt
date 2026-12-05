@@ -734,6 +734,15 @@ omarchy_shader(gated_delta_prefill_coopmat_bf16 shaders/gated_delta_prefill_coop
 omarchy_shader(
     gated_delta_prefill_coopmat_batch_bf16
     shaders/gated_delta_prefill_coopmat_batch.comp)
+# Two-dispatch split of the batch coopmat prefill kernel (default ON;
+# kill switch MLX_OMARCHY_GDN_SPLIT=0). Pass A parallel state-independent
+# precompute + pass B serial recurrence; bit-identical to the batch kernel.
+omarchy_shader(
+    gated_delta_prefill_coopmat_split_prep_bf16
+    shaders/gated_delta_prefill_coopmat_split.comp -DSPLIT_PREP=1)
+omarchy_shader(
+    gated_delta_prefill_coopmat_split_walk_bf16
+    shaders/gated_delta_prefill_coopmat_split.comp)
 # GDN prefill kkt/qkt hoist (default ON for T >= 512; kill switch
 # MLX_OMARCHY_GDN_HOIST=0). Pass A parallel precompute + pass B recurrence;
 # see receipts/2026-10-05-gdn-prefill.

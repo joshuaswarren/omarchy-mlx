@@ -15,7 +15,9 @@
 #include <vector>
 
 #include "mlx/backend/gpu/device_info.h"
+#include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/encoder.h"
+#include "mlx/backend/omarchy/trace.h"
 #include "mlx/fast.h"
 #include "mlx/ops.h"
 #include "mlx/stream.h"
@@ -545,6 +547,72 @@ TEST_CASE("GDN recur8 disabled falls back to recur32 unchanged") {
       CAPTURE(T);
       CAPTURE(rep);
       check_case(T, rep, stream);
+    }
+  }
+}
+
+TEST_CASE("GDN coopmat split pair is bit-identical to the batch kernel") {
+  if (!compute_available()) return;
+  Stream stream = gpu_stream();
+  const int64_t batch_kernel = static_cast<int64_t>(
+      omarchy::ComputeKernel::GatedDeltaPrefillCoopmatBatchBF16);
+  const int64_t walk_kernel = static_cast<int64_t>(
+      omarchy::ComputeKernel::GatedDeltaPrefillCoopmatSplitWalkBF16);
+  for (int rep : {1, 2}) {
+    const int Hv = kHk * rep;
+    // T >= 64 takes the coopmat batch route; T < 512 stays under the
+    // kkt/qkt hoist boundary so the split pair is the only difference.
+    for (int T : {96, 100, 352}) {
+      CAPTURE(T);
+      CAPTURE(rep);
+      const size_t token_heads = static_cast<size_t>(T) * Hv;
+      const size_t activation_size = token_heads * kD;
+      auto q_data = values(activation_size, 0x10203040u + T + rep, 0.25f);
+      auto k_data = values(activation_size, 0x50607080u + T + rep, 0.25f);
+      auto v_data = values(activation_size, 0x90a0b0c0u + T + rep, 0.25f);
+      auto g_data = values(token_heads, 0xd0e0f000u + T + rep, 0.07f);
+      auto beta_data = values(token_heads, 0x12345678u + T + rep, 0.2f);
+      for (float& gate : g_data) gate = 0.92f + std::abs(gate);
+      for (float& rate : beta_data) rate = 0.3f + rate;
+      round_bf16(q_data);
+      round_bf16(k_data);
+      round_bf16(v_data);
+      round_bf16(beta_data);
+      auto h0_data = values(
+          static_cast<size_t>(Hv) * kD * kD, 0xbeef1234u + T + rep, 0.1f);
+
+      array q = astype(array(q_data.begin(), Shape{1, T, Hv, kD}, float32), bfloat16, stream);
+      array k = astype(array(k_data.begin(), Shape{1, T, Hv, kD}, float32), bfloat16, stream);
+      array v = astype(array(v_data.begin(), Shape{1, T, Hv, kD}, float32), bfloat16, stream);
+      array g = array(g_data.begin(), Shape{1, T, Hv}, float32);
+      array beta = astype(array(beta_data.begin(), Shape{1, T, Hv}, float32), bfloat16, stream);
+      array h0 = array(h0_data.begin(), Shape{1, Hv, kD, kD}, float32);
+      q.eval(); k.eval(); v.eval(); g.eval(); beta.eval(); h0.eval();
+      omarchy::get_command_encoder(stream).synchronize("gdn_split_inputs");
+
+      setenv("MLX_OMARCHY_GDN_SPLIT", "0", 1);
+      auto want = fast::gated_delta_update(
+          q, k, v, g, beta, h0, std::nullopt, stream);
+      const std::vector<float> want_y = materialize_f32(want[0], stream);
+      const std::vector<float> want_state = materialize_f32(want[1], stream);
+      const int64_t want_kernel =
+          omarchy::trace::counters().last_dispatched_kernel.load();
+      CHECK_EQ(want_kernel, batch_kernel);
+
+      setenv("MLX_OMARCHY_GDN_SPLIT", "1", 1);
+      auto got = fast::gated_delta_update(
+          q, k, v, g, beta, h0, std::nullopt, stream);
+      const std::vector<float> got_y = materialize_f32(got[0], stream);
+      const std::vector<float> got_state = materialize_f32(got[1], stream);
+      const int64_t got_kernel =
+          omarchy::trace::counters().last_dispatched_kernel.load();
+      unsetenv("MLX_OMARCHY_GDN_SPLIT");
+      CHECK_EQ(got_kernel, walk_kernel);
+
+      CHECK_MESSAGE(want_y == got_y, "y not bit-identical T=", T, " rep=", rep);
+      CHECK_MESSAGE(
+          want_state == got_state,
+          "state not bit-identical T=", T, " rep=", rep);
     }
   }
 }
