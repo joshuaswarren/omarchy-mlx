@@ -2114,6 +2114,12 @@ enum class ComputeKernel : uint16_t {
   // Bit-identical to ArgSortMergeU32/I32; appended before Count.
   ArgSortRadixU32,
   ArgSortRadixI32,
+  // Direct-bound 8x8x8 BF16 cooperative-matrix tiled sorted-expert FP prefill
+  // kernel (shaders/gather_qmm_tile_fp_coopmat8_bf16.comp): 32x64x32 tile
+  // covering nvfp4 (with optional out_global_scale), mxfp4, and mxfp8 for
+  // devices advertising {BF16, BF16, F32} 8x8x8 cooperative matrix.
+  // Appended before Count.
+  GatherQmmTileFpCoopmat8BF16,
   Count,
 };
 
