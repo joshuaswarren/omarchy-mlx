@@ -1231,9 +1231,19 @@ TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 referenc
       CHECK(e_fast.max <= 3.0 * rounding + 1e-5);
     }
     if (online_ms_ready) {
-      CHECK_EQ(fast_disp, 1u);
-      CHECK_EQ(fast_kid, static_cast<int64_t>(
-          omarchy::ComputeKernel::SdpaDecodeOnlineMaskSinksSg32BF16Hd128));
+      // Route table (q_len==1): k_len<=256 -> Wave 9H single-dispatch Ms
+      // kernel; k_len>=512 -> Wave 5D/6C split-Ms (P1+P2), which replaced
+      // the serial online kernel. The composed online MaskSinks kernel is
+      // the fallback when both Ms routes decline.
+      if (c.keys <= 256) {
+        CHECK_EQ(fast_disp, 1u);
+        CHECK_EQ(fast_kid, static_cast<int64_t>(
+            omarchy::ComputeKernel::SdpaDecodeSingleMsBF16Hd128));
+      } else {
+        CHECK_EQ(fast_disp, 2u);
+        CHECK_EQ(fast_kid, static_cast<int64_t>(
+            omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128));
+      }
     }
   }
 }
@@ -3092,9 +3102,17 @@ TEST_CASE("sdpa decode online q8 mask sinks matches float64 reference") {
       CHECK(e_fast.max <= 3.0 * rounding + 1e-5);
     }
     if (q8_ready && c.group_size == 64) {
-      CHECK_EQ(fast_disp, 1u);
-      CHECK_EQ(fast_kid, static_cast<int64_t>(
-          omarchy::ComputeKernel::SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128));
+      // At short k_len the fused online q8 kernel wins; past the Ms window
+      // decode splits into the Wave 5D/6C Ms path (P1+P2).
+      if (c.keys <= 256) {
+        CHECK_EQ(fast_disp, 1u);
+        CHECK_EQ(fast_kid, static_cast<int64_t>(
+            omarchy::ComputeKernel::SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128));
+      } else {
+        CHECK_EQ(fast_disp, 2u);
+        CHECK_EQ(fast_kid, static_cast<int64_t>(
+            omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128));
+      }
     }
     if (c.group_size == 32) {
       // gs32 is not routed to the fused kernel: its receipt arm diverged
