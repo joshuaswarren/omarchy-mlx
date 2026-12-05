@@ -2095,6 +2095,12 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count.
   FastRopeNormPairSg128BF16,
   MoeWeightedSumBF16,
+  // Shared-KV 256-thread (64 Q rows, 16-key tiles) causal flash prefill for
+  // head_dim == 256 (shaders/sdpa_prefill_flash_steel_hd256.comp): streams Q
+  // from L1, stages 16-key K and V tiles into separate 8,192 B s_k/s_v buffers
+  // (16,384 B total, 2 barriers/tile) with register-resident online softmax and
+  // bf16 P*V. Appended before Count.
+  SdpaCausalFlashCoopmatBF16SteelHd256,
   Count,
 };
 

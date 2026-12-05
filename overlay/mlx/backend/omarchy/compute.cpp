@@ -1098,6 +1098,7 @@
 #include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs_tail.h"
 #include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_rs_tail.h"
 #include "sdpa_prefill_flash_causal_coopmat_bf16_steel.h"
+#include "sdpa_prefill_flash_causal_coopmat_bf16_steel_hd256.h"
 #include "sdpa_prefill_flash_causal_coopmat16_bf16.h"
 #include "sdpa_prefill_flash_causal_coopmat16_nax_bf16.h"
 #include "sdpa_prefill_flash_causal_coopmat16_nax_hd256_bf16.h"
@@ -2785,6 +2786,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           sdpa_prefill_flash_causal_coopmat_bf16_steel,
           sdpa_prefill_flash_causal_coopmat_bf16_steel_size};
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16SteelHd256:
+      return {
+          sdpa_prefill_flash_causal_coopmat_bf16_steel_hd256,
+          sdpa_prefill_flash_causal_coopmat_bf16_steel_hd256_size};
     case ComputeKernel::QmmPrefillIntelBF16:
       return {qmm_intel_bf16, qmm_intel_bf16_size};
     case ComputeKernel::MatmulBF16CoopmatXe16:
@@ -2889,6 +2894,7 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8RsTail:
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2RsTail:
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Steel:
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16SteelHd256:
     case ComputeKernel::QmmPrefillIntelBF16:
     case ComputeKernel::MatmulBF16CoopmatXe16:
     case ComputeKernel::QmmPrefillCoopmat16XeBF16:
