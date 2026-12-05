@@ -1020,6 +1020,16 @@ struct GegluFold {
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
 
+// Unit-offset RMSNorm weight fold (`rms_norm(x, 1.0 + w)`):
+// Skips private `Add(base_w, 1.0)` nodes feeding eligible bf16 RMSNorm /
+// AddNormPair / RopeNormFold / RopePair sites and folds `+ 1.0` (bf16-rounded)
+// into the norm weight load (0-ULP bit-exact).
+struct UnitWeightFold {
+  array add_node;
+  array base_w;
+  std::shared_ptr<Primitive> prim;
+  std::vector<array> inputs;
+  enum class State : uint8_t { pending, done, replayed } state{State::pending};
 // Fused MoE GatherQMM(gate) + GatherQMM(up) + SwiGLU:
 //   gate = GatherQMM(x, gate_w, gate_s, gate_b, lhs, rhs, bits=4, gs=64, T)
 //   up   = GatherQMM(x, up_w,   up_s,   up_b,   lhs, rhs, bits=4, gs=64, T)
@@ -1098,6 +1108,8 @@ struct EagerFusionState {
   TapeIndex<size_t> geglu_skip_roles;
   TapeIndex<size_t> geglu_roles;
   std::vector<GegluFold> geglu_folds;
+  TapeIndex<size_t> unit_weight_skip_roles;
+  std::vector<UnitWeightFold> unit_weight_folds;
   TapeIndex<size_t> gather_swiglu_skip_roles;
   TapeIndex<size_t> gather_swiglu_roles;
   std::vector<GatherQmmSwigluFold> gather_swiglu_folds;
@@ -1124,6 +1136,7 @@ struct EagerFusionState {
     moe_router_roles.prepare(tape_size);
     geglu_skip_roles.prepare(tape_size);
     geglu_roles.prepare(tape_size);
+    unit_weight_skip_roles.prepare(tape_size);
     gather_swiglu_skip_roles.prepare(tape_size);
     gather_swiglu_roles.prepare(tape_size);
     norm_norm_roles.prepare(tape_size);
@@ -1147,6 +1160,7 @@ struct EagerFusionState {
     moe_wsum_folds.clear();
     moe_router_folds.clear();
     geglu_folds.clear();
+    unit_weight_folds.clear();
     gather_swiglu_folds.clear();
     sdpa_transpose_folds.clear();
     sdpa_transpose_plans.clear();
@@ -1711,6 +1725,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_MOE_ROUTER_FUSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_QMM_GEGLU_FUSION"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GEGLU_FUSION"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_RMSNORM_UNIT_WEIGHT"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_SWIGLU"));
 }
 
@@ -2117,6 +2132,11 @@ struct GegluTmpl {
   std::vector<uint32_t> replay_indices;
 };
 
+struct UnitWeightTmpl {
+  uint32_t add_idx{0};
+  NodeRef base_w;
+};
+
 struct GatherQmmSwigluTmpl {
   uint32_t out_idx{0};
   NodeRef x;
@@ -2152,6 +2172,7 @@ struct FoldPlanTemplate {
   std::vector<MoeWeightedSumTmpl> moe_wsum_folds;
   std::vector<MoeRouterTmpl> moe_router_folds;
   std::vector<GegluTmpl> geglu_folds;
+  std::vector<UnitWeightTmpl> unit_weight_folds;
   std::vector<GatherQmmSwigluTmpl> gather_swiglu_folds;
 };
 
@@ -2916,6 +2937,18 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
         std::move(replay_indices)});
   }
 
+  // 14. Unit-offset RMSNorm weight folds.
+  tmpl.unit_weight_folds.reserve(state.unit_weight_folds.size());
+  for (const auto& f : state.unit_weight_folds) {
+    auto add_idx = find_tape_pos(f.add_node.id(), id_map);
+    if (!add_idx) {
+      return std::nullopt;
+    }
+    auto base_ref = find_node_ref(f.base_w, *add_idx, tape, id_map);
+    if (!base_ref) {
+      return std::nullopt;
+    }
+    tmpl.unit_weight_folds.push_back(UnitWeightTmpl{*add_idx, *base_ref});
   // 13. GatherQMM SwiGLU folds.
   tmpl.gather_swiglu_folds.reserve(state.gather_swiglu_folds.size());
   for (const auto& f : state.gather_swiglu_folds) {
@@ -3549,6 +3582,48 @@ bool instantiate_fold_plan(
         GegluFold::State::pending});
   }
 
+  // 14. Unit-offset RMSNorm weight folds.
+  auto is_instantiated_unit_scalar = [](const array& a) -> bool {
+    const array* src = &a;
+    while (src->has_primitive() &&
+           typeid(src->primitive()) == typeid(Broadcast) &&
+           src->inputs().size() == 1) {
+      src = &src->inputs()[0];
+    }
+    if (src->data_size() != 1 || src->has_primitive() ||
+        src->data_shared_ptr() == nullptr) {
+      return false;
+    }
+    if (src->dtype() == bfloat16) {
+      return src->data<uint16_t>()[0] == 0x3F80u;
+    }
+    if (src->dtype() == float32) {
+      return src->data<float>()[0] == 1.0f;
+    }
+    return false;
+  };
+  state.unit_weight_folds.reserve(tmpl.unit_weight_folds.size());
+  for (size_t fi = 0; fi < tmpl.unit_weight_folds.size(); ++fi) {
+    const auto& ut = tmpl.unit_weight_folds[fi];
+    const array& add_node = tape[ut.add_idx];
+    const array& base_w = ut.base_w.resolve(tape);
+    if (!rope_norm_fold_node_private(add_node, 1) ||
+        add_node.inputs().size() != 2) {
+      return false;
+    }
+    const array& other = (add_node.inputs()[0].id() == base_w.id())
+        ? add_node.inputs()[1]
+        : add_node.inputs()[0];
+    if (!is_instantiated_unit_scalar(other)) {
+      return false;
+    }
+    state.unit_weight_skip_roles.put_if_absent(add_node.id(), fi);
+    state.unit_weight_folds.push_back(UnitWeightFold{
+        add_node,
+        base_w,
+        add_node.primitive_ptr(),
+        add_node.inputs(),
+        UnitWeightFold::State::pending});
   // 13. GatherQMM SwiGLU folds.
   state.gather_swiglu_folds.reserve(tmpl.gather_swiglu_folds.size());
   for (size_t fi = 0; fi < tmpl.gather_swiglu_folds.size(); ++fi) {
@@ -7261,6 +7336,109 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
     }
   }
+  // Unit-offset RMSNorm weight fold (`rms_norm(x, 1.0 + w)`):
+  // Skips private 1D bf16 `Add(w, 1.0)` nodes whose sole consumer is a bf16
+  // fast::RMSNorm served by standalone RMSNorm::eval_gpu, AddNormPair,
+  // RopeNormFold, or RopePair. Default ON;
+  // MLX_OMARCHY_RMSNORM_UNIT_WEIGHT=0 disables.
+  {
+    const char* uw_env = omarchy::env_str("MLX_OMARCHY_RMSNORM_UNIT_WEIGHT");
+    const bool uw_enabled =
+        (uw_env == nullptr || uw_env[0] == '\0' ||
+         std::strcmp(uw_env, "0") != 0);
+    if (uw_enabled) {
+      auto use_count = [&](const array& value) {
+        auto* it = uses.find(value.id());
+        return it == nullptr ? size_t{0} : *it;
+      };
+      auto read_bf16_scalar_one = [&](const array& ref) -> bool {
+        const array* src = &ref;
+        if (const array* n = lookup(ref);
+            n != nullptr && is_op(n, typeid(Broadcast)) &&
+            n->inputs().size() == 1) {
+          src = &n->inputs()[0];
+        }
+        if (src->size() != 1 || src->has_primitive() ||
+            src->data_shared_ptr() == nullptr) {
+          return false;
+        }
+        if (src->dtype() == bfloat16) {
+          return src->data<uint16_t>()[0] == 0x3F80u;
+        }
+        if (src->dtype() == float32) {
+          return src->data<float>()[0] == 1.0f;
+        }
+        return false;
+      };
+      // Build single-consumer map lazily only when a qualifying Add is seen.
+      std::unordered_map<std::uintptr_t, const array*> single_consumer;
+      bool built_consumers = false;
+      auto get_single_consumer = [&](const array& value) -> const array* {
+        if (!built_consumers) {
+          built_consumers = true;
+          single_consumer.reserve(tape.size());
+          for (const auto& tnode : tape) {
+            for (const auto& in : tnode.inputs()) {
+              auto it = single_consumer.find(in.id());
+              if (it == single_consumer.end()) {
+                single_consumer.emplace(in.id(), &tnode);
+              } else {
+                it->second = nullptr;
+              }
+            }
+          }
+        }
+        auto it = single_consumer.find(value.id());
+        return it == single_consumer.end() ? nullptr : it->second;
+      };
+      for (const auto& add_node : tape) {
+        if (!is_op(&add_node, typeid(Add)) || claimed.count(add_node.id()) ||
+            add_node.dtype() != bfloat16 || add_node.ndim() != 1 ||
+            add_node.inputs().size() != 2 || use_count(add_node) != 1 ||
+            !rope_norm_fold_node_private(add_node, 1)) {
+          continue;
+        }
+        const array* base_w = nullptr;
+        if (read_bf16_scalar_one(add_node.inputs()[0])) {
+          base_w = &add_node.inputs()[1];
+        } else if (read_bf16_scalar_one(add_node.inputs()[1])) {
+          base_w = &add_node.inputs()[0];
+        } else {
+          continue;
+        }
+        if (base_w->dtype() != bfloat16 || base_w->shape() != add_node.shape() ||
+            base_w->id() == add_node.id()) {
+          continue;
+        }
+        const array* cons = get_single_consumer(add_node);
+        if (cons == nullptr || !is_op(cons, typeid(fast::RMSNorm)) ||
+            cons->dtype() != bfloat16 || cons->inputs().size() != 2 ||
+            cons->inputs()[1].id() != add_node.id() ||
+            cons->inputs()[0].dtype() != bfloat16 ||
+            cons->primitive().stream() != add_node.primitive().stream()) {
+          continue;
+        }
+        // Only engage when the consuming RMSNorm is served by a route that
+        // implements unit-offset weights: standalone RMSNorm::eval_gpu,
+        // AddNormPair, or RopeNormFold / RopePair.
+        const bool norm_supported = !claimed.count(cons->id()) ||
+            state->add_norm_roles.find(cons->id()) != nullptr ||
+            state->rope_norm_skip_roles.find(cons->id()) != nullptr;
+        if (!norm_supported) {
+          continue;
+        }
+        const size_t fi = state->unit_weight_folds.size();
+        state->unit_weight_skip_roles.put_if_absent(add_node.id(), fi);
+        claimed.put_if_absent(add_node.id(), 1);
+        state->unit_weight_folds.push_back(UnitWeightFold{
+            add_node,
+            *base_w,
+            add_node.primitive_ptr(),
+            add_node.inputs(),
+            UnitWeightFold::State::pending});
+      }
+    }
+  }
   if (use_cache) {
     if (auto tmpl = extract_fold_plan_template(*state, tape, key_id_map)) {
       fold_plan_cache_insert(plan_key, std::move(*tmpl));
@@ -8069,7 +8247,8 @@ bool dispatch_rope_norm_fold(
     const Stream& stream) {
   const auto& rp = static_cast<const fast::RoPE&>(rope_node.primitive());
   const array& x = fold.x;
-  const array& w = fold.w;
+  auto uw_fold = peek_unit_weight(fold.w);
+  const array& w = uw_fold ? *uw_fold : fold.w;
   const array& off = rope_node.inputs()[1];
   const auto& view = fold.view;
   // Lazy view descs carry contiguous strides; the real strides only appear
@@ -8179,7 +8358,10 @@ bool dispatch_rope_norm_fold(
       std::get<4>(st),
       off,
       stream);
-  std::vector<array> inputs{*src, off, w};
+  // When uw_fold is active, pass fold.w (the skipped Add handle) so
+  // RoPE::eval_gpu peeks and commits the unit-weight fold: it extracts
+  // base_w (w), binds base_w to the shader, and sets flags |= 16u.
+  std::vector<array> inputs{*src, off, uw_fold ? fold.w : w};
   std::vector<array> outputs{rope_node};
   // The eval loop pins the tape rope's inputs (the skipped view and
   // offset); the fused dispatch actually reads x's buffer and the
@@ -8805,6 +8987,11 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.replay.clear();
     return false;
   }
+  if (auto skip = eager_state->unit_weight_skip_roles.find(node.id());
+      skip != nullptr) {
+    return eager_state->unit_weight_folds[*skip].state !=
+        UnitWeightFold::State::replayed;
+  }
   if (auto skip = eager_state->sdpa_transpose_skip_roles.find(node.id());
       skip != eager_state->sdpa_transpose_skip_roles.end()) {
     return eager_state->sdpa_transpose_folds[skip->second].fired;
@@ -9260,6 +9447,61 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     chain_it->second.evaluate_tail(stream);
     eager_state->chains.erase(chain_it);
   }
+  return true;
+}
+
+std::optional<array> peek_unit_weight(const array& weight) {
+  if (!eager_state) {
+    return std::nullopt;
+  }
+  auto* fi = eager_state->unit_weight_skip_roles.find(weight.id());
+  if (fi == nullptr) {
+    return std::nullopt;
+  }
+  auto& fold = eager_state->unit_weight_folds[*fi];
+  if (fold.state == UnitWeightFold::State::replayed) {
+    return std::nullopt;
+  }
+  if (fold.base_w.data_shared_ptr() == nullptr) {
+    return std::nullopt;
+  }
+  return fold.base_w;
+}
+
+bool commit_unit_weight(const array& weight) {
+  if (!eager_state) {
+    return false;
+  }
+  auto* fi = eager_state->unit_weight_skip_roles.find(weight.id());
+  if (fi == nullptr) {
+    return false;
+  }
+  auto& fold = eager_state->unit_weight_folds[*fi];
+  fold.state = UnitWeightFold::State::done;
+  fold.inputs.clear();
+  return true;
+}
+
+bool replay_unit_weight(const array& weight, const Stream& stream) {
+  if (!eager_state) {
+    return false;
+  }
+  auto* fi = eager_state->unit_weight_skip_roles.find(weight.id());
+  if (fi == nullptr) {
+    return false;
+  }
+  auto& fold = eager_state->unit_weight_folds[*fi];
+  if (fold.state != UnitWeightFold::State::pending) {
+    return false;
+  }
+  fold.state = UnitWeightFold::State::replayed;
+  auto& encoder = get_command_encoder(stream);
+  for (const auto& in : fold.inputs) {
+    encoder.add_temporary(in);
+  }
+  std::vector<array> outs{fold.add_node};
+  fold.prim->eval_gpu(fold.inputs, outs);
+  fold.inputs.clear();
   return true;
 }
 } // namespace mlx::core::omarchy
