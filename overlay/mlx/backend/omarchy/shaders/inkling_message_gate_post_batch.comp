@@ -6,8 +6,13 @@
 //
 // Streams forget_gate_proj (wf) and message_gate_proj (wm) ONCE across all N
 // tokens (2x-8x less weight DRAM traffic vs grid = (ceil(D / 8), N, 1)),
-// keeping the exact ascending r = lane, lane + 32, ... FMA order and
-// subgroupAdd reduction -> 0-ULP bit-identical to InklingMessageGatePostSg32F32.
+// matching the per-token kernel's accumulation exactly:
+//   - R == 64: lane k covers adjacent pair (2k, 2k+1) as
+//     fma(sx*wx, sy*wy) — 0-ULP identical to
+//     InklingMessageGatePostR64Vec2Sg32F32, which serves the N == 1 calls.
+//   - R != 64: ascending r = lane, lane + 32, ... FMA order +
+//     subgroupAdd — 0-ULP bit-identical to InklingMessageGatePostSg32F32,
+//     which serves the N == 1 calls for non-64 R.
 
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
@@ -85,48 +90,107 @@ void main() {
   float df6 = 0.0, dm6 = 0.0;
   float df7 = 0.0, dm7 = 0.0;
 
-  for (uint r = lane; r < R; r += 32u) {
-    float wf_v = wf_data.values[wf_base + r];
-    float wm_v = wm_data.values[wm_base + r];
-
-    float sv0 = s_states[r];
-    df0 = fma(sv0, wf_v, df0);
-    dm0 = fma(sv0, wm_v, dm0);
-
+  if (R == 64u) {
+    // Pairwise-adjacent accumulation (lane covers elements 2*lane, 2*lane+1,
+    // x-term fma'd into the rounded y-product) — bit-identical to the
+    // R64Vec2Sg32 kernel that serves every N == 1 call at R == 64.
+    uint p = 2u * lane;
+    float wf_x = wf_data.values[wf_base + p];
+    float wf_y = wf_data.values[wf_base + p + 1u];
+    float wm_x = wm_data.values[wm_base + p];
+    float wm_y = wm_data.values[wm_base + p + 1u];
+    {
+      float sx = s_states[p];
+      float sy = s_states[p + 1u];
+      df0 = fma(sx, wf_x, sy * wf_y);
+      dm0 = fma(sx, wm_x, sy * wm_y);
+    }
     if (N >= 2u) {
-      float sv1 = s_states[R + r];
-      df1 = fma(sv1, wf_v, df1);
-      dm1 = fma(sv1, wm_v, dm1);
+      float sx = s_states[R + p];
+      float sy = s_states[R + p + 1u];
+      df1 = fma(sx, wf_x, sy * wf_y);
+      dm1 = fma(sx, wm_x, sy * wm_y);
     }
     if (N >= 3u) {
-      float sv2 = s_states[2u * R + r];
-      df2 = fma(sv2, wf_v, df2);
-      dm2 = fma(sv2, wm_v, dm2);
+      float sx = s_states[2u * R + p];
+      float sy = s_states[2u * R + p + 1u];
+      df2 = fma(sx, wf_x, sy * wf_y);
+      dm2 = fma(sx, wm_x, sy * wm_y);
     }
     if (N >= 4u) {
-      float sv3 = s_states[3u * R + r];
-      df3 = fma(sv3, wf_v, df3);
-      dm3 = fma(sv3, wm_v, dm3);
+      float sx = s_states[3u * R + p];
+      float sy = s_states[3u * R + p + 1u];
+      df3 = fma(sx, wf_x, sy * wf_y);
+      dm3 = fma(sx, wm_x, sy * wm_y);
     }
     if (N >= 5u) {
-      float sv4 = s_states[4u * R + r];
-      df4 = fma(sv4, wf_v, df4);
-      dm4 = fma(sv4, wm_v, dm4);
+      float sx = s_states[4u * R + p];
+      float sy = s_states[4u * R + p + 1u];
+      df4 = fma(sx, wf_x, sy * wf_y);
+      dm4 = fma(sx, wm_x, sy * wm_y);
     }
     if (N >= 6u) {
-      float sv5 = s_states[5u * R + r];
-      df5 = fma(sv5, wf_v, df5);
-      dm5 = fma(sv5, wm_v, dm5);
+      float sx = s_states[5u * R + p];
+      float sy = s_states[5u * R + p + 1u];
+      df5 = fma(sx, wf_x, sy * wf_y);
+      dm5 = fma(sx, wm_x, sy * wm_y);
     }
     if (N >= 7u) {
-      float sv6 = s_states[6u * R + r];
-      df6 = fma(sv6, wf_v, df6);
-      dm6 = fma(sv6, wm_v, dm6);
+      float sx = s_states[6u * R + p];
+      float sy = s_states[6u * R + p + 1u];
+      df6 = fma(sx, wf_x, sy * wf_y);
+      dm6 = fma(sx, wm_x, sy * wm_y);
     }
     if (N >= 8u) {
-      float sv7 = s_states[7u * R + r];
-      df7 = fma(sv7, wf_v, df7);
-      dm7 = fma(sv7, wm_v, dm7);
+      float sx = s_states[7u * R + p];
+      float sy = s_states[7u * R + p + 1u];
+      df7 = fma(sx, wf_x, sy * wf_y);
+      dm7 = fma(sx, wm_x, sy * wm_y);
+    }
+  } else {
+    for (uint r = lane; r < R; r += 32u) {
+      float wf_v = wf_data.values[wf_base + r];
+      float wm_v = wm_data.values[wm_base + r];
+
+      float sv0 = s_states[r];
+      df0 = fma(sv0, wf_v, df0);
+      dm0 = fma(sv0, wm_v, dm0);
+
+      if (N >= 2u) {
+        float sv1 = s_states[R + r];
+        df1 = fma(sv1, wf_v, df1);
+        dm1 = fma(sv1, wm_v, dm1);
+      }
+      if (N >= 3u) {
+        float sv2 = s_states[2u * R + r];
+        df2 = fma(sv2, wf_v, df2);
+        dm2 = fma(sv2, wm_v, dm2);
+      }
+      if (N >= 4u) {
+        float sv3 = s_states[3u * R + r];
+        df3 = fma(sv3, wf_v, df3);
+        dm3 = fma(sv3, wm_v, dm3);
+      }
+      if (N >= 5u) {
+        float sv4 = s_states[4u * R + r];
+        df4 = fma(sv4, wf_v, df4);
+        dm4 = fma(sv4, wm_v, dm4);
+      }
+      if (N >= 6u) {
+        float sv5 = s_states[5u * R + r];
+        df5 = fma(sv5, wf_v, df5);
+        dm5 = fma(sv5, wm_v, dm5);
+      }
+      if (N >= 7u) {
+        float sv6 = s_states[6u * R + r];
+        df6 = fma(sv6, wf_v, df6);
+        dm6 = fma(sv6, wm_v, dm6);
+      }
+      if (N >= 8u) {
+        float sv7 = s_states[7u * R + r];
+        df7 = fma(sv7, wf_v, df7);
+        dm7 = fma(sv7, wm_v, dm7);
+      }
     }
   }
 

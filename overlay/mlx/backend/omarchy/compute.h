@@ -2089,6 +2089,11 @@ enum class ComputeKernel : uint16_t {
   // and outer strides are 16-byte aligned. Bit-identical; appended before Count.
   CopyGeneralU128,
   SliceUpdatePairU128,
+  // Zero-barrier 64-thread (2x subgroup-32) paired bf16 RMSNorm + full-width
+  // half-split RoPE for head_dim == 128, with exact subgroupShuffleXor
+  // 128-element tree reduction (0-ULP bit-identical to FastRopeNormBF16W128).
+  // Appended before Count.
+  FastRopeNormPairSg128BF16,
   // Fused vectorized uvec4 residual Add + subgroup-reduced bf16 RMSNorm for
   // prefill shapes (shaders/fast_add_rms_norm_bf16_vec4.comp, 256 threads,
   // single-pass register cache up to row_length == 8192).
