@@ -2224,6 +2224,12 @@ enum class ComputeKernel : uint16_t {
   // reads raw bf16 out + f32 ssq partials, writes normed bf16 in place.
   // Appended before Count.
   GatedDeltaNormApplyBF16Sg32,
+  // Three-channel (q/k/v message gates sharing hidden_states) decode
+  // batch twins of InklingMessageGatePreDownVec4Sg32BF16 and
+  // InklingMessageGatePostR64Vec2Sg32F32: grid.y = channel, one
+  // dispatch per op kind per gate triple. Appended before Count.
+  InklingMessageGatePreDownX3Sg32BF16,
+  InklingMessageGatePostX3Sg32F32,
   Count,
 };
 

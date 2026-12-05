@@ -21,6 +21,8 @@
 
 #include "mlx/backend/common/slicing.h"
 #include "mlx/backend/gpu/copy.h"
+#include "mlx/backend/cpu/eval.h"
+#include "mlx/backend/gpu/eval.h"
 #include "mlx/fast.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/backend/omarchy/allocator.h"
@@ -759,6 +761,16 @@ struct NormNormPair {
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
 
+// A planned MessageGate channel batch: the three pre/post pairs of one
+// gate triple, pending until the first pre's eval fires both x3
+// dispatches, then done; failed un-plans and every node takes the
+// ordinary path.
+struct InklingMgBatchFold {
+  InklingMgBatchPlan plan;
+  enum class State : uint8_t { pending, dispatching, done, failed } state{
+      State::pending};
+};
+
 // The RMSNorm -> RoPE fold never gives the norm (or the view between it
 // and the rope) a buffer, so eval leaves those nodes evaluated without
 // data. That is only safe when nothing outside this eval can read them:
@@ -1185,6 +1197,8 @@ struct EagerFusionState {
   std::vector<SdpaOutgateFold> sdpa_outgate_folds;
   std::unordered_map<std::uintptr_t, size_t> sdpa_outgate_plans;
   std::unordered_map<std::uintptr_t, size_t> sdpa_outgate_skip_roles;
+  std::vector<InklingMgBatchFold> inkling_mg_batch_folds;
+  std::unordered_map<std::uintptr_t, size_t> inkling_mg_batch_roles;
   std::vector<SdpaOnlineRopePlan> sdpa_online_rope_plans;
   std::unordered_map<std::uintptr_t, size_t> sdpa_online_rope_skip_roles;
   std::unordered_map<std::uintptr_t, size_t> sdpa_online_rope_su_roles;
@@ -1330,6 +1344,8 @@ struct EagerFusionState {
     sdpa_outgate_folds.clear();
     sdpa_outgate_plans.clear();
     sdpa_outgate_skip_roles.clear();
+    inkling_mg_batch_folds.clear();
+    inkling_mg_batch_roles.clear();
     sdpa_online_rope_plans.clear();
     sdpa_online_rope_skip_roles.clear();
     sdpa_online_rope_su_roles.clear();
@@ -2215,6 +2231,11 @@ struct SdpaOutgateTmpl {
   std::vector<uint32_t> skip_indices;
 };
 
+struct InklingMgBatchTmpl {
+  std::array<uint32_t, 3> pre_idx;
+  std::array<uint32_t, 3> post_idx;
+};
+
 struct SdpaOnlineRopeTmpl {
   uint32_t q_rope_idx{0};
   uint32_t k_rope_idx{0};
@@ -2416,6 +2437,7 @@ struct FoldPlanTemplate {
   std::vector<SliceUpdatePairTmpl> slice_update_pairs;
   std::vector<SdpaTransposeTmpl> sdpa_transpose_folds;
   std::vector<SdpaOutgateTmpl> sdpa_outgate_folds;
+  std::vector<InklingMgBatchTmpl> inkling_mg_batch_folds;
   std::vector<SdpaOnlineRopeTmpl> sdpa_online_rope_plans;
   std::vector<RopePairTmpl> rope_pairs;
   std::vector<AddNormPairTmpl> add_norm_pairs;
@@ -2827,6 +2849,20 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
       return std::nullopt;
     }
     tmpl.sdpa_outgate_folds[fi].gate_src = *g_ref;
+  }
+
+  tmpl.inkling_mg_batch_folds.resize(state.inkling_mg_batch_folds.size());
+  for (size_t fi = 0; fi < state.inkling_mg_batch_folds.size(); ++fi) {
+    const auto& f = state.inkling_mg_batch_folds[fi];
+    for (int ch = 0; ch < 3; ++ch) {
+      auto p_idx = find_tape_pos(f.plan.pre[ch].id(), id_map);
+      auto o_idx = find_tape_pos(f.plan.post[ch].id(), id_map);
+      if (!p_idx || !o_idx) {
+        return std::nullopt;
+      }
+      tmpl.inkling_mg_batch_folds[fi].pre_idx[ch] = *p_idx;
+      tmpl.inkling_mg_batch_folds[fi].post_idx[ch] = *o_idx;
+    }
   }
 
   // 7. Add -> RMSNorm pairs.
@@ -3677,6 +3713,39 @@ bool instantiate_fold_plan(
     }
   }
 
+  for (const auto& ft : tmpl.inkling_mg_batch_folds) {
+    const size_t fi = state.inkling_mg_batch_folds.size();
+    InklingMgBatchPlan mg_plan{
+        {tape[ft.pre_idx[0]], tape[ft.pre_idx[1]], tape[ft.pre_idx[2]]},
+        {tape[ft.post_idx[0]],
+         tape[ft.post_idx[1]],
+         tape[ft.post_idx[2]]}};
+    for (int ch = 0; ch < 3; ++ch) {
+      const array& pre = tape[ft.pre_idx[ch]];
+      const array& post = tape[ft.post_idx[ch]];
+      mg_plan.pre_in[ch] = {
+          pre.inputs()[0], pre.inputs()[1], pre.inputs()[2]};
+      mg_plan.post_in[ch] = {
+          post.inputs()[0],
+          post.inputs()[1],
+          post.inputs()[2],
+          post.inputs()[3],
+          post.inputs()[4]};
+      mg_plan.pre_prim[ch] = pre.primitive_ptr();
+      mg_plan.post_prim[ch] = post.primitive_ptr();
+    }
+    mg_plan.eps =
+        static_cast<const fast::InklingMessageGatePreDown&>(
+            tape[ft.pre_idx[0]].primitive())
+            .eps();
+    state.inkling_mg_batch_folds.push_back(InklingMgBatchFold{
+        std::move(mg_plan), InklingMgBatchFold::State::pending});
+    for (int ch = 0; ch < 3; ++ch) {
+      state.inkling_mg_batch_roles.emplace(tape[ft.pre_idx[ch]].id(), fi);
+      state.inkling_mg_batch_roles.emplace(tape[ft.post_idx[ch]].id(), fi);
+    }
+  }
+
   // 6. SDPA out-transpose folds.
   state.sdpa_transpose_folds.reserve(tmpl.sdpa_transpose_folds.size());
   for (size_t fi = 0; fi < tmpl.sdpa_transpose_folds.size(); ++fi) {
@@ -4365,7 +4434,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           is_op(&node, typeid(Reduce)) ||
           is_op(&node, typeid(Softmax)) ||
           is_op(&node, typeid(Tanh)) ||
-          is_op(&node, typeid(fast::InklingSwigluInterleaved))) {
+          is_op(&node, typeid(fast::InklingSwigluInterleaved)) ||
+          is_op(&node, typeid(fast::InklingMessageGatePreDown))) {
         anchor = true;
         break;
       }
@@ -6657,6 +6727,156 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       state->sdpa_outgate_skip_roles.emplace(tail.id(), index);
       claimed.put_if_absent(tail.id(), 1);
+    }
+  }
+  // MessageGate channel batch (q/k/v gates): three sibling
+  // InklingMessageGatePreDown -> InklingMessageGatePost pairs sharing
+  // one hidden_states row collapse into PreDownX3 + PostX3 fired at the
+  // first pair's pre eval. The tape interleaves the six nodes
+  // (pre,post,pre,post,pre,post), so every sibling is a skip role whose
+  // buffer the fold dispatch writes ahead of its own eval.
+  {
+    auto mg_use_count = [&](const array& value) {
+      auto* it = uses.find(value.id());
+      return it == nullptr ? size_t{0} : *it;
+    };
+    // eval_impl pops from the back of tape, so any member can reach
+    // eval first: every one carries the role and the first dispatch
+    // writes all six buffers.
+    std::unordered_map<std::uintptr_t, size_t> mg_tape_pos;
+    mg_tape_pos.reserve(tape.size());
+    std::unordered_map<std::uintptr_t, const array*> mg_post_by_states;
+    mg_post_by_states.reserve(tape.size());
+    for (size_t ti = 0; ti < tape.size(); ++ti) {
+      mg_tape_pos.emplace(tape[ti].id(), ti);
+      // eval builds the tape breadth-first from the outputs, so the
+      // posts precede the pres regardless of creation order; index the
+      // post by the pre-states it consumes instead of scanning a window.
+      if (is_op(&tape[ti], typeid(fast::InklingMessageGatePost)) &&
+          tape[ti].inputs().size() == 5) {
+        mg_post_by_states.emplace(tape[ti].inputs()[0].id(), &tape[ti]);
+      }
+    }
+    for (size_t pi = 0; pi < tape.size(); ++pi) {
+      const array& pre0 = tape[pi];
+      if (!is_op(&pre0, typeid(fast::InklingMessageGatePreDown)) ||
+          pre0.inputs().size() != 3 || claimed.count(pre0.id()) ||
+          pre0.dtype() != bfloat16) {
+        continue;
+      }
+      const Device* mg_dev = stream_device(pre0);
+      if (mg_dev == nullptr ||
+          !inkling_mg_batch_enabled(mg_dev->capabilities())) {
+        continue;
+      }
+      const array& h0 = pre0.inputs()[0];
+      const int mg_D = h0.shape(-1);
+      // One token row per gate regardless of leading dims: the decode
+      // tape emits {1,1,D} rows while the MTP tape emits {1,15,D} and
+      // correctly falls through to the solo kernels.
+      if (h0.dtype() != float32 || mg_D <= 0 || (mg_D & 3) != 0 ||
+          mg_D > 3072 || h0.size() != static_cast<size_t>(mg_D) ||
+          h0.shape() != pre0.inputs()[1].shape() ||
+          pre0.inputs()[1].dtype() != float32 ||
+          pre0.inputs()[2].dtype() != bfloat16 ||
+          pre0.inputs()[2].ndim() != 2 ||
+          pre0.inputs()[2].shape(0) != 64 ||
+          pre0.inputs()[2].shape(1) != 2 * mg_D ||
+          pre0.size() != 64) {
+        continue;
+      }
+      const float mg_eps =
+          static_cast<const fast::InklingMessageGatePreDown&>(
+              pre0.primitive())
+              .eps();
+      std::array<const array*, 3> pres{&pre0, nullptr, nullptr};
+      std::array<const array*, 3> posts{nullptr, nullptr, nullptr};
+      int nch = 1;
+      for (size_t pj = 0; pj < tape.size() && nch < 3; ++pj) {
+        if (pj == pi) {
+          continue;
+        }
+        const array& cand = tape[pj];
+        // The q/k/v gates carry distinct hidden rows (q_states/k_states/
+        // v_states), so siblings match on the structural contract alone:
+        // same states shape, f32 h/msg of matching shape, same
+        // down-weight shape, same eps.
+        if (is_op(&cand, typeid(fast::InklingMessageGatePreDown)) &&
+            cand.inputs().size() == 3 && !claimed.count(cand.id()) &&
+            cand.dtype() == bfloat16 && cand.shape() == pre0.shape() &&
+            cand.inputs()[0].dtype() == float32 &&
+            cand.inputs()[0].shape() == h0.shape() &&
+            cand.inputs()[1].dtype() == float32 &&
+            cand.inputs()[1].shape() == cand.inputs()[0].shape() &&
+            cand.inputs()[2].dtype() == bfloat16 &&
+            cand.inputs()[2].shape() == pre0.inputs()[2].shape() &&
+            static_cast<const fast::InklingMessageGatePreDown&>(
+                cand.primitive())
+                    .eps() == mg_eps) {
+          pres[nch++] = &cand;
+        }
+      }
+      if (nch != 3) {
+        continue;
+      }
+      bool mg_ok = true;
+      for (int ch = 0; ch < 3 && mg_ok; ++ch) {
+        auto pre_pos = mg_tape_pos.find(pres[ch]->id());
+        if (pre_pos == mg_tape_pos.end() ||
+            mg_use_count(*pres[ch]) != 1) {
+          mg_ok = false;
+          break;
+        }
+        auto post_it = mg_post_by_states.find(pres[ch]->id());
+        const array* post =
+            post_it == mg_post_by_states.end() ? nullptr : post_it->second;
+        if (post == nullptr || claimed.count(post->id()) ||
+            post->dtype() != float32 ||
+            post->size() != static_cast<size_t>(mg_D) ||
+            post->inputs()[1].dtype() != float32 ||
+            post->inputs()[1].ndim() != 2 ||
+            post->inputs()[1].shape(0) != mg_D ||
+            post->inputs()[1].shape(1) != 64 ||
+            post->inputs()[2].dtype() != float32 ||
+            post->inputs()[2].shape() != post->inputs()[1].shape() ||
+            post->inputs()[3].id() != pres[ch]->inputs()[0].id() ||
+            post->inputs()[4].id() != pres[ch]->inputs()[1].id() ||
+            post->primitive().stream() != pre0.primitive().stream()) {
+          mg_ok = false;
+          break;
+        }
+        posts[ch] = post;
+      }
+      if (!mg_ok) {
+        continue;
+      }
+      InklingMgBatchPlan mg_plan{
+          {*pres[0], *pres[1], *pres[2]},
+          {*posts[0], *posts[1], *posts[2]}};
+      for (int ch = 0; ch < 3; ++ch) {
+        mg_plan.pre_in[ch] = {
+            pres[ch]->inputs()[0],
+            pres[ch]->inputs()[1],
+            pres[ch]->inputs()[2]};
+        mg_plan.post_in[ch] = {
+            posts[ch]->inputs()[0],
+            posts[ch]->inputs()[1],
+            posts[ch]->inputs()[2],
+            posts[ch]->inputs()[3],
+            posts[ch]->inputs()[4]};
+        mg_plan.pre_prim[ch] = pres[ch]->primitive_ptr();
+        mg_plan.post_prim[ch] = posts[ch]->primitive_ptr();
+      }
+      mg_plan.eps = mg_eps;
+      const size_t mg_idx = state->inkling_mg_batch_folds.size();
+      state->inkling_mg_batch_folds.push_back(InklingMgBatchFold{
+          std::move(mg_plan), InklingMgBatchFold::State::pending});
+      for (int ch = 0; ch < 3; ++ch) {
+        state->inkling_mg_batch_roles.emplace(pres[ch]->id(), mg_idx);
+        claimed.put_if_absent(pres[ch]->id(), 1);
+        state->inkling_mg_batch_roles.emplace(posts[ch]->id(), mg_idx);
+        claimed.put_if_absent(posts[ch]->id(), 1);
+      }
     }
   }
   // Decode-rows SDPA out-transpose fold: a materializing Reshape whose
@@ -10147,6 +10367,14 @@ bool sdpa_outgate_enabled(const CapabilityReport& caps) {
   return sdpa_outgate_default(caps.device_name);
 }
 
+bool inkling_mg_batch_enabled(const CapabilityReport& caps) {
+  const char* v = omarchy::env_str("MLX_OMARCHY_INKLING_MG_BATCH");
+  if (v != nullptr && *v != '\0') {
+    return !(v[0] == '0' && v[1] == '\0');
+  }
+  return true;
+}
+
 bool sdpa_transpose_enabled(const CapabilityReport& caps) {
   const char* v = omarchy::env_str("MLX_OMARCHY_SDPA_TRANSPOSE");
   if (v != nullptr && *v != '\0') {
@@ -11070,6 +11298,350 @@ bool dispatch_grouped_rms_norm_fold(
   return true;
 }
 
+// Fires the planned MessageGate channel batch at the first pair's pre
+// eval: settles sibling message views / weights (later tape slots),
+// allocates the five sibling buffers, then records PreDownX3 followed
+// by PostX3 so the post reads settled pre outputs in the same batch.
+// Returns false on any contract miss; the trigger node and every
+// skipped sibling then take the ordinary path.
+bool dispatch_inkling_mg_batch(
+    array& node,
+    InklingMgBatchFold& fold,
+    const Stream& stream) {
+  auto& encoder = get_command_encoder(stream);
+  const auto& caps = encoder.device().capabilities();
+  const auto& hw = encoder.device().hardware_capabilities();
+  if (!inkling_mg_batch_enabled(caps) ||
+      encoder.device().compute().binding_limit() < 18 ||
+      (hw.subgroup_size != 32u &&
+       hw.subgroup_size_32_admitted_max_wg < 256u) ||
+      (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) ==
+          0u ||
+      hw.max_compute_work_group_invocations < 256u ||
+      hw.max_compute_work_group_size[0] < 256u) {
+    return false;
+  }
+  const float eps = fold.plan.eps;
+  if (node.data_shared_ptr() != nullptr) {
+    return false;
+  }
+  // The sibling buffers must be unwritten: a nested settle that already
+  // ran any of them means their consumers read solo-dispatch data.
+  for (int ch = 0; ch < 3; ++ch) {
+    if (fold.plan.pre[ch].data_shared_ptr() != nullptr ||
+        fold.plan.post[ch].data_shared_ptr() != nullptr) {
+      return false;
+    }
+  }
+  // bfs_max_width tape segments can leave producers for later
+  // channels unscheduled when the first member evals; settle the
+  // missing ancestors directly in dependency order, mirroring the
+  // rope-pair ritual.
+  auto& es = *eager_state;
+  auto in_idx = [](const auto& m, std::uintptr_t id) -> bool {
+    return m.find(id) != nullptr;
+  };
+  auto in_map = [](const auto& m, std::uintptr_t id) -> bool {
+    return m.find(id) != m.end();
+  };
+  // Skip-claimed nodes are dead: the owning fold folds their work into
+  // its own dispatch and never writes their buffer. They are descended
+  // but never evaled, because the member above them can fire its fold
+  // during this settle and that dispatch binds the skip node inputs
+  // (weights, indices) as its own arguments.
+  auto skip_claimed = [&](std::uintptr_t id) -> bool {
+    return in_idx(es.res_norm_skip_roles, id) ||
+        in_idx(es.rope_norm_skip_roles, id) ||
+        in_idx(es.prologue_skip_roles, id) ||
+        in_idx(es.prologue_norm_skip_roles, id) ||
+        in_idx(es.gdn_ba_skip_roles, id) ||
+        in_idx(es.moe_wsum_skip_roles, id) ||
+        in_idx(es.moe_router_skip_roles, id) ||
+        in_idx(es.geglu_skip_roles, id) ||
+        in_idx(es.unit_weight_skip_roles, id) ||
+        in_idx(es.gather_swiglu_skip_roles, id) ||
+        in_idx(es.gather_fp_swiglu_skip_roles, id) ||
+        in_map(es.sdpa_transpose_skip_roles, id) ||
+        in_map(es.sdpa_outgate_skip_roles, id) ||
+        in_map(es.sdpa_online_rope_skip_roles, id) ||
+        in_map(es.sdpa_online_rope_su_roles, id);
+  };
+  // A node in any claim map belongs to a pending fold plan; detaching
+  // it would strip a member of the primitive or inputs that plan
+  // replays or binds.
+  auto member_claimed = [&](std::uintptr_t id) -> bool {
+    return es.roles.count(id) != 0 || in_idx(es.gemv_roles, id) ||
+        in_idx(es.dense_gemv_roles, id) || in_idx(es.slice_update_roles, id) ||
+        in_idx(es.rope_redirect_roles, id) ||
+        in_idx(es.reshape_redirect_roles, id) ||
+        in_idx(es.rope_pair_roles, id) || in_idx(es.add_norm_roles, id) ||
+        in_idx(es.norm_norm_roles, id) || in_idx(es.rope_norm_roles, id) ||
+        in_idx(es.prologue_fold_roles, id) || in_idx(es.gdn_ba_roles, id) ||
+        in_idx(es.moe_wsum_roles, id) || in_idx(es.moe_router_roles, id) ||
+        in_idx(es.geglu_roles, id) || in_idx(es.gather_swiglu_roles, id) ||
+        in_idx(es.gather_fp_swiglu_roles, id) ||
+        in_map(es.sdpa_transpose_plans, id) ||
+        in_map(es.sdpa_outgate_plans, id) ||
+        in_map(es.sdpa_online_rope_roles, id) ||
+        in_map(es.inkling_mg_batch_roles, id);
+  };
+  std::function<bool(const array&)> settle = [&](const array& x) -> bool {
+    if (x.data_shared_ptr() != nullptr) {
+      return true;
+    }
+    std::vector<array> order;
+    {
+      std::unordered_set<uintptr_t> seen;
+      std::vector<std::pair<array, size_t>> stack;
+      stack.emplace_back(x, 0);
+      while (!stack.empty()) {
+        auto& [cur, idx] = stack.back();
+        if (idx == 0 &&
+            (!seen.insert(cur.id()).second ||
+             cur.data_shared_ptr() != nullptr ||
+             cur.status() != array::Status::unscheduled)) {
+          stack.pop_back();
+          continue;
+        }
+        if (idx < cur.inputs().size()) {
+          array in = cur.inputs()[idx];
+          ++idx;
+          stack.emplace_back(std::move(in), 0);
+          continue;
+        }
+        if (cur.has_primitive() && !skip_claimed(cur.id())) {
+          if (cur.primitive().stream() != stream) {
+            return false;
+          }
+          order.push_back(std::move(cur));
+        }
+        stack.pop_back();
+      }
+    }
+    // A skip-claimed ancestor only gains data when its owner fold
+    // fires, and the owner member may sit later in order; run the
+    // loop to a fixpoint so dead nodes retry once their owners land.
+    std::vector<array> todo = order;
+    for (int pass = 0; !todo.empty() && pass < 8; ++pass) {
+      std::vector<array> pending;
+      pending.reserve(todo.size());
+      for (auto& n : todo) {
+        if (n.data_shared_ptr() != nullptr ||
+            n.status() != array::Status::unscheduled ||
+            !n.has_primitive()) {
+          continue;
+        }
+        // A node may not eval while an input is unwritten, except
+        // claimed members: their fold dispatch binds plan-recorded
+        // inputs, and a failed fold replays the skipped nodes first,
+        // so dead skip inputs are safe for them alone.
+        const bool n_member = member_claimed(n.id());
+        bool inputs_unwritten = false;
+        for (const auto& in : n.inputs()) {
+          if (in.data_shared_ptr() != nullptr) {
+            continue;
+          }
+          // A member may eval over a dead skip input only when the
+          // fold rebinds that node inputs: those must all be resident.
+          if (n_member && skip_claimed(in.id())) {
+            bool skip_inputs_resident = true;
+            for (const auto& sin : in.inputs()) {
+              if (sin.data_shared_ptr() == nullptr) {
+                skip_inputs_resident = false;
+                break;
+              }
+            }
+            if (skip_inputs_resident) {
+              continue;
+            }
+          }
+          inputs_unwritten = true;
+          break;
+        }
+        if (inputs_unwritten) {
+          pending.push_back(std::move(n));
+          continue;
+        }
+        if (n.primitive().device() == mlx::core::Device::gpu) {
+          gpu::eval(n);
+        } else {
+          cpu::eval(n);
+        }
+        if (n.data_shared_ptr() == nullptr) {
+          // A SliceUpdate member can defer when its producers are not
+          // resident yet; the pair dispatch writes both buffers, so
+          // settle the pair inputs and dispatch it directly instead of
+          // re-entering eval on the sibling (which throws while still
+          // deferred).
+          if (auto su = es.slice_update_roles.find(n.id());
+              su != nullptr) {
+            auto& pair = es.slice_update_pairs[*su];
+            if (pair.state == SliceUpdatePair::State::deferred) {
+              bool su_ready = true;
+              for (auto& member : pair.nodes) {
+                for (const auto& in : member.inputs()) {
+                  su_ready = su_ready && settle(in);
+                }
+              }
+              if (su_ready &&
+                  dispatch_slice_update_pair(pair.nodes, stream) ==
+                      SliceUpdatePairDispatch::done) {
+                pair.state = SliceUpdatePair::State::done;
+                for (auto& member : pair.nodes) {
+                  member.set_status(array::Status::evaluated);
+                }
+              }
+            }
+          }
+        }
+        if (n.data_shared_ptr() == nullptr) {
+          pending.push_back(std::move(n));
+          continue;
+        }
+        n.set_status(array::Status::evaluated);
+        for (auto& sib : n.siblings()) {
+          sib.set_status(array::Status::evaluated);
+        }
+        if (!n.is_tracer() && !member_claimed(n.id()) &&
+            !skip_claimed(n.id())) {
+          n.detach();
+        }
+      }
+      todo = std::move(pending);
+    }
+    if (std::any_of(todo.begin(), todo.end(), [](const array& n) {
+          return n.data_shared_ptr() == nullptr;
+        })) {
+      return false;
+    }
+    return x.data_shared_ptr() != nullptr;
+  };
+  const auto u32 = [](const array& x) -> std::optional<uint32_t> {
+    // offset() is a byte offset; the kernels index in elements.
+    if (x.offset() < 0 || x.offset() % x.itemsize() != 0) {
+      return std::nullopt;
+    }
+    const int64_t e = x.offset() / x.itemsize();
+    if (e > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+      return std::nullopt;
+    }
+    return static_cast<uint32_t>(e);
+  };
+  // h/msg rows must be 4-aligned f32 for the vec4 pre kernel.
+  std::array<uint32_t, 3> h_off{};
+  std::array<uint32_t, 3> msg_off{};
+  std::array<uint32_t, 3> w_off{};
+  for (int ch = 0; ch < 3; ++ch) {
+    const array& h = fold.plan.pre_in[ch][0];
+    const array& msg = fold.plan.pre_in[ch][1];
+    const array& w = fold.plan.pre_in[ch][2];
+    const array& wf = fold.plan.post_in[ch][1];
+    const array& wm = fold.plan.post_in[ch][2];
+    if (!settle(h) || !settle(msg) || !settle(w) || !settle(wf) ||
+        !settle(wm)) {
+      return false;
+    }
+    auto ho = u32(h);
+    auto mo = u32(msg);
+    auto wo = u32(w);
+    if (!ho || (*ho & 3u) != 0u || !mo || (*mo & 3u) != 0u || !wo ||
+        (*wo & 3u) != 0u || wf.offset() != 0 || wm.offset() != 0) {
+      return false;
+    }
+    h_off[ch] = *ho;
+    msg_off[ch] = *mo;
+    w_off[ch] = *wo;
+  }
+  const uint32_t D =
+      static_cast<uint32_t>(fold.plan.pre_in[0][0].shape(-1));
+  const uint32_t R = static_cast<uint32_t>(
+      fold.plan.pre_in[0][2].shape(0));
+  for (int ch = 0; ch < 3; ++ch) {
+    fold.plan.pre[ch].set_data(
+        allocator().malloc(fold.plan.pre[ch].nbytes()));
+    fold.plan.post[ch].set_data(
+        allocator().malloc(fold.plan.post[ch].nbytes()));
+    encoder.add_temporary(fold.plan.pre[ch]);
+    encoder.add_temporary(fold.plan.post[ch]);
+    encoder.add_temporary(fold.plan.pre_in[ch][0]);
+    encoder.add_temporary(fold.plan.pre_in[ch][1]);
+    encoder.add_temporary(fold.plan.pre_in[ch][2]);
+    encoder.add_temporary(fold.plan.post_in[ch][1]);
+    encoder.add_temporary(fold.plan.post_in[ch][2]);
+    encoder.add_temporary(fold.plan.post_in[ch][4]);
+  }
+  {
+    omarchy::ComputeParams params;
+    params.count = 3u;
+    params.matrix_m = R;
+    params.matrix_n = D;
+    params.alpha = eps;
+    for (int ch = 0; ch < 3; ++ch) {
+      params.shape[ch] = h_off[ch];
+      params.in_strides[ch] = w_off[ch];
+      params.out_strides[ch] = msg_off[ch];
+    }
+    std::array<omarchy::ComputeBinding, 12> bindings{
+        binding(fold.plan.pre_in[0][0]),
+        binding(fold.plan.pre_in[1][0]),
+        binding(fold.plan.pre_in[2][0]),
+        binding(fold.plan.pre_in[0][1]),
+        binding(fold.plan.pre_in[1][1]),
+        binding(fold.plan.pre_in[2][1]),
+        binding(fold.plan.pre_in[0][2]),
+        binding(fold.plan.pre_in[1][2]),
+        binding(fold.plan.pre_in[2][2]),
+        binding(fold.plan.pre[0]),
+        binding(fold.plan.pre[1]),
+        binding(fold.plan.pre[2])};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingMessageGatePreDownX3Sg32BF16,
+        bindings,
+        params,
+        R,
+        3u,
+        1u);
+  }
+  {
+    omarchy::ComputeParams params;
+    params.count = 3u;
+    params.matrix_m = D;
+    params.matrix_k = R;
+    for (int ch = 0; ch < 3; ++ch) {
+      params.shape[ch] = h_off[ch];
+      params.in_strides[ch] = msg_off[ch];
+    }
+    std::array<omarchy::ComputeBinding, 18> bindings{
+        binding(fold.plan.pre[0]),
+        binding(fold.plan.pre[1]),
+        binding(fold.plan.pre[2]),
+        binding(fold.plan.post_in[0][1]),
+        binding(fold.plan.post_in[1][1]),
+        binding(fold.plan.post_in[2][1]),
+        binding(fold.plan.post_in[0][2]),
+        binding(fold.plan.post_in[1][2]),
+        binding(fold.plan.post_in[2][2]),
+        binding(fold.plan.post_in[0][3]),
+        binding(fold.plan.post_in[1][3]),
+        binding(fold.plan.post_in[2][3]),
+        binding(fold.plan.post_in[0][4]),
+        binding(fold.plan.post_in[1][4]),
+        binding(fold.plan.post_in[2][4]),
+        binding(fold.plan.post[0]),
+        binding(fold.plan.post[1]),
+        binding(fold.plan.post[2])};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingMessageGatePostX3Sg32F32,
+        bindings,
+        params,
+        (D + 7u) / 8u,
+        3u,
+        1u);
+  }
+  fold.state = InklingMgBatchFold::State::done;
+  return true;
+}
+
 
 
 bool try_eval_eager_fusion(array& node, const Stream& stream) {
@@ -11411,6 +11983,24 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
   if (auto skip = eager_state->sdpa_outgate_skip_roles.find(node.id());
       skip != eager_state->sdpa_outgate_skip_roles.end()) {
     return eager_state->sdpa_outgate_folds[skip->second].fired;
+  }
+  if (auto role = eager_state->inkling_mg_batch_roles.find(node.id());
+      role != eager_state->inkling_mg_batch_roles.end()) {
+    auto& fold = eager_state->inkling_mg_batch_folds[role->second];
+    // Whichever of the six members evals first fires both x3 kernels;
+    // a dispatching marker stops a nested settle from re-entering, and
+    // a failed dispatch leaves every member on the ordinary path.
+    if (fold.state == InklingMgBatchFold::State::done) {
+      return true;
+    }
+    if (fold.state != InklingMgBatchFold::State::pending) {
+      return false;
+    }
+    fold.state = InklingMgBatchFold::State::dispatching;
+    const bool fired = dispatch_inkling_mg_batch(node, fold, stream);
+    fold.state = fired ? InklingMgBatchFold::State::done
+                       : InklingMgBatchFold::State::failed;
+    return fired;
   }
   if (auto skip = eager_state->prologue_norm_skip_roles.find(node.id());
       skip != nullptr) {

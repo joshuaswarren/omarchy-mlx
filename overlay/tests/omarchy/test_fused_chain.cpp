@@ -5502,3 +5502,121 @@ TEST_CASE("SdpaCausalFlashCoopmatBF16Steel folds out-transpose bit-exactly") {
     expect_bit_exact(ref, got, stream);
   }
 }
+
+TEST_CASE("eager message gate channel batch folds q/k/v triple") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int D = 128;
+  const int R = 64;
+  std::vector<array> h, w, wf, wm;
+  for (int i = 0; i < 3; ++i) {
+    h.push_back(add(
+        random::normal(Shape{1, 1, D}, float32, std::nullopt, stream),
+        full(Shape{1, 1, 1}, 1.0f, float32, stream),
+        stream));
+    w.push_back(astype(
+        random::normal(Shape{R, 2 * D}, float32, std::nullopt, stream),
+        bfloat16, stream));
+    wf.push_back(random::normal(Shape{D, R}, float32, std::nullopt, stream));
+    wm.push_back(random::normal(Shape{D, R}, float32, std::nullopt, stream));
+  }
+  // The model passes messages[..., i, :] slices of one buffer, and the
+  // q/k/v hidden rows arrive as unevaluated tape nodes (layer
+  // projections), so the fold must settle them mid-dispatch.
+  array messages = reshape(
+      add(random::normal(Shape{3 * D}, float32, std::nullopt, stream),
+          full(Shape{1}, 1.0f, float32, stream),
+          stream),
+      Shape{1, 3, D},
+      stream);
+  for (int i = 0; i < 3; ++i) {
+    w[i].eval();
+    wf[i].eval();
+    wm[i].eval();
+  }
+  sync_stream(stream);
+
+  auto forward = [&] {
+    std::vector<array> outs;
+    for (int i = 0; i < 3; ++i) {
+      array msg = slice(
+          messages, Shape{0, i, 0}, Shape{1, i + 1, D}, stream);
+      array st = fast::inkling_message_gate_pre_down(
+          h[i], msg, w[i], 1e-6f, stream);
+      outs.push_back(fast::inkling_message_gate_post(
+          st, wf[i], wm[i], h[i], msg, stream));
+    }
+    return outs;
+  };
+
+  setenv("MLX_OMARCHY_INKLING_MG_BATCH", "0", 1);
+  omarchy::clear_fold_plan_cache();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1], baseline[2]});
+  sync_stream(stream);
+  const uint64_t solo = counters().vk_compute_dispatches.load() - before;
+
+  setenv("MLX_OMARCHY_INKLING_MG_BATCH", "1", 1);
+  omarchy::clear_fold_plan_cache();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1], candidate[2]});
+  sync_stream(stream);
+  const uint64_t folded =
+      counters().vk_compute_dispatches.load() - before;
+  // The candidate tape holds only the six gate nodes (the h/messages
+  // producers were realized by the baseline eval), so two dispatches is
+  // exactly PreDownX3 + PostX3.
+  CHECK(solo > folded);
+  CHECK_EQ(folded, 2);
+  for (size_t i = 0; i < 3; ++i) {
+    INFO("channel ", i);
+    expect_bit_exact(baseline[i], candidate[i], stream);
+  }
+  unsetenv("MLX_OMARCHY_INKLING_MG_BATCH");
+}
+
+TEST_CASE("eager message gate pair stays unbatched") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int D = 128;
+  const int R = 64;
+  array h = random::normal(Shape{1, D}, float32, std::nullopt, stream);
+  std::vector<array> msg, w, wf, wm;
+  for (int i = 0; i < 2; ++i) {
+    msg.push_back(random::normal(Shape{1, D}, float32, std::nullopt, stream));
+    w.push_back(astype(
+        random::normal(Shape{R, 2 * D}, float32, std::nullopt, stream),
+        bfloat16, stream));
+    wf.push_back(random::normal(Shape{D, R}, float32, std::nullopt, stream));
+    wm.push_back(random::normal(Shape{D, R}, float32, std::nullopt, stream));
+  }
+  h.eval();
+  for (int i = 0; i < 2; ++i) {
+    msg[i].eval();
+    w[i].eval();
+    wf[i].eval();
+    wm[i].eval();
+  }
+  sync_stream(stream);
+  std::vector<array> outs;
+  for (int i = 0; i < 2; ++i) {
+    array st =
+        fast::inkling_message_gate_pre_down(h, msg[i], w[i], 1e-6f, stream);
+    outs.push_back(
+        fast::inkling_message_gate_post(st, wf[i], wm[i], h, msg[i], stream));
+  }
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({outs[0], outs[1]});
+  sync_stream(stream);
+  CHECK_EQ(counters().vk_compute_dispatches.load() - before, 4);
+}
