@@ -2149,6 +2149,17 @@ enum class ComputeKernel : uint16_t {
   // staging, for devices advertising {BF16, BF16, F32} 8x8x8 coopmat.
   // Appended before Count.
   GatherQmmTileAffineCoopmat8BF16,
+  // Inkling split conv+norm variants with the NormApply tail folded into
+  // the last finishing chunk workgroup via a ticket in split_ticket_buf
+  // (0-ULP: same ascending partial sum + elementwise multiply).
+  // Appended before Count.
+  InklingPostAttnConvNormSplitApplySg32BF16,
+  InklingPostMlpConvResSplitApplySg32BF16,
+  // Inkling MoE router scores (vec4 sg32) with the TopK pass folded into
+  // the last finishing workgroup via a ticket in split_ticket_buf
+  // (0-ULP: same score bits, same SG32 selection order). Appended before
+  // Count.
+  InklingMoeRouterFusedVec4Sg32F32,
   Count,
 };
 

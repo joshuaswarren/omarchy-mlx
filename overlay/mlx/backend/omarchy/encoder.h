@@ -689,6 +689,13 @@ class MLX_API CommandEncoder
   // without overlapping in-flight batches or competing encoders.
   ComputeBinding resnorm_ticket_binding();
 
+  // Same protocol as resnorm_ticket_binding, one u32 ticket per work row
+  // (64 slots per stride): Inkling split conv+norm last-chunk apply and
+  // the fused MoE router scores->topk handoff elect their last finishing
+  // workgroup per row without a tail dispatch. A slot returns to 0 after
+  // use, so the buffer self-cleans between dispatches.
+  ComputeBinding split_ticket_binding();
+
   // Distinct buffers bound to the open batch. A persistent buffer bound
   // by many dispatches counts once (pre-binding), so this stays small on
   // weight/KV-heavy graphs.
@@ -864,6 +871,9 @@ class MLX_API CommandEncoder
   VkCommandBuffer cmd_{VK_NULL_HANDLE};
   static constexpr VkDeviceSize kResNormTicketStride = 256;
   mlx::core::allocator::Buffer resnorm_ticket_buf_{nullptr};
+  mlx::core::allocator::Buffer split_ticket_buf_{nullptr};
+  std::array<uint64_t, kInFlightCommandBuffers> split_ticket_in_flight_{};
+  int split_ticket_slot_{-1};
   std::array<uint64_t, kInFlightCommandBuffers> resnorm_ticket_in_flight_{};
   int resnorm_ticket_slot_{-1};
   // Compute pipeline bound on cmd_ this recording. Reset at command
