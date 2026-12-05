@@ -488,6 +488,10 @@ class ErgoModel(PipelineMixin, nn.Module):
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self._owner = None
         self._skip_all_gather = False
+        # DSpark MTP tap capture (armed by mtp.load_mtp on every rank for lockstep).
+        self._mtp_capture = None
+        self._mtp_tap_ids = ()
+        self._mtp_tap_slots = {}
 
     def pipeline(self, group, *rest):
         """The mlx-lm split (looked up late: omarchy-cluster replaces it), then, with MLX_OMARCHY_PIPELINE_PRUNE=1, drop the
@@ -501,7 +505,10 @@ class ErgoModel(PipelineMixin, nn.Module):
             return
         self._skip_all_gather = os.environ.get("MLX_OMARCHY_PIPELINE_GATHER") != "1"
         if rank != size - 1:
-            self.embed_tokens = _NoEmbed(self.args.hidden_size)
+            # The DSpark draft head runs on rank 0 and needs the target embedding for anchor/MASK rows.
+            keep_mtp = int(os.environ.get("OMARCHY_MTP_DRAFT_TOKENS", "0") or 0) > 0
+            if not (rank == 0 and keep_mtp):
+                self.embed_tokens = _NoEmbed(self.args.hidden_size)
         owner = self._owner() if self._owner is not None else None
         if rank != 0:
             self.norm = _NoNorm()
@@ -539,8 +546,14 @@ class ErgoModel(PipelineMixin, nn.Module):
         if rank < size - 1:
             h = mx.distributed.recv_like(h, rank + 1)
 
-        for layer, c in zip(layers, cache):
+        capture = self._mtp_capture
+        taps = [] if capture is not None else None
+        for i, (layer, c) in enumerate(zip(layers, cache)):
             h = layer(h, masks[layer.self_attn.is_sliding], c)
+            if taps is not None:
+                slot = self._mtp_tap_slots.get(getattr(self, "start_idx", 0) + i)
+                if slot is not None:
+                    taps.append((slot, h[0]))
 
         if rank != 0:
             h = mx.distributed.send(h, (rank - 1) % size)
@@ -549,7 +562,21 @@ class ErgoModel(PipelineMixin, nn.Module):
         if size > 1 and not getattr(self, "_skip_all_gather", False):
             h = mx.distributed.all_gather(h)[: h.shape[0]]
 
-        return self.norm(h)
+        out = self.norm(h)
+        if capture is not None:
+            # One packed [rows, taps+1, hidden] buffer: tap slots per owned layer, last slot = normed out (rank 0 only).
+            packed = mx.zeros(
+                (h.shape[-2], len(self._mtp_tap_ids) + 1, self.args.hidden_size), mx.float32
+            )
+            for slot, t in taps:
+                packed[:, slot] = t
+            if rank == 0:
+                packed[:, -1] = out[0]
+            if size > 1:
+                packed = mx.distributed.all_sum(packed)
+            if rank == 0:
+                capture.append(packed)
+        return out
 
 
 _LAYER_RENAMES = {
@@ -592,6 +619,19 @@ class Model(nn.Module):
         self.model = ErgoModel(args)
         self.model._owner = weakref.ref(self)
         self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
+
+    def load_mtp(self, model_path):
+        """Attach the DSpark MTP draft head staged under ``<model_path>/mtp/`` (or dspark/mtp.safetensors)."""
+        # This module is registered as ``mlx_lm.models.ergo`` by mlx_omarchy_ergo.register(),
+        # so a sibling package import does not resolve — load mtp.py by path.
+        import importlib.util
+        from pathlib import Path
+
+        mtp_path = Path(__file__).with_name("mtp.py")
+        spec = importlib.util.spec_from_file_location("mlx_omarchy_ergo.mtp", mtp_path)
+        _mtp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_mtp)
+        return _mtp.load_mtp(self, model_path)
 
     def __call__(self, inputs, cache=None, input_embeddings=None):
         out = self.model(inputs, cache, input_embeddings)
