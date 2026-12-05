@@ -2109,6 +2109,14 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeSplitP1R2BF16Hd128Qrope,
   SdpaDecodeSplitP1R4BF16Hd128Qrope,
   SdpaDecodeSplitP1R8BF16Hd128Qrope,
+  // Same head-width-128 split-K pass 1 for the remaining integer GQA
+  // ratios (3, 5, 6 and 7 query heads per key-value head;
+  // sdpa_decode_split_p1.comp -DSPLIT_R=N). No value-phase variant:
+  // groups outside {1,2,4,8} ride the plain pass 1. Appended before Count.
+  SdpaDecodeSplitP1R3BF16Hd128,
+  SdpaDecodeSplitP1R5BF16Hd128,
+  SdpaDecodeSplitP1R6BF16Hd128,
+  SdpaDecodeSplitP1R7BF16Hd128,
   // Single-dispatch 4-pass 8-bit LSD stable radix ArgSort for wide uint32 /
   // int32 rows (shaders/argsort_radix.comp): skips constant byte lanes via
   // OR/AND diff_mask and writes output directly on the last active pass.
@@ -2116,6 +2124,7 @@ enum class ComputeKernel : uint16_t {
   ArgSortRadixU32,
   ArgSortRadixI32,
 
+  GegluBF16,
   Count,
 };
 
