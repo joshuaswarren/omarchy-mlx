@@ -2164,6 +2164,11 @@ enum class ComputeKernel : uint16_t {
   // prefill for head_dim == 256 with empty-tile skipping
   // (shaders/sdpa_prefill_flash_steel_hd256_mask.comp). Appended before Count.
   SdpaMaskFlashCoopmatBF16SteelHd256,
+  // 2-row-per-group vectorized (uvec4 K/Q, uint V/Y) 64-thread 8-lane GDN
+  // prefill recurrence (shaders/gated_delta_prefill_recur8_r2.comp): 0-ULP
+  // bit-identical to GatedDeltaPrefillRecur8BF16 on 8-aligned Q/K and
+  // 2-aligned V/Y offsets. Appended before Count.
+  GatedDeltaPrefillRecur8R2BF16,
   // Pure n-fastest (RASTER_GM=1) twins of the SG8 K64 FullM / ShiftM
   // prefill builds: consecutive flattened workgroups cover one row band
   // before spilling, keeping the streamed A panel live-set at
