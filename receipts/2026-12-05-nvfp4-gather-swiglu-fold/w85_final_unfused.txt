@@ -1,0 +1,6 @@
+==========
+<|message_model|><|content_thinking|>The user wants a haiku about autumn rain. Need answer with haiku. Need ensure haiku form: 5-7-5 
+==========
+Prompt: 23 tokens, 28.450 tokens-per-sec
+Generation: 32 tokens, 62.258 tokens-per-sec
+Peak memory: 16.672 GB

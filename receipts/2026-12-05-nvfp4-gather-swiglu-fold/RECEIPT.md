@@ -1,0 +1,75 @@
+# NVFP4 gather_qmm + Inkling SwiGLU dispatch-fold — receipt
+
+Pair-fusion of the lanes gather kernel: one
+`GatherQmmNvfp4L8S8SwigluBF16`/`L16S8SwigluBF16` dispatch (id 1136)
+replaces `GatherQmmNvfp4L*S8BF16` + `InklingSwigluInterleavedBF16` for
+decode-shaped (m==1) MoE gate_up projections. Each lane-group owns one
+(gate,up) row pair on a shared x stream; `bf16_round_f32` on both
+accumulators before the epilogue gives 0-ULP parity with the deleted
+bf16 boundary. Epilogue is byte-identical to
+`inkling_swiglu_interleaved.comp` (`g_cap=tanh(g/α)*α`,
+`u_cap=tanh(u/β)*β`, `sig=1/(1+exp(-g))`, `out=g_cap*sig*u_cap`).
+
+- Source commits: `6c3dd53e3` (fold), `5785e5364` (route test + anchor
+  fix), branch `w85-nvfp4-swiglu-fold` on merged main `f0ec2f8a5`.
+- Route gate: tail `fast::InklingSwigluInterleaved` (1-input, bf16);
+  producer `GatherQMM` single-use bf16 same-stream; nvfp4 bits=4 gs=16
+  transpose; 5–6 inputs (has_gs); x bf16 m==1; lhs/rhs uint32; scales
+  uint8; k%64==0, k≥64; n even; lanes mode ∈ {8,16}; sb16/int16/shuffle
+  caps; binding_limit ≥ 7. Default ON; `MLX_OMARCHY_INKLING_SWIGLU_FOLD=0`
+  vetoes.
+- Chip: Apple M1 Max (G13C C0) via asahi ICD, Borealis driver
+  (Mesa 26.3.0-devel git-a47a8a6766), kernel 7.3.0-2-20261110.1-lab-ARCH,
+  subgroup 32. Device confirmed by profiler meta record.
+- Model: `~/scratch/w85-xbf16/inkling-mini-trimmed` (Inkling-2-Mini
+  bf16 / nvfp4 MoE), index sha256
+  `6e2d0fbb83f4ec2488f22f521e57855375ea93b473a704da10871398f952d9f5`.
+
+## Fix found by the route test
+
+The eager-fold prescan gate requires an anchor op; a bare
+`GatherQMM → InklingSwigluInterleaved` tape had none, so the fold never
+engaged outside model-sized tapes. `fast::InklingSwigluInterleaved`
+added to the anchor list (`fused_chain.cpp`).
+
+## Tests (on-device, ctest `omarchy_sdpa_split_tests`)
+
+- `omarchy inkling fused convres/router route contract`: PASS at
+  default budget, `MLX_OMARCHY_BINDING_LIMIT=8`, `=6` (convres fused
+  apply 9 bindings, router fused topk 7, gather+swiglu fold 7; all take
+  unfused routes under shrunken budgets; veto envs verified).
+- Whole binary: 33/33 cases, 374,388 assertions. Includes fixes to 7
+  pre-existing assertions written before the fused-apply landed
+  (split route is 1 dispatch at blimit≥9, 2 below) — they only failed
+  on a real-GPU host; CI profiles run `convres_split=false`.
+
+## Generation A/B (32 tokens, same prompt)
+
+Fused vs `MLX_OMARCHY_INKLING_SWIGLU_FOLD=0`: **token-identical**
+output, coherent. Decode 60.9 vs 62.3 tok/s single runs; earlier
+interleaved 128-token ABBA: 47.73 vs 47.68 avg — parity within noise.
+
+## Dispatch + GPU profile
+
+`MLX_OMARCHY_TRACE_DISPATCH` (32-token generate): 48,876 vs 50,387
+dispatches (−1,511, −3.0%). Kernel 1136 fired 1,496×;
+`InklingSwigluInterleaved` dropped 1,632 → 136 (residual =
+prefill-shaped m≠1, correctly gated out); unfused `GatherQmmNvfp4` halved
+2,992 → 1,496 (down-proj gathers unaffected).
+
+`MLX_OMARCHY_GPU_PROFILE` ndjson (diag wheel `+diag.f0ec2f8`, fold code
+identical to the commits above), summed GPU ticks per kernel over one
+32-token run:
+
+| kernel | fused run | unfused run |
+|---|---|---|
+| `GatherQmmNvfp4L8S8SwigluBF16` | 1,408× 207.78ms (147.6µs) | — |
+| `GatherQmmNvfp4L8S8BF16` | 1,408× 115.00ms | 2,816× 304.06ms |
+| `InklingSwigluInterleavedBF16` | 128× 0.82ms | 1,536× 10.14ms |
+| run total | 1,219.4ms | 1,209.9ms |
+
+Honest read: the fused kernel costs ~148µs vs ~115µs for the unfused
+gather+swiglu pair on G13C (+29% GPU ticks on that op) — the
+pair-accumulator layout pays for itself in dispatches (−3.0%) and the
+eliminated bf16 gate_up round-trip, not in GPU time. Net wall-clock:
+parity, same profile as #1792.
