@@ -2124,6 +2124,65 @@ TEST_CASE("gemv balanced pair route: width guard") {
   CHECK_FALSE(omarchy::gemv_balanced_pair_widths_ok(-1, 16));
 }
 
+TEST_CASE("eager q4 decode gemv split pairs: width-ordered interleaved window") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int k = 2048;
+  // GDN in_proj window in observed tape order [2048, 16, 16, 6144]:
+  // stride-2 pairing on tape order probes (2048,16) and (16,6144), both
+  // outside the 4:1 width ratio, so without width ordering the window
+  // stays on the per-node path even though balanced pairs exist.
+  auto in_proj = make_linear(2048, k, bfloat16, stream);
+  auto a_proj = make_linear(16, k, bfloat16, stream);
+  auto b_proj = make_linear(16, k, bfloat16, stream);
+  auto out_proj = make_linear(6144, k, bfloat16, stream);
+  array x = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  x.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    return std::vector<array>{
+        project(x, in_proj, stream),
+        project(x, a_proj, stream),
+        project(x, b_proj, stream),
+        project(x, out_proj, stream)};
+  };
+  // Pin the epilogue-only route: multi-member fused GEMV off, balanced
+  // pairs on — the combination G14C resolves by default.
+  setenv("MLX_OMARCHY_FUSED_GEMV", "0", 1);
+  setenv("MLX_OMARCHY_QMM_EPILOGUE_GEMV", "1", 1);
+  setenv("MLX_OMARCHY_GEMV_BALANCED_QKV", "0", 1);
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1], baseline[2], baseline[3]});
+  sync_stream(stream);
+  uint64_t per_node = counters().vk_compute_dispatches.load() - before;
+
+  setenv("MLX_OMARCHY_GEMV_BALANCED_QKV", "1", 1);
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1], candidate[2], candidate[3]});
+  sync_stream(stream);
+  uint64_t fused = counters().vk_compute_dispatches.load() - before;
+  CHECK_EQ(per_node, 4);
+  // Width ordering recovers [6144,2048] + [16,16]: two paired dispatches.
+  CHECK_EQ(fused, 2);
+  // Reordering changes planning only: each output stays bit-exact against
+  // its own per-node projection.
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    INFO("output ", i);
+    expect_bit_exact(baseline[i], candidate[i], stream);
+  }
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+  unsetenv("MLX_OMARCHY_QMM_EPILOGUE_GEMV");
+  unsetenv("MLX_OMARCHY_GEMV_BALANCED_QKV");
+}
+
 TEST_CASE("qmm residual norm default: shape, device capabilities and overrides") {
   const char* names[] = {
       "MLX_OMARCHY_FUSED_CHAIN", "MLX_OMARCHY_QMM_RESIDUAL_NORM"};
