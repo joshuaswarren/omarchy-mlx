@@ -2160,6 +2160,10 @@ enum class ComputeKernel : uint16_t {
   // (0-ULP: same score bits, same SG32 selection order). Appended before
   // Count.
   InklingMoeRouterFusedVec4Sg32F32,
+  // Boolean-mask 256-thread (64 Q rows, 16-key tiles, 16,384 B s_k+s_v) flash
+  // prefill for head_dim == 256 with empty-tile skipping
+  // (shaders/sdpa_prefill_flash_steel_hd256_mask.comp). Appended before Count.
+  SdpaMaskFlashCoopmatBF16SteelHd256,
   // 2-row-per-group vectorized (uvec4 K/Q, uint V/Y) 64-thread 8-lane GDN
   // prefill recurrence (shaders/gated_delta_prefill_recur8_r2.comp): 0-ULP
   // bit-identical to GatedDeltaPrefillRecur8BF16 on 8-aligned Q/K and
