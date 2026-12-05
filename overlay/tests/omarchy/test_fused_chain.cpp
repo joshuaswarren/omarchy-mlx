@@ -2203,12 +2203,16 @@ TEST_CASE("qmm residual norm default: shape, device capabilities and overrides")
   CHECK(omarchy::qmm_residual_norm_enabled(caps, 2560, false));
   CHECK(omarchy::qmm_residual_norm_enabled(caps, 4096, false));
   CHECK_FALSE(omarchy::qmm_residual_norm_enabled(caps, 0, false));
+  CHECK_FALSE(omarchy::qmm_residual_norm_enabled(caps, 1024, false));
   CHECK_FALSE(omarchy::qmm_residual_norm_enabled(caps, 4095, false));
   CHECK_FALSE(omarchy::qmm_residual_norm_enabled(caps, 4097, false));
 
   auto dgpu_caps = caps;
   dgpu_caps.device_name = "NVIDIA GeForce RTX 5060 Ti";
   CHECK(omarchy::qmm_residual_norm_enabled(dgpu_caps, 2560, false));
+  // 1024 is a measured G13C-only width (fast_norm halving-tree epilogue,
+  // params bit 26): every other part keeps the standalone norm dispatch.
+  CHECK_FALSE(omarchy::qmm_residual_norm_enabled(dgpu_caps, 1024, false));
 
   auto apple = caps;
   apple.unified_memory = true;
@@ -2217,16 +2221,21 @@ TEST_CASE("qmm residual norm default: shape, device capabilities and overrides")
   CHECK(omarchy::qmm_residual_norm_enabled(apple, 2048, false));
   apple.device_name = "Apple M1 Max (G13C)";
   CHECK(omarchy::qmm_residual_norm_enabled(apple, 2560, false));
+  CHECK(omarchy::qmm_residual_norm_enabled(apple, 1024, false));
+  CHECK(omarchy::qmm_residual_norm_enabled(apple, 1024, true));
   apple.device_name = "Apple M2 Max (G14C B1)";
   CHECK(omarchy::qmm_residual_norm_enabled(apple, 2560, false));
+  CHECK_FALSE(omarchy::qmm_residual_norm_enabled(apple, 1024, false));
   apple.device_name = "Apple M4 Pro (G16S B1)";
   CHECK(omarchy::qmm_residual_norm_enabled(apple, 2560, false));
+  CHECK_FALSE(omarchy::qmm_residual_norm_enabled(apple, 1024, false));
 
   auto g13g_caps = caps;
   g13g_caps.unified_memory = true;
   g13g_caps.device_name = "Apple M1 (G13G B1)";
   CHECK(omarchy::qmm_residual_norm_enabled(g13g_caps, 2560, false));
   CHECK(omarchy::qmm_residual_norm_enabled(g13g_caps, 2048, false));
+  CHECK_FALSE(omarchy::qmm_residual_norm_enabled(g13g_caps, 1024, false));
 
   auto limited = caps;
   limited.device_name = "Apple M2 Max (G14C B1)";
@@ -2272,6 +2281,71 @@ TEST_CASE("qmm residual norm default: shape, device capabilities and overrides")
       unsetenv(names[i]);
     }
   }
+  omarchy::env_note_eval();
+}
+
+TEST_CASE("eager q4 decode gemv residual+norm fold at width 1024") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // 1024 is not an Apple-admitted norm width, so the fold takes the
+  // fast_norm-mirroring epilogue (params bit 26) instead of the Apple
+  // reduction tree. Fold on vs off must stay bit-exact and collapse the
+  // qmm + residual-add + standalone-norm triple into one dispatch.
+  const int k = 896;
+  const int n = 1024;
+  auto down = make_linear(n, k, bfloat16, stream);
+  array h = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  h.eval();
+  array resid = astype(
+      random::normal(Shape{1, 1, n}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array nw = astype(
+      random::normal(Shape{n}, float32, std::nullopt, stream), bfloat16,
+      stream);
+  resid.eval();
+  nw.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    array d = project(h, down, stream);
+    array sum = add(resid, d, stream);
+    return std::vector<array>{sum, fast::rms_norm(sum, nw, 1e-6f, stream)};
+  };
+  const bool fold_admits = omarchy::qmm_residual_norm_enabled(
+      omarchy::device().capabilities(), n, false);
+
+  setenv("MLX_OMARCHY_QMM_RESIDUAL_NORM", "0", 1);
+  omarchy::env_note_eval();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1]});
+  sync_stream(stream);
+  uint64_t per_node = counters().vk_compute_dispatches.load() - before;
+
+  setenv("MLX_OMARCHY_QMM_RESIDUAL_NORM", "1", 1);
+  omarchy::env_note_eval();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1]});
+  sync_stream(stream);
+  uint64_t fused = counters().vk_compute_dispatches.load() - before;
+
+  if (fold_admits) {
+    CHECK_EQ(per_node, 3);
+    CHECK_EQ(fused, 1);
+  } else {
+    CHECK_EQ(fused, per_node);
+  }
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    INFO("output ", i);
+    expect_bit_exact(baseline[i], candidate[i], stream);
+  }
+  unsetenv("MLX_OMARCHY_QMM_RESIDUAL_NORM");
   omarchy::env_note_eval();
 }
 

@@ -14678,6 +14678,7 @@ bool dispatch_quantized_gemv_group(
     }
   }
   bool res_norm_active = false;
+  bool res_norm_fn_tree = false;
   // The residual+norm epilogue rides the token column too: rows 2..4
   // dispatch the single-member group on the token4+resnorm kernel,
   // whose last workgroup norms every live row of the materialized sum
@@ -14698,12 +14699,17 @@ bool dispatch_quantized_gemv_group(
     const size_t min_bindings = outgate != nullptr ? 13u
         : token_route                            ? 28u
                                                  : 10u;
+    // The epilogue mirrors whatever kernel the standalone norm would run:
+    // widths the Apple predicate admits take the Apple-tree path; other
+    // widths (row 1 only) take the fast_norm.comp halving-tree path under
+    // flag bit 26 and stay bit-identical to the composed fallback.
+    const bool rn_apple_shape = apple_norm_enabled(
+        encoder.device(),
+        static_cast<size_t>(n_cand),
+        static_cast<size_t>(token_route ? rows : 1u));
     if (n_cand > 0 &&
         encoder.device().compute().binding_limit() >= min_bindings &&
-        apple_norm_enabled(
-            encoder.device(),
-            static_cast<size_t>(n_cand),
-            static_cast<size_t>(token_route ? rows : 1u)) &&
+        (rn_apple_shape || (!token_route && n_cand == 1024)) &&
         res_norm->out.dtype() == bfloat16 &&
         res_norm->out.size() == expected_out &&
         res_norm->out.ndim() >= 1 && res_norm->out.shape(-1) == n_cand &&
@@ -14717,6 +14723,7 @@ bool dispatch_quantized_gemv_group(
           (nw.size() == 1 || nw.size() == static_cast<size_t>(n_cand)) &&
           whole_dense(nw, nw.size()) && input_ready(nw, stream)) {
         res_norm_active = true;
+        res_norm_fn_tree = !rn_apple_shape;
       }
     }
   }
@@ -15710,6 +15717,9 @@ bool dispatch_quantized_gemv_group(
     encoder.add_temporary(res_norm->weight);
     encoder.add_temporary(res_norm->out);
     params.alpha = res_norm->eps;
+    if (res_norm_fn_tree) {
+      params.flags |= 0x4000000u;
+    }
     params.lhs_size = static_cast<uint32_t>(res_norm->weight.size());
     params.rhs_offset = static_cast<uint32_t>(
         res_norm->weight.offset() / res_norm->weight.itemsize());

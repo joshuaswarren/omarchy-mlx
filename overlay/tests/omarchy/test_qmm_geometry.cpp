@@ -176,10 +176,12 @@ int scenario(const std::string& name, const std::string& out) {
     eval(oa, ob);
     outs.push_back(oa);
     outs.push_back(ob);
-  } else if (name == "resnorm2048" || name == "resnorm2560" ||
-             name == "resnorm4096" || name == "resnorm2048_liveqmm") {
+  } else if (name == "resnorm1024" || name == "resnorm2048" ||
+             name == "resnorm2560" || name == "resnorm4096" ||
+             name == "resnorm2048_liveqmm") {
     const int n = (name == "resnorm4096") ? 4096
                 : (name == "resnorm2560") ? 2560
+                : (name == "resnorm1024") ? 1024
                                           : 2048;
     const int k = 2048;
     auto x = make_x(k, rng);
@@ -958,6 +960,27 @@ int main(int argc, char** argv) {
       ++failures;
     } else {
       std::cout << "ok: " << name << " ResNormVec4 R2S32W2 identical\n";
+    }
+  }
+  // The 1024-wide ResNorm fold dispatches the fast_norm halving-tree
+  // epilogue (params bit 26) on every part the caps probe admits —
+  // bit-identical to the unfused qmm + add + standalone norm.
+  {
+    std::string base = "/tmp/w7p-geom-base.bin";
+    std::string other = "/tmp/w7p-geom-other.bin";
+    setenv("MLX_OMARCHY_QMM_GEOM", "2x8w2", 1);
+    setenv("MLX_OMARCHY_QMM_RESIDUAL_NORM", "0", 1);
+    int rc = run_child("resnorm1024", base.c_str());
+    setenv("MLX_OMARCHY_QMM_RESIDUAL_NORM", "1", 1);
+    int rc2 = run_child("resnorm1024", other.c_str());
+    unsetenv("MLX_OMARCHY_QMM_GEOM");
+    unsetenv("MLX_OMARCHY_QMM_RESIDUAL_NORM");
+    if (rc != 0 || rc2 != 0 || fnv(base) != fnv(other)) {
+      std::cout << "FAIL: resnorm1024 fn-tree epilogue differed from unfused (rc "
+                << rc << "/" << rc2 << ")\n";
+      ++failures;
+    } else {
+      std::cout << "ok: resnorm1024 fn-tree epilogue identical\n";
     }
   }
   // G14C fast-tile-only upfront variants must be 0-ULP bit-identical to

@@ -10643,6 +10643,12 @@ bool qmm_residual_norm_enabled(
         caps.device_name.find("G16S") != std::string::npos ||
         !caps.unified_memory;
   }
+  // 1024 is not an Apple-admitted width on G13C: the epilogue takes the
+  // fast_norm.comp halving-tree path (flag bit 26), which keeps the fold
+  // bit-identical to the composed fallback. Measured on G13C only.
+  if (norm_cols == 1024) {
+    return caps.device_name.find("G13C") != std::string::npos;
+  }
   return norm_cols == 256 || norm_cols == 2048 || norm_cols == 4096;
 }
 
