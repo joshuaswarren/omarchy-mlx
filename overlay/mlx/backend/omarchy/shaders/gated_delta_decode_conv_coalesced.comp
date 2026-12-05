@@ -20,7 +20,19 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
+#if defined(GDN_DVSPLIT4) && (defined(GDN_INPROJ_BA_FUSED) || !defined(GDN_SG32_FAST))
+#error GDN_DVSPLIT4 requires GDN_SG32_FAST and excludes GDN_INPROJ_BA_FUSED
+#endif
+
+#ifdef GDN_DVSPLIT4
+// 4 workgroups per head (8 subgroups x 4 rows = 32 Dv rows each): restores
+// full core occupancy where one workgroup per head idles half the GPU at
+// small B*Hv. The gated-RMSNorm epilogue moves to the follow-on norm-apply
+// kernel; per-row bf16-rounded outputs ride y_buf and their squares ssq_buf.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#else
 layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+#endif
 
 layout(set = 0, binding = 0, std430) readonly buffer ConvState { uint16_t v[]; } conv_state;
 layout(set = 0, binding = 1, std430) readonly buffer ConvX     { uint16_t v[]; } conv_x;
@@ -42,6 +54,11 @@ layout(set = 0, binding = 9, std430) readonly buffer DtBuf     { uint16_t v[]; }
 layout(set = 0, binding = 10, std430) buffer ConvStateOut      { uint16_t v[]; } conv_state_out;
 layout(set = 0, binding = 11, std430) readonly buffer NormGate { uint16_t v[]; } norm_gate;
 layout(set = 0, binding = 12, std430) readonly buffer NormWeight { uint16_t v[]; } norm_w;
+#ifdef GDN_DVSPLIT4
+// Per-row f32 ov*ov partials for the follow-on norm-apply kernel
+// ([B*Hv, 128] floats).
+layout(set = 0, binding = 13, std430) buffer SsqBuf { float v[]; } ssq_buf;
+#endif
 #ifdef GDN_INPROJ_BA_FUSED
 layout(set = 0, binding = 13, std430) readonly buffer BaSA     { uint16_t v[]; } ba_sa;
 layout(set = 0, binding = 14, std430) readonly buffer BaBA     { uint16_t v[]; } ba_ba;
@@ -385,7 +402,13 @@ vec2 gdn_compute_gates(uint head) {
 #endif
 
 void main() {
+#ifdef GDN_DVSPLIT4
+  // 4 workgroups per head: slice selects this workgroup's 32 Dv rows.
+  uint head = gl_WorkGroupID.x >> 2u;
+  const uint row_base = (gl_WorkGroupID.x & 3u) << 5u;
+#else
   uint head = gl_WorkGroupID.x;
+#endif
   uint hv = params.matrix_k;
   if (head >= hv) {
     return;
@@ -430,13 +453,52 @@ void main() {
   uint head_base = head * 128u * 128u;
   uint s_in_base_q = (params.shape[1] + head_base) >> 2u;
   uint s_out_base_q = (params.shape[2] + head_base) >> 2u;
+#ifdef GDN_DVSPLIT4
+  // 8 subgroups x 4 rows cover this slice's 32 rows.
+  uint r0 = row_base + sg;
+  uint r1 = row_base + sg + 8u;
+  uint r2 = row_base + sg + 16u;
+  uint r3 = row_base + sg + 24u;
+#else
   uint r0 = sg;
   uint r1 = sg + 32u;
   uint r2 = sg + 64u;
   uint r3 = sg + 96u;
+#endif
   vec4 w0, w1, w2, w3;
 #endif
   uint16_t act_val = uint16_t(0u);
+#ifdef GDN_DVSPLIT4
+  // 256 threads: tid 0..127 conv Q, 128..255 conv K; tid 0..127 then conv V.
+  // conv_state_out is written by slice 0 only (its conv results equal the
+  // other slices', so the carry-out lands exactly once per channel).
+  {
+    const uint key_dim = params.rhs_size;
+    const uint c = tid & 127u;
+    bool lead = true;
+#ifdef GDN_POW2_TRIM
+    lead = (head & ((1u << gqa_shift) - 1u)) == 0u;
+#else
+    if (params.in_strides[3] != 0u) {
+      lead = (head % params.in_strides[2]) %
+              (params.in_strides[2] / params.in_strides[3]) ==
+          0u;
+    }
+#endif
+    const bool is_slice0 = (row_base == 0u);
+    uint ch = (tid < 128u) ? (khead * 128u + c)
+                           : (key_dim + khead * 128u + c);
+    act_val = gdn_conv_channel_and_state(ch, lead && is_slice0);
+    float v_act = bf16_load(act_val);
+    s_norm_buf[tid] = v_act * v_act;
+    if (tid < 128u) {
+      // act_val keeps the q conv result for the QK-norm stage below.
+      uint16_t v_val = gdn_conv_channel_and_state(
+          2u * key_dim + head * 128u + c, is_slice0);
+      sv[c] = bf16_load(v_val);
+    }
+  }
+#else
   if (tid < 384u) {
     const uint key_dim = params.rhs_size;
     const uint c = tid & 127u;
@@ -519,6 +581,7 @@ void main() {
     w3 = s_in.v[s_in_base_q + r3 * 32u + lane];
   }
 #endif
+#endif /* !GDN_DVSPLIT4 */
   barrier();
 
 #ifdef GDN_SG32_FAST
@@ -681,6 +744,16 @@ void main() {
   }
   barrier();
 
+#ifdef GDN_DVSPLIT4
+  // Stage this slice's bf16-rounded outputs and their per-row squares: the
+  // norm-apply kernel replays the fused epilogue's exact stride-64..1
+  // tree_reduce32 over all 128 rows, so the rms result is bit-identical.
+  if (tid < 32u) {
+    uint r = row_base + tid;
+    y_buf.v[params.output_offset + head * 128u + r] = bf16_store(so[r]);
+    ssq_buf.v[head * 128u + r] = s_norm_buf[r];
+  }
+#else
   // Phase 3: Gated RMSNorm epilogue with zero extra barriers (SGs 0..3 each
   // run the exact stride-64..1 tree_reduce32, bit-identical to gdn_norm_epilogue).
   if (tid < 128u) {
@@ -719,4 +792,5 @@ void main() {
         gdn_conv_bf16_store(prod);
 #endif
   }
+#endif /* !GDN_DVSPLIT4 */
 }

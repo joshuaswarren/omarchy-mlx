@@ -24000,6 +24000,62 @@ void GdnConvDeltaUpdate::eval_gpu(
         ? omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16Sg32Fast
         : omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16Sg32;
   }
+  // 4-way Dv-split pair: at small B*Hv one workgroup per head leaves half the
+  // cores idle inside the dispatch; splitting each head's 128 rows across 4
+  // workgroups restores occupancy. The gated-RMSNorm epilogue runs as the
+  // follow-on GatedDeltaNormApplyBF16Sg32 dispatch (bit-identical; replays the
+  // fused kernel's exact reduction order). MLX_OMARCHY_GDN_DVSPLIT=0 disables.
+  if (kernel == omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16Sg32Fast) {
+    const char* dvsplit_env = omarchy::env_str("MLX_OMARCHY_GDN_DVSPLIT");
+    const bool dvsplit = (dvsplit_env != nullptr && dvsplit_env[0] != '\0')
+        ? (std::strcmp(dvsplit_env, "0") != 0)
+        : omarchy::gdn_conv_dvsplit_default(device_name);
+    if (dvsplit && encoder.device().compute().binding_limit() >= 14u) {
+      // [B*Hv, 128] f32 per-row ov*ov partials for the norm-apply kernel.
+      array ssq(
+          Shape{static_cast<int>(static_cast<size_t>(B) * Hv * 128u)},
+          float32,
+          nullptr,
+          {});
+      ssq.set_data(allocate_omarchy(ssq.nbytes()));
+      encoder.add_temporary(ssq);
+      std::array<omarchy::ComputeBinding, 14> split_bindings{
+          binding(in_state),
+          binding(in_x),
+          binding(in_w),
+          binding(a_in),
+          binding(b_in),
+          binding(h0),
+          binding(out),
+          binding(hf),
+          binding(A_log),
+          binding(dt_bias),
+          binding(conv_state_out),
+          binding(norm_gate),
+          binding(norm_weight),
+          binding(ssq)};
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::GatedDeltaDecodeConvNormSplit4BF16Sg32Fast,
+          split_bindings,
+          params,
+          static_cast<uint32_t>(B * Hv * 4u),
+          1,
+          1);
+      std::array<omarchy::ComputeBinding, 4> apply_bindings{
+          binding(out),
+          binding(norm_gate),
+          binding(norm_weight),
+          binding(ssq)};
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::GatedDeltaNormApplyBF16Sg32,
+          apply_bindings,
+          params,
+          static_cast<uint32_t>(B * Hv),
+          1,
+          1);
+      return;
+    }
+  }
   encoder.dispatch_compute(
       kernel,
       std::span<const omarchy::ComputeBinding>(bindings.data(), with_norm ? 13u : 11u),
