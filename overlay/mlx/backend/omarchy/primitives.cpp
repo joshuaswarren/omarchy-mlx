@@ -22561,6 +22561,7 @@ bool GreedyHighBits::use_fallback(Stream s) {
 void GreedyHighBits::eval_gpu(
     const std::vector<array>& inputs,
     std::vector<array>& outputs) {
+  const std::string tag = name();
   auto s = stream();
   auto& encoder = omarchy::get_command_encoder(s);
   const auto& caps = encoder.device().capabilities();
@@ -22585,10 +22586,14 @@ void GreedyHighBits::eval_gpu(
     outputs.at(0).copy_shared_buffer(result.at(0));
     return;
   }
+  array& out = outputs.at(0);
+  out.set_data(allocate_omarchy(out.nbytes()));
   omarchy::ComputeParams params;
   params.count = static_cast<uint32_t>(groups);
+  params.lhs_offset = checked_item_offset(w_d, w_d.size(), tag, out);
+  params.output_offset = checked_item_offset(out, out.size(), tag, out);
   std::array<omarchy::ComputeBinding, 2> bindings{
-      binding(w_d), binding(outputs.at(0))};
+      binding(w_d), binding(out)};
   encoder.dispatch_compute(
       omarchy::ComputeKernel::GreedyHighBitsU32,
       bindings,
