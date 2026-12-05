@@ -573,6 +573,10 @@
 #include "qmm_coopmat_m16_x32_fn_ldspad.h"
 #include "qmm_coopmat_m16_x32_fn_chunk.h"
 #include "qmm_coopmat_m16_x32_fn_chunk_pad.h"
+#include "qmm_coopmat_xbf16_fn.h"
+#include "qmm_coopmat_m16_xbf16_fn.h"
+#include "qmm_coopmat_xbf16_fn_q4g32.h"
+#include "qmm_coopmat_m16_xbf16_fn_q4g32.h"
 #include "qmm_coopmat_x32_fn_rswap.h"
 #include "qmm_coopmat_x32_fn_g2.h"
 #include "qmm_coopmat_x32_fn_g4.h"
@@ -2180,6 +2184,18 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_coopmat_m16_x32_fn_chunk_pad,
           qmm_coopmat_m16_x32_fn_chunk_pad_size};
+    case ComputeKernel::QmmPrefillCoopmatBF16Xbf16FullN:
+      return {qmm_coopmat_xbf16_fn, qmm_coopmat_xbf16_fn_size};
+    case ComputeKernel::QmmPrefillCoopmatM16BF16Xbf16FullN:
+      return {
+          qmm_coopmat_m16_xbf16_fn, qmm_coopmat_m16_xbf16_fn_size};
+    case ComputeKernel::QmmPrefillCoopmatBF16Xbf16FullNQ4G32:
+      return {
+          qmm_coopmat_xbf16_fn_q4g32, qmm_coopmat_xbf16_fn_q4g32_size};
+    case ComputeKernel::QmmPrefillCoopmatM16BF16Xbf16FullNQ4G32:
+      return {
+          qmm_coopmat_m16_xbf16_fn_q4g32,
+          qmm_coopmat_m16_xbf16_fn_q4g32_size};
     case ComputeKernel::QmmPrefillCoopmatBF16X32FullNRasterSwap:
       return {qmm_coopmat_x32_fn_rswap, qmm_coopmat_x32_fn_rswap_size};
     case ComputeKernel::QmmPrefillCoopmatBF16X32FullNRasterG2:

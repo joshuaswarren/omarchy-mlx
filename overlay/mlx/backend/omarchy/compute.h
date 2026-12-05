@@ -2100,6 +2100,10 @@ enum class ComputeKernel : uint16_t {
   // prefill shapes (shaders/fast_add_rms_norm_bf16_vec4.comp, 256 threads,
   // single-pass register cache up to row_length == 8192).
   FastAddRmsNormBF16Vec4,
+  QmmPrefillCoopmatBF16Xbf16FullN,
+  QmmPrefillCoopmatM16BF16Xbf16FullN,
+  QmmPrefillCoopmatBF16Xbf16FullNQ4G32,
+  QmmPrefillCoopmatM16BF16Xbf16FullNQ4G32,
   Count,
 };
 

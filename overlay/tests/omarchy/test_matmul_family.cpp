@@ -4930,6 +4930,9 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
       {128, 2048, "MLX_OMARCHY_QMM_TWON",
           omarchy::ComputeKernel::QmmPrefillCoopmatBF16X32FullNTwoN,
           "TwoN"},
+      {16, 256, "MLX_OMARCHY_QMM_XBF16",
+          omarchy::ComputeKernel::QmmPrefillCoopmatM16BF16Xbf16FullN,
+          "M16Xbf16FullN"},
   };
 
   for (const auto& pin : pins) {
@@ -4972,6 +4975,26 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
     INFO("pin=", pin.label, " expected kernel id ", expected_id,
         " seen ids: ", seen_kernels(trace));
     CHECK(hit);
+
+    if (std::string(pin.label) == "M16Xbf16FullN") {
+      // The staged-x build must be bit-identical to the widened
+      // direct-load route: same call without the env, then a full
+      // readback compare of the bf16 output words.
+      REQUIRE(evaluation_error(*out_holder).empty());
+      unsetenv("MLX_OMARCHY_QMM_XBF16");
+      array widened = quantized_matmul(
+          x, w_words, scales, biases, true, group_size, bits, "affine",
+          stream);
+      widened.eval();
+      std::vector<float> a_bits = readback_f32(stream, *out_holder);
+      std::vector<float> w_bits = readback_f32(stream, widened);
+      REQUIRE_EQ(a_bits.size(), w_bits.size());
+      CHECK(std::memcmp(a_bits.data(), w_bits.data(),
+            a_bits.size() * sizeof(float)) == 0);
+      // And the trace must not carry a CastBF16F32 dispatch.
+      CHECK(!dispatches(trace,
+            kernel_of(omarchy::ComputeKernel::CastBF16F32)));
+    }
 
     if (std::string(pin.label) == "TwoN") {
       // The TwoN build owns the qmm_tile_two x_slice site: its batched

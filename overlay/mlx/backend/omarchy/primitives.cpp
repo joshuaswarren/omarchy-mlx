@@ -13351,8 +13351,24 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           allow_rows128);
       uint32_t m_groups =
           (params.matrix_m + coopmat_rows - 1u) / coopmat_rows;
+      // Staged-x route (MLX_OMARCHY_QMM_XBF16, read live): bf16 x binds
+      // directly and the kernel widens into the x_s shared tile (exact,
+      // so the k chain is bit-identical to the widened direct-load
+      // path) while the CastBF16F32 dispatch and its f32 buffer never
+      // happen. 16/32-row tiles only: the 64/128-row twins need the
+      // shared budget for the B tile, and 4-bit group 32 keeps its
+      // coverage to the FullN builds that exist. Unset or 0 keeps the
+      // widen + direct-load route; any other value stages where this
+      // table covers the (rows, format, full_n) pick.
+      const bool xbf16_staged = [&] {
+        const char* e = omarchy::env_str("MLX_OMARCHY_QMM_XBF16");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+      }() &&
+          (coopmat_rows == 16u || coopmat_rows == 32u) &&
+          ((bits_ == 4 && group_size_ == 64) ||
+           (bits_ == 4 && group_size_ == 32 && full_n));
       array x_f32(x_d.shape(), float32, nullptr, {});
-      {
+      if (!xbf16_staged) {
         // Direct-global-load A: widen bf16 x to f32 once (the widening
         // is exact, so the kernel k chain is bit-identical to the
         // staged path), then the shader coopMatLoads A tiles straight
@@ -13410,7 +13426,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         params.lhs_offset = 0;
       }
       auto qmm_bindings = bindings;
-      qmm_bindings[0] = binding(x_f32);
+      if (!xbf16_staged) {
+        qmm_bindings[0] = binding(x_f32);
+      }
       // Prefill-axes experiments (receipts/2026-10-03-prefill-axes): env-
       // selected rasterization-order / issue-quality twins of the 32-row
       // FullN route. Every twin keeps the per-output ascending-k chain,
@@ -13436,6 +13454,35 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               const omarchy::ComputeParams& cp) {
         const uint32_t m_groups =
             (cp.matrix_m + coopmat_rows - 1u) / coopmat_rows;
+      if (xbf16_staged) {
+        // Staged-x pick: the raster/chunk/pad twins are X_F32 direct-
+        // load experiments and stay out of scope here; the staged
+        // build is the plain shipped mapping at the same tile.
+        const omarchy::ComputeKernel staged_kernel =
+            group_size_ == 32
+                ? (coopmat_rows == 16u
+                       ? omarchy::ComputeKernel::
+                             QmmPrefillCoopmatM16BF16Xbf16FullNQ4G32
+                       : omarchy::ComputeKernel::
+                             QmmPrefillCoopmatBF16Xbf16FullNQ4G32)
+                : full_n
+                ? (coopmat_rows == 16u
+                       ? omarchy::ComputeKernel::
+                             QmmPrefillCoopmatM16BF16Xbf16FullN
+                       : omarchy::ComputeKernel::
+                             QmmPrefillCoopmatBF16Xbf16FullN)
+                : (coopmat_rows == 16u
+                       ? omarchy::ComputeKernel::QmmPrefillCoopmatM16BF16
+                       : omarchy::ComputeKernel::QmmPrefillCoopmatBF16);
+        encoder.dispatch_compute(
+            staged_kernel,
+            cb,
+            cp,
+            std::min(n_groups, omarchy::kMaxComputeGroupCountX),
+            std::min(m_groups, omarchy::kMaxComputeGroupCountX),
+            1u);
+        return;
+      }
       if (!q4_g64_transpose) {
         // Other formats: the default route of each shape only (32-row
         // g4 raster with the padded B tile, else the shipped mappings);
