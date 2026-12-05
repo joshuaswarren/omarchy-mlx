@@ -25793,7 +25793,6 @@ void ScaledDotProductAttention::eval_gpu(
         static_cast<uint64_t>(v.shape(0)) * v.strides()[0] < (1ull << 31) &&
         static_cast<uint64_t>(q.shape(0)) * q.strides()[0] < (1ull << 31)) {
       constexpr uint32_t kCausalFlashWgRows = 32u;
-      out.set_data(allocate_omarchy(out.nbytes()));
       omarchy::ComputeParams params;
       params.matrix_m = checked_u32(q_len, tag, out);
       params.matrix_n = checked_u32(k_len, tag, out);
@@ -25802,30 +25801,66 @@ void ScaledDotProductAttention::eval_gpu(
       params.lhs_offset = checked_item_offset(q, q.size(), tag, out);
       params.rhs_offset = checked_item_offset(k, k.size(), tag, out);
       params.aux_offset = checked_item_offset(v, v.size(), tag, out);
-      params.output_offset = checked_item_offset(out, out.size(), tag, out);
       params.q_rowstride = checked_u32(q.strides()[2], tag, out);
       params.k_rowstride = checked_u32(k.strides()[2], tag, out);
       params.v_rowstride = checked_u32(v.strides()[2], tag, out);
-      params.o_rowstride = checked_u32(out.strides()[2], tag, out);
       params.q_headstride = checked_u32(q.strides()[1], tag, out);
       params.k_headstride = checked_u32(k.strides()[1], tag, out);
       params.v_headstride = checked_u32(v.strides()[1], tag, out);
       params.q_batchstride = checked_u32(q.strides()[0], tag, out);
       params.k_batchstride = checked_u32(k.strides()[0], tag, out);
       params.v_batchstride = checked_u32(v.strides()[0], tag, out);
-      std::array<omarchy::ComputeBinding, 4> cf_bindings{
-          binding(q), binding(k), binding(v), binding(out)};
       if (steel_selected) {
         constexpr uint32_t kSteelWgRows = 64u;
+        const uint32_t wg_x =
+            (static_cast<uint32_t>(q_len) + kSteelWgRows - 1u) / kSteelWgRows;
+        if (batch == 1) {
+          if (const array* transpose_plan =
+                  omarchy::find_sdpa_transpose_out(out);
+              transpose_plan != nullptr &&
+              transpose_plan->shape() == Shape{1, q_len, heads * head_dim} &&
+              transpose_plan->dtype() == bfloat16 &&
+              transpose_plan->primitive().stream() == s &&
+              transpose_plan->data_shared_ptr() == nullptr) {
+            array& transpose_out = const_cast<array&>(*transpose_plan);
+            transpose_out.set_data(allocate_omarchy(transpose_out.nbytes()));
+            encoder.add_temporary(transpose_out);
+            params.output_offset = checked_item_offset(
+                transpose_out, transpose_out.size(), tag, out);
+            params.o_rowstride = checked_u32(heads * head_dim, tag, out);
+            params.out_strides[1] = checked_u32(head_dim, tag, out);
+            std::array<omarchy::ComputeBinding, 4> transpose_bindings{
+                binding(q), binding(k), binding(v), binding(transpose_out)};
+            encoder.dispatch_compute(
+                omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Steel,
+                transpose_bindings,
+                params,
+                wg_x,
+                static_cast<uint32_t>(heads),
+                1u);
+            omarchy::commit_sdpa_transpose_out(out);
+            return;
+          }
+        }
+        out.set_data(allocate_omarchy(out.nbytes()));
+        params.output_offset = checked_item_offset(out, out.size(), tag, out);
+        params.o_rowstride = checked_u32(out.strides()[2], tag, out);
+        std::array<omarchy::ComputeBinding, 4> cf_bindings{
+            binding(q), binding(k), binding(v), binding(out)};
         encoder.dispatch_compute(
             omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Steel,
             cf_bindings,
             params,
-            (static_cast<uint32_t>(q_len) + kSteelWgRows - 1u) / kSteelWgRows,
+            wg_x,
             static_cast<uint32_t>(heads),
             static_cast<uint32_t>(batch));
         return;
       }
+      out.set_data(allocate_omarchy(out.nbytes()));
+      params.output_offset = checked_item_offset(out, out.size(), tag, out);
+      params.o_rowstride = checked_u32(out.strides()[2], tag, out);
+      std::array<omarchy::ComputeBinding, 4> cf_bindings{
+          binding(q), binding(k), binding(v), binding(out)};
       // Q_CHUNK=8 twin (eight Q panels live, reused across the four
       // key-blocks of a tile; same add order, so output is bit-identical).
       // MLX_OMARCHY_SDPA_FLASH_QCHUNK=0 restores the 16-panel kernel.

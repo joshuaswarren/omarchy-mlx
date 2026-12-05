@@ -1564,6 +1564,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_QMM_RESIDUAL_NORM"));
   mix_env(std::getenv("MLX_OMARCHY_ROPE_EPI"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_OUTGATE"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_TRANSPOSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_ADD_NORM_FUSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_ROPE_NORM_FOLD"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_ONLINE_ROPE"));
@@ -3121,7 +3122,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           is_op(&node, typeid(Sigmoid)) ||
           is_op(&node, typeid(fast::RoPE)) ||
           is_op(&node, typeid(fast::Quantize)) ||
-          is_op(&node, typeid(fast::RMSNorm))) {
+          is_op(&node, typeid(fast::RMSNorm)) ||
+          is_op(&node, typeid(fast::ScaledDotProductAttention))) {
         anchor = true;
         break;
       }
@@ -6335,7 +6337,13 @@ void commit_sdpa_transpose_out(const array& out) {
   }
   auto it = eager_state->sdpa_transpose_plans.find(out.id());
   if (it != eager_state->sdpa_transpose_plans.end()) {
-    eager_state->sdpa_transpose_folds[it->second].fired = true;
+    auto& fold = eager_state->sdpa_transpose_folds[it->second];
+    fold.fired = true;
+    // Release the planner's handles immediately once SDPA has allocated and
+    // written reshape's buffer; otherwise every folded layer's (1, S, H*D)
+    // buffer stays pinned until ~EagerFusionScope() (+1.15 GB at 4k prefill).
+    fold.reshape = array(0.0f);
+    fold.chain.clear();
   }
 }
 
