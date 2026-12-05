@@ -90,10 +90,13 @@ void main() {
   float df6 = 0.0, dm6 = 0.0;
   float df7 = 0.0, dm7 = 0.0;
 
-  if (R == 64u) {
+  if (R == 64u && (params.flags & 1u) != 0u) {
     // Pairwise-adjacent accumulation (lane covers elements 2*lane, 2*lane+1,
     // x-term fma'd into the rounded y-product) — bit-identical to the
-    // R64Vec2Sg32 kernel that serves every N == 1 call at R == 64.
+    // R64Vec2Sg32 kernel. Flag bit 0 is set only when an N == 1 call at
+    // this R would dispatch that kernel (vec2 enabled and the operand
+    // element offsets even); otherwise the single-token reference walks
+    // (lane, lane+32) like the generic Sg32 branch below.
     uint p = 2u * lane;
     float wf_x = wf_data.values[wf_base + p];
     float wf_y = wf_data.values[wf_base + p + 1u];
