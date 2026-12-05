@@ -5422,6 +5422,8 @@ void dispatch_gather_qmm(
     int fp4_mx_lanes_mode = (fp_caps.device_name.find("G17C") !=
                                    std::string::npos ||
                                fp_caps.device_name.find("G13C") !=
+                                   std::string::npos ||
+                               fp_caps.device_name.find("G13D") !=
                                    std::string::npos)
         ? 16
         : 32;

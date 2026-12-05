@@ -55,6 +55,11 @@ inline uint32_t apple_gpu_cores(const std::string& device_name) {
   if (device_name == "Apple M1 Max (G13C C0)") {
     return 32u;
   }
+  if (device_name.find("G13D") != std::string::npos) {
+    // Apple M1 Ultra (t6002): 64-core GPU (dual fused G13C; binned 48-core
+    // clears the floor sooner, conservative direction same as G16S/G14C).
+    return 64u;
+  }
   if (device_name == "Apple M2 Max (G14C B1)") {
     return 38u;
   }
