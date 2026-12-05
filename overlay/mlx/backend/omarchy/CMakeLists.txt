@@ -1336,6 +1336,8 @@ omarchy_shader(gather_qmm_mxfp4_l8s8_bf16 shaders/gather_qmm_mxfp4_lanes.comp -D
 omarchy_shader(gather_qmm_mxfp4_l16s8_bf16 shaders/gather_qmm_mxfp4_lanes.comp -DLANES_PER_ROW=16 -DSUBGROUPS=8)
 omarchy_shader(gather_qmm_nvfp4_group4_l8s8_bf16 shaders/gather_qmm_nvfp4_group4_lanes.comp -DLANES_PER_ROW=8 -DSUBGROUPS=8)
 omarchy_shader(gather_qmm_nvfp4_group4_l16s8_bf16 shaders/gather_qmm_nvfp4_group4_lanes.comp -DLANES_PER_ROW=16 -DSUBGROUPS=8)
+omarchy_shader(gather_qmm_mxfp4_group4_l8s8_bf16 shaders/gather_qmm_mxfp4_group4_lanes.comp -DLANES_PER_ROW=8 -DSUBGROUPS=8)
+omarchy_shader(gather_qmm_mxfp4_group4_l16s8_bf16 shaders/gather_qmm_mxfp4_group4_lanes.comp -DLANES_PER_ROW=16 -DSUBGROUPS=8)
 omarchy_shader(qmm_vec_q4_batch2_w2_s8_bf16 shaders/qmm_vec_q4_batch_w2.comp -DBATCH_ROWS=2 -DSLOTS_PER_GROUP=8u)
 omarchy_shader(qmm_vec_q4_batch3_w2_s8_bf16 shaders/qmm_vec_q4_batch_w2.comp -DBATCH_ROWS=3 -DSLOTS_PER_GROUP=8u)
 omarchy_shader(qmm_vec_q4_batch4_w2_inline_s8_bf16 shaders/qmm_vec_q4_batch_w2.comp -DBATCH_ROWS=4 -DSLOTS_PER_GROUP=8u -DINLINE_B4=1)
