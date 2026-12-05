@@ -5338,10 +5338,19 @@ void dispatch_gather_qmm(
         fp4_g4_lanes_mode = 8;
       }
     }
-    // The MXFP4 (group-32 e8m0) lanes site steers independently:
-    // MLX_OMARCHY_GATHER_MXFP4_LANES overrides whatever
-    // MLX_OMARCHY_GATHER_NVFP4_LANES/default resolved for the direct path.
-    int fp4_mx_lanes_mode = fp4_lanes_mode;
+    // The MXFP4 (group-32 e8m0) lanes site steers independently of nvfp4.
+    // Default on lanes-16 on Apple G17C (M5 Max) and G13C (M1 Max): the
+    // 2026-12-05 M1 Max matched A/B measured lanes-16 ~10% faster than
+    // Fp4W2R4S8 (and ~6% over lanes-8) at mxfp4 decode shapes. The group-32
+    // e8m0 scale layout makes 16 lanes/row profitable where the nvfp4
+    // group-16 e4m3 path prefers 8. MLX_OMARCHY_GATHER_MXFP4_LANES=8/16
+    // forces a lanes kernel, =0/32 keeps the W2 kernels, on any part.
+    int fp4_mx_lanes_mode = (fp_caps.device_name.find("G17C") !=
+                                   std::string::npos ||
+                               fp_caps.device_name.find("G13C") !=
+                                   std::string::npos)
+        ? 16
+        : 32;
     const char* fp4_mx_lanes_str =
         omarchy::env_str("MLX_OMARCHY_GATHER_MXFP4_LANES");
     if (fp4_mx_lanes_str != nullptr && fp4_mx_lanes_str[0] != '\0') {
