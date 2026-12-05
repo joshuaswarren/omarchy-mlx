@@ -13356,17 +13356,18 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       // so the k chain is bit-identical to the widened direct-load
       // path) while the CastBF16F32 dispatch and its f32 buffer never
       // happen. 16/32-row tiles only: the 64/128-row twins need the
-      // shared budget for the B tile, and 4-bit group 32 keeps its
-      // coverage to the FullN builds that exist. Unset or 0 keeps the
-      // widen + direct-load route; any other value stages where this
+      // shared budget for the B tile, and only the FullN builds have
+      // staged twins (a non-FullN pick would bind raw bf16 x to an
+      // X_F32 direct-load kernel). Unset or 0 keeps the widen +
+      // direct-load route; any other value stages where this
       // table covers the (rows, format, full_n) pick.
       const bool xbf16_staged = [&] {
         const char* e = omarchy::env_str("MLX_OMARCHY_QMM_XBF16");
         return e != nullptr && e[0] != '\0' && e[0] != '0';
       }() &&
           (coopmat_rows == 16u || coopmat_rows == 32u) &&
-          ((bits_ == 4 && group_size_ == 64) ||
-           (bits_ == 4 && group_size_ == 32 && full_n));
+          bits_ == 4 && full_n &&
+          (group_size_ == 64 || group_size_ == 32);
       array x_f32(x_d.shape(), float32, nullptr, {});
       if (!xbf16_staged) {
         // Direct-global-load A: widen bf16 x to f32 once (the widening
