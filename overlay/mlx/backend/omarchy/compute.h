@@ -2095,6 +2095,11 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count.
   FastRopeNormPairSg128BF16,
   MoeWeightedSumBF16,
+  // Zero-barrier 128-thread (4x subgroup-32, 4 rows/WG) bf16 RMSNorm + scale
+  // and RMSNorm + SwiGLU gate for row_length == 128 (0-ULP bit-identical to
+  // FastNormGatedBF16 / FastNormGatedOnlyBF16). Appended before Count.
+  FastNormGatedSg128BF16,
+  FastNormGatedOnlySg128BF16,
   Count,
 };
 

@@ -1,0 +1,151 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Zero-barrier 128-thread (4x subgroup-32, 4 rows per workgroup) bf16
+// RMSNorm + SwiGLU gate (GATED_ONLY=1) and RMSNorm + scalar multiply
+// (SCALED_ONLY=1) for row_length == 128.
+//
+// Replaces the 256-thread shared-tree kernel (10 barriers/row, 50% idle lanes
+// at width 128, double input read) with register-cached 4-element-per-lane
+// coalesced loads and an exact 128-element binary reduction tree:
+//   ((x[lane]^2 + x[lane+64]^2) + (x[lane+32]^2 + x[lane+96]^2))
+//   followed by subgroupShuffleXor(16, 8, 4, 2, 1) and subgroupBroadcast(0).
+//
+// Numerics: 0-ULP bit-identical to FastNormGatedOnlyBF16 / FastNormGatedBF16.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Input {
+  uint16_t values[];
+} input_data;
+layout(set = 0, binding = 1, std430) readonly buffer Weight {
+  uint16_t values[];
+} weight_data;
+layout(set = 0, binding = 2, std430) readonly buffer Gate {
+  uint16_t values[];
+} gate_data;
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+} params;
+
+float bf16_load(uint16_t bits) {
+  return uintBitsToFloat(uint(bits) << 16u);
+}
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+uint16_t emit_elem(
+    uint row,
+    uint idx,
+    float value,
+    float weight,
+    float norm,
+    float scale) {
+  precise float norm_weight = norm * weight;
+  precise float result = value * norm_weight;
+  float normed = bf16_load(bf16_store(result));
+#ifdef GATED_ONLY
+  float gate = bf16_load(gate_data.values[params.aux_offset + row * 128u + idx]);
+  float sigmoid_value = 1.0 / (1.0 + exp(-gate));
+  precise float silu = gate * sigmoid_value;
+  precise float prod = silu * normed;
+  return bf16_store(prod);
+#else
+  return bf16_store(normed * scale);
+#endif
+}
+
+void main() {
+  const uint lane = gl_SubgroupInvocationID;
+  const uint sg = gl_SubgroupID;
+  const float eps = params.alpha;
+
+#ifndef GATED_ONLY
+  const float scale = bf16_load(bf16_store(params.beta));
+#else
+  const float scale = 0.0;
+#endif
+
+  float w0, w1, w2, w3;
+  if (params.lhs_size == 1u) {
+    float ws = bf16_load(weight_data.values[params.rhs_offset]);
+    w0 = ws;
+    w1 = ws;
+    w2 = ws;
+    w3 = ws;
+  } else {
+    w0 = bf16_load(weight_data.values[params.rhs_offset + lane]);
+    w1 = bf16_load(weight_data.values[params.rhs_offset + lane + 32u]);
+    w2 = bf16_load(weight_data.values[params.rhs_offset + lane + 64u]);
+    w3 = bf16_load(weight_data.values[params.rhs_offset + lane + 96u]);
+  }
+
+  for (uint row = gl_WorkGroupID.x * 4u + sg; row < params.output_size;
+       row += gl_NumWorkGroups.x * 4u) {
+    const uint in_base = params.lhs_offset + row * 128u;
+    const float x0 = bf16_load(input_data.values[in_base + lane]);
+    const float x1 = bf16_load(input_data.values[in_base + lane + 32u]);
+    const float x2 = bf16_load(input_data.values[in_base + lane + 64u]);
+    const float x3 = bf16_load(input_data.values[in_base + lane + 96u]);
+
+    // Match fast_norm_gated.comp's 256-thread shared-memory tree at width 128:
+    // stride=64 pairs (i, i+64), stride=32 pairs (i, i+32), then 16/8/4/2/1.
+    precise float sq0 = x0 * x0;
+    precise float sq1 = x1 * x1;
+    precise float sq2 = x2 * x2;
+    precise float sq3 = x3 * x3;
+    precise float s64_0 = sq0 + sq2;
+    precise float s64_1 = sq1 + sq3;
+    precise float s = s64_0 + s64_1;
+    s += subgroupShuffleXor(s, 16u);
+    s += subgroupShuffleXor(s, 8u);
+    s += subgroupShuffleXor(s, 4u);
+    s += subgroupShuffleXor(s, 2u);
+    s += subgroupShuffleXor(s, 1u);
+    const float row_sum = subgroupBroadcast(s, 0u);
+    const float norm = inversesqrt(row_sum / 128.0 + eps);
+
+    const uint out_base = params.output_offset + row * 128u;
+    output_data.values[out_base + lane] =
+        emit_elem(row, lane, x0, w0, norm, scale);
+    output_data.values[out_base + lane + 32u] =
+        emit_elem(row, lane + 32u, x1, w1, norm, scale);
+    output_data.values[out_base + lane + 64u] =
+        emit_elem(row, lane + 64u, x2, w2, norm, scale);
+    output_data.values[out_base + lane + 96u] =
+        emit_elem(row, lane + 96u, x3, w3, norm, scale);
+  }
+}

@@ -22082,6 +22082,40 @@ void RMSNormGated::eval_gpu(
       binding(x), binding(w), binding(gate), binding(out)};
   const bool apple_norm = apple_norm_enabled(
       encoder.device(), row_length, out.size() / row_length);
+  const auto& ng_caps = encoder.device().capabilities();
+  constexpr VkSubgroupFeatureFlags kNgSgOps =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+      VK_SUBGROUP_FEATURE_BALLOT_BIT;
+  const char* ng_sg128_env = omarchy::env_str("MLX_OMARCHY_NORM_GATED_SG128");
+  const bool ng_sg128_req = ng_sg128_env != nullptr
+      ? omarchy::env_flag("MLX_OMARCHY_NORM_GATED_SG128")
+      : (ng_caps.device_name.find("G16S") != std::string::npos);
+  const bool ng_sg128 = !apple_norm && row_length == 128 && ng_sg128_req &&
+      ng_caps.storage_buffer_16bit_access &&
+      (ng_caps.subgroup_size == 32u ||
+       ng_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (ng_caps.subgroup_operations & kNgSgOps) == kNgSgOps;
+  if (ng_sg128) {
+    const auto& hw = encoder.device().hardware_capabilities();
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        ng_caps,
+        true,
+        "FastNormGatedOnlySg128BF16",
+        "storage_buffer_16bit_access+subgroup32+SHUFFLE+BALLOT",
+        hw.storage_buffer_16bit_access &&
+            (hw.subgroup_size == 32u ||
+             hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+            (hw.subgroup_operations & kNgSgOps) == kNgSgOps);
+    const uint32_t wg_x = std::min(
+        (params.output_size - 1u) / 4u + 1u, omarchy::kMaxComputeGroupCountX);
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::FastNormGatedOnlySg128BF16,
+        bindings,
+        params,
+        wg_x);
+    return;
+  }
   encoder.dispatch_compute(
       apple_norm ? omarchy::ComputeKernel::FastNormGatedOnlyAppleBF16
                  : omarchy::ComputeKernel::FastNormGatedOnlyBF16,
@@ -22136,6 +22170,40 @@ void RMSNormScaled::eval_gpu(
       binding(x), binding(w), binding(out), binding(out)};
   const bool apple_norm = apple_norm_enabled(
       encoder.device(), row_length, out.size() / row_length);
+  const auto& ns_caps = encoder.device().capabilities();
+  constexpr VkSubgroupFeatureFlags kNsSgOps =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+      VK_SUBGROUP_FEATURE_BALLOT_BIT;
+  const char* ns_sg128_env = omarchy::env_str("MLX_OMARCHY_NORM_GATED_SG128");
+  const bool ns_sg128_req = ns_sg128_env != nullptr
+      ? omarchy::env_flag("MLX_OMARCHY_NORM_GATED_SG128")
+      : (ns_caps.device_name.find("G16S") != std::string::npos);
+  const bool ns_sg128 = !apple_norm && row_length == 128 && ns_sg128_req &&
+      ns_caps.storage_buffer_16bit_access &&
+      (ns_caps.subgroup_size == 32u ||
+       ns_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (ns_caps.subgroup_operations & kNsSgOps) == kNsSgOps;
+  if (ns_sg128) {
+    const auto& hw = encoder.device().hardware_capabilities();
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        ns_caps,
+        true,
+        "FastNormGatedSg128BF16",
+        "storage_buffer_16bit_access+subgroup32+SHUFFLE+BALLOT",
+        hw.storage_buffer_16bit_access &&
+            (hw.subgroup_size == 32u ||
+             hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+            (hw.subgroup_operations & kNsSgOps) == kNsSgOps);
+    const uint32_t wg_x = std::min(
+        (params.output_size - 1u) / 4u + 1u, omarchy::kMaxComputeGroupCountX);
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::FastNormGatedSg128BF16,
+        bindings,
+        params,
+        wg_x);
+    return;
+  }
   encoder.dispatch_compute(
       apple_norm ? omarchy::ComputeKernel::FastNormGatedAppleBF16
                  : omarchy::ComputeKernel::FastNormGatedBF16,

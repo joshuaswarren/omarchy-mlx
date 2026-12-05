@@ -528,6 +528,8 @@
 #include "fast_norm_gated_only_bf16.h"
 #include "fast_norm_gated_apple_bf16.h"
 #include "fast_norm_gated_only_apple_bf16.h"
+#include "fast_norm_gated_sg128_bf16.h"
+#include "fast_norm_gated_only_sg128_bf16.h"
 #include "gdn_conv_decode_bf16.h"
 #include "gdn_conv_decode_apple_bf16.h"
 #include "qmm_vec_greedy_bf16.h"
@@ -2262,6 +2264,11 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::FastNormGatedOnlyAppleBF16:
       return {fast_norm_gated_only_apple_bf16,
               fast_norm_gated_only_apple_bf16_size};
+    case ComputeKernel::FastNormGatedSg128BF16:
+      return {fast_norm_gated_sg128_bf16, fast_norm_gated_sg128_bf16_size};
+    case ComputeKernel::FastNormGatedOnlySg128BF16:
+      return {fast_norm_gated_only_sg128_bf16,
+              fast_norm_gated_only_sg128_bf16_size};
     case ComputeKernel::GdnConvDecodeBF16:
       return {gdn_conv_decode_bf16, gdn_conv_decode_bf16_size};
     case ComputeKernel::GdnConvDecodeAppleBF16:
@@ -4129,6 +4136,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::FastAddRmsNormAppleBF16:
     case ComputeKernel::FastNormGatedAppleBF16:
     case ComputeKernel::FastNormGatedOnlyAppleBF16:
+    case ComputeKernel::FastNormGatedSg128BF16:
+    case ComputeKernel::FastNormGatedOnlySg128BF16:
     case ComputeKernel::GdnConvDecodeAppleBF16:
     case ComputeKernel::QmmVecGreedyBF16:
     // Decode-native SDPA bf16/composition-exact arms
