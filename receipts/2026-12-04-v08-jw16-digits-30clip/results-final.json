@@ -1,0 +1,788 @@
+{
+ "phases": {
+  "U_unit_tests": {
+   "returncode": 1,
+   "tail": "\n======================================================================\nERROR: test_the_first_submit_gets_the_staging_window (unittest.loader._FailedTest.test_the_first_submit_gets_the_staging_window)\n----------------------------------------------------------------------\nAttributeError: type object 'ResidentAneWorkerTest' has no attribute 'test_the_first_submit_gets_the_staging_window'\n\n======================================================================\nERROR: test_a_submit_near_the_window_end_renews_the_scope (unittest.loader._FailedTest.test_a_submit_near_the_window_end_renews_the_scope)\n----------------------------------------------------------------------\nAttributeError: type object 'ResidentAneWorkerTest' has no attribute 'test_a_submit_near_the_window_end_renews_the_scope'\n\n======================================================================\nERROR: test_an_expired_batch_scope_renews_before_the_next_submit (unittest.loader._FailedTest.test_an_expired_batch_scope_renews_before_the_next_submit)\n----------------------------------------------------------------------\nAttributeError: type object 'ResidentAneWorkerTest' has no attribute 'test_an_expired_batch_scope_renews_before_the_next_submit'\n\n======================================================================\nERROR: test_alive_is_false_once_the_worker_child_has_exited (unittest.loader._FailedTest.test_alive_is_false_once_the_worker_child_has_exited)\n----------------------------------------------------------------------\nAttributeError: type object 'ResidentAneWorkerTest' has no attribute 'test_alive_is_false_once_the_worker_child_has_exited'\n\n======================================================================\nERROR: SessionErrorIsOneRequestTest (unittest.loader._FailedTest.SessionErrorIsOneRequestTest)\n----------------------------------------------------------------------\nAttributeError: module 'test_parakeet_dictation' has no attribute 'SessionErrorIsOneRequestTest'\n\n----------------------------------------------------------------------\nRan 5 tests in 0.001s\n\nFAILED (errors=5)"
+  },
+  "A_first_submit": {
+   "clip": "0_george_0.wav",
+   "elapsed_ms": 2170.0,
+   "ok": false,
+   "kind": "wrong-text",
+   "fatal": false,
+   "ran": true,
+   "exceeded_steady_state_deadline": false,
+   "under_staging_deadline": true,
+   "worker_pid": 2785716
+  },
+  "A_counters": {
+   "worker_starts": 1,
+   "bundle_loads": 1,
+   "device_program_loads": 1,
+   "submissions": 30,
+   "timeouts": 0,
+   "batch_opens": 2,
+   "batch_rounds": 0,
+   "input_bytes": 23220000,
+   "output_bytes": 14422500,
+   "exec_ns": 13192694565,
+   "start_ns": 1180028159,
+   "close_ns": 0
+  },
+  "B": {
+   "window_ms": 300000,
+   "scope_age_s_at_submit": 285.5,
+   "counters_before_idle": {
+    "worker_starts": 1,
+    "bundle_loads": 1,
+    "device_program_loads": 1,
+    "submissions": 30,
+    "timeouts": 0,
+    "batch_opens": 2,
+    "batch_rounds": 0,
+    "input_bytes": 23220000,
+    "output_bytes": 14422500,
+    "exec_ns": 13192694565,
+    "start_ns": 1180028159,
+    "close_ns": 0
+   },
+   "counters_after_submit": {
+    "worker_starts": 1,
+    "bundle_loads": 1,
+    "device_program_loads": 1,
+    "submissions": 31,
+    "timeouts": 0,
+    "batch_opens": 3,
+    "batch_rounds": 30,
+    "input_bytes": 23994000,
+    "output_bytes": 14903250,
+    "exec_ns": 13632747930,
+    "start_ns": 1180028159,
+    "close_ns": 0
+   },
+   "submit_ran": true,
+   "submit_kind": "ok",
+   "submit_elapsed_ms": 462.3,
+   "renewal_fired": true
+  },
+  "C": {
+   "killed_pid": 2785716,
+   "alive_after_kill": false,
+   "rebuild_ran": true,
+   "rebuild_kind": "ok",
+   "new_pid": 2919620,
+   "new_pid_differs": true,
+   "counters_after": {
+    "worker_starts": 1,
+    "bundle_loads": 1,
+    "device_program_loads": 1,
+    "submissions": 1,
+    "timeouts": 0,
+    "batch_opens": 2,
+    "batch_rounds": 0,
+    "input_bytes": 774000,
+    "output_bytes": 480750,
+    "exec_ns": 440743159,
+    "start_ns": 875422608,
+    "close_ns": 0
+   }
+  },
+  "D": {
+   "refused": true,
+   "refusal": "resident worker closed its output",
+   "transcriber_still_open": true,
+   "next_ran": true,
+   "next_submit_kind": "ok"
+  }
+ },
+ "clips": [
+  {
+   "phase": "A",
+   "clip": "0_jackson_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 466.6,
+   "got": "zero",
+   "want": "zero"
+  },
+  {
+   "phase": "A",
+   "clip": "0_nicolas_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 459.0,
+   "got": "v",
+   "want": "zero"
+  },
+  {
+   "phase": "A",
+   "clip": "1_george_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 463.5,
+   "got": "one",
+   "want": "one"
+  },
+  {
+   "phase": "A",
+   "clip": "1_jackson_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 463.4,
+   "got": "why",
+   "want": "one"
+  },
+  {
+   "phase": "A",
+   "clip": "1_nicolas_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 461.0,
+   "got": "one",
+   "want": "one"
+  },
+  {
+   "phase": "A",
+   "clip": "2_george_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 460.8,
+   "got": "two",
+   "want": "two"
+  },
+  {
+   "phase": "A",
+   "clip": "2_jackson_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 462.4,
+   "got": "two",
+   "want": "two"
+  },
+  {
+   "phase": "A",
+   "clip": "2_nicolas_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 460.8,
+   "got": "two",
+   "want": "two"
+  },
+  {
+   "phase": "A",
+   "clip": "3_george_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 462.4,
+   "got": "tree",
+   "want": "three"
+  },
+  {
+   "phase": "A",
+   "clip": "3_jackson_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 462.9,
+   "got": "three",
+   "want": "three"
+  },
+  {
+   "phase": "A",
+   "clip": "3_nicolas_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 457.1,
+   "got": "",
+   "want": "three"
+  },
+  {
+   "phase": "A",
+   "clip": "4_george_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 461.3,
+   "got": "por",
+   "want": "four"
+  },
+  {
+   "phase": "A",
+   "clip": "4_jackson_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 462.4,
+   "got": "four",
+   "want": "four"
+  },
+  {
+   "phase": "A",
+   "clip": "4_nicolas_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 458.9,
+   "got": "oh",
+   "want": "four"
+  },
+  {
+   "phase": "A",
+   "clip": "5_george_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 461.7,
+   "got": "five",
+   "want": "five"
+  },
+  {
+   "phase": "A",
+   "clip": "5_jackson_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 461.5,
+   "got": "five",
+   "want": "five"
+  },
+  {
+   "phase": "A",
+   "clip": "5_nicolas_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 456.5,
+   "got": "oh",
+   "want": "five"
+  },
+  {
+   "phase": "A",
+   "clip": "6_george_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 460.1,
+   "got": "six",
+   "want": "six"
+  },
+  {
+   "phase": "A",
+   "clip": "6_jackson_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 463.2,
+   "got": "sex",
+   "want": "six"
+  },
+  {
+   "phase": "A",
+   "clip": "6_nicolas_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 456.5,
+   "got": "si",
+   "want": "six"
+  },
+  {
+   "phase": "A",
+   "clip": "7_george_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 461.1,
+   "got": "seven",
+   "want": "seven"
+  },
+  {
+   "phase": "A",
+   "clip": "7_jackson_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 463.9,
+   "got": "i've been",
+   "want": "seven"
+  },
+  {
+   "phase": "A",
+   "clip": "7_nicolas_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 456.4,
+   "got": "seven",
+   "want": "seven"
+  },
+  {
+   "phase": "A",
+   "clip": "8_george_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 461.8,
+   "got": "eight",
+   "want": "eight"
+  },
+  {
+   "phase": "A",
+   "clip": "8_jackson_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 460.0,
+   "got": "mm",
+   "want": "eight"
+  },
+  {
+   "phase": "A",
+   "clip": "8_nicolas_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 459.0,
+   "got": "yeah",
+   "want": "eight"
+  },
+  {
+   "phase": "A",
+   "clip": "9_george_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 461.2,
+   "got": "nine",
+   "want": "nine"
+  },
+  {
+   "phase": "A",
+   "clip": "9_jackson_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 462.9,
+   "got": "nine",
+   "want": "nine"
+  },
+  {
+   "phase": "A",
+   "clip": "9_nicolas_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 463.2,
+   "got": "nine",
+   "want": "nine"
+  }
+ ],
+ "outcomes": [
+  {
+   "phase": "A",
+   "clip": "0_george_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 2170.0,
+   "got": "",
+   "want": "zero"
+  },
+  {
+   "phase": "A",
+   "clip": "0_jackson_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 466.6,
+   "got": "zero",
+   "want": "zero"
+  },
+  {
+   "phase": "A",
+   "clip": "0_nicolas_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 459.0,
+   "got": "v",
+   "want": "zero"
+  },
+  {
+   "phase": "A",
+   "clip": "1_george_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 463.5,
+   "got": "one",
+   "want": "one"
+  },
+  {
+   "phase": "A",
+   "clip": "1_jackson_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 463.4,
+   "got": "why",
+   "want": "one"
+  },
+  {
+   "phase": "A",
+   "clip": "1_nicolas_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 461.0,
+   "got": "one",
+   "want": "one"
+  },
+  {
+   "phase": "A",
+   "clip": "2_george_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 460.8,
+   "got": "two",
+   "want": "two"
+  },
+  {
+   "phase": "A",
+   "clip": "2_jackson_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 462.4,
+   "got": "two",
+   "want": "two"
+  },
+  {
+   "phase": "A",
+   "clip": "2_nicolas_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 460.8,
+   "got": "two",
+   "want": "two"
+  },
+  {
+   "phase": "A",
+   "clip": "3_george_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 462.4,
+   "got": "tree",
+   "want": "three"
+  },
+  {
+   "phase": "A",
+   "clip": "3_jackson_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 462.9,
+   "got": "three",
+   "want": "three"
+  },
+  {
+   "phase": "A",
+   "clip": "3_nicolas_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 457.1,
+   "got": "",
+   "want": "three"
+  },
+  {
+   "phase": "A",
+   "clip": "4_george_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 461.3,
+   "got": "por",
+   "want": "four"
+  },
+  {
+   "phase": "A",
+   "clip": "4_jackson_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 462.4,
+   "got": "four",
+   "want": "four"
+  },
+  {
+   "phase": "A",
+   "clip": "4_nicolas_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 458.9,
+   "got": "oh",
+   "want": "four"
+  },
+  {
+   "phase": "A",
+   "clip": "5_george_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 461.7,
+   "got": "five",
+   "want": "five"
+  },
+  {
+   "phase": "A",
+   "clip": "5_jackson_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 461.5,
+   "got": "five",
+   "want": "five"
+  },
+  {
+   "phase": "A",
+   "clip": "5_nicolas_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 456.5,
+   "got": "oh",
+   "want": "five"
+  },
+  {
+   "phase": "A",
+   "clip": "6_george_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 460.1,
+   "got": "six",
+   "want": "six"
+  },
+  {
+   "phase": "A",
+   "clip": "6_jackson_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 463.2,
+   "got": "sex",
+   "want": "six"
+  },
+  {
+   "phase": "A",
+   "clip": "6_nicolas_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 456.5,
+   "got": "si",
+   "want": "six"
+  },
+  {
+   "phase": "A",
+   "clip": "7_george_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 461.1,
+   "got": "seven",
+   "want": "seven"
+  },
+  {
+   "phase": "A",
+   "clip": "7_jackson_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 463.9,
+   "got": "i've been",
+   "want": "seven"
+  },
+  {
+   "phase": "A",
+   "clip": "7_nicolas_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 456.4,
+   "got": "seven",
+   "want": "seven"
+  },
+  {
+   "phase": "A",
+   "clip": "8_george_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 461.8,
+   "got": "eight",
+   "want": "eight"
+  },
+  {
+   "phase": "A",
+   "clip": "8_jackson_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 460.0,
+   "got": "mm",
+   "want": "eight"
+  },
+  {
+   "phase": "A",
+   "clip": "8_nicolas_0.wav",
+   "ok": false,
+   "kind": "wrong-text",
+   "elapsed_ms": 459.0,
+   "got": "yeah",
+   "want": "eight"
+  },
+  {
+   "phase": "A",
+   "clip": "9_george_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 461.2,
+   "got": "nine",
+   "want": "nine"
+  },
+  {
+   "phase": "A",
+   "clip": "9_jackson_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 462.9,
+   "got": "nine",
+   "want": "nine"
+  },
+  {
+   "phase": "A",
+   "clip": "9_nicolas_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 463.2,
+   "got": "nine",
+   "want": "nine"
+  },
+  {
+   "phase": "B_stale",
+   "clip": "0_jackson_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 462.3,
+   "got": "zero",
+   "want": "zero"
+  },
+  {
+   "phase": "C_rebuild",
+   "clip": "1_george_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 1336.7,
+   "got": "one",
+   "want": "one"
+  },
+  {
+   "phase": "D_after_refusal",
+   "clip": "1_nicolas_0.wav",
+   "ok": true,
+   "kind": "ok",
+   "elapsed_ms": 458.9,
+   "got": "one",
+   "want": "one"
+  }
+ ],
+ "env": {
+  "host_kernel": "7.1.12-2-20261103.2-lab-ARCH",
+  "boot_id": "658443db-e3ab-4f57-bf44-dccfeec52075",
+  "runtime": "/home/joshuawarren/scratch/w73-v07/runtime",
+  "ane_island_mode": "resident-batch",
+  "batch_deadline_ms": "120000",
+  "staging_deadline_ms": "300000"
+ },
+ "summary": {
+  "clips_total": 30,
+  "phase_A_clips_ok": 17,
+  "phase_A_clips_wrong": 12,
+  "wrong_detail": [
+   {
+    "phase": "A",
+    "clip": "0_nicolas_0.wav",
+    "ok": false,
+    "kind": "wrong-text",
+    "elapsed_ms": 459.0,
+    "got": "v",
+    "want": "zero"
+   },
+   {
+    "phase": "A",
+    "clip": "1_jackson_0.wav",
+    "ok": false,
+    "kind": "wrong-text",
+    "elapsed_ms": 463.4,
+    "got": "why",
+    "want": "one"
+   },
+   {
+    "phase": "A",
+    "clip": "3_george_0.wav",
+    "ok": false,
+    "kind": "wrong-text",
+    "elapsed_ms": 462.4,
+    "got": "tree",
+    "want": "three"
+   },
+   {
+    "phase": "A",
+    "clip": "3_nicolas_0.wav",
+    "ok": false,
+    "kind": "wrong-text",
+    "elapsed_ms": 457.1,
+    "got": "",
+    "want": "three"
+   },
+   {
+    "phase": "A",
+    "clip": "4_george_0.wav",
+    "ok": false,
+    "kind": "wrong-text",
+    "elapsed_ms": 461.3,
+    "got": "por",
+    "want": "four"
+   },
+   {
+    "phase": "A",
+    "clip": "4_nicolas_0.wav",
+    "ok": false,
+    "kind": "wrong-text",
+    "elapsed_ms": 458.9,
+    "got": "oh",
+    "want": "four"
+   },
+   {
+    "phase": "A",
+    "clip": "5_nicolas_0.wav",
+    "ok": false,
+    "kind": "wrong-text",
+    "elapsed_ms": 456.5,
+    "got": "oh",
+    "want": "five"
+   },
+   {
+    "phase": "A",
+    "clip": "6_jackson_0.wav",
+    "ok": false,
+    "kind": "wrong-text",
+    "elapsed_ms": 463.2,
+    "got": "sex",
+    "want": "six"
+   },
+   {
+    "phase": "A",
+    "clip": "6_nicolas_0.wav",
+    "ok": false,
+    "kind": "wrong-text",
+    "elapsed_ms": 456.5,
+    "got": "si",
+    "want": "six"
+   },
+   {
+    "phase": "A",
+    "clip": "7_jackson_0.wav",
+    "ok": false,
+    "kind": "wrong-text",
+    "elapsed_ms": 463.9,
+    "got": "i've been",
+    "want": "seven"
+   },
+   {
+    "phase": "A",
+    "clip": "8_jackson_0.wav",
+    "ok": false,
+    "kind": "wrong-text",
+    "elapsed_ms": 460.0,
+    "got": "mm",
+    "want": "eight"
+   },
+   {
+    "phase": "A",
+    "clip": "8_nicolas_0.wav",
+    "ok": false,
+    "kind": "wrong-text",
+    "elapsed_ms": 459.0,
+    "got": "yeah",
+    "want": "eight"
+   }
+  ],
+  "unavailable_outcomes_total": 0,
+  "induced_refusals": 1,
+  "persistent_unavailable_states": 0,
+  "tail_ok": true
+ },
+ "verdict": "FAIL"
+}

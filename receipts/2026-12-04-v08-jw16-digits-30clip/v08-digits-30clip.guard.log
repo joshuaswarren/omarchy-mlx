@@ -1,0 +1,14 @@
+IDLE-GUARD-JOB-START 20261201T120059Z lane=w7B lane=lab-w7B class=validation engine=gpu dev=apple bootpin=jw16-658443db longcap=p21-v08-digits-30clip P21: the 30-clip digit verification against the banked 2026-11-22 baseline, GPU route on the 16-inch, waits while the ANE lock is held, refuses when the pin, worker, or whole bundle is missing
+KERNEL-CMDLINE asahi-words:  kernel=7.1.12-2-20261103.2-lab-ARCH
+PREFLIGHT-RUN
+SETTLE runnable=0.1100 SETTLE-SKIPPED
+GPU-TIMEOUTS before=0 boot=658443db-e3ab-4f57-bf44-dccfeec52075
+IDLE-GUARD-ICD-PIN VK_ICD_FILENAMES=/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json
+FOREIGN-GPU-START 2026-12-01T12:01:05Z count=0
+harness_rc=0 wall_s=295.201 audio_s=13.527 rtfx=0.05
+banked_verdict=PASS now_verdict=PASS
+clips=29 parity_same=29
+now_persistent_unavailable=0 tail_ok=True
+GPU-TIMEOUTS after=0 delta=0
+FOREIGN-GPU-END 2026-12-01T12:06:00Z count=0
+FOREIGN-GPU-USED count=0
