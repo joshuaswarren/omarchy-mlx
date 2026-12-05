@@ -326,3 +326,94 @@ TEST_CASE("LayerNorm VJP dw matches host math at the upstream shapes") {
             std::to_string(grid.cols));
   }
 }
+
+namespace {
+struct ScopedEnvAddNorm {
+  std::string name;
+  std::optional<std::string> prev;
+  ScopedEnvAddNorm(const char* n, const char* val) : name(n) {
+    if (const char* old = std::getenv(n)) {
+      prev = old;
+    }
+    setenv(n, val, 1);
+  }
+  ~ScopedEnvAddNorm() {
+    if (prev) {
+      setenv(name.c_str(), prev->c_str(), 1);
+    } else {
+      unsetenv(name.c_str());
+    }
+  }
+};
+} // namespace
+
+TEST_CASE("FastAddRmsNormBF16Vec4 matches composed Add+RMSNorm across prefill widths") {
+  if (!compute_available()) {
+    return;
+  }
+  auto s = gpu_stream();
+  const int widths[] = {256, 2048, 2560, 4096, 8192, 12288};
+  for (int width : widths) {
+    const int rows = 128;
+    std::vector<float> a_host(static_cast<size_t>(rows) * width);
+    std::vector<float> b_host(static_cast<size_t>(rows) * width);
+    std::vector<float> w_host(width);
+    for (size_t i = 0; i < a_host.size(); ++i) {
+      a_host[i] = std::sin(static_cast<float>(i) * 0.017f) * 1.5f;
+      b_host[i] = std::cos(static_cast<float>(i) * 0.013f) * 0.75f;
+    }
+    for (int i = 0; i < width; ++i) {
+      w_host[i] = 0.75f + 0.25f * std::cos(static_cast<float>(i) * 0.031f);
+    }
+    auto a = astype(array(a_host.data(), {rows, width}, float32), bfloat16, s);
+    auto b = astype(array(b_host.data(), {rows, width}, float32), bfloat16, s);
+    auto w = astype(array(w_host.data(), {width}, float32), bfloat16, s);
+    eval({a, b, w});
+
+    std::vector<float> ref_sum, got_sum, ref_norm, got_norm, ref_sc, got_sc;
+    {
+      ScopedEnvAddNorm env("MLX_OMARCHY_ADD_NORM_BF16_VEC4", "0");
+      auto sm = add(a, b, s);
+      auto nm = fast::rms_norm(sm, w, 1e-6f, s);
+      eval({sm, nm});
+      ref_sum = flat(sm, s);
+      ref_norm = flat(nm, s);
+      auto sm2 = add(a, b, s);
+      auto nm2 = fast::rms_norm(sm2, std::nullopt, 1e-6f, s);
+      eval({sm2, nm2});
+      ref_sc = flat(nm2, s);
+    }
+    {
+      ScopedEnvAddNorm env("MLX_OMARCHY_ADD_NORM_BF16_VEC4", "1");
+      auto sm = add(a, b, s);
+      auto nm = fast::rms_norm(sm, w, 1e-6f, s);
+      eval({sm, nm});
+      got_sum = flat(sm, s);
+      got_norm = flat(nm, s);
+      auto sm2 = add(a, b, s);
+      auto nm2 = fast::rms_norm(sm2, std::nullopt, 1e-6f, s);
+      eval({sm2, nm2});
+      got_sc = flat(nm2, s);
+    }
+    // Residual sum must be 0-ULP bit-identical to composed BinaryVecBF16(Add).
+    REQUIRE(got_sum.size() == ref_sum.size());
+    for (size_t i = 0; i < got_sum.size(); ++i) {
+      if (got_sum[i] != ref_sum[i]) {
+        FAIL_CHECK("FastAddRmsNormBF16Vec4 residual sum mismatch at width="
+                   << width << " idx=" << i << " got=" << got_sum[i]
+                   << " ref=" << ref_sum[i]);
+        break;
+      }
+    }
+    require_close(
+        got_norm,
+        std::vector<double>(ref_norm.begin(), ref_norm.end()),
+        2e-2,
+        "FastAddRmsNormBF16Vec4 vector weight width=" + std::to_string(width));
+    require_close(
+        got_sc,
+        std::vector<double>(ref_sc.begin(), ref_sc.end()),
+        2e-2,
+        "FastAddRmsNormBF16Vec4 weightless width=" + std::to_string(width));
+  }
+}

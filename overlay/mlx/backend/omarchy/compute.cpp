@@ -263,6 +263,8 @@
 #include "argsort_merge_c64.h"
 #include "argsort_merge_i32.h"
 #include "argsort_merge_u32.h"
+#include "argsort_radix_i32.h"
+#include "argsort_radix_u32.h"
 #include "logical_or_bool.h"
 #include "compare_bool.h"
 #include "scan_bf16.h"
@@ -948,6 +950,7 @@
 #include "fast_rms_norm_f32.h"
 #include "fast_rms_norm_f32_vec4.h"
 #include "fast_rms_norm_f32_sg128.h"
+#include "fast_add_rms_norm_bf16_vec4.h"
 #include "ergo_moe_inv_rms_bf16.h"
 #include "ergo_moe_inv_rms_f16.h"
 #include "ergo_moe_combine_bf16.h"
@@ -1573,6 +1576,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {argsort_merge_i32, argsort_merge_i32_size};
     case ComputeKernel::ArgSortMergeU32:
       return {argsort_merge_u32, argsort_merge_u32_size};
+    case ComputeKernel::ArgSortRadixI32:
+      return {argsort_radix_i32, argsort_radix_i32_size};
+    case ComputeKernel::ArgSortRadixU32:
+      return {argsort_radix_u32, argsort_radix_u32_size};
     case ComputeKernel::RandomBitsU32:
       return {random_bits_u32, random_bits_u32_size};
     case ComputeKernel::QmmF32:
@@ -1709,6 +1716,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {fast_rms_norm_f32_vec4, fast_rms_norm_f32_vec4_size};
     case ComputeKernel::FastRmsNormF32Sg128:
       return {fast_rms_norm_f32_sg128, fast_rms_norm_f32_sg128_size};
+    case ComputeKernel::FastAddRmsNormBF16Vec4:
+      return {fast_add_rms_norm_bf16_vec4, fast_add_rms_norm_bf16_vec4_size};
     case ComputeKernel::FastRmsNormF16:
       return {fast_rms_norm_f16, fast_rms_norm_f16_size};
     case ComputeKernel::FastRmsNormBF16:
@@ -4140,6 +4149,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::FastRopeNormPairSg128BF16:
     case ComputeKernel::FastRmsNormAppleBF16:
     case ComputeKernel::FastAddRmsNormAppleBF16:
+    case ComputeKernel::FastAddRmsNormBF16Vec4:
     case ComputeKernel::FastNormGatedAppleBF16:
     case ComputeKernel::FastNormGatedOnlyAppleBF16:
     case ComputeKernel::GdnConvDecodeAppleBF16:
@@ -4152,6 +4162,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmSubF32:
     case ComputeKernel::GatherQmmSubF16:
     case ComputeKernel::GatherQmmSubBF16:
+    case ComputeKernel::ArgSortRadixU32:
+    case ComputeKernel::ArgSortRadixI32:
     case ComputeKernel::GatherQmmNbSubF32:
     case ComputeKernel::GatherQmmNbSubF16:
     case ComputeKernel::GatherQmmNbSubBF16:

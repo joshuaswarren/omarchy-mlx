@@ -960,6 +960,9 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
     if (row.prefill_budget > 0) {
       CHECK(row.prefill_budget <= row.budget);
     }
+    if (row.moe_decode_budget > 0) {
+      CHECK(row.moe_decode_budget >= row.budget);
+    }
   }
 }
 
@@ -1016,10 +1019,23 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true) == 80000);
   CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)", true) == 5000);
 
+  // G16S widens decode batches that record MoE gather-QMM kernels to 60000
+  // while keeping dense decode and any prefill batch (even if mixed with
+  // gather-QMM) at 15000. Sibling boards without moe_decode_budget are unchanged.
+  CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", false, false) == 15000);
+  CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", false, true) == 60000);
+  CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, false) == 15000);
+  CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, true) == 15000);
+  CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false, true) == 35000);
+  CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", true, true) == 20000);
+  CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)", false, true) == 5000);
+
   // Prefill kernel classifier separates multi-token prefill/tiled-matrix
   // kernels from 1-token decode kernels.
   CHECK(omarchy::is_prefill_work_kernel_name("QmmPrefillCoopmatBF16X32FullN"));
   CHECK(omarchy::is_prefill_work_kernel_name("QmmPrefillFmaF16"));
+  CHECK(omarchy::is_prefill_work_kernel_name("GatherQmmTileBF16"));
+  CHECK(omarchy::is_prefill_work_kernel_name("GatherQmmTileAffineCoopmat16BF16"));
   CHECK(omarchy::is_prefill_work_kernel_name("SdpaCausalFlashCoopmatBF16"));
   CHECK(omarchy::is_prefill_work_kernel_name("GatedDeltaPrefillCoopmatBF16"));
   CHECK(omarchy::is_prefill_work_kernel_name("QmmBF16"));
@@ -1027,10 +1043,21 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK(omarchy::is_prefill_work_kernel_name("MatmulDirectF16Nn"));
   CHECK_FALSE(omarchy::is_prefill_work_kernel_name("QmmVecQ4WordSubgroupBF16"));
   CHECK_FALSE(omarchy::is_prefill_work_kernel_name("QmmVecGreedyWordBF16"));
+  CHECK_FALSE(omarchy::is_prefill_work_kernel_name("GatherQmmQ4W2R1S8BF16"));
   CHECK_FALSE(omarchy::is_prefill_work_kernel_name("SdpaDecodeOnlineRopeSg32BF16Hd128G13C"));
   CHECK_FALSE(omarchy::is_prefill_work_kernel_name("GatedDeltaDecodeConvNormBF16Sg32"));
   CHECK_FALSE(omarchy::is_prefill_work_kernel_name("MatmulVecBF16"));
   CHECK_FALSE(omarchy::is_prefill_work_kernel_name("FastRmsNormBF16"));
+
+  // MoE gather decode classifier matches 1-token GatherQmm kernels and
+  // excludes tiled prefill GatherQmmTile* kernels and dense GEMV kernels.
+  CHECK(omarchy::is_moe_gather_decode_kernel_name("GatherQmmQ4W2R1S8BF16"));
+  CHECK(omarchy::is_moe_gather_decode_kernel_name("GatherQmmQ4W2R4S8BF16"));
+  CHECK(omarchy::is_moe_gather_decode_kernel_name("GatherQmmWordBF16"));
+  CHECK(omarchy::is_moe_gather_decode_kernel_name("GatherQmmSubDirectBF16"));
+  CHECK_FALSE(omarchy::is_moe_gather_decode_kernel_name("GatherQmmTileBF16"));
+  CHECK_FALSE(omarchy::is_moe_gather_decode_kernel_name("GatherQmmTileAffineCoopmat16BF16"));
+  CHECK_FALSE(omarchy::is_moe_gather_decode_kernel_name("QmmVecQ4WordSubgroupBF16"));
 
   // An unknown board keeps the conservative fallback, again per call.
   CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)") == 5000);
