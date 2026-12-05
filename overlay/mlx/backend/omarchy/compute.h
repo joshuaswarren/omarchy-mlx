@@ -2114,6 +2114,12 @@ enum class ComputeKernel : uint16_t {
   // Bit-identical to ArgSortMergeU32/I32; appended before Count.
   ArgSortRadixU32,
   ArgSortRadixI32,
+  // MXFP4 (group-32 e8m0) port of the 1-row/lane NVFP4 gather GEMV lanes
+  // kernels (shaders/gather_qmm_mxfp4_lanes.comp): 8 or 16 lanes per output
+  // row, zero shared memory, zero barriers, loop-invariant scale byte select.
+  // Appended before Count.
+  GatherQmmMxfp4L8S8BF16,
+  GatherQmmMxfp4L16S8BF16,
   GegluBF16,
   // Shared-KV 256-thread (64 Q rows, 16-key tiles) causal flash prefill for
   // head_dim == 256 (shaders/sdpa_prefill_flash_steel_hd256.comp): streams Q
