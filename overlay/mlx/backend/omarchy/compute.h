@@ -2119,7 +2119,6 @@ enum class ComputeKernel : uint16_t {
   QmmPrefillCoopmatM16BF16Xbf16FullN,
   QmmPrefillCoopmatBF16Xbf16FullNQ4G32,
   QmmPrefillCoopmatM16BF16Xbf16FullNQ4G32,
->>>>>>> origin/w85/qmm-xbf16-stage
   Count,
 };
 
