@@ -5800,6 +5800,150 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       state->sdpa_outgate_skip_roles.emplace(tail.id(), index);
       claimed.put_if_absent(tail.id(), 1);
     }
+    // InklingGatedMul tail variant of the same fold: Inkling wraps the
+    // out-gate in one primitive — tail = InklingGatedMul(SDPA, Reshape
+    // (gate)) with (1,H,1,D) bf16 operands — so claim tail plus the gate
+    // view and let the SDPA dispatch write the gated row straight into
+    // tail's buffer (same plan type, same kernel-side arithmetic).
+    for (const auto& tail : tape) {
+      if (!is_op(&tail, typeid(fast::InklingGatedMul)) ||
+          tail.inputs().size() != 2 || tail.dtype() != bfloat16 ||
+          claimed.count(tail.id()) || tail.ndim() != 4 ||
+          tail.shape(0) != 1 ||
+          (tail.shape(1) != 1 && tail.shape(2) != 1) ||
+          (tail.shape(3) != 128 && tail.shape(3) != 256)) {
+        continue;
+      }
+      const Device* tail_dev = stream_device(tail);
+      if (tail_dev == nullptr ||
+          !sdpa_outgate_enabled(tail_dev->capabilities())) {
+        continue;
+      }
+      const array& x_in = tail.inputs()[0];
+      const array& gate_flat = tail.inputs()[1];
+      // The model transposes the attention output to (1,1,H,D) before
+      // the gate multiply: unwind single-use Transpose/Reshape views
+      // between the tail and the SDPA node (views, never dispatches).
+      const array* sdpa_node = lookup(x_in);
+      std::vector<const array*> x_chain;
+      int x_hops = 0;
+      while (sdpa_node != nullptr &&
+             (is_op(sdpa_node, typeid(Transpose)) ||
+              is_op(sdpa_node, typeid(Reshape))) &&
+             use_count(*sdpa_node) == 1 &&
+             sdpa_node->inputs().size() == 1 && x_hops < 4) {
+        x_chain.push_back(sdpa_node);
+        sdpa_node = lookup(sdpa_node->inputs()[0]);
+        ++x_hops;
+      }
+      if (sdpa_node == nullptr ||
+          !is_op(sdpa_node, typeid(fast::ScaledDotProductAttention)) ||
+          sdpa_node->dtype() != bfloat16 ||
+          sdpa_node->ndim() != 4 ||
+          sdpa_node->shape(0) != 1 || sdpa_node->shape(2) != 1 ||
+          sdpa_node->size() != tail.size() ||
+          sdpa_node->inputs().size() < 3 ||
+          use_count(*sdpa_node) != 1 ||
+          claimed.count(sdpa_node->id()) ||
+          sdpa_node->primitive().stream() != tail.primitive().stream()) {
+        continue;
+      }
+      const int heads = sdpa_node->shape(1);
+      const int head_dim = sdpa_node->shape(3);
+      // Compose the view chain from the contiguous sdpa output (same
+      // map_shape/map_strides rule as the Multiply/Sigmoid scanner):
+      // a Transpose permutes (shape,strides), a Reshape needs a
+      // contiguous intermediate map. The composed map must end at the
+      // tail shape with head-major strides — otherwise a transpose
+      // like (0,3,2,1) on (1,H,1,D) with H == D passes the coarse
+      // shape gate while swapping head and feature indices.
+      Shape map_shape(sdpa_node->shape());
+      Strides map_strides = contiguous_strides(map_shape);
+      bool composes = true;
+      for (auto it = x_chain.rbegin(); it != x_chain.rend(); ++it) {
+        const array& view = **it;
+        if (is_op(&view, typeid(Transpose))) {
+          const auto& axes =
+              static_cast<const Transpose&>(view.primitive()).state();
+          if (axes.size() != map_shape.size()) {
+            composes = false;
+            break;
+          }
+          Shape next_shape(map_shape.size());
+          Strides next_strides(map_shape.size());
+          for (size_t ax = 0; ax < axes.size(); ++ax) {
+            if (axes[ax] < 0 ||
+                static_cast<size_t>(axes[ax]) >= map_shape.size()) {
+              composes = false;
+              break;
+            }
+            next_shape[ax] = map_shape[axes[ax]];
+            next_strides[ax] = map_strides[axes[ax]];
+          }
+          if (!composes) {
+            break;
+          }
+          map_shape = std::move(next_shape);
+          map_strides = std::move(next_strides);
+        } else {
+          if (map_strides != contiguous_strides(map_shape)) {
+            composes = false;
+            break;
+          }
+          map_shape = view.shape();
+          map_strides = contiguous_strides(map_shape);
+        }
+      }
+      const int h_ax = (map_shape.size() == 4 && map_shape[2] == 1) ? 1 : 2;
+      if (!composes || map_shape != tail.shape() ||
+          map_shape[h_ax] != heads || map_shape[3] != head_dim ||
+          map_strides[h_ax] != static_cast<ptrdiff_t>(head_dim) ||
+          map_strides[3] != 1) {
+        continue;
+      }
+      if (gate_flat.id() == x_in.id() || gate_flat.dtype() != bfloat16 ||
+          gate_flat.shape() != tail.shape()) {
+        continue;
+      }
+      const size_t sdpa_pos = tape_pos[sdpa_node->id()];
+      if (tape_pos[tail.id()] >= sdpa_pos) {
+        continue;
+      }
+      const array* gate_node = lookup(gate_flat);
+      const array* skip_gate_reshape = nullptr;
+      std::optional<array> gate_src;
+      if (gate_node != nullptr && is_op(gate_node, typeid(Reshape)) &&
+          use_count(*gate_node) == 1 && !claimed.count(gate_node->id()) &&
+          gate_node->inputs().size() == 1 &&
+          gate_node->primitive().stream() == tail.primitive().stream()) {
+        const array& gsrc = gate_node->inputs()[0];
+        auto gsrc_pos = tape_pos.find(gsrc.id());
+        if (gsrc.dtype() == bfloat16 &&
+            (gsrc_pos == tape_pos.end() || gsrc_pos->second > sdpa_pos)) {
+          gate_src = gsrc;
+          skip_gate_reshape = gate_node;
+        }
+      }
+      if (!gate_src.has_value()) {
+        auto gf_pos = tape_pos.find(gate_flat.id());
+        if (gf_pos == tape_pos.end() || gf_pos->second > sdpa_pos) {
+          gate_src = gate_flat;
+        } else {
+          continue;
+        }
+      }
+      const size_t index = state->sdpa_outgate_folds.size();
+      state->sdpa_outgate_folds.push_back(
+          SdpaOutgateFold{SdpaOutgatePlan{tail, *gate_src}, false});
+      state->sdpa_outgate_plans.emplace(sdpa_node->id(), index);
+      claimed.put_if_absent(sdpa_node->id(), 1);
+      if (skip_gate_reshape != nullptr) {
+        state->sdpa_outgate_skip_roles.emplace(skip_gate_reshape->id(), index);
+        claimed.put_if_absent(skip_gate_reshape->id(), 1);
+      }
+      state->sdpa_outgate_skip_roles.emplace(tail.id(), index);
+      claimed.put_if_absent(tail.id(), 1);
+    }
   }
   // Decode-rows SDPA out-transpose fold: a materializing Reshape whose
   // single-consumer view chain bottoms out at a bf16

@@ -41,6 +41,12 @@ layout(set = 0, binding = 4, std430) readonly buffer Mask {
 layout(set = 0, binding = 5, std430) readonly buffer Sinks {
   uint16_t values[];
 } sinks_data;
+#ifdef SDPA_OUTGATE
+layout(set = 0, binding = 6, std430) readonly buffer Gate {
+  uint16_t values[];
+} gate_data;
+#endif
+
 
 layout(push_constant) uniform Params {
   uint count;
@@ -87,6 +93,22 @@ uint16_t bf16_store(float value) {
   }
   return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
+
+#ifdef SDPA_OUTGATE
+// Identical to InklingGatedMul's elementwise arithmetic: the attention
+// output is rounded to bf16, sigmoid is computed in f32 and rounded to
+// bf16, and the product is rounded once more (bf16 RNE each step).
+uint16_t apply_outgate(float val, uint gate_idx) {
+  uint16_t raw_out = bf16_store(val);
+  float g = bf16_load(gate_data.values[gate_idx]);
+  if ((params.flags & 4u) != 0u) {
+    // fast::InklingGatedMul parity: f32 sigmoid, one product round.
+    return bf16_store(bf16_load(raw_out) * (1.0 / (1.0 + exp(-g))));
+  }
+  uint16_t raw_sig = bf16_store(1.0 / (1.0 + exp(-g)));
+  return bf16_store(bf16_load(raw_out) * bf16_load(raw_sig));
+}
+#endif
 
 void main() {
   uint t = gl_LocalInvocationID.x;
@@ -227,6 +249,12 @@ void main() {
 
   uint out_head = params.out_strides[0] != 0u ? params.out_strides[0] : D;
   uint out_q_stride = params.out_strides[2] != 0u ? params.out_strides[2] : D;
+#ifdef SDPA_OUTGATE
+  // rhs_size carries the gate element offset; output_size the head stride.
+  output_data.values[params.output_offset + head * out_head + q_row * out_q_stride + t] =
+      apply_outgate(out_val, params.rhs_size + head * params.output_size + t);
+#else
   output_data.values[params.output_offset + head * out_head + q_row * out_q_stride + t] =
       bf16_store(out_val);
+#endif
 }

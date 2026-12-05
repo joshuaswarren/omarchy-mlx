@@ -1899,6 +1899,177 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
   }
 }
 
+TEST_CASE("omarchy single_ms sdpa + inkling_gated_mul outgate fold route contract") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  auto& dev = omarchy::device(stream.device.index);
+  const auto& caps = dev.capabilities();
+  const uint32_t blimit = dev.compute().binding_limit();
+  auto last_kernel = []() {
+    return omarchy::trace::counters().last_dispatched_kernel.load();
+  };
+  uint64_t seed = 424243u;
+  auto next_val = [&](float amp) {
+    seed = seed * 1664525u + 1013904223u;
+    return (static_cast<float>((seed >> 8) & 0xFFFFu) / 32767.5f - 1.0f) * amp;
+  };
+  auto make_arr = [&](const Shape& shape, Dtype dt, float amp = 0.6f) {
+    size_t n = 1;
+    for (auto d : shape) {
+      n *= static_cast<size_t>(d);
+    }
+    std::vector<float> buf(n);
+    for (float& v : buf) {
+      v = next_val(amp);
+    }
+    array a(buf.data(), shape, float32);
+    if (dt != float32) {
+      a = astype(a, dt, stream);
+    }
+    a.eval();
+    return a;
+  };
+  const bool single_ms_ok =
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+          0u &&
+      caps.max_compute_work_group_invocations >= 128u &&
+      caps.max_compute_work_group_size[0] >= 128u &&
+      caps.max_compute_shared_memory_size >= 4096u;
+  const bool outgate_on = omarchy::sdpa_outgate_default(caps.device_name);
+  if (!single_ms_ok || blimit < 6u) {
+    return;
+  }
+  const int H = 8, KVH = 2, D = 128, KL = 64;
+  array q = make_arr({1, H, 1, D}, bfloat16);
+  array k = make_arr({1, KVH, KL, D}, bfloat16);
+  array v = make_arr({1, KVH, KL, D}, bfloat16);
+  array gate = make_arr({1, 1, H * D}, bfloat16);
+  const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+  auto run = [&]() {
+    const uint64_t d0 = dispatches();
+    array att = transpose(
+        fast::scaled_dot_product_attention(
+            q, k, v, scale, "", {}, std::nullopt, false, stream),
+        {0, 2, 1, 3},
+        stream);
+    array g = reshape(gate, att.shape(), stream);
+    array tail = fast::inkling_gated_mul(att, g, stream);
+    eval(tail);
+    omarchy::get_command_encoder(stream).synchronize();
+    return std::tuple<uint64_t, int64_t, array>{
+        dispatches() - d0, last_kernel(), tail};
+  };
+  const int64_t kUnfusedTail = static_cast<int64_t>(
+      omarchy::ComputeKernel::InklingGatedMulBF16);
+  auto check_bit_parity = [&](const array& a, const array& b) {
+    eval(a);
+    eval(b);
+    auto fa = astype(a, float32, stream);
+    auto fb = astype(b, float32, stream);
+    eval(fa);
+    eval(fb);
+    CHECK(fa.shape() == fb.shape());
+    const size_t n = fa.size();
+    std::vector<float> va(n), vbv(n);
+    std::memcpy(va.data(), fa.data<float>(), n * sizeof(float));
+    std::memcpy(vbv.data(), fb.data<float>(), n * sizeof(float));
+    for (size_t i = 0; i < n; ++i) {
+      CHECK(va[i] == vbv[i]);
+    }
+  };
+
+  // Arm A: maskless sdpa rides the online route's outgate variant.
+  {
+    const int64_t kFusedOnline = static_cast<int64_t>(
+        omarchy::ComputeKernel::SdpaDecodeOnlineOutgateSg32BF16Hd128);
+    const auto [dc_def, last_def, out_def] = run();
+    const bool fused_route = outgate_on && blimit >= 5u;
+    if (fused_route) {
+      CHECK(dc_def == 1u);
+      CHECK(last_def == kFusedOnline);
+    } else {
+      CHECK(dc_def == 2u);
+      CHECK(last_def == kUnfusedTail);
+    }
+    // Veto: the outgate plan must not fire even when a cached plan
+    // from the first eval exists (dispatch-time recheck).
+    setenv("MLX_OMARCHY_SDPA_OUTGATE", "0", 1);
+    const auto [dc_veto, last_veto, out_veto] = run();
+    unsetenv("MLX_OMARCHY_SDPA_OUTGATE");
+    CHECK(dc_veto == 2u);
+    CHECK(last_veto == kUnfusedTail);
+    if (fused_route) {
+      check_bit_parity(out_def, out_veto);
+    }
+  }
+
+  // Arm B: with attention sinks the sdpa takes the mask/sinks ms
+  // block and the single_ms outgate variant (the Inkling decode
+  // shape: sinks are always present).
+  if (blimit >= 6u) {
+    array sinks = make_arr({H}, bfloat16, 0.3f);
+    auto run_ms = [&]() {
+      const uint64_t d0 = dispatches();
+      array att = transpose(
+          fast::scaled_dot_product_attention(
+              q, k, v, scale, "", {}, sinks, false, stream),
+          {0, 2, 1, 3},
+          stream);
+      array g = reshape(gate, att.shape(), stream);
+      array tail = fast::inkling_gated_mul(att, g, stream);
+      eval(tail);
+      omarchy::get_command_encoder(stream).synchronize();
+      return std::tuple<uint64_t, int64_t, array>{
+          dispatches() - d0, last_kernel(), tail};
+    };
+    const int64_t kFusedMs = static_cast<int64_t>(
+        omarchy::ComputeKernel::SdpaDecodeSingleMsOutgateBF16Hd128);
+    const auto [dc_def, last_def, out_def] = run_ms();
+    const bool fused_route = outgate_on && blimit >= 7u;
+    if (fused_route) {
+      CHECK(dc_def == 1u);
+      CHECK(last_def == kFusedMs);
+    } else {
+      CHECK(dc_def == 2u);
+      CHECK(last_def == kUnfusedTail);
+    }
+    setenv("MLX_OMARCHY_SDPA_OUTGATE", "0", 1);
+    const auto [dc_veto, last_veto, out_veto] = run_ms();
+    unsetenv("MLX_OMARCHY_SDPA_OUTGATE");
+    CHECK(dc_veto == 2u);
+    CHECK(last_veto == kUnfusedTail);
+    if (fused_route) {
+      check_bit_parity(out_def, out_veto);
+    }
+  }
+
+  // Arm C: a non-head-major transpose view of the sdpa output. With
+  // H == D the (0,3,2,1) transpose produces a (1,D,1,H) tail that
+  // passes the coarse shape gate but swaps head and feature indices;
+  // the fold must decline and the tail dispatches unfused.
+  {
+    array q_c = make_arr({1, D, 1, D}, bfloat16);
+    array gate_c = make_arr({1, 1, D * D}, bfloat16);
+    const uint64_t d0 = dispatches();
+    array att = transpose(
+        fast::scaled_dot_product_attention(
+            q_c, k, v, scale, "", {}, std::nullopt, false, stream),
+        {0, 3, 2, 1},
+        stream);
+    array g = reshape(gate_c, att.shape(), stream);
+    array tail = fast::inkling_gated_mul(att, g, stream);
+    eval(tail);
+    omarchy::get_command_encoder(stream).synchronize();
+    CHECK(dispatches() - d0 >= 2u);
+    CHECK(last_kernel() == kUnfusedTail);
+  }
+}
+
+
 TEST_CASE("omarchy fast::depth_attention and inkling_moe_combine shape guards") {
   if (!gpu::is_available()) {
     return;

@@ -4289,6 +4289,150 @@ TEST_CASE("sdpa outgate and online-rope hd256: bit-exact output and k_cache") {
   unsetenv("MLX_OMARCHY_FUSED_GEMV");
 }
 
+TEST_CASE("sdpa online-rope outgate with inkling_gated_mul tail: bit-exact and route") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr VkSubgroupFeatureFlags kFeatures =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
+  const bool online_ready = caps.subgroup_size == 32u &&
+      caps.max_compute_work_group_invocations >= 1024u &&
+      caps.max_compute_work_group_size[0] >= 1024u &&
+      caps.max_compute_shared_memory_size >= 17152u &&
+      (caps.subgroup_operations & kFeatures) == kFeatures;
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int H = 8;
+  const int KVH = 2;
+  const int D = 128;
+  const int ROPE_DIMS = 128;
+  const int CAP = 96;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+  std::vector<float> xv_float(128, 0.125f);
+  array xv = astype(array(xv_float.data(), {1, 128}, float32), bfloat16, stream);
+  array wq_proj = transpose(
+      astype(
+          random::normal(Shape{H * D * 2, 128}, float32, std::nullopt, stream),
+          bfloat16, stream),
+      stream);
+  array wk_proj = transpose(
+      astype(
+          random::normal(Shape{KVH * D, 128}, float32, std::nullopt, stream),
+          bfloat16, stream),
+      stream);
+  array wv_proj = transpose(
+      astype(
+          random::normal(Shape{KVH * D, 128}, float32, std::nullopt, stream),
+          bfloat16, stream),
+      stream);
+  array wq = astype(
+      random::normal(Shape{D}, float32, std::nullopt, stream), bfloat16, stream);
+  array wk = astype(
+      random::normal(Shape{D}, float32, std::nullopt, stream), bfloat16, stream);
+  array keys_init = astype(
+      random::normal(Shape{1, KVH, CAP, D}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array values_init = astype(
+      random::normal(Shape{1, KVH, CAP, D}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  eval({xv, wq_proj, wk_proj, wv_proj, wq, wk, keys_init, values_init});
+  sync_stream(stream);
+  std::vector<float> keys_host(1 * KVH * CAP * D);
+  std::vector<float> values_host(1 * KVH * CAP * D);
+  {
+    array kf = astype(keys_init, float32, stream);
+    array vf = astype(values_init, float32, stream);
+    eval({kf, vf});
+    sync_stream(stream);
+    std::memcpy(keys_host.data(), kf.data<float>(), keys_host.size() * 4);
+    std::memcpy(values_host.data(), vf.data<float>(), values_host.size() * 4);
+  }
+  // Same tape shape as the sibling case, except the attention output
+  // feeds fast::inkling_gated_mul(attn, reshape(gate)) directly — the
+  // Inkling decode tail — instead of the multiply(sigmoid) chain.
+  auto run = [&](int pos, const char* outgate_flag) {
+    setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+    setenv("MLX_OMARCHY_FUSED_TRIO", "1", 1);
+    setenv("MLX_OMARCHY_ROPE_NORM_PAIR", "0", 1);
+    setenv("MLX_OMARCHY_SDPA_ONLINE", "32", 1);
+    setenv("MLX_OMARCHY_SDPA_ONLINE_ROPE", "1", 1);
+    setenv("MLX_OMARCHY_SDPA_OUTGATE", outgate_flag, 1);
+    array keys_cache = astype(
+        array(keys_host.data(), {1, KVH, CAP, D}, float32), bfloat16, stream);
+    array values_cache = astype(
+        array(values_host.data(), {1, KVH, CAP, D}, float32), bfloat16, stream);
+    array offset = array(pos, int32);
+    eval({keys_cache, values_cache, offset});
+    sync_stream(stream);
+    array qproj = matmul(xv, wq_proj, stream);
+    array kproj = matmul(xv, wk_proj, stream);
+    array vproj = matmul(xv, wv_proj, stream);
+    array qg = reshape(qproj, Shape{1, 1, H, D * 2}, stream);
+    auto parts = split(qg, 2, -1, stream);
+    array q_t = transpose(parts[0], {0, 2, 1, 3}, stream);
+    array k_t = transpose(
+        reshape(kproj, Shape{1, 1, KVH, D}, stream), {0, 2, 1, 3}, stream);
+    array v_t = transpose(
+        reshape(vproj, Shape{1, 1, KVH, D}, stream), {0, 2, 1, 3}, stream);
+    array qn = fast::rms_norm(q_t, wq, 1e-6f, stream);
+    array kn = fast::rms_norm(k_t, wk, 1e-6f, stream);
+    array qr = fast::rope(
+        qn, ROPE_DIMS, false, 10000000.0f, 1.0f, offset, std::nullopt, stream);
+    array kr = fast::rope(
+        kn, ROPE_DIMS, false, 10000000.0f, 1.0f, offset, std::nullopt, stream);
+    const int k_len = pos + 1;
+    array keys_out = slice_update(
+        keys_cache, kr, Shape{0, 0, pos, 0}, Shape{1, KVH, k_len, D}, stream);
+    array values_out = slice_update(
+        values_cache, v_t, Shape{0, 0, pos, 0}, Shape{1, KVH, k_len, D}, stream);
+    keys_cache = array(0.0f);
+    values_cache = array(0.0f);
+    array k_view = slice(keys_out, Shape{0, 0, 0, 0}, Shape{1, KVH, k_len, D}, stream);
+    array v_view = slice(values_out, Shape{0, 0, 0, 0}, Shape{1, KVH, k_len, D}, stream);
+    array attn = transpose(
+        fast::scaled_dot_product_attention(
+            qr, k_view, v_view, scale, "", std::nullopt, std::nullopt,
+            false, stream),
+        {0, 2, 1, 3},
+        stream);
+    array gate_view = reshape(parts[1], attn.shape(), stream);
+    array gated = fast::inkling_gated_mul(attn, gate_view, stream);
+    uint64_t before = counters().vk_compute_dispatches.load();
+    eval({values_out, keys_out, gated});
+    sync_stream(stream);
+    uint64_t launched = counters().vk_compute_dispatches.load() - before;
+    int64_t last_k = counters().last_dispatched_kernel.load();
+    return std::make_tuple(gated, keys_out, launched, last_k);
+  };
+  const int pos = 36;
+  auto [g_base, k_base, n_base, lk_base] = run(pos, "0");
+  auto [g_og, k_og, n_og, lk_og] = run(pos, "1");
+  INFO("online-rope+gatedmul-outgate pos=" << pos);
+  if (online_ready) {
+    CHECK_EQ(n_base, n_og + 1);
+    CHECK_EQ(
+        lk_base,
+        static_cast<int64_t>(omarchy::ComputeKernel::InklingGatedMulBF16));
+    const auto expected_rope_og =
+        omarchy::sdpa_g13c_fast_default_part(caps.device_name)
+        ? omarchy::ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd128G13C
+        : omarchy::ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd128;
+    CHECK_EQ(lk_og, static_cast<int64_t>(expected_rope_og));
+  }
+  expect_bit_exact(g_base, g_og, stream);
+  expect_bit_exact(k_base, k_og, stream);
+  unsetenv("MLX_OMARCHY_SDPA_OUTGATE");
+  unsetenv("MLX_OMARCHY_SDPA_ONLINE_ROPE");
+  unsetenv("MLX_OMARCHY_SDPA_ONLINE");
+  unsetenv("MLX_OMARCHY_ROPE_NORM_PAIR");
+  unsetenv("MLX_OMARCHY_FUSED_TRIO");
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+}
+
 TEST_CASE("prologue fold accepts uint32 token ids bit-exact and collapses 4 dispatches to 1") {
   if (!compute_available()) {
     return;

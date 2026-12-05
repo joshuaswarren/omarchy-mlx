@@ -24932,18 +24932,26 @@ void ScaledDotProductAttention::eval_gpu(
     const array* gate{nullptr};
     uint32_t gate_offset{0u};
     uint32_t gate_head_stride{0u};
+    // The InklingGatedMul tail computes x*sigmoid(g) in f32 with a single
+    // bf16 product round; the Multiply(x,Sigmoid) tail rounds sigmoid to
+    // bf16 first. The kernel picks the matching epilogue on a flag bit.
+    bool gatedmul_tail{false};
   };
   auto resolve_sdpa_outgate = [&]() -> std::optional<ResolvedSdpaOutgate> {
     if (batch != 1 || q_len != 1 || out.dtype() != bfloat16) {
       return std::nullopt;
     }
     const omarchy::SdpaOutgatePlan* plan = omarchy::find_sdpa_outgate(out);
-    if (plan == nullptr) {
+    if (plan == nullptr ||
+        !omarchy::sdpa_outgate_enabled(encoder.device().capabilities())) {
       return std::nullopt;
     }
+    const bool tail_flat_ok =
+        plan->tail.shape() == Shape{1, 1, heads * head_dim} ||
+        plan->tail.shape() == Shape{1, heads, 1, head_dim} ||
+        plan->tail.shape() == Shape{1, 1, heads, head_dim};
     if (plan->tail.dtype() != bfloat16 ||
-        plan->tail.data_shared_ptr() != nullptr ||
-        plan->tail.shape() != Shape{1, 1, heads * head_dim} ||
+        plan->tail.data_shared_ptr() != nullptr || !tail_flat_ok ||
         plan->tail.primitive().stream() != s) {
       return std::nullopt;
     }
@@ -24959,7 +24967,7 @@ void ScaledDotProductAttention::eval_gpu(
         g.strides()[3] == 1) {
       g_head_stride = checked_u32(g.strides()[2], tag, out);
     } else if (
-        g.ndim() == 3 && g.shape() == Shape{1, 1, heads * head_dim} &&
+        g.size() == static_cast<size_t>(heads * head_dim) &&
         g.flags().row_contiguous) {
       g_head_stride = checked_u32(head_dim, tag, out);
     } else {
@@ -24970,6 +24978,8 @@ void ScaledDotProductAttention::eval_gpu(
     r.gate = &g;
     r.gate_offset = checked_item_offset(g, g.size(), tag, out);
     r.gate_head_stride = g_head_stride;
+    r.gatedmul_tail =
+        typeid(plan->tail.primitive()) == typeid(InklingGatedMul);
     return r;
   };
 
@@ -25118,6 +25128,7 @@ void ScaledDotProductAttention::eval_gpu(
           rp.out_strides[0] = checked_u32(head_dim, tag, out);
           rp.out_strides[1] = og->gate_offset;
           rp.out_strides[2] = og->gate_head_stride;
+          rp.flags |= og->gatedmul_tail ? 8u : 0u;
           std::array<omarchy::ComputeBinding, 9> rb_og{
               binding(q_raw),
               binding(k),
@@ -25683,6 +25694,7 @@ void ScaledDotProductAttention::eval_gpu(
               online_params.out_strides[0] = checked_u32(head_dim, tag, out);
               online_params.out_strides[1] = og->gate_offset;
               online_params.out_strides[2] = og->gate_head_stride;
+              online_params.flags |= og->gatedmul_tail ? 4u : 0u;
               std::array<omarchy::ComputeBinding, 5> og_bindings{
                   binding(q),
                   binding(k),
@@ -25837,6 +25849,80 @@ void ScaledDotProductAttention::eval_gpu(
                   decode_hw.max_compute_work_group_invocations >= 128u &&
                   decode_hw.max_compute_work_group_size[0] >= 128u &&
                   decode_hw.max_compute_shared_memory_size >= 4096u);
+          if (encoder.device().compute().binding_limit() >= 7u) {
+            if (auto og = resolve_sdpa_outgate(); og.has_value()) {
+              array& tail_out = *og->tail;
+              tail_out.set_data(allocate_omarchy(tail_out.nbytes()));
+              encoder.add_temporary(tail_out);
+              encoder.add_temporary(*og->gate);
+              omarchy::ComputeParams sp;
+              sp.count = checked_u32(tail_out.size(), tag, out);
+              sp.matrix_m = checked_u32(heads, tag, out);
+              sp.matrix_n = checked_u32(kv_heads, tag, out);
+              sp.matrix_k = checked_u32(k_len, tag, out);
+              sp.alpha = scale_;
+              sp.lhs_offset = checked_item_offset(q, q.size(), tag, out);
+              sp.rhs_offset = ms_params.rhs_offset;
+              sp.aux_offset = ms_params.aux_offset;
+              sp.output_offset =
+                  checked_item_offset(tail_out, tail_out.size(), tag, out);
+              // Out-gate params: gate element offset + head stride ride
+              // the fields the shader leaves unread (rhs_size/output_size).
+              sp.rhs_size = og->gate_offset;
+              sp.output_size = og->gate_head_stride;
+              sp.shape[0] = checked_u32(q.strides()[1], tag, out);
+              sp.shape[1] = checked_u32(k.strides()[1], tag, out);
+              sp.shape[2] = checked_u32(k.strides()[2], tag, out);
+              sp.in_strides[1] = checked_u32(v.strides()[1], tag, out);
+              sp.in_strides[2] = checked_u32(v.strides()[2], tag, out);
+              sp.in_strides[3] = checked_u32(q.strides()[2], tag, out);
+              sp.out_strides[0] = checked_u32(head_dim, tag, out);
+              sp.out_strides[2] = checked_u32(head_dim, tag, out);
+              sp.out_strides[3] = checked_u32(heads / kv_heads, tag, out);
+              sp.flags = (mask_arr != nullptr ? 1u : 0u) |
+                  (sinks_arr != nullptr ? 2u : 0u) |
+                  (og->gatedmul_tail ? 4u : 0u);
+              if (mask_arr != nullptr) {
+                sp.aux_size = checked_u32(mask_arr->offset() / 2, tag, out);
+                sp.shape[3] = mask_arr->shape(1) == 1
+                    ? 0u
+                    : checked_u32(mask_arr->strides()[1], tag, out);
+                sp.in_strides[0] =
+                    checked_u32(mask_arr->strides()[3], tag, out);
+                sp.out_strides[1] = mask_arr->shape(2) == 1
+                    ? 0u
+                    : checked_u32(mask_arr->strides()[2], tag, out);
+              }
+              if (sinks_arr != nullptr) {
+                sp.lhs_size =
+                    checked_u32(sinks_arr->offset() / 2, tag, out);
+                sp.dims = sinks_2d
+                    ? checked_u32(sinks_arr->strides()[1], tag, out)
+                    : checked_u32(sinks_arr->strides()[0], tag, out);
+                sp.reduce_size = sinks_2d
+                    ? checked_u32(sinks_arr->strides()[0], tag, out)
+                    : 0u;
+              }
+              std::array<omarchy::ComputeBinding, 7> sb{
+                  binding(q),
+                  binding(k),
+                  binding(v),
+                  binding(tail_out),
+                  mask_arr != nullptr ? binding(*mask_arr) : binding(q),
+                  sinks_arr != nullptr ? binding(*sinks_arr) : binding(q),
+                  binding(*og->gate)};
+              encoder.dispatch_compute(
+                  omarchy::ComputeKernel::
+                      SdpaDecodeSingleMsOutgateBF16Hd128,
+                  sb,
+                  sp,
+                  checked_u32(heads, tag, out),
+                  checked_u32(q_len, tag, out),
+                  1u);
+              omarchy::commit_sdpa_outgate(out);
+              return;
+            }
+          }
           out.set_data(allocate_omarchy(out.nbytes()));
           omarchy::ComputeParams sp;
           sp.count = checked_u32(out.size(), tag, out);
@@ -26383,6 +26469,7 @@ void ScaledDotProductAttention::eval_gpu(
               split_params.out_strides[0] = checked_u32(head_dim, tag, out);
               split_params.out_strides[1] = split_og->gate_offset;
               split_params.out_strides[2] = split_og->gate_head_stride;
+              split_params.flags |= split_og->gatedmul_tail ? 1u : 0u;
               std::array<omarchy::ComputeBinding, 3> split_pass2_og{
                   binding(scratch),
                   binding(*split_og->tail),
