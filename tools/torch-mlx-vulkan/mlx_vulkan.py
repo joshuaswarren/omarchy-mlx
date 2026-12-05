@@ -4546,10 +4546,14 @@ def _searchsorted(s, v, out_int32=False, right=False, side=None, out=None, sorte
     return idx.astype(mx.int32 if out_int32 else mx.int64)
 
 
-def _bucketize(v, b, out_int32=False, right=False):
+def _bucketize(v, b, out_int32=False, right=False, align_to_right=True):
     # aten.bucketize(v, boundaries): searchsorted against a 1-D boundary
     # tensor — the same lowering with boundaries as the sequence.
-    return _searchsorted(b, v, out_int32=out_int32, right=right)
+    # align_to_right flips which side of the boundary the value sits on:
+    # ss_right = (right == align_to_right) reproduces aten for all four
+    # (right, align) combinations.
+    ss_right = right == align_to_right
+    return _searchsorted(b, v, out_int32=out_int32, right=ss_right)
 
 def _unique_consecutive(a, return_inverse=False, return_counts=False, dim=None):
     a = _mx(a)

@@ -72,6 +72,38 @@ def test_searchsorted_float():
     print("test_searchsorted_float PASS")
 
 
+def test_bucketize_parity():
+    # aten.bucketize == searchsorted with ss_right = (right == align_to_right);
+    # int64 and fp32 boundaries/values, both right sides, out_int32 both
+    # shapes, through the lowering (_ss/_bk helpers compare vs torch CPU and
+    # keep the >32-bit widths on the CPU stream like the production paths).
+    b = np.array([1, 3, 5, 8], dtype=np.int64)
+    v = np.array([0, 2, 4, 6, 9], dtype=np.int64)
+    b32 = np.array([1.0, 3.0, 5.0, 8.0], dtype=np.float32)
+    v32 = np.array([0.0, 2.0, 4.0, 6.0, 9.0], dtype=np.float32)
+    for right in (False, True):
+        _ss(b, v, right=right)
+        _ss(b, v, right=right, out_int32=True)
+        _ss(b32, v32, right=right)
+    # align_to_right flips the sides: ss_right = (right == align_to_right).
+    # torch < 1.13 CPU wheels reject the kwarg, so the flipped truths come
+    # from the derived searchsorted side over the same numpy data.
+    import mlx.core as mx
+
+    for right in (False, True):
+        for align in (False, True):
+            ss_right = right == align
+            got = np.asarray(mlx_vulkan._bucketize(
+                torch.from_numpy(v), torch.from_numpy(b),
+                out_int32=False, right=right, align_to_right=align))
+            want = np.asarray(mx.searchsorted(
+                mx.array(b.astype(np.int32)), mx.array(v.astype(np.int32)),
+                side="right" if ss_right else "left"))
+            assert np.array_equal(got, want), (right, align,
+                                               got.tolist(), want.tolist())
+    print("test_bucketize_parity PASS")
+
+
 def test_searchsorted_batched():
     seq2 = np.array([[1, 3], [2, 8]], dtype=np.int64)
     v2 = np.array([[0, 2, 9], [4, 5, 6]], dtype=np.int64)
@@ -109,4 +141,5 @@ if __name__ == "__main__":
     test_searchsorted_float()
     test_searchsorted_batched()
     test_bucketize()
+    test_bucketize_parity()
     print("test_searchsorted ALL PASS")
