@@ -593,21 +593,25 @@ TEST_CASE("GDN coopmat split pair is bit-identical to the batch kernel") {
       setenv("MLX_OMARCHY_GDN_SPLIT", "0", 1);
       auto want = fast::gated_delta_update(
           q, k, v, g, beta, h0, std::nullopt, stream);
-      const std::vector<float> want_y = materialize_f32(want[0], stream);
-      const std::vector<float> want_state = materialize_f32(want[1], stream);
+      want[0].eval();
+      want[1].eval();
       const int64_t want_kernel =
           omarchy::trace::counters().last_dispatched_kernel.load();
       CHECK_EQ(want_kernel, batch_kernel);
+      const std::vector<float> want_y = materialize_f32(want[0], stream);
+      const std::vector<float> want_state = materialize_f32(want[1], stream);
 
       setenv("MLX_OMARCHY_GDN_SPLIT", "1", 1);
       auto got = fast::gated_delta_update(
           q, k, v, g, beta, h0, std::nullopt, stream);
-      const std::vector<float> got_y = materialize_f32(got[0], stream);
-      const std::vector<float> got_state = materialize_f32(got[1], stream);
+      got[0].eval();
+      got[1].eval();
       const int64_t got_kernel =
           omarchy::trace::counters().last_dispatched_kernel.load();
       unsetenv("MLX_OMARCHY_GDN_SPLIT");
       CHECK_EQ(got_kernel, walk_kernel);
+      const std::vector<float> got_y = materialize_f32(got[0], stream);
+      const std::vector<float> got_state = materialize_f32(got[1], stream);
 
       CHECK_MESSAGE(want_y == got_y, "y not bit-identical T=", T, " rep=", rep);
       CHECK_MESSAGE(
