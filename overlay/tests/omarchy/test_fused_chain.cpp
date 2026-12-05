@@ -2749,7 +2749,8 @@ TEST_CASE("FastRopeNormPairSg128BF16 is bit-exact to solo RoPE+RMSNorm at prefil
   const auto& caps =
       omarchy::get_command_encoder(stream).device().capabilities();
   constexpr VkSubgroupFeatureFlags kSgFeat =
-      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
   const bool sg128_ok =
       (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
        caps.subgroup_size_32_admitted_max_wg >= 64u) &&
@@ -2821,7 +2822,8 @@ TEST_CASE("FastRopeNormSg128BF16 is bit-identical to FastRopeNormBF16W128") {
   const auto& caps =
       omarchy::get_command_encoder(stream).device().capabilities();
   constexpr VkSubgroupFeatureFlags kSgFeat =
-      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
   const bool sg128_ok =
       (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
        caps.subgroup_size_32_admitted_max_wg >= 256u) &&

@@ -16799,7 +16799,8 @@ bool dispatch_rope_pair(
             ? (std::strcmp(sg128_env, "0") != 0)
             : omarchy::rope_norm_pair_sg128_default_part(rp_caps.device_name);
     constexpr VkSubgroupFeatureFlags kSg128PairFeatures =
-        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+        VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
     const bool pair_sg128 = !apple_pair && sg128_want && !uw_q && !uw_k &&
         params.reduce_size == 128u && params.dims == 64u &&
         (params.flags & 2u) == 0u && params.shape[0] > 0u &&
@@ -24177,7 +24178,8 @@ void RoPE::eval_gpu(
             ? (std::strcmp(sg128_env, "0") != 0)
             : omarchy::rope_norm_sg128_default_part(rn_caps.device_name);
     constexpr VkSubgroupFeatureFlags kSg128Features =
-        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+        VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
     rope_sg128 = sg128_want && params.reduce_size == 128u &&
         params.dims == 64u && (params.flags & 0xau) == 0u &&
         params.count > 64u && params.shape[0] > 0u &&
