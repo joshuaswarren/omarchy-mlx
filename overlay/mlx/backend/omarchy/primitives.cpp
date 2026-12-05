@@ -19135,7 +19135,7 @@ bool ScaledDotProductAttentionVJP::use_fallback(const array& q, Stream s) {
 }
 
 bool ScaledDotProductAttention::supports_bool_mask() {
-  return false;
+  return true;
 }
 
 // Shared bytes of the coopmat prefill kernel (s_state 16 KiB + tile
@@ -23640,6 +23640,98 @@ void ScaledDotProductAttention::eval_gpu(
     return;
   }
 
+  // Lazy bool -> additive mask converter used only when a call with a boolean
+  // mask falls through to routes that consume floating-point additive masks.
+  // Axes broadcast via stride 0 are collapsed to extent 1 during the Select
+  // pass and re-broadcast afterwards, avoiding heads-fold temporary expansion.
+  std::optional<array> bool_mask_additive;
+  Dtype bool_mask_additive_dtype = float32;
+  auto get_additive_mask = [&](Dtype target_dtype) -> const array& {
+    const array& raw_mask = inputs.at(3);
+    if (raw_mask.dtype() != bool_) {
+      return raw_mask;
+    }
+    if (bool_mask_additive.has_value() &&
+        bool_mask_additive_dtype == target_dtype) {
+      return *bool_mask_additive;
+    }
+    const int rank = raw_mask.ndim();
+    Shape compact_shape = raw_mask.shape();
+    Strides compact_strides = raw_mask.strides();
+    bool has_bcast = false;
+    for (int axis = 0; axis < rank; ++axis) {
+      if (raw_mask.strides()[axis] == 0 && raw_mask.shape(axis) > 1) {
+        compact_shape[axis] = 1;
+        compact_strides[axis] = 0;
+        has_bcast = true;
+      }
+    }
+    array compact_cond(compact_shape, bool_, nullptr, {});
+    compact_cond.copy_shared_buffer(
+        raw_mask,
+        compact_strides,
+        {false, false, false},
+        raw_mask.data_size(),
+        0);
+    encoder.add_temporary(compact_cond);
+
+    array zero_scalar(Shape{1}, target_dtype, nullptr, {});
+    zero_scalar.set_data(allocate_omarchy(zero_scalar.nbytes()));
+    std::memset(zero_scalar.data<void>(), 0, zero_scalar.nbytes());
+    encoder.add_temporary(zero_scalar);
+
+    array min_scalar(Shape{1}, target_dtype, nullptr, {});
+    min_scalar.set_data(allocate_omarchy(min_scalar.nbytes()));
+    if (target_dtype == float32) {
+      min_scalar.data<float>()[0] = -std::numeric_limits<float>::max();
+    } else if (target_dtype == bfloat16) {
+      min_scalar.data<uint16_t>()[0] = 0xFF7Fu;
+    } else if (target_dtype == float16) {
+      min_scalar.data<uint16_t>()[0] = 0xFBFFu;
+    } else {
+      omarchy::unsupported("attention bool mask dtype " + tag, out);
+    }
+    encoder.add_temporary(min_scalar);
+
+    Strides zero_strides(rank, 0);
+    array zero_view(compact_shape, target_dtype, nullptr, {});
+    zero_view.copy_shared_buffer(
+        zero_scalar, zero_strides, {true, false, false}, 1);
+    encoder.add_temporary(zero_view);
+
+    array min_view(compact_shape, target_dtype, nullptr, {});
+    min_view.copy_shared_buffer(
+        min_scalar, zero_strides, {true, false, false}, 1);
+    encoder.add_temporary(min_view);
+
+    array compact_out(
+        compact_shape, target_dtype, std::make_shared<Select>(s), {});
+    Select(s).eval_gpu({compact_cond, zero_view, min_view}, compact_out);
+    encoder.add_temporary(compact_out);
+
+    if (has_bcast) {
+      Strides out_strides = compact_out.strides();
+      for (int axis = 0; axis < rank; ++axis) {
+        if (raw_mask.strides()[axis] == 0 && raw_mask.shape(axis) > 1) {
+          out_strides[axis] = 0;
+        }
+      }
+      array expanded(raw_mask.shape(), target_dtype, nullptr, {});
+      expanded.copy_shared_buffer(
+          compact_out,
+          out_strides,
+          {false, false, false},
+          compact_out.data_size(),
+          0);
+      encoder.add_temporary(expanded);
+      bool_mask_additive = expanded;
+    } else {
+      bool_mask_additive = compact_out;
+    }
+    bool_mask_additive_dtype = target_dtype;
+    return *bool_mask_additive;
+  };
+
   // Optional SDPA output-gate epilogue resolver shared by the OnlineRope,
   // Online, and Split-K decode routes (B=1, q_len=1, bf16): verifies the gate
   // input is materialized and computes its flat offset and per-head stride.
@@ -24470,7 +24562,8 @@ void ScaledDotProductAttention::eval_gpu(
           decode_caps.max_compute_work_group_size[0] >= kMsThreads &&
           decode_caps.max_compute_shared_memory_size >= kMsShared &&
           (decode_caps.subgroup_operations & kMsFeatures) == kMsFeatures;
-      const array* mask_arr = has_arr_mask ? &inputs.at(3) : nullptr;
+      const array* mask_arr =
+          has_arr_mask ? &get_additive_mask(bfloat16) : nullptr;
       const array* sinks_arr =
           has_sinks_ ? &inputs.at(inputs.size() - 1) : nullptr;
       const bool mask_ok = mask_arr == nullptr ||
@@ -25087,7 +25180,7 @@ void ScaledDotProductAttention::eval_gpu(
       !bf16_fast && encoder.device().compute().binding_limit() >= 5 &&
       omarchy::sdpa_decode_mask_fused_enabled(
           omarchy::env_str("MLX_OMARCHY_SDPA_DECODE_BOOL_MASK"))) {
-    const auto& mask = inputs[3];
+    const auto& mask = get_additive_mask(bfloat16);
     if (mask.dtype() == bfloat16 && mask.ndim() == 4 &&
         mask.shape(0) == batch && mask.shape(1) == heads &&
         mask.shape(2) == 1 && mask.shape(3) == k_len && k_len > 0 &&
@@ -26140,6 +26233,172 @@ void ScaledDotProductAttention::eval_gpu(
           static_cast<uint32_t>(batch));
       return;
     }
+    // Boolean-mask flash prefill for head_dim == 256 with empty-tile skipping
+    // (SdpaMaskFlashCoopmatBF16SteelHd256). Serves sliding-window, causal,
+    // document-packed, and arbitrary boolean masks (2D/3D/4D broadcast to
+    // (B, H, Lq, Lk)) directly without materializing scores or additive masks.
+    // Default ON wherever the Steel 8x8x8 bf16 route is selected (G16S);
+    // MLX_OMARCHY_SDPA_FLASH_STEEL_MASK=0 disables, =1 forces on eligible parts.
+    const char* steel_mask_env =
+        omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_STEEL_MASK");
+    const bool steel_mask_forced_on =
+        steel_mask_env != nullptr && steel_mask_env[0] == '1';
+    const bool steel_mask_forced_off =
+        steel_mask_env != nullptr && steel_mask_env[0] == '0';
+    const bool steel_mask_on = !steel_mask_forced_off &&
+        (steel_mask_forced_on || (cf_on && steel_selected));
+    constexpr VkSubgroupFeatureFlags kSteelMaskSubgroupOps =
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+        VK_SUBGROUP_FEATURE_VOTE_BIT;
+    if (steel_mask_on &&
+        cf_caps.cooperative_matrix_bf16_8 && cf_caps.cooperative_matrix_f32_8 &&
+        cf_caps.subgroup_size == 32u &&
+        cf_caps.storage_buffer_16bit_access &&
+        (cf_caps.subgroup_operations & kSteelMaskSubgroupOps) ==
+            kSteelMaskSubgroupOps &&
+        cf_caps.max_compute_work_group_invocations >= 256u &&
+        cf_caps.max_compute_work_group_size[0] >= 256u &&
+        cf_caps.max_compute_shared_memory_size >= 16384u &&
+        encoder.device().compute().binding_limit() >= 5u &&
+        inputs.size() == 4 && !do_causal_ && !has_sinks_ &&
+        !output_logsumexp_ && batch > 0 && heads > 0 && repeats > 0 &&
+        q_len >= 64 && k_len >= 1 &&
+        q.dtype() == bfloat16 && k.dtype() == bfloat16 &&
+        v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
+        head_dim == 256 && v_dim == 256 &&
+        q.strides()[3] == 1 && k.strides()[3] == 1 &&
+        v.strides()[3] == 1 && out.strides()[3] == 1 &&
+        out.strides()[2] == 256 &&
+        q.strides()[0] >= 0 && q.strides()[1] >= 0 && q.strides()[2] >= 0 &&
+        k.strides()[0] >= 0 && k.strides()[1] >= 0 && k.strides()[2] >= 0 &&
+        v.strides()[0] >= 0 && v.strides()[1] >= 0 && v.strides()[2] >= 0 &&
+        q.strides()[0] % 8 == 0 && q.strides()[1] % 8 == 0 &&
+        q.strides()[2] % 8 == 0 && k.strides()[0] % 8 == 0 &&
+        k.strides()[1] % 8 == 0 && k.strides()[2] % 8 == 0 &&
+        v.strides()[0] % 8 == 0 && v.strides()[1] % 8 == 0 &&
+        v.strides()[2] % 8 == 0 &&
+        checked_item_offset(q, q.size(), tag, out) % 8 == 0 &&
+        checked_item_offset(k, k.size(), tag, out) % 8 == 0 &&
+        checked_item_offset(v, v.size(), tag, out) % 8 == 0 &&
+        checked_item_offset(out, out.size(), tag, out) % 8 == 0 &&
+        static_cast<uint64_t>(batch) * heads * q_len * 256ull < (1ull << 31) &&
+        static_cast<uint64_t>(k.shape(0)) * k.strides()[0] < (1ull << 31) &&
+        static_cast<uint64_t>(v.shape(0)) * v.strides()[0] < (1ull << 31) &&
+        static_cast<uint64_t>(q.shape(0)) * q.strides()[0] < (1ull << 31)) {
+      const array& mask = inputs.at(3);
+      auto mask_fits_u31 = [&]() -> bool {
+        if (mask.dtype() != bool_ || mask.ndim() != 4 ||
+            mask.shape(0) != batch || mask.shape(1) != heads ||
+            mask.shape(2) != q_len || mask.shape(3) != k_len ||
+            mask.strides()[3] != 1 || mask.offset() < 0 ||
+            mask.strides()[0] < 0 || mask.strides()[1] < 0 ||
+            mask.strides()[2] < 0) {
+          return false;
+        }
+        const uint64_t off = static_cast<uint64_t>(mask.offset());
+        const uint64_t s0 = static_cast<uint64_t>(mask.strides()[0]);
+        const uint64_t s1 = static_cast<uint64_t>(mask.strides()[1]);
+        const uint64_t s2 = static_cast<uint64_t>(mask.strides()[2]);
+        if (off >= (1ull << 31) || s0 >= (1ull << 31) || s1 >= (1ull << 31) ||
+            s2 >= (1ull << 31)) {
+          return false;
+        }
+        const uint64_t span = off +
+            (batch > 1 ? static_cast<uint64_t>(batch - 1) * s0 : 0ull) +
+            (heads > 1 ? static_cast<uint64_t>(heads - 1) * s1 : 0ull) +
+            (q_len > 1 ? static_cast<uint64_t>(q_len - 1) * s2 : 0ull) +
+            static_cast<uint64_t>(k_len);
+        return span < (1ull << 31);
+      };
+      constexpr uint32_t kSteelMaskWgRows = 64u;
+      const uint64_t wg_x_u64 =
+          (static_cast<uint64_t>(q_len) + kSteelMaskWgRows - 1ull) /
+          kSteelMaskWgRows;
+      if (mask_fits_u31() &&
+          wg_x_u64 <= omarchy::kMaxComputeGroupCountX &&
+          static_cast<uint64_t>(heads) <= omarchy::kMaxComputeGroupCountX &&
+          static_cast<uint64_t>(batch) <= omarchy::kMaxComputeGroupCountX) {
+        const auto& hw = encoder.device().hardware_capabilities();
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            cf_caps,
+            true,
+            "SdpaMaskFlashCoopmatBF16SteelHd256",
+            "cooperative_matrix_bf16_8+f32_8+subgroup_size==32+16bit+BASIC+SHUFFLE+VOTE+wg>=256+shared>=16384",
+            hw.cooperative_matrix_bf16_8 && hw.cooperative_matrix_f32_8 &&
+                hw.subgroup_size == 32u &&
+                hw.storage_buffer_16bit_access &&
+                (hw.subgroup_operations & kSteelMaskSubgroupOps) ==
+                    kSteelMaskSubgroupOps &&
+                hw.max_compute_work_group_invocations >= 256u &&
+                hw.max_compute_work_group_size[0] >= 256u &&
+                hw.max_compute_shared_memory_size >= 16384u);
+        const uint32_t wg_x = static_cast<uint32_t>(wg_x_u64);
+        omarchy::ComputeParams params;
+        params.matrix_m = checked_u32(q_len, tag, out);
+        params.matrix_n = checked_u32(k_len, tag, out);
+        params.alpha = scale_;
+        params.rhs_gap = checked_u32(repeats, tag, out);
+        params.lhs_offset = checked_item_offset(q, q.size(), tag, out);
+        params.rhs_offset = checked_item_offset(k, k.size(), tag, out);
+        params.aux_offset = checked_item_offset(v, v.size(), tag, out);
+        params.q_rowstride = checked_u32(q.strides()[2], tag, out);
+        params.k_rowstride = checked_u32(k.strides()[2], tag, out);
+        params.v_rowstride = checked_u32(v.strides()[2], tag, out);
+        params.q_headstride = checked_u32(q.strides()[1], tag, out);
+        params.k_headstride = checked_u32(k.strides()[1], tag, out);
+        params.v_headstride = checked_u32(v.strides()[1], tag, out);
+        params.q_batchstride = checked_u32(q.strides()[0], tag, out);
+        params.k_batchstride = checked_u32(k.strides()[0], tag, out);
+        params.v_batchstride = checked_u32(v.strides()[0], tag, out);
+        params.in_strides[0] = static_cast<uint32_t>(mask.offset());
+        params.in_strides[1] = static_cast<uint32_t>(mask.strides()[2]);
+        params.in_strides[2] = static_cast<uint32_t>(mask.strides()[1]);
+        params.in_strides[3] = static_cast<uint32_t>(mask.strides()[0]);
+        if (batch == 1) {
+          if (const array* transpose_plan =
+                  omarchy::find_sdpa_transpose_out(out);
+              transpose_plan != nullptr &&
+              transpose_plan->shape() == Shape{1, q_len, heads * head_dim} &&
+              transpose_plan->dtype() == bfloat16 &&
+              transpose_plan->primitive().stream() == s &&
+              transpose_plan->data_shared_ptr() == nullptr) {
+            array& transpose_out = const_cast<array&>(*transpose_plan);
+            transpose_out.set_data(allocate_omarchy(transpose_out.nbytes()));
+            encoder.add_temporary(transpose_out);
+            params.output_offset = checked_item_offset(
+                transpose_out, transpose_out.size(), tag, out);
+            params.o_rowstride = checked_u32(heads * head_dim, tag, out);
+            params.out_strides[1] = checked_u32(head_dim, tag, out);
+            std::array<omarchy::ComputeBinding, 5> transpose_bindings{
+                binding(q), binding(k), binding(v), binding(transpose_out),
+                binding(mask)};
+            encoder.dispatch_compute(
+                omarchy::ComputeKernel::SdpaMaskFlashCoopmatBF16SteelHd256,
+                transpose_bindings,
+                params,
+                wg_x,
+                static_cast<uint32_t>(heads),
+                1u);
+            omarchy::commit_sdpa_transpose_out(out);
+            return;
+          }
+        }
+        out.set_data(allocate_omarchy(out.nbytes()));
+        params.output_offset = checked_item_offset(out, out.size(), tag, out);
+        params.o_rowstride = checked_u32(out.strides()[2], tag, out);
+        std::array<omarchy::ComputeBinding, 5> mask_bindings{
+            binding(q), binding(k), binding(v), binding(out), binding(mask)};
+        encoder.dispatch_compute(
+            omarchy::ComputeKernel::SdpaMaskFlashCoopmatBF16SteelHd256,
+            mask_bindings,
+            params,
+            wg_x,
+            static_cast<uint32_t>(heads),
+            static_cast<uint32_t>(batch));
+        return;
+      }
+    }
   }
   // 16x16x16 twin for parts whose driver advertises only the WMMA-shaped
   // bf16 x bf16 -> f32 subgroup shape (RADV RDNA3+; kernels
@@ -26321,7 +26580,7 @@ void ScaledDotProductAttention::eval_gpu(
     const bool has_arr_mask =
         (inputs.size() == 5) || (inputs.size() == 4 && !has_sinks_);
     if (!do_causal_ && has_arr_mask) {
-      const array& mask = inputs.at(3);
+      const array& mask = get_additive_mask(storage_dtype);
       if (mask.dtype() != storage_dtype) {
         omarchy::unsupported("attention mask dtype " + tag, out);
       }
@@ -26671,9 +26930,10 @@ void ScaledDotProductAttention::eval_gpu(
     masked = array(scores.shape(), float32, nullptr, {});
     dispatch_elementwise(tag, AddOperation, {scores, mask}, *masked, s);
   } else if (has_arr_mask) {
-    array mask = inputs.at(3).dtype() == float32
-        ? inputs.at(3)
-        : to_f32(inputs.at(3));
+    const array& raw_mask = get_additive_mask(float32);
+    array mask = raw_mask.dtype() == float32
+        ? raw_mask
+        : to_f32(raw_mask);
     mask = prepare_mask(mask, scores.shape());
     masked = array(scores.shape(), float32, nullptr, {});
     dispatch_elementwise(tag, AddOperation, {scores, mask}, *masked, s);
