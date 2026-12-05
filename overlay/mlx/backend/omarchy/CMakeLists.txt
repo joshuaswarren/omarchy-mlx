@@ -746,6 +746,7 @@ omarchy_shader(gated_delta_prefill_recur32_masked_bf16 shaders/gated_delta_prefi
 # reductions. Default ON inside the recur32 route for maskless T >= 128;
 # MLX_OMARCHY_GDN_RECUR8=0 A/Bs back to recur32.
 omarchy_shader(gated_delta_prefill_recur8_bf16 shaders/gated_delta_prefill_recur8.comp)
+omarchy_shader(gated_delta_prefill_recur8_r2_bf16 shaders/gated_delta_prefill_recur8_r2.comp)
 # VjpKernels: fused backward kernels for SDPA (upstream #4563) and the
 # gated delta update (upstream #4565). One gated_delta_vjp.comp source
 # builds the state-recall pass (save) and the backward pass.
@@ -903,6 +904,12 @@ omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64 ${_QDQ_BASE} -DTILE_ROWS=128 -D
 omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm ${_QDQ_BASE} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1)
 omarchy_shader(qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms ${_QDQ_BASE} -DTILE_ROWS=64 -DSG4=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DSHIFT_M=1)
 omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms ${_QDQ_BASE} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DSHIFT_M=1)
+# RASTER_GM=1 twins: consecutive flattened workgroups share one row band
+# (n-fastest), shrinking the streamed A-panel live set 4x for deep-K
+# prefill GEMMs. Same per-output k chain; only the raster order differs.
+set(_QDQ_N1 shaders/qmm_coopmat.comp -DX_F32=1 -DOUT_BF16=1 -DFULL_N=1 -DRASTER_GM=1 -DLDS_PAD=1)
+omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_n1 ${_QDQ_N1} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1)
+omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_n1 ${_QDQ_N1} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DSHIFT_M=1)
 omarchy_shader(qmm_fma_f16 shaders/qmm_fma.comp)
 omarchy_shader(qmm_fma_precise_f16 shaders/qmm_fma.comp -DPRECISE_ACCUM=1)
 omarchy_shader(qmm_fma_bf16 shaders/qmm_fma.comp -DUSE_BF16=1)
@@ -965,6 +972,7 @@ if(OMARCHY_BF16_DIRECT)
   omarchy_shader(sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_rs_tail shaders/sdpa_prefill_flash_causal_coopmat.comp -DQ_CHUNK=8 -DKV_HEADS=2 -DREGSM=1 -DTAIL_K=1)
   omarchy_shader(sdpa_prefill_flash_causal_coopmat_bf16_steel shaders/sdpa_prefill_flash_steel.comp)
   omarchy_shader(sdpa_prefill_flash_causal_coopmat_bf16_steel_hd256 shaders/sdpa_prefill_flash_steel_hd256.comp)
+  omarchy_shader(sdpa_prefill_flash_mask_coopmat_bf16_steel_hd256 shaders/sdpa_prefill_flash_steel_hd256_mask.comp)
   omarchy_shader(qmm_intel_bf16 shaders/qmm_intel_bf16.comp)
   omarchy_shader(matmul_bf16_coopmat_xe16 shaders/matmul_coopmat_xe16.comp)
   omarchy_shader(qmm_coopmat16_xe shaders/qmm_coopmat16_xe.comp)
