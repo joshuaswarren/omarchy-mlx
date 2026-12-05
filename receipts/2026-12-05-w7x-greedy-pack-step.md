@@ -81,4 +81,3 @@ via: ssh m2-via-jwm1, `pack.sh`/`pack2.sh`/`pack3.sh`/`pack4.sh` under
 `patch --dry-run` clean on pristine `mlx_lm-0.31.3` generate.py (series
 `patches/mlx-lm-greedy-prune.patch`) and `mlx_lm-0.32.2` (series
 `patches/mlx-lm-0.32/`, hunks offset +9 lines — same offset as before the edit).
-EOF
