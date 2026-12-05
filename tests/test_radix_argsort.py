@@ -1,9 +1,18 @@
 import unittest
-import numpy as np
-import mlx.core as mx
+
+try:
+    import numpy as np
+    import mlx.core as mx
+except ImportError:
+    np = None
+    mx = None
 
 
 class TestRadixArgSort(unittest.TestCase):
+    def setUp(self):
+        if mx is None or np is None:
+            self.skipTest("mlx unavailable")
+
     def _assert_exact_stable(self, arr_np, dtype):
         x = mx.array(arr_np, dtype=dtype)
         got = mx.argsort(x, axis=-1)
