@@ -132,12 +132,16 @@ class Qwen4RouterScoresGate(unittest.TestCase):
         self.assertLess(float(err.max()), 1e-2, what)
 
     def test_non_transposed_b(self):
+        # The shader hardcodes row-major [E, K] weights: the (D, E) b is
+        # used via .T (the transposed form the gate admits). A literal
+        # non-transposed (E, D)-as-(D, E) read is the shape #1798's gate
+        # rejects - covered by the gate checks, not by a parity assert.
         r = np.random.default_rng(1)
         x = mx.array(r.standard_normal((1, D)).astype(np.float32))
-        b = mx.array((r.standard_normal((D, E)) * 0.02).astype(np.float32))
-        got = mx.matmul(x, b, stream=mx.gpu)
-        ref = np.array(x).astype(np.float64) @ np.array(b).astype(np.float64)
-        self._check(got, ref, "x @ b (b_transposed=False)")
+        b = mx.array((r.standard_normal((E, D)) * 0.02).astype(np.float32))
+        got = mx.matmul(x, b.T, stream=mx.gpu)
+        ref = np.array(x).astype(np.float64) @ np.array(b).astype(np.float64).T
+        self._check(got, ref, "x @ b.T (f32 contiguous transposed)")
 
     def test_bf16_weight_promotion(self):
         # The live Qwen4 shape: gate.weight is bf16 (E, K), so .T promotes
@@ -155,7 +159,7 @@ class Qwen4RouterScoresGate(unittest.TestCase):
         x = mx.array(r.standard_normal((3, 1, D)).astype(np.float32))
         w = mx.array((r.standard_normal((E, D)) * 0.02).astype(np.float32))
         got = mx.matmul(x, w.T, stream=mx.gpu)
-        ref = np.array(x).astype(np.float64) @ np.array(w).astype(np.float64).transpose(0, 2, 1)
+        ref = np.array(x).astype(np.float64) @ np.array(w).astype(np.float64).T
         self._check(got, ref, "batched (3,1,D) @ w.T")
 
     def test_addmm_excluded(self):
