@@ -27975,6 +27975,12 @@ void InklingMessageGatePost::eval_gpu(
       post_caps.max_compute_work_group_size[0] >= 256u &&
       decode_path_override("MLX_OMARCHY_MG_POST_BATCH") != 0;
   if (use_post_batch) {
+    // Flag bit 0: the R==64 row semantics match the R64Vec2Sg32 kernel
+    // only when an N == 1 call would actually dispatch it (the vec2
+    // enable and the operand element-offset alignment both hold); at odd
+    // alignment or MLX_OMARCHY_INKLING_MG_POST_VEC2=0 the single-token
+    // reference is the (lane, lane+32) PostSg32 walk instead.
+    params.flags = (post_vec2_on && post_vec2_aligned) ? 1u : 0u;
     const auto& post_hw = encoder.device().hardware_capabilities();
     omarchy::capsim::require_backed(
         encoder.device(),
