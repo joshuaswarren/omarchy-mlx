@@ -2124,13 +2124,31 @@ TEST_CASE("omarchy inkling fused convres/router route contract") {
       return std::pair<uint64_t, int64_t>{
           dispatches() - d0, last_kernel()};
     };
-    const int64_t fused_kid = static_cast<int64_t>(
+    // Mirror the scan's lanes resolution: G17C/G13C default to lanes-8,
+    // other devices default to 32 (no fold); the env override wins.
+    int lanes_mode =
         (caps.device_name.find("G17C") != std::string::npos ||
          caps.device_name.find("G13C") != std::string::npos)
+            ? 8
+            : 32;
+    if (const char* lanes_env =
+            std::getenv("MLX_OMARCHY_GATHER_NVFP4_LANES")) {
+      if (std::strcmp(lanes_env, "0") == 0 ||
+          std::strcmp(lanes_env, "32") == 0) {
+        lanes_mode = 32;
+      } else if (std::strcmp(lanes_env, "16") == 0) {
+        lanes_mode = 16;
+      } else if (std::strcmp(lanes_env, "8") == 0) {
+        lanes_mode = 8;
+      }
+    }
+    const int64_t fused_kid = static_cast<int64_t>(
+        lanes_mode == 8
             ? omarchy::ComputeKernel::GatherQmmNvfp4L8S8SwigluBF16
             : omarchy::ComputeKernel::GatherQmmNvfp4L16S8SwigluBF16);
+    const bool lanes_fused = lanes_mode == 8 || lanes_mode == 16;
     const auto [dc_def, last_def] = run();
-    if (blimit >= 7u) {
+    if (blimit >= 7u && lanes_fused) {
       CHECK(dc_def == 1u);
       CHECK(last_def == fused_kid);
     } else {

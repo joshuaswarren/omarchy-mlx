@@ -2932,6 +2932,45 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
     tmpl.unit_weight_folds.push_back(UnitWeightTmpl{*add_idx, *base_ref});
   }
 
+  // 15. Inkling gate_up gather + swiglu folds.
+  tmpl.inkling_swiglu_folds.reserve(state.inkling_swiglu_folds.size());
+  for (const auto& f : state.inkling_swiglu_folds) {
+    auto out_idx = find_tape_pos(f.out.id(), id_map);
+    auto gu_idx = find_tape_pos(f.gu.id(), id_map);
+    if (!out_idx || !gu_idx) {
+      return std::nullopt;
+    }
+    auto x_ref = find_node_ref(f.x, *gu_idx, tape, id_map);
+    auto w_ref = find_node_ref(f.w, *gu_idx, tape, id_map);
+    auto sc_ref = find_node_ref(f.scales, *gu_idx, tape, id_map);
+    auto lhs_ref = find_node_ref(f.lhs, *gu_idx, tape, id_map);
+    auto rhs_ref = find_node_ref(f.rhs, *gu_idx, tape, id_map);
+    if (!x_ref || !w_ref || !sc_ref || !lhs_ref || !rhs_ref) {
+      return std::nullopt;
+    }
+    std::optional<NodeRef> gs_ref;
+    if (f.gs) {
+      gs_ref = find_node_ref(*f.gs, *gu_idx, tape, id_map);
+      if (!gs_ref) {
+        return std::nullopt;
+      }
+    }
+    tmpl.inkling_swiglu_folds.push_back(InklingSwigluGatherTmpl{
+        *out_idx,
+        *gu_idx,
+        *x_ref,
+        *w_ref,
+        *sc_ref,
+        gs_ref,
+        *lhs_ref,
+        *rhs_ref,
+        f.index_count,
+        f.n_dim,
+        f.k_dim,
+        f.gate_cap,
+        f.up_cap});
+  }
+
   return tmpl;
 }
 
@@ -3542,7 +3581,16 @@ bool instantiate_fold_plan(
         add_node.inputs(),
         UnitWeightFold::State::pending});
   }
-  // 15. Inkling gate_up gather + swiglu folds.
+  // 15. Inkling gate_up gather + swiglu folds. The env gate is
+  // rechecked here because a cached plan bypasses the scan that
+  // produced it — a vetoed run must not replay cached folds.
+  const char* isg_env = omarchy::env_str("MLX_OMARCHY_INKLING_SWIGLU_FOLD");
+  const bool isg_fold_enabled =
+      (isg_env == nullptr || isg_env[0] == '\0' ||
+       std::strcmp(isg_env, "0") != 0);
+  if (!isg_fold_enabled) {
+    return true;
+  }
   state.inkling_swiglu_folds.reserve(tmpl.inkling_swiglu_folds.size());
   for (size_t fi = 0; fi < tmpl.inkling_swiglu_folds.size(); ++fi) {
     const auto& it = tmpl.inkling_swiglu_folds[fi];
@@ -8773,6 +8821,16 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       return true;
     }
     fold.state = InklingSwigluGatherFold::State::failed;
+    // The gather was skipped at eval; replay it through its own eval_gpu
+    // so the tail's unfused dispatch reads a real gate_up buffer.
+    {
+      auto& encoder = get_command_encoder(stream);
+      for (const auto& in : fold.gu.inputs()) {
+        encoder.add_temporary(in);
+      }
+      std::vector<array> gu_outs{fold.gu};
+      fold.gu.primitive_ptr()->eval_gpu(fold.gu.inputs(), gu_outs);
+    }
     return false;
   }
   if (auto skip = eager_state->geglu_skip_roles.find(node.id());
