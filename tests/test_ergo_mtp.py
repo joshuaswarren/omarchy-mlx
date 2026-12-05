@@ -1,0 +1,457 @@
+"""DSpark MTP head + stream_generate shim tests on the tiny Ergo fixture."""
+
+import importlib
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+FIXTURES = REPO / "tests" / "fixtures" / "ergo"
+sys.path.insert(0, str(REPO / "serve"))
+sys.path.insert(0, str(FIXTURES))
+
+mx = pytest.importorskip("mlx.core")
+pytest.importorskip("mlx_lm")
+
+import mlx_omarchy_ergo  # noqa: E402
+import weights  # noqa: E402
+
+
+def setUpModule():
+    """Print which MLX binary the numbers below come from (AGENTS.md test rules)."""
+    sys.path.insert(0, str(REPO / "scripts"))
+    from mlx_provenance import native_provenance, provenance_line
+
+    for kwargs in ({}, {"upstream_cpu": True}):
+        try:
+            print(provenance_line(native_provenance(**kwargs)), flush=True)
+            return
+        except Exception as exc:  # the macOS probe fails on Linux and the reverse
+            error = exc
+    print(f"provenance: unresolved ({error})", flush=True)
+
+
+DSPARK_CFG = {
+    "model_type": "qwen3",
+    "hidden_size": 64,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "head_dim": 16,
+    "intermediate_size": 128,
+    "rms_norm_eps": 1e-5,
+    "rope_parameters": {"rope_theta": 10000.0},
+    "block_size": 4,
+    "markov_rank": 8,
+    "markov_head_type": "vanilla",
+    "target_layer_ids": [1, 4],
+    "mask_token_id": 5,
+    "vocab_size": 128,
+    "sliding_window": 32,
+    "attention_bias": False,
+    "enable_confidence_head": True,
+    "confidence_head_with_markov": True,
+}
+
+
+def _module():
+    mlx_omarchy_ergo.register()
+    return importlib.import_module(mlx_omarchy_ergo.MODEL_NAME)
+
+
+def _dense_model():
+    module = _module()
+    model = module.Model(module.ModelArgs.from_dict(weights.CONFIG))
+    dense, _, _ = weights.make_weights()
+    model.load_weights(list(model.sanitize({k: mx.array(v) for k, v in dense.items()}).items()), strict=True)
+    mx.eval(model.parameters())
+    return model
+
+
+def _dspark_state(cfg=DSPARK_CFG, seed=7):
+    rng = np.random.RandomState(seed)
+    h, hd, nh, nkv, mi = (
+        cfg["hidden_size"],
+        cfg["head_dim"],
+        cfg["num_attention_heads"],
+        cfg["num_key_value_heads"],
+        cfg["intermediate_size"],
+    )
+
+    def normal(*shape, std=0.08):
+        return (rng.standard_normal(shape) * std).astype(np.float32)
+
+    def ones(*shape):
+        return np.ones(shape, np.float32)
+
+    state = {
+        "fc.weight": normal(h, len(cfg["target_layer_ids"]) * h),
+        "hidden_norm.weight": ones(h),
+        "norm.weight": ones(h),
+    }
+    for n in range(cfg["num_hidden_layers"]):
+        p = f"layers.{n}."
+        state.update(
+            {
+                p + "input_layernorm.weight": ones(h),
+                p + "post_attention_layernorm.weight": ones(h),
+                p + "self_attn.q_proj.weight": normal(nh * hd, h),
+                p + "self_attn.k_proj.weight": normal(nkv * hd, h),
+                p + "self_attn.v_proj.weight": normal(nkv * hd, h),
+                p + "self_attn.o_proj.weight": normal(h, nh * hd),
+                p + "self_attn.q_norm.weight": ones(hd),
+                p + "self_attn.k_norm.weight": ones(hd),
+                p + "mlp.gate_proj.weight": normal(mi, h),
+                p + "mlp.up_proj.weight": normal(mi, h),
+                p + "mlp.down_proj.weight": normal(h, mi),
+            }
+        )
+    r = cfg["markov_rank"]
+    state["markov_head.markov_w1.weight"] = normal(cfg["vocab_size"], r)
+    state["markov_head.markov_w2.weight"] = normal(cfg["vocab_size"], r)
+    state["confidence_head.proj.weight"] = normal(1, h + r)
+    state["confidence_head.proj.bias"] = np.zeros(1, np.float32)
+    return state
+
+
+def _stage(tmpdir, cfg=DSPARK_CFG, state_cfg=None):
+    ckpt = Path(tmpdir)
+    (ckpt / "config.json").write_text(json.dumps(weights.CONFIG))
+    head_dir = ckpt / "mtp"
+    head_dir.mkdir()
+    (head_dir / "config.json").write_text(json.dumps(cfg))
+    mx.save_safetensors(
+        str(head_dir / "model.safetensors"),
+        {k: mx.array(v) for k, v in _dspark_state(state_cfg or cfg).items()},
+    )
+    return ckpt
+
+
+class DSparkAttachTests(unittest.TestCase):
+    def test_load_mtp_attaches_head_and_shim(self):
+        model = _dense_model()
+        with tempfile.TemporaryDirectory() as td:
+            draft = model.load_mtp(_stage(td))
+        self.assertIsNotNone(draft)
+        self.assertIs(model.mtp_draft, draft)
+        self.assertIsNotNone(model.mtp)
+        self.assertTrue(draft.is_dspark_mtp)
+        self.assertTrue(draft.supports_pipeline)
+        self.assertEqual(draft.num_draft_tokens, DSPARK_CFG["block_size"])
+        inner = model.model
+        self.assertIsNotNone(inner._mtp_capture)
+        self.assertEqual(list(inner._mtp_tap_ids), DSPARK_CFG["target_layer_ids"])
+
+    def test_capture_packs_taps_and_out(self):
+        model = _dense_model()
+        with tempfile.TemporaryDirectory() as td:
+            model.load_mtp(_stage(td))
+        ids = mx.array([[3, 4, 5, 6, 7]])
+        cache = model.make_cache()
+        logits = model(ids, cache=cache)
+        mx.eval(logits)
+        capture = model.model._mtp_capture
+        self.assertEqual(len(capture), 1)
+        packed = capture[0]
+        L = ids.shape[1]
+        self.assertEqual(packed.shape, (L, len(DSPARK_CFG["target_layer_ids"]) + 1, 64))
+        # Both tap layers are owned locally in a single-rank run.
+        self.assertGreater(float(mx.abs(packed[:, 0]).sum()), 0)
+        self.assertGreater(float(mx.abs(packed[:, 1]).sum()), 0)
+        # The last slot is the normed hidden feeding lm_head — logits must match the real forward.
+        from_out = model.lm_head(packed[L - 1, -1])
+        np.testing.assert_allclose(
+            np.array(mx.argmax(from_out)), np.array(mx.argmax(logits[0, L - 1])), atol=0
+        )
+
+
+class DSparkShimTests(unittest.TestCase):
+    def _model_with_draft(self, td):
+        model = _dense_model()
+        draft = model.load_mtp(_stage(td))
+        return model, draft
+
+    def test_shim_serves_peaked_proposals(self):
+        with tempfile.TemporaryDirectory() as td:
+            model, draft = self._model_with_draft(td)
+            ids = mx.array([[3, 4, 5, 6]])
+            draft.make_cache()  # per-request reset (stock path calls this first)
+            model(ids, cache=model.make_cache())
+            mx.eval(model.model._mtp_capture)
+            logits = draft(ids[:, -1:])
+            mx.eval(logits)
+            self.assertEqual(logits.shape, (1, 1, DSPARK_CFG["vocab_size"]))
+            served = int(mx.argmax(logits[0, 0]))
+            self.assertIn(served, draft._served)
+            # One block of block_size proposals is queued for this round.
+            self.assertEqual(len(draft._served) + len(draft._pending), DSPARK_CFG["block_size"])
+
+    def test_shim_verify_round_advances_ctx(self):
+        with tempfile.TemporaryDirectory() as td:
+            model, draft = self._model_with_draft(td)
+            prompt = mx.array([[3, 4, 5, 6]])
+            draft.make_cache()
+            model(prompt, cache=model.make_cache())
+            draft(prompt[:, -1:])  # drain prefill taps, first block drafted
+            ctx_after_prefill = draft._pos
+            self.assertEqual(ctx_after_prefill, prompt.shape[1])
+            # Simulate the stock verify: model forwards [anchor | proposals].
+            proposals = list(draft._served) + list(draft._pending)
+            verify = mx.concatenate([prompt[:, -1:], mx.array(proposals, mx.int32)[None]], axis=1)
+            model(verify, cache=model.make_cache())
+            mx.eval(model.model._mtp_capture)
+            while draft._pending:  # the rest of this round's draft calls
+                # The real loop feeds the popped token back in; mirror it.
+                draft(mx.array([[draft._served[-1]]], mx.int32))
+            draft(verify[:, -1:])  # next round's first call: triggers sync of the verify entry
+            # keep >= 1 (the anchor row always commits).
+            self.assertGreaterEqual(draft._pos, ctx_after_prefill + 1)
+
+    def test_shim_discards_leftovers_at_round_boundary(self):
+        """num_draft < block_size (adaptive EMA) leaves _pending populated
+        when the verify round finishes; the next round must discard those
+        leftovers and consume the new capture instead of serving stale
+        proposals."""
+        with tempfile.TemporaryDirectory() as td:
+            model, draft = self._model_with_draft(td)
+            prompt = mx.array([[3, 4, 5, 6]])
+            draft.make_cache()
+            model(prompt, cache=model.make_cache())
+            draft(prompt[:, -1:])  # prefill sync -> full block queued
+            block_size = draft.args.block_size
+            num_draft = 2
+            for _ in range(num_draft):  # draft calls of this round
+                mx.eval(draft(mx.array([[draft._served[-1]]], mx.int32)))
+            leftovers = list(draft._pending)
+            self.assertEqual(len(leftovers), block_size - (num_draft + 1))
+            # Verify round: target forwards [anchor | proposals], capture lands.
+            proposals = draft._served[: num_draft + 1]
+            verify = mx.concatenate(
+                [prompt[:, -1:], mx.array(proposals, mx.int32)[None]], axis=1
+            )
+            model(verify, cache=model.make_cache())
+            mx.eval(model.model._mtp_capture)
+            pos_before = draft._pos
+            # The fed-back token is the last served proposal, so the anchor
+            # continuity check alone does NOT fire — the new capture must.
+            mx.eval(draft(mx.array([[draft._served[-1]]], mx.int32)))
+            # A fresh full block was queued (minus the token just served),
+            # not the stale leftovers (which would leave block_size -
+            # num_draft - 2 remaining).
+            self.assertEqual(len(draft._pending), block_size - 1)
+            # The verify taps were observed: ctx advanced past the anchor row.
+            self.assertGreaterEqual(draft._pos, pos_before + 1)
+            self.assertFalse(model.model._mtp_capture)
+
+    def test_draft_prefill_calls_are_inert(self):
+        with tempfile.TemporaryDirectory() as td:
+            model, draft = self._model_with_draft(td)
+            draft.make_cache()
+            logits = draft(mx.array([[3, 4]]))  # target has not forwarded yet
+            mx.eval(logits)
+            self.assertEqual(draft._pos, 0)
+            # No context yet: the served block is the anchor (harmless —
+            # an anchor that matches is a genuinely correct proposal).
+            self.assertEqual(list(draft._pending), [4] * (draft.args.block_size - 1))
+
+    def test_speculative_generate_step_end_to_end(self):
+        from mlx_lm.generate import speculative_generate_step
+        from mlx_lm.sample_utils import greedy_sampler
+
+        with tempfile.TemporaryDirectory() as td:
+            model, draft = self._model_with_draft(td)
+            prompt = mx.array([3, 4, 5, 6, 7])
+            emitted, from_draft = [], []
+            for tok, _logprobs, drafted in speculative_generate_step(
+                prompt,
+                model=model,
+                draft_model=draft,
+                num_draft_tokens=draft.num_draft_tokens,
+                max_tokens=8,
+                sampler=greedy_sampler,
+                prefill_step_size=4,
+            ):
+                emitted.append(int(tok))
+                from_draft.append(bool(drafted))
+            self.assertGreater(len(emitted), 0)
+            for t in emitted:
+                self.assertGreaterEqual(t, 0)
+                self.assertLess(t, DSPARK_CFG["vocab_size"])
+            # Context ring really advanced during the run.
+            self.assertGreater(draft._pos, prompt.size - 1)
+
+    def test_reset_clears_state(self):
+        with tempfile.TemporaryDirectory() as td:
+            model, draft = self._model_with_draft(td)
+            draft.make_cache()
+            model(mx.array([[3, 4, 5]]), cache=model.make_cache())
+            draft(mx.array([[5]]))
+            self.assertTrue(draft._pending or draft._served)
+            draft.make_cache()
+            self.assertFalse(draft._pending)
+            self.assertEqual(draft._pos, 0)
+            for layer in model.mtp.layers:
+                self.assertIsNone(layer.self_attn._ck)
+
+
+class DSparkRingTests(unittest.TestCase):
+    """Multi-rank lockstep pieces, simulated single-process by faking
+    ``pipeline_rank``/``_world`` and spying on ``mx.distributed``/``mx.eval``."""
+
+    def _model_with_draft(self, td):
+        model = _dense_model()
+        draft = model.load_mtp(_stage(td))
+        return model, draft
+
+    def _follower_draft(self, td):
+        model = _dense_model()
+        inner = model.model
+        inner.pipeline_rank = 1
+        inner.pipeline_size = 2
+        draft = model.load_mtp(_stage(td))
+        self.assertIsNone(draft.head)
+        return model, draft
+
+    def test_follower_omitted_vocab_uses_target_config(self):
+        # wB1: a follower's embed_tokens is _NoEmbed (no weight/slices), so the
+        # vocab_size fallback must come from the target checkpoint's config.
+        with tempfile.TemporaryDirectory() as td:
+            no_vocab = {k: v for k, v in DSPARK_CFG.items() if k != "vocab_size"}
+            model = _dense_model()
+            inner = model.model
+            inner.pipeline_rank = 1
+            inner.pipeline_size = 2
+            inner.embed_tokens = _module()._NoEmbed(inner.args.hidden_size)
+            draft = model.load_mtp(_stage(td, no_vocab, DSPARK_CFG))
+            self.assertIsNone(draft.head)
+            self.assertEqual(draft.args.vocab_size, weights.CONFIG["vocab_size"])
+
+    def test_follower_broadcasts_zero_block(self):
+        # Kilo CRITICAL: a follower that pads with its anchor poisons the
+        # all_sum — the contribution must be literal zeros.
+        with tempfile.TemporaryDirectory() as td:
+            _, draft = self._follower_draft(td)
+            draft.make_cache()
+            seen = []
+            orig = mx.distributed.all_sum
+            mx.distributed.all_sum = lambda x, **k: (seen.append(x.tolist()), x)[1]
+            try:
+                logits = draft(mx.array([[9]]))
+                mx.eval(logits)
+            finally:
+                mx.distributed.all_sum = orig
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0], [0] * draft.args.block_size)
+
+    def test_leader_broadcasts_real_block(self):
+        with tempfile.TemporaryDirectory() as td:
+            model = _dense_model()
+            draft = model.load_mtp(_stage(td))
+            draft._world = 2  # fake a ring; rank stays 0 so no ring ops run
+            draft.make_cache()
+            model(mx.array([[3, 4, 5, 6]]), cache=model.make_cache())
+            mx.eval(model.model._mtp_capture)
+            seen = []
+            orig = mx.distributed.all_sum
+            mx.distributed.all_sum = lambda x, **k: (seen.append(x.tolist()), x)[1]
+            try:
+                logits = draft(mx.array([[6]]))
+                mx.eval(logits)
+            finally:
+                mx.distributed.all_sum = orig
+            self.assertEqual(len(seen), 1)
+            # The broadcast block is exactly what the shim queued/served.
+            self.assertEqual(
+                seen[0], draft._served + list(draft._pending)
+            )
+
+    def test_follower_evals_drained_packs(self):
+        # Codex P1: the tap all_sum inside each captured pack is a lazy op;
+        # a follower that never evaluates it would leave rank 0 hanging.
+        with tempfile.TemporaryDirectory() as td:
+            model, draft = self._follower_draft(td)
+            draft.make_cache()
+            sentinel = mx.array([[1.0]]) + mx.array([[2.0]])
+            model.model._mtp_capture.append(sentinel)
+            evals = []
+            orig_eval = mx.eval
+            orig_sum = mx.distributed.all_sum
+            mx.eval = lambda *a: (evals.append(a), orig_eval(*a))[1]
+            mx.distributed.all_sum = lambda x, **k: x
+            try:
+                logits = draft(mx.array([[9]]))
+                orig_eval(logits)
+            finally:
+                mx.eval = orig_eval
+                mx.distributed.all_sum = orig_sum
+            self.assertTrue(any(a and a[0] is sentinel for a in evals))
+
+    def test_stale_block_discarded_on_new_anchor(self):
+        # Codex P2: leftovers from an old anchor must not be served into the
+        # next round — the first call whose token isn't the served
+        # continuation drops them.
+        with tempfile.TemporaryDirectory() as td:
+            model, draft = self._model_with_draft(td)
+            draft.make_cache()
+            draft._pending.extend([11, 12, 13])
+            draft._served = [42]
+            logits = draft(mx.array([[7]]))  # 7 != 42 -> stale block dropped
+            mx.eval(logits)
+            self.assertNotIn(11, list(draft._pending))
+            self.assertNotIn(12, list(draft._pending))
+            self.assertNotIn(13, list(draft._pending))
+            self.assertEqual(draft._served[-1], 7)
+            # Negative control: a matching continuation pops normally.
+            draft._pending.clear()
+            draft._pending.extend([21, 22])
+            logits = draft(mx.array([[7]]))  # == served[-1] -> keep pending
+            mx.eval(logits)
+            self.assertEqual(draft._served[-1], 21)
+            self.assertEqual(list(draft._pending), [22])
+
+    def test_pipeline_spec_step_matches_stock_single_rank(self):
+        # World-size-1 leader path must emit the identical greedy rollout the
+        # stock step produces (spec decode never changes the target's tokens).
+        from mlx_lm.generate import generation_stream, speculative_generate_step
+        from mlx_lm.sample_utils import greedy_sampler
+
+        prompt = mx.array([3, 4, 5, 6, 7])
+        with tempfile.TemporaryDirectory() as tda:
+            model_a, draft_a = self._model_with_draft(tda)
+        with tempfile.TemporaryDirectory() as tdb:
+            model_b, draft_b = self._model_with_draft(tdb)
+        stock = [
+            t
+            for t, _lp, _fd in speculative_generate_step(
+                prompt,
+                model=model_a,
+                draft_model=draft_a,
+                num_draft_tokens=draft_a.num_draft_tokens,
+                max_tokens=8,
+                sampler=greedy_sampler,
+                prefill_step_size=4,
+            )
+        ]
+        ours = [
+            t
+            for t, _lp, _fd in draft_b.pipeline_spec_step(
+                prompt,
+                model_b,
+                draft_b,
+                generation_stream,
+                num_draft_tokens=draft_b.num_draft_tokens,
+                max_tokens=8,
+                sampler=greedy_sampler,
+                prefill_step_size=4,
+            )
+        ]
+        self.assertEqual([int(t) for t in stock], [int(t) for t in ours])
+
+
+if __name__ == "__main__":
+    unittest.main()
