@@ -2054,6 +2054,15 @@ enum class ComputeKernel : uint16_t {
   // Fused Qwen4 MoE router scores (F32 x/W, raw logits, one dispatch per
   // 4 experts). Appended before Count so earlier ids stay stable.
   Qwen4RouterScoresF32,
+  // 8-lane subgroup specialization of GatedDeltaPrefillRecur32BF16
+  // (llama.cpp#33645 lanes_8 / oMLX gated_delta.py): each 32-lane
+  // subgroup carries four 128-wide state rows at 8 lanes/row, Dk/8 = 16
+  // f32 elements per lane as four vec4s, kv/o reductions are three XOR
+  // shuffles that stay inside the row's 8-lane group. Same scalar-g
+  // maskless square bf16 contract as recur32 plus T >= 128 and
+  // vec4-aligned h0/hf offsets; MLX_OMARCHY_GDN_RECUR8=0 keeps recur32.
+  // Append-only profile id.
+  GatedDeltaPrefillRecur8BF16,
   DequantQ4BF16T,
   Count,
 };
