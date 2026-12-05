@@ -395,10 +395,6 @@ class GreedyPruneDefaultTests(unittest.TestCase):
                 self.assertEqual(run_case(f"Apple Silicon ({chip} B1)", "0", "0"), 1)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 # DH-P6-03b lever-2 follow-up: the greedy head admits the dense tied-4-bit
 # class (the dense Qwen3-4B), not just qwen3_5 - the word route is G14C's
 # default and the 5-dispatch vocab tail is the lever.
@@ -480,3 +476,7 @@ class DenseAdmissionTests(unittest.TestCase):
         model.model.embed_tokens = _FakeEmb()
         head = _eval_head_on_model(src, model)
         self.assertIsNone(head, "an untied head has no greedy-argmax contract")
+
+
+if __name__ == "__main__":
+    unittest.main()

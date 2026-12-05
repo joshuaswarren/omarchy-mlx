@@ -31,6 +31,9 @@ the remaining prefill whale.
 ## Environment
 
 - Host: jwm2 (Apple M2 Max, G14C), kernel `7.3.0-6-1-egpu-ARCH`
+- Driver: Borealis (Honeykrisp-derived), Mesa `26.3.0-devel` git-`a47a8a6766`
+  (`mesa-aurora 1:26.3.0_devel.20261201.234660.a47a8a6766b-1`), ICD
+  `asahi_icd.aarch64.json`
 - Wheel: `mlx_omarchy 0.32.4.dev202611300127+399b30372196ba8dc0345eebe881ef91a22656b2` (require-stamp `399b3037` asserted every run)
 - Differentiator: generate.py sha256 — stock `2657131d414b`, C16K `4cd44fc0d400` (16384), C32K `a8615800d784` (32768); all three differ, same wheel stamp
 - Model: `SiddhJagani/Qwen3.8-2B-mlx-4Bit` snapshot `0867d98bfb174b042d88461c0e7c97b86b34b381` — embed_tokens.weight `[248320, 256] U32` → step=32768
