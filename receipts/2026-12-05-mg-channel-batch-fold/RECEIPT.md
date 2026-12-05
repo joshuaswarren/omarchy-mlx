@@ -77,3 +77,17 @@ Measured lib: `.work/build-shared/libmlx.so` (ninja,
 BUILD_SHARED_LIBS=ON, overlay tree of `d83b4dcbd`), copied over the
 venv site-packages lib. sha256 `eaf149b51553db697beb4c0decac9b5da8
 e428db841cd721e20078fcc14b12bb` identical in both locations.
+
+## Post-rebase re-verification (db0859f75)
+
+After #1825/#1827/#1828 merged, the branch was rebased onto `db0859f75`
+(fold `901d511e9`, receipt `68c33041b`). Enum ids shifted by the four
+new merged kernels: the x3 pair is now `kernel=1152`/`1153`. Rebuilt
+`.work/build-shared`, redeployed, re-ran both arms:
+
+- `omarchy_fused_chain_tests`: 2/2 mg-batch cases, 390 assertions.
+- Fold fires unchanged: `1152`/`1153` x1040; total dispatches
+  83583 folded vs 84611 vetoed (-1028).
+- Token-identical on the new base: `TEXT_SHA=6f96631b875a6b93` both
+  arms (upstream merges shifted the baseline text itself; both arms
+  agree byte-for-byte).
