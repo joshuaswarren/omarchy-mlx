@@ -208,6 +208,7 @@ void main() {
       eq_mask &= subgroupBallot(valid).x;
       uint intra_rank = bitCount(eq_mask & ((1u << lane) - 1u));
       uint intra_total = bitCount(eq_mask);
+      barrier();
       if (valid && intra_rank == 0u) {
         s_grp_count[grp * 256u + my_d] = intra_total;
       }
