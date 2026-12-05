@@ -2081,6 +2081,9 @@ enum class ComputeKernel : uint16_t {
   // memory, one barrier per window; bit-identical output). Env-gated
   // (MLX_OMARCHY_QMV_B8_XSTAGE). Appended before Count.
   QmmVecQ4WordSubgroupBatch8R2S8XsBF16,
+  // Shared-KV 256-thread (64 Q rows, 24-key tiles) causal flash prefill with
+  // register-resident Q/softmax and bf16 P*V (handles aligned and ragged k_len).
+  SdpaCausalFlashCoopmatBF16Steel,
   DequantQ4BF16T,
   Count,
 };

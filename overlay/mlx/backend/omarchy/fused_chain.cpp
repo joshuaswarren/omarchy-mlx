@@ -5718,6 +5718,7 @@ bool qmm_residual_norm_enabled(
     return caps.device_name.find("G13C") != std::string::npos ||
         caps.device_name.find("G13G") != std::string::npos ||
         caps.device_name.find("G14C") != std::string::npos ||
+        caps.device_name.find("G16S") != std::string::npos ||
         !caps.unified_memory;
   }
   return norm_cols == 256 || norm_cols == 2048 || norm_cols == 4096;

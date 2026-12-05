@@ -342,6 +342,11 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # +nosve TU; the #else stub keeps non-SME builds linkable.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-cpu-sme-qmm.patch"
+# quantize() idempotent on already-quantized modules: a quantization-config
+# entry naming a module that is already quantized (e.g. a SwitchLinear that
+# sanitize() pre-quantized into QuantizedSwitchLinear) no longer raises.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-quantize-idempotent.patch"
 rm -rf "$SOURCE_DIR"
 mv "$STAGING_DIR" "$SOURCE_DIR"
 trap - EXIT
