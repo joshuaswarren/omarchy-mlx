@@ -263,6 +263,123 @@ class GreedyPruneDefaultTests(unittest.TestCase):
                         TiedTextModel.model.embed_tokens._greedy_high_bits
                     )
 
+    def test_repack_prefers_backend_primitive_when_available(self):
+        """When mx.fast.greedy_high_bits exists the repack defers to it —
+        no chunk slicing, one call with the 4-bit/64-group contract."""
+        for patch_path in PATCH_PATHS:
+            src = _extract_greedy_head_source(patch_path)
+            for rows, cols in ((50000, 256),):
+                with self.subTest(patch=patch_path.as_posix(), shape=(rows, cols)):
+                    slices = []
+                    calls = []
+                    marker = object()
+
+                    class _Sink:
+                        def __getattr__(self, name):
+                            return lambda *a, **k: self
+
+                        def __call__(self, *a, **k):
+                            return self
+
+                        def _bin(self, *_a, **_k):
+                            return self
+
+                        __lshift__ = __rlshift__ = __rshift__ = __rrshift__ = _bin
+                        __and__ = __rand__ = __add__ = __radd__ = __lt__ = _bin
+
+                        def __getitem__(self, _k):
+                            return self
+
+                        def item(self):
+                            return True
+
+                    class FakeWeight:
+                        def __init__(self, shape):
+                            self.shape = shape
+
+                        def __getitem__(self, key):
+                            if isinstance(key, slice):
+                                slices.append((key.start, key.stop))
+                            return _Sink()
+
+                    class FakeFast:
+                        @staticmethod
+                        def greedy_quantized_argmax(*_a, **_k):
+                            return ("tok", "rest")
+
+                        @staticmethod
+                        def greedy_high_bits(w, **kwargs):
+                            calls.append((w, kwargs))
+                            return marker
+
+                    class FakeMx:
+                        uint32 = object()
+                        bfloat16 = "bf16"
+                        fast = FakeFast()
+                        arange = staticmethod(lambda *a, **k: _Sink())
+                        array = staticmethod(lambda *a, **k: _Sink())
+                        abs = staticmethod(lambda *a, **k: _Sink())
+                        stack = staticmethod(lambda *a, **k: _Sink())
+                        eval = staticmethod(lambda *a, **k: None)
+                        logsumexp = staticmethod(lambda *a, **k: _Sink())
+                        tanh = staticmethod(lambda *a, **k: _Sink())
+                        concatenate = staticmethod(lambda parts, *a, **k: parts)
+
+                    class FakeEmb:
+                        bits = 4
+                        group_size = 64
+                        mode = "affine"
+                        weight = FakeWeight((rows, cols))
+                        scales = _Sink()
+                        biases = _Sink()
+
+                        def __contains__(self, key):
+                            return key == "biases"
+
+                        def as_linear(self, _hidden):
+                            return _Sink()
+
+                    class qwen3_5:  # noqa: N801
+                        class TextModel:
+                            pass
+
+                    class TiedTextModel(qwen3_5.TextModel):
+                        args = types.SimpleNamespace(tie_word_embeddings=True)
+                        model = types.SimpleNamespace(embed_tokens=FakeEmb())
+
+                    prev = os.environ.get("MLX_OMARCHY_NO_GREEDY_PRUNE")
+                    os.environ.pop("MLX_OMARCHY_NO_GREEDY_PRUNE", None)
+                    try:
+                        ns = {
+                            "mx": FakeMx(),
+                            "nn": types.SimpleNamespace(
+                                QuantizedLinear=None, QuantizedEmbedding=FakeEmb
+                            ),
+                            "qwen3_5": qwen3_5,
+                        }
+                        exec(src.replace("from .models import qwen3_5", ""), ns)
+                        ns["_greedy_head"](TiedTextModel())
+                    finally:
+                        if prev is None:
+                            os.environ.pop("MLX_OMARCHY_NO_GREEDY_PRUNE", None)
+                        else:
+                            os.environ["MLX_OMARCHY_NO_GREEDY_PRUNE"] = prev
+
+                    self.assertEqual(
+                        calls,
+                        [
+                            (
+                                TiedTextModel.model.embed_tokens.weight,
+                                {"group_size": 64, "bits": 4},
+                            )
+                        ],
+                    )
+                    self.assertEqual(slices, [])
+                    self.assertIs(
+                        TiedTextModel.model.embed_tokens._greedy_high_bits,
+                        marker,
+                    )
+
     def test_031_word_route_skips_k2048_token_sync_on_word_default_parts(self):
         src = _extract_greedy_head_source(PATCH_PATHS[0])
         sentinel_syncs = []

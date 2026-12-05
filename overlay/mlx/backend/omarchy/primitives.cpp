@@ -22550,6 +22550,52 @@ void GreedyQuantizedArgmax::eval_gpu(
   }
 }
 
+bool GreedyHighBits::use_fallback(Stream s) {
+  return s.device == Device::cpu;
+}
+
+// Greedy-argmax high-bits repack, shaders/greedy_high_bits.comp: one
+// invocation per 64-code group reads the group's eight packed words and
+// writes its six words of q >> 1 bit-planes. The composed fallback serves
+// rows a single binding window cannot hold whole.
+void GreedyHighBits::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const auto& caps = encoder.device().capabilities();
+  std::optional<array> w_temp;
+  const array& w_d = ensure_dense(
+      inputs.at(0),
+      inputs.at(0).flags().row_contiguous,
+      w_temp,
+      encoder,
+      s);
+  const VkDeviceSize range_limit = caps.max_storage_buffer_range;
+  const uint64_t groups =
+      static_cast<uint64_t>(w_d.shape(0)) * w_d.shape(1) / 8u;
+  if (
+      (range_limit != 0u &&
+       (w_d.nbytes() > range_limit ||
+        outputs.at(0).nbytes() > range_limit)) ||
+      groups > UINT32_MAX) {
+    auto result = fallback_(inputs);
+    settle(result);
+    encoder.synchronize("greedy_high_bits_fallback");
+    outputs.at(0).copy_shared_buffer(result.at(0));
+    return;
+  }
+  omarchy::ComputeParams params;
+  params.count = static_cast<uint32_t>(groups);
+  std::array<omarchy::ComputeBinding, 2> bindings{
+      binding(w_d), binding(outputs.at(0))};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::GreedyHighBitsU32,
+      bindings,
+      params,
+      omarchy::compute_dispatch_group_count(params.count));
+}
+
 
 namespace {
 

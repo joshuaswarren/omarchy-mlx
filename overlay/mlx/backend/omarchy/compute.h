@@ -290,6 +290,7 @@ enum class ComputeKernel : uint16_t {
   TakeMultiBool,
   TakeMultiComplex64,
   ClearU32,
+  GreedyHighBitsU32,
   BlockMaskF32,
   GatherMmF32,
   GatherMmF16,

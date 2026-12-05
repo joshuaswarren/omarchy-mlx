@@ -1128,6 +1128,7 @@ omarchy_shader(scatter_axis_fcas_f16 shaders/scatter_axis.comp -DUSE_FADD=1 -DUS
 omarchy_shader(scatter_axis_fcas_bf16 shaders/scatter_axis.comp -DUSE_FADD=1 -DUSE_BF16=1)
 omarchy_shader(scatter_axis_bool shaders/scatter_axis.comp -DUSE_BOOL=1)
 omarchy_shader(clear_u32 shaders/clear_uint.comp)
+omarchy_shader(greedy_high_bits_u32 shaders/greedy_high_bits.comp)
 omarchy_shader(reduce_general_f32 shaders/reduce_general.comp)
 omarchy_shader(reduce_general_f16 shaders/reduce_general.comp -DUSE_FP16=1)
 omarchy_shader(reduce_general_bf16 shaders/reduce_general.comp -DUSE_BF16=1)

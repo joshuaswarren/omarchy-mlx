@@ -1,0 +1,85 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Pack the high three bits of every affine-quantized 4-bit code for the
+// greedy-argmax head (fast::greedy_high_bits). Input w is the packed
+// weight [N, K / 8] u32: 8 nibbles per word. Code e of a 64-code group
+// lands at bit 3e of that group's six output words, so one invocation
+// reads 8 words and writes 6.
+
+#version 460
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Input {
+  uint values[];
+} in_data;
+
+layout(set = 0, binding = 1, std430) writeonly buffer Output {
+  uint values[];
+} out_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+uint code_high(uint in_base, uint e) {
+  uint word = in_data.values[in_base + (e >> 3u)];
+  uint nib = (word >> ((e & 7u) * 4u)) & 15u;
+  return nib >> 1u;
+}
+
+void main() {
+  uint t = gl_GlobalInvocationID.x;
+  uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+  while (t < params.count) {
+    uint in_base = params.lhs_offset + t * 8u;
+    uint out_base = params.output_offset + t * 6u;
+    for (uint half = 0u; half < 2u; ++half) {
+      uint b = half * 32u;
+      uint w0 = 0u;
+      for (uint i = 0u; i < 10u; ++i) {
+        w0 |= code_high(in_base, b + i) << (3u * i);
+      }
+      uint c10 = code_high(in_base, b + 10u);
+      w0 |= (c10 & 3u) << 30u;
+      uint w1 = (c10 >> 2u);
+      for (uint i = 0u; i < 10u; ++i) {
+        w1 |= code_high(in_base, b + 11u + i) << (1u + 3u * i);
+      }
+      uint c21 = code_high(in_base, b + 21u);
+      w1 |= (c21 & 1u) << 31u;
+      uint w2 = (c21 >> 1u);
+      for (uint i = 0u; i < 10u; ++i) {
+        w2 |= code_high(in_base, b + 22u + i) << (2u + 3u * i);
+      }
+      out_data.values[out_base + half * 3u] = w0;
+      out_data.values[out_base + half * 3u + 1u] = w1;
+      out_data.values[out_base + half * 3u + 2u] = w2;
+    }
+    if (params.count - t <= stride) {
+      break;
+    }
+    t += stride;
+  }
+}
