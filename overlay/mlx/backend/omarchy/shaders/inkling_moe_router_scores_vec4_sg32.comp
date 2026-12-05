@@ -37,14 +37,14 @@ layout(set = 0, binding = 1, std430) readonly buffer WBuf {
   vec4 values[];
 } w_data;
 
-layout(set = 0, binding = 2, std430) buffer ScoresBuf {
+layout(set = 0, binding = 2, std430) coherent buffer ScoresBuf {
   float values[];
 } scores_data;
 #ifdef FUSED_TOPK
 layout(set = 0, binding = 3, std430) readonly buffer BiasBuf { float values[]; } bias_data;
 layout(set = 0, binding = 4, std430) writeonly buffer IdxBuf { uint values[]; } idx_data;
 layout(set = 0, binding = 5, std430) writeonly buffer WtBuf { float values[]; } wt_data;
-layout(set = 0, binding = 6, std430) buffer TicketBuf { uint values[]; } ticket;
+layout(set = 0, binding = 6, std430) coherent buffer TicketBuf { uint values[]; } ticket;
 shared uint s_is_last;
 // TopK scratch (identical layout to inkling_moe_router_topk.comp USE_SG32).
 shared float s_score[256];
