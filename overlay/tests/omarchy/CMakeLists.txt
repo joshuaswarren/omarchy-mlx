@@ -363,7 +363,8 @@ add_test(NAME omarchy_matmul_family_tests
          COMMAND omarchy_matmul_family_tests)
 
 add_executable(omarchy_distributed_tests
-               ${CMAKE_CURRENT_SOURCE_DIR}/test_distributed_ops.cpp)
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_distributed_ops.cpp
+               /distributed/test_ring_socket_contract.cpp)
 target_link_libraries(omarchy_distributed_tests PRIVATE mlx doctest)
 target_compile_options(omarchy_distributed_tests
                        PRIVATE ${SANITIZER_COMPILE_FLAGS})

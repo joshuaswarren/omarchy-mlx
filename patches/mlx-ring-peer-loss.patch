@@ -1,0 +1,161 @@
+# Upstream: ml-explore/mlx (ring backend Linux hardening: MSG_NOSIGNAL, EINTR/EWOULDBLOCK tolerance, poll idle wait, keepalive, larger socket buffers)
+# License: MIT; upstream copyright and license notices retained.
+diff --git a/mlx/distributed/ring/ring.cpp b/mlx/distributed/ring/ring.cpp
+--- a/mlx/distributed/ring/ring.cpp
++++ b/mlx/distributed/ring/ring.cpp
+@@ -13,6 +13,8 @@
+ #include <list>
+ #include <sstream>
+ #include <stdexcept>
++#include <atomic>
++#include <poll.h>
+ #include <thread>
+ #include <unordered_map>
+ 
+@@ -30,6 +32,10 @@
+ #define SOL_TCP IPPROTO_TCP
+ #endif
+ 
++#ifndef MSG_NOSIGNAL
++#define MSG_NOSIGNAL 0
++#endif
++
+ namespace mlx::core::distributed::ring {
+ 
+ constexpr const size_t ALL_SUM_SIZE = 8 * 1024 * 1024;
+@@ -72,12 +78,20 @@
+   return (a + b - 1) / b;
+ }
+ 
++constexpr const int IDLE_POLL_MS = 25;
++
++// A signal or a temporarily empty/full socket is not a connection error:
++// EINTR, EAGAIN and EWOULDBLOCK must not count against the error budget.
++static bool is_transient_io_error(int err) {
++  return err == EINTR || err == EAGAIN || err == EWOULDBLOCK;
++}
++
+ class SocketThread {
+  public:
+   SocketThread(int fd) : fd_(fd), stop_(false) {
+-    worker_ = std::thread(&SocketThread::worker, this);
+     int flags = fcntl(fd, F_GETFL, 0);
+     fcntl(fd, F_SETFL, flags | O_NONBLOCK);
++    worker_ = std::thread(&SocketThread::worker, this);
+   }
+   ~SocketThread() {
+     stop_ = true;
+@@ -175,9 +189,12 @@
+             return;
+           }
+         }
++        have_recv = !recvs_.empty();
++        have_send = !sends_.empty();
+       }
+ 
+-      if (!recvs_.empty()) {
++      bool progress = false;
++      if (have_recv) {
+         auto& task = recvs_.front();
+         ssize_t r =
+             ::recv(fd_, task.buffer, std::min(task.size, MAX_IO_BYTES), 0);
+@@ -186,10 +203,11 @@
+           task.size -= r;
+           delete_recv = task.size == 0;
+           error_count = 0;
++          progress = true;
+         } else if (r == 0) {
+           error_count++;
+           log_info(true, "Socket", fd_, "was closed by the peer");
+-        } else if (errno != EAGAIN) {
++        } else if (!is_transient_io_error(errno)) {
+           error_count++;
+           log_info(
+               true, "Receiving from socket", fd_, "failed with errno", errno);
+@@ -228,11 +246,29 @@
+         sends_.clear();
+         return;
+       }
++
++      // Nothing moved this pass: block on the socket instead of spinning
++      // on EAGAIN. Dead peers wake the poll immediately via POLLERR/POLLHUP.
++      if (!progress) {
++        short events = 0;
++        if (have_recv) {
++          events |= POLLIN;
++        }
++        if (have_send) {
++          events |= POLLOUT;
++        }
++        if (events) {
++          struct pollfd pfd = {fd_, events, 0};
++          ::poll(&pfd, 1, IDLE_POLL_MS);
++        }
++      }
+     }
+   }
+ 
+   int fd_;
+-  bool stop_;
++  bool have_recv;
++  bool have_send;
++  std::atomic<bool> stop_;
+   std::thread worker_;
+   std::mutex queue_mutex_;
+   std::condition_variable condition_;
+@@ -263,6 +299,41 @@
+ };
+ 
+ /**
++ * Configure a ring data socket: no delay, keepalive so a silently dead path
++ * fails instead of stalling forever, no SIGPIPE on writes to a closed peer
++ * where the socket option exists (::send passes MSG_NOSIGNAL elsewhere), and
++ * kernel buffers sized for multi-megabyte activations over high-latency
++ * links.
++ */
++static void configure_data_socket(int s) {
++  int one = 1;
++  setsockopt(s, SOL_TCP, TCP_NODELAY, &one, sizeof(one));
++  setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
++#ifdef SO_NOSIGPIPE
++  setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
++#endif
++#ifdef TCP_KEEPIDLE
++  int idle = 30;
++  setsockopt(s, SOL_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
++#endif
++#ifdef TCP_KEEPALIVE
++  int keep = 30;
++  setsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE, &keep, sizeof(keep));
++#endif
++#ifdef TCP_KEEPINTVL
++  int intvl = 10;
++  setsockopt(s, SOL_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
++#endif
++#ifdef TCP_KEEPCNT
++  int cnt = 5;
++  setsockopt(s, SOL_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
++#endif
++  int buf = 4 * 1024 * 1024;
++  setsockopt(s, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
++  setsockopt(s, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
++}
++
++/**
+  * Load all addresses from the json hostfile. The hostfile is a list of
+  * addresses in order of rank. For each rank there can be many addresses so
+  * that we can have multiple connections between peers.
+@@ -396,11 +467,9 @@
+       throw std::invalid_argument(msg.str());
+     }
+ 
+-    // Configure all sockets to use TCP no delay.
+-    int one = 1;
+     for (int i = 0; i < sockets_right_.size(); i++) {
+-      setsockopt(sockets_right_[i], SOL_TCP, TCP_NODELAY, &one, sizeof(one));
+-      setsockopt(sockets_left_[i], SOL_TCP, TCP_NODELAY, &one, sizeof(one));
++      configure_data_socket(sockets_right_[i]);
++      configure_data_socket(sockets_left_[i]);
+     }
+ 
+     // Start the all reduce threads. One all reduce per direction per ring.

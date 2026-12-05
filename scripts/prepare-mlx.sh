@@ -357,6 +357,13 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # series: its context lines span edits from the earlier fast.* patches.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-greedy-high-bits.patch"
+# ring data sockets: MSG_NOSIGNAL writes (a dead peer returns EPIPE instead
+# of killing the process with SIGPIPE), EINTR/EWOULDBLOCK no longer count as
+# connection errors, idle waits poll the socket instead of spinning, and the
+# sockets get keepalive plus larger kernel buffers for high-latency links.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-ring-peer-loss.patch"
+
 rm -rf "$SOURCE_DIR"
 mv "$STAGING_DIR" "$SOURCE_DIR"
 trap - EXIT
