@@ -1,0 +1,149 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused MoE weighted expert combination with optional residual/shared-expert add:
+//   experts: (N, K, D) bf16, row-contiguous, D % 8 == 0, lhs_offset % 8 == 0
+//   scores:  (N, K)    bf16, row-contiguous
+//   addend:  (N, D)    bf16, row-contiguous, aux_offset % 8 == 0 (used iff flags & 1)
+//   out:     (N, D)    bf16, row-contiguous, output_offset % 8 == 0
+//
+// Bit-exact (0-ULP) to the unfused sequence:
+//   prod[t, k, d] = bf16(f32(experts[t, k, d]) * f32(scores[t, k]))
+//   sum[t, d]     = bf16(sum_{k=0..K-1} f32(prod[t, k, d]))
+//   out[t, d]     = (flags & 1) ? bf16(f32(sum[t, d]) + f32(addend[t, d])) : sum[t, d]
+//
+// Each invocation processes 8 contiguous bf16 elements (one 16-byte uvec4 load/store).
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer ExpBuf {
+  uvec4 values[];
+} exp_data;
+layout(set = 0, binding = 1, std430) readonly buffer ScoreBuf {
+  uint16_t values[];
+} score_data;
+layout(set = 0, binding = 2, std430) readonly buffer AddBuf {
+  uvec4 values[];
+} add_data;
+layout(set = 0, binding = 3, std430) writeonly buffer OutBuf {
+  uvec4 values[];
+} out_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // N * (D / 8)
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // experts uvec4 offset (elem_offset / 8)
+  uint rhs_offset;   // scores uint16 offset
+  uint output_offset;// out uvec4 offset (elem_offset / 8)
+  uint aux_size;
+  uint aux_offset;   // addend uvec4 offset (elem_offset / 8)
+  uint matrix_m;     // N
+  uint matrix_n;     // D / 8 (uvec4 stride per expert row)
+  uint matrix_k;     // K (number of active experts)
+  uint flags;        // bit 0: add binding 2 (addend)
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+uint bf16_round_bits(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return (bits >> 16u) | 0x0040u;
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return (bits + rb) >> 16u;
+}
+
+float bf16_round_f32(float v) {
+  return uintBitsToFloat(bf16_round_bits(v) << 16u);
+}
+
+vec4 unpack_lo(uvec4 v) {
+  return vec4(
+      uintBitsToFloat((v.x & 0xffffu) << 16u),
+      uintBitsToFloat(v.x & 0xffff0000u),
+      uintBitsToFloat((v.y & 0xffffu) << 16u),
+      uintBitsToFloat(v.y & 0xffff0000u));
+}
+
+vec4 unpack_hi(uvec4 v) {
+  return vec4(
+      uintBitsToFloat((v.z & 0xffffu) << 16u),
+      uintBitsToFloat(v.z & 0xffff0000u),
+      uintBitsToFloat((v.w & 0xffffu) << 16u),
+      uintBitsToFloat(v.w & 0xffff0000u));
+}
+
+uint pack2(float a, float b) {
+  return bf16_round_bits(a) | (bf16_round_bits(b) << 16u);
+}
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= params.count) {
+    return;
+  }
+  uint d8 = params.matrix_n;
+  uint K = params.matrix_k;
+  uint t = idx / d8;
+  uint col = idx - t * d8;
+
+  uint e_base = params.lhs_offset + t * K * d8 + col;
+  uint s_base = params.rhs_offset + t * K;
+
+  vec4 acc_lo = vec4(0.0);
+  vec4 acc_hi = vec4(0.0);
+
+  for (uint k = 0u; k < K; ++k) {
+    float w = bf16_load(score_data.values[s_base + k]);
+    uvec4 raw = exp_data.values[e_base + k * d8];
+    vec4 lo = unpack_lo(raw);
+    vec4 hi = unpack_hi(raw);
+    // Exact bf16 rounding after multiply matches ElementwiseLiteBF16 + ReduceGeneralBF16 (0-ULP).
+    acc_lo.x += bf16_round_f32(lo.x * w);
+    acc_lo.y += bf16_round_f32(lo.y * w);
+    acc_lo.z += bf16_round_f32(lo.z * w);
+    acc_lo.w += bf16_round_f32(lo.w * w);
+    acc_hi.x += bf16_round_f32(hi.x * w);
+    acc_hi.y += bf16_round_f32(hi.y * w);
+    acc_hi.z += bf16_round_f32(hi.z * w);
+    acc_hi.w += bf16_round_f32(hi.w * w);
+  }
+
+  if ((params.flags & 1u) != 0u) {
+    uvec4 add_raw = add_data.values[params.aux_offset + idx];
+    vec4 alo = unpack_lo(add_raw);
+    vec4 ahi = unpack_hi(add_raw);
+    acc_lo.x = bf16_round_f32(acc_lo.x) + alo.x;
+    acc_lo.y = bf16_round_f32(acc_lo.y) + alo.y;
+    acc_lo.z = bf16_round_f32(acc_lo.z) + alo.z;
+    acc_lo.w = bf16_round_f32(acc_lo.w) + alo.w;
+    acc_hi.x = bf16_round_f32(acc_hi.x) + ahi.x;
+    acc_hi.y = bf16_round_f32(acc_hi.y) + ahi.y;
+    acc_hi.z = bf16_round_f32(acc_hi.z) + ahi.z;
+    acc_hi.w = bf16_round_f32(acc_hi.w) + ahi.w;
+  }
+
+  out_data.values[params.output_offset + idx] = uvec4(
+      pack2(acc_lo.x, acc_lo.y),
+      pack2(acc_lo.z, acc_lo.w),
+      pack2(acc_hi.x, acc_hi.y),
+      pack2(acc_hi.z, acc_hi.w));
+}
