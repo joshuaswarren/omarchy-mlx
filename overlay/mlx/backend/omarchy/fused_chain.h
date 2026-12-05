@@ -340,6 +340,11 @@ struct RopeEpiPlan {
 // allocated nothing when any member falls outside the contract; the
 // caller then lets every node take its ordinary eval_gpu path.
 // Defined in primitives.cpp beside QuantizedMatmul::eval_gpu.
+struct GegluParams {
+  float c_cubic{0.0f};
+  float c_sqrt2pi{0.0f};
+};
+
 bool dispatch_quantized_gemv_group(
     std::vector<GemvFusionMember>& members,
     array* swiglu_out,
@@ -348,7 +353,8 @@ bool dispatch_quantized_gemv_group(
     ResNormPlan* res_norm = nullptr,
     bool* res_norm_done = nullptr,
     RopeEpiPlan* rope_epi = nullptr,
-    bool* rope_epi_done = nullptr);
+    bool* rope_epi_done = nullptr,
+    const GegluParams* geglu = nullptr);
 
 bool dispatch_dense_gemv_group(
     std::vector<array>& nodes,
