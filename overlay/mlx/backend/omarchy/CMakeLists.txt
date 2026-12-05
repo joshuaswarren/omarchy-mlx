@@ -736,6 +736,7 @@ omarchy_shader(gated_delta_prefill_recur32_masked_bf16 shaders/gated_delta_prefi
 # reductions. Default ON inside the recur32 route for maskless T >= 128;
 # MLX_OMARCHY_GDN_RECUR8=0 A/Bs back to recur32.
 omarchy_shader(gated_delta_prefill_recur8_bf16 shaders/gated_delta_prefill_recur8.comp)
+omarchy_shader(gated_delta_prefill_recur8_r2_bf16 shaders/gated_delta_prefill_recur8_r2.comp)
 # VjpKernels: fused backward kernels for SDPA (upstream #4563) and the
 # gated delta update (upstream #4565). One gated_delta_vjp.comp source
 # builds the state-recall pass (save) and the backward pass.

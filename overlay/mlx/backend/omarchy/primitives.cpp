@@ -20032,13 +20032,26 @@ void GatedDeltaUpdate::eval_gpu(
         static_cast<uint32_t>(T) >= 128u && (Dv % 16u) == 0u &&
         (gdn_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u &&
         (params.shape[1] % 4u) == 0u && (params.shape[2] % 4u) == 0u;
+    // 2-row-per-group vectorized 8-lane recurrence (uvec4 K/Q, uint V/Y,
+    // 64 threads = 16 rows/WG, bit-identical to GatedDeltaPrefillRecur8BF16).
+    // Default ON on G16S; MLX_OMARCHY_GDN_RECUR8_R2=1/0 overrides anywhere.
+    const char* recur8_r2_env = omarchy::env_str("MLX_OMARCHY_GDN_RECUR8_R2");
+    const bool gdn_recur8_r2_req = recur8_r2_env != nullptr
+        ? omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8_R2")
+        : (gdn_caps.device_name.find("G16S") != std::string::npos);
+    const bool gdn_recur8_r2 = gdn_recur8 && gdn_recur8_r2_req && Dk == 128 &&
+        (params.lhs_offset % 8u) == 0u && (params.rhs_offset % 8u) == 0u &&
+        (params.aux_size % 2u) == 0u && (params.output_offset % 2u) == 0u;
     // One 128-thread workgroup per four (hv, dv) rows (recur32), or
-    // sixteen rows (recur8): grid (Hv, Dv/4) or (Hv, Dv/16).
+    // sixteen rows (recur8: 128 threads x 1 row/group; recur8_r2: 64 threads
+    // x 2 rows/group): grid (Hv, Dv/4) or (Hv, Dv/16).
     encoder.dispatch_compute(
         has_mask ? omarchy::ComputeKernel::GatedDeltaPrefillRecur32MaskedBF16
-                 : (gdn_recur8
-                        ? omarchy::ComputeKernel::GatedDeltaPrefillRecur8BF16
-                        : omarchy::ComputeKernel::GatedDeltaPrefillRecur32BF16),
+                 : (gdn_recur8_r2
+                        ? omarchy::ComputeKernel::GatedDeltaPrefillRecur8R2BF16
+                        : (gdn_recur8
+                               ? omarchy::ComputeKernel::GatedDeltaPrefillRecur8BF16
+                               : omarchy::ComputeKernel::GatedDeltaPrefillRecur32BF16)),
         bindings,
         params,
         static_cast<uint32_t>(Hv),

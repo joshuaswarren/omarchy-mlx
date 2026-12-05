@@ -1,0 +1,208 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Two-rows-per-group vectorized 8-lane gated-delta-rule prefill recurrence
+// (GatedDeltaPrefillRecur8R2BF16). Each 64-thread workgroup (two 32-lane
+// subgroups) covers 16 (hv, dv) rows — the same (Hv, Dv/16) grid as
+// GatedDeltaPrefillRecur8BF16 — with each 8-lane row group holding two
+// adjacent dv rows (32 f32 state elements per lane across eight vec4s).
+//
+// Compared with GatedDeltaPrefillRecur8BF16 (1 row/group, 32 scalar uint16_t
+// K/Q loads per token):
+//   - Vectorizes K and Q loads to two 128-bit uvec4 loads each (8x fewer load
+//     instructions) and reuses every loaded K/Q/g/beta across both dv rows.
+//   - Packs adjacent V loads and Y stores into 32-bit uint accesses.
+//   - Pipelines two independent 3-step XOR shuffle trees back-to-back per
+//     reduction phase while keeping K and Q live ranges disjoint.
+//
+// Numerics: 0-ULP bit-identical to GatedDeltaPrefillRecur8BF16 (exact same
+// per-row vec4 dot products, 4/2/1 XOR shuffle order, fma update, and bf16
+// RNE rounding). Requires 8-element aligned Q/K offsets and 2-element aligned
+// V/Y offsets (unaligned offsets fall back to GatedDeltaPrefillRecur8BF16).
+
+#version 460
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#define DK 128u
+#define RLANES 8u
+#define SLICE (DK / RLANES)
+#define ROWS_PER_SG 8u
+#define ROWS_PER_WG 16u
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer QBuf  { uvec4    v[]; } q_buf;
+layout(set = 0, binding = 1, std430) readonly buffer KBuf  { uvec4    v[]; } k_buf;
+layout(set = 0, binding = 2, std430) readonly buffer VBuf  { uint     v[]; } v_buf;
+layout(set = 0, binding = 3, std430) readonly buffer GBuf  { uint16_t v[]; } g_buf;
+layout(set = 0, binding = 4, std430) readonly buffer BBuf  { uint16_t v[]; } b_buf;
+layout(set = 0, binding = 5, std430) readonly buffer SIn   { vec4     v[]; } s_in;
+layout(set = 0, binding = 6, std430) writeonly buffer YBuf { uint     v[]; } y_buf;
+layout(set = 0, binding = 7, std430) buffer         SOut   { vec4     v[]; } s_out;
+layout(set = 0, binding = 8, std430) readonly buffer MBuf  { uint8_t  v[]; } m_buf;
+layout(set = 0, binding = 9, std430) readonly buffer GBufF { float    v[]; } g_buf_f;
+layout(set = 0, binding = 10, std430) buffer         Snap  { float    v[]; } snap;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;   // Dk (128)
+  uint matrix_n;   // Dv (multiple of 16)
+  uint matrix_k;   // Hv
+  uint flags;      // bit2: g is f32
+  float alpha;
+  float beta_f;
+  uint dims;       // T
+  uint shape[4];   // [0]=g offset, [1]=h0 offset, [2]=hf offset, [3]=mask offset
+  uint in_strides[4];
+  uint out_strides[4];
+  uint chunk;
+  uint chunks;
+} params;
+
+float bf16_load(uint16_t bits) {
+  return uintBitsToFloat(uint(bits) << 16u);
+}
+
+vec4 unpack_bf16_u2(uvec2 p) {
+  return vec4(
+      uintBitsToFloat((p.x & 0xffffu) << 16u),
+      uintBitsToFloat(p.x & 0xffff0000u),
+      uintBitsToFloat((p.y & 0xffffu) << 16u),
+      uintBitsToFloat(p.y & 0xffff0000u));
+}
+
+uint bf16_bits(float value) {
+  uint bits = floatBitsToUint(value);
+  if ((bits & 0x7fff0000u) == 0x7f800000u) {
+    return ((bits >> 16) | 0x40u) & 0xffffu;
+  }
+  return ((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16) & 0xffffu;
+}
+
+float xor8_add(float acc) {
+  acc += subgroupShuffleXor(acc, 4u);
+  acc += subgroupShuffleXor(acc, 2u);
+  acc += subgroupShuffleXor(acc, 1u);
+  return acc;
+}
+
+void main() {
+  uint lane = gl_SubgroupInvocationID & (RLANES - 1u);
+  uint pair_in_sg = gl_SubgroupInvocationID / RLANES;
+  uint head = gl_WorkGroupID.x;
+  uint dv0 = gl_WorkGroupID.y * ROWS_PER_WG +
+      gl_SubgroupID * ROWS_PER_SG + pair_in_sg * 2u;
+  uint hv = params.matrix_k;
+  uint Dv = params.matrix_n;
+  uint T = params.dims;
+
+  uint s0_base = head * Dv * DK + dv0 * DK + lane * SLICE;
+  uint s1_base = s0_base + DK;
+  uint sv_in0 = (params.shape[1] + s0_base) >> 2u;
+  uint sv_in1 = (params.shape[1] + s1_base) >> 2u;
+  vec4 a0 = s_in.v[sv_in0 + 0u];
+  vec4 a1 = s_in.v[sv_in0 + 1u];
+  vec4 a2 = s_in.v[sv_in0 + 2u];
+  vec4 a3 = s_in.v[sv_in0 + 3u];
+  vec4 b0 = s_in.v[sv_in1 + 0u];
+  vec4 b1 = s_in.v[sv_in1 + 1u];
+  vec4 b2 = s_in.v[sv_in1 + 2u];
+  vec4 b3 = s_in.v[sv_in1 + 3u];
+
+  uint k_v4_off = (params.rhs_offset >> 3u) + head * 16u + lane * 2u;
+  uint q_v4_off = (params.lhs_offset >> 3u) + head * 16u + lane * 2u;
+  uint k_v4_stride = hv * 16u;
+  uint v_u32_off = (params.aux_size + head * Dv + dv0) >> 1u;
+  uint y_u32_off = (params.output_offset + head * Dv + dv0) >> 1u;
+  uint vy_u32_stride = (hv * Dv) >> 1u;
+  uint g_off = params.shape[0] + head;
+  uint b_off = params.aux_offset + head;
+  bool g_f32 = (params.flags & 4u) != 0u;
+
+  for (uint t = 0u; t < T; ++t) {
+    float g = g_f32 ? g_buf_f.v[g_off] : bf16_load(g_buf.v[g_off]);
+    float beta = bf16_load(b_buf.v[b_off]);
+    uint vw = v_buf.v[v_u32_off];
+    float v0 = uintBitsToFloat((vw & 0xffffu) << 16u);
+    float v1 = uintBitsToFloat(vw & 0xffff0000u);
+
+    uvec4 kw0 = k_buf.v[k_v4_off];
+    uvec4 kw1 = k_buf.v[k_v4_off + 1u];
+    vec4 k0 = unpack_bf16_u2(kw0.xy);
+    vec4 k1 = unpack_bf16_u2(kw0.zw);
+    vec4 k2 = unpack_bf16_u2(kw1.xy);
+    vec4 k3 = unpack_bf16_u2(kw1.zw);
+
+    a0 *= g;
+    a1 *= g;
+    a2 *= g;
+    a3 *= g;
+    b0 *= g;
+    b1 *= g;
+    b2 *= g;
+    b3 *= g;
+    float acc0 = dot(a0, k0) + dot(a1, k1) + dot(a2, k2) + dot(a3, k3);
+    float acc1 = dot(b0, k0) + dot(b1, k1) + dot(b2, k2) + dot(b3, k3);
+    float kv0 = xor8_add(acc0);
+    float kv1 = xor8_add(acc1);
+    float d0 = (v0 - kv0) * beta;
+    float d1 = (v1 - kv1) * beta;
+
+    uvec4 qw0 = q_buf.v[q_v4_off];
+    uvec4 qw1 = q_buf.v[q_v4_off + 1u];
+    a0 = fma(vec4(d0), k0, a0);
+    a1 = fma(vec4(d0), k1, a1);
+    a2 = fma(vec4(d0), k2, a2);
+    a3 = fma(vec4(d0), k3, a3);
+    b0 = fma(vec4(d1), k0, b0);
+    b1 = fma(vec4(d1), k1, b1);
+    b2 = fma(vec4(d1), k2, b2);
+    b3 = fma(vec4(d1), k3, b3);
+
+    vec4 q0 = unpack_bf16_u2(qw0.xy);
+    vec4 q1 = unpack_bf16_u2(qw0.zw);
+    vec4 q2 = unpack_bf16_u2(qw1.xy);
+    vec4 q3 = unpack_bf16_u2(qw1.zw);
+    float oacc0 = dot(a0, q0) + dot(a1, q1) + dot(a2, q2) + dot(a3, q3);
+    float oacc1 = dot(b0, q0) + dot(b1, q1) + dot(b2, q2) + dot(b3, q3);
+    float o0 = xor8_add(oacc0);
+    float o1 = xor8_add(oacc1);
+    if (lane == 0u) {
+      y_buf.v[y_u32_off] = bf16_bits(o0) | (bf16_bits(o1) << 16u);
+    }
+
+    k_v4_off += k_v4_stride;
+    q_v4_off += k_v4_stride;
+    v_u32_off += vy_u32_stride;
+    y_u32_off += vy_u32_stride;
+    g_off += hv;
+    b_off += hv;
+  }
+
+  uint sv_out0 = (params.shape[2] + s0_base) >> 2u;
+  uint sv_out1 = (params.shape[2] + s1_base) >> 2u;
+  s_out.v[sv_out0 + 0u] = a0;
+  s_out.v[sv_out0 + 1u] = a1;
+  s_out.v[sv_out0 + 2u] = a2;
+  s_out.v[sv_out0 + 3u] = a3;
+  s_out.v[sv_out1 + 0u] = b0;
+  s_out.v[sv_out1 + 1u] = b1;
+  s_out.v[sv_out1 + 2u] = b2;
+  s_out.v[sv_out1 + 3u] = b3;
+}

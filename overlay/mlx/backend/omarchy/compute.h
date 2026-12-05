@@ -2095,6 +2095,11 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count.
   FastRopeNormPairSg128BF16,
   MoeWeightedSumBF16,
+  // 2-row-per-group vectorized (uvec4 K/Q, uint V/Y) 64-thread 8-lane GDN
+  // prefill recurrence (shaders/gated_delta_prefill_recur8_r2.comp): 0-ULP
+  // bit-identical to GatedDeltaPrefillRecur8BF16 on 8-aligned Q/K and
+  // 2-aligned V/Y offsets. Appended before Count.
+  GatedDeltaPrefillRecur8R2BF16,
   Count,
 };
 
