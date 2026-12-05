@@ -1,8 +1,13 @@
 import os
 import sys
 import unittest
-import numpy as np
-import mlx.core as mx
+
+try:
+    import numpy as np
+    import mlx.core as mx
+except ImportError:
+    np = None
+    mx = None
 
 
 def _ref_gather_qmm_fp64(x, wq, sc, bi, rhs_np, bits, gs):
@@ -20,6 +25,10 @@ def _ref_gather_qmm_fp64(x, wq, sc, bi, rhs_np, bits, gs):
 
 
 class TestGatherQmmCoopmat8(unittest.TestCase):
+    def setUp(self):
+        if mx is None or np is None:
+            self.skipTest("mlx unavailable")
+
     def _check_case(self, E, B, K, N, bits, gs, seed=42, broadcast_x=False):
         mx.random.seed(seed)
         x_rows = 1 if broadcast_x else B
