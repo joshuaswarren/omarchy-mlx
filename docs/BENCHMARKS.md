@@ -284,3 +284,20 @@ _preemption kernel option on_
 
 _A cell shows Linux tokens per second, or Linux / macOS = share where both sides produce identical tokens. Governor: the CPU governor, with the ANE filler off or on._
 <!-- END GENERATED: bench-chip:g14c -->
+
+## Batch decode on the NVIDIA eGPU (RTX 5060 Ti 16 GB, jw16)
+
+Continuous-batching concurrency on the fleet's NVIDIA node (llama.cpp CUDA,
+build 258, `a4e5552db`): Qwen3.5-9B-Q4_K_M, 64 greedy tokens per stream,
+temp 0, N slots on one server, one client per stream. Aggregate tok/s =
+total completion tokens / client wall time.
+
+| Batch | Streams | Wall | Tokens | Aggregate tok/s | Mean per-stream |
+|---|---|---|---|---|---|
+| N=1 | 1 | 1.2 s | 64 | 53.14 | 63.73 |
+| N=8 | 8 | 3.6 s | 512 | 142.41 | 27.95 |
+
+Aggregate scales **2.68x** from N=1 to N=8; per-stream decode settles at
+~44% of solo (26.8-31.3 tok/s each) while the card serves the batch.
+Receipt: `receipts/2026-12-04-r97-jw16-concurrency` (branch
+`r97-jw16-concurrency`), runner `/tmp/w7b-r97-concurrency.sh` on jw16.
