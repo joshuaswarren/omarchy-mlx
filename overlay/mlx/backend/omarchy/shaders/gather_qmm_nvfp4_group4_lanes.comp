@@ -1,0 +1,297 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Pass 2 of grouped duplicate-expert NVFP4 gathered matvec with 1-row/lane
+// LANES_PER_ROW (8 or 16) layout for multi-token decode / MTP verify
+// (m == 1, transpose, bf16 activations/output, group_size == 16, K % 64 == 0,
+// 16 <= index_count <= 128).
+//
+// Compared to gather_qmm_fp4_w2_group4.comp (ROWS_PER_SG=4, 32 lanes/row):
+// - Owns 1 output row per lane -> cuts cnt=4 peak register footprint from ~160
+//   half-regs (spilling) to ~58 half-regs (zero spill, full occupancy).
+// - Eliminates 4x redundant bf16 activation unpacking across rows.
+// - LANES_PER_ROW=8 advances 128 elements/iter (0% tail-lane idle waste on
+//   K=1152 and K=2304), coalesces 64B weight cache lines, and broadcasts
+//   input_x 4x across distinct rows in each 32-lane subgroup.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+#ifndef LANES_PER_ROW
+#define LANES_PER_ROW 8
+#endif
+#ifndef SUBGROUPS
+#define SUBGROUPS 8
+#endif
+const uint kLanesPerRow = uint(LANES_PER_ROW);
+const uint ROWS_PER_SG = 32u / kLanesPerRow;
+const uint COLS_PER_WG = ROWS_PER_SG * uint(SUBGROUPS);
+layout(local_size_x = SUBGROUPS * 32) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX {
+  uvec4 values[];
+} input_x;
+layout(set = 0, binding = 1, std430) readonly buffer Scales {
+  uint values[];
+} scales;
+layout(set = 0, binding = 2, std430) readonly buffer InputW {
+  uvec2 values[];
+} input_w;
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+layout(set = 0, binding = 4, std430) readonly buffer GroupTable {
+  uint values[];
+} group_table;
+layout(set = 0, binding = 5, std430) readonly buffer OutGlobalScale {
+  uint values[];
+} out_global_scale;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+float fp8_decode_scaled(uint bits) {
+  return unpackHalf2x16(((bits & 0x80u) << 8u) + ((bits & 0x7Fu) << 7u)).x * 4194304.0;
+}
+
+#if LANES_PER_ROW >= 16
+#define REDUCE_ROW(V) { \
+  (V) += subgroupShuffleXor((V), 8u); \
+  (V) += subgroupShuffleXor((V), 4u); \
+  (V) += subgroupShuffleXor((V), 2u); \
+  (V) += subgroupShuffleXor((V), 1u); \
+}
+#else
+#define REDUCE_ROW(V) { \
+  (V) += subgroupShuffleXor((V), 4u); \
+  (V) += subgroupShuffleXor((V), 2u); \
+  (V) += subgroupShuffleXor((V), 1u); \
+}
+#endif
+
+#define RUN_SINGLE_LOOP() { \
+  uint lhs0 = group_table.values[base + 2u]; \
+  uint out_batch0 = group_table.values[base + 6u]; \
+  uint xp = ((params.lhs_offset + lhs0 * k) >> 3u) + (lane_r << 1u); \
+  float acc = 0.0; \
+  for (uint h = lane_r; h < half_groups; h += kLanesPerRow) { \
+    uvec2 ww = input_w.values[wp]; \
+    wp += kLanesPerRow; \
+    uint sw_val = scales.values[sw]; \
+    sw += s_word_step; \
+    float d; \
+    { \
+      uvec4 xb = input_x.values[xp + 1u]; \
+      uint _w = ww.y; \
+      vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
+      vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+      float _x7 = uintBitsToFloat(xb.w & 0xFFFF0000u); \
+      float _x6 = uintBitsToFloat((xb.w & 0xFFFFu) << 16u); \
+      float _dr = fma(_x6, _p26.y, _x7 * _p37.y); \
+      vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
+      vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
+      float _x5 = uintBitsToFloat(xb.z & 0xFFFF0000u); \
+      float _x4 = uintBitsToFloat((xb.z & 0xFFFFu) << 16u); \
+      _dr = fma(_x4, _p04.y, fma(_x5, _p15.y, _dr)); \
+      float _x3 = uintBitsToFloat(xb.y & 0xFFFF0000u); \
+      float _x2 = uintBitsToFloat((xb.y & 0xFFFFu) << 16u); \
+      _dr = fma(_x2, _p26.x, fma(_x3, _p37.x, _dr)); \
+      float _x1 = uintBitsToFloat(xb.x & 0xFFFF0000u); \
+      float _x0 = uintBitsToFloat((xb.x & 0xFFFFu) << 16u); \
+      d = fma(_x0, _p04.x, fma(_x1, _p15.x, _dr)); \
+    } \
+    { \
+      uvec4 xa = input_x.values[xp]; \
+      xp += xp_step; \
+      uint _w = ww.x; \
+      vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
+      vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+      float _x7 = uintBitsToFloat(xa.w & 0xFFFF0000u); \
+      float _x6 = uintBitsToFloat((xa.w & 0xFFFFu) << 16u); \
+      float _dr = fma(_x6, _p26.y, fma(_x7, _p37.y, d)); \
+      vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
+      vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
+      float _x5 = uintBitsToFloat(xa.z & 0xFFFF0000u); \
+      float _x4 = uintBitsToFloat((xa.z & 0xFFFFu) << 16u); \
+      _dr = fma(_x4, _p04.y, fma(_x5, _p15.y, _dr)); \
+      float _x3 = uintBitsToFloat(xa.y & 0xFFFF0000u); \
+      float _x2 = uintBitsToFloat((xa.y & 0xFFFFu) << 16u); \
+      _dr = fma(_x2, _p26.x, fma(_x3, _p37.x, _dr)); \
+      float _x1 = uintBitsToFloat(xa.x & 0xFFFF0000u); \
+      float _x0 = uintBitsToFloat((xa.x & 0xFFFFu) << 16u); \
+      float dr = fma(_x0, _p04.x, fma(_x1, _p15.x, _dr)); \
+      acc = fma(fp8_decode_scaled((sw_val >> s_shift) & 0xFFu), dr, acc); \
+    } \
+  } \
+  REDUCE_ROW(acc) \
+  if (lane_r == 0u && col < n) { \
+    if ((params.flags & 4u) != 0u) { \
+      uint gs_idx = params.aux_size + ((params.flags & 2u) != 0u ? rhs : 0u); \
+      acc *= uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0; \
+    } \
+    output_data.values[params.output_offset + out_batch0 * n + col] = bf16_store(acc); \
+  } \
+}
+
+#define RUN_GROUPED_LOOP(CNT) { \
+  uint xp[CNT]; \
+  float acc[CNT]; \
+  [[unroll]] for (uint t = 0u; t < (CNT); ++t) { \
+    uint lhs_t = group_table.values[base + 2u + t]; \
+    xp[t] = ((params.lhs_offset + lhs_t * k) >> 3u) + (lane_r << 1u); \
+    acc[t] = 0.0; \
+  } \
+  for (uint h = lane_r; h < half_groups; h += kLanesPerRow) { \
+    uvec2 ww = input_w.values[wp]; \
+    wp += kLanesPerRow; \
+    uint sw_val = scales.values[sw]; \
+    sw += s_word_step; \
+    float d[CNT]; \
+    { \
+      uint _w = ww.y; \
+      vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
+      vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+      vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
+      vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
+      [[unroll]] for (uint t = 0u; t < (CNT); ++t) { \
+        uvec4 xv = input_x.values[xp[t] + 1u]; \
+        float _x7 = uintBitsToFloat(xv.w & 0xFFFF0000u); \
+        float _x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u); \
+        float _dr = fma(_x6, _p26.y, _x7 * _p37.y); \
+        float _x5 = uintBitsToFloat(xv.z & 0xFFFF0000u); \
+        float _x4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u); \
+        _dr = fma(_x4, _p04.y, fma(_x5, _p15.y, _dr)); \
+        float _x3 = uintBitsToFloat(xv.y & 0xFFFF0000u); \
+        float _x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u); \
+        _dr = fma(_x2, _p26.x, fma(_x3, _p37.x, _dr)); \
+        float _x1 = uintBitsToFloat(xv.x & 0xFFFF0000u); \
+        float _x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u); \
+        d[t] = fma(_x0, _p04.x, fma(_x1, _p15.x, _dr)); \
+      } \
+    } \
+    float sc = fp8_decode_scaled((sw_val >> s_shift) & 0xFFu); \
+    { \
+      uint _w = ww.x; \
+      vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
+      vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+      vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
+      vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
+      [[unroll]] for (uint t = 0u; t < (CNT); ++t) { \
+        uvec4 xv = input_x.values[xp[t]]; \
+        xp[t] += xp_step; \
+        float _x7 = uintBitsToFloat(xv.w & 0xFFFF0000u); \
+        float _x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u); \
+        float _dr = fma(_x6, _p26.y, fma(_x7, _p37.y, d[t])); \
+        float _x5 = uintBitsToFloat(xv.z & 0xFFFF0000u); \
+        float _x4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u); \
+        _dr = fma(_x4, _p04.y, fma(_x5, _p15.y, _dr)); \
+        float _x3 = uintBitsToFloat(xv.y & 0xFFFF0000u); \
+        float _x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u); \
+        _dr = fma(_x2, _p26.x, fma(_x3, _p37.x, _dr)); \
+        float _x1 = uintBitsToFloat(xv.x & 0xFFFF0000u); \
+        float _x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u); \
+        float dr = fma(_x0, _p04.x, fma(_x1, _p15.x, _dr)); \
+        acc[t] = fma(sc, dr, acc[t]); \
+      } \
+    } \
+  } \
+  float gs_factor = 1.0; \
+  if (lane_r == 0u && (params.flags & 4u) != 0u) { \
+    uint gs_idx = params.aux_size + ((params.flags & 2u) != 0u ? rhs : 0u); \
+    gs_factor = uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0; \
+  } \
+  [[unroll]] for (uint t = 0u; t < (CNT); ++t) { \
+    float total = acc[t]; \
+    REDUCE_ROW(total) \
+    if (lane_r == 0u && col < n) { \
+      if ((params.flags & 4u) != 0u) { \
+        total *= gs_factor; \
+      } \
+      uint out_batch = group_table.values[base + 6u + t]; \
+      output_data.values[params.output_offset + out_batch * n + col] = bf16_store(total); \
+    } \
+  } \
+}
+
+void main() {
+  uint lid = gl_LocalInvocationID.x;
+  uint sg_in_wg = lid >> 5u;
+  uint lane = lid & 31u;
+  uint row_in_sg = lane / kLanesPerRow;
+  uint lane_r = lane & (kLanesPerRow - 1u);
+
+  uint k = params.matrix_k;
+  uint n = params.matrix_n;
+  uint wg_per_batch = (n + COLS_PER_WG - 1u) / COLS_PER_WG;
+  uint wg_idx = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
+  uint group_count = group_table.values[0];
+  uint group_idx = wg_idx / wg_per_batch;
+  if (group_idx >= group_count) {
+    return;
+  }
+
+  uint sg_col0 = (wg_idx - group_idx * wg_per_batch) * COLS_PER_WG + sg_in_wg * ROWS_PER_SG;
+  if (sg_col0 >= n) {
+    return;
+  }
+
+  uint col = sg_col0 + row_in_sg;
+  uint c_r = min(col, n - 1u);
+
+  uint base = 1u + group_idx * 10u;
+  uint rhs = group_table.values[base + 0u];
+  uint cnt = group_table.values[base + 1u];
+
+  uint half_groups = k >> 4u;
+  uint s_words_per_row = k >> 6u;
+  const uint s_word_step = kLanesPerRow >> 2u;
+  const uint xp_step = kLanesPerRow << 1u;
+  uint s_shift = (lane_r & 3u) << 3u;
+
+  uint row_id = rhs * n + c_r;
+  uint wp = (params.rhs_offset >> 1u) + row_id * half_groups + lane_r;
+  uint sw = params.shape[2] + row_id * s_words_per_row + (lane_r >> 2u);
+
+  if (cnt == 1u) {
+    RUN_SINGLE_LOOP()
+  } else if (cnt == 2u) {
+    RUN_GROUPED_LOOP(2u)
+  } else if (cnt == 3u) {
+    RUN_GROUPED_LOOP(3u)
+  } else {
+    RUN_GROUPED_LOOP(4u)
+  }
+}

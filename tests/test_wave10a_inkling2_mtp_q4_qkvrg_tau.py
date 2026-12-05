@@ -123,7 +123,7 @@ def test_qkvrg_tau_patch_chain_clean_and_valid():
         ast.parse(layers_src)
         assert "def _ensure_packed_qkvrg(self):" in layers_src
         assert 'os.environ.get("MLX_OMARCHY_INKLING_FUSED_QKV", "1") == "0"' in layers_src
-        assert "hidden_states.shape[0] == 1 and hidden_states.shape[1] == 1" in layers_src
+        assert "hidden_states.shape[0] == 1 and hidden_states.shape[1] <= 8" in layers_src
         assert "(offset + seq_len) <= self.log_scaling_n_floor" in layers_src
         assert "gate: mx.array | None = None" in layers_src
         assert "sinks: mx.array | None = None" in layers_src

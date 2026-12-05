@@ -4265,8 +4265,13 @@ if (stage == 10u) {
   dot0 += fma(x3, (N0).w, fma(x2, (N0).z, fma(x1, (N0).y, x0 * (N0).x))); \
   dot1 += fma(x3, (N1).w, fma(x2, (N1).z, fma(x1, (N1).y, x0 * (N1).x))); \
 }
+// Element row gap between x batch rows: params.in_strides[0] carries the
+// strided-view gap when the host accepted a non-contiguous [B, 1, K] x
+// (verify-time slices), and 0 falls back to the packed row width.
+#define X_ROW_STRIDE \
+    (params.in_strides[0] == 0u ? params.matrix_k : params.in_strides[0])
 #define Q4_B2_ROW_2W(BT, A0, A1) { \
-  uint x_row = params.lhs_offset + (BT) * params.matrix_k; \
+  uint x_row = params.lhs_offset + (BT) * X_ROW_STRIDE; \
   precise float dot0 = 0.0; \
   precise float dot1 = 0.0; \
   precise float input_sum = 0.0; \
@@ -4282,7 +4287,7 @@ if (stage == 10u) {
   (A1) += fma(scale1, dot1, bias_term1); \
 }
 #define Q4_B2_ROW_1W(BT, A0, A1) { \
-  uint x_row = params.lhs_offset + (BT) * params.matrix_k; \
+  uint x_row = params.lhs_offset + (BT) * X_ROW_STRIDE; \
   precise float dot0 = 0.0; \
   precise float dot1 = 0.0; \
   precise float input_sum = 0.0; \
@@ -4294,6 +4299,48 @@ if (stage == 10u) {
   (A0) += fma(scale0, dot0, bias_term0); \
   (A1) += fma(scale1, dot1, bias_term1); \
 }
+#ifdef QMM_BATCH_XSTAGE
+// Shared-staged x window (MLX_OMARCHY_QMV_B8_XSTAGE): every slot in the
+// 256-lane workgroup walks the same 64-weight-word window of the same
+// QMM_VEC_BATCH x rows, so the plain loop reads each x quad
+// SLOTS_PER_GROUP times. The staged form cooperatively copies the window
+// into shared memory once per iteration (two uvec4 per lane), then each
+// slot reads its lane's quads from there. The quads entering each row's
+// fma chain and input_sum are the same values in the same order, so the
+// result stays bit-identical to the unstaged kernel. 2W_ONLY only: the
+// per-iteration window is LANES * 2 words = LANES uvec4 per row.
+// Double-buffered: prefetch the next window while computing the current
+// one, so each iteration needs a single barrier and the global x loads
+// overlap the fma chain. 2 * QMM_VEC_BATCH * 64 * 16B = 16KB shared.
+shared uvec4 s_xstage[2][QMM_VEC_BATCH][64];
+#define Q4_B2_ROW_2W_XS(BT, A0, A1) { \
+  precise float dot0 = 0.0; \
+  precise float dot1 = 0.0; \
+  precise float input_sum = 0.0; \
+  uvec4 xa = s_xstage[xs_buf][BT][lane_in_slot * 2u]; \
+  uvec4 xb = s_xstage[xs_buf][BT][lane_in_slot * 2u + 1u]; \
+  Q4_B2_QUAD_NIB4(na0_lo, na1_lo, xa.x, xa.y) \
+  Q4_B2_QUAD_NIB4(na0_hi, na1_hi, xa.z, xa.w) \
+  Q4_B2_QUAD_NIB4(nb0_lo, nb1_lo, xb.x, xb.y) \
+  Q4_B2_QUAD_NIB4(nb0_hi, nb1_hi, xb.z, xb.w) \
+  precise float bias_term0 = input_sum * bias0; \
+  precise float bias_term1 = input_sum * bias1; \
+  (A0) += fma(scale0, dot0, bias_term0); \
+  (A1) += fma(scale1, dot1, bias_term1); \
+}
+#define Q4_B2_STAGE_X(w0, xb) { \
+  for (uint sx_e = 0u; sx_e < 2u; ++sx_e) { \
+    uint sx_idx = lane * 2u + sx_e; \
+    uint sx_t = sx_idx / 64u; \
+    uint sx_j = sx_idx - sx_t * 64u; \
+    uint sx_w = (w0) + sx_j; \
+    if (sx_t < uint(QMM_VEC_BATCH) && sx_w < words_per_row) { \
+      s_xstage[xb][sx_t][sx_j] = OUTGATE_XWORDS( \
+          params.lhs_offset + sx_t * X_ROW_STRIDE + sx_w * 8u); \
+    } \
+  } \
+}
+#endif
 #define Q4_B2_STORE(BT, A0, A1) { \
   float t0_ = subgroupAdd(A0); \
   float t1_ = subgroupAdd(A1); \
@@ -4340,6 +4387,73 @@ void main() {
 #if QMM_VEC_BATCH >= 8
   precise float a7_0 = 0.0, a7_1 = 0.0;
 #endif
+#if defined(QMM_BATCH_XSTAGE)
+  {
+    // Offsets are pure arithmetic (loads stay guarded), so they can live
+    // outside column_active. The stage and its barriers MUST be outside
+    // too: column_active varies per slot, and a workgroup barrier under a
+    // non-uniform branch is UB — a tail workgroup's inactive slots would
+    // diverge the whole group.
+    uint r0 = column;
+    uint r1 = min(column + 1u, n - 1u);
+    uint w_off0 = params.rhs_offset + r0 * words_per_row;
+    uint w_off1 = params.rhs_offset + r1 * words_per_row;
+    uint s_off0 = params.aux_offset + r0 * groups_per_row;
+    uint s_off1 = params.aux_offset + r1 * groups_per_row;
+    uint b_off0 = params.aux_size + r0 * groups_per_row;
+    uint b_off1 = params.aux_size + r1 * groups_per_row;
+    // Prologue: stage window 0 so the loop's single barrier both commits
+    // the prefetch and orders the reads. All lanes participate even on
+    // tail workgroups so the barriers stay workgroup-uniform.
+    Q4_B2_STAGE_X(0u, 0u)
+    barrier();
+    uint xs_buf = 0u;
+    for (uint w0 = 0u; w0 < words_per_row; w0 += LANES * 2u) {
+      uint xs_next = w0 + LANES * 2u;
+      if (xs_next < words_per_row)
+        Q4_B2_STAGE_X(xs_next, xs_buf ^ 1u)
+      uint w = w0 + lane_in_slot * 2u;
+      if (column_active) {
+        if (w < words_per_row) {
+          uint wa0, wb0, wa1, wb1;
+          WLOAD_PAIR(input_w, w_off0 + w, wa0, wb0)
+          WLOAD_PAIR(input_w, w_off1 + w, wa1, wb1)
+          vec4 na0_lo = Q4_NIB4(wa0);
+          vec4 na0_hi = Q4_NIB4(wa0 >> 16u);
+          vec4 nb0_lo = Q4_NIB4(wb0);
+          vec4 nb0_hi = Q4_NIB4(wb0 >> 16u);
+          vec4 na1_lo = Q4_NIB4(wa1);
+          vec4 na1_hi = Q4_NIB4(wa1 >> 16u);
+          vec4 nb1_lo = Q4_NIB4(wb1);
+          vec4 nb1_hi = Q4_NIB4(wb1 >> 16u);
+          uint g = w / 8u;
+          float scale0 = LOAD_VALUE(scales.values[s_off0 + g]);
+          float bias0 = LOAD_VALUE(biases.values[b_off0 + g]);
+          float scale1 = LOAD_VALUE(scales.values[s_off1 + g]);
+          float bias1 = LOAD_VALUE(biases.values[b_off1 + g]);
+          Q4_B2_IF(0u, Q4_B2_ROW_2W_XS(0u, a0_0, a0_1))
+          Q4_B2_IF(1u, Q4_B2_ROW_2W_XS(1u, a1_0, a1_1))
+          Q4_B2_IF(2u, Q4_B2_ROW_2W_XS(2u, a2_0, a2_1))
+          Q4_B2_IF(3u, Q4_B2_ROW_2W_XS(3u, a3_0, a3_1))
+#if QMM_VEC_BATCH >= 5
+          Q4_B2_IF(4u, Q4_B2_ROW_2W_XS(4u, a4_0, a4_1))
+#endif
+#if QMM_VEC_BATCH >= 6
+          Q4_B2_IF(5u, Q4_B2_ROW_2W_XS(5u, a5_0, a5_1))
+#endif
+#if QMM_VEC_BATCH >= 7
+          Q4_B2_IF(6u, Q4_B2_ROW_2W_XS(6u, a6_0, a6_1))
+#endif
+#if QMM_VEC_BATCH >= 8
+          Q4_B2_IF(7u, Q4_B2_ROW_2W_XS(7u, a7_0, a7_1))
+#endif
+        }
+      }
+      barrier();
+      xs_buf ^= 1u;
+    }
+  }
+#else
   if (column_active) {
     uint r0 = column;
     uint r1 = min(column + 1u, n - 1u);
@@ -4483,6 +4597,7 @@ void main() {
     }
 #endif
   }
+#endif
   Q4_B2_IF(0u, Q4_B2_STORE(0u, a0_0, a0_1))
   Q4_B2_IF(1u, Q4_B2_STORE(1u, a1_0, a1_1))
   Q4_B2_IF(2u, Q4_B2_STORE(2u, a2_0, a2_1))
