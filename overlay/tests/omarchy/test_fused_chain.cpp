@@ -2557,9 +2557,11 @@ TEST_CASE("rope norm pair covers unequal heads and the kv window") {
       omarchy::ComputeKernel::FastRopeNormPairAppleBF16);
   const int64_t norm_pair_w64 = static_cast<int64_t>(
       omarchy::ComputeKernel::FastRopeNormPairBF16W64);
+  const int64_t norm_pair_sg128 = static_cast<int64_t>(
+      omarchy::ComputeKernel::FastRopeNormPairSg128BF16);
   auto pair_kernel_seen = [&](int64_t last) {
     return last == norm_pair_a || last == norm_pair_b ||
-        last == norm_pair_w64;
+        last == norm_pair_w64 || last == norm_pair_sg128;
   };
   // Phase A: only the two rope outputs on the tape. The pair collapses
   // two rope dispatches into one and leaves its kernel id as the most
@@ -2725,14 +2727,85 @@ TEST_CASE("rope norm pair D=128 picks the Apple build on admitted parts") {
       omarchy::ComputeKernel::FastRopeNormPairBF16);
   const int64_t pair_w64 = static_cast<int64_t>(
       omarchy::ComputeKernel::FastRopeNormPairBF16W64);
+  const int64_t pair_sg128 = static_cast<int64_t>(
+      omarchy::ComputeKernel::FastRopeNormPairSg128BF16);
   if (subgroup_ready) {
     CHECK_EQ(last_a, pair_apple);
   } else {
-    CHECK((last_a == pair_plain || last_a == pair_w64));
+    CHECK((last_a == pair_plain || last_a == pair_w64 || last_a == pair_sg128));
   }
-  CHECK((last_b == pair_plain || last_b == pair_w64));
+  CHECK((last_b == pair_plain || last_b == pair_w64 || last_b == pair_sg128));
   expect_bit_exact(qa, qb, stream);
   expect_bit_exact(ka, kb, stream);
+}
+
+TEST_CASE("FastRopeNormPairSg128BF16 is bit-exact to solo RoPE+RMSNorm at prefill T=64") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const auto& caps =
+      omarchy::get_command_encoder(stream).device().capabilities();
+  constexpr VkSubgroupFeatureFlags kSgFeat =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+  const bool sg128_ok =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 64u) &&
+      (caps.subgroup_operations & kSgFeat) == kSgFeat;
+  if (!sg128_ok) {
+    return;
+  }
+  const int T = 64;
+  const int D = 128;
+  array q_raw = astype(
+      random::normal(Shape{1, T, 32, D}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array k_raw = astype(
+      random::normal(Shape{1, T, 8, D}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array wq = astype(
+      random::normal(Shape{D}, float32, std::nullopt, stream), bfloat16,
+      stream);
+  array wk = astype(
+      random::normal(Shape{D}, float32, std::nullopt, stream), bfloat16,
+      stream);
+  array offset = array(37, int32);
+  eval({q_raw, k_raw, wq, wk, offset});
+  sync_stream(stream);
+
+  auto run = [&](const char* pair_flag) {
+    setenv("MLX_OMARCHY_FUSED_TRIO", "1", 1);
+    setenv("MLX_OMARCHY_ROPE_NORM_PAIR", pair_flag, 1);
+    setenv("MLX_OMARCHY_ROPE_NORM_PAIR_SG128", "1", 1);
+    setenv("MLX_OMARCHY_NORM_APPLE_128", "0", 1);
+    array qt = transpose(q_raw, {0, 2, 1, 3}, stream);
+    array kt = transpose(k_raw, {0, 2, 1, 3}, stream);
+    array qr = fast::rope_rms_norm(
+        qt, D, wq, 1e-6f, false, 1000000.0f, 1.0f, offset, stream);
+    array kr = fast::rope_rms_norm(
+        kt, D, wk, 1e-6f, false, 1000000.0f, 1.0f, offset, stream);
+    uint64_t before = counters().vk_compute_dispatches.load();
+    eval({qr, kr});
+    sync_stream(stream);
+    return std::make_tuple(
+        qr, kr, counters().vk_compute_dispatches.load() - before,
+        counters().last_dispatched_kernel.load());
+  };
+  auto [q_solo, k_solo, n_solo, last_solo] = run("0");
+  auto [q_pair, k_pair, n_pair, last_pair] = run("1");
+  unsetenv("MLX_OMARCHY_FUSED_TRIO");
+  unsetenv("MLX_OMARCHY_ROPE_NORM_PAIR");
+  unsetenv("MLX_OMARCHY_ROPE_NORM_PAIR_SG128");
+  unsetenv("MLX_OMARCHY_NORM_APPLE_128");
+  CHECK_EQ(n_solo, 2);
+  CHECK_EQ(n_pair, 1);
+  CHECK_EQ(
+      last_pair,
+      static_cast<int64_t>(omarchy::ComputeKernel::FastRopeNormPairSg128BF16));
+  expect_bit_exact(q_solo, q_pair, stream);
+  expect_bit_exact(k_solo, k_pair, stream);
 }
 
 // The planner decides per node from the node's own stream: in one eval
