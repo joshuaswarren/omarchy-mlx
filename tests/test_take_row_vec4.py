@@ -89,6 +89,39 @@ def run_runtime_parity(bench: bool = False, require_verified: bool = False) -> i
     assert float(mx.max(mx.abs(o3.astype(mx.float32) - r3.astype(mx.float32))).item()) == 0.0
     print("take_row_vec4 bf16_3d_table: bit-exact (diff=0.0)", flush=True)
 
+    # Row-strided table (row gap, contiguous inner dims): rides TakeRowVec4
+    # via in_strides[0] instead of densifying. Bit-exact vs the same take on
+    # the densified view and vs the env-disabled path.
+    for label, rows, D, pad in [
+        ("bf16_strided_inkling", 512, 2304, 8),
+        ("bf16_strided_wide_gap", 256, 512, 4608),
+        ("f32_strided", 128, 256, 16),
+    ]:
+        mx.random.seed(1234)
+        wide = (mx.random.normal((rows, D + pad), dtype=mx.float32) * 0.5).astype(
+            mx.bfloat16 if "f32" not in label else mx.float32)
+        tbl_v = wide[:, :D]
+        idx_v = mx.array(
+            rng.integers(-rows, rows, size=(rows * 2,), dtype=np.int32),
+            dtype=mx.int32)
+        mx.eval(wide, idx_v)
+        os.environ["MLX_OMARCHY_TAKE_ROW_VEC4_STRIDED"] = "0"
+        ref_s = mx.take(tbl_v, idx_v, axis=0)
+        mx.eval(ref_s)
+        os.environ.pop("MLX_OMARCHY_TAKE_ROW_VEC4_STRIDED", None)
+        out_s = mx.take(tbl_v, idx_v, axis=0)
+        mx.eval(out_s)
+        d = float(mx.max(mx.abs(out_s.astype(mx.float32) - ref_s.astype(mx.float32))).item())
+        assert d == 0.0, f"{label}: diff vs strided-off path = {d}"
+        ref_dense = mx.take(
+            mx.array(np.asarray(wide.astype(mx.float32))[:, :D]).astype(tbl_v.dtype),
+            idx_v,
+            axis=0)
+        mx.eval(ref_dense)
+        d2 = float(mx.max(mx.abs(out_s.astype(mx.float32) - ref_dense.astype(mx.float32))).item())
+        assert d2 == 0.0, f"{label}: diff vs dense take = {d2}"
+        print(f"take_row_vec4 {label}: bit-exact (diff=0.0)", flush=True)
+
     if bench:
         for label, rows, D in [
             ("Ink_L512_4096x2304_bf16", 4096, 2304),

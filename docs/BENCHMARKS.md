@@ -284,3 +284,28 @@ _preemption kernel option on_
 
 _A cell shows Linux tokens per second, or Linux / macOS = share where both sides produce identical tokens. Governor: the CPU governor, with the ANE filler off or on._
 <!-- END GENERATED: bench-chip:g14c -->
+
+## Batch decode on the NVIDIA eGPU (RTX 5060 Ti 16 GB, jw16)
+
+Continuous-batching concurrency on the fleet's NVIDIA node (llama.cpp CUDA,
+build 258, `a4e5552db`): Qwen3.5-9B-Q4_K_M, 64 greedy tokens per stream,
+temp 0, N slots on one server, one client per stream.
+
+| Batch | Streams | Wall | Tokens | Aggregate tok/s | Mean per-stream decode |
+|---|---|---|---|---|---|
+| N=1 | 1 | 1.2 s | 64 | 53.14 | 63.73 |
+| N=8 | 8 | 3.60 s | 512 | 142.41 | 27.95 |
+
+- Aggregate = total completion tokens / end-to-end client wall (512 tokens
+  in 3.596 s = 142.41).
+- Per-stream decode = each slot's own server decode rate (64 tokens /
+  ~2.35 s = 26.8-31.3 tok/s; mean 27.95). It excludes the prompt eval and
+  the connection ramp, which the aggregate includes: the eight 24-token
+  prompts absorb ~1.2 s inside the continuous batch before the decode
+  phase, which is why 27.95 x 8 (223.6 tok/s decode-only server rate) and
+  142.41 (end-to-end) are both correct and differ.
+- Scaling: aggregate 2.68x from N=1 to N=8; per-stream decode settles at
+  ~44% of solo while the card serves the batch.
+- Receipt in this tree:
+  `receipts/2026-12-04-r97-jw16-concurrency/` (runner RESULT lines with the
+  full-precision wall, both server logs, README).

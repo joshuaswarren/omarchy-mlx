@@ -115,11 +115,17 @@ void main() {
     // dims and from post for the post dims, so src reads use explicit
     // strides and stay correct for broadcast sources.
     uint src_elem = 0u;
+    // out_strides[] and matrix_k carry the index array's element strides
+    // (non-axis dims then the gather axis): a strided or broadcast index
+    // layout reads in place instead of densifying first. Dense indices
+    // land the same flat walk, so idx_elem == t in that case.
+    uint idx_elem = 0u;
     uint coord_scale = 1u;
     for (uint i = dims; i > pre_dims; --i) {
       uint dim = params.shape[i - 1u];
       uint coord = (post / coord_scale) % dim;
       src_elem += coord * params.in_strides[i - 1u];
+      idx_elem += coord * params.out_strides[i - 1u];
       coord_scale *= dim;
     }
     coord_scale = 1u;
@@ -127,11 +133,14 @@ void main() {
       uint dim = params.shape[i - 1u];
       uint coord = (slot / coord_scale) % dim;
       src_elem += coord * params.in_strides[i - 1u];
+      idx_elem += coord * params.out_strides[i - 1u];
       coord_scale *= dim;
     }
+    idx_elem += ax * params.matrix_k;
     uint word = uint(
         indices_data.values
-            [params.rhs_offset + (params.operation == 2u ? t + t : t)]);
+            [params.rhs_offset +
+             (params.operation == 2u ? idx_elem + idx_elem : idx_elem)]);
     uint index = axis_extent;
     if (params.operation == 0u) {
       // Negative int32 indices wrap: -1 maps to axis_extent - 1.
@@ -139,8 +148,9 @@ void main() {
     } else if (params.operation == 1u) {
       index = word;
     } else {
-      uint high =
-          uint(indices_data.values[params.rhs_offset + t + t + 1u]);
+      uint high = uint(
+          indices_data
+              .values[params.rhs_offset + idx_elem + idx_elem + 1u]);
       if (high == 0u) {
         index = word;
       } else if (high == 0xFFFFFFFFu) {
