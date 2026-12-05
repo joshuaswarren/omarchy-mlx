@@ -392,12 +392,15 @@ bool rope_norm_fold_enabled();
 // the group's Token4 dispatch (off by default until measured).
 bool rope_epi_enabled();
 
-// MLX_OMARCHY_ROPE_NORM_PAIR=1 opts the bf16 norm-rope pair scan in
-// (off by default: the default-on route measured -0.81% decode
-// against the solo FastRopeNorm dispatches it replaces). The f16
-// trio pairs are unaffected; the MLX_OMARCHY_FUSED_CHAIN and
-// MLX_OMARCHY_FUSED_TRIO gates still cover the whole scan.
-bool rope_norm_pair_enabled();
+// MLX_OMARCHY_ROPE_NORM_PAIR=1/0 overrides the bf16 norm-rope pair scan.
+// Default on for prefill sequences (T >= 16) where
+// rope_norm_pair_sg128_default_part admits the zero-barrier
+// FastRopeNormPairSg128BF16 kernel (G16S); opt-in elsewhere. The f16 trio
+// pairs are unaffected; MLX_OMARCHY_FUSED_CHAIN and MLX_OMARCHY_FUSED_TRIO
+// still cover the whole scan.
+bool rope_norm_pair_enabled(
+    const std::string& device_name = {},
+    int seq_len = 1);
 bool norm_norm_pair_enabled(const std::string& device_name);
 
 // MLX_OMARCHY_SDPA_ONLINE_ROPE=1 opts the fused Q/K RMSNorm+RoPE+KV-write+
