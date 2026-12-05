@@ -2562,36 +2562,56 @@ TEST_CASE("omarchy inkling ops: strided operands ride in_strides, no materialize
     CHECK(max_diff(leg[1], ref[1]) == 0.0);
   }
 
-  // 2. inkling_qkvr_norm with head-slice views of a packed bank.
+  // 2. inkling_qkvr_norm with head-slice views of a packed bank. The
+  //    fused path requires ndim==4 (and shape(0)==1) when
+  //    transpose_qkv=true, so the tqkv legs use [1,N,H,D] bank views.
   {
     const int N = 3, Hq = 24, Hkv = 8, Dq = 128, Dr = 16;
     array qkv_bank = make_arr({N, Hq + 2 * Hkv, Dq}, bfloat16);
     array r_bank = make_arr({N, Hq + 4, Dr}, bfloat16);
+    array qkv4_bank = make_arr({1, N, Hq + 2 * Hkv, Dq}, bfloat16);
+    array r4_bank = make_arr({1, N, Hq + 4, Dr}, bfloat16);
     array qs_bank = make_arr({Hq + 2, Dq + 8}, bfloat16, 0.5f);
     array rs_bank = make_arr({Hq + 2, Dr + 8}, bfloat16, 0.5f);
-    eval({qkv_bank, r_bank, qs_bank, rs_bank});
+    eval({qkv_bank, r_bank, qkv4_bank, r4_bank, qs_bank, rs_bank});
     array q_v = slice(qkv_bank, {0, 0, 0}, {N, Hq, Dq}, stream);
     array k_v = slice(qkv_bank, {0, Hq, 0}, {N, Hq + Hkv, Dq}, stream);
     array v_v = slice(qkv_bank, {0, Hq + Hkv, 0}, {N, Hq + 2 * Hkv, Dq}, stream);
     array r_v = slice(r_bank, {0, 0, 0}, {N, Hq, Dr}, stream);
+    array q4_v = slice(qkv4_bank, {0, 0, 0, 0}, {1, N, Hq, Dq}, stream);
+    array k4_v = slice(qkv4_bank, {0, 0, Hq, 0}, {1, N, Hq + Hkv, Dq}, stream);
+    array v4_v = slice(qkv4_bank, {0, 0, Hq + Hkv, 0}, {1, N, Hq + 2 * Hkv, Dq}, stream);
+    array r4_v = slice(r4_bank, {0, 0, 0, 0}, {1, N, Hq, Dr}, stream);
     array qs_v = slice(qs_bank, {0, 0}, {Hq, Dq}, stream);
     array rs_v = slice(rs_bank, {0, 0}, {Hq, Dr}, stream);
     array q_c = contiguous(q_v, false, stream);
     array k_c = contiguous(k_v, false, stream);
     array v_c = contiguous(v_v, false, stream);
     array r_c = contiguous(r_v, false, stream);
+    array q4_c = contiguous(q4_v, false, stream);
+    array k4_c = contiguous(k4_v, false, stream);
+    array v4_c = contiguous(v4_v, false, stream);
+    array r4_c = contiguous(r4_v, false, stream);
     array qs_c = contiguous(qs_v, false, stream);
     array rs_c = contiguous(rs_v, false, stream);
-    eval({q_c, k_c, v_c, r_c, qs_c, rs_c});
+    eval({q_c, k_c, v_c, r_c, q4_c, k4_c, v4_c, r4_c, qs_c, rs_c});
 
     for (float tau : {1.0f, 1.35f}) {
       for (bool tqkv : {false, true}) {
+        const array& qi = tqkv ? q4_v : q_v;
+        const array& ki = tqkv ? k4_v : k_v;
+        const array& vi = tqkv ? v4_v : v_v;
+        const array& ri = tqkv ? r4_v : r_v;
+        const array& qr = tqkv ? q4_c : q_c;
+        const array& kr = tqkv ? k4_c : k_c;
+        const array& vr = tqkv ? v4_c : v_c;
+        const array& rr = tqkv ? r4_c : r_c;
         auto ref = fast::inkling_qkvr_norm(
-            q_c, qs_c, k_c, v_c, r_c, rs_c, 10.0f, 10.0f, tau, 1e-6f, tqkv, stream);
+            qr, qs_c, kr, vr, rr, rs_c, 10.0f, 10.0f, tau, 1e-6f, tqkv, stream);
         eval(ref);
         const uint64_t d0 = dispatches();
         auto got = fast::inkling_qkvr_norm(
-            q_v, qs_v, k_v, v_v, r_v, rs_v, 10.0f, 10.0f, tau, 1e-6f, tqkv, stream);
+            qi, qs_v, ki, vi, ri, rs_v, 10.0f, 10.0f, tau, 1e-6f, tqkv, stream);
         eval(got);
         omarchy::get_command_encoder(stream).synchronize();
         const uint64_t dc = dispatches() - d0;
