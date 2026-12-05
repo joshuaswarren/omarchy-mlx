@@ -102,7 +102,11 @@ void main() {
   const uint q_base = params.lhs_offset + batch * params.q_batchstride + head_id * params.q_headstride;
   const uint k_base = params.rhs_offset + batch * params.k_batchstride + kv_head * params.k_headstride;
   const uint v_base = params.aux_offset + batch * params.v_batchstride + kv_head * params.v_headstride;
-  const uint o_base = params.output_offset + (batch * gl_NumWorkGroups.y + head_id) * lq * HD;
+  const uint o_headstride =
+      (params.out_strides[1] != 0u) ? params.out_strides[1] : (lq * HD);
+  const uint o_base =
+      params.output_offset + batch * gl_NumWorkGroups.y * lq * HD +
+      head_id * o_headstride;
   const uint qs = params.q_rowstride;
   const uint ks = params.k_rowstride;
   const uint vs = params.v_rowstride;

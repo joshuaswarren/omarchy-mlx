@@ -1564,6 +1564,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_QMM_RESIDUAL_NORM"));
   mix_env(std::getenv("MLX_OMARCHY_ROPE_EPI"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_OUTGATE"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_TRANSPOSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_ADD_NORM_FUSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_ROPE_NORM_FOLD"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_ONLINE_ROPE"));
@@ -3121,7 +3122,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           is_op(&node, typeid(Sigmoid)) ||
           is_op(&node, typeid(fast::RoPE)) ||
           is_op(&node, typeid(fast::Quantize)) ||
-          is_op(&node, typeid(fast::RMSNorm))) {
+          is_op(&node, typeid(fast::RMSNorm)) ||
+          is_op(&node, typeid(fast::ScaledDotProductAttention))) {
         anchor = true;
         break;
       }
@@ -5275,14 +5277,19 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           trio_ok);
     }
     std::vector<const array*> rope_nodes;
-    // The bf16 norm pair is opt-in while the pair kernel trails the
-    // solo dispatches it replaces (MLX_OMARCHY_ROPE_NORM_PAIR=1); off,
-    // norm ropes keep their solo paths and the scan pairs f16 ropes.
-    const bool norm_pair_on = rope_norm_pair_enabled();
+    // The bf16 norm pair defaults on where FastRopeNormPairSg128BF16 is
+    // admitted (G16S) and is opt-in elsewhere (MLX_OMARCHY_ROPE_NORM_PAIR=1);
+    // off, norm ropes keep their solo paths and the scan pairs f16 ropes.
     for (const auto& node : tape) {
       if (!is_op(&node, typeid(fast::RoPE)) || !node_trio_enabled(node)) {
         continue;
       }
+      const Device* rope_dev = stream_device(node);
+      const int rope_seq_len =
+          node.ndim() >= 2 ? node.shape(-2) : 1;
+      const bool norm_pair_on = rope_dev != nullptr &&
+          rope_norm_pair_enabled(
+              rope_dev->capabilities().device_name, rope_seq_len);
       const auto& node_rope =
           static_cast<const fast::RoPE&>(node.primitive());
       // A bf16 rope the RMSNorm->RoPE fold claimed (or a 3-input
@@ -5891,10 +5898,17 @@ void replay_gdn_inproj_ba_fold(const array& gdn_out, const Stream& stream) {
   fold.b_prim->eval_gpu(fold.b_inputs, b_outs);
 }
 
-bool rope_norm_pair_enabled() {
+bool rope_norm_pair_enabled(
+    const std::string& device_name,
+    int seq_len) {
+  if (!fused_chain_enabled()) {
+    return false;
+  }
   const char* env = omarchy::env_str("MLX_OMARCHY_ROPE_NORM_PAIR");
-  return fused_chain_enabled() && env != nullptr && env[0] != '\0' &&
-      std::strcmp(env, "0") != 0;
+  if (env != nullptr && env[0] != '\0') {
+    return std::strcmp(env, "0") != 0;
+  }
+  return seq_len >= 16 && rope_norm_pair_sg128_default_part(device_name);
 }
 
 // The paired 128-half-workgroup RMSNorm dispatch defaults on where its
@@ -6335,7 +6349,13 @@ void commit_sdpa_transpose_out(const array& out) {
   }
   auto it = eager_state->sdpa_transpose_plans.find(out.id());
   if (it != eager_state->sdpa_transpose_plans.end()) {
-    eager_state->sdpa_transpose_folds[it->second].fired = true;
+    auto& fold = eager_state->sdpa_transpose_folds[it->second];
+    fold.fired = true;
+    // Release the planner's handles immediately once SDPA has allocated and
+    // written reshape's buffer; otherwise every folded layer's (1, S, H*D)
+    // buffer stays pinned until ~EagerFusionScope() (+1.15 GB at 4k prefill).
+    fold.reshape = array(0.0f);
+    fold.chain.clear();
   }
 }
 

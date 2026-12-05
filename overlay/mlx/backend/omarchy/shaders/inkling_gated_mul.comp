@@ -61,6 +61,7 @@ void main() {
     return;
   }
   uint x_idx = idx;
+  uint g_idx = idx;
   if ((params.flags & 1u) != 0u) {
     uint L = params.shape[0];
     uint H = params.shape[1];
@@ -72,9 +73,24 @@ void main() {
     uint l = rem % L;
     uint b = rem / L;
     x_idx = ((b * H + h) * L + l) * D + d;
+  } else if ((params.flags & 2u) != 0u) {
+    // General per-dim strides: unravel the flat output index over
+    // out.shape and apply each operand's own strides. Dense operands
+    // arrive with natural row-major strides, so this fold reproduces
+    // the flat index for them.
+    uint rem = idx;
+    x_idx = 0u;
+    g_idx = 0u;
+    for (int i = int(params.dims) - 1; i >= 0; --i) {
+      uint dim = params.shape[i];
+      uint coord = rem % dim;
+      rem /= dim;
+      x_idx += coord * params.in_strides[i];
+      g_idx += coord * params.out_strides[i];
+    }
   }
   float x = bf16_load(x_data.values[params.lhs_offset + x_idx]);
-  float g = bf16_load(gate_data.values[params.rhs_offset + idx]);
+  float g = bf16_load(gate_data.values[params.rhs_offset + g_idx]);
   float sig = 1.0 / (1.0 + exp(-g));
   out_data.values[params.output_offset + idx] = bf16_store(x * sig);
 }
