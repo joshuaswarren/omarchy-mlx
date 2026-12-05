@@ -113,16 +113,38 @@ omarchy::CapabilityReport named_caps(const std::string& device_name) {
   return caps;
 }
 
-// The bf16 nvfp4/mxfp4 gather kernel a dispatch picks on device 0:
-// zero-shmem 256t R4S8 where its part/env pin selects it (default-on on G17C;
-// specialized NVFP4/MXFP4 build when groups_per_row % 4 == 0, else general),
-// else the ROWS_PER_SG=2 LUT build on G13G, else ROWS_PER_SG=4 LUT.
-omarchy::ComputeKernel expected_fp4_word_kernel(int group_size, int k) {
+// The bf16 fp gather kernel a dispatch picks on device 0 at decode-band
+// index counts (below the 16-128 Group4 window), in primitives.cpp order:
+// the lanes routes where a part pins lanes on by default (nvfp4 lanes-8 on
+// G13C/G17C, mxfp4 lanes-16 on G13C/G17C/G13G), else the zero-shmem 256t
+// R4S8 W2 builds on their part pin (G17C/G13G; specialized NVFP4/MXFP4
+// build when groups_per_row % 4 == 0, else general), else the mxfp8 W4
+// build for aligned 8-bit, else the ROWS_PER_SG=2/4 LUT builds on capable
+// shared memory, else the generic FpWord fallback.
+omarchy::ComputeKernel expected_fp4_word_kernel(int bits, int group_size, int k) {
   const auto& caps = omarchy::device(0).capabilities();
-  if (omarchy::gather_qmm_fp4_w2_default_part(caps.device_name) &&
-      (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+  const bool fast_part =
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
       caps.max_compute_work_group_invocations >= 256u &&
-      caps.max_compute_work_group_size[0] >= 256u) {
+      caps.max_compute_work_group_size[0] >= 256u;
+  const bool shuffle_ok =
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
+  const auto& dev = caps.device_name;
+  const auto is = [&dev](const char* part) {
+    return dev.find(part) != std::string::npos;
+  };
+  if (bits == 4 && fast_part && shuffle_ok) {
+    if (group_size == 16 && (k % 64) == 0 && (is("G13C") || is("G17C"))) {
+      return omarchy::ComputeKernel::GatherQmmNvfp4L8S8BF16;
+    }
+    if (group_size == 32 && (k % 128) == 0 &&
+        (is("G13C") || is("G17C") || is("G13G"))) {
+      return omarchy::ComputeKernel::GatherQmmMxfp4L16S8BF16;
+    }
+  }
+  if (bits == 4 && fast_part &&
+      omarchy::gather_qmm_fp4_w2_default_part(caps.device_name)) {
     if (group_size == 16 && (k % 64) == 0) {
       return omarchy::ComputeKernel::GatherQmmNvfp4W2R4S8BF16;
     }
@@ -131,10 +153,18 @@ omarchy::ComputeKernel expected_fp4_word_kernel(int group_size, int k) {
     }
     return omarchy::ComputeKernel::GatherQmmFp4W2R4S8BF16;
   }
-  if (omarchy::gather_qmm_fp4word_rows2_part(caps.device_name)) {
+  if (bits == 8 && group_size == 32 && (k % 128) == 0 && fast_part) {
+    return omarchy::ComputeKernel::GatherQmmMxfp8W4R4S8BF16;
+  }
+  const bool fp4_lut = caps.max_compute_shared_memory_size >= 3072u;
+  if (bits == 4 && fp4_lut &&
+      omarchy::gather_qmm_fp4word_rows2_part(caps.device_name)) {
     return omarchy::ComputeKernel::GatherQmmFp4Word2BF16;
   }
-  return omarchy::ComputeKernel::GatherQmmFp4WordBF16;
+  if (bits == 4 && fp4_lut) {
+    return omarchy::ComputeKernel::GatherQmmFp4WordBF16;
+  }
+  return omarchy::ComputeKernel::GatherQmmFpWordBF16;
 }
 
 // Kernel a bf16 x @ w.T prefill product dispatches on device 0: the
@@ -1045,6 +1075,118 @@ TEST_CASE("f32 addmm at 32 or more rows keeps its bias off the register-blocked 
     }
   }
   CHECK_LT(max_err, 1e-4f);
+}
+
+TEST_CASE("qwen4 router scores gate: only the decode-shape transposed GEMV dispatches") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  // qwen4_router_scores_f32.comp hardcodes a row-major [n, k] weight
+  // read, an unbatched [1, n] store, and a raw alpha=1 product: the gate
+  // must refuse every shape outside those invariants (#1798), where it
+  // previously read [k, n] memory as [n, k] or ran batched rows it does
+  // not write. Each excluded arm asserts both the refused route and the
+  // values, so a buggy gate cannot hide behind either check.
+  const auto& c_caps = omarchy::device(0).capabilities();
+  const auto& c_hw = omarchy::device(0).hardware_capabilities();
+  const bool sg_ok = (c_hw.subgroup_size == 32u ||
+                      c_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (c_hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+          0u &&
+      c_caps.storage_buffer_16bit_access;
+  const char* r_env = omarchy::env_str("MLX_OMARCHY_ROUTER_SCORES");
+  const bool router_on = r_env == nullptr || std::strcmp(r_env, "0") != 0;
+  const int k = 2048;
+  const int n = 256;
+  std::vector<float> xv(k);
+  std::vector<float> wv(n * k);
+  for (size_t i = 0; i < xv.size(); ++i) {
+    xv[i] = std::sin(0.17f * static_cast<float>(i)) * 0.25f;
+  }
+  for (size_t i = 0; i < wv.size(); ++i) {
+    wv[i] = std::cos(0.31f * static_cast<float>(i)) * 0.02f;
+  }
+  const std::vector<float> ref_wt = host_matmul(xv, wv, 1, 1, k, n);
+  const auto kernel_of = [&](array out) {
+    eval(out);
+    omarchy::get_command_encoder(stream).synchronize();
+    return omarchy::trace::counters().last_dispatched_kernel.load();
+  };
+  const auto close_to = [&](const array& out, const std::vector<float>& ref) {
+    const float* got = out.data<float>();
+    float max_err = 0.0f;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      max_err = std::max(max_err, std::abs(got[i] - ref[i]));
+    }
+    return max_err;
+  };
+
+  array x(xv.begin(), Shape{1, k}, float32);
+  array w(wv.begin(), Shape{n, k}, float32);
+  array w_t = transpose(w, stream);
+
+  // The canonical router shape still takes the fused kernel where the
+  // device supports it.
+  array routed = matmul(x, w_t, stream);
+  const int64_t routed_kernel = kernel_of(routed);
+  CHECK_EQ(routed_kernel,
+           static_cast<int64_t>(
+               sg_ok && router_on ? omarchy::ComputeKernel::Qwen4RouterScoresF32
+                                  : omarchy::ComputeKernel::MatmulF32));
+  CHECK_LT(close_to(routed, ref_wt), 0.1f);
+
+  // Non-transposed f32 (k, n): the weight read would index [k, n] as
+  // [n, k].
+  array b_nt(wv.begin(), Shape{k, n}, float32);
+  array out_nt = matmul(x, b_nt, stream);
+  CHECK_NE(kernel_of(out_nt),
+           static_cast<int64_t>(omarchy::ComputeKernel::Qwen4RouterScoresF32));
+  CHECK_LT(close_to(out_nt, host_matmul(xv, wv, 1, 1, k, n)), 0.1f);
+
+  // A bf16 (n, k) weight promotes .T to a contiguous (k, n) f32 buffer:
+  // the live Qwen4 router shape (#1798).
+  array w_bf16(wv.begin(), Shape{n, k}, bfloat16);
+  array w_promoted = astype(transpose(w_bf16, stream), float32, stream);
+  array out_promoted = matmul(x, w_promoted, stream);
+  CHECK_NE(kernel_of(out_promoted),
+           static_cast<int64_t>(omarchy::ComputeKernel::Qwen4RouterScoresF32));
+  CHECK_LT(close_to(out_promoted, ref_wt), 0.1f);
+
+  // Batched m == 1: one workgroup writes only the first [1, n] row.
+  array x_bat(xv.begin(), Shape{1, k}, float32);
+  x_bat = broadcast_to(x_bat, Shape{3, 1, k}, stream);
+  array out_bat = matmul(x_bat, w_t, stream);
+  CHECK_NE(kernel_of(out_bat),
+           static_cast<int64_t>(omarchy::ComputeKernel::Qwen4RouterScoresF32));
+  CHECK_EQ(out_bat.shape(), Shape({3, 1, n}));
+  std::vector<float> ref_bat;
+  for (int bt = 0; bt < 3; ++bt) {
+    ref_bat.insert(ref_bat.end(), ref_wt.begin(), ref_wt.end());
+  }
+  CHECK_LT(close_to(out_bat, ref_bat), 0.1f);
+
+  // A bias (use_c) and a non-unit alpha both write different values than
+  // the kernel's raw product.
+  std::vector<float> cv(n, 0.5f);
+  array c_bias(cv.begin(), Shape{1, n}, float32);
+  array out_addmm = addmm(c_bias, x, w_t, 1.0f, 1.0f, stream);
+  CHECK_NE(kernel_of(out_addmm),
+           static_cast<int64_t>(omarchy::ComputeKernel::Qwen4RouterScoresF32));
+  std::vector<float> ref_addmm(n);
+  for (int col = 0; col < n; ++col) {
+    ref_addmm[col] = ref_wt[col] + cv[col];
+  }
+  CHECK_LT(close_to(out_addmm, ref_addmm), 0.1f);
+
+  array out_alpha = addmm(c_bias, x, w_t, 2.0f, 0.0f, stream);
+  CHECK_NE(kernel_of(out_alpha),
+           static_cast<int64_t>(omarchy::ComputeKernel::Qwen4RouterScoresF32));
+  std::vector<float> ref_alpha(n);
+  for (int col = 0; col < n; ++col) {
+    ref_alpha[col] = 2.0f * ref_wt[col];
+  }
+  CHECK_LT(close_to(out_alpha, ref_alpha), 0.1f);
 }
 
 TEST_CASE("direct matmul route: first matching row wins, else the shipped route") {
@@ -7025,8 +7167,11 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   EnvGuard stepk_guard("MLX_OMARCHY_QMM_COOPMAT_STEPK");
   EnvGuard p64_guard("MLX_OMARCHY_QMM_COOPMAT_P64_M");
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_ROWS");
+  omarchy::env_note_eval();
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_STEPK");
+  omarchy::env_note_eval();
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_P64_M");
+  omarchy::env_note_eval();
 
   const std::string g13g = "Apple M1 (G13G B1)";
   const std::string g16s = "Apple M4 Pro (G16S B1)";
@@ -7055,6 +7200,7 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
 
   // Kill switch ROWS=32 restores shipped 32-row K=16 on G13G.
   setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", "32", 1);
+  omarchy::env_note_eval();
   rows = coopmat_tile_rows(128u, 64u, named_caps(g13g), allow64);
   sg4 = qmm_coopmat_sg4_requested(named_caps(g13g));
   step_k = qmm_coopmat_stepk_requested(named_caps(g13g), rows, sg4);
@@ -7066,6 +7212,7 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
 
   // Kill switch ROWS=64 selects M64 K=16 on G13G.
   setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", "64", 1);
+  omarchy::env_note_eval();
   rows = coopmat_tile_rows(128u, 64u, named_caps(g13g), allow64);
   sg4 = qmm_coopmat_sg4_requested(named_caps(g13g));
   step_k = qmm_coopmat_stepk_requested(named_caps(g13g), rows, sg4);
@@ -7077,7 +7224,9 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
 
   // Kill switch STEPK=16 keeps 64-row SG4 at K=16 on G13G.
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_ROWS");
+  omarchy::env_note_eval();
   setenv("MLX_OMARCHY_QMM_COOPMAT_STEPK", "16", 1);
+  omarchy::env_note_eval();
   rows = coopmat_tile_rows(128u, 64u, named_caps(g13g), allow64);
   sg4 = qmm_coopmat_sg4_requested(named_caps(g13g));
   step_k = qmm_coopmat_stepk_requested(named_caps(g13g), rows, sg4);
@@ -7089,7 +7238,9 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
 
   // Explicit opt-in STEPK=32 overrides 32-row default when asked for A/B.
   setenv("MLX_OMARCHY_QMM_COOPMAT_STEPK", "32", 1);
+  omarchy::env_note_eval();
   setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", "32", 1);
+  omarchy::env_note_eval();
   rows = coopmat_tile_rows(128u, 64u, named_caps(g13g), allow64);
   sg4 = qmm_coopmat_sg4_requested(named_caps(g13g));
   step_k = qmm_coopmat_stepk_requested(named_caps(g13g), rows, sg4);
@@ -7100,15 +7251,17 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
 
   // Other parts keep their existing defaults cleanly.
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_ROWS");
+  omarchy::env_note_eval();
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_STEPK");
+  omarchy::env_note_eval();
   rows = coopmat_tile_rows(128u, 64u, named_caps(g16s), allow64);
   sg4 = qmm_coopmat_sg4_requested(named_caps(g16s));
   step_k = qmm_coopmat_stepk_requested(named_caps(g16s), rows, sg4);
   CHECK(rows == 64u);
   CHECK_FALSE(sg4);
-  CHECK(step_k == 16u);
+  CHECK(step_k == 32u);
   CHECK(qmm_g4_pad_ratio_kernel(rows, sg4, step_k, false) ==
-        ComputeKernel::QmmPrefillCoopmatM64BF16X32FullNLdsPad);
+        ComputeKernel::QmmPrefillCoopmatM64BF16X32FullNLdsPadK32);
 
   // G13C, G14C and G13G default to 128-row SG8 coalesced-W K=64 on large
   // grids (FULL_M when M % rows == 0, ragged twin otherwise), step down
@@ -7175,6 +7328,7 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   // shift-back builds; aligned M keeps the untouched FullM SPIR-V; an M below
   // one tile, or the env kill switch, keep the staged tail build.
   unsetenv("MLX_OMARCHY_QMM_SHIFT_FM");
+  omarchy::env_note_eval();
   CHECK(mlx::core::omarchy::qmm_shift_m_eligible(511u, 128u));
   CHECK(mlx::core::omarchy::qmm_shift_m_eligible(2047u, 128u));
   CHECK(mlx::core::omarchy::qmm_shift_m_eligible(65u, 64u));
@@ -7190,9 +7344,11 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   CHECK(qmm_g4_pad_ratio_kernel(128u, true, 64u, false, false, false) ==
         ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64);
   setenv("MLX_OMARCHY_QMM_SHIFT_FM", "0", 1);
+  omarchy::env_note_eval();
   CHECK_FALSE(mlx::core::omarchy::qmm_shift_m_eligible(511u, 128u));
   CHECK_FALSE(mlx::core::omarchy::qmm_shift_m_eligible(65u, 64u));
   unsetenv("MLX_OMARCHY_QMM_SHIFT_FM");
+  omarchy::env_note_eval();
   CHECK(qmm_g4_pad_ratio_kernel(rows, sg4, step_k, false, false) ==
         ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64);
 
@@ -7227,12 +7383,15 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   // parts; a larger threshold extends prefer-64 past the default gate;
   // non-Max parts are untouched (G13G keeps its 128-row receipt pick).
   setenv("MLX_OMARCHY_QMM_COOPMAT_P64_M", "0", 1);
+  omarchy::env_note_eval();
   CHECK(coopmat_tile_rows(512u, 32u, named_caps(g13c), allow64) == 128u);
   CHECK(coopmat_tile_rows(512u, 80u, named_caps(g14c), allow64) == 128u);
   setenv("MLX_OMARCHY_QMM_COOPMAT_P64_M", "4096", 1);
+  omarchy::env_note_eval();
   CHECK(coopmat_tile_rows(2048u, 80u, named_caps(g14c), allow64) == 64u);
   CHECK(coopmat_tile_rows(2048u, 32u, named_caps(g13g), allow64) == 128u);
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_P64_M");
+  omarchy::env_note_eval();
   CHECK(coopmat_tile_rows(512u, 32u, named_caps(g13g), allow64) == 128u);
   // G17C has no prefer-64 gate either: the capability probe admits the
   // 128-row pick, its own fill floor (4*32 < 38*4) is what steps it
@@ -7241,6 +7400,7 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   CHECK(coopmat_tile_rows(2048u, 80u, named_caps(g17c), allow64) == 128u);
 
   setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", "32", 1);
+  omarchy::env_note_eval();
   for (const std::string& maxpart : {g13c, g14c, g13g}) {
     rows = coopmat_tile_rows(512u, 80u, named_caps(maxpart), allow64);
     sg4 = qmm_coopmat_sg4_requested(named_caps(maxpart));
@@ -7252,6 +7412,7 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
           ComputeKernel::QmmPrefillCoopmatBF16X32FullNLdsPad);
   }
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_ROWS");
+  omarchy::env_note_eval();
 
   // G17C is unlisted in the measured table: the capability probe
   // (DEC-17) now reports it SG4-eligible (an f32 8x8x8 part with room
@@ -7267,6 +7428,142 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
     CHECK(step_k == 16u);
     CHECK(qmm_g4_pad_ratio_kernel(rows, sg4, step_k, false) ==
           ComputeKernel::QmmPrefillCoopmatBF16X32FullNLdsPad);
+  }
+}
+
+TEST_CASE("G13C deep-K n-fastest RASTER_GM=1 twin default and env overrides") {
+  using mlx::core::omarchy::ComputeKernel;
+  using mlx::core::omarchy::qmm_g4_pad_ratio_kernel;
+  using mlx::core::omarchy::qmm_k64_n1_requested;
+  EnvGuard n1_guard("MLX_OMARCHY_QMM_N1");
+  unsetenv("MLX_OMARCHY_QMM_N1");
+  omarchy::env_note_eval();
+
+  // The GM=4 raster keeps four row bands of A live per wave
+  // (4 * 128 * K * 4B); at K >= 8192 that live set thrashes the f32 A
+  // panel on G13C, so deep-K 128-row SG8 K64 GEMMs take the n-fastest
+  // GM=1 twin. Below 8192 and on unmeasured parts the shipped GM=4
+  // pick stands.
+  const std::string g13c = "Apple M1 Max (G13C)";
+  CHECK(qmm_k64_n1_requested(g13c, 8192u));
+  CHECK(qmm_k64_n1_requested(g13c, 9728u));
+  CHECK_FALSE(qmm_k64_n1_requested(g13c, 4096u));
+  CHECK_FALSE(qmm_k64_n1_requested("Apple M2 Max (G14C)", 9728u));
+  CHECK_FALSE(qmm_k64_n1_requested("Apple M3 Pro (G13G)", 9728u));
+
+  // The twin binds only inside the 128-row K64 family and mirrors the
+  // FullM/ShiftM split.
+  CHECK(qmm_g4_pad_ratio_kernel(128u, true, 64u, false, true, false, true) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1);
+  CHECK(qmm_g4_pad_ratio_kernel(128u, true, 64u, false, false, true, true) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1);
+  CHECK(qmm_g4_pad_ratio_kernel(128u, true, 64u, false, true, false, false) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM);
+  CHECK(qmm_g4_pad_ratio_kernel(64u, true, 64u, false, true, false, true) ==
+        ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullM);
+
+  // Ragged M with the shift path disabled (MLX_OMARCHY_QMM_SHIFT_FM=0)
+  // has no N1 tile: neither twin is a staged-tail build, so a FullM pick
+  // would read past the activation. The pick falls back to the GM=4
+  // staged-tail K64 kernel.
+  CHECK(qmm_g4_pad_ratio_kernel(128u, true, 64u, false, false, false, true) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64);
+  EnvGuard shift_guard("MLX_OMARCHY_QMM_SHIFT_FM");
+  setenv("MLX_OMARCHY_QMM_SHIFT_FM", "0", 1);
+  omarchy::env_note_eval();
+  CHECK_FALSE(mlx::core::omarchy::qmm_shift_m_eligible(2047u, 128u));
+  CHECK(qmm_g4_pad_ratio_kernel(
+            128u,
+            true,
+            64u,
+            false,
+            (2047u % 128u) == 0u,
+            mlx::core::omarchy::qmm_shift_m_eligible(2047u, 128u),
+            true) == ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64);
+  setenv("MLX_OMARCHY_QMM_SHIFT_FM", "1", 1);
+  omarchy::env_note_eval();
+  CHECK(qmm_g4_pad_ratio_kernel(
+            128u,
+            true,
+            64u,
+            false,
+            (2047u % 128u) == 0u,
+            mlx::core::omarchy::qmm_shift_m_eligible(2047u, 128u),
+            true) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1);
+
+  // Env override: 1 opts any deep-K device in, 0 restores GM=4.
+  setenv("MLX_OMARCHY_QMM_N1", "1", 1);
+  omarchy::env_note_eval();
+  CHECK(qmm_k64_n1_requested("Apple M3 Pro (G13G)", 9728u));
+  CHECK(qmm_k64_n1_requested(g13c, 4096u));
+  setenv("MLX_OMARCHY_QMM_N1", "0", 1);
+  omarchy::env_note_eval();
+  CHECK_FALSE(qmm_k64_n1_requested(g13c, 9728u));
+}
+
+TEST_CASE("QmmPrefillCoopmatSG8 K64 N1 raster twin is bit-identical to GM=4") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  if (!caps.cooperative_matrix_f32_8 || caps.subgroup_size != 32u) {
+    skip("no f32 8x8x8 cooperative matrix; SG8 K64 route unavailable");
+    return;
+  }
+  Stream stream = gpu_stream();
+  EnvGuard n1_guard("MLX_OMARCHY_QMM_N1");
+
+  // m=2048 n=2560 k=9728 mirrors the 4-bit down projection: the default
+  // pick is the 128-row SG8 K64 FullM build, and MLX_OMARCHY_QMM_N1=1
+  // swaps in the n-fastest RASTER_GM=1 twin on any coopmat part.
+  const int m = 2048, n = 2560, k = 9728, group_size = 64, bits = 4;
+  std::mt19937 gen(0x9d1);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  std::vector<float> matrix(static_cast<size_t>(n) * k);
+  std::vector<float> x_values(static_cast<size_t>(m) * k);
+  for (auto& v : matrix) v = dist(gen);
+  for (auto& v : x_values) v = dist(gen);
+  HostQuantizedWeights host =
+      host_affine_quantize(matrix, n, k, group_size, bits);
+  std::vector<float> scales_rt =
+      round_trip(stream, host.scales, bfloat16);
+  std::vector<float> biases_rt =
+      round_trip(stream, host.biases, bfloat16);
+
+  const int words_per_row = k * bits / 32;
+  const int groups_per_row = k / group_size;
+  // bf16 activation: the coopmat prefill route requires an f16/bf16
+  // output, so an f32 x falls through to QmmTileF32 on both arms and the
+  // parity claim would be untested.
+  array x = astype(
+      array(x_values.begin(), Shape{m, k}, float32), bfloat16, stream);
+  array w_words(host.words.begin(), Shape{n, words_per_row}, uint32);
+  array scales(scales_rt.begin(), Shape{n, groups_per_row}, bfloat16);
+  array biases(biases_rt.begin(), Shape{n, groups_per_row}, bfloat16);
+
+  auto run = [&](const char* env_val) {
+    setenv("MLX_OMARCHY_QMM_N1", env_val, 1);
+    omarchy::env_note_eval();
+    array out = quantized_matmul(
+        x, w_words, scales, biases, true, group_size, bits, "affine",
+        stream);
+    out.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    REQUIRE_MESSAGE(evaluation_error(out).empty(), evaluation_error(out));
+    const int64_t dispatched =
+        omarchy::trace::counters().last_dispatched_kernel.load();
+    return std::pair{readback_f32(stream, out), dispatched};
+  };
+
+  const auto gm4 = run("0");
+  const auto n1 = run("1");
+  CHECK_MESSAGE(
+      gm4.second != n1.second,
+      "GM=4 and N=1 arms dispatched the same kernel; the parity claim is untested");
+  REQUIRE_EQ(gm4.first.size(), n1.first.size());
+  for (size_t i = 0; i < gm4.first.size(); ++i) {
+    REQUIRE(gm4.first[i] == n1.first[i]);
   }
 }
 
@@ -7980,8 +8277,8 @@ TEST_CASE("gather_qmm mxfp4 decode: the subgroup kernel matches the scalar kerne
             ? run(nullptr, "0", static_cast<int64_t>(c.sub_kernel))
             : run(nullptr, "0", static_cast<int64_t>(c.scalar_kernel));
         const auto expected_word =
-            (c.dtype == bfloat16 && caps.max_compute_shared_memory_size >= 3072u)
-            ? expected_fp4_word_kernel(32, k)
+            (c.dtype == bfloat16)
+            ? expected_fp4_word_kernel(4, 32, k)
             : c.word_kernel;
         const std::vector<float> word = has_direct_word
             ? run(nullptr, nullptr, static_cast<int64_t>(expected_word))
@@ -8180,9 +8477,8 @@ TEST_CASE("gather_qmm nvfp4 and mxfp8 decode: the subgroup kernel matches the sc
               ? run(nullptr, "0", static_cast<int64_t>(sub_kernel))
               : run(nullptr, "0", static_cast<int64_t>(scalar_kernel));
           const auto expected_word =
-              (c.dtype == bfloat16 && layout.bits == 4 &&
-               caps.max_compute_shared_memory_size >= 3072u)
-              ? expected_fp4_word_kernel(layout.group, k)
+              (c.dtype == bfloat16)
+              ? expected_fp4_word_kernel(layout.bits, layout.group, k)
               : c.word_kernel;
           const std::vector<float> word = has_direct_word
               ? run(nullptr, nullptr, static_cast<int64_t>(expected_word))
@@ -8215,6 +8511,203 @@ TEST_CASE("gather_qmm nvfp4 and mxfp8 decode: the subgroup kernel matches the sc
   }
 }
 
+TEST_CASE("gather_qmm fp4 Group4 lanes kernels match a host reference in the 16-128 index band") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  // Mirrors the use_fp4_group4 gate in primitives.cpp: bf16 out, bits 4,
+  // aligned scales (mxfp4 K%128, nvfp4 K%64), index_count in [16,128].
+  const bool has_group4 =
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      caps.max_compute_shared_memory_size >= 128u * 3u * 4u;
+  const bool has_lanes = has_group4 &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
+  if (!has_group4) {
+    return;
+  }
+  std::mt19937 gen(117);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::uniform_int_distribution<uint32_t> word_dist(0u, 0xFFFFFFFFu);
+  std::uniform_int_distribution<int> e8m0_dist(120, 132);
+  std::uniform_int_distribution<int> fp8_scale_dist(0x28, 0x48);
+  std::uniform_real_distribution<float> gs_dist(2000.0f, 2688.0f);
+  const int experts = 16;
+  const int index_count = 64; // in [16,128] -> the Group4 site
+  const int n = 64;
+  // Duplicate experts across the index stream so pass-1 groups hit cnt>1.
+  std::vector<uint32_t> rhs_v(index_count);
+  for (int b = 0; b < index_count; ++b) {
+    rhs_v[b] = static_cast<uint32_t>((b * 7 + b / 4) % experts);
+  }
+  std::vector<uint32_t> lhs_v(index_count);
+  for (int b = 0; b < index_count; ++b) {
+    lhs_v[b] = static_cast<uint32_t>(b);
+  }
+  struct Layout {
+    const char* mode;
+    int group;
+    bool global_scale;
+    const char* env;
+    omarchy::ComputeKernel w2_kernel;
+    omarchy::ComputeKernel l8_kernel;
+    omarchy::ComputeKernel l16_kernel;
+  };
+  const std::vector<Layout> layouts{
+      {"mxfp4", 32, false, "MLX_OMARCHY_GATHER_MXFP4_GROUP4_LANES",
+       omarchy::ComputeKernel::GatherQmmMxfp4W2Group4BF16,
+       omarchy::ComputeKernel::GatherQmmMxfp4Group4L8S8BF16,
+       omarchy::ComputeKernel::GatherQmmMxfp4Group4L16S8BF16},
+      {"nvfp4", 16, true, "MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES",
+       omarchy::ComputeKernel::GatherQmmNvfp4W2Group4BF16,
+       omarchy::ComputeKernel::GatherQmmNvfp4Group4L8S8BF16,
+       omarchy::ComputeKernel::GatherQmmNvfp4Group4L16S8BF16},
+  };
+  std::vector<float> gs_v(experts);
+  for (auto& g : gs_v) {
+    g = gs_dist(gen);
+  }
+  array gs(gs_v.begin(), Shape{experts}, float32);
+  array lhs(lhs_v.begin(), Shape{index_count}, uint32);
+  array rhs(rhs_v.begin(), Shape{index_count}, uint32);
+  for (const Layout& layout : layouts) {
+    for (int k : {384, 1152}) {
+      const int words_per_row = k / 8;
+      const int groups = k / layout.group;
+      std::vector<uint32_t> w_all(static_cast<size_t>(experts) * n * words_per_row);
+      for (auto& w : w_all) {
+        w = word_dist(gen);
+      }
+      std::vector<uint8_t> s_all(static_cast<size_t>(experts) * n * groups);
+      for (auto& s : s_all) {
+        s = static_cast<uint8_t>(
+            layout.group == 16 ? fp8_scale_dist(gen) : e8m0_dist(gen));
+      }
+      std::vector<float> x_all(static_cast<size_t>(index_count) * k);
+      for (auto& v : x_all) {
+        v = dist(gen);
+      }
+      array w_words(w_all.begin(), Shape{experts, n, words_per_row}, uint32);
+      array scales(s_all.begin(), Shape{experts, n, groups}, uint8);
+      array x = astype(
+          array(x_all.begin(), Shape{index_count, 1, k}, float32),
+          bfloat16,
+          stream);
+      std::vector<float> x_stored = readback_f32(stream, x);
+      std::vector<double> reference(static_cast<size_t>(index_count) * n);
+      double scale_of_output = 1e-6;
+      for (int b = 0; b < index_count; ++b) {
+        for (int col = 0; col < n; ++col) {
+          const size_t row = (static_cast<size_t>(rhs_v[b]) * n + col);
+          double sum = 0.0;
+          for (int kk = 0; kk < k; ++kk) {
+            uint32_t word = w_all[row * words_per_row + kk / 8];
+            uint8_t code = static_cast<uint8_t>((word >> ((kk % 8) * 4)) & 0xFu);
+            float scale = layout.group == 16
+                ? host_fp8_decode(s_all[row * groups + kk / layout.group])
+                : host_e8m0_decode(s_all[row * groups + kk / layout.group]);
+            sum += static_cast<double>(x_stored[static_cast<size_t>(b) * k + kk]) *
+                static_cast<double>(scale * host_fp4_decode(code));
+          }
+          if (layout.global_scale) {
+            sum *= static_cast<double>(gs_v[rhs_v[b]]) / 2688.0;
+          }
+          reference[static_cast<size_t>(b) * n + col] = sum;
+          scale_of_output = std::max(scale_of_output, std::abs(sum));
+        }
+      }
+      auto run = [&](const char* lanes, int64_t expected_kernel) {
+        EnvGuard g4_guard(layout.env);
+        EnvGuard lut_guard("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
+        EnvGuard sub_guard("MLX_OMARCHY_GATHER_QMM_SUB");
+        EnvGuard direct_guard("MLX_OMARCHY_GATHER_QMM_DIRECT");
+        EnvGuard rows2_guard("MLX_OMARCHY_GATHER_QMM_FP4_ROWS2");
+        EnvGuard nv_guard("MLX_OMARCHY_GATHER_NVFP4_LANES");
+        EnvGuard mx_guard("MLX_OMARCHY_GATHER_MXFP4_LANES");
+        unsetenv("MLX_OMARCHY_GATHER_NVFP4_LANES");
+        unsetenv("MLX_OMARCHY_GATHER_MXFP4_LANES");
+        if (lanes != nullptr) {
+          setenv(layout.env, lanes, 1);
+        } else {
+          unsetenv(layout.env);
+        }
+        array out = gather_qmm(
+            x, w_words, scales, std::nullopt, lhs, rhs, true,
+            layout.group, 4, layout.mode,
+            layout.global_scale ? std::optional<array>(gs) : std::nullopt,
+            false, stream);
+        REQUIRE(evaluation_error(out).empty());
+        const int64_t kernel =
+            omarchy::trace::counters().last_dispatched_kernel.load();
+        std::vector<float> values = readback_f32(stream, out);
+        CHECK_EQ(kernel, expected_kernel);
+        return values;
+      };
+      INFO("mode=" << layout.mode << " k=" << k);
+      const std::vector<float> w2 =
+          run("32", static_cast<int64_t>(layout.w2_kernel));
+      const double tolerance = 8e-3 * scale_of_output;
+      for (const auto& arm : {std::pair<const char*, omarchy::ComputeKernel>{"8", layout.l8_kernel},
+                              {"16", layout.l16_kernel}}) {
+        if (!has_lanes) {
+          break;
+        }
+        const std::vector<float> got =
+            run(arm.first, static_cast<int64_t>(arm.second));
+        REQUIRE_EQ(got.size(), reference.size());
+        double worst = 0.0;
+        double worst_vs_w2 = 0.0;
+        for (size_t i = 0; i < reference.size(); ++i) {
+          worst = std::max(worst, std::abs(static_cast<double>(got[i]) - reference[i]));
+          worst_vs_w2 = std::max(worst_vs_w2, std::abs(static_cast<double>(got[i]) - static_cast<double>(w2[i])));
+        }
+        CHECK_LE(worst, tolerance);
+        CHECK_LE(worst_vs_w2, tolerance);
+      }
+      REQUIRE_EQ(w2.size(), reference.size());
+      double worst_w2 = 0.0;
+      for (size_t i = 0; i < reference.size(); ++i) {
+        worst_w2 = std::max(worst_w2, std::abs(static_cast<double>(w2[i]) - reference[i]));
+      }
+      CHECK_LE(worst_w2, tolerance);
+      // Default-resolution guard: with the env unset the site must pick
+      // the measured part default — mxfp4 lanes-8 on G13G only, nvfp4
+      // lanes-8 on G13G/G13C/G17C, W2 everywhere else. A revert of the
+      // default would fail this arm.
+      const bool is_g13g =
+          caps.device_name.find("G13G") != std::string::npos;
+      const bool nv_default_lanes =
+          is_g13g ||
+          caps.device_name.find("G17C") != std::string::npos ||
+          caps.device_name.find("G13C") != std::string::npos;
+      int64_t expected_default;
+      if (layout.group == 32) {
+        expected_default = (is_g13g && has_lanes)
+            ? static_cast<int64_t>(layout.l8_kernel)
+            : static_cast<int64_t>(layout.w2_kernel);
+      } else {
+        expected_default = (nv_default_lanes && has_lanes)
+            ? static_cast<int64_t>(layout.l8_kernel)
+            : static_cast<int64_t>(layout.w2_kernel);
+      }
+      const std::vector<float> deflt = run(nullptr, expected_default);
+      REQUIRE_EQ(deflt.size(), reference.size());
+      double worst_def = 0.0;
+      for (size_t i = 0; i < reference.size(); ++i) {
+        worst_def = std::max(
+            worst_def,
+            std::abs(static_cast<double>(deflt[i]) - reference[i]));
+      }
+      CHECK_LE(worst_def, tolerance);
+    }
+  }
+}
+
 TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonzero offsets, scalar global scale") {
   if (!compute_available()) {
     return;
@@ -8242,7 +8735,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
   CHECK_FALSE(omarchy::gather_qmm_fp4word_rows2_part("Apple M1 Max (G13C B1)"));
   CHECK_FALSE(omarchy::gather_qmm_fp4word_rows2_part("Apple M5 Max (G17C B1)"));
   CHECK(omarchy::gather_qmm_fp4_w2_default_part("Apple M5 Max (G17C B1)"));
-  CHECK_FALSE(omarchy::gather_qmm_fp4_w2_default_part("Apple M1 (G13G B1)"));
+  CHECK(omarchy::gather_qmm_fp4_w2_default_part("Apple M1 (G13G B1)"));
   CHECK_FALSE(omarchy::gather_qmm_fp4_w2_default_part("Apple M1 Max (G13C B1)"));
   std::mt19937 gen(93);
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
@@ -8321,9 +8814,8 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
     const int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
     std::vector<float> got = readback_f32(stream, out_word);
     if (has_direct_word) {
-      const auto expected_kernel = (sc.bits == 4 && has_fp4_lut)
-          ? expected_fp4_word_kernel(sc.group, sc.k)
-          : omarchy::ComputeKernel::GatherQmmFpWordBF16;
+      const auto expected_kernel =
+          expected_fp4_word_kernel(sc.bits, sc.group, sc.k);
       CHECK_EQ(kernel, static_cast<int64_t>(expected_kernel));
     }
     REQUIRE_EQ(got.size(), ref.size());
@@ -8395,9 +8887,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
     const int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
     std::vector<float> got = readback_f32(stream, out_word);
     if (has_direct_word) {
-      const auto expected_kernel = has_fp4_lut
-          ? expected_fp4_word_kernel(16, k)
-          : omarchy::ComputeKernel::GatherQmmFpWordBF16;
+      const auto expected_kernel = expected_fp4_word_kernel(4, 16, k);
       CHECK_EQ(kernel, static_cast<int64_t>(expected_kernel));
     }
     REQUIRE_EQ(got.size(), ref.size());
@@ -8462,7 +8952,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
       if (has_fp4_lut) {
         CHECK_EQ(
             omarchy::trace::counters().last_dispatched_kernel.load(),
-            static_cast<int64_t>(expected_fp4_word_kernel(32, k)));
+            static_cast<int64_t>(expected_fp4_word_kernel(4, 32, k)));
       }
       std::vector<float> big_got = readback_f32(stream, big_got_arr);
       REQUIRE_EQ(big_got.size(), big_ref.size());
@@ -8510,7 +9000,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
       if (has_fp4_lut) {
         CHECK_EQ(
             omarchy::trace::counters().last_dispatched_kernel.load(),
-            static_cast<int64_t>(expected_fp4_word_kernel(16, ext_k)));
+            static_cast<int64_t>(expected_fp4_word_kernel(4, 16, ext_k)));
       }
       std::vector<float> ext_got = readback_f32(stream, ext_got_arr);
       REQUIRE_EQ(ext_got.size(), ext_leg.size());
@@ -9808,7 +10298,7 @@ TEST_CASE("gather_qmm bf16 4-bit decode equals quantized_matmul per selected exp
       gathered.eval();
       omarchy::get_command_encoder(stream).synchronize();
       const int64_t dispatched = omarchy::trace::counters().last_dispatched_kernel.load();
-      const bool expect_w2 = subgroup_ready && (shape.k % 512) == 0 && (shape.n % 8) == 0 &&
+      const bool expect_w2 = subgroup_ready && (shape.k % 64) == 0 && (shape.n % 8) == 0 &&
           caps.max_compute_work_group_invocations >= 256u &&
           caps.max_compute_work_group_size[0] >= 256u;
       if (subgroup_ready) {
@@ -10846,6 +11336,118 @@ TEST_CASE("bf16 Q4 small-M row padding: rule, default and padded rows") {
   unsetenv(flag);
 }
 
+// Dense bf16 small-M row padding (omarchy::matmul_pad_rows_for): a
+// row-contiguous [m, K] lhs and 2..31 rows run the same dispatch at
+// 32 rows and alias the leading rows back, so the result must equal a
+// manually zero-padded product sliced to m rows, for both rhs
+// orientations (NN: a contiguous [K, N] rhs; NT: a [N, K] rhs viewed
+// transposed, where 2..8 rows keep the MatmulVecBatch kernels instead).
+// Default-on only where measured: G16C (omarchy-mlx#1381) and G13C.
+TEST_CASE("bf16 dense small-M row padding: rule, default and padded rows") {
+  CHECK_EQ(omarchy::matmul_pad_rows_for(true, 0), 0);
+  CHECK_EQ(omarchy::matmul_pad_rows_for(true, 1), 0);
+  CHECK_EQ(omarchy::matmul_pad_rows_for(true, 2), 32);
+  CHECK_EQ(omarchy::matmul_pad_rows_for(true, 8), 32);
+  CHECK_EQ(omarchy::matmul_pad_rows_for(true, 31), 32);
+  CHECK_EQ(omarchy::matmul_pad_rows_for(true, 32), 0);
+  CHECK_EQ(omarchy::matmul_pad_rows_for(true, 40), 0);
+  CHECK_EQ(omarchy::matmul_pad_rows_for(false, 12), 0);
+  constexpr auto flag = "MLX_OMARCHY_MATMUL_PAD_ROWS";
+  unsetenv(flag);
+  CHECK(omarchy::matmul_pad_rows_enabled("Apple M4 Max (G16C B1)"));
+  CHECK(omarchy::matmul_pad_rows_enabled("Apple M1 Max (G13C C0)"));
+  CHECK_FALSE(omarchy::matmul_pad_rows_enabled("Apple M4 Pro (G16S B1)"));
+  CHECK_FALSE(omarchy::matmul_pad_rows_enabled("NVIDIA GeForce RTX 4090"));
+  setenv(flag, "0", 1);
+  CHECK_FALSE(omarchy::matmul_pad_rows_enabled("Apple M4 Max (G16C B1)"));
+  setenv(flag, "1", 1);
+  CHECK(omarchy::matmul_pad_rows_enabled("Apple M4 Pro (G16S B1)"));
+
+  if (compute_available()) {
+    Stream stream = gpu_stream();
+    constexpr int K = 1024;
+    constexpr int N = 512;
+    array w_nn = astype(
+        random::normal(Shape{K, N}, float32, std::nullopt, stream),
+        bfloat16, stream);
+    array w_nt = astype(
+        random::normal(Shape{N, K}, float32, std::nullopt, stream),
+        bfloat16, stream);
+    eval({w_nn, w_nt});
+    array w_nt_view = transpose(w_nt, {1, 0}, stream);
+    for (bool nt : {false, true}) {
+      // A transposed rhs keeps MatmulVecBatch4/8 for 2..8 rows, so the
+      // pad window only sees 9..31 in that orientation.
+      for (int rows : nt ? std::vector{9, 24, 31} : std::vector{2, 9, 24, 31}) {
+        CAPTURE(nt);
+        CAPTURE(rows);
+        const array& w = nt ? w_nt_view : w_nn;
+        array x = astype(
+            random::normal(Shape{rows, K}, float32, std::nullopt, stream),
+            bfloat16, stream);
+        array x_padded = concatenate(
+            {x, zeros(Shape{32 - rows, K}, bfloat16, stream)}, 0, stream);
+        eval({x, x_padded});
+        setenv(flag, "1", 1);
+        array y = matmul(x, w, stream);
+        eval({y});
+        setenv(flag, "0", 1);
+        array y_ref = slice(
+            matmul(x_padded, w, stream), {0, 0}, {rows, N}, stream);
+        eval({y_ref});
+        synchronize(stream);
+        CHECK_EQ(y.shape(), Shape{rows, N});
+        CHECK(array_equal(y, y_ref, false, stream).item<bool>());
+      }
+    }
+
+    // pad_reaches_faster: padding only pays when the padded dims qualify
+    // a route the small-M shape cannot reach. K=4097 fails every
+    // k-multiple gate, so flag=1 must keep this product on the scalar
+    // tile rather than paying a copy and temporaries for the same
+    // kernel; the K=1024 NT product above qualifies the scalar-FMA (or
+    // a coopmat route where advertised), so its dispatch ends off the
+    // scalar tile.
+    {
+      constexpr int K2 = 4097;
+      array w2 = astype(
+          random::normal(Shape{K2, N}, float32, std::nullopt, stream),
+          bfloat16, stream);
+      array x2 = astype(
+          random::normal(Shape{24, K2}, float32, std::nullopt, stream),
+          bfloat16, stream);
+      eval({w2, x2});
+      setenv(flag, "1", 1);
+      array y2 = matmul(x2, w2, stream);
+      eval({y2});
+      omarchy::get_command_encoder(stream).synchronize();
+      const int64_t k_padded =
+          omarchy::trace::counters().last_dispatched_kernel.load();
+      unsetenv(flag);
+      array y2_ref = matmul(x2, w2, stream);
+      eval({y2_ref});
+      omarchy::get_command_encoder(stream).synchronize();
+      CHECK_EQ(k_padded,
+               omarchy::trace::counters().last_dispatched_kernel.load());
+      synchronize(stream);
+      CHECK(array_equal(y2, y2_ref, false, stream).item<bool>());
+
+      array x3 = astype(
+          random::normal(Shape{24, K}, float32, std::nullopt, stream),
+          bfloat16, stream);
+      eval({x3});
+      setenv(flag, "1", 1);
+      array y3 = matmul(x3, w_nt_view, stream);
+      eval({y3});
+      omarchy::get_command_encoder(stream).synchronize();
+      CHECK_NE(omarchy::trace::counters().last_dispatched_kernel.load(),
+               static_cast<int64_t>(omarchy::ComputeKernel::MatmulBF16));
+      unsetenv(flag);
+    }
+  }
+  unsetenv(flag);
+}
+
 // The Intel-shaped bf16 coopmat QMM prefill (QmmPrefillIntelBF16) is
 // default-on only for the Intel Arc parts it was measured on: Apple
 // and NVIDIA names keep the shipped default, so their dispatch paths
@@ -11052,6 +11654,45 @@ TEST_CASE("bf16 Q4 two-pass prefill rank-2 x and batched x match composition") {
     REQUIRE_MESSAGE(evaluation_error(out).empty(), evaluation_error(out));
     return readback_f32(stream, out);
   };
+  // The route's dense leg picks per the part's direct/coopmat tables, so
+  // the bit-exact contract is the same dequantize-then-matmul composition
+  // run on-device; the host f64 chain is checked against the analytic
+  // bound like the single-kernel case above instead of bit equality.
+  array deq = dequantize(
+      w_words, scales, biases, group_size, bits, "affine", std::nullopt,
+      std::nullopt, stream);
+  auto composed_ref = [&](const array& x) {
+    array composed = matmul(x, transpose(deq, {1, 0}, stream), stream);
+    composed.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    return readback_f32(stream, composed);
+  };
+  double x_max = 0.0, w_max = 1.0;
+  for (float v : x_rt) {
+    x_max = std::max(x_max, std::fabs(static_cast<double>(v)));
+  }
+  for (int i = 0; i < n; ++i) {
+    for (int g = 0; g < k / group_size; ++g) {
+      const double s = rounded.scales[i * (k / group_size) + g];
+      const double b = rounded.biases[i * (k / group_size) + g];
+      w_max = std::max({w_max, std::fabs(b), std::fabs(b + 15.0 * s)});
+    }
+  }
+  auto host_check = [&](const std::vector<float>& forced,
+                        const std::vector<float>& expected) {
+    double o_max = 1.0, diff = 0.0;
+    for (double v : expected) {
+      o_max = std::max(o_max, std::fabs(v));
+    }
+    for (size_t i = 0; i < expected.size(); ++i) {
+      diff = std::max(
+          diff, std::fabs(static_cast<double>(forced[i]) - expected[i]));
+    }
+    const double bound = k * x_max * w_max * std::ldexp(1.0, -9) +
+        (3.0 * k + 1.0) * 2.0 * o_max * std::ldexp(1.0, -23) +
+        2.0 * o_max * std::ldexp(1.0, -8);
+    CHECK(diff <= bound);
+  };
   {
     std::vector<float> row_x(x_rt.begin(), x_rt.begin() + static_cast<size_t>(m) * k);
     array x(row_x.begin(), Shape{m, k}, bfloat16);
@@ -11060,13 +11701,18 @@ TEST_CASE("bf16 Q4 two-pass prefill rank-2 x and batched x match composition") {
         host_quantized_matmul(rounded, row_x, m, n, k, group_size, bits);
     std::vector<float> forced = run_forced(x);
     REQUIRE_EQ(forced.size(), expected.size());
-    CHECK(forced == expected);
+    std::vector<float> reference = composed_ref(x);
+    REQUIRE_EQ(reference.size(), forced.size());
+    CHECK(forced == reference);
+    host_check(forced, expected);
   }
   {
     array x(x_rt.begin(), Shape{2, m, k}, bfloat16);
     eval({x, w_words, scales, biases});
     std::vector<float> forced = run_forced(x);
     REQUIRE_EQ(forced.size(), static_cast<size_t>(2) * m * n);
+    std::vector<float> reference = composed_ref(x);
+    REQUIRE_EQ(reference.size(), forced.size());
     for (int b = 0; b < 2; ++b) {
       std::vector<float> row_x(
           x_rt.begin() + static_cast<size_t>(b) * m * k,
@@ -11075,8 +11721,14 @@ TEST_CASE("bf16 Q4 two-pass prefill rank-2 x and batched x match composition") {
           host_quantized_matmul(rounded, row_x, m, n, k, group_size, bits);
       for (size_t i = 0; i < expected.size(); ++i) {
         INFO("batch " << b << " idx " << i);
-        CHECK(forced[static_cast<size_t>(b) * m * n + i] == expected[i]);
+        CHECK(
+            forced[static_cast<size_t>(b) * m * n + i] ==
+            reference[static_cast<size_t>(b) * m * n + i]);
       }
+      std::vector<float> forced_b(
+          forced.begin() + static_cast<size_t>(b) * m * n,
+          forced.begin() + static_cast<size_t>(b + 1) * m * n);
+      host_check(forced_b, expected);
     }
   }
   unsetenv("MLX_OMARCHY_QMM_BF16W");
@@ -11207,10 +11859,21 @@ TEST_CASE("bf16 Q4 two-pass encoder scratch is n by k bf16 on forced route") {
   out.eval();
   omarchy::get_command_encoder(stream).synchronize();
   REQUIRE_MESSAGE(evaluation_error(out).empty(), evaluation_error(out));
-  CHECK_EQ(
-      omarchy::trace::counters().last_dispatched_kernel.load(),
-      dense_bf16_nt_kernel());
+  const int64_t forced_kernel =
+      omarchy::trace::counters().last_dispatched_kernel.load();
   unsetenv("MLX_OMARCHY_QMM_BF16W");
+  // The forced route's dense leg is a plain bf16 [N, K]-operand product;
+  // pin it against the same product through public matmul rather than a
+  // kernel constant (the direct/coopmat tables re-pick per part).
+  array deq = dequantize(
+      w_words, scales, biases, group_size, bits, "affine", std::nullopt,
+      std::nullopt, stream);
+  array nt_ref = matmul(x, transpose(deq, {1, 0}, stream), stream);
+  nt_ref.eval();
+  omarchy::get_command_encoder(stream).synchronize();
+  CHECK_EQ(
+      forced_kernel,
+      omarchy::trace::counters().last_dispatched_kernel.load());
 }
 
 TEST_CASE("small-row qmm matches per-row single-row dispatch bit for bit") {
@@ -11270,7 +11933,34 @@ TEST_CASE("small-row qmm matches per-row single-row dispatch bit for bit") {
               row.data(),
               static_cast<size_t>(n) * sizeof(float));
         }
+        // Default dispatch: the short-pass batch-shared GEMV
+        // (MLX_OMARCHY_QMV_SMALL_T, default cap 8 on every part) claims
+        // batch-1 [T, K] calls ahead of the Rows8 route; its per-row
+        // output is bit-identical by construction.
+        array out_def = quantized_matmul(
+            x, parts[0], scales, biases, true, 64, 4, "affine", stream);
+        REQUIRE(evaluation_error(out_def).empty());
+        const int64_t kernel_def =
+            omarchy::trace::counters().last_dispatched_kernel.load();
+        CHECK(
+            kernel_def !=
+            static_cast<int64_t>(
+                omarchy::ComputeKernel::QmmVecQ4WordSubgroupRows8BF16));
+        std::vector<float> got_def =
+            readback_f32(stream, astype(out_def, float32, stream));
+        REQUIRE(got_def.size() == want.size());
+        for (size_t i = 0; i < got_def.size(); ++i) {
+          INFO(
+              "m " << m << " k " << k << " n " << n << " output " << i
+                   << " want " << want[i] << " got " << got_def[i]);
+          CHECK(got_def[i] == want[i]);
+        }
         // Candidate: one [m, K] dispatch through the small-row route.
+        // QMV_SMALL_T=0 keeps the newer short-pass route out so Rows8 is
+        // what actually dispatches; QMM_MMA_ROWS is unset for the same
+        // reason.
+        setenv("MLX_OMARCHY_QMV_SMALL_T", "0", 1);
+        unsetenv("MLX_OMARCHY_QMM_MMA_ROWS");
         setenv("MLX_OMARCHY_QMM_ROWS", "1", 1);
         array out = quantized_matmul(
             x, parts[0], scales, biases, true, 64, 4, "affine", stream);
@@ -11299,6 +11989,7 @@ TEST_CASE("small-row qmm matches per-row single-row dispatch bit for bit") {
         const int64_t kernel_off =
             omarchy::trace::counters().last_dispatched_kernel.load();
         unsetenv("MLX_OMARCHY_QMM_ROWS");
+        unsetenv("MLX_OMARCHY_QMV_SMALL_T");
         CHECK(
             kernel_off !=
             static_cast<int64_t>(

@@ -1,0 +1,224 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Vectorized uvec4 (8 bf16 / 16 B per load) subgroup-reduced bf16 RMSNorm
+// (row_length >= 256, row_length % 16 == 0, 16-byte aligned input/weight/output
+// offsets).
+//
+// 256-thread WG (8 subgroups = 1 row/WG): coalesced 512-byte subgroup bursts,
+// 2-barrier hardware subgroupAdd reduction (vs 8 barriers in scalar
+// fast_norm.comp), and single-pass register caching of packed uvec4 words up to
+// row_length == 8192 (4 explicit uvec4 registers/thread, zero dynamic array
+// indexing). Arithmetic runs in f32 with RNE bf16 stores.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputV {
+  uvec4 values[];
+} input_vec;
+layout(set = 0, binding = 1, std430) readonly buffer WeightV {
+  uvec4 values[];
+} weight_vec;
+layout(set = 0, binding = 2, std430) readonly buffer WeightScalar {
+  uint values[];
+} weight_scalar;
+layout(set = 0, binding = 3, std430) writeonly buffer OutputV {
+  uvec4 values[];
+} output_vec;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+} params;
+
+shared float s_partial[8];
+
+float bf16_lo(uint w) {
+  return uintBitsToFloat(w << 16u);
+}
+
+float bf16_hi(uint w) {
+  return uintBitsToFloat(w & 0xffff0000u);
+}
+
+uint bf16_bits(float v) {
+  uint bits = floatBitsToUint(v);
+  uint rne = (bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u;
+  return isnan(v) ? ((bits >> 16u) | 0x40u) : rne;
+}
+
+uint pack_bf16_pair(float lo, float hi) {
+  return bf16_bits(lo) | (bf16_bits(hi) << 16u);
+}
+
+float sq_uvec4(uvec4 v) {
+  float a0 = bf16_lo(v.x);
+  float a1 = bf16_hi(v.x);
+  float a2 = bf16_lo(v.y);
+  float a3 = bf16_hi(v.y);
+  float a4 = bf16_lo(v.z);
+  float a5 = bf16_hi(v.z);
+  float a6 = bf16_lo(v.w);
+  float a7 = bf16_hi(v.w);
+  return ((a0 * a0 + a1 * a1) + (a2 * a2 + a3 * a3)) +
+      ((a4 * a4 + a5 * a5) + (a6 * a6 + a7 * a7));
+}
+
+float apply_unit_w(float w, bool unit_off) {
+  return unit_off ? uintBitsToFloat(bf16_bits(w + 1.0) << 16u) : w;
+}
+
+uvec4 scale_pack_uvec4(uvec4 x, uvec4 w, float inv_rms, bool unit_off) {
+  return uvec4(
+      pack_bf16_pair(
+          bf16_lo(x.x) * (apply_unit_w(bf16_lo(w.x), unit_off) * inv_rms),
+          bf16_hi(x.x) * (apply_unit_w(bf16_hi(w.x), unit_off) * inv_rms)),
+      pack_bf16_pair(
+          bf16_lo(x.y) * (apply_unit_w(bf16_lo(w.y), unit_off) * inv_rms),
+          bf16_hi(x.y) * (apply_unit_w(bf16_hi(w.y), unit_off) * inv_rms)),
+      pack_bf16_pair(
+          bf16_lo(x.z) * (apply_unit_w(bf16_lo(w.z), unit_off) * inv_rms),
+          bf16_hi(x.z) * (apply_unit_w(bf16_hi(w.z), unit_off) * inv_rms)),
+      pack_bf16_pair(
+          bf16_lo(x.w) * (apply_unit_w(bf16_lo(w.w), unit_off) * inv_rms),
+          bf16_hi(x.w) * (apply_unit_w(bf16_hi(w.w), unit_off) * inv_rms)));
+}
+
+uvec4 scale_pack_scalar_uvec4(uvec4 x, float s) {
+  return uvec4(
+      pack_bf16_pair(bf16_lo(x.x) * s, bf16_hi(x.x) * s),
+      pack_bf16_pair(bf16_lo(x.y) * s, bf16_hi(x.y) * s),
+      pack_bf16_pair(bf16_lo(x.z) * s, bf16_hi(x.z) * s),
+      pack_bf16_pair(bf16_lo(x.w) * s, bf16_hi(x.w) * s));
+}
+
+void write_slot(
+    uint out_base,
+    uint w_vec_base,
+    uint idx,
+    uvec4 xv,
+    bool scalar_w,
+    bool unit_off,
+    float inv_rms,
+    float s_scale) {
+  output_vec.values[out_base + idx] = scalar_w
+      ? scale_pack_scalar_uvec4(xv, s_scale)
+      : scale_pack_uvec4(xv, weight_vec.values[w_vec_base + idx], inv_rms, unit_off);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint lane = tid & 31u;
+  uint sg = tid >> 5u;
+  uint row_length = params.reduce_size;
+  uint vecs_per_row = row_length >> 3u;
+  float eps = params.alpha;
+  bool scalar_w = (params.lhs_size == 1u);
+  bool unit_off = ((params.flags & 16u) != 0u);
+  float w_scalar = 0.0;
+  if (scalar_w) {
+    uint sw = weight_scalar.values[params.rhs_offset >> 1u];
+    w_scalar = ((params.rhs_offset & 1u) == 0u) ? bf16_lo(sw) : bf16_hi(sw);
+    w_scalar = apply_unit_w(w_scalar, unit_off);
+  }
+  uint w_vec_base = params.rhs_offset >> 3u;
+
+  for (uint row = gl_WorkGroupID.x; row < params.output_size;
+       row += gl_NumWorkGroups.x) {
+    uint in_base = (params.lhs_offset >> 3u) + row * vecs_per_row;
+    uint out_base = (params.output_offset >> 3u) + row * vecs_per_row;
+
+    precise float local_sq = 0.0;
+    if (vecs_per_row <= 1024u) {
+      uvec4 rx0 = uvec4(0u);
+      uvec4 rx1 = uvec4(0u);
+      uvec4 rx2 = uvec4(0u);
+      uvec4 rx3 = uvec4(0u);
+      if (tid < vecs_per_row) {
+        rx0 = input_vec.values[in_base + tid];
+        local_sq += sq_uvec4(rx0);
+      }
+      if (tid + 256u < vecs_per_row) {
+        rx1 = input_vec.values[in_base + tid + 256u];
+        local_sq += sq_uvec4(rx1);
+      }
+      if (tid + 512u < vecs_per_row) {
+        rx2 = input_vec.values[in_base + tid + 512u];
+        local_sq += sq_uvec4(rx2);
+      }
+      if (tid + 768u < vecs_per_row) {
+        rx3 = input_vec.values[in_base + tid + 768u];
+        local_sq += sq_uvec4(rx3);
+      }
+      float sub_sum = subgroupAdd(local_sq);
+      if (lane == 0u) {
+        s_partial[sg] = sub_sum;
+      }
+      barrier();
+      if (sg == 0u) {
+        float v = (lane < 8u) ? s_partial[lane] : 0.0;
+        float tot = subgroupAdd(v);
+        if (lane == 0u) {
+          s_partial[0] = tot;
+        }
+      }
+      barrier();
+      float inv_rms = inversesqrt(s_partial[0] / float(row_length) + eps);
+      float s_scale = inv_rms * w_scalar;
+      if (tid < vecs_per_row) {
+        write_slot(out_base, w_vec_base, tid, rx0, scalar_w, unit_off, inv_rms, s_scale);
+      }
+      if (tid + 256u < vecs_per_row) {
+        write_slot(out_base, w_vec_base, tid + 256u, rx1, scalar_w, unit_off, inv_rms, s_scale);
+      }
+      if (tid + 512u < vecs_per_row) {
+        write_slot(out_base, w_vec_base, tid + 512u, rx2, scalar_w, unit_off, inv_rms, s_scale);
+      }
+      if (tid + 768u < vecs_per_row) {
+        write_slot(out_base, w_vec_base, tid + 768u, rx3, scalar_w, unit_off, inv_rms, s_scale);
+      }
+    } else {
+      for (uint idx = tid; idx < vecs_per_row; idx += 256u) {
+        local_sq += sq_uvec4(input_vec.values[in_base + idx]);
+      }
+      float sub_sum = subgroupAdd(local_sq);
+      if (lane == 0u) {
+        s_partial[sg] = sub_sum;
+      }
+      barrier();
+      if (sg == 0u) {
+        float v = (lane < 8u) ? s_partial[lane] : 0.0;
+        float tot = subgroupAdd(v);
+        if (lane == 0u) {
+          s_partial[0] = tot;
+        }
+      }
+      barrier();
+      float inv_rms = inversesqrt(s_partial[0] / float(row_length) + eps);
+      float s_scale = inv_rms * w_scalar;
+      for (uint idx = tid; idx < vecs_per_row; idx += 256u) {
+        write_slot(out_base, w_vec_base, idx, input_vec.values[in_base + idx], scalar_w, unit_off, inv_rms, s_scale);
+      }
+    }
+    barrier();
+  }
+}

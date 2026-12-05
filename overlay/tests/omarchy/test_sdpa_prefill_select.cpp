@@ -42,15 +42,19 @@ int main() {
       sdpa_causal_flash_tail_default("0", "Apple M2 Max (G14C B1)", 511u)) {
     return 5;
   }
-  // Unset defaults the tail twins on for the measured parts: G13C and
-  // G14C only for ragged k_len <= 1024 (BEY-06: +4.2% ctx 512 on G14C
-  // but -2.8% at 2048 / -3.0% on G13C), G16S at any k_len. Every other
-  // part keeps the aligned-only gate.
+  // Unset defaults the tail twins on for the measured parts: G14C only
+  // for ragged k_len <= 1024 (BEY-06: +4.2% ctx 512 on G14C but -2.8% at
+  // 2048), G13C and G16S at any k_len. The BEY-06 -3.0% G13C ctx-2048
+  // bound is superseded by the 2026-12-05 G13C re-measurement (Qwen3-4B
+  // -4bit interleaved ABBA: wash at k_len ~1039, +7.5% at ~1974, +15.5%
+  // at ~4040, digests identical). Every other part keeps the
+  // aligned-only gate.
   if (!sdpa_causal_flash_tail_default(nullptr, "Apple M1 Max (G13C C0)", 511u) ||
       !sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 511u) ||
       !sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 1024u) ||
       !sdpa_causal_flash_tail_default(nullptr, "Apple M1 Max (G13C C0)", 1024u) ||
-      sdpa_causal_flash_tail_default(nullptr, "Apple M1 Max (G13C C0)", 2047u) ||
+      !sdpa_causal_flash_tail_default(nullptr, "Apple M1 Max (G13C C0)", 2047u) ||
+      !sdpa_causal_flash_tail_default(nullptr, "Apple M1 Max (G13C C0)", 4095u) ||
       sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 2047u) ||
       sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 4095u) ||
       sdpa_causal_flash_tail_default(nullptr, "Apple M1 (G13G B1)", 511u) ||

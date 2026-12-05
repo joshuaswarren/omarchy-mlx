@@ -195,6 +195,28 @@ void main() {
   acc += subgroupShuffleXor(acc, 2u);
   acc += subgroupShuffleXor(acc, 1u);
 
+  if ((params.flags & 8u) != 0u) {
+    float up_acc = subgroupShuffleXor(acc, kLanesPerRow);
+    if (lane_r == 0u && (row_in_sg & 1u) == 0u && (col + 1u) < n) {
+      float tg = acc;
+      float tu = up_acc;
+      if ((params.flags & 4u) != 0u) {
+        uint gs_idx = params.aux_size + ((params.flags & 2u) != 0u ? rhs : 0u);
+        float gs_factor = uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0;
+        tg *= gs_factor;
+        tu *= gs_factor;
+      }
+      float g = uintBitsToFloat(uint(bf16_store(tg)) << 16u);
+      float u = uintBitsToFloat(uint(bf16_store(tu)) << 16u);
+      float g_cap = tanh(g / params.alpha) * params.alpha;
+      float u_cap = tanh(u / params.beta) * params.beta;
+      float sig = 1.0 / (1.0 + exp(-g));
+      output_data.values[params.output_offset + batch * (n >> 1u) + (col >> 1u)] =
+          bf16_store(g_cap * sig * u_cap);
+    }
+    return;
+  }
+
   if (lane_r == 0u && col < n) {
     if ((params.flags & 4u) != 0u) {
       uint gs_idx = params.aux_size + ((params.flags & 2u) != 0u ? rhs : 0u);

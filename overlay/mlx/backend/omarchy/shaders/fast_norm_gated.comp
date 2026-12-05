@@ -129,8 +129,9 @@ void store_normed(uint row, uint row_length, uint index, float value,
     uint gate_index = params.aux_offset + row * row_length + index;
     float gate = WIDEN(gate_data.values[gate_index]);
     float sigmoid_value = 1.0 / (1.0 + exp(-gate));
-    precise float silu = gate * sigmoid_value;
-    precise float prod = silu * normed;
+    precise float act =
+        ((params.flags & 1u) != 0u) ? sigmoid_value : (gate * sigmoid_value);
+    precise float prod = act * normed;
     out_value = prod;
   } else {
     out_value = normed * scale;
@@ -285,8 +286,10 @@ void main() {
         float sigmoid_value = 1.0 / (1.0 + exp(-gate));
         // precise: keep the composed chain's association (gate * sigmoid) * normed;
         // without it the compiler reassociated the product (7e-6 of outputs off).
-        precise float silu = gate * sigmoid_value;
-        precise float prod = silu * normed;
+        // flags bit 0 selects pure sigmoid gating (Qwen4 RMSNormGated).
+        precise float act = ((params.flags & 1u) != 0u) ? sigmoid_value
+                                                        : (gate * sigmoid_value);
+        precise float prod = act * normed;
         out_value = prod;
       } else {
         out_value = normed * scale;

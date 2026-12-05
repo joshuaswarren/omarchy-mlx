@@ -600,4 +600,27 @@ bool dispatch_norm_norm_pair(std::array<array, 2>& nodes, const Stream& stream);
 std::optional<array> peek_unit_weight(const array& weight);
 bool commit_unit_weight(const array& weight);
 bool replay_unit_weight(const array& weight, const Stream& stream);
+
+// Fused FP GatherQMM (nvfp4/mxfp4/mxfp8, m == 1) + InklingSwigluInterleaved
+// epilogue fold: dispatches the direct FP gather matvec with flags bit 3 set
+// to apply 0-ULP SoftcappedSwiGLU directly to interleaved (gate, up) pairs in
+// registers, writing `swiglu_out` (width H = N/2) and eliminating both the
+// intermediate `gate_up` buffer and the separate InklingSwigluInterleaved
+// dispatch. Returns false having allocated nothing if any precondition fails.
+bool dispatch_gather_qmm_fp_swiglu(
+    const Primitive& gather_prim,
+    const std::vector<array>& inputs,
+    Dtype gather_dtype,
+    array& swiglu_out,
+    float gate_cap,
+    float up_cap,
+    const Stream& stream);
+bool dispatch_norm_gated_bf16(
+    const array& x,
+    const array& w,
+    const array& gate,
+    array& out,
+    float eps,
+    bool sigmoid_only,
+    const Stream& stream);
 } // namespace mlx::core::omarchy

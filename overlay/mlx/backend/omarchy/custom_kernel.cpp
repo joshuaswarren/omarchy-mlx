@@ -245,6 +245,7 @@ std::string glsl_type(const std::string& msl_type) {
 
 void translate_as_type(std::string& code, const std::vector<Parameter>& parameters);
 void translate_c_style_casts(std::string& code);
+void translate_static_casts(std::string& code);
 void map_numeric_limits(std::string& code);
 void translate_pointer_advance(std::string& body, const std::vector<Parameter>& parameters);
 
@@ -361,6 +362,12 @@ void translate_types(std::string& code, const std::vector<Parameter>& parameters
       // blanket \bsize_t\b refusal blocked whole kernels that only
       // used size_t for scalar index arithmetic.
       {"size_t", "uint"},
+      // MSL long/ulong hold small indices and pointer offsets in these
+      // kernels (DFlash2 selector's `long(pred) * R`). Signed long maps
+      // to int so negative arithmetic like `delta / long(2)` keeps its
+      // sign; ulong keeps the size_t-style uint mapping.
+      {"long", "int"},
+      {"ulong", "uint"},
       {"half", "float16_t"},
   };
   for (const auto& [from, to] : replacements) {
@@ -385,10 +392,7 @@ void translate_types(std::string& code, const std::vector<Parameter>& parameters
        }) {
     replace_all(code, from, to);
   }
-  code = std::regex_replace(
-      code,
-      std::regex(R"(static_cast\s*<\s*([A-Za-z_][A-Za-z0-9_]*)\s*>\s*\(([^()]*)\))"),
-      "$1($2)");
+  translate_static_casts(code);
   translate_as_type(code, parameters);
 }
 
@@ -589,6 +593,49 @@ void translate_c_style_casts(std::string& code) {
       break;
     }
   }
+}
+
+// Rewrite `static_cast<T>(expr)` into the functional `T(expr)` form GLSL
+// accepts. A regex `[^()]*` argument only matches flat casts; kernels nest
+// calls inside the argument (`static_cast<T>(float(a) + float(b))` in the
+// oMLX DFlash2 dynamic-conv kernel), so the argument is matched by a
+// balanced-paren scan instead. The type name is a plain identifier — a
+// templated `static_cast<vec<T,4>>` is not a cast this subset supports and
+// stays untouched to fail downstream checks.
+void translate_static_casts(std::string& code) {
+  static const std::regex marker(
+      R"(static_cast\s*<\s*([A-Za-z_][A-Za-z0-9_]*)\s*>\s*\()");
+  std::string rewritten;
+  rewritten.reserve(code.size());
+  size_t cursor = 0;
+  while (true) {
+    std::smatch match;
+    const auto begin = code.cbegin() + static_cast<long>(cursor);
+    if (!std::regex_search(begin, code.cend(), match, marker)) {
+      break;
+    }
+    const size_t open =
+        cursor + static_cast<size_t>(match.position() + match.length() - 1);
+    int depth = 0;
+    size_t close = open;
+    for (; close < code.size(); ++close) {
+      if (code[close] == '(') {
+        ++depth;
+      } else if (code[close] == ')' && --depth == 0) {
+        break;
+      }
+    }
+    if (close == code.size()) {
+      throw std::runtime_error("unbalanced parens in static_cast");
+    }
+    rewritten += code.substr(
+        cursor, cursor + static_cast<size_t>(match.position()) - cursor);
+    rewritten += match[1].str() + "(" +
+        code.substr(open + 1, close - open - 1) + ")";
+    cursor = close + 1;
+  }
+  rewritten += code.substr(cursor);
+  code = std::move(rewritten);
 }
 
 // Rewrite local device-pointer aliases into (buffer, offset) indexing.
@@ -2443,6 +2490,8 @@ void translate_header(std::string& header) {
   replace_all(header, "simd_sum", "subgroupAdd");
   replace_all(header, "simd_max", "subgroupMax");
   replace_all(header, "simd_min", "subgroupMin");
+  replace_all(header, "simd_prefix_inclusive_sum", "subgroupInclusiveAdd");
+  replace_all(header, "simd_prefix_exclusive_sum", "subgroupExclusiveAdd");
   // metal::precise::rsqrt survives the metal:: strip above as rsqrt; GLSL
   // names it inversesqrt (same mapping the body rewrites apply).
   replace_word(header, "rsqrt", "inversesqrt");
@@ -3211,6 +3260,8 @@ Translation translate_msl(
   replace_all(body, "threadgroup_barrier(mem_flags::mem_threadgroup)", "barrier()" );
   replace_all(body, "threadgroup_barrier(mem_flags::mem_device)", "barrier()");
   replace_all(body, "simd_sum", "subgroupAdd");
+  replace_all(body, "simd_prefix_inclusive_sum", "subgroupInclusiveAdd");
+  replace_all(body, "simd_prefix_exclusive_sum", "subgroupExclusiveAdd");
   replace_all(body, "simd_max", "subgroupMax");
   // MSL metal::precise::rsqrt survives the metal:: strip as rsqrt; GLSL
   // names it inversesqrt. (Qwen3.5 GDN norm-gate, OmlxLinux M2 repro.)
@@ -3488,8 +3539,10 @@ Translation translate_msl(
   }
 
   std::string shared_declarations;
+  // The extent capture spans every bracket group so multi-dimensional
+  // shared arrays hoist whole (oMLX block-select's `float tg_val[2][8]`).
   const std::regex shared_pattern(
-      R"(threadgroup\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*([^\[\];]+)\s*\]\s*;)");
+      R"(threadgroup\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*((?:\[\s*[^\[\];]+\s*\])+)\s*;)");
   std::smatch shared_match;
   // Extent identifiers must be visible at file scope: the shared arrays
   // hoist above main(), so `shared float outputs[BN * BD];` would leave BN
@@ -3528,7 +3581,19 @@ Translation translate_msl(
   }
   while (std::regex_search(body, shared_match, shared_pattern)) {
     shared_declarations += "shared " + glsl_type(shared_match[1].str()) + " " +
-        shared_match[2].str() + "[" + shared_match[3].str() + "];\n";
+        shared_match[2].str() + shared_match[3].str() + ";\n";
+    body.replace(
+        shared_match.position(), shared_match.length(), "");
+  }
+
+  // Scalar `threadgroup T name;` (the DFlash2 selector's `threadgroup int
+  // pred_tg;` predecessor slot) hoists to a file-scope `shared` exactly like
+  // the arrays; GLSL shared scalars need no extent.
+  const std::regex shared_scalar_pattern(
+      R"(threadgroup\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;)");
+  while (std::regex_search(body, shared_match, shared_scalar_pattern)) {
+    shared_declarations += "shared " + glsl_type(shared_match[1].str()) + " " +
+        shared_match[2].str() + ";\n";
     body.replace(
         shared_match.position(), shared_match.length(), "");
   }
@@ -3848,6 +3913,16 @@ Translation translate_msl(
       body.find("memory_order") != std::string::npos ||
       body.find("atomic_fetch") != std::string::npos ||
       body.find("[[") != std::string::npos) {
+    if (std::getenv("MLX_OMARCHY_TRANSLATE_DEBUG")) {
+      for (const char* tok : {"threadgroup", "memory_order", "atomic_fetch", "[["}) {
+        auto pos = body.find(tok);
+        if (pos != std::string::npos) {
+          fprintf(stderr, "[translate-debug] residual `%s` at %zu: %.160s\n",
+                  tok, pos, body.c_str() + (pos > 60 ? pos - 60 : 0));
+        }
+      }
+      fprintf(stderr, "[translate-debug] full body:\n%s\n", body.c_str());
+    }
     throw std::runtime_error("unsupported MSL syntax remains after translation");
   }
 

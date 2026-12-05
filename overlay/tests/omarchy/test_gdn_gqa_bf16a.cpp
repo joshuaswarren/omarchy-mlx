@@ -770,7 +770,7 @@ TEST_CASE("gdn raw decode f32 A_log: coalesced Sg32 kernel default, off-switch a
   CHECK_FALSE(omarchy::gdn_decode_coalesced_default("Apple M2 Max (G14C B1)", 16, 16));
   CHECK(omarchy::gdn_decode_coalesced_default("Apple M1 Max (G13C C0)", 16, 32));
   CHECK_FALSE(omarchy::gdn_decode_coalesced_default("Apple M1 Max (G13C C0)", 16, 16));
-  CHECK_FALSE(omarchy::gdn_decode_coalesced_default("Apple M4 Pro (G16S B1)", 16, 32));
+  CHECK(omarchy::gdn_decode_coalesced_default("Apple M4 Pro (G16S B1)", 16, 32));
   CHECK_FALSE(omarchy::gdn_decode_coalesced_default("Apple M6 (G18G B1)", 16, 32));
   CHECK_FALSE(omarchy::gdn_decode_coalesced_default("llvmpipe (LLVM 15.0.6, 256 bits)", 16, 32));
   if (!compute_available()) return;
@@ -779,12 +779,13 @@ TEST_CASE("gdn raw decode f32 A_log: coalesced Sg32 kernel default, off-switch a
   const auto& caps = omarchy::device(0).capabilities();
   constexpr VkSubgroupFeatureFlags kGdnSgFeatures =
       VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
-  const bool sg32_ok = caps.subgroup_size == 32u &&
+  const bool sg32_ok = (caps.subgroup_size == 32u ||
+                        caps.subgroup_size_32_admitted_max_wg >= 128u) &&
       (caps.subgroup_operations & kGdnSgFeatures) == kGdnSgFeatures &&
-      caps.max_compute_work_group_invocations >= 1024u &&
-      caps.max_compute_work_group_size[0] >= 1024u;
+      caps.max_compute_work_group_invocations >= 128u &&
+      caps.max_compute_work_group_size[0] >= 128u;
   if (!sg32_ok) {
-    std::cout << "Skipping Sg32 execution checks: device lacks subgroup_size=32 or 1024 invocations\n";
+    std::cout << "Skipping Sg32 execution checks: device lacks subgroup_size=32 or 128 invocations\n";
     return;
   }
   using K = omarchy::ComputeKernel;

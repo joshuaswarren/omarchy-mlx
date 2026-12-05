@@ -952,10 +952,14 @@ struct GdnInProjBaFold {
 };
 
 // Fused MoE weighted expert combination:
-//   out = Reduce(Sum, Multiply(experts, Broadcast([ExpandDims|Reshape](scores))), axis=-2)
-//   [optional: + addend]
-// Replaces 2-3 dispatches (Multiply + ReduceSum [+ Add]) with one uvec4
-// MoeWeightedSumBF16 dispatch (0-ULP bit-exact).
+// Fused MoE weighted sum (bf16 experts x bf16 or f32 scores -> bf16):
+//   bf16 scores:
+//     out = Reduce(Sum, Multiply(experts, Broadcast([ExpandDims|Reshape](scores))), axis=-2)
+//     [optional: -> Squeeze] [optional: + addend]
+//   f32 scores:
+//     out = AsType(bf16, Reduce(Sum, Multiply(AsType(f32, experts), Broadcast([ExpandDims|Reshape](scores_f32))), axis=-2))
+//     [optional: -> Squeeze] [optional: + addend]
+// Replaces 2-5 dispatches with one uvec4 MoeWeightedSumBF16 dispatch (0-ULP bit-exact).
 struct MoeWeightedSumFold {
   struct ReplayStep {
     array node;
@@ -970,6 +974,7 @@ struct MoeWeightedSumFold {
   uint32_t n_rows{0};
   uint32_t k_experts{0};
   uint32_t d_dim{0};
+  bool scores_f32{false};
   std::vector<ReplayStep> replay;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
@@ -993,6 +998,7 @@ struct MoeRouterFold {
   uint32_t num_experts{0};
   uint32_t top_k{0};
   bool renorm{false};
+  bool f32_topk_softmax{false};
   // Pre-fire skipped nodes (Softmax, ArgPartition) replayed if dispatch fails.
   std::vector<ReplayStep> pre_replay;
   // Post-fire skipped nodes (GatherAxis [, Reduce, Broadcast, Divide]).
@@ -1031,6 +1037,140 @@ struct UnitWeightFold {
   std::vector<array> inputs;
   enum class State : uint8_t { pending, done, replayed } state{State::pending};
 };
+
+// Fused MoE GatherQMM(gate) + GatherQMM(up) + SwiGLU:
+//   gate = GatherQMM(x, gate_w, gate_s, gate_b, lhs, rhs, bits=4, gs=64, T)
+//   up   = GatherQMM(x, up_w,   up_s,   up_b,   lhs, rhs, bits=4, gs=64, T)
+//   out  = silu(gate) * up
+// Fires at the outer Multiply node (out), skipping gate, up, Sigmoid, inner
+// Multiply (and private const-zero lhs Arange nodes when lhs == 0).
+struct GatherQmmSwigluFold {
+  struct ReplayStep {
+    array node;
+    std::shared_ptr<Primitive> prim;
+    std::vector<array> inputs;
+  };
+  array out;
+  array x;
+  array gate_w;
+  array gate_s;
+  array gate_b;
+  array up_w;
+  array up_s;
+  array up_b;
+  std::optional<array> lhs;
+  array rhs;
+  uint32_t index_count{0};
+  uint32_t n_dim{0};
+  uint32_t k_dim{0};
+  bool lhs_const_zero{false};
+  std::vector<ReplayStep> replay;
+  enum class State : uint8_t { pending, done, failed } state{State::pending};
+};
+
+// Fused bf16-weight -> f32-logits router linear projection:
+//   x_f32 = [Flatten/Reshape](AsType(f32, x_bf16))
+//   w_f32 = AsType(f32, Transpose(w_bf16, {1, 0}))
+//   out   = [Unflatten/Reshape](Matmul(x_f32, w_f32))
+// Replaces CopyGeneralBF16 (weight transpose) + 2x CastBF16F32 + Matmul with
+// a single uvec4 Qwen4RouterScoresF32 (flags=1) dispatch reading bf16 x and
+// row-major bf16 w directly.
+struct Bf16RouterMatmulFold {
+  struct ReplayStep {
+    array node;
+    std::shared_ptr<Primitive> prim;
+    std::vector<array> inputs;
+  };
+  array out;
+  array x;
+  array w;
+  std::uintptr_t x_parent_id{0};
+  std::uintptr_t w_parent_id{0};
+  uint32_t m_rows{0};
+  uint32_t e_experts{0};
+  uint32_t k_dim{0};
+  std::vector<ReplayStep> replay;
+  enum class State : uint8_t { pending, done, failed } state{State::pending};
+};
+
+// Fused FP GatherQMM (nvfp4/mxfp4/mxfp8, m == 1) + InklingSwigluInterleaved:
+// skips the private GatherQMM node and dispatches the direct FP gather matvec
+// with flags bit 3 set to apply 0-ULP SoftcappedSwiGLU directly in registers.
+struct GatherFpSwigluFold {
+  array gather_node;
+  std::shared_ptr<Primitive> gather_prim;
+  std::vector<array> gather_inputs;
+  array swiglu_node;
+  float gate_cap{0.0f};
+  float up_cap{0.0f};
+  enum class State : uint8_t { pending, done, failed } state{State::pending};
+};
+
+// Fused MoE down-projection GatherQMM(Q4, gs=64, m==1, bf16) + weighted expert sum:
+//   Form A (f32 scores, e.g. Qwen4):
+//     g = GatherQMM(x, w, s, b, lhs, rhs, Affine, bits=4, gs=64, T) -> [Squeeze]
+//     out = AsType(bf16, [Squeeze](Reduce(Sum, Multiply(AsType(f32, g),
+//           Broadcast([ExpandDims|Reshape](scores_f32))), axis=-2)))
+//   Form B (bf16 scores, e.g. Qwen3.5/3.6/DeepSeek/GLM):
+//     g = GatherQMM(x, w, s, b, lhs, rhs, Affine, bits=4, gs=64, T) -> [Squeeze]
+//     out = [Squeeze](Reduce(Sum, Multiply(g,
+//           Broadcast([ExpandDims|Reshape](scores_bf16))), axis=-2))
+// Replaces GatherQMM + [Cast] + Multiply + ReduceSum + [Cast] (plus optional
+// private identity/zero Arange lhs chain) with one GatherQmmQ4W2R4S8BF16
+// dispatch (params.flags & 1u), eliminating the [M, top_k, N] DRAM round-trip
+// with 0-ULP bit-exact parity.
+struct GatherQmmWsumFold {
+  struct ReplayStep {
+    array node;
+    std::shared_ptr<Primitive> prim;
+    std::vector<array> inputs;
+  };
+  array out;
+  array x;
+  array w;
+  array s;
+  array b;
+  std::optional<array> lhs;
+  array rhs;
+  array scores;
+  std::uintptr_t gather_id{0};
+  std::uintptr_t scores_parent_id{0};
+  uint32_t m_tokens{0};
+  uint32_t top_k{0};
+  uint32_t n_dim{0};
+  uint32_t k_dim{0};
+  bool w_is_f32{false};
+  bool prod_round_bf16{false};
+  bool lhs_ident{false};
+  bool lhs_zero{false};
+  std::vector<ReplayStep> replay;
+  enum class State : uint8_t { pending, done, failed } state{State::pending};
+};
+// Fused eager RMSNorm + sigmoid/silu gate (bf16 -> f32 -> bf16):
+//   normed = fast::RMSNorm(x, w, eps)                     (bf16)
+//   out = AsType(bf16, Multiply(AsType(f32, normed), act(AsType(f32, gate))))
+// where act(g) is Sigmoid(g) (sigmoid_only=true, Qwen4) or g * Sigmoid(g)
+// (sigmoid_only=false, SiLU). Replaces 6-7 dispatches with one
+// FastNormGatedOnly(Apple)BF16 dispatch (0-ULP bit-exact).
+struct NormGatedFold {
+  struct ReplayStep {
+    array node;
+    std::shared_ptr<Primitive> prim;
+    std::vector<array> inputs;
+    size_t expected_uses{1};
+  };
+  array out;
+  array x;
+  array w;
+  array gate;
+  std::uintptr_t norm_id{0};
+  std::uintptr_t cast_gate_id{0};
+  float eps{1e-6f};
+  bool sigmoid_only{true};
+  std::vector<ReplayStep> replay;
+  enum class State : uint8_t { pending, done, failed } state{State::pending};
+};
+
 
 struct EagerFusionState {
   std::unordered_map<std::uintptr_t, EagerRole> roles;
@@ -1082,6 +1222,47 @@ struct EagerFusionState {
   std::vector<GegluFold> geglu_folds;
   TapeIndex<size_t> unit_weight_skip_roles;
   std::vector<UnitWeightFold> unit_weight_folds;
+  TapeIndex<size_t> gather_swiglu_skip_roles;
+  TapeIndex<size_t> gather_swiglu_roles;
+  std::vector<GatherQmmSwigluFold> gather_swiglu_folds;
+  static constexpr uint32_t kRouterBf16wFireBit = 1u << 31u;
+  static constexpr uint32_t kRouterBf16wIdxMask = (1u << 31u) - 1u;
+  TapeIndex<uint32_t> router_bf16w_roles;
+  std::vector<Bf16RouterMatmulFold> router_bf16w_folds;
+  TapeIndex<size_t> gather_fp_swiglu_skip_roles;
+  TapeIndex<size_t> gather_fp_swiglu_roles;
+  std::vector<GatherFpSwigluFold> gather_fp_swiglu_folds;
+  static constexpr uint32_t kGroupedRmsFireBit = 1u << 31u;
+  static constexpr uint32_t kGroupedRmsIdxMask = (1u << 31u) - 1u;
+  struct GroupedRmsNormFold {
+    struct ReplayStep {
+      array node;
+      std::shared_ptr<Primitive> prim;
+      std::vector<array> inputs;
+    };
+    array out;
+    array x;
+    array w_one;
+    array w;
+    std::uintptr_t x_parent_id{0};
+    std::uintptr_t w_one_parent_id{0};
+    std::uintptr_t w_parent_id{0};
+    uint32_t num_groups{0};
+    uint32_t group_dim{0};
+    uint32_t total_rows{0};
+    float eps{1e-6f};
+    std::vector<ReplayStep> replay;
+    enum class State : uint8_t { pending, done, failed } state{State::pending};
+  };
+  TapeIndex<uint32_t> grouped_rms_roles;
+  std::vector<GroupedRmsNormFold> grouped_rms_folds;
+  TapeIndex<size_t> norm_gated_skip_roles;
+  TapeIndex<size_t> norm_gated_roles;
+  std::vector<NormGatedFold> norm_gated_folds;
+  static constexpr uint32_t kGatherWsumFireBit = 1u << 31u;
+  static constexpr uint32_t kGatherWsumIdxMask = (1u << 31u) - 1u;
+  TapeIndex<uint32_t> gather_wsum_roles;
+  std::vector<GatherQmmWsumFold> gather_wsum_folds;
 
   void prepare(std::size_t tape_size) {
     gemv_roles.prepare(tape_size);
@@ -1106,6 +1287,15 @@ struct EagerFusionState {
     geglu_skip_roles.prepare(tape_size);
     geglu_roles.prepare(tape_size);
     unit_weight_skip_roles.prepare(tape_size);
+    gather_swiglu_skip_roles.prepare(tape_size);
+    gather_swiglu_roles.prepare(tape_size);
+    router_bf16w_roles.prepare(tape_size);
+    gather_fp_swiglu_skip_roles.prepare(tape_size);
+    gather_fp_swiglu_roles.prepare(tape_size);
+    grouped_rms_roles.prepare(tape_size);
+    norm_gated_skip_roles.prepare(tape_size);
+    norm_gated_roles.prepare(tape_size);
+    gather_wsum_roles.prepare(tape_size);
     norm_norm_roles.prepare(tape_size);
   }
 
@@ -1128,6 +1318,12 @@ struct EagerFusionState {
     moe_router_folds.clear();
     geglu_folds.clear();
     unit_weight_folds.clear();
+    gather_swiglu_folds.clear();
+    router_bf16w_folds.clear();
+    gather_fp_swiglu_folds.clear();
+    grouped_rms_folds.clear();
+    norm_gated_folds.clear();
+    gather_wsum_folds.clear();
     sdpa_transpose_folds.clear();
     sdpa_transpose_plans.clear();
     sdpa_transpose_skip_roles.clear();
@@ -1692,6 +1888,14 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_QMM_GEGLU_FUSION"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GEGLU_FUSION"));
   mix_env(omarchy::env_str("MLX_OMARCHY_RMSNORM_UNIT_WEIGHT"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_SWIGLU"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_ROUTER_BF16W_FUSE"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_FP_SWIGLU"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_GROUPED_RMSNORM_FUSE"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_NORM_GATED_FUSE"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_Q4_WSUM"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_WORD"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_SWIGLU_PAIR_EXTRACT"));
 }
 
 constexpr uint32_t kExternalSlotBit = 0x80000000u;
@@ -1731,23 +1935,44 @@ FoldPlanKey compute_fold_plan_key_impl(
     h.mix(static_cast<uint64_t>(node.ndim()));
     h.mix(static_cast<uint64_t>(node.siblings().size()));
 
-    // KV-cache slice views (4D Slice over a 4D SliceUpdate) grow axis 2 by +1
-    // each decode token. Mask axis 2 to (len > 0) here and encode the exact
-    // SDPA online-rope k_len regime on the consuming SDPA node below.
-    bool mask_kv_seq_axis = false;
-    if (ti != nullptr && *ti == typeid(Slice) && node.ndim() == 4 &&
+    // KV-cache slice views (4D Slice over a 4D SliceUpdate, or a 3D Squeeze
+    // dropping a unit head axis from such a 4D Slice, as in QSAIndexer) grow
+    // their sequence axis by +1 each decode token. Mask that axis to (len > 0)
+    // here and encode the exact SDPA online-rope k_len regime on the consuming
+    // SDPA node below.
+    auto is_kv_slice_4d = [&](const array& cand) -> bool {
+      if (!is_op(&cand, typeid(Slice)) || cand.ndim() != 4 ||
+          cand.inputs().empty()) {
+        return false;
+      }
+      const uint32_t* src_pos = id_map.find(cand.inputs()[0].id());
+      return src_pos != nullptr && (*src_pos & kExternalSlotBit) == 0 &&
+          is_op(&tape[*src_pos], typeid(SliceUpdate)) &&
+          tape[*src_pos].ndim() == 4;
+    };
+    int masked_kv_axis = -1;
+    if (ti != nullptr && is_kv_slice_4d(node)) {
+      masked_kv_axis = 2;
+    } else if (
+        ti != nullptr && *ti == typeid(Squeeze) && node.ndim() == 3 &&
         !node.inputs().empty()) {
       const uint32_t* src_pos = id_map.find(node.inputs()[0].id());
-      if (src_pos != nullptr && (*src_pos & kExternalSlotBit) == 0 &&
-          is_op(&tape[*src_pos], typeid(SliceUpdate)) &&
-          tape[*src_pos].ndim() == 4) {
-        mask_kv_seq_axis = true;
+      if (src_pos != nullptr && (*src_pos & kExternalSlotBit) == 0) {
+        const array& src = tape[*src_pos];
+        if (is_kv_slice_4d(src) && src.shape(1) == 1 &&
+            node.shape(0) == src.shape(0) && node.shape(1) == src.shape(2) &&
+            node.shape(2) == src.shape(3)) {
+          masked_kv_axis = 1;
+        }
       }
     }
-    h.mix(mask_kv_seq_axis ? 0x511ce001ull : 0x511ce000ull);
+    h.mix(
+        masked_kv_axis == 2
+            ? 0x511ce001ull
+            : (masked_kv_axis == 1 ? 0x511ce002ull : 0x511ce000ull));
     for (int ax = 0; ax < node.ndim(); ++ax) {
-      if (mask_kv_seq_axis && ax == 2) {
-        h.mix(node.shape(2) > 0 ? 1ull : 0ull);
+      if (ax == masked_kv_axis) {
+        h.mix(node.shape(ax) > 0 ? 1ull : 0ull);
       } else {
         h.mix(static_cast<uint64_t>(node.shape(ax)));
       }
@@ -1789,6 +2014,27 @@ FoldPlanKey compute_fold_plan_key_impl(
       h.mix(static_cast<uint64_t>(bits));
       h.mix(static_cast<uint64_t>(static_cast<int>(mode)));
       h.mix(transpose ? 1ull : 0ull);
+    } else if (*ti == typeid(GatherQMM)) {
+      auto [group_size, bits, mode, transpose, left_sorted, right_sorted] =
+          static_cast<const GatherQMM&>(p).state();
+      h.mix(static_cast<uint64_t>(group_size));
+      h.mix(static_cast<uint64_t>(bits));
+      h.mix(static_cast<uint64_t>(static_cast<int>(mode)));
+      h.mix((transpose ? 1ull : 0ull) | (left_sorted ? 2ull : 0ull) |
+            (right_sorted ? 4ull : 0ull));
+    } else if (*ti == typeid(Arange)) {
+      auto [start, stop, step] = static_cast<const Arange&>(p).state();
+      uint64_t b0 = 0, b1 = 0, b2 = 0;
+      std::memcpy(&b0, &start, sizeof(b0));
+      std::memcpy(&b1, &stop, sizeof(b1));
+      std::memcpy(&b2, &step, sizeof(b2));
+      h.mix(b0);
+      h.mix(b1);
+      h.mix(b2);
+    } else if (*ti == typeid(fast::InklingSwigluInterleaved)) {
+      const auto& sp = static_cast<const fast::InklingSwigluInterleaved&>(p);
+      h.mix_float(sp.gate_cap());
+      h.mix_float(sp.up_cap());
     } else if (*ti == typeid(fast::RMSNorm)) {
       h.mix_float(static_cast<const fast::RMSNorm&>(p).state().second);
     } else if (*ti == typeid(fast::RoPE)) {
@@ -2056,6 +2302,7 @@ struct MoeWeightedSumTmpl {
   uint32_t n_rows{0};
   uint32_t k_experts{0};
   uint32_t d_dim{0};
+  bool scores_f32{false};
   std::vector<uint32_t> replay_indices;
 };
 
@@ -2067,6 +2314,7 @@ struct MoeRouterTmpl {
   uint32_t num_experts{0};
   uint32_t top_k{0};
   bool renorm{false};
+  bool f32_topk_softmax{false};
   std::vector<uint32_t> pre_replay_indices;
   std::vector<uint32_t> post_skip_indices;
 };
@@ -2084,6 +2332,82 @@ struct UnitWeightTmpl {
   uint32_t add_idx{0};
   NodeRef base_w;
 };
+
+struct GatherQmmSwigluTmpl {
+  uint32_t out_idx{0};
+  NodeRef x;
+  NodeRef gate_w;
+  NodeRef gate_s;
+  NodeRef gate_b;
+  NodeRef up_w;
+  NodeRef up_s;
+  NodeRef up_b;
+  std::optional<NodeRef> lhs;
+  NodeRef rhs;
+  uint32_t index_count{0};
+  uint32_t n_dim{0};
+  uint32_t k_dim{0};
+  bool lhs_const_zero{false};
+  std::vector<uint32_t> replay_indices;
+};
+
+struct Bf16RouterMatmulTmpl {
+  uint32_t out_idx{0};
+  NodeRef x;
+  NodeRef w;
+  uint32_t m_rows{0};
+  uint32_t e_experts{0};
+  uint32_t k_dim{0};
+  std::vector<uint32_t> replay_indices;
+};
+
+struct GatherFpSwigluTmpl {
+  uint32_t gather_idx{0};
+  uint32_t swiglu_idx{0};
+  float gate_cap{0.0f};
+  float up_cap{0.0f};
+};
+
+struct GatherQmmWsumTmpl {
+  uint32_t out_idx{0};
+  NodeRef x;
+  NodeRef w;
+  NodeRef s;
+  NodeRef b;
+  std::optional<NodeRef> lhs;
+  NodeRef rhs;
+  NodeRef scores;
+  uint32_t m_tokens{0};
+  uint32_t top_k{0};
+  uint32_t n_dim{0};
+  uint32_t k_dim{0};
+  bool w_is_f32{false};
+  bool prod_round_bf16{false};
+  bool lhs_ident{false};
+  bool lhs_zero{false};
+  std::vector<uint32_t> replay_indices;
+};
+struct GroupedRmsNormTmpl {
+  uint32_t out_idx{0};
+  NodeRef x;
+  NodeRef w_one;
+  NodeRef w;
+  uint32_t num_groups{0};
+  uint32_t group_dim{0};
+  uint32_t total_rows{0};
+  float eps{1e-6f};
+  std::vector<uint32_t> replay_indices;
+};
+struct NormGatedTmpl {
+  uint32_t out_idx{0};
+  NodeRef x;
+  NodeRef w;
+  NodeRef gate;
+  float eps{1e-6f};
+  bool sigmoid_only{true};
+  std::vector<std::pair<uint32_t, size_t>> replay_indices;
+};
+
 
 struct FoldPlanTemplate {
   std::vector<RoleTmpl> roles;
@@ -2103,6 +2427,12 @@ struct FoldPlanTemplate {
   std::vector<MoeRouterTmpl> moe_router_folds;
   std::vector<GegluTmpl> geglu_folds;
   std::vector<UnitWeightTmpl> unit_weight_folds;
+  std::vector<GatherQmmSwigluTmpl> gather_swiglu_folds;
+  std::vector<Bf16RouterMatmulTmpl> router_bf16w_folds;
+  std::vector<GatherFpSwigluTmpl> gather_fp_swiglu_folds;
+  std::vector<GroupedRmsNormTmpl> grouped_rms_folds;
+  std::vector<NormGatedTmpl> norm_gated_folds;
+  std::vector<GatherQmmWsumTmpl> gather_wsum_folds;
 };
 
 struct FoldPlanCacheEntry {
@@ -2777,6 +3107,7 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
         f.n_rows,
         f.k_experts,
         f.d_dim,
+        f.scores_f32,
         std::move(replay_indices)});
   }
 
@@ -2822,6 +3153,7 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
         f.num_experts,
         f.top_k,
         f.renorm,
+        f.f32_topk_softmax,
         std::move(pre_indices),
         std::move(post_indices)});
   }
@@ -2878,6 +3210,241 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
       return std::nullopt;
     }
     tmpl.unit_weight_folds.push_back(UnitWeightTmpl{*add_idx, *base_ref});
+  }
+
+  // 13. GatherQMM SwiGLU folds.
+  tmpl.gather_swiglu_folds.reserve(state.gather_swiglu_folds.size());
+  for (const auto& f : state.gather_swiglu_folds) {
+    auto out_idx = find_tape_pos(f.out.id(), id_map);
+    if (!out_idx || f.replay.empty()) {
+      return std::nullopt;
+    }
+    std::vector<uint32_t> replay_indices;
+    replay_indices.reserve(f.replay.size());
+    std::vector<uint32_t> gqmm_indices;
+    for (const auto& step : f.replay) {
+      auto s_idx = find_tape_pos(step.node.id(), id_map);
+      if (!s_idx) {
+        return std::nullopt;
+      }
+      replay_indices.push_back(*s_idx);
+      if (is_op(&tape[*s_idx], typeid(GatherQMM))) {
+        gqmm_indices.push_back(*s_idx);
+      }
+    }
+    if (gqmm_indices.size() != 2) {
+      return std::nullopt;
+    }
+    // Determine which GatherQMM is gate vs up by matching weights.
+    uint32_t gate_idx = gqmm_indices[0];
+    uint32_t up_idx = gqmm_indices[1];
+    if (tape[gate_idx].inputs()[1].id() != f.gate_w.id()) {
+      std::swap(gate_idx, up_idx);
+    }
+    auto x_ref = find_node_ref(f.x, gate_idx, tape, id_map);
+    auto gw_ref = find_node_ref(f.gate_w, gate_idx, tape, id_map);
+    auto gs_ref = find_node_ref(f.gate_s, gate_idx, tape, id_map);
+    auto gb_ref = find_node_ref(f.gate_b, gate_idx, tape, id_map);
+    auto uw_ref = find_node_ref(f.up_w, up_idx, tape, id_map);
+    auto us_ref = find_node_ref(f.up_s, up_idx, tape, id_map);
+    auto ub_ref = find_node_ref(f.up_b, up_idx, tape, id_map);
+    auto rhs_ref = find_node_ref(f.rhs, gate_idx, tape, id_map);
+    if (!x_ref || !gw_ref || !gs_ref || !gb_ref || !uw_ref || !us_ref ||
+        !ub_ref || !rhs_ref) {
+      return std::nullopt;
+    }
+    std::optional<NodeRef> lhs_ref;
+    if (f.lhs) {
+      lhs_ref = find_node_ref(*f.lhs, gate_idx, tape, id_map);
+      if (!lhs_ref) {
+        return std::nullopt;
+      }
+    }
+    tmpl.gather_swiglu_folds.push_back(GatherQmmSwigluTmpl{
+        *out_idx,
+        *x_ref,
+        *gw_ref,
+        *gs_ref,
+        *gb_ref,
+        *uw_ref,
+        *us_ref,
+        *ub_ref,
+        std::move(lhs_ref),
+        *rhs_ref,
+        f.index_count,
+        f.n_dim,
+        f.k_dim,
+        f.lhs_const_zero,
+        std::move(replay_indices)});
+  }
+
+  // 15. Fused bf16-weight -> f32-logits router matmul folds.
+  tmpl.router_bf16w_folds.reserve(state.router_bf16w_folds.size());
+  for (const auto& f : state.router_bf16w_folds) {
+    auto out_idx = find_tape_pos(f.out.id(), id_map);
+    auto x_p_idx = find_tape_pos(f.x_parent_id, id_map);
+    auto w_p_idx = find_tape_pos(f.w_parent_id, id_map);
+    if (!out_idx || !x_p_idx || !w_p_idx || f.replay.empty()) {
+      return std::nullopt;
+    }
+    auto x_ref = find_node_ref(f.x, *x_p_idx, tape, id_map);
+    auto w_ref = find_node_ref(f.w, *w_p_idx, tape, id_map);
+    if (!x_ref || !w_ref) {
+      return std::nullopt;
+    }
+    std::vector<uint32_t> replay_indices;
+    replay_indices.reserve(f.replay.size());
+    for (const auto& step : f.replay) {
+      auto s_idx = find_tape_pos(step.node.id(), id_map);
+      if (!s_idx) {
+        return std::nullopt;
+      }
+      replay_indices.push_back(*s_idx);
+    }
+    tmpl.router_bf16w_folds.push_back(Bf16RouterMatmulTmpl{
+        *out_idx,
+        *x_ref,
+        *w_ref,
+        f.m_rows,
+        f.e_experts,
+        f.k_dim,
+        std::move(replay_indices)});
+  }
+
+  // 16. Fused FP GatherQMM + InklingSwigluInterleaved folds.
+  tmpl.gather_fp_swiglu_folds.reserve(state.gather_fp_swiglu_folds.size());
+  for (const auto& f : state.gather_fp_swiglu_folds) {
+    auto g_idx = find_tape_pos(f.gather_node.id(), id_map);
+    auto s_idx = find_tape_pos(f.swiglu_node.id(), id_map);
+    if (!g_idx || !s_idx) {
+      return std::nullopt;
+    }
+    tmpl.gather_fp_swiglu_folds.push_back(
+        GatherFpSwigluTmpl{*g_idx, *s_idx, f.gate_cap, f.up_cap});
+  }
+  // 15. Fused grouped RMSNorm (weight=None) + Reshape + Multiply(weight) folds.
+  tmpl.grouped_rms_folds.reserve(state.grouped_rms_folds.size());
+  for (const auto& f : state.grouped_rms_folds) {
+    auto out_idx = find_tape_pos(f.out.id(), id_map);
+    auto x_p_idx = find_tape_pos(f.x_parent_id, id_map);
+    auto wo_p_idx = find_tape_pos(f.w_one_parent_id, id_map);
+    auto w_p_idx = find_tape_pos(f.w_parent_id, id_map);
+    if (!out_idx || !x_p_idx || !wo_p_idx || !w_p_idx || f.replay.empty()) {
+      return std::nullopt;
+    }
+    auto x_ref = find_node_ref(f.x, *x_p_idx, tape, id_map);
+    auto wo_ref = find_node_ref(f.w_one, *wo_p_idx, tape, id_map);
+    auto w_ref = find_node_ref(f.w, *w_p_idx, tape, id_map);
+    if (!x_ref || !wo_ref || !w_ref) {
+      return std::nullopt;
+    }
+    std::vector<uint32_t> replay_indices;
+    replay_indices.reserve(f.replay.size());
+    for (const auto& step : f.replay) {
+      auto s_idx = find_tape_pos(step.node.id(), id_map);
+      if (!s_idx) {
+        return std::nullopt;
+      }
+      replay_indices.push_back(*s_idx);
+    }
+    tmpl.grouped_rms_folds.push_back(GroupedRmsNormTmpl{
+        *out_idx,
+        *x_ref,
+        *wo_ref,
+        *w_ref,
+        f.num_groups,
+        f.group_dim,
+        f.total_rows,
+        f.eps,
+        std::move(replay_indices)});
+  }
+  // 16. Eager RMSNorm + sigmoid/silu gate folds.
+  tmpl.norm_gated_folds.reserve(state.norm_gated_folds.size());
+  for (const auto& f : state.norm_gated_folds) {
+    auto out_idx = find_tape_pos(f.out.id(), id_map);
+    auto norm_idx = find_tape_pos(f.norm_id, id_map);
+    auto cg_idx = find_tape_pos(f.cast_gate_id, id_map);
+    if (!out_idx || !norm_idx || !cg_idx || f.replay.empty()) {
+      return std::nullopt;
+    }
+    auto x_ref = find_node_ref(f.x, *norm_idx, tape, id_map);
+    auto w_ref = find_node_ref(f.w, *norm_idx, tape, id_map);
+    auto gate_ref = find_node_ref(f.gate, *cg_idx, tape, id_map);
+    if (!x_ref || !w_ref || !gate_ref) {
+      return std::nullopt;
+    }
+    std::vector<std::pair<uint32_t, size_t>> replay_indices;
+    replay_indices.reserve(f.replay.size());
+    for (const auto& step : f.replay) {
+      auto s_idx = find_tape_pos(step.node.id(), id_map);
+      if (!s_idx) {
+        return std::nullopt;
+      }
+      replay_indices.emplace_back(*s_idx, step.expected_uses);
+    }
+    tmpl.norm_gated_folds.push_back(NormGatedTmpl{
+        *out_idx,
+        *x_ref,
+        *w_ref,
+        *gate_ref,
+        f.eps,
+        f.sigmoid_only,
+        std::move(replay_indices)});
+  }
+
+
+  // 17. Fused GatherQMM(Q4, gs=64) + weighted expert sum folds.
+  tmpl.gather_wsum_folds.reserve(state.gather_wsum_folds.size());
+  for (const auto& f : state.gather_wsum_folds) {
+    auto out_idx = find_tape_pos(f.out.id(), id_map);
+    auto g_idx = find_tape_pos(f.gather_id, id_map);
+    auto sp_idx = find_tape_pos(f.scores_parent_id, id_map);
+    if (!out_idx || !g_idx || !sp_idx || f.replay.empty()) {
+      return std::nullopt;
+    }
+    auto x_ref = find_node_ref(f.x, *g_idx, tape, id_map);
+    auto w_ref = find_node_ref(f.w, *g_idx, tape, id_map);
+    auto s_ref = find_node_ref(f.s, *g_idx, tape, id_map);
+    auto b_ref = find_node_ref(f.b, *g_idx, tape, id_map);
+    auto rhs_ref = find_node_ref(f.rhs, *g_idx, tape, id_map);
+    auto sc_ref = find_node_ref(f.scores, *sp_idx, tape, id_map);
+    if (!x_ref || !w_ref || !s_ref || !b_ref || !rhs_ref || !sc_ref) {
+      return std::nullopt;
+    }
+    std::optional<NodeRef> lhs_ref;
+    if (f.lhs) {
+      lhs_ref = find_node_ref(*f.lhs, *g_idx, tape, id_map);
+      if (!lhs_ref) {
+        return std::nullopt;
+      }
+    }
+    std::vector<uint32_t> replay_indices;
+    replay_indices.reserve(f.replay.size());
+    for (const auto& step : f.replay) {
+      auto s_idx = find_tape_pos(step.node.id(), id_map);
+      if (!s_idx) {
+        return std::nullopt;
+      }
+      replay_indices.push_back(*s_idx);
+    }
+    tmpl.gather_wsum_folds.push_back(GatherQmmWsumTmpl{
+        *out_idx,
+        *x_ref,
+        *w_ref,
+        *s_ref,
+        *b_ref,
+        std::move(lhs_ref),
+        *rhs_ref,
+        *sc_ref,
+        f.m_tokens,
+        f.top_k,
+        f.n_dim,
+        f.k_dim,
+        f.w_is_f32,
+        f.prod_round_bf16,
+        f.lhs_ident,
+        f.lhs_zero,
+        std::move(replay_indices)});
   }
 
   return tmpl;
@@ -3362,6 +3929,9 @@ bool instantiate_fold_plan(
     replay.reserve(mt.replay_indices.size());
     for (uint32_t ri : mt.replay_indices) {
       const array& step_node = tape[ri];
+      if (!rope_norm_fold_node_private(step_node, 1)) {
+        return false;
+      }
       replay.push_back(MoeWeightedSumFold::ReplayStep{
           step_node, step_node.primitive_ptr(), step_node.inputs()});
       state.moe_wsum_skip_roles.put_if_absent(step_node.id(), fi);
@@ -3380,6 +3950,7 @@ bool instantiate_fold_plan(
         mt.n_rows,
         mt.k_experts,
         mt.d_dim,
+        mt.scores_f32,
         std::move(replay),
         MoeWeightedSumFold::State::pending});
   }
@@ -3414,6 +3985,7 @@ bool instantiate_fold_plan(
         rt.num_experts,
         rt.top_k,
         rt.renorm,
+        rt.f32_topk_softmax,
         std::move(pre_replay),
         std::move(post_skips),
         MoeRouterFold::State::pending});
@@ -3489,6 +4061,209 @@ bool instantiate_fold_plan(
         add_node.primitive_ptr(),
         add_node.inputs(),
         UnitWeightFold::State::pending});
+  }
+
+  // 13. GatherQMM SwiGLU folds.
+  state.gather_swiglu_folds.reserve(tmpl.gather_swiglu_folds.size());
+  for (size_t fi = 0; fi < tmpl.gather_swiglu_folds.size(); ++fi) {
+    const auto& gt = tmpl.gather_swiglu_folds[fi];
+    const array& out_node = tape[gt.out_idx];
+    std::vector<GatherQmmSwigluFold::ReplayStep> replay;
+    replay.reserve(gt.replay_indices.size());
+    for (uint32_t ri : gt.replay_indices) {
+      const array& step_node = tape[ri];
+      replay.push_back(GatherQmmSwigluFold::ReplayStep{
+          step_node, step_node.primitive_ptr(), step_node.inputs()});
+      state.gather_swiglu_skip_roles.put_if_absent(step_node.id(), fi);
+    }
+    state.gather_swiglu_roles.put_if_absent(out_node.id(), fi);
+    std::optional<array> lhs;
+    if (gt.lhs) {
+      lhs = gt.lhs->resolve(tape);
+    }
+    state.gather_swiglu_folds.push_back(GatherQmmSwigluFold{
+        out_node,
+        gt.x.resolve(tape),
+        gt.gate_w.resolve(tape),
+        gt.gate_s.resolve(tape),
+        gt.gate_b.resolve(tape),
+        gt.up_w.resolve(tape),
+        gt.up_s.resolve(tape),
+        gt.up_b.resolve(tape),
+        std::move(lhs),
+        gt.rhs.resolve(tape),
+        gt.index_count,
+        gt.n_dim,
+        gt.k_dim,
+        gt.lhs_const_zero,
+        std::move(replay),
+        GatherQmmSwigluFold::State::pending});
+  }
+
+  // 15. Fused bf16-weight -> f32-logits router matmul folds.
+  state.router_bf16w_folds.reserve(tmpl.router_bf16w_folds.size());
+  for (size_t fi = 0; fi < tmpl.router_bf16w_folds.size(); ++fi) {
+    const auto& rt = tmpl.router_bf16w_folds[fi];
+    const array& out_node = tape[rt.out_idx];
+    std::vector<Bf16RouterMatmulFold::ReplayStep> replay;
+    replay.reserve(rt.replay_indices.size());
+    for (uint32_t ri : rt.replay_indices) {
+      const array& step_node = tape[ri];
+      if (!rope_norm_fold_node_private(step_node, 1)) {
+        return false;
+      }
+      replay.push_back(Bf16RouterMatmulFold::ReplayStep{
+          step_node, step_node.primitive_ptr(), step_node.inputs()});
+      state.router_bf16w_roles.put_if_absent(
+          step_node.id(), static_cast<uint32_t>(fi));
+    }
+    state.router_bf16w_roles.put_if_absent(
+        out_node.id(),
+        EagerFusionState::kRouterBf16wFireBit | static_cast<uint32_t>(fi));
+    state.router_bf16w_folds.push_back(Bf16RouterMatmulFold{
+        out_node,
+        rt.x.resolve(tape),
+        rt.w.resolve(tape),
+        0,
+        0,
+        rt.m_rows,
+        rt.e_experts,
+        rt.k_dim,
+        std::move(replay),
+        Bf16RouterMatmulFold::State::pending});
+  }
+
+  // 16. Fused FP GatherQMM + InklingSwigluInterleaved folds.
+  state.gather_fp_swiglu_folds.reserve(tmpl.gather_fp_swiglu_folds.size());
+  for (size_t fi = 0; fi < tmpl.gather_fp_swiglu_folds.size(); ++fi) {
+    const auto& ft = tmpl.gather_fp_swiglu_folds[fi];
+    const array& gather_node = tape[ft.gather_idx];
+    const array& swiglu_node = tape[ft.swiglu_idx];
+    if (!rope_norm_fold_node_private(gather_node, 1)) {
+      return false;
+    }
+    state.gather_fp_swiglu_skip_roles.put_if_absent(gather_node.id(), fi);
+    state.gather_fp_swiglu_roles.put_if_absent(swiglu_node.id(), fi);
+    state.gather_fp_swiglu_folds.push_back(GatherFpSwigluFold{
+        gather_node,
+        gather_node.primitive_ptr(),
+        gather_node.inputs(),
+        swiglu_node,
+        ft.gate_cap,
+        ft.up_cap,
+        GatherFpSwigluFold::State::pending});
+  }
+  // 15. Fused grouped RMSNorm + Multiply(weight) folds.
+  state.grouped_rms_folds.reserve(tmpl.grouped_rms_folds.size());
+  for (size_t fi = 0; fi < tmpl.grouped_rms_folds.size(); ++fi) {
+    const auto& gt = tmpl.grouped_rms_folds[fi];
+    const array& out_node = tape[gt.out_idx];
+    std::vector<EagerFusionState::GroupedRmsNormFold::ReplayStep> replay;
+    replay.reserve(gt.replay_indices.size());
+    for (uint32_t ri : gt.replay_indices) {
+      const array& step_node = tape[ri];
+      if (!rope_norm_fold_node_private(step_node, 1)) {
+        return false;
+      }
+      replay.push_back(EagerFusionState::GroupedRmsNormFold::ReplayStep{
+          step_node, step_node.primitive_ptr(), step_node.inputs()});
+      state.grouped_rms_roles.put_if_absent(
+          step_node.id(), static_cast<uint32_t>(fi));
+    }
+    state.grouped_rms_roles.put_if_absent(
+        out_node.id(),
+        EagerFusionState::kGroupedRmsFireBit | static_cast<uint32_t>(fi));
+    state.grouped_rms_folds.push_back(EagerFusionState::GroupedRmsNormFold{
+        out_node,
+        gt.x.resolve(tape),
+        gt.w_one.resolve(tape),
+        gt.w.resolve(tape),
+        0,
+        0,
+        0,
+        gt.num_groups,
+        gt.group_dim,
+        gt.total_rows,
+        gt.eps,
+        std::move(replay),
+        EagerFusionState::GroupedRmsNormFold::State::pending});
+  }
+  // 16. Eager RMSNorm + sigmoid/silu gate folds.
+  state.norm_gated_folds.reserve(tmpl.norm_gated_folds.size());
+  for (size_t fi = 0; fi < tmpl.norm_gated_folds.size(); ++fi) {
+    const auto& nt = tmpl.norm_gated_folds[fi];
+    const array& out_node = tape[nt.out_idx];
+    std::vector<NormGatedFold::ReplayStep> replay;
+    replay.reserve(nt.replay_indices.size());
+    for (const auto& [ri, exp_uses] : nt.replay_indices) {
+      const array& step_node = tape[ri];
+      if (!rope_norm_fold_node_private(step_node, exp_uses)) {
+        return false;
+      }
+      replay.push_back(NormGatedFold::ReplayStep{
+          step_node, step_node.primitive_ptr(), step_node.inputs(), exp_uses});
+      state.norm_gated_skip_roles.put_if_absent(step_node.id(), fi);
+    }
+    state.norm_gated_roles.put_if_absent(out_node.id(), fi);
+    state.norm_gated_folds.push_back(NormGatedFold{
+        out_node,
+        nt.x.resolve(tape),
+        nt.w.resolve(tape),
+        nt.gate.resolve(tape),
+        0,
+        0,
+        nt.eps,
+        nt.sigmoid_only,
+        std::move(replay),
+        NormGatedFold::State::pending});
+  }
+
+
+  // 17. Fused GatherQMM(Q4, gs=64) + weighted expert sum folds.
+  state.gather_wsum_folds.reserve(tmpl.gather_wsum_folds.size());
+  for (size_t fi = 0; fi < tmpl.gather_wsum_folds.size(); ++fi) {
+    const auto& gt = tmpl.gather_wsum_folds[fi];
+    const array& out_node = tape[gt.out_idx];
+    std::vector<GatherQmmWsumFold::ReplayStep> replay;
+    replay.reserve(gt.replay_indices.size());
+    for (uint32_t ri : gt.replay_indices) {
+      const array& step_node = tape[ri];
+      if (!rope_norm_fold_node_private(step_node, 1)) {
+        return false;
+      }
+      replay.push_back(GatherQmmWsumFold::ReplayStep{
+          step_node, step_node.primitive_ptr(), step_node.inputs()});
+      state.gather_wsum_roles.put_if_absent(
+          step_node.id(), static_cast<uint32_t>(fi));
+    }
+    state.gather_wsum_roles.put_if_absent(
+        out_node.id(),
+        EagerFusionState::kGatherWsumFireBit | static_cast<uint32_t>(fi));
+    std::optional<array> lhs;
+    if (gt.lhs) {
+      lhs = gt.lhs->resolve(tape);
+    }
+    state.gather_wsum_folds.push_back(GatherQmmWsumFold{
+        out_node,
+        gt.x.resolve(tape),
+        gt.w.resolve(tape),
+        gt.s.resolve(tape),
+        gt.b.resolve(tape),
+        std::move(lhs),
+        gt.rhs.resolve(tape),
+        gt.scores.resolve(tape),
+        0,
+        0,
+        gt.m_tokens,
+        gt.top_k,
+        gt.n_dim,
+        gt.k_dim,
+        gt.w_is_f32,
+        gt.prod_round_bf16,
+        gt.lhs_ident,
+        gt.lhs_zero,
+        std::move(replay),
+        GatherQmmWsumFold::State::pending});
   }
 
   return true;
@@ -3589,7 +4364,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           is_op(&node, typeid(fast::ScaledDotProductAttention)) ||
           is_op(&node, typeid(Reduce)) ||
           is_op(&node, typeid(Softmax)) ||
-          is_op(&node, typeid(Tanh))) {
+          is_op(&node, typeid(Tanh)) ||
+          is_op(&node, typeid(fast::InklingSwigluInterleaved))) {
         anchor = true;
         break;
       }
@@ -3664,6 +4440,206 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     auto* it = nodes.find(ref.id());
     return it == nullptr ? nullptr : *it;
   };
+  // Eager RMSNorm + sigmoid/silu gate fold:
+  //   out = AsType(bf16, Multiply(AsType(f32, fast::RMSNorm(x, w, eps)),
+  //                               act(AsType(f32, gate))))
+  // Placed before SwiGLU chain discovery so the SiLU branch is claimed as a
+  // single FastNormGatedOnly(Apple)BF16 dispatch rather than a partial chain.
+  // Default ON on 16-bit storage devices; MLX_OMARCHY_NORM_GATED_FUSE=0 disables.
+  {
+    const char* ng_env = omarchy::env_str("MLX_OMARCHY_NORM_GATED_FUSE");
+    const bool ng_enabled =
+        (ng_env == nullptr || ng_env[0] == '\0' ||
+         std::strcmp(ng_env, "0") != 0);
+    if (ng_enabled) {
+      auto use_count = [&](const array& value) {
+        auto* it = uses.find(value.id());
+        return it == nullptr ? size_t{0} : *it;
+      };
+      for (const auto& out_node : tape) {
+        if (!is_op(&out_node, typeid(AsType)) ||
+            out_node.dtype() != bfloat16 ||
+            claimed.count(out_node.id()) ||
+            out_node.inputs().size() != 1 || out_node.ndim() == 0) {
+          continue;
+        }
+        const array* mul = lookup(out_node.inputs()[0]);
+        if (mul == nullptr || !is_op(mul, typeid(Multiply)) ||
+            claimed.count(mul->id()) || mul->dtype() != float32 ||
+            mul->inputs().size() != 2 || mul->shape() != out_node.shape() ||
+            use_count(*mul) != 1 || !rope_norm_fold_node_private(*mul, 1)) {
+          continue;
+        }
+        auto match_norm_side = [&](const array& ref,
+                                   const array*& out_cast_norm,
+                                   const array*& out_norm) -> bool {
+          const array* cn = lookup(ref);
+          if (cn == nullptr || !is_op(cn, typeid(AsType)) ||
+              claimed.count(cn->id()) || cn->dtype() != float32 ||
+              cn->inputs().size() != 1 || cn->shape() != mul->shape() ||
+              use_count(*cn) != 1 || !rope_norm_fold_node_private(*cn, 1)) {
+            return false;
+          }
+          const array* nm = lookup(cn->inputs()[0]);
+          if (nm == nullptr || !is_op(nm, typeid(fast::RMSNorm)) ||
+              claimed.count(nm->id()) || nm->dtype() != bfloat16 ||
+              nm->inputs().size() != 2 || nm->shape() != mul->shape() ||
+              use_count(*nm) != 1 || !rope_norm_fold_node_private(*nm, 1)) {
+            return false;
+          }
+          if (nm->inputs()[0].dtype() != bfloat16 ||
+              nm->inputs()[1].dtype() != bfloat16 ||
+              nm->inputs()[0].shape() != nm->shape()) {
+            return false;
+          }
+          const int64_t row_length = nm->shape(-1);
+          if (row_length <= 0 ||
+              (nm->inputs()[1].size() != 1 &&
+               nm->inputs()[1].size() != static_cast<size_t>(row_length))) {
+            return false;
+          }
+          out_cast_norm = cn;
+          out_norm = nm;
+          return true;
+        };
+        auto match_gate_side = [&](const array& ref,
+                                   bool& out_sigmoid_only,
+                                   const array*& out_cast_gate,
+                                   const array*& out_sig,
+                                   const array*& out_silu_mul) -> bool {
+          const array* node = lookup(ref);
+          if (node == nullptr || claimed.count(node->id()) ||
+              node->dtype() != float32 || node->shape() != mul->shape() ||
+              use_count(*node) != 1 ||
+              !rope_norm_fold_node_private(*node, 1)) {
+            return false;
+          }
+          if (is_op(node, typeid(Sigmoid)) && node->inputs().size() == 1) {
+            const array* cg = lookup(node->inputs()[0]);
+            if (cg == nullptr || !is_op(cg, typeid(AsType)) ||
+                claimed.count(cg->id()) || cg->dtype() != float32 ||
+                cg->inputs().size() != 1 || cg->shape() != mul->shape() ||
+                cg->inputs()[0].dtype() != bfloat16 ||
+                cg->inputs()[0].shape() != mul->shape() ||
+                use_count(*cg) != 1 || !rope_norm_fold_node_private(*cg, 1)) {
+              return false;
+            }
+            out_sigmoid_only = true;
+            out_cast_gate = cg;
+            out_sig = node;
+            out_silu_mul = nullptr;
+            return true;
+          }
+          if (is_op(node, typeid(Multiply)) && node->inputs().size() == 2) {
+            const array* a = lookup(node->inputs()[0]);
+            const array* b = lookup(node->inputs()[1]);
+            const array* sig = is_op(a, typeid(Sigmoid))
+                ? a
+                : (is_op(b, typeid(Sigmoid)) ? b : nullptr);
+            if (sig == nullptr || claimed.count(sig->id()) ||
+                sig->inputs().size() != 1 || sig->shape() != mul->shape() ||
+                use_count(*sig) != 1 ||
+                !rope_norm_fold_node_private(*sig, 1)) {
+              return false;
+            }
+            const array& other =
+                (sig == a) ? node->inputs()[1] : node->inputs()[0];
+            if (other.id() != sig->inputs()[0].id()) {
+              return false;
+            }
+            const array* cg = lookup(other);
+            if (cg == nullptr || !is_op(cg, typeid(AsType)) ||
+                claimed.count(cg->id()) || cg->dtype() != float32 ||
+                cg->inputs().size() != 1 || cg->shape() != mul->shape() ||
+                cg->inputs()[0].dtype() != bfloat16 ||
+                cg->inputs()[0].shape() != mul->shape() ||
+                use_count(*cg) != 2 || !rope_norm_fold_node_private(*cg, 2)) {
+              return false;
+            }
+            out_sigmoid_only = false;
+            out_cast_gate = cg;
+            out_sig = sig;
+            out_silu_mul = node;
+            return true;
+          }
+          return false;
+        };
+        const array* cast_norm = nullptr;
+        const array* norm = nullptr;
+        const array* cast_gate = nullptr;
+        const array* sig = nullptr;
+        const array* silu_mul = nullptr;
+        bool sigmoid_only = true;
+        bool matched = false;
+        if (match_norm_side(mul->inputs()[0], cast_norm, norm) &&
+            match_gate_side(
+                mul->inputs()[1], sigmoid_only, cast_gate, sig, silu_mul)) {
+          matched = true;
+        } else if (
+            match_norm_side(mul->inputs()[1], cast_norm, norm) &&
+            match_gate_side(
+                mul->inputs()[0], sigmoid_only, cast_gate, sig, silu_mul)) {
+          matched = true;
+        }
+        if (!matched) {
+          continue;
+        }
+        const Stream& st = out_node.primitive().stream();
+        if (mul->primitive().stream() != st ||
+            cast_norm->primitive().stream() != st ||
+            norm->primitive().stream() != st ||
+            cast_gate->primitive().stream() != st ||
+            sig->primitive().stream() != st ||
+            (silu_mul != nullptr && silu_mul->primitive().stream() != st)) {
+          continue;
+        }
+        const Device* dev = stream_device(out_node);
+        if (dev == nullptr ||
+            !dev->capabilities().storage_buffer_16bit_access ||
+            !dev->capabilities().shader_int16) {
+          continue;
+        }
+        const float eps =
+            static_cast<const fast::RMSNorm&>(norm->primitive()).state().second;
+        std::vector<NormGatedFold::ReplayStep> replay;
+        replay.push_back(NormGatedFold::ReplayStep{
+            *norm, norm->primitive_ptr(), norm->inputs(), 1});
+        replay.push_back(NormGatedFold::ReplayStep{
+            *cast_norm, cast_norm->primitive_ptr(), cast_norm->inputs(), 1});
+        replay.push_back(NormGatedFold::ReplayStep{
+            *cast_gate,
+            cast_gate->primitive_ptr(),
+            cast_gate->inputs(),
+            sigmoid_only ? size_t{1} : size_t{2}});
+        replay.push_back(NormGatedFold::ReplayStep{
+            *sig, sig->primitive_ptr(), sig->inputs(), 1});
+        if (silu_mul != nullptr) {
+          replay.push_back(NormGatedFold::ReplayStep{
+              *silu_mul, silu_mul->primitive_ptr(), silu_mul->inputs(), 1});
+        }
+        replay.push_back(NormGatedFold::ReplayStep{
+            *mul, mul->primitive_ptr(), mul->inputs(), 1});
+        const size_t fi = state->norm_gated_folds.size();
+        for (const auto& step : replay) {
+          state->norm_gated_skip_roles.put_if_absent(step.node.id(), fi);
+          claimed.put_if_absent(step.node.id(), 1);
+        }
+        state->norm_gated_roles.put_if_absent(out_node.id(), fi);
+        claimed.put_if_absent(out_node.id(), 1);
+        state->norm_gated_folds.push_back(NormGatedFold{
+            out_node,
+            norm->inputs()[0],
+            norm->inputs()[1],
+            cast_gate->inputs()[0],
+            norm->id(),
+            cast_gate->id(),
+            eps,
+            sigmoid_only,
+            std::move(replay),
+            NormGatedFold::State::pending});
+      }
+    }
+  }
   // Swiglu chains planned for the GEMV store epilogue fold: the gate
   // and up leaves plus the tail array the fold will store into.
   struct SwigluPlan {
@@ -4005,18 +4981,89 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     }
     group_list.push_back(&node);
   }
+  const char* swiglu_pair_env =
+      omarchy::env_str("MLX_OMARCHY_SWIGLU_PAIR_EXTRACT");
+  const bool swiglu_pair_extract_enabled =
+      swiglu_pair_env == nullptr || swiglu_pair_env[0] == '\0' ||
+      std::strcmp(swiglu_pair_env, "0") != 0;
   for (auto x_id : x_order) {
-    const auto& nodes = *by_x.find(x_id);
+    const auto& raw_nodes = *by_x.find(x_id);
     auto plan_it = outgate_plans.find(x_id);
     bool x_has_plan = plan_it != outgate_plans.end();
     // Token rows share the single-token group planner; the out-gate
     // prologue is the one fold the token column does not carry, so a
     // multi-row x never adopts an outgate plan (a dispatch-time refusal
     // after adoption is fatal by contract).
-    const int x_rows = nodes.empty() ? 1 : nodes.front()->inputs()[0].shape(-2);
+    const int x_rows =
+        raw_nodes.empty() ? 1 : raw_nodes.front()->inputs()[0].shape(-2);
     if (x_rows > 1) {
       x_has_plan = false;
     }
+    // Extract SwiGLU (gate, up) pairs out of 3+-way shared-input GEMV windows
+    // (e.g., shared_expert_gate [N=1] + gate_proj [N=512] + up_proj [N=512] in
+    // shared-expert MoE blocks) so the SwiGLU store-epilogue fold attaches
+    // across all chips (M1-M6) while the remaining projection(s) stay normal.
+    std::vector<const array*> extracted_rem;
+    const std::vector<const array*>* nodes_ptr = &raw_nodes;
+    if (swiglu_pair_extract_enabled && x_rows == 1 && !x_has_plan &&
+        raw_nodes.size() >= 3 && !swiglu_plans.empty()) {
+      std::vector<bool> taken(raw_nodes.size(), false);
+      bool any_taken = false;
+      for (const auto& sp : swiglu_plans) {
+        size_t gi_pos = raw_nodes.size();
+        size_t ui_pos = raw_nodes.size();
+        for (size_t k = 0; k < raw_nodes.size(); ++k) {
+          if (taken[k]) continue;
+          if (raw_nodes[k]->id() == sp.gate_id) gi_pos = k;
+          if (raw_nodes[k]->id() == sp.up_id) ui_pos = k;
+        }
+        if (gi_pos == raw_nodes.size() || ui_pos == raw_nodes.size() ||
+            gi_pos == ui_pos) {
+          continue;
+        }
+        const array* gnode = raw_nodes[gi_pos];
+        const array* unode = raw_nodes[ui_pos];
+        if (gnode->dtype() != bfloat16 && gnode->dtype() != float16) {
+          continue;
+        }
+        if (gnode->dtype() != unode->dtype() ||
+            gnode->primitive().stream() != unode->primitive().stream() ||
+            gnode->inputs()[1].shape(0) != unode->inputs()[1].shape(0)) {
+          continue;
+        }
+        auto* gu = uses.find(gnode->id());
+        auto* uu = uses.find(unode->id());
+        if (gu == nullptr || *gu != 2 || uu == nullptr || *uu != 1) {
+          continue;
+        }
+        const Device* gdev = stream_device(*gnode);
+        if (gdev == nullptr || !fused_gemv_swiglu_enabled(*gdev)) {
+          continue;
+        }
+        taken[gi_pos] = true;
+        taken[ui_pos] = true;
+        any_taken = true;
+        GemvGroup pair;
+        pair.members.push_back(GemvFusionMember{*gnode, std::nullopt, std::nullopt});
+        pair.members.push_back(GemvFusionMember{*unode, std::nullopt, std::nullopt});
+        const size_t pair_index = state->gemv_groups.size();
+        state->gemv_roles.put_if_absent(gnode->id(), pair_index);
+        state->gemv_roles.put_if_absent(unode->id(), pair_index);
+        claimed.put_if_absent(gnode->id(), 1);
+        claimed.put_if_absent(unode->id(), 1);
+        state->gemv_groups.push_back(std::move(pair));
+      }
+      if (any_taken) {
+        extracted_rem.reserve(raw_nodes.size());
+        for (size_t k = 0; k < raw_nodes.size(); ++k) {
+          if (!taken[k]) {
+            extracted_rem.push_back(raw_nodes[k]);
+          }
+        }
+        nodes_ptr = &extracted_rem;
+      }
+    }
+    const auto& nodes = *nodes_ptr;
     // The multi-token Add epilogue fold has one deterministic divergence
     // on the AGX subgroup column (k=896 n=512 tokens=16, one element);
     // until root-caused the token route plans WITHOUT epilogues and the
@@ -4105,19 +5152,37 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           balanced_qkv = group.members.size() == 3 &&
               gemv_balanced_qkv_widths_ok(widths);
           if (!balanced_qkv) {
+            // Width order before pairing: members sharing one x are
+            // hazard-free siblings, so the window can be reordered to
+            // sit like-sized members adjacent. A tape order such as
+            // [2048, 16, 16, 6144] otherwise tests (2048,16) and
+            // (16,6144), refuses both, and leaves the GDN in_proj
+            // window unfused.
+            std::stable_sort(
+                group.members.begin(), group.members.end(),
+                [](const GemvFusionMember& a, const GemvFusionMember& b) {
+                  return a.node.inputs()[1].shape(0) >
+                      b.node.inputs()[1].shape(0);
+                });
+            widths.clear();
+            for (const auto& m : group.members) {
+              widths.push_back(m.node.inputs()[1].shape(0));
+            }
             // Split-pair admission: each consecutive member pair whose
             // widths sit within a 4:1 ratio plans as its own dispatch,
             // so an asymmetric window never folds as one group while
             // its balanced pairs still fuse (members outside a passing
             // pair stay on the per-node path).
-            for (size_t p = 0; p + 1 < group.members.size(); p += 2) {
+            for (size_t p = 0; p + 1 < group.members.size(); ) {
               if (!gemv_balanced_pair_widths_ok(widths[p], widths[p + 1])) {
+                ++p;
                 continue;
               }
               GemvGroup pair;
               pair.members.push_back(std::move(group.members[p]));
               pair.members.push_back(std::move(group.members[p + 1]));
               pair_groups.push_back(std::move(pair));
+              p += 2;
             }
           }
         }
@@ -4324,6 +5389,210 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           state->gemv_roles.put_if_absent(id, gi);
         }
         break;
+      }
+    }
+    // MoE GatherQMM(gate) + GatherQMM(up) + SwiGLU fusion
+    // (GatherQmmQ4W2R2S8SwigluBF16): replaces 2 GatherQMM dispatches +
+    // SwigluBF16 + serial barrier (+ broadcast lhs copies) with 1 dispatch.
+    const char* gsw_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_SWIGLU");
+    const bool gsw_enabled =
+        (gsw_env == nullptr || gsw_env[0] == '\0' ||
+         std::strcmp(gsw_env, "0") != 0);
+    if (gsw_enabled) {
+      auto is_const_zero_lhs = [&](const array& a, const array*& out_arange) -> bool {
+        out_arange = nullptr;
+        const array* cur = &a;
+        for (int hop = 0; hop < 4; ++hop) {
+          const array* tn = lookup(*cur);
+          if (tn == nullptr) {
+            return false;
+          }
+          if (is_op(tn, typeid(Broadcast)) || is_op(tn, typeid(Reshape)) ||
+              is_op(tn, typeid(ExpandDims))) {
+            if (tn->inputs().size() != 1) {
+              return false;
+            }
+            cur = &tn->inputs()[0];
+            continue;
+          }
+          if (is_op(tn, typeid(Arange)) && tn->dtype() == uint32 &&
+              tn->size() == 1) {
+            const auto [st, sp, step] =
+                static_cast<const Arange&>(tn->primitive()).state();
+            if (st == 0.0) {
+              out_arange = tn;
+              return true;
+            }
+          }
+          return false;
+        }
+        return false;
+      };
+      for (const auto& plan : swiglu_plans) {
+        if (state->gemv_roles.find(plan.out.id()) != nullptr ||
+            state->gather_swiglu_roles.find(plan.out.id()) != nullptr ||
+            plan.out.dtype() != bfloat16) {
+          continue;
+        }
+        auto lookup_id = [&](std::uintptr_t id) -> const array* {
+          auto* it = nodes.find(id);
+          return it == nullptr ? nullptr : *it;
+        };
+        const array* gate = lookup_id(plan.gate_id);
+        const array* up = lookup_id(plan.up_id);
+        const array* sig = lookup_id(plan.sigmoid_id);
+        const array* inner = lookup_id(plan.inner_id);
+        if (gate == nullptr || up == nullptr || sig == nullptr ||
+            inner == nullptr || !is_op(gate, typeid(GatherQMM)) ||
+            !is_op(up, typeid(GatherQMM)) || claimed.count(gate->id()) ||
+            claimed.count(up->id()) || gate->dtype() != bfloat16 ||
+            up->dtype() != bfloat16 || gate->inputs().size() != 6 ||
+            up->inputs().size() != 6) {
+          continue;
+        }
+        if (!only_two_readers(plan.gate_id, plan.sigmoid_id, plan.inner_id) ||
+            !only_one_reader(plan.up_id, plan.out.id()) ||
+            !rope_norm_fold_node_private(*gate, 2) ||
+            !rope_norm_fold_node_private(*up, 1)) {
+          continue;
+        }
+        const auto [g_gs, g_bits, g_mode, g_tr, g_ls, g_rs] =
+            static_cast<const GatherQMM&>(gate->primitive()).state();
+        const auto [u_gs, u_bits, u_mode, u_tr, u_ls, u_rs] =
+            static_cast<const GatherQMM&>(up->primitive()).state();
+        if (g_mode != QuantizationMode::Affine ||
+            u_mode != QuantizationMode::Affine || g_bits != 4 || u_bits != 4 ||
+            g_gs != 64 || u_gs != 64 || !g_tr || !u_tr) {
+          continue;
+        }
+        const array& x = gate->inputs()[0];
+        if (x.id() != up->inputs()[0].id() || x.dtype() != bfloat16 ||
+            x.ndim() < 2 || x.shape(-2) != 1) {
+          continue;
+        }
+        const array& gate_w = gate->inputs()[1];
+        const array& gate_s = gate->inputs()[2];
+        const array& gate_b = gate->inputs()[3];
+        const array& lhs_g = gate->inputs()[4];
+        const array& rhs = gate->inputs()[5];
+        const array& up_w = up->inputs()[1];
+        const array& up_s = up->inputs()[2];
+        const array& up_b = up->inputs()[3];
+        const array& lhs_u = up->inputs()[4];
+        if (rhs.id() != up->inputs()[5].id() || rhs.dtype() != uint32 ||
+            lhs_g.dtype() != uint32 || lhs_u.dtype() != uint32 ||
+            gate_s.dtype() != bfloat16 || gate_b.dtype() != bfloat16 ||
+            up_s.dtype() != bfloat16 || up_b.dtype() != bfloat16 ||
+            gate->shape() != up->shape() || gate->shape() != plan.out.shape()) {
+          continue;
+        }
+        const array* arange_g = nullptr;
+        const array* arange_u = nullptr;
+        const bool const_zero_lhs =
+            is_const_zero_lhs(lhs_g, arange_g) &&
+            is_const_zero_lhs(lhs_u, arange_u);
+        if (!const_zero_lhs && lhs_g.id() != lhs_u.id()) {
+          continue;
+        }
+        const int64_t k_dim = x.shape(-1);
+        const int64_t n_dim = gate->shape(-1);
+        const int64_t index_count = rhs.size();
+        if (k_dim < 64 || (k_dim % 64) != 0 || n_dim < 8 || (n_dim % 8) != 0 ||
+            index_count < 1 ||
+            static_cast<int64_t>(gate->size()) != index_count * n_dim) {
+          continue;
+        }
+        const Device* dev = stream_device(plan.out);
+        if (dev == nullptr) {
+          continue;
+        }
+        auto& mut_dev = device(plan.out.primitive().stream().device.index);
+        const auto& caps = dev->capabilities();
+        if (!omarchy::gather_qmm_sub_default_part(caps.device_name) ||
+            !caps.storage_buffer_16bit_access || !caps.shader_int16 ||
+            (caps.subgroup_size != 32u &&
+             caps.subgroup_size_32_admitted_max_wg < 256u) ||
+            (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) == 0u ||
+            caps.max_compute_work_group_invocations < 256u ||
+            caps.max_compute_work_group_size[0] < 256u ||
+            mut_dev.compute().binding_limit() < 10u) {
+          continue;
+        }
+        // Build replay steps in tape order (optional private const-zero lhs
+        // chain first, then gate/up GatherQMM, Sigmoid, inner Multiply).
+        std::vector<GatherQmmSwigluFold::ReplayStep> replay;
+        auto maybe_skip_const_zero_chain = [&](const array& leaf_lhs) {
+          std::vector<const array*> chain;
+          const array* cur = &leaf_lhs;
+          for (int hop = 0; hop < 4; ++hop) {
+            const array* tn = lookup(*cur);
+            if (tn == nullptr || claimed.count(tn->id())) {
+              return;
+            }
+            auto* uc = uses.find(tn->id());
+            if (uc == nullptr || *uc != 1 ||
+                !rope_norm_fold_node_private(*tn, 1)) {
+              return;
+            }
+            chain.push_back(tn);
+            if (is_op(tn, typeid(Arange))) {
+              for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+                replay.push_back({**it, (*it)->primitive_ptr(), (*it)->inputs()});
+              }
+              return;
+            }
+            if (tn->inputs().size() != 1) {
+              return;
+            }
+            cur = &tn->inputs()[0];
+          }
+        };
+        if (const_zero_lhs) {
+          maybe_skip_const_zero_chain(lhs_g);
+          if (lhs_u.id() != lhs_g.id()) {
+            maybe_skip_const_zero_chain(lhs_u);
+          }
+        }
+        auto g_pos = find_tape_pos(gate->id(), key_id_map);
+        auto u_pos = find_tape_pos(up->id(), key_id_map);
+        if (g_pos && u_pos && *u_pos < *g_pos) {
+          replay.push_back({*up, up->primitive_ptr(), up->inputs()});
+          replay.push_back({*gate, gate->primitive_ptr(), gate->inputs()});
+        } else {
+          replay.push_back({*gate, gate->primitive_ptr(), gate->inputs()});
+          replay.push_back({*up, up->primitive_ptr(), up->inputs()});
+        }
+        replay.push_back({*sig, sig->primitive_ptr(), sig->inputs()});
+        replay.push_back({*inner, inner->primitive_ptr(), inner->inputs()});
+
+        const size_t fi = state->gather_swiglu_folds.size();
+        for (std::uintptr_t id :
+             {plan.sigmoid_id, plan.inner_id, plan.out.id()}) {
+          state->roles.erase(id);
+        }
+        for (const auto& step : replay) {
+          state->gather_swiglu_skip_roles.put_if_absent(step.node.id(), fi);
+          claimed.put_if_absent(step.node.id(), 1);
+        }
+        state->gather_swiglu_roles.put_if_absent(plan.out.id(), fi);
+        claimed.put_if_absent(plan.out.id(), 1);
+        state->gather_swiglu_folds.push_back(GatherQmmSwigluFold{
+            plan.out,
+            x,
+            gate_w,
+            gate_s,
+            gate_b,
+            up_w,
+            up_s,
+            up_b,
+            const_zero_lhs ? std::optional<array>{} : std::optional<array>{lhs_g},
+            rhs,
+            static_cast<uint32_t>(index_count),
+            static_cast<uint32_t>(n_dim),
+            static_cast<uint32_t>(k_dim),
+            const_zero_lhs,
+            std::move(replay),
+            GatherQmmSwigluFold::State::pending});
       }
     }
   }
@@ -5242,6 +6511,150 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       state->sdpa_outgate_skip_roles.emplace(sigmoid->id(), index);
       claimed.put_if_absent(sigmoid->id(), 1);
+      state->sdpa_outgate_skip_roles.emplace(tail.id(), index);
+      claimed.put_if_absent(tail.id(), 1);
+    }
+    // InklingGatedMul tail variant of the same fold: Inkling wraps the
+    // out-gate in one primitive — tail = InklingGatedMul(SDPA, Reshape
+    // (gate)) with (1,H,1,D) bf16 operands — so claim tail plus the gate
+    // view and let the SDPA dispatch write the gated row straight into
+    // tail's buffer (same plan type, same kernel-side arithmetic).
+    for (const auto& tail : tape) {
+      if (!is_op(&tail, typeid(fast::InklingGatedMul)) ||
+          tail.inputs().size() != 2 || tail.dtype() != bfloat16 ||
+          claimed.count(tail.id()) || tail.ndim() != 4 ||
+          tail.shape(0) != 1 ||
+          (tail.shape(1) != 1 && tail.shape(2) != 1) ||
+          (tail.shape(3) != 128 && tail.shape(3) != 256)) {
+        continue;
+      }
+      const Device* tail_dev = stream_device(tail);
+      if (tail_dev == nullptr ||
+          !sdpa_outgate_enabled(tail_dev->capabilities())) {
+        continue;
+      }
+      const array& x_in = tail.inputs()[0];
+      const array& gate_flat = tail.inputs()[1];
+      // The model transposes the attention output to (1,1,H,D) before
+      // the gate multiply: unwind single-use Transpose/Reshape views
+      // between the tail and the SDPA node (views, never dispatches).
+      const array* sdpa_node = lookup(x_in);
+      std::vector<const array*> x_chain;
+      int x_hops = 0;
+      while (sdpa_node != nullptr &&
+             (is_op(sdpa_node, typeid(Transpose)) ||
+              is_op(sdpa_node, typeid(Reshape))) &&
+             use_count(*sdpa_node) == 1 &&
+             sdpa_node->inputs().size() == 1 && x_hops < 4) {
+        x_chain.push_back(sdpa_node);
+        sdpa_node = lookup(sdpa_node->inputs()[0]);
+        ++x_hops;
+      }
+      if (sdpa_node == nullptr ||
+          !is_op(sdpa_node, typeid(fast::ScaledDotProductAttention)) ||
+          sdpa_node->dtype() != bfloat16 ||
+          sdpa_node->ndim() != 4 ||
+          sdpa_node->shape(0) != 1 || sdpa_node->shape(2) != 1 ||
+          sdpa_node->size() != tail.size() ||
+          sdpa_node->inputs().size() < 3 ||
+          use_count(*sdpa_node) != 1 ||
+          claimed.count(sdpa_node->id()) ||
+          sdpa_node->primitive().stream() != tail.primitive().stream()) {
+        continue;
+      }
+      const int heads = sdpa_node->shape(1);
+      const int head_dim = sdpa_node->shape(3);
+      // Compose the view chain from the contiguous sdpa output (same
+      // map_shape/map_strides rule as the Multiply/Sigmoid scanner):
+      // a Transpose permutes (shape,strides), a Reshape needs a
+      // contiguous intermediate map. The composed map must end at the
+      // tail shape with head-major strides — otherwise a transpose
+      // like (0,3,2,1) on (1,H,1,D) with H == D passes the coarse
+      // shape gate while swapping head and feature indices.
+      Shape map_shape(sdpa_node->shape());
+      Strides map_strides = contiguous_strides(map_shape);
+      bool composes = true;
+      for (auto it = x_chain.rbegin(); it != x_chain.rend(); ++it) {
+        const array& view = **it;
+        if (is_op(&view, typeid(Transpose))) {
+          const auto& axes =
+              static_cast<const Transpose&>(view.primitive()).state();
+          if (axes.size() != map_shape.size()) {
+            composes = false;
+            break;
+          }
+          Shape next_shape(map_shape.size());
+          Strides next_strides(map_shape.size());
+          for (size_t ax = 0; ax < axes.size(); ++ax) {
+            if (axes[ax] < 0 ||
+                static_cast<size_t>(axes[ax]) >= map_shape.size()) {
+              composes = false;
+              break;
+            }
+            next_shape[ax] = map_shape[axes[ax]];
+            next_strides[ax] = map_strides[axes[ax]];
+          }
+          if (!composes) {
+            break;
+          }
+          map_shape = std::move(next_shape);
+          map_strides = std::move(next_strides);
+        } else {
+          if (map_strides != contiguous_strides(map_shape)) {
+            composes = false;
+            break;
+          }
+          map_shape = view.shape();
+          map_strides = contiguous_strides(map_shape);
+        }
+      }
+      const int h_ax = (map_shape.size() == 4 && map_shape[2] == 1) ? 1 : 2;
+      if (!composes || map_shape != tail.shape() ||
+          map_shape[h_ax] != heads || map_shape[3] != head_dim ||
+          map_strides[h_ax] != static_cast<ptrdiff_t>(head_dim) ||
+          map_strides[3] != 1) {
+        continue;
+      }
+      if (gate_flat.id() == x_in.id() || gate_flat.dtype() != bfloat16 ||
+          gate_flat.shape() != tail.shape()) {
+        continue;
+      }
+      const size_t sdpa_pos = tape_pos[sdpa_node->id()];
+      if (tape_pos[tail.id()] >= sdpa_pos) {
+        continue;
+      }
+      const array* gate_node = lookup(gate_flat);
+      const array* skip_gate_reshape = nullptr;
+      std::optional<array> gate_src;
+      if (gate_node != nullptr && is_op(gate_node, typeid(Reshape)) &&
+          use_count(*gate_node) == 1 && !claimed.count(gate_node->id()) &&
+          gate_node->inputs().size() == 1 &&
+          gate_node->primitive().stream() == tail.primitive().stream()) {
+        const array& gsrc = gate_node->inputs()[0];
+        auto gsrc_pos = tape_pos.find(gsrc.id());
+        if (gsrc.dtype() == bfloat16 &&
+            (gsrc_pos == tape_pos.end() || gsrc_pos->second > sdpa_pos)) {
+          gate_src = gsrc;
+          skip_gate_reshape = gate_node;
+        }
+      }
+      if (!gate_src.has_value()) {
+        auto gf_pos = tape_pos.find(gate_flat.id());
+        if (gf_pos == tape_pos.end() || gf_pos->second > sdpa_pos) {
+          gate_src = gate_flat;
+        } else {
+          continue;
+        }
+      }
+      const size_t index = state->sdpa_outgate_folds.size();
+      state->sdpa_outgate_folds.push_back(
+          SdpaOutgateFold{SdpaOutgatePlan{tail, *gate_src}, false});
+      state->sdpa_outgate_plans.emplace(sdpa_node->id(), index);
+      claimed.put_if_absent(sdpa_node->id(), 1);
+      if (skip_gate_reshape != nullptr) {
+        state->sdpa_outgate_skip_roles.emplace(skip_gate_reshape->id(), index);
+        claimed.put_if_absent(skip_gate_reshape->id(), 1);
+      }
       state->sdpa_outgate_skip_roles.emplace(tail.id(), index);
       claimed.put_if_absent(tail.id(), 1);
     }
@@ -6334,6 +7747,344 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
     }
   }
+  // Fused MoE down-projection GatherQMM(Q4, gs=64, m==1, bf16) + weighted
+  // expert sum (Form A: f32 scores + bf16 cast; Form B: bf16 scores).
+  // Runs before MoeWeightedSumFold so Q4 decode/small-M sites fold directly
+  // into GatherQmmQ4W2R4S8BF16 (params.flags & 1u, 0-ULP bit-exact).
+  // Default ON; MLX_OMARCHY_GATHER_Q4_WSUM=0 or MLX_OMARCHY_GATHER_QMM_WORD=0 disables.
+  {
+    const char* gqw_env = omarchy::env_str("MLX_OMARCHY_GATHER_Q4_WSUM");
+    const char* word_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_WORD");
+    const bool gqw_enabled =
+        (gqw_env == nullptr || gqw_env[0] == '\0' ||
+         std::strcmp(gqw_env, "0") != 0) &&
+        (word_env == nullptr || word_env[0] != '0');
+    if (gqw_enabled) {
+      auto use_count = [&](const array& value) {
+        auto* it = uses.find(value.id());
+        return it == nullptr ? size_t{0} : *it;
+      };
+      auto is_const_zero_lhs = [&](const array& leaf) -> bool {
+        const array* cur = &leaf;
+        for (int hop = 0; hop < 4; ++hop) {
+          const array* tn = lookup(*cur);
+          if (tn == nullptr) {
+            return false;
+          }
+          if (is_op(tn, typeid(Broadcast)) || is_op(tn, typeid(Reshape)) ||
+              is_op(tn, typeid(ExpandDims))) {
+            if (tn->inputs().size() != 1) {
+              return false;
+            }
+            cur = &tn->inputs()[0];
+            continue;
+          }
+          if (is_op(tn, typeid(Arange)) && tn->dtype() == uint32 &&
+              tn->size() == 1) {
+            const auto [st, sp, step] =
+                static_cast<const Arange&>(tn->primitive()).state();
+            (void)sp;
+            (void)step;
+            return st == 0.0;
+          }
+          return false;
+        }
+        return false;
+      };
+      auto is_identity_lhs = [&](const array& leaf, int64_t expected_count) -> bool {
+        const array* cur = &leaf;
+        for (int hop = 0; hop < 4; ++hop) {
+          const array* tn = lookup(*cur);
+          if (tn == nullptr) {
+            return false;
+          }
+          if (is_op(tn, typeid(Reshape)) || is_op(tn, typeid(ExpandDims)) ||
+              is_op(tn, typeid(Squeeze))) {
+            if (tn->inputs().size() != 1) {
+              return false;
+            }
+            cur = &tn->inputs()[0];
+            continue;
+          }
+          if (is_op(tn, typeid(Arange)) && tn->dtype() == uint32 &&
+              static_cast<int64_t>(tn->size()) == expected_count) {
+            const auto [st, sp, step] =
+                static_cast<const Arange&>(tn->primitive()).state();
+            (void)sp;
+            return st == 0.0 && step == 1.0;
+          }
+          return false;
+        }
+        return false;
+      };
+      for (const auto& red : tape) {
+        if (!is_op(&red, typeid(Reduce)) ||
+            (red.dtype() != float32 && red.dtype() != bfloat16) ||
+            claimed.count(red.id()) || red.ndim() < 2 ||
+            red.inputs().size() != 1) {
+          continue;
+        }
+        const auto& red_prim = static_cast<const Reduce&>(red.primitive());
+        const auto& [reduce_type, axes] = red_prim.state();
+        if (reduce_type != Reduce::Sum || axes.size() != 1 ||
+            axes[0] != red.ndim() - 2) {
+          continue;
+        }
+        const Stream st = red.primitive().stream();
+        auto is_priv = [&](const array* n) -> bool {
+          return n != nullptr && !claimed.count(n->id()) &&
+              n->primitive().stream() == st && use_count(*n) == 1 &&
+              rope_norm_fold_node_private(*n, 1);
+        };
+        const bool is_f32_form = (red.dtype() == float32);
+        const array* out_node = &red;
+        const array* red_sq = nullptr;
+        if (is_f32_form) {
+          if (!is_priv(&red)) {
+            continue;
+          }
+          auto* c1p = consumer_of.find(red.id());
+          const array* c1 = (c1p != nullptr) ? *c1p : nullptr;
+          const array* c2 = c1;
+          if (c1 != nullptr && is_op(c1, typeid(Squeeze)) && is_priv(c1) &&
+              c1->dtype() == float32 && c1->size() == red.size()) {
+            red_sq = c1;
+            auto* c2p = consumer_of.find(c1->id());
+            c2 = (c2p != nullptr) ? *c2p : nullptr;
+          }
+          if (c2 == nullptr || !is_op(c2, typeid(AsType)) ||
+              claimed.count(c2->id()) || c2->primitive().stream() != st ||
+              c2->dtype() != bfloat16 || c2->size() != red.size()) {
+            continue;
+          }
+          out_node = c2;
+        } else {
+          if (is_priv(&red)) {
+            auto* c1p = consumer_of.find(red.id());
+            const array* c1 = (c1p != nullptr) ? *c1p : nullptr;
+            if (c1 != nullptr && is_op(c1, typeid(Squeeze)) &&
+                !claimed.count(c1->id()) && c1->primitive().stream() == st &&
+                c1->dtype() == bfloat16 && c1->size() == red.size()) {
+              out_node = c1;
+            }
+          }
+        }
+        const array* mul = lookup(red.inputs()[0]);
+        if (mul == nullptr || !is_op(mul, typeid(Multiply)) || !is_priv(mul) ||
+            mul->dtype() != red.dtype() || mul->ndim() != red.ndim() ||
+            mul->inputs().size() != 2) {
+          continue;
+        }
+        const int64_t d_dim = mul->shape(-1);
+        const int64_t top_k = mul->shape(-2);
+        if (d_dim < 8 || (d_dim % 8) != 0 || top_k < 2 || top_k > 16) {
+          continue;
+        }
+        const int64_t m_tokens = mul->size() / (top_k * d_dim);
+        if (m_tokens < 1 || m_tokens > 16 ||
+            static_cast<int64_t>(out_node->size()) != m_tokens * d_dim ||
+            out_node->ndim() < 1 || out_node->shape(-1) != d_dim) {
+          continue;
+        }
+        const int64_t index_count = m_tokens * top_k;
+        auto match_scores = [&](const array& inp,
+                                const array*& out_scores,
+                                std::uintptr_t& out_parent_id) -> bool {
+          const array* bcast = lookup(inp);
+          if (bcast == nullptr || !is_op(bcast, typeid(Broadcast)) ||
+              bcast->inputs().size() != 1) {
+            return false;
+          }
+          const array& bsrc = bcast->inputs()[0];
+          if (bsrc.dtype() != red.dtype() || bsrc.ndim() != mul->ndim() ||
+              bsrc.shape(-1) != 1 || bsrc.shape(-2) != top_k ||
+              static_cast<int64_t>(bsrc.size()) != index_count) {
+            return false;
+          }
+          const array* mid = lookup(bsrc);
+          if (mid != nullptr &&
+              (is_op(mid, typeid(ExpandDims)) || is_op(mid, typeid(Reshape))) &&
+              mid->inputs().size() == 1 &&
+              mid->inputs()[0].dtype() == red.dtype() &&
+              static_cast<int64_t>(mid->inputs()[0].size()) == index_count) {
+            out_scores = &mid->inputs()[0];
+            out_parent_id = mid->id();
+          } else {
+            out_scores = &bsrc;
+            out_parent_id = bcast->id();
+          }
+          return true;
+        };
+        const array* scores = nullptr;
+        const array* exp_in = nullptr;
+        std::uintptr_t scores_parent_id = 0;
+        if (match_scores(mul->inputs()[1], scores, scores_parent_id)) {
+          exp_in = &mul->inputs()[0];
+        } else if (match_scores(mul->inputs()[0], scores, scores_parent_id)) {
+          exp_in = &mul->inputs()[1];
+        } else {
+          continue;
+        }
+        const array* g_f32 = nullptr;
+        const array* exp_bf16 = exp_in;
+        if (is_f32_form) {
+          g_f32 = lookup(*exp_in);
+          if (g_f32 == nullptr || !is_op(g_f32, typeid(AsType)) ||
+              !is_priv(g_f32) || g_f32->dtype() != float32 ||
+              g_f32->inputs().size() != 1 ||
+              g_f32->inputs()[0].dtype() != bfloat16) {
+            continue;
+          }
+          exp_bf16 = &g_f32->inputs()[0];
+        } else if (exp_bf16->dtype() != bfloat16) {
+          continue;
+        }
+        const array* g_sq = nullptr;
+        const array* g_cand = lookup(*exp_bf16);
+        if (g_cand != nullptr && is_op(g_cand, typeid(Squeeze)) &&
+            is_priv(g_cand) && g_cand->dtype() == bfloat16 &&
+            g_cand->inputs().size() == 1 && g_cand->size() == mul->size()) {
+          g_sq = g_cand;
+          g_cand = lookup(g_sq->inputs()[0]);
+        }
+        if (g_cand == nullptr || !is_op(g_cand, typeid(GatherQMM)) ||
+            !is_priv(g_cand) || g_cand->dtype() != bfloat16 ||
+            g_cand->inputs().size() != 6 || g_cand->ndim() < 2 ||
+            g_cand->shape(-2) != 1 || g_cand->shape(-1) != d_dim ||
+            static_cast<int64_t>(g_cand->size()) != index_count * d_dim) {
+          continue;
+        }
+        const auto [gs, bits, mode, tr, ls, rs] =
+            static_cast<const GatherQMM&>(g_cand->primitive()).state();
+        (void)ls;
+        if (mode != QuantizationMode::Affine || bits != 4 || gs != 64 ||
+            !tr || rs) {
+          continue;
+        }
+        const array& x = g_cand->inputs()[0];
+        const array& w = g_cand->inputs()[1];
+        const array& s = g_cand->inputs()[2];
+        const array& b = g_cand->inputs()[3];
+        const array& lhs = g_cand->inputs()[4];
+        const array& rhs = g_cand->inputs()[5];
+        if (x.dtype() != bfloat16 || x.ndim() < 2 || x.shape(-2) != 1 ||
+            s.dtype() != bfloat16 || b.dtype() != bfloat16 ||
+            lhs.dtype() != uint32 || rhs.dtype() != uint32 ||
+            static_cast<int64_t>(lhs.size()) != index_count ||
+            static_cast<int64_t>(rhs.size()) != index_count) {
+          continue;
+        }
+        const int64_t k_dim = x.shape(-1);
+        if (k_dim < 64 || (k_dim % 64) != 0) {
+          continue;
+        }
+        const bool lhs_zero = is_const_zero_lhs(lhs);
+        const bool lhs_ident = !lhs_zero && is_identity_lhs(lhs, index_count);
+        if (lhs_ident &&
+            static_cast<int64_t>(x.size()) != index_count * k_dim) {
+          continue;
+        }
+        if (lhs_zero && static_cast<int64_t>(x.size()) < k_dim) {
+          continue;
+        }
+        const Device* dev = stream_device(red);
+        if (dev == nullptr) {
+          continue;
+        }
+        auto& mut_dev = device(st.device.index);
+        const auto& caps = dev->capabilities();
+        if (!caps.storage_buffer_16bit_access || !caps.shader_int16 ||
+            (caps.subgroup_size != 32u &&
+             caps.subgroup_size_32_admitted_max_wg < 256u) ||
+            (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) == 0u ||
+            caps.max_compute_work_group_invocations < 256u ||
+            caps.max_compute_work_group_size[0] < 256u ||
+            mut_dev.compute().binding_limit() < 8u) {
+          continue;
+        }
+        std::vector<GatherQmmWsumFold::ReplayStep> replay;
+        replay.reserve(8);
+        if (lhs_zero || lhs_ident) {
+          std::vector<const array*> chain;
+          const array* cur = &lhs;
+          bool ok_chain = false;
+          for (int hop = 0; hop < 4; ++hop) {
+            const array* tn = lookup(*cur);
+            if (!is_priv(tn)) {
+              break;
+            }
+            chain.push_back(tn);
+            if (is_op(tn, typeid(Arange))) {
+              ok_chain = true;
+              break;
+            }
+            if (tn->inputs().size() != 1) {
+              break;
+            }
+            cur = &tn->inputs()[0];
+          }
+          if (ok_chain) {
+            for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+              replay.push_back(GatherQmmWsumFold::ReplayStep{
+                  **it, (*it)->primitive_ptr(), (*it)->inputs()});
+            }
+          }
+        }
+        replay.push_back(GatherQmmWsumFold::ReplayStep{
+            *g_cand, g_cand->primitive_ptr(), g_cand->inputs()});
+        if (g_sq != nullptr) {
+          replay.push_back(GatherQmmWsumFold::ReplayStep{
+              *g_sq, g_sq->primitive_ptr(), g_sq->inputs()});
+        }
+        if (g_f32 != nullptr) {
+          replay.push_back(GatherQmmWsumFold::ReplayStep{
+              *g_f32, g_f32->primitive_ptr(), g_f32->inputs()});
+        }
+        replay.push_back(GatherQmmWsumFold::ReplayStep{
+            *mul, mul->primitive_ptr(), mul->inputs()});
+        if (out_node != &red) {
+          replay.push_back(GatherQmmWsumFold::ReplayStep{
+              red, red.primitive_ptr(), red.inputs()});
+        }
+        if (red_sq != nullptr && out_node != red_sq) {
+          replay.push_back(GatherQmmWsumFold::ReplayStep{
+              *red_sq, red_sq->primitive_ptr(), red_sq->inputs()});
+        }
+        const size_t fi = state->gather_wsum_folds.size();
+        for (const auto& step : replay) {
+          state->gather_wsum_roles.put_if_absent(
+              step.node.id(), static_cast<uint32_t>(fi));
+          claimed.put_if_absent(step.node.id(), 1);
+        }
+        state->gather_wsum_roles.put_if_absent(
+            out_node->id(),
+            EagerFusionState::kGatherWsumFireBit | static_cast<uint32_t>(fi));
+        claimed.put_if_absent(out_node->id(), 1);
+        state->gather_wsum_folds.push_back(GatherQmmWsumFold{
+            *out_node,
+            x,
+            w,
+            s,
+            b,
+            (lhs_zero || lhs_ident) ? std::optional<array>{}
+                                    : std::optional<array>{lhs},
+            rhs,
+            *scores,
+            g_cand->id(),
+            scores_parent_id,
+            static_cast<uint32_t>(m_tokens),
+            static_cast<uint32_t>(top_k),
+            static_cast<uint32_t>(d_dim),
+            static_cast<uint32_t>(k_dim),
+            is_f32_form,
+            !is_f32_form,
+            lhs_ident,
+            lhs_zero,
+            std::move(replay),
+            GatherQmmWsumFold::State::pending});
+      }
+    }
+  }
   // MoE weighted expert combination fold:
   //   Reduce(Sum, Multiply(experts, Broadcast([ExpandDims|Reshape](scores))), axis=-2)
   //   [optional: -> Squeeze -> Add(..., addend)]
@@ -6371,11 +8122,13 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         return it == single_consumer.end() ? nullptr : it->second;
       };
       for (const auto& red : tape) {
-        if (!is_op(&red, typeid(Reduce)) || red.dtype() != bfloat16 ||
+        if (!is_op(&red, typeid(Reduce)) ||
+            (red.dtype() != bfloat16 && red.dtype() != float32) ||
             claimed.count(red.id()) || red.ndim() < 2 ||
             red.inputs().size() != 1) {
           continue;
         }
+        const bool is_f32_acc = (red.dtype() == float32);
         const auto& red_prim = static_cast<const Reduce&>(red.primitive());
         const auto& [reduce_type, axes] = red_prim.state();
         if (reduce_type != Reduce::Sum) {
@@ -6386,7 +8139,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         }
         const array* mul = lookup(red.inputs()[0]);
         if (mul == nullptr || !is_op(mul, typeid(Multiply)) ||
-            claimed.count(mul->id()) || mul->dtype() != bfloat16 ||
+            claimed.count(mul->id()) || mul->dtype() != red.dtype() ||
             mul->ndim() != red.ndim() || mul->inputs().size() != 2 ||
             use_count(*mul) != 1 || !rope_norm_fold_node_private(*mul, 1)) {
           continue;
@@ -6408,6 +8161,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             !dev->capabilities().shader_int16) {
           continue;
         }
+        const Dtype score_dt = is_f32_acc ? float32 : bfloat16;
         // Identify (experts, scores) among mul's two inputs.
         auto match_scores = [&](const array& inp,
                                 const array*& out_scores,
@@ -6418,7 +8172,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             return false;
           }
           const array& bsrc = bcast->inputs()[0];
-          if (bsrc.dtype() != bfloat16 || bsrc.ndim() != mul->ndim() ||
+          if (bsrc.dtype() != score_dt || bsrc.ndim() != mul->ndim() ||
               bsrc.shape(-1) != 1 || bsrc.shape(-2) != k_exp ||
               bsrc.size() != n_rows * k_exp) {
             return false;
@@ -6428,7 +8182,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           if (mid != nullptr &&
               (is_op(mid, typeid(ExpandDims)) || is_op(mid, typeid(Reshape))) &&
               mid->inputs().size() == 1 &&
-              mid->inputs()[0].dtype() == bfloat16 &&
+              mid->inputs()[0].dtype() == score_dt &&
               mid->inputs()[0].size() == n_rows * k_exp) {
             out_scores = &mid->inputs()[0];
             out_parent_id = mid->id();
@@ -6439,26 +8193,73 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           return true;
         };
         const array* scores = nullptr;
-        const array* experts = nullptr;
+        const array* experts_in = nullptr;
         std::uintptr_t scores_parent_id = 0;
         if (match_scores(mul->inputs()[1], scores, scores_parent_id)) {
-          experts = &mul->inputs()[0];
+          experts_in = &mul->inputs()[0];
         } else if (match_scores(mul->inputs()[0], scores, scores_parent_id)) {
-          experts = &mul->inputs()[1];
+          experts_in = &mul->inputs()[1];
         } else {
           continue;
+        }
+        const array* experts = experts_in;
+        const array* cast_exp = nullptr;
+        if (is_f32_acc) {
+          // F32 accumulation path requires experts to come from AsType(bf16 -> f32).
+          cast_exp = lookup(*experts_in);
+          if (cast_exp == nullptr || !is_op(cast_exp, typeid(AsType)) ||
+              claimed.count(cast_exp->id()) || cast_exp->inputs().size() != 1 ||
+              use_count(*cast_exp) != 1 ||
+              !rope_norm_fold_node_private(*cast_exp, 1)) {
+            continue;
+          }
+          experts = &cast_exp->inputs()[0];
         }
         if (experts->dtype() != bfloat16 || experts->shape() != mul->shape()) {
           continue;
         }
-        // Check optional trailing [Squeeze ->] Add(..., addend).
-        const array* out_node = &red;
-        std::optional<array> addend;
         std::vector<MoeWeightedSumFold::ReplayStep> replay;
+        if (cast_exp != nullptr) {
+          replay.push_back(MoeWeightedSumFold::ReplayStep{
+              *cast_exp, cast_exp->primitive_ptr(), cast_exp->inputs()});
+        }
         replay.push_back(MoeWeightedSumFold::ReplayStep{
             *mul, mul->primitive_ptr(), mul->inputs()});
-        if (use_count(red) == 1 && rope_norm_fold_node_private(red, 1)) {
-          const array* c1 = get_single_consumer(red);
+        const array* bf16_sum_node = &red;
+        if (is_f32_acc) {
+          // F32 Reduce must feed [optional Squeeze ->] AsType(f32 -> bf16).
+          if (use_count(red) != 1 || !rope_norm_fold_node_private(red, 1)) {
+            continue;
+          }
+          const array* c0 = get_single_consumer(red);
+          const array* pre_sqz = nullptr;
+          const array* cast_cand = c0;
+          if (c0 != nullptr && is_op(c0, typeid(Squeeze)) &&
+              !claimed.count(c0->id()) && use_count(*c0) == 1 &&
+              rope_norm_fold_node_private(*c0, 1)) {
+            pre_sqz = c0;
+            cast_cand = get_single_consumer(*c0);
+          }
+          if (cast_cand == nullptr || !is_op(cast_cand, typeid(AsType)) ||
+              claimed.count(cast_cand->id()) ||
+              cast_cand->dtype() != bfloat16 ||
+              cast_cand->size() != red.size()) {
+            continue;
+          }
+          replay.push_back(MoeWeightedSumFold::ReplayStep{
+              red, red.primitive_ptr(), red.inputs()});
+          if (pre_sqz != nullptr) {
+            replay.push_back(MoeWeightedSumFold::ReplayStep{
+                *pre_sqz, pre_sqz->primitive_ptr(), pre_sqz->inputs()});
+          }
+          bf16_sum_node = cast_cand;
+        }
+        // Check optional trailing [Squeeze ->] Add(..., addend).
+        const array* out_node = bf16_sum_node;
+        std::optional<array> addend;
+        if (use_count(*bf16_sum_node) == 1 &&
+            rope_norm_fold_node_private(*bf16_sum_node, 1)) {
+          const array* c1 = get_single_consumer(*bf16_sum_node);
           const array* sqz = nullptr;
           const array* add_cand = c1;
           if (c1 != nullptr && is_op(c1, typeid(Squeeze)) &&
@@ -6467,7 +8268,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             sqz = c1;
             add_cand = get_single_consumer(*c1);
           }
-          const array* tail = sqz != nullptr ? sqz : &red;
+          const array* tail = sqz != nullptr ? sqz : bf16_sum_node;
           if (add_cand != nullptr && is_op(add_cand, typeid(Add)) &&
               !claimed.count(add_cand->id()) && add_cand->dtype() == bfloat16 &&
               add_cand->size() == red.size() && add_cand->inputs().size() == 2) {
@@ -6481,7 +8282,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
                 other->shape() == add_cand->shape() &&
                 other->id() != tail->id()) {
               replay.push_back(MoeWeightedSumFold::ReplayStep{
-                  red, red.primitive_ptr(), red.inputs()});
+                  *bf16_sum_node,
+                  bf16_sum_node->primitive_ptr(),
+                  bf16_sum_node->inputs()});
               if (sqz != nullptr) {
                 replay.push_back(MoeWeightedSumFold::ReplayStep{
                     *sqz, sqz->primitive_ptr(), sqz->inputs()});
@@ -6507,6 +8310,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             static_cast<uint32_t>(n_rows),
             static_cast<uint32_t>(k_exp),
             static_cast<uint32_t>(d_dim),
+            is_f32_acc,
             std::move(replay),
             MoeWeightedSumFold::State::pending});
       }
@@ -6733,6 +8537,167 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             static_cast<uint32_t>(num_experts),
             static_cast<uint32_t>(top_k),
             renorm,
+            false,
+            std::move(pre_replay),
+            std::move(post_skips),
+            MoeRouterFold::State::pending});
+      }
+      // Mode 1 (f32 top-K then softmax):
+      //   inds   = [StopGradient](Slice(ArgPartition(Negative(logits), K-1, -1), [..., 0:K]))
+      //   scores = Softmax(GatherAxis(logits, inds, axis=-1), axis=-1)
+      // Matched backwards from Softmax(f32) using only O(1) lookup() (zero
+      // consumer-map heap allocations). Replaces 5 GPU dispatches with one
+      // MoeSoftmaxTopkRenormBF16 (flags=2) dispatch.
+      for (const auto& sm_out : tape) {
+        if (sm_out.dtype() != float32 || !sm_out.has_primitive() ||
+            sm_out.inputs().size() != 1 || sm_out.ndim() < 1 ||
+            claimed.count(sm_out.id()) || !is_op(&sm_out, typeid(Softmax))) {
+          continue;
+        }
+        const int64_t top_k = sm_out.shape(-1);
+        if (top_k < 1 || top_k > 16) {
+          continue;
+        }
+        const Stream st = sm_out.primitive().stream();
+        const array* ga = lookup(sm_out.inputs()[0]);
+        if (ga == nullptr || !is_op(ga, typeid(GatherAxis)) ||
+            claimed.count(ga->id()) || ga->primitive().stream() != st ||
+            ga->dtype() != float32 || ga->inputs().size() != 2 ||
+            ga->shape() != sm_out.shape() ||
+            static_cast<const GatherAxis&>(ga->primitive()).state() !=
+                static_cast<int>(sm_out.ndim()) - 1 ||
+            use_count(*ga) != 1 || !rope_norm_fold_node_private(*ga, 1)) {
+          continue;
+        }
+        const array& logits = ga->inputs()[0];
+        if (logits.dtype() != float32 || logits.ndim() != sm_out.ndim()) {
+          continue;
+        }
+        const int64_t num_experts = logits.shape(-1);
+        if (num_experts < 2 || num_experts > 256 || top_k >= num_experts) {
+          continue;
+        }
+        const int64_t n_rows = logits.size() / num_experts;
+        if (n_rows < 1 ||
+            static_cast<uint64_t>(n_rows) > kMaxComputeGroupCountX ||
+            sm_out.size() != n_rows * top_k) {
+          continue;
+        }
+        const array* inds_node = lookup(ga->inputs()[1]);
+        if (inds_node == nullptr || claimed.count(inds_node->id()) ||
+            inds_node->primitive().stream() != st ||
+            inds_node->dtype() != uint32 ||
+            inds_node->shape() != sm_out.shape()) {
+          continue;
+        }
+        const array* sl = inds_node;
+        bool sl_skipped = false;
+        if (is_op(inds_node, typeid(StopGradient)) &&
+            inds_node->inputs().size() == 1) {
+          const array* sl_cand = lookup(inds_node->inputs()[0]);
+          if (sl_cand == nullptr || claimed.count(sl_cand->id()) ||
+              sl_cand->primitive().stream() != st ||
+              use_count(*sl_cand) != 1 ||
+              !rope_norm_fold_node_private(*sl_cand, 1)) {
+            continue;
+          }
+          sl = sl_cand;
+          sl_skipped = true;
+        }
+        if (!is_op(sl, typeid(Slice)) || sl->inputs().size() != 1 ||
+            sl->dtype() != uint32 || sl->ndim() != logits.ndim()) {
+          continue;
+        }
+        const auto [sl_start, sl_stop, sl_strides] =
+            static_cast<const Slice&>(sl->primitive()).state();
+        bool sl_ok = (sl_start.size() == logits.ndim() &&
+                      sl_stop.size() == logits.ndim() &&
+                      sl_strides.size() == logits.ndim());
+        for (size_t d = 0; sl_ok && d < logits.ndim(); ++d) {
+          if (sl_strides[d] != 1) {
+            sl_ok = false;
+          } else if (d + 1 < logits.ndim()) {
+            if (sl_start[d] != 0 || sl_stop[d] != logits.shape(d)) {
+              sl_ok = false;
+            }
+          } else {
+            if (sl_start[d] != 0 || sl_stop[d] != top_k) {
+              sl_ok = false;
+            }
+          }
+        }
+        if (!sl_ok) {
+          continue;
+        }
+        const array* argp = lookup(sl->inputs()[0]);
+        if (argp == nullptr || !is_op(argp, typeid(ArgPartition)) ||
+            claimed.count(argp->id()) || argp->primitive().stream() != st ||
+            argp->inputs().size() != 1 || use_count(*argp) != 1 ||
+            !rope_norm_fold_node_private(*argp, 1)) {
+          continue;
+        }
+        const auto [kth, ap_axis] =
+            static_cast<const ArgPartition&>(argp->primitive()).state();
+        if (ap_axis != static_cast<int>(logits.ndim()) - 1 ||
+            static_cast<int64_t>(kth) + 1 != top_k) {
+          continue;
+        }
+        const array* neg = lookup(argp->inputs()[0]);
+        if (neg == nullptr || !is_op(neg, typeid(Negative)) ||
+            claimed.count(neg->id()) || neg->primitive().stream() != st ||
+            neg->dtype() != float32 || neg->inputs().size() != 1 ||
+            neg->shape() != logits.shape() ||
+            neg->inputs()[0].id() != logits.id() || use_count(*neg) != 1 ||
+            !rope_norm_fold_node_private(*neg, 1)) {
+          continue;
+        }
+        const Device* dev = stream_device(sm_out);
+        if (dev == nullptr) {
+          continue;
+        }
+        const auto& caps = dev->capabilities();
+        if (!caps.storage_buffer_16bit_access || !caps.shader_int16 ||
+            (caps.subgroup_size != 32u && !caps.subgroup_size_32_wide_admitted &&
+             caps.subgroup_size_32_admitted_max_wg < 256u) ||
+            (caps.subgroup_operations & kMrSgOps) != kMrSgOps ||
+            caps.max_compute_work_group_invocations < 256u ||
+            caps.max_compute_work_group_size[0] < 256u) {
+          continue;
+        }
+        const size_t fi = state->moe_router_folds.size();
+        std::vector<MoeRouterFold::ReplayStep> pre_replay;
+        pre_replay.reserve(sl_skipped ? 3 : 2);
+        pre_replay.push_back(MoeRouterFold::ReplayStep{
+            *neg, neg->primitive_ptr(), neg->inputs()});
+        pre_replay.push_back(MoeRouterFold::ReplayStep{
+            *argp, argp->primitive_ptr(), argp->inputs()});
+        if (sl_skipped) {
+          pre_replay.push_back(MoeRouterFold::ReplayStep{
+              *sl, sl->primitive_ptr(), sl->inputs()});
+        }
+        std::vector<array> post_skips;
+        post_skips.reserve(2);
+        post_skips.push_back(*ga);
+        post_skips.push_back(sm_out);
+        for (const auto& step : pre_replay) {
+          state->moe_router_skip_roles.put_if_absent(step.node.id(), fi);
+          claimed.put_if_absent(step.node.id(), 1);
+        }
+        for (const auto& ps : post_skips) {
+          state->moe_router_skip_roles.put_if_absent(ps.id(), fi);
+          claimed.put_if_absent(ps.id(), 1);
+        }
+        state->moe_router_roles.put_if_absent(inds_node->id(), fi);
+        claimed.put_if_absent(inds_node->id(), 1);
+        state->moe_router_folds.push_back(MoeRouterFold{
+            logits,
+            *inds_node,
+            sm_out,
+            static_cast<uint32_t>(n_rows),
+            static_cast<uint32_t>(num_experts),
+            static_cast<uint32_t>(top_k),
+            false,
+            true,
             std::move(pre_replay),
             std::move(post_skips),
             MoeRouterFold::State::pending});
@@ -7062,6 +9027,382 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             add_node.primitive_ptr(),
             add_node.inputs(),
             UnitWeightFold::State::pending});
+      }
+    }
+  }
+  // Fused bf16-weight -> f32-logits router matmul fold:
+  //   out = [Unflatten/Reshape](Matmul([Flatten/Reshape](AsType(f32, x_bf16)),
+  //                                    AsType(f32, Transpose(w_bf16, {1, 0}))))
+  // Eliminates CopyGeneralBF16 (weight transpose) + 2x CastBF16F32 by reading
+  // bf16 x and row-major bf16 w directly in Qwen4RouterScoresF32 (flags=1).
+  // Default ON; MLX_OMARCHY_ROUTER_BF16W_FUSE=0 disables.
+  {
+    const char* rb_env = omarchy::env_str("MLX_OMARCHY_ROUTER_BF16W_FUSE");
+    const bool rb_enabled =
+        (rb_env == nullptr || rb_env[0] == '\0' ||
+         std::strcmp(rb_env, "0") != 0);
+    if (rb_enabled) {
+      auto use_count = [&](const array& value) {
+        auto* it = uses.find(value.id());
+        return it == nullptr ? size_t{0} : *it;
+      };
+      constexpr VkSubgroupFeatureFlags kRbSgOps =
+          VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+      for (const auto& mm : tape) {
+        if (mm.dtype() != float32 || mm.ndim() != 2 || mm.inputs().size() != 2 ||
+            !mm.has_primitive() || mm.size() == 0 || claimed.count(mm.id()) ||
+            !is_op(&mm, typeid(Matmul))) {
+          continue;
+        }
+        const int64_t m_rows = mm.shape(0);
+        const int64_t e_exp = mm.shape(1);
+        // Measured crossover vs MatmulF32 coopmat: 1.85x-19.9x faster for
+        // M <= 64 (4.7x at M=1 decode), break-even near M=128.
+        if (m_rows < 1 || m_rows > 64 || e_exp < 1 || e_exp > 256) {
+          continue;
+        }
+        const Stream st = mm.primitive().stream();
+        auto is_priv = [&](const array* n) -> bool {
+          return n != nullptr && !claimed.count(n->id()) &&
+              n->primitive().stream() == st && use_count(*n) == 1 &&
+              rope_norm_fold_node_private(*n, 1);
+        };
+        // RHS: AsType(f32, Transpose(w_bf16, {1, 0}))
+        const array* f_node = lookup(mm.inputs()[1]);
+        if (f_node == nullptr || !is_op(f_node, typeid(AsType)) ||
+            !is_priv(f_node) || f_node->dtype() != float32 ||
+            f_node->inputs().size() != 1 ||
+            f_node->inputs()[0].dtype() != bfloat16) {
+          continue;
+        }
+        const array* e_node = lookup(f_node->inputs()[0]);
+        if (e_node == nullptr || !is_op(e_node, typeid(Transpose)) ||
+            !is_priv(e_node) || e_node->dtype() != bfloat16 ||
+            e_node->inputs().size() != 1) {
+          continue;
+        }
+        const auto& t_axes =
+            static_cast<const Transpose&>(e_node->primitive()).state();
+        if (t_axes.size() != 2 || t_axes[0] != 1 || t_axes[1] != 0) {
+          continue;
+        }
+        const array& w_arr = e_node->inputs()[0];
+        if (w_arr.dtype() != bfloat16 || w_arr.ndim() != 2 ||
+            w_arr.shape(0) != e_exp) {
+          continue;
+        }
+        const int64_t k_dim = w_arr.shape(1);
+        if (k_dim < 32 || (k_dim % 8) != 0) {
+          continue;
+        }
+        // LHS: [Flatten/Reshape](AsType(f32, x_bf16))
+        const array* c_node = nullptr;
+        const array* b_cand = lookup(mm.inputs()[0]);
+        if (b_cand != nullptr &&
+            (is_op(b_cand, typeid(Flatten)) ||
+             is_op(b_cand, typeid(Reshape))) &&
+            is_priv(b_cand) && b_cand->dtype() == float32 &&
+            b_cand->inputs().size() == 1 &&
+            b_cand->inputs()[0].dtype() == float32) {
+          c_node = b_cand;
+          b_cand = lookup(c_node->inputs()[0]);
+        }
+        if (b_cand == nullptr || !is_op(b_cand, typeid(AsType)) ||
+            !is_priv(b_cand) || b_cand->dtype() != float32 ||
+            b_cand->inputs().size() != 1 ||
+            b_cand->inputs()[0].dtype() != bfloat16) {
+          continue;
+        }
+        const array& x_arr = b_cand->inputs()[0];
+        if (x_arr.ndim() < 1 || x_arr.shape(-1) != k_dim ||
+            x_arr.size() != m_rows * k_dim) {
+          continue;
+        }
+        const Device* dev = stream_device(mm);
+        if (dev == nullptr) {
+          continue;
+        }
+        const auto& caps = dev->capabilities();
+        if ((caps.subgroup_size != 32u && !caps.subgroup_size_32_wide_admitted &&
+             caps.subgroup_size_32_admitted_max_wg < 128u) ||
+            (caps.subgroup_operations & kRbSgOps) != kRbSgOps ||
+            caps.max_compute_work_group_invocations < 128u ||
+            caps.max_compute_work_group_size[0] < 128u) {
+          continue;
+        }
+        // Optional trailing Unflatten / Reshape on mm.
+        const array* out_node = &mm;
+        bool mm_skipped = false;
+        if (use_count(mm) == 1 && rope_norm_fold_node_private(mm, 1)) {
+          if (auto* cu = consumer_of.find(mm.id());
+              cu != nullptr && *cu != nullptr) {
+            const array* u_cand = *cu;
+            if ((is_op(u_cand, typeid(Unflatten)) ||
+                 is_op(u_cand, typeid(Reshape))) &&
+                !claimed.count(u_cand->id()) &&
+                u_cand->primitive().stream() == st &&
+                u_cand->dtype() == float32 && u_cand->ndim() >= 1 &&
+                u_cand->shape(-1) == e_exp &&
+                u_cand->size() == m_rows * e_exp) {
+              out_node = u_cand;
+              mm_skipped = true;
+            }
+          }
+        }
+        std::vector<Bf16RouterMatmulFold::ReplayStep> replay;
+        replay.reserve(5);
+        replay.push_back(Bf16RouterMatmulFold::ReplayStep{
+            *b_cand, b_cand->primitive_ptr(), b_cand->inputs()});
+        if (c_node != nullptr) {
+          replay.push_back(Bf16RouterMatmulFold::ReplayStep{
+              *c_node, c_node->primitive_ptr(), c_node->inputs()});
+        }
+        replay.push_back(Bf16RouterMatmulFold::ReplayStep{
+            *e_node, e_node->primitive_ptr(), e_node->inputs()});
+        replay.push_back(Bf16RouterMatmulFold::ReplayStep{
+            *f_node, f_node->primitive_ptr(), f_node->inputs()});
+        if (mm_skipped) {
+          replay.push_back(Bf16RouterMatmulFold::ReplayStep{
+              mm, mm.primitive_ptr(), mm.inputs()});
+        }
+        const size_t fi = state->router_bf16w_folds.size();
+        for (const auto& step : replay) {
+          state->router_bf16w_roles.put_if_absent(
+              step.node.id(), static_cast<uint32_t>(fi));
+          claimed.put_if_absent(step.node.id(), 1);
+        }
+        state->router_bf16w_roles.put_if_absent(
+            out_node->id(),
+            EagerFusionState::kRouterBf16wFireBit | static_cast<uint32_t>(fi));
+        claimed.put_if_absent(out_node->id(), 1);
+        state->router_bf16w_folds.push_back(Bf16RouterMatmulFold{
+            *out_node,
+            x_arr,
+            w_arr,
+            b_cand->id(),
+            e_node->id(),
+            static_cast<uint32_t>(m_rows),
+            static_cast<uint32_t>(e_exp),
+            static_cast<uint32_t>(k_dim),
+            std::move(replay),
+            Bf16RouterMatmulFold::State::pending});
+      }
+    }
+  }
+  // Fused FP GatherQMM (nvfp4/mxfp4/mxfp8, m == 1) + InklingSwigluInterleaved:
+  // skips private GatherQMM nodes feeding InklingSwigluInterleaved directly and
+  // computes 0-ULP SoftcappedSwiGLU inside the GatherQMM store epilogue.
+  // Default ON; MLX_OMARCHY_GATHER_FP_SWIGLU=0 disables.
+  {
+    const char* gfs_env = omarchy::env_str("MLX_OMARCHY_GATHER_FP_SWIGLU");
+    const bool gfs_enabled =
+        (gfs_env == nullptr || gfs_env[0] == '\0' ||
+         std::strcmp(gfs_env, "0") != 0);
+    if (gfs_enabled) {
+      auto use_count = [&](const array& value) {
+        auto* it = uses.find(value.id());
+        return it == nullptr ? size_t{0} : *it;
+      };
+      for (const auto& swiglu_node : tape) {
+        if (!is_op(&swiglu_node, typeid(fast::InklingSwigluInterleaved)) ||
+            claimed.count(swiglu_node.id()) ||
+            swiglu_node.dtype() != bfloat16 ||
+            swiglu_node.inputs().size() != 1 || swiglu_node.ndim() < 2) {
+          continue;
+        }
+        const array* gather = lookup(swiglu_node.inputs()[0]);
+        if (gather == nullptr || !is_op(gather, typeid(GatherQMM)) ||
+            claimed.count(gather->id()) || gather->dtype() != bfloat16 ||
+            gather->primitive().stream() != swiglu_node.primitive().stream() ||
+            use_count(*gather) != 1 || !rope_norm_fold_node_private(*gather, 1) ||
+            gather->ndim() < 2 || gather->shape(-2) != 1 ||
+            gather->shape(-1) != swiglu_node.shape(-1) * 2) {
+          continue;
+        }
+        const auto [group_size, bits, mode, transpose, left_sorted, right_sorted] =
+            static_cast<const GatherQMM&>(gather->primitive()).state();
+        (void)left_sorted;
+        if (!transpose || mode == QuantizationMode::Affine || right_sorted) {
+          continue;
+        }
+        const bool fp_layout_ok =
+            (bits == 4 && (group_size == 16 || group_size == 32)) ||
+            (bits == 8 && group_size == 32);
+        const bool has_gs =
+            (mode == QuantizationMode::Nvfp4 && gather->inputs().size() == 6);
+        if (!fp_layout_ok || (gather->inputs().size() != 5 && !has_gs)) {
+          continue;
+        }
+        const array& lhs = gather->inputs()[3 + (has_gs ? 1 : 0)];
+        if (lhs.size() == 0 || lhs.size() >= 16) {
+          continue;
+        }
+        const auto& sp = static_cast<const fast::InklingSwigluInterleaved&>(
+            swiglu_node.primitive());
+        const size_t fi = state->gather_fp_swiglu_folds.size();
+        state->gather_fp_swiglu_skip_roles.put_if_absent(gather->id(), fi);
+        state->gather_fp_swiglu_roles.put_if_absent(swiglu_node.id(), fi);
+        claimed.put_if_absent(gather->id(), 1);
+        claimed.put_if_absent(swiglu_node.id(), 1);
+        state->gather_fp_swiglu_folds.push_back(GatherFpSwigluFold{
+            *gather,
+            gather->primitive_ptr(),
+            gather->inputs(),
+            swiglu_node,
+            sp.gate_cap(),
+            sp.up_cap(),
+            GatherFpSwigluFold::State::pending});
+      }
+    }
+  }
+  // Fused grouped RMSNorm (weight=None) + Reshape + Multiply(weight):
+  //   r1  = [Reshape](x)                         (..., G, D)
+  //   rn  = fast::RMSNorm(r1, scalar_one, eps)   (..., G, D)
+  //   r2  = Reshape(rn)                          (..., G*D)
+  //   out = Multiply(r2, [Broadcast](w))         (..., G*D)
+  // Eliminates the trailing Multiply dispatch and intermediate tensor traffic
+  // via FastRmsNorm(Apple)BF16 with matrix_k = G and flags bit 1 (0-ULP
+  // intermediate bf16 rounding). Default ON; MLX_OMARCHY_GROUPED_RMSNORM_FUSE=0
+  // disables.
+  {
+    const char* gr_env = omarchy::env_str("MLX_OMARCHY_GROUPED_RMSNORM_FUSE");
+    const bool gr_enabled =
+        (gr_env == nullptr || gr_env[0] == '\0' ||
+         std::strcmp(gr_env, "0") != 0);
+    if (gr_enabled) {
+      auto use_count = [&](const array& value) {
+        auto* it = uses.find(value.id());
+        return it == nullptr ? size_t{0} : *it;
+      };
+      for (const auto& mul : tape) {
+        if (mul.dtype() != bfloat16 || mul.ndim() < 1 ||
+            mul.inputs().size() != 2 || !mul.has_primitive() ||
+            mul.size() == 0 || claimed.count(mul.id()) ||
+            !is_op(&mul, typeid(Multiply))) {
+          continue;
+        }
+        const Stream st = mul.primitive().stream();
+        auto is_priv = [&](const array* n) -> bool {
+          return n != nullptr && !claimed.count(n->id()) &&
+              n->primitive().stream() == st && use_count(*n) == 1 &&
+              rope_norm_fold_node_private(*n, 1);
+        };
+        const array* r2_node = nullptr;
+        const array* rn_node = nullptr;
+        int w_slot = -1;
+        for (int slot = 0; slot < 2; ++slot) {
+          const array* cand_r2 = lookup(mul.inputs()[slot]);
+          if (cand_r2 == nullptr || !is_op(cand_r2, typeid(Reshape)) ||
+              !is_priv(cand_r2) || cand_r2->dtype() != bfloat16 ||
+              cand_r2->inputs().size() != 1) {
+            continue;
+          }
+          const array* cand_rn = lookup(cand_r2->inputs()[0]);
+          if (cand_rn == nullptr || !is_op(cand_rn, typeid(fast::RMSNorm)) ||
+              !is_priv(cand_rn) || cand_rn->dtype() != bfloat16 ||
+              cand_rn->inputs().size() != 2 || cand_rn->ndim() < 2) {
+            continue;
+          }
+          r2_node = cand_r2;
+          rn_node = cand_rn;
+          w_slot = 1 - slot;
+          break;
+        }
+        if (rn_node == nullptr || w_slot < 0) {
+          continue;
+        }
+        const int64_t g_dim = rn_node->shape(-1);
+        const int64_t n_groups = rn_node->shape(-2);
+        const int64_t full_dim = n_groups * g_dim;
+        if (n_groups < 2 || g_dim < 32 ||
+            mul.shape(-1) != full_dim || mul.size() != rn_node->size()) {
+          continue;
+        }
+        const int64_t total_rows = rn_node->size() / g_dim;
+        if (total_rows <= 0 ||
+            total_rows > std::numeric_limits<uint32_t>::max() ||
+            full_dim > std::numeric_limits<uint32_t>::max()) {
+          continue;
+        }
+        const array& w_one = rn_node->inputs()[1];
+        if (w_one.dtype() != bfloat16 || w_one.size() != 1 ||
+            w_one.has_primitive()) {
+          continue;
+        }
+        // Optional input Reshape before RMSNorm (zero-copy view: unwrap even
+        // when not skippable, and only skip/claim when private).
+        const array* r1_node = lookup(rn_node->inputs()[0]);
+        bool skip_r1 = false;
+        array x_arr = rn_node->inputs()[0];
+        std::uintptr_t x_parent_id = rn_node->id();
+        if (r1_node != nullptr && is_op(r1_node, typeid(Reshape)) &&
+            r1_node->dtype() == bfloat16 && r1_node->inputs().size() == 1 &&
+            r1_node->inputs()[0].dtype() == bfloat16 &&
+            r1_node->inputs()[0].size() == rn_node->size()) {
+          x_arr = r1_node->inputs()[0];
+          x_parent_id = r1_node->id();
+          skip_r1 = is_priv(r1_node);
+        }
+        // Weight operand: [Broadcast](w_vec) where w_vec has size == G * D.
+        // Broadcast is a zero-copy view (often scheduled outside the GPU
+        // stream), so unwrap without requiring stream match / privacy.
+        const array* bcast_node = lookup(mul.inputs()[w_slot]);
+        bool skip_bcast = false;
+        array w_arr = mul.inputs()[w_slot];
+        std::uintptr_t w_parent_id = mul.id();
+        if (bcast_node != nullptr && is_op(bcast_node, typeid(Broadcast)) &&
+            bcast_node->dtype() == bfloat16 &&
+            bcast_node->inputs().size() == 1) {
+          w_arr = bcast_node->inputs()[0];
+          w_parent_id = bcast_node->id();
+          skip_bcast = is_priv(bcast_node);
+        }
+        if (w_arr.dtype() != bfloat16 || w_arr.size() != full_dim ||
+            w_arr.ndim() < 1 || w_arr.shape(-1) != full_dim) {
+          continue;
+        }
+        const float eps =
+            static_cast<const fast::RMSNorm&>(rn_node->primitive())
+                .state()
+                .second;
+        std::vector<EagerFusionState::GroupedRmsNormFold::ReplayStep> replay;
+        replay.reserve(4);
+        if (skip_r1) {
+          replay.push_back(EagerFusionState::GroupedRmsNormFold::ReplayStep{
+              *r1_node, r1_node->primitive_ptr(), r1_node->inputs()});
+        }
+        replay.push_back(EagerFusionState::GroupedRmsNormFold::ReplayStep{
+            *rn_node, rn_node->primitive_ptr(), rn_node->inputs()});
+        replay.push_back(EagerFusionState::GroupedRmsNormFold::ReplayStep{
+            *r2_node, r2_node->primitive_ptr(), r2_node->inputs()});
+        if (skip_bcast) {
+          replay.push_back(EagerFusionState::GroupedRmsNormFold::ReplayStep{
+              *bcast_node, bcast_node->primitive_ptr(), bcast_node->inputs()});
+        }
+        const size_t fi = state->grouped_rms_folds.size();
+        for (const auto& step : replay) {
+          state->grouped_rms_roles.put_if_absent(
+              step.node.id(), static_cast<uint32_t>(fi));
+          claimed.put_if_absent(step.node.id(), 1);
+        }
+        state->grouped_rms_roles.put_if_absent(
+            mul.id(),
+            EagerFusionState::kGroupedRmsFireBit | static_cast<uint32_t>(fi));
+        claimed.put_if_absent(mul.id(), 1);
+        state->grouped_rms_folds.push_back(EagerFusionState::GroupedRmsNormFold{
+            mul,
+            std::move(x_arr),
+            w_one,
+            std::move(w_arr),
+            x_parent_id,
+            rn_node->id(),
+            w_parent_id,
+            static_cast<uint32_t>(n_groups),
+            static_cast<uint32_t>(g_dim),
+            static_cast<uint32_t>(total_rows),
+            eps,
+            std::move(replay),
+            EagerFusionState::GroupedRmsNormFold::State::pending});
       }
     }
   }
@@ -8138,10 +10479,12 @@ bool dispatch_moe_weighted_sum_fold(
     const Stream& stream) {
   const array& experts = fold.experts;
   const array& scores = fold.scores;
+  const uint32_t score_align = fold.scores_f32 ? 4u : 2u;
   if (experts.data_shared_ptr() == nullptr ||
       scores.data_shared_ptr() == nullptr ||
       !experts.flags().row_contiguous || !scores.flags().row_contiguous ||
-      (experts.offset() % 16u) != 0u || (scores.offset() % 2u) != 0u) {
+      (experts.offset() % 16u) != 0u ||
+      (scores.offset() % score_align) != 0u) {
     return false;
   }
   const bool has_add = fold.addend.has_value();
@@ -8180,7 +10523,7 @@ bool dispatch_moe_weighted_sum_fold(
   params.matrix_m = fold.n_rows;
   params.matrix_n = static_cast<uint32_t>(d8);
   params.matrix_k = fold.k_experts;
-  params.flags = has_add ? 1u : 0u;
+  params.flags = (has_add ? 1u : 0u) | (fold.scores_f32 ? 2u : 0u);
   std::array<ComputeBinding, 4> bindings{
       binding(experts),
       binding(scores),
@@ -8207,8 +10550,9 @@ bool dispatch_moe_router_fold(
     MoeRouterFold& fold,
     const Stream& stream) {
   const array& logits = fold.logits;
+  const uint32_t align = fold.f32_topk_softmax ? 4u : 2u;
   if (logits.data_shared_ptr() == nullptr || !logits.flags().row_contiguous ||
-      (logits.offset() % 2u) != 0u) {
+      (logits.offset() % align) != 0u) {
     return false;
   }
   const uint64_t max32 = std::numeric_limits<uint32_t>::max();
@@ -8243,7 +10587,7 @@ bool dispatch_moe_router_fold(
   params.matrix_m = fold.n_rows;
   params.matrix_n = fold.num_experts;
   params.matrix_k = fold.top_k;
-  params.flags = fold.renorm ? 1u : 0u;
+  params.flags = fold.f32_topk_softmax ? 2u : (fold.renorm ? 1u : 0u);
   std::array<ComputeBinding, 3> bindings{
       binding(logits),
       binding(node),
@@ -8257,6 +10601,7 @@ bool dispatch_moe_router_fold(
       1u);
   fold.logits = array(0.0f);
   fold.inds_out = array(0.0f);
+  fold.scores_out = array(0.0f);
   fold.pre_replay.clear();
   fold.post_skips.clear();
   return true;
@@ -8322,6 +10667,411 @@ bool dispatch_geglu_fold(
   return true;
 }
 
+bool dispatch_gather_qmm_swiglu_fold(
+    array& node,
+    GatherQmmSwigluFold& fold,
+    const Stream& stream) {
+  const array& x = fold.x;
+  const array& gw = fold.gate_w;
+  const array& gs = fold.gate_s;
+  const array& gb = fold.gate_b;
+  const array& uw = fold.up_w;
+  const array& us = fold.up_s;
+  const array& ub = fold.up_b;
+  const array& rhs = fold.rhs;
+  if (x.data_shared_ptr() == nullptr || gw.data_shared_ptr() == nullptr ||
+      gs.data_shared_ptr() == nullptr || gb.data_shared_ptr() == nullptr ||
+      uw.data_shared_ptr() == nullptr || us.data_shared_ptr() == nullptr ||
+      ub.data_shared_ptr() == nullptr || rhs.data_shared_ptr() == nullptr) {
+    return false;
+  }
+  if (!x.flags().row_contiguous || !gw.flags().row_contiguous ||
+      !gs.flags().row_contiguous || !gb.flags().row_contiguous ||
+      !uw.flags().row_contiguous || !us.flags().row_contiguous ||
+      !ub.flags().row_contiguous || !rhs.flags().row_contiguous) {
+    return false;
+  }
+  if ((x.offset() % 16u) != 0u || (gw.offset() % 8u) != 0u ||
+      (uw.offset() % 8u) != 0u || (gs.offset() % 2u) != 0u ||
+      (gb.offset() % 2u) != 0u || (us.offset() % 2u) != 0u ||
+      (ub.offset() % 2u) != 0u || (rhs.offset() % 4u) != 0u) {
+    return false;
+  }
+  uint32_t flags = 0u;
+  const array* lhs_ptr = &rhs;
+  uint32_t lhs_off = 0u;
+  if (fold.lhs_const_zero) {
+    flags |= 2u;
+  } else {
+    if (!fold.lhs || fold.lhs->data_shared_ptr() == nullptr ||
+        (fold.lhs->offset() % 4u) != 0u) {
+      return false;
+    }
+    lhs_ptr = &*fold.lhs;
+    lhs_off = static_cast<uint32_t>(lhs_ptr->offset() / 4u);
+    if (lhs_ptr->flags().row_contiguous) {
+      // dense 1-to-1 lhs_index[batch]
+    } else if (lhs_ptr->data_size() == 1u) {
+      bool all_zero_stride = true;
+      for (int64_t st : lhs_ptr->strides()) {
+        if (st != 0) {
+          all_zero_stride = false;
+          break;
+        }
+      }
+      if (!all_zero_stride) {
+        return false;
+      }
+      flags |= 4u;
+    } else {
+      return false;
+    }
+  }
+  const uint64_t wg_per_batch = (static_cast<uint64_t>(fold.n_dim) + 7u) / 8u;
+  const uint64_t total_wgs = static_cast<uint64_t>(fold.index_count) * wg_per_batch;
+  const uint64_t max32 = std::numeric_limits<uint32_t>::max();
+  if (total_wgs == 0u || total_wgs > max32 ||
+      (x.offset() / 2u) > max32 || (gw.offset() / 4u) > max32 ||
+      (uw.offset() / 4u) > max32 || (gs.offset() / 2u) > max32 ||
+      (gb.offset() / 2u) > max32 || (us.offset() / 2u) > max32 ||
+      (ub.offset() / 2u) > max32 || (rhs.offset() / 4u) > max32) {
+    return false;
+  }
+  auto& encoder = get_command_encoder(stream);
+  const auto& caps = encoder.device().capabilities();
+  if (!caps.storage_buffer_16bit_access || !caps.shader_int16 ||
+      (caps.subgroup_size != 32u && caps.subgroup_size_32_admitted_max_wg < 256u) ||
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) == 0u ||
+      caps.max_compute_work_group_invocations < 256u ||
+      caps.max_compute_work_group_size[0] < 256u ||
+      encoder.device().compute().binding_limit() < 10u) {
+    return false;
+  }
+  node.set_data(allocator().malloc(node.nbytes()));
+  encoder.add_temporary(x);
+  encoder.add_temporary(gw);
+  encoder.add_temporary(gs);
+  encoder.add_temporary(gb);
+  encoder.add_temporary(uw);
+  encoder.add_temporary(us);
+  encoder.add_temporary(ub);
+  encoder.add_temporary(rhs);
+  if (!fold.lhs_const_zero) {
+    encoder.add_temporary(*lhs_ptr);
+  }
+  ComputeParams params{};
+  params.lhs_offset = static_cast<uint32_t>(x.offset() / 2u);
+  params.rhs_offset = static_cast<uint32_t>(gw.offset() / 4u);
+  params.aux_offset = static_cast<uint32_t>(uw.offset() / 4u);
+  params.output_offset = static_cast<uint32_t>(node.offset() / 2u);
+  params.matrix_n = fold.n_dim;
+  params.matrix_k = fold.k_dim;
+  params.flags = flags;
+  params.shape[0] = fold.index_count;
+  params.shape[1] = static_cast<uint32_t>(gs.offset() / 2u);
+  params.shape[2] = static_cast<uint32_t>(gb.offset() / 2u);
+  params.shape[3] = static_cast<uint32_t>(us.offset() / 2u);
+  params.in_strides[0] = static_cast<uint32_t>(ub.offset() / 2u);
+  params.in_strides[1] = lhs_off;
+  params.out_strides[0] = static_cast<uint32_t>(rhs.offset() / 4u);
+  std::array<ComputeBinding, 10> bindings{
+      binding(x),
+      binding(gw),
+      binding(gs),
+      binding(gb),
+      binding(uw),
+      binding(us),
+      binding(ub),
+      binding(*lhs_ptr),
+      binding(rhs),
+      binding(node)};
+  const uint32_t wgs = static_cast<uint32_t>(total_wgs);
+  encoder.dispatch_compute(
+      ComputeKernel::GatherQmmQ4W2R2S8SwigluBF16,
+      bindings,
+      params,
+      std::min(wgs, kMaxComputeGroupCountX),
+      1u,
+      (wgs + kMaxComputeGroupCountX - 1u) / kMaxComputeGroupCountX);
+  fold.out = array(0.0f);
+  fold.x = array(0.0f);
+  fold.gate_w = array(0.0f);
+  fold.gate_s = array(0.0f);
+  fold.gate_b = array(0.0f);
+  fold.up_w = array(0.0f);
+  fold.up_s = array(0.0f);
+  fold.up_b = array(0.0f);
+  fold.lhs.reset();
+  fold.rhs = array(0.0f);
+  fold.replay.clear();
+  return true;
+}
+
+bool dispatch_bf16_router_matmul_fold(
+    array& node,
+    Bf16RouterMatmulFold& fold,
+    const Stream& stream) {
+  const array& x = fold.x;
+  const array& w = fold.w;
+  const uint64_t x_elems =
+      static_cast<uint64_t>(fold.m_rows) * static_cast<uint64_t>(fold.k_dim);
+  const uint64_t w_elems =
+      static_cast<uint64_t>(fold.e_experts) * static_cast<uint64_t>(fold.k_dim);
+  const uint64_t out_elems =
+      static_cast<uint64_t>(fold.m_rows) * static_cast<uint64_t>(fold.e_experts);
+  const uint64_t max32 = std::numeric_limits<uint32_t>::max();
+  if (x.data_shared_ptr() == nullptr || !x.flags().row_contiguous ||
+      (x.offset() % 16u) != 0u || x.size() != x_elems ||
+      w.data_shared_ptr() == nullptr || !w.flags().row_contiguous ||
+      (w.offset() % 16u) != 0u || w.size() != w_elems ||
+      node.size() != out_elems || (x.offset() / 16u) > max32 ||
+      (w.offset() / 16u) > max32) {
+    return false;
+  }
+  const uint32_t gx = (fold.e_experts + 3u) / 4u;
+  const uint32_t gy = fold.m_rows == 1u ? 1u : (fold.m_rows + 3u) / 4u;
+  if (gx == 0u || gy == 0u || gy > 65535u) {
+    return false;
+  }
+  auto& encoder = get_command_encoder(stream);
+  node.set_data(allocator().malloc(node.nbytes()));
+  encoder.add_temporary(x);
+  encoder.add_temporary(w);
+  ComputeParams params{};
+  params.count = fold.e_experts;
+  params.lhs_offset = static_cast<uint32_t>(x.offset() / 16u);
+  params.rhs_offset = static_cast<uint32_t>(w.offset() / 16u);
+  params.output_offset = static_cast<uint32_t>(node.offset() / 4u);
+  params.matrix_m = fold.e_experts;
+  params.matrix_n = fold.k_dim / 8u;
+  params.matrix_k = fold.m_rows;
+  params.flags = 1u;
+  std::array<ComputeBinding, 3> bindings{
+      binding(x),
+      binding(w),
+      binding(node)};
+  encoder.dispatch_compute(
+      ComputeKernel::Qwen4RouterScoresF32,
+      bindings,
+      params,
+      gx,
+      gy,
+      1u);
+  fold.x = array(0.0f);
+  fold.w = array(0.0f);
+  fold.out = array(0.0f);
+  fold.replay.clear();
+  return true;
+}
+
+bool dispatch_gather_qmm_wsum_fold(
+    array& node,
+    GatherQmmWsumFold& fold,
+    const Stream& stream) {
+  const array& x = fold.x;
+  const array& w = fold.w;
+  const array& s = fold.s;
+  const array& b = fold.b;
+  const array& rhs = fold.rhs;
+  const array& scores = fold.scores;
+  const uint64_t index_count =
+      static_cast<uint64_t>(fold.m_tokens) * static_cast<uint64_t>(fold.top_k);
+  const uint64_t out_elems =
+      static_cast<uint64_t>(fold.m_tokens) * static_cast<uint64_t>(fold.n_dim);
+  if (x.data_shared_ptr() == nullptr || w.data_shared_ptr() == nullptr ||
+      s.data_shared_ptr() == nullptr || b.data_shared_ptr() == nullptr ||
+      rhs.data_shared_ptr() == nullptr || scores.data_shared_ptr() == nullptr) {
+    return false;
+  }
+  if (!x.flags().row_contiguous || !w.flags().row_contiguous ||
+      !s.flags().row_contiguous || !b.flags().row_contiguous ||
+      !rhs.flags().row_contiguous || !scores.flags().row_contiguous) {
+    return false;
+  }
+  if (rhs.size() != index_count || scores.size() != index_count ||
+      node.size() != out_elems) {
+    return false;
+  }
+  const uint32_t score_align = fold.w_is_f32 ? 4u : 2u;
+  if ((x.offset() % 16u) != 0u || (w.offset() % 8u) != 0u ||
+      (s.offset() % 2u) != 0u || (b.offset() % 2u) != 0u ||
+      (rhs.offset() % 4u) != 0u || (scores.offset() % score_align) != 0u) {
+    return false;
+  }
+  const array* lhs_ptr = &rhs;
+  uint32_t lhs_off = 0u;
+  if (!fold.lhs_ident && !fold.lhs_zero) {
+    if (!fold.lhs || fold.lhs->data_shared_ptr() == nullptr ||
+        !fold.lhs->flags().row_contiguous ||
+        fold.lhs->size() != index_count || (fold.lhs->offset() % 4u) != 0u) {
+      return false;
+    }
+    lhs_ptr = &*fold.lhs;
+    lhs_off = static_cast<uint32_t>(lhs_ptr->offset() / 4u);
+  }
+  const uint64_t wg_per_tok = (static_cast<uint64_t>(fold.n_dim) + 15u) / 16u;
+  const uint64_t total_wgs = static_cast<uint64_t>(fold.m_tokens) * wg_per_tok;
+  const uint64_t max32 = std::numeric_limits<uint32_t>::max();
+  if (total_wgs == 0u || total_wgs > max32 ||
+      (x.offset() / 2u) > max32 || (w.offset() / 4u) > max32 ||
+      (s.offset() / 2u) > max32 || (b.offset() / 2u) > max32 ||
+      (rhs.offset() / 4u) > max32 ||
+      (scores.offset() / score_align) > max32) {
+    return false;
+  }
+  auto& encoder = get_command_encoder(stream);
+  const auto& caps = encoder.device().capabilities();
+  if (!caps.storage_buffer_16bit_access || !caps.shader_int16 ||
+      (caps.subgroup_size != 32u &&
+       caps.subgroup_size_32_admitted_max_wg < 256u) ||
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) == 0u ||
+      caps.max_compute_work_group_invocations < 256u ||
+      caps.max_compute_work_group_size[0] < 256u ||
+      encoder.device().compute().binding_limit() < 8u) {
+    return false;
+  }
+  node.set_data(allocator().malloc(node.nbytes()));
+  encoder.add_temporary(x);
+  encoder.add_temporary(w);
+  encoder.add_temporary(s);
+  encoder.add_temporary(b);
+  encoder.add_temporary(rhs);
+  encoder.add_temporary(scores);
+  if (!fold.lhs_ident && !fold.lhs_zero) {
+    encoder.add_temporary(*lhs_ptr);
+  }
+  ComputeParams params{};
+  params.lhs_offset = static_cast<uint32_t>(x.offset() / 2u);
+  params.rhs_offset = static_cast<uint32_t>(w.offset() / 4u);
+  params.output_offset = static_cast<uint32_t>(node.offset() / 2u);
+  params.aux_size = static_cast<uint32_t>(scores.offset() / score_align);
+  params.matrix_m = 1u;
+  params.matrix_n = fold.n_dim;
+  params.matrix_k = fold.k_dim;
+  params.flags = 1u | (fold.w_is_f32 ? 2u : 0u) |
+      (fold.prod_round_bf16 ? 4u : 0u) | (fold.lhs_ident ? 8u : 0u) |
+      (fold.lhs_zero ? 16u : 0u);
+  params.dims = fold.top_k;
+  params.shape[0] = fold.m_tokens;
+  params.shape[2] = static_cast<uint32_t>(s.offset() / 2u);
+  params.shape[3] = static_cast<uint32_t>(b.offset() / 2u);
+  params.in_strides[0] = lhs_off;
+  params.out_strides[0] = static_cast<uint32_t>(rhs.offset() / 4u);
+  std::array<ComputeBinding, 8> bindings{
+      binding(x),
+      binding(s),
+      binding(w),
+      binding(node),
+      binding(b),
+      binding(*lhs_ptr),
+      binding(rhs),
+      binding(scores)};
+  const uint32_t wgs = static_cast<uint32_t>(total_wgs);
+  encoder.dispatch_compute(
+      ComputeKernel::GatherQmmQ4W2R4S8BF16,
+      bindings,
+      params,
+      std::min(wgs, kMaxComputeGroupCountX),
+      1u,
+      (wgs + kMaxComputeGroupCountX - 1u) / kMaxComputeGroupCountX);
+  fold.out = array(0.0f);
+  fold.x = array(0.0f);
+  fold.w = array(0.0f);
+  fold.s = array(0.0f);
+  fold.b = array(0.0f);
+  fold.lhs.reset();
+  fold.rhs = array(0.0f);
+  fold.scores = array(0.0f);
+  fold.replay.clear();
+  return true;
+}
+
+bool dispatch_grouped_rms_norm_fold(
+    array& node,
+    EagerFusionState::GroupedRmsNormFold& fold,
+    const Stream& stream) {
+  const array& x = fold.x;
+  const array& w = fold.w;
+  const array& w_one = fold.w_one;
+  const uint64_t expected_elems =
+      static_cast<uint64_t>(fold.total_rows) * static_cast<uint64_t>(fold.group_dim);
+  const uint64_t expected_w =
+      static_cast<uint64_t>(fold.num_groups) * static_cast<uint64_t>(fold.group_dim);
+  const uint64_t max32 = std::numeric_limits<uint32_t>::max();
+  if (x.data_shared_ptr() == nullptr || !x.flags().row_contiguous ||
+      (x.offset() % 2u) != 0u || x.size() != expected_elems ||
+      w.data_shared_ptr() == nullptr || !w.flags().row_contiguous ||
+      (w.offset() % 2u) != 0u || w.size() != expected_w ||
+      w_one.data_shared_ptr() == nullptr || w_one.has_primitive() ||
+      w_one.size() != 1 || w_one.dtype() != bfloat16 ||
+      w_one.data<uint16_t>()[0] != 0x3f80u ||
+      node.size() != expected_elems || (x.offset() / 2u) > max32 ||
+      (w.offset() / 2u) > max32 ||
+      (x.offset() / 2u) + expected_elems > max32 ||
+      (w.offset() / 2u) + expected_w > max32) {
+    return false;
+  }
+  auto& encoder = get_command_encoder(stream);
+  node.set_data(allocator().malloc(node.nbytes()));
+  encoder.add_temporary(x);
+  encoder.add_temporary(w);
+  ComputeParams params{};
+  params.count = fold.total_rows * fold.group_dim;
+  params.lhs_size = static_cast<uint32_t>(expected_w);
+  params.reduce_size = fold.group_dim;
+  params.output_size = fold.total_rows;
+  params.lhs_offset = static_cast<uint32_t>(x.offset() / 2u);
+  params.rhs_offset = static_cast<uint32_t>(w.offset() / 2u);
+  params.output_offset = static_cast<uint32_t>(node.offset() / 2u);
+  params.matrix_k = fold.num_groups;
+  params.flags = 2u;  // 0-ULP intermediate bf16 rounding before weight multiply
+  params.alpha = fold.eps;
+
+  ComputeKernel kernel = ComputeKernel::FastRmsNormBF16;
+  const auto& dev = encoder.device();
+  const auto& caps = dev.capabilities();
+  const bool apple_shape_ok =
+      (fold.group_dim == 256u || fold.group_dim == 2048u ||
+       fold.group_dim == 2560u || fold.group_dim == 4096u) &&
+      (fold.group_dim < 2048u || fold.total_rows <= 64u);
+  const bool apple_env_ok =
+      omarchy::env_str("MLX_OMARCHY_NORM_APPLE") == nullptr ||
+      omarchy::env_flag("MLX_OMARCHY_NORM_APPLE");
+  const bool apple_2560_ok = fold.group_dim != 2560u ||
+      omarchy::env_str("MLX_OMARCHY_NORM_APPLE_2560") == nullptr ||
+      omarchy::env_flag("MLX_OMARCHY_NORM_APPLE_2560");
+  const bool apple_4096_ok = fold.group_dim != 4096u ||
+      omarchy::env_str("MLX_OMARCHY_NORM_APPLE_4096") == nullptr ||
+      omarchy::env_flag("MLX_OMARCHY_NORM_APPLE_4096");
+  const bool sg_ready =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u;
+  if (apple_shape_ok && apple_env_ok && apple_2560_ok && apple_4096_ok &&
+      sg_ready) {
+    kernel = omarchy::env_flag("MLX_OMARCHY_NORM_WG128")
+        ? ComputeKernel::FastRmsNormAppleBF16WG128
+        : ComputeKernel::FastRmsNormAppleBF16;
+    if (omarchy::env_str("MLX_OMARCHY_NORM_VECIO") != nullptr &&
+        !omarchy::env_flag("MLX_OMARCHY_NORM_VECIO")) {
+      params.flags |= 1u;
+    }
+  }
+  const uint32_t dispatch_groups =
+      std::min(params.output_size, kMaxComputeGroupCountX);
+  std::array<ComputeBinding, 4> bindings{
+      binding(x), binding(w), binding(w), binding(node)};
+  encoder.dispatch_compute(kernel, bindings, params, dispatch_groups);
+  fold.x = array(0.0f);
+  fold.w = array(0.0f);
+  fold.w_one = array(0.0f);
+  fold.out = array(0.0f);
+  fold.replay.clear();
+  return true;
+}
+
+
+
 bool try_eval_eager_fusion(array& node, const Stream& stream) {
   static const bool fold_timing =
       std::getenv("MLX_OMARCHY_FOLD_TIMING") != nullptr;
@@ -8373,6 +11123,36 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       return true;
     }
     fold.state = MoeWeightedSumFold::State::failed;
+    auto& encoder = get_command_encoder(stream);
+    for (auto& step : fold.replay) {
+      for (const auto& input : step.inputs) {
+        encoder.add_temporary(input);
+      }
+      std::vector<array> outs{step.node};
+      step.prim->eval_gpu(step.inputs, outs);
+    }
+    fold.replay.clear();
+    return false;
+  }
+  if (auto skip = eager_state->gather_swiglu_skip_roles.find(node.id());
+      skip != nullptr) {
+    return eager_state->gather_swiglu_folds[*skip].state !=
+        GatherQmmSwigluFold::State::failed;
+  }
+  if (auto git = eager_state->gather_swiglu_roles.find(node.id());
+      git != nullptr) {
+    auto& fold = eager_state->gather_swiglu_folds[*git];
+    if (fold.state == GatherQmmSwigluFold::State::done) {
+      return true;
+    }
+    if (fold.state == GatherQmmSwigluFold::State::failed) {
+      return false;
+    }
+    if (dispatch_gather_qmm_swiglu_fold(node, fold, stream)) {
+      fold.state = GatherQmmSwigluFold::State::done;
+      return true;
+    }
+    fold.state = GatherQmmSwigluFold::State::failed;
     auto& encoder = get_command_encoder(stream);
     for (auto& step : fold.replay) {
       for (const auto& input : step.inputs) {
@@ -8447,6 +11227,182 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       skip != nullptr) {
     return eager_state->unit_weight_folds[*skip].state !=
         UnitWeightFold::State::replayed;
+  }
+  if (eager_state->router_bf16w_roles.size() != 0) {
+    if (auto rit = eager_state->router_bf16w_roles.find(node.id());
+        rit != nullptr) {
+      const uint32_t tag = *rit;
+      const uint32_t idx = tag & EagerFusionState::kRouterBf16wIdxMask;
+      auto& fold = eager_state->router_bf16w_folds[idx];
+      if ((tag & EagerFusionState::kRouterBf16wFireBit) == 0u) {
+        return fold.state != Bf16RouterMatmulFold::State::failed;
+      }
+      if (fold.state == Bf16RouterMatmulFold::State::done) {
+        return true;
+      }
+      if (fold.state == Bf16RouterMatmulFold::State::failed) {
+        return false;
+      }
+      if (dispatch_bf16_router_matmul_fold(node, fold, stream)) {
+        fold.state = Bf16RouterMatmulFold::State::done;
+        return true;
+      }
+      fold.state = Bf16RouterMatmulFold::State::failed;
+      auto& encoder = get_command_encoder(stream);
+      for (auto& step : fold.replay) {
+        for (const auto& input : step.inputs) {
+          encoder.add_temporary(input);
+        }
+        std::vector<array> outs{step.node};
+        step.prim->eval_gpu(step.inputs, outs);
+      }
+      fold.replay.clear();
+      return false;
+    }
+  }
+  if (auto skip = eager_state->gather_fp_swiglu_skip_roles.find(node.id());
+      skip != nullptr) {
+    return eager_state->gather_fp_swiglu_folds[*skip].state !=
+        GatherFpSwigluFold::State::failed;
+  }
+  if (auto git = eager_state->gather_fp_swiglu_roles.find(node.id());
+      git != nullptr) {
+    auto& fold = eager_state->gather_fp_swiglu_folds[*git];
+    if (fold.state == GatherFpSwigluFold::State::done) {
+      return true;
+    }
+    if (fold.state == GatherFpSwigluFold::State::failed) {
+      return false;
+    }
+    if (fold.gather_prim &&
+        dispatch_gather_qmm_fp_swiglu(
+            *fold.gather_prim,
+            fold.gather_inputs,
+            fold.gather_node.dtype(),
+            node,
+            fold.gate_cap,
+            fold.up_cap,
+            stream)) {
+      fold.state = GatherFpSwigluFold::State::done;
+      return true;
+    }
+    fold.state = GatherFpSwigluFold::State::failed;
+    auto& encoder = get_command_encoder(stream);
+    for (const auto& input : fold.gather_inputs) {
+      encoder.add_temporary(input);
+    }
+    std::vector<array> g_outs{fold.gather_node};
+    fold.gather_prim->eval_gpu(fold.gather_inputs, g_outs);
+    return false;
+  }
+  if (eager_state->gather_wsum_roles.size() != 0) {
+    if (auto git = eager_state->gather_wsum_roles.find(node.id());
+        git != nullptr) {
+      const uint32_t tag = *git;
+      const uint32_t idx = tag & EagerFusionState::kGatherWsumIdxMask;
+      auto& fold = eager_state->gather_wsum_folds[idx];
+      if ((tag & EagerFusionState::kGatherWsumFireBit) == 0u) {
+        return fold.state != GatherQmmWsumFold::State::failed;
+      }
+      if (fold.state == GatherQmmWsumFold::State::done) {
+        return true;
+      }
+      if (fold.state == GatherQmmWsumFold::State::failed) {
+        return false;
+      }
+      if (dispatch_gather_qmm_wsum_fold(node, fold, stream)) {
+        fold.state = GatherQmmWsumFold::State::done;
+        return true;
+      }
+      fold.state = GatherQmmWsumFold::State::failed;
+      auto& encoder = get_command_encoder(stream);
+      for (auto& step : fold.replay) {
+        for (const auto& input : step.inputs) {
+          encoder.add_temporary(input);
+        }
+        array tmp(step.node.shape(), step.node.dtype(), step.prim, {});
+        std::vector<array> outs{tmp};
+        step.prim->eval_gpu(step.inputs, outs);
+        step.node.copy_shared_buffer(tmp);
+        encoder.add_temporary(step.node);
+      }
+      fold.replay.clear();
+      return false;
+    }
+  }
+  if (eager_state->grouped_rms_roles.size() != 0) {
+    if (auto grit = eager_state->grouped_rms_roles.find(node.id());
+        grit != nullptr) {
+      const uint32_t tag = *grit;
+      const uint32_t idx = tag & EagerFusionState::kGroupedRmsIdxMask;
+      auto& fold = eager_state->grouped_rms_folds[idx];
+      if ((tag & EagerFusionState::kGroupedRmsFireBit) == 0u) {
+        return fold.state != EagerFusionState::GroupedRmsNormFold::State::failed;
+      }
+      if (fold.state == EagerFusionState::GroupedRmsNormFold::State::done) {
+        return true;
+      }
+      if (fold.state == EagerFusionState::GroupedRmsNormFold::State::failed) {
+        return false;
+      }
+      if (dispatch_grouped_rms_norm_fold(node, fold, stream)) {
+        fold.state = EagerFusionState::GroupedRmsNormFold::State::done;
+        return true;
+      }
+      fold.state = EagerFusionState::GroupedRmsNormFold::State::failed;
+      auto& encoder = get_command_encoder(stream);
+      for (auto& step : fold.replay) {
+        for (const auto& input : step.inputs) {
+          encoder.add_temporary(input);
+        }
+        std::vector<array> outs{step.node};
+        step.prim->eval_gpu(step.inputs, outs);
+      }
+      fold.replay.clear();
+      return false;
+    }
+  }
+  if (auto skip = eager_state->norm_gated_skip_roles.find(node.id());
+      skip != nullptr) {
+    return eager_state->norm_gated_folds[*skip].state !=
+        NormGatedFold::State::failed;
+  }
+  if (auto ngit = eager_state->norm_gated_roles.find(node.id());
+      ngit != nullptr) {
+    auto& fold = eager_state->norm_gated_folds[*ngit];
+    if (fold.state == NormGatedFold::State::done) {
+      return true;
+    }
+    if (fold.state == NormGatedFold::State::failed) {
+      return false;
+    }
+    if (dispatch_norm_gated_bf16(
+            fold.x,
+            fold.w,
+            fold.gate,
+            node,
+            fold.eps,
+            fold.sigmoid_only,
+            stream)) {
+      fold.state = NormGatedFold::State::done;
+      fold.x = array(0.0f);
+      fold.w = array(0.0f);
+      fold.gate = array(0.0f);
+      fold.out = array(0.0f);
+      fold.replay.clear();
+      return true;
+    }
+    fold.state = NormGatedFold::State::failed;
+    auto& encoder = get_command_encoder(stream);
+    for (auto& step : fold.replay) {
+      for (const auto& input : step.inputs) {
+        encoder.add_temporary(input);
+      }
+      std::vector<array> outs{step.node};
+      step.prim->eval_gpu(step.inputs, outs);
+    }
+    fold.replay.clear();
+    return false;
   }
   if (auto skip = eager_state->sdpa_transpose_skip_roles.find(node.id());
       skip != eager_state->sdpa_transpose_skip_roles.end()) {

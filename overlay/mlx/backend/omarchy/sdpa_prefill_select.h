@@ -44,9 +44,14 @@ inline bool sdpa_bf16_fast_enabled(
 // twins measured +74% 4B ctx-512 prefill on G13C (#1298, where the
 // default landed) and the BEY-06 ABBA re-measured the tail on both Max
 // parts: +4.2% at ctx 512 on G14C (wash on G13C) but -2.8% at ctx 2048
-// (-3.0% on G13C), ids bit-exact — the epilogue pays only on short
-// prompts, so the default holds the twins to ragged k_len <= 1024 and
-// longer ragged K keeps the composed route. Unset env applies that
+// (-3.0% on G13C), ids bit-exact. A 2026-12-05 G13C re-measurement on
+// the current kernel set supersedes the -3.0% bound: Qwen3-4B-4bit
+// interleaved ABBA at ragged k_len ~1039 is a wash (684.6 vs 684.7
+// tok/s) and the twin's lead grows with K — +7.5% at ~1974 (685.5 vs
+// 637.4) and +15.5% at ~4040 (598.4 vs 518.1), digests identical in
+// every arm — so G13C takes the twins at any k_len like G16S. G14C
+// keeps the measured k_len <= 1024 bound until it is re-measured there.
+// Unset env applies that
 // default on the measured parts (G13C, G14C). On G16S (Apple M4 Pro) the
 // twins win at every measured length, so unset turns them on there at
 // any k_len: isolated causal SDPA (32 query / 8 KV heads, hd 128) drops
@@ -65,12 +70,11 @@ inline bool sdpa_causal_flash_tail_default(
   if (device_name == nullptr) {
     return false;
   }
-  if (std::strstr(device_name, "G16S") != nullptr) {
+  if (std::strstr(device_name, "G16S") != nullptr ||
+      std::strstr(device_name, "G13C") != nullptr) {
     return true;
   }
-  return (std::strstr(device_name, "G13C") != nullptr ||
-          std::strstr(device_name, "G14C") != nullptr) &&
-      k_len <= 1024u;
+  return std::strstr(device_name, "G14C") != nullptr && k_len <= 1024u;
 }
 
 // Dispatch decision for the KV_HEADS=2 K/V amortization of the same

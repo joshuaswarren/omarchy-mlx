@@ -1,15 +1,18 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// Coalesced-state standalone GDN decode kernel for fast::gated_delta_update /
-// fast::gated_delta_update_raw (Dk == Dv == 128, bf16 q/k/v/out, f32 state,
-// T == 1; 1024 threads, 32 subgroups x 32 lanes = 4 Dv rows per subgroup).
+// Multi-WG barrier-free coalesced-state standalone GDN decode kernel for
+// fast::gated_delta_update / fast::gated_delta_update_raw (Dk == Dv == 128,
+// bf16 q/k/v/out, f32 state, T == 1; 128 threads = 4 subgroups x 32 lanes,
+// zero shared memory, zero barriers).
 //
-// Coalescing contract:
-//   Each 32-lane subgroup owns one Dv row per iteration (r = sg, sg+32, sg+64,
-//   sg+96). Lane l reads and writes state[head, r, 4*l .. 4*l+3] as a single
-//   16-byte vec4, so the 32 lanes of a subgroup issue one contiguous 512-byte
-//   transaction per Dv row instead of strided per-thread accesses.
+// Coalescing & parallelism contract:
+//   Grid is (B * Hv, Dv / rows_per_wg, 1) with rows_per_wg in out_strides[0]
+//   (default 16 -> 8 WGs/head, 256 WGs for Hv=32, 4 Dv rows per subgroup).
+//   Each lane l directly loads its own 4 bf16 q/k elements into registers (no
+//   shared arrays, no workgroup barriers) and reads/writes state[head, r,
+//   4*l .. 4*l+3] as a contiguous 16-byte vec4 (one 512-byte coalesced
+//   transaction per subgroup per Dv row), with 2-row state prefetching.
 //   Supports bf16 and f32 A_log (flag bit 9), raw or precomputed bf16 gates
 //   (flag bit 8), and native GQA key-head indexing (in_strides[3] = Hk).
 
@@ -20,7 +23,7 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
-layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer QBuf     { uint16_t v[]; } q_buf;
 layout(set = 0, binding = 1, std430) readonly buffer KBuf     { uint16_t v[]; } k_buf;
@@ -54,13 +57,8 @@ layout(push_constant) uniform Params {
   uint dims;
   uint shape[4];       // [g / a offset, h0 offset, hf offset, unused]
   uint in_strides[4];  // [A_log offset, dt_bias offset, Hv, Hk (0 => equal)]
-  uint out_strides[4];
+  uint out_strides[4]; // [rows_per_wg (0 => 128), unused...]
 } params;
-
-shared float sq[128];
-shared float sk[128];
-shared float skg[128];
-shared float sv[128];
 
 float bf16_load(uint16_t bits) {
   return uintBitsToFloat(uint(bits) << 16u);
@@ -118,6 +116,13 @@ void main() {
     return;
   }
 
+  uint rows_per_wg = params.out_strides[0] != 0u ? params.out_strides[0] : 128u;
+  uint r_start = gl_WorkGroupID.y * rows_per_wg;
+  if (r_start >= 128u) {
+    return;
+  }
+  uint r_end = min(128u, r_start + rows_per_wg);
+
   uint tid = gl_LocalInvocationID.x;
   uint sg = tid >> 5u;
   uint lane = tid & 31u;
@@ -133,53 +138,75 @@ void main() {
   float g = gates.x;
   float beta = gates.y;
 
-  if (tid < 128u) {
-    float q_val = bf16_load(q_buf.v[params.lhs_offset + khead * 128u + tid]);
-    float k_val = bf16_load(k_buf.v[params.rhs_offset + khead * 128u + tid]);
-    float v_val = bf16_load(v_buf.v[params.aux_size + head * 128u + tid]);
-    sq[tid] = q_val;
-    sk[tid] = k_val;
-    skg[tid] = k_val * g;
-    sv[tid] = v_val;
-  }
-  barrier();
+  uint c0 = lane * 4u;
+  uint qbase = params.lhs_offset + khead * 128u + c0;
+  uint kbase = params.rhs_offset + khead * 128u + c0;
+  float sq0 = bf16_load(q_buf.v[qbase + 0u]);
+  float sq1 = bf16_load(q_buf.v[qbase + 1u]);
+  float sq2 = bf16_load(q_buf.v[qbase + 2u]);
+  float sq3 = bf16_load(q_buf.v[qbase + 3u]);
+  float sk0 = bf16_load(k_buf.v[kbase + 0u]);
+  float sk1 = bf16_load(k_buf.v[kbase + 1u]);
+  float sk2 = bf16_load(k_buf.v[kbase + 2u]);
+  float sk3 = bf16_load(k_buf.v[kbase + 3u]);
+  float skg0 = sk0 * g;
+  float skg1 = sk1 * g;
+  float skg2 = sk2 * g;
+  float skg3 = sk3 * g;
 
   uint head_base = head * 128u * 128u;
   uint s_in_base_q = (params.shape[1] + head_base) >> 2u;
   uint s_out_base_q = (params.shape[2] + head_base) >> 2u;
+  uint v_base = params.aux_size + head * 128u;
+  uint y_base = params.output_offset + head * 128u;
 
-  uint c0 = lane * 4u;
-  float skg0 = skg[c0 + 0u];
-  float skg1 = skg[c0 + 1u];
-  float skg2 = skg[c0 + 2u];
-  float skg3 = skg[c0 + 3u];
-  float sk0 = sk[c0 + 0u];
-  float sk1 = sk[c0 + 1u];
-  float sk2 = sk[c0 + 2u];
-  float sk3 = sk[c0 + 3u];
-  float sq0 = sq[c0 + 0u];
-  float sq1 = sq[c0 + 1u];
-  float sq2 = sq[c0 + 2u];
-  float sq3 = sq[c0 + 3u];
+  uint r = r_start + sg;
+  for (; r + 4u < r_end; r += 8u) {
+    uint r0 = r;
+    uint r1 = r + 4u;
+    vec4 w0 = s_in.v[s_in_base_q + r0 * 32u + lane];
+    vec4 w1 = s_in.v[s_in_base_q + r1 * 32u + lane];
+    float v0 = bf16_load(v_buf.v[v_base + r0]);
+    float v1 = bf16_load(v_buf.v[v_base + r1]);
 
-  for (uint r = sg; r < 128u; r += 32u) {
-    vec4 w = s_in.v[s_in_base_q + r * 32u + lane];
-    float kv_part = fma(w.x, skg0,
-                    fma(w.y, skg1,
-                    fma(w.z, skg2, w.w * skg3)));
-    float kv_acc = subgroupAdd(kv_part);
-    float delta = (sv[r] - kv_acc) * beta;
-    float n0 = fma(w.x, g, gdn_dk_term(delta, sk0));
-    float n1 = fma(w.y, g, gdn_dk_term(delta, sk1));
-    float n2 = fma(w.z, g, gdn_dk_term(delta, sk2));
-    float n3 = fma(w.w, g, gdn_dk_term(delta, sk3));
-    s_out.v[s_out_base_q + r * 32u + lane] = vec4(n0, n1, n2, n3);
-    float o_part = fma(n0, sq0,
-                   fma(n1, sq1,
-                   fma(n2, sq2, n3 * sq3)));
-    float o_acc = subgroupAdd(o_part);
+    float kv0 = subgroupAdd(fma(w0.x, skg0, fma(w0.y, skg1, fma(w0.z, skg2, w0.w * skg3))));
+    float kv1 = subgroupAdd(fma(w1.x, skg0, fma(w1.y, skg1, fma(w1.z, skg2, w1.w * skg3))));
+
+    float d0 = (v0 - kv0) * beta;
+    float d1 = (v1 - kv1) * beta;
+
+    float n00 = fma(w0.x, g, gdn_dk_term(d0, sk0));
+    float n01 = fma(w0.y, g, gdn_dk_term(d0, sk1));
+    float n02 = fma(w0.z, g, gdn_dk_term(d0, sk2));
+    float n03 = fma(w0.w, g, gdn_dk_term(d0, sk3));
+    s_out.v[s_out_base_q + r0 * 32u + lane] = vec4(n00, n01, n02, n03);
+
+    float n10 = fma(w1.x, g, gdn_dk_term(d1, sk0));
+    float n11 = fma(w1.y, g, gdn_dk_term(d1, sk1));
+    float n12 = fma(w1.z, g, gdn_dk_term(d1, sk2));
+    float n13 = fma(w1.w, g, gdn_dk_term(d1, sk3));
+    s_out.v[s_out_base_q + r1 * 32u + lane] = vec4(n10, n11, n12, n13);
+
+    float o0 = subgroupAdd(fma(n00, sq0, fma(n01, sq1, fma(n02, sq2, n03 * sq3))));
+    float o1 = subgroupAdd(fma(n10, sq0, fma(n11, sq1, fma(n12, sq2, n13 * sq3))));
     if (lane == 0u) {
-      y_buf.v[params.output_offset + head * 128u + r] = bf16_store(o_acc);
+      y_buf.v[y_base + r0] = bf16_store(o0);
+      y_buf.v[y_base + r1] = bf16_store(o1);
+    }
+  }
+  if (r < r_end) {
+    vec4 w0 = s_in.v[s_in_base_q + r * 32u + lane];
+    float v0 = bf16_load(v_buf.v[v_base + r]);
+    float kv0 = subgroupAdd(fma(w0.x, skg0, fma(w0.y, skg1, fma(w0.z, skg2, w0.w * skg3))));
+    float d0 = (v0 - kv0) * beta;
+    float n00 = fma(w0.x, g, gdn_dk_term(d0, sk0));
+    float n01 = fma(w0.y, g, gdn_dk_term(d0, sk1));
+    float n02 = fma(w0.z, g, gdn_dk_term(d0, sk2));
+    float n03 = fma(w0.w, g, gdn_dk_term(d0, sk3));
+    s_out.v[s_out_base_q + r * 32u + lane] = vec4(n00, n01, n02, n03);
+    float o0 = subgroupAdd(fma(n00, sq0, fma(n01, sq1, fma(n02, sq2, n03 * sq3))));
+    if (lane == 0u) {
+      y_buf.v[y_base + r] = bf16_store(o0);
     }
   }
 }

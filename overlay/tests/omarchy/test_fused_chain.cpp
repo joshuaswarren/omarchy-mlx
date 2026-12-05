@@ -2124,6 +2124,65 @@ TEST_CASE("gemv balanced pair route: width guard") {
   CHECK_FALSE(omarchy::gemv_balanced_pair_widths_ok(-1, 16));
 }
 
+TEST_CASE("eager q4 decode gemv split pairs: width-ordered interleaved window") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int k = 2048;
+  // GDN in_proj window in observed tape order [2048, 16, 16, 6144]:
+  // stride-2 pairing on tape order probes (2048,16) and (16,6144), both
+  // outside the 4:1 width ratio, so without width ordering the window
+  // stays on the per-node path even though balanced pairs exist.
+  auto in_proj = make_linear(2048, k, bfloat16, stream);
+  auto a_proj = make_linear(16, k, bfloat16, stream);
+  auto b_proj = make_linear(16, k, bfloat16, stream);
+  auto out_proj = make_linear(6144, k, bfloat16, stream);
+  array x = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  x.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    return std::vector<array>{
+        project(x, in_proj, stream),
+        project(x, a_proj, stream),
+        project(x, b_proj, stream),
+        project(x, out_proj, stream)};
+  };
+  // Pin the epilogue-only route: multi-member fused GEMV off, balanced
+  // pairs on — the combination G14C resolves by default.
+  setenv("MLX_OMARCHY_FUSED_GEMV", "0", 1);
+  setenv("MLX_OMARCHY_QMM_EPILOGUE_GEMV", "1", 1);
+  setenv("MLX_OMARCHY_GEMV_BALANCED_QKV", "0", 1);
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1], baseline[2], baseline[3]});
+  sync_stream(stream);
+  uint64_t per_node = counters().vk_compute_dispatches.load() - before;
+
+  setenv("MLX_OMARCHY_GEMV_BALANCED_QKV", "1", 1);
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1], candidate[2], candidate[3]});
+  sync_stream(stream);
+  uint64_t fused = counters().vk_compute_dispatches.load() - before;
+  CHECK_EQ(per_node, 4);
+  // Width ordering recovers [6144,2048] + [16,16]: two paired dispatches.
+  CHECK_EQ(fused, 2);
+  // Reordering changes planning only: each output stays bit-exact against
+  // its own per-node projection.
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    INFO("output ", i);
+    expect_bit_exact(baseline[i], candidate[i], stream);
+  }
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+  unsetenv("MLX_OMARCHY_QMM_EPILOGUE_GEMV");
+  unsetenv("MLX_OMARCHY_GEMV_BALANCED_QKV");
+}
+
 TEST_CASE("qmm residual norm default: shape, device capabilities and overrides") {
   const char* names[] = {
       "MLX_OMARCHY_FUSED_CHAIN", "MLX_OMARCHY_QMM_RESIDUAL_NORM"};
@@ -2749,7 +2808,8 @@ TEST_CASE("FastRopeNormPairSg128BF16 is bit-exact to solo RoPE+RMSNorm at prefil
   const auto& caps =
       omarchy::get_command_encoder(stream).device().capabilities();
   constexpr VkSubgroupFeatureFlags kSgFeat =
-      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
   const bool sg128_ok =
       (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
        caps.subgroup_size_32_admitted_max_wg >= 64u) &&
@@ -2806,6 +2866,67 @@ TEST_CASE("FastRopeNormPairSg128BF16 is bit-exact to solo RoPE+RMSNorm at prefil
       static_cast<int64_t>(omarchy::ComputeKernel::FastRopeNormPairSg128BF16));
   expect_bit_exact(q_solo, q_pair, stream);
   expect_bit_exact(k_solo, k_pair, stream);
+}
+
+// The single-input FastRopeNormSg128BF16 twin of the paired kernel: the
+// same zero-barrier subgroup tree, so it must be bit-identical to the
+// W128 shared-memory tree it replaces at prefill row counts.
+TEST_CASE("FastRopeNormSg128BF16 is bit-identical to FastRopeNormBF16W128") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const auto& caps =
+      omarchy::get_command_encoder(stream).device().capabilities();
+  constexpr VkSubgroupFeatureFlags kSgFeat =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
+  const bool sg128_ok =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & kSgFeat) == kSgFeat;
+  if (!sg128_ok) {
+    return;
+  }
+  const int T = 64;
+  const int D = 128;
+  array q_raw = astype(
+      random::normal(Shape{1, T, 32, D}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array wq = astype(
+      random::normal(Shape{D}, float32, std::nullopt, stream), bfloat16,
+      stream);
+  array offset = array(37, int32);
+  eval({q_raw, wq, offset});
+  sync_stream(stream);
+
+  auto run = [&](const char* sg128_flag) {
+    setenv("MLX_OMARCHY_ROPE_NORM_SG128", sg128_flag, 1);
+    setenv("MLX_OMARCHY_NORM_APPLE_128", "0", 1);
+    omarchy::env_note_eval();
+    array qt = transpose(q_raw, {0, 2, 1, 3}, stream);
+    array qr = fast::rope_rms_norm(
+        qt, D, wq, 1e-6f, false, 1000000.0f, 1.0f, offset, stream);
+    uint64_t before = counters().vk_compute_dispatches.load();
+    eval({qr});
+    sync_stream(stream);
+    return std::make_pair(
+        qr, counters().last_dispatched_kernel.load());
+  };
+  auto [q_w128, last_w128] = run("0");
+  auto [q_sg128, last_sg128] = run("1");
+  unsetenv("MLX_OMARCHY_ROPE_NORM_SG128");
+  unsetenv("MLX_OMARCHY_NORM_APPLE_128");
+  omarchy::env_note_eval();
+  CHECK_EQ(
+      last_w128,
+      static_cast<int64_t>(omarchy::ComputeKernel::FastRopeNormBF16W128));
+  CHECK_EQ(
+      last_sg128,
+      static_cast<int64_t>(omarchy::ComputeKernel::FastRopeNormSg128BF16));
+  expect_bit_exact(q_w128, q_sg128, stream);
 }
 
 // The planner decides per node from the node's own stream: in one eval
@@ -4289,6 +4410,150 @@ TEST_CASE("sdpa outgate and online-rope hd256: bit-exact output and k_cache") {
   unsetenv("MLX_OMARCHY_FUSED_GEMV");
 }
 
+TEST_CASE("sdpa online-rope outgate with inkling_gated_mul tail: bit-exact and route") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr VkSubgroupFeatureFlags kFeatures =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
+  const bool online_ready = caps.subgroup_size == 32u &&
+      caps.max_compute_work_group_invocations >= 1024u &&
+      caps.max_compute_work_group_size[0] >= 1024u &&
+      caps.max_compute_shared_memory_size >= 17152u &&
+      (caps.subgroup_operations & kFeatures) == kFeatures;
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int H = 8;
+  const int KVH = 2;
+  const int D = 128;
+  const int ROPE_DIMS = 128;
+  const int CAP = 96;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+  std::vector<float> xv_float(128, 0.125f);
+  array xv = astype(array(xv_float.data(), {1, 128}, float32), bfloat16, stream);
+  array wq_proj = transpose(
+      astype(
+          random::normal(Shape{H * D * 2, 128}, float32, std::nullopt, stream),
+          bfloat16, stream),
+      stream);
+  array wk_proj = transpose(
+      astype(
+          random::normal(Shape{KVH * D, 128}, float32, std::nullopt, stream),
+          bfloat16, stream),
+      stream);
+  array wv_proj = transpose(
+      astype(
+          random::normal(Shape{KVH * D, 128}, float32, std::nullopt, stream),
+          bfloat16, stream),
+      stream);
+  array wq = astype(
+      random::normal(Shape{D}, float32, std::nullopt, stream), bfloat16, stream);
+  array wk = astype(
+      random::normal(Shape{D}, float32, std::nullopt, stream), bfloat16, stream);
+  array keys_init = astype(
+      random::normal(Shape{1, KVH, CAP, D}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array values_init = astype(
+      random::normal(Shape{1, KVH, CAP, D}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  eval({xv, wq_proj, wk_proj, wv_proj, wq, wk, keys_init, values_init});
+  sync_stream(stream);
+  std::vector<float> keys_host(1 * KVH * CAP * D);
+  std::vector<float> values_host(1 * KVH * CAP * D);
+  {
+    array kf = astype(keys_init, float32, stream);
+    array vf = astype(values_init, float32, stream);
+    eval({kf, vf});
+    sync_stream(stream);
+    std::memcpy(keys_host.data(), kf.data<float>(), keys_host.size() * 4);
+    std::memcpy(values_host.data(), vf.data<float>(), values_host.size() * 4);
+  }
+  // Same tape shape as the sibling case, except the attention output
+  // feeds fast::inkling_gated_mul(attn, reshape(gate)) directly — the
+  // Inkling decode tail — instead of the multiply(sigmoid) chain.
+  auto run = [&](int pos, const char* outgate_flag) {
+    setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+    setenv("MLX_OMARCHY_FUSED_TRIO", "1", 1);
+    setenv("MLX_OMARCHY_ROPE_NORM_PAIR", "0", 1);
+    setenv("MLX_OMARCHY_SDPA_ONLINE", "32", 1);
+    setenv("MLX_OMARCHY_SDPA_ONLINE_ROPE", "1", 1);
+    setenv("MLX_OMARCHY_SDPA_OUTGATE", outgate_flag, 1);
+    array keys_cache = astype(
+        array(keys_host.data(), {1, KVH, CAP, D}, float32), bfloat16, stream);
+    array values_cache = astype(
+        array(values_host.data(), {1, KVH, CAP, D}, float32), bfloat16, stream);
+    array offset = array(pos, int32);
+    eval({keys_cache, values_cache, offset});
+    sync_stream(stream);
+    array qproj = matmul(xv, wq_proj, stream);
+    array kproj = matmul(xv, wk_proj, stream);
+    array vproj = matmul(xv, wv_proj, stream);
+    array qg = reshape(qproj, Shape{1, 1, H, D * 2}, stream);
+    auto parts = split(qg, 2, -1, stream);
+    array q_t = transpose(parts[0], {0, 2, 1, 3}, stream);
+    array k_t = transpose(
+        reshape(kproj, Shape{1, 1, KVH, D}, stream), {0, 2, 1, 3}, stream);
+    array v_t = transpose(
+        reshape(vproj, Shape{1, 1, KVH, D}, stream), {0, 2, 1, 3}, stream);
+    array qn = fast::rms_norm(q_t, wq, 1e-6f, stream);
+    array kn = fast::rms_norm(k_t, wk, 1e-6f, stream);
+    array qr = fast::rope(
+        qn, ROPE_DIMS, false, 10000000.0f, 1.0f, offset, std::nullopt, stream);
+    array kr = fast::rope(
+        kn, ROPE_DIMS, false, 10000000.0f, 1.0f, offset, std::nullopt, stream);
+    const int k_len = pos + 1;
+    array keys_out = slice_update(
+        keys_cache, kr, Shape{0, 0, pos, 0}, Shape{1, KVH, k_len, D}, stream);
+    array values_out = slice_update(
+        values_cache, v_t, Shape{0, 0, pos, 0}, Shape{1, KVH, k_len, D}, stream);
+    keys_cache = array(0.0f);
+    values_cache = array(0.0f);
+    array k_view = slice(keys_out, Shape{0, 0, 0, 0}, Shape{1, KVH, k_len, D}, stream);
+    array v_view = slice(values_out, Shape{0, 0, 0, 0}, Shape{1, KVH, k_len, D}, stream);
+    array attn = transpose(
+        fast::scaled_dot_product_attention(
+            qr, k_view, v_view, scale, "", std::nullopt, std::nullopt,
+            false, stream),
+        {0, 2, 1, 3},
+        stream);
+    array gate_view = reshape(parts[1], attn.shape(), stream);
+    array gated = fast::inkling_gated_mul(attn, gate_view, stream);
+    uint64_t before = counters().vk_compute_dispatches.load();
+    eval({values_out, keys_out, gated});
+    sync_stream(stream);
+    uint64_t launched = counters().vk_compute_dispatches.load() - before;
+    int64_t last_k = counters().last_dispatched_kernel.load();
+    return std::make_tuple(gated, keys_out, launched, last_k);
+  };
+  const int pos = 36;
+  auto [g_base, k_base, n_base, lk_base] = run(pos, "0");
+  auto [g_og, k_og, n_og, lk_og] = run(pos, "1");
+  INFO("online-rope+gatedmul-outgate pos=" << pos);
+  if (online_ready) {
+    CHECK_EQ(n_base, n_og + 1);
+    CHECK_EQ(
+        lk_base,
+        static_cast<int64_t>(omarchy::ComputeKernel::InklingGatedMulBF16));
+    const auto expected_rope_og =
+        omarchy::sdpa_g13c_fast_default_part(caps.device_name)
+        ? omarchy::ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd128G13C
+        : omarchy::ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd128;
+    CHECK_EQ(lk_og, static_cast<int64_t>(expected_rope_og));
+  }
+  expect_bit_exact(g_base, g_og, stream);
+  expect_bit_exact(k_base, k_og, stream);
+  unsetenv("MLX_OMARCHY_SDPA_OUTGATE");
+  unsetenv("MLX_OMARCHY_SDPA_ONLINE_ROPE");
+  unsetenv("MLX_OMARCHY_SDPA_ONLINE");
+  unsetenv("MLX_OMARCHY_ROPE_NORM_PAIR");
+  unsetenv("MLX_OMARCHY_FUSED_TRIO");
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+}
+
 TEST_CASE("prologue fold accepts uint32 token ids bit-exact and collapses 4 dispatches to 1") {
   if (!compute_available()) {
     return;
@@ -4558,6 +4823,37 @@ TEST_CASE("FoldPlanKey matches identical graphs and misses on shape, op, wiring,
     auto kt_b = omarchy::compute_fold_plan_key(
         collect_lazy_tape({transpose(sq, {0, 1, 2, 3}, s)}));
     CHECK_NE(kt_a, kt_b);
+  }
+
+  // 3D Squeeze dropping the unit head axis from a 4D KV Slice(SliceUpdate)
+  // (as in QSAIndexer._update_cache) shares one key across consecutive decode
+  // positions in the same capacity, while a non-KV 3D Squeeze does not mask.
+  {
+    auto build_idx_step = [&](int cap, int pos) {
+      array kc = zeros(Shape{1, 1, cap, 128}, bfloat16, s);
+      array nk = zeros(Shape{1, 1, 1, 128}, bfloat16, s);
+      eval({kc, nk});
+      const int k_len = pos + 1;
+      array k_out = slice_update(
+          kc, nk, Shape{0, 0, pos, 0}, Shape{1, 1, k_len, 128}, s);
+      array k_view = slice(k_out, Shape{0, 0, 0, 0}, Shape{1, 1, k_len, 128}, s);
+      array k_3d = squeeze(k_view, {1}, s);
+      array win = slice(k_3d, Shape{0, k_len - 4, 0}, Shape{1, k_len, 128}, s);
+      return collect_lazy_tape({k_out, win});
+    };
+    auto key_idx10 = omarchy::compute_fold_plan_key(build_idx_step(256, 10));
+    auto key_idx11 = omarchy::compute_fold_plan_key(build_idx_step(256, 11));
+    CHECK_EQ(key_idx10, key_idx11);
+    auto key_idx_cap = omarchy::compute_fold_plan_key(build_idx_step(512, 10));
+    CHECK_NE(key_idx10, key_idx_cap);
+
+    array plain4 = zeros(Shape{1, 1, 64, 128}, bfloat16, s);
+    eval({plain4});
+    auto kp_a = omarchy::compute_fold_plan_key(collect_lazy_tape(
+        {squeeze(slice(plain4, Shape{0, 0, 0, 0}, Shape{1, 1, 10, 128}, s), {1}, s)}));
+    auto kp_b = omarchy::compute_fold_plan_key(collect_lazy_tape(
+        {squeeze(slice(plain4, Shape{0, 0, 0, 0}, Shape{1, 1, 11, 128}, s), {1}, s)}));
+    CHECK_NE(kp_a, kp_b);
   }
 
   // Non-KV 4D Slice (not over a SliceUpdate) must NOT mask axis 2.
