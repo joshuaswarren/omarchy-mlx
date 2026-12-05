@@ -54,6 +54,20 @@ layout(push_constant) uniform Params {
   uint shape[4];     // [r_scale_off, q_out_off, k_out_off, v_out_off]
   uint in_strides[4];// [r_out_off, Hq, Hkv, Dr]
   uint out_strides[4];// [floatBitsToUint(rel_threshold), floatBitsToUint(eps), 0, 0]
+  // Strided-input contract (element strides; dense operands carry the
+  // natural strides so the read offsets match the dense layout):
+  uint lhs_gap;      // r head stride
+  uint rhs_gap;      // rs head stride
+  uint q_rowstride;  // q flat-batch stride
+  uint k_rowstride;  // k flat-batch stride
+  uint v_rowstride;  // v flat-batch stride
+  uint o_rowstride;  // qs head stride
+  uint q_headstride; // q head stride
+  uint k_headstride; // k head stride
+  uint v_headstride; // v head stride
+  uint q_batchstride;// qs batch stride (0 = broadcast)
+  uint k_batchstride;// r flat-batch stride
+  uint v_batchstride;// rs batch stride (0 = broadcast)
 } params;
 
 shared float s_red[128];
@@ -101,8 +115,8 @@ void main() {
   if (g < Hq) {
     // Q: ScaledL2Clip + optional tau
     uint h = g;
-    uint x_base = params.lhs_offset + (t * Hq + h) * Dq;
-    uint s_base = params.rhs_offset + h * Dq;
+    uint x_base = params.lhs_offset + t * params.q_rowstride + h * params.q_headstride;
+    uint s_base = params.rhs_offset + h * params.o_rowstride;
     uint o_base = params.shape[1] + (tqkv ? (h * params.count + t) : (t * Hq + h)) * Dq;
     float sum_sq = 0.0;
     for (uint d = tid; d < Dq; d += 128u) {
@@ -119,7 +133,7 @@ void main() {
   } else if (g < Hq + Hkv) {
     // K: L2Clip
     uint h = g - Hq;
-    uint x_base = params.aux_offset + (t * Hkv + h) * Dq;
+    uint x_base = params.aux_offset + t * params.k_rowstride + h * params.k_headstride;
     uint o_base = params.shape[2] + (tqkv ? (h * params.count + t) : (t * Hkv + h)) * Dq;
     float sum_sq = 0.0;
     for (uint d = tid; d < Dq; d += 128u) {
@@ -134,7 +148,7 @@ void main() {
   } else if (g < Hq + 2u * Hkv) {
     // V: unweighted RMSNorm(eps) in f32 -> bf16
     uint h = g - (Hq + Hkv);
-    uint x_base = params.aux_size + (t * Hkv + h) * Dq;
+    uint x_base = params.aux_size + t * params.v_rowstride + h * params.v_headstride;
     uint o_base = params.shape[3] + (tqkv ? (h * params.count + t) : (t * Hkv + h)) * Dq;
     float eps = uintBitsToFloat(params.out_strides[1]);
     float sum_sq = 0.0;
@@ -150,8 +164,8 @@ void main() {
   } else {
     // Rel: ScaledL2Clip + optional tau
     uint h = g - (Hq + 2u * Hkv);
-    uint x_base = params.output_offset + (t * Hq + h) * Dr;
-    uint s_base = params.shape[0] + h * Dr;
+    uint x_base = params.output_offset + t * params.k_batchstride + h * params.lhs_gap;
+    uint s_base = params.shape[0] + h * params.rhs_gap;
     uint o_base = params.in_strides[0] + (t * Hq + h) * Dr;
     float rel_thresh = uintBitsToFloat(params.out_strides[0]);
     float sum_sq = 0.0;

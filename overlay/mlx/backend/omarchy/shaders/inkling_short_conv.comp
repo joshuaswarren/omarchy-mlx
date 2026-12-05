@@ -38,9 +38,15 @@ void main() {
   uint L = max(params.dims, 1u);
   uint b = idx / C;
   uint c = idx - b * C;
-  uint st_base = params.lhs_offset + b * Km1 * C + c;
+  // Operand strides: in_strides = [x batch, x row, st batch, st row];
+  // dense operands carry the natural strides so both paths agree.
+  uint x_bs = params.in_strides[0];
+  uint x_ls = params.in_strides[1];
+  uint st_bs = params.in_strides[2];
+  uint st_ls = params.in_strides[3];
+  uint st_base = params.lhs_offset + b * st_bs + c;
   uint nst_base = params.aux_size + b * Km1 * C + c;
-  uint x_base = params.rhs_offset + b * L * C + c;
+  uint x_base = params.rhs_offset + b * x_bs + c;
   uint o_base = params.output_offset + b * L * C + c;
   uint w_base = params.aux_offset + c * K;
 
@@ -50,7 +56,7 @@ void main() {
     float xv = bf16_load(xr);
     float conv = 0.0;
     for (uint k = 0u; k < Km1; ++k) {
-      uint16_t sr = state_data.values[st_base + k * C];
+      uint16_t sr = state_data.values[st_base + k * st_ls];
       conv = fma(bf16_load(sr), bf16_load(weight_data.values[w_base + k]), conv);
       if (k > 0u) {
         new_state_data.values[nst_base + (k - 1u) * C] = sr;
@@ -72,13 +78,13 @@ void main() {
     float w2 = bf16_load(weight_data.values[w_base + 2u]);
     float w3 = bf16_load(weight_data.values[w_base + 3u]);
     uint16_t r0 = state_data.values[st_base];
-    uint16_t r1 = state_data.values[st_base + C];
-    uint16_t r2 = state_data.values[st_base + 2u * C];
+    uint16_t r1 = state_data.values[st_base + st_ls];
+    uint16_t r2 = state_data.values[st_base + 2u * st_ls];
     float f0 = bf16_load(r0);
     float f1 = bf16_load(r1);
     float f2 = bf16_load(r2);
     for (uint l = 0u; l < L; ++l) {
-      uint16_t xr = x_data.values[x_base + l * C];
+      uint16_t xr = x_data.values[x_base + l * x_ls];
       float xv = bf16_load(xr);
       float conv = fma(f0, w0, 0.0);
       conv = fma(f1, w1, conv);
@@ -98,14 +104,14 @@ void main() {
 
   // General fallback for arbitrary K != 4 and L > 1 (direct window reads, no local arrays).
   for (uint l = 0u; l < L; ++l) {
-    uint16_t xr = x_data.values[x_base + l * C];
+    uint16_t xr = x_data.values[x_base + l * x_ls];
     float xv = bf16_load(xr);
     float conv = 0.0;
     for (uint k = 0u; k < K; ++k) {
       uint pos = l + k;
       uint16_t wr = (pos < Km1)
-          ? state_data.values[st_base + pos * C]
-          : x_data.values[x_base + (pos - Km1) * C];
+          ? state_data.values[st_base + pos * st_ls]
+          : x_data.values[x_base + (pos - Km1) * x_ls];
       conv = fma(bf16_load(wr), bf16_load(weight_data.values[w_base + k]), conv);
     }
     float conv_r = bf16_load(bf16_store(conv));
@@ -114,7 +120,7 @@ void main() {
   for (uint k = 0u; k < Km1; ++k) {
     uint pos = L + k;
     new_state_data.values[nst_base + k * C] = (pos < Km1)
-        ? state_data.values[st_base + pos * C]
-        : x_data.values[x_base + (pos - Km1) * C];
+        ? state_data.values[st_base + pos * st_ls]
+        : x_data.values[x_base + (pos - Km1) * x_ls];
   }
 }
