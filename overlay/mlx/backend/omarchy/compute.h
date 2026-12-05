@@ -2137,6 +2137,12 @@ enum class ComputeKernel : uint16_t {
   GatherQmmMxfp4L16S8BF16,
   GegluBF16,
   DequantQ4BF16T,
+  // Direct-bound 8x8x8 BF16 cooperative-matrix tiled sorted-expert affine
+  // prefill kernel (shaders/gather_qmm_tile_affine_coopmat8_bf16.comp):
+  // 32x64x32 tile with N-major uvec4 weight dequant and 128-bit uvec4 X
+  // staging, for devices advertising {BF16, BF16, F32} 8x8x8 coopmat.
+  // Appended before Count.
+  GatherQmmTileAffineCoopmat8BF16,
   Count,
 };
 
