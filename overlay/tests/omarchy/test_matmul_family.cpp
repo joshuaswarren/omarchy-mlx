@@ -7117,9 +7117,9 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   step_k = qmm_coopmat_stepk_requested(named_caps(g16s), rows, sg4);
   CHECK(rows == 64u);
   CHECK_FALSE(sg4);
-  CHECK(step_k == 16u);
+  CHECK(step_k == 32u);
   CHECK(qmm_g4_pad_ratio_kernel(rows, sg4, step_k, false) ==
-        ComputeKernel::QmmPrefillCoopmatM64BF16X32FullNLdsPad);
+        ComputeKernel::QmmPrefillCoopmatM64BF16X32FullNLdsPadK32);
 
   // G13C, G14C and G13G default to 128-row SG8 coalesced-W K=64 on large
   // grids (FULL_M when M % rows == 0, ragged twin otherwise), step down
