@@ -2588,6 +2588,16 @@ inline bool rope_norm_pair_sg128_default_part(const std::string& device_name) {
   return device_name.find("G16S") != std::string::npos;
 }
 
+// Zero-barrier 256-thread (8x subgroup-32) single-input fused bf16 RMSNorm +
+// full-width half-split RoPE for head_dim == 128 (FastRopeNormSg128BF16):
+// the same subgroupShuffleXor 128-element tree, 0-ULP bit-identical to
+// FastRopeNormBF16W128, at 8 rows per workgroup. Default on for the parts
+// whose paired ABBA lands positive; MLX_OMARCHY_ROPE_NORM_SG128=0/1
+// overrides on any part. Pure.
+inline bool rope_norm_sg128_default_part(const std::string&) {
+  return false;
+}
+
 // The 128-wide subgroup norm at the fused rope+norm dispatch
 // (FastRopeNormAppleBF16) defaults on only where its paired ABBA
 // landed. The rope site is the one 128 consumer the shared shape guard

@@ -2808,6 +2808,66 @@ TEST_CASE("FastRopeNormPairSg128BF16 is bit-exact to solo RoPE+RMSNorm at prefil
   expect_bit_exact(k_solo, k_pair, stream);
 }
 
+// The single-input FastRopeNormSg128BF16 twin of the paired kernel: the
+// same zero-barrier subgroup tree, so it must be bit-identical to the
+// W128 shared-memory tree it replaces at prefill row counts.
+TEST_CASE("FastRopeNormSg128BF16 is bit-identical to FastRopeNormBF16W128") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const auto& caps =
+      omarchy::get_command_encoder(stream).device().capabilities();
+  constexpr VkSubgroupFeatureFlags kSgFeat =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+  const bool sg128_ok =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & kSgFeat) == kSgFeat;
+  if (!sg128_ok) {
+    return;
+  }
+  const int T = 64;
+  const int D = 128;
+  array q_raw = astype(
+      random::normal(Shape{1, T, 32, D}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array wq = astype(
+      random::normal(Shape{D}, float32, std::nullopt, stream), bfloat16,
+      stream);
+  array offset = array(37, int32);
+  eval({q_raw, wq, offset});
+  sync_stream(stream);
+
+  auto run = [&](const char* sg128_flag) {
+    setenv("MLX_OMARCHY_ROPE_NORM_SG128", sg128_flag, 1);
+    setenv("MLX_OMARCHY_NORM_APPLE_128", "0", 1);
+    omarchy::env_note_eval();
+    array qt = transpose(q_raw, {0, 2, 1, 3}, stream);
+    array qr = fast::rope_rms_norm(
+        qt, D, wq, 1e-6f, false, 1000000.0f, 1.0f, offset, stream);
+    uint64_t before = counters().vk_compute_dispatches.load();
+    eval({qr});
+    sync_stream(stream);
+    return std::make_pair(
+        qr, counters().last_dispatched_kernel.load());
+  };
+  auto [q_w128, last_w128] = run("0");
+  auto [q_sg128, last_sg128] = run("1");
+  unsetenv("MLX_OMARCHY_ROPE_NORM_SG128");
+  unsetenv("MLX_OMARCHY_NORM_APPLE_128");
+  omarchy::env_note_eval();
+  CHECK_EQ(
+      last_w128,
+      static_cast<int64_t>(omarchy::ComputeKernel::FastRopeNormBF16W128));
+  CHECK_EQ(
+      last_sg128,
+      static_cast<int64_t>(omarchy::ComputeKernel::FastRopeNormSg128BF16));
+  expect_bit_exact(q_w128, q_sg128, stream);
+}
+
 // The planner decides per node from the node's own stream: in one eval
 // that mixes the GPU stream and a CPU stream, CPU nodes of the shapes the
 // fused routes plan on the GPU (a single-row 4-bit projection, a
