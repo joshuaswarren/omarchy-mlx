@@ -871,7 +871,10 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M1 (G13G B1)") == 20000);
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M1 (G13G)") == 20000);
   // Boards without a separate prefill cap reuse their decode budget.
-  CHECK(omarchy::calibrated_prefill_batch_work("Apple M1 Max (G13C)") == 80000);
+  // receipts/2026-12-05-w9D-g13c-prefill-budget-15000.md: the G13C prefill
+  // knee sits at 15000 (Qwen3-4B-4bit prefill512 +3.7% / prefill2048 +1.9%
+  // against the shared 80000 row, greedy text_sha identical in every arm).
+  CHECK(omarchy::calibrated_prefill_batch_work("Apple M1 Max (G13C)") == 15000);
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M2 Max (G14C)") == 200000);
   CHECK(omarchy::calibrated_prefill_batch_work("llvmpipe (LLVM 19.1.0, 256 bits)") == 0);
 
@@ -1016,7 +1019,7 @@ TEST_CASE("work budget resolves per device name, not per process") {
   // boards unchanged.
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false) == 35000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", true) == 20000);
-  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true) == 80000);
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true) == 15000);
   CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)", true) == 5000);
 
   // G16S widens decode batches that record MoE gather-QMM kernels to 60000

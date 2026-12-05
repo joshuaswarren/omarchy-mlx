@@ -18,6 +18,7 @@ acceptance, never wrong output) for samplers that stray from argmax.
 
 import functools
 import json
+import math
 import os
 import weakref
 from collections import deque
@@ -363,8 +364,11 @@ class ErgoMTPDraft(nn.Module):
             lm_head = self._mtp_target().lm_head
             for packed in entries:
                 rows = packed.shape[0]
-                taps = packed[:, :-1, :]
-                out = packed[:, -1, :]
+                # The pack may ride the wire in bf16 (negotiated _omarchy_wire_bf16
+                # or MLX_OMARCHY_MTP_TAP_BF16): restore f32 at the consume site so
+                # the draft head and lm_head see the same dtype as before.
+                taps = packed[:, :-1, :].astype(mx.float32)
+                out = packed[:, -1, :].astype(mx.float32)
                 if not self._prefilled:
                     self.head.observe(taps, self._pos)
                     self._pos += rows
@@ -473,6 +477,14 @@ class ErgoMTPDraft(nn.Module):
                 f"(got {types})."
             )
 
+        # Same adaptive num_draft as the patched stock step: a running EMA of the
+        # accept fraction shrinks the verify batch on low-acceptance text, which
+        # also shrinks that round's packed-tap all_sum. n and num_draft reach every
+        # rank through the broadcast, so the EMA stays in lockstep. Default on;
+        # MLX_OMARCHY_SPEC_ADAPT=0 restores the fixed num_draft_tokens behaviour.
+        accept_ema = 1.0
+        spec_adapt = os.environ.get("MLX_OMARCHY_SPEC_ADAPT", "1") != "0"
+
         sampler = sampler or greedy_sampler
         quantize_cache_fn = functools.partial(
             maybe_quantize_kv_cache,
@@ -551,6 +563,10 @@ class ErgoMTPDraft(nn.Module):
             try:
                 while True:
                     num_draft = min(max_tokens - ntoks, num_draft_tokens)
+                    if spec_adapt and num_draft > 0:
+                        num_draft = max(
+                            1, min(num_draft, math.ceil(num_draft_tokens * accept_ema))
+                        )
                     draft_tokens = _draft_generate(draft_y, num_draft)
                     if prev_tokens is not None:
                         prev_tokens = prev_tokens[
@@ -590,6 +606,8 @@ class ErgoMTPDraft(nn.Module):
                         buf = mx.distributed.all_sum(buf)
                     vals = buf.tolist()
                     n, e = vals[0], vals[1]
+                    if spec_adapt and num_draft > 0:
+                        accept_ema = 0.8 * accept_ema + 0.2 * (n / num_draft)
                     for i in range(e):
                         lp = emitted[i][1] if leader else mx.zeros((1,), mx.float32)
                         ntoks += 1

@@ -1,0 +1,249 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Single-dispatch 4-pass 8-bit LSD stable radix ArgSort over the last axis for
+// wide uint32 and int32 rows (row_length > 1024). Replaces the O(log^2 N)
+// serial global-memory bitonic merge (36 dispatches at N=8192) with one
+// workgroup per row (256 threads) and zero inter-dispatch barriers.
+//
+// Exact stable order matching sort_suffix.comp / sort_merge.comp:
+// - uint32 compares by magnitude; int32 flips the sign bit (uint(x) ^ 0x80000000u).
+// - Equal keys keep their ascending source index order across every pass.
+// - A zero-atomic initial OR/AND scan computes diff_mask = or_all ^ and_all so
+//   constant byte lanes are skipped (e.g. expert IDs in [0, 255] run only pass 0
+//   and scatter directly from Input to Output with zero scratch writes; 16-bit
+//   inverse permutations run only passes 0 and 1).
+// - Constant shifts in byte_of() avoid Honeykrisp's variable-shift-then-mask bug.
+// - Shared memory: 10,240 bytes (s_hist 1024 + s_grp_count 8192 + s_tile_digit 1024),
+//   fitting well inside the 16 KiB Vulkan minimum; uses 32-lane WLMS ballot.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+#ifdef USE_I32
+#define STORAGE_TYPE int
+#define LOAD_KEY(x) (uint(x) ^ 0x80000000u)
+#else
+#define STORAGE_TYPE uint
+#define LOAD_KEY(x) (x)
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Input {
+  STORAGE_TYPE values[];
+} input_data;
+layout(set = 0, binding = 1, std430) writeonly buffer Output {
+  uint values[];
+} output_data;
+layout(set = 0, binding = 2, std430) buffer ScratchA {
+  uint values[];
+} scratch_a;
+layout(set = 0, binding = 3, std430) buffer ScratchB {
+  uint values[];
+} scratch_b;
+
+layout(push_constant) uniform Params {
+  uint count;        // total elements (rows * row_length)
+  uint operation;
+  uint lhs_size;     // rows
+  uint rhs_size;
+  uint reduce_size;  // row_length (N)
+  uint output_size;  // rows
+  uint lhs_offset;   // input element offset
+  uint rhs_offset;
+  uint output_offset; // output element offset
+} params;
+
+shared uint s_hist[256];
+shared uint s_grp_count[8u * 256u];
+shared uint s_tile_digit[256];
+
+// Four constant shifts picked by a select chain (matches sort_suffix.comp BYTE_AT).
+uint byte_of(uint word, uint pass_idx) {
+  return pass_idx == 0u ? (word & 0xFFu)
+       : pass_idx == 1u ? ((word >> 8u) & 0xFFu)
+       : pass_idx == 2u ? ((word >> 16u) & 0xFFu)
+                        : ((word >> 24u) & 0xFFu);
+}
+
+void main() {
+  uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  uint rows = params.lhs_size;
+  if (row >= rows) {
+    return;
+  }
+
+  uint tid = gl_LocalInvocationID.x;
+  uint grp = gl_SubgroupID;          // 0..7 (eight 32-lane subgroups)
+  uint lane = gl_SubgroupInvocationID; // 0..31
+  uint N = params.reduce_size;
+  uint in_base = params.lhs_offset + row * N;
+  uint out_base = params.output_offset + row * N;
+  uint sc_keys_base = row * (2u * N);
+  uint sc_idx_base = sc_keys_base + N;
+
+  // 1) Zero-atomic scan to discover which byte lanes actually vary in this row.
+  uint local_or = 0u;
+  uint local_and = 0xFFFFFFFFu;
+  for (uint i = tid; i < N; i += 256u) {
+    uint k = LOAD_KEY(input_data.values[in_base + i]);
+    local_or |= k;
+    local_and &= k;
+  }
+  s_hist[tid] = local_or;
+  s_tile_digit[tid] = local_and;
+  barrier();
+
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      s_hist[tid] |= s_hist[tid + stride];
+      s_tile_digit[tid] &= s_tile_digit[tid + stride];
+    }
+    barrier();
+  }
+  uint diff_mask = s_hist[0] ^ s_tile_digit[0];
+  barrier();
+
+  uint active_mask = 0u;
+  uint last_pass = 4u;
+  if ((diff_mask & 0x000000FFu) != 0u) { active_mask |= 1u; last_pass = 0u; }
+  if ((diff_mask & 0x0000FF00u) != 0u) { active_mask |= 2u; last_pass = 1u; }
+  if ((diff_mask & 0x00FF0000u) != 0u) { active_mask |= 4u; last_pass = 2u; }
+  if ((diff_mask & 0xFF000000u) != 0u) { active_mask |= 8u; last_pass = 3u; }
+
+  // All keys identical: stable argsort is the identity permutation.
+  if (active_mask == 0u) {
+    for (uint i = tid; i < N; i += 256u) {
+      output_data.values[out_base + i] = i;
+    }
+    return;
+  }
+
+  // src_kind: 0 = input_data, 1 = scratch_a, 2 = scratch_b
+  // dst_kind: 1 = scratch_a, 2 = scratch_b, 3 = output_data (indices only)
+  uint src_kind = 0u;
+
+  for (uint p = 0u; p < 4u; ++p) {
+    if ((active_mask & (1u << p)) == 0u) {
+      continue;
+    }
+    uint dst_kind = (p == last_pass) ? 3u : ((src_kind == 1u) ? 2u : 1u);
+
+    // 2a) Build 256-bin histogram for byte lane p.
+    s_hist[tid] = 0u;
+    barrier();
+    for (uint i = tid; i < N; i += 256u) {
+      uint k = (src_kind == 0u) ? LOAD_KEY(input_data.values[in_base + i])
+             : (src_kind == 1u) ? scratch_a.values[sc_keys_base + i]
+                                : scratch_b.values[sc_keys_base + i];
+      atomicAdd(s_hist[byte_of(k, p)], 1u);
+    }
+    barrier();
+
+    // 2b) Blelloch exclusive prefix sum on s_hist[0..255].
+    for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+      uint idx = (tid + 1u) * (offset << 1u) - 1u;
+      if (idx < 256u) {
+        s_hist[idx] += s_hist[idx - offset];
+      }
+      barrier();
+    }
+    if (tid == 0u) {
+      s_hist[255u] = 0u;
+    }
+    barrier();
+    for (uint offset = 128u; offset > 0u; offset >>= 1u) {
+      uint idx = (tid + 1u) * (offset << 1u) - 1u;
+      if (idx < 256u) {
+        uint tmp = s_hist[idx - offset];
+        s_hist[idx - offset] = s_hist[idx];
+        s_hist[idx] += tmp;
+      }
+      barrier();
+    }
+
+    // 2c) Stable tiled scatter (256 elements per tile, zero atomics).
+    for (uint base = 0u; base < N; base += 256u) {
+      for (uint g = 0u; g < 8u; ++g) {
+        s_grp_count[g * 256u + tid] = 0u;
+      }
+      uint pos = base + tid;
+      bool valid = (pos < N);
+      uint my_k = 0u;
+      uint my_idx = 0u;
+      uint my_d = 0u;
+      if (valid) {
+        if (src_kind == 0u) {
+          my_k = LOAD_KEY(input_data.values[in_base + pos]);
+          my_idx = pos;
+        } else if (src_kind == 1u) {
+          my_k = scratch_a.values[sc_keys_base + pos];
+          my_idx = scratch_a.values[sc_idx_base + pos];
+        } else {
+          my_k = scratch_b.values[sc_keys_base + pos];
+          my_idx = scratch_b.values[sc_idx_base + pos];
+        }
+        my_d = byte_of(my_k, p);
+      }
+      // Exact intra-subgroup (32-lane) rank and total via 8-bit WLMS ballot.
+      uint eq_mask = 0xFFFFFFFFu;
+      uint bm0 = subgroupBallot((my_d & 1u) != 0u).x;
+      eq_mask &= ((my_d & 1u) != 0u) ? bm0 : ~bm0;
+      uint bm1 = subgroupBallot((my_d & 2u) != 0u).x;
+      eq_mask &= ((my_d & 2u) != 0u) ? bm1 : ~bm1;
+      uint bm2 = subgroupBallot((my_d & 4u) != 0u).x;
+      eq_mask &= ((my_d & 4u) != 0u) ? bm2 : ~bm2;
+      uint bm3 = subgroupBallot((my_d & 8u) != 0u).x;
+      eq_mask &= ((my_d & 8u) != 0u) ? bm3 : ~bm3;
+      uint bm4 = subgroupBallot((my_d & 16u) != 0u).x;
+      eq_mask &= ((my_d & 16u) != 0u) ? bm4 : ~bm4;
+      uint bm5 = subgroupBallot((my_d & 32u) != 0u).x;
+      eq_mask &= ((my_d & 32u) != 0u) ? bm5 : ~bm5;
+      uint bm6 = subgroupBallot((my_d & 64u) != 0u).x;
+      eq_mask &= ((my_d & 64u) != 0u) ? bm6 : ~bm6;
+      uint bm7 = subgroupBallot((my_d & 128u) != 0u).x;
+      eq_mask &= ((my_d & 128u) != 0u) ? bm7 : ~bm7;
+      eq_mask &= subgroupBallot(valid).x;
+      uint intra_rank = bitCount(eq_mask & ((1u << lane) - 1u));
+      uint intra_total = bitCount(eq_mask);
+      barrier();
+      if (valid && intra_rank == 0u) {
+        s_grp_count[grp * 256u + my_d] = intra_total;
+      }
+      barrier();
+
+      // Prefix-sum across the 8 groups per bucket and advance global s_hist[tid].
+      uint off = s_hist[tid];
+      for (uint g = 0u; g < 8u; ++g) {
+        uint c = s_grp_count[g * 256u + tid];
+        s_grp_count[g * 256u + tid] = off;
+        off += c;
+      }
+      s_hist[tid] = off;
+      barrier();
+
+      if (valid) {
+        uint dst = s_grp_count[grp * 256u + my_d] + intra_rank;
+        if (dst_kind == 3u) {
+          output_data.values[out_base + dst] = my_idx;
+        } else if (dst_kind == 1u) {
+          scratch_a.values[sc_keys_base + dst] = my_k;
+          scratch_a.values[sc_idx_base + dst] = my_idx;
+        } else {
+          scratch_b.values[sc_keys_base + dst] = my_k;
+          scratch_b.values[sc_idx_base + dst] = my_idx;
+        }
+      }
+      barrier();
+    }
+
+    // Ensure scratch writes are visible to the next pass before swapping.
+    if (dst_kind != 3u) {
+      memoryBarrierBuffer();
+      barrier();
+    }
+    src_kind = dst_kind;
+  }
+}

@@ -2952,6 +2952,77 @@ void dispatch_sort_wide(
         checked_u32(rows, name, out));
     return;
   }
+  // Single-dispatch 4-pass 8-bit LSD stable radix ArgSort for wide uint32 /
+  // int32 rows (shaders/argsort_radix.comp): replaces O(log^2 N) serial
+  // bitonic merge dispatches with one 256-thread WG per row and skips constant
+  // byte lanes (e.g. MoE expert IDs in [0, 255] run a single pass straight to
+  // output with zero scratch writes). Bit-identical to ArgSortMergeU32/I32.
+  // MLX_OMARCHY_RADIX_ARGSORT=0 falls back to the bitonic merge path.
+  constexpr uint32_t kArgSortRadixSharedBytes = (256u + 8u * 256u + 256u) * 4u;
+  const char* radix_env = omarchy::env_str("MLX_OMARCHY_RADIX_ARGSORT");
+  const bool radix_enabled = (radix_env == nullptr || radix_env[0] != '0');
+  const auto& radix_caps = encoder.device().capabilities();
+  const bool radix_shape_ok = argsort && radix_enabled &&
+      (src.dtype() == uint32 || src.dtype() == int32) &&
+      out.dtype() == uint32 &&
+      row_length > kSortMaxRowLength && row_length <= 16384u &&
+      rows >= 1 && rows <= omarchy::kMaxComputeGroupCountX &&
+      rows * row_length <= 32u * 1024u * 1024u;
+  const uint32_t radix_lhs_off =
+      radix_shape_ok ? checked_item_offset(src, src.size(), name, out) : 0u;
+  if (radix_shape_ok &&
+      (radix_caps.subgroup_size == 32u ||
+       radix_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (radix_caps.subgroup_operations & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0u &&
+      radix_caps.max_compute_work_group_invocations >= 256u &&
+      radix_caps.max_compute_work_group_size[0] >= 256u &&
+      kArgSortRadixSharedBytes <= radix_caps.max_compute_shared_memory_size &&
+      omarchy::compute_index_span_fits(radix_lhs_off, src.size())) {
+    const auto& radix_hw = encoder.device().hardware_capabilities();
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        radix_caps,
+        true,
+        src.dtype() == int32 ? "ArgSortRadixI32" : "ArgSortRadixU32",
+        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[BALLOT]",
+        (radix_hw.subgroup_size == 32u ||
+         radix_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+            (radix_hw.subgroup_operations & VK_SUBGROUP_FEATURE_BALLOT_BIT) !=
+                0u &&
+            radix_hw.max_compute_work_group_invocations >= 256u &&
+            radix_hw.max_compute_work_group_size[0] >= 256u &&
+            kArgSortRadixSharedBytes <=
+                radix_hw.max_compute_shared_memory_size);
+    out.set_data(allocate_omarchy(out.nbytes()));
+    if (out.size() == 0) {
+      return;
+    }
+    const uint32_t out_off = checked_item_offset(out, out.size(), name, out);
+    const size_t scratch_elems = rows * 2u * row_length;
+    array scratch_a(
+        Shape{static_cast<int>(scratch_elems)}, uint32, nullptr, {});
+    array scratch_b(
+        Shape{static_cast<int>(scratch_elems)}, uint32, nullptr, {});
+    scratch_a.set_data(allocate_omarchy(scratch_a.nbytes()));
+    scratch_b.set_data(allocate_omarchy(scratch_b.nbytes()));
+    encoder.add_temporary(scratch_a);
+    encoder.add_temporary(scratch_b);
+    omarchy::ComputeParams params{};
+    params.count = checked_u32(out.size(), name, out);
+    params.lhs_size = checked_u32(rows, name, out);
+    params.reduce_size = checked_u32(row_length, name, out);
+    params.output_size = checked_u32(rows, name, out);
+    params.lhs_offset = radix_lhs_off;
+    params.output_offset = out_off;
+    std::array<omarchy::ComputeBinding, 4> bindings{
+        binding(src), binding(out), binding(scratch_a), binding(scratch_b)};
+    omarchy::ComputeKernel kernel = src.dtype() == int32
+        ? omarchy::ComputeKernel::ArgSortRadixI32
+        : omarchy::ComputeKernel::ArgSortRadixU32;
+    encoder.dispatch_compute(
+        kernel, bindings, params, checked_u32(rows, name, out));
+    return;
+  }
   size_t padded = 1;
   while (padded < row_length) {
     padded <<= 1;
@@ -25084,7 +25155,11 @@ void ScaledDotProductAttention::eval_gpu(
         q.dtype() == bfloat16 && k.dtype() == bfloat16 && v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
         inputs.size() == 3 && !has_sinks_ && !output_logsumexp_ && batch == 1 && (q_len == 1 || split_rows_route) &&
         (head_dim == 128 || head_dim == 256) && v_dim == head_dim && k_len > 0 && 1048577 > k_len &&
-        (split_group == 1u || split_group == 2u || split_group == 4u || split_group == 8u) &&
+        split_group >= 1u && split_group <= 8u &&
+        // Width 256 has pass-1 builds for groups {1,2,4,8} only; width 128
+        // covers every integer ratio up to 8.
+        (head_dim == 128 || split_group == 1u || split_group == 2u ||
+         split_group == 4u || split_group == 8u) &&
         q.strides()[3] == 1 && k.strides()[3] == 1 && v.strides()[3] == 1 &&
         k.strides()[1] % 8 == 0 && k.strides()[2] % 8 == 0 && v.strides()[1] % 2 == 0 && v.strides()[2] % 2 == 0) {
       omarchy::ComputeParams split_params;
@@ -25110,7 +25185,11 @@ void ScaledDotProductAttention::eval_gpu(
         // unset or empty follows omarchy::sdpa_split_pv_default. Needs V element offset, head stride and key stride multiples of 4.
         const int pv_env = decode_path_override("MLX_OMARCHY_SDPA_SPLIT_PV");
         const bool pv_aligned = split_params.aux_offset % 4u == 0u && v.strides()[1] % 4 == 0 && v.strides()[2] % 4 == 0;
-        const bool pv = !split_wide && pv_aligned && (pv_env > 0 || (pv_env < 0 && omarchy::sdpa_split_pv_default(decode_caps.device_name, static_cast<uint32_t>(k_len))));
+        // The value-phase pass 1 has builds for groups {1,2,4,8} only; a
+        // forced select on another ratio still rides the plain pass 1.
+        const bool pv = !split_wide && pv_aligned &&
+            (split_group == 1u || split_group == 2u || split_group == 4u || split_group == 8u) &&
+            (pv_env > 0 || (pv_env < 0 && omarchy::sdpa_split_pv_default(decode_caps.device_name, static_cast<uint32_t>(k_len))));
         // 64-key blocks (twice the workgroups, half the K-load chain per thread; sdpa_decode_split_p1v_bk64.comp): MLX_OMARCHY_SDPA_SPLIT_BK64, any non-empty value other than "0" selects it,
         // unset or empty follows omarchy::sdpa_split_bk64_default. Value-phase variant with four query heads per key-value head only.
         const int bk64_env = decode_path_override("MLX_OMARCHY_SDPA_SPLIT_BK64");
@@ -25138,6 +25217,14 @@ void ScaledDotProductAttention::eval_gpu(
           split_p1 = pv ? omarchy::ComputeKernel::SdpaDecodeSplitP1VR2BF16Hd128 : omarchy::ComputeKernel::SdpaDecodeSplitP1R2BF16Hd128;
         } else if (split_group == 8u) {
           split_p1 = pv ? omarchy::ComputeKernel::SdpaDecodeSplitP1VR8BF16Hd128 : omarchy::ComputeKernel::SdpaDecodeSplitP1R8BF16Hd128;
+        } else if (split_group == 3u) {
+          split_p1 = omarchy::ComputeKernel::SdpaDecodeSplitP1R3BF16Hd128;
+        } else if (split_group == 5u) {
+          split_p1 = omarchy::ComputeKernel::SdpaDecodeSplitP1R5BF16Hd128;
+        } else if (split_group == 6u) {
+          split_p1 = omarchy::ComputeKernel::SdpaDecodeSplitP1R6BF16Hd128;
+        } else if (split_group == 7u) {
+          split_p1 = omarchy::ComputeKernel::SdpaDecodeSplitP1R7BF16Hd128;
         }
         if (bk64) {
           split_p1 = omarchy::ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128;
