@@ -971,6 +971,32 @@ struct MoeWeightedSumFold {
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
 
+// Fused MoE softmax + top-K argpartition + take_along_axis [+ renorm]:
+//   gates  = Softmax(logits, precise=true)
+//   inds   = Slice(ArgPartition(gates, E - K, axis=-1), [..., E-K:E])
+//   scores = GatherAxis(gates, inds, axis=-1) [/ Reduce(Sum) -> Broadcast -> Divide]
+// Fires at the Slice node (writing both inds and scores in one 256-thread WG
+// dispatch per row) and skips Softmax, ArgPartition, GatherAxis [, Sum, Bcast, Div].
+struct MoeRouterFold {
+  struct ReplayStep {
+    array node;
+    std::shared_ptr<Primitive> prim;
+    std::vector<array> inputs;
+  };
+  array logits;
+  array inds_out;
+  array scores_out;
+  uint32_t n_rows{0};
+  uint32_t num_experts{0};
+  uint32_t top_k{0};
+  bool renorm{false};
+  // Pre-fire skipped nodes (Softmax, ArgPartition) replayed if dispatch fails.
+  std::vector<ReplayStep> pre_replay;
+  // Post-fire skipped nodes (GatherAxis [, Reduce, Broadcast, Divide]).
+  std::vector<array> post_skips;
+  enum class State : uint8_t { pending, done, failed } state{State::pending};
+};
+
 // Fused approximate GELU / GeGLU eager pass:
 //   gelu_approx(x) = (0.5 * x) * (1.0 + tanh(c_sqrt2pi * (x + c_cubic * x^3)))
 //   [optional: * up]
@@ -1033,6 +1059,9 @@ struct EagerFusionState {
   TapeIndex<size_t> moe_wsum_skip_roles;
   TapeIndex<size_t> moe_wsum_roles;
   std::vector<MoeWeightedSumFold> moe_wsum_folds;
+  TapeIndex<size_t> moe_router_skip_roles;
+  TapeIndex<size_t> moe_router_roles;
+  std::vector<MoeRouterFold> moe_router_folds;
   TapeIndex<size_t> geglu_skip_roles;
   TapeIndex<size_t> geglu_roles;
   std::vector<GegluFold> geglu_folds;
@@ -1055,6 +1084,8 @@ struct EagerFusionState {
     gdn_ba_roles.prepare(tape_size);
     moe_wsum_skip_roles.prepare(tape_size);
     moe_wsum_roles.prepare(tape_size);
+    moe_router_skip_roles.prepare(tape_size);
+    moe_router_roles.prepare(tape_size);
     geglu_skip_roles.prepare(tape_size);
     geglu_roles.prepare(tape_size);
     norm_norm_roles.prepare(tape_size);
@@ -1076,6 +1107,7 @@ struct EagerFusionState {
     prologue_folds.clear();
     gdn_ba_folds.clear();
     moe_wsum_folds.clear();
+    moe_router_folds.clear();
     geglu_folds.clear();
     sdpa_transpose_folds.clear();
     sdpa_transpose_plans.clear();
@@ -1637,6 +1669,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_PROLOGUE_FOLD"));
   mix_env(std::getenv("MLX_OMARCHY_PROLOGUE_NORM"));
   mix_env(omarchy::env_str("MLX_OMARCHY_MOE_WEIGHTED_SUM"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_MOE_ROUTER_FUSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GEGLU_FUSION"));
 }
 
@@ -1996,6 +2029,18 @@ struct MoeWeightedSumTmpl {
   std::vector<uint32_t> replay_indices;
 };
 
+struct MoeRouterTmpl {
+  NodeRef logits;
+  uint32_t inds_idx{0};
+  uint32_t scores_idx{0};
+  uint32_t n_rows{0};
+  uint32_t num_experts{0};
+  uint32_t top_k{0};
+  bool renorm{false};
+  std::vector<uint32_t> pre_replay_indices;
+  std::vector<uint32_t> post_skip_indices;
+};
+
 struct GegluTmpl {
   uint32_t out_idx{0};
   NodeRef gate;
@@ -2020,6 +2065,7 @@ struct FoldPlanTemplate {
   std::vector<PrologueFoldTmpl> prologue_folds;
   std::vector<GdnInProjBaTmpl> gdn_ba_folds;
   std::vector<MoeWeightedSumTmpl> moe_wsum_folds;
+  std::vector<MoeRouterTmpl> moe_router_folds;
   std::vector<GegluTmpl> geglu_folds;
 };
 
@@ -2697,6 +2743,52 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
         std::move(replay_indices)});
   }
 
+  // 13. MoE softmax + top-K + renorm router folds.
+  tmpl.moe_router_folds.reserve(state.moe_router_folds.size());
+  for (const auto& f : state.moe_router_folds) {
+    auto inds_idx = find_tape_pos(f.inds_out.id(), id_map);
+    auto scores_idx = find_tape_pos(f.scores_out.id(), id_map);
+    if (!inds_idx || !scores_idx || f.pre_replay.empty()) {
+      return std::nullopt;
+    }
+    auto sm_idx = find_tape_pos(f.pre_replay[0].node.id(), id_map);
+    if (!sm_idx) {
+      return std::nullopt;
+    }
+    auto logits_ref = find_node_ref(f.logits, *sm_idx, tape, id_map);
+    if (!logits_ref) {
+      return std::nullopt;
+    }
+    std::vector<uint32_t> pre_indices;
+    pre_indices.reserve(f.pre_replay.size());
+    for (const auto& step : f.pre_replay) {
+      auto s_idx = find_tape_pos(step.node.id(), id_map);
+      if (!s_idx) {
+        return std::nullopt;
+      }
+      pre_indices.push_back(*s_idx);
+    }
+    std::vector<uint32_t> post_indices;
+    post_indices.reserve(f.post_skips.size());
+    for (const auto& ps : f.post_skips) {
+      auto p_idx = find_tape_pos(ps.id(), id_map);
+      if (!p_idx) {
+        return std::nullopt;
+      }
+      post_indices.push_back(*p_idx);
+    }
+    tmpl.moe_router_folds.push_back(MoeRouterTmpl{
+        *logits_ref,
+        *inds_idx,
+        *scores_idx,
+        f.n_rows,
+        f.num_experts,
+        f.top_k,
+        f.renorm,
+        std::move(pre_indices),
+        std::move(post_indices)});
+  }
+
   // 14. Approximate GELU / GeGLU folds.
   tmpl.geglu_folds.reserve(state.geglu_folds.size());
   for (const auto& f : state.geglu_folds) {
@@ -3227,6 +3319,41 @@ bool instantiate_fold_plan(
         MoeWeightedSumFold::State::pending});
   }
 
+  // 13. MoE softmax + top-K + renorm router folds.
+  state.moe_router_folds.reserve(tmpl.moe_router_folds.size());
+  for (size_t fi = 0; fi < tmpl.moe_router_folds.size(); ++fi) {
+    const auto& rt = tmpl.moe_router_folds[fi];
+    const array& inds_node = tape[rt.inds_idx];
+    const array& scores_node = tape[rt.scores_idx];
+    std::vector<MoeRouterFold::ReplayStep> pre_replay;
+    pre_replay.reserve(rt.pre_replay_indices.size());
+    for (uint32_t ri : rt.pre_replay_indices) {
+      const array& step_node = tape[ri];
+      pre_replay.push_back(MoeRouterFold::ReplayStep{
+          step_node, step_node.primitive_ptr(), step_node.inputs()});
+      state.moe_router_skip_roles.put_if_absent(step_node.id(), fi);
+    }
+    std::vector<array> post_skips;
+    post_skips.reserve(rt.post_skip_indices.size());
+    for (uint32_t pi : rt.post_skip_indices) {
+      const array& pnode = tape[pi];
+      post_skips.push_back(pnode);
+      state.moe_router_skip_roles.put_if_absent(pnode.id(), fi);
+    }
+    state.moe_router_roles.put_if_absent(inds_node.id(), fi);
+    state.moe_router_folds.push_back(MoeRouterFold{
+        rt.logits.resolve(tape),
+        inds_node,
+        scores_node,
+        rt.n_rows,
+        rt.num_experts,
+        rt.top_k,
+        rt.renorm,
+        std::move(pre_replay),
+        std::move(post_skips),
+        MoeRouterFold::State::pending});
+  }
+
   // 14. Approximate GELU / GeGLU folds.
   state.geglu_folds.reserve(tmpl.geglu_folds.size());
   for (size_t fi = 0; fi < tmpl.geglu_folds.size(); ++fi) {
@@ -3352,6 +3479,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           is_op(&node, typeid(fast::RMSNorm)) ||
           is_op(&node, typeid(fast::ScaledDotProductAttention)) ||
           is_op(&node, typeid(Reduce)) ||
+          is_op(&node, typeid(Softmax)) ||
           is_op(&node, typeid(Tanh))) {
         anchor = true;
         break;
@@ -6033,6 +6161,233 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
     }
   }
+  // MoE router fold:
+  //   gates = Softmax(logits, precise=true)
+  //   inds = Slice(ArgPartition(gates, E - K, axis=-1), [..., E-K:E])
+  //   scores = GatherAxis(gates, inds, axis=-1) [/ Reduce(Sum) -> Broadcast -> Divide]
+  // Default ON on subgroup-32 devices with 16-bit storage;
+  // MLX_OMARCHY_MOE_ROUTER_FUSE=0 disables.
+  {
+    const char* mr_env = omarchy::env_str("MLX_OMARCHY_MOE_ROUTER_FUSE");
+    const bool mr_enabled =
+        (mr_env == nullptr || mr_env[0] == '\0' ||
+         std::strcmp(mr_env, "0") != 0);
+    if (mr_enabled) {
+      auto use_count = [&](const array& value) {
+        auto* it = uses.find(value.id());
+        return it == nullptr ? size_t{0} : *it;
+      };
+      constexpr VkSubgroupFeatureFlags kMrSgOps =
+          VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+          VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+          VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
+      // Lazily build consumer lists only if a candidate Softmax appears.
+      std::unordered_map<std::uintptr_t, std::vector<const array*>> consumers;
+      bool built_consumers = false;
+      auto get_consumers = [&](const array& v) -> const std::vector<const array*>* {
+        if (!built_consumers) {
+          built_consumers = true;
+          consumers.reserve(tape.size());
+          for (const auto& tnode : tape) {
+            for (const auto& in : tnode.inputs()) {
+              consumers[in.id()].push_back(&tnode);
+            }
+          }
+        }
+        auto it = consumers.find(v.id());
+        return it == consumers.end() ? nullptr : &it->second;
+      };
+      for (const auto& sm : tape) {
+        if (!is_op(&sm, typeid(Softmax)) || sm.dtype() != bfloat16 ||
+            claimed.count(sm.id()) || sm.ndim() < 1 || sm.inputs().size() != 1) {
+          continue;
+        }
+        if (!static_cast<const Softmax&>(sm.primitive()).state()) {
+          continue;
+        }
+        const array& logits = sm.inputs()[0];
+        if (logits.dtype() != bfloat16 || logits.shape() != sm.shape()) {
+          continue;
+        }
+        const int64_t num_experts = sm.shape(-1);
+        if (num_experts < 2 || num_experts > 256) {
+          continue;
+        }
+        const int64_t n_rows = sm.size() / num_experts;
+        if (n_rows < 1 ||
+            static_cast<uint64_t>(n_rows) > kMaxComputeGroupCountX) {
+          continue;
+        }
+        if (use_count(sm) != 2 || !rope_norm_fold_node_private(sm, 2)) {
+          continue;
+        }
+        const Device* dev = stream_device(sm);
+        if (dev == nullptr) {
+          continue;
+        }
+        const auto& caps = dev->capabilities();
+        if (!caps.storage_buffer_16bit_access || !caps.shader_int16 ||
+            (caps.subgroup_size != 32u && !caps.subgroup_size_32_wide_admitted &&
+             caps.subgroup_size_32_admitted_max_wg < 256u) ||
+            (caps.subgroup_operations & kMrSgOps) != kMrSgOps ||
+            caps.max_compute_work_group_invocations < 256u ||
+            caps.max_compute_work_group_size[0] < 256u) {
+          continue;
+        }
+        const auto* sm_cons = get_consumers(sm);
+        if (sm_cons == nullptr || sm_cons->size() != 2) {
+          continue;
+        }
+        const array* argp = nullptr;
+        const array* ga = nullptr;
+        for (const array* c : *sm_cons) {
+          if (is_op(c, typeid(ArgPartition))) {
+            argp = c;
+          } else if (is_op(c, typeid(GatherAxis))) {
+            ga = c;
+          }
+        }
+        if (argp == nullptr || ga == nullptr || claimed.count(argp->id()) ||
+            claimed.count(ga->id()) || use_count(*argp) != 1 ||
+            !rope_norm_fold_node_private(*argp, 1)) {
+          continue;
+        }
+        const auto [kth, ap_axis] =
+            static_cast<const ArgPartition&>(argp->primitive()).state();
+        if (ap_axis != static_cast<int>(sm.ndim()) - 1) {
+          continue;
+        }
+        const int64_t top_k = num_experts - static_cast<int64_t>(kth);
+        if (top_k < 1 || top_k > 16 || top_k >= num_experts) {
+          continue;
+        }
+        const auto* ap_cons = get_consumers(*argp);
+        if (ap_cons == nullptr || ap_cons->size() != 1) {
+          continue;
+        }
+        const array* sl = (*ap_cons)[0];
+        if (!is_op(sl, typeid(Slice)) || claimed.count(sl->id()) ||
+            sl->dtype() != uint32 || sl->ndim() != sm.ndim()) {
+          continue;
+        }
+        const auto [sl_start, sl_stop, sl_strides] =
+            static_cast<const Slice&>(sl->primitive()).state();
+        bool sl_ok = (sl_start.size() == sm.ndim() &&
+                      sl_stop.size() == sm.ndim() &&
+                      sl_strides.size() == sm.ndim());
+        for (size_t d = 0; sl_ok && d < sm.ndim(); ++d) {
+          if (sl_strides[d] != 1) {
+            sl_ok = false;
+          } else if (d + 1 < sm.ndim()) {
+            if (sl_start[d] != 0 || sl_stop[d] != sm.shape(d)) {
+              sl_ok = false;
+            }
+          } else {
+            if (sl_start[d] != kth || sl_stop[d] != num_experts) {
+              sl_ok = false;
+            }
+          }
+        }
+        if (!sl_ok) {
+          continue;
+        }
+        if (ga->inputs().size() != 2 || ga->inputs()[0].id() != sm.id() ||
+            ga->inputs()[1].id() != sl->id() ||
+            static_cast<const GatherAxis&>(ga->primitive()).state() !=
+                static_cast<int>(sm.ndim()) - 1 ||
+            ga->dtype() != bfloat16 || ga->shape() != sl->shape()) {
+          continue;
+        }
+        // Check optional renorm: scores / scores.sum(axis=-1, keepdims=True).
+        // Check privacy before copying *ga into post_skips (copying bumps
+        // ga->desc_use_count() by 1).
+        const array* scores_out = ga;
+        bool renorm = false;
+        const array* renorm_sum = nullptr;
+        const array* renorm_bcast = nullptr;
+        const array* renorm_div = nullptr;
+        if (use_count(*ga) == 2 && rope_norm_fold_node_private(*ga, 2)) {
+          if (const auto* ga_cons = get_consumers(*ga);
+              ga_cons != nullptr && ga_cons->size() == 2) {
+            const array* sum_node = nullptr;
+            const array* div_node = nullptr;
+            for (const array* c : *ga_cons) {
+              if (is_op(c, typeid(Reduce))) {
+                sum_node = c;
+              } else if (is_op(c, typeid(Divide))) {
+                div_node = c;
+              }
+            }
+            if (sum_node != nullptr && div_node != nullptr &&
+                !claimed.count(sum_node->id()) &&
+                !claimed.count(div_node->id()) &&
+                sum_node->dtype() == bfloat16 &&
+                div_node->dtype() == bfloat16 &&
+                use_count(*sum_node) == 1 &&
+                rope_norm_fold_node_private(*sum_node, 1)) {
+              const auto& [rtype, raxes] =
+                  static_cast<const Reduce&>(sum_node->primitive()).state();
+              if (rtype == Reduce::Sum && raxes.size() == 1 &&
+                  raxes[0] == static_cast<int>(sm.ndim()) - 1) {
+                if (const auto* sum_cons = get_consumers(*sum_node);
+                    sum_cons != nullptr && sum_cons->size() == 1) {
+                  const array* bcast = (*sum_cons)[0];
+                  if (is_op(bcast, typeid(Broadcast)) &&
+                      !claimed.count(bcast->id()) &&
+                      use_count(*bcast) == 1 &&
+                      rope_norm_fold_node_private(*bcast, 1) &&
+                      div_node->inputs().size() == 2 &&
+                      div_node->inputs()[0].id() == ga->id() &&
+                      div_node->inputs()[1].id() == bcast->id() &&
+                      div_node->shape() == ga->shape()) {
+                    renorm = true;
+                    scores_out = div_node;
+                    renorm_sum = sum_node;
+                    renorm_bcast = bcast;
+                    renorm_div = div_node;
+                  }
+                }
+              }
+            }
+          }
+        }
+        std::vector<array> post_skips;
+        post_skips.push_back(*ga);
+        if (renorm) {
+          post_skips.push_back(*renorm_sum);
+          post_skips.push_back(*renorm_bcast);
+          post_skips.push_back(*renorm_div);
+        }
+        const size_t fi = state->moe_router_folds.size();
+        std::vector<MoeRouterFold::ReplayStep> pre_replay;
+        pre_replay.push_back(MoeRouterFold::ReplayStep{
+            sm, sm.primitive_ptr(), sm.inputs()});
+        pre_replay.push_back(MoeRouterFold::ReplayStep{
+            *argp, argp->primitive_ptr(), argp->inputs()});
+        for (const auto& step : pre_replay) {
+          state->moe_router_skip_roles.put_if_absent(step.node.id(), fi);
+          claimed.put_if_absent(step.node.id(), 1);
+        }
+        for (const auto& ps : post_skips) {
+          state->moe_router_skip_roles.put_if_absent(ps.id(), fi);
+          claimed.put_if_absent(ps.id(), 1);
+        }
+        state->moe_router_roles.put_if_absent(sl->id(), fi);
+        claimed.put_if_absent(sl->id(), 1);
+        state->moe_router_folds.push_back(MoeRouterFold{
+            logits,
+            *sl,
+            *scores_out,
+            static_cast<uint32_t>(n_rows),
+            static_cast<uint32_t>(num_experts),
+            static_cast<uint32_t>(top_k),
+            renorm,
+            std::move(pre_replay),
+            std::move(post_skips),
+            MoeRouterFold::State::pending});
+      }
+    }
+  }
   // Approximate GELU / GeGLU eager fold:
   //   gelu_approx(x) = (0.5 * x) * (1.0 + tanh(c_sqrt2pi * (x + c_cubic * x^3)))
   //   [optional: * up]
@@ -6098,7 +6453,6 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             n->primitive().stream() == anchor.primitive().stream() &&
             use_count(*n) == 1 && rope_norm_fold_node_private(*n, 1);
       };
-      // Match binary op (A, scalar) in either operand order.
       auto match_bin_scalar = [&](const array& bin,
                                   const array*& out_var,
                                   float& out_c) -> bool {
@@ -6138,7 +6492,6 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             !is_private_node(r_node, s_node)) {
           continue;
         }
-        // D = Multiply(gate, 0.5)
         const array* gate_ref = nullptr;
         float c_half = 0.0f;
         if (!match_bin_scalar(*d_node, gate_ref, c_half) || c_half != 0.5f ||
@@ -6146,7 +6499,6 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             gate_ref->shape() != s_node.shape()) {
           continue;
         }
-        // R = Add(O, 1.0)
         const array* o_ref = nullptr;
         float c_one = 0.0f;
         if (!match_bin_scalar(*r_node, o_ref, c_one) || c_one != 1.0f) {
@@ -6157,7 +6509,6 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             o_node->inputs().size() != 1) {
           continue;
         }
-        // N = Multiply(K, c_sqrt2pi)
         const array* n_node = lookup(o_node->inputs()[0]);
         if (!is_op(n_node, typeid(Multiply)) ||
             !is_private_node(n_node, s_node)) {
@@ -6168,7 +6519,6 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         if (!match_bin_scalar(*n_node, k_ref, c_sqrt2pi)) {
           continue;
         }
-        // K = Add(gate, J)
         const array* k_node = lookup(*k_ref);
         if (!is_op(k_node, typeid(Add)) || !is_private_node(k_node, s_node) ||
             k_node->inputs().size() != 2) {
@@ -6182,7 +6532,6 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         } else {
           continue;
         }
-        // J = Multiply(G, c_cubic)
         const array* j_node = lookup(*j_ref);
         if (!is_op(j_node, typeid(Multiply)) ||
             !is_private_node(j_node, s_node)) {
@@ -6193,7 +6542,6 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         if (!match_bin_scalar(*j_node, g_ref, c_cubic)) {
           continue;
         }
-        // G = Power(gate, 3.0)
         const array* g_node = lookup(*g_ref);
         if (!is_op(g_node, typeid(Power)) || !is_private_node(g_node, s_node) ||
             g_node->inputs().size() != 2 ||
@@ -6204,7 +6552,6 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         if (!read_bf16_scalar(g_node->inputs()[1], c_exp) || c_exp != 3.0f) {
           continue;
         }
-        // Optional trailing Multiply(S, up) for GeGLU.
         const array* out_node = &s_node;
         std::optional<array> up_arr;
         std::vector<GegluFold::ReplayStep> replay;
@@ -7397,6 +7744,66 @@ bool dispatch_moe_weighted_sum_fold(
   return true;
 }
 
+bool dispatch_moe_router_fold(
+    array& node,
+    MoeRouterFold& fold,
+    const Stream& stream) {
+  const array& logits = fold.logits;
+  if (logits.data_shared_ptr() == nullptr || !logits.flags().row_contiguous ||
+      (logits.offset() % 2u) != 0u) {
+    return false;
+  }
+  const uint64_t max32 = std::numeric_limits<uint32_t>::max();
+  if ((logits.offset() / 2u) > max32 ||
+      fold.n_rows == 0u || fold.n_rows > kMaxComputeGroupCountX) {
+    return false;
+  }
+  auto& encoder = get_command_encoder(stream);
+  const auto& caps = encoder.device().capabilities();
+  constexpr VkSubgroupFeatureFlags kMrSgOps =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
+  if (!caps.storage_buffer_16bit_access || !caps.shader_int16 ||
+      (caps.subgroup_size != 32u && !caps.subgroup_size_32_wide_admitted &&
+       caps.subgroup_size_32_admitted_max_wg < 256u) ||
+      (caps.subgroup_operations & kMrSgOps) != kMrSgOps ||
+      caps.max_compute_work_group_invocations < 256u ||
+      caps.max_compute_work_group_size[0] < 256u) {
+    return false;
+  }
+  node.set_data(allocator().malloc(node.nbytes()));
+  array& scores = fold.scores_out;
+  scores.set_data(allocator().malloc(scores.nbytes()));
+  encoder.add_temporary(logits);
+  encoder.add_temporary(scores);
+  ComputeParams params{};
+  params.count = fold.n_rows;
+  params.lhs_offset = static_cast<uint32_t>(logits.offset() / 2u);
+  params.rhs_offset = static_cast<uint32_t>(node.offset() / 4u);
+  params.output_offset = static_cast<uint32_t>(scores.offset() / 2u);
+  params.matrix_m = fold.n_rows;
+  params.matrix_n = fold.num_experts;
+  params.matrix_k = fold.top_k;
+  params.flags = fold.renorm ? 1u : 0u;
+  std::array<ComputeBinding, 3> bindings{
+      binding(logits),
+      binding(node),
+      binding(scores)};
+  encoder.dispatch_compute(
+      ComputeKernel::MoeSoftmaxTopkRenormBF16,
+      bindings,
+      params,
+      fold.n_rows,
+      1u,
+      1u);
+  fold.logits = array(0.0f);
+  fold.inds_out = array(0.0f);
+  fold.pre_replay.clear();
+  fold.post_skips.clear();
+  return true;
+}
+
 bool dispatch_geglu_fold(
     array& node,
     GegluFold& fold,
@@ -7517,6 +7924,37 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       step.prim->eval_gpu(step.inputs, outs);
     }
     fold.replay.clear();
+    return false;
+  }
+  if (auto skip = eager_state->moe_router_skip_roles.find(node.id());
+      skip != nullptr) {
+    return eager_state->moe_router_folds[*skip].state !=
+        MoeRouterFold::State::failed;
+  }
+  if (auto rit = eager_state->moe_router_roles.find(node.id());
+      rit != nullptr) {
+    auto& fold = eager_state->moe_router_folds[*rit];
+    if (fold.state == MoeRouterFold::State::done) {
+      return true;
+    }
+    if (fold.state == MoeRouterFold::State::failed) {
+      return false;
+    }
+    if (dispatch_moe_router_fold(node, fold, stream)) {
+      fold.state = MoeRouterFold::State::done;
+      return true;
+    }
+    fold.state = MoeRouterFold::State::failed;
+    auto& encoder = get_command_encoder(stream);
+    for (auto& step : fold.pre_replay) {
+      for (const auto& input : step.inputs) {
+        encoder.add_temporary(input);
+      }
+      std::vector<array> outs{step.node};
+      step.prim->eval_gpu(step.inputs, outs);
+    }
+    fold.pre_replay.clear();
+    fold.post_skips.clear();
     return false;
   }
   if (auto skip = eager_state->geglu_skip_roles.find(node.id());
