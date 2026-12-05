@@ -321,6 +321,18 @@ TEST_CASE("split-K decode SDPA: group sizes 1, 2 and 8, long and large-magnitude
   check_shape(32, 8, 500, 500, 0, 8.0f);
 }
 
+TEST_CASE("split-K decode SDPA: group sizes 3, 5, 6 and 7") {
+  if (!compute_available()) {
+    return;
+  }
+  check_shape(24, 8, 500, 500, 0, 1.0f);    // group 3
+  check_shape(21, 7, 9000, 9000, 0, 1.0f);  // group 3, long
+  check_shape(40, 8, 700, 700, 0, 1.0f);    // group 5 (Qwen2.5-14B shape)
+  check_shape(24, 4, 400, 400, 0, 1.0f);    // group 6
+  check_shape(28, 4, 3000, 3000, 0, 1.0f);  // group 7 (Qwen2-7B shape)
+  check_shape(28, 4, 500, 640, 24, 1.0f);   // group 7, strided view
+}
+
 TEST_CASE("split-K decode SDPA: strided cache views") {
   if (!compute_available()) {
     return;
