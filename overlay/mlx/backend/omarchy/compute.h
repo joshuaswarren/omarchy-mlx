@@ -2184,6 +2184,13 @@ enum class ComputeKernel : uint16_t {
   // FastNormGatedBF16 / FastNormGatedOnlyBF16). Appended before Count.
   FastNormGatedSg128BF16,
   FastNormGatedOnlySg128BF16,
+  // Single-input twin of FastRopeNormPairSg128BF16
+  // (shaders/fast_rope_norm_sg128_bf16.comp): 256-thread (8x subgroup-32)
+  // zero-barrier fused bf16 RMSNorm + full-width half-split RoPE for
+  // head_dim == 128 rows. Exact subgroupShuffleXor 128-element tree
+  // reduction, 0-ULP bit-identical to FastRopeNormBF16W128, 8 rows per
+  // workgroup. Appended before Count.
+  FastRopeNormSg128BF16,
   Count,
 };
 

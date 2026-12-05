@@ -16801,7 +16801,8 @@ bool dispatch_rope_pair(
             ? (std::strcmp(sg128_env, "0") != 0)
             : omarchy::rope_norm_pair_sg128_default_part(rp_caps.device_name);
     constexpr VkSubgroupFeatureFlags kSg128PairFeatures =
-        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+        VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
     const bool pair_sg128 = !apple_pair && sg128_want && !uw_q && !uw_k &&
         params.reduce_size == 128u && params.dims == 64u &&
         (params.flags & 2u) == 0u && params.shape[0] > 0u &&
@@ -24471,6 +24472,7 @@ void RoPE::eval_gpu(
       // the input binding.
       binding(norm_weight)};
   omarchy::ComputeKernel kernel;
+  bool rope_sg128 = false;
   // The half-split form (flags bits 1 traditional and 3 passthrough clear)
   // has builds with the other branches folded away: the general kernel's
   // code size dominates a decode-sized RoPE on G16 (Apple M4), which
@@ -24503,18 +24505,48 @@ void RoPE::eval_gpu(
     // bit-identical because the dropped threads contribute exact +0.0 (the
     // 256-thread tree's stride-128 step is (+0.0)-neutral at these rows).
     const bool w128 = static_cast<size_t>(D) <= 128u;
-    kernel = (params.reduce_size == 128u
-                  ? params.count <= 64u &&
-                          apple_norm_128_allowed(encoder.device()) &&
-                          apple_norm_subgroup_ready(encoder.device())
-                  : apple_norm_enabled(
-                        encoder.device(),
-                        static_cast<size_t>(params.reduce_size),
-                        static_cast<size_t>(params.count)))
-        ? (w128 ? omarchy::ComputeKernel::FastRopeNormAppleBF16W128
-                : omarchy::ComputeKernel::FastRopeNormAppleBF16)
-        : (w128 ? omarchy::ComputeKernel::FastRopeNormBF16W128
-                : omarchy::ComputeKernel::FastRopeNormBF16);
+    // Single-input twin of the paired Sg128 kernel: the same
+    // subgroupShuffleXor 128-element butterfly tree (0-ULP bit-identical to
+    // FastRopeNormBF16W128), one row per 32-lane subgroup and eight rows per
+    // 256-thread workgroup, so prefill grids drop 8x and stop splitting at
+    // the 65535-workgroup cap. Admitted only where the non-traditional,
+    // non-passthrough half-split contract holds (dims == 64 pairs at
+    // D == 128) and every word-indexed offset/stride is element-even.
+    const auto& rn_caps = encoder.device().capabilities();
+    const char* sg128_env = omarchy::env_str("MLX_OMARCHY_ROPE_NORM_SG128");
+    const bool sg128_want =
+        (sg128_env != nullptr && sg128_env[0] != '\0')
+            ? (std::strcmp(sg128_env, "0") != 0)
+            : omarchy::rope_norm_sg128_default_part(rn_caps.device_name);
+    constexpr VkSubgroupFeatureFlags kSg128Features =
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+        VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
+    rope_sg128 = sg128_want && params.reduce_size == 128u &&
+        params.dims == 64u && (params.flags & 0xau) == 0u &&
+        params.count > 64u && params.shape[0] > 0u &&
+        params.shape[1] > 0u &&
+        (rn_caps.subgroup_size == 32u ||
+         rn_caps.subgroup_size_32_wide_admitted ||
+         rn_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+        (rn_caps.subgroup_operations & kSg128Features) == kSg128Features &&
+        ((params.lhs_offset | params.output_offset | params.aux_offset |
+          params.in_strides[0] | params.in_strides[1] |
+          params.out_strides[0] | params.out_strides[1]) &
+         1u) == 0u;
+    kernel = rope_sg128
+        ? omarchy::ComputeKernel::FastRopeNormSg128BF16
+        : ((params.reduce_size == 128u
+                ? params.count <= 64u &&
+                        apple_norm_128_allowed(encoder.device()) &&
+                        apple_norm_subgroup_ready(encoder.device())
+                : apple_norm_enabled(
+                      encoder.device(),
+                      static_cast<size_t>(params.reduce_size),
+                      static_cast<size_t>(params.count)))
+               ? (w128 ? omarchy::ComputeKernel::FastRopeNormAppleBF16W128
+                       : omarchy::ComputeKernel::FastRopeNormAppleBF16)
+               : (w128 ? omarchy::ComputeKernel::FastRopeNormBF16W128
+                       : omarchy::ComputeKernel::FastRopeNormBF16));
 
   } else if (direct_bf16) {
     kernel = half_split
@@ -24539,7 +24571,10 @@ void RoPE::eval_gpu(
       kernel,
       bindings,
       params,
-      fuse_norm ? params.count
+      fuse_norm ? (rope_sg128
+                       ? std::min((params.count + 7u) / 8u,
+                                  omarchy::kMaxComputeGroupCountX)
+                       : params.count)
                 : omarchy::compute_dispatch_group_count(params.count));
   if (kv_direct) {
     omarchy::commit_rope_kv_redirect(out);

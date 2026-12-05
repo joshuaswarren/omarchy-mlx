@@ -288,6 +288,7 @@
 #include "fast_rope_norm_pair_apple_bf16.h"
 #include "fast_rope_norm_pair_bf16_w64.h"
 #include "fast_rope_norm_pair_sg128_bf16.h"
+#include "fast_rope_norm_sg128_bf16.h"
 #include "fast_rope_norm_bf16_w128.h"
 #include "fast_rope_norm_apple_bf16_w128.h"
 
@@ -1887,6 +1888,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::FastRopeNormPairSg128BF16:
       return {fast_rope_norm_pair_sg128_bf16,
               fast_rope_norm_pair_sg128_bf16_size};
+    case ComputeKernel::FastRopeNormSg128BF16:
+      return {fast_rope_norm_sg128_bf16, fast_rope_norm_sg128_bf16_size};
     case ComputeKernel::SdpaDecodeOnlineSg32BF16Hd128:
       return {sdpa_decode_online_sg32_bf16_hd128,
               sdpa_decode_online_sg32_bf16_hd128_size};
@@ -4257,6 +4260,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::FastRopeNormPairBF16:
     case ComputeKernel::FastRopeNormPairAppleBF16:
     case ComputeKernel::FastRopeNormPairSg128BF16:
+    case ComputeKernel::FastRopeNormSg128BF16:
     case ComputeKernel::FastRmsNormAppleBF16:
     case ComputeKernel::FastAddRmsNormAppleBF16:
     case ComputeKernel::FastAddRmsNormBF16Vec4:
