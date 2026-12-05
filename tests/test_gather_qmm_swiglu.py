@@ -74,6 +74,48 @@ print(json.dumps({
         for k in d_off:
             self.assertEqual(d_off[k], d_on[k], f"0-ULP mismatch on {k}")
 
+    def test_plan_cache_arange_distinct_0ulp(self):
+        try:
+            import mlx.core as mx  # noqa: F401
+            import mlx.nn as nn  # noqa: F401
+            import numpy as np  # noqa: F401
+        except ImportError:
+            self.skipTest("mlx unavailable")
+
+        script = r"""
+import hashlib, numpy as np, mlx.core as mx, mlx.nn as nn
+
+def make_q4(E, N, K, seed):
+    mx.random.seed(seed)
+    w_f = (mx.random.normal((E, N, K)) * 0.05).astype(mx.bfloat16)
+    w, s, b = mx.quantize(w_f, group_size=64, bits=4, mode="affine")
+    mx.eval(w, s, b)
+    return w, s, b
+
+gw, gs, gb = make_q4(16, 512, 2048, 11)
+uw, us, ub = make_q4(16, 512, 2048, 12)
+mx.random.seed(13)
+x = mx.random.normal((4, 1, 2048)).astype(mx.bfloat16)
+inds = mx.array([[0, 3, 7, 11]], dtype=mx.uint32)
+mx.eval(x, inds)
+digests = []
+for start in (0, 2, 0):
+    lhs = mx.broadcast_to(mx.arange(start, start + 1, dtype=mx.uint32), (1, 4))
+    g = mx.gather_qmm(x, gw, gs, gb, lhs_indices=lhs, rhs_indices=inds, transpose=True, group_size=64, bits=4, mode="affine")
+    u = mx.gather_qmm(x, uw, us, ub, lhs_indices=lhs, rhs_indices=inds, transpose=True, group_size=64, bits=4, mode="affine")
+    y = nn.silu(g) * u
+    mx.eval(y)
+    digests.append(hashlib.sha256(np.array(y.view(mx.uint16)).tobytes()).hexdigest()[:16])
+print(",".join(digests))
+"""
+        env_off = os.environ.copy()
+        env_off["MLX_OMARCHY_GATHER_QMM_SWIGLU"] = "0"
+        env_on = os.environ.copy()
+        env_on["MLX_OMARCHY_GATHER_QMM_SWIGLU"] = "1"
+        r_off = subprocess.check_output([sys.executable, "-c", script], env=env_off, text=True).strip()
+        r_on = subprocess.check_output([sys.executable, "-c", script], env=env_on, text=True).strip()
+        self.assertEqual(r_off, r_on, f"Arange plan-cache mismatch: off={r_off} on={r_on}")
+
 
 if __name__ == "__main__":
     unittest.main()

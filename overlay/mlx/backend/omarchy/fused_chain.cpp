@@ -1782,6 +1782,23 @@ FoldPlanKey compute_fold_plan_key_impl(
       h.mix(static_cast<uint64_t>(bits));
       h.mix(static_cast<uint64_t>(static_cast<int>(mode)));
       h.mix(transpose ? 1ull : 0ull);
+    } else if (*ti == typeid(GatherQMM)) {
+      auto [group_size, bits, mode, transpose, left_sorted, right_sorted] =
+          static_cast<const GatherQMM&>(p).state();
+      h.mix(static_cast<uint64_t>(group_size));
+      h.mix(static_cast<uint64_t>(bits));
+      h.mix(static_cast<uint64_t>(static_cast<int>(mode)));
+      h.mix((transpose ? 1ull : 0ull) | (left_sorted ? 2ull : 0ull) |
+            (right_sorted ? 4ull : 0ull));
+    } else if (*ti == typeid(Arange)) {
+      auto [start, stop, step] = static_cast<const Arange&>(p).state();
+      uint64_t b0 = 0, b1 = 0, b2 = 0;
+      std::memcpy(&b0, &start, sizeof(b0));
+      std::memcpy(&b1, &stop, sizeof(b1));
+      std::memcpy(&b2, &step, sizeof(b2));
+      h.mix(b0);
+      h.mix(b1);
+      h.mix(b2);
     } else if (*ti == typeid(fast::RMSNorm)) {
       h.mix_float(static_cast<const fast::RMSNorm&>(p).state().second);
     } else if (*ti == typeid(fast::RoPE)) {
