@@ -534,10 +534,13 @@
 #include "gated_delta_prefill_recur32_bf16.h"
 #include "gated_delta_prefill_recur32_masked_bf16.h"
 #include "gated_delta_prefill_recur8_bf16.h"
+#include "gated_delta_prefill_recur8_r2_bf16.h"
 #include "fast_norm_gated_bf16.h"
 #include "fast_norm_gated_only_bf16.h"
 #include "fast_norm_gated_apple_bf16.h"
 #include "fast_norm_gated_only_apple_bf16.h"
+#include "fast_norm_gated_sg128_bf16.h"
+#include "fast_norm_gated_only_sg128_bf16.h"
 #include "gdn_conv_decode_bf16.h"
 #include "gdn_conv_decode_apple_bf16.h"
 #include "qmm_vec_greedy_bf16.h"
@@ -612,6 +615,8 @@
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm.h"
 #include "qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms.h"
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms.h"
+#include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_n1.h"
+#include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_n1.h"
 #include "gated_delta_decode_bf16.h"
 #include "gated_delta_decode_perrow_bf16.h"
 #include "gated_delta_decode_perrow_pf_bf16.h"
@@ -2299,6 +2304,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gated_delta_prefill_recur8_bf16,
           gated_delta_prefill_recur8_bf16_size};
+    case ComputeKernel::GatedDeltaPrefillRecur8R2BF16:
+      return {
+          gated_delta_prefill_recur8_r2_bf16,
+          gated_delta_prefill_recur8_r2_bf16_size};
     case ComputeKernel::FastNormGatedBF16:
       return {fast_norm_gated_bf16, fast_norm_gated_bf16_size};
     case ComputeKernel::FastNormGatedAppleBF16:
@@ -2308,6 +2317,11 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::FastNormGatedOnlyAppleBF16:
       return {fast_norm_gated_only_apple_bf16,
               fast_norm_gated_only_apple_bf16_size};
+    case ComputeKernel::FastNormGatedSg128BF16:
+      return {fast_norm_gated_sg128_bf16, fast_norm_gated_sg128_bf16_size};
+    case ComputeKernel::FastNormGatedOnlySg128BF16:
+      return {fast_norm_gated_only_sg128_bf16,
+              fast_norm_gated_only_sg128_bf16_size};
     case ComputeKernel::GdnConvDecodeBF16:
       return {gdn_conv_decode_bf16, gdn_conv_decode_bf16_size};
     case ComputeKernel::GdnConvDecodeAppleBF16:
@@ -3638,6 +3652,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms, qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms_size};
     case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM:
       return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms, qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_size};
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1:
+      return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_n1, qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_n1_size};
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1:
+      return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_n1, qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_n1_size};
     case ComputeKernel::QmmVecQ4ResNormBF16:
       return {qmm_vec_q4_resnorm_bf16, qmm_vec_q4_resnorm_bf16_size};
     case ComputeKernel::QmmVecQ4OutgateResNormBF16:
@@ -4126,6 +4144,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // 8-lane specialization (gated_delta_prefill_recur8.comp): same
     // 128-thread workgroup, sixteen rows (four per 32-lane subgroup).
     case ComputeKernel::GatedDeltaPrefillRecur8BF16:
+    case ComputeKernel::GatedDeltaPrefillRecur8R2BF16:
     // Dense 16x16x16 coopmat direct matmul (matmul_coopmat_direct.comp
     // -DCMAT16): a 128-lane workgroup of four 32-lane subgroups; the
     // shader already documents the requiredSubgroupSize pin.
@@ -4235,6 +4254,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::FastAddRmsNormBF16Vec4:
     case ComputeKernel::FastNormGatedAppleBF16:
     case ComputeKernel::FastNormGatedOnlyAppleBF16:
+    case ComputeKernel::FastNormGatedSg128BF16:
+    case ComputeKernel::FastNormGatedOnlySg128BF16:
     case ComputeKernel::GdnConvDecodeAppleBF16:
     case ComputeKernel::QmmVecGreedyBF16:
     // Decode-native SDPA bf16/composition-exact arms
