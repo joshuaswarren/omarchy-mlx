@@ -9,10 +9,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <vector>
 namespace mlx::core::omarchy {
 
 inline constexpr uint32_t kComputeThreadsPerGroup = 256;
@@ -2348,6 +2351,14 @@ class ComputeRuntime {
   void abandon_vulkan_handles();
 
  private:
+  // Pipeline prewarm replay (MLX_OMARCHY_PIPELINE_PREWARM, default on):
+  // the demand-order list of first pipeline creates is persisted under the
+  // cache dir keyed by this library's identity; the next process replays
+  // those creates on a background thread so first-use compiles overlap
+  // model load instead of stalling mid-prefill.
+  void start_prewarm();
+  void stop_prewarm();
+  void save_warmset() const;
   VkPipeline create_pipeline(ComputeKernel kernel);
   VkPipeline create_pipeline(
       std::span<const uint32_t> spirv,
@@ -2377,6 +2388,10 @@ class ComputeRuntime {
   std::array<VkPipeline, static_cast<size_t>(ComputeKernel::Count)> pipelines_{};
   std::unordered_map<std::string, VkPipeline> dynamic_pipelines_;
   std::unordered_map<VkPipeline, BindingAccess> access_;
+  std::vector<uint16_t> create_order_;
+  std::unique_ptr<std::thread> prewarm_thread_;
+  pid_t prewarm_pid_{0};
+  bool prewarm_enabled_{false};
   std::mutex mutex_;
 };
 
