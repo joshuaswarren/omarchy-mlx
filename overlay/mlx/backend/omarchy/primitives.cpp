@@ -20989,8 +20989,8 @@ void GatedDeltaUpdate::eval_gpu(
       }
     }
     uint32_t gdn_grid_y = decode_tile ? static_cast<uint32_t>(Dv / 32) : 1u;
-    if (use_gdn_dec_coal && (params.shape[1] % 4u) == 0u &&
-        (params.shape[2] % 4u) == 0u) {
+    if (use_gdn_dec_coal) {
+      assert((params.shape[1] % 4u) == 0u && (params.shape[2] % 4u) == 0u);
       constexpr uint32_t kGdnCoalRowsPerWg = 32u;
       params.out_strides[0] = kGdnCoalRowsPerWg;
       kernel = omarchy::ComputeKernel::GatedDeltaDecodeBF16Sg32;
