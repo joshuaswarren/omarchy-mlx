@@ -44,6 +44,12 @@ layout(push_constant) uniform Params {
   uint lhs_offset;
   uint rhs_offset;
   uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
 } params;
 
 // Long-row variant of the suffix scan: one 256-lane workgroup owns one row.
@@ -76,19 +82,54 @@ void main() {
   tile_sums[gl_LocalInvocationID.x] = acc;
   barrier();
 
-  for (uint offset = 1u; offset < 256u; offset <<= 1u) {
-    float carry = gl_LocalInvocationID.x >= offset
-        ? tile_sums[gl_LocalInvocationID.x - offset]
-        : 0.0;
-    barrier();
-    tile_sums[gl_LocalInvocationID.x] += carry;
-    barrier();
+  if ((params.flags & 1u) == 0u) {
+    for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+      float carry = gl_LocalInvocationID.x >= offset
+          ? tile_sums[gl_LocalInvocationID.x - offset]
+          : 0.0;
+      barrier();
+      tile_sums[gl_LocalInvocationID.x] += carry;
+      barrier();
+    }
+  } else {
+    // Reverse scan: the cross-tile pass builds suffix sums so each tile's
+    // prefix is the sum of the tiles that follow it.
+    for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+      float carry = gl_LocalInvocationID.x + offset < 256u
+          ? tile_sums[gl_LocalInvocationID.x + offset]
+          : 0.0;
+      barrier();
+      tile_sums[gl_LocalInvocationID.x] += carry;
+      barrier();
+    }
   }
-  // tile_sums[lane] is the inclusive prefix over tile sums; subtracting the
-  // own tile sum leaves the exclusive prefix this tile starts from.
-  float prefix = tile_sums[gl_LocalInvocationID.x] - acc;
+  // tile_sums[lane] holds the inclusive tile prefix (forward) or suffix
+  // (reverse). The exclusive carry is the previous (forward) or next
+  // (reverse) lane's inclusive value - read it instead of subtracting
+  // acc, since fl(a + b) - a can erase b entirely and inf - inf NaNs
+  // the tile's outputs.
+  float prefix = (params.flags & 1u) == 0u
+      ? (gl_LocalInvocationID.x > 0u
+             ? tile_sums[gl_LocalInvocationID.x - 1u]
+             : 0.0)
+      : (gl_LocalInvocationID.x < 255u
+             ? tile_sums[gl_LocalInvocationID.x + 1u]
+             : 0.0);
 
-  if (params.operation == 0u) {
+  if ((params.flags & 1u) != 0u) {
+    // Reverse: walk the tile high to low.
+    if (params.operation == 0u) {
+      for (uint i = t1; i-- > t0;) {
+        prefix += LOAD_VALUE(input_data.values[start + i]);
+        output_data.values[out_start + i] = STORE_VALUE(prefix);
+      }
+    } else {
+      for (uint i = t1; i-- > t0;) {
+        output_data.values[out_start + i] = STORE_VALUE(prefix);
+        prefix += LOAD_VALUE(input_data.values[start + i]);
+      }
+    }
+  } else if (params.operation == 0u) {
     // Inclusive: the running sum covers the current element.
     for (uint i = t0; i < t1; ++i) {
       prefix += LOAD_VALUE(input_data.values[start + i]);

@@ -2160,6 +2160,10 @@ enum class ComputeKernel : uint16_t {
   // (0-ULP: same score bits, same SG32 selection order). Appended before
   // Count.
   InklingMoeRouterFusedVec4Sg32F32,
+  // Boolean-mask 256-thread (64 Q rows, 16-key tiles, 16,384 B s_k+s_v) flash
+  // prefill for head_dim == 256 with empty-tile skipping
+  // (shaders/sdpa_prefill_flash_steel_hd256_mask.comp). Appended before Count.
+  SdpaMaskFlashCoopmatBF16SteelHd256,
   // Zero-barrier 128-thread (4x subgroup-32, 4 rows/WG) bf16 RMSNorm + scale
   // and RMSNorm + SwiGLU gate for row_length == 128 (0-ULP bit-identical to
   // FastNormGatedBF16 / FastNormGatedOnlyBF16). Appended before Count.
