@@ -4551,8 +4551,8 @@ void dispatch_gather_qmm(
   // every row of a run re-reads the same expert's weights in the kernels
   // above. gather_qmm_tile.comp dequantizes a weight tile once per run of
   // up to 32 rows. Gated to the proven layout class of the subgroup kernel
-  // plus K, N multiples of 64; MLX_OMARCHY_GATHER_QMM_TILE=0 turns it off.
-  // Correct for any index order; only a sorted promise makes it fast.
+  // plus K, N multiples of 64. Correct for any index order; only a sorted
+  // promise makes it fast.
   // sX 64 x 34 floats + sW 64 x 64 floats + sLhs 32 words (shaders/gather_qmm_tile.comp);
   // the Vulkan minimum maxComputeSharedMemorySize is 16384, so a small-limit
   // driver falls through to the per-row kernels instead of failing pipeline creation.
@@ -4566,13 +4566,20 @@ void dispatch_gather_qmm(
   // M1 Max, Qwen3-30B-A3B, the route loses at 1 row per expert (0.55x) and 2 (0.81x) and wins
   // at 4 (1.36x) and 8 (2.06x) (notebook H71). 3 is unmeasured and stays on the per-row route.
   // Real routing is not uniform, so this average is a proxy for run length.
+  // Default off: that threshold predates the current per-row kernels and no
+  // longer holds. Measured on M1 Max (G13C) at Qwen3-30B-A3B dims
+  // (E=128, K=2048, N=768, sorted): tile loses at 16 rows/expert
+  // (18.38 ms vs 5.25 ms, 0.29x), at 32 (24.80 vs 10.23 ms, 0.41x) and at 64
+  // (37.78 vs 20.16 ms, 0.53x). MLX_OMARCHY_GATHER_QMM_TILE=1 re-enables the
+  // route for re-tuning on other parts.
   size_t tile_experts = 1;
   for (int axis = 0; axis + 2 < w.ndim(); ++axis) {
     tile_experts *= static_cast<size_t>(w.shape(axis));
   }
   const bool use_tile = right_sorted && !fp_mode && !no_bias && m == 1 && index_count >= 64 &&
       index_count >= 4 * tile_experts &&
-      (tile_env == nullptr || tile_env[0] != '0') && transpose && bits == 4 &&
+      tile_env != nullptr && tile_env[0] != '\0' && tile_env[0] != '0' &&
+      transpose && bits == 4 &&
       group_size == 64 && k % 64 == 0 && n % 64 == 0 &&
       (out.dtype() == bfloat16 || out.dtype() == float16) &&
       tile_caps.storage_buffer_16bit_access &&
@@ -12110,8 +12117,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         (!use_qmm_nax_bf16 && bf16w_env < 0 &&
             omarchy::qmm_bf16w_default_part(coopmat_caps))) {
 #ifdef MLX_OMARCHY_BF16_DIRECT
-      // One-pass route (omarchy::qmm_fused_q4_use): the weight panel is
-      // dequantized to bf16 in shared memory inside the matmul kernel.
+      // One-pass route (omarchy::qmm_fused_q4_use): opt-in via
+      // MLX_OMARCHY_QMM_FUSED_Q4=1; superseded as default on G16S by the
+      // K x N two-pass layout below.
       const size_t fused_rows = batch * static_cast<size_t>(m);
       if (n % 64 == 0 && k % 64 == 0 && fused_rows >= 32 &&
           x_d.flags().row_contiguous && scales_d.dtype() == bfloat16 &&
@@ -12139,6 +12147,58 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         return;
       }
 #endif
+      // K x N layout (MLX_OMARCHY_QMM_BF16W_KN, read live; unset or any
+      // value but 0): DequantQ4BF16T writes the weight transposed, as a
+      // row-major [K, N] bf16 matrix, and the dense matmul takes it as a
+      // plain (non-transposed) right operand. Its cooperative-matrix
+      // fragments then load each lane's pair of n values as one 32-bit
+      // word instead of two 16-bit loads a row of K apart. Same values,
+      // same products: the output equals the [N, K] route's.
+      // G16S, Qwen3-8B layer qmm 112.8 -> 110.3 ms at 2048 rows
+      // (receipts/2026-12-04-m4-pro-g16s-qmm-bf16w-kn).
+      if (n % 64 == 0 && k % 64 == 0 && scales_d.dtype() == bfloat16 &&
+          biases_d.dtype() == bfloat16 && w_d.flags().row_contiguous &&
+          scales_d.flags().row_contiguous && biases_d.flags().row_contiguous &&
+          [] {
+            const char* env = omarchy::env_str("MLX_OMARCHY_QMM_BF16W_KN");
+            return env == nullptr || std::strcmp(env, "0") != 0;
+          }()) {
+        omarchy::ComputeParams tp{};
+        tp.lhs_offset = checked_item_offset(w_d, w_d.size(), tag, out);
+        if (tp.lhs_offset % 2 == 0) {
+          array deq_kn(Shape{k, n}, bfloat16, nullptr, {});
+          deq_kn.set_data(allocate_omarchy(deq_kn.nbytes()));
+          tp.count = checked_u32(deq_kn.size(), tag, out);
+          tp.output_size = tp.count;
+          tp.matrix_n = checked_u32(n, tag, out);
+          tp.matrix_k = checked_u32(k, tag, out);
+          tp.rhs_offset =
+              checked_item_offset(scales_d, scales_d.size(), tag, out);
+          tp.aux_offset =
+              checked_item_offset(biases_d, biases_d.size(), tag, out);
+          tp.output_offset = 0;
+          std::array<omarchy::ComputeBinding, 4> tb{binding(w_d),
+              binding(scales_d), binding(biases_d), binding(deq_kn)};
+          encoder.dispatch_compute(omarchy::ComputeKernel::DequantQ4BF16T, tb,
+              tp, tp.matrix_n / 64u, tp.matrix_k / 64u);
+          encoder.add_temporary(deq_kn);
+          // [.., K, N] row-major view, leading size-1 axes to match x's
+          // rank; the matmul broadcasts them over x's batch.
+          Shape kn_shape(x_d.ndim(), 1);
+          Strides kn_strides(x_d.ndim(), static_cast<int64_t>(n) * k);
+          kn_shape[x_d.ndim() - 2] = k;
+          kn_shape[x_d.ndim() - 1] = n;
+          kn_strides[x_d.ndim() - 2] = n;
+          kn_strides[x_d.ndim() - 1] = 1;
+          array kn_view(std::move(kn_shape), bfloat16, nullptr, {});
+          kn_view.copy_shared_buffer(
+              deq_kn, kn_strides, {true, true, false}, deq_kn.size(), 0);
+          encoder.add_temporary(kn_view);
+          dispatch_matmul(
+              tag, {x_d, kn_view}, out, 1.0f, 0.0f, false, stream());
+          return;
+        }
+      }
       array deq(Shape{n, k}, bfloat16, nullptr, {});
       dispatch_affine_dequantize(
           tag, w_d, scales_d, biases_d, deq, bits_, group_size_, stream());
@@ -13554,8 +13614,25 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           allow_rows128);
       uint32_t m_groups =
           (params.matrix_m + coopmat_rows - 1u) / coopmat_rows;
+      // Staged-x route (MLX_OMARCHY_QMM_XBF16, read live): bf16 x binds
+      // directly and the kernel widens into the x_s shared tile (exact,
+      // so the k chain is bit-identical to the widened direct-load
+      // path) while the CastBF16F32 dispatch and its f32 buffer never
+      // happen. 16/32-row tiles only: the 64/128-row twins need the
+      // shared budget for the B tile, and only the FullN builds have
+      // staged twins (a non-FullN pick would bind raw bf16 x to an
+      // X_F32 direct-load kernel). Unset or 0 keeps the widen +
+      // direct-load route; any other value stages where this
+      // table covers the (rows, format, full_n) pick.
+      const bool xbf16_staged = [&] {
+        const char* e = omarchy::env_str("MLX_OMARCHY_QMM_XBF16");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+      }() &&
+          (coopmat_rows == 16u || coopmat_rows == 32u) &&
+          bits_ == 4 && full_n &&
+          (group_size_ == 64 || group_size_ == 32);
       array x_f32(x_d.shape(), float32, nullptr, {});
-      {
+      if (!xbf16_staged) {
         // Direct-global-load A: widen bf16 x to f32 once (the widening
         // is exact, so the kernel k chain is bit-identical to the
         // staged path), then the shader coopMatLoads A tiles straight
@@ -13613,7 +13690,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         params.lhs_offset = 0;
       }
       auto qmm_bindings = bindings;
-      qmm_bindings[0] = binding(x_f32);
+      if (!xbf16_staged) {
+        qmm_bindings[0] = binding(x_f32);
+      }
       // Prefill-axes experiments (receipts/2026-10-03-prefill-axes): env-
       // selected rasterization-order / issue-quality twins of the 32-row
       // FullN route. Every twin keeps the per-output ascending-k chain,
@@ -13639,6 +13718,35 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               const omarchy::ComputeParams& cp) {
         const uint32_t m_groups =
             (cp.matrix_m + coopmat_rows - 1u) / coopmat_rows;
+      if (xbf16_staged) {
+        // Staged-x pick: the raster/chunk/pad twins are X_F32 direct-
+        // load experiments and stay out of scope here; the staged
+        // build is the plain shipped mapping at the same tile.
+        const omarchy::ComputeKernel staged_kernel =
+            group_size_ == 32
+                ? (coopmat_rows == 16u
+                       ? omarchy::ComputeKernel::
+                             QmmPrefillCoopmatM16BF16Xbf16FullNQ4G32
+                       : omarchy::ComputeKernel::
+                             QmmPrefillCoopmatBF16Xbf16FullNQ4G32)
+                : full_n
+                ? (coopmat_rows == 16u
+                       ? omarchy::ComputeKernel::
+                             QmmPrefillCoopmatM16BF16Xbf16FullN
+                       : omarchy::ComputeKernel::
+                             QmmPrefillCoopmatBF16Xbf16FullN)
+                : (coopmat_rows == 16u
+                       ? omarchy::ComputeKernel::QmmPrefillCoopmatM16BF16
+                       : omarchy::ComputeKernel::QmmPrefillCoopmatBF16);
+        encoder.dispatch_compute(
+            staged_kernel,
+            cb,
+            cp,
+            std::min(n_groups, omarchy::kMaxComputeGroupCountX),
+            std::min(m_groups, omarchy::kMaxComputeGroupCountX),
+            1u);
+        return;
+      }
       if (!q4_g64_transpose) {
         // Other formats: the default route of each shape only (32-row
         // g4 raster with the padded B tile, else the shipped mappings);
