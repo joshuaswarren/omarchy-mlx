@@ -8484,6 +8484,8 @@ TEST_CASE("gather_qmm fp4 Group4 lanes kernels match a host reference in the 16-
         EnvGuard rows2_guard("MLX_OMARCHY_GATHER_QMM_FP4_ROWS2");
         EnvGuard nv_guard("MLX_OMARCHY_GATHER_NVFP4_LANES");
         EnvGuard mx_guard("MLX_OMARCHY_GATHER_MXFP4_LANES");
+        unsetenv("MLX_OMARCHY_GATHER_NVFP4_LANES");
+        unsetenv("MLX_OMARCHY_GATHER_MXFP4_LANES");
         if (lanes != nullptr) {
           setenv(layout.env, lanes, 1);
         } else {
@@ -8528,6 +8530,35 @@ TEST_CASE("gather_qmm fp4 Group4 lanes kernels match a host reference in the 16-
         worst_w2 = std::max(worst_w2, std::abs(static_cast<double>(w2[i]) - reference[i]));
       }
       CHECK_LE(worst_w2, tolerance);
+      // Default-resolution guard: with the env unset the site must pick
+      // the measured part default — mxfp4 lanes-8 on G13G only, nvfp4
+      // lanes-8 on G13G/G13C/G17C, W2 everywhere else. A revert of the
+      // default would fail this arm.
+      const bool is_g13g =
+          caps.device_name.find("G13G") != std::string::npos;
+      const bool nv_default_lanes =
+          is_g13g ||
+          caps.device_name.find("G17C") != std::string::npos ||
+          caps.device_name.find("G13C") != std::string::npos;
+      int64_t expected_default;
+      if (layout.group == 32) {
+        expected_default = (is_g13g && has_lanes)
+            ? static_cast<int64_t>(layout.l8_kernel)
+            : static_cast<int64_t>(layout.w2_kernel);
+      } else {
+        expected_default = (nv_default_lanes && has_lanes)
+            ? static_cast<int64_t>(layout.l8_kernel)
+            : static_cast<int64_t>(layout.w2_kernel);
+      }
+      const std::vector<float> deflt = run(nullptr, expected_default);
+      REQUIRE_EQ(deflt.size(), reference.size());
+      double worst_def = 0.0;
+      for (size_t i = 0; i < reference.size(); ++i) {
+        worst_def = std::max(
+            worst_def,
+            std::abs(static_cast<double>(deflt[i]) - reference[i]));
+      }
+      CHECK_LE(worst_def, tolerance);
     }
   }
 }

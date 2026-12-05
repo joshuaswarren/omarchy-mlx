@@ -5,36 +5,41 @@ Source: 6313140cd (branch mxfp4-g4-lanes), wheel
   mlx_omarchy-0.32.4.dev202612051204+6313140cd-cp314-cp314-linux_aarch64.whl
 Qualification:
 - Hardware: lab 13-inch MacBook Pro M1 (G13G), 16 GB, Omarchy (Arch ARM),
-  kernel 7.3.0-6-1-ARCH, Asahi Vulkan ICD (asahi_icd.aarch64.json;
+  kernel 7.3.0-6-1-ARCH, mesa-aurora/vulkan-aurora
+  1:26.3.0_devel.20261201.234660.a47a8a6766b-1 (Asahi Vulkan ICD,
+  asahi_icd.aarch64.json, libvulkan_asahi build 1650fc1a33;
   packaged Honeykrisp ICD reports no supported device on this part).
+  Build identity: wheel built on a lab M1 Max (G13C) from the listed
+  source commit via scripts/build-wheel.sh.
 - Wheel provenance: pip metadata version
   0.32.4.dev202612051204+6313140cd, local segment == source commit.
 - Procedure: synthetic gather_qmm MoE decode shapes (E=128, x (I,1,K)
   bf16, lhs=arange(I), rhs = 8 experts/token drawn from a 16-expert pool
   so pass-1 group_table dedup hits cnt>1), 3 warmup + 8 timed evals each
-  arm, median reported, /tmp/m1-gpu.lock held for the whole run, arms
+  arm, median reported, the machine's GPU-advisory lock held for the whole run, arms
   interleaved by per-process env. Timing noise on this box is high
   (occasional 2-10x outliers from co-tenant load); medians tracked mins.
-- Reproduce: harness scripts bench_g4.py (mxfp4) / bench_nv.py (nvfp4)
-  kept off-repo with the lane notes. Core call:
+- Reproduce: two short throwaway benchmark scripts (mxfp4 and nvfp4
+  variants) kept off-repo. Core call:
       mx.gather_qmm(x, qw, qs, transpose=True, group_size=GS, bits=4,
                     mode=MODE, lhs_indices=lhs, rhs_indices=rhs,
                     sorted_indices=True)
   Exact arm invocations (per process):
       # mxfp4 Group4 band
       MLX_OMARCHY_GATHER_MXFP4_GROUP4_LANES={8|16|32} I=64 K=2048 N=768 \
-          python3 bench_g4.py
+          python3 <mxfp4 harness>
       # mxfp4 direct band
       MLX_OMARCHY_GATHER_MXFP4_LANES={8|16|32} I=8 K=2048 N=768 \
-          python3 bench_g4.py
+          python3 <mxfp4 harness>
       # nvfp4 Group4 band
       MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES={8|16|32} I=64 K=2048 N=768 \
-          python3 bench_nv.py
+          python3 <nvfp4 harness>
       # nvfp4 direct band
       MLX_OMARCHY_GATHER_NVFP4_LANES={8|16|32} I=8 K=2048 N=768 \
-          python3 bench_nv.py
+          python3 <nvfp4 harness>
       # default-resolution run: all four envs unset, same four commands.
-  Each arm ran under `flock /tmp/m1-gpu.lock` with GPU otherwise idle.
+  Each arm ran under the machine's GPU-advisory lock with the GPU
+  otherwise idle.
 - Dispatch-trace evidence: TEST_CASE "gather_qmm fp4 Group4 lanes
   kernels match a host reference in the 16-128 index band" asserts
   omarchy::trace::counters().last_dispatched_kernel per forced arm —
