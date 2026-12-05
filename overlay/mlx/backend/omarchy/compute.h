@@ -2100,6 +2100,15 @@ enum class ComputeKernel : uint16_t {
   // prefill shapes (shaders/fast_add_rms_norm_bf16_vec4.comp, 256 threads,
   // single-pass register cache up to row_length == 8192).
   FastAddRmsNormBF16Vec4,
+  // SDPA_QROPE builds of the plain head-width-128 split-K pass 1
+  // (sdpa_decode_split_p1.comp -DSDPA_QROPE=1): the Q RMS norm + rotation
+  // folded into the Q load for every GQA repeat the route admits, the same
+  // contract as SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope on the 128-key
+  // block pass 1. Appended before Count.
+  SdpaDecodeSplitP1R1BF16Hd128Qrope,
+  SdpaDecodeSplitP1R2BF16Hd128Qrope,
+  SdpaDecodeSplitP1R4BF16Hd128Qrope,
+  SdpaDecodeSplitP1R8BF16Hd128Qrope,
   // Same head-width-128 split-K pass 1 for the remaining integer GQA
   // ratios (3, 5, 6 and 7 query heads per key-value head;
   // sdpa_decode_split_p1.comp -DSPLIT_R=N). No value-phase variant:
@@ -2128,6 +2137,12 @@ enum class ComputeKernel : uint16_t {
   GatherQmmMxfp4L16S8BF16,
   GegluBF16,
   DequantQ4BF16T,
+  // Direct-bound 8x8x8 BF16 cooperative-matrix tiled sorted-expert affine
+  // prefill kernel (shaders/gather_qmm_tile_affine_coopmat8_bf16.comp):
+  // 32x64x32 tile with N-major uvec4 weight dequant and 128-bit uvec4 X
+  // staging, for devices advertising {BF16, BF16, F32} 8x8x8 coopmat.
+  // Appended before Count.
+  GatherQmmTileAffineCoopmat8BF16,
   // Boolean-mask 256-thread (64 Q rows, 16-key tiles, 16,384 B s_k+s_v) flash
   // prefill for head_dim == 256 with empty-tile skipping
   // (shaders/sdpa_prefill_flash_steel_hd256_mask.comp). Appended before Count.
