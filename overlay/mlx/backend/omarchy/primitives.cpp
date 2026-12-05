@@ -19406,14 +19406,34 @@ void GatedDeltaUpdate::eval_gpu(
         has_mask ? binding(*mask) : binding(out),  // 8 MBuf (mask bytes; unused when maskless)
         binding(g),      // 9 GBufF - unused when g is bf16
         binding(out)};   // 10 Snap - unused (single pass)
-    // One 128-thread workgroup per four (hv, dv) rows: grid (Hv, Dv/4).
+    // 8-lane specialization (llama.cpp#33645 lanes_8, shaders/
+    // gated_delta_prefill_recur8.comp): one 32-lane subgroup carries
+    // FOUR rows at 8 lanes/row, so a 128-thread workgroup covers 16
+    // rows and the kv/o reductions are three XOR shuffles inside each
+    // row group. Selected for the maskless scalar-g shape with T >= 128
+    // (the llama.cpp gate) and vec4-aligned h0/hf element offsets;
+    // masked rows and odd offsets keep recur32. Default ON where the
+    // recur32 route runs; MLX_OMARCHY_GDN_RECUR8=0 restores recur32
+    // for A/B (read per call like RECUR32: the battery toggles it
+    // in-process). Outputs are NOT bit-identical to recur32 (3-step
+    // vs 5-step reduction trees) - same fp64 tolerance gate.
+    const bool gdn_recur8 = !has_mask &&
+        (omarchy::env_str("MLX_OMARCHY_GDN_RECUR8") == nullptr ||
+         omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8")) &&
+        static_cast<uint32_t>(T) >= 128u && (Dv % 16u) == 0u &&
+        (gdn_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u &&
+        (params.shape[1] % 4u) == 0u && (params.shape[2] % 4u) == 0u;
+    // One 128-thread workgroup per four (hv, dv) rows (recur32), or
+    // sixteen rows (recur8): grid (Hv, Dv/4) or (Hv, Dv/16).
     encoder.dispatch_compute(
         has_mask ? omarchy::ComputeKernel::GatedDeltaPrefillRecur32MaskedBF16
-                 : omarchy::ComputeKernel::GatedDeltaPrefillRecur32BF16,
+                 : (gdn_recur8
+                        ? omarchy::ComputeKernel::GatedDeltaPrefillRecur8BF16
+                        : omarchy::ComputeKernel::GatedDeltaPrefillRecur32BF16),
         bindings,
         params,
         static_cast<uint32_t>(Hv),
-        Dv / 4u,
+        gdn_recur8 ? Dv / 16u : Dv / 4u,
         1u);
     return;
   }
