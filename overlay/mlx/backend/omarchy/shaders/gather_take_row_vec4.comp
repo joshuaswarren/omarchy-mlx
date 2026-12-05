@@ -104,8 +104,12 @@ void main() {
 
   uint out_base = params.output_offset + r * row_v4;
   uint tid = gl_LocalInvocationID.x;
+  // in_strides[0] carries the axis-0 table stride in uvec4 units for
+  // row-strided tables (dense callers send row_v4; 0 falls back to row_v4).
+  uint row_stride_v4 =
+      params.in_strides[0] != 0u ? params.in_strides[0] : row_v4;
   if (idx < dim) {
-    uint in_base = params.lhs_offset + idx * row_v4;
+    uint in_base = params.lhs_offset + idx * row_stride_v4;
     for (uint v = tid; v < row_v4; v += 128u) {
       output_data.values[out_base + v] = input_data.values[in_base + v];
     }
