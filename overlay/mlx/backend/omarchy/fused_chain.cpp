@@ -1201,6 +1201,30 @@ struct EagerFusionState {
   TapeIndex<size_t> gather_fp_swiglu_skip_roles;
   TapeIndex<size_t> gather_fp_swiglu_roles;
   std::vector<GatherFpSwigluFold> gather_fp_swiglu_folds;
+  static constexpr uint32_t kGroupedRmsFireBit = 1u << 31u;
+  static constexpr uint32_t kGroupedRmsIdxMask = (1u << 31u) - 1u;
+  struct GroupedRmsNormFold {
+    struct ReplayStep {
+      array node;
+      std::shared_ptr<Primitive> prim;
+      std::vector<array> inputs;
+    };
+    array out;
+    array x;
+    array w_one;
+    array w;
+    std::uintptr_t x_parent_id{0};
+    std::uintptr_t w_one_parent_id{0};
+    std::uintptr_t w_parent_id{0};
+    uint32_t num_groups{0};
+    uint32_t group_dim{0};
+    uint32_t total_rows{0};
+    float eps{1e-6f};
+    std::vector<ReplayStep> replay;
+    enum class State : uint8_t { pending, done, failed } state{State::pending};
+  };
+  TapeIndex<uint32_t> grouped_rms_roles;
+  std::vector<GroupedRmsNormFold> grouped_rms_folds;
   static constexpr uint32_t kGatherWsumFireBit = 1u << 31u;
   static constexpr uint32_t kGatherWsumIdxMask = (1u << 31u) - 1u;
   TapeIndex<uint32_t> gather_wsum_roles;
@@ -1234,6 +1258,7 @@ struct EagerFusionState {
     router_bf16w_roles.prepare(tape_size);
     gather_fp_swiglu_skip_roles.prepare(tape_size);
     gather_fp_swiglu_roles.prepare(tape_size);
+    grouped_rms_roles.prepare(tape_size);
     gather_wsum_roles.prepare(tape_size);
     norm_norm_roles.prepare(tape_size);
   }
@@ -1260,6 +1285,7 @@ struct EagerFusionState {
     gather_swiglu_folds.clear();
     router_bf16w_folds.clear();
     gather_fp_swiglu_folds.clear();
+    grouped_rms_folds.clear();
     gather_wsum_folds.clear();
     sdpa_transpose_folds.clear();
     sdpa_transpose_plans.clear();
@@ -1828,6 +1854,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_SWIGLU"));
   mix_env(omarchy::env_str("MLX_OMARCHY_ROUTER_BF16W_FUSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_FP_SWIGLU"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_GROUPED_RMSNORM_FUSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_Q4_WSUM"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_WORD"));
 }
@@ -2319,6 +2346,18 @@ struct GatherQmmWsumTmpl {
   bool lhs_zero{false};
   std::vector<uint32_t> replay_indices;
 };
+struct GroupedRmsNormTmpl {
+  uint32_t out_idx{0};
+  NodeRef x;
+  NodeRef w_one;
+  NodeRef w;
+  uint32_t num_groups{0};
+  uint32_t group_dim{0};
+  uint32_t total_rows{0};
+  float eps{1e-6f};
+  std::vector<uint32_t> replay_indices;
+};
+
 
 struct FoldPlanTemplate {
   std::vector<RoleTmpl> roles;
@@ -2341,6 +2380,7 @@ struct FoldPlanTemplate {
   std::vector<GatherQmmSwigluTmpl> gather_swiglu_folds;
   std::vector<Bf16RouterMatmulTmpl> router_bf16w_folds;
   std::vector<GatherFpSwigluTmpl> gather_fp_swiglu_folds;
+  std::vector<GroupedRmsNormTmpl> grouped_rms_folds;
   std::vector<GatherQmmWsumTmpl> gather_wsum_folds;
 };
 
@@ -3229,6 +3269,43 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
     tmpl.gather_fp_swiglu_folds.push_back(
         GatherFpSwigluTmpl{*g_idx, *s_idx, f.gate_cap, f.up_cap});
   }
+  // 15. Fused grouped RMSNorm (weight=None) + Reshape + Multiply(weight) folds.
+  tmpl.grouped_rms_folds.reserve(state.grouped_rms_folds.size());
+  for (const auto& f : state.grouped_rms_folds) {
+    auto out_idx = find_tape_pos(f.out.id(), id_map);
+    auto x_p_idx = find_tape_pos(f.x_parent_id, id_map);
+    auto wo_p_idx = find_tape_pos(f.w_one_parent_id, id_map);
+    auto w_p_idx = find_tape_pos(f.w_parent_id, id_map);
+    if (!out_idx || !x_p_idx || !wo_p_idx || !w_p_idx || f.replay.empty()) {
+      return std::nullopt;
+    }
+    auto x_ref = find_node_ref(f.x, *x_p_idx, tape, id_map);
+    auto wo_ref = find_node_ref(f.w_one, *wo_p_idx, tape, id_map);
+    auto w_ref = find_node_ref(f.w, *w_p_idx, tape, id_map);
+    if (!x_ref || !wo_ref || !w_ref) {
+      return std::nullopt;
+    }
+    std::vector<uint32_t> replay_indices;
+    replay_indices.reserve(f.replay.size());
+    for (const auto& step : f.replay) {
+      auto s_idx = find_tape_pos(step.node.id(), id_map);
+      if (!s_idx) {
+        return std::nullopt;
+      }
+      replay_indices.push_back(*s_idx);
+    }
+    tmpl.grouped_rms_folds.push_back(GroupedRmsNormTmpl{
+        *out_idx,
+        *x_ref,
+        *wo_ref,
+        *w_ref,
+        f.num_groups,
+        f.group_dim,
+        f.total_rows,
+        f.eps,
+        std::move(replay_indices)});
+  }
+
 
   // 17. Fused GatherQMM(Q4, gs=64) + weighted expert sum folds.
   tmpl.gather_wsum_folds.reserve(state.gather_wsum_folds.size());
@@ -3985,6 +4062,42 @@ bool instantiate_fold_plan(
         ft.up_cap,
         GatherFpSwigluFold::State::pending});
   }
+  // 15. Fused grouped RMSNorm + Multiply(weight) folds.
+  state.grouped_rms_folds.reserve(tmpl.grouped_rms_folds.size());
+  for (size_t fi = 0; fi < tmpl.grouped_rms_folds.size(); ++fi) {
+    const auto& gt = tmpl.grouped_rms_folds[fi];
+    const array& out_node = tape[gt.out_idx];
+    std::vector<EagerFusionState::GroupedRmsNormFold::ReplayStep> replay;
+    replay.reserve(gt.replay_indices.size());
+    for (uint32_t ri : gt.replay_indices) {
+      const array& step_node = tape[ri];
+      if (!rope_norm_fold_node_private(step_node, 1)) {
+        return false;
+      }
+      replay.push_back(EagerFusionState::GroupedRmsNormFold::ReplayStep{
+          step_node, step_node.primitive_ptr(), step_node.inputs()});
+      state.grouped_rms_roles.put_if_absent(
+          step_node.id(), static_cast<uint32_t>(fi));
+    }
+    state.grouped_rms_roles.put_if_absent(
+        out_node.id(),
+        EagerFusionState::kGroupedRmsFireBit | static_cast<uint32_t>(fi));
+    state.grouped_rms_folds.push_back(EagerFusionState::GroupedRmsNormFold{
+        out_node,
+        gt.x.resolve(tape),
+        gt.w_one.resolve(tape),
+        gt.w.resolve(tape),
+        0,
+        0,
+        0,
+        gt.num_groups,
+        gt.group_dim,
+        gt.total_rows,
+        gt.eps,
+        std::move(replay),
+        EagerFusionState::GroupedRmsNormFold::State::pending});
+  }
+
 
   // 17. Fused GatherQMM(Q4, gs=64) + weighted expert sum folds.
   state.gather_wsum_folds.reserve(tmpl.gather_wsum_folds.size());
@@ -8519,6 +8632,157 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
     }
   }
+  // Fused grouped RMSNorm (weight=None) + Reshape + Multiply(weight):
+  //   r1  = [Reshape](x)                         (..., G, D)
+  //   rn  = fast::RMSNorm(r1, scalar_one, eps)   (..., G, D)
+  //   r2  = Reshape(rn)                          (..., G*D)
+  //   out = Multiply(r2, [Broadcast](w))         (..., G*D)
+  // Eliminates the trailing Multiply dispatch and intermediate tensor traffic
+  // via FastRmsNorm(Apple)BF16 with matrix_k = G and flags bit 1 (0-ULP
+  // intermediate bf16 rounding). Default ON; MLX_OMARCHY_GROUPED_RMSNORM_FUSE=0
+  // disables.
+  {
+    const char* gr_env = omarchy::env_str("MLX_OMARCHY_GROUPED_RMSNORM_FUSE");
+    const bool gr_enabled =
+        (gr_env == nullptr || gr_env[0] == '\0' ||
+         std::strcmp(gr_env, "0") != 0);
+    if (gr_enabled) {
+      auto use_count = [&](const array& value) {
+        auto* it = uses.find(value.id());
+        return it == nullptr ? size_t{0} : *it;
+      };
+      for (const auto& mul : tape) {
+        if (mul.dtype() != bfloat16 || mul.ndim() < 1 ||
+            mul.inputs().size() != 2 || !mul.has_primitive() ||
+            mul.size() == 0 || claimed.count(mul.id()) ||
+            !is_op(&mul, typeid(Multiply))) {
+          continue;
+        }
+        const Stream st = mul.primitive().stream();
+        auto is_priv = [&](const array* n) -> bool {
+          return n != nullptr && !claimed.count(n->id()) &&
+              n->primitive().stream() == st && use_count(*n) == 1 &&
+              rope_norm_fold_node_private(*n, 1);
+        };
+        const array* r2_node = nullptr;
+        const array* rn_node = nullptr;
+        int w_slot = -1;
+        for (int slot = 0; slot < 2; ++slot) {
+          const array* cand_r2 = lookup(mul.inputs()[slot]);
+          if (cand_r2 == nullptr || !is_op(cand_r2, typeid(Reshape)) ||
+              !is_priv(cand_r2) || cand_r2->dtype() != bfloat16 ||
+              cand_r2->inputs().size() != 1) {
+            continue;
+          }
+          const array* cand_rn = lookup(cand_r2->inputs()[0]);
+          if (cand_rn == nullptr || !is_op(cand_rn, typeid(fast::RMSNorm)) ||
+              !is_priv(cand_rn) || cand_rn->dtype() != bfloat16 ||
+              cand_rn->inputs().size() != 2 || cand_rn->ndim() < 2) {
+            continue;
+          }
+          r2_node = cand_r2;
+          rn_node = cand_rn;
+          w_slot = 1 - slot;
+          break;
+        }
+        if (rn_node == nullptr || w_slot < 0) {
+          continue;
+        }
+        const int64_t g_dim = rn_node->shape(-1);
+        const int64_t n_groups = rn_node->shape(-2);
+        const int64_t full_dim = n_groups * g_dim;
+        if (n_groups < 2 || g_dim < 32 ||
+            mul.shape(-1) != full_dim || mul.size() != rn_node->size()) {
+          continue;
+        }
+        const int64_t total_rows = rn_node->size() / g_dim;
+        if (total_rows <= 0 ||
+            total_rows > std::numeric_limits<uint32_t>::max() ||
+            full_dim > std::numeric_limits<uint32_t>::max()) {
+          continue;
+        }
+        const array& w_one = rn_node->inputs()[1];
+        if (w_one.dtype() != bfloat16 || w_one.size() != 1 ||
+            w_one.has_primitive()) {
+          continue;
+        }
+        // Optional input Reshape before RMSNorm (zero-copy view: unwrap even
+        // when not skippable, and only skip/claim when private).
+        const array* r1_node = lookup(rn_node->inputs()[0]);
+        bool skip_r1 = false;
+        array x_arr = rn_node->inputs()[0];
+        std::uintptr_t x_parent_id = rn_node->id();
+        if (r1_node != nullptr && is_op(r1_node, typeid(Reshape)) &&
+            r1_node->dtype() == bfloat16 && r1_node->inputs().size() == 1 &&
+            r1_node->inputs()[0].dtype() == bfloat16 &&
+            r1_node->inputs()[0].size() == rn_node->size()) {
+          x_arr = r1_node->inputs()[0];
+          x_parent_id = r1_node->id();
+          skip_r1 = is_priv(r1_node);
+        }
+        // Weight operand: [Broadcast](w_vec) where w_vec has size == G * D.
+        // Broadcast is a zero-copy view (often scheduled outside the GPU
+        // stream), so unwrap without requiring stream match / privacy.
+        const array* bcast_node = lookup(mul.inputs()[w_slot]);
+        bool skip_bcast = false;
+        array w_arr = mul.inputs()[w_slot];
+        std::uintptr_t w_parent_id = mul.id();
+        if (bcast_node != nullptr && is_op(bcast_node, typeid(Broadcast)) &&
+            bcast_node->dtype() == bfloat16 &&
+            bcast_node->inputs().size() == 1) {
+          w_arr = bcast_node->inputs()[0];
+          w_parent_id = bcast_node->id();
+          skip_bcast = is_priv(bcast_node);
+        }
+        if (w_arr.dtype() != bfloat16 || w_arr.size() != full_dim ||
+            w_arr.ndim() < 1 || w_arr.shape(-1) != full_dim) {
+          continue;
+        }
+        const float eps =
+            static_cast<const fast::RMSNorm&>(rn_node->primitive())
+                .state()
+                .second;
+        std::vector<EagerFusionState::GroupedRmsNormFold::ReplayStep> replay;
+        replay.reserve(4);
+        if (skip_r1) {
+          replay.push_back(EagerFusionState::GroupedRmsNormFold::ReplayStep{
+              *r1_node, r1_node->primitive_ptr(), r1_node->inputs()});
+        }
+        replay.push_back(EagerFusionState::GroupedRmsNormFold::ReplayStep{
+            *rn_node, rn_node->primitive_ptr(), rn_node->inputs()});
+        replay.push_back(EagerFusionState::GroupedRmsNormFold::ReplayStep{
+            *r2_node, r2_node->primitive_ptr(), r2_node->inputs()});
+        if (skip_bcast) {
+          replay.push_back(EagerFusionState::GroupedRmsNormFold::ReplayStep{
+              *bcast_node, bcast_node->primitive_ptr(), bcast_node->inputs()});
+        }
+        const size_t fi = state->grouped_rms_folds.size();
+        for (const auto& step : replay) {
+          state->grouped_rms_roles.put_if_absent(
+              step.node.id(), static_cast<uint32_t>(fi));
+          claimed.put_if_absent(step.node.id(), 1);
+        }
+        state->grouped_rms_roles.put_if_absent(
+            mul.id(),
+            EagerFusionState::kGroupedRmsFireBit | static_cast<uint32_t>(fi));
+        claimed.put_if_absent(mul.id(), 1);
+        state->grouped_rms_folds.push_back(EagerFusionState::GroupedRmsNormFold{
+            mul,
+            std::move(x_arr),
+            w_one,
+            std::move(w_arr),
+            x_parent_id,
+            rn_node->id(),
+            w_parent_id,
+            static_cast<uint32_t>(n_groups),
+            static_cast<uint32_t>(g_dim),
+            static_cast<uint32_t>(total_rows),
+            eps,
+            std::move(replay),
+            EagerFusionState::GroupedRmsNormFold::State::pending});
+      }
+    }
+  }
   if (use_cache) {
     if (auto tmpl = extract_fold_plan_template(*state, tape, key_id_map)) {
       fold_plan_cache_insert(plan_key, std::move(*tmpl));
@@ -10095,6 +10359,92 @@ bool dispatch_gather_qmm_wsum_fold(
   return true;
 }
 
+bool dispatch_grouped_rms_norm_fold(
+    array& node,
+    EagerFusionState::GroupedRmsNormFold& fold,
+    const Stream& stream) {
+  const array& x = fold.x;
+  const array& w = fold.w;
+  const array& w_one = fold.w_one;
+  const uint64_t expected_elems =
+      static_cast<uint64_t>(fold.total_rows) * static_cast<uint64_t>(fold.group_dim);
+  const uint64_t expected_w =
+      static_cast<uint64_t>(fold.num_groups) * static_cast<uint64_t>(fold.group_dim);
+  const uint64_t max32 = std::numeric_limits<uint32_t>::max();
+  if (x.data_shared_ptr() == nullptr || !x.flags().row_contiguous ||
+      (x.offset() % 2u) != 0u || x.size() != expected_elems ||
+      w.data_shared_ptr() == nullptr || !w.flags().row_contiguous ||
+      (w.offset() % 2u) != 0u || w.size() != expected_w ||
+      w_one.data_shared_ptr() == nullptr || w_one.has_primitive() ||
+      w_one.size() != 1 || w_one.dtype() != bfloat16 ||
+      w_one.data<uint16_t>()[0] != 0x3f80u ||
+      node.size() != expected_elems || (x.offset() / 2u) > max32 ||
+      (w.offset() / 2u) > max32 ||
+      (x.offset() / 2u) + expected_elems > max32 ||
+      (w.offset() / 2u) + expected_w > max32) {
+    return false;
+  }
+  auto& encoder = get_command_encoder(stream);
+  node.set_data(allocator().malloc(node.nbytes()));
+  encoder.add_temporary(x);
+  encoder.add_temporary(w);
+  ComputeParams params{};
+  params.count = fold.total_rows * fold.group_dim;
+  params.lhs_size = static_cast<uint32_t>(expected_w);
+  params.reduce_size = fold.group_dim;
+  params.output_size = fold.total_rows;
+  params.lhs_offset = static_cast<uint32_t>(x.offset() / 2u);
+  params.rhs_offset = static_cast<uint32_t>(w.offset() / 2u);
+  params.output_offset = static_cast<uint32_t>(node.offset() / 2u);
+  params.matrix_k = fold.num_groups;
+  params.flags = 2u;  // 0-ULP intermediate bf16 rounding before weight multiply
+  params.alpha = fold.eps;
+
+  ComputeKernel kernel = ComputeKernel::FastRmsNormBF16;
+  const auto& dev = encoder.device();
+  const auto& caps = dev.capabilities();
+  const bool apple_shape_ok =
+      (fold.group_dim == 256u || fold.group_dim == 2048u ||
+       fold.group_dim == 2560u || fold.group_dim == 4096u) &&
+      (fold.group_dim < 2048u || fold.total_rows <= 64u);
+  const bool apple_env_ok =
+      omarchy::env_str("MLX_OMARCHY_NORM_APPLE") == nullptr ||
+      omarchy::env_flag("MLX_OMARCHY_NORM_APPLE");
+  const bool apple_2560_ok = fold.group_dim != 2560u ||
+      omarchy::env_str("MLX_OMARCHY_NORM_APPLE_2560") == nullptr ||
+      omarchy::env_flag("MLX_OMARCHY_NORM_APPLE_2560");
+  const bool apple_4096_ok = fold.group_dim != 4096u ||
+      omarchy::env_str("MLX_OMARCHY_NORM_APPLE_4096") == nullptr ||
+      omarchy::env_flag("MLX_OMARCHY_NORM_APPLE_4096");
+  const bool sg_ready =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u;
+  if (apple_shape_ok && apple_env_ok && apple_2560_ok && apple_4096_ok &&
+      sg_ready) {
+    kernel = omarchy::env_flag("MLX_OMARCHY_NORM_WG128")
+        ? ComputeKernel::FastRmsNormAppleBF16WG128
+        : ComputeKernel::FastRmsNormAppleBF16;
+    if (omarchy::env_str("MLX_OMARCHY_NORM_VECIO") != nullptr &&
+        !omarchy::env_flag("MLX_OMARCHY_NORM_VECIO")) {
+      params.flags |= 1u;
+    }
+  }
+  const uint32_t dispatch_groups =
+      std::min(params.output_size, kMaxComputeGroupCountX);
+  std::array<ComputeBinding, 4> bindings{
+      binding(x), binding(w), binding(w), binding(node)};
+  encoder.dispatch_compute(kernel, bindings, params, dispatch_groups);
+  fold.x = array(0.0f);
+  fold.w = array(0.0f);
+  fold.w_one = array(0.0f);
+  fold.out = array(0.0f);
+  fold.replay.clear();
+  return true;
+}
+
+
+
 bool try_eval_eager_fusion(array& node, const Stream& stream) {
   static const bool fold_timing =
       std::getenv("MLX_OMARCHY_FOLD_TIMING") != nullptr;
@@ -10348,6 +10698,38 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
         step.prim->eval_gpu(step.inputs, outs);
         step.node.copy_shared_buffer(tmp);
         encoder.add_temporary(step.node);
+      }
+      fold.replay.clear();
+      return false;
+    }
+  }
+  if (eager_state->grouped_rms_roles.size() != 0) {
+    if (auto grit = eager_state->grouped_rms_roles.find(node.id());
+        grit != nullptr) {
+      const uint32_t tag = *grit;
+      const uint32_t idx = tag & EagerFusionState::kGroupedRmsIdxMask;
+      auto& fold = eager_state->grouped_rms_folds[idx];
+      if ((tag & EagerFusionState::kGroupedRmsFireBit) == 0u) {
+        return fold.state != EagerFusionState::GroupedRmsNormFold::State::failed;
+      }
+      if (fold.state == EagerFusionState::GroupedRmsNormFold::State::done) {
+        return true;
+      }
+      if (fold.state == EagerFusionState::GroupedRmsNormFold::State::failed) {
+        return false;
+      }
+      if (dispatch_grouped_rms_norm_fold(node, fold, stream)) {
+        fold.state = EagerFusionState::GroupedRmsNormFold::State::done;
+        return true;
+      }
+      fold.state = EagerFusionState::GroupedRmsNormFold::State::failed;
+      auto& encoder = get_command_encoder(stream);
+      for (auto& step : fold.replay) {
+        for (const auto& input : step.inputs) {
+          encoder.add_temporary(input);
+        }
+        std::vector<array> outs{step.node};
+        step.prim->eval_gpu(step.inputs, outs);
       }
       fold.replay.clear();
       return false;

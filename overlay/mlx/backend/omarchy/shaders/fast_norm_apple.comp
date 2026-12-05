@@ -144,6 +144,17 @@ float weight_at(uint index, uint w_mode) {
   return apply_unit_w(raw);
 }
 
+float apply_norm_weight(float val, float norm, float weight) {
+  if ((params.flags & 2u) != 0u) {
+    precise float rn = LOAD_VALUE(STORE_VALUE(val * norm));
+    precise float res = rn * weight;
+    return res;
+  }
+  precise float norm_weight = norm * weight;
+  precise float res = val * norm_weight;
+  return res;
+}
+
 void main() {
   uint thread = gl_LocalInvocationID.x;
   uint sub_id = thread / SIMD;     // 0..NSUB-1
@@ -243,6 +254,8 @@ void main() {
     float norm = inversesqrt(mean_square + eps);
 
     uint obase = params.output_offset + row * row_length;
+    uint group_w_off =
+        (params.matrix_k > 1u) ? ((row % params.matrix_k) * row_length) : 0u;
     if (io_mode == 2u) {
       uint base = thread * n_reads;
       for (uint k = 0u; k < n_reads / 8u; ++k) {
@@ -253,16 +266,14 @@ void main() {
           float weight =
               (params.lhs_size == 1u)
                   ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
-                  : weight_at(index, w_mode);
-          precise float norm_weight = norm * weight;
-          precise float result = reg_x[e + 0u] * norm_weight;
+                  : weight_at(group_w_off + index, w_mode);
+          float result = apply_norm_weight(reg_x[e + 0u], norm, weight);
           index = base + e + 1u;
           weight =
               (params.lhs_size == 1u)
                   ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
-                  : weight_at(index, w_mode);
-          precise float norm_weight_b = norm * weight;
-          precise float result_b = reg_x[e + 1u] * norm_weight_b;
+                  : weight_at(group_w_off + index, w_mode);
+          float result_b = apply_norm_weight(reg_x[e + 1u], norm, weight);
           pk.x = pack_pair(result, result_b);
         }
         {
@@ -270,16 +281,14 @@ void main() {
           float weight =
               (params.lhs_size == 1u)
                   ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
-                  : weight_at(index, w_mode);
-          precise float norm_weight = norm * weight;
-          precise float result = reg_x[e + 2u] * norm_weight;
+                  : weight_at(group_w_off + index, w_mode);
+          float result = apply_norm_weight(reg_x[e + 2u], norm, weight);
           index = base + e + 3u;
           weight =
               (params.lhs_size == 1u)
                   ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
-                  : weight_at(index, w_mode);
-          precise float norm_weight_b = norm * weight;
-          precise float result_b = reg_x[e + 3u] * norm_weight_b;
+                  : weight_at(group_w_off + index, w_mode);
+          float result_b = apply_norm_weight(reg_x[e + 3u], norm, weight);
           pk.y = pack_pair(result, result_b);
         }
         {
@@ -287,16 +296,14 @@ void main() {
           float weight =
               (params.lhs_size == 1u)
                   ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
-                  : weight_at(index, w_mode);
-          precise float norm_weight = norm * weight;
-          precise float result = reg_x[e + 4u] * norm_weight;
+                  : weight_at(group_w_off + index, w_mode);
+          float result = apply_norm_weight(reg_x[e + 4u], norm, weight);
           index = base + e + 5u;
           weight =
               (params.lhs_size == 1u)
                   ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
-                  : weight_at(index, w_mode);
-          precise float norm_weight_b = norm * weight;
-          precise float result_b = reg_x[e + 5u] * norm_weight_b;
+                  : weight_at(group_w_off + index, w_mode);
+          float result_b = apply_norm_weight(reg_x[e + 5u], norm, weight);
           pk.z = pack_pair(result, result_b);
         }
         {
@@ -304,16 +311,14 @@ void main() {
           float weight =
               (params.lhs_size == 1u)
                   ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
-                  : weight_at(index, w_mode);
-          precise float norm_weight = norm * weight;
-          precise float result = reg_x[e + 6u] * norm_weight;
+                  : weight_at(group_w_off + index, w_mode);
+          float result = apply_norm_weight(reg_x[e + 6u], norm, weight);
           index = base + e + 7u;
           weight =
               (params.lhs_size == 1u)
                   ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
-                  : weight_at(index, w_mode);
-          precise float norm_weight_b = norm * weight;
-          precise float result_b = reg_x[e + 7u] * norm_weight_b;
+                  : weight_at(group_w_off + index, w_mode);
+          float result_b = apply_norm_weight(reg_x[e + 7u], norm, weight);
           pk.w = pack_pair(result, result_b);
         }
         output_vec.vec[(obase + base) / 8u + k] = pk;
@@ -326,16 +331,14 @@ void main() {
         float weight =
             (params.lhs_size == 1u)
                 ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
-                : weight_at(index, w_mode);
-        precise float norm_weight = norm * weight;
-        precise float result = reg_x[e + 0u] * norm_weight;
+                : weight_at(group_w_off + index, w_mode);
+        float result = apply_norm_weight(reg_x[e + 0u], norm, weight);
         index = base + e + 1u;
         weight =
             (params.lhs_size == 1u)
                 ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
-                : weight_at(index, w_mode);
-        precise float norm_weight_b = norm * weight;
-        precise float result_b = reg_x[e + 1u] * norm_weight_b;
+                : weight_at(group_w_off + index, w_mode);
+        float result_b = apply_norm_weight(reg_x[e + 1u], norm, weight);
         output_words.words[(obase + base) / 2u + k] =
             pack_pair(result, result_b);
       }
@@ -346,9 +349,8 @@ void main() {
         float weight =
             (params.lhs_size == 1u)
                 ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
-                : apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset + index]));
-        precise float norm_weight = norm * weight;
-        precise float result = reg_x[i] * norm_weight;
+                : apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset + group_w_off + index]));
+        float result = apply_norm_weight(reg_x[i], norm, weight);
         output_data.values[params.output_offset + row * row_length + index] =
             STORE_VALUE(result);
       }
@@ -358,9 +360,8 @@ void main() {
         float weight =
             (params.lhs_size == 1u)
                 ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
-                : apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset + index]));
-        precise float norm_weight = norm * weight;
-        precise float result = value * norm_weight;
+                : apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset + group_w_off + index]));
+        float result = apply_norm_weight(value, norm, weight);
         output_data.values[params.output_offset + row * row_length + index] =
             STORE_VALUE(result);
       }
