@@ -20820,6 +20820,7 @@ void GatedDeltaUpdate::eval_gpu(
       gdn_dec_coal_gates_ok && h0.dtype() == float32 &&
       Dk == 128 && Dv == 128 &&
       (checked_item_offset(h0, h0.size(), tag, out) % 4u) == 0u &&
+      (checked_item_offset(hf, hf.size(), tag, out) % 4u) == 0u &&
       (gdn_coal_caps.subgroup_size == 32u ||
        gdn_coal_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
       (gdn_coal_caps.subgroup_operations & kGdnCoalSgFeatures) ==
