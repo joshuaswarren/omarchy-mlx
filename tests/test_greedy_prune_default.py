@@ -252,7 +252,7 @@ class GreedyPruneDefaultTests(unittest.TestCase):
                         else:
                             os.environ["MLX_OMARCHY_NO_GREEDY_PRUNE"] = prev
 
-                    step = max(4096, 8 * 1024 * 1024 // cols)
+                    step = max(4096, 4 * 1024 * 1024 // cols)
                     expected = []
                     r = 0
                     while r < rows:
