@@ -69,6 +69,32 @@ uint16_t bf16_store(float value) {
 #define LOAD_VALUE(x) float(x)
 #define STORE_VALUE(f) STORAGE_TYPE(f)
 #endif
+
+// SwiGLU (flags bit 25 == 0) or approximate GeGLU (flags bit 25 == 1,
+// c_cubic = params.alpha, c_sqrt2pi = params.beta), rounding every
+// intermediate through ROUND_STORAGE for 0-ULP parity with unfused ops.
+#define QMM_GLU_STORE(G_VAL, U_VAL, DST_EXPR) \
+  do { \
+    float _g = (G_VAL); \
+    float _u = (U_VAL); \
+    float _out; \
+    if ((params.flags & 0x2000000u) != 0u) { \
+      float _hx = ROUND_STORAGE(_g * 0.5); \
+      float _x3 = ROUND_STORAGE(_g * (_g * _g)); \
+      float _ax3 = ROUND_STORAGE(_x3 * params.alpha); \
+      float _inner = ROUND_STORAGE(_g + _ax3); \
+      float _scaled = ROUND_STORAGE(_inner * params.beta); \
+      float _th = ROUND_STORAGE(tanh(_scaled)); \
+      float _onep = ROUND_STORAGE(_th + 1.0); \
+      float _ga = ROUND_STORAGE(_hx * _onep); \
+      _out = ROUND_STORAGE(_ga * _u); \
+    } else { \
+      float _sig = ROUND_STORAGE(1.0 / (1.0 + exp(-_g))); \
+      float _silu = ROUND_STORAGE(_g * _sig); \
+      _out = ROUND_STORAGE(_silu * _u); \
+    } \
+    (DST_EXPR) = STORE_VALUE(_out); \
+  } while (false)
 #ifdef USE_SUBGROUP
 // The subgroup reduction variant assumes subgroupSize == 32, gated in
 // dispatch (see QuantizedMatmul::eval_gpu). The kernel does not check
@@ -1943,10 +1969,7 @@ void main() {
         for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) {
           if (column + r < n) {
             float up_rounded = ROUND_STORAGE(acc_t[m][r]);
-            float sig = ROUND_STORAGE(1.0 / (1.0 + exp(-gate_rounded[m][r])));
-            float silu = ROUND_STORAGE(gate_rounded[m][r] * sig);
-            output0.values[m * n + column + r] =
-                STORE_VALUE(ROUND_STORAGE(silu * up_rounded));
+            QMM_GLU_STORE(gate_rounded[m][r], up_rounded, output0.values[m * n + column + r]);
           }
         }
       }
@@ -2533,10 +2556,7 @@ void main() {
       for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) {
         if (column + r < n) {
           float up_rounded = ROUND_STORAGE(total[r]);
-          float sig = ROUND_STORAGE(1.0 / (1.0 + exp(-gate_rounded[r])));
-          float silu = ROUND_STORAGE(gate_rounded[r] * sig);
-          output0.values[column + r] =
-              STORE_VALUE(ROUND_STORAGE(silu * up_rounded));
+          QMM_GLU_STORE(gate_rounded[r], up_rounded, output0.values[column + r]);
         }
       }
     }
@@ -2674,10 +2694,7 @@ void main() {
     Q4_REDUCE(up_total)
     up_rounded = ROUND_STORAGE(up_total);
     if (lane_in_slot == 0u && column_active) {
-      float sig = ROUND_STORAGE(1.0 / (1.0 + exp(-gate_rounded)));
-      float silu = ROUND_STORAGE(gate_rounded * sig);
-      output0.values[column] =
-          STORE_VALUE(ROUND_STORAGE(silu * up_rounded));
+      QMM_GLU_STORE(gate_rounded, up_rounded, output0.values[column]);
     }
     return;
   }
@@ -3489,10 +3506,7 @@ void main() {
       if (column + r < n) {
         float gate_rounded = ROUND_STORAGE(total_g[r]);
         float up_rounded = ROUND_STORAGE(total_u[r]);
-        float sig = ROUND_STORAGE(1.0 / (1.0 + exp(-gate_rounded)));
-        float silu = ROUND_STORAGE(gate_rounded * sig);
-        output0.values[column + r] =
-            STORE_VALUE(ROUND_STORAGE(silu * up_rounded));
+        QMM_GLU_STORE(gate_rounded, up_rounded, output0.values[column + r]);
       }
     }
   }
