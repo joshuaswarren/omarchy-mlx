@@ -387,13 +387,13 @@ inline omarchy::ComputeKernel qmm_g4_pad_ratio_kernel(
 // M < 1024. The gate lives on the measured parts only (G13G's 128-row
 // receipt measured the opposite direction at prefill512, G16S defaults
 // to 64 outright). MLX_OMARCHY_QMM_COOPMAT_P64_M overrides the
-// threshold; 0 restores the shipped pick exactly.
+// threshold on those parts only; 0 restores the shipped pick exactly.
 inline uint32_t qmm_coopmat_pref64_m(const std::string& device_name) {
-  if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_COOPMAT_P64_M")) {
-    return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
-  }
   if (device_name.find("G13C") != std::string::npos ||
       device_name.find("G14C") != std::string::npos) {
+    if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_COOPMAT_P64_M")) {
+      return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
+    }
     return 1024u;
   }
   return 0u;

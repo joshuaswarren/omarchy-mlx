@@ -1,6 +1,6 @@
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -304,6 +304,157 @@
+@@ -304,6 +304,163 @@
              prompt_cache[e] = c.to_quantized(group_size=kv_group_size, bits=kv_bits)
  
  
@@ -119,9 +119,15 @@
 +        # its six words (shaders/qmm_vec.comp QMM_VEC_GREEDY).
 +        nib = mx.arange(0, 32, 4, dtype=mx.uint32)
 +        sh = [mx.arange(o, o + 30, 3, dtype=mx.uint32) for o in (0, 1, 2)]
++        # Step bounds the nibble plane near 256 MiB (rows * cols * 8 u32) —
++        # a memory bound, not a correctness bound. The 4096 floor keeps the
++        # old chunk size where the cap would shrink it (cols=4096 -> 2048
++        # rows, cols=8192 -> 1024 rows without it). Packed-vocab weights are
++        # 256-320 cols in practice, so the floor never fires there.
++        step = max(4096, 8 * 1024 * 1024 // emb.weight.shape[1])
 +        parts = []
-+        for r in range(0, emb.weight.shape[0], 4096):
-+            c = emb.weight[r : r + 4096]
++        for r in range(0, emb.weight.shape[0], step):
++            c = emb.weight[r : r + step]
 +            a = (((c[..., None] >> nib) & 15) >> 1).reshape(c.shape[0], -1, 32)
 +            w0 = (a[..., 0:10] << sh[0]).sum(-1) + ((a[..., 10] & 3) << 30)
 +            w1 = (
