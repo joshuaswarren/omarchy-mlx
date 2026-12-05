@@ -2094,6 +2094,7 @@ enum class ComputeKernel : uint16_t {
   // 128-element tree reduction (0-ULP bit-identical to FastRopeNormBF16W128).
   // Appended before Count.
   FastRopeNormPairSg128BF16,
+  MoeWeightedSumBF16,
   Count,
 };
 
