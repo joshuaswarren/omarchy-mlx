@@ -4695,7 +4695,7 @@ void dispatch_gather_qmm(
       m == 1 && transpose &&
       (affine48_layout_ok || (affine5_layout_ok && coopmat8_forced)) &&
       coopmat8_rows_ok &&
-      (coopmat8_forced || !tile_env_disabled) &&
+      (coopmat8_forced || (!tile_env_disabled && !use_tile)) &&
       omarchy::gather_qmm_tile_coopmat8_default_part(
           tile_caps.device_name) &&
       (direct_env == nullptr || direct_env[0] != '0') &&
