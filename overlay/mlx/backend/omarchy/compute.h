@@ -2081,6 +2081,11 @@ enum class ComputeKernel : uint16_t {
   // memory, one barrier per window; bit-identical output). Env-gated
   // (MLX_OMARCHY_QMV_B8_XSTAGE). Appended before Count.
   QmmVecQ4WordSubgroupBatch8R2S8XsBF16,
+  // 16-byte (uvec4) vectorized raw-bit transport for same-dtype CopyGeneral
+  // and SliceUpdatePair when inner strides are 1 and inner extent, offsets,
+  // and outer strides are 16-byte aligned. Bit-identical; appended before Count.
+  CopyGeneralU128,
+  SliceUpdatePairU128,
   Count,
 };
 
