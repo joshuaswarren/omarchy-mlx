@@ -1,0 +1,37 @@
+--- a/python/mlx/nn/layers/quantized.py
++++ b/python/mlx/nn/layers/quantized.py
+@@ -90,6 +90,9 @@
+                         "``class_predicate`` must return a bool"
+                         " or a dict of parameters to pass to ``to_quantized``"
+                     )
++            elif hasattr(m, "scales"):
++                # Already quantized (e.g. QuantizedSwitchLinear): leave it.
++                return m
+             else:
+                 raise ValueError(f"Unable to quantize model of type {type(m)}")
+         else:
+--- a/python/tests/test_nn.py
++++ b/python/tests/test_nn.py
+@@ -266,6 +266,22 @@
+         with self.assertRaises(ValueError) as context:
+             nn.quantize(m, group_size=32, mode="mxfp8", quantize_input=True)
+ 
++    def test_quantize_idempotent(self):
++        m = nn.Sequential(nn.Linear(256, 256))
++        nn.quantize(m)
++        self.assertTrue(isinstance(m.layers[0], nn.QuantizedLinear))
++        qlin = m.layers[0]
++
++        # A config that names an already-quantized module leaves it alone
++        # (mixed-quantization checkpoints reload through this path).
++        nn.quantize(m, class_predicate=lambda _, m: {"group_size": 32, "bits": 4})
++        self.assertIs(m.layers[0], qlin)
++
++        # Modules that cannot be quantized still raise.
++        m = nn.Sequential(nn.Linear(256, 256), nn.ReLU())
++        with self.assertRaises(ValueError):
++            nn.quantize(m, class_predicate=lambda _, m: isinstance(m, nn.ReLU))
++
+     def test_quantize_freeze(self):
+         lin = nn.Linear(512, 512)
+         qlin = lin.to_quantized()
