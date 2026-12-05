@@ -2096,6 +2096,10 @@ enum class ComputeKernel : uint16_t {
   FastRopeNormPairSg128BF16,
   MoeWeightedSumBF16,
   MoeSoftmaxTopkRenormBF16,
+  // Fused vectorized uvec4 residual Add + subgroup-reduced bf16 RMSNorm for
+  // prefill shapes (shaders/fast_add_rms_norm_bf16_vec4.comp, 256 threads,
+  // single-pass register cache up to row_length == 8192).
+  FastAddRmsNormBF16Vec4,
   // Single-dispatch 4-pass 8-bit LSD stable radix ArgSort for wide uint32 /
   // int32 rows (shaders/argsort_radix.comp): skips constant byte lanes via
   // OR/AND diff_mask and writes output directly on the last active pass.

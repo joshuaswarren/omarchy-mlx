@@ -16518,8 +16518,26 @@ bool dispatch_add_norm_pair(
     return false;
   }
   size_t rows = norm_node.size() / row_length;
-  if (rows == 0 ||
-      !apple_norm_enabled(encoder.device(), row_length, rows)) {
+  if (rows == 0) {
+    return false;
+  }
+  const bool use_apple = apple_norm_enabled(encoder.device(), row_length, rows);
+  bool use_vec4 = false;
+  if (!use_apple && rows > 64 && row_length >= 256 && (row_length & 7u) == 0u &&
+      encoder.device().compute().binding_limit() >= 6) {
+    const char* env = omarchy::env_str("MLX_OMARCHY_ADD_NORM_BF16_VEC4");
+    const bool env_on = (env != nullptr && env[0] != '\0')
+        ? (std::strcmp(env, "0") != 0)
+        : (caps.device_name.find("G16S") != std::string::npos);
+    const bool sg32_ok = caps.subgroup_size == 32u ||
+        caps.subgroup_size_32_admitted_max_wg >= 256u;
+    const bool caps_ok = sg32_ok &&
+        (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0 &&
+        caps.max_compute_work_group_invocations >= 256u &&
+        caps.max_compute_work_group_size[0] >= 256u;
+    use_vec4 = env_on && caps_ok;
+  }
+  if (!use_apple && !use_vec4) {
     return false;
   }
   // Dense row-contiguous INPUTS only (#944 review): the raw std430
@@ -16536,6 +16554,28 @@ bool dispatch_add_norm_pair(
       !input_ready(add_in[0], stream) || !input_ready(add_in[1], stream) ||
       !input_ready(w, stream)) {
     return false;
+  }
+  if (use_vec4) {
+    const size_t item = add_in[0].itemsize();
+    if (add_in[0].offset() % (item * 8) != 0 ||
+        add_in[1].offset() % (item * 8) != 0 ||
+        (w.size() == row_length && w.offset() % (item * 8) != 0) ||
+        (w.size() == 1 && w.offset() % item != 0)) {
+      return false;
+    }
+    const auto& hw = encoder.device().hardware_capabilities();
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        caps,
+        use_vec4,
+        "FastAddRmsNormBF16Vec4",
+        "subgroup_size==32||pin32_wg>=256+subgroup_arithmetic+wg>=256",
+        (hw.subgroup_size == 32u ||
+         hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+            (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+                0 &&
+            hw.max_compute_work_group_invocations >= 256u &&
+            hw.max_compute_work_group_size[0] >= 256u);
   }
   const std::string tag = "add_rms_norm_pair";
   add_node.set_data(allocate_omarchy(add_node.nbytes()));
@@ -16554,6 +16594,21 @@ bool dispatch_add_norm_pair(
   params.aux_offset =
       checked_item_offset(add_in[1], add_in[1].size(), tag, norm_node);
   params.matrix_m = checked_item_offset(add_node, add_node.size(), tag, norm_node);
+  if (use_vec4) {
+    std::array<omarchy::ComputeBinding, 6> bindings{
+        binding(add_in[0]),
+        binding(w),
+        binding(add_in[1]),
+        binding(add_node),
+        binding(norm_node),
+        binding(w)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::FastAddRmsNormBF16Vec4,
+        bindings,
+        params,
+        std::min(params.output_size, omarchy::kMaxComputeGroupCountX));
+    return true;
+  }
   std::array<omarchy::ComputeBinding, 5> bindings{
       binding(add_in[0]),
       binding(w),
