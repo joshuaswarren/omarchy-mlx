@@ -1761,6 +1761,17 @@ inline bool gather_qmm_tile_coopmat16_default_part(
   }
   return device_name.find("G17C") != std::string::npos;
 }
+// Direct 8x8x8 bf16 cooperative-matrix tiled sorted-expert affine prefill
+// (gather_qmm_tile_affine_coopmat8_bf16.comp): default on for Apple M4 Pro
+// (G16S, 8x8x8 bf16 coopmat). MLX_OMARCHY_GATHER_QMM_COOPMAT8=1/0 overrides
+// for tests and bisection. Pure.
+inline bool gather_qmm_tile_coopmat8_default_part(
+    const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G16S") != std::string::npos;
+}
 // Fused single-pass 16x16x16 bf16 cooperative-matrix dense FP quantized
 // prefill (qmm_prefill_fp_coopmat16_nax_bf16.comp): nvfp4, mxfp4, mxfp8.
 // Default on only on Apple G17C (M5 Max NAX fGeMM16x16x16).
