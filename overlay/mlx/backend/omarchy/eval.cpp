@@ -9,6 +9,9 @@
 
 #include <cstdlib>
 #include <chrono>
+#include <cstdio>
+#include <mutex>
+#include <unordered_set>
 #include <vector>
 
 #ifdef MLX_OMARCHY_GPU_PROFILING
@@ -102,6 +105,10 @@ void eval(array& arr) {
   }
   auto& stream = arr.primitive().stream();
   auto& encoder = omarchy::get_command_encoder(stream);
+  omarchy::timeline::ScopedEvent tl_eval(
+      omarchy::timeline::Kind::Enqueue,
+      omarchy::timeline::SubKind::EvalNode,
+      encoder.timeline_id());
   // Open-batch state BEFORE this op records: a batch spans every op
   // recorded between commits.
   bool batch_open = encoder.needs_commit();
@@ -127,7 +134,35 @@ void eval(array& arr) {
     if (arr.is_tracer()) {
       inputs = arr.inputs();
     }
-    if (!omarchy::try_eval_eager_fusion(arr, stream)) {
+    bool fused;
+    {
+      omarchy::timeline::ScopedEvent tl_fuse(
+          omarchy::timeline::Kind::Enqueue,
+          omarchy::timeline::SubKind::FusionCheck,
+          encoder.timeline_id());
+      fused = omarchy::try_eval_eager_fusion(arr, stream);
+    }
+    if (!fused) {
+      omarchy::timeline::ScopedEvent tl_eg(
+          omarchy::timeline::Kind::Enqueue,
+          omarchy::timeline::SubKind::PrimEvalGpu,
+          encoder.timeline_id());
+      if (MLX_OMARCHY_TIMELINE_UNLIKELY(omarchy::timeline::enabled()) &&
+          arr.has_primitive()) {
+        const char* pname = arr.primitive().name();
+        uint64_t h = 1469598103934665603ull;
+        for (const char* p = pname; *p; ++p) {
+          h = (h ^ static_cast<unsigned char>(*p)) * 1099511628211ull;
+        }
+        tl_eg.set_detail(h);
+        static std::mutex prim_seen_mu;
+        static std::unordered_set<std::string_view> prim_seen;
+        std::lock_guard<std::mutex> prim_lk(prim_seen_mu);
+        if (prim_seen.insert(pname).second) {
+          std::fprintf(stderr, "[primhash] %llu %s\n",
+              static_cast<unsigned long long>(h), pname);
+        }
+      }
       omarchy::trace::current_prim() = arr.has_primitive()
           ? std::string_view(arr.primitive().name())
           : std::string_view("<detached>");
@@ -170,13 +205,19 @@ void eval(array& arr) {
     // output is retained too (covers donated storage, where the output
     // reuses an input's buffer): every backing buffer of the submitted
     // commands must outlive the caller's references.
-    for (auto& in : arr.inputs()) {
-      encoder.add_temporary(in);
+    {
+      omarchy::timeline::ScopedEvent tl_bk(
+          omarchy::timeline::Kind::Enqueue,
+          omarchy::timeline::SubKind::EvalBookkeep,
+          encoder.timeline_id());
+      for (auto& in : arr.inputs()) {
+        encoder.add_temporary(in);
+      }
+      for (auto& s : arr.siblings()) {
+        encoder.add_temporary(s);
+      }
+      encoder.add_temporary(arr);
     }
-    for (auto& s : arr.siblings()) {
-      encoder.add_temporary(s);
-    }
-    encoder.add_temporary(arr);
     // Node budget: flush the batch so a long graph cannot pin unbounded
     // temporaries behind one open command buffer. Byte budget: flush
     // once the intermediates freed under this batch, which nothing can

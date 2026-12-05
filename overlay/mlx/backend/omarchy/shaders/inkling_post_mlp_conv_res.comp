@@ -28,6 +28,14 @@ layout(push_constant) uniform Params {
   uint matrix_m; uint matrix_n; uint matrix_k; uint flags;
   float alpha; float beta; uint dims;
   uint shape[4]; uint in_strides[4]; uint out_strides[4];
+  // Strided-input contract (element strides; dense operands carry the
+  // natural strides so the read offsets match the dense layout):
+  //   in_strides[2..3]  = st batch / row stride
+  //   out_strides[1..2] = x batch / row stride
+  //   out_strides[3]    = res batch stride
+  //   lhs_gap           = res row stride
+  uint lhs_gap;
+  uint rhs_gap;
 } params;
 
 #define S_VALS_CAP 3072u
@@ -48,8 +56,8 @@ uint16_t bf16_store(float v) {
   return uint16_t((bits + rb) >> 16u);
 }
 uint16_t read_win(uint b, uint L, uint Km1, uint C, uint pos, uint c) {
-  if (pos < Km1) return state_data.values[params.lhs_offset + (b * Km1 + pos) * C + c];
-  return x_data.values[params.rhs_offset + (b * L + (pos - Km1)) * C + c];
+  if (pos < Km1) return state_data.values[params.lhs_offset + b * params.in_strides[2] + pos * params.in_strides[3] + c];
+  return x_data.values[params.rhs_offset + b * params.out_strides[1] + (pos - Km1) * params.out_strides[2] + c];
 }
 uint16_t compute_out_raw(uint b, uint l, uint L, uint Km1, uint K, uint C, uint c,
                          uint x_b, uint r_b) {
@@ -98,8 +106,8 @@ void main() {
   uint c1 = min(c0 + chunk, C);
   float sum_sq = 0.0;
   uint bl = b * L + l;
-  uint x_b = params.rhs_offset + bl * C;
-  uint r_b = params.shape[0] + bl * C;
+  uint x_b = params.rhs_offset + b * params.out_strides[1] + l * params.out_strides[2];
+  uint r_b = params.shape[0] + b * params.out_strides[3] + l * params.lhs_gap;
   uint nh_b = params.output_offset + bl * C;
   uint nst_b = params.aux_size + b * Km1 * C;
 
@@ -147,8 +155,8 @@ void main() {
   bool use_smem = (C <= S_VALS_CAP);
   float sum_sq = 0.0;
   uint bl = b * L + l;
-  uint x_b = params.rhs_offset + bl * C;
-  uint r_b = params.shape[0] + bl * C;
+  uint x_b = params.rhs_offset + b * params.out_strides[1] + l * params.out_strides[2];
+  uint r_b = params.shape[0] + b * params.out_strides[3] + l * params.lhs_gap;
   uint nh_b = params.output_offset + bl * C;
   uint nst_b = params.aux_size + b * Km1 * C;
 
