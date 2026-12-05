@@ -1077,6 +1077,118 @@ TEST_CASE("f32 addmm at 32 or more rows keeps its bias off the register-blocked 
   CHECK_LT(max_err, 1e-4f);
 }
 
+TEST_CASE("qwen4 router scores gate: only the decode-shape transposed GEMV dispatches") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  // qwen4_router_scores_f32.comp hardcodes a row-major [n, k] weight
+  // read, an unbatched [1, n] store, and a raw alpha=1 product: the gate
+  // must refuse every shape outside those invariants (#1798), where it
+  // previously read [k, n] memory as [n, k] or ran batched rows it does
+  // not write. Each excluded arm asserts both the refused route and the
+  // values, so a buggy gate cannot hide behind either check.
+  const auto& c_caps = omarchy::device(0).capabilities();
+  const auto& c_hw = omarchy::device(0).hardware_capabilities();
+  const bool sg_ok = (c_hw.subgroup_size == 32u ||
+                      c_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (c_hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+          0u &&
+      c_caps.storage_buffer_16bit_access;
+  const char* r_env = omarchy::env_str("MLX_OMARCHY_ROUTER_SCORES");
+  const bool router_on = r_env == nullptr || std::strcmp(r_env, "0") != 0;
+  const int k = 2048;
+  const int n = 256;
+  std::vector<float> xv(k);
+  std::vector<float> wv(n * k);
+  for (size_t i = 0; i < xv.size(); ++i) {
+    xv[i] = std::sin(0.17f * static_cast<float>(i)) * 0.25f;
+  }
+  for (size_t i = 0; i < wv.size(); ++i) {
+    wv[i] = std::cos(0.31f * static_cast<float>(i)) * 0.02f;
+  }
+  const std::vector<float> ref_wt = host_matmul(xv, wv, 1, 1, k, n);
+  const auto kernel_of = [&](array out) {
+    eval(out);
+    omarchy::get_command_encoder(stream).synchronize();
+    return omarchy::trace::counters().last_dispatched_kernel.load();
+  };
+  const auto close_to = [&](const array& out, const std::vector<float>& ref) {
+    const float* got = out.data<float>();
+    float max_err = 0.0f;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      max_err = std::max(max_err, std::abs(got[i] - ref[i]));
+    }
+    return max_err;
+  };
+
+  array x(xv.begin(), Shape{1, k}, float32);
+  array w(wv.begin(), Shape{n, k}, float32);
+  array w_t = transpose(w, stream);
+
+  // The canonical router shape still takes the fused kernel where the
+  // device supports it.
+  array routed = matmul(x, w_t, stream);
+  const int64_t routed_kernel = kernel_of(routed);
+  CHECK_EQ(routed_kernel,
+           static_cast<int64_t>(
+               sg_ok && router_on ? omarchy::ComputeKernel::Qwen4RouterScoresF32
+                                  : omarchy::ComputeKernel::MatmulF32));
+  CHECK_LT(close_to(routed, ref_wt), 0.1f);
+
+  // Non-transposed f32 (k, n): the weight read would index [k, n] as
+  // [n, k].
+  array b_nt(wv.begin(), Shape{k, n}, float32);
+  array out_nt = matmul(x, b_nt, stream);
+  CHECK_NE(kernel_of(out_nt),
+           static_cast<int64_t>(omarchy::ComputeKernel::Qwen4RouterScoresF32));
+  CHECK_LT(close_to(out_nt, host_matmul(xv, wv, 1, 1, k, n)), 0.1f);
+
+  // A bf16 (n, k) weight promotes .T to a contiguous (k, n) f32 buffer:
+  // the live Qwen4 router shape (#1798).
+  array w_bf16(wv.begin(), Shape{n, k}, bfloat16);
+  array w_promoted = astype(transpose(w_bf16, stream), float32, stream);
+  array out_promoted = matmul(x, w_promoted, stream);
+  CHECK_NE(kernel_of(out_promoted),
+           static_cast<int64_t>(omarchy::ComputeKernel::Qwen4RouterScoresF32));
+  CHECK_LT(close_to(out_promoted, ref_wt), 0.1f);
+
+  // Batched m == 1: one workgroup writes only the first [1, n] row.
+  array x_bat(xv.begin(), Shape{1, k}, float32);
+  x_bat = broadcast_to(x_bat, Shape{3, 1, k}, stream);
+  array out_bat = matmul(x_bat, w_t, stream);
+  CHECK_NE(kernel_of(out_bat),
+           static_cast<int64_t>(omarchy::ComputeKernel::Qwen4RouterScoresF32));
+  CHECK_EQ(out_bat.shape(), Shape({3, 1, n}));
+  std::vector<float> ref_bat;
+  for (int bt = 0; bt < 3; ++bt) {
+    ref_bat.insert(ref_bat.end(), ref_wt.begin(), ref_wt.end());
+  }
+  CHECK_LT(close_to(out_bat, ref_bat), 0.1f);
+
+  // A bias (use_c) and a non-unit alpha both write different values than
+  // the kernel's raw product.
+  std::vector<float> cv(n, 0.5f);
+  array c_bias(cv.begin(), Shape{1, n}, float32);
+  array out_addmm = addmm(c_bias, x, w_t, 1.0f, 1.0f, stream);
+  CHECK_NE(kernel_of(out_addmm),
+           static_cast<int64_t>(omarchy::ComputeKernel::Qwen4RouterScoresF32));
+  std::vector<float> ref_addmm(n);
+  for (int col = 0; col < n; ++col) {
+    ref_addmm[col] = ref_wt[col] + cv[col];
+  }
+  CHECK_LT(close_to(out_addmm, ref_addmm), 0.1f);
+
+  array out_alpha = addmm(c_bias, x, w_t, 2.0f, 0.0f, stream);
+  CHECK_NE(kernel_of(out_alpha),
+           static_cast<int64_t>(omarchy::ComputeKernel::Qwen4RouterScoresF32));
+  std::vector<float> ref_alpha(n);
+  for (int col = 0; col < n; ++col) {
+    ref_alpha[col] = 2.0f * ref_wt[col];
+  }
+  CHECK_LT(close_to(out_alpha, ref_alpha), 0.1f);
+}
+
 TEST_CASE("direct matmul route: first matching row wins, else the shipped route") {
   using omarchy::ComputeKernel;
   using omarchy::DirectMatmulRoute;
