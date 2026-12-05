@@ -23182,6 +23182,36 @@ void RMSNorm::eval_gpu(
           !omarchy::env_flag("MLX_OMARCHY_NORM_VECIO")) {
         params.flags |= 1u;
       }
+    } else if (out.dtype() == bfloat16) {
+      // Vectorized uvec4 subgroup-reduced bf16 RMSNorm (fast_rms_norm_bf16_vec4.comp)
+      // for prefill row counts where apple_norm_enabled is false (rows > 64).
+      // Default on G16S; MLX_OMARCHY_NORM_BF16_VEC4=0/1 overrides on any part.
+      const char* bf16_vec4_env = omarchy::env_str("MLX_OMARCHY_NORM_BF16_VEC4");
+      const auto& norm_caps = encoder.device().capabilities();
+      const auto& norm_hw = encoder.device().hardware_capabilities();
+      const bool bf16_vec4_allowed = (bf16_vec4_env != nullptr && bf16_vec4_env[0] != '\0')
+          ? (std::strcmp(bf16_vec4_env, "0") != 0)
+          : (norm_caps.device_name.find("G16S") != std::string::npos);
+      const bool bf16_aligned =
+          ((params.lhs_offset | params.output_offset) & 7u) == 0u &&
+          (params.lhs_size == 1u || (params.rhs_offset & 7u) == 0u) &&
+          row_length >= 256u && (row_length & 15u) == 0u;
+      const bool bf16_sub_arith =
+          (norm_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+          (norm_caps.subgroup_size == 32u ||
+           norm_caps.subgroup_size_32_admitted_max_wg >= 256u);
+      if (bf16_vec4_allowed && bf16_aligned && bf16_sub_arith) {
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            norm_caps,
+            true,
+            "FastRmsNormBF16Vec4",
+            "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]",
+            (norm_hw.subgroup_size == 32u ||
+             norm_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                (norm_hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u);
+        kernel = omarchy::ComputeKernel::FastRmsNormBF16Vec4;
+      }
     }
     if (out.dtype() == bfloat16 && uw_holder) {
       params.flags |= 16u;

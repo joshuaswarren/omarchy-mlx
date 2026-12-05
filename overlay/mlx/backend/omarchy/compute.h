@@ -2202,6 +2202,9 @@ enum class ComputeKernel : uint16_t {
   // reduction, 0-ULP bit-identical to FastRopeNormBF16W128, 8 rows per
   // workgroup. Appended before Count.
   FastRopeNormSg128BF16,
+  // Vectorized uvec4 subgroup-reduced bf16 RMSNorm (shaders/fast_rms_norm_bf16_vec4.comp,
+  // 256 threads, single-pass register cache up to row_length == 8192). Appended before Count.
+  FastRmsNormBF16Vec4,
   Count,
 };
 
