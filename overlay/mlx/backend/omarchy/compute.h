@@ -2100,6 +2100,15 @@ enum class ComputeKernel : uint16_t {
   // prefill shapes (shaders/fast_add_rms_norm_bf16_vec4.comp, 256 threads,
   // single-pass register cache up to row_length == 8192).
   FastAddRmsNormBF16Vec4,
+  // SDPA_QROPE builds of the plain head-width-128 split-K pass 1
+  // (sdpa_decode_split_p1.comp -DSDPA_QROPE=1): the Q RMS norm + rotation
+  // folded into the Q load for every GQA repeat the route admits, the same
+  // contract as SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope on the 128-key
+  // block pass 1. Appended before Count.
+  SdpaDecodeSplitP1R1BF16Hd128Qrope,
+  SdpaDecodeSplitP1R2BF16Hd128Qrope,
+  SdpaDecodeSplitP1R4BF16Hd128Qrope,
+  SdpaDecodeSplitP1R8BF16Hd128Qrope,
   Count,
 };
 

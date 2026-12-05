@@ -414,6 +414,10 @@
 #include "sdpa_decode_split_p1_g2.h"
 #include "sdpa_decode_split_p1_g4.h"
 #include "sdpa_decode_split_p1_g8.h"
+#include "sdpa_decode_split_p1_g1_qrope.h"
+#include "sdpa_decode_split_p1_g2_qrope.h"
+#include "sdpa_decode_split_p1_g4_qrope.h"
+#include "sdpa_decode_split_p1_g8_qrope.h"
 #include "sdpa_decode_split_p1v_g1.h"
 #include "sdpa_decode_split_p1v_g2.h"
 #include "sdpa_decode_split_p1v_g4.h"
@@ -2525,6 +2529,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {sdpa_decode_split_p1_g4, sdpa_decode_split_p1_g4_size};
     case ComputeKernel::SdpaDecodeSplitP1R8BF16Hd128:
       return {sdpa_decode_split_p1_g8, sdpa_decode_split_p1_g8_size};
+    case ComputeKernel::SdpaDecodeSplitP1R1BF16Hd128Qrope:
+      return {sdpa_decode_split_p1_g1_qrope, sdpa_decode_split_p1_g1_qrope_size};
+    case ComputeKernel::SdpaDecodeSplitP1R2BF16Hd128Qrope:
+      return {sdpa_decode_split_p1_g2_qrope, sdpa_decode_split_p1_g2_qrope_size};
+    case ComputeKernel::SdpaDecodeSplitP1R4BF16Hd128Qrope:
+      return {sdpa_decode_split_p1_g4_qrope, sdpa_decode_split_p1_g4_qrope_size};
+    case ComputeKernel::SdpaDecodeSplitP1R8BF16Hd128Qrope:
+      return {sdpa_decode_split_p1_g8_qrope, sdpa_decode_split_p1_g8_qrope_size};
     case ComputeKernel::SdpaDecodeSplitP1VR1BF16Hd128:
       return {sdpa_decode_split_p1v_g1, sdpa_decode_split_p1v_g1_size};
     case ComputeKernel::SdpaDecodeSplitP1VR2BF16Hd128:

@@ -25090,7 +25090,15 @@ void ScaledDotProductAttention::eval_gpu(
         // shared-tree norm at row length 128 bit for bit. Anything else
         // replays the skipped rope and rides the unfused pass 1.
         const omarchy::SdpaOnlineRopeCtx* split_qrope = nullptr;
-        if (bk64 && head_dim == 128 && split_rows == 1u && !split_merge &&
+        // The fold rides the 64-key value-phase pass 1 (its own qrope
+        // build) or the plain 128-key pass 1 (qrope builds for every GQA
+        // repeat the route admits). The 128-key value-phase pass 1 has no
+        // qrope build, so a pv selection without bk64 stays unfused.
+        // MLX_OMARCHY_SDPA_SPLIT_QROPE=0 keeps the unfused replay.
+        const int qrope_env =
+            decode_path_override("MLX_OMARCHY_SDPA_SPLIT_QROPE");
+        if (qrope_env != 0 && (bk64 || !pv) && !split_wide &&
+            split_rows == 1u && !split_merge &&
             encoder.device().compute().binding_limit() >= 6u) {
           const auto* rctx = omarchy::find_sdpa_split_qrope(out, s);
           if (rctx != nullptr && rctx->has_norm &&
@@ -25098,7 +25106,15 @@ void ScaledDotProductAttention::eval_gpu(
               (rctx->rope_dims % 2) == 0 && rctx->q_weight != nullptr &&
               rctx->offset != nullptr) {
             split_qrope = rctx;
-            split_p1 = omarchy::ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope;
+            split_p1 = bk64
+                ? omarchy::ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope
+                : split_group == 1u
+                    ? omarchy::ComputeKernel::SdpaDecodeSplitP1R1BF16Hd128Qrope
+                    : split_group == 2u
+                        ? omarchy::ComputeKernel::SdpaDecodeSplitP1R2BF16Hd128Qrope
+                        : split_group == 8u
+                            ? omarchy::ComputeKernel::SdpaDecodeSplitP1R8BF16Hd128Qrope
+                            : omarchy::ComputeKernel::SdpaDecodeSplitP1R4BF16Hd128Qrope;
           }
         }
         if (split_qrope == nullptr) {
@@ -25130,7 +25146,10 @@ void ScaledDotProductAttention::eval_gpu(
             : pv_aligned;
         const bool p1kv_shuffle_ok = split_wide ||
             ((decode_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u);
-        if ((p1kv_bk == 32 || p1kv_bk == 64 || p1kv_bk == 128) &&
+        // A folded rope must keep its qrope pass-1 build: an opt-in p1kv
+        // select with the fold riding would leave the query unroped.
+        if (split_qrope == nullptr &&
+            (p1kv_bk == 32 || p1kv_bk == 64 || p1kv_bk == 128) &&
             split_group == 4u && p1kv_v_aligned && p1kv_shuffle_ok) {
           split_merge = false;
           split_block_keys = static_cast<uint32_t>(p1kv_bk);
