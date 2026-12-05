@@ -10840,6 +10840,50 @@ TEST_CASE("bf16 dense small-M row padding: rule, default and padded rows") {
         CHECK(array_equal(y, y_ref, false, stream).item<bool>());
       }
     }
+
+    // pad_reaches_faster: padding only pays when the padded dims qualify
+    // a route the small-M shape cannot reach. K=4097 fails every
+    // k-multiple gate, so flag=1 must keep this product on the scalar
+    // tile rather than paying a copy and temporaries for the same
+    // kernel; the K=1024 NT product above qualifies the scalar-FMA (or
+    // a coopmat route where advertised), so its dispatch ends off the
+    // scalar tile.
+    {
+      constexpr int K2 = 4097;
+      array w2 = astype(
+          random::normal(Shape{K2, N}, float32, std::nullopt, stream),
+          bfloat16, stream);
+      array x2 = astype(
+          random::normal(Shape{24, K2}, float32, std::nullopt, stream),
+          bfloat16, stream);
+      eval({w2, x2});
+      setenv(flag, "1", 1);
+      array y2 = matmul(x2, w2, stream);
+      eval({y2});
+      omarchy::get_command_encoder(stream).synchronize();
+      const int64_t k_padded =
+          omarchy::trace::counters().last_dispatched_kernel.load();
+      unsetenv(flag);
+      array y2_ref = matmul(x2, w2, stream);
+      eval({y2_ref});
+      omarchy::get_command_encoder(stream).synchronize();
+      CHECK_EQ(k_padded,
+               omarchy::trace::counters().last_dispatched_kernel.load());
+      synchronize(stream);
+      CHECK(array_equal(y2, y2_ref, false, stream).item<bool>());
+
+      array x3 = astype(
+          random::normal(Shape{24, K}, float32, std::nullopt, stream),
+          bfloat16, stream);
+      eval({x3});
+      setenv(flag, "1", 1);
+      array y3 = matmul(x3, w_nt_view, stream);
+      eval({y3});
+      omarchy::get_command_encoder(stream).synchronize();
+      CHECK_NE(omarchy::trace::counters().last_dispatched_kernel.load(),
+               static_cast<int64_t>(omarchy::ComputeKernel::MatmulBF16));
+      unsetenv(flag);
+    }
   }
   unsetenv(flag);
 }

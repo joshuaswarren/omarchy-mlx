@@ -1785,14 +1785,64 @@ void dispatch_matmul(
   // those of the kernel at the padded size. Placed after the m <= 8 vec
   // paths: where they fire they already beat the padded route. The
   // recursion's own row window stays above 32, so it cannot re-enter.
+  // kernel == MatmulBF16 means no route above already took this product
+  // (xe16 keeps its pick). pad_reaches_faster mirrors each fast route's
+  // non-M gate at m == 32: a padded call whose dims still qualify for
+  // none of them (K=4097 rejects every k-multiple gate) would pay the
+  // copy and two temporaries to land on the same scalar tile.
   if (!sdpa && !use_c && causal.second == CausalSkip::None &&
       out.dtype() == bfloat16 && a->ndim() == 2 && b->ndim() == 2 &&
       !a_transposed && a->flags().row_contiguous &&
-      out.flags().row_contiguous && alpha == 1.0f) {
+      out.flags().row_contiguous && alpha == 1.0f &&
+      kernel == omarchy::ComputeKernel::MatmulBF16) {
     const int padded_m = omarchy::matmul_pad_rows_for(
         omarchy::matmul_pad_rows_enabled(caps.device_name),
         params.matrix_m);
-    if (padded_m > 0) {
+    const bool pad_reaches_faster =
+        (b_transposed && !a_materialized && !b_materialized &&
+         a_gap == k && b_gap == k && k != 0u && k % 16u == 0u &&
+         n % 64u == 0u && n / 64u <= omarchy::kMaxComputeGroupCountX &&
+         ((params.lhs_offset | params.rhs_offset |
+           params.output_offset) &
+          1u) == 0u &&
+         omarchy::env_flag("MLX_OMARCHY_MATMUL_BM32")) ||
+#ifdef MLX_OMARCHY_BF16_DIRECT
+        (!coopmat_disabled && caps.storage_buffer_16bit_access &&
+         caps.cooperative_matrix_bf16 &&
+         nax_bf16_shape && nax_bf16_sg32 &&
+         caps.max_compute_work_group_invocations >= 128u &&
+         caps.max_compute_work_group_size[0] >= 128u &&
+         caps.max_compute_shared_memory_size >= kMatmulNaxBf16SharedBytes &&
+         params.matrix_n >= 16u && params.matrix_k >= 16u &&
+         omarchy::matmul_bf16_nax_default_part(caps.device_name)) ||
+        (!coopmat_disabled && c16_subgroup && params.matrix_n >= 32u &&
+         params.matrix_k > 0u && (params.matrix_k % 16u) == 0u &&
+         (params.matrix_n & 1u) == 0u && direct_aligned && direct16_shape) ||
+#endif
+        (coopmat_base && coopmat_alpha && bf16_aligned &&
+         (params.matrix_k % 8u) == 0u &&
+         kMatmulCoopmatBf16SharedBytes <=
+             caps.max_compute_shared_memory_size) ||
+        (caps.cooperative_matrix_f32_8 && caps.subgroup_size == 32u &&
+         !coopmat_disabled && params.matrix_n >= 32u &&
+         params.matrix_k > 0u && (params.matrix_k % 8u) == 0u &&
+         (params.matrix_n & 1u) == 0u && direct_aligned &&
+         caps.cooperative_matrix_bf16_8 &&
+         (!b_transposed ||
+          omarchy::select_direct_matmul_route(
+              omarchy::kDirectMatmulRows,
+              caps.device_name,
+              bfloat16,
+              a_transposed,
+              true,
+              32u,
+              params.matrix_n,
+              {omarchy::ComputeKernel::Count, 0u})
+                  .kernel != omarchy::ComputeKernel::Count)) ||
+        (!matmul_fma_disabled && b_transposed &&
+         (params.matrix_k % 8u) == 0u && (params.matrix_n & 1u) == 0u &&
+         bf16_fma_aligned);
+    if (padded_m > 0 && pad_reaches_faster) {
       array xp(
           Shape{padded_m, static_cast<int>(params.matrix_k)},
           bfloat16,
