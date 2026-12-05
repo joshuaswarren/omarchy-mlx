@@ -2259,3 +2259,98 @@ TEST_CASE("output stores rewrite nested stride indices correctly") {
   CHECK(glsl.find("_mlx_arg2[b * int(_mlx_arg1[0])] = uint8_t(_mlx_arg0[i] > 0.0f);") !=
         std::string::npos);
 }
+
+TEST_CASE("nested static_cast arguments translate to functional casts") {
+  // The oMLX DFlash2 dynamic-conv kernel wraps its mixed-precision
+  // multiply-add in static_cast<T>(float(a) * float(b)): the argument
+  // holds calls of its own, so a flat [^()]* match cannot see the
+  // closing paren. The scan must balance parens.
+  const char* source =
+      "[[kernel]] void conv_cast(\n"
+      "    const device float* base [[buffer(0)]],\n"
+      "    const device float* dyn [[buffer(1)]],\n"
+      "    const device float* x [[buffer(2)]],\n"
+      "    device float* out [[buffer(3)]],\n"
+      "    uint e [[thread_position_in_grid]]) {\n"
+      "  float acc = 0.0f;\n"
+      "  float k = static_cast<float>(float(base[e]) + float(dyn[e]));\n"
+      "  float prod = static_cast<float>(float(k) * float(x[e]));\n"
+      "  out[e] = static_cast<float>(float(acc) + float(prod));\n"
+      "}\n";
+  auto glsl = translate(source, 1);
+  CHECK(glsl.find("static_cast") == std::string::npos);
+  CHECK(glsl.find("float(float(_mlx_arg0[e]) + float(_mlx_arg1[e]))") !=
+        std::string::npos);
+  CHECK(glsl.find("void main()") != std::string::npos);
+}
+
+TEST_CASE("scalar threadgroup declarations hoist to file-scope shared") {
+  // The DFlash2 selector carries its predecessor token across a barrier
+  // in `threadgroup int pred_tg;` — a scalar, not an array.
+  const char* source =
+      "[[kernel]] void tg_scalar(\n"
+      "    const device int* anchors [[buffer(0)]],\n"
+      "    device int* out [[buffer(1)]],\n"
+      "    uint b [[threadgroup_position_in_grid]],\n"
+      "    uint lane [[thread_index_in_simdgroup]],\n"
+      "    uint sg [[simdgroup_index_in_threadgroup]]) {\n"
+      "  threadgroup int pred_tg;\n"
+      "  if (sg == 0 && lane == 0) pred_tg = anchors[b];\n"
+      "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+      "  out[b * 32 + lane] = pred_tg + int(lane);\n"
+      "}\n";
+  auto glsl = translate(source, 1);
+  CHECK(glsl.find("shared int pred_tg;") != std::string::npos);
+  CHECK(glsl.find("threadgroup int") == std::string::npos);
+}
+
+TEST_CASE("simd prefix sums and long casts translate") {
+  // DFlash2 selector: inverse-CDF draws use simd_prefix_inclusive_sum;
+  // offsets into codebook rows use long() 64-bit casts that narrow to
+  // int, and a signed long division must keep its sign.
+  const char* source =
+      "[[kernel]] void prefix(\n"
+      "    const device float* x [[buffer(0)]],\n"
+      "    device float* out [[buffer(1)]],\n"
+      "    uint lane [[thread_index_in_simdgroup]],\n"
+      "    uint b [[threadgroup_position_in_grid]]) {\n"
+      "  float e = x[b * 32 + lane];\n"
+      "  float cdf = simd_prefix_inclusive_sum(e);\n"
+      "  float cdfx = simd_prefix_exclusive_sum(e);\n"
+      "  auto p = x + long(b) * 32;\n"
+      "  long delta = -4;\n"
+      "  out[b * 32 + lane] = cdf + cdfx + p[0] + x[delta / long(2) + 4];\n"
+      "}\n";
+  auto glsl = translate(source, 1);
+  CHECK(glsl.find("subgroupInclusiveAdd") != std::string::npos);
+  CHECK(glsl.find("subgroupExclusiveAdd") != std::string::npos);
+  CHECK(glsl.find("simd_prefix") == std::string::npos);
+  CHECK(glsl.find("long(") == std::string::npos);
+  CHECK(glsl.find("int(2)") != std::string::npos);
+  CHECK(glsl.find("uint(2)") == std::string::npos);
+  CHECK(glsl.find("int delta") != std::string::npos);
+}
+
+TEST_CASE("multi-dimensional threadgroup arrays hoist whole") {
+  // oMLX block-select (utils/sampling.py) declares `float tg_val[2][8]`;
+  // the single-extent pattern stopped at the first ']'.
+  const char* source =
+      "[[kernel]] void tg_md(\n"
+      "    const device float* x [[buffer(0)]],\n"
+      "    device float* out [[buffer(1)]],\n"
+      "    uint lane [[thread_index_in_simdgroup]],\n"
+      "    uint sg [[simdgroup_index_in_threadgroup]],\n"
+      "    uint b [[threadgroup_position_in_grid]]) {\n"
+      "  threadgroup float tg_val[2][8];\n"
+      "  threadgroup int tg_idx[2][8];\n"
+      "  tg_val[0][sg] = x[b];\n"
+      "  tg_idx[1][sg] = int(sg);\n"
+      "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+      "  out[b * 32 + lane] = tg_val[0][sg] + float(tg_idx[1][sg]);\n"
+      "}\n";
+  auto glsl = translate(source, 1);
+  CHECK(glsl.find("shared float tg_val[2][8];") != std::string::npos);
+  CHECK(glsl.find("shared int tg_idx[2][8];") != std::string::npos);
+  CHECK(glsl.find("threadgroup float") == std::string::npos);
+  CHECK(glsl.find("threadgroup int") == std::string::npos);
+}
