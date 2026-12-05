@@ -1,0 +1,242 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// NVFP4 gathered matvec + fused Inkling-2 SoftcappedSwiGLU epilogue
+// (m == 1, transpose, bf16 activations/output, group_size == 16,
+// K % 64 == 0, N even, rows alternate gate/up as in the checkpoint):
+//   gu   = GatherQMM(x, gate_up_w, scales, lhs, rhs, transpose=true)
+//   out  = tanh(gu[2i]/gc)*gc * sigmoid(gu[2i]) * tanh(gu[2i+1]/uc)*uc
+//
+// Same 1-row/lane schedule as gather_qmm_nvfp4_lanes.comp, but each
+// LANES_PER_ROW lane-group owns one (gate, up) row PAIR and accumulates
+// both rows on a shared x stream (x reads halve vs the unfused pair).
+// Deletes the bf16 gu round-trip and the InklingSwigluInterleaved
+// dispatch. Bit-parity: each accumulator is scaled, rounded to bf16
+// exactly as the unfused store, then the epilogue runs in f32 and
+// rounds once more, matching InklingSwigluInterleavedBF16.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+#ifndef LANES_PER_ROW
+#define LANES_PER_ROW 8
+#endif
+#ifndef SUBGROUPS
+#define SUBGROUPS 8
+#endif
+const uint kLanesPerRow = uint(LANES_PER_ROW);
+const uint ROWS_PER_SG = 32u / kLanesPerRow;
+const uint PAIRS_PER_WG = ROWS_PER_SG * uint(SUBGROUPS);
+layout(local_size_x = SUBGROUPS * 32) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX {
+  uvec4 values[];
+} input_x;
+layout(set = 0, binding = 1, std430) readonly buffer Scales {
+  uint values[];
+} scales;
+layout(set = 0, binding = 2, std430) readonly buffer InputW {
+  uvec2 values[];
+} input_w;
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+layout(set = 0, binding = 4, std430) readonly buffer LhsIndex {
+  uint values[];
+} lhs_index;
+layout(set = 0, binding = 5, std430) readonly buffer RhsIndex {
+  uint values[];
+} rhs_index;
+layout(set = 0, binding = 6, std430) readonly buffer OutGlobalScale {
+  uint values[];
+} out_global_scale;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;    // N: weight rows == 2 * output pairs
+  uint matrix_k;
+  uint flags;
+  float alpha;      // gate_softcap
+  float beta;       // up_softcap
+  uint dims;
+  uint shape[4];    // [0]=index_count, [2]=scales u32 off, [3]=unused
+  uint in_strides[4];  // [0]=lhs_index u32 off
+  uint out_strides[4]; // [0]=rhs_index u32 off
+} params;
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+float bf16_round_f32(float value) {
+  return uintBitsToFloat(uint(bf16_store(value)) << 16u);
+}
+
+float fp8_decode_scaled(uint bits) {
+  return unpackHalf2x16(((bits & 0x80u) << 8u) + ((bits & 0x7Fu) << 7u)).x * 4194304.0;
+}
+
+#define UNPACK_BF16_8(XV, X0, X1, X2, X3, X4, X5, X6, X7) \
+  float X0 = uintBitsToFloat(((XV).x & 0xFFFFu) << 16u); \
+  float X1 = uintBitsToFloat((XV).x & 0xFFFF0000u); \
+  float X2 = uintBitsToFloat(((XV).y & 0xFFFFu) << 16u); \
+  float X3 = uintBitsToFloat((XV).y & 0xFFFF0000u); \
+  float X4 = uintBitsToFloat(((XV).z & 0xFFFFu) << 16u); \
+  float X5 = uintBitsToFloat((XV).z & 0xFFFF0000u); \
+  float X6 = uintBitsToFloat(((XV).w & 0xFFFFu) << 16u); \
+  float X7 = uintBitsToFloat((XV).w & 0xFFFF0000u);
+
+#define FP4_DOT8_INIT(W, X0, X1, X2, X3, X4, X5, X6, X7, OUT_D) { \
+  uint _w = (W); \
+  vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
+  vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+  float _dr = fma((X6), _p26.y, (X7) * _p37.y); \
+  vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
+  vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
+  _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
+  _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
+  OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
+}
+
+#define FP4_DOT8_CHAIN(W, X0, X1, X2, X3, X4, X5, X6, X7, IN_D, OUT_D) { \
+  uint _w = (W); \
+  vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
+  vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+  float _dr = fma((X6), _p26.y, fma((X7), _p37.y, (IN_D))); \
+  vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
+  vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
+  _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
+  _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
+  OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
+}
+
+void main() {
+  uint lid = gl_LocalInvocationID.x;
+  uint sg_in_wg = lid >> 5u;
+  uint lane = lid & 31u;
+  uint row_in_sg = lane / kLanesPerRow;
+  uint lane_r = lane & (kLanesPerRow - 1u);
+
+  uint k = params.matrix_k;
+  uint n = params.matrix_n;
+  uint n_out = n >> 1u;
+  uint index_count = params.shape[0];
+  uint wg_per_batch = (n_out + PAIRS_PER_WG - 1u) / PAIRS_PER_WG;
+  uint total_wgs = index_count * wg_per_batch;
+  uint wg_idx = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
+  if (wg_idx >= total_wgs) {
+    return;
+  }
+
+  uint batch = wg_idx / wg_per_batch;
+  uint sg_col0 = (wg_idx - batch * wg_per_batch) * PAIRS_PER_WG + sg_in_wg * ROWS_PER_SG;
+  if (sg_col0 >= n_out) {
+    return;
+  }
+
+  uint pair = sg_col0 + row_in_sg;
+  uint p_r = min(pair, n_out - 1u);
+
+  uint lhs = lhs_index.values[params.in_strides[0] + batch];
+  uint rhs = rhs_index.values[params.out_strides[0] + batch];
+  uint half_groups = k >> 4u;
+  uint s_words_per_row = k >> 6u;
+  const uint s_word_step = kLanesPerRow >> 2u;
+  const uint xp_step = kLanesPerRow << 1u;
+  uint s_shift = (lane_r & 3u) << 3u;
+
+  // Gate row is 2*pair, up row 2*pair+1 (interleaved checkpoint rows).
+  uint row_g = rhs * n + p_r * 2u;
+  uint row_u = row_g + 1u;
+  uint wp_g = (params.rhs_offset >> 1u) + row_g * half_groups + lane_r;
+  uint wp_u = (params.rhs_offset >> 1u) + row_u * half_groups + lane_r;
+  uint sw_g = params.shape[2] + row_g * s_words_per_row + (lane_r >> 2u);
+  uint sw_u = params.shape[2] + row_u * s_words_per_row + (lane_r >> 2u);
+  uint xp = ((params.lhs_offset + lhs * k) >> 3u) + (lane_r << 1u);
+
+  float acc_g = 0.0;
+  float acc_u = 0.0;
+  for (uint h = lane_r; h < half_groups; h += kLanesPerRow) {
+    uvec2 ww_g = input_w.values[wp_g];
+    uvec2 ww_u = input_w.values[wp_u];
+    wp_g += kLanesPerRow;
+    wp_u += kLanesPerRow;
+    uint sw_val_g = scales.values[sw_g];
+    uint sw_val_u = scales.values[sw_u];
+    sw_g += s_word_step;
+    sw_u += s_word_step;
+
+    float d_g;
+    float d_u;
+    {
+      uvec4 xb = input_x.values[xp + 1u];
+      UNPACK_BF16_8(xb, x0, x1, x2, x3, x4, x5, x6, x7)
+      FP4_DOT8_INIT(ww_g.y, x0, x1, x2, x3, x4, x5, x6, x7, d_g)
+      FP4_DOT8_INIT(ww_u.y, x0, x1, x2, x3, x4, x5, x6, x7, d_u)
+    }
+    {
+      uvec4 xa = input_x.values[xp];
+      xp += xp_step;
+      UNPACK_BF16_8(xa, x0, x1, x2, x3, x4, x5, x6, x7)
+      float dr_g;
+      float dr_u;
+      FP4_DOT8_CHAIN(ww_g.x, x0, x1, x2, x3, x4, x5, x6, x7, d_g, dr_g)
+      FP4_DOT8_CHAIN(ww_u.x, x0, x1, x2, x3, x4, x5, x6, x7, d_u, dr_u)
+      uint sb_g = (sw_val_g >> s_shift) & 0xFFu;
+      uint sb_u = (sw_val_u >> s_shift) & 0xFFu;
+      acc_g = fma(fp8_decode_scaled(sb_g), dr_g, acc_g);
+      acc_u = fma(fp8_decode_scaled(sb_u), dr_u, acc_u);
+    }
+  }
+
+#if LANES_PER_ROW >= 16
+  acc_g += subgroupShuffleXor(acc_g, 8u);
+  acc_u += subgroupShuffleXor(acc_u, 8u);
+#endif
+#if LANES_PER_ROW >= 8
+  acc_g += subgroupShuffleXor(acc_g, 4u);
+  acc_u += subgroupShuffleXor(acc_u, 4u);
+#endif
+  acc_g += subgroupShuffleXor(acc_g, 2u);
+  acc_g += subgroupShuffleXor(acc_g, 1u);
+  acc_u += subgroupShuffleXor(acc_u, 2u);
+  acc_u += subgroupShuffleXor(acc_u, 1u);
+
+  if (lane_r == 0u && pair < n_out) {
+    float g = acc_g;
+    float u = acc_u;
+    if ((params.flags & 4u) != 0u) {
+      uint gs_idx = params.aux_size + ((params.flags & 2u) != 0u ? rhs : 0u);
+      float gs = uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0;
+      g *= gs;
+      u *= gs;
+    }
+    // Match the unfused boundary: gu lands in bf16 before the epilogue.
+    g = bf16_round_f32(g);
+    u = bf16_round_f32(u);
+    float g_cap = tanh(g / params.alpha) * params.alpha;
+    float u_cap = tanh(u / params.beta) * params.beta;
+    float sig = 1.0 / (1.0 + exp(-g));
+    output_data.values[params.output_offset + batch * n_out + pair] =
+        bf16_store(g_cap * sig * u_cap);
+  }
+}

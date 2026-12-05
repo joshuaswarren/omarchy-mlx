@@ -2182,6 +2182,13 @@ enum class ComputeKernel : uint16_t {
   // FastNormGatedBF16 / FastNormGatedOnlyBF16). Appended before Count.
   FastNormGatedSg128BF16,
   FastNormGatedOnlySg128BF16,
+  // NVFP4 gathered matvec + fused Inkling-2 SoftcappedSwiGLU epilogue
+  // (shaders/gather_qmm_nvfp4_lanes_swiglu.comp): each lane-group owns a
+  // gate/up row pair on a shared x stream, deleting the bf16 gate_up
+  // round-trip and the InklingSwigluInterleaved dispatch. Appended
+  // before Count.
+  GatherQmmNvfp4L8S8SwigluBF16,
+  GatherQmmNvfp4L16S8SwigluBF16,
   Count,
 };
 
