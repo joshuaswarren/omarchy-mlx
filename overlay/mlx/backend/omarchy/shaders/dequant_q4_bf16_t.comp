@@ -1,0 +1,87 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// 4-bit/group-64 affine dequantize to bf16, written transposed: the [N, K]
+// code matrix becomes a [K, N] row-major bf16 matrix. One workgroup per
+// 64(n) x 64(k) tile (one group per row); 128 lanes. Lane t takes the row
+// pair 2*(t%32), 2*(t%32)+1 and 16 codes of each (k chunk t/32), packs the
+// two rows' values per k into one word in shared memory, then writes four
+// uvec4 (32 bf16 along n) of the output. Same arithmetic and rounding as
+// dequant.comp. Push constants: matrix_n = N, matrix_k = K, lhs_offset /
+// rhs_offset / aux_offset / output_offset as dispatch_affine_dequantize.
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputW { uvec2 values[]; } input_w;
+layout(set = 0, binding = 1, std430) readonly buffer Scales { uint16_t values[]; } scales_data;
+layout(set = 0, binding = 2, std430) readonly buffer Biases { uint16_t values[]; } biases_data;
+layout(set = 0, binding = 3, std430) writeonly buffer Output { uvec4 values[]; } output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+const uint ROW = 36u;  // words per k row in shared memory (32 + 4 pad)
+shared uint tile[64u * ROW];
+
+uint bf16_bits(float f) {
+  uint u = floatBitsToUint(f);
+  return (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+}
+
+void main() {
+  uint n0 = gl_WorkGroupID.x * 64u;
+  uint g = gl_WorkGroupID.y;          // group index along k
+  uint t = gl_LocalInvocationID.x;
+  uint rp = t & 31u;                  // row pair
+  uint kc = t >> 5u;                  // 16-code chunk of the group
+  uint n = n0 + 2u * rp;
+  uint groups = params.matrix_k / 64u;
+  uint words = params.matrix_k / 8u;  // 32-bit words per row
+  uint si0 = n * groups + g;
+  float s0 = uintBitsToFloat(uint(scales_data.values[params.rhs_offset + si0]) << 16);
+  float b0 = uintBitsToFloat(uint(biases_data.values[params.aux_offset + si0]) << 16);
+  float s1 = uintBitsToFloat(uint(scales_data.values[params.rhs_offset + si0 + groups]) << 16);
+  float b1 = uintBitsToFloat(uint(biases_data.values[params.aux_offset + si0 + groups]) << 16);
+  uint wi0 = (params.lhs_offset + n * words + g * 8u + kc * 2u) / 2u;
+  uvec2 w0 = input_w.values[wi0];
+  uvec2 w1 = input_w.values[wi0 + words / 2u];
+  uint kb = kc * 16u;
+  for (uint e = 0u; e < 8u; ++e) {
+    uint c0 = (w0.x >> (4u * e)) & 15u;
+    uint c1 = (w1.x >> (4u * e)) & 15u;
+    tile[(kb + e) * ROW + rp] = bf16_bits(s0 * float(c0) + b0) | (bf16_bits(s1 * float(c1) + b1) << 16);
+    c0 = (w0.y >> (4u * e)) & 15u;
+    c1 = (w1.y >> (4u * e)) & 15u;
+    tile[(kb + 8u + e) * ROW + rp] = bf16_bits(s0 * float(c0) + b0) | (bf16_bits(s1 * float(c1) + b1) << 16);
+  }
+  barrier();
+  uint kr = t >> 1u;                  // output row within the tile
+  uint half_ = t & 1u;                // which 32 n of the 64
+  uint base = kr * ROW + half_ * 16u;
+  uint o = (params.output_offset + (g * 64u + kr) * params.matrix_n + n0 + half_ * 32u) / 8u;
+  for (uint j = 0u; j < 4u; ++j) {
+    uint b = base + j * 4u;
+    output_data.values[o + j] = uvec4(tile[b], tile[b + 1u], tile[b + 2u], tile[b + 3u]);
+  }
+}

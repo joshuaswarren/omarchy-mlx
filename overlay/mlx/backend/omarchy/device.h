@@ -1913,18 +1913,15 @@ inline bool qmm_bf16w_rows_ok(size_t rows, size_t n, size_t k) {
 // One-pass bf16 4-bit/group-64 prefill inside the two-pass gate (MLX_OMARCHY_QMM_FUSED_Q4, read live): a product that
 // qmm_bf16w_rows_ok sends to the two-pass route dequantizes each 64x32 weight panel into shared memory inside a cooperative-matrix
 // matmul kernel (shaders/qmm_coopmat_direct_q4.comp, 128x64 tiles) instead of writing the whole bf16 weight first. Each weight
-// element is rounded to bf16 as in the two-pass route. Unset: G16S below 1536 rows; 0: off; any other value: every row count
-// the two-pass gate admits. G16S, Qwen3-8B layer qmm (q, o, gate, up, down, k, v), milliseconds, two-pass against one-pass:
-//   512 rows 32.7 against 30.6, 768 rows 46.7 against 44.8, 1023 rows 60.0 against 58.5, 1280 rows 74.1 against 73.2,
-//   1536 rows 87.4 against 87.1, 1792 rows 101.2 against 102.1, 2048 rows 114.5 against 115.3
-// (receipts/2026-12-04-m4-pro-g16s-qmm-fused-q4). Pure.
-inline bool qmm_fused_q4_use(const std::string& device_name, size_t rows) {
+// element is rounded to bf16 as in the two-pass route. Unset or 0: off (superseded on G16S by the K x N two-pass layout,
+// receipts/2026-12-04-m4-pro-g16s-qmm-bf16w-kn); any other non-empty value: opt-in at every row count the two-pass gate admits. Pure.
+inline bool qmm_fused_q4_use(const std::string&, size_t) {
   if (const char* env = std::getenv("MLX_OMARCHY_QMM_FUSED_Q4")) {
     if (env[0] != '\0') {
       return std::strcmp(env, "0") != 0;
     }
   }
-  return device_name.find("G16S") != std::string::npos && rows < 1536;
+  return false;
 }
 
 // Row padding for the bf16 4-bit/group-64 transposed qmm with a 2D

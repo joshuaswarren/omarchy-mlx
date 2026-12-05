@@ -10589,9 +10589,9 @@ TEST_CASE("bf16 Q4 one-pass prefill: rule, kernel and bit-equal to the two-pass 
   EnvGuard fused_guard("MLX_OMARCHY_QMM_FUSED_Q4");
   EnvGuard bf16w_guard("MLX_OMARCHY_QMM_BF16W");
   unsetenv("MLX_OMARCHY_QMM_FUSED_Q4");
-  CHECK(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 512));
-  CHECK(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1023));
-  CHECK(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1535));
+  CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 512));
+  CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1023));
+  CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1535));
   CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1536));
   CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 2048));
   CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M1 Max (G13C)", 1023));
@@ -10602,7 +10602,7 @@ TEST_CASE("bf16 Q4 one-pass prefill: rule, kernel and bit-equal to the two-pass 
   CHECK(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 4096));
   CHECK(omarchy::qmm_fused_q4_use("Apple M1 Max (G13C)", 1023));
   setenv("MLX_OMARCHY_QMM_FUSED_Q4", "", 1);
-  CHECK(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1023));
+  CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1023));
 
   if (!compute_available()) {
     return;
@@ -10823,6 +10823,9 @@ TEST_CASE("intel QMM prefill: the part and env rules") {
 TEST_CASE("bf16 Q4 two-pass prefill equals the dequantize and dense matmul composition") {
   EnvGuard fused_guard("MLX_OMARCHY_QMM_FUSED_Q4");
   setenv("MLX_OMARCHY_QMM_FUSED_Q4", "0", 1);  // the two-pass route itself
+  // The [N, K] two-pass route; the K x N layout has its own case.
+  EnvGuard kn_guard("MLX_OMARCHY_QMM_BF16W_KN");
+  setenv("MLX_OMARCHY_QMM_BF16W_KN", "0", 1);
   if (!compute_available()) {
     return;
   }
@@ -10938,6 +10941,9 @@ TEST_CASE("bf16 Q4 two-pass prefill equals the dequantize and dense matmul compo
 TEST_CASE("bf16 Q4 two-pass prefill rank-2 x and batched x match composition") {
   EnvGuard fused_guard("MLX_OMARCHY_QMM_FUSED_Q4");
   setenv("MLX_OMARCHY_QMM_FUSED_Q4", "0", 1);  // the two-pass route itself
+  // The [N, K] two-pass route; the K x N layout has its own case.
+  EnvGuard kn_guard("MLX_OMARCHY_QMM_BF16W_KN");
+  setenv("MLX_OMARCHY_QMM_BF16W_KN", "0", 1);
   if (!compute_available()) {
     return;
   }
@@ -11006,9 +11012,91 @@ TEST_CASE("bf16 Q4 two-pass prefill rank-2 x and batched x match composition") {
   unsetenv("MLX_OMARCHY_QMM_BF16W");
 }
 
+TEST_CASE("bf16 Q4 two-pass prefill: K x N weight layout equals the N x K route") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  const bool coopmat_reachable = caps.cooperative_matrix_f32_8 &&
+      caps.subgroup_size == 32 && !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
+      (32u * 16u + 16u * 32u) * sizeof(float) <=
+          caps.max_compute_shared_memory_size;
+  if (!coopmat_reachable) {
+    skip("the two-pass route needs the cooperative-matrix qmm route");
+    return;
+  }
+  EnvGuard fused_guard("MLX_OMARCHY_QMM_FUSED_Q4");
+  unsetenv("MLX_OMARCHY_QMM_FUSED_Q4");
+  EnvGuard kn_guard("MLX_OMARCHY_QMM_BF16W_KN");
+  EnvGuard bf16w_guard("MLX_OMARCHY_QMM_BF16W");
+  setenv("MLX_OMARCHY_QMM_BF16W", "1", 1);
+  Stream stream = gpu_stream();
+  const int group_size = 64, bits = 4, k = 384, n = 640;
+  std::mt19937 gen(20261204);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::vector<float> matrix(static_cast<size_t>(n) * k);
+  for (auto& v : matrix) {
+    v = dist(gen);
+  }
+  HostQuantizedWeights host =
+      host_affine_quantize(matrix, n, k, group_size, bits);
+  host.scales = round_trip(stream, host.scales, bfloat16);
+  host.biases = round_trip(stream, host.biases, bfloat16);
+  array w_words(host.words.begin(), Shape{n, k * bits / 32}, uint32);
+  array scales(host.scales.begin(), Shape{n, k / group_size}, bfloat16);
+  array biases(host.biases.begin(), Shape{n, k / group_size}, bfloat16);
+  // The dense kernel a row-major [K, N] bf16 right operand dispatches.
+  array deq = dequantize(w_words, scales, biases, group_size, bits, "affine",
+      std::nullopt, std::nullopt, stream);
+  array deq_kn = contiguous(transpose(deq, {1, 0}, stream), false, stream);
+  eval({w_words, scales, biases, deq_kn});
+  auto run = [&](const array& x, const char* kn) {
+    setenv("MLX_OMARCHY_QMM_BF16W_KN", kn, 1);
+    array out = quantized_matmul(
+        x, w_words, scales, biases, true, group_size, bits, "affine", stream);
+    out.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const int64_t dispatched =
+        omarchy::trace::counters().last_dispatched_kernel.load();
+    REQUIRE_MESSAGE(evaluation_error(out).empty(), evaluation_error(out));
+    return std::pair{readback_f32(stream, out), dispatched};
+  };
+  // 1024 and 600 rows of a rank-3 x, a rank-2 x, and a batched {2, 520} x.
+  for (Shape shape : {Shape{1, 1024, k}, Shape{1, 600, k}, Shape{700, k},
+                      Shape{2, 520, k}}) {
+    size_t elems = 1;
+    for (int d : shape) {
+      elems *= static_cast<size_t>(d);
+    }
+    std::vector<float> xv(elems);
+    for (auto& v : xv) {
+      v = dist(gen);
+    }
+    array x(xv.begin(), shape, bfloat16);
+    eval(x);
+    array ref = matmul(x, deq_kn, stream);
+    ref.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const int64_t nn_kernel =
+        omarchy::trace::counters().last_dispatched_kernel.load();
+    std::vector<float> reference = readback_f32(stream, ref);
+    INFO("rank " << shape.size() << " rows " << shape[shape.size() - 2]);
+    auto [nk, nk_kernel] = run(x, "0");
+    auto [kn, kn_kernel] = run(x, "1");
+    CHECK_EQ(nk_kernel, dense_bf16_nt_kernel());
+    CHECK_EQ(kn_kernel, nn_kernel);
+    REQUIRE_EQ(kn.size(), nk.size());
+    CHECK(kn == reference);
+    CHECK(kn == nk);
+  }
+}
+
 TEST_CASE("bf16 Q4 two-pass encoder scratch is n by k bf16 on forced route") {
   EnvGuard fused_guard("MLX_OMARCHY_QMM_FUSED_Q4");
   setenv("MLX_OMARCHY_QMM_FUSED_Q4", "0", 1);  // the two-pass route itself
+  // The [N, K] two-pass route; the K x N layout has its own case.
+  EnvGuard kn_guard("MLX_OMARCHY_QMM_BF16W_KN");
+  setenv("MLX_OMARCHY_QMM_BF16W_KN", "0", 1);
   const int n = 4096;
   const int k = 4096;
   const int m = 1024;

@@ -2121,6 +2121,7 @@ enum class ComputeKernel : uint16_t {
   GatherQmmMxfp4L8S8BF16,
   GatherQmmMxfp4L16S8BF16,
   GegluBF16,
+  DequantQ4BF16T,
   Count,
 };
 
