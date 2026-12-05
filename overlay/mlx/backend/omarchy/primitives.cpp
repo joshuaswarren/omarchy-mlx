@@ -5130,6 +5130,27 @@ void dispatch_gather_qmm(
     const bool is_nvfp4_direct = (group_size == 16);
     const bool aligned_fp4_scales =
         is_nvfp4_direct ? ((k % 64) == 0) : ((k % 128) == 0);
+    const char* fp4_lanes_str =
+        omarchy::env_str("MLX_OMARCHY_GATHER_NVFP4_LANES");
+    // Default on only on Apple G17C (M5 Max), where the low-register
+    // lanes-per-row layout targets Group4 register pressure; the 2026-12-04
+    // M1 Max sweep measured the lanes kernels slower than the W2 path
+    // (gather 504 vs 550/610 us). MLX_OMARCHY_GATHER_NVFP4_LANES=8/16 forces
+    // a lanes kernel, =0/32 keeps the W2 kernels, on any part.
+    int fp4_lanes_mode =
+        fp_caps.device_name.find("G17C") != std::string::npos ? 8 : 32;
+    if (fp4_lanes_str != nullptr && fp4_lanes_str[0] != '\0') {
+      if (std::strcmp(fp4_lanes_str, "0") == 0 ||
+          std::strcmp(fp4_lanes_str, "32") == 0) {
+        fp4_lanes_mode = 32;
+      } else if (std::strcmp(fp4_lanes_str, "16") == 0) {
+        fp4_lanes_mode = 16;
+      } else if (std::strcmp(fp4_lanes_str, "8") == 0) {
+        fp4_lanes_mode = 8;
+      }
+    }
+    const bool fp4_shuffle_ok =
+        (fp_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
     const bool use_fp4_group4 = out.dtype() == bfloat16 && bits == 4 &&
         !fp4_lut_disabled && fp4_group4_enabled && aligned_fp4_scales &&
         index_count >= 16 && index_count <= 128 &&
@@ -5142,21 +5163,41 @@ void dispatch_gather_qmm(
         fp_caps.max_compute_shared_memory_size >=
             kGatherQmmExpertGroup4SharedBytes;
     if (use_fp4_group4) {
-      omarchy::capsim::require_backed(
-          encoder.device(),
-          fp_caps,
-          true,
-          is_nvfp4_direct ? "GatherQmmNvfp4W2Group4BF16"
-                          : "GatherQmmMxfp4W2Group4BF16",
-          "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256+shared_memory>=1536",
-          (fp_hw.subgroup_size == 32u ||
-           fp_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
-              (fp_hw.subgroup_operations &
-               VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
-              fp_hw.max_compute_work_group_invocations >= 256u &&
-              fp_hw.max_compute_work_group_size[0] >= 256u &&
-              fp_hw.max_compute_shared_memory_size >=
-                  kGatherQmmExpertGroup4SharedBytes);
+      const bool use_nvfp4_group4_lanes = is_nvfp4_direct && fp4_shuffle_ok &&
+          (fp4_lanes_mode == 8 || fp4_lanes_mode == 16);
+      if (use_nvfp4_group4_lanes) {
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            fp_caps,
+            true,
+            fp4_lanes_mode == 8 ? "GatherQmmNvfp4Group4L8S8BF16"
+                                : "GatherQmmNvfp4Group4L16S8BF16",
+            "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[SHUFFLE]+max_wg>=256+shared_memory>=1536",
+            (fp_hw.subgroup_size == 32u ||
+             fp_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                (fp_hw.subgroup_operations &
+                 VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u &&
+                fp_hw.max_compute_work_group_invocations >= 256u &&
+                fp_hw.max_compute_work_group_size[0] >= 256u &&
+                fp_hw.max_compute_shared_memory_size >=
+                    kGatherQmmExpertGroup4SharedBytes);
+      } else {
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            fp_caps,
+            true,
+            is_nvfp4_direct ? "GatherQmmNvfp4W2Group4BF16"
+                            : "GatherQmmMxfp4W2Group4BF16",
+            "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256+shared_memory>=1536",
+            (fp_hw.subgroup_size == 32u ||
+             fp_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                (fp_hw.subgroup_operations &
+                 VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+                fp_hw.max_compute_work_group_invocations >= 256u &&
+                fp_hw.max_compute_work_group_size[0] >= 256u &&
+                fp_hw.max_compute_shared_memory_size >=
+                    kGatherQmmExpertGroup4SharedBytes);
+      }
       array group_table(
           Shape{static_cast<int>(1 + 10 * index_count)}, uint32, nullptr, {});
       array::Flags gt_flags;
@@ -5188,10 +5229,17 @@ void dispatch_gather_qmm(
           binding(out),
           binding(group_table),
           gs_d ? binding(*gs_d) : binding(rhs_d)};
-      const omarchy::ComputeKernel fp4_group4_kernel = is_nvfp4_direct
-          ? omarchy::ComputeKernel::GatherQmmNvfp4W2Group4BF16
-          : omarchy::ComputeKernel::GatherQmmMxfp4W2Group4BF16;
-      const uint64_t wg_per_batch = (static_cast<uint64_t>(n) + 31u) / 32u;
+      const omarchy::ComputeKernel fp4_group4_kernel = use_nvfp4_group4_lanes
+          ? (fp4_lanes_mode == 8
+                 ? omarchy::ComputeKernel::GatherQmmNvfp4Group4L8S8BF16
+                 : omarchy::ComputeKernel::GatherQmmNvfp4Group4L16S8BF16)
+          : (is_nvfp4_direct
+                 ? omarchy::ComputeKernel::GatherQmmNvfp4W2Group4BF16
+                 : omarchy::ComputeKernel::GatherQmmMxfp4W2Group4BF16);
+      const uint64_t g4_cols =
+          (use_nvfp4_group4_lanes && fp4_lanes_mode == 16) ? 16u : 32u;
+      const uint64_t wg_per_batch =
+          (static_cast<uint64_t>(n) + g4_cols - 1u) / g4_cols;
       const uint32_t total_wgs = checked_u32(
           static_cast<uint64_t>(index_count) * wg_per_batch, tag, out);
       encoder.dispatch_compute(
@@ -5212,6 +5260,45 @@ void dispatch_gather_qmm(
         : (fp4_r2_str[0] == '0' ? 0 : 1);
     const bool is_nvfp4 = (group_size == 16);
     const bool aligned_scales = is_nvfp4 ? ((k % 64) == 0) : ((k % 128) == 0);
+    const bool use_nvfp4_lanes = !fp4_lut_disabled && out.dtype() == bfloat16 &&
+        bits == 4 && is_nvfp4 && aligned_scales && fp4_shuffle_ok &&
+        (fp4_lanes_mode == 8 || fp4_lanes_mode == 16) &&
+        (fp_caps.subgroup_size == 32u ||
+         fp_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+        fp_caps.max_compute_work_group_invocations >= 256u &&
+        fp_caps.max_compute_work_group_size[0] >= 256u;
+    if (use_nvfp4_lanes) {
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          fp_caps,
+          true,
+          fp4_lanes_mode == 8 ? "GatherQmmNvfp4L8S8BF16"
+                              : "GatherQmmNvfp4L16S8BF16",
+          "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[SHUFFLE]+max_wg>=256",
+          (fp_hw.subgroup_size == 32u ||
+           fp_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+              (fp_hw.subgroup_operations &
+               VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u &&
+              fp_hw.max_compute_work_group_invocations >= 256u &&
+              fp_hw.max_compute_work_group_size[0] >= 256u);
+      const omarchy::ComputeKernel lanes_kernel = (fp4_lanes_mode == 8)
+          ? omarchy::ComputeKernel::GatherQmmNvfp4L8S8BF16
+          : omarchy::ComputeKernel::GatherQmmNvfp4L16S8BF16;
+      const uint64_t l1_cols = (fp4_lanes_mode == 8) ? 32u : 16u;
+      const uint64_t wg_per_batch =
+          (static_cast<uint64_t>(n) + l1_cols - 1u) / l1_cols;
+      const uint32_t total_wgs = checked_u32(
+          static_cast<uint64_t>(index_count) * wg_per_batch, tag, out);
+      encoder.dispatch_compute(
+          lanes_kernel,
+          fp_direct_bindings,
+          params,
+          std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
+          1u,
+          (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+              omarchy::kMaxComputeGroupCountX);
+      return;
+    }
     const bool use_fp4_r2 = !fp4_lut_disabled && out.dtype() == bfloat16 &&
         bits == 4 && is_nvfp4 && aligned_scales &&
         (fp4_r2_env > 0 || (fp4_r2_env < 0 && !fp4_w2_r4_part)) &&
@@ -6010,6 +6097,13 @@ static int qmv_small_t_device_cap(omarchy::CommandEncoder& encoder, int requeste
 static omarchy::ComputeKernel select_qmv_batch8_wide_kernel(
     uint32_t rows,
     bool fast_2w) {
+  // MLX_OMARCHY_QMV_B8_XSTAGE=1 swaps in the shared-staged-x variant of the
+  // batch8 2W kernel (one x window read per workgroup instead of one per
+  // slot; bit-identical output). Experimental, off by default.
+  if (fast_2w && rows == 8u &&
+      decode_path_override("MLX_OMARCHY_QMV_B8_XSTAGE") > 0) {
+    return omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8XsBF16;
+  }
   switch (rows) {
     case 5u:
       return fast_2w
@@ -11227,6 +11321,141 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       (!coopmat_reachable || x.offset() % (2 * x.itemsize()) == 0) &&
       (!coopmat16_reachable || x.offset() % (2 * x.itemsize()) == 0) &&
       (!qmm_fma_reachable || x.offset() % (8 * x.itemsize()) == 0);
+  // A strided x view (verify-time activation slices) needs no dense
+  // repack when the batch-8 wide 2W route is guaranteed to fire: those
+  // kernels address each x row through params.in_strides[0] as an
+  // element row gap, so the same elements land in the same fma order
+  // and the CopyGeneral dispatch disappears. Two layouts qualify:
+  //  [8, 1, K] - m == 1, batch == 8, vec-path batch8 branch
+  //  [1, T, K] - 5 <= T <= 8, batch == 1, small_t block path whose
+  //              kBlockRows=8 single chunk lands on the same R2S8 build
+  // The predicate mirrors the batch8_wide selection below (env gates,
+  // caps, fast_2w, group count) plus the small_t block's entry
+  // conditions for the T-row case, so a strided x can only skip the
+  // copy when an R2S8 kernel is what actually dispatches.
+  const bool b8_shape_batch = x.ndim() == 3 && x.shape(0) == 8 &&
+      x.shape(1) == 1;
+  const bool b8_shape_rows = x.ndim() == 3 && x.shape(0) == 1 &&
+      x.shape(1) >= 5 && x.shape(1) <= 8;
+  const int64_t b8_gap = b8_shape_batch ? x.strides(0)
+      : b8_shape_rows                ? x.strides(-2)
+                                     : 0;
+  uint32_t x_b8_row_stride = 0u;
+  if (!x_dense && use_q4_word && out.dtype() == bfloat16 &&
+      (b8_shape_batch || b8_shape_rows) &&
+      x.strides(-1) == 1 && b8_gap >= x.shape(-1) && b8_gap % 8 == 0 &&
+      x.offset() % (8 * x.itemsize()) == 0 &&
+      w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
+      x.shape(-1) % 64 == 0 && out.shape(-1) % 8 == 0 &&
+      qmv_small_t_device_cap(encoder, 8) >= 8 &&
+      decode_path_override("MLX_OMARCHY_QMV_BATCH8") != 0 &&
+      decode_path_override("MLX_OMARCHY_QMV_BATCH8_WIDE") != 0 &&
+      decode_path_override("MLX_OMARCHY_QMV_B8_XSTRIDE") != 0 &&
+      (b8_shape_batch ||
+       (small_t_candidate &&
+        decode_path_override("MLX_OMARCHY_QMM_MMA_ROWS") <= 0 &&
+        out.shape(-1) <= omarchy::kMaxComputeGroupCountX * 8u)) &&
+      (b8_shape_rows ||
+       decode_path_override("MLX_OMARCHY_QMV_BATCH") != 0)) {
+    const auto& b8_caps = encoder.device().capabilities();
+    const bool b8_subgroup =
+        (b8_caps.subgroup_size == 32u ||
+         b8_caps.subgroup_size_32_wide_admitted ||
+         b8_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+        (b8_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+    if (b8_subgroup &&
+        b8_caps.max_compute_work_group_invocations >= 256u &&
+        b8_caps.max_compute_work_group_size[0] >= 256u &&
+        (static_cast<uint64_t>(out.shape(-1)) + 15u) / 16u <=
+            omarchy::kMaxComputeGroupCountX &&
+        b8_gap <=
+            static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+      x_b8_row_stride = static_cast<uint32_t>(b8_gap);
+      x_dense = true;
+    }
+  }
+  // Batch-2..4 qmm_vec_q4_batch_w2.comp kernels (W2S4, W2S8, InlineS8)
+  // address x rows through params.in_strides[0] the same way the batch-8
+  // wide builds do, so a strided x view can ride them without a dense
+  // repack. Two layouts qualify:
+  //  [T, 1, K] - m == 1, batch == 2..4, vec-path batch branch
+  //  [1, T, K] - 2 <= T <= 4, batch == 1, small_t block path
+  // The predicate mirrors the resolved-kernel test at both dispatch
+  // sites: a strided x skips the repack only when a batch_w2.comp build
+  // is what actually dispatches, never a LowReg L{8,16,32}S8 or
+  // WordSubgroupBatch{4,W1} fallback.
+  const bool b24_shape_rows = x.ndim() == 3 && x.shape(0) == 1 &&
+      x.shape(-2) >= 2 && x.shape(-2) <= 4;
+  const bool b24_shape_batch = x.ndim() == 3 && x.shape(0) >= 2 &&
+      x.shape(0) <= 4 && x.shape(1) == 1;
+  const int64_t b24_gap = b24_shape_rows ? x.strides(-2)
+      : b24_shape_batch                ? x.strides(0)
+                                       : 0;
+  if (x_b8_row_stride == 0u && !x_dense && use_q4_word &&
+      out.dtype() == bfloat16 && transpose_ &&
+      (b24_shape_rows || b24_shape_batch) && x.strides(-1) == 1 &&
+      b24_gap >= x.shape(-1) && b24_gap % 8 == 0 &&
+      x.offset() % (8 * x.itemsize()) == 0 &&
+      w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
+      x.shape(-1) % 64 == 0 && out.shape(-1) % 8 == 0 &&
+      w.offset() % (2 * w.itemsize()) == 0 &&
+      (static_cast<uint64_t>(out.shape(-1)) + 7u) / 8u <=
+          omarchy::kMaxComputeGroupCountX &&
+      decode_path_override("MLX_OMARCHY_QMV_BATCH") != 0 &&
+      decode_path_override("MLX_OMARCHY_QMV_BATCH_W2") != 0 &&
+      decode_path_override("MLX_OMARCHY_QMV_B8_XSTRIDE") != 0 &&
+      (b24_shape_batch ||
+       (small_t_candidate &&
+        decode_path_override("MLX_OMARCHY_QMM_MMA_ROWS") <= 0 &&
+        out.shape(-1) <= omarchy::kMaxComputeGroupCountX * 8u))) {
+    const auto& c4 = encoder.device().capabilities();
+    const bool sg32 = c4.subgroup_size == 32u ||
+        c4.subgroup_size_32_admitted_max_wg >= 256u;
+    const bool arith_ok =
+        (c4.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u;
+    const bool shuffle_ok =
+        (c4.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
+    const bool wg256 = c4.max_compute_work_group_invocations >= 256u &&
+        c4.max_compute_work_group_size[0] >= 256u;
+    const bool wg256_ok = sg32 && wg256 &&
+        (static_cast<uint64_t>(out.shape(-1)) + 15u) / 16u <=
+            omarchy::kMaxComputeGroupCountX &&
+        decode_path_override("MLX_OMARCHY_QMV_BATCH_S8") != 0;
+    const char* lanes_str = omarchy::env_str("MLX_OMARCHY_QMV_B4_LANES");
+    int b4_lanes = c4.device_name.find("G17C") != std::string::npos ? 8 : 0;
+    if (lanes_str != nullptr && lanes_str[0] != '\0') {
+      if (std::strcmp(lanes_str, "0") == 0) {
+        b4_lanes = 0;
+      } else if (std::strcmp(lanes_str, "8") == 0) {
+        b4_lanes = 8;
+      } else if (std::strcmp(lanes_str, "16") == 0) {
+        b4_lanes = 16;
+      } else if (std::strcmp(lanes_str, "32") == 0) {
+        b4_lanes = 32;
+      } else if (std::strcmp(lanes_str, "inline") == 0) {
+        b4_lanes = 1;
+      }
+    }
+    const uint32_t b24_rows = b24_shape_rows
+        ? static_cast<uint32_t>(x.shape(-2))
+        : static_cast<uint32_t>(x.shape(0));
+    const bool lowreg_resolves = wg256_ok &&
+        ((shuffle_ok && (b4_lanes == 8 || b4_lanes == 16)) ||
+         (b4_lanes == 32 && b24_rows == 4u));
+    // The small_t block dispatch below only runs a batch_w2.comp kernel
+    // inside `if (subgroup_ready)` (subgroup 32-lane + ARITHMETIC); the vec
+    // path carries the same gate. Both shape cases must require it — on a
+    // device without subgroup support the fallback prefill shaders read x
+    // rows as packed, so the repack must still run there.
+    const bool batch_route_ok =
+        (sg32 || c4.subgroup_size_32_wide_admitted) && arith_ok;
+    if (!lowreg_resolves && batch_route_ok &&
+        b24_gap <=
+            static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+      x_b8_row_stride = static_cast<uint32_t>(b24_gap);
+      x_dense = true;
+    }
+  }
   std::optional<array> x_temp;
   std::optional<array> w_temp;
   std::optional<array> scales_temp;
@@ -11529,6 +11758,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   params.shape[2] =
       checked_u32(scales.ndim() == 3 ? scales_d.size() / batch : 0, tag, out);
   params.flags = transpose_ ? 0u : 1u;
+  // Element row gap for the batch-8 wide kernels (0 = packed row width).
+  params.in_strides[0] = x_b8_row_stride;
   std::array<omarchy::ComputeBinding, 5> bindings{
       binding(x_d),
       binding(w_d),
@@ -11791,22 +12022,95 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                 decode_path_override("MLX_OMARCHY_QMV_BATCH_S8") != 0;
             if (wg256_ok) {
               const auto& hw = encoder.device().hardware_capabilities();
-              omarchy::capsim::require_backed(
-                  encoder.device(),
-                  caps,
-                  wg256_ok,
-                  "QmmVecQ4Batch{2,3,4}W2S8BF16",
-                  "subgroup_size==32||pin32_wg>=256+max_wg>=256",
-                  (hw.subgroup_size == 32u ||
-                   hw.subgroup_size_32_admitted_max_wg >= 256u) &&
-                      hw.max_compute_work_group_invocations >= 256u &&
-                      hw.max_compute_work_group_size[0] >= 256u);
-              vec_kernel = (batch == 2u)
-                  ? omarchy::ComputeKernel::QmmVecQ4Batch2W2S8BF16
-                  : (batch == 3u
-                         ? omarchy::ComputeKernel::QmmVecQ4Batch3W2S8BF16
-                         : omarchy::ComputeKernel::QmmVecQ4Batch4W2InlineS8BF16);
-              qmm_groups = n_groups_s8;
+              const char* b4_lanes_str =
+                  omarchy::env_str("MLX_OMARCHY_QMV_B4_LANES");
+              // Default on only on Apple G17C (M5 Max): the lowreg batch
+              // kernels lost the 2026-12-04 M1 Max microbench to the W2S8
+              // path (14140 vs >=15444 us); they exist for the G17C
+              // register-pressure thesis pending the M5 ABBA.
+              // MLX_OMARCHY_QMV_B4_LANES=8/16/32 forces a variant, =0 or
+              // =inline selects the existing kernels, on any part.
+              int b4_lanes =
+                  caps.device_name.find("G17C") != std::string::npos ? 8 : 0;
+              if (b4_lanes_str != nullptr && b4_lanes_str[0] != '\0') {
+                if (std::strcmp(b4_lanes_str, "0") == 0) {
+                  b4_lanes = 0;
+                } else if (std::strcmp(b4_lanes_str, "8") == 0) {
+                  b4_lanes = 8;
+                } else if (std::strcmp(b4_lanes_str, "16") == 0) {
+                  b4_lanes = 16;
+                } else if (std::strcmp(b4_lanes_str, "32") == 0) {
+                  b4_lanes = 32;
+                } else if (std::strcmp(b4_lanes_str, "inline") == 0) {
+                  b4_lanes = 1;
+                }
+              }
+              const bool shuffle_ok =
+                  (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) !=
+                  0u;
+              if ((b4_lanes == 8 || b4_lanes == 16) && shuffle_ok) {
+                omarchy::capsim::require_backed(
+                    encoder.device(),
+                    caps,
+                    true,
+                    b4_lanes == 8 ? "QmmVecQ4Batch{2,3,4}LowRegL8S8BF16"
+                                  : "QmmVecQ4Batch{2,3,4}LowRegL16S8BF16",
+                    "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[SHUFFLE]+max_wg>=256",
+                    (hw.subgroup_size == 32u ||
+                     hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                        (hw.subgroup_operations &
+                         VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u &&
+                        hw.max_compute_work_group_invocations >= 256u &&
+                        hw.max_compute_work_group_size[0] >= 256u);
+                if (b4_lanes == 8) {
+                  vec_kernel = (batch == 2u)
+                      ? omarchy::ComputeKernel::QmmVecQ4Batch2LowRegL8S8BF16
+                      : (batch == 3u
+                             ? omarchy::ComputeKernel::QmmVecQ4Batch3LowRegL8S8BF16
+                             : omarchy::ComputeKernel::QmmVecQ4Batch4LowRegL8S8BF16);
+                  qmm_groups = (params.matrix_n + 31u) / 32u;
+                } else {
+                  vec_kernel = (batch == 2u)
+                      ? omarchy::ComputeKernel::QmmVecQ4Batch2LowRegL16S8BF16
+                      : (batch == 3u
+                             ? omarchy::ComputeKernel::QmmVecQ4Batch3LowRegL16S8BF16
+                             : omarchy::ComputeKernel::QmmVecQ4Batch4LowRegL16S8BF16);
+                  qmm_groups = n_groups_s8;
+                }
+              } else if (b4_lanes == 32 && batch == 4u &&
+                         ((params.matrix_n + 7u) / 8u) <=
+                             omarchy::kMaxComputeGroupCountX) {
+                omarchy::capsim::require_backed(
+                    encoder.device(),
+                    caps,
+                    true,
+                    "QmmVecQ4Batch4LowRegL32S8BF16",
+                    "subgroup_size==32||pin32_wg>=256+max_wg>=256",
+                    (hw.subgroup_size == 32u ||
+                     hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                        hw.max_compute_work_group_invocations >= 256u &&
+                        hw.max_compute_work_group_size[0] >= 256u);
+                vec_kernel =
+                    omarchy::ComputeKernel::QmmVecQ4Batch4LowRegL32S8BF16;
+                qmm_groups = (params.matrix_n + 7u) / 8u;
+              } else {
+                omarchy::capsim::require_backed(
+                    encoder.device(),
+                    caps,
+                    wg256_ok,
+                    "QmmVecQ4Batch{2,3,4}W2S8BF16",
+                    "subgroup_size==32||pin32_wg>=256+max_wg>=256",
+                    (hw.subgroup_size == 32u ||
+                     hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                        hw.max_compute_work_group_invocations >= 256u &&
+                        hw.max_compute_work_group_size[0] >= 256u);
+                vec_kernel = (batch == 2u)
+                    ? omarchy::ComputeKernel::QmmVecQ4Batch2W2S8BF16
+                    : (batch == 3u
+                           ? omarchy::ComputeKernel::QmmVecQ4Batch3W2S8BF16
+                           : omarchy::ComputeKernel::QmmVecQ4Batch4W2InlineS8BF16);
+                qmm_groups = n_groups_s8;
+              }
             } else {
               vec_kernel = (batch == 2u)
                   ? omarchy::ComputeKernel::QmmVecQ4Batch2W2S4BF16
@@ -12103,22 +12407,119 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           (params.rhs_offset & 1u) == 0u &&
           n_groups_qmm_vec <= omarchy::kMaxComputeGroupCountX &&
           decode_path_override("MLX_OMARCHY_QMV_BATCH_W2") != 0;
+      const bool small_t_wg256_ok = w2_s4_ok &&
+          (caps.subgroup_size == 32u ||
+           caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+          wg256_capable && n_groups_r2s8 <= omarchy::kMaxComputeGroupCountX &&
+          decode_path_override("MLX_OMARCHY_QMV_BATCH_S8") != 0;
+      const char* small_t_lanes_str =
+          omarchy::env_str("MLX_OMARCHY_QMV_B4_LANES");
+      // Same G17C-only default as the batched path above: measured slower
+      // than the W2S4 kernels on M1 Max, so small_t keeps the existing
+      // kernels everywhere except Apple G17C pending the M5 ABBA.
+      int small_t_lanes =
+          caps.device_name.find("G17C") != std::string::npos ? 8 : 0;
+      if (small_t_lanes_str != nullptr && small_t_lanes_str[0] != '\0') {
+        if (std::strcmp(small_t_lanes_str, "0") == 0) {
+          small_t_lanes = 0;
+        } else if (std::strcmp(small_t_lanes_str, "8") == 0) {
+          small_t_lanes = 8;
+        } else if (std::strcmp(small_t_lanes_str, "16") == 0) {
+          small_t_lanes = 16;
+        } else if (std::strcmp(small_t_lanes_str, "32") == 0) {
+          small_t_lanes = 32;
+        } else if (std::strcmp(small_t_lanes_str, "inline") == 0) {
+          small_t_lanes = 1;
+        }
+      }
+      const bool small_t_shuffle_ok =
+          (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
       for (uint32_t row = 0u; row < params.matrix_m; row += kBlockRows) {
         uint32_t rows = std::min(kBlockRows, params.matrix_m - row);
         omarchy::ComputeParams block = params;
         block.count = rows * params.matrix_n;
         block.matrix_m = 1u;
         block.shape[0] = rows;
-        block.lhs_offset = params.lhs_offset + row * params.matrix_k;
+        block.lhs_offset = params.lhs_offset +
+            row * (params.in_strides[0] == 0u ? params.matrix_k
+                                              : params.in_strides[0]);
         block.output_offset = params.output_offset + row * params.matrix_n;
         omarchy::ComputeKernel block_kernel = legacy_block_kernel;
         uint32_t group_x = n_groups_qmm_vec;
         if (rows >= 2u && rows <= 4u && w2_s4_ok) {
-          block_kernel = (rows == 2u)
-              ? omarchy::ComputeKernel::QmmVecQ4Batch2W2S4BF16
-              : (rows == 3u
-                     ? omarchy::ComputeKernel::QmmVecQ4Batch3W2S4BF16
-                     : omarchy::ComputeKernel::QmmVecQ4Batch4W2S4BF16);
+          if (small_t_wg256_ok && (small_t_lanes == 8 || small_t_lanes == 16) &&
+              small_t_shuffle_ok) {
+            const auto& hw = encoder.device().hardware_capabilities();
+            omarchy::capsim::require_backed(
+                encoder.device(),
+                caps,
+                true,
+                small_t_lanes == 8 ? "QmmVecQ4Batch{2,3,4}LowRegL8S8BF16"
+                                   : "QmmVecQ4Batch{2,3,4}LowRegL16S8BF16",
+                "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[SHUFFLE]+max_wg>=256",
+                (hw.subgroup_size == 32u ||
+                 hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                    (hw.subgroup_operations &
+                     VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u &&
+                    hw.max_compute_work_group_invocations >= 256u &&
+                    hw.max_compute_work_group_size[0] >= 256u);
+            if (small_t_lanes == 8) {
+              block_kernel = (rows == 2u)
+                  ? omarchy::ComputeKernel::QmmVecQ4Batch2LowRegL8S8BF16
+                  : (rows == 3u
+                         ? omarchy::ComputeKernel::QmmVecQ4Batch3LowRegL8S8BF16
+                         : omarchy::ComputeKernel::QmmVecQ4Batch4LowRegL8S8BF16);
+              group_x = (params.matrix_n + 31u) / 32u;
+            } else {
+              block_kernel = (rows == 2u)
+                  ? omarchy::ComputeKernel::QmmVecQ4Batch2LowRegL16S8BF16
+                  : (rows == 3u
+                         ? omarchy::ComputeKernel::QmmVecQ4Batch3LowRegL16S8BF16
+                         : omarchy::ComputeKernel::QmmVecQ4Batch4LowRegL16S8BF16);
+              group_x = n_groups_r2s8;
+            }
+          } else if (small_t_wg256_ok && small_t_lanes == 32 && rows == 4u &&
+                     ((params.matrix_n + 7u) / 8u) <=
+                         omarchy::kMaxComputeGroupCountX) {
+            const auto& hw = encoder.device().hardware_capabilities();
+            omarchy::capsim::require_backed(
+                encoder.device(),
+                caps,
+                true,
+                "QmmVecQ4Batch4LowRegL32S8BF16",
+                "subgroup_size==32||pin32_wg>=256+max_wg>=256",
+                (hw.subgroup_size == 32u ||
+                 hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                    hw.max_compute_work_group_invocations >= 256u &&
+                    hw.max_compute_work_group_size[0] >= 256u);
+            block_kernel =
+                omarchy::ComputeKernel::QmmVecQ4Batch4LowRegL32S8BF16;
+            group_x = (params.matrix_n + 7u) / 8u;
+          } else if (small_t_wg256_ok && small_t_lanes == 1) {
+            const auto& hw = encoder.device().hardware_capabilities();
+            omarchy::capsim::require_backed(
+                encoder.device(),
+                caps,
+                true,
+                "QmmVecQ4Batch{2,3,4}W2S8BF16",
+                "subgroup_size==32||pin32_wg>=256+max_wg>=256",
+                (hw.subgroup_size == 32u ||
+                 hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                    hw.max_compute_work_group_invocations >= 256u &&
+                    hw.max_compute_work_group_size[0] >= 256u);
+            block_kernel = (rows == 2u)
+                ? omarchy::ComputeKernel::QmmVecQ4Batch2W2S8BF16
+                : (rows == 3u
+                       ? omarchy::ComputeKernel::QmmVecQ4Batch3W2S8BF16
+                       : omarchy::ComputeKernel::QmmVecQ4Batch4W2InlineS8BF16);
+            group_x = n_groups_r2s8;
+          } else {
+            block_kernel = (rows == 2u)
+                ? omarchy::ComputeKernel::QmmVecQ4Batch2W2S4BF16
+                : (rows == 3u
+                       ? omarchy::ComputeKernel::QmmVecQ4Batch3W2S4BF16
+                       : omarchy::ComputeKernel::QmmVecQ4Batch4W2S4BF16);
+          }
         } else if (batch8_wide) {
           if (rows <= 4u) {
             block_kernel = batch4_kernel;

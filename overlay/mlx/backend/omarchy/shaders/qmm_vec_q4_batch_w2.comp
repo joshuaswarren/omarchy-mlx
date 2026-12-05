@@ -109,7 +109,7 @@ uint16_t bf16_store(float value) {
 }
 
 #define Q4_BATCH_W2_ROW_PRE(BT, A0, A1) { \
-  uint x_base = x_vec_base + (BT) * k_vecs + x_off; \
+  uint x_base = x_vec_base + (BT) * x_row_vecs + x_off; \
   precise float dot0 = 0.0; \
   precise float dot1 = 0.0; \
   precise float input_sum = 0.0; \
@@ -142,7 +142,7 @@ uint16_t bf16_store(float value) {
 }
 
 #define Q4_BATCH_W2_ROW(BT, A0, A1) { \
-  uint x_base = x_vec_base + (BT) * k_vecs + x_off; \
+  uint x_base = x_vec_base + (BT) * x_row_vecs + x_off; \
   precise float dot0 = 0.0; \
   precise float dot1 = 0.0; \
   precise float input_sum = 0.0; \
@@ -191,6 +191,8 @@ void main() {
 
   if (col < n) {
     uint k_vecs = params.matrix_k >> 3u;
+    uint x_row_vecs =
+        params.in_strides[0] != 0u ? (params.in_strides[0] >> 3u) : k_vecs;
     uint words_per_row = params.matrix_k >> 3u;
     uint pairs_per_row = words_per_row >> 1u;
     uint groups_per_row = params.matrix_k >> 6u;

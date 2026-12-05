@@ -1,0 +1,205 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Low-register, zero-tail-waste 1-row/lane NVFP4 gathered matvec (m == 1,
+// transpose, bf16 activations/output, group_size == 16, K % 64 == 0, any N).
+//
+// Assigns LANES_PER_ROW (8 or 16) lanes per output row so every lane owns
+// exactly 1 row (ROWS_PER_SG = 32 / LANES_PER_ROW distinct rows per 32-lane
+// subgroup):
+// - LANES_PER_ROW=8 advances 128 elements/iter (exact divisor of K=1152 and
+//   K=2304, eliminating the 25% / 10% tail-lane idle waste of 32-lane rows),
+//   coalesces 8 x 8B = 64B weight cache lines, broadcasts input_x 4x across
+//   the subgroup, and keeps ~20 32-bit registers for full occupancy.
+// - Reduction uses intra-row subgroupShuffleXor (no shared memory, no barriers).
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+#ifndef LANES_PER_ROW
+#define LANES_PER_ROW 8
+#endif
+#ifndef SUBGROUPS
+#define SUBGROUPS 8
+#endif
+const uint kLanesPerRow = uint(LANES_PER_ROW);
+const uint ROWS_PER_SG = 32u / kLanesPerRow;
+const uint COLS_PER_WG = ROWS_PER_SG * uint(SUBGROUPS);
+layout(local_size_x = SUBGROUPS * 32) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX {
+  uvec4 values[];
+} input_x;
+layout(set = 0, binding = 1, std430) readonly buffer Scales {
+  uint values[];
+} scales;
+layout(set = 0, binding = 2, std430) readonly buffer InputW {
+  uvec2 values[];
+} input_w;
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+layout(set = 0, binding = 4, std430) readonly buffer LhsIndex {
+  uint values[];
+} lhs_index;
+layout(set = 0, binding = 5, std430) readonly buffer RhsIndex {
+  uint values[];
+} rhs_index;
+layout(set = 0, binding = 6, std430) readonly buffer OutGlobalScale {
+  uint values[];
+} out_global_scale;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+float fp8_decode_scaled(uint bits) {
+  return unpackHalf2x16(((bits & 0x80u) << 8u) + ((bits & 0x7Fu) << 7u)).x * 4194304.0;
+}
+
+#define UNPACK_BF16_8(XV, X0, X1, X2, X3, X4, X5, X6, X7) \
+  float X0 = uintBitsToFloat(((XV).x & 0xFFFFu) << 16u); \
+  float X1 = uintBitsToFloat((XV).x & 0xFFFF0000u); \
+  float X2 = uintBitsToFloat(((XV).y & 0xFFFFu) << 16u); \
+  float X3 = uintBitsToFloat((XV).y & 0xFFFF0000u); \
+  float X4 = uintBitsToFloat(((XV).z & 0xFFFFu) << 16u); \
+  float X5 = uintBitsToFloat((XV).z & 0xFFFF0000u); \
+  float X6 = uintBitsToFloat(((XV).w & 0xFFFFu) << 16u); \
+  float X7 = uintBitsToFloat((XV).w & 0xFFFF0000u);
+
+#define FP4_DOT8_INIT(W, X0, X1, X2, X3, X4, X5, X6, X7, OUT_D) { \
+  uint _w = (W); \
+  vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
+  vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+  float _dr = fma((X6), _p26.y, (X7) * _p37.y); \
+  vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
+  vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
+  _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
+  _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
+  OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
+}
+
+#define FP4_DOT8_CHAIN(W, X0, X1, X2, X3, X4, X5, X6, X7, IN_D, OUT_D) { \
+  uint _w = (W); \
+  vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
+  vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+  float _dr = fma((X6), _p26.y, fma((X7), _p37.y, (IN_D))); \
+  vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
+  vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
+  _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
+  _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
+  OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
+}
+
+void main() {
+  uint lid = gl_LocalInvocationID.x;
+  uint sg_in_wg = lid >> 5u;
+  uint lane = lid & 31u;
+  uint row_in_sg = lane / kLanesPerRow;
+  uint lane_r = lane & (kLanesPerRow - 1u);
+
+  uint k = params.matrix_k;
+  uint n = params.matrix_n;
+  uint index_count = params.shape[0];
+  uint wg_per_batch = (n + COLS_PER_WG - 1u) / COLS_PER_WG;
+  uint total_wgs = index_count * wg_per_batch;
+  uint wg_idx = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
+  if (wg_idx >= total_wgs) {
+    return;
+  }
+
+  uint batch = wg_idx / wg_per_batch;
+  uint sg_col0 = (wg_idx - batch * wg_per_batch) * COLS_PER_WG + sg_in_wg * ROWS_PER_SG;
+  if (sg_col0 >= n) {
+    return;
+  }
+
+  uint col = sg_col0 + row_in_sg;
+  uint c_r = min(col, n - 1u);
+
+  uint lhs = lhs_index.values[params.in_strides[0] + batch];
+  uint rhs = rhs_index.values[params.out_strides[0] + batch];
+  uint half_groups = k >> 4u;
+  uint s_words_per_row = k >> 6u;
+  const uint s_word_step = kLanesPerRow >> 2u;
+  const uint xp_step = kLanesPerRow << 1u;
+  uint s_shift = (lane_r & 3u) << 3u;
+
+  uint row_id = rhs * n + c_r;
+  uint wp = (params.rhs_offset >> 1u) + row_id * half_groups + lane_r;
+  uint sw = params.shape[2] + row_id * s_words_per_row + (lane_r >> 2u);
+  uint xp = ((params.lhs_offset + lhs * k) >> 3u) + (lane_r << 1u);
+
+  float acc = 0.0;
+  for (uint h = lane_r; h < half_groups; h += kLanesPerRow) {
+    uvec2 ww = input_w.values[wp];
+    wp += kLanesPerRow;
+    uint sw_val = scales.values[sw];
+    sw += s_word_step;
+
+    float d;
+    {
+      uvec4 xb = input_x.values[xp + 1u];
+      UNPACK_BF16_8(xb, x0, x1, x2, x3, x4, x5, x6, x7)
+      FP4_DOT8_INIT(ww.y, x0, x1, x2, x3, x4, x5, x6, x7, d)
+    }
+    {
+      uvec4 xa = input_x.values[xp];
+      xp += xp_step;
+      UNPACK_BF16_8(xa, x0, x1, x2, x3, x4, x5, x6, x7)
+      float dr;
+      FP4_DOT8_CHAIN(ww.x, x0, x1, x2, x3, x4, x5, x6, x7, d, dr)
+      uint sb = (sw_val >> s_shift) & 0xFFu;
+      acc = fma(fp8_decode_scaled(sb), dr, acc);
+    }
+  }
+
+#if LANES_PER_ROW >= 16
+  acc += subgroupShuffleXor(acc, 8u);
+#endif
+#if LANES_PER_ROW >= 8
+  acc += subgroupShuffleXor(acc, 4u);
+#endif
+  acc += subgroupShuffleXor(acc, 2u);
+  acc += subgroupShuffleXor(acc, 1u);
+
+  if (lane_r == 0u && col < n) {
+    if ((params.flags & 4u) != 0u) {
+      uint gs_idx = params.aux_size + ((params.flags & 2u) != 0u ? rhs : 0u);
+      acc *= uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0;
+    }
+    output_data.values[params.output_offset + batch * n + col] = bf16_store(acc);
+  }
+}
