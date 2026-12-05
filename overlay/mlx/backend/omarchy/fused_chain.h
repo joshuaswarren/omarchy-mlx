@@ -615,4 +615,12 @@ bool dispatch_gather_qmm_fp_swiglu(
     float gate_cap,
     float up_cap,
     const Stream& stream);
+bool dispatch_norm_gated_bf16(
+    const array& x,
+    const array& w,
+    const array& gate,
+    array& out,
+    float eps,
+    bool sigmoid_only,
+    const Stream& stream);
 } // namespace mlx::core::omarchy
