@@ -103,6 +103,12 @@ uint64_t compute_dispatches() {
 Run production_pair(const Inputs& in, Stream s, bool norm = false, int hk = H, int hv = H) {
   const int kd = hk * D;
   const uint64_t before = compute_dispatches();
+  // GQA with a bf16 A_log: the barrier-free Sg32 decode route indexes A_log by
+  // key head (a_log[j / (Hv / Hk)]) while this test feeds the expanded [Hv]
+  // A_log the fused kernel reads per value head. Pin the expanded route so the
+  // reference sequence keeps the convention both sides share.
+  const bool gqa = hk != hv;
+  if (gqa) setenv("MLX_OMARCHY_GDN_DECODE_COALESCED", "0", 1);
   auto conv = fast::gdn_conv_update(
       in.conv_state, in.qkv, in.weight, true, kd, INV * INV, INV, EPS, s);
   auto parts = split(conv[0], {kd, 2 * kd}, -1, s);
@@ -115,6 +121,7 @@ Run production_pair(const Inputs& in, Stream s, bool norm = false, int hk = H, i
   Run r{{y, delta[1], conv[1]}, 0};
   eval(r.out);
   r.dispatches = compute_dispatches() - before;
+  if (gqa) unsetenv("MLX_OMARCHY_GDN_DECODE_COALESCED");
   return r;
 }
 
