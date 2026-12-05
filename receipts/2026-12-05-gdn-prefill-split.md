@@ -1,4 +1,4 @@
-# GDN prefill two-dispatch Prep+Walk split (G13C)
+# GDN prefill two-dispatch Prep+Walk split
 
 ## Claim
 
@@ -24,7 +24,8 @@ nonzero. `=0` restores the single-dispatch route.
 
 ## Environment
 
-- Host: a lab Linux box (chip: Intel Arc Pro B60 Graphics (BMG G21), G13C).
+- Host: a lab Linux aarch64 box, GPU `Intel(R) Arc(tm) Pro B60
+  Graphics (BMG G21)` (`vulkaninfo --summary` deviceName).
 - OS/kernel: `7.3.0-2-20261110.1-lab-ARCH`.
 - Vulkan driver: Intel open-source Mesa `26.3.1`
   (DRIVER_ID_INTEL_OPEN_SOURCE_MESA).
