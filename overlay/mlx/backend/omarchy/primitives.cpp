@@ -20882,7 +20882,41 @@ void GatedDeltaUpdate::eval_gpu(
   // Read before the q and k expansion below, which sets Hk to Hv: the wide default is keyed on the model's own head counts.
   const bool wide_default = bf16a_untiled_default &&
       omarchy::gdn_pf_wide_default(encoder.device().capabilities().device_name, Hk, Hv);
-  if (fused_ready && Hk != Hv && !gqa_native && !gqa_bf16a && !pf_gqa) {
+  // Multi-WG barrier-free coalesced Sg32 decode (128t, 0 LDS, native GQA):
+  // decide before q/k head expansion so bf16-A_log GQA models (e.g. Qwen4)
+  // skip both CopyGeneral expansion dispatches per layer.
+  const char* gdn_dec_coal_env =
+      omarchy::env_str("MLX_OMARCHY_GDN_DECODE_COALESCED");
+  const bool gdn_dec_coal_set =
+      gdn_dec_coal_env != nullptr && gdn_dec_coal_env[0] != '\0';
+  const bool gdn_dec_coal_default_route =
+      (pf_gqa || (decode_shape && raw_gates_mode && Hk != Hv &&
+                  A_log.dtype() == bfloat16 && !gqa_bf16a && gdn_gqa_decode)) &&
+      decode_path_override("MLX_OMARCHY_GDN_DECODE_TILE") < 0 &&
+      !pf_gqa_off &&
+      omarchy::gdn_decode_coalesced_default(
+          encoder.device().capabilities().device_name, Hk, Hv);
+  const bool gdn_dec_coal_on = gdn_dec_coal_set
+      ? (std::strcmp(gdn_dec_coal_env, "0") != 0)
+      : gdn_dec_coal_default_route;
+  const bool gdn_dec_coal_gates_ok =
+      raw_gates_mode || (g.dtype() == bfloat16 && beta.dtype() == bfloat16);
+  const auto& gdn_coal_caps = encoder.device().capabilities();
+  constexpr VkSubgroupFeatureFlags kGdnCoalSgFeatures =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+  const bool use_gdn_dec_coal = fused_ready && decode_shape && gdn_dec_coal_on &&
+      gdn_dec_coal_gates_ok && h0.dtype() == float32 &&
+      Dk == 128 && Dv == 128 &&
+      (checked_item_offset(h0, h0.size(), tag, out) % 4u) == 0u &&
+      (checked_item_offset(hf, hf.size(), tag, out) % 4u) == 0u &&
+      (gdn_coal_caps.subgroup_size == 32u ||
+       gdn_coal_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (gdn_coal_caps.subgroup_operations & kGdnCoalSgFeatures) ==
+          kGdnCoalSgFeatures &&
+      gdn_coal_caps.max_compute_work_group_invocations >= 128u &&
+      gdn_coal_caps.max_compute_work_group_size[0] >= 128u;
+  if (fused_ready && Hk != Hv && !gqa_native && !gqa_bf16a && !pf_gqa &&
+      !use_gdn_dec_coal) {
     const int rep = Hv / Hk;
     auto expand = [&](const array& x) {
       array wide(Shape{B, T, Hv, Dk}, x.dtype(), nullptr, {});
@@ -20933,7 +20967,9 @@ void GatedDeltaUpdate::eval_gpu(
     // Native GQA: q and k carry Hk heads; the composed-order tiled shader
     // maps value head j to key head j / (Hv / Hk). 0 means equal head counts.
     params.in_strides[3] =
-        (gqa_native || gqa_bf16a || pf_gqa) ? checked_u32(Hk, tag, out) : 0u;
+        (gqa_native || gqa_bf16a || pf_gqa || (use_gdn_dec_coal && Hk != Hv))
+        ? checked_u32(Hk, tag, out)
+        : 0u;
     std::array<omarchy::ComputeBinding, 10> bindings{
         binding(q),    // 0 QBuf
         binding(k),    // 1 KBuf
@@ -21041,33 +21077,12 @@ void GatedDeltaUpdate::eval_gpu(
       }
     }
     uint32_t gdn_grid_y = decode_tile ? static_cast<uint32_t>(Dv / 32) : 1u;
-    const char* gdn_dec_coal_env =
-        omarchy::env_str("MLX_OMARCHY_GDN_DECODE_COALESCED");
-    const bool gdn_dec_coal_set =
-        gdn_dec_coal_env != nullptr && gdn_dec_coal_env[0] != '\0';
-    const bool gdn_dec_coal_on = gdn_dec_coal_set
-        ? (std::strcmp(gdn_dec_coal_env, "0") != 0)
-        : (pf_gqa &&
-           decode_path_override("MLX_OMARCHY_GDN_DECODE_TILE") < 0 &&
-           !pf_gqa_off &&
-           omarchy::gdn_decode_coalesced_default(
-               encoder.device().capabilities().device_name, Hk, Hv));
-    const bool gdn_dec_coal_gates_ok =
-        raw_gates_mode || (g.dtype() == bfloat16 && beta.dtype() == bfloat16);
-    if (gdn_dec_coal_on && gdn_dec_coal_gates_ok && h0.dtype() == float32 &&
-        Dk == 128 && Dv == 128 && (params.shape[1] % 4u) == 0u &&
-        (params.shape[2] % 4u) == 0u) {
-      const auto& gdn_caps = encoder.device().capabilities();
-      constexpr VkSubgroupFeatureFlags kGdnSgFeatures =
-          VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
-      if ((gdn_caps.subgroup_size == 32u ||
-           gdn_caps.subgroup_size_32_admitted_max_wg >= 1024u) &&
-          (gdn_caps.subgroup_operations & kGdnSgFeatures) == kGdnSgFeatures &&
-          gdn_caps.max_compute_work_group_invocations >= 1024u &&
-          gdn_caps.max_compute_work_group_size[0] >= 1024u) {
-        kernel = omarchy::ComputeKernel::GatedDeltaDecodeBF16Sg32;
-        gdn_grid_y = 1u;
-      }
+    if (use_gdn_dec_coal) {
+      assert((params.shape[1] % 4u) == 0u && (params.shape[2] % 4u) == 0u);
+      constexpr uint32_t kGdnCoalRowsPerWg = 32u;
+      params.out_strides[0] = kGdnCoalRowsPerWg;
+      kernel = omarchy::ComputeKernel::GatedDeltaDecodeBF16Sg32;
+      gdn_grid_y = 128u / kGdnCoalRowsPerWg;
     }
     encoder.dispatch_compute(
         kernel,
