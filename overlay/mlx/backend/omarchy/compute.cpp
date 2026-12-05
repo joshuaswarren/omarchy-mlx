@@ -3974,6 +3974,10 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSplitP1R2BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitP1R4BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitP1R8BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1R1BF16Hd128Qrope:
+    case ComputeKernel::SdpaDecodeSplitP1R2BF16Hd128Qrope:
+    case ComputeKernel::SdpaDecodeSplitP1R4BF16Hd128Qrope:
+    case ComputeKernel::SdpaDecodeSplitP1R8BF16Hd128Qrope:
     case ComputeKernel::SdpaDecodeSplitP1VR1BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitP1VR2BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitP1VR4BF16Hd128:
