@@ -105,20 +105,24 @@ float sq_uvec4(uvec4 v) {
       ((a4 * a4 + a5 * a5) + (a6 * a6 + a7 * a7));
 }
 
-uvec4 scale_pack_uvec4(uvec4 x, uvec4 w, float inv_rms) {
+float apply_unit_w(float w, bool unit_off) {
+  return unit_off ? uintBitsToFloat(bf16_bits(w + 1.0) << 16u) : w;
+}
+
+uvec4 scale_pack_uvec4(uvec4 x, uvec4 w, float inv_rms, bool unit_off) {
   return uvec4(
       pack_bf16_pair(
-          bf16_lo(x.x) * (bf16_lo(w.x) * inv_rms),
-          bf16_hi(x.x) * (bf16_hi(w.x) * inv_rms)),
+          bf16_lo(x.x) * (apply_unit_w(bf16_lo(w.x), unit_off) * inv_rms),
+          bf16_hi(x.x) * (apply_unit_w(bf16_hi(w.x), unit_off) * inv_rms)),
       pack_bf16_pair(
-          bf16_lo(x.y) * (bf16_lo(w.y) * inv_rms),
-          bf16_hi(x.y) * (bf16_hi(w.y) * inv_rms)),
+          bf16_lo(x.y) * (apply_unit_w(bf16_lo(w.y), unit_off) * inv_rms),
+          bf16_hi(x.y) * (apply_unit_w(bf16_hi(w.y), unit_off) * inv_rms)),
       pack_bf16_pair(
-          bf16_lo(x.z) * (bf16_lo(w.z) * inv_rms),
-          bf16_hi(x.z) * (bf16_hi(w.z) * inv_rms)),
+          bf16_lo(x.z) * (apply_unit_w(bf16_lo(w.z), unit_off) * inv_rms),
+          bf16_hi(x.z) * (apply_unit_w(bf16_hi(w.z), unit_off) * inv_rms)),
       pack_bf16_pair(
-          bf16_lo(x.w) * (bf16_lo(w.w) * inv_rms),
-          bf16_hi(x.w) * (bf16_hi(w.w) * inv_rms)));
+          bf16_lo(x.w) * (apply_unit_w(bf16_lo(w.w), unit_off) * inv_rms),
+          bf16_hi(x.w) * (apply_unit_w(bf16_hi(w.w), unit_off) * inv_rms)));
 }
 
 uvec4 scale_pack_scalar_uvec4(uvec4 x, float s) {
@@ -135,11 +139,12 @@ void write_slot(
     uint idx,
     uvec4 xv,
     bool scalar_w,
+    bool unit_off,
     float inv_rms,
     float s_scale) {
   out_norm.values[norm_base + idx] = scalar_w
       ? scale_pack_scalar_uvec4(xv, s_scale)
-      : scale_pack_uvec4(xv, weight_vec.values[w_vec_base + idx], inv_rms);
+      : scale_pack_uvec4(xv, weight_vec.values[w_vec_base + idx], inv_rms, unit_off);
 }
 
 void main() {
@@ -150,11 +155,13 @@ void main() {
   uint vecs = row_length >> 3u;
   uint rows = params.output_size;
   bool scalar_w = params.lhs_size == 1u;
+  bool unit_off = (params.flags & 16u) != 0u;
   float w_scalar = 1.0;
   if (scalar_w) {
     uint w_word = weight_scalar.values[params.rhs_offset >> 1u];
-    w_scalar = ((params.rhs_offset & 1u) == 0u) ? bf16_lo(w_word)
-                                                : bf16_hi(w_word);
+    w_scalar = apply_unit_w(
+        ((params.rhs_offset & 1u) == 0u) ? bf16_lo(w_word) : bf16_hi(w_word),
+        unit_off);
   }
   uint w_vec_base = params.rhs_offset >> 3u;
   uint a_off = params.lhs_offset >> 3u;
@@ -229,19 +236,19 @@ void main() {
 
     if (vecs <= 1024u) {
       if (tid < vecs) {
-        write_slot(norm_base, w_vec_base, tid, c0, scalar_w, inv_rms, s_scale);
+        write_slot(norm_base, w_vec_base, tid, c0, scalar_w, unit_off, inv_rms, s_scale);
       }
       if (tid + 256u < vecs) {
         write_slot(
-            norm_base, w_vec_base, tid + 256u, c1, scalar_w, inv_rms, s_scale);
+            norm_base, w_vec_base, tid + 256u, c1, scalar_w, unit_off, inv_rms, s_scale);
       }
       if (tid + 512u < vecs) {
         write_slot(
-            norm_base, w_vec_base, tid + 512u, c2, scalar_w, inv_rms, s_scale);
+            norm_base, w_vec_base, tid + 512u, c2, scalar_w, unit_off, inv_rms, s_scale);
       }
       if (tid + 768u < vecs) {
         write_slot(
-            norm_base, w_vec_base, tid + 768u, c3, scalar_w, inv_rms, s_scale);
+            norm_base, w_vec_base, tid + 768u, c3, scalar_w, unit_off, inv_rms, s_scale);
       }
     } else {
       for (uint idx = tid; idx < vecs; idx += 256u) {
@@ -251,6 +258,7 @@ void main() {
             idx,
             out_sum.values[sum_base + idx],
             scalar_w,
+            unit_off,
             inv_rms,
             s_scale);
       }
