@@ -162,11 +162,6 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # numbers, so this one is applied with fuzz 3 (context still verified).
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=3 \
   < "$ROOT/patches/mlx-fast-greedy-argmax.patch"
-# Greedy-argmax high-bits repack (fast::GreedyHighBits; one-dispatch
-# packed-weight bit-plane build, shaders/greedy_high_bits.comp). Composed
-# fallback in fast.cpp mirrors the chunked generate.py pack.
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-fast-greedy-high-bits.patch"
 # Symmetric-int8 matmul with runtime-quantized activations
 # (fast::Int8Matmul; the TensorFold MiniMax-H3 W8A8 path). Composed
 # fallback in fast.cpp, Vulkan kernel via shaders/int8_matmul.comp.
@@ -356,6 +351,12 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # scope plan, and per-iteration cost. Env-gated, ~zero cost when off.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-omarchy-step-timeline-spans.patch"
+# Greedy-argmax high-bits repack (fast::GreedyHighBits; one-dispatch
+# packed-weight bit-plane build, shaders/greedy_high_bits.comp). Composed
+# fallback in fast.cpp mirrors the chunked generate.py pack. Last in the
+# series: its context lines span edits from the earlier fast.* patches.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-greedy-high-bits.patch"
 rm -rf "$SOURCE_DIR"
 mv "$STAGING_DIR" "$SOURCE_DIR"
 trap - EXIT
