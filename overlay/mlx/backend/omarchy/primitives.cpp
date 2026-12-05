@@ -9160,24 +9160,16 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
               table, table.size(), "Take", out)) *
           out.itemsize();
       const size_t num_rows_sv = idx0.size();
-      const array* sv_indices = &idx0;
-      std::optional<array> sv_single_index;
-      if (!idx0.flags().row_contiguous || idx0.data_size() != idx0.size() ||
-          idx0.offset() % 4 != 0) {
-        sv_single_index = array(idx0.shape(), idx0.dtype(), nullptr, {});
-        copy_gpu(
-            idx0,
-            *sv_single_index,
-            CopyType::General,
-            out.primitive().stream());
-        encoder.add_temporary(*sv_single_index);
-        sv_indices = &*sv_single_index;
-      }
+      const bool idx_needs_copy = !idx0.flags().row_contiguous ||
+          idx0.data_size() != idx0.size() || idx0.offset() % 4 != 0;
+      // Codex P2 (#1762): the words-end bound is computable before the
+      // index copy - a materialized index is a fresh offset-0 array, so
+      // its base is 0; an already-dense index keeps its real offset.
       const uint64_t idx_words_end_sv =
-          static_cast<uint64_t>(
-              checked_item_offset(
-                  *sv_indices, sv_indices->size(), "Take", out)) *
-              sv_indices->itemsize() / 4 +
+          (idx_needs_copy ? 0ull
+                          : static_cast<uint64_t>(checked_item_offset(
+                                idx0, idx0.size(), "Take", out)) *
+                                idx0.itemsize() / 4) +
           (index_mode == 2u ? 2ull : 1ull) * static_cast<uint64_t>(num_rows_sv);
       const uint64_t in_span_v4 =
           (in_byte_off +
@@ -9194,6 +9186,18 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
           encoder.device().compute().binding_limit() >= 3 &&
           sv_caps.max_compute_work_group_invocations >= 128u &&
           sv_caps.max_compute_work_group_size[0] >= 128u) {
+        const array* sv_indices = &idx0;
+        std::optional<array> sv_single_index;
+        if (idx_needs_copy) {
+          sv_single_index = array(idx0.shape(), idx0.dtype(), nullptr, {});
+          copy_gpu(
+              idx0,
+              *sv_single_index,
+              CopyType::General,
+              out.primitive().stream());
+          encoder.add_temporary(*sv_single_index);
+          sv_indices = &*sv_single_index;
+        }
         out.set_data(allocate_omarchy(out.nbytes()));
         const uint64_t out_byte_off =
             static_cast<uint64_t>(
