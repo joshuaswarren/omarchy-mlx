@@ -1775,6 +1775,64 @@ void dispatch_matmul(
         1u);
     return;
   }
+  // Dense bf16 small-M row padding (omarchy::matmul_pad_rows_for): every
+  // cooperative-matrix route above needs matrix_m >= 32, so a 2..31-row
+  // product fell through to the 16x16 scalar tile. Padding the lhs to 32
+  // rows and running this same dispatch at the padded size reuses all of
+  // the routing above; the leading m rows of the product alias back into
+  // out. The padded rows compute garbage (uninitialized), but every
+  // output row depends only on its own lhs row, so the kept rows are
+  // those of the kernel at the padded size. Placed after the m <= 8 vec
+  // paths: where they fire they already beat the padded route. The
+  // recursion's own row window stays above 32, so it cannot re-enter.
+  if (!sdpa && !use_c && causal.second == CausalSkip::None &&
+      out.dtype() == bfloat16 && a->ndim() == 2 && b->ndim() == 2 &&
+      !a_transposed && a->flags().row_contiguous &&
+      out.flags().row_contiguous && alpha == 1.0f) {
+    const int padded_m = omarchy::matmul_pad_rows_for(
+        omarchy::matmul_pad_rows_enabled(caps.device_name),
+        params.matrix_m);
+    if (padded_m > 0) {
+      array xp(
+          Shape{padded_m, static_cast<int>(params.matrix_k)},
+          bfloat16,
+          nullptr,
+          {});
+      xp.set_data(allocate_omarchy(xp.nbytes()));
+      encoder.add_temporary(xp);
+      copy_gpu_inplace(
+          *a,
+          xp,
+          Shape{static_cast<int>(m), static_cast<int>(params.matrix_k)},
+          Strides{static_cast<int64_t>(params.matrix_k), 1},
+          Strides{static_cast<int64_t>(params.matrix_k), 1},
+          /*i_offset=*/0,
+          /*o_offset=*/0,
+          CopyType::GeneralGeneral,
+          s);
+      array op(
+          Shape{padded_m, static_cast<int>(params.matrix_n)},
+          bfloat16,
+          nullptr,
+          {});
+      op.set_data(allocate_omarchy(op.nbytes()));
+      encoder.add_temporary(op);
+      dispatch_matmul(name, {xp, *b}, op, alpha, 0.0f, false, s);
+      Strides out_strides(out.ndim(), 0);
+      int64_t stride = 1;
+      for (int i = out.ndim() - 1; i >= 0; --i) {
+        out_strides[i] = stride;
+        stride *= out.shape(i);
+      }
+      out.copy_shared_buffer(
+          op,
+          out_strides,
+          {true, true, out.size() == 1 || params.matrix_n == 1},
+          out.size(),
+          0);
+      return;
+    }
+  }
   if (bf16_fma) {
     omarchy::ComputeKernel fma_kernel = omarchy::ComputeKernel::MatmulBf16Fma;
     encoder.dispatch_compute(

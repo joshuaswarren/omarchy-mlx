@@ -1958,6 +1958,28 @@ inline bool qmm_pad_rows_enabled(const std::string& device_name) {
   return device_name.find("G16S") != std::string::npos;
 }
 
+// Dense bf16 matmul small-M row padding (MLX_OMARCHY_MATMUL_PAD_ROWS):
+// every cooperative-matrix route in dispatch_matmul needs matrix_m >= 32,
+// so a 2..31-row product runs the 16x16 scalar tile. Padding the lhs to
+// 32 rows, running the same dispatch and aliasing the leading rows back
+// costs one copy. G16C: omarchy-mlx#1381 measured pad-to-32 roughly
+// halving a @ b (bf16, K=2048, N=6144: M=8 ~2.9 ms and M=24 ~4.9 ms
+// against M=32 ~1.5 ms). G13C: pending receipt. 1 row keeps the GEMV
+// route; 32 and up already reach a tile. Pure.
+inline int matmul_pad_rows_for(bool enabled, size_t rows) {
+  if (!enabled || rows < 2 || rows > 31) {
+    return 0;
+  }
+  return 32;
+}
+inline bool matmul_pad_rows_enabled(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_MATMUL_PAD_ROWS")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G16C") != std::string::npos ||
+      device_name.find("G13C") != std::string::npos;
+}
+
 // Split-K bf16 decode attention, head width 128 and 256 (MLX_OMARCHY_SDPA_DECODE_SPLIT unset; the thresholds were measured at head width 128; width 256 uses the same rule, receipts/2026-10-28-sdpa-split-hd256, except on the parts with their own sdpa_split_wide_min_keys row): the smallest cache length, in keys, from which the route is the default on a part.
 // 0 means the fused kernel stays the default. The route costs 79 to 90 microseconds per call up to 512 keys (two dispatches) and 89 to 113 at 1024 keys, and it wins by more as the cache grows,
 // so a short cache keeps the fused kernel. Per part, the smallest length of the measured sweep (128 to 1024 keys, 36-call chains and 36 independent

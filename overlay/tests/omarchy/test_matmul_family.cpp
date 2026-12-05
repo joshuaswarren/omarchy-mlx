@@ -10776,6 +10776,74 @@ TEST_CASE("bf16 Q4 small-M row padding: rule, default and padded rows") {
   unsetenv(flag);
 }
 
+// Dense bf16 small-M row padding (omarchy::matmul_pad_rows_for): a
+// row-contiguous [m, K] lhs and 2..31 rows run the same dispatch at
+// 32 rows and alias the leading rows back, so the result must equal a
+// manually zero-padded product sliced to m rows, for both rhs
+// orientations (NN: a contiguous [K, N] rhs; NT: a [N, K] rhs viewed
+// transposed, where 2..8 rows keep the MatmulVecBatch kernels instead).
+// Default-on only where measured: G16C (omarchy-mlx#1381) and G13C.
+TEST_CASE("bf16 dense small-M row padding: rule, default and padded rows") {
+  CHECK_EQ(omarchy::matmul_pad_rows_for(true, 0), 0);
+  CHECK_EQ(omarchy::matmul_pad_rows_for(true, 1), 0);
+  CHECK_EQ(omarchy::matmul_pad_rows_for(true, 2), 32);
+  CHECK_EQ(omarchy::matmul_pad_rows_for(true, 8), 32);
+  CHECK_EQ(omarchy::matmul_pad_rows_for(true, 31), 32);
+  CHECK_EQ(omarchy::matmul_pad_rows_for(true, 32), 0);
+  CHECK_EQ(omarchy::matmul_pad_rows_for(true, 40), 0);
+  CHECK_EQ(omarchy::matmul_pad_rows_for(false, 12), 0);
+  constexpr auto flag = "MLX_OMARCHY_MATMUL_PAD_ROWS";
+  unsetenv(flag);
+  CHECK(omarchy::matmul_pad_rows_enabled("Apple M4 Max (G16C B1)"));
+  CHECK(omarchy::matmul_pad_rows_enabled("Apple M1 Max (G13C C0)"));
+  CHECK_FALSE(omarchy::matmul_pad_rows_enabled("Apple M4 Pro (G16S B1)"));
+  CHECK_FALSE(omarchy::matmul_pad_rows_enabled("NVIDIA GeForce RTX 4090"));
+  setenv(flag, "0", 1);
+  CHECK_FALSE(omarchy::matmul_pad_rows_enabled("Apple M4 Max (G16C B1)"));
+  setenv(flag, "1", 1);
+  CHECK(omarchy::matmul_pad_rows_enabled("Apple M4 Pro (G16S B1)"));
+
+  if (compute_available()) {
+    Stream stream = gpu_stream();
+    constexpr int K = 1024;
+    constexpr int N = 512;
+    array w_nn = astype(
+        random::normal(Shape{K, N}, float32, std::nullopt, stream),
+        bfloat16, stream);
+    array w_nt = astype(
+        random::normal(Shape{N, K}, float32, std::nullopt, stream),
+        bfloat16, stream);
+    eval({w_nn, w_nt});
+    array w_nt_view = transpose(w_nt, {1, 0}, stream);
+    for (bool nt : {false, true}) {
+      // A transposed rhs keeps MatmulVecBatch4/8 for 2..8 rows, so the
+      // pad window only sees 9..31 in that orientation.
+      for (int rows : nt ? std::vector{9, 24, 31} : std::vector{2, 9, 24, 31}) {
+        CAPTURE(nt);
+        CAPTURE(rows);
+        const array& w = nt ? w_nt_view : w_nn;
+        array x = astype(
+            random::normal(Shape{rows, K}, float32, std::nullopt, stream),
+            bfloat16, stream);
+        array x_padded = concatenate(
+            {x, zeros(Shape{32 - rows, K}, bfloat16, stream)}, 0, stream);
+        eval({x, x_padded});
+        setenv(flag, "1", 1);
+        array y = matmul(x, w, stream);
+        eval({y});
+        setenv(flag, "0", 1);
+        array y_ref = slice(
+            matmul(x_padded, w, stream), {0, 0}, {rows, N}, stream);
+        eval({y_ref});
+        synchronize(stream);
+        CHECK_EQ(y.shape(), Shape{rows, N});
+        CHECK(array_equal(y, y_ref, false, stream).item<bool>());
+      }
+    }
+  }
+  unsetenv(flag);
+}
+
 // The Intel-shaped bf16 coopmat QMM prefill (QmmPrefillIntelBF16) is
 // default-on only for the Intel Arc parts it was measured on: Apple
 // and NVIDIA names keep the shipped default, so their dispatch paths
