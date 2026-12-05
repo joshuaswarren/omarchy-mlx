@@ -2,6 +2,7 @@
 
 import importlib
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -437,20 +438,183 @@ class DSparkRingTests(unittest.TestCase):
                 prefill_step_size=4,
             )
         ]
-        ours = [
-            t
-            for t, _lp, _fd in draft_b.pipeline_spec_step(
-                prompt,
-                model_b,
-                draft_b,
+        # Bit-exactness is the fixed-draft contract: the adaptive path (default
+        # on) shrinks the verify batch on rejections, and a different batch
+        # shape can flip a near-tie argmax — the same documented caveat the
+        # stock verify pass carries.
+        old = os.environ.get("MLX_OMARCHY_SPEC_ADAPT")
+        os.environ["MLX_OMARCHY_SPEC_ADAPT"] = "0"
+        try:
+            ours = [
+                t
+                for t, _lp, _fd in draft_b.pipeline_spec_step(
+                    prompt,
+                    model_b,
+                    draft_b,
+                    generation_stream,
+                    num_draft_tokens=draft_b.num_draft_tokens,
+                    max_tokens=8,
+                    sampler=greedy_sampler,
+                    prefill_step_size=4,
+                )
+            ]
+        finally:
+            if old is None:
+                os.environ.pop("MLX_OMARCHY_SPEC_ADAPT", None)
+            else:
+                os.environ["MLX_OMARCHY_SPEC_ADAPT"] = old
+        self.assertEqual([int(t) for t in stock], [int(t) for t in ours])
+
+    def test_capture_pack_dtype_defaults_f32(self):
+        with tempfile.TemporaryDirectory() as td:
+            model, _ = self._model_with_draft(td)
+            model(mx.array([[3, 4, 5]]), cache=model.make_cache())
+            mx.eval(model.model._mtp_capture)
+            self.assertEqual(model.model._mtp_capture[0].dtype, mx.float32)
+
+    def test_capture_pack_wire_bf16_flag(self):
+        # omarchy-cluster sets mx.distributed._omarchy_wire_bf16 after hello
+        # negotiation: the packed tap all_sum must ride the wire in bf16 while
+        # _sync restores f32 at the consume site.
+        ids = mx.array([[3, 4, 5]])
+        with tempfile.TemporaryDirectory() as td:
+            model, draft = self._model_with_draft(td)
+            model(ids, cache=model.make_cache())
+            mx.eval(model.model._mtp_capture)
+            f32_pack = model.model._mtp_capture.pop()
+            had = hasattr(mx.distributed, "_omarchy_wire_bf16")
+            old = getattr(mx.distributed, "_omarchy_wire_bf16", False)
+            mx.distributed._omarchy_wire_bf16 = True
+            try:
+                model(ids, cache=model.make_cache())
+                mx.eval(model.model._mtp_capture)
+                pack = model.model._mtp_capture[0]
+                self.assertEqual(pack.dtype, mx.bfloat16)
+                # Same input, deterministic forward: the bf16 pack only rounds the f32 one.
+                self.assertTrue(
+                    bool(
+                        mx.allclose(
+                            pack.astype(mx.float32), f32_pack, rtol=0.03, atol=0.03
+                        )
+                    )
+                )
+                # _sync consumes the bf16 pack: taps reach observe as f32, ctx advances.
+                draft.make_cache()
+                self.assertFalse(model.model._mtp_capture)
+                model(ids, cache=model.make_cache())
+                mx.eval(model.model._mtp_capture)
+                mx.eval(draft(ids[:, -1:]))
+                self.assertEqual(draft._pos, ids.shape[1])
+            finally:
+                if had:
+                    mx.distributed._omarchy_wire_bf16 = old
+                else:
+                    del mx.distributed._omarchy_wire_bf16
+
+    def test_capture_pack_wire_bf16_env(self):
+        with tempfile.TemporaryDirectory() as td:
+            model, _ = self._model_with_draft(td)
+            old = os.environ.get("MLX_OMARCHY_MTP_TAP_BF16")
+            os.environ["MLX_OMARCHY_MTP_TAP_BF16"] = "1"
+            try:
+                model(mx.array([[3, 4, 5]]), cache=model.make_cache())
+                mx.eval(model.model._mtp_capture)
+            finally:
+                if old is None:
+                    os.environ.pop("MLX_OMARCHY_MTP_TAP_BF16", None)
+                else:
+                    os.environ["MLX_OMARCHY_MTP_TAP_BF16"] = old
+            self.assertEqual(model.model._mtp_capture[0].dtype, mx.bfloat16)
+
+    def _spec_step_verify_rows(self, model, draft, max_tokens, bad_id):
+        """Run pipeline_spec_step with a draft that always proposes bad_id;
+        return (verify row counts, emitted tokens, from_draft flags). The row
+        counts cover every target forward after the first yield — i.e. each
+        decode verify pass."""
+        from mlx_lm.generate import generation_stream
+        from mlx_lm.sample_utils import greedy_sampler
+
+        draft.head.draft = lambda *a: [bad_id] * draft.args.block_size
+        rows = []
+        orig_call = type(model).__call__
+
+        def spy(m, inputs, cache=None, input_embeddings=None):
+            rows.append(inputs.shape[-1])
+            return orig_call(m, inputs, cache=cache, input_embeddings=input_embeddings)
+
+        type(model).__call__ = spy
+        emitted, from_draft = [], []
+        try:
+            gen = draft.pipeline_spec_step(
+                mx.array([3, 4, 5, 6, 7]),
+                model,
+                draft,
                 generation_stream,
-                num_draft_tokens=draft_b.num_draft_tokens,
-                max_tokens=8,
+                num_draft_tokens=draft.num_draft_tokens,
+                max_tokens=max_tokens,
                 sampler=greedy_sampler,
                 prefill_step_size=4,
             )
-        ]
-        self.assertEqual([int(t) for t in stock], [int(t) for t in ours])
+            it = iter(gen)
+            tok, _lp, fd = next(it)
+            emitted.append(int(tok))
+            from_draft.append(bool(fd))
+            # Round 1's verify was consumed by the first yield; drop it and the
+            # prefill rows so only decode verify passes remain.
+            rows.clear()
+            for tok, _lp, fd in it:
+                emitted.append(int(tok))
+                from_draft.append(bool(fd))
+        finally:
+            type(model).__call__ = orig_call
+        return rows, emitted, from_draft
+
+    def _all_reject_bad_id(self, max_tokens):
+        """A proposal id that every verify round rejects, proven in-run by the
+        from_draft flags (an accepted proposal would be emitted from_draft)."""
+        for bad_id in range(DSPARK_CFG["vocab_size"] - 1, -1, -1):
+            with tempfile.TemporaryDirectory() as td:
+                model, draft = self._model_with_draft(td)
+                _, emitted, from_draft = self._spec_step_verify_rows(
+                    model, draft, max_tokens, bad_id
+                )
+            if not any(from_draft):
+                self.assertNotIn(bad_id, emitted)
+                return bad_id
+        self.fail("no token id is a guaranteed rejection")
+
+    def test_spec_adapt_shrinks_verify_rows_on_rejection(self):
+        max_tokens = 16
+        bad_id = self._all_reject_bad_id(max_tokens)
+        with tempfile.TemporaryDirectory() as tdb:
+            model_b, draft_b = self._model_with_draft(tdb)
+            adapt_rows, adapt_emitted, adapt_fd = self._spec_step_verify_rows(
+                model_b, draft_b, max_tokens, bad_id
+            )
+        self.assertFalse(any(adapt_fd))  # same bad_id, same rejection schedule
+        # All-reject rounds decay the accept EMA 0.8x per round and
+        # num_draft = ceil(block_size * ema): verify rows shrink
+        # [5,4,4,3,3,3,2,2,...] instead of a flat block_size + 1.
+        self.assertEqual(adapt_rows[:7], [5, 4, 4, 3, 3, 3, 2])
+        with tempfile.TemporaryDirectory() as tdc:
+            model_c, draft_c = self._model_with_draft(tdc)
+            old = os.environ.get("MLX_OMARCHY_SPEC_ADAPT")
+            os.environ["MLX_OMARCHY_SPEC_ADAPT"] = "0"
+            try:
+                fixed_rows, fixed_emitted, _ = self._spec_step_verify_rows(
+                    model_c, draft_c, max_tokens, bad_id
+                )
+            finally:
+                if old is None:
+                    os.environ.pop("MLX_OMARCHY_SPEC_ADAPT", None)
+                else:
+                    os.environ["MLX_OMARCHY_SPEC_ADAPT"] = old
+        # Disabled: every round verifies the full block until the token budget
+        # clamps it — row counts never shrink on their own.
+        self.assertEqual(fixed_rows[:8], [5] * 8)
+        # Both runs still emit max_tokens target-verified ids.
+        self.assertEqual(len(adapt_emitted), max_tokens)
+        self.assertEqual(len(fixed_emitted), max_tokens)
 
 
 if __name__ == "__main__":
