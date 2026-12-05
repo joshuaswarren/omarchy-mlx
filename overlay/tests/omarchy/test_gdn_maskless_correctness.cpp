@@ -597,7 +597,6 @@ TEST_CASE("GDN coopmat split pair is bit-identical to the batch kernel") {
       want[1].eval();
       const int64_t want_kernel =
           omarchy::trace::counters().last_dispatched_kernel.load();
-      CHECK_EQ(want_kernel, batch_kernel);
       const std::vector<float> want_y = materialize_f32(want[0], stream);
       const std::vector<float> want_state = materialize_f32(want[1], stream);
 
@@ -609,7 +608,17 @@ TEST_CASE("GDN coopmat split pair is bit-identical to the batch kernel") {
       const int64_t got_kernel =
           omarchy::trace::counters().last_dispatched_kernel.load();
       unsetenv("MLX_OMARCHY_GDN_SPLIT");
-      CHECK_EQ(got_kernel, walk_kernel);
+      std::cout << "[gdn_split] T=" << T << " rep=" << rep
+                << " batch=" << want_kernel << " split=" << got_kernel
+                << "\n";
+      // The pair replaces only the batch route: boards whose caps pick
+      // the base coopmat, the fallback, or the Coopmat16Nax build keep
+      // that kernel under either env value (outputs stay byte-equal).
+      if (want_kernel == batch_kernel) {
+        CHECK_EQ(got_kernel, walk_kernel);
+      } else {
+        CHECK_EQ(got_kernel, want_kernel);
+      }
       const std::vector<float> got_y = materialize_f32(got[0], stream);
       const std::vector<float> got_state = materialize_f32(got[1], stream);
 

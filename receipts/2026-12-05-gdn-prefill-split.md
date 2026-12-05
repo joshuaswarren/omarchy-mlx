@@ -36,7 +36,10 @@ nonzero. `=0` restores the single-dispatch route.
   `libmlx.so`): `verified: match`, `dist_version ==
   0.32.4.dev202612051727+db0859f75 == mx.__version__`,
   `version_match: true`, all RECORD entries match.
-- Model: `mlx-community/Qwen3.5-2B-4bit` (HF snapshot, 4-bit group-64 affine)
+- Model: `mlx-community/Qwen3.5-2B-4bit` (HF snapshot
+  `674aaa7240b91e8012fcad5d791b7dfe5ba90207`, 4-bit group-64 affine),
+  `model.safetensors` sha256
+  `713fe7e5d3c3965f7106b0d0ee17615f7869c23c8d327996df8c1196fbcf07d5`,
   via `mlx_lm` `0.1.dev986+gb568d00c1`.
 
 ## Correctness
@@ -56,6 +59,23 @@ Suite result on hardware: `omarchy_gdn_maskless_correctness_tests`
 9/9 cases, 1658/1658 assertions - every pre-existing fp64-tolerance case now
 runs through the split pair (it is the default route).
 
+Exact commands:
+
+    source ~/venvs/w7t-bench/bin/activate && python3 ~/scratch/w7t-split-verify.py
+    ./tests/omarchy/omarchy_gdn_maskless_correctness_tests   # in the lane build dir
+    python3 ~/scratch/prefill_ab.py   # matched ABBA model prefill
+
+Backend dispatch trace (`omarchy::trace::counters().last_dispatched_kernel`,
+asserted per shape in the doctest and printed to its stdout):
+
+    [gdn_split] T=96  rep=1 batch=459 split=463   (x all 6 shape/rep combos)
+
+kernel 459 = `GatedDeltaPrefillCoopmatBatchBF16` under `MLX_OMARCHY_GDN_SPLIT=0`;
+kernel 463 = `GatedDeltaPrefillCoopmatSplitWalkBF16` under the default. The
+prep dispatch (kernel 462) precedes it; `omarchy_gdn_decode_batch_tests`
+logs `B=1 T=128 maskless 2 dispatches` (the pair) against `masked 1` (its
+unchanged route).
+
 ## Performance
 
 Isolated op (`mx.fast.gated_delta_update`, T=360, Hv=16, median of 30):
@@ -69,3 +89,12 @@ The gain exceeds the raw serial-loop savings because the Prep dispatch also
 removes the per-workgroup redundancy the batch kernel paid (each of the four
 Dv-slice workgroups recomputed the full chunk tile algebra) and overlaps
 tile work across heads and chunks.
+
+## Procedure notes
+
+- Timing procedure: ABBA reps (SPLIT=0,1,0,1,0,1) in one process, two
+  warmup iterations per rep, five timed iterations, medians of medians.
+  No sustained thermal load; the box was otherwise quiescent.
+- Device reopen: `vulkaninfo --summary` re-run after the test suite -
+  device `Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)`, apiVersion
+  1.4.363, `DRIVER_ID_INTEL_OPEN_SOURCE_MESA`, healthy.
