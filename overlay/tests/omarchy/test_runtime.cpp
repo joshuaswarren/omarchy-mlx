@@ -963,8 +963,13 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
     if (row.prefill_budget > 0) {
       CHECK(row.prefill_budget <= row.budget);
     }
+    // Either direction is legal: MoE decode wants WIDER submissions where
+    // its per-expert work-groups are tiny (G16S 60000 > 15000) but a
+    // NARROWER cap where the decode step is work-group-dense enough that
+    // one more mid-eval submit keeps the GPU fed through host recording
+    // (G13C 60000 < 80000, receipts/2026-12-05-g13c-moe-decode-budget-60000).
     if (row.moe_decode_budget > 0) {
-      CHECK(row.moe_decode_budget >= row.budget);
+      CHECK(row.moe_decode_budget >= 5000);
     }
   }
 }
@@ -1027,6 +1032,11 @@ TEST_CASE("work budget resolves per device name, not per process") {
   // gather-QMM) at 15000. Sibling boards without moe_decode_budget are unchanged.
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", false, false) == 15000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", false, true) == 60000);
+  // G13C narrows MoE-gather decode batches to 60000 while dense decode
+  // stays at 80000 and prefill batches keep the 15000 cap.
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, false) == 80000);
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true) == 60000);
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true, true) == 15000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, false) == 15000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, true) == 15000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false, true) == 35000);
