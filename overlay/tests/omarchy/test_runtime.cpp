@@ -953,7 +953,7 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // its ceiling here also repairs the stale bound the row introduced.
   for (const auto& row : omarchy::kBatchWorkCalibration) {
     if (row.budget > 0) {
-      CHECK(row.budget <= (row.board == "G13C"   ? 80000
+      CHECK(row.budget <= ((row.board == "G13C" || row.board == "G13D") ? 80000
                            : row.board == "G14C" ? 200000
                            : row.board == "G16G" ? 60000
                            : row.board == "G17C" ? 100000
@@ -987,6 +987,7 @@ TEST_CASE("per-submission timestamps are gated per board") {
   // Every other board keeps the queue's timestamp support, including
   // the boards whose per-submission timestamps are calibrated elsewhere.
   CHECK(omarchy::submission_timestamps_supported("Apple M1 Max (G13C)") == true);
+  CHECK(omarchy::submission_timestamps_supported("Apple M1 Ultra (G13D C0)") == true);
   CHECK(omarchy::submission_timestamps_supported("Apple M2 Max (G14C B1)") == true);
   CHECK(omarchy::submission_timestamps_supported("Apple M5 Max (G17C B1)") == true);
   CHECK(omarchy::submission_timestamps_supported("Apple A18 Pro (G17P B1)") == true);
@@ -1005,6 +1006,7 @@ TEST_CASE("work budget resolves per device name, not per process") {
   // budgets however many devices ran before them: the first caller must
   // not pin the value for the process (issue 207).
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)") == 80000);
+  CHECK(omarchy::batch_work_budget("Apple M1 Ultra (G13D C0)") == 80000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)") == 35000);
   CHECK(omarchy::batch_work_budget("Apple M6 (G18G B1)") == UINT64_MAX);
   CHECK(omarchy::batch_work_budget("Apple M3 Pro (G15S B1)") == 15000);
@@ -1017,6 +1019,7 @@ TEST_CASE("work budget resolves per device name, not per process") {
 
   // A repeat call for the same name resolves to the same value.
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)") == 80000);
+  CHECK(omarchy::batch_work_budget("Apple M1 Ultra (G13D C0)") == 80000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)") == 35000);
 
   // G13G applies its tighter 20000 prefill cap once a batch records a prefill

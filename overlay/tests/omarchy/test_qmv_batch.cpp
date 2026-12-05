@@ -310,6 +310,7 @@ TEST_CASE("the short-pass GEMV engages only when MLX_OMARCHY_QMV_SMALL_T covers 
   CHECK(ran(traced_kernels([&] { short_pass(x4, q, "4", s); }), batch4));
   const auto& dev_caps = omarchy::device(s.device.index).capabilities();
   const bool wide_cap = dev_caps.device_name.find("G13C") != std::string::npos ||
+      dev_caps.device_name.find("G13D") != std::string::npos ||
       dev_caps.device_name.find("G16S") != std::string::npos;
   const bool wg256_ok =
       dev_caps.max_compute_work_group_invocations >= 256u &&

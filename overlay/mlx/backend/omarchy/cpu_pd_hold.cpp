@@ -133,7 +133,8 @@ bool cpu_pd_hold_enabled_for(const char* env, const std::string& device_name) {
     return !(env[0] == '0' && env[1] == '\0');
   }
   return device_name.find("G13") != std::string::npos &&
-      device_name.find("G13C") == std::string::npos;
+      device_name.find("G13C") == std::string::npos &&
+      device_name.find("G13D") == std::string::npos;
 }
 
 void cpu_pd_hold_note_submit(Device& device, uint64_t completion_value) {
