@@ -2160,6 +2160,12 @@ enum class ComputeKernel : uint16_t {
   // (0-ULP: same score bits, same SG32 selection order). Appended before
   // Count.
   InklingMoeRouterFusedVec4Sg32F32,
+  // Inkling-2 prefill attention with in-kernel relative-position bias,
+  // per-row sinks, sliding window and first visible key on the 8x8x8 bf16
+  // cooperative matrix (shaders/inkling_rel_attention_prefill_coopmat8.comp,
+  // four 32-lane subgroups, 8 query rows x 32 keys, 16 KiB shmem). Appended
+  // before Count.
+  InklingRelAttentionPrefillCoopmat8BF16,
   Count,
 };
 
