@@ -26,14 +26,17 @@ layout(set = 0, binding = 1, std430) writeonly buffer Output {
 layout(set = 0, binding = 2, std430) readonly buffer Sinks {
   uint16_t values[];
 } sinks_data;
+layout(set = 0, binding = 3, std430) readonly buffer Gate {
+  uint16_t values[];
+} gate_data;
 
 layout(push_constant) uniform Params {
   uint count;
   uint operation;
   uint lhs_size;
-  uint rhs_size;
+  uint rhs_size;       // gate bf16 element offset when flags & 4u
   uint reduce_size;
-  uint output_size;
+  uint output_size;    // gate head stride when flags & 4u
   uint lhs_offset;
   uint rhs_offset;
   uint output_offset;  // output bf16 element offset
@@ -42,7 +45,7 @@ layout(push_constant) uniform Params {
   uint matrix_m;       // heads
   uint matrix_n;       // kv_heads
   uint matrix_k;       // k_len
-  uint flags;          // bit 1: has_sinks
+  uint flags;          // bit 1: has_sinks, bit 2: outgate, bit 3: gatedmul_tail
   float alpha;
   float beta;
   uint dims;           // sinks head stride
@@ -71,6 +74,17 @@ uint16_t bf16_store(float value) {
     return uint16_t((bits >> 16) | 0x40u);
   }
   return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+uint16_t apply_outgate(float val, uint gate_idx) {
+  uint16_t raw_out = bf16_store(val);
+  float g = bf16_load(gate_data.values[gate_idx]);
+  if ((params.flags & 8u) != 0u) {
+    // fast::InklingGatedMul parity: f32 sigmoid, one product round.
+    return bf16_store(bf16_load(raw_out) * (1.0 / (1.0 + exp(-g))));
+  }
+  uint16_t raw_sig = bf16_store(1.0 / (1.0 + exp(-g)));
+  return bf16_store(bf16_load(raw_out) * bf16_load(raw_sig));
 }
 
 void main() {
@@ -160,8 +174,16 @@ void main() {
   }
   float inv_den = denominator > 0.0 ? (1.0 / denominator) : 0.0;
   uint out_base = params.output_offset + head * out_head + q_row * out_q_stride + t * 4u;
-  output_data.values[out_base + 0u] = bf16_store(total[0] * inv_den);
-  output_data.values[out_base + 1u] = bf16_store(total[1] * inv_den);
-  output_data.values[out_base + 2u] = bf16_store(total[2] * inv_den);
-  output_data.values[out_base + 3u] = bf16_store(total[3] * inv_den);
+  if ((params.flags & 4u) != 0u) {
+    uint gate_base = params.rhs_size + head * params.output_size + t * 4u;
+    output_data.values[out_base + 0u] = apply_outgate(total[0] * inv_den, gate_base + 0u);
+    output_data.values[out_base + 1u] = apply_outgate(total[1] * inv_den, gate_base + 1u);
+    output_data.values[out_base + 2u] = apply_outgate(total[2] * inv_den, gate_base + 2u);
+    output_data.values[out_base + 3u] = apply_outgate(total[3] * inv_den, gate_base + 3u);
+  } else {
+    output_data.values[out_base + 0u] = bf16_store(total[0] * inv_den);
+    output_data.values[out_base + 1u] = bf16_store(total[1] * inv_den);
+    output_data.values[out_base + 2u] = bf16_store(total[2] * inv_den);
+    output_data.values[out_base + 3u] = bf16_store(total[3] * inv_den);
+  }
 }
