@@ -6978,6 +6978,7 @@ bool qmm_residual_norm_enabled(
   // -1.3% exclusion that predated UpfrontFast.
   if (norm_cols == 2560) {
     return caps.device_name.find("G13C") != std::string::npos ||
+        caps.device_name.find("G13D") != std::string::npos ||
         caps.device_name.find("G13G") != std::string::npos ||
         caps.device_name.find("G14C") != std::string::npos ||
         caps.device_name.find("G16S") != std::string::npos ||

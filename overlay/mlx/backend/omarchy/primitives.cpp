@@ -5379,6 +5379,8 @@ void dispatch_gather_qmm(
     int fp4_lanes_mode = (fp_caps.device_name.find("G17C") !=
                                 std::string::npos ||
                             fp_caps.device_name.find("G13C") !=
+                                std::string::npos ||
+                            fp_caps.device_name.find("G13D") !=
                                 std::string::npos)
         ? 8
         : 32;
@@ -6453,7 +6455,8 @@ static omarchy::ComputeKernel select_qmv_batch8_wide_kernel(
 static bool g13_legacy_part(omarchy::CommandEncoder& encoder) {
   const std::string& name = encoder.device().capabilities().device_name;
   return name.find("G13") != std::string::npos &&
-      name.find("G13C") == std::string::npos;
+      name.find("G13C") == std::string::npos &&
+      name.find("G13D") == std::string::npos;
 }
 
 
@@ -22132,7 +22135,7 @@ void GreedyQuantizedArgmax::eval_gpu(
             (lm_r2s16_env != nullptr && lm_r2s16_env[0] != '\0')
                 ? (std::strcmp(lm_r2s16_env, "0") != 0)
                 : !lm_r2s32_forced &&
-                      caps.device_name.find("G13C") != std::string::npos;
+                      (caps.device_name.find("G13C") != std::string::npos || caps.device_name.find("G13D") != std::string::npos);
         if (lm_r2s16_want && n >= 65536u && (params.rhs_offset % 2u == 0u) &&
             (params.matrix_k % 512u == 0u) && (n % 8u == 0u) &&
             x.size() == static_cast<size_t>(params.matrix_k) &&
@@ -24512,6 +24515,10 @@ void ScaledDotProductAttention::eval_gpu(
                              return encoder.device()
                                             .capabilities()
                                             .device_name.find("G13C") !=
+                                        std::string::npos ||
+                                    encoder.device()
+                                            .capabilities()
+                                            .device_name.find("G13D") !=
                                         std::string::npos
                                  ? omarchy::ComputeKernel::
                                        SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8

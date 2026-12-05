@@ -50,10 +50,14 @@ struct DirectMatmulRow {
 // receipts/2026-12-04-m4-pro-g16s-direct-bf16-nn (bf16 NN K_UNROLL=6,
 // SWIZZLE_ROWS=8). A bf16 a @ b.T takes the direct route only through a
 // row here.
-inline constexpr std::array<DirectMatmulRow, 24> kDirectMatmulRows{{
+inline constexpr std::array<DirectMatmulRow, 29> kDirectMatmulRows{{
     {"G13C", float16, false, true, 512u, 4096u,
      {ComputeKernel::MatmulDirectF16NtK4S8, 64u}},
+    {"G13D", float16, false, true, 512u, 4096u,
+     {ComputeKernel::MatmulDirectF16NtK4S8, 64u}},
     {"G13C", float16, true, false, 4096u, 4096u,
+     {ComputeKernel::MatmulDirectF16TnWS8, 128u}},
+    {"G13D", float16, true, false, 4096u, 4096u,
      {ComputeKernel::MatmulDirectF16TnWS8, 128u}},
     {"G13G", float16, false, true, 512u, 4096u,
      {ComputeKernel::MatmulDirectF16NtK4S8, 64u}},
@@ -61,14 +65,20 @@ inline constexpr std::array<DirectMatmulRow, 24> kDirectMatmulRows{{
      {ComputeKernel::MatmulDirectF16TnWS8, 128u}},
     {"G13C", bfloat16, true, false, 4096u, 4096u,
      {ComputeKernel::MatmulDirectBF16TnWS8, 128u}},
+    {"G13D", bfloat16, true, false, 4096u, 4096u,
+     {ComputeKernel::MatmulDirectBF16TnWS8, 128u}},
     {"G13G", bfloat16, true, false, 512u, 4096u,
      {ComputeKernel::MatmulDirectBF16TnWS8, 128u}},
     {"G13C", float32, false, true, 4096u, 4096u,
+     {ComputeKernel::MatmulDirectF32NtK4S8, 64u}},
+    {"G13D", float32, false, true, 4096u, 4096u,
      {ComputeKernel::MatmulDirectF32NtK4S8, 64u}},
     {"G13G", float32, false, true, 512u, 4096u,
      {ComputeKernel::MatmulDirectF32NtK4S8, 64u}},
     // Candidate C2 (MatmulGap H15, H16): per-chip rows.
     {"G13C", bfloat16, false, true, 512u, 4096u,
+     {ComputeKernel::MatmulDirectBF16NtK4S8, 64u}},
+    {"G13D", bfloat16, false, true, 512u, 4096u,
      {ComputeKernel::MatmulDirectBF16NtK4S8, 64u}},
     {"G13G", bfloat16, false, true, 4096u, 4096u,
      {ComputeKernel::MatmulDirectBF16Nt, 64u}},

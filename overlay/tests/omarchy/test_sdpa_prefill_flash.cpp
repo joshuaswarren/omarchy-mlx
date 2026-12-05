@@ -838,6 +838,7 @@ TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal ro
   // G13C and G16S (any k_len there). MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL=1
   // forces them on any 8x8 part.
   const bool cf_tail = cf_caps.device_name.find("G13C") != std::string::npos ||
+      cf_caps.device_name.find("G13D") != std::string::npos ||
       cf_caps.device_name.find("G16S") != std::string::npos;
   struct Case {
     int heads;

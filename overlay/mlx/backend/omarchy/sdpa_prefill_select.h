@@ -69,6 +69,7 @@ inline bool sdpa_causal_flash_tail_default(
     return true;
   }
   return (std::strstr(device_name, "G13C") != nullptr ||
+          std::strstr(device_name, "G13D") != nullptr ||
           std::strstr(device_name, "G14C") != nullptr) &&
       k_len <= 1024u;
 }
