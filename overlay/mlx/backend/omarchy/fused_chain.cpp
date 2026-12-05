@@ -948,6 +948,36 @@ struct GdnInProjBaFold {
   State state{State::pending};
 };
 
+// Fused MoE GatherQMM(gate) + GatherQMM(up) + SwiGLU:
+//   gate = GatherQMM(x, gate_w, gate_s, gate_b, lhs, rhs, bits=4, gs=64, T)
+//   up   = GatherQMM(x, up_w,   up_s,   up_b,   lhs, rhs, bits=4, gs=64, T)
+//   out  = silu(gate) * up
+// Fires at the outer Multiply node (out), skipping gate, up, Sigmoid, inner
+// Multiply (and private const-zero lhs Arange nodes when lhs == 0).
+struct GatherQmmSwigluFold {
+  struct ReplayStep {
+    array node;
+    std::shared_ptr<Primitive> prim;
+    std::vector<array> inputs;
+  };
+  array out;
+  array x;
+  array gate_w;
+  array gate_s;
+  array gate_b;
+  array up_w;
+  array up_s;
+  array up_b;
+  std::optional<array> lhs;
+  array rhs;
+  uint32_t index_count{0};
+  uint32_t n_dim{0};
+  uint32_t k_dim{0};
+  bool lhs_const_zero{false};
+  std::vector<ReplayStep> replay;
+  enum class State : uint8_t { pending, done, failed } state{State::pending};
+};
+
 struct EagerFusionState {
   std::unordered_map<std::uintptr_t, EagerRole> roles;
   std::unordered_map<std::uintptr_t, FusedChain> chains;
@@ -987,6 +1017,9 @@ struct EagerFusionState {
   TapeIndex<size_t> gdn_ba_skip_roles;
   TapeIndex<size_t> gdn_ba_roles;
   std::vector<GdnInProjBaFold> gdn_ba_folds;
+  TapeIndex<size_t> gather_swiglu_skip_roles;
+  TapeIndex<size_t> gather_swiglu_roles;
+  std::vector<GatherQmmSwigluFold> gather_swiglu_folds;
 
   void prepare(std::size_t tape_size) {
     gemv_roles.prepare(tape_size);
@@ -1004,6 +1037,8 @@ struct EagerFusionState {
     prologue_norm_skip_roles.prepare(tape_size);
     gdn_ba_skip_roles.prepare(tape_size);
     gdn_ba_roles.prepare(tape_size);
+    gather_swiglu_skip_roles.prepare(tape_size);
+    gather_swiglu_roles.prepare(tape_size);
     norm_norm_roles.prepare(tape_size);
   }
 
@@ -1022,6 +1057,7 @@ struct EagerFusionState {
     rope_norms.clear();
     prologue_folds.clear();
     gdn_ba_folds.clear();
+    gather_swiglu_folds.clear();
     sdpa_transpose_folds.clear();
     sdpa_transpose_plans.clear();
     sdpa_transpose_skip_roles.clear();
@@ -1580,6 +1616,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_NORM_PAIR128"));
   mix_env(omarchy::env_str("MLX_OMARCHY_PROLOGUE_FOLD"));
   mix_env(std::getenv("MLX_OMARCHY_PROLOGUE_NORM"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_SWIGLU"));
 }
 
 constexpr uint32_t kExternalSlotBit = 0x80000000u;
@@ -1927,6 +1964,24 @@ struct GdnInProjBaTmpl {
   uint32_t hv{0};
 };
 
+struct GatherQmmSwigluTmpl {
+  uint32_t out_idx{0};
+  NodeRef x;
+  NodeRef gate_w;
+  NodeRef gate_s;
+  NodeRef gate_b;
+  NodeRef up_w;
+  NodeRef up_s;
+  NodeRef up_b;
+  std::optional<NodeRef> lhs;
+  NodeRef rhs;
+  uint32_t index_count{0};
+  uint32_t n_dim{0};
+  uint32_t k_dim{0};
+  bool lhs_const_zero{false};
+  std::vector<uint32_t> replay_indices;
+};
+
 struct FoldPlanTemplate {
   std::vector<RoleTmpl> roles;
   std::vector<GemvGroupTmpl> gemv_groups;
@@ -1941,6 +1996,7 @@ struct FoldPlanTemplate {
   std::vector<RopeNormTmpl> rope_norms;
   std::vector<PrologueFoldTmpl> prologue_folds;
   std::vector<GdnInProjBaTmpl> gdn_ba_folds;
+  std::vector<GatherQmmSwigluTmpl> gather_swiglu_folds;
 };
 
 struct FoldPlanCacheEntry {
@@ -2568,6 +2624,72 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
     }
   }
 
+  // 13. GatherQMM SwiGLU folds.
+  tmpl.gather_swiglu_folds.reserve(state.gather_swiglu_folds.size());
+  for (const auto& f : state.gather_swiglu_folds) {
+    auto out_idx = find_tape_pos(f.out.id(), id_map);
+    if (!out_idx || f.replay.empty()) {
+      return std::nullopt;
+    }
+    std::vector<uint32_t> replay_indices;
+    replay_indices.reserve(f.replay.size());
+    std::vector<uint32_t> gqmm_indices;
+    for (const auto& step : f.replay) {
+      auto s_idx = find_tape_pos(step.node.id(), id_map);
+      if (!s_idx) {
+        return std::nullopt;
+      }
+      replay_indices.push_back(*s_idx);
+      if (is_op(&tape[*s_idx], typeid(GatherQMM))) {
+        gqmm_indices.push_back(*s_idx);
+      }
+    }
+    if (gqmm_indices.size() != 2) {
+      return std::nullopt;
+    }
+    // Determine which GatherQMM is gate vs up by matching weights.
+    uint32_t gate_idx = gqmm_indices[0];
+    uint32_t up_idx = gqmm_indices[1];
+    if (tape[gate_idx].inputs()[1].id() != f.gate_w.id()) {
+      std::swap(gate_idx, up_idx);
+    }
+    auto x_ref = find_node_ref(f.x, gate_idx, tape, id_map);
+    auto gw_ref = find_node_ref(f.gate_w, gate_idx, tape, id_map);
+    auto gs_ref = find_node_ref(f.gate_s, gate_idx, tape, id_map);
+    auto gb_ref = find_node_ref(f.gate_b, gate_idx, tape, id_map);
+    auto uw_ref = find_node_ref(f.up_w, up_idx, tape, id_map);
+    auto us_ref = find_node_ref(f.up_s, up_idx, tape, id_map);
+    auto ub_ref = find_node_ref(f.up_b, up_idx, tape, id_map);
+    auto rhs_ref = find_node_ref(f.rhs, gate_idx, tape, id_map);
+    if (!x_ref || !gw_ref || !gs_ref || !gb_ref || !uw_ref || !us_ref ||
+        !ub_ref || !rhs_ref) {
+      return std::nullopt;
+    }
+    std::optional<NodeRef> lhs_ref;
+    if (f.lhs) {
+      lhs_ref = find_node_ref(*f.lhs, gate_idx, tape, id_map);
+      if (!lhs_ref) {
+        return std::nullopt;
+      }
+    }
+    tmpl.gather_swiglu_folds.push_back(GatherQmmSwigluTmpl{
+        *out_idx,
+        *x_ref,
+        *gw_ref,
+        *gs_ref,
+        *gb_ref,
+        *uw_ref,
+        *us_ref,
+        *ub_ref,
+        std::move(lhs_ref),
+        *rhs_ref,
+        f.index_count,
+        f.n_dim,
+        f.k_dim,
+        f.lhs_const_zero,
+        std::move(replay_indices)});
+  }
+
   return tmpl;
 }
 
@@ -3025,6 +3147,43 @@ bool instantiate_fold_plan(
         b_node.primitive_ptr(),
         b_node.inputs(),
         GdnInProjBaFold::State::pending});
+  }
+
+  // 13. GatherQMM SwiGLU folds.
+  state.gather_swiglu_folds.reserve(tmpl.gather_swiglu_folds.size());
+  for (size_t fi = 0; fi < tmpl.gather_swiglu_folds.size(); ++fi) {
+    const auto& gt = tmpl.gather_swiglu_folds[fi];
+    const array& out_node = tape[gt.out_idx];
+    std::vector<GatherQmmSwigluFold::ReplayStep> replay;
+    replay.reserve(gt.replay_indices.size());
+    for (uint32_t ri : gt.replay_indices) {
+      const array& step_node = tape[ri];
+      replay.push_back(GatherQmmSwigluFold::ReplayStep{
+          step_node, step_node.primitive_ptr(), step_node.inputs()});
+      state.gather_swiglu_skip_roles.put_if_absent(step_node.id(), fi);
+    }
+    state.gather_swiglu_roles.put_if_absent(out_node.id(), fi);
+    std::optional<array> lhs;
+    if (gt.lhs) {
+      lhs = gt.lhs->resolve(tape);
+    }
+    state.gather_swiglu_folds.push_back(GatherQmmSwigluFold{
+        out_node,
+        gt.x.resolve(tape),
+        gt.gate_w.resolve(tape),
+        gt.gate_s.resolve(tape),
+        gt.gate_b.resolve(tape),
+        gt.up_w.resolve(tape),
+        gt.up_s.resolve(tape),
+        gt.up_b.resolve(tape),
+        std::move(lhs),
+        gt.rhs.resolve(tape),
+        gt.index_count,
+        gt.n_dim,
+        gt.k_dim,
+        gt.lhs_const_zero,
+        std::move(replay),
+        GatherQmmSwigluFold::State::pending});
   }
 
   return true;
@@ -3856,6 +4015,210 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           state->gemv_roles.put_if_absent(id, gi);
         }
         break;
+      }
+    }
+    // MoE GatherQMM(gate) + GatherQMM(up) + SwiGLU fusion
+    // (GatherQmmQ4W2R2S8SwigluBF16): replaces 2 GatherQMM dispatches +
+    // SwigluBF16 + serial barrier (+ broadcast lhs copies) with 1 dispatch.
+    const char* gsw_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_SWIGLU");
+    const bool gsw_enabled =
+        (gsw_env == nullptr || gsw_env[0] == '\0' ||
+         std::strcmp(gsw_env, "0") != 0);
+    if (gsw_enabled) {
+      auto is_const_zero_lhs = [&](const array& a, const array*& out_arange) -> bool {
+        out_arange = nullptr;
+        const array* cur = &a;
+        for (int hop = 0; hop < 4; ++hop) {
+          const array* tn = lookup(*cur);
+          if (tn == nullptr) {
+            return false;
+          }
+          if (is_op(tn, typeid(Broadcast)) || is_op(tn, typeid(Reshape)) ||
+              is_op(tn, typeid(ExpandDims))) {
+            if (tn->inputs().size() != 1) {
+              return false;
+            }
+            cur = &tn->inputs()[0];
+            continue;
+          }
+          if (is_op(tn, typeid(Arange)) && tn->dtype() == uint32 &&
+              tn->size() == 1) {
+            const auto [st, sp, step] =
+                static_cast<const Arange&>(tn->primitive()).state();
+            if (st == 0.0) {
+              out_arange = tn;
+              return true;
+            }
+          }
+          return false;
+        }
+        return false;
+      };
+      for (const auto& plan : swiglu_plans) {
+        if (state->gemv_roles.find(plan.out.id()) != nullptr ||
+            state->gather_swiglu_roles.find(plan.out.id()) != nullptr ||
+            plan.out.dtype() != bfloat16) {
+          continue;
+        }
+        auto lookup_id = [&](std::uintptr_t id) -> const array* {
+          auto* it = nodes.find(id);
+          return it == nullptr ? nullptr : *it;
+        };
+        const array* gate = lookup_id(plan.gate_id);
+        const array* up = lookup_id(plan.up_id);
+        const array* sig = lookup_id(plan.sigmoid_id);
+        const array* inner = lookup_id(plan.inner_id);
+        if (gate == nullptr || up == nullptr || sig == nullptr ||
+            inner == nullptr || !is_op(gate, typeid(GatherQMM)) ||
+            !is_op(up, typeid(GatherQMM)) || claimed.count(gate->id()) ||
+            claimed.count(up->id()) || gate->dtype() != bfloat16 ||
+            up->dtype() != bfloat16 || gate->inputs().size() != 6 ||
+            up->inputs().size() != 6) {
+          continue;
+        }
+        if (!only_two_readers(plan.gate_id, plan.sigmoid_id, plan.inner_id) ||
+            !only_one_reader(plan.up_id, plan.out.id()) ||
+            !rope_norm_fold_node_private(*gate, 2) ||
+            !rope_norm_fold_node_private(*up, 1)) {
+          continue;
+        }
+        const auto [g_gs, g_bits, g_mode, g_tr, g_ls, g_rs] =
+            static_cast<const GatherQMM&>(gate->primitive()).state();
+        const auto [u_gs, u_bits, u_mode, u_tr, u_ls, u_rs] =
+            static_cast<const GatherQMM&>(up->primitive()).state();
+        if (g_mode != QuantizationMode::Affine ||
+            u_mode != QuantizationMode::Affine || g_bits != 4 || u_bits != 4 ||
+            g_gs != 64 || u_gs != 64 || !g_tr || !u_tr) {
+          continue;
+        }
+        const array& x = gate->inputs()[0];
+        if (x.id() != up->inputs()[0].id() || x.dtype() != bfloat16 ||
+            x.ndim() < 2 || x.shape(-2) != 1) {
+          continue;
+        }
+        const array& gate_w = gate->inputs()[1];
+        const array& gate_s = gate->inputs()[2];
+        const array& gate_b = gate->inputs()[3];
+        const array& lhs_g = gate->inputs()[4];
+        const array& rhs = gate->inputs()[5];
+        const array& up_w = up->inputs()[1];
+        const array& up_s = up->inputs()[2];
+        const array& up_b = up->inputs()[3];
+        const array& lhs_u = up->inputs()[4];
+        if (rhs.id() != up->inputs()[5].id() || rhs.dtype() != uint32 ||
+            lhs_g.dtype() != uint32 || lhs_u.dtype() != uint32 ||
+            gate_s.dtype() != bfloat16 || gate_b.dtype() != bfloat16 ||
+            up_s.dtype() != bfloat16 || up_b.dtype() != bfloat16 ||
+            gate->shape() != up->shape() || gate->shape() != plan.out.shape()) {
+          continue;
+        }
+        const array* arange_g = nullptr;
+        const array* arange_u = nullptr;
+        const bool const_zero_lhs =
+            is_const_zero_lhs(lhs_g, arange_g) &&
+            is_const_zero_lhs(lhs_u, arange_u);
+        if (!const_zero_lhs && lhs_g.id() != lhs_u.id()) {
+          continue;
+        }
+        const int64_t k_dim = x.shape(-1);
+        const int64_t n_dim = gate->shape(-1);
+        const int64_t index_count = rhs.size();
+        if (k_dim < 64 || (k_dim % 64) != 0 || n_dim < 8 || (n_dim % 8) != 0 ||
+            index_count < 1 ||
+            static_cast<int64_t>(gate->size()) != index_count * n_dim) {
+          continue;
+        }
+        const Device* dev = stream_device(plan.out);
+        if (dev == nullptr) {
+          continue;
+        }
+        auto& mut_dev = device(plan.out.primitive().stream().device.index);
+        const auto& caps = dev->capabilities();
+        if (!omarchy::gather_qmm_sub_default_part(caps.device_name) ||
+            !caps.storage_buffer_16bit_access || !caps.shader_int16 ||
+            (caps.subgroup_size != 32u &&
+             caps.subgroup_size_32_admitted_max_wg < 256u) ||
+            (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) == 0u ||
+            caps.max_compute_work_group_invocations < 256u ||
+            caps.max_compute_work_group_size[0] < 256u ||
+            mut_dev.compute().binding_limit() < 10u) {
+          continue;
+        }
+        // Build replay steps in tape order (optional private const-zero lhs
+        // chain first, then gate/up GatherQMM, Sigmoid, inner Multiply).
+        std::vector<GatherQmmSwigluFold::ReplayStep> replay;
+        auto maybe_skip_const_zero_chain = [&](const array& leaf_lhs) {
+          std::vector<const array*> chain;
+          const array* cur = &leaf_lhs;
+          for (int hop = 0; hop < 4; ++hop) {
+            const array* tn = lookup(*cur);
+            if (tn == nullptr || claimed.count(tn->id())) {
+              return;
+            }
+            auto* uc = uses.find(tn->id());
+            if (uc == nullptr || *uc != 1 ||
+                !rope_norm_fold_node_private(*tn, 1)) {
+              return;
+            }
+            chain.push_back(tn);
+            if (is_op(tn, typeid(Arange))) {
+              for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+                replay.push_back({**it, (*it)->primitive_ptr(), (*it)->inputs()});
+              }
+              return;
+            }
+            if (tn->inputs().size() != 1) {
+              return;
+            }
+            cur = &tn->inputs()[0];
+          }
+        };
+        if (const_zero_lhs) {
+          maybe_skip_const_zero_chain(lhs_g);
+          if (lhs_u.id() != lhs_g.id()) {
+            maybe_skip_const_zero_chain(lhs_u);
+          }
+        }
+        auto g_pos = find_tape_pos(gate->id(), key_id_map);
+        auto u_pos = find_tape_pos(up->id(), key_id_map);
+        if (g_pos && u_pos && *u_pos < *g_pos) {
+          replay.push_back({*up, up->primitive_ptr(), up->inputs()});
+          replay.push_back({*gate, gate->primitive_ptr(), gate->inputs()});
+        } else {
+          replay.push_back({*gate, gate->primitive_ptr(), gate->inputs()});
+          replay.push_back({*up, up->primitive_ptr(), up->inputs()});
+        }
+        replay.push_back({*sig, sig->primitive_ptr(), sig->inputs()});
+        replay.push_back({*inner, inner->primitive_ptr(), inner->inputs()});
+
+        const size_t fi = state->gather_swiglu_folds.size();
+        for (std::uintptr_t id :
+             {plan.sigmoid_id, plan.inner_id, plan.out.id()}) {
+          state->roles.erase(id);
+        }
+        for (const auto& step : replay) {
+          state->gather_swiglu_skip_roles.put_if_absent(step.node.id(), fi);
+          claimed.put_if_absent(step.node.id(), 1);
+        }
+        state->gather_swiglu_roles.put_if_absent(plan.out.id(), fi);
+        claimed.put_if_absent(plan.out.id(), 1);
+        state->gather_swiglu_folds.push_back(GatherQmmSwigluFold{
+            plan.out,
+            x,
+            gate_w,
+            gate_s,
+            gate_b,
+            up_w,
+            up_s,
+            up_b,
+            const_zero_lhs ? std::optional<array>{} : std::optional<array>{lhs_g},
+            rhs,
+            static_cast<uint32_t>(index_count),
+            static_cast<uint32_t>(n_dim),
+            static_cast<uint32_t>(k_dim),
+            const_zero_lhs,
+            std::move(replay),
+            GatherQmmSwigluFold::State::pending});
       }
     }
   }
@@ -6669,6 +7032,146 @@ bool dispatch_prologue_fold(
   return true;
 }
 
+bool dispatch_gather_qmm_swiglu_fold(
+    array& node,
+    GatherQmmSwigluFold& fold,
+    const Stream& stream) {
+  const array& x = fold.x;
+  const array& gw = fold.gate_w;
+  const array& gs = fold.gate_s;
+  const array& gb = fold.gate_b;
+  const array& uw = fold.up_w;
+  const array& us = fold.up_s;
+  const array& ub = fold.up_b;
+  const array& rhs = fold.rhs;
+  if (x.data_shared_ptr() == nullptr || gw.data_shared_ptr() == nullptr ||
+      gs.data_shared_ptr() == nullptr || gb.data_shared_ptr() == nullptr ||
+      uw.data_shared_ptr() == nullptr || us.data_shared_ptr() == nullptr ||
+      ub.data_shared_ptr() == nullptr || rhs.data_shared_ptr() == nullptr) {
+    return false;
+  }
+  if (!x.flags().row_contiguous || !gw.flags().row_contiguous ||
+      !gs.flags().row_contiguous || !gb.flags().row_contiguous ||
+      !uw.flags().row_contiguous || !us.flags().row_contiguous ||
+      !ub.flags().row_contiguous || !rhs.flags().row_contiguous) {
+    return false;
+  }
+  if ((x.offset() % 16u) != 0u || (gw.offset() % 8u) != 0u ||
+      (uw.offset() % 8u) != 0u || (gs.offset() % 2u) != 0u ||
+      (gb.offset() % 2u) != 0u || (us.offset() % 2u) != 0u ||
+      (ub.offset() % 2u) != 0u || (rhs.offset() % 4u) != 0u) {
+    return false;
+  }
+  uint32_t flags = 0u;
+  const array* lhs_ptr = &rhs;
+  uint32_t lhs_off = 0u;
+  if (fold.lhs_const_zero) {
+    flags |= 2u;
+  } else {
+    if (!fold.lhs || fold.lhs->data_shared_ptr() == nullptr ||
+        (fold.lhs->offset() % 4u) != 0u) {
+      return false;
+    }
+    lhs_ptr = &*fold.lhs;
+    lhs_off = static_cast<uint32_t>(lhs_ptr->offset() / 4u);
+    if (lhs_ptr->flags().row_contiguous) {
+      // dense 1-to-1 lhs_index[batch]
+    } else if (lhs_ptr->data_size() == 1u) {
+      bool all_zero_stride = true;
+      for (int64_t st : lhs_ptr->strides()) {
+        if (st != 0) {
+          all_zero_stride = false;
+          break;
+        }
+      }
+      if (!all_zero_stride) {
+        return false;
+      }
+      flags |= 4u;
+    } else {
+      return false;
+    }
+  }
+  const uint64_t wg_per_batch = (static_cast<uint64_t>(fold.n_dim) + 7u) / 8u;
+  const uint64_t total_wgs = static_cast<uint64_t>(fold.index_count) * wg_per_batch;
+  const uint64_t max32 = std::numeric_limits<uint32_t>::max();
+  if (total_wgs == 0u || total_wgs > max32 ||
+      (x.offset() / 2u) > max32 || (gw.offset() / 4u) > max32 ||
+      (uw.offset() / 4u) > max32 || (gs.offset() / 2u) > max32 ||
+      (gb.offset() / 2u) > max32 || (us.offset() / 2u) > max32 ||
+      (ub.offset() / 2u) > max32 || (rhs.offset() / 4u) > max32) {
+    return false;
+  }
+  auto& encoder = get_command_encoder(stream);
+  const auto& caps = encoder.device().capabilities();
+  if (!caps.storage_buffer_16bit_access || !caps.shader_int16 ||
+      (caps.subgroup_size != 32u && caps.subgroup_size_32_admitted_max_wg < 256u) ||
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) == 0u ||
+      caps.max_compute_work_group_invocations < 256u ||
+      caps.max_compute_work_group_size[0] < 256u ||
+      encoder.device().compute().binding_limit() < 10u) {
+    return false;
+  }
+  node.set_data(allocator().malloc(node.nbytes()));
+  encoder.add_temporary(x);
+  encoder.add_temporary(gw);
+  encoder.add_temporary(gs);
+  encoder.add_temporary(gb);
+  encoder.add_temporary(uw);
+  encoder.add_temporary(us);
+  encoder.add_temporary(ub);
+  encoder.add_temporary(rhs);
+  if (!fold.lhs_const_zero) {
+    encoder.add_temporary(*lhs_ptr);
+  }
+  ComputeParams params{};
+  params.lhs_offset = static_cast<uint32_t>(x.offset() / 2u);
+  params.rhs_offset = static_cast<uint32_t>(gw.offset() / 4u);
+  params.aux_offset = static_cast<uint32_t>(uw.offset() / 4u);
+  params.output_offset = static_cast<uint32_t>(node.offset() / 2u);
+  params.matrix_n = fold.n_dim;
+  params.matrix_k = fold.k_dim;
+  params.flags = flags;
+  params.shape[0] = fold.index_count;
+  params.shape[1] = static_cast<uint32_t>(gs.offset() / 2u);
+  params.shape[2] = static_cast<uint32_t>(gb.offset() / 2u);
+  params.shape[3] = static_cast<uint32_t>(us.offset() / 2u);
+  params.in_strides[0] = static_cast<uint32_t>(ub.offset() / 2u);
+  params.in_strides[1] = lhs_off;
+  params.out_strides[0] = static_cast<uint32_t>(rhs.offset() / 4u);
+  std::array<ComputeBinding, 10> bindings{
+      binding(x),
+      binding(gw),
+      binding(gs),
+      binding(gb),
+      binding(uw),
+      binding(us),
+      binding(ub),
+      binding(*lhs_ptr),
+      binding(rhs),
+      binding(node)};
+  const uint32_t wgs = static_cast<uint32_t>(total_wgs);
+  encoder.dispatch_compute(
+      ComputeKernel::GatherQmmQ4W2R2S8SwigluBF16,
+      bindings,
+      params,
+      std::min(wgs, kMaxComputeGroupCountX),
+      1u,
+      (wgs + kMaxComputeGroupCountX - 1u) / kMaxComputeGroupCountX);
+  fold.out = array(0.0f);
+  fold.x = array(0.0f);
+  fold.gate_w = array(0.0f);
+  fold.gate_s = array(0.0f);
+  fold.gate_b = array(0.0f);
+  fold.up_w = array(0.0f);
+  fold.up_s = array(0.0f);
+  fold.up_b = array(0.0f);
+  fold.lhs.reset();
+  fold.rhs = array(0.0f);
+  fold.replay.clear();
+  return true;
+}
+
 bool try_eval_eager_fusion(array& node, const Stream& stream) {
   static const bool fold_timing =
       std::getenv("MLX_OMARCHY_FOLD_TIMING") != nullptr;
@@ -6700,6 +7203,36 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       skip != nullptr) {
     return eager_state->gdn_ba_folds[*skip].state !=
         GdnInProjBaFold::State::failed;
+  }
+  if (auto skip = eager_state->gather_swiglu_skip_roles.find(node.id());
+      skip != nullptr) {
+    return eager_state->gather_swiglu_folds[*skip].state !=
+        GatherQmmSwigluFold::State::failed;
+  }
+  if (auto git = eager_state->gather_swiglu_roles.find(node.id());
+      git != nullptr) {
+    auto& fold = eager_state->gather_swiglu_folds[*git];
+    if (fold.state == GatherQmmSwigluFold::State::done) {
+      return true;
+    }
+    if (fold.state == GatherQmmSwigluFold::State::failed) {
+      return false;
+    }
+    if (dispatch_gather_qmm_swiglu_fold(node, fold, stream)) {
+      fold.state = GatherQmmSwigluFold::State::done;
+      return true;
+    }
+    fold.state = GatherQmmSwigluFold::State::failed;
+    auto& encoder = get_command_encoder(stream);
+    for (auto& step : fold.replay) {
+      for (const auto& input : step.inputs) {
+        encoder.add_temporary(input);
+      }
+      std::vector<array> outs{step.node};
+      step.prim->eval_gpu(step.inputs, outs);
+    }
+    fold.replay.clear();
+    return false;
   }
   if (auto skip = eager_state->sdpa_transpose_skip_roles.find(node.id());
       skip != eager_state->sdpa_transpose_skip_roles.end()) {

@@ -2089,6 +2089,7 @@ enum class ComputeKernel : uint16_t {
   // and outer strides are 16-byte aligned. Bit-identical; appended before Count.
   CopyGeneralU128,
   SliceUpdatePairU128,
+  GatherQmmQ4W2R2S8SwigluBF16,
   Count,
 };
 

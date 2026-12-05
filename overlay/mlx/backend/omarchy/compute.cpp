@@ -932,6 +932,7 @@
 #include "gather_qmm_word_f16.h"
 #include "gather_qmm_q4_w2_r4s8_bf16.h"
 #include "gather_qmm_q4_w2_r4s8_f16.h"
+#include "gather_qmm_q4_w2_r2s8_swiglu_bf16.h"
 #include "gather_qmm_word2_bf16.h"
 #include "gather_qmm_word_q3_bf16.h"
 #include "gather_qmm_word_q3_f16.h"
@@ -3468,6 +3469,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_q4_w2_r4s8_bf16, gather_qmm_q4_w2_r4s8_bf16_size};
     case ComputeKernel::GatherQmmQ4W2R4S8F16:
       return {gather_qmm_q4_w2_r4s8_f16, gather_qmm_q4_w2_r4s8_f16_size};
+    case ComputeKernel::GatherQmmQ4W2R2S8SwigluBF16:
+      return {
+          gather_qmm_q4_w2_r2s8_swiglu_bf16,
+          gather_qmm_q4_w2_r2s8_swiglu_bf16_size};
     case ComputeKernel::ArgReduceChunkF32:
       return {argreduce_chunk_f32, argreduce_chunk_f32_size};
     case ComputeKernel::ArgReduceChunkF16:
@@ -4179,6 +4184,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::MatmulSplitKF32:
     case ComputeKernel::GatherQmmQ4W2R4S8BF16:
     case ComputeKernel::GatherQmmQ4W2R4S8F16:
+    case ComputeKernel::GatherQmmQ4W2R2S8SwigluBF16:
     case ComputeKernel::GatherQmmFp4W2R4S8BF16:
     case ComputeKernel::FastRmsNormF32Vec4:
     case ComputeKernel::GatherQmmNvfp4W2R4S8BF16:

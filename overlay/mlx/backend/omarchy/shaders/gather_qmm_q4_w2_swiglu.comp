@@ -1,0 +1,226 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused 4-bit group-64 gathered affine SwiGLU matvec:
+//   gate = GatherQMM(x, gate_w, gate_s, gate_b, lhs, rhs, transpose=true, bits=4, gs=64)
+//   up   = GatherQMM(x, up_w,   up_s,   up_b,   lhs, rhs, transpose=true, bits=4, gs=64)
+//   out  = silu(gate) * up
+//
+// Reads x once per K-block and computes both gate and up in registers,
+// deleting one GatherQMM dispatch, the SwigluBF16 dispatch, a serial barrier,
+// and two intermediate (index_count, N) DRAM round-trips.
+// Exact 0-ULP parity with GatherQmmQ4W2R4S8BF16 + SwigluBF16.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef ROWS_PER_SG
+#define ROWS_PER_SG 2u
+#endif
+#ifndef SUBGROUPS
+#define SUBGROUPS 8u
+#endif
+const uint COLS_PER_WG = uint(SUBGROUPS) * uint(ROWS_PER_SG);
+layout(local_size_x = SUBGROUPS * 32) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX { uvec4 values[]; } input_x;
+layout(set = 0, binding = 1, std430) readonly buffer GateW { uvec2 values[]; } gate_w;
+layout(set = 0, binding = 2, std430) readonly buffer GateScales { uint16_t values[]; } gate_s;
+layout(set = 0, binding = 3, std430) readonly buffer GateBiases { uint16_t values[]; } gate_b;
+layout(set = 0, binding = 4, std430) readonly buffer UpW { uvec2 values[]; } up_w;
+layout(set = 0, binding = 5, std430) readonly buffer UpScales { uint16_t values[]; } up_s;
+layout(set = 0, binding = 6, std430) readonly buffer UpBiases { uint16_t values[]; } up_b;
+layout(set = 0, binding = 7, std430) readonly buffer LhsIndex { uint values[]; } lhs_index;
+layout(set = 0, binding = 8, std430) readonly buffer RhsIndex { uint values[]; } rhs_index;
+layout(set = 0, binding = 9, std430) writeonly buffer Output { uint16_t values[]; } output_data;
+
+layout(push_constant) uniform Params {
+  uint count; uint operation; uint lhs_size; uint rhs_size; uint reduce_size; uint output_size;
+  uint lhs_offset;     // x element offset (multiple of 8)
+  uint rhs_offset;     // gate_w uint32 offset (even)
+  uint output_offset;  // out uint16 offset
+  uint aux_size;
+  uint aux_offset;     // up_w uint32 offset (even)
+  uint matrix_m;
+  uint matrix_n;       // N (multiple of 8)
+  uint matrix_k;       // K (multiple of 64)
+  uint flags;          // bit 1 (2u): lhs == 0 constant; bit 2 (4u): lhs broadcast scalar
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];       // [0]=index_count, [1]=gate_s u16 off, [2]=gate_b u16 off, [3]=up_s u16 off
+  uint in_strides[4];  // [0]=up_b u16 off, [1]=lhs u32 off
+  uint out_strides[4]; // [0]=rhs u32 off
+} params;
+
+#define LOAD_BF16(x) uintBitsToFloat(uint(x) << 16u)
+#define UNPACK_X4(lo, hi, x0, x1, x2, x3) \
+  float x0 = uintBitsToFloat(((lo) & 0xFFFFu) << 16u); \
+  float x1 = uintBitsToFloat((lo) & 0xFFFF0000u); \
+  float x2 = uintBitsToFloat(((hi) & 0xFFFFu) << 16u); \
+  float x3 = uintBitsToFloat((hi) & 0xFFFF0000u);
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+float bf16_round_f32(float value) {
+  return uintBitsToFloat(uint(bf16_store(value)) << 16u);
+}
+
+#define FIELD_UNIT(shift) uintBitsToFloat((150u - (shift)) << 23u)
+#define Q4_NIB(p, shift) \
+  (uintBitsToFloat(((p) & (0xfu << (shift))) + ((150u - (shift)) << 23u)) - \
+   FIELD_UNIT(shift))
+#define Q4_QUAD_ACC(p, x0, x1, x2, x3, dst) { \
+  uint _pv = (p); \
+  dst += fma((x3), Q4_NIB(_pv, 12u), \
+      fma((x2), Q4_NIB(_pv, 8u), \
+          fma((x1), Q4_NIB(_pv, 4u), \
+              (x0) * Q4_NIB(_pv, 0u)))); \
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg_in_wg = tid >> 5u;
+  uint lane = tid & 31u;
+  uint k = params.matrix_k;
+  uint n = params.matrix_n;
+  uint index_count = params.shape[0];
+  uint wg_per_batch = (n + COLS_PER_WG - 1u) / COLS_PER_WG;
+  uint total_wgs = index_count * wg_per_batch;
+  uint wg_idx = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
+  if (wg_idx >= total_wgs) {
+    return;
+  }
+
+  uint batch = wg_idx / wg_per_batch;
+  uint col0 = (wg_idx - batch * wg_per_batch) * COLS_PER_WG + sg_in_wg * uint(ROWS_PER_SG);
+  uint col_count = (col0 < n) ? min(uint(ROWS_PER_SG), n - col0) : 0u;
+  uint lhs = ((params.flags & 2u) != 0u)
+      ? 0u
+      : (((params.flags & 4u) != 0u)
+             ? lhs_index.values[params.in_strides[1]]
+             : lhs_index.values[params.in_strides[1] + batch]);
+  uint rhs = rhs_index.values[params.out_strides[0] + batch];
+
+  uint pairs_per_row = k >> 4u;
+  uint groups_per_row = k >> 6u;
+  uint gw_base = params.rhs_offset >> 1u;
+  uint uw_base = params.aux_offset >> 1u;
+  uint g0 = lane >> 2u;
+
+  uint gwp[ROWS_PER_SG];
+  uint uwp[ROWS_PER_SG];
+  uint gsp[ROWS_PER_SG];
+  uint gbp[ROWS_PER_SG];
+  uint usp[ROWS_PER_SG];
+  uint ubp[ROWS_PER_SG];
+  precise float gacc[ROWS_PER_SG];
+  precise float uacc[ROWS_PER_SG];
+  [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+    uint c = min(col0 + r, n - 1u);
+    uint row = rhs * n + c;
+    gwp[r] = gw_base + row * pairs_per_row + lane;
+    uwp[r] = uw_base + row * pairs_per_row + lane;
+    uint grp_off = row * groups_per_row + g0;
+    gsp[r] = params.shape[1] + grp_off;
+    gbp[r] = params.shape[2] + grp_off;
+    usp[r] = params.shape[3] + grp_off;
+    ubp[r] = params.in_strides[0] + grp_off;
+    gacc[r] = 0.0;
+    uacc[r] = 0.0;
+  }
+  uint xp = ((params.lhs_offset + lhs * k) >> 3u) + (lane << 1u);
+
+  for (uint p = lane; p < pairs_per_row; p += 32u) {
+    uvec2 gwv[ROWS_PER_SG];
+    uvec2 uwv[ROWS_PER_SG];
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+      gwv[r] = gate_w.values[gwp[r]];
+      gwp[r] += 32u;
+      uwv[r] = up_w.values[uwp[r]];
+      uwp[r] += 32u;
+    }
+    uvec4 xa = input_x.values[xp];
+    uvec4 xb = input_x.values[xp + 1u];
+    xp += 64u;
+
+    precise float input_sum = 0.0;
+    precise float gdot[ROWS_PER_SG];
+    precise float udot[ROWS_PER_SG];
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+      gdot[r] = 0.0;
+      udot[r] = 0.0;
+    }
+    {
+      UNPACK_X4(xa.x, xa.y, x0, x1, x2, x3)
+      input_sum += ((x0 + x1) + x2) + x3;
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+        Q4_QUAD_ACC(gwv[r].x, x0, x1, x2, x3, gdot[r])
+        Q4_QUAD_ACC(uwv[r].x, x0, x1, x2, x3, udot[r])
+      }
+    }
+    {
+      UNPACK_X4(xa.z, xa.w, x0, x1, x2, x3)
+      input_sum += ((x0 + x1) + x2) + x3;
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+        Q4_QUAD_ACC(gwv[r].x >> 16u, x0, x1, x2, x3, gdot[r])
+        Q4_QUAD_ACC(uwv[r].x >> 16u, x0, x1, x2, x3, udot[r])
+      }
+    }
+    float gsc[ROWS_PER_SG], gbi[ROWS_PER_SG];
+    float usc[ROWS_PER_SG], ubi[ROWS_PER_SG];
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+      gsc[r] = LOAD_BF16(gate_s.values[gsp[r]]);
+      gbi[r] = LOAD_BF16(gate_b.values[gbp[r]]);
+      usc[r] = LOAD_BF16(up_s.values[usp[r]]);
+      ubi[r] = LOAD_BF16(up_b.values[ubp[r]]);
+      gsp[r] += 8u;
+      gbp[r] += 8u;
+      usp[r] += 8u;
+      ubp[r] += 8u;
+    }
+    {
+      UNPACK_X4(xb.x, xb.y, x0, x1, x2, x3)
+      input_sum += ((x0 + x1) + x2) + x3;
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+        Q4_QUAD_ACC(gwv[r].y, x0, x1, x2, x3, gdot[r])
+        Q4_QUAD_ACC(uwv[r].y, x0, x1, x2, x3, udot[r])
+      }
+    }
+    {
+      UNPACK_X4(xb.z, xb.w, x0, x1, x2, x3)
+      input_sum += ((x0 + x1) + x2) + x3;
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+        Q4_QUAD_ACC(gwv[r].y >> 16u, x0, x1, x2, x3, gdot[r])
+        Q4_QUAD_ACC(uwv[r].y >> 16u, x0, x1, x2, x3, udot[r])
+      }
+    }
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+      precise float gbt = input_sum * gbi[r];
+      gacc[r] += fma(gsc[r], gdot[r], gbt);
+      precise float ubt = input_sum * ubi[r];
+      uacc[r] += fma(usc[r], udot[r], ubt);
+    }
+  }
+
+  [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+    float g = bf16_round_f32(subgroupAdd(gacc[r]));
+    float u = bf16_round_f32(subgroupAdd(uacc[r]));
+    if (lane == 0u && r < col_count) {
+      // Exact 0-ULP match to SwigluBF16 (shaders/swiglu.comp).
+      float sig = bf16_round_f32(1.0 / (1.0 + exp(-g)));
+      float silu = bf16_round_f32(g * sig);
+      output_data.values[params.output_offset + batch * n + col0 + r] = bf16_store(silu * u);
+    }
+  }
+}
