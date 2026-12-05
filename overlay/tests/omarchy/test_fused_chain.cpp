@@ -4560,6 +4560,37 @@ TEST_CASE("FoldPlanKey matches identical graphs and misses on shape, op, wiring,
     CHECK_NE(kt_a, kt_b);
   }
 
+  // 3D Squeeze dropping the unit head axis from a 4D KV Slice(SliceUpdate)
+  // (as in QSAIndexer._update_cache) shares one key across consecutive decode
+  // positions in the same capacity, while a non-KV 3D Squeeze does not mask.
+  {
+    auto build_idx_step = [&](int cap, int pos) {
+      array kc = zeros(Shape{1, 1, cap, 128}, bfloat16, s);
+      array nk = zeros(Shape{1, 1, 1, 128}, bfloat16, s);
+      eval({kc, nk});
+      const int k_len = pos + 1;
+      array k_out = slice_update(
+          kc, nk, Shape{0, 0, pos, 0}, Shape{1, 1, k_len, 128}, s);
+      array k_view = slice(k_out, Shape{0, 0, 0, 0}, Shape{1, 1, k_len, 128}, s);
+      array k_3d = squeeze(k_view, {1}, s);
+      array win = slice(k_3d, Shape{0, k_len - 4, 0}, Shape{1, k_len, 128}, s);
+      return collect_lazy_tape({k_out, win});
+    };
+    auto key_idx10 = omarchy::compute_fold_plan_key(build_idx_step(256, 10));
+    auto key_idx11 = omarchy::compute_fold_plan_key(build_idx_step(256, 11));
+    CHECK_EQ(key_idx10, key_idx11);
+    auto key_idx_cap = omarchy::compute_fold_plan_key(build_idx_step(512, 10));
+    CHECK_NE(key_idx10, key_idx_cap);
+
+    array plain4 = zeros(Shape{1, 1, 64, 128}, bfloat16, s);
+    eval({plain4});
+    auto kp_a = omarchy::compute_fold_plan_key(collect_lazy_tape(
+        {squeeze(slice(plain4, Shape{0, 0, 0, 0}, Shape{1, 1, 10, 128}, s), {1}, s)}));
+    auto kp_b = omarchy::compute_fold_plan_key(collect_lazy_tape(
+        {squeeze(slice(plain4, Shape{0, 0, 0, 0}, Shape{1, 1, 11, 128}, s), {1}, s)}));
+    CHECK_NE(kp_a, kp_b);
+  }
+
   // Non-KV 4D Slice (not over a SliceUpdate) must NOT mask axis 2.
   {
     array plain = zeros(Shape{1, 2, 64, 128}, bfloat16, s);

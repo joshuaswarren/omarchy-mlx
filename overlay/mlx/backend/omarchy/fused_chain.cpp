@@ -1820,23 +1820,44 @@ FoldPlanKey compute_fold_plan_key_impl(
     h.mix(static_cast<uint64_t>(node.ndim()));
     h.mix(static_cast<uint64_t>(node.siblings().size()));
 
-    // KV-cache slice views (4D Slice over a 4D SliceUpdate) grow axis 2 by +1
-    // each decode token. Mask axis 2 to (len > 0) here and encode the exact
-    // SDPA online-rope k_len regime on the consuming SDPA node below.
-    bool mask_kv_seq_axis = false;
-    if (ti != nullptr && *ti == typeid(Slice) && node.ndim() == 4 &&
+    // KV-cache slice views (4D Slice over a 4D SliceUpdate, or a 3D Squeeze
+    // dropping a unit head axis from such a 4D Slice, as in QSAIndexer) grow
+    // their sequence axis by +1 each decode token. Mask that axis to (len > 0)
+    // here and encode the exact SDPA online-rope k_len regime on the consuming
+    // SDPA node below.
+    auto is_kv_slice_4d = [&](const array& cand) -> bool {
+      if (!is_op(&cand, typeid(Slice)) || cand.ndim() != 4 ||
+          cand.inputs().empty()) {
+        return false;
+      }
+      const uint32_t* src_pos = id_map.find(cand.inputs()[0].id());
+      return src_pos != nullptr && (*src_pos & kExternalSlotBit) == 0 &&
+          is_op(&tape[*src_pos], typeid(SliceUpdate)) &&
+          tape[*src_pos].ndim() == 4;
+    };
+    int masked_kv_axis = -1;
+    if (ti != nullptr && is_kv_slice_4d(node)) {
+      masked_kv_axis = 2;
+    } else if (
+        ti != nullptr && *ti == typeid(Squeeze) && node.ndim() == 3 &&
         !node.inputs().empty()) {
       const uint32_t* src_pos = id_map.find(node.inputs()[0].id());
-      if (src_pos != nullptr && (*src_pos & kExternalSlotBit) == 0 &&
-          is_op(&tape[*src_pos], typeid(SliceUpdate)) &&
-          tape[*src_pos].ndim() == 4) {
-        mask_kv_seq_axis = true;
+      if (src_pos != nullptr && (*src_pos & kExternalSlotBit) == 0) {
+        const array& src = tape[*src_pos];
+        if (is_kv_slice_4d(src) && src.shape(1) == 1 &&
+            node.shape(0) == src.shape(0) && node.shape(1) == src.shape(2) &&
+            node.shape(2) == src.shape(3)) {
+          masked_kv_axis = 1;
+        }
       }
     }
-    h.mix(mask_kv_seq_axis ? 0x511ce001ull : 0x511ce000ull);
+    h.mix(
+        masked_kv_axis == 2
+            ? 0x511ce001ull
+            : (masked_kv_axis == 1 ? 0x511ce002ull : 0x511ce000ull));
     for (int ax = 0; ax < node.ndim(); ++ax) {
-      if (mask_kv_seq_axis && ax == 2) {
-        h.mix(node.shape(2) > 0 ? 1ull : 0ull);
+      if (ax == masked_kv_axis) {
+        h.mix(node.shape(ax) > 0 ? 1ull : 0ull);
       } else {
         h.mix(static_cast<uint64_t>(node.shape(ax)));
       }
