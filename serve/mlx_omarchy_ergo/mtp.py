@@ -643,15 +643,19 @@ def load_mtp(model, model_path):
     inner = model.model
     args = DSparkArgs.from_dict(cfg)
     if args.vocab_size <= 0:
+        tc = json.loads((model_path / "config.json").read_text())
+        tc = tc.get("text_config", tc)
+        args.vocab_size = int(tc.get("vocab_size") or 0)
+    if args.vocab_size <= 0 and getattr(inner, "pipeline_rank", 0) == 0:
         emb = inner.embed_tokens
         if hasattr(emb, "slices"):
             args.vocab_size = int(sum(s.shape[0] for s in emb.slices))
         elif hasattr(emb, "weight"):
             args.vocab_size = int(emb.weight.shape[0])
-        else:
-            raise ValueError(
-                "DSpark head config lacks vocab_size and the target embedding cannot supply it"
-            )
+    if args.vocab_size <= 0:
+        raise ValueError(
+            "DSpark head config lacks vocab_size and neither the target config nor its embedding can supply it"
+        )
     tap_ids = list(args.target_layer_ids)
     inner._mtp_tap_ids = tap_ids
     inner._mtp_tap_slots = {lid: i for i, lid in enumerate(tap_ids)}

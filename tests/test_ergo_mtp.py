@@ -119,14 +119,15 @@ def _dspark_state(cfg=DSPARK_CFG, seed=7):
     return state
 
 
-def _stage(tmpdir, cfg=DSPARK_CFG):
+def _stage(tmpdir, cfg=DSPARK_CFG, state_cfg=None):
     ckpt = Path(tmpdir)
     (ckpt / "config.json").write_text(json.dumps(weights.CONFIG))
     head_dir = ckpt / "mtp"
     head_dir.mkdir()
     (head_dir / "config.json").write_text(json.dumps(cfg))
     mx.save_safetensors(
-        str(head_dir / "model.safetensors"), {k: mx.array(v) for k, v in _dspark_state(cfg).items()}
+        str(head_dir / "model.safetensors"),
+        {k: mx.array(v) for k, v in _dspark_state(state_cfg or cfg).items()},
     )
     return ckpt
 
@@ -279,6 +280,20 @@ class DSparkRingTests(unittest.TestCase):
         draft = model.load_mtp(_stage(td))
         self.assertIsNone(draft.head)
         return model, draft
+
+    def test_follower_omitted_vocab_uses_target_config(self):
+        # wB1: a follower's embed_tokens is _NoEmbed (no weight/slices), so the
+        # vocab_size fallback must come from the target checkpoint's config.
+        with tempfile.TemporaryDirectory() as td:
+            no_vocab = {k: v for k, v in DSPARK_CFG.items() if k != "vocab_size"}
+            model = _dense_model()
+            inner = model.model
+            inner.pipeline_rank = 1
+            inner.pipeline_size = 2
+            inner.embed_tokens = _module()._NoEmbed(inner.args.hidden_size)
+            draft = model.load_mtp(_stage(td, no_vocab, DSPARK_CFG))
+            self.assertIsNone(draft.head)
+            self.assertEqual(draft.args.vocab_size, weights.CONFIG["vocab_size"])
 
     def test_follower_broadcasts_zero_block(self):
         # Kilo CRITICAL: a follower that pads with its anchor poisons the
