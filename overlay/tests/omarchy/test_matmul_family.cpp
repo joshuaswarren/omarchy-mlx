@@ -4930,6 +4930,9 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
       {128, 2048, "MLX_OMARCHY_QMM_TWON",
           omarchy::ComputeKernel::QmmPrefillCoopmatBF16X32FullNTwoN,
           "TwoN"},
+      {16, 256, "MLX_OMARCHY_QMM_XBF16",
+          omarchy::ComputeKernel::QmmPrefillCoopmatM16BF16Xbf16FullN,
+          "M16Xbf16FullN"},
   };
 
   for (const auto& pin : pins) {
@@ -4972,6 +4975,26 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
     INFO("pin=", pin.label, " expected kernel id ", expected_id,
         " seen ids: ", seen_kernels(trace));
     CHECK(hit);
+
+    if (std::string(pin.label) == "M16Xbf16FullN") {
+      // The staged-x build must be bit-identical to the widened
+      // direct-load route: same call without the env, then a full
+      // readback compare of the bf16 output words.
+      REQUIRE(evaluation_error(*out_holder).empty());
+      unsetenv("MLX_OMARCHY_QMM_XBF16");
+      array widened = quantized_matmul(
+          x, w_words, scales, biases, true, group_size, bits, "affine",
+          stream);
+      widened.eval();
+      std::vector<float> a_bits = readback_f32(stream, *out_holder);
+      std::vector<float> w_bits = readback_f32(stream, widened);
+      REQUIRE_EQ(a_bits.size(), w_bits.size());
+      CHECK(std::memcmp(a_bits.data(), w_bits.data(),
+            a_bits.size() * sizeof(float)) == 0);
+      // And the trace must not carry a CastBF16F32 dispatch.
+      CHECK(!dispatches(trace,
+            kernel_of(omarchy::ComputeKernel::CastBF16F32)));
+    }
 
     if (std::string(pin.label) == "TwoN") {
       // The TwoN build owns the qmm_tile_two x_slice site: its batched
@@ -7002,8 +7025,11 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   EnvGuard stepk_guard("MLX_OMARCHY_QMM_COOPMAT_STEPK");
   EnvGuard p64_guard("MLX_OMARCHY_QMM_COOPMAT_P64_M");
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_ROWS");
+  omarchy::env_note_eval();
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_STEPK");
+  omarchy::env_note_eval();
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_P64_M");
+  omarchy::env_note_eval();
 
   const std::string g13g = "Apple M1 (G13G B1)";
   const std::string g16s = "Apple M4 Pro (G16S B1)";
@@ -7032,6 +7058,7 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
 
   // Kill switch ROWS=32 restores shipped 32-row K=16 on G13G.
   setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", "32", 1);
+  omarchy::env_note_eval();
   rows = coopmat_tile_rows(128u, 64u, named_caps(g13g), allow64);
   sg4 = qmm_coopmat_sg4_requested(named_caps(g13g));
   step_k = qmm_coopmat_stepk_requested(named_caps(g13g), rows, sg4);
@@ -7043,6 +7070,7 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
 
   // Kill switch ROWS=64 selects M64 K=16 on G13G.
   setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", "64", 1);
+  omarchy::env_note_eval();
   rows = coopmat_tile_rows(128u, 64u, named_caps(g13g), allow64);
   sg4 = qmm_coopmat_sg4_requested(named_caps(g13g));
   step_k = qmm_coopmat_stepk_requested(named_caps(g13g), rows, sg4);
@@ -7054,7 +7082,9 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
 
   // Kill switch STEPK=16 keeps 64-row SG4 at K=16 on G13G.
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_ROWS");
+  omarchy::env_note_eval();
   setenv("MLX_OMARCHY_QMM_COOPMAT_STEPK", "16", 1);
+  omarchy::env_note_eval();
   rows = coopmat_tile_rows(128u, 64u, named_caps(g13g), allow64);
   sg4 = qmm_coopmat_sg4_requested(named_caps(g13g));
   step_k = qmm_coopmat_stepk_requested(named_caps(g13g), rows, sg4);
@@ -7066,7 +7096,9 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
 
   // Explicit opt-in STEPK=32 overrides 32-row default when asked for A/B.
   setenv("MLX_OMARCHY_QMM_COOPMAT_STEPK", "32", 1);
+  omarchy::env_note_eval();
   setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", "32", 1);
+  omarchy::env_note_eval();
   rows = coopmat_tile_rows(128u, 64u, named_caps(g13g), allow64);
   sg4 = qmm_coopmat_sg4_requested(named_caps(g13g));
   step_k = qmm_coopmat_stepk_requested(named_caps(g13g), rows, sg4);
@@ -7077,7 +7109,9 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
 
   // Other parts keep their existing defaults cleanly.
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_ROWS");
+  omarchy::env_note_eval();
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_STEPK");
+  omarchy::env_note_eval();
   rows = coopmat_tile_rows(128u, 64u, named_caps(g16s), allow64);
   sg4 = qmm_coopmat_sg4_requested(named_caps(g16s));
   step_k = qmm_coopmat_stepk_requested(named_caps(g16s), rows, sg4);
@@ -7152,6 +7186,7 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   // shift-back builds; aligned M keeps the untouched FullM SPIR-V; an M below
   // one tile, or the env kill switch, keep the staged tail build.
   unsetenv("MLX_OMARCHY_QMM_SHIFT_FM");
+  omarchy::env_note_eval();
   CHECK(mlx::core::omarchy::qmm_shift_m_eligible(511u, 128u));
   CHECK(mlx::core::omarchy::qmm_shift_m_eligible(2047u, 128u));
   CHECK(mlx::core::omarchy::qmm_shift_m_eligible(65u, 64u));
@@ -7167,9 +7202,11 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   CHECK(qmm_g4_pad_ratio_kernel(128u, true, 64u, false, false, false) ==
         ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64);
   setenv("MLX_OMARCHY_QMM_SHIFT_FM", "0", 1);
+  omarchy::env_note_eval();
   CHECK_FALSE(mlx::core::omarchy::qmm_shift_m_eligible(511u, 128u));
   CHECK_FALSE(mlx::core::omarchy::qmm_shift_m_eligible(65u, 64u));
   unsetenv("MLX_OMARCHY_QMM_SHIFT_FM");
+  omarchy::env_note_eval();
   CHECK(qmm_g4_pad_ratio_kernel(rows, sg4, step_k, false, false) ==
         ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64);
 
@@ -7204,12 +7241,15 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   // parts; a larger threshold extends prefer-64 past the default gate;
   // non-Max parts are untouched (G13G keeps its 128-row receipt pick).
   setenv("MLX_OMARCHY_QMM_COOPMAT_P64_M", "0", 1);
+  omarchy::env_note_eval();
   CHECK(coopmat_tile_rows(512u, 32u, named_caps(g13c), allow64) == 128u);
   CHECK(coopmat_tile_rows(512u, 80u, named_caps(g14c), allow64) == 128u);
   setenv("MLX_OMARCHY_QMM_COOPMAT_P64_M", "4096", 1);
+  omarchy::env_note_eval();
   CHECK(coopmat_tile_rows(2048u, 80u, named_caps(g14c), allow64) == 64u);
   CHECK(coopmat_tile_rows(2048u, 32u, named_caps(g13g), allow64) == 128u);
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_P64_M");
+  omarchy::env_note_eval();
   CHECK(coopmat_tile_rows(512u, 32u, named_caps(g13g), allow64) == 128u);
   // G17C has no prefer-64 gate either: the capability probe admits the
   // 128-row pick, its own fill floor (4*32 < 38*4) is what steps it
@@ -7218,6 +7258,7 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
   CHECK(coopmat_tile_rows(2048u, 80u, named_caps(g17c), allow64) == 128u);
 
   setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", "32", 1);
+  omarchy::env_note_eval();
   for (const std::string& maxpart : {g13c, g14c, g13g}) {
     rows = coopmat_tile_rows(512u, 80u, named_caps(maxpart), allow64);
     sg4 = qmm_coopmat_sg4_requested(named_caps(maxpart));
@@ -7229,6 +7270,7 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
           ComputeKernel::QmmPrefillCoopmatBF16X32FullNLdsPad);
   }
   unsetenv("MLX_OMARCHY_QMM_COOPMAT_ROWS");
+  omarchy::env_note_eval();
 
   // G17C is unlisted in the measured table: the capability probe
   // (DEC-17) now reports it SG4-eligible (an f32 8x8x8 part with room
@@ -7244,6 +7286,138 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
     CHECK(step_k == 16u);
     CHECK(qmm_g4_pad_ratio_kernel(rows, sg4, step_k, false) ==
           ComputeKernel::QmmPrefillCoopmatBF16X32FullNLdsPad);
+  }
+}
+
+TEST_CASE("G13C deep-K n-fastest RASTER_GM=1 twin default and env overrides") {
+  using mlx::core::omarchy::ComputeKernel;
+  using mlx::core::omarchy::qmm_g4_pad_ratio_kernel;
+  using mlx::core::omarchy::qmm_k64_n1_requested;
+  EnvGuard n1_guard("MLX_OMARCHY_QMM_N1");
+  unsetenv("MLX_OMARCHY_QMM_N1");
+  omarchy::env_note_eval();
+
+  // The GM=4 raster keeps four row bands of A live per wave
+  // (4 * 128 * K * 4B); at K >= 8192 that live set thrashes the f32 A
+  // panel on G13C, so deep-K 128-row SG8 K64 GEMMs take the n-fastest
+  // GM=1 twin. Below 8192 and on unmeasured parts the shipped GM=4
+  // pick stands.
+  const std::string g13c = "Apple M1 Max (G13C)";
+  CHECK(qmm_k64_n1_requested(g13c, 8192u));
+  CHECK(qmm_k64_n1_requested(g13c, 9728u));
+  CHECK_FALSE(qmm_k64_n1_requested(g13c, 4096u));
+  CHECK_FALSE(qmm_k64_n1_requested("Apple M2 Max (G14C)", 9728u));
+  CHECK_FALSE(qmm_k64_n1_requested("Apple M3 Pro (G13G)", 9728u));
+
+  // The twin binds only inside the 128-row K64 family and mirrors the
+  // FullM/ShiftM split.
+  CHECK(qmm_g4_pad_ratio_kernel(128u, true, 64u, false, true, false, true) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1);
+  CHECK(qmm_g4_pad_ratio_kernel(128u, true, 64u, false, false, true, true) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1);
+  CHECK(qmm_g4_pad_ratio_kernel(128u, true, 64u, false, true, false, false) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM);
+  CHECK(qmm_g4_pad_ratio_kernel(64u, true, 64u, false, true, false, true) ==
+        ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullM);
+
+  // Ragged M with the shift path disabled (MLX_OMARCHY_QMM_SHIFT_FM=0)
+  // has no N1 tile: neither twin is a staged-tail build, so a FullM pick
+  // would read past the activation. The pick falls back to the GM=4
+  // staged-tail K64 kernel.
+  CHECK(qmm_g4_pad_ratio_kernel(128u, true, 64u, false, false, false, true) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64);
+  EnvGuard shift_guard("MLX_OMARCHY_QMM_SHIFT_FM");
+  setenv("MLX_OMARCHY_QMM_SHIFT_FM", "0", 1);
+  omarchy::env_note_eval();
+  CHECK_FALSE(mlx::core::omarchy::qmm_shift_m_eligible(2047u, 128u));
+  CHECK(qmm_g4_pad_ratio_kernel(
+            128u,
+            true,
+            64u,
+            false,
+            (2047u % 128u) == 0u,
+            mlx::core::omarchy::qmm_shift_m_eligible(2047u, 128u),
+            true) == ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64);
+  setenv("MLX_OMARCHY_QMM_SHIFT_FM", "1", 1);
+  omarchy::env_note_eval();
+  CHECK(qmm_g4_pad_ratio_kernel(
+            128u,
+            true,
+            64u,
+            false,
+            (2047u % 128u) == 0u,
+            mlx::core::omarchy::qmm_shift_m_eligible(2047u, 128u),
+            true) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1);
+
+  // Env override: 1 opts any deep-K device in, 0 restores GM=4.
+  setenv("MLX_OMARCHY_QMM_N1", "1", 1);
+  omarchy::env_note_eval();
+  CHECK(qmm_k64_n1_requested("Apple M3 Pro (G13G)", 9728u));
+  CHECK(qmm_k64_n1_requested(g13c, 4096u));
+  setenv("MLX_OMARCHY_QMM_N1", "0", 1);
+  omarchy::env_note_eval();
+  CHECK_FALSE(qmm_k64_n1_requested(g13c, 9728u));
+}
+
+TEST_CASE("QmmPrefillCoopmatSG8 K64 N1 raster twin is bit-identical to GM=4") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  if (!caps.cooperative_matrix_f32_8 || caps.subgroup_size != 32u) {
+    skip("no f32 8x8x8 cooperative matrix; SG8 K64 route unavailable");
+    return;
+  }
+  Stream stream = gpu_stream();
+  EnvGuard n1_guard("MLX_OMARCHY_QMM_N1");
+
+  // m=2048 n=2560 k=9728 mirrors the 4-bit down projection: the default
+  // pick is the 128-row SG8 K64 FullM build, and MLX_OMARCHY_QMM_N1=1
+  // swaps in the n-fastest RASTER_GM=1 twin on any coopmat part.
+  const int m = 2048, n = 2560, k = 9728, group_size = 64, bits = 4;
+  std::mt19937 gen(0x9d1);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  std::vector<float> matrix(static_cast<size_t>(n) * k);
+  std::vector<float> x_values(static_cast<size_t>(m) * k);
+  for (auto& v : matrix) v = dist(gen);
+  for (auto& v : x_values) v = dist(gen);
+  HostQuantizedWeights host =
+      host_affine_quantize(matrix, n, k, group_size, bits);
+  std::vector<float> scales_rt =
+      round_trip(stream, host.scales, bfloat16);
+  std::vector<float> biases_rt =
+      round_trip(stream, host.biases, bfloat16);
+
+  const int words_per_row = k * bits / 32;
+  const int groups_per_row = k / group_size;
+  array x(x_values.begin(), Shape{m, k}, float32);
+  array w_words(host.words.begin(), Shape{n, words_per_row}, uint32);
+  array scales(scales_rt.begin(), Shape{n, groups_per_row}, bfloat16);
+  array biases(biases_rt.begin(), Shape{n, groups_per_row}, bfloat16);
+
+  auto run = [&](const char* env_val) {
+    setenv("MLX_OMARCHY_QMM_N1", env_val, 1);
+    omarchy::env_note_eval();
+    array out = quantized_matmul(
+        x, w_words, scales, biases, true, group_size, bits, "affine",
+        stream);
+    out.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    REQUIRE_MESSAGE(evaluation_error(out).empty(), evaluation_error(out));
+    const int64_t dispatched =
+        omarchy::trace::counters().last_dispatched_kernel.load();
+    return std::pair{readback_f32(stream, out), dispatched};
+  };
+
+  const auto gm4 = run("0");
+  const auto n1 = run("1");
+  CHECK_MESSAGE(
+      gm4.second != n1.second,
+      "GM=4 and N=1 arms dispatched the same kernel; the parity claim is untested");
+  REQUIRE_EQ(gm4.first.size(), n1.first.size());
+  for (size_t i = 0; i < gm4.first.size(); ++i) {
+    REQUIRE(gm4.first[i] == n1.first[i]);
   }
 }
 
@@ -8564,6 +8738,53 @@ TEST_CASE("gather_qmm tile route stays off below four rows per expert") {
   unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
   CHECK(kernel != static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmTileBF16));
   CHECK(kernel != static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmTileF16));
+}
+
+// The tile route lost its break-even after the per-row kernels got faster
+// (M1 Max, Qwen3-30B-A3B dims: 0.29x-0.53x at 16-64 rows/expert), so the
+// default is the per-row route and the tile route is opt-in only.
+TEST_CASE("gather_qmm tile route is opt-in at tile-eligible shapes") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  // 128 rows over 8 experts: 16 rows per expert, above every tile gate
+  // (index_count >= 64 and >= 4 * experts, K/N multiples of 64).
+  const int experts = 8;
+  const int rows = 128;
+  const int n = 64;
+  const int k = 64;
+  std::vector<uint32_t> rhs_v;
+  for (int e = 0; e < experts; ++e) {
+    rhs_v.insert(rhs_v.end(), rows / experts, static_cast<uint32_t>(e));
+  }
+  array w = astype(
+      random::normal({experts, n, k}, float32, 0.0f, 1.0f, std::nullopt, stream),
+      bfloat16,
+      stream);
+  auto parts = quantize(w, 64, 4, "affine", std::nullopt, stream);
+  array x = astype(
+      random::normal({rows, 1, k}, float32, 0.0f, 1.0f, std::nullopt, stream),
+      bfloat16,
+      stream);
+  array rhs(rhs_v.begin(), Shape{rows}, uint32);
+  const int64_t tile_kernel = static_cast<int64_t>(
+      omarchy::ComputeKernel::GatherQmmTileBF16);
+
+  unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
+  array out_default = gather_qmm(
+      x, parts[0], parts[1], parts[2], std::nullopt, rhs, true, 64, 4, "affine",
+      std::nullopt, true, stream);
+  REQUIRE(evaluation_error(out_default).empty());
+  CHECK(omarchy::trace::counters().last_dispatched_kernel.load() != tile_kernel);
+
+  setenv("MLX_OMARCHY_GATHER_QMM_TILE", "1", 1);
+  array out_opt_in = gather_qmm(
+      x, parts[0], parts[1], parts[2], std::nullopt, rhs, true, 64, 4, "affine",
+      std::nullopt, true, stream);
+  REQUIRE(evaluation_error(out_opt_in).empty());
+  CHECK(omarchy::trace::counters().last_dispatched_kernel.load() == tile_kernel);
+  unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
 }
 
 // Sorted-expert prefill route of gather_qmm (shaders/gather_qmm_tile.comp):
@@ -10589,9 +10810,9 @@ TEST_CASE("bf16 Q4 one-pass prefill: rule, kernel and bit-equal to the two-pass 
   EnvGuard fused_guard("MLX_OMARCHY_QMM_FUSED_Q4");
   EnvGuard bf16w_guard("MLX_OMARCHY_QMM_BF16W");
   unsetenv("MLX_OMARCHY_QMM_FUSED_Q4");
-  CHECK(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 512));
-  CHECK(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1023));
-  CHECK(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1535));
+  CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 512));
+  CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1023));
+  CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1535));
   CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1536));
   CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 2048));
   CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M1 Max (G13C)", 1023));
@@ -10602,7 +10823,7 @@ TEST_CASE("bf16 Q4 one-pass prefill: rule, kernel and bit-equal to the two-pass 
   CHECK(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 4096));
   CHECK(omarchy::qmm_fused_q4_use("Apple M1 Max (G13C)", 1023));
   setenv("MLX_OMARCHY_QMM_FUSED_Q4", "", 1);
-  CHECK(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1023));
+  CHECK_FALSE(omarchy::qmm_fused_q4_use("Apple M4 Pro (G16S)", 1023));
 
   if (!compute_available()) {
     return;
@@ -10776,6 +10997,118 @@ TEST_CASE("bf16 Q4 small-M row padding: rule, default and padded rows") {
   unsetenv(flag);
 }
 
+// Dense bf16 small-M row padding (omarchy::matmul_pad_rows_for): a
+// row-contiguous [m, K] lhs and 2..31 rows run the same dispatch at
+// 32 rows and alias the leading rows back, so the result must equal a
+// manually zero-padded product sliced to m rows, for both rhs
+// orientations (NN: a contiguous [K, N] rhs; NT: a [N, K] rhs viewed
+// transposed, where 2..8 rows keep the MatmulVecBatch kernels instead).
+// Default-on only where measured: G16C (omarchy-mlx#1381) and G13C.
+TEST_CASE("bf16 dense small-M row padding: rule, default and padded rows") {
+  CHECK_EQ(omarchy::matmul_pad_rows_for(true, 0), 0);
+  CHECK_EQ(omarchy::matmul_pad_rows_for(true, 1), 0);
+  CHECK_EQ(omarchy::matmul_pad_rows_for(true, 2), 32);
+  CHECK_EQ(omarchy::matmul_pad_rows_for(true, 8), 32);
+  CHECK_EQ(omarchy::matmul_pad_rows_for(true, 31), 32);
+  CHECK_EQ(omarchy::matmul_pad_rows_for(true, 32), 0);
+  CHECK_EQ(omarchy::matmul_pad_rows_for(true, 40), 0);
+  CHECK_EQ(omarchy::matmul_pad_rows_for(false, 12), 0);
+  constexpr auto flag = "MLX_OMARCHY_MATMUL_PAD_ROWS";
+  unsetenv(flag);
+  CHECK(omarchy::matmul_pad_rows_enabled("Apple M4 Max (G16C B1)"));
+  CHECK(omarchy::matmul_pad_rows_enabled("Apple M1 Max (G13C C0)"));
+  CHECK_FALSE(omarchy::matmul_pad_rows_enabled("Apple M4 Pro (G16S B1)"));
+  CHECK_FALSE(omarchy::matmul_pad_rows_enabled("NVIDIA GeForce RTX 4090"));
+  setenv(flag, "0", 1);
+  CHECK_FALSE(omarchy::matmul_pad_rows_enabled("Apple M4 Max (G16C B1)"));
+  setenv(flag, "1", 1);
+  CHECK(omarchy::matmul_pad_rows_enabled("Apple M4 Pro (G16S B1)"));
+
+  if (compute_available()) {
+    Stream stream = gpu_stream();
+    constexpr int K = 1024;
+    constexpr int N = 512;
+    array w_nn = astype(
+        random::normal(Shape{K, N}, float32, std::nullopt, stream),
+        bfloat16, stream);
+    array w_nt = astype(
+        random::normal(Shape{N, K}, float32, std::nullopt, stream),
+        bfloat16, stream);
+    eval({w_nn, w_nt});
+    array w_nt_view = transpose(w_nt, {1, 0}, stream);
+    for (bool nt : {false, true}) {
+      // A transposed rhs keeps MatmulVecBatch4/8 for 2..8 rows, so the
+      // pad window only sees 9..31 in that orientation.
+      for (int rows : nt ? std::vector{9, 24, 31} : std::vector{2, 9, 24, 31}) {
+        CAPTURE(nt);
+        CAPTURE(rows);
+        const array& w = nt ? w_nt_view : w_nn;
+        array x = astype(
+            random::normal(Shape{rows, K}, float32, std::nullopt, stream),
+            bfloat16, stream);
+        array x_padded = concatenate(
+            {x, zeros(Shape{32 - rows, K}, bfloat16, stream)}, 0, stream);
+        eval({x, x_padded});
+        setenv(flag, "1", 1);
+        array y = matmul(x, w, stream);
+        eval({y});
+        setenv(flag, "0", 1);
+        array y_ref = slice(
+            matmul(x_padded, w, stream), {0, 0}, {rows, N}, stream);
+        eval({y_ref});
+        synchronize(stream);
+        CHECK_EQ(y.shape(), Shape{rows, N});
+        CHECK(array_equal(y, y_ref, false, stream).item<bool>());
+      }
+    }
+
+    // pad_reaches_faster: padding only pays when the padded dims qualify
+    // a route the small-M shape cannot reach. K=4097 fails every
+    // k-multiple gate, so flag=1 must keep this product on the scalar
+    // tile rather than paying a copy and temporaries for the same
+    // kernel; the K=1024 NT product above qualifies the scalar-FMA (or
+    // a coopmat route where advertised), so its dispatch ends off the
+    // scalar tile.
+    {
+      constexpr int K2 = 4097;
+      array w2 = astype(
+          random::normal(Shape{K2, N}, float32, std::nullopt, stream),
+          bfloat16, stream);
+      array x2 = astype(
+          random::normal(Shape{24, K2}, float32, std::nullopt, stream),
+          bfloat16, stream);
+      eval({w2, x2});
+      setenv(flag, "1", 1);
+      array y2 = matmul(x2, w2, stream);
+      eval({y2});
+      omarchy::get_command_encoder(stream).synchronize();
+      const int64_t k_padded =
+          omarchy::trace::counters().last_dispatched_kernel.load();
+      unsetenv(flag);
+      array y2_ref = matmul(x2, w2, stream);
+      eval({y2_ref});
+      omarchy::get_command_encoder(stream).synchronize();
+      CHECK_EQ(k_padded,
+               omarchy::trace::counters().last_dispatched_kernel.load());
+      synchronize(stream);
+      CHECK(array_equal(y2, y2_ref, false, stream).item<bool>());
+
+      array x3 = astype(
+          random::normal(Shape{24, K}, float32, std::nullopt, stream),
+          bfloat16, stream);
+      eval({x3});
+      setenv(flag, "1", 1);
+      array y3 = matmul(x3, w_nt_view, stream);
+      eval({y3});
+      omarchy::get_command_encoder(stream).synchronize();
+      CHECK_NE(omarchy::trace::counters().last_dispatched_kernel.load(),
+               static_cast<int64_t>(omarchy::ComputeKernel::MatmulBF16));
+      unsetenv(flag);
+    }
+  }
+  unsetenv(flag);
+}
+
 // The Intel-shaped bf16 coopmat QMM prefill (QmmPrefillIntelBF16) is
 // default-on only for the Intel Arc parts it was measured on: Apple
 // and NVIDIA names keep the shipped default, so their dispatch paths
@@ -10823,6 +11156,9 @@ TEST_CASE("intel QMM prefill: the part and env rules") {
 TEST_CASE("bf16 Q4 two-pass prefill equals the dequantize and dense matmul composition") {
   EnvGuard fused_guard("MLX_OMARCHY_QMM_FUSED_Q4");
   setenv("MLX_OMARCHY_QMM_FUSED_Q4", "0", 1);  // the two-pass route itself
+  // The [N, K] two-pass route; the K x N layout has its own case.
+  EnvGuard kn_guard("MLX_OMARCHY_QMM_BF16W_KN");
+  setenv("MLX_OMARCHY_QMM_BF16W_KN", "0", 1);
   if (!compute_available()) {
     return;
   }
@@ -10938,6 +11274,9 @@ TEST_CASE("bf16 Q4 two-pass prefill equals the dequantize and dense matmul compo
 TEST_CASE("bf16 Q4 two-pass prefill rank-2 x and batched x match composition") {
   EnvGuard fused_guard("MLX_OMARCHY_QMM_FUSED_Q4");
   setenv("MLX_OMARCHY_QMM_FUSED_Q4", "0", 1);  // the two-pass route itself
+  // The [N, K] two-pass route; the K x N layout has its own case.
+  EnvGuard kn_guard("MLX_OMARCHY_QMM_BF16W_KN");
+  setenv("MLX_OMARCHY_QMM_BF16W_KN", "0", 1);
   if (!compute_available()) {
     return;
   }
@@ -11006,9 +11345,91 @@ TEST_CASE("bf16 Q4 two-pass prefill rank-2 x and batched x match composition") {
   unsetenv("MLX_OMARCHY_QMM_BF16W");
 }
 
+TEST_CASE("bf16 Q4 two-pass prefill: K x N weight layout equals the N x K route") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  const bool coopmat_reachable = caps.cooperative_matrix_f32_8 &&
+      caps.subgroup_size == 32 && !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
+      (32u * 16u + 16u * 32u) * sizeof(float) <=
+          caps.max_compute_shared_memory_size;
+  if (!coopmat_reachable) {
+    skip("the two-pass route needs the cooperative-matrix qmm route");
+    return;
+  }
+  EnvGuard fused_guard("MLX_OMARCHY_QMM_FUSED_Q4");
+  unsetenv("MLX_OMARCHY_QMM_FUSED_Q4");
+  EnvGuard kn_guard("MLX_OMARCHY_QMM_BF16W_KN");
+  EnvGuard bf16w_guard("MLX_OMARCHY_QMM_BF16W");
+  setenv("MLX_OMARCHY_QMM_BF16W", "1", 1);
+  Stream stream = gpu_stream();
+  const int group_size = 64, bits = 4, k = 384, n = 640;
+  std::mt19937 gen(20261204);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::vector<float> matrix(static_cast<size_t>(n) * k);
+  for (auto& v : matrix) {
+    v = dist(gen);
+  }
+  HostQuantizedWeights host =
+      host_affine_quantize(matrix, n, k, group_size, bits);
+  host.scales = round_trip(stream, host.scales, bfloat16);
+  host.biases = round_trip(stream, host.biases, bfloat16);
+  array w_words(host.words.begin(), Shape{n, k * bits / 32}, uint32);
+  array scales(host.scales.begin(), Shape{n, k / group_size}, bfloat16);
+  array biases(host.biases.begin(), Shape{n, k / group_size}, bfloat16);
+  // The dense kernel a row-major [K, N] bf16 right operand dispatches.
+  array deq = dequantize(w_words, scales, biases, group_size, bits, "affine",
+      std::nullopt, std::nullopt, stream);
+  array deq_kn = contiguous(transpose(deq, {1, 0}, stream), false, stream);
+  eval({w_words, scales, biases, deq_kn});
+  auto run = [&](const array& x, const char* kn) {
+    setenv("MLX_OMARCHY_QMM_BF16W_KN", kn, 1);
+    array out = quantized_matmul(
+        x, w_words, scales, biases, true, group_size, bits, "affine", stream);
+    out.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const int64_t dispatched =
+        omarchy::trace::counters().last_dispatched_kernel.load();
+    REQUIRE_MESSAGE(evaluation_error(out).empty(), evaluation_error(out));
+    return std::pair{readback_f32(stream, out), dispatched};
+  };
+  // 1024 and 600 rows of a rank-3 x, a rank-2 x, and a batched {2, 520} x.
+  for (Shape shape : {Shape{1, 1024, k}, Shape{1, 600, k}, Shape{700, k},
+                      Shape{2, 520, k}}) {
+    size_t elems = 1;
+    for (int d : shape) {
+      elems *= static_cast<size_t>(d);
+    }
+    std::vector<float> xv(elems);
+    for (auto& v : xv) {
+      v = dist(gen);
+    }
+    array x(xv.begin(), shape, bfloat16);
+    eval(x);
+    array ref = matmul(x, deq_kn, stream);
+    ref.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const int64_t nn_kernel =
+        omarchy::trace::counters().last_dispatched_kernel.load();
+    std::vector<float> reference = readback_f32(stream, ref);
+    INFO("rank " << shape.size() << " rows " << shape[shape.size() - 2]);
+    auto [nk, nk_kernel] = run(x, "0");
+    auto [kn, kn_kernel] = run(x, "1");
+    CHECK_EQ(nk_kernel, dense_bf16_nt_kernel());
+    CHECK_EQ(kn_kernel, nn_kernel);
+    REQUIRE_EQ(kn.size(), nk.size());
+    CHECK(kn == reference);
+    CHECK(kn == nk);
+  }
+}
+
 TEST_CASE("bf16 Q4 two-pass encoder scratch is n by k bf16 on forced route") {
   EnvGuard fused_guard("MLX_OMARCHY_QMM_FUSED_Q4");
   setenv("MLX_OMARCHY_QMM_FUSED_Q4", "0", 1);  // the two-pass route itself
+  // The [N, K] two-pass route; the K x N layout has its own case.
+  EnvGuard kn_guard("MLX_OMARCHY_QMM_BF16W_KN");
+  setenv("MLX_OMARCHY_QMM_BF16W_KN", "0", 1);
   const int n = 4096;
   const int k = 4096;
   const int m = 1024;

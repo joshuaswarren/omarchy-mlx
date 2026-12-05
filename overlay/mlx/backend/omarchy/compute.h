@@ -2100,6 +2100,15 @@ enum class ComputeKernel : uint16_t {
   // prefill shapes (shaders/fast_add_rms_norm_bf16_vec4.comp, 256 threads,
   // single-pass register cache up to row_length == 8192).
   FastAddRmsNormBF16Vec4,
+  // SDPA_QROPE builds of the plain head-width-128 split-K pass 1
+  // (sdpa_decode_split_p1.comp -DSDPA_QROPE=1): the Q RMS norm + rotation
+  // folded into the Q load for every GQA repeat the route admits, the same
+  // contract as SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope on the 128-key
+  // block pass 1. Appended before Count.
+  SdpaDecodeSplitP1R1BF16Hd128Qrope,
+  SdpaDecodeSplitP1R2BF16Hd128Qrope,
+  SdpaDecodeSplitP1R4BF16Hd128Qrope,
+  SdpaDecodeSplitP1R8BF16Hd128Qrope,
   // Same head-width-128 split-K pass 1 for the remaining integer GQA
   // ratios (3, 5, 6 and 7 query heads per key-value head;
   // sdpa_decode_split_p1.comp -DSPLIT_R=N). No value-phase variant:
@@ -2114,7 +2123,60 @@ enum class ComputeKernel : uint16_t {
   // Bit-identical to ArgSortMergeU32/I32; appended before Count.
   ArgSortRadixU32,
   ArgSortRadixI32,
+
+
+  QmmPrefillCoopmatBF16Xbf16FullN,
+  QmmPrefillCoopmatM16BF16Xbf16FullN,
+  QmmPrefillCoopmatBF16Xbf16FullNQ4G32,
+  QmmPrefillCoopmatM16BF16Xbf16FullNQ4G32,
+  // MXFP4 (group-32 e8m0) port of the 1-row/lane NVFP4 gather GEMV lanes
+  // kernels (shaders/gather_qmm_mxfp4_lanes.comp): 8 or 16 lanes per output
+  // row, zero shared memory, zero barriers, loop-invariant scale byte select.
+  // Appended before Count.
+  GatherQmmMxfp4L8S8BF16,
+  GatherQmmMxfp4L16S8BF16,
   GegluBF16,
+  DequantQ4BF16T,
+  // Shared-KV 256-thread (64 Q rows, 16-key tiles) causal flash prefill for
+  // head_dim == 256 (shaders/sdpa_prefill_flash_steel_hd256.comp): streams Q
+  // from L1, stages 16-key K and V tiles into separate 8,192 B s_k/s_v buffers
+  // (16,384 B total, 2 barriers/tile) with register-resident online softmax and
+  // bf16 P*V. Appended before Count.
+  SdpaCausalFlashCoopmatBF16SteelHd256,
+  // Direct-bound 8x8x8 BF16 cooperative-matrix tiled sorted-expert affine
+  // prefill kernel (shaders/gather_qmm_tile_affine_coopmat8_bf16.comp):
+  // 32x64x32 tile with N-major uvec4 weight dequant and 128-bit uvec4 X
+  // staging, for devices advertising {BF16, BF16, F32} 8x8x8 coopmat.
+  // Appended before Count.
+  GatherQmmTileAffineCoopmat8BF16,
+  // Inkling split conv+norm variants with the NormApply tail folded into
+  // the last finishing chunk workgroup via a ticket in split_ticket_buf
+  // (0-ULP: same ascending partial sum + elementwise multiply).
+  // Appended before Count.
+  InklingPostAttnConvNormSplitApplySg32BF16,
+  InklingPostMlpConvResSplitApplySg32BF16,
+  // Inkling MoE router scores (vec4 sg32) with the TopK pass folded into
+  // the last finishing workgroup via a ticket in split_ticket_buf
+  // (0-ULP: same score bits, same SG32 selection order). Appended before
+  // Count.
+  InklingMoeRouterFusedVec4Sg32F32,
+  // Boolean-mask 256-thread (64 Q rows, 16-key tiles, 16,384 B s_k+s_v) flash
+  // prefill for head_dim == 256 with empty-tile skipping
+  // (shaders/sdpa_prefill_flash_steel_hd256_mask.comp). Appended before Count.
+  SdpaMaskFlashCoopmatBF16SteelHd256,
+  // 2-row-per-group vectorized (uvec4 K/Q, uint V/Y) 64-thread 8-lane GDN
+  // prefill recurrence (shaders/gated_delta_prefill_recur8_r2.comp): 0-ULP
+  // bit-identical to GatedDeltaPrefillRecur8BF16 on 8-aligned Q/K and
+  // 2-aligned V/Y offsets. Appended before Count.
+  GatedDeltaPrefillRecur8R2BF16,
+  // Pure n-fastest (RASTER_GM=1) twins of the SG8 K64 FullM / ShiftM
+  // prefill builds: consecutive flattened workgroups cover one row band
+  // before spilling, keeping the streamed A panel live-set at
+  // TILE_M * matrix_k * 4 bytes instead of 4x. Bit-identical per-output
+  // ascending-k chain; only the workgroup->tile assignment changes.
+  // Appended before Count.
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1,
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1,
   Count,
 };
 
