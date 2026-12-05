@@ -222,6 +222,28 @@ void main() {
     gs_factor = uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0;
   }
 
+  if ((params.flags & 8u) != 0u) {
+    uint half_n = n >> 1u;
+    [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; r += 2u) {
+      float tg = subgroupAdd(acc[r]);
+      float tu = subgroupAdd(acc[r + 1u]);
+      if (lane == 0u && (col0 + r + 1u) < n) {
+        if ((params.flags & 4u) != 0u) {
+          tg *= gs_factor;
+          tu *= gs_factor;
+        }
+        float g = uintBitsToFloat(uint(bf16_store(tg)) << 16u);
+        float u = uintBitsToFloat(uint(bf16_store(tu)) << 16u);
+        float g_cap = tanh(g / params.alpha) * params.alpha;
+        float u_cap = tanh(u / params.beta) * params.beta;
+        float sig = 1.0 / (1.0 + exp(-g));
+        output_data.values[params.output_offset + batch * half_n + ((col0 + r) >> 1u)] =
+            bf16_store(g_cap * sig * u_cap);
+      }
+    }
+    return;
+  }
+
   [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
     float total = subgroupAdd(acc[r]);
     if (lane == 0u && (col0 + r) < n) {

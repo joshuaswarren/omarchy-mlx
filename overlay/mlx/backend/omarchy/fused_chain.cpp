@@ -1087,6 +1087,19 @@ struct Bf16RouterMatmulFold {
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
 
+// Fused FP GatherQMM (nvfp4/mxfp4/mxfp8, m == 1) + InklingSwigluInterleaved:
+// skips the private GatherQMM node and dispatches the direct FP gather matvec
+// with flags bit 3 set to apply 0-ULP SoftcappedSwiGLU directly in registers.
+struct GatherFpSwigluFold {
+  array gather_node;
+  std::shared_ptr<Primitive> gather_prim;
+  std::vector<array> gather_inputs;
+  array swiglu_node;
+  float gate_cap{0.0f};
+  float up_cap{0.0f};
+  enum class State : uint8_t { pending, done, failed } state{State::pending};
+};
+
 struct EagerFusionState {
   std::unordered_map<std::uintptr_t, EagerRole> roles;
   std::unordered_map<std::uintptr_t, FusedChain> chains;
@@ -1144,6 +1157,9 @@ struct EagerFusionState {
   static constexpr uint32_t kRouterBf16wIdxMask = (1u << 31u) - 1u;
   TapeIndex<uint32_t> router_bf16w_roles;
   std::vector<Bf16RouterMatmulFold> router_bf16w_folds;
+  TapeIndex<size_t> gather_fp_swiglu_skip_roles;
+  TapeIndex<size_t> gather_fp_swiglu_roles;
+  std::vector<GatherFpSwigluFold> gather_fp_swiglu_folds;
 
   void prepare(std::size_t tape_size) {
     gemv_roles.prepare(tape_size);
@@ -1171,6 +1187,8 @@ struct EagerFusionState {
     gather_swiglu_skip_roles.prepare(tape_size);
     gather_swiglu_roles.prepare(tape_size);
     router_bf16w_roles.prepare(tape_size);
+    gather_fp_swiglu_skip_roles.prepare(tape_size);
+    gather_fp_swiglu_roles.prepare(tape_size);
     norm_norm_roles.prepare(tape_size);
   }
 
@@ -1195,6 +1213,7 @@ struct EagerFusionState {
     unit_weight_folds.clear();
     gather_swiglu_folds.clear();
     router_bf16w_folds.clear();
+    gather_fp_swiglu_folds.clear();
     sdpa_transpose_folds.clear();
     sdpa_transpose_plans.clear();
     sdpa_transpose_skip_roles.clear();
@@ -1761,6 +1780,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_RMSNORM_UNIT_WEIGHT"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_SWIGLU"));
   mix_env(omarchy::env_str("MLX_OMARCHY_ROUTER_BF16W_FUSE"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_FP_SWIGLU"));
 }
 
 constexpr uint32_t kExternalSlotBit = 0x80000000u;
@@ -1875,6 +1895,10 @@ FoldPlanKey compute_fold_plan_key_impl(
       h.mix(b0);
       h.mix(b1);
       h.mix(b2);
+    } else if (*ti == typeid(fast::InklingSwigluInterleaved)) {
+      const auto& sp = static_cast<const fast::InklingSwigluInterleaved&>(p);
+      h.mix_float(sp.gate_cap());
+      h.mix_float(sp.up_cap());
     } else if (*ti == typeid(fast::RMSNorm)) {
       h.mix_float(static_cast<const fast::RMSNorm&>(p).state().second);
     } else if (*ti == typeid(fast::RoPE)) {
@@ -2199,6 +2223,13 @@ struct Bf16RouterMatmulTmpl {
   std::vector<uint32_t> replay_indices;
 };
 
+struct GatherFpSwigluTmpl {
+  uint32_t gather_idx{0};
+  uint32_t swiglu_idx{0};
+  float gate_cap{0.0f};
+  float up_cap{0.0f};
+};
+
 struct FoldPlanTemplate {
   std::vector<RoleTmpl> roles;
   std::vector<GemvGroupTmpl> gemv_groups;
@@ -2219,6 +2250,7 @@ struct FoldPlanTemplate {
   std::vector<UnitWeightTmpl> unit_weight_folds;
   std::vector<GatherQmmSwigluTmpl> gather_swiglu_folds;
   std::vector<Bf16RouterMatmulTmpl> router_bf16w_folds;
+  std::vector<GatherFpSwigluTmpl> gather_fp_swiglu_folds;
 };
 
 struct FoldPlanCacheEntry {
@@ -3095,6 +3127,18 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
         std::move(replay_indices)});
   }
 
+  // 16. Fused FP GatherQMM + InklingSwigluInterleaved folds.
+  tmpl.gather_fp_swiglu_folds.reserve(state.gather_fp_swiglu_folds.size());
+  for (const auto& f : state.gather_fp_swiglu_folds) {
+    auto g_idx = find_tape_pos(f.gather_node.id(), id_map);
+    auto s_idx = find_tape_pos(f.swiglu_node.id(), id_map);
+    if (!g_idx || !s_idx) {
+      return std::nullopt;
+    }
+    tmpl.gather_fp_swiglu_folds.push_back(
+        GatherFpSwigluTmpl{*g_idx, *s_idx, f.gate_cap, f.up_cap});
+  }
+
   return tmpl;
 }
 
@@ -3776,6 +3820,27 @@ bool instantiate_fold_plan(
         Bf16RouterMatmulFold::State::pending});
   }
 
+  // 16. Fused FP GatherQMM + InklingSwigluInterleaved folds.
+  state.gather_fp_swiglu_folds.reserve(tmpl.gather_fp_swiglu_folds.size());
+  for (size_t fi = 0; fi < tmpl.gather_fp_swiglu_folds.size(); ++fi) {
+    const auto& ft = tmpl.gather_fp_swiglu_folds[fi];
+    const array& gather_node = tape[ft.gather_idx];
+    const array& swiglu_node = tape[ft.swiglu_idx];
+    if (!rope_norm_fold_node_private(gather_node, 1)) {
+      return false;
+    }
+    state.gather_fp_swiglu_skip_roles.put_if_absent(gather_node.id(), fi);
+    state.gather_fp_swiglu_roles.put_if_absent(swiglu_node.id(), fi);
+    state.gather_fp_swiglu_folds.push_back(GatherFpSwigluFold{
+        gather_node,
+        gather_node.primitive_ptr(),
+        gather_node.inputs(),
+        swiglu_node,
+        ft.gate_cap,
+        ft.up_cap,
+        GatherFpSwigluFold::State::pending});
+  }
+
   return true;
 }
 
@@ -3874,7 +3939,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           is_op(&node, typeid(fast::ScaledDotProductAttention)) ||
           is_op(&node, typeid(Reduce)) ||
           is_op(&node, typeid(Softmax)) ||
-          is_op(&node, typeid(Tanh))) {
+          is_op(&node, typeid(Tanh)) ||
+          is_op(&node, typeid(fast::InklingSwigluInterleaved))) {
         anchor = true;
         break;
       }
@@ -7713,6 +7779,72 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
     }
   }
+  // Fused FP GatherQMM (nvfp4/mxfp4/mxfp8, m == 1) + InklingSwigluInterleaved:
+  // skips private GatherQMM nodes feeding InklingSwigluInterleaved directly and
+  // computes 0-ULP SoftcappedSwiGLU inside the GatherQMM store epilogue.
+  // Default ON; MLX_OMARCHY_GATHER_FP_SWIGLU=0 disables.
+  {
+    const char* gfs_env = omarchy::env_str("MLX_OMARCHY_GATHER_FP_SWIGLU");
+    const bool gfs_enabled =
+        (gfs_env == nullptr || gfs_env[0] == '\0' ||
+         std::strcmp(gfs_env, "0") != 0);
+    if (gfs_enabled) {
+      auto use_count = [&](const array& value) {
+        auto* it = uses.find(value.id());
+        return it == nullptr ? size_t{0} : *it;
+      };
+      for (const auto& swiglu_node : tape) {
+        if (!is_op(&swiglu_node, typeid(fast::InklingSwigluInterleaved)) ||
+            claimed.count(swiglu_node.id()) ||
+            swiglu_node.dtype() != bfloat16 ||
+            swiglu_node.inputs().size() != 1 || swiglu_node.ndim() < 2) {
+          continue;
+        }
+        const array* gather = lookup(swiglu_node.inputs()[0]);
+        if (gather == nullptr || !is_op(gather, typeid(GatherQMM)) ||
+            claimed.count(gather->id()) || gather->dtype() != bfloat16 ||
+            gather->primitive().stream() != swiglu_node.primitive().stream() ||
+            use_count(*gather) != 1 || !rope_norm_fold_node_private(*gather, 1) ||
+            gather->ndim() < 2 || gather->shape(-2) != 1 ||
+            gather->shape(-1) != swiglu_node.shape(-1) * 2) {
+          continue;
+        }
+        const auto [group_size, bits, mode, transpose, left_sorted, right_sorted] =
+            static_cast<const GatherQMM&>(gather->primitive()).state();
+        (void)left_sorted;
+        if (!transpose || mode == QuantizationMode::Affine || right_sorted) {
+          continue;
+        }
+        const bool fp_layout_ok =
+            (bits == 4 && (group_size == 16 || group_size == 32)) ||
+            (bits == 8 && group_size == 32);
+        const bool has_gs =
+            (mode == QuantizationMode::Nvfp4 && gather->inputs().size() == 6);
+        if (!fp_layout_ok || (gather->inputs().size() != 5 && !has_gs)) {
+          continue;
+        }
+        const array& lhs = gather->inputs()[3 + (has_gs ? 1 : 0)];
+        if (lhs.size() == 0 || lhs.size() >= 16) {
+          continue;
+        }
+        const auto& sp = static_cast<const fast::InklingSwigluInterleaved&>(
+            swiglu_node.primitive());
+        const size_t fi = state->gather_fp_swiglu_folds.size();
+        state->gather_fp_swiglu_skip_roles.put_if_absent(gather->id(), fi);
+        state->gather_fp_swiglu_roles.put_if_absent(swiglu_node.id(), fi);
+        claimed.put_if_absent(gather->id(), 1);
+        claimed.put_if_absent(swiglu_node.id(), 1);
+        state->gather_fp_swiglu_folds.push_back(GatherFpSwigluFold{
+            *gather,
+            gather->primitive_ptr(),
+            gather->inputs(),
+            swiglu_node,
+            sp.gate_cap(),
+            sp.up_cap(),
+            GatherFpSwigluFold::State::pending});
+      }
+    }
+  }
   if (use_cache) {
     if (auto tmpl = extract_fold_plan_template(*state, tape, key_id_map)) {
       fold_plan_cache_insert(plan_key, std::move(*tmpl));
@@ -9354,6 +9486,41 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       fold.replay.clear();
       return false;
     }
+  }
+  if (auto skip = eager_state->gather_fp_swiglu_skip_roles.find(node.id());
+      skip != nullptr) {
+    return eager_state->gather_fp_swiglu_folds[*skip].state !=
+        GatherFpSwigluFold::State::failed;
+  }
+  if (auto git = eager_state->gather_fp_swiglu_roles.find(node.id());
+      git != nullptr) {
+    auto& fold = eager_state->gather_fp_swiglu_folds[*git];
+    if (fold.state == GatherFpSwigluFold::State::done) {
+      return true;
+    }
+    if (fold.state == GatherFpSwigluFold::State::failed) {
+      return false;
+    }
+    if (fold.gather_prim &&
+        dispatch_gather_qmm_fp_swiglu(
+            *fold.gather_prim,
+            fold.gather_inputs,
+            fold.gather_node.dtype(),
+            node,
+            fold.gate_cap,
+            fold.up_cap,
+            stream)) {
+      fold.state = GatherFpSwigluFold::State::done;
+      return true;
+    }
+    fold.state = GatherFpSwigluFold::State::failed;
+    auto& encoder = get_command_encoder(stream);
+    for (const auto& input : fold.gather_inputs) {
+      encoder.add_temporary(input);
+    }
+    std::vector<array> g_outs{fold.gather_node};
+    fold.gather_prim->eval_gpu(fold.gather_inputs, g_outs);
+    return false;
   }
   if (auto skip = eager_state->sdpa_transpose_skip_roles.find(node.id());
       skip != eager_state->sdpa_transpose_skip_roles.end()) {
