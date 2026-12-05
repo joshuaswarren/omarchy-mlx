@@ -963,6 +963,7 @@
 #include "ergo_moe_combine_f16.h"
 #include "moe_weighted_sum_bf16.h"
 #include "moe_softmax_topk_renorm_bf16.h"
+#include "geglu_bf16.h"
 #include "ergo_post_res_norm_bf16.h"
 #include "fast_rms_norm_f16.h"
 #include "fast_rms_norm_bf16.h"
@@ -3215,6 +3216,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {moe_weighted_sum_bf16, moe_weighted_sum_bf16_size};
     case ComputeKernel::MoeSoftmaxTopkRenormBF16:
       return {moe_softmax_topk_renorm_bf16, moe_softmax_topk_renorm_bf16_size};
+    case ComputeKernel::GegluBF16:
+      return {geglu_bf16, geglu_bf16_size};
     case ComputeKernel::ErgoPostResNormBF16:
       return {ergo_post_res_norm_bf16, ergo_post_res_norm_bf16_size};
     case ComputeKernel::InklingRelMaskBF16:

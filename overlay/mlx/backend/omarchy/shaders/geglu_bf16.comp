@@ -1,0 +1,106 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Vectorized 8-bf16 (16-byte uvec4) fused gelu_approx / GeGLU kernel:
+//   gelu_approx(x) = (0.5 * x) * (1.0 + tanh(c_sqrt2pi * (x + c_cubic * x^3)))
+//   GeGLU(gate, up) = gelu_approx(gate) * up   (when (params.flags & 1u) != 0u)
+//
+// Rounds every intermediate to bfloat16 (round-to-nearest-even) matching the
+// unfused eager ElementwiseBF16 / BinarySimpleBF16 / BinaryVecBF16 sequence
+// bit-for-bit (0-ULP). Uses pure 32-bit uvec4 SSBO loads/stores (no 16-bit
+// storage extension required) and a grid-stride loop over 8-element vectors.
+
+#version 460
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer GateBuf {
+  uvec4 data[];
+} gate_buf;
+
+layout(set = 0, binding = 1, std430) readonly buffer UpBuf {
+  uvec4 data[];
+} up_buf;
+
+layout(set = 0, binding = 2, std430) writeonly buffer OutBuf {
+  uvec4 data[];
+} out_buf;
+
+layout(push_constant) uniform Params {
+  uint count;          // number of uvec4 vectors (total bf16 elements / 8)
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;     // gate uvec4 offset (byte_offset / 16)
+  uint rhs_offset;     // up uvec4 offset (byte_offset / 16)
+  uint output_offset;  // out uvec4 offset (byte_offset / 16)
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;          // bit 0: 1 = GeGLU (multiply by up), 0 = standalone gelu_approx
+  float alpha;         // bf16-widened cubic coefficient (0.0446777344)
+  float beta;          // bf16-widened sqrt(2/pi) coefficient (0.796875)
+} params;
+
+uint bf16_bits(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return ((bits >> 16u) | 0x40u) & 0xFFFFu;
+  }
+  return ((bits + 0x7FFFu + ((bits >> 16u) & 1u)) >> 16u) & 0xFFFFu;
+}
+
+float bf16_round(float value) {
+  return uintBitsToFloat(bf16_bits(value) << 16u);
+}
+
+uint eval_one(float x, float u, bool has_up, float c_cubic, float c_sqrt2pi) {
+  float hx = bf16_round(x * 0.5);
+  // Matches elementwise.comp float_power(x, 3.0): magnitude * (magnitude * magnitude)
+  // with odd sign preserved, and 1.0 when x == 1.0.
+  float x3 = bf16_round(x * (x * x));
+  float ax3 = bf16_round(x3 * c_cubic);
+  float inner = bf16_round(x + ax3);
+  float scaled = bf16_round(inner * c_sqrt2pi);
+  float th = bf16_round(tanh(scaled));
+  float one_p = bf16_round(th + 1.0);
+  float g = bf16_round(hx * one_p);
+  float res = has_up ? bf16_round(g * u) : g;
+  return bf16_bits(res);
+}
+
+uint eval_pair(uint gw, uint uw, bool has_up, float c_cubic, float c_sqrt2pi) {
+  float g0 = uintBitsToFloat((gw & 0xFFFFu) << 16u);
+  float g1 = uintBitsToFloat(gw & 0xFFFF0000u);
+  float u0 = has_up ? uintBitsToFloat((uw & 0xFFFFu) << 16u) : 0.0;
+  float u1 = has_up ? uintBitsToFloat(uw & 0xFFFF0000u) : 0.0;
+  uint o0 = eval_one(g0, u0, has_up, c_cubic, c_sqrt2pi);
+  uint o1 = eval_one(g1, u1, has_up, c_cubic, c_sqrt2pi);
+  return o0 | (o1 << 16u);
+}
+
+void main() {
+  const uint vec_count = params.count;
+  const uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+  const bool has_up = (params.flags & 1u) != 0u;
+  const float c_cubic = params.alpha;
+  const float c_sqrt2pi = params.beta;
+
+  for (uint idx = gl_GlobalInvocationID.x; idx < vec_count; idx += stride) {
+    uvec4 g = gate_buf.data[params.lhs_offset + idx];
+    uvec4 u = has_up ? up_buf.data[params.rhs_offset + idx] : uvec4(0u);
+    uvec4 o;
+    o.x = eval_pair(g.x, u.x, has_up, c_cubic, c_sqrt2pi);
+    o.y = eval_pair(g.y, u.y, has_up, c_cubic, c_sqrt2pi);
+    o.z = eval_pair(g.z, u.z, has_up, c_cubic, c_sqrt2pi);
+    o.w = eval_pair(g.w, u.w, has_up, c_cubic, c_sqrt2pi);
+    out_buf.data[params.output_offset + idx] = o;
+    if (vec_count - idx <= stride) {
+      break;
+    }
+  }
+}

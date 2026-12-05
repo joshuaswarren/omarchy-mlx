@@ -2115,10 +2115,12 @@ enum class ComputeKernel : uint16_t {
   ArgSortRadixU32,
   ArgSortRadixI32,
 
+
   QmmPrefillCoopmatBF16Xbf16FullN,
   QmmPrefillCoopmatM16BF16Xbf16FullN,
   QmmPrefillCoopmatBF16Xbf16FullNQ4G32,
   QmmPrefillCoopmatM16BF16Xbf16FullNQ4G32,
+  GegluBF16,
   Count,
 };
 
