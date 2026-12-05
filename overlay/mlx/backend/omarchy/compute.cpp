@@ -868,6 +868,9 @@
 #include "inkling_post_attn_conv_norm_sg32_bf16.h"
 #include "inkling_post_mlp_conv_res_sg32_bf16.h"
 #include "inkling_post_attn_conv_norm_split_sg32_bf16.h"
+#include "inkling_post_attn_conv_norm_split_apply_sg32_bf16.h"
+#include "inkling_post_mlp_conv_res_split_apply_sg32_bf16.h"
+#include "inkling_moe_router_fused_vec4_sg32_f32.h"
 #include "inkling_post_mlp_conv_res_split_sg32_bf16.h"
 #include "inkling_norm_apply_f32.h"
 #include "depth_attention_norm_bf16.h"
@@ -3285,6 +3288,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {inkling_post_attn_conv_norm_split_sg32_bf16, inkling_post_attn_conv_norm_split_sg32_bf16_size};
     case ComputeKernel::InklingPostMlpConvResSplitSg32BF16:
       return {inkling_post_mlp_conv_res_split_sg32_bf16, inkling_post_mlp_conv_res_split_sg32_bf16_size};
+    case ComputeKernel::InklingPostAttnConvNormSplitApplySg32BF16:
+      return {inkling_post_attn_conv_norm_split_apply_sg32_bf16, inkling_post_attn_conv_norm_split_apply_sg32_bf16_size};
+    case ComputeKernel::InklingPostMlpConvResSplitApplySg32BF16:
+      return {inkling_post_mlp_conv_res_split_apply_sg32_bf16, inkling_post_mlp_conv_res_split_apply_sg32_bf16_size};
+    case ComputeKernel::InklingMoeRouterFusedVec4Sg32F32:
+      return {inkling_moe_router_fused_vec4_sg32_f32, inkling_moe_router_fused_vec4_sg32_f32_size};
     case ComputeKernel::InklingNormApplyF32:
       return {inkling_norm_apply_f32, inkling_norm_apply_f32_size};
     case ComputeKernel::DepthAttentionNormBF16:
