@@ -17123,6 +17123,294 @@ bool dispatch_norm_norm_pair(
   return true;
 }
 
+bool dispatch_gather_qmm_fp_swiglu(
+    const Primitive& gather_prim,
+    const std::vector<array>& inputs,
+    Dtype gather_dtype,
+    array& swiglu_out,
+    float gate_cap,
+    float up_cap,
+    const Stream& stream) {
+  if (typeid(gather_prim) != typeid(GatherQMM)) {
+    return false;
+  }
+  const auto [group_size, bits, mode, transpose, left_sorted, right_sorted] =
+      static_cast<const GatherQMM&>(gather_prim).state();
+  (void)left_sorted;
+  if (!transpose || mode == QuantizationMode::Affine ||
+      gather_dtype != bfloat16 || swiglu_out.dtype() != bfloat16 ||
+      swiglu_out.size() == 0) {
+    return false;
+  }
+  const bool has_gs =
+      (mode == QuantizationMode::Nvfp4 && inputs.size() == 6);
+  if (inputs.size() != 5 && !has_gs) {
+    return false;
+  }
+  const array& x = inputs[0];
+  const array& w = inputs[1];
+  const array& scales = inputs[2];
+  const array* gs_ptr = has_gs ? &inputs[3] : nullptr;
+  const array& lhs = inputs[3 + (has_gs ? 1 : 0)];
+  const array& rhs = inputs[4 + (has_gs ? 1 : 0)];
+
+  const bool fp_layout_ok =
+      (bits == 4 && group_size == 32 && gs_ptr == nullptr) ||
+      (bits == 4 && group_size == 16) ||
+      (bits == 8 && group_size == 32 && gs_ptr == nullptr);
+  if (!fp_layout_ok) {
+    return false;
+  }
+  if (x.dtype() != bfloat16 || w.dtype() != uint32 || scales.dtype() != uint8 ||
+      lhs.dtype() != uint32 || rhs.dtype() != uint32) {
+    return false;
+  }
+  if (gs_ptr != nullptr &&
+      (gs_ptr->dtype() != float32 || gs_ptr->size() == 0)) {
+    return false;
+  }
+  if (!x.flags().row_contiguous || !w.flags().row_contiguous ||
+      !scales.flags().row_contiguous || !lhs.flags().row_contiguous ||
+      !rhs.flags().row_contiguous ||
+      (gs_ptr != nullptr && !gs_ptr->flags().row_contiguous)) {
+    return false;
+  }
+  if (x.ndim() < 2 || w.ndim() < 2 || scales.ndim() != w.ndim() ||
+      lhs.shape() != rhs.shape() || swiglu_out.ndim() < 1) {
+    return false;
+  }
+  const int k = x.shape(-1);
+  const int m = x.shape(-2);
+  const int n = w.shape(-2);
+  if (m != 1 || k <= 0 || n <= 0 || (n & 1) != 0 ||
+      swiglu_out.shape(-1) != n / 2) {
+    return false;
+  }
+  if (w.shape(-1) * 32 / bits != k || scales.shape(-2) != n ||
+      scales.shape(-1) * group_size != k ||
+      !std::equal(
+          w.shape().begin(), w.shape().end() - 2, scales.shape().begin())) {
+    return false;
+  }
+  const size_t index_count = lhs.size();
+  // Keep multi-token Group4 / tiled prefill paths (index_count >= 16) on
+  // their own routes; single-token MoE decode has index_count == top_k < 16.
+  if (index_count == 0 || index_count >= 16 || right_sorted ||
+      swiglu_out.size() != index_count * static_cast<size_t>(n / 2)) {
+    return false;
+  }
+  if (x.offset() % 2 != 0 || w.offset() % 4 != 0 || scales.offset() % 4 != 0 ||
+      lhs.offset() % 4 != 0 || rhs.offset() % 4 != 0 ||
+      (gs_ptr != nullptr && gs_ptr->offset() % 4 != 0)) {
+    return false;
+  }
+  const size_t lhs_off = x.offset() / 2;
+  const size_t rhs_off = w.offset() / 4;
+  if ((lhs_off % 8u) != 0u || (rhs_off % 2u) != 0u) {
+    return false;
+  }
+  constexpr size_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  if (lhs_off > kMaxU32 || rhs_off > kMaxU32 || scales.size() > kMaxU32 ||
+      scales.offset() / 4 > kMaxU32 || lhs.offset() / 4 > kMaxU32 ||
+      rhs.offset() / 4 > kMaxU32 ||
+      (gs_ptr != nullptr && gs_ptr->offset() / 4 > kMaxU32)) {
+    return false;
+  }
+  if (gs_ptr != nullptr && gs_ptr->size() > 1) {
+    size_t experts = 1;
+    for (int axis = 0; axis + 2 < w.ndim(); ++axis) {
+      experts *= static_cast<size_t>(w.shape(axis));
+    }
+    if (gs_ptr->size() < experts) {
+      return false;
+    }
+  }
+
+  auto& encoder = get_command_encoder(stream);
+  const auto& fp_caps = encoder.device().capabilities();
+  const auto& fp_hw = encoder.device().hardware_capabilities();
+  const char* direct_env = env_str("MLX_OMARCHY_GATHER_QMM_DIRECT");
+  if (direct_env != nullptr && direct_env[0] == '0') {
+    return false;
+  }
+  if (!gather_qmm_sub_fp_default_part(fp_caps.device_name) ||
+      encoder.device().compute().binding_limit() < 7 ||
+      !fp_caps.storage_buffer_16bit_access ||
+      (fp_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) ==
+          0u ||
+      !(fp_caps.subgroup_size == 32u ||
+        fp_caps.subgroup_size_32_admitted_max_wg >= 256u) ||
+      fp_caps.max_compute_work_group_invocations < 256u ||
+      fp_caps.max_compute_work_group_size[0] < 256u) {
+    return false;
+  }
+
+  ComputeKernel kernel = ComputeKernel::Count;
+  uint64_t cols_per_wg = 0;
+  bool needs_shuffle = false;
+  if (bits == 4) {
+    const char* fp4_lut_env = env_str("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
+    if (fp4_lut_env != nullptr && fp4_lut_env[0] == '0') {
+      return false;
+    }
+    const bool is_nvfp4 = (group_size == 16);
+    const bool aligned_scales = is_nvfp4 ? ((k % 64) == 0) : ((k % 128) == 0);
+    const bool fp4_shuffle_ok =
+        (fp_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
+    int fp4_lanes_mode =
+        (fp_caps.device_name.find("G17C") != std::string::npos ||
+         fp_caps.device_name.find("G13C") != std::string::npos)
+            ? 8
+            : 32;
+    if (const char* s = env_str("MLX_OMARCHY_GATHER_NVFP4_LANES");
+        s != nullptr && s[0] != '\0') {
+      if (std::strcmp(s, "0") == 0 || std::strcmp(s, "32") == 0) {
+        fp4_lanes_mode = 32;
+      } else if (std::strcmp(s, "16") == 0) {
+        fp4_lanes_mode = 16;
+      } else if (std::strcmp(s, "8") == 0) {
+        fp4_lanes_mode = 8;
+      }
+    }
+    int fp4_mx_lanes_mode =
+        (fp_caps.device_name.find("G17C") != std::string::npos ||
+         fp_caps.device_name.find("G13C") != std::string::npos)
+            ? 16
+            : 32;
+    if (const char* s = env_str("MLX_OMARCHY_GATHER_MXFP4_LANES");
+        s != nullptr && s[0] != '\0') {
+      if (std::strcmp(s, "0") == 0 || std::strcmp(s, "32") == 0) {
+        fp4_mx_lanes_mode = 32;
+      } else if (std::strcmp(s, "16") == 0) {
+        fp4_mx_lanes_mode = 16;
+      } else if (std::strcmp(s, "8") == 0) {
+        fp4_mx_lanes_mode = 8;
+      }
+    }
+    if (is_nvfp4 && aligned_scales && fp4_shuffle_ok &&
+        (fp4_lanes_mode == 8 || fp4_lanes_mode == 16)) {
+      kernel = (fp4_lanes_mode == 8) ? ComputeKernel::GatherQmmNvfp4L8S8BF16
+                                     : ComputeKernel::GatherQmmNvfp4L16S8BF16;
+      cols_per_wg = (fp4_lanes_mode == 8) ? 32u : 16u;
+      needs_shuffle = true;
+    } else if (!is_nvfp4 && aligned_scales && fp4_shuffle_ok &&
+               (fp4_mx_lanes_mode == 8 || fp4_mx_lanes_mode == 16)) {
+      kernel = (fp4_mx_lanes_mode == 8) ? ComputeKernel::GatherQmmMxfp4L8S8BF16
+                                        : ComputeKernel::GatherQmmMxfp4L16S8BF16;
+      cols_per_wg = (fp4_mx_lanes_mode == 8) ? 32u : 16u;
+      needs_shuffle = true;
+    } else {
+      const bool fp4_w2_r4_part =
+          gather_qmm_fp4_w2_default_part(fp_caps.device_name);
+      const char* fp4_r2_str = env_str("MLX_OMARCHY_GATHER_FP4_R2");
+      const int fp4_r2_env = (fp4_r2_str == nullptr || fp4_r2_str[0] == '\0')
+          ? -1
+          : (fp4_r2_str[0] == '0' ? 0 : 1);
+      const bool use_fp4_r2 = is_nvfp4 && aligned_scales &&
+          (fp4_r2_env > 0 || (fp4_r2_env < 0 && !fp4_w2_r4_part));
+      if (!use_fp4_r2 && !fp4_w2_r4_part) {
+        return false;
+      }
+      kernel = use_fp4_r2
+          ? ComputeKernel::GatherQmmNvfp4W2R2S8BF16
+          : (aligned_scales
+                 ? (is_nvfp4 ? ComputeKernel::GatherQmmNvfp4W2R4S8BF16
+                             : ComputeKernel::GatherQmmMxfp4W2R4S8BF16)
+                 : ComputeKernel::GatherQmmFp4W2R4S8BF16);
+      cols_per_wg = use_fp4_r2 ? 16u : 32u;
+    }
+  } else {
+    const char* mxfp8_w4_env = env_str("MLX_OMARCHY_GATHER_QMM_MXFP8_W4");
+    if ((mxfp8_w4_env != nullptr && mxfp8_w4_env[0] == '0') || (k % 128) != 0 ||
+        (rhs_off % 4u) != 0u) {
+      return false;
+    }
+    kernel = ComputeKernel::GatherQmmMxfp8W4R4S8BF16;
+    cols_per_wg = 32u;
+  }
+
+  const uint64_t wg_per_batch =
+      (static_cast<uint64_t>(n) + cols_per_wg - 1u) / cols_per_wg;
+  const uint64_t total_wgs_u64 =
+      static_cast<uint64_t>(index_count) * wg_per_batch;
+  if (total_wgs_u64 == 0 || total_wgs_u64 > kMaxU32) {
+    return false;
+  }
+  const uint32_t total_wgs = static_cast<uint32_t>(total_wgs_u64);
+
+  if (needs_shuffle) {
+    capsim::require_backed(
+        encoder.device(),
+        fp_caps,
+        true,
+        "GatherQmmFpLanesSwiglu",
+        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[SHUFFLE]+max_wg>=256",
+        (fp_hw.subgroup_size == 32u ||
+         fp_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+            (fp_hw.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) !=
+                0u &&
+            fp_hw.max_compute_work_group_invocations >= 256u &&
+            fp_hw.max_compute_work_group_size[0] >= 256u);
+  } else {
+    capsim::require_backed(
+        encoder.device(),
+        fp_caps,
+        true,
+        "GatherQmmFpW2Swiglu",
+        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
+        (fp_hw.subgroup_size == 32u ||
+         fp_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+            (fp_hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+                0u &&
+            fp_hw.max_compute_work_group_invocations >= 256u &&
+            fp_hw.max_compute_work_group_size[0] >= 256u);
+  }
+
+  swiglu_out.set_data(allocate_omarchy(swiglu_out.nbytes()));
+  const std::string tag = "GatherQmmFpSwiglu";
+  ComputeParams params;
+  params.operation = static_cast<uint32_t>(bits);
+  params.reduce_size = static_cast<uint32_t>(group_size);
+  params.matrix_m = 1u;
+  params.matrix_n = static_cast<uint32_t>(n);
+  params.matrix_k = static_cast<uint32_t>(k);
+  params.lhs_offset = static_cast<uint32_t>(lhs_off);
+  params.rhs_offset = static_cast<uint32_t>(rhs_off);
+  params.output_offset =
+      checked_item_offset(swiglu_out, swiglu_out.size(), tag, swiglu_out);
+  params.shape[0] = static_cast<uint32_t>(index_count);
+  params.shape[2] = static_cast<uint32_t>(scales.offset() / 4);
+  params.in_strides[0] = static_cast<uint32_t>(lhs.offset() / 4);
+  params.out_strides[0] = static_cast<uint32_t>(rhs.offset() / 4);
+  params.flags = 1u | 8u;
+  if (gs_ptr != nullptr) {
+    if (gs_ptr->size() > 1) {
+      params.flags |= 2u;
+    }
+    params.flags |= 4u;
+    params.aux_size = static_cast<uint32_t>(gs_ptr->offset() / 4);
+  }
+  params.alpha = gate_cap;
+  params.beta = up_cap;
+
+  std::array<ComputeBinding, 7> fp_direct_bindings{
+      binding(x),
+      binding(scales),
+      binding(w),
+      binding(swiglu_out),
+      binding(lhs),
+      binding(rhs),
+      gs_ptr != nullptr ? binding(*gs_ptr) : binding(rhs)};
+  encoder.dispatch_compute(
+      kernel,
+      fp_direct_bindings,
+      params,
+      std::min(total_wgs, kMaxComputeGroupCountX),
+      1u,
+      (total_wgs + kMaxComputeGroupCountX - 1u) / kMaxComputeGroupCountX);
+  return true;
+}
+
 SliceUpdatePairDispatch dispatch_slice_update_pair(
     std::array<array, 2>& nodes,
     const Stream& stream) {
