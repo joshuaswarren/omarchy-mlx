@@ -1,0 +1,186 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// 8-lane subgroup specialization of the macOS-shape per-token
+// gated-delta-rule prefill scan — the Vulkan port of llama.cpp#33645's
+// lanes_8 Metal kernel (oMLX gated_delta.py's eight-lane mapping).
+// Each 32-lane subgroup owns FOUR (hv, dv) state rows, 8 lanes per row,
+// the row's Dk/8 = 16 f32 state elements in registers, and the kv/o
+// reductions are three XOR shuffles (masks 4/2/1) whose lanes stay
+// inside the row's 8-lane group — vs recur32's 32-lane subgroupAdd
+// tree (five steps):
+//
+//   state *= g                          (scalar decay per head)
+//   kv     = xor8(sum state * k)        (3-step shuffle tree)
+//   delta  = (v - kv) * beta
+//   state += k * delta
+//   o      = xor8(sum state * q)        (post-update state, like Metal)
+//   row-lane 0 stores y as bf16 RNE
+//
+// 128-thread workgroups carry sixteen rows (four per subgroup), a
+// quarter of the recur32 dispatch's workgroups for the same Hv * Dv
+// rows. Four rows share one subgroup's k/q/g/beta token loads through
+// the caches, exactly like the Metal kernel shares them across the
+// 8-lane groups. No shared memory, no barriers, no cooperative
+// matrices.
+//
+// Numerics: NOT bit-identical to the chunked scan, the exact scan, or
+// recur32 — per-lane accumulation covers 16 in-order elements and the
+// reduction tree is three shuffle steps instead of five. Same gate as
+// recur32: the fp64 reference tolerance of test_gdn_maskless_correctness
+// (y 0.02 abs, state 2e-4 abs). Dispatch (primitives.cpp) selects this
+// kernel inside the recur32 route for the maskless scalar-g square
+// bf16 Dk=Dv=128 shape on 32-lane subgroup devices with T >= 128 and
+// vec4-aligned h0/hf element offsets; MLX_OMARCHY_GDN_RECUR8=0 restores
+// the 32-lane recur32 kernel for A/B. Masked prefills keep the MASKED
+// recur32 build (the mask branch cost is real — see the recur32 note).
+
+#version 460
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Dk is 128 by the dispatch contract (GatedDeltaUpdate::use_fallback);
+// 8 lanes per row by the lanes_8 mapping, so each lane owns
+// Dk / 8 = 16 state elements (four vec4s, like the Metal kernel's
+// float4 state[4]).
+#define DK 128u
+#define RLANES 8u
+#define SLICE (DK / RLANES)
+#define ROWS_PER_SG 4u
+#define WG_THREADS 128u
+#define ROWS_PER_WG (WG_THREADS / RLANES)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer QBuf  { uint16_t v[]; } q_buf;
+layout(set = 0, binding = 1, std430) readonly buffer KBuf  { uint16_t v[]; } k_buf;
+layout(set = 0, binding = 2, std430) readonly buffer VBuf  { uint16_t v[]; } v_buf;
+layout(set = 0, binding = 3, std430) readonly buffer GBuf  { uint16_t v[]; } g_buf;
+layout(set = 0, binding = 4, std430) readonly buffer BBuf  { uint16_t v[]; } b_buf;
+layout(set = 0, binding = 5, std430) readonly buffer SIn    { vec4     v[]; } s_in;
+layout(set = 0, binding = 6, std430) writeonly buffer YBuf { uint16_t v[]; } y_buf;
+layout(set = 0, binding = 7, std430) buffer         SOut { vec4     v[]; } s_out;
+layout(set = 0, binding = 8, std430) readonly buffer MBuf  { uint8_t  v[]; } m_buf;
+layout(set = 0, binding = 9, std430) readonly buffer GBufF { float     v[]; } g_buf_f;
+layout(set = 0, binding = 10, std430) buffer         Snap   { float    v[]; } snap;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;   // Dk
+  uint matrix_n;   // Dv
+  uint matrix_k;   // Hv
+  uint flags;      // bit2: g is f32 (scalar-g route only)
+  float alpha;
+  float beta_f;
+  uint dims;       // T
+  uint shape[4];   // [0]=g offset, [1]=h0 offset, [2]=hf offset, [3]=mask offset
+  uint in_strides[4];
+  uint out_strides[4];
+  uint chunk;
+  uint chunks;
+} params;
+
+float bf16_load(uint16_t bits) {
+  return uintBitsToFloat(uint(bits) << 16u);
+}
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if ((bits & 0x7fff0000u) == 0x7f800000u) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+// XOR masks 4/2/1 flip only the lane's low three bits, so the tree is
+// a full reduction inside each aligned 8-lane row group — Metal's
+// simd_shuffle_xor(pred, 4/2/1) sequence verbatim.
+float xor8_add(float acc) {
+  acc += subgroupShuffleXor(acc, 4u);
+  acc += subgroupShuffleXor(acc, 2u);
+  acc += subgroupShuffleXor(acc, 1u);
+  return acc;
+}
+
+void main() {
+  uint lane = gl_SubgroupInvocationID & (RLANES - 1u);   // 0..7 within the row
+  uint row_in_sg = gl_SubgroupInvocationID / RLANES;     // 0..3 rows per subgroup
+  uint head = gl_WorkGroupID.x;
+  uint dv = gl_WorkGroupID.y * ROWS_PER_WG +
+      gl_SubgroupID * ROWS_PER_SG + row_in_sg;
+  uint hv = params.matrix_k;
+  uint Dv = params.matrix_n;
+  uint T = params.dims;
+
+  // Register-resident state slice: Dk elements [lane*16, lane*16+16) of
+  // the row (head, dv) in the f32 [B, Hv, Dv, Dk] row-contiguous state,
+  // staged as four vec4s (the dispatch contract guarantees the h0/hf
+  // element offsets are multiples of 4).
+  uint state_base = head * Dv * DK + dv * DK + lane * SLICE;
+  uint sv_in = (params.shape[1] + state_base) >> 2u;
+  vec4 st[SLICE / 4u];
+  for (uint j = 0u; j < SLICE / 4u; ++j) {
+    st[j] = s_in.v[sv_in + j];
+  }
+
+  uint kd = lane * SLICE;
+  for (uint t = 0u; t < T; ++t) {
+    uint act = t * hv + head;
+    float g = (params.flags & 4u) != 0u
+        ? g_buf_f.v[params.shape[0] + act]
+        : bf16_load(g_buf.v[params.shape[0] + act]);
+    float beta = bf16_load(b_buf.v[params.aux_offset + act]);
+    // Uniform within the 8-lane row group (all lanes read the same
+    // scalar): one bf16 broadcast load per row.
+    float v_row = bf16_load(v_buf.v[params.aux_size + act * Dv + dv]);
+    float kp[SLICE];
+    float qp[SLICE];
+    for (uint i = 0u; i < SLICE; ++i) {
+      kp[i] = bf16_load(k_buf.v[params.rhs_offset + act * DK + kd + i]);
+      qp[i] = bf16_load(q_buf.v[params.lhs_offset + act * DK + kd + i]);
+    }
+
+    float acc = 0.0f;
+    for (uint j = 0u; j < SLICE / 4u; ++j) {
+      st[j] *= g;
+      acc += dot(st[j], vec4(kp[j * 4u], kp[j * 4u + 1u],
+                             kp[j * 4u + 2u], kp[j * 4u + 3u]));
+    }
+    float kv = xor8_add(acc);
+    float delta = (v_row - kv) * beta;
+    acc = 0.0f;
+    for (uint j = 0u; j < SLICE / 4u; ++j) {
+      st[j] = fma(vec4(delta), vec4(kp[j * 4u], kp[j * 4u + 1u],
+                                    kp[j * 4u + 2u], kp[j * 4u + 3u]), st[j]);
+      acc += dot(st[j], vec4(qp[j * 4u], qp[j * 4u + 1u],
+                             qp[j * 4u + 2u], qp[j * 4u + 3u]));
+    }
+    // The shuffles must run with every lane active: reduce OUTSIDE the
+    // row-lane-0 store branch.
+    float o = xor8_add(acc);
+    if (lane == 0u) {
+      y_buf.v[params.output_offset + act * Dv + dv] = bf16_store(o);
+    }
+  }
+
+  // Terminal state is hf (same layout the scan and decode kernels use).
+  uint sv_out = (params.shape[2] + state_base) >> 2u;
+  for (uint j = 0u; j < SLICE / 4u; ++j) {
+    s_out.v[sv_out + j] = st[j];
+  }
+}

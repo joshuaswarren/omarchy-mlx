@@ -1,0 +1,17 @@
+=== ABBA: Qwen3.5-4B GDN+Outgate (mlx-community/Qwen3.5-4B-MLX-4bit, TG=1024,4096) ===
+  leg 1 (A): T=1024 gen=128 gen_tps=80.43 sha=ecb23fb0af92 | T=4096 gen=128 gen_tps=77.38 sha=ecb23fb0af92
+  leg 2 (B): T=1024 gen=128 gen_tps=83.43 sha=42c79c18f521 | T=4096 gen=128 gen_tps=80.06 sha=42c79c18f521
+  leg 3 (B): T=1024 gen=128 gen_tps=83.29 sha=42c79c18f521 | T=4096 gen=128 gen_tps=79.98 sha=42c79c18f521
+  leg 4 (A): T=1024 gen=128 gen_tps=80.49 sha=ecb23fb0af92 | T=4096 gen=128 gen_tps=77.36 sha=ecb23fb0af92
+  leg 5 (A): T=1024 gen=128 gen_tps=80.54 sha=ecb23fb0af92 | T=4096 gen=128 gen_tps=77.40 sha=ecb23fb0af92
+  leg 6 (B): T=1024 gen=128 gen_tps=83.34 sha=42c79c18f521 | T=4096 gen=128 gen_tps=79.99 sha=42c79c18f521
+  SUMMARY T=1024: A med=80.49 [80.43..80.54] sha=['ecb23fb0af92'] | B med=83.34 [83.29..83.43] sha=['42c79c18f521'] | delta=+3.54% disjoint=True
+  SUMMARY T=4096: A med=77.38 [77.36..77.40] sha=['ecb23fb0af92'] | B med=79.99 [79.98..80.06] sha=['42c79c18f521'] | delta=+3.37% disjoint=True
+=== ABBA: Qwen3.6-35B-A3B GDN+Outgate (mlx-community/Qwen3.6-35B-A3B-4bit, TG=512) ===
+  leg 1 (A): T=512 gen=128 gen_tps=79.26 sha=b96df8d3f899
+  leg 2 (B): T=512 gen=128 gen_tps=80.40 sha=b96df8d3f899
+  leg 3 (B): T=512 gen=128 gen_tps=80.41 sha=b96df8d3f899
+  leg 4 (A): T=512 gen=128 gen_tps=79.29 sha=b96df8d3f899
+  leg 5 (A): T=512 gen=128 gen_tps=79.19 sha=b96df8d3f899
+  leg 6 (B): T=512 gen=128 gen_tps=80.50 sha=b96df8d3f899
+  SUMMARY T=512: A med=79.26 [79.19..79.29] sha=['b96df8d3f899'] | B med=80.41 [80.40..80.50] sha=['b96df8d3f899'] | delta=+1.45% disjoint=True

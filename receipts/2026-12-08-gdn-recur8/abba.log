@@ -1,0 +1,160 @@
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=128 pair=1 arm=B T=128 Hv=16 iters=40 total_ms=27.777 ms_per_call=0.6944
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=128 pair=1 arm=A T=128 Hv=16 iters=40 total_ms=24.276 ms_per_call=0.6069
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=128 pair=1 arm=B T=128 Hv=16 iters=40 total_ms=22.629 ms_per_call=0.5657
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=128 pair=1 arm=A T=128 Hv=16 iters=40 total_ms=22.111 ms_per_call=0.5528
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=128 pair=2 arm=B T=128 Hv=16 iters=40 total_ms=21.557 ms_per_call=0.5389
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=128 pair=2 arm=A T=128 Hv=16 iters=40 total_ms=26.691 ms_per_call=0.6673
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=128 pair=2 arm=B T=128 Hv=16 iters=40 total_ms=28.355 ms_per_call=0.7089
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=128 pair=2 arm=A T=128 Hv=16 iters=40 total_ms=23.232 ms_per_call=0.5808
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=128 pair=3 arm=B T=128 Hv=16 iters=40 total_ms=21.896 ms_per_call=0.5474
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=128 pair=3 arm=A T=128 Hv=16 iters=40 total_ms=20.997 ms_per_call=0.5249
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=128 pair=3 arm=B T=128 Hv=16 iters=40 total_ms=22.139 ms_per_call=0.5535
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=128 pair=3 arm=A T=128 Hv=16 iters=40 total_ms=29.503 ms_per_call=0.7376
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=128 pair=4 arm=B T=128 Hv=16 iters=40 total_ms=26.760 ms_per_call=0.6690
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=128 pair=4 arm=A T=128 Hv=16 iters=40 total_ms=21.236 ms_per_call=0.5309
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=128 pair=4 arm=B T=128 Hv=16 iters=40 total_ms=21.072 ms_per_call=0.5268
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=128 pair=4 arm=A T=128 Hv=16 iters=40 total_ms=23.311 ms_per_call=0.5828
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=128 pair=5 arm=B T=128 Hv=16 iters=40 total_ms=28.041 ms_per_call=0.7010
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=128 pair=5 arm=A T=128 Hv=16 iters=40 total_ms=30.209 ms_per_call=0.7552
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=128 pair=5 arm=B T=128 Hv=16 iters=40 total_ms=23.272 ms_per_call=0.5818
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=128 pair=5 arm=A T=128 Hv=16 iters=40 total_ms=21.314 ms_per_call=0.5329
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=512 pair=1 arm=B T=512 Hv=16 iters=20 total_ms=30.578 ms_per_call=1.5289
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=512 pair=1 arm=A T=512 Hv=16 iters=20 total_ms=27.682 ms_per_call=1.3841
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=512 pair=1 arm=B T=512 Hv=16 iters=20 total_ms=30.801 ms_per_call=1.5400
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=512 pair=1 arm=A T=512 Hv=16 iters=20 total_ms=28.820 ms_per_call=1.4410
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=512 pair=2 arm=B T=512 Hv=16 iters=20 total_ms=30.868 ms_per_call=1.5434
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=512 pair=2 arm=A T=512 Hv=16 iters=20 total_ms=28.224 ms_per_call=1.4112
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=512 pair=2 arm=B T=512 Hv=16 iters=20 total_ms=31.894 ms_per_call=1.5947
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=512 pair=2 arm=A T=512 Hv=16 iters=20 total_ms=30.224 ms_per_call=1.5112
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=512 pair=3 arm=B T=512 Hv=16 iters=20 total_ms=32.570 ms_per_call=1.6285
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=512 pair=3 arm=A T=512 Hv=16 iters=20 total_ms=28.670 ms_per_call=1.4335
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=512 pair=3 arm=B T=512 Hv=16 iters=20 total_ms=31.269 ms_per_call=1.5635
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=512 pair=3 arm=A T=512 Hv=16 iters=20 total_ms=29.126 ms_per_call=1.4563
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=512 pair=4 arm=B T=512 Hv=16 iters=20 total_ms=31.516 ms_per_call=1.5758
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=512 pair=4 arm=A T=512 Hv=16 iters=20 total_ms=28.184 ms_per_call=1.4092
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=512 pair=4 arm=B T=512 Hv=16 iters=20 total_ms=29.455 ms_per_call=1.4727
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=512 pair=4 arm=A T=512 Hv=16 iters=20 total_ms=28.806 ms_per_call=1.4403
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=512 pair=5 arm=B T=512 Hv=16 iters=20 total_ms=30.382 ms_per_call=1.5191
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=512 pair=5 arm=A T=512 Hv=16 iters=20 total_ms=28.479 ms_per_call=1.4239
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=512 pair=5 arm=B T=512 Hv=16 iters=20 total_ms=29.613 ms_per_call=1.4806
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=512 pair=5 arm=A T=512 Hv=16 iters=20 total_ms=28.522 ms_per_call=1.4261
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=2048 pair=1 arm=B T=2048 Hv=16 iters=8 total_ms=44.485 ms_per_call=5.5606
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=2048 pair=1 arm=A T=2048 Hv=16 iters=8 total_ms=40.032 ms_per_call=5.0040
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=2048 pair=1 arm=B T=2048 Hv=16 iters=8 total_ms=44.628 ms_per_call=5.5785
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=2048 pair=1 arm=A T=2048 Hv=16 iters=8 total_ms=39.910 ms_per_call=4.9888
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=2048 pair=2 arm=B T=2048 Hv=16 iters=8 total_ms=45.528 ms_per_call=5.6910
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=2048 pair=2 arm=A T=2048 Hv=16 iters=8 total_ms=39.504 ms_per_call=4.9380
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=2048 pair=2 arm=B T=2048 Hv=16 iters=8 total_ms=45.356 ms_per_call=5.6695
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=2048 pair=2 arm=A T=2048 Hv=16 iters=8 total_ms=40.307 ms_per_call=5.0384
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=2048 pair=3 arm=B T=2048 Hv=16 iters=8 total_ms=45.770 ms_per_call=5.7212
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=2048 pair=3 arm=A T=2048 Hv=16 iters=8 total_ms=40.065 ms_per_call=5.0082
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=2048 pair=3 arm=B T=2048 Hv=16 iters=8 total_ms=44.794 ms_per_call=5.5993
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=2048 pair=3 arm=A T=2048 Hv=16 iters=8 total_ms=40.229 ms_per_call=5.0286
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=2048 pair=4 arm=B T=2048 Hv=16 iters=8 total_ms=44.148 ms_per_call=5.5185
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=2048 pair=4 arm=A T=2048 Hv=16 iters=8 total_ms=39.714 ms_per_call=4.9642
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=2048 pair=4 arm=B T=2048 Hv=16 iters=8 total_ms=43.710 ms_per_call=5.4638
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=2048 pair=4 arm=A T=2048 Hv=16 iters=8 total_ms=39.440 ms_per_call=4.9300
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=2048 pair=5 arm=B T=2048 Hv=16 iters=8 total_ms=43.718 ms_per_call=5.4647
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=2048 pair=5 arm=A T=2048 Hv=16 iters=8 total_ms=39.629 ms_per_call=4.9537
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=2048 pair=5 arm=B T=2048 Hv=16 iters=8 total_ms=43.525 ms_per_call=5.4406
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=2048 pair=5 arm=A T=2048 Hv=16 iters=8 total_ms=39.341 ms_per_call=4.9176
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=4096 pair=1 arm=B T=4096 Hv=16 iters=6 total_ms=65.900 ms_per_call=10.9834
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=4096 pair=1 arm=A T=4096 Hv=16 iters=6 total_ms=58.307 ms_per_call=9.7178
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=4096 pair=1 arm=B T=4096 Hv=16 iters=6 total_ms=67.727 ms_per_call=11.2879
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=4096 pair=1 arm=A T=4096 Hv=16 iters=6 total_ms=58.467 ms_per_call=9.7445
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=4096 pair=2 arm=B T=4096 Hv=16 iters=6 total_ms=65.940 ms_per_call=10.9900
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=4096 pair=2 arm=A T=4096 Hv=16 iters=6 total_ms=58.703 ms_per_call=9.7838
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=4096 pair=2 arm=B T=4096 Hv=16 iters=6 total_ms=65.984 ms_per_call=10.9973
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=4096 pair=2 arm=A T=4096 Hv=16 iters=6 total_ms=58.802 ms_per_call=9.8003
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=4096 pair=3 arm=B T=4096 Hv=16 iters=6 total_ms=66.301 ms_per_call=11.0502
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=4096 pair=3 arm=A T=4096 Hv=16 iters=6 total_ms=58.538 ms_per_call=9.7563
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=4096 pair=3 arm=B T=4096 Hv=16 iters=6 total_ms=66.441 ms_per_call=11.0736
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=4096 pair=3 arm=A T=4096 Hv=16 iters=6 total_ms=58.600 ms_per_call=9.7666
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=4096 pair=4 arm=B T=4096 Hv=16 iters=6 total_ms=65.498 ms_per_call=10.9163
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=4096 pair=4 arm=A T=4096 Hv=16 iters=6 total_ms=58.415 ms_per_call=9.7359
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=4096 pair=4 arm=B T=4096 Hv=16 iters=6 total_ms=66.320 ms_per_call=11.0533
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=4096 pair=4 arm=A T=4096 Hv=16 iters=6 total_ms=58.410 ms_per_call=9.7350
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=4096 pair=5 arm=B T=4096 Hv=16 iters=6 total_ms=66.789 ms_per_call=11.1315
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=4096 pair=5 arm=A T=4096 Hv=16 iters=6 total_ms=58.694 ms_per_call=9.7823
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=4096 pair=5 arm=B T=4096 Hv=16 iters=6 total_ms=66.413 ms_per_call=11.0689
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+T=4096 pair=5 arm=A T=4096 Hv=16 iters=6 total_ms=58.616 ms_per_call=9.7693
