@@ -9118,6 +9118,124 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
       omarchy::unsupported("Take index shape", out);
     }
   }
+  // Strided-table TakeRowVec4: a full-trailing-slice axis-0 take whose table
+  // rows carry a gap (row-major inner dims, arbitrary 16B-aligned axis-0
+  // stride) rides the vec4 row gather directly - the shader takes the real
+  // row stride in in_strides[0] and the densify copy disappears.
+  {
+    const char* sv4_env = std::getenv("MLX_OMARCHY_TAKE_ROW_VEC4_STRIDED");
+    const bool sv4_enabled =
+        (sv4_env == nullptr || std::strcmp(sv4_env, "0") != 0);
+    bool strided_ok = sv4_enabled && !bool_table && !byte_table &&
+        !complex_table && nidx == 1 && axes[0] == 0 &&
+        !table.flags().row_contiguous && table.ndim() >= 2 &&
+        table.shape(0) > 0 && table.ndim() <= 4 &&
+        static_cast<int>(slice_sizes.size()) == table.ndim() &&
+        slice_sizes[0] == 1;
+    int64_t inner_elems = 1;
+    for (int d = table.ndim() - 1; strided_ok && d >= 1; --d) {
+      if (slice_sizes[d] != table.shape(d) ||
+          (table.shape(d) > 1 &&
+           table.strides()[d] != inner_elems)) {
+        strided_ok = false;
+        break;
+      }
+      inner_elems *= table.shape(d);
+    }
+    const int64_t s0 = strided_ok ? table.strides()[0] : 0;
+    strided_ok = strided_ok && s0 >= inner_elems &&
+        (static_cast<uint64_t>(s0) * table.itemsize()) % 16ull == 0;
+    if (strided_ok) {
+      size_t slice_total_sv = 1;
+      for (int dim : slice_sizes) {
+        slice_total_sv *= static_cast<size_t>(dim);
+      }
+      if (out.size() != idx0.size() * slice_total_sv) {
+        omarchy::unsupported("Take index shape", out);
+      }
+      const uint64_t row_bytes =
+          static_cast<uint64_t>(inner_elems) * out.itemsize();
+      const uint64_t in_byte_off =
+          static_cast<uint64_t>(checked_item_offset(
+              table, table.size(), "Take", out)) *
+          out.itemsize();
+      const size_t num_rows_sv = idx0.size();
+      const array* sv_indices = &idx0;
+      std::optional<array> sv_single_index;
+      if (!idx0.flags().row_contiguous || idx0.data_size() != idx0.size() ||
+          idx0.offset() % 4 != 0) {
+        sv_single_index = array(idx0.shape(), idx0.dtype(), nullptr, {});
+        copy_gpu(
+            idx0,
+            *sv_single_index,
+            CopyType::General,
+            out.primitive().stream());
+        encoder.add_temporary(*sv_single_index);
+        sv_indices = &*sv_single_index;
+      }
+      const uint64_t idx_words_end_sv =
+          static_cast<uint64_t>(
+              checked_item_offset(
+                  *sv_indices, sv_indices->size(), "Take", out)) *
+              sv_indices->itemsize() / 4 +
+          (index_mode == 2u ? 2ull : 1ull) * static_cast<uint64_t>(num_rows_sv);
+      const uint64_t in_span_v4 =
+          (in_byte_off +
+           static_cast<uint64_t>(s0) * table.itemsize() *
+               static_cast<uint64_t>(table.shape(0) - 1) +
+           row_bytes) /
+          16ull;
+      const auto& sv_caps = encoder.device().capabilities();
+      if (out.size() != 0 && row_bytes >= 256ull &&
+          (row_bytes % 16ull) == 0ull && (in_byte_off % 16ull) == 0ull &&
+          in_span_v4 <= std::numeric_limits<uint32_t>::max() &&
+          idx_words_end_sv <= std::numeric_limits<uint32_t>::max() &&
+          num_rows_sv <= (1ull << 30) &&
+          encoder.device().compute().binding_limit() >= 3 &&
+          sv_caps.max_compute_work_group_invocations >= 128u &&
+          sv_caps.max_compute_work_group_size[0] >= 128u) {
+        out.set_data(allocate_omarchy(out.nbytes()));
+        const uint64_t out_byte_off =
+            static_cast<uint64_t>(
+                checked_item_offset(out, out.size(), "Take", out)) *
+            out.itemsize();
+        const uint64_t out_total_v4_sv =
+            (out_byte_off + static_cast<uint64_t>(out.nbytes())) / 16ull;
+        const bool sv_out_ok = (out_byte_off % 16ull) == 0ull &&
+            out_total_v4_sv <= std::numeric_limits<uint32_t>::max();
+        omarchy::ComputeParams vp;
+        vp.count = static_cast<uint32_t>(num_rows_sv);
+        vp.operation = index_mode;
+        vp.reduce_size = checked_u32(table.shape(0), "Take", out);
+        vp.lhs_offset = static_cast<uint32_t>(in_byte_off / 16ull);
+        vp.rhs_offset = checked_u32(
+            checked_item_offset(
+                *sv_indices, sv_indices->size(), "Take", out) *
+                sv_indices->itemsize() / 4,
+            "Take",
+            out);
+        vp.output_offset = static_cast<uint32_t>(out_byte_off / 16ull);
+        vp.matrix_m = static_cast<uint32_t>(row_bytes / 16ull);
+        vp.in_strides[0] = static_cast<uint32_t>(
+            static_cast<uint64_t>(s0) * table.itemsize() / 16ull);
+        if (sv_out_ok) {
+          const uint32_t gx_sv = std::min<uint32_t>(
+              vp.count, omarchy::kMaxComputeGroupCountX);
+          const uint32_t gy_sv = (vp.count + gx_sv - 1u) / gx_sv;
+          std::array<omarchy::ComputeBinding, 3> sv_bindings{
+              binding(table), binding(*sv_indices), binding(out)};
+          encoder.dispatch_compute(
+              omarchy::ComputeKernel::TakeRowVec4,
+              sv_bindings,
+              vp,
+              gx_sv,
+              gy_sv,
+              1u);
+          return;
+        }
+      }
+    }
+  }
   std::optional<array> table_temp;
   const array& table_d = ensure_dense(
       table, table.flags().row_contiguous, table_temp, encoder, stream());
@@ -9247,7 +9365,9 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
   if (out.size() != idx0.size() * slice_total) {
     omarchy::unsupported("Take index shape", out);
   }
-  out.set_data(allocate_omarchy(out.nbytes()));
+  if (out.data_shared_ptr() == nullptr) {
+    out.set_data(allocate_omarchy(out.nbytes()));
+  }
   if (out.size() == 0) {
     return;
   }
@@ -9422,7 +9542,7 @@ void GatherAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
   std::optional<array> indices_temp;
   const array& indices_d = ensure_dense(
       indices,
-      indices.flags().row_contiguous && indices.data_size() == indices.size(),
+      indices.flags().row_contiguous,
       indices_temp,
       encoder,
       out.primitive().stream());
