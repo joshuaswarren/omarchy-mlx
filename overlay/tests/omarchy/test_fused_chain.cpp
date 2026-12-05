@@ -5069,3 +5069,67 @@ TEST_CASE("rope norm fold leaves a caller-held norm view readable") {
   // The fused path matches the materialised norm at bf16 granularity.
   CHECK(allclose(ref, folded, 1e-2, 1e-2, false, stream).item<bool>());
 }
+
+TEST_CASE("SdpaCausalFlashCoopmatBF16Steel folds out-transpose bit-exactly") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const auto& caps =
+      omarchy::get_command_encoder(stream).device().capabilities();
+  if (!caps.cooperative_matrix_bf16 ||
+      !caps.storage_buffer_16bit_access ||
+      !caps.shader_int16 ||
+      caps.subgroup_size != 32u) {
+    return;
+  }
+  for (int q_len : {128, 131}) {
+    const int heads = 8;
+    const int kv_heads = 2;
+    const int D = 128;
+    array q = astype(
+        random::normal(Shape{1, heads, q_len, D}, float32, std::nullopt, stream),
+        bfloat16, stream);
+    array k = astype(
+        random::normal(Shape{1, kv_heads, q_len, D}, float32, std::nullopt, stream),
+        bfloat16, stream);
+    array v = astype(
+        random::normal(Shape{1, kv_heads, q_len, D}, float32, std::nullopt, stream),
+        bfloat16, stream);
+    eval({q, k, v});
+    sync_stream(stream);
+    auto run = [&](const char* tr_flag) {
+      setenv("MLX_OMARCHY_SDPA_FLASH_STEEL", "1", 1);
+      setenv("MLX_OMARCHY_SDPA_TRANSPOSE", tr_flag, 1);
+      array y = reshape(
+          transpose(
+              fast::scaled_dot_product_attention(
+                  q, k, v, 1.0f / std::sqrt(static_cast<float>(D)), "causal",
+                  std::nullopt, std::nullopt, false, stream),
+              {0, 2, 1, 3},
+              stream),
+          {1, q_len, heads * D},
+          stream);
+      uint64_t before = counters().vk_compute_dispatches.load();
+      eval({y});
+      sync_stream(stream);
+      return std::make_tuple(
+          y,
+          counters().vk_compute_dispatches.load() - before,
+          counters().last_dispatched_kernel.load());
+    };
+    auto [ref, n_ref, last_ref] = run("0");
+    auto [got, n_got, last_got] = run("1");
+    unsetenv("MLX_OMARCHY_SDPA_FLASH_STEEL");
+    unsetenv("MLX_OMARCHY_SDPA_TRANSPOSE");
+    CHECK_EQ(n_ref, 2);
+    CHECK_EQ(n_got, 1);
+    CHECK_EQ(
+        last_got,
+        static_cast<int64_t>(
+            omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Steel));
+    expect_bit_exact(ref, got, stream);
+  }
+}
