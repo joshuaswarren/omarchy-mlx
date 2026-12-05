@@ -134,6 +134,11 @@ void main() {
           (params.lhs_size == 1u)
               ? LOAD_VALUE(weight_data.values[params.rhs_offset])
               : LOAD_VALUE(weight_data.values[params.rhs_offset + index]);
+#ifdef USE_BF16
+      if ((params.flags & 16u) != 0u) {
+        weight = uintBitsToFloat(uint(STORE_VALUE(weight + 1.0)) << 16u);
+      }
+#endif
 #ifdef LAYER_NORM
       float bias =
           (params.aux_size == 1u)

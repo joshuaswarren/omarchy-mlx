@@ -585,4 +585,13 @@ bool dispatch_rope_pair(std::array<array, 2>& nodes, const Stream& stream);
 // primitives.cpp beside dispatch_rope_pair.
 bool dispatch_add_norm_pair(std::array<array, 2>& nodes, const Stream& stream);
 bool dispatch_norm_norm_pair(std::array<array, 2>& nodes, const Stream& stream);
+
+// Unit-offset RMSNorm weight fusion (Gemma-2/Gemma-3 `rms_norm(x, 1.0 + w)`):
+// eager fusion skips private `Add(base_w, 1.0)` nodes feeding eligible bf16
+// RMSNorm / AddNormPair / RopeNormFold / RopePair sites; consumers peek and
+// commit `base_w` and set the shader unit-offset flag (bit 4, or bit 5 for
+// the K side of paired RoPE+RMSNorm).
+std::optional<array> peek_unit_weight(const array& weight);
+bool commit_unit_weight(const array& weight);
+bool replay_unit_weight(const array& weight, const Stream& stream);
 } // namespace mlx::core::omarchy

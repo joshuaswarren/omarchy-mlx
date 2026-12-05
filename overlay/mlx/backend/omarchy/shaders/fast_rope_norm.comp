@@ -128,10 +128,19 @@ float rope_load(uint abs_index) {
   return uintBitsToFloat(bits << 16u);
 }
 
+float rope_round(float value) {
+  uint bits = floatBitsToUint(value);
+  uint rounded = isnan(value)
+      ? ((bits >> 16u) | 0x40u)
+      : ((bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u);
+  return uintBitsToFloat(rounded << 16u);
+}
+
 float weight_load(uint abs_index) {
   uint word = weight_data.values[abs_index >> 1u];
   uint bits = ((abs_index & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
-  return uintBitsToFloat(bits << 16u);
+  float val = uintBitsToFloat(bits << 16u);
+  return (params.flags & 16u) != 0u ? rope_round(val + 1.0) : val;
 }
 
 uint bf16_bits(float value) {
@@ -139,14 +148,6 @@ uint bf16_bits(float value) {
   return isnan(value)
       ? ((bits >> 16u) | 0x40u)
       : ((bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u);
-}
-
-float rope_round(float value) {
-  uint bits = floatBitsToUint(value);
-  uint rounded = isnan(value)
-      ? ((bits >> 16u) | 0x40u)
-      : ((bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u);
-  return uintBitsToFloat(rounded << 16u);
 }
 
 void main() {
