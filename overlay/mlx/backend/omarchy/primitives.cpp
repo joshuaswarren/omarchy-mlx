@@ -4793,14 +4793,14 @@ void dispatch_gather_qmm(
       encoder.device().compute().binding_limit() >= 7 &&
       scales_d.size() <= std::numeric_limits<uint32_t>::max();
   constexpr uint32_t kGatherQmmTileAffineCoopmat8SharedBytes =
-      (32u * 5u + 64u * 5u) * 16u + 4u * 64u * 4u + 32u * 8u;
+      (32u * 5u + 128u * 5u) * 16u + 4u * 64u * 4u + 32u * 8u;
   const char* coopmat8_env =
       omarchy::env_str("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
   const bool coopmat8_forced = coopmat8_env != nullptr &&
       coopmat8_env[0] != '\0' && coopmat8_env[0] != '0';
   const bool coopmat8_rows_ok = coopmat8_forced
       ? (index_count >= 16)
-      : (index_count >= 64 && index_count >= 4 * tile_experts);
+      : (index_count >= 64 && index_count >= 6 * tile_experts);
   const bool use_tile_coopmat8 = !use_tile_coopmat16 && right_sorted &&
       m == 1 && transpose &&
       (affine48_layout_ok || (affine5_layout_ok && coopmat8_forced)) &&
@@ -5244,7 +5244,7 @@ void dispatch_gather_qmm(
         omarchy::ComputeKernel::GatherQmmTileAffineCoopmat8BF16,
         affine_tile_bindings,
         params,
-        checked_u32(n / 64, tag, out),
+        checked_u32((n + 127) / 128, tag, out),
         tile_row_groups,
         1u);
     return;
