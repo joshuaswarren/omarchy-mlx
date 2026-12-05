@@ -4956,6 +4956,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             sigmoid_only,
             std::move(replay),
             NormGatedFold::State::pending});
+      }
+    }
+  }
   // Eager full-chain GDN decode fold (MLX_OMARCHY_GDN_EAGER_CONV_FUSE=0
   // disables; default ON across M1-M6 when subgroup-32 + 1024-thread WG +
   // 13-binding contract holds). Runs before SwiGLU so silu/sigmoid norm
@@ -12058,33 +12061,6 @@ bool dispatch_gather_qmm_wsum_fold(
       (s.offset() / 2u) > max32 || (b.offset() / 2u) > max32 ||
       (rhs.offset() / 4u) > max32 ||
       (scores.offset() / score_align) > max32) {
-bool dispatch_gdn_eager_conv_fold(
-    array& node,
-    GdnEagerConvFold& fold,
-    const Stream& stream) {
-  auto is_dense_ready = [](const array& a) -> bool {
-    return a.data_shared_ptr() != nullptr && a.flags().row_contiguous &&
-        (a.offset() % a.itemsize()) == 0;
-  };
-  const array& cs = fold.conv_state;
-  const array& qkv = fold.mixed_qkv;
-  const array& cw = fold.conv_w;
-  const array& a_in = fold.a_in;
-  const array& b_in = fold.b_in;
-  const array& A_log = fold.A_log;
-  const array& dt_bias = fold.dt_bias;
-  const array& h0 = fold.h0;
-  const array& ng = fold.norm_gate;
-  const array& nw = fold.norm_w;
-  if (!is_dense_ready(cs) || !is_dense_ready(qkv) || !is_dense_ready(cw) ||
-      !is_dense_ready(a_in) || !is_dense_ready(b_in) ||
-      !is_dense_ready(A_log) || !is_dense_ready(dt_bias) ||
-      !is_dense_ready(h0) || !is_dense_ready(ng) || !is_dense_ready(nw)) {
-    return false;
-  }
-  const uint64_t h0_off = static_cast<uint64_t>(h0.offset() / 4u);
-  const uint64_t max32 = std::numeric_limits<uint32_t>::max();
-  if ((h0_off % 4u) != 0u || h0_off > max32) {
     return false;
   }
   auto& encoder = get_command_encoder(stream);
@@ -12586,6 +12562,49 @@ bool dispatch_inkling_mg_batch(
         1u);
   }
   fold.state = InklingMgBatchFold::State::done;
+  return true;
+}
+
+bool dispatch_gdn_eager_conv_fold(
+    array& node,
+    GdnEagerConvFold& fold,
+    const Stream& stream) {
+  auto is_dense_ready = [](const array& a) -> bool {
+    return a.data_shared_ptr() != nullptr && a.flags().row_contiguous &&
+        (a.offset() % a.itemsize()) == 0;
+  };
+  const array& cs = fold.conv_state;
+  const array& qkv = fold.mixed_qkv;
+  const array& cw = fold.conv_w;
+  const array& a_in = fold.a_in;
+  const array& b_in = fold.b_in;
+  const array& A_log = fold.A_log;
+  const array& dt_bias = fold.dt_bias;
+  const array& h0 = fold.h0;
+  const array& ng = fold.norm_gate;
+  const array& nw = fold.norm_w;
+  if (!is_dense_ready(cs) || !is_dense_ready(qkv) || !is_dense_ready(cw) ||
+      !is_dense_ready(a_in) || !is_dense_ready(b_in) ||
+      !is_dense_ready(A_log) || !is_dense_ready(dt_bias) ||
+      !is_dense_ready(h0) || !is_dense_ready(ng) || !is_dense_ready(nw)) {
+    return false;
+  }
+  const uint64_t h0_off = static_cast<uint64_t>(h0.offset() / 4u);
+  const uint64_t max32 = std::numeric_limits<uint32_t>::max();
+  if ((h0_off % 4u) != 0u || h0_off > max32) {
+    return false;
+  }
+  auto& encoder = get_command_encoder(stream);
+  const auto& caps = encoder.device().capabilities();
+  if (!caps.storage_buffer_16bit_access || !caps.shader_int16 ||
+      (caps.subgroup_size != 32u &&
+       caps.subgroup_size_32_admitted_max_wg < 256u) ||
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) == 0u ||
+      caps.max_compute_work_group_invocations < 256u ||
+      caps.max_compute_work_group_size[0] < 256u ||
+      encoder.device().compute().binding_limit() < 8u) {
+    return false;
+  }
   constexpr VkSubgroupFeatureFlags kGdnSgOps =
       VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
       VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
@@ -13031,6 +13050,8 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       step.prim->eval_gpu(step.inputs, outs);
     }
     fold.replay.clear();
+    return false;
+  }
   if (auto skip = eager_state->gdn_conv_skip_roles.find(node.id());
       skip != nullptr) {
     return eager_state->gdn_conv_folds[*skip].state !=
