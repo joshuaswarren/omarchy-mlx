@@ -13768,17 +13768,22 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       // directly and the kernel widens into the x_s shared tile (exact,
       // so the k chain is bit-identical to the widened direct-load
       // path) while the CastBF16F32 dispatch and its f32 buffer never
-      // happen. 16/32-row tiles only: the 64/128-row twins need the
+      // happen. 16/32/128-row tiles only: the 64-row twins need the
       // shared budget for the B tile, and only the FullN builds have
       // staged twins (a non-FullN pick would bind raw bf16 x to an
-      // X_F32 direct-load kernel). Unset or 0 keeps the widen +
-      // direct-load route; any other value stages where this
+      // X_F32 direct-load kernel). The 128-row staged twin is the SG8
+      // STEP_K=16 build whose x_s/w_s budget (~10.25 KiB) keeps the
+      // shipped K64 path's occupancy class. Unset or 0 keeps the
+      // widen + direct-load route; any other value stages where this
       // table covers the (rows, format, full_n) pick.
       const bool xbf16_staged = [&] {
         const char* e = omarchy::env_str("MLX_OMARCHY_QMM_XBF16");
         return e != nullptr && e[0] != '\0' && e[0] != '0';
       }() &&
-          (coopmat_rows == 16u || coopmat_rows == 32u) &&
+          (coopmat_rows == 16u || coopmat_rows == 32u ||
+           (coopmat_rows == 128u && group_size_ == 64 &&
+            (128u * 16u + 16u * 32u) * 4u <=
+                coopmat_caps.max_compute_shared_memory_size)) &&
           bits_ == 4 && full_n &&
           (group_size_ == 64 || group_size_ == 32);
       array x_f32(x_d.shape(), float32, nullptr, {});
@@ -13870,30 +13875,51 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             (cp.matrix_m + coopmat_rows - 1u) / coopmat_rows;
       if (xbf16_staged) {
         // Staged-x pick: the raster/chunk/pad twins are X_F32 direct-
-        // load experiments and stay out of scope here; the staged
-        // build is the plain shipped mapping at the same tile.
-        const omarchy::ComputeKernel staged_kernel =
-            group_size_ == 32
-                ? (coopmat_rows == 16u
-                       ? omarchy::ComputeKernel::
-                             QmmPrefillCoopmatM16BF16Xbf16FullNQ4G32
-                       : omarchy::ComputeKernel::
-                             QmmPrefillCoopmatBF16Xbf16FullNQ4G32)
-                : full_n
-                ? (coopmat_rows == 16u
-                       ? omarchy::ComputeKernel::
-                             QmmPrefillCoopmatM16BF16Xbf16FullN
-                       : omarchy::ComputeKernel::
-                             QmmPrefillCoopmatBF16Xbf16FullN)
-                : (coopmat_rows == 16u
-                       ? omarchy::ComputeKernel::QmmPrefillCoopmatM16BF16
-                       : omarchy::ComputeKernel::QmmPrefillCoopmatBF16);
+        // load experiments and stay out of scope at 16/32 rows; the
+        // staged build is the plain shipped mapping at the same tile.
+        omarchy::ComputeKernel staged_kernel;
+        uint32_t staged_grid_x = n_groups;
+        uint32_t staged_grid_y = m_groups;
+        if (coopmat_rows == 128u) {
+          // The 128-row staged twins carry the same raster family as
+          // the X_F32 route: GM=4 default, N1 (n-fastest) for the
+          // deep-K band-thrash case. The staged fill bounds-checks
+          // rows, so one build covers full and ragged M.
+          const bool n1 = omarchy::qmm_k64_n1_requested(
+              coopmat_caps.device_name, cp.matrix_k);
+          const uint32_t gm = n1 ? 1u : 4u;
+          staged_kernel =
+              n1 ? omarchy::ComputeKernel::
+                       QmmPrefillCoopmatSG8BF16Xbf16FullNK16N1
+                 : omarchy::ComputeKernel::
+                       QmmPrefillCoopmatSG8BF16Xbf16FullNK16;
+          staged_grid_x =
+              n_groups * gm * ((m_groups + gm - 1u) / gm);
+          staged_grid_y = 1u;
+        } else {
+          staged_kernel =
+              group_size_ == 32
+                  ? (coopmat_rows == 16u
+                         ? omarchy::ComputeKernel::
+                               QmmPrefillCoopmatM16BF16Xbf16FullNQ4G32
+                         : omarchy::ComputeKernel::
+                               QmmPrefillCoopmatBF16Xbf16FullNQ4G32)
+                  : full_n
+                  ? (coopmat_rows == 16u
+                         ? omarchy::ComputeKernel::
+                               QmmPrefillCoopmatM16BF16Xbf16FullN
+                         : omarchy::ComputeKernel::
+                               QmmPrefillCoopmatBF16Xbf16FullN)
+                  : (coopmat_rows == 16u
+                         ? omarchy::ComputeKernel::QmmPrefillCoopmatM16BF16
+                         : omarchy::ComputeKernel::QmmPrefillCoopmatBF16);
+        }
         encoder.dispatch_compute(
             staged_kernel,
             cb,
             cp,
-            std::min(n_groups, omarchy::kMaxComputeGroupCountX),
-            std::min(m_groups, omarchy::kMaxComputeGroupCountX),
+            std::min(staged_grid_x, omarchy::kMaxComputeGroupCountX),
+            std::min(staged_grid_y, omarchy::kMaxComputeGroupCountX),
             1u);
         return;
       }

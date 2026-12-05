@@ -5035,7 +5035,159 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
   }
 }
 
-// CMAT16 default tile (DEC-20 follow-up): the NVIDIA-class route
+// The 128-row staged-x twin (SG8 STEP_K=16, X_BF16) widens bf16 x into
+// the x_s shared tile instead of paying the CastBF16F32 pass — the same
+// exact widening and the same per-output ascending-k chain, so the GEMM
+// output must be bit-identical to the widened direct-load route. Covers
+// full M and a ragged M=2047 (the staged fill bounds-checks rows
+// natively, no FullM/ShiftM split), plus the QMM_N1=1 raster pin. Parts
+// that do not pick the 128-row tile for this shape skip.
+TEST_CASE("coopmat prefill SG8 staged-x K16 twin is bit-identical to the widened route") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  bool coopmat =
+      caps.cooperative_matrix_f32_8 && caps.subgroup_size == 32u;
+  if (!coopmat) {
+    skip("no cooperative_matrix_f32_8; staged-x twin needs the coopmat route");
+    return;
+  }
+  Stream stream = gpu_stream();
+  std::mt19937 gen(715);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+
+  const int k = 2048;
+  const int n = 2048;
+  const int group_size = 64;
+  const int bits = 4;
+  const int groups = k / group_size;
+  const int words_per_row = k / 8;
+  std::vector<float> w_matrix(static_cast<size_t>(n) * k);
+  for (auto& v : w_matrix) {
+    v = dist(gen);
+  }
+  HostQuantizedWeights host =
+      host_affine_quantize(w_matrix, n, k, group_size, bits);
+  std::vector<float> scales_rt = round_trip(stream, host.scales, bfloat16);
+  std::vector<float> biases_rt = round_trip(stream, host.biases, bfloat16);
+  array w_words(host.words.begin(), Shape{n, words_per_row}, uint32);
+  array scales(scales_rt.begin(), Shape{n, groups}, bfloat16);
+  array biases(biases_rt.begin(), Shape{n, groups}, bfloat16);
+
+  auto captured = [&](const std::function<void()>& call) {
+    std::fflush(stderr);
+    int saved = ::dup(::fileno(stderr));
+    FILE* cap = std::fopen("/tmp/qmm_xbf16_cap.log", "w");
+    REQUIRE(cap != nullptr);
+    ::dup2(::fileno(cap), ::fileno(stderr));
+    setenv("MLX_OMARCHY_TRACE_DISPATCH", "1", 1);
+    call();
+    omarchy::get_command_encoder(stream).synchronize();
+    std::fflush(stderr);
+    ::dup2(saved, ::fileno(stderr));
+    ::close(saved);
+    std::fclose(cap);
+    unsetenv("MLX_OMARCHY_TRACE_DISPATCH");
+    std::ifstream in("/tmp/qmm_xbf16_cap.log");
+    return std::string((std::istreambuf_iterator<char>(in)),
+        std::istreambuf_iterator<char>());
+  };
+  auto dispatches = [](const std::string& text, uint32_t kernel_id) {
+    return text.find("[rtmod] DISPATCH kernel=" +
+                     std::to_string(kernel_id) + " ") !=
+        std::string::npos;
+  };
+  auto kernel_of = [](omarchy::ComputeKernel kernel) {
+    return static_cast<uint32_t>(kernel);
+  };
+
+  auto make_x = [&](int m) {
+    std::vector<float> x_flat(static_cast<size_t>(2) * m * k);
+    for (auto& v : x_flat) {
+      v = dist(gen);
+    }
+    std::vector<float> x_rt = round_trip(stream, x_flat, bfloat16);
+    return array(x_rt.begin(), Shape{2, m, k}, bfloat16);
+  };
+  auto run_arm = [&](const array& x, bool xbf16, bool n1,
+                     std::string& trace) {
+    if (xbf16) {
+      setenv("MLX_OMARCHY_QMM_XBF16", "1", 1);
+    } else {
+      unsetenv("MLX_OMARCHY_QMM_XBF16");
+    }
+    if (n1) {
+      setenv("MLX_OMARCHY_QMM_N1", "1", 1);
+    } else {
+      unsetenv("MLX_OMARCHY_QMM_N1");
+    }
+    omarchy::env_note_eval();
+    std::optional<array> out_holder;
+    trace = captured([&] {
+      out_holder = quantized_matmul(
+          x, w_words, scales, biases, true, group_size, bits, "affine",
+          stream);
+      out_holder->eval();
+    });
+    return out_holder;
+  };
+
+  const uint32_t k16 = kernel_of(
+      omarchy::ComputeKernel::QmmPrefillCoopmatSG8BF16Xbf16FullNK16);
+  const uint32_t k16_n1 = kernel_of(
+      omarchy::ComputeKernel::QmmPrefillCoopmatSG8BF16Xbf16FullNK16N1);
+  const uint32_t cast_id =
+      kernel_of(omarchy::ComputeKernel::CastBF16F32);
+
+  for (int m : {2048, 2047}) {
+    CAPTURE(m);
+    array x = make_x(m);
+    std::string trace_on;
+    std::optional<array> out_on = run_arm(x, true, false, trace_on);
+    if (!dispatches(trace_on, k16) && !dispatches(trace_on, k16_n1)) {
+      skip("device does not pick the 128-row tile for M=2048; "
+           "staged-x twin unrouted");
+      break;
+    }
+    // Staged route must not pay the widening pass.
+    CHECK(!dispatches(trace_on, cast_id));
+    REQUIRE(evaluation_error(*out_on).empty());
+    std::string trace_off;
+    std::optional<array> out_off = run_arm(x, false, false, trace_off);
+    REQUIRE(evaluation_error(*out_off).empty());
+    std::vector<float> a_bits = readback_f32(stream, *out_on);
+    std::vector<float> w_bits = readback_f32(stream, *out_off);
+    REQUIRE_EQ(a_bits.size(), w_bits.size());
+    CHECK(std::memcmp(a_bits.data(), w_bits.data(),
+          a_bits.size() * sizeof(float)) == 0);
+  }
+
+  // N1 raster pin: forcing the deep-K twin must dispatch the staged
+  // N1 kernel id and stay bit-identical.
+  {
+    array x = make_x(2048);
+    std::string trace_n1;
+    std::optional<array> out_n1 = run_arm(x, true, true, trace_n1);
+    if (dispatches(trace_n1, k16) || dispatches(trace_n1, k16_n1)) {
+      CHECK(dispatches(trace_n1, k16_n1));
+      CHECK(!dispatches(trace_n1, cast_id));
+      std::string trace_g4;
+      std::optional<array> out_g4 = run_arm(x, true, false, trace_g4);
+      REQUIRE(evaluation_error(*out_g4).empty());
+      std::vector<float> a_bits = readback_f32(stream, *out_n1);
+      std::vector<float> w_bits = readback_f32(stream, *out_g4);
+      REQUIRE_EQ(a_bits.size(), w_bits.size());
+      CHECK(std::memcmp(a_bits.data(), w_bits.data(),
+            a_bits.size() * sizeof(float)) == 0);
+    }
+  }
+
+  unsetenv("MLX_OMARCHY_QMM_XBF16");
+  unsetenv("MLX_OMARCHY_QMM_N1");
+  omarchy::env_note_eval();
+}
+
 // dispatches the measured 128-row SG8 STEP_K=32 build by default (PR
 // #1313 on an RTX 5060 Ti: 2.04 ms vs 2.72 ms for the shipped 32-row
 // K16 kernel, about 1.25-1.33x, ~244k vs ~190k tok/s). The pin

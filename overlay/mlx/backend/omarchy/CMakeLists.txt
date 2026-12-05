@@ -910,6 +910,13 @@ omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms ${_QDQ_BASE} -DTILE_ROWS=12
 set(_QDQ_N1 shaders/qmm_coopmat.comp -DX_F32=1 -DOUT_BF16=1 -DFULL_N=1 -DRASTER_GM=1 -DLDS_PAD=1)
 omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_n1 ${_QDQ_N1} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1)
 omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_n1 ${_QDQ_N1} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DSHIFT_M=1)
+# Staged-x (X_BF16) SG8 twins: bf16 x binds directly and widens into the
+# x_s shared tile (exact), so the CastBF16F32 pass and its f32 buffer
+# never run and the GEMM's x-side DRAM bytes halve. STEP_K=16 (the
+# X_BF16-only step) keeps shared at ~10.5 KiB -> ~3 WG/core; the staged
+# fill bounds-checks rows so one build covers full and ragged M.
+omarchy_shader(qmm_coopmat_sg8_xbf16_fn_g4_k16 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DRASTER_GM=4 -DTILE_ROWS=128 -DSG8=1)
+omarchy_shader(qmm_coopmat_sg8_xbf16_fn_g4_k16_n1 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DRASTER_GM=1 -DTILE_ROWS=128 -DSG8=1)
 omarchy_shader(qmm_fma_f16 shaders/qmm_fma.comp)
 omarchy_shader(qmm_fma_precise_f16 shaders/qmm_fma.comp -DPRECISE_ACCUM=1)
 omarchy_shader(qmm_fma_bf16 shaders/qmm_fma.comp -DUSE_BF16=1)

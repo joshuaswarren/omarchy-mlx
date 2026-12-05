@@ -2178,6 +2178,14 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count.
   QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1,
   QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1,
+  // Staged-x SG8 K16 twins of the 128-row coopmat prefill GEMM: bf16 x
+  // binds directly and widens into the x_s shared tile (exact, so the
+  // per-output ascending-k chain is bit-identical to the X_F32 route)
+  // while the CastBF16F32 pass never runs and the GEMM's x-side DRAM
+  // bytes halve. Raster twins mirror the X_F32 route (GM=4 default,
+  // N1 for the deep-K band-thrash case). Appended before Count.
+  QmmPrefillCoopmatSG8BF16Xbf16FullNK16,
+  QmmPrefillCoopmatSG8BF16Xbf16FullNK16N1,
   // Zero-barrier 128-thread (4x subgroup-32, 4 rows/WG) bf16 RMSNorm + scale
   // and RMSNorm + SwiGLU gate for row_length == 128 (0-ULP bit-identical to
   // FastNormGatedBF16 / FastNormGatedOnlyBF16). Appended before Count.
