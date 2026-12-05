@@ -13868,17 +13868,30 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             } else {
               // 64-row (and the 32-row ratio twins) always use a pad
               // twin; CHUNK is 32-row-only.
+              const bool shift_m =
+                  omarchy::qmm_shift_m_eligible(cp.matrix_m, coopmat_rows);
+              const bool n1 = coopmat_rows == 128u && step_k == 64u &&
+                  omarchy::qmm_k64_n1_requested(
+                      coopmat_caps.device_name, cp.matrix_k);
               qmm_kernel = omarchy::qmm_g4_pad_ratio_kernel(
                   coopmat_rows,
                   use_sg4,
                   step_k,
                   omarchy::qmm_cheap_deq_env(),
                   (cp.matrix_m % coopmat_rows) == 0u,
-                  omarchy::qmm_shift_m_eligible(cp.matrix_m, coopmat_rows));
+                  shift_m,
+                  n1);
+              if (n1) {
+                grid_x = n_groups * m_groups;
+                grid_y = 1u;
+                env_routed = true;
+              }
             }
-            grid_x = n_groups * gm * ((m_groups + gm - 1u) / gm);
-            grid_y = 1u;
-            env_routed = true;
+            if (!env_routed) {
+              grid_x = n_groups * gm * ((m_groups + gm - 1u) / gm);
+              grid_y = 1u;
+              env_routed = true;
+            }
           }
         }
       }
