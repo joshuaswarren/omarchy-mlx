@@ -16,9 +16,18 @@ layout(set = 0, binding = 2, std430) readonly buffer WeightBuf { uint16_t values
 layout(set = 0, binding = 3, std430) readonly buffer ResBuf { float values[]; } res_data;
 layout(set = 0, binding = 4, std430) writeonly buffer NextHBuf { uint16_t values[]; } nh_data;
 layout(set = 0, binding = 5, std430) writeonly buffer NewStateBuf { uint16_t values[]; } nst_data;
+#ifdef USE_LASTWG_APPLY
+layout(set = 0, binding = 6, std430) coherent buffer NextNormBuf { float values[]; } nn_data;
+#else
 layout(set = 0, binding = 6, std430) writeonly buffer NextNormBuf { float values[]; } nn_data;
+#endif
 #ifdef USE_SPLIT
-layout(set = 0, binding = 7, std430) writeonly buffer PartBuf { float values[]; } part_data;
+layout(set = 0, binding = 7, std430) coherent buffer PartBuf { float values[]; } part_data;
+#ifdef USE_LASTWG_APPLY
+layout(set = 0, binding = 8, std430) coherent buffer TicketBuf { uint values[]; } ticket;
+shared uint s_is_last;
+shared float s_inv;
+#endif
 #endif
 
 layout(push_constant) uniform Params {
@@ -140,6 +149,34 @@ void main() {
   if (tid == 0u) {
     part_data.values[params.out_strides[0] + bl * nch + cid] = total_sq;
   }
+#ifdef USE_LASTWG_APPLY
+  // Last finishing chunk for this (b, l) row folds the NormApply tail
+  // dispatch into this kernel: same ascending partial sum, same
+  // in-place elementwise multiply as InklingNormApplyF32 (0-ULP).
+  memoryBarrierBuffer();
+  barrier();
+  if (tid == 0u) {
+    s_is_last = (atomicAdd(ticket.values[bl], 1u) == nch - 1u) ? 1u : 0u;
+  }
+  barrier();
+  if (s_is_last == 0u) {
+    return;
+  }
+  memoryBarrierBuffer();
+  if (tid == 0u) {
+    ticket.values[bl] = 0u;
+    float total = 0.0;
+    for (uint i = 0u; i < nch; ++i) {
+      total += part_data.values[params.out_strides[0] + bl * nch + i];
+    }
+    s_inv = inversesqrt(total / float(C) + params.beta);
+  }
+  barrier();
+  float inv = s_inv;
+  for (uint c = tid; c < C; c += 256u) {
+    nn_data.values[params.shape[1] + bl * C + c] *= inv;
+  }
+#endif
 }
 #else
 void main() {
