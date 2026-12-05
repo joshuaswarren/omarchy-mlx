@@ -1016,7 +1016,7 @@ TEST_CASE("work budget resolves per device name, not per process") {
   // boards unchanged.
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false) == 35000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", true) == 20000);
-  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true) == 80000);
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true) == 15000);
   CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)", true) == 5000);
 
   // Prefill kernel classifier separates multi-token prefill/tiled-matrix
