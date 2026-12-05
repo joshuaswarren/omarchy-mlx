@@ -59,7 +59,8 @@ enum class Kind : uint8_t {
   FenceOp = 7,
   Wait = 8,
   Readback = 9,
-  Count = 10,
+  Enqueue = 10,
+  Count = 11,
 };
 
 enum class SubKind : uint8_t {
@@ -93,7 +94,16 @@ enum class SubKind : uint8_t {
   SyncJoin = 27,
   FlushNoncoherent = 28,
   InvalidateNoncoherent = 29,
-  Count = 30,
+  EnqueueHead = 30,
+  EnqueueTail = 31,
+  EvalBookkeep = 32,
+  EvalNode = 33,
+  TapeIter = 34,
+  FusionCheck = 35,
+  PrimEvalGpu = 36,
+  TapeBuild = 37,
+  ScopePlan = 38,
+  Count = 39,
 };
 
 inline constexpr const char* kind_name(Kind kind) noexcept {
@@ -108,6 +118,7 @@ inline constexpr const char* kind_name(Kind kind) noexcept {
     case Kind::FenceOp: return "fence_op";
     case Kind::Wait: return "wait";
     case Kind::Readback: return "readback";
+    case Kind::Enqueue: return "enqueue";
     case Kind::Count: break;
   }
   return "unknown";
@@ -145,6 +156,15 @@ inline constexpr const char* subkind_name(SubKind sub) noexcept {
     case SubKind::SyncJoin: return "sync_join";
     case SubKind::FlushNoncoherent: return "flush_noncoherent";
     case SubKind::InvalidateNoncoherent: return "invalidate_noncoherent";
+    case SubKind::EnqueueHead: return "enqueue_head";
+    case SubKind::EnqueueTail: return "enqueue_tail";
+    case SubKind::EvalBookkeep: return "eval_bookkeep";
+    case SubKind::EvalNode: return "eval_node";
+    case SubKind::TapeIter: return "tape_iter";
+    case SubKind::FusionCheck: return "fusion_check";
+    case SubKind::PrimEvalGpu: return "prim_eval_gpu";
+    case SubKind::TapeBuild: return "tape_build";
+    case SubKind::ScopePlan: return "scope_plan";
     case SubKind::Count: break;
   }
   return "unknown";
@@ -192,6 +212,16 @@ inline constexpr Kind subkind_kind(SubKind sub) noexcept {
     case SubKind::FlushNoncoherent:
     case SubKind::InvalidateNoncoherent:
       return Kind::Readback;
+    case SubKind::EnqueueHead:
+    case SubKind::EnqueueTail:
+    case SubKind::EvalBookkeep:
+    case SubKind::EvalNode:
+    case SubKind::TapeIter:
+    case SubKind::FusionCheck:
+    case SubKind::PrimEvalGpu:
+    case SubKind::TapeBuild:
+    case SubKind::ScopePlan:
+      return Kind::Enqueue;
     case SubKind::Count:
       break;
   }

@@ -347,6 +347,10 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # sanitize() pre-quantized into QuantizedSwitchLinear) no longer raises.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-quantize-idempotent.patch"
+# Step-timeline diagnostic spans on the eval driver: tape build, fusion
+# scope plan, and per-iteration cost. Env-gated, ~zero cost when off.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-omarchy-step-timeline-spans.patch"
 rm -rf "$SOURCE_DIR"
 mv "$STAGING_DIR" "$SOURCE_DIR"
 trap - EXIT
