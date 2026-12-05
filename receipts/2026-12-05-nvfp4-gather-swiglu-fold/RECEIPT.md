@@ -10,8 +10,12 @@ bf16 boundary. Epilogue is byte-identical to
 `inkling_swiglu_interleaved.comp` (`g_cap=tanh(g/α)*α`,
 `u_cap=tanh(u/β)*β`, `sig=1/(1+exp(-g))`, `out=g_cap*sig*u_cap`).
 
-- Source commits: `6c3dd53e3` (fold), `5785e5364` (route test + anchor
-  fix), branch `w85-nvfp4-swiglu-fold` on merged main `f0ec2f8a5`.
+- Source commits (ancestors of PR head `460c33fcc`): `01a991eda` (fold),
+  `fcb432d99` (route test + anchor fix), `6b8cc26b6` (receipt),
+  `460c33fcc` (review fixes), on main `b2fc9a9d1`. Timings/profiles were
+  taken at pre-rebase `6c3dd53e3` — the rebase and review fixes touch
+  plumbing, tests, and plan-cache keying only; the shader and dispatch
+  contract are unchanged.
 - Route gate: tail `fast::InklingSwigluInterleaved` (1-input, bf16);
   producer `GatherQMM` single-use bf16 same-stream; nvfp4 bits=4 gs=16
   transpose; 5–6 inputs (has_gs); x bf16 m==1; lhs/rhs uint32; scales
@@ -21,7 +25,7 @@ bf16 boundary. Epilogue is byte-identical to
 - Chip: Apple M1 Max (G13C C0) via asahi ICD, Borealis driver
   (Mesa 26.3.0-devel git-a47a8a6766), kernel 7.3.0-2-20261110.1-lab-ARCH,
   subgroup 32. Device confirmed by profiler meta record.
-- Model: `~/scratch/w85-xbf16/inkling-mini-trimmed` (Inkling-2-Mini
+- Model: `inkling-mini-trimmed` (Inkling-2-Mini
   bf16 / nvfp4 MoE), index sha256
   `6e2d0fbb83f4ec2488f22f521e57855375ea93b473a704da10871398f952d9f5`.
 
@@ -76,15 +80,15 @@ parity, same profile as #1792.
 
 ## Reproduction
 
-Environment: `~/.local/share/mlx-omarchy/venv` python 3.14, installed
+Environment: Python 3.14 venv, installed
 `libmlx.so` built from the pushed branch head (incremental build,
 installed by copy); diag profiles from extracted wheel
-`mlx_omarchy-0.32.4.dev202612051133+diag.f0ec2f8` via
-`PYTHONPATH=/tmp/w85-diag-pkg`.
+`mlx_omarchy-0.32.4.dev202612051133+diag.f0ec2f8` via PYTHONPATH
+overlay (extracted wheel dir).
 
 ```bash
 # A/B generation (token-identical check)
-python -m mlx_lm generate --model ~/scratch/w85-xbf16/inkling-mini-trimmed \
+python -m mlx_lm generate --model inkling-mini-trimmed \
     --prompt "Write a haiku about autumn rain" --max-tokens 32
 MLX_OMARCHY_INKLING_SWIGLU_FOLD=0 python -m mlx_lm generate --model ... (same args)
 
@@ -92,25 +96,26 @@ MLX_OMARCHY_INKLING_SWIGLU_FOLD=0 python -m mlx_lm generate --model ... (same ar
 MLX_OMARCHY_TRACE_DISPATCH=1 python -m mlx_lm generate ... (same args)
 
 # per-dispatch GPU ticks
-PYTHONPATH=/tmp/w85-diag-pkg MLX_OMARCHY_GPU_PROFILE=/tmp/w85-prof-fused.ndjson \
+PYTHONPATH=<diag-wheel-dir> MLX_OMARCHY_GPU_PROFILE=w85-prof-fused.ndjson \
     python -m mlx_lm generate ... (same args)
-MLX_OMARCHY_GPU_PROFILE=/tmp/w85-prof-unfused.ndjson \
+MLX_OMARCHY_GPU_PROFILE=w85-prof-unfused.ndjson \
     MLX_OMARCHY_INKLING_SWIGLU_FOLD=0 python -m mlx_lm generate ... (same args)
 
 # route contract (three binding budgets; build: .work/build-doctest)
-./tests/omarchy/omarchy_sdpa_split_tests \
+omarchy_sdpa_split_tests \
     --test-case="omarchy inkling fused convres/router route contract"
-MLX_OMARCHY_BINDING_LIMIT=8 ./tests/omarchy/omarchy_sdpa_split_tests \
+MLX_OMARCHY_BINDING_LIMIT=8 omarchy_sdpa_split_tests \
     --test-case="omarchy inkling fused convres/router route contract"
-MLX_OMARCHY_BINDING_LIMIT=6 ./tests/omarchy/omarchy_sdpa_split_tests \
+MLX_OMARCHY_BINDING_LIMIT=6 omarchy_sdpa_split_tests \
     --test-case="omarchy inkling fused convres/router route contract"
 
 # whole-binary regression on device
-./tests/omarchy/omarchy_sdpa_split_tests   # 33/33 cases
+omarchy_sdpa_split_tests   # 33/33 cases
 ```
 
-Raw artifacts in this directory: `w85-prof-fused.ndjson`,
-`w85-prof-unfused.ndjson`, `w85_final_fused.txt`,
+Artifacts in this directory: `w85_final_fused.txt`,
+`w85_final_unfused.txt` (raw per-dispatch ndjson omitted from the
+tree; the summary table above holds the aggregate).
 `w85_final_unfused.txt`.
 
 ## Device reopen

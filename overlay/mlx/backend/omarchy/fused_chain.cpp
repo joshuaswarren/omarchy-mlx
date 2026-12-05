@@ -1758,6 +1758,24 @@ FoldPlanKey compute_fold_plan_key_impl(
           (static_cast<uint64_t>(static_cast<int>(st.device.type)) << 32) |
           static_cast<uint32_t>(st.device.index));
       h.mix(static_cast<uint64_t>(st.index));
+      // The swiglu fold restores gate/up caps and the gather's quant
+      // config from the cached fold, so same-shaped tapes with
+      // different attributes must not share a plan.
+      if (*ti == typeid(fast::InklingSwigluInterleaved)) {
+        const auto& isp =
+            static_cast<const fast::InklingSwigluInterleaved&>(p);
+        h.mix_float(isp.gate_cap());
+        h.mix_float(isp.up_cap());
+      } else if (*ti == typeid(GatherQMM)) {
+        const auto [gq_gs, gq_bits, gq_mode, gq_tr, gq_ls, gq_rs] =
+            static_cast<const GatherQMM&>(p).state();
+        h.mix(static_cast<uint64_t>(gq_gs));
+        h.mix(static_cast<uint64_t>(gq_bits));
+        h.mix(static_cast<uint64_t>(gq_mode));
+        h.mix(static_cast<uint64_t>(gq_tr));
+        h.mix(static_cast<uint64_t>(gq_ls));
+        h.mix(static_cast<uint64_t>(gq_rs));
+      }
     } else {
       h.mix(0xfeedface00000001ull);
     }
