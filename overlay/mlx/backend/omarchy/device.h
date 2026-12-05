@@ -1833,6 +1833,17 @@ inline bool inkling_rel_attention_default_part(
   }
   return device_name.find("G17C") != std::string::npos;
 }
+// Inkling-2 relative-bias prefill attention on the 8x8x8 bf16 cooperative
+// matrix (inkling_rel_attention_prefill_coopmat8.comp, 16 KiB shmem, 8 query
+// rows x 32 keys). Default on for Apple G16S (M4 Pro); shares the
+// MLX_OMARCHY_INKLING_REL_ATTN=1/0 override for tests and bisection. Pure.
+inline bool inkling_rel_attention_coopmat8_default_part(
+    const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_INKLING_REL_ATTN")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G16S") != std::string::npos;
+}
 // Native-32 16x16x16 bf16 cooperative-matrix chunked GDN prefill (C=16,
 // gated_delta_prefill_coopmat16_nax.comp, Dk=Dv=128): default on only on
 // Apple G17C (M5 Max NAX fGeMM16x16x16).
