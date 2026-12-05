@@ -9539,13 +9539,45 @@ void GatherAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
     default:
       omarchy::unsupported("indexed Take dtype", out);
   }
+  // Strided/broadcast index arrays ride in place: the shader walks the
+  // index layout through out_strides[] + matrix_k (axis stride), so only
+  // genuinely exotic layouts densify. The read element sequence is the
+  // flat output walk, so results stay bit-exact.
+  const char* idx_stride_env =
+      std::getenv("MLX_OMARCHY_GATHER_AXIS_IDX_STRIDES");
+  bool idx_strided = idx_stride_env == nullptr ||
+      std::strcmp(idx_stride_env, "0") != 0;
+  idx_strided = idx_strided && indices.ndim() == out.ndim() &&
+      indices.shape() == out.shape();
+  int64_t idx_hi = 0;
+  if (idx_strided) {
+    for (int i = 0; i < indices.ndim() && idx_strided; ++i) {
+      const int64_t ist = indices.strides()[i];
+      if (ist < 0 ||
+          ist > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+        idx_strided = false;
+      }
+      idx_hi += ist * static_cast<int64_t>(indices.shape(i) - 1);
+    }
+    const uint64_t idx_word_hi = static_cast<uint64_t>(
+        checked_item_offset(
+            indices, indices.size(), "Take", out) *
+            indices.itemsize() / 4 +
+        (index_mode == 2u ? 2ull : 1ull) *
+            static_cast<uint64_t>(idx_hi));
+    if (idx_word_hi > std::numeric_limits<uint32_t>::max()) {
+      idx_strided = false;
+    }
+  }
   std::optional<array> indices_temp;
-  const array& indices_d = ensure_dense(
-      indices,
-      indices.flags().row_contiguous,
-      indices_temp,
-      encoder,
-      out.primitive().stream());
+  const array& indices_d = idx_strided
+      ? indices
+      : ensure_dense(
+            indices,
+            indices.flags().row_contiguous,
+            indices_temp,
+            encoder,
+            out.primitive().stream());
   int non_axis = out.ndim() - 1;
   if (non_axis > 4) {
     // shape[] and in_strides[] cap at four slots for the non-axis walk.
@@ -9587,12 +9619,17 @@ void GatherAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
   params.matrix_m = checked_u32(axis, "Take", out);
   params.matrix_n = checked_u32(src.strides(axis), "Take", out);
   params.flags = checked_u32(non_axis, "Take", out);
+  // matrix_k doubles as the index array's gather-axis element stride;
+  // dense indices make the shader's idx_elem walk collapse to t.
+  params.matrix_k = static_cast<uint32_t>(indices_d.strides(axis));
   for (int i = 0, d = 0; i < out.ndim(); ++i) {
     if (i == axis) {
       continue;
     }
     params.shape[d] = checked_u32(out.shape(i), "Take", out);
     params.in_strides[d] = checked_u32(src.strides(i), "Take", out);
+    params.out_strides[d] =
+        static_cast<uint32_t>(indices_d.strides(i));
     ++d;
   }
   std::array<omarchy::ComputeBinding, 3> bindings{
