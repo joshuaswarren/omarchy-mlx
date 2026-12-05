@@ -26516,7 +26516,7 @@ void ScaledDotProductAttention::eval_gpu(
   // 32-token sha identical. MLX_OMARCHY_SDPA_CAUSAL_FLASH=0 is the kill
   // switch back to composed; =1 still forces the route on any eligible
   // part.
-  // Contract: causal, bf16, hd 128, k_len >= q_len (k_len % 8 == 0, or ragged
+  // Contract: causal, bf16, hd 128 (or hd 256 via SteelHd256), k_len >= q_len (k_len % 8 == 0, or ragged
   // via the tail twins below), no sinks,
   // no logsumexp, no array mask, 8-element aligned strides; anything else
   // keeps the composed route.
@@ -26561,7 +26561,11 @@ void ScaledDotProductAttention::eval_gpu(
         (k_len % 8 == 0 || cf_tail_ok || steel_selected) && q.dtype() == bfloat16 &&
         k.dtype() == bfloat16 &&
         v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
-        head_dim == 128 && v_dim == 128 && q.strides()[3] == 1 &&
+        head_dim == v_dim &&
+        (head_dim == 128 ||
+         (steel_selected && head_dim == 256 &&
+          cf_caps.max_compute_shared_memory_size >= 16384u)) &&
+        q.strides()[3] == 1 &&
         k.strides()[3] == 1 && v.strides()[3] == 1 &&
         out.strides()[3] == 1 && out.strides()[2] == v_dim &&
         q.strides()[0] % 8 == 0 && q.strides()[1] % 8 == 0 &&
@@ -26573,7 +26577,9 @@ void ScaledDotProductAttention::eval_gpu(
         checked_item_offset(k, k.size(), tag, out) % 8 == 0 &&
         checked_item_offset(v, v.size(), tag, out) % 8 == 0 &&
         checked_item_offset(out, out.size(), tag, out) % 8 == 0 &&
-        static_cast<uint64_t>(batch) * heads * q_len * 128 < (1ull << 31) &&
+        static_cast<uint64_t>(batch) * heads * q_len *
+                static_cast<uint64_t>(head_dim) <
+            (1ull << 31) &&
         static_cast<uint64_t>(k.shape(0)) * k.strides()[0] < (1ull << 31) &&
         static_cast<uint64_t>(v.shape(0)) * v.strides()[0] < (1ull << 31) &&
         static_cast<uint64_t>(q.shape(0)) * q.strides()[0] < (1ull << 31)) {
@@ -26597,6 +26603,9 @@ void ScaledDotProductAttention::eval_gpu(
       params.v_batchstride = checked_u32(v.strides()[0], tag, out);
       if (steel_selected) {
         constexpr uint32_t kSteelWgRows = 64u;
+        const omarchy::ComputeKernel steel_kernel = head_dim == 256
+            ? omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16SteelHd256
+            : omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Steel;
         const uint32_t wg_x =
             (static_cast<uint32_t>(q_len) + kSteelWgRows - 1u) / kSteelWgRows;
         if (batch == 1) {
@@ -26617,7 +26626,7 @@ void ScaledDotProductAttention::eval_gpu(
             std::array<omarchy::ComputeBinding, 4> transpose_bindings{
                 binding(q), binding(k), binding(v), binding(transpose_out)};
             encoder.dispatch_compute(
-                omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Steel,
+                steel_kernel,
                 transpose_bindings,
                 params,
                 wg_x,
@@ -26633,7 +26642,7 @@ void ScaledDotProductAttention::eval_gpu(
         std::array<omarchy::ComputeBinding, 4> cf_bindings{
             binding(q), binding(k), binding(v), binding(out)};
         encoder.dispatch_compute(
-            omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Steel,
+            steel_kernel,
             cf_bindings,
             params,
             wg_x,
