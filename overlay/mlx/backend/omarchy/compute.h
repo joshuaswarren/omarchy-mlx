@@ -2137,12 +2137,29 @@ enum class ComputeKernel : uint16_t {
   GatherQmmMxfp4L16S8BF16,
   GegluBF16,
   DequantQ4BF16T,
+  // Shared-KV 256-thread (64 Q rows, 16-key tiles) causal flash prefill for
+  // head_dim == 256 (shaders/sdpa_prefill_flash_steel_hd256.comp): streams Q
+  // from L1, stages 16-key K and V tiles into separate 8,192 B s_k/s_v buffers
+  // (16,384 B total, 2 barriers/tile) with register-resident online softmax and
+  // bf16 P*V. Appended before Count.
+  SdpaCausalFlashCoopmatBF16SteelHd256,
   // Direct-bound 8x8x8 BF16 cooperative-matrix tiled sorted-expert affine
   // prefill kernel (shaders/gather_qmm_tile_affine_coopmat8_bf16.comp):
   // 32x64x32 tile with N-major uvec4 weight dequant and 128-bit uvec4 X
   // staging, for devices advertising {BF16, BF16, F32} 8x8x8 coopmat.
   // Appended before Count.
   GatherQmmTileAffineCoopmat8BF16,
+  // Inkling split conv+norm variants with the NormApply tail folded into
+  // the last finishing chunk workgroup via a ticket in split_ticket_buf
+  // (0-ULP: same ascending partial sum + elementwise multiply).
+  // Appended before Count.
+  InklingPostAttnConvNormSplitApplySg32BF16,
+  InklingPostMlpConvResSplitApplySg32BF16,
+  // Inkling MoE router scores (vec4 sg32) with the TopK pass folded into
+  // the last finishing workgroup via a ticket in split_ticket_buf
+  // (0-ULP: same score bits, same SG32 selection order). Appended before
+  // Count.
+  InklingMoeRouterFusedVec4Sg32F32,
   // Boolean-mask 256-thread (64 Q rows, 16-key tiles, 16,384 B s_k+s_v) flash
   // prefill for head_dim == 256 with empty-tile skipping
   // (shaders/sdpa_prefill_flash_steel_hd256_mask.comp). Appended before Count.
