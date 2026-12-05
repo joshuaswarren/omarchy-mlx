@@ -200,6 +200,23 @@ doctest_discover_tests(omarchy_dep_tracker_tests)
 add_test(NAME omarchy_dep_tracker_tests
          COMMAND omarchy_dep_tracker_tests)
 
+# Pipeline warmset file contract: header-only, pure C++, no GPU and no
+# mlx linkage.
+add_executable(omarchy_pipeline_warmset_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_pipeline_warmset.cpp)
+target_link_libraries(omarchy_pipeline_warmset_tests PRIVATE doctest)
+target_include_directories(
+    omarchy_pipeline_warmset_tests
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
+target_compile_options(omarchy_pipeline_warmset_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_pipeline_warmset_tests
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
+
+doctest_discover_tests(omarchy_pipeline_warmset_tests)
+add_test(NAME omarchy_pipeline_warmset_tests
+         COMMAND omarchy_pipeline_warmset_tests)
+
 # KernelRecheck debug entry: translate one generated-MSL file from argv.
 add_executable(omarchy_custom_kernel_translate_dump
                ${CMAKE_CURRENT_SOURCE_DIR}/translate_dump_main.cpp

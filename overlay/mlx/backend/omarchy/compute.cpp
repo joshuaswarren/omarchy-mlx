@@ -3,11 +3,19 @@
 
 #include "mlx/backend/omarchy/compute.h"
 
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdio>
 #include <stdexcept>
 #include <utility>
 
 #include "mlx/backend/omarchy/step_timeline.h"
 #include "mlx/backend/omarchy/vulkan.h"
+#include "mlx/backend/omarchy/warmset.h"
 
 #include "arange_u32.h"
 #include "arange_bf16.h"
@@ -4979,9 +4987,13 @@ ComputeRuntime::ComputeRuntime(
     descriptor_layout_ = VK_NULL_HANDLE;
     throw;
   }
+  prewarm_pid_ = ::getpid();
+  start_prewarm();
 }
 
 ComputeRuntime::~ComputeRuntime() {
+  stop_prewarm();
+  save_warmset();
   auto& dt = vk::device_table();
   for (VkPipeline pipeline : pipelines_) {
     if (pipeline != VK_NULL_HANDLE) {
@@ -5000,6 +5012,7 @@ ComputeRuntime::~ComputeRuntime() {
 }
 
 void ComputeRuntime::abandon_vulkan_handles() {
+  stop_prewarm();
   std::lock_guard<std::mutex> lock(mutex_);
   pipelines_.fill(VK_NULL_HANDLE);
   dynamic_pipelines_.clear();
@@ -5022,6 +5035,7 @@ VkPipeline ComputeRuntime::pipeline(ComputeKernel kernel) {
   if (pipelines_[index] == VK_NULL_HANDLE) {
     tl.set_subkind(timeline::SubKind::PipelineMiss);
     pipelines_[index] = create_pipeline(kernel);
+    create_order_.push_back(static_cast<uint16_t>(index));
   }
   return pipelines_[index];
 }
@@ -5276,6 +5290,112 @@ VkPipeline ComputeRuntime::create_pipeline(
   dt.DestroyShaderModule(device_, shader, nullptr);
   access_[pipeline] = reflect_binding_access(spirv);
   return pipeline;
+}
+
+namespace {
+
+// MLX_OMARCHY_PIPELINE_PREWARM=0 (or empty) opts out; unset keeps the
+// replay on, matching the env conventions in this file.
+bool pipeline_prewarm_enabled() {
+  const char* env = std::getenv("MLX_OMARCHY_PIPELINE_PREWARM");
+  return env == nullptr || (env[0] != '\0' && env[0] != '0');
+}
+
+std::string prewarm_cache_root() {
+  if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg) {
+    return std::string(xdg) + "/mlx-omarchy/pipelines";
+  }
+  if (const char* home = std::getenv("HOME"); home && *home) {
+    return std::string(home) + "/.cache/mlx-omarchy/pipelines";
+  }
+  return {};
+}
+
+void prewarm_anchor() {}
+
+// The warmset maps ComputeKernel enum ids, and the enum layout drifts
+// between library builds, so the file is keyed on this shared object's
+// mtime+size. A stale key simply misses; a stale id would only ever
+// create an unused pipeline, never a wrong one.
+std::string warmset_path() {
+  const std::string root = prewarm_cache_root();
+  if (root.empty()) {
+    return {};
+  }
+  Dl_info info{};
+  if (dladdr(reinterpret_cast<void*>(&prewarm_anchor), &info) == 0 ||
+      info.dli_fname == nullptr) {
+    return {};
+  }
+  struct stat st {};
+  if (::stat(info.dli_fname, &st) != 0) {
+    return {};
+  }
+  char key[96];
+  std::snprintf(
+      key,
+      sizeof(key),
+      "warmset-%llx-%llx.bin",
+      static_cast<unsigned long long>(st.st_mtime),
+      static_cast<unsigned long long>(st.st_size));
+  return root + "/" + key;
+}
+
+} // namespace
+
+void ComputeRuntime::start_prewarm() {
+  if (!pipeline_prewarm_enabled()) {
+    return;
+  }
+  prewarm_enabled_ = true;
+  const std::string path = warmset_path();
+  if (path.empty()) {
+    return;
+  }
+  std::vector<uint16_t> ids =
+      warmset_read(path, static_cast<size_t>(ComputeKernel::Count));
+  if (ids.empty()) {
+    return;
+  }
+  // Replay in the order the previous process demanded them: supply stays
+  // just ahead of demand, so first-use creates land inside model load
+  // instead of stalling mid-prefill. Each replayed create serializes on
+  // mutex_ for at most one pipeline's worth of driver time.
+  prewarm_thread_ = std::make_unique<std::thread>(
+      [this, ids = std::move(ids)] {
+        for (uint16_t id : ids) {
+          try {
+            pipeline(static_cast<ComputeKernel>(id));
+          } catch (...) {
+            // A kernel inadmissible on this device (subgroup pins, missing
+            // features) fails closed here too; skip it and keep replaying.
+          }
+        }
+      });
+}
+
+void ComputeRuntime::stop_prewarm() {
+  if (!prewarm_thread_) {
+    return;
+  }
+  if (prewarm_pid_ != ::getpid()) {
+    // Post-fork child: the replay thread exists only in the parent, so
+    // join() would hang and destroying a joinable std::thread terminates.
+    prewarm_thread_.release();
+    return;
+  }
+  prewarm_thread_->join();
+}
+
+void ComputeRuntime::save_warmset() const {
+  if (!prewarm_enabled_ || prewarm_pid_ != ::getpid() ||
+      create_order_.empty()) {
+    return;
+  }
+  const std::string path = warmset_path();
+  if (!path.empty()) {
+    warmset_write(path, create_order_);
+  }
 }
 
 } // namespace mlx::core::omarchy
