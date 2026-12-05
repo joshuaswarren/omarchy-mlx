@@ -1740,7 +1740,7 @@ FoldPlanKey compute_fold_plan_key_impl(
         for (int ax = 0; ax < inp.ndim(); ++ax) {
           h.mix(static_cast<uint64_t>(inp.shape(ax)));
         }
-        if (inp.size() == 1 && !inp.has_primitive() &&
+        if (inp.data_size() == 1 && !inp.has_primitive() &&
             inp.data_shared_ptr() != nullptr) {
           if (inp.dtype() == bfloat16) {
             h.mix(0x5ca1bf16ull ^ static_cast<uint64_t>(inp.data<uint16_t>()[0]));
@@ -3343,14 +3343,44 @@ bool instantiate_fold_plan(
   }
 
   // 14. Unit-offset RMSNorm weight folds.
+  auto is_instantiated_unit_scalar = [](const array& a) -> bool {
+    const array* src = &a;
+    while (src->has_primitive() &&
+           typeid(src->primitive()) == typeid(Broadcast) &&
+           src->inputs().size() == 1) {
+      src = &src->inputs()[0];
+    }
+    if (src->data_size() != 1 || src->has_primitive() ||
+        src->data_shared_ptr() == nullptr) {
+      return false;
+    }
+    if (src->dtype() == bfloat16) {
+      return src->data<uint16_t>()[0] == 0x3F80u;
+    }
+    if (src->dtype() == float32) {
+      return src->data<float>()[0] == 1.0f;
+    }
+    return false;
+  };
   state.unit_weight_folds.reserve(tmpl.unit_weight_folds.size());
   for (size_t fi = 0; fi < tmpl.unit_weight_folds.size(); ++fi) {
     const auto& ut = tmpl.unit_weight_folds[fi];
     const array& add_node = tape[ut.add_idx];
+    const array& base_w = ut.base_w.resolve(tape);
+    if (!rope_norm_fold_node_private(add_node, 1) ||
+        add_node.inputs().size() != 2) {
+      return false;
+    }
+    const array& other = (add_node.inputs()[0].id() == base_w.id())
+        ? add_node.inputs()[1]
+        : add_node.inputs()[0];
+    if (!is_instantiated_unit_scalar(other)) {
+      return false;
+    }
     state.unit_weight_skip_roles.put_if_absent(add_node.id(), fi);
     state.unit_weight_folds.push_back(UnitWeightFold{
         add_node,
-        ut.base_w.resolve(tape),
+        base_w,
         add_node.primitive_ptr(),
         add_node.inputs(),
         UnitWeightFold::State::pending});
@@ -7625,6 +7655,9 @@ bool dispatch_rope_norm_fold(
       std::get<4>(st),
       off,
       stream);
+  // When uw_fold is active, pass fold.w (the skipped Add handle) so
+  // RoPE::eval_gpu peeks and commits the unit-weight fold: it extracts
+  // base_w (w), binds base_w to the shader, and sets flags |= 16u.
   std::vector<array> inputs{*src, off, uw_fold ? fold.w : w};
   std::vector<array> outputs{rope_node};
   // The eval loop pins the tape rope's inputs (the skipped view and
