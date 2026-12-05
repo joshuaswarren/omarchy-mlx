@@ -190,6 +190,9 @@ class TestGdnEagerConvFuse(unittest.TestCase):
             steps=2,
         )
 
+    def test_non_pow2_heads_gqa(self):
+        self._check_case(16, 48, mx.bfloat16, "sigmoid_f32", steps=2)
+
     def test_dispatch_reduction(self):
         code = (
             "import mlx.core as mx\n"
@@ -232,6 +235,8 @@ class TestGdnEagerConvFuse(unittest.TestCase):
         )
         d0 = [l for l in r0.stderr.splitlines() if "DISPATCH kernel=" in l]
         d1 = [l for l in r1.stderr.splitlines() if "DISPATCH kernel=" in l]
+        if not d0 and not d1:
+            self.skipTest("no omarchy GPU dispatch trace available")
         self.assertGreater(len(d0), len(d1) + 5, f"expected >=6 fewer dispatches: off={len(d0)} on={len(d1)}")
 
 

@@ -3,14 +3,18 @@
 //
 // Fused MoE weighted expert combination with optional residual/shared-expert add:
 //   experts: (N, K, D) bf16, row-contiguous, D % 8 == 0, lhs_offset % 8 == 0
-//   scores:  (N, K)    bf16, row-contiguous
+//   scores:  (N, K)    bf16 (flags & 2 == 0) or f32 (flags & 2 != 0), row-contiguous
 //   addend:  (N, D)    bf16, row-contiguous, aux_offset % 8 == 0 (used iff flags & 1)
 //   out:     (N, D)    bf16, row-contiguous, output_offset % 8 == 0
 //
 // Bit-exact (0-ULP) to the unfused sequence:
-//   prod[t, k, d] = bf16(f32(experts[t, k, d]) * f32(scores[t, k]))
-//   sum[t, d]     = bf16(sum_{k=0..K-1} f32(prod[t, k, d]))
-//   out[t, d]     = (flags & 1) ? bf16(f32(sum[t, d]) + f32(addend[t, d])) : sum[t, d]
+//   bf16 scores (flags & 2 == 0):
+//     prod[t, k, d] = bf16(f32(experts[t, k, d]) * f32(scores[t, k]))
+//     sum[t, d]     = bf16(sum_{k=0..K-1} f32(prod[t, k, d]))
+//   f32 scores (flags & 2 != 0):
+//     prod[t, k, d] = f32(experts[t, k, d]) * scores[t, k]
+//     sum[t, d]     = bf16(sum_{k=0..K-1} prod[t, k, d])
+//   out[t, d]       = (flags & 1) ? bf16(f32(sum[t, d]) + f32(addend[t, d])) : sum[t, d]
 //
 // Each invocation processes 8 contiguous bf16 elements (one 16-byte uvec4 load/store).
 
@@ -49,7 +53,7 @@ layout(push_constant) uniform Params {
   uint matrix_m;     // N
   uint matrix_n;     // D / 8 (uvec4 stride per expert row)
   uint matrix_k;     // K (number of active experts)
-  uint flags;        // bit 0: add binding 2 (addend)
+  uint flags;        // bit 0: add binding 2 (addend); bit 1: scores are f32
   float alpha;
   float beta;
   uint dims;
@@ -111,20 +115,41 @@ void main() {
   vec4 acc_lo = vec4(0.0);
   vec4 acc_hi = vec4(0.0);
 
-  for (uint k = 0u; k < K; ++k) {
-    float w = bf16_load(score_data.values[s_base + k]);
-    uvec4 raw = exp_data.values[e_base + k * d8];
-    vec4 lo = unpack_lo(raw);
-    vec4 hi = unpack_hi(raw);
-    // Exact bf16 rounding after multiply matches ElementwiseLiteBF16 + ReduceGeneralBF16 (0-ULP).
-    acc_lo.x += bf16_round_f32(lo.x * w);
-    acc_lo.y += bf16_round_f32(lo.y * w);
-    acc_lo.z += bf16_round_f32(lo.z * w);
-    acc_lo.w += bf16_round_f32(lo.w * w);
-    acc_hi.x += bf16_round_f32(hi.x * w);
-    acc_hi.y += bf16_round_f32(hi.y * w);
-    acc_hi.z += bf16_round_f32(hi.z * w);
-    acc_hi.w += bf16_round_f32(hi.w * w);
+  if ((params.flags & 2u) != 0u) {
+    for (uint k = 0u; k < K; ++k) {
+      uint s_idx = params.rhs_offset + (t * K + k) * 2u;
+      float w = uintBitsToFloat(
+          uint(score_data.values[s_idx]) |
+          (uint(score_data.values[s_idx + 1u]) << 16u));
+      uvec4 raw = exp_data.values[e_base + k * d8];
+      vec4 lo = unpack_lo(raw);
+      vec4 hi = unpack_hi(raw);
+      // Separate mul + add (no FMA contraction) matches CastBF16F32 -> Multiply(f32) -> ReduceSum(f32) (0-ULP).
+      precise float p0 = lo.x * w; acc_lo.x = acc_lo.x + p0;
+      precise float p1 = lo.y * w; acc_lo.y = acc_lo.y + p1;
+      precise float p2 = lo.z * w; acc_lo.z = acc_lo.z + p2;
+      precise float p3 = lo.w * w; acc_lo.w = acc_lo.w + p3;
+      precise float p4 = hi.x * w; acc_hi.x = acc_hi.x + p4;
+      precise float p5 = hi.y * w; acc_hi.y = acc_hi.y + p5;
+      precise float p6 = hi.z * w; acc_hi.z = acc_hi.z + p6;
+      precise float p7 = hi.w * w; acc_hi.w = acc_hi.w + p7;
+    }
+  } else {
+    for (uint k = 0u; k < K; ++k) {
+      float w = bf16_load(score_data.values[s_base + k]);
+      uvec4 raw = exp_data.values[e_base + k * d8];
+      vec4 lo = unpack_lo(raw);
+      vec4 hi = unpack_hi(raw);
+      // Exact bf16 rounding after multiply matches ElementwiseLiteBF16 + ReduceGeneralBF16 (0-ULP).
+      acc_lo.x += bf16_round_f32(lo.x * w);
+      acc_lo.y += bf16_round_f32(lo.y * w);
+      acc_lo.z += bf16_round_f32(lo.z * w);
+      acc_lo.w += bf16_round_f32(lo.w * w);
+      acc_hi.x += bf16_round_f32(hi.x * w);
+      acc_hi.y += bf16_round_f32(hi.y * w);
+      acc_hi.z += bf16_round_f32(hi.z * w);
+      acc_hi.w += bf16_round_f32(hi.w * w);
+    }
   }
 
   if ((params.flags & 1u) != 0u) {

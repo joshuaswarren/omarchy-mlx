@@ -118,5 +118,72 @@ class Qwen4RouterScoresParity(unittest.TestCase):
         self.assertLess(float(srt[7] - srt[8]), 1.0)
 
 
+class Qwen4RouterScoresGate(unittest.TestCase):
+    """Shapes the R28 gate used to admit but the shader never supported.
+
+    The kernel hardcodes row-major [E, K] weights and unbatched, unscaled,
+    no-C output; before the gate grew those checks (#1798) each of these
+    silently read [K, N] memory as [N, K] or wrote out of bounds. Each
+    case would produce maxabs deviations of O(100) on the buggy gate.
+    """
+
+    def _check(self, got, ref64, what):
+        err = np.abs(np.array(got).astype(np.float64) - ref64)
+        self.assertLess(float(err.max()), 1e-2, what)
+
+    def test_non_transposed_b(self):
+        r = np.random.default_rng(1)
+        x = mx.array(r.standard_normal((1, D)).astype(np.float32))
+        b = mx.array((r.standard_normal((D, E)) * 0.02).astype(np.float32))
+        got = mx.matmul(x, b, stream=mx.gpu)
+        ref = np.array(x).astype(np.float64) @ np.array(b).astype(np.float64)
+        self._check(got, ref, "x @ b (b_transposed=False)")
+
+    def test_bf16_weight_promotion(self):
+        # The live Qwen4 shape: gate.weight is bf16 (E, K), so .T promotes
+        # to a contiguous (K, E) f32 operand - b_transposed == False.
+        r = np.random.default_rng(2)
+        x = mx.array(r.standard_normal((1, D)).astype(np.float32))
+        w = mx.array((r.standard_normal((E, D)) * 0.02).astype(np.float32).astype(np.float16))
+        w = w.astype(mx.bfloat16)
+        got = mx.matmul(x, w.T, stream=mx.gpu)
+        ref = np.array(x).astype(np.float64) @ np.array(w).astype(np.float64).T
+        self._check(got, ref, "x @ w_bf16.T (promoted contiguous)")
+
+    def test_batched_m1(self):
+        r = np.random.default_rng(3)
+        x = mx.array(r.standard_normal((3, 1, D)).astype(np.float32))
+        w = mx.array((r.standard_normal((E, D)) * 0.02).astype(np.float32))
+        got = mx.matmul(x, w.T, stream=mx.gpu)
+        ref = np.array(x).astype(np.float64) @ np.array(w).astype(np.float64).transpose(0, 2, 1)
+        self._check(got, ref, "batched (3,1,D) @ w.T")
+
+    def test_addmm_excluded(self):
+        if not hasattr(mx, "addmm"):
+            self.skipTest("mx.addmm unavailable")
+        r = np.random.default_rng(4)
+        x = mx.array(r.standard_normal((1, D)).astype(np.float32))
+        w = mx.array((r.standard_normal((E, D)) * 0.02).astype(np.float32))
+        c = mx.array((r.standard_normal((1, E)) * 0.02).astype(np.float32))
+        got = mx.addmm(c, x, w.T, stream=mx.gpu)
+        ref = np.array(c).astype(np.float64) + (
+            np.array(x).astype(np.float64) @ np.array(w).astype(np.float64).T
+        )
+        self._check(got, ref, "addmm (use_c)")
+
+    def test_alpha_excluded(self):
+        if not hasattr(mx, "addmm"):
+            self.skipTest("mx.addmm unavailable")
+        r = np.random.default_rng(5)
+        x = mx.array(r.standard_normal((1, D)).astype(np.float32))
+        w = mx.array((r.standard_normal((E, D)) * 0.02).astype(np.float32))
+        c = mx.array(np.zeros((1, E), dtype=np.float32))
+        got = mx.addmm(c, x, w.T, alpha=2.0, stream=mx.gpu)
+        ref = np.array(c).astype(np.float64) + 2.0 * (
+            np.array(x).astype(np.float64) @ np.array(w).astype(np.float64).T
+        )
+        self._check(got, ref, "addmm alpha=2.0")
+
+
 if __name__ == "__main__":
     unittest.main()

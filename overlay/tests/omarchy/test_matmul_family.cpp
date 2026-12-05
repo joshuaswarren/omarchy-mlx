@@ -113,16 +113,38 @@ omarchy::CapabilityReport named_caps(const std::string& device_name) {
   return caps;
 }
 
-// The bf16 nvfp4/mxfp4 gather kernel a dispatch picks on device 0:
-// zero-shmem 256t R4S8 where its part/env pin selects it (default-on on G17C;
-// specialized NVFP4/MXFP4 build when groups_per_row % 4 == 0, else general),
-// else the ROWS_PER_SG=2 LUT build on G13G, else ROWS_PER_SG=4 LUT.
-omarchy::ComputeKernel expected_fp4_word_kernel(int group_size, int k) {
+// The bf16 fp gather kernel a dispatch picks on device 0 at decode-band
+// index counts (below the 16-128 Group4 window), in primitives.cpp order:
+// the lanes routes where a part pins lanes on by default (nvfp4 lanes-8 on
+// G13C/G17C, mxfp4 lanes-16 on G13C/G17C/G13G), else the zero-shmem 256t
+// R4S8 W2 builds on their part pin (G17C/G13G; specialized NVFP4/MXFP4
+// build when groups_per_row % 4 == 0, else general), else the mxfp8 W4
+// build for aligned 8-bit, else the ROWS_PER_SG=2/4 LUT builds on capable
+// shared memory, else the generic FpWord fallback.
+omarchy::ComputeKernel expected_fp4_word_kernel(int bits, int group_size, int k) {
   const auto& caps = omarchy::device(0).capabilities();
-  if (omarchy::gather_qmm_fp4_w2_default_part(caps.device_name) &&
-      (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+  const bool fast_part =
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
       caps.max_compute_work_group_invocations >= 256u &&
-      caps.max_compute_work_group_size[0] >= 256u) {
+      caps.max_compute_work_group_size[0] >= 256u;
+  const bool shuffle_ok =
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
+  const auto& dev = caps.device_name;
+  const auto is = [&dev](const char* part) {
+    return dev.find(part) != std::string::npos;
+  };
+  if (bits == 4 && fast_part && shuffle_ok) {
+    if (group_size == 16 && (k % 64) == 0 && (is("G13C") || is("G17C"))) {
+      return omarchy::ComputeKernel::GatherQmmNvfp4L8S8BF16;
+    }
+    if (group_size == 32 && (k % 128) == 0 &&
+        (is("G13C") || is("G17C") || is("G13G"))) {
+      return omarchy::ComputeKernel::GatherQmmMxfp4L16S8BF16;
+    }
+  }
+  if (bits == 4 && fast_part &&
+      omarchy::gather_qmm_fp4_w2_default_part(caps.device_name)) {
     if (group_size == 16 && (k % 64) == 0) {
       return omarchy::ComputeKernel::GatherQmmNvfp4W2R4S8BF16;
     }
@@ -131,10 +153,18 @@ omarchy::ComputeKernel expected_fp4_word_kernel(int group_size, int k) {
     }
     return omarchy::ComputeKernel::GatherQmmFp4W2R4S8BF16;
   }
-  if (omarchy::gather_qmm_fp4word_rows2_part(caps.device_name)) {
+  if (bits == 8 && group_size == 32 && (k % 128) == 0 && fast_part) {
+    return omarchy::ComputeKernel::GatherQmmMxfp8W4R4S8BF16;
+  }
+  const bool fp4_lut = caps.max_compute_shared_memory_size >= 3072u;
+  if (bits == 4 && fp4_lut &&
+      omarchy::gather_qmm_fp4word_rows2_part(caps.device_name)) {
     return omarchy::ComputeKernel::GatherQmmFp4Word2BF16;
   }
-  return omarchy::ComputeKernel::GatherQmmFp4WordBF16;
+  if (bits == 4 && fp4_lut) {
+    return omarchy::ComputeKernel::GatherQmmFp4WordBF16;
+  }
+  return omarchy::ComputeKernel::GatherQmmFpWordBF16;
 }
 
 // Kernel a bf16 x @ w.T prefill product dispatches on device 0: the
@@ -1045,6 +1075,118 @@ TEST_CASE("f32 addmm at 32 or more rows keeps its bias off the register-blocked 
     }
   }
   CHECK_LT(max_err, 1e-4f);
+}
+
+TEST_CASE("qwen4 router scores gate: only the decode-shape transposed GEMV dispatches") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  // qwen4_router_scores_f32.comp hardcodes a row-major [n, k] weight
+  // read, an unbatched [1, n] store, and a raw alpha=1 product: the gate
+  // must refuse every shape outside those invariants (#1798), where it
+  // previously read [k, n] memory as [n, k] or ran batched rows it does
+  // not write. Each excluded arm asserts both the refused route and the
+  // values, so a buggy gate cannot hide behind either check.
+  const auto& c_caps = omarchy::device(0).capabilities();
+  const auto& c_hw = omarchy::device(0).hardware_capabilities();
+  const bool sg_ok = (c_hw.subgroup_size == 32u ||
+                      c_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (c_hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+          0u &&
+      c_caps.storage_buffer_16bit_access;
+  const char* r_env = omarchy::env_str("MLX_OMARCHY_ROUTER_SCORES");
+  const bool router_on = r_env == nullptr || std::strcmp(r_env, "0") != 0;
+  const int k = 2048;
+  const int n = 256;
+  std::vector<float> xv(k);
+  std::vector<float> wv(n * k);
+  for (size_t i = 0; i < xv.size(); ++i) {
+    xv[i] = std::sin(0.17f * static_cast<float>(i)) * 0.25f;
+  }
+  for (size_t i = 0; i < wv.size(); ++i) {
+    wv[i] = std::cos(0.31f * static_cast<float>(i)) * 0.02f;
+  }
+  const std::vector<float> ref_wt = host_matmul(xv, wv, 1, 1, k, n);
+  const auto kernel_of = [&](array out) {
+    eval(out);
+    omarchy::get_command_encoder(stream).synchronize();
+    return omarchy::trace::counters().last_dispatched_kernel.load();
+  };
+  const auto close_to = [&](const array& out, const std::vector<float>& ref) {
+    const float* got = out.data<float>();
+    float max_err = 0.0f;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      max_err = std::max(max_err, std::abs(got[i] - ref[i]));
+    }
+    return max_err;
+  };
+
+  array x(xv.begin(), Shape{1, k}, float32);
+  array w(wv.begin(), Shape{n, k}, float32);
+  array w_t = transpose(w, stream);
+
+  // The canonical router shape still takes the fused kernel where the
+  // device supports it.
+  array routed = matmul(x, w_t, stream);
+  const int64_t routed_kernel = kernel_of(routed);
+  CHECK_EQ(routed_kernel,
+           static_cast<int64_t>(
+               sg_ok && router_on ? omarchy::ComputeKernel::Qwen4RouterScoresF32
+                                  : omarchy::ComputeKernel::MatmulF32));
+  CHECK_LT(close_to(routed, ref_wt), 0.1f);
+
+  // Non-transposed f32 (k, n): the weight read would index [k, n] as
+  // [n, k].
+  array b_nt(wv.begin(), Shape{k, n}, float32);
+  array out_nt = matmul(x, b_nt, stream);
+  CHECK_NE(kernel_of(out_nt),
+           static_cast<int64_t>(omarchy::ComputeKernel::Qwen4RouterScoresF32));
+  CHECK_LT(close_to(out_nt, host_matmul(xv, wv, 1, 1, k, n)), 0.1f);
+
+  // A bf16 (n, k) weight promotes .T to a contiguous (k, n) f32 buffer:
+  // the live Qwen4 router shape (#1798).
+  array w_bf16(wv.begin(), Shape{n, k}, bfloat16);
+  array w_promoted = astype(transpose(w_bf16, stream), float32, stream);
+  array out_promoted = matmul(x, w_promoted, stream);
+  CHECK_NE(kernel_of(out_promoted),
+           static_cast<int64_t>(omarchy::ComputeKernel::Qwen4RouterScoresF32));
+  CHECK_LT(close_to(out_promoted, ref_wt), 0.1f);
+
+  // Batched m == 1: one workgroup writes only the first [1, n] row.
+  array x_bat(xv.begin(), Shape{1, k}, float32);
+  x_bat = broadcast_to(x_bat, Shape{3, 1, k}, stream);
+  array out_bat = matmul(x_bat, w_t, stream);
+  CHECK_NE(kernel_of(out_bat),
+           static_cast<int64_t>(omarchy::ComputeKernel::Qwen4RouterScoresF32));
+  CHECK_EQ(out_bat.shape(), Shape({3, 1, n}));
+  std::vector<float> ref_bat;
+  for (int bt = 0; bt < 3; ++bt) {
+    ref_bat.insert(ref_bat.end(), ref_wt.begin(), ref_wt.end());
+  }
+  CHECK_LT(close_to(out_bat, ref_bat), 0.1f);
+
+  // A bias (use_c) and a non-unit alpha both write different values than
+  // the kernel's raw product.
+  std::vector<float> cv(n, 0.5f);
+  array c_bias(cv.begin(), Shape{1, n}, float32);
+  array out_addmm = addmm(c_bias, x, w_t, 1.0f, 1.0f, stream);
+  CHECK_NE(kernel_of(out_addmm),
+           static_cast<int64_t>(omarchy::ComputeKernel::Qwen4RouterScoresF32));
+  std::vector<float> ref_addmm(n);
+  for (int col = 0; col < n; ++col) {
+    ref_addmm[col] = ref_wt[col] + cv[col];
+  }
+  CHECK_LT(close_to(out_addmm, ref_addmm), 0.1f);
+
+  array out_alpha = addmm(c_bias, x, w_t, 2.0f, 0.0f, stream);
+  CHECK_NE(kernel_of(out_alpha),
+           static_cast<int64_t>(omarchy::ComputeKernel::Qwen4RouterScoresF32));
+  std::vector<float> ref_alpha(n);
+  for (int col = 0; col < n; ++col) {
+    ref_alpha[col] = 2.0f * ref_wt[col];
+  }
+  CHECK_LT(close_to(out_alpha, ref_alpha), 0.1f);
 }
 
 TEST_CASE("direct matmul route: first matching row wins, else the shipped route") {
@@ -7391,7 +7533,11 @@ TEST_CASE("QmmPrefillCoopmatSG8 K64 N1 raster twin is bit-identical to GM=4") {
 
   const int words_per_row = k * bits / 32;
   const int groups_per_row = k / group_size;
-  array x(x_values.begin(), Shape{m, k}, float32);
+  // bf16 activation: the coopmat prefill route requires an f16/bf16
+  // output, so an f32 x falls through to QmmTileF32 on both arms and the
+  // parity claim would be untested.
+  array x = astype(
+      array(x_values.begin(), Shape{m, k}, float32), bfloat16, stream);
   array w_words(host.words.begin(), Shape{n, words_per_row}, uint32);
   array scales(scales_rt.begin(), Shape{n, groups_per_row}, bfloat16);
   array biases(biases_rt.begin(), Shape{n, groups_per_row}, bfloat16);
@@ -8131,8 +8277,8 @@ TEST_CASE("gather_qmm mxfp4 decode: the subgroup kernel matches the scalar kerne
             ? run(nullptr, "0", static_cast<int64_t>(c.sub_kernel))
             : run(nullptr, "0", static_cast<int64_t>(c.scalar_kernel));
         const auto expected_word =
-            (c.dtype == bfloat16 && caps.max_compute_shared_memory_size >= 3072u)
-            ? expected_fp4_word_kernel(32, k)
+            (c.dtype == bfloat16)
+            ? expected_fp4_word_kernel(4, 32, k)
             : c.word_kernel;
         const std::vector<float> word = has_direct_word
             ? run(nullptr, nullptr, static_cast<int64_t>(expected_word))
@@ -8331,9 +8477,8 @@ TEST_CASE("gather_qmm nvfp4 and mxfp8 decode: the subgroup kernel matches the sc
               ? run(nullptr, "0", static_cast<int64_t>(sub_kernel))
               : run(nullptr, "0", static_cast<int64_t>(scalar_kernel));
           const auto expected_word =
-              (c.dtype == bfloat16 && layout.bits == 4 &&
-               caps.max_compute_shared_memory_size >= 3072u)
-              ? expected_fp4_word_kernel(layout.group, k)
+              (c.dtype == bfloat16)
+              ? expected_fp4_word_kernel(layout.bits, layout.group, k)
               : c.word_kernel;
           const std::vector<float> word = has_direct_word
               ? run(nullptr, nullptr, static_cast<int64_t>(expected_word))
@@ -8590,7 +8735,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
   CHECK_FALSE(omarchy::gather_qmm_fp4word_rows2_part("Apple M1 Max (G13C B1)"));
   CHECK_FALSE(omarchy::gather_qmm_fp4word_rows2_part("Apple M5 Max (G17C B1)"));
   CHECK(omarchy::gather_qmm_fp4_w2_default_part("Apple M5 Max (G17C B1)"));
-  CHECK_FALSE(omarchy::gather_qmm_fp4_w2_default_part("Apple M1 (G13G B1)"));
+  CHECK(omarchy::gather_qmm_fp4_w2_default_part("Apple M1 (G13G B1)"));
   CHECK_FALSE(omarchy::gather_qmm_fp4_w2_default_part("Apple M1 Max (G13C B1)"));
   std::mt19937 gen(93);
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
@@ -8669,9 +8814,8 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
     const int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
     std::vector<float> got = readback_f32(stream, out_word);
     if (has_direct_word) {
-      const auto expected_kernel = (sc.bits == 4 && has_fp4_lut)
-          ? expected_fp4_word_kernel(sc.group, sc.k)
-          : omarchy::ComputeKernel::GatherQmmFpWordBF16;
+      const auto expected_kernel =
+          expected_fp4_word_kernel(sc.bits, sc.group, sc.k);
       CHECK_EQ(kernel, static_cast<int64_t>(expected_kernel));
     }
     REQUIRE_EQ(got.size(), ref.size());
@@ -8743,9 +8887,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
     const int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
     std::vector<float> got = readback_f32(stream, out_word);
     if (has_direct_word) {
-      const auto expected_kernel = has_fp4_lut
-          ? expected_fp4_word_kernel(16, k)
-          : omarchy::ComputeKernel::GatherQmmFpWordBF16;
+      const auto expected_kernel = expected_fp4_word_kernel(4, 16, k);
       CHECK_EQ(kernel, static_cast<int64_t>(expected_kernel));
     }
     REQUIRE_EQ(got.size(), ref.size());
@@ -8810,7 +8952,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
       if (has_fp4_lut) {
         CHECK_EQ(
             omarchy::trace::counters().last_dispatched_kernel.load(),
-            static_cast<int64_t>(expected_fp4_word_kernel(32, k)));
+            static_cast<int64_t>(expected_fp4_word_kernel(4, 32, k)));
       }
       std::vector<float> big_got = readback_f32(stream, big_got_arr);
       REQUIRE_EQ(big_got.size(), big_ref.size());
@@ -8858,7 +9000,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
       if (has_fp4_lut) {
         CHECK_EQ(
             omarchy::trace::counters().last_dispatched_kernel.load(),
-            static_cast<int64_t>(expected_fp4_word_kernel(16, ext_k)));
+            static_cast<int64_t>(expected_fp4_word_kernel(4, 16, ext_k)));
       }
       std::vector<float> ext_got = readback_f32(stream, ext_got_arr);
       REQUIRE_EQ(ext_got.size(), ext_leg.size());
@@ -10156,7 +10298,7 @@ TEST_CASE("gather_qmm bf16 4-bit decode equals quantized_matmul per selected exp
       gathered.eval();
       omarchy::get_command_encoder(stream).synchronize();
       const int64_t dispatched = omarchy::trace::counters().last_dispatched_kernel.load();
-      const bool expect_w2 = subgroup_ready && (shape.k % 512) == 0 && (shape.n % 8) == 0 &&
+      const bool expect_w2 = subgroup_ready && (shape.k % 64) == 0 && (shape.n % 8) == 0 &&
           caps.max_compute_work_group_invocations >= 256u &&
           caps.max_compute_work_group_size[0] >= 256u;
       if (subgroup_ready) {
@@ -11512,6 +11654,45 @@ TEST_CASE("bf16 Q4 two-pass prefill rank-2 x and batched x match composition") {
     REQUIRE_MESSAGE(evaluation_error(out).empty(), evaluation_error(out));
     return readback_f32(stream, out);
   };
+  // The route's dense leg picks per the part's direct/coopmat tables, so
+  // the bit-exact contract is the same dequantize-then-matmul composition
+  // run on-device; the host f64 chain is checked against the analytic
+  // bound like the single-kernel case above instead of bit equality.
+  array deq = dequantize(
+      w_words, scales, biases, group_size, bits, "affine", std::nullopt,
+      std::nullopt, stream);
+  auto composed_ref = [&](const array& x) {
+    array composed = matmul(x, transpose(deq, {1, 0}, stream), stream);
+    composed.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    return readback_f32(stream, composed);
+  };
+  double x_max = 0.0, w_max = 1.0;
+  for (float v : x_rt) {
+    x_max = std::max(x_max, std::fabs(static_cast<double>(v)));
+  }
+  for (int i = 0; i < n; ++i) {
+    for (int g = 0; g < k / group_size; ++g) {
+      const double s = rounded.scales[i * (k / group_size) + g];
+      const double b = rounded.biases[i * (k / group_size) + g];
+      w_max = std::max({w_max, std::fabs(b), std::fabs(b + 15.0 * s)});
+    }
+  }
+  auto host_check = [&](const std::vector<float>& forced,
+                        const std::vector<float>& expected) {
+    double o_max = 1.0, diff = 0.0;
+    for (double v : expected) {
+      o_max = std::max(o_max, std::fabs(v));
+    }
+    for (size_t i = 0; i < expected.size(); ++i) {
+      diff = std::max(
+          diff, std::fabs(static_cast<double>(forced[i]) - expected[i]));
+    }
+    const double bound = k * x_max * w_max * std::ldexp(1.0, -9) +
+        (3.0 * k + 1.0) * 2.0 * o_max * std::ldexp(1.0, -23) +
+        2.0 * o_max * std::ldexp(1.0, -8);
+    CHECK(diff <= bound);
+  };
   {
     std::vector<float> row_x(x_rt.begin(), x_rt.begin() + static_cast<size_t>(m) * k);
     array x(row_x.begin(), Shape{m, k}, bfloat16);
@@ -11520,13 +11701,18 @@ TEST_CASE("bf16 Q4 two-pass prefill rank-2 x and batched x match composition") {
         host_quantized_matmul(rounded, row_x, m, n, k, group_size, bits);
     std::vector<float> forced = run_forced(x);
     REQUIRE_EQ(forced.size(), expected.size());
-    CHECK(forced == expected);
+    std::vector<float> reference = composed_ref(x);
+    REQUIRE_EQ(reference.size(), forced.size());
+    CHECK(forced == reference);
+    host_check(forced, expected);
   }
   {
     array x(x_rt.begin(), Shape{2, m, k}, bfloat16);
     eval({x, w_words, scales, biases});
     std::vector<float> forced = run_forced(x);
     REQUIRE_EQ(forced.size(), static_cast<size_t>(2) * m * n);
+    std::vector<float> reference = composed_ref(x);
+    REQUIRE_EQ(reference.size(), forced.size());
     for (int b = 0; b < 2; ++b) {
       std::vector<float> row_x(
           x_rt.begin() + static_cast<size_t>(b) * m * k,
@@ -11535,8 +11721,14 @@ TEST_CASE("bf16 Q4 two-pass prefill rank-2 x and batched x match composition") {
           host_quantized_matmul(rounded, row_x, m, n, k, group_size, bits);
       for (size_t i = 0; i < expected.size(); ++i) {
         INFO("batch " << b << " idx " << i);
-        CHECK(forced[static_cast<size_t>(b) * m * n + i] == expected[i]);
+        CHECK(
+            forced[static_cast<size_t>(b) * m * n + i] ==
+            reference[static_cast<size_t>(b) * m * n + i]);
       }
+      std::vector<float> forced_b(
+          forced.begin() + static_cast<size_t>(b) * m * n,
+          forced.begin() + static_cast<size_t>(b + 1) * m * n);
+      host_check(forced_b, expected);
     }
   }
   unsetenv("MLX_OMARCHY_QMM_BF16W");
@@ -11667,10 +11859,21 @@ TEST_CASE("bf16 Q4 two-pass encoder scratch is n by k bf16 on forced route") {
   out.eval();
   omarchy::get_command_encoder(stream).synchronize();
   REQUIRE_MESSAGE(evaluation_error(out).empty(), evaluation_error(out));
-  CHECK_EQ(
-      omarchy::trace::counters().last_dispatched_kernel.load(),
-      dense_bf16_nt_kernel());
+  const int64_t forced_kernel =
+      omarchy::trace::counters().last_dispatched_kernel.load();
   unsetenv("MLX_OMARCHY_QMM_BF16W");
+  // The forced route's dense leg is a plain bf16 [N, K]-operand product;
+  // pin it against the same product through public matmul rather than a
+  // kernel constant (the direct/coopmat tables re-pick per part).
+  array deq = dequantize(
+      w_words, scales, biases, group_size, bits, "affine", std::nullopt,
+      std::nullopt, stream);
+  array nt_ref = matmul(x, transpose(deq, {1, 0}, stream), stream);
+  nt_ref.eval();
+  omarchy::get_command_encoder(stream).synchronize();
+  CHECK_EQ(
+      forced_kernel,
+      omarchy::trace::counters().last_dispatched_kernel.load());
 }
 
 TEST_CASE("small-row qmm matches per-row single-row dispatch bit for bit") {
@@ -11730,7 +11933,34 @@ TEST_CASE("small-row qmm matches per-row single-row dispatch bit for bit") {
               row.data(),
               static_cast<size_t>(n) * sizeof(float));
         }
+        // Default dispatch: the short-pass batch-shared GEMV
+        // (MLX_OMARCHY_QMV_SMALL_T, default cap 8 on every part) claims
+        // batch-1 [T, K] calls ahead of the Rows8 route; its per-row
+        // output is bit-identical by construction.
+        array out_def = quantized_matmul(
+            x, parts[0], scales, biases, true, 64, 4, "affine", stream);
+        REQUIRE(evaluation_error(out_def).empty());
+        const int64_t kernel_def =
+            omarchy::trace::counters().last_dispatched_kernel.load();
+        CHECK(
+            kernel_def !=
+            static_cast<int64_t>(
+                omarchy::ComputeKernel::QmmVecQ4WordSubgroupRows8BF16));
+        std::vector<float> got_def =
+            readback_f32(stream, astype(out_def, float32, stream));
+        REQUIRE(got_def.size() == want.size());
+        for (size_t i = 0; i < got_def.size(); ++i) {
+          INFO(
+              "m " << m << " k " << k << " n " << n << " output " << i
+                   << " want " << want[i] << " got " << got_def[i]);
+          CHECK(got_def[i] == want[i]);
+        }
         // Candidate: one [m, K] dispatch through the small-row route.
+        // QMV_SMALL_T=0 keeps the newer short-pass route out so Rows8 is
+        // what actually dispatches; QMM_MMA_ROWS is unset for the same
+        // reason.
+        setenv("MLX_OMARCHY_QMV_SMALL_T", "0", 1);
+        unsetenv("MLX_OMARCHY_QMM_MMA_ROWS");
         setenv("MLX_OMARCHY_QMM_ROWS", "1", 1);
         array out = quantized_matmul(
             x, parts[0], scales, biases, true, 64, 4, "affine", stream);
@@ -11759,6 +11989,7 @@ TEST_CASE("small-row qmm matches per-row single-row dispatch bit for bit") {
         const int64_t kernel_off =
             omarchy::trace::counters().last_dispatched_kernel.load();
         unsetenv("MLX_OMARCHY_QMM_ROWS");
+        unsetenv("MLX_OMARCHY_QMV_SMALL_T");
         CHECK(
             kernel_off !=
             static_cast<int64_t>(

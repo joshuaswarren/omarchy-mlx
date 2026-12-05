@@ -2,15 +2,21 @@
 // SPDX-License-Identifier: MIT
 //
 // Fused MoE softmax + top-K selection + optional top-K renormalization:
-//   logits: (N, E) bf16, row-contiguous, 1 <= E <= 256, 1 <= K <= 16, K < E
-//   inds:   (N, K) uint32, row-contiguous
-//   scores: (N, K) bf16, row-contiguous
+//   Mode 0 (flags & 2 == 0, bf16):
+//     logits: (N, E) bf16, row-contiguous, 1 <= E <= 256, 1 <= K <= 16, K < E
+//     inds:   (N, K) uint32, row-contiguous
+//     scores: (N, K) bf16, row-contiguous
+//     gates  = softmax(logits, axis=-1, precise=True)
+//     inds   = argpartition(gates, kth=-K, axis=-1)[..., -K:]
+//     scores = take_along_axis(gates, inds, axis=-1)
+//     if (flags & 1) scores = scores / sum(scores, axis=-1, keepdims=True)
 //
-// Replaces the 5-dispatch router chain:
-//   gates  = softmax(logits, axis=-1, precise=True)
-//   inds   = argpartition(gates, kth=-K, axis=-1)[..., -K:]
-//   scores = take_along_axis(gates, inds, axis=-1)
-//   if (flags & 1) scores = scores / sum(scores, axis=-1, keepdims=True)
+//   Mode 1 (flags & 2 != 0, f32 top-K then softmax):
+//     logits: (N, E) f32 (read via uint16 pairs, lhs_offset in uint16 units)
+//     inds:   (N, K) uint32, row-contiguous (descending logit, ascending tid tie)
+//     scores: (N, K) f32 (written via uint16 pairs, output_offset in uint16 units)
+//     inds   = argpartition(-logits, kth=K-1, axis=-1)[..., :K]
+//     scores = softmax(take_along_axis(logits, inds, axis=-1), axis=-1)
 //
 // One 256-thread (8 x subgroup-32) workgroup per token row.
 // Softmax reduction uses the exact 256-thread halving tree of
@@ -58,7 +64,7 @@ layout(push_constant) uniform Params {
   uint matrix_m;     // N
   uint matrix_n;     // E (1..256)
   uint matrix_k;     // K (1..16)
-  uint flags;        // bit 0: renormalize top-K scores by their sum
+  uint flags;        // bit 0: renorm top-K (bf16); bit 1: f32 top-K -> softmax
   float alpha;
   float beta;
   uint dims;
@@ -73,8 +79,20 @@ shared float s_max[NSG];
 shared float s_exp[256];
 shared float s_row_sum;
 shared uint s_sg_key[2][NSG];
+shared uint s_sg_tid[2][NSG];
 shared uint s_top_idx[16];
 shared float s_top_val[16];
+
+uint f32_to_ord(float v) {
+  if (v == 0.0) {
+    v = 0.0;
+  }
+  uint b = floatBitsToUint(v);
+  if ((b & 0x7fffffffu) > 0x7f800000u) {
+    return 0u;
+  }
+  return ((b & 0x80000000u) != 0u) ? ~b : (b | 0x80000000u);
+}
 
 float bf16_load(uint16_t raw) {
   return uintBitsToFloat(uint(raw) << 16u);
@@ -101,6 +119,65 @@ void main() {
   uint K = params.matrix_k;
 
   bool active_lane = tid < E;
+  if ((params.flags & 2u) != 0u) {
+    float x = 0.0;
+    uint ord = 0u;
+    if (active_lane) {
+      uint base = params.lhs_offset + 2u * (row * E + tid);
+      uint u0 = uint(logit_data.values[base]);
+      uint u1 = uint(logit_data.values[base + 1u]);
+      x = uintBitsToFloat(u0 | (u1 << 16u));
+      ord = f32_to_ord(x);
+    }
+    bool taken = !active_lane;
+    for (uint r = 0u; r < K; ++r) {
+      uint buf = r & 1u;
+      uint cand = taken ? 0u : ord;
+      uint sg_ord = subgroupMax(cand);
+      uint sg_tid = subgroupMin((!taken && ord == sg_ord) ? tid : 0xffffffffu);
+      if (lane == 0u) {
+        s_sg_key[buf][sg] = sg_ord;
+        s_sg_tid[buf][sg] = sg_tid;
+      }
+      barrier();
+      uint best_ord = s_sg_key[buf][0];
+      uint best_tid = s_sg_tid[buf][0];
+      [[unroll]] for (uint s = 1u; s < NSG; ++s) {
+        uint so = s_sg_key[buf][s];
+        uint st = s_sg_tid[buf][s];
+        if (so > best_ord || (so == best_ord && st < best_tid)) {
+          best_ord = so;
+          best_tid = st;
+        }
+      }
+      if (tid == best_tid) {
+        taken = true;
+        s_top_idx[r] = tid;
+        s_top_val[r] = x;
+      }
+    }
+    barrier();
+    if (sg == 0u) {
+      float vmax = s_top_val[0];
+      float ex = (lane < K) ? exp(s_top_val[lane] - vmax) : 0.0;
+      precise float ssum = ex;
+      ssum = ssum + subgroupShuffleDown(ssum, 8u);
+      ssum = ssum + subgroupShuffleDown(ssum, 4u);
+      ssum = ssum + subgroupShuffleDown(ssum, 2u);
+      ssum = ssum + subgroupShuffleDown(ssum, 1u);
+      precise float normalizer = 1.0 / subgroupShuffle(ssum, 0u);
+      if (lane < K) {
+        float sc = ex * normalizer;
+        inds_data.values[params.rhs_offset + row * K + lane] = s_top_idx[lane];
+        uint sb = floatBitsToUint(sc);
+        uint oidx = params.output_offset + 2u * (row * K + lane);
+        score_data.values[oidx] = uint16_t(sb & 0xffffu);
+        score_data.values[oidx + 1u] = uint16_t(sb >> 16u);
+      }
+    }
+    return;
+  }
+
   float x = active_lane
       ? bf16_load(logit_data.values[params.lhs_offset + row * E + tid])
       : uintBitsToFloat(0xff800000u);
