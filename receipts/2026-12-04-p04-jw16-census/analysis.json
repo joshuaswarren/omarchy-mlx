@@ -1,0 +1,1265 @@
+{
+ "period_ns": 1.0,
+ "valid_bits": 64,
+ "tokens": 128,
+ "steady_tokens": 124,
+ "steady": {
+  "wall_ms_total": 8581.427,
+  "wall_ms_median": 69.288,
+  "tok_s_from_wall": 14.45,
+  "gpu_ms_total": 2548.096,
+  "gpu_ms_median": 19.76,
+  "gpu_busy_fraction": 0.297,
+  "dispatches_per_token_median": 855.0,
+  "submits_per_token_median": 4.0,
+  "joins_per_token_median": 0.0,
+  "join_wait_ms_median": 0.0,
+  "submit_host_ms_median": 0.0
+ },
+ "token0": {
+  "wall_ms": 11789.772,
+  "disp": 140764,
+  "sub": 1261
+ },
+ "unassigned_dispatches": 153589,
+ "end": {
+  "k": "end",
+  "t": 27725082414514,
+  "dispatches": 402938,
+  "dropped": 0,
+  "submissions": 3090,
+  "joins": 2,
+  "barriers": 244600,
+  "barriers_skipped": 163204
+ },
+ "top_kernels_by_gpu_ms": [
+  [
+   "CastBF16F32|n=2048|op=589835",
+   358.572,
+   11160
+  ],
+  [
+   "CastBF16F32|n=16|op=589835",
+   239.073,
+   6696
+  ],
+  [
+   "FastRmsNormBF16|n=2048|op=0",
+   192.612,
+   6696
+  ],
+  [
+   "FastRmsNormAppleBF16|n=2048|op=0",
+   148.093,
+   6820
+  ],
+  [
+   "ElementwiseLiteF32|n=262144|op=1",
+   147.018,
+   8928
+  ],
+  [
+   "FusedChainF32|n=2048|op=1",
+   123.51,
+   4464
+  ],
+  [
+   "ElementwiseLiteBF16|n=2048|op=1",
+   116.885,
+   4464
+  ],
+  [
+   "FusedChainF32|n=16|op=2",
+   115.28,
+   4464
+  ],
+  [
+   "CastF32BF16|n=2048|op=720905",
+   112.717,
+   4464
+  ],
+  [
+   "QmmVecQ4MultiSubgroupBF16R2S16|n=64|op=4",
+   81.041,
+   5208
+  ],
+  [
+   "SiluBF16|n=6144|op=0",
+   75.91,
+   2232
+  ],
+  [
+   "UnaryVecBF16|n=16|op=5",
+   70.029,
+   2232
+  ],
+  [
+   "ConvDw1dBF16|n=6144|op=4",
+   68.384,
+   2232
+  ],
+  [
+   "CopyGeneralBF16|n=6144|op=0",
+   67.634,
+   2232
+  ],
+  [
+   "ReduceF32|n=2048|op=0",
+   64.889,
+   4464
+  ],
+  [
+   "ElementwiseLiteF32|n=2048|op=1",
+   63.003,
+   2232
+  ],
+  [
+   "FusedChainF32|n=2048|op=2",
+   54.441,
+   2232
+  ],
+  [
+   "FusedChainBF16|n=16|op=1",
+   53.136,
+   2232
+  ],
+  [
+   "SwigluBF16|n=6144|op=0",
+   43.789,
+   2976
+  ],
+  [
+   "QmmVecQ4MultiSubgroupBF16R2S16|n=384|op=4",
+   43.12,
+   2976
+  ]
+ ],
+ "top_kernels_by_count": [
+  [
+   "CastBF16F32|n=2048|op=589835",
+   11160,
+   358.572
+  ],
+  [
+   "ElementwiseLiteF32|n=262144|op=1",
+   8928,
+   147.018
+  ],
+  [
+   "FastRmsNormAppleBF16|n=2048|op=0",
+   6820,
+   148.093
+  ],
+  [
+   "FastRmsNormBF16|n=2048|op=0",
+   6696,
+   192.612
+  ],
+  [
+   "CastBF16F32|n=16|op=589835",
+   6696,
+   239.073
+  ],
+  [
+   "QmmVecQ4MultiSubgroupBF16R2S16|n=64|op=4",
+   5208,
+   81.041
+  ],
+  [
+   "ElementwiseLiteBF16|n=2048|op=1",
+   4464,
+   116.885
+  ],
+  [
+   "FusedChainF32|n=16|op=2",
+   4464,
+   115.28
+  ],
+  [
+   "ReduceF32|n=2048|op=0",
+   4464,
+   64.889
+  ],
+  [
+   "FusedChainF32|n=2048|op=1",
+   4464,
+   123.51
+  ],
+  [
+   "CastF32BF16|n=2048|op=720905",
+   4464,
+   112.717
+  ],
+  [
+   "QmmVecQ4MultiSubgroupBF16R2S16|n=384|op=4",
+   2976,
+   43.12
+  ],
+  [
+   "SwigluBF16|n=6144|op=0",
+   2976,
+   43.789
+  ],
+  [
+   "QmmVecQ4MultiSubgroupBF16R2S16|n=258|op=4",
+   2232,
+   33.474
+  ],
+  [
+   "CopyGeneralBF16|n=18432|op=0",
+   2232,
+   40.664
+  ],
+  [
+   "CopyGeneralBF16|n=6144|op=0",
+   2232,
+   67.634
+  ],
+  [
+   "ConvDw1dBF16|n=6144|op=4",
+   2232,
+   68.384
+  ],
+  [
+   "SiluBF16|n=6144|op=0",
+   2232,
+   75.91
+  ],
+  [
+   "FusedChainBF16|n=16|op=1",
+   2232,
+   53.136
+  ],
+  [
+   "ElementwiseBF16|n=16|op=32",
+   2232,
+   38.267
+  ]
+ ],
+ "per_token": [
+  {
+   "i": 4,
+   "wall_ms": 11789.772,
+   "gpu_ms": 2842.928,
+   "disp": 140764,
+   "sub": 1261,
+   "join": 0
+  },
+  {
+   "i": 5,
+   "wall_ms": 61.136,
+   "gpu_ms": 20.024,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 6,
+   "wall_ms": 77.019,
+   "gpu_ms": 22.868,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 7,
+   "wall_ms": 69.141,
+   "gpu_ms": 27.062,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 8,
+   "wall_ms": 71.155,
+   "gpu_ms": 19.636,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 9,
+   "wall_ms": 67.888,
+   "gpu_ms": 27.074,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 10,
+   "wall_ms": 69.208,
+   "gpu_ms": 19.126,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 11,
+   "wall_ms": 71.887,
+   "gpu_ms": 27.156,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 12,
+   "wall_ms": 69.686,
+   "gpu_ms": 22.423,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 13,
+   "wall_ms": 69.704,
+   "gpu_ms": 27.151,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 14,
+   "wall_ms": 68.136,
+   "gpu_ms": 19.171,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 15,
+   "wall_ms": 70.33,
+   "gpu_ms": 19.41,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 16,
+   "wall_ms": 68.407,
+   "gpu_ms": 23.354,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 17,
+   "wall_ms": 70.129,
+   "gpu_ms": 18.874,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 18,
+   "wall_ms": 69.86,
+   "gpu_ms": 15.947,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 19,
+   "wall_ms": 68.235,
+   "gpu_ms": 23.633,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 20,
+   "wall_ms": 69.306,
+   "gpu_ms": 27.326,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 21,
+   "wall_ms": 71.215,
+   "gpu_ms": 22.806,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 22,
+   "wall_ms": 68.836,
+   "gpu_ms": 22.401,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 23,
+   "wall_ms": 72.397,
+   "gpu_ms": 23.867,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 24,
+   "wall_ms": 67.53,
+   "gpu_ms": 23.671,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 25,
+   "wall_ms": 70.734,
+   "gpu_ms": 27.095,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 26,
+   "wall_ms": 67.991,
+   "gpu_ms": 22.485,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 27,
+   "wall_ms": 70.042,
+   "gpu_ms": 23.814,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 28,
+   "wall_ms": 69.469,
+   "gpu_ms": 20.62,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 29,
+   "wall_ms": 71.701,
+   "gpu_ms": 15.966,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 30,
+   "wall_ms": 67.274,
+   "gpu_ms": 15.893,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 31,
+   "wall_ms": 70.721,
+   "gpu_ms": 19.578,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 32,
+   "wall_ms": 105.614,
+   "gpu_ms": 19.694,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 33,
+   "wall_ms": 31.276,
+   "gpu_ms": 23.002,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 34,
+   "wall_ms": 69.248,
+   "gpu_ms": 27.139,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 35,
+   "wall_ms": 69.435,
+   "gpu_ms": 27.262,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 36,
+   "wall_ms": 69.7,
+   "gpu_ms": 22.612,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 37,
+   "wall_ms": 70.074,
+   "gpu_ms": 27.386,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 38,
+   "wall_ms": 69.651,
+   "gpu_ms": 19.557,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 39,
+   "wall_ms": 69.4,
+   "gpu_ms": 26.907,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 40,
+   "wall_ms": 70.464,
+   "gpu_ms": 27.139,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 41,
+   "wall_ms": 69.437,
+   "gpu_ms": 19.34,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 42,
+   "wall_ms": 70.292,
+   "gpu_ms": 27.042,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 43,
+   "wall_ms": 68.388,
+   "gpu_ms": 24.214,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 44,
+   "wall_ms": 70.712,
+   "gpu_ms": 23.819,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 45,
+   "wall_ms": 68.38,
+   "gpu_ms": 22.106,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 46,
+   "wall_ms": 70.382,
+   "gpu_ms": 20.919,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 47,
+   "wall_ms": 69.018,
+   "gpu_ms": 27.272,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 48,
+   "wall_ms": 70.408,
+   "gpu_ms": 23.963,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 49,
+   "wall_ms": 69.638,
+   "gpu_ms": 22.765,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 50,
+   "wall_ms": 69.31,
+   "gpu_ms": 19.263,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 51,
+   "wall_ms": 69.277,
+   "gpu_ms": 16.407,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 52,
+   "wall_ms": 68.719,
+   "gpu_ms": 15.768,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 53,
+   "wall_ms": 68.39,
+   "gpu_ms": 16.34,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 54,
+   "wall_ms": 70.892,
+   "gpu_ms": 15.843,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 55,
+   "wall_ms": 68.51,
+   "gpu_ms": 19.828,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 56,
+   "wall_ms": 69.671,
+   "gpu_ms": 22.454,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 57,
+   "wall_ms": 67.687,
+   "gpu_ms": 15.994,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 58,
+   "wall_ms": 68.772,
+   "gpu_ms": 15.825,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 59,
+   "wall_ms": 69.051,
+   "gpu_ms": 15.857,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 60,
+   "wall_ms": 68.118,
+   "gpu_ms": 15.679,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 61,
+   "wall_ms": 68.183,
+   "gpu_ms": 24.095,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 62,
+   "wall_ms": 68.592,
+   "gpu_ms": 23.219,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 63,
+   "wall_ms": 68.406,
+   "gpu_ms": 24.069,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 64,
+   "wall_ms": 69.232,
+   "gpu_ms": 23.912,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 65,
+   "wall_ms": 69.01,
+   "gpu_ms": 22.755,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 66,
+   "wall_ms": 69.376,
+   "gpu_ms": 19.406,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 67,
+   "wall_ms": 68.907,
+   "gpu_ms": 15.929,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 68,
+   "wall_ms": 70.009,
+   "gpu_ms": 23.182,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 69,
+   "wall_ms": 68.451,
+   "gpu_ms": 22.549,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 70,
+   "wall_ms": 70.764,
+   "gpu_ms": 20.516,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 71,
+   "wall_ms": 67.891,
+   "gpu_ms": 22.92,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 72,
+   "wall_ms": 70.342,
+   "gpu_ms": 16.261,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 73,
+   "wall_ms": 69.192,
+   "gpu_ms": 16.028,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 74,
+   "wall_ms": 69.067,
+   "gpu_ms": 15.833,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 75,
+   "wall_ms": 70.578,
+   "gpu_ms": 16.12,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 76,
+   "wall_ms": 67.59,
+   "gpu_ms": 15.921,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 77,
+   "wall_ms": 67.444,
+   "gpu_ms": 26.897,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 78,
+   "wall_ms": 71.413,
+   "gpu_ms": 22.352,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 79,
+   "wall_ms": 67.438,
+   "gpu_ms": 26.719,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 80,
+   "wall_ms": 70.16,
+   "gpu_ms": 23.992,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 81,
+   "wall_ms": 70.453,
+   "gpu_ms": 15.788,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 82,
+   "wall_ms": 67.939,
+   "gpu_ms": 19.296,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 83,
+   "wall_ms": 68.183,
+   "gpu_ms": 19.117,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 84,
+   "wall_ms": 69.919,
+   "gpu_ms": 27.003,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 85,
+   "wall_ms": 68.968,
+   "gpu_ms": 19.827,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 86,
+   "wall_ms": 69.009,
+   "gpu_ms": 20.427,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 87,
+   "wall_ms": 69.299,
+   "gpu_ms": 26.815,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 88,
+   "wall_ms": 69.68,
+   "gpu_ms": 19.324,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 89,
+   "wall_ms": 69.502,
+   "gpu_ms": 26.4,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 90,
+   "wall_ms": 68.9,
+   "gpu_ms": 22.76,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 91,
+   "wall_ms": 68.134,
+   "gpu_ms": 15.899,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 92,
+   "wall_ms": 67.594,
+   "gpu_ms": 15.538,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 93,
+   "wall_ms": 67.591,
+   "gpu_ms": 15.991,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 94,
+   "wall_ms": 69.66,
+   "gpu_ms": 15.915,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 95,
+   "wall_ms": 66.129,
+   "gpu_ms": 19.31,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 96,
+   "wall_ms": 71.753,
+   "gpu_ms": 15.989,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 97,
+   "wall_ms": 68.214,
+   "gpu_ms": 16.008,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 98,
+   "wall_ms": 71.01,
+   "gpu_ms": 15.816,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 99,
+   "wall_ms": 67.05,
+   "gpu_ms": 15.911,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 100,
+   "wall_ms": 69.4,
+   "gpu_ms": 16.143,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 101,
+   "wall_ms": 68.527,
+   "gpu_ms": 16.051,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 102,
+   "wall_ms": 70.808,
+   "gpu_ms": 16.074,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 103,
+   "wall_ms": 67.594,
+   "gpu_ms": 18.945,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 104,
+   "wall_ms": 69.936,
+   "gpu_ms": 22.477,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 105,
+   "wall_ms": 66.147,
+   "gpu_ms": 20.255,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 106,
+   "wall_ms": 69.376,
+   "gpu_ms": 18.694,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 107,
+   "wall_ms": 68.527,
+   "gpu_ms": 19.92,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 108,
+   "wall_ms": 69.619,
+   "gpu_ms": 18.997,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 109,
+   "wall_ms": 68.267,
+   "gpu_ms": 22.716,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 110,
+   "wall_ms": 68.57,
+   "gpu_ms": 19.205,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 111,
+   "wall_ms": 70.138,
+   "gpu_ms": 15.701,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 112,
+   "wall_ms": 69.929,
+   "gpu_ms": 15.806,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 113,
+   "wall_ms": 68.106,
+   "gpu_ms": 15.884,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 114,
+   "wall_ms": 68.634,
+   "gpu_ms": 23.144,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 115,
+   "wall_ms": 69.522,
+   "gpu_ms": 15.845,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 116,
+   "wall_ms": 69.972,
+   "gpu_ms": 19.36,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 117,
+   "wall_ms": 68.94,
+   "gpu_ms": 19.505,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 118,
+   "wall_ms": 69.519,
+   "gpu_ms": 26.932,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 119,
+   "wall_ms": 68.693,
+   "gpu_ms": 18.696,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 120,
+   "wall_ms": 70.153,
+   "gpu_ms": 19.677,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 121,
+   "wall_ms": 69.011,
+   "gpu_ms": 16.114,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 122,
+   "wall_ms": 70.094,
+   "gpu_ms": 19.097,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 123,
+   "wall_ms": 65.967,
+   "gpu_ms": 22.731,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 124,
+   "wall_ms": 71.243,
+   "gpu_ms": 19.557,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 125,
+   "wall_ms": 66.293,
+   "gpu_ms": 15.885,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 126,
+   "wall_ms": 71.163,
+   "gpu_ms": 15.908,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 127,
+   "wall_ms": 66.747,
+   "gpu_ms": 22.344,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 128,
+   "wall_ms": 69.598,
+   "gpu_ms": 24.032,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 129,
+   "wall_ms": 68.934,
+   "gpu_ms": 15.959,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 130,
+   "wall_ms": 69.958,
+   "gpu_ms": 20.911,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  },
+  {
+   "i": 131,
+   "wall_ms": 69.258,
+   "gpu_ms": 19.855,
+   "disp": 855,
+   "sub": 4,
+   "join": 0
+  }
+ ]
+}

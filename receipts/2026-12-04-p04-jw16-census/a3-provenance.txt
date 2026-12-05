@@ -1,0 +1,10 @@
+== a3-shader-dump 2026-11-22T07:37:39Z
+== boot_id 24620a16-0461-4999-9d73-348e108e0752
+== uname Linux jw16-linux 7.1.12-2-20261103.2-lab-ARCH #3 SMP PREEMPT_DYNAMIC Tue Nov  3 08:18:50 UTC 2026 aarch64 GNU/Linux
+== VK_DRIVER_FILES unset
+== AGX_MESA_DEBUG=shaders,shaderdb
+== compute_h /home/joshuawarren/scratch/w7b-three-builds/compute.h.diag
+== compute_h_sha 168b79bbe912251f1731506cbafd56ab746a5e1e9b445f62ebd3df2c2d4148b0
+== decode_cmd VK_DRIVER_FILES=/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json MLX_OMARCHY_GPU_PROFILE_LABEL=w7b-jw16-a3-p04 /home/joshuawarren/scratch/w7b-three-builds/venv-diag/bin/python /home/joshuawarren/scratch/w7b-p04-census/w9c_profile_driver.py --model /home/joshuawarren/.cache/huggingface/hub/models--SiddhJagani--Qwen3.8-2B-mlx-4Bit/snapshots/0867d98bfb174b042d88461c0e7c97b86b34b381 --prompt 'The history of France begins in antiquity.' --prompt-tokens 512 --tokens 128 --warmup-tokens 16 --out /home/joshuawarren/scratch/w7b-p04-census/runs/20261122T073739Z-p04/a3-windows.jsonl
+== decode_rc 0
+== gpu_timeouts 0

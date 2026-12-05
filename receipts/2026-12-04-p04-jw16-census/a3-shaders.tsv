@@ -1,0 +1,4 @@
+kernel	share	instrs	code_size_bytes	threads	method
+CastBF16F32|n=2048	358.5720	412	2930	1024	first-use-order-fallback
+CastBF16F32|n=16	239.0730	1100	7774	640	first-use-order-fallback
+FastRmsNormBF16|n=2048|op=0	192.6120	None	None	None	None MISSING

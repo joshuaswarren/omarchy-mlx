@@ -1,0 +1,58 @@
+{
+  "capture": "/home/joshuawarren/scratch/w7b-p04-census/runs/20261122T073739Z-p04/a3/capture.log",
+  "compute_h": "/home/joshuawarren/scratch/w7b-three-builds/compute.h.diag",
+  "ranking_source": "analysis.json",
+  "compiles": 33,
+  "dispatches": 402938,
+  "kernels_seen": 33,
+  "missing": [
+    "FastRmsNormBF16|n=2048|op=0"
+  ],
+  "rows": [
+    {
+      "rank": 1,
+      "name": "CastBF16F32|n=2048",
+      "base": "CastBF16F32",
+      "n": 2048,
+      "share": 358.572,
+      "instrs": 412,
+      "code_size_bytes": 2930,
+      "threads": 1024,
+      "method": "first-use-order-fallback",
+      "dumps": [
+        "dumps/compile-01-CastBF16F32_n=2048.dump"
+      ],
+      "stats_line": "CS shader: 412 instrs, 400 alu, 400 fscib, 160 ic, 2930 code size, 59 gprs, 110 uniforms, 0 scratch, 1024 threads, 3 loops, 0:0 spills:fills, 49 preamble inst",
+      "note": ""
+    },
+    {
+      "rank": 2,
+      "name": "CastBF16F32|n=16",
+      "base": "CastBF16F32",
+      "n": 16,
+      "share": 239.073,
+      "instrs": 1100,
+      "code_size_bytes": 7774,
+      "threads": 640,
+      "method": "first-use-order-fallback",
+      "dumps": [
+        "dumps/compile-02-CastBF16F32_n=16.dump"
+      ],
+      "stats_line": "CS shader: 1100 instrs, 782 alu, 663 fscib, 782 ic, 7774 code size, 151 gprs, 460 uniforms, 0 scratch, 640 threads, 4 loops, 0:0 spills:fills, 171 preamble inst",
+      "note": ""
+    },
+    {
+      "rank": 3,
+      "name": "FastRmsNormBF16|n=2048|op=0",
+      "base": "FastRmsNormBF16",
+      "n": 2048,
+      "share": 192.612,
+      "instrs": null,
+      "code_size_bytes": null,
+      "threads": null,
+      "method": null,
+      "dumps": [],
+      "note": "no shader dump in capture"
+    }
+  ]
+}
