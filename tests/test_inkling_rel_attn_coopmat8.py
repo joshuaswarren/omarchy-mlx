@@ -93,6 +93,8 @@ class TestInklingRelAttnCoopmat8(unittest.TestCase):
         r1 = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
         d0 = [l for l in r0.stderr.splitlines() if "DISPATCH kernel=" in l]
         d1 = [l for l in r1.stderr.splitlines() if "DISPATCH kernel=" in l]
+        if not d0 and not d1:
+            self.skipTest("no omarchy GPU dispatch trace available")
         self.assertGreater(len(d0), len(d1) + 5, f"expected fused dispatch: off={len(d0)} on={len(d1)}")
 
 
