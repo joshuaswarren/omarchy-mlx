@@ -1,0 +1,41 @@
+=== Qwen3.5-4B ABBA on venv-pr-kn (M=KN=0 vs K=KN=1) ===
+## arm M
+T=1024 rep0 pp=640.0 sha=65f92ae167d1
+T=1024 rep1 pp=679.2 sha=65f92ae167d1
+T=1024 rep2 pp=678.3 sha=65f92ae167d1
+T=2048 rep0 pp=704.6 sha=aa9ee4394b8e
+T=2048 rep1 pp=705.6 sha=aa9ee4394b8e
+T=2048 rep2 pp=708.6 sha=aa9ee4394b8e
+T=4096 rep0 pp=683.0 sha=97cdd44eb79c
+T=4096 rep1 pp=686.7 sha=97cdd44eb79c
+T=4096 rep2 pp=686.5 sha=97cdd44eb79c
+## arm K
+T=1024 rep0 pp=654.4 sha=65f92ae167d1
+T=1024 rep1 pp=687.3 sha=65f92ae167d1
+T=1024 rep2 pp=691.1 sha=65f92ae167d1
+T=2048 rep0 pp=715.5 sha=aa9ee4394b8e
+T=2048 rep1 pp=715.3 sha=aa9ee4394b8e
+T=2048 rep2 pp=717.5 sha=aa9ee4394b8e
+T=4096 rep0 pp=693.6 sha=97cdd44eb79c
+T=4096 rep1 pp=696.6 sha=97cdd44eb79c
+T=4096 rep2 pp=695.6 sha=97cdd44eb79c
+## arm K
+T=1024 rep0 pp=653.5 sha=65f92ae167d1
+T=1024 rep1 pp=688.7 sha=65f92ae167d1
+T=1024 rep2 pp=689.9 sha=65f92ae167d1
+T=2048 rep0 pp=713.3 sha=aa9ee4394b8e
+T=2048 rep1 pp=717.1 sha=aa9ee4394b8e
+T=2048 rep2 pp=718.4 sha=aa9ee4394b8e
+T=4096 rep0 pp=690.6 sha=97cdd44eb79c
+T=4096 rep1 pp=693.6 sha=97cdd44eb79c
+T=4096 rep2 pp=698.2 sha=97cdd44eb79c
+## arm M
+T=1024 rep0 pp=645.5 sha=65f92ae167d1
+T=1024 rep1 pp=679.0 sha=65f92ae167d1
+T=1024 rep2 pp=675.4 sha=65f92ae167d1
+T=2048 rep0 pp=702.8 sha=aa9ee4394b8e
+T=2048 rep1 pp=702.8 sha=aa9ee4394b8e
+T=2048 rep2 pp=701.7 sha=aa9ee4394b8e
+T=4096 rep0 pp=681.8 sha=97cdd44eb79c
+T=4096 rep1 pp=684.1 sha=97cdd44eb79c
+T=4096 rep2 pp=683.2 sha=97cdd44eb79c
