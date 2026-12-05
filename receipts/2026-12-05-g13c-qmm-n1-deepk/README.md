@@ -25,7 +25,7 @@ prefill512 is a same-path control: at M=512 `m_groups = gm = 4`, so GM=4 and GM=
 
 ## Routing
 
-Dispatch trace (pre-rebase wheel): down_proj dispatches kernel enum 1120 (`FullMN1`); o_proj (K=4096 < 8192) keeps 729 (`FullM`). Post-rebase enum values: `FullMN1` = 1136, `ShiftMN1` = 1137 (appended after #1792's six entries, before `Count`). Grid count unchanged (gx=1280 both: `n_groups(80) * m_groups(16)`).
+Dispatch trace (pre-rebase wheel): down_proj dispatches kernel enum 1120 (`FullMN1`); o_proj (K=4096 < 8192) keeps 729 (`FullM`). Post-rebase enum values: `FullMN1` = 1137, `ShiftMN1` = 1138 (appended after #1792's six entries and the merged SdpaMaskFlashCoopmatBF16SteelHd256, before `Count`). Grid count unchanged (gx=1280 both: `n_groups(80) * m_groups(16)`).
 
 ## Diagnosis
 
