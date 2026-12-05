@@ -1062,6 +1062,31 @@ struct GatherQmmSwigluFold {
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
 
+// Fused bf16-weight -> f32-logits router linear projection:
+//   x_f32 = [Flatten/Reshape](AsType(f32, x_bf16))
+//   w_f32 = AsType(f32, Transpose(w_bf16, {1, 0}))
+//   out   = [Unflatten/Reshape](Matmul(x_f32, w_f32))
+// Replaces CopyGeneralBF16 (weight transpose) + 2x CastBF16F32 + Matmul with
+// a single uvec4 Qwen4RouterScoresF32 (flags=1) dispatch reading bf16 x and
+// row-major bf16 w directly.
+struct Bf16RouterMatmulFold {
+  struct ReplayStep {
+    array node;
+    std::shared_ptr<Primitive> prim;
+    std::vector<array> inputs;
+  };
+  array out;
+  array x;
+  array w;
+  std::uintptr_t x_parent_id{0};
+  std::uintptr_t w_parent_id{0};
+  uint32_t m_rows{0};
+  uint32_t e_experts{0};
+  uint32_t k_dim{0};
+  std::vector<ReplayStep> replay;
+  enum class State : uint8_t { pending, done, failed } state{State::pending};
+};
+
 struct EagerFusionState {
   std::unordered_map<std::uintptr_t, EagerRole> roles;
   std::unordered_map<std::uintptr_t, FusedChain> chains;
@@ -1115,6 +1140,10 @@ struct EagerFusionState {
   TapeIndex<size_t> gather_swiglu_skip_roles;
   TapeIndex<size_t> gather_swiglu_roles;
   std::vector<GatherQmmSwigluFold> gather_swiglu_folds;
+  static constexpr uint32_t kRouterBf16wFireBit = 1u << 31u;
+  static constexpr uint32_t kRouterBf16wIdxMask = (1u << 31u) - 1u;
+  TapeIndex<uint32_t> router_bf16w_roles;
+  std::vector<Bf16RouterMatmulFold> router_bf16w_folds;
 
   void prepare(std::size_t tape_size) {
     gemv_roles.prepare(tape_size);
@@ -1141,6 +1170,7 @@ struct EagerFusionState {
     unit_weight_skip_roles.prepare(tape_size);
     gather_swiglu_skip_roles.prepare(tape_size);
     gather_swiglu_roles.prepare(tape_size);
+    router_bf16w_roles.prepare(tape_size);
     norm_norm_roles.prepare(tape_size);
   }
 
@@ -1164,6 +1194,7 @@ struct EagerFusionState {
     geglu_folds.clear();
     unit_weight_folds.clear();
     gather_swiglu_folds.clear();
+    router_bf16w_folds.clear();
     sdpa_transpose_folds.clear();
     sdpa_transpose_plans.clear();
     sdpa_transpose_skip_roles.clear();
@@ -1729,6 +1760,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_GEGLU_FUSION"));
   mix_env(omarchy::env_str("MLX_OMARCHY_RMSNORM_UNIT_WEIGHT"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_SWIGLU"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_ROUTER_BF16W_FUSE"));
 }
 
 constexpr uint32_t kExternalSlotBit = 0x80000000u;
@@ -2157,6 +2189,16 @@ struct GatherQmmSwigluTmpl {
   std::vector<uint32_t> replay_indices;
 };
 
+struct Bf16RouterMatmulTmpl {
+  uint32_t out_idx{0};
+  NodeRef x;
+  NodeRef w;
+  uint32_t m_rows{0};
+  uint32_t e_experts{0};
+  uint32_t k_dim{0};
+  std::vector<uint32_t> replay_indices;
+};
+
 struct FoldPlanTemplate {
   std::vector<RoleTmpl> roles;
   std::vector<GemvGroupTmpl> gemv_groups;
@@ -2176,6 +2218,7 @@ struct FoldPlanTemplate {
   std::vector<GegluTmpl> geglu_folds;
   std::vector<UnitWeightTmpl> unit_weight_folds;
   std::vector<GatherQmmSwigluTmpl> gather_swiglu_folds;
+  std::vector<Bf16RouterMatmulTmpl> router_bf16w_folds;
 };
 
 struct FoldPlanCacheEntry {
@@ -3019,6 +3062,39 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
         std::move(replay_indices)});
   }
 
+  // 15. Fused bf16-weight -> f32-logits router matmul folds.
+  tmpl.router_bf16w_folds.reserve(state.router_bf16w_folds.size());
+  for (const auto& f : state.router_bf16w_folds) {
+    auto out_idx = find_tape_pos(f.out.id(), id_map);
+    auto x_p_idx = find_tape_pos(f.x_parent_id, id_map);
+    auto w_p_idx = find_tape_pos(f.w_parent_id, id_map);
+    if (!out_idx || !x_p_idx || !w_p_idx || f.replay.empty()) {
+      return std::nullopt;
+    }
+    auto x_ref = find_node_ref(f.x, *x_p_idx, tape, id_map);
+    auto w_ref = find_node_ref(f.w, *w_p_idx, tape, id_map);
+    if (!x_ref || !w_ref) {
+      return std::nullopt;
+    }
+    std::vector<uint32_t> replay_indices;
+    replay_indices.reserve(f.replay.size());
+    for (const auto& step : f.replay) {
+      auto s_idx = find_tape_pos(step.node.id(), id_map);
+      if (!s_idx) {
+        return std::nullopt;
+      }
+      replay_indices.push_back(*s_idx);
+    }
+    tmpl.router_bf16w_folds.push_back(Bf16RouterMatmulTmpl{
+        *out_idx,
+        *x_ref,
+        *w_ref,
+        f.m_rows,
+        f.e_experts,
+        f.k_dim,
+        std::move(replay_indices)});
+  }
+
   return tmpl;
 }
 
@@ -3665,6 +3741,39 @@ bool instantiate_fold_plan(
         gt.lhs_const_zero,
         std::move(replay),
         GatherQmmSwigluFold::State::pending});
+  }
+
+  // 15. Fused bf16-weight -> f32-logits router matmul folds.
+  state.router_bf16w_folds.reserve(tmpl.router_bf16w_folds.size());
+  for (size_t fi = 0; fi < tmpl.router_bf16w_folds.size(); ++fi) {
+    const auto& rt = tmpl.router_bf16w_folds[fi];
+    const array& out_node = tape[rt.out_idx];
+    std::vector<Bf16RouterMatmulFold::ReplayStep> replay;
+    replay.reserve(rt.replay_indices.size());
+    for (uint32_t ri : rt.replay_indices) {
+      const array& step_node = tape[ri];
+      if (!rope_norm_fold_node_private(step_node, 1)) {
+        return false;
+      }
+      replay.push_back(Bf16RouterMatmulFold::ReplayStep{
+          step_node, step_node.primitive_ptr(), step_node.inputs()});
+      state.router_bf16w_roles.put_if_absent(
+          step_node.id(), static_cast<uint32_t>(fi));
+    }
+    state.router_bf16w_roles.put_if_absent(
+        out_node.id(),
+        EagerFusionState::kRouterBf16wFireBit | static_cast<uint32_t>(fi));
+    state.router_bf16w_folds.push_back(Bf16RouterMatmulFold{
+        out_node,
+        rt.x.resolve(tape),
+        rt.w.resolve(tape),
+        0,
+        0,
+        rt.m_rows,
+        rt.e_experts,
+        rt.k_dim,
+        std::move(replay),
+        Bf16RouterMatmulFold::State::pending});
   }
 
   return true;
@@ -7445,6 +7554,165 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
     }
   }
+  // Fused bf16-weight -> f32-logits router matmul fold:
+  //   out = [Unflatten/Reshape](Matmul([Flatten/Reshape](AsType(f32, x_bf16)),
+  //                                    AsType(f32, Transpose(w_bf16, {1, 0}))))
+  // Eliminates CopyGeneralBF16 (weight transpose) + 2x CastBF16F32 by reading
+  // bf16 x and row-major bf16 w directly in Qwen4RouterScoresF32 (flags=1).
+  // Default ON; MLX_OMARCHY_ROUTER_BF16W_FUSE=0 disables.
+  {
+    const char* rb_env = omarchy::env_str("MLX_OMARCHY_ROUTER_BF16W_FUSE");
+    const bool rb_enabled =
+        (rb_env == nullptr || rb_env[0] == '\0' ||
+         std::strcmp(rb_env, "0") != 0);
+    if (rb_enabled) {
+      auto use_count = [&](const array& value) {
+        auto* it = uses.find(value.id());
+        return it == nullptr ? size_t{0} : *it;
+      };
+      constexpr VkSubgroupFeatureFlags kRbSgOps =
+          VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+      for (const auto& mm : tape) {
+        if (mm.dtype() != float32 || mm.ndim() != 2 || mm.inputs().size() != 2 ||
+            !mm.has_primitive() || mm.size() == 0 || claimed.count(mm.id()) ||
+            !is_op(&mm, typeid(Matmul))) {
+          continue;
+        }
+        const int64_t m_rows = mm.shape(0);
+        const int64_t e_exp = mm.shape(1);
+        // Measured crossover vs MatmulF32 coopmat: 1.85x-19.9x faster for
+        // M <= 64 (4.7x at M=1 decode), break-even near M=128.
+        if (m_rows < 1 || m_rows > 64 || e_exp < 1 || e_exp > 256) {
+          continue;
+        }
+        const Stream st = mm.primitive().stream();
+        auto is_priv = [&](const array* n) -> bool {
+          return n != nullptr && !claimed.count(n->id()) &&
+              n->primitive().stream() == st && use_count(*n) == 1 &&
+              rope_norm_fold_node_private(*n, 1);
+        };
+        // RHS: AsType(f32, Transpose(w_bf16, {1, 0}))
+        const array* f_node = lookup(mm.inputs()[1]);
+        if (f_node == nullptr || !is_op(f_node, typeid(AsType)) ||
+            !is_priv(f_node) || f_node->dtype() != float32 ||
+            f_node->inputs().size() != 1 ||
+            f_node->inputs()[0].dtype() != bfloat16) {
+          continue;
+        }
+        const array* e_node = lookup(f_node->inputs()[0]);
+        if (e_node == nullptr || !is_op(e_node, typeid(Transpose)) ||
+            !is_priv(e_node) || e_node->dtype() != bfloat16 ||
+            e_node->inputs().size() != 1) {
+          continue;
+        }
+        const auto& t_axes =
+            static_cast<const Transpose&>(e_node->primitive()).state();
+        if (t_axes.size() != 2 || t_axes[0] != 1 || t_axes[1] != 0) {
+          continue;
+        }
+        const array& w_arr = e_node->inputs()[0];
+        if (w_arr.dtype() != bfloat16 || w_arr.ndim() != 2 ||
+            w_arr.shape(0) != e_exp) {
+          continue;
+        }
+        const int64_t k_dim = w_arr.shape(1);
+        if (k_dim < 32 || (k_dim % 8) != 0) {
+          continue;
+        }
+        // LHS: [Flatten/Reshape](AsType(f32, x_bf16))
+        const array* c_node = nullptr;
+        const array* b_cand = lookup(mm.inputs()[0]);
+        if (b_cand != nullptr &&
+            (is_op(b_cand, typeid(Flatten)) ||
+             is_op(b_cand, typeid(Reshape))) &&
+            is_priv(b_cand) && b_cand->dtype() == float32 &&
+            b_cand->inputs().size() == 1 &&
+            b_cand->inputs()[0].dtype() == float32) {
+          c_node = b_cand;
+          b_cand = lookup(c_node->inputs()[0]);
+        }
+        if (b_cand == nullptr || !is_op(b_cand, typeid(AsType)) ||
+            !is_priv(b_cand) || b_cand->dtype() != float32 ||
+            b_cand->inputs().size() != 1 ||
+            b_cand->inputs()[0].dtype() != bfloat16) {
+          continue;
+        }
+        const array& x_arr = b_cand->inputs()[0];
+        if (x_arr.ndim() < 1 || x_arr.shape(-1) != k_dim ||
+            x_arr.size() != m_rows * k_dim) {
+          continue;
+        }
+        const Device* dev = stream_device(mm);
+        if (dev == nullptr) {
+          continue;
+        }
+        const auto& caps = dev->capabilities();
+        if ((caps.subgroup_size != 32u && !caps.subgroup_size_32_wide_admitted &&
+             caps.subgroup_size_32_admitted_max_wg < 128u) ||
+            (caps.subgroup_operations & kRbSgOps) != kRbSgOps ||
+            caps.max_compute_work_group_invocations < 128u ||
+            caps.max_compute_work_group_size[0] < 128u) {
+          continue;
+        }
+        // Optional trailing Unflatten / Reshape on mm.
+        const array* out_node = &mm;
+        bool mm_skipped = false;
+        if (use_count(mm) == 1 && rope_norm_fold_node_private(mm, 1)) {
+          if (auto* cu = consumer_of.find(mm.id());
+              cu != nullptr && *cu != nullptr) {
+            const array* u_cand = *cu;
+            if ((is_op(u_cand, typeid(Unflatten)) ||
+                 is_op(u_cand, typeid(Reshape))) &&
+                !claimed.count(u_cand->id()) &&
+                u_cand->primitive().stream() == st &&
+                u_cand->dtype() == float32 && u_cand->ndim() >= 1 &&
+                u_cand->shape(-1) == e_exp &&
+                u_cand->size() == m_rows * e_exp) {
+              out_node = u_cand;
+              mm_skipped = true;
+            }
+          }
+        }
+        std::vector<Bf16RouterMatmulFold::ReplayStep> replay;
+        replay.reserve(5);
+        replay.push_back(Bf16RouterMatmulFold::ReplayStep{
+            *b_cand, b_cand->primitive_ptr(), b_cand->inputs()});
+        if (c_node != nullptr) {
+          replay.push_back(Bf16RouterMatmulFold::ReplayStep{
+              *c_node, c_node->primitive_ptr(), c_node->inputs()});
+        }
+        replay.push_back(Bf16RouterMatmulFold::ReplayStep{
+            *e_node, e_node->primitive_ptr(), e_node->inputs()});
+        replay.push_back(Bf16RouterMatmulFold::ReplayStep{
+            *f_node, f_node->primitive_ptr(), f_node->inputs()});
+        if (mm_skipped) {
+          replay.push_back(Bf16RouterMatmulFold::ReplayStep{
+              mm, mm.primitive_ptr(), mm.inputs()});
+        }
+        const size_t fi = state->router_bf16w_folds.size();
+        for (const auto& step : replay) {
+          state->router_bf16w_roles.put_if_absent(
+              step.node.id(), static_cast<uint32_t>(fi));
+          claimed.put_if_absent(step.node.id(), 1);
+        }
+        state->router_bf16w_roles.put_if_absent(
+            out_node->id(),
+            EagerFusionState::kRouterBf16wFireBit | static_cast<uint32_t>(fi));
+        claimed.put_if_absent(out_node->id(), 1);
+        state->router_bf16w_folds.push_back(Bf16RouterMatmulFold{
+            *out_node,
+            x_arr,
+            w_arr,
+            b_cand->id(),
+            e_node->id(),
+            static_cast<uint32_t>(m_rows),
+            static_cast<uint32_t>(e_exp),
+            static_cast<uint32_t>(k_dim),
+            std::move(replay),
+            Bf16RouterMatmulFold::State::pending});
+      }
+    }
+  }
   if (use_cache) {
     if (auto tmpl = extract_fold_plan_template(*state, tape, key_id_map)) {
       fold_plan_cache_insert(plan_key, std::move(*tmpl));
@@ -8842,6 +9110,63 @@ bool dispatch_gather_qmm_swiglu_fold(
   return true;
 }
 
+bool dispatch_bf16_router_matmul_fold(
+    array& node,
+    Bf16RouterMatmulFold& fold,
+    const Stream& stream) {
+  const array& x = fold.x;
+  const array& w = fold.w;
+  const uint64_t x_elems =
+      static_cast<uint64_t>(fold.m_rows) * static_cast<uint64_t>(fold.k_dim);
+  const uint64_t w_elems =
+      static_cast<uint64_t>(fold.e_experts) * static_cast<uint64_t>(fold.k_dim);
+  const uint64_t out_elems =
+      static_cast<uint64_t>(fold.m_rows) * static_cast<uint64_t>(fold.e_experts);
+  const uint64_t max32 = std::numeric_limits<uint32_t>::max();
+  if (x.data_shared_ptr() == nullptr || !x.flags().row_contiguous ||
+      (x.offset() % 16u) != 0u || x.size() != x_elems ||
+      w.data_shared_ptr() == nullptr || !w.flags().row_contiguous ||
+      (w.offset() % 16u) != 0u || w.size() != w_elems ||
+      node.size() != out_elems || (x.offset() / 16u) > max32 ||
+      (w.offset() / 16u) > max32) {
+    return false;
+  }
+  const uint32_t gx = (fold.e_experts + 3u) / 4u;
+  const uint32_t gy = fold.m_rows == 1u ? 1u : (fold.m_rows + 3u) / 4u;
+  if (gx == 0u || gy == 0u || gy > 65535u) {
+    return false;
+  }
+  auto& encoder = get_command_encoder(stream);
+  node.set_data(allocator().malloc(node.nbytes()));
+  encoder.add_temporary(x);
+  encoder.add_temporary(w);
+  ComputeParams params{};
+  params.count = fold.e_experts;
+  params.lhs_offset = static_cast<uint32_t>(x.offset() / 16u);
+  params.rhs_offset = static_cast<uint32_t>(w.offset() / 16u);
+  params.output_offset = static_cast<uint32_t>(node.offset() / 4u);
+  params.matrix_m = fold.e_experts;
+  params.matrix_n = fold.k_dim / 8u;
+  params.matrix_k = fold.m_rows;
+  params.flags = 1u;
+  std::array<ComputeBinding, 3> bindings{
+      binding(x),
+      binding(w),
+      binding(node)};
+  encoder.dispatch_compute(
+      ComputeKernel::Qwen4RouterScoresF32,
+      bindings,
+      params,
+      gx,
+      gy,
+      1u);
+  fold.x = array(0.0f);
+  fold.w = array(0.0f);
+  fold.out = array(0.0f);
+  fold.replay.clear();
+  return true;
+}
+
 bool try_eval_eager_fusion(array& node, const Stream& stream) {
   static const bool fold_timing =
       std::getenv("MLX_OMARCHY_FOLD_TIMING") != nullptr;
@@ -8997,6 +9322,38 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       skip != nullptr) {
     return eager_state->unit_weight_folds[*skip].state !=
         UnitWeightFold::State::replayed;
+  }
+  if (eager_state->router_bf16w_roles.size() != 0) {
+    if (auto rit = eager_state->router_bf16w_roles.find(node.id());
+        rit != nullptr) {
+      const uint32_t tag = *rit;
+      const uint32_t idx = tag & EagerFusionState::kRouterBf16wIdxMask;
+      auto& fold = eager_state->router_bf16w_folds[idx];
+      if ((tag & EagerFusionState::kRouterBf16wFireBit) == 0u) {
+        return fold.state != Bf16RouterMatmulFold::State::failed;
+      }
+      if (fold.state == Bf16RouterMatmulFold::State::done) {
+        return true;
+      }
+      if (fold.state == Bf16RouterMatmulFold::State::failed) {
+        return false;
+      }
+      if (dispatch_bf16_router_matmul_fold(node, fold, stream)) {
+        fold.state = Bf16RouterMatmulFold::State::done;
+        return true;
+      }
+      fold.state = Bf16RouterMatmulFold::State::failed;
+      auto& encoder = get_command_encoder(stream);
+      for (auto& step : fold.replay) {
+        for (const auto& input : step.inputs) {
+          encoder.add_temporary(input);
+        }
+        std::vector<array> outs{step.node};
+        step.prim->eval_gpu(step.inputs, outs);
+      }
+      fold.replay.clear();
+      return false;
+    }
   }
   if (auto skip = eager_state->sdpa_transpose_skip_roles.find(node.id());
       skip != eager_state->sdpa_transpose_skip_roles.end()) {
