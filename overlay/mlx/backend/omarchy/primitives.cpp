@@ -4994,6 +4994,8 @@ void dispatch_gather_qmm(
       // shmem/barriers, MIDSB latency hiding, exact 0-ULP dense bf16 parity.
       const bool use_q4_w2 = !word_stream && !word2 &&
           (out.dtype() == bfloat16 || word4_f16) &&
+          (out.dtype() != bfloat16 ||
+           encoder.device().compute().binding_limit() >= 8u) &&
           (k % 64) == 0 && (n % 8) == 0 && (params.rhs_offset & 1u) == 0u &&
           (word_caps.subgroup_size == 32u ||
            word_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
@@ -5014,15 +5016,34 @@ void dispatch_gather_qmm(
         const uint64_t wg_per_batch = (static_cast<uint64_t>(n) + 31u) / 32u;
         const uint32_t total_wgs = checked_u32(
             static_cast<uint64_t>(index_count) * wg_per_batch, tag, out);
-        encoder.dispatch_compute(
-            out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmQ4W2R4S8F16
-                                   : omarchy::ComputeKernel::GatherQmmQ4W2R4S8BF16,
-            direct_bindings,
-            params,
-            std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
-            1u,
-            (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
-                omarchy::kMaxComputeGroupCountX);
+        if (out.dtype() == float16) {
+          encoder.dispatch_compute(
+              omarchy::ComputeKernel::GatherQmmQ4W2R4S8F16,
+              direct_bindings,
+              params,
+              std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
+              1u,
+              (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+                  omarchy::kMaxComputeGroupCountX);
+        } else {
+          std::array<omarchy::ComputeBinding, 8> q4_w2_bindings{
+              direct_bindings[0],
+              direct_bindings[1],
+              direct_bindings[2],
+              direct_bindings[3],
+              direct_bindings[4],
+              direct_bindings[5],
+              direct_bindings[6],
+              direct_bindings[6]};
+          encoder.dispatch_compute(
+              omarchy::ComputeKernel::GatherQmmQ4W2R4S8BF16,
+              q4_w2_bindings,
+              params,
+              std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
+              1u,
+              (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+                  omarchy::kMaxComputeGroupCountX);
+        }
         return;
       }
       const uint64_t sg_per_batch = (static_cast<uint64_t>(n) + 3u) / 4u;
