@@ -59,7 +59,7 @@ diff --git a/mlx/distributed/ring/ring.cpp b/mlx/distributed/ring/ring.cpp
          auto& task = recvs_.front();
          ssize_t r =
              ::recv(fd_, task.buffer, std::min(task.size, MAX_IO_BYTES), 0);
-@@ -186,10 +203,11 @@
+@@ -186,28 +203,30 @@
            task.size -= r;
            delete_recv = task.size == 0;
            error_count = 0;
@@ -72,7 +72,30 @@ diff --git a/mlx/distributed/ring/ring.cpp b/mlx/distributed/ring/ring.cpp
            error_count++;
            log_info(
                true, "Receiving from socket", fd_, "failed with errno", errno);
-@@ -228,11 +246,29 @@
+         }
+       }
+-      if (!sends_.empty()) {
++      if (have_send) {
+         auto& task = sends_.front();
+-        ssize_t r =
+-            ::send(fd_, task.buffer, std::min(task.size, MAX_IO_BYTES), 0);
++        ssize_t r = ::send(
++            fd_, task.buffer, std::min(task.size, MAX_IO_BYTES), MSG_NOSIGNAL);
+         if (r > 0) {
+           task.buffer = static_cast<char*>(task.buffer) + r;
+           task.size -= r;
+           delete_send = task.size == 0;
+           error_count = 0;
++          progress = true;
+         } else if (r == 0) {
+           error_count++;
+           log_info(true, "Sending to socket", fd_, "made no progress");
+-        } else if (errno != EAGAIN) {
++        } else if (!is_transient_io_error(errno)) {
+           error_count++;
+           log_info(true, "Sending to socket", fd_, "failed with errno", errno);
+         }
+@@ -228,11 +247,29 @@
          sends_.clear();
          return;
        }
@@ -103,7 +126,7 @@ diff --git a/mlx/distributed/ring/ring.cpp b/mlx/distributed/ring/ring.cpp
    std::thread worker_;
    std::mutex queue_mutex_;
    std::condition_variable condition_;
-@@ -263,6 +299,41 @@
+@@ -263,6 +300,41 @@
  };
  
  /**
@@ -145,7 +168,7 @@ diff --git a/mlx/distributed/ring/ring.cpp b/mlx/distributed/ring/ring.cpp
   * Load all addresses from the json hostfile. The hostfile is a list of
   * addresses in order of rank. For each rank there can be many addresses so
   * that we can have multiple connections between peers.
-@@ -396,11 +467,9 @@
+@@ -396,11 +468,9 @@
        throw std::invalid_argument(msg.str());
      }
  
@@ -159,3 +182,26 @@ diff --git a/mlx/distributed/ring/ring.cpp b/mlx/distributed/ring/ring.cpp
      }
  
      // Start the all reduce threads. One all reduce per direction per ring.
+diff --git a/mlx/distributed/utils.cpp b/mlx/distributed/utils.cpp
+--- a/mlx/distributed/utils.cpp
++++ b/mlx/distributed/utils.cpp
+@@ -8,6 +8,10 @@
+ 
+ #include "mlx/distributed/utils.h"
+ 
++#ifndef MSG_NOSIGNAL
++#define MSG_NOSIGNAL 0
++#endif
++
+ namespace mlx::core::distributed::detail {
+ 
+ namespace {
+@@ -134,7 +138,7 @@
+ 
+ void TCPSocket::send(const char* tag, const void* data, size_t len) {
+   while (len > 0) {
+-    auto n = ::send(sock_, data, len, 0);
++    auto n = ::send(sock_, data, len, MSG_NOSIGNAL);
+     if (n <= 0) {
+       std::ostringstream msg;
+       msg << tag << " Send failed with errno=" << errno;

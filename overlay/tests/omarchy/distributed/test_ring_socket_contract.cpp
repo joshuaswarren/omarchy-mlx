@@ -65,7 +65,7 @@ TEST_CASE("ring: send on a closed peer returns EPIPE, never SIGPIPE") {
   fd = closed_sender_socket();
   REQUIRE(fd >= 0);
   char byte = 0;
-  ssize_t r = -1;
+  ssize_t r = 0;
   // Keep writing until the kernel reports the torn-down connection.
   for (int i = 0; i < (1 << 24) && r >= 0; i++) {
     r = ::send(fd, &byte, 1, MSG_NOSIGNAL);
