@@ -938,11 +938,12 @@ inline bool gdn_conv_coalesced_default(
 // models (Qwen3.5-9B, GatedDeltaDecodeConvNormBF16Sg32). Replaces 3 dispatches
 // (GdnConvDecode + GatedDeltaDecodeBF16Sg32 + RmsNormGated) with 1 dispatch
 // (-48 dispatches and -48 barriers/tok on 9B).
-// Default on G14C, G13C, and G16G; MLX_OMARCHY_GDN_COALESCED=0 disables.
+// Default on G14C, G13C, G16G, and G16S; MLX_OMARCHY_GDN_COALESCED=0 disables.
 inline bool gdn_conv_coalesced_f32a_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13C") != std::string::npos ||
-      device_name.find("G16G") != std::string::npos;
+      device_name.find("G16G") != std::string::npos ||
+      device_name.find("G16S") != std::string::npos;
 }
 
 // Fast Sg32 coalesced GDN conv + delta + gated-RMSNorm variant
@@ -952,12 +953,13 @@ inline bool gdn_conv_coalesced_f32a_default(const std::string& device_name) {
 // Measured on Apple M2 Max (G14C B1, DEFER_TOKENS=0, identical greedy token IDs):
 // Qwen3.8-2B ctx=512 +0.85% (190.79 -> 192.17 tok/s, -37.5 us/tok, 4/5 pairs),
 // Qwen3.5-9B ctx=512 +0.08% (62.31 -> 62.47 tok/s, -42 us/tok, 2/3 pairs).
-// Default on G14C, G13G, G13C, and G16G; MLX_OMARCHY_GDN_SG32_FAST=0/1 overrides. Pure.
+// Default on G14C, G13G, G13C, G16G, and G16S; MLX_OMARCHY_GDN_SG32_FAST=0/1 overrides. Pure.
 inline bool gdn_conv_sg32_fast_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G13C") != std::string::npos ||
-      device_name.find("G16G") != std::string::npos;
+      device_name.find("G16G") != std::string::npos ||
+      device_name.find("G16S") != std::string::npos;
 }
 
 // Coalesced-state standalone GDN decode kernel (GatedDeltaDecodeBF16Sg32:
@@ -966,13 +968,14 @@ inline bool gdn_conv_sg32_fast_default(const std::string& device_name) {
 // Measured on Apple M2 Max (G14C B1) Qwen3.5-9B-MLX-4bit ctx=512 (3-pair ABBA,
 // DEFER_TOKENS=0, identical greedy token IDs): +5.12% (53.71 -> 56.50 tok/s,
 // -0.919 ms/tok, 3/3 wins).
-// Default on G14C, G13C, and G16G for f32-A_log native GQA decode (hk != hv);
+// Default on G14C, G13C, G16G, and G16S for f32-A_log native GQA decode (hk != hv);
 // MLX_OMARCHY_GDN_DECODE_COALESCED=0 disables.
 inline bool gdn_decode_coalesced_default(
     const std::string& device_name, int hk, int hv) {
   return (device_name.find("G14C") != std::string::npos ||
           device_name.find("G13C") != std::string::npos ||
-          device_name.find("G16G") != std::string::npos) &&
+          device_name.find("G16G") != std::string::npos ||
+          device_name.find("G16S") != std::string::npos) &&
       hk != hv;
 }
 
@@ -2386,12 +2389,19 @@ inline uint32_t sdpa_online_rope_split_default(
 // greedy token IDs).
 // G16G (Apple M4, #1448): on with the fast-decode default set; the 2B row ran
 // the new defaults end-to-end with token-identical output.
+// G16S (Apple M4 Pro, 20 GPU cores): 3-pair ABBA paired with coalesced GDN
+// decode wins +3.54% (ctx=1024, 80.49 -> 83.34 tok/s) and +3.37% (ctx=4096,
+// 77.38 -> 79.99 tok/s) on Qwen3.5-4B-MLX-4bit (disjoint, 63/64 CPU-ref top-1
+// agreement vs 61/64 baseline) and +1.45% (ctx=512, 79.26 -> 80.41 tok/s,
+// disjoint, 0-ULP bit-identical greedy SHA1) on Qwen3.6-35B-A3B-4bit
+// (receipts/2026-12-04-m4-pro-g16s-gdn-outgate).
 // Other parts stay off until measured. Pure.
 inline bool sdpa_outgate_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G13C") != std::string::npos ||
       device_name.find("G16G") != std::string::npos ||
+      device_name.find("G16S") != std::string::npos ||
       device_name.find("G18G") != std::string::npos;
 }
 
