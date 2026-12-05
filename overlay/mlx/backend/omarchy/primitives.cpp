@@ -5650,6 +5650,8 @@ void dispatch_gather_qmm(
                                    std::string::npos ||
                                fp_caps.device_name.find("G13C") !=
                                    std::string::npos ||
+                               fp_caps.device_name.find("G13D") !=
+                                   std::string::npos ||
                                fp_caps.device_name.find("G13G") !=
                                    std::string::npos)
         ? 16
