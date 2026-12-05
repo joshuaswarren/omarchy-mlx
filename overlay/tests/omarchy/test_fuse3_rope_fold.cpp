@@ -440,3 +440,130 @@ TEST_CASE("folded split p1v_bk64 scratch equals the unfused rope+split scratch")
   }
   CHECK_EQ(diffs, size_t{0});
 }
+
+namespace {
+
+// One plain split pass 1 dispatch: one workgroup per (kv head, 128-key
+// block). Same param and qrope contract as split_p1v_bk64, the fold
+// rides the new -DSDPA_QROPE builds of sdpa_decode_split_p1.comp.
+constexpr uint32_t BK128 = 128;
+
+void split_p1_128(
+    const array& q,
+    const array& k,
+    const array& v,
+    array& scratch,
+    const Stream& s,
+    bool qrope,
+    const array* weight,
+    const array* offsets) {
+  std::vector<omarchy::ComputeBinding> bindings{
+      bind(q), bind(k), bind(v), bind(scratch)};
+  omarchy::ComputeParams p;
+  p.count = static_cast<uint32_t>(scratch.size());
+  p.lhs_offset = 0;
+  p.rhs_offset = 0;
+  p.aux_offset = 0;
+  p.output_offset = 0;
+  p.matrix_k = K_LEN128;
+  p.alpha = SDPA_SCALE128;
+  p.shape[0] = static_cast<uint32_t>(q.strides()[1]);
+  p.shape[1] = static_cast<uint32_t>(k.strides()[1]);
+  p.shape[2] = static_cast<uint32_t>(k.strides()[2]);
+  p.shape[3] = static_cast<uint32_t>(q.strides()[3]);
+  p.in_strides[0] = 1;
+  p.in_strides[1] = static_cast<uint32_t>(v.strides()[1]);
+  p.in_strides[2] = static_cast<uint32_t>(v.strides()[2]);
+  p.in_strides[3] = 1;
+  if (qrope) {
+    p.operation = std::bit_cast<uint32_t>(ROPE_EPS);
+    p.lhs_size = std::bit_cast<uint32_t>(ROPE_SCALE);
+    p.beta = ROPE_BETA128;
+    p.dims = HD128 / 2;
+    p.matrix_m = 0;
+    p.output_offset = 0;
+    p.aux_size = 0;
+    bindings.push_back(bind(*weight));
+    bindings.push_back(bind(*offsets));
+  }
+  auto& encoder = omarchy::get_command_encoder(s);
+  const auto routed = qrope
+      ? omarchy::ComputeKernel::SdpaDecodeSplitP1R4BF16Hd128Qrope
+      : omarchy::ComputeKernel::SdpaDecodeSplitP1R4BF16Hd128;
+  const uint32_t nblocks = (K_LEN128 + BK128 - 1u) / BK128;
+  encoder.dispatch_compute(
+      routed, bindings, p, static_cast<uint32_t>(KV_HEADS), nblocks, 1u);
+  sync(s);
+}
+
+} // namespace
+
+TEST_CASE("folded split p1 scratch equals the unfused rope+split scratch at width 128") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto s = gpu_stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  encoder.synchronize();
+
+  const uint32_t heads = KV_HEADS * SPLIT_R;
+  const uint32_t nblocks = (K_LEN128 + BK128 - 1u) / BK128;
+  auto q_host = pattern(static_cast<size_t>(heads) * HD128, 500003u, 1.0f);
+  auto w_host = pattern(HD128, 600003u, 0.5f);
+  auto off_host = std::vector<int>{static_cast<int>(K_LEN128) - 1};
+  auto k_host =
+      pattern(static_cast<size_t>(KV_HEADS) * K_LEN128 * HD128, 700003u, 1.0f);
+  auto v_host =
+      pattern(static_cast<size_t>(KV_HEADS) * K_LEN128 * HD128, 800003u, 1.0f);
+
+  array raw = bf16_array(q_host, Shape{1, heads, 1, HD128}, s);
+  array weight = bf16_array(w_host, Shape{HD128}, s);
+  array offsets =
+      add(array(off_host.data(), Shape{1}, int32), array(0, int32), s);
+  offsets.eval();
+  array k = bf16_array(k_host, Shape{1, KV_HEADS, K_LEN128, HD128}, s);
+  array v = bf16_array(v_host, Shape{1, KV_HEADS, K_LEN128, HD128}, s);
+
+  array roped = array(raw.shape(), raw.dtype(), nullptr, {});
+  roped.set_data(omarchy::allocator().malloc(roped.nbytes()));
+  array scratch_unfused(
+      std::vector<float>(heads * nblocks * (HD128 + 4u), 0.0f).data(),
+      Shape{heads * nblocks * (HD128 + 4u)},
+      float32);
+  array scratch_folded(
+      std::vector<float>(heads * nblocks * (HD128 + 4u), 0.0f).data(),
+      Shape{heads * nblocks * (HD128 + 4u)},
+      float32);
+  scratch_unfused.set_data(
+      omarchy::allocator().malloc(scratch_unfused.nbytes()));
+  scratch_folded.set_data(
+      omarchy::allocator().malloc(scratch_folded.nbytes()));
+  sync(s);
+
+  rope_rms_norm_batch128(raw, roped, weight, offsets, s);
+  split_p1_128(roped, k, v, scratch_unfused, s, false, nullptr, nullptr);
+  split_p1_128(raw, k, v, scratch_folded, s, true, &weight, &offsets);
+
+  // Compare the cells pass 1 actually writes (D value floats + max + sum):
+  // the last two floats of each (D + 4) scratch row are untouched
+  // padding and hold whatever the malloc left behind.
+  const auto* unfused = scratch_unfused.data<float>();
+  const auto* folded = scratch_folded.data<float>();
+  size_t diffs = 0;
+  for (size_t row = 0; row < heads * nblocks; ++row) {
+    for (size_t i = row * (HD128 + 4u); i < row * (HD128 + 4u) + HD128 + 2u;
+         ++i) {
+      if (std::memcmp(unfused + i, folded + i, sizeof(float)) != 0) {
+        if (diffs < 8u) {
+          std::printf(
+              "word %zu: unfused %.9g folded %.9g\n",
+              i,
+              unfused[i],
+              folded[i]);
+        }
+        ++diffs;
+      }
+    }
+  }
+  CHECK_EQ(diffs, size_t{0});
+}
