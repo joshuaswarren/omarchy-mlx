@@ -49,17 +49,20 @@ print(",".join(digests))
         script = """
 import hashlib, numpy as np, mlx.core as mx
 mx.random.seed(2)
-a = mx.random.normal((1, 1, 2560)).astype(mx.bfloat16)
-b = mx.random.normal((1, 1, 2560)).astype(mx.bfloat16)
-w = mx.random.normal((2560,)).astype(mx.bfloat16)
-mx.eval(a, b, w)
-h = a + b
-y = mx.fast.rms_norm(h, 1.0 + w, 1e-6)
-mx.eval(h, y)
-print(
-    hashlib.sha256(np.asarray(h.view(mx.uint16)).tobytes()).hexdigest()[:16] + ":" +
-    hashlib.sha256(np.asarray(y.view(mx.uint16)).tobytes()).hexdigest()[:16]
-)
+digests = []
+for T in [1, 128]:
+    a = mx.random.normal((1, T, 2560)).astype(mx.bfloat16)
+    b = mx.random.normal((1, T, 2560)).astype(mx.bfloat16)
+    w = mx.random.normal((2560,)).astype(mx.bfloat16)
+    mx.eval(a, b, w)
+    h = a + b
+    y = mx.fast.rms_norm(h, 1.0 + w, 1e-6)
+    mx.eval(h, y)
+    digests.append(
+        hashlib.sha256(np.asarray(h.view(mx.uint16)).tobytes()).hexdigest()[:16] + ":" +
+        hashlib.sha256(np.asarray(y.view(mx.uint16)).tobytes()).hexdigest()[:16]
+    )
+print(",".join(digests))
 """
         self.assertEqual(self._run_with_env("0", script), self._run_with_env("1", script))
 
