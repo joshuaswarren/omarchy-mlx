@@ -249,6 +249,40 @@ TEST_CASE("the conv + delta + gated norm step is one dispatch where the sequence
   CHECK_MESSAGE(one.dispatches == 1, "the fused op did not collapse the sequence into one dispatch");
 }
 
+TEST_CASE("the 4-way Dv-split conv + delta + norm pair returns the fused kernel's bytes") {
+  if (!have_gpu()) return;
+  // The split pair (GatedDeltaDecodeConvNormSplit4BF16Sg32Fast + GatedDeltaNormApplyBF16Sg32) must be
+  // bit-identical to the single-dispatch fused kernel it replaces: the norm-apply kernel replays the
+  // fused epilogue's exact stride-64..1 reduction order over the same bf16-rounded row outputs.
+  setenv("MLX_OMARCHY_GDN_CONV_DELTA", "2", 1);
+  setenv("MLX_OMARCHY_GDN_DVSPLIT", "0", 1);
+  Stream s = gpu_stream();
+  const char* names[3] = {"normed output", "recurrent state", "conv carry-out state"};
+  for (uint32_t seed : {10u, 20u, 30u}) {
+    for (float state_scale : {0.05f, 2.0f}) {
+      Inputs in = make_inputs(seed, state_scale, s);
+      Run want = fused(in, s, true);
+      setenv("MLX_OMARCHY_GDN_DVSPLIT", "1", 1);
+      Run got = fused(in, s, true);
+      setenv("MLX_OMARCHY_GDN_DVSPLIT", "0", 1);
+      REQUIRE(got.out.size() == 3);
+      for (int i = 0; i < 3; ++i) {
+        CHECK_MESSAGE(got.out[i].shape() == want.out[i].shape(), std::string(names[i]), ": shape differs");
+        CHECK_MESSAGE(
+            array_equal(got.out[i], want.out[i], s).item<bool>(), std::string(names[i]),
+            " differs between the split pair and the fused kernel (seed ", seed,
+            ", state scale ", state_scale, ")");
+      }
+      if (want.dispatches != 1) {
+        // The fast fused kernel did not engage for this device/geometry, so the split pair is
+        // unreachable and the byte check above is the only contract.
+        return;
+      }
+      CHECK_MESSAGE(got.dispatches == 2, "the Dv-split path must be exactly two dispatches");
+    }
+  }
+}
+
 TEST_CASE("the GDN conv + delta default is the 13-inch and the 14-inch, and the ABI resolves the mode") {
   // The per-chip default: the fused conv + delta + gated norm route runs by default on the 13-inch (Apple M1, G13G) and the 14-inch (Apple M2 Max, G14C).
   CHECK(omarchy::gdn_conv_delta_norm_default_part("Apple M1 (G13G B1)"));
