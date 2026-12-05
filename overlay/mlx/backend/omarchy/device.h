@@ -2594,8 +2594,8 @@ inline bool rope_norm_pair_sg128_default_part(const std::string& device_name) {
 // FastRopeNormBF16W128, at 8 rows per workgroup. Default on for the parts
 // whose paired ABBA lands positive; MLX_OMARCHY_ROPE_NORM_SG128=0/1
 // overrides on any part. Pure.
-inline bool rope_norm_sg128_default_part(const std::string&) {
-  return false;
+inline bool rope_norm_sg128_default_part(const std::string& device_name) {
+  return device_name.find("G13C") != std::string::npos;
 }
 
 // The 128-wide subgroup norm at the fused rope+norm dispatch
