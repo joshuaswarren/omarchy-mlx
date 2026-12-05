@@ -2007,7 +2007,7 @@ inline uint32_t sdpa_split_min_keys(const std::string& device_name) {
   // G13C: 5-pair ABBA Qwen3-4B decode (all three split knobs vs default) wins at ctx 256
   // (+9.32%, 5/5, k_len ~264..328), bit-identical tokens; ctx below 256 unmeasured,
   // so the threshold sits at the measured boundary.
-  if ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos)) return 256;
+  if (device_name.find("G13C") != std::string::npos) return 256;
   // G14C: with SdpaDecodeOnlineRopeSg32BF16Hd128G13C enabled, non-split beats
   // Split-K on Qwen3-4B through ctx=512 (+1.42%, bit-exact) while Split-K
   // crosses over at ctx=768 (98.86 vs 98.73 tok/s) and dominates ctx=2048.
@@ -2056,7 +2056,7 @@ inline uint32_t sdpa_split_wide_min_keys(const std::string& device_name) {
   if (device_name.find("G16S") != std::string::npos) return 768;
   if (device_name.find("G15S") != std::string::npos) return 1408;
   // G13C head width 256 is unmeasured, so it keeps the previous effective 320 instead of following min_keys down to 256.
-  if ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos)) return 320;
+  if (device_name.find("G13C") != std::string::npos) return 320;
   return sdpa_split_min_keys(device_name);
 }
 
