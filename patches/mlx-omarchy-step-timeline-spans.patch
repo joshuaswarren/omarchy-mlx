@@ -1,0 +1,45 @@
+--- a/mlx/transforms.cpp
++++ b/mlx/transforms.cpp
+@@ -13,6 +13,7 @@
+ #include "mlx/backend/gpu/eval.h"
+ #ifdef MLX_OMARCHY_BACKEND
+ #include "mlx/backend/omarchy/fused_chain.h"
++#include "mlx/backend/omarchy/step_timeline.h"
+ #endif
+ #include "mlx/fence.h"
+ #include "mlx/memory.h"
+@@ -209,6 +210,9 @@
+     // Build the tape in BFS order with a width limit
+     int max_width = env::bfs_max_width();
+     dfs = std::stack<std::pair<std::reference_wrapper<array>, int>>();
++    omarchy::timeline::ScopedEvent tl_tape(
++        omarchy::timeline::Kind::Enqueue,
++        omarchy::timeline::SubKind::TapeBuild, 0);
+     tape.push_back(synchronizer);
+     for (int i = 0; !cache.empty() && (i < tape.size() || !dfs.empty());) {
+       auto& a = (i >= tape.size()) ? dfs.top().first.get() : tape[i];
+@@ -254,13 +258,24 @@
+   }
+ 
+ #ifdef MLX_OMARCHY_BACKEND
++  uint64_t scope_t0 = omarchy::timeline::enabled()
++      ? omarchy::timeline::monotonic_ns() : 0;
+   omarchy::EagerFusionScope eager_fusion_scope(tape);
++  if (scope_t0) {
++    omarchy::timeline::record_span(
++        omarchy::timeline::Kind::Enqueue,
++        omarchy::timeline::SubKind::ScopePlan,
++        scope_t0, omarchy::timeline::monotonic_ns(), 0);
++  }
+ #endif
+   std::set<Stream> open_streams;
+   try {
+     while (!tape.empty()) {
+       auto arr = std::move(tape.back());
+       tape.pop_back();
++      omarchy::timeline::ScopedEvent tl_iter(
++          omarchy::timeline::Kind::Enqueue,
++          omarchy::timeline::SubKind::TapeIter, 0);
+       if (arr.status() == array::Status::evaluated) {
+         // A nested settle eval (e.g. the rope-pair pre-settle) already
+         // ran this node. Re-running it here would dispatch again, and in
