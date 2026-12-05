@@ -993,6 +993,7 @@ struct MoeRouterFold {
   uint32_t num_experts{0};
   uint32_t top_k{0};
   bool renorm{false};
+  bool f32_topk_softmax{false};
   // Pre-fire skipped nodes (Softmax, ArgPartition) replayed if dispatch fails.
   std::vector<ReplayStep> pre_replay;
   // Post-fire skipped nodes (GatherAxis [, Reduce, Broadcast, Divide]).
@@ -2247,6 +2248,7 @@ struct MoeRouterTmpl {
   uint32_t num_experts{0};
   uint32_t top_k{0};
   bool renorm{false};
+  bool f32_topk_softmax{false};
   std::vector<uint32_t> pre_replay_indices;
   std::vector<uint32_t> post_skip_indices;
 };
@@ -3061,6 +3063,7 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
         f.num_experts,
         f.top_k,
         f.renorm,
+        f.f32_topk_softmax,
         std::move(pre_indices),
         std::move(post_indices)});
   }
@@ -3818,6 +3821,7 @@ bool instantiate_fold_plan(
         rt.num_experts,
         rt.top_k,
         rt.renorm,
+        rt.f32_topk_softmax,
         std::move(pre_replay),
         std::move(post_skips),
         MoeRouterFold::State::pending});
@@ -7962,6 +7966,167 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             static_cast<uint32_t>(num_experts),
             static_cast<uint32_t>(top_k),
             renorm,
+            false,
+            std::move(pre_replay),
+            std::move(post_skips),
+            MoeRouterFold::State::pending});
+      }
+      // Mode 1 (f32 top-K then softmax):
+      //   inds   = [StopGradient](Slice(ArgPartition(Negative(logits), K-1, -1), [..., 0:K]))
+      //   scores = Softmax(GatherAxis(logits, inds, axis=-1), axis=-1)
+      // Matched backwards from Softmax(f32) using only O(1) lookup() (zero
+      // consumer-map heap allocations). Replaces 5 GPU dispatches with one
+      // MoeSoftmaxTopkRenormBF16 (flags=2) dispatch.
+      for (const auto& sm_out : tape) {
+        if (sm_out.dtype() != float32 || !sm_out.has_primitive() ||
+            sm_out.inputs().size() != 1 || sm_out.ndim() < 1 ||
+            claimed.count(sm_out.id()) || !is_op(&sm_out, typeid(Softmax))) {
+          continue;
+        }
+        const int64_t top_k = sm_out.shape(-1);
+        if (top_k < 1 || top_k > 16) {
+          continue;
+        }
+        const Stream st = sm_out.primitive().stream();
+        const array* ga = lookup(sm_out.inputs()[0]);
+        if (ga == nullptr || !is_op(ga, typeid(GatherAxis)) ||
+            claimed.count(ga->id()) || ga->primitive().stream() != st ||
+            ga->dtype() != float32 || ga->inputs().size() != 2 ||
+            ga->shape() != sm_out.shape() ||
+            static_cast<const GatherAxis&>(ga->primitive()).state() !=
+                static_cast<int>(sm_out.ndim()) - 1 ||
+            use_count(*ga) != 1 || !rope_norm_fold_node_private(*ga, 1)) {
+          continue;
+        }
+        const array& logits = ga->inputs()[0];
+        if (logits.dtype() != float32 || logits.ndim() != sm_out.ndim()) {
+          continue;
+        }
+        const int64_t num_experts = logits.shape(-1);
+        if (num_experts < 2 || num_experts > 256 || top_k >= num_experts) {
+          continue;
+        }
+        const int64_t n_rows = logits.size() / num_experts;
+        if (n_rows < 1 ||
+            static_cast<uint64_t>(n_rows) > kMaxComputeGroupCountX ||
+            sm_out.size() != n_rows * top_k) {
+          continue;
+        }
+        const array* inds_node = lookup(ga->inputs()[1]);
+        if (inds_node == nullptr || claimed.count(inds_node->id()) ||
+            inds_node->primitive().stream() != st ||
+            inds_node->dtype() != uint32 ||
+            inds_node->shape() != sm_out.shape()) {
+          continue;
+        }
+        const array* sl = inds_node;
+        bool sl_skipped = false;
+        if (is_op(inds_node, typeid(StopGradient)) &&
+            inds_node->inputs().size() == 1) {
+          const array* sl_cand = lookup(inds_node->inputs()[0]);
+          if (sl_cand == nullptr || claimed.count(sl_cand->id()) ||
+              sl_cand->primitive().stream() != st ||
+              use_count(*sl_cand) != 1 ||
+              !rope_norm_fold_node_private(*sl_cand, 1)) {
+            continue;
+          }
+          sl = sl_cand;
+          sl_skipped = true;
+        }
+        if (!is_op(sl, typeid(Slice)) || sl->inputs().size() != 1 ||
+            sl->dtype() != uint32 || sl->ndim() != logits.ndim()) {
+          continue;
+        }
+        const auto [sl_start, sl_stop, sl_strides] =
+            static_cast<const Slice&>(sl->primitive()).state();
+        bool sl_ok = (sl_start.size() == logits.ndim() &&
+                      sl_stop.size() == logits.ndim() &&
+                      sl_strides.size() == logits.ndim());
+        for (size_t d = 0; sl_ok && d < logits.ndim(); ++d) {
+          if (sl_strides[d] != 1) {
+            sl_ok = false;
+          } else if (d + 1 < logits.ndim()) {
+            if (sl_start[d] != 0 || sl_stop[d] != logits.shape(d)) {
+              sl_ok = false;
+            }
+          } else {
+            if (sl_start[d] != 0 || sl_stop[d] != top_k) {
+              sl_ok = false;
+            }
+          }
+        }
+        if (!sl_ok) {
+          continue;
+        }
+        const array* argp = lookup(sl->inputs()[0]);
+        if (argp == nullptr || !is_op(argp, typeid(ArgPartition)) ||
+            claimed.count(argp->id()) || argp->primitive().stream() != st ||
+            argp->inputs().size() != 1 || use_count(*argp) != 1 ||
+            !rope_norm_fold_node_private(*argp, 1)) {
+          continue;
+        }
+        const auto [kth, ap_axis] =
+            static_cast<const ArgPartition&>(argp->primitive()).state();
+        if (ap_axis != static_cast<int>(logits.ndim()) - 1 ||
+            static_cast<int64_t>(kth) + 1 != top_k) {
+          continue;
+        }
+        const array* neg = lookup(argp->inputs()[0]);
+        if (neg == nullptr || !is_op(neg, typeid(Negative)) ||
+            claimed.count(neg->id()) || neg->primitive().stream() != st ||
+            neg->dtype() != float32 || neg->inputs().size() != 1 ||
+            neg->shape() != logits.shape() ||
+            neg->inputs()[0].id() != logits.id() || use_count(*neg) != 1 ||
+            !rope_norm_fold_node_private(*neg, 1)) {
+          continue;
+        }
+        const Device* dev = stream_device(sm_out);
+        if (dev == nullptr) {
+          continue;
+        }
+        const auto& caps = dev->capabilities();
+        if (!caps.storage_buffer_16bit_access || !caps.shader_int16 ||
+            (caps.subgroup_size != 32u && !caps.subgroup_size_32_wide_admitted &&
+             caps.subgroup_size_32_admitted_max_wg < 256u) ||
+            (caps.subgroup_operations & kMrSgOps) != kMrSgOps ||
+            caps.max_compute_work_group_invocations < 256u ||
+            caps.max_compute_work_group_size[0] < 256u) {
+          continue;
+        }
+        const size_t fi = state->moe_router_folds.size();
+        std::vector<MoeRouterFold::ReplayStep> pre_replay;
+        pre_replay.reserve(sl_skipped ? 3 : 2);
+        pre_replay.push_back(MoeRouterFold::ReplayStep{
+            *neg, neg->primitive_ptr(), neg->inputs()});
+        pre_replay.push_back(MoeRouterFold::ReplayStep{
+            *argp, argp->primitive_ptr(), argp->inputs()});
+        if (sl_skipped) {
+          pre_replay.push_back(MoeRouterFold::ReplayStep{
+              *sl, sl->primitive_ptr(), sl->inputs()});
+        }
+        std::vector<array> post_skips;
+        post_skips.reserve(2);
+        post_skips.push_back(*ga);
+        post_skips.push_back(sm_out);
+        for (const auto& step : pre_replay) {
+          state->moe_router_skip_roles.put_if_absent(step.node.id(), fi);
+          claimed.put_if_absent(step.node.id(), 1);
+        }
+        for (const auto& ps : post_skips) {
+          state->moe_router_skip_roles.put_if_absent(ps.id(), fi);
+          claimed.put_if_absent(ps.id(), 1);
+        }
+        state->moe_router_roles.put_if_absent(inds_node->id(), fi);
+        claimed.put_if_absent(inds_node->id(), 1);
+        state->moe_router_folds.push_back(MoeRouterFold{
+            logits,
+            *inds_node,
+            sm_out,
+            static_cast<uint32_t>(n_rows),
+            static_cast<uint32_t>(num_experts),
+            static_cast<uint32_t>(top_k),
+            false,
+            true,
             std::move(pre_replay),
             std::move(post_skips),
             MoeRouterFold::State::pending});
@@ -9661,8 +9826,9 @@ bool dispatch_moe_router_fold(
     MoeRouterFold& fold,
     const Stream& stream) {
   const array& logits = fold.logits;
+  const uint32_t align = fold.f32_topk_softmax ? 4u : 2u;
   if (logits.data_shared_ptr() == nullptr || !logits.flags().row_contiguous ||
-      (logits.offset() % 2u) != 0u) {
+      (logits.offset() % align) != 0u) {
     return false;
   }
   const uint64_t max32 = std::numeric_limits<uint32_t>::max();
@@ -9697,7 +9863,7 @@ bool dispatch_moe_router_fold(
   params.matrix_m = fold.n_rows;
   params.matrix_n = fold.num_experts;
   params.matrix_k = fold.top_k;
-  params.flags = fold.renorm ? 1u : 0u;
+  params.flags = fold.f32_topk_softmax ? 2u : (fold.renorm ? 1u : 0u);
   std::array<ComputeBinding, 3> bindings{
       binding(logits),
       binding(node),
@@ -9711,6 +9877,7 @@ bool dispatch_moe_router_fold(
       1u);
   fold.logits = array(0.0f);
   fold.inds_out = array(0.0f);
+  fold.scores_out = array(0.0f);
   fold.pre_replay.clear();
   fold.post_skips.clear();
   return true;
