@@ -937,6 +937,15 @@ TEST_CASE("long suffix scans take the workgroup-per-row path") {
   check_values(
       cumsum(x, 1, false, false, stream), expected_exc, stream, 1e-4);
 
+  // Reverse scans above the lane gate take the same rows kernel on its
+  // suffix-walk arm; below the gate they keep the general serial path.
+  auto expected_rev_inc = host_scan(raw, rows, n, 0, true, true);
+  auto expected_rev_exc = host_scan(raw, rows, n, 0, true, false);
+  check_values(
+      cumsum(x, 1, true, true, stream), expected_rev_inc, stream, 1e-4);
+  check_values(
+      cumsum(x, 1, true, false, stream), expected_rev_exc, stream, 1e-4);
+
   // A single-row vocabulary-width scan: the case a one-thread serial walk
   // made quadratic in wall time (issue #1381 item 2).
   const size_t vn = 151936;
@@ -948,6 +957,9 @@ TEST_CASE("long suffix scans take the workgroup-per-row path") {
   auto vocab_expected = host_scan(vocab, 1, vn, 0, false, true);
   check_values(
       cumsum(v, 0, false, true, stream), vocab_expected, stream, 1e-3);
+  auto vocab_rev_expected = host_scan(vocab, 1, vn, 0, true, true);
+  check_values(
+      cumsum(v, 0, true, true, stream), vocab_rev_expected, stream, 1e-3);
 }
 
 TEST_CASE("int32 scans wrap and stay exact") {
