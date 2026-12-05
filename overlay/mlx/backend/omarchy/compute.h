@@ -2114,6 +2114,7 @@ enum class ComputeKernel : uint16_t {
   // Bit-identical to ArgSortMergeU32/I32; appended before Count.
   ArgSortRadixU32,
   ArgSortRadixI32,
+  GegluBF16,
   Count,
 };
 
