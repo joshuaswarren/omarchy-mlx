@@ -11426,6 +11426,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     if (lanes_str != nullptr && lanes_str[0] != '\0') {
       if (std::strcmp(lanes_str, "0") == 0) {
         b4_lanes = 0;
+      } else if (std::strcmp(lanes_str, "8") == 0) {
+        b4_lanes = 8;
       } else if (std::strcmp(lanes_str, "16") == 0) {
         b4_lanes = 16;
       } else if (std::strcmp(lanes_str, "32") == 0) {
@@ -11440,8 +11442,13 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     const bool lowreg_resolves = wg256_ok &&
         ((shuffle_ok && (b4_lanes == 8 || b4_lanes == 16)) ||
          (b4_lanes == 32 && b24_rows == 4u));
-    const bool batch_route_ok = b24_shape_rows ||
-        ((sg32 || c4.subgroup_size_32_wide_admitted) && arith_ok);
+    // The small_t block dispatch below only runs a batch_w2.comp kernel
+    // inside `if (subgroup_ready)` (subgroup 32-lane + ARITHMETIC); the vec
+    // path carries the same gate. Both shape cases must require it — on a
+    // device without subgroup support the fallback prefill shaders read x
+    // rows as packed, so the repack must still run there.
+    const bool batch_route_ok =
+        (sg32 || c4.subgroup_size_32_wide_admitted) && arith_ok;
     if (!lowreg_resolves && batch_route_ok &&
         b24_gap <=
             static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
@@ -11975,6 +11982,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               if (b4_lanes_str != nullptr && b4_lanes_str[0] != '\0') {
                 if (std::strcmp(b4_lanes_str, "0") == 0) {
                   b4_lanes = 0;
+                } else if (std::strcmp(b4_lanes_str, "8") == 0) {
+                  b4_lanes = 8;
                 } else if (std::strcmp(b4_lanes_str, "16") == 0) {
                   b4_lanes = 16;
                 } else if (std::strcmp(b4_lanes_str, "32") == 0) {
@@ -12360,6 +12369,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       if (small_t_lanes_str != nullptr && small_t_lanes_str[0] != '\0') {
         if (std::strcmp(small_t_lanes_str, "0") == 0) {
           small_t_lanes = 0;
+        } else if (std::strcmp(small_t_lanes_str, "8") == 0) {
+          small_t_lanes = 8;
         } else if (std::strcmp(small_t_lanes_str, "16") == 0) {
           small_t_lanes = 16;
         } else if (std::strcmp(small_t_lanes_str, "32") == 0) {
