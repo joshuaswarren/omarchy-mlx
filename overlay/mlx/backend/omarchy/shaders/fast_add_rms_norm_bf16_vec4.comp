@@ -1,0 +1,263 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused vectorized uvec4 (8 bf16 / 16 B per load) residual Add + subgroup-
+// reduced bf16 RMSNorm for prefill shapes (rows > 64, row_length >= 256,
+// row_length % 8 == 0, 16-byte aligned input/sum/output/vector-weight offsets).
+//
+// Reads add_in[0] and add_in[1] once, writes the bit-exact RNE bf16 residual
+// sum to out_sum, keeps the rounded uvec4 residual in registers (4 explicit
+// uvec4 registers/thread up to row_length == 8192, with a two-pass out_sum
+// streaming fallback above 8192), reduces sum-of-squares with 2-barrier
+// hardware subgroupAdd, and writes the normalized bf16 row to out_norm.
+//
+// Binding layout:
+//   0: InA (uvec4[], element offset params.lhs_offset)
+//   1: WeightVec (uvec4[], element offset params.rhs_offset when lhs_size == row_length)
+//   2: InB (uvec4[], element offset params.aux_offset)
+//   3: OutSum (uvec4[], element offset params.matrix_m)
+//   4: OutNorm (uvec4[], element offset params.output_offset)
+//   5: WeightScalar (uint[], element offset params.rhs_offset when lhs_size == 1)
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InAV {
+  uvec4 values[];
+} in_a;
+layout(set = 0, binding = 1, std430) readonly buffer WeightV {
+  uvec4 values[];
+} weight_vec;
+layout(set = 0, binding = 2, std430) readonly buffer InBV {
+  uvec4 values[];
+} in_b;
+layout(set = 0, binding = 3, std430) buffer OutSumV {
+  uvec4 values[];
+} out_sum;
+layout(set = 0, binding = 4, std430) writeonly buffer OutNormV {
+  uvec4 values[];
+} out_norm;
+layout(set = 0, binding = 5, std430) readonly buffer WeightScalar {
+  uint values[];
+} weight_scalar;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+} params;
+
+shared float s_partial[8];
+
+float bf16_lo(uint w) {
+  return uintBitsToFloat(w << 16u);
+}
+
+float bf16_hi(uint w) {
+  return uintBitsToFloat(w & 0xffff0000u);
+}
+
+uint bf16_bits(float v) {
+  uint bits = floatBitsToUint(v);
+  uint rne = (bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u;
+  return isnan(v) ? ((bits >> 16u) | 0x40u) : rne;
+}
+
+uint pack_bf16_pair(float lo, float hi) {
+  return bf16_bits(lo) | (bf16_bits(hi) << 16u);
+}
+
+uvec4 add_bf16_uvec4(uvec4 a, uvec4 b) {
+  return uvec4(
+      pack_bf16_pair(bf16_lo(a.x) + bf16_lo(b.x), bf16_hi(a.x) + bf16_hi(b.x)),
+      pack_bf16_pair(bf16_lo(a.y) + bf16_lo(b.y), bf16_hi(a.y) + bf16_hi(b.y)),
+      pack_bf16_pair(bf16_lo(a.z) + bf16_lo(b.z), bf16_hi(a.z) + bf16_hi(b.z)),
+      pack_bf16_pair(bf16_lo(a.w) + bf16_lo(b.w), bf16_hi(a.w) + bf16_hi(b.w)));
+}
+
+float sq_uvec4(uvec4 v) {
+  float a0 = bf16_lo(v.x);
+  float a1 = bf16_hi(v.x);
+  float a2 = bf16_lo(v.y);
+  float a3 = bf16_hi(v.y);
+  float a4 = bf16_lo(v.z);
+  float a5 = bf16_hi(v.z);
+  float a6 = bf16_lo(v.w);
+  float a7 = bf16_hi(v.w);
+  return ((a0 * a0 + a1 * a1) + (a2 * a2 + a3 * a3)) +
+      ((a4 * a4 + a5 * a5) + (a6 * a6 + a7 * a7));
+}
+
+uvec4 scale_pack_uvec4(uvec4 x, uvec4 w, float inv_rms) {
+  return uvec4(
+      pack_bf16_pair(
+          bf16_lo(x.x) * (bf16_lo(w.x) * inv_rms),
+          bf16_hi(x.x) * (bf16_hi(w.x) * inv_rms)),
+      pack_bf16_pair(
+          bf16_lo(x.y) * (bf16_lo(w.y) * inv_rms),
+          bf16_hi(x.y) * (bf16_hi(w.y) * inv_rms)),
+      pack_bf16_pair(
+          bf16_lo(x.z) * (bf16_lo(w.z) * inv_rms),
+          bf16_hi(x.z) * (bf16_hi(w.z) * inv_rms)),
+      pack_bf16_pair(
+          bf16_lo(x.w) * (bf16_lo(w.w) * inv_rms),
+          bf16_hi(x.w) * (bf16_hi(w.w) * inv_rms)));
+}
+
+uvec4 scale_pack_scalar_uvec4(uvec4 x, float s) {
+  return uvec4(
+      pack_bf16_pair(bf16_lo(x.x) * s, bf16_hi(x.x) * s),
+      pack_bf16_pair(bf16_lo(x.y) * s, bf16_hi(x.y) * s),
+      pack_bf16_pair(bf16_lo(x.z) * s, bf16_hi(x.z) * s),
+      pack_bf16_pair(bf16_lo(x.w) * s, bf16_hi(x.w) * s));
+}
+
+void write_slot(
+    uint norm_base,
+    uint w_vec_base,
+    uint idx,
+    uvec4 xv,
+    bool scalar_w,
+    float inv_rms,
+    float s_scale) {
+  out_norm.values[norm_base + idx] = scalar_w
+      ? scale_pack_scalar_uvec4(xv, s_scale)
+      : scale_pack_uvec4(xv, weight_vec.values[w_vec_base + idx], inv_rms);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint row_length = params.reduce_size;
+  uint vecs = row_length >> 3u;
+  uint rows = params.output_size;
+  bool scalar_w = params.lhs_size == 1u;
+  float w_scalar = 1.0;
+  if (scalar_w) {
+    uint w_word = weight_scalar.values[params.rhs_offset >> 1u];
+    w_scalar = ((params.rhs_offset & 1u) == 0u) ? bf16_lo(w_word)
+                                                : bf16_hi(w_word);
+  }
+  uint w_vec_base = params.rhs_offset >> 3u;
+  uint a_off = params.lhs_offset >> 3u;
+  uint b_off = params.aux_offset >> 3u;
+  uint sum_off = params.matrix_m >> 3u;
+  uint norm_off = params.output_offset >> 3u;
+
+  for (uint row = gl_WorkGroupID.x; row < rows; row += gl_NumWorkGroups.x) {
+    uint row_v = row * vecs;
+    uint a_base = a_off + row_v;
+    uint b_base = b_off + row_v;
+    uint sum_base = sum_off + row_v;
+    uint norm_base = norm_off + row_v;
+
+    uvec4 c0 = uvec4(0u);
+    uvec4 c1 = uvec4(0u);
+    uvec4 c2 = uvec4(0u);
+    uvec4 c3 = uvec4(0u);
+    float sum_sq = 0.0;
+
+    if (vecs <= 1024u) {
+      if (tid < vecs) {
+        c0 = add_bf16_uvec4(in_a.values[a_base + tid], in_b.values[b_base + tid]);
+        out_sum.values[sum_base + tid] = c0;
+        sum_sq += sq_uvec4(c0);
+      }
+      if (tid + 256u < vecs) {
+        c1 = add_bf16_uvec4(
+            in_a.values[a_base + tid + 256u], in_b.values[b_base + tid + 256u]);
+        out_sum.values[sum_base + tid + 256u] = c1;
+        sum_sq += sq_uvec4(c1);
+      }
+      if (tid + 512u < vecs) {
+        c2 = add_bf16_uvec4(
+            in_a.values[a_base + tid + 512u], in_b.values[b_base + tid + 512u]);
+        out_sum.values[sum_base + tid + 512u] = c2;
+        sum_sq += sq_uvec4(c2);
+      }
+      if (tid + 768u < vecs) {
+        c3 = add_bf16_uvec4(
+            in_a.values[a_base + tid + 768u], in_b.values[b_base + tid + 768u]);
+        out_sum.values[sum_base + tid + 768u] = c3;
+        sum_sq += sq_uvec4(c3);
+      }
+    } else {
+      for (uint idx = tid; idx < vecs; idx += 256u) {
+        uvec4 s = add_bf16_uvec4(
+            in_a.values[a_base + idx], in_b.values[b_base + idx]);
+        out_sum.values[sum_base + idx] = s;
+        sum_sq += sq_uvec4(s);
+      }
+    }
+
+    float sg_sum = subgroupAdd(sum_sq);
+    if (lane == 0u) {
+      s_partial[sg] = sg_sum;
+    }
+    barrier();
+
+    float total = 0.0;
+    if (sg == 0u) {
+      float v = lane < 8u ? s_partial[lane] : 0.0;
+      total = subgroupAdd(v);
+      if (lane == 0u) {
+        s_partial[0] = inversesqrt(total / float(row_length) + params.alpha);
+      }
+    }
+    barrier();
+
+    float inv_rms = s_partial[0];
+    float s_scale = w_scalar * inv_rms;
+
+    if (vecs <= 1024u) {
+      if (tid < vecs) {
+        write_slot(norm_base, w_vec_base, tid, c0, scalar_w, inv_rms, s_scale);
+      }
+      if (tid + 256u < vecs) {
+        write_slot(
+            norm_base, w_vec_base, tid + 256u, c1, scalar_w, inv_rms, s_scale);
+      }
+      if (tid + 512u < vecs) {
+        write_slot(
+            norm_base, w_vec_base, tid + 512u, c2, scalar_w, inv_rms, s_scale);
+      }
+      if (tid + 768u < vecs) {
+        write_slot(
+            norm_base, w_vec_base, tid + 768u, c3, scalar_w, inv_rms, s_scale);
+      }
+    } else {
+      for (uint idx = tid; idx < vecs; idx += 256u) {
+        write_slot(
+            norm_base,
+            w_vec_base,
+            idx,
+            out_sum.values[sum_base + idx],
+            scalar_w,
+            inv_rms,
+            s_scale);
+      }
+    }
+
+    if (row + gl_NumWorkGroups.x < rows) {
+      barrier();
+    }
+  }
+}
