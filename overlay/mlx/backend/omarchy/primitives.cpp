@@ -21505,6 +21505,58 @@ void GatedDeltaUpdate::eval_gpu(
           1);
       return;
     }
+    // Two-dispatch split of the batch kernel (default ON; kill switch
+    // MLX_OMARCHY_GDN_SPLIT=0): pass A computes each chunk's
+    // state-independent tiles (K.K^T, Q.K^T, N, (I+N)^-1, QKt_tri,
+    // diag(beta)V) in parallel into scratch; pass B runs the serial
+    // recurrence consuming them. Identical per-element arithmetic and
+    // order to the single-dispatch batch kernel - bit-identical outputs.
+    const bool gdn_split_env =
+        omarchy::env_str("MLX_OMARCHY_GDN_SPLIT") == nullptr ||
+        omarchy::env_flag("MLX_OMARCHY_GDN_SPLIT");
+    constexpr uint32_t kGdnSplitPrepStride = 1152u; // f32 per (head, chunk)
+    constexpr size_t kGdnSplitWalkSharedBytes = 29952u;
+    if (gdn_batch && gdn_split_env &&
+        kGdnSplitWalkSharedBytes <= gdn_caps.max_compute_shared_memory_size) {
+      const uint32_t split_chunks =
+          (static_cast<uint32_t>(T) + 7u) / 8u;
+      // rhs_gap rides the push-constant `chunks` field of the split
+      // shaders (layout tail matches gated_delta_prefill*.comp).
+      params.rhs_gap = split_chunks;
+      array prep_scratch(
+          Shape{static_cast<int>(
+              static_cast<size_t>(Hv) * split_chunks * kGdnSplitPrepStride)},
+          float32,
+          nullptr,
+          {});
+      array::Flags prep_flags;
+      prep_flags.contiguous = true;
+      prep_flags.row_contiguous = true;
+      prep_scratch.set_data(
+          allocate_omarchy(prep_scratch.nbytes()),
+          prep_scratch.size(),
+          Strides{1},
+          prep_flags,
+          0);
+      encoder.add_temporary(prep_scratch);
+      auto split_bindings = bindings;
+      split_bindings[10] = binding(prep_scratch);
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::GatedDeltaPrefillCoopmatSplitPrepBF16,
+          split_bindings,
+          params,
+          static_cast<uint32_t>(Hv),
+          split_chunks,
+          1);
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::GatedDeltaPrefillCoopmatSplitWalkBF16,
+          split_bindings,
+          params,
+          static_cast<uint32_t>(Hv),
+          Dv / 32,
+          1);
+      return;
+    }
     encoder.dispatch_compute(
         gdn_batch ? omarchy::ComputeKernel::GatedDeltaPrefillCoopmatBatchBF16
                   : omarchy::ComputeKernel::GatedDeltaPrefillCoopmatBF16,
