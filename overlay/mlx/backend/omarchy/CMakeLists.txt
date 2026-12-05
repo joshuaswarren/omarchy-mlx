@@ -325,6 +325,8 @@ omarchy_shader(argsort_merge_bf16 shaders/sort_merge.comp -DUSE_BF16=1 -DARGSORT
 omarchy_shader(argsort_merge_c64 shaders/sort_merge.comp -DUSE_C64=1 -DARGSORT=1)
 omarchy_shader(argsort_merge_i32 shaders/sort_merge.comp -DUSE_I32=1 -DARGSORT=1)
 omarchy_shader(argsort_merge_u32 shaders/sort_merge.comp -DUSE_U32=1 -DARGSORT=1)
+omarchy_shader(argsort_radix_i32 shaders/argsort_radix.comp -DUSE_I32=1)
+omarchy_shader(argsort_radix_u32 shaders/argsort_radix.comp -DUSE_U32=1)
 omarchy_shader(elementwise_i32 shaders/int_elementwise.comp)
 omarchy_shader(elementwise_u32 shaders/int_elementwise.comp -DUSE_U32=1)
 omarchy_shader(elementwise_i8 shaders/int_elementwise.comp -DUSE_I8=1)

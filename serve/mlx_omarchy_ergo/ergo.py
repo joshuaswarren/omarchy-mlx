@@ -571,18 +571,36 @@ class ErgoModel(PipelineMixin, nn.Module):
         out = self.norm(h)
         if armed:
             # One packed [rows, taps+1, hidden] buffer: tap slots per owned layer, last slot = normed out (rank 0 only).
+            # Every slot has exactly one non-zero writer, so the all_sum is a gather: bf16 on the wire only
+            # rounds the owner's own values, and the draft head consumes taps in bf16 anyway. The dtype must
+            # be uniform across the ring — honor omarchy-cluster's negotiated wire flag, else the env opt-in.
+            tap_bf16 = getattr(mx.distributed, "_omarchy_wire_bf16", False) or os.environ.get(
+                "MLX_OMARCHY_MTP_TAP_BF16", ""
+            ) == "1"
+            dtype = mx.bfloat16 if tap_bf16 else mx.float32
             packed = mx.zeros(
-                (h.shape[-2], len(self._mtp_tap_ids) + 1, self.args.hidden_size), mx.float32
+                (h.shape[-2], len(self._mtp_tap_ids) + 1, self.args.hidden_size), dtype
             )
             for slot, t in taps:
-                packed[:, slot] = t
+                packed[:, slot] = t.astype(dtype)
             if rank == 0:
-                packed[:, -1] = out[0]
+                packed[:, -1] = out[0].astype(dtype)
             if size > 1:
                 packed = mx.distributed.all_sum(packed)
-            # Append on every rank: the all_sum above is lazy, and followers
-            # must keep a reference so the shim's sync can evaluate it in
-            # lockstep (they discard the values; rank 0 observes them).
+                # Order the tap collective strictly behind this forward's hop
+                # ops: a follower's pack depends only on the pre-send taps, so
+                # an eager submit could queue the all_sum ahead of the send on
+                # the ring comm stream — rank 0 blocked in recv while the
+                # follower blocks in all_sum deadlocks the ring. depends forces
+                # the send to resolve first, and async_eval(h) puts the hop on
+                # the stream now rather than at the next _sync.
+                packed = mx.depends(packed, h)
+                mx.async_eval(h)
+            # Submit the pack now: it rides the stream right after this forward's hops instead of waiting
+            # for the next round's _sync, so the collective overlaps the leader's sample/broadcast work.
+            # Every rank appends — the shim's sync still evaluates it in lockstep (followers discard the
+            # values; rank 0 observes them).
+            mx.async_eval(packed)
             capture.append(packed)
         return out
 
