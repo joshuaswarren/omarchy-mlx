@@ -177,6 +177,7 @@ TEST_CASE("the fused conv + delta step is one dispatch where the pair is two") {
   // (the hardware tickets) turns that fallback into a failure.
   if (one.dispatches == pair.dispatches && std::getenv("GDN_CONV_DELTA_REQUIRE_ENGAGED") == nullptr) {
     std::cout << "Skipping the engagement check: this device's unfused route does not use the prefetch delta kernel\n";
+    unsetenv("MLX_OMARCHY_GDN_DVSPLIT");
     return;
   }
   CHECK_MESSAGE(one.dispatches == 1, "the fused op did not collapse the pair into one dispatch");
@@ -206,6 +207,7 @@ TEST_CASE("the fused op does not read the flag: with the variable unset it fuses
   unsetenv("MLX_OMARCHY_GDN_COALESCED");
   if (one.dispatches == pair.dispatches && std::getenv("GDN_CONV_DELTA_REQUIRE_ENGAGED") == nullptr) {
     std::cout << "Skipping dispatch check: this device's unfused route is not the untiled prefetch kernel\n";
+    unsetenv("MLX_OMARCHY_GDN_DVSPLIT");
     return;
   }
   CHECK_MESSAGE(one.dispatches == 1, "with the flag unset the fused conv + delta op must still be one dispatch");
@@ -250,6 +252,7 @@ TEST_CASE("the conv + delta + gated norm step is one dispatch where the sequence
   CHECK_MESSAGE(seq.dispatches == 3, "the reference sequence is expected to be three dispatches");
   if (one.dispatches == seq.dispatches && std::getenv("GDN_CONV_DELTA_REQUIRE_ENGAGED") == nullptr) {
     std::cout << "Skipping the engagement check: this device's unfused route does not use the prefetch delta kernel\n";
+    unsetenv("MLX_OMARCHY_GDN_DVSPLIT");
     return;
   }
   CHECK_MESSAGE(one.dispatches == 1, "the fused op did not collapse the sequence into one dispatch");
@@ -297,6 +300,10 @@ TEST_CASE("the 4-way Dv-split conv + delta + norm pair returns the fused kernel'
       if (want_kernel != sg32_fast) {
         // The fast fused kernel did not engage for this device/geometry, so the split pair is
         // unreachable and the byte check above is the only contract.
+        unsetenv("MLX_OMARCHY_GDN_CONV_DELTA");
+        unsetenv("MLX_OMARCHY_GDN_COALESCED");
+        unsetenv("MLX_OMARCHY_GDN_SG32_FAST");
+        unsetenv("MLX_OMARCHY_GDN_DVSPLIT");
         return;
       }
       CHECK_MESSAGE(got.dispatches == want.dispatches + 1,
@@ -305,6 +312,7 @@ TEST_CASE("the 4-way Dv-split conv + delta + norm pair returns the fused kernel'
                     "the split path's last dispatch must be the norm-apply kernel");
     }
   }
+  unsetenv("MLX_OMARCHY_GDN_CONV_DELTA");
   unsetenv("MLX_OMARCHY_GDN_COALESCED");
   unsetenv("MLX_OMARCHY_GDN_SG32_FAST");
   unsetenv("MLX_OMARCHY_GDN_DVSPLIT");
