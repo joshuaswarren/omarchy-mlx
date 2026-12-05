@@ -2100,6 +2100,12 @@ enum class ComputeKernel : uint16_t {
   // prefill shapes (shaders/fast_add_rms_norm_bf16_vec4.comp, 256 threads,
   // single-pass register cache up to row_length == 8192).
   FastAddRmsNormBF16Vec4,
+  // Single-dispatch 4-pass 8-bit LSD stable radix ArgSort for wide uint32 /
+  // int32 rows (shaders/argsort_radix.comp): skips constant byte lanes via
+  // OR/AND diff_mask and writes output directly on the last active pass.
+  // Bit-identical to ArgSortMergeU32/I32; appended before Count.
+  ArgSortRadixU32,
+  ArgSortRadixI32,
   GegluBF16,
   Count,
 };
