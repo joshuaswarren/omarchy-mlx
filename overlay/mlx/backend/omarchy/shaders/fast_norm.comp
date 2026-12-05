@@ -127,9 +127,14 @@ void main() {
     float variance = mean_square;
 #endif
     float norm = inversesqrt(variance + eps);
+#ifndef LAYER_NORM
+    uint group_w_off =
+        (params.matrix_k > 1u) ? ((row % params.matrix_k) * row_length) : 0u;
+#endif
 
     for (uint index = thread; index < row_length; index += threads) {
       float value = LOAD_VALUE(input_data.values[start + index]);
+#ifdef LAYER_NORM
       float weight =
           (params.lhs_size == 1u)
               ? LOAD_VALUE(weight_data.values[params.rhs_offset])
@@ -139,14 +144,29 @@ void main() {
         weight = uintBitsToFloat(uint(STORE_VALUE(weight + 1.0)) << 16u);
       }
 #endif
-#ifdef LAYER_NORM
       float bias =
           (params.aux_size == 1u)
               ? LOAD_VALUE(bias_data.values[params.aux_offset])
               : LOAD_VALUE(bias_data.values[params.aux_offset + index]);
       float result = (value - mu) * norm * weight + bias;
 #else
-      float result = value * norm * weight;
+      float weight =
+          (params.lhs_size == 1u)
+              ? LOAD_VALUE(weight_data.values[params.rhs_offset])
+              : LOAD_VALUE(
+                    weight_data.values[params.rhs_offset + group_w_off + index]);
+#ifdef USE_BF16
+      if ((params.flags & 16u) != 0u) {
+        weight = uintBitsToFloat(uint(STORE_VALUE(weight + 1.0)) << 16u);
+      }
+#endif
+      float result;
+      if ((params.flags & 2u) != 0u) {
+        float rn = LOAD_VALUE(STORE_VALUE(value * norm));
+        result = rn * weight;
+      } else {
+        result = value * norm * weight;
+      }
 #endif
       output_data.values[params.output_offset + row * row_length + index] =
           STORE_VALUE(result);
