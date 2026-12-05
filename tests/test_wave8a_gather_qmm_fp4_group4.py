@@ -83,6 +83,8 @@ class Wave8AGroup4ContractTests(unittest.TestCase):
 
         prims = (OMARCHY_DIR / "primitives.cpp").read_text(encoding="utf-8")
         self.assertIn("MLX_OMARCHY_GATHER_QMM_FP4_GROUP4", prims)
+        self.assertIn("MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES", prims)
+        self.assertIn('fp_caps.device_name.find("G13C")', prims)
         self.assertIn("kGatherQmmExpertGroup4SharedBytes", prims)
         self.assertIn("index_count >= 16 && index_count <= 128", prims)
         self.assertIn("GatherQmmExpertGroup4", prims)

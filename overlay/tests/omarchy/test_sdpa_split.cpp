@@ -2480,6 +2480,206 @@ TEST_CASE("omarchy Track A Wave 5: strided MessageGate and transpose-0213 GatedM
   }
 }
 
+TEST_CASE("omarchy inkling ops: strided operands ride in_strides, no materialize") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  auto& dev = omarchy::device(0);
+  const auto& caps = dev.capabilities();
+  const bool fused_ready =
+      dev.compute().binding_limit() >= 10u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      caps.max_compute_shared_memory_size >= 4096u;
+  const char* sg32_env = std::getenv("MLX_OMARCHY_INKLING_SG32");
+  const bool sg32_on =
+      !(sg32_env != nullptr && std::strcmp(sg32_env, "0") == 0);
+  const char* convres_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+  const bool convres_split =
+      sg32_on &&
+      !(convres_env != nullptr && std::strcmp(convres_env, "0") == 0) &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      dev.compute().binding_limit() >= 8u;
+
+  auto make_arr = [&](Shape sh, Dtype dt, float scale = 0.25f) {
+    size_t n = 1;
+    for (int d : sh) n *= static_cast<size_t>(d);
+    std::vector<float> data(n);
+    for (size_t i = 0; i < n; ++i) {
+      data[i] = static_cast<float>(static_cast<int>((i * 41 + 17) % 29) - 14) * scale * 0.1f;
+    }
+    return astype(array(data.data(), sh, float32), dt, stream);
+  };
+  auto max_diff = [&](const array& a, const array& b) {
+    array af = astype(a, float32, stream);
+    array bf = astype(b, float32, stream);
+    af.eval();
+    bf.eval();
+    const float* pa = af.data<float>();
+    const float* pb = bf.data<float>();
+    double md = 0.0;
+    for (size_t i = 0; i < af.size(); ++i) {
+      md = std::max(md, static_cast<double>(std::fabs(pa[i] - pb[i])));
+    }
+    return md;
+  };
+
+  // 1. inkling_short_conv with channel-slice st/x views (the MTP verify
+  //    layout): last dim contiguous, batch and row strides padded.
+  for (int L : {1, 4}) {
+    const int B = 2, C = 512, K = 4, pad = 6;
+    const float inv_s = 1.0f / std::sqrt(static_cast<float>(K + 1));
+    array st_bank = make_arr({B, K - 1, C + pad}, bfloat16);
+    array x_bank = make_arr({B, L, C + pad}, bfloat16);
+    array w = make_arr({C, K, 1}, bfloat16, 0.5f);
+    eval({st_bank, x_bank, w});
+    array st_v = slice(st_bank, {0, 0, 0}, {B, K - 1, C}, stream);
+    array x_v = slice(x_bank, {0, 0, 0}, {B, L, C}, stream);
+    array st_c = contiguous(st_v, false, stream);
+    array x_c = contiguous(x_v, false, stream);
+    eval({st_c, x_c});
+
+    auto ref = fast::inkling_short_conv(st_c, x_c, w, inv_s, stream);
+    eval(ref);
+    const uint64_t d0 = dispatches();
+    auto got = fast::inkling_short_conv(st_v, x_v, w, inv_s, stream);
+    eval(got);
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint64_t dc = dispatches() - d0;
+    CHECK(max_diff(got[0], ref[0]) == 0.0);
+    CHECK(max_diff(got[1], ref[1]) == 0.0);
+    if (fused_ready) CHECK(dc == 1u);
+
+    // Kill switch: STRIDED=0 restores the materialize path (still exact).
+    setenv("MLX_OMARCHY_INKLING_STRIDED", "0", 1);
+    auto leg = fast::inkling_short_conv(st_v, x_v, w, inv_s, stream);
+    eval(leg);
+    unsetenv("MLX_OMARCHY_INKLING_STRIDED");
+    CHECK(max_diff(leg[0], ref[0]) == 0.0);
+    CHECK(max_diff(leg[1], ref[1]) == 0.0);
+  }
+
+  // 2. inkling_qkvr_norm with head-slice views of a packed bank. The
+  //    fused path requires ndim==4 (and shape(0)==1) when
+  //    transpose_qkv=true, so the tqkv legs use [1,N,H,D] bank views.
+  {
+    const int N = 3, Hq = 24, Hkv = 8, Dq = 128, Dr = 16;
+    array qkv_bank = make_arr({N, Hq + 2 * Hkv, Dq}, bfloat16);
+    array r_bank = make_arr({N, Hq + 4, Dr}, bfloat16);
+    array qkv4_bank = make_arr({1, N, Hq + 2 * Hkv, Dq}, bfloat16);
+    array r4_bank = make_arr({1, N, Hq + 4, Dr}, bfloat16);
+    array qs_bank = make_arr({Hq + 2, Dq + 8}, bfloat16, 0.5f);
+    array rs_bank = make_arr({Hq + 2, Dr + 8}, bfloat16, 0.5f);
+    eval({qkv_bank, r_bank, qkv4_bank, r4_bank, qs_bank, rs_bank});
+    array q_v = slice(qkv_bank, {0, 0, 0}, {N, Hq, Dq}, stream);
+    array k_v = slice(qkv_bank, {0, Hq, 0}, {N, Hq + Hkv, Dq}, stream);
+    array v_v = slice(qkv_bank, {0, Hq + Hkv, 0}, {N, Hq + 2 * Hkv, Dq}, stream);
+    array r_v = slice(r_bank, {0, 0, 0}, {N, Hq, Dr}, stream);
+    array q4_v = slice(qkv4_bank, {0, 0, 0, 0}, {1, N, Hq, Dq}, stream);
+    array k4_v = slice(qkv4_bank, {0, 0, Hq, 0}, {1, N, Hq + Hkv, Dq}, stream);
+    array v4_v = slice(qkv4_bank, {0, 0, Hq + Hkv, 0}, {1, N, Hq + 2 * Hkv, Dq}, stream);
+    array r4_v = slice(r4_bank, {0, 0, 0, 0}, {1, N, Hq, Dr}, stream);
+    array qs_v = slice(qs_bank, {0, 0}, {Hq, Dq}, stream);
+    array rs_v = slice(rs_bank, {0, 0}, {Hq, Dr}, stream);
+    array q_c = contiguous(q_v, false, stream);
+    array k_c = contiguous(k_v, false, stream);
+    array v_c = contiguous(v_v, false, stream);
+    array r_c = contiguous(r_v, false, stream);
+    array q4_c = contiguous(q4_v, false, stream);
+    array k4_c = contiguous(k4_v, false, stream);
+    array v4_c = contiguous(v4_v, false, stream);
+    array r4_c = contiguous(r4_v, false, stream);
+    array qs_c = contiguous(qs_v, false, stream);
+    array rs_c = contiguous(rs_v, false, stream);
+    eval({q_c, k_c, v_c, r_c, q4_c, k4_c, v4_c, r4_c, qs_c, rs_c});
+
+    for (float tau : {1.0f, 1.35f}) {
+      for (bool tqkv : {false, true}) {
+        const array& qi = tqkv ? q4_v : q_v;
+        const array& ki = tqkv ? k4_v : k_v;
+        const array& vi = tqkv ? v4_v : v_v;
+        const array& ri = tqkv ? r4_v : r_v;
+        const array& qr = tqkv ? q4_c : q_c;
+        const array& kr = tqkv ? k4_c : k_c;
+        const array& vr = tqkv ? v4_c : v_c;
+        const array& rr = tqkv ? r4_c : r_c;
+        auto ref = fast::inkling_qkvr_norm(
+            qr, qs_c, kr, vr, rr, rs_c, 10.0f, 10.0f, tau, 1e-6f, tqkv, stream);
+        eval(ref);
+        const uint64_t d0 = dispatches();
+        auto got = fast::inkling_qkvr_norm(
+            qi, qs_v, ki, vi, ri, rs_v, 10.0f, 10.0f, tau, 1e-6f, tqkv, stream);
+        eval(got);
+        omarchy::get_command_encoder(stream).synchronize();
+        const uint64_t dc = dispatches() - d0;
+        for (size_t j = 0; j < 4; ++j) {
+          CHECK(max_diff(got[j], ref[j]) == 0.0);
+        }
+        if (fused_ready) CHECK(dc == 1u);
+      }
+    }
+  }
+
+  // 3. inkling_post_attn_conv_norm / inkling_post_mlp_conv_res with
+  //    strided st/x/br(res) — covers base, sg32 and channel-split routes.
+  for (int C : {512, 2304}) {
+    const int B = 1, L = 4, K = 4, pad = 8;
+    const float inv_s = 1.0f / std::sqrt(static_cast<float>(K + 1));
+    array st_bank = make_arr({B, K - 1, C + pad}, bfloat16);
+    array x_bank = make_arr({B, L, C + pad}, bfloat16);
+    array br_bank = make_arr({B, L, C + pad}, bfloat16);
+    array rs_bank = make_arr({B, L, C + pad}, float32);
+    array w = make_arr({C, K, 1}, bfloat16, 0.5f);
+    eval({st_bank, x_bank, br_bank, rs_bank, w});
+    array st_v = slice(st_bank, {0, 0, 0}, {B, K - 1, C}, stream);
+    array x_v = slice(x_bank, {0, 0, 0}, {B, L, C}, stream);
+    array br_v = slice(br_bank, {0, 0, 0}, {B, L, C}, stream);
+    array rs_v = slice(rs_bank, {0, 0, 0}, {B, L, C}, stream);
+    array st_c = contiguous(st_v, false, stream);
+    array x_c = contiguous(x_v, false, stream);
+    array br_c = contiguous(br_v, false, stream);
+    array rs_c = contiguous(rs_v, false, stream);
+    eval({st_c, x_c, br_c, rs_c});
+
+    for (bool add_res : {false, true}) {
+      auto ref = fast::inkling_post_attn_conv_norm(
+          st_c, x_c, w, br_c, inv_s, 1e-6f, add_res, stream);
+      eval(ref);
+      const uint64_t d0 = dispatches();
+      auto got = fast::inkling_post_attn_conv_norm(
+          st_v, x_v, w, br_v, inv_s, 1e-6f, add_res, stream);
+      eval(got);
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t dc = dispatches() - d0;
+      for (size_t j = 0; j < 3; ++j) {
+        CHECK(max_diff(got[j], ref[j]) == 0.0);
+      }
+      if (fused_ready) {
+        CHECK(dc == (convres_split ? 2u : 1u));
+      }
+    }
+
+    auto ref = fast::inkling_post_mlp_conv_res(
+        st_c, x_c, w, rs_c, inv_s, 1e-6f, stream);
+    eval(ref);
+    const uint64_t d0 = dispatches();
+    auto got = fast::inkling_post_mlp_conv_res(
+        st_v, x_v, w, rs_v, inv_s, 1e-6f, stream);
+    eval(got);
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint64_t dc = dispatches() - d0;
+    for (size_t j = 0; j < 3; ++j) {
+      CHECK(max_diff(got[j], ref[j]) == 0.0);
+    }
+    if (fused_ready) {
+      CHECK(dc == (convres_split ? 2u : 1u));
+    }
+  }
+}
+
 TEST_CASE("InklingMoeRouterTopK handles top_k > E without OOB access") {
   if (!compute_available()) {
     return;

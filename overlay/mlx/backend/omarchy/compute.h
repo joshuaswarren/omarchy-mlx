@@ -2084,6 +2084,11 @@ enum class ComputeKernel : uint16_t {
   // Shared-KV 256-thread (64 Q rows, 24-key tiles) causal flash prefill with
   // register-resident Q/softmax and bf16 P*V (handles aligned and ragged k_len).
   SdpaCausalFlashCoopmatBF16Steel,
+  // 16-byte (uvec4) vectorized raw-bit transport for same-dtype CopyGeneral
+  // and SliceUpdatePair when inner strides are 1 and inner extent, offsets,
+  // and outer strides are 16-byte aligned. Bit-identical; appended before Count.
+  CopyGeneralU128,
+  SliceUpdatePairU128,
   // Zero-barrier 64-thread (2x subgroup-32) paired bf16 RMSNorm + full-width
   // half-split RoPE for head_dim == 128, with exact subgroupShuffleXor
   // 128-element tree reduction (0-ULP bit-identical to FastRopeNormBF16W128).

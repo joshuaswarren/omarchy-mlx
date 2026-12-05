@@ -949,6 +949,11 @@ void CommandEncoder::dispatch_compute_pipeline(
     uint32_t group_count_z) {
     std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
 
+  const uint64_t enq_t0 =
+      MLX_OMARCHY_TIMELINE_UNLIKELY(timeline::enabled())
+          ? timeline::monotonic_ns()
+          : 0;
+
   // The stuck-submit diagnostic names this kernel (trace.h); one relaxed
   // store per dispatch, unconditional so a hang report needs no env.
   trace::counters().last_dispatched_kernel.store(
@@ -1075,6 +1080,17 @@ void CommandEncoder::dispatch_compute_pipeline(
       }
     }
   }
+  uint64_t enq_mid = 0;
+  if (MLX_OMARCHY_TIMELINE_UNLIKELY(enq_t0 != 0)) {
+    enq_mid = timeline::monotonic_ns();
+    timeline::record_span(
+        timeline::Kind::Enqueue,
+        timeline::SubKind::EnqueueHead,
+        enq_t0,
+        enq_mid,
+        encoder_id_,
+        static_cast<uint64_t>(bindings.size()));
+  }
   {
     // One allocator lock for the whole binding set (note_batch_buffers):
     // a per-binding lock + handle probe was ~10% of host encode on the
@@ -1190,6 +1206,15 @@ void CommandEncoder::dispatch_compute_pipeline(
     }
     node_count_++;
     trace::counters().vk_compute_dispatches++;
+    if (MLX_OMARCHY_TIMELINE_UNLIKELY(enq_t0 != 0)) {
+      timeline::record_span(
+          timeline::Kind::Enqueue,
+          timeline::SubKind::EnqueueTail,
+          enq_mid,
+          timeline::monotonic_ns(),
+          encoder_id_,
+          static_cast<uint64_t>(bindings.size()));
+    }
     return;
   }
 
@@ -1388,6 +1413,15 @@ void CommandEncoder::dispatch_compute_pipeline(
 
   node_count_++;
   trace::counters().vk_compute_dispatches++;
+  if (MLX_OMARCHY_TIMELINE_UNLIKELY(enq_t0 != 0)) {
+    timeline::record_span(
+        timeline::Kind::Enqueue,
+        timeline::SubKind::EnqueueTail,
+        enq_mid,
+        timeline::monotonic_ns(),
+        encoder_id_,
+        static_cast<uint64_t>(bindings.size()));
+  }
 }
 
 void CommandEncoder::emit_pending() {
