@@ -114,8 +114,8 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-io-device.patch"
 # io read batches: 32 MiB batches left every sub-32 MiB weight tensor read
-# serial (~2.3 GB/s vs ~15 GB/s over the shared pread pool); 2 MiB batches
-# parallelize the per-layer materialization reads on the eval thread.
+# serial (~2.3 GB/s vs ~9-10.5 GB/s batched on the shared pread pool);
+# 2 MiB batches parallelize the per-layer materialization reads.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-io-read-batches.patch"
 # desc_use_count: lets the fused planner refuse to fold away a node that

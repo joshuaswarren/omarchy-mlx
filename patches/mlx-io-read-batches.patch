@@ -1,7 +1,7 @@
 # Inference-weight reads issue one ParallelFileReader::read(data, n, offset)
 # per tensor on the eval thread. batch_size_ = 32 MiB meant every tensor
 # smaller than that (most layer weights, ~5-55 MiB) read serially; measured
-# ~2.3 GB/s serial vs ~15 GB/s across four pread workers on the M2 Max.
+# ~2.3 GB/s serial vs ~9-10.5 GB/s batched on the shared pool (M2 Max).
 # Lowering the batch to 2 MiB puts those reads on the shared batch pool
 # (n_cores/2 threads), cutting first-eval weight materialization stalls.
 diff --git a/mlx/io/load.h b/mlx/io/load.h
