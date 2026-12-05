@@ -358,7 +358,10 @@ inline omarchy::ComputeKernel qmm_g4_pad_ratio_kernel(
     bool n1 = false) {
   using K = omarchy::ComputeKernel;
   if (rows == 128u) {
-    if (n1) {
+    // N1 twins exist only in FullM/ShiftM builds; a ragged M with the
+    // shift path disabled has no N1 tile and keeps the staged-tail
+    // K64 build (a FullM pick there would read past the activation).
+    if (n1 && (full_m || shift_m)) {
       return shift_m
           ? K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1
           : K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1;

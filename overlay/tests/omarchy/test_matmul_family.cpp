@@ -7300,6 +7300,34 @@ TEST_CASE("G13C deep-K n-fastest RASTER_GM=1 twin default and env overrides") {
   CHECK(qmm_g4_pad_ratio_kernel(64u, true, 64u, false, true, false, true) ==
         ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullM);
 
+  // Ragged M with the shift path disabled (MLX_OMARCHY_QMM_SHIFT_FM=0)
+  // has no N1 tile: neither twin is a staged-tail build, so a FullM pick
+  // would read past the activation. The pick falls back to the GM=4
+  // staged-tail K64 kernel.
+  CHECK(qmm_g4_pad_ratio_kernel(128u, true, 64u, false, false, false, true) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64);
+  EnvGuard shift_guard("MLX_OMARCHY_QMM_SHIFT_FM");
+  setenv("MLX_OMARCHY_QMM_SHIFT_FM", "0", 1);
+  CHECK_FALSE(mlx::core::omarchy::qmm_shift_m_eligible(2047u, 128u));
+  CHECK(qmm_g4_pad_ratio_kernel(
+            128u,
+            true,
+            64u,
+            false,
+            (2047u % 128u) == 0u,
+            mlx::core::omarchy::qmm_shift_m_eligible(2047u, 128u),
+            true) == ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64);
+  setenv("MLX_OMARCHY_QMM_SHIFT_FM", "1", 1);
+  CHECK(qmm_g4_pad_ratio_kernel(
+            128u,
+            true,
+            64u,
+            false,
+            (2047u % 128u) == 0u,
+            mlx::core::omarchy::qmm_shift_m_eligible(2047u, 128u),
+            true) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1);
+
   // Env override: 1 opts any deep-K device in, 0 restores GM=4.
   setenv("MLX_OMARCHY_QMM_N1", "1", 1);
   CHECK(qmm_k64_n1_requested("Apple M3 Pro (G13G)", 9728u));
