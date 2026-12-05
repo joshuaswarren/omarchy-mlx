@@ -7421,7 +7421,11 @@ TEST_CASE("QmmPrefillCoopmatSG8 K64 N1 raster twin is bit-identical to GM=4") {
 
   const int words_per_row = k * bits / 32;
   const int groups_per_row = k / group_size;
-  array x(x_values.begin(), Shape{m, k}, float32);
+  // bf16 activation: the coopmat prefill route requires an f16/bf16
+  // output, so an f32 x falls through to QmmTileF32 on both arms and the
+  // parity claim would be untested.
+  array x = astype(
+      array(x_values.begin(), Shape{m, k}, float32), bfloat16, stream);
   array w_words(host.words.begin(), Shape{n, words_per_row}, uint32);
   array scales(scales_rt.begin(), Shape{n, groups_per_row}, bfloat16);
   array biases(biases_rt.begin(), Shape{n, groups_per_row}, bfloat16);
@@ -11341,6 +11345,45 @@ TEST_CASE("bf16 Q4 two-pass prefill rank-2 x and batched x match composition") {
     REQUIRE_MESSAGE(evaluation_error(out).empty(), evaluation_error(out));
     return readback_f32(stream, out);
   };
+  // The route's dense leg picks per the part's direct/coopmat tables, so
+  // the bit-exact contract is the same dequantize-then-matmul composition
+  // run on-device; the host f64 chain is checked against the analytic
+  // bound like the single-kernel case above instead of bit equality.
+  array deq = dequantize(
+      w_words, scales, biases, group_size, bits, "affine", std::nullopt,
+      std::nullopt, stream);
+  auto composed_ref = [&](const array& x) {
+    array composed = matmul(x, transpose(deq, {1, 0}, stream), stream);
+    composed.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    return readback_f32(stream, composed);
+  };
+  double x_max = 0.0, w_max = 1.0;
+  for (float v : x_rt) {
+    x_max = std::max(x_max, std::fabs(static_cast<double>(v)));
+  }
+  for (int i = 0; i < n; ++i) {
+    for (int g = 0; g < k / group_size; ++g) {
+      const double s = rounded.scales[i * (k / group_size) + g];
+      const double b = rounded.biases[i * (k / group_size) + g];
+      w_max = std::max({w_max, std::fabs(b), std::fabs(b + 15.0 * s)});
+    }
+  }
+  auto host_check = [&](const std::vector<float>& forced,
+                        const std::vector<float>& expected) {
+    double o_max = 1.0, diff = 0.0;
+    for (double v : expected) {
+      o_max = std::max(o_max, std::fabs(v));
+    }
+    for (size_t i = 0; i < expected.size(); ++i) {
+      diff = std::max(
+          diff, std::fabs(static_cast<double>(forced[i]) - expected[i]));
+    }
+    const double bound = k * x_max * w_max * std::ldexp(1.0, -9) +
+        (3.0 * k + 1.0) * 2.0 * o_max * std::ldexp(1.0, -23) +
+        2.0 * o_max * std::ldexp(1.0, -8);
+    CHECK(diff <= bound);
+  };
   {
     std::vector<float> row_x(x_rt.begin(), x_rt.begin() + static_cast<size_t>(m) * k);
     array x(row_x.begin(), Shape{m, k}, bfloat16);
@@ -11349,13 +11392,18 @@ TEST_CASE("bf16 Q4 two-pass prefill rank-2 x and batched x match composition") {
         host_quantized_matmul(rounded, row_x, m, n, k, group_size, bits);
     std::vector<float> forced = run_forced(x);
     REQUIRE_EQ(forced.size(), expected.size());
-    CHECK(forced == expected);
+    std::vector<float> reference = composed_ref(x);
+    REQUIRE_EQ(reference.size(), forced.size());
+    CHECK(forced == reference);
+    host_check(forced, expected);
   }
   {
     array x(x_rt.begin(), Shape{2, m, k}, bfloat16);
     eval({x, w_words, scales, biases});
     std::vector<float> forced = run_forced(x);
     REQUIRE_EQ(forced.size(), static_cast<size_t>(2) * m * n);
+    std::vector<float> reference = composed_ref(x);
+    REQUIRE_EQ(reference.size(), forced.size());
     for (int b = 0; b < 2; ++b) {
       std::vector<float> row_x(
           x_rt.begin() + static_cast<size_t>(b) * m * k,
@@ -11364,8 +11412,14 @@ TEST_CASE("bf16 Q4 two-pass prefill rank-2 x and batched x match composition") {
           host_quantized_matmul(rounded, row_x, m, n, k, group_size, bits);
       for (size_t i = 0; i < expected.size(); ++i) {
         INFO("batch " << b << " idx " << i);
-        CHECK(forced[static_cast<size_t>(b) * m * n + i] == expected[i]);
+        CHECK(
+            forced[static_cast<size_t>(b) * m * n + i] ==
+            reference[static_cast<size_t>(b) * m * n + i]);
       }
+      std::vector<float> forced_b(
+          forced.begin() + static_cast<size_t>(b) * m * n,
+          forced.begin() + static_cast<size_t>(b + 1) * m * n);
+      host_check(forced_b, expected);
     }
   }
   unsetenv("MLX_OMARCHY_QMM_BF16W");
@@ -11496,10 +11550,21 @@ TEST_CASE("bf16 Q4 two-pass encoder scratch is n by k bf16 on forced route") {
   out.eval();
   omarchy::get_command_encoder(stream).synchronize();
   REQUIRE_MESSAGE(evaluation_error(out).empty(), evaluation_error(out));
-  CHECK_EQ(
-      omarchy::trace::counters().last_dispatched_kernel.load(),
-      dense_bf16_nt_kernel());
+  const int64_t forced_kernel =
+      omarchy::trace::counters().last_dispatched_kernel.load();
   unsetenv("MLX_OMARCHY_QMM_BF16W");
+  // The forced route's dense leg is a plain bf16 [N, K]-operand product;
+  // pin it against the same product through public matmul rather than a
+  // kernel constant (the direct/coopmat tables re-pick per part).
+  array deq = dequantize(
+      w_words, scales, biases, group_size, bits, "affine", std::nullopt,
+      std::nullopt, stream);
+  array nt_ref = matmul(x, transpose(deq, {1, 0}, stream), stream);
+  nt_ref.eval();
+  omarchy::get_command_encoder(stream).synchronize();
+  CHECK_EQ(
+      forced_kernel,
+      omarchy::trace::counters().last_dispatched_kernel.load());
 }
 
 TEST_CASE("small-row qmm matches per-row single-row dispatch bit for bit") {
@@ -11559,7 +11624,34 @@ TEST_CASE("small-row qmm matches per-row single-row dispatch bit for bit") {
               row.data(),
               static_cast<size_t>(n) * sizeof(float));
         }
+        // Default dispatch: the short-pass batch-shared GEMV
+        // (MLX_OMARCHY_QMV_SMALL_T, default cap 8 on every part) claims
+        // batch-1 [T, K] calls ahead of the Rows8 route; its per-row
+        // output is bit-identical by construction.
+        array out_def = quantized_matmul(
+            x, parts[0], scales, biases, true, 64, 4, "affine", stream);
+        REQUIRE(evaluation_error(out_def).empty());
+        const int64_t kernel_def =
+            omarchy::trace::counters().last_dispatched_kernel.load();
+        CHECK(
+            kernel_def !=
+            static_cast<int64_t>(
+                omarchy::ComputeKernel::QmmVecQ4WordSubgroupRows8BF16));
+        std::vector<float> got_def =
+            readback_f32(stream, astype(out_def, float32, stream));
+        REQUIRE(got_def.size() == want.size());
+        for (size_t i = 0; i < got_def.size(); ++i) {
+          INFO(
+              "m " << m << " k " << k << " n " << n << " output " << i
+                   << " want " << want[i] << " got " << got_def[i]);
+          CHECK(got_def[i] == want[i]);
+        }
         // Candidate: one [m, K] dispatch through the small-row route.
+        // QMV_SMALL_T=0 keeps the newer short-pass route out so Rows8 is
+        // what actually dispatches; QMM_MMA_ROWS is unset for the same
+        // reason.
+        setenv("MLX_OMARCHY_QMV_SMALL_T", "0", 1);
+        unsetenv("MLX_OMARCHY_QMM_MMA_ROWS");
         setenv("MLX_OMARCHY_QMM_ROWS", "1", 1);
         array out = quantized_matmul(
             x, parts[0], scales, biases, true, 64, 4, "affine", stream);
@@ -11588,6 +11680,7 @@ TEST_CASE("small-row qmm matches per-row single-row dispatch bit for bit") {
         const int64_t kernel_off =
             omarchy::trace::counters().last_dispatched_kernel.load();
         unsetenv("MLX_OMARCHY_QMM_ROWS");
+        unsetenv("MLX_OMARCHY_QMV_SMALL_T");
         CHECK(
             kernel_off !=
             static_cast<int64_t>(
