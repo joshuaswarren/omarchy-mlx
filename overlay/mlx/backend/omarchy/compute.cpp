@@ -4215,6 +4215,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmExpertGroup4:
     // 128-lane workgroups (four 32-lane subgroups, four experts per WG).
     case ComputeKernel::Qwen4RouterScoresF32:
+    // Multi-WG barrier-free coalesced GDN decode (4 subgroups x 32 lanes).
+    case ComputeKernel::GatedDeltaDecodeBF16Sg32:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and
@@ -4470,7 +4472,6 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // Coalesced-state GDN decode family
     // (gated_delta_decode_*_sg32.comp): 32 subgroups in a 1024-lane
     // workgroup, subgroupAdd reductions across 32 lanes.
-    case ComputeKernel::GatedDeltaDecodeBF16Sg32:
     case ComputeKernel::GatedDeltaDecodeConvNormBF16Sg32:
     case ComputeKernel::GatedDeltaDecodeConvNormBF16Sg32Fast:
     case ComputeKernel::GatedDeltaDecodeConvNormBaBF16Sg32:
