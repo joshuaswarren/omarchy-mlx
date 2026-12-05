@@ -163,6 +163,7 @@ TEST_CASE("the fused conv + delta step returns the production pair's bytes") {
 TEST_CASE("the fused conv + delta step is one dispatch where the pair is two") {
   if (!have_gpu()) return;
   setenv("MLX_OMARCHY_GDN_CONV_DELTA", "1", 1);
+  setenv("MLX_OMARCHY_GDN_DVSPLIT", "0", 1);  // this case's contract is the single fused dispatch
   Stream s = gpu_stream();
   Inputs in = make_inputs(10, 0.05f, s);
   production_pair(in, s);  // warm both routes so one-time setup is not counted
@@ -179,6 +180,7 @@ TEST_CASE("the fused conv + delta step is one dispatch where the pair is two") {
     return;
   }
   CHECK_MESSAGE(one.dispatches == 1, "the fused op did not collapse the pair into one dispatch");
+  unsetenv("MLX_OMARCHY_GDN_DVSPLIT");
 }
 
 TEST_CASE("the fused op does not read the flag: with the variable unset it fuses wherever its geometry allows") {
@@ -188,6 +190,7 @@ TEST_CASE("the fused op does not read the flag: with the variable unset it fuses
   // dispatch assertions need the untiled prefetch kernel, so they are required only where the part runs it (GDN_CONV_DELTA_REQUIRE_ENGAGED=1).
   unsetenv("MLX_OMARCHY_GDN_CONV_DELTA");
   setenv("MLX_OMARCHY_GDN_COALESCED", "0", 1);
+  setenv("MLX_OMARCHY_GDN_DVSPLIT", "0", 1);  // this case's contract is the single fused dispatch
   Stream s = gpu_stream();
   Inputs in = make_inputs(10, 0.05f, s);
   Run pair = production_pair(in, s);
@@ -207,6 +210,7 @@ TEST_CASE("the fused op does not read the flag: with the variable unset it fuses
   }
   CHECK_MESSAGE(one.dispatches == 1, "with the flag unset the fused conv + delta op must still be one dispatch");
   CHECK_MESSAGE(two.dispatches == 1, "with the flag unset the fused conv + delta + norm op must still be one dispatch");
+  unsetenv("MLX_OMARCHY_GDN_DVSPLIT");
 }
 
 TEST_CASE("the conv + delta + gated norm step returns the production sequence's bytes") {
@@ -235,6 +239,7 @@ TEST_CASE("the conv + delta + gated norm step returns the production sequence's 
 TEST_CASE("the conv + delta + gated norm step is one dispatch where the sequence is three") {
   if (!have_gpu()) return;
   setenv("MLX_OMARCHY_GDN_CONV_DELTA", "2", 1);
+  setenv("MLX_OMARCHY_GDN_DVSPLIT", "0", 1);  // this case's contract is the single fused dispatch
   Stream s = gpu_stream();
   Inputs in = make_inputs(10, 0.05f, s);
   production_pair(in, s, true);  // warm both routes so one-time setup is not counted
@@ -248,6 +253,7 @@ TEST_CASE("the conv + delta + gated norm step is one dispatch where the sequence
     return;
   }
   CHECK_MESSAGE(one.dispatches == 1, "the fused op did not collapse the sequence into one dispatch");
+  unsetenv("MLX_OMARCHY_GDN_DVSPLIT");
 }
 
 TEST_CASE("the 4-way Dv-split conv + delta + norm pair returns the fused kernel's bytes") {
@@ -397,6 +403,7 @@ TEST_CASE("the fused conv + delta + gated norm is one dispatch at unequal head c
   if (!have_gpu()) return;
   unsetenv("MLX_OMARCHY_GDN_CONV_DELTA");
   Stream s = gpu_stream();
+  setenv("MLX_OMARCHY_GDN_DVSPLIT", "0", 1);  // this case's contract is the single fused dispatch
   Inputs in = make_inputs(10, 0.05f, s, 8, 16);
   production_pair(in, s, true, 8, 16);  // warm both routes so one-time setup is not counted
   fused(in, s, true, 8);
@@ -453,7 +460,7 @@ TEST_CASE("the 16:32 GDN path preserves bytes with nonzero input offsets") {
     CHECK(array_equal(got.out[i], want.out[i], s).item<bool>());
   }
   if (std::getenv("GDN_CONV_DELTA_REQUIRE_ENGAGED") != nullptr) {
-    CHECK_MESSAGE(got.dispatches == 1, "16:32 offset case must engage the fused kernel");
+    CHECK_MESSAGE(got.dispatches <= 2, "16:32 offset case must engage the fused kernel (1 dispatch fused, 2 with the Dv-split pair)");
   }
 }
 

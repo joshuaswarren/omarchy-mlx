@@ -24,6 +24,11 @@ is unset or nonzero on parts where `gdn_conv_dvsplit_default` is true (G13C, G13
 - Wheel: `mlx_omarchy-0.32.4.dev202612051500+8791288e2-cp314-cp314-linux_aarch64.whl`
   (built from the PR branch head plus working-tree changes on top of merge
   commit `8791288e2`; shaders compiled with `glslc --target-env=vulkan1.3`).
+- Binary provenance (`scripts/mlx_provenance.py` against the loaded
+  `libmlx.so`): `sha256 f36f10b15c1cec2f1c39c6ae157c3f3b48d91fbdab0334a703b41dea3b7ed75f`
+  matches the installed wheel's RECORD entry; `dist_version ==
+  0.32.4.dev202612051500+8791288e2 == mx.__version__`, `version_match: true`.
+  All measurements below are from this exact binary.
 - Model: `mlx-community/Qwen3.5-2B-4bit` (HF snapshot, 4-bit group-64 affine),
   decode through the omarchy mlx-lm gdn-conv-delta serve patch
   (`patch-mlx-lm-qwen35-gdn-conv-delta.py`).
