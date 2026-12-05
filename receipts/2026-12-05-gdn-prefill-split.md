@@ -61,9 +61,9 @@ runs through the split pair (it is the default route).
 
 Exact commands:
 
-    source ~/venvs/w7t-bench/bin/activate && python3 ~/scratch/w7t-split-verify.py
-    ./tests/omarchy/omarchy_gdn_maskless_correctness_tests   # in the lane build dir
-    python3 ~/scratch/prefill_ab.py   # matched ABBA model prefill
+    python3 verify/split_verify.py      # bit-identity sweep + op timing
+    ./tests/omarchy/omarchy_gdn_maskless_correctness_tests   # doctest build dir
+    python3 bench/prefill_ab.py       # matched ABBA model prefill
 
 Backend dispatch trace (`omarchy::trace::counters().last_dispatched_kernel`,
 asserted per shape in the doctest and printed to its stdout):
