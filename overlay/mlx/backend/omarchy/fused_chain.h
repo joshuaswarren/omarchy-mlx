@@ -476,7 +476,27 @@ struct SdpaOutgatePlan {
   array tail;
   array gate_src;
 };
+
+// MessageGate channel batch (q/k/v gates): three sibling
+// InklingMessageGatePreDown -> InklingMessageGatePost pairs that share
+// one hidden_states row collapse into one PreDownX3 + one PostX3
+// dispatch fired at the first pair's pre eval; the other five nodes
+// skip. Saves four dispatches per gate triple, bit-identical to the
+// solo kernels.
+struct InklingMgBatchPlan {
+  std::array<array, 3> pre;
+  std::array<array, 3> post;
+  // Snapshots captured at claim/instantiate: non-trigger members are
+  // skip-marked and detached before the last member evals, so dispatch
+  // and failure replay bind these copies, not member->inputs().
+  std::array<std::vector<array>, 3> pre_in;
+  std::array<std::vector<array>, 3> post_in;
+  std::array<std::shared_ptr<Primitive>, 3> pre_prim;
+  std::array<std::shared_ptr<Primitive>, 3> post_prim;
+  float eps{0.f};
+};
 bool sdpa_outgate_enabled(const CapabilityReport& caps);
+bool inkling_mg_batch_enabled(const CapabilityReport& caps);
 const SdpaOutgatePlan* find_sdpa_outgate(const array& out);
 void commit_sdpa_outgate(const array& out);
 bool sdpa_transpose_enabled(const CapabilityReport& caps);

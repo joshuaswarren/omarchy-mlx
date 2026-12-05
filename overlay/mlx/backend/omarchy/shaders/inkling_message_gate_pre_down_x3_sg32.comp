@@ -1,0 +1,263 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Three-channel decode Inkling-2 MessageGate pre-norm + down_proj: the
+// q/k/v message gates of one layer share hidden_states and run as one
+// dispatch (grid = (R, 3, 1), workgroup.y = channel). Bit-identical to
+// three InklingMessageGatePreDownVec4Sg32BF16 dispatches (BATCH_MODE=0,
+// ROWS_PER_WG=1): same vec4/uvec2 lane layout, two-stage subgroup
+// reductions, bf16 rounding.
+//
+// Bindings: 0 h (vec4 f32), 1..3 msg0..2 (vec4 f32), 4..6 w0..2
+//           (uvec2 = 4 bf16), 7..9 out0..2 (uint16 bf16).
+// Params:   shape[0..2] = per-channel h element offsets;
+//           per-channel msg element offsets; in_strides[0..2] =
+//           per-channel down_w element offsets; matrix_m = R,
+//           matrix_n = D, alpha = eps. Output offsets must be 0.
+//
+// Preconditions (enforced by host dispatch): count == 3, D % 4 == 0,
+// D <= 3072, (lhs_offset | shape[c] | in_strides[c]) % 4 == 0,
+// subgroup 32 + ARITHMETIC, workgroup 256, shared >= 96 B.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer H0Buf {
+  vec4 values[];
+} h0_data;
+
+layout(set = 0, binding = 1, std430) readonly buffer H1Buf {
+  vec4 values[];
+} h1_data;
+layout(set = 0, binding = 2, std430) readonly buffer H2Buf {
+  vec4 values[];
+} h2_data;
+layout(set = 0, binding = 3, std430) readonly buffer Msg0Buf {
+  vec4 values[];
+} msg0_data;
+layout(set = 0, binding = 4, std430) readonly buffer Msg1Buf {
+  vec4 values[];
+} msg1_data;
+layout(set = 0, binding = 5, std430) readonly buffer Msg2Buf {
+  vec4 values[];
+} msg2_data;
+
+layout(set = 0, binding = 6, std430) readonly buffer DownW0Buf {
+  uvec2 values[];
+} w0_data;
+layout(set = 0, binding = 7, std430) readonly buffer DownW1Buf {
+  uvec2 values[];
+} w1_data;
+layout(set = 0, binding = 8, std430) readonly buffer DownW2Buf {
+  uvec2 values[];
+} w2_data;
+
+layout(set = 0, binding = 9, std430) writeonly buffer Out0Buf {
+  uint16_t values[];
+} out0_data;
+layout(set = 0, binding = 10, std430) writeonly buffer Out1Buf {
+  uint16_t values[];
+} out1_data;
+layout(set = 0, binding = 11, std430) writeonly buffer Out2Buf {
+  uint16_t values[];
+} out2_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // channel count (3)
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // unused
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;     // R
+  uint matrix_n;     // D (divisible by 4)
+  uint matrix_k;
+  uint flags;
+  float alpha;       // eps
+  float beta;
+  uint dims;
+  uint shape[4];     // per-channel h element offsets (divisible by 4)
+  uint in_strides[4];// per-channel down_w element offsets
+  uint out_strides[4];// per-channel msg element offsets (divisible by 4)
+} params;
+
+shared float s_red[2][8];
+shared float s_out[8];
+
+vec4 unpack_bf16_vec4(uvec2 p) {
+  return vec4(
+      uintBitsToFloat((p.x & 0xffffu) << 16u),
+      uintBitsToFloat(p.x & 0xffff0000u),
+      uintBitsToFloat((p.y & 0xffffu) << 16u),
+      uintBitsToFloat(p.y & 0xffff0000u));
+}
+
+float bf16_round_f32(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return uintBitsToFloat((bits & 0xffff0000u) | 0x00400000u);
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uintBitsToFloat((bits + rb) & 0xffff0000u);
+}
+
+vec4 bf16_round_vec4(vec4 v) {
+  return vec4(
+      bf16_round_f32(v.x),
+      bf16_round_f32(v.y),
+      bf16_round_f32(v.z),
+      bf16_round_f32(v.w));
+}
+
+uint16_t bf16_store(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return uint16_t((bits >> 16u) | 0x0040u);
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rb) >> 16u);
+}
+
+float sum8_row(float a0, float a1, float a2, float a3,
+               float a4, float a5, float a6, float a7) {
+  return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+}
+
+vec4 load_msg(uint c, uint idx) {
+  if (c == 0u) {
+    return msg0_data.values[idx];
+  }
+  if (c == 1u) {
+    return msg1_data.values[idx];
+  }
+  return msg2_data.values[idx];
+}
+
+vec4 load_h(uint c, uint idx) {
+  if (c == 0u) {
+    return h0_data.values[idx];
+  }
+  if (c == 1u) {
+    return h1_data.values[idx];
+  }
+  return h2_data.values[idx];
+}
+
+uvec2 load_w(uint c, uint idx) {
+  if (c == 0u) {
+    return w0_data.values[idx];
+  }
+  if (c == 1u) {
+    return w1_data.values[idx];
+  }
+  return w2_data.values[idx];
+}
+
+void store_out(uint c, uint idx, uint16_t v) {
+  if (c == 0u) {
+    out0_data.values[idx] = v;
+  } else if (c == 1u) {
+    out1_data.values[idx] = v;
+  } else {
+    out2_data.values[idx] = v;
+  }
+}
+
+void main() {
+  uint r = gl_WorkGroupID.x;
+  uint c = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = tid >> 5u;
+  uint lane = tid & 31u;
+  uint R = params.matrix_m;
+  uint D = params.matrix_n;
+  if (r >= R || c >= 3u || D == 0u || D > 3072u) {
+    return;
+  }
+
+  uint D4 = D >> 2u;
+  float fD = float(D);
+  uint h4_base = params.shape[c] >> 2u;
+  uint m4_base = params.out_strides[c] >> 2u;
+  uint wh4_base = (params.in_strides[c] >> 2u) + r * (2u * D4);
+  uint wm4_base = wh4_base + D4;
+
+  uint i0 = tid;
+  uint i1 = tid + 256u;
+  uint i2 = tid + 512u;
+  bool a0 = i0 < D4;
+  bool a1 = i1 < D4;
+  bool a2 = i2 < D4;
+
+  vec4 hv0 = a0 ? load_h(c, h4_base + i0) : vec4(0.0);
+  vec4 mv0 = a0 ? load_msg(c, m4_base + i0) : vec4(0.0);
+  vec4 hv1 = a1 ? load_h(c, h4_base + i1) : vec4(0.0);
+  vec4 mv1 = a1 ? load_msg(c, m4_base + i1) : vec4(0.0);
+  vec4 hv2 = a2 ? load_h(c, h4_base + i2) : vec4(0.0);
+  vec4 mv2 = a2 ? load_msg(c, m4_base + i2) : vec4(0.0);
+
+  float sq_h = dot(hv0, hv0) + dot(hv1, hv1) + dot(hv2, hv2);
+  float sq_m = dot(mv0, mv0) + dot(mv1, mv1) + dot(mv2, mv2);
+  float sg_h = subgroupAdd(sq_h);
+  float sg_m = subgroupAdd(sq_m);
+  if (lane == 0u) {
+    s_red[0][sg] = sg_h;
+    s_red[1][sg] = sg_m;
+  }
+  barrier();
+
+  float tot_h = sum8_row(
+      s_red[0][0], s_red[0][1], s_red[0][2], s_red[0][3],
+      s_red[0][4], s_red[0][5], s_red[0][6], s_red[0][7]);
+  float tot_m = sum8_row(
+      s_red[1][0], s_red[1][1], s_red[1][2], s_red[1][3],
+      s_red[1][4], s_red[1][5], s_red[1][6], s_red[1][7]);
+  float inv_h = inversesqrt(tot_h / fD + params.alpha);
+  float inv_m = inversesqrt(tot_m / fD + params.alpha);
+
+  float acc = 0.0;
+  if (a0) {
+    vec4 rh = bf16_round_vec4(hv0 * inv_h);
+    vec4 rm = bf16_round_vec4(mv0 * inv_m);
+    vec4 wh = unpack_bf16_vec4(load_w(c, wh4_base + i0));
+    vec4 wm = unpack_bf16_vec4(load_w(c, wm4_base + i0));
+    acc += dot(rh, wh) + dot(rm, wm);
+  }
+  if (a1) {
+    vec4 rh = bf16_round_vec4(hv1 * inv_h);
+    vec4 rm = bf16_round_vec4(mv1 * inv_m);
+    vec4 wh = unpack_bf16_vec4(load_w(c, wh4_base + i1));
+    vec4 wm = unpack_bf16_vec4(load_w(c, wm4_base + i1));
+    acc += dot(rh, wh) + dot(rm, wm);
+  }
+  if (a2) {
+    vec4 rh = bf16_round_vec4(hv2 * inv_h);
+    vec4 rm = bf16_round_vec4(mv2 * inv_m);
+    vec4 wh = unpack_bf16_vec4(load_w(c, wh4_base + i2));
+    vec4 wm = unpack_bf16_vec4(load_w(c, wm4_base + i2));
+    acc += dot(rh, wh) + dot(rm, wm);
+  }
+
+  float sg_a = subgroupAdd(acc);
+  if (lane == 0u) {
+    s_out[sg] = sg_a;
+  }
+  barrier();
+
+  if (tid == 0u) {
+    float tot = sum8_row(
+        s_out[0], s_out[1], s_out[2], s_out[3],
+        s_out[4], s_out[5], s_out[6], s_out[7]);
+    store_out(c, r, bf16_store(tot));
+  }
+}

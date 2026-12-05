@@ -1,0 +1,202 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Three-channel decode Inkling-2 MessageGate post: the q/k/v message
+// gates of one layer share hidden_states and run as one dispatch
+// (grid = (ceil(D / 8), 3, 1), workgroup.y = channel). Bit-identical to
+// three InklingMessageGatePostR64Vec2Sg32F32 dispatches (BATCH_MODE=0):
+// each 32-lane subgroup handles one output row d; lane loads one vec2
+// of wf and wm and one uint32 (2 bf16) of states, zero shared memory,
+// zero barriers, hardware subgroupAdd.
+//
+// Bindings: 0..2 states0..2 (uint32-packed bf16), 3..5 wf0..2 (vec2
+//           f32), 6..8 wm0..2 (vec2 f32), 9..11 h0..2 (f32), 12..14
+//           msg0..2 (f32), 15..17 out0..2 (f32).
+// Params:   shape[0..2] = per-channel h element offsets;
+//           in_strides[0..2] = per-channel msg element offsets;
+//           matrix_m = D, matrix_k = R == 64. Per-channel
+//           states/wf/wm/out element offsets must be 0.
+//
+// Preconditions (enforced by host dispatch): count == 3, R == 64,
+// N == 1 per channel, subgroup 32 + ARITHMETIC, workgroup 256.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer St0Buf {
+  uint values[];
+} st0_data;
+layout(set = 0, binding = 1, std430) readonly buffer St1Buf {
+  uint values[];
+} st1_data;
+layout(set = 0, binding = 2, std430) readonly buffer St2Buf {
+  uint values[];
+} st2_data;
+
+layout(set = 0, binding = 3, std430) readonly buffer WF0Buf {
+  vec2 values[];
+} wf0_data;
+layout(set = 0, binding = 4, std430) readonly buffer WF1Buf {
+  vec2 values[];
+} wf1_data;
+layout(set = 0, binding = 5, std430) readonly buffer WF2Buf {
+  vec2 values[];
+} wf2_data;
+
+layout(set = 0, binding = 6, std430) readonly buffer WM0Buf {
+  vec2 values[];
+} wm0_data;
+layout(set = 0, binding = 7, std430) readonly buffer WM1Buf {
+  vec2 values[];
+} wm1_data;
+layout(set = 0, binding = 8, std430) readonly buffer WM2Buf {
+  vec2 values[];
+} wm2_data;
+
+layout(set = 0, binding = 9, std430) readonly buffer H0Buf {
+  float values[];
+} h0_data;
+layout(set = 0, binding = 10, std430) readonly buffer H1Buf {
+  float values[];
+} h1_data;
+layout(set = 0, binding = 11, std430) readonly buffer H2Buf {
+  float values[];
+} h2_data;
+
+layout(set = 0, binding = 12, std430) readonly buffer Msg0Buf {
+  float values[];
+} msg0_data;
+layout(set = 0, binding = 13, std430) readonly buffer Msg1Buf {
+  float values[];
+} msg1_data;
+layout(set = 0, binding = 14, std430) readonly buffer Msg2Buf {
+  float values[];
+} msg2_data;
+
+layout(set = 0, binding = 15, std430) writeonly buffer Out0Buf {
+  float values[];
+} out0_data;
+layout(set = 0, binding = 16, std430) writeonly buffer Out1Buf {
+  float values[];
+} out1_data;
+layout(set = 0, binding = 17, std430) writeonly buffer Out2Buf {
+  float values[];
+} out2_data;
+
+layout(push_constant) uniform Params {
+  uint count;        // channel count (3)
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // unused
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;     // D
+  uint matrix_n;
+  uint matrix_k;     // R == 64
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];     // per-channel h element offsets
+  uint in_strides[4];// per-channel msg element offsets
+  uint out_strides[4];
+} params;
+
+vec2 unpack_bf16_vec2(uint p) {
+  return vec2(
+      uintBitsToFloat((p & 0xffffu) << 16u),
+      uintBitsToFloat(p & 0xffff0000u));
+}
+
+uint load_st(uint c, uint idx) {
+  if (c == 0u) {
+    return st0_data.values[idx];
+  }
+  if (c == 1u) {
+    return st1_data.values[idx];
+  }
+  return st2_data.values[idx];
+}
+
+vec2 load_wf(uint c, uint idx) {
+  if (c == 0u) {
+    return wf0_data.values[idx];
+  }
+  if (c == 1u) {
+    return wf1_data.values[idx];
+  }
+  return wf2_data.values[idx];
+}
+
+vec2 load_wm(uint c, uint idx) {
+  if (c == 0u) {
+    return wm0_data.values[idx];
+  }
+  if (c == 1u) {
+    return wm1_data.values[idx];
+  }
+  return wm2_data.values[idx];
+}
+
+float load_msg(uint c, uint idx) {
+  if (c == 0u) {
+    return msg0_data.values[idx];
+  }
+  if (c == 1u) {
+    return msg1_data.values[idx];
+  }
+  return msg2_data.values[idx];
+}
+
+float load_h(uint c, uint idx) {
+  if (c == 0u) {
+    return h0_data.values[idx];
+  }
+  if (c == 1u) {
+    return h1_data.values[idx];
+  }
+  return h2_data.values[idx];
+}
+
+void store_out(uint c, uint idx, float v) {
+  if (c == 0u) {
+    out0_data.values[idx] = v;
+  } else if (c == 1u) {
+    out1_data.values[idx] = v;
+  } else {
+    out2_data.values[idx] = v;
+  }
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = tid >> 5u;
+  uint lane = tid & 31u;
+  uint D = params.matrix_m;
+  uint d = gl_WorkGroupID.x * 8u + sg;
+  uint c = gl_WorkGroupID.y;
+  if (d >= D || c >= 3u) {
+    return;
+  }
+
+  vec2 wf_v = load_wf(c, d * 32u + lane);
+  vec2 wm_v = load_wm(c, d * 32u + lane);
+  vec2 sv = unpack_bf16_vec2(load_st(c, lane));
+  float df = subgroupAdd(fma(sv.x, wf_v.x, sv.y * wf_v.y));
+  float dm = subgroupAdd(fma(sv.x, wm_v.x, sv.y * wm_v.y));
+  if (lane == 0u) {
+    store_out(
+        c,
+        d,
+        (1.0 - tanh(df)) * load_h(c, params.shape[c] + d) +
+            tanh(dm) * load_msg(c, params.in_strides[c] + d));
+  }
+}
