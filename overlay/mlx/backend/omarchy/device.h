@@ -929,11 +929,13 @@ inline int gdn_conv_delta_resolved_mode(const std::string& device_name) {
 // 5/5 wins) and +11.38% at ctx=2048 stacked (144.17 -> 160.57 tok/s, 5/5 wins).
 // Measured on Apple M1 (G13G B1) Qwen3.8-2B (DEFER_TOKENS=0, bit-exact IDs
 // 4784df039da0): +3.31% solo at ctx=512 (42.13 -> 43.52 tok/s, 3/3 rounds).
-// Default on G14C, G13G, and G16G equal-head (hk == hv); MLX_OMARCHY_GDN_COALESCED=0 disables.
+// Default on G14C, G13G, G13C, and G16G equal-head (hk == hv); MLX_OMARCHY_GDN_COALESCED=0 disables.
 inline bool gdn_conv_coalesced_default(
     const std::string& device_name, int hk, int hv) {
   return (device_name.find("G14C") != std::string::npos ||
           device_name.find("G13G") != std::string::npos ||
+          (device_name.find("G13C") != std::string::npos ||
+           device_name.find("G13D") != std::string::npos) ||
           device_name.find("G16G") != std::string::npos) &&
       hk == hv;
 }
