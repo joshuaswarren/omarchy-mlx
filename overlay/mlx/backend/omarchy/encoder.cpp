@@ -1045,6 +1045,27 @@ void CommandEncoder::dispatch_compute_pipeline(
           " bytes. One binding cannot address that much memory.");
     }
   }
+  // Flush the open batch before this dispatch if appending it would push
+  // the summed work-groups over the calibrated budget
+  // (batch_work_would_exceed, encoder.h). The eval/compiled flush sees the
+  // batch only at node boundaries, so without this check a node whose
+  // dispatches total more than the remaining budget lands the whole
+  // overshoot in one submission.
+  {
+    const uint64_t groups = static_cast<uint64_t>(
+                                std::min(group_count_x, kMaxComputeGroupCountX)) *
+        std::min(group_count_y, kMaxComputeGroupCountX) *
+        std::min(group_count_z, kMaxComputeGroupCountX);
+    if (omarchy::batch_work_would_exceed(
+            batch_work_,
+            groups,
+            omarchy::batch_work_budget(
+                device_.hardware_capabilities().device_name,
+                batch_has_prefill_,
+                batch_has_moe_gather_))) {
+      commit("batch_over_budget");
+    }
+  }
   bool any_device_local = false;
   for (const auto& item : bindings) {
     auto* vb = const_cast<VulkanBuffer*>(

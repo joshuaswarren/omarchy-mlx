@@ -364,6 +364,26 @@ inline bool batch_over_budget(
     uint64_t work_budget) {
   return nodes >= node_budget || (work_budget > 0 && work >= work_budget);
 }
+// Dispatch-granularity companion to batch_over_budget: true when
+// appending a dispatch of `next_groups` work-groups would push an
+// already-open batch over `work_budget`. The node-level predicate sees
+// the batch only after a node appended all of its dispatches, so a node
+// can carry a submission past the budget by its whole dispatch total (a
+// width-K speculative-verify round was observed submitting 148817
+// work-groups against a 120000 row before the driver reported
+// VK_ERROR_DEVICE_LOST, receipts/2026-12-06-b60-batch-work). Flushing
+// before the crossing dispatch keeps a submission at or under the
+// budget unless one dispatch's grid alone exceeds it - a single kernel
+// launch cannot be split. Work-budget 0 is the uncapped opt-out, and an
+// empty batch (batch_work 0) never flushes: a lone oversized dispatch
+// must record somewhere.
+inline bool batch_work_would_exceed(
+    uint64_t batch_work,
+    uint64_t next_groups,
+    uint64_t work_budget) {
+  return work_budget > 0 && batch_work > 0 &&
+      (batch_work >= work_budget || next_groups > work_budget - batch_work);
+}
 // Byte budget for the same batch: freed intermediates stay pinned in the
 // allocator quarantine until their batch submits and drains, so the open
 // batch may hold at most 1/16 of the allocator memory limit in such bytes
