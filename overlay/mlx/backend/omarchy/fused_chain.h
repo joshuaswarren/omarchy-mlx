@@ -42,7 +42,7 @@ class FusedChain {
  public:
   // gate_enabled carries the fused-chain decision, read once per tape
   // evaluation; false makes every try_add refuse and preserves the per-node path.
-  explicit FusedChain(bool gate_enabled);
+  explicit FusedChain(bool gate_enabled, bool materialize_intermediates = true);
   ~FusedChain();
 
   FusedChain(const FusedChain&) = delete;

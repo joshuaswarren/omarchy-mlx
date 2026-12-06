@@ -198,12 +198,18 @@ struct FusedChainImpl {
   Dtype dtype = float32;
   std::optional<array> tail_array;
   bool gate_enabled = false;
+  // Eager scans that admit only tape-private interior members (no
+  // outside references) skip intermediate materialization: their
+  // buffers are never read, and on a three-leaf program the generic
+  // kernel has no free binding for them (slot 2 is leaf_c).
+  bool materialize_intermediates = true;
   bool open = false;
   bool saw_tape_output = false;
 };
 
-FusedChain::FusedChain(bool gate_enabled)
+FusedChain::FusedChain(bool gate_enabled, bool materialize_intermediates)
     : impl_(std::make_unique<FusedChainImpl>()) {
+  impl_->materialize_intermediates = materialize_intermediates;
   // The gate is read ONCE per tape evaluation by the owner
   // (eval_compiled_tape) and handed in, so the off path costs no env
   // lookups at all.
@@ -708,7 +714,8 @@ void FusedChain::evaluate_tail(const Stream& stream) {
   if (impl_->node_ids.empty() || !impl_->tail_array) {
     return;
   }
-  dispatch_chain(*impl_, *impl_->tail_array, stream, true);
+  dispatch_chain(
+      *impl_, *impl_->tail_array, stream, impl_->materialize_intermediates);
 }
 
 namespace {
@@ -718,6 +725,9 @@ enum class EagerStep : uint8_t { skip, sigmoid, gate_mul, output_mul };
 struct EagerRole {
   std::uintptr_t group;
   EagerStep step;
+  // The planning scan proved every interior member tape-private, so
+  // the dispatch may skip materializing their buffers.
+  bool lazy_interior = false;
 };
 
 // A planned decode RoPE pair (query, key): pending until the first
@@ -2207,6 +2217,7 @@ struct RoleTmpl {
   uint32_t node_idx{0};
   uint32_t group_ref{0};
   EagerStep step{EagerStep::skip};
+  bool lazy_interior{false};
 };
 
 struct GemvMemberTmpl {
@@ -2662,7 +2673,8 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
       }
       group_ref = *tail_idx;
     }
-    tmpl.roles.push_back(RoleTmpl{*node_idx, group_ref, role.step});
+    tmpl.roles.push_back(
+        RoleTmpl{*node_idx, group_ref, role.step, role.lazy_interior});
   }
 
   // 2. Quantized GEMV groups.
@@ -3868,7 +3880,9 @@ bool instantiate_fold_plan(
     const std::uintptr_t group_val = (rt.step == EagerStep::skip)
         ? static_cast<std::uintptr_t>(rt.group_ref)
         : tape[rt.group_ref].id();
-    state.roles.emplace(tape[rt.node_idx].id(), EagerRole{group_val, rt.step});
+    state.roles.emplace(
+        tape[rt.node_idx].id(),
+        EagerRole{group_val, rt.step, rt.lazy_interior});
   }
 
   // 5. SDPA out-gate folds.
@@ -10591,10 +10605,35 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             sigmoid->primitive().stream() != tail.primitive().stream()) {
           continue;
         }
+        // Chain a lone Multiply consumer of the tail: mul(sigma(a),b)*c
+        // folds as sigmoid -> gate_mul -> output_mul (the swiglu 3-node
+        // shape), so the residual multiply does not dispatch alone. The
+        // tail must be tape-private (uses==1 and no external output ref)
+        // since as a gate_mul member its buffer never materializes.
+        const array* second = nullptr;
+        if (uses[tail.id()] == 1 && rope_norm_fold_node_private(tail, 1)) {
+          const array* cons = consumer_of[tail.id()];
+          if (cons != nullptr && is_op(cons, typeid(Multiply)) &&
+              cons->inputs().size() == 2 && !claimed.count(cons->id()) &&
+              cons->dtype() == tail.dtype() &&
+              cons->primitive().stream() == tail.primitive().stream()) {
+            second = cons;
+          }
+        }
+        const std::uintptr_t gid = second ? second->id() : tail.id();
         state->roles.emplace(
-            sigmoid->id(), EagerRole{tail.id(), EagerStep::sigmoid});
-        state->roles.emplace(
-            tail.id(), EagerRole{tail.id(), EagerStep::output_mul});
+            sigmoid->id(),
+            EagerRole{gid, EagerStep::sigmoid, /*lazy_interior=*/true});
+        if (second != nullptr) {
+          state->roles.emplace(
+              tail.id(), EagerRole{gid, EagerStep::gate_mul});
+          state->roles.emplace(
+              second->id(), EagerRole{gid, EagerStep::output_mul});
+          claimed.put_if_absent(second->id(), 1);
+        } else {
+          state->roles.emplace(
+              tail.id(), EagerRole{tail.id(), EagerStep::output_mul});
+        }
         claimed.put_if_absent(sigmoid->id(), 1);
         claimed.put_if_absent(tail.id(), 1);
       }
@@ -13611,8 +13650,8 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     if (device().compute().binding_limit() < kMaxChainLeaves + 3) {
       return false;
     }
-    auto [chain_it, inserted] =
-        eager_state->chains.try_emplace(role.group, true);
+    auto [chain_it, inserted] = eager_state->chains.try_emplace(
+        role.group, true, !role.lazy_interior);
     if (!inserted ||
         !chain_it->second.try_add(node, node.inputs(), false)) {
       eager_state->chains.erase(role.group);
