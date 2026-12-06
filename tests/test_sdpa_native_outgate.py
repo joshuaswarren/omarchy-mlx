@@ -16,7 +16,7 @@ arm, then compare the fused epilogue's output 0-ULP against the unfused
 CopyGeneral + Sigmoid + Multiply tail and require the fused run to
 dispatch a >= 5-binding kernel on the per-head grid (the outgate build
 binds q, k, v, out and the gate where the plain build binds four) while
-spending >= 3 fewer dispatches per fused call.
+spending >= 5 fewer dispatches across the three folding legs.
 """
 import json
 import os
@@ -123,6 +123,7 @@ print("JSON:" + json.dumps(results))
                 capture_output=True,
                 text=True,
                 check=True,
+                timeout=300,
             )
             self.assertIn(
                 "provenance:",
