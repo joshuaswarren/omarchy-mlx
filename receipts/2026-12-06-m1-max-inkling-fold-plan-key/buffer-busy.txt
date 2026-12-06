@@ -1,0 +1,3 @@
+submissions=288 span=2145.9ms busy=2083.2ms busy_frac=0.971
+per-submission GPU dur: p50=7.82ms mean=7.23ms max=9.82ms
+gaps: p50=0.194ms p90=0.217ms max=3.39ms total=62.7ms
