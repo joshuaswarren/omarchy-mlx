@@ -128,6 +128,7 @@ void run_on_record_thread(const Stream&, std::function<void()> fn) {
     }
   });
   f.get();
+  rethrow_deferred_error();
 }
 
 bool defer_eval(std::vector<array>& outputs, bool async) {
@@ -187,6 +188,9 @@ bool defer_eval(std::vector<array>& outputs, bool async) {
   for (auto& o : outputs) {
     o.wait();
   }
+  // An earlier async eval that failed reports here at the latest: its
+  // task ran before this one on the same queue.
+  rethrow_deferred_error();
   return true;
 }
 

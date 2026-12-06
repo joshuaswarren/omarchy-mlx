@@ -4466,7 +4466,7 @@ TEST_CASE("deferred eval keeps values, ordering and errors on the caller") {
   mlx::core::async_eval({b});
   array c = multiply(b, array(3.0f), s);
   mlx::core::eval({c});
-  CHECK_EQ(c.item<float>(), doctest::Approx(9.0f));
+  CHECK_EQ(c.data<float>()[63], doctest::Approx(9.0f));
 
   // Sync eval of an output whose async eval is still queued behind others.
   std::vector<array> chain;
@@ -4477,15 +4477,16 @@ TEST_CASE("deferred eval keeps values, ordering and errors on the caller") {
     chain.push_back(x);
   }
   mlx::core::eval({chain.front()});
-  CHECK_EQ(chain.front().item<float>(), doctest::Approx(1.5f));
-  CHECK_EQ(chain.back().item<float>(), doctest::Approx(8.5f));
+  CHECK_EQ(chain.front().data<float>()[1023], doctest::Approx(1.5f));
+  mlx::core::eval({chain.back()});
+  CHECK_EQ(chain.back().data<float>()[0], doctest::Approx(8.5f));
 
   // synchronize() returns only after every queued eval has recorded and run.
   array y = add(full({16}, 4.0f, float32, s), array(0.25f), s);
   mlx::core::async_eval({y});
   synchronize(s);
   CHECK(y.is_available());
-  CHECK_EQ(y.item<float>(), doctest::Approx(4.25f));
+  CHECK_EQ(y.data<float>()[15], doctest::Approx(4.25f));
 
   // A graph that cannot be evaluated reports on the caller, for a sync eval
   // directly and for an async eval at the next eval boundary.
@@ -4508,5 +4509,5 @@ TEST_CASE("deferred eval keeps values, ordering and errors on the caller") {
   // The backend is usable after the failure.
   array z = add(full({8}, 1.0f, float32, s), array(1.0f), s);
   mlx::core::eval({z});
-  CHECK_EQ(z.item<float>(), doctest::Approx(2.0f));
+  CHECK_EQ(z.data<float>()[7], doctest::Approx(2.0f));
 }
