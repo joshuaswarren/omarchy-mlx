@@ -573,3 +573,110 @@ TEST_CASE("FastRmsNormBF16Sg is bit-identical to FastRmsNormBF16 across widths")
         static_cast<int64_t>(omarchy::ComputeKernel::FastRmsNormBF16));
   }
 }
+
+TEST_CASE("FastLayerNormSg is bit-identical to FastLayerNorm across dtypes and widths") {
+  if (!compute_available()) {
+    return;
+  }
+  auto s = gpu_stream();
+  const auto& caps =
+      omarchy::get_command_encoder(s).device().capabilities();
+  constexpr VkSubgroupFeatureFlags kSgOps =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+  const bool sg_ready =
+      caps.storage_buffer_16bit_access &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (caps.subgroup_operations & kSgOps) == kSgOps;
+  // 997 rows exercises the workgroup tail. Width 512 is the widest
+  // admitted; 1024 pins the width gate: the scalar kernel must stay.
+  const int widths[] = {64, 96, 128, 192, 320, 384, 512, 1024};
+  const int rows_list[] = {512, 997};
+  const struct {
+    Dtype dt;
+    const char* name;
+  } dtypes[] = {{float32, "f32"}, {bfloat16, "bf16"}, {float16, "f16"}};
+  for (int rows : rows_list) {
+    for (int width : widths) {
+      for (const auto& d : dtypes) {
+        std::vector<float> x_host(static_cast<size_t>(rows) * width);
+        std::vector<float> w_host(width);
+        std::vector<float> b_host(width);
+        for (size_t i = 0; i < x_host.size(); ++i) {
+          x_host[i] = std::sin(static_cast<float>(i) * 0.017f) * 1.5f;
+        }
+        for (int i = 0; i < width; ++i) {
+          w_host[i] = 0.75f + 0.25f * std::cos(static_cast<float>(i) * 0.031f);
+          b_host[i] = 0.5f * std::sin(static_cast<float>(i) * 0.011f);
+        }
+        auto x =
+            astype(array(x_host.data(), {rows, width}, float32), d.dt, s);
+        auto w = astype(array(w_host.data(), {width}, float32), d.dt, s);
+        auto b = astype(array(b_host.data(), {width}, float32), d.dt, s);
+        eval({x, w, b});
+
+        std::vector<float> ref_vec, got_vec;
+        {
+          ScopedEnvAddNorm env_sg("MLX_OMARCHY_LAYERNORM_SG", "0");
+          ref_vec = flat(fast::layer_norm(x, w, b, 1e-6f, s), s);
+        }
+        int64_t last_kernel = -1;
+        {
+          ScopedEnvAddNorm env_sg("MLX_OMARCHY_LAYERNORM_SG", "1");
+          auto out_vec = fast::layer_norm(x, w, b, 1e-6f, s);
+          eval(out_vec);
+          // Read the dispatched-kernel counter before flat(): the host
+          // readback appends a cast and overwrites the counter.
+          last_kernel =
+              omarchy::trace::counters().last_dispatched_kernel.load();
+          got_vec = flat(out_vec, s);
+        }
+        REQUIRE_EQ(got_vec.size(), ref_vec.size());
+        for (size_t i = 0; i < got_vec.size(); ++i) {
+          if (got_vec[i] != ref_vec[i]) {
+            FAIL_CHECK("FastLayerNormSg " << d.name << " width=" << width
+                                          << " rows=" << rows << " idx=" << i
+                                          << " got=" << got_vec[i]
+                                          << " ref=" << ref_vec[i]);
+            break;
+          }
+        }
+        if (sg_ready) {
+          const bool admitted =
+              width <= 512 && rows >= 512 && rows <= 16384;
+          const auto want = [&](Dtype dt) {
+            if (!admitted) {
+              return dt == float32   ? omarchy::ComputeKernel::FastLayerNormF32
+                     : dt == float16 ? omarchy::ComputeKernel::FastLayerNormF16
+                                     : omarchy::ComputeKernel::FastLayerNormBF16;
+            }
+            return dt == float32   ? omarchy::ComputeKernel::FastLayerNormF32Sg
+                   : dt == float16 ? omarchy::ComputeKernel::FastLayerNormF16Sg
+                                   : omarchy::ComputeKernel::FastLayerNormBF16Sg;
+          };
+          CHECK_EQ(last_kernel, static_cast<int64_t>(want(d.dt)));
+        }
+      }
+    }
+  }
+  // Row-gate pins: above 16384 rows and below 512 the scalar kernel must
+  // stay even at admitted widths.
+  if (sg_ready) {
+    for (int rows : {511, 16385}) {
+      const int width = 384;
+      std::vector<float> x_host(static_cast<size_t>(rows) * width, 0.25f);
+      std::vector<float> w_host(width, 1.0f);
+      std::vector<float> b_host(width, 0.0f);
+      auto x = array(x_host.data(), {rows, width}, float32, s);
+      auto w = array(w_host.data(), {width}, float32, s);
+      auto b = array(b_host.data(), {width}, float32, s);
+      eval({x, w, b});
+      ScopedEnvAddNorm env_sg("MLX_OMARCHY_LAYERNORM_SG", "1");
+      auto y = fast::layer_norm(x, w, b, 1e-6f, s);
+      eval(y);
+      CHECK_EQ(
+          omarchy::trace::counters().last_dispatched_kernel.load(),
+          static_cast<int64_t>(omarchy::ComputeKernel::FastLayerNormF32));
+    }
+  }
+}
