@@ -53,8 +53,13 @@
   log /tmp/w80-ce-wheel.log).
 
 ## Still open after this round
-- Masked-SDPA composed f32 path: ~35+ dispatches/tok at short context
-  (fused HD256 split-K only engages k_len>=320; below that the masked
-  route composes f32 matmul+softmax). Needs its own kernel family.
+- Masked-SDPA composed f32 path: ~70 dispatches/tok at short context
+  (11.7 CastBF16F32 + BinarySimpleF32 + MatmulF32 + SoftmaxF32 +
+  MatmulF32 + CastF32BF16 per ~16 attention layers). Root: verify-batch
+  decode (q_len=4 MTP) at head_dim=256 has NO bf16 arm — sdpa_rows_route
+  is gated head_dim==128, split_rows_route needs k_len past the split
+  threshold (~320), and the fused single-token hd256 arm caps at 128
+  keys. Fix = extend sdpa_rows_route (or the fused arm) to hd256 — a
+  new kernel family, not a gate flip.
 - Add-cast ~16/tok (f32 HC residual adds), Divide/Negative ~8/tok,
   MatmulDirectF32Nn ~3/tok (QSA indexer) — smaller families.

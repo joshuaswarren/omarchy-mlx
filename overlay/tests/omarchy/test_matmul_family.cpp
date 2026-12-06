@@ -5299,6 +5299,121 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
   }
 }
 
+// Q8 staged-x twins (w80): bits_==8 coopmat prefills bind bf16 x
+// directly through the xbf16 builds instead of paying a CastBF16F32
+// widen + f32 buffer. One pin per group size asserts the named kernel
+// id; each staged output must be bit-identical to the widened route
+// (MLX_OMARCHY_QMM_XBF16=0) and its trace carry no CastBF16F32.
+TEST_CASE("coopmat prefill Q8 dispatch pins the staged xbf16 builds") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  bool coopmat =
+      caps.cooperative_matrix_f32_8 && caps.subgroup_size == 32u;
+  if (!coopmat) {
+    skip("no cooperative_matrix_f32_8; dispatch pins need the coopmat route");
+    return;
+  }
+  Stream stream = gpu_stream();
+  std::mt19937 gen(271);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+
+  int k = 2048;
+  int bits = 8;
+  int n = 256;
+  std::vector<float> w_matrix(static_cast<size_t>(n) * k);
+  for (auto& v : w_matrix) {
+    v = dist(gen);
+  }
+  auto captured = [&](const std::function<void()>& call) {
+    std::fflush(stderr);
+    int saved = ::dup(::fileno(stderr));
+    FILE* cap = std::fopen("/tmp/qmm_dispatch_cap.log", "w");
+    REQUIRE(cap != nullptr);
+    ::dup2(::fileno(cap), ::fileno(stderr));
+    setenv("MLX_OMARCHY_TRACE_DISPATCH", "1", 1);
+    call();
+    omarchy::get_command_encoder(stream).synchronize();
+    std::fflush(stderr);
+    ::dup2(saved, ::fileno(stderr));
+    ::close(saved);
+    std::fclose(cap);
+    unsetenv("MLX_OMARCHY_TRACE_DISPATCH");
+    std::ifstream in("/tmp/qmm_dispatch_cap.log");
+    std::string text((std::istreambuf_iterator<char>(in)),
+        std::istreambuf_iterator<char>());
+    return text;
+  };
+  auto dispatches = [](const std::string& text, uint32_t kernel_id) {
+    return text.find("[rtmod] DISPATCH kernel=" +
+                     std::to_string(kernel_id) + " ") !=
+        std::string::npos;
+  };
+
+  struct Pin {
+    int group_size;
+    omarchy::ComputeKernel expected;
+    const char* label;
+  };
+  const Pin pins[] = {
+      {64, omarchy::ComputeKernel::QmmPrefillCoopmatM16BF16Xbf16FullNQ8G64,
+          "Q8G64"},
+      {32, omarchy::ComputeKernel::QmmPrefillCoopmatM16BF16Xbf16FullNQ8G32,
+          "Q8G32"},
+      {128, omarchy::ComputeKernel::QmmPrefillCoopmatM16BF16Xbf16FullNQ8G128,
+          "Q8G128"},
+  };
+  for (const auto& pin : pins) {
+    CAPTURE(pin.label);
+    HostQuantizedWeights host =
+        host_affine_quantize(w_matrix, n, k, pin.group_size, bits);
+    std::vector<float> scales_rt =
+        round_trip(stream, host.scales, bfloat16);
+    std::vector<float> biases_rt =
+        round_trip(stream, host.biases, bfloat16);
+    int words_per_row = k * bits / 32;
+    int groups = k / pin.group_size;
+    int m = 16;
+    std::vector<float> x_flat(static_cast<size_t>(m) * k);
+    for (auto& v : x_flat) {
+      v = dist(gen);
+    }
+    std::vector<float> x_rt = round_trip(stream, x_flat, bfloat16);
+    array x(x_rt.begin(), Shape{m, k}, bfloat16);
+    array w_words(host.words.begin(), Shape{n, words_per_row}, uint32);
+    array scales(scales_rt.begin(), Shape{n, groups}, bfloat16);
+    array biases(biases_rt.begin(), Shape{n, groups}, bfloat16);
+
+    EnvGuard xbf16_guard("MLX_OMARCHY_QMM_XBF16");
+    setenv("MLX_OMARCHY_QMM_XBF16", "1", 1);
+    std::optional<array> staged;
+    std::string trace = captured([&] {
+      staged = quantized_matmul(
+          x, w_words, scales, biases, true, pin.group_size, bits,
+          "affine", stream);
+      staged->eval();
+    });
+    REQUIRE(evaluation_error(*staged).empty());
+    uint32_t expected_id = static_cast<uint32_t>(pin.expected);
+    INFO("pin=", pin.label, " expected kernel id ", expected_id);
+    CHECK(dispatches(trace, expected_id));
+    CHECK(!dispatches(trace,
+        static_cast<uint32_t>(omarchy::ComputeKernel::CastBF16F32)));
+
+    setenv("MLX_OMARCHY_QMM_XBF16", "0", 1);
+    array widened = quantized_matmul(
+        x, w_words, scales, biases, true, pin.group_size, bits,
+        "affine", stream);
+    widened.eval();
+    std::vector<float> a_bits = readback_f32(stream, *staged);
+    std::vector<float> w_bits = readback_f32(stream, widened);
+    REQUIRE_EQ(a_bits.size(), w_bits.size());
+    CHECK(std::memcmp(a_bits.data(), w_bits.data(),
+          a_bits.size() * sizeof(float)) == 0);
+  }
+}
+
 // CMAT16 default tile (DEC-20 follow-up): the NVIDIA-class route
 // dispatches the measured 128-row SG8 STEP_K=32 build by default (PR
 // #1313 on an RTX 5060 Ti: 2.04 ms vs 2.72 ms for the shipped 32-row
