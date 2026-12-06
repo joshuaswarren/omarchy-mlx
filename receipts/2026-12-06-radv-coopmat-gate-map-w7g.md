@@ -78,3 +78,22 @@ action on RADV:
 Decode unchanged (37.7-46.3 across all rows). No generic-tile
 fall-through in any arm: sub-floor and in-floor both land on a
 measured route.
+
+## FINAL receipt: rebased onto 3ac04ff40b (#1866), head 53afc3fd9af
+
+Wheel 0.32.4.dev202612061450+53afc3f (built in the dedicated m6 worktree
+~/scratch/w7g-mlx-wt — the main checkout carries another lane's live
+Borealis edits). Same base 399b303. The wB1 alignment fix verified
+on-device: ctx_actual ~2055 is unaligned (m % 16 != 0) and the arm
+serves it — the dropped-alignment fix works where the pre-fix arm
+would have skipped.
+
+| ctx | head (53afc3f) | route | base (399b303) |
+|-----|----------------|-------|----------------|
+| ~130 | 118.2 (cold) | FMA | 121.0 |
+| ~530 | 232.3 | FMA (sub-floor, mirrored suppression) | 234.8 |
+| ~2055 (unaligned m) | **436.8** | CMAT16 fp16 (zero-fill, in-floor) | 219.4 → **1.99x** |
+
+Decode unchanged (38.9-46.9). Greedy hashes per arm (deterministic;
+documented digest shift). MERGEABLE ancestor-check clean against
+origin/main 3ac04ff40b.
