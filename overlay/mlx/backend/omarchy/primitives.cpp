@@ -12687,6 +12687,14 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       uint32_t column_groups =
           (params.matrix_n + cols_per_group - 1u) / cols_per_group;
       if (column_groups <= omarchy::kMaxComputeGroupCountX) {
+        // Flags bit 28 selects the pre-trick bitfieldExtract+float decode
+        // in qmm_vec6.comp (default: the in-place field-unit decode,
+        // bit-identical per element).
+        const char* fieldtrick_env =
+            omarchy::env_str("MLX_OMARCHY_QMM_VEC6_FIELDTRICK");
+        if (fieldtrick_env != nullptr && fieldtrick_env[0] == '0') {
+          params.flags |= 1u << 28u;
+        }
         dispatch_qmm_out_rows(
             encoder,
             out,

@@ -144,19 +144,55 @@ void load_x16(uint x_elem, out float xv[16]) {
 #endif
 }
 
+// In-place field decode (same trick as Q4_NIB / Q2_FIELD in
+// qmm_vec.comp): the 6-bit field at bit s, masked in place, is n * 2^s;
+// as the mantissa of the float with unit 1 at bit s (2^(23 - s),
+// exponent word (150 - s) << 23) it reads 2^(23 - s) + n, so
+// subtracting 2^(23 - s) returns n exactly, without the int->float
+// conversion op. Valid while the field's top bit stays below bit 23,
+// so fields at s = 0, 6, 12 use it directly; the field at s = 18 would
+// land its top bit on the exponent LSB, so it shifts down first
+// (p >> 18 is already the code, the pack being 24 bits). Flags bit 28
+// (MLX_OMARCHY_QMM_VEC6_FIELDTRICK=0) selects the extract form.
+#define Q6_FIELD(p, s) \
+  (uintBitsToFloat(((p) & (0x3fu << (s))) + ((150u - (s)) << 23u)) - \
+   uintBitsToFloat((150u - (s)) << 23u))
+#define Q6_TOP(p) \
+  (uintBitsToFloat(((p) >> 18u) + (150u << 23u)) - \
+   uintBitsToFloat(150u << 23u))
+
 // Codes of one chunk: element 4p + j of the chunk is bits [6j, 6j + 6) of the
 // 24-bit pack p, packs being bytes 3p .. 3p + 2 of the 12-byte chunk.
-void decode16(uint w0, uint w1, uint w2, out float q[16]) {
+void decode16(uint w0, uint w1, uint w2, bool legacy, out float q[16]) {
   uint v0 = w0 & 0xFFFFFFu;
   uint v1 = (w0 >> 24u) | ((w1 & 0xFFFFu) << 8u);
   uint v2 = (w1 >> 16u) | ((w2 & 0xFFu) << 16u);
   uint v3 = w2 >> 8u;
-  [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-    q[0u + j] = float(bitfieldExtract(v0, int(6u * j), 6));
-    q[4u + j] = float(bitfieldExtract(v1, int(6u * j), 6));
-    q[8u + j] = float(bitfieldExtract(v2, int(6u * j), 6));
-    q[12u + j] = float(bitfieldExtract(v3, int(6u * j), 6));
+  if (legacy) {
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+      q[0u + j] = float(bitfieldExtract(v0, int(6u * j), 6));
+      q[4u + j] = float(bitfieldExtract(v1, int(6u * j), 6));
+      q[8u + j] = float(bitfieldExtract(v2, int(6u * j), 6));
+      q[12u + j] = float(bitfieldExtract(v3, int(6u * j), 6));
+    }
+    return;
   }
+  q[0u] = Q6_FIELD(v0, 0u);
+  q[1u] = Q6_FIELD(v0, 6u);
+  q[2u] = Q6_FIELD(v0, 12u);
+  q[3u] = Q6_TOP(v0);
+  q[4u] = Q6_FIELD(v1, 0u);
+  q[5u] = Q6_FIELD(v1, 6u);
+  q[6u] = Q6_FIELD(v1, 12u);
+  q[7u] = Q6_TOP(v1);
+  q[8u] = Q6_FIELD(v2, 0u);
+  q[9u] = Q6_FIELD(v2, 6u);
+  q[10u] = Q6_FIELD(v2, 12u);
+  q[11u] = Q6_TOP(v2);
+  q[12u] = Q6_FIELD(v3, 0u);
+  q[13u] = Q6_FIELD(v3, 6u);
+  q[14u] = Q6_FIELD(v3, 12u);
+  q[15u] = Q6_TOP(v3);
 }
 
 void main() {
@@ -193,6 +229,7 @@ void main() {
     }
   }
 
+  const bool legacy_extract = (params.flags & (1u << 28u)) != 0u;
   for (uint chunk = lane_in_slot; chunk < chunks_per_row; chunk += LANES) {
     uint group = chunk >> chunk_shift;
     float q[COLS][16];
@@ -201,7 +238,7 @@ void main() {
     [[unroll]] for (uint c = 0u; c < uint(COLS); ++c) {
       uint wi = w_row[c] + chunk * 3u;
       decode16(input_w.values[wi], input_w.values[wi + 1u],
-          input_w.values[wi + 2u], q[c]);
+          input_w.values[wi + 2u], legacy_extract, q[c]);
       s[c] = LOAD_VALUE(scales.values[p_row[c] + group]);
       b[c] = LOAD_VALUE(biases.values[b_row[c] + group]);
     }
