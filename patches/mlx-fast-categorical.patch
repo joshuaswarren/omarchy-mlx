@@ -95,31 +95,69 @@
  } // namespace mlx::core::fast
 --- a/mlx/random.cpp
 +++ b/mlx/random.cpp
-@@ -4,6 +4,7 @@
+@@ -2,8 +2,11 @@
+ 
+ #include <algorithm>
  #include <cmath>
++#include <cctype>
++#include <cstdlib>
  #include <sstream>
  
 +#include "mlx/fast.h"
  #include "mlx/linalg.h"
  #include "mlx/ops.h"
  #include "mlx/primitives.h"
-@@ -424,6 +425,16 @@
-     return categorical_inverse_cdf(reshape(logits, {n}, s), shape, key, s);
-   }
- 
-+  // The fused sampler covers the whole gumbel+argmax branch: a single
-+  // draw per last-axis row, requested with the natural reduced shape.
-+  // For that contract gumbel_shape == logits.shape() and the argmax
-+  // offset == axis, which is exactly what the fast op reproduces.
-+  if (logits.ndim() >= 1 && axis == logits.ndim() - 1 &&
+@@ -420,6 +423,50 @@
+     StreamOrDevice s) {
+   // searchsorted only takes 1D sequence.
+   auto n = logits.shape(axis);
++
++  // The fused sampler covers every single-draw last-axis row shape,
++  // both the general gumbel+argmax branch and the one-draw-per-row
++  // inverse-CDF branch upstream uses for {1, V} logits. Gumbel-max is
++  // upstream's own draw algorithm on the same flat threefry schedule,
++  // so the fused draw is bit-identical to sampling the equivalent 1-D
++  // logits through the composed path. Setting
++  // MLX_OMARCHY_CATEGORICAL_FUSED to a non-truthy value restores the
++  // exact upstream op graph: inverse-CDF for these rows, the composed
++  // gumbel chain otherwise. The truthiness parse mirrors
++  // omarchy::env_flag (1/on/true/yes, case-insensitive).
++  const char* fuse_env = std::getenv("MLX_OMARCHY_CATEGORICAL_FUSED");
++  auto fuse_truthy = [fuse_env](const char* word) {
++    size_t i = 0;
++    for (; word[i] != '\0'; ++i) {
++      if (fuse_env[i] == '\0' ||
++          std::tolower(static_cast<unsigned char>(fuse_env[i])) != word[i]) {
++        return false;
++      }
++    }
++    return fuse_env[i] == '\0';
++  };
++  const bool fuse_on = fuse_env == nullptr || fuse_truthy("1") ||
++      fuse_truthy("on") || fuse_truthy("true") || fuse_truthy("yes");
++  if (fuse_on && logits.ndim() >= 1 && axis == logits.ndim() - 1 &&
 +      shape.size() == logits.shape().size() - 1 &&
 +      std::equal(shape.begin(), shape.end(), logits.shape().begin())) {
-+    return fast::categorical_gumbel_argmax(logits, axis, key, s);
++    array draw_logits = logits;
++    if (n > 0 && logits.size() == static_cast<size_t>(n) &&
++        !shape.empty()) {
++      // This shape is inverse-CDF upstream: softmax subtracts the row
++      // max before exponentiating, so mirror that centering here.
++      // argmax(g + l - max) is argmax-invariant in exact arithmetic,
++      // but at float32 a huge common offset (say 1e20) would round
++      // every g + l back to l and the draw would collapse to index 0
++      // instead of sampling ~softmax. Only this branch centers: the
++      // general gumbel+argmax rows must stay bit-identical to the
++      // upstream composed chain they replace.
++      draw_logits =
++          subtract(logits, max(logits, /*keepdims=*/true, s), s);
++    }
++    return fast::categorical_gumbel_argmax(draw_logits, axis, key, s);
 +  }
 +
-   auto gumbel_shape = shape;
-   auto offset = axis + shape.size() - logits.ndim() + 1;
-   gumbel_shape.insert(gumbel_shape.begin() + offset, logits.shape(axis));
+   if (n > 0 && logits.size() == static_cast<size_t>(n) && !shape.empty()) {
+     return categorical_inverse_cdf(reshape(logits, {n}, s), shape, key, s);
+   }
 --- a/mlx/backend/no_gpu/primitives.cpp
 +++ b/mlx/backend/no_gpu/primitives.cpp
 @@ -238,6 +238,7 @@
