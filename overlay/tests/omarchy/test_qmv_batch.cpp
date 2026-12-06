@@ -508,9 +508,10 @@ TEST_CASE("wide R2S8 exact-row batch-5..8 GEMV dispatches per row count, honors 
     std::cout << "Skipping: device cannot launch 256-lane subgroup-32 R2S8 workgroups\n";
     return;
   }
-  // These kernel-name and 0-ULP expectations pin the stock bf16 twins: keep
-  // the opt-in f16x2 staged-convert variant off for the whole case.
-  setenv("MLX_OMARCHY_QMV_B8_F16XS", "0", 1);
+  // These kernel-name and 0-ULP expectations pin the stock bf16 twins on the
+  // default path; the f16x2 staged-convert variant is opt-in and stays off
+  // here unless the environment already enabled it.
+  unsetenv("MLX_OMARCHY_QMV_B8_F16XS");
   // N%8==0 makes K=2304 a 2W shape since the K%64 unlock (#1696), so the
   // W1 weight uses a non-%8 N; q_2w64 pins the aligned-K=2304 -> 2W route.
   Weight q_1w = make_weight(1030, 2304, s);

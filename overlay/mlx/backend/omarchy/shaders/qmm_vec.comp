@@ -4435,7 +4435,7 @@ shared uvec4 s_xstage[2][QMM_VEC_BATCH][64];
 #if !defined(USE_BF16)
 #error "QMM_BATCH_F16XS converts packed-bf16 x quads to f16 in shared; bf16 builds only"
 #endif
-// f16x2 staged-convert variant (MLX_OMARCHY_QMV_B8_F16XS, default-on where
+// f16x2 staged-convert variant (MLX_OMARCHY_QMV_B8_F16XS, opt-in via =1 where
 // caps.shader_float16, =0 kills): same double-buffered shared staging as
 // QMM_BATCH_XSTAGE, but the stage converts each bf16 pair to f16x2 in flight
 // (amortized over all SLOTS_PER_GROUP slots) and each row's quad runs f16x2
@@ -4454,12 +4454,11 @@ shared uvec4 s_xstage[2][QMM_VEC_BATCH][64];
 #define Q4_B2_QUAD_F16X(N0A, N0B, N1A, N1B, A, B) { \
   f16vec2 x01 = unpackFloat2x16(A); \
   f16vec2 x23 = unpackFloat2x16(B); \
-  f16vec2 s2 = x01 + x23; \
-  input_sum += float(s2.x + s2.y); \
+  input_sum += (float(x01.x) + float(x01.y)) + (float(x23.x) + float(x23.y)); \
   f16vec2 d0 = fma(x23, (N0B), x01 * (N0A)); \
   f16vec2 d1 = fma(x23, (N1B), x01 * (N1A)); \
-  dot0 += float(d0.x + d0.y); \
-  dot1 += float(d1.x + d1.y); \
+  dot0 += float(d0.x) + float(d0.y); \
+  dot1 += float(d1.x) + float(d1.y); \
 }
 #define Q4_B2_ROW_2W_XS(BT, A0, A1) { \
   precise float dot0 = 0.0; \

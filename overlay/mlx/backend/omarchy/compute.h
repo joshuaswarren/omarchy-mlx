@@ -2098,7 +2098,7 @@ enum class ComputeKernel : uint16_t {
   // (MLX_OMARCHY_QMV_B8_XSTAGE). Appended before Count.
   QmmVecQ4WordSubgroupBatch8R2S8XsBF16,
   // f16x2 staged-convert twin of the batch-8 R2S8 2W decode GEMV
-  // (MLX_OMARCHY_QMV_B8_F16XS, default-on where caps.shader_float16):
+  // (MLX_OMARCHY_QMV_B8_F16XS, opt-in via =1 where caps.shader_float16):
   // bf16 x quads convert to f16x2 in the shared stage; row dots run
   // f16x2 fma chains. Accuracy-verified vs the serial chain, not bit-
   // identical. Appended before Count.
