@@ -1023,6 +1023,7 @@
 #include "fft_stage_f32.h"
 #include "fast_rms_norm_f32.h"
 #include "fast_rms_norm_f32_sg.h"
+#include "fast_add_rms_norm_f32_sg.h"
 #include "fast_rms_norm_f32_vec4.h"
 #include "fast_rms_norm_f32_sg128.h"
 #include "fast_add_rms_norm_bf16_vec4.h"
@@ -1839,6 +1840,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {fast_rms_norm_f32, fast_rms_norm_f32_size};
     case ComputeKernel::FastRmsNormF32Sg:
       return {fast_rms_norm_f32_sg, fast_rms_norm_f32_sg_size};
+    case ComputeKernel::FastAddRmsNormF32Sg:
+      return {fast_add_rms_norm_f32_sg, fast_add_rms_norm_f32_sg_size};
     case ComputeKernel::FastRmsNormF32Vec4:
       return {fast_rms_norm_f32_vec4, fast_rms_norm_f32_vec4_size};
     case ComputeKernel::FastRmsNormF32Sg128:
@@ -4441,6 +4444,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::FastLayerNormBF16Sg:
     case ComputeKernel::FastRmsNormF16Sg:
     case ComputeKernel::FastRmsNormF32Sg:
+    case ComputeKernel::FastAddRmsNormF32Sg:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and
