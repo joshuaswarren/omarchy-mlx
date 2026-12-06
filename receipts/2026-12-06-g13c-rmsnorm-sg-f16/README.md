@@ -34,8 +34,11 @@ scalar kernel on this device (table below), so 512+ stays on it.
 - OS / Kernel: Arch Linux ARM64, `7.3.0-2-20261110.1-lab-ARCH`
 - Host: lab 16-inch M1 Max Omarchy unit (placeholder; lab hosts are not
   named in receipts)
-- Source commit: `c00470bf8` on branch `w99/rmsnorm-f16-sg`, base
-  `55e336bee` (origin/main after the #1846/#1847 merges)
+- Source commit: `d042ccead` on branch `w99/rmsnorm-f16-sg`, base
+  `241f230f1` (origin/main after the #1840/#1846/#1847/#1849 merges).
+  The measured head build was stamped `+c00470bf8`, the pre-rebase
+  same-diff head — the rebase moved the branch across #1840/#1849
+  without changing this change's diff.
 - Build: `scripts/prepare-mlx.sh` + `python3 setup.py build bdist_wheel`
   in `.work/mlx` (glslc), loaded with
   `PYTHONPATH=.work/mlx/build/lib.linux-aarch64-cpython-314`
