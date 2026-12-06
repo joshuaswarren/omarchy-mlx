@@ -2366,6 +2366,13 @@ enum class ComputeKernel : uint16_t {
   // FastRmsNormF16Sg pass, one dispatch replacing the composed pair.
   // Bit-identical to the pair it replaces. Appended before Count.
   FastAddRmsNormF16Sg,
+
+  // Zero-barrier fused residual Add + bf16 RMSNorm
+  // (shaders/fast_add_rms_norm_bf16_sg.comp, 4x subgroup-32, 4 rows per
+  // workgroup): the BinaryVecBF16 residual add folded into the
+  // FastRmsNormBF16Sg pass, one dispatch replacing the composed pair.
+  // Bit-identical to the pair it replaces. Appended before Count.
+  FastAddRmsNormBF16Sg,
   Count,
 };
 
