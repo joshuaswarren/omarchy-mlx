@@ -2265,6 +2265,13 @@ enum class ComputeKernel : uint16_t {
   FastSoftmaxF32Sg,
   FastSoftmaxF16Sg,
   FastSoftmaxBF16Sg,
+  // Fused categorical sampler phase 1
+  // (shaders/categorical_gumbel_chunk.comp): per-chunk argmax partials
+  // over gumbel(key) + logits, merged by the ArgReduceCombine kernel.
+  // Appended before Count.
+  CategoricalGumbelChunkF32,
+  CategoricalGumbelChunkF16,
+  CategoricalGumbelChunkBF16,
   Count,
 };
 

@@ -22846,6 +22846,107 @@ void BonsaiQ1Dequantize::eval_gpu(
       checked_u32(n, tag, out));
 }
 
+// Fused categorical sampler (fast::categorical_gumbel_argmax): phase 1
+// chunks each produce an argreduce-compatible (value, index) partial
+// over gumbel(key) + logits; phase 2 reuses ArgReduceCombine verbatim.
+// Replaces the composed RandomBits + astype + divide + minimum +
+// multiply + add + log + neg + log + neg + add + argreduce chain with
+// two dispatches for the single-draw last-axis contract.
+// MLX_OMARCHY_CATEGORICAL_FUSED=0 composes instead (off arm for
+// bit-exactness tests and bisection). It rides use_fallback so the
+// composed ops join the outer tape exactly as upstream emits them:
+// composing inside eval_gpu hits the GPU scalar-fill gap on
+// degenerate rows that the outer-tape chain avoids.
+bool CategoricalGumbelArgmax::use_fallback(Stream s) {
+  return s.device == Device::cpu ||
+      (omarchy::env_str("MLX_OMARCHY_CATEGORICAL_FUSED") != nullptr &&
+       !omarchy::env_flag("MLX_OMARCHY_CATEGORICAL_FUSED"));
+}
+
+static constexpr uint32_t kCategoricalChunk = 4096;
+static constexpr uint32_t kCategoricalMaxChunks = 256;
+
+void CategoricalGumbelArgmax::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const array& logits = inputs.at(0);
+  const array& key = inputs.at(1);
+  array& token = outputs.at(0);
+  const uint64_t n = logits.shape(-1);
+  const uint64_t rows = logits.size() / n;
+  const uint64_t chunks = (n + kCategoricalChunk - 1) / kCategoricalChunk;
+  const bool routed = logits.ndim() >= 1 && n > 0 && rows >= 1 &&
+      logits.dtype() != bool_ && key.dtype() == uint32 &&
+      key.size() == 2 && chunks <= kCategoricalMaxChunks &&
+      rows <= omarchy::kMaxComputeGroupCountX &&
+      rows * chunks <= omarchy::kMaxComputeGroupCountX;
+  if (!routed) {
+    auto result = fallback_(inputs);
+    settle(result);
+    encoder.synchronize("categorical_gumbel_fallback");
+    outputs.at(0).copy_shared_buffer(result.at(0));
+    return;
+  }
+  std::optional<array> logits_temp;
+  std::optional<array> key_temp;
+  const array& logits_d = ensure_dense(
+      logits,
+      logits.flags().row_contiguous && logits.offset() % logits.itemsize() == 0,
+      logits_temp,
+      encoder,
+      s);
+  const array& key_d = ensure_dense(
+      key, key.flags().row_contiguous, key_temp, encoder, s);
+  token.set_data(allocate_omarchy(token.nbytes()));
+  array partials(
+      Shape{static_cast<int>(rows * chunks * 2)}, uint32, nullptr, {});
+  partials.set_data(allocate_omarchy(partials.nbytes()));
+  omarchy::ComputeParams params;
+  params.count = checked_u32(rows * chunks, tag, token);
+  params.operation = 1u; // argmax semantics for ArgReduceCombine
+  // reduce_size is the per-row draw length; lhs_size is the flat
+  // element span the single-key threefry schedule walks (rows * n,
+  // exactly what bits(shape, 4, key) feeds one key).
+  params.reduce_size = checked_u32(n, tag, token);
+  params.lhs_size = checked_u32(rows * n, tag, token);
+  params.output_size = checked_u32(rows, tag, token);
+  params.lhs_offset = checked_item_offset(
+      logits_d, logits_d.size(), tag, token);
+  params.rhs_offset =
+      checked_item_offset(key_d, key_d.size(), tag, token);
+  params.output_offset =
+      checked_item_offset(token, token.size(), tag, token);
+  params.matrix_m = kCategoricalChunk;
+  params.matrix_n = static_cast<uint32_t>(chunks);
+  omarchy::ComputeKernel kernel;
+  switch (logits_d.dtype()) {
+    case float16:
+      kernel = omarchy::ComputeKernel::CategoricalGumbelChunkF16;
+      break;
+    case bfloat16:
+      kernel = omarchy::ComputeKernel::CategoricalGumbelChunkBF16;
+      break;
+    default:
+      kernel = omarchy::ComputeKernel::CategoricalGumbelChunkF32;
+      break;
+  }
+  std::array<omarchy::ComputeBinding, 3> chunk_bindings{
+      binding(key_d), binding(logits_d), binding(partials)};
+  encoder.dispatch_compute(
+      kernel, chunk_bindings, params, params.count);
+  std::array<omarchy::ComputeBinding, 2> combine_bindings{
+      binding(partials), binding(token)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::ArgReduceCombine,
+      combine_bindings,
+      params,
+      params.output_size);
+  encoder.add_temporary(partials);
+}
+
 bool GreedyQuantizedArgmax::use_fallback(Stream s) {
   return s.device == Device::cpu;
 }

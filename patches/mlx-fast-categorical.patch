@@ -1,0 +1,145 @@
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -694,4 +694,15 @@
+     float softcap = 0.0f,
+     StreamOrDevice s = {});
+ 
++// Sampled tokens of last-axis logits rows under the gumbel-max trick:
++// argmax(gumbel + logits, axis) per row, with the gumbel draw taken
++// from `key` (or the default key sequence when nullopt). A backend may
++// run the whole draw + reduce in one fused dispatch pair; the composed
++// fallback reproduces random::categorical's elementwise chain exactly.
++MLX_API array categorical_gumbel_argmax(
++    const array& logits,
++    int axis,
++    const std::optional<array>& key = std::nullopt,
++    StreamOrDevice s = {});
++
+ } // namespace mlx::core::fast
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -7,6 +7,7 @@
+ #include "mlx/fast.h"
+ #include "mlx/fast_primitives.h"
+ #include "mlx/ops.h"
++#include "mlx/random.h"
+ #include "mlx/transforms.h"
+ #include "mlx/transforms_impl.h"
+ 
+@@ -4445,4 +4446,42 @@
+       {x, w, scales, biases})[0];
+ }
+ 
++array categorical_gumbel_argmax(
++    const array& logits,
++    int axis,
++    const std::optional<array>& key,
++    StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  if (logits.ndim() < 1 || axis != logits.ndim() - 1) {
++    throw std::invalid_argument(
++        "[categorical_gumbel_argmax] axis must be the last dimension.");
++  }
++  const int64_t n = logits.shape(axis);
++  const size_t rows = n > 0 ? logits.size() / static_cast<size_t>(n) : 0;
++  auto fallback = [axis, s](std::vector<array> in) {
++    auto g = random::gumbel(in[0].shape(), float32, in[1], s);
++    return std::vector<array>{argmax(add(g, in[0], s), axis, false, s)};
++  };
++  auto key_array = key ? *key : random::KeySequence::default_().next();
++  const bool routed = n > 0 && rows >= 1 &&
++      logits.size() == rows * static_cast<size_t>(n) &&
++      (logits.dtype() == float32 || logits.dtype() == float16 ||
++       logits.dtype() == bfloat16) &&
++      key_array.dtype() == uint32 && key_array.size() == 2 &&
++      !CategoricalGumbelArgmax::use_fallback(s);
++  if (!routed) {
++    return fallback({logits, key_array})[0];
++  }
++  Shape out_shape(logits.shape().begin(), logits.shape().end() - 1);
++  return array::make_arrays(
++      {std::move(out_shape)},
++      {uint32},
++      std::make_shared<CategoricalGumbelArgmax>(s, fallback),
++      {logits, key_array})[0];
++}
++
++bool CategoricalGumbelArgmax::is_equivalent(const Primitive& other) const {
++  return typeid(other) == typeid(CategoricalGumbelArgmax);
++}
++
+ } // namespace mlx::core::fast
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -1818,4 +1818,21 @@
+   float softcap_;
+ };
+ 
++class CategoricalGumbelArgmax : public Custom {
++ public:
++  CategoricalGumbelArgmax(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback)
++      : Custom(stream, std::move(fallback)) {}
++  static bool use_fallback(Stream s);
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
++    throw std::runtime_error("NYI");
++  }
++  void eval_gpu(
++      const std::vector<array>& inputs,
++      std::vector<array>& outputs) override;
++  DEFINE_NAME(CategoricalGumbelArgmax);
++  bool is_equivalent(const Primitive& other) const override;
++};
++
+ } // namespace mlx::core::fast
+--- a/mlx/random.cpp
++++ b/mlx/random.cpp
+@@ -4,6 +4,7 @@
+ #include <cmath>
+ #include <sstream>
+ 
++#include "mlx/fast.h"
+ #include "mlx/linalg.h"
+ #include "mlx/ops.h"
+ #include "mlx/primitives.h"
+@@ -424,6 +425,16 @@
+     return categorical_inverse_cdf(reshape(logits, {n}, s), shape, key, s);
+   }
+ 
++  // The fused sampler covers the whole gumbel+argmax branch: a single
++  // draw per last-axis row, requested with the natural reduced shape.
++  // For that contract gumbel_shape == logits.shape() and the argmax
++  // offset == axis, which is exactly what the fast op reproduces.
++  if (logits.ndim() >= 1 && axis == logits.ndim() - 1 &&
++      shape.size() == logits.shape().size() - 1 &&
++      std::equal(shape.begin(), shape.end(), logits.shape().begin())) {
++    return fast::categorical_gumbel_argmax(logits, axis, key, s);
++  }
++
+   auto gumbel_shape = shape;
+   auto offset = axis + shape.size() - logits.ndim() + 1;
+   gumbel_shape.insert(gumbel_shape.begin() + offset, logits.shape(axis));
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -238,6 +238,7 @@
+ NO_GPU_MULTI(QuantizedSdpaDecode)
+ NO_GPU_USE_FALLBACK(ErgoMoeCombine)
+ NO_GPU_USE_FALLBACK(ErgoPostResNorm)
++NO_GPU_USE_FALLBACK(CategoricalGumbelArgmax)
+ NO_GPU_USE_FALLBACK(QmmQ4Top1)
+ } // namespace fast
+ 
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -1392,4 +1392,10 @@
+         "unpadded_n"_a = 0,
+         "softcap"_a = 0.0f,
+         "stream"_a = nb::none());
++  m.def("categorical_gumbel_argmax",
++        &mlx::core::fast::categorical_gumbel_argmax,
++        "logits"_a, "axis"_a,
++        nb::kw_only(),
++        "key"_a = nb::none(),
++        "stream"_a = nb::none());
+ }
