@@ -25359,6 +25359,26 @@ void rope_trig_gate(
     for (size_t i = 0; i < offset.size(); ++i) {
       worst_offset = std::max(worst_offset, std::abs(static_cast<float>(values[i])));
     }
+  } else if (offset.dtype() == int32 && offset.flags().row_contiguous) {
+    // A lazy vector offset (e.g. the per-layer `cache.offset += n` left
+    // over in a batched decode graph) would otherwise spend abs, max and
+    // astype dispatches to build the bound on device, then pay the same
+    // synchronize to read it back. Settle the offset itself, order it
+    // with the same synchronize, and reduce the [B] i32 values on the
+    // host: identical result, three fewer dispatches per call.
+    settle({offset});
+    omarchy::get_command_encoder(stream).synchronize("rope_offset_vector");
+    const int32_t* values = offset.data<int32_t>();
+    // Reduce in int32 with wrapped abs so the int->float cast sees the
+    // same values the device chain produced, including INT32_MIN.
+    int32_t worst_i32 = std::numeric_limits<int32_t>::min();
+    for (size_t i = 0; i < offset.size(); ++i) {
+      const int32_t v = values[i];
+      const int32_t a =
+          v < 0 ? (v == std::numeric_limits<int32_t>::min() ? v : -v) : v;
+      worst_i32 = std::max(worst_i32, a);
+    }
+    worst_offset = static_cast<float>(worst_i32);
   } else {
     array offset_worst =
         astype(max(abs(offset, stream), stream), float32, stream);
