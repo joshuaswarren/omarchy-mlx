@@ -12352,6 +12352,18 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       coopmat_caps.cooperative_matrix_f32_8 && coopmat_shape_advertised &&
       coopmat_caps.subgroup_size == 32u && !coopmat_disabled &&
       kQmmCoopmatSharedBytes <= coopmat_caps.max_compute_shared_memory_size;
+  // The CMAT16 route's measured crossover (RX 7600 ABBA,
+  // receipts/2026-12-06-radv-coopmat-gate-map): a wash at matrix_m ~530,
+  // 2.17x at ~2060. The reachability that suppresses the FMA route and
+  // the dispatch arm share this floor, so a sub-floor prefill keeps the
+  // FMA route instead of falling through to the generic tile.
+  constexpr uint32_t kQmmCmat16F16xMinM = 1024u;
+  const uint32_t cmat16_min_m = [] {
+    const char* e = omarchy::env_str("MLX_OMARCHY_QMM_CMAT16_MIN_M");
+    return e != nullptr && e[0] != '\0'
+        ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10))
+        : kQmmCmat16F16xMinM;
+  }();
   // 16x16x16 fp16-operand twin (shaders/qmm_coopmat.comp -DCMAT16): the
   // route for devices whose coopmat list has no fp32 8x8x8 shape but
   // lists the subgroup 16x16x16 fp16 x fp16 -> fp32 entry (what NVIDIA's
@@ -12368,6 +12380,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           coopmat_caps.cooperative_matrix_shapes,
           omarchy::qmm_prefill_coopmat_shape_f16x16());
   bool coopmat16_reachable =
+      x.shape(-2) >= static_cast<int>(cmat16_min_m) &&
       !coopmat_reachable && tile_path && rb_enabled && q4_g64_transpose &&
       out.dtype() == bfloat16 && x.ndim() >= 2 && x.shape(-2) > 1 &&
       coopmat_caps.cooperative_matrix_bf16 && coopmat16_shape_advertised &&
@@ -14162,18 +14175,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       // (bf16 x staged as fp16, fp32 accumulator), enabled where the
       // device advertises the fp16-operand 16x16x16 shape instead of the
       // bf16 one (RADV RDNA3). Kill-switch: MLX_OMARCHY_NO_COOPMAT16.
-      // Measured crossover (RX 7600 ABBA, receipts/2026-12-06): the
-      // route is a wash at matrix_m ~530 and 2.17x at ~2060 — confine
-      // the arm to its measured-win region. MLX_OMARCHY_QMM_CMAT16_MIN_M
-      // overrides the threshold for tests.
-      constexpr uint32_t kQmmCmat16F16xMinM = 1024u;
-      const uint32_t cmat16_min_m = [] {
-        const char* e = omarchy::env_str("MLX_OMARCHY_QMM_CMAT16_MIN_M");
-        return e != nullptr && e[0] != '\0'
-            ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10))
-            : kQmmCmat16F16xMinM;
-      }();
-      if (coopmat16_f16x_reachable && params.matrix_m >= cmat16_min_m) {
+      if (coopmat16_f16x_reachable &&
+          params.matrix_m >= cmat16_min_m) {
         if ((params.lhs_offset | params.output_offset) & 1u) {
           omarchy::unsupported(tag + " coopmat16 operand alignment", out);
         }
