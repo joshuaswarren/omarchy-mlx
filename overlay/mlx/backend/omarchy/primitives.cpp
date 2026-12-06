@@ -6917,12 +6917,15 @@ static omarchy::ComputeKernel select_qmv_batch8_wide_kernel(
   // batch8 2W kernel (one x window read per workgroup instead of one per
   // slot; bit-identical output). Experimental, off by default. bf16 only;
   // the f32 builds have no xstage twin.
-  // MLX_OMARCHY_QMV_B8_F16XS: f16x2 staged-convert twin of the batch8 2W
-  // kernel (bf16 x converts to f16x2 in the shared stage; f16x2 fma chains).
-  // Default-on where the device advertises shader_float16, =0 kills.
-  // Accuracy-verified vs the serial chain (f16 rounding), bf16 only.
+  // MLX_OMARCHY_QMV_B8_F16XS=1 swaps in the f16x2 staged-convert twin of
+  // the batch8 2W kernel (bf16 x converts to f16x2 in the shared stage;
+  // f16x2 fma chains, per-quad f32 widen). ~9% faster N=8 batched decode
+  // on G13C, but NOT bit-identical to the serial chain (f16 products and
+  // input_sum halves round; greedy decode can diverge), so it is opt-in:
+  // off by default, =1 enables, and it still requires the device to
+  // advertise shader_float16. bf16 only.
   if (!f32 && fast_2w && rows == 8u && shader_f16 &&
-      decode_path_override("MLX_OMARCHY_QMV_B8_F16XS") != 0) {
+      decode_path_override("MLX_OMARCHY_QMV_B8_F16XS") > 0) {
     return omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8F16XsBF16;
   }
   if (!f32 && fast_2w && rows == 8u &&

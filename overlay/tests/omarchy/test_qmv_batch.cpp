@@ -509,7 +509,7 @@ TEST_CASE("wide R2S8 exact-row batch-5..8 GEMV dispatches per row count, honors 
     return;
   }
   // These kernel-name and 0-ULP expectations pin the stock bf16 twins: keep
-  // the default-on f16x2 staged-convert variant off for the whole case.
+  // the opt-in f16x2 staged-convert variant off for the whole case.
   setenv("MLX_OMARCHY_QMV_B8_F16XS", "0", 1);
   // N%8==0 makes K=2304 a 2W shape since the K%64 unlock (#1696), so the
   // W1 weight uses a non-%8 N; q_2w64 pins the aligned-K=2304 -> 2W route.
@@ -646,7 +646,7 @@ TEST_CASE("wide R2S8 exact-row batch-5..8 GEMV dispatches per row count, honors 
   unsetenv("MLX_OMARCHY_QMV_B8_F16XS");
 }
 
-TEST_CASE("f16x2 staged-convert batch-8 GEMV is default-on under shader_float16, honors its kill switch, and stays within bf16-out accuracy") {
+TEST_CASE("f16x2 staged-convert batch-8 GEMV is opt-in under shader_float16, honors its switch, and stays within bf16-out accuracy") {
   if (!have_gpu()) return;
   Stream s = gpu_stream();
   const auto& caps = omarchy::device(s.device.index).capabilities();
@@ -677,20 +677,27 @@ TEST_CASE("f16x2 staged-convert batch-8 GEMV is default-on under shader_float16,
     omarchy::get_command_encoder(s).synchronize();
     return out;
   };
-  // Default-on: both [8,1,K] and [1,8,K] land the f16x2 variant.
+  // Opt-in: unset keeps the stock kernel on both [8,1,K] and [1,8,K].
+  CHECK(ran(traced_kernels([&] { qmm(x8); }),
+            omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8BF16));
+  CHECK_FALSE(ran(traced_kernels([&] { short_pass(x1t8, q, "8", s); }), f16xs));
+  array ref_b = qmm(x8);
+  array ref_t = short_pass(x1t8, q, "8", s);
+  // =1 enables the f16x2 variant on both shapes.
+  setenv("MLX_OMARCHY_QMV_B8_F16XS", "1", 1);
   CHECK(ran(traced_kernels([&] { qmm(x8); }), f16xs));
   CHECK(ran(traced_kernels([&] { short_pass(x1t8, q, "8", s); }), f16xs));
-  // Kill switch restores the stock kernel.
+  array out_b = qmm(x8);
+  array out_t = short_pass(x1t8, q, "8", s);
+  // An explicit =0 also keeps the stock kernel.
   setenv("MLX_OMARCHY_QMV_B8_F16XS", "0", 1);
   CHECK(ran(traced_kernels([&] { qmm(x8); }),
             omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8BF16));
-  array ref_b = qmm(x8);
-  array ref_t = short_pass(x1t8, q, "8", s);
   unsetenv("MLX_OMARCHY_QMV_B8_F16XS");
   // Accuracy vs the stock chain (bit-identical to serial GEMV): f16 rounding
   // stays well inside bf16-out tolerance at decode magnitudes.
-  for (auto& pair : {std::pair<array, array>{qmm(x8), ref_b},
-                     std::pair<array, array>{short_pass(x1t8, q, "8", s), ref_t}}) {
+  for (auto& pair : {std::pair<array, array>{out_b, ref_b},
+                     std::pair<array, array>{out_t, ref_t}}) {
     array d = abs(subtract(pair.first, pair.second, s));
     float denom = max(abs(pair.second), s).item<float>();
     float rel = max(d, s).item<float>() / denom;
