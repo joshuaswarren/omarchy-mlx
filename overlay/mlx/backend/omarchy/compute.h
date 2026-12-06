@@ -192,6 +192,7 @@ enum class ComputeKernel : uint16_t {
   SearchSortedBF16,
   SearchSortedI32,
   SearchSortedU32,
+  SearchSortedI64,
   ReduceGeneralF32,
   ReduceGeneralF16,
   ReduceGeneralBF16,

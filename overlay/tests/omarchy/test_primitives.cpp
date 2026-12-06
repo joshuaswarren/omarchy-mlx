@@ -5174,6 +5174,31 @@ TEST_CASE("searchsorted matches the upstream binary search on both sides") {
       stream);
 }
 
+TEST_CASE("searchsorted int64 rides the two-word biased compare") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+
+  // The i64 kernel packs each element as little-endian uint pairs and
+  // orders them by XOR-ing the high word with 0x80000000. The sign
+  // boundary (+/-2^62) plus the -1/0 pair pin that bias: their high words
+  // straddle 0x80000000 and would misorder under a plain unsigned
+  // compare. Duplicates make left and right differ; the below-min and
+  // above-max queries pin the clamped ends.
+  constexpr int64_t p62 = 1LL << 62;
+  std::vector<int64_t> sv = {-p62, -1, 0, 1, p62};
+  array sorted(sv.begin(), Shape{5}, int64);
+
+  std::vector<int64_t> vv = {-p62 - 1, -2, -1, 1, p62, p62 + 1};
+  array values(vv.begin(), Shape{6}, int64);
+
+  array left = searchsorted(sorted, values, "left", stream);
+  check_indices(left, {0, 1, 1, 3, 4, 5}, stream);
+  array right = searchsorted(sorted, values, "right", stream);
+  check_indices(right, {0, 1, 2, 4, 5, 5}, stream);
+}
+
 TEST_CASE("categorical samples in range with a pinned key over 32 classes") {
   if (!compute_available()) {
     return;
