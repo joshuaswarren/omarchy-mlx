@@ -24573,7 +24573,7 @@ void LayerNorm::eval_gpu(
   // the scalar kernel's 256-lane sum/sumsq trees with 8 virtual lanes per
   // physical lane, fused into one input pass, four rows per 128-thread
   // workgroup, bit-identical. MLX_OMARCHY_LAYERNORM_SG=0 restores
-  // fast_norm.comp.
+  // fast_norm.comp; =2 force-admits every shape (A/B measurement).
   const char* ln_sg_env = omarchy::env_str("MLX_OMARCHY_LAYERNORM_SG");
   const bool ln_sg_allowed =
       ln_sg_env == nullptr || ln_sg_env[0] != '0';
@@ -24589,7 +24589,7 @@ void LayerNorm::eval_gpu(
   // coarser workgroups cost a few percent; past ~16K rows the grid is
   // DRAM-bound and the scalar kernel's 1-row stream is even or better.
   const bool ln_sg_shape =
-      (ln_sg_env != nullptr && ln_sg_env[0] == '2') ||
+      (ln_sg_env != nullptr && ln_sg_env[0] == '2' && ln_sg_env[1] == '\0') ||
       (row_length <= 512u && params.output_size >= 512u &&
        params.output_size <= 16384u);
   const bool ln_sg_ready =
