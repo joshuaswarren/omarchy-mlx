@@ -2284,6 +2284,72 @@ TEST_CASE("qmm residual norm default: shape, device capabilities and overrides")
   omarchy::env_note_eval();
 }
 
+TEST_CASE("eager q4 decode gemv residual+norm fold f16 at width 3072") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // f16 tape at Llama-3.2-3B hidden width: the fold rides
+  // QmmVecQ4ResNormF16R2S8 and its epilogue mirrors the FastTrioNormF16 /
+  // FastRmsNormF16 256-thread shared tree (params bit 26). Fold on vs off
+  // must stay bit-exact and collapse qmm + residual-add + norm into one
+  // dispatch.
+  const int k = 3072;
+  const int n = 3072;
+  auto down = make_linear(n, k, float16, stream);
+  array h = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      float16, stream);
+  h.eval();
+  array resid = astype(
+      random::normal(Shape{1, 1, n}, float32, std::nullopt, stream),
+      float16, stream);
+  array nw = astype(
+      random::normal(Shape{n}, float32, std::nullopt, stream), float16,
+      stream);
+  resid.eval();
+  nw.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    array d = project(h, down, stream);
+    array sum = add(resid, d, stream);
+    return std::vector<array>{sum, fast::rms_norm(sum, nw, 1e-5f, stream)};
+  };
+  const bool fold_admits = omarchy::qmm_residual_norm_enabled(
+      omarchy::device().capabilities(), n, false);
+
+  setenv("MLX_OMARCHY_QMM_RESIDUAL_NORM", "0", 1);
+  omarchy::env_note_eval();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1]});
+  sync_stream(stream);
+  uint64_t per_node = counters().vk_compute_dispatches.load() - before;
+
+  setenv("MLX_OMARCHY_QMM_RESIDUAL_NORM", "1", 1);
+  omarchy::env_note_eval();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1]});
+  sync_stream(stream);
+  uint64_t fused = counters().vk_compute_dispatches.load() - before;
+
+  if (fold_admits) {
+    CHECK_EQ(per_node, 2);
+    CHECK_EQ(fused, 1);
+  } else {
+    CHECK_EQ(fused, per_node);
+  }
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    INFO("output ", i);
+    expect_bit_exact(baseline[i], candidate[i], stream);
+  }
+  unsetenv("MLX_OMARCHY_QMM_RESIDUAL_NORM");
+  omarchy::env_note_eval();
+}
+
 TEST_CASE("eager q4 decode gemv residual+norm fold at width 1024") {
   if (!compute_available()) {
     return;
@@ -2335,8 +2401,10 @@ TEST_CASE("eager q4 decode gemv residual+norm fold at width 1024") {
   sync_stream(stream);
   uint64_t fused = counters().vk_compute_dispatches.load() - before;
 
+  // Composed is 2 dispatches: the residual add already rides the
+  // group's add epilogue, so the baseline is group + standalone norm.
   if (fold_admits) {
-    CHECK_EQ(per_node, 3);
+    CHECK_EQ(per_node, 2);
     CHECK_EQ(fused, 1);
   } else {
     CHECK_EQ(fused, per_node);
