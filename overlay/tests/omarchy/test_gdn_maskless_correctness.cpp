@@ -644,6 +644,7 @@ TEST_CASE("GDN recur8 staged route matches fp64 reference") {
   EnvGuard guard8("MLX_OMARCHY_GDN_RECUR8", "1");
   EnvGuard g8r2("MLX_OMARCHY_GDN_RECUR8_R2", "0");
   EnvGuard staged("MLX_OMARCHY_GDN_RECUR8_STAGED", "1");
+  EnvGuard r16off("MLX_OMARCHY_GDN_RECUR16", "0");
   Stream stream = gpu_stream();
   for (int rep : {1, 2, 3}) {
     for (int T : {128, 129, 143, 144, 352, 512, 519}) {
@@ -666,10 +667,13 @@ TEST_CASE("GDN recur8 staged is bit-identical to recur8") {
   // STAGED=0 (direct global loads) must produce the same y and state
   // bit for bit. RECUR8_R2=0 keeps the comparison inside the recur8
   // family — r2 is default-on on G16S and would otherwise replace both
-  // arms, making the equality check vacuous.
+  // arms, making the equality check vacuous. RECUR16=0 does the same
+  // job for recur16, which is default-on and outranks staged where its
+  // output-offset gate holds.
   EnvGuard guard32("MLX_OMARCHY_GDN_RECUR32", "1");
   EnvGuard guard8("MLX_OMARCHY_GDN_RECUR8", "1");
   EnvGuard g8r2("MLX_OMARCHY_GDN_RECUR8_R2", "0");
+  EnvGuard r16off("MLX_OMARCHY_GDN_RECUR16", "0");
   Stream stream = gpu_stream();
   auto run_case = [&](int T, int rep) {
     const int Hv = kHk * rep;
