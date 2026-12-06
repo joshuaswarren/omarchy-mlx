@@ -40,9 +40,15 @@ int main() {
   fails += check(
       vram_activation_memory_type(false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, discrete, 7) == UINT32_MAX,
       "discrete with opt-in OFF refuses DEVICE_LOCAL activation path");
+  // UMA policy (2026-12-05 G13C 35B OOM): integrated parts now take the
+  // staged-upload route when a staging type exists; heap[1] sysmem is the
+  // working resident target on the M1 Max.
   fails += check(
-      vram_activation_memory_type(true, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, discrete, 7) == UINT32_MAX,
-      "integrated/UMA GPU never uses discrete staging path");
+      vram_activation_memory_type(true, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, discrete, 7) != UINT32_MAX,
+      "integrated/UMA GPU with staging available selects the route (heap[1] sysmem resident)");
+  fails += check(
+      vram_activation_memory_type(false, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, discrete, 7) == UINT32_MAX,
+      "integrated/UMA keeps the kill switch: opt-in OFF refuses the path");
   fails += check(
       vram_activation_memory_type(true, VK_PHYSICAL_DEVICE_TYPE_CPU, discrete, 7) == UINT32_MAX,
       "software CPU Vulkan never uses discrete staging path");
@@ -457,8 +463,8 @@ int main() {
       device_local_activations_default(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, -1),
       "discrete GPU defaults the device-local activation route ON");
   fails += check(
-      !device_local_activations_default(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, -1),
-      "integrated (Apple) GPUs keep the opt-in: env unset stays off");
+      device_local_activations_default(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, -1),
+      "integrated (Apple) UMA defaults the route ON: 35B oQ4e needs heap[1] sysmem (2026-12-05 G13C OOM receipt)");
   fails += check(
       !device_local_activations_default(VK_PHYSICAL_DEVICE_TYPE_CPU, -1),
       "software Vulkan keeps the opt-in: env unset stays off");
