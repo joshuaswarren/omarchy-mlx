@@ -625,6 +625,7 @@
 #include "qmm_coopmat_c16_bf16_m128.h"
 #include "qmm_coopmat_c16_bf16_m128_k32.h"
 #include "qmm_coopmat_c16_bf16_m128_k64.h"
+#include "qmm_coopmat_c16_bf16_m128_k32_n64.h"
 #include "qmm_coopmat_m16_bf16.h"
 #include "qmm_coopmat_x32.h"
 #include "qmm_coopmat_m16_x32.h"
@@ -1667,6 +1668,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmPrefillCoopmat16BF16M128:
     case ComputeKernel::QmmPrefillCoopmat16BF16M128K32:
     case ComputeKernel::QmmPrefillCoopmat16BF16M128K64:
+    case ComputeKernel::QmmPrefillCoopmat16BF16M128K32N64:
     case ComputeKernel::ErgoMoeInvRmsBF16:
     case ComputeKernel::ErgoMoeInvRmsF16:
     case ComputeKernel::ErgoPostResNormBF16:
@@ -2881,6 +2883,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_coopmat_c16_bf16_m128_k64,
           qmm_coopmat_c16_bf16_m128_k64_size};
+    case ComputeKernel::QmmPrefillCoopmat16BF16M128K32N64:
+      return {
+          qmm_coopmat_c16_bf16_m128_k32_n64,
+          qmm_coopmat_c16_bf16_m128_k32_n64_size};
     case ComputeKernel::QmmPrefillCoopmatM16BF16:
       return {qmm_coopmat_m16_bf16, qmm_coopmat_m16_bf16_size};
     case ComputeKernel::QmmPrefillCoopmatBF16X32:

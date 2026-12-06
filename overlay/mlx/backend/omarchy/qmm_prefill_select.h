@@ -569,25 +569,60 @@ inline uint32_t qmm_cmat16_stepk_requested() {
   return qmm_cmat16_stepk_default();
 }
 
+inline constexpr uint32_t qmm_cmat16_tilen_default() {
+  return 32u;
+}
+
+// Per-device TILE_N override for the fp16-x CMAT16 arm:
+// MLX_OMARCHY_QMM_CMAT16_TILEN=32|64 forces the column tile the
+// N64-vs-N32 experiment needs; anything else keeps the default. The
+// wider column strip amortizes each staged x pass and halves the
+// n-group dispatch count; the k chain is unchanged, so output is
+// bit-identical.
+inline uint32_t qmm_cmat16_tilen_requested() {
+  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_CMAT16_TILEN");
+  if (env != nullptr && env[0] != '\0') {
+    const std::string v(env);
+    if (v == "64") {
+      return 64u;
+    }
+    if (v == "32") {
+      return 32u;
+    }
+  }
+  return qmm_cmat16_tilen_default();
+}
+
 // Workgroup lanes the CMAT16 row tile needs (SG4 = 128, SG8 = 256).
 inline uint32_t qmm_cmat16_lanes(uint32_t rows) {
   return rows == 128u ? 256u : rows == 64u ? 128u : 64u;
 }
 
 // Shared-memory bytes a CMAT16 build stages: x_s rows*step_k fp16, w_s
-// step_k*32 fp16, and the 2 x 16 x 16 fp32 drain tile. The shipped
-// 32-row K16 build is 4096 bytes (kQmmCoopmat16SharedBytes).
-inline uint32_t qmm_cmat16_shared_bytes(uint32_t rows, uint32_t step_k) {
-  return (rows * step_k + step_k * 32u) * 2u + 2u * 16u * 16u * 4u;
+// step_k*tile_n fp16, and the tile_n/16 x 16 x 16 fp32 drain tile. The
+// shipped 32-row K16 build is 4096 bytes (kQmmCoopmat16SharedBytes);
+// the 128-row K32 N32 default is 12288, N64 16384.
+inline uint32_t qmm_cmat16_shared_bytes(
+    uint32_t rows,
+    uint32_t step_k,
+    uint32_t tile_n = 32u) {
+  return (rows * step_k + step_k * tile_n) * 2u +
+      (tile_n / 16u) * 16u * 16u * 4u;
 }
 
-// The CMAT16 build a (rows, step_k) request maps to; the shader guards
-// 64 rows to SG4 and 128 to SG8, so the lane count is implied.
+// The CMAT16 build a (rows, step_k, tile_n) request maps to; the shader
+// guards 64 rows to SG4 and 128 to SG8, so the lane count is implied.
+// TILE_N=64 is compiled only for the M128K32 SG8 arm; any other
+// combination falls back to the N32 twin of that (rows, step_k).
 inline omarchy::ComputeKernel qmm_cmat16_kernel(
     uint32_t rows,
-    uint32_t step_k) {
+    uint32_t step_k,
+    uint32_t tile_n = 32u) {
   using K = omarchy::ComputeKernel;
   if (rows == 128u) {
+    if (tile_n == 64u && step_k == 32u) {
+      return K::QmmPrefillCoopmat16BF16M128K32N64;
+    }
     return step_k == 64u ? K::QmmPrefillCoopmat16BF16M128K64
         : step_k == 32u  ? K::QmmPrefillCoopmat16BF16M128K32
                          : K::QmmPrefillCoopmat16BF16M128;

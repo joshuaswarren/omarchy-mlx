@@ -14192,33 +14192,44 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                 omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
                 (c16_hw.subgroup_size == 32u ||
                  c16_hw.subgroup_size_32_admitted_max_wg >= 64u));
-        // RADV RDNA3 experiment: STEP_K=64 halves the staged-K barrier
-        // count against the NVIDIA-tuned 32 default (w7G's route gate).
+        // RADV RDNA3 experiments: STEP_K=64 halves the staged-K barrier
+        // count, TILE_N=64 doubles the column strip each staged x pass
+        // covers, both against the NVIDIA-tuned defaults (w7G's route
+        // gate).
         uint32_t c16_rows = omarchy::qmm_cmat16_rows_default();
         uint32_t c16_step_k = omarchy::qmm_cmat16_stepk_requested();
+        uint32_t c16_tile_n = omarchy::qmm_cmat16_tilen_requested();
+        // TILE_N=64 exists only as the M128K32 SG8 build; a wider tile
+        // request alongside another (rows, step_k) pick falls back to
+        // that pick's N32 kernel.
+        if (c16_tile_n == 64u && (c16_rows != 128u || c16_step_k != 32u)) {
+          c16_tile_n = 32u;
+        }
         const uint32_t c16_lanes = omarchy::qmm_cmat16_lanes(c16_rows);
         if (c16_lanes > coopmat_caps.max_compute_work_group_invocations ||
             c16_lanes > coopmat_caps.max_compute_work_group_size[0] ||
-            omarchy::qmm_cmat16_shared_bytes(c16_rows, c16_step_k) >
+            omarchy::qmm_cmat16_shared_bytes(
+                c16_rows, c16_step_k, c16_tile_n) >
                 coopmat_caps.max_compute_shared_memory_size) {
           c16_rows = 32u;
           c16_step_k = 16u;
+          c16_tile_n = 32u;
         }
         const omarchy::ComputeKernel c16_kernel =
-            omarchy::qmm_cmat16_kernel(c16_rows, c16_step_k);
+            omarchy::qmm_cmat16_kernel(c16_rows, c16_step_k, c16_tile_n);
         dispatch_qmm_out_rows(
             encoder,
             out,
             bindings,
             params,
-            [&, c16_kernel, c16_rows](
+            [&, c16_kernel, c16_rows, c16_tile_n](
                 std::span<const omarchy::ComputeBinding> cb,
                 const omarchy::ComputeParams& cp) {
               encoder.dispatch_compute(
                   c16_kernel,
                   cb,
                   cp,
-                  std::min((cp.matrix_n + 31u) / 32u,
+                  std::min((cp.matrix_n + c16_tile_n - 1u) / c16_tile_n,
                            omarchy::kMaxComputeGroupCountX),
                   std::min((cp.matrix_m + c16_rows - 1u) / c16_rows,
                            omarchy::kMaxComputeGroupCountX),

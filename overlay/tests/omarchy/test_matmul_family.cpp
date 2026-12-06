@@ -749,6 +749,9 @@ TEST_CASE("CMAT16 tile builds pin 32-lane subgroups on wave64 drivers") {
   CHECK(kernel_subgroup32_workgroup(
             ComputeKernel::QmmPrefillCoopmat16BF16M128K64) ==
         qmm_cmat16_lanes(128u));
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::QmmPrefillCoopmat16BF16M128K32N64) ==
+        qmm_cmat16_lanes(128u));
   // The route default tile and its pin agree by construction.
   CHECK(kernel_subgroup32_workgroup(omarchy::qmm_cmat16_kernel(
             rows, omarchy::qmm_cmat16_stepk_default())) ==
