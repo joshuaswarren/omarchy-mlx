@@ -1065,10 +1065,11 @@ TEST_CASE("FastAddRmsNormF16Sg is bit-identical to the composed f16 Add+RMSNorm 
   // (MLX_OMARCHY_ADD_NORM_F16_SG=0), so the composed BinaryVecF16 Add +
   // f16 norm runs — the reference the fused kernel must match 0-ULP on
   // BOTH outputs. 4097 rows exercises the 4-row workgroup tail at an
-  // admitted grid; 997 rows sits below the rows>=4096 admission floor
-  // and 4096+/12288 widths sit above the width<=2048 gate — all pins.
-  const int widths[] = {64, 96, 128, 192, 320, 384, 512, 896, 2048, 4096,
-                        8192, 12288};
+  // admitted grid; 997 rows sits below the rows>=4096 admission floor,
+  // 64/96 widths sit below the 128-width floor and 1536+ widths sit
+  // above the width<=1024 gate — all pins.
+  const int widths[] = {64, 96, 128, 192, 320, 384, 512, 896, 1536, 2048,
+                        4096, 8192, 12288};
   const int rows_list[] = {4096, 4097, 997};
   for (int rows : rows_list) {
     for (int width : widths) {
@@ -1136,11 +1137,11 @@ TEST_CASE("FastAddRmsNormF16Sg is bit-identical to the composed f16 Add+RMSNorm 
       expect_exact(got_norm, ref_norm, "FastAddRmsNormF16Sg vector weight");
       expect_exact(got_sc, ref_sc, "FastAddRmsNormF16Sg scalar weight");
       if (sg_ready) {
-        // rows >= 4096 AND width <= 2048 must dispatch the fused
-        // kernel; anything outside that domain keeps the composed
-        // pair (the pin reads the norm dispatch, which is a different
-        // kernel id in both cases).
-        if (rows >= 4096 && width <= 2048) {
+        // rows >= 4096 AND 128 <= width <= 1024 must dispatch the
+        // fused kernel; anything outside that domain keeps the
+        // composed pair (the pin reads the norm dispatch, which is a
+        // different kernel id in both cases).
+        if (rows >= 4096 && width >= 128 && width <= 1024) {
           CHECK_EQ(
               last_kernel,
               static_cast<int64_t>(
