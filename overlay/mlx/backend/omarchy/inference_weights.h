@@ -104,8 +104,9 @@ inline uint32_t weight_memory_type_for_size(
     uint32_t types,
     size_t bytes,
     size_t live_weight_bytes = 0) {
-  if (device_type != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
-      staging_memory_type(memory, UINT32_MAX) == UINT32_MAX) {
+  // UMA (integrated) parts: same staged-upload allowance as
+  // weight_memory_type above — heap[1] sysmem is the resident target.
+  if (staging_memory_type(memory, UINT32_MAX) == UINT32_MAX) {
     return UINT32_MAX;
   }
   // Saturating: a budget this large cannot fit any heap anyway.
@@ -148,8 +149,11 @@ inline uint32_t weight_memory_type(
     VkPhysicalDeviceType device_type,
     const VkPhysicalDeviceMemoryProperties& memory,
     uint32_t types) {
-  if (device_type != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
-      staging_memory_type(memory, UINT32_MAX) == UINT32_MAX) {
+  // UMA (integrated) parts: allow the staged-upload route when a host
+  // visible staging type exists. The M1 Max G13C 35B load OOM (2026-12-05)
+  // was the DEVICE_LOCAL heap[0] (23.66 GiB) monolith; heap[1] sysmem
+  // (46.77 GiB) is the working resident target via this route.
+  if (staging_memory_type(memory, UINT32_MAX) == UINT32_MAX) {
     return UINT32_MAX;
   }
   return local_device_memory_type(memory, types);
