@@ -14327,13 +14327,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       // happen. 16/32-row tiles only: the 64/128-row twins need the
       // shared budget for the B tile, and only the FullN builds have
       // staged twins (a non-FullN pick would bind raw bf16 x to an
-      // X_F32 direct-load kernel). Unset or 0 keeps the widen +
-      // direct-load route; any other value stages where this
-      // table covers the (rows, format, full_n) pick.
-      const bool xbf16_staged = [&] {
-        const char* e = omarchy::env_str("MLX_OMARCHY_QMM_XBF16");
-        return e != nullptr && e[0] != '\0' && e[0] != '0';
-      }() &&
+      // X_F32 direct-load kernel). On by default where this table
+      // covers the (rows, format, full_n) pick; =0 restores the
+      // widen + direct-load route.
+      const bool xbf16_staged =
+          decode_path_override("MLX_OMARCHY_QMM_XBF16") != 0 &&
           (coopmat_rows == 16u || coopmat_rows == 32u) &&
           bits_ == 4 && full_n &&
           (group_size_ == 64 || group_size_ == 32);

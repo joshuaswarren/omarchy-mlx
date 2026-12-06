@@ -4912,7 +4912,11 @@ TEST_CASE("batched quantized_matmul is bit-identical per batch row alone") {
             K::QmmPrefillCoopmatBF16X32FullNTwoN,
             K::QmmPrefillCoopmatBF16X32FullNChunk,
             K::QmmPrefillCoopmatBF16X32FullNLdsPad,
-            K::QmmPrefillCoopmatBF16X32FullNChunkPad};
+            K::QmmPrefillCoopmatBF16X32FullNChunkPad,
+            K::QmmPrefillCoopmatBF16Xbf16FullN,
+            K::QmmPrefillCoopmatM16BF16Xbf16FullN,
+            K::QmmPrefillCoopmatBF16Xbf16FullNQ4G32,
+            K::QmmPrefillCoopmatM16BF16Xbf16FullNQ4G32};
         std::fflush(stderr);
         int saved = ::dup(::fileno(stderr));
         FILE* cap = std::fopen("/tmp/qmm_batch_route_cap.log", "w");
@@ -5064,24 +5068,31 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
   struct Pin {
     int m, n;
     const char* env_name;
+    const char* env_value;
+    const char* env_name2;
+    const char* env_value2;
     omarchy::ComputeKernel expected;
     const char* label;
   };
   // The M16 full-n route defaults to the LDS-padded build on G14C and to the
-  // plain build elsewhere (primitives.cpp, default_pad).
+  // plain build elsewhere (primitives.cpp, default_pad). Every pin of an
+  // X_F32 direct-load build also sets MLX_OMARCHY_QMM_XBF16=0: unset routes
+  // the staged Xbf16 build, which out-scopes the twin envs.
   const bool g14c = caps.device_name.find("G14C") != std::string::npos;
   std::vector<Pin> pins{
-      {16, 256, nullptr,
+      {16, 256, "MLX_OMARCHY_QMM_XBF16", "0", nullptr, nullptr,
           g14c ? omarchy::ComputeKernel::QmmPrefillCoopmatM16BF16X32FullNLdsPad
                : omarchy::ComputeKernel::QmmPrefillCoopmatM16BF16X32FullN,
           g14c ? "M16FullNLdsPad" : "M16FullN"},
-      {128, 2048, "MLX_OMARCHY_QMM_NO_RASTER",
+      {128, 2048, "MLX_OMARCHY_QMM_NO_RASTER", "1",
+          "MLX_OMARCHY_QMM_XBF16", "0",
           omarchy::ComputeKernel::QmmPrefillCoopmatBF16X32FullN,
           "X32FullN"},
-      {128, 2048, "MLX_OMARCHY_QMM_TWON",
+      {128, 2048, "MLX_OMARCHY_QMM_TWON", "1",
+          "MLX_OMARCHY_QMM_XBF16", "0",
           omarchy::ComputeKernel::QmmPrefillCoopmatBF16X32FullNTwoN,
           "TwoN"},
-      {16, 256, "MLX_OMARCHY_QMM_XBF16",
+      {16, 256, "MLX_OMARCHY_QMM_XBF16", "1", nullptr, nullptr,
           omarchy::ComputeKernel::QmmPrefillCoopmatM16BF16Xbf16FullN,
           "M16Xbf16FullN"},
   };
@@ -5105,7 +5116,13 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
         ? std::getenv(pin.env_name) : nullptr;
     std::string saved_env = old_env != nullptr ? old_env : "";
     if (pin.env_name != nullptr) {
-      setenv(pin.env_name, "1", 1);
+      setenv(pin.env_name, pin.env_value, 1);
+    }
+    const char* old_env2 = pin.env_name2 != nullptr
+        ? std::getenv(pin.env_name2) : nullptr;
+    std::string saved_env2 = old_env2 != nullptr ? old_env2 : "";
+    if (pin.env_name2 != nullptr) {
+      setenv(pin.env_name2, pin.env_value2, 1);
     }
     std::optional<array> out_holder;
     std::string trace = captured([&] {
@@ -5121,6 +5138,13 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
         unsetenv(pin.env_name);
       }
     }
+    if (pin.env_name2 != nullptr) {
+      if (old_env2 != nullptr) {
+        setenv(pin.env_name2, saved_env2.c_str(), 1);
+      } else {
+        unsetenv(pin.env_name2);
+      }
+    }
     uint32_t expected_id = kernel_of(pin.expected);
     bool hit = dispatches(trace, expected_id);
     INFO("pin=", pin.label, " expected kernel id ", expected_id,
@@ -5129,10 +5153,10 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
 
     if (std::string(pin.label) == "M16Xbf16FullN") {
       // The staged-x build must be bit-identical to the widened
-      // direct-load route: same call without the env, then a full
-      // readback compare of the bf16 output words.
+      // direct-load route: same call with the staged route killed,
+      // then a full readback compare of the bf16 output words.
       REQUIRE(evaluation_error(*out_holder).empty());
-      unsetenv("MLX_OMARCHY_QMM_XBF16");
+      setenv("MLX_OMARCHY_QMM_XBF16", "0", 1);
       array widened = quantized_matmul(
           x, w_words, scales, biases, true, group_size, bits, "affine",
           stream);
@@ -5145,6 +5169,7 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
       // And the trace must not carry a CastBF16F32 dispatch.
       CHECK(!dispatches(trace,
             kernel_of(omarchy::ComputeKernel::CastBF16F32)));
+      unsetenv("MLX_OMARCHY_QMM_XBF16");
     }
 
     if (std::string(pin.label) == "TwoN") {
@@ -5699,7 +5724,9 @@ TEST_CASE("q4g32 and q8 affine formats take the word decode and coopmat prefill 
               K::QmmPrefillCoopmatM16BF16X32Q4G32,
               K::QmmPrefillCoopmatBF16X32FullNQ4G32,
               K::QmmPrefillCoopmatM16BF16X32FullNQ4G32,
-              K::QmmPrefillCoopmatBF16X32FullNLdsPadQ4G32}},
+              K::QmmPrefillCoopmatBF16X32FullNLdsPadQ4G32,
+              K::QmmPrefillCoopmatBF16Xbf16FullNQ4G32,
+              K::QmmPrefillCoopmatM16BF16Xbf16FullNQ4G32}},
       {8, 64, K::QmmVecWordSubgroupF16Q8G64, K::QmmVecWordSubgroupBF16Q8G64,
           {K::QmmPrefillCoopmatF16Q8G64, K::QmmPrefillCoopmatM16F16Q8G64,
               K::QmmPrefillCoopmatBF16X32Q8G64,
@@ -7804,7 +7831,9 @@ TEST_CASE("qmm prefill axes twins are bit-identical to the shipped route") {
     HostQuantizedWeights weights =
         host_affine_quantize(matrix, n, k, group_size, bits);
     // bf16-hybrid: the pinned models store scales and biases in bf16;
-    // x is bf16, so the op routes through CastBF16F32 + X32 FullN.
+    // x is bf16, so the op routes through the staged Xbf16 build on
+    // covered 16/32-row FullN picks or CastBF16F32 + X32 FullN (wider
+    // tiles); the two routes are bit-identical.
     weights.scales = round_trip(stream, weights.scales, bfloat16);
     weights.biases = round_trip(stream, weights.biases, bfloat16);
     array w_words(weights.words.begin(), Shape{n, words_per_row}, uint32);
