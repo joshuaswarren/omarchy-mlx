@@ -24003,6 +24003,51 @@ void RMSNorm::eval_gpu(
       omarchy::commit_unit_weight(in_w);
     }
   }
+  // Zero-barrier subgroup-32 f16 RMSNorm (fast_rms_norm_f16_sg.comp):
+  // mirrors the scalar kernel's 256-lane reduction tree with 8 virtual
+  // lanes per physical lane, 4 rows per 128-thread workgroup, no shared
+  // memory. Bit-identical to FastRmsNormF16 by construction; the trio
+  // norm body is the same RMS row copied without its flags&2 site, which
+  // is dead at this dispatch (flags arrive unset). Admitted for both the
+  // trio and the standalone f16 selection. G13C ABBA: wins at
+  // row_length <= 256 at any row count (+4-14%) and at row_length
+  // 257..384 through ~128K rows (+14% at 65536x384); width-512 rows
+  // lose 1-6% to the scalar kernel, so 512+ stays on it.
+  // MLX_OMARCHY_NORM_F16_SG=0 restores the previous kernel.
+  if (out.dtype() == float16 &&
+      (kernel == omarchy::ComputeKernel::FastTrioNormF16 ||
+       kernel == omarchy::ComputeKernel::FastRmsNormF16)) {
+    const char* f16_sg_env = omarchy::env_str("MLX_OMARCHY_NORM_F16_SG");
+    const bool f16_sg_allowed =
+        f16_sg_env == nullptr || f16_sg_env[0] != '0';
+    const auto& norm_caps = encoder.device().capabilities();
+    const auto& norm_hw = encoder.device().hardware_capabilities();
+    constexpr VkSubgroupFeatureFlags kRmsNormSgOps =
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+    const bool f16_sg_ready =
+        row_length <= 384u &&
+        (row_length <= 256u || params.output_size <= 131072u) &&
+        norm_caps.storage_buffer_16bit_access && norm_caps.shader_float16 &&
+        (norm_caps.subgroup_size == 32u ||
+         norm_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+        (norm_caps.subgroup_operations & kRmsNormSgOps) == kRmsNormSgOps;
+    if (f16_sg_allowed && f16_sg_ready) {
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          norm_caps,
+          true,
+          "FastRmsNormF16Sg",
+          "shader_float16+storage_buffer_16bit_access+subgroup32+SHUFFLE",
+          norm_hw.shader_float16 && norm_hw.storage_buffer_16bit_access &&
+              (norm_hw.subgroup_size == 32u ||
+               norm_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+              (norm_hw.subgroup_operations & kRmsNormSgOps) == kRmsNormSgOps);
+      kernel = omarchy::ComputeKernel::FastRmsNormF16Sg;
+      dispatch_groups = std::min(
+          (params.output_size - 1u) / 4u + 1u,
+          omarchy::kMaxComputeGroupCountX);
+    }
+  }
   encoder.dispatch_compute(
       kernel,
       bindings,
