@@ -1091,6 +1091,31 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)") == 5000);
 }
 
+TEST_CASE("dispatch work flush bounds a submission to budget plus one dispatch") {
+  // batch_work_would_exceed is the dispatch-granularity flush predicate in
+  // dispatch_compute_pipeline (encoder.h): the node-level check sees a
+  // batch only after a node appended all of its dispatches, so one node
+  // could carry a submission far past the budget (observed: 148817
+  // work-groups against the 120000 B60 row,
+  // receipts/2026-12-06-b60-batch-work).
+  // A dispatch that fits appends; one that would push the open batch over
+  // flushes first.
+  CHECK_FALSE(omarchy::batch_work_would_exceed(100000, 20000, 120000));
+  CHECK(omarchy::batch_work_would_exceed(100000, 20001, 120000));
+  CHECK(omarchy::batch_work_would_exceed(110000, 50000, 120000));
+  // A batch already at or over budget flushes before any further
+  // dispatch, however small.
+  CHECK(omarchy::batch_work_would_exceed(120000, 1, 120000));
+  CHECK(omarchy::batch_work_would_exceed(148817, 100, 120000));
+  // An empty batch never flushes: a lone oversized dispatch cannot be
+  // split and must record somewhere.
+  CHECK_FALSE(omarchy::batch_work_would_exceed(0, 200000, 120000));
+  // Budget 0 is the uncapped opt-out (MLX_OMARCHY_BATCH_WORK=0): it must
+  // not flush on every dispatch.
+  CHECK_FALSE(omarchy::batch_work_would_exceed(50000, 50000, 0));
+  CHECK_FALSE(omarchy::batch_work_would_exceed(UINT64_MAX - 1000, 2000, 0));
+}
+
 TEST_CASE("a variable subgroup size is pinned to the reported size") {
   constexpr VkShaderStageFlags compute = VK_SHADER_STAGE_COMPUTE_BIT;
   // Intel ANV: 8-32 lanes, reports 32.
