@@ -14111,8 +14111,16 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               rcaps.max_compute_shared_memory_size &&
           (params.lhs_offset & 7u) == 0u &&
           (params.output_offset & 1u) == 0u;
+      // The CMAT16 tile shaders stage through 32-lane subgroups: a
+      // native-32 device runs them unpinned; a native-64 device needs the
+      // requiredSubgroupSize = 32 pin (kernel_subgroup32_workgroup carries
+      // every tile build, so pipeline creation pins it); other parts need
+      // the pin admitted for the 128-lane tile at minimum.
+      const bool cmat16_subgroup_ok =
+          rcaps.subgroup_size == 32u || rcaps.subgroup_size == 64u ||
+          rcaps.subgroup_size_32_admitted_max_wg >= 128u;
       const bool coopmat16_f16x_reachable =
-          wave64_capable && coopmat16_shape_f16x &&
+          cmat16_subgroup_ok && coopmat16_shape_f16x &&
           (params.shape[0] > 1u || rows_per == 0u ||
            (rows_per % 16u) == 0u) &&
           (16u * 32u * 2u + 16u * 16u * 4u) <=
@@ -14154,7 +14162,18 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       // (bf16 x staged as fp16, fp32 accumulator), enabled where the
       // device advertises the fp16-operand 16x16x16 shape instead of the
       // bf16 one (RADV RDNA3). Kill-switch: MLX_OMARCHY_NO_COOPMAT16.
-      if (coopmat16_f16x_reachable) {
+      // Measured crossover (RX 7600 ABBA, receipts/2026-12-06): the
+      // route is a wash at matrix_m ~530 and 2.17x at ~2060 — confine
+      // the arm to its measured-win region. MLX_OMARCHY_QMM_CMAT16_MIN_M
+      // overrides the threshold for tests.
+      constexpr uint32_t kQmmCmat16F16xMinM = 1024u;
+      const uint32_t cmat16_min_m = [] {
+        const char* e = omarchy::env_str("MLX_OMARCHY_QMM_CMAT16_MIN_M");
+        return e != nullptr && e[0] != '\0'
+            ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10))
+            : kQmmCmat16F16xMinM;
+      }();
+      if (coopmat16_f16x_reachable && params.matrix_m >= cmat16_min_m) {
         if ((params.lhs_offset | params.output_offset) & 1u) {
           omarchy::unsupported(tag + " coopmat16 operand alignment", out);
         }

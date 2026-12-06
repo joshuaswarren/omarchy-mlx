@@ -1222,6 +1222,535 @@
 
 namespace mlx::core::omarchy {
 
+// (caps.subgroup_size_32_admitted_max_wg); create_pipeline fails closed
+// otherwise rather than silently running at the wrong subgroup width.
+uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
+  switch (kernel) {
+    // 32-lane workgroups: a single subgroup per workgroup.
+    case ComputeKernel::MatmulVecBF16:
+    case ComputeKernel::MatmulVecMultiBF16:
+    case ComputeKernel::SdpaDecodeNativeTwoPassP1F16:
+    case ComputeKernel::SdpaDecodeNativeTwoPassP1F16Hd128:
+    case ComputeKernel::InklingMoeRouterTopKSg32F32:
+    case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16:
+    case ComputeKernel::GatedDeltaPrefillCoopmat16NaxBF16:
+    case ComputeKernel::SdpaFlashCoopmat16NaxBF16Hd64:
+    case ComputeKernel::SdpaFlashBidirCoopmat16NaxBF16Hd128:
+    case ComputeKernel::SdpaFlashCoopmat16NaxF16Hd64:
+    case ComputeKernel::SdpaFlashCoopmat16NaxF16Hd128:
+    case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16Hd256:
+    case ComputeKernel::InklingQkvrNormSg32BF16:
+      return 32u;
+
+    // 64-lane workgroup (qmm_coopmat16_bf16.comp, router vec4 sg32).
+    case ComputeKernel::QmmPrefillCoopmat16BF16:
+    // CMAT16 32-row STEP_K twins (qmm_coopmat.comp -DCMAT16, TILE_ROWS=32):
+    // same 64-lane workgroup, wider K staging step.
+    case ComputeKernel::QmmPrefillCoopmat16BF16K32:
+    case ComputeKernel::QmmPrefillCoopmat16BF16K64:
+    case ComputeKernel::InklingMoeRouterScoresVec4Sg32F32:
+    case ComputeKernel::InklingMoeRouterFusedVec4Sg32F32:
+    case ComputeKernel::InklingMoeRouterScoresBatch4Vec4Sg32F32:
+    case ComputeKernel::InklingMoeRouterScoresBatch8Vec4Sg32F32:
+      return 64u;
+
+    // 128-lane workgroups (SLOTS_PER_GROUP=4 or ROPE_NORM_THREADS=128).
+    case ComputeKernel::QmmVecQ4WordSubgroupF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBF16G128:
+    case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S4W2:
+    case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S4W2Fast:
+    case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S4W2FastB1:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch4W1BF16:
+    case ComputeKernel::QmmVecQ4Batch2W2S4BF16:
+    case ComputeKernel::QmmVecQ4Batch3W2S4BF16:
+    case ComputeKernel::QmmVecQ4Batch4W2S4BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch8BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch8W1BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupRows8BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupRows8RopeEpiBF16:
+    case ComputeKernel::QmmVecWordSubgroupF16Q4G32:
+    case ComputeKernel::QmmVecWordSubgroupBF16Q4G32:
+    case ComputeKernel::QmmVecWordSubgroupF16Q8G32:
+    case ComputeKernel::QmmVecWordSubgroupBF16Q8G32:
+    case ComputeKernel::QmmVecWordSubgroupF16Q8G64:
+    case ComputeKernel::QmmVecWordSubgroupBF16Q8G64:
+    case ComputeKernel::QmmVecQ4MultiSubgroupF16:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S4W2:
+    case ComputeKernel::QmmVecQ4MultiOutgateBF16:
+    case ComputeKernel::QmmVecQ4SwigluBF16R1S4W2:
+    case ComputeKernel::QmmVecQ4SwigluBF16R1S4W2Fast:
+    case ComputeKernel::QmmVecQ4MultiToken4SubgroupBF16:
+    case ComputeKernel::QmmVecQ4MultiToken8SubgroupBF16:
+    case ComputeKernel::QmmVecQ4MultiToken16SubgroupBF16:
+    case ComputeKernel::QmmVecQ4MultiToken4ResNormSubgroupBF16:
+    case ComputeKernel::QmmVecQ4MultiToken4RopeEpiSubgroupBF16:
+    case ComputeKernel::BonsaiQmvWideSubgroupBF16R2:
+    case ComputeKernel::BonsaiQmvWideSubgroupBF16R3:
+    case ComputeKernel::BonsaiQmvWideSubgroupBF16R4:
+    case ComputeKernel::BonsaiQmvWideSubgroupBF16R5:
+    case ComputeKernel::BonsaiQmvWideSubgroupF16R2:
+    case ComputeKernel::BonsaiQmvWideSubgroupF16R3:
+    case ComputeKernel::BonsaiQmvWideSubgroupF16R4:
+    case ComputeKernel::BonsaiQmvWideSubgroupF16R5:
+    case ComputeKernel::FastRopeNormBF16W128:
+    case ComputeKernel::FastRopeNormAppleBF16W128:
+    // Decode-split SDPA phase kernels (sdpa_decode_split_p*.comp): a
+    // 128-lane workgroup whose merge math hardcodes four subgroups
+    // (s_part[sg], s_part[sg + 4u], i < 4 reduction loops). DEC-45 does
+    // not open their == 32 gates; the table entry keeps the kernel ->
+    // width map complete so a future widening needs no plumbing here.
+    case ComputeKernel::SdpaDecodeSplitP1R1BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1R2BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1R4BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1R8BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1R1BF16Hd128Qrope:
+    case ComputeKernel::SdpaDecodeSplitP1R2BF16Hd128Qrope:
+    case ComputeKernel::SdpaDecodeSplitP1R4BF16Hd128Qrope:
+    case ComputeKernel::SdpaDecodeSplitP1R8BF16Hd128Qrope:
+    case ComputeKernel::SdpaDecodeSplitP1R3BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1R5BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1R6BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1R7BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1VR1BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1VR2BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1VR4BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1VR8BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope:
+    case ComputeKernel::SdpaDecodeSplitP1MR4BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1R1BF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitP1R2BF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitP1R4BF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitP1R8BF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitP1VR4BF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitP1R4BF16Hd256Qrope:
+    case ComputeKernel::SdpaDecodeSplitP1R4BF16Hd256QropeApple:
+    case ComputeKernel::SdpaDecodeSplitP1KVBk32R4BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1KVBk64R4BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1KVBk128R4BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1KVBk32R4BF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitP1KVBk64R4BF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitP1KVBk128R4BF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitP2BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP2Bk64BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP2BF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitP2Bk32BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP2Bk32BF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitP2Bk64BF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitP2OutgateBF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP2OutgateBF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitP2OutgateBk32BF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitP2OutgateBk64BF16Hd256:
+    // MoE word-per-lane gather kernels (gather_qmm_word.comp,
+    // gather_qmm_fp_word.comp): 32-lane subgroups, 128-lane workgroup.
+    case ComputeKernel::GatherQmmWordBF16:
+    case ComputeKernel::GatherQmmWordF16:
+    case ComputeKernel::GatherQmmWord2BF16:
+    case ComputeKernel::GatherQmmWordQ3BF16:
+    case ComputeKernel::GatherQmmWordQ3F16:
+    case ComputeKernel::GatherQmmWordQ3FastBF16:
+    case ComputeKernel::GatherQmmWordQ3FastF16:
+    case ComputeKernel::GatherQmmWordQ5BF16:
+    case ComputeKernel::GatherQmmWordQ5F16:
+    case ComputeKernel::GatherQmmFpWordF32:
+    case ComputeKernel::GatherQmmFpWordF16:
+    case ComputeKernel::GatherQmmFpWordBF16:
+    case ComputeKernel::GatherQmmFp4WordBF16:
+    case ComputeKernel::GatherQmmFp4Word2BF16:
+    case ComputeKernel::GatherQmmTileFpCoopmat16BF16:
+    case ComputeKernel::GatherQmmTileFpCoopmat8BF16:
+    case ComputeKernel::GatherQmmTileAffineCoopmat16BF16:
+    case ComputeKernel::GatherQmmTileAffineCoopmat8BF16:
+    case ComputeKernel::GatherQmmTileFpCoopmat16F16:
+    case ComputeKernel::GatherQmmTileAffineCoopmat16F16:
+    case ComputeKernel::QmmPrefillFpCoopmat16NaxBF16:
+    case ComputeKernel::QmmPrefillFpCoopmat16NaxF16:
+    case ComputeKernel::GatherMmTileCoopmat16BF16:
+    case ComputeKernel::QmmPrefillCoopmat16NaxBF16:
+    case ComputeKernel::InklingRelAttentionPrefillCoopmat16BF16:
+    case ComputeKernel::InklingRelAttentionPrefillCoopmat8BF16:
+    case ComputeKernel::GatherMmTileCoopmat16F16:
+    case ComputeKernel::MatmulBF16Coopmat16Nax:
+    // Per-token recurrent GDN prefill scan
+    // (gated_delta_prefill_recur32.comp): one 128-lane workgroup per
+    // four (hv, dv) rows.
+    case ComputeKernel::GatedDeltaPrefillRecur32BF16:
+    case ComputeKernel::GatedDeltaPrefillRecur32MaskedBF16:
+    // 8-lane specialization (gated_delta_prefill_recur8.comp): same
+    // 128-thread workgroup, sixteen rows (four per 32-lane subgroup).
+    case ComputeKernel::GatedDeltaPrefillRecur8BF16:
+    case ComputeKernel::GatedDeltaPrefillRecur8R2BF16:
+    // Shared-staged twin (gated_delta_prefill_recur8_staged.comp): same
+    // 128-thread workgroup and sixteen rows.
+    case ComputeKernel::GatedDeltaPrefillRecur8StagedBF16:
+    // Dense 16x16x16 coopmat direct matmul (matmul_coopmat_direct.comp
+    // -DCMAT16): a 128-lane workgroup of four 32-lane subgroups; the
+    // shader already documents the requiredSubgroupSize pin.
+    case ComputeKernel::MatmulDirectF16C16Nn:
+    case ComputeKernel::MatmulDirectF16C16Nt:
+    case ComputeKernel::MatmulDirectF16C16Tn:
+    case ComputeKernel::MatmulDirectF16C16Tt:
+    case ComputeKernel::MatmulF16Coopmat16Nax:
+    case ComputeKernel::QmmPrefillCoopmat16NaxF16:
+    case ComputeKernel::MatmulDirectBF16C16Nn:
+    case ComputeKernel::MatmulDirectBF16C16Nt:
+    case ComputeKernel::MatmulDirectBF16C16Tn:
+    case ComputeKernel::MatmulDirectBF16C16Tt:
+    // 128-lane Apple RMSNorm variant (NORM_WG=128): four 32-lane
+    // subgroups, same reduction tree as the 256-lane build.
+    case ComputeKernel::FastRmsNormAppleBF16WG128:
+    case ComputeKernel::InklingL2ClipSg32BF16:
+    case ComputeKernel::InklingMoeRouterScoresSg32F32:
+    case ComputeKernel::InklingMoeRouterScoresBatchSg32F32:
+    case ComputeKernel::Int8MatmulF32CoopDirectOp:
+    case ComputeKernel::GatherInt8MatmulF32CoopOp:
+    case ComputeKernel::Int8MatmulS8Coop16Op:
+    case ComputeKernel::GatherInt8MatmulS8Coop16Op:
+    case ComputeKernel::MatmulSplitKVec4F32:
+    case ComputeKernel::FastRmsNormF32Sg128:
+    case ComputeKernel::FastRmsNormBF16Sg:
+    case ComputeKernel::SdpaDecodeSplitMsP1R1BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitMsP1R2BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitMsP1R3BF16Hd128:
+    case ComputeKernel::SdpaDecodeSingleMsBF16Hd128:
+    case ComputeKernel::SdpaDecodeSingleMsOutgateBF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitMsP1R4BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitMsP1R8BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitQ8MsP1R1BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitQ8MsP1R2BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitQ8MsP1R3BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitQ8MsP1R4BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd128:
+    case ComputeKernel::GatherQmmExpertGroup4:
+    // 128-lane workgroups (four 32-lane subgroups, four experts per WG).
+    case ComputeKernel::Qwen4RouterScoresF32:
+    // Multi-WG barrier-free coalesced GDN decode (4 subgroups x 32 lanes).
+    case ComputeKernel::GatedDeltaDecodeBF16Sg32:
+    // 128-lane workgroups (four 32-lane subgroups, four rows per WG).
+    case ComputeKernel::FastSoftmaxF32Sg:
+    case ComputeKernel::FastSoftmaxF16Sg:
+    // CMAT16 64-row SG4 twins (qmm_coopmat.comp -DCMAT16 -DSG4): four
+    // 32-lane subgroups, two 32-row blocks per subgroup.
+    case ComputeKernel::QmmPrefillCoopmat16BF16M64:
+    case ComputeKernel::QmmPrefillCoopmat16BF16M64K32:
+    case ComputeKernel::QmmPrefillCoopmat16BF16M64K64:
+    case ComputeKernel::FastSoftmaxBF16Sg:
+    case ComputeKernel::FastLayerNormF32Sg:
+    case ComputeKernel::FastLayerNormF16Sg:
+    case ComputeKernel::FastLayerNormBF16Sg:
+    case ComputeKernel::FastRmsNormF16Sg:
+    case ComputeKernel::FastRmsNormF32Sg:
+    case ComputeKernel::FastAddRmsNormF32Sg:
+    case ComputeKernel::FastAddRmsNormF16Sg:
+      return 128u;
+
+    // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and
+    // fast_rope_norm 256-thread trees, qmm_vec6.comp).
+    case ComputeKernel::QmmVecSubgroupF32:
+    case ComputeKernel::QmmVecSubgroupF16:
+    case ComputeKernel::QmmVecSubgroupBF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupF32:
+    case ComputeKernel::QmmVecSubgroupFpF32:
+    case ComputeKernel::QmmVecSubgroupFpF16:
+    case ComputeKernel::QmmVecSubgroupFpBF16:
+    case ComputeKernel::QmmVecFp4WordSubgroupF32:
+    case ComputeKernel::QmmVecFp4WordSubgroupF16:
+    case ComputeKernel::QmmVecFp4WordSubgroupBF16:
+    case ComputeKernel::QmmVecQ2WordSubgroupF32:
+    case ComputeKernel::QmmVecQ2WordSubgroupF16:
+    case ComputeKernel::QmmVecQ2WordSubgroupBF16:
+    case ComputeKernel::QmmVecQ3WordSubgroupF32:
+    case ComputeKernel::QmmVecQ3WordSubgroupF16:
+    case ComputeKernel::QmmVecQ3WordSubgroupBF16:
+    case ComputeKernel::QmmVecQ4MultiSubgroupF32:
+    case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2:
+    case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2Fast:
+    case ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2:
+    case ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2Fast:
+    case ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2FastB1:
+    case ComputeKernel::QmmVecWordSubgroupBF16Q8G128:
+    case ComputeKernel::QmmVecQ8G64Batch4BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8W1BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8W1BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8W1BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8W1BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8F16XsBF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8XsBF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch4F32:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch4W1F32:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch8F32:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch8W1F32:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8F32:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8W1F32:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8F32:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8W1F32:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8F32:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8W1F32:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8F32:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8W1F32:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast3w:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Upfront:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast3M:
+    case ComputeKernel::QmmVecQ4SwigluBF16R2S8W2:
+    case ComputeKernel::QmmVecQ4SwigluBF16R2S8W2Fast:
+    case ComputeKernel::QmmVecQ4SwigluBF16R1S8W2:
+    case ComputeKernel::QmmVecQ4SwigluBF16R1S8W2Fast:
+    case ComputeKernel::QmmVecQ4ResNormBF16R2S8W2:
+    case ComputeKernel::QmmVecQ4ResNormBF16R2S8W2Vec:
+    case ComputeKernel::QmmVecQ4ResNormBF16R2S8W2VecFast:
+    case ComputeKernel::QmmVecQ4OutgateResNormBF16:
+    case ComputeKernel::QmmVecQ4OutgateResNormBF16R2S8W2:
+    case ComputeKernel::QmmVec6C4R1F16:
+    case ComputeKernel::QmmVec6C4R1BF16:
+    case ComputeKernel::QmmVec6C1R8F16:
+    case ComputeKernel::QmmVec6C1R8BF16:
+    case ComputeKernel::BonsaiQ1QmvSubgroupF32:
+    case ComputeKernel::BonsaiQ1QmvSubgroupF16:
+    case ComputeKernel::BonsaiQ1QmvSubgroupBF16:
+    case ComputeKernel::FastRopeNormBF16:
+    case ComputeKernel::FastRopeNormAppleBF16:
+    case ComputeKernel::FastRopeNormPairBF16:
+    case ComputeKernel::FastRopeNormPairAppleBF16:
+    case ComputeKernel::FastRopeNormPairSg128BF16:
+    case ComputeKernel::FastRopeNormSg128BF16:
+    case ComputeKernel::FastRmsNormAppleBF16:
+    case ComputeKernel::FastAddRmsNormAppleBF16:
+    case ComputeKernel::FastAddRmsNormBF16Vec4:
+    case ComputeKernel::FastRmsNormBF16Vec4:
+    case ComputeKernel::FastNormGatedAppleBF16:
+    case ComputeKernel::FastNormGatedOnlyAppleBF16:
+    case ComputeKernel::FastNormGatedSg128BF16:
+    case ComputeKernel::FastNormGatedOnlySg128BF16:
+    case ComputeKernel::GdnConvDecodeAppleBF16:
+    case ComputeKernel::QmmVecGreedyBF16:
+    // Decode-native SDPA bf16/composition-exact arms
+    // (sdpa_decode_native.comp BF16_IO builds, 256-lane workgroups).
+    // MoE subgroup gather kernels (gather_qmm_sub.comp): the cross-slot
+    // merge indexes subgroup_totals[r * 8 + gl_SubgroupID], a hardcoded
+    // eight subgroups in the 256-lane workgroup.
+    case ComputeKernel::GatherQmmSubF32:
+    case ComputeKernel::GatherQmmSubF16:
+    case ComputeKernel::GatherQmmSubBF16:
+    case ComputeKernel::ArgSortRadixU32:
+    case ComputeKernel::ArgSortRadixI32:
+    case ComputeKernel::ArgSortRadixF32:
+    case ComputeKernel::ArgSortRadixF16:
+    case ComputeKernel::ArgSortRadixBF16:
+    case ComputeKernel::ArgSortRadixWideF32:
+    case ComputeKernel::ArgSortRadixWideF16:
+    case ComputeKernel::ArgSortRadixWideBF16:
+    case ComputeKernel::GatherQmmNbSubF32:
+    case ComputeKernel::GatherQmmNbSubF16:
+    case ComputeKernel::GatherQmmNbSubBF16:
+    case ComputeKernel::GatherQmmSubDirectF16:
+    case ComputeKernel::GatherQmmSubDirectBF16:
+    case ComputeKernel::GatherQmmSubDirectR4F16:
+    case ComputeKernel::GatherQmmSubDirectR4BF16:
+    case ComputeKernel::GatherQmmSubDirectR8F16:
+    case ComputeKernel::GatherQmmSubDirectR8BF16:
+    case ComputeKernel::GatherQmmSubDirectR8Q3F16:
+    case ComputeKernel::GatherQmmNbSubFpF32:
+    case ComputeKernel::GatherQmmNbSubFpF16:
+    case ComputeKernel::GatherQmmNbSubFpBF16:
+    case ComputeKernel::GatherQmmNbSubFpHgsF32:
+    case ComputeKernel::GatherQmmNbSubFpHgsF16:
+    case ComputeKernel::GatherQmmNbSubFpHgsBF16:
+    // Fused gather+dequant+norm (gather_dequant_norm.comp): 32-lane
+    // subgroupAdd plus an eight-subgroup combine, 256-lane workgroup.
+    case ComputeKernel::GatherDequantNormBF16:
+    case ComputeKernel::InklingMoeRouterSg32F32:
+    case ComputeKernel::MoeSoftmaxTopkRenormBF16:
+    case ComputeKernel::InklingMessageGatePostSg32F32:
+    case ComputeKernel::InklingMessageGatePostBatchSg32F32:
+    case ComputeKernel::QmmVecQ4Top1S8BF16:
+    case ComputeKernel::InklingMessageGatePreDownBatchSg32BF16:
+    case ComputeKernel::InklingPostAttnConvNormSg32BF16:
+    case ComputeKernel::InklingPostMlpConvResSg32BF16:
+    case ComputeKernel::InklingPostAttnConvNormSplitSg32BF16:
+    case ComputeKernel::InklingPostMlpConvResSplitSg32BF16:
+    case ComputeKernel::InklingPostAttnConvNormSplitApplySg32BF16:
+    case ComputeKernel::InklingPostMlpConvResSplitApplySg32BF16:
+    case ComputeKernel::DepthAttentionNormSg32BF16:
+    case ComputeKernel::DepthAttentionSg32F32:
+    case ComputeKernel::DepthAttentionVec4Sg32F32:
+    case ComputeKernel::DepthAttentionNormVec4Sg32BF16:
+    case ComputeKernel::InklingRmsNormCastVec4Sg32BF16:
+    case ComputeKernel::InklingMessageGatePreDownVec4Sg32BF16:
+    case ComputeKernel::InklingMessageGatePreDownBatch4Vec4Sg32BF16:
+    case ComputeKernel::InklingMessageGatePreDownR2Vec4Sg32BF16:
+    case ComputeKernel::InklingMessageGatePreDownBatch4R2Vec4Sg32BF16:
+    case ComputeKernel::InklingMessageGatePostR64Vec2Sg32F32:
+    case ComputeKernel::InklingMessageGatePostBatch4R64Vec2Sg32F32:
+    case ComputeKernel::InklingMessageGatePreDownX3Sg32BF16:
+    case ComputeKernel::InklingMessageGatePostX3Sg32F32:
+    case ComputeKernel::DepthAttentionScoresSg32F32:
+    case ComputeKernel::DepthAttentionNormApplySg32BF16:
+    case ComputeKernel::InklingRmsNormCastSg32BF16:
+    case ComputeKernel::MatmulVecWideBF16:
+    case ComputeKernel::MatmulVecBatch4BF16:
+    case ComputeKernel::MatmulVecBatch8BF16:
+    case ComputeKernel::MatmulSplitKF32:
+    case ComputeKernel::GatherQmmQ4W2R4S8BF16:
+    case ComputeKernel::GatherQmmQ4W2R4S8F16:
+    case ComputeKernel::GatherQmmQ4W2R2S8SwigluBF16:
+    case ComputeKernel::GatherQmmFp4W2R4S8BF16:
+    case ComputeKernel::FastRmsNormF32Vec4:
+    case ComputeKernel::GatherQmmNvfp4W2R4S8BF16:
+    case ComputeKernel::GatherQmmNvfp4W2R2S8BF16:
+    case ComputeKernel::GatherQmmNvfp4L8S8BF16:
+    case ComputeKernel::GatherQmmNvfp4L16S8BF16:
+    case ComputeKernel::GatherQmmMxfp4L8S8BF16:
+    case ComputeKernel::GatherQmmMxfp4L16S8BF16:
+    case ComputeKernel::GatherQmmNvfp4Group4L8S8BF16:
+    case ComputeKernel::GatherQmmNvfp4Group4L16S8BF16:
+    case ComputeKernel::GatherQmmMxfp4Group4L8S8BF16:
+    case ComputeKernel::GatherQmmMxfp4Group4L16S8BF16:
+    case ComputeKernel::QmmVecQ4Batch2W2S8BF16:
+    case ComputeKernel::QmmVecQ4Batch3W2S8BF16:
+    case ComputeKernel::QmmVecQ4Batch4W2InlineS8BF16:
+    case ComputeKernel::QmmVecQ4Batch2LowRegL8S8BF16:
+    case ComputeKernel::QmmVecQ4Batch3LowRegL8S8BF16:
+    case ComputeKernel::QmmVecQ4Batch4LowRegL8S8BF16:
+    case ComputeKernel::QmmVecQ4Batch2LowRegL16S8BF16:
+    case ComputeKernel::QmmVecQ4Batch3LowRegL16S8BF16:
+    case ComputeKernel::QmmVecQ4Batch4LowRegL16S8BF16:
+    case ComputeKernel::QmmVecQ4Batch4LowRegL32S8BF16:
+    case ComputeKernel::GatherQmmMxfp4W2R4S8BF16:
+    case ComputeKernel::GatherQmmMxfp8W4R4S8BF16:
+    case ComputeKernel::GatherQmmNvfp4W2Group4BF16:
+    case ComputeKernel::GatherQmmMxfp4W2Group4BF16:
+    case ComputeKernel::GatherQmmMxfp8W4Group4BF16:
+    case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M128K32BF16:
+    case ComputeKernel::GatherQmmTileMxfp4Coopmat16V2M128K32BF16:
+    case ComputeKernel::GatherQmmTileMxfp8Coopmat16V2M128K32BF16:
+    case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32BF16:
+    case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32BF16:
+    // CMAT16 128-row SG8 twins (qmm_coopmat.comp -DCMAT16 -DSG8): eight
+    // 32-lane subgroups, the DEC-20 route default tile.
+    case ComputeKernel::QmmPrefillCoopmat16BF16M128:
+    case ComputeKernel::QmmPrefillCoopmat16BF16M128K32:
+    case ComputeKernel::QmmPrefillCoopmat16BF16M128K64:
+    case ComputeKernel::ErgoMoeInvRmsBF16:
+    case ComputeKernel::ErgoMoeInvRmsF16:
+    case ComputeKernel::ErgoPostResNormBF16:
+    // 256-lane workgroups (SLOTS_PER_GROUP=8, ROWS_PER_SLOT=4).
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R4S8W2UpfrontFast3M:
+      return 256u;
+
+    // 320-lane workgroups (SLOTS_PER_GROUP=10).
+    case ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast:
+      return 320u;
+
+    // 608/640-lane workgroups (SLOTS_PER_GROUP=19/20).
+    case ComputeKernel::QmmVecQ4ResNormBF16R2S19W2VecUpFast:
+      return 608u;
+    case ComputeKernel::QmmVecQ4ResNormBF16R2S20W2VecUpFast:
+      return 640u;
+
+    // 992-lane workgroups (SLOTS_PER_GROUP=31).
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M:
+    case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S31W2FastD4096T512:
+      return 992u;
+
+    // 512-lane workgroups (SLOTS_PER_GROUP=16).
+    case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1:
+    case ComputeKernel::QmmVecWordSubgroupBF16Q8G64R2S16W2:
+    case ComputeKernel::QmmVecWordSubgroupBF16Q8G32R2S16W2:
+    case ComputeKernel::QmmVecQ4SwigluBF16R2S16W2Fast:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S16:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S16W2:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S16KCONT:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M:
+    case ComputeKernel::QmmVecQ4ResNormBF16:
+    case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S16W2:
+    case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S16W2Fast:
+    case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S16W2FastD2048:
+    case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S16W2FastD4096:
+    // Online-decode SDPA 16-subgroup builds (SUBGROUPS=16, 512 lanes).
+    case ComputeKernel::SdpaDecodeOnlineSg16BF16Hd256:
+    case ComputeKernel::SdpaDecodeOnlineOutgateSg16BF16Hd256:
+    case ComputeKernel::InklingMessageGatePostNormSg32BF16:
+    case ComputeKernel::QmmVecQ4Top1S16BF16:
+      return 512u;
+
+    // 1024-lane workgroups (SLOTS_PER_GROUP=32).
+    case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2:
+    case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2Fast:
+    case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2FastB1:
+    case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2:
+    case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2Fast:
+    case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD2048:
+    case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096:
+    case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096Midsb:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M:
+    // Decode-native f16 and two-pass P2 builds (1024-lane workgroups)
+    // plus the online-decode SDPA 32-subgroup family (SUBGROUPS=32).
+    case ComputeKernel::SdpaDecodeNativeF16:
+    case ComputeKernel::SdpaDecodeNativeF16Hd128:
+    case ComputeKernel::SdpaDecodeNativeTwoPassP2F16:
+    case ComputeKernel::SdpaDecodeNativeTwoPassP2F16Hd128:
+    case ComputeKernel::SdpaDecodeOnlineSg32BF16Hd128:
+    case ComputeKernel::SdpaDecodeOnlineMaskSinksSg32BF16Hd128:
+    case ComputeKernel::SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128:
+    case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128:
+    case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13C:
+    case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4:
+    case ComputeKernel::SdpaDecodeOnlineSg32BF16Hd256:
+    case ComputeKernel::SdpaDecodeIndexedSg32BF16Hd256:
+    case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd256:
+    case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd256Fast:
+    case ComputeKernel::SdpaDecodeOnlineOutgateSg32BF16Hd128:
+    case ComputeKernel::SdpaDecodeOnlineOutgateSg32BF16Hd256:
+    case ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd128:
+    case ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd128G13C:
+    case ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd256:
+    case ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Split:
+    case ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Fast:
+    case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128Coh:
+    case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd256Coh:
+    case ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd128Coh:
+    case ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Coh:
+    case ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd256SplitCoh:
+    // Coalesced-state GDN decode family
+    // (gated_delta_decode_*_sg32.comp): 32 subgroups in a 1024-lane
+    // workgroup, subgroupAdd reductions across 32 lanes.
+    case ComputeKernel::GatedDeltaDecodeConvNormBF16Sg32:
+    case ComputeKernel::GatedDeltaDecodeConvNormBF16Sg32Fast:
+    case ComputeKernel::GatedDeltaDecodeConvNormBaBF16Sg32:
+      return 1024u;
+
+    case ComputeKernel::GatedDeltaDecodeConvNormSplit4BF16Sg32Fast:
+      return 256u;
+
+    case ComputeKernel::GatedDeltaNormApplyBF16Sg32:
+      return 128u;
+
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M:
+      return 480u;
+
+    case ComputeKernel::QmmVecQ4SwigluBF16R2S19W2Fast:
+      return 608u;
+
+    default:
+      return 0u;
+  }
+}
+
+
+
 namespace {
 
 using ShaderBytes = std::pair<const unsigned char*, size_t>;
@@ -4267,6 +4796,10 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
 
     // 64-lane workgroup (qmm_coopmat16_bf16.comp, router vec4 sg32).
     case ComputeKernel::QmmPrefillCoopmat16BF16:
+    // CMAT16 32-row STEP_K twins (qmm_coopmat.comp -DCMAT16,
+    // TILE_ROWS=32): same 64-lane workgroup, wider K staging step.
+    case ComputeKernel::QmmPrefillCoopmat16BF16K32:
+    case ComputeKernel::QmmPrefillCoopmat16BF16K64:
     case ComputeKernel::InklingMoeRouterScoresVec4Sg32F32:
     case ComputeKernel::InklingMoeRouterFusedVec4Sg32F32:
     case ComputeKernel::InklingMoeRouterScoresBatch4Vec4Sg32F32:
@@ -4452,6 +4985,10 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // 128-lane workgroups (four 32-lane subgroups, four rows per WG).
     case ComputeKernel::FastSoftmaxF32Sg:
     case ComputeKernel::FastSoftmaxF16Sg:
+    // CMAT16 64-row SG4 twins (-DCMAT16 -DSG4): four 32-lane subgroups.
+    case ComputeKernel::QmmPrefillCoopmat16BF16M64:
+    case ComputeKernel::QmmPrefillCoopmat16BF16M64K32:
+    case ComputeKernel::QmmPrefillCoopmat16BF16M64K64:
     case ComputeKernel::FastSoftmaxBF16Sg:
     case ComputeKernel::FastLayerNormF32Sg:
     case ComputeKernel::FastLayerNormF16Sg:
@@ -4652,6 +5189,11 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmTileMxfp8Coopmat16V2M128K32BF16:
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32BF16:
+    // CMAT16 128-row SG8 twins (-DCMAT16 -DSG8): the DEC-20 route
+    // default tile; eight 32-lane subgroups.
+    case ComputeKernel::QmmPrefillCoopmat16BF16M128:
+    case ComputeKernel::QmmPrefillCoopmat16BF16M128K32:
+    case ComputeKernel::QmmPrefillCoopmat16BF16M128K64:
     case ComputeKernel::ErgoMoeInvRmsBF16:
     case ComputeKernel::ErgoMoeInvRmsF16:
     case ComputeKernel::ErgoPostResNormBF16:
