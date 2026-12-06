@@ -2373,6 +2373,15 @@ enum class ComputeKernel : uint16_t {
   // FastRmsNormBF16Sg pass, one dispatch replacing the composed pair.
   // Bit-identical to the pair it replaces. Appended before Count.
   FastAddRmsNormBF16Sg,
+
+  // Fused residual Add + LayerNorm (float32), zero-barrier subgroup-32
+  // (shaders/fast_add_layer_norm_f32_sg.comp, 4x subgroup-32, 4 rows
+  // per workgroup): h = x + r stored to res_out, LayerNorm computed on
+  // h with the FastLayerNormF32Sg sum/sumsq trees — bit-identical to
+  // the composed BinaryVec(Add) -> FastLayerNormF32 sequence. Appended
+  // before Count.
+  FastAddLayerNormF32Sg,
+
   Count,
 };
 

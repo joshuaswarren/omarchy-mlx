@@ -17505,11 +17505,126 @@ bool dispatch_add_norm_pair(
   }
   const auto& add_in = add_node.inputs();
   const auto& norm_in = norm_node.inputs();
-  if (add_in.size() != 2 || norm_in.size() != 2 ||
+  const bool is_layer_norm =
+      typeid(norm_node.primitive()) == typeid(mlx::core::fast::LayerNorm);
+  if (add_in.size() != 2 ||
+      norm_in.size() != (is_layer_norm ? 3u : 2u) ||
       add_in[0].dtype() != pair_dtype || add_in[1].dtype() != pair_dtype ||
       add_in[0].shape() != add_node.shape() ||
       add_in[1].shape() != add_node.shape()) {
     return false;
+  }
+  if (is_layer_norm) {
+    // Fused residual Add + f32 LayerNorm (fast_add_layer_norm_f32_sg.comp):
+    // same zero-barrier 4x subgroup-32 recipe as the RMSNorm fold plus the
+    // proven FastLayerNormF32Sg sum/sumsq trees and the bias input. The
+    // planner only pushes f32 LayerNorm pairs here.
+    if (add_node.dtype() != float32 ||
+        encoder.device().compute().binding_limit() < 6) {
+      return false;
+    }
+    const auto& norm_prim = static_cast<const mlx::core::fast::LayerNorm&>(
+        norm_node.primitive());
+    const float eps = norm_prim.state().second;
+    if (norm_node.ndim() == 0 || add_node.ndim() == 0) {
+      return false;
+    }
+    const size_t row_length = norm_node.shape(-1);
+    if (row_length == 0) {
+      return false;
+    }
+    const size_t rows = norm_node.size() / row_length;
+    if (rows == 0) {
+      return false;
+    }
+    // Same admission policy as the RMSNorm fold until the quiescent
+    // sweep re-measures it: register-cached rows (<=500) at grids of
+    // 512+ rows. MLX_OMARCHY_ADD_LAYERNORM_F32_SG=0 refuses the fold;
+    // =2 force-admits any shape (measurement escape hatch).
+    const char* ln_env =
+        omarchy::env_str("MLX_OMARCHY_ADD_LAYERNORM_F32_SG");
+    const bool ln_forced =
+        ln_env != nullptr && ln_env[0] == '2' && ln_env[1] == '\0';
+    const bool ln_allowed =
+        ln_forced || ln_env == nullptr || ln_env[0] != '0';
+    constexpr VkSubgroupFeatureFlags kLnSgOps =
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+    const bool ln_ready =
+        row_length <= 500u && rows >= 512u &&
+        (caps.subgroup_size == 32u ||
+         caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+        (caps.subgroup_operations & kLnSgOps) == kLnSgOps;
+    if (!ln_allowed || (!ln_forced && !ln_ready)) {
+      return false;
+    }
+    auto uw_holder = peek_unit_weight(norm_in[1]);
+    const array& w = uw_holder ? *uw_holder : norm_in[1];
+    const array& b = norm_in[2];
+    const std::string tag = "add_layer_norm_pair";
+    if (w.dtype() != float32 || b.dtype() != float32 ||
+        (w.size() != 1 && w.size() != row_length) ||
+        (b.size() != 1 && b.size() != row_length) ||
+        !whole_dense(w, w.size()) || !whole_dense(b, b.size()) ||
+        !whole_dense(add_in[0], add_in[0].size()) ||
+        !whole_dense(add_in[1], add_in[1].size()) ||
+        !input_ready(add_in[0], stream) ||
+        !input_ready(add_in[1], stream) || !input_ready(w, stream) ||
+        !input_ready(b, stream)) {
+      return false;
+    }
+    if (uw_holder) {
+      encoder.add_temporary(*uw_holder);
+    }
+    const auto& ln_hw = encoder.device().hardware_capabilities();
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        caps,
+        true,
+        "FastAddLayerNormF32Sg",
+        "subgroup32+SHUFFLE+wg>=128",
+        (ln_hw.subgroup_size == 32u ||
+         ln_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+            (ln_hw.subgroup_operations & kLnSgOps) == kLnSgOps);
+    add_node.set_data(allocate_omarchy(add_node.nbytes()));
+    norm_node.set_data(allocate_omarchy(norm_node.nbytes()));
+    omarchy::ComputeParams params;
+    params.count = checked_u32(add_node.size(), tag, norm_node);
+    params.reduce_size = checked_u32(row_length, tag, norm_node);
+    params.output_size = checked_u32(rows, tag, norm_node);
+    params.lhs_offset =
+        checked_item_offset(add_in[0], add_in[0].size(), tag, norm_node);
+    params.alpha = eps;
+    params.rhs_offset = checked_item_offset(w, w.size(), tag, norm_node);
+    params.output_offset =
+        checked_item_offset(norm_node, norm_node.size(), tag, norm_node);
+    params.lhs_size = checked_u32(w.size(), tag, norm_node);
+    params.aux_size = checked_u32(b.size(), tag, norm_node);
+    params.aux_offset = checked_item_offset(b, b.size(), tag, norm_node);
+    params.matrix_n =
+        checked_item_offset(add_in[1], add_in[1].size(), tag, norm_node);
+    params.matrix_m =
+        checked_item_offset(add_node, add_node.size(), tag, norm_node);
+    if (uw_holder) {
+      params.flags |= 16u;
+    }
+    std::array<omarchy::ComputeBinding, 6> bindings{
+        binding(add_in[0]),
+        binding(w),
+        binding(b),
+        binding(add_in[1]),
+        binding(add_node),
+        binding(norm_node)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::FastAddLayerNormF32Sg,
+        bindings,
+        params,
+        std::min(
+            (params.output_size - 1u) / 4u + 1u,
+            omarchy::kMaxComputeGroupCountX));
+    if (uw_holder) {
+      commit_unit_weight(norm_in[1]);
+    }
+    return true;
   }
   const auto& norm_prim =
       static_cast<const mlx::core::fast::RMSNorm&>(norm_node.primitive());

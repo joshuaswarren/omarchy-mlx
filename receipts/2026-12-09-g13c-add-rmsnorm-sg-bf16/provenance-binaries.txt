@@ -1,4 +1,4 @@
-# Loaded-binary provenance for the FastAddRmsNormBF16Sg ABBA (jw16 quiet-host
+# Loaded-binary provenance for the FastAddRmsNormBF16Sg ABBA (quiet-host idle-guard
 # ticket 6f5662228b98e1a4d335eb2b26bba280, SUBMIT 2026-12-06T11:25:27Z,
 # DONE 11:26:13Z runtime=46s clean-completion).
 #
