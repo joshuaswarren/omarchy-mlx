@@ -1,0 +1,9 @@
+{
+  "dist": "mlx-omarchy",
+  "verified": "no-mlx",
+  "mismatch": "mlx is not importable: ModuleNotFoundError: No module named 'mlx'",
+  "files": [],
+  "dist_version": null,
+  "mx_version": null,
+  "version_match": null
+}

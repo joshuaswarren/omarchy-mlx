@@ -1,0 +1,24 @@
+IDLE-GUARD-JOB-START 20261206T023004Z lane=w86 lane=lab-w86 class=validation engine=gpu dev=apple staged-recur8 TBLK16 correctness suite + dispatch proof on Honeykrisp
+KERNEL-CMDLINE asahi-words:  kernel=7.3.0-2-20261110.1-lab-ARCH
+PREFLIGHT-RUN
+SETTLE runnable=0.0000 SETTLE-SKIPPED
+GPU-TIMEOUTS before=0 boot=f01f6a61-316a-4487-8252-fddb2719752e
+FOREIGN-GPU-START 2026-12-06T02:30:06Z count=1
+FOREIGN-GPU pid=1104254 ns=0 cyc=0 dev=other comm=llama-server
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+[doctest] doctest version is "2.4.12"
+[doctest] run with "--help" for options
+[gdn_split] T=96 rep=1 batch=459 split=463
+[gdn_split] T=100 rep=1 batch=459 split=463
+[gdn_split] T=352 rep=1 batch=459 split=463
+[gdn_split] T=96 rep=2 batch=459 split=463
+[gdn_split] T=100 rep=2 batch=459 split=463
+[gdn_split] T=352 rep=2 batch=459 split=463
+===============================================================================
+[doctest] test cases:   11 |   11 passed | 0 failed | 0 skipped
+[doctest] assertions: 1864 | 1864 passed | 0 failed |
+[doctest] Status: SUCCESS!
+GPU-TIMEOUTS after=0 delta=0
+FOREIGN-GPU-END 2026-12-06T02:30:33Z count=1
+FOREIGN-GPU pid=1104254 ns=0 cyc=0 dev=other comm=llama-server
+FOREIGN-GPU-USED count=0
