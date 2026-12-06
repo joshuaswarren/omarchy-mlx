@@ -21399,6 +21399,18 @@ void GatedDeltaUpdate::eval_gpu(
          omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8_STAGED")) &&
         (params.lhs_offset % 2u) == 0u && (params.rhs_offset % 2u) == 0u &&
         (params.aux_size % 2u) == 0u;
+    // 16-lane-K twin (gated_delta_prefill_recur16.comp, aurora-lily#94's
+    // regscan shape): sixteen K-lanes x two V-columns per lane on the
+    // same TBLK=16 staged block, V staged for the workgroup's sixteen
+    // columns only, output block staged in shared and flushed as packed
+    // uvec2 pairs. Needs the staged offsets plus output_offset % 4 == 0;
+    // output is NOT bit-identical to recur8 (different reduction order)
+    // - same fp64 tolerance gate. Default ON where the staged route
+    // runs; MLX_OMARCHY_GDN_RECUR16=0 A/Bs back to recur8_staged.
+    const bool gdn_recur16 = gdn_recur8_staged &&
+        (omarchy::env_str("MLX_OMARCHY_GDN_RECUR16") == nullptr ||
+         omarchy::env_flag("MLX_OMARCHY_GDN_RECUR16")) &&
+        (params.output_offset % 4u) == 0u;
     // One 128-thread workgroup per four (hv, dv) rows (recur32), or
     // sixteen rows (recur8: 128 threads x 1 row/group; recur8_r2: 64 threads
     // x 2 rows/group): grid (Hv, Dv/4) or (Hv, Dv/16).
@@ -21406,11 +21418,13 @@ void GatedDeltaUpdate::eval_gpu(
         has_mask ? omarchy::ComputeKernel::GatedDeltaPrefillRecur32MaskedBF16
                  : (gdn_recur8_r2
                         ? omarchy::ComputeKernel::GatedDeltaPrefillRecur8R2BF16
-                        : (gdn_recur8_staged
-                               ? omarchy::ComputeKernel::GatedDeltaPrefillRecur8StagedBF16
-                               : (gdn_recur8
-                                      ? omarchy::ComputeKernel::GatedDeltaPrefillRecur8BF16
-                                      : omarchy::ComputeKernel::GatedDeltaPrefillRecur32BF16))),
+                        : (gdn_recur16
+                               ? omarchy::ComputeKernel::GatedDeltaPrefillRecur16BF16
+                               : (gdn_recur8_staged
+                                      ? omarchy::ComputeKernel::GatedDeltaPrefillRecur8StagedBF16
+                                      : (gdn_recur8
+                                             ? omarchy::ComputeKernel::GatedDeltaPrefillRecur8BF16
+                                             : omarchy::ComputeKernel::GatedDeltaPrefillRecur32BF16)))),
         bindings,
         params,
         static_cast<uint32_t>(Hv),

@@ -2198,6 +2198,7 @@ enum class ComputeKernel : uint16_t {
   // Bit-identical to GatedDeltaPrefillRecur8BF16 on even K/Q/V offsets;
   // MLX_OMARCHY_GDN_RECUR8_STAGED=0 keeps recur8. Appended before Count.
   GatedDeltaPrefillRecur8StagedBF16,
+  GatedDeltaPrefillRecur16BF16,
   // Pure n-fastest (RASTER_GM=1) twins of the SG8 K64 FullM / ShiftM
   // prefill builds: consecutive flattened workgroups cover one row band
   // before spilling, keeping the streamed A panel live-set at

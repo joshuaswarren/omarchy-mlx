@@ -1,0 +1,275 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// 16-lane-K register-resident prefill scan (aurora-silicon/aurora-lily#94's
+// second half): a 128-thread workgroup = four 32-lane subgroups owns
+// sixteen V-columns of one head; each subgroup covers four V-columns via
+// 16 K-lanes x 2 V-columns per lane (eight K elements x two V columns =
+// sixteen state floats per lane, same register budget as recur8's
+// 8 lanes x 1 row x 16 K elements). Versus recur8_staged this halves the
+// shared V staging (only the workgroup's sixteen columns, not full rows),
+// replaces the per-token row-lane-0 scalar stores with a shared-staged
+// output block flushed as packed uvec2, and folds the state decay into
+// the shuffle reduction tree. Per token:
+//
+//   stage K/Q rows + the 16 V columns + g/beta (2 barriers / block)
+//   kv     = xor16(sum pre-decay state * k)   (K covers all 16 lanes)
+//   state *= g interleaved with the shuffle tree
+//   delta  = (v - kv * g) * beta              (pre-decay kv, equivalent)
+//   state += k * delta
+//   o      = xor16(sum state * q), staged in shared
+//   packed uvec2 BF16 flush of the block's output tile
+//
+// NOT bit-identical to recur8: the K-reduction runs over 16 lanes on
+// pre-decay state and the horizontal adds group differently, so results
+// differ by fp32 rounding order (the fp64 tolerance gate applies).
+// Dispatch (primitives.cpp) prefers this inside the recur8 route when
+// Dv == 128, K/Q offsets are even, the V offset is even and the output
+// offset is a multiple of 4 elements; MLX_OMARCHY_GDN_RECUR16=0 falls
+// back to recur8_staged for A/B.
+//
+// Shared footprint: 2 * TBLK * 64 u32 + 2 * TBLK * 16 f32 + 2 * TBLK f32
+//                 = 8,192 + 2,048 + 128 = 10,368 B.
+
+#version 460
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#define DK 128u
+#define TBLK 16u
+#define COLS_PER_WG 16u
+#define WG_THREADS 128u
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer QBuf  { uint     v[]; } q_buf;
+layout(set = 0, binding = 1, std430) readonly buffer KBuf  { uint     v[]; } k_buf;
+layout(set = 0, binding = 2, std430) readonly buffer VBuf  { uint     v[]; } v_buf;
+layout(set = 0, binding = 3, std430) readonly buffer GBuf  { uint16_t v[]; } g_buf;
+layout(set = 0, binding = 4, std430) readonly buffer BBuf  { uint16_t v[]; } b_buf;
+layout(set = 0, binding = 5, std430) readonly buffer SIn    { vec4     v[]; } s_in;
+layout(set = 0, binding = 6, std430) writeonly buffer YBuf { uvec2    v[]; } y_buf;
+layout(set = 0, binding = 7, std430) buffer         SOut { vec4     v[]; } s_out;
+layout(set = 0, binding = 8, std430) readonly buffer MBuf  { uint8_t  v[]; } m_buf;
+layout(set = 0, binding = 9, std430) readonly buffer GBufF { float    v[]; } g_buf_f;
+layout(set = 0, binding = 10, std430) buffer         Snap   { float    v[]; } snap;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;   // Dk
+  uint matrix_n;   // Dv
+  uint matrix_k;   // Hv
+  uint flags;      // bit2: g is f32 (scalar-g route only)
+  float alpha;
+  float beta_f;
+  uint dims;       // T
+  uint shape[4];   // [0]=g offset, [1]=h0 offset, [2]=hf offset, [3]=mask offset
+  uint in_strides[4];
+  uint out_strides[4];
+  uint chunk;
+  uint chunks;
+} params;
+
+shared uint s_k[TBLK * (DK / 2u)];
+shared uint s_q[TBLK * (DK / 2u)];
+shared float s_v[TBLK * COLS_PER_WG];
+shared float s_o[TBLK * COLS_PER_WG];
+shared float s_g[TBLK];
+shared float s_b[TBLK];
+
+float bf16_load(uint bits) {
+  return uintBitsToFloat(bits << 16u);
+}
+
+uint bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if ((bits & 0x7fff0000u) == 0x7f800000u) {
+    return (bits >> 16) | 0x40u;
+  }
+  return (bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16;
+}
+
+vec4 unpack_bf4(uvec2 u) {
+  return uintBitsToFloat(uvec4(u.x << 16u, u.x & 0xffff0000u,
+                               u.y << 16u, u.y & 0xffff0000u));
+}
+
+void main() {
+  const uint lane = gl_SubgroupInvocationID;
+  const uint sg = gl_SubgroupID;
+  const uint tid = sg * 32u + lane;
+  const uint head = gl_WorkGroupID.x;
+  const uint dv_wg = gl_WorkGroupID.y * COLS_PER_WG;
+
+  // lane&1 picks the column pair inside the subgroup's four; lane>>1 is
+  // the K-lane (0..15) covering eight K elements [k_base, k_base+8).
+  const uint col_local = sg * 4u + (lane & 1u) * 2u;
+  const uint dv = dv_wg + col_local;
+  const uint k_lane = lane >> 1u;
+  const uint k_base = k_lane * 8u;
+
+  const uint hv = params.matrix_k;
+  const uint Dv = params.matrix_n;
+  const uint T = params.dims;
+  const bool g_f32 = (params.flags & 4u) != 0u;
+
+  // Register-resident state slice: [k_base, k_base+8) of columns dv and
+  // dv+1 in the f32 [Hv, Dv, Dk] row-contiguous state — four contiguous
+  // vec4s (the contract guarantees h0/hf element offsets % 4 == 0).
+  const uint sv_in = (params.shape[1] + head * Dv * DK + dv * DK + k_base) >> 2u;
+  vec4 sa0 = s_in.v[sv_in + 0u];
+  vec4 sa1 = s_in.v[sv_in + 1u];
+  vec4 sb0 = s_in.v[sv_in + (DK / 4u) + 0u];
+  vec4 sb1 = s_in.v[sv_in + (DK / 4u) + 1u];
+
+  const uint kw0 = params.rhs_offset >> 1u;
+  const uint qw0 = params.lhs_offset >> 1u;
+  const uint vw0 = params.aux_size >> 1u;
+
+  for (uint t0 = 0u; t0 < T; t0 += TBLK) {
+    const uint nblk = min(TBLK, T - t0);
+    // K/Q: 16 token rows x 128 bf16 = 16 uvec4 units of 4 u32 words per
+    // row; thread u covers row tr = u/16, 16-byte unit tc4 = u%16, so
+    // consecutive threads read consecutive 16 B of each token's row.
+    for (uint p = 0u; p < 2u; ++p) {
+      const uint u = p * WG_THREADS + tid;
+      const uint tr = u >> 4u;
+      const uint tc4 = u & 15u;
+      if (tr < nblk) {
+        const uint row_w = (t0 + tr) * hv * (DK / 2u) + head * (DK / 2u) + tc4 * 4u;
+        const uint dst = tr * (DK / 2u) + tc4 * 4u;
+        const uint wk = kw0 + row_w;
+        s_k[dst + 0u] = k_buf.v[wk + 0u];
+        s_k[dst + 1u] = k_buf.v[wk + 1u];
+        s_k[dst + 2u] = k_buf.v[wk + 2u];
+        s_k[dst + 3u] = k_buf.v[wk + 3u];
+        const uint wq = qw0 + row_w;
+        s_q[dst + 0u] = q_buf.v[wq + 0u];
+        s_q[dst + 1u] = q_buf.v[wq + 1u];
+        s_q[dst + 2u] = q_buf.v[wq + 2u];
+        s_q[dst + 3u] = q_buf.v[wq + 3u];
+      }
+    }
+    // V: only this workgroup's sixteen columns; thread tr=tid/4,
+    // tc=(tid%4)*4 unpacks one packed uvec2 (four bf16) to floats.
+    if (tid < 64u) {
+      const uint tr = tid >> 2u;
+      const uint tc = (tid & 3u) * 4u;
+      if (tr < nblk) {
+        const uint act = (t0 + tr) * hv + head;
+        const uint wv = vw0 + act * (DK / 2u) + (dv_wg + tc) / 2u;
+        const vec4 vf = unpack_bf4(uvec2(v_buf.v[wv], v_buf.v[wv + 1u]));
+        const uint dst = tr * COLS_PER_WG + tc;
+        s_v[dst + 0u] = vf.x;
+        s_v[dst + 1u] = vf.y;
+        s_v[dst + 2u] = vf.z;
+        s_v[dst + 3u] = vf.w;
+      }
+    }
+    if (tid < nblk) {
+      const uint act = (t0 + tid) * hv + head;
+      s_g[tid] = g_f32
+          ? g_buf_f.v[params.shape[0] + act]
+          : bf16_load(uint(g_buf.v[params.shape[0] + act]));
+      s_b[tid] = bf16_load(uint(b_buf.v[params.aux_offset + act]));
+    }
+    barrier();
+
+    for (uint tr = 0u; tr < nblk; ++tr) {
+      const float g = s_g[tr];
+      const float b = s_b[tr];
+      const uint row_u32 = tr * (DK / 2u) + k_lane * 4u;
+      const vec4 k0 = unpack_bf4(uvec2(s_k[row_u32 + 0u], s_k[row_u32 + 1u]));
+      const vec4 k1 = unpack_bf4(uvec2(s_k[row_u32 + 2u], s_k[row_u32 + 3u]));
+
+      // Pre-decay K dot; the xor16 tree folds in the state decay so the
+      // multiplies overlap the shuffle latency (aurora-lily#94 ordering).
+      const vec4 kva4 = fma(k1, sa1, k0 * sa0);
+      const vec4 kvb4 = fma(k1, sb1, k0 * sb0);
+      float kva = (kva4.x + kva4.y) + (kva4.z + kva4.w);
+      float kvb = (kvb4.x + kvb4.y) + (kvb4.z + kvb4.w);
+      sa0 *= g;
+      sa1 *= g;
+      kva += subgroupShuffleXor(kva, 2u);
+      kvb += subgroupShuffleXor(kvb, 2u);
+      sb0 *= g;
+      sb1 *= g;
+      kva += subgroupShuffleXor(kva, 4u);
+      kvb += subgroupShuffleXor(kvb, 4u);
+      kva += subgroupShuffleXor(kva, 8u);
+      kvb += subgroupShuffleXor(kvb, 8u);
+      kva += subgroupShuffleXor(kva, 16u);
+      kvb += subgroupShuffleXor(kvb, 16u);
+
+      const float va_new = (s_v[tr * COLS_PER_WG + col_local + 0u] - kva * g) * b;
+      const float vb_new = (s_v[tr * COLS_PER_WG + col_local + 1u] - kvb * g) * b;
+
+      const vec4 q0 = unpack_bf4(uvec2(s_q[row_u32 + 0u], s_q[row_u32 + 1u]));
+      const vec4 q1 = unpack_bf4(uvec2(s_q[row_u32 + 2u], s_q[row_u32 + 3u]));
+
+      sa0 = fma(k0, vec4(va_new), sa0);
+      sa1 = fma(k1, vec4(va_new), sa1);
+      sb0 = fma(k0, vec4(vb_new), sb0);
+      sb1 = fma(k1, vec4(vb_new), sb1);
+
+      const vec4 oa4 = fma(q1, sa1, q0 * sa0);
+      const vec4 ob4 = fma(q1, sb1, q0 * sb0);
+      float oa = (oa4.x + oa4.y) + (oa4.z + oa4.w);
+      float ob = (ob4.x + ob4.y) + (ob4.z + ob4.w);
+      oa += subgroupShuffleXor(oa, 2u);
+      ob += subgroupShuffleXor(ob, 2u);
+      oa += subgroupShuffleXor(oa, 4u);
+      ob += subgroupShuffleXor(ob, 4u);
+      oa += subgroupShuffleXor(oa, 8u);
+      ob += subgroupShuffleXor(ob, 8u);
+      oa += subgroupShuffleXor(oa, 16u);
+      ob += subgroupShuffleXor(ob, 16u);
+
+      if (k_lane == 0u) {
+        s_o[tr * COLS_PER_WG + col_local + 0u] = oa;
+        s_o[tr * COLS_PER_WG + col_local + 1u] = ob;
+      }
+    }
+    barrier();
+
+    // Packed uvec2 flush of the block's output tile: thread tr=tid/4,
+    // tc=(tid%4)*4 writes four consecutive bf16 of one token row.
+    if (tid < 64u) {
+      const uint tr = tid >> 2u;
+      const uint tc = (tid & 3u) * 4u;
+      if (tr < nblk) {
+        const uint src = tr * COLS_PER_WG + tc;
+        const vec4 ov = vec4(s_o[src + 0u], s_o[src + 1u],
+                             s_o[src + 2u], s_o[src + 3u]);
+        const uint act = (t0 + tr) * hv + head;
+        y_buf.v[(params.output_offset + act * Dv + dv_wg + tc) >> 2u] =
+            uvec2(bf16_store(ov.x) | (bf16_store(ov.y) << 16u),
+                  bf16_store(ov.z) | (bf16_store(ov.w) << 16u));
+      }
+    }
+    // s_o is disjoint from the stage targets, so the next block's
+    // staging barrier also orders the flush: two barriers per block.
+  }
+
+  // Terminal state is hf (same layout the scan and decode kernels use).
+  const uint sv_out = (params.shape[2] + head * Dv * DK + dv * DK + k_base) >> 2u;
+  s_out.v[sv_out + 0u] = sa0;
+  s_out.v[sv_out + 1u] = sa1;
+  s_out.v[sv_out + (DK / 4u) + 0u] = sb0;
+  s_out.v[sv_out + (DK / 4u) + 1u] = sb1;
+}

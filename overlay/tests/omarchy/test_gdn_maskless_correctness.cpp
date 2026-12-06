@@ -739,3 +739,116 @@ TEST_CASE("GDN recur8 staged is bit-identical to recur8") {
     }
   }
 }
+
+TEST_CASE("GDN recur16 route matches fp64 reference") {
+  if (!compute_available()) return;
+  // The recur16 kernel (aurora-lily#94's regscan shape: sixteen K-lanes
+  // x two V-columns per lane, shared-staged output flush) replaces
+  // recur8_staged inside the same maskless scalar-g route; RECUR16=1
+  // makes the selection explicit. RECUR8_R2=0 pins the recur8 family
+  // (r2 is default-on on G16S and would silently win dispatch). T=129/143
+  // straddle the 16-token block boundary.
+  EnvGuard guard32("MLX_OMARCHY_GDN_RECUR32", "1");
+  EnvGuard guard8("MLX_OMARCHY_GDN_RECUR8", "1");
+  EnvGuard g8r2("MLX_OMARCHY_GDN_RECUR8_R2", "0");
+  EnvGuard r16("MLX_OMARCHY_GDN_RECUR16", "1");
+  Stream stream = gpu_stream();
+  for (int rep : {1, 2, 3}) {
+    for (int T : {128, 129, 143, 144, 352, 512, 519}) {
+      CAPTURE(T);
+      CAPTURE(rep);
+      check_case(T, rep, stream);
+    }
+  }
+  for (int rep : {1, 2}) {
+    for (int T : {128, 129, 512}) {
+      check_case_nonzero_state(T, rep, stream);
+    }
+  }
+}
+
+TEST_CASE("GDN recur16 selects its kernel and matches recur8_staged") {
+  if (!compute_available()) return;
+  // recur16 is mathematically equivalent to recur8_staged but reduces
+  // over sixteen lanes on pre-decay state, so outputs differ by fp32
+  // rounding order: the comparison uses the same fp64-derived
+  // tolerances as check_case (y 0.02, state 2e-4), and the kernel-id
+  // asserts prove each arm dispatched the expected shader.
+  EnvGuard guard32("MLX_OMARCHY_GDN_RECUR32", "1");
+  EnvGuard guard8("MLX_OMARCHY_GDN_RECUR8", "1");
+  EnvGuard g8r2("MLX_OMARCHY_GDN_RECUR8_R2", "0");
+  Stream stream = gpu_stream();
+  auto run_case = [&](int T, int rep) {
+    const int Hv = kHk * rep;
+    const size_t token_heads = static_cast<size_t>(T) * Hv;
+    const size_t activation_size = token_heads * kD;
+    auto q_data = values(activation_size, 0x10203040u + T + rep, 0.25f);
+    auto k_data = values(activation_size, 0x50607080u + T + rep, 0.25f);
+    auto v_data = values(activation_size, 0x90a0b0c0u + T + rep, 0.25f);
+    auto g_data = values(token_heads, 0xd0e0f000u + T + rep, 0.07f);
+    auto beta_data = values(token_heads, 0x12345678u + T + rep, 0.2f);
+    for (float& gate : g_data) gate = 0.92f + std::abs(gate);
+    for (float& rate : beta_data) rate = 0.3f + rate;
+    round_bf16(q_data);
+    round_bf16(k_data);
+    round_bf16(v_data);
+    round_bf16(beta_data);
+    auto h0_data =
+        values(static_cast<size_t>(Hv) * kD * kD, 0xbeef1234u + T + rep, 0.1f);
+
+    array q = astype(array(q_data.begin(), Shape{1, T, Hv, kD}, float32), bfloat16, stream);
+    array k = astype(array(k_data.begin(), Shape{1, T, Hv, kD}, float32), bfloat16, stream);
+    array v = astype(array(v_data.begin(), Shape{1, T, Hv, kD}, float32), bfloat16, stream);
+    array g = array(g_data.begin(), Shape{1, T, Hv}, float32);
+    array beta = astype(array(beta_data.begin(), Shape{1, T, Hv}, float32), bfloat16, stream);
+    array h0 = array(h0_data.begin(), Shape{1, Hv, kD, kD}, float32);
+    q.eval(); k.eval(); v.eval(); g.eval(); beta.eval(); h0.eval();
+    omarchy::get_command_encoder(stream).synchronize("gdn_recur16_inputs");
+
+    auto out = fast::gated_delta_update(q, k, v, g, beta, h0, std::nullopt, stream);
+    out[0].eval();
+    out[1].eval();
+    omarchy::get_command_encoder(stream).synchronize("gdn_recur16_eval");
+    // The scan kernel is the terminal dispatch inside the update;
+    // snapshot it before materialize_f32's own copies overwrite the
+    // counter.
+    const int64_t dispatched =
+        omarchy::trace::counters().last_dispatched_kernel.load();
+    return std::tuple{
+        materialize_f32(out[0], stream),
+        materialize_f32(out[1], stream),
+        dispatched};
+  };
+  for (int rep : {1, 2}) {
+    for (int T : {128, 129, 144, 512, 519}) {
+      CAPTURE(T);
+      CAPTURE(rep);
+      std::tuple<std::vector<float>, std::vector<float>, int64_t> staged,
+          recur16;
+      {
+        EnvGuard off("MLX_OMARCHY_GDN_RECUR16", "0");
+        staged = run_case(T, rep);
+      }
+      {
+        EnvGuard on("MLX_OMARCHY_GDN_RECUR16", "1");
+        recur16 = run_case(T, rep);
+      }
+      const std::string label =
+          "GDN r16 T=" + std::to_string(T) + " rep=" + std::to_string(rep);
+      CHECK(
+          std::get<2>(staged) ==
+          static_cast<int64_t>(
+              omarchy::ComputeKernel::GatedDeltaPrefillRecur8StagedBF16));
+      CHECK(
+          std::get<2>(recur16) ==
+          static_cast<int64_t>(
+              omarchy::ComputeKernel::GatedDeltaPrefillRecur16BF16));
+      const std::vector<double> r16_y(
+          std::get<0>(recur16).begin(), std::get<0>(recur16).end());
+      const std::vector<double> r16_state(
+          std::get<1>(recur16).begin(), std::get<1>(recur16).end());
+      check_close(std::get<0>(staged), r16_y, 0.02, label + " y vs staged");
+      check_close(std::get<1>(staged), r16_state, 2e-4, label + " state vs staged");
+    }
+  }
+}
