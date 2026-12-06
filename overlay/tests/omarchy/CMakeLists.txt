@@ -5,7 +5,10 @@ target_include_directories(omarchy_exl3_slc_route_order_tests PRIVATE
 add_test(NAME omarchy_exl3_slc_route_order_tests COMMAND omarchy_exl3_slc_route_order_tests)
 
 add_executable(omarchy_exl3_slc_deq_lavapipe_tests test_exl3_slc_deq_lavapipe.cpp)
-target_link_libraries(omarchy_exl3_slc_deq_lavapipe_tests PRIVATE mlx doctest Vulkan::Vulkan)
+target_link_libraries(omarchy_exl3_slc_deq_lavapipe_tests PRIVATE mlx doctest)
+if(TARGET Vulkan::Vulkan)
+  target_link_libraries(omarchy_exl3_slc_deq_lavapipe_tests PRIVATE Vulkan::Vulkan)
+endif()
 target_include_directories(omarchy_exl3_slc_deq_lavapipe_tests PRIVATE
                            ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
 target_include_directories(omarchy_exl3_slc_deq_lavapipe_tests PRIVATE
