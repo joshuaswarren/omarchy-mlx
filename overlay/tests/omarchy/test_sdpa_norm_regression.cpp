@@ -588,10 +588,12 @@ TEST_CASE("FastLayerNormSg is bit-identical to FastLayerNorm across dtypes and w
       (caps.subgroup_size == 32u ||
        caps.subgroup_size_32_admitted_max_wg >= 128u) &&
       (caps.subgroup_operations & kSgOps) == kSgOps;
-  // 997 rows exercises the workgroup tail. Width 512 is the widest
-  // admitted; 1024 pins the width gate: the scalar kernel must stay.
+  // 997 and 4097 rows exercise the workgroup tail inside the measured
+  // window. Width 256 is admitted for every dtype; 384 admits only
+  // bf16/f16; 512 and 1024 pin the width gate: the scalar kernel must
+  // stay.
   const int widths[] = {64, 96, 128, 192, 320, 384, 512, 1024};
-  const int rows_list[] = {512, 997};
+  const int rows_list[] = {997, 4097};
   const struct {
     Dtype dt;
     const char* name;
@@ -643,7 +645,8 @@ TEST_CASE("FastLayerNormSg is bit-identical to FastLayerNorm across dtypes and w
         }
         if (sg_ready) {
           const bool admitted =
-              width <= 512 && rows >= 512 && rows <= 16384;
+              width <= (d.dt == float32 ? 256 : 384) && rows >= 512 &&
+              rows <= 16384;
           const auto want = [&](Dtype dt) {
             if (!admitted) {
               return dt == float32   ? omarchy::ComputeKernel::FastLayerNormF32
@@ -663,7 +666,7 @@ TEST_CASE("FastLayerNormSg is bit-identical to FastLayerNorm across dtypes and w
   // stay even at admitted widths.
   if (sg_ready) {
     for (int rows : {511, 16385}) {
-      const int width = 384;
+      const int width = 256;
       std::vector<float> x_host(static_cast<size_t>(rows) * width, 0.25f);
       std::vector<float> w_host(width, 1.0f);
       std::vector<float> b_host(width, 0.0f);

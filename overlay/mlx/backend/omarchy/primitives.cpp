@@ -24583,14 +24583,19 @@ void LayerNorm::eval_gpu(
       (out.dtype() == float16 || out.dtype() == bfloat16)
           ? ln_caps.storage_buffer_16bit_access
           : true;
-  // Measured admission (G13C): the sg kernel caches rows up to 512
-  // elements in registers (3 input passes -> 1) and fuses the two stats
-  // scans (3 -> 2 passes even uncached). Below ~512 output rows the
-  // coarser workgroups cost a few percent; past ~16K rows the grid is
-  // DRAM-bound and the scalar kernel's 1-row stream is even or better.
+  // Measured admission (G13C, quiescent idle-guard run in
+  // receipts/2026-12-06-g13c-layernorm-sg): the sg kernel caches rows up
+  // to 512 elements in registers (3 input passes -> 1) and fuses the two
+  // stats scans (3 -> 2 passes even uncached). bf16/f16 hold wins
+  // through 384 lanes (+6%..+29%) and trade even or lose at 512
+  // (+7%..-14%); f32 wins only through 256 lanes (+15%..+28%) and loses
+  // at 384/512 (-6%..-27%). Below ~512 output rows the quarter-size grid
+  // underfills the device; past ~16K rows the batch is DRAM-bound and
+  // the scalar kernel's 1-row stream is even or better.
+  const unsigned ln_sg_max_rl = out.dtype() == float32 ? 256u : 384u;
   const bool ln_sg_shape =
       (ln_sg_env != nullptr && ln_sg_env[0] == '2' && ln_sg_env[1] == '\0') ||
-      (row_length <= 512u && params.output_size >= 512u &&
+      (row_length <= ln_sg_max_rl && params.output_size >= 512u &&
        params.output_size <= 16384u);
   const bool ln_sg_ready =
       ln_sg_allowed && ln_sg_shape && ln_16bit &&
