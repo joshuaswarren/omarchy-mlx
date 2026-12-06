@@ -28,9 +28,35 @@ Two results from one audit of the Inkling-2-Mini decode path on an M1 Max:
 - mlx-lm 0.32.0 with this repository's patch series applied
   (`scripts/apply-mlx-lm-patches.sh`). `MLX_DISABLE_COMPILE=1`,
   `HK_SYSMEM=28000000000`, no other overrides.
-- Other lanes were running on the same host throughout (load average 4-8);
-  every number below is under that load, and the two ABBA arms were
-  interleaved on the same host within the same 150 s.
+
+### Host conditions (why this is not a quiescent host)
+
+The M1 Max is a shared lab host. During every run two other lanes' jobs
+were resident: a `llama-server` at about 96 percent of one CPU core and an
+`ane-run` at about 55 percent of one core (10 cores; `ps` snapshot per run
+in `provenance-per-run.txt`, process names and CPU percent only). Neither
+holds the GPU: `llama-server` had no DRM file descriptor open and
+`ane-run` holds the ANE device. The GPU itself was exclusive to each
+measurement through `flock /tmp/m1-gpu.lock`, and no LiteLLM traffic
+reached this host (it serves nothing from this checkout). Stopping another
+lane's job is outside this lane's authority (one owner per host), so the
+comparison controls for the shared CPU load instead of removing it: the
+two arms are interleaved A B B A on the same host within the same 150 s,
+each run prints the one-minute load average before and after its timed
+window (2.8 to 4.5 across the 16 runs, `abba-results.txt`), and the
+decode is GPU-bound at 97 percent busy (below), so a CPU-side competitor
+at one to two cores does not reach the measured quantity. The plan-time
+numbers (`MLX_OMARCHY_FOLD_TIMING`) are host CPU times and carry the same
+caveat; their 3.6x separation is far outside the run-to-run spread.
+
+### Provenance gate
+
+`tokps_ids.py` runs `scripts/mlx_provenance.py`'s `installed_provenance()`
+before importing mlx and refuses to print a number unless the loaded
+`libmlx.so` and core extension match the installed wheel's RECORD. Every
+ABBA run below printed `verified=match` with the arm's own wheel version
+and `libmlx.so` sha256 (`provenance-per-run.txt`); the harness commit
+stamped in those lines is `d2efe9dfe` (clean tree).
 
 ## Builds
 
@@ -43,9 +69,11 @@ The stamps equal the commits each arm was meant to be, and they differ.
 
 ## Commands
 
-Harness: `tokps_ids.py` (below), 8 warm-up tokens, then 96 timed tokens,
-prompt "The capital of France is", greedy; prints tok/s over the 96 tokens
-and the sha256 of the generated ids. Each run holds `flock /tmp/m1-gpu.lock`.
+Harness: `tokps_ids.py` (below), provenance gate first, then 8 warm-up
+tokens, then 96 timed tokens, prompt "The capital of France is", greedy;
+prints tok/s over the 96 tokens, the sha256 of the generated ids and the
+load average around the timed window. Each run holds `flock /tmp/m1-gpu.lock`.
+`MLX_OMARCHY_SCRIPTS` points the harness at the repo's `scripts/` dir.
 
 ```
 MLX_OMARCHY_FOLD_TIMING=1 python tokps_ids.py <model-dir> 40      # cache status per step
@@ -66,14 +94,17 @@ MLX_OMARCHY_GPU_PROFILE=prof.ndjson MLX_OMARCHY_GPU_PROFILE_DISPATCH=0 \
 Fold counts are identical on both arms at every step (`gemv=16 ... prologues=1
 slice-pairs=48`).
 
-### Distinct-build ABBA, 4 rounds A B B A, 96 tokens
+### Distinct-build ABBA, 4 rounds A B B A, 96 tokens, provenance verified per run
 
 | arm | r1 | r2 | r3 | r4 | median |
 |---|---|---|---|---|---|
-| parent | 40.60, 41.10 | 41.37, 41.10 | 41.29, 41.20 | 41.36, 40.56 | 41.15 |
-| changed | 40.79, 40.46 | 41.25, 41.40 | 41.13, 41.16 | 40.26, 39.85 | 40.96 |
+| parent | 41.97, 41.47 | 42.26, 42.26 | 42.13, 41.99 | 40.90, 41.21 | 41.98 |
+| changed | 42.08, 42.06 | 42.26, 42.10 | 42.14, 41.78 | 41.05, 40.90 | 42.07 |
 
-All 16 runs: `ids_sha256=3aa12221a7f107e7`. Parity in tok/s; token-identical.
+All 16 runs: `ids_sha256=3aa12221a7f107e7`, `verified=match`. Parity in
+tok/s (0.2 percent, inside the 1.4 tok/s round-to-round spread);
+token-identical. An earlier pass without the provenance gate gave the
+same picture (41.15 vs 40.96, same ids) and is superseded by this one.
 
 ### Where the step goes (parent build, per decode step, medians over 96 steps)
 
@@ -95,6 +126,8 @@ cost is the term that sets Inkling decode speed on G13C.
 
 ## Files
 
-- `tokps_ids.py`: the harness.
-- `abba-results.txt`: the 16 ABBA lines as printed.
+- `tokps_ids.py`: the harness (provenance gate + timed decode + id digest).
+- `abba-results.txt`: the 16 ABBA lines as printed, with load averages.
+- `provenance-per-run.txt`: per-run provenance line, load average and the
+  other CPU consumers at run start.
 - `buffer-busy.txt`: the busy-fraction computation output.
