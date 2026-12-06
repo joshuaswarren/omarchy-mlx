@@ -17502,7 +17502,7 @@ bool dispatch_add_norm_pair(
     return false;
   }
   if (encoder.device().compute().binding_limit() < 5 ||
-      (is_bf16 && !caps.storage_buffer_16bit_access)) {
+      (pair_dtype == bfloat16 && !caps.storage_buffer_16bit_access)) {
     return false;
   }
   const auto& add_in = add_node.inputs();
