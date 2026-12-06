@@ -84,6 +84,18 @@ tree and perturbs `norm` itself.)
   measured code is the shipped gate — the later `cb07ead47` head only
   refuses the odd-row tail, and every still-admitted shape's dispatch
   is unchanged.
+- `provenance_head.json`: `scripts/mlx_provenance.py` output captured
+  by the ticket script itself in the same session. Source install —
+  no `mlx-omarchy` wheel RECORD exists (`verified="no-metadata"`), so
+  `provenance-binaries.txt` records the sha256 of the two binaries
+  every measured process actually loaded (`libmlx.so`
+  `1749069779e976...`, `mlx/core.cpython-314-...so`
+  `20314432a2768d...`). Both files' mtimes predate the ticket and were
+  never rebuilt after, so the hashes are the ABBA-measured binaries.
+  Caveat recorded there: `mx.__version__`
+  (`0.32.4.dev202612061027+0c84ae703`) is baked at the first wheel
+  build and does not re-stamp on incremental rebuilds — the measured
+  `.so` was built from source `4bf835675`.
 - Guard ticket `6f5662228b98e1a4d335eb2b26bba280`, quiet-host queue on
   the M1 Max host: SUBMIT 2026-12-06T11:25:27Z, DONE 11:26:13Z
   runtime=46s, `reason=clean-completion`;

@@ -1,0 +1,24 @@
+# Loaded-binary provenance for the FastAddRmsNormBF16Sg ABBA (jw16 quiet-host
+# ticket 6f5662228b98e1a4d335eb2b26bba280, SUBMIT 2026-12-06T11:25:27Z,
+# DONE 11:26:13Z runtime=46s clean-completion).
+#
+# Source install: no mlx-omarchy wheel RECORD exists to compare against
+# (scripts/mlx_provenance.py -> verified="no-metadata"), so the two binaries
+# actually loaded by every measurement process are hashed here directly.
+# mtimes predate the ticket and neither file was rebuilt afterwards
+# (the only later build touched .work/build-doctest's libmlx.a, not this
+# .so), so these hashes are exactly the ABBA-measured binaries.
+
+sha256  path                                                    mtime (host-local CST)
+1749069779e976141ba0a665feb96dfbe4bfef1c8d80341a05c49025b5758652  .work/mlx/libmlx.so                                    2026-12-06 04:58:16 -0600
+20314432a2768d737a87538e43224c2faa22d1a07558eeec4b864236a7af2250  .work/mlx/build/lib.linux-aarch64-cpython-314/mlx/core.cpython-314-aarch64-linux-gnu.so  2026-12-06 04:47:28 -0600
+
+# Load path used by every measured leg:
+#   PYTHONPATH=.work/mlx/build/lib.linux-aarch64-cpython-314
+#   LD_LIBRARY_PATH=.work/mlx
+#
+# Caveat: mx.__version__ ("0.32.4.dev202612061027+0c84ae703") is baked by
+# the wheel version file at first build; incremental `cmake --build`
+# rebuilds do not re-stamp it. The .so above was built from source
+# 4bf835675 (=2 override fix); the later cb07ead47 only narrows
+# admission on the host side and postdates the ABBA.
