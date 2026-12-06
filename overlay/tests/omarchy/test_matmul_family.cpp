@@ -5596,6 +5596,57 @@ TEST_CASE("cmat16 prefill default dispatches the 128-row K32 tile") {
   std::vector<float> got_n64 = readback_f32(stream, *n64_holder);
   REQUIRE(got_n64.size() == got.size());
   CHECK(got_n64 == got);
+
+  // Partial column tiles: n = 48 leaves 16 empty columns under N64
+  // (gx=1) and a half-full second tile under N32 (gx=2). The
+  // column_ok store predicates keep the edge tile exact in both
+  // arms, so outputs must still be bit-identical.
+  const int n_part = 48;
+  std::vector<float> matrix_part(
+      matrix.begin(), matrix.begin() + static_cast<size_t>(n_part) * k);
+  HostQuantizedWeights host_part =
+      host_affine_quantize(matrix_part, n_part, k, group_size, bits);
+  std::vector<float> scales_prt = round_trip(stream, host_part.scales, bfloat16);
+  std::vector<float> biases_prt = round_trip(stream, host_part.biases, bfloat16);
+  array w_words_p(host_part.words.begin(), Shape{n_part, words_per_row}, uint32);
+  array scales_p(scales_prt.begin(), Shape{n_part, groups}, bfloat16);
+  array biases_p(biases_prt.begin(), Shape{n_part, groups}, bfloat16);
+
+  auto run_part = [&](uint32_t kernel_id) {
+    std::optional<array> holder;
+    const std::string trace = captured([&] {
+      holder = quantized_matmul(
+          x, w_words_p, scales_p, biases_p, true, group_size, bits,
+          "affine", stream);
+      holder->eval();
+    });
+    const std::string line = kernel_line(trace, kernel_id);
+    INFO("expected kernel id ", kernel_id, " trace:\n", trace);
+    REQUIRE(!line.empty());
+    REQUIRE(evaluation_error(*holder).empty());
+    return std::make_pair(line, readback_f32(stream, *holder));
+  };
+
+  const auto [n32p_line, got_n32p] = run_part(expected_id);
+  CHECK(n32p_line.find("gx=2 ") != std::string::npos);
+  setenv("MLX_OMARCHY_QMM_CMAT16_TILEN", "64", 1);
+  const auto [n64p_line, got_n64p] = run_part(n64_id);
+  unsetenv("MLX_OMARCHY_QMM_CMAT16_TILEN");
+  CHECK(n64p_line.find("gx=1 ") != std::string::npos);
+  REQUIRE(got_n64p.size() == got_n32p.size());
+  CHECK(got_n64p == got_n32p);
+
+  // TILEN=64 beside a non-K32 STEP_K pick has no compiled kernel;
+  // dispatch must fall back to that pick's N32 build.
+  setenv("MLX_OMARCHY_QMM_CMAT16_STEPK", "64", 1);
+  setenv("MLX_OMARCHY_QMM_CMAT16_TILEN", "64", 1);
+  const uint32_t k64_id = static_cast<uint32_t>(
+      omarchy::ComputeKernel::QmmPrefillCoopmat16BF16M128K64);
+  const auto [k64_line, got_k64] = run_part(k64_id);
+  unsetenv("MLX_OMARCHY_QMM_CMAT16_STEPK");
+  unsetenv("MLX_OMARCHY_QMM_CMAT16_TILEN");
+  CHECK(k64_line.find("gx=2 ") != std::string::npos);
+  CHECK(got_k64 == got_n32p);
 }
 
 namespace {
