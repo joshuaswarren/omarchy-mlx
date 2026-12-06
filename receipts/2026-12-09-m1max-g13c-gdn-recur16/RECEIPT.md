@@ -38,16 +38,18 @@ staged, so the STAGED=1 arm dispatched `GatedDeltaPrefillRecur16BF16`
 and the bit-equality asserts compared recur16's different rounding
 order. Test-authoring bug, not a kernel bug; fixed in `65c41357f` by
 pinning `MLX_OMARCHY_GDN_RECUR16=0` in both staged cases (the same fix
-class as the R2 pin). Rerun receipt: `receipt-tests4.log` at `65c41357f`.
-RESULTS: **PENDING**
+class as the R2 pin). Rerun receipt: `receipt-tests4.log` at `65c41357f`:
+**13/13 cases, 2136 assertions, all passed** — G13C, zero GPU timeouts,
+zero foreign-GPU processes during the run (`FOREIGN-GPU-USED count=0`).
 
 ## ABBA (matched, interleaved, one process per leg)
 
-`abba.sh` in this directory (receipt log `receipt-abba16b.log`); 5 BABA
+`abba.sh` in this directory (receipt log `receipt-abba16c.log`); 5 BABA
 pairs per T under `quiet-host` exclusivity. First attempt
 (`receipt-abba16.log`) settle-timed-out at preflight (`runnable=2.28`,
-a foreign `llama-server` job on the host); the quiet-host window
-requeued once the host drains. Arm A = recur16
+a foreign `llama-server` job on the host); second attempt
+(`receipt-abba16b.log`) also settle-timed-out (`runnable=0.72`, other
+lanes' queued jobs on the shared host). Third attempt requeued. Arm A = recur16
 (`MLX_OMARCHY_GDN_RECUR16=1`), arm B = staged (`=0`); both carry
 `RECUR32=1` + `RECUR8=1` + `RECUR8_R2=0` + `RECUR8_STAGED=1`. Operand
 contract identical to the staged receipt: B=1, scalar f32 g `[1,T,Hv]`,
