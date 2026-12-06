@@ -78,12 +78,17 @@ void main() {
       ev[i] = bf16_load(exp_data.values[e_base + (k + i) * D]);
       wv[i] = wt_data.values[w_base + k + i];
     }
+    // Stock order: each f32(expert)*w product rounds to f32 before the
+    // running add (multiply then sequential reduce). `precise` blocks
+    // fma contraction so the two roundings survive.
     [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
-      acc = fma(ev[i], wv[i], acc);
+      precise float prod = ev[i] * wv[i];
+      acc += prod;
     }
   }
   for (; k < K; ++k) {
-    acc = fma(bf16_load(exp_data.values[e_base + k * D]), wt_data.values[w_base + k], acc);
+    precise float prod = bf16_load(exp_data.values[e_base + k * D]) * wt_data.values[w_base + k];
+    acc += prod;
   }
   out_data.values[params.output_offset + idx] = bf16_store(acc);
 }

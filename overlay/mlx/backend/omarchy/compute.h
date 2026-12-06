@@ -2184,6 +2184,18 @@ enum class ComputeKernel : uint16_t {
   QmmPrefillCoopmatM64BF16Xbf16FullNLdsPad,
   QmmPrefillCoopmatM64BF16Xbf16FullNLdsPadK32,
   QmmPrefillCoopmatSG8BF16Xbf16FullNLdsPadK32,
+  QmmPrefillCoopmatBF16Xbf16FullNQ8G64,
+  QmmPrefillCoopmatM16BF16Xbf16FullNQ8G64,
+  QmmPrefillCoopmatBF16Xbf16FullNQ8G32,
+  QmmPrefillCoopmatM16BF16Xbf16FullNQ8G32,
+  QmmPrefillCoopmatBF16Xbf16FullNQ8G128,
+  QmmPrefillCoopmatM16BF16Xbf16FullNQ8G128,
+  QmmPrefillCoopmatBF16Xbf16Q8G64,
+  QmmPrefillCoopmatM16BF16Xbf16Q8G64,
+  QmmPrefillCoopmatBF16Xbf16Q8G32,
+  QmmPrefillCoopmatM16BF16Xbf16Q8G32,
+  QmmPrefillCoopmatBF16Xbf16Q8G128,
+  QmmPrefillCoopmatM16BF16Xbf16Q8G128,
   // MXFP4 (group-32 e8m0) port of the 1-row/lane NVFP4 gather GEMV lanes
   // kernels (shaders/gather_qmm_mxfp4_lanes.comp): 8 or 16 lanes per output
   // row, zero shared memory, zero barriers, loop-invariant scale byte select.
