@@ -13,6 +13,8 @@
 #include <optional>
 #include <unordered_set>
 
+#include "mlx/backend/cpu/encoder.h"
+#include "mlx/backend/cpu/eval.h"
 #include "mlx/backend/gpu/device_info.h"
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/scheduler.h"
@@ -74,19 +76,39 @@ Stream record_stream() {
 }
 
 // Streams register their encoder in the creating thread's table. The
-// record thread finds them through the global table, so a frontend thread
-// hands its encoders over before its first deferred eval on them. The
-// global table is only written from the record thread, which is also its
-// only reader, so the hand-over rides the queue.
-void publish_thread_encoders(const Stream& record) {
-  static thread_local std::unordered_set<int> published;
+// record thread reaches a GPU encoder through the global table and a CPU
+// stream through an encoder of its own on the same stream index (the CPU
+// encoder only forwards to that stream's scheduler thread), so a frontend
+// thread hands both over before its first deferred eval on them. The
+// global GPU table is only written from the record thread, which is also
+// its only reader, so the hand-over rides the queue. The caller's default
+// streams follow so implicit stream lookups on the record thread resolve
+// to the same streams the caller's graph names.
+void publish_thread_streams(const Stream& record) {
+  static thread_local std::unordered_set<int> published_gpu;
+  static thread_local std::unordered_set<int> published_cpu;
   for (auto& [idx, enc] : get_command_encoders()) {
-    if (!published.insert(idx).second) {
+    if (!published_gpu.insert(idx).second) {
       continue;
     }
     scheduler::enqueue(record, [idx = idx, enc]() {
       get_global_command_encoders().emplace(idx, enc);
     });
+  }
+  for (auto& [idx, enc] : cpu::get_command_encoders()) {
+    if (!published_cpu.insert(idx).second) {
+      continue;
+    }
+    scheduler::enqueue(record, [s = Stream(idx, mlx::core::Device::cpu)]() {
+      cpu::new_stream(s);
+    });
+  }
+  if (auto d = peek_default_stream(mlx::core::Device::cpu); d.has_value()) {
+    static thread_local int published_default = -1;
+    if (published_default != d->index) {
+      published_default = d->index;
+      scheduler::enqueue(record, [d = *d]() { set_default_stream(d); });
+    }
   }
 }
 
@@ -114,7 +136,7 @@ void run_on_record_thread(const Stream&, std::function<void()> fn) {
     return;
   }
   const Stream record = record_stream();
-  publish_thread_encoders(record);
+  publish_thread_streams(record);
   auto p = std::make_shared<std::promise<void>>();
   std::future<void> f = p->get_future();
   scheduler::enqueue(record, [p, fn = std::move(fn), record]() {
@@ -143,7 +165,7 @@ bool defer_eval(std::vector<array>& outputs, bool async) {
   }
   rethrow_deferred_error();
   const Stream record = record_stream();
-  publish_thread_encoders(record);
+  publish_thread_streams(record);
   auto& st = state();
   if (async) {
     {
