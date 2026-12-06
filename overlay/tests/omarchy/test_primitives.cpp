@@ -5367,6 +5367,74 @@ TEST_CASE("fused categorical matches composed sampling bit for bit") {
   unsetenv("MLX_OMARCHY_CATEGORICAL_FUSED");
 }
 
+TEST_CASE("fused categorical covers the single-row inverse-cdf branch") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  array key = random::key(0xfeedu);
+  // {1, V} logits take upstream's categorical_inverse_cdf branch. The
+  // fused route replaces it with the gumbel-max draw the composed path
+  // performs on the equivalent 1-D logits — the same flat threefry
+  // schedule, so the draws are bit-identical. env=0 must restore the
+  // literal upstream inverse-CDF chain (a valid draw that need not
+  // match the gumbel draw).
+  for (int n : {255, 4097, 32000}) {
+    std::vector<float> lv(n);
+    for (int index = 0; index < n; ++index) {
+      lv[index] =
+          (static_cast<float>((index * 37) % 97) - 48.0f) * 0.25f;
+    }
+    lv[3] = -std::numeric_limits<float>::infinity();
+    lv[4] = std::numeric_limits<float>::quiet_NaN();
+    lv[n / 2] = std::numeric_limits<float>::quiet_NaN();
+    for (Dtype dt : {float32, float16, bfloat16}) {
+      array logits2d = astype(
+          array(lv.begin(), Shape{1, n}, float32), dt, stream);
+      array logits1d = astype(
+          array(lv.begin(), Shape{n}, float32), dt, stream);
+
+      setenv("MLX_OMARCHY_CATEGORICAL_FUSED", "0", 1);
+      array up1d = random::categorical(logits1d, -1, key, stream);
+      up1d.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      auto cdf_dispatches =
+          omarchy::trace::counters().vk_compute_dispatches.load();
+      array up2d = random::categorical(logits2d, -1, key, stream);
+      up2d.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t cdf_count =
+          omarchy::trace::counters().vk_compute_dispatches.load() -
+          cdf_dispatches;
+
+      setenv("MLX_OMARCHY_CATEGORICAL_FUSED", "1", 1);
+      auto fused_dispatches =
+          omarchy::trace::counters().vk_compute_dispatches.load();
+      array fused = random::categorical(logits2d, -1, key, stream);
+      fused.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t fused_count =
+          omarchy::trace::counters().vk_compute_dispatches.load() -
+          fused_dispatches;
+
+      REQUIRE_EQ(fused.size(), 1);
+      REQUIRE_EQ(fused.dtype(), uint32);
+      // The fused arm is the chunk kernel plus ArgReduceCombine. env=0
+      // runs the multi-dispatch inverse-CDF chain upstream emits for
+      // {1, V} rows.
+      CHECK(fused_count >= 2u);
+      CHECK(fused_count <= 3u);
+      CHECK(cdf_count > fused_count);
+      // Bit-identical draw: fused {1, V} on the flat schedule equals
+      // the composed gumbel+argmax draw on the equivalent {V} logits.
+      CHECK_EQ(
+          fused.data<uint32_t>()[0], up1d.data<uint32_t>()[0]);
+      CHECK(up2d.data<uint32_t>()[0] < static_cast<uint32_t>(n));
+    }
+  }
+  unsetenv("MLX_OMARCHY_CATEGORICAL_FUSED");
+}
+
 
 // Reference transcribed from pinned mlx/backend/metal/kernels/quantized.h.
 // This is not an independent M1 execution oracle or the CPU quantizer contract.
