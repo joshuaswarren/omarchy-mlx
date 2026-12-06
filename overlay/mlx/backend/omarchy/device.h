@@ -942,9 +942,10 @@ inline bool gdn_conv_coalesced_default(
 // models (Qwen3.5-9B, GatedDeltaDecodeConvNormBF16Sg32). Replaces 3 dispatches
 // (GdnConvDecode + GatedDeltaDecodeBF16Sg32 + RmsNormGated) with 1 dispatch
 // (-48 dispatches and -48 barriers/tok on 9B).
-// Default on G14C, G13C, G16G, and G16S; MLX_OMARCHY_GDN_COALESCED=0 disables.
+// Default on G14C, G13G, G13C, G16G, and G16S; MLX_OMARCHY_GDN_COALESCED=0 disables.
 inline bool gdn_conv_coalesced_f32a_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
+      device_name.find("G13G") != std::string::npos ||
       (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G16G") != std::string::npos ||
       device_name.find("G16S") != std::string::npos;

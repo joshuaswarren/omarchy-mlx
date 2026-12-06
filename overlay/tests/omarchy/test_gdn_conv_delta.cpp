@@ -565,7 +565,7 @@ TEST_CASE("coalesced GDN Sg32 default policy, accuracy, dispatch count, and off-
 
 TEST_CASE("coalesced GDN Sg32 f32 A_log GQA 3-in-1 fusion policy, accuracy, and lazy off-switch") {
   CHECK(omarchy::gdn_conv_coalesced_f32a_default("Apple M2 Max (G14C B1)"));
-  CHECK_FALSE(omarchy::gdn_conv_coalesced_f32a_default("Apple M1 (G13G B1)"));
+  CHECK(omarchy::gdn_conv_coalesced_f32a_default("Apple M1 (G13G B1)"));
   CHECK(omarchy::gdn_conv_coalesced_f32a_default("Apple M1 Max (G13C C0)"));
   CHECK_FALSE(omarchy::gdn_conv_coalesced_f32a_default("Apple M6 (G18G B1)"));
   CHECK_FALSE(omarchy::gdn_conv_coalesced_f32a_default(""));
