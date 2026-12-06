@@ -2272,6 +2272,13 @@ enum class ComputeKernel : uint16_t {
   CategoricalGumbelChunkF32,
   CategoricalGumbelChunkF16,
   CategoricalGumbelChunkBF16,
+  // Elementwise exp(x - logsumexp) normalize pass for the chunked long-row
+  // softmax (softmax_normalize.comp): reuses LogSumExpChunk*/LogSumExpCombine*
+  // for phases 1-2, so only this grid-parallel tail is new. Appended before
+  // Count so earlier ComputeKernel ids stay stable.
+  SoftmaxNormalizeF32,
+  SoftmaxNormalizeF16,
+  SoftmaxNormalizeBF16,
   Count,
 };
 
