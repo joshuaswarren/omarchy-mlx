@@ -6910,13 +6910,35 @@ static int qmv_small_t_device_cap(omarchy::CommandEncoder& encoder, int requeste
 
 static omarchy::ComputeKernel select_qmv_batch8_wide_kernel(
     uint32_t rows,
-    bool fast_2w) {
+    bool fast_2w,
+    bool f32 = false) {
   // MLX_OMARCHY_QMV_B8_XSTAGE=1 swaps in the shared-staged-x variant of the
   // batch8 2W kernel (one x window read per workgroup instead of one per
-  // slot; bit-identical output). Experimental, off by default.
-  if (fast_2w && rows == 8u &&
+  // slot; bit-identical output). Experimental, off by default. bf16 only;
+  // the f32 builds have no xstage twin.
+  if (!f32 && fast_2w && rows == 8u &&
       decode_path_override("MLX_OMARCHY_QMV_B8_XSTAGE") > 0) {
     return omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8XsBF16;
+  }
+  if (f32) {
+    switch (rows) {
+      case 5u:
+        return fast_2w
+            ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8F32
+            : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8W1F32;
+      case 6u:
+        return fast_2w
+            ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8F32
+            : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8W1F32;
+      case 7u:
+        return fast_2w
+            ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8F32
+            : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8W1F32;
+      default:
+        return fast_2w
+            ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8F32
+            : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8W1F32;
+    }
   }
   switch (rows) {
     case 5u:
@@ -12408,7 +12430,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   const int small_t_max = qmv_small_t_device_cap(encoder, small_t_requested);
   const int small_t_rows = x.ndim() >= 2 ? x.shape(-2) : 1;
   bool small_t_candidate = small_t_max >= 2 && use_q4_word &&
-      out.dtype() == bfloat16 && small_t_rows >= 2 &&
+      (out.dtype() == bfloat16 || out.dtype() == float32) &&
+      small_t_rows >= 2 &&
       small_t_rows <= small_t_max &&
       x.size() == static_cast<size_t>(small_t_rows) * x.shape(-1) &&
       w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
@@ -12464,7 +12487,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       : b8_shape_rows                ? x.strides(-2)
                                      : 0;
   uint32_t x_b8_row_stride = 0u;
-  if (!x_dense && use_q4_word && out.dtype() == bfloat16 &&
+  if (!x_dense && use_q4_word &&
+      (out.dtype() == bfloat16 || out.dtype() == float32) &&
       (b8_shape_batch || b8_shape_rows) &&
       x.strides(-1) == 1 && b8_gap >= x.shape(-1) && b8_gap % 8 == 0 &&
       x.offset() % (8 * x.itemsize()) == 0 &&
@@ -13123,14 +13147,25 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     // when 256-lane WG is unavailable or MLX_OMARCHY_QMV_BATCH8_WIDE=0).
     // MLX_OMARCHY_QMV_BATCH=0 (read live) restores the per-row kernel;
     // MLX_OMARCHY_QMV_BATCH8=0 disables B=5..8.
+    // f32 out takes the QMM_BATCH_F32 twins: B <= 4 rides the Batch4 build
+    // directly (the separate-file W2S4/LowReg variants stay bf16-only), and
+    // B 5..8 takes the f32 R2S8 wide or legacy Batch8 build.
+    const bool vec_f32_batch =
+        vec_kernel == omarchy::ComputeKernel::QmmVecQ4WordSubgroupF32;
     if (decode_path_override("MLX_OMARCHY_QMV_BATCH") != 0 &&
-        vec_kernel == omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16 &&
+        (vec_kernel == omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16 ||
+         vec_f32_batch) &&
         batch >= 2u && batch <= 8u && transpose_ && w.ndim() == 2 &&
         scales.ndim() == 2 && biases.ndim() == 2) {
       const bool fast_2w =
           (params.matrix_k % 64u == 0u) && (params.matrix_n % 8u == 0u);
       if (batch <= 4u) {
         if (n_groups_qmm_vec <= omarchy::kMaxComputeGroupCountX) {
+          if (vec_f32_batch) {
+            vec_kernel = fast_2w
+                ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4F32
+                : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4W1F32;
+          } else {
           const bool w2_ok = fast_2w && (params.lhs_offset & 7u) == 0u &&
               (params.rhs_offset & 1u) == 0u &&
               decode_path_override("MLX_OMARCHY_QMV_BATCH_W2") != 0;
@@ -13246,6 +13281,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                 ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16
                 : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4W1BF16;
           }
+          }
         }
       } else if (
           qmv_small_t_device_cap(encoder, 8) >= 8 &&
@@ -13267,12 +13303,17 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               "max_compute_work_group_invocations>=256+work_group_size_x>=256",
               hw.max_compute_work_group_invocations >= 256u &&
                   hw.max_compute_work_group_size[0] >= 256u);
-          vec_kernel = select_qmv_batch8_wide_kernel(batch, fast_2w);
+          vec_kernel = select_qmv_batch8_wide_kernel(
+              batch, fast_2w, vec_f32_batch);
           qmm_groups = n_groups_r2s8;
         } else if (n_groups_qmm_vec <= omarchy::kMaxComputeGroupCountX) {
           vec_kernel = fast_2w
-              ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8BF16
-              : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8W1BF16;
+              ? (vec_f32_batch
+                     ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8F32
+                     : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8BF16)
+              : (vec_f32_batch
+                     ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8W1F32
+                     : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8W1BF16);
         }
       }
     }
@@ -13518,14 +13559,37 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             hw.max_compute_work_group_invocations >= 256u &&
                 hw.max_compute_work_group_size[0] >= 256u);
       }
+      // f32 out takes the QMM_BATCH_F32 twins of the same kernels (scalar x
+      // reads, same per-row chain). The separate-file W2S4/LowReg variants
+      // stay bf16-only, so the f32 arm keeps the legacy block kernels.
+      const bool f32_batch = out.dtype() == float32;
       const omarchy::ComputeKernel legacy_block_kernel = batch8
-          ? (fast_2w ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8BF16
-                     : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8W1BF16)
-          : (fast_2w ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16
-                     : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4W1BF16);
+          ? (fast_2w ? (f32_batch
+                            ? omarchy::ComputeKernel::
+                                  QmmVecQ4WordSubgroupBatch8F32
+                            : omarchy::ComputeKernel::
+                                  QmmVecQ4WordSubgroupBatch8BF16)
+                     : (f32_batch
+                            ? omarchy::ComputeKernel::
+                                  QmmVecQ4WordSubgroupBatch8W1F32
+                            : omarchy::ComputeKernel::
+                                  QmmVecQ4WordSubgroupBatch8W1BF16))
+          : (fast_2w ? (f32_batch
+                            ? omarchy::ComputeKernel::
+                                  QmmVecQ4WordSubgroupBatch4F32
+                            : omarchy::ComputeKernel::
+                                  QmmVecQ4WordSubgroupBatch4BF16)
+                     : (f32_batch
+                            ? omarchy::ComputeKernel::
+                                  QmmVecQ4WordSubgroupBatch4W1F32
+                            : omarchy::ComputeKernel::
+                                  QmmVecQ4WordSubgroupBatch4W1BF16));
       const omarchy::ComputeKernel batch4_kernel = fast_2w
-          ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16
-          : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4W1BF16;
+          ? (f32_batch ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4F32
+                       : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16)
+          : (f32_batch
+                 ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4W1F32
+                 : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4W1BF16);
       const bool w2_s4_ok = fast_2w && (params.lhs_offset & 7u) == 0u &&
           (params.rhs_offset & 1u) == 0u &&
           n_groups_qmm_vec <= omarchy::kMaxComputeGroupCountX &&
@@ -13569,7 +13633,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         block.output_offset = params.output_offset + row * params.matrix_n;
         omarchy::ComputeKernel block_kernel = legacy_block_kernel;
         uint32_t group_x = n_groups_qmm_vec;
-        if (rows >= 2u && rows <= 4u && w2_s4_ok) {
+        if (rows >= 2u && rows <= 4u && w2_s4_ok && !f32_batch) {
           if (small_t_wg256_ok && (small_t_lanes == 8 || small_t_lanes == 16) &&
               small_t_shuffle_ok) {
             const auto& hw = encoder.device().hardware_capabilities();
@@ -13648,7 +13712,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             block_kernel = batch4_kernel;
           } else {
             group_x = n_groups_r2s8;
-            block_kernel = select_qmv_batch8_wide_kernel(rows, fast_2w);
+            block_kernel = select_qmv_batch8_wide_kernel(rows, fast_2w,
+                                                f32_batch);
           }
         }
         encoder.dispatch_compute(
