@@ -6,13 +6,16 @@
 // epilogue, one dispatch.
 //
 //   up[o]     = sum_i u[i] * (q8[o,i]*scale[o,i/64] + bias[o,i/64])
-//   mixed[i]  = (1/hc) * sum_c sigmoid(up[c*d+i]) * normed[c*d+i]
+//   mixed[i]  = (1/hc) * sum_c bf16( bf16(sigmoid(up[c*d+i])) * normed[c*d+i] )
 //
-// Each subgroup owns one output index i in [0, d) and runs the hc stream
-// dots serially: lane covers 8 contiguous input elements (one eighth of a
-// 64-wide dequant group), an 8-lane segmented xor reduce assembles the
-// group (dot, sum) for the scale/bias epilogue, then masks 8 and 16 fold
-// the four group contributions.
+// The GEMV replays qmm_vec.comp's Q8 word kernel: a lane owns one
+// eight-element step (two weight words), input_sum in load order, the
+// x7..x0 fma ladder, per-step fma(scale, dot, sum*bias), subgroupAdd.
+//
+// Grid: d/isw workgroups x 256 lanes, isw = 256/hc i-elements per WG.
+// Each WG covers the hc*isw = 256 rows {c*d + wg*isw + i}, subgroup s
+// owns rows 32s..32s+31 of that set and stages the bf16 outputs in
+// shared; lanes < isw then fold the hc products per output element.
 
 #version 460
 
@@ -53,7 +56,7 @@ layout(push_constant) uniform Params {
   uint lhs_offset;
   uint rhs_offset;
   uint output_offset;
-  uint aux_size;       // row_words = lowrank/4
+  uint aux_size;
   uint aux_offset;
   uint matrix_m;       // hc*d output rows of w_u
   uint matrix_n;       // lowrank (K dim)
@@ -62,7 +65,7 @@ layout(push_constant) uniform Params {
   float alpha;
   float beta_f;
   uint dims;
-  uint shape[4];       // d, hc, i per subgroup, unused
+  uint shape[4];       // d, hc, isw, unused
   uint in_strides[4];
   uint out_strides[4];
 } params;
@@ -86,69 +89,81 @@ float q8_byte(uint p, uint shift) {
       uintBitsToFloat((150u - lshift) << 23u);
 }
 
+shared uint16_t up_sh[256];
+
 void main() {
   const uint d = params.shape[0];
   const uint hc = params.shape[1];
+  const uint isw = params.shape[2];      // i-stripe = 256/hc
   const uint lowrank = params.matrix_n;
-  const uint row_words = params.aux_size;
+  const uint row_words = lowrank >> 2u;
   const uint groups_per_row = params.matrix_k;
+  const uint wg = gl_WorkGroupID.x;
   const uint lane = gl_LocalInvocationID.x;
   const uint sg = gl_SubgroupID;
   const uint sgl = gl_SubgroupInvocationID;
-  const uint sg_count = gl_NumWorkGroups.x * 8u;
-  const uint sg_global = gl_WorkGroupID.x * 8u + sg;
 
-  const uint k_per_lane = lowrank / 32u;         // 8 for 256
-  const uint k_base = sgl * k_per_lane;
-  const uint lpg = 64u / k_per_lane;             // lanes per dequant group
-
-  float xvals[8];
-  for (uint e = 0u; e < k_per_lane; ++e) {
-    xvals[e] = bf16_load(u_in.v[k_base + e]);
-  }
-
-  for (uint i = sg_global; i < d; i += sg_count) {
-    float mix_acc = 0.0;
-    for (uint c = 0u; c < hc; ++c) {
-      const uint o = c * d + i;
-      float dot = 0.0;
-      float xsum = 0.0;
-      for (uint e = 0u; e < k_per_lane; e += 4u) {
-        const uint word = w_u.v[o * row_words + (k_base + e) / 4u];
-        const float x0 = xvals[e];
-        const float x1 = xvals[e + 1u];
-        const float x2 = xvals[e + 2u];
-        const float x3 = xvals[e + 3u];
-        xsum += x0;
-        xsum += x1;
-        xsum += x2;
-        xsum += x3;
-        dot = fma(x3, q8_byte(word, 24u),
-              fma(x2, q8_byte(word, 16u),
-                  fma(x1, q8_byte(word, 8u), x0 * q8_byte(word, 0u))));
-      }
-      // Assemble the dequant group across its lanes.
-      for (uint m = 1u; m < lpg; m <<= 1u) {
-        dot += subgroupShuffleXor(dot, m);
-        xsum += subgroupShuffleXor(xsum, m);
-      }
-      const uint group = k_base / 64u;
-      const float scale = bf16_load(s_u.v[o * groups_per_row + group]);
-      const float bias = bf16_load(b_u.v[o * groups_per_row + group]);
-      precise float bias_term = xsum * bias;
-      float acc = fma(scale, dot, bias_term);
-      // Fold the lowrank/64 group contributions across segments.
-      for (uint m = lpg; m < 32u; m <<= 1u) {
-        acc += subgroupShuffleXor(acc, m);
-      }
-      // up rounds to bf16 (GEMV output); sigmoid and the normed product
-      // each round through bf16 before the f32 mean.
-      const float upv = bf16_load(bf16_store(acc));
-      const float sg = bf16_load(bf16_store(1.0 / (1.0 + exp(-upv))));
-      mix_acc += bf16_load(bf16_store(sg * bf16_load(normed.v[o])));
+  // GEMV: rows {c*d + wg*isw + i_local}, subgroup s owns j in [32s, 32s+32)
+  // with c = j/isw, i_local = j%isw.
+  for (uint j = sg * 32u; j < sg * 32u + 32u; ++j) {
+    const uint o = (j / isw) * d + wg * isw + (j % isw);
+    precise float acc = 0.0;
+    for (uint w = sgl; w < (lowrank >> 3u); w += 32u) {
+      const uint xb = w << 3u;
+      const float x0 = bf16_load(u_in.v[xb + 0u]);
+      const float x1 = bf16_load(u_in.v[xb + 1u]);
+      const float x2 = bf16_load(u_in.v[xb + 2u]);
+      const float x3 = bf16_load(u_in.v[xb + 3u]);
+      const float x4 = bf16_load(u_in.v[xb + 4u]);
+      const float x5 = bf16_load(u_in.v[xb + 5u]);
+      const float x6 = bf16_load(u_in.v[xb + 6u]);
+      const float x7 = bf16_load(u_in.v[xb + 7u]);
+      precise float input_sum = 0.0;
+      input_sum += x0;
+      input_sum += x1;
+      input_sum += x2;
+      input_sum += x3;
+      input_sum += x4;
+      input_sum += x5;
+      input_sum += x6;
+      input_sum += x7;
+      const uint lo = w_u.v[o * row_words + 2u * w];
+      const uint hi = w_u.v[o * row_words + 2u * w + 1u];
+      precise float dot =
+          fma(x7, q8_byte(hi, 24u), fma(x6, q8_byte(hi, 16u),
+          fma(x5, q8_byte(hi, 8u), fma(x4, q8_byte(hi, 0u),
+          fma(x3, q8_byte(lo, 24u), fma(x2, q8_byte(lo, 16u),
+          fma(x1, q8_byte(lo, 8u), x0 * q8_byte(lo, 0u))))))));
+      const uint grp = w >> 3u;
+      const float scale = bf16_load(s_u.v[o * groups_per_row + grp]);
+      const float bias = bf16_load(b_u.v[o * groups_per_row + grp]);
+      precise float bias_term = input_sum * bias;
+      acc += fma(scale, dot, bias_term);
     }
+    const float total = subgroupAdd(acc);
     if (sgl == 0u) {
-      mixed.v[i] = bf16_store(mix_acc / float(hc));
+      // The unfused GEMV rounds its output to bf16 before sigmoid reads it.
+      up_sh[j] = bf16_store(total);
     }
+  }
+  barrier();
+  // Combine: mean(axis=-2) of sigmoid(up)*normed = f32 sum in c order,
+  // scaled by 1/hc. Each product rounds to bf16 first.
+  if (lane < isw) {
+    const uint i_local = lane;
+    precise float mix = 0.0;
+    for (uint c = 0u; c < hc; ++c) {
+      const float upv = bf16_load(up_sh[c * isw + i_local]);
+      const float sgv =
+          bf16_load(bf16_store(1.0 / (1.0 + exp(-upv))));
+      const float nv =
+          bf16_load(normed.v[c * d + wg * isw + i_local]);
+      mix += bf16_load(bf16_store(sgv * nv));
+    }
+    // mean = multiply(sum, normalizer): the sum output rounds to bf16
+    // before the bf16 normalizer multiply.
+    const float sumv = bf16_load(bf16_store(mix));
+    mixed.v[wg * isw + i_local] =
+        bf16_store(sumv * bf16_load(bf16_store(1.0 / float(hc))));
   }
 }

@@ -28,7 +28,7 @@
  // (Qwen4 sparse attention). Equivalent to gather + masked
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -2464,6 +2464,78 @@
+@@ -2464,6 +2464,81 @@
        /* inputs */ inputs);
  }
  
@@ -67,11 +67,14 @@
 +    auto down = quantized_matmul(
 +        normed, in[2], in[3], in[4], true, 64, 8, "affine", s);
 +    auto parts = split(down, {lowrank}, -1, s);
-+    auto u = divide(parts[0], array(static_cast<float>(hc)), s);
++    // Python `down / hc` and `2 * sigmoid` use int scalars that keep
++    // bf16; an explicit f32 scalar would promote the chain to f32.
++    const array hc_bf16(static_cast<float>(hc), bfloat16);
++    auto u = divide(parts[0], hc_bf16, s);
 +    u = multiply(u, sigmoid(u, s), s);
 +    auto inject = multiply(
-+        array(2.0f),
-+        sigmoid(divide(parts[1], array(static_cast<float>(hc)), s), s),
++        array(2.0f, bfloat16),
++        sigmoid(divide(parts[1], hc_bf16, s), s),
 +        s);
 +    auto up =
 +        quantized_matmul(u, in[5], in[6], in[7], true, 64, 8, "affine", s);
@@ -109,7 +112,7 @@
      const array& keys,
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -913,6 +913,94 @@
+@@ -913,6 +913,102 @@
    float norm_eps_;
  };
  
@@ -147,17 +150,25 @@
 +      return true;
 +    }
 +    const int64_t d = hd / hc;
-+    // Kernel geometry: 256-lane workgroups, per-lane stripe hd/256 <= 32
-+    // dividing d, hc | 256, lowrank % 128 == 0 and <= 256 (the K2 lane
-+    // stripe is lowrank/32 in {4, 8}).
-+    if (hd % 256 != 0 || hd > 8192 || d % (hd / 256) != 0) {
++    // Kernel geometry: the norm stage replays the 256-virtual-thread
++    // Apple tree (d % 256 == 0, hc | 256, hc <= 8 so one subgroup can
++    // fold a group's eight partials), normed lives in 16 KiB of shared
++    // (hd <= 8192), and K2's i-stripe needs (256/hc) | d with
++    // lowrank % 64 == 0 for the Q8-g64 weight layout.
++    if (hd % 256 != 0 || hd > 8192 || d % 256 != 0) {
 +      return true;
 +    }
-+    if (256 % hc != 0 || hc > 32 || lowrank % 128 != 0 || lowrank > 256) {
++    if (256 % hc != 0 || hc > 8 || d % (256 / hc) != 0 ||
++        lowrank % 64 != 0) {
 +      return true;
 +    }
-+    for (const array& a : in) {
-+      if (!a.flags().row_contiguous) {
++    for (size_t i = 0; i < in.size(); ++i) {
++      if (!in[i].flags().row_contiguous) {
++        return true;
++      }
++      // Weight/norm inputs are bound whole-buffer; only hyper (in[0])
++      // carries an element offset into the kernel.
++      if (i > 0 && in[i].offset() != 0) {
 +        return true;
 +      }
 +    }

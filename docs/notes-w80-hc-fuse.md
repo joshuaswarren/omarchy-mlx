@@ -64,3 +64,34 @@ affine bf16 and shapes match; else stock path.
   overlay/tests/omarchy/test_gdn_conv_delta.cpp pattern)
 - jw16: ABBA tok/s + token-ids parity on 35B, wheel provenance
 - shader compile: glslc present on this box AND jwm1 wheel build
+
+## 2026-12-06 bit-exactness rework (stage1 FAIL root-cause + fix)
+
+FAIL was structural, not ULP: K1's `stripe/64` group loop ran 0 iters
+(32/64). Fix = replicate stock kernels' exact recipes:
+
+- K1 Phase A norm replays FastRmsNormAppleBF16's tree: 256 virtual
+  threads/d-row, n_reads=d/256 contiguous each; each lane emulates
+  vpl=hc virtuals; staged shared partials -> same subgroupAdd pattern
+  (8 subgroup sums + lane<8 level-2). inversesqrt, precise (non-fma)
+  partials, TWO bf16 rounds (rms_norm(None) then *w).
+- K1/K2 GEMV replays qmm_vec Q8 word kernel: lane = one 8-element step
+  (2 weight words lo/hi), input_sum sequential x0..x7, x7..x0 fma
+  ladder, acc += fma(scale, dot, input_sum*bias) per 8-el block
+  (group=w>>3), subgroupAdd total, bf16 out.
+- K2 layout: WG covers i-stripe isw=256/hc (hc*isw=256 rows), subgroups
+  own 32-row chunks, up staged bf16 in shared; lanes<isw fold hc
+  products: bf16(sig(up))*bf16(n) sequential c-order, then
+  bf16(bf16(sum)*bf16(1/hc)) — mean=sum*normalizer, sum ROUNDS to bf16
+  before the multiply (missing round was a real bug).
+- Fallback fix: scalars must stay bf16 — `array(float(hc), bfloat16)`
+  and `array(2.0f, bfloat16)` (f32 scalars promote the chain to f32;
+  model's python ints don't).
+- Gates added: d%256==0, hc<=8, d%(256/hc)==0, lowrank%64==0,
+  in[i>0].offset()==0; lhs_offset plumbed for hyper.
+- use_fallback guarantees: single token (size==hd), all shapes Q8-g64.
+
+## Verify flow (unchanged)
+
+jw16 /tmp/verify_hc_mix.py: stage1 composed-ops bit-exact, then model
+token parity + ABBA. Wheel builds on jwm1 worktree w80-hc-fuse-tree.
