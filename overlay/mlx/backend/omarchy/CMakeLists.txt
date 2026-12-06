@@ -1411,6 +1411,7 @@ omarchy_shader(fast_add_rms_norm_bf16_vec4 shaders/fast_add_rms_norm_bf16_vec4.c
 omarchy_shader(fast_rms_norm_bf16_vec4 shaders/fast_rms_norm_bf16_vec4.comp)
 omarchy_shader(fast_rms_norm_f16 shaders/fast_norm.comp -DUSE_FP16=1)
 omarchy_shader(fast_rms_norm_bf16 shaders/fast_norm.comp -DUSE_BF16=1)
+omarchy_shader(fast_rms_norm_bf16_sg shaders/fast_rms_norm_bf16_sg.comp)
 omarchy_shader(fast_rms_norm_apple_bf16 shaders/fast_norm_apple.comp -DUSE_BF16=1)
 omarchy_shader(fast_rms_norm_pair128_bf16 shaders/fast_rms_norm_pair128.comp)
 omarchy_shader(fast_rms_norm_apple_bf16_wg128 shaders/fast_norm_apple.comp -DUSE_BF16=1 -DNORM_WG=128)

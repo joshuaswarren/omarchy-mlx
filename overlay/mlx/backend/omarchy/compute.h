@@ -2245,6 +2245,11 @@ enum class ComputeKernel : uint16_t {
   // four 32-lane subgroups, 8 query rows x 32 keys, 16 KiB shmem). Appended
   // before Count.
   InklingRelAttentionPrefillCoopmat8BF16,
+  // Zero-barrier bf16 RMSNorm for any row_length (shaders/fast_rms_norm_bf16_sg.comp,
+  // 4x subgroup-32, 4 rows per workgroup): mirrors the FastRmsNormBF16
+  // 256-thread shared-memory tree with 8 virtual lanes per physical lane.
+  // Appended before Count.
+  FastRmsNormBF16Sg,
   Count,
 };
 
