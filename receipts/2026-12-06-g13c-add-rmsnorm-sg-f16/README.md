@@ -18,7 +18,8 @@ The planner (`fused_chain.cpp`) now admits f16 `add -> norm` pairs
 (was bf16-only); `dispatch_add_norm_pair` gains an f16 arm gated by
 `rows >= 4096` AND `128 <= row_length <= 1024` AND
 (`row_length <= 256` OR `rows <= 131072`) AND `shader_float16` AND
-`storage_buffer_16bit_access` AND subgroup-32 AND `BASIC|SHUFFLE` ops.
+`storage_buffer_16bit_access` AND `shader_subgroup_extended_types` AND
+subgroup-32 AND `BASIC|SHUFFLE` ops.
 `MLX_OMARCHY_ADD_NORM_F16_SG=0` restores the composed pair. The
 unit-weight fold stays bf16-only (f16 + uw-holder pairs refuse and stay
 composed). **The shape gate is measured**: below ~4K rows the composed
@@ -39,8 +40,15 @@ sum. The first fix (`volatile` on `OutSum` + a real store/load
 round-trip) was bit-exact but cost more than the saved dispatch — the
 fused kernel lost at every shape. The shipped fix routes the rounded
 f16 through `subgroupShuffle(r, lane)`: a cross-lane op is opaque to
-the algebraic fold and needs no memory traffic. (A pack/unpack pair was
-tried first — the backend folds `unpackHalf2x16(packHalf2x16(v))` too.)
+the algebraic fold and needs no memory traffic. An f16-typed
+`subgroupShuffle` requires `shaderSubgroupExtendedTypes`, which
+`device.cpp` now queries, enables from hardware truth, and exposes as
+`caps.shader_subgroup_extended_types`; the admission gate requires it.
+(The alternative — shuttling the bits as `uint` through a basic-u32
+shuffle so the feature is unneeded — fails differently: a self-shuffle
+(`lane`, xor-0, or double xor-16) is provably identity, the backend
+elides it, and the fold returns. Verified on-device: identical wrong
+bits across all three u32 variants.)
 
 ## Hardware & Environment
 
@@ -83,13 +91,52 @@ Admitted shape (8192x896): one `kernel=1203`
 (2048x1024 and 4096x2048 verified, 4096x64 under the final gate)
 dispatch the same composed pair on the fused build as on base.
 
+## Exact command
+
+Ran as one idle-guard GPU ticket (`class=perf quiet-host` on the M1 Max
+lab host — `quiet-host` holds admission until the host is idle, so the
+job starts inside a settled window); each arm is a fresh process under
+the ticket's lock:
+
+```bash
+# Each arm in its own worktree with its own clean-cache build:
+#   arm A: ~/scratch/w99-f16sg-base  (+6c6280f4f, composed only)
+#   arm B: ~/scratch/w99-f16sg       (+11f769ff3, fused admitted)
+export PYTHONPATH=$PWD/.work/mlx/build/lib.linux-aarch64-cpython-314
+export LD_LIBRARY_PATH=$PWD/.work/mlx/build/temp.linux-aarch64-cpython-314/mlx.core
+python3 addnorm_f16_final.py A   # per rep: A, B, B, A (ABBA)
+```
+
+`addnorm_f16_final.py`: for each (rows, cols) pair, `a`, `b =
+mx.random.normal((rows, cols)).astype(mx.float16)`, `w =
+mx.ones((cols,), f16)`, `mx.eval(a, b, w)`, 3 warmup + 15 timed evals
+of `sm = a + b; nm = mx.fast.rms_norm(sm, w, 1e-6)`, prints the median
+and `rows*cols*10/t` GB/s (2B each for reading a and b, writing and
+re-reading the residual, and writing the norm).
+
+## Timing and thermal procedure
+
+- Interleaved ABBA, 3 rounds; each arm is a fresh process (device
+  open + warmup + measure + close), alternating base/head builds to
+  cancel drift and any other-lane GPU load.
+- The M1 Max unit ran no other GPU work during the measured arms; the
+  guard job's settle and foreign-GPU scans (counts only, per the
+  receipt rules):
+
+  ```
+  SETTLE runnable=0.4990 SETTLED
+  GPU-TIMEOUTS before=0 boot=f01f6a61-316a-4487-8252-fddb2719752e
+  FOREIGN-GPU-START 2026-12-06T09:14:37Z count=0
+  ```
+- ~0.2 s per measured shape per arm; no sustained thermal load.
+
 ## ABBA (interleaved, per-arm fresh processes, two builds, min of 3)
 
-Min-of-3 is used because single spikes (up to ~20 ms from host
-contention) pollute medians; refused shapes run identical code on both
-arms, and their measured deltas (+3% to +50% at small grids, +6.6% at
-4096x4096) bound the block-ordering noise floor — every admitted win
-below clears it.
+Min-of-3 across the three ABBA rounds is used because single spikes
+(up to ~20 ms from host contention) pollute medians; refused shapes
+run identical code on both arms, and their measured deltas (+3% to
++50% at small grids, +6.6% at 4096x4096) bound the block-ordering
+noise floor — every admitted win below clears it.
 
 | shape | A base composed ms | B head fused ms | delta |
 |---|---:|---:|---:|
@@ -127,6 +174,13 @@ and normed-output checks across widths {64..12288} x rows
 admitted rectangle and the below-floor / below-128 / above-1024 /
 above-131072-rows refusals. `omarchy_fast_regression_tests`: 8/8 cases,
 **483 assertions passed** on-device at `2842359a0`.
+
+## Device reopen result
+
+Vulkan device open/close verified clean on this build: each ABBA arm,
+each trace probe, and each bit-identity dump process opened and closed
+the device (~30 process launches across the ticket) with zero Vulkan
+errors and `GPU-TIMEOUTS after=0`.
 
 ## NOT CHECKED
 

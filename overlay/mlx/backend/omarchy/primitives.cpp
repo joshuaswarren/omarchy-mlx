@@ -17598,6 +17598,10 @@ bool dispatch_add_norm_pair(
         row_length >= 128u && row_length <= 1024u && rows >= 4096u &&
         (row_length <= 256u || rows <= 131072u) &&
         caps.storage_buffer_16bit_access && caps.shader_float16 &&
+        // The shader self-shuffles the rounded f16 residual to defeat
+        // the backend's f2f32(f2f16(x)) -> x fold; f16 subgroup ops
+        // need the extended-types feature.
+        caps.shader_subgroup_extended_types &&
         (caps.subgroup_size == 32u ||
          caps.subgroup_size_32_admitted_max_wg >= 128u) &&
         (caps.subgroup_operations & kAddNormF16SgOps) == kAddNormF16SgOps;

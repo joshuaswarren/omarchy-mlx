@@ -100,10 +100,10 @@ void main() {
         out_sum.values[sum_base + index] = r;
         // f2f32(f2f16(x)) folds to the unrounded x in the backend;
         // the self-shuffle is opaque to that algebraic fold, so rv
-        // carries the rounded f16 value the standalone norm reads.
-        // f2f32(f2f16(x)) folds to the unrounded x in the backend;
-        // the self-shuffle is opaque to that algebraic fold, so rv
-        // carries the rounded f16 value the standalone norm reads.
+        // carries the rounded f16 value the standalone norm reads. The
+        // bits must travel as float16_t: a u32-packed self-shuffle is
+        // itself elided as provably-identity (self/xor-0/double-xor
+        // all folded on-device), which brings the fold back.
         float rv = float(subgroupShuffle(r, lane));
         s += rv * rv;
       }

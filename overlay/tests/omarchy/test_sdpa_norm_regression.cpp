@@ -1058,6 +1058,8 @@ TEST_CASE("FastAddRmsNormF16Sg is bit-identical to the composed f16 Add+RMSNorm 
       VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
   const bool sg_ready =
       caps.storage_buffer_16bit_access && caps.shader_float16 &&
+      // The shader self-shuffles an f16 residual: extended types.
+      caps.shader_subgroup_extended_types &&
       (caps.subgroup_size == 32u ||
        caps.subgroup_size_32_admitted_max_wg >= 128u) &&
       (caps.subgroup_operations & kSgOps) == kSgOps;
