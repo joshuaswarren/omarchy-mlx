@@ -40,7 +40,15 @@ inline bool device_local_activations_default(
   if (env_setting >= 0) {
     return env_setting > 0;
   }
-  return device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+  // UMA exception: on integrated parts the DEVICE_LOCAL heap can be a small
+  // slice of unified RAM (M1 Max G13C stock Vulkan: 23.66 GiB of 64 GiB,
+  // vulkaninfo memoryHeaps[0] budget 21.07 GiB), so 35B-class models OOM in
+  // vkAllocateMemory during weight load regardless of assembly strategy
+  // (request=10737418240 active=16119173120, reproduced 2026-12-05). With
+  // integrated silicon the staged-upload route is the default too;
+  // MLX_OMARCHY_VRAM_ACTIVATIONS=0 stays the kill switch.
+  return device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
+         device_type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
 }
 
 // Memory type for device-local activation/general buffers on discrete
