@@ -45,6 +45,24 @@ AND (`dtype != f32` OR `row_length <= 384`) AND
   with `PYTHONPATH=.work/mlx/build/lib.linux-aarch64-cpython-314`
   `LD_LIBRARY_PATH=.work/mlx/build/temp.linux-aarch64-cpython-314/mlx.core`
 - Python: `3.14.10` (system omarchy venv interpreter)
+- `scripts/mlx_provenance.py` output for the loaded build (verbatim):
+
+```json
+{
+  "dist": "mlx-omarchy",
+  "verified": "no-metadata",
+  "mismatch": "no mlx-omarchy distribution metadata: mlx appears to be a source install, so installed-binary provenance cannot be checked here. Record the source commit instead.",
+  "files": [],
+  "dist_version": null,
+  "mx_version": "0.32.4.dev202612052121+6d50a472c",
+  "version_match": null
+}
+```
+
+The `+6d50a472c` stamp is the commit `.work/mlx` was prepared at; the
+loaded `libmlx.so`/`core` extension is the incremental dev build with
+the `1468a9025` overlay rsynced in (the sg kernel's live dispatch at
+`kernel=1157` below proves the loaded code is the new build).
 
 ## Backend dispatch trace
 
