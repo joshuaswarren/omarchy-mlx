@@ -1,0 +1,4 @@
+IDLE-GUARD-JOB-START 20261206T111615Z lane=w86 lane=lab-w86 class=perf engine=gpu dev=apple quiet-host recur16-vs-staged QUIESCENT ABBA retry 5 BABA pairs T=128,512,2048,4096 at 65c41357f
+KERNEL-CMDLINE asahi-words:  kernel=7.3.0-2-20261110.1-lab-ARCH
+PREFLIGHT-RUN
+SETTLE runnable=1.8500 SETTLE-TIMEOUT

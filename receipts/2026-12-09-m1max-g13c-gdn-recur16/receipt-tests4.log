@@ -1,0 +1,21 @@
+IDLE-GUARD-JOB-START 20261206T105936Z lane=w86 lane=lab-w86 class=validation engine=gpu dev=apple recur16 TBLK16 regscan correctness r16off-pin at 65c41357f
+KERNEL-CMDLINE asahi-words:  kernel=7.3.0-2-20261110.1-lab-ARCH
+PREFLIGHT-RUN
+SETTLE runnable=1.5200 SETTLE-SKIPPED
+GPU-TIMEOUTS before=0 boot=f01f6a61-316a-4487-8252-fddb2719752e
+FOREIGN-GPU-START 2026-12-06T10:59:38Z count=0
+[doctest] doctest version is "2.4.12"
+[doctest] run with "--help" for options
+[gdn_split] T=96 rep=1 batch=459 split=463
+[gdn_split] T=100 rep=1 batch=459 split=463
+[gdn_split] T=352 rep=1 batch=459 split=463
+[gdn_split] T=96 rep=2 batch=459 split=463
+[gdn_split] T=100 rep=2 batch=459 split=463
+[gdn_split] T=352 rep=2 batch=459 split=463
+===============================================================================
+[doctest] test cases:   13 |   13 passed | 0 failed | 0 skipped
+[doctest] assertions: 2136 | 2136 passed | 0 failed |
+[doctest] Status: SUCCESS!
+GPU-TIMEOUTS after=0 delta=0
+FOREIGN-GPU-END 2026-12-06T11:00:11Z count=0
+FOREIGN-GPU-USED count=0

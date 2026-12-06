@@ -28,6 +28,12 @@
         "sha256": "21bfad06ea2971c7c2b46ec3db6b8ac802c5f3a4b8b6e34b2fe94c4b744e1e87",
         "note": "static archive both executables link; contains the recur16 SPIR-V (string gated_delta_prefill_recur16_bf16 present in the bench binary)"
       }
+    },
+    "post_abba_head_cbf4f5086": {
+      "note": "branch head moved to cbf4f5086 after the ABBA: RECUR16 dispatch default flipped to opt-in (env_flag only, no kernel/test change). Rebuilt binaries at that head:",
+      "bench_recur8_staged": "9a120622c7d68687fa25a081f620d4860df3994daabb8fb9a6c810ada647cd27",
+      "omarchy_gdn_maskless_correctness_tests": "425ddc2e980cac38dd3c610641f47f97aeb0f03f270739eee6f37374f5b7658b",
+      "libmlx.a": "01e68c0284ae000f8d6e257eed9f721ea7bdf4fe08e61fb1f6a9d9243c8a62c8"
     }
   }
 }

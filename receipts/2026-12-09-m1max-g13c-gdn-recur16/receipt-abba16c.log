@@ -1,0 +1,107 @@
+IDLE-GUARD-JOB-START 20261206T113210Z lane=lane=lab-w86 class=perf engine=gpu dev=apple quiet-host recur16-vs-staged QUIESCENT ABBA retry3 5 BABA pairs T=128,512,2048,4096 at 65c41357f supervisor=idle-guard-gpu-jw16
+KERNEL-CMDLINE asahi-words:  kernel=7.3.0-2-20261110.1-lab-ARCH
+PREFLIGHT-RUN
+SETTLE runnable=0.4700 SETTLED
+GPU-TIMEOUTS before=0 boot=f01f6a61-316a-4487-8252-fddb2719752e
+FOREIGN-GPU-START 2026-12-06T11:32:44Z count=0
+=== dispatch trace arm A (recur16) ===
+[rtmod] DISPATCH kernel=0 count=4 gx=1 gy=1 gz=1
+[rtmod] DISPATCH kernel=10 count=262144 gx=1024 gy=1 gz=1
+[rtmod] DISPATCH kernel=10 count=262144 gx=1024 gy=1 gz=1
+[rtmod] DISPATCH kernel=10 count=262144 gx=1024 gy=1 gz=1
+[rtmod] DISPATCH kernel=10 count=2048 gx=8 gy=1 gz=1
+[rtmod] DISPATCH kernel=1146 count=128 gx=16 gy=8 gz=1
+[rtmod] DISPATCH kernel=1146 count=128 gx=16 gy=8 gz=1
+[rtmod] DISPATCH kernel=1146 count=128 gx=16 gy=8 gz=1
+=== dispatch trace arm B (staged) ===
+[rtmod] DISPATCH kernel=0 count=4 gx=1 gy=1 gz=1
+[rtmod] DISPATCH kernel=10 count=262144 gx=1024 gy=1 gz=1
+[rtmod] DISPATCH kernel=10 count=262144 gx=1024 gy=1 gz=1
+[rtmod] DISPATCH kernel=10 count=262144 gx=1024 gy=1 gz=1
+[rtmod] DISPATCH kernel=10 count=2048 gx=8 gy=1 gz=1
+[rtmod] DISPATCH kernel=1145 count=128 gx=16 gy=8 gz=1
+[rtmod] DISPATCH kernel=1145 count=128 gx=16 gy=8 gz=1
+[rtmod] DISPATCH kernel=1145 count=128 gx=16 gy=8 gz=1
+T=128 pair=1 arm=B T=128 Hv=16 iters=40 total_ms=30.217 ms_per_call=0.7554
+T=128 pair=1 arm=A T=128 Hv=16 iters=40 total_ms=28.797 ms_per_call=0.7199
+T=128 pair=1 arm=B T=128 Hv=16 iters=40 total_ms=24.015 ms_per_call=0.6004
+T=128 pair=1 arm=A T=128 Hv=16 iters=40 total_ms=30.639 ms_per_call=0.7660
+T=128 pair=2 arm=B T=128 Hv=16 iters=40 total_ms=26.537 ms_per_call=0.6634
+T=128 pair=2 arm=A T=128 Hv=16 iters=40 total_ms=27.922 ms_per_call=0.6980
+T=128 pair=2 arm=B T=128 Hv=16 iters=40 total_ms=27.165 ms_per_call=0.6791
+T=128 pair=2 arm=A T=128 Hv=16 iters=40 total_ms=29.073 ms_per_call=0.7268
+T=128 pair=3 arm=B T=128 Hv=16 iters=40 total_ms=26.609 ms_per_call=0.6652
+T=128 pair=3 arm=A T=128 Hv=16 iters=40 total_ms=32.886 ms_per_call=0.8221
+T=128 pair=3 arm=B T=128 Hv=16 iters=40 total_ms=25.460 ms_per_call=0.6365
+T=128 pair=3 arm=A T=128 Hv=16 iters=40 total_ms=30.912 ms_per_call=0.7728
+T=128 pair=4 arm=B T=128 Hv=16 iters=40 total_ms=26.510 ms_per_call=0.6628
+T=128 pair=4 arm=A T=128 Hv=16 iters=40 total_ms=31.925 ms_per_call=0.7981
+T=128 pair=4 arm=B T=128 Hv=16 iters=40 total_ms=24.465 ms_per_call=0.6116
+T=128 pair=4 arm=A T=128 Hv=16 iters=40 total_ms=29.619 ms_per_call=0.7405
+T=128 pair=5 arm=B T=128 Hv=16 iters=40 total_ms=24.906 ms_per_call=0.6227
+T=128 pair=5 arm=A T=128 Hv=16 iters=40 total_ms=32.537 ms_per_call=0.8134
+T=128 pair=5 arm=B T=128 Hv=16 iters=40 total_ms=25.542 ms_per_call=0.6386
+T=128 pair=5 arm=A T=128 Hv=16 iters=40 total_ms=28.756 ms_per_call=0.7189
+T=512 pair=1 arm=B T=512 Hv=16 iters=20 total_ms=26.181 ms_per_call=1.3091
+T=512 pair=1 arm=A T=512 Hv=16 iters=20 total_ms=28.033 ms_per_call=1.4017
+T=512 pair=1 arm=B T=512 Hv=16 iters=20 total_ms=20.336 ms_per_call=1.0168
+T=512 pair=1 arm=A T=512 Hv=16 iters=20 total_ms=26.548 ms_per_call=1.3274
+T=512 pair=2 arm=B T=512 Hv=16 iters=20 total_ms=20.803 ms_per_call=1.0402
+T=512 pair=2 arm=A T=512 Hv=16 iters=20 total_ms=26.566 ms_per_call=1.3283
+T=512 pair=2 arm=B T=512 Hv=16 iters=20 total_ms=20.898 ms_per_call=1.0449
+T=512 pair=2 arm=A T=512 Hv=16 iters=20 total_ms=27.544 ms_per_call=1.3772
+T=512 pair=3 arm=B T=512 Hv=16 iters=20 total_ms=21.246 ms_per_call=1.0623
+T=512 pair=3 arm=A T=512 Hv=16 iters=20 total_ms=29.289 ms_per_call=1.4645
+T=512 pair=3 arm=B T=512 Hv=16 iters=20 total_ms=21.505 ms_per_call=1.0753
+T=512 pair=3 arm=A T=512 Hv=16 iters=20 total_ms=27.541 ms_per_call=1.3770
+T=512 pair=4 arm=B T=512 Hv=16 iters=20 total_ms=21.016 ms_per_call=1.0508
+T=512 pair=4 arm=A T=512 Hv=16 iters=20 total_ms=27.274 ms_per_call=1.3637
+T=512 pair=4 arm=B T=512 Hv=16 iters=20 total_ms=20.377 ms_per_call=1.0188
+T=512 pair=4 arm=A T=512 Hv=16 iters=20 total_ms=26.704 ms_per_call=1.3352
+T=512 pair=5 arm=B T=512 Hv=16 iters=20 total_ms=21.679 ms_per_call=1.0839
+T=512 pair=5 arm=A T=512 Hv=16 iters=20 total_ms=27.202 ms_per_call=1.3601
+T=512 pair=5 arm=B T=512 Hv=16 iters=20 total_ms=22.036 ms_per_call=1.1018
+T=512 pair=5 arm=A T=512 Hv=16 iters=20 total_ms=28.613 ms_per_call=1.4307
+T=2048 pair=1 arm=B T=2048 Hv=16 iters=8 total_ms=28.699 ms_per_call=3.5874
+T=2048 pair=1 arm=A T=2048 Hv=16 iters=8 total_ms=35.514 ms_per_call=4.4392
+T=2048 pair=1 arm=B T=2048 Hv=16 iters=8 total_ms=27.792 ms_per_call=3.4740
+T=2048 pair=1 arm=A T=2048 Hv=16 iters=8 total_ms=35.209 ms_per_call=4.4012
+T=2048 pair=2 arm=B T=2048 Hv=16 iters=8 total_ms=27.767 ms_per_call=3.4708
+T=2048 pair=2 arm=A T=2048 Hv=16 iters=8 total_ms=35.165 ms_per_call=4.3956
+T=2048 pair=2 arm=B T=2048 Hv=16 iters=8 total_ms=27.606 ms_per_call=3.4508
+T=2048 pair=2 arm=A T=2048 Hv=16 iters=8 total_ms=35.444 ms_per_call=4.4305
+T=2048 pair=3 arm=B T=2048 Hv=16 iters=8 total_ms=27.728 ms_per_call=3.4660
+T=2048 pair=3 arm=A T=2048 Hv=16 iters=8 total_ms=35.348 ms_per_call=4.4185
+T=2048 pair=3 arm=B T=2048 Hv=16 iters=8 total_ms=27.943 ms_per_call=3.4928
+T=2048 pair=3 arm=A T=2048 Hv=16 iters=8 total_ms=35.487 ms_per_call=4.4359
+T=2048 pair=4 arm=B T=2048 Hv=16 iters=8 total_ms=27.697 ms_per_call=3.4621
+T=2048 pair=4 arm=A T=2048 Hv=16 iters=8 total_ms=35.286 ms_per_call=4.4108
+T=2048 pair=4 arm=B T=2048 Hv=16 iters=8 total_ms=27.819 ms_per_call=3.4774
+T=2048 pair=4 arm=A T=2048 Hv=16 iters=8 total_ms=35.223 ms_per_call=4.4028
+T=2048 pair=5 arm=B T=2048 Hv=16 iters=8 total_ms=27.705 ms_per_call=3.4632
+T=2048 pair=5 arm=A T=2048 Hv=16 iters=8 total_ms=35.259 ms_per_call=4.4074
+T=2048 pair=5 arm=B T=2048 Hv=16 iters=8 total_ms=27.775 ms_per_call=3.4719
+T=2048 pair=5 arm=A T=2048 Hv=16 iters=8 total_ms=35.345 ms_per_call=4.4181
+T=4096 pair=1 arm=B T=4096 Hv=16 iters=6 total_ms=41.032 ms_per_call=6.8386
+T=4096 pair=1 arm=A T=4096 Hv=16 iters=6 total_ms=51.689 ms_per_call=8.6148
+T=4096 pair=1 arm=B T=4096 Hv=16 iters=6 total_ms=41.102 ms_per_call=6.8503
+T=4096 pair=1 arm=A T=4096 Hv=16 iters=6 total_ms=51.953 ms_per_call=8.6588
+T=4096 pair=2 arm=B T=4096 Hv=16 iters=6 total_ms=41.125 ms_per_call=6.8541
+T=4096 pair=2 arm=A T=4096 Hv=16 iters=6 total_ms=51.809 ms_per_call=8.6349
+T=4096 pair=2 arm=B T=4096 Hv=16 iters=6 total_ms=41.240 ms_per_call=6.8733
+T=4096 pair=2 arm=A T=4096 Hv=16 iters=6 total_ms=51.923 ms_per_call=8.6538
+T=4096 pair=3 arm=B T=4096 Hv=16 iters=6 total_ms=41.172 ms_per_call=6.8620
+T=4096 pair=3 arm=A T=4096 Hv=16 iters=6 total_ms=51.760 ms_per_call=8.6267
+T=4096 pair=3 arm=B T=4096 Hv=16 iters=6 total_ms=41.305 ms_per_call=6.8841
+T=4096 pair=3 arm=A T=4096 Hv=16 iters=6 total_ms=51.952 ms_per_call=8.6587
+T=4096 pair=4 arm=B T=4096 Hv=16 iters=6 total_ms=41.097 ms_per_call=6.8495
+T=4096 pair=4 arm=A T=4096 Hv=16 iters=6 total_ms=51.765 ms_per_call=8.6274
+T=4096 pair=4 arm=B T=4096 Hv=16 iters=6 total_ms=41.250 ms_per_call=6.8749
+T=4096 pair=4 arm=A T=4096 Hv=16 iters=6 total_ms=51.863 ms_per_call=8.6438
+T=4096 pair=5 arm=B T=4096 Hv=16 iters=6 total_ms=41.014 ms_per_call=6.8357
+T=4096 pair=5 arm=A T=4096 Hv=16 iters=6 total_ms=51.826 ms_per_call=8.6377
+T=4096 pair=5 arm=B T=4096 Hv=16 iters=6 total_ms=41.206 ms_per_call=6.8676
+T=4096 pair=5 arm=A T=4096 Hv=16 iters=6 total_ms=51.737 ms_per_call=8.6228
+GPU-TIMEOUTS after=0 delta=0
+FOREIGN-GPU-END 2026-12-06T11:32:50Z count=0
+FOREIGN-GPU-USED count=0
