@@ -850,6 +850,89 @@ TEST_CASE("eager bf16 sigmoid-mul pair folds to one dispatch (silu, bit-exact)")
   }
 }
 
+TEST_CASE("eager bf16 sigmoid-mul-mul chain folds to one dispatch (bit-exact)") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  array g = astype(random::normal(Shape{32, 32}), bfloat16, stream);
+  array x = astype(random::normal(Shape{32, 32}), bfloat16, stream);
+  array y = astype(random::normal(Shape{32, 32}), bfloat16, stream);
+  g.eval();
+  x.eval();
+  y.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_EAGER_SIGMUL", "0", 1);
+  array baseline = sigmoid(g) * x * y;
+  baseline.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_EAGER_SIGMUL", "1", 1);
+  uint64_t before = counters().vk_compute_dispatches.load();
+  array candidate = sigmoid(g) * x * y;
+  candidate.eval();
+  sync_stream(stream);
+  unsetenv("MLX_OMARCHY_EAGER_SIGMUL");
+  CHECK_EQ(counters().vk_compute_dispatches.load() - before, 1);
+
+  array baseline32 = astype(baseline, float32, stream);
+  array candidate32 = astype(candidate, float32, stream);
+  baseline32.eval();
+  candidate32.eval();
+  sync_stream(stream);
+  for (size_t i = 0; i < baseline32.size(); ++i) {
+    INFO("bf16 mismatch at ", i);
+    CHECK_EQ(baseline32.data<float>()[i], candidate32.data<float>()[i]);
+  }
+}
+
+TEST_CASE("eager sigmoid-mul-mul chain keeps a retained interior multiply materialized") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  array g = astype(random::normal(Shape{32, 32}), bfloat16, stream);
+  array x = astype(random::normal(Shape{32, 32}), bfloat16, stream);
+  array y = astype(random::normal(Shape{32, 32}), bfloat16, stream);
+  g.eval();
+  x.eval();
+  y.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_EAGER_SIGMUL", "1", 1);
+  array inner = sigmoid(g) * x;
+  array out = inner * y;
+  eval({inner, out});
+  sync_stream(stream);
+  unsetenv("MLX_OMARCHY_EAGER_SIGMUL");
+
+  // The retained multiply is an outside reference, so the tail stays the
+  // chain output (sigma -> output_mul) and materializes; the residual
+  // multiply dispatches alone. Both must hold bit-exact values.
+  setenv("MLX_OMARCHY_EAGER_SIGMUL", "0", 1);
+  array ref_inner = sigmoid(g) * x;
+  array ref_out = ref_inner * y;
+  eval({ref_inner, ref_out});
+  sync_stream(stream);
+  unsetenv("MLX_OMARCHY_EAGER_SIGMUL");
+
+  for (auto pair : std::array<std::pair<array, array>, 2>{
+           std::pair{ref_inner, inner}, std::pair{ref_out, out}}) {
+    array ref32 = astype(pair.first, float32, stream);
+    array got32 = astype(pair.second, float32, stream);
+    ref32.eval();
+    got32.eval();
+    sync_stream(stream);
+    for (size_t i = 0; i < ref32.size(); ++i) {
+      INFO("bf16 mismatch at ", i);
+      CHECK_EQ(ref32.data<float>()[i], got32.data<float>()[i]);
+    }
+  }
+}
+
 TEST_CASE("eager sigmoid-mul fold keeps a retained sigmoid materialized") {
   if (!compute_available()) {
     return;
@@ -871,6 +954,59 @@ TEST_CASE("eager sigmoid-mul fold keeps a retained sigmoid materialized") {
   array ref_out = x * ref_s;
   ref_s.eval();
   ref_out.eval();
+  sync_stream(stream);
+
+  for (auto pair : std::array<std::pair<array, array>, 2>{
+           std::pair{s, ref_s}, std::pair{out, ref_out}}) {
+    array a32 = astype(pair.first, float32, stream);
+    array b32 = astype(pair.second, float32, stream);
+    a32.eval();
+    b32.eval();
+    sync_stream(stream);
+    for (size_t i = 0; i < a32.size(); ++i) {
+      CHECK_EQ(a32.data<float>()[i], b32.data<float>()[i]);
+    }
+  }
+}
+
+// Cached lazy plans skip materializing interior members because the
+// scan proved them tape-private. The plan key does not see descriptor
+// use counts, so a replayed tape whose interior is retained must fail
+// revalidation and replan — otherwise the retained array is marked
+// evaluated without ever receiving a buffer.
+TEST_CASE("eager sigmoid-mul lazy plan revalidates a retained interior on replay") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  array g = astype(random::normal(Shape{16, 64}), bfloat16, stream);
+  array x = astype(random::normal(Shape{16, 64}), bfloat16, stream);
+  g.eval();
+  x.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_EAGER_SIGMUL", "1", 1);
+  // Warm the plan cache with a tape-private sigmoid.
+  array warm = x * sigmoid(g);
+  warm.eval();
+  sync_stream(stream);
+
+  const auto before = omarchy::fold_plan_cache_stats();
+  // Identical tape, but the sigmoid is now retained: the cached lazy
+  // plan must revalidate privacy, refuse, and replan unfused.
+  array s = sigmoid(g);
+  array out = x * s;
+  out.eval();
+  sync_stream(stream);
+  unsetenv("MLX_OMARCHY_EAGER_SIGMUL");
+  const auto after = omarchy::fold_plan_cache_stats();
+  CHECK_EQ(
+      after.revalidation_fallbacks, before.revalidation_fallbacks + 1);
+
+  array ref_s = sigmoid(g);
+  array ref_out = x * ref_s;
+  eval({ref_s, ref_out});
   sync_stream(stream);
 
   for (auto pair : std::array<std::pair<array, array>, 2>{
