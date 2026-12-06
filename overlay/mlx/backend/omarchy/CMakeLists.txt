@@ -863,6 +863,7 @@ omarchy_shader(qmm_coopmat_c16_bf16_m64_k64 shaders/qmm_coopmat.comp -DX_BF16=1 
 omarchy_shader(qmm_coopmat_c16_bf16_m128 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1 -DTILE_ROWS=128 -DSG8=1)
 omarchy_shader(qmm_coopmat_c16_bf16_m128_k32 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1 -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=32)
 omarchy_shader(qmm_coopmat_c16_bf16_m128_k64 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1 -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64)
+omarchy_shader(qmm_coopmat_c16_bf16_m128_k32_n64 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1 -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=32 -DTILE_N_VAL=64)
 # Direct-global-load A twins: the host widens bf16 x to f32 once (exact),
 # so the shader coopMatLoads A tiles straight from the f32 buffer and the
 # x_s staging disappears; same fp32 coopmat k chain, RNE bfloat16 drain.

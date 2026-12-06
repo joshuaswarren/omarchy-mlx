@@ -1545,6 +1545,7 @@ enum class ComputeKernel : uint16_t {
   QmmPrefillCoopmat16BF16M128,
   QmmPrefillCoopmat16BF16M128K32,
   QmmPrefillCoopmat16BF16M128K64,
+  QmmPrefillCoopmat16BF16M128K32N64,
   // Coherent-KV reads twins of the online-rope decode kernels
   // (-DSDPA_COHERENT_KV): the ValueCache binding compiles
   // `coherent readonly`, healing the G13G writeonly-store -> readonly-load
