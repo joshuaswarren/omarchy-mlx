@@ -39,10 +39,11 @@ for name, shape, dt in [
 ]:
     x = mx.random.normal(shape).astype(dt)
     mx.eval(x)
-    y = mx.softmax(x, axis=-1)
+    # compare in float32 so the storage rounding is shared by both routes;
+    # numpy cannot buffer-decode a bf16 mlx array, so cast on the mlx side
+    y = mx.softmax(x, axis=-1).astype(mx.float32)
     mx.eval(y)
-    # compare in float32 so the storage rounding is shared by both routes
-    out[name] = np.asarray(y).astype(np.float32).tobytes()
+    out[name] = np.asarray(y).tobytes()
 print(json.dumps({k: v.hex() for k, v in out.items()}))
 """
         results = {}
