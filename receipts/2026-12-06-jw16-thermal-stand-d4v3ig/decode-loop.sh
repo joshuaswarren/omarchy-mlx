@@ -9,6 +9,8 @@ end=$((SECONDS+880))
 i=0
 while [ $SECONDS -lt $end ]; do
   i=$((i+1))
-  tps=$(flock /tmp/m1-gpu.lock -c "$PY $BENCH --model $MODEL --prompt \"The quick brown fox\" --tokens 64 2>/dev/null" | grep -o "decode [0-9.]* tok/s" | head -1)
+  out=$(flock /tmp/m1-gpu.lock -c "$PY $BENCH --model $MODEL --prompt \"The quick brown fox\" --tokens 64 2>&1")
+  echo "$out" | grep -i "provenance\|wheel" >> $LOG
+  tps=$(echo "$out" | grep -o "decode [0-9.]* tok/s" | head -1)
   echo "$(date +%H:%M:%S) leg$i $tps" >> $LOG
 done
