@@ -61,17 +61,56 @@ bindings vs the per-node single-binding loop).
 
 ## Environment
 
-- source: `w85/qmm-seq-batch-multi` head `13d83f341`; measured wheel
-  `0.32.4.dev202612061347+4c53ea17d` (worktree HEAD 4c53ea17d plus the
-  same overlay diff; the post-measure strip removed the unrelated
-  opt-in `QmmVecQ4MultiToken8SubgroupBF16S8` experiment, never
-  dispatched in any arm)
-- device: Apple M1 Max (G13C), Borealis/asahi ICD
-- model: `mlx-community/Qwen3-4B-Instruct-2507-4bit`; mlx-lm pinned
-  fork `94cdcae`
-- commands: `/tmp/w85_seq_sweep.sh`, `/tmp/w85_seqbench.py`,
-  `/tmp/w85_seq_decode.py`, `/tmp/w85_seq_pairs.sh` (bench venv
-  `~/venvs/w85-bench`)
+- source: `w85/qmm-seq-batch-multi` head `13d83f341` (route + fix),
+  `ff350ecc4` (falsified 2W twin), base `4c53ea17d`; measured wheels
+  `0.32.4.dev202612061347+4c53ea17d` and
+  `0.32.4.dev202612061412+a7bcac6` (stamp = parent commit; overlay
+  diffs on top carry the route). The post-measure strip removed the
+  unrelated opt-in `QmmVecQ4MultiToken8SubgroupBF16S8` experiment,
+  never dispatched in any arm.
+- host: 16-inch M1 Max Linux laptop (lab unit; name withheld)
+- kernel: `7.3.0-2-20261110.1-lab-ARCH`, Arch Linux ARM
+- Vulkan device: Apple M1 Max (G13C C0), vendorID 0x10005, deviceID
+  0x6001, apiVersion 1.4.363
+- driver: Borealis Mesa 26.3.0-devel (git-a47a8a6766), derived from
+  Honeykrisp
+- firmware/ANE: not exercised (pure Vulkan path)
+- model + quantization: `mlx-community/Qwen3-4B-Instruct-2507-4bit`,
+  `model.safetensors` sha256
+  `2a73c6c248601ab904e035548abd8e6abb65ea27dcb5f342fb0a8910eb44173f`;
+  mlx-lm pinned fork `94cdcae`
+- backend dispatch trace: `MLX_OMARCHY_SWIGLU_TRACE=1` shows
+  `[swiglu-attach]` group formation (3-member {q,k,v}, 2-member
+  {gate,up}) per layer in the on arm; killswitch arm shows groups=0.
+  `MLX_OMARCHY_FOLD_TIMING=1` per-scope cache stats.
+- timing/thermal procedure: quiet host (`uptime` checked before each
+  session; background llama-server/ane-run processes confirmed absent);
+  decode-isolated pairs alternate A(off)/B(on) within the same
+  contention window (3 reps x 3 pairs, batch-8, 48 tokens, greedy);
+  wall-clock A/B/A/B over 6 rounds; k-sweep fixed-seed probe.
+- Vulkan device reopen: clean across per-process A/B arms (each arm is
+  a fresh process initializing the device; no reopen failure observed
+  in 20+ runs).
+
+## Reproduction
+
+```bash
+# bit-exactness sweep (2-member group, batch 8, fixed seed)
+~/venvs/w85-bench/bin/python /tmp/w85_seq_probe2.py   # per-k output diff counts
+bash /tmp/w85_seq_sweep.sh                          # k in {512,768,896,1024,1536,2048,2304,2560}
+
+# in-model parity + groups (fresh process per arm; ids_sha must match)
+MLX_OMARCHY_QMM_VEC_BATCH_GROUP=0 ~/venvs/w85-bench/bin/python /tmp/w85_seqbench.py
+MLX_OMARCHY_QMM_VEC_BATCH_GROUP=1 MLX_OMARCHY_SWIGLU_TRACE=1 \
+    ~/venvs/w85-bench/bin/python /tmp/w85_seqbench.py
+
+# decode-isolated A/B pairs (median decode_t; B must be >= A here)
+bash /tmp/w85_seq_pairs.sh
+
+# doctest cells incl. the k%512 regression cell
+cmake --build .work/build-doctest --target omarchy_fused_chain_tests
+./.work/build-doctest/omarchy_fused_chain_tests "*seq-batch*"
+```
 
 ## Outcome
 
