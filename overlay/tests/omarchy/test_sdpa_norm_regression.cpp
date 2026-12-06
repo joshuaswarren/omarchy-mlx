@@ -1196,12 +1196,13 @@ TEST_CASE("FastAddRmsNormBF16Sg is bit-identical to the composed bf16 Add+RMSNor
   // The off arm refuses the fused dispatch AND the apple/vec4 bf16 arms
   // (all three envs cleared), so the composed BinaryVecBF16 Add + bf16
   // norm runs — the reference the fused kernel must match 0-ULP on
-  // BOTH outputs. 4097 rows exercises the 4-row workgroup tail at an
-  // admitted grid; 997 rows sits below the rows>=4096 admission floor,
-  // 64/96 widths sit below the 128-width floor and 1536+ widths sit
-  // above the width<=1024 gate — all pins. Width 256 would reach the
-  // apple arm in production, so NORM_APPLE=0 keeps every cell composed
-  // outside the sg gate.
+  // BOTH outputs. 4097 rows sits below the (rows & 3) == 0 workgroup-
+  // granularity gate (measured: the odd-row tail costs a wave and the
+  // fused kernel loses at 4097x384), 997 rows sits below the
+  // rows>=4096 admission floor, 64/96 widths sit below the 128-width
+  // floor and 1536+ widths sit above the width<=1024 gate — all pins.
+  // Width 256 would reach the apple arm in production, so NORM_APPLE=0
+  // keeps every cell composed outside the sg gate.
   const int widths[] = {64, 96, 128, 192, 320, 384, 512, 896, 1536, 2048,
                         4096, 8192, 12288};
   const int rows_list[] = {4096, 4097, 997};
@@ -1279,10 +1280,11 @@ TEST_CASE("FastAddRmsNormBF16Sg is bit-identical to the composed bf16 Add+RMSNor
       expect_exact(got_norm, ref_norm, "FastAddRmsNormBF16Sg vector weight");
       expect_exact(got_sc, ref_sc, "FastAddRmsNormBF16Sg scalar weight");
       if (sg_ready) {
-        // rows >= 4096 AND 128 <= width <= 1024 must dispatch the
-        // fused kernel; anything outside that domain keeps the
-        // composed pair.
-        if (rows >= 4096 && width >= 128 && width <= 1024) {
+        // rows >= 4096 AND (rows & 3) == 0 AND 128 <= width <= 1024
+        // must dispatch the fused kernel; anything outside that
+        // domain keeps the composed pair.
+        if (rows >= 4096 && (rows & 3) == 0 && width >= 128 &&
+            width <= 1024) {
           CHECK_EQ(
               last_kernel,
               static_cast<int64_t>(

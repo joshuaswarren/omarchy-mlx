@@ -17600,12 +17600,16 @@ bool dispatch_add_norm_pair(
     // unrounded f32 sum.
     // Default admission covers only shapes the apple and vec4 arms do
     // not claim (they keep their measured domains); MLX_OMARCHY_
-    // ADD_NORM_BF16_SG=0 refuses the fold.
+    // ADD_NORM_BF16_SG=0 refuses the fold. The (rows & 3) == 0 term is
+    // measured: the kernel packs 4 rows per workgroup, and at the odd-
+    // row tail (4097x384 +10.6% vs composed, quiet-host ABBA) the fused
+    // dispatch loses — every other measured in-gate shape wins 6-29%.
     constexpr VkSubgroupFeatureFlags kAddNormBF16SgOps =
         VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
     const bool bf16_sg_ready =
         !use_apple && !use_vec4 &&
         row_length >= 128u && row_length <= 1024u && rows >= 4096u &&
+        (rows & 3u) == 0u &&
         caps.storage_buffer_16bit_access &&
         (caps.subgroup_size == 32u ||
          caps.subgroup_size_32_admitted_max_wg >= 128u) &&
