@@ -15,7 +15,13 @@
 // load/store, so the accumulation can read the rounded bits directly:
 // (bits + 0x7fff + lsb) >> 16 is integer arithmetic the backend cannot
 // fold back into the unrounded float — unlike f16's native
-// f2f32(f2f16(x)) chain, no conversion-fold defeat is needed here.
+// f2f32(f2f16(x)) chain, no conversion-fold defeat is needed on the
+// residual read. The output multiply does need one: the backend
+// reassociates value * norm * weight into value * (norm * weight)
+// (verified: every ordering of the source emits identical bits), so
+// the intermediate product passes through a subgroup self-shuffle
+// subgroupShuffle(value * norm, lane), the same opaque-SSA trick the
+// f16 sibling uses on its residual read.
 //
 // The norm mapping matches FastRmsNormBF16Sg: the scalar kernel's 256
 // virtual threads map onto 32 physical lanes (8 virtual lanes each,
@@ -158,7 +164,8 @@ void main() {
         if ((params.flags & 16u) != 0u) {
           weight = uintBitsToFloat(uint(bf16_store(weight + 1.0)) << 16u);
         }
-        float result = value * norm * weight;
+        float vn = subgroupShuffle(value * norm, lane);
+        float result = vn * weight;
         out_norm.values[norm_base + index] = bf16_store(result);
       }
     }
