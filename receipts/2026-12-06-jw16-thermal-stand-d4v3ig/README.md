@@ -59,9 +59,13 @@ differs; read the GPU Tg delta with that caveat.
 
 ## Provenance
 
-- Capture scripts identical to the baseline run (`sample.sh` /
-  `decode-loop.sh` with output-path-only variants); raw data:
-  `samples-poststand.csv`, `decode-poststand.log`.
-- Workload wheel `0.32.2.dev+f01d3c708`; 16-inch M1 Max (G13C), kernel
+- `provenance.json`: `scripts/mlx_provenance.py` output from the decode
+  venv — `verified: match` (all RECORD hashes equal), wheel
+  `0.32.4.dev202612061536+f01d3c708`.
+- Capture scripts committed in this directory: `sample.sh` /
+  `decode-loop.sh` (baseline run) and `sample-poststand.sh` /
+  `decode-loop-poststand.sh` (this run — identical except output paths).
+- Raw data: `samples-poststand.csv`, `decode-poststand.log`.
+- Workload wheel `0.32.4.dev202612061536+f01d3c708`; 16-inch M1 Max (G13C), kernel
   7.3.0-2-20261110.1-lab-ARCH, Borealis Mesa 26.3.0-devel
   (git-a47a8a6766).

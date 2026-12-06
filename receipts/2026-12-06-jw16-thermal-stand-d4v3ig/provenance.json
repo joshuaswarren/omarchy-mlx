@@ -1,0 +1,24 @@
+{
+  "dist": "mlx-omarchy",
+  "verified": "match",
+  "mismatch": null,
+  "files": [
+    {
+      "path": "mlx/core.cpython-314-aarch64-linux-gnu.so",
+      "label": "mlx.core extension",
+      "sha256": "20314432a2768d737a87538e43224c2faa22d1a07558eeec4b864236a7af2250",
+      "record_sha256": "20314432a2768d737a87538e43224c2faa22d1a07558eeec4b864236a7af2250",
+      "match": true
+    },
+    {
+      "path": "mlx/lib/libmlx.so",
+      "label": "mlx/lib/libmlx.so",
+      "sha256": "595d40d0b2a897e32300c2c34b8ac8cc7693ab53008cb10ddba351256c4fdcfe",
+      "record_sha256": "595d40d0b2a897e32300c2c34b8ac8cc7693ab53008cb10ddba351256c4fdcfe",
+      "match": true
+    }
+  ],
+  "dist_version": "0.32.4.dev202612061536+f01d3c708",
+  "mx_version": "0.32.4.dev202612061536+f01d3c708",
+  "version_match": true
+}
