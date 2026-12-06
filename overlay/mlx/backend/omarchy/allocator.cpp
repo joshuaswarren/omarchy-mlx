@@ -795,6 +795,17 @@ Buffer VulkanAllocator::malloc(size_t size) {
     alloc_result =
         dt.AllocateMemory(dev.handle(), &mai, nullptr, &buf->memory);
   }
+  // The driver refused at what we hold right now: remember that as the
+  // route's ceiling so later mallocs trim the cache before asking,
+  // instead of repeating the wait-drop-retry path below on every step.
+  // Noted before the host fallback, which would otherwise hide a
+  // device-local refusal behind its own success.
+  if (alloc_result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+      alloc_result == VK_ERROR_OUT_OF_HOST_MEMORY) {
+    std::unique_lock rl(mutex_);
+    admission_ceiling_[want_device_local] =
+        held_bytes(want_device_local, 0);
+  }
   if ((alloc_result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
        alloc_result == VK_ERROR_OUT_OF_HOST_MEMORY) &&
       buf->device_local) {
@@ -819,14 +830,6 @@ Buffer VulkanAllocator::malloc(size_t size) {
   }
   if (alloc_result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
       alloc_result == VK_ERROR_OUT_OF_HOST_MEMORY) {
-    // The driver refused at what we hold right now: remember that as the
-    // route's ceiling so later mallocs trim the cache before asking,
-    // instead of repeating this wait-drop-retry path on every step.
-    {
-      std::unique_lock rl(mutex_);
-      admission_ceiling_[want_device_local] =
-          held_bytes(want_device_local, 0);
-    }
     if (const uint64_t submitted = dev.completions().last_reserved();
         submitted != 0) {
       dev.completions().wait(submitted);
