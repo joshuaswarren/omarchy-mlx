@@ -17563,8 +17563,18 @@ bool dispatch_add_norm_pair(
       return false;
     }
   } else if (pair_dtype == bfloat16) {
-    if (!use_apple && rows > 64 && row_length >= 256 &&
-        (row_length & 7u) == 0u &&
+    // MLX_OMARCHY_ADD_NORM_BF16_SG is read first: =2 force-admits the
+    // zero-barrier kernel at any shape (measurement escape hatch) and
+    // suppresses the apple/vec4 arms so the fused dispatch wins.
+    const char* bf16_sg_env =
+        omarchy::env_str("MLX_OMARCHY_ADD_NORM_BF16_SG");
+    const bool bf16_sg_forced =
+        bf16_sg_env != nullptr && bf16_sg_env[0] == '2' &&
+        bf16_sg_env[1] == '\0';
+    const bool bf16_sg_allowed =
+        bf16_sg_forced || bf16_sg_env == nullptr || bf16_sg_env[0] != '0';
+    if (!bf16_sg_forced && !use_apple && rows > 64 &&
+        row_length >= 256 && (row_length & 7u) == 0u &&
         encoder.device().compute().binding_limit() >= 6) {
       const char* env = omarchy::env_str("MLX_OMARCHY_ADD_NORM_BF16_VEC4");
       const bool env_on = (env != nullptr && env[0] != '\0')
@@ -17590,15 +17600,7 @@ bool dispatch_add_norm_pair(
     // unrounded f32 sum.
     // Default admission covers only shapes the apple and vec4 arms do
     // not claim (they keep their measured domains); MLX_OMARCHY_
-    // ADD_NORM_BF16_SG=0 refuses the fold, =2 force-admits any shape
-    // (measurement escape hatch, overrides apple/vec4).
-    const char* bf16_sg_env =
-        omarchy::env_str("MLX_OMARCHY_ADD_NORM_BF16_SG");
-    const bool bf16_sg_forced =
-        bf16_sg_env != nullptr && bf16_sg_env[0] == '2' &&
-        bf16_sg_env[1] == '\0';
-    const bool bf16_sg_allowed =
-        bf16_sg_forced || bf16_sg_env == nullptr || bf16_sg_env[0] != '0';
+    // ADD_NORM_BF16_SG=0 refuses the fold.
     constexpr VkSubgroupFeatureFlags kAddNormBF16SgOps =
         VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
     const bool bf16_sg_ready =
