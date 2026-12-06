@@ -61,8 +61,9 @@ bits across all three u32 variants.)
 - OS / Kernel: Arch Linux ARM64, `7.3.0-2-20261110.1-lab-ARCH`
 - Host: lab 16-inch M1 Max Omarchy unit (lab hosts are not named in
   receipts)
-- Source commit: `630f6c21d` (last code commit) on branch `w99/addrmsnorm-f16-sg`, base
-  `6c6280f4f` (origin/main).
+- Source commit: `2894afa5d` (rebased head; last code commit `630f6c21d`
+  content-identical) on branch `w99/addrmsnorm-f16-sg`, base `ab5385965`
+  (origin/main, post-#1862).
 - Build: `scripts/prepare-mlx.sh` + `python3 setup.py build bdist_wheel`
   in `.work/mlx` (glslc), loaded with
   `PYTHONPATH=.work/mlx/build/lib.linux-aarch64-cpython-314`
