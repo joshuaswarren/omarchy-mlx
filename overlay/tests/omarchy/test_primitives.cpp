@@ -9001,7 +9001,7 @@ TEST_CASE("extreme row reduce matches serial kernels bit for bit") {
       lr[n / 4] = 0.0f;
       lr[3 * n / 4] = -0.0f;
       if (n > 5000) {
-        lr[5000] = 0.0f;   // second +0 candidate further right
+        lr[5000] = 0.0f;   // extra +0 candidate
         lr[150] = -0.0f;   // -0 earlier than every +0
       }
     }
