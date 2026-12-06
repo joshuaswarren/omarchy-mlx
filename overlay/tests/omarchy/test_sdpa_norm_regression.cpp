@@ -683,3 +683,118 @@ TEST_CASE("FastLayerNormSg is bit-identical to FastLayerNorm across dtypes and w
     }
   }
 }
+
+TEST_CASE("FastRmsNormF16Sg is bit-identical to the f16 norm across widths") {
+  if (!compute_available()) {
+    return;
+  }
+  auto s = gpu_stream();
+  const auto& caps =
+      omarchy::get_command_encoder(s).device().capabilities();
+  constexpr VkSubgroupFeatureFlags kSgOps =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+  const bool sg_ready =
+      caps.storage_buffer_16bit_access && caps.shader_float16 &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (caps.subgroup_operations & kSgOps) == kSgOps;
+  // f16 selects FastTrioNormF16 where the fused trio is enabled and
+  // FastRmsNormF16 elsewhere; the sg kernel replaces either, so the
+  // reference arm runs twice — once under each f16 selection — and both
+  // must match the sg output bit for bit. 997 rows exercises the
+  // workgroup tail. 512 and 1024 pin the width gate: above 384 the
+  // previous kernel must stay (width-512 rows lose 1-6% to it).
+  const int widths[] = {64, 96, 128, 192, 320, 384, 512, 1024};
+  const int rows_list[] = {128, 997};
+  for (int rows : rows_list) {
+    for (int width : widths) {
+      std::vector<float> x_host(static_cast<size_t>(rows) * width);
+      std::vector<float> w_host(width);
+      for (size_t i = 0; i < x_host.size(); ++i) {
+        x_host[i] = std::sin(static_cast<float>(i) * 0.017f) * 1.5f;
+      }
+      for (int i = 0; i < width; ++i) {
+        w_host[i] = 0.75f + 0.25f * std::cos(static_cast<float>(i) * 0.031f);
+      }
+      auto x = astype(array(x_host.data(), {rows, width}, float32), float16, s);
+      auto w = astype(array(w_host.data(), {width}, float32), float16, s);
+      eval({x, w});
+
+      std::vector<float> ref_vec, ref_sc, ref_off, got_vec, got_sc, ref_nt,
+          got_off;
+      auto w1 = add(w, astype(array(1.0f), float16, s), s);
+      {
+        ScopedEnvAddNorm env_sg("MLX_OMARCHY_NORM_F16_SG", "0");
+        ref_vec = flat(fast::rms_norm(x, w, 1e-6f, s), s);
+        ref_sc = flat(fast::rms_norm(x, std::nullopt, 1e-6f, s), s);
+        ref_off = flat(fast::rms_norm(x, w1, 1e-6f, s), s);
+      }
+      {
+        // Reference under the other f16 selection: force the standalone
+        // scalar kernel by disabling the trio, still with SG off.
+        ScopedEnvAddNorm env_sg("MLX_OMARCHY_NORM_F16_SG", "0");
+        ScopedEnvAddNorm env_trio("MLX_OMARCHY_FUSED_TRIO", "0");
+        ref_nt = flat(fast::rms_norm(x, w, 1e-6f, s), s);
+      }
+      int64_t last_kernel = -1;
+      {
+        ScopedEnvAddNorm env_sg("MLX_OMARCHY_NORM_F16_SG", "1");
+        auto out_vec = fast::rms_norm(x, w, 1e-6f, s);
+        eval(out_vec);
+        // Read the dispatched-kernel counter before flat(): the f16 -> f32
+        // host readback appends a cast and overwrites the counter.
+        last_kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+        got_vec = flat(out_vec, s);
+        got_sc = flat(fast::rms_norm(x, std::nullopt, 1e-6f, s), s);
+        got_off = flat(fast::rms_norm(x, w1, 1e-6f, s), s);
+      }
+      auto expect_exact = [&](const std::vector<float>& got,
+                              const std::vector<float>& ref,
+                              const char* what) {
+        REQUIRE_EQ(got.size(), ref.size());
+        for (size_t i = 0; i < got.size(); ++i) {
+          if (got[i] != ref[i]) {
+            FAIL_CHECK(what << " width=" << width << " rows=" << rows
+                            << " idx=" << i << " got=" << got[i]
+                            << " ref=" << ref[i]);
+            break;
+          }
+        }
+      };
+      expect_exact(got_vec, ref_vec, "FastRmsNormF16Sg vector weight");
+      expect_exact(got_vec, ref_nt, "FastRmsNormF16Sg vs scalar f16 path");
+      expect_exact(got_sc, ref_sc, "FastRmsNormF16Sg weightless");
+      expect_exact(got_off, ref_off, "FastRmsNormF16Sg offset weight");
+      if (sg_ready) {
+        // width <= 384 must dispatch the sg kernel; above it the previous
+        // selection (trio or scalar f16) must stay.
+        if (width <= 384) {
+          CHECK_EQ(
+              last_kernel,
+              static_cast<int64_t>(omarchy::ComputeKernel::FastRmsNormF16Sg));
+        } else {
+          CHECK_NE(
+              last_kernel,
+              static_cast<int64_t>(omarchy::ComputeKernel::FastRmsNormF16Sg));
+        }
+      }
+    }
+  }
+  // Above ~128K rows at widths 257..384 the scalar kernel batches
+  // better; the gate must leave the previous kernel in place there.
+  if (sg_ready) {
+    const int rows = 131073;
+    const int width = 384;
+    std::vector<float> x_host(static_cast<size_t>(rows) * width, 0.25f);
+    std::vector<float> w_host(width, 1.0f);
+    auto x = astype(array(x_host.data(), {rows, width}, float32), float16, s);
+    auto w = astype(array(w_host.data(), {width}, float32), float16, s);
+    eval({x, w});
+    ScopedEnvAddNorm env_sg("MLX_OMARCHY_NORM_F16_SG", "1");
+    auto y = fast::rms_norm(x, w, 1e-6f, s);
+    eval(y);
+    CHECK_NE(
+        omarchy::trace::counters().last_dispatched_kernel.load(),
+        static_cast<int64_t>(omarchy::ComputeKernel::FastRmsNormF16Sg));
+  }
+}
