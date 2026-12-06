@@ -48,10 +48,16 @@ correct kernel:
 
 The dispatch savings do not pay against the multi-member kernel cost
 on G13C; GPU-side timestamp profiling is unavailable on this board
-(submission_timestamps refused). Candidate gap, untested: the merged
-runtime `%64` branch compiles both 2W/1W loop bodies where per-node
-picks compile-time `QMM_BATCH_{1,2}W_ONLY` variants — register
-pressure may differ.
+(submission_timestamps refused).
+
+Tune attempt — falsified: `QmmVecQ4Batch8R2S8Multi2WBF16` compiles the
+merged kernel under `QMM_BATCH_2W_ONLY`, folding the runtime `%64`
+branch to the single 2W loop (spv 172K vs merged 247K — single-body
+codegen confirmed) and `seq_fast_2w` picks it at k%512 all-n8 shapes.
+Still slower: A 2.384s vs B 2.453s median, 3/3 pairs, ids_sha
+identical. The gap is not dual-body register pressure; the remaining
+difference is structural (per-member `which` bodies and member-indexed
+bindings vs the per-node single-binding loop).
 
 ## Environment
 
@@ -71,4 +77,7 @@ pressure may differ.
 
 Bit-exact but ~1.5% slower decode — reported to Main for
 revert/opt-in/tune decision (standing rule: no slower dead-by-default
-routes).
+routes). Main's call (2026-12-06): REVERT — never ship slower opt-in
+code. The route lives on branch `w85/qmm-seq-batch-multi` (commits
+`13d83f341` route + fix, `ff350ecc4` falsified 2W twin) as the durable
+record alongside this receipt.
