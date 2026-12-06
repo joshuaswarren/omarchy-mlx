@@ -2606,7 +2606,7 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   CHECK(vocab_tail_chunked_default(g15g));
   CHECK(wave_sched_default_part(g15g));
   CHECK(sdpa_decode_f16_without_coopmat_part(g15g, 512u));
-  CHECK(gather_qmm_sub_default_part(g15g));
+  CHECK(gather_qmm_sub_default_part(g15g, ""));
   CHECK(rope_half_split_default_part(g15g));
   CHECK(qmv_small_t_default_part(g15g) == 8);
   CHECK(sdpa_online_rope_split_default(g15g, 8u, 512u) == 1u);
@@ -2690,7 +2690,7 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   env_bool("MLX_OMARCHY_WAVE_SCHED",
       [&] { return wave_sched_default_part(g15g); }, true);
   env_bool("MLX_OMARCHY_GATHER_QMM_SUB",
-      [&] { return gather_qmm_sub_default_part(g15g); }, true);
+      [&] { return gather_qmm_sub_default_part(g15g, ""); }, true);
   env_bool("MLX_OMARCHY_SDPA_KV_COHERENT",
       [&] { return sdpa_kv_coherent_part(g15g); }, false);
   env_bool("MLX_OMARCHY_MATMUL_BF16_FMA_OVER_COOPMAT",

@@ -4806,7 +4806,7 @@ void dispatch_gather_qmm(
     const auto& sub_caps = encoder.device().capabilities();
     // gather_qmm_sub_default_part reads MLX_OMARCHY_GATHER_QMM_SUB and
     // defaults the route off on G18G (mesa#737 uniform-load defect).
-    use_sub = omarchy::gather_qmm_sub_default_part(sub_caps.device_name) &&
+    use_sub = omarchy::gather_qmm_sub_default_part(sub_caps.device_name, sub_caps.driver_sha) &&
         transpose &&
         ((bits == 4u && group_size == 64u) ||
          // 2-bit codes never straddle a word, so the generic decode of the subgroup
@@ -4825,7 +4825,7 @@ void dispatch_gather_qmm(
   const auto& q3_caps = encoder.device().capabilities();
   const bool use_sub_q3 = bits == 3 && transpose && !fp_mode && m == 1 &&
       group_size == 64 && !no_bias && out.dtype() == float16 && (n % 8) == 0 &&
-      omarchy::gather_qmm_sub_default_part(q3_caps.device_name) &&
+      omarchy::gather_qmm_sub_default_part(q3_caps.device_name, q3_caps.driver_sha) &&
       (q3_caps.subgroup_size == 32u ||
        q3_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
       (q3_caps.subgroup_operations &

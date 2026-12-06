@@ -1705,26 +1705,51 @@ inline int qmv_small_t_default_part(const std::string& device_name) {
   return 8;
 }
 
-// gather_qmm_sub.comp subgroup routes — affine (bits 4/2, group 64/128),
-// 3-bit (group 64), and mxfp4 (-DFP_MODE, group 32) — share one kernel
-// template: a 256-lane workgroup whose subgroup-uniform SSBO reads
-// (SCALE_WORD/BIAS_WORD) return 0 from lanes 128-255 on G18G (Apple M6;
-// mesa#737). The fp route's wrong output is measured (omarchy-mlx#655:
-// every output ~2^-125 low); the affine/q3 routes ride the same mechanism
-// and stay off with it. Measured wrong on m6, correct on M1 (jwm1) with
-// the same kernel dispatched. MLX_OMARCHY_GATHER_QMM_SUB=1 forces the
-// route on for bisection; =0 forces it off everywhere, as before. Pure.
-inline bool gather_qmm_sub_default_part(const std::string& device_name) {
+// gather_qmm_sub.comp subgroup routes — affine (bits 4/2, group 64/128)
+// and 3-bit (group 64) — share one kernel template: a 256-lane workgroup
+// whose subgroup-uniform SSBO reads (SCALE_WORD/BIAS_WORD) returned 0
+// from lanes 128-255 under the mesa#737 uniform-load defect. The defect
+// is gone on Borealis 26.3.0-devel git-6f9c4c547a8 (aurora post-#1688):
+// measured end-to-end on the M6, Qwen1.5-MoE-A2.7B 4-bit decode —
+// ~82 reps x 16 tokens, greedy ids identical to the scalar route
+// (tokhash c7861c6921639a4d), tg 1.4 -> ~20 tok/s; elementwise diff vs
+// the scalar kernel is reassociation-level (max rel ~6e-2 on |a|~1e2,
+// 0.2% of elements >1e-3, no zeros).
+// Borealis builds whose subgroup-uniform SSBO read is verified correct
+// on G18G (mesa#737 dead): measured on the post-#1688 aurora-wip build
+// only. Each new driver build re-verifies before its sha joins the set —
+// an unlisted or sha-less build keeps the scalar kernel (fails closed to
+// correct output, slower).
+inline bool gather_qmm_sub_driver_fixed(const std::string& driver_sha) {
+  return driver_sha == "6f9c4c547a8";
+}
+// MLX_OMARCHY_GATHER_QMM_SUB=1 forces the route on for bisection;
+// =0 forces it off everywhere, as before. Pure.
+inline bool gather_qmm_sub_default_part(
+    const std::string& device_name,
+    const std::string& driver_sha) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_SUB")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  if (device_name.find("G18G") == std::string::npos) {
+    return true;
+  }
+  return gather_qmm_sub_driver_fixed(driver_sha);
+}
+// mxfp4/nvfp4/mxfp8 fp-mode subgroup gather decode (gather_qmm_sub.comp
+// -DFP_MODE): the fp route is the layout mesa#737 measured wrong
+// (omarchy-mlx#655: every output ~2^-125 low). The affine evidence does
+// not cover the fp window/scale read, so G18G keeps the scalar fp
+// kernels until an fp-layout measurement lands;
+// MLX_OMARCHY_GATHER_QMM_SUB_FP=1 opts in. Pure.
+inline bool gather_qmm_sub_fp_default_part(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_SUB_FP")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
   if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_SUB")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G18G") == std::string::npos;
-}
-// mxfp4 fp-mode subgroup gather decode (gather_qmm_sub.comp -DFP_MODE):
-// the route measured wrong in omarchy-mlx#655. Named alias of the shared
-// gate, kept for readability at the fp call site. Pure.
-inline bool gather_qmm_sub_fp_default_part(const std::string& device_name) {
-  return gather_qmm_sub_default_part(device_name);
 }
 // Direct tiled sorted-expert FP prefill route (gather_qmm_tile_fp.comp):
 // measured +45.8% on Apple M5 Max (G17C, long512 prefill, index_count=6216)
