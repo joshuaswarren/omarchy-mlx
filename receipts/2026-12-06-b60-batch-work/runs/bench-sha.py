@@ -1,8 +1,26 @@
-import sys, time, glob, hashlib
+import sys, time, glob, hashlib, subprocess
 from pathlib import Path
 import mlx.core as mx
 from mlx_lm.utils import load_model, load_tokenizer
 from mlx_lm import stream_generate
+
+# Provenance gate: prove the loaded libmlx matches the installed wheel
+# (scripts/mlx_provenance.py, or a copy beside this script). Refuse to emit
+# numbers on mismatch.
+_here = Path(__file__).resolve().parent
+_prov = next(
+    (p for p in (_here / "mlx_provenance.py", Path.cwd() / "mlx_provenance.py",
+                 Path.cwd() / "scripts" / "mlx_provenance.py") if p.exists()),
+    None,
+)
+if _prov is None:
+    print("PROVENANCE REFUSAL: mlx_provenance.py not found", flush=True)
+    sys.exit(1)
+prov = subprocess.run([sys.executable, str(_prov)], capture_output=True, text=True)
+print(prov.stdout, flush=True)
+if '"verified": "match"' not in prov.stdout:
+    print("PROVENANCE REFUSAL: loaded binary does not match installed wheel", flush=True)
+    sys.exit(1)
 
 snap = sys.argv[1]
 n_gen = int(sys.argv[2]) if len(sys.argv) > 2 else 128
