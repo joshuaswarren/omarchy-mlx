@@ -10693,10 +10693,14 @@ bool qmm_residual_norm_enabled(
       caps.max_compute_work_group_size[0] < threads) {
     return false;
   }
-  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_RESIDUAL_NORM");
-  if (env != nullptr && env[0] != '\0') {
-    return std::strcmp(env, "0") != 0;
-  }
+  // Width+device admission is the correctness domain, checked before the
+  // env knob: MLX_OMARCHY_QMM_RESIDUAL_NORM=1 must not admit a width the
+  // epilogue was never validated on — on G13G an env-forced 3072 fold
+  // produced output that was not bit-exact vs the composed fallback
+  // (wEM instrumented repro, 2026-12-06). env=0 still disables
+  // everywhere; env=1 equals the allowlist, so probing a new width or
+  // part means widening this block, not overriding it.
+  bool admitted;
   // Width allowlist: {256, 2048, 4096} on every part that passed the
   // subgroup-32 probe above. 2560 stays a measured exception: G13C,
   // G14C, plus non-unified-memory devices. G13G re-measured under the
@@ -10706,24 +10710,31 @@ bool qmm_residual_norm_enabled(
   // median (24.62 vs 24.33 tok/s, 8/10 pairs), superseding the DEC-31
   // -1.3% exclusion that predated UpfrontFast.
   if (norm_cols == 2560) {
-    return caps.device_name.find("G13C") != std::string::npos ||
+    admitted = caps.device_name.find("G13C") != std::string::npos ||
         caps.device_name.find("G13D") != std::string::npos ||
         caps.device_name.find("G13G") != std::string::npos ||
         caps.device_name.find("G14C") != std::string::npos ||
         caps.device_name.find("G16S") != std::string::npos ||
         !caps.unified_memory;
+  } else if (norm_cols == 1024) {
+    // 1024 is not an Apple-admitted width on G13C: the epilogue takes
+    // the fast_norm.comp halving-tree path (flag bit 26), which keeps
+    // the fold bit-identical to the composed fallback. Measured on
+    // G13C only.
+    admitted = caps.device_name.find("G13C") != std::string::npos;
+  } else if (norm_cols == 3072) {
+    // 3072 (Llama-3.2-3B hidden) is admitted where measured: G13C
+    // first. NOTE: the 3072 epilogue is NOT bit-exact on G13G (wEM
+    // instrumented repro, 2026-12-06) — root-cause before widening.
+    admitted = caps.device_name.find("G13C") != std::string::npos;
+  } else {
+    admitted = norm_cols == 256 || norm_cols == 2048 || norm_cols == 4096;
   }
-  // 1024 is not an Apple-admitted width on G13C: the epilogue takes the
-  // fast_norm.comp halving-tree path (flag bit 26), which keeps the fold
-  // bit-identical to the composed fallback. Measured on G13C only.
-  if (norm_cols == 1024) {
-    return caps.device_name.find("G13C") != std::string::npos;
+  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_RESIDUAL_NORM");
+  if (env != nullptr && env[0] != '\0') {
+    return admitted && std::strcmp(env, "0") != 0;
   }
-  // 3072 (Llama-3.2-3B hidden) is admitted where measured: G13C first.
-  if (norm_cols == 3072) {
-    return caps.device_name.find("G13C") != std::string::npos;
-  }
-  return norm_cols == 256 || norm_cols == 2048 || norm_cols == 4096;
+  return admitted;
 }
 
 bool fused_route_enabled(const char* variable, const std::string& device_name) {
