@@ -14359,8 +14359,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       // so the k chain is bit-identical to the widened direct-load
       // path) while the CastBF16F32 dispatch and its f32 buffer never
       // happen. Coverage: the 16/32-row FullN builds (q4g64 and q4g32)
-      // stay default-on, and the q4g64 LdsPad FullN twins for the
-      // 64/128-row picker ship as explicit-env experiments. Their x_s
+      // stay default-on, the 16/32-row q8g64/g32/g128 builds (FullN
+      // and non-FullN) cover 8-bit formats, and the q4g64 LdsPad FullN
+      // twins for the 64/128-row picker ship as explicit-env
+      // experiments. Their x_s
       // is TILE_M x STEP_K f32 alongside the padded w_s - 25.5 KiB at
       // rows=64/step_k=64 vs the X_F32 tile's 9.25 KiB - so on a 32
       // KiB LDS part the staged tile runs 1 WG/core where the widened

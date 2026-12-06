@@ -51,7 +51,16 @@ def main() -> int:
         print("moe-combine: SparseMoeBlock body drifted; left stock")
         return 0
     if "\nimport os\n" not in text and not text.startswith("import os\n"):
-        text = text.replace("import math\n", "import math\nimport os\n", 1)
+        lines = text.splitlines(keepends=True)
+        last_import = -1
+        for i, line in enumerate(lines):
+            if line.startswith(("import ", "from ")):
+                last_import = i
+        if last_import < 0:
+            print("moe-combine: no import line to anchor 'import os'; left stock")
+            return 1
+        lines.insert(last_import + 1, "import os\n")
+        text = "".join(lines)
     target.write_text(text.replace(OLD, NEW, 1))
     print("moe-combine: applied to", target)
     return 0

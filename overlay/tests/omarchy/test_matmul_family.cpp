@@ -5326,10 +5326,12 @@ TEST_CASE("coopmat prefill Q8 dispatch pins the staged xbf16 builds") {
   for (auto& v : w_matrix) {
     v = dist(gen);
   }
+  const std::string cap_path =
+      "/tmp/qmm_dispatch_cap_" + std::to_string(::getpid()) + ".log";
   auto captured = [&](const std::function<void()>& call) {
     std::fflush(stderr);
     int saved = ::dup(::fileno(stderr));
-    FILE* cap = std::fopen("/tmp/qmm_dispatch_cap.log", "w");
+    FILE* cap = std::fopen(cap_path.c_str(), "w");
     REQUIRE(cap != nullptr);
     ::dup2(::fileno(cap), ::fileno(stderr));
     setenv("MLX_OMARCHY_TRACE_DISPATCH", "1", 1);
@@ -5340,7 +5342,7 @@ TEST_CASE("coopmat prefill Q8 dispatch pins the staged xbf16 builds") {
     ::close(saved);
     std::fclose(cap);
     unsetenv("MLX_OMARCHY_TRACE_DISPATCH");
-    std::ifstream in("/tmp/qmm_dispatch_cap.log");
+    std::ifstream in(cap_path);
     std::string text((std::istreambuf_iterator<char>(in)),
         std::istreambuf_iterator<char>());
     return text;
@@ -5352,38 +5354,42 @@ TEST_CASE("coopmat prefill Q8 dispatch pins the staged xbf16 builds") {
   };
 
   struct Pin {
-    int group_size;
+    int m, n, group_size;
     omarchy::ComputeKernel expected;
     const char* label;
   };
+  using K = omarchy::ComputeKernel;
   const Pin pins[] = {
-      {64, omarchy::ComputeKernel::QmmPrefillCoopmatM16BF16Xbf16FullNQ8G64,
-          "Q8G64"},
-      {32, omarchy::ComputeKernel::QmmPrefillCoopmatM16BF16Xbf16FullNQ8G32,
-          "Q8G32"},
-      {128, omarchy::ComputeKernel::QmmPrefillCoopmatM16BF16Xbf16FullNQ8G128,
+      {16, 256, 64, K::QmmPrefillCoopmatM16BF16Xbf16FullNQ8G64, "Q8G64"},
+      {16, 256, 32, K::QmmPrefillCoopmatM16BF16Xbf16FullNQ8G32, "Q8G32"},
+      {16, 256, 128, K::QmmPrefillCoopmatM16BF16Xbf16FullNQ8G128,
           "Q8G128"},
+      {32, 256, 64, K::QmmPrefillCoopmatBF16Xbf16FullNQ8G64,
+          "Q8G64-32row"},
+      {16, 104, 128, K::QmmPrefillCoopmatM16BF16Xbf16Q8G128,
+          "Q8G128-nonFullN"},
+      {32, 104, 32, K::QmmPrefillCoopmatBF16Xbf16Q8G32,
+          "Q8G32-nonFullN-32row"},
   };
   for (const auto& pin : pins) {
     CAPTURE(pin.label);
     HostQuantizedWeights host =
-        host_affine_quantize(w_matrix, n, k, pin.group_size, bits);
+        host_affine_quantize(w_matrix, pin.n, k, pin.group_size, bits);
     std::vector<float> scales_rt =
         round_trip(stream, host.scales, bfloat16);
     std::vector<float> biases_rt =
         round_trip(stream, host.biases, bfloat16);
     int words_per_row = k * bits / 32;
     int groups = k / pin.group_size;
-    int m = 16;
-    std::vector<float> x_flat(static_cast<size_t>(m) * k);
+    std::vector<float> x_flat(static_cast<size_t>(pin.m) * k);
     for (auto& v : x_flat) {
       v = dist(gen);
     }
     std::vector<float> x_rt = round_trip(stream, x_flat, bfloat16);
-    array x(x_rt.begin(), Shape{m, k}, bfloat16);
-    array w_words(host.words.begin(), Shape{n, words_per_row}, uint32);
-    array scales(scales_rt.begin(), Shape{n, groups}, bfloat16);
-    array biases(biases_rt.begin(), Shape{n, groups}, bfloat16);
+    array x(x_rt.begin(), Shape{pin.m, k}, bfloat16);
+    array w_words(host.words.begin(), Shape{pin.n, words_per_row}, uint32);
+    array scales(scales_rt.begin(), Shape{pin.n, groups}, bfloat16);
+    array biases(biases_rt.begin(), Shape{pin.n, groups}, bfloat16);
 
     EnvGuard xbf16_guard("MLX_OMARCHY_QMM_XBF16");
     setenv("MLX_OMARCHY_QMM_XBF16", "1", 1);
