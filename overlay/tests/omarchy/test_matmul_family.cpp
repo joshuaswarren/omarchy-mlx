@@ -1420,6 +1420,11 @@ TEST_CASE("direct matmul route: every row starts at its measured m floor") {
       {"Apple M1 Max (G13C C0)", bfloat16, true, false, 4096u, 4096u, ComputeKernel::MatmulDirectBF16TnWS8},
       {"Apple M1 Max (G13C C0)", bfloat16, false, true, 512u, 4096u, ComputeKernel::MatmulDirectBF16NtK4S8},
       {"Apple M1 Max (G13C C0)", float32, false, true, 4096u, 4096u, ComputeKernel::MatmulDirectF32NtK4S8},
+      {"Apple M1 Ultra (G13D C0)", float16, false, true, 512u, 4096u, ComputeKernel::MatmulDirectF16NtK4S8},
+      {"Apple M1 Ultra (G13D C0)", float16, true, false, 4096u, 4096u, ComputeKernel::MatmulDirectF16TnWS8},
+      {"Apple M1 Ultra (G13D C0)", bfloat16, true, false, 4096u, 4096u, ComputeKernel::MatmulDirectBF16TnWS8},
+      {"Apple M1 Ultra (G13D C0)", bfloat16, false, true, 512u, 4096u, ComputeKernel::MatmulDirectBF16NtK4S8},
+      {"Apple M1 Ultra (G13D C0)", float32, false, true, 4096u, 4096u, ComputeKernel::MatmulDirectF32NtK4S8},
       {"Apple M2 Max (G14C B1)", float16, false, true, 1024u, 4096u, ComputeKernel::MatmulDirectF16NtK2S8},
       {"Apple M2 Max (G14C B1)", bfloat16, false, true, 512u, 4096u, ComputeKernel::MatmulDirectBF16NtK4S8},
       {"Apple M2 Max (G14C B1)", bfloat16, true, false, 4096u, 4096u, ComputeKernel::MatmulDirectBF16TnWS8},
@@ -9613,6 +9618,7 @@ TEST_CASE("gather_qmm_tile_fp handles sorted nvfp4, mxfp4, and mxfp8 prefill acc
 
     auto run_gather = [&](const char* tile_flag) {
       setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16", "0", 1);
+      setenv("MLX_OMARCHY_GATHER_QMM_FP_COOPMAT8", "0", 1);
       if (tile_flag) {
         setenv("MLX_OMARCHY_GATHER_QMM_TILE", tile_flag, 1);
       } else {
@@ -9635,6 +9641,7 @@ TEST_CASE("gather_qmm_tile_fp handles sorted nvfp4, mxfp4, and mxfp8 prefill acc
       REQUIRE(evaluation_error(out).empty());
       int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
       unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
+      unsetenv("MLX_OMARCHY_GATHER_QMM_FP_COOPMAT8");
       return std::make_pair(readback_f32(stream, out), kernel);
     };
     auto tiled = run_gather("1");
@@ -12691,7 +12698,23 @@ TEST_CASE("small-M f32 matmul spreads K over a subgroup within the fp64 bound") 
     // A one-column rhs is contiguous both ways; the backend reads it as untransposed.
     const bool expect_vec4 = expect_split && !c.a_transposed && c.b_transposed && c.n > 1 &&
         (c.k % 128 == 0);
-    if (expect_vec4) {
+    // The decode router shape (m == 1, few outputs, K a multiple of 32)
+    // takes the fused router-scores kernel before split-K; that route has
+    // its own gate test above.
+    const auto& router_hw = omarchy::device(0).hardware_capabilities();
+    const char* router_env = omarchy::env_str("MLX_OMARCHY_ROUTER_SCORES");
+    const bool expect_router = c.batch == 1 && c.m == 1 && !c.a_transposed &&
+        c.b_transposed && !c.with_c && c.n <= 256 && c.k >= 256 &&
+        (c.k % 32) == 0 &&
+        (router_env == nullptr || std::strcmp(router_env, "0") != 0) &&
+        (router_hw.subgroup_size == 32u ||
+         router_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+        (router_hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+        caps.storage_buffer_16bit_access;
+    if (expect_router) {
+      CHECK_EQ(split_run.second,
+               static_cast<int64_t>(omarchy::ComputeKernel::Qwen4RouterScoresF32));
+    } else if (expect_vec4) {
       CHECK_EQ(split_run.second, splitk_vec4_id);
     } else {
       CHECK_EQ(split_run.second == splitk_id, expect_split);
