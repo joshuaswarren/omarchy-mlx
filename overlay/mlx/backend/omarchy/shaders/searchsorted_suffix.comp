@@ -15,10 +15,20 @@
 #elif defined(USE_I32)
 #define SOURCE_TYPE int
 #define VALUE_TYPE int
-#define LOAD_VALUE(x) (x)
+#define LOAD_VALUE(x) (int(x))
 #elif defined(USE_U32)
 #define SOURCE_TYPE uint
 #define VALUE_TYPE uint
+#define LOAD_VALUE(x) (x)
+#elif defined(USE_I64)
+// int64 rides the buffer as little-endian uint pairs. Signed 64-bit compare:
+// XOR the high words with 0x80000000 so the bias sign bit orders, then fall
+// through to the unsigned low-word compare (GL_EXT_shader_explicit_
+// arithmetic_types_int64 supplies uint64_t; there is no native signed i64
+// compare in this GLSL profile).
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#define SOURCE_TYPE uint64_t
+#define VALUE_TYPE uint64_t
 #define LOAD_VALUE(x) (x)
 #else
 #define SOURCE_TYPE float
@@ -29,14 +39,33 @@
 layout(local_size_x = 256) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer SortedSequence {
-  SOURCE_TYPE values[];
+  uint words[];
 } sequence;
 layout(set = 0, binding = 1, std430) readonly buffer InputValues {
-  SOURCE_TYPE values[];
+  uint words[];
 } values;
 layout(set = 0, binding = 2, std430) writeonly buffer Output {
   uint values[];
 } output_data;
+
+#ifdef USE_I64
+uint64_t load_i64(int word_index) {
+  uint base = uint(word_index) * 2u;
+  return (uint64_t(sequence.words[base + 1u]) << 32u)
+      | uint64_t(sequence.words[base]);
+}
+uint64_t load_value_i64(int word_index) {
+  uint base = uint(word_index) * 2u;
+  return (uint64_t(values.words[base + 1u]) << 32u)
+      | uint64_t(values.words[base]);
+}
+bool i64_less(uint64_t a, uint64_t b) {
+  uint a_hi = uint(a >> 32u) ^ 0x80000000u;
+  uint b_hi = uint(b >> 32u) ^ 0x80000000u;
+  if (a_hi != b_hi) return a_hi < b_hi;
+  return uint(a) < uint(b);
+}
+#endif
 
 layout(push_constant) uniform Params {
   uint count;
@@ -53,6 +82,8 @@ layout(push_constant) uniform Params {
 bool ordered_less(VALUE_TYPE lhs, VALUE_TYPE rhs) {
 #if defined(USE_I32) || defined(USE_U32)
   return lhs < rhs;
+#elif defined(USE_I64)
+  return i64_less(lhs, rhs);
 #else
   return lhs < rhs || (!isnan(lhs) && isnan(rhs));
 #endif
@@ -62,12 +93,20 @@ void main() {
   uint index = gl_GlobalInvocationID.x;
   uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
   while (index < params.count) {
-    VALUE_TYPE x = LOAD_VALUE(values.values[params.rhs_offset + index]);
+#ifdef USE_I64
+    VALUE_TYPE x = load_value_i64(int(index));
+#else
+    VALUE_TYPE x = LOAD_VALUE(values.words[params.rhs_offset + index]);
+#endif
     uint low = 0u;
     uint high = params.reduce_size;
     while (low < high) {
       uint mid = low + (high - low) / 2u;
-      VALUE_TYPE m = LOAD_VALUE(sequence.values[params.lhs_offset + mid]);
+#ifdef USE_I64
+      VALUE_TYPE m = load_i64(int(mid));
+#else
+      VALUE_TYPE m = LOAD_VALUE(sequence.words[params.lhs_offset + mid]);
+#endif
       bool below = params.operation == 1u
           ? !ordered_less(x, m)
           : ordered_less(m, x);

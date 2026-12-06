@@ -19735,7 +19735,7 @@ void SearchSorted::eval_gpu(const std::vector<array>& inputs, array& out) {
   }
   if (sequence.dtype() != float32 && sequence.dtype() != float16 &&
       sequence.dtype() != bfloat16 && sequence.dtype() != int32 &&
-      sequence.dtype() != uint32) {
+      sequence.dtype() != uint32 && sequence.dtype() != int64) {
     omarchy::unsupported("SearchSorted dtype", out);
   }
   const auto& capabilities = encoder.device().capabilities();
@@ -19785,7 +19785,8 @@ void SearchSorted::eval_gpu(const std::vector<array>& inputs, array& out) {
       : sequence.dtype() == int32 ? omarchy::ComputeKernel::SearchSortedI32
                                   : sequence.dtype() == uint32
           ? omarchy::ComputeKernel::SearchSortedU32
-          : omarchy::ComputeKernel::SearchSortedF32;
+          : sequence.dtype() == int64 ? omarchy::ComputeKernel::SearchSortedI64
+                                      : omarchy::ComputeKernel::SearchSortedF32;
   encoder.dispatch_compute(
       kernel,
       bindings,

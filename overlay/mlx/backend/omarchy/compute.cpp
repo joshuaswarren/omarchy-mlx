@@ -281,6 +281,7 @@
 #include "argsort_radix_wide_bf16.h"
 #include "argsort_radix_wide_f16.h"
 #include "argsort_radix_wide_f32.h"
+#include "searchsorted_i64.h"
 #include "logical_or_bool.h"
 #include "compare_bool.h"
 #include "scan_bf16.h"
@@ -1425,6 +1426,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {searchsorted_i32, searchsorted_i32_size};
     case ComputeKernel::SearchSortedU32:
       return {searchsorted_u32, searchsorted_u32_size};
+    case ComputeKernel::SearchSortedI64:
+      return {searchsorted_i64, searchsorted_i64_size};
     case ComputeKernel::ReduceGeneralF32:
       return {reduce_general_f32, reduce_general_f32_size};
     case ComputeKernel::ReduceGeneralF16:
