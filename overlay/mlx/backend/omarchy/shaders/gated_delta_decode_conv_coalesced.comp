@@ -128,20 +128,29 @@ uint16_t gdn_conv_channel(uint channel) {
   if (params.operation == 4u && km1 == 3u) {
     uint wb = params.aux_size + channel * 4u;
     uint sb = params.lhs_offset + channel;
-    accumulator += bf16_load(conv_state.v[sb]) * bf16_load(conv_w.v[wb]);
-    accumulator += bf16_load(conv_state.v[sb + channels]) *
-        bf16_load(conv_w.v[wb + 1u]);
-    accumulator += bf16_load(conv_state.v[sb + 2u * channels]) *
-        bf16_load(conv_w.v[wb + 2u]);
-    accumulator += bf16_load(conv_x.v[params.rhs_offset + channel]) *
-        bf16_load(conv_w.v[wb + 3u]);
+    // Issue all eight 16-bit loads before the first unpack: one covered wait
+    // window instead of a serial load -> wait -> unpack chain per tap (R77
+    // AGX3 scheduler finding, wB2). Same loads, same accumulation order.
+    uint16_t s0_b = conv_state.v[sb];
+    uint16_t s1_b = conv_state.v[sb + channels];
+    uint16_t s2_b = conv_state.v[sb + 2u * channels];
+    uint16_t x_b = conv_x.v[params.rhs_offset + channel];
+    uint16_t w0_b = conv_w.v[wb];
+    uint16_t w1_b = conv_w.v[wb + 1u];
+    uint16_t w2_b = conv_w.v[wb + 2u];
+    uint16_t w3_b = conv_w.v[wb + 3u];
+    accumulator += bf16_load(s0_b) * bf16_load(w0_b);
+    accumulator += bf16_load(s1_b) * bf16_load(w1_b);
+    accumulator += bf16_load(s2_b) * bf16_load(w2_b);
+    accumulator += bf16_load(x_b) * bf16_load(w3_b);
   } else {
     for (uint tap = 0u; tap < params.operation; ++tap) {
-      float value = tap < km1
-          ? bf16_load(conv_state.v[params.lhs_offset + tap * channels + channel])
-          : bf16_load(conv_x.v[params.rhs_offset + channel]);
-      accumulator += value *
-          bf16_load(conv_w.v[params.aux_size + channel * params.operation + tap]);
+      uint16_t v_b = tap < km1
+          ? conv_state.v[params.lhs_offset + tap * channels + channel]
+          : conv_x.v[params.rhs_offset + channel];
+      uint16_t w_b =
+          conv_w.v[params.aux_size + channel * params.operation + tap];
+      accumulator += bf16_load(v_b) * bf16_load(w_b);
     }
   }
   uint16_t conv_out = gdn_conv_bf16_store(accumulator);
@@ -166,12 +175,21 @@ uint16_t gdn_conv_qk_norm(uint16_t activated, float sum_squares, uint scale_bits
 void gdn_conv_state_out(uint channel) {
   const uint km1 = params.lhs_size;
   const uint channels = params.reduce_size;
+  // Issue the next row's load before storing the current row: a store does
+  // not cover a load wait, so the serial load -> wait -> store chain stalls
+  // once per row. Same addresses, same values, same store order.
+  uint16_t nxt = (km1 > 1u)
+      ? conv_state.v[params.lhs_offset + channels + channel]
+      : conv_x.v[params.rhs_offset + channel];
   for (uint r = 0u; r + 1u < km1; ++r) {
-    conv_state_out.v[params.out_strides[0] + r * channels + channel] =
-        conv_state.v[params.lhs_offset + (r + 1u) * channels + channel];
+    uint16_t cur = nxt;
+    nxt = (r + 2u < km1)
+        ? conv_state.v[params.lhs_offset + (r + 2u) * channels + channel]
+        : conv_x.v[params.rhs_offset + channel];
+    conv_state_out.v[params.out_strides[0] + r * channels + channel] = cur;
   }
   conv_state_out.v[params.out_strides[0] + (km1 - 1u) * channels + channel] =
-      conv_x.v[params.rhs_offset + channel];
+      nxt;
 }
 
 #ifdef GDN_SG32_FAST
@@ -351,24 +369,30 @@ vec2 gdn_compute_gates(uint head) {
   float g;
   float beta;
   if ((params.flags & 8u) != 0u) {
-    float b_in = bf16_load(b_buf.v[params.aux_offset + head]);
-    float beta_f = 1.0f / (1.0f + exp(-b_in));
-    beta = bf16_load(bf16_store(beta_f));
-    float a_in = bf16_load(g_buf.v[params.shape[0] + head]);
 #ifdef GDN_POW2_TRIM
     uint ph = head;
 #else
     uint ph = head % params.in_strides[2];
 #endif
-    float a_log;
-    if ((params.flags & 512u) != 0u) {
-      uint base = params.in_strides[0] + 2u * ph;
-      a_log = uintBitsToFloat(
-          uint(alog_buf.v[base]) | (uint(alog_buf.v[base + 1u]) << 16u));
-    } else {
-      a_log = bf16_load(alog_buf.v[params.in_strides[0] + ph]);
-    }
-    float dt = bf16_load(dt_buf.v[params.in_strides[1] + ph]);
+    // Batch the per-head 16-bit loads before the first unpack: one covered
+    // wait window instead of five serial load -> wait -> unpack chains (R77
+    // AGX3 scheduler finding, wB2). Same values, same math order.
+    bool f32a = (params.flags & 512u) != 0u;
+    uint16_t b_bits = b_buf.v[params.aux_offset + head];
+    uint16_t a_bits = g_buf.v[params.shape[0] + head];
+    uint16_t dt_bits = dt_buf.v[params.in_strides[1] + ph];
+    uint16_t al0_b =
+        alog_buf.v[params.in_strides[0] + (f32a ? 2u * ph : ph)];
+    uint16_t al1_b =
+        f32a ? alog_buf.v[params.in_strides[0] + 2u * ph + 1u] : uint16_t(0u);
+    float b_in = bf16_load(b_bits);
+    float beta_f = 1.0f / (1.0f + exp(-b_in));
+    beta = bf16_load(bf16_store(beta_f));
+    float a_in = bf16_load(a_bits);
+    float a_log = f32a
+        ? uintBitsToFloat(uint(al0_b) | (uint(al1_b) << 16u))
+        : bf16_load(al0_b);
+    float dt = bf16_load(dt_bits);
     float x = bf16_load(bf16_store(a_in + dt));
     float u = 1.0f + exp(-abs(x));
     float l1p = (u == 1.0f) ? exp(-abs(x)) : log(u) * (exp(-abs(x)) / (u - 1.0f));
@@ -377,8 +401,10 @@ vec2 gdn_compute_gates(uint head) {
                                              : bf16_load(bf16_store(sp_raw));
     g = exp(-(exp(a_log) * sp));
   } else {
-    g = bf16_load(g_buf.v[params.shape[0] + head]);
-    beta = bf16_load(b_buf.v[params.aux_offset + head]);
+    uint16_t g_bits = g_buf.v[params.shape[0] + head];
+    uint16_t b_bits = b_buf.v[params.aux_offset + head];
+    g = bf16_load(g_bits);
+    beta = bf16_load(b_bits);
   }
   return vec2(g, beta);
 }
@@ -702,16 +728,21 @@ void main() {
     y_buf.v[params.output_offset + head * 128u + tid] =
         gdn_conv_bf16_store(prod);
 #else
+    // Issue both 16-bit loads before the shared-mem reads and reduction so
+    // their latency overlaps the tree instead of stalling twice (R77 AGX3
+    // scheduler finding, wB2; same hoist the SG32_FAST branch already does).
+    uint16_t w_bits = norm_w.v[params.output_size + tid];
+    uint16_t g_bits = norm_gate.v[params.shape[3] + head * 128u + tid];
     float acc = (s_norm_buf[lane] + s_norm_buf[lane + 64u]) +
         (s_norm_buf[lane + 32u] + s_norm_buf[lane + 96u]);
     float sum = tree_reduce32(acc);
     float mean_square = sum / 128.0f;
     float norm = inversesqrt(mean_square + params.alpha);
-    float weight = bf16_load(norm_w.v[params.output_size + tid]);
+    float weight = bf16_load(w_bits);
     precise float norm_weight = norm * weight;
     precise float result = so[tid] * norm_weight;
     float normed = bf16_load(gdn_conv_bf16_store(result));
-    float gate = bf16_load(norm_gate.v[params.shape[3] + head * 128u + tid]);
+    float gate = bf16_load(g_bits);
     float sigmoid_value = 1.0f / (1.0f + exp(-gate));
     precise float silu = gate * sigmoid_value;
     precise float prod = silu * normed;
