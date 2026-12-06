@@ -5152,6 +5152,7 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
     CHECK(hit);
 
     if (std::string(pin.label) == "M16Xbf16FullN") {
+      EnvGuard xbf16_guard("MLX_OMARCHY_QMM_XBF16");
       // The staged-x build must be bit-identical to the widened
       // direct-load route: same call with the staged route killed,
       // then a full readback compare of the bf16 output words.
@@ -5169,7 +5170,6 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
       // And the trace must not carry a CastBF16F32 dispatch.
       CHECK(!dispatches(trace,
             kernel_of(omarchy::ComputeKernel::CastBF16F32)));
-      unsetenv("MLX_OMARCHY_QMM_XBF16");
     }
 
     if (std::string(pin.label) == "TwoN") {
