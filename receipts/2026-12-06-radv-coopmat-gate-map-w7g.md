@@ -62,3 +62,19 @@ of straddling the crossover; MLX_OMARCHY_QMM_CMAT16_MIN_M overrides.
 
 Digest shift: greedy hashes differ across accumulation orders (documented
 in docs/kernel-flags.md KNOWN-ISSUES row; deterministic per arm).
+
+## Final head receipt after the CHANGES crossover-mirror fix (1e63f1c)
+
+Head stamp `0.32.4.dev202612061351+1e63f1c` (built on the m6, dist
+cleaned+rebuilt after the tmpfs wipe), same base. The mirrored floor in
+action on RADV:
+
+| ctx | head (1e63f1c) | route served | base (399b303) |
+|-----|----------------|--------------|----------------|
+| ~130 | 116.3 (cold) | FMA (sub-floor) | 121.0 |
+| ~530 | 229.8 | FMA (sub-floor — the mirrored suppression holds) | 234.8 |
+| ~2060 | **434.3** | CMAT16 fp16 (in-floor) | 219.4 → **1.98x** |
+
+Decode unchanged (37.7-46.3 across all rows). No generic-tile
+fall-through in any arm: sub-floor and in-floor both land on a
+measured route.
