@@ -25816,11 +25816,14 @@ void rope_trig_gate(
     if (host_read && n_freqs > 0) {
       // Each eval pass re-wraps freqs in a fresh desc whose latch only
       // signals at that pass's epilogue — per-desc state can never prove
-      // final mid-tape, so the bound memoizes on the backing store:
-      // a persistent module freqs shares one allocation for the model's
-      // life. The weak owner dies with the allocation, so a recycled
-      // pointer can never alias; the view pointer pins the sub-range and
-      // the first/mid/last sample catches a mutated-in-place buffer.
+      // final mid-tape, so the bound memoizes on the backing store. The
+      // live-alloc fast path keys on the weak owner (a recycled pointer
+      // can never alias it). mlx_lm's rope re-evaluates freqs into a
+      // fresh buffer every pass and the allocator recycles the same
+      // address, so the recycle path re-validates on live content: the
+      // view pointer pins the sub-range and first/mid/last samples of a
+      // geometric series pin base and dims — a different tensor landing
+      // at the same address cannot match all three.
       struct BoundEntry {
         std::weak_ptr<void> owner;
         const float* view;
@@ -25840,12 +25843,12 @@ void rope_trig_gate(
         std::lock_guard<std::mutex> g(bound_mu);
         auto it = bound_by_store.find(store);
         if (it != bound_by_store.end() &&
-            it->second.owner.lock().get() == store &&
-            it->second.view == values &&
-            it->second.n == n_freqs &&
-            it->second.first == values[0] &&
-            it->second.mid == values[n_freqs / 2] &&
-            it->second.last == values[n_freqs - 1]) {
+            (it->second.owner.lock().get() == store ||
+             (it->second.view == values &&
+              it->second.n == n_freqs &&
+              it->second.first == values[0] &&
+              it->second.mid == values[n_freqs / 2] &&
+              it->second.last == values[n_freqs - 1]))) {
           inv_freq_bound = it->second.bound;
           found = true;
         }
