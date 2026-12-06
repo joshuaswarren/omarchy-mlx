@@ -2138,6 +2138,15 @@ enum class ComputeKernel : uint16_t {
   // Bit-identical to ArgSortMergeU32/I32; appended before Count.
   ArgSortRadixU32,
   ArgSortRadixI32,
+  // Same kernel on float keys (order-preserving map, -0->+0, NaN last):
+  // extends the radix route to vocab-wide float rows. Appended before
+  // Count so earlier ComputeKernel ids stay stable.
+  ArgSortRadixF32,
+  ArgSortRadixF16,
+  ArgSortRadixBF16,
+  ArgSortRadixWideF32,
+  ArgSortRadixWideF16,
+  ArgSortRadixWideBF16,
 
 
   QmmPrefillCoopmatBF16Xbf16FullN,

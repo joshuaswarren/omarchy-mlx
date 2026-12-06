@@ -9085,3 +9085,79 @@ TEST_CASE("extreme row reduce matches serial kernels bit for bit") {
   unsetenv("MLX_OMARCHY_EXTREME_ROW_REDUCE");
 }
 
+TEST_CASE("float radix argsort matches the bitonic merge bit for bit") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  // argsort over a row-contiguous float suffix > 1024 elements routes to
+  // argsort_radix.comp — a single 256-thread workgroup per row running a
+  // 4-pass 8-bit LSD stable radix sort on order-preserving float keys
+  // (-0 -> +0, every NaN above +inf). MLX_OMARCHY_RADIX_ARGSORT=0 restores
+  // the multi-dispatch bitonic merge; every case compares raw index bits.
+  const float kNaN = std::numeric_limits<float>::quiet_NaN();
+  const float kInf = std::numeric_limits<float>::infinity();
+  for (auto shape : {Shape{1, 1030}, Shape{4, 4097}, Shape{2, 12000},
+                     Shape{2, 32000},
+                     Shape{1, 151936}, Shape{1, 248320},
+                     Shape{3, 2, 1100}}) {
+    const int64_t n = shape.back();
+    int64_t rows = 1;
+    for (size_t index = 0; index + 1 < shape.size(); ++index) {
+      rows *= shape[index];
+    }
+    std::vector<float> lv(rows * n);
+    for (int64_t index = 0; index < rows * n; ++index) {
+      lv[index] =
+          (static_cast<float>((index * 37 + 11) % 997) - 498.0f) * 0.01f;
+    }
+    for (int64_t row = 0; row < rows; ++row) {
+      float* lr = lv.data() + row * n;
+      lr[n / 4] = 0.0f;
+      lr[3 * n / 4] = -0.0f;  // +0/-0 compare equal: index order
+      lr[97] = kNaN;
+      lr[n - 7] = -kNaN;      // -NaN: bitonic still orders it last
+      if (n > 5000) {
+        lr[5000] = -kInf;
+        lr[5001] = kInf;
+        lr[150] = lr[151] = lr[152] = 7.25f;   // duplicate values
+        lr[n - 11] = kNaN;                     // third NaN, latest index
+      }
+    }
+    for (Dtype dt : {float32, float16, bfloat16}) {
+      array in = astype(array(lv.begin(), shape, float32), dt, stream);
+      in.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      setenv("MLX_OMARCHY_RADIX_ARGSORT", "1", 1);
+      auto radix_dispatches =
+          omarchy::trace::counters().vk_compute_dispatches.load();
+      array radix_out = argsort(in, -1, stream);
+      radix_out.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t radix_count =
+          omarchy::trace::counters().vk_compute_dispatches.load() -
+          radix_dispatches;
+      setenv("MLX_OMARCHY_RADIX_ARGSORT", "0", 1);
+      auto merge_dispatches =
+          omarchy::trace::counters().vk_compute_dispatches.load();
+      array merge_out = argsort(in, -1, stream);
+      merge_out.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t merge_count =
+          omarchy::trace::counters().vk_compute_dispatches.load() -
+          merge_dispatches;
+      REQUIRE_EQ(radix_out.size(), merge_out.size());
+      REQUIRE_EQ(radix_out.nbytes(), merge_out.nbytes());
+      CHECK_EQ(
+          std::memcmp(
+              radix_out.data<void>(),
+              merge_out.data<void>(),
+              radix_out.nbytes()),
+          0);
+      CHECK(radix_count >= 1u);
+      CHECK(radix_count <= merge_count);
+    }
+  }
+  unsetenv("MLX_OMARCHY_RADIX_ARGSORT");
+}
+

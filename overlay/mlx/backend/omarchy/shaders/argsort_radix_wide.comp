@@ -1,0 +1,350 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Multi-workgroup 4-pass 8-bit LSD stable radix ArgSort for wide float rows
+// (row_length > 16384), where one-workgroup-per-row leaves a single row
+// compute-bound. Three dispatches per byte lane, 256 threads each, tiles of
+// 2048 elements (eight 256-element chunks) so the per-row scan stays short:
+//
+//   RADIX_WIDE_HIST:    workgroup (row, tile) builds the 256-bin digit
+//                       histogram over its 2048-element tile, stored
+//                       tile-major: hist[tile * 256 + digit].
+//   RADIX_WIDE_SCAN:    one workgroup per row turns hist into exclusive
+//                       offsets in place: offsets[tile * 256 + digit] =
+//                       (bucket start of digit) + (elements of digit in
+//                       earlier tiles), so earlier tiles always precede
+//                       later ones inside a bucket.
+//   RADIX_WIDE_SCATTER: workgroup (row, tile) walks its tile chunk by chunk
+//                       (256 elements each) with the same subgroup-ballot
+//                       intra-chunk rank as argsort_radix.comp; a shared
+//                       per-digit running base carries the tile's global
+//                       offset plus counts of earlier chunks, so each
+//                       element lands at tile_base + chunks_before +
+//                       intra-chunk rank — bit-identical to a sequential
+//                       stable sort.
+//
+// Float inputs widen to f32 and map through the same order-preserving key
+// as argsort_radix.comp (-0 -> +0, every NaN above +inf), so the composed
+// order is bit-identical to the bitonic merge's (value, index) order,
+// including duplicates, signed zero and NaNs. Keys and indices ping-pong
+// through two scratch buffers laid out [keys N | idx N] per row.
+//
+// Params contract: lhs_size = rows, reduce_size = row_length (N),
+// rhs_size = tiles per row, lhs_offset/output_offset = element offsets,
+// operation = 0 hist / 1 scan / 2 scatter, matrix_m = active pass (0..3).
+// The same compiled kernel services all three roles via params.operation.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+#if defined(USE_FP16)
+#extension GL_EXT_shader_16bit_storage : require
+#define STORAGE_TYPE float16_t
+#define LOAD_FLOAT(x) float(x)
+#elif defined(USE_BF16)
+#extension GL_EXT_shader_16bit_storage : require
+#define STORAGE_TYPE uint16_t
+#define LOAD_FLOAT(x) uintBitsToFloat(uint(x) << 16u)
+#else
+#define STORAGE_TYPE float
+#define LOAD_FLOAT(x) (x)
+#endif
+
+uint key_of(float v) {
+  if (isnan(v)) {
+    return 0xFFFFFFFFu;
+  }
+  uint b = floatBitsToUint(v == 0.0 ? 0.0 : v);
+  return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
+}
+#define LOAD_KEY(x) key_of(LOAD_FLOAT(x))
+
+#define TILE_ELEMS 2048u
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Input {
+  STORAGE_TYPE values[];
+} input_data;
+layout(set = 0, binding = 1, std430) writeonly buffer Output {
+  uint values[];
+} output_data;
+layout(set = 0, binding = 2, std430) buffer ScratchA {
+  uint values[];
+} scratch_a;
+layout(set = 0, binding = 3, std430) buffer ScratchB {
+  uint values[];
+} scratch_b;
+layout(set = 0, binding = 4, std430) buffer Hist {
+  // Pass-local: [256 digits][tiles] histogram then in-place exclusive offsets.
+  uint values[];
+} hist;
+layout(set = 0, binding = 5, std430) buffer Offsets {
+  // Pass-local: [tiles][256 digits] tile-major exclusive offsets - the
+  // scatter's global tile base. Scan writes here so its hist loads never
+  // sit behind its own stores in the same buffer.
+  uint values[];
+} offs;
+
+layout(push_constant) uniform Params {
+  uint count;        // total elements (rows * N)
+  uint operation;    // 0 hist, 1 scan, 2 scatter
+  uint lhs_size;     // rows
+  uint rhs_size;     // tiles per row
+  uint reduce_size;  // row_length (N)
+  uint output_size;  // rows
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;     // unused — kept to match ComputeParams layout
+  uint aux_offset;   // unused — kept to match ComputeParams layout
+  uint matrix_m;     // pass index 0..3
+} params;
+
+shared uint s_hist[256];
+shared uint s_grp_count[8u * 256u];
+shared uint s_tile[256];
+shared uint s_run[256];
+
+uint byte_of(uint word, uint pass_idx) {
+  return pass_idx == 0u ? (word & 0xFFu)
+       : pass_idx == 1u ? ((word >> 8u) & 0xFFu)
+       : pass_idx == 2u ? ((word >> 16u) & 0xFFu)
+                        : ((word >> 24u) & 0xFFu);
+}
+
+uint src_key(uint row, uint N, uint pos, uint p) {
+  if (p == 0u) {
+    return LOAD_KEY(input_data.values[params.lhs_offset + row * N + pos]);
+  }
+  uint sc_base = row * 2u * N;
+  if (p == 1u || p == 3u) {
+    return scratch_a.values[sc_base + pos];
+  }
+  return scratch_b.values[sc_base + pos];
+}
+
+void main() {
+  uint row = gl_WorkGroupID.y;
+  uint rows = params.lhs_size;
+  if (row >= rows) {
+    return;
+  }
+  uint N = params.reduce_size;
+  uint tiles = params.rhs_size;
+  uint tid = gl_LocalInvocationID.x;
+  uint p = params.matrix_m;
+  uint hist_base = row * 256u * tiles;
+
+  if (params.operation == 0u) {
+    // ---- histogram: one 2048-element tile per workgroup ----
+    uint tile = gl_WorkGroupID.x;
+    if (tile >= tiles) {
+      return;
+    }
+    s_hist[tid] = 0u;
+    barrier();
+    uint tile_base = tile * TILE_ELEMS;
+    for (uint c = 0u; c < TILE_ELEMS / 256u; ++c) {
+      uint pos = tile_base + c * 256u + tid;
+      if (pos < N) {
+        atomicAdd(s_hist[byte_of(src_key(row, N, pos, p), p)], 1u);
+      }
+    }
+    barrier();
+    hist.values[hist_base + tile * 256u + tid] = s_hist[tid];
+    return;
+  }
+
+  if (params.operation == 1u) {
+    // ---- scan: one workgroup per row, digit-major serial prefix ----
+    // Phase 1: per-digit totals into s_tile, Blelloch exclusive scan to
+    // bucket starts. Phase 2: each thread serial-prefixes its digit lane.
+    uint total = 0u;
+    {
+      uint t = 0u;
+      for (; t + 8u <= tiles; t += 8u) {
+        uint a0 = hist.values[hist_base + (t + 0u) * 256u + tid];
+        uint a1 = hist.values[hist_base + (t + 1u) * 256u + tid];
+        uint a2 = hist.values[hist_base + (t + 2u) * 256u + tid];
+        uint a3 = hist.values[hist_base + (t + 3u) * 256u + tid];
+        uint a4 = hist.values[hist_base + (t + 4u) * 256u + tid];
+        uint a5 = hist.values[hist_base + (t + 5u) * 256u + tid];
+        uint a6 = hist.values[hist_base + (t + 6u) * 256u + tid];
+        uint a7 = hist.values[hist_base + (t + 7u) * 256u + tid];
+        total += a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+      }
+      for (; t < tiles; ++t) {
+        total += hist.values[hist_base + t * 256u + tid];
+      }
+    }
+    s_tile[tid] = total;
+    barrier();
+    for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+      uint idx = (tid + 1u) * (offset << 1u) - 1u;
+      if (idx < 256u) {
+        s_tile[idx] += s_tile[idx - offset];
+      }
+      barrier();
+    }
+    if (tid == 0u) {
+      s_tile[255u] = 0u;
+    }
+    barrier();
+    for (uint offset = 128u; offset > 0u; offset >>= 1u) {
+      uint idx = (tid + 1u) * (offset << 1u) - 1u;
+      if (idx < 256u) {
+        uint tmp = s_tile[idx - offset];
+        s_tile[idx - offset] = s_tile[idx];
+        s_tile[idx] += tmp;
+      }
+      barrier();
+    }
+    uint run = s_tile[tid];
+    {
+      uint t = 0u;
+      for (; t + 8u <= tiles; t += 8u) {
+        uint a0 = hist.values[hist_base + (t + 0u) * 256u + tid];
+        uint a1 = hist.values[hist_base + (t + 1u) * 256u + tid];
+        uint a2 = hist.values[hist_base + (t + 2u) * 256u + tid];
+        uint a3 = hist.values[hist_base + (t + 3u) * 256u + tid];
+        uint a4 = hist.values[hist_base + (t + 4u) * 256u + tid];
+        uint a5 = hist.values[hist_base + (t + 5u) * 256u + tid];
+        uint a6 = hist.values[hist_base + (t + 6u) * 256u + tid];
+        uint a7 = hist.values[hist_base + (t + 7u) * 256u + tid];
+        offs.values[hist_base + (t + 0u) * 256u + tid] = run;
+        run += a0;
+        offs.values[hist_base + (t + 1u) * 256u + tid] = run;
+        run += a1;
+        offs.values[hist_base + (t + 2u) * 256u + tid] = run;
+        run += a2;
+        offs.values[hist_base + (t + 3u) * 256u + tid] = run;
+        run += a3;
+        offs.values[hist_base + (t + 4u) * 256u + tid] = run;
+        run += a4;
+        offs.values[hist_base + (t + 5u) * 256u + tid] = run;
+        run += a5;
+        offs.values[hist_base + (t + 6u) * 256u + tid] = run;
+        run += a6;
+        offs.values[hist_base + (t + 7u) * 256u + tid] = run;
+        run += a7;
+      }
+      for (; t < tiles; ++t) {
+        uint h = hist.values[hist_base + t * 256u + tid];
+        offs.values[hist_base + t * 256u + tid] = run;
+        run += h;
+      }
+    }
+    return;
+  }
+
+  // ---- scatter: one 2048-element tile per workgroup, 8 chunks of 256 ----
+  uint tile = gl_WorkGroupID.x;
+  if (tile >= tiles) {
+    return;
+  }
+  uint tile_base = tile * TILE_ELEMS;
+  uint sc_keys_base = row * 2u * N;
+  uint sc_idx_base = sc_keys_base + N;
+  // s_run[d] holds the tile's global bucket base for digit d; each chunk
+  // advances it by that chunk's digit counts so chunk order is preserved.
+  s_run[tid] = offs.values[hist_base + tile * 256u + tid];
+  barrier();
+  // Software-pipeline the chunk loads: the next chunk's key/index pair is
+  // fetched while the current chunk ranks and scatters, so the serial
+  // chunk chain doesn't stall on global-load latency every iteration.
+  uint next_k = 0u;
+  uint next_idx = 0u;
+  {
+    uint pos = tile_base + tid;
+    if (pos < N) {
+      if (p == 0u) {
+        next_k = LOAD_KEY(input_data.values[params.lhs_offset + row * N + pos]);
+        next_idx = pos;
+      } else if (p == 1u || p == 3u) {
+        next_k = scratch_a.values[sc_keys_base + pos];
+        next_idx = scratch_a.values[sc_idx_base + pos];
+      } else {
+        next_k = scratch_b.values[sc_keys_base + pos];
+        next_idx = scratch_b.values[sc_idx_base + pos];
+      }
+    }
+  }
+  for (uint c = 0u; c < TILE_ELEMS / 256u; ++c) {
+    uint pos = tile_base + c * 256u + tid;
+    bool valid = (pos < N);
+    uint my_k = next_k;
+    uint my_idx = next_idx;
+    uint my_d = byte_of(my_k, p);
+    uint npos = pos + 256u;
+    if (npos < N) {
+      if (p == 0u) {
+        next_k = LOAD_KEY(input_data.values[params.lhs_offset + row * N + npos]);
+        next_idx = npos;
+      } else if (p == 1u || p == 3u) {
+        next_k = scratch_a.values[sc_keys_base + npos];
+        next_idx = scratch_a.values[sc_idx_base + npos];
+      } else {
+        next_k = scratch_b.values[sc_keys_base + npos];
+        next_idx = scratch_b.values[sc_idx_base + npos];
+      }
+    }
+    uint grp = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    // Intra-subgroup (32-lane) stable rank via 8-bit WLMS ballot — identical
+    // to argsort_radix.comp so intra-chunk order matches bit for bit.
+    uint eq_mask = 0xFFFFFFFFu;
+    uint bm0 = subgroupBallot((my_d & 1u) != 0u).x;
+    eq_mask &= ((my_d & 1u) != 0u) ? bm0 : ~bm0;
+    uint bm1 = subgroupBallot((my_d & 2u) != 0u).x;
+    eq_mask &= ((my_d & 2u) != 0u) ? bm1 : ~bm1;
+    uint bm2 = subgroupBallot((my_d & 4u) != 0u).x;
+    eq_mask &= ((my_d & 4u) != 0u) ? bm2 : ~bm2;
+    uint bm3 = subgroupBallot((my_d & 8u) != 0u).x;
+    eq_mask &= ((my_d & 8u) != 0u) ? bm3 : ~bm3;
+    uint bm4 = subgroupBallot((my_d & 16u) != 0u).x;
+    eq_mask &= ((my_d & 16u) != 0u) ? bm4 : ~bm4;
+    uint bm5 = subgroupBallot((my_d & 32u) != 0u).x;
+    eq_mask &= ((my_d & 32u) != 0u) ? bm5 : ~bm5;
+    uint bm6 = subgroupBallot((my_d & 64u) != 0u).x;
+    eq_mask &= ((my_d & 64u) != 0u) ? bm6 : ~bm6;
+    uint bm7 = subgroupBallot((my_d & 128u) != 0u).x;
+    eq_mask &= ((my_d & 128u) != 0u) ? bm7 : ~bm7;
+    eq_mask &= subgroupBallot(valid).x;
+    uint intra_rank = bitCount(eq_mask & ((1u << lane) - 1u));
+    uint intra_total = bitCount(eq_mask);
+    for (uint g = 0u; g < 8u; ++g) {
+      s_grp_count[g * 256u + tid] = 0u;
+    }
+    barrier();
+    if (valid && intra_rank == 0u) {
+      s_grp_count[grp * 256u + my_d] = intra_total;
+    }
+    barrier();
+    // Prefix the per-group counts for each digit, starting from s_run so
+    // s_grp_count[g][d] lands as the absolute destination base for (g, d);
+    // s_run then advances past this chunk for the next iteration.
+    uint off = s_run[tid];
+    for (uint g = 0u; g < 8u; ++g) {
+      uint cnt = s_grp_count[g * 256u + tid];
+      s_grp_count[g * 256u + tid] = off;
+      off += cnt;
+    }
+    s_run[tid] = off;
+    barrier();
+    if (valid) {
+      uint dst = s_grp_count[grp * 256u + my_d] + intra_rank;
+      if (p == 3u) {
+        output_data.values[params.output_offset + row * N + dst] = my_idx;
+      } else if (p == 1u) {
+        scratch_b.values[sc_keys_base + dst] = my_k;
+        scratch_b.values[sc_idx_base + dst] = my_idx;
+      } else {
+        scratch_a.values[sc_keys_base + dst] = my_k;
+        scratch_a.values[sc_idx_base + dst] = my_idx;
+      }
+    }
+    barrier();
+  }
+}
