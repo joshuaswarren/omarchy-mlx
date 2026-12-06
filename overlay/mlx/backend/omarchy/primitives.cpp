@@ -14198,7 +14198,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         // gate).
         uint32_t c16_rows = omarchy::qmm_cmat16_rows_default();
         uint32_t c16_step_k = omarchy::qmm_cmat16_stepk_requested();
-        uint32_t c16_tile_n = omarchy::qmm_cmat16_tilen_requested();
+        uint32_t c16_tile_n =
+            omarchy::qmm_cmat16_tilen_requested(c16_hw.device_name);
         // TILE_N=64 exists only as the M128K32 SG8 build; a wider tile
         // request alongside another (rows, step_k) pick falls back to
         // that pick's N32 kernel.

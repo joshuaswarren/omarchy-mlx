@@ -953,17 +953,29 @@ struct EnvGuard {
 TEST_CASE("cmat16 tilen selector honors the env pick and stays host-only") {
   using K = omarchy::ComputeKernel;
   EnvGuard tilen_env("MLX_OMARCHY_QMM_CMAT16_TILEN");
+  const std::string rdna4 = "AMD Radeon RX 9070 (RADV GFX1201)";
+  const std::string rdna3 = "AMD Radeon RX 7600 (RADV GFX1102)";
+  const std::string apple = "Apple M4 Pro (G16S)";
 
+  // Unset env: the device default rules — RDNA4 (GFX120x) takes the
+  // measured 64-wide strip, everything else the tuned 32.
   unsetenv("MLX_OMARCHY_QMM_CMAT16_TILEN");
-  CHECK(omarchy::qmm_cmat16_tilen_requested() == 32u);
+  CHECK(omarchy::qmm_cmat16_tilen_requested(rdna4) == 64u);
+  CHECK(omarchy::qmm_cmat16_tilen_requested(rdna3) == 32u);
+  CHECK(omarchy::qmm_cmat16_tilen_requested(apple) == 32u);
+  CHECK(omarchy::qmm_cmat16_tilen_requested("") == 32u);
+  // Explicit picks override the device default on every part.
   setenv("MLX_OMARCHY_QMM_CMAT16_TILEN", "64", 1);
-  CHECK(omarchy::qmm_cmat16_tilen_requested() == 64u);
+  CHECK(omarchy::qmm_cmat16_tilen_requested(rdna3) == 64u);
+  CHECK(omarchy::qmm_cmat16_tilen_requested(apple) == 64u);
   setenv("MLX_OMARCHY_QMM_CMAT16_TILEN", "32", 1);
-  CHECK(omarchy::qmm_cmat16_tilen_requested() == 32u);
+  CHECK(omarchy::qmm_cmat16_tilen_requested(rdna4) == 32u);
+  // Unrecognized values keep the device default.
   setenv("MLX_OMARCHY_QMM_CMAT16_TILEN", "128", 1);
-  CHECK(omarchy::qmm_cmat16_tilen_requested() == 32u);
+  CHECK(omarchy::qmm_cmat16_tilen_requested(rdna4) == 64u);
+  CHECK(omarchy::qmm_cmat16_tilen_requested(apple) == 32u);
   setenv("MLX_OMARCHY_QMM_CMAT16_TILEN", "", 1);
-  CHECK(omarchy::qmm_cmat16_tilen_requested() == 32u);
+  CHECK(omarchy::qmm_cmat16_tilen_requested(rdna4) == 64u);
   unsetenv("MLX_OMARCHY_QMM_CMAT16_TILEN");
 
   CHECK(omarchy::qmm_cmat16_shared_bytes(128u, 32u, 32u) == 12288u);
@@ -5568,8 +5580,26 @@ TEST_CASE("cmat16 prefill default dispatches the 128-row K32 tile") {
   unsetenv("MLX_OMARCHY_QMM_CMAT16_TILEN");
   unsetenv("MLX_OMARCHY_QMM_CMAT16_STEPK");
 
+  // The default leg's kernel is whatever this device's tile pick is:
+  // N64 on RDNA4 (GFX120x), N32 elsewhere — the dispatch reads the
+  // same device_name the test does — mirrored with its fallbacks
+  // (N64 only exists for M128K32; a too-small shared budget drops the
+  // arm to the shipped 32-row K16 tile).
+  uint32_t leg_rows = 128u;
+  uint32_t leg_step_k = 32u;
+  uint32_t leg_tile_n =
+      omarchy::qmm_cmat16_tilen_requested(hw_caps.device_name);
+  if (leg_tile_n == 64u && (leg_rows != 128u || leg_step_k != 32u)) {
+    leg_tile_n = 32u;
+  }
+  if (omarchy::qmm_cmat16_shared_bytes(leg_rows, leg_step_k, leg_tile_n) >
+      caps.max_compute_shared_memory_size) {
+    leg_rows = 32u;
+    leg_step_k = 16u;
+    leg_tile_n = 32u;
+  }
   const uint32_t expected_id = static_cast<uint32_t>(
-      omarchy::ComputeKernel::QmmPrefillCoopmat16BF16M128K32);
+      omarchy::qmm_cmat16_kernel(leg_rows, leg_step_k, leg_tile_n));
   std::optional<array> out_holder;
   std::string trace = captured([&] {
     out_holder = quantized_matmul(
@@ -5581,7 +5611,8 @@ TEST_CASE("cmat16 prefill default dispatches the 128-row K32 tile") {
   INFO("expected kernel id ", expected_id, " trace:\n", trace);
   REQUIRE(!line.empty());
   INFO("kernel line: ", line);
-  CHECK(line.find("gy=2 ") != std::string::npos);
+  CHECK(line.find(leg_rows == 128u ? "gy=2 " : "gy=7 ") !=
+        std::string::npos);
   REQUIRE(evaluation_error(*out_holder).empty());
   std::vector<float> got = readback_f32(stream, *out_holder);
 
@@ -5674,7 +5705,13 @@ TEST_CASE("cmat16 prefill default dispatches the 128-row K32 tile") {
     return std::make_pair(line, readback_f32(stream, *holder));
   };
 
-  const auto [n32p_line, got_n32p] = run_part(expected_id);
+  // Explicit N32 pick so the partial-tile N32 leg runs the N32 arm
+  // even where the device default is already 64-wide (RDNA4).
+  setenv("MLX_OMARCHY_QMM_CMAT16_TILEN", "32", 1);
+  const uint32_t n32_id = static_cast<uint32_t>(
+      omarchy::ComputeKernel::QmmPrefillCoopmat16BF16M128K32);
+  const auto [n32p_line, got_n32p] = run_part(n32_id);
+  unsetenv("MLX_OMARCHY_QMM_CMAT16_TILEN");
   CHECK(n32p_line.find("gx=2 ") != std::string::npos);
   if (n64_fits) {
     setenv("MLX_OMARCHY_QMM_CMAT16_TILEN", "64", 1);
