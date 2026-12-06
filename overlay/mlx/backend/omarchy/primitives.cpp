@@ -26034,8 +26034,16 @@ void ScaledDotProductAttention::eval_gpu(
   // staging) per extra layer. The shared-buffer pointer is the key: a
   // recycled allocation gets a new shared_ptr, so stale entries cannot
   // alias. Shape, strides, offset and dtype pin the view.
+  // Only small decode masks are memoized: a retained entry pins the
+  // converted buffer, so a large prefill mask must never qualify.
+  constexpr size_t kAdditiveMaskMemoMaxElems = 131072;
   struct AdditiveMaskMemo {
-    std::shared_ptr<void> src;
+    // Weak so a dead source invalidates the entry instead of pinning it;
+    // a recycled allocation expires the weak_ptr before it can alias.
+    std::weak_ptr<void> src;
+    // The producing stream stays in the key: an additive output scheduled
+    // on one stream is unordered w.r.t. consumers on another.
+    int stream_index = -1;
     Shape shape;
     Strides strides;
     int64_t offset = 0;
@@ -26053,8 +26061,10 @@ void ScaledDotProductAttention::eval_gpu(
       return *bool_mask_additive;
     }
     const std::shared_ptr<void>& src_ptr = raw_mask.data_shared_ptr();
+    const std::shared_ptr<void> memo_src = additive_mask_memo.src.lock();
     if (src_ptr != nullptr && additive_mask_memo.out.has_value() &&
-        additive_mask_memo.src == src_ptr &&
+        memo_src != nullptr && memo_src == src_ptr &&
+        additive_mask_memo.stream_index == s.index &&
         additive_mask_memo.dtype == target_dtype &&
         additive_mask_memo.shape == raw_mask.shape() &&
         additive_mask_memo.strides == raw_mask.strides() &&
@@ -26138,8 +26148,10 @@ void ScaledDotProductAttention::eval_gpu(
       bool_mask_additive = compact_out;
     }
     bool_mask_additive_dtype = target_dtype;
-    if (src_ptr != nullptr) {
+    if (src_ptr != nullptr &&
+        raw_mask.size() <= kAdditiveMaskMemoMaxElems) {
       additive_mask_memo = {src_ptr,
+                            s.index,
                             raw_mask.shape(),
                             raw_mask.strides(),
                             raw_mask.offset(),
