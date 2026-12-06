@@ -1966,6 +1966,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_WORD"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SWIGLU_PAIR_EXTRACT"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GDN_EAGER_CONV_FUSE"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_EAGER_SIGMUL"));
 }
 
 constexpr uint32_t kExternalSlotBit = 0x80000000u;
@@ -10558,6 +10559,44 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             eps,
             std::move(replay),
             EagerFusionState::GroupedRmsNormFold::State::pending});
+      }
+    }
+  }
+  // Generic Sigmoid -> Multiply pair fold (MLX_OMARCHY_EAGER_SIGMUL=0
+  // disables; default ON). tail = Multiply(x, Sigmoid(g)) whose sigmoid
+  // operand has one consumer and no outside reference folds into one
+  // fused elementwise chain dispatch (r0 = sigmoid(g); out = x * r0),
+  // deleting the standalone Sigmoid dispatch. Runs last among the
+  // planning passes so the swiglu/out-gate/GDN/grouped-norm folds claim
+  // their members first; only unclaimed leftovers pair here.
+  {
+    const char* sigmul_env = omarchy::env_str("MLX_OMARCHY_EAGER_SIGMUL");
+    const bool sigmul_enabled =
+        (sigmul_env == nullptr || sigmul_env[0] == '\0' ||
+         std::strcmp(sigmul_env, "0") != 0);
+    if (sigmul_enabled) {
+      for (const auto& tail : tape) {
+        if (!is_op(&tail, typeid(Multiply)) || tail.inputs().size() != 2 ||
+            claimed.count(tail.id())) {
+          continue;
+        }
+        const array* left = lookup(tail.inputs()[0]);
+        const array* right = lookup(tail.inputs()[1]);
+        const array* sigmoid = is_op(left, typeid(Sigmoid)) ? left
+            : (is_op(right, typeid(Sigmoid)) ? right : nullptr);
+        if (sigmoid == nullptr || sigmoid->inputs().size() != 1 ||
+            uses[sigmoid->id()] != 1 || claimed.count(sigmoid->id()) ||
+            !rope_norm_fold_node_private(*sigmoid, 1) ||
+            sigmoid->dtype() != tail.dtype() ||
+            sigmoid->primitive().stream() != tail.primitive().stream()) {
+          continue;
+        }
+        state->roles.emplace(
+            sigmoid->id(), EagerRole{tail.id(), EagerStep::sigmoid});
+        state->roles.emplace(
+            tail.id(), EagerRole{tail.id(), EagerStep::output_mul});
+        claimed.put_if_absent(sigmoid->id(), 1);
+        claimed.put_if_absent(tail.id(), 1);
       }
     }
   }
