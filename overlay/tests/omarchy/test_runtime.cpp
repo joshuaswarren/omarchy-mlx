@@ -1414,6 +1414,7 @@ TEST_CASE(
   alloc.free(allocator::Buffer{buf});
   alloc.clear_cache();
   unsetenv("MLX_OMARCHY_TEST_OOM_REMAINING");
+  alloc.set_admission_ceiling(0);
 }
 
 TEST_CASE("the OOM fallback re-routes to host-visible sysmem and allocates") {
@@ -1436,6 +1437,7 @@ TEST_CASE("the OOM fallback re-routes to host-visible sysmem and allocates") {
   alloc.free(allocator::Buffer{fallback});
   alloc.clear_cache();
   unsetenv("MLX_OMARCHY_TEST_OOM_REMAINING");
+  alloc.set_admission_ceiling(0);
 }
 
 TEST_CASE(
@@ -1455,10 +1457,89 @@ TEST_CASE(
   auto* buf =
       static_cast<omarchy::VulkanBuffer*>(alloc.malloc(4u << 20).ptr());
   unsetenv("MLX_OMARCHY_TEST_OOM_REMAINING");
+  alloc.set_admission_ceiling(0);
   REQUIRE(buf != nullptr);
   CHECK(buf->memory != VK_NULL_HANDLE);
   CHECK(alloc.get_active_memory() == before_active + (4u << 20));
   alloc.free(allocator::Buffer{buf});
+  alloc.clear_cache();
+}
+
+TEST_CASE(
+    "a driver refusal teaches malloc the ceiling; later requests trim the cache first") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  auto& alloc = omarchy::allocator();
+  alloc.clear_cache();
+  alloc.set_admission_ceiling(0);
+  alloc.free(alloc.malloc(4u << 20));
+  const size_t cache_at_refusal = alloc.get_cache_memory();
+  REQUIRE(cache_at_refusal >= (4u << 20));
+
+  setenv("MLX_OMARCHY_TEST_OOM_REMAINING", "1", 1);
+  auto buf = alloc.malloc(8u << 20);
+  unsetenv("MLX_OMARCHY_TEST_OOM_REMAINING");
+  REQUIRE(buf.ptr() != nullptr);
+  // The refusal recorded what was held, cache included, before dropping
+  // it (on whichever route this device sends small activations down).
+  CHECK(std::max(alloc.get_admission_ceiling(false),
+                 alloc.get_admission_ceiling(true)) >= cache_at_refusal);
+
+  // Pin the ceiling just above the live bytes so the check below does not
+  // depend on when the drain thread releases other tests' quarantine.
+  alloc.free(buf);
+  REQUIRE(alloc.get_cache_memory() >= (8u << 20));
+  const size_t pinned = alloc.get_active_memory() + (4u << 20);
+  alloc.set_admission_ceiling(pinned, false);
+  alloc.set_admission_ceiling(pinned, true);
+  auto fresh = alloc.malloc(16u << 20);
+  REQUIRE(fresh.ptr() != nullptr);
+  // Over the learned ceiling: the cache went before the driver was asked.
+  CHECK(alloc.get_cache_memory() == 0);
+
+  // Forgotten: the heap-sized gc ceiling keeps the cache.
+  alloc.free(fresh);
+  alloc.set_admission_ceiling(0, false);
+  alloc.set_admission_ceiling(0, true);
+  if (alloc.get_gc_limit() > alloc.get_active_memory() + (1u << 30)) {
+    auto again = alloc.malloc(32u << 20);
+    CHECK(alloc.get_cache_memory() >= (16u << 20));
+    alloc.free(again);
+  }
+  alloc.clear_cache();
+}
+
+TEST_CASE("inference weights count toward the working-set ceiling") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  auto& alloc = omarchy::allocator();
+  alloc.clear_cache();
+  alloc.set_admission_ceiling(0);
+  alloc.free(alloc.malloc(4u << 20));
+  REQUIRE(alloc.get_cache_memory() >= (4u << 20));
+  const size_t old_gc = alloc.get_gc_limit();
+  // A ceiling the live bytes fit under with 8 MiB to spare: only the
+  // 16 MiB weight below can push the next request over it.
+  alloc.set_gc_limit(
+      alloc.get_active_memory() + alloc.get_cache_memory() + (8u << 20));
+  allocator::Buffer weight(nullptr);
+  try {
+    weight = alloc.malloc_weight(16u << 20);
+  } catch (const std::runtime_error&) {
+    alloc.set_gc_limit(old_gc);
+    alloc.clear_cache();
+    skip("no inference-weight placement on this device.");
+    return;
+  }
+  auto fresh = alloc.malloc(1u << 20);
+  CHECK(alloc.get_cache_memory() == 0);
+  alloc.set_gc_limit(old_gc);
+  alloc.free(fresh);
+  alloc.free(weight);
   alloc.clear_cache();
 }
 
@@ -1541,6 +1622,7 @@ TEST_CASE(
   setenv("MLX_OMARCHY_TEST_OOM_REMAINING", "1", 1);
   auto* buf = static_cast<omarchy::VulkanBuffer*>(alloc.malloc(4u << 20).ptr());
   unsetenv("MLX_OMARCHY_TEST_OOM_REMAINING");
+  alloc.set_admission_ceiling(0);
   REQUIRE(buf != nullptr);
   CHECK_FALSE(alloc.has_quarantined());
 
@@ -1912,6 +1994,7 @@ TEST_CASE("the OOM retry releases the newest quarantined generation") {
   alloc.clear_cache();
   setenv("MLX_OMARCHY_TEST_OOM_REMAINING", "1", 1);
   auto retry = alloc.malloc(kBytes + 16);
+  alloc.set_admission_ceiling(0);
   // The retry must release the final generation under the dispatcher's
   // own settle rule instead of leaving it parked for the idle tick.
   CHECK(!alloc.has_quarantined());
@@ -1976,6 +2059,7 @@ TEST_CASE("the OOM retry settles on progress, not global idleness") {
   setenv("MLX_OMARCHY_TEST_OOM_REMAINING", "1", 1);
   const auto t0 = std::chrono::steady_clock::now();
   auto retry = alloc.malloc(kBytes + 16);
+  alloc.set_admission_ceiling(0);
   const auto elapsed = std::chrono::steady_clock::now() - t0;
   stop.store(true);
   noise.join();

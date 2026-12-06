@@ -189,11 +189,11 @@ class VulkanAllocator : public allocator::Allocator {
     std::unique_lock lk(mutex_);
     return cache_limit_;
   }
-  // Working-set ceiling (Metal: `gc_limit_`). When `active + cache + size`
-  // would exceed it, malloc releases cached buffers before allocating.
-  // Defaults to `total_memory` (Honeykrisp reports a single
-  // unified host-visible heap on Apple-UMA, so there is no separate
-  // "max_recommended_working_set_size" like Metal exposes).
+  // Working-set ceiling (Metal: `gc_limit_`). When `weights + active +
+  // quarantine + cache + size` would exceed it, malloc releases cached
+  // buffers before allocating. Defaults to `total_memory` (Honeykrisp
+  // reports a single unified host-visible heap on Apple-UMA, so there is
+  // no separate "max_recommended_working_set_size" like Metal exposes).
   size_t get_gc_limit() const {
     std::unique_lock lk(mutex_);
     return gc_limit_;
@@ -202,6 +202,22 @@ class VulkanAllocator : public allocator::Allocator {
     std::unique_lock lk(mutex_);
     std::swap(gc_limit_, limit);
     return limit;
+  }
+  // The driver's own ceiling, learned from its first refusal: the bytes
+  // this allocator held (weights, active, quarantine, cache) when
+  // vkAllocateMemory last returned OOM on the given route. The kernel
+  // admits GEM objects per DRM file (aurora memacct: 50% of RAM by
+  // default) and counts Mesa's internal objects in the same total, so
+  // the heap-sized gc ceiling sits above what the process may hold.
+  // 0 = no refusal seen. Exposed for tests; set_admission_ceiling(0)
+  // forgets a learned value.
+  size_t get_admission_ceiling(bool device_local = false) const {
+    std::unique_lock lk(mutex_);
+    return admission_ceiling_[device_local];
+  }
+  void set_admission_ceiling(size_t ceiling, bool device_local = false) {
+    std::unique_lock lk(mutex_);
+    admission_ceiling_[device_local] = ceiling;
   }
   size_t set_cache_limit(size_t limit);
   void clear_cache();
@@ -311,6 +327,13 @@ class VulkanAllocator : public allocator::Allocator {
   mutable BufferCache<VulkanBuffer> device_local_cache_;
   size_t device_local_cache_limit_{0};
   size_t device_local_gc_limit_{0};
+  // Learned driver ceiling per route ([0] host route, [1] device-local
+  // route); see get_admission_ceiling.
+  size_t admission_ceiling_[2]{0, 0};
+  // Bytes this allocator holds on a route's heap: weights (on UMA and on
+  // the VRAM route of a discrete card), active, quarantined and cached.
+  // Caller holds mutex_.
+  size_t held_bytes(bool device_local, size_t request) const;
   // Live blocks by VkBuffer handle (encoder-level transfer stamping).
   std::unordered_map<VkBuffer, VulkanBuffer*> live_by_handle_;
   std::vector<VulkanBuffer*> noncoherent_;
