@@ -1,0 +1,82 @@
+== A-r1a
+provenance: mlx-omarchy 0.32.4.dev202612061835+5b4024916 mx=0.32.4.dev202612061835+5b4024916 verified=match harness=d2efe9dfe core.cpython-314-aarch64-linux-gnu.so=sha256:8f82f3d3900a206a libmlx.so=sha256:62d88a5f26a7fd37
+host: loadavg 2.82 3.92 4.29 4/746 2897867 nproc 10
+95.7 llama-server
+54.6 ane-run
+== A-r1b
+provenance: mlx-omarchy 0.32.4.dev202612061835+5b4024916 mx=0.32.4.dev202612061835+5b4024916 verified=match harness=d2efe9dfe core.cpython-314-aarch64-linux-gnu.so=sha256:8f82f3d3900a206a libmlx.so=sha256:62d88a5f26a7fd37
+host: loadavg 3.52 3.98 4.30 4/751 2913801 nproc 10
+95.7 llama-server
+54.6 ane-run
+== A-r2a
+provenance: mlx-omarchy 0.32.4.dev202612061835+5b4024916 mx=0.32.4.dev202612061835+5b4024916 verified=match harness=d2efe9dfe core.cpython-314-aarch64-linux-gnu.so=sha256:8f82f3d3900a206a libmlx.so=sha256:62d88a5f26a7fd37
+host: loadavg 3.81 4.03 4.31 3/736 2914716 nproc 10
+95.8 llama-server
+54.6 ane-run
+== A-r2b
+provenance: mlx-omarchy 0.32.4.dev202612061835+5b4024916 mx=0.32.4.dev202612061835+5b4024916 verified=match harness=d2efe9dfe core.cpython-314-aarch64-linux-gnu.so=sha256:8f82f3d3900a206a libmlx.so=sha256:62d88a5f26a7fd37
+host: loadavg 3.53 3.95 4.27 3/734 2931435 nproc 10
+95.8 llama-server
+54.6 ane-run
+== A-r3a
+provenance: mlx-omarchy 0.32.4.dev202612061835+5b4024916 mx=0.32.4.dev202612061835+5b4024916 verified=match harness=d2efe9dfe core.cpython-314-aarch64-linux-gnu.so=sha256:8f82f3d3900a206a libmlx.so=sha256:62d88a5f26a7fd37
+host: loadavg 3.52 3.93 4.26 3/734 2937049 nproc 10
+95.8 llama-server
+54.6 ane-run
+== A-r3b
+provenance: mlx-omarchy 0.32.4.dev202612061835+5b4024916 mx=0.32.4.dev202612061835+5b4024916 verified=match harness=d2efe9dfe core.cpython-314-aarch64-linux-gnu.so=sha256:8f82f3d3900a206a libmlx.so=sha256:62d88a5f26a7fd37
+host: loadavg 4.23 4.08 4.30 2/733 2953720 nproc 10
+95.8 llama-server
+54.6 ane-run
+== A-r4a
+provenance: mlx-omarchy 0.32.4.dev202612061835+5b4024916 mx=0.32.4.dev202612061835+5b4024916 verified=match harness=d2efe9dfe core.cpython-314-aarch64-linux-gnu.so=sha256:8f82f3d3900a206a libmlx.so=sha256:62d88a5f26a7fd37
+host: loadavg 4.13 4.06 4.29 3/732 2959690 nproc 10
+95.9 llama-server
+54.6 ane-run
+== A-r4b
+provenance: mlx-omarchy 0.32.4.dev202612061835+5b4024916 mx=0.32.4.dev202612061835+5b4024916 verified=match harness=d2efe9dfe core.cpython-314-aarch64-linux-gnu.so=sha256:8f82f3d3900a206a libmlx.so=sha256:62d88a5f26a7fd37
+host: loadavg 4.25 4.09 4.29 2/754 2977761 nproc 10
+95.9 llama-server
+== B-r1a
+provenance: mlx-omarchy 0.32.4.dev202612061907+d2efe9dfe mx=0.32.4.dev202612061907+d2efe9dfe verified=match harness=d2efe9dfe core.cpython-314-aarch64-linux-gnu.so=sha256:8f82f3d3900a206a libmlx.so=sha256:dd3491d2ab89fa59
+host: loadavg 2.85 3.89 4.28 5/757 2903093 nproc 10
+ 100 darkhorse
+95.7 llama-server
+54.6 ane-run
+== B-r1b
+provenance: mlx-omarchy 0.32.4.dev202612061907+d2efe9dfe mx=0.32.4.dev202612061907+d2efe9dfe verified=match harness=d2efe9dfe core.cpython-314-aarch64-linux-gnu.so=sha256:8f82f3d3900a206a libmlx.so=sha256:dd3491d2ab89fa59
+host: loadavg 3.33 3.96 4.29 3/743 2909071 nproc 10
+95.7 llama-server
+54.6 ane-run
+== B-r2a
+provenance: mlx-omarchy 0.32.4.dev202612061907+d2efe9dfe mx=0.32.4.dev202612061907+d2efe9dfe verified=match harness=d2efe9dfe core.cpython-314-aarch64-linux-gnu.so=sha256:8f82f3d3900a206a libmlx.so=sha256:dd3491d2ab89fa59
+host: loadavg 3.74 4.01 4.30 3/734 2920291 nproc 10
+95.8 llama-server
+54.6 ane-run
+== B-r2b
+provenance: mlx-omarchy 0.32.4.dev202612061907+d2efe9dfe mx=0.32.4.dev202612061907+d2efe9dfe verified=match harness=d2efe9dfe core.cpython-314-aarch64-linux-gnu.so=sha256:8f82f3d3900a206a libmlx.so=sha256:dd3491d2ab89fa59
+host: loadavg 3.63 3.98 4.29 3/733 2925863 nproc 10
+95.8 llama-server
+54.6 ane-run
+== B-r3a
+provenance: mlx-omarchy 0.32.4.dev202612061907+d2efe9dfe mx=0.32.4.dev202612061907+d2efe9dfe verified=match harness=d2efe9dfe core.cpython-314-aarch64-linux-gnu.so=sha256:8f82f3d3900a206a libmlx.so=sha256:dd3491d2ab89fa59
+host: loadavg 3.96 4.01 4.29 2/734 2942594 nproc 10
+95.8 llama-server
+54.6 ane-run
+== B-r3b
+provenance: mlx-omarchy 0.32.4.dev202612061907+d2efe9dfe mx=0.32.4.dev202612061907+d2efe9dfe verified=match harness=d2efe9dfe core.cpython-314-aarch64-linux-gnu.so=sha256:8f82f3d3900a206a libmlx.so=sha256:dd3491d2ab89fa59
+host: loadavg 4.11 4.05 4.29 1/733 2948103 nproc 10
+95.8 llama-server
+54.6 ane-run
+== B-r4a
+provenance: mlx-omarchy 0.32.4.dev202612061907+d2efe9dfe mx=0.32.4.dev202612061907+d2efe9dfe verified=match harness=d2efe9dfe core.cpython-314-aarch64-linux-gnu.so=sha256:8f82f3d3900a206a libmlx.so=sha256:dd3491d2ab89fa59
+host: loadavg 3.96 4.02 4.28 7/751 2966194 nproc 10
+ 100 as
+99.4 cc1plus
+99.4 cc1plus
+== B-r4b
+provenance: mlx-omarchy 0.32.4.dev202612061907+d2efe9dfe mx=0.32.4.dev202612061907+d2efe9dfe verified=match harness=d2efe9dfe core.cpython-314-aarch64-linux-gnu.so=sha256:8f82f3d3900a206a libmlx.so=sha256:dd3491d2ab89fa59
+host: loadavg 4.04 4.04 4.28 4/768 2972191 nproc 10
+98.8 cc1plus
+95.9 llama-server
+54.6 ane-run

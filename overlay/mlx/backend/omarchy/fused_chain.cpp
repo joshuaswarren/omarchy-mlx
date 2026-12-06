@@ -2036,11 +2036,21 @@ FoldPlanKey compute_fold_plan_key_impl(
           masked_kv_axis = 1;
         }
       }
+    } else if (
+        ti != nullptr && *ti == typeid(fast::InklingRelLogitsMask) &&
+        node.ndim() == 4) {
+      // Inkling relative-attention logits [B, H, q, keys]: the key axis
+      // grows by +1 per decode token like the KV slice above, and no
+      // planner pass reads this node, so the key would otherwise miss on
+      // every decode step past the longest earlier generation.
+      masked_kv_axis = 3;
     }
     h.mix(
         masked_kv_axis == 2
             ? 0x511ce001ull
-            : (masked_kv_axis == 1 ? 0x511ce002ull : 0x511ce000ull));
+            : (masked_kv_axis == 1
+                   ? 0x511ce002ull
+                   : (masked_kv_axis == 3 ? 0x511ce003ull : 0x511ce000ull)));
     for (int ax = 0; ax < node.ndim(); ++ax) {
       if (ax == masked_kv_axis) {
         h.mix(node.shape(ax) > 0 ? 1ull : 0ull);
