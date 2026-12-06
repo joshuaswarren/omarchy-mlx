@@ -1,0 +1,139 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Zero-barrier 128-thread (4x subgroup-32, 4 rows per workgroup) fused
+// residual Add + float16 RMSNorm. Replaces the composed pair
+// BinaryVecF16(Add) + FastRmsNormF16Sg/FastRmsNormF16 for the planned
+// add->norm chain: one dispatch instead of two, and the residual row is
+// read once instead of written by the add then re-read by the norm.
+//
+// Bit-identity: the residual sum is float16_t(float(a) + float(b)),
+// the same correctly-rounded result binary_vec.comp's f16 STORE_VEC
+// produces; the norm pass re-reads the just-written out_sum (each lane
+// touches only elements it wrote itself, so the value is exactly what
+// the standalone norm kernel would read from the composed add's
+// output) and applies the FastRmsNormF16Sg mapping — the scalar
+// kernel's 256 virtual threads map onto 32 physical lanes (8 virtual
+// lanes each, vt = lane + 32*k), the shared-memory tree reduces in
+// registers (strides 128/64/32 lane-local, subgroupShuffleXor covers
+// strides 16..1), and the output write is value * norm * weight in f32
+// rounded once to f16 — identical to the unflagged scalar/trio path.
+//
+// Binding layout (the apple arm's 5-slot order):
+//   0: InA (f16[], element offset params.lhs_offset)
+//   1: Weight (f16[], element offset params.rhs_offset; lhs_size == 1
+//      reads a single scalar)
+//   2: InB (f16[], element offset params.aux_offset)
+//   3: OutSum (f16[], element offset params.matrix_m)
+//   4: OutNorm (f16[], element offset params.output_offset)
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InA {
+  float16_t values[];
+} in_a;
+layout(set = 0, binding = 1, std430) readonly buffer Weight {
+  float16_t values[];
+} weight_data;
+layout(set = 0, binding = 2, std430) readonly buffer InB {
+  float16_t values[];
+} in_b;
+layout(set = 0, binding = 3, std430) buffer OutSum {
+  float16_t values[];
+} out_sum;
+layout(set = 0, binding = 4, std430) writeonly buffer OutNorm {
+  float16_t values[];
+} out_norm;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+} params;
+
+void main() {
+  const uint lane = gl_SubgroupInvocationID;
+  const uint sg = gl_SubgroupID;
+  const uint row_length = params.reduce_size;
+  const float eps = params.alpha;
+
+  for (uint row = gl_WorkGroupID.x * 4u + sg; row < params.output_size;
+       row += gl_NumWorkGroups.x * 4u) {
+    const uint a_base = params.lhs_offset + row * row_length;
+    const uint b_base = params.aux_offset + row * row_length;
+    const uint sum_base = params.matrix_m + row * row_length;
+    const uint norm_base = params.output_offset + row * row_length;
+
+    // Residual add: the elementwise kernel's f32 add rounded once to
+    // f16; the rounded value is what the standalone norm would read.
+    // Per virtual lane vt = lane + 32*k the scalar norm's strided
+    // accumulation, block_values[vt] = sum_j resid[vt + 256*j]^2.
+    float acc[8];
+    for (uint k = 0u; k < 8u; ++k) {
+      float s = 0.0;
+      for (uint index = lane + 32u * k; index < row_length;
+           index += 256u) {
+        float16_t r = float16_t(
+            float(in_a.values[a_base + index]) +
+            float(in_b.values[b_base + index]));
+        out_sum.values[sum_base + index] = r;
+        float rv = float(r);
+        s += rv * rv;
+      }
+      acc[k] = s;
+    }
+
+    // Shared-memory tree of the 256-thread kernel, kept lane-local:
+    //   stride 128: block[t] += block[t+128]  -> acc[k] += acc[k+4]
+    //   stride  64: block[t] += block[t+64]   -> acc[k] += acc[k+2]
+    //   stride  32: block[t] += block[t+32]   -> acc[0] += acc[1]
+    acc[0] += acc[4];
+    acc[1] += acc[5];
+    acc[2] += acc[6];
+    acc[3] += acc[7];
+    acc[0] += acc[2];
+    acc[1] += acc[3];
+    float s = acc[0] + acc[1];
+    // Strides 16..1 across the 32 lanes; every lane ends with the total.
+    s += subgroupShuffleXor(s, 16u);
+    s += subgroupShuffleXor(s, 8u);
+    s += subgroupShuffleXor(s, 4u);
+    s += subgroupShuffleXor(s, 2u);
+    s += subgroupShuffleXor(s, 1u);
+
+    const float norm = inversesqrt(s / float(row_length) + eps);
+
+    for (uint k = 0u; k < 8u; ++k) {
+      for (uint index = lane + 32u * k; index < row_length;
+           index += 256u) {
+        float value = float(out_sum.values[sum_base + index]);
+        float weight =
+            (params.lhs_size == 1u)
+                ? float(weight_data.values[params.rhs_offset])
+                : float(weight_data.values[params.rhs_offset + index]);
+        float result = value * norm * weight;
+        out_norm.values[norm_base + index] = float16_t(result);
+      }
+    }
+  }
+}

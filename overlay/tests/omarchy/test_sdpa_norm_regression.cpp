@@ -1046,3 +1046,130 @@ TEST_CASE("FastAddRmsNormF32Sg is bit-identical to composed Add+RMSNorm across w
         static_cast<int64_t>(omarchy::ComputeKernel::FastAddRmsNormF32Sg));
   }
 }
+
+TEST_CASE("FastAddRmsNormF16Sg is bit-identical to the composed f16 Add+RMSNorm pair") {
+  if (!compute_available()) {
+    return;
+  }
+  auto s = gpu_stream();
+  const auto& caps =
+      omarchy::get_command_encoder(s).device().capabilities();
+  constexpr VkSubgroupFeatureFlags kSgOps =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+  const bool sg_ready =
+      caps.storage_buffer_16bit_access && caps.shader_float16 &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (caps.subgroup_operations & kSgOps) == kSgOps;
+  // The off arm keeps the pair planned but refuses the fused dispatch
+  // (MLX_OMARCHY_ADD_NORM_F16_SG=0), so the composed BinaryVecF16 Add +
+  // f16 norm runs — the reference the fused kernel must match 0-ULP on
+  // BOTH outputs. 997 rows exercises the 4-row workgroup tail; 12288
+  // pins the width gate (the fused kernel must stay out above 8192).
+  const int widths[] = {64, 96, 128, 192, 320, 384, 512, 896, 2048, 4096,
+                        8192, 12288};
+  const int rows_list[] = {128, 997};
+  for (int rows : rows_list) {
+    for (int width : widths) {
+      std::vector<float> a_host(static_cast<size_t>(rows) * width);
+      std::vector<float> b_host(static_cast<size_t>(rows) * width);
+      std::vector<float> w_host(width);
+      for (size_t i = 0; i < a_host.size(); ++i) {
+        a_host[i] = std::sin(static_cast<float>(i) * 0.017f) * 1.5f;
+        b_host[i] = std::cos(static_cast<float>(i) * 0.013f) * 0.75f;
+      }
+      for (int i = 0; i < width; ++i) {
+        w_host[i] = 0.75f + 0.25f * std::cos(static_cast<float>(i) * 0.031f);
+      }
+      auto a = astype(array(a_host.data(), {rows, width}, float32), float16, s);
+      auto b = astype(array(b_host.data(), {rows, width}, float32), float16, s);
+      auto w = astype(array(w_host.data(), {width}, float32), float16, s);
+      eval({a, b, w});
+
+      std::vector<float> ref_sum, got_sum, ref_norm, got_norm, ref_sc,
+          got_sc;
+      {
+        ScopedEnvAddNorm env("MLX_OMARCHY_ADD_NORM_F16_SG", "0");
+        auto sm = add(a, b, s);
+        auto nm = fast::rms_norm(sm, w, 1e-6f, s);
+        eval({sm, nm});
+        ref_sum = flat(sm, s);
+        ref_norm = flat(nm, s);
+        auto sm2 = add(a, b, s);
+        auto nm2 = fast::rms_norm(sm2, std::nullopt, 1e-6f, s);
+        eval({sm2, nm2});
+        ref_sc = flat(nm2, s);
+      }
+      int64_t last_kernel = -1;
+      {
+        ScopedEnvAddNorm env("MLX_OMARCHY_ADD_NORM_F16_SG", "1");
+        auto sm = add(a, b, s);
+        auto nm = fast::rms_norm(sm, w, 1e-6f, s);
+        eval({sm, nm});
+        // Read the dispatched-kernel counter before flat(): the f16 ->
+        // f32 host readback appends a cast and overwrites the counter.
+        last_kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+        got_sum = flat(sm, s);
+        got_norm = flat(nm, s);
+        auto sm2 = add(a, b, s);
+        auto nm2 = fast::rms_norm(sm2, std::nullopt, 1e-6f, s);
+        eval({sm2, nm2});
+        got_sc = flat(nm2, s);
+      }
+      auto expect_exact = [&](const std::vector<float>& got,
+                              const std::vector<float>& ref,
+                              const char* what) {
+        REQUIRE_EQ(got.size(), ref.size());
+        for (size_t i = 0; i < got.size(); ++i) {
+          if (got[i] != ref[i]) {
+            FAIL_CHECK(what << " width=" << width << " rows=" << rows
+                            << " idx=" << i << " got=" << got[i]
+                            << " ref=" << ref[i]);
+            break;
+          }
+        }
+      };
+      // Residual sum must be 0-ULP bit-identical to composed
+      // BinaryVecF16(Add); the normed output 0-ULP to the f16 norm.
+      expect_exact(got_sum, ref_sum, "FastAddRmsNormF16Sg residual sum");
+      expect_exact(got_norm, ref_norm, "FastAddRmsNormF16Sg vector weight");
+      expect_exact(got_sc, ref_sc, "FastAddRmsNormF16Sg scalar weight");
+      if (sg_ready) {
+        // width <= 8192 must dispatch the fused kernel; above it the
+        // composed pair stays (the pin reads the norm dispatch, which
+        // is a different kernel id in both cases).
+        if (width <= 8192) {
+          CHECK_EQ(
+              last_kernel,
+              static_cast<int64_t>(
+                  omarchy::ComputeKernel::FastAddRmsNormF16Sg));
+        } else {
+          CHECK_NE(
+              last_kernel,
+              static_cast<int64_t>(
+                  omarchy::ComputeKernel::FastAddRmsNormF16Sg));
+        }
+      }
+    }
+  }
+  // Widths 257..8192 past ~128K rows keep the composed pair (the
+  // second-axis cap); 4x8192 still fuses.
+  if (sg_ready) {
+    const int rows = 131073;
+    const int width = 512;
+    std::vector<float> a_host(static_cast<size_t>(rows) * width, 0.25f);
+    std::vector<float> b_host(static_cast<size_t>(rows) * width, 0.125f);
+    std::vector<float> w_host(width, 1.0f);
+    auto a = astype(array(a_host.data(), {rows, width}, float32), float16, s);
+    auto b = astype(array(b_host.data(), {rows, width}, float32), float16, s);
+    auto w = astype(array(w_host.data(), {width}, float32), float16, s);
+    eval({a, b, w});
+    ScopedEnvAddNorm env("MLX_OMARCHY_ADD_NORM_F16_SG", "1");
+    auto sm = add(a, b, s);
+    auto nm = fast::rms_norm(sm, w, 1e-6f, s);
+    eval({sm, nm});
+    CHECK_NE(
+        omarchy::trace::counters().last_dispatched_kernel.load(),
+        static_cast<int64_t>(omarchy::ComputeKernel::FastAddRmsNormF16Sg));
+  }
+}

@@ -7915,12 +7915,14 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     }
   }
 
-  // Fused residual Add -> RMSNorm pairs (M2D-2): a bf16 or f32
-  // same-shape BinaryVec(Add) whose reader is an unclaimed
-  // fast::RMSNorm on the same stream folds into ONE fused dispatch at
-  // the add's tape position. The add's rounded residual stays
+  // Fused residual Add -> RMSNorm pairs (M2D-2): a bf16, f32, or f16
+  // same-shape elementwise Add whose reader is an unclaimed
+  // fast::RMSNorm on the same stream folds into ONE fused add+norm
+  // dispatch at the add's tape position (bf16: the apple/vec4 kernels;
+  // f32: FastAddRmsNormF32Sg; f16: FastAddRmsNormF16Sg). The add's
+  // rounded residual stays
   // multi-reader safe: the fused kernel writes the residual buffer the
-  // composed add would have written. The apple device gate lives at
+  // composed add would have written. The per-dtype device gate lives at
   // fire time (TU-local to primitives.cpp); a refused device un-plans
   // on the first fire and every node keeps today's route.
   // MLX_OMARCHY_ADD_NORM_FUSE=0 plans nothing (the off arm for the
@@ -7930,7 +7932,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     std::unordered_map<std::uintptr_t, const array*> norm_by_in;
     for (const auto& node : tape) {
       if (!is_op(&node, typeid(fast::RMSNorm)) ||
-          (node.dtype() != bfloat16 && node.dtype() != float32) ||
+          (node.dtype() != bfloat16 && node.dtype() != float16 &&
+           node.dtype() != float32) ||
           node.inputs().size() != 2 || claimed.count(node.id())) {
         continue;
       }
