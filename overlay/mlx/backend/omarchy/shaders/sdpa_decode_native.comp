@@ -54,6 +54,16 @@ layout(set = 0, binding = 2, std430) readonly buffer Value {
 layout(set = 0, binding = 3, std430) writeonly buffer Output {
   uint16_t values[];
 } output_data;
+#if defined(SDPA_OUTGATE) && (defined(SDPA_MASK) || defined(SDPA_ROWS))
+#error "SDPA_OUTGATE needs binding 4; SDPA_MASK/SDPA_ROWS arms take no gate"
+#endif
+#ifdef SDPA_OUTGATE
+// The claimed Multiply tail's gate operand (bf16); the kernel writes
+// x*sigmoid(gate) into tail's buffer in place of the ungated output.
+layout(set = 0, binding = 4, std430) readonly buffer Gate {
+  uint16_t values[];
+} gate_data;
+#endif
 #else
 layout(set = 0, binding = 0, std430) readonly buffer Query {
   float16_t values[];
@@ -150,6 +160,21 @@ uint16_t bf16_store(float value) {
   return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
 #define LD16(x) bf16_load(x)
+#ifdef SDPA_OUTGATE
+// Same epilogue arithmetic as sdpa_decode_online.comp's SDPA_OUTGATE
+// arm: flags bit 3 selects the fast::InklingGatedMul contract (f32
+// sigmoid, one product round); clear is the Multiply(x, Sigmoid) tail
+// (sigmoid rounds to bf16 first, matching the eager pair).
+uint16_t apply_outgate(float val, uint gate_idx) {
+  uint16_t raw_out = bf16_store(val);
+  float g = bf16_load(gate_data.values[gate_idx]);
+  if ((params.flags & 8u) != 0u) {
+    return bf16_store(bf16_load(raw_out) * (1.0 / (1.0 + exp(-g))));
+  }
+  uint16_t raw_sig = bf16_store(1.0 / (1.0 + exp(-g)));
+  return bf16_store(bf16_load(raw_out) * bf16_load(raw_sig));
+}
+#endif
 #else
 #define LD16(x) float(x)
 #endif
@@ -350,8 +375,18 @@ void main() {
     output_data.values[o_batch + head * params.out_strides[1] +
         row * params.out_strides[2] + d] = bf16_store(1.0 * accumulator);
 #else
+#ifdef SDPA_OUTGATE
+    // out_strides[1] is the gate's element offset and out_strides[2]
+    // its per-head stride; d is the (head-major) dim index, matching
+    // the (1,H,1,D)/(1,1,H*D) tail layouts resolve_sdpa_outgate admits.
+    output_data.values[o_batch + head * SDPA_DIM + d] =
+        apply_outgate(
+            1.0 * accumulator,
+            params.out_strides[1] + head * params.out_strides[2] + d);
+#else
     output_data.values[o_batch + head * SDPA_DIM + d] =
         bf16_store(1.0 * accumulator);
+#endif
 #endif
   }
   return;

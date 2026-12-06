@@ -27368,6 +27368,26 @@ void ScaledDotProductAttention::eval_gpu(
           ? omarchy::ComputeKernel::SdpaDecodeNativeF16Hd128
           : omarchy::ComputeKernel::SdpaDecodeNativeF16;
     };
+    auto one_pass_outgate_kernel = [&]() {
+      switch (head_dim) {
+        case 32:
+          return omarchy::ComputeKernel::SdpaDecodeNativeOutgateBF16Hd32;
+        case 96:
+          return omarchy::ComputeKernel::SdpaDecodeNativeOutgateBF16Hd96;
+        case 128:
+          return omarchy::ComputeKernel::SdpaDecodeNativeOutgateBF16Hd128;
+        case 160:
+          return omarchy::ComputeKernel::SdpaDecodeNativeOutgateBF16Hd160;
+        case 192:
+          return omarchy::ComputeKernel::SdpaDecodeNativeOutgateBF16Hd192;
+        case 224:
+          return omarchy::ComputeKernel::SdpaDecodeNativeOutgateBF16Hd224;
+        case 256:
+          return omarchy::ComputeKernel::SdpaDecodeNativeOutgateBF16Hd256;
+        default:
+          return omarchy::ComputeKernel::SdpaDecodeNativeOutgateBF16;
+      }
+    };
     out.set_data(allocate_omarchy(out.nbytes()));
     omarchy::ComputeParams params;
     params.count = checked_u32(out.size(), tag, out);
@@ -27523,6 +27543,43 @@ void ScaledDotProductAttention::eval_gpu(
       encoder.dispatch_compute(
           omarchy::ComputeKernel::SdpaDecodeMaskedBF16Hd128,
           masked_bindings, params, params.matrix_m, 1u, static_cast<uint32_t>(batch));
+      return;
+    }
+    // SdpaOutgate epilogue on the one-pass bf16 arm: the fused_chain
+    // fold claims tail = Multiply(Reshape(Transpose(SDPA)), Sigmoid
+    // (gate)) (or its InklingGatedMul twin) whenever the pattern
+    // matches; where the online-rope/split consumers are excluded or
+    // decline (G13G, omarchy-mlx#1365; k_len past a device's cap), this
+    // arm still writes x*sigmoid(gate) into tail's buffer and the
+    // CopyGeneral + Sigmoid + Multiply tail dispatches never run.
+    std::optional<ResolvedSdpaOutgate> og;
+    if (decode_bf16 && encoder.device().compute().binding_limit() >= 5u) {
+      og = resolve_sdpa_outgate();
+    }
+    if (og.has_value()) {
+      array& tail_out = *og->tail;
+      tail_out.set_data(allocate_omarchy(tail_out.nbytes()));
+      encoder.add_temporary(tail_out);
+      encoder.add_temporary(*og->gate);
+      params.output_offset =
+          checked_item_offset(tail_out, tail_out.size(), tag, out);
+      params.out_strides[1] = og->gate_offset;
+      params.out_strides[2] = og->gate_head_stride;
+      params.flags |= og->gatedmul_tail ? 8u : 0u;
+      std::array<omarchy::ComputeBinding, 5> og_bindings{
+          bindings[0],
+          bindings[1],
+          bindings[2],
+          binding(tail_out),
+          binding(*og->gate)};
+      encoder.dispatch_compute(
+          one_pass_outgate_kernel(),
+          og_bindings,
+          params,
+          params.matrix_m,
+          1u,
+          static_cast<uint32_t>(batch));
+      omarchy::commit_sdpa_outgate(out);
       return;
     }
     encoder.dispatch_compute(
