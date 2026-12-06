@@ -14094,11 +14094,27 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       const bool coopmat16_shape = omarchy::cooperative_matrix_advertises(
           rcaps.cooperative_matrix_shapes,
           omarchy::qmm_prefill_coopmat16_bf16_shape());
+      // The fp16-operand CMAT16 twin drives devices whose coopmat list
+      // carries only 16-wide fp16 entries (RADV RDNA3: fp16 operands,
+      // fp32 C/R; no bf16 rows, no fp32 8x8x8). Same geometry and
+      // subgroup rules as the bf16 route; only the advertised shape
+      // differs.
+      const bool coopmat16_shape_f16x = omarchy::cooperative_matrix_advertises(
+          rcaps.cooperative_matrix_shapes,
+          omarchy::qmm_prefill_coopmat_shape_f16x16());
       const bool coopmat16_reachable =
           wave64_capable && coopmat16_shape &&
           (params.shape[0] > 1u || rows_per == 0u ||
            (rows_per % 16u) == 0u) &&
           // w_s 16x32 bf16 dequant tile + one 16x16 f32 drain block.
+          (16u * 32u * 2u + 16u * 16u * 4u) <=
+              rcaps.max_compute_shared_memory_size &&
+          (params.lhs_offset & 7u) == 0u &&
+          (params.output_offset & 1u) == 0u;
+      const bool coopmat16_f16x_reachable =
+          wave64_capable && coopmat16_shape_f16x &&
+          (params.shape[0] > 1u || rows_per == 0u ||
+           (rows_per % 16u) == 0u) &&
           (16u * 32u * 2u + 16u * 16u * 4u) <=
               rcaps.max_compute_shared_memory_size &&
           (params.lhs_offset & 7u) == 0u &&
@@ -14134,72 +14150,66 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             });
         return;
       }
+      // fp16-operand CMAT16 arm: same tile kernels the NVIDIA route uses
+      // (bf16 x staged as fp16, fp32 accumulator), enabled where the
+      // device advertises the fp16-operand 16x16x16 shape instead of the
+      // bf16 one (RADV RDNA3). Kill-switch: MLX_OMARCHY_NO_COOPMAT16.
+      if (coopmat16_f16x_reachable) {
+        if ((params.lhs_offset | params.output_offset) & 1u) {
+          omarchy::unsupported(tag + " coopmat16 operand alignment", out);
+        }
+        const auto& c16_hw = encoder.device().hardware_capabilities();
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            coopmat_caps,
+            coopmat16_f16x_reachable,
+            "QmmPrefillCoopmat16BF16",
+            "cooperative_matrix_fp16_16x16x16+subgroup_size==32||pin32_wg>=64",
+            omarchy::cooperative_matrix_advertises(
+                c16_hw.cooperative_matrix_shapes,
+                omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
+                (c16_hw.subgroup_size == 32u ||
+                 c16_hw.subgroup_size_32_admitted_max_wg >= 64u));
+        uint32_t c16_rows = omarchy::qmm_cmat16_rows_default();
+        uint32_t c16_step_k = omarchy::qmm_cmat16_stepk_default();
+        const uint32_t c16_lanes = omarchy::qmm_cmat16_lanes(c16_rows);
+        if (c16_lanes > coopmat_caps.max_compute_work_group_invocations ||
+            c16_lanes > coopmat_caps.max_compute_work_group_size[0] ||
+            omarchy::qmm_cmat16_shared_bytes(c16_rows, c16_step_k) >
+                coopmat_caps.max_compute_shared_memory_size) {
+          c16_rows = 32u;
+          c16_step_k = 16u;
+        }
+        const omarchy::ComputeKernel c16_kernel =
+            omarchy::qmm_cmat16_kernel(c16_rows, c16_step_k);
+        dispatch_qmm_out_rows(
+            encoder,
+            out,
+            bindings,
+            params,
+            [&, c16_kernel, c16_rows](
+                std::span<const omarchy::ComputeBinding> cb,
+                const omarchy::ComputeParams& cp) {
+              encoder.dispatch_compute(
+                  c16_kernel,
+                  cb,
+                  cp,
+                  std::min((cp.matrix_n + 31u) / 32u,
+                           omarchy::kMaxComputeGroupCountX),
+                  std::min((cp.matrix_m + c16_rows - 1u) / c16_rows,
+                           omarchy::kMaxComputeGroupCountX),
+                  1u);
+            });
+        return;
+      }
     }
 #endif
-    // 16x16x16 fp16-operand coopmat prefill (shaders/qmm_coopmat.comp
-    // -DCMAT16): the staged-x build on devices whose coopmat list lacks
-    // the fp32 8x8x8 shape (NVIDIA advertises only 16-wide f16/bf16
-    // entries). bf16 x stages straight into shared as fp16 and the
-    // dequantized B stores fp16; the accumulator stays fp32. The x_s
-    // staging zero-fills rows past matrix_m, so unlike the Intel direct
-    // route above the tile height needs no m alignment. Selected ahead
-    // of the scalar-FMA route below (qmm_fma_reachable excludes it); the
-    // tile path stays for the formats it does not cover.
-    if (rb_enabled && out.dtype() == bfloat16 && coopmat16_reachable) {
-      if ((params.lhs_offset | params.output_offset) & 1u) {
-        omarchy::unsupported(tag + " coopmat16 operand alignment", out);
-      }
-      const auto& c16_hw = encoder.device().hardware_capabilities();
-      omarchy::capsim::require_backed(
-          encoder.device(),
-          coopmat_caps,
-          coopmat16_reachable,
-          "QmmPrefillCoopmat16BF16",
-          "cooperative_matrix_fp16_16x16x16+subgroup_size==32||pin32_wg>=64",
-          omarchy::cooperative_matrix_advertises(
-              c16_hw.cooperative_matrix_shapes,
-              omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
-              (c16_hw.subgroup_size == 32u ||
-               c16_hw.subgroup_size_32_admitted_max_wg >= 64u));
-      // DEC-20 staging variants (the route default is the measured
-      // winner, the 128-row SG8 STEP_K=32 tile; same per-output
-      // ascending-k f32 chain, same fp16 staged values as the shipped
-      // 32-row K16 kernel, so bit-identical by construction). A device
-      // that cannot back it (256-lane workgroup, or a staging tile
-      // over the shared-memory cap) keeps the shipped kernel instead
-      // of failing pipeline creation.
-      uint32_t c16_rows = omarchy::qmm_cmat16_rows_default();
-      uint32_t c16_step_k = omarchy::qmm_cmat16_stepk_default();
-      const uint32_t c16_lanes = omarchy::qmm_cmat16_lanes(c16_rows);
-      if (c16_lanes > coopmat_caps.max_compute_work_group_invocations ||
-          c16_lanes > coopmat_caps.max_compute_work_group_size[0] ||
-          omarchy::qmm_cmat16_shared_bytes(c16_rows, c16_step_k) >
-              coopmat_caps.max_compute_shared_memory_size) {
-        c16_rows = 32u;
-        c16_step_k = 16u;
-      }
-      const omarchy::ComputeKernel c16_kernel =
-          omarchy::qmm_cmat16_kernel(c16_rows, c16_step_k);
-      dispatch_qmm_out_rows(
-          encoder,
-          out,
-          bindings,
-          params,
-          [&, c16_kernel, c16_rows](
-              std::span<const omarchy::ComputeBinding> cb,
-              const omarchy::ComputeParams& cp) {
-            encoder.dispatch_compute(
-                c16_kernel,
-                cb,
-                cp,
-                std::min((cp.matrix_n + 31u) / 32u,
-                         omarchy::kMaxComputeGroupCountX),
-                std::min((cp.matrix_m + c16_rows - 1u) / c16_rows,
-                         omarchy::kMaxComputeGroupCountX),
-                1u);
-          });
-      return;
-    }
+    // NOTE: the fp16-operand CMAT16 arm moved inside the coopmat16 block
+    // above (it now serves the fp16-advertised RADV RDNA3 parts through
+    // coopmat16_f16x_reachable; the bf16-advertised parts keep the
+    // BF16x16 arm). The dispatch below this comment is the Xe/Intel and
+    // scalar-FMA fallback chain, unchanged.
+
 #ifdef MLX_OMARCHY_BF16_DIRECT
     if (rb_enabled && out.dtype() == bfloat16 && qmm_xe16_reachable) {
       const auto& xe16_hw = encoder.device().hardware_capabilities();
