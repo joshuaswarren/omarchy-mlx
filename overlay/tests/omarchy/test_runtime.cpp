@@ -959,7 +959,9 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // 60000 (receipts/2026-11-24-m4-g16g-batch-work); G17C keeps the
   // 100000 placeholder pending M5 calibration; G18G is uncapped
   // (headless, receipts/2026-11-23-g621-batch-budget-submits) — naming
-  // its ceiling here also repairs the stale bound the row introduced.
+  // its ceiling here also repairs the stale bound the row introduced;
+  // B60 sits at 120000 (headless 24 GB xe card, +48% Inkling decode at
+  // identical ids, receipts/2026-12-06-b60-batch-work).
   for (const auto& row : omarchy::kBatchWorkCalibration) {
     if (row.budget > 0) {
       CHECK(row.budget <= ((row.board == "G13C" || row.board == "G13D") ? 80000
@@ -967,6 +969,7 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
                            : row.board == "G16G" ? 60000
                            : row.board == "G17C" ? 100000
                            : row.board == "G18G" ? UINT64_MAX
+                           : row.board == "B60" ? 120000
                                                  : 40000));
     }
     if (row.prefill_budget > 0) {
