@@ -273,8 +273,14 @@
 #include "argsort_merge_c64.h"
 #include "argsort_merge_i32.h"
 #include "argsort_merge_u32.h"
+#include "argsort_radix_bf16.h"
+#include "argsort_radix_f16.h"
+#include "argsort_radix_f32.h"
 #include "argsort_radix_i32.h"
 #include "argsort_radix_u32.h"
+#include "argsort_radix_wide_bf16.h"
+#include "argsort_radix_wide_f16.h"
+#include "argsort_radix_wide_f32.h"
 #include "logical_or_bool.h"
 #include "compare_bool.h"
 #include "scan_bf16.h"
@@ -1663,6 +1669,18 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {argsort_radix_i32, argsort_radix_i32_size};
     case ComputeKernel::ArgSortRadixU32:
       return {argsort_radix_u32, argsort_radix_u32_size};
+    case ComputeKernel::ArgSortRadixF32:
+      return {argsort_radix_f32, argsort_radix_f32_size};
+    case ComputeKernel::ArgSortRadixF16:
+      return {argsort_radix_f16, argsort_radix_f16_size};
+    case ComputeKernel::ArgSortRadixBF16:
+      return {argsort_radix_bf16, argsort_radix_bf16_size};
+    case ComputeKernel::ArgSortRadixWideF32:
+      return {argsort_radix_wide_f32, argsort_radix_wide_f32_size};
+    case ComputeKernel::ArgSortRadixWideF16:
+      return {argsort_radix_wide_f16, argsort_radix_wide_f16_size};
+    case ComputeKernel::ArgSortRadixWideBF16:
+      return {argsort_radix_wide_bf16, argsort_radix_wide_bf16_size};
     case ComputeKernel::RandomBitsU32:
       return {random_bits_u32, random_bits_u32_size};
     case ComputeKernel::QmmF32:
@@ -4425,6 +4443,12 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmSubBF16:
     case ComputeKernel::ArgSortRadixU32:
     case ComputeKernel::ArgSortRadixI32:
+    case ComputeKernel::ArgSortRadixF32:
+    case ComputeKernel::ArgSortRadixF16:
+    case ComputeKernel::ArgSortRadixBF16:
+    case ComputeKernel::ArgSortRadixWideF32:
+    case ComputeKernel::ArgSortRadixWideF16:
+    case ComputeKernel::ArgSortRadixWideBF16:
     case ComputeKernel::GatherQmmNbSubF32:
     case ComputeKernel::GatherQmmNbSubF16:
     case ComputeKernel::GatherQmmNbSubBF16:
