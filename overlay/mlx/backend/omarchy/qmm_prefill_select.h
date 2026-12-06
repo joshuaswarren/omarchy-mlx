@@ -569,17 +569,22 @@ inline uint32_t qmm_cmat16_stepk_requested() {
   return qmm_cmat16_stepk_default();
 }
 
-inline constexpr uint32_t qmm_cmat16_tilen_default() {
-  return 32u;
+// Column-tile default for the fp16-x CMAT16 arm. RDNA4 RADV
+// (GFX1200/1201 — Navi 44/48) measured the 64-wide strip at 1.187x
+// pp2048 on RX 9070 (receipt 2026-12-06-w92-cmat16-tilen64-abba), so
+// it defaults on there; RDNA3 and the NVIDIA-class parts keep the
+// tuned 32 until they are measured.
+inline uint32_t qmm_cmat16_tilen_default(const std::string& device_name) {
+  return device_name.find("GFX120") != std::string::npos ? 64u : 32u;
 }
 
 // Per-device TILE_N override for the fp16-x CMAT16 arm:
 // MLX_OMARCHY_QMM_CMAT16_TILEN=32|64 forces the column tile the
-// N64-vs-N32 experiment needs; anything else keeps the default. The
-// wider column strip amortizes each staged x pass and halves the
-// n-group dispatch count; the k chain is unchanged, so output is
-// bit-identical.
-inline uint32_t qmm_cmat16_tilen_requested() {
+// N64-vs-N32 experiment needs; anything else keeps the device's
+// default. The wider column strip amortizes each staged x pass and
+// halves the n-group dispatch count; the k chain is unchanged, so
+// output is bit-identical.
+inline uint32_t qmm_cmat16_tilen_requested(const std::string& device_name) {
   const char* env = omarchy::env_str("MLX_OMARCHY_QMM_CMAT16_TILEN");
   if (env != nullptr && env[0] != '\0') {
     const std::string v(env);
@@ -590,7 +595,7 @@ inline uint32_t qmm_cmat16_tilen_requested() {
       return 32u;
     }
   }
-  return qmm_cmat16_tilen_default();
+  return qmm_cmat16_tilen_default(device_name);
 }
 
 // Workgroup lanes the CMAT16 row tile needs (SG4 = 128, SG8 = 256).
