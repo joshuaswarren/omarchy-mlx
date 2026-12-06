@@ -549,6 +549,26 @@ inline constexpr uint32_t qmm_cmat16_stepk_default() {
   return 32u;
 }
 
+// Per-device STEP_K override for the fp16-x CMAT16 arm:
+// MLX_OMARCHY_QMM_CMAT16_STEPK=16|32|64 forces the staged-K step the
+// K64-vs-K32 experiment needs; anything else keeps the default.
+inline uint32_t qmm_cmat16_stepk_requested() {
+  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_CMAT16_STEPK");
+  if (env != nullptr && env[0] != '\0') {
+    const std::string v(env);
+    if (v == "64") {
+      return 64u;
+    }
+    if (v == "32") {
+      return 32u;
+    }
+    if (v == "16") {
+      return 16u;
+    }
+  }
+  return qmm_cmat16_stepk_default();
+}
+
 // Workgroup lanes the CMAT16 row tile needs (SG4 = 128, SG8 = 256).
 inline uint32_t qmm_cmat16_lanes(uint32_t rows) {
   return rows == 128u ? 256u : rows == 64u ? 128u : 64u;
