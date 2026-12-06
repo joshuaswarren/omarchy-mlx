@@ -1,0 +1,166 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Zero-barrier 128-thread (4x subgroup-32, 4 rows per workgroup) fused
+// residual Add + bf16 RMSNorm. Replaces the composed pair
+// BinaryVecBF16(Add) + FastRmsNormBF16Sg/FastRmsNormBF16, and the
+// 256-thread 2-barrier uvec4 fused kernel, for the planned add->norm
+// chain: one dispatch, and the residual row is read once instead of
+// written by the add then re-read by the norm.
+//
+// Bit-identity: the residual sum is bf16_store(float(a) + float(b)),
+// the same round-to-nearest-even the composed add produces; the norm
+// pass re-reads the just-written out_sum (each lane touches only
+// elements it wrote itself). bf16 rides in uint16 bits with software
+// load/store, so the accumulation can read the rounded bits directly:
+// (bits + 0x7fff + lsb) >> 16 is integer arithmetic the backend cannot
+// fold back into the unrounded float — unlike f16's native
+// f2f32(f2f16(x)) chain, no conversion-fold defeat is needed here.
+//
+// The norm mapping matches FastRmsNormBF16Sg: the scalar kernel's 256
+// virtual threads map onto 32 physical lanes (8 virtual lanes each,
+// vt = lane + 32*k), the shared-memory tree reduces in registers
+// (strides 128/64/32 lane-local, subgroupShuffleXor covers strides
+// 16..1), and the output write is value * norm * weight in f32 rounded
+// once to bf16.
+//
+// Binding layout (5 slots, same order as the f16/f32 sg arms):
+//   0: InA (u16[], element offset params.lhs_offset)
+//   1: Weight (u16[], element offset params.rhs_offset; lhs_size == 1
+//      reads a single scalar)
+//   2: InB (u16[], element offset params.aux_offset)
+//   3: OutSum (u16[], element offset params.matrix_m)
+//   4: OutNorm (u16[], element offset params.output_offset)
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InA {
+  uint16_t values[];
+} in_a;
+layout(set = 0, binding = 1, std430) readonly buffer Weight {
+  uint16_t values[];
+} weight_data;
+layout(set = 0, binding = 2, std430) readonly buffer InB {
+  uint16_t values[];
+} in_b;
+layout(set = 0, binding = 3, std430) buffer OutSum {
+  uint16_t values[];
+} out_sum;
+layout(set = 0, binding = 4, std430) writeonly buffer OutNorm {
+  uint16_t values[];
+} out_norm;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+} params;
+
+float bf16_load(uint16_t bits) {
+  return uintBitsToFloat(uint(bits) << 16u);
+}
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+void main() {
+  const uint lane = gl_SubgroupInvocationID;
+  const uint sg = gl_SubgroupID;
+  const uint row_length = params.reduce_size;
+  const float eps = params.alpha;
+
+  for (uint row = gl_WorkGroupID.x * 4u + sg; row < params.output_size;
+       row += gl_NumWorkGroups.x * 4u) {
+    const uint a_base = params.lhs_offset + row * row_length;
+    const uint b_base = params.aux_offset + row * row_length;
+    const uint sum_base = params.matrix_m + row * row_length;
+    const uint norm_base = params.output_offset + row * row_length;
+
+    // Residual add: the elementwise kernel's f32 add rounded once to
+    // bf16; the rounded bits are what the standalone norm would read.
+    // Per virtual lane vt = lane + 32*k the scalar norm's strided
+    // accumulation, block_values[vt] = sum_j resid[vt + 256*j]^2.
+    float acc[8];
+    for (uint k = 0u; k < 8u; ++k) {
+      float s = 0.0;
+      for (uint index = lane + 32u * k; index < row_length;
+           index += 256u) {
+        uint16_t r = bf16_store(
+            bf16_load(in_a.values[a_base + index]) +
+            bf16_load(in_b.values[b_base + index]));
+        out_sum.values[sum_base + index] = r;
+        // bf16_load(r) is the correctly-rounded residual: the store is
+        // integer bit manipulation, so no conversion-chain fold can
+        // restore the unrounded f32 sum (the f16 kernel needed a
+        // subgroup self-shuffle for this; bf16 does not).
+        float rv = bf16_load(r);
+        s += rv * rv;
+      }
+      acc[k] = s;
+    }
+
+    // Shared-memory tree of the 256-thread kernel, kept lane-local:
+    //   stride 128: block[t] += block[t+128]  -> acc[k] += acc[k+4]
+    //   stride  64: block[t] += block[t+64]   -> acc[k] += acc[k+2]
+    //   stride  32: block[t] += block[t+32]   -> acc[0] += acc[1]
+    acc[0] += acc[4];
+    acc[1] += acc[5];
+    acc[2] += acc[6];
+    acc[3] += acc[7];
+    acc[0] += acc[2];
+    acc[1] += acc[3];
+    float s = acc[0] + acc[1];
+    // Strides 16..1 across the 32 lanes; every lane ends with the total.
+    s += subgroupShuffleXor(s, 16u);
+    s += subgroupShuffleXor(s, 8u);
+    s += subgroupShuffleXor(s, 4u);
+    s += subgroupShuffleXor(s, 2u);
+    s += subgroupShuffleXor(s, 1u);
+
+    const float norm = inversesqrt(s / float(row_length) + eps);
+    const uint group_w_off =
+        (params.matrix_k > 1u) ? ((row % params.matrix_k) * row_length) : 0u;
+
+    for (uint k = 0u; k < 8u; ++k) {
+      for (uint index = lane + 32u * k; index < row_length;
+           index += 256u) {
+        float value = bf16_load(out_sum.values[sum_base + index]);
+        float weight =
+            (params.lhs_size == 1u)
+                ? bf16_load(weight_data.values[params.rhs_offset])
+                : bf16_load(weight_data
+                                .values[params.rhs_offset + group_w_off + index]);
+        if ((params.flags & 16u) != 0u) {
+          weight = uintBitsToFloat(uint(bf16_store(weight + 1.0)) << 16u);
+        }
+        float result = value * norm * weight;
+        out_norm.values[norm_base + index] = bf16_store(result);
+      }
+    }
+  }
+}
