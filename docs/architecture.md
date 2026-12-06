@@ -116,6 +116,26 @@ flowchart TB
     (the G13/G14/G15 family clusters)"]
   SUB -.->|"completion: fence + timeline::Kind::QueueSubmit"| EVAL
 ```
+
+### Deferred eval (the record thread)
+
+`mx.eval` and `mx.async_eval` do not walk the graph on the calling thread.
+`omarchy::defer_eval` (`deferred_eval.cpp`, hooked into `eval`/`async_eval`
+by `patches/mlx-eval-deferred-omarchy.patch`) hands the whole eval to one
+record thread: the scheduler thread of the first GPU default stream that
+deferred. That thread runs the unmodified `eval_impl` (tape build, fusion
+check, `eval_gpu`, command recording, submit), so every graph mutation stays
+single-threaded while the frontend thread goes back to building the next
+step's graph. The frontend sees the same contract: a sync eval returns with
+the outputs available, an async eval queues (at most two ahead) and a failure
+on the record thread is rethrown on the caller at the next eval, sync or
+async. Tracing and tracer arrays stay inline. `MLX_OMARCHY_DEFER_EVAL=0`
+restores inline eval. Frontend threads own their stream encoder tables, so a
+thread publishes its GPU encoders (global table), CPU streams and default
+streams to the record thread before its first deferred eval on them.
+Measured on an M1 Max: the host-bound Qwen4-35B-A3B decode gains the host
+gap; GPU-bound Inkling-2-Mini is unchanged, with identical token ids.
+
 ## ANE integration
 
 ANE integration starts after the `v0.5.0` Vulkan compatibility release.
