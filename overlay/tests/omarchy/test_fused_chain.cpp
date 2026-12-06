@@ -22,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <unordered_set>
+#include <typeinfo>
 #include <vector>
 
 #include "mlx/backend/gpu/device_info.h"
@@ -34,6 +35,7 @@
 #include "mlx/backend/omarchy/trace.h"
 #include "mlx/compile.h"
 #include "mlx/fast.h"
+#include "mlx/fast_primitives.h"
 #include "mlx/ops.h"
 #include "mlx/random.h"
 #include "mlx/stream.h"
@@ -3976,6 +3978,39 @@ TEST_CASE("sdpa online rope ignores disabled split overrides with SDPA_ONLINE un
     }
   }
   omarchy::env_note_eval();
+}
+
+// Inkling-2 decode: the relative-attention logits node [1, H, 1, keys]
+// grows its key axis by one each token. The plan key masks that axis
+// (as it does for the KV slice) so steady-state decode hits the cached
+// fold plan instead of replanning every step; every other axis still
+// changes the key.
+TEST_CASE("fold plan key masks the inkling rel-logits key axis") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  auto logits = [&](int heads, int num_keys) {
+    array rel = zeros({1, heads, 16}, bfloat16, stream);
+    array proj = zeros({16, 1024}, bfloat16, stream);
+    return fast::inkling_rel_logits_mask(
+        rel, proj, num_keys - 1, num_keys, 0, num_keys, 0, false, stream);
+  };
+  array a = logits(24, 7);
+  if (!a.has_primitive() ||
+      typeid(a.primitive()) != typeid(fast::InklingRelLogitsMask)) {
+    return; // fallback graph on this device; nothing to mask
+  }
+  array b = logits(24, 8);
+  array c = logits(16, 7);
+  CHECK_EQ(a.shape(3), 7);
+  CHECK_EQ(b.shape(3), 8);
+  CHECK_EQ(
+      omarchy::compute_fold_plan_key({a}),
+      omarchy::compute_fold_plan_key({b}));
+  CHECK_NE(
+      omarchy::compute_fold_plan_key({a}),
+      omarchy::compute_fold_plan_key({c}));
 }
 
 TEST_CASE("sdpa online rope norm: bit-exact output and k_cache with two fewer dispatches") {
