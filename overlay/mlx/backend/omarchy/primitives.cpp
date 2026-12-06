@@ -16530,6 +16530,20 @@ bool dispatch_quantized_gemv_group(
     bindings[kQmmVecMultiBindings + 1] = binding(outgate->gate);
     bindings[kQmmVecMultiBindings + 2] = binding(outgate->x);
   }
+  // Seq-batch fast_2w twin: same admit shape as the merged kernel's
+  // runtime %64 branch (k % 64 == 0 and every member n % 8 == 0), folded
+  // to the single 2W loop at compile time like the per-node 2W_ONLY
+  // pick. Off-shape groups keep the merged kernel.
+  bool seq_fast_2w = false;
+  if (seq_batch && (k % 64) == 0) {
+    seq_fast_2w = true;
+    for (size_t i = 0; i < members.size(); ++i) {
+      if ((params.shape[i] % 8u) != 0u) {
+        seq_fast_2w = false;
+        break;
+      }
+    }
+  }
   auto kernel = outgate != nullptr
       ? ComputeKernel::QmmVecQ4MultiOutgateBF16
       : token_route
@@ -16541,7 +16555,8 @@ bool dispatch_quantized_gemv_group(
                   ? ComputeKernel::QmmVecQ4MultiToken4SubgroupBF16
                   : ComputeKernel::QmmVecQ4MultiToken4BF16))
       : seq_batch
-      ? ComputeKernel::QmmVecQ4Batch8R2S8MultiBF16
+      ? (seq_fast_2w ? ComputeKernel::QmmVecQ4Batch8R2S8Multi2WBF16
+                     : ComputeKernel::QmmVecQ4Batch8R2S8MultiBF16)
       : subgroup_ready
       ? select_float_kernel(
             dtype,

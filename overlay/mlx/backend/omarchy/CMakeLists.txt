@@ -578,6 +578,9 @@ omarchy_shader(qmm_vec_q4_multi_token8_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -D
 # multi member partition over the Batch8R2S8 scalarized batch inner
 # loop (bit-identical to the per-node Batch8R2S8 dispatches).
 omarchy_shader(qmm_vec_q4_batch8_r2s8_multi_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DQMM_VEC_MULTI=1 -DQMM_VEC_BATCH=8 -DQMM_VEC_BATCH_MULTI=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8)
+# batch8_r2s8_multi_2w: compile-time single-loop twin (the runtime %64
+# branch folded to the 2W body) for the k%512 fast_2w decode shape.
+omarchy_shader(qmm_vec_q4_batch8_r2s8_multi_2w_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DQMM_VEC_MULTI=1 -DQMM_VEC_BATCH=8 -DQMM_VEC_BATCH_MULTI=1 -DQMM_BATCH_2W_ONLY=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8)
 # Token4 + residual-norm epilogue: the token column's single-member
 # group carries sum0 materialized and the last finishing workgroup
 # norms every live token row (bit-identical to the eager

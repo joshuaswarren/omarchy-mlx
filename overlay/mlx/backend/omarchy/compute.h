@@ -2371,6 +2371,10 @@ enum class ComputeKernel : uint16_t {
   // (qmm_vec.comp QMM_VEC_BATCH_MULTI). Appended before Count so
   // earlier ComputeKernel ids stay stable.
   QmmVecQ4Batch8R2S8MultiBF16,
+  // Compile-time 2W single-loop twin of the seq-batch multi kernel
+  // (the runtime %64 branch folded away at k%512 shapes).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmVecQ4Batch8R2S8Multi2WBF16,
   Count,
 };
 

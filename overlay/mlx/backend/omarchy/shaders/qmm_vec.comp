@@ -2687,6 +2687,13 @@ void main() {
   Q4_B2_IF(6u, Q4_B2M_STORE(output##I, 6u, a6_0, a6_1)) \
   Q4_B2_IF(7u, Q4_B2M_STORE(output##I, 7u, a7_0, a7_1)) \
 }
+#if defined(QMM_BATCH_2W_ONLY)
+#define Q4_B2M_FAST_2W true
+#elif defined(QMM_BATCH_1W_ONLY)
+#define Q4_B2M_FAST_2W false
+#else
+#define Q4_B2M_FAST_2W (params.matrix_k % 64u == 0u && n % 8u == 0u)
+#endif
 #define Q4_B2M_DOT(W, S, B) { \
   uint r0 = column; \
   uint r1 = min(column + 1u, n - 1u); \
@@ -2696,7 +2703,7 @@ void main() {
   uint s_off1 = r1 * groups_per_row; \
   uint b_off0 = r0 * groups_per_row; \
   uint b_off1 = r1 * groups_per_row; \
-  if (params.matrix_k % 64u == 0u && n % 8u == 0u) { \
+  if (Q4_B2M_FAST_2W) { \
     for (uint w = lane_in_slot * 2u; w < words_per_row; w += LANES * 2u) { \
       uint wa0, wb0, wa1, wb1; \
       WLOAD_PAIR(W, w_off0 + w, wa0, wb0) \

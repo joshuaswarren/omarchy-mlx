@@ -422,6 +422,7 @@
 #include "qmm_vec_q4_multi_token16_bf16.h"
 #include "qmm_vec_q4_multi_token8_subgroup_bf16.h"
 #include "qmm_vec_q4_batch8_r2s8_multi_bf16.h"
+#include "qmm_vec_q4_batch8_r2s8_multi_2w_bf16.h"
 #include "qmm_vec_q4_multi_token8_bf16.h"
 #include "qmm_vec_q4_multi_token4_resnorm_subgroup_bf16.h"
 #include "qmm_vec_q4_multi_token4_rope_epi_subgroup_bf16.h"
@@ -2667,6 +2668,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_batch8_r2s8_multi_bf16,
           qmm_vec_q4_batch8_r2s8_multi_bf16_size};
+    case ComputeKernel::QmmVecQ4Batch8R2S8Multi2WBF16:
+      return {
+          qmm_vec_q4_batch8_r2s8_multi_2w_bf16,
+          qmm_vec_q4_batch8_r2s8_multi_2w_bf16_size};
     case ComputeKernel::QmmVecQ4MultiToken4ResNormSubgroupBF16:
       return {
           qmm_vec_q4_multi_token4_resnorm_subgroup_bf16,
@@ -4303,6 +4308,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4MultiToken4SubgroupBF16:
     case ComputeKernel::QmmVecQ4MultiToken8SubgroupBF16:
     case ComputeKernel::QmmVecQ4Batch8R2S8MultiBF16:
+    case ComputeKernel::QmmVecQ4Batch8R2S8Multi2WBF16:
     case ComputeKernel::QmmVecQ4MultiToken16SubgroupBF16:
     case ComputeKernel::QmmVecQ4MultiToken4ResNormSubgroupBF16:
     case ComputeKernel::QmmVecQ4MultiToken4RopeEpiSubgroupBF16:
