@@ -10,8 +10,11 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <unordered_set>
 
 #include "mlx/backend/gpu/device_info.h"
+#include "mlx/backend/omarchy/encoder.h"
 #include "mlx/scheduler.h"
 #include "mlx/transforms.h"
 #include "mlx/transforms_impl.h"
@@ -41,6 +44,11 @@ struct DeferredState {
   std::condition_variable cv;
   int pending{0};
   std::exception_ptr error;
+  // One record thread for every deferred eval from every frontend thread:
+  // the scheduler thread of the first GPU default stream that deferred.
+  // eval_impl records into each node's own stream encoder; a single
+  // writer keeps the tape, status and detach bookkeeping race-free.
+  std::optional<Stream> record;
 };
 
 DeferredState& state() {
@@ -56,11 +64,30 @@ bool deferral_enabled() {
   return on;
 }
 
-// One record thread for every deferred eval, whatever stream the outputs
-// name: eval_impl records into each stream's encoder itself, and a single
-// writer keeps the tape, status and detach bookkeeping race-free.
 Stream record_stream() {
-  return default_stream(Device::gpu);
+  auto& st = state();
+  std::lock_guard<std::mutex> lk(st.mu);
+  if (!st.record) {
+    st.record = default_stream(mlx::core::Device::gpu);
+  }
+  return *st.record;
+}
+
+// Streams register their encoder in the creating thread's table. The
+// record thread finds them through the global table, so a frontend thread
+// hands its encoders over before its first deferred eval on them. The
+// global table is only written from the record thread, which is also its
+// only reader, so the hand-over rides the queue.
+void publish_thread_encoders(const Stream& record) {
+  static thread_local std::unordered_set<int> published;
+  for (auto& [idx, enc] : get_command_encoders()) {
+    if (!published.insert(idx).second) {
+      continue;
+    }
+    scheduler::enqueue(record, [idx = idx, enc]() {
+      get_global_command_encoders().emplace(idx, enc);
+    });
+  }
 }
 
 } // namespace
@@ -86,10 +113,13 @@ void run_on_record_thread(const Stream&, std::function<void()> fn) {
     fn();
     return;
   }
+  const Stream record = record_stream();
+  publish_thread_encoders(record);
   auto p = std::make_shared<std::promise<void>>();
   std::future<void> f = p->get_future();
-  scheduler::enqueue(record_stream(), [p, fn = std::move(fn)]() {
+  scheduler::enqueue(record, [p, fn = std::move(fn), record]() {
     RecordThreadScope scope;
+    set_default_stream(record);
     try {
       fn();
       p->set_value();
@@ -111,6 +141,8 @@ bool defer_eval(std::vector<array>& outputs, bool async) {
     }
   }
   rethrow_deferred_error();
+  const Stream record = record_stream();
+  publish_thread_encoders(record);
   auto& st = state();
   if (async) {
     {
@@ -118,8 +150,9 @@ bool defer_eval(std::vector<array>& outputs, bool async) {
       st.cv.wait(lk, [&st] { return st.pending < kMaxPendingAsync; });
       ++st.pending;
     }
-    scheduler::enqueue(record_stream(), [outs = std::move(outputs)]() mutable {
+    scheduler::enqueue(record, [outs = std::move(outputs), record]() mutable {
       RecordThreadScope scope;
+      set_default_stream(record);
       try {
         ::mlx::core::async_eval(std::move(outs));
       } catch (...) {
@@ -140,8 +173,9 @@ bool defer_eval(std::vector<array>& outputs, bool async) {
   // finishes this one.
   auto p = std::make_shared<std::promise<void>>();
   std::future<void> f = p->get_future();
-  scheduler::enqueue(record_stream(), [outs = outputs, p]() mutable {
+  scheduler::enqueue(record, [outs = outputs, p, record]() mutable {
     RecordThreadScope scope;
+    set_default_stream(record);
     try {
       ::mlx::core::async_eval(std::move(outs));
       p->set_value();

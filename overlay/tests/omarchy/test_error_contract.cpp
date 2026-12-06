@@ -21,6 +21,8 @@
 
 #include "mlx/transforms.h"
 #include <filesystem>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <thread>
 #include <vector>
@@ -109,7 +111,18 @@ TEST_CASE("access stream in other thread raises runtime_error") {
   });
   t.join();
 
-  CHECK(caught_runtime_error);
+  // Deferred eval (the default) runs every eval on one record thread, so
+  // a stream created on another thread is reachable and the cross-thread
+  // eval succeeds. With MLX_OMARCHY_DEFER_EVAL=0 the upstream per-thread
+  // contract holds and the access raises the named runtime_error.
+  const char* defer = std::getenv("MLX_OMARCHY_DEFER_EVAL");
+  const bool deferred =
+      defer == nullptr || defer[0] == '\0' || std::strcmp(defer, "0") != 0;
   CHECK_FALSE(caught_other);
-  CHECK(message.find("Stream(gpu,") != std::string::npos);
+  if (deferred) {
+    CHECK_FALSE(caught_runtime_error);
+  } else {
+    CHECK(caught_runtime_error);
+    CHECK(message.find("Stream(gpu,") != std::string::npos);
+  }
 }
