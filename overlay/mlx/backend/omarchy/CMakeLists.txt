@@ -883,6 +883,21 @@ omarchy_shader(qmm_coopmat_xbf16_fn shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF
 omarchy_shader(qmm_coopmat_m16_xbf16_fn shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DFULL_N=1)
 omarchy_shader(qmm_coopmat_xbf16_fn_q4g32 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DQGROUP=32)
 omarchy_shader(qmm_coopmat_m16_xbf16_fn_q4g32 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DFULL_N=1 -DQGROUP=32)
+# 8-bit staged-x twins (DEC-34): same X_BF16 contract as the 4-bit builds -
+# bf16 x binds directly, widens into x_s, k chain bit-identical to the
+# widened direct-load route, and no CastBF16F32 dispatch or f32 buffer.
+omarchy_shader(qmm_coopmat_xbf16_fn_q8g64 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DQBITS=8)
+omarchy_shader(qmm_coopmat_m16_xbf16_fn_q8g64 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DFULL_N=1 -DQBITS=8)
+omarchy_shader(qmm_coopmat_xbf16_fn_q8g32 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DQBITS=8 -DQGROUP=32)
+omarchy_shader(qmm_coopmat_m16_xbf16_fn_q8g32 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DFULL_N=1 -DQBITS=8 -DQGROUP=32)
+omarchy_shader(qmm_coopmat_xbf16_fn_q8g128 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DQBITS=8 -DQGROUP=128)
+omarchy_shader(qmm_coopmat_m16_xbf16_fn_q8g128 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DFULL_N=1 -DQBITS=8 -DQGROUP=128)
+omarchy_shader(qmm_coopmat_xbf16_q8g64 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DQBITS=8)
+omarchy_shader(qmm_coopmat_m16_xbf16_q8g64 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DQBITS=8)
+omarchy_shader(qmm_coopmat_xbf16_q8g32 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DQBITS=8 -DQGROUP=32)
+omarchy_shader(qmm_coopmat_m16_xbf16_q8g32 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DQBITS=8 -DQGROUP=32)
+omarchy_shader(qmm_coopmat_xbf16_q8g128 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DQBITS=8 -DQGROUP=128)
+omarchy_shader(qmm_coopmat_m16_xbf16_q8g128 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DQBITS=8 -DQGROUP=128)
 # Prefill-axes twins of the x32 FullN route (receipts/2026-10-03-prefill-axes):
 # rasterization-order and issue-quality variants; same per-output ascending-k
 # chain, so all are digest-identical to the shipped kernels by construction.

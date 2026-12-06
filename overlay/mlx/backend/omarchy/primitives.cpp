@@ -14365,8 +14365,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       const bool xbf16_staged =
           decode_path_override("MLX_OMARCHY_QMM_XBF16") != 0 &&
           (coopmat_rows == 16u || coopmat_rows == 32u) &&
-          bits_ == 4 && full_n &&
-          (group_size_ == 64 || group_size_ == 32);
+          ((bits_ == 4 && full_n &&
+            (group_size_ == 64 || group_size_ == 32)) ||
+           (bits_ == 8 &&
+            (group_size_ == 64 || group_size_ == 32 ||
+             group_size_ == 128)));
       array x_f32(x_d.shape(), float32, nullptr, {});
       if (!xbf16_staged) {
         // Direct-global-load A: widen bf16 x to f32 once (the widening
@@ -14458,22 +14461,38 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         // Staged-x pick: the raster/chunk/pad twins are X_F32 direct-
         // load experiments and stay out of scope here; the staged
         // build is the plain shipped mapping at the same tile.
-        const omarchy::ComputeKernel staged_kernel =
-            group_size_ == 32
-                ? (coopmat_rows == 16u
-                       ? omarchy::ComputeKernel::
-                             QmmPrefillCoopmatM16BF16Xbf16FullNQ4G32
-                       : omarchy::ComputeKernel::
-                             QmmPrefillCoopmatBF16Xbf16FullNQ4G32)
-                : full_n
-                ? (coopmat_rows == 16u
-                       ? omarchy::ComputeKernel::
-                             QmmPrefillCoopmatM16BF16Xbf16FullN
-                       : omarchy::ComputeKernel::
-                             QmmPrefillCoopmatBF16Xbf16FullN)
-                : (coopmat_rows == 16u
-                       ? omarchy::ComputeKernel::QmmPrefillCoopmatM16BF16
-                       : omarchy::ComputeKernel::QmmPrefillCoopmatBF16);
+        const omarchy::ComputeKernel staged_kernel = [&] {
+          using K = omarchy::ComputeKernel;
+          const bool m16 = coopmat_rows == 16u;
+          if (bits_ == 8) {
+            if (full_n) {
+              return group_size_ == 128
+                  ? (m16 ? K::QmmPrefillCoopmatM16BF16Xbf16FullNQ8G128
+                         : K::QmmPrefillCoopmatBF16Xbf16FullNQ8G128)
+                  : group_size_ == 32
+                  ? (m16 ? K::QmmPrefillCoopmatM16BF16Xbf16FullNQ8G32
+                         : K::QmmPrefillCoopmatBF16Xbf16FullNQ8G32)
+                  : (m16 ? K::QmmPrefillCoopmatM16BF16Xbf16FullNQ8G64
+                         : K::QmmPrefillCoopmatBF16Xbf16FullNQ8G64);
+            }
+            return group_size_ == 128
+                ? (m16 ? K::QmmPrefillCoopmatM16BF16Xbf16Q8G128
+                       : K::QmmPrefillCoopmatBF16Xbf16Q8G128)
+                : group_size_ == 32
+                ? (m16 ? K::QmmPrefillCoopmatM16BF16Xbf16Q8G32
+                       : K::QmmPrefillCoopmatBF16Xbf16Q8G32)
+                : (m16 ? K::QmmPrefillCoopmatM16BF16Xbf16Q8G64
+                       : K::QmmPrefillCoopmatBF16Xbf16Q8G64);
+          }
+          return group_size_ == 32
+              ? (m16 ? K::QmmPrefillCoopmatM16BF16Xbf16FullNQ4G32
+                     : K::QmmPrefillCoopmatBF16Xbf16FullNQ4G32)
+              : full_n
+              ? (m16 ? K::QmmPrefillCoopmatM16BF16Xbf16FullN
+                     : K::QmmPrefillCoopmatBF16Xbf16FullN)
+              : (m16 ? K::QmmPrefillCoopmatM16BF16
+                     : K::QmmPrefillCoopmatBF16);
+        }();
         encoder.dispatch_compute(
             staged_kernel,
             cb,
