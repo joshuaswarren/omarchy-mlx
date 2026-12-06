@@ -70,9 +70,11 @@
 #if defined(CHUNK_DEQ) && (!defined(FULL_N) || !defined(X_F32))
 #error "CHUNK_DEQ twins the X_F32 FullN route only"
 #endif
-#if defined(LDS_PAD) && defined(X_BF16)
-#error "LDS_PAD is an X_F32-route experiment; X_BF16 staging is out of scope"
-#endif
+// LDS_PAD pads the w_s B-tile row stride only (QMM_W_STRIDE); the
+// X_BF16 x_s stage tile and its per-lane staging indexing are
+// QMM_W_STRIDE-independent, so the staged-x route composes with the
+// padded stride unchanged. The staged twins keep the same bit-exact
+// contract as the X_F32 pad builds.
 #if (defined(CHUNK_DEQ) || defined(LDS_PAD)) && defined(TWO_N)
 #error "TWO_N keeps its own second tile; chunk/pad combos are out of scope"
 #endif
@@ -200,9 +202,9 @@ const uint CHUNK_K = 64u;
 // (same MAT-wide mma order). Direct-load q4g64 FullN twins and the
 // CMAT16 staged-x builds only.
 #ifdef STEP_K_VAL
-#if (defined(X_BF16) && !defined(CMAT16)) || defined(CHUNK_DEQ) || \
-    defined(TWO_N)
-#error "STEP_K_VAL applies to the direct-load q4g64 FullN and CMAT16 routes only"
+#if defined(CHUNK_DEQ) || defined(TWO_N)
+#error "STEP_K_VAL applies to the direct-load q4g64 FullN, the staged-x \
+    X_BF16 LdsPad twins, and the CMAT16 routes only"
 #endif
 #if QBITS != 4 || QGROUP != 64
 #error "STEP_K_VAL is a 4-bit group-64 experiment"

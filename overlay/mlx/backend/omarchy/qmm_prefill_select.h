@@ -415,6 +415,35 @@ inline omarchy::ComputeKernel qmm_g4_pad_ratio_kernel(
                : K::QmmPrefillCoopmatBF16X32FullNLdsPad;
 }
 
+// Staged-x (Xbf16) twin of the 64/128-row picks above: the staged
+// x_s tile zero-fills rows past matrix_m, so the FULL_M/SHIFT_M tail
+// variants and the CHEAP/N1 twins collapse into one canonical staged
+// build per (sg4, step_k) pick. rows128 maps to the SG8 STEP_K=32
+// build - a 128x64 f32 x_s alone would fill the 32 KiB shared budget,
+// so no K64 staged twin exists (the host keeps the X_F32 K64 route
+// there by default; the pick only fires under an explicit
+// MLX_OMARCHY_QMM_XBF16 until the shape measures out). Bit-identical
+// per-output ascending-k chain to the X_F32 twins by construction.
+inline omarchy::ComputeKernel qmm_g4_pad_staged_kernel(
+    uint32_t rows,
+    bool sg4,
+    uint32_t step_k) {
+  using K = omarchy::ComputeKernel;
+  if (rows == 128u) {
+    return K::QmmPrefillCoopmatSG8BF16Xbf16FullNLdsPadK32;
+  }
+  if (sg4) {
+    return step_k == 64u
+        ? K::QmmPrefillCoopmatSG4BF16Xbf16FullNLdsPadK64
+        : step_k == 32u
+        ? K::QmmPrefillCoopmatSG4BF16Xbf16FullNLdsPadK32
+        : K::QmmPrefillCoopmatSG4BF16Xbf16FullNLdsPad;
+  }
+  return step_k == 32u
+      ? K::QmmPrefillCoopmatM64BF16Xbf16FullNLdsPadK32
+      : K::QmmPrefillCoopmatM64BF16Xbf16FullNLdsPad;
+}
+
 // Prefer-64 threshold on the Max parts (BEY-06): below this matrix_m the
 // 64-row SG4 K=64 tile beats the 128-row SG8 grid even when the 128-row
 // launch still clears the fill floor — halved per-step work pays while

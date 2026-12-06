@@ -14356,17 +14356,37 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       // directly and the kernel widens into the x_s shared tile (exact,
       // so the k chain is bit-identical to the widened direct-load
       // path) while the CastBF16F32 dispatch and its f32 buffer never
-      // happen. 16/32-row tiles only: the 64/128-row twins need the
-      // shared budget for the B tile, and only the FullN builds have
-      // staged twins (a non-FullN pick would bind raw bf16 x to an
-      // X_F32 direct-load kernel). On by default where this table
-      // covers the (rows, format, full_n) pick; =0 restores the
-      // widen + direct-load route.
+      // happen. Coverage: the 16/32-row FullN builds (q4g64 and q4g32)
+      // stay default-on, and the q4g64 LdsPad FullN twins for the
+      // 64/128-row picker ship as explicit-env experiments. Their x_s
+      // is TILE_M x STEP_K f32 alongside the padded w_s - 25.5 KiB at
+      // rows=64/step_k=64 vs the X_F32 tile's 9.25 KiB - so on a 32
+      // KiB LDS part the staged tile runs 1 WG/core where the widened
+      // tile runs 3, and the measured cost dwarfs the cast it removes
+      // (G13C m=501 QMM busy 2089 ms staged vs 617 ms widened; SG8
+      // K32 at m=1376 is 2702 vs 1508 ms). Both stay behind =1 until
+      // the staging cost or occupancy shape changes. On by default
+      // where this table covers the (rows, format, full_n) pick; =0
+      // restores the widen + direct-load route, =1 additionally
+      // admits the 64/128-row staged probes.
+      const int xbf16_env = decode_path_override("MLX_OMARCHY_QMM_XBF16");
+      const bool xbf16_sg4 =
+          omarchy::qmm_coopmat_sg4_requested(coopmat_caps);
+      const uint32_t xbf16_step_k =
+          coopmat_rows == 128u
+              ? 32u
+              : omarchy::qmm_coopmat_stepk_requested(
+                    coopmat_caps, coopmat_rows, xbf16_sg4);
+      const bool xbf16_shared_ok =
+          coopmat_rows * xbf16_step_k * 4u + xbf16_step_k * 36u * 4u <=
+          coopmat_caps.max_compute_shared_memory_size;
       const bool xbf16_staged =
-          decode_path_override("MLX_OMARCHY_QMM_XBF16") != 0 &&
-          (coopmat_rows == 16u || coopmat_rows == 32u) &&
-          bits_ == 4 && full_n &&
-          (group_size_ == 64 || group_size_ == 32);
+          xbf16_env != 0 && bits_ == 4 && full_n &&
+          ((coopmat_rows == 16u || coopmat_rows == 32u)
+               ? (group_size_ == 64 || group_size_ == 32)
+               : (group_size_ == 64 && xbf16_env == 1 &&
+                  (coopmat_rows == 64u || coopmat_rows == 128u) &&
+                  xbf16_shared_ok));
       array x_f32(x_d.shape(), float32, nullptr, {});
       if (!xbf16_staged) {
         // Direct-global-load A: widen bf16 x to f32 once (the widening
@@ -14457,23 +14477,34 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       if (xbf16_staged) {
         // Staged-x pick: the raster/chunk/pad twins are X_F32 direct-
         // load experiments and stay out of scope here; the staged
-        // build is the plain shipped mapping at the same tile.
-        const omarchy::ComputeKernel staged_kernel =
-            group_size_ == 32
-                ? (coopmat_rows == 16u
-                       ? omarchy::ComputeKernel::
-                             QmmPrefillCoopmatM16BF16Xbf16FullNQ4G32
-                       : omarchy::ComputeKernel::
-                             QmmPrefillCoopmatBF16Xbf16FullNQ4G32)
-                : full_n
-                ? (coopmat_rows == 16u
-                       ? omarchy::ComputeKernel::
-                             QmmPrefillCoopmatM16BF16Xbf16FullN
-                       : omarchy::ComputeKernel::
-                             QmmPrefillCoopmatBF16Xbf16FullN)
-                : (coopmat_rows == 16u
-                       ? omarchy::ComputeKernel::QmmPrefillCoopmatM16BF16
-                       : omarchy::ComputeKernel::QmmPrefillCoopmatBF16);
+        // build is the plain shipped mapping at the same tile. At
+        // 64/128 rows the staged x_s tile zero-fills past matrix_m, so
+        // the FULL_M/SHIFT_M tail variants and the CHEAP/N1 twins
+        // collapse into one canonical staged build per (sg4, step_k)
+        // pick - the 128-row probe is the SG8 STEP_K=32 build (its
+        // K64 x_s would not fit the shared budget).
+        omarchy::ComputeKernel staged_kernel;
+        if (coopmat_rows >= 64u) {
+          staged_kernel = omarchy::qmm_g4_pad_staged_kernel(
+              coopmat_rows, xbf16_sg4, xbf16_step_k);
+        } else {
+          staged_kernel =
+              group_size_ == 32
+                  ? (coopmat_rows == 16u
+                         ? omarchy::ComputeKernel::
+                               QmmPrefillCoopmatM16BF16Xbf16FullNQ4G32
+                         : omarchy::ComputeKernel::
+                               QmmPrefillCoopmatBF16Xbf16FullNQ4G32)
+                  : full_n
+                  ? (coopmat_rows == 16u
+                         ? omarchy::ComputeKernel::
+                               QmmPrefillCoopmatM16BF16Xbf16FullN
+                         : omarchy::ComputeKernel::
+                               QmmPrefillCoopmatBF16Xbf16FullN)
+                  : (coopmat_rows == 16u
+                         ? omarchy::ComputeKernel::QmmPrefillCoopmatM16BF16
+                         : omarchy::ComputeKernel::QmmPrefillCoopmatBF16);
+        }
         encoder.dispatch_compute(
             staged_kernel,
             cb,

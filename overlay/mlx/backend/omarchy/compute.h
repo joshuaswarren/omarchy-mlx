@@ -2174,6 +2174,16 @@ enum class ComputeKernel : uint16_t {
   QmmPrefillCoopmatM16BF16Xbf16FullN,
   QmmPrefillCoopmatBF16Xbf16FullNQ4G32,
   QmmPrefillCoopmatM16BF16Xbf16FullNQ4G32,
+  // Staged-x twins of the 64/128-row LdsPad FullN G4 family (the
+  // CastBF16F32-eliminating route for large-M prefill): exact
+  // bf16->f32 widen into x_s, bit-identical k chain. SG8 ships K32
+  // only (a 128x64 x_s alone would fill the 32 KiB shared budget).
+  QmmPrefillCoopmatSG4BF16Xbf16FullNLdsPad,
+  QmmPrefillCoopmatSG4BF16Xbf16FullNLdsPadK32,
+  QmmPrefillCoopmatSG4BF16Xbf16FullNLdsPadK64,
+  QmmPrefillCoopmatM64BF16Xbf16FullNLdsPad,
+  QmmPrefillCoopmatM64BF16Xbf16FullNLdsPadK32,
+  QmmPrefillCoopmatSG8BF16Xbf16FullNLdsPadK32,
   // MXFP4 (group-32 e8m0) port of the 1-row/lane NVFP4 gather GEMV lanes
   // kernels (shaders/gather_qmm_mxfp4_lanes.comp): 8 or 16 lanes per output
   // row, zero shared memory, zero barriers, loop-invariant scale byte select.
