@@ -2003,6 +2003,10 @@ enum class ComputeKernel : uint16_t {
   // weightless single-use RMSNorm feeding the op needs no dispatch of its
   // own. Appended before Count.
   DepthAttentionVec4Sg32PrologNormF32,
+  // Same depth-attention fold, but the fused input norm is the Inkling
+  // RMSNorm+bf16-cast contract (InklingRmsNormCastVec4Sg32BF16's exact
+  // reduction and rounding) with an optional bf16 weight on binding 4.
+  DepthAttentionVec4Sg32PrologInklingCast,
   DepthAttentionNormVec4Sg32BF16,
   // Wave 9E vectorized vec4/uvec2 subgroup-32 Inkling-2 RMSNorm+cast and
   // MessageGate pre-norm + down_proj (N=1 register-cached 96 B shmem; N=2..4

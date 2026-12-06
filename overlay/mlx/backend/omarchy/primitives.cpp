@@ -18167,6 +18167,133 @@ bool dispatch_depth_attention_prolog_norm(
   return true;
 }
 
+bool dispatch_depth_attention_prolog_inkling_cast(
+    const array& raw,
+    const array& blocks,
+    const array& queries,
+    const array& weight,
+    bool has_weight,
+    float eps,
+    float scale,
+    array& out,
+    const Stream& stream) {
+  // The f32 RMSNorm + bf16 cast whose single consumer is the depth
+  // attention (the real Inkling graph's route: the backend fuses
+  // fast.rms_norm(f32) -> astype(bf16) into InklingRmsNormCast). The
+  // prologue kernel replicates InklingRmsNormCastVec4Sg32BF16's exact
+  // reduction and bf16 rounding, so the norm dispatch disappears and the
+  // depth attention consumes the identical bf16-rounded values.
+  // Contract mirrors the plan-time guards plus the fire-time route gates;
+  // any refusal leaves |out| unallocated so the replayed norm and the
+  // ordinary depth attention run unchanged.
+  if (stream.device == mlx::core::Device::cpu) {
+    return false;
+  }
+  const char* fuse_env = std::getenv("MLX_OMARCHY_INKLING_FUSE");
+  if (fuse_env != nullptr && std::strcmp(fuse_env, "0") == 0) {
+    return false;
+  }
+  auto& dev = omarchy::device(stream.device.index);
+  const auto& dcaps = dev.capabilities();
+  if (dev.compute().binding_limit() < 5 ||
+      dcaps.max_compute_work_group_invocations < 256 ||
+      dcaps.max_compute_work_group_size[0] < 256 ||
+      dcaps.max_compute_shared_memory_size < 2176) {
+    return false;
+  }
+  const char* sg32_env = std::getenv("MLX_OMARCHY_INKLING_SG32");
+  if (sg32_env != nullptr && std::strcmp(sg32_env, "0") == 0) {
+    return false;
+  }
+  if ((dcaps.subgroup_size != 32u &&
+       dcaps.subgroup_size_32_admitted_max_wg < 256u) ||
+      (dcaps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) == 0u) {
+    return false;
+  }
+  // The fold replaces the vec4 InklingRmsNormCast route; if the vec4 route
+  // is disabled or this device would run a different variant the reduction
+  // tree differs and the fold must not engage.
+  const char* rms_vec4_env = std::getenv("MLX_OMARCHY_INKLING_RMSNORM_VEC4");
+  if (rms_vec4_env != nullptr && std::strcmp(rms_vec4_env, "0") == 0) {
+    return false;
+  }
+  const int K = blocks.shape(0);
+  const int Q = queries.shape(0);
+  const int D = raw.shape(-1);
+  const size_t N = D > 0 ? raw.size() / static_cast<size_t>(D) : 0;
+  if (raw.dtype() != float32 || blocks.dtype() != float32 ||
+      queries.dtype() != float32 || out.dtype() != float32 ||
+      (has_weight &&
+       (weight.dtype() != bfloat16 || !weight.flags().row_contiguous)) ||
+      K < 1 || K > 31 || Q < 1 || Q > 8 || D < 4 || (D & 3) != 0 ||
+      D > 3072 || N == 0) {
+    return false;
+  }
+  std::optional<array> blocks_mat;
+  std::optional<array> raw_mat;
+  std::optional<array> queries_mat;
+  if (!blocks.flags().row_contiguous) {
+    blocks_mat = materialize_batched_matrix(
+        blocks, "DepthAttentionPrologInklingCast", out, stream);
+  }
+  if (!raw.flags().row_contiguous) {
+    raw_mat = materialize_batched_matrix(
+        raw, "DepthAttentionPrologInklingCast", out, stream);
+  }
+  if (!queries.flags().row_contiguous) {
+    queries_mat = materialize_batched_matrix(
+        queries, "DepthAttentionPrologInklingCast", out, stream);
+  }
+  const array& b = blocks_mat ? *blocks_mat : blocks;
+  const array& p = raw_mat ? *raw_mat : raw;
+  const array& q = queries_mat ? *queries_mat : queries;
+  omarchy::ComputeParams params;
+  params.count = checked_u32(N, "DepthAttentionPrologInklingCast", out);
+  params.matrix_m = checked_u32(Q, "DepthAttentionPrologInklingCast", out);
+  params.matrix_n = checked_u32(D, "DepthAttentionPrologInklingCast", out);
+  params.matrix_k = checked_u32(K, "DepthAttentionPrologInklingCast", out);
+  params.alpha = scale;
+  params.beta = eps;
+  params.lhs_offset =
+      checked_item_offset(b, b.size(), "DepthAttentionPrologInklingCast", out);
+  params.rhs_offset =
+      checked_item_offset(p, p.size(), "DepthAttentionPrologInklingCast", out);
+  params.aux_offset =
+      checked_item_offset(q, q.size(), "DepthAttentionPrologInklingCast", out);
+  params.output_offset = checked_item_offset(
+      out, out.size(), "DepthAttentionPrologInklingCast", out);
+  if ((params.lhs_offset & 3u) != 0u || (params.rhs_offset & 3u) != 0u ||
+      (params.aux_offset & 3u) != 0u || (params.output_offset & 3u) != 0u) {
+    return false;
+  }
+  // Binding 4 carries the bf16 weight; the weightless form binds the output
+  // as the placeholder the InklingRmsNormCast dispatch also uses.
+  uint32_t w_off = 0u;
+  const array* wv = &out;
+  if (has_weight) {
+    w_off = checked_item_offset(
+        weight, weight.size(), "DepthAttentionPrologInklingCast", out);
+    if ((w_off & 3u) != 0u) {
+      return false;
+    }
+    wv = &weight;
+  }
+  params.flags = has_weight ? 1u : 0u;
+  params.aux_size = w_off;
+  out.set_data(allocate_omarchy(out.nbytes()));
+  std::array<omarchy::ComputeBinding, 5> bindings{
+      binding(b), binding(p), binding(q), binding(out), binding(*wv)};
+  auto& encoder = omarchy::get_command_encoder(stream);
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::DepthAttentionVec4Sg32PrologInklingCast,
+      bindings,
+      params,
+      checked_u32(N, "DepthAttentionPrologInklingCast", out),
+      checked_u32(Q, "DepthAttentionPrologInklingCast", out),
+      1u);
+  return true;
+}
+
 // Paired RMSNorm dispatch (DEC-29): nodes = two same-shape same-eps
 // bf16 RMSNorm nodes with row_length <= 128. One
 // FastRmsNormPair128BF16 workgroup normalizes row r of nodes[0] on

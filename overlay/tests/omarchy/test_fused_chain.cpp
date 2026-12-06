@@ -6038,6 +6038,82 @@ TEST_CASE("eager message gate channel batch declines non-contiguous input") {
   unsetenv("MLX_OMARCHY_INKLING_MG_BATCH");
 }
 
+TEST_CASE("eager inkling rmsnorm cast feeds depth attention prologue fold") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // The real Inkling route: fast::inkling_rms_norm_cast (the backend-fused
+  // fast.rms_norm(f32) -> astype(bf16)) feeding a fast::DepthAttention as
+  // its f32 partial, reached directly (bf16 partial) or through the bf16
+  // ->f32 astype. The prologue kernel replicates InklingRmsNormCast's exact
+  // reduction and bf16 rounding, so the pair dispatches 1 instead of 2 and
+  // stays bit-exact.
+  const int D = 2304;
+  const int K = 8;
+  const int Q = 1;
+  array raw = random::normal(
+      Shape{1, 1, D}, float32, 0.0f, 2.0f, random::key(51), stream);
+  array blocks = random::normal(
+      Shape{K, 1, 1, D}, float32, 0.0f, 1.5f, random::key(52), stream);
+  array queries = random::normal(
+      Shape{Q, D}, float32, 0.0f, 1.0f, random::key(53), stream);
+  array weight = random::normal(
+      Shape{D}, bfloat16, 0.0f, 1.0f, random::key(54), stream);
+  const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+  const float eps = 1e-6f;
+
+  for (int weighted = 0; weighted < 2; ++weighted) {
+    // The depth attention's partial is f32, so the real graph always
+    // inserts the bf16 ->f32 astype; the weighted arm exercises the
+    // binding-4 weight path, the weightless arm the plain rounding path.
+    auto forward = [&]() {
+      array normed = weighted == 1
+          ? fast::inkling_rms_norm_cast(raw, weight, eps, stream)
+          : fast::inkling_rms_norm_cast(raw, std::nullopt, eps, stream);
+      array normed_f32 = astype(normed, float32, stream);
+      return fast::depth_attention(blocks, normed_f32, queries, scale, stream);
+    };
+
+    auto run_once = [&](uint64_t* count, std::optional<array>& out) {
+      omarchy::clear_fold_plan_cache();
+      out = forward();
+      uint64_t before = counters().vk_compute_dispatches.load();
+      eval(*out);
+      sync_stream(stream);
+      *count = counters().vk_compute_dispatches.load() - before;
+    };
+
+    uint64_t warm_count = 0;
+    std::optional<array> warm_out;
+    run_once(&warm_count, warm_out);
+
+    setenv("MLX_OMARCHY_DEPTH_PROLOG_NORM", "0", 1);
+    uint64_t solo_count = 0;
+    std::optional<array> solo_out;
+    run_once(&solo_count, solo_out);
+
+    unsetenv("MLX_OMARCHY_DEPTH_PROLOG_NORM");
+    uint64_t folded_count = 0;
+    std::optional<array> folded_out;
+    run_once(&folded_count, folded_out);
+
+    // The composed chain dispatches cast + astype + depth attention; the
+    // prologue fold collapses all three to one.
+    CHECK_EQ(solo_count, 3u);
+    CHECK_EQ(folded_count, 1u);
+    std::vector<float> a = flat32(*solo_out, stream);
+    std::vector<float> b = flat32(*folded_out, stream);
+    REQUIRE_EQ(a.size(), b.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+      INFO("weighted ", weighted, " element ", i);
+      CHECK_EQ(a[i], b[i]);
+    }
+  }
+}
+
 TEST_CASE("eager f32 rmsnorm feeds depth attention prologue fold") {
   if (!compute_available()) {
     return;

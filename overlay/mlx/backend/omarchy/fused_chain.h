@@ -507,6 +507,16 @@ bool dispatch_depth_attention_prolog_norm(
     float scale,
     array& out,
     const Stream& stream);
+bool dispatch_depth_attention_prolog_inkling_cast(
+    const array& raw,
+    const array& blocks,
+    const array& queries,
+    const array& weight,
+    bool has_weight,
+    float eps,
+    float scale,
+    array& out,
+    const Stream& stream);
 const SdpaOutgatePlan* find_sdpa_outgate(const array& out);
 void commit_sdpa_outgate(const array& out);
 bool sdpa_transpose_enabled(const CapabilityReport& caps);

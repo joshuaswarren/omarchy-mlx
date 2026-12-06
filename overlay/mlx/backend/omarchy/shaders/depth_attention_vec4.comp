@@ -45,6 +45,37 @@ layout(set = 0, binding = 3, std430) writeonly buffer Output {
   vec4 values[];
 } output_data;
 
+#if defined(PROLOGUE_INKLING_CAST) && PROLOGUE_INKLING_CAST
+layout(set = 0, binding = 4, std430) readonly buffer PrologWeight {
+  uvec2 words[];
+} prolog_weight;
+
+vec4 unpack_bf16_vec4(uvec2 w) {
+  return vec4(
+      uintBitsToFloat((w.x & 0xffffu) << 16u),
+      uintBitsToFloat(w.x & 0xffff0000u),
+      uintBitsToFloat((w.y & 0xffffu) << 16u),
+      uintBitsToFloat(w.y & 0xffff0000u));
+}
+
+uint bf16_bits(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return (bits >> 16u) | 0x0040u;
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return (bits + rb) >> 16u;
+}
+
+uvec2 pack_bf16_vec4(vec4 v) {
+  uint b0 = bf16_bits(v.x);
+  uint b1 = bf16_bits(v.y);
+  uint b2 = bf16_bits(v.z);
+  uint b3 = bf16_bits(v.w);
+  return uvec2(b0 | (b1 << 16u), b2 | (b3 << 16u));
+}
+#endif
+
 layout(push_constant) uniform Params {
   uint count;        // N = partial.size / D
   uint operation;
@@ -71,9 +102,10 @@ layout(push_constant) uniform Params {
 
 shared float s_sg[32][8];
 shared float s_w[32];
-#ifdef PROLOGUE_RMS_NORM
+#if defined(PROLOGUE_RMS_NORM) || defined(PROLOGUE_INKLING_CAST)
 // 8-subgroup partial sums for the fused input RMSNorm (FastRmsNormF32Vec4's
-// exact two-stage subgroupAdd reduction).
+// exact two-stage subgroupAdd reduction; the Inkling cast variant reuses the
+// array with its serial second stage).
 shared float s_partial[8];
 #endif
 
@@ -135,6 +167,69 @@ void main() {
   }
   // The three per-thread vec4 chunks map 1:1 onto the cached registers.
 #define PARTIAL_AT(I) (rx[((I) - tid) >> 8u] * inv_rms)
+#elif defined(PROLOGUE_INKLING_CAST) && PROLOGUE_INKLING_CAST
+  // Fused input RMSNorm + bf16 cast, bit-exact to InklingRmsNormCastVec4Sg32BF16
+  // (the route the real Inkling graph takes before the depth attention): the
+  // exact three-vec4 register layout, per-thread dot() square sum, one
+  // subgroupAdd, then the Inkling kernel's SERIAL 8-term partial sum, mean,
+  // inversesqrt. Each consumed value is bf16-rounded (pack then unpack); an
+  // optional bf16 weight (binding 4, offset in params.aux_size, presence in
+  // params.flags bit 0) multiplies inside the rounding exactly as the
+  // InklingRmsNormCast kernel does. eps rides params.beta.
+  uint pl_lane = tid & 31u;
+  uint pl_sg = tid >> 5u;
+  vec4 rx[8];
+  {
+    vec4 x0 = (tid < D4) ? partial_data.values[p4_base + tid] : vec4(0.0);
+    vec4 x1 =
+        ((tid + 256u) < D4) ? partial_data.values[p4_base + tid + 256u]
+                            : vec4(0.0);
+    vec4 x2 =
+        ((tid + 512u) < D4) ? partial_data.values[p4_base + tid + 512u]
+                            : vec4(0.0);
+    rx[0] = x0;
+    rx[1] = x1;
+    rx[2] = x2;
+    float sum_sq = dot(x0, x0) + dot(x1, x1) + dot(x2, x2);
+    float sg_s = subgroupAdd(sum_sq);
+    if (pl_lane == 0u) {
+      s_partial[pl_sg] = sg_s;
+    }
+    barrier();
+    float total_sq =
+        s_partial[0] + s_partial[1] + s_partial[2] + s_partial[3] +
+        s_partial[4] + s_partial[5] + s_partial[6] + s_partial[7];
+    float inv_rms = inversesqrt(total_sq / float(D) + params.beta);
+#define INK_NORM(R) (rx[(R)])
+#define INK_ROUNDED(V) (unpack_bf16_vec4(pack_bf16_vec4(V)))
+    if ((params.flags & 1u) != 0u) {
+      uint w4 = params.aux_size >> 2u;
+      if (tid < D4) {
+        rx[3] = INK_ROUNDED((x0 * inv_rms) *
+                            unpack_bf16_vec4(prolog_weight.words[w4 + tid]));
+      }
+      if ((tid + 256u) < D4) {
+        rx[4] = INK_ROUNDED((x1 * inv_rms) *
+                            unpack_bf16_vec4(prolog_weight.words[w4 + tid + 256u]));
+      }
+      if ((tid + 512u) < D4) {
+        rx[5] = INK_ROUNDED((x2 * inv_rms) *
+                            unpack_bf16_vec4(prolog_weight.words[w4 + tid + 512u]));
+      }
+#define PARTIAL_AT(I) (rx[3u + (((I) - tid) >> 8u)])
+    } else {
+      if (tid < D4) {
+        rx[3] = INK_ROUNDED(x0 * inv_rms);
+      }
+      if ((tid + 256u) < D4) {
+        rx[4] = INK_ROUNDED(x1 * inv_rms);
+      }
+      if ((tid + 512u) < D4) {
+        rx[5] = INK_ROUNDED(x2 * inv_rms);
+      }
+#define PARTIAL_AT(I) (rx[3u + (((I) - tid) >> 8u)])
+    }
+  }
 #else
 #define PARTIAL_AT(I) (partial_data.values[p4_base + (I)])
 #endif

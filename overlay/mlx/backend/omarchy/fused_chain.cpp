@@ -817,10 +817,21 @@ struct DepthPrologNormFold {
   array blocks;
   array queries;
   array weight;
-  std::shared_ptr<Primitive> norm_prim;
   std::shared_ptr<Primitive> depth_prim;
   float eps;
   float scale;
+  // True when the fused input norm is the Inkling RMSNorm+bf16-cast
+  // contract (fast::InklingRmsNormCast, possibly through the bf16->f32
+  // astype the depth attention's f32 partial requires); false for the
+  // weightless f32 fast::RMSNorm form.
+  bool inkling_cast{false};
+  // Producer->consumer replay chain for the failure path: the claimed
+  // norm-side nodes with their primitives and exact input vectors, so an
+  // aborted fold restores every skipped node's output (the Inkling form
+  // may claim the cast node and the RMSNorm+cast pair).
+  std::vector<array> replay_nodes;
+  std::vector<std::shared_ptr<Primitive>> replay_prims;
+  std::vector<std::vector<array>> replay_ins;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
 
@@ -4143,20 +4154,59 @@ bool instantiate_fold_plan(
     state.mark(norm.id(), kRoleDepthPrologNormSkipRoles);
     state.depth_prolog_norm_roles.put_if_absent(depth.id(), fi);
     state.mark(depth.id(), kRoleDepthPrologNormRoles);
-    state.depth_prolog_norm_folds.push_back(DepthPrologNormFold{
-        norm,
-        depth,
-        norm.inputs()[0],
-        depth.inputs()[0],
-        depth.inputs()[2],
-        norm.inputs()[1],
-        norm.primitive_ptr(),
-        depth.primitive_ptr(),
-        static_cast<const mlx::core::fast::RMSNorm&>(norm.primitive())
-            .state().second,
+    const float dp_scale =
         static_cast<const mlx::core::fast::DepthAttention&>(depth.primitive())
-            .scale(),
-        DepthPrologNormFold::State::pending});
+            .scale();
+    if (is_op(&norm, typeid(fast::InklingRmsNormCast))) {
+      // Inkling form: re-derive the weight flag, eps and the optional
+      // bf16 ->f32 astype hop the same way the planner did.
+      const auto& cp = static_cast<
+          const mlx::core::fast::InklingRmsNormCast&>(norm.primitive());
+      const bool has_weight = cp.has_weight();
+      DepthPrologNormFold fold{
+          norm,
+          depth,
+          norm.inputs()[0],
+          depth.inputs()[0],
+          depth.inputs()[2],
+          has_weight ? norm.inputs()[1] : norm,
+          depth.primitive_ptr(),
+          cp.eps(),
+          dp_scale,
+          true,
+          {norm},
+          {norm.primitive_ptr()},
+          {std::vector<array>(norm.inputs().begin(), norm.inputs().end())},
+          DepthPrologNormFold::State::pending};
+      const array& partial = depth.inputs()[1];
+      if (&partial != &norm && partial.inputs().size() == 1 &&
+          is_op(&partial, typeid(AsType)) &&
+          partial.inputs()[0].id() == norm.id()) {
+        state.depth_prolog_norm_skip_roles.put_if_absent(partial.id(), fi);
+        state.mark(partial.id(), kRoleDepthPrologNormSkipRoles);
+        fold.replay_nodes.push_back(partial);
+        fold.replay_prims.push_back(partial.primitive_ptr());
+        fold.replay_ins.push_back({norm});
+      }
+      state.depth_prolog_norm_folds.push_back(std::move(fold));
+    } else {
+      state.depth_prolog_norm_folds.push_back(DepthPrologNormFold{
+          norm,
+          depth,
+          norm.inputs()[0],
+          depth.inputs()[0],
+          depth.inputs()[2],
+          norm.inputs()[1],
+          depth.primitive_ptr(),
+          static_cast<const mlx::core::fast::RMSNorm&>(norm.primitive())
+              .state().second,
+          dp_scale,
+          false,
+          {norm},
+          {norm.primitive_ptr()},
+          {{norm.inputs()[0], norm.inputs()[1]}},
+          DepthPrologNormFold::State::pending});
+    }
   }
 
   // 7c replay. RMSNorm + RMSNorm pairs.
@@ -4931,7 +4981,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           is_op(&node, typeid(Softmax)) ||
           is_op(&node, typeid(Tanh)) ||
           is_op(&node, typeid(fast::InklingSwigluInterleaved)) ||
-          is_op(&node, typeid(fast::InklingMessageGatePreDown))) {
+          is_op(&node, typeid(fast::InklingMessageGatePreDown)) ||
+          is_op(&node, typeid(fast::InklingRmsNormCast))) {
         anchor = true;
         break;
       }
@@ -8325,20 +8376,155 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       state->depth_prolog_norm_roles.put_if_absent(node.id(), index);
       state->mark(node.id(), kRoleDepthPrologNormRoles);
       claimed.put_if_absent(partial.id(), 1);
-      state->depth_prolog_norm_folds.push_back(DepthPrologNormFold{
+      DepthPrologNormFold fold{
           partial,
           node,
           partial.inputs()[0],
           node.inputs()[0],
           node.inputs()[2],
           partial.inputs()[1],
-          partial.primitive_ptr(),
           node.primitive_ptr(),
           static_cast<const mlx::core::fast::RMSNorm&>(partial.primitive())
               .state().second,
           static_cast<const mlx::core::fast::DepthAttention&>(node.primitive())
               .scale(),
-          DepthPrologNormFold::State::pending});
+          false,
+          {partial},
+          {partial.primitive_ptr()},
+          {{partial.inputs()[0], partial.inputs()[1]}},
+          DepthPrologNormFold::State::pending};
+      state->depth_prolog_norm_folds.push_back(std::move(fold));
+    }
+  }
+  // DepthAttention prologue-norm fold, Inkling form: an f32 RMSNorm+bf16
+  // cast (fast::InklingRmsNormCast, the backend-fused fast.rms_norm(f32)
+  // -> astype(bf16) pair) reaching the depth attention either directly
+  // (bf16 partial) or through the single-use bf16->f32 astype the f32
+  // partial contract requires. One DepthAttentionVec4Sg32PrologInklingCast
+  // dispatch over the cast's RAW f32 input replaces the claimed nodes; the
+  // kernel replicates InklingRmsNormCastVec4Sg32BF16's exact reduction and
+  // bf16 rounding. Optional bf16 weight rides binding 4. Same contract as
+  // the f32 form: fire-time route gates refuse and un-plan, replaying the
+  // claimed chain.
+  if (depth_prolog_norm_enabled()) {
+    const bool dp_trace =
+        omarchy::env_str("MLX_OMARCHY_DEPTH_PROLOG_TRACE") != nullptr;
+    unsigned fold_trace_dpn = 0;
+    for (const auto& node : tape) {
+      if (!is_op(&node, typeid(fast::DepthAttention)) ||
+          node.inputs().size() != 3 || claimed.count(node.id())) {
+        continue;
+      }
+      const array& partial = node.inputs()[1];
+      const array* ink_p = nullptr;
+      const array* cast_p = nullptr;
+      if (is_op(&partial, typeid(fast::InklingRmsNormCast))) {
+        ink_p = &partial;
+      } else if (
+          partial.dtype() == float32 && partial.inputs().size() == 1 &&
+          is_op(&partial, typeid(AsType))) {
+        const array& up = partial.inputs()[0];
+        if (is_op(&up, typeid(fast::InklingRmsNormCast))) {
+          ink_p = &up;
+          cast_p = &partial;
+        }
+      }
+      if (dp_trace && fold_trace_dpn < 6u) {
+        ++fold_trace_dpn;
+        std::fprintf(
+            stderr,
+            "[dp-trace] probe partial=%s dtype=%d inputs=%zu ink=%d "
+            "claimed=%d/%d\n",
+            is_op(&partial, typeid(AsType)) ? "astype"
+                : is_op(&partial, typeid(fast::InklingRmsNormCast))
+                    ? "inkcast"
+                    : "other",
+            (int)(uint8_t(partial.dtype().val())),
+            partial.inputs().size(),
+            ink_p != nullptr ? 1 : 0,
+            claimed.count(ink_p != nullptr ? ink_p->id() : 0),
+            claimed.count(node.id()));
+      }
+      if (ink_p == nullptr || ink_p->dtype() != bfloat16 ||
+          ink_p->inputs().empty() || ink_p->inputs()[0].dtype() != float32 ||
+          ink_p->inputs()[0].shape() != ink_p->shape() ||
+          claimed.count(ink_p->id()) || claimed.count(node.id())) {
+        continue;
+      }
+      const auto& cast_prim =
+          static_cast<const mlx::core::fast::InklingRmsNormCast&>(
+              ink_p->primitive());
+      const bool has_weight = cast_prim.has_weight();
+      if (ink_p->inputs().size() != (has_weight ? 2u : 1u) ||
+          (has_weight &&
+           (ink_p->inputs()[1].dtype() != bfloat16 ||
+            ink_p->inputs()[1].size() == 1u))) {
+        continue;
+      }
+      auto* use_it = uses.find(ink_p->id());
+      if (use_it == nullptr || *use_it != 1u) {
+        continue;
+      }
+      if (cast_p != nullptr) {
+        auto* cast_use = uses.find(cast_p->id());
+        if (cast_use == nullptr || *cast_use != 1u) {
+          continue;
+        }
+        const auto* ink_consumer = consumer_of.find(ink_p->id());
+        if (ink_consumer == nullptr ||
+            (*ink_consumer)->id() != cast_p->id()) {
+          continue;
+        }
+      }
+      const auto* consumer =
+          consumer_of.find(cast_p != nullptr ? cast_p->id() : ink_p->id());
+      if (consumer == nullptr || (*consumer)->id() != node.id()) {
+        continue;
+      }
+      const size_t index = state->depth_prolog_norm_folds.size();
+      state->depth_prolog_norm_skip_roles.put_if_absent(ink_p->id(), index);
+      state->mark(ink_p->id(), kRoleDepthPrologNormSkipRoles);
+      claimed.put_if_absent(ink_p->id(), 1);
+      DepthPrologNormFold fold{
+          *ink_p,
+          node,
+          ink_p->inputs()[0],
+          node.inputs()[0],
+          node.inputs()[2],
+          has_weight ? ink_p->inputs()[1] : *ink_p,
+          node.primitive_ptr(),
+          cast_prim.eps(),
+          static_cast<const mlx::core::fast::DepthAttention&>(node.primitive())
+              .scale(),
+          true,
+          {*ink_p},
+          {ink_p->primitive_ptr()},
+          {std::vector<array>(ink_p->inputs().begin(),
+                              ink_p->inputs().end())},
+          DepthPrologNormFold::State::pending};
+      if (cast_p != nullptr) {
+        state->depth_prolog_norm_skip_roles.put_if_absent(
+            cast_p->id(), index);
+        state->mark(cast_p->id(), kRoleDepthPrologNormSkipRoles);
+        claimed.put_if_absent(cast_p->id(), 1);
+        fold.replay_nodes.push_back(*cast_p);
+        fold.replay_prims.push_back(cast_p->primitive_ptr());
+        fold.replay_ins.push_back({*ink_p});
+      }
+      state->depth_prolog_norm_roles.put_if_absent(node.id(), index);
+      state->mark(node.id(), kRoleDepthPrologNormRoles);
+      if (dp_trace) {
+        std::fprintf(
+            stderr,
+            "[dp-trace] planned inkling norm=%llu depth=%llu D=%llu "
+            "weight=%d cast=%d\n",
+            (unsigned long long)ink_p->id(),
+            (unsigned long long)node.id(),
+            (unsigned long long)ink_p->shape().back(),
+            has_weight ? 1 : 0,
+            cast_p != nullptr ? 1 : 0);
+      }
+      state->depth_prolog_norm_folds.push_back(std::move(fold));
     }
   }
   // RMSNorm -> RoPE fold: a plain two-input fast::RoPE whose input is a
@@ -13820,26 +14006,40 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     if (fold.state == DepthPrologNormFold::State::failed) {
       return false;
     }
-    bool fired = dispatch_depth_attention_prolog_norm(
-        fold.raw,
-        fold.blocks,
-        fold.queries,
-        fold.weight,
-        fold.eps,
-        fold.scale,
-        fold.depth,
-        stream);
+    bool fired = fold.inkling_cast
+        ? dispatch_depth_attention_prolog_inkling_cast(
+              fold.raw,
+              fold.blocks,
+              fold.queries,
+              fold.weight,
+              fold.weight.id() != fold.norm.id(),
+              fold.eps,
+              fold.scale,
+              fold.depth,
+              stream)
+        : dispatch_depth_attention_prolog_norm(
+              fold.raw,
+              fold.blocks,
+              fold.queries,
+              fold.weight,
+              fold.eps,
+              fold.scale,
+              fold.depth,
+              stream);
     if (fired) {
       fold.state = DepthPrologNormFold::State::done;
       return true;
     }
-    // Un-plan: replay the claimed norm so the ordinary depth attention
-    // reads settled inputs, then let both nodes take their own paths.
+    // Un-plan: replay every claimed norm-side node in producer order so
+    // the ordinary depth attention reads settled inputs, then let all
+    // nodes take their own paths.
     fold.state = DepthPrologNormFold::State::failed;
-    fold.norm.set_data(allocator().malloc(fold.norm.nbytes()));
-    std::vector<array> norm_in{fold.raw, fold.weight};
-    std::vector<array> norm_out{fold.norm};
-    fold.norm_prim->eval_gpu(norm_in, norm_out);
+    for (size_t i = 0; i < fold.replay_nodes.size(); ++i) {
+      array& out = fold.replay_nodes[i];
+      out.set_data(allocator().malloc(out.nbytes()));
+      std::vector<array> step_out{out};
+      fold.replay_prims[i]->eval_gpu(fold.replay_ins[i], step_out);
+    }
     return false;
   }
   if (auto norm_norm = probe(eager_state->norm_norm_roles, kRoleNormNormRoles, node.id(), &probe_seen);
