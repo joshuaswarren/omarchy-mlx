@@ -1,0 +1,17 @@
+=== ABBA BATCH_WORK=5000 ===
+LOADED bound_global_scale=40 load_s=0.1
+PASS1 TTFT_s=93.17 prompt_tps=5.5 gen_tps=9.4 gen_tokens=16 peak_mem_GB=17.38 idsha=b47bb1de6d0b407b
+PASS2 TTFT_s=3.32 prompt_tps=154.1 gen_tps=8.8 gen_tokens=64 peak_mem_GB=17.68 idsha=8e00918b5dbe5617
+=== ABBA BATCH_WORK=120000 ===
+LOADED bound_global_scale=40 load_s=0.1
+PASS1 TTFT_s=69.04 prompt_tps=7.4 gen_tps=14.0 gen_tokens=16 peak_mem_GB=17.38 idsha=b47bb1de6d0b407b
+PASS2 TTFT_s=2.74 prompt_tps=187.1 gen_tps=13.1 gen_tokens=64 peak_mem_GB=17.68 idsha=8e00918b5dbe5617
+=== ABBA BATCH_WORK=120000 ===
+LOADED bound_global_scale=40 load_s=0.1
+PASS1 TTFT_s=68.48 prompt_tps=7.5 gen_tps=13.7 gen_tokens=16 peak_mem_GB=17.38 idsha=b47bb1de6d0b407b
+PASS2 TTFT_s=2.77 prompt_tps=185.1 gen_tps=13.0 gen_tokens=64 peak_mem_GB=17.68 idsha=8e00918b5dbe5617
+=== ABBA BATCH_WORK=5000 ===
+LOADED bound_global_scale=40 load_s=0.1
+PASS1 TTFT_s=81.76 prompt_tps=6.3 gen_tps=9.2 gen_tokens=16 peak_mem_GB=17.38 idsha=b47bb1de6d0b407b
+PASS2 TTFT_s=3.36 prompt_tps=152.4 gen_tps=8.8 gen_tokens=64 peak_mem_GB=17.68 idsha=8e00918b5dbe5617
+=== DONE ===
