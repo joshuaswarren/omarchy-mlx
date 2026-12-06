@@ -17595,7 +17595,7 @@ bool dispatch_add_norm_pair(
     const bool f16_sg_ready =
         row_length <= 8192u &&
         (row_length <= 256u || rows <= 131072u) &&
-        caps.shader_float16 &&
+        caps.storage_buffer_16bit_access && caps.shader_float16 &&
         (caps.subgroup_size == 32u ||
          caps.subgroup_size_32_admitted_max_wg >= 128u) &&
         (caps.subgroup_operations & kAddNormF16SgOps) == kAddNormF16SgOps;
