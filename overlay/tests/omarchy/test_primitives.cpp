@@ -8964,3 +8964,124 @@ TEST_CASE("FastSoftmaxSg is bit-identical to softmax_suffix across dtypes") {
     }
   }
 }
+
+TEST_CASE("extreme row reduce matches serial kernels bit for bit") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  // Min/Max over a row-contiguous float suffix >= 256 elements routes to
+  // reduce_row_extreme.comp, which keeps (value, index) partials so the
+  // latest-index extreme wins — the serial kernels' exact tie rule.
+  // env=0 restores the serial route; every case compares raw bits.
+  const float kNaN = std::numeric_limits<float>::quiet_NaN();
+  const float kInf = std::numeric_limits<float>::infinity();
+  const int64_t fused_dispatches_offset = 0;
+  (void)fused_dispatches_offset;
+  for (auto shape : {Shape{1, 257}, Shape{4, 4097}, Shape{2, 32000},
+                     Shape{1, 151936}, Shape{3, 2, 517}}) {
+    const int64_t n = shape.back();
+    int64_t rows = 1;
+    for (size_t index = 0; index + 1 < shape.size(); ++index) {
+      rows *= shape[index];
+    }
+    std::vector<float> lv(rows * n);
+    for (int64_t index = 0; index < rows * n; ++index) {
+      lv[index] =
+          (static_cast<float>((index * 37 + 11) % 97) - 48.0f) * 0.25f;
+    }
+    for (int64_t row = 0; row < rows; ++row) {
+      float* lr = lv.data() + row * n;
+      // Adversarial ties: +0 earlier than -0 for Max, -0 earlier than
+      // +0 for Min, at quarter-row offsets so every shape exercises the
+      // tie inside its allocated row. All remaining entries sit below 0.
+      for (int64_t index = 0; index < n; ++index) {
+        lr[index] = -1.0f - static_cast<float>(index % 7) * 0.125f;
+      }
+      lr[n / 4] = 0.0f;
+      lr[3 * n / 4] = -0.0f;
+      if (n > 5000) {
+        lr[5000] = 0.0f;   // extra +0 candidate
+        lr[150] = -0.0f;   // -0 earlier than every +0
+      }
+    }
+    // A mirrored all-positive pattern: the +0/-0 pair becomes the
+    // minimum, so Min faces the same tie that Max did above.
+    std::vector<float> pv(rows * n);
+    for (int64_t index = 0; index < rows * n; ++index) {
+      pv[index] = 1.0f + static_cast<float>(index % 7) * 0.125f;
+    }
+    for (int64_t row = 0; row < rows; ++row) {
+      float* pr = pv.data() + row * n;
+      pr[n / 4] = -0.0f;
+      pr[3 * n / 4] = 0.0f;
+      if (n > 5000) {
+        pr[5000] = -0.0f;
+        pr[150] = 0.0f;
+      }
+    }
+    // A second pattern with a shared maximum at scattered indices and a
+    // NaN in row 0 plus a later NaN — earliest NaN must poison.
+    std::vector<float> nv(rows * n);
+    for (int64_t index = 0; index < rows * n; ++index) {
+      nv[index] = static_cast<float>(index % 89) * 0.1f;
+    }
+    for (int64_t row = 0; row < rows; ++row) {
+      float* nr = nv.data() + row * n;
+      nr[5] = 42.5f;
+      nr[n / 3] = 42.5f;
+      nr[n - 7] = 42.5f;
+      if (row == 0 && n > 400) {
+        nr[97] = kNaN;
+        nr[301] = kNaN;
+      }
+      nr[17] = -kInf;
+      nr[211] = kInf;
+    }
+    for (Dtype dt : {float32, float16, bfloat16}) {
+      array za = astype(array(lv.begin(), shape, float32), dt, stream);
+      array pa = astype(array(pv.begin(), shape, float32), dt, stream);
+      array na = astype(array(nv.begin(), shape, float32), dt, stream);
+      za.eval();
+      pa.eval();
+      na.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      for (bool use_max : {true, false}) {
+        for (const array& src : {za, pa, na}) {
+          setenv("MLX_OMARCHY_EXTREME_ROW_REDUCE", "1", 1);
+          auto fast_dispatches =
+              omarchy::trace::counters().vk_compute_dispatches.load();
+          array fast_out = use_max ? max(src, -1, false, stream)
+                                   : min(src, -1, false, stream);
+          fast_out.eval();
+          omarchy::get_command_encoder(stream).synchronize();
+          const uint64_t fast_count =
+              omarchy::trace::counters().vk_compute_dispatches.load() -
+              fast_dispatches;
+          setenv("MLX_OMARCHY_EXTREME_ROW_REDUCE", "0", 1);
+          auto serial_dispatches =
+              omarchy::trace::counters().vk_compute_dispatches.load();
+          array serial_out = use_max ? max(src, -1, false, stream)
+                                     : min(src, -1, false, stream);
+          serial_out.eval();
+          omarchy::get_command_encoder(stream).synchronize();
+          const uint64_t serial_count =
+              omarchy::trace::counters().vk_compute_dispatches.load() -
+              serial_dispatches;
+          REQUIRE_EQ(fast_out.size(), serial_out.size());
+          REQUIRE_EQ(fast_out.nbytes(), serial_out.nbytes());
+          CHECK_EQ(
+              std::memcmp(
+                  fast_out.data<void>(),
+                  serial_out.data<void>(),
+                  fast_out.nbytes()),
+              0);
+          CHECK(fast_count >= 1u);
+          CHECK(fast_count <= serial_count);
+        }
+      }
+    }
+  }
+  unsetenv("MLX_OMARCHY_EXTREME_ROW_REDUCE");
+}
+

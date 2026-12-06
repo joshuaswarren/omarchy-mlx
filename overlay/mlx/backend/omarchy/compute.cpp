@@ -927,6 +927,9 @@
 #include "sdpa_decode_split_q8_ms_p1_r4_bf16_hd128.h"
 #include "sdpa_decode_split_q8_ms_p1_r8_bf16_hd128.h"
 #include "inkling_moe_router_topk_f32.h"
+#include "reduce_row_extreme_bf16.h"
+#include "reduce_row_extreme_f16.h"
+#include "reduce_row_extreme_f32.h"
 #include "reduce_row_chunk_f32.h"
 #include "reduce_row_chunk_f16.h"
 #include "reduce_row_chunk_bf16.h"
@@ -3691,6 +3694,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_vec6_c4r1_bf16, qmm_vec6_c4r1_bf16_size};
     case ComputeKernel::QmmVec6C1R8BF16:
       return {qmm_vec6_c1r8_bf16, qmm_vec6_c1r8_bf16_size};
+    case ComputeKernel::ReduceRowExtremeF32:
+      return {reduce_row_extreme_f32, reduce_row_extreme_f32_size};
+    case ComputeKernel::ReduceRowExtremeF16:
+      return {reduce_row_extreme_f16, reduce_row_extreme_f16_size};
+    case ComputeKernel::ReduceRowExtremeBF16:
+      return {reduce_row_extreme_bf16, reduce_row_extreme_bf16_size};
     case ComputeKernel::ReduceRowF32:
       return {reduce_row_f32, reduce_row_f32_size};
     case ComputeKernel::ReduceRowF16:
