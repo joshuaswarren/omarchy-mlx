@@ -32,6 +32,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_subgroup_extended_types_float16 : require
 
 layout(local_size_x = 128) in;
 
@@ -44,7 +45,7 @@ layout(set = 0, binding = 1, std430) readonly buffer Weight {
 layout(set = 0, binding = 2, std430) readonly buffer InB {
   float16_t values[];
 } in_b;
-layout(set = 0, binding = 3, std430) volatile buffer OutSum {
+layout(set = 0, binding = 3, std430) buffer OutSum {
   float16_t values[];
 } out_sum;
 layout(set = 0, binding = 4, std430) writeonly buffer OutNorm {
@@ -97,10 +98,13 @@ void main() {
             float(in_a.values[a_base + index]) +
             float(in_b.values[b_base + index]));
         out_sum.values[sum_base + index] = r;
-        // Volatile re-read: float(r) alone compiles to f2f32(f2f16(x))
-        // which the backend folds to the unrounded x, changing the sum
-        // of squares. Reading the stored element forces the f16 value.
-        float rv = float(out_sum.values[sum_base + index]);
+        // f2f32(f2f16(x)) folds to the unrounded x in the backend;
+        // the self-shuffle is opaque to that algebraic fold, so rv
+        // carries the rounded f16 value the standalone norm reads.
+        // f2f32(f2f16(x)) folds to the unrounded x in the backend;
+        // the self-shuffle is opaque to that algebraic fold, so rv
+        // carries the rounded f16 value the standalone norm reads.
+        float rv = float(subgroupShuffle(r, lane));
         s += rv * rv;
       }
       acc[k] = s;
@@ -129,7 +133,8 @@ void main() {
     for (uint k = 0u; k < 8u; ++k) {
       for (uint index = lane + 32u * k; index < row_length;
            index += 256u) {
-        float value = float(out_sum.values[sum_base + index]);
+        float value = float(subgroupShuffle(
+            out_sum.values[sum_base + index], lane));
         float weight =
             (params.lhs_size == 1u)
                 ? float(weight_data.values[params.rhs_offset])
