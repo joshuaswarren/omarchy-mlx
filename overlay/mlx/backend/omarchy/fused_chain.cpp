@@ -6976,14 +6976,15 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   }
   // Backward epilogue fold (MLX_OMARCHY_QMM_RESIDUAL_NORM=1): a single-member
   // decode Qmm + ResidualAdd group whose materialized sum feeds a single-row
-  // bf16 fast::RMSNorm runs that norm in the last finishing workgroup without
-  // an inter-dispatch barrier. Keeps Sum0 materialized so other consumers of
+  // bf16/f16 fast::RMSNorm runs that norm in the last finishing workgroup
+  // without an inter-dispatch barrier. Keeps Sum0 materialized so other consumers of
   // the residual sum (e.g., skip connections) read the identical bits.
   if (!state->gemv_groups.empty()) {
     std::unordered_map<std::uintptr_t, const array*> res_norms_by_in;
     for (const auto& node : tape) {
       if (!is_op(&node, typeid(fast::RMSNorm)) || node.inputs().size() != 2 ||
-          claimed.count(node.id()) || node.dtype() != bfloat16 ||
+          claimed.count(node.id()) ||
+          (node.dtype() != bfloat16 && node.dtype() != float16) ||
           lookup(node.inputs()[1]) != nullptr) {
         continue;
       }
@@ -7002,8 +7003,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         // Rows 1 folds on the single-row resnorm kernel; rows 2..4 on
         // the token4+resnorm variant (dispatch re-verifies the full
         // contract and falls back eager when it cannot run).
-        if (qmm.dtype() != bfloat16 || qmm.inputs()[0].ndim() < 2 ||
-            qmm.inputs()[0].shape(-2) > 4) {
+        if ((qmm.dtype() != bfloat16 && qmm.dtype() != float16) ||
+            qmm.inputs()[0].ndim() < 2 ||
+            qmm.inputs()[0].shape(-2) > (qmm.dtype() == float16 ? 1 : 4)) {
           continue;
         }
         auto it = res_norms_by_in.find(add.id());
@@ -7017,9 +7019,11 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             norm.primitive().stream() != qmm.primitive().stream() ||
             norm.ndim() < 1 || norm.size() != add.size() ||
             norm.shape(-1) != qmm.inputs()[1].shape(0) ||
+            (qmm.dtype() == float16 &&
+             (norm.shape(-1) != 3072 || group.outgate.has_value())) ||
             d == nullptr || !qmm_residual_norm_enabled(
                 d->hardware_capabilities(), norm.shape(-1), group.outgate.has_value()) ||
-            nw.dtype() != bfloat16 ||
+            nw.dtype() != qmm.dtype() ||
             (nw.size() != 1 &&
              nw.size() != static_cast<size_t>(norm.shape(-1)))) {
           continue;
@@ -10664,6 +10668,10 @@ bool qmm_residual_norm_enabled(
   // fast_norm.comp halving-tree path (flag bit 26), which keeps the fold
   // bit-identical to the composed fallback. Measured on G13C only.
   if (norm_cols == 1024) {
+    return caps.device_name.find("G13C") != std::string::npos;
+  }
+  // 3072 (Llama-3.2-3B hidden) is admitted where measured: G13C first.
+  if (norm_cols == 3072) {
     return caps.device_name.find("G13C") != std::string::npos;
   }
   return norm_cols == 256 || norm_cols == 2048 || norm_cols == 4096;
