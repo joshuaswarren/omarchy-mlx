@@ -44,7 +44,7 @@ layout(set = 0, binding = 1, std430) readonly buffer Weight {
 layout(set = 0, binding = 2, std430) readonly buffer InB {
   float16_t values[];
 } in_b;
-layout(set = 0, binding = 3, std430) buffer OutSum {
+layout(set = 0, binding = 3, std430) volatile buffer OutSum {
   float16_t values[];
 } out_sum;
 layout(set = 0, binding = 4, std430) writeonly buffer OutNorm {
@@ -97,7 +97,10 @@ void main() {
             float(in_a.values[a_base + index]) +
             float(in_b.values[b_base + index]));
         out_sum.values[sum_base + index] = r;
-        float rv = float(r);
+        // Volatile re-read: float(r) alone compiles to f2f32(f2f16(x))
+        // which the backend folds to the unrounded x, changing the sum
+        // of squares. Reading the stored element forces the f16 value.
+        float rv = float(out_sum.values[sum_base + index]);
         s += rv * rv;
       }
       acc[k] = s;
