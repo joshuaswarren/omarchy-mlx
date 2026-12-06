@@ -5,5 +5,29 @@
   "files": [],
   "dist_version": null,
   "mx_version": null,
-  "version_match": null
+  "version_match": null,
+  "bench_binaries": {
+    "note": "C++-only bench host, no Python wheel to hash against RECORD. Binary identity of every measured executable, the archive they link, and the checkout that built them:",
+    "harness_commit": "ba8cb018a9c3ee4231fddf9b55eb936bd4fe9fb1",
+    "harness_commit_short": "ba8cb018a",
+    "worktree": "detached HEAD at ba8cb018a; clean except untracked runner scripts (run-tests.sh, abba-staged.sh) and receipt logs",
+    "executables": {
+      "bench_recur8_staged": {
+        "path": "/tmp/bench_recur8_staged",
+        "sha256": "1e6867214efa31954079c3734c1a7667699804d4854cf2ea3d54151cced2541b",
+        "built_from": "receipts/2026-12-09-m1max-g13c-gdn-recur8-staged/bench_recur8.cpp (same source as receipts/2026-12-08-gdn-recur8/bench_recur8.cpp)",
+        "link": "static libmlx.a (no libmlx.so in play); dynamic deps system-only: libopenblas.so.0 libstdc++.so.6 libm.so.6 libgcc_s.so.1 libc.so.6 libgfortran.so.5 libgomp.so.1 ld-linux-aarch64.so.1 linux-vdso.so.1"
+      },
+      "omarchy_gdn_maskless_correctness_tests": {
+        "path": ".work/build-doctest/tests/omarchy/omarchy_gdn_maskless_correctness_tests",
+        "sha256": "c2a8f0497207b80f49c468d8d3d5f6a44d3e9dc74bb53764d071ca6b71fd8035"
+      },
+      "libmlx.a": {
+        "path": ".work/build-doctest/libmlx.a",
+        "sha256": "8c9e608386c302331e2e3ac0fa10476e217a01955bac870d344477b06823ab6d",
+        "note": "static archive both executables link; contains the staged-kernel SPIR-V (symbol gated_delta_prefill_recur8_staged_bf16 present in the test binary)"
+      }
+    },
+    "post_receipt_note": "test-only follow-up commit pins MLX_OMARCHY_GDN_RECUR8_R2=0 and asserts kernel ids in the staged cases; the shipped shader/dispatch code is identical, so these hashes still name the measured artifacts"
+  }
 }

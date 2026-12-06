@@ -66,11 +66,16 @@ against `kernel_names.h`): arm A dispatches `kernel=1145` =
 
 ## Provenance
 
-`scripts/mlx_provenance.py` verbatim output in `provenance.json`
+`scripts/mlx_provenance.py` verbatim output heads `provenance.json`
 (`verified=no-mlx`: the bench box runs the C++ harness only, no Python
-wheel). Harness commit: `ba8cb018a` (`git rev-parse HEAD` in the
-worktree that built `omarchy_gdn_maskless_correctness_tests` and
-`bench_recur8_staged`; both linked from objects compiled there).
-Dispatch trace: `MLX_OMARCHY_TRACE_DISPATCH=1` arm A/B pairs captured
-in `receipt-abba2.log` preamble — arm A must name the staged kernel,
-arm B the plain recur8 kernel.
+wheel). Binary identity (full detail in `provenance.json`): harness
+commit `ba8cb018a`, clean detached worktree; `bench_recur8_staged`
+sha256 `1e6867214efa…54151cced2541b`,
+`omarchy_gdn_maskless_correctness_tests` sha256
+`c2a8f0497207…3e9dc74bb53764d071ca6b71fd8035`, `libmlx.a` sha256
+`8c9e608386c3…06823ab6d` — statically linked, no libmlx.so; ldd shows
+system deps only (openblas/stdc++/gfortran/gomp). Dispatch trace:
+`MLX_OMARCHY_TRACE_DISPATCH=1` arm A/B pairs captured in
+`receipt-abba2.log` preamble — arm A submits kernel 1145
+(`GatedDeltaPrefillRecur8StagedBF16`), arm B kernel 1097
+(`GatedDeltaPrefillRecur8BF16`).

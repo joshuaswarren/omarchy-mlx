@@ -12,6 +12,7 @@
 #include <fstream>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "mlx/backend/gpu/device_info.h"
@@ -635,9 +636,13 @@ TEST_CASE("GDN recur8 staged route matches fp64 reference") {
   // The staged kernel (aurora-lily#94 TBLK=16 shared blocking) replaces
   // recur8 inside the same maskless scalar-g route;
   // RECUR8_STAGED=1 makes the selection explicit in case a build
-  // defaults it off. T=129/143 straddle the 16-token block boundary.
+  // defaults it off. RECUR8_R2=0 pins the 128-thread recur8 family:
+  // r2 is default-on on G16S and wins dispatch over staged where its
+  // stricter offsets hold, which would silently skip the staged shader.
+  // T=129/143 straddle the 16-token block boundary.
   EnvGuard guard32("MLX_OMARCHY_GDN_RECUR32", "1");
   EnvGuard guard8("MLX_OMARCHY_GDN_RECUR8", "1");
+  EnvGuard g8r2("MLX_OMARCHY_GDN_RECUR8_R2", "0");
   EnvGuard staged("MLX_OMARCHY_GDN_RECUR8_STAGED", "1");
   Stream stream = gpu_stream();
   for (int rep : {1, 2, 3}) {
@@ -659,9 +664,12 @@ TEST_CASE("GDN recur8 staged is bit-identical to recur8") {
   // Staging changes where the token bytes are read from, not the
   // arithmetic: same inputs under STAGED=1 (shared-memory blocks) and
   // STAGED=0 (direct global loads) must produce the same y and state
-  // bit for bit.
+  // bit for bit. RECUR8_R2=0 keeps the comparison inside the recur8
+  // family — r2 is default-on on G16S and would otherwise replace both
+  // arms, making the equality check vacuous.
   EnvGuard guard32("MLX_OMARCHY_GDN_RECUR32", "1");
   EnvGuard guard8("MLX_OMARCHY_GDN_RECUR8", "1");
+  EnvGuard g8r2("MLX_OMARCHY_GDN_RECUR8_R2", "0");
   Stream stream = gpu_stream();
   auto run_case = [&](int T, int rep) {
     const int Hv = kHk * rep;
@@ -691,14 +699,25 @@ TEST_CASE("GDN recur8 staged is bit-identical to recur8") {
     omarchy::get_command_encoder(stream).synchronize("gdn_staged_inputs");
 
     auto out = fast::gated_delta_update(q, k, v, g, beta, h0, std::nullopt, stream);
-    return std::pair{
-        materialize_f32(out[0], stream), materialize_f32(out[1], stream)};
+    out[0].eval();
+    out[1].eval();
+    omarchy::get_command_encoder(stream).synchronize("gdn_staged_eval");
+    // The scan kernel is the terminal dispatch inside the update;
+    // snapshot it before materialize_f32's own copies overwrite the
+    // counter.
+    const int64_t dispatched =
+        omarchy::trace::counters().last_dispatched_kernel.load();
+    return std::tuple{
+        materialize_f32(out[0], stream),
+        materialize_f32(out[1], stream),
+        dispatched};
   };
   for (int rep : {1, 2}) {
     for (int T : {128, 129, 144, 512, 519}) {
       CAPTURE(T);
       CAPTURE(rep);
-      std::pair<std::vector<float>, std::vector<float>> direct, staged;
+      std::tuple<std::vector<float>, std::vector<float>, int64_t> direct,
+          staged;
       {
         EnvGuard off("MLX_OMARCHY_GDN_RECUR8_STAGED", "0");
         direct = run_case(T, rep);
@@ -707,8 +726,16 @@ TEST_CASE("GDN recur8 staged is bit-identical to recur8") {
         EnvGuard on("MLX_OMARCHY_GDN_RECUR8_STAGED", "1");
         staged = run_case(T, rep);
       }
-      CHECK(direct.first == staged.first);
-      CHECK(direct.second == staged.second);
+      CHECK(
+          std::get<2>(direct) ==
+          static_cast<int64_t>(
+              omarchy::ComputeKernel::GatedDeltaPrefillRecur8BF16));
+      CHECK(
+          std::get<2>(staged) ==
+          static_cast<int64_t>(
+              omarchy::ComputeKernel::GatedDeltaPrefillRecur8StagedBF16));
+      CHECK(std::get<0>(direct) == std::get<0>(staged));
+      CHECK(std::get<1>(direct) == std::get<1>(staged));
     }
   }
 }
