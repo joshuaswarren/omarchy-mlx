@@ -1,0 +1,66 @@
+# GDN prefill recur16 regscan (16 K-lanes x 2 V-cols) — ABBA receipt
+
+Port of aurora-silicon/aurora-lily#94's second regscan shape onto the
+merged staged-KQV base (#1841). Where recur8/staged gives each subgroup
+lane one 8-element K-row x 1 V-column of state, recur16 gives each lane
+8 K-elements x 2 V-columns — four contiguous vec4 state reads per lane
+under omarchy's `[hv][dv][dk]` (transposed from aurora's `[h][k][v]`,
+same register footprint as recur8's 16x1) — and flushes each 16-token
+block of y through shared memory as packed uvec2 stores instead of
+per-lane scalar writes.
+
+- Source commit: `2d3c3ec35` (`w86/gdn-recur16`)
+- Kernel: `GatedDeltaPrefillRecur16BF16`, grid `(Hv, Dv/16)`,
+  128-thread workgroup = 4 subgroups x 32 lanes; TBLK=16 cooperative
+  staging of K/Q/V/g/beta shared with the staged kernel's layout;
+  2 barriers per block
+- Route gate: `gdn_recur8` AND staged-eligible AND
+  `output_offset % 4 == 0`; falls back to `Recur8Staged` otherwise.
+  `MLX_OMARCHY_GDN_RECUR16=0` restores staged (default ON)
+- Chip: Apple M1 Max (16-inch), Omarchy Linux, Honeykrisp/Borealis
+  Vulkan (asahi ICD), subgroup size 32
+- NOT bit-identical to staged: the 16-lane K partition changes the
+  reduction order on the pre-decay state read; y/state match within
+  fp64-derived tolerances (y 0.02, state 2e-4)
+
+## Tests
+
+`omarchy_gdn_maskless_correctness_tests` on-device (`receipt-tests3.log`,
+guard ticket PENDING): new cases "GDN recur16 route matches fp64
+reference" (T sweep 128/129/143/144/352/512/519 incl. block-boundary
+tails, nonzero h0) and "GDN recur16 matches staged + kernel selection"
+(RECUR16=0-vs-1 in-process toggle, `last_dispatched_kernel` asserts
+Recur16 vs Recur8Staged, `check_close` y 0.02 / state 2e-4).
+RESULTS: **PENDING**
+
+## ABBA (matched, interleaved, one process per leg)
+
+`abba.sh` in this directory (receipt log `receipt-abba16.log`); 5 BABA
+pairs per T under `quiet-host` exclusivity. Arm A = recur16
+(`MLX_OMARCHY_GDN_RECUR16=1`), arm B = staged (`=0`); both carry
+`RECUR32=1` + `RECUR8=1` + `RECUR8_R2=0` + `RECUR8_STAGED=1`. Operand
+contract identical to the staged receipt: B=1, scalar f32 g `[1,T,Hv]`,
+bf16 q/k/v/beta, f32 h0 `[1,Hv,128,128]`, Hv=16, maskless.
+
+| T | recur16 med ms/call | staged med ms/call | speedup |
+|---|---|---|---|
+| 128 | PENDING | PENDING | PENDING |
+| 512 | PENDING | PENDING | PENDING |
+| 2048 | PENDING | PENDING | PENDING |
+| 4096 | PENDING | PENDING | PENDING |
+
+Dispatch proof: `MLX_OMARCHY_TRACE_DISPATCH=1` preamble in the same log —
+arm A submits `GatedDeltaPrefillRecur16BF16`, arm B
+`GatedDeltaPrefillRecur8StagedBF16`, identical grid `(Hv=16, Dv/16=8)`.
+
+## Provenance
+
+`scripts/mlx_provenance.py` verbatim output heads `provenance.json`
+(`verified=no-mlx`: the bench box runs the C++ harness only, no Python
+wheel). Binary identity (full detail in `provenance.json`): harness
+commit `2d3c3ec35`, clean detached worktree; `bench_recur8_staged`
+sha256 `e122f9f8397d…010a0a4496d1828797b891f`,
+`omarchy_gdn_maskless_correctness_tests` sha256
+`a9f191e78786…11696f7c31dec`, `libmlx.a` sha256
+`21bfad06ea29…b744e1e87` — statically linked, no libmlx.so; ldd shows
+system deps only (openblas/stdc++/gfortran/gomp).

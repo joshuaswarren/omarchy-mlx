@@ -1,0 +1,32 @@
+{
+  "dist": "mlx-omarchy",
+  "verified": "no-mlx",
+  "mismatch": "mlx is not importable: ModuleNotFoundError: No module named 'mlx'",
+  "files": [],
+  "dist_version": null,
+  "mx_version": null,
+  "version_match": null,
+  "bench_binaries": {
+    "note": "C++-only bench host, no Python wheel to hash against RECORD. Binary identity of every measured executable, the archive they link, and the checkout that built them:",
+    "harness_commit": "2d3c3ec3505a5da9b87614858366dcba1bae1d8e",
+    "harness_commit_short": "2d3c3ec35",
+    "worktree": "detached HEAD at 2d3c3ec35; clean except untracked runner scripts (run-tests16.sh, run-abba16.sh, abba-recur16.sh) and receipt logs",
+    "executables": {
+      "bench_recur8_staged": {
+        "path": "/tmp/bench_recur8_staged",
+        "sha256": "e122f9f8397da5c02f6f68384d935fbbbe9fa70af010a0a4496d1828797b891f",
+        "built_from": "receipts/2026-12-09-m1max-g13c-gdn-recur16/bench_recur8.cpp (same source as the 2026-12-08 recur8 receipt harness; arms selected purely by MLX_OMARCHY_GDN_RECUR16 env)",
+        "link": "static libmlx.a (no libmlx.so in play); dynamic deps system-only: linux-vdso.so.1 libopenblas.so.0 libstdc++.so.6 libm.so.6 libgcc_s.so.1 libc.so.6 ld-linux-aarch64.so.1 libgfortran.so.5 libgomp.so.1"
+      },
+      "omarchy_gdn_maskless_correctness_tests": {
+        "path": ".work/build-doctest/tests/omarchy/omarchy_gdn_maskless_correctness_tests",
+        "sha256": "a9f191e7878633a58765f08c98fc601c16cb1351a75c476f10111696f7c31dec"
+      },
+      "libmlx.a": {
+        "path": ".work/build-doctest/libmlx.a",
+        "sha256": "21bfad06ea2971c7c2b46ec3db6b8ac802c5f3a4b8b6e34b2fe94c4b744e1e87",
+        "note": "static archive both executables link; contains the recur16 SPIR-V (string gated_delta_prefill_recur16_bf16 present in the bench binary)"
+      }
+    }
+  }
+}
