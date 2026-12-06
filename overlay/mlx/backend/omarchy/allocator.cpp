@@ -787,12 +787,12 @@ Buffer VulkanAllocator::malloc(size_t size) {
     // again with the fallback type. (35B oQ4e-mtp on G13C hit exactly
     // this: heap[0] 21 GiB budget vs a ~20 GB weight load.)
     const uint32_t host_type = staging_memory_type(
-        reqs.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        dev.memory_properties(), reqs.memoryTypeBits);
     if (host_type != UINT32_MAX) {
       type_index = host_type;
       buf->device_local = false;
       buf->coherent =
-          (memory.memoryTypes[host_type].propertyFlags &
+          (dev.memory_properties().memoryTypes[host_type].propertyFlags &
            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
       mai.memoryTypeIndex = host_type;
       alloc_result = VK_SUCCESS;
