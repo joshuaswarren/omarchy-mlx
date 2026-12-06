@@ -2382,6 +2382,15 @@ enum class ComputeKernel : uint16_t {
   // before Count.
   FastAddLayerNormF32Sg,
 
+  // Fused Qwen4 hyper-connection mixer pair (HcResidualMix):
+  // HcMixDownGateBF16 (shaders/hc_mix_down_gate.comp, 256 lanes) folds the
+  // group RMSNorm + Q8-g64 affine GEMV + silu/sigmoid gate epilogue into
+  // one dispatch writing normed/u/inject; HcMixUpCombineBF16
+  // (shaders/hc_mix_up_combine.comp, 256 lanes) folds the second Q8-g64
+  // GEMV + sigmoid*normed mean combine into one dispatch writing mixed.
+  // Appended before Count.
+  HcMixDownGateBF16,
+  HcMixUpCombineBF16,
   Count,
 };
 

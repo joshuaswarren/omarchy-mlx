@@ -293,6 +293,11 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # against the fully patched fast.h / fast.cpp.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-gdn-conv-delta.patch"
+# Fused Qwen4 hyper-connection mixer (fast::hc_residual_mix). Written
+# against the fully patched fast.h / fast.cpp / fast_primitives.h; the
+# omarchy eval and the two fused kernels live in overlay/.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-hc-residual-mix.patch"
 # Fused Inkling-2 decode glue primitives (Track A).
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-inkling-glue.patch"

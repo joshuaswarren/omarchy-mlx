@@ -1,0 +1,197 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused hyper-connection mixer front half (HcResidualMix, qwen4_exp
+// GatedResidual): group RMSNorm of the hyper vector + Q8-g64 affine GEMV
+// producing the lowrank u and the inject taps, one dispatch.
+//
+//   normed[i] = bf16( hyper[i] * rsqrt(mean_g(hyper^2) + eps) * norm_w[i] )
+//   down[o]   = sum_i normed[i] * (q8[o,i]*scale[o,i/64] + bias[o,i/64])
+//   u[o]      = silu(down[o]/hc)               for o <  lowrank
+//   inject[j] = 2*sigmoid(down[lowrank+j]/hc)  for j <  hc
+//
+// Grid: n_wg workgroups x 256 lanes (8 subgroups). Every workgroup recomputes
+// the norm redundantly into shared and writes its own 256-element normed
+// slice; output rows are spread so subgroup s of workgroup w owns row
+// w*8+s plus every n_wg*8-th row after that.
+
+#version 460
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Hyper {
+  uint16_t v[];
+} hyper;
+layout(set = 0, binding = 1, std430) readonly buffer NormW {
+  uint16_t v[];
+} norm_w;
+layout(set = 0, binding = 2, std430) readonly buffer WD {
+  uint v[];
+} w_d;
+layout(set = 0, binding = 3, std430) readonly buffer SD {
+  uint16_t v[];
+} s_d;
+layout(set = 0, binding = 4, std430) readonly buffer BD {
+  uint16_t v[];
+} b_d;
+layout(set = 0, binding = 5, std430) writeonly buffer Normed {
+  uint16_t v[];
+} normed_out;
+layout(set = 0, binding = 6, std430) writeonly buffer UOut {
+  uint16_t v[];
+} u_out;
+layout(set = 0, binding = 7, std430) writeonly buffer Inject {
+  uint16_t v[];
+} inject_out;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;       // row_words (hc*d/4)
+  uint aux_offset;
+  uint matrix_m;       // down rows = lowrank + hc
+  uint matrix_n;       // hc*d
+  uint matrix_k;       // groups per row = hc*d/64
+  uint flags;          // total subgroup count = n_wg * 8
+  float alpha;         // eps
+  float beta_f;
+  uint dims;
+  uint shape[4];       // d, hc, lowrank, n_wg
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+float bf16_load(uint16_t bits) {
+  return uintBitsToFloat(uint(bits) << 16u);
+}
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+// Exact float(b) for a byte b in [0, 255] (same trick as qmm_vec's Q8_BYTE).
+float q8_byte(uint p, uint shift) {
+  uint lshift = shift >= 16u ? shift - 16u : shift;
+  uint lp = shift >= 16u ? p >> 16u : p;
+  return uintBitsToFloat((lp & (0xffu << lshift)) + ((150u - lshift) << 23u)) -
+      uintBitsToFloat((150u - lshift) << 23u);
+}
+
+shared float ssq_sh[256];
+shared float rs_sh[32];
+shared float n_sh[8192];
+
+void main() {
+  const uint d = params.shape[0];
+  const uint hc = params.shape[1];
+  const uint lowrank = params.shape[2];
+  const uint n_wg = params.shape[3];
+  const uint hd = params.matrix_n;
+  const uint row_words = params.aux_size;
+  const uint wg = gl_WorkGroupID.x;
+  const uint lane = gl_LocalInvocationID.x;
+  const uint elems_per_lane = hd / 256u;   // <= 32; stripes never straddle a group
+
+  // Phase A: per-lane stripe sum of squares -> group rsqrt -> shared
+  // normed already bf16-rounded (the value the unfused GEMV consumes).
+  const uint base = lane * elems_per_lane;
+  const uint g = base / d;
+  float ssq = 0.0;
+  float xvals[32];
+  for (uint e = 0u; e < elems_per_lane; ++e) {
+    float x = bf16_load(hyper.v[base + e]);
+    xvals[e] = x;
+    ssq = fma(x, x, ssq);
+  }
+  ssq_sh[lane] = ssq;
+  barrier();
+  if (lane < hc) {
+    const uint lpg = 256u / hc;
+    float s = 0.0;
+    for (uint j = 0u; j < lpg; ++j) {
+      s += ssq_sh[lane * lpg + j];
+    }
+    rs_sh[lane] = 1.0 / sqrt(s / float(d) + params.alpha);
+  }
+  barrier();
+  const float rs_own = rs_sh[g];
+  for (uint e = 0u; e < elems_per_lane; ++e) {
+    // rms_norm(x, None) then * weight: two separate bf16 roundings.
+    const float n1 = bf16_load(bf16_store(xvals[e] * rs_own));
+    n_sh[base + e] = bf16_load(bf16_store(n1 * bf16_load(norm_w.v[base + e])));
+  }
+  barrier();
+  // Partitioned normed output write: WG w covers [w*hd/n_wg, +hd/n_wg).
+  const uint w0 = wg * (hd / n_wg);
+  for (uint i = w0 + lane; i < w0 + hd / n_wg; i += 256u) {
+    normed_out.v[i] = bf16_store(n_sh[i]);
+  }
+
+  // Phase B: each subgroup owns output rows sg + k*total_sg. Lane's
+  // contiguous stripe is stripe/64 whole dequant groups, so the per-group
+  // epilogue matches the word kernels' fma(scale, dot, sum*bias).
+  const uint sg = gl_SubgroupID;
+  const uint sgl = gl_SubgroupInvocationID;
+  const uint total_sg = params.flags;
+  const uint stripe = hd / 32u;
+  const uint groups_per_row = params.matrix_k;
+  const uint row0 = wg * 8u + sg;
+  for (uint o = row0; o < params.matrix_m; o += total_sg) {
+    float acc = 0.0;
+    const uint sb = sgl * stripe;
+    for (uint gi = 0u; gi < stripe / 64u; ++gi) {
+      const uint ebase = sb + gi * 64u;
+      const uint group = ebase / 64u;
+      const float scale = bf16_load(s_d.v[o * groups_per_row + group]);
+      const float bias = bf16_load(b_d.v[o * groups_per_row + group]);
+      float dot = 0.0;
+      float xsum = 0.0;
+      for (uint e = 0u; e < 16u; ++e) {
+        const uint word = w_d.v[o * row_words + ebase / 4u + e];
+        const uint i0 = ebase + e * 4u;
+        const float x0 = n_sh[i0];
+        const float x1 = n_sh[i0 + 1u];
+        const float x2 = n_sh[i0 + 2u];
+        const float x3 = n_sh[i0 + 3u];
+        xsum += x0;
+        xsum += x1;
+        xsum += x2;
+        xsum += x3;
+        dot = fma(x3, q8_byte(word, 24u),
+              fma(x2, q8_byte(word, 16u),
+                  fma(x1, q8_byte(word, 8u), x0 * q8_byte(word, 0u))));
+      }
+      precise float bias_term = xsum * bias;
+      acc += fma(scale, dot, bias_term);
+    }
+    acc = subgroupAdd(acc);
+    if (sgl == 0u) {
+      // down rounds to bf16 (GEMV output), /hc is a bf16 divide, and the
+      // silu/sigmoid chain evaluates each op through bf16 again.
+      const float vh = bf16_load(bf16_store(bf16_load(bf16_store(acc)) / float(hc)));
+      const float sg = bf16_load(bf16_store(1.0 / (1.0 + exp(-vh))));
+      if (o < lowrank) {
+        u_out.v[o] = bf16_store(vh * sg);
+      } else {
+        inject_out.v[o - lowrank] = bf16_store(2.0 * sg);
+      }
+    }
+  }
+}
