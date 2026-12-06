@@ -110,11 +110,12 @@ per row).
 
 ## Quiescent interleaved ABBA (max-of-3, GB/s, `=0` scalar vs `=1` gate vs `=2` forced, same build)
 
-Measured under an idle-guard ticket on jw16 (16-inch M1 Max, G13C) with
-the `quiet-host` marker: `darkhorse.service` paused for the window, the
+Measured under an idle-guard ticket on the lab M1 Max host (16-inch,
+G13C) with the `quiet-host` marker: the background serving workload
+paused for the window, the
 supervisor's settle gate required runnable < 0.5 before starting, and
 the run's own audit found **zero concurrent Vulkan work** — the only
-non-compositor fd holder was an idle `llama-server` whose CPU delta
+non-compositor fd holder was an idle model-serving process whose CPU delta
 stayed 0 jiffies across the whole run (`FOREIGN-GPU-USED count=0`). A
 first sweep under `flock` beside bursty Vulkan serving traffic inflated
 every delta (e.g. 8192x384 bf16 read +90% there, +9% here); those
@@ -203,7 +204,7 @@ rows the grid is too small to fill the device, hence the floor.
 ## Exact command
 
 The quiescent ABBA ran under an idle-guard ticket (10-minute cap,
-`quiet-host` marker → `darkhorse.service` paused, settle gate
+`quiet-host` marker → background serving workload paused, settle gate
 runnable < 0.5, whole-host `/tmp/m1-gpu.lock` serialization against
 other lanes' tickets):
 
@@ -218,7 +219,7 @@ default gate / `2` forced), 40 timed iterations after a 15-iteration
 warmup around `mx.eval`, min-of-40 per rep, max-of-3 reps, GB/s =
 (x read once for cache-bound accounting + output written) / time. It
 prints a `/dev/dri/render*` fd-holder audit plus each holder's
-CPU-jiffies delta and the `:8093` established-connection count — the
+CPU-jiffies delta and its established client-connection count — the
 quiescence evidence above. Bit-identity: `~/ln_dump.py` writes `.npz`
 dumps per arm; compared with `numpy.array_equal` on raw bits.
 
