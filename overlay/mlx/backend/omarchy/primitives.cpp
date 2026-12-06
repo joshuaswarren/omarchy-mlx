@@ -126,6 +126,17 @@ void rope_trig_gate(
 
 namespace mlx::core {
 
+// Chunked long-row softmax, defined with the chunked-route helpers below
+// (vocab_tail_chunked_default, chunked_row_chunks). Returns false when the
+// row does not take the chunked route.
+static bool dispatch_softmax_chunked(
+    const std::string& name,
+    const array& src,
+    array& out,
+    omarchy::CommandEncoder& encoder,
+    const omarchy::ComputeParams& params,
+    uint32_t output_size);
+
 namespace {
 
 // Width/rows dispatch guard for the Apple row reduction, measured on a 16-inch M1 Max
@@ -3418,6 +3429,7 @@ void dispatch_sort_any_axis(
 // length minus query length and may be negative when the query outgrew
 // the key (a ragged causal decode tail), so it can not double as the
 // mode sentinel.
+
 void dispatch_softmax(
     const std::string& name,
     const array& input,
@@ -3450,6 +3462,17 @@ void dispatch_softmax(
   params.output_size = output_size;
   params.lhs_offset = checked_item_offset(src, src.size(), name, out);
   params.output_offset = checked_item_offset(out, out.size(), name, out);
+  // Chunked long-row softmax: one wide row (a 248320-wide logits row, say)
+  // puts all of softmax_suffix.comp's work on a single 256-lane workgroup.
+  // With no sinks and no causal masking, softmax(x) = exp(x - m) / s rides
+  // the existing logsumexp_chunk kernel plus a (max, sum) merge and a
+  // grid-parallel normalize pass. The sg32 kernel covers the opposite end
+  // (row_length <= 512, many rows), so the two routes never overlap.
+  if (sinks == nullptr && !causal &&
+      dispatch_softmax_chunked(
+          name, src, out, encoder, params, output_size)) {
+    return;
+  }
   std::optional<array> dense_sinks_in;
   std::optional<array> dense_sinks;
   if (sinks != nullptr) {
@@ -6836,6 +6859,103 @@ static uint32_t chunked_row_chunks(size_t row_length, size_t rows) {
   return rows * chunks <= omarchy::kMaxComputeGroupCountX
       ? static_cast<uint32_t>(chunks)
       : 0;
+}
+
+// softmax(x) = exp(x - m) / s over the chunked vocab-tail route: phase 1
+// is the logsumexp_chunk kernel (the per-chunk (max, sum-of-exp) pair),
+// phase 2 merges a row's pairs into its float32 (m, s) vec2 in
+// softmax_mscombine.comp, phase 3 is the grid-parallel normalize pass in
+// softmax_normalize.comp. The result differs from the single-workgroup
+// kernel only in summation order: the per-chunk partial sums combine in a
+// fixed order instead of the serial row walk — the reduce_row.comp
+// precedent for a non-bit-equal parallel row order. Returns false when
+// the row does not take the chunked route, so the caller falls back to
+// softmax_suffix.comp.
+static bool dispatch_softmax_chunked(
+    const std::string& name,
+    const array& src,
+    array& out,
+    omarchy::CommandEncoder& encoder,
+    const omarchy::ComputeParams& params,
+    uint32_t output_size) {
+  if (src.dtype() != float32 && src.dtype() != float16 &&
+      src.dtype() != bfloat16) {
+    return false;
+  }
+  size_t row_length = params.reduce_size;
+  uint32_t chunks = chunked_flag_enabled(
+                        "MLX_OMARCHY_SOFTMAX_CHUNKED",
+                        omarchy::vocab_tail_chunked_default(encoder.device().capabilities().device_name))
+      ? chunked_row_chunks(row_length, output_size)
+      : 0;
+  if (chunks == 0) {
+    return false;
+  }
+  // Phase 1: one (max, sum of exp) pair per (row, chunk).
+  array partials(
+      Shape{static_cast<int>(output_size * chunks * 2)},
+      float32,
+      nullptr,
+      {});
+  partials.set_data(allocate_omarchy(partials.nbytes()));
+  // Phase 2 keeps (row max, row sum) as a vec2 per row: folding them into
+  // lse = m + log s here would round s away for large finite m (a row of
+  // 1e9 constants gives lse == 1e9 and the normalize stores 1, not 1/s).
+  array ms(Shape{static_cast<int>(output_size * 2)}, float32, nullptr, {});
+  ms.set_data(allocate_omarchy(ms.nbytes()));
+  omarchy::ComputeParams chunk_params = params;
+  chunk_params.flags = 0;
+  chunk_params.matrix_m = static_cast<uint32_t>(kChunkedRowChunk);
+  chunk_params.matrix_n = chunks;
+  std::array<omarchy::ComputeBinding, 2> chunk_bindings{
+      binding(src), binding(partials)};
+  encoder.dispatch_compute(
+      select_float_kernel(
+          src.dtype(),
+          omarchy::ComputeKernel::LogSumExpChunkF32,
+          omarchy::ComputeKernel::LogSumExpChunkF16,
+          omarchy::ComputeKernel::LogSumExpChunkBF16),
+      chunk_bindings,
+      chunk_params,
+      output_size * chunks);
+  // Phase 2: merge each row's pairs into its (max, sum) vec2. The ms
+  // buffer is a fresh dense f32 pair vector, so the combine writes at
+  // offset 0.
+  omarchy::ComputeParams combine_params = params;
+  combine_params.flags = 0;
+  combine_params.count = output_size;
+  combine_params.output_size = output_size;
+  combine_params.matrix_m = static_cast<uint32_t>(kChunkedRowChunk);
+  combine_params.matrix_n = chunks;
+  combine_params.output_offset = 0;
+  std::array<omarchy::ComputeBinding, 2> combine_bindings{
+      binding(partials), binding(ms)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::SoftmaxMsCombineF32,
+      combine_bindings,
+      combine_params,
+      output_size);
+  // Phase 3: out[i] = exp(x[i] - m[row]) / s[row] grid-stride over every
+  // element.
+  omarchy::ComputeParams norm_params = params;
+  norm_params.flags = 0;
+  norm_params.count = checked_u32(src.size(), name, out);
+  norm_params.output_size = output_size;
+  norm_params.rhs_offset = 0;
+  std::array<omarchy::ComputeBinding, 3> norm_bindings{
+      binding(src), binding(ms), binding(out)};
+  encoder.dispatch_compute(
+      select_float_kernel(
+          out.dtype(),
+          omarchy::ComputeKernel::SoftmaxNormalizeF32,
+          omarchy::ComputeKernel::SoftmaxNormalizeF16,
+          omarchy::ComputeKernel::SoftmaxNormalizeBF16),
+      norm_bindings,
+      norm_params,
+      std::min(norm_params.count, omarchy::kMaxComputeGroupCountX));
+  encoder.add_temporary(partials);
+  encoder.add_temporary(ms);
+  return true;
 }
 
 void dispatch_arg_reduce_suffix(
