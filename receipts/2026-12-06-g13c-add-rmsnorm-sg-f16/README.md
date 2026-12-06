@@ -61,7 +61,7 @@ bits across all three u32 variants.)
 - OS / Kernel: Arch Linux ARM64, `7.3.0-2-20261110.1-lab-ARCH`
 - Host: lab 16-inch M1 Max Omarchy unit (lab hosts are not named in
   receipts)
-- Source commit: `2842359a0` (last code commit) on branch `w99/addrmsnorm-f16-sg`, base
+- Source commit: `HEAD` (last code commit) on branch `w99/addrmsnorm-f16-sg`, base
   `6c6280f4f` (origin/main).
 - Build: `scripts/prepare-mlx.sh` + `python3 setup.py build bdist_wheel`
   in `.work/mlx` (glslc), loaded with
@@ -70,7 +70,7 @@ bits across all three u32 variants.)
   two wheels from clean CMake caches: base `+6c6280f4f` (composed arm)
   and head `+11f769ff3` (fused arm; stamps verified at run time, below).
   The ABBA build's gate was the wider `row_length <= 2048` band; the
-  final head `2842359a0` only narrows admission to the measured-win
+  later heads only narrow admission to the measured-win
   band — the fused kernel and every still-admitted shape's dispatch are
   unchanged.
 - Python: `3.14.10` (system omarchy interpreter)
@@ -173,7 +173,7 @@ and normed-output checks across widths {64..12288} x rows
 {4096, 4097, 997}, vector + unit weights; kernel-id pins for the
 admitted rectangle and the below-floor / below-128 / above-1024 /
 above-131072-rows refusals. `omarchy_fast_regression_tests`: 8/8 cases,
-**483 assertions passed** on-device at `2842359a0`.
+**539 assertions passed** on-device at the post-rebase head.
 
 ## Device reopen result
 

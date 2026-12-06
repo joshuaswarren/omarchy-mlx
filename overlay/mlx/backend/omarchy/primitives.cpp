@@ -17665,8 +17665,9 @@ bool dispatch_add_norm_pair(
         caps,
         use_f16_sg,
         "FastAddRmsNormF16Sg",
-        "shader_float16+storage_buffer_16bit_access+subgroup32+SHUFFLE",
+        "shader_float16+storage_buffer_16bit_access+subgroup_ext_types+subgroup32+SHUFFLE",
         hw.shader_float16 && hw.storage_buffer_16bit_access &&
+            hw.shader_subgroup_extended_types &&
             (hw.subgroup_size == 32u ||
              hw.subgroup_size_32_admitted_max_wg >= 128u) &&
             (hw.subgroup_operations & kAddNormF16SgOps) == kAddNormF16SgOps);
