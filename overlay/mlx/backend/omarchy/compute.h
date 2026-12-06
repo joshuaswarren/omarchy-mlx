@@ -2295,6 +2295,12 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeNativeOutgateBF16Hd192,
   SdpaDecodeNativeOutgateBF16Hd224,
   SdpaDecodeNativeOutgateBF16Hd256,
+  // Index-tracking row Min/Max (reduce_row_extreme.comp): the
+  // (value, index) pair reproduces the serial latest-index tie rule.
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  ReduceRowExtremeF32,
+  ReduceRowExtremeF16,
+  ReduceRowExtremeBF16,
   Count,
 };
 

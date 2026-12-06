@@ -1,0 +1,163 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Row Min/Max over the last axes of a row-contiguous float input: one
+// workgroup (256 invocations) reduces one output row, then a grid-stride
+// loop moves to the next row. This is reduce_row.comp's layout with index
+// tracking: each invocation keeps the row-local index of its current best,
+// and ties resolve to the highest index — the serial kernels'
+// acc > next ? acc : next keeps the later operand on equal values.
+//
+// Why the index matters: the serial kernels (reduce_suffix.comp,
+// reduce_general.comp) scan v > acc ? v : acc, so the EARLIEST maximum
+// wins — including the +0/-0 pair, which compares equal but carries
+// different bits. A lane-strided value tree keeps the lower lane's
+// survivor on a tie, and the lower lane does not always hold the lower
+// row index (a row [+0@200, -0@300] keeps -0 under lanes 44 and 200).
+// Tracking (value, index) makes the winner the earliest-indexed extreme,
+// bit-identical to the serial scan for every input. The same rule covers
+// NaN: the earliest NaN poisons, as upstream's serial combine does.
+//
+// The order is fixed by the shader and does not depend on the subgroup
+// size or on the dispatch width: (extreme value, lowest index) is a
+// total order, so any folding order yields the same pair.
+//
+// Operations follow ReduceOperation in primitives.cpp: 2 Min, 3 Max
+// (Sum keeps reduce_row.comp; Prod and the integer types keep the
+// general kernel).
+//
+// Variants: float32 (default), -DUSE_FP16, -DUSE_BF16. The comparison
+// runs on the widened float32 value; 16-bit storage never narrows a
+// partial and the winner round-trips exactly through STORE_OUTPUT.
+#version 460
+
+#ifdef USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define STORAGE_TYPE float16_t
+#define LOAD_VALUE(x) float(x)
+#define STORE_OUTPUT(v) float16_t(v)
+#elif defined(USE_BF16)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define STORAGE_TYPE uint16_t
+#define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+#define STORE_OUTPUT(v) bf16_store(v)
+#else
+#define STORAGE_TYPE float
+#define LOAD_VALUE(x) float(x)
+#define STORE_OUTPUT(v) STORAGE_TYPE(v)
+#endif
+
+#define MAX_SENTINEL uintBitsToFloat(0x7f800000u)
+#define MIN_SENTINEL uintBitsToFloat(0xff800000u)
+#define NO_INDEX 0xFFFFFFFFu
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Input {
+  STORAGE_TYPE values[];
+} input_data;
+layout(set = 0, binding = 1, std430) writeonly buffer Output {
+  STORAGE_TYPE values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+} params;
+
+shared float vpart[256];
+shared uint ipart[256];
+
+// Winner of (av, ai) versus (bv, bi) under the serial tie rule: the
+// serial combine is acc > next ? acc : next (mirrored for Min), so an
+// equal value takes the LATER index — a row [+0@200, -0@300] returns
+// -0. NaN behaves differently: acc NaN sticks, so the earliest NaN
+// poisons. Matches combine() in reduce_suffix.comp / reduce_general.comp
+// applied to elements visited in row order.
+bool takes(uint op, float bv, uint bi, float av, uint ai) {
+  bool b_nan = isnan(bv);
+  bool a_nan = isnan(av);
+  if (a_nan || b_nan) {
+    return b_nan && (!a_nan || bi < ai);
+  }
+  if (op == 2u) {
+    return (bv < av) || (bv == av && bi > ai);
+  }
+  return (bv > av) || (bv == av && bi > ai);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint n = params.reduce_size;
+  uint op = params.operation;
+  float seed = op == 2u ? MAX_SENTINEL : MIN_SENTINEL;
+  for (uint row = gl_WorkGroupID.x; row < params.output_size;
+       row += gl_NumWorkGroups.x) {
+    uint base = params.lhs_offset + row * n;
+    float a0 = seed, a1 = seed, a2 = seed, a3 = seed;
+    uint i0 = NO_INDEX, i1 = NO_INDEX, i2 = NO_INDEX, i3 = NO_INDEX;
+    uint i = tid;
+    for (; i + 768u < n; i += 1024u) {
+      float v0 = LOAD_VALUE(input_data.values[base + i]);
+      float v1 = LOAD_VALUE(input_data.values[base + i + 256u]);
+      float v2 = LOAD_VALUE(input_data.values[base + i + 512u]);
+      float v3 = LOAD_VALUE(input_data.values[base + i + 768u]);
+      if (takes(op, v0, i, a0, i0)) { a0 = v0; i0 = i; }
+      if (takes(op, v1, i + 256u, a1, i1)) { a1 = v1; i1 = i + 256u; }
+      if (takes(op, v2, i + 512u, a2, i2)) { a2 = v2; i2 = i + 512u; }
+      if (takes(op, v3, i + 768u, a3, i3)) { a3 = v3; i3 = i + 768u; }
+    }
+    for (; i < n; i += 256u) {
+      float v = LOAD_VALUE(input_data.values[base + i]);
+      if (takes(op, v, i, a0, i0)) { a0 = v; i0 = i; }
+    }
+    // Fold the four accumulators: the order is irrelevant because
+    // (extreme value, latest index; earliest NaN) is a total order.
+    if (takes(op, a1, i1, a0, i0)) { a0 = a1; i0 = i1; }
+    if (takes(op, a3, i3, a2, i2)) { a2 = a3; i2 = i3; }
+    if (takes(op, a2, i2, a0, i0)) { a0 = a2; i0 = i2; }
+    vpart[tid] = a0;
+    ipart[tid] = i0;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+      if (tid < stride) {
+        uint li = ipart[tid];
+        float lv = vpart[tid];
+        uint ri = ipart[tid + stride];
+        float rv = vpart[tid + stride];
+        if (takes(op, rv, ri, lv, li)) {
+          vpart[tid] = rv;
+          ipart[tid] = ri;
+        }
+      }
+      barrier();
+    }
+    if (tid == 0u) {
+      output_data.values[params.output_offset + row] =
+          STORE_OUTPUT(vpart[0]);
+    }
+    barrier();
+  }
+}
