@@ -985,11 +985,19 @@ inline bool gdn_conv_dvsplit_default(const std::string& device_name) {
 // Measured on Apple M2 Max (G14C B1) Qwen3.5-9B-MLX-4bit ctx=512 (3-pair ABBA,
 // DEFER_TOKENS=0, identical greedy token IDs): +5.12% (53.71 -> 56.50 tok/s,
 // -0.919 ms/tok, 3/3 wins).
-// Default on G14C, G13C, G16G, and G16S for f32-A_log native GQA decode (hk != hv);
-// MLX_OMARCHY_GDN_DECODE_COALESCED=0 disables.
+// Measured on Apple M1 (G13G B1) Qwen3.5-9B-MLX-4bit ctx=512 (3-pair mirrored
+// ABBA): neutral on its own (~+0.7%, within pair noise); Sg32 vs Pf state
+// differs <=3e-8 f32 but greedy token IDs are identical over 65-token runs.
+// Enabling here is the prerequisite for gdn_conv_coalesced_f32a_default: the
+// fused conv+delta+norm Sg32 kernel is bit-exact against this Sg32 delta, not
+// against PfComposedGqa. G13G admission is f32-A_log only: the bf16 A_log
+// raw-gates route keeps its measured kernel until separately validated.
+// Default on G14C, G13G (f32 A_log), G13C, G13D, G16G, and G16S for native GQA
+// decode (hk != hv); MLX_OMARCHY_GDN_DECODE_COALESCED=0 disables.
 inline bool gdn_decode_coalesced_default(
-    const std::string& device_name, int hk, int hv) {
+    const std::string& device_name, int hk, int hv, bool a_log_f32 = true) {
   return (device_name.find("G14C") != std::string::npos ||
+          (a_log_f32 && device_name.find("G13G") != std::string::npos) ||
           (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
           device_name.find("G16G") != std::string::npos ||
           device_name.find("G16S") != std::string::npos) &&

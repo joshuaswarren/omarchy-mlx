@@ -21166,7 +21166,8 @@ void GatedDeltaUpdate::eval_gpu(
       decode_path_override("MLX_OMARCHY_GDN_DECODE_TILE") < 0 &&
       !pf_gqa_off &&
       omarchy::gdn_decode_coalesced_default(
-          encoder.device().capabilities().device_name, Hk, Hv);
+          encoder.device().capabilities().device_name, Hk, Hv,
+          A_log.dtype() == float32);
   const bool gdn_dec_coal_on = gdn_dec_coal_set
       ? (std::strcmp(gdn_dec_coal_env, "0") != 0)
       : gdn_dec_coal_default_route;
