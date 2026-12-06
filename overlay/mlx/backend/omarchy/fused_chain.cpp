@@ -1969,6 +1969,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_MERGE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_P1KV"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_QROPE"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_ONEDISP"));
   mix_env(omarchy::env_str("MLX_OMARCHY_FUSED_TRIO"));
   mix_env(omarchy::env_str("MLX_OMARCHY_ROPE_NORM_PAIR"));
   mix_env(omarchy::env_str("MLX_OMARCHY_NORM_PAIR128"));
@@ -11012,12 +11013,26 @@ bool norm_norm_pair_enabled(const std::string& device_name) {
   return norm_pair128_default_part(device_name);
 }
 
+// One-dispatch decode SDPA opt-in (omarchy-mlx#985): when set non-"0" the
+// SDPA folds defer so ScaledDotProductAttention::eval_gpu can check its
+// onedisp gate. "0" or unset keeps them.
+static bool sdpa_onedisp_requested() {
+  const char* v = omarchy::env_str("MLX_OMARCHY_SDPA_ONEDISP");
+  return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
 bool sdpa_online_rope_enabled(
     const CapabilityReport& caps,
     uint32_t k_len,
     int head_dim,
     bool has_outgate) {
   if (!fused_chain_enabled() || (head_dim != 128 && head_dim != 256)) {
+    return false;
+  }
+  // An explicit one-dispatch request defers: this fold claims the node
+  // before ScaledDotProductAttention::eval_gpu can check its onedisp gate
+  // (omarchy-mlx#985).
+  if (sdpa_onedisp_requested()) {
     return false;
   }
   const uint32_t min_shared = head_dim == 256 ? 17152u : 16896u;
@@ -11073,6 +11088,9 @@ bool sdpa_split_qrope_enabled(
     uint32_t k_len,
     int head_dim) {
   if (!fused_chain_enabled() || head_dim != 128) {
+    return false;
+  }
+  if (sdpa_onedisp_requested()) {
     return false;
   }
   const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_QROPE");
@@ -11446,6 +11464,11 @@ void commit_sdpa_transpose_out(const array& out) {
 }
 
 bool sdpa_outgate_enabled(const CapabilityReport& caps) {
+  // An explicit one-dispatch request defers: the planned outgate epilogue
+  // would never fire inside the onedisp dispatch (omarchy-mlx#985).
+  if (sdpa_onedisp_requested()) {
+    return false;
+  }
   const char* v = omarchy::env_str("MLX_OMARCHY_SDPA_OUTGATE");
   if (v != nullptr && *v != '\0') {
     return !(v[0] == '0' && v[1] == '\0');
@@ -11462,6 +11485,12 @@ bool inkling_mg_batch_enabled(const CapabilityReport& caps) {
 }
 
 bool sdpa_transpose_enabled(const CapabilityReport& caps) {
+  // An explicit one-dispatch request defers: the onedisp dispatch writes
+  // the head-major layout, so the transposed-store plan must not bind
+  // (omarchy-mlx#985).
+  if (sdpa_onedisp_requested()) {
+    return false;
+  }
   const char* v = omarchy::env_str("MLX_OMARCHY_SDPA_TRANSPOSE");
   if (v != nullptr && *v != '\0') {
     return !(v[0] == '0' && v[1] == '\0');
