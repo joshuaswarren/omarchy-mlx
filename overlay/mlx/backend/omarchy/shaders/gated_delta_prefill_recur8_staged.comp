@@ -1,0 +1,214 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Cooperative shared-memory staging on top of the recur8 lanes_8
+// prefill scan (aurora-silicon/aurora-lily#94's TBLK blocking): every
+// (head, t) token row of K, Q, V is read by all sixteen state rows a
+// 128-thread workgroup carries, so the plain kernel fetches the same
+// 512-byte row sixteen times as scalar u16 loads. Here the whole
+// workgroup stages a 16-token block into shared memory once — K, Q and
+// V as coalesced u32 (two packed bf16) reads, g and beta one scalar
+// each — then the per-token recurrence reads its own slice out of
+// shared memory:
+//
+//   stage K/Q/V/g/beta for tokens t0..t0+TBLK  (2 barriers / block)
+//   state *= g                          (scalar decay per head)
+//   kv     = xor8(sum state * k)        (3-step shuffle tree, unchanged)
+//   delta  = (v - kv) * beta
+//   state += k * delta
+//   o      = xor8(sum state * q)
+//   row-lane 0 stores y as bf16 RNE
+//
+// Bit-identical to GatedDeltaPrefillRecur8BF16: staging changes where
+// the bytes are read from, never the values, the fma order or the
+// reduction trees. Dispatch (primitives.cpp) selects this kernel inside
+// the recur8 route on even K/Q/V element offsets;
+// MLX_OMARCHY_GDN_RECUR8_STAGED=0 restores recur8 for A/B. Masked
+// prefills keep the MASKED recur32 build exactly as recur8 does.
+//
+// Shared footprint: 3 * TBLK * 128 u16 + TBLK (f32 + u16) = 12,384 B.
+
+#version 460
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Dk is 128 by the dispatch contract (GatedDeltaUpdate::use_fallback);
+// 8 lanes per row by the lanes_8 mapping, so each lane owns
+// Dk / 8 = 16 state elements (four vec4s, like the Metal kernel's
+// float4 state[4]).
+#define DK 128u
+#define RLANES 8u
+#define SLICE (DK / RLANES)
+#define ROWS_PER_SG 4u
+#define WG_THREADS 128u
+#define ROWS_PER_WG (WG_THREADS / RLANES)
+#define TBLK 16u
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer QBuf  { uint     v[]; } q_buf;
+layout(set = 0, binding = 1, std430) readonly buffer KBuf  { uint     v[]; } k_buf;
+layout(set = 0, binding = 2, std430) readonly buffer VBuf  { uint     v[]; } v_buf;
+layout(set = 0, binding = 3, std430) readonly buffer GBuf  { uint16_t v[]; } g_buf;
+layout(set = 0, binding = 4, std430) readonly buffer BBuf  { uint16_t v[]; } b_buf;
+layout(set = 0, binding = 5, std430) readonly buffer SIn    { vec4     v[]; } s_in;
+layout(set = 0, binding = 6, std430) writeonly buffer YBuf { uint16_t v[]; } y_buf;
+layout(set = 0, binding = 7, std430) buffer         SOut { vec4     v[]; } s_out;
+layout(set = 0, binding = 8, std430) readonly buffer MBuf  { uint8_t  v[]; } m_buf;
+layout(set = 0, binding = 9, std430) readonly buffer GBufF { float    v[]; } g_buf_f;
+layout(set = 0, binding = 10, std430) buffer         Snap   { float    v[]; } snap;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;   // Dk
+  uint matrix_n;   // Dv
+  uint matrix_k;   // Hv
+  uint flags;      // bit2: g is f32 (scalar-g route only)
+  float alpha;
+  float beta_f;
+  uint dims;       // T
+  uint shape[4];   // [0]=g offset, [1]=h0 offset, [2]=hf offset, [3]=mask offset
+  uint in_strides[4];
+  uint out_strides[4];
+  uint chunk;
+  uint chunks;
+} params;
+
+shared uint16_t s_k[TBLK * DK];
+shared uint16_t s_q[TBLK * DK];
+shared uint16_t s_v[TBLK * DK];
+shared float s_g[TBLK];
+shared uint16_t s_b[TBLK];
+
+float bf16_load(uint16_t bits) {
+  return uintBitsToFloat(uint(bits) << 16u);
+}
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if ((bits & 0x7fff0000u) == 0x7f800000u) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+// XOR masks 4/2/1 flip only the lane's low three bits, so the tree is
+// a full reduction inside each aligned 8-lane row group — Metal's
+// simd_shuffle_xor(pred, 4/2/1) sequence verbatim.
+float xor8_add(float acc) {
+  acc += subgroupShuffleXor(acc, 4u);
+  acc += subgroupShuffleXor(acc, 2u);
+  acc += subgroupShuffleXor(acc, 1u);
+  return acc;
+}
+
+void main() {
+  uint lane = gl_SubgroupInvocationID & (RLANES - 1u);   // 0..7 within the row
+  uint row_in_sg = gl_SubgroupInvocationID / RLANES;     // 0..3 rows per subgroup
+  uint tid = gl_LocalInvocationIndex;
+  uint head = gl_WorkGroupID.x;
+  uint dv = gl_WorkGroupID.y * ROWS_PER_WG +
+      gl_SubgroupID * ROWS_PER_SG + row_in_sg;
+  uint hv = params.matrix_k;
+  uint Dv = params.matrix_n;
+  uint T = params.dims;
+
+  // Register-resident state slice: Dk elements [lane*16, lane*16+16) of
+  // the row (head, dv) in the f32 [B, Hv, Dv, Dk] row-contiguous state,
+  // staged as four vec4s (the dispatch contract guarantees the h0/hf
+  // element offsets are multiples of 4).
+  uint state_base = head * Dv * DK + dv * DK + lane * SLICE;
+  uint sv_in = (params.shape[1] + state_base) >> 2u;
+  vec4 st[SLICE / 4u];
+  for (uint j = 0u; j < SLICE / 4u; ++j) {
+    st[j] = s_in.v[sv_in + j];
+  }
+
+  const bool g_f32 = (params.flags & 4u) != 0u;
+  uint kd = lane * SLICE;
+  for (uint t0 = 0u; t0 < T; t0 += TBLK) {
+    uint nblk = min(TBLK, T - t0);
+    // Scalars: one thread per staged token; K/Q/V: packed u32 pairs so
+    // consecutive threads read consecutive words of each token's row.
+    if (tid < nblk) {
+      uint act = (t0 + tid) * hv + head;
+      s_g[tid] = g_f32
+          ? g_buf_f.v[params.shape[0] + act]
+          : bf16_load(g_buf.v[params.shape[0] + act]);
+      s_b[tid] = b_buf.v[params.aux_offset + act];
+    }
+    for (uint j = tid; j < nblk * (DK / 2u); j += WG_THREADS) {
+      uint tt = j / (DK / 2u);
+      uint e = j % (DK / 2u);           // u32 index within the token row
+      uint act = (t0 + tt) * hv + head;
+      uint kw = k_buf.v[(params.rhs_offset >> 1u) + act * (DK / 2u) + e];
+      s_k[tt * DK + e * 2u] = uint16_t(kw & 0xffffu);
+      s_k[tt * DK + e * 2u + 1u] = uint16_t(kw >> 16u);
+      uint qw = q_buf.v[(params.lhs_offset >> 1u) + act * (DK / 2u) + e];
+      s_q[tt * DK + e * 2u] = uint16_t(qw & 0xffffu);
+      s_q[tt * DK + e * 2u + 1u] = uint16_t(qw >> 16u);
+      uint vw = v_buf.v[(params.aux_size >> 1u) + act * (DK / 2u) + e];
+      s_v[tt * DK + e * 2u] = uint16_t(vw & 0xffffu);
+      s_v[tt * DK + e * 2u + 1u] = uint16_t(vw >> 16u);
+    }
+    barrier();
+
+    for (uint tt = 0u; tt < nblk; ++tt) {
+      uint t = t0 + tt;
+      uint act = t * hv + head;
+      float g = s_g[tt];
+      float beta = bf16_load(s_b[tt]);
+      float v_row = bf16_load(s_v[tt * DK + dv]);
+      float kp[SLICE];
+      float qp[SLICE];
+      for (uint i = 0u; i < SLICE; ++i) {
+        kp[i] = bf16_load(s_k[tt * DK + kd + i]);
+        qp[i] = bf16_load(s_q[tt * DK + kd + i]);
+      }
+
+      float acc = 0.0f;
+      for (uint j = 0u; j < SLICE / 4u; ++j) {
+        st[j] *= g;
+        acc += dot(st[j], vec4(kp[j * 4u], kp[j * 4u + 1u],
+                               kp[j * 4u + 2u], kp[j * 4u + 3u]));
+      }
+      float kv = xor8_add(acc);
+      float delta = (v_row - kv) * beta;
+      acc = 0.0f;
+      for (uint j = 0u; j < SLICE / 4u; ++j) {
+        st[j] = fma(vec4(delta), vec4(kp[j * 4u], kp[j * 4u + 1u],
+                                      kp[j * 4u + 2u], kp[j * 4u + 3u]), st[j]);
+        acc += dot(st[j], vec4(qp[j * 4u], qp[j * 4u + 1u],
+                               qp[j * 4u + 2u], qp[j * 4u + 3u]));
+      }
+      // The shuffles must run with every lane active: reduce OUTSIDE the
+      // row-lane-0 store branch.
+      float o = xor8_add(acc);
+      if (lane == 0u) {
+        y_buf.v[params.output_offset + act * Dv + dv] = bf16_store(o);
+      }
+    }
+    barrier();
+  }
+
+  // Terminal state is hf (same layout the scan and decode kernels use).
+  uint sv_out = (params.shape[2] + state_base) >> 2u;
+  for (uint j = 0u; j < SLICE / 4u; ++j) {
+    s_out.v[sv_out + j] = st[j];
+  }
+}

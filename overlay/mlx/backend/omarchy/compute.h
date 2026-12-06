@@ -2191,6 +2191,13 @@ enum class ComputeKernel : uint16_t {
   // bit-identical to GatedDeltaPrefillRecur8BF16 on 8-aligned Q/K and
   // 2-aligned V/Y offsets. Appended before Count.
   GatedDeltaPrefillRecur8R2BF16,
+  // 16-token-block shared-memory staging of K/Q/V/g/beta on the recur8
+  // recurrence (aurora-lily#94 TBLK blocking): the sixteen rows one
+  // workgroup carries read the same token rows, so staging them once
+  // via coalesced u32 pairs replaces sixteen scalar-load passes.
+  // Bit-identical to GatedDeltaPrefillRecur8BF16 on even K/Q/V offsets;
+  // MLX_OMARCHY_GDN_RECUR8_STAGED=0 keeps recur8. Appended before Count.
+  GatedDeltaPrefillRecur8StagedBF16,
   // Pure n-fastest (RASTER_GM=1) twins of the SG8 K64 FullM / ShiftM
   // prefill builds: consecutive flattened workgroups cover one row band
   // before spilling, keeping the streamed A panel live-set at
