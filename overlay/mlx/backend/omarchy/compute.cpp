@@ -636,6 +636,12 @@
 #include "qmm_coopmat_m16_xbf16_fn.h"
 #include "qmm_coopmat_xbf16_fn_q4g32.h"
 #include "qmm_coopmat_m16_xbf16_fn_q4g32.h"
+#include "qmm_coopmat_sg4_x32_fn_g4_pad_xbf16.h"
+#include "qmm_coopmat_sg4_x32_fn_g4_pad_k32_xbf16.h"
+#include "qmm_coopmat_sg4_x32_fn_g4_pad_k64_xbf16.h"
+#include "qmm_coopmat_m64_x32_fn_g4_pad_xbf16.h"
+#include "qmm_coopmat_m64_x32_fn_g4_pad_k32_xbf16.h"
+#include "qmm_coopmat_sg8_x32_fn_g4_pad_k32_xbf16.h"
 #include "qmm_coopmat_x32_fn_rswap.h"
 #include "qmm_coopmat_x32_fn_g2.h"
 #include "qmm_coopmat_x32_fn_g4.h"
@@ -2895,6 +2901,30 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_coopmat_m16_xbf16_fn_q4g32,
           qmm_coopmat_m16_xbf16_fn_q4g32_size};
+    case ComputeKernel::QmmPrefillCoopmatSG4BF16Xbf16FullNLdsPad:
+      return {
+          qmm_coopmat_sg4_x32_fn_g4_pad_xbf16,
+          qmm_coopmat_sg4_x32_fn_g4_pad_xbf16_size};
+    case ComputeKernel::QmmPrefillCoopmatSG4BF16Xbf16FullNLdsPadK32:
+      return {
+          qmm_coopmat_sg4_x32_fn_g4_pad_k32_xbf16,
+          qmm_coopmat_sg4_x32_fn_g4_pad_k32_xbf16_size};
+    case ComputeKernel::QmmPrefillCoopmatSG4BF16Xbf16FullNLdsPadK64:
+      return {
+          qmm_coopmat_sg4_x32_fn_g4_pad_k64_xbf16,
+          qmm_coopmat_sg4_x32_fn_g4_pad_k64_xbf16_size};
+    case ComputeKernel::QmmPrefillCoopmatM64BF16Xbf16FullNLdsPad:
+      return {
+          qmm_coopmat_m64_x32_fn_g4_pad_xbf16,
+          qmm_coopmat_m64_x32_fn_g4_pad_xbf16_size};
+    case ComputeKernel::QmmPrefillCoopmatM64BF16Xbf16FullNLdsPadK32:
+      return {
+          qmm_coopmat_m64_x32_fn_g4_pad_k32_xbf16,
+          qmm_coopmat_m64_x32_fn_g4_pad_k32_xbf16_size};
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16Xbf16FullNLdsPadK32:
+      return {
+          qmm_coopmat_sg8_x32_fn_g4_pad_k32_xbf16,
+          qmm_coopmat_sg8_x32_fn_g4_pad_k32_xbf16_size};
     case ComputeKernel::QmmPrefillCoopmatBF16X32FullNRasterSwap:
       return {qmm_coopmat_x32_fn_rswap, qmm_coopmat_x32_fn_rswap_size};
     case ComputeKernel::QmmPrefillCoopmatBF16X32FullNRasterG2:

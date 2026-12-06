@@ -877,12 +877,27 @@ omarchy_shader(qmm_coopmat_m16_x32_fn_chunk_pad shaders/qmm_coopmat.comp -DX_F32
 # Staged-x FullN twins (MLX_OMARCHY_QMM_XBF16): bf16 x stages into x_s as
 # f32 (the bf16->f32 widening is exact), so the k chain and drain are
 # bit-identical to the X_F32 direct-load builds while the host's
-# CastBF16F32 pass never runs. 32-row and M16 builds only: the 64/128-row
-# twins keep the direct load because their x_s tile would not fit shared.
+# CastBF16F32 pass never runs. The LdsPad 64/128-row staged twins are
+# just below (x_s is TILE_M x STEP_K f32; SG4 fits at every STEP_K and
+# SG8 at K32, while an SG8 K64 x_s alone would fill 32 KiB shared).
 omarchy_shader(qmm_coopmat_xbf16_fn shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1)
 omarchy_shader(qmm_coopmat_m16_xbf16_fn shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DFULL_N=1)
 omarchy_shader(qmm_coopmat_xbf16_fn_q4g32 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DQGROUP=32)
 omarchy_shader(qmm_coopmat_m16_xbf16_fn_q4g32 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DFULL_N=1 -DQGROUP=32)
+# Staged-x twins of the 64/128-row LdsPad FullN G4 family: bf16 x binds
+# directly and the kernel widens into the x_s tile (exact widen, same
+# bit-identical k chain as the X_F32 builds), so the CastBF16F32
+# dispatch and its f32 buffer never happen. LDS_PAD pads only the w_s
+# stride and composes unchanged. SG8 ships K32 only - x_s is
+# TILE_M x STEP_K f32 and a 128x64 tile already fills a 32 KiB shared
+# budget by itself; the 64/128-row staged picks are q4g64-only, so no
+# Q4G32 twins exist here.
+omarchy_shader(qmm_coopmat_sg4_x32_fn_g4_pad_xbf16 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DLDS_PAD=1 -DTILE_ROWS=64 -DSG4=1)
+omarchy_shader(qmm_coopmat_sg4_x32_fn_g4_pad_k32_xbf16 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DLDS_PAD=1 -DTILE_ROWS=64 -DSG4=1 -DSTEP_K_VAL=32)
+omarchy_shader(qmm_coopmat_sg4_x32_fn_g4_pad_k64_xbf16 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DLDS_PAD=1 -DTILE_ROWS=64 -DSG4=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1)
+omarchy_shader(qmm_coopmat_m64_x32_fn_g4_pad_xbf16 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DLDS_PAD=1 -DTILE_ROWS=64)
+omarchy_shader(qmm_coopmat_m64_x32_fn_g4_pad_k32_xbf16 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DLDS_PAD=1 -DTILE_ROWS=64 -DSTEP_K_VAL=32)
+omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k32_xbf16 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DLDS_PAD=1 -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=32)
 # Prefill-axes twins of the x32 FullN route (receipts/2026-10-03-prefill-axes):
 # rasterization-order and issue-quality variants; same per-output ascending-k
 # chain, so all are digest-identical to the shipped kernels by construction.

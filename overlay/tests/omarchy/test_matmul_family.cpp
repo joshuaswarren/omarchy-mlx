@@ -5124,6 +5124,18 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
   // X_F32 direct-load build also sets MLX_OMARCHY_QMM_XBF16=0: unset routes
   // the staged Xbf16 build, which out-scopes the twin envs.
   const bool g14c = caps.device_name.find("G14C") != std::string::npos;
+  // rows64/128 staged picks: the expected twin is whatever this part's
+  // pick table produces (SG4 K64 on G13C/G14C, SG4 K32 on G13G, M64
+  // non-SG4 on G16S). The pins stay skipped where the occupancy floor
+  // or the shared budget keeps the 32-row route.
+  const bool allow64_staged = omarchy::qmm_prefill_allow_rows64(true, true);
+  const uint32_t rows_at_256 = omarchy::coopmat_tile_rows(
+      256u, 64u, caps, allow64_staged);
+  const uint32_t rows_at_1024 = omarchy::coopmat_tile_rows(
+      1024u, 64u, caps, allow64_staged);
+  const bool stage_sg4 = omarchy::qmm_coopmat_sg4_requested(caps);
+  const uint32_t stage_step_at_256 = omarchy::qmm_coopmat_stepk_requested(
+      caps, rows_at_256, stage_sg4);
   std::vector<Pin> pins{
       {16, 256, "MLX_OMARCHY_QMM_XBF16", "0", nullptr, nullptr,
           g14c ? omarchy::ComputeKernel::QmmPrefillCoopmatM16BF16X32FullNLdsPad
@@ -5141,6 +5153,37 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
           omarchy::ComputeKernel::QmmPrefillCoopmatM16BF16Xbf16FullN,
           "M16Xbf16FullN"},
   };
+  if (rows_at_256 == 64u) {
+    pins.push_back({256, 2048, "MLX_OMARCHY_QMM_XBF16", "1",
+        nullptr, nullptr,
+        omarchy::qmm_g4_pad_staged_kernel(
+            64u, stage_sg4, stage_step_at_256),
+        "Rows64Xbf16"});
+    // Control: the same pick widened when the staged route is off.
+    // m=256 is a full 64-row tile, so the X_F32 arm is the FullM
+    // build where one exists.
+    pins.push_back({256, 2048, "MLX_OMARCHY_QMM_XBF16", "0",
+        nullptr, nullptr,
+        omarchy::qmm_g4_pad_ratio_kernel(
+            64u, stage_sg4, stage_step_at_256, false, true, false,
+            false),
+        "Rows64Widened"});
+  }
+  if (rows_at_1024 == 128u) {
+    // Default keeps the X_F32 SG8 K64 route (m=1024 is a full tile,
+    // n1 needs matrix_k >= 8192); an explicit =1 admits the SG8-K32
+    // staged probe.
+    pins.push_back({1024, 2048, "MLX_OMARCHY_QMM_XBF16", "0",
+        nullptr, nullptr,
+        omarchy::qmm_g4_pad_ratio_kernel(
+            128u, stage_sg4, 64u, false, true, false, false),
+        "Rows128Widened"});
+    pins.push_back({1024, 2048, "MLX_OMARCHY_QMM_XBF16", "1",
+        nullptr, nullptr,
+        omarchy::ComputeKernel::
+            QmmPrefillCoopmatSG8BF16Xbf16FullNLdsPadK32,
+        "Rows128Xbf16Probe"});
+  }
 
   for (const auto& pin : pins) {
     CAPTURE(pin.label);
@@ -5196,7 +5239,7 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
         " seen ids: ", seen_kernels(trace));
     CHECK(hit);
 
-    if (std::string(pin.label) == "M16Xbf16FullN") {
+    if (std::string(pin.label).find("Xbf16") != std::string::npos) {
       EnvGuard xbf16_guard("MLX_OMARCHY_QMM_XBF16");
       // The staged-x build must be bit-identical to the widened
       // direct-load route: same call with the staged route killed,
@@ -5215,7 +5258,6 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
       // And the trace must not carry a CastBF16F32 dispatch.
       CHECK(!dispatches(trace,
             kernel_of(omarchy::ComputeKernel::CastBF16F32)));
-      unsetenv("MLX_OMARCHY_QMM_XBF16");
     }
 
     if (std::string(pin.label) == "TwoN") {
@@ -7511,6 +7553,26 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
     CHECK(qmm_g4_pad_ratio_kernel(rows, sg4, step_k, false) ==
           ComputeKernel::QmmPrefillCoopmatBF16X32FullNLdsPad);
   }
+
+  // Staged-x (Xbf16) twins of every pick above: one canonical build
+  // per (sg4, step_k) - the x_s stage zero-fills past matrix_m, so the
+  // FullM/ShiftM tail variants collapse; the 128-row staged route is
+  // the SG8 STEP_K=32 build (no K64 staged twin fits 32 KiB shared).
+  using mlx::core::omarchy::qmm_g4_pad_staged_kernel;
+  CHECK(qmm_g4_pad_staged_kernel(64u, true, 64u) ==
+        ComputeKernel::QmmPrefillCoopmatSG4BF16Xbf16FullNLdsPadK64);
+  CHECK(qmm_g4_pad_staged_kernel(64u, true, 32u) ==
+        ComputeKernel::QmmPrefillCoopmatSG4BF16Xbf16FullNLdsPadK32);
+  CHECK(qmm_g4_pad_staged_kernel(64u, true, 16u) ==
+        ComputeKernel::QmmPrefillCoopmatSG4BF16Xbf16FullNLdsPad);
+  CHECK(qmm_g4_pad_staged_kernel(64u, false, 32u) ==
+        ComputeKernel::QmmPrefillCoopmatM64BF16Xbf16FullNLdsPadK32);
+  CHECK(qmm_g4_pad_staged_kernel(64u, false, 16u) ==
+        ComputeKernel::QmmPrefillCoopmatM64BF16Xbf16FullNLdsPad);
+  CHECK(qmm_g4_pad_staged_kernel(128u, true, 64u) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16Xbf16FullNLdsPadK32);
+  CHECK(qmm_g4_pad_staged_kernel(128u, false, 64u) ==
+        ComputeKernel::QmmPrefillCoopmatSG8BF16Xbf16FullNLdsPadK32);
 }
 
 TEST_CASE("G13C deep-K n-fastest RASTER_GM=1 twin default and env overrides") {
