@@ -667,9 +667,9 @@ TEST_CASE("FastLayerNormSg is bit-identical to FastLayerNorm across dtypes and w
       std::vector<float> x_host(static_cast<size_t>(rows) * width, 0.25f);
       std::vector<float> w_host(width, 1.0f);
       std::vector<float> b_host(width, 0.0f);
-      auto x = array(x_host.data(), {rows, width}, float32, s);
-      auto w = array(w_host.data(), {width}, float32, s);
-      auto b = array(b_host.data(), {width}, float32, s);
+      auto x = array(x_host.data(), {rows, width}, float32);
+      auto w = array(w_host.data(), {width}, float32);
+      auto b = array(b_host.data(), {width}, float32);
       eval({x, w, b});
       ScopedEnvAddNorm env_sg("MLX_OMARCHY_LAYERNORM_SG", "1");
       auto y = fast::layer_norm(x, w, b, 1e-6f, s);
