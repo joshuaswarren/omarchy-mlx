@@ -83,7 +83,8 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte") {
     auto down = quantized_matmul(
         normed, qd[0], qd[1], qd[2], true, 64, 8, "affine", s);
     auto parts = split(down, {LOWRANK}, -1, s);
-    auto u = divide(parts[0], array(static_cast<float>(HC)), s);
+    auto u =
+        divide(parts[0], array(static_cast<float>(HC), bfloat16), s);
     u = multiply(u, sigmoid(u, s), s);
     auto up =
         quantized_matmul(u, qu[0], qu[1], qu[2], true, 64, 8, "affine", s);
@@ -96,8 +97,10 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte") {
         false,
         s);
     auto inject = multiply(
-        array(2.0f),
-        sigmoid(divide(parts[1], array(static_cast<float>(HC)), s), s),
+        array(2.0f, bfloat16),
+        sigmoid(
+            divide(parts[1], array(static_cast<float>(HC), bfloat16), s),
+            s),
         s);
     eval(std::vector<array>{mixed, inject});
     return {mixed, inject};

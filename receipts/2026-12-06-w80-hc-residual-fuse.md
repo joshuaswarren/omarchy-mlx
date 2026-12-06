@@ -62,8 +62,8 @@ affine bf16 and shapes match; else stock path.
 
 - doctest: fallback-vs-fused numerical match (see
   overlay/tests/omarchy/test_gdn_conv_delta.cpp pattern)
-- jw16: ABBA tok/s + token-ids parity on 35B, wheel provenance
-- shader compile: glslc present on this box AND jwm1 wheel build
+- the G13C host: ABBA tok/s + token-ids parity on 35B, wheel provenance
+- shader compile: glslc present on this box AND the aarch64 build host wheel build
 
 ## 2026-12-06 bit-exactness rework (stage1 FAIL root-cause + fix)
 
@@ -93,5 +93,5 @@ FAIL was structural, not ULP: K1's `stripe/64` group loop ran 0 iters
 
 ## Verify flow (unchanged)
 
-jw16 /tmp/verify_hc_mix.py: stage1 composed-ops bit-exact, then model
-token parity + ABBA. Wheel builds on jwm1 worktree w80-hc-fuse-tree.
+the G13C host the verify script: stage1 composed-ops bit-exact, then model
+token parity + ABBA. Wheel builds on the aarch64 build host in a dedicated branch worktree.
