@@ -14085,8 +14085,6 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     if (rb_enabled && out.dtype() == bfloat16 &&
         !coopmat_disabled && q4_g64_transpose &&
         x.ndim() >= 2 && x.shape(-2) > 1 &&
-        (params.matrix_k % 64u) == 0u &&
-        (params.matrix_m % 16u) == 0u &&
         omarchy::env_str("MLX_OMARCHY_NO_COOPMAT16") == nullptr) {
       const auto& rcaps = encoder.device().capabilities();
       const uint64_t out_align = std::max<uint64_t>(
@@ -14140,7 +14138,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               rcaps.max_compute_shared_memory_size &&
           (params.lhs_offset & 7u) == 0u &&
           (params.output_offset & 1u) == 0u;
-      if (coopmat16_reachable) {
+      if (coopmat16_reachable &&
+          (params.matrix_k % 64u) == 0u &&
+          (params.matrix_m % 16u) == 0u) {
         const auto& hw = encoder.device().hardware_capabilities();
         omarchy::capsim::require_backed(
             encoder.device(),
