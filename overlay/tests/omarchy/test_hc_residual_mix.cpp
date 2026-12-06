@@ -17,6 +17,7 @@
 #include "mlx/fast.h"
 #include "mlx/ops.h"
 #include "mlx/stream.h"
+#include "mlx/transforms.h"
 
 using namespace mlx::core;
 using mlx::core::omarchy::trace::MlxOmarchyTraceSnapshot;
@@ -74,7 +75,7 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte") {
   auto composed = [&]() -> std::vector<array> {
     auto normed = multiply(
         reshape(
-            rms_norm(reshape(hyper, {1, HC, D}, s), std::nullopt, EPS, s),
+            fast::rms_norm(reshape(hyper, {1, HC, D}, s), std::nullopt, EPS, s),
             {HD},
             s),
         norm_w,
