@@ -17491,21 +17491,24 @@ bool dispatch_add_norm_pair(
   // arrays unallocated so their ordinary primitives run unchanged.
   auto& encoder = get_command_encoder(stream);
   const auto& caps = encoder.device().capabilities();
-  if (encoder.device().compute().binding_limit() < 5 ||
-      !caps.storage_buffer_16bit_access) {
-    return false;
-  }
   array& add_node = nodes[0];
   array& norm_node = nodes[1];
-  if (add_node.dtype() != bfloat16 || norm_node.dtype() != bfloat16 ||
+  const bool is_bf16 = add_node.dtype() == bfloat16;
+  if ((!is_bf16 && add_node.dtype() != float32) ||
+      norm_node.dtype() != add_node.dtype() ||
       add_node.shape() != norm_node.shape() ||
       add_node.primitive().stream() != norm_node.primitive().stream()) {
+    return false;
+  }
+  if (encoder.device().compute().binding_limit() < 5 ||
+      (is_bf16 && !caps.storage_buffer_16bit_access)) {
     return false;
   }
   const auto& add_in = add_node.inputs();
   const auto& norm_in = norm_node.inputs();
   if (add_in.size() != 2 || norm_in.size() != 2 ||
-      add_in[0].dtype() != bfloat16 || add_in[1].dtype() != bfloat16 ||
+      add_in[0].dtype() != add_node.dtype() ||
+      add_in[1].dtype() != add_node.dtype() ||
       add_in[0].shape() != add_node.shape() ||
       add_in[1].shape() != add_node.shape()) {
     return false;
@@ -17524,10 +17527,42 @@ bool dispatch_add_norm_pair(
   if (rows == 0) {
     return false;
   }
-  const bool use_apple = apple_norm_enabled(encoder.device(), row_length, rows);
+  const bool use_apple =
+      is_bf16 && apple_norm_enabled(encoder.device(), row_length, rows);
+  constexpr VkSubgroupFeatureFlags kAddNormF32SgOps =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
   bool use_vec4 = false;
-  if (!use_apple && rows > 64 && row_length >= 256 && (row_length & 7u) == 0u &&
-      encoder.device().compute().binding_limit() >= 6) {
+  bool use_f32_sg = false;
+  if (!is_bf16) {
+    // f32: the zero-barrier subgroup-32 fused kernel handles every
+    // row_length <= 500 (register cache) at grids of 512+ rows — one
+    // dispatch replaces Add + norm and skips the intermediate read.
+    // Grids below 512 rows are latency-bound: the fused kernel's
+    // 4-rows-per-WG packing loses to the composed add + per-row scalar
+    // norm there (measured -19..-21% at 32-64 rows). Widths past 500
+    // spill the register cache and gain nothing.
+    // MLX_OMARCHY_ADD_NORM_F32_SG=0 refuses the fold (composed path);
+    // =2 force-admits any shape (measurement escape hatch).
+    const char* f32_sg_env =
+        omarchy::env_str("MLX_OMARCHY_ADD_NORM_F32_SG");
+    const bool f32_sg_forced =
+        f32_sg_env != nullptr && f32_sg_env[0] == '2' &&
+        f32_sg_env[1] == '\0';
+    const bool f32_sg_allowed =
+        f32_sg_forced || f32_sg_env == nullptr || f32_sg_env[0] != '0';
+    const bool f32_sg_ready =
+        row_length <= 500u && rows >= 512u &&
+        (caps.subgroup_size == 32u ||
+         caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+        (caps.subgroup_operations & kAddNormF32SgOps) == kAddNormF32SgOps;
+    use_f32_sg =
+        f32_sg_allowed && (f32_sg_forced || f32_sg_ready);
+    if (!use_f32_sg) {
+      return false;
+    }
+  } else if (!use_apple && rows > 64 && row_length >= 256 &&
+             (row_length & 7u) == 0u &&
+             encoder.device().compute().binding_limit() >= 6) {
     const char* env = omarchy::env_str("MLX_OMARCHY_ADD_NORM_BF16_VEC4");
     const bool env_on = (env != nullptr && env[0] != '\0')
         ? (std::strcmp(env, "0") != 0)
@@ -17540,7 +17575,7 @@ bool dispatch_add_norm_pair(
         caps.max_compute_work_group_size[0] >= 256u;
     use_vec4 = env_on && caps_ok;
   }
-  if (!use_apple && !use_vec4) {
+  if (!use_apple && !use_vec4 && !use_f32_sg) {
     return false;
   }
   // Dense row-contiguous INPUTS only (#944 review): the raw std430
@@ -17550,7 +17585,7 @@ bool dispatch_add_norm_pair(
   // The composed path handles any layout, so refuse and let it run.
   auto uw_holder = peek_unit_weight(norm_in[1]);
   const array& w = uw_holder ? *uw_holder : norm_in[1];
-  if (w.dtype() != bfloat16 ||
+  if (w.dtype() != add_node.dtype() ||
       (w.size() != 1 && w.size() != row_length) ||
       !whole_dense(w, w.size()) ||
       !whole_dense(add_in[0], add_in[0].size()) ||
@@ -17617,6 +17652,36 @@ bool dispatch_add_norm_pair(
         bindings,
         params,
         std::min(params.output_size, omarchy::kMaxComputeGroupCountX));
+    if (uw_holder) {
+      commit_unit_weight(norm_in[1]);
+    }
+    return true;
+  }
+  if (use_f32_sg) {
+    const auto& norm_hw = encoder.device().hardware_capabilities();
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        caps,
+        true,
+        "FastAddRmsNormF32Sg",
+        "subgroup32+SHUFFLE+wg>=128",
+        (norm_hw.subgroup_size == 32u ||
+         norm_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+            (norm_hw.subgroup_operations & kAddNormF32SgOps) ==
+                kAddNormF32SgOps);
+    std::array<omarchy::ComputeBinding, 5> f32_bindings{
+        binding(add_in[0]),
+        binding(w),
+        binding(add_in[1]),
+        binding(add_node),
+        binding(norm_node)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::FastAddRmsNormF32Sg,
+        f32_bindings,
+        params,
+        std::min(
+            (params.output_size - 1u) / 4u + 1u,
+            omarchy::kMaxComputeGroupCountX));
     if (uw_holder) {
       commit_unit_weight(norm_in[1]);
     }

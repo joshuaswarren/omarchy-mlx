@@ -7915,9 +7915,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     }
   }
 
-  // Fused residual Add -> RMSNorm pairs (M2D-2): a bf16 same-shape
-  // BinaryVecBF16(Add) whose reader is an unclaimed fast::RMSNorm on
-  // the same stream folds into ONE FastAddRmsNormAppleBF16 dispatch at
+  // Fused residual Add -> RMSNorm pairs (M2D-2): a bf16 or f32
+  // same-shape BinaryVec(Add) whose reader is an unclaimed
+  // fast::RMSNorm on the same stream folds into ONE fused dispatch at
   // the add's tape position. The add's rounded residual stays
   // multi-reader safe: the fused kernel writes the residual buffer the
   // composed add would have written. The apple device gate lives at
@@ -7929,15 +7929,16 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       omarchy::env_flag("MLX_OMARCHY_ADD_NORM_FUSE")) {
     std::unordered_map<std::uintptr_t, const array*> norm_by_in;
     for (const auto& node : tape) {
-      if (!is_op(&node, typeid(fast::RMSNorm)) || node.dtype() != bfloat16 ||
+      if (!is_op(&node, typeid(fast::RMSNorm)) ||
+          (node.dtype() != bfloat16 && node.dtype() != float32) ||
           node.inputs().size() != 2 || claimed.count(node.id())) {
         continue;
       }
       const array& in = node.inputs()[0];
-      if (in.dtype() != bfloat16 || in.shape() != node.shape() ||
+      if (in.dtype() != node.dtype() || in.shape() != node.shape() ||
           !is_op(&in, typeid(Add)) || in.inputs().size() != 2 ||
-          in.inputs()[0].dtype() != bfloat16 ||
-          in.inputs()[1].dtype() != bfloat16 ||
+          in.inputs()[0].dtype() != node.dtype() ||
+          in.inputs()[1].dtype() != node.dtype() ||
           in.inputs()[0].shape() != in.shape() ||
           in.inputs()[1].shape() != in.shape() ||
           claimed.count(in.id())) {
@@ -7960,7 +7961,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       size_t rows = norm->size() / row_length;
       const array& w = norm->inputs()[1];
-      if (rows == 0 || w.dtype() != bfloat16 ||
+      if (rows == 0 || w.dtype() != norm->dtype() ||
           (w.size() != 1 && w.size() != row_length) ||
           norm->primitive().stream() != node.primitive().stream() ||
           norm->inputs()[0].primitive().stream() != node.primitive().stream()) {

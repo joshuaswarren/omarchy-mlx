@@ -2353,6 +2353,13 @@ enum class ComputeKernel : uint16_t {
   // 8 virtual lanes per physical lane. Appended before Count.
   FastRmsNormF32Sg,
 
+  // Fused residual Add + RMSNorm (float32), zero-barrier subgroup-32
+  // (shaders/fast_add_rms_norm_f32_sg.comp, 4x subgroup-32, 4 rows per
+  // workgroup): h = x + r stored to res_out, norm computed on h with
+  // the FastRmsNormF32Sg tree — bit-identical to the composed
+  // BinaryVec(Add) -> FastRmsNormF32 sequence. Appended before Count.
+  FastAddRmsNormF32Sg,
+
   Count,
 };
 
