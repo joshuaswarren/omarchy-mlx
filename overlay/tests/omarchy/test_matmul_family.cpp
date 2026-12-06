@@ -7781,6 +7781,13 @@ TEST_CASE("qmm prefill axes twins are bit-identical to the shipped route") {
     return;
   }
   Stream stream = gpu_stream();
+  // Every arm below is an X_F32 direct-load twin of the 32-row FullN
+  // build; under the default-on staged-x route they would all enter
+  // xbf16_staged and compare the staged kernel against itself. Pin the
+  // widen route so the twins keep comparing what they were written for.
+  const char* saved_xbf16 = std::getenv("MLX_OMARCHY_QMM_XBF16");
+  const std::string saved_xbf16_s = saved_xbf16 != nullptr ? saved_xbf16 : "";
+  setenv("MLX_OMARCHY_QMM_XBF16", "0", 1);
 
   constexpr int group_size = 64;
   constexpr int bits = 4;
@@ -7896,6 +7903,11 @@ TEST_CASE("qmm prefill axes twins are bit-identical to the shipped route") {
     }
     std::cout << "[prefill-axes] k=" << k << " n=" << n
               << " all 10 twin arms bit-identical, m in {17..2047 odd}\n";
+  }
+  if (saved_xbf16 != nullptr) {
+    setenv("MLX_OMARCHY_QMM_XBF16", saved_xbf16_s.c_str(), 1);
+  } else {
+    unsetenv("MLX_OMARCHY_QMM_XBF16");
   }
 }
 
