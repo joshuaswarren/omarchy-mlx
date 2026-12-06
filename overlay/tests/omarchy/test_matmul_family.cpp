@@ -5572,6 +5572,30 @@ TEST_CASE("cmat16 prefill default dispatches the 128-row K32 tile") {
   }
   INFO("diff=", max_diff, " bound=", bound);
   CHECK(max_diff <= bound);
+
+  // The TILEN=64 env pick must dispatch the N64 kernel with the halved
+  // column-group count (n=64: one 64-wide tile) and produce identical
+  // output bits — the widened tile never reorders an output's k chain.
+  setenv("MLX_OMARCHY_QMM_CMAT16_TILEN", "64", 1);
+  const uint32_t n64_id = static_cast<uint32_t>(
+      omarchy::ComputeKernel::QmmPrefillCoopmat16BF16M128K32N64);
+  std::optional<array> n64_holder;
+  const std::string n64_trace = captured([&] {
+    n64_holder = quantized_matmul(
+        x, w_words, scales, biases, true, group_size, bits, "affine",
+        stream);
+    n64_holder->eval();
+  });
+  unsetenv("MLX_OMARCHY_QMM_CMAT16_TILEN");
+  const std::string n64_line = kernel_line(n64_trace, n64_id);
+  INFO("expected kernel id ", n64_id, " trace:\n", n64_trace);
+  REQUIRE(!n64_line.empty());
+  INFO("kernel line: ", n64_line);
+  CHECK(n64_line.find("gx=1 ") != std::string::npos);
+  REQUIRE(evaluation_error(*n64_holder).empty());
+  std::vector<float> got_n64 = readback_f32(stream, *n64_holder);
+  REQUIRE(got_n64.size() == got.size());
+  CHECK(got_n64 == got);
 }
 
 namespace {
