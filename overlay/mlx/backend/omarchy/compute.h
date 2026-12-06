@@ -2340,6 +2340,13 @@ enum class ComputeKernel : uint16_t {
   // shared-memory tree with 8 virtual lanes per physical lane. Appended
   // before Count.
   FastRmsNormF16Sg,
+
+  // Zero-barrier subgroup-32 float32 RMSNorm over the last axis
+  // (shaders/fast_rms_norm_f32_sg.comp, 4x subgroup-32, 4 rows per
+  // workgroup): mirrors fast_norm.comp's 256-thread sumsq tree with
+  // 8 virtual lanes per physical lane. Appended before Count.
+  FastRmsNormF32Sg,
+
   Count,
 };
 

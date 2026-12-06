@@ -23978,6 +23978,49 @@ void RMSNorm::eval_gpu(
           kernel = omarchy::ComputeKernel::FastRmsNormF32Vec4;
         }
       }
+      // Zero-barrier subgroup-32 float32 RMSNorm
+      // (fast_rms_norm_f32_sg.comp): mirrors the scalar kernel's
+      // 256-lane sumsq tree with 8 virtual lanes per physical lane, 4
+      // rows per 128-thread workgroup, no shared memory. Bit-identical
+      // to FastRmsNormF32 by construction. Admitted where the Sg128 /
+      // Vec4 kernels above leave the scalar kernel (widths < 256 other
+      // than 128, and widths not a multiple of 16), for widths up to
+      // 500 and grids of 1024+ rows where the quiescent-ABBA sweep
+      // shows wins; width 512 fills all 16 cache registers and breaks
+      // even at best, and small grids lose to the scalar kernel.
+      // MLX_OMARCHY_NORM_F32_SG=0 restores the scalar kernel; =2 admits
+      // every shape (measurement escape hatch).
+      const char* f32_sg_env = omarchy::env_str("MLX_OMARCHY_NORM_F32_SG");
+      const bool f32_sg_forced =
+          f32_sg_env != nullptr && f32_sg_env[0] == '2' &&
+          f32_sg_env[1] == '\0';
+      const bool f32_sg_allowed =
+          f32_sg_forced || f32_sg_env == nullptr || f32_sg_env[0] != '0';
+      constexpr VkSubgroupFeatureFlags kRmsNormF32SgOps =
+          VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+      const bool f32_sg_ready =
+          row_length <= 500u && params.output_size >= 1024u &&
+          (norm_caps.subgroup_size == 32u ||
+           norm_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+          (norm_caps.subgroup_operations & kRmsNormF32SgOps) ==
+              kRmsNormF32SgOps;
+      if (kernel == omarchy::ComputeKernel::FastRmsNormF32 &&
+          f32_sg_allowed && (f32_sg_forced || f32_sg_ready)) {
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            norm_caps,
+            true,
+            "FastRmsNormF32Sg",
+            "subgroup32+SHUFFLE",
+            (norm_hw.subgroup_size == 32u ||
+             norm_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+                (norm_hw.subgroup_operations & kRmsNormF32SgOps) ==
+                    kRmsNormF32SgOps);
+        kernel = omarchy::ComputeKernel::FastRmsNormF32Sg;
+        dispatch_groups = std::min(
+            (params.output_size - 1u) / 4u + 1u,
+            omarchy::kMaxComputeGroupCountX);
+      }
     }
     if (out.dtype() == bfloat16 &&
         apple_norm_enabled(
