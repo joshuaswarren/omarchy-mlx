@@ -8,9 +8,9 @@
   "version_match": null,
   "bench_binaries": {
     "note": "C++-only bench host, no Python wheel to hash against RECORD. Binary identity of every measured executable, the archive they link, and the checkout that built them:",
-    "harness_commit": "2d3c3ec3505a5da9b87614858366dcba1bae1d8e",
-    "harness_commit_short": "2d3c3ec35",
-    "worktree": "detached HEAD at 2d3c3ec35; clean except untracked runner scripts (run-tests16.sh, run-abba16.sh, abba-recur16.sh) and receipt logs",
+    "harness_commit": "65c41357f",
+    "harness_commit_short": "65c41357f",
+    "worktree": "detached HEAD at 65c41357f (test fix atop 2d3c3ec35); clean except untracked runner scripts (run-tests16.sh, run-abba16.sh, abba-recur16.sh) and receipt logs",
     "executables": {
       "bench_recur8_staged": {
         "path": "/tmp/bench_recur8_staged",
@@ -20,7 +20,8 @@
       },
       "omarchy_gdn_maskless_correctness_tests": {
         "path": ".work/build-doctest/tests/omarchy/omarchy_gdn_maskless_correctness_tests",
-        "sha256": "a9f191e7878633a58765f08c98fc601c16cb1351a75c476f10111696f7c31dec"
+        "sha256": "6fa0683d82cc44859ee9746ea0043636a4b6f3f78d6ae93a6a38899322225361",
+        "sha256_first_attempt_at_2d3c3ec35": "a9f191e7878633a58765f08c98fc601c16cb1351a75c476f10111696f7c31dec"
       },
       "libmlx.a": {
         "path": ".work/build-doctest/libmlx.a",

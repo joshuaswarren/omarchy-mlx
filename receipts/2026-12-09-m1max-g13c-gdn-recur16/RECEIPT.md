@@ -26,17 +26,28 @@ per-lane scalar writes.
 ## Tests
 
 `omarchy_gdn_maskless_correctness_tests` on-device (`receipt-tests3.log`,
-guard ticket PENDING): new cases "GDN recur16 route matches fp64
+first attempt): new cases "GDN recur16 route matches fp64
 reference" (T sweep 128/129/143/144/352/512/519 incl. block-boundary
 tails, nonzero h0) and "GDN recur16 matches staged + kernel selection"
 (RECUR16=0-vs-1 in-process toggle, `last_dispatched_kernel` asserts
 Recur16 vs Recur8Staged, `check_close` y 0.02 / state 2e-4).
+
+First attempt result: 12/13 cases passed. The staged bit-identical case
+failed on `CHECK(1146 == 1145)` — recur16 is default-on and outranks
+staged, so the STAGED=1 arm dispatched `GatedDeltaPrefillRecur16BF16`
+and the bit-equality asserts compared recur16's different rounding
+order. Test-authoring bug, not a kernel bug; fixed in `65c41357f` by
+pinning `MLX_OMARCHY_GDN_RECUR16=0` in both staged cases (the same fix
+class as the R2 pin). Rerun receipt: `receipt-tests4.log` at `65c41357f`.
 RESULTS: **PENDING**
 
 ## ABBA (matched, interleaved, one process per leg)
 
-`abba.sh` in this directory (receipt log `receipt-abba16.log`); 5 BABA
-pairs per T under `quiet-host` exclusivity. Arm A = recur16
+`abba.sh` in this directory (receipt log `receipt-abba16b.log`); 5 BABA
+pairs per T under `quiet-host` exclusivity. First attempt
+(`receipt-abba16.log`) settle-timed-out at preflight (`runnable=2.28`,
+a foreign `llama-server` job on the host); the quiet-host window
+requeued once the host drains. Arm A = recur16
 (`MLX_OMARCHY_GDN_RECUR16=1`), arm B = staged (`=0`); both carry
 `RECUR32=1` + `RECUR8=1` + `RECUR8_R2=0` + `RECUR8_STAGED=1`. Operand
 contract identical to the staged receipt: B=1, scalar f32 g `[1,T,Hv]`,
@@ -58,9 +69,11 @@ arm A submits `GatedDeltaPrefillRecur16BF16`, arm B
 `scripts/mlx_provenance.py` verbatim output heads `provenance.json`
 (`verified=no-mlx`: the bench box runs the C++ harness only, no Python
 wheel). Binary identity (full detail in `provenance.json`): harness
-commit `2d3c3ec35`, clean detached worktree; `bench_recur8_staged`
+commit `65c41357f`, clean detached worktree; `bench_recur8_staged`
 sha256 `e122f9f8397d…010a0a4496d1828797b891f`,
 `omarchy_gdn_maskless_correctness_tests` sha256
-`a9f191e78786…11696f7c31dec`, `libmlx.a` sha256
+`6fa0683d82cc…a38899322225361` (rebuilt at `65c41357f` for the
+RECUR16-pin fix; `a9f191e7…` at `2d3c3ec35` for the first attempt),
+`libmlx.a` sha256
 `21bfad06ea29…b744e1e87` — statically linked, no libmlx.so; ldd shows
 system deps only (openblas/stdc++/gfortran/gomp).
