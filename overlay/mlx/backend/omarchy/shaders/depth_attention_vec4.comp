@@ -71,6 +71,11 @@ layout(push_constant) uniform Params {
 
 shared float s_sg[32][8];
 shared float s_w[32];
+#ifdef PROLOGUE_RMS_NORM
+// 8-subgroup partial sums for the fused input RMSNorm (FastRmsNormF32Vec4's
+// exact two-stage subgroupAdd reduction).
+shared float s_partial[8];
+#endif
 
 void main() {
   uint t = gl_WorkGroupID.x;
@@ -91,6 +96,48 @@ void main() {
   uint p4_base = (params.rhs_offset >> 2u) + t * D4;
   uint q4_base = (params.aux_offset >> 2u) + q * D4;
   uint o4_base = (params.output_offset >> 2u) + (t * Q + q) * D4;
+
+#if defined(PROLOGUE_RMS_NORM) && PROLOGUE_RMS_NORM
+  // Fused input RMSNorm, bit-exact to FastRmsNormF32Vec4 (the route the
+  // composed arm takes for f32 rows): tid-indexed vec4 register cache,
+  // precise per-thread square sum, subgroupAdd + 8-subgroup-partial second
+  // stage, mean, inversesqrt. The partial binding carries the RAW (unnormed)
+  // f32 row; eps rides params.beta.
+  uint pl_lane = tid & 31u;
+  uint pl_sg = tid >> 5u;
+  uint pl_n_iters = (D4 + 255u) >> 8u;
+  float inv_rms;
+  vec4 rx[8];
+  {
+    precise float local_sq = 0.0;
+    for (uint it = 0u; it < pl_n_iters; ++it) {
+      uint idx = tid + (it << 8u);
+      if (idx < D4) {
+        vec4 v = partial_data.values[p4_base + idx];
+        rx[it] = v;
+        local_sq += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+      }
+    }
+    float sub_sum = subgroupAdd(local_sq);
+    if (pl_lane == 0u) {
+      s_partial[pl_sg] = sub_sum;
+    }
+    barrier();
+    if (pl_sg == 0u) {
+      float v = (pl_lane < 8u) ? s_partial[pl_lane] : 0.0;
+      float tot = subgroupAdd(v);
+      if (pl_lane == 0u) {
+        s_partial[0] = tot;
+      }
+    }
+    barrier();
+    inv_rms = inversesqrt(s_partial[0] / float(D) + params.beta);
+  }
+  // The three per-thread vec4 chunks map 1:1 onto the cached registers.
+#define PARTIAL_AT(I) rx[((I) - tid) >> 8u]
+#else
+#define PARTIAL_AT(I) (partial_data.values[p4_base + (I)])
+#endif
 
   uint i0 = tid;
   uint i1 = tid + 256u;
@@ -167,9 +214,9 @@ void main() {
     }
   }
   {
-    vec4 p0 = a0 ? partial_data.values[p4_base + i0] : vec4(0.0);
-    vec4 p1 = a1 ? partial_data.values[p4_base + i1] : vec4(0.0);
-    vec4 p2 = a2 ? partial_data.values[p4_base + i2] : vec4(0.0);
+    vec4 p0 = a0 ? PARTIAL_AT(i0) : vec4(0.0);
+    vec4 p1 = a1 ? PARTIAL_AT(i1) : vec4(0.0);
+    vec4 p2 = a2 ? PARTIAL_AT(i2) : vec4(0.0);
     float sg_sum = subgroupAdd(dot(p0, q0) + dot(p1, q1) + dot(p2, q2));
     if (lane == 0u) {
       s_sg[K][sg] = sg_sum;
@@ -195,9 +242,9 @@ void main() {
 
   // Pass 3: 4-state pipelined weighted sum across all M = K + 1 states.
   vec4 wp = vec4(s_w[K]);
-  vec4 acc0 = a0 ? wp * partial_data.values[p4_base + i0] : vec4(0.0);
-  vec4 acc1 = a1 ? wp * partial_data.values[p4_base + i1] : vec4(0.0);
-  vec4 acc2 = a2 ? wp * partial_data.values[p4_base + i2] : vec4(0.0);
+  vec4 acc0 = a0 ? wp * PARTIAL_AT(i0) : vec4(0.0);
+  vec4 acc1 = a1 ? wp * PARTIAL_AT(i1) : vec4(0.0);
+  vec4 acc2 = a2 ? wp * PARTIAL_AT(i2) : vec4(0.0);
 
   m = 0u;
   for (; m + 3u < K; m += 4u) {

@@ -1997,6 +1997,12 @@ enum class ComputeKernel : uint16_t {
   // attention and depth_attention_norm (D <= 3072, D % 4 == 0, 1152 B shmem,
   // 2/3 barriers, <3e-7 vs float64). Appended before Count.
   DepthAttentionVec4Sg32F32,
+  // Prologue-norm twin of DepthAttentionVec4Sg32F32: the partial binding
+  // carries the RAW f32 row and the kernel computes its RMSNorm inline
+  // (fast_norm.comp's exact f32 reduction; eps rides params.beta), so a
+  // weightless single-use RMSNorm feeding the op needs no dispatch of its
+  // own. Appended before Count.
+  DepthAttentionVec4Sg32PrologNormF32,
   DepthAttentionNormVec4Sg32BF16,
   // Wave 9E vectorized vec4/uvec2 subgroup-32 Inkling-2 RMSNorm+cast and
   // MessageGate pre-norm + down_proj (N=1 register-cached 96 B shmem; N=2..4

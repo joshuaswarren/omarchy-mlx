@@ -804,6 +804,26 @@ struct RopeNormFold {
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
 
+// A planned RMSNorm -> DepthAttention prologue fold: a weightless f32
+// RMSNorm whose single consumer is a fast::DepthAttention. Pending until
+// the depth node's eval fires one DepthAttentionVec4Sg32PrologNormF32
+// dispatch over the norm's RAW input (the kernel computes the row norm
+// inline), then done; failed un-plans and both nodes take their ordinary
+// paths, with the norm replayed from the captured pieces.
+struct DepthPrologNormFold {
+  array norm;
+  array depth;
+  array raw;
+  array blocks;
+  array queries;
+  array weight;
+  std::shared_ptr<Primitive> norm_prim;
+  std::shared_ptr<Primitive> depth_prim;
+  float eps;
+  float scale;
+  enum class State : uint8_t { pending, done, failed } state{State::pending};
+};
+
 // A planned quantized-embedding prologue fold: a dequantize-direction
 // fast::Quantize whose three inputs each trace through single-use view
 // ops to a Gather taking one full row of a table by the same index
@@ -1231,7 +1251,66 @@ struct NormGatedFold {
 };
 
 
+// One probe bit per node-keyed role map the eager entry checks. A node
+// in any of these maps has its bit set at write time, so the eval-phase
+// entry answers ownership with a single lookup instead of one find per
+// map. MLX_OMARCHY_ROLEMAP_AUDIT=1 cross-checks the bits against the
+// full find chain and aborts on drift.
+enum EagerRoleBit : std::uint64_t {
+    kRoleResNormSkipRoles,
+    kRoleGdnBaSkipRoles,
+    kRoleMoeWsumSkipRoles,
+    kRoleMoeWsumRoles,
+    kRoleGatherSwigluSkipRoles,
+    kRoleGatherSwigluRoles,
+    kRoleMoeRouterSkipRoles,
+    kRoleMoeRouterRoles,
+    kRoleGegluSkipRoles,
+    kRoleGegluRoles,
+    kRoleUnitWeightSkipRoles,
+    kRoleRouterBf16wRoles,
+    kRoleGatherFpSwigluSkipRoles,
+    kRoleGatherFpSwigluRoles,
+    kRoleGatherWsumRoles,
+    kRoleGroupedRmsRoles,
+    kRoleNormGatedSkipRoles,
+    kRoleNormGatedRoles,
+    kRoleGdnConvSkipRoles,
+    kRoleGdnConvRoles,
+    kRoleSdpaTransposeSkipRoles,
+    kRoleSdpaOutgateSkipRoles,
+    kRoleInklingMgBatchRoles,
+    kRolePrologueNormSkipRoles,
+    kRolePrologueSkipRoles,
+    kRolePrologueFoldRoles,
+    kRoleRopeNormSkipRoles,
+    kRoleDepthPrologNormSkipRoles,
+    kRoleDepthPrologNormRoles,
+    kRoleSdpaOnlineRopeSkipRoles,
+    kRoleSdpaOnlineRopeSuRoles,
+    kRoleRopePairRoles,
+    kRoleRopeNormRoles,
+    kRoleAddNormRoles,
+    kRoleNormNormRoles,
+    kRoleSliceUpdateRoles,
+    kRoleReshapeRedirectRoles,
+    kRoleDenseGemvRoles,
+    kRoleGemvRoles,
+    kRoleRoles,
+};
+
 struct EagerFusionState {
+  TapeIndex<std::uint64_t> node_probe_bits;
+
+  // OR |bit| into the node's probe word; see EagerRoleBit.
+  void mark(std::uintptr_t id, std::uint64_t bit) {
+    if (auto* cur = node_probe_bits.find(id)) {
+      *cur |= bit;
+    } else {
+      node_probe_bits.put_if_absent(id, bit);
+    }
+  }
+
   std::unordered_map<std::uintptr_t, EagerRole> roles;
   std::unordered_map<std::uintptr_t, FusedChain> chains;
   TapeIndex<size_t> gemv_roles;
@@ -1265,6 +1344,9 @@ struct EagerFusionState {
   TapeIndex<size_t> rope_norm_skip_roles;
   TapeIndex<size_t> rope_norm_roles;
   std::vector<RopeNormFold> rope_norms;
+  TapeIndex<size_t> depth_prolog_norm_skip_roles;
+  TapeIndex<size_t> depth_prolog_norm_roles;
+  std::vector<DepthPrologNormFold> depth_prolog_norm_folds;
   TapeIndex<size_t> prologue_skip_roles;
   TapeIndex<size_t> prologue_fold_roles;
   TapeIndex<size_t> prologue_norm_skip_roles;
@@ -1329,6 +1411,7 @@ struct EagerFusionState {
   std::vector<GdnEagerConvFold> gdn_conv_folds;
 
   void prepare(std::size_t tape_size) {
+    node_probe_bits.prepare(tape_size);
     gemv_roles.prepare(tape_size);
     res_norm_skip_roles.prepare(tape_size);
     dense_gemv_roles.prepare(tape_size);
@@ -1339,6 +1422,8 @@ struct EagerFusionState {
     add_norm_roles.prepare(tape_size);
     rope_norm_skip_roles.prepare(tape_size);
     rope_norm_roles.prepare(tape_size);
+    depth_prolog_norm_skip_roles.prepare(tape_size);
+    depth_prolog_norm_roles.prepare(tape_size);
     prologue_skip_roles.prepare(tape_size);
     prologue_fold_roles.prepare(tape_size);
     prologue_norm_skip_roles.prepare(tape_size);
@@ -1369,6 +1454,7 @@ struct EagerFusionState {
   // every array reference the plans held so buffers can be reused
   // between evals. Container capacity is kept for the next scope.
   void reset() {
+    node_probe_bits.prepare(0);
     roles.clear();
     chains.clear();
     gemv_groups.clear();
@@ -1403,6 +1489,7 @@ struct EagerFusionState {
     sdpa_online_rope_skip_roles.clear();
     sdpa_online_rope_su_roles.clear();
     sdpa_online_rope_roles.clear();
+    depth_prolog_norm_folds.clear();
   }
 };
 
@@ -1420,6 +1507,62 @@ thread_local size_t eager_dispatch_calls = 0;
 std::vector<std::unique_ptr<EagerFusionState>>& fusion_state_pool() {
   static thread_local std::vector<std::unique_ptr<EagerFusionState>> pool;
   return pool;
+}
+
+
+// One entry-checked find. Records the map's role bit into |seen| when the
+// find hits, so the audit arm can cross-check the probe bits.
+template <typename V>
+const V* probe(const TapeIndex<V>& m, std::uint64_t bit, std::uintptr_t id,
+    std::uint64_t* seen) {
+  const V* r = m.find(id);
+  if (r != nullptr) {
+    if (seen != nullptr) {
+      *seen |= bit;
+    }
+    // Audit arm: a node the production fast path would have skipped (no
+    // probe bit) hit a checked map, so the mark coverage has a gap.
+    static const bool audit = std::getenv("MLX_OMARCHY_ROLEMAP_AUDIT") != nullptr;
+    if (audit) {
+      const uint64_t* rb = eager_state->node_probe_bits.find(id);
+      if (rb == nullptr || (*rb & bit) == 0) {
+        std::fprintf(
+            stderr,
+            "[rolemap-audit] node %llu hit map with bit %llx unmarked "
+            "(node bits=%llx)\n",
+            (unsigned long long)id, (unsigned long long)bit,
+            rb == nullptr ? 0ULL : (unsigned long long)*rb);
+        std::abort();
+      }
+    }
+  }
+  return r;
+}
+
+template <typename V>
+const V* probe(const std::unordered_map<std::uintptr_t, V>& m,
+    std::uint64_t bit, std::uintptr_t id, std::uint64_t* seen) {
+  auto r = m.find(id);
+  if (r != m.end()) {
+    if (seen != nullptr) {
+      *seen |= bit;
+    }
+    static const bool audit = std::getenv("MLX_OMARCHY_ROLEMAP_AUDIT") != nullptr;
+    if (audit) {
+      const uint64_t* rb = eager_state->node_probe_bits.find(id);
+      if (rb == nullptr || (*rb & bit) == 0) {
+        std::fprintf(
+            stderr,
+            "[rolemap-audit] node %llu hit map with bit %llx unmarked "
+            "(node bits=%llx)\n",
+            (unsigned long long)id, (unsigned long long)bit,
+            rb == nullptr ? 0ULL : (unsigned long long)*rb);
+        std::abort();
+      }
+    }
+    return &r->second;
+  }
+  return nullptr;
 }
 
 bool is_op(const array* node, const std::type_info& op) {
@@ -1937,6 +2080,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_OUTGATE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_TRANSPOSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_ADD_NORM_FUSE"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_DEPTH_PROLOG_NORM"));
   mix_env(omarchy::env_str("MLX_OMARCHY_ROPE_NORM_FOLD"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_ONLINE_ROPE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_ONLINE"));
@@ -2328,6 +2472,11 @@ struct AddNormPairTmpl {
   uint32_t norm_idx{0};
 };
 
+struct DepthPrologNormTmpl {
+  uint32_t norm_idx{0};
+  uint32_t depth_idx{0};
+};
+
 struct NormNormPairTmpl {
   uint32_t first_idx{0};
   uint32_t second_idx{0};
@@ -2525,6 +2674,7 @@ struct FoldPlanTemplate {
   std::vector<SdpaTransposeTmpl> sdpa_transpose_folds;
   std::vector<SdpaOutgateTmpl> sdpa_outgate_folds;
   std::vector<InklingMgBatchTmpl> inkling_mg_batch_folds;
+  std::vector<DepthPrologNormTmpl> depth_prolog_norm_folds;
   std::vector<SdpaOnlineRopeTmpl> sdpa_online_rope_plans;
   std::vector<RopePairTmpl> rope_pairs;
   std::vector<AddNormPairTmpl> add_norm_pairs;
@@ -2965,7 +3115,19 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
     tmpl.add_norm_pairs.push_back(AddNormPairTmpl{*a_idx, *n_idx});
   }
 
-  // 7b. RMSNorm + RMSNorm pairs.
+  // 7b. DepthAttention prologue-norm folds.
+  tmpl.depth_prolog_norm_folds.reserve(state.depth_prolog_norm_folds.size());
+  for (const auto& f : state.depth_prolog_norm_folds) {
+    auto n_idx = find_tape_pos(f.norm.id(), id_map);
+    auto d_idx = find_tape_pos(f.depth.id(), id_map);
+    if (!n_idx || !d_idx) {
+      return std::nullopt;
+    }
+    tmpl.depth_prolog_norm_folds.push_back(
+        DepthPrologNormTmpl{*n_idx, *d_idx});
+  }
+
+  // 7c. RMSNorm + RMSNorm pairs.
   tmpl.norm_norm_pairs.reserve(state.norm_norm_pairs.size());
   for (const auto& p : state.norm_norm_pairs) {
     auto a_idx = find_tape_pos(p.nodes[0].id(), id_map);
@@ -3670,10 +3832,12 @@ bool instantiate_fold_plan(
       const array& node = tape[mt.node_idx];
       GemvFusionMember member{node, std::nullopt, std::nullopt};
       state.gemv_roles.put_if_absent(node.id(), gi);
+      state.mark(node.id(), kRoleGemvRoles);
       if (mt.epilogue_idx >= 0) {
         const array& ep = tape[mt.epilogue_idx];
         member.epilogue = ep;
         state.gemv_roles.put_if_absent(ep.id(), gi);
+        state.mark(ep.id(), kRoleGemvRoles);
         if (mt.addend) {
           member.addend = mt.addend->resolve(tape);
         }
@@ -3698,6 +3862,7 @@ bool instantiate_fold_plan(
       group.geglu = gt.geglu;
       for (uint32_t ri : gt.swiglu_role_indices) {
         state.gemv_roles.put_if_absent(tape[ri].id(), gi);
+        state.mark(tape[ri].id(), kRoleGemvRoles);
       }
     }
     if (gt.outgate) {
@@ -3717,6 +3882,7 @@ bool instantiate_fold_plan(
           gt.res_norm->eps,
           gt.res_norm->dead_qmm_out};
       state.res_norm_skip_roles.put_if_absent(norm.id(), gi);
+      state.mark(norm.id(), kRoleResNormSkipRoles);
     }
     if (gt.rope_epi) {
       auto build_side = [&](const RopeEpiSideTmpl& st) {
@@ -3758,6 +3924,7 @@ bool instantiate_fold_plan(
       const array& nd = tape[ni];
       group.nodes.push_back(nd);
       state.dense_gemv_roles.put_if_absent(nd.id(), gi);
+      state.mark(nd.id(), kRoleDenseGemvRoles);
     }
     state.dense_gemv_groups.push_back(std::move(group));
   }
@@ -3776,7 +3943,9 @@ bool instantiate_fold_plan(
       return false;
     }
     state.slice_update_roles.put_if_absent(first.id(), pi);
+    state.mark(first.id(), kRoleSliceUpdateRoles);
     state.slice_update_roles.put_if_absent(second.id(), pi);
+    state.mark(second.id(), kRoleSliceUpdateRoles);
     state.slice_update_pairs.emplace_back(first, second);
     if (pt.direct) {
       auto& pair = state.slice_update_pairs.back();
@@ -3847,6 +4016,7 @@ bool instantiate_fold_plan(
       state.rope_redirect_roles.put_if_absent(tape[pt.rope_idx].id(), pi);
       for (uint32_t vi : pt.sum_view_chain_indices) {
         state.reshape_redirect_roles.put_if_absent(tape[vi].id(), pi);
+        state.mark(tape[vi].id(), kRoleReshapeRedirectRoles);
       }
       pair.direct = true;
     }
@@ -3869,6 +4039,7 @@ bool instantiate_fold_plan(
         ? static_cast<std::uintptr_t>(rt.group_ref)
         : tape[rt.group_ref].id();
     state.roles.emplace(tape[rt.node_idx].id(), EagerRole{group_val, rt.step});
+    state.mark(tape[rt.node_idx].id(), kRoleRoles);
   }
 
   // 5. SDPA out-gate folds.
@@ -3880,6 +4051,7 @@ bool instantiate_fold_plan(
     state.sdpa_outgate_plans.emplace(tape[ft.sdpa_idx].id(), fi);
     for (uint32_t si : ft.skip_indices) {
       state.sdpa_outgate_skip_roles.emplace(tape[si].id(), fi);
+      state.mark(tape[si].id(), kRoleSdpaOutgateSkipRoles);
     }
   }
 
@@ -3924,7 +4096,9 @@ bool instantiate_fold_plan(
         std::move(mg_plan), InklingMgBatchFold::State::pending});
     for (int ch = 0; ch < 3; ++ch) {
       state.inkling_mg_batch_roles.emplace(tape[ft.pre_idx[ch]].id(), fi);
+      state.mark(tape[ft.pre_idx[ch]].id(), kRoleInklingMgBatchRoles);
       state.inkling_mg_batch_roles.emplace(tape[ft.post_idx[ch]].id(), fi);
+      state.mark(tape[ft.post_idx[ch]].id(), kRoleInklingMgBatchRoles);
     }
   }
 
@@ -3937,9 +4111,11 @@ bool instantiate_fold_plan(
     for (uint32_t ci : ft.chain_indices) {
       fold.chain.push_back(tape[ci]);
       state.sdpa_transpose_skip_roles.emplace(tape[ci].id(), fi);
+      state.mark(tape[ci].id(), kRoleSdpaTransposeSkipRoles);
     }
     state.sdpa_transpose_plans.emplace(tape[ft.sdpa_idx].id(), fi);
     state.sdpa_transpose_skip_roles.emplace(tape[ft.reshape_idx].id(), fi);
+    state.mark(tape[ft.reshape_idx].id(), kRoleSdpaTransposeSkipRoles);
     state.sdpa_transpose_folds.push_back(std::move(fold));
   }
 
@@ -3950,18 +4126,49 @@ bool instantiate_fold_plan(
     const array& add = tape[pt.add_idx];
     const array& norm = tape[pt.norm_idx];
     state.add_norm_roles.put_if_absent(add.id(), pi);
+    state.mark(add.id(), kRoleAddNormRoles);
     state.add_norm_roles.put_if_absent(norm.id(), pi);
+    state.mark(norm.id(), kRoleAddNormRoles);
     state.add_norm_pairs.push_back(AddNormPair{{add, norm}});
   }
 
-  // 7b replay. RMSNorm + RMSNorm pairs.
+  // 7b replay. DepthAttention prologue-norm folds: re-derive the captured
+  // pieces from the tape nodes (inputs are alive at instantiate time).
+  state.depth_prolog_norm_folds.reserve(tmpl.depth_prolog_norm_folds.size());
+  for (size_t fi = 0; fi < tmpl.depth_prolog_norm_folds.size(); ++fi) {
+    const auto& ft = tmpl.depth_prolog_norm_folds[fi];
+    const array& norm = tape[ft.norm_idx];
+    const array& depth = tape[ft.depth_idx];
+    state.depth_prolog_norm_skip_roles.put_if_absent(norm.id(), fi);
+    state.mark(norm.id(), kRoleDepthPrologNormSkipRoles);
+    state.depth_prolog_norm_roles.put_if_absent(depth.id(), fi);
+    state.mark(depth.id(), kRoleDepthPrologNormRoles);
+    state.depth_prolog_norm_folds.push_back(DepthPrologNormFold{
+        norm,
+        depth,
+        norm.inputs()[0],
+        depth.inputs()[0],
+        depth.inputs()[2],
+        norm.inputs()[1],
+        norm.primitive_ptr(),
+        depth.primitive_ptr(),
+        static_cast<const mlx::core::fast::RMSNorm&>(norm.primitive())
+            .state().second,
+        static_cast<const mlx::core::fast::DepthAttention&>(depth.primitive())
+            .scale(),
+        DepthPrologNormFold::State::pending});
+  }
+
+  // 7c replay. RMSNorm + RMSNorm pairs.
   state.norm_norm_pairs.reserve(tmpl.norm_norm_pairs.size());
   for (size_t pi = 0; pi < tmpl.norm_norm_pairs.size(); ++pi) {
     const auto& pt = tmpl.norm_norm_pairs[pi];
     const array& first = tape[pt.first_idx];
     const array& second = tape[pt.second_idx];
     state.norm_norm_roles.put_if_absent(first.id(), pi);
+    state.mark(first.id(), kRoleNormNormRoles);
     state.norm_norm_roles.put_if_absent(second.id(), pi);
+    state.mark(second.id(), kRoleNormNormRoles);
     state.norm_norm_pairs.push_back(NormNormPair{{first, second}});
   }
 
@@ -3990,9 +4197,12 @@ bool instantiate_fold_plan(
       view_opt = view;
       view_prim = view.primitive_ptr();
       state.rope_norm_skip_roles.put_if_absent(view.id(), fi);
+      state.mark(view.id(), kRoleRopeNormSkipRoles);
     }
     state.rope_norm_skip_roles.put_if_absent(n.id(), fi);
+    state.mark(n.id(), kRoleRopeNormSkipRoles);
     state.rope_norm_roles.put_if_absent(rope.id(), fi);
+    state.mark(rope.id(), kRoleRopeNormRoles);
     state.rope_norms.push_back(RopeNormFold{
         n,
         rope,
@@ -4072,11 +4282,15 @@ bool instantiate_fold_plan(
         pt.q_fold_only,
         SdpaOnlineRopePlan::State::pending});
     state.sdpa_online_rope_skip_roles.emplace(q_rope.id(), pi);
+    state.mark(q_rope.id(), kRoleSdpaOnlineRopeSkipRoles);
     if (!pt.q_fold_only) {
       state.sdpa_online_rope_skip_roles.emplace(k_rope.id(), pi);
+      state.mark(k_rope.id(), kRoleSdpaOnlineRopeSkipRoles);
       const auto& pair = state.slice_update_pairs[pt.pair_index];
       state.sdpa_online_rope_su_roles.emplace(pair.nodes[0].id(), pi);
+      state.mark(pair.nodes[0].id(), kRoleSdpaOnlineRopeSuRoles);
       state.sdpa_online_rope_su_roles.emplace(pair.nodes[1].id(), pi);
+      state.mark(pair.nodes[1].id(), kRoleSdpaOnlineRopeSuRoles);
     }
     state.sdpa_online_rope_roles.emplace(sdpa.id(), pi);
   }
@@ -4091,7 +4305,9 @@ bool instantiate_fold_plan(
       return false;
     }
     state.rope_pair_roles.put_if_absent(first.id(), pi);
+    state.mark(first.id(), kRoleRopePairRoles);
     state.rope_pair_roles.put_if_absent(second.id(), pi);
+    state.mark(second.id(), kRoleRopePairRoles);
     RopePair pair{{first, second}};
     pair.norm_folds = pt.norm_folds;
     state.rope_pairs.push_back(std::move(pair));
@@ -4109,8 +4325,10 @@ bool instantiate_fold_plan(
       replay.push_back(PrologueFold::ReplayStep{
           step_node, step_node.primitive_ptr(), step_node.inputs()});
       state.prologue_skip_roles.put_if_absent(step_node.id(), fi);
+      state.mark(step_node.id(), kRolePrologueSkipRoles);
     }
     state.prologue_fold_roles.put_if_absent(quant.id(), fi);
+    state.mark(quant.id(), kRolePrologueFoldRoles);
     std::optional<array> norm_out;
     std::optional<array> norm_weight;
     if (pt.norm_out_idx >= 0 && pt.norm_weight) {
@@ -4118,6 +4336,7 @@ bool instantiate_fold_plan(
       norm_out = no;
       norm_weight = pt.norm_weight->resolve(tape);
       state.prologue_norm_skip_roles.put_if_absent(no.id(), fi);
+      state.mark(no.id(), kRolePrologueNormSkipRoles);
     }
     state.prologue_folds.push_back(PrologueFold{
         quant,
@@ -4146,7 +4365,9 @@ bool instantiate_fold_plan(
     const array& a_node = tape[ft.a_idx];
     const array& b_node = tape[ft.b_idx];
     state.gdn_ba_skip_roles.put_if_absent(a_node.id(), fi);
+    state.mark(a_node.id(), kRoleGdnBaSkipRoles);
     state.gdn_ba_skip_roles.put_if_absent(b_node.id(), fi);
+    state.mark(b_node.id(), kRoleGdnBaSkipRoles);
     state.gdn_ba_roles.put_if_absent(gdn.id(), fi);
     for (const auto& sib : gdn.siblings()) {
       state.gdn_ba_roles.put_if_absent(sib.id(), fi);
@@ -4186,8 +4407,10 @@ bool instantiate_fold_plan(
       replay.push_back(MoeWeightedSumFold::ReplayStep{
           step_node, step_node.primitive_ptr(), step_node.inputs()});
       state.moe_wsum_skip_roles.put_if_absent(step_node.id(), fi);
+      state.mark(step_node.id(), kRoleMoeWsumSkipRoles);
     }
     state.moe_wsum_roles.put_if_absent(out_node.id(), fi);
+    state.mark(out_node.id(), kRoleMoeWsumRoles);
     std::optional<array> addend;
     if (mt.addend) {
       addend = mt.addend->resolve(tape);
@@ -4219,6 +4442,7 @@ bool instantiate_fold_plan(
       pre_replay.push_back(MoeRouterFold::ReplayStep{
           step_node, step_node.primitive_ptr(), step_node.inputs()});
       state.moe_router_skip_roles.put_if_absent(step_node.id(), fi);
+      state.mark(step_node.id(), kRoleMoeRouterSkipRoles);
     }
     std::vector<array> post_skips;
     post_skips.reserve(rt.post_skip_indices.size());
@@ -4226,8 +4450,10 @@ bool instantiate_fold_plan(
       const array& pnode = tape[pi];
       post_skips.push_back(pnode);
       state.moe_router_skip_roles.put_if_absent(pnode.id(), fi);
+      state.mark(pnode.id(), kRoleMoeRouterSkipRoles);
     }
     state.moe_router_roles.put_if_absent(inds_node.id(), fi);
+    state.mark(inds_node.id(), kRoleMoeRouterRoles);
     state.moe_router_folds.push_back(MoeRouterFold{
         rt.logits.resolve(tape),
         inds_node,
@@ -4254,8 +4480,10 @@ bool instantiate_fold_plan(
       replay.push_back(GegluFold::ReplayStep{
           step_node, step_node.primitive_ptr(), step_node.inputs()});
       state.geglu_skip_roles.put_if_absent(step_node.id(), fi);
+      state.mark(step_node.id(), kRoleGegluSkipRoles);
     }
     state.geglu_roles.put_if_absent(out_node.id(), fi);
+    state.mark(out_node.id(), kRoleGegluRoles);
     std::optional<array> up;
     if (gt.up) {
       up = gt.up->resolve(tape);
@@ -4306,6 +4534,7 @@ bool instantiate_fold_plan(
       return false;
     }
     state.unit_weight_skip_roles.put_if_absent(add_node.id(), fi);
+    state.mark(add_node.id(), kRoleUnitWeightSkipRoles);
     state.unit_weight_folds.push_back(UnitWeightFold{
         add_node,
         base_w,
@@ -4326,8 +4555,10 @@ bool instantiate_fold_plan(
       replay.push_back(GatherQmmSwigluFold::ReplayStep{
           step_node, step_node.primitive_ptr(), step_node.inputs()});
       state.gather_swiglu_skip_roles.put_if_absent(step_node.id(), fi);
+      state.mark(step_node.id(), kRoleGatherSwigluSkipRoles);
     }
     state.gather_swiglu_roles.put_if_absent(out_node.id(), fi);
+    state.mark(out_node.id(), kRoleGatherSwigluRoles);
     std::optional<array> lhs;
     if (gt.lhs) {
       lhs = gt.lhs->resolve(tape);
@@ -4367,10 +4598,12 @@ bool instantiate_fold_plan(
           step_node, step_node.primitive_ptr(), step_node.inputs()});
       state.router_bf16w_roles.put_if_absent(
           step_node.id(), static_cast<uint32_t>(fi));
+      state.mark(step_node.id(), kRoleRouterBf16wRoles);
     }
     state.router_bf16w_roles.put_if_absent(
         out_node.id(),
         EagerFusionState::kRouterBf16wFireBit | static_cast<uint32_t>(fi));
+    state.mark(out_node.id(), kRoleRouterBf16wRoles);
     state.router_bf16w_folds.push_back(Bf16RouterMatmulFold{
         out_node,
         rt.x.resolve(tape),
@@ -4394,7 +4627,9 @@ bool instantiate_fold_plan(
       return false;
     }
     state.gather_fp_swiglu_skip_roles.put_if_absent(gather_node.id(), fi);
+    state.mark(gather_node.id(), kRoleGatherFpSwigluSkipRoles);
     state.gather_fp_swiglu_roles.put_if_absent(swiglu_node.id(), fi);
+    state.mark(swiglu_node.id(), kRoleGatherFpSwigluRoles);
     state.gather_fp_swiglu_folds.push_back(GatherFpSwigluFold{
         gather_node,
         gather_node.primitive_ptr(),
@@ -4420,10 +4655,12 @@ bool instantiate_fold_plan(
           step_node, step_node.primitive_ptr(), step_node.inputs()});
       state.grouped_rms_roles.put_if_absent(
           step_node.id(), static_cast<uint32_t>(fi));
+      state.mark(step_node.id(), kRoleGroupedRmsRoles);
     }
     state.grouped_rms_roles.put_if_absent(
         out_node.id(),
         EagerFusionState::kGroupedRmsFireBit | static_cast<uint32_t>(fi));
+    state.mark(out_node.id(), kRoleGroupedRmsRoles);
     state.grouped_rms_folds.push_back(EagerFusionState::GroupedRmsNormFold{
         out_node,
         gt.x.resolve(tape),
@@ -4454,8 +4691,10 @@ bool instantiate_fold_plan(
       replay.push_back(NormGatedFold::ReplayStep{
           step_node, step_node.primitive_ptr(), step_node.inputs(), exp_uses});
       state.norm_gated_skip_roles.put_if_absent(step_node.id(), fi);
+      state.mark(step_node.id(), kRoleNormGatedSkipRoles);
     }
     state.norm_gated_roles.put_if_absent(out_node.id(), fi);
+    state.mark(out_node.id(), kRoleNormGatedRoles);
     state.norm_gated_folds.push_back(NormGatedFold{
         out_node,
         nt.x.resolve(tape),
@@ -4486,10 +4725,12 @@ bool instantiate_fold_plan(
           step_node, step_node.primitive_ptr(), step_node.inputs()});
       state.gather_wsum_roles.put_if_absent(
           step_node.id(), static_cast<uint32_t>(fi));
+      state.mark(step_node.id(), kRoleGatherWsumRoles);
     }
     state.gather_wsum_roles.put_if_absent(
         out_node.id(),
         EagerFusionState::kGatherWsumFireBit | static_cast<uint32_t>(fi));
+    state.mark(out_node.id(), kRoleGatherWsumRoles);
     std::optional<array> lhs;
     if (gt.lhs) {
       lhs = gt.lhs->resolve(tape);
@@ -4538,8 +4779,10 @@ bool instantiate_fold_plan(
       pre_replay.push_back(GdnEagerConvFold::ReplayStep{
           step_node, step_node.primitive_ptr(), step_node.inputs()});
       state.gdn_conv_skip_roles.put_if_absent(step_node.id(), fi);
+      state.mark(step_node.id(), kRoleGdnConvSkipRoles);
       for (const auto& sib : step_node.siblings()) {
         state.gdn_conv_skip_roles.put_if_absent(sib.id(), fi);
+        state.mark(sib.id(), kRoleGdnConvSkipRoles);
       }
     }
     std::vector<array> post_skips;
@@ -4548,8 +4791,10 @@ bool instantiate_fold_plan(
       const array& pnode = tape[pi];
       post_skips.push_back(pnode);
       state.gdn_conv_skip_roles.put_if_absent(pnode.id(), fi);
+      state.mark(pnode.id(), kRoleGdnConvSkipRoles);
     }
     state.gdn_conv_roles.put_if_absent(y_node.id(), fi);
+    state.mark(y_node.id(), kRoleGdnConvRoles);
     state.gdn_conv_folds.push_back(GdnEagerConvFold{
         y_node,
         hf_node,
@@ -5376,13 +5621,16 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             post_skips.push_back(*sn);
           }
           state->gdn_conv_skip_roles.put_if_absent(sn->id(), fi);
+          state->mark(sn->id(), kRoleGdnConvSkipRoles);
           claimed.put_if_absent(sn->id(), 1);
           for (const auto& sib : sn->siblings()) {
             state->gdn_conv_skip_roles.put_if_absent(sib.id(), fi);
+            state->mark(sib.id(), kRoleGdnConvSkipRoles);
             claimed.put_if_absent(sib.id(), 1);
           }
         }
         state->gdn_conv_roles.put_if_absent(y_out_node->id(), fi);
+        state->mark(y_out_node->id(), kRoleGdnConvRoles);
         claimed.put_if_absent(y_out_node->id(), 1);
         state->gdn_conv_folds.push_back(GdnEagerConvFold{
             *y_out_node,
@@ -5601,9 +5849,11 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         const size_t fi = state->norm_gated_folds.size();
         for (const auto& step : replay) {
           state->norm_gated_skip_roles.put_if_absent(step.node.id(), fi);
+          state->mark(step.node.id(), kRoleNormGatedSkipRoles);
           claimed.put_if_absent(step.node.id(), 1);
         }
         state->norm_gated_roles.put_if_absent(out_node.id(), fi);
+        state->mark(out_node.id(), kRoleNormGatedRoles);
         claimed.put_if_absent(out_node.id(), 1);
         state->norm_gated_folds.push_back(NormGatedFold{
             out_node,
@@ -5700,10 +5950,13 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     const auto group = tail.id();
     state->roles.emplace(
         sigmoid->id(), EagerRole{group, EagerStep::sigmoid});
+    state->mark(sigmoid->id(), kRoleRoles);
     state->roles.emplace(
         inner->id(), EagerRole{group, EagerStep::gate_mul});
+    state->mark(inner->id(), kRoleRoles);
     state->roles.emplace(
         tail.id(), EagerRole{group, EagerStep::output_mul});
+    state->mark(tail.id(), kRoleRoles);
     claimed.put_if_absent(sigmoid->id(), 1);
     claimed.put_if_absent(inner->id(), 1);
     claimed.put_if_absent(tail.id(), 1);
@@ -5776,7 +6029,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     }
     size_t index = state->slice_update_pairs.size();
     state->slice_update_roles.put_if_absent(first.id(), index);
+    state->mark(first.id(), kRoleSliceUpdateRoles);
     state->slice_update_roles.put_if_absent(second.id(), index);
+    state->mark(second.id(), kRoleSliceUpdateRoles);
     state->slice_update_pairs.emplace_back(first, second);
     claimed.put_if_absent(first.id(), 1);
     claimed.put_if_absent(second.id(), 1);
@@ -5894,7 +6149,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       const size_t idx = state->gdn_ba_folds.size();
       state->gdn_ba_skip_roles.put_if_absent(a_node->id(), idx);
+      state->mark(a_node->id(), kRoleGdnBaSkipRoles);
       state->gdn_ba_skip_roles.put_if_absent(b_node->id(), idx);
+      state->mark(b_node->id(), kRoleGdnBaSkipRoles);
       state->gdn_ba_roles.put_if_absent(gdn.id(), idx);
       for (const auto& sib : gdn.siblings()) {
         state->gdn_ba_roles.put_if_absent(sib.id(), idx);
@@ -6027,7 +6284,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         pair.members.push_back(GemvFusionMember{*unode, std::nullopt, std::nullopt});
         const size_t pair_index = state->gemv_groups.size();
         state->gemv_roles.put_if_absent(gnode->id(), pair_index);
+        state->mark(gnode->id(), kRoleGemvRoles);
         state->gemv_roles.put_if_absent(unode->id(), pair_index);
+        state->mark(unode->id(), kRoleGemvRoles);
         claimed.put_if_absent(gnode->id(), 1);
         claimed.put_if_absent(unode->id(), 1);
         state->gemv_groups.push_back(std::move(pair));
@@ -6176,6 +6435,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           const size_t pair_index = state->gemv_groups.size();
           for (const auto& member : pair.members) {
             state->gemv_roles.put_if_absent(member.node.id(), pair_index);
+            state->mark(member.node.id(), kRoleGemvRoles);
             claimed.put_if_absent(member.node.id(), 1);
           }
           state->gemv_groups.push_back(std::move(pair));
@@ -6191,9 +6451,11 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       size_t index = state->gemv_groups.size();
       for (const auto& member : group.members) {
         state->gemv_roles.put_if_absent(member.node.id(), index);
+        state->mark(member.node.id(), kRoleGemvRoles);
         claimed.put_if_absent(member.node.id(), 1);
         if (member.epilogue) {
           state->gemv_roles.put_if_absent(member.epilogue->id(), index);
+          state->mark(member.epilogue->id(), kRoleGemvRoles);
           claimed.put_if_absent(member.epilogue->id(), 1);
         }
       }
@@ -6254,7 +6516,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     }
     state->roles.emplace(
         plan.sigmoid_id, EagerRole{gi, EagerStep::skip});
+    state->mark(plan.sigmoid_id, kRoleRoles);
     state->roles.emplace(plan.x.id(), EagerRole{gi, EagerStep::skip});
+    state->mark(plan.x.id(), kRoleRoles);
   }
   // SwiGLU store epilogue fold. When a planned group is exactly the
   // gate and up projections of a planned swiglu chain — two members,
@@ -6366,6 +6630,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
              {plan.sigmoid_id, plan.inner_id, plan.out.id()}) {
           state->roles.erase(id);
           state->gemv_roles.put_if_absent(id, gi);
+          state->mark(id, kRoleGemvRoles);
         }
         break;
       }
@@ -6551,9 +6816,11 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         }
         for (const auto& step : replay) {
           state->gather_swiglu_skip_roles.put_if_absent(step.node.id(), fi);
+          state->mark(step.node.id(), kRoleGatherSwigluSkipRoles);
           claimed.put_if_absent(step.node.id(), 1);
         }
         state->gather_swiglu_roles.put_if_absent(plan.out.id(), fi);
+        state->mark(plan.out.id(), kRoleGatherSwigluRoles);
         claimed.put_if_absent(plan.out.id(), 1);
         state->gather_swiglu_folds.push_back(GatherQmmSwigluFold{
             plan.out,
@@ -6809,6 +7076,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             group.geglu = GegluParams{plan.c_cubic, plan.c_sqrt2pi};
             for (std::uintptr_t id : plan.role_ids) {
               state->gemv_roles.put_if_absent(id, gi);
+              state->mark(id, kRoleGemvRoles);
               claimed.put_if_absent(id, 1);
             }
             break;
@@ -6855,6 +7123,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       const size_t index = state->dense_gemv_groups.size();
       for (const auto& node : group.nodes) {
         state->dense_gemv_roles.put_if_absent(node.id(), index);
+        state->mark(node.id(), kRoleDenseGemvRoles);
         claimed.put_if_absent(node.id(), 1);
       }
       state->dense_gemv_groups.push_back(std::move(group));
@@ -6971,6 +7240,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           pair.nodes[rope_side].inputs()[1].id(), index);
       for (const auto& view : sum_plan.view_chain) {
         state->reshape_redirect_roles.put_if_absent(view.id(), index);
+        state->mark(view.id(), kRoleReshapeRedirectRoles);
       }
       pair.direct = true;
     }
@@ -7037,6 +7307,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             qmm_r != nullptr && (*qmm_r)[0] == add.id());
         group.res_norm = ResNormPlan{norm, nw, eps, dead_qmm_out};
         state->res_norm_skip_roles.put_if_absent(norm.id(), gi);
+        state->mark(norm.id(), kRoleResNormSkipRoles);
         claimed.put_if_absent(norm.id(), 1);
       }
     }
@@ -7305,9 +7576,11 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       for (const auto* side : {qc, kc}) {
         state->roles.emplace(
             side->node->id(), EagerRole{gi, EagerStep::skip});
+        state->mark(side->node->id(), kRoleRoles);
         claimed.put_if_absent(side->node->id(), 1);
         for (const auto& view : side->chain) {
           state->roles.emplace(view.id(), EagerRole{gi, EagerStep::skip});
+          state->mark(view.id(), kRoleRoles);
           claimed.put_if_absent(view.id(), 1);
         }
       }
@@ -7484,17 +7757,22 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       claimed.put_if_absent(sdpa.id(), 1);
       for (const array* view : out_chain) {
         state->sdpa_outgate_skip_roles.emplace(view->id(), index);
+        state->mark(view->id(), kRoleSdpaOutgateSkipRoles);
         claimed.put_if_absent(view->id(), 1);
       }
       state->sdpa_outgate_skip_roles.emplace(out_view->id(), index);
+      state->mark(out_view->id(), kRoleSdpaOutgateSkipRoles);
       claimed.put_if_absent(out_view->id(), 1);
       if (skip_gate_reshape != nullptr) {
         state->sdpa_outgate_skip_roles.emplace(skip_gate_reshape->id(), index);
+        state->mark(skip_gate_reshape->id(), kRoleSdpaOutgateSkipRoles);
         claimed.put_if_absent(skip_gate_reshape->id(), 1);
       }
       state->sdpa_outgate_skip_roles.emplace(sigmoid->id(), index);
+      state->mark(sigmoid->id(), kRoleSdpaOutgateSkipRoles);
       claimed.put_if_absent(sigmoid->id(), 1);
       state->sdpa_outgate_skip_roles.emplace(tail.id(), index);
+      state->mark(tail.id(), kRoleSdpaOutgateSkipRoles);
       claimed.put_if_absent(tail.id(), 1);
     }
     // InklingGatedMul tail variant of the same fold: Inkling wraps the
@@ -7636,9 +7914,11 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       claimed.put_if_absent(sdpa_node->id(), 1);
       if (skip_gate_reshape != nullptr) {
         state->sdpa_outgate_skip_roles.emplace(skip_gate_reshape->id(), index);
+        state->mark(skip_gate_reshape->id(), kRoleSdpaOutgateSkipRoles);
         claimed.put_if_absent(skip_gate_reshape->id(), 1);
       }
       state->sdpa_outgate_skip_roles.emplace(tail.id(), index);
+      state->mark(tail.id(), kRoleSdpaOutgateSkipRoles);
       claimed.put_if_absent(tail.id(), 1);
     }
   }
@@ -7793,8 +8073,10 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           std::move(mg_plan), InklingMgBatchFold::State::pending});
       for (int ch = 0; ch < 3; ++ch) {
         state->inkling_mg_batch_roles.emplace(pres[ch]->id(), mg_idx);
+        state->mark(pres[ch]->id(), kRoleInklingMgBatchRoles);
         claimed.put_if_absent(pres[ch]->id(), 1);
         state->inkling_mg_batch_roles.emplace(posts[ch]->id(), mg_idx);
+        state->mark(posts[ch]->id(), kRoleInklingMgBatchRoles);
         claimed.put_if_absent(posts[ch]->id(), 1);
       }
     }
@@ -7913,10 +8195,12 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       for (const array* view : chain) {
         fold.chain.push_back(*view);
         state->sdpa_transpose_skip_roles.emplace(view->id(), index);
+        state->mark(view->id(), kRoleSdpaTransposeSkipRoles);
         claimed.put_if_absent(view->id(), 1);
       }
       state->sdpa_transpose_plans.emplace(sdpa.id(), index);
       state->sdpa_transpose_skip_roles.emplace(node.id(), index);
+      state->mark(node.id(), kRoleSdpaTransposeSkipRoles);
       claimed.put_if_absent(node.id(), 1);
     }
   }
@@ -7995,12 +8279,68 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       // first fire and both nodes take today's route.
       const size_t index = state->add_norm_pairs.size();
       state->add_norm_roles.put_if_absent(node.id(), index);
+      state->mark(node.id(), kRoleAddNormRoles);
       state->add_norm_roles.put_if_absent(norm->id(), index);
+      state->mark(norm->id(), kRoleAddNormRoles);
       state->add_norm_pairs.push_back(AddNormPair{{node, *norm}});
       claimed.put_if_absent(norm->id(), 1);
     }
   }
 
+  // DepthAttention prologue-norm fold: a weightless f32 RMSNorm whose
+  // single consumer is a fast::DepthAttention reading it as the partial.
+  // One DepthAttentionVec4Sg32PrologNormF32 dispatch over the norm's RAW
+  // input replaces both nodes (the kernel computes the row norm inline,
+  // fast_norm.comp's exact f32 reduction; eps rides params.beta). The
+  // fire-time route gates (Apple-norm route, contiguity, caps) refuse and
+  // un-plan; both nodes then take their ordinary paths, with the norm
+  // replayed from the captured pieces.
+  // MLX_OMARCHY_DEPTH_PROLOG_NORM=0 plans nothing.
+  if (depth_prolog_norm_enabled()) {
+    for (const auto& node : tape) {
+      if (!is_op(&node, typeid(fast::DepthAttention)) ||
+          node.inputs().size() != 3 || claimed.count(node.id())) {
+        continue;
+      }
+      const array& partial = node.inputs()[1];
+      if (!is_op(&partial, typeid(fast::RMSNorm)) ||
+          partial.dtype() != float32 || partial.inputs().size() != 2 ||
+          partial.inputs()[1].size() != 1 ||
+          partial.inputs()[0].dtype() != float32 ||
+          partial.inputs()[0].shape() != partial.shape() ||
+          claimed.count(partial.id()) || claimed.count(node.id())) {
+        continue;
+      }
+      auto* use_it = uses.find(partial.id());
+      if (use_it == nullptr || *use_it != 1u) {
+        continue;
+      }
+      const auto* consumer = consumer_of.find(partial.id());
+      if (consumer == nullptr || (*consumer)->id() != node.id()) {
+        continue;
+      }
+      const size_t index = state->depth_prolog_norm_folds.size();
+      state->depth_prolog_norm_skip_roles.put_if_absent(partial.id(), index);
+      state->mark(partial.id(), kRoleDepthPrologNormSkipRoles);
+      state->depth_prolog_norm_roles.put_if_absent(node.id(), index);
+      state->mark(node.id(), kRoleDepthPrologNormRoles);
+      claimed.put_if_absent(partial.id(), 1);
+      state->depth_prolog_norm_folds.push_back(DepthPrologNormFold{
+          partial,
+          node,
+          partial.inputs()[0],
+          node.inputs()[0],
+          node.inputs()[2],
+          partial.inputs()[1],
+          partial.primitive_ptr(),
+          node.primitive_ptr(),
+          static_cast<const mlx::core::fast::RMSNorm&>(partial.primitive())
+              .state().second,
+          static_cast<const mlx::core::fast::DepthAttention&>(node.primitive())
+              .scale(),
+          DepthPrologNormFold::State::pending});
+    }
+  }
   // RMSNorm -> RoPE fold: a plain two-input fast::RoPE whose input is a
   // single-use fast::RMSNorm output gets the norm computed inside the
   // rope dispatch (the FastRopeNorm build; bf16 only). The claimed norm
@@ -8101,8 +8441,11 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       const size_t index = state->rope_norms.size();
       state->rope_norm_skip_roles.put_if_absent(n.id(), index);
+      state->mark(n.id(), kRoleRopeNormSkipRoles);
       state->rope_norm_skip_roles.put_if_absent(in.id(), index);
+      state->mark(in.id(), kRoleRopeNormSkipRoles);
       state->rope_norm_roles.put_if_absent(node.id(), index);
+      state->mark(node.id(), kRoleRopeNormRoles);
       state->rope_norms.push_back(RopeNormFold{
           n,
           node,
@@ -8267,6 +8610,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             true,
             SdpaOnlineRopePlan::State::pending});
         state->sdpa_online_rope_skip_roles.emplace(q_rope->id(), plan_idx);
+        state->mark(q_rope->id(), kRoleSdpaOnlineRopeSkipRoles);
         state->sdpa_online_rope_roles.emplace(sdpa.id(), plan_idx);
         claimed.put_if_absent(q_rope->id(), 1);
         claimed.put_if_absent(sdpa.id(), 1);
@@ -8423,9 +8767,13 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           false,
           SdpaOnlineRopePlan::State::pending});
       state->sdpa_online_rope_skip_roles.emplace(q_rope->id(), plan_idx);
+      state->mark(q_rope->id(), kRoleSdpaOnlineRopeSkipRoles);
       state->sdpa_online_rope_skip_roles.emplace(k_rope->id(), plan_idx);
+      state->mark(k_rope->id(), kRoleSdpaOnlineRopeSkipRoles);
       state->sdpa_online_rope_su_roles.emplace(pair.nodes[0].id(), plan_idx);
+      state->mark(pair.nodes[0].id(), kRoleSdpaOnlineRopeSuRoles);
       state->sdpa_online_rope_su_roles.emplace(pair.nodes[1].id(), plan_idx);
+      state->mark(pair.nodes[1].id(), kRoleSdpaOnlineRopeSuRoles);
       state->sdpa_online_rope_roles.emplace(sdpa.id(), plan_idx);
       claimed.put_if_absent(q_rope->id(), 1);
       claimed.put_if_absent(k_rope->id(), 1);
@@ -8513,7 +8861,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       const size_t index = state->norm_norm_pairs.size();
       state->norm_norm_roles.put_if_absent(first.id(), index);
+      state->mark(first.id(), kRoleNormNormRoles);
       state->norm_norm_roles.put_if_absent(second.id(), index);
+      state->mark(second.id(), kRoleNormNormRoles);
       state->norm_norm_pairs.push_back(NormNormPair{{first, second}});
       i += 2;
     }
@@ -8684,7 +9034,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       const size_t index = state->rope_pairs.size();
       state->rope_pair_roles.put_if_absent(first.id(), index);
+      state->mark(first.id(), kRoleRopePairRoles);
       state->rope_pair_roles.put_if_absent(second.id(), index);
+      state->mark(second.id(), kRoleRopePairRoles);
       RopePair new_pair{{first, second}};
       new_pair.norm_folds = {fold_first, fold_second};
       state->rope_pairs.push_back(std::move(new_pair));
@@ -8831,8 +9183,10 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     }
     const size_t index = state->prologue_folds.size();
     state->prologue_fold_roles.put_if_absent(node.id(), index);
+    state->mark(node.id(), kRolePrologueFoldRoles);
     for (const auto& step : replay) {
       state->prologue_skip_roles.put_if_absent(step.node.id(), index);
+      state->mark(step.node.id(), kRolePrologueSkipRoles);
       claimed.put_if_absent(step.node.id(), 1);
     }
     claimed.put_if_absent(node.id(), 1);
@@ -8898,6 +9252,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         pf.norm_weight = nw;
         pf.norm_eps = eps;
         state->prologue_norm_skip_roles.put_if_absent(cand.id(), index);
+        state->mark(cand.id(), kRolePrologueNormSkipRoles);
         claimed.put_if_absent(cand.id(), 1);
         break;
       }
@@ -9210,11 +9565,13 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         for (const auto& step : replay) {
           state->gather_wsum_roles.put_if_absent(
               step.node.id(), static_cast<uint32_t>(fi));
+          state->mark(step.node.id(), kRoleGatherWsumRoles);
           claimed.put_if_absent(step.node.id(), 1);
         }
         state->gather_wsum_roles.put_if_absent(
             out_node->id(),
             EagerFusionState::kGatherWsumFireBit | static_cast<uint32_t>(fi));
+        state->mark(out_node->id(), kRoleGatherWsumRoles);
         claimed.put_if_absent(out_node->id(), 1);
         state->gather_wsum_folds.push_back(GatherQmmWsumFold{
             *out_node,
@@ -9453,9 +9810,11 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         const size_t fi = state->moe_wsum_folds.size();
         for (const auto& step : replay) {
           state->moe_wsum_skip_roles.put_if_absent(step.node.id(), fi);
+          state->mark(step.node.id(), kRoleMoeWsumSkipRoles);
           claimed.put_if_absent(step.node.id(), 1);
         }
         state->moe_wsum_roles.put_if_absent(out_node->id(), fi);
+        state->mark(out_node->id(), kRoleMoeWsumRoles);
         claimed.put_if_absent(out_node->id(), 1);
         state->moe_wsum_folds.push_back(MoeWeightedSumFold{
             *out_node,
@@ -9677,13 +10036,16 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             *argp, argp->primitive_ptr(), argp->inputs()});
         for (const auto& step : pre_replay) {
           state->moe_router_skip_roles.put_if_absent(step.node.id(), fi);
+          state->mark(step.node.id(), kRoleMoeRouterSkipRoles);
           claimed.put_if_absent(step.node.id(), 1);
         }
         for (const auto& ps : post_skips) {
           state->moe_router_skip_roles.put_if_absent(ps.id(), fi);
+          state->mark(ps.id(), kRoleMoeRouterSkipRoles);
           claimed.put_if_absent(ps.id(), 1);
         }
         state->moe_router_roles.put_if_absent(sl->id(), fi);
+        state->mark(sl->id(), kRoleMoeRouterRoles);
         claimed.put_if_absent(sl->id(), 1);
         state->moe_router_folds.push_back(MoeRouterFold{
             logits,
@@ -9837,13 +10199,16 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         post_skips.push_back(sm_out);
         for (const auto& step : pre_replay) {
           state->moe_router_skip_roles.put_if_absent(step.node.id(), fi);
+          state->mark(step.node.id(), kRoleMoeRouterSkipRoles);
           claimed.put_if_absent(step.node.id(), 1);
         }
         for (const auto& ps : post_skips) {
           state->moe_router_skip_roles.put_if_absent(ps.id(), fi);
+          state->mark(ps.id(), kRoleMoeRouterSkipRoles);
           claimed.put_if_absent(ps.id(), 1);
         }
         state->moe_router_roles.put_if_absent(inds_node->id(), fi);
+        state->mark(inds_node->id(), kRoleMoeRouterRoles);
         claimed.put_if_absent(inds_node->id(), 1);
         state->moe_router_folds.push_back(MoeRouterFold{
             logits,
@@ -10068,9 +10433,11 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         const size_t fi = state->geglu_folds.size();
         for (const auto& step : replay) {
           state->geglu_skip_roles.put_if_absent(step.node.id(), fi);
+          state->mark(step.node.id(), kRoleGegluSkipRoles);
           claimed.put_if_absent(step.node.id(), 1);
         }
         state->geglu_roles.put_if_absent(out_node->id(), fi);
+        state->mark(out_node->id(), kRoleGegluRoles);
         claimed.put_if_absent(out_node->id(), 1);
         state->geglu_folds.push_back(GegluFold{
             *out_node,
@@ -10176,6 +10543,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         }
         const size_t fi = state->unit_weight_folds.size();
         state->unit_weight_skip_roles.put_if_absent(add_node.id(), fi);
+        state->mark(add_node.id(), kRoleUnitWeightSkipRoles);
         claimed.put_if_absent(add_node.id(), 1);
         state->unit_weight_folds.push_back(UnitWeightFold{
             add_node,
@@ -10325,11 +10693,13 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         for (const auto& step : replay) {
           state->router_bf16w_roles.put_if_absent(
               step.node.id(), static_cast<uint32_t>(fi));
+          state->mark(step.node.id(), kRoleRouterBf16wRoles);
           claimed.put_if_absent(step.node.id(), 1);
         }
         state->router_bf16w_roles.put_if_absent(
             out_node->id(),
             EagerFusionState::kRouterBf16wFireBit | static_cast<uint32_t>(fi));
+        state->mark(out_node->id(), kRoleRouterBf16wRoles);
         claimed.put_if_absent(out_node->id(), 1);
         state->router_bf16w_folds.push_back(Bf16RouterMatmulFold{
             *out_node,
@@ -10397,7 +10767,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             swiglu_node.primitive());
         const size_t fi = state->gather_fp_swiglu_folds.size();
         state->gather_fp_swiglu_skip_roles.put_if_absent(gather->id(), fi);
+        state->mark(gather->id(), kRoleGatherFpSwigluSkipRoles);
         state->gather_fp_swiglu_roles.put_if_absent(swiglu_node.id(), fi);
+        state->mark(swiglu_node.id(), kRoleGatherFpSwigluRoles);
         claimed.put_if_absent(gather->id(), 1);
         claimed.put_if_absent(swiglu_node.id(), 1);
         state->gather_fp_swiglu_folds.push_back(GatherFpSwigluFold{
@@ -10539,11 +10911,13 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         for (const auto& step : replay) {
           state->grouped_rms_roles.put_if_absent(
               step.node.id(), static_cast<uint32_t>(fi));
+          state->mark(step.node.id(), kRoleGroupedRmsRoles);
           claimed.put_if_absent(step.node.id(), 1);
         }
         state->grouped_rms_roles.put_if_absent(
             mul.id(),
             EagerFusionState::kGroupedRmsFireBit | static_cast<uint32_t>(fi));
+        state->mark(mul.id(), kRoleGroupedRmsRoles);
         claimed.put_if_absent(mul.id(), 1);
         state->grouped_rms_folds.push_back(EagerFusionState::GroupedRmsNormFold{
             mul,
@@ -10593,8 +10967,10 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         }
         state->roles.emplace(
             sigmoid->id(), EagerRole{tail.id(), EagerStep::sigmoid});
+        state->mark(sigmoid->id(), kRoleRoles);
         state->roles.emplace(
             tail.id(), EagerRole{tail.id(), EagerStep::output_mul});
+        state->mark(tail.id(), kRoleRoles);
         claimed.put_if_absent(sigmoid->id(), 1);
         claimed.put_if_absent(tail.id(), 1);
       }
@@ -11361,6 +11737,11 @@ bool sdpa_outgate_enabled(const CapabilityReport& caps) {
     return !(v[0] == '0' && v[1] == '\0');
   }
   return sdpa_outgate_default(caps.device_name);
+}
+
+bool depth_prolog_norm_enabled() {
+  const char* v = omarchy::env_str("MLX_OMARCHY_DEPTH_PROLOG_NORM");
+  return v == nullptr || !(v[0] == '0' && v[1] == '\0');
 }
 
 bool inkling_mg_batch_enabled(const CapabilityReport& caps) {
@@ -12801,6 +13182,13 @@ bool dispatch_gdn_eager_conv_fold(
 
 
 bool try_eval_eager_fusion(array& node, const Stream& stream) {
+  static const bool rolemap_audit =
+      std::getenv("MLX_OMARCHY_ROLEMAP_AUDIT") != nullptr;
+  std::uint64_t probe_seen = 0;
+  if (!eager_state) {
+    return false;
+  }
+
   static const bool fold_timing =
       std::getenv("MLX_OMARCHY_FOLD_TIMING") != nullptr;
   struct DispatchTimer {
@@ -12823,21 +13211,26 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
   if (!eager_state) {
     return false;
   }
-  if (auto skip = eager_state->res_norm_skip_roles.find(node.id());
+  if (auto skip = probe(eager_state->res_norm_skip_roles, kRoleResNormSkipRoles, node.id(), &probe_seen);
       skip != nullptr) {
     return eager_state->gemv_groups[*skip].res_norm_done;
   }
-  if (auto skip = eager_state->gdn_ba_skip_roles.find(node.id());
+  if (auto skip = probe(eager_state->depth_prolog_norm_skip_roles, kRoleDepthPrologNormSkipRoles, node.id(), &probe_seen);
+      skip != nullptr) {
+    return eager_state->depth_prolog_norm_folds[*skip].state !=
+        DepthPrologNormFold::State::failed;
+  }
+  if (auto skip = probe(eager_state->gdn_ba_skip_roles, kRoleGdnBaSkipRoles, node.id(), &probe_seen);
       skip != nullptr) {
     return eager_state->gdn_ba_folds[*skip].state !=
         GdnInProjBaFold::State::failed;
   }
-  if (auto skip = eager_state->moe_wsum_skip_roles.find(node.id());
+  if (auto skip = probe(eager_state->moe_wsum_skip_roles, kRoleMoeWsumSkipRoles, node.id(), &probe_seen);
       skip != nullptr) {
     return eager_state->moe_wsum_folds[*skip].state !=
         MoeWeightedSumFold::State::failed;
   }
-  if (auto mit = eager_state->moe_wsum_roles.find(node.id());
+  if (auto mit = probe(eager_state->moe_wsum_roles, kRoleMoeWsumRoles, node.id(), &probe_seen);
       mit != nullptr) {
     auto& fold = eager_state->moe_wsum_folds[*mit];
     if (fold.state == MoeWeightedSumFold::State::done) {
@@ -12862,12 +13255,12 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.replay.clear();
     return false;
   }
-  if (auto skip = eager_state->gather_swiglu_skip_roles.find(node.id());
+  if (auto skip = probe(eager_state->gather_swiglu_skip_roles, kRoleGatherSwigluSkipRoles, node.id(), &probe_seen);
       skip != nullptr) {
     return eager_state->gather_swiglu_folds[*skip].state !=
         GatherQmmSwigluFold::State::failed;
   }
-  if (auto git = eager_state->gather_swiglu_roles.find(node.id());
+  if (auto git = probe(eager_state->gather_swiglu_roles, kRoleGatherSwigluRoles, node.id(), &probe_seen);
       git != nullptr) {
     auto& fold = eager_state->gather_swiglu_folds[*git];
     if (fold.state == GatherQmmSwigluFold::State::done) {
@@ -12892,12 +13285,12 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.replay.clear();
     return false;
   }
-  if (auto skip = eager_state->moe_router_skip_roles.find(node.id());
+  if (auto skip = probe(eager_state->moe_router_skip_roles, kRoleMoeRouterSkipRoles, node.id(), &probe_seen);
       skip != nullptr) {
     return eager_state->moe_router_folds[*skip].state !=
         MoeRouterFold::State::failed;
   }
-  if (auto rit = eager_state->moe_router_roles.find(node.id());
+  if (auto rit = probe(eager_state->moe_router_roles, kRoleMoeRouterRoles, node.id(), &probe_seen);
       rit != nullptr) {
     auto& fold = eager_state->moe_router_folds[*rit];
     if (fold.state == MoeRouterFold::State::done) {
@@ -12923,11 +13316,11 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.post_skips.clear();
     return false;
   }
-  if (auto skip = eager_state->geglu_skip_roles.find(node.id());
+  if (auto skip = probe(eager_state->geglu_skip_roles, kRoleGegluSkipRoles, node.id(), &probe_seen);
       skip != nullptr) {
     return eager_state->geglu_folds[*skip].state != GegluFold::State::failed;
   }
-  if (auto git = eager_state->geglu_roles.find(node.id()); git != nullptr) {
+  if (auto git = probe(eager_state->geglu_roles, kRoleGegluRoles, node.id(), &probe_seen); git != nullptr) {
     auto& fold = eager_state->geglu_folds[*git];
     if (fold.state == GegluFold::State::done) {
       return true;
@@ -12951,13 +13344,13 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.replay.clear();
     return false;
   }
-  if (auto skip = eager_state->unit_weight_skip_roles.find(node.id());
+  if (auto skip = probe(eager_state->unit_weight_skip_roles, kRoleUnitWeightSkipRoles, node.id(), &probe_seen);
       skip != nullptr) {
     return eager_state->unit_weight_folds[*skip].state !=
         UnitWeightFold::State::replayed;
   }
   if (eager_state->router_bf16w_roles.size() != 0) {
-    if (auto rit = eager_state->router_bf16w_roles.find(node.id());
+    if (auto rit = probe(eager_state->router_bf16w_roles, kRoleRouterBf16wRoles, node.id(), &probe_seen);
         rit != nullptr) {
       const uint32_t tag = *rit;
       const uint32_t idx = tag & EagerFusionState::kRouterBf16wIdxMask;
@@ -12988,12 +13381,12 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       return false;
     }
   }
-  if (auto skip = eager_state->gather_fp_swiglu_skip_roles.find(node.id());
+  if (auto skip = probe(eager_state->gather_fp_swiglu_skip_roles, kRoleGatherFpSwigluSkipRoles, node.id(), &probe_seen);
       skip != nullptr) {
     return eager_state->gather_fp_swiglu_folds[*skip].state !=
         GatherFpSwigluFold::State::failed;
   }
-  if (auto git = eager_state->gather_fp_swiglu_roles.find(node.id());
+  if (auto git = probe(eager_state->gather_fp_swiglu_roles, kRoleGatherFpSwigluRoles, node.id(), &probe_seen);
       git != nullptr) {
     auto& fold = eager_state->gather_fp_swiglu_folds[*git];
     if (fold.state == GatherFpSwigluFold::State::done) {
@@ -13024,7 +13417,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     return false;
   }
   if (eager_state->gather_wsum_roles.size() != 0) {
-    if (auto git = eager_state->gather_wsum_roles.find(node.id());
+    if (auto git = probe(eager_state->gather_wsum_roles, kRoleGatherWsumRoles, node.id(), &probe_seen);
         git != nullptr) {
       const uint32_t tag = *git;
       const uint32_t idx = tag & EagerFusionState::kGatherWsumIdxMask;
@@ -13059,7 +13452,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     }
   }
   if (eager_state->grouped_rms_roles.size() != 0) {
-    if (auto grit = eager_state->grouped_rms_roles.find(node.id());
+    if (auto grit = probe(eager_state->grouped_rms_roles, kRoleGroupedRmsRoles, node.id(), &probe_seen);
         grit != nullptr) {
       const uint32_t tag = *grit;
       const uint32_t idx = tag & EagerFusionState::kGroupedRmsIdxMask;
@@ -13090,12 +13483,12 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       return false;
     }
   }
-  if (auto skip = eager_state->norm_gated_skip_roles.find(node.id());
+  if (auto skip = probe(eager_state->norm_gated_skip_roles, kRoleNormGatedSkipRoles, node.id(), &probe_seen);
       skip != nullptr) {
     return eager_state->norm_gated_folds[*skip].state !=
         NormGatedFold::State::failed;
   }
-  if (auto ngit = eager_state->norm_gated_roles.find(node.id());
+  if (auto ngit = probe(eager_state->norm_gated_roles, kRoleNormGatedRoles, node.id(), &probe_seen);
       ngit != nullptr) {
     auto& fold = eager_state->norm_gated_folds[*ngit];
     if (fold.state == NormGatedFold::State::done) {
@@ -13132,12 +13525,12 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.replay.clear();
     return false;
   }
-  if (auto skip = eager_state->gdn_conv_skip_roles.find(node.id());
+  if (auto skip = probe(eager_state->gdn_conv_skip_roles, kRoleGdnConvSkipRoles, node.id(), &probe_seen);
       skip != nullptr) {
     return eager_state->gdn_conv_folds[*skip].state !=
         GdnEagerConvFold::State::failed;
   }
-  if (auto gcit = eager_state->gdn_conv_roles.find(node.id());
+  if (auto gcit = probe(eager_state->gdn_conv_roles, kRoleGdnConvRoles, node.id(), &probe_seen);
       gcit != nullptr) {
     auto& fold = eager_state->gdn_conv_folds[*gcit];
     if (fold.state == GdnEagerConvFold::State::done) {
@@ -13172,17 +13565,17 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.post_skips.clear();
     return false;
   }
-  if (auto skip = eager_state->sdpa_transpose_skip_roles.find(node.id());
-      skip != eager_state->sdpa_transpose_skip_roles.end()) {
-    return eager_state->sdpa_transpose_folds[skip->second].fired;
+  if (auto skip = probe(eager_state->sdpa_transpose_skip_roles, kRoleSdpaTransposeSkipRoles, node.id(), &probe_seen);
+      skip != nullptr) {
+    return eager_state->sdpa_transpose_folds[*skip].fired;
   }
-  if (auto skip = eager_state->sdpa_outgate_skip_roles.find(node.id());
-      skip != eager_state->sdpa_outgate_skip_roles.end()) {
-    return eager_state->sdpa_outgate_folds[skip->second].fired;
+  if (auto skip = probe(eager_state->sdpa_outgate_skip_roles, kRoleSdpaOutgateSkipRoles, node.id(), &probe_seen);
+      skip != nullptr) {
+    return eager_state->sdpa_outgate_folds[*skip].fired;
   }
-  if (auto role = eager_state->inkling_mg_batch_roles.find(node.id());
-      role != eager_state->inkling_mg_batch_roles.end()) {
-    auto& fold = eager_state->inkling_mg_batch_folds[role->second];
+  if (auto role = probe(eager_state->inkling_mg_batch_roles, kRoleInklingMgBatchRoles, node.id(), &probe_seen);
+      role != nullptr) {
+    auto& fold = eager_state->inkling_mg_batch_folds[*role];
     // Whichever of the six members evals first fires both x3 kernels;
     // a dispatching marker stops a nested settle from re-entering, and
     // a failed dispatch leaves every member on the ordinary path.
@@ -13198,11 +13591,11 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
                        : InklingMgBatchFold::State::failed;
     return fired;
   }
-  if (auto skip = eager_state->prologue_norm_skip_roles.find(node.id());
+  if (auto skip = probe(eager_state->prologue_norm_skip_roles, kRolePrologueNormSkipRoles, node.id(), &probe_seen);
       skip != nullptr) {
     return eager_state->prologue_folds[*skip].norm_done;
   }
-  if (auto skip = eager_state->prologue_skip_roles.find(node.id());
+  if (auto skip = probe(eager_state->prologue_skip_roles, kRolePrologueSkipRoles, node.id(), &probe_seen);
       skip != nullptr) {
     // The fold's dispatch owns this node while pending or done; on a
     // failed fold the fire arm replays every skipped node before the
@@ -13210,7 +13603,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     return eager_state->prologue_folds[*skip].state !=
         PrologueFold::State::failed;
   }
-  if (auto fit = eager_state->prologue_fold_roles.find(node.id());
+  if (auto fit = probe(eager_state->prologue_fold_roles, kRolePrologueFoldRoles, node.id(), &probe_seen);
       fit != nullptr) {
     auto& fold = eager_state->prologue_folds[*fit];
     if (fold.state == PrologueFold::State::done) {
@@ -13244,7 +13637,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     }
     return true;
   }
-  if (auto skip = eager_state->rope_norm_skip_roles.find(node.id());
+  if (auto skip = probe(eager_state->rope_norm_skip_roles, kRoleRopeNormSkipRoles, node.id(), &probe_seen);
       skip != nullptr) {
     // The rope-side fold owns this norm's dispatch; a failed fold runs
     // it in place from the rope arm below, so skip only while the fold
@@ -13252,9 +13645,9 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     return eager_state->rope_norms[*skip].state !=
         RopeNormFold::State::failed;
   }
-  if (auto sr_skip = eager_state->sdpa_online_rope_skip_roles.find(node.id());
-      sr_skip != eager_state->sdpa_online_rope_skip_roles.end()) {
-    auto& plan = eager_state->sdpa_online_rope_plans[sr_skip->second];
+  if (auto sr_skip = probe(eager_state->sdpa_online_rope_skip_roles, kRoleSdpaOnlineRopeSkipRoles, node.id(), &probe_seen);
+      sr_skip != nullptr) {
+    auto& plan = eager_state->sdpa_online_rope_plans[*sr_skip];
     if (plan.state != SdpaOnlineRopePlan::State::failed ||
         node.data_shared_ptr() != nullptr) {
       if (node.id() == plan.q_rope.id()) {
@@ -13265,9 +13658,9 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       return true;
     }
   }
-  if (auto sr_su = eager_state->sdpa_online_rope_su_roles.find(node.id());
-      sr_su != eager_state->sdpa_online_rope_su_roles.end()) {
-    auto& plan = eager_state->sdpa_online_rope_plans[sr_su->second];
+  if (auto sr_su = probe(eager_state->sdpa_online_rope_su_roles, kRoleSdpaOnlineRopeSuRoles, node.id(), &probe_seen);
+      sr_su != nullptr) {
+    auto& plan = eager_state->sdpa_online_rope_plans[*sr_su];
     if (plan.state == SdpaOnlineRopePlan::State::k_bound ||
         plan.state == SdpaOnlineRopePlan::State::done) {
       return true;
@@ -13305,7 +13698,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       }
     }
   }
-  if (auto rope_pair = eager_state->rope_pair_roles.find(node.id());
+  if (auto rope_pair = probe(eager_state->rope_pair_roles, kRoleRopePairRoles, node.id(), &probe_seen);
       rope_pair != nullptr) {
     auto& pair = eager_state->rope_pairs[*rope_pair];
     if (pair.state == RopePair::State::done) {
@@ -13361,11 +13754,11 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     // fold-claimed rope still has its fold below: it replays the
     // claimed norm and view so the ordinary rope eval reads settled
     // inputs. A plain rope has no second coverage, so refuse it.
-    if (eager_state->rope_norm_roles.find(node.id()) == nullptr) {
+    if (probe(eager_state->rope_norm_roles, kRoleRopeNormRoles, node.id(), &probe_seen) == nullptr) {
       return false;
     }
   }
-  if (auto fold_it = eager_state->rope_norm_roles.find(node.id());
+  if (auto fold_it = probe(eager_state->rope_norm_roles, kRoleRopeNormRoles, node.id(), &probe_seen);
       fold_it != nullptr) {
     auto& fold = eager_state->rope_norms[*fold_it];
     if (fold.state == RopeNormFold::State::done) {
@@ -13398,7 +13791,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     }
     return true;
   }
-  if (auto add_norm = eager_state->add_norm_roles.find(node.id());
+  if (auto add_norm = probe(eager_state->add_norm_roles, kRoleAddNormRoles, node.id(), &probe_seen);
       add_norm != nullptr) {
     auto& pair = eager_state->add_norm_pairs[*add_norm];
     if (pair.state == AddNormPair::State::done) {
@@ -13418,7 +13811,38 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     pair.state = fired ? AddNormPair::State::done : AddNormPair::State::failed;
     return pair.state == AddNormPair::State::done;
   }
-  if (auto norm_norm = eager_state->norm_norm_roles.find(node.id());
+  if (auto role = probe(eager_state->depth_prolog_norm_roles, kRoleDepthPrologNormRoles, node.id(), &probe_seen);
+      role != nullptr) {
+    auto& fold = eager_state->depth_prolog_norm_folds[*role];
+    if (fold.state == DepthPrologNormFold::State::done) {
+      return true;
+    }
+    if (fold.state == DepthPrologNormFold::State::failed) {
+      return false;
+    }
+    bool fired = dispatch_depth_attention_prolog_norm(
+        fold.raw,
+        fold.blocks,
+        fold.queries,
+        fold.weight,
+        fold.eps,
+        fold.scale,
+        fold.depth,
+        stream);
+    if (fired) {
+      fold.state = DepthPrologNormFold::State::done;
+      return true;
+    }
+    // Un-plan: replay the claimed norm so the ordinary depth attention
+    // reads settled inputs, then let both nodes take their own paths.
+    fold.state = DepthPrologNormFold::State::failed;
+    fold.norm.set_data(allocator().malloc(fold.norm.nbytes()));
+    std::vector<array> norm_in{fold.raw, fold.weight};
+    std::vector<array> norm_out{fold.norm};
+    fold.norm_prim->eval_gpu(norm_in, norm_out);
+    return false;
+  }
+  if (auto norm_norm = probe(eager_state->norm_norm_roles, kRoleNormNormRoles, node.id(), &probe_seen);
       norm_norm != nullptr) {
     auto& pair = eager_state->norm_norm_pairs[*norm_norm];
     if (pair.state == NormNormPair::State::done) {
@@ -13443,7 +13867,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     }
     return pair.state == NormNormPair::State::done;
   }
-  if (auto rope_pair = eager_state->rope_pair_roles.find(node.id());
+  if (auto rope_pair = probe(eager_state->rope_pair_roles, kRoleRopePairRoles, node.id(), &probe_seen);
       rope_pair != nullptr) {
     auto& pair = eager_state->rope_pairs[*rope_pair];
     if (pair.state == RopePair::State::done) {
@@ -13472,7 +13896,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     }
     return pair.state == RopePair::State::done;
   }
-  if (auto update = eager_state->slice_update_roles.find(node.id());
+  if (auto update = probe(eager_state->slice_update_roles, kRoleSliceUpdateRoles, node.id(), &probe_seen);
       update != nullptr) {
     auto& pair = eager_state->slice_update_pairs[*update];
     if (pair.direct) {
@@ -13517,7 +13941,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     pair.state = SliceUpdatePair::State::failed;
     return false;
   }
-  if (auto reshape = eager_state->reshape_redirect_roles.find(node.id());
+  if (auto reshape = probe(eager_state->reshape_redirect_roles, kRoleReshapeRedirectRoles, node.id(), &probe_seen);
       reshape != nullptr) {
     auto& pair = eager_state->slice_update_pairs[*reshape];
     if (!pair.values_committed) {
@@ -13533,7 +13957,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
         window.base, view_strides, flags, node.data_size(), window.offset);
     return true;
   }
-  if (auto dense = eager_state->dense_gemv_roles.find(node.id());
+  if (auto dense = probe(eager_state->dense_gemv_roles, kRoleDenseGemvRoles, node.id(), &probe_seen);
       dense != nullptr) {
     auto& group = eager_state->dense_gemv_groups[*dense];
     if (group.state == DenseGemvGroup::State::pending) {
@@ -13575,7 +13999,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     }
     return group.state == DenseGemvGroup::State::done;
   }
-  if (auto gemv = eager_state->gemv_roles.find(node.id());
+  if (auto gemv = probe(eager_state->gemv_roles, kRoleGemvRoles, node.id(), &probe_seen);
       gemv != nullptr) {
     auto& group = eager_state->gemv_groups[*gemv];
     if (group.state == GemvGroup::State::pending) {
@@ -13603,11 +14027,23 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     }
     return group.state == GemvGroup::State::done;
   }
-  auto role_it = eager_state->roles.find(node.id());
-  if (role_it == eager_state->roles.end()) {
+  if (rolemap_audit) {
+    const uint64_t* rb0 = eager_state->node_probe_bits.find(node.id());
+    if ((rb0 == nullptr || *rb0 == 0) && probe_seen != 0) {
+      std::fprintf(
+          stderr,
+          "[rolemap-audit] node %llu hit maps with no probe bit "
+          "(seen=%llx)\n",
+          (unsigned long long)node.id(),
+          (unsigned long long)probe_seen);
+      std::abort();
+    }
+  }
+  auto role_it = probe(eager_state->roles, kRoleRoles, node.id(), &probe_seen);
+  if (role_it == nullptr) {
     return false;
   }
-  const auto role = role_it->second;
+  const auto role = *role_it;
   if (role.step == EagerStep::skip) {
     // A node deleted by an adopted out-gate plan: true while its group
     // is pending or done (the group's dispatch owns the work and
