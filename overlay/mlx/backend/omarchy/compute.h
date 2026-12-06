@@ -2097,6 +2097,12 @@ enum class ComputeKernel : uint16_t {
   // memory, one barrier per window; bit-identical output). Env-gated
   // (MLX_OMARCHY_QMV_B8_XSTAGE). Appended before Count.
   QmmVecQ4WordSubgroupBatch8R2S8XsBF16,
+  // f16x2 staged-convert twin of the batch-8 R2S8 2W decode GEMV
+  // (MLX_OMARCHY_QMV_B8_F16XS, opt-in via =1 where caps.shader_float16):
+  // bf16 x quads convert to f16x2 in the shared stage; row dots run
+  // f16x2 fma chains. Accuracy-verified vs the serial chain, not bit-
+  // identical. Appended before Count.
+  QmmVecQ4WordSubgroupBatch8R2S8F16XsBF16,
   // f32 twins of the bf16 batch-shared GEMV family (QMM_BATCH_F32 builds):
   // scalar f32 x reads, each row bit-identical to QmmVecQ4WordSubgroupF32.
   QmmVecQ4WordSubgroupBatch4F32,

@@ -508,6 +508,10 @@ TEST_CASE("wide R2S8 exact-row batch-5..8 GEMV dispatches per row count, honors 
     std::cout << "Skipping: device cannot launch 256-lane subgroup-32 R2S8 workgroups\n";
     return;
   }
+  // These kernel-name and 0-ULP expectations pin the stock bf16 twins on the
+  // default path; the f16x2 staged-convert variant is opt-in and stays off
+  // here unless the environment already enabled it.
+  unsetenv("MLX_OMARCHY_QMV_B8_F16XS");
   // N%8==0 makes K=2304 a 2W shape since the K%64 unlock (#1696), so the
   // W1 weight uses a non-%8 N; q_2w64 pins the aligned-K=2304 -> 2W route.
   Weight q_1w = make_weight(1030, 2304, s);
@@ -640,6 +644,66 @@ TEST_CASE("wide R2S8 exact-row batch-5..8 GEMV dispatches per row count, honors 
     CHECK_FALSE(ran(bk6_off, omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8BF16));
   }
   unsetenv("MLX_OMARCHY_QMV_BATCH8");
+  unsetenv("MLX_OMARCHY_QMV_B8_F16XS");
+}
+
+TEST_CASE("f16x2 staged-convert batch-8 GEMV is opt-in under shader_float16, honors its switch, and stays within bf16-out accuracy") {
+  if (!have_gpu()) return;
+  Stream s = gpu_stream();
+  const auto& caps = omarchy::device(s.device.index).capabilities();
+  const bool sg32_ok =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  if (!sg32_ok || caps.max_compute_work_group_invocations < 256u ||
+      caps.max_compute_work_group_size[0] < 256u) {
+    std::cout << "Skipping: device cannot launch 256-lane subgroup-32 R2S8 workgroups\n";
+    return;
+  }
+  if (!caps.shader_float16) {
+    std::cout << "Skipping: device lacks shader_float16 for the f16x2 variant\n";
+    return;
+  }
+  Weight q = make_weight(9728, 2560, s);
+  array x8 = astype(
+      random::normal(Shape{8, 1, 2560}, float32, std::nullopt, s), bfloat16, s);
+  array x1t8 = astype(
+      random::normal(Shape{1, 8, 2560}, float32, std::nullopt, s), bfloat16, s);
+  eval({x8, x1t8});
+  const omarchy::ComputeKernel f16xs =
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8F16XsBF16;
+  auto qmm = [&](const array& x) {
+    array out = quantized_matmul(x, q.w, q.scales, q.biases, true, 64, 4, "affine", s);
+    out.eval();
+    omarchy::get_command_encoder(s).synchronize();
+    return out;
+  };
+  // Opt-in: unset keeps the stock kernel on both [8,1,K] and [1,8,K].
+  CHECK(ran(traced_kernels([&] { qmm(x8); }),
+            omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8BF16));
+  CHECK_FALSE(ran(traced_kernels([&] { short_pass(x1t8, q, "8", s); }), f16xs));
+  array ref_b = qmm(x8);
+  array ref_t = short_pass(x1t8, q, "8", s);
+  // =1 enables the f16x2 variant on both shapes.
+  setenv("MLX_OMARCHY_QMV_B8_F16XS", "1", 1);
+  CHECK(ran(traced_kernels([&] { qmm(x8); }), f16xs));
+  CHECK(ran(traced_kernels([&] { short_pass(x1t8, q, "8", s); }), f16xs));
+  array out_b = qmm(x8);
+  array out_t = short_pass(x1t8, q, "8", s);
+  // An explicit =0 also keeps the stock kernel.
+  setenv("MLX_OMARCHY_QMV_B8_F16XS", "0", 1);
+  CHECK(ran(traced_kernels([&] { qmm(x8); }),
+            omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8BF16));
+  unsetenv("MLX_OMARCHY_QMV_B8_F16XS");
+  // Accuracy vs the stock chain (bit-identical to serial GEMV): f16 rounding
+  // stays well inside bf16-out tolerance at decode magnitudes.
+  for (auto& pair : {std::pair<array, array>{out_b, ref_b},
+                     std::pair<array, array>{out_t, ref_t}}) {
+    array d = abs(subtract(pair.first, pair.second, s));
+    float denom = max(abs(pair.second), s).item<float>();
+    float rel = max(d, s).item<float>() / denom;
+    CHECK(rel < 0.05f);
+  }
 }
 
 TEST_CASE("batch-shared f32 GEMV rows match the per-row kernel bit for bit") {

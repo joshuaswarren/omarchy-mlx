@@ -6911,11 +6911,23 @@ static int qmv_small_t_device_cap(omarchy::CommandEncoder& encoder, int requeste
 static omarchy::ComputeKernel select_qmv_batch8_wide_kernel(
     uint32_t rows,
     bool fast_2w,
-    bool f32 = false) {
+    bool f32 = false,
+    bool shader_f16 = false) {
   // MLX_OMARCHY_QMV_B8_XSTAGE=1 swaps in the shared-staged-x variant of the
   // batch8 2W kernel (one x window read per workgroup instead of one per
   // slot; bit-identical output). Experimental, off by default. bf16 only;
   // the f32 builds have no xstage twin.
+  // MLX_OMARCHY_QMV_B8_F16XS=1 swaps in the f16x2 staged-convert twin of
+  // the batch8 2W kernel (bf16 x converts to f16x2 in the shared stage;
+  // f16x2 fma chains, per-quad f32 widen). ~9% faster N=8 batched decode
+  // on G13C, but NOT bit-identical to the serial chain (f16 products and
+  // input_sum halves round; greedy decode can diverge), so it is opt-in:
+  // off by default, =1 enables, and it still requires the device to
+  // advertise shader_float16. bf16 only.
+  if (!f32 && fast_2w && rows == 8u && shader_f16 &&
+      decode_path_override("MLX_OMARCHY_QMV_B8_F16XS") > 0) {
+    return omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8F16XsBF16;
+  }
   if (!f32 && fast_2w && rows == 8u &&
       decode_path_override("MLX_OMARCHY_QMV_B8_XSTAGE") > 0) {
     return omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8XsBF16;
@@ -13304,7 +13316,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               hw.max_compute_work_group_invocations >= 256u &&
                   hw.max_compute_work_group_size[0] >= 256u);
           vec_kernel = select_qmv_batch8_wide_kernel(
-              batch, fast_2w, vec_f32_batch);
+              batch, fast_2w, vec_f32_batch, hw.shader_float16);
           qmm_groups = n_groups_r2s8;
         } else if (n_groups_qmm_vec <= omarchy::kMaxComputeGroupCountX) {
           vec_kernel = fast_2w
@@ -13712,8 +13724,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             block_kernel = batch4_kernel;
           } else {
             group_x = n_groups_r2s8;
-            block_kernel = select_qmv_batch8_wide_kernel(rows, fast_2w,
-                                                f32_batch);
+            block_kernel = select_qmv_batch8_wide_kernel(
+                rows, fast_2w, f32_batch,
+                encoder.device().hardware_capabilities().shader_float16);
           }
         }
         encoder.dispatch_compute(
