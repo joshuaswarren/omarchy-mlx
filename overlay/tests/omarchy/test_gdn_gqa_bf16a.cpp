@@ -770,6 +770,10 @@ TEST_CASE("gdn raw decode f32 A_log: coalesced Sg32 kernel default, off-switch a
   CHECK_FALSE(omarchy::gdn_decode_coalesced_default("Apple M2 Max (G14C B1)", 16, 16));
   CHECK(omarchy::gdn_decode_coalesced_default("Apple M1 Max (G13C C0)", 16, 32));
   CHECK_FALSE(omarchy::gdn_decode_coalesced_default("Apple M1 Max (G13C C0)", 16, 16));
+  CHECK(omarchy::gdn_decode_coalesced_default("Apple M1 (G13G B1)", 16, 32));
+  CHECK_FALSE(omarchy::gdn_decode_coalesced_default("Apple M1 (G13G B1)", 16, 16));
+  // G13G admission is f32-A_log only: bf16 A_log raw-gates decode keeps its measured kernel.
+  CHECK_FALSE(omarchy::gdn_decode_coalesced_default("Apple M1 (G13G B1)", 16, 32, false));
   CHECK(omarchy::gdn_decode_coalesced_default("Apple M4 Pro (G16S B1)", 16, 32));
   CHECK_FALSE(omarchy::gdn_decode_coalesced_default("Apple M6 (G18G B1)", 16, 32));
   CHECK_FALSE(omarchy::gdn_decode_coalesced_default("llvmpipe (LLVM 15.0.6, 256 bits)", 16, 32));
