@@ -1031,6 +1031,9 @@
 #include "fast_layer_norm_f32.h"
 #include "fast_layer_norm_f16.h"
 #include "fast_layer_norm_bf16.h"
+#include "fast_layer_norm_f32_sg.h"
+#include "fast_layer_norm_f16_sg.h"
+#include "fast_layer_norm_bf16_sg.h"
 #include "fast_rms_norm_vjp_dx_f32.h"
 #include "fast_rms_norm_vjp_dx_f16.h"
 #include "fast_rms_norm_vjp_dx_bf16.h"
@@ -1843,6 +1846,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {fast_layer_norm_f16, fast_layer_norm_f16_size};
     case ComputeKernel::FastLayerNormBF16:
       return {fast_layer_norm_bf16, fast_layer_norm_bf16_size};
+    case ComputeKernel::FastLayerNormF32Sg:
+      return {fast_layer_norm_f32_sg, fast_layer_norm_f32_sg_size};
+    case ComputeKernel::FastLayerNormF16Sg:
+      return {fast_layer_norm_f16_sg, fast_layer_norm_f16_sg_size};
+    case ComputeKernel::FastLayerNormBF16Sg:
+      return {fast_layer_norm_bf16_sg, fast_layer_norm_bf16_sg_size};
     case ComputeKernel::FastRmsNormVjpDxF32:
       return {fast_rms_norm_vjp_dx_f32, fast_rms_norm_vjp_dx_f32_size};
     case ComputeKernel::FastRmsNormVjpDxF16:
@@ -4358,6 +4367,9 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::FastSoftmaxF32Sg:
     case ComputeKernel::FastSoftmaxF16Sg:
     case ComputeKernel::FastSoftmaxBF16Sg:
+    case ComputeKernel::FastLayerNormF32Sg:
+    case ComputeKernel::FastLayerNormF16Sg:
+    case ComputeKernel::FastLayerNormBF16Sg:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and

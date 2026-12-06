@@ -2310,6 +2310,16 @@ enum class ComputeKernel : uint16_t {
   ReduceRowExtremeF32,
   ReduceRowExtremeF16,
   ReduceRowExtremeBF16,
+
+  // Zero-barrier subgroup-32 LayerNorm over the last axis
+  // (shaders/fast_layer_norm_sg.comp, 4x subgroup-32, 4 rows per
+  // workgroup): mirrors fast_norm.comp's 256-thread sum/sumsq trees with
+  // 8 virtual lanes per physical lane, fused into one input pass.
+  // Appended before Count.
+  FastLayerNormF32Sg,
+  FastLayerNormF16Sg,
+  FastLayerNormBF16Sg,
+
   Count,
 };
 
