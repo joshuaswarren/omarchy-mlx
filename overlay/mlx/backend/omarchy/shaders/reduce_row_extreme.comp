@@ -9,17 +9,17 @@
 // acc > next ? acc : next keeps the later operand on equal values.
 //
 // Why the index matters: the serial kernels (reduce_suffix.comp,
-// reduce_general.comp) scan v > acc ? v : acc, so the EARLIEST maximum
-// wins — including the +0/-0 pair, which compares equal but carries
-// different bits. A lane-strided value tree keeps the lower lane's
-// survivor on a tie, and the lower lane does not always hold the lower
-// row index (a row [+0@200, -0@300] keeps -0 under lanes 44 and 200).
-// Tracking (value, index) makes the winner the earliest-indexed extreme,
-// bit-identical to the serial scan for every input. The same rule covers
-// NaN: the earliest NaN poisons, as upstream's serial combine does.
+// reduce_general.comp) combine acc > next ? acc : next, so the LATEST
+// maximum wins — including the +0/-0 pair, which compares equal but
+// carries different bits. A lane-strided value tree keeps the lower
+// lane's survivor on a tie, and the lower lane does not always hold the
+// higher row index (a row [+0@200, -0@300] keeps -0 under lanes 44 and
+// 200). Tracking (value, index) makes the winner the latest-indexed
+// extreme, bit-identical to the serial scan for every input. NaN is
+// different: acc NaN sticks, so the earliest NaN poisons.
 //
 // The order is fixed by the shader and does not depend on the subgroup
-// size or on the dispatch width: (extreme value, lowest index) is a
+// size or on the dispatch width: (extreme value, highest index) is a
 // total order, so any folding order yields the same pair.
 //
 // Operations follow ReduceOperation in primitives.cpp: 2 Min, 3 Max

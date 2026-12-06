@@ -18367,10 +18367,10 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   // Index-tracking workgroup-per-row route (reduce_row_extreme.comp): a
   // float Min or Max over a row-contiguous suffix. One workgroup per row
-  // keeps (value, index) partials so ties resolve to the earliest row
+  // keeps (value, index) partials so ties resolve to the latest row
   // index, which is what the serial suffix/general kernels return — the
-  // serial scan keeps acc on v > acc ? v : acc ties, so the first +0/-0
-  // in row order survives and the earliest NaN poisons. The serial
+  // serial scan keeps next on acc > next ? acc : next ties, so the last
+  // +0/-0 in row order survives and the earliest NaN poisons. The serial
   // kernels give one invocation a whole row (~0.9 ms for 8192 floats;
   // ~2.7 ms for a 151936-wide softmax row max). Default on;
   // MLX_OMARCHY_EXTREME_ROW_REDUCE=0 restores the serial kernels.

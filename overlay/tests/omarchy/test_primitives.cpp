@@ -8972,7 +8972,7 @@ TEST_CASE("extreme row reduce matches serial kernels bit for bit") {
   Stream stream = gpu_stream();
   // Min/Max over a row-contiguous float suffix >= 256 elements routes to
   // reduce_row_extreme.comp, which keeps (value, index) partials so the
-  // earliest-index extreme wins — the serial kernels' exact tie rule.
+  // latest-index extreme wins — the serial kernels' exact tie rule.
   // env=0 restores the serial route; every case compares raw bits.
   const float kNaN = std::numeric_limits<float>::quiet_NaN();
   const float kInf = std::numeric_limits<float>::infinity();
@@ -8993,13 +8993,13 @@ TEST_CASE("extreme row reduce matches serial kernels bit for bit") {
     for (int64_t row = 0; row < rows; ++row) {
       float* lr = lv.data() + row * n;
       // Adversarial ties: +0 earlier than -0 for Max, -0 earlier than
-      // +0 for Min, both at lane-crossing offsets (200 -> lane 200,
-      // 300 -> lane 44). All remaining entries sit strictly below 0.
+      // +0 for Min, at quarter-row offsets so every shape exercises the
+      // tie inside its allocated row. All remaining entries sit below 0.
       for (int64_t index = 0; index < n; ++index) {
         lr[index] = -1.0f - static_cast<float>(index % 7) * 0.125f;
       }
-      lr[200] = 0.0f;
-      lr[300] = -0.0f;
+      lr[n / 4] = 0.0f;
+      lr[3 * n / 4] = -0.0f;
       if (n > 5000) {
         lr[5000] = 0.0f;   // second +0 candidate further right
         lr[150] = -0.0f;   // -0 earlier than every +0
@@ -9013,8 +9013,8 @@ TEST_CASE("extreme row reduce matches serial kernels bit for bit") {
     }
     for (int64_t row = 0; row < rows; ++row) {
       float* pr = pv.data() + row * n;
-      pr[200] = -0.0f;
-      pr[300] = 0.0f;
+      pr[n / 4] = -0.0f;
+      pr[3 * n / 4] = 0.0f;
       if (n > 5000) {
         pr[5000] = -0.0f;
         pr[150] = 0.0f;
