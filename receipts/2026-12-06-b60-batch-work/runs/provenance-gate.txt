@@ -1,0 +1,11 @@
+# scripts/mlx_provenance.py run inside the same venv that produced every arm
+# (/home/joshuawarren/.venvs/w9D-matrix), captured 2026-12-06 ~16:0x UTC on the
+# bench host. Both benchmark scripts were updated to run this gate fail-closed
+# (no || true) before their first arm.
+  "verified": "match",
+  "mismatch": null,
+      "match": true
+      "match": true
+  "dist_version": "0.32.4.dev202612061342+7a312eb08",
+  "mx_version": "0.32.4.dev202612061342+7a312eb08",
+  "version_match": true

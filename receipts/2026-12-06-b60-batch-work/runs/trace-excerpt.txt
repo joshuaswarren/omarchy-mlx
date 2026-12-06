@@ -1,0 +1,9 @@
+# MLX_OMARCHY_TRACE_DISPATCH census: Inkling-2-Mini-4bit, 8 decode + 16 warmup
+# tokens, 16-token prompt, BATCH_WORK unset (5000 fallback). Full trace:
+# trace-dispatch.log on the bench host (262,988 rtmod lines).
+# Totals: 262,988 dispatches, 2,798 submits across load+prefill+24 tokens;
+# decode region measured at ~58 submits/token at the fallback budget.
+[rtmod] SUBMIT t=57204166658917 tid=3010894 cv=1 waits=0 sigs=1 cmds=1 reason=float power startup probe
+[omarchy] warning: the GPU heap is 50217172992 bytes, above the 33478115328 bytes the kernel lets one process hold (client_limit in gpu_memory). An allocation past that limit fails with VK_ERROR_OUT_OF_DEVICE_MEMORY.
+[rtmod] DISPATCH kernel=0 count=4 gx=1 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=16 alloc=4096

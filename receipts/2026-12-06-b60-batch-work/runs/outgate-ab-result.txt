@@ -1,0 +1,23 @@
+=== SDPA_OUTGATE=0 ===
+--- rep 1 ---
+[omarchy] warning: the GPU heap is 50217172992 bytes, above the 33478115328 bytes the kernel lets one process hold (client_limit in gpu_memory). An allocation past that limit fails with VK_ERROR_OUT_OF_DEVICE_MEMORY. Lower HK_SYSMEM or heap_memory_percent to the limit, or raise the kernel limit.
+LOADED bound_global_scale=40 load_s=0.1
+PASS1 TTFT_s=86.67 prompt_tps=5.9 gen_tps=7.6 gen_tokens=16 peak_mem_GB=17.38
+PASS2 TTFT_s=3.77 prompt_tps=135.8 gen_tps=7.4 gen_tokens=64 peak_mem_GB=17.68
+--- rep 2 ---
+[omarchy] warning: the GPU heap is 50217172992 bytes, above the 33478115328 bytes the kernel lets one process hold (client_limit in gpu_memory). An allocation past that limit fails with VK_ERROR_OUT_OF_DEVICE_MEMORY. Lower HK_SYSMEM or heap_memory_percent to the limit, or raise the kernel limit.
+LOADED bound_global_scale=40 load_s=0.1
+PASS1 TTFT_s=91.00 prompt_tps=5.6 gen_tps=7.3 gen_tokens=16 peak_mem_GB=17.38
+PASS2 TTFT_s=3.67 prompt_tps=139.7 gen_tps=8.2 gen_tokens=64 peak_mem_GB=17.68
+=== SDPA_OUTGATE=1 ===
+--- rep 1 ---
+[omarchy] warning: the GPU heap is 50217172992 bytes, above the 33478115328 bytes the kernel lets one process hold (client_limit in gpu_memory). An allocation past that limit fails with VK_ERROR_OUT_OF_DEVICE_MEMORY. Lower HK_SYSMEM or heap_memory_percent to the limit, or raise the kernel limit.
+LOADED bound_global_scale=40 load_s=0.1
+PASS1 TTFT_s=121.33 prompt_tps=4.2 gen_tps=7.0 gen_tokens=16 peak_mem_GB=17.38
+PASS2 TTFT_s=4.11 prompt_tps=124.5 gen_tps=6.6 gen_tokens=64 peak_mem_GB=17.68
+--- rep 2 ---
+[omarchy] warning: the GPU heap is 50217172992 bytes, above the 33478115328 bytes the kernel lets one process hold (client_limit in gpu_memory). An allocation past that limit fails with VK_ERROR_OUT_OF_DEVICE_MEMORY. Lower HK_SYSMEM or heap_memory_percent to the limit, or raise the kernel limit.
+LOADED bound_global_scale=40 load_s=0.1
+PASS1 TTFT_s=91.13 prompt_tps=5.6 gen_tps=7.0 gen_tokens=16 peak_mem_GB=17.38
+PASS2 TTFT_s=4.24 prompt_tps=120.7 gen_tps=6.7 gen_tokens=64 peak_mem_GB=17.68
+=== DONE ===

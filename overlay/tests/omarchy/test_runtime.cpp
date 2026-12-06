@@ -933,6 +933,15 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(omarchy::calibrated_batch_work("NVIDIA GeForce RTX 5060 Ti") == 40000);
   CHECK(omarchy::calibrated_batch_work("NVIDIA GeForce RTX 4090") == 0);
 
+  // The B60 row (Intel Arc Pro B60, xe, headless 24 GB compute card)
+  // takes 120000: the 5000 fallback split one Inkling-2-Mini decode
+  // token across ~58 submissions; 120000 folds the step into ~2, +48%
+  // decode at identical greedy ids (receipts/2026-12-06-b60-batch-work).
+  CHECK(omarchy::calibrated_batch_work(
+            "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)") == 120000);
+  CHECK(omarchy::calibrated_batch_work(
+            "Intel(R) Arc(tm) B580 Graphics") == 0);
+
   // Nothing calibrated matches an unknown device.
   CHECK(omarchy::calibrated_batch_work("llvmpipe (LLVM 19.1.0, 256 bits)") == 0);
 
@@ -950,7 +959,9 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // 60000 (receipts/2026-11-24-m4-g16g-batch-work); G17C keeps the
   // 100000 placeholder pending M5 calibration; G18G is uncapped
   // (headless, receipts/2026-11-23-g621-batch-budget-submits) — naming
-  // its ceiling here also repairs the stale bound the row introduced.
+  // its ceiling here also repairs the stale bound the row introduced;
+  // B60 sits at 120000 (headless 24 GB xe card, +48% Inkling decode at
+  // identical ids, receipts/2026-12-06-b60-batch-work).
   for (const auto& row : omarchy::kBatchWorkCalibration) {
     if (row.budget > 0) {
       CHECK(row.budget <= ((row.board == "G13C" || row.board == "G13D") ? 80000
@@ -958,6 +969,7 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
                            : row.board == "G16G" ? 60000
                            : row.board == "G17C" ? 100000
                            : row.board == "G18G" ? UINT64_MAX
+                           : row.board == "B60" ? 120000
                                                  : 40000));
     }
     if (row.prefill_budget > 0) {
