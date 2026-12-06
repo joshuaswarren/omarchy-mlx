@@ -51,6 +51,7 @@
 #include "mlx/backend/omarchy/cpu_pd_hold.h"
 #include "mlx/backend/omarchy/cpu_uclamp.h"
 #include "mlx/backend/omarchy/deferred_eval.h"
+#include "mlx/transforms.h"
 #include "mlx/backend/omarchy/honeykrisp_identity.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
@@ -4462,9 +4463,9 @@ TEST_CASE("deferred eval keeps values, ordering and errors on the caller") {
   // Chain across evals: async, then sync on a consumer of the async output.
   array a = full({64}, 1.0f, float32, s);
   array b = add(a, array(2.0f), s);
-  async_eval(b);
+  mlx::core::async_eval({b});
   array c = multiply(b, array(3.0f), s);
-  eval(c);
+  mlx::core::eval({c});
   CHECK_EQ(c.item<float>(), doctest::Approx(9.0f));
 
   // Sync eval of an output whose async eval is still queued behind others.
@@ -4472,16 +4473,16 @@ TEST_CASE("deferred eval keeps values, ordering and errors on the caller") {
   array x = full({1024}, 0.5f, float32, s);
   for (int i = 0; i < 8; ++i) {
     x = add(x, array(1.0f), s);
-    async_eval(x);
+    mlx::core::async_eval({x});
     chain.push_back(x);
   }
-  eval(chain.front());
+  mlx::core::eval({chain.front()});
   CHECK_EQ(chain.front().item<float>(), doctest::Approx(1.5f));
   CHECK_EQ(chain.back().item<float>(), doctest::Approx(8.5f));
 
   // synchronize() returns only after every queued eval has recorded and run.
   array y = add(full({16}, 4.0f, float32, s), array(0.25f), s);
-  async_eval(y);
+  mlx::core::async_eval({y});
   synchronize(s);
   CHECK(y.is_available());
   CHECK_EQ(y.item<float>(), doctest::Approx(4.25f));
@@ -4492,13 +4493,13 @@ TEST_CASE("deferred eval keeps values, ordering and errors on the caller") {
   // raises its named error from eval_gpu, on the record thread.
   array bad = hadamard_transform(
       array({1.0f, 2.0f, 3.0f}, {3}, float32), 1.0f, s);
-  CHECK_THROWS(eval(bad));
+  CHECK_THROWS(mlx::core::eval({bad}));
   array bad2 = hadamard_transform(
       array({3.0f, 2.0f, 1.0f}, {3}, float32), 1.0f, s);
   bool threw = false;
   try {
-    async_eval(bad2);
-    eval(add(full({4}, 1.0f, float32, s), array(1.0f), s));
+    mlx::core::async_eval({bad2});
+    mlx::core::eval({add(full({4}, 1.0f, float32, s), array(1.0f), s)});
     synchronize(s);
   } catch (const std::exception&) {
     threw = true;
@@ -4506,6 +4507,6 @@ TEST_CASE("deferred eval keeps values, ordering and errors on the caller") {
   CHECK(threw);
   // The backend is usable after the failure.
   array z = add(full({8}, 1.0f, float32, s), array(1.0f), s);
-  eval(z);
+  mlx::core::eval({z});
   CHECK_EQ(z.item<float>(), doctest::Approx(2.0f));
 }
