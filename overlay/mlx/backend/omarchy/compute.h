@@ -2281,6 +2281,20 @@ enum class ComputeKernel : uint16_t {
   SoftmaxNormalizeF16,
   SoftmaxNormalizeBF16,
   SoftmaxMsCombineF32,
+  // SdpaOutgate epilogue twins of the one-pass bf16 native decode arm
+  // (sdpa_decode_native.comp -DBF16_IO=1 -DSDPA_OUTGATE): the kernel
+  // writes x*sigmoid(gate) straight into the claimed Multiply tail,
+  // deleting the CopyGeneral+Sigmoid+Multiply tail dispatches on
+  // devices the online-rope/split arms exclude (G13G, omarchy-mlx#1365)
+  // and on any native-arm call a fused arm declined.
+  SdpaDecodeNativeOutgateBF16,
+  SdpaDecodeNativeOutgateBF16Hd32,
+  SdpaDecodeNativeOutgateBF16Hd96,
+  SdpaDecodeNativeOutgateBF16Hd128,
+  SdpaDecodeNativeOutgateBF16Hd160,
+  SdpaDecodeNativeOutgateBF16Hd192,
+  SdpaDecodeNativeOutgateBF16Hd224,
+  SdpaDecodeNativeOutgateBF16Hd256,
   Count,
 };
 

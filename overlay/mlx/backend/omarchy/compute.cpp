@@ -418,6 +418,14 @@
 #include "sdpa_decode_native_bf16_hd160.h"
 #include "sdpa_decode_native_bf16_hd192.h"
 #include "sdpa_decode_native_bf16_hd224.h"
+#include "sdpa_decode_native_outgate_bf16.h"
+#include "sdpa_decode_native_outgate_bf16_hd32.h"
+#include "sdpa_decode_native_outgate_bf16_hd96.h"
+#include "sdpa_decode_native_outgate_bf16_hd128.h"
+#include "sdpa_decode_native_outgate_bf16_hd160.h"
+#include "sdpa_decode_native_outgate_bf16_hd192.h"
+#include "sdpa_decode_native_outgate_bf16_hd224.h"
+#include "sdpa_decode_native_outgate_bf16_hd256.h"
 #include "sdpa_decode_native_f16_hd128.h"
 #include "sdpa_decode_native_p1_f16.h"
 #include "sdpa_decode_native_p2_f16.h"
@@ -2632,6 +2640,22 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {sdpa_decode_native_bf16_hd192, sdpa_decode_native_bf16_hd192_size};
     case ComputeKernel::SdpaDecodeNativeBF16Hd224:
       return {sdpa_decode_native_bf16_hd224, sdpa_decode_native_bf16_hd224_size};
+    case ComputeKernel::SdpaDecodeNativeOutgateBF16:
+      return {sdpa_decode_native_outgate_bf16, sdpa_decode_native_outgate_bf16_size};
+    case ComputeKernel::SdpaDecodeNativeOutgateBF16Hd32:
+      return {sdpa_decode_native_outgate_bf16_hd32, sdpa_decode_native_outgate_bf16_hd32_size};
+    case ComputeKernel::SdpaDecodeNativeOutgateBF16Hd96:
+      return {sdpa_decode_native_outgate_bf16_hd96, sdpa_decode_native_outgate_bf16_hd96_size};
+    case ComputeKernel::SdpaDecodeNativeOutgateBF16Hd128:
+      return {sdpa_decode_native_outgate_bf16_hd128, sdpa_decode_native_outgate_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeNativeOutgateBF16Hd160:
+      return {sdpa_decode_native_outgate_bf16_hd160, sdpa_decode_native_outgate_bf16_hd160_size};
+    case ComputeKernel::SdpaDecodeNativeOutgateBF16Hd192:
+      return {sdpa_decode_native_outgate_bf16_hd192, sdpa_decode_native_outgate_bf16_hd192_size};
+    case ComputeKernel::SdpaDecodeNativeOutgateBF16Hd224:
+      return {sdpa_decode_native_outgate_bf16_hd224, sdpa_decode_native_outgate_bf16_hd224_size};
+    case ComputeKernel::SdpaDecodeNativeOutgateBF16Hd256:
+      return {sdpa_decode_native_outgate_bf16_hd256, sdpa_decode_native_outgate_bf16_hd256_size};
     case ComputeKernel::SdpaDecodeNativeF16Hd128:
       return {sdpa_decode_native_f16_hd128, sdpa_decode_native_f16_hd128_size};
     case ComputeKernel::SdpaDecodeNativeTwoPassP1F16Hd128:
