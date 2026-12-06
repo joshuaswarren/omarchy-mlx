@@ -629,3 +629,86 @@ TEST_CASE("GDN coopmat split pair is bit-identical to the batch kernel") {
     }
   }
 }
+
+TEST_CASE("GDN recur8 staged route matches fp64 reference") {
+  if (!compute_available()) return;
+  // The staged kernel (aurora-lily#94 TBLK=16 shared blocking) replaces
+  // recur8 inside the same maskless scalar-g route;
+  // RECUR8_STAGED=1 makes the selection explicit in case a build
+  // defaults it off. T=129/143 straddle the 16-token block boundary.
+  EnvGuard guard32("MLX_OMARCHY_GDN_RECUR32", "1");
+  EnvGuard guard8("MLX_OMARCHY_GDN_RECUR8", "1");
+  EnvGuard staged("MLX_OMARCHY_GDN_RECUR8_STAGED", "1");
+  Stream stream = gpu_stream();
+  for (int rep : {1, 2, 3}) {
+    for (int T : {128, 129, 143, 144, 352, 512, 519}) {
+      CAPTURE(T);
+      CAPTURE(rep);
+      check_case(T, rep, stream);
+    }
+  }
+  for (int rep : {1, 2}) {
+    for (int T : {128, 129, 512}) {
+      check_case_nonzero_state(T, rep, stream);
+    }
+  }
+}
+
+TEST_CASE("GDN recur8 staged is bit-identical to recur8") {
+  if (!compute_available()) return;
+  // Staging changes where the token bytes are read from, not the
+  // arithmetic: same inputs under STAGED=1 (shared-memory blocks) and
+  // STAGED=0 (direct global loads) must produce the same y and state
+  // bit for bit.
+  EnvGuard guard32("MLX_OMARCHY_GDN_RECUR32", "1");
+  EnvGuard guard8("MLX_OMARCHY_GDN_RECUR8", "1");
+  Stream stream = gpu_stream();
+  auto run_case = [&](int T, int rep) {
+    const int Hv = kHk * rep;
+    const size_t token_heads = static_cast<size_t>(T) * Hv;
+    const size_t activation_size = token_heads * kD;
+    auto q_data = values(activation_size, 0x10203040u + T + rep, 0.25f);
+    auto k_data = values(activation_size, 0x50607080u + T + rep, 0.25f);
+    auto v_data = values(activation_size, 0x90a0b0c0u + T + rep, 0.25f);
+    auto g_data = values(token_heads, 0xd0e0f000u + T + rep, 0.07f);
+    auto beta_data = values(token_heads, 0x12345678u + T + rep, 0.2f);
+    for (float& gate : g_data) gate = 0.92f + std::abs(gate);
+    for (float& rate : beta_data) rate = 0.3f + rate;
+    round_bf16(q_data);
+    round_bf16(k_data);
+    round_bf16(v_data);
+    round_bf16(beta_data);
+    auto h0_data =
+        values(static_cast<size_t>(Hv) * kD * kD, 0xbeef1234u + T + rep, 0.1f);
+
+    array q = astype(array(q_data.begin(), Shape{1, T, Hv, kD}, float32), bfloat16, stream);
+    array k = astype(array(k_data.begin(), Shape{1, T, Hv, kD}, float32), bfloat16, stream);
+    array v = astype(array(v_data.begin(), Shape{1, T, Hv, kD}, float32), bfloat16, stream);
+    array g = array(g_data.begin(), Shape{1, T, Hv}, float32);
+    array beta = astype(array(beta_data.begin(), Shape{1, T, Hv}, float32), bfloat16, stream);
+    array h0 = array(h0_data.begin(), Shape{1, Hv, kD, kD}, float32);
+    q.eval(); k.eval(); v.eval(); g.eval(); beta.eval(); h0.eval();
+    omarchy::get_command_encoder(stream).synchronize("gdn_staged_inputs");
+
+    auto out = fast::gated_delta_update(q, k, v, g, beta, h0, std::nullopt, stream);
+    return std::pair{
+        materialize_f32(out[0], stream), materialize_f32(out[1], stream)};
+  };
+  for (int rep : {1, 2}) {
+    for (int T : {128, 129, 144, 512, 519}) {
+      CAPTURE(T);
+      CAPTURE(rep);
+      std::pair<std::vector<float>, std::vector<float>> direct, staged;
+      {
+        EnvGuard off("MLX_OMARCHY_GDN_RECUR8_STAGED", "0");
+        direct = run_case(T, rep);
+      }
+      {
+        EnvGuard on("MLX_OMARCHY_GDN_RECUR8_STAGED", "1");
+        staged = run_case(T, rep);
+      }
+      CHECK(direct.first == staged.first);
+      CHECK(direct.second == staged.second);
+    }
+  }
+}
