@@ -510,6 +510,19 @@ doctest_discover_tests(omarchy_gdn_conv_delta_tests)
 add_test(NAME omarchy_gdn_conv_delta_tests
          COMMAND omarchy_gdn_conv_delta_tests)
 
+# Fused Qwen4 hyper-connection mixer (fast::hc_residual_mix): the composed
+# GatedResidual chain's bytes from two dispatches.
+add_executable(omarchy_hc_residual_mix_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_hc_residual_mix.cpp)
+target_link_libraries(omarchy_hc_residual_mix_tests PRIVATE mlx doctest)
+target_compile_options(omarchy_hc_residual_mix_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_hc_residual_mix_tests
+                     PRIVATE ${SANITIZER_LINK_FLAGS})
+doctest_discover_tests(omarchy_hc_residual_mix_tests)
+add_test(NAME omarchy_hc_residual_mix_tests
+         COMMAND omarchy_hc_residual_mix_tests)
+
 # Indexed decode attention (fast::indexed_attention): the gathered masked
 # SDPA's values from one dispatch over the index list.
 add_executable(omarchy_indexed_attention_tests

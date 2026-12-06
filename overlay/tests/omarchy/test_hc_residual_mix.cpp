@@ -1,0 +1,163 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+// Fused Qwen4 hyper-connection mixer (fast::hc_residual_mix). Two dispatches
+// must replace the composed GatedResidual chain — group RMSNorm, the Q8-g64
+// affine down GEMV, the silu/hc gate, the Q8-g64 up GEMV and the
+// sigmoid*normed mean combine — and must return the same bytes for mixed and
+// inject. The reference side is the composed chain itself, not a
+// re-derivation, so the test fails if either fused kernel's arithmetic drifts
+// from the ops it folds. Geometry is Qwen4-35B-A3B: d=2048, hc=4,
+// lowrank=256, hd=8192.
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "doctest/doctest.h"
+#include <cstdint>
+#include <vector>
+#include "mlx/backend/gpu/device_info.h"
+#include "mlx/backend/omarchy/trace.h"
+#include "mlx/fast.h"
+#include "mlx/ops.h"
+#include "mlx/stream.h"
+
+using namespace mlx::core;
+using mlx::core::omarchy::trace::MlxOmarchyTraceSnapshot;
+
+namespace {
+constexpr int D = 2048, HC = 4, LOWRANK = 256;
+constexpr int HD = HC * D;
+constexpr float EPS = 1e-6f;
+
+Stream gpu_stream() {
+  set_default_device(Device::gpu);
+  return new_stream(Device::gpu);
+}
+
+array pattern(Shape shape, uint32_t seed, float scale, float shift) {
+  size_t n = 1;
+  for (auto d : shape) n *= static_cast<size_t>(d);
+  std::vector<float> v;
+  v.reserve(n);
+  uint32_t x = seed;
+  for (size_t i = 0; i < n; ++i) {
+    x = x * 1664525u + 1013904223u;
+    v.push_back(
+        shift + scale * (static_cast<float>(static_cast<double>(x % 20000u) / 10000.0) - 1.0f));
+  }
+  return array(v.data(), shape, float32);
+}
+
+array bf16(Shape shape, uint32_t seed, float scale, Stream s, float shift = 0.0f) {
+  return astype(pattern(shape, seed, scale, shift), bfloat16, s);
+}
+
+uint64_t compute_dispatches() {
+  MlxOmarchyTraceSnapshot snapshot{};
+  REQUIRE(mlx_omarchy_trace_snapshot_abi_size() == sizeof(snapshot));
+  mlx_omarchy_trace_snapshot(&snapshot);
+  return snapshot.vk_compute_dispatches;
+}
+}  // namespace
+
+TEST_CASE("hc_residual_mix matches the composed chain byte for byte") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  Stream s = gpu_stream();
+  array hyper = bf16({HD}, 11u, 1.0f, s);
+  array norm_w = bf16({HD}, 12u, 0.25f, s, 1.0f);
+  auto qd = quantize(
+      bf16({LOWRANK + HC, HD}, 13u, 0.05f, s), 64, 8, "affine", std::nullopt, s);
+  auto qu = quantize(
+      bf16({HD, LOWRANK}, 14u, 0.05f, s), 64, 8, "affine", std::nullopt, s);
+  eval(std::vector<array>{hyper, norm_w, qd[0], qd[1], qd[2], qu[0], qu[1], qu[2]});
+
+  // The composed GatedResidual chain, one op per production dispatch.
+  auto composed = [&]() -> std::vector<array> {
+    auto normed = multiply(
+        reshape(
+            rms_norm(reshape(hyper, {1, HC, D}, s), std::nullopt, EPS, s),
+            {HD},
+            s),
+        norm_w,
+        s);
+    auto down = quantized_matmul(
+        normed, qd[0], qd[1], qd[2], true, 64, 8, "affine", s);
+    auto parts = split(down, {LOWRANK}, -1, s);
+    auto u = divide(parts[0], array(static_cast<float>(HC)), s);
+    u = multiply(u, sigmoid(u, s), s);
+    auto up =
+        quantized_matmul(u, qu[0], qu[1], qu[2], true, 64, 8, "affine", s);
+    auto mixed = mean(
+        multiply(
+            sigmoid(reshape(up, {HC, D}, s), s),
+            reshape(normed, {HC, D}, s),
+            s),
+        std::vector<int>{-2},
+        false,
+        s);
+    auto inject = multiply(
+        array(2.0f),
+        sigmoid(divide(parts[1], array(static_cast<float>(HC)), s), s),
+        s);
+    eval(std::vector<array>{mixed, inject});
+    return {mixed, inject};
+  };
+
+  auto fused = [&]() -> std::pair<std::vector<array>, uint64_t> {
+    const uint64_t before = compute_dispatches();
+    auto out = fast::hc_residual_mix(
+        hyper,
+        norm_w,
+        qd[0],
+        qd[1],
+        qd[2],
+        qu[0],
+        qu[1],
+        qu[2],
+        LOWRANK,
+        HC,
+        EPS,
+        s);
+    eval(out);
+    return {out, compute_dispatches() - before};
+  };
+
+  std::vector<array> ref;
+  {
+    const uint64_t before = compute_dispatches();
+    ref = composed();
+    CHECK_GT(compute_dispatches() - before, 2u);
+  }
+
+  auto [got, dispatches] = fused();
+  REQUIRE(got.size() == 2u);
+  CHECK_EQ(got[0].shape(), ref[0].shape());
+  CHECK_EQ(got[1].shape(), ref[1].shape());
+  CHECK_EQ(got[0].dtype(), ref[0].dtype());
+  CHECK_EQ(got[1].dtype(), ref[1].dtype());
+  CHECK_MESSAGE(
+      array_equal(got[0], ref[0], s).item<bool>(), "mixed drifted");
+  CHECK_MESSAGE(
+      array_equal(got[1], ref[1], s).item<bool>(), "inject drifted");
+  CHECK_EQ(dispatches, 2u);
+
+  // A second row (prefill shape) keeps the composed path.
+  const uint64_t before2 = compute_dispatches();
+  auto out2 = fast::hc_residual_mix(
+      reshape(concatenate({hyper, hyper}, 0, s), {2, HD}, s),
+      norm_w,
+      qd[0],
+      qd[1],
+      qd[2],
+      qu[0],
+      qu[1],
+      qu[2],
+      LOWRANK,
+      HC,
+      EPS,
+      s);
+  eval(out2);
+  CHECK_GT(compute_dispatches() - before2, 2u);
+  CHECK(array_equal(
+            slice(out2[0], {0, 0}, {1, D}, s), reshape(ref[0], {1, D}, s), s)
+            .item<bool>());
+}
