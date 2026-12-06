@@ -25825,11 +25825,16 @@ void rope_trig_gate(
     if (host_read && n_freqs > 0) {
       // Each eval pass re-wraps freqs in a fresh desc whose latch only
       // signals at that pass's epilogue — per-desc state can never prove
-      // final mid-tape, so the bound memoizes on the backing store:
-      // a persistent module freqs shares one allocation for the model's
-      // life. The weak owner dies with the allocation, so a recycled
-      // pointer can never alias; the view pointer pins the sub-range and
-      // the first/mid/last sample catches a mutated-in-place buffer.
+      // final mid-tape, so the bound memoizes on the backing store. The
+      // live-alloc fast path keys on the weak owner (a recycled pointer
+      // can never alias it). mlx_lm's rope re-evaluates freqs into a
+      // fresh Data every pass and the allocator recycles the same
+      // address, so the recycle path first settles — a sample read can
+      // race an in-flight write — then re-validates view, n, and the
+      // first/mid/last samples of a geometric series (they pin base and
+      // dims), and finally re-derives the bound from live content and
+      // trusts the memo only when it equals the cached bound. The cost
+      // eliminated is the GPU sync on repeat hits, not the CPU scan.
       struct BoundEntry {
         std::weak_ptr<void> owner;
         const float* view;
@@ -25848,15 +25853,38 @@ void rope_trig_gate(
       if (store != nullptr) {
         std::lock_guard<std::mutex> g(bound_mu);
         auto it = bound_by_store.find(store);
-        if (it != bound_by_store.end() &&
-            it->second.owner.lock().get() == store &&
-            it->second.view == values &&
-            it->second.n == n_freqs &&
-            it->second.first == values[0] &&
-            it->second.mid == values[n_freqs / 2] &&
-            it->second.last == values[n_freqs - 1]) {
-          inv_freq_bound = it->second.bound;
-          found = true;
+        if (it != bound_by_store.end()) {
+          bool live = it->second.owner.lock().get() == store;
+          if (!live) {
+            settle({*freqs});
+            omarchy::get_command_encoder(stream).synchronize(
+                "rope_freqs_host");
+            freqs->detach_event();
+          }
+          bool hit = it->second.view == values && it->second.n == n_freqs &&
+              it->second.first == values[0] &&
+              it->second.mid == values[n_freqs / 2] &&
+              it->second.last == values[n_freqs - 1];
+          if (hit && !live) {
+            float smallest = std::abs(values[0]);
+            bool valid = true;
+            for (size_t i = 0; i < n_freqs; ++i) {
+              const float magnitude = std::abs(values[i]);
+              if (std::isnan(magnitude)) {
+                valid = false;
+                break;
+              }
+              smallest = std::min(smallest, magnitude);
+            }
+            hit = valid && 1.0f / smallest == it->second.bound;
+            if (hit) {
+              it->second.owner = src_ptr;
+            }
+          }
+          if (hit) {
+            inv_freq_bound = it->second.bound;
+            found = true;
+          }
         }
       }
       if (!found) {
