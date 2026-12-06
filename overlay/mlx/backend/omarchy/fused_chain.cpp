@@ -4666,7 +4666,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   // (QuantizedMatmul or Matmul for GEMV groups, SliceUpdate for cache
   // pairs, Sigmoid for swiglu/out-gate plans, fast::RoPE for trio
   // plans, fast::Quantize for embedding prologue folds, fast::RMSNorm for
-  // norm-norm pairs). Tapes with none
+  // norm-norm pairs, fast::LayerNorm for the add-norm fold). Tapes with none
   // of these can fire no plan, so skip the node/use maps and all pattern
   // passes. Set MLX_OMARCHY_NO_FUSION_GATE to restore the unconditional scan.
   if (omarchy::env_str("MLX_OMARCHY_NO_FUSION_GATE") == nullptr) {
@@ -4679,6 +4679,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           is_op(&node, typeid(fast::RoPE)) ||
           is_op(&node, typeid(fast::Quantize)) ||
           is_op(&node, typeid(fast::RMSNorm)) ||
+          is_op(&node, typeid(fast::LayerNorm)) ||
           is_op(&node, typeid(fast::ScaledDotProductAttention)) ||
           is_op(&node, typeid(Reduce)) ||
           is_op(&node, typeid(Softmax)) ||
@@ -7919,8 +7920,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   // same-shape elementwise Add whose reader is an unclaimed
   // fast::RMSNorm on the same stream folds into ONE fused add+norm
   // dispatch at the add's tape position (bf16: the apple/vec4 kernels;
-  // f32: FastAddRmsNormF32Sg; f16: FastAddRmsNormF16Sg). The add's
-  // rounded residual stays
+  // f32: FastAddRmsNormF32Sg; f16: FastAddRmsNormF16Sg). F32
+  // fast::LayerNorm readers fold the same way
+  // (FastAddLayerNormF32Sg). The add's rounded residual stays
   // multi-reader safe: the fused kernel writes the residual buffer the
   // composed add would have written. The per-dtype device gate lives at
   // fire time (TU-local to primitives.cpp); a refused device un-plans
@@ -7931,10 +7933,14 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       omarchy::env_flag("MLX_OMARCHY_ADD_NORM_FUSE")) {
     std::unordered_map<std::uintptr_t, const array*> norm_by_in;
     for (const auto& node : tape) {
-      if (!is_op(&node, typeid(fast::RMSNorm)) ||
-          (node.dtype() != bfloat16 && node.dtype() != float16 &&
-           node.dtype() != float32) ||
-          node.inputs().size() != 2 || claimed.count(node.id())) {
+      const bool is_rms_norm = is_op(&node, typeid(fast::RMSNorm));
+      const bool is_layer_norm = is_op(&node, typeid(fast::LayerNorm));
+      if ((!is_rms_norm && !is_layer_norm) ||
+          (is_rms_norm && node.dtype() != bfloat16 &&
+           node.dtype() != float16 && node.dtype() != float32) ||
+          (is_layer_norm && node.dtype() != float32) ||
+          node.inputs().size() != (is_layer_norm ? 3 : 2) ||
+          claimed.count(node.id())) {
         continue;
       }
       const array& in = node.inputs()[0];
@@ -7969,6 +7975,13 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           norm->primitive().stream() != node.primitive().stream() ||
           norm->inputs()[0].primitive().stream() != node.primitive().stream()) {
         continue;
+      }
+      if (is_op(norm, typeid(fast::LayerNorm))) {
+        const array& b = norm->inputs()[2];
+        if (b.dtype() != norm->dtype() ||
+            (b.size() != 1 && b.size() != row_length)) {
+          continue;
+        }
       }
       // Layout and readiness gate entirely at fire time (#944 review):
       // plan-time nodes are unscheduled, so their flags are meaningless.
