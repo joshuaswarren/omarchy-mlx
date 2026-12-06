@@ -263,7 +263,8 @@ bool FusedChain::carries(std::uintptr_t id) const {
 bool FusedChain::try_add(
     const array& node,
     const std::vector<array>& node_inputs,
-    bool is_tape_output) {
+    bool is_tape_output,
+    bool allow_sibling) {
   if (impl_->saw_tape_output) {
     return false;
   }
@@ -406,41 +407,49 @@ bool FusedChain::try_add(
     return kChainLeafBase + static_cast<uint32_t>(impl_->leaves.size() - 1);
   };
 
-  // Operand resolution: one operand may be the previous member's output
-  // (its register); everything else must be an addressable leaf.
+  // Operand resolution: a member input resolves to that member's
+  // register — usually the previous member (a linear extension), but a
+  // fork join may read any earlier member. Everything else must be an
+  // addressable leaf.
   const uint32_t dst = static_cast<uint32_t>(impl_->node_ids.size());
-  const uint32_t prev_reg = dst > 0 ? dst - 1 : std::numeric_limits<uint32_t>::max();
+  auto member_reg = [&](const array& in) -> std::optional<uint32_t> {
+    for (uint32_t i = 0; i < impl_->node_ids.size(); ++i) {
+      if (impl_->node_ids[i] == in.id()) {
+        return i;
+      }
+    }
+    return std::nullopt;
+  };
   std::optional<uint32_t> a;
   std::optional<uint32_t> b;
-  if (impl_->open && !is_prev(node_inputs[0]) &&
-      (node_inputs.size() < 2 || !is_prev(node_inputs[1]))) {
-    // EXTENSIONS must consume the tail's register. A same-shape node
-    // sharing no data with the tail would ride the chain as a NON-tail
+  if (impl_->open && !member_reg(node_inputs[0]) &&
+      (node_inputs.size() < 2 || !member_reg(node_inputs[1])) &&
+      !allow_sibling) {
+    // EXTENSIONS must consume a member register. A same-shape node
+    // sharing no data with the chain would ride it as a NON-tail
     // interior member; closing the chain materializes the tail only,
     // so a consumer of that member outside the chain would resolve
     // nothing. Refusing here makes the interpreter close the chain
-    // first; the sibling then opens a fresh chain of its own.
+    // first; the sibling then opens a fresh chain of its own. Only a
+    // fork member (a second branch head the scan placed deliberately)
+    // may join with no chain input at all.
     return false;
   }
   // Leaves pushed for a REJECTED member are rolled back below, so the
   // chain never carries orphan slots.
   const size_t leaf_base = impl_->leaves.size();
+  auto resolve = [&](const array& in) -> std::optional<uint32_t> {
+    if (const auto reg = member_reg(in)) {
+      return reg;
+    }
+    return encode_leaf(in);
+  };
   if (node_inputs.size() == 1) {
-    a = is_prev(node_inputs[0]) ? prev_reg : encode_leaf(node_inputs[0]);
+    a = resolve(node_inputs[0]);
     b = a;
   } else if (node_inputs.size() == 2) {
-    if (is_prev(node_inputs[0])) {
-      a = prev_reg;
-      b = encode_leaf(node_inputs[1]);
-    } else if (is_prev(node_inputs[1])) {
-      b = prev_reg;
-      a = encode_leaf(node_inputs[0]);
-    } else {
-      // Chain head only (extensions were refused above): both
-      // operands are addressable leaves.
-      a = encode_leaf(node_inputs[0]);
-      b = encode_leaf(node_inputs[1]);
-    }
+    a = resolve(node_inputs[0]);
+    b = resolve(node_inputs[1]);
   } else {
     return false;
   }
@@ -720,7 +729,10 @@ void FusedChain::evaluate_tail(const Stream& stream) {
 
 namespace {
 
-enum class EagerStep : uint8_t { skip, sigmoid, gate_mul, output_mul };
+// fork: a sibling interior member that consumes no chain input (a second
+// branch head — e.g. the second sigmoid of mul(sigma(a), sigma(b))). It
+// joins the open chain without consuming the tail's register.
+enum class EagerStep : uint8_t { skip, sigmoid, gate_mul, output_mul, fork };
 
 struct EagerRole {
   std::uintptr_t group;
@@ -10616,15 +10628,27 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         }
         const array* left = lookup(tail.inputs()[0]);
         const array* right = lookup(tail.inputs()[1]);
-        const array* sigmoid = is_op(left, typeid(Sigmoid)) ? left
-            : (is_op(right, typeid(Sigmoid)) ? right : nullptr);
-        if (sigmoid == nullptr || sigmoid->inputs().size() != 1 ||
-            uses[sigmoid->id()] != 1 || claimed.count(sigmoid->id()) ||
-            !rope_norm_fold_node_private(*sigmoid, 1) ||
-            sigmoid->dtype() != tail.dtype() ||
-            sigmoid->primitive().stream() != tail.primitive().stream()) {
+        auto foldable_sigmoid = [&](const array* s) {
+          return s != nullptr && is_op(s, typeid(Sigmoid)) &&
+              s->inputs().size() == 1 && uses[s->id()] == 1 &&
+              !claimed.count(s->id()) &&
+              rope_norm_fold_node_private(*s, 1) &&
+              s->dtype() == tail.dtype() &&
+              s->primitive().stream() == tail.primitive().stream();
+        };
+        const bool la = foldable_sigmoid(left);
+        const bool lb = foldable_sigmoid(right);
+        if (!la && !lb) {
           continue;
         }
+        const array* sigmoid = la ? left : right;
+        // mul(sigma(a), sigma(b)): a second foldable sigmoid operand
+        // joins as a fork member — registers resolve positionally, so
+        // the join reads both as registers and the pair fuses into the
+        // chain's single dispatch. Evaluation order between sibling
+        // sigmoids is not tape order, so either σ opens the chain and
+        // the other joins as a sibling (fold_eager_member handles both).
+        const array* fork = (la && lb && left != right) ? right : nullptr;
         // Chain a lone Multiply consumer of the tail: mul(sigma(a),b)*c
         // folds as sigmoid -> gate_mul -> output_mul (the swiglu 3-node
         // shape), so the residual multiply does not dispatch alone. The
@@ -10644,6 +10668,12 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         state->roles.emplace(
             sigmoid->id(),
             EagerRole{gid, EagerStep::sigmoid, /*lazy_interior=*/true});
+        if (fork != nullptr) {
+          state->roles.emplace(
+              fork->id(),
+              EagerRole{gid, EagerStep::fork, /*lazy_interior=*/true});
+          claimed.put_if_absent(fork->id(), 1);
+        }
         if (second != nullptr) {
           state->roles.emplace(
               tail.id(),
@@ -13677,16 +13707,28 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     return eager_state->gemv_groups[role.group].state !=
         GemvGroup::State::failed;
   }
-  if (role.step == EagerStep::sigmoid) {
+  if (role.step == EagerStep::sigmoid || role.step == EagerStep::fork) {
     // The chain interpreter binds up to kMaxChainLeaves + 3 buffers.
     if (device().compute().binding_limit() < kMaxChainLeaves + 3) {
       return false;
     }
     auto [chain_it, inserted] = eager_state->chains.try_emplace(
         role.group, true, !role.lazy_interior);
-    if (!inserted ||
-        !chain_it->second.try_add(node, node.inputs(), false)) {
-      eager_state->chains.erase(role.group);
+    if (!inserted) {
+      // A sibling branch head (a second sigmoid of a fork) evaluated
+      // first and already opened the chain: join it. Evaluation order
+      // between sibling sigmoids is not tape order, so either one can
+      // arrive at an open chain holding its group key.
+      if (chain_it->second.try_add(
+              node, node.inputs(), false, /*allow_sibling=*/true)) {
+        return true;
+      }
+      chain_it->second.evaluate_tail(stream);
+      eager_state->chains.erase(chain_it);
+      return false;
+    }
+    if (!chain_it->second.try_add(node, node.inputs(), false)) {
+      eager_state->chains.erase(chain_it);
       return false;
     }
     return true;
