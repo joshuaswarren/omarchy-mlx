@@ -54,7 +54,10 @@ Two controls from the same session:
 
 - `MLX_OMARCHY_DEFER_COMMIT`: 0 -> 6.1, 1 -> 6.9 (+13%), and 1 together with
   `BATCH_WORK=4096` -> 8.6 (+41% over the 6.1 baseline), showing the batch-work
-  path dominates the defer path.
+  path dominates the defer path. A second ABBA on top of `BATCH_WORK=120000`
+  (`runs/defer-abba-result.txt`) measures defer as fully absorbed: PASS2
+  13.2/13.2 (defer=0) vs 13.1/13.2 (defer=1), identical `idsha` — the row
+  alone captures the win, so `defer_commits` needs no default change here.
 - `MLX_OMARCHY_SDPA_OUTGATE`: baseline 8.2 / 7.4 vs opt-in 6.6 / 6.7 — a
   ~15% regression on this card, so `sdpa_outgate_default` is NOT extended to
   BMG here.
