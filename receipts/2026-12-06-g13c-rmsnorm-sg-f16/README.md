@@ -34,22 +34,24 @@ scalar kernel on this device (table below), so 512+ stays on it.
 - OS / Kernel: Arch Linux ARM64, `7.3.0-2-20261110.1-lab-ARCH`
 - Host: lab 16-inch M1 Max Omarchy unit (placeholder; lab hosts are not
   named in receipts)
-- Source commit: `67e9b47ac` on branch `w99/rmsnorm-f16-sg`, base
-  `a3922bdfa` (main at work start)
+- Source commit: `c00470bf8` on branch `w99/rmsnorm-f16-sg`, base
+  `55e336bee` (origin/main after the #1846/#1847 merges)
 - Build: `scripts/prepare-mlx.sh` + `python3 setup.py build bdist_wheel`
   in `.work/mlx` (glslc), loaded with
   `PYTHONPATH=.work/mlx/build/lib.linux-aarch64-cpython-314`
   `LD_LIBRARY_PATH=.work/mlx/build/temp.linux-aarch64-cpython-314/mlx.core`;
-  wheel `mlx_omarchy-0.32.4.dev*+67e9b47ac` (stamp verified at run time,
-  below)
+  two wheels from clean CMake caches: base `+55e336bee` (scalar arm)
+  and head `+c00470bf8` (sg arm; stamps verified at run time, below)
 - Python: `3.14.10` (system omarchy interpreter)
 
 ## Provenance
 
-`scripts/mlx_provenance.py` output (verbatim, on the measured build —
-a source tree, so there is no wheel RECORD to verify; the embedded
-version stamp carries the source commit and asserts the loaded binary
-is `67e9b47ac`):
+`scripts/mlx_provenance.py` output (verbatim) on each arm's build —
+source trees, so no wheel RECORD to verify; the embedded version
+stamp carries the source commit. The two stamps differ and match the
+commits each arm was meant to be, per the A/B rule:
+
+Arm A (base, scalar kernel):
 
 ```json
 {
@@ -58,7 +60,21 @@ is `67e9b47ac`):
   "mismatch": "no mlx-omarchy distribution metadata: mlx appears to be a source install, so installed-binary provenance cannot be checked here. Record the source commit instead.",
   "files": [],
   "dist_version": null,
-  "mx_version": "0.32.4.dev202612060143+67e9b47ac",
+  "mx_version": "0.32.4.dev202612060707+55e336bee",
+  "version_match": null
+}
+```
+
+Arm B (head, sg kernel admitted):
+
+```json
+{
+  "dist": "mlx-omarchy",
+  "verified": "no-metadata",
+  "mismatch": "no mlx-omarchy distribution metadata: mlx appears to be a source install, so installed-binary provenance cannot be checked here. Record the source commit instead.",
+  "files": [],
+  "dist_version": null,
+  "mx_version": "0.32.4.dev202612060707+c00470bf8",
   "version_match": null
 }
 ```
@@ -66,29 +82,42 @@ is `67e9b47ac`):
 ## Backend dispatch trace
 
 `MLX_OMARCHY_TRACE_DISPATCH=1`, one `fast::rms_norm` on
-`(524288, 128)` f16, same build, default env vs
-`MLX_OMARCHY_NORM_F16_SG=0` (last three DISPATCH lines each; kernel 8
-is `random.normal`, kernel 1161 `FastRmsNormF16Sg`, kernel 438 the
+`(524288, 128)` f16, head build `+c00470bf8`, default env vs
+`MLX_OMARCHY_NORM_F16_SG=0` (last DISPATCH lines each; kernel 8
+is `random.normal`, kernel 1180 `FastRmsNormF16Sg`, kernel 438 the
 previous `FastRmsNormF16`/`FastTrioNormF16` body — enum values are
-build-local):
+build-local; #1846/#1847 appended kernels since the pre-rebase run):
 
 ```
 SG=1: [rtmod] DISPATCH kernel=8 count=67108864 gx=65535 gy=1 gz=1
-      [rtmod] DISPATCH kernel=1161 count=67108864 gx=65535 gy=1 gz=1
+      [rtmod] DISPATCH kernel=1180 count=67108864 gx=65535 gy=1 gz=1
 SG=0: [rtmod] DISPATCH kernel=8 count=67108864 gx=65535 gy=1 gz=1
       [rtmod] DISPATCH kernel=438 count=67108864 gx=65535 gy=1 gz=1
 ```
 
-## Bit-identity (cross-process, SG=0 vs SG=1)
+## Bit-identity (cross-build, base vs head)
 
-Two processes wrote f16 bit patterns for `fast::rms_norm` across
-{524288x512, 524288x384, 524288x320, 65536x512, 997x512, 2048x128,
-524288x192, 524288x64, 1000x96, 513x256, 8192x320} with vector,
-scalar (weightless), and unit-offset weights — **33/33 arrays
+Two separate wheel builds wrote f16 bit patterns for `fast::rms_norm`
+across {524288x512, 524288x384, 524288x320, 65536x512, 997x512,
+2048x128, 524288x192, 524288x64, 1000x96, 513x256, 8192x320} with
+vector, scalar (weightless), and unit-offset weights — **33/33 arrays
 bit-exact** (`np.array_equal` on raw uint16 bit views, dumped to
-`.npy` per process and compared host-side).
+`.npy` per build and compared host-side). Base build `+55e336bee`
+(scalar kernel only) vs head build `+c00470bf8` (sg kernel admitted).
 
-## Interleaved ABBA x3 (medians of 6 runs/arm, GB/s, `=0` vs `=1`)
+## Interleaved ABBA x3 (medians of 6 runs/arm, GB/s)
+
+Per AGENTS.md the A/B sides are two independent builds with different
+source stamps and clean CMake caches: **arm A** = wheel built at merge
+base `55e336bee` (`+55e336bee` stamp, previous scalar kernel),
+**arm B** = wheel built at PR head `c00470bf8` (`+c00470bf8` stamp,
+`FastRmsNormF16Sg` admitted). Each arm is a fresh process with
+`PYTHONPATH`/`LD_LIBRARY_PATH` pointed at its own build output; the two
+version stamps were asserted to differ and to match their intended
+commits before any number was recorded.
+
+Runs 1–2 (earlier same-build env-flip ABBA, kept for the record — they
+informed the `<= 384` gate cap):
 
 Run 1 (v1 admission gate `row_length <= 512`; the evidence that set
 the final `<= 384` cap):
@@ -114,8 +143,9 @@ cliff at very large grids (200 GB/s at 512-wide vs 17 at 384/320-wide
 x 524288 rows) that affects both kernels identically and is outside
 this change's scope.
 
-Run 2 (final gate `row_length <= 384`, commit `67e9b47ac`; this run's
-provenance/trace/bits blocks above). Some mid-run arms show both-side
+Run 2 (final gate `row_length <= 384`, same-build env-flip on the
+pre-rebase commit `67e9b47ac`; superseded for the A/B comparison by
+run 3 below, kept for the record). Some mid-run arms show both-side
 drift (a transient CPU load burst passed the guard's settle check);
 medians over 6 runs/arm:
 
@@ -139,18 +169,45 @@ run-to-run noise and confirm the exclusion is live. Admitted shapes
 repeat the run-1 wins (+4..+14% in run 1's quieter window, +2..+12%
 here); 192-wide is a wash in both runs.
 
+Run 3 — **final two-build ABBA** (base `+55e336bee` vs head
+`+c00470bf8`, clean CMake caches; this run's provenance/trace/bits
+blocks above):
+
+| shape | base GB/s | head GB/s | delta | note |
+|---|---:|---:|---:|---|
+| 524288x64 | 34.50 | 39.65 | **+14.9%** | admitted |
+| 65536x384 | 95.05 | 107.55 | **+13.2%** | admitted |
+| 524288x128 | 66.40 | 71.30 | **+7.4%** | admitted |
+| 131072x320 | 105.90 | 109.80 | **+3.7%** | admitted |
+| 2048x128 | 5.40 | 5.45 | +0.9% | admitted (wash) |
+| 524288x192 | 95.80 | 95.75 | -0.1% | admitted (wash) |
+| 65536x512 | 120.55 | 119.65 | -0.7% | gate-excluded both arms |
+| 8192x512 | 57.65 | 57.00 | -1.1% | gate-excluded both arms |
+| 524288x512 | 200.60 | 200.60 | +0.0% | gate-excluded both arms |
+| 524288x384 | 17.50 | 17.55 | +0.3% | gate-excluded both arms |
+| 524288x320 | 16.40 | 16.20 | -1.2% | gate-excluded both arms |
+
+The two-build comparison reproduces the env-flip results with
+independent binaries: +14.9%, +13.2%, +7.4%, +3.7% on the admitted
+shapes, and every gate-excluded shape within ~1% between the two
+builds (run-to-run noise — the base build can only run the scalar
+kernel, so identical medians there also confirm the gate keeps 512+
+and huge-grid rows on it).
+
 ## Exact command
 
-Ran as one idle-guard GPU ticket (`w99 class=perf timed quiet-host`,
-jw16 queue — `quiet-host` holds admission until the host is idle, so
-the job starts inside a settled window); each arm is a fresh process
-under the ticket's lock:
+Ran as one idle-guard GPU ticket (`class=perf timed quiet-host` on the
+M1 Max lab host — `quiet-host` holds admission until the host is idle,
+so the job starts inside a settled window); each arm is a fresh
+process under the ticket's lock:
 
 ```bash
+# Each arm in its own worktree with its own clean-cache build:
+#   arm A: ~/scratch/w99-f16sg-base  (+55e336bee, scalar only)
+#   arm B: ~/scratch/w99-f16sg       (+c00470bf8, sg admitted)
 export PYTHONPATH=$PWD/.work/mlx/build/lib.linux-aarch64-cpython-314
 export LD_LIBRARY_PATH=$PWD/.work/mlx/build/temp.linux-aarch64-cpython-314/mlx.core
-# arm: MLX_OMARCHY_NORM_F16_SG={0,1}
-MLX_OMARCHY_NORM_F16_SG=1 python3 rms_f16_final.py
+python3 rms_f16_final.py
 ```
 
 `rms_f16_final.py`: for each (rows, cols) pair, `x =
@@ -163,20 +220,20 @@ negligible).
 ## Timing and thermal procedure
 
 - Interleaved ABBA, 3 rounds; each arm is a fresh process (device
-  open + warmup + measure + close), alternating `=0`/`=1` to cancel
-  drift and any other-lane GPU load; the guard ticket serializes the
-  whole sweep behind `/tmp/m1-gpu.lock`.
+  open + warmup + measure + close), alternating base/head builds to
+  cancel drift and any other-lane GPU load; the guard ticket
+  serializes the whole sweep behind `/tmp/m1-gpu.lock`.
 - The M1 Max unit ran no other GPU work during the measured arms.
-  The guard job's start/end scans found one foreign device handle
-  (`llama-server`) that consumed zero GPU cycles across the run:
+  The guard job's start/end scans found zero foreign GPU handles and
+  zero GPU-cycles consumers across the run (counts and verdicts only,
+  per the receipt rules — no raw `ps` output):
 
   ```
-  SETTLE runnable=0.3900 SETTLED
+  SETTLE runnable=0.2200 SETTLED
   GPU-TIMEOUTS before=0 boot=f01f6a61-316a-4487-8252-fddb2719752e
-  FOREIGN-GPU-START 2026-12-06T06:48:28Z count=1
-  FOREIGN-GPU pid=1104254 ns=0 cyc=0 dev=other comm=llama-server
-  GPU-TIMEOUTS after=0 delta=0
+  FOREIGN-GPU-START 2026-12-06T07:27:23Z count=0
   FOREIGN-GPU-USED count=0
+  GPU-TIMEOUTS after=0 delta=0
   ```
 - ~0.4 s per measured shape; no sustained thermal load.
 
