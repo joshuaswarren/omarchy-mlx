@@ -1404,6 +1404,28 @@ TEST_CASE(
   unsetenv("MLX_OMARCHY_TEST_OOM_REMAINING");
 }
 
+TEST_CASE("the OOM fallback re-routes to host-visible sysmem and allocates") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  auto& alloc = omarchy::allocator();
+  alloc.clear_cache();
+  // Simulated OOM on the DEVICE_LOCAL routed request: the allocator must
+  // re-select a non-device-local host-visible type (heap[1] sysmem on UMA),
+  // clear buf->device_local, and actually re-invoke AllocateMemory.
+  setenv("MLX_OMARCHY_TEST_OOM_REMAINING", "1", 1);
+  auto* fallback =
+      static_cast<omarchy::VulkanBuffer*>(alloc.malloc(2u << 20).ptr());
+  REQUIRE(fallback != nullptr);
+  CHECK(fallback->memory != VK_NULL_HANDLE);
+  CHECK(fallback->device_local == false);
+  CHECK(alloc.get_active_memory() >= (2u << 20));
+  alloc.free(allocator::Buffer{fallback});
+  alloc.clear_cache();
+  unsetenv("MLX_OMARCHY_TEST_OOM_REMAINING");
+}
+
 TEST_CASE(
     "malloc retries again after a settle when the first OOM retry also fails") {
   if (!gpu::is_available()) {
