@@ -4651,6 +4651,19 @@ double* eval_phase_slots() {
   return slots;
 }
 
+// Seq-batch shared-x row count: a [B, 1, K] x collapses to B
+// row-contiguous rows (memory-identical to a (B, K) token x); any other
+// shape reports its second-to-last extent as before. The seq-batch
+// branch requires exact divisibility so a non-packed leading extent
+// never masquerades as rows.
+static int64_t gemv_x_rows(const array& x) {
+  if (x.ndim() >= 3 && x.shape(-2) == 1 && x.shape(-1) > 0 &&
+      x.size() % static_cast<size_t>(x.shape(-1)) == 0) {
+    return static_cast<int64_t>(x.size() / x.shape(-1));
+  }
+  return x.ndim() >= 2 ? x.shape(-2) : 1;
+}
+
 EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     : previous_(eager_state), t0_(std::chrono::steady_clock::now()) {
   eager_state = nullptr;
@@ -5937,14 +5950,25 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       continue;
     }
     const array& x = node.inputs()[0];
-    if (x.ndim() < 2 || x.shape(-2) < 1 ||
-        x.shape(-2) > 8 ||
+    // A [B, 1, K] seq-batch x carries its row count in the collapsed
+    // leading extent; it is memory-identical to a (B, K) token x and
+    // folds onto the Batch8R2S8 multi column (rows 5..8 only - a 2..4
+    // group keeps the per-node path, matching the measured geometry).
+    const int64_t x_rows_cand = gemv_x_rows(x);
+    const bool seq_batch_cand =
+        x.ndim() >= 3 && x.shape(-2) == 1 && x_rows_cand > 1;
+    if (x.ndim() < 2 || x_rows_cand < 1 || x_rows_cand > 8 ||
+        (seq_batch_cand && x_rows_cand < 5) ||
         x.size() !=
-            static_cast<size_t>(x.shape(-2)) *
-                static_cast<size_t>(x.shape(-1))) {
+            static_cast<size_t>(x_rows_cand) *
+                static_cast<size_t>(x.shape(-1)) ||
+        (seq_batch_cand && !x.flags().row_contiguous)) {
       continue;
     }
-    if (x.shape(-2) > 1 && !gemv_token_multi_enabled(*stream_device(node))) {
+    if (x_rows_cand > 1 &&
+        !(seq_batch_cand
+              ? gemv_seq_batch_enabled(*stream_device(node))
+              : gemv_token_multi_enabled(*stream_device(node)))) {
       continue;
     }
     // The multi-token Add epilogue fold has one deterministic divergence
@@ -5972,7 +5996,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     // multi-row x never adopts an outgate plan (a dispatch-time refusal
     // after adoption is fatal by contract).
     const int x_rows =
-        raw_nodes.empty() ? 1 : raw_nodes.front()->inputs()[0].shape(-2);
+        raw_nodes.empty()
+        ? 1
+        : static_cast<int>(gemv_x_rows(raw_nodes.front()->inputs()[0]));
     if (x_rows > 1) {
       x_has_plan = false;
     }
@@ -6046,8 +6072,12 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     // until root-caused the token route plans WITHOUT epilogues and the
     // residual/bias adds ride their separate eager dispatches. The fold
     // stays reachable for bisection via MLX_OMARCHY_QMM_VEC_TOKEN_FOLD=1.
+    const bool seq_batch_group =
+        x_rows > 1 && raw_nodes.front()->inputs()[0].shape(-2) == 1;
     const char* token_fold_env =
-        x_rows > 1 ? omarchy::env_str("MLX_OMARCHY_QMM_VEC_TOKEN_FOLD") : nullptr;
+        (x_rows > 1 && !seq_batch_group)
+        ? omarchy::env_str("MLX_OMARCHY_QMM_VEC_TOKEN_FOLD")
+        : nullptr;
     const bool fold_ok =
         x_rows == 1 ||
         (token_fold_env != nullptr && std::strcmp(token_fold_env, "0") != 0);
@@ -10735,6 +10765,12 @@ bool gemv_token_multi_enabled(const Device& device) {
   const char* env = omarchy::env_str("MLX_OMARCHY_QMM_VEC_TOKEN_MULTI");
   return fused_gemv_enabled(device) && env != nullptr && env[0] != '\0' &&
       std::strcmp(env, "0") != 0;
+}
+
+bool gemv_seq_batch_enabled(const Device& device) {
+  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_VEC_BATCH_GROUP");
+  return fused_gemv_enabled(device) &&
+      (env == nullptr || env[0] == '\0' || std::strcmp(env, "0") != 0);
 }
 
 bool fused_trio_enabled(const Device& device) {

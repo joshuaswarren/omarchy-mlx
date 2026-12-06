@@ -564,6 +564,12 @@ bool fused_gemv_swiglu_enabled(const Device& device);
 // data-dependent divergence bisect).
 bool gemv_token_multi_enabled(const Device& device);
 
+// MLX_OMARCHY_QMM_VEC_BATCH_GROUP=0 opts the grouped GEMV planner out
+// of the seq-batch shared-x route ([B, 1, K] x collapsing to rows
+// 5..8 on the Batch8R2S8 multi column; bit-identical to the per-node
+// Batch8 dispatches). Unset it is on whenever fused GEMV is.
+bool gemv_seq_batch_enabled(const Device& device);
+
 // Trio: MLX_OMARCHY_FUSED_TRIO=0 keeps f16 RMSNorm rows, the fused
 // SwiGLU chain dispatch, and RoPE pairs on their standalone kernels and
 // paths (the MLX_OMARCHY_FUSED_CHAIN gate also covers it). The RMSNorm

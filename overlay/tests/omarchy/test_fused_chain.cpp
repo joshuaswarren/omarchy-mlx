@@ -2045,6 +2045,134 @@ TEST_CASE("token-multi q4 gemv kill switch restores the single-row fence") {
   unsetenv("MLX_OMARCHY_FUSED_GEMV");
 }
 
+TEST_CASE("seq-batch q4 gemv group collapses shared-x siblings bit-exactly") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // A [B, 1, K] seq-batch x collapses to B row-contiguous rows identical
+  // to a token x; rows 5..8 fold onto the Batch8R2S8 multi column and
+  // must stay bit-identical to the per-node Batch8 dispatches.
+  int formed_cells = 0;
+  for (auto [k, n_qkv] :
+       {std::pair<int, int>{896, 512},
+        {448, 130},
+        // k % 512 == 0 also gates the single-row multi
+        // variants; a seq-batch group must not take them.
+        {2560, 512}}) {
+    for (int batch : {5, 6, 8}) {
+      auto model = make_token_model(n_qkv, k, bfloat16, stream);
+      array x = astype(
+          random::normal(Shape{batch, 1, k}, float32, std::nullopt, stream),
+          bfloat16,
+          stream);
+      array residual = astype(
+          random::normal(
+              Shape{batch, 1, n_qkv}, float32, std::nullopt, stream),
+          bfloat16,
+          stream);
+      eval({x, residual});
+      sync_stream(stream);
+      auto forward = [&](const array& xin, const array& rin) {
+        array q_raw = project(xin, model.q, stream);
+        array v_raw = project(xin, model.v, stream);
+        array qkv_bias = add(q_raw, model.q.bias, stream);
+        array attn_residual = add(rin, v_raw, stream);
+        return std::vector<array>{qkv_bias, attn_residual};
+      };
+
+      setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+      setenv("MLX_OMARCHY_QMM_VEC_BATCH_GROUP", "0", 1);
+      auto baseline = forward(x, residual);
+      eval(baseline);
+      sync_stream(stream);
+
+      omarchy::clear_fold_plan_cache();
+      unsetenv("MLX_OMARCHY_QMM_VEC_BATCH_GROUP");
+      uint64_t before = counters().vk_compute_dispatches.load();
+      auto candidate = forward(x, residual);
+      eval(candidate);
+      sync_stream(stream);
+      uint64_t dispatches =
+          counters().vk_compute_dispatches.load() - before;
+      // A formed group is one BATCH_MULTI dispatch plus the two eager
+      // Adds; anything above that means the members replayed per-node
+      // (or the composed route on a cooperative-matrix part), which
+      // proves nothing here.
+      constexpr uint64_t kFormedGroupDispatches = 3u;
+      if (dispatches > kFormedGroupDispatches) {
+        MESSAGE("SKIPPING cell: seq-batch group did not form (batch=", batch,
+                " dispatches=", dispatches, ")");
+        continue;
+      }
+      ++formed_cells;
+      INFO("k ", k, " n_qkv ", n_qkv, " batch ", batch);
+      expect_bit_exact(baseline[0], candidate[0], stream);
+      expect_bit_exact(baseline[1], candidate[1], stream);
+    }
+  }
+  {
+    const auto& caps =
+        omarchy::get_command_encoder(stream).device().capabilities();
+    if (caps.subgroup_size == 32u &&
+        (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+            0u) {
+      CHECK_GT(formed_cells, 0);
+    } else {
+      MESSAGE("seq-batch group formed in ", formed_cells, " cells");
+    }
+  }
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+}
+
+TEST_CASE("seq-batch q4 gemv kill switch restores the per-node route") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int k = 896;
+  auto model = make_token_model(256, k, bfloat16, stream);
+  array x = astype(
+      random::normal(Shape{8, 1, k}, float32, std::nullopt, stream),
+      bfloat16,
+      stream);
+  eval({x});
+  sync_stream(stream);
+  auto forward = [&] {
+    return std::vector<array>{
+        add(project(x, model.q, stream), model.q.bias, stream),
+        add(project(x, model.v, stream), model.v.bias, stream)};
+  };
+
+  setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+  setenv("MLX_OMARCHY_QMM_VEC_BATCH_GROUP", "0", 1);
+  auto off = forward();
+  eval(off);
+  sync_stream(stream);
+
+  omarchy::clear_fold_plan_cache();
+  unsetenv("MLX_OMARCHY_QMM_VEC_BATCH_GROUP");
+  auto on = forward();
+  eval(on);
+  sync_stream(stream);
+
+  omarchy::clear_fold_plan_cache();
+  setenv("MLX_OMARCHY_QMM_VEC_BATCH_GROUP", "0", 1);
+  auto off_again = forward();
+  eval(off_again);
+  sync_stream(stream);
+
+  expect_bit_exact(off[0], on[0], stream);
+  expect_bit_exact(off[1], on[1], stream);
+  expect_bit_exact(off[0], off_again[0], stream);
+  unsetenv("MLX_OMARCHY_QMM_VEC_BATCH_GROUP");
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+}
+
 TEST_CASE("fused gemv default: the part rule") {
   CHECK(omarchy::fused_gemv_off_default_part("Apple M4 (G16G B1)"));
   CHECK(omarchy::fused_gemv_off_default_part("Apple M2 Max (G14C B1)"));

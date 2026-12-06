@@ -14968,6 +14968,27 @@ bool dispatch_quantized_gemv_group(
       (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
        caps.subgroup_size_32_admitted_max_wg >= 256u) &&
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  // Seq-batch shared-x decode: a [B, 1, K] x (B in 5..8) collapses to B
+  // row-contiguous rows identical to a token x; the group dispatches
+  // the Batch8R2S8 multi column (bf16 subgroup, plain members only) and
+  // stays bit-identical to the per-node Batch8 dispatches. Default on
+  // with the killswitch MLX_OMARCHY_QMM_VEC_BATCH_GROUP=0; any refusal
+  // here replays the members per-node.
+  const bool seq_batch_enabled = []() {
+    const char* e = omarchy::env_str("MLX_OMARCHY_QMM_VEC_BATCH_GROUP");
+    return e == nullptr || e[0] == '\0' || std::strcmp(e, "0") != 0;
+  }();
+  const size_t seq_rows =
+      (x.ndim() >= 3 && x.shape(-2) == 1 && x.shape(-1) > 0 &&
+       x.size() % static_cast<size_t>(x.shape(-1)) == 0)
+      ? x.size() / x.shape(-1)
+      : 0;
+  bool seq_batch = !token_route && seq_batch_enabled &&
+      seq_rows >= 5u && seq_rows <= 8u && dtype == bfloat16 &&
+      subgroup_ready;
+  if (seq_batch) {
+    rows = static_cast<uint32_t>(seq_rows);
+  }
   if (outgate != nullptr) {
     // The prologue deletes the Multiply that produced x (it was never
     // evaluated), so x's usual readiness checks do not apply: its
@@ -14998,6 +15019,11 @@ bool dispatch_quantized_gemv_group(
     return false;
   }
   if (token_route && outgate != nullptr) {
+    return false;
+  }
+  if (seq_batch &&
+      (outgate != nullptr || res_norm != nullptr || rope_epi != nullptr ||
+       swiglu_out != nullptr)) {
     return false;
   }
   // Dual-write strided outputs (FUSE-4): any member with a view opts the
@@ -15058,6 +15084,9 @@ bool dispatch_quantized_gemv_group(
     if (window_members > 1) {
       return false;
     }
+  }
+  if (seq_batch && (any_dual_out || any_window)) {
+    return false;
   }
   bool res_norm_active = false;
   bool res_norm_fn_tree = false;
@@ -15486,8 +15515,8 @@ bool dispatch_quantized_gemv_group(
   bool multi_r2s15_trim4_active = false;
   bool multi_r2s8_trim3_active = false;
   if (!res_norm_active && !dedicated_swiglu_active && !swiglu_out &&
-      !token_route && outgate == nullptr && dtype == bfloat16 &&
-      subgroup_ready &&
+      !token_route && !seq_batch && outgate == nullptr &&
+      dtype == bfloat16 && subgroup_ready &&
       geom.multi == ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2 &&
       k % 512 == 0) {
     bool all_n8 = true;
@@ -15577,10 +15606,12 @@ bool dispatch_quantized_gemv_group(
                                    : resnorm_cols))
       : dedicated_swiglu_active
       ? swiglu_cols
-      : ((!token_route && outgate == nullptr && dtype == bfloat16 &&
-          subgroup_ready)
+      : ((!token_route && !seq_batch && outgate == nullptr &&
+          dtype == bfloat16 && subgroup_ready)
              ? (multi_r2s31_trim3_active ? 62u : multi_r4s8_trim3_active ? 32u : multi_r2s32_trim3_active ? 64u : multi_r2s15_trim4_active ? 30u : multi_r2s16_active ? 32u : (geom.multi_columns != 0u ? geom.multi_columns : geom.columns))
-             : 8u);
+             : (seq_batch
+                    ? 16u
+                    : 8u));
   for (size_t i = 0; i < members.size(); ++i) {
     const array& node = members[i].node;
     if (node.inputs().size() != 4 || node.inputs()[0].id() != x.id() ||
@@ -15611,6 +15642,9 @@ bool dispatch_quantized_gemv_group(
       return false;
     }
     if (members[i].epilogue.has_value() != members[i].addend.has_value()) {
+      return false;
+    }
+    if (seq_batch && members[i].epilogue) {
       return false;
     }
     if (members[i].out_view) {
@@ -15688,7 +15722,7 @@ bool dispatch_quantized_gemv_group(
   // matrix_m carries the live pass token count; the single-row route
   // keeps 1 (the kv-window block below may still override it).
   const uint32_t pass_rows = token_route ? std::min(rows, 8u) : rows;
-  params.matrix_m = token_route ? pass_rows : 1u;
+  params.matrix_m = seq_batch ? rows : (token_route ? pass_rows : 1u);
   // Multi-token Add epilogues read the addend with a per-token row
   // stride: n for a full (rows, n) residual, 0 for a broadcast bias.
   if (token_route) {
@@ -16506,6 +16540,8 @@ bool dispatch_quantized_gemv_group(
             : (subgroup_ready
                   ? ComputeKernel::QmmVecQ4MultiToken4SubgroupBF16
                   : ComputeKernel::QmmVecQ4MultiToken4BF16))
+      : seq_batch
+      ? ComputeKernel::QmmVecQ4Batch8R2S8MultiBF16
       : subgroup_ready
       ? select_float_kernel(
             dtype,

@@ -2366,6 +2366,11 @@ enum class ComputeKernel : uint16_t {
   // FastRmsNormF16Sg pass, one dispatch replacing the composed pair.
   // Bit-identical to the pair it replaces. Appended before Count.
   FastAddRmsNormF16Sg,
+  // Seq-batch [B, 1, K] shared-x multi column: the multi member
+  // partition over the Batch8R2S8 scalarized batch inner loop
+  // (qmm_vec.comp QMM_VEC_BATCH_MULTI). Appended before Count so
+  // earlier ComputeKernel ids stay stable.
+  QmmVecQ4Batch8R2S8MultiBF16,
   Count,
 };
 

@@ -203,8 +203,9 @@ uint16_t bf16_store(float value) {
 #if defined(QMM_VEC_BATCH) && \
     (ROWS_PER_SLOT != 2 || \
      !(defined(USE_BF16) || defined(QMM_BATCH_F32)) || \
-     !defined(QMM_VEC_Q4_WORD) || defined(QMM_VEC_MULTI))
-#error "QMM_VEC_BATCH builds on the bf16 packed-x or f32 scalar-x single-weight column"
+     !defined(QMM_VEC_Q4_WORD) || \
+     (defined(QMM_VEC_MULTI) && !defined(QMM_VEC_BATCH_MULTI)))
+#error "QMM_VEC_BATCH builds on the bf16 packed-x or f32 scalar-x single-weight column (or the QMM_VEC_BATCH_MULTI seq-batch multi column)"
 #endif
 #if defined(QMM_VEC_ROWS) && \
     (ROWS_PER_SLOT != 2 || !defined(USE_BF16) || !defined(QMM_VEC_Q4_WORD) || \
@@ -280,6 +281,228 @@ layout(set = 0, binding = 0, std430) readonly buffer InputX {
   STORAGE_TYPE values[];
 } input_x;
 #endif
+#if defined(QMM_VEC_BATCH)
+// Scalarized batch-shared GEMV (MLX_OMARCHY_QMV_BATCH / MLX_OMARCHY_QMV_SMALL_T):
+// params.shape[0] = B <= QMM_VEC_BATCH x rows against ONE 2D weight.
+// All accumulators, nibble vectors, and per-row temporaries are explicit SSA
+// scalars (zero Function-scoped arrays / thread-local scratch spills). Splitting
+// QMM_BATCH_2W_ONLY (K % 512 == 0 && N % 8 == 0) from QMM_BATCH_1W_ONLY avoids
+// dead-branch nb register inflation on non-512 K shapes (e.g. K = 2304). Per
+// row the chain is Q4_ROWS bit for bit: same quad order into dot, same
+// input_sum, same block epilogue fma, and same subgroupAdd reduction.
+#define Q4_NIB4(p) \
+  vec4(Q4_NIB((p), 0u), Q4_NIB((p), 4u), Q4_NIB((p), 8u), Q4_NIB((p), 12u))
+
+#define Q4_B2_QUAD_NIB4(N0, N1, A, B) { \
+  Q4_QUAD_LOAD(A, B) \
+  dot0 += fma(x3, (N0).w, fma(x2, (N0).z, fma(x1, (N0).y, x0 * (N0).x))); \
+  dot1 += fma(x3, (N1).w, fma(x2, (N1).z, fma(x1, (N1).y, x0 * (N1).x))); \
+}
+// Element row gap between x batch rows: params.in_strides[0] carries the
+// strided-view gap when the host accepted a non-contiguous [B, 1, K] x
+// (verify-time slices), and 0 falls back to the packed row width.
+#define X_ROW_STRIDE \
+    (params.in_strides[0] == 0u ? params.matrix_k : params.in_strides[0])
+#if defined(USE_FP16) || defined(USE_BF16)
+#define Q4_B2_ROW_2W(BT, A0, A1) { \
+  uint x_row = params.lhs_offset + (BT) * X_ROW_STRIDE; \
+  precise float dot0 = 0.0; \
+  precise float dot1 = 0.0; \
+  precise float input_sum = 0.0; \
+  uvec4 xa = OUTGATE_XWORDS(x_row + w * 8u); \
+  uvec4 xb = OUTGATE_XWORDS(x_row + w * 8u + 8u); \
+  Q4_B2_QUAD_NIB4(na0_lo, na1_lo, xa.x, xa.y) \
+  Q4_B2_QUAD_NIB4(na0_hi, na1_hi, xa.z, xa.w) \
+  Q4_B2_QUAD_NIB4(nb0_lo, nb1_lo, xb.x, xb.y) \
+  Q4_B2_QUAD_NIB4(nb0_hi, nb1_hi, xb.z, xb.w) \
+  precise float bias_term0 = input_sum * bias0; \
+  precise float bias_term1 = input_sum * bias1; \
+  (A0) += fma(scale0, dot0, bias_term0); \
+  (A1) += fma(scale1, dot1, bias_term1); \
+}
+#define Q4_B2_ROW_1W(BT, A0, A1) { \
+  uint x_row = params.lhs_offset + (BT) * X_ROW_STRIDE; \
+  precise float dot0 = 0.0; \
+  precise float dot1 = 0.0; \
+  precise float input_sum = 0.0; \
+  uvec4 xa = OUTGATE_XWORDS(x_row + w * 8u); \
+  Q4_B2_QUAD_NIB4(na0_lo, na1_lo, xa.x, xa.y) \
+  Q4_B2_QUAD_NIB4(na0_hi, na1_hi, xa.z, xa.w) \
+  precise float bias_term0 = input_sum * bias0; \
+  precise float bias_term1 = input_sum * bias1; \
+  (A0) += fma(scale0, dot0, bias_term0); \
+  (A1) += fma(scale1, dot1, bias_term1); \
+}
+#else
+// f32 x has no packed view: input_x.values is a float array and
+// Q4_QUAD_LOAD(base, unused) reads four scalars at an element base, so the
+// quad calls carry the element bases the packed build's xa.x..xw cover. Same
+// values, same order - each row stays bit-identical to the f32 single-row
+// chain.
+#define Q4_B2_ROW_2W(BT, A0, A1) { \
+  uint x_row = params.lhs_offset + (BT) * X_ROW_STRIDE; \
+  precise float dot0 = 0.0; \
+  precise float dot1 = 0.0; \
+  precise float input_sum = 0.0; \
+  uint xb_ = x_row + w * 8u; \
+  Q4_B2_QUAD_NIB4(na0_lo, na1_lo, xb_, 0u) \
+  Q4_B2_QUAD_NIB4(na0_hi, na1_hi, xb_ + 4u, 0u) \
+  Q4_B2_QUAD_NIB4(nb0_lo, nb1_lo, xb_ + 8u, 0u) \
+  Q4_B2_QUAD_NIB4(nb0_hi, nb1_hi, xb_ + 12u, 0u) \
+  precise float bias_term0 = input_sum * bias0; \
+  precise float bias_term1 = input_sum * bias1; \
+  (A0) += fma(scale0, dot0, bias_term0); \
+  (A1) += fma(scale1, dot1, bias_term1); \
+}
+#define Q4_B2_ROW_1W(BT, A0, A1) { \
+  uint x_row = params.lhs_offset + (BT) * X_ROW_STRIDE; \
+  precise float dot0 = 0.0; \
+  precise float dot1 = 0.0; \
+  precise float input_sum = 0.0; \
+  uint xb_ = x_row + w * 8u; \
+  Q4_B2_QUAD_NIB4(na0_lo, na1_lo, xb_, 0u) \
+  Q4_B2_QUAD_NIB4(na0_hi, na1_hi, xb_ + 4u, 0u) \
+  precise float bias_term0 = input_sum * bias0; \
+  precise float bias_term1 = input_sum * bias1; \
+  (A0) += fma(scale0, dot0, bias_term0); \
+  (A1) += fma(scale1, dot1, bias_term1); \
+}
+#endif
+#ifdef QMM_BATCH_XSTAGE
+#if !defined(USE_BF16)
+#error "QMM_BATCH_XSTAGE stages packed-bf16 x quads; bf16 builds only"
+#endif
+// Shared-staged x window (MLX_OMARCHY_QMV_B8_XSTAGE): every slot in the
+// 256-lane workgroup walks the same 64-weight-word window of the same
+// QMM_VEC_BATCH x rows, so the plain loop reads each x quad
+// SLOTS_PER_GROUP times. The staged form cooperatively copies the window
+// into shared memory once per iteration (two uvec4 per lane), then each
+// slot reads its lane's quads from there. The quads entering each row's
+// fma chain and input_sum are the same values in the same order, so the
+// result stays bit-identical to the unstaged kernel. 2W_ONLY only: the
+// per-iteration window is LANES * 2 words = LANES uvec4 per row.
+// Double-buffered: prefetch the next window while computing the current
+// one, so each iteration needs a single barrier and the global x loads
+// overlap the fma chain. 2 * QMM_VEC_BATCH * 64 * 16B = 16KB shared.
+shared uvec4 s_xstage[2][QMM_VEC_BATCH][64];
+#define Q4_B2_ROW_2W_XS(BT, A0, A1) { \
+  precise float dot0 = 0.0; \
+  precise float dot1 = 0.0; \
+  precise float input_sum = 0.0; \
+  uvec4 xa = s_xstage[xs_buf][BT][lane_in_slot * 2u]; \
+  uvec4 xb = s_xstage[xs_buf][BT][lane_in_slot * 2u + 1u]; \
+  Q4_B2_QUAD_NIB4(na0_lo, na1_lo, xa.x, xa.y) \
+  Q4_B2_QUAD_NIB4(na0_hi, na1_hi, xa.z, xa.w) \
+  Q4_B2_QUAD_NIB4(nb0_lo, nb1_lo, xb.x, xb.y) \
+  Q4_B2_QUAD_NIB4(nb0_hi, nb1_hi, xb.z, xb.w) \
+  precise float bias_term0 = input_sum * bias0; \
+  precise float bias_term1 = input_sum * bias1; \
+  (A0) += fma(scale0, dot0, bias_term0); \
+  (A1) += fma(scale1, dot1, bias_term1); \
+}
+#define Q4_B2_STAGE_X(w0, xb) { \
+  for (uint sx_e = 0u; sx_e < 2u; ++sx_e) { \
+    uint sx_idx = lane * 2u + sx_e; \
+    uint sx_t = sx_idx / 64u; \
+    uint sx_j = sx_idx - sx_t * 64u; \
+    uint sx_w = (w0) + sx_j; \
+    if (sx_t < uint(QMM_VEC_BATCH) && sx_w < words_per_row) { \
+      s_xstage[xb][sx_t][sx_j] = OUTGATE_XWORDS( \
+          params.lhs_offset + sx_t * X_ROW_STRIDE + sx_w * 8u); \
+    } \
+  } \
+}
+#endif
+#ifdef QMM_BATCH_F16XS
+#if !defined(USE_BF16)
+#error "QMM_BATCH_F16XS converts packed-bf16 x quads to f16 in shared; bf16 builds only"
+#endif
+// f16x2 staged-convert variant (MLX_OMARCHY_QMV_B8_F16XS, opt-in via =1 where
+// caps.shader_float16, =0 kills): same double-buffered shared staging as
+// QMM_BATCH_XSTAGE, but the stage converts each bf16 pair to f16x2 in flight
+// (amortized over all SLOTS_PER_GROUP slots) and each row's quad runs f16x2
+// fma chains - 2 MACs per scalar instr on AGX - with the nibble operands
+// packed once per iteration, shared by all QMM_VEC_BATCH rows. Per-iteration
+// row work drops ~600 -> ~340 scalar ops; ~16% off Batch8R2S8BF16 at K=2560
+// N=9728 (168us vs 202us chained-eval). NOT bit-identical to the serial
+// chain: f16 rounds x products and the input_sum halves; the f32 widen per
+// row-window and the f32 scale/bias epilogue keep the drift inside bf16-out
+// rounding for typical decode magnitudes (accuracy pinned vs the serial
+// per-row chain in omarchy_qmv_batch_tests).
+shared uvec4 s_xstage[2][QMM_VEC_BATCH][64];
+#define Q4_B2_NPACK(NV, V) \
+  f16vec2 NV ## 01 = f16vec2(float16_t((V).x), float16_t((V).y)); \
+  f16vec2 NV ## 23 = f16vec2(float16_t((V).z), float16_t((V).w));
+#define Q4_B2_QUAD_F16X(N0A, N0B, N1A, N1B, A, B) { \
+  f16vec2 x01 = unpackFloat2x16(A); \
+  f16vec2 x23 = unpackFloat2x16(B); \
+  input_sum += (float(x01.x) + float(x01.y)) + (float(x23.x) + float(x23.y)); \
+  f16vec2 d0 = fma(x23, (N0B), x01 * (N0A)); \
+  f16vec2 d1 = fma(x23, (N1B), x01 * (N1A)); \
+  dot0 += float(d0.x) + float(d0.y); \
+  dot1 += float(d1.x) + float(d1.y); \
+}
+#define Q4_B2_ROW_2W_XS(BT, A0, A1) { \
+  precise float dot0 = 0.0; \
+  precise float dot1 = 0.0; \
+  precise float input_sum = 0.0; \
+  uvec4 xa = s_xstage[xs_buf][BT][lane_in_slot * 2u]; \
+  uvec4 xb = s_xstage[xs_buf][BT][lane_in_slot * 2u + 1u]; \
+  Q4_B2_QUAD_F16X(na0lo_01, na0lo_23, na1lo_01, na1lo_23, xa.x, xa.y) \
+  Q4_B2_QUAD_F16X(na0hi_01, na0hi_23, na1hi_01, na1hi_23, xa.z, xa.w) \
+  Q4_B2_QUAD_F16X(nb0lo_01, nb0lo_23, nb1lo_01, nb1lo_23, xb.x, xb.y) \
+  Q4_B2_QUAD_F16X(nb0hi_01, nb0hi_23, nb1hi_01, nb1hi_23, xb.z, xb.w) \
+  precise float bias_term0 = input_sum * bias0; \
+  precise float bias_term1 = input_sum * bias1; \
+  (A0) += fma(scale0, dot0, bias_term0); \
+  (A1) += fma(scale1, dot1, bias_term1); \
+}
+#define Q4_B2_STAGE_X(w0, xb) { \
+  for (uint sx_e = 0u; sx_e < 2u; ++sx_e) { \
+    uint sx_idx = lane * 2u + sx_e; \
+    uint sx_t = sx_idx / 64u; \
+    uint sx_j = sx_idx - sx_t * 64u; \
+    uint sx_w = (w0) + sx_j; \
+    if (sx_t < uint(QMM_VEC_BATCH) && sx_w < words_per_row) { \
+      uvec4 xs4 = OUTGATE_XWORDS( \
+          params.lhs_offset + sx_t * X_ROW_STRIDE + sx_w * 8u); \
+      uvec4 xh; \
+      xh.x = packHalf2x16(vec2( \
+          uintBitsToFloat((xs4.x & 0xFFFFu) << 16u), \
+          uintBitsToFloat(xs4.x & 0xFFFF0000u))); \
+      xh.y = packHalf2x16(vec2( \
+          uintBitsToFloat((xs4.y & 0xFFFFu) << 16u), \
+          uintBitsToFloat(xs4.y & 0xFFFF0000u))); \
+      xh.z = packHalf2x16(vec2( \
+          uintBitsToFloat((xs4.z & 0xFFFFu) << 16u), \
+          uintBitsToFloat(xs4.z & 0xFFFF0000u))); \
+      xh.w = packHalf2x16(vec2( \
+          uintBitsToFloat((xs4.w & 0xFFFFu) << 16u), \
+          uintBitsToFloat(xs4.w & 0xFFFF0000u))); \
+      s_xstage[xb][sx_t][sx_j] = xh; \
+    } \
+  } \
+}
+#endif
+#define Q4_B2_STORE(BT, A0, A1) { \
+  float t0_ = subgroupAdd(A0); \
+  float t1_ = subgroupAdd(A1); \
+  if (lane_in_slot == 0u && column < n) { \
+    output_data.values[params.output_offset + (BT) * params.matrix_n + column] = \
+        STORE_VALUE(t0_); \
+  } \
+  if (lane_in_slot == 0u && column + 1u < n) { \
+    output_data.values[params.output_offset + (BT) * params.matrix_n + column + 1u] = \
+        STORE_VALUE(t1_); \
+  } \
+}
+#ifdef QMM_BATCH_EXACT
+#define Q4_B2_IF(BT, BODY) { BODY }
+#else
+#define Q4_B2_IF(BT, BODY) if (batch > (BT)) { BODY }
+#endif
+#endif
+
 #ifdef QMM_VEC_MULTI
 #ifndef QMM_VEC_Q4_WORD
 #error "QMM_VEC_MULTI builds on QMM_VEC_Q4_WORD"
@@ -2431,6 +2654,172 @@ void main() {
   }
 #endif
 }
+#elif defined(QMM_VEC_BATCH_MULTI)
+// Seq-batch multi-weight column: the planner's [B, 1, K] shared-x group
+// routes here with rows = B <= QMM_VEC_BATCH. Same workgroup -> member
+// partition as the single-row multi main (COLUMNS_PER_GROUP member
+// columns per workgroup, weights laid out member after member); each
+// member's dot runs the QMM_VEC_BATCH scalarized batch inner loop
+// verbatim, so every x row's chain is Q4_ROWS bit for bit and the
+// grouped outputs stay bit-identical to the per-node Batch8R2S8
+// dispatches. Member weight/scale/bias/output buffers start at element
+// 0 (host contract); matrix_m carries B; shape[i] member i's N;
+// in_strides[0] the x row gap (0 = matrix_k). Plain members only: the
+// host refuses epilogue, window, dual-output, out-gate, res-norm and
+// swiglu attachments on this route.
+#define Q4_B2M_STORE(O, BT, A0, A1) { \
+  float t0_ = subgroupAdd(A0); \
+  float t1_ = subgroupAdd(A1); \
+  if (lane_in_slot == 0u && column < n) { \
+    O.values[(BT) * n + column] = STORE_VALUE(t0_); \
+  } \
+  if (lane_in_slot == 0u && column + 1u < n) { \
+    O.values[(BT) * n + column + 1u] = STORE_VALUE(t1_); \
+  } \
+}
+#define Q4_B2M_STORES(I) { \
+  Q4_B2_IF(0u, Q4_B2M_STORE(output##I, 0u, a0_0, a0_1)) \
+  Q4_B2_IF(1u, Q4_B2M_STORE(output##I, 1u, a1_0, a1_1)) \
+  Q4_B2_IF(2u, Q4_B2M_STORE(output##I, 2u, a2_0, a2_1)) \
+  Q4_B2_IF(3u, Q4_B2M_STORE(output##I, 3u, a3_0, a3_1)) \
+  Q4_B2_IF(4u, Q4_B2M_STORE(output##I, 4u, a4_0, a4_1)) \
+  Q4_B2_IF(5u, Q4_B2M_STORE(output##I, 5u, a5_0, a5_1)) \
+  Q4_B2_IF(6u, Q4_B2M_STORE(output##I, 6u, a6_0, a6_1)) \
+  Q4_B2_IF(7u, Q4_B2M_STORE(output##I, 7u, a7_0, a7_1)) \
+}
+#define Q4_B2M_DOT(W, S, B) { \
+  uint r0 = column; \
+  uint r1 = min(column + 1u, n - 1u); \
+  uint w_off0 = r0 * words_per_row; \
+  uint w_off1 = r1 * words_per_row; \
+  uint s_off0 = r0 * groups_per_row; \
+  uint s_off1 = r1 * groups_per_row; \
+  uint b_off0 = r0 * groups_per_row; \
+  uint b_off1 = r1 * groups_per_row; \
+  if (params.matrix_k % 64u == 0u && n % 8u == 0u) { \
+    for (uint w = lane_in_slot * 2u; w < words_per_row; w += LANES * 2u) { \
+      uint wa0, wb0, wa1, wb1; \
+      WLOAD_PAIR(W, w_off0 + w, wa0, wb0) \
+      WLOAD_PAIR(W, w_off1 + w, wa1, wb1) \
+      vec4 na0_lo = Q4_NIB4(wa0); \
+      vec4 na0_hi = Q4_NIB4(wa0 >> 16u); \
+      vec4 nb0_lo = Q4_NIB4(wb0); \
+      vec4 nb0_hi = Q4_NIB4(wb0 >> 16u); \
+      vec4 na1_lo = Q4_NIB4(wa1); \
+      vec4 na1_hi = Q4_NIB4(wa1 >> 16u); \
+      vec4 nb1_lo = Q4_NIB4(wb1); \
+      vec4 nb1_hi = Q4_NIB4(wb1 >> 16u); \
+      uint g = w / 8u; \
+      float scale0 = LOAD_VALUE(S.values[s_off0 + g]); \
+      float bias0 = LOAD_VALUE(B.values[b_off0 + g]); \
+      float scale1 = LOAD_VALUE(S.values[s_off1 + g]); \
+      float bias1 = LOAD_VALUE(B.values[b_off1 + g]); \
+      Q4_B2_IF(0u, Q4_B2_ROW_2W(0u, a0_0, a0_1)) \
+      Q4_B2_IF(1u, Q4_B2_ROW_2W(1u, a1_0, a1_1)) \
+      Q4_B2_IF(2u, Q4_B2_ROW_2W(2u, a2_0, a2_1)) \
+      Q4_B2_IF(3u, Q4_B2_ROW_2W(3u, a3_0, a3_1)) \
+      Q4_B2_IF(4u, Q4_B2_ROW_2W(4u, a4_0, a4_1)) \
+      Q4_B2_IF(5u, Q4_B2_ROW_2W(5u, a5_0, a5_1)) \
+      Q4_B2_IF(6u, Q4_B2_ROW_2W(6u, a6_0, a6_1)) \
+      Q4_B2_IF(7u, Q4_B2_ROW_2W(7u, a7_0, a7_1)) \
+    } \
+  } else { \
+    for (uint w = lane_in_slot; w < words_per_row; w += LANES) { \
+      uint wa0 = WLOAD(W, w_off0 + w); \
+      uint wa1 = WLOAD(W, w_off1 + w); \
+      vec4 na0_lo = Q4_NIB4(wa0); \
+      vec4 na0_hi = Q4_NIB4(wa0 >> 16u); \
+      vec4 na1_lo = Q4_NIB4(wa1); \
+      vec4 na1_hi = Q4_NIB4(wa1 >> 16u); \
+      uint g = w / 8u; \
+      float scale0 = LOAD_VALUE(S.values[s_off0 + g]); \
+      float bias0 = LOAD_VALUE(B.values[b_off0 + g]); \
+      float scale1 = LOAD_VALUE(S.values[s_off1 + g]); \
+      float bias1 = LOAD_VALUE(B.values[b_off1 + g]); \
+      Q4_B2_IF(0u, Q4_B2_ROW_1W(0u, a0_0, a0_1)) \
+      Q4_B2_IF(1u, Q4_B2_ROW_1W(1u, a1_0, a1_1)) \
+      Q4_B2_IF(2u, Q4_B2_ROW_1W(2u, a2_0, a2_1)) \
+      Q4_B2_IF(3u, Q4_B2_ROW_1W(3u, a3_0, a3_1)) \
+      Q4_B2_IF(4u, Q4_B2_ROW_1W(4u, a4_0, a4_1)) \
+      Q4_B2_IF(5u, Q4_B2_ROW_1W(5u, a5_0, a5_1)) \
+      Q4_B2_IF(6u, Q4_B2_ROW_1W(6u, a6_0, a6_1)) \
+      Q4_B2_IF(7u, Q4_B2_ROW_1W(7u, a7_0, a7_1)) \
+    } \
+  } \
+}
+void main() {
+  uint lane = gl_LocalInvocationID.x;
+  uint column_slot = lane / LANES;
+  uint lane_in_slot = lane % LANES;
+  uint n0 = params.shape[0];
+  uint n1 = params.shape[1];
+  uint n2 = params.shape[2];
+  uint n3 = params.shape[3];
+  uint groups0 = (n0 + COLUMNS_PER_GROUP - 1u) / COLUMNS_PER_GROUP;
+  uint groups1 = (n1 + COLUMNS_PER_GROUP - 1u) / COLUMNS_PER_GROUP;
+  uint groups2 = (n2 + COLUMNS_PER_GROUP - 1u) / COLUMNS_PER_GROUP;
+  uint which;
+  uint n;
+  uint workgroup = gl_WorkGroupID.x;
+  if (workgroup < groups0) {
+    which = 0u;
+    n = n0;
+  } else if (workgroup < groups0 + groups1) {
+    which = 1u;
+    workgroup -= groups0;
+    n = n1;
+  } else if (workgroup < groups0 + groups1 + groups2) {
+    which = 2u;
+    workgroup -= groups0 + groups1;
+    n = n2;
+  } else {
+    which = 3u;
+    workgroup -= groups0 + groups1 + groups2;
+    n = n3;
+  }
+  uint column =
+      workgroup * COLUMNS_PER_GROUP + column_slot * uint(ROWS_PER_SLOT);
+  bool column_active = column < n;
+  uint batch = min(params.matrix_m, uint(QMM_VEC_BATCH));
+  uint words_per_row = params.matrix_k / 8u;
+  uint groups_per_row = params.matrix_k / 64u;
+  precise float a0_0 = 0.0, a0_1 = 0.0;
+  precise float a1_0 = 0.0, a1_1 = 0.0;
+  precise float a2_0 = 0.0, a2_1 = 0.0;
+  precise float a3_0 = 0.0, a3_1 = 0.0;
+#if QMM_VEC_BATCH >= 5
+  precise float a4_0 = 0.0, a4_1 = 0.0;
+#endif
+#if QMM_VEC_BATCH >= 6
+  precise float a5_0 = 0.0, a5_1 = 0.0;
+#endif
+#if QMM_VEC_BATCH >= 7
+  precise float a6_0 = 0.0, a6_1 = 0.0;
+#endif
+#if QMM_VEC_BATCH >= 8
+  precise float a7_0 = 0.0, a7_1 = 0.0;
+#endif
+  if (column_active) {
+    if (which == 0u) {
+      Q4_B2M_DOT(input_w0, scales0, biases0)
+    } else if (which == 1u) {
+      Q4_B2M_DOT(input_w1, scales1, biases1)
+    } else if (which == 2u) {
+      Q4_B2M_DOT(input_w2, scales2, biases2)
+    } else {
+      Q4_B2M_DOT(input_w3, scales3, biases3)
+    }
+  }
+  if (which == 0u) {
+    Q4_B2M_STORES(0)
+  } else if (which == 1u) {
+    Q4_B2M_STORES(1)
+  } else if (which == 2u) {
+    Q4_B2M_STORES(2)
+  } else {
+    Q4_B2M_STORES(3)
+  }
+}
 #elif ROWS_PER_SLOT > 1
 // Multi-row main: same workgroup -> weight partition and fold contract as
 // the single-row main below (COLUMNS_PER_GROUP now spans every slot's
@@ -4300,225 +4689,6 @@ if (stage == 10u) {
 // lane nibble and scale column stay fixed for the whole reduction.
 // FP_MODE dispatches only a single x row against a 2D w (batch = 1).
 #if defined(QMM_VEC_BATCH)
-// Scalarized batch-shared GEMV (MLX_OMARCHY_QMV_BATCH / MLX_OMARCHY_QMV_SMALL_T):
-// params.shape[0] = B <= QMM_VEC_BATCH x rows against ONE 2D weight.
-// All accumulators, nibble vectors, and per-row temporaries are explicit SSA
-// scalars (zero Function-scoped arrays / thread-local scratch spills). Splitting
-// QMM_BATCH_2W_ONLY (K % 512 == 0 && N % 8 == 0) from QMM_BATCH_1W_ONLY avoids
-// dead-branch nb register inflation on non-512 K shapes (e.g. K = 2304). Per
-// row the chain is Q4_ROWS bit for bit: same quad order into dot, same
-// input_sum, same block epilogue fma, and same subgroupAdd reduction.
-#define Q4_NIB4(p) \
-  vec4(Q4_NIB((p), 0u), Q4_NIB((p), 4u), Q4_NIB((p), 8u), Q4_NIB((p), 12u))
-
-#define Q4_B2_QUAD_NIB4(N0, N1, A, B) { \
-  Q4_QUAD_LOAD(A, B) \
-  dot0 += fma(x3, (N0).w, fma(x2, (N0).z, fma(x1, (N0).y, x0 * (N0).x))); \
-  dot1 += fma(x3, (N1).w, fma(x2, (N1).z, fma(x1, (N1).y, x0 * (N1).x))); \
-}
-// Element row gap between x batch rows: params.in_strides[0] carries the
-// strided-view gap when the host accepted a non-contiguous [B, 1, K] x
-// (verify-time slices), and 0 falls back to the packed row width.
-#define X_ROW_STRIDE \
-    (params.in_strides[0] == 0u ? params.matrix_k : params.in_strides[0])
-#if defined(USE_FP16) || defined(USE_BF16)
-#define Q4_B2_ROW_2W(BT, A0, A1) { \
-  uint x_row = params.lhs_offset + (BT) * X_ROW_STRIDE; \
-  precise float dot0 = 0.0; \
-  precise float dot1 = 0.0; \
-  precise float input_sum = 0.0; \
-  uvec4 xa = OUTGATE_XWORDS(x_row + w * 8u); \
-  uvec4 xb = OUTGATE_XWORDS(x_row + w * 8u + 8u); \
-  Q4_B2_QUAD_NIB4(na0_lo, na1_lo, xa.x, xa.y) \
-  Q4_B2_QUAD_NIB4(na0_hi, na1_hi, xa.z, xa.w) \
-  Q4_B2_QUAD_NIB4(nb0_lo, nb1_lo, xb.x, xb.y) \
-  Q4_B2_QUAD_NIB4(nb0_hi, nb1_hi, xb.z, xb.w) \
-  precise float bias_term0 = input_sum * bias0; \
-  precise float bias_term1 = input_sum * bias1; \
-  (A0) += fma(scale0, dot0, bias_term0); \
-  (A1) += fma(scale1, dot1, bias_term1); \
-}
-#define Q4_B2_ROW_1W(BT, A0, A1) { \
-  uint x_row = params.lhs_offset + (BT) * X_ROW_STRIDE; \
-  precise float dot0 = 0.0; \
-  precise float dot1 = 0.0; \
-  precise float input_sum = 0.0; \
-  uvec4 xa = OUTGATE_XWORDS(x_row + w * 8u); \
-  Q4_B2_QUAD_NIB4(na0_lo, na1_lo, xa.x, xa.y) \
-  Q4_B2_QUAD_NIB4(na0_hi, na1_hi, xa.z, xa.w) \
-  precise float bias_term0 = input_sum * bias0; \
-  precise float bias_term1 = input_sum * bias1; \
-  (A0) += fma(scale0, dot0, bias_term0); \
-  (A1) += fma(scale1, dot1, bias_term1); \
-}
-#else
-// f32 x has no packed view: input_x.values is a float array and
-// Q4_QUAD_LOAD(base, unused) reads four scalars at an element base, so the
-// quad calls carry the element bases the packed build's xa.x..xw cover. Same
-// values, same order - each row stays bit-identical to the f32 single-row
-// chain.
-#define Q4_B2_ROW_2W(BT, A0, A1) { \
-  uint x_row = params.lhs_offset + (BT) * X_ROW_STRIDE; \
-  precise float dot0 = 0.0; \
-  precise float dot1 = 0.0; \
-  precise float input_sum = 0.0; \
-  uint xb_ = x_row + w * 8u; \
-  Q4_B2_QUAD_NIB4(na0_lo, na1_lo, xb_, 0u) \
-  Q4_B2_QUAD_NIB4(na0_hi, na1_hi, xb_ + 4u, 0u) \
-  Q4_B2_QUAD_NIB4(nb0_lo, nb1_lo, xb_ + 8u, 0u) \
-  Q4_B2_QUAD_NIB4(nb0_hi, nb1_hi, xb_ + 12u, 0u) \
-  precise float bias_term0 = input_sum * bias0; \
-  precise float bias_term1 = input_sum * bias1; \
-  (A0) += fma(scale0, dot0, bias_term0); \
-  (A1) += fma(scale1, dot1, bias_term1); \
-}
-#define Q4_B2_ROW_1W(BT, A0, A1) { \
-  uint x_row = params.lhs_offset + (BT) * X_ROW_STRIDE; \
-  precise float dot0 = 0.0; \
-  precise float dot1 = 0.0; \
-  precise float input_sum = 0.0; \
-  uint xb_ = x_row + w * 8u; \
-  Q4_B2_QUAD_NIB4(na0_lo, na1_lo, xb_, 0u) \
-  Q4_B2_QUAD_NIB4(na0_hi, na1_hi, xb_ + 4u, 0u) \
-  precise float bias_term0 = input_sum * bias0; \
-  precise float bias_term1 = input_sum * bias1; \
-  (A0) += fma(scale0, dot0, bias_term0); \
-  (A1) += fma(scale1, dot1, bias_term1); \
-}
-#endif
-#ifdef QMM_BATCH_XSTAGE
-#if !defined(USE_BF16)
-#error "QMM_BATCH_XSTAGE stages packed-bf16 x quads; bf16 builds only"
-#endif
-// Shared-staged x window (MLX_OMARCHY_QMV_B8_XSTAGE): every slot in the
-// 256-lane workgroup walks the same 64-weight-word window of the same
-// QMM_VEC_BATCH x rows, so the plain loop reads each x quad
-// SLOTS_PER_GROUP times. The staged form cooperatively copies the window
-// into shared memory once per iteration (two uvec4 per lane), then each
-// slot reads its lane's quads from there. The quads entering each row's
-// fma chain and input_sum are the same values in the same order, so the
-// result stays bit-identical to the unstaged kernel. 2W_ONLY only: the
-// per-iteration window is LANES * 2 words = LANES uvec4 per row.
-// Double-buffered: prefetch the next window while computing the current
-// one, so each iteration needs a single barrier and the global x loads
-// overlap the fma chain. 2 * QMM_VEC_BATCH * 64 * 16B = 16KB shared.
-shared uvec4 s_xstage[2][QMM_VEC_BATCH][64];
-#define Q4_B2_ROW_2W_XS(BT, A0, A1) { \
-  precise float dot0 = 0.0; \
-  precise float dot1 = 0.0; \
-  precise float input_sum = 0.0; \
-  uvec4 xa = s_xstage[xs_buf][BT][lane_in_slot * 2u]; \
-  uvec4 xb = s_xstage[xs_buf][BT][lane_in_slot * 2u + 1u]; \
-  Q4_B2_QUAD_NIB4(na0_lo, na1_lo, xa.x, xa.y) \
-  Q4_B2_QUAD_NIB4(na0_hi, na1_hi, xa.z, xa.w) \
-  Q4_B2_QUAD_NIB4(nb0_lo, nb1_lo, xb.x, xb.y) \
-  Q4_B2_QUAD_NIB4(nb0_hi, nb1_hi, xb.z, xb.w) \
-  precise float bias_term0 = input_sum * bias0; \
-  precise float bias_term1 = input_sum * bias1; \
-  (A0) += fma(scale0, dot0, bias_term0); \
-  (A1) += fma(scale1, dot1, bias_term1); \
-}
-#define Q4_B2_STAGE_X(w0, xb) { \
-  for (uint sx_e = 0u; sx_e < 2u; ++sx_e) { \
-    uint sx_idx = lane * 2u + sx_e; \
-    uint sx_t = sx_idx / 64u; \
-    uint sx_j = sx_idx - sx_t * 64u; \
-    uint sx_w = (w0) + sx_j; \
-    if (sx_t < uint(QMM_VEC_BATCH) && sx_w < words_per_row) { \
-      s_xstage[xb][sx_t][sx_j] = OUTGATE_XWORDS( \
-          params.lhs_offset + sx_t * X_ROW_STRIDE + sx_w * 8u); \
-    } \
-  } \
-}
-#endif
-#ifdef QMM_BATCH_F16XS
-#if !defined(USE_BF16)
-#error "QMM_BATCH_F16XS converts packed-bf16 x quads to f16 in shared; bf16 builds only"
-#endif
-// f16x2 staged-convert variant (MLX_OMARCHY_QMV_B8_F16XS, opt-in via =1 where
-// caps.shader_float16, =0 kills): same double-buffered shared staging as
-// QMM_BATCH_XSTAGE, but the stage converts each bf16 pair to f16x2 in flight
-// (amortized over all SLOTS_PER_GROUP slots) and each row's quad runs f16x2
-// fma chains - 2 MACs per scalar instr on AGX - with the nibble operands
-// packed once per iteration, shared by all QMM_VEC_BATCH rows. Per-iteration
-// row work drops ~600 -> ~340 scalar ops; ~16% off Batch8R2S8BF16 at K=2560
-// N=9728 (168us vs 202us chained-eval). NOT bit-identical to the serial
-// chain: f16 rounds x products and the input_sum halves; the f32 widen per
-// row-window and the f32 scale/bias epilogue keep the drift inside bf16-out
-// rounding for typical decode magnitudes (accuracy pinned vs the serial
-// per-row chain in omarchy_qmv_batch_tests).
-shared uvec4 s_xstage[2][QMM_VEC_BATCH][64];
-#define Q4_B2_NPACK(NV, V) \
-  f16vec2 NV ## 01 = f16vec2(float16_t((V).x), float16_t((V).y)); \
-  f16vec2 NV ## 23 = f16vec2(float16_t((V).z), float16_t((V).w));
-#define Q4_B2_QUAD_F16X(N0A, N0B, N1A, N1B, A, B) { \
-  f16vec2 x01 = unpackFloat2x16(A); \
-  f16vec2 x23 = unpackFloat2x16(B); \
-  input_sum += (float(x01.x) + float(x01.y)) + (float(x23.x) + float(x23.y)); \
-  f16vec2 d0 = fma(x23, (N0B), x01 * (N0A)); \
-  f16vec2 d1 = fma(x23, (N1B), x01 * (N1A)); \
-  dot0 += float(d0.x) + float(d0.y); \
-  dot1 += float(d1.x) + float(d1.y); \
-}
-#define Q4_B2_ROW_2W_XS(BT, A0, A1) { \
-  precise float dot0 = 0.0; \
-  precise float dot1 = 0.0; \
-  precise float input_sum = 0.0; \
-  uvec4 xa = s_xstage[xs_buf][BT][lane_in_slot * 2u]; \
-  uvec4 xb = s_xstage[xs_buf][BT][lane_in_slot * 2u + 1u]; \
-  Q4_B2_QUAD_F16X(na0lo_01, na0lo_23, na1lo_01, na1lo_23, xa.x, xa.y) \
-  Q4_B2_QUAD_F16X(na0hi_01, na0hi_23, na1hi_01, na1hi_23, xa.z, xa.w) \
-  Q4_B2_QUAD_F16X(nb0lo_01, nb0lo_23, nb1lo_01, nb1lo_23, xb.x, xb.y) \
-  Q4_B2_QUAD_F16X(nb0hi_01, nb0hi_23, nb1hi_01, nb1hi_23, xb.z, xb.w) \
-  precise float bias_term0 = input_sum * bias0; \
-  precise float bias_term1 = input_sum * bias1; \
-  (A0) += fma(scale0, dot0, bias_term0); \
-  (A1) += fma(scale1, dot1, bias_term1); \
-}
-#define Q4_B2_STAGE_X(w0, xb) { \
-  for (uint sx_e = 0u; sx_e < 2u; ++sx_e) { \
-    uint sx_idx = lane * 2u + sx_e; \
-    uint sx_t = sx_idx / 64u; \
-    uint sx_j = sx_idx - sx_t * 64u; \
-    uint sx_w = (w0) + sx_j; \
-    if (sx_t < uint(QMM_VEC_BATCH) && sx_w < words_per_row) { \
-      uvec4 xs4 = OUTGATE_XWORDS( \
-          params.lhs_offset + sx_t * X_ROW_STRIDE + sx_w * 8u); \
-      uvec4 xh; \
-      xh.x = packHalf2x16(vec2( \
-          uintBitsToFloat((xs4.x & 0xFFFFu) << 16u), \
-          uintBitsToFloat(xs4.x & 0xFFFF0000u))); \
-      xh.y = packHalf2x16(vec2( \
-          uintBitsToFloat((xs4.y & 0xFFFFu) << 16u), \
-          uintBitsToFloat(xs4.y & 0xFFFF0000u))); \
-      xh.z = packHalf2x16(vec2( \
-          uintBitsToFloat((xs4.z & 0xFFFFu) << 16u), \
-          uintBitsToFloat(xs4.z & 0xFFFF0000u))); \
-      xh.w = packHalf2x16(vec2( \
-          uintBitsToFloat((xs4.w & 0xFFFFu) << 16u), \
-          uintBitsToFloat(xs4.w & 0xFFFF0000u))); \
-      s_xstage[xb][sx_t][sx_j] = xh; \
-    } \
-  } \
-}
-#endif
-#define Q4_B2_STORE(BT, A0, A1) { \
-  float t0_ = subgroupAdd(A0); \
-  float t1_ = subgroupAdd(A1); \
-  if (lane_in_slot == 0u && column < n) { \
-    output_data.values[params.output_offset + (BT) * params.matrix_n + column] = \
-        STORE_VALUE(t0_); \
-  } \
-  if (lane_in_slot == 0u && column + 1u < n) { \
-    output_data.values[params.output_offset + (BT) * params.matrix_n + column + 1u] = \
-        STORE_VALUE(t1_); \
-  } \
-}
-#ifdef QMM_BATCH_EXACT
-#define Q4_B2_IF(BT, BODY) { BODY }
-#else
-#define Q4_B2_IF(BT, BODY) if (batch > (BT)) { BODY }
-#endif
 void main() {
   uint lane = gl_LocalInvocationID.x;
   uint column_slot = lane / LANES;
