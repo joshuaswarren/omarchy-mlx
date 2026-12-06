@@ -4,18 +4,20 @@
 // Softmax over the last axis of a long float row, phase 3 of 3. The
 // single-workgroup kernel (softmax_suffix.comp) walks a 248320-wide logits
 // row with 256 lanes and takes about 0.7 ms on an M2 Max. The chunked route
-// reuses the logsumexp pair: logsumexp_chunk.comp writes one (chunk max,
-// sum of exp) pair per (row, chunk) and logsumexp_combine.comp merges the
-// pairs of a row into its log-sum-exp l = m + log s. softmax(x)_i =
-// exp(x_i - l_row): this pass applies that elementwise with one lane per
-// element and a grid-stride loop, so the wide row gets every workgroup the
-// device allows instead of one. All arithmetic runs in float32 for every
-// storage dtype.
+// reuses the logsumexp chunk pass: logsumexp_chunk.comp writes one (chunk
+// max, sum of exp) pair per (row, chunk) and softmax_mscombine.comp merges
+// the pairs of a row into a float32 vec2 (m, s). softmax(x)_i =
+// exp(x_i - m_row) / s_row: this pass applies that elementwise with one
+// lane per element and a grid-stride loop, so the wide row gets every
+// workgroup the device allows instead of one. All arithmetic runs in
+// float32 for every storage dtype. The parts stay separate so a large
+// finite row maximum cannot round the sum away the way lse = m + log s
+// does — a row of 1e9 constants would otherwise store 1 instead of 1/s.
 //
 // The route differs from the single-workgroup kernel only in summation
 // order: the per-chunk partial sums combine in a fixed order instead of
-// the serial row walk, and each element divides by exp(l) instead of s
-// (the same float, one extra log/exp round trip). Rows shorter than the
+// the serial row walk — the reduce_row.comp precedent for a non-bit-equal
+// parallel row order. Rows shorter than the
 // chunked threshold, the sink and the causal forms keep the
 // single-workgroup kernel; its row rules (a fully masked row stores an
 // exact zero, a -inf or NaN row propagates NaN) do not apply here.
@@ -54,9 +56,9 @@ layout(local_size_x = 256) in;
 layout(set = 0, binding = 0, std430) readonly buffer Input {
   STORAGE_TYPE values[];
 } input_data;
-layout(set = 0, binding = 1, std430) readonly buffer LogSumExp {
-  float values[];
-} lse_data;
+layout(set = 0, binding = 1, std430) readonly buffer MaxSum {
+  vec2 values[];
+} ms_data;
 layout(set = 0, binding = 2, std430) writeonly buffer Output {
   STORAGE_TYPE values[];
 } output_data;
@@ -84,8 +86,8 @@ void main() {
   for (uint i = gl_GlobalInvocationID.x; i < params.count; i += stride) {
     uint row = i / params.reduce_size;
     float x = LOAD_VALUE(input_data.values[params.lhs_offset + i]);
-    float lse = lse_data.values[params.rhs_offset + row];
+    vec2 ms = ms_data.values[params.rhs_offset + row];
     output_data.values[params.output_offset + i] =
-        STORE_VALUE(exp(x - lse));
+        STORE_VALUE(exp(x - ms.x) / ms.y);
   }
 }

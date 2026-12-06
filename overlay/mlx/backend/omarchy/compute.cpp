@@ -232,6 +232,7 @@
 #include "softmax_bf16.h"
 #include "softmax_f16.h"
 #include "softmax_f32.h"
+#include "softmax_mscombine_f32.h"
 #include "softmax_normalize_bf16.h"
 #include "softmax_normalize_f16.h"
 #include "softmax_normalize_f32.h"
@@ -1326,6 +1327,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {softmax_normalize_f16, softmax_normalize_f16_size};
     case ComputeKernel::SoftmaxNormalizeBF16:
       return {softmax_normalize_bf16, softmax_normalize_bf16_size};
+    case ComputeKernel::SoftmaxMsCombineF32:
+      return {softmax_mscombine_f32, softmax_mscombine_f32_size};
     case ComputeKernel::FastSoftmaxF32Sg:
       return {fast_softmax_f32_sg, fast_softmax_f32_sg_size};
     case ComputeKernel::FastSoftmaxF16Sg:

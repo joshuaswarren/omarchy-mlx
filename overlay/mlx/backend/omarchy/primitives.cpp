@@ -3464,8 +3464,8 @@ void dispatch_softmax(
   params.output_offset = checked_item_offset(out, out.size(), name, out);
   // Chunked long-row softmax: one wide row (a 248320-wide logits row, say)
   // puts all of softmax_suffix.comp's work on a single 256-lane workgroup.
-  // With no sinks and no causal masking, softmax(x) = exp(x - logsumexp(x))
-  // rides the existing logsumexp_chunk/logsumexp_combine pair plus a
+  // With no sinks and no causal masking, softmax(x) = exp(x - m) / s rides
+  // the existing logsumexp_chunk kernel plus a (max, sum) merge and a
   // grid-parallel normalize pass. The sg32 kernel covers the opposite end
   // (row_length <= 512, many rows), so the two routes never overlap.
   if (sinks == nullptr && !causal &&
@@ -6861,16 +6861,16 @@ static uint32_t chunked_row_chunks(size_t row_length, size_t rows) {
       : 0;
 }
 
-// softmax(x) = exp(x - logsumexp(x)) over the chunked vocab-tail route:
-// phases 1 and 2 are the logsumexp kernels themselves (the per-chunk (max,
-// sum-of-exp) pair and the per-row merge into a float32 lse), phase 3 is
-// the grid-parallel normalize pass in softmax_normalize.comp. The result
-// differs from the single-workgroup kernel only in summation order: the
-// per-chunk partial sums combine in a fixed order instead of the serial
-// row walk, and each element divides by exp(lse) instead of s (the same
-// float, one extra log/exp round trip) — the reduce_row.comp precedent for
-// a non-bit-equal parallel row order. Returns false when the row does not
-// take the chunked route, so the caller falls back to softmax_suffix.comp.
+// softmax(x) = exp(x - m) / s over the chunked vocab-tail route: phase 1
+// is the logsumexp_chunk kernel (the per-chunk (max, sum-of-exp) pair),
+// phase 2 merges a row's pairs into its float32 (m, s) vec2 in
+// softmax_mscombine.comp, phase 3 is the grid-parallel normalize pass in
+// softmax_normalize.comp. The result differs from the single-workgroup
+// kernel only in summation order: the per-chunk partial sums combine in a
+// fixed order instead of the serial row walk — the reduce_row.comp
+// precedent for a non-bit-equal parallel row order. Returns false when
+// the row does not take the chunked route, so the caller falls back to
+// softmax_suffix.comp.
 static bool dispatch_softmax_chunked(
     const std::string& name,
     const array& src,
@@ -6898,8 +6898,11 @@ static bool dispatch_softmax_chunked(
       nullptr,
       {});
   partials.set_data(allocate_omarchy(partials.nbytes()));
-  array lse(Shape{static_cast<int>(output_size)}, float32, nullptr, {});
-  lse.set_data(allocate_omarchy(lse.nbytes()));
+  // Phase 2 keeps (row max, row sum) as a vec2 per row: folding them into
+  // lse = m + log s here would round s away for large finite m (a row of
+  // 1e9 constants gives lse == 1e9 and the normalize stores 1, not 1/s).
+  array ms(Shape{static_cast<int>(output_size * 2)}, float32, nullptr, {});
+  ms.set_data(allocate_omarchy(ms.nbytes()));
   omarchy::ComputeParams chunk_params = params;
   chunk_params.flags = 0;
   chunk_params.matrix_m = static_cast<uint32_t>(kChunkedRowChunk);
@@ -6915,8 +6918,9 @@ static bool dispatch_softmax_chunked(
       chunk_bindings,
       chunk_params,
       output_size * chunks);
-  // Phase 2: merge each row's pairs into its log-sum-exp. The lse buffer is
-  // a fresh dense f32 row vector, so the combine writes at offset 0.
+  // Phase 2: merge each row's pairs into its (max, sum) vec2. The ms
+  // buffer is a fresh dense f32 pair vector, so the combine writes at
+  // offset 0.
   omarchy::ComputeParams combine_params = params;
   combine_params.flags = 0;
   combine_params.count = output_size;
@@ -6925,20 +6929,21 @@ static bool dispatch_softmax_chunked(
   combine_params.matrix_n = chunks;
   combine_params.output_offset = 0;
   std::array<omarchy::ComputeBinding, 2> combine_bindings{
-      binding(partials), binding(lse)};
+      binding(partials), binding(ms)};
   encoder.dispatch_compute(
-      omarchy::ComputeKernel::LogSumExpCombineF32,
+      omarchy::ComputeKernel::SoftmaxMsCombineF32,
       combine_bindings,
       combine_params,
       output_size);
-  // Phase 3: out[i] = exp(x[i] - lse[row]) grid-stride over every element.
+  // Phase 3: out[i] = exp(x[i] - m[row]) / s[row] grid-stride over every
+  // element.
   omarchy::ComputeParams norm_params = params;
   norm_params.flags = 0;
   norm_params.count = checked_u32(src.size(), name, out);
   norm_params.output_size = output_size;
   norm_params.rhs_offset = 0;
   std::array<omarchy::ComputeBinding, 3> norm_bindings{
-      binding(src), binding(lse), binding(out)};
+      binding(src), binding(ms), binding(out)};
   encoder.dispatch_compute(
       select_float_kernel(
           out.dtype(),
@@ -6949,7 +6954,7 @@ static bool dispatch_softmax_chunked(
       norm_params,
       std::min(norm_params.count, omarchy::kMaxComputeGroupCountX));
   encoder.add_temporary(partials);
-  encoder.add_temporary(lse);
+  encoder.add_temporary(ms);
   return true;
 }
 
