@@ -3877,6 +3877,16 @@ bool instantiate_fold_plan(
 
   // 4. Roles (SwiGLU chain roles + Outgate/RopeEpi skip roles).
   for (const auto& rt : tmpl.roles) {
+    // A lazy-interior role skipped materializing this member because the
+    // scan proved it tape-private. The plan key does not see descriptor
+    // use counts, so a replayed tape may hold a member that has since
+    // gained an outside reference — recheck, else the outside reader
+    // gets a buffer-less array. Interior members always have exactly
+    // one tape consumer (the next chain step).
+    if (rt.lazy_interior &&
+        !rope_norm_fold_node_private(tape[rt.node_idx], 1)) {
+      return false;
+    }
     const std::uintptr_t group_val = (rt.step == EagerStep::skip)
         ? static_cast<std::uintptr_t>(rt.group_ref)
         : tape[rt.group_ref].id();
@@ -10626,7 +10636,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             EagerRole{gid, EagerStep::sigmoid, /*lazy_interior=*/true});
         if (second != nullptr) {
           state->roles.emplace(
-              tail.id(), EagerRole{gid, EagerStep::gate_mul});
+              tail.id(),
+              EagerRole{gid, EagerStep::gate_mul, /*lazy_interior=*/true});
           state->roles.emplace(
               second->id(), EagerRole{gid, EagerStep::output_mul});
           claimed.put_if_absent(second->id(), 1);

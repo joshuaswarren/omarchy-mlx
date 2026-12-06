@@ -967,6 +967,59 @@ TEST_CASE("eager sigmoid-mul fold keeps a retained sigmoid materialized") {
   }
 }
 
+// Cached lazy plans skip materializing interior members because the
+// scan proved them tape-private. The plan key does not see descriptor
+// use counts, so a replayed tape whose interior is retained must fail
+// revalidation and replan — otherwise the retained array is marked
+// evaluated without ever receiving a buffer.
+TEST_CASE("eager sigmoid-mul lazy plan revalidates a retained interior on replay") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  array g = astype(random::normal(Shape{16, 64}), bfloat16, stream);
+  array x = astype(random::normal(Shape{16, 64}), bfloat16, stream);
+  g.eval();
+  x.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_EAGER_SIGMUL", "1", 1);
+  // Warm the plan cache with a tape-private sigmoid.
+  array warm = x * sigmoid(g);
+  warm.eval();
+  sync_stream(stream);
+
+  const auto before = omarchy::fold_plan_cache_stats();
+  // Identical tape, but the sigmoid is now retained: the cached lazy
+  // plan must revalidate privacy, refuse, and replan unfused.
+  array s = sigmoid(g);
+  array out = x * s;
+  out.eval();
+  sync_stream(stream);
+  unsetenv("MLX_OMARCHY_EAGER_SIGMUL");
+  const auto after = omarchy::fold_plan_cache_stats();
+  CHECK_EQ(
+      after.revalidation_fallbacks, before.revalidation_fallbacks + 1);
+
+  array ref_s = sigmoid(g);
+  array ref_out = x * ref_s;
+  eval({ref_s, ref_out});
+  sync_stream(stream);
+
+  for (auto pair : std::array<std::pair<array, array>, 2>{
+           std::pair{s, ref_s}, std::pair{out, ref_out}}) {
+    array a32 = astype(pair.first, float32, stream);
+    array b32 = astype(pair.second, float32, stream);
+    a32.eval();
+    b32.eval();
+    sync_stream(stream);
+    for (size_t i = 0; i < a32.size(); ++i) {
+      CHECK_EQ(a32.data<float>()[i], b32.data<float>()[i]);
+    }
+  }
+}
+
 TEST_CASE("gate off keeps the per-node dispatch stream") {
   if (!compute_available()) {
     return;
