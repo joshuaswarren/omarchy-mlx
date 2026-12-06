@@ -2382,6 +2382,15 @@ enum class ComputeKernel : uint16_t {
   // before Count.
   FastAddLayerNormF32Sg,
 
+  // F16 residual+norm epilogue (shaders/qmm_vec.comp -DUSE_FP16
+  // -DQMM_VEC_RESNORM, 8-slot 256-thread single-weight column, W1 loads):
+  // single-weight Q4 word GEMV + residual Add epilogue + last-workgroup
+  // RMSNorm over Sum0. W1 keeps the strided per-lane word chain the f16
+  // word/multi kernels use (W2's adjacent-pair assignment would change
+  // lane partials); the norm mirrors fast_norm.comp's 256-thread shared
+  // tree (FastRmsNormF16 / FastTrioNormF16) under flag bit 26. Packed
+  // vec/vec4 epilogue paths stay bf16-only. Appended before Count.
+  QmmVecQ4ResNormF16R2S8,
   Count,
 };
 

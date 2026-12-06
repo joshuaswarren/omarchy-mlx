@@ -15103,7 +15103,7 @@ bool dispatch_quantized_gemv_group(
       !swiglu_out &&
       members.size() == 1 && members[0].epilogue.has_value() &&
       members[0].addend.has_value() && !members[0].sum_window &&
-      dtype == bfloat16 && subgroup_ready &&
+      (dtype == bfloat16 || dtype == float16) && subgroup_ready &&
       members[0].node.inputs().size() == 4) {
     const array& w = members[0].node.inputs()[1];
     const int n_cand = w.ndim() == 2 ? w.shape(0) : 0;
@@ -15123,8 +15123,11 @@ bool dispatch_quantized_gemv_group(
         static_cast<size_t>(token_route ? rows : 1u));
     if (n_cand > 0 &&
         encoder.device().compute().binding_limit() >= min_bindings &&
-        (rn_apple_shape || (!token_route && n_cand == 1024)) &&
-        res_norm->out.dtype() == bfloat16 &&
+        ((dtype == bfloat16 &&
+          (rn_apple_shape || (!token_route && n_cand == 1024))) ||
+         (dtype == float16 && !token_route && outgate == nullptr &&
+          n_cand == 3072)) &&
+        res_norm->out.dtype() == dtype &&
         res_norm->out.size() == expected_out &&
         res_norm->out.ndim() >= 1 && res_norm->out.shape(-1) == n_cand &&
         (!token_route || (res_norm->out.ndim() >= 2 &&
@@ -15133,11 +15136,11 @@ bool dispatch_quantized_gemv_group(
         res_norm->out.primitive().stream() == stream &&
         res_norm->out.data_shared_ptr() == nullptr) {
       const array& nw = res_norm->weight;
-      if (nw.dtype() == bfloat16 &&
+      if (nw.dtype() == dtype &&
           (nw.size() == 1 || nw.size() == static_cast<size_t>(n_cand)) &&
           whole_dense(nw, nw.size()) && input_ready(nw, stream)) {
         res_norm_active = true;
-        res_norm_fn_tree = !rn_apple_shape;
+        res_norm_fn_tree = dtype == float16 || !rn_apple_shape;
       }
     }
   }
@@ -15474,10 +15477,14 @@ bool dispatch_quantized_gemv_group(
       }
     }
   }
-  ComputeKernel resnorm_kernel = geom.resnorm;
-  uint32_t resnorm_cols = geom.resnorm_columns;
+  ComputeKernel resnorm_kernel =
+      dtype == float16 ? ComputeKernel::QmmVecQ4ResNormF16R2S8 : geom.resnorm;
+  // The f16 resnorm column is R2S8 (16 columns/workgroup) regardless of the
+  // geometry's bf16 resnorm tile (32 on the vec4 geometries).
+  uint32_t resnorm_cols = dtype == float16 ? 16u : geom.resnorm_columns;
   bool resnorm_vec4_active = false;
   if (res_norm_active && !token_route && outgate == nullptr &&
+      dtype == bfloat16 &&
       encoder.device().compute().binding_limit() >= 13u &&
       encoder.device().capabilities().max_compute_work_group_invocations >= 512u &&
       encoder.device().capabilities().max_compute_work_group_size[0] >= 512u) {
@@ -16289,7 +16296,7 @@ bool dispatch_quantized_gemv_group(
           1u);
     } else {
       const bool resnorm_vec =
-          geom.resnorm == ComputeKernel::QmmVecQ4ResNormBF16R2S8W2 &&
+          resnorm_kernel == ComputeKernel::QmmVecQ4ResNormBF16R2S8W2 &&
           encoder.device().compute().binding_limit() >= 12u &&
           (params.shape[0] == 2048u || params.shape[0] == 2560u ||
            params.shape[0] == 4096u) &&
@@ -16377,7 +16384,7 @@ bool dispatch_quantized_gemv_group(
             binding(res_norm->out),
             encoder.resnorm_ticket_binding()};
         encoder.dispatch_compute(
-            geom.resnorm,
+            resnorm_kernel,
             rn_bindings,
             params,
             total_groups,
