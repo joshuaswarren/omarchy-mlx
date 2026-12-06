@@ -23,3 +23,42 @@ numeric drift the NVIDIA CMAT16 route introduces vs its FMA fallback;
 deterministic per arm. A fp32-reference drift quantification is the
 follow-up (the route's per-output ascending-k fp32 chain is the shipped
 CMAT16 numerics, not a new accumulator order).
+
+## Two-stamp receipt after the w7M review fixes (commit ff84c900)
+
+Wheel stamps: base = installed system build
+`0.32.4.dev202611300127+399b30372196ba8dc0345eebe881ef91a22656b2`
+(provenance script: verified=match against its RECORD); head =
+`0.32.4.dev202612061309+ff84c90` (this branch, built on the m6,
+aarch64). Provenance: scripts/mlx_provenance.py verified=match on the
+base install; the head wheel carries its source stamp in the version.
+
+Platform: M6 Mac mini, kernel 7.3.0-m6-union+ + graft-v6.dtb, RADV
+2026.4 (DRIVER_ID_MESA_RADV), glslc (Vulkan SDK headers 1.4.363),
+renderD129 only, no /dev/accel handles. Model: Qwen3-4B-Instruct-2507-4bit
+snapshot 50d42775, index sha256 388d811b. Commands: /tmp/w7g_abba_arm.py
+per arm (stream_generate, 32-token decode, fixed prompts), ABBA order
+new / old / new2 across the three wheels, thermals: wall-clock rates
+within +-5% across repeats, no recovery events.
+
+| ctx | head (ff84c90) | base (399b303) | ratio |
+|-----|----------------|----------------|-------|
+| ~130 | 126.0 (cold) | 121.0 | — |
+| ~530 | 237.2 | 234.8 | ~1.0 (crossover: below 1024 the FMA route serves both) |
+| ~2060 | **441.8** | 219.4 | **2.01x** |
+
+Fix-1 verification: the M128/M64/K* CMAT16 tile kernels now pin 32-lane
+subgroups (kernel_subgroup32_workgroup), the pin map is exported and
+unit-tested (CMAT16 tile builds pin 32-lane subgroups on wave64 drivers),
+and the definition moved out of the anonymous namespace so the exported
+declaration is the single candidate.
+
+Fix-2 verification: the predicate admits native-32 (NVIDIA), native-64
+(RADV, via the pin), and pin-admitted parts — NVIDIA keeps its CMAT16
+selection and qmm_fma_reachable is not suppressed.
+
+Fix-3 verification: the ctx ~530 arm now ties (237.2 vs 234.8) instead
+of straddling the crossover; MLX_OMARCHY_QMM_CMAT16_MIN_M overrides.
+
+Digest shift: greedy hashes differ across accumulation orders (documented
+in docs/kernel-flags.md KNOWN-ISSUES row; deterministic per arm).
