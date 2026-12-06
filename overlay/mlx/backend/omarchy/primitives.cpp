@@ -23466,6 +23466,44 @@ void RMSNorm::eval_gpu(
                 (norm_hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u);
         kernel = omarchy::ComputeKernel::FastRmsNormBF16Vec4;
       }
+      // Zero-barrier subgroup-32 bf16 RMSNorm (fast_rms_norm_bf16_sg.comp):
+      // mirrors the scalar kernel's 256-lane reduction tree with 8 virtual
+      // lanes per physical lane, 4 rows per 128-thread workgroup, no
+      // shared memory. Bit-identical to FastRmsNormBF16 by construction.
+      // G13C ABBA: wins at row_length <= 256 at any row count (+7-20%)
+      // and at row_length <= 512 through ~128K rows (+12-31%); past that
+      // point the scalar kernel's 256-lane rows batch better, so wider
+      // rows at larger grids stay on it.
+      // MLX_OMARCHY_NORM_BF16_SG=0 restores the scalar kernel.
+      const char* bf16_sg_env = omarchy::env_str("MLX_OMARCHY_NORM_BF16_SG");
+      const bool bf16_sg_allowed =
+          bf16_sg_env == nullptr || bf16_sg_env[0] != '0';
+      constexpr VkSubgroupFeatureFlags kRmsNormSgOps =
+          VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+      const bool bf16_sg_ready =
+          row_length <= 512u &&
+          (row_length <= 256u || params.output_size <= 131072u) &&
+          norm_caps.storage_buffer_16bit_access &&
+          (norm_caps.subgroup_size == 32u ||
+           norm_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+          (norm_caps.subgroup_operations & kRmsNormSgOps) == kRmsNormSgOps;
+      if (kernel == omarchy::ComputeKernel::FastRmsNormBF16 &&
+          bf16_sg_allowed && bf16_sg_ready) {
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            norm_caps,
+            true,
+            "FastRmsNormBF16Sg",
+            "storage_buffer_16bit_access+subgroup32+SHUFFLE",
+            norm_hw.storage_buffer_16bit_access &&
+                (norm_hw.subgroup_size == 32u ||
+                 norm_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+                (norm_hw.subgroup_operations & kRmsNormSgOps) == kRmsNormSgOps);
+        kernel = omarchy::ComputeKernel::FastRmsNormBF16Sg;
+        dispatch_groups = std::min(
+            (params.output_size - 1u) / 4u + 1u,
+            omarchy::kMaxComputeGroupCountX);
+      }
     }
     if (out.dtype() == bfloat16 && uw_holder) {
       params.flags |= 16u;

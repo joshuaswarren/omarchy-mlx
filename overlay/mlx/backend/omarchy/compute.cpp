@@ -985,6 +985,7 @@
 #include "fast_rms_norm_f32_sg128.h"
 #include "fast_add_rms_norm_bf16_vec4.h"
 #include "fast_rms_norm_bf16_vec4.h"
+#include "fast_rms_norm_bf16_sg.h"
 #include "ergo_moe_inv_rms_bf16.h"
 #include "ergo_moe_inv_rms_f16.h"
 #include "ergo_moe_combine_bf16.h"
@@ -1764,6 +1765,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {fast_add_rms_norm_bf16_vec4, fast_add_rms_norm_bf16_vec4_size};
     case ComputeKernel::FastRmsNormBF16Vec4:
       return {fast_rms_norm_bf16_vec4, fast_rms_norm_bf16_vec4_size};
+    case ComputeKernel::FastRmsNormBF16Sg:
+      return {fast_rms_norm_bf16_sg, fast_rms_norm_bf16_sg_size};
     case ComputeKernel::FastRmsNormF16:
       return {fast_rms_norm_f16, fast_rms_norm_f16_size};
     case ComputeKernel::FastRmsNormBF16:
@@ -4243,6 +4246,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherInt8MatmulS8Coop16Op:
     case ComputeKernel::MatmulSplitKVec4F32:
     case ComputeKernel::FastRmsNormF32Sg128:
+    case ComputeKernel::FastRmsNormBF16Sg:
     case ComputeKernel::SdpaDecodeSplitMsP1R1BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitMsP1R2BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitMsP1R3BF16Hd128:
