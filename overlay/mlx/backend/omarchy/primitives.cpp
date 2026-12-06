@@ -21405,11 +21405,12 @@ void GatedDeltaUpdate::eval_gpu(
     // columns only, output block staged in shared and flushed as packed
     // uvec2 pairs. Needs the staged offsets plus output_offset % 4 == 0;
     // output is NOT bit-identical to recur8 (different reduction order)
-    // - same fp64 tolerance gate. Default ON where the staged route
-    // runs; MLX_OMARCHY_GDN_RECUR16=0 A/Bs back to recur8_staged.
+    // - same fp64 tolerance gate. Default OFF: quiet-host ABBA on M1 Max
+    // measured recur16 ~16-30% slower than recur8_staged at T=128..4096,
+    // so it stays opt-in for regscan coverage.
+    // MLX_OMARCHY_GDN_RECUR16=1 selects it where the staged route runs.
     const bool gdn_recur16 = gdn_recur8_staged &&
-        (omarchy::env_str("MLX_OMARCHY_GDN_RECUR16") == nullptr ||
-         omarchy::env_flag("MLX_OMARCHY_GDN_RECUR16")) &&
+        omarchy::env_flag("MLX_OMARCHY_GDN_RECUR16") &&
         (params.output_offset % 4u) == 0u;
     // One 128-thread workgroup per four (hv, dv) rows (recur32), or
     // sixteen rows (recur8: 128 threads x 1 row/group; recur8_r2: 64 threads
