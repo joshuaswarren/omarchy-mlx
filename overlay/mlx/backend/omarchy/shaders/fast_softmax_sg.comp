@@ -1,0 +1,254 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Zero-barrier 128-thread (4x subgroup-32, 4 rows per workgroup) numerically
+// stable softmax over the last axis. Replaces the 256-thread shared-memory
+// softmax_suffix.comp path, which pays ~16 barrier() calls per row (two
+// reductions: max, then exp-sum).
+//
+// The 256 virtual threads of the scalar kernel map onto 32 physical lanes
+// (8 virtual lanes each, vt = lane + 32*k for k in 0..7), so the scalar
+// kernel's shared-memory trees reduce in registers: stride 128 pairs
+// (k, k+4), stride 64 pairs (k, k+2), stride 32 pairs (0, 1), then
+// subgroupShuffleXor(16, 8, 4, 2, 1) covers strides 16..1. Each virtual
+// lane accumulates its strided elements in the scalar kernel's order and
+// the folds pair the same operands in the same order, so the result is
+// bit-identical to softmax_suffix.comp by construction. All arithmetic
+// runs in float32 for every storage dtype, matching the scalar kernel's
+// precise-flag coverage.
+//
+// Causal mode (flags bit 0, aux_size = query length, aux_offset = key
+// length minus query length): row r is query position r % aux_size and
+// only columns <= aux_offset + position take part; the rest store an
+// exact zero, same as the scalar kernel.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#ifdef USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define STORAGE_TYPE float16_t
+#define LOAD_VALUE(x) float(x)
+#define STORE_VALUE(f) STORAGE_TYPE(f)
+#elif defined(USE_BF16)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define STORAGE_TYPE uint16_t
+#define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+#define STORE_VALUE(f) bf16_store(f)
+#else
+#define STORAGE_TYPE float
+#define LOAD_VALUE(x) float(x)
+#define STORE_VALUE(f) STORAGE_TYPE(f)
+#endif
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Input {
+  STORAGE_TYPE values[];
+} input_data;
+layout(set = 0, binding = 1, std430) readonly buffer Sink {
+  STORAGE_TYPE values[];
+} sink_data;
+layout(set = 0, binding = 2, std430) writeonly buffer Output {
+  STORAGE_TYPE values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+} params;
+
+void main() {
+  const uint lane = gl_SubgroupInvocationID;
+  const uint sg = gl_SubgroupID;
+  const uint row_length = params.reduce_size;
+  const bool has_sink = params.operation == 1u;
+  const bool causal = (params.flags & 1u) != 0u;
+
+  for (uint row = gl_WorkGroupID.x * 4u + sg; row < params.output_size;
+       row += gl_NumWorkGroups.x * 4u) {
+    const uint start = params.lhs_offset + row * row_length;
+    // Signed on purpose: aux_offset is negative when the query outgrew
+    // the key, and a row before the first admissible key must clamp to
+    // zero valid columns - same clamp as the scalar kernel.
+    uint valid = row_length;
+    if (causal) {
+      int admissible =
+          int(params.aux_offset) + int(row % params.aux_size) + 1;
+      valid = uint(clamp(admissible, 0, int(row_length)));
+    }
+    // Per-row sink load in one lane + subgroup broadcast, the
+    // subgroup-32 form of the scalar kernel's thread-0 + shared +
+    // barrier guard for the G18G uniform-load defect.
+    float sink_value = 0.0;
+    if (has_sink) {
+      if (lane == 0u) {
+        uint head = params.matrix_m == 0u
+            ? 0u
+            : (row / params.matrix_m) % params.matrix_n;
+        sink_value = LOAD_VALUE(
+            sink_data.values[params.rhs_offset + head]);
+      }
+      sink_value = subgroupShuffle(sink_value, 0u);
+    }
+
+    // Rows up to 512 elements fit two elements per virtual lane in
+    // registers; one load feeds the max scan, the exp-sum scan and the
+    // apply pass (3 loads -> 1) at the shapes where the sg layout is
+    // bandwidth-bound. Wider rows re-read from memory per pass, the
+    // scalar kernel's behavior. cache[k][j] holds x[lane+32k+256j].
+    const bool cached = row_length <= 512u;
+    float cache[8][2];
+    for (uint k = 0u; k < 8u; ++k) {
+      for (uint j = 0u; j < 2u; ++j) {
+        uint index = lane + 32u * k + 256u * j;
+        cache[k][j] = (cached && index < valid)
+            ? LOAD_VALUE(input_data.values[start + index])
+            : 0.0;
+      }
+    }
+
+    // Per virtual lane vt = lane + 32*k: the scalar kernel's strided max
+    // scan, block_values[vt] = max_j x[vt + 256*j] (isnan kept).
+    float acc[8];
+    if (cached) {
+      for (uint k = 0u; k < 8u; ++k) {
+        float local_max = uintBitsToFloat(0xff800000u);
+        for (uint j = 0u; j < 2u; ++j) {
+          uint index = lane + 32u * k + 256u * j;
+          float next = cache[k][j];
+          if (index < valid && (isnan(next) || next > local_max)) {
+            local_max = next;
+          }
+        }
+        acc[k] = local_max;
+      }
+    } else {
+      for (uint k = 0u; k < 8u; ++k) {
+        float local_max = uintBitsToFloat(0xff800000u);
+        for (uint index = lane + 32u * k; index < valid; index += 256u) {
+          float next = LOAD_VALUE(input_data.values[start + index]);
+          if (isnan(next) || next > local_max) {
+            local_max = next;
+          }
+        }
+        acc[k] = local_max;
+      }
+    }
+    // Scalar shared-memory tree kept lane-local, same operand pairing:
+    //   stride 128: max(block[t], block[t+128]) -> acc[k] vs acc[k+4]
+    //   stride  64: max(block[t], block[t+64])  -> acc[k] vs acc[k+2]
+    //   stride  32: max(block[t], block[t+32])  -> acc[0] vs acc[1]
+    acc[0] = max(acc[0], acc[4]);
+    acc[1] = max(acc[1], acc[5]);
+    acc[2] = max(acc[2], acc[6]);
+    acc[3] = max(acc[3], acc[7]);
+    acc[0] = max(acc[0], acc[2]);
+    acc[1] = max(acc[1], acc[3]);
+    float m = max(acc[0], acc[1]);
+    // Strides 16..1 across the 32 lanes; every lane ends with the row max.
+    m = max(m, subgroupShuffleXor(m, 16u));
+    m = max(m, subgroupShuffleXor(m, 8u));
+    m = max(m, subgroupShuffleXor(m, 4u));
+    m = max(m, subgroupShuffleXor(m, 2u));
+    m = max(m, subgroupShuffleXor(m, 1u));
+
+    float row_max = m;
+    if (has_sink && sink_value > row_max) {
+      row_max = sink_value;
+    }
+
+    // Exp-sum scan, same per-virtual-lane accumulation order. The scalar
+    // kernel adds the sink term to thread 0's accumulator before the
+    // tree, so physical lane 0 adds it to its k=0 slot here.
+    if (cached) {
+      for (uint k = 0u; k < 8u; ++k) {
+        float local_sum = 0.0;
+        for (uint j = 0u; j < 2u; ++j) {
+          uint index = lane + 32u * k + 256u * j;
+          if (index < valid) {
+            local_sum += exp(cache[k][j] - row_max);
+          }
+        }
+        acc[k] = local_sum;
+      }
+    } else {
+      for (uint k = 0u; k < 8u; ++k) {
+        float local_sum = 0.0;
+        for (uint index = lane + 32u * k; index < valid; index += 256u) {
+          local_sum +=
+              exp(LOAD_VALUE(input_data.values[start + index]) - row_max);
+        }
+        acc[k] = local_sum;
+      }
+    }
+    if (has_sink && lane == 0u) {
+      acc[0] += exp(sink_value - row_max);
+    }
+    acc[0] += acc[4];
+    acc[1] += acc[5];
+    acc[2] += acc[6];
+    acc[3] += acc[7];
+    acc[0] += acc[2];
+    acc[1] += acc[3];
+    float s = acc[0] + acc[1];
+    s += subgroupShuffleXor(s, 16u);
+    s += subgroupShuffleXor(s, 8u);
+    s += subgroupShuffleXor(s, 4u);
+    s += subgroupShuffleXor(s, 2u);
+    s += subgroupShuffleXor(s, 1u);
+
+    const float normalizer = 1.0 / s;
+    if (cached) {
+      for (uint k = 0u; k < 8u; ++k) {
+        for (uint j = 0u; j < 2u; ++j) {
+          uint index = lane + 32u * k + 256u * j;
+          if (index < row_length) {
+            float value = index < valid
+                ? exp(cache[k][j] - row_max) * normalizer
+                : 0.0;
+            output_data
+                .values[params.output_offset + row * row_length + index] =
+                STORE_VALUE(value);
+          }
+        }
+      }
+    } else {
+      for (uint k = 0u; k < 8u; ++k) {
+        for (uint index = lane + 32u * k; index < row_length;
+             index += 256u) {
+          float value = index < valid
+              ? exp(LOAD_VALUE(input_data.values[start + index]) - row_max) *
+                  normalizer
+              : 0.0;
+          output_data
+              .values[params.output_offset + row * row_length + index] =
+              STORE_VALUE(value);
+        }
+      }
+    }
+  }
+}

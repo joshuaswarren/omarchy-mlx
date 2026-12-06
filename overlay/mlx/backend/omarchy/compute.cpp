@@ -232,6 +232,9 @@
 #include "softmax_bf16.h"
 #include "softmax_f16.h"
 #include "softmax_f32.h"
+#include "fast_softmax_bf16_sg.h"
+#include "fast_softmax_f16_sg.h"
+#include "fast_softmax_f32_sg.h"
 #include "sort_bf16.h"
 #include "sort_f16.h"
 #include "sort_f32.h"
@@ -1310,6 +1313,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {softmax_f16, softmax_f16_size};
     case ComputeKernel::SoftmaxBF16:
       return {softmax_bf16, softmax_bf16_size};
+    case ComputeKernel::FastSoftmaxF32Sg:
+      return {fast_softmax_f32_sg, fast_softmax_f32_sg_size};
+    case ComputeKernel::FastSoftmaxF16Sg:
+      return {fast_softmax_f16_sg, fast_softmax_f16_sg_size};
+    case ComputeKernel::FastSoftmaxBF16Sg:
+      return {fast_softmax_bf16_sg, fast_softmax_bf16_sg_size};
     case ComputeKernel::LogSumExpF32:
       return {logsumexp_f32, logsumexp_f32_size};
     case ComputeKernel::LogSumExpF16:
@@ -4265,6 +4274,10 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::Qwen4RouterScoresF32:
     // Multi-WG barrier-free coalesced GDN decode (4 subgroups x 32 lanes).
     case ComputeKernel::GatedDeltaDecodeBF16Sg32:
+    // 128-lane workgroups (four 32-lane subgroups, four rows per WG).
+    case ComputeKernel::FastSoftmaxF32Sg:
+    case ComputeKernel::FastSoftmaxF16Sg:
+    case ComputeKernel::FastSoftmaxBF16Sg:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and

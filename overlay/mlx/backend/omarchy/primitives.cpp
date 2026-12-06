@@ -3498,11 +3498,63 @@ void dispatch_softmax(
       omarchy::ComputeKernel::SoftmaxF32,
       omarchy::ComputeKernel::SoftmaxF16,
       omarchy::ComputeKernel::SoftmaxBF16);
+  // Zero-barrier subgroup-32 softmax (fast_softmax_sg.comp): mirrors the
+  // scalar kernel's 256-lane max/sum trees with 8 virtual lanes per
+  // physical lane, four rows per 128-thread workgroup, bit-identical.
+  // MLX_OMARCHY_SOFTMAX_SG=0 restores softmax_suffix.comp.
+  const char* sm_sg_env = omarchy::env_str("MLX_OMARCHY_SOFTMAX_SG");
+  const bool sm_sg_allowed =
+      sm_sg_env == nullptr || sm_sg_env[0] != '0';
+  const auto& sm_caps = encoder.device().capabilities();
+  const auto& sm_hw = encoder.device().hardware_capabilities();
+  const bool sm_16bit =
+      (out.dtype() == float16 || out.dtype() == bfloat16)
+          ? sm_caps.storage_buffer_16bit_access
+          : true;
+  // Measured admission (G13C): the sg kernel caches rows up to 512
+  // elements in registers (3 input passes -> 1). 16-bit dtypes win at
+  // every row count there; f32 wins up to 384 but is a small loss at
+  // 512-wide once the grid exceeds ~128K rows, so it caps at 384. Below
+  // ~512 output rows the coarser workgroups cost a few percent.
+  const bool sm_sg_shape =
+      row_length <= 512u && output_size >= 512u &&
+      (out.dtype() != float32 || row_length <= 384u);
+  const bool sm_sg_ready =
+      sm_sg_allowed && sm_sg_shape && sm_16bit &&
+      (sm_caps.subgroup_size == 32u ||
+       sm_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (sm_caps.subgroup_operations &
+       (VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT)) ==
+          (VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT);
+  uint32_t dispatch_groups =
+      std::min(output_size, omarchy::kMaxComputeGroupCountX);
+  if (sm_sg_ready) {
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        sm_caps,
+        true,
+        "FastSoftmaxSg",
+        "subgroup_size==32||pin32_wg>=128+subgroup_ops_mask[BASIC|SHUFFLE]",
+        (sm_hw.subgroup_size == 32u ||
+         sm_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+            (sm_hw.subgroup_operations &
+             (VK_SUBGROUP_FEATURE_BASIC_BIT |
+              VK_SUBGROUP_FEATURE_SHUFFLE_BIT)) ==
+                (VK_SUBGROUP_FEATURE_BASIC_BIT |
+                 VK_SUBGROUP_FEATURE_SHUFFLE_BIT));
+    kernel = select_float_kernel(
+        out.dtype(),
+        omarchy::ComputeKernel::FastSoftmaxF32Sg,
+        omarchy::ComputeKernel::FastSoftmaxF16Sg,
+        omarchy::ComputeKernel::FastSoftmaxBF16Sg);
+    dispatch_groups = std::min(
+        (output_size + 3u) / 4u, omarchy::kMaxComputeGroupCountX);
+  }
   encoder.dispatch_compute(
       kernel,
       bindings,
       params,
-      std::min(output_size, omarchy::kMaxComputeGroupCountX));
+      dispatch_groups);
 }
 
 // The general-axis reduction family: integer dtypes, Any/All, and every

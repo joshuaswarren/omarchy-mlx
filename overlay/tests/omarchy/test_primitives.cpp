@@ -8693,3 +8693,93 @@ TEST_CASE("int8 comparisons read one byte per element") {
   }
   CHECK(all(equal(a, a, stream), stream).item<bool>());
 }
+
+TEST_CASE("FastSoftmaxSg is bit-identical to softmax_suffix across dtypes") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps =
+      omarchy::get_command_encoder(stream).device().capabilities();
+  constexpr VkSubgroupFeatureFlags kSgOps =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+  const bool sg_ready =
+      caps.storage_buffer_16bit_access &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (caps.subgroup_operations & kSgOps) == kSgOps;
+
+
+  const Dtype dtypes[] = {float32, bfloat16, float16};
+  const Shape shapes[] = {
+      {997, 384}, {513, 96}, {2048, 128}, {4096, 512}, {8192, 1024}};
+  for (int di = 0; di < 3; ++di) {
+    for (const Shape& shape : shapes) {
+      size_t rows = shape[0], cols = shape[1];
+      std::vector<float> x_host(rows * cols);
+      for (size_t i = 0; i < x_host.size(); ++i) {
+        x_host[i] =
+            std::sin(static_cast<float>(i) * 0.017f) * 4.0f +
+            std::cos(static_cast<float>(i) * 0.0031f);
+      }
+      array x = astype(
+          array(x_host.data(), {static_cast<int>(rows),
+                                static_cast<int>(cols)},
+                float32),
+          dtypes[di],
+          stream);
+      x.eval();
+
+      std::vector<float> ref_bits, sg_bits;
+      int64_t ref_kernel = -1, sg_kernel = -1;
+      setenv("MLX_OMARCHY_SOFTMAX_SG", "0", 1);
+      {
+        array y = softmax(x, std::vector<int>{-1}, false, stream);
+        y.eval();
+        omarchy::get_command_encoder(stream).synchronize();
+        ref_kernel =
+            omarchy::trace::counters().last_dispatched_kernel.load();
+        ref_bits = readback_f32(stream, y);
+      }
+      setenv("MLX_OMARCHY_SOFTMAX_SG", "1", 1);
+      {
+        array y = softmax(x, std::vector<int>{-1}, false, stream);
+        y.eval();
+        omarchy::get_command_encoder(stream).synchronize();
+        sg_kernel =
+            omarchy::trace::counters().last_dispatched_kernel.load();
+        sg_bits = readback_f32(stream, y);
+      }
+      unsetenv("MLX_OMARCHY_SOFTMAX_SG");
+      REQUIRE_EQ(sg_bits.size(), ref_bits.size());
+      // The f32 readback of a 16-bit output is injective, so equal f32
+      // values prove equal storage bits.
+      for (size_t i = 0; i < ref_bits.size(); ++i) {
+        if (sg_bits[i] != ref_bits[i]) {
+          FAIL_CHECK("FastSoftmaxSg bits differ dtype="
+                     << di << " shape=" << rows << "x" << cols
+                     << " idx=" << i << " got=" << sg_bits[i]
+                     << " ref=" << ref_bits[i]);
+          break;
+        }
+      }
+      if (sg_ready) {
+        const bool admitted =
+            cols <= 512 && rows >= 512 &&
+            (dtypes[di] != float32 || cols <= 384);
+        const auto want = admitted
+            ? (dtypes[di] == float32
+                   ? omarchy::ComputeKernel::FastSoftmaxF32Sg
+                   : dtypes[di] == float16
+                         ? omarchy::ComputeKernel::FastSoftmaxF16Sg
+                         : omarchy::ComputeKernel::FastSoftmaxBF16Sg)
+            : (dtypes[di] == float32
+                   ? omarchy::ComputeKernel::SoftmaxF32
+                   : dtypes[di] == float16
+                         ? omarchy::ComputeKernel::SoftmaxF16
+                         : omarchy::ComputeKernel::SoftmaxBF16);
+        CHECK_EQ(sg_kernel, static_cast<int64_t>(want));
+      }
+    }
+  }
+}

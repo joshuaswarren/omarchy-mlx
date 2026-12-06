@@ -2250,6 +2250,14 @@ enum class ComputeKernel : uint16_t {
   // 256-thread shared-memory tree with 8 virtual lanes per physical lane.
   // Appended before Count.
   FastRmsNormBF16Sg,
+  // Zero-barrier subgroup-32 softmax over the last axis for any
+  // row_length (shaders/fast_softmax_sg.comp, 4x subgroup-32, 4 rows per
+  // workgroup): mirrors softmax_suffix.comp's 256-thread shared-memory
+  // max/sum trees with 8 virtual lanes per physical lane. Appended
+  // before Count.
+  FastSoftmaxF32Sg,
+  FastSoftmaxF16Sg,
+  FastSoftmaxBF16Sg,
   Count,
 };
 
