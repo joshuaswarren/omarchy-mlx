@@ -33,6 +33,9 @@
 | 512           | 730.18          | 752.22          | 1.03x |
 | 1024          | 675.40          | 796.16          | 1.18x |
 | 2048          | 1540.62         | 1707.07         | 1.11x |
-| 4096          | (leg in flight) | (leg in flight) | —     |
+| 4096          | 1281.79         | 1330.62         | 1.04x |
 
-Decode ~40–48 t/s at every size, unchanged across arms.
+Decode ~33–48 t/s at every size, unchanged across arms. The pp4096
+legs ran under queue nonce `525abf2138339de6098377402c0351aa`
+(GPU-WATCH rc=0); greedy IDs bit-identical across the two arms
+(`683bc79b434e3513`). N64 never loses at any measured size.
