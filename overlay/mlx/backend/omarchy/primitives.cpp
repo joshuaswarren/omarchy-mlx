@@ -25188,6 +25188,79 @@ void GdnConvDeltaUpdate::eval_gpu(
       1);
 }
 
+void HcResidualMix::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const int hc = hc_;
+  const int lowrank = lowrank_;
+  const uint32_t hd = static_cast<uint32_t>(inputs.at(0).shape(-1));
+  const uint32_t d = hd / static_cast<uint32_t>(hc);
+  // Stage buffers between the two fused dispatches.
+  array normed(Shape{static_cast<int>(hd)}, bfloat16, nullptr, {});
+  array u(Shape{lowrank}, bfloat16, nullptr, {});
+  normed.set_data(allocate_omarchy(normed.nbytes()));
+  u.set_data(allocate_omarchy(u.nbytes()));
+  encoder.add_temporary(normed);
+  encoder.add_temporary(u);
+  array& mixed = outputs.at(0);
+  array& inject = outputs.at(1);
+  mixed.set_data(allocate_omarchy(mixed.nbytes()));
+  inject.set_data(allocate_omarchy(inject.nbytes()));
+  omarchy::ComputeParams p{};
+  p.shape[0] = d;
+  p.shape[1] = static_cast<uint32_t>(hc);
+  p.shape[2] = static_cast<uint32_t>(lowrank);
+  p.shape[3] = 32u;                 // K1 workgroup count (8192/32 = 256)
+  p.matrix_m = static_cast<uint32_t>(lowrank + hc);
+  p.matrix_n = hd;
+  p.matrix_k = hd / 64u;
+  p.lhs_offset = checked_item_offset(inputs.at(0), hd, tag, mixed);
+  p.rhs_offset = checked_item_offset(inputs.at(1), hd, tag, mixed);
+  p.flags = 32u * 8u;               // total subgroup count for row spread
+  p.alpha = eps_;
+  std::array<omarchy::ComputeBinding, 8> down_bindings{
+      binding(inputs.at(0)),
+      binding(inputs.at(1)),
+      binding(inputs.at(2)),
+      binding(inputs.at(3)),
+      binding(inputs.at(4)),
+      binding(normed),
+      binding(u),
+      binding(inject)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::HcMixDownGateBF16,
+      down_bindings,
+      p,
+      32u,
+      1,
+      1);
+  omarchy::ComputeParams p2{};
+  const uint32_t isw = 256u / static_cast<uint32_t>(hc);
+  p2.shape[0] = d;
+  p2.shape[1] = static_cast<uint32_t>(hc);
+  p2.shape[2] = isw;                // i-stripe width per workgroup
+  p2.matrix_m = hd;
+  p2.matrix_n = static_cast<uint32_t>(lowrank);
+  p2.matrix_k = static_cast<uint32_t>(lowrank / 64);
+  std::array<omarchy::ComputeBinding, 6> up_bindings{
+      binding(u),
+      binding(normed),
+      binding(inputs.at(5)),
+      binding(inputs.at(6)),
+      binding(inputs.at(7)),
+      binding(mixed)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::HcMixUpCombineBF16,
+      up_bindings,
+      p2,
+      d / isw,
+      1,
+      1);
+}
+
 bool LayerNorm::use_fallback(Stream s) {
   // Issue 1023: the fused Vulkan kernel is unreachable on a CPU stream,
   // so the old unconditional false left mlx core's bare NYI as the only
