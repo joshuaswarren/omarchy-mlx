@@ -1709,7 +1709,7 @@ inline int qmv_small_t_default_part(const std::string& device_name) {
 // and 3-bit (group 64) — share one kernel template: a 256-lane workgroup
 // whose subgroup-uniform SSBO reads (SCALE_WORD/BIAS_WORD) returned 0
 // from lanes 128-255 under the mesa#737 uniform-load defect. The defect
-// is gone on Borealis 26.3.0-devel git-6f9c4c547a8 (aurora post-#1688):
+// is gone on Borealis 26.3.0-devel git-6f9c4c547a (aurora post-#1688):
 // measured end-to-end on the M6, Qwen1.5-MoE-A2.7B 4-bit decode —
 // ~82 reps x 16 tokens, greedy ids identical to the scalar route
 // (tokhash c7861c6921639a4d), tg 1.4 -> ~20 tok/s; elementwise diff vs
@@ -1719,9 +1719,10 @@ inline int qmv_small_t_default_part(const std::string& device_name) {
 // on G18G (mesa#737 dead): measured on the post-#1688 aurora-wip build
 // only. Each new driver build re-verifies before its sha joins the set —
 // an unlisted or sha-less build keeps the scalar kernel (fails closed to
-// correct output, slower).
+// correct output, slower). driverInfo truncates the commit id to ten hex
+// chars (git-6f9c4c547a), so the match is a prefix on the reported sha.
 inline bool gather_qmm_sub_driver_fixed(const std::string& driver_sha) {
-  return driver_sha == "6f9c4c547a8";
+  return driver_sha.rfind("6f9c4c547a", 0) == 0;
 }
 // MLX_OMARCHY_GATHER_QMM_SUB=1 forces the route on for bisection;
 // =0 forces it off everywhere, as before. Pure.

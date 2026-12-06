@@ -7262,24 +7262,24 @@ TEST_CASE("gather_qmm fp subgroup decode defaults off on G18G") {
 
 TEST_CASE("gather_qmm affine and q3 subgroup decodes gate G18G on the fixed driver") {
   // mesa#737's uniform-load defect is dead on the Borealis
-  // 6f9c4c547a8 driver: the subgroup route matches the scalar kernel on
+  // 6f9c4c547a driver: the subgroup route matches the scalar kernel on
   // G18G (identical tokhash over ~1300 decode tokens; elementwise diff
   // is reassociation-level), so the affine and q3 routes default on for
   // G18G only when the driver sha is a verified-fixed build. Older or
   // sha-less drivers keep the scalar kernel (fails closed).
   EnvGuard guard("MLX_OMARCHY_GATHER_QMM_SUB");
   unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
-  CHECK(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)", "6f9c4c547a8"));
+  CHECK(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)", "6f9c4c547a"));
   CHECK_FALSE(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)", ""));
   CHECK_FALSE(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)", "439dc032d7"));
   CHECK(omarchy::gather_qmm_sub_default_part("Apple M1 (G13G B1)", ""));
   CHECK(omarchy::gather_qmm_sub_default_part("Apple M4 (G16G B1)", ""));
   setenv("MLX_OMARCHY_GATHER_QMM_SUB", "0", 1);
-  CHECK_FALSE(omarchy::gather_qmm_sub_default_part("Apple M1 (G13G B1)", "6f9c4c547a8"));
+  CHECK_FALSE(omarchy::gather_qmm_sub_default_part("Apple M1 (G13G B1)", "6f9c4c547a"));
   setenv("MLX_OMARCHY_GATHER_QMM_SUB", "1", 1);
   CHECK(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)", ""));
   unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
-  CHECK(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)", "6f9c4c547a8"));
+  CHECK(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)", "6f9c4c547a"));
 }
 
 TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") {

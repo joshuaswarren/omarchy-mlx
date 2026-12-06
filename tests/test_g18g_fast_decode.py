@@ -70,7 +70,7 @@ class CorrectnessExclusionsHold(unittest.TestCase):
         # G18G defaults on only for a verified-fixed driver sha (mesa#737).
         self.assertIn("gather_qmm_sub_driver_fixed", body)
         fixed = _gate_body("gather_qmm_sub_driver_fixed")
-        self.assertIn('"6f9c4c547a8"', fixed)
+        self.assertIn('"6f9c4c547a"', fixed)
 
     def test_gdn_conv_delta_norm_still_off(self):
         body = _gate_body("gdn_conv_delta_norm_default_part")
