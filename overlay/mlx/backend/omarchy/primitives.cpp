@@ -14195,7 +14195,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         // RADV RDNA3 experiment: STEP_K=64 halves the staged-K barrier
         // count against the NVIDIA-tuned 32 default (w7G's route gate).
         uint32_t c16_rows = omarchy::qmm_cmat16_rows_default();
-        uint32_t c16_step_k = 64u;
+        uint32_t c16_step_k = omarchy::qmm_cmat16_stepk_requested();
         const uint32_t c16_lanes = omarchy::qmm_cmat16_lanes(c16_rows);
         if (c16_lanes > coopmat_caps.max_compute_work_group_invocations ||
             c16_lanes > coopmat_caps.max_compute_work_group_size[0] ||
