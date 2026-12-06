@@ -27711,13 +27711,16 @@ void ScaledDotProductAttention::eval_gpu(
   std::optional<omarchy::SdpaDecodeMaskLayout> decode_mask;
   omarchy::ComputeBinding mask_binding{};
   if (inputs.size() == 4 && !has_sinks_ && !do_causal_ &&
-      batch == 2 && q_len == 1 && head_dim == 128 && decode_bf16_probe &&
+      batch >= 2 && q_len == 1 && head_dim == 128 && decode_bf16_probe &&
       !bf16_fast && encoder.device().compute().binding_limit() >= 5 &&
       omarchy::sdpa_decode_mask_fused_enabled(
           omarchy::env_str("MLX_OMARCHY_SDPA_DECODE_BOOL_MASK"))) {
     const auto& mask = get_additive_mask(bfloat16);
+    // A [batch, 1, 1, K] mask (mlx_lm's left-padded batched decode shape)
+    // broadcasts over heads: pass head stride 0 so every head reads row 0.
     if (mask.dtype() == bfloat16 && mask.ndim() == 4 &&
-        mask.shape(0) == batch && mask.shape(1) == heads &&
+        mask.shape(0) == batch &&
+        (mask.shape(1) == heads || mask.shape(1) == 1) &&
         mask.shape(2) == 1 && mask.shape(3) == k_len && k_len > 0 &&
         mask.offset() >= 0 && mask.offset() % mask.itemsize() == 0) {
       const auto offset = static_cast<uint64_t>(mask.offset());
@@ -27725,7 +27728,9 @@ void ScaledDotProductAttention::eval_gpu(
       if (offset < mask_binding.range) {
         decode_mask = omarchy::sdpa_decode_mask_layout(
             offset / mask.itemsize(), (mask_binding.range - offset) / mask.itemsize(),
-            mask.strides()[0], mask.strides()[1], mask.strides()[3],
+            mask.strides()[0],
+            mask.shape(1) == 1 ? int64_t{0} : mask.strides()[1],
+            mask.strides()[3],
             batch, heads, k_len);
       }
     }
