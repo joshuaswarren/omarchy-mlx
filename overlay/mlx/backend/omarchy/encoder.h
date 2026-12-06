@@ -215,6 +215,7 @@ inline constexpr BatchWorkCalibration kBatchWorkCalibration[] = {
     {"G17P", 5000},  // A18 Pro (MacBook Neo, 8 GB, 5 GPU cores), Borealis Mesa c208afc352: equals the fallback. Qwen3-4B submission p50 4.35 ms, p99 24.8 ms, max 47.2 ms; 8000 would raise the p99 to 48.9 ms (same receipt)
     {"G18G", UINT64_MAX},  // M6, uncapped: one submit per decode token. On the 4096e module the 40000 row mid-token submit boundary cost ~10% of 2B decode (6.49 -> 7.21 tok/s at one submit, ids identical; receipts/2026-11-23-g621-batch-budget-submits). The board runs headless, so the #19 stutter cap does not bind; node and byte budgets still bound large graphs.
     {"RTX 5060 Ti", 40000},  // NVIDIA RTX 5060 Ti 16 GB, driver 615.78.08, opt-in VRAM activations, no display attached: one command buffer per Qwen3-4B decode token, decode +5.8% at 256 tokens (+8.2% from token 6) against 5000, ids identical; decode buffer 9.68 ms p50, load/prefill p99 unchanged at 17.4 ms (receipts/2026-11-21-rtx-5060ti-batch-work)
+    {"B60", 120000},  // Intel Arc Pro B60 24 GB (BMG G21), xe on kernel 7.3.0-2-20261110.1-lab-ARCH, headless compute card: at the 5000 fallback an Inkling-2-Mini decode token split across ~58 submissions (dispatch census); 120000 folds the step into ~2 submits, +48% decode in the interleaved ABBA (8.8 -> 13.05 tok/s median, uncapped =0 won on paper but a rep hit VK_ERROR_DEVICE_LOST), greedy token ids identical to the 5000 arm on every rep (receipts/2026-12-06-b60-batch-work).
 };
 inline constexpr uint64_t kBatchWorkBudget = 40000;
 

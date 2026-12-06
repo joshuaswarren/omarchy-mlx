@@ -933,6 +933,15 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(omarchy::calibrated_batch_work("NVIDIA GeForce RTX 5060 Ti") == 40000);
   CHECK(omarchy::calibrated_batch_work("NVIDIA GeForce RTX 4090") == 0);
 
+  // The B60 row (Intel Arc Pro B60, xe, headless 24 GB compute card)
+  // takes 120000: the 5000 fallback split one Inkling-2-Mini decode
+  // token across ~58 submissions; 120000 folds the step into ~2, +48%
+  // decode at identical greedy ids (receipts/2026-12-06-b60-batch-work).
+  CHECK(omarchy::calibrated_batch_work(
+            "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)") == 120000);
+  CHECK(omarchy::calibrated_batch_work(
+            "Intel(R) Arc(tm) B580 Graphics") == 0);
+
   // Nothing calibrated matches an unknown device.
   CHECK(omarchy::calibrated_batch_work("llvmpipe (LLVM 19.1.0, 256 bits)") == 0);
 
