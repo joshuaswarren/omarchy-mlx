@@ -5288,6 +5288,72 @@ TEST_CASE("temp sampling chain runs the vocab-wide categorical on device") {
 }
 
 
+TEST_CASE("fused categorical matches composed sampling bit for bit") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  array key = random::key(0x5eedu);
+  // Single chunk, the 4096 boundary, multi-chunk, and a decode-scale
+  // vocab. Sizes below 256 still fill the kernel's 256-thread block.
+  // The {rows, n} pairs also cover the batched last-axis branch.
+  const std::vector<std::pair<int, int>> cases{
+      {1, 1}, {1, 7}, {1, 255}, {1, 256}, {1, 4096},
+      {1, 4097}, {1, 8192}, {1, 32000},
+      {4, 32000}, {3, 4097}, {2, 255}, {7, 61}};
+  for (auto [rows, n] : cases) {
+    // Repeating pattern: negatives, exact duplicate values (tie order),
+    // a -inf, and two NaNs at different challenge positions.
+    std::vector<float> lv(n);
+    for (int index = 0; index < n; ++index) {
+      lv[index] =
+          (static_cast<float>((index * 37) % 97) - 48.0f) * 0.25f;
+    }
+    if (n > 5) {
+      lv[3] = -std::numeric_limits<float>::infinity();
+      lv[4] = std::numeric_limits<float>::quiet_NaN();
+      lv[n / 2] = std::numeric_limits<float>::quiet_NaN();
+    }
+    for (Dtype dt : {float32, float16, bfloat16}) {
+      array logits = astype(
+          array(lv.begin(), Shape{rows, n}, float32), dt, stream);
+
+      setenv("MLX_OMARCHY_CATEGORICAL_FUSED", "0", 1);
+      auto composed_dispatches =
+          omarchy::trace::counters().vk_compute_dispatches.load();
+      array composed = random::categorical(logits, -1, key, stream);
+      composed.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t composed_count =
+          omarchy::trace::counters().vk_compute_dispatches.load() -
+          composed_dispatches;
+
+      setenv("MLX_OMARCHY_CATEGORICAL_FUSED", "1", 1);
+      auto fused_dispatches =
+          omarchy::trace::counters().vk_compute_dispatches.load();
+      array fused = random::categorical(logits, -1, key, stream);
+      fused.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t fused_count =
+          omarchy::trace::counters().vk_compute_dispatches.load() -
+          fused_dispatches;
+
+      REQUIRE_EQ(fused.size(), composed.size());
+      REQUIRE_EQ(fused.dtype(), uint32);
+      // The fused arm is the chunk kernel plus ArgReduceCombine: it
+      // must actually dispatch, and strictly fewer times than the
+      // composed elementwise chain.
+      CHECK_EQ(fused_count, 2u);
+      CHECK(fused_count < composed_count);
+      for (size_t r = 0; r < composed.size(); ++r) {
+        CHECK_EQ(fused.data<uint32_t>()[r], composed.data<uint32_t>()[r]);
+      }
+    }
+  }
+  unsetenv("MLX_OMARCHY_CATEGORICAL_FUSED");
+}
+
+
 // Reference transcribed from pinned mlx/backend/metal/kernels/quantized.h.
 // This is not an independent M1 execution oracle or the CPU quantizer contract.
 struct HostQuantizedWeights {

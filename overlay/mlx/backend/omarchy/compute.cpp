@@ -235,6 +235,9 @@
 #include "fast_softmax_bf16_sg.h"
 #include "fast_softmax_f16_sg.h"
 #include "fast_softmax_f32_sg.h"
+#include "categorical_gumbel_chunk_f32.h"
+#include "categorical_gumbel_chunk_f16.h"
+#include "categorical_gumbel_chunk_bf16.h"
 #include "sort_bf16.h"
 #include "sort_f16.h"
 #include "sort_f32.h"
@@ -1320,6 +1323,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {fast_softmax_f16_sg, fast_softmax_f16_sg_size};
     case ComputeKernel::FastSoftmaxBF16Sg:
       return {fast_softmax_bf16_sg, fast_softmax_bf16_sg_size};
+    case ComputeKernel::CategoricalGumbelChunkF32:
+      return {categorical_gumbel_chunk_f32, categorical_gumbel_chunk_f32_size};
+    case ComputeKernel::CategoricalGumbelChunkF16:
+      return {categorical_gumbel_chunk_f16, categorical_gumbel_chunk_f16_size};
+    case ComputeKernel::CategoricalGumbelChunkBF16:
+      return {categorical_gumbel_chunk_bf16, categorical_gumbel_chunk_bf16_size};
     case ComputeKernel::LogSumExpF32:
       return {logsumexp_f32, logsumexp_f32_size};
     case ComputeKernel::LogSumExpF16:

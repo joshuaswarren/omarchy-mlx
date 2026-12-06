@@ -1,0 +1,194 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused categorical sampler, phase 1: one workgroup per chunk of the
+// logits row emits a (value, index) argmax partial over
+// gumbel(key) + logits. Replaces the composed RandomBits + uniform +
+// log + neg + log + neg + add + ArgReduceChunk chain — one storage pass
+// over the logits instead of a dozen.
+//
+// Bit-exactness contract with the composed path: the threefry2x32 hash,
+// the (key, counter) -> word mapping, and the element lane selection
+// mirror random_bits.comp exactly (width 4, one key); the uniform map
+// min(float(bits) / float(0xFFFFFFFFu), nextafter(1, 0)) uses the same
+// correctly-rounded division the elementwise Divide kernel runs; gumbel
+// is -log(-log(u)) with the same natural-log builtin; the add promotes
+// 16-bit logits to float32 the same way the elementwise chain does; the
+// (value, index) challenges copy argreduce_chunk.comp verbatim so NaN,
+// tie, and signed-zero cases pick the same index.
+
+#version 460
+
+#ifdef USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define STORAGE_TYPE float16_t
+#define LOAD_VALUE(x) float(x)
+#elif defined(USE_BF16)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define STORAGE_TYPE uint16_t
+#define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
+#else
+#define STORAGE_TYPE float
+#define LOAD_VALUE(x) float(x)
+#endif
+
+layout(local_size_x = 256) in;
+
+struct Partial {
+  float value;
+  uint index;
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer Keys {
+  uint values[];
+} keys_data;
+layout(set = 0, binding = 1, std430) readonly buffer Input {
+  STORAGE_TYPE values[];
+} input_data;
+layout(set = 0, binding = 2, std430) writeonly buffer Partials {
+  Partial values[];
+} partial_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+} params;
+
+shared float block_values[256];
+shared uint block_indices[256];
+
+uvec2 threefry2x32(uvec2 key, uvec2 count) {
+  const uint rotations[8] = uint[8](
+      13u, 15u, 26u, 6u, 17u, 29u, 16u, 24u);
+  uint ks[3];
+  ks[0] = key.x;
+  ks[1] = key.y;
+  ks[2] = key.x ^ key.y ^ 0x1BD11BDAu;
+
+  count.x += ks[0];
+  count.y += ks[1];
+
+  for (int i = 0; i < 5; ++i) {
+    for (int j = 0; j < 4; ++j) {
+      uint r = rotations[(i & 1) * 4 + j];
+      count.x += count.y;
+      count.y = (count.y << r) | (count.y >> (32u - r));
+      count.y ^= count.x;
+    }
+    count.x += ks[(i + 1) % 3];
+    count.y += ks[(i + 2) % 3] + uint(i) + 1u;
+  }
+  return count;
+}
+
+bool challenges(float next, float incumbent) {
+  return isnan(next) ? !isnan(incumbent)
+                     : (!isnan(incumbent) && next > incumbent);
+}
+
+bool challenges_at(
+    float next, float incumbent, uint next_index, uint incumbent_index) {
+  return isnan(next)
+      ? (!isnan(incumbent) || next_index < incumbent_index)
+      : (!isnan(incumbent) &&
+         (next > incumbent ||
+          (next == incumbent && next_index < incumbent_index)));
+}
+
+void main() {
+  uint thread = gl_LocalInvocationID.x;
+  // reduce_size is the per-row draw length V; lhs_size is the flat
+  // element span rows * V the single-key threefry schedule walks.
+  // Workgroup x = row * chunks + chunk, the partial layout
+  // argreduce_combine.comp reads.
+  uint row_len = params.reduce_size;
+  uint total = params.lhs_size;
+  uint chunks = params.matrix_n;
+  uint chunk = gl_WorkGroupID.x % chunks;
+  uint row = gl_WorkGroupID.x / chunks;
+  uint chunk_length = params.matrix_m;
+  uint begin = chunk * chunk_length;
+  uint end = min(begin + chunk_length, row_len);
+
+  uvec2 key = uvec2(
+      keys_data.values[params.rhs_offset],
+      keys_data.values[params.rhs_offset + 1u]);
+
+  // random_bits.comp's counter schedule for one key, width 4: word g of
+  // total is fed by counter pair (g, g + half + (even ? 0 : 1)) for
+  // g < half (.x out), (g - half, g) for even g >= half (.y out),
+  // (half, 0) for the odd middle word (.x out), and (g - half - 1, g)
+  // for the rest (.y out).
+  uint half_count = total / 2u;
+  bool even = (total & 1u) == 0u;
+
+  float local_value = uintBitsToFloat(0xff800000u);
+  uint local_index = 0u;
+  for (uint k = 0u; k < 16u; ++k) {
+    uint i = begin + thread + k * 256u;
+    if (i >= end) {
+      continue;
+    }
+    uint g = row * row_len + i;
+    uvec2 counter;
+    bool use_first;
+    if (g < half_count) {
+      counter = uvec2(g, g + half_count + (even ? 0u : 1u));
+      use_first = true;
+    } else if (even) {
+      counter = uvec2(g - half_count, g);
+      use_first = false;
+    } else if (g == half_count) {
+      counter = uvec2(half_count, 0u);
+      use_first = true;
+    } else {
+      counter = uvec2(g - half_count - 1u, g);
+      use_first = false;
+    }
+    uvec2 bits = threefry2x32(key, counter);
+    uint bits_out = use_first ? bits.x : bits.y;
+    float u = min(float(bits_out) / float(0xFFFFFFFFu),
+                  uintBitsToFloat(0x3F7FFFFFu));
+    float v = -log(-log(u)) + LOAD_VALUE(input_data.values[
+        params.lhs_offset + g]);
+    if (challenges(v, local_value)) {
+      local_value = v;
+      local_index = i;
+    }
+  }
+  block_values[thread] = local_value;
+  block_indices[thread] = local_index;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (thread < stride) {
+      float mine = block_values[thread];
+      uint mine_i = block_indices[thread];
+      float theirs = block_values[thread + stride];
+      uint theirs_i = block_indices[thread + stride];
+      if (challenges_at(theirs, mine, theirs_i, mine_i)) {
+        block_values[thread] = theirs;
+        block_indices[thread] = theirs_i;
+      }
+    }
+    barrier();
+  }
+  if (thread == 0u) {
+    partial_data.values[gl_WorkGroupID.x] =
+        Partial(block_values[0], block_indices[0]);
+  }
+}
