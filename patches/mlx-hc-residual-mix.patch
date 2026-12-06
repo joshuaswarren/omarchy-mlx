@@ -109,7 +109,7 @@
      const array& keys,
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -913,6 +913,88 @@
+@@ -913,6 +913,94 @@
    float norm_eps_;
  };
  
@@ -177,6 +177,12 @@
 +        in[7].shape(0) != hd || in[7].shape(1) != lowrank / 64 ||
 +        in[1].ndim() != 1 || in[1].shape(0) != hd;
 +  }
++  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override {
++    throw std::runtime_error("NYI");
++  }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override;
 +  int lowrank() const {
 +    return lowrank_;
 +  }
