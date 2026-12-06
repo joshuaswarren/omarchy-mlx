@@ -777,6 +777,22 @@ Buffer VulkanAllocator::malloc(size_t size) {
     alloc_result =
         dt.AllocateMemory(dev.handle(), &mai, nullptr, &buf->memory);
   }
+  if ((alloc_result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+       alloc_result == VK_ERROR_OUT_OF_HOST_MEMORY) &&
+      buf->device_local) {
+    // UMA overflow policy: heap[0] (DEVICE_LOCAL) exhausted while the
+    // sysmem heap has room — re-select a host-visible type and free the
+    // device-local slot instead of throwing. (35B oQ4e-mtp on G13C hit
+    // exactly this: heap[0] 21 GiB budget vs a ~20 GB weight load.)
+    const uint32_t host_type = find_memory_type(
+        reqs.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    if (host_type != UINT32_MAX) {
+      type_index = host_type;
+      buf->device_local = false;
+      mai.memoryTypeIndex = host_type;
+      alloc_result = VK_SUCCESS;
+    }
+  }
   if (alloc_result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
       alloc_result == VK_ERROR_OUT_OF_HOST_MEMORY) {
     if (const uint64_t submitted = dev.completions().last_reserved();
