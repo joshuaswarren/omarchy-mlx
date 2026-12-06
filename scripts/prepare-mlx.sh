@@ -381,6 +381,13 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-hc-residual-mix.patch"
 
+# Deferred eval: mx.eval / mx.async_eval run on the GPU stream's scheduler
+# thread so the frontend builds the next graph while the backend records
+# (overlay/mlx/backend/omarchy/deferred_eval.*). Against the fully patched
+# transforms.cpp.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-eval-deferred-omarchy.patch"
+
 rm -rf "$SOURCE_DIR"
 mv "$STAGING_DIR" "$SOURCE_DIR"
 trap - EXIT

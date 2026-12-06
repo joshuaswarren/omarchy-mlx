@@ -1,0 +1,37 @@
+--- a/mlx/transforms.cpp
++++ b/mlx/transforms.cpp
+@@ -12,6 +12,7 @@
+ #include "mlx/backend/cpu/eval.h"
+ #include "mlx/backend/gpu/eval.h"
+ #ifdef MLX_OMARCHY_BACKEND
++#include "mlx/backend/omarchy/deferred_eval.h"
+ #include "mlx/backend/omarchy/fused_chain.h"
+ #include "mlx/backend/omarchy/step_timeline.h"
+ #endif
+@@ -427,6 +428,12 @@
+   if (outputs.empty()) {
+     return;
+   }
++#ifdef MLX_OMARCHY_BACKEND
++  // Deferred eval: the record thread runs this body; the caller returns.
++  if (omarchy::defer_eval(outputs, true)) {
++    return;
++  }
++#endif
+ 
+   if (std::none_of(outputs.begin(), outputs.end(), [](array& x) {
+         return x.status() == array::Status::unscheduled;
+@@ -441,6 +448,13 @@
+   if (outputs.empty()) {
+     return;
+   }
++#ifdef MLX_OMARCHY_BACKEND
++  // Deferred eval: the record thread schedules the graph; the caller waits
++  // on the outputs.
++  if (omarchy::defer_eval(outputs, false)) {
++    return;
++  }
++#endif
+ 
+   if (std::none_of(outputs.begin(), outputs.end(), [](array& x) {
+         return x.status() == array::Status::unscheduled;

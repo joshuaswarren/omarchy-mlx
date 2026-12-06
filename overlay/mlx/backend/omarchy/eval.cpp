@@ -19,6 +19,7 @@
 #endif
 
 #include "mlx/backend/omarchy/allocator.h"
+#include "mlx/backend/omarchy/deferred_eval.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/step_timeline.h"
@@ -291,7 +292,11 @@ void finalize(Stream s) {
 
 
 void synchronize(Stream s) {
-  omarchy::get_command_encoder(s).synchronize();
+  // The encoder belongs to the record thread while deferred eval is on;
+  // a host synchronize joins from there so the join cannot interleave
+  // with a recording in progress.
+  omarchy::run_on_record_thread(
+      s, [s] { omarchy::get_command_encoder(s).synchronize(); });
 }
 
 extern "C" __attribute__((visibility("default"))) void
