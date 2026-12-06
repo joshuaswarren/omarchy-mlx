@@ -17,6 +17,23 @@ Follow-up to `receipts/2026-12-06-g13c-eager-sigmul/` (merged #1884).
   reopened the device cleanly every run (system `asahi_icd.aarch64.json`).
 - **Baseline arm**: same profiled run on the post-#1884 build
   (`q4-sigC-1`); identical prompt, temp=0, 8 generated tokens.
+- **Arm provenance** (both arms' profiles record a `meta.wheel` field):
+  - Baseline `q4-sigC-1.ndjson`: `meta.wheel` =
+    `0.32.4.dev202612061742+d8b02cf84` — the wheel as installed, built
+    from main @ `d8b02cf84` (post-#1884). Its `libmlx.so` sha was not
+    separately recorded and the installed lib has since been replaced;
+    the lib bytes are reproducible by rebuilding the wheel at
+    `d8b02cf84`.
+  - Candidate `q4-sigD-1.ndjson`: `meta.wheel` shows the **same** stamp,
+    but the venv's `libmlx.so` had been replaced in place by a lib
+    built from `w99/eager-sigmul-tail` (the lazy-interior state;
+    landed as `5ee968083`, squash-merged `1ba6bf2cc`), measured
+    sha256 prefix `219c126506415b48`. The wheel string is baked at
+    wheel-build time and does not track a swapped `.so`, so identical
+    stamps here are expected and do not imply identical libraries.
+    The profile `meta` line is the only build-stamp record; the arm
+    difference is established by the dispatch census below (848
+    `SiluBF16` dispatches exist only under `lazy_interior`).
 
 ## What ships
 

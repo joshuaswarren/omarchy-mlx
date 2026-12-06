@@ -71,7 +71,8 @@ class FusedChain {
   bool try_add(
       const array& node,
       const std::vector<array>& inputs,
-      bool is_tape_output);
+      bool is_tape_output,
+      bool allow_sibling = false);
 
   // Dispatches the accumulated chain (1 or more nodes) as one fused
   // kernel. Returns the fused output as an evaluated, graph-free array

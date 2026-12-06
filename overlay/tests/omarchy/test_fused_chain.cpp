@@ -933,6 +933,86 @@ TEST_CASE("eager sigmoid-mul-mul chain keeps a retained interior multiply materi
   }
 }
 
+// mul(sigma(a), sigma(b)): both sigmoid operands are interior members —
+// the second joins as a fork branch head and the join reads both
+// registers, so the whole expression is one FusedChain dispatch.
+TEST_CASE("eager bf16 sigmoid-sigmoid mul folds to one dispatch (fork, bit-exact)") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  array a = astype(random::normal(Shape{32, 32}), bfloat16, stream);
+  array b = astype(random::normal(Shape{32, 32}), bfloat16, stream);
+  a.eval();
+  b.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_EAGER_SIGMUL", "0", 1);
+  array baseline = sigmoid(a) * sigmoid(b);
+  baseline.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_EAGER_SIGMUL", "1", 1);
+  uint64_t before = counters().vk_compute_dispatches.load();
+  array candidate = sigmoid(a) * sigmoid(b);
+  candidate.eval();
+  sync_stream(stream);
+  unsetenv("MLX_OMARCHY_EAGER_SIGMUL");
+  CHECK_EQ(counters().vk_compute_dispatches.load() - before, 1);
+
+  array baseline32 = astype(baseline, float32, stream);
+  array candidate32 = astype(candidate, float32, stream);
+  baseline32.eval();
+  candidate32.eval();
+  sync_stream(stream);
+  for (size_t i = 0; i < baseline32.size(); ++i) {
+    INFO("bf16 mismatch at ", i);
+    CHECK_EQ(baseline32.data<float>()[i], candidate32.data<float>()[i]);
+  }
+}
+
+// A retained fork sigmoid is an outside reference: the chain falls
+// back to a single-sigmoid fold on the other operand, the retained
+// array materializes through its own dispatch, and values stay
+// bit-exact.
+TEST_CASE("eager sigmoid-sigmoid mul keeps a retained fork sigmoid materialized") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  array a = astype(random::normal(Shape{16, 64}), bfloat16, stream);
+  array b = astype(random::normal(Shape{16, 64}), bfloat16, stream);
+  a.eval();
+  b.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_EAGER_SIGMUL", "1", 1);
+  array s = sigmoid(b);
+  array out = sigmoid(a) * s;
+  eval({s, out});
+  sync_stream(stream);
+  unsetenv("MLX_OMARCHY_EAGER_SIGMUL");
+
+  array ref_s = sigmoid(b);
+  array ref_out = sigmoid(a) * ref_s;
+  eval({ref_s, ref_out});
+  sync_stream(stream);
+
+  for (auto pair : std::array<std::pair<array, array>, 2>{
+           std::pair{s, ref_s}, std::pair{out, ref_out}}) {
+    array a32 = astype(pair.first, float32, stream);
+    array b32 = astype(pair.second, float32, stream);
+    a32.eval();
+    b32.eval();
+    sync_stream(stream);
+    for (size_t i = 0; i < a32.size(); ++i) {
+      CHECK_EQ(a32.data<float>()[i], b32.data<float>()[i]);
+    }
+  }
+}
+
 TEST_CASE("eager sigmoid-mul fold keeps a retained sigmoid materialized") {
   if (!compute_available()) {
     return;
