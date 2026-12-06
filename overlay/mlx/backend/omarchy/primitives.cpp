@@ -3226,7 +3226,7 @@ void dispatch_sort_wide(
     }
     const uint32_t out_off = checked_item_offset(out, out.size(), name, out);
     const uint32_t wide_tiles =
-        static_cast<uint32_t>((row_length + 255u) / 256u);
+        static_cast<uint32_t>((row_length + 2047u) / 2048u);
     const size_t scratch_elems = rows * 2u * row_length;
     const size_t hist_elems = rows * 256u * wide_tiles;
     array scratch_a(
