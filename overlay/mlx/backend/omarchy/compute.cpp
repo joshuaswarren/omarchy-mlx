@@ -407,6 +407,7 @@
 #include "qmm_vec_q4_multi_outgate_bf16.h"
 #include "qmm_vec_q4_resnorm_bf16.h"
 #include "qmm_vec_q4_resnorm_bf16_r2s8w2.h"
+#include "qmm_vec_q4_resnorm_f16_r2s8.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s16w2.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s32w2.h"
 #include "qmm_vec_q4_resnorm_bf16_r2s8w2_vec.h"
@@ -1513,6 +1514,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4ResNormBF16R2S8W2:
     case ComputeKernel::QmmVecQ4ResNormBF16R2S8W2Vec:
     case ComputeKernel::QmmVecQ4ResNormBF16R2S8W2VecFast:
+    case ComputeKernel::QmmVecQ4ResNormF16R2S8:
     case ComputeKernel::QmmVecQ4OutgateResNormBF16:
     case ComputeKernel::QmmVecQ4OutgateResNormBF16R2S8W2:
     case ComputeKernel::QmmVec6C4R1F16:
@@ -4457,6 +4459,9 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4ResNormBF16R2S8W2:
       return {
           qmm_vec_q4_resnorm_bf16_r2s8w2, qmm_vec_q4_resnorm_bf16_r2s8w2_size};
+    case ComputeKernel::QmmVecQ4ResNormF16R2S8:
+      return {
+          qmm_vec_q4_resnorm_f16_r2s8, qmm_vec_q4_resnorm_f16_r2s8_size};
     case ComputeKernel::QmmVecQ4ResNormBF16R2S8W2Vec:
       return {
           qmm_vec_q4_resnorm_bf16_r2s8w2_vec,

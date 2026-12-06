@@ -142,13 +142,14 @@ uint16_t bf16_store(float value) {
 #error "QMM_VEC_OUTGATE builds on the bf16 subgroup multi or resnorm column"
 #endif
 #if defined(QMM_VEC_RESNORM) && !defined(QMM_VEC_TOKENS) && \
-    (!defined(USE_BF16) || !defined(USE_SUBGROUP) || \
+    ((!defined(USE_BF16) && !defined(USE_FP16)) || \
+     !defined(USE_SUBGROUP) || \
      !defined(QMM_VEC_Q4_WORD) || defined(QMM_VEC_MULTI) || \
      defined(QMM_VEC_SWIGLU) || \
      defined(QMM_VEC_BATCH) || defined(QMM_VEC_ROWS) || \
      defined(QMM_VEC_GREEDY) || \
      ROWS_PER_SLOT != 2 || SLOTS_PER_GROUP < 8)
-#error "QMM_VEC_RESNORM builds on bf16 subgroup Q4 word 2-row >=8-slot single weight"
+#error "QMM_VEC_RESNORM builds on bf16/f16 subgroup Q4 word 2-row >=8-slot single weight"
 #endif
 #if defined(QMM_VEC_SWIGLU) && \
     (!defined(USE_BF16) || !defined(USE_SUBGROUP) || \
@@ -524,6 +525,13 @@ layout(set = 0, binding = 8, std430) writeonly buffer NormOutput {
 layout(set = 0, binding = 9, std430) coherent buffer Ticket {
   uint done;
 } ticket;
+#if (defined(QMM_RESNORM_VEC4) || defined(QMM_RESNORM_VEC) || \
+     defined(QMM_RESNORM_PACK32) || defined(QMM_RESNORM_D2048) || \
+     defined(QMM_RESNORM_D4096) || defined(QMM_RESNORM_D4096_512T) || \
+     defined(QMM_RESNORM_D2560_S10) || defined(QMM_RESNORM_VEC_REG_V4)) && \
+    defined(USE_FP16)
+#error "packed/vec resnorm epilogue paths are bf16-only (f16 uses the generic path)"
+#endif
 #if defined(QMM_RESNORM_VEC4) && !defined(QMM_VEC_OUTGATE)
 // 128-bit uvec4 aliases (8 bf16 elements/lane) for coalesced RMSNorm epilogue
 // on row_length == 2048 or 4096. Host binds the exact same backing buffers as
@@ -2740,7 +2748,11 @@ void main() {
 }
 #endif
 #elif defined(QMM_VEC_RESNORM)
+#if defined(USE_FP16)
+#define ROUND_STORAGE(f) omarchy_round_f16(f)
+#else
 #define ROUND_STORAGE(f) LOAD_VALUE(bf16_store(f))
+#endif
 void main() {
   uint lane = gl_LocalInvocationID.x;
   uint column_slot = lane / LANES;
@@ -2825,7 +2837,8 @@ void main() {
   precise float reg_sq = 0.0;
   uint n_reads = row_length / 256u;
   bool reg_path =
-      (row_length == 2048u || row_length == 2560u || row_length == 4096u);
+      (row_length == 2048u || row_length == 2560u || row_length == 4096u) &&
+      (params.flags & 0x4000000u) == 0u;
 #if defined(QMM_RESNORM_D2048) && defined(QMM_RESNORM_D4096)
 #error "QMM_RESNORM_D2048 and QMM_RESNORM_D4096 are mutually exclusive"
 #endif
