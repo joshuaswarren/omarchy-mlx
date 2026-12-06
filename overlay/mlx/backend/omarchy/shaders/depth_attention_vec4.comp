@@ -134,7 +134,7 @@ void main() {
     inv_rms = inversesqrt(s_partial[0] / float(D) + params.beta);
   }
   // The three per-thread vec4 chunks map 1:1 onto the cached registers.
-#define PARTIAL_AT(I) rx[((I) - tid) >> 8u]
+#define PARTIAL_AT(I) (rx[((I) - tid) >> 8u] * inv_rms)
 #else
 #define PARTIAL_AT(I) (partial_data.values[p4_base + (I)])
 #endif
