@@ -646,6 +646,17 @@ VulkanAllocator::VulkanAllocator()
       default_cache_limit(vram_total > 0 ? vram_total : total);
 }
 
+size_t VulkanAllocator::held_bytes(bool device_local, size_t request) const {
+  // Weight buffers are device_local on every GPU: on UMA that is the one
+  // heap every route shares, on a discrete card it is VRAM, which only
+  // the device-local route draws from.
+  const bool weights_on_route = device_local ||
+      device().physical_type() != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+  const auto& cache = device_local ? device_local_cache_ : buffer_cache_;
+  return (weights_on_route ? weight_memory_ : 0) + active_memory_ +
+      quarantine_bytes_ + cache.cache_size() + request;
+}
+
 Buffer VulkanAllocator::malloc(size_t size) {
   // The table is empty until the first device exists. A core flow can reach
   // malloc before anything else touches the device, so initialize here; the
@@ -692,19 +703,26 @@ Buffer VulkanAllocator::malloc(size_t size) {
   if (active_memory_ + size > effective_limit) {
     cache.clear();
   }
-  // Working-set ceiling (Metal: `gc_limit_`): keep active + cache + this
-  // request under the ceiling by releasing the reuse cache before we ask
-  // the driver. This is the A20 fix — without it, KV-cache growth across
-  // decode steps adds a fresh size class per step and the cache keeps
-  // every prior class around, climbing into the Honeykrisp heap until
-  // vkAllocateMemory returns OOM. The ceiling is the whole total_memory;
-  // the free-side cap (`cache_limit_`) sits below it.
-  // Quarantined buffers still hold their device memory, so they count
-  // against the ceiling like active and cached bytes do.
-  if (const size_t held = active_memory_ + quarantine_bytes_ +
-          cache.cache_size() + size;
-      held > effective_gc_limit) {
-    cache.release_cached_buffers(held - effective_gc_limit);
+  // Working-set ceiling (Metal: `gc_limit_`): keep weights + active +
+  // quarantine + cache + this request under the ceiling by releasing the
+  // reuse cache before we ask the driver. This is the A20 fix — without
+  // it, KV-cache growth across decode steps adds a fresh size class per
+  // step and the cache keeps every prior class around, climbing into the
+  // Honeykrisp heap until vkAllocateMemory returns OOM. The ceiling is
+  // the whole total_memory, lowered to the driver's own ceiling once a
+  // refusal has shown where that is (admission_ceiling_); the free-side
+  // cap (`cache_limit_`) sits below it. Quarantined buffers and inference
+  // weights still hold device memory, so they count like active and
+  // cached bytes do; leaving weights out let an 8 GB model climb 8 GB
+  // past the kernel's per-client limit before the cache ever trimmed.
+  size_t ceiling = effective_gc_limit;
+  if (const size_t learned = admission_ceiling_[want_device_local];
+      learned != 0 && learned < ceiling) {
+    ceiling = learned;
+  }
+  if (const size_t held = held_bytes(want_device_local, size);
+      held > ceiling) {
+    cache.release_cached_buffers(held - ceiling);
   }
   lk.unlock();
 
@@ -776,6 +794,17 @@ Buffer VulkanAllocator::malloc(size_t size) {
   } else {
     alloc_result =
         dt.AllocateMemory(dev.handle(), &mai, nullptr, &buf->memory);
+  }
+  // The driver refused at what we hold right now: remember that as the
+  // route's ceiling so later mallocs trim the cache before asking,
+  // instead of repeating the wait-drop-retry path below on every step.
+  // Noted before the host fallback, which would otherwise hide a
+  // device-local refusal behind its own success.
+  if (alloc_result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+      alloc_result == VK_ERROR_OUT_OF_HOST_MEMORY) {
+    std::unique_lock rl(mutex_);
+    admission_ceiling_[want_device_local] =
+        held_bytes(want_device_local, 0);
   }
   if ((alloc_result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
        alloc_result == VK_ERROR_OUT_OF_HOST_MEMORY) &&
@@ -852,6 +881,13 @@ Buffer VulkanAllocator::malloc(size_t size) {
   live_by_handle_[buf->buffer] = buf;
   active_memory_ += buf->size;
   peak_memory_ = std::max(active_memory_ + weight_memory_, peak_memory_);
+  // The driver admitted this much, so a learned ceiling below it was a
+  // transient refusal or the cap moved: follow the driver up. Without
+  // this one early refusal would trim the cache on every later malloc.
+  if (size_t& learned = admission_ceiling_[want_device_local];
+      learned != 0) {
+    learned = std::max(learned, held_bytes(want_device_local, 0));
+  }
   if (!buf->device_local && !buf->coherent) {
     noncoherent_.push_back(buf);
   }
