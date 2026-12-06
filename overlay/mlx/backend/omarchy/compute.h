@@ -2557,4 +2557,11 @@ class ComputeRuntime {
   std::mutex mutex_;
 };
 
+
+// Required requiredSubgroupSize pin (workgroup lanes) a kernel was built
+// for, or 0 when the kernel is subgroup-width agnostic. The CMAT16 tile
+// builds assume 32-lane subgroups; every tile twin must appear here so
+// pipeline creation pins the width on native-wave64 drivers.
+uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel);
+
 } // namespace mlx::core::omarchy

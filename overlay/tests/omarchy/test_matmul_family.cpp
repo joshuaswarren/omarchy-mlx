@@ -715,6 +715,46 @@ TEST_CASE("dense matmul supports general bias rank and half values") {
 // MatmulF32Coopmat; on llvmpipe and stock Mesa every case runs the 16x16
 // tile. Operands are small integers so both kernels are exact and the
 // comparison is equality, not a tolerance.
+TEST_CASE("CMAT16 tile builds pin 32-lane subgroups on wave64 drivers") {
+  using mlx::core::omarchy::ComputeKernel;
+  using mlx::core::omarchy::kernel_subgroup32_workgroup;
+  using mlx::core::omarchy::qmm_cmat16_lanes;
+  using mlx::core::omarchy::qmm_cmat16_rows_default;
+  // Every CMAT16 tile twin must declare its built-for subgroup width so
+  // pipeline creation pins requiredSubgroupSize = 32 on native-wave64
+  // drivers (RADV RDNA3: min 32, max 64 — without the pin the workgroup
+  // runs 64-lane subgroups against a shader staged for 8x32).
+  const uint32_t rows = qmm_cmat16_rows_default();
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::QmmPrefillCoopmat16BF16) == 64u);
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::QmmPrefillCoopmat16BF16K32) == 64u);
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::QmmPrefillCoopmat16BF16K64) == 64u);
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::QmmPrefillCoopmat16BF16M64) ==
+        qmm_cmat16_lanes(64u));
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::QmmPrefillCoopmat16BF16M64K32) ==
+        qmm_cmat16_lanes(64u));
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::QmmPrefillCoopmat16BF16M64K64) ==
+        qmm_cmat16_lanes(64u));
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::QmmPrefillCoopmat16BF16M128) ==
+        qmm_cmat16_lanes(128u));
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::QmmPrefillCoopmat16BF16M128K32) ==
+        qmm_cmat16_lanes(128u));
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::QmmPrefillCoopmat16BF16M128K64) ==
+        qmm_cmat16_lanes(128u));
+  // The route default tile and its pin agree by construction.
+  CHECK(kernel_subgroup32_workgroup(omarchy::qmm_cmat16_kernel(
+            rows, omarchy::qmm_cmat16_stepk_default())) ==
+        qmm_cmat16_lanes(rows));
+}
+
 TEST_CASE("register-blocked f16 matmul matches the 16x16 tile bit for bit") {
   if (!compute_available()) {
     return;
