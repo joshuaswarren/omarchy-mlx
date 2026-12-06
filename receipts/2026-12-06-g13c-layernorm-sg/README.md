@@ -105,69 +105,127 @@ per row).
 - Doctest `FastLayerNormSg is bit-identical to FastLayerNorm across
   dtypes and widths` in `overlay/tests/omarchy/test_sdpa_norm_regression.cpp`:
   env-off vs env-on element-wise compare over {f32,bf16,f16} x widths
-  {64,96,128,192,320,384,512,1024} x rows {512,997}, plus gate pins at
+  {64,96,128,192,320,384,512,1024} x rows {997,4097}, plus gate pins at
   rows 511 and 16385. **245/245 assertions pass on this hardware.**
 
-## Interleaved ABBA (max-of-3, GB/s, `=0` scalar vs default gate, same build)
+## Quiescent interleaved ABBA (max-of-3, GB/s, `=0` scalar vs `=1` gate vs `=2` forced, same build)
 
-GPU shared with a sibling lane's bursty Vulkan llama-server; numbers
-are max-of-3 interleaved pairs under `flock /tmp/m1-gpu.lock`.
+Measured under an idle-guard ticket on jw16 (16-inch M1 Max, G13C) with
+the `quiet-host` marker: `darkhorse.service` paused for the window, the
+supervisor's settle gate required runnable < 0.5 before starting, and
+the run's own audit found **zero concurrent Vulkan work** — the only
+non-compositor fd holder was an idle `llama-server` whose CPU delta
+stayed 0 jiffies across the whole run (`FOREIGN-GPU-USED count=0`). A
+first sweep under `flock` beside bursty Vulkan serving traffic inflated
+every delta (e.g. 8192x384 bf16 read +90% there, +9% here); those
+numbers were discarded. Script: `~/ln_abba.py` on the measured host —
+three arms per shape interleaved rep-wise, 40 timed iterations after a
+15-iteration warmup, min-of-40 per rep, max-of-3 reps, GB/s = (x read +
+out written) / time.
 
-Admitted shapes:
+**Gate delta** = `=1` (default admission) vs scalar — what shipping
+actually does. **Forced delta** = `=2` vs scalar — what the sg kernel
+costs/wins with the gate bypassed; shown where the gate matters.
 
-| shape | dtype | scalar | sg | delta |
-|---|---|---:|---:|---:|
-| 8192x384 | bf16 | 20.2 | **38.5** | **+90%** |
-| 8192x128 | bf16 | 7.4 | **10.1** | **+36%** |
-| 8192x256 | bf16 | 14.1 | **17.7** | **+26%** |
-| 16384x256 | bf16 | 19.3 | **21.7** | **+12%** |
-| 8192x512 | bf16 | 25.1 | **27.2** | **+8%** |
-| 16384x384 | bf16 | 46.9 | 46.5 | -1% |
-| 8192x128 | f32 | 16.0 | **21.1** | **+32%** |
-| 8192x256 | f32 | 31.6 | **37.1** | **+17%** |
-| 16384x384 | f32 | 87.6 | 85.7 | -2% |
-| 8192x512 | f32 | 56.0 | 53.5 | -4% |
-| 8192x128 | f16 | 8.0 | **10.2** | **+27%** |
-| 16384x384 | f16 | 42.5 | **46.3** | **+9%** |
-| 8192x256 | f16 | 15.9 | **18.1** | **+14%** |
-| 8192x512 | f16 | 27.8 | 27.2 | -2% |
+Admitted shapes (f32 at ≤256 lanes, bf16/f16 at ≤384 lanes, 512-16384
+rows — every measured point inside the final gate wins):
 
-Excluded by the measured gate:
+| shape | dtype | scalar | gate | delta | forced | forced-delta |
+|---|---|---:|---:|---:|---:|---:|
+| 8192x128 | bf16 | 8.8 | **11.3** | **+28%** | 10.2 | +16% |
+| 8192x256 | bf16 | 19.9 | **20.4** | **+2%** | 20.2 | +1% |
+| 8192x384 | bf16 | 21.9 | **24.0** | **+9%** | 26.9 | +23% |
+| 16384x256 | bf16 | 34.2 | **41.0** | **+20%** | 41.1 | +20% |
+| 16384x384 | bf16 | 46.8 | **53.1** | **+13%** | 53.0 | +13% |
+| 8192x128 | f32 | 18.7 | **23.9** | **+28%** | 23.9 | +28% |
+| 8192x256 | f32 | 37.0 | **42.6** | **+15%** | 42.6 | +15% |
+| 16384x256 | f32 | 75.5 | **93.7** | **+24%** | 84.6 | +12% |
+| 8192x128 | f16 | 7.9 | **10.2** | **+29%** | 10.2 | +29% |
+| 8192x256 | f16 | 18.4 | **20.8** | **+13%** | 21.1 | +15% |
+| 8192x384 | f16 | 31.6 | **33.6** | **+6%** | 33.4 | +6% |
+| 16384x256 | f16 | 37.6 | **42.9** | **+14%** | 42.7 | +13% |
+| 16384x384 | f16 | 52.6 | **55.7** | **+6%** | 55.8 | +6% |
 
-| shape | dtype | scalar | sg (forced) | delta |
-|---|---|---:|---:|---:|
-| 32768x512 | bf16 | 84.2 | 78.5 | -7% |
-| 131072x512 | bf16 | 104.2 | 101.3 | -3% |
-| 32768x512 | f32 | 185.3 | 136.0 | -27% |
-| 8192x1024 | bf16 | 63.0 | 63.5 | +1% |
-| 2048x2048 | bf16 | 37.6 | 37.4 | -1% |
-| 8192x1024 | f32 | 137.2 | 102.1 | -26% |
+Excluded shapes — measured by the forced arm; the gate keeps scalar on
+every one of these:
 
-At row_length > 512 the register cache does not fit and each workgroup
-streams four separate row regions through three input passes — scalar
-wins or ties everywhere there; the width gate never admits it. Above
-~16K rows the batching advantage flips to scalar (the -7%..-27%
-excluded rows), hence the `output_size <= 16384` row gate; below 512
+| shape | dtype | scalar | forced | forced-delta | why excluded |
+|---|---|---:|---:|---:|---|
+| 8192x384 | f32 | 62.5 | 63.0 | +1% | f32 width gate ≤256 (gate arm dispatched the old gate at -6%) |
+| 8192x512 | f32 | 89.7 | 78.6 | -12% | f32 width gate |
+| 8192x512 | bf16 | 36.4 | 38.5 | +6% | 512-lane forfeited small win |
+| 8192x512 | f16 | 40.2 | 42.8 | +6% | 512-lane forfeited small win |
+| 16384x512 | bf16 | 72.1 | 71.0 | -1% | 512-lane even |
+| 16384x512 | f32 | 155.0 | 113.5 | -27% | f32 width gate |
+| 16384x512 | f16 | 80.4 | 75.9 | -6% | 512-lane loss |
+| 16384x384 | f32 | 124.7 | 115.2 | -8% | f32 width gate |
+| 512x512 | bf16 | 6.5 | 5.6 | -15% | 512-lane loss (small grid) |
+| 512x512 | f32 | 11.6 | 10.8 | -7% | width+small grid |
+| 512x512 | f16 | 6.2 | 6.1 | -1% | width gate |
+| 256x384 | bf16 | 2.7 | 2.2 | -18% | row floor |
+| 256x384 | f32 | 5.2 | 4.3 | -17% | row floor |
+| 256x384 | f16 | 3.4 | 2.8 | -16% | row floor |
+| 32768x256 | bf16 | 50.9 | 64.0 | +26% | row ceiling — forfeited win, follow-up sweep candidate |
+| 32768x256 | f32 | 111.2 | 123.6 | +11% | row ceiling — forfeited win |
+| 32768x256 | f16 | 57.0 | 64.1 | +12% | row ceiling — forfeited win |
+| 32768x512 | bf16 | 88.8 | 93.8 | +6% | width+rows |
+| 32768x512 | f32 | 184.6 | 135.3 | -27% | width+rows |
+| 32768x512 | f16 | 97.6 | 95.5 | -2% | width+rows |
+| 65536x384 | bf16 | 78.9 | 85.7 | +9% | row ceiling — forfeited win |
+| 65536x384 | f32 | 168.7 | 150.5 | -11% | width+rows |
+| 65536x384 | f16 | 87.6 | 91.2 | +4% | row ceiling — forfeited win |
+| 131072x512 | bf16 | 105.4 | 101.8 | -3% | width+rows |
+| 131072x512 | f32 | 228.9 | 151.3 | -34% | width+rows |
+| 131072x512 | f16 | 120.8 | 105.0 | -13% | width+rows |
+| 8192x1024 | bf16 | 87.8 | 55.0 | -37% | width gate |
+| 8192x1024 | f32 | 147.2 | 94.9 | -36% | width gate |
+| 8192x1024 | f16 | 101.7 | 60.2 | -41% | width gate |
+| 2048x2048 | bf16 | 48.8 | 31.4 | -36% | width gate |
+| 2048x2048 | f32 | 87.0 | 62.0 | -29% | width gate |
+| 2048x2048 | f16 | 61.2 | 40.3 | -34% | width gate |
+| 131x128 | bf16 | 0.4 | 0.4 | -18% | row floor |
+| 131x128 | f32 | 0.9 | 0.7 | -20% | row floor |
+| 131x128 | f16 | 0.5 | 0.5 | -4% | row floor |
+
+Gate rationale, from the quiescent table: at row_length > 512 the
+register cache does not fit and each workgroup streams four separate
+row regions through three input passes — scalar wins by ~2x there, and
+the width gate never admits it. At exactly 512 lanes the batch streams
+trade even or lose (+7%..-14%), so only ≤384 lanes stay admitted for
+bf16/f16. f32's twice-per-element bandwidth makes the scalar kernel
+DRAM-efficient sooner: it wins only through 256 lanes and loses at
+384/512 (-6%..-27%). Above ~16K rows the batching advantage flips to
+scalar — though the forced arm shows residual wins at 32K x 256
+(+11%..+26%) and 65K x 384 bf16 (+9%); widening the row ceiling for
+narrow rows is a follow-up measurement, not shipped here. Below 512
 rows the grid is too small to fill the device, hence the floor.
 
 ## Exact command
 
-Per arm (separate process, alternating arms under the GPU lock):
+The quiescent ABBA ran under an idle-guard ticket (10-minute cap,
+`quiet-host` marker → `darkhorse.service` paused, settle gate
+runnable < 0.5, whole-host `/tmp/m1-gpu.lock` serialization against
+other lanes' tickets):
 
 ```bash
 export PYTHONPATH=$PWD/.work/mlx/build/lib.linux-aarch64-cpython-314
 export LD_LIBRARY_PATH=$PWD/.work/mlx/build/temp.linux-aarch64-cpython-314/mlx.core
-exec 9>/tmp/m1-gpu.lock && flock 9
-# arm A: MLX_OMARCHY_LAYERNORM_SG=0 python3 ~/ln_verify.py
-# arm B: (default gate)      python3 ~/ln_verify.py
+python3 ~/ln_abba.py   # all three arms interleaved rep-wise in-process
 ```
 
-Timing: 200 timed iterations after a 20-iteration warmup, wall-clock
-around `mx.eval`, GB/s = bytes moved (x read once for cache-bound
-accounting + output written) / time; the scalar baseline runs the same
-harness with `MLX_OMARCHY_LAYERNORM_SG=0`. Bit-identity:
-`~/ln_dump.py` writes `.npz` dumps per arm; compared with
-`numpy.array_equal` on raw bits.
+`ln_abba.py` sets `MLX_OMARCHY_LAYERNORM_SG` per arm (`0` scalar / `1`
+default gate / `2` forced), 40 timed iterations after a 15-iteration
+warmup around `mx.eval`, min-of-40 per rep, max-of-3 reps, GB/s =
+(x read once for cache-bound accounting + output written) / time. It
+prints a `/dev/dri/render*` fd-holder audit plus each holder's
+CPU-jiffies delta and the `:8093` established-connection count — the
+quiescence evidence above. Bit-identity: `~/ln_dump.py` writes `.npz`
+dumps per arm; compared with `numpy.array_equal` on raw bits.
+
+Measured on the `1d2ebc4b5`-equivalent build (the branch was later
+rebased onto main twice — enum-tail positions moved, kernel/gate code
+semantics unchanged; the tightened gate itself is the change the
+measurement motivated).
 
 ## Doctest
 
@@ -178,7 +236,9 @@ flock /tmp/m1-gpu.lock ./tests/omarchy/omarchy_fast_regression_tests \
   -tc "*FastLayerNormSg*"
 ```
 
-Result: 6 cases matched, 245/245 assertions pass, `Status: SUCCESS!`.
+Result on the tightened gate: `FastLayerNormSg` 98/98 assertions
+pass on hardware (run on the `faf2d93af`-equivalent build; the rms32
+case in the same binary is unrelated work).
 
 ## Timing and thermal procedure
 
