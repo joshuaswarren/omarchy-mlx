@@ -798,3 +798,106 @@ TEST_CASE("FastRmsNormF16Sg is bit-identical to the f16 norm across widths") {
         static_cast<int64_t>(omarchy::ComputeKernel::FastRmsNormF16Sg));
   }
 }
+
+TEST_CASE("FastRmsNormF32Sg is bit-identical to FastRmsNormF32 across widths") {
+  if (!compute_available()) {
+    return;
+  }
+  auto s = gpu_stream();
+  const auto& caps =
+      omarchy::get_command_encoder(s).device().capabilities();
+  constexpr VkSubgroupFeatureFlags kSgOps =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+  const bool sg_ready =
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (caps.subgroup_operations & kSgOps) == kSgOps;
+  // MLX_OMARCHY_NORM_F32_VEC4=0 removes the Sg128/Vec4 kernels so every
+  // width faces the scalar kernel; the sg gate then admits rows <= 500
+  // wide at 1024+ rows. Widths cover < 256 (non-128) and >= 256
+  // non-multiple-of-16 scalar gaps; 512 pins the width gate (full
+  // 16-register cache breaks even at best), 1024 stays excluded, and
+  // 128 proves bit-identity at the Sg128 handoff width.
+  const int widths[] = {64, 96, 128, 192, 224, 300, 500, 512, 1024};
+  const int rows_list[] = {1024, 2048};
+  for (int rows : rows_list) {
+    for (int width : widths) {
+      std::vector<float> x_host(static_cast<size_t>(rows) * width);
+      std::vector<float> w_host(width);
+      for (size_t i = 0; i < x_host.size(); ++i) {
+        x_host[i] = std::sin(static_cast<float>(i) * 0.017f) * 1.5f;
+      }
+      for (int i = 0; i < width; ++i) {
+        w_host[i] = 0.75f + 0.25f * std::cos(static_cast<float>(i) * 0.031f);
+      }
+      auto x = array(x_host.data(), {rows, width}, float32);
+      auto w = array(w_host.data(), {width}, float32);
+      eval({x, w});
+
+      std::vector<float> ref_vec, got_vec, ref_sc, got_sc;
+      {
+        ScopedEnvAddNorm env_v4("MLX_OMARCHY_NORM_F32_VEC4", "0");
+        ScopedEnvAddNorm env_sg("MLX_OMARCHY_NORM_F32_SG", "0");
+        ref_vec = flat(fast::rms_norm(x, w, 1e-6f, s), s);
+        ref_sc = flat(fast::rms_norm(x, std::nullopt, 1e-6f, s), s);
+      }
+      int64_t last_kernel = -1;
+      {
+        ScopedEnvAddNorm env_v4("MLX_OMARCHY_NORM_F32_VEC4", "0");
+        ScopedEnvAddNorm env_sg("MLX_OMARCHY_NORM_F32_SG", "1");
+        auto out_vec = fast::rms_norm(x, w, 1e-6f, s);
+        eval(out_vec);
+        last_kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+        got_vec = flat(out_vec, s);
+        got_sc = flat(fast::rms_norm(x, std::nullopt, 1e-6f, s), s);
+      }
+      auto expect_exact = [&](const std::vector<float>& got,
+                              const std::vector<float>& ref,
+                              const char* what) {
+        REQUIRE_EQ(got.size(), ref.size());
+        for (size_t i = 0; i < got.size(); ++i) {
+          if (got[i] != ref[i]) {
+            FAIL_CHECK(what << " width=" << width << " rows=" << rows
+                            << " idx=" << i << " got=" << got[i]
+                            << " ref=" << ref[i]);
+            break;
+          }
+        }
+      };
+      expect_exact(got_vec, ref_vec, "FastRmsNormF32Sg vector weight");
+      expect_exact(got_sc, ref_sc, "FastRmsNormF32Sg weightless");
+      if (sg_ready) {
+        CHECK_EQ(
+            last_kernel,
+            static_cast<int64_t>(
+                width <= 500 && rows >= 1024
+                    ? omarchy::ComputeKernel::FastRmsNormF32Sg
+                    : omarchy::ComputeKernel::FastRmsNormF32));
+      }
+    }
+  }
+  // Gate pins: below the 1024-row floor and past the 500-wide cache
+  // limit the scalar kernel must stay; deep grids at admitted widths
+  // keep the Sg kernel (the forced arm wins through 131072 rows).
+  if (sg_ready) {
+    const std::pair<int, omarchy::ComputeKernel> pins[] = {
+        {1023, omarchy::ComputeKernel::FastRmsNormF32},
+        {16385, omarchy::ComputeKernel::FastRmsNormF32Sg},
+    };
+    for (auto [rows, expected] : pins) {
+      const int width = 300;
+      std::vector<float> x_host(static_cast<size_t>(rows) * width, 0.25f);
+      std::vector<float> w_host(width, 1.0f);
+      auto x = array(x_host.data(), {rows, width}, float32);
+      auto w = array(w_host.data(), {width}, float32);
+      eval({x, w});
+      ScopedEnvAddNorm env_v4("MLX_OMARCHY_NORM_F32_VEC4", "0");
+      ScopedEnvAddNorm env_sg("MLX_OMARCHY_NORM_F32_SG", "1");
+      auto y = fast::rms_norm(x, w, 1e-6f, s);
+      eval(y);
+      CHECK_EQ(
+          omarchy::trace::counters().last_dispatched_kernel.load(),
+          static_cast<int64_t>(expected));
+    }
+  }
+}
