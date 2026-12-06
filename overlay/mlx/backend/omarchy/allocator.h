@@ -209,15 +209,17 @@ class VulkanAllocator : public allocator::Allocator {
   // admits GEM objects per DRM file (aurora memacct: 50% of RAM by
   // default) and counts Mesa's internal objects in the same total, so
   // the heap-sized gc ceiling sits above what the process may hold.
-  // 0 = no refusal seen. Exposed for tests; set_admission_ceiling(0)
-  // forgets a learned value.
+  // An allocation the driver admits above it raises it again, so one
+  // transient refusal cannot trim the cache for the rest of the process.
+  // 0 = no refusal seen. Exposed for tests; set_admission_ceiling pins
+  // both routes, and 0 forgets the learned values.
   size_t get_admission_ceiling(bool device_local = false) const {
     std::unique_lock lk(mutex_);
     return admission_ceiling_[device_local];
   }
-  void set_admission_ceiling(size_t ceiling, bool device_local = false) {
+  void set_admission_ceiling(size_t ceiling) {
     std::unique_lock lk(mutex_);
-    admission_ceiling_[device_local] = ceiling;
+    admission_ceiling_[0] = admission_ceiling_[1] = ceiling;
   }
   size_t set_cache_limit(size_t limit);
   void clear_cache();

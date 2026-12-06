@@ -878,6 +878,13 @@ Buffer VulkanAllocator::malloc(size_t size) {
   live_by_handle_[buf->buffer] = buf;
   active_memory_ += buf->size;
   peak_memory_ = std::max(active_memory_ + weight_memory_, peak_memory_);
+  // The driver admitted this much, so a learned ceiling below it was a
+  // transient refusal or the cap moved: follow the driver up. Without
+  // this one early refusal would trim the cache on every later malloc.
+  if (size_t& learned = admission_ceiling_[want_device_local];
+      learned != 0) {
+    learned = std::max(learned, held_bytes(want_device_local, 0));
+  }
   if (!buf->device_local && !buf->coherent) {
     noncoherent_.push_back(buf);
   }

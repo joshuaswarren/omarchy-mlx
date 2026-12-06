@@ -1491,9 +1491,7 @@ TEST_CASE(
   // depend on when the drain thread releases other tests' quarantine.
   alloc.free(buf);
   REQUIRE(alloc.get_cache_memory() >= (8u << 20));
-  const size_t pinned = alloc.get_active_memory() + (4u << 20);
-  alloc.set_admission_ceiling(pinned, false);
-  alloc.set_admission_ceiling(pinned, true);
+  alloc.set_admission_ceiling(alloc.get_active_memory() + (4u << 20));
   auto fresh = alloc.malloc(16u << 20);
   REQUIRE(fresh.ptr() != nullptr);
   // Over the learned ceiling: the cache went before the driver was asked.
@@ -1501,13 +1499,21 @@ TEST_CASE(
 
   // Forgotten: the heap-sized gc ceiling keeps the cache.
   alloc.free(fresh);
-  alloc.set_admission_ceiling(0, false);
-  alloc.set_admission_ceiling(0, true);
+  alloc.set_admission_ceiling(0);
   if (alloc.get_gc_limit() > alloc.get_active_memory() + (1u << 30)) {
     auto again = alloc.malloc(32u << 20);
     CHECK(alloc.get_cache_memory() >= (16u << 20));
     alloc.free(again);
   }
+
+  // A stale low ceiling follows the driver up on the next admitted request.
+  alloc.clear_cache();
+  alloc.set_admission_ceiling(1);
+  auto admitted = alloc.malloc(4u << 20);
+  CHECK(std::max(alloc.get_admission_ceiling(false),
+                 alloc.get_admission_ceiling(true)) >= (4u << 20));
+  alloc.free(admitted);
+  alloc.set_admission_ceiling(0);
   alloc.clear_cache();
 }
 
@@ -1516,28 +1522,32 @@ TEST_CASE("inference weights count toward the working-set ceiling") {
     skip("no qualifying Vulkan device.");
     return;
   }
+  if (omarchy::device().physical_type() ==
+      VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+    skip("weights live in VRAM here; the host route does not count them.");
+    return;
+  }
   auto& alloc = omarchy::allocator();
   alloc.clear_cache();
-  alloc.set_admission_ceiling(0);
   alloc.free(alloc.malloc(4u << 20));
   REQUIRE(alloc.get_cache_memory() >= (4u << 20));
-  const size_t old_gc = alloc.get_gc_limit();
-  // A ceiling the live bytes fit under with 8 MiB to spare: only the
-  // 16 MiB weight below can push the next request over it.
-  alloc.set_gc_limit(
+  // A ceiling the live bytes fit under with 8 MiB to spare (pinned on
+  // both routes): only the 16 MiB weight below can push the next request
+  // over it.
+  alloc.set_admission_ceiling(
       alloc.get_active_memory() + alloc.get_cache_memory() + (8u << 20));
   allocator::Buffer weight(nullptr);
   try {
     weight = alloc.malloc_weight(16u << 20);
   } catch (const std::runtime_error&) {
-    alloc.set_gc_limit(old_gc);
+    alloc.set_admission_ceiling(0);
     alloc.clear_cache();
     skip("no inference-weight placement on this device.");
     return;
   }
   auto fresh = alloc.malloc(1u << 20);
   CHECK(alloc.get_cache_memory() == 0);
-  alloc.set_gc_limit(old_gc);
+  alloc.set_admission_ceiling(0);
   alloc.free(fresh);
   alloc.free(weight);
   alloc.clear_cache();
