@@ -17581,9 +17581,11 @@ bool dispatch_add_norm_pair(
   // the composed BinaryVecF16 + FastRmsNormF16 pair — the residual read
   // folds into the norm pass, and the rounded sum is written to the
   // same out_sum the standalone add would produce (bit-identical).
-  // Same shape domain as the proven f16 sg norm plus the decode widths
-  // the residual fold covers at small row counts: row_length <= 256 at
-  // any grid, 257..8192 through ~128K rows.
+  // G13C ABBA: wins at rows >= 4096 with row_length <= 2048
+  // (+4-30%); below ~4K rows the trio's 256-threads-per-row beats the
+  // kernel's 32, and above width 2048 the per-element self-shuffle
+  // that defeats the f2f32(f2f16) backend fold costs more than the
+  // saved dispatch returns.
   // MLX_OMARCHY_ADD_NORM_F16_SG=0 restores the composed pair.
   if (pair_dtype == float16) {
     const char* f16_sg_env =
@@ -17593,7 +17595,7 @@ bool dispatch_add_norm_pair(
     constexpr VkSubgroupFeatureFlags kAddNormF16SgOps =
         VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
     const bool f16_sg_ready =
-        row_length <= 8192u &&
+        row_length <= 2048u && rows >= 4096u &&
         (row_length <= 256u || rows <= 131072u) &&
         caps.storage_buffer_16bit_access && caps.shader_float16 &&
         (caps.subgroup_size == 32u ||

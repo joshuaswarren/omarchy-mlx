@@ -1064,11 +1064,12 @@ TEST_CASE("FastAddRmsNormF16Sg is bit-identical to the composed f16 Add+RMSNorm 
   // The off arm keeps the pair planned but refuses the fused dispatch
   // (MLX_OMARCHY_ADD_NORM_F16_SG=0), so the composed BinaryVecF16 Add +
   // f16 norm runs — the reference the fused kernel must match 0-ULP on
-  // BOTH outputs. 997 rows exercises the 4-row workgroup tail; 12288
-  // pins the width gate (the fused kernel must stay out above 8192).
+  // BOTH outputs. 4097 rows exercises the 4-row workgroup tail at an
+  // admitted grid; 997 rows sits below the rows>=4096 admission floor
+  // and 4096+/12288 widths sit above the width<=2048 gate — all pins.
   const int widths[] = {64, 96, 128, 192, 320, 384, 512, 896, 2048, 4096,
                         8192, 12288};
-  const int rows_list[] = {128, 997};
+  const int rows_list[] = {4096, 4097, 997};
   for (int rows : rows_list) {
     for (int width : widths) {
       std::vector<float> a_host(static_cast<size_t>(rows) * width);
@@ -1135,10 +1136,11 @@ TEST_CASE("FastAddRmsNormF16Sg is bit-identical to the composed f16 Add+RMSNorm 
       expect_exact(got_norm, ref_norm, "FastAddRmsNormF16Sg vector weight");
       expect_exact(got_sc, ref_sc, "FastAddRmsNormF16Sg scalar weight");
       if (sg_ready) {
-        // width <= 8192 must dispatch the fused kernel; above it the
-        // composed pair stays (the pin reads the norm dispatch, which
-        // is a different kernel id in both cases).
-        if (width <= 8192) {
+        // rows >= 4096 AND width <= 2048 must dispatch the fused
+        // kernel; anything outside that domain keeps the composed
+        // pair (the pin reads the norm dispatch, which is a different
+        // kernel id in both cases).
+        if (rows >= 4096 && width <= 2048) {
           CHECK_EQ(
               last_kernel,
               static_cast<int64_t>(
@@ -1152,8 +1154,8 @@ TEST_CASE("FastAddRmsNormF16Sg is bit-identical to the composed f16 Add+RMSNorm 
       }
     }
   }
-  // Widths 257..8192 past ~128K rows keep the composed pair (the
-  // second-axis cap); 4x8192 still fuses.
+  // Widths 257..2048 past ~128K rows keep the composed pair (the
+  // second-axis cap); a 131073x512 grid refuses the fused dispatch.
   if (sg_ready) {
     const int rows = 131073;
     const int width = 512;
