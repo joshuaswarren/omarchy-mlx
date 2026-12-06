@@ -6486,7 +6486,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         }
         auto& mut_dev = device(plan.out.primitive().stream().device.index);
         const auto& caps = dev->capabilities();
-        if (!omarchy::gather_qmm_sub_default_part(caps.device_name) ||
+        if (!omarchy::gather_qmm_sub_default_part(caps.device_name, caps.driver_sha) ||
             !caps.storage_buffer_16bit_access || !caps.shader_int16 ||
             (caps.subgroup_size != 32u &&
              caps.subgroup_size_32_admitted_max_wg < 256u) ||

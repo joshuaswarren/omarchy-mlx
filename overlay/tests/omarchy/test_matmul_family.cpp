@@ -7172,23 +7172,26 @@ TEST_CASE("gather_qmm fp subgroup decode defaults off on G18G") {
   CHECK_FALSE(omarchy::gather_qmm_sub_fp_default_part("Apple M6 (G18G B1)"));
 }
 
-TEST_CASE("gather_qmm affine and q3 subgroup decodes default off on G18G") {
-  // mesa#737: every gather_qmm_sub.comp route runs a 256-lane workgroup
-  // whose subgroup-uniform SSBO reads return 0 from lanes 128-255 on
-  // G18G. The fp route's wrong output is measured (#655); the affine
-  // (use_sub) and 3-bit (use_sub_q3) gates share the kernel mechanism,
-  // so the same default applies.
+TEST_CASE("gather_qmm affine and q3 subgroup decodes gate G18G on the fixed driver") {
+  // mesa#737's uniform-load defect is dead on the Borealis
+  // 6f9c4c547a8 driver: the subgroup route matches the scalar kernel on
+  // G18G (identical tokhash over ~1300 decode tokens; elementwise diff
+  // is reassociation-level), so the affine and q3 routes default on for
+  // G18G only when the driver sha is a verified-fixed build. Older or
+  // sha-less drivers keep the scalar kernel (fails closed).
   EnvGuard guard("MLX_OMARCHY_GATHER_QMM_SUB");
   unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
-  CHECK_FALSE(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)"));
-  CHECK(omarchy::gather_qmm_sub_default_part("Apple M1 (G13G B1)"));
-  CHECK(omarchy::gather_qmm_sub_default_part("Apple M4 (G16G B1)"));
+  CHECK(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)", "6f9c4c547a8"));
+  CHECK_FALSE(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)", ""));
+  CHECK_FALSE(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)", "439dc032d7"));
+  CHECK(omarchy::gather_qmm_sub_default_part("Apple M1 (G13G B1)", ""));
+  CHECK(omarchy::gather_qmm_sub_default_part("Apple M4 (G16G B1)", ""));
   setenv("MLX_OMARCHY_GATHER_QMM_SUB", "0", 1);
-  CHECK_FALSE(omarchy::gather_qmm_sub_default_part("Apple M1 (G13G B1)"));
+  CHECK_FALSE(omarchy::gather_qmm_sub_default_part("Apple M1 (G13G B1)", "6f9c4c547a8"));
   setenv("MLX_OMARCHY_GATHER_QMM_SUB", "1", 1);
-  CHECK(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)"));
+  CHECK(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)", ""));
   unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
-  CHECK_FALSE(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)"));
+  CHECK(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)", "6f9c4c547a8"));
 }
 
 TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") {
@@ -10449,7 +10452,7 @@ TEST_CASE("gather_qmm f16 4-bit decode takes GatherQmmWordF16 and matches dense 
       (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 256u) &&
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0 &&
       caps.storage_buffer_16bit_access &&
-      omarchy::gather_qmm_sub_default_part(caps.device_name);
+      omarchy::gather_qmm_sub_default_part(caps.device_name, caps.driver_sha);
   constexpr int experts = 6;
   constexpr int top = 5;
   struct Dims {
