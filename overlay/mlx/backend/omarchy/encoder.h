@@ -200,11 +200,18 @@ struct BatchWorkCalibration {
   // decode budget over-splits each token into short submissions with idle
   // inter-submit bubbles. 0 reuses budget.
   uint64_t moe_decode_budget = 0;
+  // Optional budget applied once a decode batch records an affine-4-bit
+  // GatherQmmQ4* MoE gather kernel (is_moe_gather_q4_decode_kernel_name).
+  // Q4 gather work-groups are far denser than the nvfp4 gathers
+  // moe_decode_budget was calibrated on (Inkling-2-Mini), so one shared
+  // point over- or under-splits a family on the same board. 0 reuses
+  // moe_decode_budget.
+  uint64_t moe_q4_decode_budget = 0;
 };
 inline constexpr BatchWorkCalibration kBatchWorkCalibration[] = {
     {"G13S", 10000},  // M1 Pro (16-inch, 16 GB, 16 GPU cores), Borealis Mesa be147e3625: Qwen3-4B submission p50 2.50 ms, p99 36.2 ms, max 43.2 ms; 20000 raised the p99 to 72.3 ms (max 86.0, at the #19 stutter); decode +17.4% 2B and +20.6% 4B against 5000, tokens identical (receipts/2026-11-13-batch-work-g13s-g14g-g16s-g17p, /tail)
     {"G13D", 80000},  // M1 Ultra (64 GPU cores): matches G13C; 80000 beat 160000 (+5.3% to +8.2%) and 200000 on Qwen4-35B-A3B decode (receipts/2026-12-05-m1-ultra-g13d.md)
-    {"G13C", 80000, 15000, 60000},  // M1 Max (32 GPU cores): 40000 split every Qwen3-4B decode token mid-eval at layer 29 (~60k WG, 2 submits/tok); 80000 keeps the whole decode step in one submit (decode p50 10.61 ms, all-submissions including ctx=2048 prefill p99 32.05 ms / max 32.09 ms <= 33.3 ms; 200000 reached 63.72 ms prefill tail), +1.57% isolated / +2.30% with chunked vocab tail, greedy ids bit-identical to macOS (receipts/2026-11-26-g13c-batch-work-80000.md). prefill_budget=15000 (same submit-granularity mechanism as the G14C row): Qwen3-4B-4bit prefill512 +3.7% (median 684.2 vs 663.5 tok/s, 3 rounds interleaved) and prefill2048 +1.9% (609.5 vs 598.4) against the 80000 row, greedy text_sha identical in every arm; 25000/35000/50000/100000/150000 all measured slower than 15000 at 512 (receipts/2026-12-05-w9D-g13c-prefill-budget-15000.md). moe_decode_budget=60000: Inkling-2-Mini-4bit decode (nvfp4 gather-MoE, ~2 submits per token at 80000) measured 34.83 vs 31.64 tok/s median (+10.1%, 3-round matched A/B, greedy text_sha identical); 70000 regressed to baseline, 40000/50000 landed mid, uncapped was slowest (receipts/2026-12-05-g13c-moe-decode-budget-60000.md). Unlike the G16S MoE direction, Inkling-class decode steps are WG-dense enough that splitting once more mid-eval keeps the GPU fed through the host record window
+    {"G13C", 80000, 15000, 60000, 20000},  // M1 Max (32 GPU cores): 40000 split every Qwen3-4B decode token mid-eval at layer 29 (~60k WG, 2 submits/tok); 80000 keeps the whole decode step in one submit (decode p50 10.61 ms, all-submissions including ctx=2048 prefill p99 32.05 ms / max 32.09 ms <= 33.3 ms; 200000 reached 63.72 ms prefill tail), +1.57% isolated / +2.30% with chunked vocab tail, greedy ids bit-identical to macOS (receipts/2026-11-26-g13c-batch-work-80000.md). prefill_budget=15000 (same submit-granularity mechanism as the G14C row): Qwen3-4B-4bit prefill512 +3.7% (median 684.2 vs 663.5 tok/s, 3 rounds interleaved) and prefill2048 +1.9% (609.5 vs 598.4) against the 80000 row, greedy text_sha identical in every arm; 25000/35000/50000/100000/150000 all measured slower than 15000 at 512 (receipts/2026-12-05-w9D-g13c-prefill-budget-15000.md). moe_decode_budget=60000: Inkling-2-Mini-4bit decode (nvfp4 gather-MoE, ~2 submits per token at 80000) measured 34.83 vs 31.64 tok/s median (+10.1%, 3-round matched A/B, greedy text_sha identical); 70000 regressed to baseline, 40000/50000 landed mid, uncapped was slowest (receipts/2026-12-05-g13c-moe-decode-budget-60000.md). Unlike the G16S MoE direction, Inkling-class decode steps are WG-dense enough that splitting once more mid-eval keeps the GPU fed through the host record window. moe_q4_decode_budget=20000: Qwen4-35B-A3B-oQ4e decode (affine Q4 GatherQmmQ4* family) matched-wheel quiescent A/B 22.63 vs 21.12 tok/s median (+7.1%, 12x 40-tok arms under the host GPU lock, zero arm overlap, greedy text_sha identical) against moe_decode=60000 on the same G13C row; env sweep peaked at 20000 over 40000/60000/80000/120000 and uncapped OOMed (receipts/2026-12-06-g13c-moe-q4-decode-budget-20000/RECEIPT.md)
     {"G13G", 35000, 20000},  // 13-inch M1 (8 GPU cores): 20000 split every Qwen3.8-2B decode token across 2 submits (125 dispatches); 35000 keeps 2B@512 and 2B@2048 decode in 1 submit/tok (2B@512 +1.30% / 5/5 wins, decode p50 18.81 ms / p99 21.32 ms; Qwen3-4B decode 3 submits/tok, p99 21.53 ms at ctx=512 and 21.57 ms at ctx=2048, both <= 33 ms) while prefill_budget=20000 holds 4B prefill at baseline (4B@512 all p99 45.60 vs 45.34 ms; 4B@2048 all p99 83.31 vs 83.04 ms, avoiding the 128.36 ms uncapped-prefill tail), greedy ids bit-identical to macOS (receipts/2026-11-27-g13g-batch-work-35000.md)
     {"G14C", 200000, 50000},  // M2 Max: the 100000 row split every Qwen3.8-9B decode token mid-eval at ~181 of ~357 dispatches (1.969 submissions per token); 200000 keeps the whole step in one submit (0.984), greedy ids identical (receipts/2026-11-24-g14c-batch-work-200000). Earlier row: +0.5% (Qwen3-4B), +0.9% (Qwen3.8-2B), +1.4% (Qwen3.8-9B) decode against 40000, 0 frames over 33.3 ms beside decode (receipts/2026-11-13-g14c-batch-work). prefill_budget=50000 (env-proxied 3-round sweep, Qwen3.8-2B-4bit): prefill512 594.7 -> 663.0 tok/s median (+11.4%), prefill2048 1081 -> 1257 tok/s (+16.3%), ids_sha identical; 25000 was slower and 100000 fell to +9% — smaller submits pipeline host emit against GPU exec (receipts/2026-12-05-w7x-g14c-prefill-budget-50000.md)
     {"G14G", 8000},  // M2 (13-inch, 8 GB, 8 GPU cores), Borealis Mesa be147e3625: Qwen3-4B submission p50 3.64 ms, p99 37.9 ms, max 47.8 ms; 10000 raised the p99 to 48.3 ms (max 56.3); decode +2.7% 2B and +2.7% 4B against 5000, tokens identical (same receipt, /tail)
@@ -262,6 +269,18 @@ inline uint64_t calibrated_moe_decode_batch_work(std::string_view device_name) {
   return best->moe_decode_budget > 0 ? best->moe_decode_budget : best->budget;
 }
 
+inline uint64_t calibrated_moe_q4_decode_batch_work(
+    std::string_view device_name) {
+  const BatchWorkCalibration* best = calibrated_batch_work_row(device_name);
+  if (!best) {
+    return 0;
+  }
+  if (best->moe_q4_decode_budget > 0) {
+    return best->moe_q4_decode_budget;
+  }
+  return best->moe_decode_budget > 0 ? best->moe_decode_budget : best->budget;
+}
+
 // True when a ComputeKernel name belongs to a multi-token prefill or tiled
 // matrix-multiply family (never 1-token decode GEMV/SDPA/GDN kernels). Used
 // with BatchWorkCalibration::prefill_budget so a board can keep single-submit
@@ -286,6 +305,14 @@ inline constexpr bool is_moe_gather_decode_kernel_name(std::string_view name) {
   return name.starts_with("GatherQmm") && !name.starts_with("GatherQmmTile");
 }
 
+// True when a ComputeKernel name belongs to the affine-4-bit GatherQmmQ4*
+// MoE gather decode family; nvfp4 gathers (GatherQmm*Fp*) stay under
+// moe_decode_budget.
+inline constexpr bool is_moe_gather_q4_decode_kernel_name(
+    std::string_view name) {
+  return name.starts_with("GatherQmmQ4");
+}
+
 // The default for an uncalibrated board: kBatchWorkFallback (shortest
 // submissions). Under-budging costs a little submit overhead; over-budging is
 // the stutter the cap exists to prevent.
@@ -304,7 +331,8 @@ inline std::atomic<long long>& batch_work_budget_test_override() {
 inline uint64_t batch_work_budget(
     std::string_view device_name,
     bool has_prefill = false,
-    bool has_moe_gather = false) {
+    bool has_moe_gather = false,
+    bool has_moe_gather_q4 = false) {
   if (const long long forced = batch_work_budget_test_override().load(
           std::memory_order_relaxed);
       forced >= 0) {
@@ -331,10 +359,14 @@ inline uint64_t batch_work_budget(
   thread_local uint64_t cached_budget = 0;
   thread_local uint64_t cached_prefill_budget = 0;
   thread_local uint64_t cached_moe_decode_budget = 0;
+  thread_local uint64_t cached_moe_q4_decode_budget = 0;
   thread_local bool cached = false;
   if (cached && cached_name == device_name) {
     if (has_prefill) {
       return cached_prefill_budget;
+    }
+    if (has_moe_gather_q4) {
+      return cached_moe_q4_decode_budget;
     }
     return has_moe_gather ? cached_moe_decode_budget : cached_budget;
   }
@@ -345,10 +377,17 @@ inline uint64_t batch_work_budget(
   cached_prefill_budget = prefill > 0 ? prefill : batch_work_fallback();
   cached_moe_decode_budget =
       moe_decode > 0 ? moe_decode : batch_work_fallback();
+  const uint64_t moe_q4_decode =
+      calibrated_moe_q4_decode_batch_work(device_name);
+  cached_moe_q4_decode_budget =
+      moe_q4_decode > 0 ? moe_q4_decode : batch_work_fallback();
   cached_name.assign(device_name);
   cached = true;
   if (has_prefill) {
     return cached_prefill_budget;
+  }
+  if (has_moe_gather_q4) {
+    return cached_moe_q4_decode_budget;
   }
   return has_moe_gather ? cached_moe_decode_budget : cached_budget;
 }
@@ -564,6 +603,14 @@ class MLX_API CommandEncoder
   bool batch_has_moe_gather() const {
     std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
     return batch_has_moe_gather_;
+  }
+
+  // True once the open batch has recorded an affine-4-bit GatherQmmQ4*
+  // MoE gather decode kernel, so batch_work_budget() can apply a board's
+  // moe_q4_decode_budget.
+  bool batch_has_moe_gather_q4() const {
+    std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
+    return batch_has_moe_gather_q4_;
   }
 
   // True when nothing is recorded, nothing is queued for submission, and
@@ -907,6 +954,7 @@ class MLX_API CommandEncoder
   uint64_t batch_work_{0};
   bool batch_has_prefill_{false};
   bool batch_has_moe_gather_{false};
+  bool batch_has_moe_gather_q4_{false};
   uint64_t last_completion_{0};
   VkDescriptorPool desc_pool_{VK_NULL_HANDLE};
   uint32_t desc_pool_remaining_{0};

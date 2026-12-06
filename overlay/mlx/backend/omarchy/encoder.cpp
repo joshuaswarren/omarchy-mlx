@@ -1183,7 +1183,8 @@ void CommandEncoder::dispatch_compute_pipeline(
       group_count_y * group_count_z;
   batch_work_ =
       UINT64_MAX - batch_work_ > groups ? batch_work_ + groups : UINT64_MAX;
-  if (!batch_has_prefill_ || !batch_has_moe_gather_) {
+  if (!batch_has_prefill_ || !batch_has_moe_gather_ ||
+      !batch_has_moe_gather_q4_) {
     static const auto kPrefillKernel = []() {
       std::array<bool, static_cast<size_t>(ComputeKernel::Count)> table{};
       for (size_t i = 0; i < table.size(); ++i) {
@@ -1200,6 +1201,14 @@ void CommandEncoder::dispatch_compute_pipeline(
       }
       return table;
     }();
+    static const auto kMoeGatherQ4DecodeKernel = []() {
+      std::array<bool, static_cast<size_t>(ComputeKernel::Count)> table{};
+      for (size_t i = 0; i < table.size(); ++i) {
+        table[i] = is_moe_gather_q4_decode_kernel_name(
+            compute_kernel_name(static_cast<ComputeKernel>(i)));
+      }
+      return table;
+    }();
     const auto idx = static_cast<size_t>(profile_kernel);
     if (idx < kPrefillKernel.size()) {
       if (kPrefillKernel[idx]) {
@@ -1207,6 +1216,9 @@ void CommandEncoder::dispatch_compute_pipeline(
       }
       if (kMoeGatherDecodeKernel[idx]) {
         batch_has_moe_gather_ = true;
+        if (kMoeGatherQ4DecodeKernel[idx]) {
+          batch_has_moe_gather_q4_ = true;
+        }
       }
     }
   }
@@ -2139,6 +2151,7 @@ void CommandEncoder::submit(const char* reason) {
       batch_work_ = 0;
       batch_has_prefill_ = false;
       batch_has_moe_gather_ = false;
+      batch_has_moe_gather_q4_ = false;
       wait_semaphores_.clear();
       signal_semaphores_.clear();
       completed_handlers_.clear();
@@ -2217,6 +2230,7 @@ void CommandEncoder::submit(const char* reason) {
   batch_work_ = 0;
   batch_has_prefill_ = false;
   batch_has_moe_gather_ = false;
+  batch_has_moe_gather_q4_ = false;
   pending_.clear();
   // Phase-1 records have no consumer yet; bound the vector at the batch
   // boundary like every other per-batch list.

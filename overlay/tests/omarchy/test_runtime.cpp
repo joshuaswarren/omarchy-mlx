@@ -875,7 +875,7 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // knee sits at 15000 (Qwen3-4B-4bit prefill512 +3.7% / prefill2048 +1.9%
   // against the shared 80000 row, greedy text_sha identical in every arm).
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M1 Max (G13C)") == 15000);
-  CHECK(omarchy::calibrated_prefill_batch_work("Apple M2 Max (G14C)") == 200000);
+  CHECK(omarchy::calibrated_prefill_batch_work("Apple M2 Max (G14C)") == 50000);  // row carries prefill_budget=50000 (receipts/2026-12-05-w7x-g14c-prefill-budget-50000.md)
   CHECK(omarchy::calibrated_prefill_batch_work("llvmpipe (LLVM 19.1.0, 256 bits)") == 0);
 
   // receipts/2026-11-13-batch-work-g13s-g14g-g16s-g17p (tail/ rework): the
@@ -983,6 +983,9 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
     if (row.moe_decode_budget > 0) {
       CHECK(row.moe_decode_budget >= 5000);
     }
+    if (row.moe_q4_decode_budget > 0) {
+      CHECK(row.moe_q4_decode_budget >= 5000);
+    }
   }
 }
 
@@ -1052,6 +1055,19 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, false) == 80000);
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true) == 60000);
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true, true) == 15000);
+  // G13C splits MoE decode budget by gather family: affine-4-bit
+  // GatherQmmQ4* batches narrow to 20000 (Qwen4-35B-A3B) while nvfp4
+  // gather batches keep 60000 (Inkling-2-Mini). A board without the
+  // q4 field falls back to its moe_decode budget, and the flag name
+  // predicate keeps nvfp4/tile families out.
+  CHECK(omarchy::is_moe_gather_q4_decode_kernel_name("GatherQmmQ4W2R4S8BF16"));
+  CHECK(!omarchy::is_moe_gather_q4_decode_kernel_name("GatherQmmNbFpBF16"));
+  CHECK(!omarchy::is_moe_gather_q4_decode_kernel_name("GatherQmmTileBF16"));
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true, true) == 20000);
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true, false) == 60000);
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true, true, true) == 15000);
+  CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", false, true, true) == 60000);
+  CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)", false, true, true) == 5000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, false) == 15000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, true) == 15000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false, true) == 35000);
