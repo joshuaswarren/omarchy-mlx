@@ -2097,6 +2097,20 @@ enum class ComputeKernel : uint16_t {
   // memory, one barrier per window; bit-identical output). Env-gated
   // (MLX_OMARCHY_QMV_B8_XSTAGE). Appended before Count.
   QmmVecQ4WordSubgroupBatch8R2S8XsBF16,
+  // f32 twins of the bf16 batch-shared GEMV family (QMM_BATCH_F32 builds):
+  // scalar f32 x reads, each row bit-identical to QmmVecQ4WordSubgroupF32.
+  QmmVecQ4WordSubgroupBatch4F32,
+  QmmVecQ4WordSubgroupBatch4W1F32,
+  QmmVecQ4WordSubgroupBatch8F32,
+  QmmVecQ4WordSubgroupBatch8W1F32,
+  QmmVecQ4WordSubgroupBatch5R2S8F32,
+  QmmVecQ4WordSubgroupBatch5R2S8W1F32,
+  QmmVecQ4WordSubgroupBatch6R2S8F32,
+  QmmVecQ4WordSubgroupBatch6R2S8W1F32,
+  QmmVecQ4WordSubgroupBatch7R2S8F32,
+  QmmVecQ4WordSubgroupBatch7R2S8W1F32,
+  QmmVecQ4WordSubgroupBatch8R2S8F32,
+  QmmVecQ4WordSubgroupBatch8R2S8W1F32,
   // Shared-KV 256-thread (64 Q rows, 24-key tiles) causal flash prefill with
   // register-resident Q/softmax and bf16 P*V (handles aligned and ragged k_len).
   SdpaCausalFlashCoopmatBF16Steel,

@@ -6,7 +6,6 @@
 // and an empty/full socket spins at 100% CPU instead of waiting for
 // readiness. This file pins the socket contracts the patched loop relies on.
 
-#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest/doctest.h"
 
 #include <sys/socket.h>

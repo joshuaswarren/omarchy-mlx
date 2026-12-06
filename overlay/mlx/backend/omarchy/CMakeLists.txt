@@ -433,6 +433,22 @@ omarchy_shader(qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast_b1 shaders/qmm_vec.com
 # against one 2D weight, weight words read once per block.
 omarchy_shader(qmm_vec_q4_word_subgroup_batch4_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQMM_VEC_BATCH=4 -DQMM_BATCH_2W_ONLY=1)
 omarchy_shader(qmm_vec_q4_word_subgroup_batch4_w1_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQMM_VEC_BATCH=4 -DQMM_BATCH_1W_ONLY=1)
+# f32 batch-shared GEMV builds (QMM_BATCH_F32: scalar f32 x loads, same
+# per-row chain bit for bit as QmmVecQ4WordSubgroupF32). Mirror of the bf16
+# batch family minus the separate-file W2S4/LowReg/xstage variants, which
+# stay bf16-only.
+omarchy_shader(qmm_vec_q4_word_subgroup_batch4_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQMM_VEC_BATCH=4 -DQMM_BATCH_2W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch4_w1_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQMM_VEC_BATCH=4 -DQMM_BATCH_1W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch8_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQMM_VEC_BATCH=8 -DQMM_BATCH_2W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch8_w1_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQMM_VEC_BATCH=8 -DQMM_BATCH_1W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch5_r2s8_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=5 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch5_r2s8_w1_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=5 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_1W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch6_r2s8_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=6 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch6_r2s8_w1_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=6 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_1W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch7_r2s8_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=7 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch7_r2s8_w1_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=7 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_1W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch8_r2s8_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=8 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch8_r2s8_w1_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=8 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_1W_ONLY=1)
 omarchy_shader(qmm_vec_q4_batch2_w2_s4_bf16 shaders/qmm_vec_q4_batch_w2.comp -DBATCH_ROWS=2 -DSLOTS_PER_GROUP=4u)
 omarchy_shader(qmm_vec_q4_batch3_w2_s4_bf16 shaders/qmm_vec_q4_batch_w2.comp -DBATCH_ROWS=3 -DSLOTS_PER_GROUP=4u)
 omarchy_shader(qmm_vec_q4_batch4_w2_s4_bf16 shaders/qmm_vec_q4_batch_w2.comp -DBATCH_ROWS=4 -DSLOTS_PER_GROUP=4u)
