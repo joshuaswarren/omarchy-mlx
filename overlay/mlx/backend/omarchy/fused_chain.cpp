@@ -7717,16 +7717,12 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       std::array<const array*, 3> pres{&pre0, nullptr, nullptr};
       std::array<const array*, 3> posts{nullptr, nullptr, nullptr};
       int nch = 1;
-      for (size_t pj = 0; pj < tape.size() && nch < 3; ++pj) {
-        if (pj == pi) {
-          continue;
-        }
-        const array& cand = tape[pj];
-        // The q/k/v gates carry distinct hidden rows (q_states/k_states/
-        // v_states), so siblings match on the structural contract alone:
-        // same states shape, f32 h/msg of matching shape, same
-        // down-weight shape, same eps.
-        if (is_op(&cand, typeid(fast::InklingMessageGatePreDown)) &&
+      // The q/k/v gates carry distinct hidden rows (q_states/k_states/
+      // v_states), so siblings match on the structural contract: same
+      // states shape, f32 h/msg of matching shape, same down-weight
+      // shape, same eps.
+      auto mg_sibling_ok = [&](const array& cand) {
+        return is_op(&cand, typeid(fast::InklingMessageGatePreDown)) &&
             cand.inputs().size() == 3 && !claimed.count(cand.id()) &&
             cand.dtype() == bfloat16 && cand.shape() == pre0.shape() &&
             cand.inputs()[0].dtype() == float32 &&
@@ -7740,8 +7736,51 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             cand.inputs()[2].flags().row_contiguous &&
             static_cast<const fast::InklingMessageGatePreDown&>(
                 cand.primitive())
-                    .eps() == mg_eps) {
-          pres[nch++] = &cand;
+                    .eps() == mg_eps;
+      };
+      // Siblings must come from one call site. A triple that mixes gates
+      // of different layers, or a q/k/v gate with the mlp gate of its own
+      // layer, plans fine but cannot dispatch: the odd member's hidden
+      // row descends from attention work whose gated-mul is skip-claimed
+      // by another fold that has not fired when the first member evals,
+      // so the dispatch-time settle fails and all three channels fall
+      // back to the solo kernels (16 of 32 triples per decode step on
+      // Inkling-2-Mini). The q/k/v gates of one site either share the
+      // hidden row (forward_norm on hidden_states) or read three views
+      // of one array (query/key/value rows of one depth attention);
+      // accept a sibling only on one of those two ties to pre0. The mlp
+      // gate's row comes from another producer, so it never ties.
+      auto mg_h_source = [](const array& pre) -> std::uintptr_t {
+        const array* cur = &pre.inputs()[0];
+        for (int hop = 0; hop < 4; ++hop) {
+          if (cur->inputs().size() != 1 || !cur->has_primitive() ||
+              !(is_op(cur, typeid(Squeeze)) || is_op(cur, typeid(Slice)) ||
+                is_op(cur, typeid(Reshape)) || is_op(cur, typeid(ExpandDims)) ||
+                is_op(cur, typeid(AsStrided)) || is_op(cur, typeid(Copy)))) {
+            break;
+          }
+          cur = &cur->inputs()[0];
+        }
+        return cur->id();
+      };
+      const std::uintptr_t h_source0 = mg_h_source(pre0);
+      for (int tier = 0; tier < 2 && nch < 3; ++tier) {
+        for (size_t pj = 0; pj < tape.size() && nch < 3; ++pj) {
+          if (pj == pi) {
+            continue;
+          }
+          const array& cand = tape[pj];
+          if (!mg_sibling_ok(cand) ||
+              (nch > 1 && &cand == pres[1])) {
+            continue;
+          }
+          const bool tied = tier == 0
+              ? cand.inputs()[0].id() == h0.id()
+              : (cand.inputs()[0].id() != h0.id() &&
+                 mg_h_source(cand) == h_source0);
+          if (tied) {
+            pres[nch++] = &cand;
+          }
         }
       }
       if (nch != 3) {
