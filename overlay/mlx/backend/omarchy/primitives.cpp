@@ -17493,22 +17493,22 @@ bool dispatch_add_norm_pair(
   const auto& caps = encoder.device().capabilities();
   array& add_node = nodes[0];
   array& norm_node = nodes[1];
-  const bool is_bf16 = add_node.dtype() == bfloat16;
-  if ((!is_bf16 && add_node.dtype() != float32) ||
-      norm_node.dtype() != add_node.dtype() ||
+  const Dtype pair_dtype = add_node.dtype();
+  if ((pair_dtype != bfloat16 && pair_dtype != float16 &&
+       pair_dtype != float32) ||
+      norm_node.dtype() != pair_dtype ||
       add_node.shape() != norm_node.shape() ||
       add_node.primitive().stream() != norm_node.primitive().stream()) {
     return false;
   }
   if (encoder.device().compute().binding_limit() < 5 ||
-      (is_bf16 && !caps.storage_buffer_16bit_access)) {
+      (pair_dtype == bfloat16 && !caps.storage_buffer_16bit_access)) {
     return false;
   }
   const auto& add_in = add_node.inputs();
   const auto& norm_in = norm_node.inputs();
   if (add_in.size() != 2 || norm_in.size() != 2 ||
-      add_in[0].dtype() != add_node.dtype() ||
-      add_in[1].dtype() != add_node.dtype() ||
+      add_in[0].dtype() != pair_dtype || add_in[1].dtype() != pair_dtype ||
       add_in[0].shape() != add_node.shape() ||
       add_in[1].shape() != add_node.shape()) {
     return false;
@@ -17527,13 +17527,14 @@ bool dispatch_add_norm_pair(
   if (rows == 0) {
     return false;
   }
-  const bool use_apple =
-      is_bf16 && apple_norm_enabled(encoder.device(), row_length, rows);
+  const bool use_apple = pair_dtype == bfloat16 &&
+      apple_norm_enabled(encoder.device(), row_length, rows);
   constexpr VkSubgroupFeatureFlags kAddNormF32SgOps =
       VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
   bool use_vec4 = false;
   bool use_f32_sg = false;
-  if (!is_bf16) {
+  bool use_f16_sg = false;
+  if (pair_dtype == float32) {
     // f32: the zero-barrier subgroup-32 fused kernel handles every
     // row_length <= 500 (register cache) at grids of 512+ rows — one
     // dispatch replaces Add + norm and skips the intermediate read.
@@ -17560,8 +17561,8 @@ bool dispatch_add_norm_pair(
     if (!use_f32_sg) {
       return false;
     }
-  } else if (!use_apple && rows > 64 && row_length >= 256 &&
-             (row_length & 7u) == 0u &&
+  } else if (pair_dtype == bfloat16 && !use_apple && rows > 64 &&
+             row_length >= 256 && (row_length & 7u) == 0u &&
              encoder.device().compute().binding_limit() >= 6) {
     const char* env = omarchy::env_str("MLX_OMARCHY_ADD_NORM_BF16_VEC4");
     const bool env_on = (env != nullptr && env[0] != '\0')
@@ -17575,7 +17576,38 @@ bool dispatch_add_norm_pair(
         caps.max_compute_work_group_size[0] >= 256u;
     use_vec4 = env_on && caps_ok;
   }
-  if (!use_apple && !use_vec4 && !use_f32_sg) {
+  // Zero-barrier fused Add + f16 RMSNorm
+  // (fast_add_rms_norm_f16_sg.comp): one 128-thread dispatch replaces
+  // the composed BinaryVecF16 + FastRmsNormF16 pair — the residual read
+  // folds into the norm pass, and the rounded sum is written to the
+  // same out_sum the standalone add would produce (bit-identical).
+  // G13C ABBA: wins at rows >= 4096 with 128 <= row_length <= 1024
+  // (-8% to -27%); below ~4K rows the trio's 256-threads-per-row beats
+  // the kernel's 32, and at the width extremes the fused kernel ties
+  // or trails the composed pair inside the harness noise floor, so
+  // the gate admits only measured wins.
+  // MLX_OMARCHY_ADD_NORM_F16_SG=0 restores the composed pair.
+  if (pair_dtype == float16) {
+    const char* f16_sg_env =
+        omarchy::env_str("MLX_OMARCHY_ADD_NORM_F16_SG");
+    const bool f16_sg_allowed =
+        f16_sg_env == nullptr || f16_sg_env[0] != '0';
+    constexpr VkSubgroupFeatureFlags kAddNormF16SgOps =
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+    const bool f16_sg_ready =
+        row_length >= 128u && row_length <= 1024u && rows >= 4096u &&
+        (row_length <= 256u || rows <= 131072u) &&
+        caps.storage_buffer_16bit_access && caps.shader_float16 &&
+        // The shader self-shuffles the rounded f16 residual to defeat
+        // the backend's f2f32(f2f16(x)) -> x fold; f16 subgroup ops
+        // need the extended-types feature.
+        caps.shader_subgroup_extended_types &&
+        (caps.subgroup_size == 32u ||
+         caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+        (caps.subgroup_operations & kAddNormF16SgOps) == kAddNormF16SgOps;
+    use_f16_sg = f16_sg_allowed && f16_sg_ready;
+  }
+  if (!use_apple && !use_vec4 && !use_f32_sg && !use_f16_sg) {
     return false;
   }
   // Dense row-contiguous INPUTS only (#944 review): the raw std430
@@ -17584,8 +17616,13 @@ bool dispatch_add_norm_pair(
   // unallocated at this point, so their flags are meaningless here.
   // The composed path handles any layout, so refuse and let it run.
   auto uw_holder = peek_unit_weight(norm_in[1]);
+  // The unit-weight fold (+1.0 bf16-rounded, flags&16) is a bf16-only
+  // path; an f16 pair takes the composed route when it matches.
+  if (uw_holder && pair_dtype != bfloat16) {
+    return false;
+  }
   const array& w = uw_holder ? *uw_holder : norm_in[1];
-  if (w.dtype() != add_node.dtype() ||
+  if (w.dtype() != pair_dtype ||
       (w.size() != 1 && w.size() != row_length) ||
       !whole_dense(w, w.size()) ||
       !whole_dense(add_in[0], add_in[0].size()) ||
@@ -17618,6 +17655,22 @@ bool dispatch_add_norm_pair(
                 0 &&
             hw.max_compute_work_group_invocations >= 256u &&
             hw.max_compute_work_group_size[0] >= 256u);
+  }
+  if (use_f16_sg) {
+    const auto& hw = encoder.device().hardware_capabilities();
+    constexpr VkSubgroupFeatureFlags kAddNormF16SgOps =
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        caps,
+        use_f16_sg,
+        "FastAddRmsNormF16Sg",
+        "shader_float16+storage_buffer_16bit_access+subgroup_ext_types+subgroup32+SHUFFLE",
+        hw.shader_float16 && hw.storage_buffer_16bit_access &&
+            hw.shader_subgroup_extended_types &&
+            (hw.subgroup_size == 32u ||
+             hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+            (hw.subgroup_operations & kAddNormF16SgOps) == kAddNormF16SgOps);
   }
   const std::string tag = "add_rms_norm_pair";
   add_node.set_data(allocate_omarchy(add_node.nbytes()));
@@ -17685,6 +17738,23 @@ bool dispatch_add_norm_pair(
     if (uw_holder) {
       commit_unit_weight(norm_in[1]);
     }
+    return true;
+  }
+  if (use_f16_sg) {
+    std::array<omarchy::ComputeBinding, 5> bindings{
+        binding(add_in[0]),
+        binding(w),
+        binding(add_in[1]),
+        binding(add_node),
+        binding(norm_node)};
+    // 4 rows per 128-thread workgroup.
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::FastAddRmsNormF16Sg,
+        bindings,
+        params,
+        std::min(
+            (params.output_size + 3u) / 4u,
+            omarchy::kMaxComputeGroupCountX));
     return true;
   }
   std::array<omarchy::ComputeBinding, 5> bindings{

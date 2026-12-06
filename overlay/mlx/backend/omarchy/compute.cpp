@@ -1031,6 +1031,7 @@
 #include "fast_rms_norm_bf16_vec4.h"
 #include "fast_rms_norm_bf16_sg.h"
 #include "fast_rms_norm_f16_sg.h"
+#include "fast_add_rms_norm_f16_sg.h"
 #include "ergo_moe_inv_rms_bf16.h"
 #include "ergo_moe_inv_rms_f16.h"
 #include "ergo_moe_combine_bf16.h"
@@ -1855,6 +1856,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {fast_rms_norm_bf16_sg, fast_rms_norm_bf16_sg_size};
     case ComputeKernel::FastRmsNormF16Sg:
       return {fast_rms_norm_f16_sg, fast_rms_norm_f16_sg_size};
+    case ComputeKernel::FastAddRmsNormF16Sg:
+      return {fast_add_rms_norm_f16_sg, fast_add_rms_norm_f16_sg_size};
     case ComputeKernel::FastRmsNormF16:
       return {fast_rms_norm_f16, fast_rms_norm_f16_size};
     case ComputeKernel::FastRmsNormBF16:
@@ -4450,6 +4453,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::FastRmsNormF16Sg:
     case ComputeKernel::FastRmsNormF32Sg:
     case ComputeKernel::FastAddRmsNormF32Sg:
+    case ComputeKernel::FastAddRmsNormF16Sg:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and

@@ -148,6 +148,11 @@ struct CapabilityReport {
   // route requires both the supported bit and the device enable.
   bool vulkan_memory_model{false};
   bool shader_float16{false};
+  // VkPhysicalDeviceVulkan12Features::shaderSubgroupExtendedTypes:
+  // subgroup ops on float16_t need it. The FastAddRmsNormF16Sg kernel
+  // self-shuffles the rounded residual to defeat the backend's
+  // f2f32(f2f16(x)) -> x fold.
+  bool shader_subgroup_extended_types{false};
   bool shader_int8{false};
   bool shader_int16{false};
   bool shader_int64{false};
