@@ -7,7 +7,7 @@
 - **Driver**: Borealis (asahi ICD), `Mesa 26.3.0-devel (git-a47a8a6766)` —
   package `mesa-aurora 1:26.3.0_devel.20261201.234660.a47a8a6766b-1`.
 - **Wheel under test**: `mlx-omarchy 0.32.4.dev202612061742+d8b02cf84` built
-  from worktree `w99-sigmul` branch `w99/eager-sigmul`; measured
+  from branch `w99/eager-sigmul`; measured
   `libmlx.so` sha256 prefix `59d5286e5093c513` (pre cache-key fix; the
   cache-key change alters no fusion semantics — post-fix lib verified on
   the synthetic and doctest legs).
