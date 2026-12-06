@@ -25678,20 +25678,68 @@ void rope_trig_gate(
     const size_t n_freqs =
         std::min<size_t>(freqs->size(), static_cast<size_t>(dims / 2));
     if (host_read && n_freqs > 0) {
-      settle({*freqs});
-      omarchy::get_command_encoder(stream).synchronize("rope_freqs_host");
-      freqs->detach_event();
+      // Each eval pass re-wraps freqs in a fresh desc whose latch only
+      // signals at that pass's epilogue — per-desc state can never prove
+      // final mid-tape, so the bound memoizes on the backing store:
+      // a persistent module freqs shares one allocation for the model's
+      // life. The weak owner dies with the allocation, so a recycled
+      // pointer can never alias; the view pointer pins the sub-range and
+      // the first/mid/last sample catches a mutated-in-place buffer.
+      struct BoundEntry {
+        std::weak_ptr<void> owner;
+        const float* view;
+        size_t n;
+        float first;
+        float mid;
+        float last;
+        float bound;
+      };
+      static std::mutex bound_mu;
+      static std::unordered_map<const void*, BoundEntry> bound_by_store;
+      const std::shared_ptr<void>& src_ptr = freqs->data_shared_ptr();
       const float* values = freqs->data<float>();
-      float smallest = std::abs(values[0]);
-      for (size_t i = 0; i < n_freqs; ++i) {
-        const float magnitude = std::abs(values[i]);
-        if (std::isnan(magnitude)) {
-          smallest = magnitude;
-          break;
+      const void* store = src_ptr.get();
+      bool found = false;
+      if (store != nullptr) {
+        std::lock_guard<std::mutex> g(bound_mu);
+        auto it = bound_by_store.find(store);
+        if (it != bound_by_store.end() &&
+            it->second.owner.lock().get() == store &&
+            it->second.view == values &&
+            it->second.n == n_freqs &&
+            it->second.first == values[0] &&
+            it->second.mid == values[n_freqs / 2] &&
+            it->second.last == values[n_freqs - 1]) {
+          inv_freq_bound = it->second.bound;
+          found = true;
         }
-        smallest = std::min(smallest, magnitude);
       }
-      inv_freq_bound = 1.0f / smallest;
+      if (!found) {
+        settle({*freqs});
+        omarchy::get_command_encoder(stream).synchronize("rope_freqs_host");
+        freqs->detach_event();
+        float smallest = std::abs(values[0]);
+        for (size_t i = 0; i < n_freqs; ++i) {
+          const float magnitude = std::abs(values[i]);
+          if (std::isnan(magnitude)) {
+            smallest = magnitude;
+            break;
+          }
+          smallest = std::min(smallest, magnitude);
+        }
+        inv_freq_bound = 1.0f / smallest;
+        if (store != nullptr) {
+          std::lock_guard<std::mutex> g(bound_mu);
+          bound_by_store[store] = {
+              src_ptr,
+              values,
+              n_freqs,
+              values[0],
+              values[n_freqs / 2],
+              values[n_freqs - 1],
+              inv_freq_bound};
+        }
+      }
     } else {
       array freqs_min = min(abs(*freqs, stream), stream);
       settle({freqs_min});
