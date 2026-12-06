@@ -18,7 +18,23 @@
 1. inkling_moe_combine precise fix + mlx-lm patcher for SparseMoeBlock.
 2. QmmPrefillCoopmat: route bf16 x to xbf16 blobs, skip cast pass.
 
-## Implemented (branch w80/decode-cast-elim, head d8353555c on merged main)
+## Post-change census (wheel +4752d9fa, same 12-tok decode window, ~24 ctx)
+- CastBF16F32 39.9 -> 33.3/tok; CastF32BF16 flat at 16.7/tok.
+- InklingMoeCombineBF16 now 46.6/tok (all MoE layers take the fused op).
+- QmmPrefillCoopmatM16BF16X32FullNQ8G128 9.8 -> 0; its Xbf16 twin
+  0 -> 9.8/tok. The remaining coopmat X_F32 casts are rows>32 or
+  uncovered formats (~1.5/tok); other casts are the tails below.
+- Net dispatches UP ~87/tok: +46.6 combine + +46.6 ArangeU32 (the
+  fast-op boundary de-fuses an index arange the compiler previously
+  hid inside a composite) - 9.75 coopmat casts - 6.6 net CastBF16F32.
+  The composed mul/sum/astype was never a separate dispatch family —
+  it lived inside composite ElementwiseLite/ReduceGeneral kernels, so
+  removing it drops no dispatch rows. The win is bandwidth: a
+  ~(1,4,8,2048) f32 product buffer + f32 sum per MoE layer never
+  materializes. Whether that beats +93 small dispatches/tok is an
+  ABBA question, not a census question.
+
+## Implemented (branch w80/decode-cast-elim, head ae0ea16b1 on merged main)
 - 12 staged-x Q8 coopmat twins in CMake (X_BF16 + OUT_BF16, QBITS=8,
   QGROUP 64/32/128, plain+m16, fn+non-fn). glslc+glslang clean.
 - compute.cpp: includes + blob cases for the 12.
