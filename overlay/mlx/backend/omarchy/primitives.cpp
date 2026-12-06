@@ -24569,11 +24569,66 @@ void LayerNorm::eval_gpu(
       omarchy::ComputeKernel::FastLayerNormF32,
       omarchy::ComputeKernel::FastLayerNormF16,
       omarchy::ComputeKernel::FastLayerNormBF16);
+  // Zero-barrier subgroup-32 LayerNorm (fast_layer_norm_sg.comp): mirrors
+  // the scalar kernel's 256-lane sum/sumsq trees with 8 virtual lanes per
+  // physical lane, fused into one input pass, four rows per 128-thread
+  // workgroup, bit-identical. MLX_OMARCHY_LAYERNORM_SG=0 restores
+  // fast_norm.comp.
+  const char* ln_sg_env = omarchy::env_str("MLX_OMARCHY_LAYERNORM_SG");
+  const bool ln_sg_allowed =
+      ln_sg_env == nullptr || ln_sg_env[0] != '0';
+  const auto& ln_caps = encoder.device().capabilities();
+  const auto& ln_hw = encoder.device().hardware_capabilities();
+  const bool ln_16bit =
+      (out.dtype() == float16 || out.dtype() == bfloat16)
+          ? ln_caps.storage_buffer_16bit_access
+          : true;
+  // Measured admission (G13C): the sg kernel caches rows up to 512
+  // elements in registers (3 input passes -> 1) and fuses the two stats
+  // scans (3 -> 2 passes even uncached). Below ~512 output rows the
+  // coarser workgroups cost a few percent; past ~16K rows the grid is
+  // DRAM-bound and the scalar kernel's 1-row stream is even or better.
+  const bool ln_sg_shape =
+      (ln_sg_env != nullptr && ln_sg_env[0] == '2') ||
+      (row_length <= 512u && params.output_size >= 512u &&
+       params.output_size <= 16384u);
+  const bool ln_sg_ready =
+      ln_sg_allowed && ln_sg_shape && ln_16bit &&
+      (ln_caps.subgroup_size == 32u ||
+       ln_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (ln_caps.subgroup_operations &
+       (VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT)) ==
+          (VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT);
+  uint32_t dispatch_groups =
+      std::min(params.output_size, omarchy::kMaxComputeGroupCountX);
+  if (ln_sg_ready) {
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        ln_caps,
+        true,
+        "FastLayerNormSg",
+        "subgroup_size==32||pin32_wg>=128+subgroup_ops_mask[BASIC|SHUFFLE]",
+        (ln_hw.subgroup_size == 32u ||
+         ln_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+            (ln_hw.subgroup_operations &
+             (VK_SUBGROUP_FEATURE_BASIC_BIT |
+              VK_SUBGROUP_FEATURE_SHUFFLE_BIT)) ==
+                (VK_SUBGROUP_FEATURE_BASIC_BIT |
+                 VK_SUBGROUP_FEATURE_SHUFFLE_BIT));
+    kernel = select_float_kernel(
+        out.dtype(),
+        omarchy::ComputeKernel::FastLayerNormF32Sg,
+        omarchy::ComputeKernel::FastLayerNormF16Sg,
+        omarchy::ComputeKernel::FastLayerNormBF16Sg);
+    dispatch_groups = std::min(
+        (params.output_size + 3u) / 4u,
+        omarchy::kMaxComputeGroupCountX);
+  }
   encoder.dispatch_compute(
       kernel,
       bindings,
       params,
-      std::min(params.output_size, omarchy::kMaxComputeGroupCountX));
+      dispatch_groups);
 }
 
 void RMSNormVJP::eval_gpu(
