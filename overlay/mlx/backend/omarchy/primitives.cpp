@@ -19749,6 +19749,11 @@ void SearchSorted::eval_gpu(const std::vector<array>& inputs, array& out) {
        !capabilities.shader_int16)) {
     omarchy::unsupported("SearchSorted bfloat16 capability", out);
   }
+  // The i64 variant reads raw uint words and does its own two-word signed
+  // compare with uint64_t temporaries, so it needs the device feature.
+  if (sequence.dtype() == int64 && !capabilities.shader_int64) {
+    omarchy::unsupported("SearchSorted int64 capability", out);
+  }
   if (sequence.ndim() != 1) {
     omarchy::unsupported("non-1-D SearchSorted", out);
   }
