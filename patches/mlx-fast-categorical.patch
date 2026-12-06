@@ -107,7 +107,7 @@
  #include "mlx/linalg.h"
  #include "mlx/ops.h"
  #include "mlx/primitives.h"
-@@ -420,6 +423,36 @@
+@@ -420,6 +423,50 @@
      StreamOrDevice s) {
    // searchsorted only takes 1D sequence.
    auto n = logits.shape(axis);
@@ -138,7 +138,21 @@
 +  if (fuse_on && logits.ndim() >= 1 && axis == logits.ndim() - 1 &&
 +      shape.size() == logits.shape().size() - 1 &&
 +      std::equal(shape.begin(), shape.end(), logits.shape().begin())) {
-+    return fast::categorical_gumbel_argmax(logits, axis, key, s);
++    array draw_logits = logits;
++    if (n > 0 && logits.size() == static_cast<size_t>(n) &&
++        !shape.empty()) {
++      // This shape is inverse-CDF upstream: softmax subtracts the row
++      // max before exponentiating, so mirror that centering here.
++      // argmax(g + l - max) is argmax-invariant in exact arithmetic,
++      // but at float32 a huge common offset (say 1e20) would round
++      // every g + l back to l and the draw would collapse to index 0
++      // instead of sampling ~softmax. Only this branch centers: the
++      // general gumbel+argmax rows must stay bit-identical to the
++      // upstream composed chain they replace.
++      draw_logits =
++          subtract(logits, max(logits, /*keepdims=*/true, s), s);
++    }
++    return fast::categorical_gumbel_argmax(draw_logits, axis, key, s);
 +  }
 +
    if (n > 0 && logits.size() == static_cast<size_t>(n) && !shape.empty()) {
