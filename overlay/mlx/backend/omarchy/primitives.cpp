@@ -26093,6 +26093,29 @@ void ScaledDotProductAttention::eval_gpu(
   // pass and re-broadcast afterwards, avoiding heads-fold temporary expansion.
   std::optional<array> bool_mask_additive;
   Dtype bool_mask_additive_dtype = float32;
+  // Cross-eval memo: mlx_lm's batched decode hands the same bool mask
+  // object to every layer's sdpa call in a step, so a conversion keyed on
+  // the mask buffer's identity skips a Select (plus its packed-bool
+  // staging) per extra layer. The shared-buffer pointer is the key: a
+  // recycled allocation gets a new shared_ptr, so stale entries cannot
+  // alias. Shape, strides, offset and dtype pin the view.
+  // Only small decode masks are memoized: a retained entry pins the
+  // converted buffer, so a large prefill mask must never qualify.
+  constexpr size_t kAdditiveMaskMemoMaxElems = 131072;
+  struct AdditiveMaskMemo {
+    // Weak so a dead source invalidates the entry instead of pinning it;
+    // a recycled allocation expires the weak_ptr before it can alias.
+    std::weak_ptr<void> src;
+    // The producing stream stays in the key: an additive output scheduled
+    // on one stream is unordered w.r.t. consumers on another.
+    int stream_index = -1;
+    Shape shape;
+    Strides strides;
+    int64_t offset = 0;
+    Dtype dtype = float32;
+    std::optional<array> out;
+  };
+  static thread_local AdditiveMaskMemo additive_mask_memo;
   auto get_additive_mask = [&](Dtype target_dtype) -> const array& {
     const array& raw_mask = inputs.at(3);
     if (raw_mask.dtype() != bool_) {
@@ -26101,6 +26124,20 @@ void ScaledDotProductAttention::eval_gpu(
     if (bool_mask_additive.has_value() &&
         bool_mask_additive_dtype == target_dtype) {
       return *bool_mask_additive;
+    }
+    const std::shared_ptr<void>& src_ptr = raw_mask.data_shared_ptr();
+    const std::shared_ptr<void> memo_src = additive_mask_memo.src.lock();
+    if (src_ptr != nullptr && additive_mask_memo.out.has_value() &&
+        memo_src != nullptr && memo_src == src_ptr &&
+        additive_mask_memo.stream_index == s.index &&
+        additive_mask_memo.dtype == target_dtype &&
+        additive_mask_memo.shape == raw_mask.shape() &&
+        additive_mask_memo.strides == raw_mask.strides() &&
+        additive_mask_memo.offset == raw_mask.offset()) {
+      bool_mask_additive = *additive_mask_memo.out;
+      bool_mask_additive_dtype = target_dtype;
+      encoder.add_temporary(*additive_mask_memo.out);
+      return *additive_mask_memo.out;
     }
     const int rank = raw_mask.ndim();
     Shape compact_shape = raw_mask.shape();
@@ -26176,6 +26213,16 @@ void ScaledDotProductAttention::eval_gpu(
       bool_mask_additive = compact_out;
     }
     bool_mask_additive_dtype = target_dtype;
+    if (src_ptr != nullptr &&
+        raw_mask.size() <= kAdditiveMaskMemoMaxElems) {
+      additive_mask_memo = {src_ptr,
+                            s.index,
+                            raw_mask.shape(),
+                            raw_mask.strides(),
+                            raw_mask.offset(),
+                            target_dtype,
+                            bool_mask_additive};
+    }
     return *bool_mask_additive;
   };
 

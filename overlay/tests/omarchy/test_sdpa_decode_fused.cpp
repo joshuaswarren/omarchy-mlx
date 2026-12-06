@@ -788,6 +788,15 @@ TEST_CASE("masked batch-8 BF16 decode keeps the composed score semantics") {
   CHECK_LT(bool_dispatches, composed_dispatches);
   require_hd_bit_identical(fused, composed, stream);
   require_hd_bit_identical(fused_add, composed_add, stream);
+  // The cross-eval additive-mask memo lets a second sdpa call on the same
+  // bool-mask buffer (mlx_lm batched decode hands one mask to every layer)
+  // skip the conversion dispatches entirely: only the fused kernel runs.
+  const auto memo_dispatches =
+      dispatches_for([&] { return sdpa(mask); }, stream);
+  CHECK_EQ(memo_dispatches, 1);
+  auto memo = sdpa(mask);
+  memo.eval();
+  require_hd_bit_identical(memo, composed, stream);
 }
 
 TEST_CASE("fused hd128 f16 decode is one dispatch and matches the composition") {
