@@ -10,7 +10,9 @@ Follow-up to `receipts/2026-12-06-g13c-eager-sigmul-tail/` (merged #1888).
   package `mesa-aurora 1:26.3.0_devel.20261201.234660.a47a8a6766b-1`.
 - **Wheel under test**: `mlx-omarchy 0.32.4.dev202612062052+diag.1bb94c6`
   (diagnostics build) from branch `w99/eager-sigmul-fork` @ `1bb94c673`;
-  wheel `libmlx.so` copied over the venv lib path.
+  wheel `libmlx.so` copied over the venv lib path. Installed lib verified
+  byte-identical to the wheel member, sha256
+  `0481c0c214c53f0cba30b1a752a6e5a6c0933dcd0bbd339850df8deb10919414`.
 - **Model**: `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`, HF snapshot revision
   `1818a053e7a73515b84be7661dd628c4db7e375f` (oQ4e group-32 affine quant).
 - **Baseline arm**: same profiled run on the #1888 lib (`q4-sigD-1.ndjson`;
