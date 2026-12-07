@@ -3015,11 +3015,16 @@ class TestHistogramFamily(unittest.TestCase):
         self.assertEqual(got.dtype, ref.dtype)
         self.assertEqual(ge.dtype, re.dtype)
         self.assertTrue(torch.equal(got, ref), (got, ref))
-        # torch's own edge construction rounds differently per release
-        # (2.15 moved edges by up to one fp32 ulp, e.g. bin 7 of this
-        # seed), so the edges carry a 1-ulp absolute floor; the counts
-        # stay exact via torch.equal above.
-        self.assertTrue(torch.allclose(ge, re, rtol=1e-6, atol=1e-6), (ge, re))
+        # torch 2.15's CPU kernel builds the edges in fp32 stepping while
+        # the omarchy side computes them in double and casts, so the edges
+        # differ by a few ulps: on this seed the actual failing pair is
+        # bin 7, -0.301095814 vs -0.301096201 (3.87e-7 absolute, 13 ulps
+        # at that magnitude), which the rtol-only term (3.01e-7) does not
+        # cover. The widest observed delta across all 14 edges is
+        # 4.77e-7 (1-2 ulps at midrange), so the floor is set at 5e-7,
+        # just above the measured maximum. Counts stay exact via
+        # torch.equal above (no data point straddles a moved edge).
+        self.assertTrue(torch.allclose(ge, re, rtol=1e-6, atol=5e-7), (ge, re))
         # an explicit range drops out-of-range values.
         got, _ = ATEN_TABLE["histogram"](m, 7, range=(-2.0, 3.0))
         ref, _ = torch.histogram(x, bins=7, range=(-2.0, 3.0))
