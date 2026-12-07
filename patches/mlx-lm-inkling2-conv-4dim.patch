@@ -1,0 +1,39 @@
+--- a/mlx_lm/models/inkling2/layers.py
++++ b/mlx_lm/models/inkling2/layers.py
+@@ -137,19 +137,19 @@
+     if conv_mask is not None:
+         hidden_states = mx.where(conv_mask[..., None], hidden_states, 0)
+     if conv_state is None:
+-        shape = (hidden_states.shape[0], kernel_size - 1, hidden_states.shape[-1])
++        shape = (*hidden_states.shape[:-2], kernel_size - 1, hidden_states.shape[-1])
+         conv_state = mx.zeros(shape, hidden_states.dtype)
+-    return mx.concatenate([conv_state, hidden_states], axis=1)
++    return mx.concatenate([conv_state, hidden_states], axis=-2)
+ 
+ 
+ def _conv_state(window: mx.array, lengths: mx.array | None, n: int) -> mx.array:
+     if lengths is None:
+-        pos = mx.arange(window.shape[1] - n, window.shape[1])[None, :, None]
++        pos = mx.arange(window.shape[-2] - n, window.shape[-2])[None, :, None]
+     else:
+-        ends = mx.clip(lengths, 0, window.shape[1] - n)
++        ends = mx.clip(lengths, 0, window.shape[-2] - n)
+         pos = (ends[:, None] + mx.arange(n))[..., None]
+     # A gather copies, so the state does not keep the input in memory.
+-    return mx.take_along_axis(window, pos, axis=1)
++    return mx.take_along_axis(window, pos, axis=-2)
+ 
+ 
+ class ShortConvolution(nn.Module):
+@@ -186,7 +186,10 @@
+         residual = hidden_states.astype(mx.float32)
+         window = _conv_input(hidden_states, conv_state, conv_mask, K)
+         # As the reference, the conv runs in the weight dtype.
+-        out = self.conv1d(window.astype(self.conv1d.weight.dtype))
++        lead = window.shape[:-2]
++        flat = window.reshape(-1, *window.shape[-2:])
++        out = self.conv1d(flat.astype(self.conv1d.weight.dtype))
++        out = out.reshape(*lead, *out.shape[-2:])
+         out = (out.astype(mx.float32) + residual) / math.sqrt(K + 1)
+         return out.astype(hidden_states.dtype), window
+ 
