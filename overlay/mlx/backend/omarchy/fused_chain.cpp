@@ -10747,11 +10747,17 @@ EagerFusionScope::~EagerFusionScope() {
 // when disabled atop the 2x8w2 QMV path) and on G14C (M2 Max B1 paired ABBA
 // across Qwen3.8-2B and Qwen3.8-9B gained +0.97% to +1.92% when disabled,
 // 11/11 pair wins).
+// G17C (Apple M5 Max) joined the exclusion by default after the
+// FUSED_CHAIN on/off decode ABBA on Inkling-2-Mini-4bit ran 8% slower
+// fused (21.72 vs 23.63 tok/s, G2 dispatch): the fold fired by exclusion
+// on ~20 GDN out-gates per token while every beneficial admission
+// (GDN coalesced, SDPA online-rope/outgate) was closed to the part.
 // MLX_OMARCHY_OUTGATE_FOLD=0/1 forces either arm.
 bool outgate_fold_default_for_device(const std::string& device_name) {
   bool g13 = device_name.find("G13") != std::string::npos;
   bool g14c = device_name.find("G14C") != std::string::npos;
-  return !g13 && !g14c;
+  bool g17c = device_name.find("G17C") != std::string::npos;
+  return !g13 && !g14c && !g17c;
 }
 
 bool outgate_fold_enabled() {
@@ -10808,6 +10814,12 @@ bool qmm_residual_norm_enabled(
     // first. NOTE: the 3072 epilogue is NOT bit-exact on G13G (wEM
     // instrumented repro, 2026-12-06) — root-cause before widening.
     admitted = caps.device_name.find("G13C") != std::string::npos;
+  } else if (norm_cols == 2304) {
+    // 2304 (Inkling-2-Mini hidden) is admitted on G17C only, ahead of
+    // the w7C bit-exactness + ABBA pass (G2 dispatch). The width is in
+    // the correctness domain: do not widen without the instrumented
+    // bit-exact check on the admitting part.
+    admitted = caps.device_name.find("G17C") != std::string::npos;
   } else {
     admitted = norm_cols == 256 || norm_cols == 2048 || norm_cols == 4096;
   }
