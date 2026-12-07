@@ -15184,14 +15184,22 @@ bool dispatch_quantized_gemv_group(
     // widths the Apple predicate admits take the Apple-tree path; other
     // widths (row 1 only) take the fast_norm.comp halving-tree path under
     // flag bit 26 and stay bit-identical to the composed fallback.
+    // 2304 (Inkling-2-Mini hidden) joins 1024 as an fn-tree width, gated
+    // to the same hardware report the planner admits: the G13G 3072 fn-tree
+    // miss shows the mirror is not portable across parts.
     const bool rn_apple_shape = apple_norm_enabled(
         encoder.device(),
         static_cast<size_t>(n_cand),
         static_cast<size_t>(token_route ? rows : 1u));
+    const bool rn_2304_g17c =
+        n_cand == 2304 &&
+        encoder.device().hardware_capabilities().device_name.find("G17C") !=
+            std::string::npos;
     if (n_cand > 0 &&
         encoder.device().compute().binding_limit() >= min_bindings &&
         ((dtype == bfloat16 &&
-          (rn_apple_shape || (!token_route && n_cand == 1024))) ||
+          (rn_apple_shape || (!token_route && n_cand == 1024) ||
+           (!token_route && rn_2304_g17c))) ||
          (dtype == float16 && !token_route && outgate == nullptr &&
           n_cand == 3072)) &&
         res_norm->out.dtype() == dtype &&
