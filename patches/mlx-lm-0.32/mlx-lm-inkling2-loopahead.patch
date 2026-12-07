@@ -1,9 +1,9 @@
 diff --git a/mlx_lm/models/inkling2/loopahead.py b/mlx_lm/models/inkling2/loopahead.py
 new file mode 100644
-index 0000000..491da8a
+index 0000000..e83dfe5
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/loopahead.py
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,251 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""LoopAhead decoding for a looped Inkling2 model, without training.
@@ -184,24 +184,25 @@ index 0000000..491da8a
 +    the cache holds the prompt and every yielded token. ``stats``, when given,
 +    receives the step, exit, hit and dropped-row counts.
 +    """
-+    from ...generate import (
-+        _greedy_head,
-+        _omarchy_prefill_headroom_bytes,
-+        _omarchy_prefill_step,
-+        _omarchy_rechoose_step,
-+        _omarchy_reserve_kv,
-+    )
++    from ... import generate
 +
++    # Mirror this tree's generate_step: the omarchy serve patches add a greedy
++    # head and prefill helpers; without them generate_step is upstream's.
++    greedy = getattr(generate, "_greedy_head", lambda model: None)(model)
 +    cache = prompt_cache if prompt_cache is not None else model.make_cache()
 +    total = prompt.size
 +    start = cache[0][0].offset
-+    auto = prefill_step_size is None
-+    step = _omarchy_prefill_step(
-+        prefill_step_size,
-+        total + max((getattr(c, "offset", 0) for c in cache), default=0),
-+        _omarchy_prefill_headroom_bytes(),
-+    )
-+    reserved = _omarchy_reserve_kv(cache, total, max_tokens, None)
++    auto = reserved = False
++    if hasattr(generate, "_omarchy_prefill_step"):
++        auto = prefill_step_size is None
++        step = generate._omarchy_prefill_step(
++            prefill_step_size,
++            total + max((getattr(c, "offset", 0) for c in cache), default=0),
++            generate._omarchy_prefill_headroom_bytes(),
++        )
++        reserved = generate._omarchy_reserve_kv(cache, total, max_tokens, None)
++    else:
++        step = prefill_step_size or 2048
 +    while prompt.size > 1:
 +        n = min(step, prompt.size - 1)
 +        model(prompt[:n][None], cache=cache)
@@ -210,9 +211,9 @@ index 0000000..491da8a
 +        mx.clear_cache()
 +        if auto and reserved:
 +            auto = False
-+            step = _omarchy_rechoose_step(step, cache, prompt.size)
++            step = generate._omarchy_rechoose_step(step, cache, prompt.size)
 +
-+    engine = _Engine(model, cache, _greedy_head(model), {} if stats is None else stats)
++    engine = _Engine(model, cache, greedy, {} if stats is None else stats)
 +    rows = [_Row(int(prompt[0].item()), start + total - 1, True)]
 +    emitted = 0
 +    try:
