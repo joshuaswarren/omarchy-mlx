@@ -1011,6 +1011,7 @@ omarchy_shader(qmm_fma_f16_diag_pure shaders/qmm_fma.comp -DDIAG_NO_UNPACK=1 -DD
 omarchy_shader(qmm_fma_f16_deq_magic shaders/qmm_fma.comp -DDEQ_MAGIC=1)
 omarchy_shader(qmm_fma_f16_r16c4_magic shaders/qmm_fma.comp -DROWS=16 -DCOLS=4 -DDEQ_MAGIC=1)
 omarchy_shader(qmm_fma_f16_r32c2_magic shaders/qmm_fma.comp -DROWS=32 -DCOLS=2 -DDEQ_MAGIC=1)
+omarchy_shader(qmm_fma_f16_stage_magic shaders/qmm_fma.comp -DSTAGE_X=1 -DDEQ_MAGIC=1)
 omarchy_shader(matmul_fma_bf16 shaders/matmul_fma_bf16.comp)
 omarchy_shader(matmul_bm32_bf16 shaders/matmul_bm32_bf16.comp)
 omarchy_shader(binary_vec_f16 shaders/binary_vec.comp -DUSE_FP16=1)

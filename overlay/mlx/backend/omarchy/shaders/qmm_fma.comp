@@ -108,6 +108,12 @@ layout(push_constant) uniform Params {
   uint out_strides[4];
 } params;
 
+#ifdef STAGE_X
+// One 64-k group of x for the workgroup's ROWS_PER_WG rows, widened to
+// f32 once per workgroup: s_x[row * 16 + quad] holds k = quad*4 .. +3.
+shared vec4 s_x[ROWS_PER_WG * 16u];
+#endif
+
 void main() {
   uint lid = gl_LocalInvocationID.x;
   uint warp = lid / 32u;
@@ -153,6 +159,21 @@ void main() {
           }
         }
         for (uint g = 0u; g < groups_per_row; ++g) {
+#ifdef STAGE_X
+          // Cooperative stage: ROWS_PER_WG rows x 8 words, one uvec4 per
+          // (row, word), spread over the 128 threads. Tail rows read a
+          // clamped row; their values are never stored.
+          barrier();
+          for (uint e = lid; e < ROWS_PER_WG * 8u; e += 128u) {
+            uint srow = e / 8u;
+            uint sw = e % 8u;
+            uint grow = min(band * ROWS_PER_WG + srow, m - 1u);
+            uvec4 xw = input_x4.values4[x_slice4 + grow * x_vec_per_row + g * 8u + sw];
+            s_x[srow * 16u + sw * 2u] = vec4(X_LO(xw.x), X_HI(xw.x), X_LO(xw.y), X_HI(xw.y));
+            s_x[srow * 16u + sw * 2u + 1u] = vec4(X_LO(xw.z), X_HI(xw.z), X_LO(xw.w), X_HI(xw.w));
+          }
+          barrier();
+#endif
           float scale[COLS];
           float bias[COLS];
           for (uint c = 0u; c < COLS_U; ++c) {
@@ -199,6 +220,18 @@ void main() {
 #endif
             }
             for (uint r = 0u; r < ROWS_U; ++r) {
+#ifdef STAGE_X
+              vec4 xa = s_x[(warp * ROWS_U + r) * 16u + s * 2u];
+              vec4 xb = s_x[(warp * ROWS_U + r) * 16u + s * 2u + 1u];
+              float x0 = xa.x;
+              float x1 = xa.y;
+              float x2 = xa.z;
+              float x3 = xa.w;
+              float x4 = xb.x;
+              float x5 = xb.y;
+              float x6 = xb.z;
+              float x7 = xb.w;
+#else
               uint row = min(row0 + r, m - 1u);
               uvec4 xw = input_x4.values4[x_slice4 + row * x_vec_per_row + xk];
               float x0 = X_LO(xw.x);
@@ -209,6 +242,7 @@ void main() {
               float x5 = X_HI(xw.z);
               float x6 = X_LO(xw.w);
               float x7 = X_HI(xw.w);
+#endif
               for (uint c = 0u; c < COLS_U; ++c) {
 #ifdef PRECISE_ACCUM
                 precise float p0 = x0 * wv[c][0];

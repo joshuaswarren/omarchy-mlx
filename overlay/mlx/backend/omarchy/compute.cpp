@@ -700,6 +700,7 @@
 #include "qmm_fma_f16_deq_magic.h"
 #include "qmm_fma_f16_r16c4_magic.h"
 #include "qmm_fma_f16_r32c2_magic.h"
+#include "qmm_fma_f16_stage_magic.h"
 #include "qmm_fma_precise_bf16.h"
 #include "matmul_bm32_bf16.h"
 #include "binary_vec_f16.h"
@@ -3174,6 +3175,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_fma_f16_r16c4_magic, qmm_fma_f16_r16c4_magic_size};
     case ComputeKernel::QmmPrefillFmaR32C2MagicF16:
       return {qmm_fma_f16_r32c2_magic, qmm_fma_f16_r32c2_magic_size};
+    case ComputeKernel::QmmPrefillFmaStageMagicF16:
+      return {qmm_fma_f16_stage_magic, qmm_fma_f16_stage_magic_size};
     case ComputeKernel::MatmulBf16Fma:
       return {matmul_fma_bf16, matmul_fma_bf16_size};
     case ComputeKernel::MatmulBf16Bm32:
