@@ -2553,6 +2553,13 @@ TEST_CASE("qmm residual norm default: shape, device capabilities and overrides")
   apple.device_name = "Apple M4 Pro (G16S B1)";
   CHECK(omarchy::qmm_residual_norm_enabled(apple, 2560, false));
   CHECK_FALSE(omarchy::qmm_residual_norm_enabled(apple, 1024, false));
+  // 2304 (Inkling-2-Mini hidden) is a measured G17C-only width
+  // (w7C verification set); every other part keeps the standalone norm.
+  apple.device_name = "Apple M5 Max (G17C B1)";
+  CHECK(omarchy::qmm_residual_norm_enabled(apple, 2304, false));
+  apple.device_name = "Apple M2 Max (G14C B1)";
+  CHECK_FALSE(omarchy::qmm_residual_norm_enabled(apple, 2304, false));
+  CHECK_FALSE(omarchy::qmm_residual_norm_enabled(caps, 2304, false));
 
   auto g13g_caps = caps;
   g13g_caps.unified_memory = true;
@@ -3478,6 +3485,9 @@ TEST_CASE("outgate fold default: G13 and G14C default off, env overrides") {
   CHECK_FALSE(omarchy::outgate_fold_default_for_device("Apple M1 (G13G B1)"));
   CHECK_FALSE(omarchy::outgate_fold_default_for_device("Apple M1 Pro (G13S C0)"));
   CHECK_FALSE(omarchy::outgate_fold_default_for_device("Apple M2 Max (G14C B1)"));
+  // G17C joined the exclusion after the Inkling-2-Mini-4bit FUSED_CHAIN
+  // ABBA ran 8% slower fused (21.72 vs 23.63 tok/s, G2 dispatch).
+  CHECK_FALSE(omarchy::outgate_fold_default_for_device("Apple M5 Max (G17C B1)"));
   CHECK(omarchy::outgate_fold_default_for_device(
       "llvmpipe (LLVM 19.1.7, 256 bits)"));
 

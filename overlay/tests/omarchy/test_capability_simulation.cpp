@@ -2771,6 +2771,40 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
       [&] { return greedy_word_preferred(g15g); }, false);
 }
 
+// G17C (Apple M5 Max) admission table: the part inherits the measured-winner
+// GDN/SDPA fold family and the 2304 QMM residual-norm width (w7C
+// verification set, G2 dispatch) while the net-negative OUTGATE fold stays
+// off — it previously fired by exclusion and ran FUSED_CHAIN 8% slower on
+// Inkling-2-Mini-4bit (21.72 vs 23.63 tok/s).
+TEST_CASE("G17C takes the measured-winner fold admissions, outgate fold off") {
+  using namespace omarchy;
+  const std::string g17c = "Apple M5 Max (G17C B1)";
+
+  // GDN coalesced family: same shape rules as the admitted parts.
+  CHECK(gdn_conv_coalesced_default(g17c, 8, 8));
+  CHECK(!gdn_conv_coalesced_default(g17c, 8, 4));
+  CHECK(gdn_conv_coalesced_f32a_default(g17c));
+  CHECK(gdn_conv_sg32_fast_default(g17c));
+  CHECK(gdn_conv_dvsplit_default(g17c));
+  CHECK(gdn_decode_coalesced_default(g17c, 8, 4));
+  CHECK(!gdn_decode_coalesced_default(g17c, 8, 8));
+
+  // SDPA: online-rope at the G13C/G18G shape rule, outgate epilogue on.
+  CHECK(sdpa_online_rope_max_keys(g17c, 128) == 2304u);
+  CHECK(sdpa_online_rope_max_keys(g17c, 256, true) == 4096u);
+  CHECK(sdpa_online_rope_max_keys(g17c, 256, false) == 0u);
+  CHECK(sdpa_online_rope_default(g17c, 512u));
+  CHECK(!sdpa_online_rope_default(g17c, 4096u));
+  CHECK(sdpa_outgate_default(g17c));
+
+  // Env levers still reach the new rows.
+  {
+    EnvScope scope("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS");
+    setenv("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS", "777", 1);
+    CHECK(sdpa_online_rope_max_keys(g17c, 128) == 777u);
+  }
+}
+
 // MessageGatePreDown kernel select (primitives.cpp eval_gpu):
 // MLX_OMARCHY_MG_PREDOWN pins row|token|tile|pair; unset picks pair when
 // the R/D/shared-memory floors are met, then token, then the row kernel;

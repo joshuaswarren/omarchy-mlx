@@ -934,14 +934,17 @@ inline int gdn_conv_delta_resolved_mode(const std::string& device_name) {
 // 5/5 wins) and +11.38% at ctx=2048 stacked (144.17 -> 160.57 tok/s, 5/5 wins).
 // Measured on Apple M1 (G13G B1) Qwen3.8-2B (DEFER_TOKENS=0, bit-exact IDs
 // 4784df039da0): +3.31% solo at ctx=512 (42.13 -> 43.52 tok/s, 3/3 rounds).
-// Default on G14C, G13G, G13C, and G16G equal-head (hk == hv); MLX_OMARCHY_GDN_COALESCED=0 disables.
+// Default on G14C, G13G, G13C, G16G, and G17C equal-head (hk == hv);
+// MLX_OMARCHY_GDN_COALESCED=0 disables. G17C (Apple M5 Max) is admitted
+// ahead of its ABBA for the w7C verification pass (G2 dispatch).
 inline bool gdn_conv_coalesced_default(
     const std::string& device_name, int hk, int hv) {
   return (device_name.find("G14C") != std::string::npos ||
           device_name.find("G13G") != std::string::npos ||
           (device_name.find("G13C") != std::string::npos ||
            device_name.find("G13D") != std::string::npos) ||
-          device_name.find("G16G") != std::string::npos) &&
+          device_name.find("G16G") != std::string::npos ||
+          device_name.find("G17C") != std::string::npos) &&
       hk == hv;
 }
 
@@ -949,13 +952,16 @@ inline bool gdn_conv_coalesced_default(
 // models (Qwen3.5-9B, GatedDeltaDecodeConvNormBF16Sg32). Replaces 3 dispatches
 // (GdnConvDecode + GatedDeltaDecodeBF16Sg32 + RmsNormGated) with 1 dispatch
 // (-48 dispatches and -48 barriers/tok on 9B).
-// Default on G14C, G13G, G13C, G16G, and G16S; MLX_OMARCHY_GDN_COALESCED=0 disables.
+// Default on G14C, G13G, G13C, G16G, G16S, and G17C;
+// MLX_OMARCHY_GDN_COALESCED=0 disables. G17C (Apple M5 Max) is admitted
+// ahead of its ABBA for the w7C verification pass (G2 dispatch).
 inline bool gdn_conv_coalesced_f32a_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G16G") != std::string::npos ||
-      device_name.find("G16S") != std::string::npos;
+      device_name.find("G16S") != std::string::npos ||
+      device_name.find("G17C") != std::string::npos;
 }
 
 // Fast Sg32 coalesced GDN conv + delta + gated-RMSNorm variant
@@ -965,13 +971,16 @@ inline bool gdn_conv_coalesced_f32a_default(const std::string& device_name) {
 // Measured on Apple M2 Max (G14C B1, DEFER_TOKENS=0, identical greedy token IDs):
 // Qwen3.8-2B ctx=512 +0.85% (190.79 -> 192.17 tok/s, -37.5 us/tok, 4/5 pairs),
 // Qwen3.5-9B ctx=512 +0.08% (62.31 -> 62.47 tok/s, -42 us/tok, 2/3 pairs).
-// Default on G14C, G13G, G13C, G16G, and G16S; MLX_OMARCHY_GDN_SG32_FAST=0/1 overrides. Pure.
+// Default on G14C, G13G, G13C, G16G, G16S, and G17C;
+// MLX_OMARCHY_GDN_SG32_FAST=0/1 overrides. G17C (Apple M5 Max) is
+// admitted ahead of its ABBA for the w7C verification pass. Pure.
 inline bool gdn_conv_sg32_fast_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G16G") != std::string::npos ||
-      device_name.find("G16S") != std::string::npos;
+      device_name.find("G16S") != std::string::npos ||
+      device_name.find("G17C") != std::string::npos;
 }
 
 // 4-way Dv-split GDN decode conv+delta+norm pair
@@ -981,10 +990,12 @@ inline bool gdn_conv_sg32_fast_default(const std::string& device_name) {
 // idles half the GPU inside the dispatch (~126 us -> ~60 us at Hv=16 on
 // G13C). Bit-identical to the fused epilogue (the norm-apply kernel replays
 // the exact stride-64..1 reduction order). MLX_OMARCHY_GDN_DVSPLIT=0/1
-// overrides.
+// overrides. G17C (Apple M5 Max) is admitted ahead of its ABBA for the
+// w7C verification pass — the wider part needs the split more, not less.
 inline bool gdn_conv_dvsplit_default(const std::string& device_name) {
   return device_name.find("G13C") != std::string::npos ||
-      device_name.find("G13G") != std::string::npos;
+      device_name.find("G13G") != std::string::npos ||
+      device_name.find("G17C") != std::string::npos;
 }
 
 // Coalesced-state standalone GDN decode kernel (GatedDeltaDecodeBF16Sg32:
@@ -1000,15 +1011,18 @@ inline bool gdn_conv_dvsplit_default(const std::string& device_name) {
 // fused conv+delta+norm Sg32 kernel is bit-exact against this Sg32 delta, not
 // against PfComposedGqa. G13G admission is f32-A_log only: the bf16 A_log
 // raw-gates route keeps its measured kernel until separately validated.
-// Default on G14C, G13G (f32 A_log), G13C, G13D, G16G, and G16S for native GQA
-// decode (hk != hv); MLX_OMARCHY_GDN_DECODE_COALESCED=0 disables.
+// Default on G14C, G13G (f32 A_log), G13C, G13D, G16G, G16S, and G17C for
+// native GQA decode (hk != hv); MLX_OMARCHY_GDN_DECODE_COALESCED=0
+// disables. G17C (Apple M5 Max) is admitted ahead of its ABBA for the
+// w7C verification pass (G2 dispatch).
 inline bool gdn_decode_coalesced_default(
     const std::string& device_name, int hk, int hv, bool a_log_f32 = true) {
   return (device_name.find("G14C") != std::string::npos ||
           (a_log_f32 && device_name.find("G13G") != std::string::npos) ||
           (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
           device_name.find("G16G") != std::string::npos ||
-          device_name.find("G16S") != std::string::npos) &&
+          device_name.find("G16S") != std::string::npos ||
+          device_name.find("G17C") != std::string::npos) &&
       hk != hv;
 }
 
@@ -2406,6 +2420,14 @@ inline uint32_t sdpa_online_rope_max_keys(
     if (head_dim == 128) return 2304u;
     if (head_dim == 256 && has_outgate) return 4096u;
   }
+  // G17C (Apple M5 Max): admitted at the G13C/G18G shape rule ahead of
+  // its ABBA for the w7C verification pass (G2 dispatch); sweep with
+  // MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS.
+  if (device_name.find("G17C") != std::string::npos) {
+    if (head_dim == 128) return 2304u;
+    if (head_dim == 256 && has_outgate) return 4096u;
+    return 0u;
+  }
   if (device_name.find("G14C") != std::string::npos) {
     if (head_dim == 128) return 8448u;
     if (head_dim == 256 && has_outgate) return 4096u;
@@ -2530,14 +2552,16 @@ inline uint32_t sdpa_online_rope_split_default(
 // agreement vs 61/64 baseline) and +1.45% (ctx=512, 79.26 -> 80.41 tok/s,
 // disjoint, 0-ULP bit-identical greedy SHA1) on Qwen3.6-35B-A3B-4bit
 // (receipts/2026-12-04-m4-pro-g16s-gdn-outgate).
-// Other parts stay off until measured. Pure.
+// Other parts stay off until measured. G17C (Apple M5 Max) is admitted
+// ahead of its ABBA for the w7C verification pass (G2 dispatch). Pure.
 inline bool sdpa_outgate_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G16G") != std::string::npos ||
       device_name.find("G16S") != std::string::npos ||
-      device_name.find("G18G") != std::string::npos;
+      device_name.find("G18G") != std::string::npos ||
+      device_name.find("G17C") != std::string::npos;
 }
 
 // SDPA out-transpose fold (fused_chain.cpp): the rows kernel can store the
