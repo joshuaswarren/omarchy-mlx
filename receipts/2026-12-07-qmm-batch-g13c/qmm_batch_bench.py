@@ -89,7 +89,7 @@ def kernel_names():
     return names
 
 
-def trace_one(n, k, m, names, extra_env):
+def trace_one(n, k, m, names):
     """The kernels one call dispatches, from a child process with tracing on."""
     code = (
         "import sys\n"
@@ -100,7 +100,7 @@ def trace_one(n, k, m, names, extra_env):
         "print('MARK-QMM', file=sys.stderr, flush=True)\n"
         "y=mx.quantized_matmul(x,*q,transpose=True,group_size=64,bits=4); mx.eval(y)\n"
     )
-    env = dict(os.environ, MLX_OMARCHY_TRACE_DISPATCH="1", **extra_env)
+    env = dict(os.environ, MLX_OMARCHY_TRACE_DISPATCH="1")
     r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True,
                        text=True, timeout=300, check=False)
     tail = r.stderr.split("MARK-QMM", 1)[-1]
@@ -188,7 +188,8 @@ def main():
                 if v == "B":
                     row["B_over_A"] = round(med / statistics.median(times[(s, m, "A")]), 3)
                 if not args.no_trace:
-                    row["kernels"] = trace_one(s[0], s[1], m, names, ab if v == "B" else {})
+                    use(v)
+                    row["kernels"] = trace_one(s[0], s[1], m, names)
                 print(json.dumps(row), flush=True)
 
 
