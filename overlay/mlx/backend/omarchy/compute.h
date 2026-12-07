@@ -1252,6 +1252,10 @@ enum class ComputeKernel : uint16_t {
   // 1-pass ResNorm/OutgateResNorm). Appended to keep profile kernel ids stable.
   QmmVecQ4WordSubgroupBF16R2S8W2,
   QmmVecQ4MultiSubgroupBF16R2S8W2,
+  QmmVecQ4MultiSubgroupBF16R2S8W2Member0,
+  QmmVecQ4MultiSubgroupBF16R2S8W2Member1,
+  QmmVecQ4MultiSubgroupBF16R2S8W2Member2,
+  QmmVecQ4MultiSubgroupBF16R2S8W2Member3,
   QmmVecQ4SwigluBF16R2S8W2,
   QmmVecQ4ResNormBF16R2S8W2,
   QmmVecQ4OutgateResNormBF16R2S8W2,

@@ -16695,6 +16695,31 @@ bool dispatch_quantized_gemv_group(
     encoder.dispatch_compute(kernel, bindings, params, total_groups, 1u, 1u);
     return true;
   }
+  if (kernel == ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2 &&
+      !swiglu_out && outgate == nullptr && !token_route &&
+      (params.flags & 524288u) == 0u && !res_norm_active) {
+    // DEC-05 member-specialized dispatch: each member rides its own build
+    // (QMM_MULTI_MEMBER baked in), so the shader keeps one live member
+    // body instead of four and the runtime `which` switch folds away.
+    // Bit-identical: the live loop is the shared kernel's member body,
+    // and the per-member grid covers exactly that member's columns.
+    static constexpr ComputeKernel member_kernels[4] = {
+        ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member0,
+        ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member1,
+        ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member2,
+        ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member3,
+    };
+    for (uint32_t i = 0; i < members.size() && i < 4u; ++i) {
+      const uint32_t member_groups =
+          (params.shape[i] + group_columns - 1u) / group_columns;
+      if (member_groups == 0u || member_groups > kMaxComputeGroupCountX) {
+        continue;
+      }
+      encoder.dispatch_compute(member_kernels[i], bindings, params,
+                               member_groups, 1u, 1u);
+    }
+    return true;
+  }
   encoder.dispatch_compute(kernel, bindings, params, total_groups, 1u, 1u);
   return true;
 }

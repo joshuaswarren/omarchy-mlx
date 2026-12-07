@@ -756,6 +756,42 @@ float epi_rope_round(float value) {
 #endif
 #endif
 
+#ifdef QMM_MULTI_MEMBER
+#if QMM_MULTI_MEMBER == 0
+#define MB_W input_w0
+#define MB_S scales0
+#define MB_B biases0
+#define MB_OUT output0
+#define MB_SUM sum0
+#define MB_ADD addend0
+#define MB_STORE(v) Q4_MULTI_STORE(0, v)
+#elif QMM_MULTI_MEMBER == 1
+#define MB_W input_w1
+#define MB_S scales1
+#define MB_B biases1
+#define MB_OUT output1
+#define MB_SUM sum1
+#define MB_ADD addend1
+#define MB_STORE(v) Q4_MULTI_STORE(1, v)
+#elif QMM_MULTI_MEMBER == 2
+#define MB_W input_w2
+#define MB_S scales2
+#define MB_B biases2
+#define MB_OUT output2
+#define MB_SUM sum2
+#define MB_ADD addend2
+#define MB_STORE(v) Q4_MULTI_STORE(2, v)
+#else
+#define MB_W input_w3
+#define MB_S scales3
+#define MB_B biases3
+#define MB_OUT output3
+#define MB_SUM sum3
+#define MB_ADD addend3
+#define MB_STORE(v) Q4_MULTI_STORE(3, v)
+#endif
+#endif
+
 layout(push_constant) uniform Params {
   uint count;
   uint operation;
@@ -1870,6 +1906,13 @@ void main() {
                   gl_WorkGroupID.x / 64u;
     }
   }
+#ifdef QMM_MULTI_MEMBER
+  // Member-specialized build: the host dispatches only this member's
+  // workgroups, so `which` is a compile-time constant and the other three
+  // member bodies fold away.
+  const uint which = uint(QMM_MULTI_MEMBER);
+  const uint n = params.shape[QMM_MULTI_MEMBER];
+#else
   uint which;
   uint n;
   if ((params.flags & 65536u) != 0u) {
@@ -1898,6 +1941,7 @@ void main() {
     workgroup -= groups0 + groups1 + groups2;
     n = n3;
   }
+#endif
 #endif
   uint column = workgroup * COLUMNS_PER_GROUP + column_slot * uint(ROWS_PER_SLOT);
   bool column_active = column < n;
@@ -1992,6 +2036,9 @@ void main() {
     }
     return;
   }
+#ifdef QMM_MULTI_MEMBER
+  Q4_TOK_ROWS(MB_W, MB_S, MB_B)
+#else
   if (which == 0u) {
     Q4_TOK_ROWS(input_w0, scales0, biases0)
   } else if (which == 1u) {
@@ -2001,6 +2048,7 @@ void main() {
   } else {
     Q4_TOK_ROWS(input_w3, scales3, biases3)
   }
+#endif
   Q4_TOK_REDUCE()
   if (lane_in_slot == 0u) {
     for (uint m = 0u; m < M_TOKENS; ++m) {
@@ -2012,6 +2060,9 @@ void main() {
         if (column_r < n) {
           float rounded = ROUND_STORAGE(acc_t[m][r]);
           uint out_index = (row0 + m) * n + column_r;
+#ifdef QMM_MULTI_MEMBER
+          MB_OUT.values[out_index] = STORE_VALUE(rounded);
+#else
           if (which == 0u) {
             output0.values[out_index] = STORE_VALUE(rounded);
           } else if (which == 1u) {
@@ -2021,6 +2072,7 @@ void main() {
           } else {
             output3.values[out_index] = STORE_VALUE(rounded);
           }
+#endif
           if ((params.flags & (4096u << which)) != 0u) {
             // Producer-direct KV window on the token column (raw
             // members only): token row m scatters its n columns into
@@ -2031,6 +2083,9 @@ void main() {
                 m * params.matrix_n +
                 (column_r / params.matrix_n) * params.in_strides[which] +
                 (column_r % params.matrix_n);
+#ifdef QMM_MULTI_MEMBER
+            MB_SUM.values[win_index] = STORE_VALUE(rounded);
+#else
             if (which == 0u) {
               sum0.values[win_index] = STORE_VALUE(rounded);
             } else if (which == 1u) {
@@ -2040,12 +2095,17 @@ void main() {
             } else {
               sum3.values[win_index] = STORE_VALUE(rounded);
             }
+#endif
           } else if ((params.flags & (256u << which)) != 0u) {
             // Add epilogue: sum = rounded output + addend; the addend
             // row stride is params.in_strides[which] (n for a full
             // (tokens, n) addend, 0 for a broadcast bias vector). The
             // stored value is read back exactly like Q4_MULTI_STORE.
             uint addend_index = m * params.in_strides[which] + column_r;
+#ifdef QMM_MULTI_MEMBER
+            MB_SUM.values[out_index] = STORE_VALUE(
+                rounded + LOAD_VALUE(MB_ADD.values[addend_index]));
+#else
             if (which == 0u) {
               sum0.values[out_index] = STORE_VALUE(
                   rounded + LOAD_VALUE(addend0.values[addend_index]));
@@ -2059,6 +2119,7 @@ void main() {
               sum3.values[out_index] = STORE_VALUE(
                   rounded + LOAD_VALUE(addend3.values[addend_index]));
             }
+#endif
           }
         }
       }
@@ -2498,9 +2559,12 @@ void main() {
                   gl_WorkGroupID.x / 64u;
     }
   }
+#ifdef QMM_MULTI_MEMBER
+  const uint which = uint(QMM_MULTI_MEMBER);
+  const uint n = params.shape[QMM_MULTI_MEMBER];
+#elif defined(QMM_MULTI_3M_PLAIN)
   uint which;
   uint n;
-#ifdef QMM_MULTI_3M_PLAIN
   if (workgroup < groups0) {
     which = 0u;
     n = n0;
@@ -2514,6 +2578,8 @@ void main() {
     n = n2;
   }
 #else
+  uint which;
+  uint n;
   if ((params.flags & 65536u) != 0u) {
     which = 0u;
     n = n0;
@@ -2581,6 +2647,9 @@ void main() {
 #endif
   Q4_ROWS_ZERO()
   if (column_active) {
+#ifdef QMM_MULTI_MEMBER
+    Q4_ROWS(MB_W, MB_S, MB_B)
+#else
     if (which == 0u) {
       Q4_ROWS(input_w0, scales0, biases0)
     } else if (which == 1u) {
@@ -2596,6 +2665,7 @@ void main() {
       Q4_ROWS(input_w3, scales3, biases3)
     }
 #endif
+#endif
   }
   Q4_ROWS_REDUCE(total)
   if (lane_in_slot == 0u) {
@@ -2604,6 +2674,9 @@ void main() {
       uint column = column_first + r;
       if (column < n) {
         float rounded = ROUND_STORAGE(total[r]);
+#ifdef QMM_MULTI_MEMBER
+        MB_STORE(rounded)
+#else
         if (which == 0u) {
           Q4_MULTI_STORE(0, rounded)
         } else if (which == 1u) {
@@ -2618,6 +2691,7 @@ void main() {
         } else {
           Q4_MULTI_STORE(3, rounded)
         }
+#endif
 #endif
       }
     }
