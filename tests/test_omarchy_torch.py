@@ -2662,6 +2662,22 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         write modes dedupe last-write-wins like torch's CPU loop;
         include_self=False defers."""
         import mlx.core as mx
+        import numpy as np
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        def to_t(v):
+            return torch.from_numpy(np.array(v))
+
+        torch.manual_seed(0)
+        t3 = torch.randn(3, 4, 5)
+        m3 = mx.array(t3.numpy())
+        idx2 = mx.array([0, 2, 0])
+        it2 = torch.tensor([0, 2, 0])
+        src2 = torch.randn(3, 3, 5)
+        ms2 = mx.array(src2.numpy())
+
         # index_add with alpha on a mid dim; duplicate index accumulates
         ref = t3.clone().index_add_(1, it2, src2, alpha=0.5)
         got = to_t(ATEN_TABLE["index_add"](m3, 1, idx2, ms2, 0.5))
