@@ -1,0 +1,29 @@
+diff --git a/mlx_lm/utils.py b/mlx_lm/utils.py
+index 9a4f5b8..f3f1394 100644
+--- a/mlx_lm/utils.py
++++ b/mlx_lm/utils.py
+@@ -406,6 +406,12 @@ def infer_quant_config(path: str, module: nn.Module, weights: dict) -> dict:
+     )
+ 
+ 
++def _takes_global_scale(module: nn.Module) -> bool:
++    """Only some layers hold an nvfp4 tensor scale."""
++    params = inspect.signature(module.to_quantized).parameters
++    return "global_scale" in params
++
++
+ def load_model(
+     model_path: Path,
+     lazy: bool = False,
+@@ -494,7 +500,10 @@ def load_model(
+                 return False
+             if f"{p}.scales" not in weights:
+                 return False
+-            return infer_quant_config(p, m, weights)
++            params = infer_quant_config(p, m, weights)
++            if f"{p}.global_scale" in weights and _takes_global_scale(m):
++                params["global_scale"] = True
++            return params
+ 
+         nn.quantize(
+             model,
