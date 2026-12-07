@@ -18668,9 +18668,12 @@ SliceUpdatePairDispatch dispatch_slice_update_pair(
   for (auto& node : nodes) {
     const array& base = node.inputs()[0];
     const array& update = node.inputs()[1];
+    // offset() == 0: the pair kernel indexes both outputs from byte zero
+    // of their buffers (params.output_offset is slice-relative), so an
+    // exclusively held contiguous slice at a nonzero offset keeps the copy.
     if (inplace_enabled && base.is_donatable() &&
         base.flags().row_contiguous && base.size() == base.data_size() &&
-        base.offset() % base.itemsize() == 0 &&
+        base.offset() == 0 &&
         update.data_shared_ptr() != base.data_shared_ptr()) {
       node.copy_shared_buffer(base);
     } else {

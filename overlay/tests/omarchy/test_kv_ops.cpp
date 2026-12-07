@@ -529,6 +529,29 @@ TEST_CASE("producer-direct KV write is bit-exact against the merged pair") {
   CHECK_EQ(run.buffer_copies, merged_held_copies);
   REQUIRE_EQ(bit_pattern(qkeys), bit_pattern(mkeys));
   unsetenv("MLX_OMARCHY_KV_INPLACE");
+  // An exclusively held contiguous slice at a nonzero buffer offset is
+  // dense and donatable, but the pair kernel indexes its outputs from
+  // byte zero, so it keeps the copy and the same bits.
+  auto offset_cache = [&] {
+    std::vector<float> two(128);
+    for (int index = 0; index < 128; ++index) {
+      two[index] = index < 64 ? -1000.0f : static_cast<float>(index - 64);
+    }
+    array wide =
+        astype(array(two.data(), {2, 2, 8, 4}, float32), float16, stream);
+    array view = slice(wide, Shape{1, 0, 0, 0}, Shape{2, 2, 8, 4}, stream);
+    view.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    REQUIRE_EQ(view.offset(), 64 * static_cast<int64_t>(view.itemsize()));
+    return view;
+  };
+  auto [okeys, ovalues, odispatches] =
+      build_and_eval(0, offset_cache(), offset_cache());
+  CHECK_FALSE(run.keys_in_place);
+  CHECK_FALSE(run.values_in_place);
+  CHECK_EQ(run.buffer_copies, merged_held_copies);
+  REQUIRE_EQ(bit_pattern(okeys), bit_pattern(mkeys));
+  REQUIRE_EQ(bit_pattern(ovalues), bit_pattern(mvalues));
   unsetenv("MLX_OMARCHY_KV_DIRECT");
 }
 
