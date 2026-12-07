@@ -1,12 +1,13 @@
 --- a/mlx/fast.h
 +++ b/mlx/fast.h
-@@ -257,6 +257,25 @@
+@@ -257,6 +257,26 @@
      float norm_eps = 0.0f,
      StreamOrDevice s = {});
  
 +// Fused Qwen4 hyper-connection mixer (qwen4_exp GatedResidual, decode
-+// geometry): group RMSNorm -> Q8-g64 affine GEMV -> silu gate -> second
-+// Q8-g64 GEMV -> sigmoid*normed mean combine as two dispatches.
++// geometry): group RMSNorm -> g64 affine GEMV -> silu gate -> second
++// g64 GEMV -> sigmoid*normed mean combine as two dispatches. The weight
++// row width picks the variant: 4-bit packs (hd/8 u32) and 8-bit (hd/4).
 +// Equivalent, op for op, to the composed fallback. Returns
 +// {mixed [*, d], inject [*, hc]} where d = hyper.shape(-1) / hc.
 +MLX_API std::vector<array> hc_residual_mix(
@@ -28,7 +29,7 @@
  // (Qwen4 sparse attention). Equivalent to gather + masked
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -2464,6 +2464,81 @@
+@@ -2464,6 +2464,84 @@
        /* inputs */ inputs);
  }
  
@@ -64,9 +65,12 @@
 +            s),
 +        in[1],
 +        s);
++    // The packed row width names the weight format: hd/8 u32 for 4-bit,
++    // hd/4 for 8-bit.
++    const int wbits = in[2].shape(1) * 8 == hd ? 4 : 8;
 +    auto down = quantized_matmul(
-+        normed, in[2], in[3], in[4], true, 64, 8, "affine", s);
-+    auto parts = split(down, {lowrank}, -1, s);
++        normed, in[2], in[3], in[4], true, 64, wbits, "affine", s);
++    auto parts = split(down, Shape{lowrank}, -1, s);
 +    // Python `down / hc` and `2 * sigmoid` use int scalars that keep
 +    // bf16; an explicit f32 scalar would promote the chain to f32.
 +    const array hc_bf16(static_cast<float>(hc), bfloat16);
@@ -76,8 +80,8 @@
 +        array(2.0f, bfloat16),
 +        sigmoid(divide(parts[1], hc_bf16, s), s),
 +        s);
-+    auto up =
-+        quantized_matmul(u, in[5], in[6], in[7], true, 64, 8, "affine", s);
++    auto up = quantized_matmul(
++        u, in[5], in[6], in[7], true, 64, wbits, "affine", s);
 +    Shape up3 = hshape;
 +    up3.pop_back();
 +    up3.push_back(hc);
@@ -112,14 +116,15 @@
      const array& keys,
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -913,6 +913,102 @@
+@@ -913,6 +913,107 @@
    float norm_eps_;
  };
  
 +// Fused Qwen4 hyper-connection mixer (qwen4_exp GatedResidual decode).
 +// Inputs: hyper [*, hc*d] bf16, norm_weight [hc*d] bf16, w_down uint32
-+// [lowrank+hc, hc*d/4], s_down/b_down bf16 [lowrank+hc, hc*d/64], w_up
-+// uint32 [hc*d, lowrank/4], s_up/b_up bf16 [hc*d, lowrank/64].
++// [lowrank+hc, hc*d/4] Q8 or [lowrank+hc, hc*d/8] Q4, s_down/b_down bf16
++// [lowrank+hc, hc*d/64], w_up uint32 [hc*d, lowrank/4] Q8 or
++// [hc*d, lowrank/8] Q4, s_up/b_up bf16 [hc*d, lowrank/64].
 +// Outputs: mixed [*, d] bf16, inject [*, hc] bf16.
 +class HcResidualMix : public Custom {
 + public:
@@ -177,13 +182,17 @@
 +        in[6].dtype() != bfloat16 || in[7].dtype() != bfloat16) {
 +      return true;
 +    }
++    const bool wdown_ok = in[2].shape(1) == hd / 4 ||
++        in[2].shape(1) == hd / 8;
++    const bool wup_ok = in[5].shape(1) == lowrank / 4 ||
++        in[5].shape(1) == lowrank / 8;
 +    return in[2].ndim() != 2 || in[2].shape(0) != lowrank + hc ||
-+        in[2].shape(1) != hd / 4 || in[3].ndim() != 2 ||
++        !wdown_ok || in[3].ndim() != 2 ||
 +        in[3].shape(0) != lowrank + hc || in[3].shape(1) != hd / 64 ||
 +        in[4].ndim() != 2 || in[4].shape(0) != lowrank + hc ||
 +        in[4].shape(1) != hd / 64 || in[5].ndim() != 2 ||
-+        in[5].shape(0) != hd || in[5].shape(1) != lowrank / 4 ||
-+        in[6].ndim() != 2 || in[6].shape(0) != hd ||
++        in[5].shape(0) != hd || !wup_ok || in[6].ndim() != 2 ||
++        in[6].shape(0) != hd ||
 +        in[6].shape(1) != lowrank / 64 || in[7].ndim() != 2 ||
 +        in[7].shape(0) != hd || in[7].shape(1) != lowrank / 64 ||
 +        in[1].ndim() != 1 || in[1].shape(0) != hd;
@@ -217,7 +226,7 @@
  // [1, S] int32/uint32 with -1 marking masked slots. The omarchy backend runs
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -850,6 +850,28 @@
+@@ -850,6 +850,29 @@
              state [B, Hv, Dv, Dk], conv carry-out state [B, K-1, C]).
          )");
    m.def(
@@ -237,8 +246,9 @@
 +      "stream"_a = nb::none(), // optional, defaults to None
 +      R"(
 +            Fused Qwen4 hyper-connection mixer (qwen4_exp GatedResidual,
-+            decode geometry): group RMSNorm -> Q8-g64 affine GEMV -> silu
-+            gate -> Q8-g64 GEMV -> sigmoid*normed mean combine. Returns
++            decode geometry): group RMSNorm -> g64 affine GEMV (4-bit or
++            8-bit) -> silu gate -> g64 GEMV -> sigmoid*normed mean
++            combine. Returns
 +            (mixed [*, d], inject [*, hc]); d = hyper.shape(-1) / hc.
 +            Everything it cannot fuse composes exactly those ops.
 +        )");
