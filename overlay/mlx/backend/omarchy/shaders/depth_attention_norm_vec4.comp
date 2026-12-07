@@ -65,7 +65,8 @@ layout(push_constant) uniform Params {
   uint matrix_m;     // Q (1..8)
   uint matrix_n;     // D (divisible by 4, <= 3072)
   uint matrix_k;     // K (1..31, M = K + 1 <= 32)
-  uint flags;        // bit 0: nw is bf16; bit 1: nw is per-query (Q, D)
+  uint flags;        // bit 0: nw is bf16; bit 1: nw is per-query (Q, D);
+                     // bit 2: q-major grid (N * Q, 1, 1) instead of (N, Q, 1)
   float alpha;       // scale
   float beta;        // eps
   uint dims;
@@ -113,11 +114,12 @@ vec4 load_nw4(uint idx4, bool is_bf16) {
 }
 
 void main() {
-  uint t = gl_WorkGroupID.x;
-  uint q = gl_WorkGroupID.y;
+  uint Q = params.matrix_m;
+  bool q_major = (params.flags & 4u) != 0u;
+  uint t = q_major ? gl_WorkGroupID.x / Q : gl_WorkGroupID.x;
+  uint q = q_major ? gl_WorkGroupID.x % Q : gl_WorkGroupID.y;
   uint tid = gl_LocalInvocationID.x;
   uint N = params.count;
-  uint Q = params.matrix_m;
   uint D = params.matrix_n;
   uint K = params.matrix_k;
   uint M = K + 1u;
