@@ -218,12 +218,40 @@ uint16_t bf16_store(float value) {
 // The x fetch inside Q4_WORD / Q4_ROWS: the out-gate prologue variant
 // (QMM_VEC_OUTGATE, multi-only) transforms the two prologue vectors
 // instead of reading the product; every other variant reads input_x.
-#if defined(QMM_VEC_OUTGATE)
-#define OUTGATE_XWORDS(x_base) outgate_quad((x_base) / 8u)
-#define OUTGATE_XQUAD(q_idx) outgate_quad(q_idx)
+#if defined(QMM_VEC_INKNORM)
+// Ink-norm prologue builds recompute the bf16-normed x quads on the fly
+// (see ink_norm_quad below); the element/quad index conventions match
+// OUTGATE_XWORDS/XQUAD exactly.
+#define OUTGATE_XWORDS(x_base) ink_norm_quad((x_base) >> 3u)
+#define OUTGATE_XQUAD(q_idx) ink_norm_quad(q_idx)
 #else
 #define OUTGATE_XWORDS(x_base) input_x.values[(x_base) / 8u]
 #define OUTGATE_XQUAD(q_idx) input_x.values[q_idx]
+#endif
+#ifdef QMM_VEC_INKNORM
+#if !defined(USE_BF16) || !defined(QMM_VEC_Q4_WORD) || \
+    defined(QMM_VEC_MULTI) || defined(QMM_VEC_TOKENS) || \
+    defined(QMM_VEC_BATCH) || defined(QMM_VEC_ROWS) || \
+    defined(QMM_VEC_RESNORM) || defined(QMM_VEC_SWIGLU) || \
+    defined(QMM_VEC_GREEDY) || defined(QMM_VEC_OUTGATE) || \
+    defined(QMM_VEC_ROPE_EPI)
+#error "QMM_VEC_INKNORM builds on the plain bf16 single-weight word column"
+#endif
+#if !defined(QMM_WORD_BATCH1)
+#error "QMM_VEC_INKNORM builds with QMM_WORD_BATCH1"
+#endif
+// Ink-norm prologue (MLX_OMARCHY_INK_NORM_FOLD): the workgroup rebuilds
+// the bf16-normed x row on the fly from the f32 pre-norm row (binding 0)
+// and the bf16 norm weight (binding 5; eps rides params.alpha) with the
+// exact reduction and rounding of shaders/inkling_rms_norm_cast_vec4.comp
+// (the InklingRmsNormCastVec4Sg32BF16 dispatch): per-thread vec4 slots
+// i/{0,256,512} over D = matrix_k, dot() per slot, one subgroupAdd per
+// 32-lane slot, the eight partials summed left-to-right,
+// inversesqrt(total/D + eps), and per-element bf16 round-to-nearest-even
+// of (x * inv_rms) * w. Every workgroup of the dispatch recomputes the
+// same reduction from the same inputs, so all columns see identical bits.
+// Host contract: 1 <= D <= 3072, D % 4 == 0, lhs_offset % 4 == 0,
+// subgroup_size == 32 with ARITHMETIC (the base word kernels' gate).
 #endif
 #ifdef QMM_W2
 // uvec2 weight words: the fast tile's adjacent w/w+1 pair rides one load.
@@ -268,7 +296,13 @@ const uint LANES = uint(QMM_LANES);
 
 layout(local_size_x = SLOTS_PER_GROUP * QMM_LANES) in;
 
-#if (defined(USE_FP16) || defined(USE_BF16)) && \
+#if defined(QMM_VEC_INKNORM)
+// Ink-norm prologue builds bind the f32 pre-norm row instead (vec4 loads,
+// 4-element aligned lhs_offset enforced by the host).
+layout(set = 0, binding = 0, std430) readonly buffer InputX {
+  vec4 values[];
+} input_x;
+#elif (defined(USE_FP16) || defined(USE_BF16)) && \
     (defined(QMM_VEC_Q4_WORD) || defined(QMM_VEC_Q2_WORD) || \
      defined(QMM_VEC_Q3_WORD) || defined(QMM_VEC_FP_WORD))
 // Decode x rows are 16-byte aligned by dispatch. Reading eight packed halves
@@ -707,6 +741,14 @@ layout(set = 0, binding = 4, std430) writeonly buffer Output {
   STORAGE_TYPE values[];
 } output_data;
 #endif
+#ifdef QMM_VEC_INKNORM
+// Ink-norm prologue weight (bf16 RMSNorm gamma), a whole buffer from
+// element 0 — the host refuses anything else, so no offset rides in the
+// push constants.
+layout(set = 0, binding = 5, std430) readonly buffer InkNormWeight {
+  uvec2 words[];
+} ink_w;
+#endif
 #if defined(QMM_VEC_ROWS) && defined(QMM_VEC_ROPE_EPI)
 // Per-member fused RMSNorm+RoPE epilogue on the single-weight rows
 // column: one dispatch per group member, and each member's own
@@ -779,6 +821,71 @@ layout(push_constant) uniform Params {
   uint in_strides[4];
   uint out_strides[4];
 } params;
+#ifdef QMM_VEC_INKNORM
+shared float s_ink_sg[8];
+float ink_inv_rms = 1.0;
+
+uint ink_bf16_bits(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return (bits >> 16u) | 0x0040u;
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return (bits + rb) >> 16u;
+}
+
+uvec2 ink_pack_bf16_vec4(vec4 v) {
+  uint b0 = ink_bf16_bits(v.x);
+  uint b1 = ink_bf16_bits(v.y);
+  uint b2 = ink_bf16_bits(v.z);
+  uint b3 = ink_bf16_bits(v.w);
+  return uvec2(b0 | (b1 << 16u), b2 | (b3 << 16u));
+}
+
+vec4 ink_unpack_bf16_vec4(uvec2 w) {
+  return vec4(
+      uintBitsToFloat((w.x & 0xffffu) << 16u),
+      uintBitsToFloat(w.x & 0xffff0000u),
+      uintBitsToFloat((w.y & 0xffffu) << 16u),
+      uintBitsToFloat(w.y & 0xffff0000u));
+}
+
+uvec4 ink_norm_quad(uint quad) {
+  vec4 ink_xa = input_x.values[(quad << 1u)];
+  vec4 ink_xb = input_x.values[(quad << 1u) + 1u];
+  vec4 ink_wa = ink_unpack_bf16_vec4(ink_w.words[(quad << 1u)]);
+  vec4 ink_wb = ink_unpack_bf16_vec4(ink_w.words[(quad << 1u) + 1u]);
+  return uvec4(
+      ink_pack_bf16_vec4((ink_xa * ink_inv_rms) * ink_wa),
+      ink_pack_bf16_vec4((ink_xb * ink_inv_rms) * ink_wb));
+}
+
+void ink_norm_preamble() {
+  const uint ink_d4 = params.matrix_k >> 2u;
+  const uint ink_x4_base = params.lhs_offset >> 2u;
+  uint ink_i0 = gl_LocalInvocationID.x;
+  uint ink_i1 = ink_i0 + 256u;
+  uint ink_i2 = ink_i0 + 512u;
+  bool ink_a0 = ink_i0 < ink_d4;
+  bool ink_a1 = ink_i1 < ink_d4;
+  bool ink_a2 = ink_i2 < ink_d4;
+  vec4 ink_x0 = ink_a0 ? input_x.values[ink_x4_base + ink_i0] : vec4(0.0);
+  vec4 ink_x1 = ink_a1 ? input_x.values[ink_x4_base + ink_i1] : vec4(0.0);
+  vec4 ink_x2 = ink_a2 ? input_x.values[ink_x4_base + ink_i2] : vec4(0.0);
+  float ink_sq =
+      dot(ink_x0, ink_x0) + dot(ink_x1, ink_x1) + dot(ink_x2, ink_x2);
+  if ((gl_LocalInvocationID.x & 31u) == 0u) {
+    s_ink_sg[gl_LocalInvocationID.x >> 5u] = subgroupAdd(ink_sq);
+  }
+  barrier();
+  float ink_total =
+      s_ink_sg[0] + s_ink_sg[1] + s_ink_sg[2] + s_ink_sg[3] +
+      s_ink_sg[4] + s_ink_sg[5] + s_ink_sg[6] + s_ink_sg[7];
+  ink_inv_rms =
+      inversesqrt(ink_total / float(params.matrix_k) + params.alpha);
+}
+#endif
+
 
 #ifndef USE_SUBGROUP
 shared float reduce_scratch[256];
@@ -5124,6 +5231,9 @@ void main() {
   uint groups_per_row = params.matrix_k / QGROUP;
 #if QBITS == 8
   uint row_words = params.matrix_k / 4u;
+#endif
+#ifdef QMM_VEC_INKNORM
+  ink_norm_preamble();
 #endif
 #ifdef QMM_WORD_BATCH1
   {

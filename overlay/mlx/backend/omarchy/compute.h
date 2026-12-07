@@ -1414,6 +1414,13 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4MultiSubgroupBF16R2S8W2Fast,
   QmmVecQ4SwigluBF16R2S8W2Fast,
   QmmVecQ4ResNormBF16R2S8W2VecFast,
+  // Ink-norm prologue twins of the R2S8W2 decode pair (QMM_VEC_INKNORM
+  // builds): the workgroup rebuilds the bf16-normed x row from the f32
+  // pre-norm row + bf16 norm weight with the InklingRmsNormCastVec4Sg32BF16
+  // reduction and rounding, then runs the unchanged dot. Appended to keep
+  // profile kernel ids stable.
+  QmmVecQ4WordSubgroupBF16R2S8W2InkNorm,
+  QmmVecQ4WordSubgroupBF16R2S8W2FastInkNorm,
   // Upfront 8-load 256-thread Multi GEMV for G14C (preserves 2-wait load
   // coalescing while leaving G13C on low-reg QmmVecQ4MultiSubgroupBF16R2S8W2).
   // Appended to keep profile kernel ids stable.

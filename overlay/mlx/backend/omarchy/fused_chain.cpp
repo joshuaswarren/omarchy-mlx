@@ -1325,6 +1325,8 @@ struct EagerFusionState {
   std::vector<GegluFold> geglu_folds;
   TapeIndex<size_t> unit_weight_skip_roles;
   std::vector<UnitWeightFold> unit_weight_folds;
+  TapeIndex<size_t> ink_norm_skip_roles;
+  std::vector<InkNormFold> ink_norm_folds;
   TapeIndex<size_t> gather_swiglu_skip_roles;
   TapeIndex<size_t> gather_swiglu_roles;
   std::vector<GatherQmmSwigluFold> gather_swiglu_folds;
@@ -1396,6 +1398,7 @@ struct EagerFusionState {
     geglu_skip_roles.prepare(tape_size);
     geglu_roles.prepare(tape_size);
     unit_weight_skip_roles.prepare(tape_size);
+    ink_norm_skip_roles.prepare(tape_size);
     gather_swiglu_skip_roles.prepare(tape_size);
     gather_swiglu_roles.prepare(tape_size);
     router_bf16w_roles.prepare(tape_size);
@@ -1431,6 +1434,7 @@ struct EagerFusionState {
     moe_router_folds.clear();
     geglu_folds.clear();
     unit_weight_folds.clear();
+    ink_norm_folds.clear();
     gather_swiglu_folds.clear();
     router_bf16w_folds.clear();
     gather_fp_swiglu_folds.clear();
@@ -2474,6 +2478,11 @@ struct UnitWeightTmpl {
   NodeRef base_w;
 };
 
+struct InkNormTmpl {
+  uint32_t norm_idx{0};
+  std::vector<uint32_t> consumer_idxs;
+};
+
 struct GatherQmmSwigluTmpl {
   uint32_t out_idx{0};
   NodeRef x;
@@ -2603,6 +2612,7 @@ struct FoldPlanTemplate {
   std::vector<MoeRouterTmpl> moe_router_folds;
   std::vector<GegluTmpl> geglu_folds;
   std::vector<UnitWeightTmpl> unit_weight_folds;
+  std::vector<InkNormTmpl> ink_norm_folds;
   std::vector<GatherQmmSwigluTmpl> gather_swiglu_folds;
   std::vector<Bf16RouterMatmulTmpl> router_bf16w_folds;
   std::vector<GatherFpSwigluTmpl> gather_fp_swiglu_folds;
@@ -3404,6 +3414,26 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
       return std::nullopt;
     }
     tmpl.unit_weight_folds.push_back(UnitWeightTmpl{*add_idx, *base_ref});
+  }
+
+  // 15. Ink-norm prologue folds.
+  tmpl.ink_norm_folds.reserve(state.ink_norm_folds.size());
+  for (const auto& f : state.ink_norm_folds) {
+    auto norm_idx = find_tape_pos(f.norm.id(), id_map);
+    if (!norm_idx) {
+      return std::nullopt;
+    }
+    std::vector<uint32_t> consumer_idxs;
+    consumer_idxs.reserve(f.consumers.size());
+    for (const auto& cnode : f.consumers) {
+      auto ci = find_tape_pos(cnode.id(), id_map);
+      if (!ci) {
+        return std::nullopt;
+      }
+      consumer_idxs.push_back(*ci);
+    }
+    tmpl.ink_norm_folds.push_back(
+        InkNormTmpl{*norm_idx, std::move(consumer_idxs)});
   }
 
   // 13. GatherQMM SwiGLU folds.
@@ -4413,6 +4443,56 @@ bool instantiate_fold_plan(
         add_node.primitive_ptr(),
         add_node.inputs(),
         UnitWeightFold::State::pending});
+  }
+
+  // 15. Ink-norm prologue folds. The template is keyed by the tape, so the
+  // nodes re-derive the same fold; the fold contract is re-checked here the
+  // same way the fresh-adoption scan checks it.
+  state.ink_norm_folds.reserve(tmpl.ink_norm_folds.size());
+  for (size_t fi = 0; fi < tmpl.ink_norm_folds.size(); ++fi) {
+    const auto& it = tmpl.ink_norm_folds[fi];
+    const array& norm = tape[it.norm_idx];
+    if (!is_op(&norm, typeid(InklingRmsNormCast)) ||
+        norm.dtype() != bfloat16 || norm.inputs().size() != 2 ||
+        !static_cast<const InklingRmsNormCast&>(norm.primitive())
+             .has_weight()) {
+      return false;
+    }
+    const array& x_f32 = norm.inputs()[0];
+    const array& weight = norm.inputs()[1];
+    const int64_t d = norm.shape(-1);
+    if (x_f32.dtype() != float32 || weight.dtype() != bfloat16 ||
+        d <= 0 || d > 3072 || (d & 3) != 0 ||
+        norm.size() != static_cast<size_t>(d) ||
+        x_f32.size() != static_cast<size_t>(d) ||
+        !x_f32.flags().row_contiguous || (x_f32.offset() & 3) != 0 ||
+        weight.size() != static_cast<size_t>(d) ||
+        !weight.flags().row_contiguous || weight.offset() != 0) {
+      return false;
+    }
+    std::vector<array> consumers;
+    consumers.reserve(it.consumer_idxs.size());
+    for (auto ci : it.consumer_idxs) {
+      const array& c = tape[ci];
+      if (!is_op(&c, typeid(QuantizedMatmul)) ||
+          c.primitive().stream() != norm.primitive().stream() ||
+          c.inputs().size() != 4 || c.inputs()[0].id() != norm.id()) {
+        return false;
+      }
+      consumers.push_back(c);
+    }
+    state.ink_norm_skip_roles.put_if_absent(norm.id(), fi);
+    state.ink_norm_folds.push_back(InkNormFold{
+        norm,
+        x_f32,
+        weight,
+        static_cast<const InklingRmsNormCast&>(norm.primitive()).eps(),
+        d,
+        std::move(consumers),
+        0,
+        norm.primitive_ptr(),
+        {x_f32, weight},
+        InkNormFold::State::pending});
   }
 
   // 13. GatherQMM SwiGLU folds.
@@ -6056,6 +6136,115 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           *a_node, a_node->primitive_ptr(), a_node->inputs(),
           *b_node, b_node->primitive_ptr(), b_node->inputs(),
           GdnInProjBaFold::State::pending});
+    }
+  }
+
+  // Ink-norm prologue folds (MLX_OMARCHY_INK_NORM_FOLD, default on under the
+  // capability gate): claim InklingRmsNormCast nodes whose EVERY consumer is
+  // an unclaimed single-row affine 4-bit group-64 transposed QuantizedMatmul
+  // reading the norm output as its x on the norm's stream. Each claimed
+  // consumer's decode GEMV dispatch then runs the QmmVecQ4WordSubgroupBF16R2S8W2
+  // InkNorm twin (norm rebuilt on the fly, byte-identical bits; see
+  // QuantizedMatmul::eval_gpu), so the standalone norm dispatch disappears
+  // for the visit. The fold only adopts when the whole consumer set folds —
+  // otherwise the norm keeps its ordinary dispatch. The norm's output buffer
+  // is allocated lazily by the first InkNorm dispatch (binding 0 must name a
+  // buffer even though the twin never reads it).
+  if (ink_norm_fold_enabled()) {
+    // Pass 1: collect the foldable Q4 consumers by x id.
+    static thread_local TapeIndex<std::vector<const array*>> ink_x_consumers;
+    ink_x_consumers.prepare(tape.size());
+    for (const auto& candidate : tape) {
+      if (!is_op(&candidate, typeid(QuantizedMatmul)) ||
+          candidate.inputs().size() != 4 || claimed.count(candidate.id())) {
+        continue;
+      }
+      auto [c_gs, c_bits, c_mode, c_tr] =
+          static_cast<const QuantizedMatmul&>(candidate.primitive()).state();
+      if (c_mode != QuantizationMode::Affine || !c_tr || c_bits != 4 ||
+          c_gs != 64 || candidate.dtype() != bfloat16) {
+        continue;
+      }
+      const array& cx = candidate.inputs()[0];
+      if (cx.ndim() < 2 || cx.shape(-2) != 1 ||
+          cx.size() != static_cast<size_t>(cx.shape(-1))) {
+        continue;
+      }
+      ink_x_consumers[cx.id()].push_back(&candidate);
+    }
+    for (const auto& node : tape) {
+      if (!is_op(&node, typeid(InklingRmsNormCast)) ||
+          claimed.count(node.id()) || node.dtype() != bfloat16 ||
+          node.inputs().size() != 2) {
+        continue;
+      }
+      const auto& norm_prim =
+          static_cast<const InklingRmsNormCast&>(node.primitive());
+      if (!norm_prim.has_weight()) {
+        continue;
+      }
+      const Stream& norm_stream = node.primitive().stream();
+      if (norm_stream.device.type != mlx::core::Device::gpu) {
+        continue;
+      }
+      const array& x_f32 = node.inputs()[0];
+      const array& weight = node.inputs()[1];
+      const int64_t d = node.shape(-1);
+      if (x_f32.dtype() != float32 || weight.dtype() != bfloat16 ||
+          node.ndim() < 1 || d <= 0 || d > 3072 || (d & 3) != 0 ||
+          node.size() != static_cast<size_t>(d) ||
+          x_f32.size() != static_cast<size_t>(d) ||
+          !x_f32.flags().row_contiguous || (x_f32.offset() & 3) != 0 ||
+          weight.size() != static_cast<size_t>(d) ||
+          !weight.flags().row_contiguous || weight.offset() != 0) {
+        continue;
+      }
+      auto* consumers = ink_x_consumers.find(node.id());
+      if (consumers == nullptr || consumers->empty() ||
+          uses[node.id()] != consumers->size()) {
+        continue;
+      }
+      auto& dev = device(norm_stream.device.index);
+      const auto& caps = dev.capabilities();
+      const bool ink_sg_ready =
+          (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+           caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+          (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+      if (!ink_sg_ready || !q4_word_enabled() ||
+          dev.compute().binding_limit() < 8u) {
+        continue;
+      }
+      bool streams_ok = true;
+      for (const auto* c : *consumers) {
+        if (c->primitive().stream() != norm_stream ||
+            claimed.count(c->id())) {
+          streams_ok = false;
+          break;
+        }
+      }
+      if (!streams_ok) {
+        continue;
+      }
+      const size_t fi = state->ink_norm_folds.size();
+      std::vector<array> consumer_arrays;
+      consumer_arrays.reserve(consumers->size());
+      for (const auto* c : *consumers) {
+        claimed.put_if_absent(c->id(), 1);
+        consumer_arrays.push_back(*c);
+      }
+      claimed.put_if_absent(node.id(), 1);
+      state->ink_norm_skip_roles.put_if_absent(node.id(), fi);
+      state->ink_norm_folds.push_back(InkNormFold{
+          node,
+          x_f32,
+          weight,
+          norm_prim.eps(),
+          d,
+          std::move(consumer_arrays),
+          0,
+          node.primitive_ptr(),
+          {x_f32, weight},
+          InkNormFold::State::pending});
     }
   }
 
@@ -11124,6 +11313,13 @@ bool rope_norm_fold_enabled() {
        env_flag("MLX_OMARCHY_ROPE_NORM_FOLD"));
 }
 
+// MLX_OMARCHY_INK_NORM_FOLD=0 disables the ink-norm prologue fold (default
+// on; the capability gate in the prescan applies regardless).
+bool ink_norm_fold_enabled() {
+  const char* env = omarchy::env_str("MLX_OMARCHY_INK_NORM_FOLD");
+  return env == nullptr || env[0] == '\0' || std::strcmp(env, "0") != 0;
+}
+
 bool gdn_inproj_ba_fold_enabled() {
   // Measured negative on M2 Max G14C (DEC-03 ABBA, 2B, 2026-11): bit-exact
   // ids and ~55 fewer dispatches/token, but -2.65% tok/s at ctx512 and
@@ -11148,6 +11344,46 @@ GdnInProjBaPlan* find_gdn_inproj_ba_fold(const array& gdn_out) {
     return nullptr;
   }
   return &fold.plan;
+}
+
+InkNormFold* peek_ink_norm_fold(const array& x) {
+  if (!eager_state || eager_state->ink_norm_folds.empty()) {
+    return nullptr;
+  }
+  if (const size_t* fi = eager_state->ink_norm_skip_roles.find(x.id())) {
+    auto& fold = eager_state->ink_norm_folds[*fi];
+    if (fold.state == InkNormFold::State::pending) {
+      return &fold;
+    }
+  }
+  return nullptr;
+}
+
+void commit_ink_norm_consumer(InkNormFold* fold) {
+  if (fold == nullptr || fold->state != InkNormFold::State::pending) {
+    return;
+  }
+  if (++fold->committed >= fold->consumers.size()) {
+    fold->state = InkNormFold::State::done;
+    fold->consumers.clear();
+    fold->prim_inputs.clear();
+  }
+}
+
+bool replay_ink_norm_fold(InkNormFold* fold, const Stream& stream) {
+  if (fold == nullptr || fold->state != InkNormFold::State::pending) {
+    return false;
+  }
+  fold->state = InkNormFold::State::replayed;
+  auto& encoder = get_command_encoder(stream);
+  for (const auto& in : fold->prim_inputs) {
+    encoder.add_temporary(in);
+  }
+  std::vector<array> outs{fold->norm};
+  fold->prim->eval_gpu(fold->prim_inputs, outs);
+  fold->consumers.clear();
+  fold->prim_inputs.clear();
+  return true;
 }
 
 void commit_gdn_inproj_ba_fold(const array& gdn_out) {
@@ -13271,6 +13507,16 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     }
     fold.replay.clear();
     return false;
+  }
+  if (auto skip = eager_state->ink_norm_skip_roles.find(node.id());
+      skip != nullptr) {
+    // A planned InklingRmsNormCast: skipped while the fold owns the work
+    // (pending or done); false only after a replay retires the fold, which
+    // cannot happen at the norm's own eval turn (the norm evaluates before
+    // its consumers) — a mid-fold replay re-evaluates the primitive
+    // directly inside replay_ink_norm_fold.
+    return eager_state->ink_norm_folds[*skip].state !=
+        InkNormFold::State::replayed;
   }
   if (auto skip = eager_state->unit_weight_skip_roles.find(node.id());
       skip != nullptr) {

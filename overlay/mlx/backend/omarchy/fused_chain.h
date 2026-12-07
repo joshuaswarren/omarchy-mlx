@@ -236,6 +236,40 @@ struct OutgatePlan {
   std::uintptr_t sigmoid_id;
 };
 
+// Ink-norm prologue fold (MLX_OMARCHY_INK_NORM_FOLD): a planned
+// InklingRmsNormCast whose every consumer is a single-row affine 4-bit
+// group-64 transposed QuantizedMatmul reading the norm output as its x.
+// Each consumer's decode GEMV dispatch runs the QmmVecQ4WordSubgroupBF16R2S8W2
+// InkNorm twin, which rebuilds the bf16-normed x row on the fly from the f32
+// pre-norm row with the InklingRmsNormCastVec4Sg32BF16 reduction and rounding
+// (byte-identical x bits) and then runs the unchanged dot — one dispatch
+// replaces the norm+matvec pair per consumer. The norm node stays skipped
+// while the fold is pending or done; if a consumer's dispatch-time contract
+// fails, the norm's own primitive re-evaluates into a fresh output (the #1899
+// replay contract) and the remaining consumers take the ordinary path.
+struct InkNormFold {
+  array norm;
+  array x_f32;
+  array weight;
+  float eps = 0.0f;
+  int64_t d = 0;
+  std::vector<array> consumers;
+  size_t committed = 0;
+  std::shared_ptr<Primitive> prim;
+  std::vector<array> prim_inputs;
+  enum class State : uint8_t { pending, done, replayed } state{State::pending};
+};
+
+// Eval-side access for QuantizedMatmul::eval_gpu: peek returns the fold
+// whose planned norm output is `x` while it is pending (nullptr otherwise —
+// done and replayed folds keep every later consumer on the plain path);
+// commit records one consumer's InkNorm dispatch (the fold is done when all
+// consumers committed); replay re-evaluates the norm primitive into a fresh
+// output and retires the fold.
+InkNormFold* peek_ink_norm_fold(const array& x);
+void commit_ink_norm_consumer(InkNormFold* fold);
+bool replay_ink_norm_fold(InkNormFold* fold, const Stream& stream);
+
 // Backward epilogue fold: a 1-member bf16 decode QMM + ResidualAdd group whose
 // sum output is consumed by a single-row fast::RMSNorm. The dispatch runs
 // the norm inside the last finishing workgroup without an extra launch or
@@ -268,6 +302,7 @@ struct GdnInProjBaPlan {
 // coalesced Sg32 fast::gdn_conv_delta_update dispatch (default OFF until
 // hardware-proved).
 bool gdn_inproj_ba_fold_enabled();
+bool ink_norm_fold_enabled();
 // Lookup, commit, or replay a planned GdnInProjBaPlan for |gdn_out| (any
 // output sibling of GdnConvDeltaUpdate). replay_gdn_inproj_ba_fold evaluates
 // the skipped a/b QuantizedMatmul nodes in place before a dispatch-time

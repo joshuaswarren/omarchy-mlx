@@ -13491,9 +13491,69 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         }
       }
     }
+    // Ink-norm prologue (MLX_OMARCHY_INK_NORM_FOLD): when this matvec's x
+    // is a planned InklingRmsNormCast output, run the QMM_VEC_INKNORM twin
+    // of the chosen R2S8W2 decode kernel — it rebuilds the bf16-normed x row
+    // from the fold's f32 pre-norm row with the norm kernel's exact
+    // reduction and rounding (byte-identical x bits) and dispatches one
+    // kernel instead of the norm+matvec pair. Any contract failure, or a
+    // final kernel outside the fold target pair (e.g. the lm_head overrides
+    // above), replays the norm primitive into a fresh output and stays on
+    // the plain path (#1899). An affine 4-bit g64 single-row matvec always
+    // reaches this dispatch, so a pending fold's every consumer resolves
+    // here — nothing can retire the fold without either committing or
+    // replaying it.
+    std::array<omarchy::ComputeBinding, 6> ink_bindings{};
+    bool ink_norm_active = false;
+    if (auto* ink_fold = peek_ink_norm_fold(x)) {
+      const bool ink_target =
+          vec_kernel ==
+              omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2 ||
+          vec_kernel ==
+              omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2Fast;
+      const bool ink_ok =
+          ink_target && params.matrix_m == 1u &&
+          ink_fold->d == static_cast<int64_t>(params.matrix_k) &&
+          ink_fold->x_f32.data_shared_ptr() != nullptr &&
+          ink_fold->x_f32.flags().row_contiguous &&
+          (ink_fold->x_f32.offset() & 3u) == 0u &&
+          ink_fold->x_f32.offset() <=
+              (std::numeric_limits<uint32_t>::max() >> 1u) &&
+          ink_fold->weight.data_shared_ptr() != nullptr &&
+          ink_fold->weight.flags().row_contiguous &&
+          ink_fold->weight.offset() == 0u &&
+          input_ready(ink_fold->x_f32, stream()) &&
+          input_ready(ink_fold->weight, stream());
+      if (ink_ok) {
+        if (ink_fold->norm.data_shared_ptr() == nullptr) {
+          ink_fold->norm.set_data(allocator().malloc(ink_fold->norm.nbytes()));
+        }
+        ink_bindings = {
+            binding(ink_fold->x_f32),
+            bindings[1],
+            bindings[2],
+            bindings[3],
+            bindings[4],
+            binding(ink_fold->weight)};
+        params.lhs_offset =
+            static_cast<uint32_t>(ink_fold->x_f32.offset() / 4u);
+        params.alpha = ink_fold->eps;
+        vec_kernel =
+            vec_kernel ==
+                    omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2Fast
+                ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2FastInkNorm
+                : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2InkNorm;
+        ink_norm_active = true;
+        commit_ink_norm_consumer(ink_fold);
+      } else {
+        replay_ink_norm_fold(ink_fold, stream());
+      }
+    }
     encoder.dispatch_compute(
         vec_kernel,
-        bindings,
+        ink_norm_active
+            ? std::span<const omarchy::ComputeBinding>(ink_bindings)
+            : std::span<const omarchy::ComputeBinding>(bindings),
         params,
         std::min(qmm_groups, omarchy::kMaxComputeGroupCountX),
         1u,
