@@ -428,6 +428,10 @@ struct SdpaOnlineRopeCtx {
   KvDirectWindow* k_window{nullptr};
   uint32_t q_head_stride{0};
   uint32_t k_head_stride{0};
+  // Composed batch strides in raw-buffer elements (view-permuted safe);
+  // only meaningful when the SDPA batch is > 1.
+  uint32_t q_batch_stride{0};
+  uint32_t k_batch_stride{0};
   bool has_norm{false};
   float norm_eps{0.0f};
   float rope_base{0.0f};
