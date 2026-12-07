@@ -2423,6 +2423,13 @@ enum class ComputeKernel : uint16_t {
   // tree (FastRmsNormF16 / FastTrioNormF16) under flag bit 26. Packed
   // vec/vec4 epilogue paths stay bf16-only. Appended before Count.
   QmmVecQ4ResNormF16R2S8,
+  // Gathered NVFP4 matvec + InklingMoeCombine epilogue
+  // (shaders/gather_qmm_nvfp4_combine_lanes.comp): wg loops all experts per
+  // column chunk and accumulates wt[e] * acc_e in registers — one dispatch
+  // replaces GatherQmmNvfp4 + InklingMoeCombine (0-ULP vs the pair).
+  // Appended before Count.
+  GatherQmmNvfp4L8S8CmbBF16,
+  GatherQmmNvfp4L16S8CmbBF16,
   Count,
 };
 

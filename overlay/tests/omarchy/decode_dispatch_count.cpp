@@ -328,3 +328,66 @@ TEST_CASE("pure memo does not retain oversized outputs") {
     CHECK_EQ(all(equal(x, expected, stream), stream).item<bool>(), true);
   }
 }
+
+TEST_CASE("nvfp4 gather + moe combine fold is bit-identical to the pair") {
+  if (!gpu::is_available()) {
+    printf("Skipping: no Vulkan device\n");
+    return;
+  }
+  set_default_device(Device::gpu);
+  Stream stream = new_stream(Device::gpu);
+
+  // Single decode token (m=1), top_k=4 experts, n=8 output columns,
+  // k=64 (exactly one 64-element lanes iteration).
+  std::vector<float> xv(64);
+  for (int i = 0; i < 64; ++i) {
+    xv[i] = 0.01f * static_cast<float>((i * 13) % 17) - 0.07f;
+  }
+  std::vector<uint32_t> wv(4 * 8 * 8);
+  for (size_t i = 0; i < wv.size(); ++i) {
+    wv[i] = static_cast<uint32_t>(0x1234567u + i * 2654435761u);
+  }
+  std::vector<uint8_t> sv(4 * 8 * 4);
+  for (size_t i = 0; i < sv.size(); ++i) {
+    sv[i] = static_cast<uint8_t>(120u + (i * 7u) % 16u);
+  }
+  float gsv[4] = {1.0f, 0.5f, 2.0f, 0.25f};
+  uint32_t lv[4] = {0u, 0u, 0u, 0u};
+  uint32_t rv[4] = {0u, 1u, 2u, 3u};
+  float wtv[4] = {0.5f, 0.25f, 0.125f, 0.125f};
+
+  auto build = [&](Stream s) {
+    array x(xv.begin(), Shape{1, 64}, bfloat16);
+    array w(wv.begin(), Shape{4, 8, 8}, uint32);
+    array scales(sv.begin(), Shape{4, 8, 4}, uint8);
+    array gs(gsv, Shape{4}, float32);
+    array lhs(lv, Shape{4}, uint32);
+    array rhs(rv, Shape{4}, uint32);
+    array wt(wtv, Shape{4}, float32);
+    array experts = gather_qmm(
+        x,
+        w,
+        scales,
+        std::nullopt,
+        lhs,
+        rhs,
+        true,
+        16,
+        4,
+        "nvfp4",
+        gs,
+        false,
+        s);
+    return fast::inkling_moe_combine(experts, wt, s);
+  };
+
+  setenv("MLX_OMARCHY_FUSED_CHAIN", "0", 1);
+  array ref = build(stream);
+  ref.eval();
+  setenv("MLX_OMARCHY_FUSED_CHAIN", "1", 1);
+  array folded = build(stream);
+  folded.eval();
+  unsetenv("MLX_OMARCHY_FUSED_CHAIN");
+
+  CHECK_EQ(all(equal(folded, ref, stream), stream).item<bool>(), true);
+}

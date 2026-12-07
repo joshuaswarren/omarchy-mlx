@@ -1139,6 +1139,18 @@ struct GatherFpSwigluFold {
   float up_cap{0.0f};
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
+// Fused FP GatherQMM (nvfp4 lanes, m == 1) + InklingMoeCombine: skips the
+// private GatherQMM node and dispatches the combine gather matvec which
+// loops all index_count experts per column chunk, accumulating
+// wt[e] * acc_e in registers (one dispatch, bit-identical combine output).
+struct GatherFpCombineFold {
+  array gather_node;
+  std::shared_ptr<Primitive> gather_prim;
+  std::vector<array> gather_inputs;
+  array combine_node;
+  array wt;
+  enum class State : uint8_t { pending, done, failed } state{State::pending};
+};
 // Eager full-chain GDN decode fold for unpatched models (e.g., Qwen4):
 //   Concatenate(conv_state, mixed_qkv) -> Convolution(dw, K=4) -> SiLU ->
 //   Split(q, k, v) -> normalize_qk(q, k) -> GatedDeltaUpdate(raw) ->
@@ -1315,6 +1327,9 @@ struct EagerFusionState {
   TapeIndex<size_t> gather_fp_swiglu_skip_roles;
   TapeIndex<size_t> gather_fp_swiglu_roles;
   std::vector<GatherFpSwigluFold> gather_fp_swiglu_folds;
+  TapeIndex<size_t> gather_fp_combine_skip_roles;
+  TapeIndex<size_t> gather_fp_combine_roles;
+  std::vector<GatherFpCombineFold> gather_fp_combine_folds;
   static constexpr uint32_t kGroupedRmsFireBit = 1u << 31u;
   static constexpr uint32_t kGroupedRmsIdxMask = (1u << 31u) - 1u;
   struct GroupedRmsNormFold {
@@ -1378,6 +1393,8 @@ struct EagerFusionState {
     router_bf16w_roles.prepare(tape_size);
     gather_fp_swiglu_skip_roles.prepare(tape_size);
     gather_fp_swiglu_roles.prepare(tape_size);
+    gather_fp_combine_skip_roles.prepare(tape_size);
+    gather_fp_combine_roles.prepare(tape_size);
     grouped_rms_roles.prepare(tape_size);
     norm_gated_skip_roles.prepare(tape_size);
     norm_gated_roles.prepare(tape_size);
@@ -1409,6 +1426,7 @@ struct EagerFusionState {
     gather_swiglu_folds.clear();
     router_bf16w_folds.clear();
     gather_fp_swiglu_folds.clear();
+    gather_fp_combine_folds.clear();
     grouped_rms_folds.clear();
     norm_gated_folds.clear();
     gather_wsum_folds.clear();
@@ -1983,6 +2001,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_SWIGLU"));
   mix_env(omarchy::env_str("MLX_OMARCHY_ROUTER_BF16W_FUSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_FP_SWIGLU"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_FP_COMBINE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GROUPED_RMSNORM_FUSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_NORM_GATED_FUSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_Q4_WSUM"));
@@ -2481,6 +2500,10 @@ struct GatherFpSwigluTmpl {
   float gate_cap{0.0f};
   float up_cap{0.0f};
 };
+struct GatherFpCombineTmpl {
+  uint32_t gather_idx{0};
+  uint32_t combine_idx{0};
+};
 struct GdnEagerConvTmpl {
   uint32_t y_out_idx{0};
   uint32_t gdn_idx{0};
@@ -2573,6 +2596,7 @@ struct FoldPlanTemplate {
   std::vector<GatherQmmSwigluTmpl> gather_swiglu_folds;
   std::vector<Bf16RouterMatmulTmpl> router_bf16w_folds;
   std::vector<GatherFpSwigluTmpl> gather_fp_swiglu_folds;
+  std::vector<GatherFpCombineTmpl> gather_fp_combine_folds;
   std::vector<GroupedRmsNormTmpl> grouped_rms_folds;
   std::vector<NormGatedTmpl> norm_gated_folds;
   std::vector<GatherQmmWsumTmpl> gather_wsum_folds;
@@ -3481,6 +3505,17 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
     }
     tmpl.gather_fp_swiglu_folds.push_back(
         GatherFpSwigluTmpl{*g_idx, *s_idx, f.gate_cap, f.up_cap});
+  }
+  // 17. Fused FP GatherQMM + InklingMoeCombine folds.
+  tmpl.gather_fp_combine_folds.reserve(state.gather_fp_combine_folds.size());
+  for (const auto& f : state.gather_fp_combine_folds) {
+    auto g_idx = find_tape_pos(f.gather_node.id(), id_map);
+    auto c_idx = find_tape_pos(f.combine_node.id(), id_map);
+    if (!g_idx || !c_idx) {
+      return std::nullopt;
+    }
+    tmpl.gather_fp_combine_folds.push_back(
+        GatherFpCombineTmpl{*g_idx, *c_idx});
   }
   // 15. Fused grouped RMSNorm (weight=None) + Reshape + Multiply(weight) folds.
   tmpl.grouped_rms_folds.reserve(state.grouped_rms_folds.size());
@@ -4450,6 +4485,26 @@ bool instantiate_fold_plan(
         ft.gate_cap,
         ft.up_cap,
         GatherFpSwigluFold::State::pending});
+  }
+  // 17. Fused FP GatherQMM + InklingMoeCombine folds.
+  state.gather_fp_combine_folds.reserve(tmpl.gather_fp_combine_folds.size());
+  for (size_t fi = 0; fi < tmpl.gather_fp_combine_folds.size(); ++fi) {
+    const auto& ft = tmpl.gather_fp_combine_folds[fi];
+    const array& gather_node = tape[ft.gather_idx];
+    const array& combine_node = tape[ft.combine_idx];
+    if (!rope_norm_fold_node_private(gather_node, 1) ||
+        combine_node.inputs().size() != 2) {
+      return false;
+    }
+    state.gather_fp_combine_skip_roles.put_if_absent(gather_node.id(), fi);
+    state.gather_fp_combine_roles.put_if_absent(combine_node.id(), fi);
+    state.gather_fp_combine_folds.push_back(GatherFpCombineFold{
+        gather_node,
+        gather_node.primitive_ptr(),
+        gather_node.inputs(),
+        combine_node,
+        combine_node.inputs()[1],
+        GatherFpCombineFold::State::pending});
   }
   // 15. Fused grouped RMSNorm + Multiply(weight) folds.
   state.grouped_rms_folds.reserve(tmpl.grouped_rms_folds.size());
@@ -10458,6 +10513,64 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
     }
   }
+  // Fused FP GatherQMM (nvfp4 lanes, m == 1) + InklingMoeCombine: skips the
+  // private GatherQMM node feeding InklingMoeCombine directly and computes
+  // the router-weighted expert sum inside the gather store epilogue.
+  // Default ON; MLX_OMARCHY_GATHER_FP_COMBINE=0 disables.
+  {
+    const char* gfc_env = omarchy::env_str("MLX_OMARCHY_GATHER_FP_COMBINE");
+    const bool gfc_enabled =
+        (gfc_env == nullptr || gfc_env[0] == '\0' ||
+         std::strcmp(gfc_env, "0") != 0);
+    if (gfc_enabled) {
+      for (const auto& combine_node : tape) {
+        if (!is_op(&combine_node, typeid(fast::InklingMoeCombine)) ||
+            claimed.count(combine_node.id()) ||
+            combine_node.dtype() != bfloat16 ||
+            combine_node.inputs().size() != 2) {
+          continue;
+        }
+        const array* gather = lookup(combine_node.inputs()[0]);
+        const array& wt_node = combine_node.inputs()[1];
+        if (gather == nullptr || !is_op(gather, typeid(GatherQMM)) ||
+            claimed.count(gather->id()) || gather->dtype() != bfloat16 ||
+            gather->primitive().stream() !=
+                combine_node.primitive().stream() ||
+            uses[gather->id()] != 1 ||
+            !rope_norm_fold_node_private(*gather, 1) ||
+            wt_node.dtype() != float32) {
+          continue;
+        }
+        const auto [group_size, bits, mode, transpose, left_sorted,
+                    right_sorted] =
+            static_cast<const GatherQMM&>(gather->primitive()).state();
+        (void)left_sorted;
+        // The combine epilogue lives only in the NVFP4 lanes shaders and
+        // needs the per-expert global-scale input.
+        if (!transpose || mode != QuantizationMode::Nvfp4 || right_sorted ||
+            bits != 4 || group_size != 16 || gather->inputs().size() != 6) {
+          continue;
+        }
+        const array& lhs = gather->inputs()[4];
+        if (lhs.size() == 0 || lhs.size() >= 16 ||
+            wt_node.size() != lhs.size()) {
+          continue;
+        }
+        const size_t fi = state->gather_fp_combine_folds.size();
+        state->gather_fp_combine_skip_roles.put_if_absent(gather->id(), fi);
+        state->gather_fp_combine_roles.put_if_absent(combine_node.id(), fi);
+        claimed.put_if_absent(gather->id(), 1);
+        claimed.put_if_absent(combine_node.id(), 1);
+        state->gather_fp_combine_folds.push_back(GatherFpCombineFold{
+            *gather,
+            gather->primitive_ptr(),
+            gather->inputs(),
+            combine_node,
+            wt_node,
+            GatherFpCombineFold::State::pending});
+      }
+    }
+  }
   // Fused grouped RMSNorm (weight=None) + Reshape + Multiply(weight):
   //   r1  = [Reshape](x)                         (..., G, D)
   //   rn  = fast::RMSNorm(r1, scalar_one, eps)   (..., G, D)
@@ -12476,6 +12589,7 @@ bool dispatch_inkling_mg_batch(
         in_idx(es.unit_weight_skip_roles, id) ||
         in_idx(es.gather_swiglu_skip_roles, id) ||
         in_idx(es.gather_fp_swiglu_skip_roles, id) ||
+        in_idx(es.gather_fp_combine_skip_roles, id) ||
         in_map(es.sdpa_transpose_skip_roles, id) ||
         in_map(es.sdpa_outgate_skip_roles, id) ||
         in_map(es.sdpa_online_rope_skip_roles, id) ||
@@ -12495,6 +12609,7 @@ bool dispatch_inkling_mg_batch(
         in_idx(es.moe_wsum_roles, id) || in_idx(es.moe_router_roles, id) ||
         in_idx(es.geglu_roles, id) || in_idx(es.gather_swiglu_roles, id) ||
         in_idx(es.gather_fp_swiglu_roles, id) ||
+        in_idx(es.gather_fp_combine_roles, id) ||
         in_map(es.sdpa_transpose_plans, id) ||
         in_map(es.sdpa_outgate_plans, id) ||
         in_map(es.sdpa_online_rope_roles, id) ||
@@ -13128,6 +13243,50 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       return true;
     }
     fold.state = GatherFpSwigluFold::State::failed;
+    auto& encoder = get_command_encoder(stream);
+    for (const auto& input : fold.gather_inputs) {
+      encoder.add_temporary(input);
+    }
+    // The skip path already detached gather_node; eval the replay into
+    // a fresh output and share the buffer back (same contract as the
+    // gather_wsum replay below).
+    array tmp(
+        fold.gather_node.shape(),
+        fold.gather_node.dtype(),
+        fold.gather_prim,
+        {});
+    std::vector<array> g_outs{tmp};
+    fold.gather_prim->eval_gpu(fold.gather_inputs, g_outs);
+    fold.gather_node.copy_shared_buffer(tmp);
+    encoder.add_temporary(fold.gather_node);
+    return false;
+  }
+  if (auto skip = eager_state->gather_fp_combine_skip_roles.find(node.id());
+      skip != nullptr) {
+    return eager_state->gather_fp_combine_folds[*skip].state !=
+        GatherFpCombineFold::State::failed;
+  }
+  if (auto cit = eager_state->gather_fp_combine_roles.find(node.id());
+      cit != nullptr) {
+    auto& fold = eager_state->gather_fp_combine_folds[*cit];
+    if (fold.state == GatherFpCombineFold::State::done) {
+      return true;
+    }
+    if (fold.state == GatherFpCombineFold::State::failed) {
+      return false;
+    }
+    if (fold.gather_prim &&
+        dispatch_gather_qmm_fp_combine(
+            *fold.gather_prim,
+            fold.gather_inputs,
+            fold.gather_node.dtype(),
+            node,
+            fold.wt,
+            stream)) {
+      fold.state = GatherFpCombineFold::State::done;
+      return true;
+    }
+    fold.state = GatherFpCombineFold::State::failed;
     auto& encoder = get_command_encoder(stream);
     for (const auto& input : fold.gather_inputs) {
       encoder.add_temporary(input);
