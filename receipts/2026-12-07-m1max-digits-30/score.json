@@ -1,0 +1,218 @@
+{
+ "ok": 23,
+ "total": 30,
+ "baseline": "15/30 card, 17/30 banked on this host 2026-11-22",
+ "route": "ANE encoder, MLX GPU mel and decoder",
+ "rows": [
+  {
+   "clip": "0_george_0.wav",
+   "want": "zero",
+   "got": "",
+   "ok": false,
+   "ms": 29924.6
+  },
+  {
+   "clip": "0_jackson_0.wav",
+   "want": "zero",
+   "got": "zero",
+   "ok": true,
+   "ms": 529.9
+  },
+  {
+   "clip": "0_nicolas_0.wav",
+   "want": "zero",
+   "got": "vie",
+   "ok": false,
+   "ms": 976.1
+  },
+  {
+   "clip": "1_george_0.wav",
+   "want": "one",
+   "got": "one",
+   "ok": true,
+   "ms": 500.8
+  },
+  {
+   "clip": "1_jackson_0.wav",
+   "want": "one",
+   "got": "one",
+   "ok": true,
+   "ms": 974.5
+  },
+  {
+   "clip": "1_nicolas_0.wav",
+   "want": "one",
+   "got": "one",
+   "ok": true,
+   "ms": 466.0
+  },
+  {
+   "clip": "2_george_0.wav",
+   "want": "two",
+   "got": "two",
+   "ok": true,
+   "ms": 502.6
+  },
+  {
+   "clip": "2_jackson_0.wav",
+   "want": "two",
+   "got": "two",
+   "ok": true,
+   "ms": 472.1
+  },
+  {
+   "clip": "2_nicolas_0.wav",
+   "want": "two",
+   "got": "two",
+   "ok": true,
+   "ms": 468.5
+  },
+  {
+   "clip": "3_george_0.wav",
+   "want": "three",
+   "got": "three",
+   "ok": true,
+   "ms": 504.5
+  },
+  {
+   "clip": "3_jackson_0.wav",
+   "want": "three",
+   "got": "three",
+   "ok": true,
+   "ms": 502.7
+  },
+  {
+   "clip": "3_nicolas_0.wav",
+   "want": "three",
+   "got": "yeah",
+   "ok": false,
+   "ms": 1008.2
+  },
+  {
+   "clip": "4_george_0.wav",
+   "want": "four",
+   "got": "four",
+   "ok": true,
+   "ms": 968.9
+  },
+  {
+   "clip": "4_jackson_0.wav",
+   "want": "four",
+   "got": "four",
+   "ok": true,
+   "ms": 470.6
+  },
+  {
+   "clip": "4_nicolas_0.wav",
+   "want": "four",
+   "got": "yeah",
+   "ok": false,
+   "ms": 1009.7
+  },
+  {
+   "clip": "5_george_0.wav",
+   "want": "five",
+   "got": "five",
+   "ok": true,
+   "ms": 497.3
+  },
+  {
+   "clip": "5_jackson_0.wav",
+   "want": "five",
+   "got": "five",
+   "ok": true,
+   "ms": 502.7
+  },
+  {
+   "clip": "5_nicolas_0.wav",
+   "want": "five",
+   "got": "i",
+   "ok": false,
+   "ms": 1008.7
+  },
+  {
+   "clip": "6_george_0.wav",
+   "want": "six",
+   "got": "six",
+   "ok": true,
+   "ms": 498.9
+  },
+  {
+   "clip": "6_jackson_0.wav",
+   "want": "six",
+   "got": "six",
+   "ok": true,
+   "ms": 503.3
+  },
+  {
+   "clip": "6_nicolas_0.wav",
+   "want": "six",
+   "got": "see",
+   "ok": false,
+   "ms": 944.8
+  },
+  {
+   "clip": "7_george_0.wav",
+   "want": "seven",
+   "got": "seven",
+   "ok": true,
+   "ms": 498.3
+  },
+  {
+   "clip": "7_jackson_0.wav",
+   "want": "seven",
+   "got": "seven",
+   "ok": true,
+   "ms": 946.1
+  },
+  {
+   "clip": "7_nicolas_0.wav",
+   "want": "seven",
+   "got": "seven",
+   "ok": true,
+   "ms": 496.9
+  },
+  {
+   "clip": "8_george_0.wav",
+   "want": "eight",
+   "got": "eight",
+   "ok": true,
+   "ms": 471.4
+  },
+  {
+   "clip": "8_jackson_0.wav",
+   "want": "eight",
+   "got": "eight",
+   "ok": true,
+   "ms": 976.7
+  },
+  {
+   "clip": "8_nicolas_0.wav",
+   "want": "eight",
+   "got": "hey",
+   "ok": false,
+   "ms": 971.5
+  },
+  {
+   "clip": "9_george_0.wav",
+   "want": "nine",
+   "got": "nine",
+   "ok": true,
+   "ms": 499.6
+  },
+  {
+   "clip": "9_jackson_0.wav",
+   "want": "nine",
+   "got": "nine",
+   "ok": true,
+   "ms": 503.9
+  },
+  {
+   "clip": "9_nicolas_0.wav",
+   "want": "nine",
+   "got": "nine",
+   "ok": true,
+   "ms": 470.3
+  }
+ ]
+}
