@@ -4790,10 +4790,13 @@ void dispatch_gather_qmm(
   // m == 1 and runs latency-bound serial K loops (measured 4.2 ms per
   // dispatch on the M2: 80% of a DeepSeek MoE decode step). Requires
   // subgroup arithmetic and an unclamped one-workgroup-per-output
-  // dispatch (counts above 65535 workgroups are z-chunked), so it is
-  // gated to m == 1.
+  // dispatch (counts above 65535 workgroups are z-chunked). The kernel
+  // decomposes the flat output index into (index entry, m row, n column)
+  // and reads x at lhs * m*k + row * k, so it is already multi-row
+  // correct; the route admits m <= 8 to match the dense quantized
+  // matmul batch cap and cover batched decode / MTP verify shapes.
   bool use_sub = false;
-  if (!fp_mode && m == 1) {
+  if (!fp_mode && m <= 8) {
     // MLX_OMARCHY_GATHER_QMM_SUB=0 forces the scalar kernel. Selector is
     // restricted to the layout class proven correct end to end (bf16 and
     // f16, 4-bit, group-64, transposed affine - the MoE decode cases;
@@ -5217,8 +5220,13 @@ void dispatch_gather_qmm(
     const bool word4_f16 = word4 && out.dtype() == float16 &&
         x.dtype() == float16 && scales_d.dtype() == float16 &&
         biases_d->dtype() == float16;
+    // The word-per-lane kernels are matvec-only: they index x as
+    // lhs * k with no m-row term and write index_count * n outputs.
+    // At m > 1 fall through to the ROWS_PER_WG / per-output subgroup
+    // direct kernels below, which are multi-row correct.
     if (word_stream ||
-        (!use_sub_q3 && (((word4 || word2) && out.dtype() == bfloat16) || word4_f16) &&
+        (m == 1 && !use_sub_q3 &&
+         (((word4 || word2) && out.dtype() == bfloat16) || word4_f16) &&
          params.lhs_offset % 8 == 0)) {
       const auto& word_caps = encoder.device().capabilities();
       omarchy::capsim::require_backed(

@@ -3315,9 +3315,8 @@ TEST_CASE("gather qmm subgroup kernel matches scalar at decode shapes") {
   // exercises the tail guard, and the non-transposed layout runs the
   // other weight-routing branch.
   auto run_case_shape = [&](Dtype dtype, bool transpose, int k, int experts,
-                            int index_count, int n) {
+                            int index_count, int n, int m = 1) {
     const bool bf16 = dtype == bfloat16;
-    const int m = 1;
     const int group_size = 64;
     const int bits = 4;
     const int groups = k / group_size;
@@ -3454,7 +3453,7 @@ TEST_CASE("gather qmm subgroup kernel matches scalar at decode shapes") {
     double scalar_bound = bf16 ? 0.05 : 0.01;
     std::cout << "[gather-qmm-sub] dtype=" << (bf16 ? "bf16" : "f16") << " transpose=" << transpose
               << " k=" << k << " experts=" << experts
-              << " index_count=" << index_count << " n=" << n
+              << " index_count=" << index_count << " n=" << n << " m=" << m
               << " scalar: relL2=" << s_l2 << " maxabs/ref=" << s_max
               << " | sub: relL2=" << b_l2 << " maxabs/ref=" << b_max
               << " | count=" << expected.size() << std::endl;
@@ -3523,6 +3522,13 @@ TEST_CASE("gather qmm subgroup kernel matches scalar at decode shapes") {
     run_case_shape(dtype, true, 128, 3, 8, 1408);
     run_case_shape(dtype, true, 2048, 3, 8, 1408);
     run_case_shape(dtype, true, 128, 48, 48, 1408);
+    // Multi-row decode (batched decode / MTP verify): the subgroup
+    // kernel decomposes (index entry, m row, n column) itself, so m=2..8
+    // must match the scalar kernel. The n=1408 cases pin ROWS_PER_WG=8
+    // boundary behavior; the m=8 case is the route's admitted cap.
+    run_case_shape(dtype, true, 2048, 3, 8, 1408, /*m=*/2);
+    run_case_shape(dtype, true, 2048, 3, 4, 1408, /*m=*/4);
+    run_case_shape(dtype, true, 128, 3, 2, 64, /*m=*/8);
   }
 }
 
