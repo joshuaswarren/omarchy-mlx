@@ -8365,7 +8365,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             "[dp-trace] f32 probe partial=%s (%s) inputs=%zu w1=%d "
             "claimed=%d\n",
             is_rms ? "rmsnorm" : "other",
-            partial.primitive().name().c_str(),
+            partial.primitive().name(),
             partial.inputs().size(),
             (partial.inputs().size() == 2 &&
              partial.inputs()[1].size() == 1)
