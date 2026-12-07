@@ -1,0 +1,15 @@
+{
+  "source_commit": "a87af56e5",
+  "package": "mlx 0.32.4.dev202612010628+a87af56e5",
+  "libmlx_sha256": "0ac9b8e9fd56cc40599fe4191be55ab72fe8bc8bebfaa2122e356c673b43bf16",
+  "kernel": "7.3.0-2-20261110.1-lab-ARCH",
+  "boot_id": "ed6fa379-b992-4417-8b16-7549015fd413",
+  "mesa_git_sha": "a47a8a6766",
+  "vulkan_device": "apple,agx-g13c Honeykrisp, ICD api 1.4.363",
+  "model": "SiddhJagani/Qwen3.8-2B-mlx-4Bit",
+  "model_snapshot": "0867d98bfb174b042d88461c0e7c97b86b34b381",
+  "command": "MLX_DISABLE_COMPILE=1 MLX_OMARCHY_GPU_PROFILE=<profile.jsonl> MLX_OMARCHY_GPU_PROFILE_LABEL=p04-2b-<n> /usr/lib/omarchy-mlx/venv/bin/python3 tools/profile_decode_driver.py --model <snapshot> --prompt-tokens <n> --warmup-tokens 8 --tokens 32 --out <windows.jsonl>; then tools/analyze_decode_profile.py --profile <profile.jsonl> --windows <windows.jsonl> --compute-h overlay/mlx/backend/omarchy/compute.h --out <analysis.json>",
+  "timing_mode": "dt1",
+  "measured_tokens": 32,
+  "steady_tokens": 28
+}

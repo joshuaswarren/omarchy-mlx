@@ -21,6 +21,18 @@ The five largest GPU-time kernels on the 512-token prompt:
 | QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M | 29.149 | 504 |
 | QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1 | 28.133 | 28 |
 
-`analysis-512.json` and `analysis-2048.json` are the per-op logs.
+`analysis-512.json` and `analysis-2048.json` are the per-op logs. `provenance.json` carries the build identity and environment:
+
+| Field | Value |
+|---|---|
+| Source commit | `a87af56e5` |
+| Package | `mlx 0.32.4.dev202612010628+a87af56e5` |
+| Kernel | `7.3.0-2-20261110.1-lab-ARCH` |
+| Boot | `ed6fa379-b992-4417-8b16-7549015fd413` |
+| Mesa | `a47a8a6766` |
+| Vulkan device | `apple,agx-g13c` Honeykrisp, ICD API 1.4.363 |
+| Command | `profile_decode_driver.py` at prompt lengths 512 and 2048, 8 warmup and 32 measured tokens, compile off, then `analyze_decode_profile.py` with the overlay `compute.h` |
+
+The exact commands are in `provenance.json`.
 
 `shaders/` holds the three largest unique compute shader dumps from `AGX_MESA_DEBUG=shaders`. The run wrote 39 unique blocks. `shaders/index.tsv` lists every block by size and source hash.
