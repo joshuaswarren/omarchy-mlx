@@ -1450,7 +1450,7 @@ TEST_CASE("omarchy message gate batches: each token of an N <= 8 batch matches i
   eval({w, wf, wm});
   using K = omarchy::ComputeKernel;
   // Runs one op and reports its last kernel and output bits.
-  auto run = [&](const array& out) {
+  auto run = [&](array out) {
     out.eval();
     omarchy::get_command_encoder(stream).synchronize();
     const auto kernel = static_cast<K>(omarchy::trace::counters().last_dispatched_kernel.load());
