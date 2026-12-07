@@ -35,6 +35,8 @@
 #include "mlx/ops.h"
 #include "mlx/stream.h"
 #include "mlx/transforms.h"
+#include "mlx/version.h"
+#include "source_commit.h"
 
 using namespace mlx::core;
 using mlx::core::omarchy::trace::counters;
@@ -247,7 +249,12 @@ TEST_CASE("G18G: composed B=8 prefill keeps a bounded number of states") {
   eval(outs);
   synchronize(s);
   const size_t peak = get_peak_memory() - base;
-  std::cout << "[gdn_g18g_ops_route] B=8 T=64 composed prefill peak "
+  const auto& info = gpu::device_info(0);
+  std::cout << "[provenance] gdn_g18g_ops_route mlx=" << version()
+            << " source=" << MLX_OMARCHY_SOURCE_COMMIT << " device="
+            << std::get<std::string>(info.at("device_name")) << " caps_sim="
+            << kProfile << "\n"
+            << "[gdn_g18g_ops_route] B=8 T=64 composed prefill peak "
             << peak << " bytes = " << double(peak) / double(state_bytes)
             << " states\n";
   CHECK_MESSAGE(peak < 16 * state_bytes,
