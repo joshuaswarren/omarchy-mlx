@@ -1144,11 +1144,19 @@ struct GatherFpSwigluFold {
 // loops all index_count experts per column chunk, accumulating
 // wt[e] * acc_e in registers (one dispatch, bit-identical combine output).
 struct GatherFpCombineFold {
+  struct ReplayStep {
+    array node;
+    std::shared_ptr<Primitive> prim;
+    std::vector<array> inputs;
+  };
   array gather_node;
   std::shared_ptr<Primitive> gather_prim;
   std::vector<array> gather_inputs;
   array combine_node;
   array wt;
+  // Private view nodes between the gather and the combine (the model's
+  // m == 1 squeeze), in producer-to-consumer order for failure replay.
+  std::vector<ReplayStep> extra_replay;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
 // Eager full-chain GDN decode fold for unpatched models (e.g., Qwen4):
@@ -2503,6 +2511,8 @@ struct GatherFpSwigluTmpl {
 struct GatherFpCombineTmpl {
   uint32_t gather_idx{0};
   uint32_t combine_idx{0};
+  // Private view nodes between gather and combine, producer order.
+  std::vector<uint32_t> view_indices;
 };
 struct GdnEagerConvTmpl {
   uint32_t y_out_idx{0};
@@ -3514,8 +3524,17 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
     if (!g_idx || !c_idx) {
       return std::nullopt;
     }
+    std::vector<uint32_t> view_indices;
+    view_indices.reserve(f.extra_replay.size());
+    for (const auto& step : f.extra_replay) {
+      auto v_idx = find_tape_pos(step.node.id(), id_map);
+      if (!v_idx) {
+        return std::nullopt;
+      }
+      view_indices.push_back(*v_idx);
+    }
     tmpl.gather_fp_combine_folds.push_back(
-        GatherFpCombineTmpl{*g_idx, *c_idx});
+        GatherFpCombineTmpl{*g_idx, *c_idx, std::move(view_indices)});
   }
   // 15. Fused grouped RMSNorm (weight=None) + Reshape + Multiply(weight) folds.
   tmpl.grouped_rms_folds.reserve(state.grouped_rms_folds.size());
@@ -4496,14 +4515,41 @@ bool instantiate_fold_plan(
         combine_node.inputs().size() != 2) {
       return false;
     }
+    // Revalidate the private view chain between the gather and the
+    // combine: producer order, each a single-input metadata view fed by
+    // the previous node and feeding only the next.
+    std::vector<GatherFpCombineFold::ReplayStep> extra_replay;
+    extra_replay.reserve(ft.view_indices.size());
+    const array* prev = &gather_node;
+    for (uint32_t v_idx : ft.view_indices) {
+      const array& vn = tape[v_idx];
+      const bool is_view = is_op(&vn, typeid(Squeeze)) ||
+          is_op(&vn, typeid(Reshape)) || is_op(&vn, typeid(ExpandDims));
+      if (!is_view || vn.inputs().size() != 1 ||
+          vn.inputs()[0].id() != prev->id() ||
+          !rope_norm_fold_node_private(vn, 1)) {
+        return false;
+      }
+      extra_replay.push_back(GatherFpCombineFold::ReplayStep{
+          vn, vn.primitive_ptr(), vn.inputs()});
+      prev = &tape[v_idx];
+    }
+    if (combine_node.inputs()[0].id() != prev->id()) {
+      return false;
+    }
     state.gather_fp_combine_skip_roles.put_if_absent(gather_node.id(), fi);
     state.gather_fp_combine_roles.put_if_absent(combine_node.id(), fi);
+    for (uint32_t v_idx : ft.view_indices) {
+      state.gather_fp_combine_skip_roles.put_if_absent(
+          tape[v_idx].id(), fi);
+    }
     state.gather_fp_combine_folds.push_back(GatherFpCombineFold{
         gather_node,
         gather_node.primitive_ptr(),
         gather_node.inputs(),
         combine_node,
         combine_node.inputs()[1],
+        std::move(extra_replay),
         GatherFpCombineFold::State::pending});
   }
   // 15. Fused grouped RMSNorm + Multiply(weight) folds.
@@ -10532,6 +10578,25 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         }
         const array* gather = lookup(combine_node.inputs()[0]);
         const array& wt_node = combine_node.inputs()[1];
+        // Inkling's experts call squeezes the m == 1 dim between the
+        // gather and the combine: walk that private single-input view
+        // chain (Squeeze/Reshape/ExpandDims, metadata-only) back to the
+        // GatherQMM. The views are claimed below so their eval does not
+        // materialize the gather the fused kernel replaces.
+        std::vector<const array*> chain_views;
+        while (gather != nullptr && chain_views.size() < 4 &&
+               (is_op(gather, typeid(Squeeze)) ||
+                is_op(gather, typeid(Reshape)) ||
+                is_op(gather, typeid(ExpandDims))) &&
+               gather->inputs().size() == 1 &&
+               gather->dtype() == bfloat16 &&
+               !claimed.count(gather->id()) && uses[gather->id()] == 1 &&
+               gather->primitive().stream() ==
+                   combine_node.primitive().stream() &&
+               rope_norm_fold_node_private(*gather, 1)) {
+          chain_views.push_back(gather);
+          gather = lookup(gather->inputs()[0]);
+        }
         if (gather == nullptr || !is_op(gather, typeid(GatherQMM)) ||
             claimed.count(gather->id()) || gather->dtype() != bfloat16 ||
             gather->primitive().stream() !=
@@ -10561,12 +10626,24 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         state->gather_fp_combine_roles.put_if_absent(combine_node.id(), fi);
         claimed.put_if_absent(gather->id(), 1);
         claimed.put_if_absent(combine_node.id(), 1);
+        std::vector<GatherFpCombineFold::ReplayStep> extra_replay;
+        extra_replay.reserve(chain_views.size());
+        for (const array* view : chain_views) {
+          state->gather_fp_combine_skip_roles.put_if_absent(view->id(), fi);
+          claimed.put_if_absent(view->id(), 1);
+        }
+        for (auto it = chain_views.rbegin(); it != chain_views.rend();
+             ++it) {
+          extra_replay.push_back(GatherFpCombineFold::ReplayStep{
+              **it, (*it)->primitive_ptr(), (*it)->inputs()});
+        }
         state->gather_fp_combine_folds.push_back(GatherFpCombineFold{
             *gather,
             gather->primitive_ptr(),
             gather->inputs(),
             combine_node,
             wt_node,
+            std::move(extra_replay),
             GatherFpCombineFold::State::pending});
       }
     }
@@ -13303,6 +13380,19 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.gather_prim->eval_gpu(fold.gather_inputs, g_outs);
     fold.gather_node.copy_shared_buffer(tmp);
     encoder.add_temporary(fold.gather_node);
+    // The skipped view nodes between the gather and the combine replay
+    // in producer order so the combine's real input materializes.
+    for (auto& step : fold.extra_replay) {
+      for (const auto& input : step.inputs) {
+        encoder.add_temporary(input);
+      }
+      array step_tmp(step.node.shape(), step.node.dtype(), step.prim, {});
+      std::vector<array> step_outs{step_tmp};
+      step.prim->eval_gpu(step.inputs, step_outs);
+      step.node.copy_shared_buffer(step_tmp);
+      encoder.add_temporary(step.node);
+    }
+    fold.extra_replay.clear();
     return false;
   }
   if (eager_state->gather_wsum_roles.size() != 0) {
