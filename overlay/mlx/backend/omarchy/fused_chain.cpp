@@ -11364,7 +11364,8 @@ static bool resolve_sdpa_rope_head_stride(
     int expected_batch,
     int expected_heads,
     int expected_head_dim,
-    uint32_t& head_stride_out) {
+    uint32_t& head_stride_out,
+    uint32_t& batch_stride_out) {
   if (raw.data_shared_ptr() == nullptr || raw.dtype() != bfloat16 ||
       raw.offset() % raw.itemsize() != 0) {
     return false;
@@ -11417,6 +11418,9 @@ static bool resolve_sdpa_rope_head_stride(
     return false;
   }
   head_stride_out = static_cast<uint32_t>(strides[1]);
+  // Composed batch stride in raw-buffer elements: the folded-norm view
+  // can permute axes, so raw.strides()[0] need not be the batch stride.
+  batch_stride_out = static_cast<uint32_t>(strides[0]);
   return true;
 }
 
@@ -11471,6 +11475,8 @@ const SdpaOnlineRopeCtx* find_sdpa_online_rope(
   auto& pair = eager_state->slice_update_pairs[plan.pair_index];
   uint32_t q_hs = 0;
   uint32_t k_hs = 0;
+  uint32_t q_bs = 0;
+  uint32_t k_bs = 0;
   const bool weights_ok = !plan.has_norm ||
       (plan.q_weight.has_value() && plan.k_weight.has_value() &&
        plan.q_weight->data_shared_ptr() != nullptr &&
@@ -11490,7 +11496,8 @@ const SdpaOnlineRopeCtx* find_sdpa_online_rope(
           plan.sdpa.shape(0),
           plan.sdpa.shape(1),
           expected_hd,
-          q_hs) ||
+          q_hs,
+          q_bs) ||
       !resolve_sdpa_rope_head_stride(
           plan.k_raw,
           plan.k_view,
@@ -11498,7 +11505,8 @@ const SdpaOnlineRopeCtx* find_sdpa_online_rope(
           plan.sdpa.shape(0),
           plan.k_rope.shape(1),
           expected_hd,
-          k_hs)) {
+          k_hs,
+          k_bs)) {
     abort_sdpa_online_rope(out, stream);
     return nullptr;
   }
@@ -11511,6 +11519,8 @@ const SdpaOnlineRopeCtx* find_sdpa_online_rope(
       &*pair.windows[0],
       q_hs,
       k_hs,
+      q_bs,
+      k_bs,
       plan.has_norm,
       plan.eps,
       plan.base,
@@ -11541,6 +11551,7 @@ const SdpaOnlineRopeCtx* find_sdpa_split_qrope(
   const bool off_ok = plan.offset.data_shared_ptr() != nullptr &&
       plan.offset.offset() % plan.offset.itemsize() == 0;
   uint32_t q_hs = 0;
+  uint32_t q_bs = 0;
   if (!weight_ok || !off_ok || plan.q_raw.data_shared_ptr() == nullptr ||
       plan.q_raw.ndim() != 4 || plan.q_raw.strides()[3] != 1 ||
       !resolve_sdpa_rope_head_stride(
@@ -11550,7 +11561,8 @@ const SdpaOnlineRopeCtx* find_sdpa_split_qrope(
           plan.sdpa.shape(0),
           plan.sdpa.shape(1),
           plan.sdpa.shape(3),
-          q_hs)) {
+          q_hs,
+          q_bs)) {
     abort_sdpa_online_rope(out, stream);
     return nullptr;
   }
@@ -11562,6 +11574,8 @@ const SdpaOnlineRopeCtx* find_sdpa_split_qrope(
       nullptr,
       nullptr,
       q_hs,
+      0,
+      q_bs,
       0,
       plan.has_norm,
       plan.eps,
@@ -13942,10 +13956,18 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
         // missing alias left keys_out on a fresh buffer and
         // in_place_pair false while every bit-exact check passed). Each
         // output aliases in its own eval hook; no cross-aliasing of the
-        // sibling, whose eval may not have run yet.
-        const array& base = node.inputs()[0];
-        node.copy_shared_buffer(base, base.strides(), base.flags(),
-                                base.data_size(), 0);
+        // sibling, whose eval may not have run yet. The alias only holds
+        // when the window wrote in place: a donated-out window bound
+        // this node to its own updated copy at bind time, and aliasing
+        // it back to base would return the stale pre-update cache.
+        const auto& win = pair.windows[0]->node.id() == node.id()
+            ? *pair.windows[0]
+            : *pair.windows[1];
+        if (win.in_place) {
+          const array& base = node.inputs()[0];
+          node.copy_shared_buffer(base, base.strides(), base.flags(),
+                                  base.data_size(), 0);
+        }
         return true;
       }
       // The producers did not commit (abort or fence): un-plan the

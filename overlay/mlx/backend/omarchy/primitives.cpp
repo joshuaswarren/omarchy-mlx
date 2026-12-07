@@ -27171,12 +27171,8 @@ void ScaledDotProductAttention::eval_gpu(
             checked_item_offset(q_raw, q_raw.size(), tag, out);
         const uint32_t kr_elems =
             checked_item_offset(k_raw, k_raw.size(), tag, out);
-        const uint32_t q_row = batch > 1
-            ? checked_u32(q_raw.strides()[0], tag, out)
-            : 0u;
-        const uint32_t kr_row = batch > 1
-            ? checked_u32(k_raw.strides()[0], tag, out)
-            : 0u;
+        const uint32_t q_row = batch > 1 ? rope_ctx->q_batch_stride : 0u;
+        const uint32_t kr_row = batch > 1 ? rope_ctx->k_batch_stride : 0u;
         const uint32_t kv_row = batch > 1
             ? checked_u32(k.strides()[0], tag, out)
             : 0u;
