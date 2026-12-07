@@ -8,7 +8,7 @@
 //   up[o]     = sum_i u[i] * (q4[o,i]*scale[o,i/64] + bias[o,i/64])
 //   mixed[i]  = (1/hc) * sum_c bf16( bf16(sigmoid(up[c*d+i])) * normed[c*d+i] )
 //
-// The GEMV replays qmm_vec.comp's Q4 word kernel (non-fast Q4_ROW
+// The GEMV replays qmm_vec.comp's per-word non-fast Q4_ROW
 // path): a lane owns one eight-element word, per-quad chain sums into
 // input_sum, the two nibble-quad fma ladders into dot, per-word
 // fma(scale, dot, sum*bias), subgroupAdd.

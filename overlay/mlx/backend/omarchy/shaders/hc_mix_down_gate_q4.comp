@@ -14,7 +14,7 @@
 // threads per d-row cover n_reads = d/256 contiguous elements apiece, each
 // lane emulates 256/hc of them, the staged shared partials feed the same
 // subgroupAdd pattern (32-lane sums, then one lane<8 fold). The GEMV
-// replays qmm_vec.comp's Q4 word kernel (non-fast Q4_ROW path): a lane
+// replays qmm_vec.comp's per-word non-fast Q4_ROW chain: a lane
 // owns one eight-element word per 256-wide block, per-quad chain sums into
 // input_sum, the two nibble-quad fma ladders into dot, per-word
 // fma(scale, dot, sum*bias), subgroupAdd.
