@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: MIT
 //
 // Fused hyper-connection inject (qwen4_exp _inject4, decode geometry):
-//   out[r*hc*d + s*d + c] = hyper[r*hc*d + s*d + c] + x[r*d + c] * inject[r*hc + s]
-// as one dispatch, replacing the composed Multiply + Add pair. Bit-exact
+//   out[r*hc*d + s*d + c] = hyper[r*hc*d + s*d + c]
+//       + x[r*xs + c] * inject[r*is + s]
+// where xs / is are the per-row strides (0 when x / inject carry one
+// shared row — the model's decode shape). One dispatch, replacing the
+// composed Multiply + Add pair. Bit-exact
 // to the composed chain: the product is rounded to bf16 and reloaded
 // before the add, the same double rounding BinarySimpleBF16 applies to
 // the mul's store and the add's load.
@@ -75,8 +78,10 @@ void main() {
     uint j = index % row_elems;
     uint s = j / d;
     uint c = j % d;
-    float prod = bf16_load(x_in.v[params.rhs_offset + row * d + c]) *
-        bf16_load(inject.v[params.aux_offset + row * hc + s]);
+    float prod = bf16_load(
+            x_in.v[params.rhs_offset + row * params.in_strides[0] + c]) *
+        bf16_load(
+            inject.v[params.aux_offset + row * params.in_strides[1] + s]);
     // Double rounding, matching Multiply -> Add stores.
     float prod_rounded = bf16_load(bf16_store(prod));
     float value = bf16_load(hyper.v[params.lhs_offset + index]) + prod_rounded;

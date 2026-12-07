@@ -355,22 +355,48 @@ TEST_CASE("hc_inject is byte-exact against the composed broadcast chain") {
   CHECK_NE(
       got.data_shared_ptr().get(), hyper.data_shared_ptr().get());
 
-  // Batched hyper {2, HD} composes exactly the broadcast chain.
+  // Batched hyper {2, HD} with per-row x/inject: still one dispatch.
   const uint64_t before2 = compute_dispatches();
+  auto hyper2 = concatenate(
+      {expand_dims(hyper, 0, s), expand_dims(hyper, 0, s)}, 0, s);
   auto got2 = fast::hc_inject(
-      concatenate(
-          {expand_dims(hyper, 0, s), expand_dims(hyper, 0, s)}, 0, s),
+      hyper2,
       broadcast_to(reshape(x, {1, D}, s), {2, D}, s),
       broadcast_to(reshape(inject, {1, HC}, s), {2, HC}, s),
       HC,
       s);
   eval(got2);
-  CHECK_GT(compute_dispatches() - before2, 1u);
+  CHECK_EQ(compute_dispatches() - before2, 1u);
   CHECK(array_equal(
             slice(got2, {0, 0}, {1, HD}, s),
             reshape(ref, {1, HD}, s),
             s)
             .item<bool>());
+
+  // The model's decode geometry: hyper {B*hc, HD} with shared
+  // x {1, D} and inject {1, HC} broadcast across the stream rows —
+  // _inject's [1,4,8192] + [1,2048] + [1,4] call.
+  auto hyper4 = concatenate(
+      {expand_dims(hyper, 0, s), expand_dims(hyper, 0, s),
+       expand_dims(hyper, 0, s), expand_dims(hyper, 0, s)},
+      0,
+      s);
+  auto ref4 = reshape(
+      add(reshape(hyper4, {4, HC, D}, s),
+          multiply(
+              expand_dims(x, -2, s), expand_dims(inject, -1, s), s),
+          s),
+      {4, HD},
+      s);
+  eval(ref4);
+  const uint64_t before3 = compute_dispatches();
+  auto got3 = fast::hc_inject(
+      hyper4, reshape(x, {1, D}, s), reshape(inject, {1, HC}, s), HC, s);
+  eval(got3);
+  CHECK_EQ(compute_dispatches() - before3, 1u);
+  CHECK_MESSAGE(
+      array_equal(got3, ref4, s).item<bool>(),
+      "batched shared-row inject drifted");
 }
 
 TEST_CASE("hc_inject rejects invalid stream counts and scalar hyper") {

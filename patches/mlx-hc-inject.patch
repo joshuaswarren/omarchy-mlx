@@ -75,14 +75,14 @@
      const array& keys,
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -1014,6 +1014,56 @@
+@@ -1014,6 +1014,62 @@
    float eps_;
  };
  
 +// Fused hyper-connection inject (qwen4_exp _inject4 decode): one dispatch
 +// for hyper + x[..., None, :] * inject[..., None] carrying the composed
 +// Multiply -> Add bf16 double rounding. Inputs: hyper [*, hc*d] bf16,
-+// x [*, d] bf16, inject [*, hc] bf16. Output: [*, hc*d] bf16.
++// x [d] or [*, d] bf16, inject [hc] or [*, hc] bf16. Output: [*, hc*d] bf16.
 +class HcInject : public Custom {
 + public:
 +  HcInject(
@@ -102,11 +102,17 @@
 +        return true;
 +      }
 +    }
-+    // Decode geometry only: one row per call, the same contract the
-+    // mixer kernels take. Everything else composes the broadcast ops.
++    // Decode geometry: hyper [.., hc*d] with any count of outer rows.
++    // x and inject accept one shared row ([d] / [hc], the model's
++    // decode shape) or one row per hyper row. Anything else composes.
 +    const int64_t hd = in[0].shape(-1);
-+    if (hd <= 0 || hd % hc != 0 || in[0].size() != hd ||
-+        in[1].size() != hd / hc || in[2].size() != hc) {
++    if (hd <= 0 || hd % hc != 0 || in[0].size() % hd != 0) {
++      return true;
++    }
++    const int64_t rows = in[0].size() / hd;
++    const int64_t d = hd / hc;
++    if ((in[1].size() != d && in[1].size() != rows * d) ||
++        (in[2].size() != hc && in[2].size() != rows * hc)) {
 +      return true;
 +    }
 +    return false;
