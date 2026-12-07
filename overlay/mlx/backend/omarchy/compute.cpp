@@ -4562,15 +4562,19 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_multi_subgroup_bf16_r2s8w2,
           qmm_vec_q4_multi_subgroup_bf16_r2s8w2_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member0:
       return {
           qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m0,
           qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m0_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member1:
       return {
           qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m1,
           qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m1_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member2:
       return {
           qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m2,
           qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m2_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member3:
       return {
           qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m3,
           qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m3_size};
