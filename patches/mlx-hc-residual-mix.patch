@@ -121,7 +121,7 @@
      const array& keys,
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -913,6 +913,107 @@
+@@ -913,6 +913,112 @@
    float norm_eps_;
  };
  
@@ -157,6 +157,11 @@
 +    }
 +    const int64_t hd = in[0].shape(-1);
 +    if (hd <= 0 || in[0].size() % hd != 0 || hd % hc != 0) {
++      return true;
++    }
++    // gy carries the row index and Vulkan workgroup-y is capped at 65535;
++    // the shaders index u32 as well. Bigger batches stay on the composed path.
++    if (in[0].size() / static_cast<size_t>(hd) > 65535) {
 +      return true;
 +    }
 +    const int64_t d = hd / hc;

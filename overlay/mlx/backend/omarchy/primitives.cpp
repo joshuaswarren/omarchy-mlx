@@ -25509,8 +25509,8 @@ void HcResidualMix::eval_gpu(
   const int lowrank = lowrank_;
   const uint32_t hd = static_cast<uint32_t>(inputs.at(0).shape(-1));
   const uint32_t d = hd / static_cast<uint32_t>(hc);
-  const uint32_t rows =
-      static_cast<uint32_t>(inputs.at(0).size()) / hd;
+  const uint32_t rows = static_cast<uint32_t>(
+      inputs.at(0).size() / static_cast<size_t>(hd));
   // Stage buffers between the two fused dispatches.
   array normed(
       Shape{static_cast<int>(rows * hd)}, bfloat16, nullptr, {});
