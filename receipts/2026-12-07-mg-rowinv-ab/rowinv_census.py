@@ -10,6 +10,7 @@ output, in execution order, names the first op that is not row-invariant.
 """
 import json
 import sys
+from pathlib import Path
 
 import mlx.core as mx
 import mlx_lm.utils
@@ -17,6 +18,9 @@ import numpy as np
 from mlx_lm import load
 from mlx_lm.models.cache import make_prompt_cache
 from mlx_lm.models.inkling2 import layers as ink
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from mlx_provenance import installed_provenance, provenance_line
 
 mlx_lm.utils.MODEL_REMAPPING.setdefault("inkling2_loop", "inkling2")
 
@@ -120,6 +124,10 @@ def row_axis(b_shape, s_shape, rows):
 
 
 def main():
+    prov = installed_provenance()
+    print(provenance_line(prov), flush=True)
+    if prov["verified"] != "match":
+        sys.exit(f"provenance refusal: {prov.get('mismatch')}")
     model, tok = load(REPO)
     ids = tok.apply_chat_template([{"role": "user", "content": PROMPT}], add_generation_prompt=True)
     cache = make_prompt_cache(model)

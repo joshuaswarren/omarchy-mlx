@@ -71,7 +71,9 @@ greedy tokens; every decoder layer, attention, depth attention, message
 input, message gate, router and MoE output, the message-gate ops and their
 inputs, plus the logits, compared bit for bit per row). Command:
 `HF_HUB_OFFLINE=1 VK_ICD_FILENAMES=... flock /tmp/m1-gpu.lock python3 rowinv_census.py`
-(this directory). The system wheel `+6d50a472c` (before this change) differs
+(this directory), in the venv the A/B above verified (`+0eb8e3ca4ab`,
+`verified=match`); the script's own provenance gate was added after this
+run. The system wheel `+6d50a472c` (before this change) differs
 at every L, 680 to 4111 of the same module outputs and every logit row,
 and the first differing op is always a message-gate pre-down whose inputs
 match. This wheel differs nowhere:
@@ -85,3 +87,25 @@ match. This wheel differs nowhere:
 | 6 | 5040 | 0 | 6 of 6 |
 | 7 | 5880 | 0 | 7 of 7 |
 | 8 | 6720 | 0 | 8 of 8 |
+
+## Whole-model forward time (Inkling-2-Mini-4bit)
+
+One forward with L new tokens after a 55-token prefill, a fresh cache per
+sample. Arms A (`MLX_OMARCHY_INKLING_MG_ROWINV=0`) and B (unset) alternate
+ABBA in one process, 8 samples each after a warmup pair; median ms. Command:
+`HF_HUB_OFFLINE=1 VK_ICD_FILENAMES=... flock /tmp/m1-gpu.lock python3 forward_rows_ab.py`
+(this directory; the run used a copy that differs only in the
+`mlx_provenance` import path). Same wheel and provenance line as above,
+2026-12-07T21:16:46Z to 21:18:03Z, GPU lock held. hwmon maximum 74.3 C
+before and 104.4 C at the end of the run; SoC die 87.2 C 13 s later. Device
+reopen in a fresh process afterwards:
+`REOPEN_OK mx=0.32.4.dev202612072043+0eb8e3ca4ab val=64.0`.
+
+| L | A ms | B ms | B/A |
+|---|---|---|---|
+| 1 | 34.04 | 33.87 | 0.995 |
+| 2 | 43.26 | 42.92 | 0.992 |
+| 3 | 50.14 | 49.36 | 0.985 |
+| 4 | 56.75 | 56.24 | 0.991 |
+| 6 | 74.14 | 71.03 | 0.958 |
+| 8 | 87.90 | 84.83 | 0.965 |
