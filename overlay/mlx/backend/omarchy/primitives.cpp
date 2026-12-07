@@ -27161,7 +27161,7 @@ void ScaledDotProductAttention::eval_gpu(
     if (online_rope_device_ready && q.dtype() == bfloat16 &&
         k.dtype() == bfloat16 && v.dtype() == bfloat16 &&
         out.dtype() == bfloat16 && inputs.size() == 3 && !has_sinks_ &&
-        !output_logsumexp_ && batch == 1 && q_len == 1 &&
+        !output_logsumexp_ && batch >= 1 && batch <= 8 && q_len == 1 &&
         (head_dim == 128 || head_dim == 256) && v_dim == head_dim &&
         k_len > 0 && kv_heads > 0 && heads % kv_heads == 0 &&
         rope_ctx->rope_dims > 0 && (rope_ctx->rope_dims % 2) == 0 &&
@@ -27169,6 +27169,13 @@ void ScaledDotProductAttention::eval_gpu(
         k.strides()[3] == 1 && v.strides()[3] == 1 &&
         k.strides()[1] % vec_align == 0 && k.strides()[2] % vec_align == 0 &&
         v.strides()[1] % vec_align == 0 && v.strides()[2] % vec_align == 0 &&
+        // Batched decode dispatches once per row: every per-row base
+        // offset must keep the kernel's vector alignment, and q_raw /
+        // k_raw need a batch axis to stride by.
+        (batch == 1 ||
+         (rope_ctx->q_raw->ndim() == 4 && rope_ctx->k_raw->ndim() == 4 &&
+          k.strides()[0] % vec_align == 0 &&
+          v.strides()[0] % vec_align == 0)) &&
         rope_ctx->k_window != nullptr &&
         rope_ctx->k_window->node.data_shared_ptr() != nullptr &&
         k.data_shared_ptr() != nullptr && v.data_shared_ptr() != nullptr &&
@@ -27204,6 +27211,20 @@ void ScaledDotProductAttention::eval_gpu(
             apple_norm_enabled(
                 encoder.device(), 256u, static_cast<size_t>(heads));
         const uint32_t rot_half = static_cast<uint32_t>(rope_ctx->rope_dims / 2);
+        // Per-row strides for the batched-decode loop below; row 0 keeps
+        // the historical single-dispatch offsets (b == 0).
+        const uint32_t q_elems =
+            checked_item_offset(q_raw, q_raw.size(), tag, out);
+        const uint32_t kr_elems =
+            checked_item_offset(k_raw, k_raw.size(), tag, out);
+        const uint32_t q_row = batch > 1 ? rope_ctx->q_batch_stride : 0u;
+        const uint32_t kr_row = batch > 1 ? rope_ctx->k_batch_stride : 0u;
+        const uint32_t kv_row = batch > 1
+            ? checked_u32(k.strides()[0], tag, out)
+            : 0u;
+        const uint32_t vv_row = batch > 1
+            ? checked_u32(v.strides()[0], tag, out)
+            : 0u;
         omarchy::ComputeParams rp;
         rp.count = k_write_elems >> vec_shift;
         rp.operation = std::bit_cast<uint32_t>(rope_ctx->norm_eps);
@@ -27215,9 +27236,9 @@ void ScaledDotProductAttention::eval_gpu(
                                : 0u;
         rp.reduce_size = rope_ctx->q_head_stride;
         rp.output_size = rope_ctx->k_head_stride;
-        rp.lhs_offset = checked_item_offset(q_raw, q_raw.size(), tag, out);
+        rp.lhs_offset = q_elems;
         rp.rhs_offset = k_base_elems;
-        rp.aux_size = checked_item_offset(k_raw, k_raw.size(), tag, out);
+        rp.aux_size = kr_elems;
         rp.aux_offset = v_base_elems;
         rp.matrix_m = checked_u32(heads, tag, out);
         rp.matrix_n = checked_u32(kv_heads, tag, out);
@@ -27237,7 +27258,7 @@ void ScaledDotProductAttention::eval_gpu(
         rp.in_strides[1] = checked_u32(v.strides()[1], tag, out);
         rp.in_strides[2] = checked_u32(v.strides()[2], tag, out);
         std::optional<ResolvedSdpaOutgate> og;
-        if (encoder.device().compute().binding_limit() >= 9u) {
+        if (batch == 1 && encoder.device().compute().binding_limit() >= 9u) {
           og = resolve_sdpa_outgate();
         }
         if (og.has_value()) {
@@ -27340,7 +27361,11 @@ void ScaledDotProductAttention::eval_gpu(
           dispatched = true;
         } else {
           out.set_data(allocate_omarchy(out.nbytes()));
-          rp.output_offset = checked_item_offset(out, out.size(), tag, out);
+          const uint32_t out_elems =
+              checked_item_offset(out, out.size(), tag, out);
+          const uint32_t out_row = batch > 1
+              ? checked_u32(out.strides()[0], tag, out)
+              : 0u;
           rp.out_strides[0] = checked_u32(out.strides()[1], tag, out);
           std::array<omarchy::ComputeBinding, 8> rb{
               binding(q_raw),
@@ -27407,8 +27432,16 @@ void ScaledDotProductAttention::eval_gpu(
                          }()
                      : omarchy::ComputeKernel::
                            SdpaDecodeOnlineRopeSg32BF16Hd128);
-          encoder.dispatch_compute(
-              kv_coherent(kernel), rb, rp, rp.matrix_m);
+          for (int row = 0; row < batch; ++row) {
+            rp.count = (k_write_elems + row * kv_row) >> vec_shift;
+            rp.lhs_offset = q_elems + row * q_row;
+            rp.rhs_offset = k_base_elems + row * kv_row;
+            rp.aux_size = kr_elems + row * kr_row;
+            rp.aux_offset = v_base_elems + row * vv_row;
+            rp.output_offset = out_elems + row * out_row;
+            encoder.dispatch_compute(
+                kv_coherent(kernel), rb, rp, rp.matrix_m);
+          }
           omarchy::commit_sdpa_online_rope(out);
           dispatched = true;
         }
@@ -31090,6 +31123,18 @@ bool inkling_sg32_ok(omarchy::Device& dev, uint32_t wg_size) {
       caps.max_compute_work_group_size[0] >= wg_size;
 }
 
+// Q-major vec4 depth-attention grid (N * Q, 1, 1): a row's Q workgroups launch
+// next to each other and share its block reads through the cache, instead of
+// one full sweep over every row per query. Byte-identical to the (N, Q, 1)
+// grid, which "0" pins. 65535 is the spec-minimum maxComputeWorkGroupCount[0].
+bool depth_vec4_q_major(size_t N, int Q) {
+  const char* env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_QMAJOR");
+  if (env != nullptr && std::strcmp(env, "0") == 0) {
+    return false;
+  }
+  return N > 1u && Q > 1 && N * static_cast<size_t>(Q) <= 65535u;
+}
+
 } // namespace
 
 bool DepthAttention::use_fallback(Stream s) {
@@ -31163,14 +31208,16 @@ void DepthAttention::eval_gpu(
       (params.lhs_offset & 3u) == 0u && (params.rhs_offset & 3u) == 0u &&
       (params.aux_offset & 3u) == 0u && (params.output_offset & 3u) == 0u &&
       inkling_caps_ok(s, 4u, 256u, 1152u)) {
+    const bool q_major = depth_vec4_q_major(N, Q);
+    params.flags = q_major ? 4u : 0u;
     std::array<omarchy::ComputeBinding, 4> bindings{
         binding(b), binding(p), binding(q), binding(out)};
     encoder.dispatch_compute(
         omarchy::ComputeKernel::DepthAttentionVec4Sg32F32,
         bindings,
         params,
-        checked_u32(N, tag, out),
-        checked_u32(Q, tag, out),
+        checked_u32(q_major ? N * static_cast<size_t>(Q) : N, tag, out),
+        q_major ? 1u : checked_u32(Q, tag, out),
         1u);
     return;
   }
@@ -33545,6 +33592,10 @@ void DepthAttentionNorm::eval_gpu(
       (params.aux_offset & 3u) == 0u && (params.shape[0] & 3u) == 0u &&
       (params.output_offset & 3u) == 0u &&
       inkling_caps_ok(s, 5u, 256u, 1152u)) {
+    const bool q_major = depth_vec4_q_major(N, Q);
+    if (q_major) {
+      params.flags |= 4u;
+    }
     std::array<omarchy::ComputeBinding, 5> bindings{
         binding(blocks),
         binding(partial),
@@ -33555,8 +33606,8 @@ void DepthAttentionNorm::eval_gpu(
         omarchy::ComputeKernel::DepthAttentionNormVec4Sg32BF16,
         bindings,
         params,
-        checked_u32(N, tag, out),
-        checked_u32(Q, tag, out),
+        checked_u32(q_major ? N * static_cast<size_t>(Q) : N, tag, out),
+        q_major ? 1u : checked_u32(Q, tag, out),
         1u);
     return;
   }

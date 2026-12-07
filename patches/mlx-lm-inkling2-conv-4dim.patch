@@ -1,0 +1,131 @@
+--- a/mlx_lm/models/inkling2/layers.py
++++ b/mlx_lm/models/inkling2/layers.py
+@@ -137,19 +137,26 @@
+     if conv_mask is not None:
+         hidden_states = mx.where(conv_mask[..., None], hidden_states, 0)
+     if conv_state is None:
+-        shape = (hidden_states.shape[0], kernel_size - 1, hidden_states.shape[-1])
++        shape = (*hidden_states.shape[:-2], kernel_size - 1, hidden_states.shape[-1])
+         conv_state = mx.zeros(shape, hidden_states.dtype)
+-    return mx.concatenate([conv_state, hidden_states], axis=1)
++    return mx.concatenate([conv_state, hidden_states], axis=-2)
+ 
+ 
+ def _conv_state(window: mx.array, lengths: mx.array | None, n: int) -> mx.array:
++    lead, L, D = window.shape[:-2], window.shape[-2], window.shape[-1]
+     if lengths is None:
+-        pos = mx.arange(window.shape[1] - n, window.shape[1])[None, :, None]
++        pos = mx.arange(L - n, L).reshape((1,) * len(lead) + (n, 1))
+     else:
+-        ends = mx.clip(lengths, 0, window.shape[1] - n)
+-        pos = (ends[:, None] + mx.arange(n))[..., None]
++        ends = mx.clip(mx.asarray(lengths), 0, L - n)
++        if ends.shape != lead:
++            if ends.size == int(math.prod(lead)):
++                ends = ends.reshape(lead)
++            else:
++                ends = mx.broadcast_to(ends, lead)
++        pos = (ends[..., None] + mx.arange(n))[..., None]
+     # A gather copies, so the state does not keep the input in memory.
+-    return mx.take_along_axis(window, pos, axis=1)
++    pos = mx.broadcast_to(pos, (*lead, n, D))
++    return mx.take_along_axis(window, pos, axis=-2)
+ 
+ 
+ class ShortConvolution(nn.Module):
+@@ -170,6 +177,8 @@
+         if (
+             conv_mask is None
+             and conv_state is not None
++            and hidden_states.ndim == 3
++            and conv_state.ndim == 3
+             and 1 <= hidden_states.shape[1] <= 16
+             and conv_state.shape[1] == K - 1
+             and hidden_states.dtype == mx.bfloat16
+@@ -186,7 +195,10 @@
+         residual = hidden_states.astype(mx.float32)
+         window = _conv_input(hidden_states, conv_state, conv_mask, K)
+         # As the reference, the conv runs in the weight dtype.
+-        out = self.conv1d(window.astype(self.conv1d.weight.dtype))
++        lead = window.shape[:-2]
++        flat = window.reshape(-1, *window.shape[-2:])
++        out = self.conv1d(flat.astype(self.conv1d.weight.dtype))
++        out = out.reshape(*lead, *out.shape[-2:])
+         out = (out.astype(mx.float32) + residual) / math.sqrt(K + 1)
+         return out.astype(hidden_states.dtype), window
+ 
+@@ -208,12 +220,13 @@
+         *,
+         mtp_capture: bool = False,
+     ) -> tuple[mx.array, mx.array | tuple]:
+-        B, L, C = hidden_states.shape
+         K, H = self.kernel_size, self.num_heads
+         if (
+             conv_mask is None
+             and conv_state is not None
+-            and 1 <= L <= 16
++            and hidden_states.ndim == 3
++            and conv_state.ndim == 3
++            and 1 <= hidden_states.shape[1] <= 16
+             and conv_state.shape[1] == K - 1
+             and hidden_states.dtype == mx.bfloat16
+             and conv_state.dtype == mx.bfloat16
+@@ -233,17 +246,23 @@
+                 if mtp_capture:
+                     return out, (conv_state, hidden_states, new_state)
+                 return out, new_state
+-        dynamic_weights = self.weight_proj(dynamic_input).astype(mx.float32)
++        lead = hidden_states.shape[:-2]
++        L, C = hidden_states.shape[-2:]
++        B = int(math.prod(lead))
++        flat_dyn = dynamic_input.reshape(B, L, dynamic_input.shape[-1])
++        dynamic_weights = self.weight_proj(flat_dyn).astype(mx.float32)
+         dynamic_weights = dynamic_weights.reshape(B, L, H, 1, K)
+         static_weights = self.static_weight.astype(mx.float32).T.reshape(H, -1, K)
+         weights = static_weights + dynamic_weights
+ 
+         window = _conv_input(hidden_states, conv_state, conv_mask, K)
++        flat_window = window.reshape(B, *window.shape[-2:])
+         windows = mx.stack(
+-            [window[:, K - 1 - lag : K - 1 - lag + L] for lag in range(K)], axis=-1
++            [flat_window[:, K - 1 - lag : K - 1 - lag + L] for lag in range(K)],
++            axis=-1,
+         )
+         windows = windows.reshape(B, L, H, -1, K)
+-        out = (windows * weights).sum(axis=-1).reshape(B, L, C)
++        out = (windows * weights).sum(axis=-1).reshape(*lead, L, C)
+         out = (out + hidden_states.astype(mx.float32)) / math.sqrt(2 * K + 1)
+         return out.astype(hidden_states.dtype), window
+ 
+@@ -1366,6 +1385,8 @@
+         if (
+             conv_mask is None
+             and conv_states[2] is not None
++            and hidden_states.ndim == 3
++            and conv_states[2].ndim == 3
+             and 1 <= hidden_states.shape[1] <= 16
+             and conv_states[2].shape[1] == self.post_attention_convolution.kernel_size - 1
+             and hidden_states.dtype == mx.bfloat16
+@@ -1435,6 +1456,8 @@
+         fused_mlp_out = (
+             conv_mask is None
+             and conv_states[3] is not None
++            and hidden_states.ndim == 3
++            and conv_states[3].ndim == 3
+             and 1 <= hidden_states.shape[1] <= 16
+             and conv_states[3].shape[1] == self.post_mlp_convolution.kernel_size - 1
+             and hidden_states.dtype == mx.bfloat16
+@@ -1474,11 +1497,11 @@
+             for i, window in enumerate(conv_states):
+                 if isinstance(window, tuple):
+                     conv[i] = window[2]
+-                elif conv.lengths is None and window.shape[1] == n:
++                elif conv.lengths is None and window.shape[-2] == n:
+                     conv[i] = window
+                 else:
+                     conv[i] = _conv_state(window, conv.lengths, n)
+-            conv.advance(block_residual.shape[1])
++            conv.advance(block_residual.shape[-2])
+         if fused_mlp_out:
+             _LAST_NORMED[0] = hidden_states
+             _LAST_NORMED[1] = next_normed
