@@ -647,6 +647,88 @@ TEST_CASE("wide R2S8 exact-row batch-5..8 GEMV dispatches per row count, honors 
   unsetenv("MLX_OMARCHY_QMV_B8_F16XS");
 }
 
+TEST_CASE("quad-outer exact batch GEMV (MLX_OMARCHY_QMV_BATCH_QO=1) dispatches for 2..8 rows and every row matches the single-row kernel bit for bit") {
+  if (!have_gpu()) return;
+  Stream s = gpu_stream();
+  const auto& caps = omarchy::device(s.device.index).capabilities();
+  const bool sg32_ok =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  if (!sg32_ok || caps.max_compute_work_group_invocations < 256u ||
+      caps.max_compute_work_group_size[0] < 256u) {
+    std::cout << "Skipping: device cannot launch 256-lane subgroup-32 R2S8 workgroups\n";
+    return;
+  }
+  const omarchy::ComputeKernel want[7] = {
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch2R2S8QoBF16,
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch3R2S8QoBF16,
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4R2S8QoBF16,
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8QoBF16,
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8QoBF16,
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8QoBF16,
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8QoBF16,
+  };
+  auto mk = [&](Shape shape) {
+    array x = astype(random::normal(shape, float32, std::nullopt, s), bfloat16, s);
+    x.eval();
+    return x;
+  };
+  auto ran_none = [&](const std::vector<int>& kernels) {
+    for (omarchy::ComputeKernel kernel : want) {
+      if (ran(kernels, kernel)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  // Off by default: the shipped routes dispatch.
+  unsetenv("MLX_OMARCHY_QMV_BATCH_QO");
+  {
+    Weight q = make_weight(1024, 2304, s);
+    CHECK(ran_none(traced_kernels([&] { short_pass(mk(Shape{1, 4, 2304}), q, "", s); })));
+    CHECK(ran_none(traced_kernels([&] { gemv(mk(Shape{6, 1, 2304}), q, true, s); })));
+  }
+  setenv("MLX_OMARCHY_QMV_BATCH_QO", "1", 1);
+  // 2W shapes: two Inkling-2-Mini projections, an N % 16 == 8 tail workgroup,
+  // and a short K. Random datasets per cell, as above.
+  struct ShapeCell { int n; int k; };
+  for (ShapeCell cell : {ShapeCell{2304, 3072}, ShapeCell{1024, 2304}, ShapeCell{24, 2304}, ShapeCell{136, 448}}) {
+    Weight q = make_weight(cell.n, cell.k, s);
+    for (int t = 2; t <= 8; ++t) {
+      CAPTURE(cell.n);
+      CAPTURE(cell.k);
+      CAPTURE(t);
+      CHECK(ran(traced_kernels([&] { short_pass(mk(Shape{1, t, cell.k}), q, "", s); }), want[t - 2]));
+      for (int d = 0; d < 4; ++d) {
+        array x = mk(Shape{1, t, cell.k});
+        CHECK(array_equal(short_pass(x, q, "", s), rows_one_by_one(x, q, s), s).item<bool>());
+      }
+      array bx = mk(Shape{t, 1, cell.k});
+      CHECK(ran(traced_kernels([&] { gemv(bx, q, true, s); }), want[t - 2]));
+      CHECK(array_equal(gemv(bx, q, true, s), gemv(bx, q, false, s), s).item<bool>());
+    }
+  }
+  // A strided [1, T, K] view (verify-time slices) keeps every row exact.
+  {
+    Weight q = make_weight(1024, 2304, s);
+    for (int t : {3, 6}) {
+      CAPTURE(t);
+      array x = slice(mk(Shape{1, t, 2304 + 64}), {0, 0, 0}, {1, t, 2304}, s);
+      CHECK(ran(traced_kernels([&] { short_pass(x, q, "", s); }), want[t - 2]));
+      CHECK(array_equal(short_pass(x, q, "", s), rows_one_by_one(x, q, s), s).item<bool>());
+    }
+  }
+  // 1W shapes (N % 8 != 0) keep the shipped kernels under the gate.
+  {
+    Weight q = make_weight(1030, 2304, s);
+    array x = mk(Shape{1, 4, 2304});
+    CHECK(ran_none(traced_kernels([&] { short_pass(x, q, "", s); })));
+    CHECK(array_equal(short_pass(x, q, "", s), rows_one_by_one(x, q, s), s).item<bool>());
+  }
+  unsetenv("MLX_OMARCHY_QMV_BATCH_QO");
+}
+
 TEST_CASE("f16x2 staged-convert batch-8 GEMV is opt-in under shader_float16, honors its switch, and stays within bf16-out accuracy") {
   if (!have_gpu()) return;
   Stream s = gpu_stream();
