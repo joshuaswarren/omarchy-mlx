@@ -1,0 +1,15 @@
+{
+  "host": "jw16 M1 Max (G13C C0) vendorID 0x10005 deviceID 0x6001",
+  "kernel": "7.3.0-2-20261110.1-lab-ARCH",
+  "driver": "Borealis Mesa 26.3.0-devel (git-a47a8a6766), mesa-aurora 1:26.3.0_devel.20261201.234660.a47a8a6766b-1",
+  "vulkan_api": "1.4.363",
+  "wheel": "0.32.4.dev202612070536+14212d2c2d9a1300cff16c847774cb3fd0c17185",
+  "main_tip": "ca3bf76db59",
+  "models": {
+    "qwen3-4b": "mlx-community/Qwen3-4B-Instruct-2507-4bit sha256:2a73c6c248601ab904e0",
+    "qwen3.5-9b": "mlx-community/Qwen3.5-9B-4bit sha256:a68b87558c6ef43f74c2"
+  },
+  "env_old_emulation": ["MLX_OMARCHY_SDPA_G13C_BLK=4", "MLX_OMARCHY_LM_R2S16=0"],
+  "box_load": "contended (ane-run 50k-repeat + llama-server eGPU resident)",
+  "ids_sha": {"4B-2048": "047c270fb3c53aae", "4B-512": "7b2a1fdfad969cea", "9B-2048": "d288934689340478"}
+}
