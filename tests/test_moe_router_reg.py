@@ -8,9 +8,81 @@ and f32 top-K-then-softmax routers.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import unittest
+
+
+def _kernel_id(name):
+    """Ordinal of a ComputeKernel enumerator, matching the trace id."""
+    header = os.path.join(
+        os.path.dirname(__file__),
+        "..",
+        "overlay",
+        "mlx",
+        "backend",
+        "omarchy",
+        "compute.h",
+    )
+    members = []
+    in_enum = False
+    for line in open(header):
+        if "enum class ComputeKernel" in line:
+            in_enum = True
+            continue
+        if not in_enum:
+            continue
+        if line.startswith("};"):
+            break
+        token = line.strip().rstrip(",")
+        if token and token[0].isupper() and " " not in token:
+            members.append(token)
+    return members.index(name)
+
+
+def _dispatched(stderr):
+    return {int(m.group(1)) for m in re.finditer(r"DISPATCH kernel=(\d+)", stderr)}
+
+
+
+def _run(test, script, env):
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        err = result.stderr
+        if "ICD" in err or "no usable GPU" in err or "failed to find a suitable GPU" in err:
+            test.skipTest(
+                "no Omarchy GPU on this host; the dispatch check cannot run: "
+                + err.strip().splitlines()[-1]
+            )
+        test.fail(err[-800:])
+    return result
+
+def _require_routes(test, on_stderr, off_stderr):
+    """The default arm must dispatch the register kernel, or skip loudly.
+
+    A host that never dispatches it cannot prove the byte compare. Once the
+    register kernel ran, the REG=0 arm must dispatch the 256-thread kernel
+    and not the register kernel.
+    """
+    reg = _kernel_id("MoeRegTopkRenormBF16")
+    old = _kernel_id("MoeSoftmaxTopkRenormBF16")
+    on_seen = _dispatched(on_stderr)
+    if reg not in on_seen:
+        test.skipTest(
+            f"MoeRegTopkRenormBF16 (kernel {reg}) was not dispatched; "
+            f"seen {sorted(on_seen)}. Skipping so a host that cannot admit "
+            "the 32-lane kernel does not pass the byte compare vacuously."
+        )
+    off_seen = _dispatched(off_stderr)
+    test.assertIn(old, off_seen, f"REG=0 did not dispatch kernel {old}; seen {sorted(off_seen)}")
+    test.assertNotIn(reg, off_seen, f"REG=0 still dispatched the register kernel {reg}")
+    test.assertNotIn(old, on_seen, f"default arm still dispatched the 256-thread kernel {old}")
 
 
 class TestMoeRouterReg(unittest.TestCase):
@@ -64,24 +136,15 @@ print(json.dumps(out))
 """
         env_off = os.environ.copy()
         env_off["MLX_OMARCHY_MOE_ROUTER_REG"] = "0"
+        env_off["MLX_OMARCHY_TRACE_DISPATCH"] = "1"
         env_on = os.environ.copy()
         env_on.pop("MLX_OMARCHY_MOE_ROUTER_REG", None)
-        r_off = subprocess.run(
-            [sys.executable, "-c", script],
-            env=env_off,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        r_on = subprocess.run(
-            [sys.executable, "-c", script],
-            env=env_on,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        env_on["MLX_OMARCHY_TRACE_DISPATCH"] = "1"
+        r_off = _run(self, script, env_off)
+        r_on = _run(self, script, env_on)
         d_off = json.loads(r_off.stdout)
         d_on = json.loads(r_on.stdout)
+        _require_routes(self, r_on.stderr, r_off.stderr)
         for k in d_off:
             self.assertEqual(d_off[k], d_on[k], f"0-ULP mismatch on {k}")
 
@@ -136,24 +199,15 @@ print(json.dumps(out))
 """
         env_off = os.environ.copy()
         env_off["MLX_OMARCHY_MOE_ROUTER_REG"] = "0"
+        env_off["MLX_OMARCHY_TRACE_DISPATCH"] = "1"
         env_on = os.environ.copy()
         env_on.pop("MLX_OMARCHY_MOE_ROUTER_REG", None)
-        r_off = subprocess.run(
-            [sys.executable, "-c", script],
-            env=env_off,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        r_on = subprocess.run(
-            [sys.executable, "-c", script],
-            env=env_on,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        env_on["MLX_OMARCHY_TRACE_DISPATCH"] = "1"
+        r_off = _run(self, script, env_off)
+        r_on = _run(self, script, env_on)
         d_off = json.loads(r_off.stdout)
         d_on = json.loads(r_on.stdout)
+        _require_routes(self, r_on.stderr, r_off.stderr)
         for k in d_off:
             self.assertEqual(d_off[k], d_on[k], f"0-ULP mismatch on {k}")
 
