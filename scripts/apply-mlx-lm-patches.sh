@@ -96,6 +96,7 @@ SERIES_PATCHES=(
   mlx-lm-deferred-token-yield.patch
   mlx-lm-server-alias-key.patch
   mlx-lm-inkling2-loop.patch
+  mlx-lm-load-global-scale.patch
   mlx-lm-inkling2-mtp.patch
   mlx-lm-inkling2-q8kv.patch
   mlx-lm-inkling2-q8kv-routing.patch
@@ -562,6 +563,11 @@ apply mlx-lm-server-alias-key.patch
 # (mlx_lm/{kernels,layers}/), which neither pinned tree carries.
 # shard_experts_inplace is inlined in model.py so muse_spark is not needed.
 apply mlx-lm-inkling2-loop.patch
+# Load NVFP4 weights that carry a global scale (Inkling-2-Mini-4bit's experts).
+# load_model infers each quantized layer's group size, bits and mode from the
+# saved tensors and builds a layer with a global scale when the checkpoint has
+# one, as upstream mlx-lm does. The 0.31.3 series gains infer_quant_config.
+apply mlx-lm-load-global-scale.patch
 # DSpark MTP draft head for the vendored inkling2: mtp.py plus the
 # residual-tap capture hooks in model.py and the conv-window stash in
 # layers.py. Optional at runtime; plain generate paths are unchanged.
