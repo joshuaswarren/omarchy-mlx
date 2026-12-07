@@ -64,6 +64,29 @@ def _apply(venv_root: pathlib.Path):
                           capture_output=True, text=True, timeout=600)
 
 
+def _patched_mlx_lm(root: pathlib.Path, version: str) -> pathlib.Path:
+    """The pinned mlx_lm with the full series applied, for patched code that
+    runs on the stock MLX CPU wheel; skips without that wheel."""
+    pytest.importorskip("mlx.core")
+    try:
+        from importlib.metadata import version as dist_version
+
+        dist_version("mlx-cpu")
+    except Exception:
+        pytest.skip("requires the upstream MLX CPU wheel")
+    r = _apply(_pristine_venv(root, version))
+    assert r.returncode == 0, r.stdout[-400:] + r.stderr[-400:]
+    return root / "lib" / "python3.11" / "site-packages" / "mlx_lm"
+
+
+def _run_patched(code: str, site: pathlib.Path):
+    """Run ``code`` in a fresh interpreter whose argv[1] is the patched mlx_lm."""
+    r = subprocess.run([sys.executable, "-c", code, str(site)], capture_output=True,
+                       text=True, timeout=300,
+                       env=dict(os.environ, PYTHONPATH=str(REPO / "scripts")))
+    assert r.returncode == 0, r.stderr[-1200:]
+
+
 def test_full_series_applies(venv):
     venv_root, version = venv
     r = _apply(venv_root)
