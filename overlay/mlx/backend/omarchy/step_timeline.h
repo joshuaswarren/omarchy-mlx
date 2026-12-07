@@ -103,7 +103,8 @@ enum class SubKind : uint8_t {
   PrimEvalGpu = 36,
   TapeBuild = 37,
   ScopePlan = 38,
-  Count = 39,
+  AllocFresh = 39,
+  Count = 40,
 };
 
 inline constexpr const char* kind_name(Kind kind) noexcept {
@@ -165,6 +166,7 @@ inline constexpr const char* subkind_name(SubKind sub) noexcept {
     case SubKind::PrimEvalGpu: return "prim_eval_gpu";
     case SubKind::TapeBuild: return "tape_build";
     case SubKind::ScopePlan: return "scope_plan";
+    case SubKind::AllocFresh: return "alloc_fresh";
     case SubKind::Count: break;
   }
   return "unknown";
@@ -221,6 +223,7 @@ inline constexpr Kind subkind_kind(SubKind sub) noexcept {
     case SubKind::PrimEvalGpu:
     case SubKind::TapeBuild:
     case SubKind::ScopePlan:
+    case SubKind::AllocFresh:
       return Kind::Enqueue;
     case SubKind::Count:
       break;

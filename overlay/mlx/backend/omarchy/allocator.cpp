@@ -19,6 +19,7 @@
 #include "mlx/backend/omarchy/device_local_activations.h"
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/inference_weights.h"
+#include "mlx/backend/omarchy/step_timeline.h"
 #include "mlx/backend/omarchy/vulkan.h"
 #include "mlx/io/load.h"
 #include "mlx/memory.h"
@@ -726,6 +727,11 @@ Buffer VulkanAllocator::malloc(size_t size) {
   }
   lk.unlock();
 
+  timeline::ScopedEvent tl_alloc(
+      timeline::Kind::Enqueue,
+      timeline::SubKind::AllocFresh,
+      0,
+      static_cast<uint64_t>(size));
   auto* buf = new VulkanBuffer{};
   buf->size = size;
   // Any throw before the buffer is published (CreateBuffer, an OOM after
@@ -906,6 +912,11 @@ Buffer VulkanAllocator::malloc_weight(size_t size) {
     std::lock_guard<std::mutex> guard(mutex_);
     live_weight_bytes = weight_memory_;
   }
+  timeline::ScopedEvent tl_alloc(
+      timeline::Kind::Enqueue,
+      timeline::SubKind::AllocFresh,
+      0,
+      static_cast<uint64_t>(size));
   *buf = make_weight_buffer(
       device(), (size + 3) & ~size_t{3}, false, live_weight_bytes);
   std::unique_lock lk(mutex_);
