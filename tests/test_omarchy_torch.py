@@ -2570,13 +2570,6 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         aten.unsafe_chunk (same lowering as chunk), aten.combinations
         (itertools-style flat-order combos) and aten.complex
         (f32 pair -> complex64; f16/f64 defer to torch)."""
-    def test_index_scatter_family_parity(self):
-        """PT-AL-q: aten.index_add/copy/fill, index_put, index_reduce,
-        scatter_reduce and masked_scatter lower in the wheel backend —
-        fp32/int64 parity vs torch's in-place variants on fresh tensors.
-        Accumulate modes are order-independent (duplicates covered);
-        write modes dedupe last-write-wins like torch's CPU loop;
-        include_self=False defers."""
         import mlx.core as mx
         import numpy as np
         import torch
@@ -2659,17 +2652,16 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             ATEN_TABLE["complex"](mx.array(re.numpy()).astype(mx.float16),
                                   mx.array(im.numpy()).astype(mx.float16))
-        def to_t(v):
-            return torch.from_numpy(np.array(v))
 
-        torch.manual_seed(0)
-        t3 = torch.randn(3, 4, 5)
-        m3 = mx.array(t3.numpy())
-        idx2 = mx.array([0, 2, 0])
-        it2 = torch.tensor([0, 2, 0])
-        src2 = torch.randn(3, 3, 5)
-        ms2 = mx.array(src2.numpy())
 
+    def test_index_scatter_family_parity(self):
+        """PT-AL-q: aten.index_add/copy/fill, index_put, index_reduce,
+        scatter_reduce and masked_scatter lower in the wheel backend —
+        fp32/int64 parity vs torch's in-place variants on fresh tensors.
+        Accumulate modes are order-independent (duplicates covered);
+        write modes dedupe last-write-wins like torch's CPU loop;
+        include_self=False defers."""
+        import mlx.core as mx
         # index_add with alpha on a mid dim; duplicate index accumulates
         ref = t3.clone().index_add_(1, it2, src2, alpha=0.5)
         got = to_t(ATEN_TABLE["index_add"](m3, 1, idx2, ms2, 0.5))
