@@ -5,7 +5,8 @@ Arm A sets MLX_OMARCHY_INKLING_MG_ROWINV=0 (the earlier routes: batch4 vec4
 pre-down and R64 vec2 post kernels for N = 2..4, the generic batch kernels for
 N = 5..8). Arm B unsets it (N <= 8 run the N == 1 vec4 pre-down kernel once
 per token and the R64 vec2 post batch kernel in groups of 4). The env is read
-at dispatch, so both arms run in one process, alternating per sample.
+at dispatch, so both arms run in one process, alternating per sample in ABBA
+order so drift reaches both arms alike.
 
 The run prints, per N: the median microseconds per call of each arm for
 pre-down and post, and over TRIALS random batches the number of rows whose
@@ -170,7 +171,7 @@ def main():
         pre, post = ops(n, wts, data)
         times = {(name, arm): [] for name in ("pre", "post") for arm in "AB"}
         for sample in range(SAMPLES + 1):
-            for arm in "AB":
+            for arm in ("AB" if sample % 2 == 0 else "BA"):
                 set_arm(arm)
                 for name, fn in (("pre", pre), ("post", post)):
                     us = timed(fn)
