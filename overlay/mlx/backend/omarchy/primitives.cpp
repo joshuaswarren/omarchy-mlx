@@ -14821,6 +14821,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             fma_kernel = omarchy::ComputeKernel::QmmPrefillFmaDiagNoUnpackF16;
           } else if (std::strcmp(geom, "diag_pure") == 0) {
             fma_kernel = omarchy::ComputeKernel::QmmPrefillFmaDiagPureF16;
+          } else if (std::strcmp(geom, "deq_magic") == 0) {
+            fma_kernel = omarchy::ComputeKernel::QmmPrefillFmaDeqMagicF16;
           }
         }
         dispatch_qmm_out_rows(
