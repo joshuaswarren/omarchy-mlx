@@ -139,6 +139,10 @@ static bool dispatch_softmax_chunked(
 
 namespace {
 
+// Defined near the dispatchers below; used by the ink-norm prologue splice
+// in QuantizedMatmul::eval_gpu.
+bool input_ready(const array& value, const Stream& stream);
+
 // Width/rows dispatch guard for the Apple row reduction, measured on a 16-inch M1 Max
 // (G13C, paired interleaved same-binary A/B, notebook lane NormApple3):
 // - width 128 loses 13-31% on the gated/scaled kernels and ~9% on the GDN
@@ -13505,7 +13509,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     // replaying it.
     std::array<omarchy::ComputeBinding, 6> ink_bindings{};
     bool ink_norm_active = false;
-    if (auto* ink_fold = peek_ink_norm_fold(x)) {
+    if (auto* ink_fold = omarchy::peek_ink_norm_fold(x)) {
       const bool ink_target =
           vec_kernel ==
               omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2 ||
@@ -13526,15 +13530,15 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           input_ready(ink_fold->weight, stream());
       if (ink_ok) {
         if (ink_fold->norm.data_shared_ptr() == nullptr) {
-          ink_fold->norm.set_data(allocator().malloc(ink_fold->norm.nbytes()));
+          ink_fold->norm.set_data(
+              omarchy::allocator().malloc(ink_fold->norm.nbytes()));
         }
-        ink_bindings = {
-            binding(ink_fold->x_f32),
-            bindings[1],
-            bindings[2],
-            bindings[3],
-            bindings[4],
-            binding(ink_fold->weight)};
+        ink_bindings[0] = binding(ink_fold->x_f32);
+        ink_bindings[1] = bindings[1];
+        ink_bindings[2] = bindings[2];
+        ink_bindings[3] = bindings[3];
+        ink_bindings[4] = bindings[4];
+        ink_bindings[5] = binding(ink_fold->weight);
         params.lhs_offset =
             static_cast<uint32_t>(ink_fold->x_f32.offset() / 4u);
         params.alpha = ink_fold->eps;
@@ -13544,9 +13548,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                 ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2FastInkNorm
                 : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2InkNorm;
         ink_norm_active = true;
-        commit_ink_norm_consumer(ink_fold);
+        omarchy::commit_ink_norm_consumer(ink_fold);
       } else {
-        replay_ink_norm_fold(ink_fold, stream());
+        omarchy::replay_ink_norm_fold(ink_fold, stream());
       }
     }
     encoder.dispatch_compute(

@@ -4452,9 +4452,9 @@ bool instantiate_fold_plan(
   for (size_t fi = 0; fi < tmpl.ink_norm_folds.size(); ++fi) {
     const auto& it = tmpl.ink_norm_folds[fi];
     const array& norm = tape[it.norm_idx];
-    if (!is_op(&norm, typeid(InklingRmsNormCast)) ||
+    if (!is_op(&norm, typeid(fast::InklingRmsNormCast)) ||
         norm.dtype() != bfloat16 || norm.inputs().size() != 2 ||
-        !static_cast<const InklingRmsNormCast&>(norm.primitive())
+        !static_cast<const fast::InklingRmsNormCast&>(norm.primitive())
              .has_weight()) {
       return false;
     }
@@ -4486,7 +4486,7 @@ bool instantiate_fold_plan(
         norm,
         x_f32,
         weight,
-        static_cast<const InklingRmsNormCast&>(norm.primitive()).eps(),
+        static_cast<const fast::InklingRmsNormCast&>(norm.primitive()).eps(),
         d,
         std::move(consumers),
         0,
@@ -6173,13 +6173,13 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       ink_x_consumers[cx.id()].push_back(&candidate);
     }
     for (const auto& node : tape) {
-      if (!is_op(&node, typeid(InklingRmsNormCast)) ||
+      if (!is_op(&node, typeid(fast::InklingRmsNormCast)) ||
           claimed.count(node.id()) || node.dtype() != bfloat16 ||
           node.inputs().size() != 2) {
         continue;
       }
       const auto& norm_prim =
-          static_cast<const InklingRmsNormCast&>(node.primitive());
+          static_cast<const fast::InklingRmsNormCast&>(node.primitive());
       if (!norm_prim.has_weight()) {
         continue;
       }
@@ -6210,7 +6210,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
            caps.subgroup_size_32_admitted_max_wg >= 256u) &&
           (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
-      if (!ink_sg_ready || !q4_word_enabled() ||
+      if (!ink_sg_ready || !qmm_vec_q4_word_enabled() ||
           dev.compute().binding_limit() < 8u) {
         continue;
       }
