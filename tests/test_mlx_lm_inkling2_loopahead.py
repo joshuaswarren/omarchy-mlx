@@ -82,6 +82,14 @@ toks, drafted = ahead(N, cache=cache, stats=stats)
 assert toks == ref[:N], (toks, ref[:N])
 assert stats["exits"] > 0 and stats["hits"] == sum(drafted), stats
 assert greedy(4, prompt=[ref[N]], cache=cache) == ref[N + 1 : N + 5]
+
+# max_tokens=-1 never stops, in both generators: take the same finite prefix.
+from itertools import islice
+prompt = mx.array(PROMPT, dtype=mx.uint32)
+assert [int(y) for y, _ in islice(generate_step(prompt, model, max_tokens=-1), 12)] == ref[:12]
+unlimited = loopahead.loopahead_generate_step(prompt, model, max_tokens=-1)
+assert [t for t, _, _ in islice(unlimited, 12)] == ref[:12]
+unlimited.close()
 """
 
 SCRIPTED = CODE + r"""

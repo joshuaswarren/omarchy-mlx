@@ -1,9 +1,9 @@
 diff --git a/mlx_lm/models/inkling2/loopahead.py b/mlx_lm/models/inkling2/loopahead.py
 new file mode 100644
-index 0000000..e83dfe5
+index 0000000..3f2ce4f
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/loopahead.py
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,252 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""LoopAhead decoding for a looped Inkling2 model, without training.
@@ -180,9 +180,10 @@ index 0000000..e83dfe5
 +
 +    Yields ``(token, logprobs, from_draft)`` like ``speculative_generate_step``
 +    and emits the tokens ``generate_step`` emits for the same arguments: the
-+    prompt is prefilled the way ``generate_step`` prefills it, and afterwards
-+    the cache holds the prompt and every yielded token. ``stats``, when given,
-+    receives the step, exit, hit and dropped-row counts.
++    prompt is prefilled the way ``generate_step`` prefills it, ``max_tokens=-1``
++    never stops, and afterwards the cache holds the prompt and every yielded
++    token. ``stats``, when given, receives the step, exit, hit and dropped-row
++    counts.
 +    """
 +    from ... import generate
 +
@@ -217,7 +218,7 @@ index 0000000..e83dfe5
 +    rows = [_Row(int(prompt[0].item()), start + total - 1, True)]
 +    emitted = 0
 +    try:
-+        while emitted < max_tokens:
++        while max_tokens < 0 or emitted < max_tokens:
 +            engine.stats["steps"] += 1
 +            for row in list(rows):
 +                if row not in rows:
