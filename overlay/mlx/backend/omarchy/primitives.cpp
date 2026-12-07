@@ -18189,7 +18189,7 @@ bool dispatch_norm_apply_divmul(
   const size_t N = D > 0 ? x.size() / static_cast<size_t>(D) : 0;
   if (x.dtype() != bfloat16 || denom.dtype() != float32 ||
       weight.dtype() != float32 || out.dtype() != bfloat16 ||
-      denom.size() != x.size() || weight.size() != x.size() ||
+      denom.size() != N || weight.size() != static_cast<size_t>(D) ||
       D < 4 || (D & 3) != 0 || N == 0) {
     return false;
   }
@@ -18211,6 +18211,13 @@ bool dispatch_norm_apply_divmul(
       checked_item_offset(out, out.size(), "NormApplyDivMul", out);
   if ((params.lhs_offset & 3u) != 0u || (params.output_offset & 3u) != 0u ||
       (params.aux_size & 3u) != 0u) {
+    std::fprintf(
+        stderr,
+        "[na-helper] offset gate lhs=%u rhs=%u aux=%u out=%u\n",
+        params.lhs_offset,
+        params.rhs_offset,
+        params.aux_size,
+        params.output_offset);
     return false;
   }
   out.set_data(allocate_omarchy(out.nbytes()));

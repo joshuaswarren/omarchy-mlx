@@ -4268,9 +4268,19 @@ bool instantiate_fold_plan(
   state.norm_apply_folds.reserve(tmpl.norm_apply_folds.size());
   for (size_t fi = 0; fi < tmpl.norm_apply_folds.size(); ++fi) {
     const auto& ft = tmpl.norm_apply_folds[fi];
+    // The plan cache is shapeless: a colliding tape can carry different
+    // node kinds at the template's positions. Revalidate before use and
+    // drop the fold when the tape disagrees.
+    if (ft.mul_idx >= tape.size() || ft.divide_idx >= tape.size()) {
+      continue;
+    }
     const array& mul = tape[ft.mul_idx];
     const array& m_out = tape[ft.mul_idx];
     const array& divide = tape[ft.divide_idx];
+    if (!is_op(&divide, typeid(Divide)) ||
+        !is_op(&m_out, typeid(AsType)) || m_out.dtype() != bfloat16) {
+      continue;
+    }
     const array& weight =
         m_out.inputs()[0].id() == divide.id() ? m_out.inputs()[1]
                                               : m_out.inputs()[0];
@@ -11346,6 +11356,16 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         const array* right = lookup(m_out.inputs()[1]);
         const array* divide = is_op(left, typeid(Divide)) ? left
             : (is_op(right, typeid(Divide)) ? right : nullptr);
+        if (divide == nullptr || divide->dtype() != float32 ||
+            divide->inputs().size() != 2 ||
+            divide->inputs()[1].dtype() != float32 ||
+            uses[divide->id()] != 1 ||
+            claimed.count(divide->id()) ||
+            !rope_norm_fold_node_private(*divide, 1) ||
+            divide->shape() != m_out.shape() ||
+            divide->primitive().stream() != tail.primitive().stream()) {
+          continue;
+        }
         // The promotion inserts a bf16 ->f32 astype ahead of the divide;
         // widening is exact, so the fold reads the bf16 x through the hop
         // and claims the astype too.
