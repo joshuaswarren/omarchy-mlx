@@ -18656,8 +18656,29 @@ SliceUpdatePairDispatch dispatch_slice_update_pair(
     }
   }
 
+  // A pair member holding the last handle to its dense base writes the
+  // new rows into that buffer, the same donation rule as the eager
+  // in-place append (SliceUpdate::eval_gpu) and the producer-direct
+  // window (kv_window_in_place). Without it every multi-row decode
+  // step copied both caches of every layer: 48 copies and 31 -> 150 ms
+  // per step at batch 2 on the M6. MLX_OMARCHY_KV_INPLACE=0 forces the
+  // copy.
+  const bool inplace_enabled = !omarchy::env_set("MLX_OMARCHY_KV_INPLACE") ||
+      omarchy::env_flag("MLX_OMARCHY_KV_INPLACE");
   for (auto& node : nodes) {
-    copy_gpu(node.inputs()[0], node, CopyType::Vector, stream);
+    const array& base = node.inputs()[0];
+    const array& update = node.inputs()[1];
+    // offset() == 0: the pair kernel indexes both outputs from byte zero
+    // of their buffers (params.output_offset is slice-relative), so an
+    // exclusively held contiguous slice at a nonzero offset keeps the copy.
+    if (inplace_enabled && base.is_donatable() &&
+        base.flags().row_contiguous && base.size() == base.data_size() &&
+        base.offset() == 0 &&
+        update.data_shared_ptr() != base.data_shared_ptr()) {
+      node.copy_shared_buffer(base);
+    } else {
+      copy_gpu(base, node, CopyType::Vector, stream);
+    }
   }
   const bool copy_u128_enabled = omarchy::env_set("MLX_OMARCHY_COPY_U128")
       ? omarchy::env_flag("MLX_OMARCHY_COPY_U128")
