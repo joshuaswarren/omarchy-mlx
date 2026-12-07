@@ -8376,16 +8376,28 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       if (!is_op(&partial, typeid(fast::RMSNorm)) ||
           partial.dtype() != float32 || partial.inputs().size() != 2 ||
           partial.inputs()[1].size() != 1 ||
-          partial.inputs()[0].dtype() != float32 ||
-          partial.inputs()[0].shape() != partial.shape() ||
           claimed.count(partial.id()) || claimed.count(node.id())) {
         continue;
       }
       auto* use_it = uses.find(partial.id());
+      const auto* consumer = consumer_of.find(partial.id());
+      if (dp_trace_f32 && f32_probe_count < 12u) {
+        std::fprintf(
+            stderr,
+            "[dp-trace] f32 gate raw_dtype=%d shape_eq=%d uses=%u "
+            "consumer_depth=%d\n",
+            (int)(uint8_t)partial.inputs()[0].dtype().val(),
+            partial.inputs()[0].shape() == partial.shape() ? 1 : 0,
+            use_it == nullptr ? 0u : *use_it,
+            (consumer != nullptr && (*consumer)->id() == node.id()) ? 1 : 0);
+      }
+      if (partial.inputs()[0].dtype() != float32 ||
+          partial.inputs()[0].shape() != partial.shape()) {
+        continue;
+      }
       if (use_it == nullptr || *use_it != 1u) {
         continue;
       }
-      const auto* consumer = consumer_of.find(partial.id());
       if (consumer == nullptr || (*consumer)->id() != node.id()) {
         continue;
       }
