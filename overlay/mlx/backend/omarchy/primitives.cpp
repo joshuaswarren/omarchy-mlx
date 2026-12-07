@@ -16727,7 +16727,20 @@ bool dispatch_quantized_gemv_group(
             params, member_groups, 1u, 1u);
       }
     }
-    return true;
+    }
+    // MLX_OMARCHY_QMM_DISPATCH_CENSUS=<path>: append one line per
+    // member-specialized group naming the member kernels that ran.
+    // Measurement instrument for the DEC-05 dispatch selection; off by
+    // default (same shape as MLX_OMARCHY_TAPE_CENSUS).
+    if (const char* census_path = std::getenv("MLX_OMARCHY_QMM_DISPATCH_CENSUS")) {
+      static FILE* qmm_census_out = std::fopen(census_path, "a");
+      if (qmm_census_out) {
+        std::fprintf(qmm_census_out,
+                     "MEMBER rows=%u members=%zu kernels=%d,%d,%d,%d\n", rows,
+                     members.size(), static_cast<int>(ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member0),
+                     static_cast<int>(ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member1),
+                     static_cast<int>(ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member2),
+                     static_cast<int>(ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member3));
   }
   encoder.dispatch_compute(kernel, bindings, params, total_groups, 1u, 1u);
   return true;
