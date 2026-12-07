@@ -3742,6 +3742,64 @@ TEST_CASE("dual-write member view keeps a real data_size") {
   CHECK_NE(members[0].node.data_size(), 0);
 }
 
+// 2304-wide residual-norm epilogue (Inkling-2-Mini hidden): the planner
+// admits the fold on G17C only, and dispatch_quantized_gemv_group mirrors
+// that on the hardware report — the flag-26 halving tree fires inside the
+// group dispatch on G17C and every other part keeps the composed chain.
+TEST_CASE("2304 residual-norm epilogue dispatches only on G17C") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  const bool g17c =
+      omarchy::get_command_encoder(stream)
+          .device()
+          .hardware_capabilities()
+          .device_name.find("G17C") != std::string::npos;
+  const int n = 2304;
+  const int k = 512;
+  auto w = make_linear(n, k, bfloat16, stream);
+  array x = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      bfloat16,
+      stream);
+  x.eval();
+  array resid = astype(
+      random::normal(Shape{n}, float32, std::nullopt, stream),
+      bfloat16,
+      stream);
+  resid.eval();
+  array nw = astype(
+      random::normal(Shape{n}, float32, std::nullopt, stream),
+      bfloat16,
+      stream);
+  nw.eval();
+  sync_stream(stream);
+
+  array qmm = project(x, w, stream);
+  array sum = add(qmm, resid, stream);
+  array norm_out = fast::rms_norm(sum, nw, 1e-6f, stream);
+  std::vector<mlx::core::omarchy::GemvFusionMember> members;
+  members.push_back({qmm, sum, resid});
+  mlx::core::omarchy::ResNormPlan plan{norm_out, nw, 1e-6f, false};
+  bool done = false;
+  REQUIRE(mlx::core::omarchy::dispatch_quantized_gemv_group(
+      members, nullptr, stream, nullptr, &plan, &done));
+  if (!g17c) {
+    // The dispatch refuses what the planner would never attach here;
+    // the standalone norm still evals the sum it materialized.
+    CHECK_FALSE(done);
+    return;
+  }
+  CHECK(done);
+  array ref = fast::rms_norm(
+      add(project(x, w, stream), resid, stream), nw, 1e-6f, stream);
+  ref.eval();
+  sync_stream(stream);
+  expect_bit_exact(norm_out, ref, stream);
+}
+
 // TapeIndex scratch-map contract (EagerFusionScope): growth past the
 // prepared estimate, swap-shrink releasing capacity, and generation-wrap
 // rezeroing. TapeIndex<>, the production table, runs a 32-bit generation;
