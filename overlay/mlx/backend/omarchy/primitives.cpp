@@ -18167,6 +18167,65 @@ bool dispatch_depth_attention_prolog_norm(
   return true;
 }
 
+bool dispatch_norm_apply_divmul(
+    const array& x,
+    const array& denom,
+    const array& weight,
+    array& out,
+    const Stream& stream) {
+  // The eager bf16 Divide(x, per-row denom) -> Multiply(., weight) pair
+  // (the manual RMSNorm tail on Qwen4-35B decode). One dispatch with the
+  // eager pair's exact per-op bf16 rounding; any refusal leaves |out|
+  // unallocated so the replayed divide and the ordinary multiply run
+  // unchanged.
+  if (stream.device == mlx::core::Device::cpu) {
+    return false;
+  }
+  auto& dev = omarchy::device(stream.device.index);
+  if (dev.compute().binding_limit() < 4) {
+    return false;
+  }
+  const int D = x.shape(-1);
+  const size_t N = D > 0 ? x.size() / static_cast<size_t>(D) : 0;
+  if (x.dtype() != bfloat16 || denom.dtype() != float32 ||
+      weight.dtype() != float32 || out.dtype() != bfloat16 ||
+      denom.size() != x.size() || weight.size() != x.size() ||
+      D < 4 || (D & 3) != 0 || N == 0) {
+    return false;
+  }
+  std::optional<array> x_mat;
+  if (!x.flags().row_contiguous) {
+    x_mat = materialize_batched_matrix(x, "NormApplyDivMul", out, stream);
+  }
+  const array& xv = x_mat ? *x_mat : x;
+  omarchy::ComputeParams params;
+  params.count = checked_u32(N, "NormApplyDivMul", out);
+  params.matrix_n = checked_u32(D, "NormApplyDivMul", out);
+  params.lhs_offset =
+      checked_item_offset(xv, xv.size(), "NormApplyDivMul", out);
+  params.rhs_offset =
+      checked_item_offset(denom, denom.size(), "NormApplyDivMul", out);
+  params.aux_size =
+      checked_item_offset(weight, weight.size(), "NormApplyDivMul", out);
+  params.output_offset =
+      checked_item_offset(out, out.size(), "NormApplyDivMul", out);
+  if ((params.lhs_offset & 3u) != 0u || (params.output_offset & 3u) != 0u ||
+      (params.aux_size & 3u) != 0u) {
+    return false;
+  }
+  out.set_data(allocate_omarchy(out.nbytes()));
+  std::array<omarchy::ComputeBinding, 4> bindings{
+      binding(xv), binding(denom), binding(weight), binding(out)};
+  auto& encoder = omarchy::get_command_encoder(stream);
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::NormApplyDivMulBF16,
+      bindings,
+      params,
+      checked_u32(N, "NormApplyDivMul", out),
+      1u,
+      1u);
+  return true;
+}
 bool dispatch_depth_attention_prolog_inkling_cast(
     const array& raw,
     const array& blocks,

@@ -2432,6 +2432,10 @@ enum class ComputeKernel : uint16_t {
   // tree (FastRmsNormF16 / FastTrioNormF16) under flag bit 26. Packed
   // vec/vec4 epilogue paths stay bf16-only. Appended before Count.
   QmmVecQ4ResNormF16R2S8,
+  // Eager Divide(x, per-row denom) -> Multiply(., weight) on bf16 rows
+  // (the manual RMSNorm tail on Qwen4-35B decode), one dispatch with the
+  // eager pair's per-op bf16 rounding. Appended before Count.
+  NormApplyDivMulBF16,
   Count,
 };
 

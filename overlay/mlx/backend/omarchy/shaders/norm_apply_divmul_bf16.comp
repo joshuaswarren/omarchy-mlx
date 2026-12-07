@@ -13,7 +13,7 @@ layout(set = 0, binding = 1, std430) readonly buffer DBuf {
   float values[];
 } d_data;
 layout(set = 0, binding = 2, std430) readonly buffer WBuf {
-  uvec2 words[];
+  vec4 values[];
 } w_data;
 layout(set = 0, binding = 3, std430) writeonly buffer OutBuf {
   uvec2 words[];
@@ -67,10 +67,6 @@ uvec2 pack_bf16_vec4(vec4 v) {
   return uvec2(b0 | (b1 << 16u), b2 | (b3 << 16u));
 }
 
-vec4 round_bf16_vec(vec4 v) {
-  return unpack_bf16_vec4(pack_bf16_vec4(v));
-}
-
 void main() {
   uint tid = gl_LocalInvocationID.x;
   uint t = gl_WorkGroupID.x;
@@ -85,8 +81,10 @@ void main() {
   float denom = d_data.values[params.rhs_offset + t];
   for (uint idx = tid; idx < D4; idx += 256u) {
     vec4 x = unpack_bf16_vec4(x_data.words[x4_base + idx]);
-    vec4 w = unpack_bf16_vec4(w_data.words[w4_base + idx]);
-    vec4 val = round_bf16_vec(round_bf16_vec(x / denom) * w);
+    vec4 w = w_data.values[w4_base + idx];
+    // The eager chain is Divide(f32) -> Multiply(f32) -> Cast(bf16):
+    // f32 arithmetic, one bf16 rounding at the end.
+    vec4 val = (x / denom) * w;
     out_data.words[o4_base + idx] = pack_bf16_vec4(val);
   }
 }

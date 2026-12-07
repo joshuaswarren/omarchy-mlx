@@ -6038,6 +6038,80 @@ TEST_CASE("eager message gate channel batch declines non-contiguous input") {
   unsetenv("MLX_OMARCHY_INKLING_MG_BATCH");
 }
 
+TEST_CASE("eager bf16 divide multiply folds into one norm apply") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // The Qwen4-35B manual RMSNorm tail: Divide(x, per-row denom) whose
+  // single consumer is Multiply(., weight) on bf16 rows. The fused
+  // NormApplyDivMulBF16 dispatch keeps the eager pair's per-op bf16
+  // rounding, so the pair dispatches 1 instead of 2 bit-exactly.
+  const int D = 2048;
+  const int N = 4;
+  array x = random::normal(
+      Shape{N, D}, bfloat16, 0.0f, 2.0f, random::key(61), stream);
+  array denom = random::normal(
+      Shape{N, 1}, float32, 1.0f, 0.1f, random::key(62), stream);
+  array weight = random::normal(
+      Shape{D}, bfloat16, 0.0f, 1.0f, random::key(63), stream);
+
+  auto forward = [&]() {
+    array divided = divide(x, denom, stream);
+    array scaled = multiply(divided, weight, stream);
+    return astype(scaled, bfloat16, stream);
+  };
+
+  auto run_once = [&](uint64_t* count, std::optional<array>& out) {
+    omarchy::clear_fold_plan_cache();
+    out = forward();
+    uint64_t before = counters().vk_compute_dispatches.load();
+    eval(*out);
+    sync_stream(stream);
+    *count = counters().vk_compute_dispatches.load() - before;
+  };
+
+  uint64_t warm_count = 0;
+  std::optional<array> warm_out;
+  run_once(&warm_count, warm_out);
+
+  setenv("MLX_OMARCHY_NORM_APPLY", "0", 1);
+  uint64_t solo_count = 0;
+  std::optional<array> solo_out;
+  run_once(&solo_count, solo_out);
+
+  unsetenv("MLX_OMARCHY_NORM_APPLY");
+  uint64_t folded_count = 0;
+  std::optional<array> folded_out;
+  run_once(&folded_count, folded_out);
+
+  // The eager chain is divide + multiply + cast; the fold collapses
+  // all three to one dispatch.
+  CHECK_EQ(solo_count, 3u);
+  CHECK_EQ(folded_count, 1u);
+  std::vector<float> a = flat32(*solo_out, stream);
+  std::vector<float> b = flat32(*folded_out, stream);
+  REQUIRE_EQ(a.size(), b.size());
+  std::vector<float> xv = flat32(astype(x, float32, stream), stream);
+  std::vector<float> wv = flat32(astype(weight, float32, stream), stream);
+  std::vector<float> dv = flat32(denom, stream);
+  size_t bad = 0;
+  for (size_t i = 0; i < a.size() && bad < 3; ++i) {
+    if (a[i] != b[i]) {
+      ++bad;
+      float xf = xv[i];
+      float wf = wv[i % D];
+      float df = dv[i / D];
+      float expect = (xf / df) * wf;
+      INFO("element ", i, " x=", xf, " denom=", df, " w=", wf,
+           " expect=", expect, " eager=", a[i], " folded=", b[i]);
+      CHECK_MESSAGE(false, "first mismatches above");
+    }
+  }
+}
+
 TEST_CASE("eager inkling rmsnorm cast feeds depth attention prologue fold") {
   if (!compute_available()) {
     return;

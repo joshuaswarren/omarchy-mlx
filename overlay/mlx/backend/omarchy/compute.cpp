@@ -981,6 +981,7 @@
 #include "depth_attention_vec4_sg32_f32.h"
 #include "depth_attention_vec4_sg32_prolog_norm_f32.h"
 #include "depth_attention_vec4_sg32_prolog_inkling_cast.h"
+#include "norm_apply_divmul_bf16.h"
 #include "depth_attention_norm_vec4_sg32_bf16.h"
 #include "inkling_rms_norm_cast_vec4_sg32_bf16.h"
 #include "inkling_message_gate_pre_down_vec4_sg32_bf16.h"
@@ -4249,6 +4250,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           depth_attention_vec4_sg32_prolog_inkling_cast,
           depth_attention_vec4_sg32_prolog_inkling_cast_size};
+    case ComputeKernel::NormApplyDivMulBF16:
+      return {norm_apply_divmul_bf16, norm_apply_divmul_bf16_size};
     case ComputeKernel::DepthAttentionNormVec4Sg32BF16:
       return {
           depth_attention_norm_vec4_sg32_bf16,

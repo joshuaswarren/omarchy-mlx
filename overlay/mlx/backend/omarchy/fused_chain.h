@@ -517,6 +517,12 @@ bool dispatch_depth_attention_prolog_inkling_cast(
     float scale,
     array& out,
     const Stream& stream);
+bool dispatch_norm_apply_divmul(
+    const array& x,
+    const array& denom,
+    const array& weight,
+    array& out,
+    const Stream& stream);
 const SdpaOutgatePlan* find_sdpa_outgate(const array& out);
 void commit_sdpa_outgate(const array& out);
 bool sdpa_transpose_enabled(const CapabilityReport& caps);

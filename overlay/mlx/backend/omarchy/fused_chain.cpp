@@ -835,6 +835,36 @@ struct DepthPrologNormFold {
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
 
+// A planned Divide -> Multiply pair fold: a bf16 Divide with a per-row
+// denom whose single consumer is a bf16 Multiply by a 1-D weight (the
+// manual RMSNorm tail on Qwen4-35B decode). Pending until the multiply
+// node's eval fires one NormApplyDivMulBF16 dispatch over the divide's
+// raw x, the denom and the weight, then done; failed un-plans and the
+// divide is replayed so both nodes take their ordinary paths.
+struct NormApplyFold {
+  // The tape's bf16 output node is the trailing bf16 Cast of the eager
+  // f32 chain Divide -> Multiply -> Cast; the fold fires at the cast's
+  // eval and the divide/multiply nodes are claimed and replayed on
+  // failure.
+  array cast;
+  array mul;
+  array divide;
+  array x;
+  array denom;
+  array weight;
+  std::shared_ptr<Primitive> divide_prim;
+  std::shared_ptr<Primitive> mul_prim;
+  std::vector<array> divide_inputs;
+  std::vector<array> mul_inputs;
+  // The promotion/broadcast materialization nodes claimed ahead of the
+  // divide (the bf16 ->f32 astype on x and the two broadcasts the eager
+  // pair consumes virtually), replayed in producer order on failure.
+  std::vector<array> replay_nodes;
+  std::vector<std::shared_ptr<Primitive>> replay_prims;
+  std::vector<std::vector<array>> replay_ins;
+  enum class State : uint8_t { pending, done, failed } state{State::pending};
+};
+
 // A planned quantized-embedding prologue fold: a dequantize-direction
 // fast::Quantize whose three inputs each trace through single-use view
 // ops to a Gather taking one full row of a table by the same index
@@ -1303,6 +1333,8 @@ enum EagerRoleBit : std::uint64_t {
     kRoleRopeNormRoles,
     kRoleAddNormRoles,
     kRoleNormNormRoles,
+    kRoleNormApplySkipRoles,
+    kRoleNormApplyRoles,
     kRoleSliceUpdateRoles,
     kRoleReshapeRedirectRoles,
     kRoleDenseGemvRoles,
@@ -1358,6 +1390,9 @@ struct EagerFusionState {
   TapeIndex<size_t> depth_prolog_norm_skip_roles;
   TapeIndex<size_t> depth_prolog_norm_roles;
   std::vector<DepthPrologNormFold> depth_prolog_norm_folds;
+  TapeIndex<size_t> norm_apply_skip_roles;
+  TapeIndex<size_t> norm_apply_roles;
+  std::vector<NormApplyFold> norm_apply_folds;
   TapeIndex<size_t> prologue_skip_roles;
   TapeIndex<size_t> prologue_fold_roles;
   TapeIndex<size_t> prologue_norm_skip_roles;
@@ -1435,6 +1470,8 @@ struct EagerFusionState {
     rope_norm_roles.prepare(tape_size);
     depth_prolog_norm_skip_roles.prepare(tape_size);
     depth_prolog_norm_roles.prepare(tape_size);
+    norm_apply_skip_roles.prepare(tape_size);
+    norm_apply_roles.prepare(tape_size);
     prologue_skip_roles.prepare(tape_size);
     prologue_fold_roles.prepare(tape_size);
     prologue_norm_skip_roles.prepare(tape_size);
@@ -1501,6 +1538,7 @@ struct EagerFusionState {
     sdpa_online_rope_su_roles.clear();
     sdpa_online_rope_roles.clear();
     depth_prolog_norm_folds.clear();
+    norm_apply_folds.clear();
   }
 };
 
@@ -2488,6 +2526,11 @@ struct DepthPrologNormTmpl {
   uint32_t depth_idx{0};
 };
 
+struct NormApplyTmpl {
+  uint32_t mul_idx{0};
+  uint32_t divide_idx{0};
+};
+
 struct NormNormPairTmpl {
   uint32_t first_idx{0};
   uint32_t second_idx{0};
@@ -2686,6 +2729,7 @@ struct FoldPlanTemplate {
   std::vector<SdpaOutgateTmpl> sdpa_outgate_folds;
   std::vector<InklingMgBatchTmpl> inkling_mg_batch_folds;
   std::vector<DepthPrologNormTmpl> depth_prolog_norm_folds;
+  std::vector<NormApplyTmpl> norm_apply_folds;
   std::vector<SdpaOnlineRopeTmpl> sdpa_online_rope_plans;
   std::vector<RopePairTmpl> rope_pairs;
   std::vector<AddNormPairTmpl> add_norm_pairs;
@@ -3136,6 +3180,16 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
     }
     tmpl.depth_prolog_norm_folds.push_back(
         DepthPrologNormTmpl{*n_idx, *d_idx});
+  }
+
+  tmpl.norm_apply_folds.reserve(state.norm_apply_folds.size());
+  for (const auto& f : state.norm_apply_folds) {
+    auto m_idx = find_tape_pos(f.mul.id(), id_map);
+    auto dv_idx = find_tape_pos(f.divide.id(), id_map);
+    if (!m_idx || !dv_idx) {
+      return std::nullopt;
+    }
+    tmpl.norm_apply_folds.push_back(NormApplyTmpl{*m_idx, *dv_idx});
   }
 
   // 7c. RMSNorm + RMSNorm pairs.
@@ -4209,6 +4263,78 @@ bool instantiate_fold_plan(
     }
   }
 
+  // NormApply replays. Divide -> Multiply pairs: re-derive the captured
+  // pieces from the tape nodes (inputs are alive at instantiate time).
+  state.norm_apply_folds.reserve(tmpl.norm_apply_folds.size());
+  for (size_t fi = 0; fi < tmpl.norm_apply_folds.size(); ++fi) {
+    const auto& ft = tmpl.norm_apply_folds[fi];
+    const array& mul = tape[ft.mul_idx];
+    const array& m_out = tape[ft.mul_idx];
+    const array& divide = tape[ft.divide_idx];
+    const array& weight =
+        m_out.inputs()[0].id() == divide.id() ? m_out.inputs()[1]
+                                              : m_out.inputs()[0];
+    state.norm_apply_skip_roles.put_if_absent(divide.id(), fi);
+    state.mark(divide.id(), kRoleNormApplySkipRoles);
+    state.norm_apply_skip_roles.put_if_absent(m_out.id(), fi);
+    state.mark(m_out.id(), kRoleNormApplySkipRoles);
+    state.norm_apply_roles.put_if_absent(mul.id(), fi);
+    state.mark(mul.id(), kRoleNormApplyRoles);
+    const array* xv = &divide.inputs()[0];
+    std::vector<array> na_replay_nodes;
+    std::vector<std::shared_ptr<Primitive>> na_replay_prims;
+    std::vector<std::vector<array>> na_replay_ins;
+    const array* denom_p = &divide.inputs()[1];
+    const array& w_in2 = m_out.inputs()[0].id() == divide.id()
+        ? m_out.inputs()[1] : m_out.inputs()[0];
+    const array* weight_p = &w_in2;
+    NormApplyFold fold = NormApplyFold{
+        mul,
+        m_out,
+        divide,
+        *xv,
+        *denom_p,
+        *weight_p,
+        divide.primitive_ptr(),
+        m_out.inputs()[0].has_primitive() ? m_out.inputs()[0].primitive_ptr()
+                                          : nullptr,
+        std::vector<array>(divide.inputs().begin(), divide.inputs().end()),
+        {divide, w_in2},
+        {}, {}, {}, NormApplyFold::State::pending};
+    if (xv->dtype() == float32 && xv->inputs().size() == 1 &&
+        is_op(xv, typeid(AsType)) && xv->inputs()[0].dtype() == bfloat16 &&
+        xv->inputs()[0].shape() == xv->shape()) {
+      na_replay_nodes.push_back(*xv);
+      na_replay_prims.push_back(xv->primitive_ptr());
+      na_replay_ins.push_back({xv->inputs()[0]});
+      state.norm_apply_skip_roles.put_if_absent(xv->id(), fi);
+      state.mark(xv->id(), kRoleNormApplySkipRoles);
+      fold.x = xv->inputs()[0];
+    }
+    const array* bcast_d = &divide.inputs()[1];
+    const array* bcast_w = &w_in2;
+    if (bcast_d->inputs().size() == 1) {
+      fold.denom = bcast_d->inputs()[0];
+      na_replay_nodes.push_back(*bcast_d);
+      na_replay_prims.push_back(bcast_d->primitive_ptr());
+      na_replay_ins.push_back({*bcast_d->inputs().begin()});
+      state.norm_apply_skip_roles.put_if_absent(bcast_d->id(), fi);
+      state.mark(bcast_d->id(), kRoleNormApplySkipRoles);
+    }
+    if (bcast_w->inputs().size() == 1) {
+      fold.weight = bcast_w->inputs()[0];
+      na_replay_nodes.push_back(*bcast_w);
+      na_replay_prims.push_back(bcast_w->primitive_ptr());
+      na_replay_ins.push_back({*bcast_w->inputs().begin()});
+      state.norm_apply_skip_roles.put_if_absent(bcast_w->id(), fi);
+      state.mark(bcast_w->id(), kRoleNormApplySkipRoles);
+    }
+    fold.replay_nodes = std::move(na_replay_nodes);
+    fold.replay_prims = std::move(na_replay_prims);
+    fold.replay_ins = std::move(na_replay_ins);
+    state.norm_apply_folds.push_back(std::move(fold));
+  }
+
   // 7c replay. RMSNorm + RMSNorm pairs.
   state.norm_norm_pairs.reserve(tmpl.norm_norm_pairs.size());
   for (size_t pi = 0; pi < tmpl.norm_norm_pairs.size(); ++pi) {
@@ -4982,7 +5108,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           is_op(&node, typeid(Tanh)) ||
           is_op(&node, typeid(fast::InklingSwigluInterleaved)) ||
           is_op(&node, typeid(fast::InklingMessageGatePreDown)) ||
-          is_op(&node, typeid(fast::InklingRmsNormCast))) {
+          is_op(&node, typeid(fast::InklingRmsNormCast)) ||
+          is_op(&node, typeid(Divide))) {
         anchor = true;
         break;
       }
@@ -11193,6 +11320,129 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
     }
   }
+  // Divide -> Multiply pair fold (the manual RMSNorm tail on Qwen4-35B
+  // decode: tail = Multiply(div_out, weight) with a bf16 Divide of a
+  // per-row denom whose single consumer is that multiply). One
+  // NormApplyDivMulBF16 dispatch over the divide's raw x, the denom and
+  // the weight replaces both nodes with the eager pair's exact per-op
+  // bf16 rounding. MLX_OMARCHY_NORM_APPLY=0 disables.
+  {
+    const char* na_env = omarchy::env_str("MLX_OMARCHY_NORM_APPLY");
+    const bool na_enabled =
+        (na_env == nullptr || na_env[0] == '\0' ||
+         std::strcmp(na_env, "0") != 0);
+    if (na_enabled) {
+      for (const auto& tail : tape) {
+        if (!is_op(&tail, typeid(AsType)) || tail.dtype() != bfloat16 ||
+            tail.inputs().size() != 1 || claimed.count(tail.id())) {
+          continue;
+        }
+        const array& m_out = tail.inputs()[0];
+        if (m_out.dtype() != float32 || m_out.inputs().size() != 2 ||
+            claimed.count(m_out.id())) {
+          continue;
+        }
+        const array* left = lookup(m_out.inputs()[0]);
+        const array* right = lookup(m_out.inputs()[1]);
+        const array* divide = is_op(left, typeid(Divide)) ? left
+            : (is_op(right, typeid(Divide)) ? right : nullptr);
+        // The promotion inserts a bf16 ->f32 astype ahead of the divide;
+        // widening is exact, so the fold reads the bf16 x through the hop
+        // and claims the astype too.
+        const array* xv = &divide->inputs()[0];
+        const array* xcast = nullptr;
+        if (xv->dtype() == float32 && xv->inputs().size() == 1 &&
+            is_op(xv, typeid(AsType)) && xv->inputs()[0].dtype() == bfloat16 &&
+            uses[xv->id()] == 1 && !claimed.count(xv->id()) &&
+            xv->inputs()[0].shape() == xv->shape()) {
+          xcast = xv;
+          xv = &xv->inputs()[0];
+        }
+        if (xv->dtype() != bfloat16 || xv->shape() != divide->shape() ||
+            claimed.count(xv->id())) {
+          continue;
+        }
+        const bool div_left = m_out.inputs()[0].id() == divide->id();
+        const array& w_in = div_left ? m_out.inputs()[1] : m_out.inputs()[0];
+        // The eager pair consumes its operands through materialized
+        // Broadcast nodes it folds into its own kernels: reach through
+        // them to the sources (the per-row f32 denom and the 1-D f32
+        // weight) and claim the broadcasts.
+        const array* bcast_d = &divide->inputs()[1];
+        const array* denom_p = nullptr;
+        if (bcast_d->dtype() == float32 &&
+            bcast_d->shape() == divide->shape() &&
+            bcast_d->inputs().size() == 1 &&
+            is_op(bcast_d, typeid(Broadcast)) &&
+            uses[bcast_d->id()] == 1 && !claimed.count(bcast_d->id())) {
+          denom_p = &bcast_d->inputs()[0];
+        }
+        const array* bcast_w = &w_in;
+        const array* weight_p = nullptr;
+        if (bcast_w->dtype() == float32 &&
+            bcast_w->shape() == divide->shape() &&
+            bcast_w->inputs().size() == 1 &&
+            is_op(bcast_w, typeid(Broadcast)) &&
+            uses[bcast_w->id()] == 1 && !claimed.count(bcast_w->id())) {
+          weight_p = &bcast_w->inputs()[0];
+        }
+        const auto* mul_use = consumer_of.find(divide->id());
+        const auto* consumer = consumer_of.find(m_out.id());
+        if (mul_use == nullptr || (*mul_use)->id() != m_out.id()) {
+          continue;
+        }
+        if (consumer == nullptr || (*consumer)->id() != tail.id()) {
+          continue;
+        }
+        const size_t index = state->norm_apply_folds.size();
+        state->norm_apply_skip_roles.put_if_absent(divide->id(), index);
+        state->mark(divide->id(), kRoleNormApplySkipRoles);
+        state->norm_apply_skip_roles.put_if_absent(m_out.id(), index);
+        state->mark(m_out.id(), kRoleNormApplySkipRoles);
+        state->norm_apply_roles.put_if_absent(tail.id(), index);
+        state->mark(tail.id(), kRoleNormApplyRoles);
+        claimed.put_if_absent(divide->id(), 1);
+        claimed.put_if_absent(m_out.id(), 1);
+        NormApplyFold fold{
+            tail,
+            m_out,
+            *divide,
+            *xv,
+            *denom_p,
+            *weight_p,
+            divide->primitive_ptr(),
+            lookup(m_out.inputs()[0]) != nullptr &&
+                    m_out.inputs()[0].has_primitive()
+                ? m_out.inputs()[0].primitive_ptr()
+                : nullptr,
+            std::vector<array>(divide->inputs().begin(),
+                               divide->inputs().end()),
+            std::vector<array>{m_out.inputs()[0], *weight_p},
+            {}, {}, {}, NormApplyFold::State::pending};
+        if (xcast != nullptr) {
+          fold.replay_nodes.push_back(*xcast);
+          fold.replay_prims.push_back(xcast->primitive_ptr());
+          fold.replay_ins.push_back({*xv});
+          state->norm_apply_skip_roles.put_if_absent(xcast->id(), index);
+          state->mark(xcast->id(), kRoleNormApplySkipRoles);
+          claimed.put_if_absent(xcast->id(), 1);
+        }
+        fold.replay_nodes.push_back(*bcast_d);
+        fold.replay_prims.push_back(bcast_d->primitive_ptr());
+        fold.replay_ins.push_back({*denom_p});
+        fold.replay_nodes.push_back(*bcast_w);
+        fold.replay_prims.push_back(bcast_w->primitive_ptr());
+        fold.replay_ins.push_back({*weight_p});
+        state->norm_apply_skip_roles.put_if_absent(bcast_d->id(), index);
+        state->mark(bcast_d->id(), kRoleNormApplySkipRoles);
+        claimed.put_if_absent(bcast_d->id(), 1);
+        state->norm_apply_skip_roles.put_if_absent(bcast_w->id(), index);
+        state->mark(bcast_w->id(), kRoleNormApplySkipRoles);
+        claimed.put_if_absent(bcast_w->id(), 1);
+        state->norm_apply_folds.push_back(std::move(fold));
+      }
+    }
+  }
   if (use_cache) {
     if (auto tmpl = extract_fold_plan_template(*state, tape, key_id_map)) {
       fold_plan_cache_insert(plan_key, std::move(*tmpl));
@@ -13437,6 +13687,11 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     return eager_state->depth_prolog_norm_folds[*skip].state !=
         DepthPrologNormFold::State::failed;
   }
+  if (auto skip = probe(eager_state->norm_apply_skip_roles, kRoleNormApplySkipRoles, node.id(), &probe_seen);
+      skip != nullptr) {
+    return eager_state->norm_apply_folds[*skip].state !=
+        NormApplyFold::State::failed;
+  }
   if (auto skip = probe(eager_state->gdn_ba_skip_roles, kRoleGdnBaSkipRoles, node.id(), &probe_seen);
       skip != nullptr) {
     return eager_state->gdn_ba_folds[*skip].state !=
@@ -14070,6 +14325,41 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       out.set_data(allocator().malloc(out.nbytes()));
       std::vector<array> step_out{out};
       fold.replay_prims[i]->eval_gpu(fold.replay_ins[i], step_out);
+    }
+    return false;
+  }
+  if (auto na_role = probe(eager_state->norm_apply_roles, kRoleNormApplyRoles, node.id(), &probe_seen);
+      na_role != nullptr) {
+    auto& fold = eager_state->norm_apply_folds[*na_role];
+    if (fold.state == NormApplyFold::State::done) {
+      return true;
+    }
+    if (fold.state == NormApplyFold::State::failed) {
+      return false;
+    }
+    bool fired = dispatch_norm_apply_divmul(
+        fold.x, fold.denom, fold.weight, fold.cast, stream);
+    if (fired) {
+      fold.state = NormApplyFold::State::done;
+      return true;
+    }
+    // Un-plan: replay the divide and the multiply in producer order so
+    // the ordinary cast reads settled inputs, then let all nodes take
+    // their own paths.
+    fold.state = NormApplyFold::State::failed;
+    for (size_t i = 0; i < fold.replay_nodes.size(); ++i) {
+      array& out = fold.replay_nodes[i];
+      out.set_data(allocator().malloc(out.nbytes()));
+      std::vector<array> step_out{out};
+      fold.replay_prims[i]->eval_gpu(fold.replay_ins[i], step_out);
+    }
+    fold.divide.set_data(allocator().malloc(fold.divide.nbytes()));
+    std::vector<array> div_out{fold.divide};
+    fold.divide_prim->eval_gpu(fold.divide_inputs, div_out);
+    if (fold.mul_prim != nullptr) {
+      fold.mul.set_data(allocator().malloc(fold.mul.nbytes()));
+      std::vector<array> mul_out{fold.mul};
+      fold.mul_prim->eval_gpu(fold.mul_inputs, mul_out);
     }
     return false;
   }
