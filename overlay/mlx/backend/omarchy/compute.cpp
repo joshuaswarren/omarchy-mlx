@@ -545,7 +545,9 @@
 #include "gated_delta_decode_conv_norm_split4_bf16_sg32_fast.h"
 #include "gdn_norm_apply_bf16_sg32.h"
 #include "hc_mix_down_gate.h"
+#include "hc_mix_down_gate_q4.h"
 #include "hc_mix_up_combine.h"
+#include "hc_mix_up_combine_q4.h"
 #include "gated_delta_decode_conv_norm_ba_bf16_sg32.h"
 #include "gated_delta_decode_perrow_bf16.h"
 #include "gated_delta_decode_perrow_pf_bf16.h"
@@ -1772,6 +1774,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
 
     case ComputeKernel::HcMixDownGateBF16:
     case ComputeKernel::HcMixUpCombineBF16:
+    case ComputeKernel::HcMixDownGateQ4BF16:
+    case ComputeKernel::HcMixUpCombineQ4BF16:
       return 256u;
 
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M:
@@ -4691,6 +4695,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {hc_mix_down_gate, hc_mix_down_gate_size};
     case ComputeKernel::HcMixUpCombineBF16:
       return {hc_mix_up_combine, hc_mix_up_combine_size};
+    case ComputeKernel::HcMixDownGateQ4BF16:
+      return {hc_mix_down_gate_q4, hc_mix_down_gate_q4_size};
+    case ComputeKernel::HcMixUpCombineQ4BF16:
+      return {hc_mix_up_combine_q4, hc_mix_up_combine_q4_size};
     case ComputeKernel::GatedDeltaDecodeBF16Sg32:
       return {
           gated_delta_decode_bf16_sg32,
