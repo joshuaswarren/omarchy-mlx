@@ -103,6 +103,7 @@ SERIES_PATCHES=(
   mlx-lm-inkling2-relattn.patch
   mlx-lm-inkling2-qkvrg-tau.patch
   mlx-lm-inkling2-conv-4dim.patch
+  mlx-lm-inkling2-loopahead.patch
 )
 series_already_applied() {
   local name="$1"
@@ -595,6 +596,12 @@ apply mlx-lm-inkling2-qkvrg-tau.patch
 # prefill with "concatenate: arrays 3 vs 4 dims". Generalize to arbitrary
 # leading dims (axis -2, leading-dims conv_state, flatten around conv1d).
 apply mlx-lm-inkling2-conv-4dim.patch
+# LoopAhead decoding for the looped inkling2 (loopahead.py): a token starts
+# its next loop passes from an early-exit draft and is rolled back when the
+# full model disagrees. model.py exposes the stage pieces of the loop
+# (_run_layers, _loop_bank, _final_states, _logits) that the full forward and
+# LoopAhead share. Optional at runtime; plain generate paths are unchanged.
+apply mlx-lm-inkling2-loopahead.patch
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
 # requested adapter per request without reloading base weights, and restore the
