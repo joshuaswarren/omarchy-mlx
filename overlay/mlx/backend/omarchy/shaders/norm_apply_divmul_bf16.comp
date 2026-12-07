@@ -1,0 +1,92 @@
+#version 460
+// NormApplyDivMul: the eager Divide(x, per-row denom) -> Multiply(., weight)
+// pair on bf16 rows (the manual RMSNorm tail on Qwen4-35B decode: ~180
+// Divide dispatches/token on ElementwiseLiteBF16 + BinaryVecBF16). One
+// dispatch computes round_bf16(round_bf16(x / denom) * weight) with the
+// SAME per-op bf16 rounding as the two eager kernels, so the pair is
+// bit-exact when both nodes share the single fused output.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer XBuf {
+  uvec2 words[];
+} x_data;
+layout(set = 0, binding = 1, std430) readonly buffer DBuf {
+  float values[];
+} d_data;
+layout(set = 0, binding = 2, std430) readonly buffer WBuf {
+  uvec2 words[];
+} w_data;
+layout(set = 0, binding = 3, std430) writeonly buffer OutBuf {
+  uvec2 words[];
+} out_data;
+layout(push_constant) uniform Params {
+  uint count;         // N rows
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;    // x float element offset (divisible by 4)
+  uint rhs_offset;    // denom float element offset
+  uint output_offset; // out float element offset (divisible by 4)
+  uint aux_size;      // weight float element offset (divisible by 4)
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;      // D (divisible by 4)
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+vec4 unpack_bf16_vec4(uvec2 w) {
+  return vec4(
+      uintBitsToFloat((w.x & 0xffffu) << 16u),
+      uintBitsToFloat(w.x & 0xffff0000u),
+      uintBitsToFloat((w.y & 0xffffu) << 16u),
+      uintBitsToFloat(w.y & 0xffff0000u));
+}
+
+uint bf16_bits(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return (bits >> 16u) | 0x0040u;
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return (bits + rb) >> 16u;
+}
+
+uvec2 pack_bf16_vec4(vec4 v) {
+  uint b0 = bf16_bits(v.x);
+  uint b1 = bf16_bits(v.y);
+  uint b2 = bf16_bits(v.z);
+  uint b3 = bf16_bits(v.w);
+  return uvec2(b0 | (b1 << 16u), b2 | (b3 << 16u));
+}
+
+vec4 round_bf16_vec(vec4 v) {
+  return unpack_bf16_vec4(pack_bf16_vec4(v));
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint t = gl_WorkGroupID.x;
+  uint D = params.matrix_n;
+  if (t >= params.count) {
+    return;
+  }
+  uint D4 = D >> 2u;
+  uint x4_base = (params.lhs_offset >> 2u) + t * D4;
+  uint w4_base = params.aux_size >> 2u;
+  uint o4_base = (params.output_offset >> 2u) + t * D4;
+  float denom = d_data.values[params.rhs_offset + t];
+  for (uint idx = tid; idx < D4; idx += 256u) {
+    vec4 x = unpack_bf16_vec4(x_data.words[x4_base + idx]);
+    vec4 w = unpack_bf16_vec4(w_data.words[w4_base + idx]);
+    vec4 val = round_bf16_vec(round_bf16_vec(x / denom) * w);
+    out_data.words[o4_base + idx] = pack_bf16_vec4(val);
+  }
+}
