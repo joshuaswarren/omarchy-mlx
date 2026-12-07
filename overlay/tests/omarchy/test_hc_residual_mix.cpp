@@ -356,15 +356,17 @@ TEST_CASE("hc_inject is byte-exact against the composed broadcast chain") {
       got.data_shared_ptr().get(), hyper.data_shared_ptr().get());
 
   // Batched hyper {2, HD} with per-row x/inject: still one dispatch.
-  const uint64_t before2 = compute_dispatches();
+  // Inputs are materialized first so the window counts only the
+  // inject kernel, not lazy concatenation/broadcast copies.
   auto hyper2 = concatenate(
       {expand_dims(hyper, 0, s), expand_dims(hyper, 0, s)}, 0, s);
-  auto got2 = fast::hc_inject(
-      hyper2,
-      broadcast_to(reshape(x, {1, D}, s), {2, D}, s),
-      broadcast_to(reshape(inject, {1, HC}, s), {2, HC}, s),
-      HC,
-      s);
+  auto x2 = broadcast_to(reshape(x, {1, D}, s), {2, D}, s);
+  auto inj2 = broadcast_to(reshape(inject, {1, HC}, s), {2, HC}, s);
+  eval(hyper2);
+  eval(x2);
+  eval(inj2);
+  const uint64_t before2 = compute_dispatches();
+  auto got2 = fast::hc_inject(hyper2, x2, inj2, HC, s);
   eval(got2);
   CHECK_EQ(compute_dispatches() - before2, 1u);
   CHECK(array_equal(
@@ -389,9 +391,13 @@ TEST_CASE("hc_inject is byte-exact against the composed broadcast chain") {
       {4, HD},
       s);
   eval(ref4);
+  eval(hyper4);
+  auto x4 = reshape(x, {1, D}, s);
+  auto inj4 = reshape(inject, {1, HC}, s);
+  eval(x4);
+  eval(inj4);
   const uint64_t before3 = compute_dispatches();
-  auto got3 = fast::hc_inject(
-      hyper4, reshape(x, {1, D}, s), reshape(inject, {1, HC}, s), HC, s);
+  auto got3 = fast::hc_inject(hyper4, x4, inj4, HC, s);
   eval(got3);
   CHECK_EQ(compute_dispatches() - before3, 1u);
   CHECK_MESSAGE(
@@ -411,4 +417,12 @@ TEST_CASE("hc_inject rejects invalid stream counts and scalar hyper") {
   auto scalar = bf16({}, 7, 0.5f, s);
   CHECK_THROWS_AS(
       fast::hc_inject(scalar, x, inject, HC, s), std::invalid_argument);
+
+  // Same element total as x but wrong layout ([2, D/2] not [1, D] or
+  // [rows, D]): must compose, never silently fuse. The composed chain
+  // then throws on the broadcast mismatch.
+  auto xbad = reshape(x, {2, D / 2}, s);
+  eval(xbad);
+  auto bad = fast::hc_inject(hyper, xbad, inject, HC, s);
+  CHECK_THROWS(eval(bad));
 }

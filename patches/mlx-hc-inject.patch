@@ -75,7 +75,7 @@
      const array& keys,
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -1014,6 +1014,62 @@
+@@ -1014,6 +1014,82 @@
    float eps_;
  };
  
@@ -111,8 +111,28 @@
 +    }
 +    const int64_t rows = in[0].size() / hd;
 +    const int64_t d = hd / hc;
-+    if ((in[1].size() != d && in[1].size() != rows * d) ||
-+        (in[2].size() != hc && in[2].size() != rows * hc)) {
++    // Broadcast contract: last dim is the row width, and the leading
++    // dims either collapse to one shared row or match hyper's leading
++    // dims exactly. Element-total checks alone would accept shapes
++    // like [2, d/2] that broadcast wrong.
++    const auto fits = [&](const array& a, int64_t w) {
++      if (a.ndim() < 1 || a.shape(-1) != w) {
++        return false;
++      }
++      if (a.size() == w) {
++        return true;
++      }
++      if (a.ndim() != in[0].ndim() || a.size() != rows * w) {
++        return false;
++      }
++      for (int i = 0; i + 1 < a.ndim(); ++i) {
++        if (a.shape(i) != in[0].shape(i)) {
++          return false;
++        }
++      }
++      return true;
++    };
++    if (!fits(in[1], d) || !fits(in[2], hc)) {
 +      return true;
 +    }
 +    return false;
