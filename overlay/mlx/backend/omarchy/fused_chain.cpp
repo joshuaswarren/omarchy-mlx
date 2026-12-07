@@ -2898,7 +2898,7 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
     pt.second_idx = *second_idx;
     pt.direct = pair.direct;
     if (pair.direct) {
-      if (!pair.windows[0] || !pair.windows[1]) {
+      if (!pair.windows[0]) {
         return std::nullopt;
       }
       pt.rope_side =
@@ -2910,6 +2910,14 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
       }
       pt.rope_idx = *r_idx;
       pt.sum_view_chain_indices = std::move(views_by_pair[pi]);
+
+      // Keys-only producer-direct (batched decode): sum_kind stays
+      // DirectKind::none and the values member evals on the ordinary
+      // path, so there is nothing more to record.
+      if (!pair.windows[1]) {
+        tmpl.slice_update_pairs.push_back(std::move(pt));
+        continue;
+      }
 
       const std::uintptr_t sum_su_id = pair.windows[1]->node.id();
       bool found_sum = false;
@@ -3869,11 +3877,14 @@ bool instantiate_fold_plan(
     state.slice_update_pairs.emplace_back(first, second);
     if (pt.direct) {
       auto& pair = state.slice_update_pairs.back();
+      // DirectKind::none encodes keys-only producer-direct (batched
+      // decode): only the rope side's window is rebuilt; the values
+      // member evals on the ordinary path.
+      const bool keys_only = pt.sum_kind == DirectKind::none;
       const array& keys_member = pt.rope_side == 0 ? first : second;
       const array& vals_member = pt.rope_side == 0 ? second : first;
       auto keys_geom = direct_window_geometry(keys_member);
-      auto vals_geom = direct_window_geometry(vals_member);
-      if (!keys_geom || !vals_geom) {
+      if (!keys_geom) {
         return false;
       }
       const array& k_upd = keys_member.inputs()[1];
@@ -3889,14 +3900,8 @@ bool instantiate_fold_plan(
       } else {
         matrix_stride = keys_geom->strides[0];
       }
-      const array& v_upd = vals_member.inputs()[1];
-      if (v_upd.ndim() != 4 || v_upd.shape(3) <= 0) {
-        return false;
-      }
-      const uint32_t head_dim = static_cast<uint32_t>(v_upd.shape(3));
       // Query donation BEFORE copying base handles into KvDirectWindow.
       const bool keys_in_place = kv_window_in_place(keys_member);
-      const bool vals_in_place = kv_window_in_place(vals_member);
       KvDirectWindow keys_win{
           keys_member,
           keys_member.inputs()[0],
@@ -3906,33 +3911,46 @@ bool instantiate_fold_plan(
           /*row_gap=*/0,
           /*head_dim=*/0,
           keys_in_place};
-      KvDirectWindow vals_win{
-          vals_member,
-          vals_member.inputs()[0],
-          vals_geom->offset,
-          {vals_geom->strides[0],
-           vals_geom->strides[1],
-           vals_geom->strides[2],
-           vals_geom->strides[3]},
-          vals_geom->ndim,
-          /*row_gap=*/vals_geom->strides[1],
-          /*head_dim=*/head_dim,
-          vals_in_place};
-      if (pt.sum_kind == DirectKind::dense_values) {
-        auto& windows = state.dense_gemv_groups[pt.sum_group_index].sum_windows;
-        if (windows.size() <
-            state.dense_gemv_groups[pt.sum_group_index].nodes.size()) {
-          windows.resize(
-              state.dense_gemv_groups[pt.sum_group_index].nodes.size());
+      if (!keys_only) {
+        auto vals_geom = direct_window_geometry(vals_member);
+        if (!vals_geom) {
+          return false;
         }
-        windows[pt.sum_member_index] = vals_win;
-      } else {
-        state.gemv_groups[pt.sum_group_index]
-            .members[pt.sum_member_index]
-            .sum_window = vals_win;
+        const array& v_upd = vals_member.inputs()[1];
+        if (v_upd.ndim() != 4 || v_upd.shape(3) <= 0) {
+          return false;
+        }
+        const uint32_t head_dim = static_cast<uint32_t>(v_upd.shape(3));
+        const bool vals_in_place = kv_window_in_place(vals_member);
+        KvDirectWindow vals_win{
+            vals_member,
+            vals_member.inputs()[0],
+            vals_geom->offset,
+            {vals_geom->strides[0],
+             vals_geom->strides[1],
+             vals_geom->strides[2],
+             vals_geom->strides[3]},
+            vals_geom->ndim,
+            /*row_gap=*/vals_geom->strides[1],
+            /*head_dim=*/head_dim,
+            vals_in_place};
+        if (pt.sum_kind == DirectKind::dense_values) {
+          auto& windows =
+              state.dense_gemv_groups[pt.sum_group_index].sum_windows;
+          if (windows.size() <
+              state.dense_gemv_groups[pt.sum_group_index].nodes.size()) {
+            windows.resize(
+                state.dense_gemv_groups[pt.sum_group_index].nodes.size());
+          }
+          windows[pt.sum_member_index] = vals_win;
+        } else {
+          state.gemv_groups[pt.sum_group_index]
+              .members[pt.sum_member_index]
+              .sum_window = vals_win;
+        }
+        pair.windows[1] = std::move(vals_win);
       }
       pair.windows[0] = std::move(keys_win);
-      pair.windows[1] = std::move(vals_win);
       state.rope_redirect_roles.put_if_absent(tape[pt.rope_idx].id(), pi);
       for (uint32_t vi : pt.sum_view_chain_indices) {
         state.reshape_redirect_roles.put_if_absent(tape[vi].id(), pi);
@@ -4118,7 +4136,9 @@ bool instantiate_fold_plan(
     }
     if (!pt.q_fold_only) {
       const auto& pair = state.slice_update_pairs[pt.pair_index];
-      if (!pair.direct || !pair.windows[0] || !pair.windows[1]) {
+      // windows[1] empty is the keys-only batched-decode mode.
+      if (!pair.direct || !pair.windows[0] ||
+          (!pair.windows[1] && sdpa.shape(0) <= 1)) {
         return false;
       }
     }
@@ -7014,10 +7034,10 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   // both producers store their rows straight into the updated cache
   // copies and the merged pair dispatch is deleted. Any structural
   // mismatch keeps the ordinary plan; runtime aborts unwind to it as
-  // well. The values side is a GEMV group, so there is nothing to plan
-  // without one.
-  if (kv_direct_enabled() &&
-      (!state->gemv_groups.empty() || !state->dense_gemv_groups.empty())) {
+  // well. The values side is a GEMV group, so full-direct has nothing
+  // to plan without one — but batched decode can still go keys-direct
+  // only, so the scan runs unconditionally.
+  if (kv_direct_enabled()) {
     for (size_t index = 0; index < state->slice_update_pairs.size();
          ++index) {
       auto& pair = state->slice_update_pairs[index];
@@ -7044,6 +7064,32 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       if (!classifiable || plans[0].kind == DirectKind::none ||
           plans[1].kind == DirectKind::none ||
           plans[0].kind == plans[1].kind) {
+        // Keys-only producer-direct for batched decode (B>1): the
+        // values-side window needs a GEMV group, and the flat-x
+        // contract means none forms once x carries a batch axis. The
+        // keys RoPE window is already batch-general (the (batch, kv-head)
+        // axes fold into one regular matrix axis), so plan just that
+        // side: the fused online-RoPE SDPA writes each row's K through
+        // it while the values member evaluates on the ordinary path.
+        for (int side = 0; side < 2 && !pair.direct; ++side) {
+          const array& member = pair.nodes[side];
+          const array* update = lookup(member.inputs()[1]);
+          const size_t* use_p = update ? uses.find(update->id()) : nullptr;
+          if (update == nullptr || use_p == nullptr || *use_p != 1 ||
+              update->ndim() != 4 || update->shape(0) <= 1) {
+            continue;
+          }
+          DirectPlan keys_plan =
+              plans[side].kind == DirectKind::keys_rope
+              ? std::move(plans[side])
+              : plan_keys_window(member, update);
+          if (keys_plan.kind != DirectKind::keys_rope) {
+            continue;
+          }
+          pair.windows[0] = std::move(keys_plan.window);
+          state->rope_redirect_roles.put_if_absent(update->id(), index);
+          pair.direct = true;
+        }
         static int kv_trace = 0;
         if (omarchy::env_str("MLX_OMARCHY_KV_TRACE") != nullptr && kv_trace < 6) {
           ++kv_trace;
@@ -8281,7 +8327,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   if (fused_chain_enabled()) {
     for (const array& sdpa : tape) {
       if (!is_op(&sdpa, typeid(fast::ScaledDotProductAttention)) ||
-          sdpa.dtype() != bfloat16 || sdpa.ndim() != 4 || sdpa.shape(0) != 1 ||
+          sdpa.dtype() != bfloat16 || sdpa.ndim() != 4 ||
+          sdpa.shape(0) < 1 || sdpa.shape(0) > 8 ||
           sdpa.shape(2) != 1 ||
           (sdpa.shape(3) != 128 && sdpa.shape(3) != 256) ||
           sdpa.inputs().size() != 3 ||
@@ -8296,8 +8343,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       if (q_rope == nullptr || k_in == nullptr ||
           q_rope->dtype() != bfloat16 || k_in->dtype() != bfloat16 ||
           v_in.dtype() != bfloat16 || k_in->ndim() != 4 || v_in.ndim() != 4 ||
-          k_in->shape(0) != 1 || k_in->shape(3) != head_dim ||
-          v_in.shape(0) != 1 || v_in.shape(3) != head_dim ||
+          k_in->shape(0) != sdpa.shape(0) || k_in->shape(3) != head_dim ||
+          v_in.shape(0) != sdpa.shape(0) || v_in.shape(3) != head_dim ||
           k_in->shape(2) <= 0 || k_in->shape(1) <= 0 ||
           sdpa.shape(1) % k_in->shape(1) != 0) {
         continue;
@@ -8433,8 +8480,11 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       const size_t pair_idx = *su_it;
       const auto& pair = state->slice_update_pairs[pair_idx];
+      // windows[1] empty is the keys-only batched-decode mode: the
+      // values member evaluates on the ordinary path instead of a
+      // producer-direct store.
       if (!pair.direct || !pair.windows[0].has_value() ||
-          !pair.windows[1].has_value() ||
+          (!pair.windows[1].has_value() && sdpa.shape(0) <= 1) ||
           pair.windows[0]->node.id() != k_su->id() ||
           state->sdpa_online_rope_su_roles.count(k_su->id())) {
         continue;
@@ -11593,8 +11643,11 @@ KvDirectWindow* find_rope_kv_redirect(const array& out) {
     return nullptr;
   }
   auto& pair = eager_state->slice_update_pairs[*it];
+  // A keys-only pair (windows[1] empty) has no values producer to wait
+  // on: the abort path re-arms it to pending so a replayed k_rope writes
+  // straight into the bound keys window.
   if (!pair.direct || pair.state != SliceUpdatePair::State::pending ||
-      !pair.values_committed) {
+      (pair.windows[1].has_value() && !pair.values_committed)) {
     return nullptr;
   }
   return &pair.windows[0].value();
@@ -11630,7 +11683,8 @@ void commit_values_kv_write(const array& sum_node) {
     return;
   }
   for (auto& pair : eager_state->slice_update_pairs) {
-    if (pair.direct && pair.windows[1]->node.id() == sum_node.id()) {
+    if (pair.direct && pair.windows[1].has_value() &&
+        pair.windows[1]->node.id() == sum_node.id()) {
       pair.values_committed = true;
       return;
     }
@@ -13643,6 +13697,16 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
   if (auto sr_su = eager_state->sdpa_online_rope_su_roles.find(node.id());
       sr_su != eager_state->sdpa_online_rope_su_roles.end()) {
     auto& plan = eager_state->sdpa_online_rope_plans[sr_su->second];
+    auto& su_pair = eager_state->slice_update_pairs[plan.pair_index];
+    const bool su_keys_only =
+        su_pair.direct && !su_pair.windows[1].has_value();
+    const bool su_is_keys = su_pair.windows[0].has_value() &&
+        node.id() == su_pair.windows[0]->node.id();
+    if (su_keys_only && !su_is_keys) {
+      // Values member of a keys-only pair: no window to bind; the node
+      // takes the ordinary SliceUpdate path.
+      return false;
+    }
     if (plan.state == SdpaOnlineRopePlan::State::k_bound ||
         plan.state == SdpaOnlineRopePlan::State::done) {
       return true;
@@ -13652,10 +13716,13 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       // Only check KV-window readiness here; q_raw/k_raw may live on sibling
       // tape branches not yet evaluated when v_su or k_su is visited. Their
       // buffers and head strides are validated at SDPA time in
-      // find_sdpa_online_rope().
-      if (pair.direct && pair.values_committed && pair.windows[0].has_value() &&
-          pair.windows[1].has_value() &&
-          pair.windows[1]->node.data_shared_ptr() != nullptr &&
+      // find_sdpa_online_rope(). A keys-only pair has no values window or
+      // producer commit to wait for.
+      if (pair.direct && (pair.values_committed || su_keys_only) &&
+          pair.windows[0].has_value() &&
+          (su_keys_only ||
+           (pair.windows[1].has_value() &&
+            pair.windows[1]->node.data_shared_ptr() != nullptr)) &&
           pair.windows[0]->base.data_shared_ptr() != nullptr) {
         auto& win = *pair.windows[0];
         bind_kv_window_storage(win, stream);
@@ -13850,6 +13917,14 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
   if (auto update = eager_state->slice_update_roles.find(node.id());
       update != nullptr) {
     auto& pair = eager_state->slice_update_pairs[*update];
+    if (pair.direct && pair.windows[0].has_value() &&
+        !pair.windows[1].has_value() &&
+        node.id() != pair.windows[0]->node.id()) {
+      // Keys-only pair (batched decode): the values member owns no
+      // producer-direct window and its update may not have a producer
+      // at all, so it evaluates on the ordinary SliceUpdate path.
+      return false;
+    }
     if (pair.direct) {
       if (pair.state == SliceUpdatePair::State::done) {
         // Producer-direct: both rows already landed in the live caches
