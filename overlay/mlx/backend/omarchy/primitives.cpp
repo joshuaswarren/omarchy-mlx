@@ -13520,7 +13520,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           ink_fold->d == static_cast<int64_t>(params.matrix_k) &&
           ink_fold->x_f32.data_shared_ptr() != nullptr &&
           ink_fold->x_f32.flags().row_contiguous &&
-          (ink_fold->x_f32.offset() & 3u) == 0u &&
+          // The word path reads x in 8-element quads (32 bytes of f32).
+          (ink_fold->x_f32.offset() & 31u) == 0u &&
+          ink_fold->x_f32.size() == static_cast<size_t>(ink_fold->d) &&
+          ink_fold->weight.size() == static_cast<size_t>(ink_fold->d) &&
           ink_fold->x_f32.offset() <=
               (std::numeric_limits<uint32_t>::max() >> 1u) &&
           ink_fold->weight.data_shared_ptr() != nullptr &&

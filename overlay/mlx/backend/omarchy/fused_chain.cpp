@@ -4462,7 +4462,7 @@ bool instantiate_fold_plan(
     const array& weight = norm.inputs()[1];
     const int64_t d = norm.shape(-1);
     if (x_f32.dtype() != float32 || weight.dtype() != bfloat16 ||
-        d <= 0 || d > 3072 || (d & 3) != 0 ||
+        d <= 0 || d > 3072 || (d & 7) != 0 ||
         norm.size() != static_cast<size_t>(d) ||
         x_f32.size() != static_cast<size_t>(d) ||
         !x_f32.flags().row_contiguous || (x_f32.offset() & 3) != 0 ||
@@ -6191,7 +6191,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       const array& weight = node.inputs()[1];
       const int64_t d = node.shape(-1);
       if (x_f32.dtype() != float32 || weight.dtype() != bfloat16 ||
-          node.ndim() < 1 || d <= 0 || d > 3072 || (d & 3) != 0 ||
+          node.ndim() < 1 || d <= 0 || d > 3072 || (d & 7) != 0 ||
           node.size() != static_cast<size_t>(d) ||
           x_f32.size() != static_cast<size_t>(d) ||
           !x_f32.flags().row_contiguous || (x_f32.offset() & 3) != 0 ||

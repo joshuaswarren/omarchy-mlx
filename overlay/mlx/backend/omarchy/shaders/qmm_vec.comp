@@ -224,6 +224,9 @@ uint16_t bf16_store(float value) {
 // OUTGATE_XWORDS/XQUAD exactly.
 #define OUTGATE_XWORDS(x_base) ink_norm_quad((x_base) >> 3u)
 #define OUTGATE_XQUAD(q_idx) ink_norm_quad(q_idx)
+#elif defined(QMM_VEC_OUTGATE)
+#define OUTGATE_XWORDS(x_base) outgate_quad((x_base) / 8u)
+#define OUTGATE_XQUAD(q_idx) outgate_quad(q_idx)
 #else
 #define OUTGATE_XWORDS(x_base) input_x.values[(x_base) / 8u]
 #define OUTGATE_XQUAD(q_idx) input_x.values[q_idx]
@@ -250,7 +253,7 @@ uint16_t bf16_store(float value) {
 // inversesqrt(total/D + eps), and per-element bf16 round-to-nearest-even
 // of (x * inv_rms) * w. Every workgroup of the dispatch recomputes the
 // same reduction from the same inputs, so all columns see identical bits.
-// Host contract: 1 <= D <= 3072, D % 4 == 0, lhs_offset % 4 == 0,
+// Host contract: 1 <= D <= 3072, D % 8 == 0, lhs_offset % 8 == 0,
 // subgroup_size == 32 with ARITHMETIC (the base word kernels' gate).
 #endif
 #ifdef QMM_W2
@@ -851,10 +854,13 @@ vec4 ink_unpack_bf16_vec4(uvec2 w) {
 }
 
 uvec4 ink_norm_quad(uint quad) {
+  // quad counts from the buffer start: the word path's x index carries
+  // lhs_offset (a multiple of 8, host contract), the weight row does not.
+  const uint ink_wq = quad - (params.lhs_offset >> 3u);
   vec4 ink_xa = input_x.values[(quad << 1u)];
   vec4 ink_xb = input_x.values[(quad << 1u) + 1u];
-  vec4 ink_wa = ink_unpack_bf16_vec4(ink_w.words[(quad << 1u)]);
-  vec4 ink_wb = ink_unpack_bf16_vec4(ink_w.words[(quad << 1u) + 1u]);
+  vec4 ink_wa = ink_unpack_bf16_vec4(ink_w.words[(ink_wq << 1u)]);
+  vec4 ink_wb = ink_unpack_bf16_vec4(ink_w.words[(ink_wq << 1u) + 1u]);
   return uvec4(
       ink_pack_bf16_vec4((ink_xa * ink_inv_rms) * ink_wa),
       ink_pack_bf16_vec4((ink_xb * ink_inv_rms) * ink_wb));
@@ -874,8 +880,11 @@ void ink_norm_preamble() {
   vec4 ink_x2 = ink_a2 ? input_x.values[ink_x4_base + ink_i2] : vec4(0.0);
   float ink_sq =
       dot(ink_x0, ink_x0) + dot(ink_x1, ink_x1) + dot(ink_x2, ink_x2);
+  // Every lane takes part in the subgroup sum, as in the norm kernel: a
+  // subgroupAdd under the lane-0 branch would sum lane 0 alone.
+  float ink_sg_sum = subgroupAdd(ink_sq);
   if ((gl_LocalInvocationID.x & 31u) == 0u) {
-    s_ink_sg[gl_LocalInvocationID.x >> 5u] = subgroupAdd(ink_sq);
+    s_ink_sg[gl_LocalInvocationID.x >> 5u] = ink_sg_sum;
   }
   barrier();
   float ink_total =
