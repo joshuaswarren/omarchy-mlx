@@ -130,6 +130,16 @@ void main() {
       for (uint block = gl_WorkGroupID.x; block < n_blocks;
            block += gl_NumWorkGroups.x) {
         uint col0 = block * COLS_PER_WARP + lane * COLS_U;
+        // Tail rows and columns read a clamped in-range row or column
+        // instead of a guarded zero: their accumulators are never
+        // stored (the drain keeps row < m, col < n), so stored outputs
+        // are unchanged, and the k loop carries no per-load branch.
+        // On the M6 (G18G, AGX3D) the guarded loads compiled to one
+        // branch per x row per k step and held the kernel at 1.5 TFLOP/s.
+        uint col_c[COLS];
+        for (uint c = 0u; c < COLS_U; ++c) {
+          col_c[c] = min(col0 + c, n - 1u);
+        }
         float acc[ROWS][COLS];
         for (uint r = 0u; r < ROWS_U; ++r) {
           for (uint c = 0u; c < COLS_U; ++c) {
@@ -140,23 +150,18 @@ void main() {
           float scale[COLS];
           float bias[COLS];
           for (uint c = 0u; c < COLS_U; ++c) {
-            uint col = col0 + c;
-            scale[c] = col < n
-                ? AFFINE_LOAD(scales.values[scale_slice + col * groups_per_row + g])
-                : 0.0;
-            bias[c] = col < n
-                ? AFFINE_LOAD(biases.values[bias_slice + col * groups_per_row + g])
-                : 0.0;
+            scale[c] = AFFINE_LOAD(
+                scales.values[scale_slice + col_c[c] * groups_per_row + g]);
+            bias[c] = AFFINE_LOAD(
+                biases.values[bias_slice + col_c[c] * groups_per_row + g]);
           }
           for (uint s = 0u; s < 8u; ++s) {
             uint kw = g * 8u + s;
             uint xk = g * 8u + s;
             float wv[COLS][8];
             for (uint c = 0u; c < COLS_U; ++c) {
-              uint col = col0 + c;
-              uint packed = col < n
-                  ? input_w.values[w_slice + col * words_per_row + kw]
-                  : 0u;
+              uint packed =
+                  input_w.values[w_slice + col_c[c] * words_per_row + kw];
               wv[c][0] = scale[c] * float(packed & 0xFu) + bias[c];
               wv[c][1] = scale[c] * float((packed >> 4u) & 0xFu) + bias[c];
               wv[c][2] = scale[c] * float((packed >> 8u) & 0xFu) + bias[c];
@@ -167,10 +172,8 @@ void main() {
               wv[c][7] = scale[c] * float(packed >> 28u) + bias[c];
             }
             for (uint r = 0u; r < ROWS_U; ++r) {
-              uint row = row0 + r;
-              uvec4 xw = row < m
-                  ? input_x4.values4[x_slice4 + row * x_vec_per_row + xk]
-                  : uvec4(0u);
+              uint row = min(row0 + r, m - 1u);
+              uvec4 xw = input_x4.values4[x_slice4 + row * x_vec_per_row + xk];
               float x0 = X_LO(xw.x);
               float x1 = X_HI(xw.x);
               float x2 = X_LO(xw.y);
