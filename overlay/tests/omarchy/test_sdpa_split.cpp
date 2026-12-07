@@ -1379,6 +1379,58 @@ TEST_CASE("omarchy fast::depth_attention fused shader matches fallback") {
   }
 }
 
+TEST_CASE("omarchy depth attention vec4: the q-major grid is byte-identical to the (N, Q) grid") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  const Stream stream = default_stream(Device::gpu);
+  struct Case {
+    int K;
+    int N;
+    int Q;
+    int D;
+  };
+  // N > 1 and Q > 1 take the q-major grid. D = 1028 and 2304 leave the second
+  // and third vec4 lanes partly idle; K = 9 runs the 4-state loop plus a tail.
+  const Case cases[] = {{3, 5, 3, 2304}, {9, 17, 4, 1028}, {1, 2, 2, 256}, {5, 33, 8, 3072}};
+  uint32_t seed = 20261207u;
+  auto make = [&](const Shape& shape, Dtype dt) {
+    size_t n = 1;
+    for (auto d : shape) n *= static_cast<size_t>(d);
+    const std::vector<float> buf = pattern(n, seed++, 1.5f);
+    return astype(array(buf.data(), shape, float32), dt, stream);
+  };
+  for (const auto& c : cases) {
+    const float scale = 1.0f / std::sqrt(static_cast<float>(c.D));
+    array blocks = make({c.K, 1, c.N, c.D}, float32);
+    array partial = make({1, c.N, c.D}, float32);
+    array queries = make({c.Q, c.D}, float32);
+    array nw = make({c.Q, c.D}, bfloat16);
+    eval({blocks, partial, queries, nw});
+    for (bool norm : {false, true}) {
+      auto run = [&](const char* q_major) {
+        setenv("MLX_OMARCHY_INKLING_DEPTH_QMAJOR", q_major, 1);
+        const uint64_t d0 = dispatches();
+        array out = norm
+            ? fast::depth_attention_norm(blocks, partial, queries, nw, scale, 1e-6f, stream)
+            : fast::depth_attention(blocks, partial, queries, scale, stream);
+        out.eval();
+        omarchy::get_command_encoder(stream).synchronize();
+        const uint64_t disp = dispatches() - d0;
+        unsetenv("MLX_OMARCHY_INKLING_DEPTH_QMAJOR");
+        return std::make_pair(flat(out, stream), disp);
+      };
+      const auto pinned = run("0");
+      const auto q_major = run("1");
+      INFO("K=" << c.K << " N=" << c.N << " Q=" << c.Q << " D=" << c.D << " norm=" << norm);
+      CHECK(q_major.second == pinned.second);
+      REQUIRE(q_major.first.size() == pinned.first.size());
+      CHECK(std::memcmp(q_major.first.data(), pinned.first.data(),
+                        pinned.first.size() * sizeof(float)) == 0);
+    }
+  }
+}
+
 TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
   if (!gpu::is_available()) {
     return;

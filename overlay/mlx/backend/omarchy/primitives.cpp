@@ -31044,6 +31044,18 @@ bool inkling_sg32_ok(omarchy::Device& dev, uint32_t wg_size) {
       caps.max_compute_work_group_size[0] >= wg_size;
 }
 
+// Q-major vec4 depth-attention grid (N * Q, 1, 1): a row's Q workgroups launch
+// next to each other and share its block reads through the cache, instead of
+// one full sweep over every row per query. Byte-identical to the (N, Q, 1)
+// grid, which "0" pins. 65535 is the spec-minimum maxComputeWorkGroupCount[0].
+bool depth_vec4_q_major(size_t N, int Q) {
+  const char* env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_QMAJOR");
+  if (env != nullptr && std::strcmp(env, "0") == 0) {
+    return false;
+  }
+  return N > 1u && Q > 1 && N * static_cast<size_t>(Q) <= 65535u;
+}
+
 } // namespace
 
 bool DepthAttention::use_fallback(Stream s) {
@@ -31117,14 +31129,16 @@ void DepthAttention::eval_gpu(
       (params.lhs_offset & 3u) == 0u && (params.rhs_offset & 3u) == 0u &&
       (params.aux_offset & 3u) == 0u && (params.output_offset & 3u) == 0u &&
       inkling_caps_ok(s, 4u, 256u, 1152u)) {
+    const bool q_major = depth_vec4_q_major(N, Q);
+    params.flags = q_major ? 4u : 0u;
     std::array<omarchy::ComputeBinding, 4> bindings{
         binding(b), binding(p), binding(q), binding(out)};
     encoder.dispatch_compute(
         omarchy::ComputeKernel::DepthAttentionVec4Sg32F32,
         bindings,
         params,
-        checked_u32(N, tag, out),
-        checked_u32(Q, tag, out),
+        checked_u32(q_major ? N * static_cast<size_t>(Q) : N, tag, out),
+        q_major ? 1u : checked_u32(Q, tag, out),
         1u);
     return;
   }
@@ -33499,6 +33513,10 @@ void DepthAttentionNorm::eval_gpu(
       (params.aux_offset & 3u) == 0u && (params.shape[0] & 3u) == 0u &&
       (params.output_offset & 3u) == 0u &&
       inkling_caps_ok(s, 5u, 256u, 1152u)) {
+    const bool q_major = depth_vec4_q_major(N, Q);
+    if (q_major) {
+      params.flags |= 4u;
+    }
     std::array<omarchy::ComputeBinding, 5> bindings{
         binding(blocks),
         binding(partial),
@@ -33509,8 +33527,8 @@ void DepthAttentionNorm::eval_gpu(
         omarchy::ComputeKernel::DepthAttentionNormVec4Sg32BF16,
         bindings,
         params,
-        checked_u32(N, tag, out),
-        checked_u32(Q, tag, out),
+        checked_u32(q_major ? N * static_cast<size_t>(Q) : N, tag, out),
+        q_major ? 1u : checked_u32(Q, tag, out),
         1u);
     return;
   }
