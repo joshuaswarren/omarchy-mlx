@@ -116,7 +116,14 @@ constexpr size_t kPureMemoMax = 4096;
 constexpr size_t kPureMemoMaxEntryBytes = 4096;
 constexpr size_t kPureMemoMaxTotalBytes = 2u * 1024u * 1024u;
 std::mutex g_pure_memo_mu;
-std::unordered_map<PureMemoKey, array, PureMemoKeyHash> g_pure_memo;
+// Intentionally leaked heap singleton: entries hold strong array
+// references to GPU buffers, and a static-storage map would destruct
+// during __cxa_finalize after the device/allocator is already gone.
+std::unordered_map<PureMemoKey, array, PureMemoKeyHash>& g_pure_memo() {
+  static auto* m =
+      new std::unordered_map<PureMemoKey, array, PureMemoKeyHash>;
+  return *m;
+}
 size_t g_pure_memo_bytes = 0;
 
 bool pure_memo_params(const Primitive& prim, uint64_t bits[3]) {
@@ -246,7 +253,7 @@ void eval(array& arr) {
           k.device = stream.device.index;
           {
             std::lock_guard<std::mutex> lk(g_pure_memo_mu);
-            if (auto it = g_pure_memo.find(k); it != g_pure_memo.end()) {
+            if (auto it = g_pure_memo().find(k); it != g_pure_memo().end()) {
               outputs[0].copy_shared_buffer(it->second);
               memo_satisfied = true;
             }
@@ -262,9 +269,9 @@ void eval(array& arr) {
           const size_t nbytes = outputs[0].nbytes();
           if (nbytes <= kPureMemoMaxEntryBytes) {
             std::lock_guard<std::mutex> lk(g_pure_memo_mu);
-            if (g_pure_memo.size() < kPureMemoMax &&
+            if (g_pure_memo().size() < kPureMemoMax &&
                 g_pure_memo_bytes + nbytes <= kPureMemoMaxTotalBytes) {
-              if (g_pure_memo.emplace(*memo_key, outputs[0]).second) {
+              if (g_pure_memo().emplace(*memo_key, outputs[0]).second) {
                 g_pure_memo_bytes += nbytes;
               }
             }
