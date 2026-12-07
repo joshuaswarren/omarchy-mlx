@@ -16,9 +16,9 @@ block:
   the same dot product plus the same bias the reference computes in three
   linears. Exact. (``mx.addmm`` is avoided: it is ~6x slower than
   ``matmul + add`` on these bf16 shapes on M2.)
-- ``rel_shift`` plus its trailing ``[:, :, :, :k]`` crop runs the
-  reference's own pad/reshape/slice/reshape chain — same permutation,
-  same cost profile. Exact.
+- ``rel_shift`` for the worker shape (pos length ``2*T-1``, crop to ``T``)
+  is one ``take_along_axis``: ``out[t, j] = in[t, j-t+(T-1)]``. The pad
+  chain stays for any other shape. Exact.
 - eval-mode BatchNorm is folded into the depthwise conv weights and bias
   (``w' = w*s``, ``b' = (b - mean)*s + beta``), evaluated once. Equivalent
   up to bf16 rounding order.
@@ -145,6 +145,10 @@ def fast_conformer_encode(encoder, mel, lengths=None):
 
     pos_len = pos_emb.shape[1]
     t_q = x.shape[1]
+    shift_idx = None
+    if pos_len == 2 * t_q - 1:
+        cols = mx.arange(t_q)
+        shift_idx = cols.reshape(1, t_q) - cols.reshape(t_q, 1) + (t_q - 1)
     for block, lp in zip(encoder.layers, prep["layers"]):
         attn = block.self_attn
         n_head, head_dim = attn.n_head, attn.head_dim
@@ -170,10 +174,18 @@ def fast_conformer_encode(encoder, mel, lengths=None):
         ).transpose(0, 2, 1, 3)
 
         bd = mx.matmul(q_v, p.swapaxes(-2, -1))
-        bd = mx.pad(bd, [(0, 0)] * (bd.ndim - 1) + [(1, 0)])
-        bd = bd.reshape(batch, n_head, pos_len + 1, t_q)
-        bd = bd[:, :, 1:, :].reshape(batch, n_head, t_q, pos_len)
-        bd = bd[:, :, :, : k.shape[-2]] * attn.scale
+        k_len = k.shape[-2]
+        if shift_idx is not None and k_len == t_q and bd.shape[-1] == pos_len:
+            idx = mx.broadcast_to(
+                shift_idx.reshape(1, 1, t_q, t_q),
+                (batch, n_head, t_q, t_q),
+            )
+            bd = mx.take_along_axis(bd, idx, axis=-1) * attn.scale
+        else:
+            bd = mx.pad(bd, [(0, 0)] * (bd.ndim - 1) + [(1, 0)])
+            bd = bd.reshape(batch, n_head, pos_len + 1, t_q)
+            bd = bd[:, :, 1:, :].reshape(batch, n_head, t_q, pos_len)
+            bd = bd[:, :, :, :k_len] * attn.scale
 
         o = mx.fast.scaled_dot_product_attention(
             q_u, k, v, scale=attn.scale, mask=bd
