@@ -1,6 +1,6 @@
 --- a/mlx/fast.h
 +++ b/mlx/fast.h
-@@ -257,6 +257,26 @@
+@@ -257,6 +257,29 @@
      float norm_eps = 0.0f,
      StreamOrDevice s = {});
  
@@ -8,7 +8,10 @@
 +// geometry): group RMSNorm -> g64 affine GEMV -> silu gate -> second
 +// g64 GEMV -> sigmoid*normed mean combine as two dispatches. The weight
 +// row width picks the variant: 4-bit packs (hd/8 u32) and 8-bit (hd/4).
-+// Equivalent, op for op, to the composed fallback. Returns
++// Store-level equivalent of the composed fallback: the outputs agree at
++// every bf16 store (the fused GEMVs replay the per-word non-fast Q4_ROW
++// chain, while the composed up GEMV takes qmm_vec's Q4_ROW fast branch,
++// so the f32 accumulations pair differently). Returns
 +// {mixed [*, d], inject [*, hc]} where d = hyper.shape(-1) / hc.
 +MLX_API std::vector<array> hc_residual_mix(
 +    const array& hyper,
