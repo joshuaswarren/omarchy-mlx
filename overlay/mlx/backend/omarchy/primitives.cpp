@@ -25618,6 +25618,43 @@ void HcInject::eval_gpu(
       1);
 }
 
+// Fused shared-expert gated residual (fast::moe_shared_residual, Qwen4
+// MoE decode): out = residual + expert * sigmoid(gate) in one dispatch.
+// Bit-exact to the composed Sigmoid -> Multiply -> Add: the shader
+// rounds the sigmoid's store and the product's store to bf16 before the
+// add, the same double rounding the ElementwiseLite and BinarySimple
+// kernels apply.
+void MoeSharedResidual::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  array& out = outputs.at(0);
+  const array& residual = inputs.at(0);
+  const array& expert = inputs.at(1);
+  const array& gate = inputs.at(2);
+  const uint32_t n = checked_u32(residual.size(), tag, out);
+  const uint32_t d = checked_u32(residual.shape(-1), tag, out);
+  out.set_data(allocate_omarchy(out.nbytes()));
+  omarchy::ComputeParams p{};
+  p.count = n;
+  p.shape[0] = d;
+  p.lhs_offset = checked_item_offset(residual, residual.size(), tag, out);
+  p.rhs_offset = checked_item_offset(expert, expert.size(), tag, out);
+  p.aux_offset = checked_item_offset(gate, gate.size(), tag, out);
+  p.output_offset = checked_item_offset(out, out.size(), tag, out);
+  std::array<omarchy::ComputeBinding, 4> bindings{
+      binding(residual), binding(expert), binding(gate), binding(out)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::MoeSharedResidualBF16,
+      bindings,
+      p,
+      omarchy::compute_dispatch_group_count(n),
+      1,
+      1);
+}
+
 bool LayerNorm::use_fallback(Stream s) {
   // Issue 1023: the fused Vulkan kernel is unreachable on a CPU stream,
   // so the old unconditional false left mlx core's bare NYI as the only

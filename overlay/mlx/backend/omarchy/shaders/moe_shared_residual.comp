@@ -1,0 +1,85 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused shared-expert gated residual (Qwen4 MoE __call__):
+//   out[r*d + c] = residual[r*d + c] + expert[r*d + c] * sigmoid(gate[r])
+// as one dispatch, replacing the composed Sigmoid + Multiply + Add
+// chain. Bit-exact to it: the gate's sigmoid is rounded to bf16 and
+// reloaded (the ElementwiseLiteBF16 store), the product is rounded to
+// bf16 and reloaded before the add — the same double rounding
+// BinarySimpleBF16 applies to the mul's store and the add's load.
+
+#version 460
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Residual {
+  uint16_t v[];
+} residual;
+layout(set = 0, binding = 1, std430) readonly buffer Expert {
+  uint16_t v[];
+} expert;
+layout(set = 0, binding = 2, std430) readonly buffer Gate {
+  uint16_t v[];
+} gate;
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  uint16_t v[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;     // element offset of residual
+  uint rhs_offset;     // element offset of expert
+  uint output_offset;  // element offset of out
+  uint aux_size;
+  uint aux_offset;     // element offset of gate
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];       // d
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+float bf16_load(uint16_t v) {
+  return uintBitsToFloat(uint(v) << 16u);
+}
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16u) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u);
+}
+
+void main() {
+  uint index = gl_GlobalInvocationID.x;
+  uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+  uint d = params.shape[0];
+  while (index < params.count) {
+    uint row = index / d;
+    // ElementwiseLiteBF16 sigmoid rounds its store to bf16.
+    float g = bf16_load(bf16_store(
+        1.0 / (1.0 + exp(-bf16_load(gate.v[params.aux_offset + row])))));
+    float prod = bf16_load(expert.v[params.rhs_offset + index]) * g;
+    // Double rounding, matching Multiply -> Add stores.
+    float prod_rounded = bf16_load(bf16_store(prod));
+    float value =
+        bf16_load(residual.v[params.lhs_offset + index]) + prod_rounded;
+    output_data.v[params.output_offset + index] = bf16_store(value);
+    index += stride;
+  }
+}

@@ -2439,6 +2439,11 @@ enum class ComputeKernel : uint16_t {
   // composed Multiply -> Add double rounding, one dispatch. Appended
   // before Count.
   HcInjectBF16,
+  // Fused shared-expert gated residual (shaders/moe_shared_residual.comp,
+  // 256 lanes): out = residual + expert*sigmoid(gate) with the composed
+  // Sigmoid -> Multiply -> Add rounding, one dispatch. Appended before
+  // Count.
+  MoeSharedResidualBF16,
   Count,
 };
 
