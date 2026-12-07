@@ -16703,20 +16703,29 @@ bool dispatch_quantized_gemv_group(
     // body instead of four and the runtime `which` switch folds away.
     // Bit-identical: the live loop is the shared kernel's member body,
     // and the per-member grid covers exactly that member's columns.
-    static constexpr ComputeKernel member_kernels[4] = {
-        ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member0,
-        ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member1,
-        ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member2,
-        ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member3,
-    };
-    for (uint32_t i = 0; i < members.size() && i < 4u; ++i) {
+    for (uint32_t m = 0u; m < 4u; ++m) {
       const uint32_t member_groups =
-          (params.shape[i] + group_columns - 1u) / group_columns;
+          (params.shape[m] + group_columns - 1u) / group_columns;
       if (member_groups == 0u || member_groups > kMaxComputeGroupCountX) {
         continue;
       }
-      encoder.dispatch_compute(member_kernels[i], bindings, params,
-                               member_groups, 1u, 1u);
+      if (m == 0u) {
+        encoder.dispatch_compute(
+            ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member0, bindings,
+            params, member_groups, 1u, 1u);
+      } else if (m == 1u) {
+        encoder.dispatch_compute(
+            ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member1, bindings,
+            params, member_groups, 1u, 1u);
+      } else if (m == 2u) {
+        encoder.dispatch_compute(
+            ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member2, bindings,
+            params, member_groups, 1u, 1u);
+      } else {
+        encoder.dispatch_compute(
+            ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member3, bindings,
+            params, member_groups, 1u, 1u);
+      }
     }
     return true;
   }
