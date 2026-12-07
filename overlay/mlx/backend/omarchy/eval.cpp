@@ -8,9 +8,14 @@
 #include "mlx/backend/gpu/eval.h"
 
 #include <cstdlib>
+#include <bit>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
+#include <optional>
+#include <typeinfo>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -65,6 +70,59 @@ struct EvalPhaseTimer {
     }
   }
 };
+
+// Pure-op memo. Pure ops (no inputs, output is a deterministic function of
+// the primitive parameters) get rebuilt once per layer per decode step in
+// model code — Inkling-2 issues ~100 identical mx.arange index tensors per
+// token, each a separate kernel dispatch. Since the output is a pure
+// function of the parameters, the second and later instances alias the
+// first result's buffer instead of dispatching. The memo holds a strong
+// array reference so the buffer can never be donated or recycled into an
+// in-place write. Default ON; MLX_OMARCHY_PURE_MEMO=0 disables.
+struct PureMemoKey {
+  const std::type_info* prim;
+  uint64_t params[3];
+  int32_t dtype;
+  size_t size;
+  int stream;
+  int device;
+  bool operator==(const PureMemoKey& o) const {
+    return prim == o.prim && dtype == o.dtype && size == o.size &&
+        stream == o.stream && device == o.device &&
+        params[0] == o.params[0] && params[1] == o.params[1] &&
+        params[2] == o.params[2];
+  }
+};
+struct PureMemoKeyHash {
+  size_t operator()(const PureMemoKey& k) const {
+    size_t h = reinterpret_cast<size_t>(k.prim);
+    auto mix = [&h](uint64_t v) {
+      h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    };
+    mix(k.params[0]);
+    mix(k.params[1]);
+    mix(k.params[2]);
+    mix(static_cast<uint64_t>(k.dtype));
+    mix(k.size);
+    mix(static_cast<uint64_t>(k.stream));
+    mix(static_cast<uint64_t>(k.device));
+    return h;
+  }
+};
+constexpr size_t kPureMemoMax = 4096;
+std::mutex g_pure_memo_mu;
+std::unordered_map<PureMemoKey, array, PureMemoKeyHash> g_pure_memo;
+
+bool pure_memo_params(const Primitive& prim, uint64_t bits[3]) {
+  if (auto* a = dynamic_cast<const Arange*>(&prim)) {
+    auto [start, stop, step] = a->state();
+    bits[0] = std::bit_cast<uint64_t>(start);
+    bits[1] = std::bit_cast<uint64_t>(stop);
+    bits[2] = std::bit_cast<uint64_t>(step);
+    return true;
+  }
+  return false;
+}
 } // namespace
 
 void eval(array& arr) {
@@ -166,7 +224,41 @@ void eval(array& arr) {
       omarchy::trace::current_prim() = arr.has_primitive()
           ? std::string_view(arr.primitive().name())
           : std::string_view("<detached>");
-      arr.primitive().eval_gpu(arr.inputs(), outputs);
+      static const bool pure_memo_enabled = [] {
+        const char* e = std::getenv("MLX_OMARCHY_PURE_MEMO");
+        return e == nullptr || e[0] == '\0' || std::strcmp(e, "0") != 0;
+      }();
+      bool memo_satisfied = false;
+      std::optional<PureMemoKey> memo_key;
+      if (pure_memo_enabled && !arr.is_tracer() && outputs.size() == 1) {
+        PureMemoKey k{};
+        if (pure_memo_params(arr.primitive(), k.params)) {
+          k.prim = &typeid(arr.primitive());
+          k.dtype = static_cast<int32_t>(outputs[0].dtype().val());
+          k.size = outputs[0].size();
+          k.stream = stream.index;
+          k.device = stream.device.index;
+          {
+            std::lock_guard<std::mutex> lk(g_pure_memo_mu);
+            if (auto it = g_pure_memo.find(k); it != g_pure_memo.end()) {
+              outputs[0].copy_shared_buffer(it->second);
+              memo_satisfied = true;
+            }
+          }
+          if (!memo_satisfied) {
+            memo_key = k;
+          }
+        }
+      }
+      if (!memo_satisfied) {
+        arr.primitive().eval_gpu(arr.inputs(), outputs);
+        if (memo_key) {
+          std::lock_guard<std::mutex> lk(g_pure_memo_mu);
+          if (g_pure_memo.size() < kPureMemoMax) {
+            g_pure_memo.emplace(*memo_key, outputs[0]);
+          }
+        }
+      }
       omarchy::trace::current_prim() = std::string_view("");
     }
   }

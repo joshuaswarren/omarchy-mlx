@@ -262,3 +262,41 @@ TEST_CASE("deferred commits collapse eval boundaries into one submission") {
   omarchy::defer_commits_test_override().store(-1);
   omarchy::batch_work_budget_test_override().store(-1);
 }
+
+TEST_CASE("pure memo aliases identical pure ops instead of dispatching") {
+  if (!gpu::is_available()) {
+    printf("Skipping: no Vulkan device\n");
+    return;
+  }
+  set_default_device(Device::gpu);
+  Stream stream = new_stream(Device::gpu);
+
+  // The Inkling-2 decode pattern: identical index aranges rebuilt once per
+  // layer per token. Nine nodes but only two distinct (params, dtype, size)
+  // tuples, so the memo allows exactly two compute dispatches.
+  std::vector<array> xs;
+  for (int i = 0; i < 8; ++i) {
+    xs.push_back(arange(0.0, 8.0, 1.0, uint32, stream));
+  }
+  xs.push_back(arange(0.0, 4.0, 1.0, uint32, stream));
+  xs.push_back(arange(0.0, 8.0, 1.0, float32, stream));
+
+  const uint64_t before = counters().vk_compute_dispatches.load();
+  for (auto& x : xs) {
+    x.eval();
+  }
+  const uint64_t after = counters().vk_compute_dispatches.load();
+
+  CHECK_EQ(after - before, 3);
+
+  // Aliased outputs still carry the right values.
+  array expected = arange(0.0, 8.0, 1.0, uint32, stream);
+  expected.eval();
+  for (int i = 0; i < 8; ++i) {
+    CHECK_EQ(all(equal(xs[i], expected, stream), stream).item<bool>(), true);
+  }
+  CHECK_EQ(all(equal(xs[8], arange(0.0, 4.0, 1.0, uint32, stream), stream),
+                 stream)
+               .item<bool>(),
+           true);
+}
