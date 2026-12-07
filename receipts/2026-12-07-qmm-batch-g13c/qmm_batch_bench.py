@@ -14,6 +14,11 @@ in a child process). Numbers are printed only after scripts/mlx_provenance.py
 verifies the loaded binaries.
 
 Usage: qmm_batch_bench.py [--rounds R] [--ms 1,2,3,4,6,8] [--env NAME=VALUE ...]
+                          [--ab NAME=VALUE]
+
+--env sets a variable for the whole run. --ab adds arm B, which sets NAME=VALUE,
+against arm A, which clears it; route variables are read on every eval, so both
+arms run interleaved in each round and are reported side by side.
 """
 import argparse
 import glob
@@ -84,7 +89,7 @@ def kernel_names():
     return names
 
 
-def trace_one(n, k, m, names):
+def trace_one(n, k, m, names, extra_env):
     """The kernels one call dispatches, from a child process with tracing on."""
     code = (
         "import sys\n"
@@ -95,7 +100,7 @@ def trace_one(n, k, m, names):
         "print('MARK-QMM', file=sys.stderr, flush=True)\n"
         "y=mx.quantized_matmul(x,*q,transpose=True,group_size=64,bits=4); mx.eval(y)\n"
     )
-    env = dict(os.environ, MLX_OMARCHY_TRACE_DISPATCH="1")
+    env = dict(os.environ, MLX_OMARCHY_TRACE_DISPATCH="1", **extra_env)
     r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True,
                        text=True, timeout=300, check=False)
     tail = r.stderr.split("MARK-QMM", 1)[-1]
@@ -111,17 +116,27 @@ def main():
     ap.add_argument("--rounds", type=int, default=9)
     ap.add_argument("--ms", default="1,2,3,4,6,8")
     ap.add_argument("--env", action="append", default=[])
+    ap.add_argument("--ab", default=None)
     ap.add_argument("--no-trace", action="store_true")
     args = ap.parse_args()
     for kv in args.env:
         name, value = kv.split("=", 1)
         os.environ[name] = value
+    ab = dict([args.ab.split("=", 1)]) if args.ab else {}
+    variants = ["A", "B"] if ab else ["A"]
+
+    def use(v):
+        for name, value in ab.items():
+            if v == "B":
+                os.environ[name] = value
+            else:
+                os.environ.pop(name, None)
     prov = installed_provenance()
     print(provenance_line(prov), flush=True)
     if prov["verified"] != "match":
         sys.exit(f"provenance refusal: {prov.get('mismatch')}")
     ms = [int(v) for v in args.ms.split(",")]
-    print(f"env {args.env or 'default'} rounds {args.rounds} ms {ms}", flush=True)
+    print(f"env {args.env or 'default'} ab {args.ab} rounds {args.rounds} ms {ms}", flush=True)
     print(f"thermal before: {thermal()}", flush=True)
 
     banks = {s: weights(*s, seed=5000 + s[0] % 997) for s in SHAPES}
@@ -130,26 +145,30 @@ def main():
     mx.eval(list(xs.values()))
 
     # Each row of an M-row call against the same row run alone (first weight).
-    for s in SHAPES:
-        q = banks[s][0]
-        for m in ms:
-            if m == 1:
-                continue
-            full = call(xs[(s, m)], q)
-            rows = [call(xs[(s, m)][i : i + 1], q) for i in range(m)]
-            mx.eval(full, *rows)
-            bad = [i for i in range(m) if not mx.array_equal(full[i : i + 1], rows[i]).item()]
-            print(f"rowinv {s[0]}x{s[1]} M={m}: {'ok' if not bad else f'DIFF rows {bad}'}",
-                  flush=True)
+    for v in variants:
+        use(v)
+        for s in SHAPES:
+            q = banks[s][0]
+            for m in ms:
+                if m == 1:
+                    continue
+                full = call(xs[(s, m)], q)
+                rows = [call(xs[(s, m)][i : i + 1], q) for i in range(m)]
+                mx.eval(full, *rows)
+                bad = [i for i in range(m) if not mx.array_equal(full[i : i + 1], rows[i]).item()]
+                print(f"rowinv {v} {s[0]}x{s[1]} M={m}: {'ok' if not bad else f'DIFF rows {bad}'}",
+                      flush=True)
 
-    arms = [(s, m) for s in SHAPES for m in ms]
+    arms = [(s, m, v) for s in SHAPES for m in ms for v in variants]
     times = {a: [] for a in arms}
     for a in arms:  # warmup
-        mx.eval([call(xs[a], q) for q in banks[a[0]]])
+        use(a[2])
+        mx.eval([call(xs[a[:2]], q) for q in banks[a[0]]])
     for r in range(args.rounds):
         order = arms[r % len(arms):] + arms[: r % len(arms)]
         for a in order:
-            outs = [call(xs[a], q) for q in banks[a[0]]]
+            use(a[2])
+            outs = [call(xs[a[:2]], q) for q in banks[a[0]]]
             mx.synchronize()
             t0 = time.perf_counter()
             mx.eval(outs)
@@ -159,15 +178,18 @@ def main():
 
     names = {} if args.no_trace else kernel_names()
     for s in SHAPES:
-        base = statistics.median(times[(s, ms[0])])
         nbytes = s[0] * s[1] * 0.5625
         for m in ms:
-            med = statistics.median(times[(s, m)])
-            kernels = [] if args.no_trace else trace_one(s[0], s[1], m, names)
-            print(json.dumps({"shape": f"{s[0]}x{s[1]}", "M": m, "us_per_call": round(med, 2),
-                              "ratio_vs_M1": round(med / base, 3),
-                              "GBps": round(nbytes / (med * 1e-6) / 1e9, 1),
-                              "kernels": kernels}), flush=True)
+            for v in variants:
+                med = statistics.median(times[(s, m, v)])
+                row = {"shape": f"{s[0]}x{s[1]}", "M": m, "arm": v, "us_per_call": round(med, 2),
+                       "ratio_vs_M1": round(med / statistics.median(times[(s, ms[0], v)]), 3),
+                       "GBps": round(nbytes / (med * 1e-6) / 1e9, 1)}
+                if v == "B":
+                    row["B_over_A"] = round(med / statistics.median(times[(s, m, "A")]), 3)
+                if not args.no_trace:
+                    row["kernels"] = trace_one(s[0], s[1], m, names, ab if v == "B" else {})
+                print(json.dumps(row), flush=True)
 
 
 if __name__ == "__main__":
