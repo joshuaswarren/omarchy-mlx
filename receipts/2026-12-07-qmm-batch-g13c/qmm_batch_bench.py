@@ -19,6 +19,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -61,23 +62,48 @@ def call(x, q):
     return mx.quantized_matmul(x, *q, transpose=True, group_size=GROUP, bits=BITS)
 
 
-def trace_one(n, k, m):
+def kernel_names():
+    """ComputeKernel enum names by value, from the wheel's own source commit."""
+    sha = mx.__version__.split("+")[-1].split(".")[-1]
+    repo = Path(__file__).resolve().parents[2]
+    src = subprocess.run(["git", "-C", str(repo), "show",
+                          f"{sha}:overlay/mlx/backend/omarchy/compute.h"],
+                         capture_output=True, text=True, check=False).stdout
+    body = src.split("enum class ComputeKernel", 1)[-1].split("{", 1)[-1].split("};", 1)[0]
+    body = re.sub(r"/\*.*?\*/", "", body, flags=re.S)
+    body = "\n".join(ln.split("//", 1)[0] for ln in body.splitlines() if not ln.strip().startswith("#"))
+    names, value = {}, 0
+    for entry in (e.strip() for e in body.split(",")):
+        if not entry:
+            continue
+        name, _, init = (p.strip() for p in entry.partition("="))
+        if init:
+            value = int(init, 0) if init[0].isdigit() else {v: k for k, v in names.items()}[init]
+        names[value] = name
+        value += 1
+    return names
+
+
+def trace_one(n, k, m, names):
     """The kernels one call dispatches, from a child process with tracing on."""
     code = (
+        "import sys\n"
         "import mlx.core as mx\n"
         f"w=(mx.random.normal(({n},{k}))*0.05).astype(mx.bfloat16)\n"
         "q=mx.quantize(w,group_size=64,bits=4); mx.eval(q)\n"
         f"x=mx.random.normal(({m},{k})).astype(mx.bfloat16); mx.eval(x)\n"
-        "print('MARK-QMM', flush=True)\n"
+        "print('MARK-QMM', file=sys.stderr, flush=True)\n"
         "y=mx.quantized_matmul(x,*q,transpose=True,group_size=64,bits=4); mx.eval(y)\n"
     )
     env = dict(os.environ, MLX_OMARCHY_TRACE_DISPATCH="1")
     r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True,
-                       text=True, timeout=300)
-    text = r.stdout + r.stderr
-    tail = text.split("MARK-QMM", 1)[-1]
-    lines = [ln.strip() for ln in tail.splitlines() if "kernel" in ln.lower()]
-    return lines[:4] or [text.strip()[-200:]]
+                       text=True, timeout=300, check=False)
+    tail = r.stderr.split("MARK-QMM", 1)[-1]
+    out = []
+    for hit in re.finditer(r"DISPATCH kernel=(\d+) count=\d+ gx=(\d+) gy=(\d+) gz=(\d+)", tail):
+        kid, gx, gy, gz = (int(v) for v in hit.groups())
+        out.append(f"{names.get(kid, kid)} grid=({gx},{gy},{gz})")
+    return out or [r.stderr.strip()[-200:]]
 
 
 def main():
@@ -131,12 +157,13 @@ def main():
             times[a].append((time.perf_counter() - t0) / len(outs) * 1e6)
     print(f"thermal after: {thermal()}", flush=True)
 
+    names = {} if args.no_trace else kernel_names()
     for s in SHAPES:
         base = statistics.median(times[(s, ms[0])])
         nbytes = s[0] * s[1] * 0.5625
         for m in ms:
             med = statistics.median(times[(s, m)])
-            kernels = [] if args.no_trace else trace_one(s[0], s[1], m)
+            kernels = [] if args.no_trace else trace_one(s[0], s[1], m, names)
             print(json.dumps({"shape": f"{s[0]}x{s[1]}", "M": m, "us_per_call": round(med, 2),
                               "ratio_vs_M1": round(med / base, 3),
                               "GBps": round(nbytes / (med * 1e-6) / 1e9, 1),
