@@ -116,6 +116,7 @@ void main() {
   const uint hd = params.matrix_n;
   const uint row_words = hd >> 3u;
   const uint wg = gl_WorkGroupID.x;
+  const uint row = gl_WorkGroupID.y;
   const uint lane = gl_LocalInvocationID.x;
   const uint sg = gl_SubgroupID;
   const uint sgl = gl_SubgroupInvocationID;
@@ -128,7 +129,7 @@ void main() {
   const uint t = lane - g * lpg;
   float xc[32];                       // vpl*nreads = hd/256 <= 32
   for (uint j = 0u; j < vpl; ++j) {
-    const uint xb = params.lhs_offset + g * d + (t * vpl + j) * nreads;
+    const uint xb = params.lhs_offset + row * hd + g * d + (t * vpl + j) * nreads;
     precise float p = 0.0;
     for (uint e = 0u; e < nreads; ++e) {
       const float x = bf16_load(hyper.v[xb + e]);
@@ -173,7 +174,7 @@ void main() {
   // Partitioned normed output write: WG w covers [w*hd/n_wg, +hd/n_wg).
   const uint w0 = wg * (hd / n_wg);
   for (uint i = w0 + lane; i < w0 + hd / n_wg; i += 256u) {
-    normed_out.v[i] = n_sh[i];
+    normed_out.v[row * hd + i] = n_sh[i];
   }
 
   // Phase B: Q4-g64 GEMV, qmm_vec Q4 word-kernel order.
@@ -217,9 +218,9 @@ void main() {
       const float sgv =
           bf16_load(bf16_store(1.0 / (1.0 + exp(-vh))));
       if (o < lowrank) {
-        u_out.v[o] = bf16_store(vh * sgv);
+        u_out.v[row * lowrank + o] = bf16_store(vh * sgv);
       } else {
-        inject_out.v[o - lowrank] = bf16_store(2.0 * sgv);
+        inject_out.v[row * hc + o - lowrank] = bf16_store(2.0 * sgv);
       }
     }
   }

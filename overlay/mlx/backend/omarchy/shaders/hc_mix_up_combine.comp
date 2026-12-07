@@ -99,6 +99,7 @@ void main() {
   const uint row_words = lowrank >> 2u;
   const uint groups_per_row = params.matrix_k;
   const uint wg = gl_WorkGroupID.x;
+  const uint row = gl_WorkGroupID.y;
   const uint lane = gl_LocalInvocationID.x;
   const uint sg = gl_SubgroupID;
   const uint sgl = gl_SubgroupInvocationID;
@@ -110,14 +111,14 @@ void main() {
     precise float acc = 0.0;
     for (uint w = sgl; w < (lowrank >> 3u); w += 32u) {
       const uint xb = w << 3u;
-      const float x0 = bf16_load(u_in.v[xb + 0u]);
-      const float x1 = bf16_load(u_in.v[xb + 1u]);
-      const float x2 = bf16_load(u_in.v[xb + 2u]);
-      const float x3 = bf16_load(u_in.v[xb + 3u]);
-      const float x4 = bf16_load(u_in.v[xb + 4u]);
-      const float x5 = bf16_load(u_in.v[xb + 5u]);
-      const float x6 = bf16_load(u_in.v[xb + 6u]);
-      const float x7 = bf16_load(u_in.v[xb + 7u]);
+      const float x0 = bf16_load(u_in.v[row * lowrank + xb + 0u]);
+      const float x1 = bf16_load(u_in.v[row * lowrank + xb + 1u]);
+      const float x2 = bf16_load(u_in.v[row * lowrank + xb + 2u]);
+      const float x3 = bf16_load(u_in.v[row * lowrank + xb + 3u]);
+      const float x4 = bf16_load(u_in.v[row * lowrank + xb + 4u]);
+      const float x5 = bf16_load(u_in.v[row * lowrank + xb + 5u]);
+      const float x6 = bf16_load(u_in.v[row * lowrank + xb + 6u]);
+      const float x7 = bf16_load(u_in.v[row * lowrank + xb + 7u]);
       precise float input_sum = 0.0;
       input_sum += x0;
       input_sum += x1;
@@ -157,13 +158,13 @@ void main() {
       const float sgv =
           bf16_load(bf16_store(1.0 / (1.0 + exp(-upv))));
       const float nv =
-          bf16_load(normed.v[c * d + wg * isw + i_local]);
+          bf16_load(normed.v[row * hc * d + c * d + wg * isw + i_local]);
       mix += bf16_load(bf16_store(sgv * nv));
     }
     // mean = multiply(sum, normalizer): the sum output rounds to bf16
     // before the bf16 normalizer multiply.
     const float sumv = bf16_load(bf16_store(mix));
-    mixed.v[wg * isw + i_local] =
+    mixed.v[row * d + wg * isw + i_local] =
         bf16_store(sumv * bf16_load(bf16_store(1.0 / float(hc))));
   }
 }

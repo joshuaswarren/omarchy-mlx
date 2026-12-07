@@ -156,7 +156,7 @@
 +      return true;
 +    }
 +    const int64_t hd = in[0].shape(-1);
-+    if (hd <= 0 || in[0].size() != hd || hd % hc != 0) {
++    if (hd <= 0 || in[0].size() % hd != 0 || hd % hc != 0) {
 +      return true;
 +    }
 +    const int64_t d = hd / hc;

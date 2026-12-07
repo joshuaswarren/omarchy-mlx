@@ -25509,9 +25509,13 @@ void HcResidualMix::eval_gpu(
   const int lowrank = lowrank_;
   const uint32_t hd = static_cast<uint32_t>(inputs.at(0).shape(-1));
   const uint32_t d = hd / static_cast<uint32_t>(hc);
+  const uint32_t rows =
+      static_cast<uint32_t>(inputs.at(0).size()) / hd;
   // Stage buffers between the two fused dispatches.
-  array normed(Shape{static_cast<int>(hd)}, bfloat16, nullptr, {});
-  array u(Shape{lowrank}, bfloat16, nullptr, {});
+  array normed(
+      Shape{static_cast<int>(rows * hd)}, bfloat16, nullptr, {});
+  array u(
+      Shape{static_cast<int>(rows) * lowrank}, bfloat16, nullptr, {});
   normed.set_data(allocate_omarchy(normed.nbytes()));
   u.set_data(allocate_omarchy(u.nbytes()));
   encoder.add_temporary(normed);
@@ -25553,7 +25557,7 @@ void HcResidualMix::eval_gpu(
       down_bindings,
       p,
       32u,
-      1,
+      rows,
       1);
   omarchy::ComputeParams p2{};
   const uint32_t isw = 256u / static_cast<uint32_t>(hc);
@@ -25576,7 +25580,7 @@ void HcResidualMix::eval_gpu(
       up_bindings,
       p2,
       d / isw,
-      1,
+      rows,
       1);
 }
 
