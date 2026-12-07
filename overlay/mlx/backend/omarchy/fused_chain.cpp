@@ -8359,6 +8359,11 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           static_cast<uint32_t>(k_in->shape(2)),
           head_dim,
           has_outgate);
+      if (q_fold_only && sdpa.shape(0) != 1) {
+        // The split-qrope fused kernel indexes a single batch row; only
+        // the full online-rope path got the per-row batched dispatch.
+        continue;
+      }
       if (q_fold_only &&
           (has_outgate ||
            !sdpa_split_qrope_enabled(
